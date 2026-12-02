@@ -1,0 +1,393 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { Database } from 'better-sqlite3';
+import type { PrivacyViewer, RecallPath } from '../../src/contracts.ts';
+import { createRecallService } from '../../src/ledger/recall.ts';
+import { createPrivacyWall } from '../../src/ledger/privacy.ts';
+import { indexAtomFts } from '../../src/ledger/indexes.ts';
+import { insertVector, openVectorLedgerDb, seedAtom } from './ledger-test-utils.ts';
+
+/**
+ * WM-03：本地四路同源召回。
+ *
+ * `fts_atoms` + `vec_atoms_hot` + `vec_atoms_cold` + DAG 1 跳 RELATES RRF 融合
+ * + member_aliases 别名扩展；所有路径强制过隐私墙，剔除失效 Claim，受字符预算封顶，
+ * 并返回 Studio 可用的 recallDebug 漏斗。
+ */
+const NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
+const SCOPE = 'qq:group:100';
+
+function groupViewer(scopeKey = SCOPE): PrivacyViewer {
+  return { scopeKey: scopeKey as PrivacyViewer['scopeKey'], network: 'qq', chatType: 'group', now: NOW };
+}
+
+function privateViewer(uid = 'u1'): PrivacyViewer {
+  return {
+    scopeKey: `qq:private:${uid}` as PrivacyViewer['scopeKey'],
+    network: 'qq',
+    chatType: 'private',
+    uid,
+    now: NOW,
+  };
+}
+
+function pathNames(): RecallPath[] {
+  return ['fts', 'hot', 'cold', 'graph', 'alias'];
+}
+
+describe('WM-03 本地四路同源召回', () => {
+  const cleanups: Array<() => void> = [];
+  afterEach(() => {
+    while (cleanups.length) cleanups.pop()!();
+  });
+
+  function setup(): { db: Database; recall: ReturnType<typeof createRecallService> } {
+    const db = openVectorLedgerDb(4);
+    cleanups.push(() => db.close());
+    return { db, recall: createRecallService(db) };
+  }
+
+  function seedIndexed(
+    db: Database,
+    id: string,
+    content: string,
+    extra: {
+      scopeKey?: string;
+      visibility?: 'public' | 'group_shared' | 'private';
+      authorId?: string;
+      createdAt?: number;
+    } = {},
+  ): number {
+    const seq = seedAtom(db, {
+      id,
+      content,
+      scopeKey: extra.scopeKey ?? SCOPE,
+      visibility: extra.visibility ?? 'group_shared',
+      ...(extra.authorId ? { authorId: extra.authorId } : {}),
+      ...(extra.createdAt ? { createdAt: extra.createdAt } : {}),
+    });
+    indexAtomFts(db, { seq, content });
+    return seq;
+  }
+
+  it('WM-03: FTS 路命中并返回完整五路 recallDebug 漏斗', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'u-fts', '周末去登山看日出');
+
+    const result = recall.recall({ scopeKey: SCOPE as PrivacyViewer['scopeKey'], viewer: groupViewer(), text: '登山' });
+    expect(result.hits.some((hit) => hit.atomId === 'u-fts')).toBe(true);
+    expect(result.hits.find((hit) => hit.atomId === 'u-fts')?.paths).toContain('fts');
+    expect(result.debug.paths.map((funnel) => funnel.path).sort()).toEqual([...pathNames()].sort());
+    const fts = result.debug.paths.find((funnel) => funnel.path === 'fts')!;
+    expect(fts.candidates).toBeGreaterThan(0);
+    expect(fts.added).toBeGreaterThan(0);
+    expect(result.debug.final).toBe(result.hits.length);
+  });
+
+  it('WM-03: 热/冷向量两路分别命中，且不依赖 FTS 文本', () => {
+    const { db, recall } = setup();
+    seedAtom(db, { id: 'u-hot', content: 'hot-vector-only' });
+    seedAtom(db, { id: 'u-cold', content: 'cold-vector-only' });
+    const hot = db.prepare('SELECT seq FROM atoms WHERE id = ?').pluck().get('u-hot') as number;
+    const cold = db.prepare('SELECT seq FROM atoms WHERE id = ?').pluck().get('u-cold') as number;
+    insertVector(db, 'vec_atoms_hot', Number(hot), [1, 0, 0, 0]);
+    insertVector(db, 'vec_atoms_cold', Number(cold), [1, 0, 0, 0]);
+
+    const result = recall.recall({
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer: groupViewer(),
+      text: 'vector-query',
+      embedding: new Float32Array([1, 0, 0, 0]),
+    });
+    expect(result.hits.find((hit) => hit.atomId === 'u-hot')?.paths).toContain('hot');
+    expect(result.hits.find((hit) => hit.atomId === 'u-cold')?.paths).toContain('cold');
+  });
+
+  it('WM-03: DAG 1 跳 RELATES 扩展命中邻居原子', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'u-seed', '拿铁咖啡很好喝');
+    seedAtom(db, { id: 'u-neighbor', content: '咖啡豆产自云南' });
+    db.prepare(
+      `INSERT INTO links (src_id, dst_id, relation, scope_key, visibility, created_at)
+       VALUES ('u-seed', 'u-neighbor', 'RELATES', ?, 'group_shared', ?)`,
+    ).run(SCOPE, NOW);
+
+    const result = recall.recall({ scopeKey: SCOPE as PrivacyViewer['scopeKey'], viewer: groupViewer(), text: '拿铁' });
+    const neighbor = result.hits.find((hit) => hit.atomId === 'u-neighbor');
+    expect(neighbor).toBeTruthy();
+    expect(neighbor?.paths).toContain('graph');
+    expect(result.debug.paths.find((funnel) => funnel.path === 'graph')?.added).toBeGreaterThan(0);
+  });
+
+  it('WM-03: member_aliases 别名扩展可召回作者记忆', () => {
+    const { db, recall } = setup();
+    seedAtom(db, { id: 'u1-said', content: '今天很开心', authorId: 'u1' });
+    createPrivacyWall(db).grantMembership({
+      uid: 'u1',
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      alias: '小明',
+      lastSeen: NOW,
+    });
+
+    const result = recall.recall({ scopeKey: SCOPE as PrivacyViewer['scopeKey'], viewer: groupViewer(), text: '小明' });
+    const hit = result.hits.find((item) => item.atomId === 'u1-said');
+    expect(hit?.paths).toContain('alias');
+    expect(result.debug.aliases).toContain('小明');
+  });
+
+  it('WM-03: 别名扩展把同 uid 其他别名并入 FTS，命中正文使用另一称呼的 Claim', () => {
+    const { db, recall } = setup();
+    seedAtom(db, {
+      id: 'claim-nickname',
+      kind: 'claim',
+      content: '明明喜欢拿铁咖啡',
+      subjectKey: 'drink',
+      anchors: ['拿铁'],
+    });
+    indexAtomFts(db, {
+      seq: db.prepare('SELECT seq FROM atoms WHERE id = ?').pluck().get('claim-nickname') as number,
+      content: '明明喜欢拿铁咖啡',
+    });
+    const privacy = createPrivacyWall(db);
+    privacy.grantMembership({
+      uid: 'u1',
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      alias: '小明',
+      lastSeen: NOW,
+    });
+    privacy.grantMembership({
+      uid: 'u1',
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      alias: '明明',
+      lastSeen: NOW,
+    });
+
+    const result = recall.recall({ scopeKey: SCOPE as PrivacyViewer['scopeKey'], viewer: groupViewer(), text: '小明' });
+    const hit = result.hits.find((item) => item.atomId === 'claim-nickname');
+    expect(hit?.paths).toContain('alias');
+    expect(result.debug.aliases).toEqual(expect.arrayContaining(['小明', '明明']));
+    expect(result.debug.aliases).not.toContain('小红');
+  });
+
+  it('WM-03: 私聊 0 额外轮次自动带出授权群记忆，退群后立不可见', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'g-memory', '授权群里的秘密', { scopeKey: 'qq:group:100' });
+    const privacy = createPrivacyWall(db);
+    privacy.grantMembership({
+      uid: 'u1',
+      scopeKey: 'qq:group:100' as PrivacyViewer['scopeKey'],
+      alias: '小明',
+      lastSeen: NOW,
+    });
+
+    const before = recall.recall({
+      scopeKey: 'qq:private:u1' as PrivacyViewer['scopeKey'],
+      viewer: privateViewer('u1'),
+      text: '秘密',
+    });
+    expect(before.hits.some((hit) => hit.atomId === 'g-memory')).toBe(true);
+    expect(before.debug.scopes).toContain('qq:group:100');
+
+    privacy.revokeMembership('u1', 'qq:group:100' as PrivacyViewer['scopeKey']);
+    const after = recall.recall({
+      scopeKey: 'qq:private:u1' as PrivacyViewer['scopeKey'],
+      viewer: privateViewer('u1'),
+      text: '秘密',
+    });
+    expect(after.hits.some((hit) => hit.atomId === 'g-memory')).toBe(false);
+    expect(after.debug.scopes).not.toContain('qq:group:100');
+  });
+
+  it('WM-03: 自动排除存在有效入向 SUPERSEDES 边的旧 Claim', () => {
+    const { db, recall } = setup();
+    const oldSeq = seedAtom(db, {
+      id: 'old-claim',
+      kind: 'claim',
+      content: '旧的事实：用户喜欢拿铁',
+      subjectKey: 'drink',
+      anchors: ['拿铁'],
+    });
+    indexAtomFts(db, { seq: oldSeq, content: '旧的事实：用户喜欢拿铁' });
+    seedAtom(db, {
+      id: 'new-claim',
+      kind: 'claim',
+      content: '新的事实：用户喜欢美式',
+      subjectKey: 'drink',
+      anchors: ['拿铁'],
+    });
+    db.prepare(
+      `INSERT INTO links (src_id, dst_id, relation, scope_key, visibility, created_at)
+       VALUES ('new-claim', 'old-claim', 'SUPERSEDES', ?, 'group_shared', ?)`,
+    ).run(SCOPE, NOW);
+
+    const result = recall.recall({ scopeKey: SCOPE as PrivacyViewer['scopeKey'], viewer: groupViewer(), text: '拿铁' });
+    expect(result.hits.some((hit) => hit.atomId === 'old-claim')).toBe(false);
+    expect(result.debug.supersededDropped).toBeGreaterThan(0);
+  });
+
+  it('WM-03: 字符预算封顶并如实标记 truncated', () => {
+    const { db, recall } = setup();
+    for (let i = 1; i <= 8; i += 1) {
+      seedIndexed(db, `m-${i}`, `共同记忆-${i}`);
+    }
+    const result = recall.recall({
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer: groupViewer(),
+      text: '共同记忆',
+      charBudget: 60,
+    });
+    expect(result.text.length).toBeLessThanOrEqual(60);
+    expect(result.debug.chars).toBeLessThanOrEqual(60);
+    expect(result.debug.truncated).toBe(true);
+    expect(result.debug.final).toBe(result.hits.length);
+    expect(result.debug.paths).toHaveLength(5);
+  });
+
+  it('WM-03: 双路命中去重后合并为同一 hit 并携带多路来源', () => {
+    const { db, recall } = setup();
+    const seq = seedIndexed(db, 'u-dual', '双路命中记忆');
+    insertVector(db, 'vec_atoms_hot', seq, [1, 0, 0, 0]);
+
+    const result = recall.recall({
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer: groupViewer(),
+      text: '双路',
+      embedding: new Float32Array([1, 0, 0, 0]),
+    });
+    const hit = result.hits.find((item) => item.atomId === 'u-dual');
+    expect(hit?.paths).toEqual(expect.arrayContaining(['fts', 'hot']));
+    expect(result.hits.filter((item) => item.atomId === 'u-dual')).toHaveLength(1);
+  });
+
+  it('WM-03: 本地召回确定性且满足 <30ms 预算', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'u-fast', '快速召回测试');
+    const query = { scopeKey: SCOPE as PrivacyViewer['scopeKey'], viewer: groupViewer(), text: '快速' };
+    const runs = [recall.recall(query), recall.recall(query), recall.recall(query)];
+    expect(Math.min(...runs.map((run) => run.debug.ms))).toBeLessThan(30);
+    const firstIds = runs[0]!.hits.map((hit) => hit.atomId);
+    expect(runs[1]!.hits.map((hit) => hit.atomId)).toEqual(firstIds);
+    expect(runs[2]!.hits.map((hit) => hit.atomId)).toEqual(firstIds);
+  });
+  it('WM-03: 同作者改口（无显式 SUPERSEDES）时旧事实退出召回，独立事实不受影响', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'stale-old', '群友A 之前通勤要从城东坐一小时公交', {
+      authorId: 'u1',
+      createdAt: 1_780_272_000_000,
+    });
+    seedIndexed(db, 'stale-new', '群友A 最近搬到城西，通勤还是十分钟', {
+      authorId: 'u1',
+      createdAt: 1_794_700_800_000,
+    });
+    // 同作者但主题不同（不含变更语义）：不应被连带删除。
+    seedIndexed(db, 'keep-me', '群友A 通勤时喜欢听民谣', { authorId: 'u1', createdAt: 1_780_272_000_000 });
+
+    const result = recall.recall({
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer: groupViewer(),
+      text: '通勤',
+      limit: 20,
+    });
+    const ids = result.hits.map((hit) => hit.atomId);
+    expect(ids).toContain('stale-new');
+    expect(ids).toContain('keep-me');
+    expect(ids).not.toContain('stale-old');
+  });
+
+  it('WM-03: 跨作者的相似表述不触发冲突删除（隐私边界优先）', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'a-old', '群友A 的车以前是白色', { authorId: 'u1', createdAt: 1_780_272_000_000 });
+    seedIndexed(db, 'b-new', '群友B 的车现在换成了蓝色', { authorId: 'u2', createdAt: 1_794_700_800_000 });
+
+    const result = recall.recall({
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer: groupViewer(),
+      text: '车',
+      limit: 20,
+    });
+    const ids = result.hits.map((hit) => hit.atomId);
+    expect(ids).toContain('a-old');
+    expect(ids).toContain('b-new');
+  });
+
+  it('WM-03: 首条命中超过字符预算时截断返回，绝不空手而归', () => {
+    const { db, recall } = setup();
+    const longSeq = seedIndexed(db, 'long-first', '拿铁'.repeat(1201));
+    seedIndexed(db, 'short-second', '无关日程');
+
+    const result = recall.recall({
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer: groupViewer(),
+      text: '拿铁',
+      charBudget: 2000,
+      limit: 2,
+    });
+    expect(result.hits.length).toBeGreaterThan(0);
+    expect(result.hits[0]?.seq).toBe(longSeq);
+    expect(result.text.length).toBe(2000);
+    expect(result.text.startsWith(`[${longSeq}]`)).toBe(true);
+    expect(result.debug.truncated).toBe(true);
+  });
+
+  it('WM-03: 同作者冲突消解按 scope_key + author_id 分组，不跨作用域误删', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'group-old', '群友A 之前通勤坐公交', {
+      scopeKey: SCOPE,
+      authorId: 'u1',
+      createdAt: NOW - 1000,
+    });
+    seedIndexed(db, 'private-new', '群友A 现在通勤骑自行车', {
+      scopeKey: 'qq:private:u1',
+      visibility: 'private',
+      authorId: 'u1',
+      createdAt: NOW,
+    });
+    createPrivacyWall(db).grantMembership({
+      uid: 'u1',
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      alias: '小明',
+      lastSeen: NOW,
+    });
+
+    const result = recall.recall({
+      scopeKey: 'qq:private:u1' as PrivacyViewer['scopeKey'],
+      viewer: privateViewer('u1'),
+      text: '通勤',
+      limit: 20,
+    });
+    const ids = result.hits.map((hit) => hit.atomId);
+    expect(ids).toContain('group-old');
+    expect(ids).toContain('private-new');
+  });
+
+  it('WM-03: 别名扩展遵守 30 天 TTL、LIMIT 200 且忽略单字符别名', () => {
+    const { db, recall } = setup();
+    seedAtom(db, { id: 'u1-alias-memory', content: '别名旧记忆', authorId: 'u1' });
+    const privacy = createPrivacyWall(db);
+    privacy.grantMembership({
+      uid: 'u1',
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      alias: '小明',
+      lastSeen: NOW - 31 * 24 * 60 * 60 * 1000,
+    });
+    privacy.grantMembership({
+      uid: 'u1',
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      alias: '明',
+      lastSeen: NOW,
+    });
+
+    const expired = recall.recall({
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer: groupViewer(),
+      text: '小明',
+    });
+    expect(expired.debug.aliases).toEqual([]);
+    const short = recall.recall({
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer: groupViewer(),
+      text: '明',
+    });
+    expect(short.debug.aliases).toEqual([]);
+  });
+
+});

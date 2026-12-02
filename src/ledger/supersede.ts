@@ -1,0 +1,380 @@
+import { randomUUID } from 'node:crypto';
+import type { Database } from 'better-sqlite3';
+import type {
+  AtomKind,
+  AtomRecord,
+  FollowupDirective,
+  LinkRecord,
+  LinkRelation,
+  SenderRole,
+  SupersedeInput,
+  SupersedeResult,
+  SupersedeRollbackResult,
+  Visibility,
+} from '../contracts.ts';
+import {
+  archiveAtomVector,
+  indexAtomFts,
+  removeAtomFts,
+  restoreAtomVector,
+  segmentForFts,
+} from './indexes.ts';
+
+/**
+ * 确定性 SUPERSEDES 硬更替。
+ *
+ * 规则（不可被模型自由发挥）：
+ * 1. 候选必须与新 Claim 同 `scope_key`、同 `visibility`、同 `subject_key` 且活跃；
+ * 2. 剔除主体词、停用词与纯数字后，新旧锚点**交集非空**（`|新 ∩ 旧| >= 1`）即命中；
+ *    真实更新必然引入新词，禁止使用子集判定；
+ * 3. 显式 `targetAtomId` 表示调用方已完成判定，跳过锚点启发式直接更替；
+ * 4. 命中后写入 `new -> old` 的 SUPERSEDES 边；触发器自动置 `old.is_active = 0`；
+ * 5. 被更替 Claim 立即从活跃 FTS 索引删除，并从 `vec_atoms_hot` 与 `vec_atoms_cold`
+ *    **双双删除**；原始向量字节归档到 `atom_embeddings`（回滚零 embedding 成本）；
+ * 6. 原文、DERIVED_FROM 证据链与 meta 一律保留；
+ * 7. 删除 SUPERSEDES 边（回滚）时恢复活跃态并重建 FTS/热向量索引。
+ *
+ * 多候选时取 `seq` 最大（最近）的活跃 Claim，保证确定性。
+ */
+
+const ANCHOR_STOPWORDS = new Set([
+  '的', '了', '吗', '呢', '啊', '吧', '呀', '哦', '嘛', '在', '是', '我', '你', '他', '她', '它',
+  '这', '那', '有', '就', '都', '也', '很', '和', '与', '着', '过', '把', '被', '给', '到', '说',
+  '去', '来', '个', '不', '没', '太',
+  'the', 'a', 'an', 'is', 'are', 'was', 'were', 'to', 'of', 'and', 'or', 'in', 'on', 'at', 'for',
+  'with',
+]);
+
+interface AtomRow {
+  seq: number;
+  id: string;
+  kind: AtomKind;
+  scope_key: string;
+  visibility: Visibility;
+  adapter_id: string | null;
+  content: string;
+  subject_key: string | null;
+  anchors: string;
+  author_id: string | null;
+  author_name: string | null;
+  sender_role: SenderRole | null;
+  message_id: string | null;
+  enriched_text: string | null;
+  media_sha256: string | null;
+  directive_json: string | null;
+  meta: string;
+  is_active: number;
+  superseded_at: number | null;
+  created_at: number;
+}
+
+interface LinkRow {
+  seq: number;
+  src_id: string;
+  dst_id: string;
+  relation: LinkRelation;
+  scope_key: string;
+  visibility: Visibility;
+  weight: number;
+  evidence: string | null;
+  meta: string;
+  created_at: number;
+}
+
+function parseObject(raw: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseDirective(raw: string | null): FollowupDirective | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && (parsed as { kind?: unknown }).kind === 'followup') {
+      return parsed as FollowupDirective;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function toAtomRecord(row: AtomRow): AtomRecord {
+  const directive = parseDirective(row.directive_json);
+  return {
+    seq: row.seq,
+    id: row.id,
+    kind: row.kind,
+    scopeKey: row.scope_key as AtomRecord['scopeKey'],
+    visibility: row.visibility,
+    ...(row.adapter_id ? { adapterId: row.adapter_id } : {}),
+    content: row.content,
+    ...(row.subject_key ? { subjectKey: row.subject_key } : {}),
+    anchors: row.anchors ? row.anchors.split(/\s+/).filter(Boolean) : [],
+    ...(row.author_id ? { authorId: row.author_id } : {}),
+    ...(row.author_name ? { authorName: row.author_name } : {}),
+    ...(row.sender_role ? { senderRole: row.sender_role } : {}),
+    ...(row.message_id ? { messageId: row.message_id } : {}),
+    ...(row.enriched_text ? { enrichedText: row.enriched_text } : {}),
+    ...(row.media_sha256 ? { mediaSha256: row.media_sha256 } : {}),
+    ...(directive ? { directive } : {}),
+    meta: parseObject(row.meta),
+    isActive: row.is_active === 1,
+    ...(row.superseded_at !== null ? { supersededAt: row.superseded_at } : {}),
+    createdAt: row.created_at,
+  };
+}
+
+function toLinkRecord(row: LinkRow): LinkRecord {
+  return {
+    seq: row.seq,
+    srcId: row.src_id,
+    dstId: row.dst_id,
+    relation: row.relation,
+    scopeKey: row.scope_key as LinkRecord['scopeKey'],
+    visibility: row.visibility,
+    weight: row.weight,
+    ...(row.evidence ? { evidence: row.evidence } : {}),
+    meta: parseObject(row.meta),
+    createdAt: row.created_at,
+  };
+}
+
+function getAtomRow(db: Database, id: string): AtomRow | undefined {
+  return db.prepare('SELECT * FROM atoms WHERE id = ?').get(id) as AtomRow | undefined;
+}
+
+function getLinkRow(db: Database, seq: number): LinkRow | undefined {
+  return db.prepare('SELECT * FROM links WHERE seq = ?').get(seq) as LinkRow | undefined;
+}
+
+function normalizeToken(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+function subjectTokens(subjectKey: string): Set<string> {
+  const tokens = new Set<string>();
+  for (const part of subjectKey.split(/[^\p{L}\p{N}]+/u)) {
+    const token = normalizeToken(part);
+    if (token) tokens.add(token);
+  }
+  return tokens;
+}
+
+/** 剔除主体词、停用词与纯数字后的锚点词（保持输入顺序、去重）。 */
+function meaningfulAnchors(anchors: readonly string[], subjectKey: string): string[] {
+  const subjects = subjectTokens(subjectKey);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of anchors) {
+    const token = normalizeToken(raw);
+    if (!token || seen.has(token)) continue;
+    if (/^\d+$/.test(token)) continue;
+    if (ANCHOR_STOPWORDS.has(token)) continue;
+    if (subjects.has(token)) continue;
+    seen.add(token);
+    out.push(token);
+  }
+  return out;
+}
+
+function normalizeAnchors(input: SupersedeInput): string[] {
+  const provided = input.anchors && input.anchors.length > 0
+    ? input.anchors
+    : segmentForFts(input.content).split(/\s+/);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of provided) {
+    const token = normalizeToken(raw);
+    if (!token || seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
+  }
+  return out;
+}
+
+function findSupersedeTarget(
+  db: Database,
+  input: SupersedeInput,
+  anchors: readonly string[],
+): AtomRow | undefined {
+  if (input.targetAtomId) {
+    const row = getAtomRow(db, input.targetAtomId);
+    if (!row) throw new Error(`SUPERSEDES target not found: ${input.targetAtomId}`);
+    if (row.kind !== 'claim') throw new Error(`SUPERSEDES target must be a claim: ${input.targetAtomId}`);
+    if (row.scope_key !== input.scopeKey || row.visibility !== input.visibility) {
+      throw new Error(`SUPERSEDES target scope/visibility mismatch: ${input.targetAtomId}`);
+    }
+    if (row.subject_key !== input.subjectKey) {
+      throw new Error(`SUPERSEDES target subject mismatch: ${input.targetAtomId}`);
+    }
+    return row.is_active === 1 ? row : undefined;
+  }
+
+  const wanted = meaningfulAnchors(anchors, input.subjectKey);
+  if (wanted.length === 0) return undefined;
+  const wantedSet = new Set(wanted);
+  const rows = db
+    .prepare(
+      `SELECT * FROM atoms
+       WHERE kind = 'claim' AND is_active = 1
+         AND scope_key = ? AND visibility = ? AND subject_key = ?
+       ORDER BY seq DESC`,
+    )
+    .all(input.scopeKey, input.visibility, input.subjectKey) as AtomRow[];
+  for (const row of rows) {
+    const existing = meaningfulAnchors(row.anchors.split(/\s+/).filter(Boolean), input.subjectKey);
+    if (existing.some((token) => wantedSet.has(token))) return row;
+  }
+  return undefined;
+}
+
+function insertLink(
+  db: Database,
+  input: {
+    srcId: string;
+    dstId: string;
+    relation: LinkRelation;
+    scopeKey: string;
+    visibility: Visibility;
+    evidence?: string;
+    createdAt: number;
+  },
+): LinkRecord {
+  const info = db
+    .prepare(
+      `INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, evidence, meta, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, '{}', ?)`,
+    )
+    .run(
+      input.srcId,
+      input.dstId,
+      input.relation,
+      input.scopeKey,
+      input.visibility,
+      input.evidence ?? null,
+      input.createdAt,
+    );
+  const inserted = info.changes > 0 ? getLinkRow(db, Number(info.lastInsertRowid)) : undefined;
+  const existing = inserted ?? db.prepare(
+    `SELECT * FROM links WHERE src_id = ? AND dst_id = ? AND relation = ?`,
+  ).get(input.srcId, input.dstId, input.relation) as LinkRow | undefined;
+  if (!existing) throw new Error('failed to insert ledger link');
+  return toLinkRecord(existing);
+}
+
+export function applySupersede(db: Database, input: SupersedeInput): SupersedeResult {
+  if (!input.content.trim()) throw new Error('SUPERSEDES content must not be empty');
+  if (!input.subjectKey.trim()) throw new Error('SUPERSEDES subjectKey must not be empty');
+
+  const run = db.transaction((): SupersedeResult => {
+    const anchors = normalizeAnchors(input);
+    const createdAt = input.createdAt ?? Date.now();
+    const claimId = input.newClaimId ?? `claim-${randomUUID()}`;
+    const target = findSupersedeTarget(db, input, anchors);
+
+    db.prepare(
+      `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at)
+       VALUES (?, 'claim', ?, ?, ?, ?, ?, '{}', ?)`,
+    ).run(
+      claimId,
+      input.scopeKey,
+      input.visibility,
+      input.content,
+      input.subjectKey,
+      anchors.join(' '),
+      createdAt,
+    );
+
+    const edges: LinkRecord[] = [];
+    let superseded: AtomRecord[] = [];
+    if (target) {
+      removeAtomFts(db, target.seq);
+      archiveAtomVector(db, target.seq);
+      edges.push(
+        insertLink(db, {
+          srcId: claimId,
+          dstId: target.id,
+          relation: 'SUPERSEDES',
+          scopeKey: input.scopeKey,
+          visibility: input.visibility,
+          ...(input.evidence ? { evidence: input.evidence } : {}),
+          createdAt,
+        }),
+      );
+      const refreshed = getAtomRow(db, target.id);
+      superseded = refreshed ? [toAtomRecord(refreshed)] : [];
+    }
+
+    for (const sourceId of input.sourceAtomIds ?? []) {
+      const exists = db
+        .prepare('SELECT 1 AS hit FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ?')
+        .get(sourceId, input.scopeKey, input.visibility);
+      if (!exists || sourceId === claimId) continue;
+      insertLink(db, {
+        srcId: claimId,
+        dstId: sourceId,
+        relation: 'DERIVED_FROM',
+        scopeKey: input.scopeKey,
+        visibility: input.visibility,
+        ...(input.evidence ? { evidence: input.evidence } : {}),
+        createdAt,
+      });
+    }
+
+    const claimRow = getAtomRow(db, claimId);
+    if (!claimRow) throw new Error('failed to write supersede claim');
+    // 新 claim 必须在同一事务内进 FTS：否则 supersede 产生的事实会"存在但检索不到"。
+    indexAtomFts(db, { seq: claimRow.seq, content: input.content });
+    return { claim: toAtomRecord(claimRow), superseded, edges };
+  });
+
+  return run();
+}
+
+export function rollbackSupersede(db: Database, edgeSeq: number): SupersedeRollbackResult {
+  const run = db.transaction((): SupersedeRollbackResult => {
+    const edge = getLinkRow(db, edgeSeq);
+    if (!edge || edge.relation !== 'SUPERSEDES') {
+      return { edgeSeq, restored: false, ftsRestored: false, vecRestored: false };
+    }
+
+    const target = getAtomRow(db, edge.dst_id);
+    db.prepare('DELETE FROM links WHERE seq = ?').run(edgeSeq);
+    if (!target) {
+      return { edgeSeq, restored: true, ftsRestored: false, vecRestored: false };
+    }
+
+    const refreshed = getAtomRow(db, target.id);
+    if (refreshed?.is_active !== 1) {
+      return {
+        edgeSeq,
+        restored: true,
+        restoredAtomId: target.id,
+        ftsRestored: false,
+        vecRestored: false,
+      };
+    }
+    indexAtomFts(db, {
+      seq: target.seq,
+      content: target.content,
+      ...(target.enriched_text ? { enrichedText: target.enriched_text } : {}),
+    });
+    const vecRestored = restoreAtomVector(db, target.seq);
+    return {
+      edgeSeq,
+      restored: true,
+      restoredAtomId: target.id,
+      ftsRestored: true,
+      vecRestored,
+    };
+  });
+
+  return run();
+}

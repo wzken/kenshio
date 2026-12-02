@@ -1,0 +1,570 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  ChatRequest,
+  DistillBudgetSnapshot,
+  DistillClaimDraft,
+  DistillCoreBlockDraft,
+  DistillOutput,
+  DistillRelationDraft,
+  DistillResult,
+  DistillSupersedeDraft,
+  Distiller,
+  DistillerOptions,
+  LlmUsage,
+  ScopeKey,
+  Visibility,
+} from '../contracts.ts';
+import { indexAtomFts, segmentForFts } from './indexes.ts';
+import { SAFE_SCOPE_KEY_RE } from './privacy.ts';
+import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
+import { applySupersede } from './supersede.ts';
+
+/**
+ * 单一云端 Distiller：
+ * - UTC 日预算持久化（distill_budget），耗尽后 fail-closed；
+ * - 游标持久化（distill_cursor），只有 JSON 合法且写库成功才推进；
+ * - 非法 JSON / 结构错误写 distill_backoff 指数退避；
+ * - 一次产出 Claim + RELATES + SUPERSEDES（DERIVED_FROM）并低频刷新 core_blocks。
+ */
+
+const DEFAULT_DAILY_BUDGET = 200_000;
+const DEFAULT_BATCH_SIZE = 10;
+const DEFAULT_BACKOFF_BASE_MS = 60_000;
+const DEFAULT_CORE_REFRESH_MS = 6 * 60 * 60 * 1000;
+const MAX_BACKOFF_MS = 24 * 60 * 60 * 1000;
+
+interface UtteranceRow {
+  seq: number;
+  id: string;
+  content: string;
+  scope_key: string;
+  visibility: Visibility;
+  created_at: number;
+}
+
+interface BackoffRow {
+  attempts: number;
+  next_at: number;
+  last_error: string | null;
+}
+
+function utcDay(now: number): string {
+  return new Date(now).toISOString().slice(0, 10);
+}
+
+function scopeVisibility(scopeKey: string): Visibility {
+  // fail-closed：无法解析的 scopeKey 绝不能落成 `public`（那等于跨域广播）。
+  if (!SAFE_SCOPE_KEY_RE.test(String(scopeKey))) {
+    throw new Error(`Invalid scopeKey for distillation: ${String(scopeKey)}`);
+  }
+  if (scopeKey.includes(':private:')) return 'private';
+  return 'group_shared';
+}
+
+function normalizeAnchors(anchors: readonly string[] | undefined, content: string): string[] {
+  const raw = anchors && anchors.length > 0 ? anchors : segmentForFts(content).split(/\s+/);
+  return [...new Set(raw.map((anchor) => anchor.trim().toLowerCase()).filter(Boolean))];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseOutput(text: string): DistillOutput | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+
+  const output: {
+    claims: DistillClaimDraft[];
+    relations: DistillRelationDraft[];
+    supersedes: DistillSupersedeDraft[];
+    coreBlocks: DistillCoreBlockDraft[];
+  } = { claims: [], relations: [], supersedes: [], coreBlocks: [] };
+
+  const readArray = (name: keyof DistillOutput): unknown[] | undefined => {
+    const value = parsed[name];
+    if (value === undefined) return [];
+    if (!Array.isArray(value)) return undefined;
+    return value;
+  };
+
+  const claims = readArray('claims');
+  const relations = readArray('relations');
+  const supersedes = readArray('supersedes');
+  const coreBlocks = readArray('coreBlocks');
+  if (!claims || !relations || !supersedes || !coreBlocks) return undefined;
+
+  for (const item of claims) {
+    if (!isRecord(item) || typeof item.content !== 'string' || typeof item.subjectKey !== 'string') {
+      return undefined;
+    }
+    if (!item.content.trim() || !item.subjectKey.trim()) return undefined;
+    const sourceSeqs = Array.isArray(item.sourceSeqs)
+      ? item.sourceSeqs.filter(
+          (value): value is number =>
+            typeof value === 'number' && Number.isSafeInteger(value) && value > 0,
+        )
+      : [];
+    const confidence =
+      typeof item.confidence === 'number' && !Number.isNaN(item.confidence)
+        ? Math.min(1, Math.max(0, item.confidence))
+        : undefined;
+    output.claims.push({
+      content: item.content,
+      subjectKey: item.subjectKey,
+      ...(Array.isArray(item.anchors)
+        ? { anchors: item.anchors.filter((value): value is string => typeof value === 'string') }
+        : {}),
+      ...(sourceSeqs.length > 0 ? { sourceSeqs } : {}),
+      ...(confidence !== undefined ? { confidence } : {}),
+    });
+  }
+
+  for (const item of relations) {
+    if (
+      !isRecord(item) ||
+      typeof item.srcAtomId !== 'string' ||
+      typeof item.dstAtomId !== 'string'
+    ) {
+      return undefined;
+    }
+    output.relations.push({
+      srcAtomId: item.srcAtomId,
+      dstAtomId: item.dstAtomId,
+      ...(typeof item.evidence === 'string' ? { evidence: item.evidence } : {}),
+      ...(typeof item.weight === 'number' ? { weight: item.weight } : {}),
+    });
+  }
+
+  for (const item of supersedes) {
+    if (!isRecord(item) || typeof item.content !== 'string' || typeof item.subjectKey !== 'string') {
+      return undefined;
+    }
+    if (!item.content.trim() || !item.subjectKey.trim()) return undefined;
+    const sourceSeqs = Array.isArray(item.sourceSeqs)
+      ? item.sourceSeqs.filter(
+          (value): value is number =>
+            typeof value === 'number' && Number.isSafeInteger(value) && value > 0,
+        )
+      : [];
+    output.supersedes.push({
+      content: item.content,
+      subjectKey: item.subjectKey,
+      ...(typeof item.targetAtomId === 'string' ? { targetAtomId: item.targetAtomId } : {}),
+      ...(Array.isArray(item.anchors)
+        ? { anchors: item.anchors.filter((value): value is string => typeof value === 'string') }
+        : {}),
+      ...(sourceSeqs.length > 0 ? { sourceSeqs } : {}),
+    });
+  }
+
+  for (const item of coreBlocks) {
+    if (
+      !isRecord(item) ||
+      typeof item.key !== 'string' ||
+      typeof item.label !== 'string' ||
+      typeof item.content !== 'string'
+    ) {
+      return undefined;
+    }
+    output.coreBlocks.push({
+      key: item.key,
+      label: item.label,
+      content: item.content,
+      ...(item.visibility === 'public' ||
+      item.visibility === 'group_shared' ||
+      item.visibility === 'private'
+        ? { visibility: item.visibility }
+        : {}),
+    });
+  }
+
+  return output;
+}
+
+export function createDistiller(options: DistillerOptions): Distiller {
+  const { db, llm } = options;
+  const nowFn = options.now ?? (() => Date.now());
+  const dailyBudget = Math.max(0, Math.floor(options.dailyTokenBudget ?? DEFAULT_DAILY_BUDGET));
+  const batchSize = Math.max(1, Math.floor(options.batchSize ?? DEFAULT_BATCH_SIZE));
+  const backoffBase = Math.max(1, Math.floor(options.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS));
+  const coreRefreshMs = Math.max(0, Math.floor(options.coreBlockRefreshMs ?? DEFAULT_CORE_REFRESH_MS));
+  const inFlightScopes = new Set<string>();
+
+  function budgetSnapshot(now: number): DistillBudgetSnapshot {
+    const day = utcDay(now);
+    const row = db.prepare('SELECT tokens FROM distill_budget WHERE day = ?').get(day) as
+      | { tokens: number }
+      | undefined;
+    const spent = row?.tokens ?? 0;
+    return { day, limit: dailyBudget, spent, remaining: Math.max(0, dailyBudget - spent) };
+  }
+
+  function recordUsage(now: number, usage: LlmUsage | undefined): number {
+    const promptTokens =
+      usage && Number.isFinite(usage.promptTokens) ? Math.max(0, Math.floor(usage.promptTokens)) : 0;
+    const completionTokens =
+      usage && Number.isFinite(usage.completionTokens)
+        ? Math.max(0, Math.floor(usage.completionTokens))
+        : 0;
+    const tokens = promptTokens + completionTokens;
+    if (tokens === 0) return 0;
+    const day = utcDay(now);
+    db.prepare(
+      `INSERT INTO distill_budget (day, tokens, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(day) DO UPDATE SET
+         tokens = distill_budget.tokens + excluded.tokens,
+         updated_at = excluded.updated_at`,
+    ).run(day, tokens, now);
+    return tokens;
+  }
+
+  function readCursor(scopeKey: string): number {
+    const row = db
+      .prepare('SELECT last_seq FROM distill_cursor WHERE scope_key = ?')
+      .get(scopeKey) as { last_seq: number } | undefined;
+    return row?.last_seq ?? 0;
+  }
+
+  function writeCursor(scopeKey: string, lastSeq: number, now: number): void {
+    db.prepare(
+      `INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)
+       ON CONFLICT(scope_key) DO UPDATE SET
+         last_seq = excluded.last_seq,
+         updated_at = excluded.updated_at`,
+    ).run(scopeKey, lastSeq, now);
+  }
+
+  function readBackoff(scopeKey: string): BackoffRow | undefined {
+    return db
+      .prepare('SELECT attempts, next_at, last_error FROM distill_backoff WHERE scope_key = ?')
+      .get(scopeKey) as BackoffRow | undefined;
+  }
+
+  function recordBackoff(
+    scopeKey: string,
+    now: number,
+    error: string,
+  ): { attempts: number; nextAt: number } {
+    const previous = readBackoff(scopeKey);
+    const attempts = (previous?.attempts ?? 0) + 1;
+    const exponent = Math.min(30, Math.max(0, attempts - 1));
+    const delay = Math.min(MAX_BACKOFF_MS, backoffBase * 2 ** exponent);
+    const nextAt = now + delay;
+    db.prepare(
+      `INSERT INTO distill_backoff (scope_key, attempts, next_at, last_error, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(scope_key) DO UPDATE SET
+         attempts = excluded.attempts,
+         next_at = excluded.next_at,
+         last_error = excluded.last_error,
+         updated_at = excluded.updated_at`,
+    ).run(scopeKey, attempts, nextAt, error, now);
+    return { attempts, nextAt };
+  }
+
+  function sourceAtomIds(
+    scopeKey: string,
+    visibility: Visibility,
+    seqs: readonly number[] | undefined,
+  ): string[] {
+    if (!seqs || seqs.length === 0) return [];
+    const rows = db
+      .prepare(
+        `SELECT id FROM atoms
+         WHERE seq IN (${seqs.map(() => '?').join(', ')})
+           AND scope_key = ? AND visibility = ?`,
+      )
+      .all(...seqs, scopeKey, visibility) as Array<{ id: string }>;
+    return rows.map((row) => row.id);
+  }
+
+  function insertRelation(
+    scopeKey: string,
+    visibility: Visibility,
+    relation: { srcAtomId: string; dstAtomId: string; evidence?: string; weight?: number },
+    now: number,
+  ): boolean {
+    if (relation.srcAtomId === relation.dstAtomId) return false;
+    const exists = (id: string) =>
+      Boolean(
+        db
+          .prepare('SELECT 1 AS hit FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ?')
+          .get(id, scopeKey, visibility),
+      );
+    if (!exists(relation.srcAtomId) || !exists(relation.dstAtomId)) return false;
+    const weight =
+      typeof relation.weight === 'number' && Number.isFinite(relation.weight) ? relation.weight : 1;
+    const info = db
+      .prepare(
+        `INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, weight, evidence, meta, created_at)
+         VALUES (?, ?, 'RELATES', ?, ?, ?, ?, '{}', ?)`,
+      )
+      .run(
+        relation.srcAtomId,
+        relation.dstAtomId,
+        scopeKey,
+        visibility,
+        weight,
+        relation.evidence ?? null,
+        now,
+      );
+    return info.changes > 0;
+  }
+
+  function applyCoreBlocks(
+    scopeKey: string,
+    visibility: Visibility,
+    blocks: readonly DistillCoreBlockDraft[],
+    now: number,
+  ): number {
+    if (blocks.length === 0) return 0;
+    const refreshKey = `distill:core-refresh:${scopeKey}`;
+    const last = Number(getLedgerMeta(db, refreshKey) ?? 0);
+    if (last > 0 && now - last < coreRefreshMs) return 0;
+    const upsert = db.prepare(
+      `INSERT INTO core_blocks (scope_key, key, visibility, label, content, revision, updated_at, meta)
+       VALUES (?, ?, ?, ?, ?, 1, ?, '{}')
+       ON CONFLICT(scope_key, key) DO UPDATE SET
+         visibility = excluded.visibility,
+         label = excluded.label,
+         content = excluded.content,
+         revision = core_blocks.revision + 1,
+         updated_at = excluded.updated_at`,
+    );
+    let applied = 0;
+    for (const block of blocks) {
+      upsert.run(
+        scopeKey,
+        block.key,
+        visibility,
+        block.label,
+        block.content,
+        now,
+      );
+      applied += 1;
+    }
+    setLedgerMetaValue(db, refreshKey, String(now), now);
+    return applied;
+  }
+
+  function insertClaim(
+    scopeKey: string,
+    visibility: Visibility,
+    claim: DistillClaimDraft,
+    now: number,
+  ): string {
+    const id = `dclaim-${randomUUID()}`;
+    db.prepare(
+      `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at)
+       VALUES (?, 'claim', ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      scopeKey,
+      visibility,
+      claim.content,
+      claim.subjectKey,
+      normalizeAnchors(claim.anchors, claim.content).join(' '),
+      JSON.stringify({ distilled: true, ...(claim.confidence !== undefined ? { confidence: claim.confidence } : {}) }),
+      now,
+    );
+    const seq = Number(
+      (db.prepare('SELECT seq FROM atoms WHERE id = ?').get(id) as { seq: number }).seq,
+    );
+    indexAtomFts(db, { seq, content: claim.content });
+    for (const sourceId of sourceAtomIds(scopeKey, visibility, claim.sourceSeqs)) {
+      db.prepare(
+        `INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, meta, created_at)
+         VALUES (?, ?, 'DERIVED_FROM', ?, ?, '{}', ?)`,
+      ).run(id, sourceId, scopeKey, visibility, now);
+    }
+    return id;
+  }
+
+  const distiller: Distiller = {
+    budget(): DistillBudgetSnapshot {
+      return budgetSnapshot(nowFn());
+    },
+
+    async distill(scopeKey: ScopeKey): Promise<DistillResult> {
+      const now = nowFn();
+      const emptyBudget = budgetSnapshot(now);
+      const base = {
+        processed: 0,
+        claims: 0,
+        relations: 0,
+        supersedes: 0,
+        coreBlocks: 0,
+        tokensUsed: 0,
+        budget: emptyBudget,
+      };
+      // 入口先做 scope 合法性校验：非法 scope 一律拒绝写入并告警，绝不 fail-open 成 public。
+      if (!SAFE_SCOPE_KEY_RE.test(String(scopeKey ?? ''))) {
+        console.warn('[distiller] 非法 scopeKey，已拒绝蒸馏（fail-closed）', {
+          scopeKey: String(scopeKey ?? ''),
+        });
+        return { ok: false, error: `invalid scopeKey: ${String(scopeKey ?? '')}`, ...base };
+      }
+      if (inFlightScopes.has(scopeKey)) {
+        return { ok: false, error: `distillation already in flight: ${scopeKey}`, ...base };
+      }
+      inFlightScopes.add(scopeKey);
+      try {
+        const cursor = readCursor(scopeKey);
+        const pending = db
+          .prepare(
+            `SELECT seq, id, content, scope_key, visibility, created_at FROM atoms
+             WHERE kind = 'utterance' AND scope_key = ? AND seq > ?
+             ORDER BY seq ASC LIMIT ?`,
+          )
+          .all(scopeKey, cursor, batchSize) as UtteranceRow[];
+        if (pending.length === 0) {
+          return { ok: true, skipped: 'empty', ...base };
+        }
+
+        const backoff = readBackoff(scopeKey);
+        if (backoff && backoff.next_at > now) {
+          return {
+            ok: false,
+            skipped: 'backoff',
+            retryAt: backoff.next_at,
+            ...base,
+          };
+        }
+        if (emptyBudget.spent >= emptyBudget.limit) {
+          return { ok: false, skipped: 'budget', ...base };
+        }
+
+        const request: ChatRequest = {
+          task: 'distill',
+          sessionId: `distill:${scopeKey}`,
+          messages: [
+            {
+              role: 'system',
+              content:
+                '你是记忆蒸馏器。只输出 JSON：{"claims":[{"content":string,"subjectKey":string,"anchors":string[],"sourceSeqs":number[]}],' +
+                '"relations":[{"srcAtomId":string,"dstAtomId":string,"evidence":string}],' +
+                '"supersedes":[{"content":string,"subjectKey":string,"anchors":string[],"targetAtomId":string,"sourceSeqs":number[]}],' +
+                '"coreBlocks":[{"key":string,"label":string,"content":string}]}。不要输出 Markdown。',
+            },
+            {
+              role: 'user',
+              content: pending.map((row) => `[${row.seq}] ${row.content}`).join('\n'),
+            },
+          ],
+          ...(options.model ? { model: options.model } : {}),
+        };
+
+        let responseText: string;
+        let usage: LlmUsage | undefined;
+        try {
+          const response = await llm.chat(request);
+          responseText = response.text;
+          usage = response.usage;
+        } catch (err) {
+          const error = err instanceof Error ? err.message : String(err);
+          const backoffState = recordBackoff(scopeKey, now, error);
+          return {
+            ok: false,
+            error,
+            retryAt: backoffState.nextAt,
+            ...base,
+            budget: budgetSnapshot(now),
+          };
+        }
+
+        const tokensUsed = recordUsage(now, usage);
+        const budget = budgetSnapshot(now);
+        const output = parseOutput(responseText);
+        if (!output) {
+          const backoffState = recordBackoff(scopeKey, now, 'invalid distill JSON');
+          return {
+            ok: false,
+            error: 'invalid distill JSON',
+            retryAt: backoffState.nextAt,
+            ...base,
+            tokensUsed,
+            budget,
+          };
+        }
+
+        const visibility = scopeVisibility(scopeKey);
+        const lastSeq = pending[pending.length - 1]!.seq;
+        try {
+          const applied = db.transaction(() => {
+            let claims = 0;
+            for (const claim of output.claims ?? []) {
+              insertClaim(scopeKey, visibility, claim, now);
+              claims += 1;
+            }
+
+            let relations = 0;
+            for (const relation of output.relations ?? []) {
+              if (insertRelation(scopeKey, visibility, relation, now)) relations += 1;
+            }
+
+            let supersedes = 0;
+            for (const supersede of output.supersedes ?? []) {
+              try {
+                const result = applySupersede(db, {
+                  scopeKey: scopeKey,
+                  visibility,
+                  content: supersede.content,
+                  subjectKey: supersede.subjectKey,
+                  anchors: normalizeAnchors(supersede.anchors, supersede.content),
+                  sourceAtomIds: sourceAtomIds(scopeKey, visibility, supersede.sourceSeqs),
+                  ...(supersede.targetAtomId ? { targetAtomId: supersede.targetAtomId } : {}),
+                  createdAt: now,
+                });
+                if (result.edges.length > 0) supersedes += 1;
+              } catch (err) {
+                console.warn('[distiller] 跳过无效 SUPERSEDES 目标，批次继续', {
+                  scopeKey,
+                  targetAtomId: supersede.targetAtomId ?? '',
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
+
+            const coreBlocks = applyCoreBlocks(scopeKey, visibility, output.coreBlocks ?? [], now);
+            writeCursor(scopeKey, lastSeq, now);
+            db.prepare('DELETE FROM distill_backoff WHERE scope_key = ?').run(scopeKey);
+            return { claims, relations, supersedes, coreBlocks };
+          })();
+
+          return {
+            ok: true,
+            processed: pending.length,
+            cursor: lastSeq,
+            claims: applied.claims,
+            relations: applied.relations,
+            supersedes: applied.supersedes,
+            coreBlocks: applied.coreBlocks,
+            tokensUsed,
+            budget,
+          };
+        } catch (err) {
+          const error = err instanceof Error ? err.message : String(err);
+          const backoffState = recordBackoff(scopeKey, now, error);
+          return {
+            ok: false,
+            error,
+            retryAt: backoffState.nextAt,
+            ...base,
+            tokensUsed,
+            budget,
+          };
+        }
+      } finally {
+        inFlightScopes.delete(scopeKey);
+      }
+    },
+  };
+
+  return distiller;
+}

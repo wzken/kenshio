@@ -1,0 +1,112 @@
+# syntax=docker/dockerfile:1.7
+#
+# Kenshio production image (Node 22 LTS; engines require >=22.18.0).
+#
+# Targets:
+#   slim (default)  runtime only; bge-m3 weights download to data/models on first use
+#   full            slim + baked Xenova/bge-m3 q8 snapshot at /app/models/bge-m3-q8
+#
+# Build:
+#   docker build --target slim -t kenshio/bot:slim .
+#   docker build --target full -t kenshio/bot:full .
+#
+# The image is designed for docker-compose's read-only root FS + mounted
+# ./data and ./plugins (see docker-compose.yml).
+
+ARG NODE_IMAGE=node:22-bookworm-slim
+
+# ---------------------------------------------------------------------------
+# Production dependencies (native modules built once, copied into runtime)
+# ---------------------------------------------------------------------------
+FROM ${NODE_IMAGE} AS prod-deps
+ARG TRANSFORMERS_VERSION=3.7.6
+WORKDIR /app
+ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_FUND=false \
+    ONNXRUNTIME_NODE_INSTALL_CUDA=skip
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates python3 make g++ \
+ && rm -rf /var/lib/apt/lists/*
+COPY package.json package-lock.json ./
+# Keep install scripts enabled: better-sqlite3 may need to compile for the
+# image ABI (Node 22 has prebuilds, but arm64/other images may not).
+RUN npm ci --omit=dev --legacy-peer-deps \
+ && npm install --omit=dev --no-save --no-package-lock --legacy-peer-deps \
+      "@huggingface/transformers@${TRANSFORMERS_VERSION}" \
+ && npm cache clean --force
+
+# ---------------------------------------------------------------------------
+# WebUI build (React/Vite/Tailwind; dev deps only, no native modules needed)
+# ---------------------------------------------------------------------------
+FROM ${NODE_IMAGE} AS web
+WORKDIR /app
+ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_FUND=false
+COPY package.json package-lock.json ./
+RUN npm ci --ignore-scripts --legacy-peer-deps
+COPY web ./web
+RUN npm run build:ui
+
+# ---------------------------------------------------------------------------
+# Runtime base
+# ---------------------------------------------------------------------------
+FROM ${NODE_IMAGE} AS runtime
+ARG KENSHIO_VERSION=""
+WORKDIR /app
+ENV NODE_ENV=production \
+    KENSHIO_WEBUI_HOST=0.0.0.0 \
+    KENSHIO_WEBUI_PORT=5340 \
+    HOME=/tmp \
+    TMPDIR=/tmp \
+    XDG_CACHE_HOME=/tmp/.cache
+
+RUN mkdir -p /app/data /app/plugins /app/core /app/models /app/scripts
+
+COPY --from=prod-deps /app/node_modules ./node_modules
+COPY package.json package-lock.json tsconfig.json ./
+COPY boot.mjs boot-state-machine.mjs ./
+COPY scripts/lock-hash.mjs scripts/fetch-bge-m3.mjs ./scripts/
+COPY docker/entrypoint.sh /usr/local/bin/kenshio-entrypoint
+COPY plugins ./plugins-seed
+COPY src ./src
+COPY specs ./specs
+COPY --from=web /app/public ./public
+
+# 镜像即代码：不再做 core/current A/B 槽位与 core-seed，升级通过替换镜像完成。
+RUN set -eu; \
+    node scripts/lock-hash.mjs > /app/node_modules/.kenshio-lock-hash; \
+    chmod 755 /usr/local/bin/kenshio-entrypoint; \
+    chmod 755 /app/data /app/plugins; \
+    chown -R node:node /app/data /app/plugins /app/core /app/plugins-seed /app/src /app/specs /app/public
+
+USER node
+EXPOSE 5340
+STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.KENSHIO_WEBUI_PORT || 5340) + '/api/auth/status').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+ENTRYPOINT ["/usr/local/bin/kenshio-entrypoint"]
+
+# ---------------------------------------------------------------------------
+# full: bake the quantized bge-m3 snapshot (~570 MB)
+# ---------------------------------------------------------------------------
+FROM runtime AS full
+USER root
+ARG KENSHIO_MODEL_MIRROR=https://huggingface.co
+COPY models/bge-m3-q8/ /app/models/bge-m3-q8/
+RUN set -eu; \
+    if [ -f /app/models/bge-m3-q8/onnx/model_quantized.onnx ]; then \
+      echo "[build] using preloaded models/bge-m3-q8"; \
+    else \
+      echo "[build] downloading Xenova/bge-m3 q8 from ${KENSHIO_MODEL_MIRROR}"; \
+      rm -rf /app/models/bge-m3-q8/*; \
+      node /app/scripts/fetch-bge-m3.mjs --dest /app/models/bge-m3-q8 --mirror "${KENSHIO_MODEL_MIRROR}"; \
+    fi; \
+    node /app/scripts/fetch-bge-m3.mjs --dest /app/models/bge-m3-q8 --check; \
+    chown -R node:node /app/models
+ENV KENSHIO_BGE_M3_DIR=/app/models/bge-m3-q8
+USER node
+
+# ---------------------------------------------------------------------------
+# slim (default target): no model weights; runtime downloads into data/models
+# ---------------------------------------------------------------------------
+FROM runtime AS slim

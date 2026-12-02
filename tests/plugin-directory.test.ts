@@ -1,0 +1,252 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { CONTRACT_VERSION, Context } from '../src/contracts.ts';
+import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
+import * as pipelinePlugin from '../src/engine/pipeline.ts';
+import * as webuiPlugin from '../src/plugins/webui/index.ts';
+import type { PluginManagerServiceImpl } from '../src/plugins/webui/plugin-manager.ts';
+import {
+  assertSafePluginFile,
+  createPluginSnapshot,
+  listPluginSnapshots,
+  pluginIdOfSafeFile,
+  restorePluginSnapshot,
+} from '../src/plugins/webui/plugin-utils.ts';
+
+/**
+ * 目录形态插件（`plugins/<id>/index.ts` + 同目录子模块）。
+ *
+ * 关键验收点是「子模块热重载」：单文件插件的 `?v=nonce` 只 bust 入口模块，
+ * Node ESM 会继续返回旧的子模块实例。目录形态通过"复制到缓存目录再导入"解决，
+ * 这个测试就是锁死该行为——否则改了子模块等于没改。
+ */
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CONTRACTS = path.join(REPO_ROOT, 'src', 'contracts.ts');
+
+describe('directory-form plugins (plugins/<id>/index.ts + submodules)', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    while (cleanups.length) await cleanups.pop()!();
+  });
+
+  async function setup() {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-dirplugin-'));
+    fs.mkdirSync(path.join(rootDir, 'data'), { recursive: true });
+    fs.mkdirSync(path.join(rootDir, 'plugins'), { recursive: true });
+    fs.mkdirSync(path.join(rootDir, 'public'), { recursive: true });
+    fs.writeFileSync(path.join(rootDir, 'public', 'index.html'), '<html></html>', 'utf8');
+    // 模拟生产根目录布局：插件里 `../../src/contracts.ts` 必须能解析到根下的 src/
+    // （同时链一份 node_modules，让 contracts.ts 自己的依赖也能解析）
+    fs.symlinkSync(path.join(REPO_ROOT, 'src'), path.join(rootDir, 'src'), 'dir');
+    fs.symlinkSync(path.join(REPO_ROOT, 'node_modules'), path.join(rootDir, 'node_modules'), 'dir');
+    cleanups.push(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+
+    const ctx = new Context();
+    await ctx.plugin(lifecyclePlugin, {
+      dataDir: path.join(rootDir, 'data'),
+      safeMode: false,
+      registerSignalHandlers: false,
+    });
+    await ctx.plugin(pipelinePlugin, {});
+    await ctx.plugin(webuiPlugin, {
+      rootDir,
+      dataDir: path.join(rootDir, 'data'),
+      listen: false,
+    });
+    cleanups.push(() => ctx.root.fiber.dispose());
+    return { ctx, rootDir, pluginsDir: path.join(rootDir, 'plugins') };
+  }
+
+  function writeDirPlugin(pluginsDir: string, id: string, marker: string) {
+    const dir = path.join(pluginsDir, id);
+    fs.mkdirSync(dir, { recursive: true });
+    // 子模块：热重载测试就改这里的 marker
+    fs.writeFileSync(
+      path.join(dir, 'helper.ts'),
+      `export const marker = '${marker}';\n`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'index.ts'),
+      [
+        `import { Context } from ${JSON.stringify(CONTRACTS)};`,
+        `import { marker } from './helper.ts';`,
+        `export const name = '${id}';`,
+        `export const inject = { required: ['pipeline'] };`,
+        `export function apply(ctx: Context) {`,
+        `  ctx.pipeline.registerTool({`,
+        `    name: '${id.replace(/-/g, '_')}_marker',`,
+        `    scope: 'all',`,
+        `    description: 'reports the submodule marker',`,
+        `    parameters: { type: 'object', properties: {} },`,
+        `    async execute() { return marker; },`,
+        `  });`,
+        `}`,
+      ].join('\n'),
+      'utf8',
+    );
+    return dir;
+  }
+
+  it('loads a directory plugin and reaches running state', async () => {
+    const { ctx, pluginsDir } = await setup();
+    writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
+
+    await (ctx.pluginManager as PluginManagerServiceImpl).loadAllUserPlugins();
+
+    const listed = ctx.pluginManager.list();
+    expect(listed.map((p) => p.file)).toContain('ext-dir-demo/index.ts');
+    expect(listed.find((p) => p.file === 'ext-dir-demo/index.ts')?.status).toBe('running');
+    expect(await ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).toBe('v1');
+  });
+
+  it('reloads a changed submodule (the entry-module cache-bust alone would miss it)', async () => {
+    const { ctx, pluginsDir } = await setup();
+    writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
+    await (ctx.pluginManager as PluginManagerServiceImpl).loadAllUserPlugins();
+    expect(await ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).toBe('v1');
+
+    // 只改子模块，入口文件一字节不动
+    fs.writeFileSync(path.join(pluginsDir, 'ext-dir-demo', 'helper.ts'), "export const marker = 'v2';\n", 'utf8');
+    await ctx.pluginManager.reload('ext-dir-demo/index.ts');
+
+    expect(await ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).toBe('v2');
+  });
+
+  it('ignores a stale single-file entry after the plugin moved to directory form', async () => {
+    const { ctx, pluginsDir } = await setup();
+    // 模拟旧的单文件插件加载失败后残留的 managed 条目
+    fs.writeFileSync(
+      path.join(pluginsDir, 'ext-dir-demo.ts'),
+      [
+        `export const name = 'ext-dir-demo';`,
+        `export const inject = { required: ['pipeline'] };`,
+        `export function apply() { throw new Error('stale single-file plugin'); }`,
+      ].join('\n'),
+      'utf8',
+    );
+    await (ctx.pluginManager as PluginManagerServiceImpl).loadAllUserPlugins();
+    expect(ctx.pluginManager.list().find((p) => p.file === 'ext-dir-demo.ts')?.status).toBe('failed');
+
+    // 旧文件被删除，改为目录形态；新条目加载成功
+    fs.rmSync(path.join(pluginsDir, 'ext-dir-demo.ts'));
+    writeDirPlugin(pluginsDir, 'ext-dir-demo', 'dir-v1');
+    await (ctx.pluginManager as PluginManagerServiceImpl).loadAllUserPlugins();
+    expect(await ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).toBe('dir-v1');
+
+    // 控制台按 id 重载时必须命中目录形态，而不是 stale 的 ext-dir-demo.ts
+    await ctx.pluginManager.reload('ext-dir-demo');
+    expect(await ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).toBe('dir-v1');
+    const files = ctx.pluginManager.list().map((p) => p.file);
+    expect(files).toContain('ext-dir-demo/index.ts');
+    expect(files).not.toContain('ext-dir-demo.ts');
+  });
+
+  it('unloads a directory plugin cleanly and leaves no plugin cache behind on reload', async () => {
+    const { ctx, pluginsDir } = await setup();
+    writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
+    await (ctx.pluginManager as PluginManagerServiceImpl).loadAllUserPlugins();
+    await ctx.pluginManager.reload('ext-dir-demo/index.ts');
+
+    // 每次加载只保留最新的一份副本（旧副本被清理）；副本与源插件**同深度**，
+    // 这样子模块里的 `../../src/contracts.ts` 才能解析到仓库根。
+    const copies = fs.readdirSync(pluginsDir).filter((name) => name.startsWith('.copy-ext-dir-demo-'));
+    expect(copies).toHaveLength(1);
+
+    await ctx.pluginManager.setEnabled('ext-dir-demo/index.ts', false);
+    expect(ctx.pluginManager.list().find((p) => p.file === 'ext-dir-demo/index.ts')?.status).toBe('disabled');
+    await expect(ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).rejects.toThrow(/not registered/i);
+  });
+
+  it('resolves ../../src/contracts.ts from a copied submodule (cache must match source depth)', async () => {
+    const { ctx, pluginsDir } = await setup();
+    // 子模块直接引内核契约：这是目录形态插件的标准写法，副本布局必须支持
+    fs.mkdirSync(path.join(pluginsDir, 'ext-dir-kernel'), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginsDir, 'ext-dir-kernel', 'helper.ts'),
+      "import { CONTRACT_VERSION } from '../../src/contracts.ts';\nexport const contractVersion = CONTRACT_VERSION;\n",
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(pluginsDir, 'ext-dir-kernel', 'index.ts'),
+      [
+        "import { contractVersion } from './helper.ts';",
+        "export const name = 'ext-dir-kernel';",
+        "export const inject: string[] = ['pipeline'];",
+        'export function apply(ctx: any) {',
+        "  ctx.pipeline.registerTool({ name: 'dir_kernel_probe', description: 'probe', parameters: { type: 'object', properties: {} }, async execute() { return String(contractVersion); } });",
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    await (ctx.pluginManager as PluginManagerServiceImpl).loadAllUserPlugins();
+    const entry = ctx.pluginManager.list().find((p) => p.file === 'ext-dir-kernel/index.ts');
+    expect(entry?.status).toBe('running');
+    // 断言的是「副本布局能解析到同一份 contracts.ts」，版本号跟随契约常量而非写死。
+    expect(await ctx.pipeline.invokeTool('dir_kernel_probe', {})).toBe(String(CONTRACT_VERSION));
+  });
+
+  it('snapshots and rolls back a whole directory plugin', async () => {
+    const { rootDir, pluginsDir } = await setup();
+    const dir = writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
+    const historyDir = path.join(rootDir, 'data', 'plugin-history');
+
+    const ts = createPluginSnapshot(pluginsDir, historyDir, 'ext-dir-demo/index.ts');
+    expect(listPluginSnapshots(historyDir, 'ext-dir-demo/index.ts')).toEqual([ts]);
+
+    // 破坏两个文件（入口 + 子模块）后回滚
+    fs.writeFileSync(path.join(dir, 'index.ts'), 'export const name = "broken";\n', 'utf8');
+    fs.writeFileSync(path.join(dir, 'helper.ts'), "export const marker = 'broken';\n", 'utf8');
+    fs.writeFileSync(path.join(dir, 'stray.ts'), 'export const extra = 1;\n', 'utf8');
+
+    const restored = restorePluginSnapshot(pluginsDir, historyDir, 'ext-dir-demo/index.ts', ts);
+    expect(restored).toBe(ts);
+    expect(fs.readFileSync(path.join(dir, 'helper.ts'), 'utf8')).toContain("'v1'");
+    // 快照恢复会清掉快照之后新增的多余文件
+    expect(fs.existsSync(path.join(dir, 'stray.ts'))).toBe(false);
+  });
+
+  it('reads plugin.json, enforces minCoreVersion, and surfaces the manifest to the UI', async () => {
+    const { ctx, pluginsDir } = await setup();
+    writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
+    fs.writeFileSync(
+      path.join(pluginsDir, 'ext-dir-demo', 'plugin.json'),
+      JSON.stringify({ version: '1.2.3', minCoreVersion: 0, author: 'tester', repo: 'https://example.com/r' }),
+      'utf8',
+    );
+    await (ctx.pluginManager as PluginManagerServiceImpl).loadAllUserPlugins();
+    const detailed = (ctx.pluginManager as PluginManagerServiceImpl).listDetailed();
+    const demo = detailed.find((p) => p.id === 'ext-dir-demo');
+    expect(demo?.manifest?.version).toBe('1.2.3');
+    expect(demo?.manifest?.author).toBe('tester');
+    expect(demo?.status).toBe('running');
+
+    // 声明高于当前契约版本时必须拒绝加载，并给出可读原因
+    fs.writeFileSync(
+      path.join(pluginsDir, 'ext-dir-demo', 'plugin.json'),
+      JSON.stringify({ version: '9.9.9', minCoreVersion: 999 }),
+      'utf8',
+    );
+    // reload 失败会抛出（既有行为），这里断言拒绝原因，再检查状态已落为 failed
+    await expect(ctx.pluginManager.reload('ext-dir-demo/index.ts')).rejects.toThrow(/契约版本/);
+    const after = (ctx.pluginManager as PluginManagerServiceImpl).listDetailed().find((p) => p.id === 'ext-dir-demo');
+    expect(after?.status).toBe('failed');
+    expect(after?.error).toContain('契约版本');
+    expect(after?.error).toContain('999');
+  });
+
+  it('validates plugin identifiers for both shapes and rejects traversal', () => {
+    expect(assertSafePluginFile('ext-demo')).toBe('ext-demo.ts');
+    expect(assertSafePluginFile('ext-demo/index.ts')).toBe('ext-demo/index.ts');
+    expect(pluginIdOfSafeFile('ext-demo.ts')).toBe('ext-demo');
+    expect(pluginIdOfSafeFile('ext-demo/index.ts')).toBe('ext-demo');
+
+    for (const bad of ['../evil', 'a/b/index.ts', '/abs.ts', 'x/other.ts', '.hidden', 'a/../../b']) {
+      expect(() => assertSafePluginFile(bad)).toThrow();
+    }
+  });
+});

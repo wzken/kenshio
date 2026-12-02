@@ -1,0 +1,641 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  pluginLogger,
+  writeJsonAtomic,
+  type Context,
+  type PersonaEvolutionRecord,
+  type PersonaRecord,
+  type PersonaStore,
+  type PluginConfigSchema,
+  type ToolSpec,
+  type UnifiedMessageEvent,
+  type WebuiRequest,
+  type WebuiResponse,
+  type WebuiService,
+} from '../../src/contracts.ts';
+import { BLOCK_START, lineDiff, writeBlock } from './block.ts';
+
+interface EvolutionSnapshot {
+  evolutionId: string;
+  personaId: string;
+  previousBody: string;
+  previousRevision: number;
+  proposedBody: string;
+  decidedBy: string;
+  decidedAt: number;
+}
+
+interface PersonaBinding {
+  scopeKey: string;
+  personaId: string;
+  boundAt: number;
+  boundBy: string;
+}
+
+export const name = 'ext-persona-evolve';
+export const inject: string[] = ['pipeline', 'cognitive'];
+
+export const schema: PluginConfigSchema = {
+  title: '人格自学习迭代（SQLite 受控区块）',
+  fields: {
+    enabled: { type: 'boolean', label: '启用', default: true },
+    maxBlockChars: {
+      type: 'number',
+      label: '受控区块最大字数',
+      default: 1200,
+      slider: { min: 100, max: 4000, step: 100 },
+    },
+  },
+};
+
+/** 人格仓库只经 ctx.cognitive 提供；插件侧不落任何旧格式 JSON 副本。 */
+export function cognitivePersonaStore(ctx: Context): PersonaStore | undefined {
+  return ctx.get('cognitive')?.personas;
+}
+
+/**
+ * 生成候选：把内容写进 IRIS_EVOLUTION 受控区块，比较前后差异后登记为 pending revision。
+ * 这里只登记，不修改人格正文；真正的应用在审批通过后由 PersonaStore 事务完成。
+ */
+export function proposeCognitive(
+  store: PersonaStore,
+  input: {
+    personaId?: string;
+    block?: string;
+    goal?: string;
+    profile?: unknown;
+    confidence?: number;
+    review?: string;
+    maxBlockChars: number;
+  },
+): string {
+  const personas = store.list();
+  if (personas.length === 0) return '还没创建过人格（请先在「人格设定」页保存一个人格）。';
+
+  const persona = input.personaId ? store.get(input.personaId) : personas[0]!;
+  if (!persona) return `找不到人格 ${input.personaId ?? ''}。`;
+
+  const block = String(input.block ?? '').trim();
+  if (!block) return '候选内容为空。';
+  if (block.length > input.maxBlockChars) {
+    return `候选内容过长（${block.length} > ${input.maxBlockChars}），请压缩。`;
+  }
+
+  let after = '';
+  try {
+    after = writeBlock(persona.body, block);
+  } catch (error) {
+    return `受控区块写入失败：${error instanceof Error ? error.message : '标记畸形'}`;
+  }
+  if (after === persona.body) return '候选与当前受控区块一致，无需变更。';
+
+  const evolution = store.proposeEvolution({
+    personaId: persona.id,
+    proposedBody: after,
+    baseRevision: persona.revision,
+    ...(input.goal ? { rationale: input.goal } : {}),
+  });
+
+  return [
+    `候选已登记：${evolution.id}（人格 ${persona.name} / ${persona.id}）`,
+    '差异：',
+    ...lineDiff(persona.body, after).map((line) => `  ${line}`),
+    `审批：/persona-evolve-decide ${evolution.id} approve|reject（需 Bot 管理员 + 审批通道）`,
+  ].join('\n');
+}
+
+/**
+ * 审批裁决：只有 `allowed-once` 才落盘应用，其余结果一律不修改正文（fail-closed）。
+ * 审批请求失败/无通道时不静默通过。
+ */
+export async function decideCognitive(
+  store: PersonaStore,
+  evolutionId: string,
+  ctx: Context,
+  event: UnifiedMessageEvent | undefined,
+  decision?: string,
+  onApplied?: (evolution: PersonaEvolutionRecord, before: PersonaRecord | undefined) => void,
+): Promise<string> {
+  const evolution = store.listEvolutions().find((item) => item.id === evolutionId);
+  if (!evolution) return `revision ${evolutionId || ''} 不存在。`;
+  if (evolution.status !== 'pending') return `revision ${evolution.id} 已处理（${evolution.status}）。`;
+
+  if (decision === 'reject') {
+    store.decideEvolution(evolution.id, 'rejected');
+    return `已驳回 ${evolution.id}。`;
+  }
+
+  const approval = ctx.get('approval');
+  if (!approval) return '没有审批通道，已拒绝（fail-closed），请在控制台启用审批。';
+
+  const outcome = await approval.request({
+    action: 'persona-apply',
+    summary: `应用人格变更 ${evolution.id}（IRIS_EVOLUTION）`,
+    sessionId: event?.sessionId ?? 'system',
+    details: `baseRevision=${evolution.baseRevision}`,
+  });
+
+  if (outcome === 'unavailable') {
+    return `审批服务不可用（unavailable），未应用 ${evolution.id}；请检查审批通道后重试。`;
+  }
+
+  if (outcome !== 'allowed-once') {
+    try {
+      store.decideEvolution(evolution.id, outcome);
+    } catch {
+      // 并发裁决/记录已落盘时保持现状。
+    }
+    return `审批未通过（${outcome}），未应用 ${evolution.id}。`;
+  }
+
+  try {
+    const before = store.get(evolution.personaId);
+    store.decideEvolution(evolution.id, 'allowed-once');
+    try {
+      onApplied?.(evolution, before);
+    } catch {
+      // 快照写失败不回滚已应用的正文；由路由层记录日志
+    }
+    return `已通过审批并应用 ${evolution.id}（人格 ${evolution.personaId}）。`;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return `人格内容在候选生成后被修改过（冲突），已停止应用：${message}`;
+  }
+}
+
+function proposalView(store: PersonaStore, record: import('../../src/contracts.ts').PersonaEvolutionRecord): Record<string, unknown> {
+  const persona = store.get(record.personaId);
+  return {
+    ...record,
+    personaName: persona?.name ?? record.personaId,
+    currentBody: persona?.body ?? '',
+    proposedBody: record.proposedBody,
+    blockContent: (() => {
+      const start = record.proposedBody.indexOf(BLOCK_START);
+      return start >= 0 ? record.proposedBody.slice(start + BLOCK_START.length).replace(/<!-- IRIS_EVOLUTION_END -->[\s\S]*$/, '').trim() : '';
+    })(),
+  };
+}
+
+function proposalRecord(
+  store: PersonaStore,
+  input: { personaId?: string; block: string; goal?: string; maxBlockChars: number },
+): { ok: true; record: import('../../src/contracts.ts').PersonaEvolutionRecord } | { ok: false; error: string } {
+  const personas = store.list();
+  if (personas.length === 0) return { ok: false, error: '还没有创建过人格，请先在「人格设定」保存一个人格。' };
+  const persona = input.personaId ? store.get(input.personaId) : personas[0]!;
+  if (!persona) return { ok: false, error: `找不到人格 ${input.personaId ?? ''}。` };
+  const block = String(input.block ?? '').trim();
+  if (!block) return { ok: false, error: '候选内容不能为空。' };
+  if (block.length > input.maxBlockChars) return { ok: false, error: `候选内容过长（${block.length} > ${input.maxBlockChars}），请压缩。` };
+  let after = '';
+  try {
+    after = writeBlock(persona.body, block);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : '人格受控区块标记畸形，无法写入。' };
+  }
+  if (after === persona.body) return { ok: false, error: '候选与当前受控区块一致，无需变更。' };
+  const record = store.proposeEvolution({
+    personaId: persona.id,
+    proposedBody: after,
+    baseRevision: persona.revision,
+    ...(input.goal ? { rationale: input.goal } : {}),
+  });
+  return { ok: true, record };
+}
+
+export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+  if (config.enabled === false) return;
+
+  const log = pluginLogger(ctx, name);
+  const maxBlockChars = Math.max(100, Math.min(4000, Number(config.maxBlockChars) || 1200));
+  const store = () => cognitivePersonaStore(ctx);
+  if (!store()) {
+    log.warn('ctx.cognitive.personas 未提供，人格演化工具不注册');
+    return;
+  }
+  const storeDir = path.join(
+    typeof config.__dataDir === 'string' ? config.__dataDir : path.resolve('data'),
+    'plugin-data',
+    'ext-persona-evolve',
+  );
+  const snapshotsFile = path.join(storeDir, 'evolution-snapshots.json');
+  const bindingsFile = path.join(storeDir, 'persona-bindings.json');
+  let snapshots: EvolutionSnapshot[] = [];
+  let bindings: PersonaBinding[] = [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(snapshotsFile, 'utf8')) as unknown;
+    if (Array.isArray(raw)) {
+      snapshots = raw.filter((item): item is EvolutionSnapshot => Boolean(item && typeof item === 'object'
+        && typeof (item as EvolutionSnapshot).evolutionId === 'string'
+        && typeof (item as EvolutionSnapshot).personaId === 'string')).slice(-200);
+    }
+  } catch { /* first run */ }
+  try {
+    const raw = JSON.parse(fs.readFileSync(bindingsFile, 'utf8')) as unknown;
+    if (Array.isArray(raw)) {
+      bindings = raw.filter((item): item is PersonaBinding => Boolean(item && typeof item === 'object'
+        && typeof (item as PersonaBinding).scopeKey === 'string'
+        && typeof (item as PersonaBinding).personaId === 'string')).slice(-500);
+    }
+  } catch { /* first run */ }
+  const saveSnapshots = (): void => {
+    try {
+      fs.mkdirSync(storeDir, { recursive: true });
+      writeJsonAtomic(snapshotsFile, snapshots.slice(-200));
+    } catch (error) {
+      log.error('保存人格演化快照失败', error);
+    }
+  };
+  const saveBindings = (): void => {
+    try {
+      fs.mkdirSync(storeDir, { recursive: true });
+      writeJsonAtomic(bindingsFile, bindings.slice(-500));
+    } catch (error) {
+      log.error('保存人格绑定失败', error);
+    }
+  };
+  const rememberSnapshot = (evolution: PersonaEvolutionRecord, before: PersonaRecord | undefined, decidedBy: string): void => {
+    if (!before) return;
+    snapshots = snapshots.filter((item) => item.evolutionId !== evolution.id);
+    snapshots.push({
+      evolutionId: evolution.id,
+      personaId: evolution.personaId,
+      previousBody: before.body,
+      previousRevision: before.revision,
+      proposedBody: evolution.proposedBody,
+      decidedBy,
+      decidedAt: Date.now(),
+    });
+    if (snapshots.length > 200) snapshots.splice(0, snapshots.length - 200);
+    saveSnapshots();
+  };
+  const rememberBinding = (scopeKey: string, personaId: string, boundBy: string): void => {
+    bindings = bindings.filter((item) => item.scopeKey !== scopeKey);
+    bindings.push({ scopeKey, personaId, boundAt: Date.now(), boundBy });
+    if (bindings.length > 500) bindings.splice(0, bindings.length - 500);
+    saveBindings();
+  };
+
+  const tools: ToolSpec[] = [
+    {
+      name: 'persona_evolve_propose',
+      slashCommand: 'persona-evolve',
+      scope: 'all',
+      adminOnly: true,
+      timeoutMs: 10_000,
+      description: '提交一条 IRIS_EVOLUTION 受控区块候选，等待人工审批',
+      parameters: {
+        type: 'object',
+        required: ['block'],
+        properties: {
+          input: { type: 'string', description: '斜杠命令原始参数（/persona-evolve <文本> 或 @personaId <文本>）' },
+          personaId: { type: 'string' },
+          block: { type: 'string' },
+          goal: { type: 'string' },
+          profile: { type: 'object' },
+          confidence: { type: 'number' },
+          review: { type: 'string' },
+        },
+      },
+      async execute(input) {
+        const personaStore = store();
+        if (!personaStore) return '人格仓库不可用。';
+        const raw = typeof input.input === 'string' ? input.input.trim() : '';
+        let personaId = typeof input.personaId === 'string' ? input.personaId : '';
+        let block = typeof input.block === 'string' ? input.block : '';
+        if (!block && raw) {
+          const targeted = /^@([a-zA-Z0-9_.-]+)\s+([\s\S]+)$/.exec(raw);
+          if (targeted) {
+            personaId = targeted[1]!;
+            block = targeted[2]!.trim();
+          } else {
+            block = raw;
+          }
+        }
+        return proposeCognitive(personaStore, {
+          ...(personaId ? { personaId } : {}),
+          block,
+          ...(typeof input.goal === 'string' ? { goal: input.goal } : {}),
+          ...(input.profile !== undefined ? { profile: input.profile } : {}),
+          ...(typeof input.confidence === 'number' ? { confidence: input.confidence } : {}),
+          ...(typeof input.review === 'string' ? { review: input.review } : {}),
+          maxBlockChars,
+        });
+      },
+    },
+    {
+      name: 'persona_evolve_decide',
+      slashCommand: 'persona-evolve-decide',
+      scope: 'all',
+      adminOnly: true,
+      timeoutMs: 10_000,
+      description: '审批/驳回一条 IRIS_EVOLUTION 候选（仅 allowed-once 应用）',
+      parameters: {
+        type: 'object',
+        required: ['id'],
+        properties: {
+          input: { type: 'string', description: '斜杠命令原始参数：<id> <approve|reject>' },
+          id: { type: 'string' },
+          decision: { type: 'string', enum: ['approve', 'reject'] },
+        },
+      },
+      async execute(input, call) {
+        const personaStore = store();
+        if (!personaStore) return '人格仓库不可用。';
+        const raw = typeof input.input === 'string' ? input.input.trim() : '';
+        const parts = raw.split(/\s+/).filter(Boolean);
+        const evolutionId = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : parts[0] ?? '';
+        const decision = typeof input.decision === 'string' && input.decision.trim()
+          ? input.decision.trim()
+          : parts[1] ?? 'approve';
+        return decideCognitive(
+          personaStore,
+          evolutionId,
+          ctx,
+          call.event as UnifiedMessageEvent | undefined,
+          decision,
+          (evolution, before) => rememberSnapshot(
+            evolution,
+            before,
+            call.event?.senderId ? `chat:${call.event.senderId}` : 'approval',
+          ),
+        );
+      },
+    },
+    {
+      name: 'persona_evolve_list',
+      slashCommand: 'persona-evolve-list',
+      scope: 'all',
+      adminOnly: true,
+      timeoutMs: 10_000,
+      description: '列出待审/已应用的人格演化记录',
+      parameters: { type: 'object', properties: {} },
+      async execute() {
+        const personaStore = store();
+        if (!personaStore) return '人格仓库不可用。';
+        return (
+          personaStore
+            .listEvolutions()
+            .slice(0, 30)
+            .map((item) => `${item.id} · ${item.personaId} · ${item.status}`)
+            .join('\n') || '暂无演化记录'
+        );
+      },
+    },
+  ];
+
+  ctx.pipeline.registerTool({
+    name: 'persona_evolution_submit',
+    scope: 'all',
+    adminOnly: true,
+    description: '内部/控制台：提交一条人格演化候选（不会直接改正文，等待审批）',
+    timeoutMs: 10_000,
+    parameters: {
+      type: 'object', required: ['block'],
+      properties: {
+        personaId: { type: 'string' }, block: { type: 'string' }, goal: { type: 'string' },
+        profile: { type: 'object' }, confidence: { type: 'number' }, review: { type: 'string' },
+      },
+    },
+    async execute(input) {
+      const personaStore = store();
+      if (!personaStore) return '人格仓库不可用。';
+      const result = proposalRecord(personaStore, {
+        ...(typeof input.personaId === 'string' ? { personaId: input.personaId } : {}),
+        block: typeof input.block === 'string' ? input.block : '',
+        ...(typeof input.goal === 'string' ? { goal: input.goal } : {}),
+        maxBlockChars,
+      });
+      return result.ok ? `候选已登记：${result.record.id}（等待审批）` : `提交失败：${result.error}`;
+    },
+  });
+
+  for (const tool of tools) ctx.pipeline.registerTool(tool);
+  ctx.on('persona/evolution-submit', (request) => {
+    const personaStore = store();
+    if (!personaStore) { request.reply('人格仓库不可用。'); return; }
+    const result = proposalRecord(personaStore, {
+      ...(typeof request.input.personaId === 'string' ? { personaId: request.input.personaId } : {}),
+      block: typeof request.input.block === 'string' ? request.input.block : '',
+      ...(typeof request.input.goal === 'string' ? { goal: request.input.goal } : {}),
+      maxBlockChars,
+    });
+    request.reply(result.ok ? `候选已登记：${result.record.id}（等待审批）` : `提交失败：${result.error}`);
+  });
+
+  const webui = ctx.get('webui') as WebuiService | undefined;
+  if (!webui) return;
+  webui.registerPage({
+    pluginName: name,
+    title: '人格演化与学习',
+    group: 'extension',
+    icon: '🧬',
+    tooltip: '人格提案审批、红绿 Diff 与群聊风格学习',
+    view: 'persona-center',
+  });
+
+  const route = (method: string, subPath: string, handler: (req: WebuiRequest) => unknown): void => {
+    webui.registerRoute(name, method, subPath, async (req, res: WebuiResponse) => {
+      try {
+        return await handler(req);
+      } catch (error) {
+        log.error('人格演化路由失败', error);
+        const message = '人格演化操作失败，请稍后重试；若持续失败请查看服务端日志。';
+        if (res?.writeHead) {
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end?.(JSON.stringify({ ok: false, error: message }));
+          return;
+        }
+        return { ok: false, error: message };
+      }
+    });
+  };
+
+  route('GET', '/proposals', (req) => {
+    const personaStore = store();
+    if (!personaStore) return { ok: false, error: '人格仓库未就绪。' };
+    const status = String(req.query?.status ?? '').trim();
+    if (status && !['pending', 'approved', 'rejected', 'cancelled'].includes(status)) {
+      return { ok: false, error: 'status 仅支持 pending/approved/rejected/cancelled。' };
+    }
+    const q = String(req.query?.q ?? '').trim().toLowerCase();
+    const limit = Math.max(1, Math.min(50, Number(req.query?.limit) || 20));
+    const offset = Math.max(0, Number(req.query?.offset) || 0);
+    const records = personaStore.listEvolutions(undefined, status ? status as 'pending' | 'approved' | 'rejected' | 'cancelled' : undefined);
+    const counts = { pending: 0, approved: 0, rejected: 0, cancelled: 0 };
+    for (const record of personaStore.listEvolutions()) {
+      if (record.status in counts) counts[record.status] += 1;
+    }
+    const all = records
+      .map((item) => proposalView(personaStore, item))
+      .filter((item) => !q || [
+        String(item.id ?? ''), String(item.personaId ?? ''), String(item.personaName ?? ''),
+        String(item.rationale ?? ''), String(item.status ?? ''),
+      ].some((value) => value.toLowerCase().includes(q)));
+    return {
+      ok: true,
+      proposals: all.slice(offset, offset + limit),
+      total: all.length,
+      counts,
+      limit,
+      offset,
+      personas: personaStore.list().map((persona) => ({ id: persona.id, name: persona.name, revision: persona.revision })),
+    };
+  });
+
+  route('POST', '/proposals', (req) => {
+    const personaStore = store();
+    if (!personaStore) return { ok: false, error: '人格仓库未就绪。' };
+    const body = req.body ?? {};
+    const result = proposalRecord(personaStore, {
+      ...(typeof body.personaId === 'string' ? { personaId: body.personaId } : {}),
+      block: String(body.block ?? ''),
+      ...(typeof body.goal === 'string' ? { goal: body.goal } : {}),
+      maxBlockChars,
+    });
+    return result.ok ? { ok: true, proposal: proposalView(personaStore, result.record) } : { ok: false, error: result.error };
+  });
+
+  route('POST', '/proposals/:id/decide', (req) => {
+    const personaStore = store();
+    if (!personaStore) return { ok: false, error: '人格仓库未就绪。' };
+    const id = String(req.params?.id ?? '').trim();
+    const decision = String(req.body?.decision ?? '').trim();
+    if (!id) return { ok: false, error: '缺少提案 ID。' };
+    if (decision !== 'approve' && decision !== 'reject') return { ok: false, error: 'decision 仅支持 approve/reject。' };
+    const note = String(req.body?.note ?? '').trim();
+    try {
+      const evolution = personaStore.listEvolutions().find((item) => item.id === id);
+      if (!evolution) return { ok: false, error: `提案 ${id} 不存在。` };
+      if (evolution.status !== 'pending') return { ok: false, error: `提案已处理（${evolution.status}）。` };
+      const before = personaStore.get(evolution.personaId);
+      const record = personaStore.decideEvolution(id, decision === 'approve' ? 'allowed-once' : 'rejected', note);
+      if (decision === 'approve') {
+        rememberSnapshot(record, before, String(req.body?.decidedBy ?? 'webui').slice(0, 80));
+      }
+      return { ok: true, proposal: proposalView(personaStore, record) };
+    } catch (error) {
+      console.error('[ext-persona-evolve] decide failed', error);
+      return { ok: false, error: '裁决失败，请刷新提案后重试；若持续失败请查看服务端日志。' };
+    }
+  });
+
+  route('GET', '/personas', (req) => {
+    const personaStore = store();
+    if (!personaStore) return { ok: false, error: '人格仓库未就绪。' };
+    const scopeKey = typeof req.query?.scopeKey === 'string' ? req.query.scopeKey : '';
+    const bound = scopeKey ? personaStore.personaForSession(scopeKey) : undefined;
+    return {
+      ok: true,
+      personas: personaStore.list().map((persona) => ({
+        id: persona.id, name: persona.name, body: persona.body, revision: persona.revision,
+        createdAt: persona.createdAt, updatedAt: persona.updatedAt,
+        beginDialogs: persona.beginDialogs,
+      })),
+      bindings,
+      ...(scopeKey ? { scopeKey, boundPersona: bound ? { id: bound.id, name: bound.name } : null } : {}),
+    };
+  });
+
+  route('POST', '/personas', (req) => {
+    const personaStore = store();
+    if (!personaStore) return { ok: false, error: '人格仓库未就绪。' };
+    const body = req.body ?? {};
+    const id = String(body.id ?? '').trim();
+    const name = String(body.name ?? '').trim();
+    const text = String(body.body ?? '');
+    if (!name || name.length > 64) return { ok: false, error: '人格名称不能为空且不超过 64 字。' };
+    if (!text.trim() || text.length > 200_000) return { ok: false, error: '人格正文不能为空且不超过 200000 字。' };
+    if (id && !/^[a-zA-Z0-9_.-]{1,64}$/.test(id)) return { ok: false, error: '人格 ID 只允许字母/数字/._-（1–64 字）。' };
+    try {
+      const existing = id ? personaStore.get(id) : undefined;
+      const expectedRaw = body.expectedRevision;
+      const expectedRevision = expectedRaw === undefined || expectedRaw === '' ? undefined : Number(expectedRaw);
+      if (expectedRevision !== undefined && (!Number.isInteger(expectedRevision) || expectedRevision < 0)) {
+        return { ok: false, error: 'expectedRevision 必须是非负整数。' };
+      }
+      if (existing && expectedRevision !== undefined && existing.revision !== expectedRevision) {
+        return { ok: false, error: `人格已被其他编辑更新（当前 revision=${existing.revision}），请刷新后重试。` };
+      }
+      const record = existing
+        ? personaStore.update(existing.id, { name, body: text }, { expectedRevision: expectedRevision ?? existing.revision })
+        : personaStore.create({ id: id || `persona-${Date.now().toString(36)}`, name, body: text });
+      return { ok: true, persona: record };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : '保存人格失败，请稍后重试。' };
+    }
+  });
+
+  route('POST', '/personas/bind', (req) => {
+    const personaStore = store();
+    if (!personaStore) return { ok: false, error: '人格仓库未就绪。' };
+    const scopeKey = String(req.body?.scopeKey ?? '').trim();
+    const personaId = String(req.body?.personaId ?? '').trim();
+    if (!/^[A-Za-z0-9_-]+:(?:group|private):[A-Za-z0-9_.:@-]+$/.test(scopeKey)) {
+      return { ok: false, error: 'scopeKey 格式非法，例如 qq:group:123。' };
+    }
+    if (!personaStore.get(personaId)) return { ok: false, error: `找不到人格 ${personaId}。` };
+    try {
+      personaStore.bindSession(scopeKey, personaId);
+      rememberBinding(scopeKey, personaId, String(req.body?.boundBy ?? 'webui').slice(0, 80));
+      return { ok: true, scopeKey, personaId };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : '绑定人格失败，请稍后重试。' };
+    }
+  });
+
+  route('POST', '/proposals/:id/rollback', (req) => {
+    const personaStore = store();
+    if (!personaStore) return { ok: false, error: '人格仓库未就绪。' };
+    const id = String(req.params?.id ?? '').trim();
+    const snapshot = snapshots.find((item) => item.evolutionId === id);
+    if (!snapshot) return { ok: false, error: '没有该提案的演化前快照，无法回滚。' };
+    const persona = personaStore.get(snapshot.personaId);
+    if (!persona) return { ok: false, error: `人格 ${snapshot.personaId} 不存在。` };
+    try {
+      const updated = personaStore.update(persona.id, { body: snapshot.previousBody }, { expectedRevision: persona.revision });
+      return { ok: true, persona: updated, rolledBackTo: snapshot.previousRevision, evolutionId: id };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : '回滚失败，请刷新后重试。' };
+    }
+  });
+
+  const askLearn = (
+    op: 'summary' | 'learn' | 'propose' | 'clear-samples' | 'delete-feature',
+    payload: Record<string, unknown> = {},
+    timeoutMs = 3_000,
+  ): Promise<Record<string, unknown>> => new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: Record<string, unknown>): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish({
+      ok: false,
+      disabled: true,
+      error: '人格学习插件未启用；请启用 ext-persona-learn 后重试。',
+    }), Math.max(1_000, timeoutMs));
+    timer.unref?.();
+    ctx.emit('persona/learn-control', { op, ...payload, reply: (state) => finish(state) });
+  });
+  route('GET', '/learn/summary', (req) => askLearn('summary', {
+    ...(typeof req.query?.scopeKey === 'string' ? { scopeKey: req.query.scopeKey } : {}),
+  }));
+  // 一轮学习要串行跑 3 次 LLM（最长 45s）；给足 60s，避免把“仍在学习”误报成插件未启用。
+  route('POST', '/learn', (req) => askLearn('learn', { scopeKey: String(req.body?.scopeKey ?? '') }, 60_000));
+  route('POST', '/learn/propose', (req) => askLearn('propose', {
+    featureId: String(req.body?.featureId ?? ''),
+    ...(typeof req.body?.personaId === 'string' ? { personaId: req.body.personaId } : {}),
+  }));
+  route('POST', '/learn/samples/clear', (req) => askLearn('clear-samples', {
+    ...(typeof req.body?.scopeKey === 'string' ? { scopeKey: req.body.scopeKey } : {}),
+  }));
+  route('DELETE', '/learn/features/:id', (req) => askLearn('delete-feature', {
+    featureId: String(req.params?.id ?? ''),
+  }));
+
+}

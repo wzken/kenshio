@@ -1,0 +1,251 @@
+import * as React from 'react';
+import { AlertTriangle, Blocks, ChevronRight, History, RefreshCw, RotateCcw, Save, Search, Settings2 } from 'lucide-react';
+import { Badge, Button, EmptyState, Input, Modal, SchemaForm, Switch } from '../components/ui/coss';
+import { api, errorCopy } from '../lib/utils';
+import { resolveExtensionIcon } from '../navigation';
+import { CommandToolsPanel } from './CommandToolsPanel';
+import { McpSkillsPanel } from './McpSkillsPanel';
+import type { ExtPageMeta, ModelsPayload, PluginConfigSchema, PluginItem } from '../types';
+
+export interface PluginsViewProps {
+  plugins: PluginItem[];
+  modelsData: ModelsPayload;
+  extPages?: ExtPageMeta[];
+  onReload: () => Promise<void>;
+  onOpenExt: (pluginName: string) => void;
+  showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
+  subTab?: string;
+}
+
+export interface PluginSchemaFieldsProps {
+  schema: PluginConfigSchema;
+  value: Record<string, unknown>;
+  onChange: (next: Record<string, unknown>) => void;
+  modelsData: ModelsPayload;
+  changedKeys?: string[];
+}
+
+export function PluginSchemaFields({ schema, value, onChange, modelsData, changedKeys = [] }: PluginSchemaFieldsProps) {
+  return (
+    <div className="space-y-3">
+      {changedKeys.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-amber-200 px-3 py-2 dark:border-amber-900">
+          <Badge variant="warning" size="xs">已改动 {changedKeys.length} 项</Badge>
+          {changedKeys.map((key) => <Badge key={key} variant="outline" size="xs">{schema.fields[key]?.label ?? key}</Badge>)}
+        </div>
+      )}
+      <SchemaForm schema={schema} value={value} onChange={onChange} modelsData={modelsData} />
+    </div>
+  );
+}
+
+export function PluginsView({
+  plugins, modelsData, extPages = [], onReload, onOpenExt, showToast, subTab,
+}: PluginsViewProps) {
+  const [filter, setFilter] = React.useState<'all' | 'user' | 'core' | 'failed' | 'hasPage'>('all');
+  const [query, setQuery] = React.useState('');
+  const [refreshing, setRefreshing] = React.useState(false);
+  const [busyKey, setBusyKey] = React.useState<string | null>(null);
+  const [configPlugin, setConfigPlugin] = React.useState<PluginItem | null>(null);
+  const [configDraft, setConfigDraft] = React.useState<Record<string, unknown>>({});
+  const [savingConfig, setSavingConfig] = React.useState(false);
+  const [snapshotPlugin, setSnapshotPlugin] = React.useState<PluginItem | null>(null);
+  const [snapshots, setSnapshots] = React.useState<string[]>([]);
+  const [snapshotLoading, setSnapshotLoading] = React.useState(false);
+  const [snapshotBusy, setSnapshotBusy] = React.useState(false);
+  const [pendingRollback, setPendingRollback] = React.useState<string | null>(null);
+  const snapshotRequest = React.useRef(0);
+
+  const openConfig = React.useCallback((plugin: PluginItem) => {
+    setConfigPlugin(plugin);
+    setConfigDraft(structuredClone(plugin.config ?? {}));
+  }, []);
+
+  const filtered = plugins.filter((plugin) => {
+    if (filter === 'user' && plugin.isCore) return false;
+    if (filter === 'core' && !plugin.isCore) return false;
+    if (filter === 'failed' && plugin.status !== 'failed') return false;
+    if (filter === 'hasPage' && !plugin.hasPage) return false;
+    const search = query.trim().toLowerCase();
+    return !search || [plugin.name, plugin.id, plugin.file ?? '', plugin.schema?.title ?? '']
+      .some((value) => value.toLowerCase().includes(search));
+  });
+
+  const refresh = async () => {
+    setRefreshing(true);
+    try { await onReload(); }
+    catch (error) { showToast(errorCopy('刷新插件失败', '请稍后重试', error), 'error'); }
+    finally { setRefreshing(false); }
+  };
+
+  const operate = async (plugin: PluginItem, action: 'toggle' | 'reload', enabled?: boolean) => {
+    const target = plugin.file || plugin.id;
+    setBusyKey(target);
+    try {
+      await api('POST', `/api/plugins/${encodeURIComponent(target)}/${action}`, action === 'toggle' ? { enabled } : undefined);
+      await onReload();
+      showToast(action === 'reload' ? '插件已热重载' : enabled ? '插件已启用' : '插件已停用', 'success');
+    } catch (error) {
+      showToast(errorCopy('插件操作失败', '请查看实时日志并重试', error), 'error');
+      await onReload();
+    } finally { setBusyKey(null); }
+  };
+
+  const runAction = async (plugin: PluginItem, action: { id: string; label: string }) => {
+    setBusyKey(plugin.file || plugin.id);
+    try {
+      const result = await api<{ message?: string }>('POST', `/api/plugins/${encodeURIComponent(plugin.name)}/actions/${encodeURIComponent(action.id)}`);
+      showToast(result.message || `已执行 ${action.label}`, 'success');
+    } catch (error) { showToast(errorCopy('执行操作失败', '请查看实时日志', error), 'error'); }
+    finally { setBusyKey(null); }
+  };
+
+  const saveConfig = async () => {
+    if (!configPlugin) return;
+    setSavingConfig(true);
+    try {
+      const target = configPlugin.file || configPlugin.id;
+      const result = await api<{ requiresRestart?: boolean }>('POST', `/api/plugins/${encodeURIComponent(target)}/config`, { config: configDraft });
+      setConfigPlugin(null);
+      await onReload();
+      showToast(result.requiresRestart ? '核心配置已保存，重启后生效' : '配置已保存并热重载生效', 'success');
+    } catch (error) { showToast(errorCopy('保存配置失败', '请检查填写项后重试', error), 'error'); }
+    finally { setSavingConfig(false); }
+  };
+
+  const openSnapshots = async (plugin: PluginItem) => {
+    const request = ++snapshotRequest.current;
+    setSnapshotPlugin(plugin);
+    setSnapshots([]);
+    setSnapshotLoading(true);
+    try {
+      const result = await api<{ snapshots: string[] }>('GET', `/api/plugins/${encodeURIComponent(plugin.file || plugin.id)}/snapshots`);
+      if (snapshotRequest.current === request) setSnapshots(result.snapshots);
+    } catch (error) { showToast(errorCopy('读取快照失败', '请稍后重试', error), 'error'); }
+    finally { if (snapshotRequest.current === request) setSnapshotLoading(false); }
+  };
+
+  const createSnapshot = async () => {
+    if (!snapshotPlugin) return;
+    setSnapshotBusy(true);
+    try {
+      const result = await api<{ snapshots: string[] }>('POST', `/api/plugins/${encodeURIComponent(snapshotPlugin.file || snapshotPlugin.id)}/snapshot`);
+      setSnapshots(result.snapshots);
+      showToast('已创建本地源码快照', 'success');
+    } catch (error) { showToast(errorCopy('创建快照失败', '请稍后重试', error), 'error'); }
+    finally { setSnapshotBusy(false); }
+  };
+
+  const rollback = async () => {
+    if (!snapshotPlugin || !pendingRollback) return;
+    setSnapshotBusy(true);
+    try {
+      await api('POST', `/api/plugins/${encodeURIComponent(snapshotPlugin.file || snapshotPlugin.id)}/rollback`, { ts: pendingRollback });
+      setPendingRollback(null);
+      await onReload();
+      showToast('已回滚并热重载插件', 'success');
+    } catch (error) { showToast(errorCopy('回滚失败', '请检查日志与本地插件文件', error), 'error'); }
+    finally { setSnapshotBusy(false); }
+  };
+
+  if (subTab === 'commands') return <CommandToolsPanel showToast={showToast} />;
+  if (subTab === 'mcp-skills') return <McpSkillsPanel showToast={showToast} />;
+
+  return (
+    <div className="space-y-5">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <h1 className="text-[19px] font-semibold text-zinc-950 dark:text-zinc-50">插件与能力</h1>
+          <p className="mt-1 text-[13px] text-zinc-500">管理本地 plugins/ 目录中的插件：启停、配置与热重载。</p>
+        </div>
+        <Button variant="ghost" size="icon" loading={refreshing} onClick={() => void refresh()} title="刷新插件列表">
+          <RefreshCw className="size-4" />
+        </Button>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-2">
+          {([
+            ['all', '全部'], ['user', '业务插件'], ['core', '核心底座'], ['failed', '异常'], ['hasPage', '含独立页'],
+          ] as const).map(([value, label]) => (
+            <Button key={value} variant={filter === value ? 'default' : 'ghost'} size="xs" onClick={() => setFilter(value)}>{label}</Button>
+          ))}
+        </div>
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
+          <Input inputSize="sm" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索插件名称或文件名" aria-label="搜索插件" className="pl-8" />
+        </div>
+      </div>
+      {extPages.length > 0 && (
+        <section className="space-y-2">
+          <h2 className="kenshio-section-title">扩展工作台</h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 sm:gap-x-10">
+            {extPages.map((page) => {
+              const Icon = resolveExtensionIcon({ ...page, url: '' });
+              const owner = plugins.find((plugin) => plugin.name === page.pluginName || plugin.id === page.pluginName);
+              return (
+                <div key={page.pluginName} className="flex items-center justify-between border-b border-black/[0.06] py-2.5 dark:border-white/[0.06]">
+                  <span className="flex items-center gap-2 text-[13px]"><Icon className="size-4" />{page.title}</span>
+                  <Button variant="ghost" size="xs" disabled={owner?.status !== 'running'} onClick={() => onOpenExt(page.pluginName)}>打开<ChevronRight className="size-3.5" /></Button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+      {filtered.length === 0 ? <EmptyState icon={<Blocks className="size-5" />} title="没有匹配的插件" description="调整筛选或搜索词；新增插件请放入本地 plugins/ 目录后刷新。" /> : (
+        <section>
+          {filtered.map((plugin) => {
+            const target = plugin.file || plugin.id;
+            const busy = busyKey === target;
+            return (
+              <div key={target} className="border-b border-black/[0.06] py-3 dark:border-white/[0.06]">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[14px] font-medium">{plugin.schema?.title || plugin.name}</span>
+                      <Badge variant="outline" size="xs">{plugin.isCore ? '核心' : '本地'}</Badge>
+                      <Badge variant={plugin.status === 'failed' ? 'warning' : 'outline'} size="xs">{plugin.status === 'running' ? '运行中' : plugin.status === 'failed' ? '加载失败' : '已停用'}</Badge>
+                    </div>
+                    <p className="mt-1 truncate font-mono text-[12px] text-zinc-400">{plugin.file || plugin.id}</p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {plugin.hasPage && <Button variant="ghost" size="xs" onClick={() => onOpenExt(plugin.name)}>打开页面<ChevronRight className="size-3" /></Button>}
+                    {plugin.schema && <Button variant="ghost" size="xs" disabled={busy} onClick={() => openConfig(plugin)}><Settings2 className="size-3.5" />参数配置</Button>}
+                    {!plugin.isCore && <>
+                      <Button variant="ghost" size="xs" disabled={busy || !plugin.enabled} onClick={() => void operate(plugin, 'reload')}><RefreshCw className="size-3.5" />热重载</Button>
+                      <Button variant="ghost" size="xs" disabled={busy} onClick={() => void openSnapshots(plugin)}><History className="size-3.5" />历史快照</Button>
+                      <Switch checked={plugin.enabled} disabled={busy} onCheckedChange={(enabled) => void operate(plugin, 'toggle', enabled)} aria-label={`启用 ${plugin.name}`} />
+                    </>}
+                    {plugin.actions?.map((action) => <Button key={action.id} variant="outline" size="xs" disabled={busy} onClick={() => void runAction(plugin, action)}>{action.label}</Button>)}
+                  </div>
+                </div>
+                {plugin.error && <p className="mt-2 flex items-start gap-2 break-all text-[12px] text-rose-600 dark:text-rose-400"><AlertTriangle className="size-3.5 shrink-0" />{plugin.error}</p>}
+              </div>
+            );
+          })}
+        </section>
+      )}
+      <Modal open={Boolean(configPlugin)} onClose={() => !savingConfig && setConfigPlugin(null)} preventClose={savingConfig} size="lg"
+        title={`${configPlugin?.schema?.title || configPlugin?.name || ''} · 参数配置`}
+        description={configPlugin?.isCore ? '核心配置保存后需重启生效' : '保存后自动热重载生效'}
+        footer={<><Button variant="outline" size="sm" disabled={savingConfig} onClick={() => setConfigPlugin(null)}>取消</Button><Button size="sm" loading={savingConfig} disabled={configPlugin?.configHidden} onClick={() => void saveConfig()}><Save className="size-3.5" />保存并应用</Button></>}>
+        {configPlugin?.configHidden && <p className="text-[13px] text-amber-600">缺少可信配置字段记录，配置已隐藏。请先启用并成功加载插件。</p>}
+        {configPlugin?.schema && <PluginSchemaFields schema={configPlugin.schema} value={configDraft} onChange={setConfigDraft} modelsData={modelsData} />}
+      </Modal>
+      <Modal open={Boolean(snapshotPlugin)} onClose={() => { if (!snapshotBusy) { snapshotRequest.current++; setSnapshotPlugin(null); } }} preventClose={snapshotBusy}
+        title={`${snapshotPlugin?.name || ''} · 历史快照与回滚`} size="md">
+        <div className="space-y-3">
+          <Button size="xs" loading={snapshotBusy} disabled={snapshotLoading} onClick={() => void createSnapshot()}><History className="size-3.5" />立即创建快照</Button>
+          {snapshotLoading ? <p className="text-[13px] text-zinc-500">正在读取快照…</p> : snapshots.length === 0 ? <p className="text-[13px] text-zinc-500">暂无快照，可备份当前本地插件源码。</p> : snapshots.map((timestamp) => (
+            <div key={timestamp} className="flex items-center justify-between gap-2"><span className="font-mono text-[12px]">{timestamp}</span><Button variant="outline" size="xs" disabled={snapshotBusy} onClick={() => setPendingRollback(timestamp)}><RotateCcw className="size-3" />回滚</Button></div>
+          ))}
+        </div>
+      </Modal>
+      <Modal open={Boolean(pendingRollback)} onClose={() => !snapshotBusy && setPendingRollback(null)} preventClose={snapshotBusy} title="确认回滚插件？"
+        description={`恢复至 ${pendingRollback ?? ''} 并立即热重载。`}
+        footer={<><Button variant="outline" size="xs" disabled={snapshotBusy} onClick={() => setPendingRollback(null)}>取消</Button><Button variant="destructive" size="xs" loading={snapshotBusy} onClick={() => void rollback()}>确认回滚</Button></>}>
+        <p className="text-[13px] text-zinc-500">当前本地源码将被快照覆盖。</p>
+      </Modal>
+    </div>
+  );
+}

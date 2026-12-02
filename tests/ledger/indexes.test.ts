@@ -1,0 +1,148 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { Database } from 'better-sqlite3';
+import * as sqliteVec from 'sqlite-vec';
+import { getLedgerMeta } from '../../src/ledger/schema.ts';
+import {
+  VECTOR_INDEX_MARKER,
+  buildFtsQuery,
+  ensureVectorIndex,
+  indexAtomFts,
+  removeAtomFts,
+  searchAtomsFts,
+  segmentForFts,
+} from '../../src/ledger/indexes.ts';
+import {
+  openLedgerDb,
+  seedAtom,
+  tableExists,
+  tableNames,
+} from './ledger-test-utils.ts';
+
+/**
+ * LEDGER-02：vec0 虚表建表/重建严格在 SQLite 事务外；better-sqlite3 与 node:sqlite
+ * 降级恢复；FTS5 集成 Intl.Segmenter 中文预分词。
+ */
+describe('LEDGER-02 索引层（FTS5 + vec0）', () => {
+  let db: Database | undefined;
+
+  afterEach(() => {
+    db?.close();
+    db = undefined;
+  });
+
+  it('LEDGER-02: Intl.Segmenter 中文预分词同时服务 FTS 索引与查询', () => {
+    const segmented = segmentForFts('我昨天在杭州喝了拿铁咖啡，Hello World!');
+    const tokens = segmented.split(' ').filter(Boolean);
+    expect(tokens).toContain('杭州');
+    expect(tokens).toContain('拿铁');
+    expect(tokens).toContain('咖啡');
+    expect(tokens).toContain('hello');
+    expect(tokens).toContain('world');
+    expect(segmented).not.toContain('，');
+
+    expect(segmentForFts('')).toBe('');
+    expect(segmentForFts('Hello,World 123')).toBe('hello world 123');
+    expect(buildFtsQuery('拿铁 "咖啡"')).toBe('"拿铁" OR "咖啡"');
+    expect(buildFtsQuery('')).toBe('');
+  });
+
+  it('LEDGER-02: FTS 索引写入/富化后可 MATCH 命中，注入字符串被安全转义', () => {
+    db = openLedgerDb();
+    const seq = seedAtom(db, { id: 'u-fts', content: '我喜欢拿铁咖啡' });
+
+    indexAtomFts(db, { seq, content: '我喜欢拿铁咖啡' });
+    expect(searchAtomsFts(db, '拿铁')[0]?.seq).toBe(seq);
+
+    // 富化文本（图片描述）参与同一行索引，且不覆盖原 content
+    indexAtomFts(db, { seq, content: '我喜欢拿铁咖啡', enrichedText: '照片里是一杯冰美式' });
+    expect(searchAtomsFts(db, '冰美式').map((hit) => hit.seq)).toContain(seq);
+
+    removeAtomFts(db, seq);
+    expect(searchAtomsFts(db, '拿铁')).toEqual([]);
+
+    // 恶意查询不得抛错，也不得改变 MATCH 语义。
+    expect(() => searchAtomsFts(db!, '拿铁" OR 1=1 --')).not.toThrow();
+    expect(searchAtomsFts(db, '拿铁" OR 1=1 --')).toEqual([]);
+  });
+
+  it('LEDGER-02: vec0 热/冷表在事务外创建，事务内调用明确拒绝且不破坏旧表', () => {
+    db = openLedgerDb();
+
+    const status = ensureVectorIndex({ db, dimension: 4, driver: 'better-sqlite3' });
+    expect(status.available).toBe(true);
+    expect(status.created).toBe(true);
+    expect(tableExists(db, 'vec_atoms_hot')).toBe(true);
+    expect(tableExists(db, 'vec_atoms_cold')).toBe(true);
+
+    const ddl = db
+      .prepare("SELECT sql FROM sqlite_master WHERE name = 'vec_atoms_hot'")
+      .pluck()
+      .get() as string;
+    expect(ddl).toContain('float[4]');
+
+    // 事务内严禁 vec0 DDL（WAL + node:sqlite 下会 SQL logic error）
+    expect(() => db!.transaction(() => ensureVectorIndex({ db: db!, dimension: 8 }))()).toThrow(
+      /transaction|事务/i,
+    );
+
+    const ddlAfter = db
+      .prepare("SELECT sql FROM sqlite_master WHERE name = 'vec_atoms_hot'")
+      .pluck()
+      .get() as string;
+    expect(ddlAfter).toContain('float[4]');
+  });
+
+  it('LEDGER-02: 幂等标记避免重复建表，维度变化才重建', () => {
+    db = openLedgerDb();
+    const first = ensureVectorIndex({ db, dimension: 4 });
+    expect(first.created).toBe(true);
+    expect(first.rebuilt).toBe(false);
+
+    const second = ensureVectorIndex({ db, dimension: 4 });
+    expect(second.available).toBe(true);
+    expect(second.created).toBe(false);
+    expect(second.rebuilt).toBe(false);
+    expect(getLedgerMeta(db, VECTOR_INDEX_MARKER)).toContain('"dimension":4');
+
+    const resized = ensureVectorIndex({ db, dimension: 8 });
+    expect(resized.available).toBe(true);
+    expect(resized.rebuilt).toBe(true);
+    expect(getLedgerMeta(db, VECTOR_INDEX_MARKER)).toContain('"dimension":8');
+  });
+
+  it('LEDGER-02: 扩展不可用时降级纯 FTS，恢复后重建向量表', () => {
+    db = openLedgerDb();
+    const disabledLoader = (): never => {
+      const err = new Error('SQLite extension loading is disabled');
+      (err as Error & { code?: string }).code = 'ERR_LOAD_SQLITE_EXTENSION';
+      throw err;
+    };
+
+    const degraded = ensureVectorIndex({
+      db,
+      dimension: 4,
+      driver: 'node:sqlite',
+      loadExtension: disabledLoader,
+    });
+    expect(degraded.available).toBe(false);
+    expect(degraded.reason).toBeTruthy();
+    expect(tableExists(db, 'vec_atoms_hot')).toBe(false);
+
+    // 降级期间 FTS 必须继续可用（不因向量失败而瘫痪召回）
+    const seq = seedAtom(db, { id: 'u-degraded', content: '降级期间仍可命中' });
+    indexAtomFts(db, { seq, content: '降级期间仍可命中' });
+    expect(searchAtomsFts(db, '降级').map((hit) => hit.seq)).toContain(seq);
+
+    // 恢复扩展加载能力后重建；幂等恢复不丢已有原子
+    const recovered = ensureVectorIndex({
+      db,
+      dimension: 4,
+      driver: 'node:sqlite',
+      loadExtension: (target) => sqliteVec.load(target),
+    });
+    expect(recovered.available).toBe(true);
+    expect(recovered.rebuilt).toBe(true);
+    expect(tableNames(db)).toContain('vec_atoms_hot');
+    expect(searchAtomsFts(db, '降级').map((hit) => hit.seq)).toContain(seq);
+  });
+});

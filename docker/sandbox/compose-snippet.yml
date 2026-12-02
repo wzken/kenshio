@@ -1,0 +1,56 @@
+# 将以下增量配置合并进项目根目录的 docker-compose.yml：
+# 1) bot 服务新增 environment（KENSHIO_SANDBOX_URL / KENSHIO_SANDBOX_TOKEN）与 networks（default + sandbox_net）
+# 2) 新增 sandbox 服务与 internal: true 的 sandbox_net 隔离内网
+
+services:
+  bot:
+    environment:
+      KENSHIO_SANDBOX_URL: http://sandbox:8080
+      KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-change-me-in-env}
+      KENSHIO_BOOT_STATE_PATH: /app/core/.boot-state.json
+    volumes:
+      - ./data:/app/data
+      - ./plugins:/app/plugins
+      - kenshio-core:/app/core
+    networks:
+      - default
+      - sandbox_net
+
+  sandbox:
+    build:
+      context: ./docker/sandbox
+      dockerfile: Dockerfile
+    init: true
+    read_only: true
+    user: "1000:1000"
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 64
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=128m,mode=1777
+    environment:
+      SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-change-me-in-env}
+      WORKSPACES_ROOT: /workspaces
+      MPLCONFIGDIR: /tmp/matplotlib
+      SANDBOX_PORT: "8080"
+    volumes:
+      - ./data/workspaces:/workspaces:rw
+    networks:
+      - sandbox_net
+    restart: unless-stopped
+    stop_grace_period: 10s
+
+volumes:
+  kenshio-core:
+
+networks:
+  sandbox_net:
+    driver: bridge
+    internal: true

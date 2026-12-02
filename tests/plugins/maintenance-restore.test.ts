@@ -1,0 +1,586 @@
+import fs from 'node:fs';
+import type http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { DatabaseSync } from 'node:sqlite';
+import zlib from 'node:zlib';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Context, type WebuiResponse } from '../../src/contracts.ts';
+import * as lifecyclePlugin from '../../src/plugins/lifecycle.ts';
+import type { ApiContext } from '../../src/plugins/webui/api-routes.ts';
+import { handleConsoleRoutes } from '../../src/plugins/webui/console-routes.ts';
+import { compileRoute } from '../../src/plugins/webui/http-utils.ts';
+import * as webuiPlugin from '../../src/plugins/webui/index.ts';
+import * as maintenance from '../../plugins/ext-maintenance.ts';
+
+const cleanups: Array<() => void> = [];
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  while (cleanups.length > 0) cleanups.pop()!();
+});
+
+function tempRoot(prefix: string): string {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  cleanups.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+  return root;
+}
+
+function sqliteBytes(root: string, marker: string): Buffer {
+  const dir = fs.mkdtempSync(path.join(root, 'sqlite-'));
+  const file = path.join(dir, 'probe.db');
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('CREATE TABLE probe (value TEXT NOT NULL)');
+    db.prepare('INSERT INTO probe (value) VALUES (?)').run(marker);
+  } finally {
+    db.close();
+  }
+  return fs.readFileSync(file);
+}
+
+function querySqlite(file: string): string {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const row = db.prepare('SELECT value FROM probe').get() as { value?: unknown } | undefined;
+    return String(row?.value ?? '');
+  } finally {
+    db.close();
+  }
+}
+
+function manifestBytes(
+  files: Array<{ name: string; data: Buffer }>,
+  version = '2.1.13',
+  checksums?: Record<string, string>,
+): Buffer {
+  const manifest = maintenance.createBackupArchiveManifest(files, version);
+  return Buffer.from(JSON.stringify(checksums ? { ...manifest, checksums } : manifest));
+}
+
+function signedArchive(
+  files: Array<{ name: string; data: Buffer }>,
+  version = '2.1.13',
+  mutateChecksums?: (checksums: Record<string, string>) => void,
+): Buffer {
+  const manifest = maintenance.createBackupArchiveManifest(files, version);
+  mutateChecksums?.(manifest.checksums);
+  return maintenance.createTarGz([
+    ...files,
+    { name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest)) },
+  ]);
+}
+
+function writeArchive(root: string, archive: Buffer): string {
+  const file = path.join(root, `archive-${Date.now()}-${Math.random()}.tar.gz`);
+  fs.writeFileSync(file, archive);
+  return file;
+}
+
+function rawTar(
+  entries: Array<{ name: string; data?: Buffer; typeflag?: string; linkname?: string }>,
+): Buffer {
+  const chunks: Buffer[] = [];
+  for (const entry of entries) {
+    const data = entry.data ?? Buffer.alloc(0);
+    const header = Buffer.alloc(512);
+    header.write(entry.name, 0, 100, 'utf8');
+    header.write('0000644\0', 100, 8, 'ascii');
+    header.write('0000000\0', 108, 8, 'ascii');
+    header.write('0000000\0', 116, 8, 'ascii');
+    header.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+    header.write('00000000000\0', 136, 12, 'ascii');
+    header.write('        ', 148, 8, 'ascii');
+    if (entry.typeflag) header[156] = entry.typeflag.charCodeAt(0);
+    if (entry.linkname) header.write(entry.linkname, 157, 100, 'utf8');
+    header.write('ustar\0', 257, 6, 'ascii');
+    header.write('00', 263, 2, 'ascii');
+    let checksum = 0;
+    for (let index = 0; index < header.length; index++) checksum += header[index]!;
+    header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+    const padding = (512 - (data.length % 512)) % 512;
+    chunks.push(header, data, ...(padding ? [Buffer.alloc(padding)] : []));
+  }
+  chunks.push(Buffer.alloc(1024));
+  return zlib.gzipSync(Buffer.concat(chunks));
+}
+
+function parseTar(archive: Buffer): Map<string, Buffer> {
+  const tar = zlib.gunzipSync(archive);
+  const entries = new Map<string, Buffer>();
+  let offset = 0;
+  while (offset + 512 <= tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) break;
+    const nameRaw = header.subarray(0, 100);
+    const nameNul = nameRaw.indexOf(0);
+    const leaf = nameRaw.subarray(0, nameNul >= 0 ? nameNul : 100).toString('utf8');
+    const prefixRaw = header.subarray(345, 500);
+    const prefixNul = prefixRaw.indexOf(0);
+    const prefix = prefixRaw.subarray(0, prefixNul >= 0 ? prefixNul : 155).toString('utf8');
+    const name = prefix ? `${prefix}/${leaf}` : leaf;
+    const size = Number.parseInt(
+      header.subarray(124, 136).toString('ascii').replace(/\0.*$/, '').trim() || '0',
+      8,
+    );
+    const start = offset + 512;
+    entries.set(name, Buffer.from(tar.subarray(start, start + size)));
+    offset = start + Math.ceil(size / 512) * 512;
+  }
+  return entries;
+}
+
+function createBackupContext(root: string, dbBytes: Buffer) {
+  const dataDir = path.join(root, 'data');
+  const ctx = {
+    effect(fn: () => () => void) {
+      const dispose = fn();
+      return () => dispose();
+    },
+    storage: {
+      db: {
+        pragma() {},
+        async backup(destination: string) {
+          fs.writeFileSync(destination, dbBytes);
+        },
+        prepare() {
+          return { all: () => [{ quick_check: 'ok' }] };
+        },
+      },
+      pluginDataDir(owner: string) {
+        const dir = path.join(dataDir, 'plugin-data', owner);
+        fs.mkdirSync(dir, { recursive: true });
+        return dir;
+      },
+      cache(owner: string) {
+        const dir = path.join(dataDir, 'cache', owner);
+        fs.mkdirSync(dir, { recursive: true });
+        return {
+          dir,
+          get: () => undefined,
+          set: () => {},
+          del: () => {},
+          writeFile(relPath: string, data: string | Uint8Array) {
+            const full = path.join(dir, relPath);
+            fs.mkdirSync(path.dirname(full), { recursive: true });
+            fs.writeFileSync(full, data);
+            return full;
+          },
+          readFile(relPath: string) {
+            const full = path.join(dir, relPath);
+            return fs.existsSync(full) ? fs.readFileSync(full) : undefined;
+          },
+          removeFile(relPath: string) {
+            const full = path.join(dir, relPath);
+            if (fs.existsSync(full)) fs.rmSync(full, { force: true });
+          },
+          pruneFiles: () => 0,
+          clear: () => {},
+        };
+      },
+    },
+    webui: {
+      registerRoute() {
+        return () => {};
+      },
+      registerAuthHook() {
+        return () => {};
+      },
+    },
+    lifecycle: { safeMode: false, restartBot: vi.fn() },
+    pluginManager: { list: () => [] },
+  };
+  return { ctx: ctx as unknown as Context, dataDir };
+}
+
+async function startWebui(root: string, authDisabled: boolean): Promise<string> {
+  const dataDir = path.join(root, 'data');
+  fs.mkdirSync(path.join(root, 'public'), { recursive: true });
+  fs.mkdirSync(path.join(root, 'plugins', 'ui'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'public', 'index.html'), '<html><body>UI</body></html>');
+  const ctx = new Context();
+  await ctx.plugin(lifecyclePlugin, {
+    dataDir,
+    safeMode: false,
+    registerSignalHandlers: false,
+  });
+  let port = 0;
+  const ready = new Promise<void>((resolve) => {
+    void ctx.plugin(webuiPlugin, {
+      rootDir: root,
+      dataDir,
+      host: '127.0.0.1',
+      port: 0,
+      ...(authDisabled ? { authDisabled: true } : { password: 'test-pass-123' }),
+      onListening: (value) => {
+        port = value;
+        resolve();
+      },
+    });
+  });
+  cleanups.push(() => {
+    void ctx.root.fiber.dispose();
+  });
+  await ready;
+  return `http://127.0.0.1:${port}`;
+}
+
+describe('P5.3 maintenance signed atomic restore', () => {
+  it('adds a complete SHA-256 manifest to rotated backups and restores a clean staging copy', async () => {
+    const root = tempRoot('kenshio-maintenance-manifest-');
+    const dataDir = path.join(root, 'data');
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ version: '2.1.13' }));
+    const dbBytes = sqliteBytes(root, 'backup-db');
+    fs.writeFileSync(path.join(dataDir, 'system.json'), JSON.stringify({ timezone: 'UTC' }));
+    fs.writeFileSync(path.join(dataDir, 'webui-sessions.json'), JSON.stringify({ version: 1, sessions: [] }));
+    const longPath = path.join(
+      dataDir,
+      'plugin-data',
+      'ext-long',
+      ...Array.from({ length: 8 }, (_, index) => `segment-${index}-0123456789`),
+      'notes.json',
+    );
+    fs.mkdirSync(path.dirname(longPath), { recursive: true });
+    fs.writeFileSync(longPath, JSON.stringify({ hello: 'world' }));
+
+    const routes = new Map<string, (req: { body?: Record<string, unknown> }, res: WebuiResponse) => unknown>();
+    const { ctx, dataDir: ctxDataDir } = createBackupContext(root, dbBytes);
+    const webui = (ctx as unknown as {
+      webui: {
+        registerRoute(
+          plugin: string,
+          method: string,
+          route: string,
+          handler: (req: { body?: Record<string, unknown> }, res: WebuiResponse) => unknown,
+        ): () => void;
+      };
+    }).webui;
+    webui.registerRoute = (_plugin, method, route, handler) => {
+      routes.set(`${method} ${route}`, handler);
+      return () => {};
+    };
+    maintenance.apply(ctx, { enableTotp: false, maxBackupKeep: 2 });
+    expect(ctxDataDir).toBe(dataDir);
+
+    const backup = await routes.get('POST /backup')!({ body: {} }, {}) as {
+      ok: boolean;
+      backup: { file: string; filesCount: number };
+    };
+    expect(backup.ok).toBe(true);
+    const archivePath = path.join(
+      dataDir,
+      'plugin-data',
+      'ext-maintenance',
+      'backups',
+      backup.backup.file,
+    );
+    const entries = parseTar(archivePath.endsWith('.tar.gz') ? fs.readFileSync(archivePath) : Buffer.alloc(0));
+    expect(entries.has('manifest.json')).toBe(true);
+    const manifest = JSON.parse(entries.get('manifest.json')!.toString('utf8')) as maintenance.BackupArchiveManifest;
+    expect(manifest).toMatchObject({ formatVersion: 1, kenshioVersion: '2.1.13' });
+    expect(Object.keys(manifest.checksums)).toContain('memory.db');
+    expect(Object.keys(manifest.checksums)).toContain('system.json');
+    expect(Object.keys(manifest.checksums)).toContain(
+      path.relative(dataDir, longPath).replace(/\\/g, '/'),
+    );
+    expect(manifest.checksums['webui-sessions.json']).toBeUndefined();
+    expect(backup.backup.filesCount).toBe(entries.size);
+
+    const precheck = maintenance.preCheckRestore({
+      dataDir,
+      archivePath,
+      currentVersion: '2.1.13',
+    });
+    expect(precheck.ok).toBe(true);
+    expect(precheck.warnings).toEqual([]);
+    expect(precheck.files).toContain(
+      path.relative(dataDir, longPath).replace(/\\/g, '/'),
+    );
+    expect(fs.readFileSync(path.join(precheck.stagingDir, path.relative(dataDir, longPath)))).toEqual(
+      fs.readFileSync(longPath),
+    );
+  });
+
+  it('rejects Tar Slip, absolute paths, symlinks, checksum mismatches, incompatible semver and corrupt SQLite', () => {
+    const root = tempRoot('kenshio-maintenance-reject-');
+    const dataDir = path.join(root, 'data');
+    const emptyManifest = manifestBytes([], '2.1.13');
+    const pathAttacks = [
+      rawTar([
+        { name: 'manifest.json', data: emptyManifest },
+        { name: '../escape.json', data: Buffer.from('{}') },
+      ]),
+      rawTar([
+        { name: 'manifest.json', data: emptyManifest },
+        { name: '/etc/passwd', data: Buffer.from('x') },
+      ]),
+      rawTar([
+        { name: 'manifest.json', data: emptyManifest },
+        { name: 'escape', typeflag: '2', linkname: '../outside' },
+      ]),
+    ];
+    for (const archive of pathAttacks) {
+      expect(() =>
+        maintenance.preCheckRestore({
+          dataDir,
+          archivePath: writeArchive(root, archive),
+          currentVersion: '2.1.13',
+        }),
+      ).toThrow(/归档|路径|普通文件|符号链接/);
+    }
+
+    const db = sqliteBytes(root, 'ok');
+    const files = [
+      { name: 'memory.db', data: db },
+      { name: 'system.json', data: Buffer.from('{"source":"backup"}') },
+    ];
+    const mismatch = signedArchive(files, '2.1.13', (checksums) => {
+      checksums['system.json'] = '0'.repeat(64);
+    });
+    expect(() =>
+      maintenance.preCheckRestore({
+        dataDir,
+        archivePath: writeArchive(root, mismatch),
+        currentVersion: '2.1.13',
+      }),
+    ).toThrow(/SHA-256/);
+
+    const major = signedArchive(files, '3.0.0');
+    expect(() =>
+      maintenance.preCheckRestore({
+        dataDir,
+        archivePath: writeArchive(root, major),
+        currentVersion: '2.1.13',
+      }),
+    ).toThrow(/主版本/);
+
+    const corrupt = signedArchive([
+      { name: 'memory.db', data: Buffer.from('not a sqlite database') },
+    ]);
+    expect(() =>
+      maintenance.preCheckRestore({
+        dataDir,
+        archivePath: writeArchive(root, corrupt),
+        currentVersion: '2.1.13',
+      }),
+    ).toThrow(/integrity_check/);
+  });
+
+  it('warns for a minor-version difference while still staging the verified backup', () => {
+    const root = tempRoot('kenshio-maintenance-minor-');
+    const dataDir = path.join(root, 'data');
+    const archive = signedArchive(
+      [{ name: 'memory.db', data: sqliteBytes(root, 'minor') }],
+      '2.2.0',
+    );
+    const precheck = maintenance.preCheckRestore({
+      dataDir,
+      archivePath: writeArchive(root, archive),
+      currentVersion: '2.1.13',
+    });
+    expect(precheck.warnings).toHaveLength(1);
+    expect(precheck.warnings[0]).toContain('次版本');
+  });
+
+  it('switches data atomically, clears credentials and preserves maintenance-owned state', () => {
+    const root = tempRoot('kenshio-maintenance-apply-');
+    const dataDir = path.join(root, 'data');
+    const liveDb = sqliteBytes(root, 'live-db');
+    const backupDb = sqliteBytes(root, 'backup-db');
+    fs.writeFileSync(path.join(dataDir, 'memory.db'), liveDb);
+    fs.writeFileSync(path.join(dataDir, 'system.json'), '{"source":"live"}');
+    fs.writeFileSync(path.join(dataDir, 'endpoints.json'), '{"source":"live-endpoints"}');
+    fs.writeFileSync(path.join(dataDir, 'webui-sessions.json'), '{"live":true}');
+    fs.writeFileSync(path.join(dataDir, 'trusted-devices.json'), '{"live":true}');
+    const pluginDir = path.join(dataDir, 'plugin-data');
+    fs.mkdirSync(path.join(pluginDir, 'ext-other'), { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, 'ext-other', 'old.json'), '{"old":true}');
+    const maintenanceDir = path.join(pluginDir, 'ext-maintenance');
+    fs.mkdirSync(path.join(maintenanceDir, 'backups'), { recursive: true });
+    fs.writeFileSync(path.join(maintenanceDir, 'security-totp.json'), '{"current":true}');
+    fs.writeFileSync(path.join(maintenanceDir, 'backup-state.json'), '{"lastAutoDay":"current"}');
+    fs.writeFileSync(path.join(maintenanceDir, 'backups', 'backup-slot-0.tar.gz'), 'current-backup');
+
+    const archive = signedArchive([
+      { name: 'memory.db', data: backupDb },
+      { name: 'system.json', data: Buffer.from('{"source":"backup"}') },
+      { name: 'webui-sessions.json', data: Buffer.from('{"backup":true}') },
+      { name: 'trusted-devices.json', data: Buffer.from('{"backup":true}') },
+      { name: 'plugin-data/ext-other/new.json', data: Buffer.from('{"new":true}') },
+      { name: 'plugin-data/ext-maintenance/security-totp.json', data: Buffer.from('{"evil":true}') },
+    ]);
+    const precheck = maintenance.preCheckRestore({
+      dataDir,
+      archivePath: writeArchive(root, archive),
+      currentVersion: '2.1.13',
+    });
+    expect(precheck.skippedFiles).toEqual(
+      expect.arrayContaining(['webui-sessions.json', 'trusted-devices.json']),
+    );
+
+    const closeDatabase = vi.fn();
+    const scheduleRestart = vi.fn();
+    const result = maintenance.applyRestore({
+      dataDir,
+      stagingDir: precheck.stagingDir,
+      closeDatabase,
+      scheduleRestart,
+    });
+    expect(closeDatabase).toHaveBeenCalledTimes(1);
+    expect(scheduleRestart).toHaveBeenCalledWith('restore-applied');
+    expect(querySqlite(path.join(dataDir, 'memory.db'))).toBe('backup-db');
+    expect(fs.readFileSync(path.join(dataDir, 'system.json'), 'utf8')).toBe('{"source":"backup"}');
+    expect(fs.readFileSync(path.join(dataDir, 'endpoints.json'), 'utf8')).toBe('{"source":"live-endpoints"}');
+    expect(fs.existsSync(path.join(dataDir, 'webui-sessions.json'))).toBe(false);
+    expect(fs.existsSync(path.join(dataDir, 'trusted-devices.json'))).toBe(false);
+    expect(fs.existsSync(path.join(pluginDir, 'ext-other', 'old.json'))).toBe(false);
+    expect(fs.readFileSync(path.join(pluginDir, 'ext-other', 'new.json'), 'utf8')).toBe('{"new":true}');
+    expect(fs.readFileSync(path.join(maintenanceDir, 'security-totp.json'), 'utf8')).toBe('{"current":true}');
+    expect(fs.readFileSync(path.join(maintenanceDir, 'backup-state.json'), 'utf8')).toBe(
+      '{"lastAutoDay":"current"}',
+    );
+    expect(fs.readFileSync(path.join(maintenanceDir, 'backups', 'backup-slot-0.tar.gz'), 'utf8')).toBe(
+      'current-backup',
+    );
+    expect(result.clearedCredentials).toEqual(
+      expect.arrayContaining(['webui-sessions.json', 'trusted-devices.json']),
+    );
+    expect(result.preservedFiles).toEqual(
+      expect.arrayContaining([
+        'plugin-data/ext-maintenance/security-totp.json',
+        'plugin-data/ext-maintenance/backup-state.json',
+        'plugin-data/ext-maintenance/backups',
+      ]),
+    );
+    expect(fs.existsSync(path.join(result.rollbackDir, 'database', 'memory.db'))).toBe(true);
+    expect(fs.existsSync(path.join(result.rollbackDir, 'data-root', 'webui-sessions.json'))).toBe(true);
+    expect(fs.readFileSync(path.join(result.rollbackDir, 'data-root', 'system.json'), 'utf8')).toBe(
+      '{"source":"live"}',
+    );
+    expect(
+      fs.readFileSync(path.join(result.rollbackDir, 'plugin-data', 'ext-other', 'old.json'), 'utf8'),
+    ).toBe('{"old":true}');
+  });
+
+  it('automatically restores the live snapshot when the switch fails midway', () => {
+    const root = tempRoot('kenshio-maintenance-rollback-');
+    const dataDir = path.join(root, 'data');
+    const liveDb = sqliteBytes(root, 'live-db');
+    const backupDb = sqliteBytes(root, 'backup-db');
+    fs.writeFileSync(path.join(dataDir, 'memory.db'), liveDb);
+    fs.writeFileSync(path.join(dataDir, 'system.json'), '{"source":"live"}');
+    fs.writeFileSync(path.join(dataDir, 'webui-sessions.json'), '{"live":true}');
+    fs.mkdirSync(path.join(dataDir, 'plugin-data', 'ext-other'), { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'plugin-data', 'ext-other', 'old.json'), '{"old":true}');
+
+    const precheck = maintenance.preCheckRestore({
+      dataDir,
+      archivePath: writeArchive(
+        root,
+        signedArchive([
+          { name: 'memory.db', data: backupDb },
+          { name: 'system.json', data: Buffer.from('{"source":"backup"}') },
+          { name: 'plugin-data/ext-other/new.json', data: Buffer.from('{"new":true}') },
+        ]),
+      ),
+      currentVersion: '2.1.13',
+    });
+
+    const originalRename = fs.renameSync.bind(fs);
+    let injected = false;
+    vi.spyOn(fs, 'renameSync').mockImplementation((source, destination) => {
+      if (!injected && String(destination).endsWith(`${path.sep}system.json`)) {
+        injected = true;
+        throw new Error('EIO: injected switch failure');
+      }
+      return originalRename(source, destination);
+    });
+    const scheduleRestart = vi.fn();
+    expect(() =>
+      maintenance.applyRestore({
+        dataDir,
+        stagingDir: precheck.stagingDir,
+        closeDatabase: () => {},
+        scheduleRestart,
+      }),
+    ).toThrow(/恢复失败，已自动回滚/);
+    expect(injected).toBe(true);
+    expect(scheduleRestart).toHaveBeenCalledWith('restore-rollback');
+    expect(querySqlite(path.join(dataDir, 'memory.db'))).toBe('live-db');
+    expect(fs.readFileSync(path.join(dataDir, 'system.json'), 'utf8')).toBe('{"source":"live"}');
+    expect(fs.readFileSync(path.join(dataDir, 'webui-sessions.json'), 'utf8')).toBe('{"live":true}');
+    expect(fs.readFileSync(path.join(dataDir, 'plugin-data', 'ext-other', 'old.json'), 'utf8')).toBe(
+      '{"old":true}',
+    );
+  });
+
+  it('exposes the two canonical console paths through the plugin route dispatcher', async () => {
+    const root = tempRoot('kenshio-maintenance-console-');
+    const dataDir = path.join(root, 'data');
+    const seen: Array<{ route: string; body: unknown }> = [];
+    const routes = [
+      compileRoute(1, 'ext-maintenance', 'POST', '/restore/precheck', (req) => {
+        seen.push({ route: 'precheck', body: req.body });
+        return { ok: true, stage: 'precheck' };
+      }),
+      compileRoute(2, 'ext-maintenance', 'POST', '/restore/apply', (req) => {
+        seen.push({ route: 'apply', body: req.body });
+        return { ok: true, stage: 'apply' };
+      }),
+    ];
+    const api = { dataDir, routes } as unknown as ApiContext;
+
+    for (const pathname of [
+      '/api/maintenance/restore/precheck',
+      '/api/maintenance/restore/apply',
+    ]) {
+      const req = Readable.from([Buffer.from('{"probe":true}')]) as unknown as http.IncomingMessage;
+      Object.assign(req, {
+        method: 'POST',
+        url: pathname,
+        headers: { 'content-type': 'application/json' },
+      });
+      let body = '';
+      const res = {
+        writeHead() {},
+        end(chunk?: string | Uint8Array) {
+          body += chunk ? Buffer.from(chunk).toString('utf8') : '';
+        },
+        writableEnded: false,
+        headersSent: false,
+      } as unknown as http.ServerResponse;
+      expect(await handleConsoleRoutes(api, req, res, pathname, 'POST')).toBe(true);
+      expect(JSON.parse(body)).toEqual({ ok: true, stage: pathname.endsWith('precheck') ? 'precheck' : 'apply' });
+    }
+    expect(seen).toEqual([
+      { route: 'precheck', body: { probe: true } },
+      { route: 'apply', body: { probe: true } },
+    ]);
+  });
+
+  it('keeps canonical restore routes behind the carrier session and authDisabled write gate', async () => {
+    const protectedRoot = tempRoot('kenshio-maintenance-auth-');
+    const protectedBase = await startWebui(protectedRoot, false);
+    const unauthenticated = await fetch(`${protectedBase}/api/maintenance/restore/precheck`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    expect(unauthenticated.status).toBe(401);
+
+    const disabledRoot = tempRoot('kenshio-maintenance-auth-disabled-');
+    const disabledBase = await startWebui(disabledRoot, true);
+    const disabledWrite = await fetch(`${disabledBase}/api/maintenance/restore/apply`, {
+      method: 'POST',
+      headers: { Origin: disabledBase, 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    expect(disabledWrite.status).toBe(403);
+    expect((await disabledWrite.json()) as { error: string }).toEqual({
+      error: '当前处于无鉴权模式，已禁止写操作',
+    });
+  });
+});

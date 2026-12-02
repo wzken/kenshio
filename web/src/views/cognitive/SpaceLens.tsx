@@ -1,0 +1,1913 @@
+/**
+ * web/src/views/cognitive/SpaceLens.tsx — 图文记忆星图（基于 react-force-graph-2d）。
+ *
+ * 核心体验：
+ * 1) 缩放分层（LOD）：缩远呈现静谧深空星点、极细星轨与核心主题名；拉近时带 mediaSha256 的节点
+ *    平滑浮现圆形裁剪微缩图 + 柔和星晕，文字标签按权重渐显不拥挤。
+ * 2) 聚焦与流光：点击节点镜头平滑飞向居中，点亮 1 跳星座邻域、压暗非关联节点，并沿关联边
+ *    放出克制的单向微光粒子（区分语义关联、提炼来源与记忆更新）。
+ * 3) 记忆生长时间轴：底部极简悬浮时间滑块，直连后端 atSeq，拖动或播放可观察星图随时间生长。
+ * 4) 图文联动磨砂抽屉：顶部高清原图预览（点击大图灯箱）+ 记忆正文 + 关联星体一键飞跃 + 证据溯源与回滚。
+ */
+import * as React from 'react';
+import ForceGraph2D, {
+  type ForceGraphMethods,
+  type LinkObject,
+  type NodeObject,
+} from 'react-force-graph-2d';
+import {
+  ArrowUpRight,
+  Compass,
+  Expand,
+  Image as ImageIcon,
+  Layers,
+  List,
+  Minimize2,
+  Minus,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  Sun,
+  Trash2,
+  Undo2,
+  Users,
+  Wand2,
+  X,
+} from 'lucide-react';
+import {
+  createClaim,
+  distillScope,
+  fetchEvidence,
+  fetchGraph,
+  fetchHealth,
+  fetchMembers,
+  forgetClaim,
+  revokeMember,
+  rollbackSupersede,
+  type StudioEvidence,
+  type StudioGraph,
+  type StudioGraphNode,
+  type StudioHealth,
+  type StudioMember,
+} from '../../lib/studio-api';
+import { defaultClaimVisibility, type ClaimVisibility } from '../../lib/claim-visibility';
+import { formatRelativeTime, formatScopeKey, formatVisibility } from '../../lib/humanize';
+import { friendlyError } from '../../lib/ui-errors';
+import { authHeaders, cn } from '../../lib/utils';
+import type { ScopeSelection } from '../../lib/use-scope-selection';
+import { useToast } from '../../lib/use-toast';
+import { ScopeField } from '../../components/ScopeField';
+import { Button, Modal } from '../../components/ui/coss';
+import './space-lens.css';
+
+type KindFilter = 'entity' | 'claim' | 'directive' | 'utterance';
+type RelationFilter = 'RELATES' | 'SUPERSEDES' | 'DERIVED_FROM';
+
+interface StarNode extends NodeObject {
+  id: string;
+  atomId: string;
+  label: string;
+  fullLabel: string;
+  kind: KindFilter;
+  rawKind: string;
+  seq: number;
+  isActive: boolean;
+  entityAnchor: boolean;
+  degree: number;
+  createdAt: number;
+  visibility: string;
+  subjectName?: string;
+  mediaSha256?: string;
+}
+
+interface StarLink extends LinkObject {
+  id: string;
+  linkId: string;
+  source: string | StarNode;
+  target: string | StarNode;
+  srcId: string;
+  dstId: string;
+  relation: string;
+  weight: number;
+  evidence?: string;
+}
+
+interface CachedBlobImage {
+  status: 'loading' | 'ready' | 'error';
+  img?: HTMLImageElement;
+  objectUrl?: string;
+}
+
+interface ConfirmState {
+  title: string;
+  message: string;
+  confirmText: string;
+  danger: boolean;
+  run: () => Promise<void> | void;
+}
+
+const RELATION_LABELS: Record<string, string> = {
+  RELATES: '语义关联',
+  SUPERSEDES: '记忆更新',
+  DERIVED_FROM: '提炼来源',
+};
+
+const KIND_META: Record<
+  KindFilter,
+  {
+    label: string;
+    starTitle: string;
+    starmapColor: string;
+    classicColor: string;
+    dotClass: string;
+    badgeStarmap: string;
+    badgeClassic: string;
+  }
+> = {
+  entity: {
+    label: '核心主题',
+    starTitle: '恒星 · 核心主题',
+    starmapColor: '#7fb8b1',
+    classicColor: '#0f766e',
+    dotClass: 'bg-[#38b2ac]',
+    badgeStarmap: 'bg-[#7fb8b1]/15 text-[#c8e4e0] border border-[#7fb8b1]/30',
+    badgeClassic: 'bg-[#0f766e]/10 text-[#0f766e] dark:bg-[#38b2ac]/15 dark:text-[#5eead4]',
+  },
+  claim: {
+    label: '长期事实',
+    starTitle: '行星 · 长期事实',
+    starmapColor: '#93a7bd',
+    classicColor: '#2563eb',
+    dotClass: 'bg-sky-400',
+    badgeStarmap: 'bg-[#93a7bd]/15 text-[#cfdae6] border border-[#93a7bd]/25',
+    badgeClassic: 'bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300',
+  },
+  directive: {
+    label: '约定指令',
+    starTitle: '星标 · 约定指令',
+    starmapColor: '#c2a468',
+    classicColor: '#b45309',
+    dotClass: 'bg-amber-400',
+    badgeStarmap: 'bg-[#c2a468]/15 text-[#e3d3b4] border border-[#c2a468]/25',
+    badgeClassic: 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300',
+  },
+  utterance: {
+    label: '原始对话',
+    starTitle: '星尘 · 原始对话',
+    starmapColor: '#8b93a1',
+    classicColor: '#64748b',
+    dotClass: 'bg-zinc-400',
+    badgeStarmap: 'bg-zinc-500/20 text-zinc-200 border border-zinc-400/25',
+    badgeClassic: 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300',
+  },
+};
+
+const ALL_KINDS: KindFilter[] = ['entity', 'claim', 'directive', 'utterance'];
+const ALL_RELATIONS: RelationFilter[] = ['RELATES', 'SUPERSEDES', 'DERIVED_FROM'];
+
+function relationLabel(relation: string): string {
+  return RELATION_LABELS[relation] ?? relation;
+}
+
+function kindOf(kind: string, entityAnchor?: boolean): KindFilter {
+  if (entityAnchor || kind === 'entity') return 'entity';
+  if (kind === 'directive') return 'directive';
+  if (kind === 'utterance') return 'utterance';
+  return 'claim';
+}
+
+function compactNodeLabel(node: StudioGraphNode): string {
+  const entity = Boolean(node.entityAnchor);
+  const text = node.label.replace(/\s+/g, ' ').trim();
+  if (!text) return `${KIND_META[kindOf(node.kind, entity)].label} #${node.seq}`;
+  const limit = entity ? 14 : 18;
+  return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+function isOrphan(node: StudioGraphNode): boolean {
+  return node.hasEdge === undefined ? (node.degree ?? 0) === 0 : !node.hasEdge;
+}
+
+function endpointId(endpoint: string | StarNode): string {
+  return typeof endpoint === 'string' ? endpoint : endpoint.id;
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function formatTime(value: number): string {
+  return new Date(value).toLocaleString('zh-CN', { hour12: false });
+}
+
+function pct(value: number): string {
+  return `${(value * 100).toFixed(1)}%`;
+}
+
+function baseRadiusOf(node: StarNode): number {
+  const deg = Math.min(12, node.degree || 0);
+  if (node.kind === 'entity') return 7 + deg * 0.35;
+  if (node.kind === 'directive') return 5.2 + deg * 0.22;
+  if (node.kind === 'claim') return 4.6 + deg * 0.22;
+  return 3.2 + deg * 0.14;
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
+export function SpaceLens({
+  theme,
+  scope,
+  focusAtomId,
+  onFocusApplied,
+}: {
+  theme: 'light' | 'dark';
+  scope: ScopeSelection;
+  focusAtomId?: string;
+  onFocusApplied?: () => void;
+}): React.JSX.Element {
+  const [graph, setGraph] = React.useState<StudioGraph | null>(null);
+  const [health, setHealth] = React.useState<StudioHealth | null>(null);
+  const [members, setMembers] = React.useState<StudioMember[]>([]);
+  const [membersOpen, setMembersOpen] = React.useState(false);
+  const [claimOpen, setClaimOpen] = React.useState(false);
+  const [claimDraft, setClaimDraft] = React.useState<{
+    content: string;
+    subjectKey: string;
+    visibility: ClaimVisibility;
+  }>(() => ({ content: '', subjectKey: '', visibility: defaultClaimVisibility('') }));
+  const [claiming, setClaiming] = React.useState(false);
+  const [distilling, setDistilling] = React.useState(false);
+
+  const [hops, setHops] = React.useState(1);
+  const [maxNodes, setMaxNodes] = React.useState(120);
+  const [atSeq, setAtSeq] = React.useState<number | null>(null);
+  const [playing, setPlaying] = React.useState(false);
+
+  const [visualMode, setVisualMode] = React.useState<'starmap' | 'classic'>(() => {
+    try {
+      return localStorage.getItem('kenshio:space-visual-mode') === 'classic' ? 'classic' : 'starmap';
+    } catch {
+      return 'starmap';
+    }
+  });
+  const [viewMode, setViewMode] = React.useState<'graph' | 'list'>('graph');
+
+  const [kindFilters, setKindFilters] = React.useState<Record<KindFilter, boolean>>({
+    entity: true,
+    claim: true,
+    directive: true,
+    utterance: true,
+  });
+  const [relationFilters, setRelationFilters] = React.useState<Record<RelationFilter, boolean>>({
+    RELATES: true,
+    SUPERSEDES: true,
+    DERIVED_FROM: true,
+  });
+  const [showOrphans, setShowOrphans] = React.useState(false);
+  const [hudOpen, setHudOpen] = React.useState(false);
+  const [fullscreen, setFullscreen] = React.useState(false);
+
+  const [searchQuery, setSearchQuery] = React.useState('');
+  const [searchFocused, setSearchFocused] = React.useState(false);
+  const [zoomPct, setZoomPct] = React.useState(100);
+  const [selectedId, setSelectedId] = React.useState<string | undefined>();
+  const [hoveredId, setHoveredId] = React.useState<string | undefined>();
+  const [evidence, setEvidence] = React.useState<StudioEvidence | null>(null);
+  const [evidenceLoading, setEvidenceLoading] = React.useState(false);
+  const [lightboxUrl, setLightboxUrl] = React.useState<string | null>(null);
+  const [lastForget, setLastForget] = React.useState<{ atomId: string; linkId: string } | null>(null);
+  const [confirmState, setConfirmState] = React.useState<ConfirmState | null>(null);
+
+  const [loading, setLoading] = React.useState(false);
+  const [reload, setReload] = React.useState(0);
+  const [error, setError] = React.useState('');
+  const [stageSize, setStageSize] = React.useState<{ width: number; height: number }>({
+    width: 960,
+    height: 620,
+  });
+  const [imageCacheTick, setImageCacheTick] = React.useState(0);
+
+  const { showToast } = useToast();
+
+  const wrapRef = React.useRef<HTMLDivElement | null>(null);
+  const stageRef = React.useRef<HTMLDivElement | null>(null);
+  const fgRef = React.useRef<ForceGraphMethods<StarNode, StarLink> | undefined>(undefined);
+  const posCacheRef = React.useRef<Map<string, { x: number; y: number }>>(new Map());
+  const imageCacheRef = React.useRef<Map<string, CachedBlobImage>>(new Map());
+  const currentZoomRef = React.useRef(1);
+  const lastZoomPctRef = React.useRef(100);
+  const initialFitDoneRef = React.useRef(false);
+
+  const isStarmap = visualMode === 'starmap';
+  const isDarkCanvas = isStarmap || theme === 'dark';
+
+  const toggleVisualMode = React.useCallback(() => {
+    setVisualMode((current) => {
+      const next = current === 'starmap' ? 'classic' : 'starmap';
+      try {
+        localStorage.setItem('kenshio:space-visual-mode', next);
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const refresh = React.useCallback(() => setReload((v) => v + 1), []);
+
+  // 监听舞台尺寸变化，驱动 ForceGraph2D 自适应画布宽高（带阈值防抖，避免 ResizeObserver 递归抖动）。
+  React.useEffect(() => {
+    const el = stageRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      const nextW = Math.round(rect.width);
+      const nextH = Math.round(rect.height);
+      if (nextW > 0 && nextH > 0) {
+        setStageSize((prev) =>
+          Math.abs(prev.width - nextW) >= 2 || Math.abs(prev.height - nextH) >= 2
+            ? { width: nextW, height: nextH }
+            : prev,
+        );
+      }
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [fullscreen, viewMode]);
+
+  // 卸载时释放全部已创建的 Blob ObjectURL，避免内存泄漏。
+  React.useEffect(() => {
+    const cache = imageCacheRef.current;
+    return () => {
+      for (const entry of cache.values()) {
+        if (entry.objectUrl) URL.revokeObjectURL(entry.objectUrl);
+      }
+      cache.clear();
+    };
+  }, []);
+
+  // 带鉴权加载 `/api/media/blobs/:sha256` 并缓存为 HTMLImageElement（供星图微缩图与抽屉原图共用）。
+  const ensureBlobImage = React.useCallback((sha: string | undefined) => {
+    if (!sha) return;
+    const cache = imageCacheRef.current;
+    if (cache.has(sha)) return;
+    cache.set(sha, { status: 'loading' });
+    fetch(`/api/media/blobs/${encodeURIComponent(sha)}`, {
+      headers: authHeaders(),
+      credentials: 'same-origin',
+    })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.blob();
+      })
+      .then((blob) => {
+        const objectUrl = URL.createObjectURL(blob);
+        const img = new Image();
+        img.decoding = 'async';
+        img.onload = () => {
+          cache.set(sha, { status: 'ready', img, objectUrl });
+          setImageCacheTick((n) => n + 1);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          cache.set(sha, { status: 'error' });
+        };
+        img.src = objectUrl;
+      })
+      .catch(() => {
+        cache.set(sha, { status: 'error' });
+      });
+  }, []);
+
+  // 切换作用域时重置状态
+  React.useEffect(() => {
+    setClaimDraft((current) => ({ ...current, visibility: defaultClaimVisibility(scope.scopeKey) }));
+    setSelectedId(undefined);
+    setHoveredId(undefined);
+    setEvidence(null);
+    setSearchQuery('');
+    setAtSeq(null);
+    setPlaying(false);
+    posCacheRef.current.clear();
+    initialFitDoneRef.current = false;
+  }, [scope.scopeKey]);
+
+  // 拉取图谱数据（支持 atSeq 历史切片）
+  React.useEffect(() => {
+    if (!scope.scopeKey) {
+      setGraph(null);
+      setHealth(null);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    setError('');
+    fetchGraph(scope.scopeKey, {
+      hops,
+      maxNodes,
+      ...(atSeq !== null ? { atSeq } : {}),
+    })
+      .then((next) => {
+        if (!cancelled) setGraph(next);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(friendlyError(err));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scope.scopeKey, hops, maxNodes, atSeq, reload]);
+
+  // 拉取记忆健康度
+  React.useEffect(() => {
+    if (!scope.scopeKey) {
+      setHealth(null);
+      return;
+    }
+    let cancelled = false;
+    fetchHealth(scope.scopeKey)
+      .then((next) => {
+        if (!cancelled) setHealth(next);
+      })
+      .catch(() => {
+        if (!cancelled) setHealth(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scope.scopeKey, reload]);
+
+  // 拉取群成员别名（弹窗展开时）
+  React.useEffect(() => {
+    if (!membersOpen || !scope.scopeKey) return;
+    let cancelled = false;
+    fetchMembers(scope.scopeKey)
+      .then((next) => {
+        if (!cancelled) setMembers(next);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) showToast(`${friendlyError(err)} 请稍后重试或刷新页面。`, 'error');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [membersOpen, scope.scopeKey, reload, showToast]);
+
+  // 选中节点时加载证据溯源与关联详情
+  React.useEffect(() => {
+    if (!selectedId || !scope.scopeKey) {
+      setEvidence(null);
+      return;
+    }
+    let cancelled = false;
+    setEvidenceLoading(true);
+    fetchEvidence(selectedId, scope.scopeKey)
+      .then((next) => {
+        if (cancelled) return;
+        setEvidence(next);
+        if (next.atom.mediaSha256) ensureBlobImage(next.atom.mediaSha256);
+      })
+      .catch(() => {
+        if (!cancelled) setEvidence(null);
+      })
+      .finally(() => {
+        if (!cancelled) setEvidenceLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedId, scope.scopeKey, reload, ensureBlobImage]);
+
+  // 预取当前图谱里所有带 mediaSha256 的节点图片
+  React.useEffect(() => {
+    if (!graph) return;
+    for (const node of graph.nodes) {
+      if (node.mediaSha256) ensureBlobImage(node.mediaSha256);
+    }
+  }, [graph, ensureBlobImage]);
+
+  // 记忆生长时间轴自动播放
+  const maxSeq = graph?.meta?.maxSeq ?? 0;
+  React.useEffect(() => {
+    if (!playing || maxSeq <= 1) return;
+    const step = Math.max(1, Math.ceil(maxSeq / 24));
+    const timer = window.setInterval(() => {
+      setAtSeq((prev) => {
+        const cur = prev ?? 1;
+        if (cur >= maxSeq) {
+          setPlaying(false);
+          return null;
+        }
+        return Math.min(maxSeq, cur + step);
+      });
+    }, 850);
+    return () => window.clearInterval(timer);
+  }, [playing, maxSeq]);
+
+  // 构造稳定且带坐标缓存的 ForceGraph2D 数据集
+  const graphData = React.useMemo<{ nodes: StarNode[]; links: StarLink[] }>(() => {
+    if (!graph) return { nodes: [], links: [] };
+    const visibleNodes: StarNode[] = [];
+    const visibleIds = new Set<string>();
+
+    for (const raw of graph.nodes) {
+      const kind = kindOf(raw.kind, raw.entityAnchor);
+      if (!kindFilters[kind]) continue;
+      if (!showOrphans && isOrphan(raw) && !raw.entityAnchor && !raw.mediaSha256) continue;
+      const cached = posCacheRef.current.get(raw.id);
+      visibleIds.add(raw.id);
+      visibleNodes.push({
+        id: raw.id,
+        atomId: raw.atomId,
+        label: compactNodeLabel(raw),
+        fullLabel: raw.label || compactNodeLabel(raw),
+        kind,
+        rawKind: raw.kind,
+        seq: raw.seq,
+        isActive: raw.isActive,
+        entityAnchor: Boolean(raw.entityAnchor),
+        degree: raw.degree ?? 0,
+        createdAt: raw.createdAt,
+        visibility: raw.visibility,
+        ...(raw.subjectName ? { subjectName: raw.subjectName } : {}),
+        ...(raw.mediaSha256 ? { mediaSha256: raw.mediaSha256 } : {}),
+        ...(cached ? { x: cached.x, y: cached.y } : {}),
+      });
+    }
+
+    const visibleLinks: StarLink[] = [];
+    for (const edge of graph.edges) {
+      const rel = edge.relation as RelationFilter;
+      if (ALL_RELATIONS.includes(rel) && !relationFilters[rel]) continue;
+      if (!visibleIds.has(edge.src) || !visibleIds.has(edge.dst)) continue;
+      visibleLinks.push({
+        id: edge.id,
+        linkId: edge.linkId,
+        source: edge.src,
+        target: edge.dst,
+        srcId: edge.src,
+        dstId: edge.dst,
+        relation: edge.relation,
+        weight: edge.weight,
+        ...(edge.evidence ? { evidence: edge.evidence } : {}),
+      });
+    }
+
+    return { nodes: visibleNodes, links: visibleLinks };
+  }, [graph, kindFilters, relationFilters, showOrphans]);
+
+  // 计算 1 跳邻接表（用于点亮星座邻域 & 抽屉里的一键飞跃）
+  const adjacencyMap = React.useMemo(() => {
+    const map = new Map<string, Array<{ targetId: string; relation: string; linkId: string }>>();
+    for (const link of graphData.links) {
+      const s = link.srcId;
+      const t = link.dstId;
+      if (!map.has(s)) map.set(s, []);
+      if (!map.has(t)) map.set(t, []);
+      map.get(s)!.push({ targetId: t, relation: link.relation, linkId: link.linkId });
+      map.get(t)!.push({ targetId: s, relation: link.relation, linkId: link.linkId });
+    }
+    return map;
+  }, [graphData.links]);
+
+  const nodeById = React.useMemo(() => {
+    const map = new Map<string, StarNode>();
+    for (const node of graphData.nodes) map.set(node.id, node);
+    return map;
+  }, [graphData.nodes]);
+
+  const activeFocusId = selectedId ?? hoveredId;
+  const focusNeighbors = React.useMemo(() => {
+    const set = new Set<string>();
+    if (!activeFocusId) return set;
+    set.add(activeFocusId);
+    for (const edge of adjacencyMap.get(activeFocusId) ?? []) {
+      set.add(edge.targetId);
+    }
+    return set;
+  }, [activeFocusId, adjacencyMap]);
+
+  // 调整力导向物理参数，让星图分布舒展透气
+  React.useEffect(() => {
+    const fg = fgRef.current;
+    if (!fg || viewMode !== 'graph') return;
+    const charge = fg.d3Force('charge') as { strength?: (n: number) => void } | undefined;
+    charge?.strength?.(-150);
+    const link = fg.d3Force('link') as { distance?: (n: number) => void } | undefined;
+    link?.distance?.(66);
+  }, [graphData, viewMode]);
+
+  // 平滑飞跃聚焦到指定星体（右侧抽屉展开时自动向左微偏，让焦点星体与微缩图落在视野正中）
+  const flyToNode = React.useCallback(
+    (nodeId: string, opts: { select?: boolean } = {}) => {
+      const target = nodeById.get(nodeId);
+      const willSelect = opts.select !== false;
+      if (willSelect) setSelectedId(nodeId);
+      if (!target || !Number.isFinite(target.x) || !Number.isFinite(target.y)) return;
+      const fg = fgRef.current;
+      if (!fg) return;
+      const nextZoom = clamp(Math.max(2.15, currentZoomRef.current), 1.8, 3.6);
+      const drawerOffsetX = willSelect && stageSize.width >= 768 ? 110 / nextZoom : 0;
+      fg.centerAt((target.x as number) + drawerOffsetX, target.y as number, 420);
+      fg.zoom(nextZoom, 420);
+      currentZoomRef.current = nextZoom;
+      const pctNext = Math.round(nextZoom * 100);
+      lastZoomPctRef.current = pctNext;
+      setZoomPct(pctNext);
+    },
+    [nodeById, stageSize.width],
+  );
+
+  // 响应外部跨页跳转聚焦指定记忆原子
+  React.useEffect(() => {
+    if (!focusAtomId || graphData.nodes.length === 0) return;
+    if (nodeById.has(focusAtomId)) {
+      flyToNode(focusAtomId, { select: true });
+      onFocusApplied?.();
+    }
+  }, [focusAtomId, graphData.nodes.length, nodeById, flyToNode, onFocusApplied]);
+
+  // 搜索候选（支持按正文、主题名、序号快速飞跃）
+  const searchResults = React.useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return graphData.nodes
+      .filter((n) =>
+        `${n.fullLabel} ${n.subjectName ?? ''} #${n.seq} ${KIND_META[n.kind].label}`
+          .toLowerCase()
+          .includes(q),
+      )
+      .slice(0, 8);
+  }, [graphData.nodes, searchQuery]);
+
+  // 记录物理稳定后的星体坐标，保证拖动时间轴时不乱跳
+  const handleEngineStop = React.useCallback(() => {
+    for (const node of graphData.nodes) {
+      if (typeof node.x === 'number' && typeof node.y === 'number') {
+        posCacheRef.current.set(node.id, { x: node.x, y: node.y });
+      }
+    }
+    if (!initialFitDoneRef.current && graphData.nodes.length > 0 && fgRef.current) {
+      initialFitDoneRef.current = true;
+      fgRef.current.zoomToFit(420, 64);
+    }
+  }, [graphData.nodes]);
+
+  // 自定义节点绘制：实现缩放分层 LOD + 圆形裁剪微缩图 + 柔和星晕
+  const paintNode = React.useCallback(
+    (nodeObj: NodeObject, ctx: CanvasRenderingContext2D, globalScale: number) => {
+      void imageCacheTick;
+      const node = nodeObj as StarNode;
+      if (typeof node.x !== 'number' || typeof node.y !== 'number') return;
+
+      const x = node.x;
+      const y = node.y;
+      const isSelected = selectedId === node.id;
+      const isHovered = hoveredId === node.id;
+      const inFocus = !activeFocusId || focusNeighbors.has(node.id);
+      const alpha = inFocus ? (node.isActive ? 1 : 0.45) : 0.16;
+
+      const meta = KIND_META[node.kind];
+      const baseColor = isDarkCanvas ? meta.starmapColor : meta.classicColor;
+      const baseR = baseRadiusOf(node);
+      const hasMedia = Boolean(node.mediaSha256);
+      const cachedImg = node.mediaSha256 ? imageCacheRef.current.get(node.mediaSha256) : undefined;
+      const imgReady = Boolean(
+        cachedImg?.status === 'ready' && cachedImg.img && cachedImg.img.complete && cachedImg.img.naturalWidth > 0,
+      );
+
+      // 图文节点拉近平滑浮现圆形微缩图
+      const thumbMix = hasMedia
+        ? isSelected
+          ? 1
+          : clamp((globalScale - 1.0) / 0.72, 0, 1)
+        : 0;
+      const radius = baseR + thumbMix * 8.5 + (isSelected ? 1.8 : isHovered ? 1 : 0);
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      // 1) 克制星晕（仅柔和衰减光环，零刺眼霓虹）
+      if (isStarmap && (node.kind === 'entity' || isSelected || isHovered || thumbMix > 0.2)) {
+        const haloR = radius * (isSelected ? 2.5 : 2.0);
+        const grad = ctx.createRadialGradient(x, y, radius * 0.45, x, y, haloR);
+        grad.addColorStop(0, isSelected ? 'rgba(127, 184, 177, 0.22)' : 'rgba(139, 147, 161, 0.13)');
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(x, y, haloR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 2) 星体核心 / 图文圆形微缩图
+      if (thumbMix > 0.05 && imgReady && cachedImg?.img) {
+        const img = cachedImg.img;
+        const side = Math.min(img.naturalWidth, img.naturalHeight);
+        const sx = (img.naturalWidth - side) / 2;
+        const sy = (img.naturalHeight - side) / 2;
+
+        // 底层圆盘兜底
+        ctx.fillStyle = isDarkCanvas ? '#181c24' : '#e4e7ec';
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 圆形裁剪微缩图
+        ctx.save();
+        ctx.globalAlpha = alpha * thumbMix;
+        ctx.beginPath();
+        ctx.arc(x, y, Math.max(1, radius - 0.8), 0, Math.PI * 2);
+        ctx.clip();
+        ctx.drawImage(img, sx, sy, side, side, x - radius, y - radius, radius * 2, radius * 2);
+        ctx.restore();
+
+        // 柔和精致边框环
+        ctx.strokeStyle = isSelected
+          ? '#5eead4'
+          : isDarkCanvas
+            ? 'rgba(241, 245, 249, 0.72)'
+            : 'rgba(15, 118, 110, 0.55)';
+        ctx.lineWidth = (isSelected ? 2 : 1.2) / Math.max(0.8, globalScale * 0.6);
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        // 远景星点或纯文本记忆星体
+        ctx.fillStyle = baseColor;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 恒星中心微亮内核
+        if (isStarmap && (node.kind === 'entity' || isSelected)) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+          ctx.beginPath();
+          ctx.arc(x, y, radius * 0.36, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // 远景下的图文记忆双圈提示环，提示放大可看图
+        if (hasMedia) {
+          ctx.strokeStyle = isDarkCanvas ? 'rgba(94, 234, 212, 0.65)' : 'rgba(15, 118, 110, 0.55)';
+          ctx.lineWidth = 0.9 / Math.max(0.7, globalScale * 0.5);
+          ctx.beginPath();
+          ctx.arc(x, y, radius + 2.4, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+
+        if (isSelected || isHovered) {
+          ctx.strokeStyle = isSelected ? '#5eead4' : isDarkCanvas ? 'rgba(255,255,255,0.65)' : 'rgba(15,23,42,0.5)';
+          ctx.lineWidth = 1.4 / Math.max(0.7, globalScale * 0.5);
+          ctx.beginPath();
+          ctx.arc(x, y, radius + 2.2, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+
+      // 3) 缩放分级文字标签（防拥挤）
+      const shouldShowLabel =
+        isSelected ||
+        isHovered ||
+        (activeFocusId && inFocus && globalScale >= 0.7) ||
+        (node.kind === 'entity' && globalScale >= 0.45) ||
+        (hasMedia && globalScale >= 1.05) ||
+        (node.degree >= 2 && globalScale >= 1.15) ||
+        (node.kind !== 'utterance' && globalScale >= 1.65) ||
+        globalScale >= 2.35;
+
+      if (shouldShowLabel) {
+        const screenFontSize = isSelected || node.kind === 'entity' ? 11.5 : 10.5;
+        const fontSize = screenFontSize / globalScale;
+        const labelAlpha =
+          isSelected || isHovered || node.kind === 'entity'
+            ? alpha
+            : alpha * clamp((globalScale - 0.85) / 0.65, 0.35, 0.92);
+
+        ctx.globalAlpha = labelAlpha;
+        ctx.font = `${isSelected || node.kind === 'entity' ? '600' : '500'} ${fontSize}px Inter, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+
+        const labelText = node.label;
+        const textWidth = ctx.measureText(labelText).width;
+        const padX = 4.5 / globalScale;
+        const padY = 2.2 / globalScale;
+        const labelY = y + radius + 3.5 / globalScale;
+
+        if (isSelected || isHovered || node.kind === 'entity' || thumbMix > 0.5) {
+          ctx.fillStyle = isDarkCanvas ? 'rgba(10, 13, 20, 0.74)' : 'rgba(255, 255, 255, 0.86)';
+          drawRoundedRect(
+            ctx,
+            x - textWidth / 2 - padX,
+            labelY - padY * 0.5,
+            textWidth + padX * 2,
+            fontSize + padY * 1.6,
+            4 / globalScale,
+          );
+          ctx.fill();
+        }
+
+        ctx.fillStyle = isSelected
+          ? isDarkCanvas
+            ? '#f8fafc'
+            : '#0f172a'
+          : isDarkCanvas
+            ? '#cbd5e1'
+            : '#334155';
+        ctx.fillText(labelText, x, labelY);
+      }
+
+      ctx.restore();
+    },
+    [selectedId, hoveredId, activeFocusId, focusNeighbors, isDarkCanvas, isStarmap, imageCacheTick],
+  );
+
+  // 点击热区与绘制半径严格同步
+  const paintPointerArea = React.useCallback(
+    (nodeObj: NodeObject, color: string, ctx: CanvasRenderingContext2D, globalScale: number) => {
+      const node = nodeObj as StarNode;
+      if (typeof node.x !== 'number' || typeof node.y !== 'number') return;
+      const baseR = baseRadiusOf(node);
+      const thumbBoost = node.mediaSha256 ? clamp((globalScale - 1.0) / 0.72, 0, 1) * 8.5 : 0;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(node.x, node.y, baseR + thumbBoost + 4, 0, Math.PI * 2);
+      ctx.fill();
+    },
+    [],
+  );
+
+  const isEdgeHighlighted = React.useCallback(
+    (linkObj: LinkObject): boolean => {
+      if (!activeFocusId) return false;
+      const link = linkObj as StarLink;
+      const s = endpointId(link.source);
+      const t = endpointId(link.target);
+      return s === activeFocusId || t === activeFocusId;
+    },
+    [activeFocusId],
+  );
+
+  const linkColor = React.useCallback(
+    (linkObj: LinkObject): string => {
+      const link = linkObj as StarLink;
+      const highlighted = isEdgeHighlighted(link);
+      const dimmed = Boolean(activeFocusId) && !highlighted;
+      if (link.relation === 'SUPERSEDES') {
+        if (dimmed) return isDarkCanvas ? 'rgba(251, 146, 60, 0.08)' : 'rgba(217, 119, 6, 0.1)';
+        return highlighted
+          ? isDarkCanvas ? 'rgba(251, 146, 60, 0.85)' : 'rgba(217, 119, 6, 0.85)'
+          : isDarkCanvas ? 'rgba(251, 146, 60, 0.34)' : 'rgba(217, 119, 6, 0.38)';
+      }
+      if (link.relation === 'DERIVED_FROM') {
+        if (dimmed) return isDarkCanvas ? 'rgba(125, 211, 252, 0.07)' : 'rgba(2, 132, 199, 0.08)';
+        return highlighted
+          ? isDarkCanvas ? 'rgba(125, 211, 252, 0.78)' : 'rgba(2, 132, 199, 0.75)'
+          : isDarkCanvas ? 'rgba(125, 211, 252, 0.24)' : 'rgba(2, 132, 199, 0.24)';
+      }
+      if (dimmed) return isDarkCanvas ? 'rgba(148, 163, 184, 0.06)' : 'rgba(15, 23, 42, 0.06)';
+      return highlighted
+        ? isDarkCanvas ? 'rgba(94, 234, 212, 0.78)' : 'rgba(15, 118, 110, 0.72)'
+        : isDarkCanvas ? 'rgba(148, 163, 184, 0.22)' : 'rgba(15, 23, 42, 0.16)';
+    },
+    [activeFocusId, isEdgeHighlighted, isDarkCanvas],
+  );
+
+  // 业务操作：手动录入记忆、触发整理、回滚版本、遗忘记忆、收权成员
+  const handleCreateClaim = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (!scope.scopeKey || !claimDraft.content.trim()) return;
+    setClaiming(true);
+    try {
+      const res = await createClaim({
+        scopeKey: scope.scopeKey,
+        content: claimDraft.content.trim(),
+        ...(claimDraft.subjectKey.trim() ? { subjectKey: claimDraft.subjectKey.trim() } : {}),
+        visibility: claimDraft.visibility,
+      });
+      setClaimOpen(false);
+      setClaimDraft({ content: '', subjectKey: '', visibility: defaultClaimVisibility(scope.scopeKey) });
+      showToast('已录入长期记忆并加入星图', 'success');
+      refresh();
+      if (res.atom?.id) setSelectedId(res.atom.id);
+    } catch (err) {
+      showToast(`${friendlyError(err)} 请检查内容后重试。`, 'error');
+    } finally {
+      setClaiming(false);
+    }
+  };
+
+  const handleDistill = async () => {
+    if (!scope.scopeKey || distilling) return;
+    setDistilling(true);
+    try {
+      const res = await distillScope(scope.scopeKey);
+      showToast(res.message || '记忆整理已完成', 'success');
+      refresh();
+    } catch (err) {
+      showToast(`${friendlyError(err)} 请稍后重试或检查模型路由。`, 'error');
+    } finally {
+      setDistilling(false);
+    }
+  };
+
+  const handleRollback = (linkId: string) => {
+    setConfirmState({
+      title: '撤销这次记忆更新？',
+      message: '撤销后将恢复上一版本的记忆为当前生效状态，历史留痕仍完整保留。',
+      confirmText: '确认撤销',
+      danger: false,
+      run: async () => {
+        try {
+          await rollbackSupersede(linkId, scope.scopeKey);
+          showToast('已撤销该次记忆更新，星图已刷新', 'success');
+          setLastForget(null);
+          refresh();
+        } catch (err) {
+          showToast(`${friendlyError(err)} 请刷新页面后重试。`, 'error');
+        }
+      },
+    });
+  };
+
+  const handleForget = (atomId: string) => {
+    setConfirmState({
+      title: '遗忘这条记忆？',
+      message: '遗忘后这条记忆将不再参与后续对话召回，你随时可以在当前会话内一键撤销。',
+      confirmText: '确认遗忘',
+      danger: true,
+      run: async () => {
+        try {
+          const res = await forgetClaim(atomId, scope.scopeKey, '用户手动遗忘');
+          setLastForget({ atomId, linkId: res.linkId });
+          showToast('已遗忘该条记忆（可点击顶部撤销按钮恢复）', 'info');
+          refresh();
+        } catch (err) {
+          showToast(`${friendlyError(err)} 请稍后重试。`, 'error');
+        }
+      },
+    });
+  };
+
+  const handleRevokeMember = (member: StudioMember) => {
+    setConfirmState({
+      title: `移除成员「${member.alias || member.uid}」别名？`,
+      message: '移除后该成员在本群的别名记录将被收回，不再展示于星图标签中。',
+      confirmText: '确认移除',
+      danger: true,
+      run: async () => {
+        try {
+          await revokeMember(scope.scopeKey, member.uid);
+          setMembers((prev) => prev.filter((item) => item.uid !== member.uid));
+          showToast('已收回该成员别名记录', 'success');
+          refresh();
+        } catch (err) {
+          showToast(`${friendlyError(err)} 请稍后重试。`, 'error');
+        }
+      },
+    });
+  };
+
+  // 全屏切换
+  const toggleFullscreen = () => {
+    const el = wrapRef.current;
+    if (!el) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen();
+    } else {
+      void el.requestFullscreen?.();
+    }
+  };
+  React.useEffect(() => {
+    const onFs = () => setFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+
+  const selectedNode = selectedId ? nodeById.get(selectedId) : undefined;
+  const selectedMediaSha = selectedNode?.mediaSha256 ?? evidence?.atom?.mediaSha256;
+  const selectedMediaEntry = selectedMediaSha ? imageCacheRef.current.get(selectedMediaSha) : undefined;
+  const selectedMediaSrc =
+    selectedMediaEntry?.objectUrl ?? (selectedMediaSha ? `/api/media/blobs/${encodeURIComponent(selectedMediaSha)}` : '');
+  const selectedNeighbors = selectedId ? adjacencyMap.get(selectedId) ?? [] : [];
+  const mediaNodeCount = graphData.nodes.filter((n) => Boolean(n.mediaSha256)).length;
+
+  return (
+    <div
+      ref={wrapRef}
+      className={cn(
+        'flex flex-col gap-2.5',
+        fullscreen ? 'h-screen bg-[#090c12] p-4' : '',
+      )}
+    >
+      {/* 顶部极简控制条（单行紧凑不折行） */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="shrink-0">
+            <ScopeField
+              compact
+              scopes={scope.scopes}
+              value={scope.scopeKey}
+              onChange={scope.setScopeKey}
+              loading={scope.loading}
+              error={scope.error}
+              manual={scope.manual}
+              onManualChange={scope.setManual}
+              onReload={scope.reload}
+            />
+          </div>
+
+          {/* 星体搜索直达 */}
+          <div className="relative w-full sm:w-56">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
+            <input
+              type="search"
+              value={searchQuery}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => window.setTimeout(() => setSearchFocused(false), 160)}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="搜索记忆节点一键飞跃…"
+              aria-label="搜索记忆节点"
+              className="h-8 w-full rounded-[10px] border border-black/[0.09] bg-white pl-8 pr-2.5 text-[13px] text-zinc-800 outline-none transition-colors placeholder:text-zinc-400 focus:border-[#0f766e] dark:border-white/[0.1] dark:bg-[#14161a] dark:text-zinc-100 dark:focus:border-[#38b2ac]"
+            />
+            {searchFocused && searchResults.length > 0 && (
+              <div className="absolute left-0 right-0 top-9 z-40 overflow-hidden rounded-[12px] border border-black/[0.1] bg-white/96 p-1 shadow-lg backdrop-blur-xl dark:border-white/[0.12] dark:bg-[#161920]/96">
+                {searchResults.map((node) => (
+                  <button
+                    key={node.id}
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      setViewMode('graph');
+                      flyToNode(node.id, { select: true });
+                      setSearchQuery('');
+                      setSearchFocused(false);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-zinc-700 transition-colors hover:bg-black/[0.05] dark:text-zinc-200 dark:hover:bg-white/[0.07]"
+                  >
+                    <span className={cn('size-2 shrink-0 rounded-full', KIND_META[node.kind].dotClass)} />
+                    <span className="min-w-0 flex-1 truncate">{node.fullLabel}</span>
+                    {node.mediaSha256 && <ImageIcon className="size-3 shrink-0 text-[#0f766e] dark:text-[#38b2ac]" />}
+                    <span className="shrink-0 font-mono text-[12px] text-zinc-400">#{node.seq}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {lastForget && (
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => handleRollback(lastForget.linkId)}
+            >
+              <Undo2 className="size-3" />
+              撤销遗忘
+            </Button>
+          )}
+
+          {/* 星图 / 清爽模式切换 */}
+          <Button
+            variant="outline"
+            size="xs"
+            data-action="toggle-starmap"
+            onClick={toggleVisualMode}
+            title={isStarmap ? '切换为清爽白底视图' : '切换为深空星图模式'}
+          >
+            {isStarmap ? <Sun className="size-3" /> : <Sparkles className="size-3" />}
+            {isStarmap ? '清爽模式' : '星图模式'}
+          </Button>
+
+          {/* 图谱 / 清单视图切换 */}
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={() => setViewMode((m) => (m === 'graph' ? 'list' : 'graph'))}
+            title={viewMode === 'graph' ? '切换为清单浏览' : '切回星图画布'}
+          >
+            {viewMode === 'graph' ? <List className="size-3" /> : <Compass className="size-3" />}
+            {viewMode === 'graph' ? '清单' : '星图'}
+          </Button>
+
+          {/* 筛选与健康浮层 */}
+          <Button
+            variant={hudOpen ? 'secondary' : 'outline'}
+            size="xs"
+            onClick={() => setHudOpen((v) => !v)}
+          >
+            <SlidersHorizontal className="size-3" />
+            筛选
+          </Button>
+
+          <Button variant="brand" size="xs" disabled={!scope.scopeKey} onClick={() => setClaimOpen(true)}>
+            <Plus className="size-3" />
+            录入记忆
+          </Button>
+        </div>
+      </div>
+
+      {/* 主星图舞台 / 清单视图 */}
+      {viewMode === 'list' ? (
+        <div className="kenshio-surface flex-1 overflow-hidden rounded-[16px]">
+          <div className="flex items-center justify-between border-b border-black/[0.07] px-4 py-3 text-[13px] dark:border-white/[0.07]">
+            <span className="font-medium text-zinc-700 dark:text-zinc-200">
+              共 {graphData.nodes.length} 条记忆节点（含 {mediaNodeCount} 条图文记忆）
+            </span>
+            <span className="text-[12px] text-zinc-400">点击条目可直接飞跃到星图对应位置</span>
+          </div>
+          {graphData.nodes.length === 0 ? (
+            <div className="py-16 text-center text-[13px] text-zinc-400">
+              当前筛选条件下暂无记忆节点
+            </div>
+          ) : (
+            <div className="divide-y divide-black/[0.06] overflow-y-auto dark:divide-white/[0.06]" style={{ maxHeight: '64vh' }}>
+              {graphData.nodes.map((node) => {
+                const mediaEntry = node.mediaSha256 ? imageCacheRef.current.get(node.mediaSha256) : undefined;
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    onClick={() => {
+                      setViewMode('graph');
+                      window.setTimeout(() => flyToNode(node.id, { select: true }), 80);
+                    }}
+                    className="flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
+                  >
+                    {node.mediaSha256 ? (
+                      <div className="size-10 shrink-0 overflow-hidden rounded-full border border-black/[0.1] bg-zinc-100 dark:border-white/[0.12] dark:bg-zinc-900">
+                        <img
+                          src={mediaEntry?.objectUrl ?? `/api/media/blobs/${encodeURIComponent(node.mediaSha256)}`}
+                          alt=""
+                          className="size-full object-cover"
+                        />
+                      </div>
+                    ) : (
+                      <span className={cn('size-2.5 shrink-0 rounded-full', KIND_META[node.kind].dotClass)} />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
+                        {node.fullLabel}
+                      </div>
+                      <div className="mt-0.5 flex items-center gap-2 text-[12px] text-zinc-400">
+                        <span>{KIND_META[node.kind].label}</span>
+                        <span>·</span>
+                        <span>{formatRelativeTime(node.createdAt)}</span>
+                        <span>·</span>
+                        <span>{node.degree} 条关联</span>
+                      </div>
+                    </div>
+                    <ArrowUpRight className="size-3.5 shrink-0 text-zinc-400" />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div
+          ref={stageRef}
+          data-testid="space-canvas"
+          className={cn(
+            'space-lens-stage relative overflow-hidden border',
+            fullscreen ? 'flex-1 min-h-0' : 'h-[calc(100vh-10.2rem)] min-h-[480px]',
+            isStarmap
+              ? 'is-starmap border-white/[0.1]'
+              : 'is-classic border-black/[0.08] dark:border-white/[0.08]',
+          )}
+        >
+          {/* 深空微星尘背景层（非交互，零霓虹） */}
+          {isStarmap && (
+            <div className="starmap-atmosphere" aria-hidden="true">
+              <div className="starmap-nebula" />
+              <div className="starmap-stars-far" />
+              <div className="starmap-vignette" />
+            </div>
+          )}
+
+          {/* ForceGraph2D 交互式图文星图画布（绝对定位贴合容器，彻底避免尺寸撑爆与 ResizeObserver 循环） */}
+          <div className="absolute inset-0 z-[2]">
+            {graphData.nodes.length > 0 && (
+              <ForceGraph2D
+                ref={fgRef}
+                width={stageSize.width}
+                height={stageSize.height}
+                backgroundColor="rgba(0,0,0,0)"
+                graphData={graphData}
+                nodeCanvasObject={paintNode}
+                nodePointerAreaPaint={paintPointerArea}
+                linkColor={linkColor}
+                linkWidth={(link) => (isEdgeHighlighted(link) ? 1.75 : 0.75)}
+                linkLineDash={(link) => ((link as StarLink).relation === 'SUPERSEDES' ? [4, 3] : null)}
+                linkCurvature={(link) => ((link as StarLink).relation === 'SUPERSEDES' ? 0.16 : 0.04)}
+                linkDirectionalParticles={(link) => (isEdgeHighlighted(link) ? 2 : 0)}
+                linkDirectionalParticleSpeed={0.0045}
+                linkDirectionalParticleWidth={2.3}
+                linkDirectionalParticleColor={(link) =>
+                  (link as StarLink).relation === 'SUPERSEDES'
+                    ? '#c2a468'
+                    : (link as StarLink).relation === 'DERIVED_FROM'
+                      ? '#93a7bd'
+                      : '#7fb8b1'
+                }
+                cooldownTicks={140}
+                warmupTicks={32}
+                d3AlphaDecay={0.032}
+                d3VelocityDecay={0.34}
+                onEngineStop={handleEngineStop}
+                onNodeHover={(node) => setHoveredId(node ? String(node.id) : undefined)}
+                onNodeClick={(node) => {
+                  if (node?.id) flyToNode(String(node.id), { select: true });
+                }}
+                onBackgroundClick={() => setSelectedId(undefined)}
+                onZoom={({ k }) => {
+                  currentZoomRef.current = k;
+                  const nextPct = Math.round(k * 100);
+                  if (Math.abs(nextPct - lastZoomPctRef.current) >= 4) {
+                    lastZoomPctRef.current = nextPct;
+                    setZoomPct(nextPct);
+                  }
+                }}
+              />
+            )}
+          </div>
+
+          {/* 空态 / 错误态 / 加载态 */}
+          {loading && !graph && (
+            <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+              <div className={cn('rounded-xl px-4 py-2.5 text-[13px]', isStarmap ? 'starmap-hud' : 'classic-hud')}>
+                正在展开记忆星图…
+              </div>
+            </div>
+          )}
+
+          {error && !loading && (
+            <div className="absolute inset-0 z-10 flex items-center justify-center p-4">
+              <div className={cn('max-w-sm space-y-2 rounded-2xl p-5 text-center text-[13px]', isStarmap ? 'starmap-hud' : 'classic-hud')}>
+                <p className="font-medium text-red-400">星图加载受阻</p>
+                <p className="opacity-80">{error}</p>
+                <Button variant="outline" size="xs" onClick={refresh}>
+                  重新加载
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {!loading && !error && graph && graphData.nodes.length === 0 && (
+            <div className="absolute inset-0 z-10 flex items-center justify-center p-4">
+              <div className={cn('max-w-sm space-y-2.5 rounded-2xl p-5 text-center text-[13px]', isStarmap ? 'starmap-hud' : 'classic-hud')}>
+                <Sparkles className="mx-auto size-5 text-[#38b2ac]" />
+                <p className="font-medium">当前视野暂无记忆星点</p>
+                <p className="opacity-75">
+                  {graph.nodes.length > 0
+                    ? '你可以打开「显示孤立记忆」或放宽类型筛选查看全部节点。'
+                    : '开始一段对话或点击右上角「录入记忆」，星图将随之生长。'}
+                </p>
+                <div className="flex justify-center gap-2 pt-1">
+                  {graph.nodes.length > 0 ? (
+                    <Button variant="outline" size="xs" onClick={() => setShowOrphans(true)}>
+                      显示孤立记忆
+                    </Button>
+                  ) : (
+                    <Button variant="brand" size="xs" onClick={() => setClaimOpen(true)}>
+                      录入首条记忆
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 左上角轻量图例与图文提示胶囊 */}
+          <div className="pointer-events-none absolute left-3 top-3 z-10 flex flex-wrap items-center gap-1.5">
+            <div
+              className={cn(
+                'pointer-events-auto flex items-center gap-2.5 rounded-xl px-3 py-1.5 text-[12px]',
+                isStarmap ? 'starmap-hud' : 'classic-hud text-zinc-600 dark:text-zinc-300',
+              )}
+            >
+              <span className="font-mono font-medium">{graphData.nodes.length} 星体</span>
+              <span className="opacity-35">·</span>
+              <span className="font-mono">{graphData.links.length} 星轨</span>
+              {mediaNodeCount > 0 && (
+                <>
+                  <span className="opacity-35">·</span>
+                  <span className="inline-flex items-center gap-1 text-[#38b2ac]">
+                    <ImageIcon className="size-3" />
+                    {mediaNodeCount} 图文
+                  </span>
+                </>
+              )}
+              <span className="hidden opacity-35 sm:inline">·</span>
+              <span className="hidden font-mono opacity-65 sm:inline">{zoomPct}%</span>
+            </div>
+            {mediaNodeCount > 0 && zoomPct < 125 && (
+              <div
+                className={cn(
+                  'hidden rounded-xl px-2.5 py-1.5 text-[12px] opacity-80 md:block',
+                  isStarmap ? 'starmap-hud' : 'classic-hud text-zinc-500 dark:text-zinc-400',
+                )}
+              >
+                滚轮拉近可浮现圆形图文微缩图
+              </div>
+            )}
+          </div>
+
+          {/* 筛选与健康弹出面板（按需展开，不遮挡画布） */}
+          {hudOpen && (
+            <div
+              className={cn(
+                'absolute left-3 top-14 z-20 w-72 space-y-3 rounded-2xl p-3.5 text-[13px]',
+                isStarmap ? 'starmap-hud' : 'classic-hud text-zinc-800 dark:text-zinc-100',
+              )}
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-semibold">星图筛选与维护</span>
+                <button
+                  type="button"
+                  onClick={() => setHudOpen(false)}
+                  aria-label="关闭筛选面板"
+                  className="cursor-pointer rounded-md p-1 opacity-70 hover:opacity-100"
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[12px] opacity-60">记忆类型</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {ALL_KINDS.map((kind) => {
+                    const active = kindFilters[kind];
+                    return (
+                      <button
+                        key={kind}
+                        type="button"
+                        onClick={() => setKindFilters((prev) => ({ ...prev, [kind]: !prev[kind] }))}
+                        className={cn(
+                          'flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] transition-colors',
+                          active
+                            ? 'border-[#38b2ac]/45 bg-[#38b2ac]/12'
+                            : 'border-transparent opacity-45 hover:opacity-80',
+                        )}
+                      >
+                        <span className={cn('size-2 rounded-full', KIND_META[kind].dotClass)} />
+                        <span>{KIND_META[kind].label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="text-[12px] opacity-60">星轨关系</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {ALL_RELATIONS.map((rel) => {
+                    const active = relationFilters[rel];
+                    return (
+                      <button
+                        key={rel}
+                        type="button"
+                        onClick={() => setRelationFilters((prev) => ({ ...prev, [rel]: !prev[rel] }))}
+                        className={cn(
+                          'cursor-pointer rounded-lg border px-2 py-1 text-[12px] transition-colors',
+                          active
+                            ? 'border-[#38b2ac]/45 bg-[#38b2ac]/12'
+                            : 'border-transparent opacity-45 hover:opacity-80',
+                        )}
+                      >
+                        {relationLabel(rel)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 border-t border-white/10 pt-2.5 text-[12px]">
+                <label className="space-y-1">
+                  <span className="opacity-65">展开跳数</span>
+                  <select
+                    value={hops}
+                    onChange={(e) => setHops(Number(e.target.value))}
+                    className="h-7 w-full rounded-lg border border-white/15 bg-black/20 px-2 text-[13px]"
+                  >
+                    <option value={1}>1 跳核心</option>
+                    <option value={2}>2 跳邻域</option>
+                    <option value={3}>3 跳广域</option>
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="opacity-65">节点上限</span>
+                  <select
+                    value={maxNodes}
+                    onChange={(e) => setMaxNodes(Number(e.target.value))}
+                    className="h-7 w-full rounded-lg border border-white/15 bg-black/20 px-2 text-[13px]"
+                  >
+                    <option value={80}>80 节点</option>
+                    <option value={120}>120 节点</option>
+                    <option value={240}>240 节点</option>
+                  </select>
+                </label>
+              </div>
+
+              <label className="flex cursor-pointer items-center justify-between text-[12px]">
+                <span>显示无连线的孤立记忆</span>
+                <input
+                  type="checkbox"
+                  checked={showOrphans}
+                  onChange={(e) => setShowOrphans(e.target.checked)}
+                  className="accent-[#38b2ac]"
+                />
+              </label>
+
+              {health && (
+                <div className="space-y-1.5 border-t border-white/10 pt-2.5 text-[12px]">
+                  <div className="flex items-center justify-between opacity-75">
+                    <span>向量覆盖率</span>
+                    <span className="font-mono">{pct(health.vectorCoverage)}</span>
+                  </div>
+                  <div className="flex items-center justify-between opacity-75">
+                    <span>生效记忆 / 总数</span>
+                    <span className="font-mono">{health.activeAtoms} / {health.totalAtoms}</span>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center gap-1.5 border-t border-white/10 pt-2.5">
+                <Button variant="outline" size="xs" className="flex-1" loading={distilling} onClick={() => void handleDistill()}>
+                  <Wand2 className="size-3" />
+                  整理记忆
+                </Button>
+                <Button variant="outline" size="xs" className="flex-1" onClick={() => setMembersOpen(true)}>
+                  <Users className="size-3" />
+                  群成员
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {/* 左下角微缩缩放控件 */}
+          <div
+            className={cn(
+              'absolute bottom-3 left-3 z-10 flex items-center gap-0.5 rounded-xl p-1',
+              isStarmap ? 'starmap-hud' : 'classic-hud',
+            )}
+          >
+            <button
+              type="button"
+              title="放大"
+              aria-label="放大星图"
+              onClick={() => {
+                const next = Math.min(8, currentZoomRef.current * 1.35);
+                fgRef.current?.zoom(next, 260);
+              }}
+              className="cursor-pointer rounded-lg p-1.5 opacity-80 transition-opacity hover:bg-white/10 hover:opacity-100"
+            >
+              <Plus className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              title="缩小"
+              aria-label="缩小星图"
+              onClick={() => {
+                const next = Math.max(0.25, currentZoomRef.current / 1.35);
+                fgRef.current?.zoom(next, 260);
+              }}
+              className="cursor-pointer rounded-lg p-1.5 opacity-80 transition-opacity hover:bg-white/10 hover:opacity-100"
+            >
+              <Minus className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              title="重置视野"
+              aria-label="重置视野"
+              onClick={() => fgRef.current?.zoomToFit(420, 64)}
+              className="cursor-pointer rounded-lg p-1.5 opacity-80 transition-opacity hover:bg-white/10 hover:opacity-100"
+            >
+              <RotateCcw className="size-3.5" />
+            </button>
+            <button
+              type="button"
+              title={fullscreen ? '退出全屏' : '全屏探索'}
+              aria-label={fullscreen ? '退出全屏' : '全屏探索'}
+              onClick={toggleFullscreen}
+              className="cursor-pointer rounded-lg p-1.5 opacity-80 transition-opacity hover:bg-white/10 hover:opacity-100"
+            >
+              {fullscreen ? <Minimize2 className="size-3.5" /> : <Expand className="size-3.5" />}
+            </button>
+          </div>
+
+          {/* 底部极简记忆生长时间轴（直连后端 atSeq） */}
+          {maxSeq > 1 && (
+            <div
+              className={cn(
+                'absolute bottom-3 left-1/2 z-10 flex w-[min(25rem,calc(100%-10rem))] -translate-x-1/2 items-center gap-2.5 rounded-full px-3.5 py-2 text-[12px]',
+                isStarmap ? 'starmap-hud' : 'classic-hud text-zinc-700 dark:text-zinc-200',
+              )}
+            >
+              <button
+                type="button"
+                aria-label={playing ? '暂停记忆生长回放' : '播放记忆生长回放'}
+                title={playing ? '暂停生长回放' : '播放记忆生长'}
+                onClick={() => {
+                  if (!playing && (atSeq === null || atSeq >= maxSeq)) {
+                    setAtSeq(1);
+                  }
+                  setPlaying((v) => !v);
+                }}
+                className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#38b2ac]/20 text-[#38b2ac] transition-colors hover:bg-[#38b2ac]/30"
+              >
+                {playing ? <Pause className="size-3" /> : <Play className="size-3 translate-x-[0.5px]" />}
+              </button>
+              <input
+                type="range"
+                min={1}
+                max={maxSeq}
+                value={atSeq ?? maxSeq}
+                aria-label="记忆生长时间轴"
+                onChange={(e) => {
+                  setPlaying(false);
+                  const val = Number(e.target.value);
+                  setAtSeq(val >= maxSeq ? null : val);
+                }}
+                className={cn('starmap-slider flex-1', !isStarmap && 'classic-slider')}
+              />
+              <span className="shrink-0 font-mono text-[12px] opacity-80">
+                #{atSeq ?? maxSeq}/{maxSeq}
+              </span>
+              {atSeq !== null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPlaying(false);
+                    setAtSeq(null);
+                  }}
+                  className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-[12px] font-medium text-[#38b2ac] hover:bg-[#38b2ac]/15"
+                >
+                  最新
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 右侧图文联动半透明磨砂详情抽屉 */}
+          {selectedNode && (
+            <aside
+              className={cn(
+                'absolute bottom-3 right-3 top-3 z-20 flex w-[min(22rem,calc(100%-1.5rem))] flex-col overflow-hidden rounded-[16px]',
+                isStarmap ? 'starmap-drawer' : 'classic-drawer text-zinc-800 dark:text-zinc-100',
+              )}
+            >
+              {/* 抽屉头部 */}
+              <div className="flex items-center justify-between gap-2 border-b border-current/10 px-4 py-3">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className={cn(
+                      'shrink-0 rounded-md px-2 py-0.5 text-[12px] font-medium',
+                      isStarmap ? KIND_META[selectedNode.kind].badgeStarmap : KIND_META[selectedNode.kind].badgeClassic,
+                    )}
+                  >
+                    {isStarmap ? KIND_META[selectedNode.kind].starTitle : KIND_META[selectedNode.kind].label}
+                  </span>
+                  <span className="truncate font-mono text-[12px] opacity-55">#{selectedNode.seq}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedId(undefined)}
+                  aria-label="关闭详情抽屉"
+                  className="cursor-pointer rounded-lg p-1 opacity-70 transition-opacity hover:bg-current/10 hover:opacity-100"
+                >
+                  <X className="size-4" />
+                </button>
+              </div>
+
+              {/* 抽屉主体：高清原图 + 正文 + 关联飞跃 + 证据溯源 */}
+              <div className="flex-1 space-y-4 overflow-y-auto p-4 text-[13px]">
+                {/* 顶部高清原图预览（点击看大图） */}
+                {selectedMediaSha && selectedMediaSrc && (
+                  <button
+                    type="button"
+                    onClick={() => setLightboxUrl(selectedMediaSrc)}
+                    className="group relative block w-full cursor-pointer overflow-hidden rounded-xl border border-current/10 bg-black/25"
+                    title="点击查看高清原图"
+                  >
+                    <img
+                      src={selectedMediaSrc}
+                      alt={selectedNode.fullLabel}
+                      className="max-h-52 w-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                    />
+                    <span className="absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-md bg-black/65 px-2 py-0.5 text-[12px] text-white backdrop-blur-sm">
+                      <Expand className="size-2.5" />
+                      查看大图
+                    </span>
+                  </button>
+                )}
+
+                {/* 记忆正文 */}
+                <div className="space-y-1.5">
+                  <p className="text-[13px] font-medium leading-relaxed whitespace-pre-wrap break-words">
+                    {evidence?.atom.content || selectedNode.fullLabel}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] opacity-65">
+                    <span>{formatRelativeTime(selectedNode.createdAt)}</span>
+                    <span>·</span>
+                    <span>{formatVisibility(selectedNode.visibility)}</span>
+                    {selectedNode.subjectName && (
+                      <>
+                        <span>·</span>
+                        <span>对象：{selectedNode.subjectName}</span>
+                      </>
+                    )}
+                    {typeof evidence?.atom.confidence === 'number' && (
+                      <>
+                        <span>·</span>
+                        <span className="font-mono">置信 {Math.round(evidence.atom.confidence * 100)}%</span>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* 关联节点一键飞跃跳转 */}
+                {selectedNeighbors.length > 0 && (
+                  <div className="space-y-2 border-t border-current/10 pt-3">
+                    <div className="flex items-center justify-between text-[12px] font-medium opacity-75">
+                      <span>关联记忆（点击飞跃）</span>
+                      <span className="font-mono text-[12px]">{selectedNeighbors.length}</span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {selectedNeighbors.slice(0, 10).map((edge) => {
+                        const target = nodeById.get(edge.targetId);
+                        if (!target) return null;
+                        return (
+                          <button
+                            key={`${edge.linkId}-${edge.targetId}`}
+                            type="button"
+                            onClick={() => flyToNode(target.id, { select: true })}
+                            className="flex w-full cursor-pointer items-center gap-2 rounded-[10px] border border-current/10 bg-current/[0.04] px-2.5 py-2 text-left transition-colors hover:border-[#38b2ac]/45 hover:bg-[#38b2ac]/10"
+                          >
+                            <span className={cn('size-2 shrink-0 rounded-full', KIND_META[target.kind].dotClass)} />
+                            <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{target.label}</span>
+                            <span className="shrink-0 rounded bg-current/10 px-1.5 py-0.5 text-[11px] opacity-75">
+                              {relationLabel(edge.relation)}
+                            </span>
+                            <ArrowUpRight className="size-3 shrink-0 opacity-60" />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* 证据溯源 */}
+                <div className="space-y-2 border-t border-current/10 pt-3">
+                  <div className="flex items-center gap-1.5 text-[12px] font-medium opacity-75">
+                    <Layers className="size-3.5" />
+                    <span>证据溯源与版本演进</span>
+                  </div>
+                  {evidenceLoading ? (
+                    <div className="space-y-1.5">
+                      <div className="h-8 animate-pulse rounded-lg bg-current/10" />
+                      <div className="h-8 animate-pulse rounded-lg bg-current/10" />
+                    </div>
+                  ) : (
+                    <>
+                      {evidence?.evidence && evidence.evidence.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {evidence.evidence.map((ev) => (
+                            <div
+                              key={ev.linkId}
+                              className="rounded-[10px] border border-current/10 bg-current/[0.03] px-2.5 py-2 text-[12px] leading-relaxed"
+                            >
+                              <div className="mb-0.5 flex items-center justify-between text-[12px] opacity-60">
+                                <span>{relationLabel(ev.relation)}</span>
+                                {nodeById.has(ev.atomId) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => flyToNode(ev.atomId, { select: true })}
+                                    className="cursor-pointer text-[#38b2ac] hover:underline"
+                                  >
+                                    定位节点 →
+                                  </button>
+                                )}
+                              </div>
+                              <p className="opacity-90">{ev.content}</p>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-[12px] opacity-55">暂无衍生证据记录</p>
+                      )}
+
+                      {evidence?.supersedes && evidence.supersedes.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          {evidence.supersedes.map((sup) => (
+                            <div
+                              key={sup.linkId}
+                              className="flex items-center justify-between gap-2 rounded-[10px] border border-amber-400/30 bg-amber-500/10 px-2.5 py-2 text-[12px]"
+                            >
+                              <span className="truncate opacity-90">已被新版本更新替代</span>
+                              <button
+                                type="button"
+                                onClick={() => handleRollback(sup.linkId)}
+                                className="shrink-0 cursor-pointer rounded-md bg-amber-500/20 px-2 py-0.5 text-[12px] font-medium text-amber-300 hover:bg-amber-500/30"
+                              >
+                                回滚此版本
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* 抽屉底部操作 */}
+              <div className="flex items-center justify-between gap-2 border-t border-current/10 px-4 py-2.5 text-[12px]">
+                <span className="truncate font-mono text-[12px] opacity-55" title={formatTime(selectedNode.createdAt)}>
+                  {formatScopeKey(scope.scopeKey).label}
+                </span>
+                {selectedNode.isActive && selectedNode.kind !== 'utterance' && (
+                  <button
+                    type="button"
+                    onClick={() => handleForget(selectedNode.id)}
+                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-red-400/30 px-2.5 py-1 text-[12px] text-red-400 transition-colors hover:bg-red-500/15"
+                  >
+                    <Trash2 className="size-3" />
+                    遗忘记忆
+                  </button>
+                )}
+              </div>
+            </aside>
+          )}
+        </div>
+      )}
+
+      {/* 原图大图灯箱 */}
+      {lightboxUrl && (
+        <div
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-black/82 p-5 backdrop-blur-sm"
+          onClick={() => setLightboxUrl(null)}
+        >
+          <button
+            type="button"
+            aria-label="关闭原图预览"
+            onClick={() => setLightboxUrl(null)}
+            className="absolute right-5 top-5 cursor-pointer rounded-full bg-white/15 p-2 text-white hover:bg-white/25"
+          >
+            <X className="size-5" />
+          </button>
+          <img
+            src={lightboxUrl}
+            alt="记忆原图"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[88vh] max-w-[92vw] rounded-2xl object-contain shadow-2xl"
+          />
+        </div>
+      )}
+
+      {/* 手动录入记忆弹窗 */}
+      <Modal
+        open={claimOpen}
+        onClose={() => !claiming && setClaimOpen(false)}
+        preventClose={claiming}
+        size="sm"
+        title="录入长期记忆"
+        description={`写入到「${formatScopeKey(scope.scopeKey).label}」并立即在星图中呈现`}
+        footer={
+          <>
+            <Button variant="outline" size="sm" disabled={claiming} onClick={() => setClaimOpen(false)}>
+              取消
+            </Button>
+            <Button
+              variant="brand"
+              size="sm"
+              loading={claiming}
+              disabled={!claimDraft.content.trim()}
+              onClick={(e) => void handleCreateClaim(e as unknown as React.FormEvent)}
+            >
+              保存记忆
+            </Button>
+          </>
+        }
+      >
+        <form onSubmit={(e) => void handleCreateClaim(e)} className="space-y-3">
+          <div className="space-y-1">
+            <label className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">记忆正文</label>
+            <textarea
+              rows={3}
+              required
+              value={claimDraft.content}
+              onChange={(e) => setClaimDraft((d) => ({ ...d, content: e.target.value }))}
+              placeholder="例如：阿明周末喜欢去海边拍日落，最常带胶片相机"
+              className="w-full rounded-[10px] border border-black/[0.1] bg-transparent p-2.5 text-[13px] outline-none focus:border-[#0f766e] dark:border-white/[0.12] dark:focus:border-[#38b2ac]"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="space-y-1">
+              <label className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">关联主题（可选）</label>
+              <input
+                type="text"
+                value={claimDraft.subjectKey}
+                onChange={(e) => setClaimDraft((d) => ({ ...d, subjectKey: e.target.value }))}
+                placeholder="例如：阿明 / 摄影"
+                className="h-8 w-full rounded-[10px] border border-black/[0.1] bg-transparent px-2.5 text-[13px] outline-none focus:border-[#0f766e] dark:border-white/[0.12] dark:focus:border-[#38b2ac]"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">可见范围</label>
+              <select
+                value={claimDraft.visibility}
+                onChange={(e) => setClaimDraft((d) => ({ ...d, visibility: e.target.value as ClaimVisibility }))}
+                className="h-8 w-full rounded-[10px] border border-black/[0.1] bg-white px-2 text-[13px] outline-none dark:border-white/[0.12] dark:bg-[#14161a]"
+              >
+                <option value="group_shared">仅当前群内共享</option>
+                <option value="private">仅当前私聊可见</option>
+                <option value="public">公开记忆</option>
+              </select>
+            </div>
+          </div>
+        </form>
+      </Modal>
+
+      {/* 群成员别名管理弹窗 */}
+      <Modal
+        open={membersOpen}
+        onClose={() => setMembersOpen(false)}
+        size="sm"
+        title="本群成员别名"
+        description="星图会自动将成员标识替换为群昵称；成员退群后可在此收回别名。"
+      >
+        {members.length === 0 ? (
+          <p className="py-6 text-center text-[13px] text-zinc-400">暂无已记录的群成员别名</p>
+        ) : (
+          <div className="max-h-72 divide-y divide-black/[0.06] overflow-y-auto dark:divide-white/[0.06]">
+            {members.map((m) => (
+              <div key={m.uid} className="flex items-center justify-between gap-2 py-2.5 text-[13px]">
+                <div className="min-w-0">
+                  <div className="truncate font-medium text-zinc-900 dark:text-zinc-100">{m.alias || m.uid}</div>
+                  <div className="truncate font-mono text-[12px] text-zinc-400">{m.uid}</div>
+                </div>
+                <Button variant="ghost" size="xs" onClick={() => handleRevokeMember(m)}>
+                  移除
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+      </Modal>
+
+      {/* 通用二次确认弹窗 */}
+      <Modal
+        open={Boolean(confirmState)}
+        onClose={() => setConfirmState(null)}
+        size="sm"
+        title={confirmState?.title}
+        description={confirmState?.message}
+        footer={
+          <>
+            <Button variant="outline" size="sm" onClick={() => setConfirmState(null)}>
+              取消
+            </Button>
+            <Button
+              variant={confirmState?.danger ? 'destructive' : 'brand'}
+              size="sm"
+              onClick={async () => {
+                const task = confirmState;
+                setConfirmState(null);
+                if (task) await task.run();
+              }}
+            >
+              {confirmState?.confirmText ?? '确认'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] text-zinc-500 dark:text-zinc-400">确认后立即生效。</p>
+      </Modal>
+    </div>
+  );
+}

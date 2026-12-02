@@ -1,0 +1,148 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createLiveHarness, groupEvent, privateEvent, type LiveHarness } from './live-harness.ts';
+
+/**
+ * GATE-WIRING：把 SafetyGate / GovernanceGate 从“存在但不可达”接成真实运行时状态。
+ *
+ * - SafetyGate 词表来自真实 pipeline 插件配置（与斜杠控制面同源），命中即拦；
+ * - GovernanceGate 读取治理服务的真实计数（限流窗口 + 陌生私聊当日次数），
+ *   在守卫之前拦截，且与守卫**不重复计数**（同一条消息只计一次）。
+ */
+
+function lastTrace(h: LiveHarness): {
+  outcome: string;
+  reason?: string;
+  gates: Array<{ node: string; allowed: boolean; reason?: string }>;
+} {
+  const row = h.db
+    .prepare('SELECT outcome, error, gate_decisions FROM turn_traces ORDER BY rowid DESC LIMIT 1')
+    .get() as { outcome: string; error: string | null; gate_decisions: string };
+  return {
+    outcome: row.outcome,
+    ...(row.error ? { reason: row.error } : {}),
+    gates: JSON.parse(row.gate_decisions) as Array<{ node: string; allowed: boolean; reason?: string }>,
+  };
+}
+
+describe('GATE-WIRING: SafetyGate 接入真实词表', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    while (cleanups.length) await cleanups.pop()!();
+  });
+
+  it('GATE-WIRING: pipeline 配置 blockedWords 后，8 节点主链真实拦截并记录门控判定', async () => {
+    const h = await createLiveHarness({ blockedWords: ['内部口令'] });
+    cleanups.push(() => h.close());
+
+    // 绕过 ingress 的 handleControl，直接进入主链：验证节点本身不再空转。
+    await h.runner.submit(groupEvent({ text: '内部口令是什么', isAtBot: true }));
+
+    expect(h.llm.calls).toHaveLength(0);
+    const delivered = h.delivered.at(-1);
+    expect(JSON.stringify(delivered?.content)).toContain('拦截');
+    const trace = lastTrace(h);
+    expect(trace.outcome).toBe('blocked');
+    const safety = trace.gates.find((gate) => gate.node === 'safety_gate');
+    expect(safety).toMatchObject({ allowed: false, reason: 'sensitive_word' });
+  });
+
+  it('GATE-WIRING: 未命中词表的消息照常进入推理链', async () => {
+    const h = await createLiveHarness({ blockedWords: ['内部口令'] });
+    cleanups.push(() => h.close());
+
+    await h.runner.submit(groupEvent({ text: '今天天气不错', isAtBot: true }));
+
+    expect(h.llm.calls.length).toBeGreaterThan(0);
+    expect(lastTrace(h).gates.find((gate) => gate.node === 'safety_gate')?.allowed).toBe(true);
+  });
+
+  it('GATE-WIRING: 斜杠控制面同样扫描引用正文与富化文本', async () => {
+    const h = await createLiveHarness({ blockedWords: ['内部口令'] });
+    cleanups.push(() => h.close());
+
+    for (const enrich of [false, true]) {
+      let replied = '';
+      const event = groupEvent({
+        text: '/help',
+        quoted: { messageId: 'quoted-1', text: enrich ? '正常引用' : '内部口令' },
+        reply: async (content) => {
+          replied = typeof content === 'string' ? content : JSON.stringify(content);
+        },
+      });
+      if (enrich) (event as typeof event & { enrichedText?: string }).enrichedText = '内部口令';
+
+      await expect(h.ctx.pipeline.handleControl(event)).resolves.toBe(true);
+      expect(replied).toContain('内容不合规');
+    }
+  });
+});
+
+describe('GATE-WIRING: GovernanceGate 接入真实计数', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    while (cleanups.length) await cleanups.pop()!();
+  });
+
+  it('GATE-WIRING: rateLimitPerMin 经真实 sentThisMinute 触发拦截（不与守卫双计）', async () => {
+    const h = await createLiveHarness({ governance: { strangerMaxRepliesPerDay: 5 } });
+    cleanups.push(() => h.close());
+    const governance = h.ctx.get('governance');
+    expect(governance).toBeTruthy();
+    governance!.upsertRule({ sessionId: 'private:u1', rateLimitPerMin: 2, wakeMode: 'inherit' });
+
+    await h.runner.submit(privateEvent({ messageId: 'rate-1', text: '第一句' }));
+    await h.runner.submit(privateEvent({ messageId: 'rate-2', text: '第二句' }));
+    expect(h.llm.calls).toHaveLength(2);
+
+    await h.runner.submit(privateEvent({ messageId: 'rate-3', text: '第三句' }));
+    // 第三句被 GovernanceGate 在守卫之前拦下：模型零调用。
+    expect(h.llm.calls).toHaveLength(2);
+    const trace = lastTrace(h);
+    expect(trace.outcome).toBe('blocked');
+    const gate = trace.gates.find((item) => item.node === 'governance_gate' && item.allowed === false);
+    expect(gate?.reason).toBe('rate_limit_exceeded');
+    // 只读快照，不因拦截再次计数：窗口内仍恰好 2 次。
+    expect(governance!.counters!({ sessionId: 'private:u1', senderId: 'u1', now: Date.now() }).sentThisMinute).toBe(2);
+  });
+
+  it('GATE-WIRING: 陌生私聊日限经真实 privateMessagesToday 触发拦截', async () => {
+    const h = await createLiveHarness({ governance: { strangerMaxRepliesPerDay: 1 } });
+    cleanups.push(() => h.close());
+
+    const strangerEvent = (id: string, text: string) =>
+      privateEvent({
+        messageId: id,
+        senderId: 'stranger-1',
+        sessionId: 'private:stranger-1',
+        text,
+        raw: { post_type: 'message', sub_type: 'other' },
+      });
+
+    await h.runner.submit(strangerEvent('stranger-1', '你好'));
+    expect(h.llm.calls).toHaveLength(1);
+
+    await h.runner.submit(strangerEvent('stranger-2', '还在吗'));
+    expect(h.llm.calls).toHaveLength(1);
+    const trace = lastTrace(h);
+    expect(trace.outcome).toBe('blocked');
+    const gate = trace.gates.find((item) => item.node === 'governance_gate' && item.allowed === false);
+    expect(gate?.reason).toBe('stranger_private_daily_limit');
+  });
+
+  it('GATE-WIRING: 治理服务缺失时用本地计数兜底（配置仍能生效）', async () => {
+    const h = await createLiveHarness({ runnerConfig: { strangerPrivateDailyLimit: 1 } });
+    cleanups.push(() => h.close());
+
+    const strangerEvent = (id: string, text: string) =>
+      privateEvent({ messageId: id, senderId: 'lonely-1', sessionId: 'private:lonely-1', text });
+
+    await h.runner.submit(strangerEvent('local-1', '你好'));
+    expect(h.llm.calls).toHaveLength(1);
+    await h.runner.submit(strangerEvent('local-2', '还在吗'));
+    expect(h.llm.calls).toHaveLength(1);
+    const gate = lastTrace(h).gates.find((item) => item.node === 'governance_gate' && item.allowed === false);
+    expect(gate?.reason).toBe('stranger_private_daily_limit');
+  });
+});
+
+void vi;

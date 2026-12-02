@@ -1,0 +1,1149 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  Context,
+  type ChatRequest,
+  type ChatResult,
+  type EmbedProfile,
+  type EmbedRequest,
+  type PipelineRequest,
+  type UnifiedMessageEvent,
+} from '../../src/contracts.ts';
+import * as pipelinePlugin from '../../src/engine/pipeline.ts';
+import { runReasonLoop } from '../../src/engine/reason-loop.ts';
+import * as storageSqlitePlugin from '../../src/plugins/storage-sqlite/index.ts';
+import type { StorageSqliteService } from '../../src/plugins/storage-sqlite/index.ts';
+import * as extKb from '../../plugins/ext-knowledge-base.ts';
+
+function toyEmbed(text: string, dim: number): Float32Array {
+  const vec = new Float32Array(dim);
+  const lower = text.toLowerCase();
+  const topics = [
+    ['部署', 'docker', '端口', 'nginx', '发布'],
+    ['请假', '考勤', '年假', '审批'],
+    ['密码', '密钥', '私密', '机密', '账本'],
+    ['群规', '水群', '禁言', '公告'],
+    ['爬虫', '网页', '指南', '教程', 'graphql'],
+  ];
+  for (let i = 0; i < topics.length && i < dim; i++) {
+    if (topics[i].some((kw) => lower.includes(kw))) vec[i] += 1;
+  }
+  vec[dim - 1] += 0.05;
+  let normSq = 0;
+  for (let i = 0; i < dim; i++) normSq += vec[i] * vec[i];
+  const norm = Math.sqrt(normSq);
+  for (let i = 0; i < dim; i++) vec[i] /= norm;
+  return vec;
+}
+
+function makeProfile(id: string, hotDim: number): EmbedProfile {
+  return {
+    id,
+    modality: 'text',
+    dim: hotDim,
+    mrl: false,
+    hotDim,
+    coldDim: hotDim,
+    coldType: 'float',
+    queryPrefix: '',
+    docPrefix: '',
+    maxTokens: 512,
+  };
+}
+
+function makeEvent(opts: {
+  chatType: 'group' | 'private';
+  groupId?: string;
+  senderId: string;
+  text: string;
+}): UnifiedMessageEvent {
+  return {
+    platform: 'onebot',
+    chatType: opts.chatType,
+    sessionId: opts.chatType === 'group' ? `group:${opts.groupId}` : `private:${opts.senderId}`,
+    groupId: opts.chatType === 'group' ? opts.groupId : undefined,
+    senderId: opts.senderId,
+    senderName: opts.senderId,
+    isAtBot: true,
+    isReplyToBot: false,
+    text: opts.text,
+    reply: async () => {},
+  };
+}
+
+describe('ext-knowledge-base plugin', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    while (cleanups.length) await cleanups.pop()!();
+  });
+
+  async function setupEnv(opts: {
+    pluginConfig?: Record<string, unknown>;
+    profile?: EmbedProfile | undefined;
+    failEmbed?: boolean;
+    embedDelayMs?: number;
+    disableVec?: boolean;
+    onChat?: (req: ChatRequest) => Promise<ChatResult>;
+  } = {}) {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-kb-'));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+
+    const ctx = new Context();
+    await ctx.plugin(storageSqlitePlugin, { dataDir, dbPath: path.join(dataDir, 'memory.db') });
+    if (opts.disableVec) {
+      Object.defineProperty(ctx.storage, 'vecAvailable', { value: false, configurable: true });
+    }
+    await ctx.plugin(pipelinePlugin, {});
+
+    const routes = new Map<string, (req: any, res: any) => any>();
+    const pages: any[] = [];
+    ctx.provide('webui', {
+      registerPage(page: any) {
+        pages.push(page);
+        return () => {
+          const idx = pages.indexOf(page);
+          if (idx >= 0) pages.splice(idx, 1);
+        };
+      },
+      registerRoute(_plugin: string, method: string, subPath: string, handler: (req: any, res: any) => any) {
+        const key = `${method.toUpperCase()} ${subPath}`;
+        routes.set(key, handler);
+        return () => {
+          if (routes.get(key) === handler) routes.delete(key);
+        };
+      },
+      registerAction: () => () => {},
+      registerAuthHook: () => () => {},
+    } as any);
+
+    let activeProfile: EmbedProfile | undefined =
+      'profile' in opts ? opts.profile : makeProfile('test-embed-16', 16);
+    let shouldFailEmbed = Boolean(opts.failEmbed);
+    let delayMs = opts.embedDelayMs ?? 0;
+    const embedCalls: EmbedRequest[] = [];
+    const chatCalls: ChatRequest[] = [];
+
+    ctx.provide('llm', {
+      async chat(req: ChatRequest): Promise<ChatResult> {
+        chatCalls.push(req);
+        if (opts.onChat) return opts.onChat(req);
+        return { text: '好的，明白了。' };
+      },
+      async judge() {
+        return {};
+      },
+      embedProfile(modality?: 'text' | 'vision') {
+        return modality === 'vision' ? undefined : activeProfile;
+      },
+      async embed(req: EmbedRequest) {
+        embedCalls.push(req);
+        if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+        if (shouldFailEmbed || !activeProfile) throw new Error('mock embed failure');
+        const p = activeProfile;
+        return {
+          vectors: req.texts.map((t) => toyEmbed(t, p.hotDim)),
+          profile: p,
+        };
+      },
+    } as any);
+
+    // 默认注入公网 DNS 解析，避免单测依赖真实 DNS；具体用例可覆盖 lookupImpl。
+    const pluginConfig = { lookupImpl: async () => [{ address: '93.184.216.34', family: 4 }], ...(opts.pluginConfig ?? {}) };
+    const fiber = ctx.plugin(
+      { name: extKb.name, inject: extKb.inject.required, apply: extKb.apply },
+      pluginConfig,
+    );
+    await fiber;
+    cleanups.push(() => ctx.root.fiber.dispose());
+
+    return {
+      ctx,
+      fiber,
+      storage: ctx.storage as StorageSqliteService,
+      routes,
+      pages,
+      embedCalls,
+      chatCalls,
+      setProfile(p: EmbedProfile | undefined) {
+        activeProfile = p;
+      },
+      setFailEmbed(v: boolean) {
+        shouldFailEmbed = v;
+      },
+      setEmbedDelay(ms: number) {
+        delayMs = ms;
+      },
+    };
+  }
+
+
+  it('sanitizes internal route failures while keeping validation errors explicit', async () => {
+    const { routes, storage } = await setupEnv();
+    const originalPrepare = storage.db.prepare.bind(storage.db);
+    let status = 0;
+    let body = '';
+    (storage.db as any).prepare = () => { throw new Error('SECRET_SQLITE_INTERNAL_DETAIL'); };
+    try {
+      await routes.get('GET /bases')!({}, { writeHead(code: number) { status = code; }, end(data: string) { body = data; } });
+    } finally {
+      (storage.db as any).prepare = originalPrepare;
+    }
+    expect(status).toBe(500);
+    expect(body).not.toContain('SECRET_SQLITE_INTERNAL_DETAIL');
+    expect(JSON.parse(body).error).toContain('知识库操作失败');
+  });
+  it('satisfies metadata and unloads with zero residuals (no line cap)', async () => {
+    expect(extKb.name).toBe('ext-knowledge-base');
+    expect(extKb.inject).toEqual({ required: ['pipeline', 'webui', 'llm', 'storage'] });
+    expect(Object.keys(extKb.schema.fields)).toEqual([
+      'chunkSize',
+      'chunkOverlap',
+      'topK',
+      'rerankBaseUrl',
+      'rerankApiKey',
+      'rerankModel',
+      'injectMode',
+    ]);
+    expect(extKb.schema.fields.injectMode.default).toBe('tool_only');
+
+    const { ctx, fiber, routes, pages } = await setupEnv({ pluginConfig: { injectMode: 'auto_slot' } });
+
+    expect(pages).toHaveLength(1);
+    expect(pages[0]).toMatchObject({
+      pluginName: 'ext-knowledge-base',
+      title: '知识库',
+      group: 'extension',
+      icon: '📚',
+      view: 'knowledge-base',
+    });
+    expect([...routes.keys()].sort()).toEqual([
+      'DELETE /bases/:id',
+      'DELETE /docs/:id',
+      'GET /bases',
+      'GET /docs',
+      'GET /docs/:id/chunks',
+      'POST /bases',
+      'POST /docs/:id/reindex',
+      'POST /import-url',
+      'POST /search',
+      'POST /test-search',
+      'POST /upload',
+    ]);
+    expect(ctx.pipeline.listTools().some((t) => t.name === 'search_knowledge_base')).toBe(true);
+
+    // Unload plugin cleanly
+    await fiber.dispose();
+    expect(ctx.pipeline.listTools().some((t) => t.name === 'search_knowledge_base')).toBe(false);
+    expect(pages).toHaveLength(0);
+    expect(routes.size).toBe(0);
+
+    // Ensure auto_slot listener was also cleaned up
+    const req: PipelineRequest = {
+      event: makeEvent({ chatType: 'group', groupId: '100', senderId: 'u1', text: '测试' }),
+      decision: { decidedBy: {} },
+      contextSlots: {},
+      tools: [],
+      history: [],
+    };
+    await Promise.all(ctx.events.dispatch('parallel', ['bot/prepare-context', req]).map((fn) => fn(req)));
+    expect(req.contextSlots['ext-knowledge-base']).toBeUndefined();
+  });
+
+  it('chunks uploaded Markdown/JSON, performs FTS5 + sqlite-vec RRF hybrid recall, and cascades deletes', async () => {
+    const { storage, routes, embedCalls } = await setupEnv({
+      pluginConfig: { chunkSize: 80, chunkOverlap: 20, topK: 3 },
+    });
+
+    const createBase = routes.get('POST /bases')!;
+    const listBases = routes.get('GET /bases')!;
+    const upload = routes.get('POST /upload')!;
+    const testSearch = routes.get('POST /test-search')!;
+    const delBase = routes.get('DELETE /bases/:id')!;
+
+    const created = await createBase({ body: { name: '工程手册库', visibility: 'public' } }, {});
+    expect(created.ok).toBe(true);
+    const baseId = created.id;
+
+    const mdContent = [
+      '# 服务部署手册',
+      '生产环境统一使用 Docker Compose 启动服务，核心监听端口为 8080，由 Nginx 反向代理转发 TLS 流量。',
+      '每次发布前必须先执行数据库热备份，并在预发环境跑通全部自动化集成测试，确认零告警后方可灰度上线。',
+      '## 考勤与请假规范',
+      '正式员工每年享有 10 天带薪年假，请假超过 3 天需提前一周在 OA 系统提交主管审批。',
+    ].join('\n\n');
+
+    const upRes = await upload(
+      { body: { baseId, title: '部署与考勤手册.md', filename: 'manual.md', content: mdContent } },
+      {},
+    );
+    expect(upRes.ok).toBe(true);
+    expect(upRes.chunkCount).toBeGreaterThanOrEqual(2);
+    expect(upRes.embeddedCount).toBe(upRes.chunkCount);
+    expect(upRes.pendingCount).toBe(0);
+    expect(embedCalls.some((c) => c.kind === 'document')).toBe(true);
+
+    // JSON upload works; unsupported file extension is rejected
+    const jsonRes = await upload(
+      { body: { baseId, filename: 'ports.json', content: '{"gatewayPort": 8080, "healthPath": "/healthz"}' } },
+      {},
+    );
+    expect(jsonRes.ok).toBe(true);
+    await expect(
+      upload({ body: { baseId, filename: 'virus.exe', content: 'binary' } }, {}),
+    ).rejects.toThrow(/\.md \/ \.txt \/ \.json/);
+
+    // Hybrid RRF recall
+    const searchRes = await testSearch(
+      { body: { query: 'Docker 部署监听端口和 Nginx 配置', chatType: 'group', groupId: '999', senderId: 'u1' } },
+      {},
+    );
+    expect(searchRes.usedVector).toBe(storage.vecAvailable);
+    expect(searchRes.hits.length).toBeGreaterThan(0);
+    expect(searchRes.hits[0].docTitle).toBe('部署与考勤手册.md');
+    expect(searchRes.hits[0].content).toContain('8080');
+    expect(searchRes.hits[0].score).toBeGreaterThan(0);
+    expect(embedCalls.some((c) => c.kind === 'query')).toBe(true);
+
+    // Pure vector semantic recall (zero FTS keyword overlap: '年假/审批' vs query '考勤')
+    if (storage.vecAvailable) {
+      const vecOnlyDoc = await upload(
+        { body: { baseId, title: '休假制度.md', content: '所有员工申请年假前需通过主管审批。' } },
+        {},
+      );
+      expect(vecOnlyDoc.embeddedCount).toBe(1);
+      const semanticRes = await testSearch(
+        { body: { query: '考勤', chatType: 'group', groupId: '999', senderId: 'u1', topK: 5 } },
+        {},
+      );
+      expect(semanticRes.usedVector).toBe(true);
+      expect(semanticRes.hits.some((h: any) => h.docTitle === '休假制度.md')).toBe(true);
+    }
+
+    // Listing reflects doc & chunk counts
+    const listed = await listBases({}, {});
+    expect(listed.bases[0].docCount).toBe(storage.vecAvailable ? 3 : 2);
+    const expectedChunks = upRes.chunkCount + jsonRes.chunkCount + (storage.vecAvailable ? 1 : 0);
+    expect(listed.bases[0].chunkCount).toBe(expectedChunks);
+
+    // Cascade delete cleans kb_bases, kb_docs, kb_chunks, fts_kb, vec_kb
+    const delRes = await delBase({ params: { id: String(baseId) } }, {});
+    expect(delRes.ok).toBe(true);
+    expect(delRes.deleted).toBe(true);
+    expect(delRes.deletedChunks).toBe(expectedChunks);
+
+    expect((storage.db.prepare('SELECT COUNT(*) AS c FROM kb_bases').get() as any).c).toBe(0);
+    expect((storage.db.prepare('SELECT COUNT(*) AS c FROM kb_docs').get() as any).c).toBe(0);
+    expect((storage.db.prepare('SELECT COUNT(*) AS c FROM kb_chunks').get() as any).c).toBe(0);
+    expect((storage.db.prepare('SELECT COUNT(*) AS c FROM fts_kb').get() as any).c).toBe(0);
+    if (storage.vecAvailable) {
+      expect((storage.db.prepare('SELECT COUNT(*) AS c FROM vec_kb').get() as any).c).toBe(0);
+    }
+  });
+
+  it('does not trigger retrieval on casual chat in tool_only mode, mounts tool on trigger words, and only writes contextSlots in auto_slot mode', async () => {
+    const { ctx, routes, embedCalls, chatCalls } = await setupEnv({
+      pluginConfig: { injectMode: 'tool_only' },
+    });
+
+    const base = await routes.get('POST /bases')!({ body: { name: '规则库', visibility: 'public' } }, {});
+    await routes.get('POST /upload')!(
+      { body: { baseId: base.id, title: '部署规则.md', content: '上线规则：周五禁止生产环境直接发版。' } },
+      {},
+    );
+    embedCalls.length = 0;
+
+    // v2 没有 pipeline.dispatch：工具暴露由 selectTools 决定（turn-runner 的同一入口），
+    // 再把选中的工具交给真实 reason-loop 跑一次 LLM 调用 —— chatCalls 依旧是
+    // 「模型实际收到的工具清单」，只是驱动者从 v1 dispatch 换成 v2 主链组件。
+    const runTurn = async (event: UnifiedMessageEvent): Promise<void> => {
+      const selected = ctx.pipeline.selectTools(event, { decidedBy: {} }, false);
+      await runReasonLoop({
+        llm: ctx.llm,
+        pipeline: ctx.pipeline,
+        event,
+        systemPrompt: '',
+        userText: event.text,
+        tools: selected.tools,
+      });
+    };
+
+    // 1. Casual chat without trigger words -> 0 KB retrieval, search_knowledge_base NOT mounted
+    const casualEvent = makeEvent({ chatType: 'group', groupId: '100', senderId: 'u1', text: '今天午饭吃拉面还是盖浇饭？' });
+    expect(
+      ctx.pipeline.selectTools(casualEvent, { decidedBy: {} }, false).tools.map((t) => t.name),
+    ).not.toContain('search_knowledge_base');
+    await runTurn(casualEvent);
+    expect(embedCalls).toHaveLength(0);
+    expect(chatCalls).toHaveLength(1);
+    expect(chatCalls[0].tools?.some((t) => t.name === 'search_knowledge_base')).toBeFalsy();
+
+    // 2. Query with trigger word ('规则' / '查资料') -> search_knowledge_base IS mounted
+    const triggeredEvent = makeEvent({ chatType: 'group', groupId: '100', senderId: 'u1', text: '帮我查资料，周五发版有什么规则？' });
+    expect(
+      ctx.pipeline.selectTools(triggeredEvent, { decidedBy: {} }, false).tools.map((t) => t.name),
+    ).toContain('search_knowledge_base');
+    await runTurn(triggeredEvent);
+    expect(chatCalls).toHaveLength(2);
+    expect(chatCalls[1].tools?.some((t) => t.name === 'search_knowledge_base')).toBe(true);
+
+    // Invoking tool returns formatted snippets with document title and RRF score
+    const toolOut = await ctx.pipeline.invokeTool(
+      'search_knowledge_base',
+      { query: '周五发版规则' },
+      makeEvent({ chatType: 'group', groupId: '100', senderId: 'u1', text: '查规则' }),
+    );
+    expect(typeof toolOut).toBe('string');
+    expect(String(toolOut)).toContain('部署规则.md');
+    expect(String(toolOut)).toContain('周五禁止生产环境直接发版');
+    expect(String(toolOut)).toContain('score=');
+
+    // 3. auto_slot mode writes ONLY to req.contextSlots['ext-knowledge-base'] and NEVER mutates req.history
+    const autoEnv = await setupEnv({ pluginConfig: { injectMode: 'auto_slot' } });
+    const b2 = await autoEnv.routes.get('POST /bases')!({ body: { name: '公共手册', visibility: 'public' } }, {});
+    await autoEnv.routes.get('POST /upload')!(
+      { body: { baseId: b2.id, title: '端口说明.md', content: 'API 网关固定监听 9090 端口。' } },
+      {},
+    );
+    const req: PipelineRequest = {
+      event: makeEvent({ chatType: 'group', groupId: '100', senderId: 'u1', text: 'API 网关监听哪个端口' }),
+      decision: { decidedBy: {} },
+      contextSlots: {},
+      tools: [],
+      history: [{ role: 'user', content: '原始历史消息' }],
+    };
+    const origHistory = [...req.history];
+    await Promise.all(autoEnv.ctx.events.dispatch('parallel', ['bot/prepare-context', req]).map((fn) => fn(req)));
+    expect(req.contextSlots['ext-knowledge-base']).toContain('端口说明.md');
+    expect(req.contextSlots['ext-knowledge-base']).toContain('9090');
+    expect(req.history).toEqual(origHistory);
+  });
+
+  it('enforces strict dual privacy wall across private, group A, group B, and public knowledge bases', async () => {
+    const { ctx, routes } = await setupEnv();
+    const createBase = routes.get('POST /bases')!;
+    const upload = routes.get('POST /upload')!;
+    const testSearch = routes.get('POST /test-search')!;
+
+    const pubBase = await createBase({ body: { name: '公共库', visibility: 'public' } }, {});
+    const groupABase = await createBase({ body: { name: 'A群库', visibility: 'group_shared', scopeKey: 'group:1001' } }, {});
+    const groupBBase = await createBase({ body: { name: 'B群库', visibility: 'group_shared', scopeKey: 'group:2002' } }, {});
+    const alicePrivBase = await createBase({ body: { name: 'Alice私密库', visibility: 'private', scopeKey: 'private:alice' } }, {});
+
+    await upload({ body: { baseId: pubBase.id, title: '公共公告.md', content: '机密代号指南：PUBLIC_TOKEN_000 全部可见。' } }, {});
+    await upload({ body: { baseId: groupABase.id, title: 'A群机密.md', content: '机密代号指南：GROUP_A_TOKEN_111 仅A群内部可见。' } }, {});
+    await upload({ body: { baseId: groupBBase.id, title: 'B群机密.md', content: '机密代号指南：GROUP_B_TOKEN_222 仅B群内部可见。' } }, {});
+    await upload({ body: { baseId: alicePrivBase.id, title: 'Alice日记.md', content: '机密代号指南：ALICE_PRIVATE_999 仅Alice私聊可见。' } }, {});
+
+    // Group A sees Public + Group A, NEVER Group B or Alice's Private
+    const groupARes = await testSearch(
+      { body: { query: '机密代号指南', chatType: 'group', groupId: '1001', senderId: 'bob', topK: 10 } },
+      {},
+    );
+    const groupAText = groupARes.hits.map((h: any) => h.content).join('\n');
+    expect(groupAText).toContain('PUBLIC_TOKEN_000');
+    expect(groupAText).toContain('GROUP_A_TOKEN_111');
+    expect(groupAText).not.toContain('GROUP_B_TOKEN_222');
+    expect(groupAText).not.toContain('ALICE_PRIVATE_999');
+
+    // Even Alice herself inside Group B CANNOT leak her private KB or Group A's KB
+    const aliceInGroupB = await ctx.pipeline.invokeTool(
+      'search_knowledge_base',
+      { query: '机密代号指南', topK: 10 },
+      makeEvent({ chatType: 'group', groupId: '2002', senderId: 'alice', text: '查知识库' }),
+    );
+    expect(String(aliceInGroupB)).toContain('PUBLIC_TOKEN_000');
+    expect(String(aliceInGroupB)).toContain('GROUP_B_TOKEN_222');
+    expect(String(aliceInGroupB)).not.toContain('GROUP_A_TOKEN_111');
+    expect(String(aliceInGroupB)).not.toContain('ALICE_PRIVATE_999');
+
+    // Passing private baseId explicitly from group chat MUST STILL be blocked by privacyClause
+    const bypassAttempt = await testSearch(
+      { body: { query: 'ALICE_PRIVATE_999 机密代号指南', chatType: 'group', groupId: '1001', senderId: 'alice', baseId: alicePrivBase.id } },
+      {},
+    );
+    expect(bypassAttempt.hits).toHaveLength(0);
+
+    // Alice in private chat sees Public + Alice's Private, NOT Group A / Group B (no member_aliases)
+    const alicePrivRes = await testSearch(
+      { body: { query: '机密代号指南', chatType: 'private', senderId: 'alice', topK: 10 } },
+      {},
+    );
+    const alicePrivText = alicePrivRes.hits.map((h: any) => h.content).join('\n');
+    expect(alicePrivText).toContain('PUBLIC_TOKEN_000');
+    expect(alicePrivText).toContain('ALICE_PRIVATE_999');
+    expect(alicePrivText).not.toContain('GROUP_A_TOKEN_111');
+    expect(alicePrivText).not.toContain('GROUP_B_TOKEN_222');
+
+    // Bob in private chat sees ONLY Public, NEVER Alice's Private
+    const bobPrivRes = await testSearch(
+      { body: { query: '机密代号指南', chatType: 'private', senderId: 'bob', topK: 10 } },
+      {},
+    );
+    const bobPrivText = bobPrivRes.hits.map((h: any) => h.content).join('\n');
+    expect(bobPrivText).toContain('PUBLIC_TOKEN_000');
+    expect(bobPrivText).not.toContain('ALICE_PRIVATE_999');
+  });
+
+  it('blocks SSRF targets & 3xx internal redirects in import-url while stripping HTML cleanly for public URLs', async () => {
+    const { routes } = await setupEnv();
+    const base = await routes.get('POST /bases')!({ body: { name: '网页资料库', visibility: 'public' } }, {});
+    const importUrl = routes.get('POST /import-url')!;
+    const testSearch = routes.get('POST /test-search')!;
+
+    const fetchSpy = vi.fn(async (input: any) => {
+      const u = String(input);
+      if (u === 'https://docs.example.com/redir-loopback') {
+        return new Response(null, { status: 302, headers: { location: 'http://127.0.0.1:8080/admin' } });
+      }
+      if (u === 'https://docs.example.com/redir-metadata') {
+        return new Response(null, { status: 301, headers: { location: 'http://169.254.169.254/latest/meta-data/' } });
+      }
+      if (u === 'https://docs.example.com/redir-ipv6') {
+        return new Response(null, { status: 307, headers: { location: 'http://[::1]/secret' } });
+      }
+      if (u === 'https://docs.example.com/redir-proto-rel') {
+        return new Response(null, { status: 302, headers: { location: '//127.0.0.1/admin' } });
+      }
+      if (u === 'https://docs.example.com/old') {
+        return new Response(null, { status: 302, headers: { location: '/guide.html' } });
+      }
+      if (u === 'https://docs.example.com/guide.html') {
+        return new Response(
+          `<!doctype html><html><head><title>GraphQL 爬虫指南</title><style>.hide{display:none}</style></head>
+           <body><script>alert("xss")</script><h1>GraphQL 教程</h1><p>使用分页游标 &amp; 限流策略安全抓取公开接口。</p></body></html>`,
+          { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const blockedUrls = [
+      'http://localhost/admin',
+      'http://sub.localhost:3000/api',
+      'http://printer.local/status',
+      'http://127.0.0.1/secret',
+      'http://127.10.20.30/',
+      'http://0.0.0.0/',
+      'http://2130706433/',
+      'http://0x7f000001/',
+      'http://10.0.0.5/internal',
+      'http://172.16.0.1/panel',
+      'http://172.31.255.254/panel',
+      'http://192.168.1.1/router',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://[::1]/admin',
+      'http://[fc00::1]/ula',
+      'http://[fd12:3456::1]/ula',
+      'http://[fe80::1]/link-local',
+      'http://[::ffff:127.0.0.1]/mapped',
+      'http://[::ffff:169.254.169.254]/mapped-meta',
+      'file:///etc/passwd',
+      'ftp://example.com/doc.txt',
+      'http://user:pass@example.com/doc',
+    ];
+    for (const url of blockedUrls) {
+      await expect(importUrl({ body: { baseId: base.id, url } }, {})).rejects.toThrow();
+    }
+    // Direct SSRF attempts must never reach fetch()
+    expect(fetchSpy).toHaveBeenCalledTimes(0);
+
+    // 3xx redirects to internal targets must be blocked before fetching the redirect target
+    await expect(
+      importUrl({ body: { baseId: base.id, url: 'https://docs.example.com/redir-loopback' } }, {}),
+    ).rejects.toThrow(/IPv4|内网/);
+    await expect(
+      importUrl({ body: { baseId: base.id, url: 'https://docs.example.com/redir-metadata' } }, {}),
+    ).rejects.toThrow(/IPv4|内网/);
+    await expect(
+      importUrl({ body: { baseId: base.id, url: 'https://docs.example.com/redir-ipv6' } }, {}),
+    ).rejects.toThrow(/IPv6|内网/);
+    await expect(
+      importUrl({ body: { baseId: base.id, url: 'https://docs.example.com/redir-proto-rel' } }, {}),
+    ).rejects.toThrow(/IPv4|内网/);
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+    expect(fetchSpy.mock.calls.every(([url]) => String(url).startsWith('https://docs.example.com/'))).toBe(true);
+
+    // HTTP-style response returns 400 JSON on SSRF block
+    let statusCode = 0;
+    let bodyJson = '';
+    await importUrl(
+      { body: { baseId: base.id, url: 'http://169.254.169.254/latest/meta-data/' } },
+      {
+        writeHead(code: number) { statusCode = code; },
+        end(data: string) { bodyJson = data; },
+      },
+    );
+    expect(statusCode).toBe(400);
+    expect(JSON.parse(bodyJson).ok).toBe(false);
+
+    // Public 302 redirect -> public HTML page strips <script>/<style>/tags and ingests cleanly
+    const okRes = await importUrl({ body: { baseId: base.id, url: 'https://docs.example.com/old' } }, {});
+    expect(okRes.ok).toBe(true);
+    expect(okRes.title).toBe('GraphQL 爬虫指南');
+    expect(okRes.url).toBe('https://docs.example.com/guide.html');
+
+    const hitRes = await testSearch({ body: { query: 'GraphQL 分页游标限流', chatType: 'group', groupId: '1', senderId: 'u1' } }, {});
+    expect(hitRes.hits).toHaveLength(1);
+    expect(hitRes.hits[0].content).toContain('使用分页游标 & 限流策略安全抓取公开接口');
+    expect(hitRes.hits[0].content).not.toContain('<script>');
+    expect(hitRes.hits[0].content).not.toContain('alert("xss")');
+    expect(hitRes.hits[0].content).not.toContain('.hide');
+  });
+
+  it('degrades smoothly to pure FTS5 when vecAvailable is false, embed fails, or embedding dimension changes', async () => {
+    // 1. vecAvailable === false
+    const noVecEnv = await setupEnv({ disableVec: true });
+    const b1 = await noVecEnv.routes.get('POST /bases')!({ body: { name: '纯FTS库', visibility: 'public' } }, {});
+    const up1 = await noVecEnv.routes.get('POST /upload')!(
+      { body: { baseId: b1.id, title: '降级文档.md', content: '当向量扩展不可用时，依然支持中文分词检索。' } },
+      {},
+    );
+    expect(up1.ok).toBe(true);
+    expect(up1.pendingCount).toBe(up1.chunkCount);
+    const s1 = await noVecEnv.routes.get('POST /test-search')!(
+      { body: { query: '中文分词检索', chatType: 'group', groupId: '1', senderId: 'u1' } },
+      {},
+    );
+    expect(s1.usedVector).toBe(false);
+    expect(s1.hits).toHaveLength(1);
+
+    // 2. Embed failure leaves pending without blocking FTS
+    const failEnv = await setupEnv({ failEmbed: true });
+    const b2 = await failEnv.routes.get('POST /bases')!({ body: { name: '异常回退库', visibility: 'public' } }, {});
+    const up2 = await failEnv.routes.get('POST /upload')!(
+      { body: { baseId: b2.id, title: '容错说明.md', content: '嵌入接口超时也不影响全文关键词命中。' } },
+      {},
+    );
+    expect(up2.ok).toBe(true);
+    expect(up2.embeddedCount).toBe(0);
+    expect(up2.pendingCount).toBe(1);
+    const s2 = await failEnv.routes.get('POST /test-search')!(
+      { body: { query: '关键词命中', chatType: 'group', groupId: '1', senderId: 'u1' } },
+      {},
+    );
+    expect(s2.usedVector).toBe(false);
+    expect(s2.hits).toHaveLength(1);
+
+    // 3. Profile dimension change (16d -> 8d) degrades to FTS5 during rebuild, then resumes vector recall
+    const switchEnv = await setupEnv({ profile: makeProfile('prof-16', 16) });
+    if (switchEnv.storage.vecAvailable) {
+      const b3 = await switchEnv.routes.get('POST /bases')!({ body: { name: '维度切换库', visibility: 'public' } }, {});
+      await switchEnv.routes.get('POST /upload')!(
+        { body: { baseId: b3.id, title: '架构文档.md', content: '使用 Docker 容器部署微服务并开放 8080 端口。' } },
+        {},
+      );
+      switchEnv.setEmbedDelay(60);
+      switchEnv.setProfile(makeProfile('prof-8', 8));
+
+      // Search triggered right after dimension change degrades to FTS5 while rebuilding
+      const duringRebuild = await switchEnv.routes.get('POST /test-search')!(
+        { body: { query: 'Docker 微服务端口', chatType: 'group', groupId: '1', senderId: 'u1' } },
+        {},
+      );
+      expect(duringRebuild.usedVector).toBe(false);
+      expect(duringRebuild.hits).toHaveLength(1);
+
+      // Wait for background rebuild to finish
+      await new Promise((r) => setTimeout(r, 150));
+      switchEnv.setEmbedDelay(0);
+      const afterRebuild = await switchEnv.routes.get('POST /test-search')!(
+        { body: { query: 'Docker 微服务端口', chatType: 'group', groupId: '1', senderId: 'u1' } },
+        {},
+      );
+      expect(afterRebuild.usedVector).toBe(true);
+      expect(afterRebuild.hits).toHaveLength(1);
+      const vecDdl = (
+        switchEnv.storage.db
+          .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vec_kb'")
+          .get() as { sql: string }
+      ).sql;
+      expect(vecDdl).toContain('float[8]');
+    }
+  });
+  it('POST /search enforces scope privacy and GET /docs/:id/chunks returns 404 for cross-scope access', async () => {
+    const { routes } = await setupEnv({ pluginConfig: { chunkSize: 80, chunkOverlap: 10, topK: 4 } });
+    const createBase = routes.get('POST /bases')!;
+    const upload = routes.get('POST /upload')!;
+    const search = routes.get('POST /search')!;
+    const chunksRoute = routes.get('GET /docs/:id/chunks')!;
+
+    const publicBase = await createBase({ body: { name: '公开手册', visibility: 'public' } }, {});
+    const privateBase = await createBase({ body: { name: '私密手册', visibility: 'private', scopeKey: 'private:u1' } }, {});
+    const publicDoc = await upload(
+      { body: { baseId: publicBase.id, title: '公开部署.md', content: '公开部署端口是 8080，Nginx 负责反向代理。' } },
+      {},
+    );
+    const privateDoc = await upload(
+      { body: { baseId: privateBase.id, title: '私密年假.md', content: '私密年假制度：每年十天，需要主管审批。' } },
+      {},
+    );
+
+    const groupSearch = await search({ body: { scopeKey: 'qq:group:999', query: '部署端口 Nginx' } }, {});
+    expect(groupSearch.ok).toBe(true);
+    expect(groupSearch.hits.some((hit: any) => hit.docTitle === '公开部署.md')).toBe(true);
+    expect(groupSearch.hits.some((hit: any) => hit.docTitle === '私密年假.md')).toBe(false);
+
+    const privateSearch = await search({ body: { scopeKey: 'qq:private:u1', query: '年假 审批' } }, {});
+    expect(privateSearch.hits.some((hit: any) => hit.docTitle === '私密年假.md')).toBe(true);
+
+    let status = 200;
+    let body = '';
+    const res = { writeHead(code: number) { status = code; }, end(data: string) { body = data; } };
+    await chunksRoute({ params: { id: String(privateDoc.docId) }, query: { scopeKey: 'qq:group:999' } }, res);
+    expect(status).toBe(404);
+    expect(body).toContain('文档不存在');
+
+    const own = await chunksRoute({ params: { id: String(privateDoc.docId) }, query: { scopeKey: 'qq:private:u1' } }, {});
+    expect(own.ok).toBe(true);
+    expect(own.chunks.length).toBeGreaterThan(0);
+
+    let missingStatus = 200;
+    let missingBody = '';
+    await chunksRoute(
+      { params: { id: '999999' }, query: {} },
+      { writeHead(code: number) { missingStatus = code; }, end(data: string) { missingBody = data; } },
+    );
+    expect(missingStatus).toBe(404);
+    expect(missingBody).toContain('文档不存在');
+  });
+
+  it('v2.1.6: 归一化完整 qq:group scope，且 global 允许公共库分块', async () => {
+    const { routes } = await setupEnv({ pluginConfig: { chunkSize: 80, chunkOverlap: 10, topK: 4 } });
+    const created = await routes.get('POST /bases')!({
+      body: { name: '群规', visibility: 'group_shared', scopeKey: 'qq:group:123' },
+    }, {});
+    expect((created as { base: { scope_key: string } }).base.scope_key).toBe('group:123');
+
+    const publicBase = await routes.get('POST /bases')!({ body: { name: '公共', visibility: 'public' } }, {});
+    const doc = await routes.get('POST /upload')!({
+      body: { baseId: (publicBase as { id: number }).id, title: '公共.md', content: '公共知识：部署端口 8080。' },
+    }, {});
+    const chunks = await routes.get('GET /docs/:id/chunks')!({
+      params: { id: String((doc as { docId: number }).docId) }, query: { scopeKey: 'global' },
+    }, {});
+    expect((chunks as { ok: boolean }).ok).toBe(true);
+    expect((chunks as { chunks: unknown[] }).chunks.length).toBeGreaterThan(0);
+
+    let status = 200;
+    await routes.get('GET /docs/:id/chunks')!(
+      { params: { id: String((doc as { docId: number }).docId) }, query: {} },
+      { writeHead(code: number) { status = code; }, end() {} },
+    );
+    expect(status).toBe(400);
+  });
+
+  it('v2.1.6: 单文档 2MB 上限、同库完全相同内容去重、DELETE /docs/:id 级联', async () => {
+    const { routes } = await setupEnv({ pluginConfig: { chunkSize: 80, chunkOverlap: 10, topK: 4 } });
+    const base = await routes.get('POST /bases')!({ body: { name: '测试库', visibility: 'public' } }, {});
+    const baseId = (base as { id: number }).id;
+    let status = 200;
+    let body = '';
+    await routes.get('POST /upload')!(
+      { body: { baseId, title: 'big.md', content: 'x'.repeat(2 * 1024 * 1024 + 1) } },
+      { writeHead(code: number) { status = code; }, end(data: string) { body = data; } },
+    );
+    expect(status).toBe(400);
+    expect(body).toContain('2MB');
+
+    const first = await routes.get('POST /upload')!({ body: { baseId, title: 'a.md', content: '相同内容' } }, {});
+    const dupStatus = { status: 200, body: '' };
+    await routes.get('POST /upload')!(
+      { body: { baseId, title: 'b.md', content: '相同内容' } },
+      { writeHead(code: number) { dupStatus.status = code; }, end(data: string) { dupStatus.body = data; } },
+    );
+    expect(dupStatus.status).toBe(400);
+    expect(dupStatus.body).toContain('完全相同');
+
+    const deleted = await routes.get('DELETE /docs/:id')!({
+      params: { id: String((first as { docId: number }).docId) },
+    }, {});
+    expect((deleted as { ok: boolean; deletedChunks: number }).ok).toBe(true);
+    expect((deleted as { deletedChunks: number }).deletedChunks).toBeGreaterThan(0);
+  });
+
+  it('中文优先递归分块：句末标点粘在前段、块长不超限且支持 overlap', () => {
+    const source = [
+      '第一条规则要求发布前完成回归测试。第二条规则要求数据库先做热备份。',
+      '第三条规则要求灰度观察十分钟，确认没有告警后再扩大流量！',
+      '第四条规则要求回滚脚本随发布单一起归档，值班人员必须提前演练？',
+    ].join('\n\n');
+    const chunks = extKb.chunkText(source, 40, 8);
+
+    expect(chunks.length).toBeGreaterThan(2);
+    expect(chunks.every((chunk) => chunk.length <= 40)).toBe(true);
+    expect(chunks.some((chunk) => /[。！？]$/.test(chunk))).toBe(true);
+    expect(extKb.chunkText(source, 40, 0).every((chunk) => chunk.length <= 40)).toBe(true);
+    expect(extKb.chunkText('', 40, 8)).toEqual([]);
+  });
+
+  it('多库 BM25 分数按库校准，并保留跨库可比的相关度', () => {
+    const calibrated = extKb.calibratePerBase([
+      { id: 1, baseId: 10, score: 1 },
+      { id: 2, baseId: 10, score: 5 },
+      { id: 3, baseId: 20, score: 100 },
+      { id: 4, baseId: 20, score: 101 },
+    ]);
+    const byId = new Map(calibrated.map((item) => [item.id, item.score]));
+
+    expect(byId.get(1)).toBe(0);
+    expect(byId.get(2)).toBe(1);
+    expect(byId.get(3)).toBe(0);
+    expect(byId.get(4)).toBe(1);
+  });
+
+  it('内容哈希去重、Rerank 响应解析与日志脱敏', () => {
+    expect(
+      extKb.dedupeByContent([
+        { id: 1, content: '同一 段 内容' },
+        { id: 2, content: '同一  段\n内容' },
+        { id: 3, content: '不同内容' },
+      ]).map((item) => item.id),
+    ).toEqual([1, 3]);
+    expect(extKb.parseRerankScores({ results: [{ index: 0, relevance_score: 0.9 }, { index: 2, score: 0.3 }] }, 3)).toEqual(
+      new Map([[0, 0.9], [2, 0.3]]),
+    );
+    expect(extKb.parseRerankScores({ data: [{ index: 1, score: 0.5 }, { index: 9, score: 1 }] }, 2)).toEqual(
+      new Map([[1, 0.5]]),
+    );
+    expect(extKb.redactUrlForLog('https://user:pass@rerank.example.com/v1/rerank?token=secret#frag')).toBe(
+      'https://rerank.example.com/v1/rerank',
+    );
+    const redacted = extKb.redactRerankError(
+      new Error('failed https://rerank.example.com/v1?token=secret key-sk-123'),
+      'key-sk-123',
+    );
+    expect(redacted).not.toContain('secret');
+    expect(redacted).not.toContain('key-sk-123');
+  });
+
+  it('Rerank 熔断按指纹隔离并在 Key/端点变化后立即重置', () => {
+    const breaker = new extKb.RerankCircuitBreaker();
+
+    breaker.recordFailure('fingerprint-a', 1_000);
+    expect(breaker.isOpen('fingerprint-a', 1_000 + 299_999)).toBe(true);
+    expect(breaker.isOpen('fingerprint-a', 1_000 + 300_000)).toBe(false);
+
+    expect(breaker.isOpen('fingerprint-b', 1_001)).toBe(false);
+    breaker.recordFailure('fingerprint-a', 1_002);
+    expect(breaker.snapshot('fingerprint-a', 1_003)).toMatchObject({ open: true, failures: 1 });
+
+    for (let index = 0; index < 4; index += 1) breaker.recordFailure('fingerprint-c', 2_000);
+    expect(breaker.snapshot('fingerprint-c', 2_000).retryAt).toBe(2_000 + 1_800_000);
+    breaker.recordSuccess('fingerprint-c');
+    expect(breaker.snapshot('fingerprint-c', 2_000)).toEqual({ open: false, failures: 0, retryAt: 0 });
+  });
+
+  it('跨库相同正文只返回一次 RRF 命中', async () => {
+    const { routes } = await setupEnv({
+      disableVec: true,
+      pluginConfig: { chunkSize: 100, chunkOverlap: 0, topK: 6 },
+    });
+    const baseA = await routes.get('POST /bases')!({ body: { name: 'A库', visibility: 'public' } }, {});
+    const baseB = await routes.get('POST /bases')!({ body: { name: 'B库', visibility: 'public' } }, {});
+    const duplicate = '知识库去重验证：跨库相同正文只能返回一次。';
+    await routes.get('POST /upload')!({ body: { baseId: baseA.id, title: 'A.md', content: duplicate } }, {});
+    await routes.get('POST /upload')!({ body: { baseId: baseB.id, title: 'B.md', content: duplicate } }, {});
+
+    const result = await routes.get('POST /test-search')!(
+      { body: { query: '跨库相同正文去重', chatType: 'group', groupId: '1', senderId: 'u1', topK: 6 } },
+      {},
+    );
+    expect(result.hits.filter((hit: { content: string }) => hit.content === duplicate)).toHaveLength(1);
+  });
+
+  it('可选 Rerank 使用隔离网络校验并按重排分数返回', async () => {
+    const { routes } = await setupEnv({
+      pluginConfig: {
+        chunkSize: 120,
+        chunkOverlap: 0,
+        topK: 4,
+        rerankBaseUrl: 'https://rerank.example.com/v1/rerank?token=query-secret',
+        rerankApiKey: 'rerank-key-secret',
+        rerankModel: 'bge-reranker',
+      },
+    });
+    const base = await routes.get('POST /bases')!({ body: { name: 'Rerank库', visibility: 'public' } }, {});
+    await routes.get('POST /upload')!(
+      { body: { baseId: base.id, title: 'alpha.md', content: '部署流程 Alpha 使用端口 8080。' } },
+      {},
+    );
+    await routes.get('POST /upload')!(
+      { body: { baseId: base.id, title: 'beta.md', content: '部署流程 Beta 使用端口 9090。' } },
+      {},
+    );
+
+    const fetchSpy = vi.fn(async (_input: unknown, init?: RequestInit) => {
+      const request = JSON.parse(String(init?.body)) as { documents: string[]; model?: string };
+      const results = request.documents.map((document, index) => ({
+        index,
+        relevance_score: document.includes('9090') ? 0.99 : 0.05,
+      }));
+      return new Response(JSON.stringify({ results }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const result = await routes.get('POST /test-search')!(
+      { body: { query: '部署流程端口', chatType: 'group', groupId: '1', senderId: 'u1', topK: 4 } },
+      {},
+    );
+    expect(result.reranked).toBe(true);
+    expect(result.hits[0].content).toContain('9090');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [endpoint, init] = fetchSpy.mock.calls[0]!;
+    expect(String(endpoint)).toBe('https://rerank.example.com/v1/rerank?token=query-secret');
+    expect(JSON.parse(String(init?.body))).toMatchObject({ model: 'bge-reranker', query: '部署流程端口' });
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer rerank-key-secret');
+  });
+
+  it('Rerank 401/402/403 指数熔断期间不重复请求，且日志不带 Key/query', async () => {
+    const { routes } = await setupEnv({
+      pluginConfig: {
+        topK: 4,
+        rerankBaseUrl: 'https://rerank.example.com/v1/rerank?token=query-secret',
+        rerankApiKey: 'rerank-key-secret',
+        rerankModel: 'bge-reranker',
+      },
+    });
+    const base = await routes.get('POST /bases')!({ body: { name: '熔断库', visibility: 'public' } }, {});
+    await routes.get('POST /upload')!(
+      { body: { baseId: base.id, title: 'one.md', content: '熔断测试第一条：网关监听 8080。' } },
+      {},
+    );
+    await routes.get('POST /upload')!(
+      { body: { baseId: base.id, title: 'two.md', content: '熔断测试第二条：网关监听 9090。' } },
+      {},
+    );
+
+    const fetchSpy = vi.fn(async () => new Response('forbidden', { status: 403 }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const first = await routes.get('POST /test-search')!(
+      { body: { query: '熔断测试网关', chatType: 'group', groupId: '1', senderId: 'u1' } },
+      {},
+    );
+    const second = await routes.get('POST /test-search')!(
+      { body: { query: '熔断测试网关', chatType: 'group', groupId: '1', senderId: 'u1' } },
+      {},
+    );
+
+    expect(first.reranked).toBe(false);
+    expect(first.rerankCircuitOpen).toBe(true);
+    expect(second.rerankCircuitOpen).toBe(true);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const logged = warnSpy.mock.calls.flat().join(' ');
+    expect(logged).not.toContain('rerank-key-secret');
+    expect(logged).not.toContain('token=query-secret');
+  });
+
+  it('DOCX/XLSX/EPUB 仅在隔离沙箱抽取，主容器不加载解析库', async () => {
+    const { routes } = await setupEnv({ disableVec: true });
+    const base = await routes.get('POST /bases')!({ body: { name: '办公文档库', visibility: 'public' } }, {});
+    const previousUrl = process.env.KENSHIO_SANDBOX_URL;
+    const previousToken = process.env.KENSHIO_SANDBOX_TOKEN;
+    process.env.KENSHIO_SANDBOX_URL = 'http://sandbox:8080';
+    process.env.KENSHIO_SANDBOX_TOKEN = 'sandbox-token';
+
+    const calls: Array<{ code: string; timeoutSec: number }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: unknown, init?: RequestInit) => {
+        const request = JSON.parse(String(init?.body)) as { code: string; timeoutSec: number };
+        calls.push(request);
+        return new Response(JSON.stringify({ ok: true, stdout: `提取正文 ${calls.length}` }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }),
+    );
+    try {
+      const zipData = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]).toString('base64');
+      for (const [filename, marker] of [
+        ['手册.docx', 'from docx import Document'],
+        ['表格.xlsx', 'from openpyxl import load_workbook'],
+        ['电子书.epub', 'from ebooklib import epub'],
+      ] as const) {
+        const uploaded = await routes.get('POST /upload')!(
+          { body: { baseId: base.id, filename, dataBase64: zipData } },
+          {},
+        );
+        expect(uploaded.ok).toBe(true);
+        expect(calls[calls.length - 1]!.code).toContain(marker);
+      }
+      expect(calls).toHaveLength(3);
+      expect(calls.every((call) => call.timeoutSec === 30)).toBe(true);
+
+      await expect(
+        routes.get('POST /upload')!(
+          {
+            body: {
+              baseId: base.id,
+              filename: '伪文档.docx',
+              dataBase64: Buffer.from('not-a-zip').toString('base64'),
+            },
+          },
+          {},
+        ),
+      ).rejects.toThrow(/ZIP|OOXML/);
+    } finally {
+      if (previousUrl !== undefined) process.env.KENSHIO_SANDBOX_URL = previousUrl;
+      else delete process.env.KENSHIO_SANDBOX_URL;
+      if (previousToken !== undefined) process.env.KENSHIO_SANDBOX_TOKEN = previousToken;
+      else delete process.env.KENSHIO_SANDBOX_TOKEN;
+    }
+  });
+
+});
+
+describe('ext-knowledge-base: import-url DNS SSRF guard', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    while (cleanups.length) await cleanups.pop()!();
+  });
+
+  async function setupEnv(opts: { lookupImpl?: (host: string, o: { all: true }) => Promise<Array<{ address: string; family: number }>> } = {}) {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-kb-dns-'));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const ctx = new Context();
+    await ctx.plugin(storageSqlitePlugin, { dataDir, dbPath: path.join(dataDir, 'memory.db') });
+    await ctx.plugin(pipelinePlugin, {});
+    const routes = new Map<string, (req: any, res: any) => any>();
+    ctx.provide('webui', {
+      registerPage: () => () => {},
+      registerRoute(_plugin: string, method: string, subPath: string, handler: (req: any, res: any) => any) {
+        const key = `${method.toUpperCase()} ${subPath}`;
+        routes.set(key, handler);
+        return () => { if (routes.get(key) === handler) routes.delete(key); };
+      },
+      registerAction: () => () => {},
+      registerAuthHook: () => () => {},
+    } as any);
+    ctx.provide('llm', {
+      async chat() { return { text: 'ok' }; },
+      async judge() { return {}; },
+      embedProfile() { return undefined; },
+      async embed() { throw new Error('embed unused'); },
+    } as any);
+    await ctx.plugin(
+      { name: extKb.name, inject: extKb.inject.required, apply: extKb.apply },
+      { lookupImpl: opts.lookupImpl ?? (async () => [{ address: '93.184.216.34', family: 4 }]) },
+    );
+    cleanups.push(() => ctx.root.fiber.dispose());
+    return { ctx, routes };
+  }
+
+  it('rejects hosts whose resolved addresses are private/mixed/link-local, and re-checks each redirect hop', async () => {
+    const { routes } = await setupEnv({
+      lookupImpl: async (host: string) => {
+        if (host === 'internal.example.net') return [{ address: '127.0.0.1', family: 4 }];
+        if (host === 'mixed.example.net') return [{ address: '93.184.216.34', family: 4 }, { address: '10.0.0.5', family: 4 }];
+        if (host === 'v6.example.net') return [{ address: 'fe80::1', family: 6 }];
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+    });
+    const base = await routes.get('POST /bases')!({ body: { name: 'DNS 库', visibility: 'public' } }, {});
+    const importUrl = routes.get('POST /import-url')!;
+
+    const directFetch = vi.fn(async () =>
+      new Response('<html><head><title>safe</title></head><body>safe page</body></html>', { status: 200, headers: { 'content-type': 'text/html' } }));
+    vi.stubGlobal('fetch', directFetch);
+    for (const url of ['https://internal.example.net/a', 'https://mixed.example.net/a', 'https://v6.example.net/a']) {
+      await expect(importUrl({ body: { baseId: base.id, url } }, {})).rejects.toThrow(/内网|IPv4|IPv6/);
+    }
+    // 若没有 DNS 解析，这三个公网格式域名会直接进入 fetch（旧实现的绕过点）
+    expect(directFetch).toHaveBeenCalledTimes(0);
+
+    // 公网解析结果放行
+    const ok = await importUrl({ body: { baseId: base.id, url: 'https://public.example.net/doc' } }, {});
+    expect(ok.ok).toBe(true);
+    expect(directFetch).toHaveBeenCalledTimes(1);
+
+    // 重定向第二跳解析为内网：逐跳复核后必须在第二次 fetch 前拒绝
+    const redirectFetch = vi.fn(async (input: any) =>
+      String(input).includes('public.example.net')
+        ? new Response(null, { status: 302, headers: { location: 'https://internal.example.net/secret' } })
+        : new Response('should not fetch', { status: 200 }));
+    vi.stubGlobal('fetch', redirectFetch);
+    await expect(importUrl({ body: { baseId: base.id, url: 'https://public.example.net/start' } }, {})).rejects.toThrow(/内网|IPv4/);
+    expect(redirectFetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails fast with a DNS timeout instead of hanging on an unresponsive resolver', async () => {
+    const { routes } = await setupEnv({
+      lookupImpl: async () => {
+        await new Promise((r) => setTimeout(r, 5000));
+        return [{ address: '93.184.216.34', family: 4 }];
+      },
+    });
+    vi.stubGlobal('fetch', async () => new Response('<html><head><title>slow</title></head><body>ok</body></html>', { status: 200, headers: { 'content-type': 'text/html' } }));
+    const base = await routes.get('POST /bases')!({ body: { name: '慢 DNS 库', visibility: 'public' } }, {});
+    const started = Date.now();
+    await expect(routes.get('POST /import-url')!({ body: { baseId: base.id, url: 'https://slow.example.net/a' } }, {})).rejects.toThrow(/超时/);
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
+
+  it('v2.1.6: import-url 流式读取 1MB 硬上限并中止 reader', async () => {
+    const { routes } = await setupEnv();
+    const base = await routes.get('POST /bases')!({ body: { name: '网页库', visibility: 'public' } }, {});
+    const chunk = new Uint8Array(1024 * 1024 + 32);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      new ReadableStream({ start(controller) { controller.enqueue(chunk); controller.close(); } }),
+      { status: 200, headers: { 'content-type': 'text/html' } },
+    )));
+    let status = 200;
+    let body = '';
+    await routes.get('POST /import-url')!(
+      { body: { baseId: (base as { id: number }).id, url: 'https://example.com/huge' } },
+      { writeHead(code: number) { status = code; }, end(data: string) { body = data; } },
+    );
+    expect(status).toBe(400);
+    expect(body).toContain('1MB');
+  });
+
+
+  it('V220: upload 支持 CSV / HTML 清洗抽文本，PDF 未配置沙箱时给出明确提示', async () => {
+    const { routes } = await setupEnv();
+    const createBase = routes.get('POST /bases')!;
+    const upload = routes.get('POST /upload')!;
+    const created = await createBase({ body: { name: '格式扩展库', visibility: 'public' } }, {});
+    const baseId = created.id;
+
+    const csv = await upload({
+      body: { baseId, filename: '销售.csv', content: '\uFEFF月份,金额\n1,100\n' },
+    }, {});
+    expect(csv.ok).toBe(true);
+    expect(csv.chunkCount).toBeGreaterThan(0);
+
+    const html = await upload({
+      body: { baseId, filename: '公告.html', content: '<style>.x{}</style><script>alert(1)</script><p>本周维护公告</p>' },
+    }, {});
+    expect(html.ok).toBe(true);
+
+    const previousUrl = process.env.KENSHIO_SANDBOX_URL;
+    const previousToken = process.env.KENSHIO_SANDBOX_TOKEN;
+    delete process.env.KENSHIO_SANDBOX_URL;
+    delete process.env.KENSHIO_SANDBOX_TOKEN;
+    try {
+      await expect(upload({
+        body: { baseId, filename: '扫描件.pdf', format: 'pdf', dataBase64: Buffer.from('%PDF-1.4 fake').toString('base64') },
+      }, {})).rejects.toThrow(/隔离沙箱/);
+    } finally {
+      if (previousUrl !== undefined) process.env.KENSHIO_SANDBOX_URL = previousUrl;
+      else delete process.env.KENSHIO_SANDBOX_URL;
+      if (previousToken !== undefined) process.env.KENSHIO_SANDBOX_TOKEN = previousToken;
+      else delete process.env.KENSHIO_SANDBOX_TOKEN;
+    }
+  });
+});

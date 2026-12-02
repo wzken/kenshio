@@ -1,0 +1,649 @@
+import * as React from 'react';
+import type { EndpointProtocol, ModelsPayload } from '../../types';
+import * as modelsApi from './api';
+import {
+  backendErrorCopy,
+  cleanParams,
+  formatLatency,
+  headersToText,
+  isEmbedTestUnsupportedError,
+  isEmbeddingProvider,
+  parseHeaders,
+  uniqueSourceId,
+} from './format';
+import type {
+  DeleteSourceConflict,
+  ModelEntryInput,
+  ProviderModelView,
+  ProviderSourceView,
+  ProviderTemplate,
+  ProviderView,
+  RolesSnapshot,
+  SourceDraft,
+  SourceInput,
+} from './types';
+
+type Toast = (text: string, type?: 'info' | 'error' | 'success') => void;
+
+export interface UseModelsEditorOptions {
+  modelsData: ModelsPayload;
+  onReload: () => Promise<void>;
+  showToast: Toast;
+}
+
+const LEGACY_PROTOCOLS: readonly EndpointProtocol[] = ['openai', 'gemini', 'anthropic', 'ollama', 'builtin'];
+const SOURCE_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+function protocolOf(raw: string): EndpointProtocol {
+  return (LEGACY_PROTOCOLS as readonly string[]).includes(raw)
+    ? (raw as EndpointProtocol)
+    : 'openai';
+}
+
+function draftFromSource(source: ProviderSourceView): SourceDraft {
+  return {
+    originId: source.id,
+    id: source.id,
+    protocol: protocolOf(source.protocol),
+    baseUrl: source.baseUrl,
+    label: source.label ?? '',
+    enabled: source.enabled !== false,
+    headersText: headersToText(source.headers),
+    headersError: undefined,
+    apiKey: '',
+    keyAlreadySet: Boolean(source.apiKey),
+    clearApiKey: false,
+    isNew: false,
+  };
+}
+
+function draftFromTemplate(template: ProviderTemplate, sources: ProviderSourceView[]): SourceDraft {
+  return {
+    originId: '',
+    id: uniqueSourceId(template.initialId, sources.map((source) => source.id)),
+    protocol: template.protocol,
+    baseUrl: template.baseUrl,
+    label: template.label,
+    enabled: true,
+    headersText: '',
+    headersError: undefined,
+    apiKey: '',
+    keyAlreadySet: false,
+    clearApiKey: false,
+    isNew: true,
+  };
+}
+
+function validateDraft(
+  draft: SourceDraft,
+  sources: ProviderSourceView[],
+): { input: SourceInput } | { error: string } {
+  const id = draft.id.trim();
+  if (!id) return { error: '提供商 ID 不能为空，请填写后再保存' };
+  if (id.length > 64 || !SOURCE_ID_PATTERN.test(id)) {
+    return { error: '提供商 ID 只能包含字母、数字与 ._-（最多 64 个字符），请修改后再保存' };
+  }
+  if (draft.isNew && sources.some((source) => source.id === id)) {
+    return { error: `提供商 ID「${id}」已存在，请换一个后再保存` };
+  }
+  const baseUrl = draft.baseUrl.trim();
+  if (!/^https?:\/\//i.test(baseUrl)) {
+    return { error: '接口地址需要以 http:// 或 https:// 开头，请修改后再保存' };
+  }
+  const parsedHeaders = parseHeaders(draft.headersText);
+  if (parsedHeaders.error) {
+    return { error: `自定义请求头格式有误（${parsedHeaders.error}），请修正 JSON 后再保存` };
+  }
+  const originHeaders = sources.find((source) => source.id === draft.originId)?.headers;
+  // 请求头没改就整个字段省略（PUT 缺省 = 保持原值），避免把后端口径的哨兵之外的东西写回去；
+  // 改过时按输入框内容提交，敏感键保留的哨兵由后端还原成磁盘旧值。
+  const headersChanged = draft.headersText.trim() !== headersToText(originHeaders).trim();
+  const input: SourceInput = {
+    id,
+    protocol: draft.protocol,
+    baseUrl,
+    enabled: draft.enabled,
+    label: draft.label.trim() || null,
+    ...(draft.clearApiKey ? { apiKey: null } : draft.apiKey.trim() ? { apiKey: draft.apiKey.trim() } : {}),
+    ...(headersChanged ? { headers: parsedHeaders.headers ?? {} } : {}),
+  };
+  return { input };
+}
+
+/**
+ * 提供商工作台状态机：对齐 AstrBot `useProviderSources` 的核心语义。
+ *
+ * - 数据来源：`/api/models/sources`、`/api/models/providers`、`/api/models/roles` 三个新接口；
+ *   旧 `/api/models` 仍经 `onReload` 刷新，供 ModelPicker / 兼容视图读取。
+ * - 保存顺序：探测前若草稿脏必先保存；写操作成功后先 `onReload()` 再重拉新视图。
+ * - 删除：默认阻塞（409 带引用明细）→ 用户确认后才 `cascade=true` 级联清理。
+ */
+export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEditorOptions) {
+  const modelsDataRef = React.useRef(modelsData);
+  modelsDataRef.current = modelsData;
+
+  const [sources, setSources] = React.useState<ProviderSourceView[]>([]);
+  const [providers, setProviders] = React.useState<ProviderView[]>([]);
+  const [rolesSnapshot, setRolesSnapshot] = React.useState<RolesSnapshot>({
+    roles: {},
+    embedProfiles: {},
+    warnings: [],
+  });
+  const [loading, setLoading] = React.useState(true);
+  const [loadError, setLoadError] = React.useState('');
+
+  const [selectedSourceId, setSelectedSourceId] = React.useState('');
+  const [sourceDraft, setSourceDraft] = React.useState<SourceDraft | null>(null);
+  const [sourceDirty, setSourceDirty] = React.useState(false);
+  const [savingSource, setSavingSource] = React.useState(false);
+  const [deletingSourceId, setDeletingSourceId] = React.useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = React.useState<{
+    sourceId: string;
+    conflict: DeleteSourceConflict;
+  } | null>(null);
+
+  const [candidates, setCandidates] = React.useState<ProviderModelView[] | null>(null);
+  const [candidatesLoading, setCandidatesLoading] = React.useState(false);
+  const [candidateError, setCandidateError] = React.useState('');
+  const [savingModel, setSavingModel] = React.useState(false);
+  const [deletingModelUid, setDeletingModelUid] = React.useState<string | null>(null);
+  const [testingUid, setTestingUid] = React.useState<string | null>(null);
+  const [togglingUid, setTogglingUid] = React.useState<string | null>(null);
+  /** 等待二次确认删除的模型（manual 与自动探测条目都走这里）。 */
+  const [pendingDeleteModel, setPendingDeleteModel] = React.useState<{
+    uid: string;
+    manual: boolean;
+  } | null>(null);
+  /** 自动探测模型删除后进入的忽略清单；恢复后重新探测会再次出现。 */
+  const [ignoredUids, setIgnoredUids] = React.useState<string[]>([]);
+  const [restoringUid, setRestoringUid] = React.useState<string | null>(null);
+
+  const selectedIdRef = React.useRef(selectedSourceId);
+  selectedIdRef.current = selectedSourceId;
+
+  const selectedSource = React.useMemo(
+    () => sources.find((source) => source.id === selectedSourceId),
+    [sources, selectedSourceId],
+  );
+
+  const sourceProviders = React.useMemo(
+    () => providers.filter((provider) => provider.sourceId === selectedSourceId),
+    [providers, selectedSourceId],
+  );
+
+  const applySources = React.useCallback((next: ProviderSourceView[], preferredId?: string) => {
+    const wanted = preferredId ?? selectedIdRef.current;
+    const id = wanted && next.some((source) => source.id === wanted) ? wanted : (next[0]?.id ?? '');
+    const target = next.find((source) => source.id === id);
+    setSources(next);
+    setSelectedSourceId(id);
+    setSourceDraft(target ? draftFromSource(target) : null);
+    setSourceDirty(false);
+  }, []);
+
+  const loadData = React.useCallback(
+    async (preferredId?: string, options: { quiet?: boolean } = {}) => {
+      if (!options.quiet) setLoading(true);
+      setLoadError('');
+      const [sourcesResult, providersResult, rolesResult, ignoredResult] = await Promise.allSettled([
+        modelsApi.fetchSources(),
+        modelsApi.fetchProviders(),
+        modelsApi.fetchRoles(),
+        modelsApi.fetchIgnoredModels(),
+      ]);
+      let failed = '';
+      // 忽略清单是辅助信息：接口不可用时按空处理，不阻塞主视图。
+      if (ignoredResult.status === 'fulfilled') setIgnoredUids(ignoredResult.value);
+      if (sourcesResult.status === 'fulfilled') applySources(sourcesResult.value, preferredId);
+      else failed = backendErrorCopy('加载提供商列表失败', '请刷新页面或稍后重试', sourcesResult.reason);
+      if (providersResult.status === 'fulfilled') setProviders(providersResult.value);
+      else failed = failed || backendErrorCopy('加载模型列表失败', '请刷新页面或稍后重试', providersResult.reason);
+      if (rolesResult.status === 'fulfilled') {
+        setRolesSnapshot(rolesResult.value);
+      } else {
+        // 新接口不可用时退回旧 /api/models 的 roles/embedProfiles（旧数据兼容）。
+        const legacy = modelsDataRef.current.endpoints;
+        setRolesSnapshot({
+          roles: (legacy?.roles ?? {}) as RolesSnapshot['roles'],
+          embedProfiles: legacy?.embedProfiles ?? {},
+          warnings: [],
+        });
+        failed = failed || backendErrorCopy('加载任务路由失败', '请刷新页面或稍后重试', rolesResult.reason);
+      }
+      if (failed) setLoadError(failed);
+      if (!options.quiet) setLoading(false);
+    },
+    [applySources],
+  );
+
+  React.useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  const safeReload = React.useCallback(async () => {
+    try {
+      await onReload();
+    } catch {
+      // 旧 /api/models 刷新失败不影响新接口视图；下一次操作会重试。
+    }
+  }, [onReload]);
+
+  /* ------------------------------ source CRUD ------------------------------ */
+
+  const selectSource = (id: string) => {
+    const source = sources.find((item) => item.id === id);
+    setSelectedSourceId(id);
+    setSourceDraft(source ? draftFromSource(source) : null);
+    setSourceDirty(false);
+    setCandidates(null);
+    setCandidateError('');
+  };
+
+  const startNewSource = (template: ProviderTemplate) => {
+    setSelectedSourceId('');
+    setSourceDraft(draftFromTemplate(template, sources));
+    setSourceDirty(true);
+    setCandidates(null);
+    setCandidateError('');
+  };
+
+  const updateSourceDraft = (patch: Partial<SourceDraft>) => {
+    setSourceDraft((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, ...patch };
+      if (patch.headersText !== undefined) {
+        next.headersError = parseHeaders(patch.headersText).error;
+      }
+      return next;
+    });
+    setSourceDirty(true);
+  };
+
+  const discardDraft = () => {
+    const source = sources.find((item) => item.id === selectedSourceId);
+    setSourceDraft(source ? draftFromSource(source) : null);
+    setSourceDirty(false);
+  };
+
+  const persistSourceDraft = async (
+    options: { silent?: boolean } = {},
+  ): Promise<ProviderSourceView | null> => {
+    const draft = sourceDraft;
+    if (!draft) return null;
+    const validated = validateDraft(draft, sources);
+    if ('error' in validated) {
+      showToast(validated.error, 'error');
+      return null;
+    }
+    setSavingSource(true);
+    try {
+      if (draft.isNew) {
+        const saved = await modelsApi.createSource(validated.input);
+        await safeReload();
+        await loadData(saved.id, { quiet: true });
+        if (!options.silent) {
+          showToast(`已新增提供商源 ${saved.id}，可以继续获取模型列表`, 'success');
+        }
+        return saved;
+      }
+      const result = await modelsApi.updateSource(draft.originId, validated.input);
+      await safeReload();
+      await loadData(result.source.id, { quiet: true });
+      if (!options.silent) {
+        if (result.renamed) {
+          const migrated = result.renamed.migrated;
+          showToast(
+            `已保存并重命名 ${result.renamed.from} → ${result.renamed.to}，同步迁移 ${migrated.catalog} 个模型与 ${migrated.roles + migrated.embedProfiles} 处路由引用`,
+            'success',
+          );
+        } else {
+          showToast('提供商配置已保存并生效', 'success');
+        }
+      }
+      return result.source;
+    } catch (err) {
+      showToast(backendErrorCopy('保存提供商配置失败', '请检查填写项后重试', err), 'error');
+      return null;
+    } finally {
+      setSavingSource(false);
+    }
+  };
+
+  const saveSource = async (): Promise<boolean> => (await persistSourceDraft()) !== null;
+
+  const deleteSourceNow = async (sourceId: string, cascade: boolean) => {
+    setDeletingSourceId(sourceId);
+    try {
+      const result = await modelsApi.removeSource(sourceId, cascade);
+      if (cascade) {
+        const cleared = result.removed.roleRefs + result.removed.embedProfileRefs;
+        showToast(
+          `已删除提供商源 ${sourceId}，同时清理 ${result.removed.models} 个模型与 ${cleared} 处路由引用`,
+          'success',
+        );
+      } else {
+        showToast(`已删除提供商源 ${sourceId}`, 'success');
+      }
+      setPendingDelete(null);
+      setCandidates(null);
+      await safeReload();
+      await loadData(undefined, { quiet: true });
+    } catch (err) {
+      const conflict = modelsApi.deleteConflictOf(err);
+      if (!cascade && modelsApi.httpStatusOf(err) === 409 && conflict) {
+        setPendingDelete({ sourceId, conflict });
+        return;
+      }
+      showToast(backendErrorCopy('删除提供商源失败', '请刷新页面后重试', err), 'error');
+    } finally {
+      setDeletingSourceId(null);
+    }
+  };
+
+  const requestDeleteSource = (sourceId: string) => {
+    void deleteSourceNow(sourceId, false);
+  };
+
+  const confirmCascadeDelete = () => {
+    if (!pendingDelete) return;
+    void deleteSourceNow(pendingDelete.sourceId, true);
+  };
+
+  const cancelCascadeDelete = () => setPendingDelete(null);
+
+  /* ----------------------------- 模型面板操作 ----------------------------- */
+
+  const loadCandidates = async () => {
+    if (!selectedSource && !sourceDraft?.isNew) return;
+    setCandidatesLoading(true);
+    setCandidateError('');
+    try {
+      let sourceId = selectedSourceId;
+      if (sourceDraft?.isNew || sourceDirty) {
+        const saved = await persistSourceDraft({ silent: true });
+        if (!saved) {
+          setCandidatesLoading(false);
+          return;
+        }
+        sourceId = saved.id;
+      }
+      const result = await modelsApi.fetchSourceModels(sourceId, true);
+      setCandidates(result.models);
+      const fresh = result.models.filter((model) => !model.configured).length;
+      showToast(`已从上游获取 ${result.models.length} 个模型，其中 ${fresh} 个可添加`, 'success');
+    } catch (err) {
+      const message = backendErrorCopy('获取模型列表失败', '请检查接口地址与密钥后重试', err);
+      setCandidateError(message);
+      showToast(message, 'error');
+    } finally {
+      setCandidatesLoading(false);
+    }
+  };
+
+  const discoverModels = async () => {
+    if (!selectedSource && !sourceDraft?.isNew) {
+      showToast('请先选择或新增一个提供商，再探测模型列表', 'error');
+      return;
+    }
+    setCandidatesLoading(true);
+    setCandidateError('');
+    try {
+      let targetSourceId = selectedSourceId;
+      // 新建草稿或脏草稿：先静默保存，避免"填了地址和 Key 却提示先保存"的多余一步。
+      if (sourceDraft?.isNew || sourceDirty) {
+        const saved = await persistSourceDraft({ silent: true });
+        if (!saved) {
+          setCandidatesLoading(false);
+          return;
+        }
+        targetSourceId = saved.id;
+      }
+      const result = await modelsApi.discoverSourceModels(targetSourceId);
+      const protectedCount = result.protectedUids.length;
+      showToast(
+        `已保存模型列表：新增 ${result.added} 个、更新 ${result.updated} 个${protectedCount > 0 ? `，保留 ${protectedCount} 个手动配置` : ''}`,
+        'success',
+      );
+      setCandidates(null);
+      await safeReload();
+      await loadData(targetSourceId, { quiet: true });
+    } catch (err) {
+      const message = backendErrorCopy('保存模型列表失败', '请检查接口地址与密钥后重试', err);
+      setCandidateError(message);
+      showToast(message, 'error');
+    } finally {
+      setCandidatesLoading(false);
+    }
+  };
+
+  /**
+   * 上游候选「勾选即加入并启用」。
+   *
+   * 候选条目还没进模型库，无法直接 PATCH enabled；先走一次 discover 把当前上游列表落盘
+   * （discover 是幂等合并，不会删除已配置模型），再对目标 uid 打开启用开关。
+   */
+  const enableCandidate = async (uid: string) => {
+    if (!selectedSource) {
+      showToast('请先保存提供商源，再启用模型', 'error');
+      return;
+    }
+    setTogglingUid(uid);
+    try {
+      const targetSourceId = selectedSourceId;
+      await modelsApi.discoverSourceModels(targetSourceId);
+      await modelsApi.setProviderEnabled(uid, true);
+      showToast(`已加入并启用模型 ${uid}`, 'success');
+      setCandidates((prev) => (prev ? prev.filter((model) => model.uid !== uid) : prev));
+      await safeReload();
+      await loadData(targetSourceId, { quiet: true });
+    } catch (err) {
+      showToast(backendErrorCopy('加入并启用模型失败', '请先探测模型列表后重试', err), 'error');
+    } finally {
+      setTogglingUid(null);
+    }
+  };
+
+  const saveModelEntry = async (input: ModelEntryInput): Promise<boolean> => {
+    const existing = providers.find((provider) => provider.uid === input.uid);
+    const [sourceId, ...rest] = input.uid.split('/');
+    const modelId = rest.join('/');
+    setSavingModel(true);
+    try {
+      if (!existing || existing.manual) {
+        await modelsApi.addManualModel(sourceId, modelId, input);
+        showToast(
+          existing
+            ? `已更新手动模型 ${input.uid} 的能力配置`
+            : `已添加手动模型 ${input.uid}，保存后即可在任务路由中选择`,
+          'success',
+        );
+      } else {
+        // 只提交本会话改过的这一个 uid；保存前 api 层会重新 GET 最新覆盖表做局部合并，
+        // 避免把其他页面并发启停/编辑的 uid 整表覆盖掉。
+        const base = modelsDataRef.current.overrides ?? {};
+        const entry = { ...(base[input.uid] ?? {}) };
+        entry.capabilities = { ...input.capabilities };
+        entry.quirks = { ...input.quirks };
+        const params = cleanParams(input.defaultParams);
+        if (params) entry.defaultParams = params;
+        else delete entry.defaultParams;
+        const result = await modelsApi.saveOverrides({ [input.uid]: entry }, base);
+        if (result.conflicts.length > 0) {
+          showToast(
+            `已保存 ${input.uid} 的能力覆盖，但该模型在你编辑期间被其他页面改过，本次保存覆盖了对方改动；请刷新后复查`,
+            'error',
+          );
+        } else {
+          showToast(`已保存 ${input.uid} 的能力覆盖，自动探测条目本身保持不变`, 'success');
+        }
+      }
+      setCandidates((prev) => (prev ? prev.filter((model) => model.uid !== input.uid) : prev));
+      await safeReload();
+      await loadData(sourceId, { quiet: true });
+      return true;
+    } catch (err) {
+      showToast(backendErrorCopy('保存模型能力失败', '请检查模型标识与参数后重试', err), 'error');
+      return false;
+    } finally {
+      setSavingModel(false);
+    }
+  };
+
+  /** 行内删除入口：只打开二次确认，不直接删。 */
+  const requestDeleteModel = (uid: string, manual: boolean) => {
+    setPendingDeleteModel({ uid, manual });
+  };
+
+  const cancelDeleteModel = () => setPendingDeleteModel(null);
+
+  const confirmDeleteModel = async () => {
+    if (!pendingDeleteModel) return;
+    const { uid, manual } = pendingDeleteModel;
+    setDeletingModelUid(uid);
+    try {
+      const result = await modelsApi.deleteProvider(uid);
+      if (result.ignored) {
+        showToast(
+          `已删除 ${uid}，并加入忽略清单：重新获取模型列表不会再自动加回；可在「忽略清单」里恢复`,
+          'success',
+        );
+      } else {
+        showToast(`已删除手动模型 ${uid}，如需恢复请重新手动添加或从上游获取`, 'success');
+      }
+      setPendingDeleteModel(null);
+      await safeReload();
+      await loadData(selectedSourceId, { quiet: true });
+    } catch (err) {
+      showToast(
+        backendErrorCopy(
+          manual ? '删除模型失败' : '删除自动探测模型失败',
+          '请刷新页面后重试；若模型正被任务路由引用，可先到「任务路由」解除引用',
+          err,
+        ),
+        'error',
+      );
+    } finally {
+      setDeletingModelUid(null);
+    }
+  };
+
+  const restoreIgnored = async (uid: string) => {
+    setRestoringUid(uid);
+    try {
+      await modelsApi.restoreIgnoredModel(uid);
+      showToast(`已恢复 ${uid}：点「获取模型列表」或「保存到模型库」后会再次出现`, 'success');
+      await loadData(undefined, { quiet: true });
+    } catch (err) {
+      showToast(backendErrorCopy('恢复忽略模型失败', '请刷新页面后重试', err), 'error');
+    } finally {
+      setRestoringUid(null);
+    }
+  };
+
+  const toggleModelEnabled = async (uid: string, enabled: boolean) => {
+    setTogglingUid(uid);
+    try {
+      const provider = await modelsApi.setProviderEnabled(uid, enabled);
+      setProviders((prev) => prev.map((item) => (item.uid === uid ? provider : item)));
+      showToast(enabled ? `已启用模型 ${uid}` : `已停用模型 ${uid}`, 'info');
+      await safeReload();
+    } catch (err) {
+      showToast(backendErrorCopy(enabled ? '启用模型失败' : '停用模型失败', '请刷新页面后重试', err), 'error');
+    } finally {
+      setTogglingUid(null);
+    }
+  };
+
+  const testModel = async (uid: string) => {
+    const target = providers.find((provider) => provider.uid === uid);
+    // 向量模型没有「单模型问答测试」语义（llm.embed 不接收 uid），后端会明确拒绝；
+    // 这里提前说明原因，避免用户看到一条只有错误码的 toast。
+    if (target && isEmbeddingProvider(target)) {
+      showToast(
+        '向量模型不支持单模型测试：请到「任务路由」里绑定向量配置后，用实际检索验证是否可用',
+        'info',
+      );
+      return;
+    }
+    setTestingUid(uid);
+    try {
+      const result = await modelsApi.testProvider(uid);
+      if (result.ok) {
+        showToast(`模型 ${uid} 测试通过，延迟 ${formatLatency(result.latencyMs)}`, 'success');
+      } else {
+        showToast(
+          backendErrorCopy(`模型 ${uid} 测试未通过`, '请检查密钥、接口地址或稍后重试', result.error),
+          'error',
+        );
+      }
+    } catch (err) {
+      if (isEmbedTestUnsupportedError(err)) {
+        showToast(
+          '向量模型不支持单模型测试：请到「任务路由」里绑定向量配置后，用实际检索验证是否可用',
+          'info',
+        );
+        return;
+      }
+      showToast(backendErrorCopy('模型测试失败', '请稍后重试或检查网络', err), 'error');
+    } finally {
+      setTestingUid(null);
+    }
+  };
+
+  return {
+    // 数据与加载
+    sources,
+    providers,
+    rolesSnapshot,
+    loading,
+    loadError,
+    selectedSourceId,
+    selectedSource,
+    sourceProviders,
+    refresh: async () => {
+      await safeReload();
+      await loadData(undefined, { quiet: true });
+    },
+    // source 表单
+    sourceDraft,
+    sourceDirty,
+    savingSource,
+    deletingSourceId,
+    pendingDelete,
+    selectSource,
+    startNewSource,
+    updateSourceDraft,
+    discardDraft,
+    saveSource,
+    requestDeleteSource,
+    confirmCascadeDelete,
+    cancelCascadeDelete,
+    // 模型面板
+    candidates,
+    candidatesLoading,
+    candidateError,
+    loadCandidates,
+    clearCandidates: () => {
+      setCandidates(null);
+      setCandidateError('');
+    },
+    discoverModels,
+    enableCandidate,
+    saveModelEntry,
+    savingModel,
+    requestDeleteModel,
+    confirmDeleteModel,
+    cancelDeleteModel,
+    pendingDeleteModel,
+    deletingModelUid,
+    ignoredUids,
+    restoringUid,
+    restoreIgnored,
+    toggleModelEnabled,
+    togglingUid,
+    testModel,
+    testingUid,
+  };
+}
+
+export type ModelsEditor = ReturnType<typeof useModelsEditor>;

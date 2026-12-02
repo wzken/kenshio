@@ -1,0 +1,171 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { ChatRequest, LlmService, ScopeKey, ToolSpec } from '../../src/contracts.ts';
+import { createProactiveReplyGenerator } from '../../src/engine/proactive/reply.ts';
+import type { FollowupDirectiveRecord } from '../../src/engine/proactive/scheduler.ts';
+import { createRecallService } from '../../src/ledger/recall.ts';
+import { createCognitiveLedger } from '../../src/ledger/service.ts';
+import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
+import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
+
+const NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
+const SCOPE = 'qq:group:100' as ScopeKey;
+
+describe('proactive reply working memory', () => {
+  const cleanups: Array<() => void> = [];
+
+  afterEach(() => {
+    while (cleanups.length) cleanups.pop()!();
+  });
+
+  function setup(residentTools?: () => readonly ToolSpec[]) {
+    const db = openLedgerDb();
+    cleanups.push(() => db.close());
+    const personas = createCognitiveLedger(db).personas;
+    const workingMemory = createWorkingMemoryAssembler(db);
+    const recall = createRecallService(db);
+    const calls: ChatRequest[] = [];
+    const llm: LlmService = {
+      async chat(request) {
+        calls.push(request);
+        return { text: '主动跟进消息' };
+      },
+      resolveModelInfo(_task, model) {
+        return {
+          uid: model ?? 'fake/chat',
+          contextWindow: 128_000,
+          maxTokens: 2048,
+          capabilities: {
+            vision: true,
+            tools: true,
+            jsonMode: true,
+            reasoning: false,
+            embedding: false,
+          },
+        };
+      },
+      async judge() {
+        return {};
+      },
+      async embed() {
+        throw new Error('unused');
+      },
+      embedProfile() {
+        return undefined;
+      },
+      async transcribe() {
+        throw new Error('unused');
+      },
+    };
+    const generator = createProactiveReplyGenerator({
+      personas,
+      workingMemory,
+      recall,
+      llm,
+      now: () => NOW,
+      ...(residentTools ? { residentTools } : {}),
+    });
+    return { calls, generator };
+  }
+
+  it('sends segment 3 auto memory and segment 4 current stimulus to llm.chat', async () => {
+    const db = openLedgerDb();
+    cleanups.push(() => db.close());
+    seedAtom(db, {
+      id: 'recall-interview',
+      scopeKey: SCOPE,
+      content: '用户昨天说今天下午有面试',
+      authorId: 'user-1',
+      authorName: 'Alice',
+      createdAt: NOW - 60_000,
+    });
+    const personas = createCognitiveLedger(db).personas;
+    const workingMemory = createWorkingMemoryAssembler(db);
+    const recall = createRecallService(db);
+    const calls: ChatRequest[] = [];
+    const llm: LlmService = {
+      async chat(request) {
+        calls.push(request);
+        return { text: '面试顺利吗？' };
+      },
+      resolveModelInfo(_task, model) {
+        return {
+          uid: model ?? 'fake/chat',
+          contextWindow: 128_000,
+          maxTokens: 2048,
+          capabilities: {
+            vision: true,
+            tools: true,
+            jsonMode: true,
+            reasoning: false,
+            embedding: false,
+          },
+        };
+      },
+      async judge() {
+        return {};
+      },
+      async embed() {
+        throw new Error('unused');
+      },
+      embedProfile() {
+        return undefined;
+      },
+      async transcribe() {
+        throw new Error('unused');
+      },
+    };
+    const generator = createProactiveReplyGenerator({
+      personas,
+      workingMemory,
+      recall,
+      llm,
+      now: () => NOW,
+    });
+    const directives: FollowupDirectiveRecord[] = [{
+      atomId: 'followup-interview',
+      scopeKey: SCOPE,
+      visibility: 'group_shared',
+      dueAt: NOW,
+      reason: '问问他今天面试的结果',
+      attempts: 0,
+    }];
+
+    const result = await generator({ scopeKey: SCOPE, directives });
+    expect(result.text).toBe('面试顺利吗？');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.messages[0]!.content).toContain('### 近期现场窗');
+    const message = calls[0]!.messages[1]!;
+    const content = typeof message.content === 'string'
+      ? message.content
+      : message.content.map((part) => part.type === 'text' ? part.text : '').join('\n');
+    expect(message.role).toBe('user');
+    expect(content).toContain('### 自动工作记忆');
+    expect(content).toContain('### 跟进计划');
+    expect(content).toContain('问问他今天面试的结果');
+    expect(content).toContain('### 当前刺激');
+    expect(content).toContain('（主动跟进）');
+    expect(content).toContain('现在轮到你主动开口');
+    expect(content.indexOf('### 自动工作记忆')).toBeLessThan(content.indexOf('### 当前刺激'));
+    expect(content.indexOf('### 当前刺激')).toBeLessThan(content.indexOf('现在轮到你主动开口'));
+    expect(calls[0]!.systemPrompt).not.toContain('### 自动工作记忆');
+    expect(calls[0]!.systemPrompt).not.toContain('### 当前刺激');
+  });
+
+  it('uses resident tool schemas in the stable prefix', async () => {
+    const resident: ToolSpec = {
+      name: 'load_skill',
+      description: '按需加载技能',
+      parameters: { type: 'object', properties: { name: { type: 'string' } } },
+      resident: true,
+      async execute() {
+        return 'skill';
+      },
+    };
+    const { calls, generator } = setup(() => [resident]);
+    await generator({ scopeKey: SCOPE, directives: [] });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.systemPrompt).toContain('load_skill');
+    expect(calls[0]!.systemPrompt).toContain('按需加载技能');
+  });
+});

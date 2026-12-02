@@ -1,0 +1,584 @@
+import {
+  Context,
+  pluginLogger,
+  type PlatformAdapter,
+  type PluginConfigSchema,
+  type UnifiedMessageEvent,
+  type ReplyContent,
+} from '../../contracts.ts';
+import {
+  buildOneBotFileUploadRequests,
+  buildOneBotSendPlan,
+  normalizeOneBotMessage,
+  normalizeOneBotNotice,
+  resolveForwardFromRaw,
+  resolveReplyFromRaw,
+  waitForSegmentDelay,
+  type OneBotRawEvent,
+  type OneBotRawMessage,
+} from './normalize.ts';
+import { OneBotWsTransport } from './transport.ts';
+
+export const name = 'adapter-onebot';
+export const inject: string[] = ['pipeline'];
+
+export const schema: PluginConfigSchema = {
+  title: 'OneBot v11 协议适配器',
+  fields: {
+    mode: {
+      type: 'select',
+      label: '连接模式',
+      options: ['disabled', 'forward', 'reverse'],
+      labels: ['未启用', '正向 WebSocket（客户端）', '反向 WebSocket（服务端）'],
+      default: 'disabled',
+    },
+    wsUrl: {
+      type: 'string',
+      label: '正向 WS 地址（如 ws://127.0.0.1:3001）',
+      default: '',
+    },
+    reverseHost: {
+      type: 'string',
+      label: '反向 WS 监听地址',
+      default: '127.0.0.1',
+    },
+    reversePort: {
+      type: 'number',
+      label: '反向 WS 监听端口',
+      default: 6199,
+    },
+    reversePath: {
+      type: 'string',
+      label: '反向 WS 路径',
+      default: '/onebot/v11/ws',
+    },
+    accessToken: {
+      type: 'string',
+      label: 'Access Token（Bearer 鉴权）',
+      default: '',
+      secret: true,
+    },
+    actionTimeoutMs: {
+      type: 'number',
+      label: 'Action 调用超时（毫秒）',
+      default: 15_000,
+    },
+    handshakeTimeoutMs: {
+      type: 'number',
+      label: '正向 WS 握手超时（毫秒）',
+      default: 10_000,
+      slider: { min: 1000, max: 60_000, step: 1000 },
+      help: 'TCP 已连但 WebSocket Upgrade 迟迟不完成时，超过该时长按连接错误处理并自动重连；避免适配器永久停在 CONNECTING。',
+    },
+    forwardThresholdChars: {
+      type: 'number',
+      label: '群聊超长消息自动合并转发字符数（0 关闭）',
+      default: 1500,
+    },
+    replyWithQuote: {
+      type: 'boolean',
+      label: '回复时引用原消息（对齐 AstrBot reply_with_quote）',
+      default: false,
+      help: '默认关闭；开启后群聊/私聊回复都会带引用框。显式 quote 的回复不受此开关影响。',
+    },
+    allowSelfMessage: {
+      type: 'boolean',
+      label: '允许处理机器人自身回显消息（谨慎开启，防回环）',
+      default: false,
+    },
+  },
+};
+
+export interface OneBotAdapterConfig {
+  mode?: 'disabled' | 'forward' | 'reverse';
+  wsUrl?: string;
+  reverseHost?: string;
+  reversePort?: number;
+  reversePath?: string;
+  accessToken?: string;
+  actionTimeoutMs?: number;
+  handshakeTimeoutMs?: number;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  heartbeatTimeoutMs?: number;
+  forwardThresholdChars?: number;
+  replyWithQuote?: boolean;
+  allowSelfMessage?: boolean;
+  onReverseListening?: (port: number) => void;
+  onServerError?: (err: Error) => void;
+}
+
+export interface OneBotVersionInfo {
+  appName: string;
+  appVersion: string;
+  protocolVersion: string;
+  dialect: 'napcat' | 'snowluma' | 'lagrange' | 'unknown';
+}
+
+interface PendingAction {
+  resolve: (data: unknown) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+function detectDialect(appName: string): OneBotVersionInfo['dialect'] {
+  const lower = appName.toLowerCase();
+  if (lower.includes('napcat')) return 'napcat';
+  if (lower.includes('snowluma') || lower.includes('llonebot') || lower.includes('lucky')) {
+    return 'snowluma';
+  }
+  if (lower.includes('lagrange')) return 'lagrange';
+  return 'unknown';
+}
+
+/**
+ * OneBot v11 + NapCat/SnowLuma 出站动作白名单。
+ *
+ * 只放行聊天闭环、群管、文件目录与只读媒体能力；凭据读取、进程重启、
+ * QQ 空间、闪传/在线文件、私有流式传输等危险动作永不进入这里。
+ */
+export const ONEBOT_ACTIONS = [
+  // status
+  'get_login_info', 'get_version_info', 'get_status', 'get_group_list',
+  'get_group_member_list', 'get_group_member_info', 'get_stranger_info', 'get_friend_list',
+  'can_send_image', 'can_send_record', 'get_group_at_all_remain', 'get_group_honor_info',
+  'get_essence_msg_list', 'get_group_shut_list', 'get_recent_contact', 'get_group_info_ex',
+  // send
+  'send_group_msg', 'send_private_msg',
+  // file
+  'get_group_file_system_info', 'get_group_root_files', 'get_group_files_by_folder',
+  'get_group_file_url', 'upload_group_file', 'delete_group_file', 'create_group_file_folder',
+  'delete_group_folder', 'move_group_file', 'rename_group_file', 'upload_private_file',
+  'get_private_file_url',
+  // account
+  'set_qq_profile', 'set_qq_avatar', 'set_online_status',
+  // media
+  'get_image', 'get_record', 'fetch_ptt_text',
+  // friend / interact
+  'send_like', 'set_friend_remark', 'send_poke', 'group_poke', 'friend_poke',
+  'set_msg_emoji_like',
+  // message
+  'get_msg', 'get_forward_msg', 'get_group_msg_history', 'get_friend_msg_history',
+  'delete_msg', 'send_group_forward_msg', 'send_private_forward_msg', 'mark_msg_as_read',
+  '_get_group_notice', 'get_group_system_msg',
+  // group
+  'get_group_info', 'set_essence_msg', 'delete_essence_msg', '_send_group_notice',
+  '_del_group_notice', 'set_group_card', 'set_group_kick', 'set_group_ban',
+  'set_group_whole_ban', 'set_group_name', 'set_group_leave', 'set_group_admin',
+  'set_group_special_title', 'set_group_portrait', 'set_group_sign', 'send_group_sign',
+  // request
+  'delete_friend', 'set_friend_add_request', 'set_group_add_request',
+] as const;
+
+/** 把 AstrBot `reply_with_quote` 策略应用到回复内容；显式 quote 永远优先。 */
+export function applyReplyQuotePolicy(
+  content: ReplyContent,
+  replyWithQuote: boolean,
+): ReplyContent {
+  return typeof content === 'string'
+    ? { text: content, quote: replyWithQuote }
+    : { ...content, quote: content.quote ?? replyWithQuote };
+}
+
+export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
+  const mode = config.mode ?? (config.wsUrl ? 'forward' : 'disabled');
+  const actionTimeoutMs = Math.max(100, config.actionTimeoutMs ?? 15_000);
+  const handshakeTimeoutMs = Math.max(
+    100,
+    Math.floor(Number(config.handshakeTimeoutMs) || 10_000),
+  );
+  const forwardThresholdChars = config.forwardThresholdChars ?? 1500;
+  const replyWithQuote = config.replyWithQuote === true;
+  const allowSelfMessage = config.allowSelfMessage === true;
+  const log = pluginLogger(ctx, name);
+
+  let echoSeq = 1;
+  let selfId = '';
+  let versionInfo: OneBotVersionInfo | undefined;
+
+  const pendingActions = new Map<string, PendingAction>();
+  const groupNameCache = new Map<string, { name: string; expiresAt: number }>();
+  /** 分段发泡的取消源：断连/卸载时中止剩余的泡间等待。 */
+  let sendAbort = new AbortController();
+  /** Bot 已发消息 ID 的本地 LRU：用于 isReplyToBot 判定，避免归一化阶段 get_msg。 */
+  const sentMessageIds = new Set<string>();
+  const rememberSentMessage = (messageId: unknown): void => {
+    const id = messageId === undefined || messageId === null ? '' : String(messageId).trim();
+    if (!id) return;
+    sentMessageIds.delete(id);
+    sentMessageIds.add(id);
+    while (sentMessageIds.size > 256) {
+      const oldest = sentMessageIds.values().next().value;
+      if (oldest === undefined) break;
+      sentMessageIds.delete(oldest);
+    }
+  };
+  const isBotMessageId = (messageId: string): boolean => sentMessageIds.has(String(messageId).trim());
+
+  const rejectAllPending = (reason: string) => {
+    for (const [echo, item] of pendingActions.entries()) {
+      clearTimeout(item.timer);
+      item.reject(new Error(reason));
+      pendingActions.delete(echo);
+    }
+  };
+
+  // 先声明后赋值：transport 在下方创建（需要引用上面的回调），无法写成 const 初始化
+  // eslint-disable-next-line prefer-const
+  let transport: OneBotWsTransport;
+
+  const callAction = (
+    action: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = actionTimeoutMs,
+  ): Promise<unknown> => {
+    return new Promise((resolve, reject) => {
+      if (!transport.isOpen) {
+        reject(new Error(`OneBot WebSocket is not connected (action=${action})`));
+        return;
+      }
+      const echo = `ks_${Date.now()}_${echoSeq++}`;
+      const timer = setTimeout(() => {
+        pendingActions.delete(echo);
+        reject(new Error(`OneBot action "${action}" timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+
+      pendingActions.set(echo, { resolve, reject, timer });
+      try {
+        transport.sendJson({ action, params, echo });
+      } catch (err) {
+        clearTimeout(timer);
+        pendingActions.delete(echo);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  };
+
+  const sendReply = async (
+    sessionId: string,
+    content: ReplyContent,
+    replyToMessageId?: string,
+    signal: AbortSignal = sendAbort.signal,
+  ): Promise<string | undefined> => {
+    const plan = buildOneBotSendPlan({
+      sessionId,
+      content,
+      replyToMessageId,
+      selfId,
+      forwardThresholdChars,
+    });
+    let firstMessageId: string | undefined;
+    for (let index = 0; index < plan.requests.length; index += 1) {
+      if (index > 0) {
+        const ready = await waitForSegmentDelay(plan.delaysMs[index] ?? 0, signal);
+        if (!ready) throw new Error('OneBot segmented send cancelled');
+      }
+      if (signal.aborted) throw new Error('OneBot segmented send cancelled');
+      const req = plan.requests[index]!;
+      const result = await callAction(req.action, req.params);
+      if (index === 0 && result && typeof result === 'object') {
+        const messageId = (result as { message_id?: unknown }).message_id;
+        if (messageId !== undefined && messageId !== null && String(messageId).trim()) {
+          firstMessageId = String(messageId).trim();
+          rememberSentMessage(firstMessageId);
+        }
+      }
+    }
+
+    // 文件：OneBot 用独立的 upload_group_file / upload_private_file 动作，
+    // 不能塞进消息段（部分协议端会静默丢弃）。逐个投递，单个失败降级为 file 段。
+    const files = typeof content === 'string' ? [] : (content.files ?? []);
+    if (files.length === 0) return firstMessageId;
+    const uploads = buildOneBotFileUploadRequests({ sessionId, files });
+    const isGroup = sessionId.startsWith('group:');
+    const targetIdRaw = sessionId.replace(/^(group|private):/, '');
+    const numericId = /^\d+$/.test(targetIdRaw) ? Number(targetIdRaw) : targetIdRaw;
+    for (const upload of uploads) {
+      try {
+        await callAction(upload.action, upload.params);
+      } catch (err) {
+        log.warn(`文件上传失败（尝试 file 段降级）: ${upload.params.name}`, err);
+        const fallbackFile = String(upload.params.file ?? '');
+        if (!fallbackFile) continue;
+        try {
+          await callAction(isGroup ? 'send_group_msg' : 'send_private_msg', {
+            ...(isGroup ? { group_id: numericId } : { user_id: numericId }),
+            message: [{
+              type: 'file',
+              data: { file: fallbackFile, ...(upload.params.name ? { name: upload.params.name } : {}) },
+            }],
+          });
+        } catch (fallbackErr) {
+          log.warn(`文件降级发送也失败: ${upload.params.name}`, fallbackErr);
+        }
+      }
+    }
+    return firstMessageId;
+  };
+
+  /** 仅按需路径调用：单次 3s 上限，由 PlatformManager/TurnRunner 再套整体预算。 */
+  const resolveReplyMessageById = async (
+    messageId: string,
+  ): Promise<ReturnType<typeof resolveReplyFromRaw> | undefined> => {
+    const numId = /^-?\d+$/.test(messageId) ? Number(messageId) : messageId;
+    const data = await callAction('get_msg', { message_id: numId }, 3000);
+    return data && typeof data === 'object'
+      ? resolveReplyFromRaw(data as OneBotRawMessage, messageId)
+      : undefined;
+  };
+
+  const resolveForwardMessageById = async (
+    forwardId: string,
+  ): Promise<ReturnType<typeof resolveForwardFromRaw>> => {
+    const data = await callAction('get_forward_msg', { id: forwardId }, 3000);
+    return resolveForwardFromRaw(data);
+  };
+
+  /** SILK/AMR 转码：get_record 是扩展动作，3s 内拿不到就回退原链接，绝不卡住入站。 */
+  const getRecordForAsr = async (file: string): Promise<unknown> => {
+    const pending = callAction('get_record', { file, out_format: 'mp3' });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('get_record timeout')), 3000);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([pending, timeout]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      // 竞速失败后 action 仍可能晚到；吞掉其结果，避免 unhandledRejection。
+      void pending.catch(() => {});
+    }
+  };
+
+  const getGroupNameCached = async (groupId: string): Promise<string | undefined> => {
+    const now = Date.now();
+    const cached = groupNameCache.get(groupId);
+    if (cached && cached.expiresAt > now) return cached.name;
+    const numId = /^\d+$/.test(groupId) ? Number(groupId) : groupId;
+    const data = (await callAction('get_group_info', { group_id: numId })) as
+      | { group_name?: string }
+      | undefined;
+    const resolved = data?.group_name?.trim();
+    if (resolved) {
+      groupNameCache.set(groupId, { name: resolved, expiresAt: now + 10 * 60_000 });
+    }
+    return resolved;
+  };
+
+  const probeVersionInfo = async () => {
+    try {
+      const data = (await callAction('get_version_info', {})) as Record<string, unknown> | undefined;
+      if (data && typeof data === 'object') {
+        const appName = String(data.app_name ?? 'unknown');
+        versionInfo = {
+          appName,
+          appVersion: String(data.app_version ?? ''),
+          protocolVersion: String(data.protocol_version ?? '11'),
+          dialect: detectDialect(appName),
+        };
+      }
+    } catch {
+      // Non-fatal
+    }
+  };
+
+  let disconnectedAt = 0;
+  let disconnectedReason = '';
+  let unloading = false;
+
+  /**
+   * 接入提醒：连接建立（含 NapCat 自动重连）写入运行日志（WebUI 日志流可见）。
+   * 断开时通道已断，因此不尝试发消息，只记 warn 日志；断开时间/原因留到下一次接入日志里说明。
+   */
+  const announceConnected = async (probed: Promise<void>): Promise<void> => {
+    await probed;
+    let login: Record<string, unknown> | undefined;
+    try {
+      const data = await callAction('get_login_info', {});
+      if (data && typeof data === 'object') login = data as Record<string, unknown>;
+    } catch {
+      // 拿不到登录信息不影响提醒，退回心跳学到的 selfId
+    }
+    const uin = String(login?.user_id ?? '') || selfId || '未知';
+    const nickname = typeof login?.nickname === 'string' ? login.nickname.trim() : '';
+    const app = versionInfo ? `${versionInfo.appName} ${versionInfo.appVersion}`.trim() : '未知协议端';
+    const lastBreak = disconnectedAt
+      ? ` · 上次断开 ${new Date(disconnectedAt).toLocaleString('zh-CN', { hour12: false })}${disconnectedReason ? `（${disconnectedReason}）` : ''}`
+      : ' · 本次启动后首次接入';
+    log.info(`OneBot 已接入：QQ ${uin}${nickname ? `（${nickname}）` : ''} · ${app}${lastBreak}`);
+  };
+
+  const handleIncomingFrame = async (rawText: string) => {
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (typeof payload.echo === 'string' && pendingActions.has(payload.echo)) {
+      const pending = pendingActions.get(payload.echo)!;
+      pendingActions.delete(payload.echo);
+      clearTimeout(pending.timer);
+      if (payload.status === 'ok' || payload.retcode === 0) {
+        pending.resolve(payload.data);
+      } else {
+        const msg = String(payload.wording ?? payload.message ?? `retcode=${payload.retcode ?? 'unknown'}`);
+        pending.reject(new Error(`OneBot action failed: ${msg}`));
+      }
+      return;
+    }
+
+    if (payload.self_id !== undefined && !selfId) {
+      selfId = String(payload.self_id);
+    }
+
+    const postType = payload.post_type;
+
+    if (postType === 'meta_event') {
+      if (payload.meta_event_type === 'heartbeat') {
+        transport.resetHeartbeatWatchdog(
+          typeof payload.interval === 'number' ? payload.interval : undefined,
+        );
+      }
+      return;
+    }
+
+    if (postType === 'notice' || postType === 'request') {
+      const notice = normalizeOneBotNotice(payload as OneBotRawEvent);
+      if (notice) {
+        // 退群收权走 PlatformManager → onNotice → PrivacyWall.handleNotice；
+        // 失败不影响后续 bot/platform-event 派发（qq-sense / qq-notify 仍要收到）。
+        try {
+          const platform = ctx.get('platform') as { ingestNotice?: (input: { adapterId: string; raw: unknown }) => unknown } | undefined;
+          platform?.ingestNotice?.({ adapterId: 'onebot', raw: payload });
+        } catch (err) {
+          console.error('[adapter-onebot] notice ingest failed:', err);
+        }
+        const callbacks = ctx.events.dispatch('parallel', ['bot/platform-event', notice]);
+        await Promise.all(
+          callbacks.map(async (cb) => {
+            try {
+              await cb(notice);
+            } catch (err) {
+              console.error('[adapter-onebot] bot/platform-event listener error:', err);
+            }
+          }),
+        );
+      }
+      return;
+    }
+
+    if (postType === 'message') {
+      const rawMsg = payload as OneBotRawMessage;
+      const effectiveSelfId =
+        selfId || (rawMsg.self_id !== undefined ? String(rawMsg.self_id) : '');
+      if (
+        !allowSelfMessage &&
+        effectiveSelfId &&
+        rawMsg.user_id !== undefined &&
+        String(rawMsg.user_id) === effectiveSelfId
+      ) {
+        return;
+      }
+
+      const isGroup = rawMsg.message_type === 'group';
+      const msgId = rawMsg.message_id !== undefined ? String(rawMsg.message_id) : undefined;
+      const targetSessionId = isGroup
+        ? `group:${rawMsg.group_id ?? 'unknown'}`
+        : `private:${rawMsg.user_id ?? 'unknown'}`;
+
+      const event = await normalizeOneBotMessage({
+        raw: rawMsg,
+        selfId,
+        isBotMessageId,
+        getGroupName: getGroupNameCached,
+        getRecord: getRecordForAsr,
+        replyFn: async (content) => {
+          const normalized = applyReplyQuotePolicy(content, replyWithQuote);
+          await sendReply(targetSessionId, normalized, msgId);
+        },
+      });
+
+      // v2 主线唯一入口：ingress 内部完成 handleControl → platform.ingest → TurnRunner。
+      // v2.1.11 起没有 v1 dispatch 回滚路径：缺少 ingress 视为内核装配错误，直接拒绝。
+      const ingress = ctx.get('ingress') as { submit(ev: UnifiedMessageEvent): Promise<void> } | undefined;
+      if (!ingress) throw new Error('ingress 未装配：入站主链缺失（v1 dispatch 已在 2.1.11 移除）');
+      await ingress.submit(event);
+    }
+  };
+
+  transport = new OneBotWsTransport({
+    mode,
+    wsUrl: config.wsUrl,
+    reverseHost: config.reverseHost ?? '127.0.0.1',
+    reversePort: config.reversePort ?? 6199,
+    reversePath: config.reversePath ?? '/onebot/v11/ws',
+    accessToken: config.accessToken?.trim() ?? '',
+    reconnectBaseMs: Math.max(50, config.reconnectBaseMs ?? 1000),
+    reconnectMaxMs: Math.max(50, config.reconnectMaxMs ?? 30_000),
+    handshakeTimeoutMs,
+    heartbeatTimeoutMs: config.heartbeatTimeoutMs,
+    onReverseListening: config.onReverseListening,
+    onServerError: config.onServerError,
+    onFrame: (text) => {
+      void handleIncomingFrame(text).catch((err) => {
+        console.error('[adapter-onebot] frame processing error:', err);
+      });
+    },
+    onConnected: () => {
+      sendAbort = new AbortController();
+      void announceConnected(probeVersionInfo());
+    },
+    onDisconnected: (reason) => {
+      sendAbort.abort();
+      sendAbort = new AbortController();
+      disconnectedAt = Date.now();
+      disconnectedReason = reason;
+      if (!unloading) log.warn(`OneBot 连接断开：${reason}（协议端会自动重连）`);
+      rejectAllPending(reason);
+    },
+  });
+
+  const platform = ctx.get('platform');
+  if (platform) {
+    const adapter: PlatformAdapter = {
+      id: 'onebot',
+      network: 'qq',
+      ...(selfId ? { selfId } : {}),
+      capabilities: {
+        streaming: false,
+        quote: true,
+        forward: true,
+        segmentedReply: true,
+        richSegments: true,
+        actions: [
+          ...ONEBOT_ACTIONS,
+        ],
+      },
+      send: async (target, content) => {
+        const messageId = await sendReply(
+          `${target.chatType}:${target.targetId}`,
+          content as ReplyContent,
+        );
+        return messageId ? { messageId } : undefined;
+      },
+      callRawAction: (action, params) => callAction(action, params ?? {}),
+      resolveReplyMessage: (messageId) => resolveReplyMessageById(messageId),
+      resolveForwardMessage: (forwardId) => resolveForwardMessageById(forwardId),
+    };
+    const disposePlatform = platform.registerAdapter(adapter);
+    ctx.effect(() => () => {
+      void disposePlatform();
+    });
+  }
+
+  transport.start();
+
+  ctx.effect(() => () => {
+    unloading = true;
+    sendAbort.abort();
+    transport.dispose();
+  });
+}

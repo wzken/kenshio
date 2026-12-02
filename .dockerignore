@@ -1,0 +1,23 @@
+node_modules
+**/node_modules
+data
+core
+core-seed
+dist
+docs
+tests
+.git
+.gitignore
+*.log
+npm-debug.log*
+.npm-cache
+.tmp*
+web/node_modules
+.docker-test
+.docker-config
+.release-test
+.npm-inspect
+
+# 目录形态插件的运行时副本（plugins/<id>/ 加载时复制到此）
+plugins/.cache/
+plugins/.copy-*/

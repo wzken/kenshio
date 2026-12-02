@@ -1,0 +1,296 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  Service,
+  type ChatType,
+  type Context,
+  type GovernanceActiveSession,
+  type GovernanceRule,
+  type GovernanceService,
+  type PluginConfigSchema,
+  type UnifiedMessageEvent,
+} from '../../contracts.ts';
+import { CONTINUOUS_CHAT_WINDOW_MS, isStrangerPrivate, MAX_ACTIVE, resolveRule, sanitizeRule, StrangerLimiter } from './policy.ts';
+import { GovernanceStore } from './store.ts';
+import { installSessionTools } from './tools.ts';
+
+export const name = 'governance';
+export const inject: string[] = ['pipeline'];
+
+export const schema: PluginConfigSchema = {
+  title: '会话治理（白名单/限流/陌生会话）',
+  fields: {
+    defaultRateLimitPerMin: {
+      type: 'number',
+      label: '单会话每分钟最大触发次数',
+      default: 12,
+      slider: { min: 0, max: 120, step: 1 },
+      help: '0 表示默认不限流；单条会话规则可覆盖。',
+    },
+    strangerGuardEnabled: { type: 'boolean', label: '启用陌生会话保护', default: true },
+    strangerMaxRepliesPerDay: {
+      type: 'number',
+      label: '每个陌生会话每日最多回复次数（0 = 不限）',
+      default: 5,
+      slider: { min: 0, max: 50, step: 1 },
+    },
+    strangerBlockAll: { type: 'boolean', label: '完全拒绝非好友私聊', default: false },
+    strangerNotifyAdmins: { type: 'boolean', label: '首次超限通知 Bot 管理员', default: true },
+  },
+};
+
+export interface GovernanceConfig {
+  dataDir?: string;
+  defaultRateLimitPerMin?: number;
+  strangerGuardEnabled?: boolean;
+  strangerMaxRepliesPerDay?: number;
+  strangerBlockAll?: boolean;
+  strangerNotifyAdmins?: boolean;
+  /** 可注入时钟（测试用）；默认 Date.now。 */
+  now?: () => number;
+}
+
+class GovernanceServiceImpl extends Service implements GovernanceService {
+  readonly defaultRateLimitPerMin: number;
+  /** 与守卫 `StrangerLimiter` 同源，供 GovernanceGate 在守卫之前做日限门控。 */
+  readonly strangerPrivateDailyLimit: number;
+  private readonly ownerCtx: Context;
+  private readonly dataDir: string;
+  private readonly store: GovernanceStore;
+  private readonly limiter: StrangerLimiter;
+  private readonly strangerGuardEnabled: boolean;
+  private readonly strangerBlockAll: boolean;
+  private readonly strangerNotifyAdmins: boolean;
+  private readonly active = new Map<string, GovernanceActiveSession>();
+  private readonly rateWindows = new Map<string, number[]>();
+  private readonly rateNoticeAt = new Map<string, number>();
+  /** 连聊窗口：key = sessionId:senderId，value = 最近一次「明确唤醒」或 bot 已回复的时间。 */
+  private readonly continuousWindows = new Map<string, number>();
+  private readonly now: () => number;
+
+  constructor(ctx: Context, config: GovernanceConfig) {
+    super(ctx, 'governance');
+    this.ownerCtx = ctx;
+    this.now = config.now ?? (() => Date.now());
+    this.dataDir = config.dataDir ?? path.resolve('data');
+    this.defaultRateLimitPerMin = Math.max(0, Math.floor(Number(config.defaultRateLimitPerMin ?? 12)));
+    this.strangerGuardEnabled = config.strangerGuardEnabled !== false;
+    this.strangerBlockAll = config.strangerBlockAll === true;
+    this.strangerNotifyAdmins = config.strangerNotifyAdmins !== false;
+    this.store = new GovernanceStore(this.dataDir);
+    this.limiter = new StrangerLimiter(
+      Math.max(0, Math.floor(Number(config.strangerMaxRepliesPerDay ?? 5))),
+      undefined,
+      this.store.counters,
+    );
+    this.strangerPrivateDailyLimit = this.limiter.maxPerDay;
+
+    ctx.effect(() => () => {
+      this.store.replaceCounters(this.limiter.snapshot());
+      this.store.dispose();
+      this.rateWindows.clear();
+      this.rateNoticeAt.clear();
+      this.continuousWindows.clear();
+      this.active.clear();
+    });
+
+    // bot 一旦真的回复过某人，45s 内该用户在同会话的普通群消息会被 v2 唤醒门控 连聊窗口放行；
+    // 用「本轮已提交」作为观测信号记录窗口（唤醒词触发时 governance 看不到明确 @）。
+    // v2.1.11 起消费 `turn/completed`，只有真正投递成功的回合才计数。
+    ctx.on('turn/completed', (turn) => {
+      if (turn.outcome !== 'committed') return;
+      if (turn.event.chatType !== 'group') return;
+      this.markContinuousWindow(this.windowKey(turn.event), this.now());
+    });
+
+    ctx.pipeline.registerGuard(name, async (ev) => this.filter(ev));
+    installSessionTools(ctx, this);
+  }
+
+  getRule(sessionId: string, chatType: ChatType): GovernanceRule | undefined {
+    return resolveRule(this.store.rules, sessionId, chatType);
+  }
+
+  /**
+   * `GovernanceGate` 的状态源：与守卫共用同一份内存计数（限流窗口 + 陌生私聊
+   * 当日计数），只读快照、绝不递增，避免同一条消息被门控与守卫双倍计数。
+   */
+  counters(input: { sessionId: string; senderId?: string; now: number }): {
+    sentThisMinute: number;
+    privateMessagesToday: number;
+  } {
+    const stamps = this.rateWindows.get(input.sessionId) ?? [];
+    const sentThisMinute = stamps.filter((t) => input.now - t < 60_000).length;
+    const privateMessagesToday = input.senderId ? this.limiter.countOf(input.senderId, input.now) : 0;
+    return { sentThisMinute, privateMessagesToday };
+  }
+
+  listRules(): GovernanceRule[] {
+    return Object.values(this.store.rules);
+  }
+
+  upsertRule(input: Record<string, unknown>): GovernanceRule {
+    const rule = sanitizeRule(input);
+    this.store.replaceRules({ ...this.store.rules, [rule.sessionId]: rule });
+    return rule;
+  }
+
+  deleteRule(id: string): boolean {
+    const key = String(id ?? '').trim();
+    if (!key) return false;
+    const rules = { ...this.store.rules };
+    const target = key in rules ? key : Object.keys(rules).find((k) => rules[k]?.id === key);
+    if (!target) return false;
+    delete rules[target];
+    this.store.replaceRules(rules);
+    return true;
+  }
+
+  listActive(): GovernanceActiveSession[] {
+    return [...this.active.values()].reverse();
+  }
+
+  private touchActive(ev: UnifiedMessageEvent): void {
+    const prev = this.active.get(ev.sessionId);
+    this.active.delete(ev.sessionId);
+    this.active.set(ev.sessionId, {
+      sessionId: ev.sessionId,
+      platform: ev.platform,
+      chatType: ev.chatType,
+      groupId: ev.groupId,
+      groupName: ev.groupName,
+      lastSender: ev.senderName || ev.senderId,
+      lastSeenAt: new Date().toISOString(),
+      messageCount: (prev?.messageCount ?? 0) + 1,
+    });
+    if (this.active.size > MAX_ACTIVE) {
+      this.active.delete(this.active.keys().next().value!);
+    }
+  }
+
+  private async notifyAdminOnce(ev: UnifiedMessageEvent, count: number): Promise<void> {
+    if (!this.strangerNotifyAdmins) return;
+    const target = this.readAdminIds(ev.platform)[0];
+    if (!target) return;
+    try {
+      const platform = this.ownerCtx.get('platform');
+      if (!platform) return;
+      await platform.deliverToSession(
+        ev.platform,
+        `private:${target}`,
+        `[governance] 陌生会话 ${ev.senderId}（${ev.senderName}）今日消息已达 ${count} 条上限，后续消息将不再回复。可在控制台「会话映射」为该会话放行。`,
+      );
+    } catch {
+      // 通知失败不影响拦截
+    }
+  }
+
+  private readAdminIds(platform: string): string[] {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(this.dataDir, 'admins.json'), 'utf8')) as unknown;
+      if (!Array.isArray(raw)) return [];
+      return raw
+        .filter((it): it is Record<string, unknown> => !!it && typeof it === 'object')
+        .filter((it) => it.platform === platform || it.platform === undefined)
+        .map((it) => String(it.uid ?? '').trim())
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  private windowKey(ev: UnifiedMessageEvent): string {
+    return `${ev.sessionId}:${ev.senderId}`;
+  }
+
+  /** v2 唤醒门控 的连聊窗口同样按「会话+发送者」计算；窗口内消息会绕过 @ 门控进模型。 */
+  private inContinuousWindow(key: string, now: number): boolean {
+    const last = this.continuousWindows.get(key);
+    if (last === undefined) return false;
+    if (now - last <= CONTINUOUS_CHAT_WINDOW_MS) return true;
+    this.continuousWindows.delete(key);
+    return false;
+  }
+
+  private markContinuousWindow(key: string, now: number): void {
+    this.continuousWindows.set(key, now);
+    if (this.continuousWindows.size <= 500) return;
+    for (const [k, ts] of this.continuousWindows) {
+      if (now - ts > CONTINUOUS_CHAT_WINDOW_MS) this.continuousWindows.delete(k);
+    }
+    if (this.continuousWindows.size > 500) {
+      this.continuousWindows.delete(this.continuousWindows.keys().next().value!);
+    }
+  }
+
+  private filterRateLimit(ev: UnifiedMessageEvent, rule: GovernanceRule | undefined): boolean {
+    const limit = rule?.rateLimitPerMin ?? this.defaultRateLimitPerMin;
+    const wake = rule?.wakeMode ?? 'inherit';
+    const isSlash = ev.text.trim().startsWith('/');
+    const now = this.now();
+    const windowKey = this.windowKey(ev);
+    // 显式触发（私聊/@/回复/斜杠/waiter/规则强唤醒）保持既有语义：无论有无连聊窗口都计入限流。
+    const explicitTrigger = wake !== 'inherit' || rule?.rateLimitPerMin !== undefined
+      || ev.chatType === 'private' || ev.isAtBot || ev.isReplyToBot || isSlash;
+    // 连聊窗口触发的普通群消息以前完全绕过计数；现在同样计入，否则连聊阶段可无限触发。
+    const inContinuousWindow = this.inContinuousWindow(windowKey, now);
+    const shouldLimit = limit > 0 && (explicitTrigger || inContinuousWindow);
+    if (!shouldLimit) return true;
+
+    const stamps = (this.rateWindows.get(ev.sessionId) ?? []).filter((t) => now - t < 60_000);
+    if (stamps.length >= limit) {
+      this.rateWindows.set(ev.sessionId, stamps);
+      const waitSec = Math.max(1, Math.ceil((stamps[0]! + 60_000 - now) / 1000));
+      const lastNotice = this.rateNoticeAt.get(ev.sessionId) ?? 0;
+      if (now - lastNotice >= 60_000) {
+        this.rateNoticeAt.set(ev.sessionId, now);
+        if (this.rateNoticeAt.size > 500) this.rateNoticeAt.delete(this.rateNoticeAt.keys().next().value!);
+        void ev.reply(`我有点跟不上啦，${waitSec} 秒后再叫我～`).catch(() => {});
+      }
+      return false;
+    }
+    stamps.push(now);
+    this.rateWindows.set(ev.sessionId, stamps);
+    if (this.rateWindows.size > 500) this.rateWindows.delete(this.rateWindows.keys().next().value!);
+    // 只有 v2 唤醒门控 也会开窗的显式唤醒（@/回复）才开启窗口；斜杠/waiter 不额外放行普通消息。
+    const opensChatWindow = ev.chatType === 'group' && (ev.isAtBot || ev.isReplyToBot);
+    if (opensChatWindow || (ev.chatType === 'group' && inContinuousWindow)) {
+      this.markContinuousWindow(windowKey, now);
+    }
+    return true;
+  }
+
+  private async filter(ev: UnifiedMessageEvent): Promise<boolean | void> {
+    this.touchActive(ev);
+    if (ev.synthetic) return undefined;
+    const rule = this.getRule(ev.sessionId, ev.chatType);
+    if (rule?.mode === 'deny') return false;
+
+    if (this.strangerGuardEnabled && isStrangerPrivate(ev)) {
+      if (this.strangerBlockAll) return false;
+      const verdict = this.limiter.note(ev.senderId);
+      this.store.replaceCounters(this.limiter.snapshot());
+      if (!verdict.allowed) {
+        // 通知是旁路动作：不能 await，否则 filter 3s 超时会被流水线当作放行。
+        if (verdict.firstOverflow) void this.notifyAdminOnce(ev, verdict.count).catch(() => {});
+        return false;
+      }
+    }
+
+    const wake = rule?.wakeMode ?? 'inherit';
+    const isSlash = ev.text.trim().startsWith('/');
+    if (wake === 'command_only' && !isSlash) return false;
+    if (wake === 'at_only' && !(ev.isAtBot || ev.isReplyToBot || isSlash)) {
+      return false;
+    }
+    // 只补唤醒，不跳过 v2 唤醒门控 的白名单/黑名单/冷却。
+    if (wake === 'always') ev.isAtBot = true;
+
+    if (!this.filterRateLimit(ev, rule)) return false;
+    return undefined;
+  }
+}
+
+export function apply(ctx: Context, config: GovernanceConfig = {}): void {
+  new GovernanceServiceImpl(ctx, config);
+}

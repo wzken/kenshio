@@ -1,0 +1,212 @@
+import type { Database } from 'better-sqlite3';
+import { readVectorIndexMarker } from './indexes.ts';
+
+/**
+ * 原子向量回填：把还没有向量的 `atoms` 批量写进 `vec_atoms_hot`。
+ *
+ * 运行约束（2GB 容器）：
+ * - **in-flight 互斥**：上一批没跑完就跳过本次 tick，绝不并发堆叠；
+ * - 定时器 `unref()` + `ctx.effect` 停止，不阻止进程退出、不残留；
+ * - 单批 32 条、跳过空内容/非活跃原子，CPU embedding 慢时自动降速；
+ * - **缺口驱动**：按「atoms 中还没有向量的行」取批（`NOT EXISTS` 反查缺失集合），
+ *   而不是按 `MAX(rowid)` 水位推进。临时失败的原子不会被水位越过后永久漏掉；
+ *   水位以上无缺口时归零重扫，补齐此前所有空洞；
+ * - **失败退避**：连续失败按 5s → 30s → 5min → 30min 递增（上限 30min），退避窗口内
+ *   tick 与 `kick()` 均静默跳过，不再反复加载模型；
+ * - **日志抑噪**：仅第 1 次与第 3 次失败各 warn 一条，之后连续失败静默；恢复成功时
+ *   重置计数并打一条 info；
+ * - 任何错误只记日志，不影响主链。
+ */
+
+export interface EmbeddingBackfillOptions {
+  db: Database;
+  embed: (texts: string[], kind?: 'text') => Promise<Float32Array[]>;
+  batch?: number;
+  intervalMs?: number;
+  table?: string;
+  /** 连续失败退避阶梯（毫秒，按失败次数取，最后一档封顶）；默认 5s/30s/5min/30min。 */
+  retryDelaysMs?: readonly number[];
+  now?: () => number;
+  log?: {
+    warn(message: string, error?: unknown): void;
+    info?(message: string): void;
+  };
+}
+
+export interface EmbeddingBackfill {
+  /** 触发一次（可带刚写入的 seq 提示，仅用于尽快调度）。 */
+  kick(seq?: number): void;
+  /** 立即跑一批（测试/运维用）。 */
+  runOnce(): Promise<number>;
+  stop(): void;
+  readonly running: boolean;
+}
+
+const DEFAULT_BATCH = 32;
+const DEFAULT_INTERVAL_MS = 5_000;
+/** 连续失败退避阶梯：5s → 30s → 5min → 30min（之后维持 30min）。 */
+const DEFAULT_RETRY_DELAYS_MS = [5_000, 30_000, 5 * 60_000, 30 * 60_000] as const;
+
+function tableExists(db: Database, name: string): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+  );
+}
+
+function toVectorBuffer(vector: Float32Array): Buffer {
+  return Buffer.from(vector.buffer, vector.byteOffset, vector.byteLength);
+}
+
+export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): EmbeddingBackfill {
+  const db = options.db;
+  const table = options.table ?? 'vec_atoms_hot';
+  const batch = Math.max(1, Math.min(256, Math.floor(options.batch ?? DEFAULT_BATCH)));
+  const intervalMs = Math.max(100, Math.floor(options.intervalMs ?? DEFAULT_INTERVAL_MS));
+  const retryDelays = (options.retryDelaysMs?.length ? options.retryDelaysMs : DEFAULT_RETRY_DELAYS_MS)
+    .map((delay) => Math.max(0, Math.floor(delay)));
+  const now = options.now ?? (() => Date.now());
+  const warn = (message: string, error?: unknown): void =>
+    options.log?.warn(message, error) ?? console.warn(`[embed-backfill] ${message}`, error ?? '');
+  const info = (message: string): void =>
+    options.log?.info?.(message) ?? console.log(`[embed-backfill] ${message}`);
+
+  let running = false;
+  let stopped = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let warnedMissingTable = false;
+  let consecutiveFailures = 0;
+  let nextRetryAt = 0;
+  /** 已确认补齐的连续水位（仅用于减少全表反查；空批时归零重扫缺口）。 */
+  let watermark = 0;
+
+  /** 记录一次失败并进入退避；只在第 1/3 次打日志，避免不可用模型每 5s 刷屏。 */
+  function recordFailure(err: unknown, message = '回填批次失败'): void {
+    consecutiveFailures += 1;
+    const delay = retryDelays[Math.min(consecutiveFailures - 1, retryDelays.length - 1)]!;
+    nextRetryAt = now() + delay;
+    const seconds = Math.max(1, Math.round(delay / 1_000));
+    if (consecutiveFailures === 1) {
+      warn(`${message}（第 1 次，${seconds}s 后重试；连续失败将退避到 30min）`, err);
+    } else if (consecutiveFailures === 3) {
+      warn(`${message}（第 3 次，已进入降级退避，后续连续失败静默）`, err);
+    }
+  }
+
+  async function runOnce(): Promise<number> {
+    if (running || stopped) return 0;
+    // 退避窗口内静默跳过：tick 与 kick() 都不会再触发模型加载/embedding 调用。
+    if (now() < nextRetryAt) return 0;
+    if (!tableExists(db, table)) {
+      if (!warnedMissingTable) {
+        warnedMissingTable = true;
+        warn(`向量表 ${table} 不存在：跳过回填（需先 ensureVectorIndex）`);
+      }
+      return 0;
+    }
+    running = true;
+    try {
+      const selectMissing = db.prepare(
+        `SELECT a.seq AS seq, a.content AS content FROM atoms a
+         WHERE a.seq > ?
+           AND a.is_active = 1
+           AND length(trim(a.content)) > 0
+           AND NOT EXISTS (SELECT 1 FROM ${table} v WHERE v.rowid = a.seq)
+         ORDER BY a.seq ASC LIMIT ?`,
+      );
+      let rows = selectMissing.all(watermark, batch) as Array<{ seq: number; content: string }>;
+      if (rows.length === 0 && watermark > 0) {
+        // 水位以上已无缺口：归零并**立即**回扫一次，补齐此前的空向量/临时失败。
+        watermark = 0;
+        rows = selectMissing.all(watermark, batch) as Array<{ seq: number; content: string }>;
+      }
+      if (rows.length === 0) return 0;
+      const vectors = await options.embed(rows.map((row) => row.content), 'text');
+      if (!Array.isArray(vectors) || vectors.length !== rows.length) {
+        recordFailure(
+          new Error(`embedding 返回数量不匹配：${vectors?.length ?? 0}/${rows.length}`),
+          'embedding 返回数量不匹配',
+        );
+        return 0;
+      }
+      // 维度口径与建表/查询一致：写错维度会让 vec0 插入失败或留下错位索引。
+      const expectedDim = readVectorIndexMarker(db)?.dimension;
+      const insert = db.prepare(
+        `INSERT INTO ${table} (rowid, embedding) VALUES (CAST(? AS INTEGER), ?)`,
+      );
+      let written = 0;
+      let empty = 0;
+      let dimensionMismatch = 0;
+      const gapSeqs: number[] = [];
+      db.transaction(() => {
+        for (let i = 0; i < rows.length; i += 1) {
+          const vector = vectors[i];
+          // 空向量不得静默跳过后推进水位：保留为缺口，下一轮 NOT EXISTS 会重新选中。
+          if (!vector || vector.length === 0) {
+            empty += 1;
+            if (gapSeqs.length < 5) gapSeqs.push(rows[i]!.seq);
+            continue;
+          }
+          if (expectedDim !== undefined && vector.length !== expectedDim) {
+            dimensionMismatch += 1;
+            if (gapSeqs.length < 5) gapSeqs.push(rows[i]!.seq);
+            continue;
+          }
+          insert.run(rows[i]!.seq, toVectorBuffer(vector));
+          written += 1;
+        }
+      })();
+      // 只推进到本批最后一条；空批时归零重扫 → 「连续成功边界 + 回扫缺口」。
+      watermark = rows[rows.length - 1]!.seq;
+      if (empty > 0) {
+        warn(`本批有 ${empty} 条原子返回空向量，已保留为待回填缺口（水位不越过）`, {
+          batchSize: rows.length,
+          seqs: gapSeqs,
+        });
+      }
+      if (dimensionMismatch > 0) {
+        warn(`本批有 ${dimensionMismatch} 条向量维度与索引不一致，已拒绝写入并保留缺口`, {
+          batchSize: rows.length,
+          expectedDim,
+          seqs: gapSeqs,
+        });
+      }
+      if (written === 0 && (empty > 0 || dimensionMismatch > 0)) {
+        recordFailure(new Error('本批无可写入向量（空向量或维度不一致）'), '回填批次无有效向量');
+        return 0;
+      }
+      // 成功探测：恢复后重置计数与退避窗口（只打一条 info，便于确认"已自愈"）。
+      if (consecutiveFailures > 0) {
+        info(`嵌入回填已恢复（此前连续失败 ${consecutiveFailures} 次）`);
+        consecutiveFailures = 0;
+        nextRetryAt = 0;
+      }
+      return written;
+    } catch (err) {
+      recordFailure(err);
+      return 0;
+    } finally {
+      running = false;
+    }
+  }
+
+  timer = setInterval(() => {
+    // runOnce 内部已吞掉失败；这里只兜底运行期异常，且不在退避窗口重复打日志。
+    void runOnce().catch((err: unknown) => warn('回填 tick 失败', err));
+  }, intervalMs);
+  (timer as { unref?: () => void }).unref?.();
+
+  return {
+    kick(): void {
+      void runOnce().catch((err: unknown) => warn('回填失败', err));
+    },
+    runOnce,
+    stop(): void {
+      stopped = true;
+      if (timer) clearInterval(timer);
+      timer = undefined;
+    },
+    get running(): boolean {
+      return running;
+    },
+  };
+}

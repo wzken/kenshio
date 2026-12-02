@@ -1,0 +1,263 @@
+/**
+ * web/src/components/CommandPalette.tsx — Raycast 风格全局命令面板（cmdk，Cmd/Ctrl + K）。
+ */
+import * as React from 'react';
+import { Command } from 'cmdk';
+import {
+  Activity,
+  Blocks,
+  Brain,
+  Cpu,
+  Database,
+  FileCode2,
+  Image as ImageIcon,
+  LayoutDashboard,
+  MessageSquare,
+  Moon,
+  Network,
+  Puzzle,
+  RotateCw,
+  ScrollText,
+  Search,
+  Settings,
+  ShieldAlert,
+  SlidersHorizontal,
+  Sparkles,
+  Sun,
+  Workflow,
+} from 'lucide-react';
+import { resolveExtensionIcon, type PrimaryNavId } from '../navigation';
+import type { ExtPageMeta } from '../types';
+
+export interface CommandPaletteProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  theme: 'light' | 'dark';
+  pages: ExtPageMeta[];
+  pendingApprovals: number;
+  onNavigate: (nav: PrimaryNavId, subTab?: string) => void;
+  onOpenExt: (pg: ExtPageMeta) => void;
+  onToggleTheme: () => void;
+  onRestart: () => void;
+}
+
+const NAV_COMMANDS: Array<{
+  id: string;
+  label: string;
+  hint: string;
+  keywords: string;
+  nav: PrimaryNavId;
+  subTab?: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'overview', label: '控制台总览', hint: '运行状态与核心指标', keywords: 'dashboard status 首页 概览', nav: 'overview', subTab: 'dashboard', icon: LayoutDashboard },
+  { id: 'chat', label: '聊天测试台', hint: '直接对话与沙箱调试', keywords: 'webchat 对话 聊天 调试', nav: 'chat', icon: MessageSquare },
+  { id: 'starmap', label: '记忆星图', hint: '交互式图文记忆图谱', keywords: 'space graph 记忆 星图 图谱', nav: 'cognitive', subTab: 'space', icon: Sparkles },
+  { id: 'wm', label: '工作记忆', hint: '核心记忆块与召回沙盒', keywords: 'working memory core blocks 召回', nav: 'cognitive', subTab: 'wm', icon: Brain },
+  { id: 'flow', label: '流转回放', hint: '决策链路与预演对比', keywords: 'trace flow replay 链路 回放', nav: 'cognitive', subTab: 'flow', icon: Activity },
+  { id: 'media', label: '媒体资产库', hint: '图片、表情包与语音素材', keywords: 'media meme vault 媒体 图片 表情包', nav: 'cognitive', subTab: 'media', icon: ImageIcon },
+  { id: 'models', label: '模型与提供商', hint: '管理接口端点与模型目录', keywords: 'models providers api 模型 提供商', nav: 'models', subTab: 'providers', icon: Cpu },
+  { id: 'routing', label: '任务模型路由', hint: '分配对话、视觉与图文向量角色', keywords: 'routing embed embeddinggemma 路由 向量', nav: 'models', subTab: 'routing', icon: SlidersHorizontal },
+  { id: 'extensions', label: '插件与扩展', hint: '启停、重载与安装业务插件', keywords: 'plugins extensions 插件 扩展', nav: 'extensions', subTab: 'plugins', icon: Puzzle },
+  { id: 'logs', label: '实时日志', hint: '查看系统实时输出流', keywords: 'logs console 日志 排查', nav: 'observability', subTab: 'logs', icon: ScrollText },
+  { id: 'approvals', label: '待审批队列', hint: '处理高危操作人工裁决', keywords: 'approvals 审批 授权', nav: 'overview', subTab: 'approvals', icon: ShieldAlert },
+  { id: 'system', label: '系统设置', hint: '代理、镜像、安全与版本更新', keywords: 'system settings proxy 系统 代理 更新', nav: 'system', subTab: 'general', icon: Settings },
+];
+
+const CONFIG_COMMANDS: Array<{
+  id: string;
+  label: string;
+  hint: string;
+  keywords: string;
+  nav: PrimaryNavId;
+  subTab: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'cfg-ai', label: '配置：AI 与流水线', hint: '消息流水线、模型路由与向量参数', keywords: 'pipeline router 超时 重试 防抖 唤醒', nav: 'config', subTab: 'ai', icon: Workflow },
+  { id: 'cfg-platforms', label: '配置：平台与消息', hint: 'OneBot v11 连接地址与重连策略', keywords: 'onebot qq ws 协议 重连 平台', nav: 'config', subTab: 'platforms', icon: Network },
+  { id: 'cfg-access', label: '配置：访问与限流', hint: '会话治理与陌生会话保护', keywords: 'governance 限流 治理 保护', nav: 'config', subTab: 'access', icon: ShieldAlert },
+  { id: 'cfg-sessions', label: '配置：对话规则', hint: '按群聊与私聊分别管理唤醒规则', keywords: 'sessions rules 对话 群聊 私聊 规则', nav: 'config', subTab: 'sessions', icon: MessageSquare },
+  { id: 'cfg-storage', label: '配置：本地存储', hint: '数据库归档与磁盘占用策略', keywords: 'storage disk 存储 归档 缓存', nav: 'system', subTab: 'storage', icon: Database },
+  { id: 'cfg-raw', label: '配置：源码配置', hint: '查看与编辑模块及插件参数文件', keywords: 'json raw config 源码 参数文件', nav: 'config', subTab: 'raw-json', icon: FileCode2 },
+];
+
+export function CommandPalette({
+  open,
+  onOpenChange,
+  theme,
+  pages,
+  pendingApprovals,
+  onNavigate,
+  onOpenExt,
+  onToggleTheme,
+  onRestart,
+}: CommandPaletteProps) {
+  const [search, setSearch] = React.useState('');
+
+  React.useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        onOpenChange(!open);
+      } else if (event.key === 'Escape' && open) {
+        onOpenChange(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onOpenChange]);
+
+  React.useEffect(() => {
+    if (!open) setSearch('');
+  }, [open]);
+
+  if (!open) return null;
+
+  const runAndClose = (fn: () => void) => {
+    onOpenChange(false);
+    fn();
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[70] flex items-start justify-center bg-black/35 px-4 pt-[12vh] backdrop-blur-[2px]"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onOpenChange(false);
+      }}
+      role="dialog"
+      aria-modal="true"
+      aria-label="全局命令面板"
+    >
+      <Command
+        className="kenshio-cmdk-panel w-full max-w-[560px] overflow-hidden rounded-2xl"
+        loop
+      >
+        <div className="flex items-center gap-2.5 border-b border-black/[0.08] px-3.5 py-2.5 dark:border-white/[0.08]">
+          <Search className="size-4 shrink-0 text-zinc-400" />
+          <Command.Input
+            autoFocus
+            value={search}
+            onValueChange={setSearch}
+            placeholder="跳转页面、搜索配置项或执行快捷操作…"
+            className="w-full bg-transparent text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100 dark:placeholder:text-zinc-500"
+          />
+          <kbd className="hidden shrink-0 rounded-md border border-black/[0.09] bg-zinc-100/80 px-1.5 py-0.5 font-mono text-[12px] text-zinc-500 sm:inline-block dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-400">
+            ESC
+          </kbd>
+        </div>
+
+        <Command.List className="max-h-[380px] overflow-y-auto p-2">
+          <Command.Empty className="py-10 text-center text-[13px] text-zinc-400 dark:text-zinc-500">
+            未找到匹配命令，试试输入「星图」「模型」「配置」或「主题」
+          </Command.Empty>
+
+          <Command.Group heading="工作台导航">
+            {NAV_COMMANDS.map((item) => {
+              const Icon = item.icon;
+              return (
+                <Command.Item
+                  key={item.id}
+                  value={`${item.label} ${item.hint} ${item.keywords}`}
+                  onSelect={() => runAndClose(() => onNavigate(item.nav, item.subTab))}
+                >
+                  <Icon className="size-4 shrink-0 text-zinc-500 dark:text-zinc-400" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate font-medium">{item.label}</div>
+                  </div>
+                  {item.id === 'approvals' && pendingApprovals > 0 && (
+                    <span className="rounded-md bg-amber-500/15 px-1.5 py-0.5 font-mono text-[12px] font-medium text-amber-700 dark:text-amber-300">
+                      {pendingApprovals} 待处理
+                    </span>
+                  )}
+                  <span className="hidden shrink-0 text-[12px] text-zinc-400 sm:inline dark:text-zinc-500">
+                    {item.hint}
+                  </span>
+                </Command.Item>
+              );
+            })}
+          </Command.Group>
+
+          <Command.Group heading="配置直达">
+            {CONFIG_COMMANDS.map((item) => {
+              const Icon = item.icon;
+              return (
+                <Command.Item
+                  key={item.id}
+                  value={`${item.label} ${item.hint} ${item.keywords}`}
+                  onSelect={() => runAndClose(() => onNavigate(item.nav, item.subTab))}
+                >
+                  <Icon className="size-4 shrink-0 text-zinc-500 dark:text-zinc-400" />
+                  <div className="min-w-0 flex-1 truncate font-medium">{item.label}</div>
+                  <span className="hidden shrink-0 text-[12px] text-zinc-400 sm:inline dark:text-zinc-500">
+                    {item.hint}
+                  </span>
+                </Command.Item>
+              );
+            })}
+          </Command.Group>
+
+          {pages.length > 0 && (
+            <Command.Group heading="扩展工作台">
+              {pages.map((pg) => {
+                const Icon = resolveExtensionIcon({
+                  pluginName: pg.pluginName,
+                  title: pg.title,
+                  url: '',
+                  ...(pg.icon ? { icon: pg.icon } : {}),
+                });
+                return (
+                  <Command.Item
+                    key={pg.pluginName}
+                    value={`${pg.title} ${pg.pluginName} ${pg.tooltip ?? ''} 扩展工作台`}
+                    onSelect={() => runAndClose(() => onOpenExt(pg))}
+                  >
+                    <Icon className="size-4 shrink-0 text-zinc-500 dark:text-zinc-400" />
+                    <span className="truncate font-medium">{pg.title}</span>
+                    <span className="ml-auto shrink-0 font-mono text-[12px] text-zinc-400">
+                      {pg.pluginName}
+                    </span>
+                  </Command.Item>
+                );
+              })}
+            </Command.Group>
+          )}
+
+          <Command.Group heading="快捷操作">
+            <Command.Item
+              value="切换外观主题 亮色 暗色 theme dark light"
+              onSelect={() => runAndClose(onToggleTheme)}
+            >
+              {theme === 'dark' ? (
+                <Sun className="size-4 shrink-0 text-zinc-500 dark:text-zinc-400" />
+              ) : (
+                <Moon className="size-4 shrink-0 text-zinc-500 dark:text-zinc-400" />
+              )}
+              <span className="font-medium">
+                {theme === 'dark' ? '切换为浅色外观' : '切换为深色外观'}
+              </span>
+            </Command.Item>
+            <Command.Item
+              value="整机重启 服务 restart reboot"
+              onSelect={() => runAndClose(onRestart)}
+            >
+              <RotateCw className="size-4 shrink-0 text-zinc-500 dark:text-zinc-400" />
+              <span className="font-medium">整机重启服务</span>
+            </Command.Item>
+          </Command.Group>
+        </Command.List>
+
+        <div className="flex items-center justify-between border-t border-black/[0.07] bg-black/[0.02] px-3.5 py-2 text-[12px] text-zinc-400 dark:border-white/[0.07] dark:bg-white/[0.02] dark:text-zinc-500">
+          <span className="inline-flex items-center gap-1.5">
+            <Blocks className="size-3" />
+            Kenshio 快捷命令
+          </span>
+          <span className="flex items-center gap-2 font-mono text-[12px]">
+            <span>↑↓ 选择</span>
+            <span>↵ 执行</span>
+            <span>⌘K 开关</span>
+          </span>
+        </div>
+      </Command>
+    </div>
+  );
+}

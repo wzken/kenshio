@@ -1,0 +1,1068 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { lookup } from 'node:dns/promises';
+import net from 'node:net';
+import {
+  Context,
+  type AdapterCapabilities,
+  type DeliveryTarget,
+  type Deliverable,
+  type OutboundMessage,
+  type PlatformAdapter,
+  type PluginConfigSchema,
+  type InboundFile,
+  type InboundMedia,
+  type PipelineRequest,
+  type ProgressEvent,
+  type QuotedMessage,
+  type ReplyContent,
+  type TurnMeta,
+  type UnifiedMessageEvent,
+  type WebuiResponse,
+  writeJsonAtomic,
+} from '../../src/contracts.ts';
+
+export const name = 'ext-webchat';
+export const inject = { required: ['pipeline', 'webui'] };
+
+export const schema: PluginConfigSchema = {
+  title: '网页聊天测试台',
+  fields: {
+    defaultMode: {
+      type: 'select',
+      label: '默认测试模式',
+      options: ['private', 'group'],
+      labels: ['模拟私聊', '模拟群聊'],
+      default: 'private',
+    },
+    mockGroupId: { type: 'string', label: '模拟群号', default: 'webchat-test-group' },
+    mockUserId: { type: 'string', label: '模拟管理员测试 UID', default: 'web-admin' },
+    allowObserveMemory: {
+      type: 'boolean',
+      label: '允许写入记忆（开启将旁听写入 L1/Iris）',
+      default: false,
+    },
+    mockAsAdmin: { type: 'boolean', label: '以管理员测试身份发消息（需登记于 admins.json）', default: false },
+  },
+};
+
+// ---------------------------------------------------------------------------
+// 平台适配器（PlatformManager 契约，network=web）
+// ---------------------------------------------------------------------------
+
+interface WebChatReplyPayload {
+  text: string;
+  images?: string[];
+  files?: ChatMsg['files'];
+  deliverables?: Deliverable[];
+  reasoning?: string;
+  atomId?: string;
+  ts?: string;
+}
+
+interface WebChatAdapterOptions {
+  /** 先写 JSONL（并回填 atomId/telemetry），再交给 publish 推 SSE。 */
+  persistReply: (sessionId: string, payload: WebChatReplyPayload) => ChatMsg;
+  publish: (sessionId: string, message: ChatMsg) => void;
+  /** 原生流式增量（仅 sendStream 使用）；终态仍由 persistReply + publish 落盘。 */
+  publishDelta?: (sessionId: string, text: string) => void;
+}
+
+const WEB_CHAT_CAPABILITIES: AdapterCapabilities = {
+  streaming: true,
+  quote: true,
+  forward: true,
+  segmentedReply: true,
+  richSegments: true,
+  actions: [],
+};
+
+function sessionIdOf(target: DeliveryTarget): string {
+  return `${target.chatType}:${target.targetId}`;
+}
+
+function outboundText(content: OutboundMessage): string {
+  if (content.text) return content.text;
+  if (content.segments?.length) return content.segments.join('');
+  if (content.forwardNodes?.length) return content.forwardNodes.map((node) => node.text ?? '').join('\n');
+  return '';
+}
+
+export function createWebChatPlatformAdapter(options: WebChatAdapterOptions): PlatformAdapter {
+  return {
+    id: 'webchat',
+    network: 'web',
+    capabilities: WEB_CHAT_CAPABILITIES,
+    async send(target, content) {
+      const sessionId = sessionIdOf(target);
+      const message = options.persistReply(sessionId, {
+        text: outboundText(content),
+        ...(content.images?.length ? { images: [...content.images] } : {}),
+        ...(content.files?.length ? { files: content.files.map((file) => ({ ...file })) } : {}),
+        ...(content.deliverables?.length ? { deliverables: [...content.deliverables] } : {}),
+      });
+      options.publish(sessionId, message);
+    },
+    async sendStream(target, chunks) {
+      const sessionId = sessionIdOf(target);
+      let text = '';
+      for await (const chunk of chunks) {
+        if (!chunk) continue;
+        text += chunk;
+        options.publishDelta?.(sessionId, chunk);
+      }
+      if (!text) return;
+      const message = options.persistReply(sessionId, { text });
+      options.publish(sessionId, message);
+    },
+  };
+}
+
+function registerWebChatPlatformAdapter(
+  ctx: { get(name: string): unknown },
+  options: WebChatAdapterOptions,
+): (() => void) | undefined {
+  const platform = ctx.get('platform') as
+    | { registerAdapter(adapter: PlatformAdapter): () => void }
+    | undefined;
+  if (!platform) return undefined;
+  return platform.registerAdapter(createWebChatPlatformAdapter(options));
+}
+
+// ---------------------------------------------------------------------------
+// 会话存储（元数据 + 每会话 JSONL，避免每条消息全量读写）
+// ---------------------------------------------------------------------------
+
+interface ChatTelemetry {
+  route: string;
+  compileMs: number;
+  reasonMs: number;
+  totalMs: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  cacheHitRate: number;
+  tools: string[];
+}
+
+interface ChatMsg {
+  role: 'user' | 'assistant';
+  text: string;
+  /** 前端消息锚点：用户消息使用入站 messageId，助手消息在落盘时生成。 */
+  atomId?: string;
+  images?: string[];
+  audios?: string[];
+  /** 工作区产物投递（绝对路径只用于服务端校验，前端按文件名展示）。 */
+  files?: { name?: string; file?: string; url?: string }[];
+  /** P4.1 显式交稿；WebChat 右侧产物抽屉消费。 */
+  deliverables?: Deliverable[];
+  reasoning?: string;
+  telemetry?: ChatTelemetry;
+  ts: string;
+}
+
+interface ChatSession {
+  id: string;
+  chatType: 'private' | 'group';
+  title: string;
+  updatedAt: string;
+  messages: ChatMsg[];
+}
+interface SessionMeta {
+  id: string;
+  chatType: 'private' | 'group';
+  title: string;
+  updatedAt: string;
+}
+
+type LegacySession = Omit<ChatSession, 'messages'> & { messages?: ChatMsg[] };
+
+const MAX_MESSAGES_IN_MEMORY = 200;
+const MAX_MESSAGES_PER_SESSION = 100;
+const MAX_ACTIVE_SESSIONS = 50;
+const MAX_PENDING_TELEMETRY = 200;
+const TELEMETRY_TTL_MS = 5 * 60_000;
+const MAX_SSE_PER_SESSION = 5;
+const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 3.5 * 1024 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES = 3.5 * 1024 * 1024;
+const MAX_IMAGE_UPLOADS = 4;
+const MAX_AUDIO_UPLOADS = 2;
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_FILE_TOTAL_BYTES = 24 * 1024 * 1024;
+const MAX_FILE_UPLOADS = 6;
+const INBOX_FILE_MIME: Record<string, string> = {
+  '.csv': 'text/csv',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.json': 'application/json',
+  '.html': 'text/html',
+};
+const MAX_INLINE_MEDIA_CHARS = 300_000;
+const OMITTED_MEDIA_PREFIX = 'kenshio:omitted:';
+/** 工作区文件下载上限：与工作区配额同量级，避免一次下载把控制台内存打满。 */
+const MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024;
+const DOWNLOAD_MIME: Record<string, string> = {
+  '.md': 'text/markdown; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.zip': 'application/zip',
+};
+
+const IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+const AUDIO_MIME = new Set([
+  'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/flac',
+  'audio/mp4', 'audio/x-m4a', 'audio/amr', 'audio/silk', 'audio/x-silk',
+]);
+const EXT_BY_MIME: Record<string, string> = {
+  'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
+  'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav',
+  'audio/ogg': 'ogg', 'audio/flac': 'flac', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a',
+  'audio/amr': 'amr', 'audio/silk': 'silk', 'audio/x-silk': 'silk',
+};
+
+interface DecodedUpload {
+  display: string;
+  media: InboundMedia;
+  bytes: number;
+}
+
+function isPrivateIpv4(host: string): boolean {
+  const parts = host.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
+  const [a, b] = parts;
+  return (
+    a === 0 || a === 10 || a === 127 ||
+    (a === 100 && b! >= 64 && b! <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b! >= 16 && b! <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && (b === 0 || b === 2)) ||
+    (a === 198 && (b === 18 || b === 19 || b === 51)) ||
+    (a === 203 && b === 0) ||
+    a >= 224
+  );
+}
+
+function isPrivateIpv6(host: string): boolean {
+  const value = host.toLowerCase().replace(/^\[|\]$/g, '');
+  if (value === '::' || value === '::1') return true;
+  if (value.startsWith('fe8') || value.startsWith('fe9') || value.startsWith('fea') || value.startsWith('feb')) return true;
+  if (value.startsWith('fc') || value.startsWith('fd') || value.startsWith('ff')) return true;
+  const mapped = /(?:^|:)(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(value);
+  if (mapped && (value.includes('::ffff:') || value.startsWith('::ffff:'))) {
+    const high = Number.parseInt(mapped[1]!, 16);
+    const low = Number.parseInt(mapped[2]!, 16);
+    return isPrivateIpv4(`${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`);
+  }
+  return false;
+}
+
+async function assertPublicMediaUrl(raw: string): Promise<boolean> {
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return false;
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host || host === 'localhost' || /\.(localhost|local|internal)$/.test(host)) return false;
+  const ipVersion = net.isIP(host);
+  if (ipVersion === 4) return !isPrivateIpv4(host);
+  if (ipVersion === 6) return !isPrivateIpv6(host);
+  try {
+    const addresses = await lookup(host, { all: true });
+    if (!addresses.length) return false;
+    return addresses.every((item) => {
+      const address = item.address.replace(/^\[|\]$/g, '');
+      return net.isIP(address) === 4 ? !isPrivateIpv4(address) : !isPrivateIpv6(address);
+    });
+  } catch {
+    return false;
+  }
+}
+
+function hasValidMagic(bytes: Buffer, mime: string): boolean {
+  const hex = bytes.subarray(0, 12).toString('hex');
+  if (mime === 'image/png') return hex.startsWith('89504e470d0a1a0a');
+  if (mime === 'image/jpeg') return hex.startsWith('ffd8ff');
+  if (mime === 'image/gif') return hex.startsWith('47494638');
+  if (mime === 'image/webp') return hex.startsWith('52494646') && hex.slice(16, 24) === '57454250';
+  if (mime === 'audio/wav' || mime === 'audio/x-wav') return hex.startsWith('52494646') && hex.slice(16, 24) === '57415645';
+  if (mime === 'audio/ogg') return hex.startsWith('4f676753');
+  if (mime === 'audio/flac') return hex.startsWith('664c6143');
+  if (mime === 'audio/amr') return hex.startsWith('2321414d52');
+  if (mime === 'audio/silk' || mime === 'audio/x-silk') return hex.startsWith('232153494c4b');
+  if (mime === 'audio/mp4' || mime === 'audio/x-m4a') return hex.slice(8, 16) === '66747970';
+  if (mime === 'audio/mpeg' || mime === 'audio/mp3') {
+    return hex.startsWith('494433') || /^ff(f|e|d)[0-9a-f]/.test(hex);
+  }
+  return true;
+}
+
+/** 前端上传只允许 data URL 或公网 http(s)；绝不接受本地路径/file://。 */
+async function decodeUpload(raw: unknown, kind: 'image' | 'audio'): Promise<DecodedUpload | string> {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return '空上传';
+  if (/^https?:\/\//i.test(value)) {
+    if (!(await assertPublicMediaUrl(value))) return '媒体地址必须是可公开访问的 http(s) 地址，不能指向本机/私网';
+    return { display: value, media: { url: value }, bytes: 0 };
+  }
+  const match = value.match(/^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
+  if (!match) return '只支持 data URL 或 http(s) 媒体地址（拒绝本地路径）';
+  const mime = match[1]!.toLowerCase();
+  const allowed = kind === 'image' ? IMAGE_MIME : AUDIO_MIME;
+  if (!allowed.has(mime)) return kind === 'image' ? '图片类型仅支持 png/jpeg/webp/gif' : '音频类型不受支持';
+  let bytes: Buffer;
+  try {
+    bytes = Buffer.from(match[2]!.replace(/\s+/g, ''), 'base64');
+  } catch {
+    return 'base64 解码失败';
+  }
+  if (bytes.byteLength === 0) return '媒体内容为空';
+  const max = kind === 'image' ? MAX_IMAGE_BYTES : MAX_AUDIO_BYTES;
+  if (bytes.byteLength > max) return kind === 'image' ? '单张图片不能超过 3MB' : '单个音频不能超过 3.5MB';
+  if (!hasValidMagic(bytes, mime)) return kind === 'image' ? '图片内容与 MIME 类型不匹配' : '音频内容与 MIME 类型不匹配';
+  return {
+    display: value,
+    bytes: bytes.byteLength,
+    media: {
+      data: new Uint8Array(bytes),
+      mime,
+      ...(EXT_BY_MIME[mime] ? { ext: EXT_BY_MIME[mime] } : {}),
+    },
+  };
+}
+
+async function decodeUploads(
+  value: unknown,
+  kind: 'image' | 'audio',
+  alreadyBytes = 0,
+): Promise<{ items: DecodedUpload[]; error?: string }> {
+  if (!Array.isArray(value)) return { items: [] };
+  const cap = kind === 'image' ? MAX_IMAGE_UPLOADS : MAX_AUDIO_UPLOADS;
+  const items: DecodedUpload[] = [];
+  let total = alreadyBytes;
+  for (const raw of value.slice(0, cap)) {
+    const decoded = await decodeUpload(raw, kind);
+    if (typeof decoded === 'string') return { items, error: decoded };
+    total += decoded.bytes;
+    if (total > MAX_UPLOAD_TOTAL_BYTES) return { items, error: '单次上传附件合计不能超过 3.5MB' };
+    items.push(decoded);
+  }
+  return { items };
+}
+
+/** WebChat 数据文件上传：只收 data URL，按扩展名限定类型，单文件 ≤20MB / 单次 ≤24MB。 */
+function decodeFiles(value: unknown): { items: Array<InboundFile & { bytes: number }>; error?: string } {
+  if (!Array.isArray(value)) return { items: [] };
+  const items: Array<InboundFile & { bytes: number }> = [];
+  let total = 0;
+  for (const raw of value.slice(0, MAX_FILE_UPLOADS)) {
+    if (!raw || typeof raw !== 'object') return { items, error: '附件格式不正确' };
+    const item = raw as { name?: unknown; data?: unknown };
+    const name = path.basename(String(item.name ?? '').trim()).slice(0, 120);
+    const ext = path.extname(name).toLowerCase();
+    const mime = INBOX_FILE_MIME[ext];
+    if (!name || !mime) return { items, error: `仅支持 csv / xlsx / pdf / txt / md / json / html 文件（收到 ${name || '未命名'}）` };
+    const dataUrl = typeof item.data === 'string' ? item.data.trim() : '';
+    const match = dataUrl.match(/^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
+    if (!match) return { items, error: `${name}：只支持 data URL 上传` };
+    const bytes = Buffer.from(match[2]!.replace(/\s+/g, ''), 'base64');
+    if (bytes.byteLength === 0) return { items, error: `${name} 内容为空` };
+    if (bytes.byteLength > MAX_FILE_BYTES) return { items, error: `${name} 超过单文件 20MB 上限` };
+    total += bytes.byteLength;
+    if (total > MAX_FILE_TOTAL_BYTES) return { items, error: '单次上传附件合计不能超过 24MB' };
+    if (ext === '.pdf' && bytes.subarray(0, 4).toString('latin1') !== '%PDF') {
+      return { items, error: `${name} 不是有效的 PDF` };
+    }
+    if (ext === '.xlsx' && bytes.subarray(0, 2).toString('latin1') !== 'PK') {
+      return { items, error: `${name} 不是有效的 xlsx` };
+    }
+    items.push({ name, mime, data: new Uint8Array(bytes), bytes: bytes.byteLength });
+  }
+  return { items };
+}
+
+/** 引用只接受前端展示过的短文本锚点；绝不把任意对象透传给模型上下文。 */
+function decodeQuoted(value: unknown): QuotedMessage | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const text = typeof record.text === 'string' ? record.text.trim().slice(0, 4000) : '';
+  const messageId = typeof record.messageId === 'string' ? record.messageId.trim().slice(0, 120) : '';
+  if (!text && !messageId) return undefined;
+  return {
+    ...(messageId ? { messageId } : {}),
+    ...(text ? { text } : {}),
+    ...(typeof record.senderName === 'string' && record.senderName.trim()
+      ? { senderName: record.senderName.trim().slice(0, 80) }
+      : {}),
+  };
+}
+
+/** JSONL 只保留小附件原文；大 base64 落盘时降级为可识别占位，避免单会话文件膨胀。 */
+function compactMediaForStorage(message: ChatMsg): ChatMsg {
+  const compact = (value: string, kind: 'image' | 'audio'): string => {
+    if (!value.startsWith('data:') || value.length <= MAX_INLINE_MEDIA_CHARS) return value;
+    return `${OMITTED_MEDIA_PREFIX}${kind}:${value.length}`;
+  };
+  return {
+    ...message,
+    ...(message.images ? { images: message.images.map((item) => compact(item, 'image')) } : {}),
+    ...(message.audios ? { audios: message.audios.map((item) => compact(item, 'audio')) } : {}),
+  };
+}
+
+export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+  const dataRoot = typeof config.__dataDir === 'string' ? config.__dataDir : path.resolve('data');
+  const storeDir = path.join(dataRoot, 'plugin-data', name);
+  const storePath = path.join(storeDir, 'sessions.json');
+  const messageDir = path.join(storeDir, 'messages');
+  const mockUserId = String(config.mockUserId || 'web-admin');
+  let adminUids = new Set<string>();
+  try {
+    const admins = JSON.parse(fs.readFileSync(path.join(dataRoot, 'admins.json'), 'utf8')) as unknown;
+    if (Array.isArray(admins)) {
+      adminUids = new Set(admins
+        .filter((item): item is { uid: string } => Boolean(item && typeof item === 'object' && typeof (item as { uid?: unknown }).uid === 'string'))
+        .map((item) => item.uid));
+    }
+  } catch {
+    // 没有 admins.json 时 mockAsAdmin 一律降级为普通测试身份
+  }
+  const effectiveMockAdmin = Boolean(config.mockAsAdmin) && adminUids.has(mockUserId);
+
+  const sseClients = new Map<string, Set<WebuiResponse>>();
+  const sessions = new Map<string, ChatSession>();
+  const sessionIndex = new Map<string, SessionMeta>();
+  /** bot/after-llm 先于 effect 投递触发；按会话暂存，随下一条 assistant 消息附着。 */
+  const pendingTelemetry = new Map<string, { telemetry: ChatTelemetry; at: number }>();
+  let metaTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /** base64url 可读且文件名安全；超长 sessionId 退回 sha256，避免 ENAMETOOLONG。 */
+  const fileKey = (sessionId: string): string => {
+    const encoded = Buffer.from(sessionId).toString('base64url');
+    return encoded.length <= 180 ? encoded : `sha256-${crypto.createHash('sha256').update(sessionId).digest('hex')}`;
+  };
+
+  const messageFile = (sessionId: string): string => path.join(messageDir, `${fileKey(sessionId)}.jsonl`);
+
+  const readMessages = (sessionId: string): ChatMsg[] => {
+    try {
+      return fs
+        .readFileSync(messageFile(sessionId), 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as ChatMsg);
+    } catch {
+      return [];
+    }
+  };
+
+  const saveMeta = (): void => {
+    metaTimer = undefined;
+    const meta = [...sessionIndex.values()]
+      .map((session) => ({
+        id: session.id,
+        chatType: session.chatType,
+        title: session.title,
+        updatedAt: session.updatedAt,
+      }))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    writeJsonAtomic(storePath, meta);
+  };
+
+  const touchSession = (session: ChatSession): void => {
+    sessions.delete(session.id);
+    sessions.set(session.id, session);
+    while (sessions.size > MAX_ACTIVE_SESSIONS) {
+      const oldest = sessions.keys().next().value;
+      if (oldest === undefined) break;
+      sessions.delete(oldest);
+    }
+  };
+
+  const hydrateSession = (sessionId: string): ChatSession | undefined => {
+    const cached = sessions.get(sessionId);
+    if (cached) {
+      touchSession(cached);
+      return cached;
+    }
+    const meta = sessionIndex.get(sessionId);
+    if (!meta) return undefined;
+    const session: ChatSession = {
+      ...meta,
+      messages: readMessages(sessionId).slice(-MAX_MESSAGES_PER_SESSION),
+    };
+    sessions.set(sessionId, session);
+    touchSession(session);
+    return session;
+  };
+
+  const prunePendingTelemetry = (): void => {
+    const now = Date.now();
+    for (const [sessionId, entry] of pendingTelemetry) {
+      if (now - entry.at > TELEMETRY_TTL_MS) pendingTelemetry.delete(sessionId);
+    }
+    while (pendingTelemetry.size > MAX_PENDING_TELEMETRY) {
+      const oldest = pendingTelemetry.keys().next().value;
+      if (oldest === undefined) break;
+      pendingTelemetry.delete(oldest);
+    }
+  };
+
+  const scheduleMeta = (): void => {
+    if (metaTimer) return;
+    metaTimer = setTimeout(() => {
+      try {
+        saveMeta();
+      } catch {
+        // 元数据落盘失败不阻塞消息
+      }
+    }, 500);
+    metaTimer.unref?.();
+  };
+
+  // 旧格式（sessions.json 内嵌 messages）一次性迁移为每会话 JSONL；只保留元数据索引。
+  try {
+    const legacySessions = JSON.parse(fs.readFileSync(storePath, 'utf8')) as LegacySession[];
+    for (const legacy of legacySessions) {
+      if (Array.isArray(legacy.messages) && legacy.messages.length) {
+        fs.mkdirSync(messageDir, { recursive: true });
+        const tail = legacy.messages.slice(-MAX_MESSAGES_PER_SESSION);
+        fs.appendFileSync(messageFile(legacy.id), tail.map((message) => `${JSON.stringify(message)}\n`).join(''));
+      }
+      sessionIndex.set(legacy.id, {
+        id: legacy.id,
+        chatType: legacy.chatType,
+        title: legacy.title,
+        updatedAt: legacy.updatedAt,
+      });
+    }
+    if (sessionIndex.size) saveMeta();
+  } catch {
+    // 首次启动/文件损坏：按空会话启动
+  }
+
+  const pushSse = (sessionId: string, event: string, data: unknown): void => {
+    const clients = sseClients.get(sessionId);
+    if (!clients) return;
+    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const response of [...clients]) {
+      if (response.writableEnded || response.destroyed) {
+        clients.delete(response);
+        continue;
+      }
+      try {
+        response.write?.(frame);
+      } catch {
+        clients.delete(response);
+        try {
+          response.end?.();
+        } catch {
+          // 连接已断开
+        }
+      }
+    }
+    if (!clients.size) sseClients.delete(sessionId);
+  };
+
+  const appendMessage = (sessionId: string, chatType: 'private' | 'group', message: ChatMsg): void => {
+    let session = hydrateSession(sessionId);
+    if (!session) {
+      session = { id: sessionId, chatType, title: sessionId, updatedAt: message.ts, messages: [] };
+      sessions.set(sessionId, session);
+      sessionIndex.set(sessionId, {
+        id: sessionId, chatType, title: sessionId, updatedAt: message.ts,
+      });
+      touchSession(session);
+    }
+    const persisted = compactMediaForStorage(message);
+    try {
+      fs.mkdirSync(messageDir, { recursive: true });
+      fs.appendFileSync(messageFile(sessionId), `${JSON.stringify(persisted)}\n`);
+    } catch {
+      // 追加失败仍保留内存副本
+    }
+    session.messages.push(message);
+    session.updatedAt = message.ts;
+    sessionIndex.set(sessionId, {
+      id: session.id, chatType: session.chatType, title: session.title, updatedAt: session.updatedAt,
+    });
+    if (session.messages.length > MAX_MESSAGES_IN_MEMORY) {
+      session.messages = session.messages.slice(-MAX_MESSAGES_PER_SESSION);
+      try {
+        fs.writeFileSync(
+          messageFile(sessionId),
+          session.messages.map((item) => `${JSON.stringify(compactMediaForStorage(item))}\n`).join(''),
+        );
+      } catch {
+        // 压缩失败留待下次
+      }
+    }
+    touchSession(session);
+    scheduleMeta();
+  };
+
+  /** `GET /sessions?limit=&offset=`：默认最多 100 个会话，limit 上限 100，更早会话用 offset 翻页。 */
+  const pageInt = (raw: unknown, fallback: number, max: number): number => {
+    const value = Math.floor(Number(raw));
+    return Number.isFinite(value) && value >= 0 ? Math.min(max, value) : fallback;
+  };
+
+  const listSessions = (limit: number, offset: number, query = '') => {
+    const keyword = query.trim().toLowerCase();
+    return [...sessionIndex.values()]
+      .filter((meta) => !keyword || `${meta.id} ${meta.title}`.toLowerCase().includes(keyword))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(offset, offset + limit)
+      .map((meta) => {
+        const session = hydrateSession(meta.id);
+        return {
+          ...meta,
+          messages: (session?.messages ?? []).slice(-MAX_MESSAGES_PER_SESSION),
+        };
+      });
+  };
+
+  const deleteSession = (sessionId: string): void => {
+    sessions.delete(sessionId);
+    sessionIndex.delete(sessionId);
+    try {
+      fs.writeFileSync(messageFile(sessionId), '');
+    } catch {
+      // 文件可能从未存在
+    }
+    scheduleMeta();
+  };
+
+  const renameSession = (sessionId: string, title: string): boolean => {
+    const meta = sessionIndex.get(sessionId);
+    if (!meta) return false;
+    meta.title = title;
+    meta.updatedAt = new Date().toISOString();
+    const cached = sessions.get(sessionId);
+    if (cached) {
+      cached.title = title;
+      cached.updatedAt = meta.updatedAt;
+      touchSession(cached);
+    }
+    scheduleMeta();
+    return true;
+  };
+
+  const normalizeReply = (
+    content: ReplyContent,
+  ): { text: string; images?: string[]; files?: ChatMsg['files']; deliverables?: Deliverable[] } => {
+    if (typeof content === 'string') return { text: content };
+
+    const parts: string[] = [];
+    const images: string[] = [...(content.images ?? [])];
+    // 网页端没有视频播放器的通用能力，统一降级为可点击链接（附在文本末尾）
+    for (const video of content.videos ?? []) {
+      if (video) parts.push(`🎬 ${video}`);
+    }
+    if (content.text) parts.push(content.text);
+    for (const node of content.forwardNodes ?? []) {
+      const text = node.text?.trim();
+      if (text) parts.push(`[${node.name?.trim() || 'Kenshio'}]: ${text}`);
+      if (node.images?.length) images.push(...node.images);
+    }
+    return {
+      text: parts.join('\n'),
+      ...(images.length ? { images } : {}),
+      ...(content.files?.length ? { files: content.files } : {}),
+      ...(content.deliverables?.length ? { deliverables: content.deliverables } : {}),
+    };
+  };
+
+  const chatTypeOf = (sessionId: string): 'private' | 'group' =>
+    sessionId.startsWith('group:') ? 'group' : 'private';
+
+  /** 统一持久化助手消息：JSONL 追加成功后才允许 publish，保证重开页面可见。 */
+  const persistAssistantReply = (sessionId: string, payload: WebChatReplyPayload): ChatMsg => {
+    const telemetry = pendingTelemetry.get(sessionId)?.telemetry;
+    pendingTelemetry.delete(sessionId);
+    const message: ChatMsg = {
+      role: 'assistant',
+      atomId: payload.atomId ?? crypto.randomUUID(),
+      text: payload.text,
+      ...(payload.images?.length ? { images: payload.images } : {}),
+      ...(payload.files?.length ? { files: payload.files } : {}),
+      ...(payload.deliverables?.length ? { deliverables: payload.deliverables } : {}),
+      ...(payload.reasoning ? { reasoning: payload.reasoning } : {}),
+      ...(telemetry ? { telemetry } : {}),
+      ts: payload.ts ?? new Date().toISOString(),
+    };
+    appendMessage(sessionId, chatTypeOf(sessionId), message);
+    return message;
+  };
+
+  const publishStoredMessage = (sessionId: string, message: ChatMsg): void => {
+    for (const deliverable of message.deliverables ?? []) {
+      pushSse(sessionId, 'deliverable', {
+        sessionId,
+        atomId: message.atomId,
+        deliverable,
+      });
+    }
+    pushSse(sessionId, 'reply', message);
+    pushSse(sessionId, 'message_saved', {
+      sessionId,
+      atomId: message.atomId,
+      role: message.role,
+      ts: message.ts,
+    });
+  };
+
+  // v2 平台适配器：send() 先落盘，再推 deliverable / reply / message_saved。
+  const disposePlatformAdapter = registerWebChatPlatformAdapter(ctx, {
+    persistReply: persistAssistantReply,
+    publish: publishStoredMessage,
+    publishDelta: (sessionId, text) => pushSse(sessionId, 'delta', { text }),
+  });
+  if (disposePlatformAdapter) ctx.effect(() => disposePlatformAdapter);
+
+  ctx.on('bot/after-llm', (req: PipelineRequest, _reply: ReplyContent, meta: TurnMeta) => {
+    const sessionId = req.event.sessionId;
+    if (!sessionId) return;
+    const usage = meta.usage;
+    const promptTokens = usage?.promptTokens ?? 0;
+    prunePendingTelemetry();
+    pendingTelemetry.delete(sessionId);
+    pendingTelemetry.set(sessionId, {
+      at: Date.now(),
+      telemetry: {
+        route: `${req.event.chatType === 'group' ? '群聊' : '私聊'} / ${req.event.isAtBot ? '对话' : '旁听'}`,
+        compileMs: meta.timings?.compileMs ?? 0,
+        reasonMs: meta.timings?.reasonMs ?? 0,
+        totalMs: meta.timings?.totalMs ?? 0,
+        promptTokens,
+        cachedTokens: usage?.cachedTokens ?? 0,
+        completionTokens: usage?.completionTokens ?? 0,
+        cacheHitRate: promptTokens > 0 ? Number(((usage?.cachedTokens ?? 0) / promptTokens).toFixed(4)) : 0,
+        tools: req.tools.map((tool) => tool.name),
+      },
+    });
+    while (pendingTelemetry.size > MAX_PENDING_TELEMETRY) {
+      const oldest = pendingTelemetry.keys().next().value;
+      if (oldest === undefined) break;
+      pendingTelemetry.delete(oldest);
+    }
+  });
+
+  ctx.webui.registerRoute(name, 'GET', '/sessions', (req) => {
+    const limit = pageInt(req.query?.limit, 100, 100);
+    const offset = pageInt(req.query?.offset, 0, Number.MAX_SAFE_INTEGER);
+    const query = String(req.query?.q ?? '');
+    const page = listSessions(limit, offset, query);
+    const defaults = {
+      defaultMode: config.defaultMode ?? 'private',
+      mockGroupId: config.mockGroupId ?? 'webchat-test-group',
+      senderId: effectiveMockAdmin ? mockUserId : 'web-guest',
+      mockAsAdmin: effectiveMockAdmin,
+      allowObserveMemory: Boolean(config.allowObserveMemory),
+    };
+    return {
+      sessions: page,
+      total: query
+        ? [...sessionIndex.values()].filter((meta) => `${meta.id} ${meta.title}`.toLowerCase().includes(query.trim().toLowerCase())).length
+        : sessionIndex.size,
+      limit,
+      offset,
+      truncated: offset + page.length < (query
+        ? [...sessionIndex.values()].filter((meta) => `${meta.id} ${meta.title}`.toLowerCase().includes(query.trim().toLowerCase())).length
+        : sessionIndex.size),
+      defaults,
+    };
+  });
+
+  ctx.webui.registerRoute(name, 'DELETE', '/sessions/:id', (req) => {
+    const sessionId = req.params?.id ?? '';
+    deleteSession(sessionId);
+    ctx.emit('bot/session-reset', sessionId);
+    return { ok: true };
+  });
+
+  ctx.webui.registerRoute(name, 'PATCH', '/sessions/:id', (req) => {
+    const sessionId = req.params?.id ?? '';
+    const title = String(req.body?.title ?? '').trim();
+    if (!title || title.length > 80) return { ok: false, error: '会话标题不能为空且不超过 80 字。' };
+    if (!renameSession(sessionId, title)) return { ok: false, error: '会话不存在。' };
+    return { ok: true, session: sessionIndex.get(sessionId) };
+  });
+
+  // SSE 必须 pending 到连接关闭：webui 扩展路由在 handler 返回后兜底 sendJson（已写头即 res.end），
+  // 旧实现登记完就返回导致 ready 后流被立刻关闭，前端收不到 delta/reply（同类 SSE 长连接）。
+  /**
+   * 工作区文件下载（AGENTS.md 红线 4：唯一合法工作区为 `data/workspaces/<scopeHash>/`）。
+   *
+   * 入参 `sessionId` 决定 scopeHash，`path` 必须是该工作区内真实存在的普通文件：
+   * 绝对/相对路径都会 realpath 后做包含性校验，符号链接与 `..` 逃逸一律 404。
+   * 前端通过 KenshioBridge.download() 调用（宿主代挂鉴权头，iframe 不需要直接持 token）。
+   */
+  ctx.webui.registerRoute(name, 'GET', '/file', (req, res) => {
+    const fail = (status: number, error: string): undefined => {
+      try {
+        res.writeHead?.(status, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end?.(JSON.stringify({ ok: false, error }));
+      } catch {
+        /* 客户端已断开 */
+      }
+      return undefined;
+    };
+    const sessionId = String(req.query?.sessionId ?? '');
+    if (!/^(?:private|group):[A-Za-z0-9_.:@-]{1,128}$/.test(sessionId)) return fail(400, '非法 sessionId');
+    const rawPath = String(req.query?.path ?? '');
+    if (!rawPath || rawPath.length > 512 || rawPath.includes('\0')) return fail(400, '非法文件路径');
+
+    const scopeKey = `web:${sessionId.startsWith('group:') ? 'group' : 'private'}:${sessionId.split(':').slice(1).join(':')}`;
+    const scopeHash = crypto.createHash('sha256').update(scopeKey).digest('hex').slice(0, 16);
+    const workspaceDir = path.resolve(dataRoot, 'workspaces', scopeHash);
+    const candidate = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : path.resolve(workspaceDir, rawPath.replace(/\\/g, '/'));
+    try {
+      const realRoot = fs.realpathSync(workspaceDir);
+      const realFile = fs.realpathSync(candidate);
+      const rel = path.relative(realRoot, realFile);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return fail(404, '文件不存在');
+      const stat = fs.statSync(realFile);
+      if (!stat.isFile() || stat.size > MAX_DOWNLOAD_BYTES) return fail(404, '文件不存在或超出下载上限');
+      const requestedName = String(req.query?.name ?? '').replace(/[\r\n"\\/]/g, '').trim();
+      const name = (requestedName || path.basename(realFile)).slice(0, 128) || 'download';
+      const mime = DOWNLOAD_MIME[path.extname(realFile).toLowerCase()] ?? 'application/octet-stream';
+      res.writeHead?.(200, {
+        'Content-Type': mime,
+        'Content-Length': String(stat.size),
+        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+        'Cache-Control': 'no-store',
+      });
+      res.end?.(fs.readFileSync(realFile));
+    } catch {
+      return fail(404, '文件不存在');
+    }
+    return undefined;
+  });
+
+  ctx.webui.registerRoute(name, 'GET', '/stream/:sessionId', async (req, res) => {
+    const sessionId = req.params?.sessionId ?? '';
+    const clients = sseClients.get(sessionId) ?? new Set<WebuiResponse>();
+    sseClients.set(sessionId, clients);
+    while (clients.size >= MAX_SSE_PER_SESSION) {
+      const oldest = clients.values().next().value;
+      if (!oldest) break;
+      clients.delete(oldest);
+      try {
+        oldest.end?.();
+      } catch {
+        // 旧连接已断开
+      }
+    }
+
+    let settle: () => void = () => {};
+    const timers: { heartbeat?: ReturnType<typeof setInterval> } = {};
+    let closed = false;
+
+    // 幂等收尾：摘定时器、摘客户端、结束响应并 resolve handler。先挂监听再写帧：
+    // 若断开发生在挂监听之前，旧实现会永远 pending 并把死连接留在 Set 里（窄窗口泄漏）。
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (timers.heartbeat) clearInterval(timers.heartbeat);
+      clients.delete(res);
+      if (!clients.size) sseClients.delete(sessionId);
+      try {
+        if (!res.writableEnded) res.end?.();
+      } catch {
+        // 已断开
+      }
+      settle();
+    };
+
+    const pending = new Promise<void>((resolve) => {
+      settle = resolve;
+      req.on?.('close', cleanup);
+      req.on?.('error', cleanup);
+      res.once?.('error', cleanup);
+    });
+
+    // 监听挂上后立即复查：连接早已断开时直接 done，不再等心跳/close 事件。
+    const destroyed = (req as { destroyed?: boolean }).destroyed;
+    if (closed || destroyed || res.destroyed || res.writableEnded) {
+      cleanup();
+      return;
+    }
+
+    clients.add(res);
+    res.writeHead?.(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    });
+    res.write?.(`event: ready\ndata: ${JSON.stringify({ sessionId })}\n\n`);
+
+    // 心跳注释帧防代理/宿主 fetch 空闲超时；对端已消失但 close 未派发时靠心跳自清理。
+    timers.heartbeat = setInterval(() => {
+      if (res.destroyed || res.writableEnded) cleanup();
+      else {
+        try {
+          res.write?.(': ping\n\n');
+        } catch {
+          cleanup();
+        }
+      }
+    }, 15_000);
+    timers.heartbeat.unref?.();
+
+    await pending;
+  });
+
+  ctx.webui.registerRoute(name, 'POST', '/send', async (req) => {
+    const body = req.body ?? {};
+    const chatType: 'private' | 'group' = body.chatType === 'group' ? 'group' : 'private';
+    const senderId = effectiveMockAdmin ? mockUserId : 'web-guest';
+    const groupId =
+      chatType === 'group' ? String(body.groupId || config.mockGroupId || 'webchat-test-group') : undefined;
+    const sessionId = String(body.sessionId || (chatType === 'group' ? `group:${groupId}` : `private:${senderId}`));
+    const text = String(body.text ?? '').trim();
+    const decodedImages = await decodeUploads(body.images, 'image');
+    if (decodedImages.error) return { ok: false, error: decodedImages.error };
+    const decodedAudios = await decodeUploads(
+      body.audios,
+      'audio',
+      decodedImages.items.reduce((sum, item) => sum + item.bytes, 0),
+    );
+    if (decodedAudios.error) return { ok: false, error: decodedAudios.error };
+    const decodedFiles = decodeFiles(body.files);
+    if (decodedFiles.error) return { ok: false, error: decodedFiles.error };
+    const quoted = decodeQuoted(body.quoted);
+    if (!text && decodedImages.items.length === 0 && decodedAudios.items.length === 0 && decodedFiles.items.length === 0) {
+      return { ok: false, error: '消息内容不能为空' };
+    }
+    const displayImages = decodedImages.items.map((item) => item.display);
+    const displayAudios = decodedAudios.items.map((item) => item.display);
+    const userAtomId = crypto.randomUUID();
+    const userTs = new Date().toISOString();
+    const skipMemory = config.allowObserveMemory === false
+      ? true
+      : body.skipMemory === true
+        ? true
+        : body.writeMemory === true
+          ? false
+          : !config.allowObserveMemory;
+
+    appendMessage(sessionId, chatType, {
+      role: 'user',
+      atomId: userAtomId,
+      text,
+      images: displayImages.length ? displayImages : undefined,
+      audios: displayAudios.length ? displayAudios : undefined,
+      files: decodedFiles.items.length ? decodedFiles.items.map((item) => ({ name: item.name })) : undefined,
+      ts: userTs,
+    });
+    pushSse(sessionId, 'message_saved', {
+      sessionId,
+      atomId: userAtomId,
+      role: 'user',
+      ts: userTs,
+    });
+
+    const replies: ReplyContent[] = [];
+    let reasoningBuffer = '';
+
+    const event: UnifiedMessageEvent = {
+      platform: 'webchat',
+      chatType,
+      sessionId,
+      groupId,
+      groupName: chatType === 'group' ? String(body.groupName || 'WebChat 测试群') : undefined,
+      messageId: userAtomId,
+      senderId,
+      senderName: String(body.senderName || (effectiveMockAdmin ? 'WebAdmin' : 'WebGuest')),
+      isAtBot: body.isAtBot !== false,
+      isReplyToBot: Boolean(body.isReplyToBot),
+      text,
+      images: decodedImages.items.length ? decodedImages.items.map((item) => item.media) : undefined,
+      ...(decodedAudios.items.length ? { audios: decodedAudios.items.map((item) => item.media) } : {}),
+      ...(decodedFiles.items.length
+        ? {
+            files: decodedFiles.items.map((item) => ({
+              name: item.name,
+              mime: item.mime,
+              data: item.data,
+            })),
+          }
+        : {}),
+      ...(quoted ? { quoted } : {}),
+      synthetic: true,
+      skipMemory,
+      onProgress: (progress: ProgressEvent) => {
+        if (progress.kind === 'reasoning' && progress.text) reasoningBuffer += progress.text;
+        pushSse(sessionId, progress.kind, progress);
+      },
+      reply: async (content) => {
+        replies.push(content);
+        const normalized = normalizeReply(content);
+        const message = persistAssistantReply(sessionId, {
+          ...normalized,
+          ...(reasoningBuffer ? { reasoning: reasoningBuffer } : {}),
+        });
+        publishStoredMessage(sessionId, message);
+      },
+    };
+
+    try {
+      const ingress = ctx.get('ingress') as { submit(event: UnifiedMessageEvent): Promise<void> } | undefined;
+      if (!ingress) throw new Error('ingress 未装配：入站主链缺失（v1 dispatch 已在 2.1.11 移除）');
+      await ingress.submit(event);
+      pushSse(sessionId, 'done', { sessionId, replyCount: replies.length });
+      return { ok: true, sessionId, replies };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // 不能叫 error：ext-bridge 会当成传输层 SSE 错误并丢掉 data，页面拿不到可读原因
+      pushSse(sessionId, 'failed', { message });
+      return { ok: false, sessionId, error: message };
+    }
+  }, { maxBodyBytes: 32 * 1024 * 1024 });
+
+  ctx.effect(() => {
+    const timer = setInterval(() => prunePendingTelemetry(), 60_000);
+    timer.unref?.();
+    return () => {
+      clearInterval(timer);
+      pendingTelemetry.clear();
+    };
+  });
+
+  ctx.effect(() => () => {
+    for (const clients of sseClients.values()) {
+      for (const response of clients) {
+        try {
+          response.end?.();
+        } catch {
+          // 忽略关闭失败
+        }
+      }
+    }
+    sseClients.clear();
+    if (metaTimer) clearTimeout(metaTimer);
+    try {
+      saveMeta();
+    } catch {
+      // 卸载时忽略
+    }
+  });
+}

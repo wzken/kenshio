@@ -1,0 +1,366 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { Context, type PipelineRequest, type ReplyContent, type UnifiedMessageEvent } from '../../src/contracts.ts';
+import * as pipelinePlugin from '../../src/engine/pipeline.ts';
+import {
+  bindSlashArgs,
+  ToolDeniedError,
+  ToolRegistry,
+  ToolTimeoutError,
+  type RegisteredToolEntry,
+} from '../../src/engine/tool-registry.ts';
+import { runToolPostHooks, runToolPreHooks } from '../../src/engine/tool-interception.ts';
+import {
+  clampToolResult,
+  formatToolResultForLlm,
+  HookTimeoutError,
+  withTimeout,
+} from '../../src/engine/reply-format.ts';
+import { installControlTools, trackTurns, TurnControl } from '../../src/engine/pipeline-control.ts';
+
+/**
+ * v2.1.11：从 `src/engine/pipeline-compat/**` 扶正到 `src/engine/**` 的活模块回归。
+ *
+ * 覆盖点：
+ * - 工具注册表的冲突改名 / scope / adminOnly / policy / 拦截链语义原样保留；
+ * - `tools/pre-execute` / `tools/post-execute` 事件桥（deny / ask / block）；
+ * - 超时、工具结果格式化等纯函数；
+ * - 显式回合规则（首个写入者锁定 + halt）与 0-token 控制面；
+ * - `/stop` 的归属校验（TurnControl + turn/started、turn/completed 桥接）。
+ */
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+});
+
+function event(overrides: Partial<UnifiedMessageEvent> = {}): UnifiedMessageEvent {
+  return {
+    platform: 'onebot',
+    chatType: 'group',
+    sessionId: 'group:1',
+    groupId: '1',
+    senderId: 'u1',
+    senderName: 'Alice',
+    isAtBot: true,
+    isReplyToBot: false,
+    text: '你好',
+    reply: async () => {},
+    ...overrides,
+  };
+}
+
+function request(overrides: Partial<PipelineRequest> = {}): PipelineRequest {
+  return {
+    event: event(),
+    decision: { decidedBy: {} },
+    contextSlots: {},
+    tools: [],
+    history: [],
+    ...overrides,
+  };
+}
+
+describe('PIPE-V2111 工具注册表（扶正后语义不变）', () => {
+  it('PIPE-V2111: 同名/同斜杠冲突改名与 policy 收紧保持一致', () => {
+    const registry = new ToolRegistry();
+    const first = registry.register('a', {
+      name: 'demo',
+      slashCommand: 'demo',
+      scope: 'all',
+      description: '第一个',
+      parameters: { type: 'object', properties: {} },
+      async execute() { return 'first'; },
+    });
+    const second = registry.register('b', {
+      name: 'demo',
+      slashCommand: 'demo',
+      scope: 'all',
+      description: '第二个',
+      parameters: { type: 'object', properties: {} },
+      async execute() { return 'second'; },
+    });
+
+    expect(first.entry.exposedName).toBe('demo');
+    expect(first.entry.defaultSlash).toBe('demo');
+    expect(second.entry.exposedName).toBe('b__demo');
+    expect(second.entry.defaultSlash).toBe('b.demo');
+    expect(registry.findByName('b.demo')).toBeUndefined();
+    expect(registry.findBySlash('b.demo')?.entry.exposedName).toBe('b__demo');
+
+    registry.setPolicy('b__demo', { enabled: false });
+    expect(registry.findByName('b__demo')?.enabled).toBe(false);
+    expect(registry.findBySlash('b.demo')).toBeUndefined();
+    expect(registry.listTools().find((tool) => tool.name === 'b__demo')?.policy?.enabled).toBe(false);
+
+    registry.setPolicy('b__demo', null);
+    expect(registry.findByName('b__demo')?.enabled).toBe(true);
+  });
+
+  it('PIPE-V2111: selectForRequest 保留 scope / adminOnly / triggers / resident / allowedTools 判定', () => {
+    const registry = new ToolRegistry();
+    registry.register('p', {
+      name: 'group_only', triggers: ['关键词'], scope: 'group',
+      description: '仅群', parameters: { type: 'object', properties: {} },
+      async execute() { return ''; },
+    });
+    registry.register('p', {
+      name: 'private_only', triggers: ['关键词'], scope: 'private',
+      description: '仅私聊', parameters: { type: 'object', properties: {} },
+      async execute() { return ''; },
+    });
+    registry.register('p', {
+      name: 'admin_tool', triggers: ['关键词'], scope: 'all', adminOnly: true,
+      description: '仅管理员', parameters: { type: 'object', properties: {} },
+      async execute() { return ''; },
+    });
+    registry.register('p', {
+      name: 'resident_tool', resident: true, scope: 'all',
+      description: '常驻', parameters: { type: 'object', properties: {} },
+      async execute() { return ''; },
+    });
+
+    const groupSelected = registry.selectForRequest(event({ text: '关键词' }), { decidedBy: {} }, false);
+    expect(groupSelected.tools.map((tool) => tool.name)).toEqual(['group_only', 'resident_tool']);
+    expect(groupSelected.droppedTools).toBe(2);
+
+    const adminPrivate = registry.selectForRequest(
+      event({ chatType: 'private', groupId: undefined, text: '关键词' }),
+      { decidedBy: {} },
+      true,
+    );
+    expect(adminPrivate.tools.map((tool) => tool.name)).toEqual(['admin_tool', 'private_only', 'resident_tool']);
+
+    const whitelisted = registry.selectForRequest(
+      event({ text: '关键词' }),
+      { decidedBy: {}, allowedTools: ['admin_tool'] },
+      true,
+    );
+    expect(whitelisted.tools.map((tool) => tool.name)).toEqual(['admin_tool']);
+  });
+
+  it('P2.2: resident+adminOnly 工具对同 scope 的管理员/非管理员声明一致，并按 code-unit 排序', () => {
+    const registry = new ToolRegistry();
+    registry.register('p', {
+      name: 'memory_supersede', resident: true, adminOnly: true, scope: 'all',
+      description: '更替记忆', parameters: { type: 'object', properties: {} },
+      async execute() { return ''; },
+    });
+    registry.register('p', {
+      name: 'load_skill', resident: true, scope: 'all',
+      description: '加载技能', parameters: { type: 'object', properties: {} },
+      async execute() { return ''; },
+    });
+
+    const asMember = registry.selectForRequest(event({ text: '' }), { decidedBy: {} }, false);
+    const asAdmin = registry.selectForRequest(event({ text: '' }), { decidedBy: {} }, true);
+    expect(asMember.tools.map((tool) => tool.name)).toEqual(['load_skill', 'memory_supersede']);
+    expect(asAdmin.tools.map((tool) => tool.name)).toEqual(['load_skill', 'memory_supersede']);
+  });
+
+  it('PIPE-V2111: executeView 的前置 deny / 后置 block 与超时语义保持不变', async () => {
+    const denied = new ToolRegistry({
+      pre: async (): Promise<{ deny?: string }> => ({ deny: '策略拒绝' }),
+    });
+    const denyReg = denied.register('p', {
+      name: 'blocked', description: '被拦', parameters: { type: 'object', properties: {} },
+      async execute() { return 'should-not-run'; },
+    });
+    const denyView = denied.resolveView(denyReg.entry);
+    await expect(denied.executeView(denyView, {})).rejects.toBeInstanceOf(ToolDeniedError);
+
+    const blocked = new ToolRegistry({
+      post: async (): Promise<{ block?: string }> => ({ block: '结果被替换' }),
+    });
+    const blockReg = blocked.register('p', {
+      name: 'rewritten', description: '被改写', parameters: { type: 'object', properties: {} },
+      async execute() { return '原始结果'; },
+    });
+    await expect(blocked.executeView(blocked.resolveView(blockReg.entry), {})).resolves.toBe(
+      '结果被替换',
+    );
+
+    const slow = new ToolRegistry({}, { cleanupGraceMs: 0 });
+    const slowReg = slow.register('p', {
+      name: 'slow', description: '慢', timeoutMs: 10, parameters: { type: 'object', properties: {} },
+      execute: () => new Promise((resolve) => setTimeout(() => resolve('晚到'), 200)),
+    });
+    await expect(slow.executeView(slow.resolveView(slowReg.entry), {})).rejects.toBeInstanceOf(
+      ToolTimeoutError,
+    );
+  });
+});
+
+describe('PIPE-V2111 tools 事件桥（tools/pre-execute、tools/post-execute）', () => {
+  it('PIPE-V2111: pre 钩子把 deny / ask 决策翻译成工具拒绝，post 钩子可替换结果', async () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    const entry: RegisteredToolEntry = {
+      id: 1,
+      plugin: 'demo',
+      exposedName: 'demo_tool',
+      spec: {
+        name: 'demo_tool',
+        description: 'demo',
+        parameters: { type: 'object', properties: {} },
+        async execute() { return 'ok'; },
+      },
+    };
+
+    ctx.on('tools/pre-execute', () => ({ kind: 'deny', reason: '禁止' }));
+    await expect(runToolPreHooks(ctx, 1000, entry, {})).resolves.toEqual({ deny: '禁止' });
+
+    const approveOnly: Context = new Context();
+    cleanups.push(() => approveOnly.root.fiber.dispose());
+    approveOnly.on('tools/pre-execute', () => ({ kind: 'ask', reason: '需要确认' }));
+    // 无审批通道时 ask 一律 fail-closed；reason 原样回填给模型。
+    await expect(runToolPreHooks(approveOnly, 1000, entry, {})).resolves.toEqual({
+      deny: '需要确认',
+    });
+
+    const postCtx: Context = new Context();
+    cleanups.push(() => postCtx.root.fiber.dispose());
+    postCtx.on('tools/post-execute', () => ({ kind: 'block', feedback: '敏感内容已拦截' }));
+    await expect(runToolPostHooks(postCtx, 1000, entry, {}, '原始输出')).resolves.toEqual({
+      block: '敏感内容已拦截',
+    });
+  });
+});
+
+describe('PIPE-V2111 纯函数', () => {
+  it('PIPE-V2111: withTimeout 抛 HookTimeoutError，工具结果格式化保留富媒体提示', async () => {
+    await expect(
+      withTimeout('slow', 10, () => new Promise((resolve) => setTimeout(resolve, 100))),
+    ).rejects.toBeInstanceOf(HookTimeoutError);
+
+    expect(clampToolResult('abcdef', 3)).toBe('abc…（结果过长已截断）');
+    expect(clampToolResult('abc', 0)).toBe('abc');
+
+    expect(formatToolResultForLlm('普通文本')).toEqual({ content: '普通文本', images: [] });
+    const rich = formatToolResultForLlm({
+      images: ['/a.png'],
+      videos: ['/v.mp4'],
+      forwardNodes: [{ text: '节点正文', name: 'Ken' }],
+    });
+    expect(rich.images).toEqual(['/a.png']);
+    expect(rich.content).toContain('节点正文');
+  });
+});
+
+describe('PIPE-V2111 流水线服务（回合规则 / 控制面 / 归属校验）', () => {
+  it('PIPE-V2111: 回合规则首个写入者锁定，halt 终止本轮', async () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, {});
+    ctx.pipeline.registerTurnRule({
+      id: 'first',
+      resolve: () => ({ personaId: 'p1', model: { uid: 'm1' }, allowedTools: [] }),
+    });
+    ctx.pipeline.registerTurnRule({
+      id: 'second',
+      resolve: () => ({ personaId: 'p2', model: { uid: 'm2' }, systemPrompt: 's2' }),
+    });
+
+    const req = request();
+    expect(await ctx.pipeline.runTurnRules(req)).toBeUndefined();
+    expect(req.decision.personaId).toBe('p1');
+    expect(req.decision.model).toEqual({ uid: 'm1' });
+    expect(req.decision.allowedTools).toEqual([]);
+    expect(req.decision.decidedBy).toMatchObject({ personaId: 'first', allowedTools: 'first' });
+    // 后注册者只能写未被锁定的字段
+    expect(req.decision.systemPrompt).toBe('s2');
+    expect(req.decision.decidedBy.systemPrompt).toBe('second');
+
+    ctx.pipeline.registerTurnRule({ id: 'halter', resolve: () => ({ halt: 'blocked_by_rule' }) });
+    const halted = request();
+    expect(await ctx.pipeline.runTurnRules(halted)).toBe('blocked_by_rule');
+    expect(halted.decision.abort).toBe(true);
+    expect(halted.decision.decidedBy.abort).toBe('halter');
+  });
+
+  it('PIPE-V2111: 0-token 控制面执行斜杠直通，adminOnly 指令对非管理员拒绝', async () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, {});
+    const replies: ReplyContent[] = [];
+    ctx.pipeline.registerTool({
+      name: 'echo_cmd',
+      slashCommand: 'echo',
+      scope: 'all',
+      description: '回显参数',
+      parameters: { type: 'object', properties: { text: { type: 'string' } } },
+      async execute(args) { return `echo:${String((args as { text?: string }).text ?? '')}`; },
+    });
+    ctx.pipeline.registerTool({
+      name: 'admin_cmd',
+      slashCommand: 'adminonly',
+      scope: 'all',
+      adminOnly: true,
+      description: '仅管理员',
+      parameters: { type: 'object', properties: {} },
+      async execute() { return 'secret'; },
+    });
+
+    const consumed = await ctx.pipeline.handleControl(
+      event({ text: '/echo hi', reply: async (content) => { replies.push(content); } }),
+    );
+    expect(consumed).toBe(true);
+    expect(replies).toEqual(['echo:hi']);
+
+    const deniedReplies: ReplyContent[] = [];
+    const denied = await ctx.pipeline.handleControl(
+      event({ text: '/adminonly', reply: async (content) => { deniedReplies.push(content); } }),
+    );
+    expect(denied).toBe(true);
+    expect(String(deniedReplies[0])).toContain('管理员');
+    expect(String(deniedReplies[0])).not.toContain('secret');
+
+    // 非斜杠文本不由控制面消费，交给状态图。
+    expect(await ctx.pipeline.handleControl(event({ text: '普通聊天' }))).toBe(false);
+    expect(bindSlashArgs({ name: 'echo_cmd' } as never, 'raw')).toEqual({ input: 'raw', _raw: 'raw' });
+  });
+
+  it('PIPE-V2111: /stop 仅触发者本人或管理员可中止，turn 事件驱动在途登记', async () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, {});
+    let isAdmin = false;
+    ctx.provide('auth', { isAdmin: () => isAdmin });
+    const control = new TurnControl();
+    const replies: ReplyContent[] = [];
+    installControlTools(
+      ctx,
+      control,
+      () => false,
+      (sessionId) => { replies.push(sessionId); },
+    );
+    const untrack = trackTurns(ctx, control);
+    cleanups.push(untrack);
+
+    const stopAt = async (ev: UnifiedMessageEvent): Promise<string> => {
+      const result = await ctx.pipeline.invokeTool('stop_generation', {}, ev);
+      return String(result);
+    };
+
+    ctx.emit('turn/started', { event: event({ senderId: 'u1' }), scopeKey: 'qq:group:1' });
+    expect(control.ownerOf('qq:group:1')).toBe('u1');
+    expect(await stopAt(event({ senderId: 'u2' }))).toContain('只有触发本次回复的');
+    expect(await stopAt(event({ senderId: 'u1' }))).toContain('已停止');
+
+    ctx.emit('turn/completed', {
+      event: event({ senderId: 'u1' }),
+      scopeKey: 'qq:group:1',
+      outcome: 'committed',
+      content: '收到',
+      committedAt: Date.now(),
+    });
+    expect(control.ownerOf('qq:group:1')).toBeUndefined();
+    expect(await stopAt(event({ senderId: 'u1' }))).toContain('当前没有正在生成的回复');
+
+    // /new 只广播会话重置信号，不再依赖 v1 会话历史。
+    const resets: string[] = [];
+    ctx.on('bot/session-reset', (sessionId) => { resets.push(sessionId); });
+    isAdmin = true;
+    await ctx.pipeline.invokeTool('conversation_new', {}, event({ senderId: 'admin' }));
+    expect(resets).toEqual(['group:1']);
+  });
+});

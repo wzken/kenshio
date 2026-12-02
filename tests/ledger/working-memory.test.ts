@@ -1,0 +1,526 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { Database } from 'better-sqlite3';
+import type { PrivacyViewer, ToolSpec } from '../../src/contracts.ts';
+import { createPersonaStore } from '../../src/ledger/personas.ts';
+import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
+import { insertCoreBlock, openLedgerDb, seedAtom } from './ledger-test-utils.ts';
+
+/**
+ * WM-01 / WM-02：4 段式 WorkingMemoryAssembler 与群聊现场感/预算边界。
+ *
+ * 段序固定：[1] 稳态锚点 → [2] 近期现场窗 → [3] 尾部自动工作记忆 → [4] 当前刺激。
+ * Segment 1 必须逐字节确定（工具按 name、core_blocks 按 block_key 排序），才能自然保前缀缓存；
+ * Segment 2 作为独立历史消息下传，Segment 3 永远在 Segment 2 之后。
+ */
+const NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
+const DAY = 24 * 60 * 60 * 1000;
+const SCOPE = 'qq:group:100';
+
+const viewer: PrivacyViewer = {
+  scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+  network: 'qq',
+  chatType: 'group',
+  now: NOW,
+};
+
+function makeTool(name: string, resident = true): ToolSpec {
+  return {
+    name,
+    description: `${name} description`,
+    parameters: { type: 'object', properties: { marker: { type: 'string' } } },
+    resident,
+    execute: async () => '',
+  };
+}
+
+function baseSetup(): { db: Database; assembler: ReturnType<typeof createWorkingMemoryAssembler> } {
+  const db = openLedgerDb();
+  createPersonaStore(db).create({
+    id: 'persona-1',
+    name: '栞汐',
+    body: '你是栞汐，群里的熟人',
+    beginDialogs: [
+      { role: 'user', content: '在吗' },
+      { role: 'assistant', content: '在的' },
+    ],
+  });
+  insertCoreBlock(db, {
+    scopeKey: SCOPE,
+    key: 'group:z-profile',
+    label: '群 Z',
+    content: '后插入的核心块',
+  });
+  insertCoreBlock(db, {
+    scopeKey: SCOPE,
+    key: 'group:a-profile',
+    label: '群 A',
+    content: '先排序的核心块',
+  });
+  return { db, assembler: createWorkingMemoryAssembler(db) };
+}
+
+function currentInput(seq: number, text = '现在开始聊周末'): {
+  text: string;
+  atomId: string;
+  seq: number;
+  receivedAt: number;
+} {
+  return { text, atomId: 'current', seq, receivedAt: NOW };
+}
+
+describe('WM-01 4 段式工作记忆', () => {
+  const cleanups: Array<() => void> = [];
+  afterEach(() => {
+    while (cleanups.length) cleanups.pop()!();
+  });
+
+  function setup() {
+    const created = baseSetup();
+    cleanups.push(() => created.db.close());
+    return created;
+  }
+
+  it('WM-01: 段序固定为 1→2→3→4，Segment 3 绝不插入前序前缀', () => {
+    const { db, assembler } = setup();
+    const currentSeq = seedAtom(db, { id: 'current', content: '现在开始聊周末', createdAt: NOW });
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [makeTool('alpha')],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: { ...currentInput(currentSeq), quoted: { senderName: 'Alice', text: '引用内容' } },
+      autoMemory: 'WORK_MEMORY_TAIL',
+    });
+
+    expect(frame.segments).toHaveLength(4);
+    expect(frame.segments.map((segment) => segment.index)).toEqual([1, 2, 3, 4]);
+    expect(frame.segments.map((segment) => segment.name)).toEqual([
+      'stable_anchor',
+      'recent_window',
+      'auto_memory',
+      'current_impulse',
+    ]);
+    expect(frame.segment1).toBe(frame.segments[0]);
+    expect(frame.stablePrefix).toBe(frame.segment1.text);
+    expect(frame.segments[2]!.text).toContain('WORK_MEMORY_TAIL');
+    expect(frame.stablePrefix).not.toContain('WORK_MEMORY_TAIL');
+    expect(frame.stablePrefix).toContain(frame.segments[0]!.text);
+    expect(frame.stablePrefix).not.toContain(frame.segments[1]!.text);
+    expect(frame.text.indexOf(frame.segments[2]!.text)).toBeGreaterThan(
+      frame.text.indexOf(frame.segments[1]!.text),
+    );
+    expect(frame.text.indexOf(frame.segments[3]!.text)).toBeGreaterThan(
+      frame.text.indexOf(frame.segments[2]!.text),
+    );
+    expect(frame.segments[3]!.text).toContain('现在开始聊周末');
+    expect(frame.segments[3]!.text).toContain('引用内容');
+    expect(frame.segments[3]!.text).toMatch(/时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}/);
+
+    // 段间必须有稳定分隔符：join('') 会让上一段末行与下一段标题粘成一行。
+    expect(frame.text).toBe(frame.segments.map((segment) => segment.text).join('\n\n'));
+    expect(frame.text).toContain('\n\n### 自动工作记忆');
+    expect(frame.text).toContain('\n\n### 当前刺激');
+    expect(frame.chars).toBe(frame.segments.reduce((sum, segment) => sum + segment.chars, 0));
+  });
+
+  it('WM-01: Segment 1 逐字节确定，工具按 name 排序且只含常驻工具', () => {
+    const { db, assembler } = setup();
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW });
+    const input = {
+      personaId: 'persona-1',
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq),
+      autoMemory: 'TAIL',
+    };
+    const first = assembler.assemble({
+      ...input,
+      tools: [makeTool('zulu'), makeTool('alpha'), makeTool('beta', false)],
+    });
+    const second = assembler.assemble({
+      ...input,
+      tools: [makeTool('alpha'), makeTool('zulu'), makeTool('beta', false)],
+    });
+
+    expect(first.segments[0]!.text).toBe(second.segments[0]!.text);
+    const anchor = first.segments[0]!.text;
+    expect(anchor).toContain('你是栞汐，群里的熟人');
+    expect(anchor).toContain('在吗');
+    expect(anchor).toContain('在的');
+    expect(anchor).toContain('alpha');
+    expect(anchor).toContain('zulu');
+    expect(anchor).not.toContain('beta');
+    expect(anchor.indexOf('alpha')).toBeLessThan(anchor.indexOf('zulu'));
+  });
+
+  it('WM-01: Segment 1 的 core_blocks 按 block_key 排序并受低频条数限制', () => {
+    const { db, assembler } = setup();
+    insertCoreBlock(db, {
+      scopeKey: SCOPE,
+      key: 'group:m-profile',
+      label: '群 M',
+      content: '中间核心块',
+    });
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW });
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq),
+      coreBlockLimit: 2,
+    });
+
+    const anchor = frame.segments[0]!.text;
+    // 按 key 排序 a < m；限制 2 条后 z 被截断。
+    expect(anchor.indexOf('group:a-profile')).toBeLessThan(anchor.indexOf('group:m-profile'));
+    expect(anchor).toContain('group:a-profile');
+    expect(anchor).toContain('group:m-profile');
+    expect(anchor).not.toContain('group:z-profile');
+  });
+
+  it('WM-01: Segment 2 直查 atoms 活跃交互，排除当前刺激且不修改数据库', () => {
+    const { db, assembler } = setup();
+    for (let i = 1; i <= 5; i += 1) {
+      seedAtom(db, { id: `active-${i}`, content: `active-${i}`, createdAt: NOW + i });
+    }
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW + 10 });
+    const before = (db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c;
+
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq, 'CURRENT'),
+      activeLimit: 2,
+    });
+
+    const recent = frame.segments[1]!.text;
+    expect(frame.activeCount).toBe(2);
+    expect(recent).toContain('active-5');
+    expect(recent).toContain('active-4');
+    expect(recent).not.toContain('active-3');
+    expect(recent).not.toContain('CURRENT');
+    expect((db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c).toBe(before);
+  });
+
+  it('WM-01: 不做头删双轨/短句折叠，长原文与 enriched_text 完整保留', () => {
+    const { db, assembler } = setup();
+    const long = `这是一条不会被折叠的完整原始消息-${'细节'.repeat(40)}`;
+    seedAtom(db, {
+      id: 'long',
+      content: long,
+      enrichedText: '图片里是一杯拿铁和一块蛋糕',
+      createdAt: NOW + 1,
+    });
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW + 2 });
+
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq, 'CURRENT'),
+      activeLimit: 10,
+    });
+
+    const recent = frame.segments[1]!.text;
+    expect(recent).toContain(long);
+    expect(recent).toContain('图片里是一杯拿铁和一块蛋糕');
+    expect(
+      (db.prepare('SELECT content FROM atoms WHERE id = ?').get('long') as { content: string }).content,
+    ).toBe(long);
+  });
+
+  it('WM-01: 近场窗包含多模态富化文本，供模型直接构图', () => {
+    const { db, assembler } = setup();
+    seedAtom(db, {
+      id: 'with-image',
+      content: '看这张图',
+      enrichedText: '照片是一杯冰美式',
+      createdAt: NOW + 1,
+    });
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW + 2 });
+
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq, 'CURRENT'),
+      activeLimit: 5,
+    });
+    expect(frame.segments[1]!.text).toContain('照片是一杯冰美式');
+  });
+});
+
+describe('WM-02 近期现场窗与预算边界', () => {
+  const cleanups: Array<() => void> = [];
+  afterEach(() => {
+    while (cleanups.length) cleanups.pop()!();
+  });
+
+  function setup(options?: Parameters<typeof createWorkingMemoryAssembler>[1]) {
+    const db = openLedgerDb();
+    cleanups.push(() => db.close());
+    createPersonaStore(db).create({
+      id: 'persona-1',
+      name: '栞汐',
+      body: '你是栞汐',
+    });
+    const assembler = createWorkingMemoryAssembler(db, options);
+    return { db, assembler };
+  }
+
+  function seedObservedAndActive(db: Database): number {
+    for (let i = 1; i <= 12; i += 1) {
+      seedAtom(db, {
+        id: `observed-${i}`,
+        content: `observed-${i}`,
+        enrichedText: i === 12 ? '旁听图片描述' : undefined,
+        meta: { observed: true },
+        createdAt: NOW + i,
+      });
+    }
+    for (let i = 1; i <= 4; i += 1) {
+      seedAtom(db, { id: `active-${i}`, content: `active-${i}`, createdAt: NOW + 20 + i });
+    }
+    return seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW + 40 });
+  }
+
+  it('WM-02: 唤醒前旁听原文条数可配且钳制在 5–10 条', () => {
+    const { db, assembler } = setup();
+    const currentSeq = seedObservedAndActive(db);
+    const base = {
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq, 'CURRENT'),
+      activeLimit: 12,
+    };
+
+    const clampedHigh = assembler.assemble({ ...base, observeLimit: 20 });
+    expect(clampedHigh.observeCount).toBe(10);
+    expect(clampedHigh.activeCount).toBe(4);
+    expect(clampedHigh.segments[1]!.text).toContain('observed-12');
+    expect(clampedHigh.segments[1]!.text).toContain('observed-3');
+    expect(clampedHigh.segments[1]!.text).not.toContain('observed-2');
+
+    const clampedLow = assembler.assemble({ ...base, observeLimit: 1 });
+    expect(clampedLow.observeCount).toBe(5);
+    expect(clampedLow.segments[1]!.text).toContain('observed-12');
+    expect(clampedLow.segments[1]!.text).not.toContain('observed-7');
+  });
+
+  it('WM-02: 旁听原文按时间顺序排在活跃交互之前，并保留富化文本', () => {
+    const { db, assembler } = setup();
+    const currentSeq = seedObservedAndActive(db);
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq, 'CURRENT'),
+      activeLimit: 12,
+      observeLimit: 6,
+    });
+    const recent = frame.segments[1]!.text;
+    expect(recent).toContain('旁听图片描述');
+    expect(recent.indexOf('observed-7')).toBeLessThan(recent.indexOf('observed-12'));
+    expect(recent.indexOf('observed-12')).toBeLessThan(recent.indexOf('active-1'));
+    expect(recent.indexOf('active-1')).toBeLessThan(recent.indexOf('active-4'));
+  });
+
+  it('WM-02: 字符预算封顶时从最旧开始裁剪，最新活跃交互必须保留', () => {
+    const { db, assembler } = setup();
+    for (let i = 1; i <= 6; i += 1) {
+      seedAtom(db, {
+        id: `active-${i}`,
+        content: `RAW-${i}-${'x'.repeat(100)}`,
+        createdAt: NOW + i,
+      });
+    }
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW + 10 });
+    const before = (db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c;
+
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq, 'CURRENT'),
+      activeLimit: 10,
+      recentCharBudget: 180,
+    });
+    const recent = frame.segments[1]!.text;
+    expect(recent.length).toBeLessThanOrEqual(180);
+    expect(recent).toContain('RAW-6-');
+    expect(recent).not.toContain('RAW-1-');
+    expect((db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c).toBe(before);
+  });
+
+  it('WM-02: 装配器默认选项同样钳制旁听条数', () => {
+    const { db, assembler } = setup({ observeLimit: 6 });
+    const currentSeq = seedObservedAndActive(db);
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq, 'CURRENT'),
+      activeLimit: 12,
+    });
+    expect(assembler.maxObserve).toBe(10);
+    expect(frame.observeCount).toBe(6);
+  });
+});
+
+describe('WM-03 KV-Cache 稳定前缀与 S1/S2 分离', () => {
+  const cleanups: Array<() => void> = [];
+  afterEach(() => {
+    while (cleanups.length) cleanups.pop()!();
+  });
+
+  function setup(options?: Parameters<typeof createWorkingMemoryAssembler>[1]) {
+    const db = openLedgerDb();
+    cleanups.push(() => db.close());
+    createPersonaStore(db).create({
+      id: 'persona-1',
+      name: '栞汐',
+      body: '你是栞汐',
+    });
+    return { db, assembler: createWorkingMemoryAssembler(db, options) };
+  }
+
+  it('WM-03: S1 只作为独立系统前缀，S2 不拼进 stablePrefix', () => {
+    const { db, assembler } = setup();
+    seedAtom(db, { id: 'history', content: 'HISTORY_LINE', createdAt: NOW + 1 });
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW + 2 });
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq, 'CURRENT'),
+      autoMemory: 'AUTO_MEMORY_LINE',
+    });
+
+    expect(frame.stablePrefix).toBe(frame.segment1.text);
+    expect(frame.stablePrefix).not.toContain('### 近期现场窗');
+    expect(frame.segments[1]!.text).toContain('HISTORY_LINE');
+    expect(frame.segments[2]!.text).toContain('AUTO_MEMORY_LINE');
+  });
+
+  it('WM-03: 同 scope 的 S1 与常驻工具声明逐字节稳定，原生 tools 不重复 schema', () => {
+    const { db, assembler } = setup();
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW });
+    const adminResident: ToolSpec = {
+      ...makeTool('memory_supersede'),
+      adminOnly: true,
+    };
+    const base = {
+      personaId: 'persona-1',
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq),
+      nativeTools: true,
+    };
+    const first = assembler.assemble({
+      ...base,
+      tools: [makeTool('zulu'), adminResident, makeTool('alpha')],
+    });
+    const second = assembler.assemble({
+      ...base,
+      tools: [makeTool('alpha'), makeTool('zulu'), adminResident],
+    });
+
+    expect(first.segment1.text).toBe(second.segment1.text);
+    expect(first.segment1.text.indexOf('alpha')).toBeLessThan(first.segment1.text.indexOf('memory_supersede'));
+    expect(first.segment1.text.indexOf('memory_supersede')).toBeLessThan(first.segment1.text.indexOf('zulu'));
+    // 原生 tools 模型已从 API 拿到完整 schema，S1 不再重复抄 parameters。
+    expect(first.segment1.text).not.toContain('parameters:');
+
+    const flatten = assembler.assemble({
+      ...base,
+      nativeTools: false,
+      tools: [makeTool('alpha')],
+    });
+    expect(flatten.segment1.text).toContain('parameters:');
+  });
+
+  it('WM-03: memeDigest 与 contextSlots 只进 S3，绝不进 S1', () => {
+    const { db, assembler } = setup();
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW });
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [makeTool('send_meme')],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq),
+      autoMemory: '### knowledge_base\nKNOWLEDGE_SLOT',
+      memeDigest: { total: 12, topTags: ['猫猫', '无语'] },
+    });
+
+    expect(frame.segment1.text).not.toContain('表情包');
+    expect(frame.segment1.text).not.toContain('KNOWLEDGE_SLOT');
+    expect(frame.segments[2]!.text).toContain('当前可用 12 张');
+    expect(frame.segments[2]!.text).toContain('猫猫');
+    expect(frame.segments[2]!.text).toContain('KNOWLEDGE_SLOT');
+  });
+
+  it('WM-03: S2 触顶才批量淘汰约 30%，触顶前顶部字节稳定', () => {
+    const { db, assembler } = setup({ activeLimit: 6 });
+    for (let i = 1; i <= 5; i += 1) {
+      seedAtom(db, { id: `active-${i}`, content: `line-${i}`, createdAt: NOW + i });
+    }
+    let currentSeq = seedAtom(db, { id: 'current-1', content: 'CURRENT', createdAt: NOW + 20 });
+    const base = {
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      activeLimit: 6,
+    };
+    const first = assembler.assemble({ ...base, current: currentInput(currentSeq, 'CURRENT') });
+    expect(first.segments[1]!.text).toContain('[1]');
+    expect(first.activeCount).toBe(5);
+
+    // 接近上限但未触顶：上一轮的 current 成为历史，顶部仍是 [1]。
+    currentSeq = seedAtom(db, { id: 'current-2', content: 'CURRENT', createdAt: NOW + 21 });
+    const second = assembler.assemble({ ...base, current: currentInput(currentSeq, 'CURRENT') });
+    expect(second.segments[1]!.text).toContain('[1]');
+    expect(second.activeCount).toBe(6);
+
+    // 再加一条触发 7 > 6：批量淘汰 3 条（约 30%），而不是只滑出 1 条。
+    currentSeq = seedAtom(db, { id: 'current-3', content: 'CURRENT', createdAt: NOW + 22 });
+    const evicted = assembler.assemble({ ...base, current: currentInput(currentSeq, 'CURRENT') });
+    expect(evicted.segments[1]!.text).not.toContain('[1]');
+    expect(evicted.segments[1]!.text).toContain('[4]');
+    expect(evicted.activeCount).toBeLessThanOrEqual(6);
+
+    // 批量淘汰后留出的余量让随后几轮顶部保持 [4]。
+    currentSeq = seedAtom(db, { id: 'current-4', content: 'CURRENT', createdAt: NOW + 23 });
+    const stable = assembler.assemble({ ...base, current: currentInput(currentSeq, 'CURRENT') });
+    expect(stable.segments[1]!.text).toContain('[4]');
+  });
+
+  it('WM-03: S4 输出本地时区时间并附距上条间隔', () => {
+    const { db, assembler } = setup();
+    seedAtom(db, { id: 'previous', content: 'previous', createdAt: NOW - 90_000 });
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW });
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq, 'CURRENT'),
+    });
+
+    const current = frame.segments[3]!.text;
+    expect(current).toMatch(/时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}/);
+    expect(current).not.toMatch(/时间：\S+T/);
+    expect(current).toContain('距上条：1 分钟');
+  });
+});

@@ -1,0 +1,369 @@
+import { randomUUID } from 'node:crypto';
+import type { Database } from 'better-sqlite3';
+import type {
+  AtomRecord,
+  ClaimInput,
+  CognitiveLedger,
+  CoreBlock,
+  CoreBlockStore,
+  CoreBlockUpsert,
+  DirectiveInput,
+  ForgetClaimInput,
+  LedgerKindStat,
+  LedgerScopeHealth,
+  LedgerScopeOverview,
+  LinkInput,
+  LinkRecord,
+  MemberAliasRecord,
+  RecentAtomsOptions,
+  ScopeKey,
+  SupersedeResult,
+  UtteranceInput,
+} from '../contracts.ts';
+import { indexAtomFts, removeAtomFts } from './indexes.ts';
+import { createPersonaStore } from './personas.ts';
+import { createPrivacyWall } from './privacy.ts';
+import { applySupersede, rollbackSupersede } from './supersede.ts';
+
+type Row = Record<string, unknown>;
+
+function parseJson(value: unknown, fallback: unknown): unknown {
+  if (typeof value !== 'string' || !value) return fallback;
+  try { return JSON.parse(value); } catch { return fallback; }
+}
+
+function atomFromRow(row: Row): AtomRecord {
+  return {
+    seq: Number(row.seq),
+    id: String(row.id),
+    kind: String(row.kind) as AtomRecord['kind'],
+    scopeKey: String(row.scope_key) as ScopeKey,
+    visibility: String(row.visibility) as AtomRecord['visibility'],
+    ...(row.adapter_id ? { adapterId: String(row.adapter_id) } : {}),
+    content: String(row.content),
+    ...(row.subject_key ? { subjectKey: String(row.subject_key) } : {}),
+    anchors: String(row.anchors ?? '').split(/\s+/).filter(Boolean),
+    ...(row.author_id ? { authorId: String(row.author_id) } : {}),
+    ...(row.author_name ? { authorName: String(row.author_name) } : {}),
+    ...(row.sender_role ? { senderRole: String(row.sender_role) as AtomRecord['senderRole'] } : {}),
+    ...(row.message_id ? { messageId: String(row.message_id) } : {}),
+    ...(row.enriched_text ? { enrichedText: String(row.enriched_text) } : {}),
+    ...(row.media_sha256 ? { mediaSha256: String(row.media_sha256) } : {}),
+    ...(row.directive_json ? { directive: parseJson(row.directive_json, undefined) as AtomRecord['directive'] } : {}),
+    meta: parseJson(row.meta, {}) as Record<string, unknown>,
+    isActive: Number(row.is_active) === 1,
+    ...(row.superseded_at ? { supersededAt: Number(row.superseded_at) } : {}),
+    createdAt: Number(row.created_at),
+  };
+}
+
+function linkFromRow(row: Row): LinkRecord {
+  return {
+    seq: Number(row.seq),
+    srcId: String(row.src_id),
+    dstId: String(row.dst_id),
+    relation: String(row.relation) as LinkRecord['relation'],
+    scopeKey: String(row.scope_key) as ScopeKey,
+    visibility: String(row.visibility) as LinkRecord['visibility'],
+    weight: Number(row.weight),
+    ...(row.evidence ? { evidence: String(row.evidence) } : {}),
+    meta: parseJson(row.meta, {}) as Record<string, unknown>,
+    createdAt: Number(row.created_at),
+  };
+}
+
+function normalizeAnchors(anchors: readonly string[] | undefined): string {
+  return (anchors ?? []).map((anchor) => anchor.trim().toLowerCase()).filter(Boolean).join(' ');
+}
+
+function coreBlockStore(db: Database): CoreBlockStore {
+  const list = (scopeKey: ScopeKey): CoreBlock[] =>
+    (db.prepare('SELECT * FROM core_blocks WHERE scope_key = ? ORDER BY key').all(scopeKey) as Row[]).map((row) => ({
+      scopeKey: String(row.scope_key) as ScopeKey,
+      key: String(row.key),
+      visibility: String(row.visibility) as CoreBlock['visibility'],
+      label: String(row.label),
+      content: String(row.content),
+      revision: Number(row.revision),
+      updatedAt: Number(row.updated_at),
+      meta: parseJson(row.meta, {}) as Record<string, unknown>,
+    }));
+  return {
+    get(scopeKey, key) { return list(scopeKey).find((block) => block.key === key); },
+    list,
+    upsert(input: CoreBlockUpsert): CoreBlock {
+      const run = db.transaction((): CoreBlock => {
+        const current = db.prepare('SELECT revision FROM core_blocks WHERE scope_key = ? AND key = ?').get(input.scopeKey, input.key) as { revision: number } | undefined;
+        if (input.expectedRevision !== undefined && (current?.revision ?? 0) !== input.expectedRevision) {
+          throw new Error(`core block revision conflict: expected ${input.expectedRevision}`);
+        }
+        const revision = (current?.revision ?? 0) + 1;
+        db.prepare(
+          `INSERT INTO core_blocks (scope_key, key, visibility, label, content, revision, updated_at, meta)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(scope_key, key) DO UPDATE SET
+             visibility=excluded.visibility, label=excluded.label, content=excluded.content,
+             revision=excluded.revision, updated_at=excluded.updated_at, meta=excluded.meta`,
+        ).run(input.scopeKey, input.key, input.visibility, input.label, input.content, revision, Date.now(), JSON.stringify(input.meta ?? {}));
+        const block = list(input.scopeKey).find((item) => item.key === input.key);
+        if (!block) throw new Error('failed to read core block');
+        return block;
+      });
+      return run();
+    },
+    remove(scopeKey, key) { return db.prepare('DELETE FROM core_blocks WHERE scope_key = ? AND key = ?').run(scopeKey, key).changes > 0; },
+  };
+}
+
+function tableExists(db: Database, name: string): boolean {
+  return Boolean(
+    db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+  );
+}
+
+/** 活跃原子的向量回填覆盖率：只统计非空、活跃原子；热/冷表都算“已向量化”。 */
+function vectorCoverage(
+  db: Database,
+  scopeKey: ScopeKey,
+): { eligible: number; vectorized: number; pending: number; ratio: number } {
+  const eligible = db
+    .prepare(
+      "SELECT seq FROM atoms WHERE scope_key = ? AND is_active = 1 AND length(trim(content)) > 0",
+    )
+    .all(scopeKey) as Array<{ seq: number | bigint }>;
+  if (eligible.length === 0) return { eligible: 0, vectorized: 0, pending: 0, ratio: 0 };
+
+  const vectorSeqs = new Set<number>();
+  for (const table of ['vec_atoms_hot', 'vec_atoms_cold'] as const) {
+    if (!tableExists(db, table)) continue;
+    try {
+      const rows = db.prepare(`SELECT rowid FROM ${table}`).all() as Array<{ rowid: number | bigint }>;
+      for (const row of rows) vectorSeqs.add(Number(row.rowid));
+    } catch {
+      // 向量表损坏时按未回填统计，健康接口仍可用。
+    }
+  }
+  const vectorized = eligible.filter((row) => vectorSeqs.has(Number(row.seq))).length;
+  return {
+    eligible: eligible.length,
+    vectorized,
+    pending: eligible.length - vectorized,
+    ratio: eligible.length > 0 ? Number((vectorized / eligible.length).toFixed(4)) : 0,
+  };
+}
+
+function scopeCounts(db: Database, scopeKey: ScopeKey): {
+  totalAtoms: number;
+  activeAtoms: number;
+  activeClaims: number;
+  coreBlocks: number;
+  kinds: LedgerKindStat[];
+} {
+  const totalAtoms = Number(
+    (db.prepare('SELECT COUNT(*) AS c FROM atoms WHERE scope_key = ?').get(scopeKey) as { c: number }).c,
+  );
+  const active = db
+    .prepare(
+      `SELECT kind, COUNT(*) AS total, SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active
+       FROM atoms WHERE scope_key = ? GROUP BY kind`,
+    )
+    .all(scopeKey) as Array<{ kind: string; total: number; active: number | null }>;
+  const byKind = new Map(active.map((row) => [row.kind, row]));
+  const kinds: LedgerKindStat[] = (['utterance', 'claim', 'directive'] as const).map((kind) => ({
+    kind,
+    total: Number(byKind.get(kind)?.total ?? 0),
+    active: Number(byKind.get(kind)?.active ?? 0),
+  }));
+  return {
+    totalAtoms,
+    activeAtoms: kinds.reduce((sum, row) => sum + row.active, 0),
+    activeClaims: kinds.find((row) => row.kind === 'claim')?.active ?? 0,
+    coreBlocks: Number(
+      (db.prepare('SELECT COUNT(*) AS c FROM core_blocks WHERE scope_key = ?').get(scopeKey) as { c: number }).c,
+    ),
+    kinds,
+  };
+}
+
+export function createCognitiveLedger(db: Database): CognitiveLedger {
+  const privacy = createPrivacyWall(db);
+  const personas = createPersonaStore(db);
+  const blocks = coreBlockStore(db);
+
+  function insertAtom(input: {
+    id?: string; kind: AtomRecord['kind']; scopeKey: ScopeKey; visibility: AtomRecord['visibility'];
+    content: string; subjectKey?: string; anchors?: readonly string[]; authorId?: string; authorName?: string;
+    adapterId?: string; messageId?: string; enrichedText?: string; mediaSha256?: string;
+    directiveJson?: string; createdAt?: number; meta?: Record<string, unknown>;
+  }): AtomRecord {
+    const id = input.id ?? `${input.kind}-${randomUUID()}`;
+    const info = db.prepare(
+      `INSERT INTO atoms (id, kind, scope_key, visibility, adapter_id, content, subject_key, anchors,
+        author_id, author_name, message_id, enriched_text, media_sha256, directive_json, meta, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id, input.kind, input.scopeKey, input.visibility, input.adapterId ?? null, input.content,
+      input.subjectKey ?? null, normalizeAnchors(input.anchors), input.authorId ?? null,
+      input.authorName ?? null, input.messageId ?? null, input.enrichedText ?? null,
+      input.mediaSha256 ?? null, input.directiveJson ?? null, JSON.stringify(input.meta ?? {}),
+      input.createdAt ?? Date.now(),
+    );
+    const row = db.prepare('SELECT * FROM atoms WHERE id = ?').get(id) as Row;
+    indexAtomFts(db, { seq: Number(info.lastInsertRowid), content: input.content, ...(input.enrichedText ? { enrichedText: input.enrichedText } : {}) });
+    return atomFromRow(row);
+  }
+
+  return {
+    appendUtterance(input: UtteranceInput): AtomRecord {
+      return db.transaction(() => insertAtom({
+        ...input,
+        kind: 'utterance',
+      }))();
+    },
+    appendClaim(input: ClaimInput): AtomRecord {
+      return db.transaction(() => {
+        const atom = insertAtom({ ...input, kind: 'claim' });
+        for (const sourceId of input.sourceAtomIds ?? []) {
+          if (!db.prepare('SELECT 1 FROM atoms WHERE id = ?').get(sourceId)) continue;
+          db.prepare(
+            "INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, meta, created_at) VALUES (?, ?, 'DERIVED_FROM', ?, ?, '{}', ?)",
+          ).run(atom.id, sourceId, input.scopeKey, input.visibility, input.createdAt ?? Date.now());
+        }
+        return atom;
+      })();
+    },
+    appendDirective(input: DirectiveInput): AtomRecord {
+      return db.transaction(() => insertAtom({
+        id: input.id,
+        kind: 'directive',
+        scopeKey: input.scopeKey,
+        visibility: input.visibility,
+        content: input.directive.reason,
+        authorId: input.authorId,
+        directiveJson: JSON.stringify(input.directive),
+        createdAt: input.createdAt,
+        meta: input.meta,
+      }))();
+    },
+    link(input: LinkInput): LinkRecord {
+      db.prepare(
+        `INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, weight, evidence, meta, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(input.srcId, input.dstId, input.relation, input.scopeKey, input.visibility, input.weight ?? 1, input.evidence ?? null, JSON.stringify(input.meta ?? {}), input.createdAt ?? Date.now());
+      const row = db.prepare(
+        'SELECT * FROM links WHERE src_id = ? AND dst_id = ? AND relation = ?',
+      ).get(input.srcId, input.dstId, input.relation) as Row;
+      return linkFromRow(row);
+    },
+    supersede(input) { return applySupersede(db, input); },
+    rollbackSupersede(edgeSeq) { return rollbackSupersede(db, edgeSeq); },
+    getAtom(id) {
+      const row = db.prepare('SELECT * FROM atoms WHERE id = ?').get(id) as Row | undefined;
+      return row ? atomFromRow(row) : undefined;
+    },
+    recentAtoms(scopeKey, options: RecentAtomsOptions = {}) {
+      const conditions = ['scope_key = ?'];
+      const params: unknown[] = [scopeKey];
+      if (!options.includeInactive) conditions.push('is_active = 1');
+      if (options.kinds?.length) {
+        conditions.push(`kind IN (${options.kinds.map(() => '?').join(',')})`);
+        params.push(...options.kinds);
+      }
+      params.push(Math.max(1, Math.min(500, options.limit ?? 20)));
+      return (db.prepare(`SELECT * FROM atoms WHERE ${conditions.join(' AND ')} ORDER BY seq DESC LIMIT ?`).all(...params) as Row[]).map(atomFromRow);
+    },
+    forgetClaim(input: ForgetClaimInput): SupersedeResult {
+      const run = db.transaction((): SupersedeResult => {
+        const targetRow = db.prepare('SELECT * FROM atoms WHERE id = ?').get(input.atomId) as Row | undefined;
+        if (!targetRow) throw new Error(`forget target not found: ${input.atomId}`);
+        const target = atomFromRow(targetRow);
+        if (target.scopeKey !== input.scopeKey) throw new Error('forget target is outside this scope');
+        if (target.kind !== 'claim') throw new Error('only claims can be forgotten');
+        if (!target.isActive) throw new Error('claim is already inactive');
+        if (!target.subjectKey) throw new Error('claim has no subject key');
+        const result = applySupersede(db, {
+          scopeKey: input.scopeKey,
+          visibility: target.visibility,
+          content: '（已忘记）',
+          subjectKey: target.subjectKey,
+          anchors: target.anchors,
+          targetAtomId: target.id,
+          evidence: input.reason ?? 'manual forget',
+          ...(input.now !== undefined ? { createdAt: input.now } : {}),
+        });
+        // tombstone 自身不再活跃：它只是 SUPERSEDES 边的载体，不能重新出现在召回里。
+        const tombstone = db.prepare('SELECT * FROM atoms WHERE id = ?').get(result.claim.id) as Row;
+        const meta = { ...(parseJson(tombstone.meta, {}) as Record<string, unknown>), forgotten: true };
+        db.prepare('UPDATE atoms SET is_active = 0, superseded_at = ?, meta = ? WHERE id = ?').run(
+          input.now ?? Date.now(),
+          JSON.stringify(meta),
+          result.claim.id,
+        );
+        removeAtomFts(db, result.claim.seq);
+        return { ...result, claim: atomFromRow(db.prepare('SELECT * FROM atoms WHERE id = ?').get(result.claim.id) as Row) };
+      });
+      return run();
+    },
+    scopeOverview(scopeKey: ScopeKey): LedgerScopeOverview {
+      const counts = scopeCounts(db, scopeKey);
+      const coverage = vectorCoverage(db, scopeKey);
+      const persona = personas.personaForSession(scopeKey);
+      return {
+        scopeKey,
+        activeClaims: counts.activeClaims,
+        totalAtoms: counts.totalAtoms,
+        activeAtoms: counts.activeAtoms,
+        coreBlocks: counts.coreBlocks,
+        vectorizedAtoms: coverage.vectorized,
+        vectorEligibleAtoms: coverage.eligible,
+        vectorCoverage: coverage.ratio,
+        ...(persona ? { persona: { id: persona.id, name: persona.name } } : {}),
+      };
+    },
+    scopeHealth(scopeKey: ScopeKey): LedgerScopeHealth {
+      const counts = scopeCounts(db, scopeKey);
+      const coverage = vectorCoverage(db, scopeKey);
+      const members = Number(
+        (db.prepare('SELECT COUNT(*) AS c FROM member_aliases WHERE scope_key = ?').get(scopeKey) as { c: number }).c,
+      );
+      const persona = personas.personaForSession(scopeKey);
+      return {
+        scopeKey,
+        generatedAt: Date.now(),
+        kinds: counts.kinds,
+        totalAtoms: counts.totalAtoms,
+        activeAtoms: counts.activeAtoms,
+        activeClaims: counts.activeClaims,
+        coreBlocks: counts.coreBlocks,
+        vectorizedAtoms: coverage.vectorized,
+        vectorEligibleAtoms: coverage.eligible,
+        pendingVectors: coverage.pending,
+        vectorCoverage: coverage.ratio,
+        members,
+        ...(persona ? { persona: { id: persona.id, name: persona.name } } : {}),
+      };
+    },
+    listGroupMembers(scopeKey: ScopeKey): MemberAliasRecord[] {
+      if (!String(scopeKey).includes(':group:')) return [];
+      const rows = db
+        .prepare(
+          `SELECT uid, scope_key, alias, visibility, first_seen, last_seen
+           FROM member_aliases WHERE scope_key = ? ORDER BY last_seen DESC LIMIT 500`,
+        )
+        .all(scopeKey) as Array<Record<string, unknown>>;
+      return rows.map((row) => ({
+        uid: String(row.uid),
+        scopeKey: String(row.scope_key) as ScopeKey,
+        alias: String(row.alias),
+        visibility: 'group_shared' as const,
+        firstSeen: Number(row.first_seen),
+        lastSeen: Number(row.last_seen),
+      }));
+    },
+    grantGroupMembership(input) { privacy.grantMembership(input); },
+    withdrawGroupMembership(uid, groupScopeKey) { return privacy.revokeMembership(uid, groupScopeKey); },
+    coreBlocks: blocks,
+    personas,
+    privacy,
+  };
+}

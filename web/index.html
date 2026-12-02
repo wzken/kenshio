@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kenshio 栞汐 · 控制台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%230d9488'/%3E%3Cstop offset='1' stop-color='%230f172a'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-size='17' font-weight='700' fill='%23f8fafc'%3E%E6%B1%90%3C/text%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/theme.css" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('kenshio_theme') === 'dark' ? 'dark' : 'light';
+        document.documentElement.dataset.theme = t;
+        document.documentElement.classList.toggle('dark', t === 'dark');
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body class="bg-[#f6f8fb] text-slate-900 dark:bg-[#080b12] dark:text-slate-100 antialiased selection:bg-teal-600/20 selection:text-teal-950 dark:selection:bg-teal-400/25 dark:selection:text-teal-100">
+  <div id="root"></div>
+  <script type="module" src="/src/main.tsx"></script>
+  <script>
+    (function () {
+      var bridgeSecurity = {
+        activeExtPlugin: '',
+        snapshotActions: {
+          title: '历史/回滚',
+          createLabel: '立即快照',
+          rollbackLabel: '回滚此版本',
+          endpoints: ['/snapshots', '/snapshot', '/rollback'],
+          extHeader: 'X-Kenshio-Ext-Plugin',
+        },
+        resolveExtApiUrl(subPath) {
+          if (!this.activeExtPlugin) {
+            throw new Error('Forbidden: no active extension plugin');
+          }
+          const raw = String(subPath ?? '');
+          const qIdx = raw.indexOf('?');
+          const pathPart = (qIdx >= 0 ? raw.slice(0, qIdx) : raw).replace(/^\/+/, '');
+          const queryPart = qIdx >= 0 ? raw.slice(qIdx) : '';
+          if (/\.\.|\\|%2e|%2f|%5c|#/i.test(pathPart)) {
+            throw new Error('Forbidden: invalid extension API path');
+          }
+          const expectedPrefix = '/api/ext/' + encodeURIComponent(this.activeExtPlugin) + '/';
+          const candidate = expectedPrefix + pathPart + queryPart;
+          const resolved = new URL(candidate, location.origin);
+          if (resolved.origin !== location.origin || !resolved.pathname.startsWith(expectedPrefix)) {
+            throw new Error('Forbidden: extension API path escapes plugin scope');
+          }
+          return resolved.pathname + resolved.search;
+        },
+        async handleBridgeMessage(msg) {
+          if (msg && msg.type === 'download') {
+            return { header: 'X-Kenshio-Ext-Plugin' };
+          }
+          return null;
+        },
+      };
+      if (typeof window !== 'undefined') {
+        window.__kenshioBridgeContract = bridgeSecurity;
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,513 @@
+import * as React from 'react';
+import { BadgeCheck, FlaskConical, Pencil, Plus, RefreshCw, Sparkles, Trash2, UserRound } from 'lucide-react';
+import { Badge, Button, EmptyState, Input, Modal, Select, Textarea } from '../../components/ui/coss';
+import { extApi } from '../../lib/ext-api';
+import { api, errorCopy } from '../../lib/utils';
+import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection, fmtTime } from './shared';
+
+interface Persona {
+  id: string;
+  name: string;
+  body: string;
+  revision: number;
+  updatedAt?: number;
+}
+
+interface Proposal {
+  id: string;
+  personaId: string;
+  personaName?: string;
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled';
+  rationale?: string;
+  blockContent?: string;
+  createdAt?: number;
+  decidedAt?: number;
+}
+
+interface LearnedFeature {
+  id: string;
+  scopeKey: string;
+  goal?: string;
+  confidence?: number;
+  generatedAt?: number;
+  sampleCount?: number;
+  summary?: string;
+  review?: string;
+}
+
+interface LearnSummary {
+  ok?: boolean;
+  error?: string;
+  disabled?: boolean;
+  totalSamples?: number;
+  byScope?: Array<{ scopeKey: string; samples: number }>;
+  features?: LearnedFeature[];
+}
+
+interface ScopeRow {
+  scopeKey: string;
+  atoms?: number;
+}
+
+const STATUS_LABEL: Record<string, string> = {
+  pending: '待审批',
+  approved: '已批准',
+  rejected: '已拒绝',
+  cancelled: '已取消',
+};
+
+export function PersonaCenterView({ pluginName }: { pluginName: string }) {
+  const [proposals, setProposals] = React.useState<Proposal[]>([]);
+  const [personas, setPersonas] = React.useState<Persona[]>([]);
+  const [learn, setLearn] = React.useState<LearnSummary>({});
+  const [scopes, setScopes] = React.useState<ScopeRow[]>([]);
+  const [status, setStatus] = React.useState('pending');
+  const [learnScope, setLearnScope] = React.useState('');
+  const [bindScope, setBindScope] = React.useState('');
+  const [bindPersonaId, setBindPersonaId] = React.useState('');
+  const [loading, setLoading] = React.useState(true);
+  const [busy, setBusy] = React.useState('');
+  const [error, setError] = React.useState('');
+  const [personaModal, setPersonaModal] = React.useState<'create' | 'edit' | null>(null);
+  const [personaForm, setPersonaForm] = React.useState({ id: '', name: '', body: '' });
+  const [deciding, setDeciding] = React.useState<{ proposal: Proposal; decision: 'approve' | 'reject' } | null>(null);
+
+  const load = React.useCallback(async () => {
+    setLoading(true);
+    try {
+      const [proposalData, personaData, scopeData, learnData] = await Promise.all([
+        extApi<{ proposals?: Proposal[] }>(pluginName, 'GET', `proposals?limit=50${status ? `&status=${status}` : ''}`),
+        extApi<{ personas?: Persona[]; bindings?: unknown }>(pluginName, 'GET', 'personas'),
+        api<{ scopes?: ScopeRow[] }>('GET', '/api/cognitive/scopes').catch(() => ({ scopes: [] as ScopeRow[] })),
+        extApi<LearnSummary>(pluginName, 'GET', `learn/summary${learnScope ? `?scopeKey=${encodeURIComponent(learnScope)}` : ''}`).catch((err: unknown) => ({
+          ok: false,
+          error: errorCopy('人格学习摘要读取失败', '可稍后重试', err),
+        })),
+      ]);
+      setProposals(Array.isArray(proposalData.proposals) ? proposalData.proposals : []);
+      setPersonas(Array.isArray(personaData.personas) ? personaData.personas : []);
+      setScopes(Array.isArray(scopeData.scopes) ? scopeData.scopes : []);
+      setLearn(learnData ?? {});
+      setError('');
+      if (!bindPersonaId && personaData.personas?.length) setBindPersonaId(personaData.personas[0]!.id);
+    } catch (err) {
+      setError(errorCopy('人格中心加载失败', '请刷新后重试', err));
+    } finally {
+      setLoading(false);
+    }
+  }, [bindPersonaId, learnScope, pluginName, status]);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  const decide = async () => {
+    if (!deciding) return;
+    setBusy(`decide-${deciding.proposal.id}`);
+    try {
+      const result = await extApi<{ ok?: boolean; error?: string }>(
+        pluginName,
+        'POST',
+        `proposals/${encodeURIComponent(deciding.proposal.id)}/decide`,
+        { decision: deciding.decision, note: deciding.decision === 'approve' ? 'webui approve' : 'webui reject' },
+      );
+      if (result.ok === false) {
+        setError(result.error || '裁决失败');
+        return;
+      }
+      setDeciding(null);
+      await load();
+    } catch (err) {
+      setError(errorCopy('裁决失败', '请刷新提案后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const rollback = async (proposal: Proposal) => {
+    setBusy(`rollback-${proposal.id}`);
+    try {
+      const result = await extApi<{ ok?: boolean; error?: string }>(
+        pluginName,
+        'POST',
+        `proposals/${encodeURIComponent(proposal.id)}/rollback`,
+        {},
+      );
+      if (result.ok === false) setError(result.error || '回滚失败');
+      await load();
+    } catch (err) {
+      setError(errorCopy('回滚失败', '请刷新后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const savePersona = async () => {
+    if (!personaForm.name.trim() || !personaForm.body.trim()) {
+      setError('人格名称与正文不能为空');
+      return;
+    }
+    setBusy('save-persona');
+    try {
+      const result = await extApi<{ ok?: boolean; error?: string }>(pluginName, 'POST', 'personas', {
+        ...(personaForm.id ? { id: personaForm.id } : {}),
+        name: personaForm.name.trim(),
+        body: personaForm.body,
+      });
+      if (result.ok === false) {
+        setError(result.error || '保存人格失败');
+        return;
+      }
+      setPersonaModal(null);
+      await load();
+    } catch (err) {
+      setError(errorCopy('保存人格失败', '请检查 ID 与长度后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const bind = async () => {
+    if (!bindScope.trim() || !bindPersonaId) {
+      setError('请选择作用域与人格');
+      return;
+    }
+    setBusy('bind');
+    try {
+      const result = await extApi<{ ok?: boolean; error?: string }>(pluginName, 'POST', 'personas/bind', {
+        scopeKey: bindScope.trim(),
+        personaId: bindPersonaId,
+        boundBy: 'persona-center-react',
+      });
+      if (result.ok === false) {
+        setError(result.error || '绑定失败');
+        return;
+      }
+      await load();
+    } catch (err) {
+      setError(errorCopy('绑定失败', '请检查作用域格式后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const runLearn = async () => {
+    if (!learnScope) {
+      setError('请选择要学习的群聊作用域');
+      return;
+    }
+    setBusy('learn');
+    try {
+      const result = await extApi<{ ok?: boolean; message?: string; error?: string }>(
+        pluginName,
+        'POST',
+        'learn',
+        { scopeKey: learnScope },
+      );
+      if (result.ok === false) setError(result.error || result.message || '特征学习失败');
+      await load();
+    } catch (err) {
+      setError(errorCopy('特征学习失败', '请检查模型配置或稍后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const propose = async (feature: LearnedFeature) => {
+    setBusy(`propose-${feature.id}`);
+    try {
+      const result = await extApi<{ ok?: boolean; message?: string; error?: string }>(
+        pluginName,
+        'POST',
+        'learn/propose',
+        { featureId: feature.id },
+      );
+      if (result.ok === false) setError(result.error || result.message || '提交提案失败');
+      await load();
+    } catch (err) {
+      setError(errorCopy('提交提案失败', '请确认人格演化插件已启用', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const deleteFeature = async (feature: LearnedFeature) => {
+    setBusy(`feature-${feature.id}`);
+    try {
+      await extApi(pluginName, 'DELETE', `learn/features/${encodeURIComponent(feature.id)}`);
+      await load();
+    } catch (err) {
+      setError(errorCopy('删除特征失败', '请稍后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const clearSamples = async () => {
+    setBusy('clear-samples');
+    try {
+      await extApi(pluginName, 'POST', 'learn/samples/clear', learnScope ? { scopeKey: learnScope } : {});
+      await load();
+    } catch (err) {
+      setError(errorCopy('清空样本失败', '请稍后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const pendingCount = proposals.filter((proposal) => proposal.status === 'pending').length;
+  const features = Array.isArray(learn.features) ? learn.features : [];
+
+  return (
+    <>
+      <ExtPageHeader
+        icon={<FlaskConical className="size-4.5" />}
+        title="人格演化与学习"
+        description="提案审批、红绿 Diff 与群聊风格学习；批准前不会修改当前人设。"
+        actions={
+          <>
+            <Button variant="outline" size="sm" loading={loading} onClick={() => void load()}>
+              <RefreshCw className="size-3.5" />
+              刷新
+            </Button>
+            <Button
+              variant="brand"
+              size="sm"
+              onClick={() => {
+                setPersonaForm({ id: '', name: '', body: '' });
+                setPersonaModal('create');
+              }}
+            >
+              <Plus className="size-3.5" />
+              新建人格
+            </Button>
+          </>
+        }
+      />
+
+      <ExtError message={error} onRetry={() => void load()} />
+
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <ExtKpi label="待审批提案" value={pendingCount} detail={`当前筛选 ${proposals.length} 条`} tone={pendingCount ? 'warning' : 'success'} />
+        <ExtKpi label="已捕获特征" value={features.length} detail={`${learn.totalSamples ?? 0} 条学习样本`} tone="info" />
+        <ExtKpi label="人格总数" value={personas.length} detail={`${scopes.length} 个可绑定作用域`} />
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <ExtSection
+          title="演化提案"
+          description="批准会立即应用一次并记录回滚快照。"
+          actions={
+            <Select value={status} onChange={(event) => setStatus(event.target.value)} selectSize="sm" wrapperClassName="w-32">
+              <option value="pending">待审批</option>
+              <option value="approved">已批准</option>
+              <option value="rejected">已拒绝</option>
+              <option value="">全部</option>
+            </Select>
+          }
+        >
+          {loading && proposals.length === 0 ? (
+            <ExtLoading />
+          ) : proposals.length === 0 ? (
+            <EmptyState icon={<Sparkles className="size-4.5" />} title="没有提案" description="学习特征后可生成人格演化提案。" />
+          ) : (
+            <div className="space-y-2">
+              {proposals.map((proposal) => (
+                <article key={proposal.id} className="rounded-xl border border-black/[0.07] px-3.5 py-3 dark:border-white/[0.08]">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-mono text-[11px] text-zinc-500">{proposal.id}</span>
+                    <Badge
+                      variant={proposal.status === 'pending' ? 'warning' : proposal.status === 'approved' ? 'success' : 'destructive'}
+                    >
+                      {STATUS_LABEL[proposal.status] ?? proposal.status}
+                    </Badge>
+                    <Badge variant="outline">{proposal.personaName || proposal.personaId}</Badge>
+                    {proposal.createdAt && <span className="text-[11px] text-zinc-500">{fmtTime(proposal.createdAt)}</span>}
+                  </div>
+                  <p className="mt-1.5 text-[12.5px] text-zinc-600 dark:text-zinc-300">{proposal.rationale || '（无理由）'}</p>
+                  {proposal.blockContent && (
+                    <pre className="mt-2 max-h-32 overflow-y-auto whitespace-pre-wrap break-words rounded-lg bg-zinc-50 p-2 font-mono text-[11.5px] text-zinc-700 dark:bg-white/[0.03] dark:text-zinc-300">
+                      {proposal.blockContent}
+                    </pre>
+                  )}
+                  {proposal.status === 'pending' && (
+                    <div className="mt-2 flex gap-1.5">
+                      <Button variant="success" size="xs" loading={busy === `decide-${proposal.id}`} onClick={() => setDeciding({ proposal, decision: 'approve' })}>
+                        <BadgeCheck className="size-3.5" />
+                        批准
+                      </Button>
+                      <Button variant="outline" size="xs" onClick={() => setDeciding({ proposal, decision: 'reject' })}>
+                        拒绝
+                      </Button>
+                    </div>
+                  )}
+                  {proposal.status === 'approved' && (
+                    <Button variant="outline" size="xs" className="mt-2" loading={busy === `rollback-${proposal.id}`} onClick={() => void rollback(proposal)}>
+                      回滚到应用前
+                    </Button>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </ExtSection>
+
+        <div className="space-y-4">
+          <ExtSection
+            title="人格设定"
+            description="点击编辑正文；绑定后该作用域使用对应人格。"
+            actions={<Badge variant="outline">{personas.length} 个</Badge>}
+          >
+            {personas.length === 0 ? (
+              <EmptyState icon={<UserRound className="size-4.5" />} title="还没有人格" description="创建一个基础人格后再绑定到会话。" />
+            ) : (
+              <div className="space-y-1.5">
+                {personas.map((persona) => (
+                  <div key={persona.id} className="flex items-center justify-between gap-2 rounded-xl border border-black/[0.06] px-3 py-2 dark:border-white/[0.07]">
+                    <div className="min-w-0">
+                      <div className="truncate text-[13px] font-medium text-zinc-800 dark:text-zinc-100">{persona.name}</div>
+                      <div className="font-mono text-[11px] text-zinc-500">rev {persona.revision} · {persona.id}</div>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        setPersonaForm({ id: persona.id, name: persona.name, body: persona.body });
+                        setPersonaModal('edit');
+                      }}
+                    >
+                      <Pencil className="size-3.5" />
+                      编辑
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="space-y-2 rounded-xl border border-dashed border-black/[0.08] p-3 dark:border-white/[0.1]">
+              <div className="text-[12px] font-medium text-zinc-600 dark:text-zinc-300">绑定到作用域</div>
+              <Input className="font-mono" placeholder="qq:group:123456" value={bindScope} onChange={(event) => setBindScope(event.target.value)} />
+              {scopes.length > 0 && (
+                <Select value="" onChange={(event) => setBindScope(event.target.value)} selectSize="sm">
+                  <option value="">从已授权作用域选择</option>
+                  {scopes.map((scope) => <option key={scope.scopeKey} value={scope.scopeKey}>{scope.scopeKey}</option>)}
+                </Select>
+              )}
+              <Select value={bindPersonaId} onChange={(event) => setBindPersonaId(event.target.value)} selectSize="sm">
+                <option value="">选择人格</option>
+                {personas.map((persona) => <option key={persona.id} value={persona.id}>{persona.name}</option>)}
+              </Select>
+              <Button variant="outline" size="sm" loading={busy === 'bind'} onClick={() => void bind()}>绑定人格</Button>
+            </div>
+          </ExtSection>
+
+          <ExtSection
+            title="风格学习"
+            description={learn.disabled ? learn.error || '人格学习插件未启用。' : `最少 ${learn.totalSamples ?? 0} 条样本`}
+            actions={<Badge variant="outline">{features.length} 条特征</Badge>}
+          >
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="min-w-[220px] flex-1 space-y-1 text-[12px] font-medium">
+                <span>学习作用域</span>
+                <Select value={learnScope} onChange={(event) => setLearnScope(event.target.value)} selectSize="sm">
+                  <option value="">全部 / 未指定</option>
+                  {learn.byScope?.map((row) => (
+                    <option key={row.scopeKey} value={row.scopeKey}>{row.scopeKey}（{row.samples}）</option>
+                  ))}
+                  {scopes.filter((scope) => !learn.byScope?.some((row) => row.scopeKey === scope.scopeKey)).map((scope) => (
+                    <option key={scope.scopeKey} value={scope.scopeKey}>{scope.scopeKey}</option>
+                  ))}
+                </Select>
+              </div>
+              <Button variant="brand" size="sm" loading={busy === 'learn'} onClick={() => void runLearn()}>开始学习</Button>
+              <Button variant="outline" size="sm" loading={busy === 'clear-samples'} onClick={() => void clearSamples()}>清空样本</Button>
+            </div>
+            {features.length === 0 ? (
+              <p className="py-4 text-center text-[13px] text-zinc-500 dark:text-zinc-400">还没有捕获到风格特征。</p>
+            ) : (
+              <div className="space-y-2">
+                {features.map((feature) => (
+                  <article key={feature.id} className="rounded-xl border border-black/[0.06] px-3 py-2.5 dark:border-white/[0.07]">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Badge variant="info" size="xs">{feature.scopeKey}</Badge>
+                      <span className="text-[11px] text-zinc-500">置信度 {Number(feature.confidence ?? 0).toFixed(2)}</span>
+                      <span className="text-[11px] text-zinc-500">{feature.sampleCount ?? 0} 样本</span>
+                      {feature.generatedAt && <span className="text-[11px] text-zinc-500">{fmtTime(feature.generatedAt)}</span>}
+                    </div>
+                    <p className="mt-1 text-[12.5px] text-zinc-700 dark:text-zinc-300">{feature.summary || feature.goal || '—'}</p>
+                    <div className="mt-2 flex gap-1.5">
+                      <Button variant="outline" size="xs" loading={busy === `propose-${feature.id}`} onClick={() => void propose(feature)}>
+                        生成提案
+                      </Button>
+                      <Button variant="ghost" size="xs" loading={busy === `feature-${feature.id}`} onClick={() => void deleteFeature(feature)}>
+                        <Trash2 className="size-3.5 text-red-500" />
+                        删除
+                      </Button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
+          </ExtSection>
+        </div>
+      </div>
+
+      <Modal
+        open={Boolean(personaModal)}
+        onOpenChange={(open) => { if (!open) setPersonaModal(null); }}
+        title={personaModal === 'edit' ? '编辑人格' : '新建人格'}
+        description="人格正文会进入系统提示；建议保留受控区块结构。"
+        size="lg"
+        footer={
+          <>
+            <Button variant="outline" size="sm" onClick={() => setPersonaModal(null)}>取消</Button>
+            <Button variant="brand" size="sm" loading={busy === 'save-persona'} onClick={() => void savePersona()}>保存</Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="space-y-1 text-[12px] font-medium">
+              <span>人格 ID（新建可留空）</span>
+              <Input className="font-mono" value={personaForm.id} disabled={personaModal === 'edit'} onChange={(event) => setPersonaForm({ ...personaForm, id: event.target.value })} />
+            </label>
+            <label className="space-y-1 text-[12px] font-medium">
+              <span>名称</span>
+              <Input value={personaForm.name} onChange={(event) => setPersonaForm({ ...personaForm, name: event.target.value })} />
+            </label>
+          </div>
+          <label className="space-y-1 text-[12px] font-medium">
+            <span>人格正文</span>
+            <Textarea rows={14} className="font-mono text-[12px]" value={personaForm.body} onChange={(event) => setPersonaForm({ ...personaForm, body: event.target.value })} />
+          </label>
+        </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(deciding)}
+        onOpenChange={(open) => { if (!open) setDeciding(null); }}
+        title={deciding?.decision === 'approve' ? '批准并应用提案？' : '拒绝提案？'}
+        description={deciding ? `${deciding.proposal.id} · ${deciding.proposal.personaName || deciding.proposal.personaId}` : undefined}
+        size="sm"
+        footer={
+          <>
+            <Button variant="outline" size="sm" onClick={() => setDeciding(null)}>取消</Button>
+            <Button
+              variant={deciding?.decision === 'approve' ? 'success' : 'destructive'}
+              size="sm"
+              loading={Boolean(deciding && busy === `decide-${deciding.proposal.id}`)}
+              onClick={() => void decide()}
+            >
+              {deciding?.decision === 'approve' ? '批准并应用' : '拒绝'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] leading-relaxed text-zinc-600 dark:text-zinc-300">
+          {deciding?.decision === 'approve'
+            ? '批准后会立即修改人格正文并保存演化前快照，可在提案列表回滚。'
+            : '拒绝不会修改人格正文。'}
+        </p>
+      </Modal>
+    </>
+  );
+}

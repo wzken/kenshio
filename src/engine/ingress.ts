@@ -1,0 +1,225 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  Context,
+  InboundMedia,
+  InboundMessage,
+  PipelineService,
+  PlatformManager,
+  ReplyContent,
+  UnifiedMessageEvent,
+} from '../contracts.ts';
+import type { TurnRunner } from './turn-runner.ts';
+
+/**
+ * 入站统一入口。
+ *
+ * 顺序（不可调换）：
+ * 1. `pipeline.handleControl`：SafetyGate → 斜杠直通（0-token，不写 atoms）；
+ * 2. `platform.ingest`：幂等/自回环/媒体校验（单点防护）；
+ * 3. `platform.onInbound → deliver → runner.submit`：进入 8 节点状态图。
+ *
+ * v2.1.11 起 v1 `pipeline.dispatch` 已删除：入站只有这一条主链，没有双轨回滚。
+ */
+
+export interface IngressOptions {
+  ctx: Context;
+  platform: PlatformManager;
+  pipeline: PipelineService;
+  runner: TurnRunner;
+  /** 单条消息最多携带的媒体数（防止一条消息拖垮富化预算）。 */
+  maxMediaPerMessage?: number;
+  log?: { info(message: string): void; warn(message: string, error?: unknown): void };
+}
+
+export interface Ingress {
+  submit(event: UnifiedMessageEvent): Promise<void>;
+  /** 交给 `platform.onInbound` 注册；由 ingest 在通过校验后调用。 */
+  deliver(inbound: InboundMessage): Promise<void>;
+}
+
+const DEFAULT_MAX_MEDIA = 4;
+
+function tailAfterColon(sessionId: string): string | undefined {
+  const idx = sessionId.lastIndexOf(':');
+  return idx >= 0 && idx < sessionId.length - 1 ? sessionId.slice(idx + 1) : undefined;
+}
+
+function toOutbound(content: ReplyContent): { text?: string; images?: string[] } {
+  if (typeof content === 'string') return { text: content };
+  return {
+    ...(content.text ? { text: content.text } : {}),
+    ...(content.images?.length ? { images: [...content.images] } : {}),
+  };
+}
+
+type InboundMediaLike = InboundMedia & {
+  name?: string;
+  kind?: 'image' | 'audio' | 'video' | 'file';
+};
+
+function safeFileName(name: string): string {
+  const base = name.split(/[\\/]/).pop()?.trim() ?? '';
+  return base.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 200) || '未命名文件';
+}
+
+function extOfName(name: string): string | undefined {
+  const match = /\.([a-zA-Z0-9]{1,8})$/.exec(name);
+  return match?.[1]?.toLowerCase();
+}
+
+/** 适配器事件 → 平台入站媒体（图片只带 URL；语音可带 URL 或转码后的字节）。 */
+function mediaFromEvent(event: UnifiedMessageEvent, limit: number): InboundMedia[] {
+  const media: InboundMediaLike[] = [];
+  for (const image of event.images ?? []) {
+    if (media.length >= limit) break;
+    // 表情包线索必须原样透传到 MediaVault：丢了它就只能靠 Vision 单点判定。
+    const memeHint = {
+      ...(image.isAnimatedMeme === true ? { isAnimatedMeme: true } : {}),
+      ...(image.summary ? { summary: image.summary } : {}),
+      ...(image.sourceKind ? { sourceKind: image.sourceKind } : {}),
+    };
+    if (image.data?.byteLength) {
+      media.push({
+        data: image.data,
+        ...(image.mime ? { mime: image.mime } : {}),
+        ...(image.ext ? { ext: image.ext } : {}),
+        ...memeHint,
+      });
+      continue;
+    }
+    const url = image.url?.trim();
+    if (!url || !/^https?:\/\//i.test(url)) continue;
+    media.push({ url, ...memeHint });
+  }
+  for (const audio of event.audios ?? []) {
+    if (media.length >= limit) break;
+    if (audio.data?.byteLength || audio.url) media.push(audio);
+  }
+  for (const file of event.files ?? []) {
+    if (media.length >= limit) break;
+    if (!file.data?.byteLength) continue;
+    const name = safeFileName(file.name);
+    const ext = extOfName(name);
+    media.push({
+      data: file.data,
+      ...(file.mime ? { mime: file.mime } : {}),
+      ...(ext ? { ext } : {}),
+      kind: 'file',
+      name,
+    });
+  }
+  return media;
+}
+
+/** 兜底：当 ingest 由内核以外的路径直接调用时，用 InboundMessage 合成最小事件。 */
+function eventFromInbound(inbound: InboundMessage, platform: PlatformManager): UnifiedMessageEvent {
+  const parts = String(inbound.scopeKey).split(':');
+  const chatType = inbound.chatType;
+  const targetId = parts.slice(2).join(':') || inbound.targetId;
+  const sessionId = chatType === 'group' ? `group:${targetId}` : `private:${inbound.senderId}`;
+  const media = inbound.media as InboundMediaLike[];
+  const isAudio = (item: InboundMediaLike): boolean => {
+    const mime = item.mime?.toLowerCase() ?? '';
+    const ext = item.ext?.toLowerCase() ?? '';
+    return mime.startsWith('audio/') || ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'amr', 'silk'].includes(ext);
+  };
+  const images = media
+    .filter((item) => item.kind !== 'file' && Boolean(item.url) && !isAudio(item))
+    .map((item) => ({ url: item.url! }));
+  const audios = media.filter((item) => item.kind !== 'file' && isAudio(item));
+  const files = media
+    .filter((item) => item.kind === 'file' && Boolean(item.data?.byteLength))
+    .map((item) => {
+      const ext = item.ext?.trim().toLowerCase();
+      const name = safeFileName(item.name ?? (ext ? `文件.${ext}` : '未命名文件'));
+      return {
+        name,
+        data: item.data!,
+        ...(item.mime ? { mime: item.mime } : {}),
+      };
+    });
+  return {
+    platform: inbound.adapterId,
+    chatType,
+    sessionId,
+    ...(chatType === 'group' ? { groupId: targetId } : {}),
+    messageId: inbound.messageId,
+    senderId: inbound.senderId,
+    senderName: inbound.senderName ?? inbound.senderId,
+    ...(inbound.senderRole ? { senderRole: inbound.senderRole } : {}),
+    isAtBot: true,
+    isReplyToBot: false,
+    text: inbound.text,
+    ...(inbound.replyToId ? { replyToId: inbound.replyToId } : {}),
+    ...(inbound.forwardIds?.length ? { forwardIds: [...inbound.forwardIds] } : {}),
+    ...(images.length > 0 ? { images } : {}),
+    ...(audios.length > 0 ? { audios } : {}),
+    ...(files.length > 0 ? { files } : {}),
+    ...(inbound.raw !== undefined ? { raw: inbound.raw } : {}),
+    reply: async (content) => {
+      await platform.deliver({ scopeKey: inbound.scopeKey, content: toOutbound(content) });
+    },
+  };
+}
+
+export function createIngress(options: IngressOptions): Ingress {
+  const { ctx, platform, pipeline, runner } = options;
+  const maxMedia = Math.max(0, Math.floor(options.maxMediaPerMessage ?? DEFAULT_MAX_MEDIA));
+  const warn = (message: string, error?: unknown): void =>
+    options.log?.warn(message, error) ?? console.warn(`[ingress] ${message}`, error ?? '');
+  /** ingest 在返回前会同步调用 deliver，用它把"原始事件"带给状态图（保留 isAtBot/onProgress）。 */
+  const inflight = new Map<string, UnifiedMessageEvent>();
+  const keyOf = (adapterId: string, messageId: string): string => `${adapterId}:${messageId}`;
+
+  return {
+    async submit(event: UnifiedMessageEvent): Promise<void> {
+      // 0) 入站净化：必须在落账/工作记忆/模型上下文之前完成，否则清洗只作用于副本，
+      //    atoms、近期现场窗与当前刺激仍会带出伪造标记（ext-qq-sense 的反欺骗边界）。
+      ctx.emit('bot/inbound-sanitize', event);
+      // 1) 控制面：斜杠 / SafetyGate 命中即消费，绝不写 atoms。
+      if (await pipeline.handleControl(event)) return;
+
+      const messageId = event.messageId ?? `syn-${randomUUID().slice(0, 12)}`;
+      // 与 scopeKeyOf 保持同一规则：私聊回包目标以 sessionId 为准（WebChat 会话可自定义）。
+      const targetId = event.chatType === 'group'
+        ? event.groupId ?? tailAfterColon(event.sessionId) ?? 'unknown'
+        : tailAfterColon(event.sessionId) || event.senderId;
+      const base = {
+        adapterId: event.platform,
+        chatType: event.chatType,
+        targetId,
+        messageId,
+        senderId: event.senderId,
+        ...(event.senderName ? { senderName: event.senderName } : {}),
+        ...(event.senderRole ? { senderRole: event.senderRole } : {}),
+        text: event.text,
+        ...(event.replyToId ? { replyToId: event.replyToId } : {}),
+        ...(event.forwardIds?.length ? { forwardIds: [...event.forwardIds] } : {}),
+        ...(event.raw !== undefined ? { raw: event.raw } : {}),
+      };
+      const media = mediaFromEvent(event, maxMedia);
+      inflight.set(keyOf(event.platform, messageId), event);
+      try {
+        const outcome = await platform.ingest({ ...base, media });
+        const rejectReason = outcome.accepted ? '' : String(outcome.reason ?? 'unknown');
+        if (!outcome.accepted) {
+          warn(`入站被拒：${rejectReason}（session=${event.sessionId}）`);
+        }
+      } finally {
+        inflight.delete(keyOf(event.platform, messageId));
+      }
+    },
+
+    async deliver(inbound: InboundMessage): Promise<void> {
+      const key = keyOf(inbound.adapterId, inbound.messageId);
+      const event = inflight.get(key) ?? eventFromInbound(inbound, platform);
+      try {
+        await runner.submit(event, inbound);
+      } catch (err) {
+        // 单条消息失败不得让 ingest 拒绝（否则适配器会当作入站错误重试），但必须可观测：
+        // 至少输出含 messageId 的 warn，避免"消息已记账却没有任何回复"静默消失。
+        warn(`turn runner 失败（消息已记账）: ${inbound.messageId}`, err);
+      }
+    },
+  };
+}

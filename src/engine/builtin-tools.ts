@@ -1,0 +1,433 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  ApprovalOutcome,
+  BuiltinToolOptions,
+  BuiltinToolRegistry,
+  BuiltinToolResult,
+  MediaAsset,
+  MediaVault,
+  ReplyContent,
+  ToolCallContext,
+  ToolSpec,
+  UnifiedMessageEvent,
+  Visibility,
+} from '../contracts.ts';
+import { indexAtomFts } from '../ledger/indexes.ts';
+import { applySupersede } from '../ledger/supersede.ts';
+import { scopeKeyOf, viewerOf as viewerOfEvent } from './scope.ts';
+
+/** 四个常驻工具（按 name 排序后进入 Segment 1 稳态前缀）。 */
+export const BUILTIN_TOOL_NAMES = [
+  'memory_recall',
+  'memory_save',
+  'memory_supersede',
+  'send_meme',
+] as const;
+
+/** 非常驻按需工具：只在模型明确需要读取入站文件时调用。 */
+export const BUILTIN_ONDEMAND_TOOL_NAMES = ['read_inbound_file'] as const;
+
+type Args = Record<string, unknown>;
+
+function str(args: Args, key: string): string | undefined {
+  const value = args[key];
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function viewerOf(event: UnifiedMessageEvent) {
+  // 统一由 scope.ts 派生：sessionId（`group:<gid>`）绝不能当 scopeKey 用。
+  return viewerOfEvent(event);
+}
+
+function visibilityOf(event: UnifiedMessageEvent): Visibility {
+  return event.chatType === 'group' ? 'group_shared' : 'private';
+}
+
+function truncate(
+  content: string | ReplyContent,
+  maxChars: number,
+): { content: string | ReplyContent; truncated: boolean } {
+  if (typeof content !== 'string') return { content, truncated: false };
+  if (content.length <= maxChars) return { content, truncated: false };
+  return { content: content.slice(0, maxChars), truncated: true };
+}
+
+/**
+ * 常驻工具的 description 直接进 Segment 1 稳态前缀：模型靠它判断"什么时候该用"，
+ * 所以必须写清触发场景与参数含义，不能是「内核常驻工具 xxx」这种无信息模板。
+ * 参数 schema 属于对外契约（下游有测试与 schema 校验），这里只改描述。
+ */
+const DESCRIPTIONS: Record<string, string> = {
+  memory_recall:
+    '检索长期记忆：跨会话保存的用户事实、偏好、称呼、长期目标与过往约定，也可以查群里的重要信息。' +
+    '当用户问「你还记得……」、需要用到当前上下文之外的信息，或要核对过去说过的事实/偏好时调用。' +
+    'query 用自然语言写清关键实体与主题（例：「小明的猫叫什么」「上次约定的截止时间」），不要只给一个泛词；' +
+    'limit 是返回条数，默认 8，命中太多时先收窄 query，命中太少再适当调大。',
+  memory_save:
+    '把值得长期记住的稳定事实或偏好写进记忆（例：称呼、口味、作息、长期目标、双方约定）。' +
+    'subjectKey 是这条事实的主题键（例：「称呼」「喜欢的饮料」「时区」）：同一 subjectKey 后续可以用 memory_supersede 更新；' +
+    '省略 subjectKey 时按普通对话原文保存。只存稳定信息，不要存一次性闲聊、抱怨或临时状态，否则会污染长期记忆。',
+  memory_supersede:
+    '当旧事实被新事实取代时使用：写入新事实并让旧事实失效（例：用户换了工作、常去的店搬了、改了称呼）。' +
+    '必须同时给出 subjectKey（与旧事实相同的主题键）和 targetAtomId（被取代原子的 id，可先用 memory_recall 查到）；' +
+    '只在确认旧信息已经过期时使用，不要用它做普通保存。该工具管理员限定，执行会触发审批。',
+  send_meme:
+    '发送一张表情包图片，用来表达情绪或活跃气氛。必填 mood：1–3 个情绪/场景关键词（例：「开心」「无语」「猫」「晚安」）；' +
+    '可选 query：画面或梗的描述（例：「猫猫竖大拇指」「捂脸笑」），用于提高语义匹配度。' +
+    '不要每句话都发：只在情绪或气氛合适时偶尔使用，一轮对话最多一张、两次之间至少间隔一分钟；' +
+    '没搜到贴题的表情包时工具会返回失败，此时直接用纯文字回复，不要反复重试。',
+  read_inbound_file:
+    '读取用户随消息上传的通用文件（role=file）。assetId 来自入站文本里的 [文件 #assetId 名称 (大小)] 标签；' +
+    '只支持文本类文件（txt/md/json/csv/log/yaml/xml/html/代码等），二进制文件会返回保存信息而不是乱码。' +
+    '该工具强制经过隐私墙：只能读取当前会话可见的文件，跨群/私聊文件一律拒绝。',
+};
+
+const PARAMS: Record<string, ToolSpec['parameters']> = {
+  memory_recall: {
+    type: 'object',
+    properties: {
+      query: { type: 'string', description: '检索文本' },
+      limit: { type: 'number', description: '返回条数' },
+    },
+    required: ['query'],
+  },
+  memory_save: {
+    type: 'object',
+    properties: {
+      content: { type: 'string' },
+      subjectKey: { type: 'string' },
+    },
+    required: ['content'],
+  },
+  memory_supersede: {
+    type: 'object',
+    properties: {
+      content: { type: 'string' },
+      subjectKey: { type: 'string' },
+      targetAtomId: { type: 'string' },
+    },
+    required: ['content', 'subjectKey'],
+  },
+  send_meme: {
+    type: 'object',
+    properties: {
+      mood: {
+        type: 'string',
+        description: '1–3 个情绪/场景关键词，如「开心」「无语」「猫」「晚安」',
+      },
+      query: {
+        type: 'string',
+        description: '可选的画面或梗描述，用于提高语义匹配度',
+      },
+    },
+    required: ['mood'],
+  },
+  read_inbound_file: {
+    type: 'object',
+    properties: {
+      assetId: { type: 'string', description: '入站文件标签里的 assetId（sha256）' },
+      maxChars: { type: 'number', description: '最多返回字符数，默认 8000' },
+    },
+    required: ['assetId'],
+  },
+};
+
+function specOf(name: string): ToolSpec {
+  const resident = (BUILTIN_TOOL_NAMES as readonly string[]).includes(name);
+  return {
+    name,
+    description: DESCRIPTIONS[name] ?? name,
+    parameters: PARAMS[name]!,
+    resident,
+    scope: 'all',
+    ...(name === 'memory_supersede' ? { adminOnly: true } : {}),
+    // 直接持有 ToolSpec 的调用方无法绕过 registry 的权限/审批链。
+    async execute(): Promise<string> {
+      return '请通过 BuiltinToolRegistry 执行内核工具';
+    },
+  };
+}
+
+interface InboundFileReader {
+  readInboundFile(input: {
+    assetId: string;
+    viewer: ReturnType<typeof viewerOf>;
+  }): Promise<{ asset: MediaAsset; data: Uint8Array } | undefined>;
+}
+
+function inboundFileReader(media: MediaVault | undefined): InboundFileReader | undefined {
+  if (!media) return undefined;
+  const candidate = media as unknown as Partial<InboundFileReader>;
+  return typeof candidate.readInboundFile === 'function'
+    ? candidate as InboundFileReader
+    : undefined;
+}
+
+const TEXT_FILE_EXTS = new Set([
+  'txt', 'md', 'markdown', 'json', 'jsonl', 'csv', 'tsv', 'log', 'yaml', 'yml',
+  'xml', 'html', 'htm', 'css', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py',
+  'sh', 'sql', 'toml', 'ini', 'cfg', 'conf', 'env',
+]);
+
+function isTextFile(asset: MediaAsset): boolean {
+  if (asset.mime.startsWith('text/')) return true;
+  if (asset.mime === 'application/json' || asset.mime === 'application/xml') return true;
+  return TEXT_FILE_EXTS.has(asset.ext.toLowerCase());
+}
+
+function fileDisplayName(asset: MediaAsset): string {
+  return asset.caption?.trim() || `${asset.sha256.slice(0, 8)}.${asset.ext}`;
+}
+
+/** 两次发表情包之间的最小间隔：避免模型每轮都甩图刷屏（默认 60s，可由 options 覆盖）。 */
+const MEME_COOLDOWN_MS = 60_000;
+/** 每个作用域记住最近发过的几张，发送时优先换新的。 */
+const MEME_HISTORY_LIMIT = 3;
+/** 模块级：同一进程内多个 registry 实例共享冷却与去重历史。 */
+const memeCooldown = new Map<string, number>();
+const memeHistory = new Map<string, string[]>();
+/** 单轮上限：同一条入站事件（= 一轮对话）最多附带 1 张表情包。 */
+const memeTurnSent = new WeakSet<UnifiedMessageEvent>();
+
+/**
+ * 加权随机挑选：列表按顺序编号 0..n-1，权重 `1/(rank+1)`，越靠前越可能被选中。
+ * 纯函数，`random` 可注入以便测试确定性。
+ */
+export function pickWeighted<T>(list: readonly T[], random: () => number = Math.random): T | undefined {
+  if (list.length === 0) return undefined;
+  const weights = list.map((_, index) => 1 / (index + 1));
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  let cursor = random() * total;
+  for (let index = 0; index < list.length; index++) {
+    cursor -= weights[index]!;
+    if (cursor < 0) return list[index]!;
+  }
+  return list[list.length - 1];
+}
+
+export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinToolRegistry {
+  const maxChars = options.maxResultChars ?? 4000;
+  const memeCooldownMs = Math.max(0, Math.floor(options.memeCooldownMs ?? MEME_COOLDOWN_MS));
+  const tools = [...BUILTIN_TOOL_NAMES, ...BUILTIN_ONDEMAND_TOOL_NAMES].map(specOf);
+
+  async function askApproval(
+    name: string,
+    args: Args,
+    event: UnifiedMessageEvent,
+    signal: AbortSignal,
+    summary: string,
+  ): Promise<boolean> {
+    if (!options.approval) return false;
+    const outcome: ApprovalOutcome = await options.approval.request(
+      {
+        action: `tool:${name}`,
+        summary,
+        details: args,
+        sessionId: event.sessionId,
+        requesterId: event.senderId,
+      },
+      signal,
+    );
+    return outcome === 'allowed-once';
+  }
+
+  return {
+    tools,
+    get(name: string): ToolSpec | undefined {
+      return tools.find((tool) => tool.name === name);
+    },
+
+    async execute(name: string, args: Args, call: ToolCallContext): Promise<BuiltinToolResult> {
+      const spec = tools.find((tool) => tool.name === name);
+      if (!spec) return { ok: false, reason: '未知工具' };
+      const event = call.event;
+      if (!event) return { ok: false, reason: '缺少消息上下文' };
+
+      // 1) adminOnly / scope / PrivacyWall 必须先于 pre-execute，且不可被插件抢占。
+      if (spec.adminOnly === true && options.auth?.isAdmin(event) !== true) {
+        return { ok: false, reason: '需要管理员权限' };
+      }
+      if (spec.scope === 'group' && event.chatType !== 'group') {
+        return { ok: false, reason: '该工具仅限群聊' };
+      }
+      if (spec.scope === 'private' && event.chatType !== 'private') {
+        return { ok: false, reason: '该工具仅限私聊' };
+      }
+      const viewer = viewerOf(event);
+      try {
+        options.privacy.clause(viewer, 'a');
+      } catch {
+        return { ok: false, reason: '隐私墙拒绝该作用域' };
+      }
+
+      // 2) tools/pre-execute 与 ctx.approval；高危动作 fail-closed。
+      let approvalGranted = false;
+      if (options.preExecute) {
+        const decision = await options.preExecute({
+          toolName: name,
+          plugin: 'kernel',
+          args,
+          event,
+        });
+        if (decision?.kind === 'deny') return { ok: false, reason: decision.reason };
+        if (decision?.kind === 'ask') {
+          approvalGranted = await askApproval(
+            name,
+            args,
+            event,
+            call.signal,
+            decision.reason ?? '高危工具执行审批',
+          );
+          if (!approvalGranted) return { ok: false, reason: '审批未通过' };
+        }
+      }
+      if (name === 'memory_supersede' && !approvalGranted) {
+        approvalGranted = await askApproval(
+          name,
+          args,
+          event,
+          call.signal,
+          '记忆更替属于高危动作',
+        );
+        if (!approvalGranted) return { ok: false, reason: '审批未通过' };
+      }
+
+      try {
+        let result: string | ReplyContent;
+        if (name === 'memory_recall') {
+          const query = str(args, 'query');
+          if (!query || !options.recall) return { ok: false, reason: '缺少检索能力' };
+          const recalled = options.recall.recall({
+            scopeKey: scopeKeyOf(event),
+            viewer,
+            text: query,
+            limit: typeof args.limit === 'number' ? args.limit : 8,
+          });
+          result = recalled.text;
+        } else if (name === 'memory_save') {
+          const content = str(args, 'content');
+          if (!content) return { ok: false, reason: '缺少记忆内容' };
+          const subjectKey = str(args, 'subjectKey');
+          const id = `tool-${randomUUID()}`;
+          // 原子落盘 + FTS：进程崩在两步之间会留下"有原子、搜不到"的幽灵记忆。
+          const save = options.db.transaction(() => {
+            if (subjectKey) {
+              const info = options.db
+                .prepare(
+                  `INSERT INTO atoms
+                     (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at)
+                   VALUES (?, 'claim', ?, ?, ?, ?, '', '{}', ?)`,
+                )
+                .run(id, scopeKeyOf(event), visibilityOf(event), content, subjectKey, Date.now());
+              indexAtomFts(options.db, { seq: Number(info.lastInsertRowid), content });
+              return;
+            }
+            const info = options.db
+              .prepare(
+                `INSERT INTO atoms
+                   (id, kind, scope_key, visibility, content, author_id, author_name, meta, created_at)
+                 VALUES (?, 'utterance', ?, ?, ?, ?, ?, '{}', ?)`,
+              )
+              .run(
+                id,
+                scopeKeyOf(event),
+                visibilityOf(event),
+                content,
+                event.senderId,
+                event.senderName ?? null,
+                Date.now(),
+              );
+            indexAtomFts(options.db, { seq: Number(info.lastInsertRowid), content });
+          });
+          save();
+          result = '记忆已保存';
+        } else if (name === 'memory_supersede') {
+          const content = str(args, 'content');
+          const subjectKey = str(args, 'subjectKey');
+          if (!content || !subjectKey) return { ok: false, reason: '缺少更替参数' };
+          // FTS 由 applySupersede 在自身事务内写入，这里不再手工补，避免双写/漏写分叉。
+          applySupersede(options.db, {
+            scopeKey: scopeKeyOf(event),
+            visibility: visibilityOf(event),
+            content,
+            subjectKey,
+            ...(str(args, 'targetAtomId') ? { targetAtomId: str(args, 'targetAtomId')! } : {}),
+          });
+          result = '记忆已更替';
+        } else if (name === 'read_inbound_file') {
+          const reader = inboundFileReader(options.media);
+          if (!reader) return { ok: false, reason: '缺少媒体库能力' };
+          const assetId = str(args, 'assetId');
+          if (!assetId) return { ok: false, reason: '缺少 assetId' };
+          const file = await reader.readInboundFile({ assetId, viewer });
+          if (!file) return { ok: false, reason: '文件不存在或当前会话无权读取' };
+          const limitRaw = typeof args.maxChars === 'number' ? args.maxChars : 8000;
+          const limit = Math.max(200, Math.min(20_000, Math.floor(limitRaw)));
+          const label = `[文件 #${file.asset.sha256} ${fileDisplayName(file.asset)} (${file.asset.bytes} bytes)]`;
+          if (!isTextFile(file.asset)) {
+            result = `${label}\n该附件是二进制文件（.${file.asset.ext}），已安全保存在媒体库；当前只能读取文本类附件。`;
+          } else {
+            const text = new TextDecoder('utf-8', { fatal: false }).decode(file.data);
+            if (text.includes('\u0000')) {
+              result = `${label}\n该附件包含二进制内容，已拒绝直接展开。`;
+            } else {
+              result = `${label}\n${text.slice(0, limit)}${text.length > limit ? '\n[...文件内容过长已截断]' : ''}`;
+            }
+          }
+        } else {
+          if (!options.media) return { ok: false, reason: '缺少媒体能力' };
+          const media = options.media;
+          const scopeKey = scopeKeyOf(event);
+          const now = Date.now();
+          // 0) 单轮上限：同一轮里已经排入过一张图，第二次调用直接拒绝（不抛错，省掉多余工具轮次）。
+          if (memeTurnSent.has(event)) {
+            return { ok: false, reason: '本轮已经带过一张表情包了，用文字把话说完就好' };
+          }
+          // 1) 冷却：刚发过就直接让模型用文字回应，不抛错（抛错会触发额外工具轮次）。
+          const lastSentAt = memeCooldown.get(scopeKey);
+          if (lastSentAt !== undefined && now - lastSentAt < memeCooldownMs) {
+            return { ok: false, reason: '刚刚才发过表情包，这次先用文字回应吧' };
+          }
+          // 2) 候选：mood + 可选画面描述走混合语义检索，再剔除该作用域最近 3 次发过的。
+          const recent = memeHistory.get(scopeKey) ?? [];
+          const fresh = (list: readonly MediaAsset[]): MediaAsset[] =>
+            list.filter((meme) => !recent.includes(meme.sha256));
+          const mood = str(args, 'mood');
+          if (!mood) return { ok: false, reason: '缺少 mood：请给 1–3 个情绪/场景词' };
+          const query = str(args, 'query');
+          const candidates = fresh(
+            await media.searchMemesHybrid({
+              text: query ? `${mood} ${query}` : mood,
+              moodTags: [mood],
+              scopeKey,
+              viewer,
+              limit: 8,
+            }),
+          );
+          // 3) 没有达到相关度门槛的候选就到此为止：绝不"随便发一张最新的"凑数。
+          // 4) 加权随机：越靠前的检索结果越可能被选中。
+          const meme = pickWeighted(candidates);
+          if (!meme) {
+            return { ok: false, reason: '没有和这个情绪对得上的表情包，用文字回复就好' };
+          }
+          // 只有真正排进本轮发送队列，才消耗冷却/去重历史/touch。
+          media.touch(meme.sha256, now);
+          memeCooldown.set(scopeKey, now);
+          memeHistory.set(scopeKey, [...recent, meme.sha256].slice(-MEME_HISTORY_LIMIT));
+          memeTurnSent.add(event);
+          const caption = meme.caption?.trim();
+          result = {
+            text:
+              `已选定表情包${caption ? `「${caption}」` : ''}，将随本轮回复发出；` +
+              '你可以配一句简短回应，也可以直接留空只发这张表情包，不要输出文件路径或 JSON。',
+            images: [media.blobPath(meme.sha256, meme.ext)],
+          };
+        }
+        const truncated = truncate(result, maxChars);
+        return { ok: true, content: truncated.content, truncated: truncated.truncated };
+      } catch (error) {
+        return { ok: false, reason: error instanceof Error ? error.message : String(error) };
+      }
+    },
+  };
+}

@@ -1,0 +1,56 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+.yarn/
+.yarnrc.yml
+
+# Temporary audit artifacts
+.audit/
+audit/
+
+# Runtime data & secrets (never commit)
+data/
+core/
+core-seed/
+dist/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.sqlite
+*.sqlite3
+*.db
+
+# Model weights (keep the placeholder directory)
+models/bge-m3-q8/*
+!models/bge-m3-q8/.gitkeep
+
+# Local build/test/cache artifacts
+public/assets/
+public/index.html
+public/theme.css
+public/vendor/
+.release-test/
+.docker-test/
+.docker-config/
+.npm-cache/
+.npm-inspect/
+.tmp*/
+coverage/
+*.tsbuildinfo
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# 目录形态插件的运行时副本（plugins/<id>/ 加载时复制到此）
+plugins/.cache/
+plugins/.copy-*/

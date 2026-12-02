@@ -1,0 +1,9 @@
+# Kenshio sandbox matplotlib defaults.
+# fonts-noto-cjk 提供 "Noto Sans CJK SC"；按 SC → JP → DejaVu 顺序回退，
+# 保证中文标签与负号正常显示，不出现方形豆腐块。
+backend: Agg
+font.family: sans-serif
+font.sans-serif: Noto Sans CJK SC, Noto Sans SC, Noto Sans CJK JP, WenQuanYi Zen Hei, DejaVu Sans
+axes.unicode_minus: False
+figure.max_open_warning: 0
+savefig.dpi: 144

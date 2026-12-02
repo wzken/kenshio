@@ -1,0 +1,350 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
+
+@theme {
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  /* 表面不再用纯白：极轻冷灰，与正文近黑（#14161a）保持柔和对比。 */
+  --color-white: #fdfdfd;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100%;
+  }
+
+  body {
+    background-color: var(--coss-bg);
+    color: var(--coss-text);
+    font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* 触屏上移除双击缩放等待与系统高亮块：点击反馈交给 :active。 */
+  button,
+  [role='button'],
+  a {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* 浏览器自带的选区 / 光标也属于设计系统：跟随品牌色，而不是默认蓝。 */
+  ::selection {
+    background-color: rgba(15, 118, 110, 0.18);
+    color: inherit;
+  }
+
+  .dark ::selection {
+    background-color: rgba(56, 178, 172, 0.24);
+  }
+
+  :root {
+    caret-color: #0f766e;
+    /* 统一缓动：入场用强 ease-out，屏幕内移动才用 ease-in-out。 */
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+    --motion-fast: 120ms;
+    --motion-base: 160ms;
+    --motion-slow: 220ms;
+  }
+
+  .dark {
+    caret-color: #38b2ac;
+  }
+
+  /* 等宽字体只服务代码、ID、版本与数字：统一表格数字，避免跳动。 */
+  .font-mono {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 分区分割线：替代"万物皆卡片"的 1px 细线。 */
+  .kenshio-divide {
+    border-top: 1px solid var(--coss-border);
+  }
+
+  .kenshio-section-title {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--coss-text);
+  }
+
+  .kenshio-meta {
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--coss-muted);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--coss-scrollbar-thumb) transparent;
+  }
+}
+
+/* 桌面端应用徽标：克制深墨色底 + 1px 顶沿高光，零发光廉价感 */
+.kenshio-brand-mark {
+  background: #14171d;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 2px rgba(15, 23, 42, 0.18);
+}
+
+.dark .kenshio-brand-mark {
+  background: #1f242c;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+
+/* 登录页极浅点阵桌面背景（纯中性灰阶，零极光/紫蓝渐变） */
+.coss-dot-grid {
+  background-color: var(--coss-bg);
+  background-image: radial-gradient(circle at 1px 1px, rgba(15, 23, 42, 0.08) 1px, transparent 0);
+  background-size: 20px 20px;
+}
+
+.dark .coss-dot-grid {
+  background-image: radial-gradient(circle at 1px 1px, rgba(255, 255, 255, 0.06) 1px, transparent 0);
+}
+
+/* Base UI 浮层：从触发源方向展开（--transform-origin 由 Positioner 计算），
+   入场 ease-out、退场更快；只动 transform 与 opacity。 */
+.coss-popup-transition {
+  transform-origin: var(--transform-origin, center);
+  transition:
+    opacity var(--motion-base) var(--ease-out),
+    transform var(--motion-base) var(--ease-out);
+}
+
+.coss-popup-transition[data-starting-style],
+.coss-popup-transition[data-ending-style] {
+  opacity: 0;
+  transform: scale(0.96);
+}
+
+.coss-popup-transition[data-ending-style] {
+  transition-duration: 110ms;
+}
+
+/* 居中弹窗没有触发源：保持中心缩放，不要套用 popover 的 origin。 */
+.coss-modal-popup {
+  transform-origin: center;
+}
+
+.coss-backdrop-transition {
+  transition: opacity 180ms var(--ease-out);
+}
+
+.coss-backdrop-transition[data-ending-style] {
+  transition-duration: 120ms;
+}
+
+.coss-backdrop-transition[data-starting-style],
+.coss-backdrop-transition[data-ending-style] {
+  opacity: 0;
+}
+
+/* ReactFlow 归因文字（第三方）保持可读但不过分抢眼 */
+.react-flow__attribution {
+  font-size: 12px !important;
+  opacity: 0.6;
+}
+
+/* ReactFlow Controls 跟随主题 */
+.react-flow__controls-button {
+  background: var(--coss-surface);
+  border-bottom: 1px solid var(--coss-border);
+  color: var(--coss-text);
+}
+.react-flow__controls-button:hover { background: var(--coss-surface-subtle); }
+.dark .react-flow__controls-button {
+  background: #14161a;
+  border-bottom-color: rgba(255, 255, 255, 0.08);
+  color: #f2f3f5;
+}
+.dark .react-flow__controls-button:hover { background: #1c1f25; }
+
+/* ==================== Raycast / Apple 桌面客户端视觉层 ==================== */
+
+/* 1. 主视图切换：只淡入、不位移。二级 Tab 是高频操作，120ms 内完成。
+   不再对 width/padding 做逐帧动画（会触发整页 layout）。 */
+@keyframes kenshioViewEnter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.kenshio-view-enter {
+  animation: kenshioViewEnter var(--motion-fast) var(--ease-out);
+}
+
+/* 移动端抽屉：只滑 translate（220ms，drawer 曲线），背景同步淡入。
+   Tailwind v4 的 translate-x-* 使用独立的 translate 属性，过渡必须写 translate。 */
+.kenshio-drawer {
+  transition: translate var(--motion-slow) var(--ease-drawer);
+}
+
+.kenshio-fade-in {
+  animation: kenshioViewEnter 180ms var(--ease-out);
+}
+
+/* 数据条首次绘制：用 scaleX 代替 width 动画（compositor-only）。 */
+@keyframes kenshioBarGrow {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.kenshio-bar-grow {
+  transform-origin: left center;
+  animation: kenshioBarGrow var(--motion-slow) var(--ease-out) both;
+}
+
+/* 3. 中性克制卡片表面（仅 1px 细边与极轻悬停反馈） */
+.kenshio-surface {
+  background-color: var(--coss-surface);
+  border: 1px solid var(--coss-border);
+  box-shadow: var(--coss-shadow-xs);
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.kenshio-surface-interactive:hover {
+  border-color: var(--coss-border-strong);
+}
+
+.dark .kenshio-surface {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.dark .kenshio-surface-interactive:hover {
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+/* 4. 顶部吸顶条与柔和半透明桌面侧栏 */
+.kenshio-sticky-bar {
+  background-color: rgba(245, 245, 247, 0.82);
+  backdrop-filter: blur(18px) saturate(1.25);
+  -webkit-backdrop-filter: blur(18px) saturate(1.25);
+}
+
+.dark .kenshio-sticky-bar {
+  background-color: rgba(12, 13, 16, 0.8);
+}
+
+.kenshio-shell-bg {
+  background-color: var(--coss-bg);
+}
+
+.kenshio-sidebar-bg {
+  background-color: rgba(251, 251, 253, 0.82);
+  backdrop-filter: blur(24px) saturate(1.35);
+  -webkit-backdrop-filter: blur(24px) saturate(1.35);
+}
+
+.dark .kenshio-sidebar-bg {
+  background-color: rgba(18, 20, 24, 0.82);
+  backdrop-filter: blur(24px) saturate(1.2);
+  -webkit-backdrop-filter: blur(24px) saturate(1.2);
+}
+
+/* 5. cmdk 命令面板（Raycast 风格） */
+.kenshio-cmdk-panel {
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  box-shadow: 0 24px 64px -16px rgba(15, 23, 42, 0.24), 0 0 0 1px rgba(255, 255, 255, 0.6) inset;
+  backdrop-filter: blur(24px) saturate(1.35);
+  -webkit-backdrop-filter: blur(24px) saturate(1.35);
+}
+
+.dark .kenshio-cmdk-panel {
+  background: rgba(20, 22, 27, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 28px 72px -16px rgba(0, 0, 0, 0.72), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+}
+
+.kenshio-cmdk-panel [cmdk-group-heading] {
+  padding: 6px 10px 4px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--coss-muted);
+}
+
+.kenshio-cmdk-panel [cmdk-item] {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  color: var(--coss-text);
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.kenshio-cmdk-panel [cmdk-item][data-selected="true"] {
+  background: var(--coss-surface-subtle);
+}
+
+.dark .kenshio-cmdk-panel [cmdk-item][data-selected="true"] {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* 自定义按钮（筛选 tab、图标按钮等）也给出克制的按压反馈；
+   组件库 Button 自带 active:scale-[0.98]，这里排除以免叠加。 */
+button:not(:disabled):not([class*='active:scale']):active {
+  scale: 0.985;
+}
+
+/* 加载指示器：保持旋转（状态反馈），略快一点让等待感觉更短。 */
+.animate-spin {
+  animation-duration: 800ms;
+}
+
+/* 6. 尊重系统“减少动态效果”：去掉位移/缩放，保留必要的颜色与透明度反馈。 */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
+
+  .kenshio-view-enter,
+  .kenshio-bar-grow,
+  .kenshio-fade-in {
+    animation: none !important;
+  }
+
+  .kenshio-drawer {
+    transition: none !important;
+  }
+
+  .coss-popup-transition,
+  .coss-backdrop-transition {
+    transform: none !important;
+    transition: opacity var(--motion-fast) linear !important;
+  }
+
+  .kenshio-surface,
+  .kenshio-cmdk-panel [cmdk-item] {
+    transition: none !important;
+  }
+
+  [data-sonner-toast] {
+    animation: none !important;
+    transition: none !important;
+  }
+
+  /* 骨架屏闪动属于装饰性循环动画，减少动态时直接静止。 */
+  .animate-pulse {
+    animation: none !important;
+  }
+}

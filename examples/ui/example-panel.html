@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <title>示例面板</title>
+  <link rel="stylesheet" href="/theme.css" />
+  <style>
+    /* 页面专属样式；通用外观一律用 theme.css 的 .k-* */
+    .demo-count { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="k-ext k-page">
+  <div class="k-shell">
+    <header class="k-page-head">
+      <div>
+        <h1 class="k-title" id="title">示例面板</h1>
+        <p class="k-sub">读接口 GET /state，写接口 POST /click；点两次才会真正提交。</p>
+      </div>
+      <button class="k-btn k-btn-outline" id="refresh" type="button">刷新</button>
+    </header>
+
+    <section class="k-card">
+      <div class="k-card-head">
+        <div>
+          <h2 class="k-card-title">计数器</h2>
+          <p class="k-card-sub">当前次数：<b class="demo-count" id="count">0</b></p>
+        </div>
+        <button class="k-btn k-btn-primary" id="click" type="button">+1</button>
+      </div>
+      <p class="k-hint" id="status">沙箱里没有 confirm()，所以用两次点击确认。</p>
+    </section>
+  </div>
+
+  <script src="/ext-bridge.js"></script>
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let armed = false;
+
+    async function load() {
+      try {
+        const s = await window.KenshioBridge.apiGet('state');
+        $('title').textContent = s.title || '示例面板';
+        $('count').textContent = String(s.clicks ?? 0);
+      } catch (e) {
+        $('status').textContent = `读取失败，点「刷新」重试（${e.message}）`;
+      }
+    }
+
+    $('refresh').addEventListener('click', load);
+    $('click').addEventListener('click', async () => {
+      if (!armed) {
+        armed = true;
+        $('status').textContent = '再点一次确认 +1';
+        return;
+      }
+      armed = false;
+      try {
+        const s = await window.KenshioBridge.apiPost('click', { delta: 1 });
+        $('count').textContent = String(s.clicks ?? 0);
+        $('status').textContent = '已 +1';
+      } catch (e) {
+        $('status').textContent = `提交失败，稍后重试（${e.message}）`;
+      }
+    });
+
+    window.KenshioBridge.ready().then(load);
+  </script>
+</body>
+</html>

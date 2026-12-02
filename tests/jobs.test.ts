@@ -1,0 +1,328 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it } from 'vitest';
+import { Context, type ReplyContent, type StorageService } from '../src/contracts.ts';
+import * as jobsPlugin from '../src/plugins/jobs/index.ts';
+import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
+import * as pipelinePlugin from '../src/engine/pipeline.ts';
+import { createPlatformManager } from '../src/runtime/platform-manager.ts';
+
+/**
+ * `ctx.jobs`：长任务 seam。
+ *
+ * 关键约束（工具超时 120s 只约束"提交"，不约束真实工作）：
+ * 1. `start()` 必须毫秒级返回，绝不阻塞调用方（否则会话锁被长任务占住）；
+ * 2. 终态结果经 `ctx.platform` 按 scopeKey/适配器动态投递（绝不写死 onebot）；
+ * 3. 取消/超时/关机都会 abort `job.signal`，业务方据此停手；
+ * 4. 并发配额（全局 + 单会话）和"禁止 job 套 job"防止放大。
+ */
+describe('ctx.jobs (long-running task seam)', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    while (cleanups.length) await cleanups.pop()!();
+  });
+
+  async function setup(config: jobsPlugin.JobsPluginConfig = {}) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-jobs-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const sent: { adapterId: string; sessionId: string; content: ReplyContent }[] = [];
+    const ctx = new Context();
+    await ctx.plugin(lifecyclePlugin, {
+      dataDir: dir,
+      safeMode: false,
+      registerSignalHandlers: false,
+    });
+    await ctx.plugin(pipelinePlugin, {});
+    // 只替身化投递口：真实 PlatformManager + 两个网络的适配器，验证按目标平台寻址。
+    const platform = createPlatformManager();
+    ctx.provide('platform', platform);
+    platform.registerAdapter({
+      id: 'onebot',
+      network: 'qq',
+      capabilities: { streaming: false, quote: true, forward: true, segmentedReply: true, richSegments: true, actions: [] },
+      async send(target, content) {
+        sent.push({ adapterId: 'onebot', sessionId: `${target.chatType}:${target.targetId}`, content: content as ReplyContent });
+      },
+    });
+    platform.registerAdapter({
+      id: 'webchat',
+      network: 'web',
+      capabilities: { streaming: false, quote: false, forward: false, segmentedReply: false, richSegments: false, actions: [] },
+      async send(target, content) {
+        sent.push({ adapterId: 'webchat', sessionId: `${target.chatType}:${target.targetId}`, content: content as ReplyContent });
+      },
+    });
+    await ctx.plugin(jobsPlugin, config);
+    cleanups.push(() => ctx.root.fiber.dispose());
+    return { ctx, sent };
+  }
+
+  const waitFor = async (fn: () => boolean, timeoutMs = 2000) => {
+    const startedAt = Date.now();
+    while (!fn()) {
+      if (Date.now() - startedAt > timeoutMs) throw new Error('waitFor 超时');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+
+  it('returns a job id immediately and delivers the result to the owner session', async () => {
+    const { ctx, sent } = await setup();
+    let finished = false;
+    const startedAt = Date.now();
+    const id = ctx.jobs.start({
+      kind: 'video',
+      label: '生成视频',
+      owner: 'group:100',
+      async run() {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        finished = true;
+        return 'https://example.com/out.mp4';
+      },
+      deliver: ({ status, value }) => (status === 'completed' ? `完成：${String(value)}` : `失败：${status}`),
+    });
+    // 提交是毫秒级的：绝不能等任务跑完
+    expect(Date.now() - startedAt).toBeLessThan(50);
+    expect(finished).toBe(false);
+    expect(ctx.jobs.get(id)?.status).toBe('running');
+
+    await waitFor(() => sent.length === 1);
+    expect(sent[0]?.adapterId).toBe('onebot');
+    expect(sent[0]?.sessionId).toBe('group:100');
+    expect(sent[0]?.content).toEqual({ text: '完成：https://example.com/out.mp4' });
+    expect(ctx.jobs.get(id)?.status).toBe('completed');
+  });
+
+  it('JOB-02: 按 ownerScopeKey 动态选择适配器，web: 作用域绝不投到 onebot', async () => {
+    const { ctx, sent } = await setup();
+    ctx.jobs.start({
+      kind: 'report',
+      label: '网页报告',
+      ownerScopeKey: 'web:private:web-guest',
+      async run() {
+        return 'ok';
+      },
+      deliver: () => '网页任务完成',
+    });
+    await waitFor(() => sent.length === 1);
+    expect(sent[0]?.adapterId).toBe('webchat');
+    expect(sent[0]?.sessionId).toBe('private:web-guest');
+    expect(sent[0]?.content).toEqual({ text: '网页任务完成' });
+  });
+
+  it('JOB-03: owner + ownerAdapterId 组合可投递到非 onebot 适配器', async () => {
+    const { ctx, sent } = await setup();
+    ctx.jobs.start({
+      kind: 'report',
+      label: '网页私聊',
+      owner: 'private:u9',
+      ownerAdapterId: 'webchat',
+      async run() {
+        return 'ok';
+      },
+      deliver: () => '到了吗',
+    });
+    await waitFor(() => sent.length === 1);
+    expect(sent[0]?.adapterId).toBe('webchat');
+    expect(sent[0]?.sessionId).toBe('private:u9');
+    expect(sent[0]?.content).toEqual({ text: '到了吗' });
+  });
+
+  it('exposes progress and bounded output while running', async () => {
+    const { ctx } = await setup({ outputLimitChars: 256 });
+    let handle: { id: string; progress: (s: string) => void; append: (s: string) => void } | undefined;
+    ctx.jobs.start({
+      kind: 'crawl',
+      label: '抓取',
+      async run(job) {
+        handle = job;
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      },
+    });
+    await waitFor(() => handle !== undefined);
+    handle!.progress('3/10 抓取中');
+    handle!.append('x'.repeat(300));
+    const info = ctx.jobs.list()[0];
+    expect(info.progress).toBe('3/10 抓取中');
+    // 输出环有界：只保留尾部 256 字符
+    expect(info.output).toHaveLength(256);
+    expect(info.output.endsWith('x'.repeat(256))).toBe(true);
+  });
+
+  it('cancel aborts the signal, marks killed, and suppresses delivery', async () => {
+    const { ctx, sent } = await setup();
+    let aborted = false;
+    const id = ctx.jobs.start({
+      kind: 'video',
+      label: '生成视频',
+      owner: 'group:200',
+      async run(job) {
+        job.signal.addEventListener('abort', () => {
+          aborted = true;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      },
+      // deliver 收到终态：返回 undefined 表示"取消/失败不打扰用户"
+      deliver: ({ status }) => (status === 'completed' ? 'done' : undefined),
+    });
+
+    expect(ctx.jobs.cancel(id, '用户取消')).toBe(true);
+    await waitFor(() => aborted);
+    expect(ctx.jobs.get(id)?.status).toBe('killed');
+    expect(ctx.jobs.get(id)?.detail).toBe('用户取消');
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(sent).toHaveLength(0);
+    // 已结算的任务不能重复取消
+    expect(ctx.jobs.cancel(id)).toBe(false);
+  });
+
+  it('kills a job that exceeds its max duration', async () => {
+    const { ctx, sent } = await setup();
+    const id = ctx.jobs.start({
+      kind: 'crawl',
+      label: '超时任务',
+      owner: 'group:300',
+      maxDurationMs: 40,
+      async run(job) {
+        await new Promise((resolve, reject) => {
+          job.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        });
+      },
+      deliver: ({ status }) => `settled:${status}`,
+    });
+    await waitFor(() => ctx.jobs.get(id)?.status === 'killed');
+    expect(ctx.jobs.get(id)?.detail).toContain('超时');
+    await waitFor(() => sent.length === 1);
+  });
+
+  it('enforces global and per-owner concurrency quotas', async () => {
+    const { ctx } = await setup({ maxJobs: 2, maxJobsPerOwner: 1 });
+    const slow = async (job: { signal: AbortSignal }) =>
+      new Promise<void>((resolve) => {
+        job.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+
+    ctx.jobs.start({ kind: 'crawl', label: 'A', owner: 'group:1', run: slow });
+    expect(() => ctx.jobs.start({ kind: 'crawl', label: 'B', owner: 'group:1', run: slow })).toThrow(/会话/);
+    ctx.jobs.start({ kind: 'crawl', label: 'C', owner: 'group:2', run: slow });
+    expect(() => ctx.jobs.start({ kind: 'crawl', label: 'D', owner: 'group:3', run: slow })).toThrow(/全局/);
+  });
+
+  it('rejects starting a job from inside a job (no recursion)', async () => {
+    const { ctx } = await setup();
+    let nestedError: unknown;
+    const id = ctx.jobs.start({
+      kind: 'crawl',
+      label: 'outer',
+      async run() {
+        try {
+          ctx.jobs.start({ kind: 'crawl', label: 'inner', run: async () => {} });
+        } catch (err) {
+          nestedError = err;
+        }
+      },
+    });
+    await waitFor(() => ctx.jobs.get(id)?.status === 'completed');
+    expect(String(nestedError)).toContain('禁止');
+  });
+
+  it('cancels running jobs on shutdown and clears the registry on dispose', async () => {
+    const { ctx } = await setup();
+    let aborted = false;
+    ctx.jobs.start({
+      kind: 'crawl',
+      label: '长任务',
+      async run(job) {
+        job.signal.addEventListener('abort', () => {
+          aborted = true;
+        });
+        await new Promise<void>((resolve) => {
+          job.signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+      },
+    });
+    await ctx.events.serial('bot/before-shutdown');
+    await waitFor(() => aborted);
+    expect(ctx.jobs.list({ status: 'killed' }).length).toBe(1);
+  });
+
+  it('validates kind and required run()', async () => {
+    const { ctx } = await setup();
+    expect(() => ctx.jobs.start({ kind: 'Bad Kind', label: 'x', run: async () => {} })).toThrow(/kind/);
+    expect(() => ctx.jobs.start({ kind: 'ok', label: 'x' } as never)).toThrow(/run/);
+  });
+
+  it('P5.2: emits a single registered/output/settled event stream', async () => {
+    const { ctx } = await setup();
+    const events: string[] = [];
+    let settled!: () => void;
+    const done = new Promise<void>((resolve) => {
+      settled = resolve;
+    });
+    const unsubscribe = ctx.jobs.subscribe((event) => {
+      events.push(event.type);
+      if (event.type === 'settled') settled();
+    });
+    ctx.jobs.start({
+      kind: 'stream',
+      label: '事件流',
+      async run(job) {
+        job.append('chunk-1');
+        return 'ok';
+      },
+    });
+    await done;
+    unsubscribe();
+    expect(events).toEqual(['registered', 'output', 'settled']);
+    expect(ctx.jobs.list()[0]?.status).toBe('completed');
+  });
+
+  it('P5.2: bounds terminal records and expires them by TTL', async () => {
+    const { ctx } = await setup({ maxTerminalRecords: 2, terminalRetentionMs: 40 });
+    for (let index = 0; index < 3; index += 1) {
+      const id = ctx.jobs.start({ kind: 'short', label: `job-${index}`, async run() {} });
+      await waitFor(() => ctx.jobs.get(id)?.status === 'completed');
+    }
+    expect(ctx.jobs.list({ status: 'completed' })).toHaveLength(2);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(ctx.jobs.list()).toHaveLength(0);
+  });
+
+  it('P5.2: job result delivery uses a persistent idempotent ledger and retries once', async () => {
+    const db = new Database(':memory:');
+    const ctx = new Context();
+    let attempts = 0;
+    ctx.provide('storage', { db } as unknown as StorageService);
+    ctx.provide('platform', {
+      async deliverToSession() {
+        attempts += 1;
+        if (attempts === 1) {
+          return { ok: false, error: 'temporary network failure' };
+        }
+        return { ok: true, messageId: 'm-1', degraded: [] };
+      },
+    } as never);
+    await ctx.plugin(jobsPlugin, {});
+    cleanups.push(() => ctx.root.fiber.dispose());
+    cleanups.push(() => {
+      db.close();
+    });
+
+    ctx.jobs.start({
+      kind: 'report',
+      label: '幂等投递',
+      owner: 'group:9',
+      async run() {
+        return 'done';
+      },
+      deliver: () => '结果',
+    });
+
+    await waitFor(() => attempts === 2);
+    const row = db
+      .prepare('SELECT status FROM job_deliveries')
+      .get() as { status: string } | undefined;
+    expect(row?.status).toBe('delivered');
+  });
+});

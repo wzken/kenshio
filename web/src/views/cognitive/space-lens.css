@@ -1,0 +1,176 @@
+/*
+ * Space Lens 深空观测台与清爽画布样式（克制高级，零紫蓝赛博霓虹）
+ * - 深空星图模式（.is-starmap）：静谧暗夜石墨蓝底 + 极微弱远景星尘 + 柔和暗角。
+ * - 清爽模式：中性纸白 / 炭灰纯色画布 + 细微点阵。
+ */
+
+.space-lens-stage {
+  position: relative;
+  isolation: isolate;
+  border-radius: 16px;
+}
+
+.space-lens-stage.is-classic {
+  background-color: #fafafa;
+  background-image: radial-gradient(circle, rgba(15, 23, 42, 0.08) 1px, transparent 1.2px);
+  background-size: 24px 24px;
+}
+
+[data-theme='dark'] .space-lens-stage.is-classic,
+.dark .space-lens-stage.is-classic {
+  background-color: #111318;
+  background-image: radial-gradient(circle, rgba(255, 255, 255, 0.07) 1px, transparent 1.2px);
+}
+
+/* 静谧深空观测台底色（零紫蓝霓虹渐变，纯粹深空暗灰蓝） */
+.space-lens-stage.is-starmap {
+  background: radial-gradient(ellipse 80% 70% at 50% 45%, #111622 0%, #0a0d14 62%, #07090e 100%);
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+/* 独立深空微星尘背景层（在 ForceGraph2D canvas 之下，零交互拦截） */
+.starmap-atmosphere {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* 极克制的单色调微弱气辉（仅低饱和青灰，绝无高饱和紫蓝） */
+.starmap-nebula {
+  position: absolute;
+  inset: -8%;
+  background:
+    radial-gradient(ellipse 46% 38% at 28% 34%, rgba(56, 178, 172, 0.065), transparent 72%),
+    radial-gradient(ellipse 42% 36% at 74% 66%, rgba(148, 163, 184, 0.055), transparent 72%);
+  filter: blur(22px);
+}
+
+/* 素数错位微星点（宁静夜空，无网格感） */
+.starmap-stars-far {
+  position: absolute;
+  inset: 0;
+  opacity: 0.55;
+  background-image:
+    radial-gradient(1px 1px at 29px 43px, rgba(226, 232, 240, 0.55), transparent),
+    radial-gradient(1px 1px at 157px 97px, rgba(203, 213, 225, 0.45), transparent),
+    radial-gradient(1.1px 1.1px at 283px 199px, rgba(153, 246, 228, 0.35), transparent),
+    radial-gradient(1px 1px at 97px 241px, rgba(226, 232, 240, 0.42), transparent),
+    radial-gradient(1px 1px at 317px 61px, rgba(241, 245, 249, 0.38), transparent);
+  background-size:
+    347px 293px,
+    401px 353px,
+    449px 331px,
+    307px 379px,
+    467px 271px;
+  background-repeat: repeat;
+}
+
+.starmap-vignette {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(ellipse 76% 74% at 50% 50%, transparent 58%, rgba(4, 6, 10, 0.55) 100%);
+}
+
+/* 磨砂浮层控件与详情抽屉 */
+.starmap-hud {
+  color-scheme: dark;
+  background: rgba(14, 17, 24, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.65);
+  backdrop-filter: blur(20px) saturate(1.2);
+  -webkit-backdrop-filter: blur(20px) saturate(1.2);
+  color: #e4e7ee;
+}
+
+.classic-hud {
+  background: rgba(255, 255, 255, 0.86);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  box-shadow: 0 8px 24px -10px rgba(15, 23, 42, 0.14);
+  backdrop-filter: blur(18px) saturate(1.25);
+  -webkit-backdrop-filter: blur(18px) saturate(1.25);
+}
+
+[data-theme='dark'] .classic-hud,
+.dark .classic-hud {
+  background: rgba(20, 22, 26, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.6);
+}
+
+.starmap-drawer {
+  color-scheme: dark;
+  background: rgba(14, 17, 24, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: -12px 0 36px -14px rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(24px) saturate(1.25);
+  -webkit-backdrop-filter: blur(24px) saturate(1.25);
+  color: #e4e7ee;
+  animation: starmapDrawerIn 190ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.classic-drawer {
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(15, 23, 42, 0.1);
+  box-shadow: -10px 0 28px -12px rgba(15, 23, 42, 0.14);
+  backdrop-filter: blur(22px) saturate(1.2);
+  -webkit-backdrop-filter: blur(22px) saturate(1.2);
+  animation: starmapDrawerIn 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+[data-theme='dark'] .classic-drawer,
+.dark .classic-drawer {
+  background: rgba(20, 22, 26, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: -12px 0 36px -14px rgba(0, 0, 0, 0.65);
+}
+
+@keyframes starmapDrawerIn {
+  from {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+/* 极简时间轴滑块 */
+.starmap-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 9999px;
+  background: rgba(148, 163, 184, 0.28);
+  outline: none;
+}
+
+.starmap-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 9999px;
+  background: #38b2ac;
+  border: 2px solid #0c0f17;
+  cursor: pointer;
+  transition: transform 120ms ease;
+}
+
+.starmap-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.15);
+}
+
+.classic-slider::-webkit-slider-thumb {
+  background: #0f766e;
+  border: 2px solid #ffffff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .starmap-drawer,
+  .classic-drawer {
+    animation: none !important;
+  }
+}

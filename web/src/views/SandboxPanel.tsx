@@ -1,0 +1,265 @@
+import * as React from 'react';
+import { Boxes, RefreshCw, Save, ShieldCheck, ShieldAlert } from 'lucide-react';
+import { Badge, Button, Input, Switch } from '../components/ui/coss';
+import { api, cn, errorCopy } from '../lib/utils';
+
+type Toast = (text: string, type?: 'info' | 'error' | 'success') => void;
+
+interface SandboxStatus {
+  configured: boolean;
+  reachable: boolean;
+  allowGroupUsers: boolean;
+  allowPrivateUsers: boolean;
+  timeoutSec: number;
+  maxFileSizeMb: number;
+  workspaceCount: number;
+}
+
+interface SandboxConfig {
+  enabled?: boolean;
+  allowGroupUsers?: boolean;
+  allowPrivateUsers?: boolean;
+  defaultTimeoutSec?: number;
+  maxFileSizeMb?: number;
+  [key: string]: unknown;
+}
+
+interface SandboxPanelProps {
+  showToast: Toast;
+}
+
+const DEFAULTS: Required<Pick<SandboxConfig, 'enabled' | 'allowGroupUsers' | 'allowPrivateUsers' | 'defaultTimeoutSec' | 'maxFileSizeMb'>> = {
+  enabled: true,
+  allowGroupUsers: false,
+  allowPrivateUsers: false,
+  defaultTimeoutSec: 30,
+  maxFileSizeMb: 20,
+};
+
+function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
+
+/**
+ * 「配置中心 → AI 与流水线」的隔离沙箱入口。
+ *
+ * 状态来自只读 `/api/system/sandbox-status`（后端 2s 探测 Sidecar /health），
+ * 开关写 ext-sandbox 现有插件配置；不复制任何密钥，也不在前端推断在线状态。
+ */
+export function SandboxPanel({ showToast }: SandboxPanelProps) {
+  const [status, setStatus] = React.useState<SandboxStatus | null>(null);
+  const [statusError, setStatusError] = React.useState<string | null>(null);
+  const [config, setConfig] = React.useState<SandboxConfig>({});
+  const [draft, setDraft] = React.useState<SandboxConfig>(DEFAULTS);
+  const [dirty, setDirty] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+  const [probing, setProbing] = React.useState(false);
+
+  const load = React.useCallback(async () => {
+    setStatusError(null);
+    try {
+      const next = await api<SandboxStatus>('GET', '/api/system/sandbox-status');
+      setStatus(next);
+    } catch (err) {
+      setStatus(null);
+      setStatusError(errorCopy('读取沙箱状态失败', '请检查后端是否已更新并重启', err));
+    }
+    try {
+      const cfg = await api<{ data?: SandboxConfig }>('GET', '/api/configs/plugin:ext-sandbox');
+      const data = cfg?.data ?? {};
+      setConfig(data);
+      setDraft({
+        ...DEFAULTS,
+        ...data,
+        enabled: data.enabled !== false,
+        defaultTimeoutSec: clampInt(data.defaultTimeoutSec, DEFAULTS.defaultTimeoutSec, 5, 60),
+        maxFileSizeMb: clampInt(data.maxFileSizeMb, DEFAULTS.maxFileSizeMb, 1, 100),
+      });
+      setDirty(false);
+    } catch {
+      // 插件未加载/未启用时仍展示状态与排查提示，不把整块变成错误页。
+      setConfig({});
+      setDraft(DEFAULTS);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  const update = <K extends keyof SandboxConfig>(key: K, value: SandboxConfig[K]) => {
+    setDraft((prev) => ({ ...prev, [key]: value }));
+    setDirty(true);
+  };
+
+  const probe = async () => {
+    setProbing(true);
+    try {
+      const next = await api<SandboxStatus>('GET', '/api/system/sandbox-status');
+      setStatus(next);
+      showToast(
+        next.configured
+          ? next.reachable
+            ? '沙箱 Sidecar 连通正常'
+            : '已配置但连不上，请检查 sandbox 容器与令牌'
+          : '还没有配置沙箱地址或令牌',
+        next.reachable ? 'success' : 'info',
+      );
+    } catch (err) {
+      showToast(errorCopy('测试连通性失败', '请确认后端已启动后重试', err), 'error');
+    } finally {
+      setProbing(false);
+    }
+  };
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const payload: SandboxConfig = {
+        ...config,
+        enabled: draft.enabled !== false,
+        allowGroupUsers: Boolean(draft.allowGroupUsers),
+        allowPrivateUsers: Boolean(draft.allowPrivateUsers),
+        defaultTimeoutSec: clampInt(draft.defaultTimeoutSec, DEFAULTS.defaultTimeoutSec, 5, 60),
+        maxFileSizeMb: clampInt(draft.maxFileSizeMb, DEFAULTS.maxFileSizeMb, 1, 100),
+      };
+      await api('PUT', '/api/configs/plugin:ext-sandbox', { data: payload });
+      setConfig(payload);
+      setDirty(false);
+      showToast('沙箱设置已保存并生效', 'success');
+      await load();
+    } catch (err) {
+      showToast(errorCopy('保存沙箱设置失败', '请检查插件状态后重试', err), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const configured = status?.configured ?? false;
+  const reachable = status?.reachable ?? false;
+  const statusText = !status ? '状态未知' : !configured ? '未配置' : reachable ? '在线' : '离线';
+  const tone = !status ? 'zinc' : !configured ? 'zinc' : reachable ? 'emerald' : 'amber';
+
+  return (
+    <section className="border-y border-black/[0.08] py-4 dark:border-white/[0.08]">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="flex items-start gap-2.5">
+          <Boxes className="mt-0.5 size-4 shrink-0 text-zinc-400" />
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-[13.5px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+                隔离沙箱与工作区
+              </h2>
+              <span className="inline-flex items-center gap-1.5 text-[12px] text-zinc-600 dark:text-zinc-300">
+                <span
+                  className={cn(
+                    'size-1.5 rounded-full',
+                    tone === 'emerald' && 'bg-emerald-500',
+                    tone === 'amber' && 'bg-amber-500',
+                    tone === 'zinc' && 'bg-zinc-300 dark:bg-zinc-600',
+                  )}
+                />
+                {statusText}
+              </span>
+              {status && status.workspaceCount >= 0 && (
+                <Badge variant="secondary" size="xs">
+                  已建 {status.workspaceCount} 个工作区
+                </Badge>
+              )}
+            </div>
+            <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              Python / Bash 在独立 Sidecar 容器执行，只读写共享工作区，主容器不开放 Shell。
+            </p>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button variant="outline" size="xs" loading={probing} onClick={() => void probe()}>
+            <RefreshCw className="size-3" />
+            测试连通性
+          </Button>
+          {dirty && (
+            <Button variant="brand" size="xs" loading={saving} onClick={() => void save()}>
+              <Save className="size-3" />
+              保存
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {statusError && (
+        <p className="mt-2 rounded-lg bg-amber-50/80 px-3 py-2 text-[12px] text-amber-800 dark:bg-amber-950/30 dark:text-amber-300">
+          {statusError}
+        </p>
+      )}
+
+      {status && (!configured || !reachable) && (
+        <div className="mt-2.5 flex items-start gap-2 rounded-lg bg-zinc-500/[0.06] px-3 py-2 text-[12px] leading-relaxed text-zinc-600 dark:bg-white/[0.05] dark:text-zinc-300">
+          <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+          <span>
+            {!configured
+              ? '还没有配置沙箱地址或令牌。请确认 docker compose 已启动 sandbox 服务，并为 bot 与 sandbox 设置同一个 KENSHIO_SANDBOX_TOKEN。'
+              : '沙箱地址已配置，但 /health 探测失败。请检查 sandbox 容器是否运行、地址是否可互通、令牌是否与容器一致。'}
+          </span>
+        </div>
+      )}
+
+      {status?.configured && status.reachable && (
+        <p className="mt-2 flex items-center gap-1.5 text-[12px] text-emerald-700 dark:text-emerald-400">
+          <ShieldCheck className="size-3.5" />
+          Sidecar 与工作区均正常，模型不会接触宿主机路径。
+        </p>
+      )}
+
+      <div className="mt-3.5 grid gap-3 sm:grid-cols-2">
+        <label className="flex h-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/[0.08]">
+          <span className="text-[12.5px] text-zinc-700 dark:text-zinc-200">启用沙箱</span>
+          <Switch checked={draft.enabled !== false} onCheckedChange={(v) => update('enabled', v)} aria-label="启用沙箱" />
+        </label>
+        <label className="flex h-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/[0.08]">
+          <span className="text-[12.5px] text-zinc-700 dark:text-zinc-200">允许群聊普通成员调用</span>
+          <Switch
+            checked={Boolean(draft.allowGroupUsers)}
+            onCheckedChange={(v) => update('allowGroupUsers', v)}
+            aria-label="允许群聊普通成员调用"
+          />
+        </label>
+        <label className="flex h-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/[0.08]">
+          <span className="text-[12.5px] text-zinc-700 dark:text-zinc-200">允许非管理员私聊调用</span>
+          <Switch
+            checked={Boolean(draft.allowPrivateUsers)}
+            onCheckedChange={(v) => update('allowPrivateUsers', v)}
+            aria-label="允许非管理员私聊调用"
+          />
+        </label>
+        <div className="grid h-full grid-cols-2 gap-3 rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/[0.08]">
+          <label className="space-y-1">
+            <span className="block text-[12px] text-zinc-500 dark:text-zinc-400">执行超时（秒）</span>
+            <Input
+              type="number"
+              inputSize="sm"
+              min={5}
+              max={60}
+              value={String(draft.defaultTimeoutSec ?? DEFAULTS.defaultTimeoutSec)}
+              onChange={(e) => update('defaultTimeoutSec', clampInt(e.target.value, DEFAULTS.defaultTimeoutSec, 5, 60))}
+              className="font-mono"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[12px] text-zinc-500 dark:text-zinc-400">单文件上限（MB）</span>
+            <Input
+              type="number"
+              inputSize="sm"
+              min={1}
+              max={100}
+              value={String(draft.maxFileSizeMb ?? DEFAULTS.maxFileSizeMb)}
+              onChange={(e) => update('maxFileSizeMb', clampInt(e.target.value, DEFAULTS.maxFileSizeMb, 1, 100))}
+              className="font-mono"
+            />
+          </label>
+        </div>
+      </div>
+    </section>
+  );
+}

@@ -1,0 +1,1388 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { Database } from 'better-sqlite3';
+import {
+  Context,
+  pluginLogger,
+  type AuthService,
+  type ChatType,
+  type MessageTarget,
+  type ModelSlotValue,
+  type PipelineRequest,
+  type PlatformManager,
+  type PluginConfigSchema,
+  type ReplyContent,
+  type StorageService,
+  type UnifiedMessageEvent,
+} from '../../src/contracts.ts';
+import {
+  buildScheduledFraming,
+  isValidCron,
+  nextCronRunAt,
+  normalizeCron,
+  scopeOf,
+  submitScheduledPulseViaActor,
+  type ScheduledCronJob,
+} from './scheduling.ts';
+
+export { buildScheduledFraming, isValidCron, matchCron, nextCronRunAt, normalizeCron } from './scheduling.ts';
+
+export const name = 'ext-cron';
+export const inject = {
+  required: ['pipeline', 'webui'],
+  optional: ['llm', 'storage', 'platform'],
+};
+
+export const schema: PluginConfigSchema = {
+  title: '未来任务与定时调度器',
+  fields: {
+    timezone: { type: 'string', label: '时区', default: 'Asia/Shanghai' },
+    maxJobsPerSession: { type: 'number', label: '单会话任务上限', default: 10 },
+    model: { type: 'model', label: '唤醒默认模型', default: { uid: '' } satisfies ModelSlotValue },
+  },
+};
+
+export interface CronJob extends ScheduledCronJob {
+  id: string;
+  name: string;
+  cron?: string;
+  runAt?: number;
+  nextRunAt?: number;
+  toolArgs?: Record<string, unknown>;
+  enabled: boolean;
+  createdAt: number;
+  lastRunAt?: number;
+  lastMinuteKey?: number;
+  model?: ModelSlotValue;
+  network: string;
+  creatorId: string;
+  creatorIsAdmin: boolean;
+  origin: 'chat' | 'webui';
+}
+
+export interface CronLog {
+  jobId: string;
+  jobName: string;
+  ts: number;
+  ok: boolean;
+  detail: string;
+}
+
+type AddJobResult = { ok: true; job: CronJob } | { ok: false; error: string };
+
+interface ClaimedJob {
+  job: CronJob;
+  occurrenceAt: number;
+}
+
+interface CronRepository {
+  resetClaims(): void;
+  list(sessionId?: string): CronJob[];
+  get(id: string): CronJob | undefined;
+  insert(job: CronJob): boolean;
+  update(job: CronJob): boolean;
+  remove(id: string): boolean;
+  toggle(id: string, enabled: boolean, nextRunAt: number | undefined): CronJob | undefined;
+  claimDue(now: number, timeZone: string, excluded: ReadonlySet<string>): ClaimedJob[];
+  claim(id: string, excluded: ReadonlySet<string>): ClaimedJob | undefined;
+  release(id: string): void;
+  finish(jobId: string, log: CronLog): void;
+  listRuns(): CronLog[];
+  importRuns(logs: readonly CronLog[]): void;
+}
+
+interface CronJobRow {
+  id: string;
+  name: string;
+  cron: string | null;
+  run_at: number | null;
+  next_run_at: number | null;
+  action: string;
+  payload: string;
+  tool_args_json: string | null;
+  target_platform: string;
+  target_session_id: string;
+  chat_type: string | null;
+  network: string;
+  model_json: string | null;
+  enabled: number;
+  created_at: number;
+  last_run_at: number | null;
+  last_minute_key: number | null;
+  creator_id: string;
+  creator_is_admin: number;
+  origin: string;
+  claiming: number;
+}
+
+interface CronRunRow {
+  job_id: string;
+  job_name: string;
+  ts: number;
+  ok: number;
+  detail: string;
+}
+
+interface ActiveRun {
+  controller: AbortController;
+  done: Promise<void>;
+}
+
+const MAX_NAME_CHARS = 100;
+const MAX_GLOBAL_JOBS = 200;
+const MAX_PAYLOAD_CHARS = 4000;
+const MAX_TOOL_ARGS_CHARS = 4000;
+const RUNS_MAX = 200;
+const RUNS_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
+const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,160}$/;
+
+const CRON_DDL = [
+  `CREATE TABLE IF NOT EXISTS ext_cron_jobs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    cron TEXT,
+    run_at INTEGER,
+    next_run_at INTEGER,
+    action TEXT NOT NULL CHECK (action IN ('message','agent','tool')),
+    payload TEXT NOT NULL,
+    tool_args_json TEXT,
+    target_platform TEXT NOT NULL,
+    target_session_id TEXT NOT NULL,
+    chat_type TEXT,
+    network TEXT NOT NULL,
+    model_json TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    last_run_at INTEGER,
+    last_minute_key INTEGER,
+    creator_id TEXT NOT NULL,
+    creator_is_admin INTEGER NOT NULL DEFAULT 0,
+    origin TEXT NOT NULL CHECK (origin IN ('chat','webui')),
+    claiming INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_cron_jobs_due
+     ON ext_cron_jobs (enabled, claiming, next_run_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_cron_jobs_session
+     ON ext_cron_jobs (target_session_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS ext_cron_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    job_name TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    ok INTEGER NOT NULL,
+    detail TEXT NOT NULL,
+    run_key TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_cron_runs_job_ts
+     ON ext_cron_runs (job_id, ts DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_ext_cron_runs_ts
+     ON ext_cron_runs (ts DESC)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_ext_cron_runs_key
+     ON ext_cron_runs (run_key) WHERE run_key IS NOT NULL`,
+];
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function parseJsonRecord(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw !== 'string' || !raw.trim()) return undefined;
+  try {
+    return asRecord(JSON.parse(raw) as unknown);
+  } catch {
+    return undefined;
+  }
+}
+
+function parseModel(raw: unknown): ModelSlotValue | undefined {
+  const record = typeof raw === 'string' ? parseJsonRecord(raw) : asRecord(raw);
+  return record && typeof record.uid === 'string' && record.uid ? { uid: record.uid } : undefined;
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : undefined;
+}
+
+function hasOwn(input: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(input, key);
+}
+
+function normalizeAction(value: unknown): CronJob['action'] | undefined {
+  return value === 'message' || value === 'agent' || value === 'tool' ? value : undefined;
+}
+
+function normalizeChatType(value: unknown): ChatType | undefined {
+  return value === 'group' || value === 'private' ? value : undefined;
+}
+
+function rowToJob(row: CronJobRow): CronJob {
+  const toolArgs = parseJsonRecord(row.tool_args_json);
+  const model = parseModel(row.model_json);
+  const chatType = normalizeChatType(row.chat_type);
+  return {
+    id: row.id,
+    name: row.name,
+    ...(row.cron ? { cron: row.cron } : {}),
+    ...(row.run_at !== null ? { runAt: Number(row.run_at) } : {}),
+    ...(row.next_run_at !== null ? { nextRunAt: Number(row.next_run_at) } : {}),
+    action: normalizeAction(row.action) ?? 'message',
+    payload: row.payload,
+    ...(toolArgs ? { toolArgs } : {}),
+    target: { platform: row.target_platform, sessionId: row.target_session_id },
+    ...(chatType ? { chatType } : {}),
+    network: row.network,
+    ...(model ? { model } : {}),
+    enabled: Number(row.enabled) === 1,
+    createdAt: Number(row.created_at),
+    ...(row.last_run_at !== null ? { lastRunAt: Number(row.last_run_at) } : {}),
+    ...(row.last_minute_key !== null ? { lastMinuteKey: Number(row.last_minute_key) } : {}),
+    creatorId: row.creator_id,
+    creatorIsAdmin: Number(row.creator_is_admin) === 1,
+    origin: row.origin === 'chat' ? 'chat' : 'webui',
+  };
+}
+
+class SqliteCronRepository implements CronRepository {
+  private readonly db: Database;
+
+  constructor(db: Database) {
+    this.db = db;
+  }
+
+  resetClaims(): void {
+    this.db.prepare('UPDATE ext_cron_jobs SET claiming=0 WHERE claiming<>0').run();
+  }
+
+  list(sessionId?: string): CronJob[] {
+    const rows = sessionId
+      ? this.db
+          .prepare('SELECT * FROM ext_cron_jobs WHERE target_session_id=? ORDER BY created_at DESC, id ASC')
+          .all(sessionId)
+      : this.db.prepare('SELECT * FROM ext_cron_jobs ORDER BY created_at DESC, id ASC').all();
+    return (rows as CronJobRow[]).map(rowToJob);
+  }
+
+  get(id: string): CronJob | undefined {
+    const row = this.db.prepare('SELECT * FROM ext_cron_jobs WHERE id=?').get(id) as CronJobRow | undefined;
+    return row ? rowToJob(row) : undefined;
+  }
+
+  insert(job: CronJob): boolean {
+    const result = this.db
+      .prepare(
+        `INSERT OR IGNORE INTO ext_cron_jobs (
+          id, name, cron, run_at, next_run_at, action, payload, tool_args_json,
+          target_platform, target_session_id, chat_type, network, model_json, enabled,
+          created_at, last_run_at, last_minute_key, creator_id, creator_is_admin, origin,
+          claiming, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      )
+      .run(
+        job.id,
+        job.name,
+        job.cron ?? null,
+        job.runAt ?? null,
+        job.nextRunAt ?? null,
+        job.action,
+        job.payload,
+        job.toolArgs ? JSON.stringify(job.toolArgs) : null,
+        job.target.platform,
+        job.target.sessionId,
+        job.chatType ?? null,
+        job.network,
+        job.model ? JSON.stringify(job.model) : null,
+        job.enabled ? 1 : 0,
+        job.createdAt,
+        job.lastRunAt ?? null,
+        job.lastMinuteKey ?? null,
+        job.creatorId,
+        job.creatorIsAdmin ? 1 : 0,
+        job.origin,
+        Date.now(),
+      );
+    return result.changes > 0;
+  }
+
+  update(job: CronJob): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE ext_cron_jobs SET
+          name=?, cron=?, run_at=?, next_run_at=?, action=?, payload=?, tool_args_json=?,
+          target_platform=?, target_session_id=?, chat_type=?, network=?, model_json=?,
+          enabled=?, last_minute_key=?, updated_at=?
+        WHERE id=?`,
+      )
+      .run(
+        job.name,
+        job.cron ?? null,
+        job.runAt ?? null,
+        job.nextRunAt ?? null,
+        job.action,
+        job.payload,
+        job.toolArgs ? JSON.stringify(job.toolArgs) : null,
+        job.target.platform,
+        job.target.sessionId,
+        job.chatType ?? null,
+        job.network,
+        job.model ? JSON.stringify(job.model) : null,
+        job.enabled ? 1 : 0,
+        job.lastMinuteKey ?? null,
+        Date.now(),
+        job.id,
+      );
+    return result.changes > 0;
+  }
+
+  remove(id: string): boolean {
+    const remove = this.db.transaction(() => {
+      this.db.prepare('DELETE FROM ext_cron_runs WHERE job_id=?').run(id);
+      return this.db.prepare('DELETE FROM ext_cron_jobs WHERE id=?').run(id).changes > 0;
+    });
+    return remove();
+  }
+
+  toggle(id: string, enabled: boolean, nextRunAt: number | undefined): CronJob | undefined {
+    this.db
+      .prepare('UPDATE ext_cron_jobs SET enabled=?, next_run_at=?, updated_at=? WHERE id=?')
+      .run(enabled ? 1 : 0, nextRunAt ?? null, Date.now(), id);
+    return this.get(id);
+  }
+
+  claimDue(now: number, timeZone: string, excluded: ReadonlySet<string>): ClaimedJob[] {
+    const claim = this.db.transaction((): ClaimedJob[] => {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM ext_cron_jobs
+           WHERE enabled=1 AND claiming=0 AND next_run_at IS NOT NULL AND next_run_at<=?
+           ORDER BY next_run_at ASC, id ASC`,
+        )
+        .all(now) as CronJobRow[];
+      const claimed: ClaimedJob[] = [];
+      for (const row of rows) {
+        if (excluded.has(row.id)) continue;
+        const job = rowToJob(row);
+        const occurrenceAt = Number(row.next_run_at);
+        const nextRunAt = job.cron ? nextCronRunAt(job.cron, now, timeZone) : undefined;
+        if (!job.cron && job.runAt === undefined) continue;
+        if (job.cron && nextRunAt === undefined) continue;
+        const result = this.db
+          .prepare(
+            `UPDATE ext_cron_jobs
+             SET claiming=1, enabled=?, next_run_at=?, last_minute_key=?, updated_at=?
+             WHERE id=? AND enabled=1 AND claiming=0`,
+          )
+          .run(
+            job.cron ? 1 : 0,
+            nextRunAt ?? null,
+            job.cron ? Math.floor(now / 60_000) : job.lastMinuteKey ?? null,
+            now,
+            job.id,
+          );
+        if (result.changes !== 1) continue;
+        claimed.push({
+          job: {
+            ...job,
+            enabled: Boolean(job.cron),
+            nextRunAt,
+            lastMinuteKey: job.cron ? Math.floor(now / 60_000) : job.lastMinuteKey,
+          },
+          occurrenceAt,
+        });
+      }
+      return claimed;
+    });
+    return claim.immediate();
+  }
+
+  claim(id: string, excluded: ReadonlySet<string>): ClaimedJob | undefined {
+    if (excluded.has(id)) return undefined;
+    const result = this.db
+      .prepare('UPDATE ext_cron_jobs SET claiming=1, updated_at=? WHERE id=? AND claiming=0')
+      .run(Date.now(), id);
+    if (result.changes !== 1) return undefined;
+    const job = this.get(id);
+    return job ? { job, occurrenceAt: Date.now() } : undefined;
+  }
+
+  release(id: string): void {
+    this.db.prepare('UPDATE ext_cron_jobs SET claiming=0 WHERE id=?').run(id);
+  }
+
+  finish(jobId: string, log: CronLog): void {
+    const finish = this.db.transaction(() => {
+      this.db.prepare('UPDATE ext_cron_jobs SET claiming=0, last_run_at=? WHERE id=?').run(log.ts, jobId);
+      this.db
+        .prepare('INSERT INTO ext_cron_runs (job_id, job_name, ts, ok, detail) VALUES (?, ?, ?, ?, ?)')
+        .run(log.jobId, log.jobName, log.ts, log.ok ? 1 : 0, log.detail);
+      this.pruneRuns();
+    });
+    finish();
+  }
+
+  listRuns(): CronLog[] {
+    const rows = this.db
+      .prepare(
+        `SELECT job_id, job_name, ts, ok, detail
+         FROM ext_cron_runs ORDER BY ts DESC, id DESC LIMIT ?`,
+      )
+      .all(RUNS_MAX) as CronRunRow[];
+    return rows.map((row) => ({
+      jobId: row.job_id,
+      jobName: row.job_name,
+      ts: Number(row.ts),
+      ok: Number(row.ok) === 1,
+      detail: row.detail,
+    }));
+  }
+
+  importRuns(logs: readonly CronLog[]): void {
+    const insert = this.db.prepare(
+      `INSERT OR IGNORE INTO ext_cron_runs (job_id, job_name, ts, ok, detail, run_key)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    const migrate = this.db.transaction(() => {
+      for (const log of logs) {
+        insert.run(
+          log.jobId,
+          log.jobName,
+          log.ts,
+          log.ok ? 1 : 0,
+          log.detail,
+          `${log.jobId}:${log.ts}:${log.detail}`,
+        );
+      }
+      this.pruneRuns();
+    });
+    migrate();
+  }
+
+  private pruneRuns(): void {
+    this.db.prepare('DELETE FROM ext_cron_runs WHERE ts < ?').run(Date.now() - RUNS_MAX_AGE_MS);
+    this.db
+      .prepare(
+        `DELETE FROM ext_cron_runs WHERE id NOT IN (
+          SELECT id FROM ext_cron_runs ORDER BY ts DESC, id DESC LIMIT ?
+        )`,
+      )
+      .run(RUNS_MAX);
+  }
+}
+
+class MemoryCronRepository implements CronRepository {
+  private jobs: CronJob[] = [];
+  private runs: CronLog[] = [];
+  private claiming = new Set<string>();
+  private importedRunKeys = new Set<string>();
+
+  resetClaims(): void {
+    this.claiming.clear();
+  }
+
+  list(sessionId?: string): CronJob[] {
+    return this.jobs
+      .filter((job) => !sessionId || job.target.sessionId === sessionId)
+      .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  }
+
+  get(id: string): CronJob | undefined {
+    return this.jobs.find((job) => job.id === id);
+  }
+
+  insert(job: CronJob): boolean {
+    if (this.jobs.some((item) => item.id === job.id)) return false;
+    this.jobs.push(job);
+    return true;
+  }
+
+  update(job: CronJob): boolean {
+    const index = this.jobs.findIndex((item) => item.id === job.id);
+    if (index < 0) return false;
+    this.jobs[index] = job;
+    return true;
+  }
+
+  remove(id: string): boolean {
+    const before = this.jobs.length;
+    this.jobs = this.jobs.filter((job) => job.id !== id);
+    this.runs = this.runs.filter((run) => run.jobId !== id);
+    this.claiming.delete(id);
+    return this.jobs.length < before;
+  }
+
+  toggle(id: string, enabled: boolean, nextRunAt: number | undefined): CronJob | undefined {
+    const job = this.get(id);
+    if (!job) return undefined;
+    job.enabled = enabled;
+    job.nextRunAt = nextRunAt;
+    return job;
+  }
+
+  claimDue(now: number, timeZone: string, excluded: ReadonlySet<string>): ClaimedJob[] {
+    const claimed: ClaimedJob[] = [];
+    for (const job of this.jobs) {
+      if (!job.enabled || this.claiming.has(job.id) || excluded.has(job.id)) continue;
+      if (job.nextRunAt === undefined || job.nextRunAt > now) continue;
+      const occurrenceAt = job.nextRunAt;
+      if (job.cron) {
+        const nextRunAt = nextCronRunAt(job.cron, now, timeZone);
+        if (nextRunAt === undefined) continue;
+        job.nextRunAt = nextRunAt;
+        job.lastMinuteKey = Math.floor(now / 60_000);
+      } else {
+        job.enabled = false;
+        job.nextRunAt = undefined;
+      }
+      this.claiming.add(job.id);
+      claimed.push({ job: { ...job }, occurrenceAt });
+    }
+    return claimed;
+  }
+
+  claim(id: string, excluded: ReadonlySet<string>): ClaimedJob | undefined {
+    if (excluded.has(id) || this.claiming.has(id)) return undefined;
+    const job = this.get(id);
+    if (!job) return undefined;
+    this.claiming.add(id);
+    return { job: { ...job }, occurrenceAt: Date.now() };
+  }
+
+  release(id: string): void {
+    this.claiming.delete(id);
+  }
+
+  finish(jobId: string, log: CronLog): void {
+    this.claiming.delete(jobId);
+    const job = this.get(jobId);
+    if (job) job.lastRunAt = log.ts;
+    this.runs.unshift(log);
+    const cutoff = Date.now() - RUNS_MAX_AGE_MS;
+    this.runs = this.runs.filter((run) => run.ts >= cutoff).slice(0, RUNS_MAX);
+  }
+
+  listRuns(): CronLog[] {
+    return [...this.runs].sort((a, b) => b.ts - a.ts).slice(0, RUNS_MAX);
+  }
+
+  importRuns(logs: readonly CronLog[]): void {
+    for (const log of logs) {
+      const key = `${log.jobId}:${log.ts}:${log.detail}`;
+      if (this.importedRunKeys.has(key)) continue;
+      this.importedRunKeys.add(key);
+      this.runs.push(log);
+    }
+    const cutoff = Date.now() - RUNS_MAX_AGE_MS;
+    this.runs = this.runs
+      .filter((run) => run.ts >= cutoff)
+      .sort((a, b) => b.ts - a.ts)
+      .slice(0, RUNS_MAX);
+  }
+}
+
+function cronSummary(expr: string): string {
+  const [minute, hour, day, month, weekday] = expr.trim().split(/\s+/);
+  if (!minute || !hour) return 'Cron 表达式';
+  if (minute.startsWith('*/')) return `每 ${minute.slice(2)} 分钟`;
+  if (hour === '*' && day === '*' && month === '*' && weekday === '*') {
+    return minute === '0' ? '每小时整点' : `每小时第 ${minute} 分`;
+  }
+  if (day === '*' && month === '*' && weekday === '*') {
+    return `每天 ${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`;
+  }
+  if (weekday === '1-5') return `工作日 ${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`;
+  if (weekday === '1') return `每周一 ${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`;
+  if (weekday === '0' || weekday === '7') return `每周日 ${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`;
+  return `Cron ${expr.trim()}`;
+}
+
+export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+  const log = pluginLogger(ctx, name);
+  const timeZone = String(config.timezone || 'Asia/Shanghai');
+  const maxJobsPerSession = Math.max(1, Number(config.maxJobsPerSession) || 10);
+  const jobTimeoutMs = Math.max(50, Number(config.jobTimeoutMs) || 90_000);
+  const defaultModel = parseModel(config.model);
+  const storage = ctx.get('storage') as StorageService | undefined;
+  const configText = (key: string): string => (typeof config[key] === 'string' ? String(config[key]) : '');
+  const legacyDir =
+    configText('__dataDir') ||
+    configText('dataDir') ||
+    storage?.pluginDataDir(name) ||
+    path.resolve('data', 'plugin-data', name);
+  const legacyFile = path.join(legacyDir, 'jobs.json');
+
+  storage?.migrate(name, 1, CRON_DDL);
+  const repo: CronRepository = storage
+    ? new SqliteCronRepository(storage.db)
+    : new MemoryCronRepository();
+  if (!storage) {
+    log.warn('storage 未装配：定时任务仅驻留内存，不会跨重启恢复');
+  }
+  repo.resetClaims();
+
+  const deleting = new Set<string>();
+  const runningJobIds = new Set<string>();
+  const activeRuns = new Map<string, ActiveRun>();
+  const activeControllers = new Set<AbortController>();
+  let unloading = false;
+
+  const platformNetwork = (platformId: string): string => {
+    try {
+      const platform = ctx.get('platform') as PlatformManager | undefined;
+      const adapter = platform?.listAdapters().find((item) => item.id === platformId);
+      if (adapter?.network) return adapter.network;
+    } catch {
+      // 平台尚未就绪时使用受控回退，任务仍记录为可恢复的目标。
+    }
+    if (platformId === 'webchat' || platformId === 'web') return 'web';
+    return 'qq';
+  };
+
+  const legacyJob = (raw: unknown): CronJob | undefined => {
+    const value = asRecord(raw);
+    if (!value) return undefined;
+    const target = asRecord(value.target);
+    const id = String(value.id ?? '').trim();
+    const platform = String(target?.platform ?? '').trim();
+    const sessionId = String(target?.sessionId ?? '').trim();
+    if (!id || !SAFE_ID_RE.test(id) || !platform || !sessionId) return undefined;
+    const cron = value.cron ? normalizeCron(String(value.cron)) : undefined;
+    if (cron && !isValidCron(cron)) return undefined;
+    const runAt = finiteNumber(value.runAt);
+    if (!cron && runAt === undefined) return undefined;
+    const enabled = value.enabled !== false;
+    const nextRunAt = enabled ? (cron ? nextCronRunAt(cron, Date.now(), timeZone) : runAt) : undefined;
+    if (enabled && nextRunAt === undefined) return undefined;
+    const toolArgs = asRecord(value.toolArgs);
+    const chatType = normalizeChatType(value.chatType);
+    const lastRunAt = finiteNumber(value.lastRunAt);
+    const lastMinuteKey = finiteNumber(value.lastMinuteKey);
+    return {
+      id,
+      name: String(value.name ?? value.payload ?? '定时任务').slice(0, MAX_NAME_CHARS),
+      ...(cron ? { cron } : {}),
+      ...(runAt !== undefined ? { runAt } : {}),
+      ...(nextRunAt !== undefined ? { nextRunAt } : {}),
+      action: normalizeAction(value.action) ?? 'message',
+      payload: String(value.payload ?? value.text ?? ''),
+      ...(toolArgs ? { toolArgs } : {}),
+      target: { platform, sessionId },
+      ...(chatType ? { chatType } : {}),
+      network: platformNetwork(platform),
+      ...(defaultModel ? { model: defaultModel } : {}),
+      enabled,
+      createdAt: finiteNumber(value.createdAt) ?? Date.now(),
+      ...(lastRunAt !== undefined ? { lastRunAt } : {}),
+      ...(lastMinuteKey !== undefined ? { lastMinuteKey } : {}),
+      creatorId: 'webui',
+      creatorIsAdmin: true,
+      origin: 'webui',
+    };
+  };
+
+  const migrateLegacyJobs = (): void => {
+    if (!storage || !fs.existsSync(legacyFile)) return;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(legacyFile, 'utf8')) as unknown;
+    } catch (error) {
+      log.error('旧 jobs.json 解析失败，保留原文件且不删除数据', error);
+      return;
+    }
+    const record = asRecord(raw);
+    const rawJobs: unknown[] = Array.isArray(raw) ? raw : Array.isArray(record?.jobs) ? record?.jobs ?? [] : [];
+    const rawLogs: unknown[] = Array.isArray(record?.logs) ? record?.logs ?? [] : [];
+    let imported = 0;
+    for (const item of rawJobs) {
+      const job = legacyJob(item);
+      if (job && repo.insert(job)) imported += 1;
+    }
+    const logs: CronLog[] = [];
+    for (const item of rawLogs.slice(0, RUNS_MAX)) {
+      const value = asRecord(item);
+      const jobId = String(value?.jobId ?? '').trim();
+      const ts = finiteNumber(value?.ts);
+      if (!jobId || ts === undefined) continue;
+      logs.push({
+        jobId,
+        jobName: String(value?.jobName ?? jobId),
+        ts,
+        ok: value?.ok === true,
+        detail: String(value?.detail ?? ''),
+      });
+    }
+    repo.importRuns(logs);
+    try {
+      const backup = `${legacyFile}.migrated.bak`;
+      if (fs.existsSync(backup)) fs.rmSync(backup, { force: true });
+      fs.renameSync(legacyFile, backup);
+      log.info(`旧 jobs.json 已迁移至 SQLite（${imported} 个任务），原文件改名为 ${path.basename(backup)}`);
+    } catch (error) {
+      log.error('旧 jobs.json 已导入 SQLite，但改名备份失败，将在下次启动幂等重试', error);
+    }
+  };
+
+  migrateLegacyJobs();
+
+  const buildAuthEvent = (job: CronJob): UnifiedMessageEvent => {
+    const chatType = job.chatType ?? (job.target.sessionId.includes('group') ? 'group' : 'private');
+    const targetId = job.target.sessionId.split(':').filter(Boolean).at(-1);
+    return {
+      platform: job.target.platform,
+      chatType,
+      sessionId: job.target.sessionId,
+      scopeKey: scopeOf(job).scopeKey,
+      ...(chatType === 'group' && targetId ? { groupId: targetId } : {}),
+      senderId: job.creatorId,
+      senderName: job.creatorId,
+      isAtBot: true,
+      isReplyToBot: false,
+      text: '',
+      synthetic: true,
+      skipMemory: true,
+      reply: async () => {},
+    };
+  };
+
+  const buildEvent = (
+    job: CronJob,
+    text: string,
+    occurrenceAt: number,
+    reply: (content: ReplyContent) => Promise<void>,
+  ): UnifiedMessageEvent => {
+    const chatType = job.chatType ?? (job.target.sessionId.includes('group') ? 'group' : 'private');
+    const targetId = job.target.sessionId.split(':').filter(Boolean).at(-1);
+    const model = job.model?.uid ? job.model : defaultModel;
+    return {
+      platform: job.target.platform,
+      chatType,
+      sessionId: job.target.sessionId,
+      scopeKey: scopeOf(job).scopeKey,
+      ...(chatType === 'group' && targetId ? { groupId: targetId } : {}),
+      senderId: 'ext-cron',
+      senderName: 'CronScheduler',
+      isAtBot: true,
+      isReplyToBot: false,
+      text,
+      synthetic: true,
+      skipMemory: true,
+      raw: {
+        __cronJobId: job.id,
+        __cronOccurrenceAt: occurrenceAt,
+        ...(model?.uid ? { __cronModel: model } : {}),
+      },
+      reply,
+    };
+  };
+
+  const isAdmin = (event: UnifiedMessageEvent): boolean => {
+    const auth = ctx.get('auth') as AuthService | undefined;
+    return auth?.isAdmin(event) === true;
+  };
+
+  const canManage = (job: CronJob, event: UnifiedMessageEvent | undefined): boolean => {
+    if (!event) return false;
+    if (isAdmin(event)) return true;
+    if (job.origin === 'webui') return false;
+    return event.senderId === job.creatorId;
+  };
+
+  const canWake = (job: CronJob): boolean => {
+    if (job.action === 'message' || job.origin === 'webui') return true;
+    if (!job.creatorIsAdmin) return false;
+    return isAdmin(buildAuthEvent(job));
+  };
+
+  const deliver = async (job: CronJob, content: ReplyContent): Promise<void> => {
+    const platform = ctx.get('platform') as PlatformManager | undefined;
+    if (!platform) throw new Error('平台枢纽未装配，定时任务无法投递');
+    const receipt = await platform.deliverToSession(job.target.platform, job.target.sessionId, content);
+    if (!receipt.ok) throw new Error(receipt.error ?? `投递失败: ${job.target.sessionId}`);
+  };
+
+  const assertActive = (controller: AbortController): void => {
+    if (controller.signal.aborted) throw new Error('Aborted');
+  };
+
+  const runDirectGroup = async (
+    claims: readonly ClaimedJob[],
+    controller: AbortController,
+    recorded: Set<string>,
+  ): Promise<void> => {
+    const primary = claims[0];
+    if (!primary) return;
+    const finish = (job: CronJob, ok: boolean, detail: string): void => {
+      if (recorded.has(job.id) || unloading) return;
+      recorded.add(job.id);
+      try {
+        repo.finish(job.id, { jobId: job.id, jobName: job.name, ts: Date.now(), ok, detail });
+      } catch (error) {
+        log.error(`写入定时任务运行记录失败: ${job.id}`, error);
+      }
+    };
+
+    const run = async (): Promise<void> => {
+      assertActive(controller);
+      const messageClaims = claims.filter(({ job }) => job.action === 'message');
+      if (messageClaims.length) {
+        const combined = messageClaims.map(({ job }) => job.payload).join('\n');
+        await deliver(messageClaims[0]!.job, combined);
+        for (const { job } of messageClaims) finish(job, true, 'Executed message');
+      }
+      for (const { job, occurrenceAt } of claims) {
+        if (job.action !== 'tool') continue;
+        assertActive(controller);
+        let replied = false;
+        try {
+          const event = buildEvent(job, job.payload, occurrenceAt, async (content) => {
+            assertActive(controller);
+            replied = true;
+            await deliver(job, content);
+          });
+          const result = await ctx.pipeline.invokeTool(job.payload, job.toolArgs ?? {}, event);
+          if (!replied && result !== undefined && result !== null) {
+            assertActive(controller);
+            await deliver(job, result);
+          }
+          finish(job, true, 'Executed tool');
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          log.error(`定时任务 ${job.id} 执行失败: ${detail}`, error);
+          finish(job, false, detail);
+        }
+      }
+      assertActive(controller);
+    };
+
+    const pulseText = claims.map(({ job }) => job.payload).join('\n');
+    const submitted = await submitScheduledPulseViaActor(ctx, primary.job, run, pulseText);
+    if (!submitted) await run();
+  };
+
+  const runAgentGroup = async (
+    claims: readonly ClaimedJob[],
+    controller: AbortController,
+    recorded: Set<string>,
+  ): Promise<void> => {
+    const first = claims[0];
+    if (!first) return;
+    const ingress = ctx.get('ingress') as { submit(event: UnifiedMessageEvent): Promise<void> } | undefined;
+    if (!ingress) throw new Error('ingress 未装配：无法执行 agent 定时任务');
+    const occurrenceAt = Math.max(...claims.map((claim) => claim.occurrenceAt));
+    const frame = buildScheduledFraming(
+      claims.map(({ job }) => job.id),
+      claims.map(({ job }) => job.payload),
+      occurrenceAt,
+    );
+    const event = buildEvent(first.job, frame, occurrenceAt, async (content) => {
+      assertActive(controller);
+      await deliver(first.job, content);
+    });
+    await ingress.submit(event);
+    assertActive(controller);
+    for (const { job } of claims) {
+      if (recorded.has(job.id) || unloading) continue;
+      recorded.add(job.id);
+      repo.finish(job.id, { jobId: job.id, jobName: job.name, ts: Date.now(), ok: true, detail: 'Executed agent' });
+    }
+  };
+
+  const groupClaims = (claims: readonly ClaimedJob[]): ClaimedJob[][] => {
+    const groups = new Map<string, ClaimedJob[]>();
+    for (const claim of claims) {
+      const key = scopeOf(claim.job).scopeKey;
+      const group = groups.get(key);
+      if (group) group.push(claim);
+      else groups.set(key, [claim]);
+    }
+    return [...groups.values()];
+  };
+
+  const executeClaims = async (claims: readonly ClaimedJob[]): Promise<void> => {
+    const recorded = new Set<string>();
+    for (const group of groupClaims(claims)) {
+      const eligible: ClaimedJob[] = [];
+      for (const claim of group) {
+        if (!canWake(claim.job)) {
+          if (!recorded.has(claim.job.id) && !unloading) {
+            recorded.add(claim.job.id);
+            try {
+              repo.finish(claim.job.id, {
+                jobId: claim.job.id,
+                jobName: claim.job.name,
+                ts: Date.now(),
+                ok: false,
+                detail: '拒绝执行：任务创建者已失去 Bot 管理员权限',
+              });
+            } catch (error) {
+              log.error(`写入定时任务失败记录失败: ${claim.job.id}`, error);
+            }
+          }
+          continue;
+        }
+        eligible.push(claim);
+      }
+      if (!eligible.length) continue;
+
+      const controller = new AbortController();
+      activeControllers.add(controller);
+      for (const claim of eligible) runningJobIds.add(claim.job.id);
+      let resolveDone!: () => void;
+      const done = new Promise<void>((resolve) => {
+        resolveDone = resolve;
+      });
+      for (const claim of eligible) activeRuns.set(claim.job.id, { controller, done });
+
+      let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutTimer = setTimeout(() => {
+          reject(new Error(`任务超时（${jobTimeoutMs}ms）`));
+          controller.abort(new Error('job timeout'));
+          const actor = ctx.get('actor') as { stop(scopeKey?: string): number } | undefined;
+          try {
+            actor?.stop(scopeOf(eligible[0]!.job).scopeKey);
+          } catch {
+            // 中止失败不改变已经超时的结算
+          }
+        }, jobTimeoutMs);
+        timeoutTimer.unref?.();
+      });
+      const abortPromise = new Promise<never>((_, reject) => {
+        controller.signal.addEventListener('abort', () => reject(new Error('Aborted')), { once: true });
+      });
+
+      const task = (async () => {
+        const direct = eligible.filter(({ job }) => job.action !== 'agent');
+        const agents = eligible.filter(({ job }) => job.action === 'agent');
+        if (direct.length) await runDirectGroup(direct, controller, recorded);
+        if (agents.length) await runAgentGroup(agents, controller, recorded);
+      })();
+      const settled = task
+        .catch((error) => {
+          const detail = error instanceof Error ? error.message : String(error);
+          for (const { job } of eligible) {
+            if (recorded.has(job.id) || unloading) continue;
+            recorded.add(job.id);
+            log.error(`定时任务 ${job.id} 执行失败: ${detail}`, error);
+            try {
+              repo.finish(job.id, {
+                jobId: job.id,
+                jobName: job.name,
+                ts: Date.now(),
+                ok: false,
+                detail,
+              });
+            } catch (persistError) {
+              log.error(`写入定时任务失败记录失败: ${job.id}`, persistError);
+            }
+          }
+        })
+        .finally(() => {
+          if (timeoutTimer) clearTimeout(timeoutTimer);
+          activeControllers.delete(controller);
+          for (const { job } of eligible) {
+            runningJobIds.delete(job.id);
+            if (activeRuns.get(job.id)?.controller === controller) activeRuns.delete(job.id);
+          }
+          resolveDone();
+        });
+
+      try {
+        await Promise.race([settled, abortPromise, timeoutPromise]);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        for (const { job } of eligible) {
+          if (recorded.has(job.id) || unloading) continue;
+          recorded.add(job.id);
+          try {
+            repo.finish(job.id, {
+              jobId: job.id,
+              jobName: job.name,
+              ts: Date.now(),
+              ok: false,
+              detail,
+            });
+          } catch (persistError) {
+            log.error(`写入定时任务失败记录失败: ${job.id}`, persistError);
+          }
+        }
+      }
+    }
+  };
+
+  const deleteJob = async (id: string): Promise<boolean> => {
+    if (!repo.get(id)) return false;
+    deleting.add(id);
+    try {
+      const active = activeRuns.get(id);
+      if (active) {
+        active.controller.abort(new Error(`任务 ${id} 已删除`));
+        await active.done;
+      }
+      return repo.remove(id);
+    } finally {
+      deleting.delete(id);
+    }
+  };
+
+  const buildNewJob = (
+    input: Record<string, unknown>,
+    target: MessageTarget | undefined,
+    chatType: ChatType | undefined,
+    owner: { creatorId: string; creatorIsAdmin: boolean; origin: 'chat' | 'webui' },
+  ): AddJobResult => {
+    if (!target?.sessionId || !target?.platform) return { ok: false, error: '缺少目标会话 target' };
+    const existing = repo.list();
+    if (existing.length >= MAX_GLOBAL_JOBS) {
+      return { ok: false, error: `任务总数已达上限 (${MAX_GLOBAL_JOBS})` };
+    }
+    if (existing.filter((job) => job.target.sessionId === target.sessionId).length >= maxJobsPerSession) {
+      return { ok: false, error: `超过单会话任务上限 (${maxJobsPerSession})` };
+    }
+
+    const cron = input.cron ? normalizeCron(String(input.cron)) : undefined;
+    if (cron && !isValidCron(cron)) {
+      return { ok: false, error: '无效的 5 段 Cron 表达式（字段越界、step 必须 >0）' };
+    }
+    const delayMinutes = finiteNumber(input.delayMinutes);
+    const runAt = finiteNumber(input.runAt) ??
+      (delayMinutes !== undefined && delayMinutes > 0 ? Date.now() + delayMinutes * 60_000 : undefined);
+    if (!cron && runAt === undefined) {
+      return { ok: false, error: '必须提供 cron、runAt 或 delayMinutes' };
+    }
+    const nextRunAt = cron ? nextCronRunAt(cron, Date.now(), timeZone) : runAt;
+    if (nextRunAt === undefined) return { ok: false, error: '无法计算下一次执行时间' };
+
+    const id = String(input.id || `cron_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`).trim();
+    if (!SAFE_ID_RE.test(id)) return { ok: false, error: '任务 ID 含非法字符' };
+    const name = String(input.name || input.payload || '定时任务').slice(0, MAX_NAME_CHARS);
+    const payload = String(input.payload || input.text || '');
+    if (payload.length > MAX_PAYLOAD_CHARS) {
+      return { ok: false, error: `payload 不能超过 ${MAX_PAYLOAD_CHARS} 字` };
+    }
+    const toolArgs = asRecord(input.toolArgs);
+    if (toolArgs && JSON.stringify(toolArgs).length > MAX_TOOL_ARGS_CHARS) {
+      return { ok: false, error: `toolArgs 序列化后不能超过 ${MAX_TOOL_ARGS_CHARS} 字` };
+    }
+
+    const job: CronJob = {
+      id,
+      name,
+      ...(cron ? { cron } : {}),
+      ...(cron ? {} : { runAt }),
+      nextRunAt,
+      action: normalizeAction(input.action) ?? 'message',
+      payload,
+      ...(toolArgs ? { toolArgs } : {}),
+      target: { platform: target.platform, sessionId: target.sessionId },
+      ...(chatType ? { chatType } : {}),
+      network: platformNetwork(target.platform),
+      ...(defaultModel ? { model: defaultModel } : {}),
+      enabled: input.enabled !== false,
+      createdAt: Date.now(),
+      creatorId: owner.creatorId,
+      creatorIsAdmin: owner.creatorIsAdmin,
+      origin: owner.origin,
+    };
+    if (!repo.insert(job)) return { ok: false, error: `任务 ID 已存在: ${job.id}` };
+    return { ok: true, job };
+  };
+
+  const buildEditedJob = (job: CronJob, input: Record<string, unknown>): AddJobResult => {
+    const targetRecord = asRecord(input.target);
+    const target = targetRecord
+      ? {
+          platform: String(targetRecord.platform ?? job.target.platform),
+          sessionId: String(targetRecord.sessionId ?? job.target.sessionId),
+        }
+      : job.target;
+    if (!target.platform || !target.sessionId) return { ok: false, error: '缺少目标会话 target' };
+
+    const cron = hasOwn(input, 'cron')
+      ? (input.cron ? normalizeCron(String(input.cron)) : undefined)
+      : job.cron;
+    if (cron && !isValidCron(cron)) {
+      return { ok: false, error: 'Cron 表达式无效（字段越界或 step 必须 >0）' };
+    }
+    const delayMinutes = finiteNumber(input.delayMinutes);
+    let runAt = job.runAt;
+    if (hasOwn(input, 'runAt')) runAt = finiteNumber(input.runAt);
+    else if (delayMinutes !== undefined && delayMinutes > 0) runAt = Date.now() + delayMinutes * 60_000;
+    if (cron) runAt = undefined;
+    if (!cron && runAt === undefined) return { ok: false, error: '必须提供 cron、runAt 或 delayMinutes' };
+    const nextRunAt = cron ? nextCronRunAt(cron, Date.now(), timeZone) : runAt;
+    if (nextRunAt === undefined) return { ok: false, error: '无法计算下一次执行时间' };
+
+    const action = hasOwn(input, 'action') ? normalizeAction(input.action) : job.action;
+    if (!action) return { ok: false, error: 'action 仅支持 message / tool / agent' };
+    const payload = String(input.payload ?? input.text ?? job.payload);
+    if (payload.length > MAX_PAYLOAD_CHARS) {
+      return { ok: false, error: `payload 不能超过 ${MAX_PAYLOAD_CHARS} 字` };
+    }
+    const toolArgs = hasOwn(input, 'toolArgs') ? asRecord(input.toolArgs) : job.toolArgs;
+    if (toolArgs && JSON.stringify(toolArgs).length > MAX_TOOL_ARGS_CHARS) {
+      return { ok: false, error: `toolArgs 序列化后不能超过 ${MAX_TOOL_ARGS_CHARS} 字` };
+    }
+    const candidate: CronJob = {
+      ...job,
+      name: String(input.name ?? job.name).slice(0, MAX_NAME_CHARS),
+      ...(cron ? { cron } : { cron: undefined }),
+      runAt,
+      nextRunAt,
+      action,
+      payload,
+      ...(toolArgs ? { toolArgs } : { toolArgs: undefined }),
+      target: { platform: target.platform, sessionId: target.sessionId },
+      chatType: hasOwn(input, 'chatType') ? normalizeChatType(input.chatType) : job.chatType,
+      network: target.platform === job.target.platform ? job.network : platformNetwork(target.platform),
+      enabled: typeof input.enabled === 'boolean' ? input.enabled : job.enabled,
+      lastMinuteKey: undefined,
+    };
+    if (!repo.update(candidate)) return { ok: false, error: '未找到任务' };
+    return { ok: true, job: candidate };
+  };
+
+  // 仅对 ext-cron 自己构造的 synthetic 事件生效；不改变普通会话的模型决策。
+  ctx.on('bot/prepare-context', (req: PipelineRequest) => {
+    const marker = (req.event.raw as { __cronModel?: ModelSlotValue } | undefined)?.__cronModel;
+    if (marker?.uid) req.decision.model = marker;
+  });
+
+  ctx.pipeline.registerTool({
+    name: 'schedule_task',
+    triggers: ['提醒我', '定时', '每天', '闹钟'],
+    scope: 'all',
+    description: '创建定时或周期提醒任务',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+        cron: { type: 'string' },
+        delayMinutes: { type: 'number' },
+        runAt: { type: 'number' },
+        action: { type: 'string', enum: ['message', 'tool', 'agent'] },
+        payload: { type: 'string' },
+        toolArgs: { type: 'object' },
+      },
+      required: ['payload'],
+    },
+    async execute(args, { event }) {
+      if (!event?.sessionId) return '无法获取当前会话';
+      const action = normalizeAction(args.action) ?? 'message';
+      const creatorIsAdmin = isAdmin(event);
+      if (action !== 'message' && !creatorIsAdmin) {
+        return `权限不足：只有 Bot 管理员可以创建 ${action} 类型的定时任务。`;
+      }
+      const result = buildNewJob(
+        { ...args, action },
+        { platform: event.platform || 'onebot', sessionId: event.sessionId },
+        event.chatType,
+        { creatorId: event.senderId, creatorIsAdmin, origin: 'chat' },
+      );
+      return result.ok ? `已创建定时任务 [${result.job.id}] ${result.job.name}` : `创建失败: ${result.error}`;
+    },
+  });
+
+  ctx.pipeline.registerTool({
+    name: 'list_tasks',
+    triggers: ['查看定时', '我的提醒', '任务列表'],
+    scope: 'all',
+    description: '列出当前会话的所有定时任务及其创建者',
+    parameters: { type: 'object', properties: {} },
+    async execute(_args, { event }) {
+      const list = repo.list(event?.sessionId);
+      if (!list.length) return '当前会话暂无定时任务';
+      return list
+        .map((job) => {
+          const schedule = job.cron || (job.runAt ? new Date(job.runAt).toISOString() : '未设置');
+          const creator = `${job.creatorId}${job.creatorIsAdmin ? '/管理员' : ''}`;
+          return `[${job.id}] ${job.name} (${schedule}) [${job.enabled ? '启用' : '停用'}] 创建者:${creator} 来源:${job.origin}`;
+        })
+        .join('\n');
+    },
+  });
+
+  ctx.pipeline.registerTool({
+    name: 'cancel_task',
+    triggers: ['取消提醒', '取消定时', '删除闹钟'],
+    scope: 'all',
+    description: '取消当前会话的指定定时任务（仅创建者或 Bot 管理员）',
+    parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+    async execute({ id }, { event }) {
+      const job = repo.get(String(id ?? ''));
+      if (!job || job.target.sessionId !== event?.sessionId) {
+        return '拒绝操作：任务不存在或不属于当前会话';
+      }
+      if (!canManage(job, event)) {
+        return '拒绝操作：仅任务创建者或 Bot 管理员可以取消该任务';
+      }
+      const removed = await deleteJob(job.id);
+      return removed ? `已取消任务 [${job.id}] ${job.name}` : '拒绝操作：任务已不存在';
+    },
+  });
+
+  ctx.pipeline.registerTool({
+    name: 'edit_task',
+    triggers: ['修改定时', '编辑提醒'],
+    scope: 'all',
+    description: '编辑当前会话的定时任务（仅创建者或 Bot 管理员）',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' },
+        name: { type: 'string' },
+        cron: { type: 'string' },
+        runAt: { type: 'number' },
+        delayMinutes: { type: 'number' },
+        payload: { type: 'string' },
+        action: { type: 'string', enum: ['message', 'tool', 'agent'] },
+      },
+      required: ['id'],
+    },
+    async execute(args, { event }) {
+      const job = repo.get(String(args.id ?? ''));
+      if (!job || job.target.sessionId !== event?.sessionId) {
+        return '拒绝操作：任务不存在或不属于当前会话';
+      }
+      if (!canManage(job, event)) {
+        return '拒绝操作：仅任务创建者或 Bot 管理员可以编辑该任务';
+      }
+      const nextAction = normalizeAction(args.action);
+      if (nextAction && nextAction !== 'message' && event && !isAdmin(event)) {
+        return `权限不足：只有 Bot 管理员可以设置 ${nextAction} 类型任务。`;
+      }
+      const result = buildEditedJob(job, args);
+      return result.ok ? `已更新任务 [${result.job.id}] ${result.job.name}` : `编辑失败: ${result.error}`;
+    },
+  });
+
+  ctx.webui.registerRoute(name, 'GET', '/preview', (req) => {
+    const raw = String(req.query?.cron ?? '').trim();
+    if (!raw) return { ok: false, error: '请提供 5 段 Cron 表达式' };
+    const expression = normalizeCron(raw);
+    if (!isValidCron(expression)) return { ok: false, error: 'Cron 表达式无效（字段越界或 step 必须 >0）' };
+    const zone = String(req.query?.timezone || timeZone);
+    return {
+      ok: true,
+      normalized: expression,
+      summary: cronSummary(expression),
+      nextRunAt: nextCronRunAt(expression, Date.now(), zone) ?? null,
+      timezone: zone,
+    };
+  });
+
+  ctx.webui.registerPage({
+    pluginName: name,
+    title: '未来任务',
+    group: 'extension',
+    icon: '⏰',
+    view: 'cron',
+  });
+
+  const presentJobs = () => {
+    const runs = repo.listRuns();
+    return repo.list().map((job) => ({
+      ...job,
+      nextRunAt: job.nextRunAt ?? (job.cron ? nextCronRunAt(job.cron, Date.now(), timeZone) : job.runAt),
+      recentLogs: runs.filter((entry) => entry.jobId === job.id).slice(0, 10),
+    }));
+  };
+
+  ctx.webui.registerRoute(name, 'GET', '/jobs', () => ({
+    jobs: presentJobs(),
+    logs: repo.listRuns(),
+    timezone: timeZone,
+    maxJobsPerSession,
+  }));
+
+  ctx.webui.registerRoute(name, 'POST', '/jobs', (req) => {
+    const body = req.body ?? {};
+    return buildNewJob(
+      body,
+      asRecord(body)?.target as MessageTarget | undefined,
+      normalizeChatType(body.chatType),
+      { creatorId: 'webui', creatorIsAdmin: true, origin: 'webui' },
+    );
+  });
+
+  ctx.webui.registerRoute(name, 'PUT', '/jobs/:id', (req) => {
+    const job = repo.get(String(req.params?.id ?? ''));
+    if (!job) return { ok: false, error: '未找到任务' };
+    return buildEditedJob(job, req.body ?? {});
+  });
+
+  ctx.webui.registerRoute(name, 'DELETE', '/jobs/:id', async (req) => {
+    const removed = await deleteJob(String(req.params?.id ?? ''));
+    return removed ? { ok: true } : { ok: false, error: '未找到任务' };
+  });
+
+  ctx.webui.registerRoute(name, 'POST', '/jobs/:id/toggle', (req) => {
+    const job = repo.get(String(req.params?.id ?? ''));
+    if (!job) return { ok: false, error: '未找到任务' };
+    const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : !job.enabled;
+    const nextRunAt = enabled
+      ? (job.cron ? nextCronRunAt(job.cron, Date.now(), timeZone) : job.runAt)
+      : job.nextRunAt;
+    const updated = repo.toggle(job.id, enabled, nextRunAt);
+    return updated ? { ok: true, job: updated } : { ok: false, error: '未找到任务' };
+  });
+
+  ctx.webui.registerRoute(name, 'POST', '/jobs/:id/run', async (req, res) => {
+    const job = repo.get(String(req.params?.id ?? ''));
+    if (!job) return { ok: false, error: '未找到任务' };
+    if (runningJobIds.has(job.id)) {
+      const payload = { ok: false, error: '该任务正在执行中，请等待本次试跑结束再重试。' };
+      if (res?.writeHead) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end?.(JSON.stringify(payload));
+        return;
+      }
+      return payload;
+    }
+    const claim = repo.claim(job.id, deleting);
+    if (!claim) {
+      const payload = { ok: false, error: '该任务正在执行中，请等待本次试跑结束再重试。' };
+      if (res?.writeHead) {
+        res.writeHead(409, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end?.(JSON.stringify(payload));
+        return;
+      }
+      return payload;
+    }
+    const startedAt = Date.now();
+    await executeClaims([claim]);
+    const entry = repo.listRuns().find((item) => item.jobId === job.id && item.ts >= startedAt);
+    return entry
+      ? { ok: true, log: entry, durationMs: Date.now() - startedAt }
+      : { ok: false, error: '任务执行结束但未生成运行记录' };
+  });
+
+  // 互斥闸：上一轮 tick 未结束时直接跳过；每轮先在事务内抢占，再按 scope 合并执行。
+  let ticking = false;
+  const tick = async (): Promise<void> => {
+    if (ticking) return;
+    ticking = true;
+    try {
+      const claims = repo.claimDue(Date.now(), timeZone, deleting);
+      if (claims.length) await executeClaims(claims);
+    } finally {
+      ticking = false;
+    }
+  };
+
+  ctx.effect(() => {
+    const intervalMs = Math.max(50, Number(config.tickIntervalMs) || 15_000);
+    const timer = setInterval(() => {
+      void tick().catch((error) => log.error('tick 失败', error));
+    }, intervalMs);
+    return () => {
+      unloading = true;
+      clearInterval(timer);
+      for (const controller of activeControllers) controller.abort();
+      activeControllers.clear();
+    };
+  });
+}

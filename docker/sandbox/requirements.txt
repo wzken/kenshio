@@ -1,0 +1,8 @@
+pandas
+matplotlib
+openpyxl
+pypdf
+reportlab
+pillow
+python-docx
+ebooklib

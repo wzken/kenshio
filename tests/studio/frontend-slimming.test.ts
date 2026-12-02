@@ -1,0 +1,70 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const WEB_SRC = path.join(REPO_ROOT, 'web', 'src');
+
+function read(relPath: string): string {
+  return fs.readFileSync(path.join(REPO_ROOT, relPath), 'utf8');
+}
+
+describe('P4.5 frontend slimming', () => {
+  it('removes echarts from manifests and renders working-memory charts with SVG', () => {
+    const pkg = JSON.parse(read('package.json')) as { dependencies?: Record<string, string> };
+    const lock = read('package-lock.json');
+    const lens = read('web/src/views/cognitive/WorkingMemoryLens.tsx');
+
+    expect(pkg.dependencies?.echarts).toBeUndefined();
+    expect(lock).not.toContain('node_modules/echarts');
+    expect(lock).not.toContain('node_modules/zrender');
+    expect(lens).not.toContain("from 'echarts'");
+    expect(lens).not.toContain('echarts.init');
+    expect(lens).toContain('<svg');
+    expect(lens).toContain('viewBox');
+    expect(lens).toContain('data-testid="wm-trend-chart"');
+    expect(lens).toContain('data-testid="wm-gauge"');
+    expect(lens).toContain('四段工作记忆与前缀缓存命中趋势');
+  });
+
+  it('keeps the protected star-map and flow lenses intact', () => {
+    const spaceLens = read('web/src/views/cognitive/SpaceLens.tsx');
+    const flowLens = read('web/src/views/cognitive/FlowLens.tsx');
+
+    expect(spaceLens).toContain("from 'react-force-graph-2d'");
+    expect(spaceLens.length).toBeGreaterThan(60_000);
+    expect(flowLens).toContain("from '@xyflow/react'");
+    expect(flowLens.length).toBeGreaterThan(20_000);
+  });
+
+  it('keeps ConfigVisualEditors lean and delegates shared fields to SchemaForm', () => {
+    const source = fs.readFileSync(path.join(WEB_SRC, 'views', 'ConfigVisualEditors.tsx'), 'utf8');
+    const lineCount = source.split('\n').length;
+    const schemaFormUses = source.match(/<SchemaForm/g) ?? [];
+
+    expect(lineCount).toBeLessThan(700);
+    expect(schemaFormUses.length).toBeGreaterThanOrEqual(2);
+    expect(source).toContain("from './config-visual/PluginConfigsEditor'");
+    expect(source).toContain("from './config-visual/BootStateViewer'");
+    expect(source).not.toMatch(/\bTODO\b|NotImplemented|it\.skip|it\.todo/);
+  });
+
+  it('delegates App session, log, approval, and extension SSE effects to focused hooks', () => {
+    const app = read('web/src/App.tsx');
+
+    expect(app).toContain("from './lib/use-auth-session'");
+    expect(app).toContain("from './lib/use-log-stream'");
+    expect(app).toContain("from './lib/use-approvals-polling'");
+    expect(app).toContain("from './lib/use-ext-bridge-sse'");
+    expect(app).not.toContain("fetch('/api/logs/stream'");
+    expect(app).not.toContain("fetch('/api/auth/login'");
+    expect(app).not.toContain('sseAbortMapRef');
+
+    expect(app).toContain("msg.type === 'download'");
+    expect(app).toContain("'X-Kenshio-Ext-Plugin'");
+    expect(app).toContain('extBridgeNonceRef');
+    expect(app).toContain('msg.nonce !== extBridgeNonceRef.current');
+    expect(app).toContain('data.bridgeNonce');
+  });
+});

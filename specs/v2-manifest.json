@@ -1,0 +1,446 @@
+{
+  "version": 2,
+  "contractVersion": 2,
+  "milestones": [
+    "M1",
+    "M2",
+    "M3",
+    "M4",
+    "M5",
+    "M6"
+  ],
+  "features": [
+    {
+      "id": "LEDGER-01",
+      "milestone": "M1",
+      "domain": "ledger",
+      "desc": "单文件 SQLite 认知 DAG 核心表 atoms、links、core_blocks 初始化：全局单调 seq、Append-Only 不原地修改 Utterance/Claim 内容、彻底移除混用 tier 列",
+      "ownerFile": "src/ledger/schema.ts",
+      "testFile": "tests/ledger/schema.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "LEDGER-02",
+      "milestone": "M1",
+      "domain": "ledger",
+      "desc": "vec0 虚表建表与重建严格在 SQLite 事务外执行，支持 better-sqlite3 与 node:sqlite 降级恢复，FTS5 集成 Intl.Segmenter 中文预分词",
+      "ownerFile": "src/ledger/indexes.ts",
+      "testFile": "tests/ledger/indexes.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "LEDGER-03",
+      "milestone": "M1",
+      "domain": "ledger",
+      "desc": "确定性硬更替（SUPERSEDES）：同 scope_key/visibility/subject_key 与锚点词命中时写入 SUPERSEDES 边并立刻剔除旧节点活跃 FTS/vec 索引，保留原文与 DERIVED_FROM 证据链",
+      "ownerFile": "src/ledger/supersede.ts",
+      "testFile": "tests/ledger/supersede.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "LEDGER-04",
+      "milestone": "M1",
+      "domain": "ledger",
+      "desc": "硬更替零损耗回滚：删除指定 SUPERSEDES 边后自动恢复旧 Claim 的活跃视图状态与 FTS/vec 索引",
+      "ownerFile": "src/ledger/supersede.ts",
+      "testFile": "tests/ledger/supersede.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "LEDGER-05",
+      "milestone": "M1",
+      "domain": "ledger",
+      "desc": "共用大脑隔离约束：Utterance、Claim、RELATES 仅绑定 scope_key 与 visibility，切换人格不丢失记忆；人格正文、会话绑定与 IRIS_EVOLUTION 受控演化区块统一落库 SQLite 事务管理",
+      "ownerFile": "src/ledger/personas.ts",
+      "testFile": "tests/ledger/personas.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "PRIV-01",
+      "milestone": "M1",
+      "domain": "privacy",
+      "desc": "全库检索强制隐私墙（visibility + scope_key 双条件）：群聊仅见 public 与本群 group_shared；私聊见 public、本人 private 及 30 天 TTL 内 member_aliases 授权群共享记忆",
+      "ownerFile": "src/ledger/privacy.ts",
+      "testFile": "tests/ledger/privacy.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "PRIV-02",
+      "milestone": "M1",
+      "domain": "privacy",
+      "desc": "退群即时收权：收到 group_decrease 通知后立即删除对应 member_aliases 记录，私聊瞬间失去该群跨群召回权限；SQL 表别名参数严格白名单防注入",
+      "ownerFile": "src/ledger/privacy.ts",
+      "testFile": "tests/ledger/privacy.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "PRIV-03",
+      "milestone": "M1",
+      "domain": "privacy",
+      "desc": "管理员与审批红线不变：adminOnly 唯一判定源为 data/admins.json（群 senderRole 永不授权）；高危操作与人格演化仅认 ctx.approval 的 allowed-once（fail-closed）",
+      "ownerFile": "src/contracts.ts",
+      "testFile": "tests/runtime/auth-approval.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "ACCESS-01",
+      "milestone": "M1",
+      "domain": "access",
+      "desc": "PlatformManager 双轨寻址解耦：传输 endpoint 与认知 scopeKey（<network>:group/private:<id>）分离，OneBot v11 与 Milky 共享 qq: 记忆域，换协议不丢历史记忆",
+      "ownerFile": "src/runtime/platform-manager.ts",
+      "testFile": "tests/runtime/platform-manager.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "ACCESS-02",
+      "milestone": "M1",
+      "domain": "access",
+      "desc": "平台能力协商与自动降级：适配器声明 capabilities（streaming/quote/forward/segmentedReply/richSegments/actions），投递按能力自动降级并统一返回 DeliveryReceipt",
+      "ownerFile": "src/runtime/platform-manager.ts",
+      "testFile": "tests/runtime/platform-manager.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "ACCESS-03",
+      "milestone": "M1",
+      "domain": "access",
+      "desc": "入站公共防护下沉：统一按 adapterId+messageId LRU 幂等去重、防自回环、10MB/magic bytes/防 SSRF 媒体入站校验、标准 notice 归一化及受控 callRawAction 超时与断连清理",
+      "ownerFile": "src/runtime/platform-manager.ts",
+      "testFile": "tests/runtime/platform-manager.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "WM-01",
+      "milestone": "M2",
+      "domain": "working-memory",
+      "desc": "4 段式 WorkingMemoryAssembler：稳态锚点（人格+beginDialogs+常驻工具+低频 core_blocks）→ 近期现场窗（直查 atoms，无头删双轨与短句折叠）→ 尾部自动工作记忆 → 当前刺激，自然保持 70%-80% 前缀缓存",
+      "ownerFile": "src/ledger/working-memory.ts",
+      "testFile": "tests/ledger/working-memory.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "WM-02",
+      "milestone": "M2",
+      "domain": "working-memory",
+      "desc": "群聊现场感与预算边界：近期现场窗按条数与字符预算直取活跃交互 + 唤醒前最近 5-10 条（可配）未唤醒旁听原文（含多模态富化文本）",
+      "ownerFile": "src/ledger/working-memory.ts",
+      "testFile": "tests/ledger/working-memory.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "WM-03",
+      "milestone": "M2",
+      "domain": "working-memory",
+      "desc": "尾部极速自动四路召回（<30ms 本地 SQLite）：FTS5 + 热/冷 vec0 + DAG 1 跳图谱 RRF 融合 + 别名扩展，强制过隐私墙（私聊 0 额外轮次带出授权群记忆）、自动剔除被 SUPERSEDES 节点并受字符预算封顶",
+      "ownerFile": "src/ledger/recall.ts",
+      "testFile": "tests/ledger/recall.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "WM-04",
+      "milestone": "M2",
+      "domain": "working-memory",
+      "desc": "单一云端 Distiller 管道：绑定低价云端 distill 角色并受每日 Token 预算管控，一次性产出 Claim + RELATES + SUPERSEDES 并低频刷新 core_blocks；非合法 JSON 绝不推进游标并指数退避重试",
+      "ownerFile": "src/ledger/distiller.ts",
+      "testFile": "tests/ledger/distiller.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "MEDIA-01",
+      "milestone": "M2",
+      "domain": "media-vault",
+      "desc": "MediaVault 内容寻址统一存储（合并 ext-media/ext-meme/ext-asr）：文件落盘 data/media/blobs/<2hex>/<sha256>.<ext>，单表 media_assets + fts_media + vec_media 全局按 sha256 去重",
+      "ownerFile": "src/runtime/media-vault.ts",
+      "testFile": "tests/runtime/media-vault.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "MEDIA-02",
+      "milestone": "M2",
+      "domain": "media-vault",
+      "desc": "一次富化全局复用：图片/表情包经 Vision 一次性产出 caption+mood_tags+ocr_text，语音经 ASR 自动转写，同 sha256 命中 0-token 复用；结果直接写入 atoms.enriched_text 参与检索与构图",
+      "ownerFile": "src/runtime/media-vault.ts",
+      "testFile": "tests/runtime/media-vault.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "MEDIA-03",
+      "milestone": "M2",
+      "domain": "media-vault",
+      "desc": "媒体隐私墙与 GC 保护：ephemeral 媒体严格绑定原 scope_key/visibility，禁止被跨群当作表情包发出；仅 review_status=approved 的 meme 可跨群使用；prune 仅清理冷 ephemeral，meme 与 pinned 永久免清理",
+      "ownerFile": "src/runtime/media-vault.ts",
+      "testFile": "tests/runtime/media-vault.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "MEDIA-04",
+      "milestone": "M2",
+      "domain": "media-vault",
+      "desc": "出站表情包与导入导出：提供常驻工具 send_meme（按语义/情绪检索已审核表情包）及 Node 6 可选情绪配图；提供 /api/media/export|import 取代原多机同步代码",
+      "ownerFile": "src/runtime/media-vault.ts",
+      "testFile": "tests/runtime/media-vault.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "ENGINE-01",
+      "milestone": "M3",
+      "domain": "engine",
+      "desc": "8 节点显式类型化状态图（src/engine/graph.ts）：Ingest&Enrich → WakeOrPulseGate → GovernanceGate → SafetyGate → CompileWorkingMemory → SlashBypass/ReasonLoop → DecorateEffects → AtomicCommit，导出机器可读拓扑直连 Flow Lens",
+      "ownerFile": "src/engine/graph.ts",
+      "testFile": "tests/engine/graph.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "ENGINE-02",
+      "milestone": "M3",
+      "domain": "engine",
+      "desc": "按 scopeKey 串行化的 Actor 调度器：防抖合并（带图立 flush）、生成取消（/stop）、多源 Impulse（消息/群事件/主动脉冲/定时提醒）统一排队互斥执行",
+      "ownerFile": "src/engine/actor.ts",
+      "testFile": "tests/engine/actor.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "ENGINE-03",
+      "milestone": "M3",
+      "domain": "engine",
+      "desc": "统一输出 EffectDispatcher：reply.send、memory.upsert/supersede、graph.upsert、persona.bind、followup.schedule 统一声明式执行；经 PlatformManager.deliver 路由并在 DeliveryReceipt.ok 后原子回写 atoms",
+      "ownerFile": "src/engine/effects.ts",
+      "testFile": "tests/engine/effects.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "ENGINE-04",
+      "milestone": "M3",
+      "domain": "engine",
+      "desc": "内核常驻记忆与媒体工具开箱挂载：memory_recall（多跳/跨群深挖）、memory_save、memory_supersede、send_meme 设为 resident=true 直接纳入稳态工具表，并受隐私墙与权限拦截链保护",
+      "ownerFile": "src/engine/builtin-tools.ts",
+      "testFile": "tests/engine/builtin-tools.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "ENGINE-05",
+      "milestone": "M3",
+      "domain": "engine",
+      "desc": "0-token 斜杠指令旁路：斜杠命令直通执行且 skipMemory=true，不写入聊天 atoms、不消耗 LLM Token，保留参数绑定与统一错误脱敏",
+      "ownerFile": "src/engine/slash.ts",
+      "testFile": "tests/engine/slash.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "ENGINE-06",
+      "milestone": "M3",
+      "domain": "engine",
+      "desc": "全链路 step_trace 落库与零模型 Replay/Fork：记录每轮节点路径、4 段 Token 与真实 cached_tokens、四路召回漏斗与门控扣分理由；支持指定历史 Impulse 分叉干跑而不污染真实 atoms",
+      "ownerFile": "src/engine/replay.ts",
+      "testFile": "tests/engine/replay.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "GUARD-01",
+      "milestone": "M3",
+      "domain": "guards",
+      "desc": "Node 1 唤醒守卫完整度：保留私聊前缀门控、群黑白名单与冷却、忽略 @全体成员、45 秒同人连聊窗口、空 @Bot 后 60 秒 waitSession 等待；未唤醒群旁听分叉进 ObserveBranch 静默落库",
+      "ownerFile": "src/engine/nodes/wake-gate.ts",
+      "testFile": "tests/engine/guards.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "GUARD-02",
+      "milestone": "M3",
+      "domain": "guards",
+      "desc": "Node 2 治理守卫完整度：会话级 deny、陌生私聊日限、wakeMode（command_only/at_only/always）、每分钟限流与连聊窗口校验，拦截原因结构化写入 step_trace",
+      "ownerFile": "src/engine/nodes/governance-gate.ts",
+      "testFile": "tests/engine/guards.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "GUARD-03",
+      "milestone": "M3",
+      "domain": "guards",
+      "desc": "Node 3 内容安全硬节点：入站敏感词检测不可被任何业务插件绕过；仅私聊/@Bot/回复 Bot/有 waiter 时返回提示，群旁听静默拦截防刷屏",
+      "ownerFile": "src/engine/nodes/safety-gate.ts",
+      "testFile": "tests/engine/guards.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "DECOR-01",
+      "milestone": "M3",
+      "domain": "decorate",
+      "desc": "Node 6 结果装饰管道：对齐 AstrBot segmentedReply（150 字阈值、regex|word 切分、random|log 间隔、cleanupRule、仅首段保留引用与 @）、replyPrefix、群聊 ≥1500 字自动转单节点合并转发",
+      "ownerFile": "src/engine/nodes/decorate-effects.ts",
+      "testFile": "tests/engine/decorate.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "PROACT-01",
+      "milestone": "M3",
+      "domain": "proactive",
+      "desc": "原生主动脉冲与跟进一等化：跟进计划存为 Directive(followup) 原子（支持模型聊天中主动 schedule），轻调度器扫描到期跟进与活跃会话投递标准 Impulse 入 Actor 串行队列，杜绝与真人消息撞车",
+      "ownerFile": "src/engine/proactive/scheduler.ts",
+      "testFile": "tests/engine/proactive.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "PROACT-02",
+      "milestone": "M3",
+      "domain": "proactive",
+      "desc": "主动 0-token 门控与可解释价值模型：完整继承白名单(空即全关)/quietHours(跨零点)/suppressedUntil/maxUnanswered/冷却/配额与可解释 valueScore 公式；支持 local/llm/decision 三模式、why_now 强制校验与 risk>=2.5 一票否决",
+      "ownerFile": "src/engine/proactive/policy.ts",
+      "testFile": "tests/engine/proactive.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "PROACT-03",
+      "milestone": "M3",
+      "domain": "proactive",
+      "desc": "全平台主动投递与接话率闭环：通过 EffectDispatcher 原生支持 OneBot/Milky/WebChat；仅 DeliveryReceipt.ok 才落 atoms 并 ack 跟进（失败按 1m/5m/15m/30m 退避）；30 分钟窗口自动统计 replied/ignored 回喂价值乘子",
+      "ownerFile": "src/engine/proactive/feedback.ts",
+      "testFile": "tests/engine/proactive.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "PLUGIN-01",
+      "milestone": "M4",
+      "domain": "plugins",
+      "desc": "平台适配器升级：adapter-onebot（保留三模式/心跳4000/递归引用/方言识别）与 ext-webchat（原生流式）全面接入 PlatformManager 契约，为 adapter-milky 预留同 qq: 域无缝接入",
+      "ownerFile": "src/plugins/adapter-onebot/index.ts",
+      "testFile": "tests/adapters/adapters-v2.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "PLUGIN-02",
+      "milestone": "M4",
+      "domain": "plugins",
+      "desc": "人格学习与演化插件适配：ext-persona-learn 与 ext-persona-evolve 接入 ctx.cognitive.personas SQLite 事务接口，保留人工审批与冲突检测，彻底淘汰 personas.json 并发读写",
+      "ownerFile": "plugins/ext-persona-evolve/index.ts",
+      "testFile": "tests/plugins/ext-persona-evolve-v2.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "PLUGIN-03",
+      "milestone": "M4",
+      "domain": "plugins",
+      "desc": "独立插件正交解耦：ext-knowledge-base、ext-mcp-skills、ext-cron、ext-qq-actions、ext-research 仅通过 registerTool / Impulse / callRawAction 三接口接入，不污染认知主表与前缀",
+      "ownerFile": "plugins/ext-knowledge-base.ts",
+      "testFile": "tests/plugins/ext-orthogonal-v2.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "ISOL-01",
+      "milestone": "M4",
+      "domain": "isolation",
+      "desc": "业务插件隔离由架构源码扫描持续校验：禁止插件直接导入 Cordis 或内核内部实现、禁止事务内 vec0 DDL；WebUI 仅管理本地 plugins/ 目录",
+      "ownerFile": "tests/architecture-v2.test.ts",
+      "testFile": "tests/architecture-v2.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "ISOL-02",
+      "milestone": "M4",
+      "domain": "isolation",
+      "desc": "架构静态门禁与 Boot 兼容：禁止业务插件直接导入 cordis 或内核内部实现、禁止事务内 vec0 DDL（业务插件不设行数上限）；boot.mjs 退出码 0/42 与崩溃安全模式测试通过，镜像内无 A/B 槽位",
+      "ownerFile": "tests/architecture-v2.test.ts",
+      "testFile": "tests/architecture-v2.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "STUDIO-01",
+      "milestone": "M5",
+      "domain": "studio",
+      "desc": "统一后端 API（/api/cognitive/* ≤18 条，/api/media/* ≤10 条）：覆盖 DAG 1-2 跳子图与 seq 时间轴、SUPERSEDES 溯源回滚、Core Blocks 读写、四路 Recall 沙盒、主动配置与反馈、状态图拓扑/Trace/Fork 及内容寻址媒体鉴权",
+      "ownerFile": "src/studio/cognitive-api.ts",
+      "testFile": "tests/studio/cognitive-api.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "STUDIO-02",
+      "milestone": "M5",
+      "domain": "studio",
+      "desc": "主控制台一级页 CognitiveView（Space Lens）：按 scopeKey 1-2 跳懒加载实体关系 DAG、支持 seq 时间轴滑块回溯历史认知、点击边查看原文证据并一键回滚 SUPERSEDES",
+      "ownerFile": "web/src/views/cognitive/SpaceLens.tsx",
+      "testFile": "tests/studio/space-lens-api.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "STUDIO-03",
+      "milestone": "M5",
+      "domain": "studio",
+      "desc": "主控制台一级页 CognitiveView（Working Memory Lens）：Core Blocks 可视化编辑、ECharts 4 段 Token/真实缓存命中率趋势、四路 Recall 隐私墙调试漏斗与主动发言接话率/跟进队列面板",
+      "ownerFile": "web/src/views/cognitive/WorkingMemoryLens.tsx",
+      "testFile": "tests/studio/wm-lens-api.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "STUDIO-04",
+      "milestone": "M5",
+      "domain": "studio",
+      "desc": "主控制台一级页 CognitiveView（Flow Lens）：基于 @xyflow/react 直连 8 节点真实拓扑渲染有向执行图，点击历史 Impulse（含静默旁听与主动脉冲）高亮路径并支持原地 Fork & Replay",
+      "ownerFile": "web/src/views/cognitive/FlowLens.tsx",
+      "testFile": "tests/studio/flow-lens-api.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "STUDIO-05",
+      "milestone": "M5",
+      "domain": "studio",
+      "desc": "主控制台一级页 MediaVaultView（媒体与表情包）：按全部媒体/表情包库/待审核切标签，支持一键转表情包、审核通过/拒绝、语义检索、预览及导入导出打包",
+      "ownerFile": "web/src/views/MediaVaultView.tsx",
+      "testFile": "tests/studio/media-vault-api.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "STUDIO-06",
+      "milestone": "M5",
+      "domain": "studio",
+      "desc": "前后端零脱节门禁：scripts/check-api-wiring.mjs 校验每条 /api/cognitive/* 与 /api/media/* 路由在 web/src/ 中均有真实调用；web/ 构建保持单 vendor chunk 零 TDZ 报错",
+      "ownerFile": "scripts/check-api-wiring.mjs",
+      "testFile": "tests/studio/api-wiring.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "CLEAN-01",
+      "milestone": "M6",
+      "domain": "cleanup",
+      "desc": "彻底清场：删除 _legacy_v1/、memory-iris 154 条旧路由、iris-memory.html、ext-memory-wiki、ext-persona、ext-media、ext-meme、ext-asr、旧 ConversationStore 与 heuristic-context，全仓零死引用",
+      "ownerFile": "src/kernel.ts",
+      "testFile": "tests/architecture-v2.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "CLEAN-02",
+      "milestone": "M6",
+      "domain": "eval",
+      "desc": "离线评测对账（Parity + v2 新基准）：原有 75 场景 / 258 检查 100% 跑平，新增私聊自动跨群召回、多模态入图谱、硬更替回滚、主动接入 Actor 防撞车与状态机分叉重演 5 组场景并更新 eval/baseline.json",
+      "ownerFile": "eval/baseline.json",
+      "testFile": "tests/eval/v2-parity.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "CLEAN-03",
+      "milestone": "M6",
+      "domain": "docs",
+      "desc": "结构覆盖率扩展至 src/ledger/**、src/engine/**、src/runtime/**、src/studio/**、src/eval/**；自动生成 docs/PLUGIN-CONTRACT.md 与 v2 架构文档且 npm run check 全绿",
+      "ownerFile": "docs/PLUGIN-CONTRACT.md",
+      "testFile": "tests/plugin-contract-doc.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "WORKSPACE-01",
+      "milestone": "M6",
+      "domain": "plugins",
+      "desc": "会话工作区沙箱：data/workspaces/<scopeHash>/ 按 scopeKey 哈希隔离，路径穿越/符号链接逃逸 fail-closed，单文件/总量/文件数/深度配额；workspace_write/read/list/send_file 四个工具非常驻（保 KV-Cache），outboundFiles 经 reason-loop→turn-runner→平台投递（OneBot upload_group_file/upload_private_file、WebChat 下载）",
+      "ownerFile": "plugins/ext-workspace.ts",
+      "testFile": "tests/plugins/ext-workspace.test.ts",
+      "status": "verified"
+    },
+    {
+      "id": "SANDBOX-01",
+      "milestone": "M6",
+      "domain": "plugins",
+      "desc": "隔离沙箱 Sidecar：internal 断网网络 + 只读根/非 root/限额，只挂 data/workspaces；ext-sandbox 注册非常驻 sandbox_exec（Python/Bash），经 Bearer 鉴权调用 /exec，按 scopeHash 隔离工作区，sendFiles 复用 workspace 路径校验并经 outboundFiles/outboundImages 投递，离线/401/超时均友好降级",
+      "ownerFile": "plugins/ext-sandbox.ts",
+      "testFile": "tests/plugins/ext-sandbox.test.ts",
+      "status": "verified"
+    }
+  ]
+}
