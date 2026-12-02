@@ -50,6 +50,10 @@ export interface ReasonLoopOptions {
   maxToolTurns?: number;
   llmTimeoutMs?: number;
   toolResultMaxChars?: number;
+  /** 是否向前端推送模型思考增量，默认 false。 */
+  displayReasoningText?: boolean;
+  /** 是否向前端推送工具开始/结束状态，默认 true。 */
+  showToolUseStatus?: boolean;
   /** 目标模型上下文窗口；缺省按 128k 估算。 */
   contextWindow?: number;
   /** 为输出/协议开销预留的 token；缺省 1024。 */
@@ -144,8 +148,10 @@ function mergeUsage(total: LlmUsage | undefined, next: LlmUsage | undefined): Ll
 export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonLoopResult> {
   const {
     llm, pipeline, event, systemPrompt, systemBlocks, historyText, userText, tools,
-    signal, maxToolTurns = 6, llmTimeoutMs = 150_000,
+    signal, maxToolTurns = 8, llmTimeoutMs = 120_000,
     toolResultMaxChars = DEFAULT_TOOL_RESULT_MAX_CHARS,
+    displayReasoningText = false,
+    showToolUseStatus = true,
     contextWindow = 128_000,
     reservedTokens = DEFAULT_CONTEXT_RESERVED_TOKENS,
     dataDir,
@@ -167,9 +173,10 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     description: tool.description,
     parameters: tool.parameters,
   }));
-  const progress = onToolProgress ?? ((kind, tool, text) => {
+  const emitProgress = onToolProgress ?? ((kind: 'tool_start' | 'tool_end', tool: string, text?: string) => {
     event.onProgress?.({ kind, tool, ...(text ? { text } : {}) });
   });
+  const progress = showToolUseStatus ? emitProgress : () => {};
   const repeatGuard = new RepeatToolGuard(pollingTools?.length ? { pollingTools } : {});
   const spillTurnId = event.messageId?.trim() || `${event.sessionId}-${Date.now().toString(36)}`;
 
@@ -271,7 +278,9 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
           signal: deadline.signal,
           ...(event.onProgress
             ? { onDelta: (chunk: { text?: string; reasoning?: string }) => {
-                if (chunk.reasoning) event.onProgress?.({ kind: 'reasoning', text: chunk.reasoning });
+                if (chunk.reasoning && displayReasoningText) {
+                  event.onProgress?.({ kind: 'reasoning', text: chunk.reasoning });
+                }
                 if (chunk.text) event.onProgress?.({ kind: 'delta', text: chunk.text });
               } }
             : {}),

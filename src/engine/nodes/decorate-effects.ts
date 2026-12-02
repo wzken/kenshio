@@ -141,7 +141,7 @@ export function decorateReply(
   }
 
   let segments: string[];
-  if (context.hasImages === true || context.hasForward === true) {
+  if (options.segmentedReply === false || context.hasImages === true || context.hasForward === true) {
     segments = [content];
   } else if (options.splitMode === 'word') {
     // 代码围栏必须原子保留：word 模式遇到围栏时改走标点切分器。

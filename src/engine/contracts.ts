@@ -241,7 +241,8 @@ export interface ActorRunnerContext {
 export type ActorRunner = (context: ActorRunnerContext) => Promise<void> | void;
 
 export interface ActorSchedulerOptions {
-  debounceMs?: number;
+  /** 固定防抖窗，或每轮调度时读取的动态防抖窗（毫秒）。 */
+  debounceMs?: number | (() => number);
   /**
    * 单桶 runner 的看门狗超时（默认 300s）：超时 abort 并强制结算为 aborted，
    * 释放 scope 槽位继续消费后续队列，避免一个挂死任务永久卡住整条 scope。
@@ -555,6 +556,8 @@ export interface ProactiveFeedback {
 
 export interface DecorateOptions {
   segmentThreshold?: number;
+  /** false 时不切分气泡；长文本转合并转发仍由 forwardThreshold 决定。 */
+  segmentedReply?: boolean;
   splitMode?: 'regex' | 'word';
   splitRegex?: string;
   delayMode?: 'random' | 'log';

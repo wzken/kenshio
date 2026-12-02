@@ -520,6 +520,14 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         config: filtered,
       };
       this.persistSavedConfigs();
+      if (core.hotReload) {
+        try {
+          core.hotReload(filtered);
+          return { reloaded: true, requiresRestart: false };
+        } catch (err) {
+          console.error(`[pluginManager] failed to hot-reload core "${core.name}":`, err);
+        }
+      }
       return { reloaded: false, requiresRestart: true };
     }
 

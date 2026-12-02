@@ -264,6 +264,53 @@ def snapshot_files(root: Path) -> dict[str, tuple[int, int]]:
     return out
 
 
+def unsafe_paths(root: Path) -> list[Path]:
+    found: list[Path] = []
+    scanned = 0
+    pending = [root]
+    while pending and scanned <= MAX_SCAN_FILES:
+        dir_path = pending.pop()
+        try:
+            entries = list(os.scandir(dir_path))
+        except OSError:
+            continue
+        for entry in entries:
+            scanned += 1
+            if scanned > MAX_SCAN_FILES:
+                break
+            try:
+                entry_stat = os.lstat(entry.path)
+            except OSError:
+                continue
+            path = Path(entry.path)
+            if stat.S_ISLNK(entry_stat.st_mode):
+                found.append(path)
+            elif stat.S_ISDIR(entry_stat.st_mode):
+                pending.append(path)
+            elif _is_unsafe_stat(entry_stat):
+                found.append(path)
+    return found
+
+
+def cleanup_unsafe_paths(root: Path, paths: list[Path]) -> bool:
+    root_path = os.path.abspath(root)
+    for path in sorted(paths, key=lambda item: len(item.parts), reverse=True):
+        absolute = os.path.abspath(path)
+        try:
+            inside = os.path.commonpath([root_path, absolute]) == root_path
+        except ValueError:
+            inside = False
+        if not inside or absolute == root_path:
+            return False
+        try:
+            os.unlink(absolute)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+    return True
+
+
 def prepare_workspace(scope_hash: str) -> Path:
     if not SCOPE_RE.fullmatch(scope_hash):
         raise ValueError("invalid scopeHash")
@@ -360,6 +407,15 @@ def probe_runner(uid: int) -> None:
         raise RuntimeError("cannot run sandbox startup probe") from exc
     if result.returncode != 0:
         raise RuntimeError(f"cannot start isolated runner with UID/GID {uid}; check the container ID map and seccomp")
+
+
+def probe_tmp_acl(uid: int) -> None:
+    try:
+        with tempfile.TemporaryDirectory(prefix="tmp-acl-probe-", dir="/tmp") as probe:
+            if not grant_workspace(Path(probe), uid):
+                raise RuntimeError("tmpfs must support POSIX ACLs and mapped runner IDs")
+    except OSError as exc:
+        raise RuntimeError("tmpfs must support POSIX ACLs and mapped runner IDs") from exc
 
 
 def wait_for_runner(pid: int, timeout: int) -> bool:
@@ -523,6 +579,8 @@ def execute_in_workspace(scope_hash: str, language: str, code: str, timeout: int
     if not complete_after:
         return 413, {"error": "workspace scan limit exceeded"}
     if unsafe_after:
+        if not cleanup_unsafe_paths(workdir, unsafe_paths(workdir)):
+            return 500, {"error": "cannot clean unsafe workspace output"}
         return 400, {"error": "workspace produced a link or special file"}
     if not setfacl([str(workdir)], f"u:{BOT_UID}:rwX,o::---", recursive=True):
         return 500, {"error": "cannot restore bot workspace access"}
@@ -637,6 +695,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="acl-probe-", dir=UID_STATE_ROOT) as probe:
         if not grant_workspace(Path(probe), probe_uid):
             raise SystemExit("workspace volume must support POSIX ACLs and mapped runner IDs")
+    probe_tmp_acl(probe_uid)
     probe_runner(probe_uid)
     server = SandboxServer((BIND_HOST, BIND_PORT), SandboxHandler)
     server.serve_forever()

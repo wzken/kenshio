@@ -134,6 +134,56 @@ describe('reason-loop（v2 主线推理）', () => {
     expect(calls[1]!.messages.some((message) => message.role === 'tool' && message.content === '团子')).toBe(true);
   });
 
+  it('按 displayReasoningText / showToolUseStatus 过滤思考与工具进度事件', async () => {
+    const run = async (displayReasoningText: boolean, showToolUseStatus: boolean) => {
+      let call = 0;
+      const service = {
+        async chat(req: ChatRequest): Promise<ChatResult> {
+          req.onDelta?.({ reasoning: '内部思考' });
+          req.onDelta?.({ text: '可见增量' });
+          call += 1;
+          return call === 1
+            ? { text: '', toolCalls: [{ id: 'progress', name: 'calc', args: {} }] }
+            : { text: '最终回复' };
+        },
+        async judge() { return {}; },
+        async embed() { throw new Error('unused'); },
+        embedProfile() { return undefined; },
+      } as unknown as LlmService;
+      const progress: Array<{ kind: string; tool?: string }> = [];
+      const event: UnifiedMessageEvent = {
+        ...makeEvent(),
+        onProgress: (update) => progress.push(update),
+      };
+      await runReasonLoop({
+        llm: service,
+        pipeline: { async runTool() { return 'ok'; } } as unknown as PipelineService,
+        event,
+        systemPrompt: 'sys',
+        userText: 'user',
+        tools: [{
+          name: 'calc',
+          description: '计算',
+          parameters: { type: 'object' },
+          execute: async () => '',
+        }],
+        displayReasoningText,
+        showToolUseStatus,
+      });
+      return progress;
+    };
+
+    const hidden = await run(false, false);
+    expect(hidden.map((update) => update.kind)).toEqual(['delta', 'delta']);
+    expect(hidden.some((update) => update.kind === 'reasoning')).toBe(false);
+    expect(hidden.some((update) => update.kind === 'tool_start' || update.kind === 'tool_end')).toBe(false);
+
+    const visible = await run(true, true);
+    expect(visible.map((update) => update.kind)).toEqual([
+      'reasoning', 'delta', 'tool_start', 'tool_end', 'reasoning', 'delta',
+    ]);
+  });
+
   it('未授权工具不执行；上游异常返回 error 而不是抛出', async () => {
     const { service } = makeLlm([{ text: '', toolCalls: [{ id: 'c1', name: 'outer_tool', args: {} }] }]);
     const runTool = vi.fn(async () => '不应执行');

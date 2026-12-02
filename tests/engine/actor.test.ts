@@ -99,6 +99,31 @@ describe('ENGINE-02 按 scopeKey 串行化的 Actor 调度器', () => {
     expect(results[0]?.ids).toEqual(['m1', 'm2']);
   });
 
+  it('P3.4: 每次调度都读取动态 debounceMs，保存配置后无需重建 Actor', async () => {
+    vi.useFakeTimers();
+    try {
+      let debounceMs = 0;
+      const scheduler = createActorScheduler({ debounceMs: () => debounceMs });
+      const batches: string[][] = [];
+      const run = async (context: { jobs: readonly ActorJob[] }): Promise<void> => {
+        batches.push(context.jobs.map((job) => job.id));
+      };
+
+      await scheduler.submit(job('instant', 'u1'), run);
+      expect(batches).toEqual([['instant']]);
+
+      debounceMs = 30;
+      const delayed = scheduler.submit(job('delayed', 'u1'), run);
+      await vi.advanceTimersByTimeAsync(29);
+      expect(batches).toEqual([['instant']]);
+      await vi.advanceTimersByTimeAsync(1);
+      await delayed;
+      expect(batches).toEqual([['instant'], ['delayed']]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('ENGINE-02: 带图消息立即 flush，不等待防抖窗口', async () => {
     const scheduler = createActorScheduler({ debounceMs: 500 });
     let started = false;

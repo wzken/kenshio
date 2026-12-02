@@ -558,6 +558,18 @@ describe('提供商与配置中心：错误原因、密钥哨兵与并发一致�
     expect(configView!.src).toContain('pluginStatusLabel(selectedMeta?.status)');
   });
 
+  it('groups pipeline schema fields and lets config-center search groups and restore drafts', () => {
+    const schemaForm = fs.readFileSync(path.join(CONSOLE_SRC, 'components', 'ui', 'coss.tsx'), 'utf8');
+    const configCenter = fs.readFileSync(path.join(CONSOLE_SRC, 'views', 'ConfigCenterView.tsx'), 'utf8');
+
+    expect(schemaForm).toContain("String(field.group ?? '')");
+    expect(schemaForm).toContain('groupedEntries');
+    expect(schemaForm).toContain("group || '__default'");
+    expect(configCenter).toContain("String(field.group ?? '')");
+    expect(configCenter).toContain('handleDiscardDirty');
+    expect(configCenter).toContain('已还原未保存的修改');
+  });
+
   it('saves overrides incrementally instead of replacing the whole table', () => {
     const api = readWebSource('views/models/api.ts');
     expect(api).toContain('mergeOverrideChanges');

@@ -714,6 +714,41 @@ describe('ext-cron atomic scheduling', () => {
     expect(h.sentMessages).toEqual([]);
   });
 
+  it('lets a non-lead agent in a same-tick merged group cancel itself without a permission rejection', async () => {
+    let cancelResult: unknown;
+    const h = await createCronEnv({
+      tickIntervalMs: 40,
+      onAgent: async (event, signal) => {
+        cancelResult = await h.ctx.pipeline.invokeTool(
+          'cancel_task',
+          { id: 'b-second' },
+          event,
+          signal,
+        );
+      },
+    });
+    const target = { platform: 'onebot', sessionId: 'onebot:group:500' };
+    for (const id of ['a-first', 'b-second']) {
+      expect(h.routes.get('POST /jobs')!({
+        body: {
+          id,
+          name: id,
+          runAt: Date.now() - 1_000,
+          action: 'agent',
+          payload: `任务 ${id}`,
+          target,
+        },
+      }, {})).toMatchObject({ ok: true });
+    }
+
+    await waitFor(() => cancelResult !== undefined);
+    expect(cancelResult).toContain('已取消任务 [b-second]');
+    await waitFor(() => {
+      const page = h.routes.get('GET /jobs')!({}, {}) as { jobs: Array<{ id: string }> };
+      return page.jobs.length === 1 && page.jobs[0]?.id === 'a-first';
+    });
+  });
+
   it('passes targeted cancellation to a scheduled agent turn on delete', async () => {
     let executionSignal: AbortSignal | undefined;
     const h = await createCronEnv({ onAgent: async (_event, signal) => {

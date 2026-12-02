@@ -2,7 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { PlatformManager, StorageService, UnifiedMessageEvent } from '../src/contracts.ts';
+import type {
+  PlatformManager,
+  StorageService,
+  UnifiedMessageEvent,
+} from '../src/contracts.ts';
 import { DEFAULT_ACTOR_DEBOUNCE_MS } from '../src/engine/actor.ts';
 import { impulseFromEvent } from '../src/engine/scope.ts';
 import { createKernel } from '../src/kernel.ts';
@@ -12,6 +16,7 @@ const captured = vi.hoisted(() => ({
   actorOptions: undefined as unknown,
   platformOptions: undefined as unknown,
   enricherOptions: undefined as unknown,
+  turnRunnerOptions: undefined as unknown,
 }));
 
 vi.mock('../src/engine/actor.ts', async () => {
@@ -51,6 +56,19 @@ vi.mock('../src/runtime/media-ingest.ts', async () => {
   };
 });
 
+vi.mock('../src/engine/turn-runner.ts', async () => {
+  const actual = await vi.importActual<typeof import('../src/engine/turn-runner.ts')>(
+    '../src/engine/turn-runner.ts',
+  );
+  return {
+    ...actual,
+    createTurnRunner: ((options) => {
+      captured.turnRunnerOptions = options;
+      return actual.createTurnRunner(options);
+    }) as typeof actual.createTurnRunner,
+  };
+});
+
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -71,7 +89,9 @@ describe('P3.4 production wiring', () => {
 
     try {
       expect(DEFAULT_ACTOR_DEBOUNCE_MS).toBe(800);
-      expect(captured.actorOptions).toBeUndefined();
+      expect(captured.actorOptions).toMatchObject({ debounceMs: expect.any(Function) });
+      const debounceMs = (captured.actorOptions as { debounceMs: () => number }).debounceMs;
+      expect(debounceMs()).toBe(800);
 
       const storage = ctx.get('storage') as StorageService;
       expect((captured.platformOptions as { db?: unknown }).db).toBe(storage.db);
@@ -123,6 +143,114 @@ describe('P3.4 production wiring', () => {
       } finally {
         unregister();
       }
+    } finally {
+      await ctx.root.fiber.dispose();
+    }
+  });
+
+  it('loads sanitized pipeline config into Actor/TurnRunner and hot-reloads saves', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-pipeline-config-'));
+    tempDirs.push(root);
+    const dataDir = path.join(root, 'data');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(path.join(dataDir, 'plugin-configs.json'), JSON.stringify({
+      pipeline: {
+        enabled: true,
+        config: {
+          hookTimeoutMs: 1500,
+          noPermissionReply: false,
+          blockedWords: ['敏感词'],
+          safetyReplyText: '已拦截',
+          debounceMs: 321,
+          maxToolTurns: 3,
+          llmTimeoutMs: 5000,
+          toolResultMaxChars: 1234,
+          wakeWords: ['甲'],
+          cooldownMs: 250,
+          replyPrefix: '[K] ',
+          segmentedReply: false,
+          forwardThreshold: 600,
+          replyWithMention: true,
+          displayReasoningText: true,
+          showToolUseStatus: false,
+          emptyReplyFallback: '兜底',
+          dataDir: '/must/not/leak',
+          unknownField: 'must/not/leak',
+        },
+      },
+    }), 'utf8');
+
+    const ctx = await createKernel({
+      rootDir: root,
+      safeMode: true,
+      loadUserPlugins: false,
+      registerSignalHandlers: false,
+      webuiListen: false,
+    });
+
+    try {
+      const actorOptions = captured.actorOptions as { debounceMs: () => number };
+      const runnerOptions = captured.turnRunnerOptions as {
+        config?: Record<string, unknown>;
+        getConfig?: () => Record<string, unknown>;
+      };
+      const expected = {
+        hookTimeoutMs: 1500,
+        noPermissionReply: false,
+        blockedWords: ['敏感词'],
+        safetyReplyText: '已拦截',
+        debounceMs: 321,
+        maxToolTurns: 3,
+        llmTimeoutMs: 5000,
+        toolResultMaxChars: 1234,
+        wakeWords: ['甲'],
+        cooldownMs: 250,
+        replyPrefix: '[K] ',
+        segmentedReply: false,
+        forwardThreshold: 600,
+        replyWithMention: true,
+        displayReasoningText: true,
+        showToolUseStatus: false,
+        emptyReplyFallback: '兜底',
+      };
+      expect(actorOptions.debounceMs()).toBe(321);
+      expect(runnerOptions.config).toMatchObject(expected);
+      expect(runnerOptions.config).not.toHaveProperty('dataDir');
+      expect(runnerOptions.config).not.toHaveProperty('unknownField');
+      expect(runnerOptions.getConfig?.()).toMatchObject(expected);
+
+      const pluginManager = ctx.get('pluginManager') as unknown as {
+        savePluginConfig(
+          id: string,
+          config: Record<string, unknown>,
+        ): Promise<{ reloaded: boolean; requiresRestart: boolean }>;
+      };
+      const result = await pluginManager.savePluginConfig('pipeline', {
+        ...(runnerOptions.config ?? {}),
+        debounceMs: 0,
+        replyPrefix: '',
+        segmentedReply: true,
+        replyWithMention: false,
+        displayReasoningText: false,
+        showToolUseStatus: true,
+        emptyReplyFallback: '新兜底',
+      });
+      expect(result).toEqual({ reloaded: true, requiresRestart: false });
+      expect(actorOptions.debounceMs()).toBe(0);
+      expect(ctx.pipeline.getConfig?.()).toMatchObject({
+        debounceMs: 0,
+        replyPrefix: '',
+        segmentedReply: true,
+        replyWithMention: false,
+        displayReasoningText: false,
+        showToolUseStatus: true,
+        emptyReplyFallback: '新兜底',
+      });
+      expect(runnerOptions.getConfig?.()).toMatchObject({
+        debounceMs: 0,
+        displayReasoningText: false,
+        showToolUseStatus: true,
+      });
     } finally {
       await ctx.root.fiber.dispose();
     }

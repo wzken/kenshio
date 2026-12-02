@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -60,6 +61,18 @@ class CoordinatorTests(unittest.TestCase):
         with patch.object(server.subprocess, "run", return_value=Mock(returncode=1)):
             with self.assertRaisesRegex(RuntimeError, "UID/GID 20400"):
                 server.probe_runner(20400)
+
+    def test_tmpfs_acl_probe_targets_tmp_and_fails_closed(self):
+        with patch.object(server.tempfile, "TemporaryDirectory") as temporary:
+            temporary.return_value.__enter__.return_value = "/tmp/probe"
+            with patch.object(server, "grant_workspace", return_value=True):
+                server.probe_tmp_acl(20400)
+            temporary.assert_called_once_with(prefix="tmp-acl-probe-", dir="/tmp")
+        with patch.object(server.tempfile, "TemporaryDirectory") as temporary:
+            temporary.return_value.__enter__.return_value = "/tmp/probe"
+            with patch.object(server, "grant_workspace", return_value=False):
+                with self.assertRaisesRegex(RuntimeError, "tmpfs must support POSIX ACLs"):
+                    server.probe_tmp_acl(20400)
 
     def test_scope_identities_are_persisted_separately_and_never_reused(self):
         with tempfile.TemporaryDirectory() as root:
@@ -156,6 +169,30 @@ class CoordinatorTests(unittest.TestCase):
             self.assertTrue(server.revoke_workspace(Path("scope"), 200001))
         acl.assert_called_once_with(["scope"], "u:200001:---,d:u:200001:---,o::---")
 
+    def test_unsafe_cleanup_removes_new_links_without_following_them(self):
+        with tempfile.TemporaryDirectory() as root:
+            workdir = Path(root)
+            target = workdir / "target.txt"
+            target.write_text("keep", encoding="utf-8")
+            (workdir / "link").symlink_to(target)
+            nested = workdir / "nested"
+            nested.mkdir()
+            (nested / "escape").symlink_to(workdir)
+            paths = server.unsafe_paths(workdir)
+            self.assertEqual({path.relative_to(workdir).as_posix() for path in paths}, {"link", "nested/escape"})
+            self.assertTrue(server.cleanup_unsafe_paths(workdir, paths))
+            self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+            self.assertFalse((workdir / "link").exists())
+            self.assertFalse((nested / "escape").exists())
+            self.assertTrue(nested.is_dir())
+
+    def test_unsafe_cleanup_refuses_paths_outside_the_workspace(self):
+        with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as outside:
+            victim = Path(outside) / "victim.txt"
+            victim.write_text("keep", encoding="utf-8")
+            self.assertFalse(server.cleanup_unsafe_paths(Path(root), [victim]))
+            self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+
 
 class RunnerTests(unittest.TestCase):
     def test_seccomp_blocks_socket_creation_and_releases_context(self):
@@ -181,6 +218,33 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "activate"):
                 runner.install_filter()
         library.seccomp_release.assert_called_once_with(123)
+
+    def test_resource_limits_clamp_to_the_current_hard_limit(self):
+        resource = Mock()
+        resource.RLIM_INFINITY = -1
+        resource.RLIMIT_CORE = 1
+        resource.RLIMIT_FSIZE = 2
+        resource.RLIMIT_CPU = 3
+        resource.RLIMIT_NPROC = 4
+        resource.RLIMIT_NOFILE = 5
+        resource.getrlimit.side_effect = [
+            (0, 0),
+            (64 * 1024 * 1024, 1024),
+            (60, 3),
+            (64, -1),
+            (256, 128),
+        ]
+        runner.apply_limits(30, resource)
+        self.assertEqual(
+            [call.args for call in resource.setrlimit.call_args_list],
+            [
+                (1, (0, 0)),
+                (2, (1024, 1024)),
+                (3, (3, 3)),
+                (4, (64, 64)),
+                (5, (128, 128)),
+            ],
+        )
 
 
 if __name__ == "__main__":

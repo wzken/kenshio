@@ -75,6 +75,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | PipelineService | setToolPolicy | setToolPolicy(name: string, policy: ToolPolicy \| null): void; |
 | PipelineService | handleControl | handleControl(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<boolean>; |
 | PipelineService | getSafetyPolicy | getSafetyPolicy?(): { blockedWords: readonly string[]; replyText: string }; |
+| PipelineService | getConfig | getConfig?(): PipelineRuntimeConfig; |
+| PipelineService | updateConfig | updateConfig?(raw: Record<string, unknown>): void; |
 | PipelineService | runTurnRules | runTurnRules(req: PipelineRequest): Promise<string \| undefined>; |
 | PipelineService | selectTools | selectTools( event: UnifiedMessageEvent, decision: Decision, isAdmin: boolean, ): { tools: ToolSpec[]; droppedTools: number }; |
 | PipelineService | runTool | runTool( name: string, args: unknown, event: UnifiedMessageEvent, signal?: AbortSignal, ): Promise<string \| ReplyContent>; |
@@ -296,6 +298,7 @@ ctx.pipeline.registerTool({
 | PersonaRecord | interface | export interface PersonaRecord { id: string; name: string; /** 人格正文（对应 v1 systemPrompt）。 */ body: string; beginDialogs: ChatMessage[]; revision: number; created |
 | PersonaStore | interface | export interface PersonaStore { create(input: PersonaCreateInput): PersonaRecord; get(id: string): PersonaRecord \| undefined; list(): PersonaRecord[]; update(id |
 | PipelineRequest | interface | export interface PipelineRequest { event: UnifiedMessageEvent; decision: Decision; contextSlots: Record<string, string>; tools: ToolSpec[]; history: ChatMessage |
+| PipelineRuntimeConfig | interface | export interface PipelineRuntimeConfig { /** 钩子/守卫/回合规则的统一超时（毫秒）。 */ hookTimeoutMs: number; /** 无权限指令是否回一句提示。 */ noPermissionReply: boolean; /** v2 SafetyGate 拦 |
 | PlatformAdapter | interface | export interface PlatformAdapter { readonly id: string; /** 逻辑记忆域：`qq` 或 `web`（不是适配器 ID，也不是 `webchat`）。 */ readonly network: string; /** Bot 自身账号 ID：用于入站防自回环。 * |
 | PlatformCapability | type | export type PlatformCapability = \| 'streaming' \| 'quote' \| 'forward' \| 'segmentedReply' \| 'richSegments' \| 'actions'; |
 | PlatformManager | interface | export interface PlatformManager { registerAdapter(adapter: PlatformAdapter): () => void; removeAdapter(adapterId: string): Promise<void>; listAdapters(): reado |
@@ -310,7 +313,7 @@ ctx.pipeline.registerTool({
 | QuotedMessage | interface | export interface QuotedMessage { messageId?: string; senderId?: string; senderName?: string; text?: string; images?: { url?: string; path?: string }[]; videos?: |
 | ReplyContent | type | export type ReplyContent = \| string \| (RichMessageParts & { text?: string; images?: string[]; /** * 显式交稿产物：由 `present_artifact` 等工具返回。 * WebChat 用它在右侧产物抽屉中打开预览； |
 | RichMessageParts | interface | export interface RichMessageParts { /** @ 目标 QQ（OneBot `at` 段）。 */ ats?: string[]; /** QQ 表情 ID（OneBot `face` 段）。 */ faces?: number[]; /** 语音文件/URL（OneBot `reco |
-| SchemaField | type | export type SchemaField = \| { type: 'string' \| 'textarea' \| 'string[]'; label: string; default?: unknown; help?: string; secret?: boolean; } \| { type: 'number'; |
+| SchemaField | type | export type SchemaField = \| { type: 'string' \| 'textarea' \| 'string[]'; label: string; default?: unknown; help?: string; secret?: boolean; group?: string; } \| { |
 | ScopeKey | type | export type ScopeKey = `${string}:${ChatType}:${string}`; |
 | SenderRole | type | export type SenderRole = 'owner' \| 'admin' \| 'member'; |
 | SupersedeInput | interface | export interface SupersedeInput { scopeKey: ScopeKey; visibility: Visibility; content: string; subjectKey: string; anchors?: readonly string[]; sourceAtomIds?: |

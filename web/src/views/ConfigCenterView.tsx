@@ -52,7 +52,7 @@ const INFRA_CORE_MODULES = [
   {
     id: 'pipeline',
     title: '消息流水线',
-    subtitle: '配置会话串行化、防抖聚合与工具调用轮次上限',
+    subtitle: '配置防抖聚合、推理/工具护栏、群聊唤醒与回复展示形态',
     icon: Workflow,
   },
   {
@@ -157,7 +157,7 @@ export function ConfigCenterView({
         mod.title,
         mod.subtitle,
         plugin?.schema?.title ?? '',
-        ...fields.flatMap(([key, field]) => [key, String(field.label ?? ''), String(field.help ?? '')]),
+        ...fields.flatMap(([key, field]) => [key, String(field.label ?? ''), String(field.help ?? ''), String(field.group ?? '')]),
       ].join(' ').toLowerCase();
       return haystack.includes(searchTerm);
     },
@@ -294,7 +294,8 @@ export function ConfigCenterView({
     const fieldFilterTerm = searchTerm && Object.entries(plugin?.schema?.fields ?? {}).some(([key, field]) =>
       key.toLowerCase().includes(searchTerm) ||
       String(field.label ?? '').toLowerCase().includes(searchTerm) ||
-      String(field.help ?? '').toLowerCase().includes(searchTerm))
+      String(field.help ?? '').toLowerCase().includes(searchTerm) ||
+      String(field.group ?? '').toLowerCase().includes(searchTerm))
       ? searchTerm
       : '';
     const draft = drafts[mod.id] ?? plugin?.config ?? {};

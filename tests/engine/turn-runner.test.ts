@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ActorScheduler, PipelineService, ScopeKey, TurnTraceRecord, UnifiedMessageEvent } from '../../src/contracts.ts';
 import type { ControlledSteerScheduler } from '../../src/engine/actor.ts';
+import type { TurnRunnerConfig } from '../../src/engine/turn-runner.ts';
 import {
   createFakeLlm,
   createLiveHarness,
@@ -608,6 +609,75 @@ describe('TurnRunner cancellation boundaries', () => {
       forward: true,
       forwardNodes: [{ name: '合并转发', text: 'Bot: Long response' }],
     });
+  });
+
+  it('reads live wakeWords and cooldownMs for every turn', async () => {
+    const live: TurnRunnerConfig = { wakeWords: ['小汐'], cooldownMs: 60_000 };
+    const h = await createLiveHarness({
+      llm: createFakeLlm({ reply: '在呢' }),
+      runnerGetConfig: () => live,
+    });
+    cleanups.push(() => h.close());
+
+    const first = await h.runner.submit(groupEvent({ messageId: 'wake-1', text: '小汐在吗', isAtBot: false }));
+    expect(first.outcome).toBe('committed');
+    expect(h.llm.calls).toHaveLength(1);
+
+    const cooling = await h.runner.submit(groupEvent({ messageId: 'wake-2', text: '小汐还在吗', isAtBot: false }));
+    expect(cooling.outcome).toBe('blocked');
+    expect(h.db.prepare('SELECT error FROM turn_traces ORDER BY rowid DESC LIMIT 1').get())
+      .toEqual({ error: 'cooldown' });
+    expect(h.llm.calls).toHaveLength(1);
+
+    live.cooldownMs = 0;
+    live.wakeWords = ['新称呼'];
+    const renamed = await h.runner.submit(groupEvent({ messageId: 'wake-3', text: '新称呼在吗', isAtBot: false }));
+    expect(renamed.outcome).toBe('committed');
+    expect(h.llm.calls).toHaveLength(2);
+  });
+
+  it('reads live replyPrefix, segmentedReply and replyWithMention for every turn', async () => {
+    const live: TurnRunnerConfig = {
+      replyPrefix: '[Bot] ',
+      segmentedReply: false,
+      replyWithMention: false,
+    };
+    const h = await createLiveHarness({
+      llm: createFakeLlm({ reply: 'First! Second!' }),
+      runnerGetConfig: () => live,
+    });
+    cleanups.push(() => h.close());
+
+    await h.runner.submit(groupEvent({ messageId: 'shape-1' }));
+    expect(h.delivered[0]?.content).toMatchObject({ text: '[Bot] First! Second!' });
+    expect(h.delivered[0]?.content).not.toHaveProperty('segments');
+    expect(h.delivered[0]?.content).not.toHaveProperty('ats');
+
+    live.replyPrefix = '[Bot] ';
+    live.segmentedReply = true;
+    live.replyWithMention = true;
+    await h.runner.submit(groupEvent({ messageId: 'shape-2' }));
+    expect(h.delivered[1]?.content).toMatchObject({
+      text: '[Bot] First! Second!',
+      segments: ['[Bot] First!', 'Second!'],
+      ats: ['u1'],
+    });
+  });
+
+  it('reads live emptyReplyFallback when the model returns no content', async () => {
+    const live: TurnRunnerConfig = { emptyReplyFallback: '第一版兜底' };
+    const h = await createLiveHarness({
+      llm: createFakeLlm({ reply: '' }),
+      runnerGetConfig: () => live,
+    });
+    cleanups.push(() => h.close());
+
+    await h.runner.submit(groupEvent({ messageId: 'empty-1' }));
+    expect(h.delivered[0]?.content).toMatchObject({ text: '第一版兜底' });
+
+    live.emptyReplyFallback = '第二版兜底';
+    await h.runner.submit(groupEvent({ messageId: 'empty-2' }));
+    expect(h.delivered[1]?.content).toMatchObject({ text: '第二版兜底' });
   });
 
   it.each(activeFollowupCases)(

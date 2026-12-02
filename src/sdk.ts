@@ -106,6 +106,7 @@ export type {
   PersonaRecord,
   PersonaStore,
   PipelineRequest,
+  PipelineRuntimeConfig,
   PipelineService,
   PlatformAdapter,
   PlatformCapability,

@@ -629,7 +629,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const activeRuns = new Map<string, ActiveRun>();
   // The scheduler creates a fresh reply function for each execution. It survives event
   // copies in the Actor and cannot be supplied by incoming message data or tool arguments.
-  const replyRuns = new WeakMap<UnifiedMessageEvent['reply'], { run: ActiveRun; jobId: string }>();
+  const replyRuns = new WeakMap<UnifiedMessageEvent['reply'], {
+    run: ActiveRun;
+    jobIds: ReadonlySet<string>;
+  }>();
   const activeControllers = new Set<AbortController>();
   let unloading = false;
 
@@ -847,7 +850,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
             replied = true;
             await deliver(job, content);
           });
-          replyRuns.set(event.reply, { run: active, jobId: job.id });
+          replyRuns.set(event.reply, { run: active, jobIds: new Set([job.id]) });
           const result = await ctx.pipeline.invokeTool(job.payload, job.toolArgs ?? {}, event, controller.signal);
           if (!replied && result !== undefined && result !== null) {
             assertActive(controller);
@@ -888,7 +891,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       assertActive(controller);
       await deliver(first.job, content);
     });
-    replyRuns.set(event.reply, { run: active, jobId: first.job.id });
+    replyRuns.set(event.reply, {
+      run: active,
+      jobIds: new Set(claims.map(({ job }) => job.id)),
+    });
     const receipt = await ingress.submit(event, controller.signal);
     assertActive(controller);
     if (receipt.kind === 'rejected') throw new Error(`定时入站被拒：${receipt.reason}`);
@@ -1237,7 +1243,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         return '拒绝操作：任务不存在或不属于当前会话';
       }
       const source = event && replyRuns.get(event.reply);
-      const isOwnRun = source?.jobId === job.id && source.run === activeRuns.get(job.id);
+      const isOwnRun = source?.jobIds.has(job.id) === true && source.run === activeRuns.get(job.id);
       if (!isOwnRun && !canManage(job, event)) {
         return '拒绝操作：仅任务创建者或 Bot 管理员可以取消该任务';
       }

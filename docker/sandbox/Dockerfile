@@ -29,6 +29,7 @@ COPY matplotlibrc /opt/sandbox/matplotlibrc
 COPY server.py /opt/sandbox/server.py
 COPY runner.py /opt/sandbox/runner.py
 RUN chmod 0755 /opt/sandbox/server.py \
+    && chmod 0644 /opt/sandbox/runner.py \
     && chmod 0644 /opt/sandbox/matplotlibrc
 
 ENV MPLBACKEND=Agg \

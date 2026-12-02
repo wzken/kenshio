@@ -67,6 +67,25 @@ describe('existing ledger constraint repairs', () => {
     expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'legacy_sha_unique'").get()).toBeUndefined();
   });
 
+  it('preserves a historical media sequence when the legacy table is empty', () => {
+    db = new Database(':memory:');
+    db.exec(mediaDdl.replace('UNIQUE (sha256, scope_key)', 'UNIQUE (sha256)'));
+    db.prepare(`INSERT INTO media_assets (
+      seq, sha256, ext, mime, bytes, role, scope_key, visibility, review_status, created_at
+    ) VALUES (41, 'historical', 'png', 'image/png', 1, 'pinned', 'qq:group:1', 'group_shared', 'approved', 1)`).run();
+    db.prepare('DELETE FROM media_assets').run();
+    expect(db.prepare('SELECT COUNT(*) AS count FROM media_assets').get()).toEqual({ count: 0 });
+    expect(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'media_assets'").get()).toEqual({ seq: 41 });
+
+    initLedgerSchema(db);
+
+    expect(db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'media_assets'").get()).toEqual({ seq: 41 });
+    const inserted = db.prepare(`INSERT INTO media_assets (
+      sha256, ext, mime, kind, bytes, role, scope_key, visibility, review_status, created_at
+    ) VALUES ('next', 'txt', 'text/plain', 'file', 1, 'file', 'qq:group:1', 'group_shared', 'pending', 2)`).run();
+    expect(Number(inserted.lastInsertRowid)).toBeGreaterThan(41);
+  });
+
   it('rolls back the complete initialization if existing media violates the repaired constraints', () => {
     db = new Database(':memory:');
     db.exec(mediaDdl

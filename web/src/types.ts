@@ -61,6 +61,7 @@ export type SchemaField =
       default?: unknown;
       help?: string;
       secret?: boolean;
+      group?: string;
     }
   | {
       type: 'number';
@@ -68,12 +69,14 @@ export type SchemaField =
       default?: number;
       help?: string;
       slider?: { min: number; max: number; step?: number };
+      group?: string;
     }
   | {
       type: 'boolean';
       label: string;
       default?: boolean;
       help?: string;
+      group?: string;
     }
   | {
       type: 'select';
@@ -82,6 +85,7 @@ export type SchemaField =
       labels?: string[];
       default?: string;
       help?: string;
+      group?: string;
     }
   | {
       type: 'model';
@@ -89,6 +93,7 @@ export type SchemaField =
       default?: ModelSlotValue;
       modelFilter?: { task?: ModelTaskRole; capability?: string };
       help?: string;
+      group?: string;
     };
 
 export interface PluginConfigSchema {

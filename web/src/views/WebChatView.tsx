@@ -317,8 +317,11 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
           const saved = payload?.message;
           if (payload?.sessionId !== sessionId || !saved?.atomId) return;
           setMessages((current) => mergeSavedMessages(current, [saved]));
+          if (saved.role === 'assistant') setStreaming(EMPTY_STREAM);
           if (saved.deliverables?.length) setDrawerOpen(true);
+          return;
         }
+        if (event === 'done' || event === 'failed') setStreaming(EMPTY_STREAM);
       };
 
       const run = async () => {

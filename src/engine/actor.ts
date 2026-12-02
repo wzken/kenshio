@@ -167,7 +167,12 @@ function deferredConsumed(): { promise: Promise<boolean>; resolve(value: boolean
 export function createActorScheduler(
   options: ActorSchedulerOptions = {},
 ): ActorScheduler & ControlledSteerScheduler {
-  const debounceMs = Math.max(0, Math.floor(options.debounceMs ?? DEFAULT_ACTOR_DEBOUNCE_MS));
+  const readDebounceMs = (): number => {
+    const configured = typeof options.debounceMs === 'function'
+      ? options.debounceMs()
+      : options.debounceMs;
+    return Math.max(0, Math.floor(Number.isFinite(configured) ? configured! : DEFAULT_ACTOR_DEBOUNCE_MS));
+  };
   const timeoutMs = Math.max(0, Math.floor(options.timeoutMs ?? DEFAULT_ACTOR_TIMEOUT_MS));
   const now = options.now ?? (() => Date.now());
   const scopes = new Map<ScopeKey, ScopeState>();
@@ -297,6 +302,7 @@ export function createActorScheduler(
   }
 
   function schedule(bucket: Bucket): void {
+    const debounceMs = readDebounceMs();
     if (debounceMs === 0 || bucket.jobs.some((job) => job.urgent || (job.impulse.images?.length ?? 0) > 0)) {
       readyBucket(bucket);
       return;

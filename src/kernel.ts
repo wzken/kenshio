@@ -154,8 +154,16 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   const loadUserPlugins = options.loadUserPlugins ?? !safeMode;
   const v2Turn = v2TurnEnabled();
   const saved = readPluginConfigs(dataDir);
+  const initialPipelineConfig = pipelinePlugin.buildRuntimeConfig(
+    sanitizeSavedCoreConfig(saved.pipeline?.config, pipelinePlugin.schema),
+  );
+  const ctx = new Context();
   const coreMetas: CorePluginMeta[] = [
-    { name: pipelinePlugin.name, schema: pipelinePlugin.schema },
+    {
+      name: pipelinePlugin.name,
+      schema: pipelinePlugin.schema,
+      hotReload: (config) => { ctx.get('pipeline')?.updateConfig?.(config); },
+    },
     { name: approvalPlugin.name, schema: approvalPlugin.schema },
     { name: loggingPlugin.name, schema: loggingPlugin.schema },
     { name: jobsPlugin.name, schema: jobsPlugin.schema },
@@ -166,8 +174,6 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
     { name: onebotAdapterPlugin.name, schema: onebotAdapterPlugin.schema },
     { name: webuiPlugin.name, schema: webuiPlugin.schema },
   ];
-  const ctx = new Context();
-
   await ctx.plugin(lifecyclePlugin, { dataDir, safeMode, registerSignalHandlers: options.registerSignalHandlers ?? true });
   await ctx.plugin(loggingPlugin, { ...sanitizeSavedCoreConfig(saved.logging?.config, loggingPlugin.schema), dataDir });
   await ctx.plugin(approvalPlugin, { ...sanitizeSavedCoreConfig(saved.approval?.config, approvalPlugin.schema) });
@@ -258,7 +264,9 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   const graph = createExplicitStateGraph();
   ctx.provide('graph', graph);
 
-  const actor = createActorScheduler();
+  const actor = createActorScheduler({
+    debounceMs: () => ctx.get('pipeline')?.getConfig?.().debounceMs ?? initialPipelineConfig.debounceMs,
+  });
   ctx.provide('actor', actor);
   const effects = createEffectDispatcher({ db, platform, personas: cognitive.personas });
   await ctx.plugin(jobsPlugin, { ...sanitizeSavedCoreConfig(saved.jobs?.config, jobsPlugin.schema), effects });
@@ -300,7 +308,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   });
   ctx.provide('proactive', proactive);
 
-  await ctx.plugin(pipelinePlugin, { ...sanitizeSavedCoreConfig(saved.pipeline?.config, pipelinePlugin.schema) });
+  await ctx.plugin(pipelinePlugin, initialPipelineConfig);
   registerBuiltinTools(ctx, tools);
   registerPersonaSlash(ctx, cognitive.personas);
   registerMemoryCommand(ctx);
@@ -330,9 +338,8 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
       fetchPttText: createPttTextFetcher(platform),
       log: { warn: (message, error) => console.warn(`[media-ingest] ${message}`, error ?? '') },
     }),
-    config: {
-      emptyReplyFallback: '嗯……我这边没组织好语言，你再说一遍？',
-    },
+    config: initialPipelineConfig,
+    getConfig: () => ctx.pipeline.getConfig?.() ?? initialPipelineConfig,
   });
   const ingress = createIngress({
     ctx,

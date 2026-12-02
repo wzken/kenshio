@@ -46,6 +46,7 @@ import { estimateTextTokens } from './token-estimate.ts';
 import type { InboundEnricher } from '../runtime/media-ingest.ts';
 import { createDeadline, raceWithSignal, timeoutOf } from './timeout.ts';
 import type { TurnJobResult } from './contracts.ts';
+import type { PipelineRuntimeConfig } from './reply-format.ts';
 
 /**
  * v2 主线执行器：按 `graph.routePath('chat')` 依次跑 8 个节点。
@@ -53,21 +54,12 @@ import type { TurnJobResult } from './contracts.ts';
  * 单一写者：`atoms/links` 只由 Node 0（`ingestAndEnrich`）与 `EffectDispatcher` 写；
  * 控制面（斜杠 / waitSession）由 `PipelineService.handleControl` 在更外层消费，不进本图。
  */
-export interface TurnRunnerConfig {
-  blockedWords?: readonly string[];
-  safetyReplyText?: string;
+export type TurnRunnerConfig = Partial<PipelineRuntimeConfig> & {
   wake?: WakeGateConfig;
   strangerPrivateDailyLimit?: number;
-  maxToolTurns?: number;
-  llmTimeoutMs?: number;
-  toolResultMaxChars?: number;
   /** 轮询/等待类工具，重复同参调用不触发防复读提醒。 */
   pollingTools?: readonly string[];
-  replyPrefix?: string;
-  forwardThreshold?: number;
-  hookTimeoutMs?: number;
   contextTimeoutMs?: number;
-  emptyReplyFallback?: string;
   /**
    * 查询向量短超时（毫秒，默认 1200）：超时/失败一律降级纯 FTS，
    * 绝不因为嵌入服务慢而拖垮本轮回复。
@@ -78,7 +70,7 @@ export interface TurnRunnerConfig {
   defaultPersonaId?: string;
   defaultPersonaName?: string;
   defaultPersonaBody?: string;
-}
+};
 
 export interface TurnRunnerOptions {
   ctx: Context;
@@ -98,6 +90,8 @@ export interface TurnRunnerOptions {
   enricher?: InboundEnricher;
   media?: MediaVault;
   config?: TurnRunnerConfig;
+  /** 每轮读取的最新配置快照；生产装配用 pipeline.getConfig() 支持保存后热生效。 */
+  getConfig?: () => TurnRunnerConfig;
   now?: () => number;
   log?: { info(message: string): void; warn(message: string, error?: unknown): void };
 }
@@ -172,6 +166,15 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     info: (message: string) => console.log(`[turn] ${message}`),
     warn: (message: string, error?: unknown) => console.warn(`[turn] ${message}`, error ?? ''),
   };
+  function currentConfig(): TurnRunnerConfig {
+    if (!options.getConfig) return config;
+    try {
+      return { ...config, ...options.getConfig() };
+    } catch (err) {
+      log.warn('读取流水线实时配置失败，沿用启动配置', err);
+      return config;
+    }
+  }
   const personaResolver: PersonaResolver = createPersonaResolver({
     personas,
     ...(config.defaultPersonaId ? { defaultPersonaId: config.defaultPersonaId } : {}),
@@ -181,13 +184,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
   });
   const pending = new Map<string, TurnBatchEntry>();
   const wakeStates = new Map<ScopeKey, WakeGateState>();
-  // 未显式配置唤醒词时，默认用 Bot 人格名（如「栞汐」）承接"叫名字就回"的产品语义。
-  const wakeConfig: WakeGateConfig = {
-    ...(config.wake ?? {}),
-    ...(config.wake?.wakeWords?.length
-      ? {}
-      : { wakeWords: [config.defaultPersonaName ?? '栞汐'] }),
-  };
   const stablePrefixes = new Map<ScopeKey, string>();
   /**
    * 无治理服务时的本地门控计数（测试台/精简装配）：
@@ -209,6 +205,21 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       wakeStates.set(scopeKey, state);
     }
     return state;
+  }
+
+  function wakeConfigFor(turnConfig: TurnRunnerConfig): WakeGateConfig {
+    const base = config.wake ?? {};
+    const liveWords = (turnConfig.wakeWords ?? []).map((word) => String(word ?? '').trim()).filter(Boolean);
+    const staticWords = (base.wakeWords ?? []).map((word) => String(word ?? '').trim()).filter(Boolean);
+    return {
+      ...base,
+      wakeWords: liveWords.length > 0
+        ? liveWords
+        : staticWords.length > 0
+          ? staticWords
+          : [config.defaultPersonaName ?? '栞汐'],
+      ...(turnConfig.cooldownMs !== undefined ? { cooldownMs: Math.max(0, turnConfig.cooldownMs) } : {}),
+    };
   }
 
   function sessionIdFor(scopeKey: ScopeKey, event: UnifiedMessageEvent): string {
@@ -347,11 +358,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
   function scanSafety(impulse: SafetyScanImpulse): ReturnType<typeof evaluateSafetyGate> {
     try {
       if (pipeline.getSafetyPolicy === undefined) {
+        const fallback = currentConfig();
         return evaluateSafetyGate({
           impulse,
           config: {
-            blockedWords: config.blockedWords ?? [],
-            ...(config.safetyReplyText ? { replyText: config.safetyReplyText } : {}),
+            blockedWords: fallback.blockedWords ?? [],
+            ...(fallback.safetyReplyText ? { replyText: fallback.safetyReplyText } : {}),
           },
         });
       }
@@ -509,6 +521,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     else delete impulse.mentionsAll;
     if (entries.every((entry) => entry.impulse.skipMemory === true)) impulse.skipMemory = true;
     else delete impulse.skipMemory;
+    const turnConfig = currentConfig();
     const startedAt = now();
     const traceId = `trace-${randomUUID()}`;
     const scopeKey = impulse.scopeKey;
@@ -649,7 +662,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       // ---- Node 2: wake_or_pulse_gate ----
       if (abortTurn()) return;
       enterNode('wake_or_pulse_gate');
-      const wake = evaluateWakeGate({ impulse, config: wakeConfig, state: wakeStateOf(scopeKey) });
+      const wake = evaluateWakeGate({
+        impulse,
+        config: wakeConfigFor(turnConfig),
+        state: wakeStateOf(scopeKey),
+      });
       gates.push({ node: 'wake_or_pulse_gate', allowed: wake.route === 'chat', reason: wake.reason });
       if (wake.route === 'ignore' || wake.route === 'wait') {
         enterNode('halt');
@@ -919,9 +936,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         tools: req.tools,
         signal,
         ...(req.decision.model ? { model: req.decision.model } : {}),
-        maxToolTurns: config.maxToolTurns ?? 6,
-        llmTimeoutMs: config.llmTimeoutMs ?? 150_000,
-        toolResultMaxChars: config.toolResultMaxChars ?? 8000,
+        maxToolTurns: turnConfig.maxToolTurns ?? 8,
+        llmTimeoutMs: turnConfig.llmTimeoutMs ?? 120_000,
+        toolResultMaxChars: turnConfig.toolResultMaxChars ?? 8000,
+        displayReasoningText: turnConfig.displayReasoningText ?? false,
+        showToolUseStatus: turnConfig.showToolUseStatus ?? true,
         contextWindow: modelContextWindow ?? 128_000,
         ...(ctx.storage?.dataDir ? { dataDir: ctx.storage.dataDir } : {}),
         ...(config.pollingTools ? { pollingTools: config.pollingTools } : {}),
@@ -942,7 +961,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         finish(trace(), 'failed', reason.error);
         return;
       }
-      const text = reason.text || config.emptyReplyFallback || '';
+      const text = reason.text || turnConfig.emptyReplyFallback || '';
       const outboundImages = reason.outboundImages ?? [];
       const outboundFiles = reason.outboundFiles ?? [];
       const outboundDeliverables = reason.deliverables ?? [];
@@ -963,20 +982,38 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       const decorated = decorateReply(
         text,
         {
-          ...(config.replyPrefix ? { replyPrefix: config.replyPrefix } : {}),
-          ...(config.forwardThreshold !== undefined ? { forwardThreshold: config.forwardThreshold } : {}),
+          segmentedReply: turnConfig.segmentedReply ?? true,
+          ...(turnConfig.replyPrefix ? { replyPrefix: turnConfig.replyPrefix } : {}),
+          ...(turnConfig.forwardThreshold !== undefined ? { forwardThreshold: turnConfig.forwardThreshold } : {}),
         },
-        { chatType: impulse.chatType, hasImages: outboundImages.length > 0 || outboundFiles.length > 0 || outboundDeliverables.length > 0 },
+        {
+          chatType: impulse.chatType,
+          hasImages: outboundImages.length > 0 || outboundFiles.length > 0 || outboundDeliverables.length > 0,
+          ...(turnConfig.replyWithMention === true && impulse.chatType === 'group' && impulse.senderId
+            ? { ats: [impulse.senderId] }
+            : {}),
+        },
       );
+      const replyPrefix = turnConfig.replyPrefix ?? '';
+      const replyText = `${replyPrefix}${text}`;
       const content: OutboundMessage = decorated.forward
-        ? { text, forward: true, ...(decorated.forwardNodes ? { forwardNodes: decorated.forwardNodes } : {}) }
+        ? {
+            text: decorated.forwardNodes?.[0]?.text ?? replyText,
+            forward: true,
+            ...(decorated.forwardNodes ? { forwardNodes: decorated.forwardNodes } : {}),
+            ...(decorated.ats ? { ats: decorated.ats } : {}),
+          }
         : decorated.segments.length > 1
           ? {
-              text,
+              text: replyText,
               segments: decorated.segments,
               segmentDelaysMs: decorated.delaysMs,
+              ...(decorated.ats ? { ats: decorated.ats } : {}),
             }
-          : { text: decorated.segments[0] ?? '' };
+          : {
+              text: decorated.segments[0] ?? '',
+              ...(decorated.ats ? { ats: decorated.ats } : {}),
+            };
       if (outboundImages.length > 0) {
         content.images = outboundImages;
       }

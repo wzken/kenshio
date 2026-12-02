@@ -18,6 +18,22 @@ export interface PipelineRuntimeConfig {
   /** v2 SafetyGate 拦截词；在全部守卫之前执行，任何插件都不能绕过。 */
   blockedWords: readonly string[];
   safetyReplyText: string;
+  /** 同人连发碎句合并窗（毫秒，0 = 关闭）。 */
+  debounceMs: number;
+  maxToolTurns: number;
+  llmTimeoutMs: number;
+  toolResultMaxChars: number;
+  /** 群聊中无需 @ 即可唤醒 Bot 的名字/短语。 */
+  wakeWords: readonly string[];
+  /** 群聊唤醒冷却（毫秒，0 = 关闭）。 */
+  cooldownMs: number;
+  replyPrefix: string;
+  segmentedReply: boolean;
+  forwardThreshold: number;
+  replyWithMention: boolean;
+  displayReasoningText: boolean;
+  showToolUseStatus: boolean;
+  emptyReplyFallback: string;
 }
 
 export interface StageTimer {

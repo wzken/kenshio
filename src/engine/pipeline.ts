@@ -33,44 +33,196 @@ export type PipelinePluginConfig = Partial<PipelineRuntimeConfig>;
 /** 由插件配置决定、参与本轮决策的受控字段。 */
 const TURN_ROUTING_FIELDS = ['model', 'personaId', 'systemPrompt'] as const;
 
+export const DEFAULT_PIPELINE_RUNTIME_CONFIG: Readonly<PipelineRuntimeConfig> = {
+  hookTimeoutMs: 3000,
+  noPermissionReply: true,
+  blockedWords: [],
+  safetyReplyText: '内容不合规，已拦截',
+  debounceMs: 800,
+  maxToolTurns: 8,
+  llmTimeoutMs: 120_000,
+  toolResultMaxChars: 8000,
+  wakeWords: [],
+  cooldownMs: 0,
+  replyPrefix: '',
+  segmentedReply: true,
+  forwardThreshold: 1500,
+  replyWithMention: false,
+  displayReasoningText: false,
+  showToolUseStatus: true,
+  emptyReplyFallback: '嗯……我这边没组织好语言，你再说一遍？',
+};
+
 export const schema: PluginConfigSchema = {
-  title: '消息流水线',
+  title: '消息流水线与回复行为',
   fields: {
     hookTimeoutMs: {
       type: 'number',
       label: '钩子超时（毫秒）',
       default: 3000,
+      slider: { min: 100, max: 30_000, step: 100 },
+      help: '守卫、回合规则与工具拦截钩子的统一超时；超时按 fail-closed 处理。',
+      group: '基础与安全',
     },
     noPermissionReply: {
       type: 'boolean',
       label: '无权限指令回复提示',
       default: true,
+      help: '非管理员触发管理员指令时，是否回复一句可读提示。',
+      group: '基础与安全',
     },
     blockedWords: {
       type: 'string[]',
       label: 'SafetyGate 拦截词',
       default: [],
       help: '命中后在私聊/@Bot/回复 Bot 时提示，群旁听静默拦截；在全部插件守卫之前执行，不可被绕过。',
+      group: '基础与安全',
     },
     safetyReplyText: {
       type: 'string',
       label: 'SafetyGate 拦截回复',
       default: '内容不合规，已拦截',
+      help: '命中拦截词且允许提示时发送的固定文案。',
+      group: '基础与安全',
+    },
+    debounceMs: {
+      type: 'number',
+      label: '同人碎句合并窗口（毫秒）',
+      default: 800,
+      slider: { min: 0, max: 5000, step: 100 },
+      help: '同一会话、同一发送者的连续短句在该窗口内合并为一轮；0 = 关闭防抖。',
+      group: '并发与推理护栏',
+    },
+    maxToolTurns: {
+      type: 'number',
+      label: '最大工具调用轮次',
+      default: 8,
+      slider: { min: 0, max: 32, step: 1 },
+      help: '单轮回复最多执行多少次工具批次；达到上限后强制基于现有信息作答。',
+      group: '并发与推理护栏',
+    },
+    llmTimeoutMs: {
+      type: 'number',
+      label: '单次模型请求超时（毫秒）',
+      default: 120_000,
+      slider: { min: 1000, max: 600_000, step: 1000 },
+      help: '每次模型调用的硬截止时间；超时本轮失败并返回可读提示。',
+      group: '并发与推理护栏',
+    },
+    toolResultMaxChars: {
+      type: 'number',
+      label: '工具结果注入上限（字符）',
+      default: 8000,
+      slider: { min: 500, max: 50_000, step: 500 },
+      help: '工具输出回灌模型前的最大字符数；超出部分截断或落入受控 spill。',
+      group: '并发与推理护栏',
+    },
+    wakeWords: {
+      type: 'string[]',
+      label: '群聊唤醒词',
+      default: [],
+      help: '群聊中命中这些词即可免 @ 唤醒；留空时自动使用当前默认人格名。',
+      group: '群聊唤醒',
+    },
+    cooldownMs: {
+      type: 'number',
+      label: '群聊唤醒冷却（毫秒）',
+      default: 0,
+      slider: { min: 0, max: 600_000, step: 1000 },
+      help: '距上次唤醒不足该时长时进入等待而不生成；0 = 关闭冷却。',
+      group: '群聊唤醒',
+    },
+    replyPrefix: {
+      type: 'string',
+      label: '回复前缀',
+      default: '',
+      help: '拼接在回复正文最前面的固定文本，默认不加前缀。',
+      group: '回复形态与展示',
+    },
+    segmentedReply: {
+      type: 'boolean',
+      label: '拟人分段回复',
+      default: true,
+      help: '按句读拆成多个气泡发送；关闭后每次回复只发一个气泡。',
+      group: '回复形态与展示',
+    },
+    forwardThreshold: {
+      type: 'number',
+      label: '长文本合并转发阈值（字符）',
+      default: 1500,
+      slider: { min: 200, max: 20_000, step: 100 },
+      help: '群聊正文达到该长度时改用合并转发节点发送。',
+      group: '回复形态与展示',
+    },
+    replyWithMention: {
+      type: 'boolean',
+      label: '群聊回复自动 @ 发送者',
+      default: false,
+      help: '开启后群聊回复会附带对当前发送者的 mention；私聊不生效。',
+      group: '回复形态与展示',
+    },
+    displayReasoningText: {
+      type: 'boolean',
+      label: '展示模型思考内容',
+      default: false,
+      help: '开启后 WebChat 等支持的前端才接收并展示思考折叠块；默认不下发。',
+      group: '回复形态与展示',
+    },
+    showToolUseStatus: {
+      type: 'boolean',
+      label: '展示工具调用状态',
+      default: true,
+      help: '工具执行期间是否推送开始/完成状态；关闭后不显示工具进度气泡。',
+      group: '回复形态与展示',
+    },
+    emptyReplyFallback: {
+      type: 'string',
+      label: '空回复兜底文案',
+      default: '嗯……我这边没组织好语言，你再说一遍？',
+      help: '模型既没有正文也没有附件时发送的兜底提示。',
+      group: '回复形态与展示',
     },
   },
 };
 
 export function buildRuntimeConfig(raw: PipelinePluginConfig = {}): PipelineRuntimeConfig {
-  const timeout = Number(raw.hookTimeoutMs);
-  const words = Array.isArray(raw.blockedWords) ? raw.blockedWords.map(String).filter(Boolean) : [];
+  const integer = (value: unknown, fallback: number, min: number, max: number): number => {
+    const parsed = typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value)
+        : Number.NaN;
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.min(max, Math.max(min, Math.floor(parsed)));
+  };
+  const bool = (value: unknown, fallback: boolean): boolean =>
+    typeof value === 'boolean' ? value : fallback;
+  const strings = (value: unknown): string[] => Array.isArray(value)
+    ? [...new Set(value.map((item) => String(item ?? '').trim()).filter(Boolean))]
+    : [];
+  const trimmed = (value: unknown, fallback: string): string => {
+    const text = typeof value === 'string' ? value.trim() : '';
+    return text || fallback;
+  };
+
   return {
-    hookTimeoutMs: Number.isFinite(timeout) && timeout > 0 ? Math.floor(timeout) : 3000,
-    noPermissionReply: raw.noPermissionReply ?? true,
-    blockedWords: words,
-    safetyReplyText:
-      typeof raw.safetyReplyText === 'string' && raw.safetyReplyText.trim()
-        ? raw.safetyReplyText
-        : '内容不合规，已拦截',
+    hookTimeoutMs: integer(raw.hookTimeoutMs, DEFAULT_PIPELINE_RUNTIME_CONFIG.hookTimeoutMs, 1, 300_000),
+    noPermissionReply: bool(raw.noPermissionReply, DEFAULT_PIPELINE_RUNTIME_CONFIG.noPermissionReply),
+    blockedWords: strings(raw.blockedWords),
+    safetyReplyText: trimmed(raw.safetyReplyText, DEFAULT_PIPELINE_RUNTIME_CONFIG.safetyReplyText),
+    debounceMs: integer(raw.debounceMs, DEFAULT_PIPELINE_RUNTIME_CONFIG.debounceMs, 0, 300_000),
+    maxToolTurns: integer(raw.maxToolTurns, DEFAULT_PIPELINE_RUNTIME_CONFIG.maxToolTurns, 0, 32),
+    llmTimeoutMs: integer(raw.llmTimeoutMs, DEFAULT_PIPELINE_RUNTIME_CONFIG.llmTimeoutMs, 1, 3_600_000),
+    toolResultMaxChars: integer(raw.toolResultMaxChars, DEFAULT_PIPELINE_RUNTIME_CONFIG.toolResultMaxChars, 1, 500_000),
+    wakeWords: strings(raw.wakeWords),
+    cooldownMs: integer(raw.cooldownMs, DEFAULT_PIPELINE_RUNTIME_CONFIG.cooldownMs, 0, 86_400_000),
+    replyPrefix: typeof raw.replyPrefix === 'string' ? raw.replyPrefix : DEFAULT_PIPELINE_RUNTIME_CONFIG.replyPrefix,
+    segmentedReply: bool(raw.segmentedReply, DEFAULT_PIPELINE_RUNTIME_CONFIG.segmentedReply),
+    forwardThreshold: integer(raw.forwardThreshold, DEFAULT_PIPELINE_RUNTIME_CONFIG.forwardThreshold, 1, 1_000_000),
+    replyWithMention: bool(raw.replyWithMention, DEFAULT_PIPELINE_RUNTIME_CONFIG.replyWithMention),
+    displayReasoningText: bool(raw.displayReasoningText, DEFAULT_PIPELINE_RUNTIME_CONFIG.displayReasoningText),
+    showToolUseStatus: bool(raw.showToolUseStatus, DEFAULT_PIPELINE_RUNTIME_CONFIG.showToolUseStatus),
+    emptyReplyFallback: trimmed(raw.emptyReplyFallback, DEFAULT_PIPELINE_RUNTIME_CONFIG.emptyReplyFallback),
   };
 }
 
@@ -117,7 +269,7 @@ interface RegisteredTurnRule {
  */
 class PipelineServiceImpl extends Service implements PipelineService {
   private readonly ownerCtx: Context;
-  private readonly config: PipelineRuntimeConfig;
+  private config: PipelineRuntimeConfig;
   private readonly guards: RegisteredGuard[] = [];
   private readonly turnRules: RegisteredTurnRule[] = [];
   private readonly registry = new ToolRegistry({
@@ -274,7 +426,9 @@ class PipelineServiceImpl extends Service implements PipelineService {
     const emitToolEnd = (text: string): void => {
       if (ended) return;
       ended = true;
-      event.onProgress?.({ kind: 'tool_end', tool: progressTool, text });
+      if (this.config.showToolUseStatus) {
+        event.onProgress?.({ kind: 'tool_end', tool: progressTool, text });
+      }
     };
     // 回复失败只记日志：指令本身已执行完，不该走下面的失败分支（原实现会二次 reply + 二次 end）。
     const replySafely = async (content: string | ReplyContent): Promise<void> => {
@@ -286,7 +440,9 @@ class PipelineServiceImpl extends Service implements PipelineService {
       }
     };
     try {
-      event.onProgress?.({ kind: 'tool_start', tool: progressTool });
+      if (this.config.showToolUseStatus) {
+        event.onProgress?.({ kind: 'tool_start', tool: progressTool });
+      }
       const result = await this.registry.executeView(
         view,
         bindSlashArgs(view.entry.spec, parsed.args),
@@ -374,6 +530,18 @@ class PipelineServiceImpl extends Service implements PipelineService {
       blockedWords: this.config.blockedWords,
       replyText: this.config.safetyReplyText,
     };
+  }
+
+  getConfig(): PipelineRuntimeConfig {
+    return {
+      ...this.config,
+      blockedWords: [...this.config.blockedWords],
+      wakeWords: [...this.config.wakeWords],
+    };
+  }
+
+  updateConfig(raw: Record<string, unknown>): void {
+    this.config = buildRuntimeConfig(raw as PipelinePluginConfig);
   }
 
   /**

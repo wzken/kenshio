@@ -34,20 +34,26 @@ def install_filter() -> None:
         library.seccomp_release(context)
 
 
+def apply_limits(timeout: int, resource_module) -> None:
+    for limit, requested in (
+        (resource_module.RLIMIT_CORE, 0),
+        (resource_module.RLIMIT_FSIZE, 64 * 1024 * 1024),
+        (resource_module.RLIMIT_CPU, timeout + 1),
+        (resource_module.RLIMIT_NPROC, 64),
+        (resource_module.RLIMIT_NOFILE, 256),
+    ):
+        _soft, hard = resource_module.getrlimit(limit)
+        value = requested if hard == resource_module.RLIM_INFINITY else min(requested, hard)
+        resource_module.setrlimit(limit, (value, value))
+
+
 def main() -> None:
     import resource
 
     if os.geteuid() == 0 or len(sys.argv) != 4 or sys.argv[1] not in ("python3", "bash"):
         raise SystemExit("runner must execute a supported script as a non-root identity")
     timeout = int(sys.argv[3])
-    for limit, value in (
-        (resource.RLIMIT_CORE, 0),
-        (resource.RLIMIT_FSIZE, 64 * 1024 * 1024),
-        (resource.RLIMIT_CPU, timeout + 1),
-        (resource.RLIMIT_NPROC, 64),
-        (resource.RLIMIT_NOFILE, 256),
-    ):
-        resource.setrlimit(limit, (value, value))
+    apply_limits(timeout, resource)
     install_filter()
     os.execvp(sys.argv[1], sys.argv[1:3])
 

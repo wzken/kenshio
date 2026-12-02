@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { lookup } from 'node:dns/promises';
-import net from 'node:net';
 import {
   Context,
+  isIpLiteral,
+  isPrivateAddress,
+  resolveHostAddresses,
   isToolSpillPath,
   resolveToolSpill,
   type AdapterCapabilities,
@@ -252,37 +253,6 @@ interface DecodedUpload {
   bytes: number;
 }
 
-function isPrivateIpv4(host: string): boolean {
-  const parts = host.split('.').map(Number);
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-  const [a, b] = parts;
-  return (
-    a === 0 || a === 10 || a === 127 ||
-    (a === 100 && b! >= 64 && b! <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b! >= 16 && b! <= 31) ||
-    (a === 192 && b === 168) ||
-    (a === 192 && (b === 0 || b === 2)) ||
-    (a === 198 && (b === 18 || b === 19 || b === 51)) ||
-    (a === 203 && b === 0) ||
-    a >= 224
-  );
-}
-
-function isPrivateIpv6(host: string): boolean {
-  const value = host.toLowerCase().replace(/^\[|\]$/g, '');
-  if (value === '::' || value === '::1') return true;
-  if (value.startsWith('fe8') || value.startsWith('fe9') || value.startsWith('fea') || value.startsWith('feb')) return true;
-  if (value.startsWith('fc') || value.startsWith('fd') || value.startsWith('ff')) return true;
-  const mapped = /(?:^|:)(?:ffff:)?([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(value);
-  if (mapped && (value.includes('::ffff:') || value.startsWith('::ffff:'))) {
-    const high = Number.parseInt(mapped[1]!, 16);
-    const low = Number.parseInt(mapped[2]!, 16);
-    return isPrivateIpv4(`${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`);
-  }
-  return false;
-}
-
 async function assertPublicMediaUrl(raw: string): Promise<boolean> {
   let parsed: URL;
   try {
@@ -291,18 +261,13 @@ async function assertPublicMediaUrl(raw: string): Promise<boolean> {
     return false;
   }
   if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) return false;
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
   if (!host || host === 'localhost' || /\.(localhost|local|internal)$/.test(host)) return false;
-  const ipVersion = net.isIP(host);
-  if (ipVersion === 4) return !isPrivateIpv4(host);
-  if (ipVersion === 6) return !isPrivateIpv6(host);
+  if (isIpLiteral(host)) return !isPrivateAddress(host);
   try {
-    const addresses = await lookup(host, { all: true });
+    const addresses = await resolveHostAddresses(host);
     if (!addresses.length) return false;
-    return addresses.every((item) => {
-      const address = item.address.replace(/^\[|\]$/g, '');
-      return net.isIP(address) === 4 ? !isPrivateIpv4(address) : !isPrivateIpv6(address);
-    });
+    return addresses.every((address) => isIpLiteral(address) && !isPrivateAddress(address));
   } catch {
     return false;
   }
@@ -463,6 +428,25 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const sessionIndex = new Map<string, SessionMeta>();
   const turns = new WeakMap<NonNullable<UnifiedMessageEvent['onProgress']>, WebChatTurn>();
   let metaTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const pipelineConfig = () => {
+    try {
+      return ctx.pipeline.getConfig?.();
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** 历史会话也按当前展示策略过滤，避免关闭思考展示后旧记录继续泄露。 */
+  const visibleMessages = (messages: readonly ChatMsg[]): ChatMsg[] => {
+    if (pipelineConfig()?.displayReasoningText === true) return [...messages];
+    return messages.map((message) => {
+      if (!message.reasoning) return message;
+      const visible = { ...message };
+      delete visible.reasoning;
+      return visible;
+    });
+  };
 
   /** base64url 可读且文件名安全；超长 sessionId 退回 sha256，避免 ENAMETOOLONG。 */
   const fileKey = (sessionId: string): string => {
@@ -630,7 +614,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         const session = hydrateSession(meta.id);
         return {
           ...meta,
-          messages: (session?.messages ?? []).slice(-MAX_MESSAGES_PER_SESSION),
+          messages: visibleMessages((session?.messages ?? []).slice(-MAX_MESSAGES_PER_SESSION)),
         };
       });
   };
@@ -691,6 +675,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   /** 统一持久化助手消息：JSONL 追加成功后才允许 publish，保证重开页面可见。 */
   const persistAssistantReply = (sessionId: string, payload: WebChatReplyPayload): ChatMsg => {
+    const showReasoning = pipelineConfig()?.displayReasoningText === true;
     const message: ChatMsg = {
       role: 'assistant',
       atomId: payload.atomId ?? crypto.randomUUID(),
@@ -698,7 +683,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       ...(payload.images?.length ? { images: payload.images } : {}),
       ...(payload.files?.length ? { files: payload.files } : {}),
       ...(payload.deliverables?.length ? { deliverables: payload.deliverables } : {}),
-      ...(payload.reasoning ? { reasoning: payload.reasoning } : {}),
+      ...(showReasoning && payload.reasoning ? { reasoning: payload.reasoning } : {}),
       ...(payload.telemetry ? { telemetry: payload.telemetry } : {}),
       ts: payload.ts ?? new Date().toISOString(),
     };
@@ -1002,7 +987,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       synthetic: true,
       skipMemory,
       onProgress: (progress: ProgressEvent) => {
-        if (progress.kind === 'reasoning' && progress.text) turn.reasoning += progress.text;
+        const config = pipelineConfig();
+        if (progress.kind === 'reasoning') {
+          if (config?.displayReasoningText !== true) return;
+          if (progress.text) turn.reasoning += progress.text;
+        }
+        if ((progress.kind === 'tool_start' || progress.kind === 'tool_end') && config?.showToolUseStatus === false) {
+          return;
+        }
         pushSse(sessionId, progress.kind, progress);
       },
       reply: async (content) => {

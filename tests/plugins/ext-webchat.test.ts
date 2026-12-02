@@ -75,7 +75,11 @@ describe('ext-webchat incremental session persistence', () => {
 
   const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-  async function setup(dir?: string, opts: { dispatch?: Context['ingress']['submit']; config?: Record<string, unknown> } = {}): Promise<Harness> {
+  async function setup(dir?: string, opts: {
+    dispatch?: Context['ingress']['submit'];
+    config?: Record<string, unknown>;
+    pipelineConfig?: Record<string, unknown>;
+  } = {}): Promise<Harness> {
     const dataDir = dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-webchat-'));
     if (!dir) cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     const ctx = new Context();
@@ -89,7 +93,9 @@ describe('ext-webchat incremental session persistence', () => {
         }
       | undefined;
     // v2 装配缝：入站只走 ingress，平台适配器注册到 ctx.platform（v1 pipeline 适配器已删除）。
-    ctx.provide('pipeline', {} as never);
+    ctx.provide('pipeline', {
+      getConfig: () => ({ ...(opts.pipelineConfig ?? {}) }),
+    } as never);
     ctx.provide('platform', {
       registerAdapter(a: typeof adapter) {
         adapter = a;
@@ -123,6 +129,31 @@ describe('ext-webchat incremental session persistence', () => {
       },
     };
   }
+
+  it('uses the prefixed outbound text and falls back to segments or forward nodes when text is absent', async () => {
+    const stored: string[] = [];
+    const adapter = webchat.createWebChatPlatformAdapter({
+      persistReply: (_sessionId, payload) => {
+        stored.push(payload.text);
+        return { role: 'assistant', text: payload.text, ts: '2026-12-03T00:00:00.000Z' };
+      },
+      publish: () => {},
+    });
+    const target = {
+      adapterId: 'webchat',
+      endpoint: 'web:group:100' as const,
+      scopeKey: 'web:group:100' as const,
+      chatType: 'group' as const,
+      targetId: '100',
+    };
+
+    await adapter.send(target, { text: '[Bot] First! Second!', segments: ['[Bot] First!', 'Second!'] });
+    await adapter.send(target, { segments: ['segment-only'] });
+    await adapter.send(target, { forwardNodes: [{ name: '合并转发', text: 'forward-only' }] });
+    await adapter.send(target, { text: 'plain' });
+
+    expect(stored).toEqual(['[Bot] First! Second!', 'segment-only', 'forward-only', 'plain']);
+  });
 
   it('appends per session and debounces metadata instead of rewriting all sessions for every message', async () => {
     const h = await setup();
@@ -528,7 +559,7 @@ describe('ext-webchat incremental session persistence', () => {
   });
 
   it('returns the same saved adapter reply through SSE, POST, and refreshed history', async () => {
-    const h = await setup(undefined, { dispatch: async (event) => {
+    const h = await setup(undefined, { pipelineConfig: { displayReasoningText: true }, dispatch: async (event) => {
       event.onProgress?.({ kind: 'reasoning', text: 'step 1. ' });
       event.onProgress?.({ kind: 'reasoning', text: 'step 2.' });
       const req = {
@@ -565,9 +596,63 @@ describe('ext-webchat incremental session persistence', () => {
     });
     expect(post.replies[0].telemetry.tools).toContain('weather_query');
     await h.ctx.root.fiber.dispose();
-    const fresh = await setup(h.dir);
+    const fresh = await setup(h.dir, { pipelineConfig: { displayReasoningText: true } });
     const listed = fresh.routes.get('GET /sessions')!({}, {});
     expect(listed.sessions.find((item: any) => item.id === sessionId).messages).toEqual(saved);
+  });
+
+  it('suppresses reasoning and tool progress in both SSE and persisted history when disabled', async () => {
+    const h = await setup(undefined, {
+      pipelineConfig: { displayReasoningText: false, showToolUseStatus: false },
+      dispatch: async (event) => {
+        event.onProgress?.({ kind: 'reasoning', text: '不应下发的思考' });
+        event.onProgress?.({ kind: 'tool_start', tool: 'workspace_exec' });
+        event.onProgress?.({ kind: 'tool_end', tool: 'workspace_exec', text: '完成' });
+        await event.reply('最终回复');
+        return { kind: 'handled' };
+      },
+    });
+    const sessionId = 'private:hidden-progress';
+    const sse = openSse(h.routes, sessionId);
+    const post = await h.routes.get('POST /send')!({ body: { sessionId, text: 'hi' } }, {});
+    sse.close();
+    await sse.pending;
+
+    expect(post.ok).toBe(true);
+    expect(post.replies).toHaveLength(1);
+    expect(post.replies[0].reasoning).toBeUndefined();
+    const frames = sse.res.frames.join('');
+    expect(frames).toContain('event: reply');
+    expect(frames).not.toContain('event: reasoning');
+    expect(frames).not.toContain('event: tool_start');
+    expect(frames).not.toContain('event: tool_end');
+    expect(frames).not.toContain('不应下发的思考');
+    expect(h.routes.get('GET /sessions')!({}, {}).sessions[0].messages)
+      .toContainEqual(expect.objectContaining({ role: 'user', text: 'hi' }));
+    expect(h.routes.get('GET /sessions')!({}, {}).sessions[0].messages)
+      .toContainEqual(expect.objectContaining({ role: 'assistant', text: '最终回复' }));
+  });
+
+  it('hides previously persisted reasoning after display is disabled', async () => {
+    const h = await setup(undefined, {
+      pipelineConfig: { displayReasoningText: true },
+      dispatch: async (event) => {
+        event.onProgress?.({ kind: 'reasoning', text: '旧思考' });
+        await event.reply('旧回复');
+        return { kind: 'handled' };
+      },
+    });
+    const sessionId = 'private:legacy-reasoning';
+    await h.routes.get('POST /send')!({ body: { sessionId, text: 'hi' } }, {});
+    const visible = h.routes.get('GET /sessions')!({}, {}).sessions
+      .find((session: any) => session.id === sessionId);
+    expect(visible.messages.find((message: any) => message.role === 'assistant')?.reasoning).toBe('旧思考');
+
+    await h.ctx.root.fiber.dispose();
+    const hidden = await setup(h.dir, { pipelineConfig: { displayReasoningText: false } });
+    const afterRestart = hidden.routes.get('GET /sessions')!({}, {}).sessions
+      .find((session: any) => session.id === sessionId);
+    expect(afterRestart.messages.find((message: any) => message.role === 'assistant')?.reasoning).toBeUndefined();
   });
 
   it('only publishes a saved message after its storage append succeeds', async () => {
@@ -618,6 +703,20 @@ describe('ext-webchat incremental session persistence', () => {
     }, {});
     expect((res as { ok: boolean }).ok).toBe(false);
     expect(String((res as { error: string }).error)).toContain('私网');
+  });
+
+  it.each([
+    'http://[::1]/loopback.png',
+    'http://[fe80::1]/link-local.png',
+    'http://[64:ff9b::a00:1]/nat64.png',
+    'http://[fe80::1%25eth0]/zone.png',
+  ])('v2.1.6: 拒绝 IPv6 私网媒体 URL %s', async (url) => {
+    const h = await setup();
+    const res = await h.routes.get('POST /send')!({
+      body: { sessionId: 'private:ssrf-v6', chatType: 'private', text: 'x', images: [url] },
+    }, {});
+    expect((res as { ok: boolean }).ok).toBe(false);
+    expect(String((res as { error: string }).error)).toMatch(/私网|上传格式|不合法/);
   });
 
   it('v2.1.6: PATCH /sessions/:id 重命名并持久化标题', async () => {
@@ -775,7 +874,8 @@ describe('WebChatView live-render wiring (static gate)', () => {
   it('keeps the draft stream across unrelated saved messages and merges the failed POST receipt', () => {
     const savedHandler = source.match(/if \(event === 'message_saved'\) \{[\s\S]*?\n        \}/)?.[0];
     expect(savedHandler).toContain('mergeSavedMessages');
-    expect(savedHandler).not.toContain('setStreaming');
+    expect(savedHandler).toContain("if (saved.role === 'assistant') setStreaming(EMPTY_STREAM)");
+    expect(source).toContain("if (event === 'done' || event === 'failed') setStreaming(EMPTY_STREAM)");
     const sendHandler = source.slice(source.indexOf('  const send = async'), source.indexOf('  const activeSession ='));
     expect(sendHandler).toMatch(/mergeSavedMessages\(current, saved\)[\s\S]*if \(!data\.ok\)/);
   });

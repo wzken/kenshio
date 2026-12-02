@@ -213,6 +213,8 @@ export interface LiveHarnessOptions {
   governance?: { strangerMaxRepliesPerDay?: number; defaultRateLimitPerMin?: number };
   /** 覆盖 TurnRunner 配置（如 recallEmbedTimeoutMs / scope 级限流）。 */
   runnerConfig?: TurnRunnerConfig;
+  /** 模拟内核每轮回读流水线配置快照；用于验证保存后热生效。 */
+  runnerGetConfig?: () => TurnRunnerConfig;
   /** Actor 防抖窗；默认 0 以便单测立即执行，P3.4 合并场景可显式调大。 */
   actorDebounceMs?: number;
   /** 是否预注册 WebChat 平台适配器（加载真实 ext-webchat 插件时应置 false，避免重复注册）。 */
@@ -419,6 +421,7 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
     llm: llm.service,
     enricher: createInboundEnricher({ media, fetchImpl, timeoutMs: 2000 }),
     ...(options.runnerConfig ? { config: options.runnerConfig } : {}),
+    ...(options.runnerGetConfig ? { getConfig: options.runnerGetConfig } : {}),
   });
   const ingress = createIngress({
     ctx, platform, pipeline: ctx.pipeline, runner,

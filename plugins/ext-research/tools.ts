@@ -1,9 +1,15 @@
 import crypto from 'node:crypto';
-import { lookup } from 'node:dns/promises';
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
-import net from 'node:net';
 import path from 'node:path';
-import type { Context, LlmService, ModelSlotValue, UnifiedMessageEvent } from '#kenshio/sdk';
+import {
+  isIpLiteral,
+  isPrivateAddress,
+  resolveHostAddresses,
+  type Context,
+  type LlmService,
+  type ModelSlotValue,
+  type UnifiedMessageEvent,
+} from '#kenshio/sdk';
 import type { ResearchSettings } from './config.ts';
 import { SERVICE_LABELS } from './budget.ts';
 import type { SearchHit } from './providers.ts';
@@ -249,31 +255,7 @@ interface Downloaded {
 const textOf = (value: unknown): string => String(value ?? '').trim();
 
 async function defaultResolveHost(hostname: string): Promise<string[]> {
-  const rows = await lookup(hostname, { all: true, verbatim: true });
-  return rows.map((row) => row.address);
-}
-
-function isPrivateIpv4(ip: string): boolean {
-  const parts = ip.split('.').map((part) => Number(part));
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
-  const [a, b] = parts as [number, number, number, number];
-  return a === 0 || a === 10 || a === 127 || a >= 224
-    || (a === 100 && b >= 64 && b <= 127)
-    || (a === 169 && b === 254)
-    || (a === 172 && b >= 16 && b <= 31)
-    || (a === 192 && b === 168)
-    || (a === 192 && b === 0)
-    || (a === 198 && (b === 18 || b === 19));
-}
-
-function isPrivateIpv6(ip: string): boolean {
-  const value = ip.toLowerCase();
-  if (value === '::' || value === '::1') return true;
-  if (value.startsWith('::ffff:')) return isPrivateIpv4(value.slice(7));
-  return value.startsWith('fc') || value.startsWith('fd')
-    || value.startsWith('fe8') || value.startsWith('fe9')
-    || value.startsWith('fea') || value.startsWith('feb')
-    || value.startsWith('ff');
+  return [...(await resolveHostAddresses(hostname))];
 }
 
 /** 只放行 http(s) 公网地址；DNS 解析到任一私网地址即拒绝（防 DNS rebinding 辅助）。 */
@@ -289,14 +271,13 @@ export async function assertPublicImageUrl(
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('图片地址只支持 http/https');
   if (url.username || url.password) throw new Error('图片地址不能包含账号密码');
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
     throw new Error('已拦截私网/回环图片地址');
   }
-  const directIp = net.isIP(host);
-  if (directIp === 4 && isPrivateIpv4(host)) throw new Error('已拦截私网/回环图片地址');
-  if (directIp === 6 && isPrivateIpv6(host)) throw new Error('已拦截私网/回环图片地址');
-  if (directIp === 0) {
+  if (isIpLiteral(host)) {
+    if (isPrivateAddress(host)) throw new Error('已拦截私网/回环图片地址');
+  } else {
     let addresses: string[];
     try {
       addresses = await resolveHost(host);
@@ -305,7 +286,7 @@ export async function assertPublicImageUrl(
     }
     if (addresses.length === 0) throw new Error('图片域名无法解析');
     for (const address of addresses) {
-      if ((net.isIP(address) === 4 && isPrivateIpv4(address)) || (net.isIP(address) === 6 && isPrivateIpv6(address))) {
+      if (!isIpLiteral(address) || isPrivateAddress(address)) {
         throw new Error('已拦截私网/回环图片地址');
       }
     }

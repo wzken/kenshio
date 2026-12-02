@@ -27,6 +27,7 @@ import type {
   ProactiveScheduler,
   TurnIngress,
 } from './engine/contracts.ts';
+import type { PipelineRuntimeConfig } from './engine/reply-format.ts';
 
 export type {
   Visibility,
@@ -213,6 +214,7 @@ export type {
   DecoratedReply,
 } from './engine/contracts.ts';
 export { GRAPH_TOPOLOGY_VERSION } from './engine/contracts.ts';
+export type { PipelineRuntimeConfig } from './engine/reply-format.ts';
 
 // ===== 内核 Cordis 类型（业务插件使用 #kenshio/sdk）=====
 export { Context, Service } from '@deepseek-ai/cordis';
@@ -912,6 +914,10 @@ export interface PipelineService {
    * 主链每轮动态读取，配置热更新后无需重建 runner 即可生效。
    */
   getSafetyPolicy?(): { blockedWords: readonly string[]; replyText: string };
+  /** 当前生效的流水线运行配置快照；TurnRunner 每轮动态读取。 */
+  getConfig?(): PipelineRuntimeConfig;
+  /** 配置中心保存后原子替换运行配置；非法字段回退到安全默认值。 */
+  updateConfig?(raw: Record<string, unknown>): void;
   /** 按注册顺序执行回合规则；返回 halt 原因（无则 undefined）。 */
   runTurnRules(req: PipelineRequest): Promise<string | undefined>;
   /** 按本轮 event/decision 选出可用工具（resident 工具恒在）。 */
@@ -1255,6 +1261,7 @@ export type SchemaField =
       default?: unknown;
       help?: string;
       secret?: boolean;
+      group?: string;
     }
   | {
       type: 'number';
@@ -1262,8 +1269,9 @@ export type SchemaField =
       default?: number;
       help?: string;
       slider?: { min: number; max: number; step?: number };
+      group?: string;
     }
-  | { type: 'boolean'; label: string; default?: boolean; help?: string }
+  | { type: 'boolean'; label: string; default?: boolean; help?: string; group?: string }
   | {
       type: 'select';
       label: string;
@@ -1271,6 +1279,7 @@ export type SchemaField =
       labels?: string[];
       default?: string;
       help?: string;
+      group?: string;
     }
   | {
       type: 'model';
@@ -1278,6 +1287,7 @@ export type SchemaField =
       default?: ModelSlotValue;
       modelFilter?: { task?: ModelTaskRole; capability?: string };
       help?: string;
+      group?: string;
     };
 export interface PluginConfigSchema {
   title: string;

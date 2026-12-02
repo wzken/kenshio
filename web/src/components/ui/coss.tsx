@@ -1452,8 +1452,16 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
     ? allEntries.filter(([key, field]) =>
         key.toLowerCase().includes(term) ||
         String(field.label ?? '').toLowerCase().includes(term) ||
-        String(field.help ?? '').toLowerCase().includes(term))
+        String(field.help ?? '').toLowerCase().includes(term) ||
+        String(field.group ?? '').toLowerCase().includes(term))
     : allEntries;
+  const groupedEntries = new Map<string, Array<[string, SchemaField]>>();
+  for (const entry of entries) {
+    const group = String(entry[1].group ?? '').trim();
+    const bucket = groupedEntries.get(group) ?? [];
+    bucket.push(entry);
+    groupedEntries.set(group, bucket);
+  }
   const highlight = (text: string): React.ReactNode => {
     if (!term) return text;
     const lower = text.toLowerCase();
@@ -1620,20 +1628,37 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
     );
   };
 
+  const fieldsClassName = cn(
+    columns === 2
+      ? 'grid grid-cols-1 gap-4 md:grid-cols-2'
+      : 'flex flex-col divide-y divide-black/[0.06] dark:divide-white/[0.06]',
+  );
+
   return (
-    <div
-      className={cn(
-        columns === 2
-          ? 'grid grid-cols-1 gap-4 md:grid-cols-2'
-          : 'flex flex-col divide-y divide-black/[0.06] dark:divide-white/[0.06]',
-      )}
-    >
+    <div className="space-y-5">
       {entries.length === 0 ? (
-        <p className="col-span-full rounded-xl border border-dashed border-zinc-200 px-4 py-6 text-center text-[13px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+        <p className="rounded-xl border border-dashed border-zinc-200 px-4 py-6 text-center text-[13px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
           没有匹配「{filterTerm}」的配置项，换个关键词试试。
         </p>
       ) : (
-        entries.map(([key, field]) => renderField(key, field))
+        [...groupedEntries.entries()].map(([group, items]) => (
+          <section key={group || '__default'} className="space-y-1">
+            {group && (
+              <div className="flex items-center gap-2 pb-1">
+                <h3 className="text-[12px] font-semibold tracking-wide text-zinc-500 dark:text-zinc-400">
+                  {highlight(group)}
+                </h3>
+                <span className="rounded bg-black/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-400 dark:bg-white/[0.06] dark:text-zinc-500">
+                  {items.length}
+                </span>
+                <span className="h-px flex-1 bg-black/[0.06] dark:bg-white/[0.07]" />
+              </div>
+            )}
+            <div className={fieldsClassName}>
+              {items.map(([key, field]) => renderField(key, field))}
+            </div>
+          </section>
+        ))
       )}
     </div>
   );

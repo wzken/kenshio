@@ -13,6 +13,8 @@ export interface SavedPluginConfig {
 export interface CorePluginMeta {
   name: string;
   schema?: PluginConfigSchema;
+  /** 保存后可在当前进程安全替换的配置；缺省表示需要整机重启。 */
+  hotReload?: (config: Record<string, unknown>) => void;
 }
 
 export interface DetailedPluginInfo {

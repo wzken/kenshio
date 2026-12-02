@@ -523,7 +523,12 @@ function migrateMediaAssetConstraints(db: Database): void {
   for (const index of indexes) {
     if (!obsoleteIndexes.has(index.name)) db.exec(index.sql);
   }
-  if (sequence) db.prepare("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'media_assets'").run(sequence.seq);
+  if (sequence) {
+    const updated = db.prepare("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'media_assets'").run(sequence.seq);
+    if (updated.changes === 0) {
+      db.prepare("INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES ('media_assets', ?)").run(sequence.seq);
+    }
+  }
 }
 
 /**
