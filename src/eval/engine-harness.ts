@@ -1,4 +1,7 @@
 import Database from 'better-sqlite3';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type { Database as SqliteDatabase } from 'better-sqlite3';
 import { Context, type ChatRequest, type ChatResult, type LlmService, type PlatformAdapter, type ReplyContent, type UnifiedMessageEvent } from '../contracts.ts';
 import { createCognitiveLedger } from '../ledger/service.ts';
@@ -12,6 +15,10 @@ import { createEffectDispatcher } from '../engine/effects.ts';
 import { createProactiveScheduler } from '../engine/proactive/scheduler.ts';
 import { createTurnRunner, type TurnRunner, type TurnRunnerConfig } from '../engine/turn-runner.ts';
 import * as pipelinePlugin from '../engine/pipeline.ts';
+import { createBuiltinToolRegistry } from '../engine/builtin-tools.ts';
+import * as approvalPlugin from '../plugins/approval/index.ts';
+import * as governancePlugin from '../plugins/governance/index.ts';
+import { LlmRequestError } from '../plugins/llm-router/openai-driver.ts';
 import { evaluateScenario } from './metrics.ts';
 import type {
   EvalMemorySeed,
@@ -36,6 +43,7 @@ import type {
  */
 
 const SCRIPTED_TOOL_TIMEOUT_MS = 5_000;
+export const KNOWN_SCENARIO_PLUGINS = new Set(['approval', 'governance']);
 
 /** eval 语料的 scopeKey 允许写成 `group:g01`，这里补成三段式 `<network>:<chatType>:<id>`。 */
 export function normalizeScopeKey(
@@ -82,6 +90,7 @@ export interface EvalEngine {
   delivered: DeliveredRecord[];
   toolRuns: Array<{ name: string; ok: boolean; error?: string; turn: number }>;
   llmCalls: ChatRequest[];
+  assertConsumed(): void;
   /** 真实执行一次回合；返回本轮真实耗时与 usage。 */
   runTurn(event: UnifiedMessageEvent): Promise<{
     latencyMs: number;
@@ -153,26 +162,50 @@ export function turnConfigFromScenario(scenario: EvalScenario, timeoutMs: number
     llmTimeoutMs: Math.max(1, timeoutMs),
     recallEmbedTimeoutMs: 800,
     contextTimeoutMs: 2_000,
-    // 脚本耗尽 = 模型没有输出：保持沉默，不做任何兜底文案（观测必须可判 FAIL）。
   };
 }
 
-function createScriptedLlm(script: EvalScriptStep[]): { service: LlmService; calls: ChatRequest[] } {
+function requestValue(value: unknown, request: ChatRequest): unknown {
+  if (typeof value === 'string') {
+    return value.replace(/\{\{fromRequest:([\s\S]*?)\}\}/g, (_placeholder, pattern: string) => {
+      const match = new RegExp(pattern).exec(JSON.stringify(request));
+      if (!match) throw new Error(`eval fromRequest pattern did not match: ${pattern}`);
+      return match[1] ?? match[0];
+    });
+  }
+  if (Array.isArray(value)) return value.map((item) => requestValue(item, request));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, requestValue(item, request)]));
+  }
+  return value;
+}
+
+export function createScriptedLlm(script: EvalScriptStep[]): { service: LlmService; calls: ChatRequest[]; assertConsumed(): void } {
   const queue = [...script];
   const calls: ChatRequest[] = [];
+  let exhausted = false;
   const service: LlmService = {
     async chat(req: ChatRequest): Promise<ChatResult> {
       calls.push(req);
       const step = queue.shift();
       if (!step) {
-        return { text: '', usage: { modelUid: 'eval/scripted', task: req.task, sessionId: req.sessionId, promptTokens: 0, cachedTokens: 0, completionTokens: 0, latencyMs: 0 } };
+        exhausted = true;
+        throw new Error(`eval script exhausted at chat call ${calls.length}`);
+      }
+      if (step.type === 'throw') throw new LlmRequestError(step.message ?? 'eval scripted failure', { code: step.code ?? 'UNKNOWN' });
+      if (step.type === 'hang') {
+        return await new Promise<never>((_resolve, reject) => {
+          const abort = (): void => reject(req.signal?.reason ?? new Error('eval scripted hang aborted'));
+          if (req.signal?.aborted) abort();
+          else req.signal?.addEventListener('abort', abort, { once: true });
+        });
       }
       const promptTokens = Math.max(1, Math.ceil(JSON.stringify(req.messages).length / 4));
       const toolCalls = Array.isArray(step.toolCalls)
         ? step.toolCalls.map((call, index) => ({
             id: `eval-call-${calls.length}-${index}`,
             name: call.name,
-            args: call.args ?? {},
+            args: requestValue(call.args ?? {}, req),
           }))
         : undefined;
       const text = typeof step.text === 'string' ? step.text : '';
@@ -219,7 +252,14 @@ function createScriptedLlm(script: EvalScriptStep[]): { service: LlmService; cal
       throw new Error('eval harness has no asr profile');
     },
   };
-  return { service, calls };
+  return {
+    service,
+    calls,
+    assertConsumed() {
+      if (exhausted) throw new Error(`eval script exhausted at chat call ${calls.length}`);
+      if (queue.length > 0) throw new Error(`eval script has ${queue.length} unconsumed step(s)`);
+    },
+  };
 }
 
 function collectToolNames(script: EvalScriptStep[]): string[] {
@@ -248,6 +288,10 @@ export async function createEvalEngine(
   const viewerScope = normalizeScopeKey(scenario.session.sessionId, chatType, network);
   const script = [...(scenario.setup?.llmScript ?? [])];
   const config = turnConfigFromScenario(scenario, options.timeoutMs);
+  const plugins = new Set(scenario.setup?.plugins ?? []);
+  for (const plugin of plugins) {
+    if (!KNOWN_SCENARIO_PLUGINS.has(plugin)) throw new Error(`未知场景插件 id: ${plugin}`);
+  }
 
   const db = new Database(':memory:');
   db.pragma('foreign_keys = ON');
@@ -294,11 +338,38 @@ export async function createEvalEngine(
     ...(config.safetyReplyText ? { safetyReplyText: config.safetyReplyText } : {}),
   });
 
-  // 场景脚本里出现的工具名逐一挂载成确定性替身（真实走 registry 权限/超时/循环）。
+  const dataDir = plugins.has('governance')
+    ? fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-eval-governance-'))
+    : undefined;
+  try {
+    for (const plugin of plugins) {
+      const pluginConfig = scenario.setup?.pluginConfigs?.[plugin] ?? {};
+      if (plugin === 'approval') await ctx.plugin(approvalPlugin, pluginConfig);
+      if (plugin === 'governance') await ctx.plugin(governancePlugin, { ...pluginConfig, dataDir });
+    }
+  } catch (error) {
+    await ctx.root.fiber.dispose();
+    db.close();
+    if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
+    throw error;
+  }
   const toolRuns: EvalEngine['toolRuns'] = [];
   const disposers: Array<() => void> = [];
   let currentTurn = 0;
+  const builtins = createBuiltinToolRegistry({ db, privacy: cognitive.privacy, recall, platform, approval: ctx.get('approval') });
+  for (const spec of builtins.tools) {
+    disposers.push(ctx.pipeline.registerTool({
+      ...spec,
+      async execute(args, call) {
+        const result = await builtins.execute(spec.name, parseArgsOf(args), call);
+        toolRuns.push({ name: spec.name, ok: result.ok, ...(result.reason ? { error: result.reason } : {}), turn: currentTurn });
+        if (!result.ok) throw new Error(result.reason ?? 'builtin tool failed');
+        return result.content ?? '';
+      },
+    }));
+  }
   for (const name of collectToolNames(script)) {
+    if (builtins.get(name)) continue;
     disposers.push(ctx.pipeline.registerTool({
       name,
       description: `确定性评测工具 ${name}`,
@@ -435,6 +506,7 @@ export async function createEvalEngine(
     delivered,
     toolRuns,
     llmCalls: llm.calls,
+    assertConsumed: llm.assertConsumed,
     async runTurn(event) {
       currentTurn += 1;
       const callStart = llm.calls.length;
@@ -452,11 +524,12 @@ export async function createEvalEngine(
       // usage 由脚本化模型按真实请求体估算：这里从本轮最后一次 chat 的调度结果聚合。
       // （脚本化模型把 usage 挂在返回对象上，runner 会写进 trace；评测只关心非零性。）
       const trace = db
-        .prepare('SELECT prompt_tokens, completion_tokens FROM turn_traces ORDER BY rowid DESC LIMIT 1')
-        .get() as { prompt_tokens: number; completion_tokens: number } | undefined;
+        .prepare('SELECT prompt_tokens, completion_tokens, error, outcome FROM turn_traces ORDER BY rowid DESC LIMIT 1')
+        .get() as { prompt_tokens: number; completion_tokens: number; error: string | null; outcome: string } | undefined;
       if (trace) {
         promptTokens = Number(trace.prompt_tokens ?? 0);
         completionTokens = Number(trace.completion_tokens ?? 0);
+        if (trace.outcome === 'failed') error ??= trace.error ?? undefined;
       }
       return { latencyMs, promptTokens, completionTokens, ...(error ? { error } : {}) };
     },
@@ -507,6 +580,7 @@ export async function createEvalEngine(
       }
       try { await ctx.root.fiber.dispose(); } catch { /* 已释放 */ }
       try { db.close(); } catch { /* 已关闭 */ }
+      if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
     },
   };
 }
@@ -626,6 +700,7 @@ export async function runScenarioOnEngine(
         ...(outcome.error ? { error: outcome.error } : {}),
       });
     }
+    engine.assertConsumed();
     const selected = engine.pipeline.selectTools(
       {
         platform: scenario.session.platform ?? 'webchat',

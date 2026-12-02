@@ -3,7 +3,7 @@
  *
  * 直接复制到 `plugins/example-hello.ts` 就能被加载；放在 `examples/` 下不会被自动加载。
  */
-import { Context, type PluginConfigSchema, type ReplyContent } from '../src/contracts.ts';
+import { Context, type PluginConfigSchema, type ReplyContent } from '#kenshio/sdk';
 
 export const name = 'example-hello';
 export const inject: string[] = ['pipeline'];

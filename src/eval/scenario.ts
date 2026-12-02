@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { LLM_ERROR_CODES } from '../plugins/llm-router/openai-driver.ts';
 import type { EvalScenario, EvalTier, ScenarioValidation } from './types.ts';
 
 /** 评估场景的加载与校验（契约实现，语料/跑器/指标都通过它读场景）。 */
@@ -120,6 +121,9 @@ export function validateScenario(raw: unknown): ScenarioValidation {
         else {
           for (const [index, step] of setup.llmScript.entries()) {
             if (!isObject(step)) { errors.push(`setup.llmScript[${index}] 必须是对象`); continue; }
+            if (step.type !== undefined && !['reply', 'throw', 'hang'].includes(String(step.type))) errors.push(`setup.llmScript[${index}].type 无效`);
+            if (step.message !== undefined && typeof step.message !== 'string') errors.push(`setup.llmScript[${index}].message 必须是字符串`);
+            if (step.code !== undefined && !Object.values(LLM_ERROR_CODES).some((code) => code === step.code)) errors.push(`setup.llmScript[${index}].code 无效`);
             if (step.text !== undefined && typeof step.text !== 'string') errors.push(`setup.llmScript[${index}].text 必须是字符串`);
             if (step.toolCalls !== undefined && !Array.isArray(step.toolCalls)) errors.push(`setup.llmScript[${index}].toolCalls 必须是数组`);
           }

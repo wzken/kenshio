@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { loadCorpus } from '../../src/eval/scenario.ts';
-import { runV2Parity } from '../../src/eval/v2-runner.ts';
+import { runParity } from '../../src/eval/runner.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const CORPUS_DIR = path.join(REPO_ROOT, 'eval', 'corpus');
@@ -39,7 +39,7 @@ describe('CLEAN-02 真实 v2 引擎评测（无观测改写）', () => {
 
   it('CLEAN-02: 真实引擎跑完 80 场景，0 个能力缺口', async () => {
     const corpus = loadCorpus(CORPUS_DIR);
-    const report = await runV2Parity(corpus.scenarios);
+    const report = await runParity(corpus.scenarios);
 
     expect(report.total).toBe(corpus.scenarios.length);
     // 跑器错误会让 scenario.detail 出现：真实驱动不允许任何装配期异常。

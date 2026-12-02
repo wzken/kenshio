@@ -249,125 +249,6 @@ function tableExists(db: Database, name: string): boolean {
   );
 }
 
-function hasShaOnlyUniqueIndex(db: Database): boolean {
-  const indexes = db
-    .prepare("SELECT name FROM pragma_index_list('media_assets') WHERE \"unique\" = 1")
-    .all() as Array<{ name: string }>;
-  for (const index of indexes) {
-    const columns = db
-      .prepare('SELECT name FROM pragma_index_info(?) ORDER BY seqno')
-      .all(index.name) as Array<{ name: string | null }>;
-    if (columns.length === 1 && columns[0]?.name === 'sha256') return true;
-  }
-  return false;
-}
-
-function mediaRoleAllowsFile(db: Database): boolean {
-  const row = db
-    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'media_assets'")
-    .get() as { sql: string | null } | undefined;
-  if (!row?.sql) return true;
-  const match = /role\s+TEXT[^)]*CHECK\s*\(\s*role\s+IN\s*\(([^)]*)\)/i.exec(row.sql);
-  return Boolean(match?.[1]?.includes("'file'"));
-}
-
-/** 老库的 `role` CHECK 不含 `file`；`CREATE TABLE IF NOT EXISTS` 不会补约束，必须显式重建。 */
-function ensureFileRole(db: Database): void {
-  if (mediaRoleAllowsFile(db)) return;
-  db.transaction(() => {
-    db.exec('ALTER TABLE media_assets RENAME TO media_assets_file_role_legacy');
-    db.exec(`
-      CREATE TABLE media_assets (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        sha256 TEXT NOT NULL,
-        ext TEXT NOT NULL,
-        mime TEXT NOT NULL,
-        kind TEXT NOT NULL DEFAULT 'image' CHECK (kind IN ('image', 'audio', 'video', 'file')),
-        bytes INTEGER NOT NULL,
-        role TEXT NOT NULL CHECK (role IN ('ephemeral', 'meme', 'pinned', 'file')),
-        scope_key TEXT NOT NULL,
-        visibility TEXT NOT NULL CHECK (visibility IN ('public', 'group_shared', 'private')),
-        review_status TEXT NOT NULL CHECK (review_status IN ('pending', 'approved', 'rejected')),
-        caption TEXT,
-        ocr_text TEXT,
-        mood_tags TEXT NOT NULL DEFAULT '[]',
-        transcript TEXT,
-        enriched_text TEXT,
-        source_atom_id TEXT,
-        is_animated_meme INTEGER NOT NULL DEFAULT 0,
-        is_meme INTEGER,
-        meme_confidence REAL,
-        created_at INTEGER NOT NULL,
-        last_access_at INTEGER,
-        UNIQUE (sha256, scope_key)
-      )
-    `);
-    db.exec(`
-      INSERT INTO media_assets (
-        seq, sha256, ext, mime, kind, bytes, role, scope_key, visibility, review_status,
-        caption, ocr_text, mood_tags, transcript, enriched_text, source_atom_id,
-        is_animated_meme, is_meme, meme_confidence, created_at, last_access_at
-      )
-      SELECT
-        seq, sha256, ext, mime, kind, bytes, role, scope_key, visibility, review_status,
-        caption, ocr_text, mood_tags, transcript, enriched_text, source_atom_id,
-        is_animated_meme, is_meme, meme_confidence, created_at, last_access_at
-      FROM media_assets_file_role_legacy
-    `);
-    db.exec('DROP TABLE media_assets_file_role_legacy');
-    db.exec('CREATE INDEX idx_media_scope ON media_assets (scope_key, visibility, role, created_at DESC)');
-    db.exec('CREATE INDEX idx_media_review ON media_assets (role, review_status, created_at DESC)');
-  })();
-}
-
-function ensureScopedMediaIdentity(db: Database): void {
-  if (!hasShaOnlyUniqueIndex(db)) return;
-  db.transaction(() => {
-    db.exec('ALTER TABLE media_assets RENAME TO media_assets_sha_unique');
-    db.exec(`
-      CREATE TABLE media_assets (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        sha256 TEXT NOT NULL,
-        ext TEXT NOT NULL,
-        mime TEXT NOT NULL,
-        kind TEXT NOT NULL DEFAULT 'image' CHECK (kind IN ('image', 'audio', 'video', 'file')),
-        bytes INTEGER NOT NULL,
-        role TEXT NOT NULL CHECK (role IN ('ephemeral', 'meme', 'pinned', 'file')),
-        scope_key TEXT NOT NULL,
-        visibility TEXT NOT NULL CHECK (visibility IN ('public', 'group_shared', 'private')),
-        review_status TEXT NOT NULL CHECK (review_status IN ('pending', 'approved', 'rejected')),
-        caption TEXT,
-        ocr_text TEXT,
-        mood_tags TEXT NOT NULL DEFAULT '[]',
-        transcript TEXT,
-        enriched_text TEXT,
-        source_atom_id TEXT,
-        is_animated_meme INTEGER NOT NULL DEFAULT 0,
-        is_meme INTEGER,
-        meme_confidence REAL,
-        created_at INTEGER NOT NULL,
-        last_access_at INTEGER,
-        UNIQUE (sha256, scope_key)
-      )
-    `);
-    db.exec(`
-      INSERT INTO media_assets (
-        seq, sha256, ext, mime, kind, bytes, role, scope_key, visibility, review_status,
-        caption, ocr_text, mood_tags, transcript, enriched_text, source_atom_id,
-        is_animated_meme, is_meme, meme_confidence, created_at, last_access_at
-      )
-      SELECT
-        seq, sha256, ext, mime, kind, bytes, role, scope_key, visibility, review_status,
-        caption, ocr_text, mood_tags, transcript, enriched_text, source_atom_id,
-        is_animated_meme, is_meme, meme_confidence, created_at, last_access_at
-      FROM media_assets_sha_unique
-    `);
-    db.exec('DROP TABLE media_assets_sha_unique');
-    db.exec('CREATE INDEX idx_media_scope ON media_assets (scope_key, visibility, role, created_at DESC)');
-    db.exec('CREATE INDEX idx_media_review ON media_assets (role, review_status, created_at DESC)');
-  })();
-}
-
 export interface ScopedMediaVault extends MediaVault {
   get(sha256: string, scopeKey?: string): MediaAsset | undefined;
   enrich(
@@ -391,8 +272,6 @@ export interface ScopedMediaVault extends MediaVault {
 
 export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
   const { db } = options;
-  ensureFileRole(db);
-  ensureScopedMediaIdentity(db);
   const dataDir = path.resolve(options.dataDir);
   const blobsDir = path.join(dataDir, 'media', 'blobs');
   const nowFn = options.now ?? (() => Date.now());

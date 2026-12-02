@@ -107,7 +107,7 @@ describe('STUDIO-05 Media Vault API 契约', () => {
       auth: 'session',
       csrf: 'same-origin',
       bodyLimit: 20 * 1024 * 1024,
-      upload: 'binary',
+      streamUpload: true,
     });
     expect(byKey.get('PATCH /api/media/assets/:sha256')).toMatchObject({ auth: 'session', csrf: 'same-origin' });
     expect(byKey.get('POST /api/media/batch')).toMatchObject({ auth: 'session', csrf: 'same-origin' });
@@ -1045,7 +1045,7 @@ describe('STUDIO-05 Media Vault API 契约', () => {
     });
     const importSpec = MEDIA_ROUTES.find((route) => route.path === '/api/media/import')!;
     expect(importSpec.bodyLimit).toBe(64 * 1024 * 1024);
-    expect(importSpec.upload).toBe('binary');
+    expect(importSpec.streamUpload).toBe(true);
 
     const pruned = await api.handle({
       method: 'POST',

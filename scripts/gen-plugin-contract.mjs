@@ -2,7 +2,7 @@
 /**
  * 生成 `docs/PLUGIN-CONTRACT.md` —— 面向**大模型/新接手者**的契约速查。
  *
- * 为什么用脚本生成而不是手写：手写会腐烂。这里直接从 `src/contracts.ts`
+ * 为什么用脚本生成而不是手写：手写会腐烂。这里直接从 `src/sdk.ts`
  * 的 AST 抽取 service / event / type 名单与成员签名，再拼上人工维护的
  * 规则清单与骨架。`tests/plugin-contract-doc.test.ts` 会校验文档与源码头一致。
  *
@@ -15,20 +15,32 @@ import ts from 'typescript';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CONTRACTS = path.join(ROOT, 'src', 'contracts.ts');
+const SDK = path.join(ROOT, 'src', 'sdk.ts');
 const TARGET = path.join(ROOT, 'docs', 'PLUGIN-CONTRACT.md');
 const checkOnly = process.argv.includes('--check');
 
-const source = fs.readFileSync(CONTRACTS, 'utf8');
-const sf = ts.createSourceFile('contracts.ts', source, ts.ScriptTarget.ESNext, true);
+const program = ts.createProgram([SDK], {
+  target: ts.ScriptTarget.ESNext,
+  module: ts.ModuleKind.NodeNext,
+  moduleResolution: ts.ModuleResolutionKind.NodeNext,
+  allowImportingTsExtensions: true,
+  noEmit: true,
+});
+const checker = program.getTypeChecker();
+const sdk = program.getSourceFile(SDK);
+const sdkSymbol = checker.getSymbolAtLocation(sdk);
 
 const services = [];
 const events = [];
 const types = [];
 const escapeCell = (v) => v.replace(/\|/g, '\\|').replace(/\n/g, ' ').trim();
-const snippet = (node) => escapeCell(node.getText(sf).replace(/\s+/g, ' ').slice(0, 160));
+const snippet = (node) => escapeCell(node.getText(node.getSourceFile()).replace(/\s+/g, ' ').slice(0, 160));
 
-for (const stmt of sf.statements) {
+for (const exported of checker.getExportsOfModule(sdkSymbol)) {
+  const symbol = exported.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(exported) : exported;
+  const stmt = symbol.declarations?.find((node) =>
+    ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node));
+  if (!stmt || !path.resolve(stmt.getSourceFile().fileName).startsWith(path.join(ROOT, 'src') + path.sep)) continue;
   if (!ts.isInterfaceDeclaration(stmt) && !ts.isTypeAliasDeclaration(stmt)) continue;
   const name = stmt.name.text;
   const isService = /Service$/.test(name);
@@ -38,7 +50,7 @@ for (const stmt of sf.statements) {
       const memberName = ts.isIdentifier(member.name) || ts.isStringLiteral(member.name) ? member.name.text : '?';
       services.push({ service: name, member: memberName, kind: 'prop/method', signature: snippet(member) });
     }
-  } else if (ts.isTypeAliasDeclaration(stmt) && /('bot\/|\|)/.test(stmt.getText(sf)) && /'[a-z]+\/[a-z-]+'/.test(stmt.getText(sf))) {
+  } else if (ts.isTypeAliasDeclaration(stmt) && /('bot\/|\|)/.test(stmt.getText()) && /'[a-z]+\/[a-z-]+'/.test(stmt.getText())) {
     events.push({ name, signature: snippet(stmt) });
   } else {
     types.push({ name, kind: ts.isInterfaceDeclaration(stmt) ? 'interface' : 'type', signature: snippet(stmt) });
@@ -59,20 +71,24 @@ const findEvents = (nodes) => {
     }
   }
 };
-findEvents(sf.statements);
+for (const sourceFile of program.getSourceFiles()) {
+  if (path.resolve(sourceFile.fileName).startsWith(path.join(ROOT, 'src') + path.sep)) {
+    findEvents(sourceFile.statements);
+  }
+}
 
 const rows = (list, cols, header) =>
   [`| ${header.join(' | ')} |`, `| ${header.map(() => ':---').join(' | ')} |`, ...list.map((r) => `| ${cols.map((c) => r[c]).join(' | ')} |`)].join('\n');
 
 const doc = `# 插件契约速查（面向大模型 / 新接手者）
 
-> 本文件由 \`scripts/gen-plugin-contract.mjs\` 从 \`src/contracts.ts\` **自动生成 + 人工模板**拼装。
+> 本文件由 \`scripts/gen-plugin-contract.mjs\` 从 \`src/sdk.ts\` 的显式导出及其领域声明 **自动生成 + 人工模板**拼装。
 > 修改契约后跑 \`npm run docs:contract\` 更新；\`npm run check\` 会校验本文件与源码是否同步（不会悄悄腐烂）。
 
 ## 0. 一分钟上手
 
 \`\`\`ts
-import { Context, type PluginConfigSchema, type ReplyContent } from '../src/contracts.ts';
+import { Context, type PluginConfigSchema, type ReplyContent } from '#kenshio/sdk';
 
 export const name = 'ext-example';                 // 插件 id，必须与文件名/目录名一致
 export const inject: string[] = ['pipeline'];      // 用数组形式；对象形式只在 pluginManager 归一化后生效
@@ -90,7 +106,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 **五条铁律**（违反会被 \`npm run check\` 拦下）：
 
 1. 业务插件**不设单文件行数硬上限**（按职责拆分即可；核心模块同样不设行数硬限）；
-2. 只能从 \`../src/contracts.ts\` 导入，**禁止**直接 \`import '@deepseek-ai/cordis'\`；
+2. 核心契约只能从 \`#kenshio/sdk\` 导入，**禁止**深引 \`src/**\` 或直接 \`import '@deepseek-ai/cordis'\`；
 3. 所有副作用必须可逆（\`ctx.on\` / \`ctx.effect\` / \`registerXxx\` 返回的 disposer）；
 4. 禁止 \`child_process\` / \`worker_threads\` / \`process.exit\` / \`createRequire\` / \`fs.rm*\`；
 5. 不给插件加运行时依赖（devDependencies 可加）。
@@ -127,7 +143,7 @@ ctx.pipeline.registerTool({
 | :--- | :--- | :--- |
 | \`ctx.logs\` 直接取 | \`cannot get property "logs" without inject\` | 用 \`ctx.get('logs')\` 或 \`pluginLogger(ctx, name)\` |
 | \`inject\` 写成对象 | 插件不报错但 \`apply\` 不执行 | 写成数组 \`['pipeline']\` |
-| 目录形态子模块导入 | 找不到 \`../../src/contracts.ts\` | 目录插件多一层：\`plugins/<id>/x.ts\` → \`../../src/contracts.ts\` |
+| 目录形态子模块导入 | 相对路径随目录深度变化而失效 | 统一从 \`#kenshio/sdk\` 导入插件契约 |
 | 扩展页用 \`confirm()\` | 沙箱里静默失效 | 用两次点击确认 + 行内状态文本 |
 | 扩展页直接 \`fetch('/api/...')\` | 跨源被拒 | 只用 \`window.KenshioBridge\` |
 | 工具里同步等长任务 | 超时后仍产生副作用 | \`ctx.jobs.start()\` 后立即返回 |
@@ -146,7 +162,7 @@ ctx.pipeline.registerTool({
 | \`ctx.actor\` / \`ctx.graph\` | 需要按 \`scopeKey\` 串行、读取状态图轨迹或 \`Replay/Fork\` | 自建并发队列、改写图节点顺序 | 与状态图竞争，破坏 0-token 重演与串行互斥 |
 | \`ctx.pipeline.registerTool\` | 需要模型或用户触发的**动作**（发消息、查数据、改状态） | 只是想拦截/改写一条已有消息时 | 用工具做门控会把逻辑塞进模型回路，token 翻倍 |
 | \`ctx.pipeline.registerGuard\` | 前置拦截：按**注册顺序**执行，返回 \`false\` 即终止 | 在 guard 里做副作用（发送/写库） | \`SafetyGate\` 先于所有 guard 且不可绕过；guard 内发送会重复回复 |
-| \`ctx.pipeline.registerTurnRule\` | 需要按会话规则覆盖模型/人格/工具白名单（\`id\` + \`resolve(req)\`） | 注册多条规则抢优先级或改写不属于自己的字段 | 字段「首个写入者锁定」，不存在 v1 的 priority 抢占；安全拦截请用 guard |
+| \`ctx.pipeline.registerTurnRule\` | 需要按会话规则设置模型/人格并收紧工具白名单（\`id\` + \`resolve(req)\`） | 注册多条规则抢优先级或改写不属于自己的字段 | \`allowedTools\` 取集合交集，其余字段「首个写入者锁定」；安全拦截请用 guard |
 | \`ctx.pipeline.registerGuard\` | 前置拦截：按**注册顺序**执行，返回 \`false\` 即终止 | 在 guard 里做副作用（发送/写库） | \`SafetyGate\` 先于所有 guard 且不可绕过；guard 内发送会重复回复 |
 | \`ctx.jobs.start\` | 任何**可能超过 120s** 的工作（CLI 演进、批量抓取、外部轮询） | 几秒内能完成的查询（直接 await 更快，省调度开销） | 在工具里同步等长任务 → 120s 超时，副作用还在跑 |
 
@@ -170,7 +186,7 @@ ${rows(types, ['name', 'kind', 'signature'], ['类型', '种类', '签名'])}
 if (checkOnly) {
   const current = fs.existsSync(TARGET) ? fs.readFileSync(TARGET, 'utf8') : '';
   if (current !== doc) {
-    console.error('[plugin-contract] 文档与 contracts.ts 不同步：请运行 npm run docs:contract');
+    console.error('[plugin-contract] 文档与 sdk.ts 不同步：请运行 npm run docs:contract');
     process.exit(1);
   }
   console.log('[plugin-contract] 已同步');

@@ -210,6 +210,33 @@ const TRIGGER_DDL: readonly string[] = [
   `,
 ];
 
+const MEDIA_ASSETS_DDL = `
+  CREATE TABLE IF NOT EXISTS media_assets (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    sha256 TEXT NOT NULL,
+    ext TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'image' CHECK (kind IN ('image', 'audio', 'video', 'file')),
+    bytes INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('ephemeral', 'meme', 'pinned', 'file')),
+    scope_key TEXT NOT NULL,
+    visibility TEXT NOT NULL CHECK (visibility IN ('public', 'group_shared', 'private')),
+    review_status TEXT NOT NULL CHECK (review_status IN ('pending', 'approved', 'rejected')),
+    caption TEXT,
+    ocr_text TEXT,
+    mood_tags TEXT NOT NULL DEFAULT '[]',
+    transcript TEXT,
+    enriched_text TEXT,
+    source_atom_id TEXT,
+    is_animated_meme INTEGER NOT NULL DEFAULT 0,
+    is_meme INTEGER,
+    meme_confidence REAL,
+    created_at INTEGER NOT NULL,
+    last_access_at INTEGER,
+    UNIQUE (sha256, scope_key)
+  );
+`;
+
 /** 幂等建表语句；顺序有意义（表 → 索引 → 触发器 → FTS5）。 */
 export const LEDGER_DDL: readonly string[] = [
   ATOMS_DDL,
@@ -270,32 +297,7 @@ export const LEDGER_DDL: readonly string[] = [
     PRIMARY KEY (uid, scope_key, alias)
   );
   `,
-  `
-  CREATE TABLE IF NOT EXISTS media_assets (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-    sha256 TEXT NOT NULL,
-    ext TEXT NOT NULL,
-    mime TEXT NOT NULL,
-    kind TEXT NOT NULL DEFAULT 'image' CHECK (kind IN ('image', 'audio', 'video', 'file')),
-    bytes INTEGER NOT NULL,
-    role TEXT NOT NULL CHECK (role IN ('ephemeral', 'meme', 'pinned', 'file')),
-    scope_key TEXT NOT NULL,
-    visibility TEXT NOT NULL CHECK (visibility IN ('public', 'group_shared', 'private')),
-    review_status TEXT NOT NULL CHECK (review_status IN ('pending', 'approved', 'rejected')),
-    caption TEXT,
-    ocr_text TEXT,
-    mood_tags TEXT NOT NULL DEFAULT '[]',
-    transcript TEXT,
-    enriched_text TEXT,
-    source_atom_id TEXT,
-    is_animated_meme INTEGER NOT NULL DEFAULT 0,
-    is_meme INTEGER,
-    meme_confidence REAL,
-    created_at INTEGER NOT NULL,
-    last_access_at INTEGER,
-    UNIQUE (sha256, scope_key)
-  );
-  `,
+  MEDIA_ASSETS_DDL,
   `
   CREATE TABLE IF NOT EXISTS ledger_meta (
     key TEXT PRIMARY KEY,
@@ -437,7 +439,8 @@ function migrateTurnTraceOutcomeConstraint(db: Database): void {
   const row = db
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'turn_traces'")
     .get() as { sql: string | null } | undefined;
-  if (!row?.sql || row.sql.includes("'running'")) return;
+  const sql = row?.sql;
+  if (!sql || ["'running'", "'interrupted'", "'aborted'"].every((outcome) => sql.includes(outcome))) return;
 
   db.exec(`
     DROP INDEX IF EXISTS idx_turn_traces_scope_time;
@@ -487,6 +490,42 @@ function applyAdditiveColumns(db: Database): void {
   }
 }
 
+function migrateMediaAssetConstraints(db: Database): void {
+  const table = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'media_assets'")
+    .get() as { sql: string };
+  const uniqueIndexes = db.prepare('SELECT name, partial FROM pragma_index_list(?) WHERE "unique" = 1')
+    .all('media_assets') as Array<{ name: string; partial: number }>;
+  let hasScopedIdentity = false;
+  const obsoleteIndexes = new Set<string>();
+  for (const index of uniqueIndexes) {
+    const columns = db.prepare('SELECT name FROM pragma_index_info(?) ORDER BY seqno')
+      .all(index.name) as Array<{ name: string | null }>;
+    if (columns.length === 1 && columns[0]?.name === 'sha256') obsoleteIndexes.add(index.name);
+    if (index.partial === 0 && columns.length === 2
+      && columns.some((column) => column.name === 'sha256')
+      && columns.some((column) => column.name === 'scope_key')) hasScopedIdentity = true;
+  }
+  const allowsFile = ['kind', 'role'].every((column) => {
+    const constraint = new RegExp(`CHECK\\s*\\(\\s*${column}\\s+IN\\s*\\(([^)]*)\\)`, 'i').exec(table.sql);
+    return constraint?.[1]?.includes("'file'");
+  });
+  if (hasScopedIdentity && obsoleteIndexes.size === 0 && allowsFile) return;
+
+  const indexes = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'media_assets' AND sql IS NOT NULL")
+    .all() as Array<{ name: string; sql: string }>;
+  const sequence = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'media_assets'")
+    .get() as { seq: number } | undefined;
+  const columns = db.prepare('PRAGMA table_info(media_assets)').all() as Array<{ name: string }>;
+  const columnList = columns.map((column) => `"${column.name.replaceAll('"', '""')}"`).join(', ');
+  db.exec(MEDIA_ASSETS_DDL.replace('IF NOT EXISTS media_assets', 'media_assets_migrated'));
+  db.exec(`INSERT INTO media_assets_migrated (${columnList}) SELECT ${columnList} FROM media_assets`);
+  db.exec('DROP TABLE media_assets; ALTER TABLE media_assets_migrated RENAME TO media_assets');
+  for (const index of indexes) {
+    if (!obsoleteIndexes.has(index.name)) db.exec(index.sql);
+  }
+  if (sequence) db.prepare("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'media_assets'").run(sequence.seq);
+}
+
 /**
  * 初始化/升级账本结构。幂等，可安全地对已有库重复调用。
  *
@@ -507,6 +546,7 @@ export function initLedgerSchema(db: Database, now: number = Date.now()): void {
       if (trimmed) db.exec(trimmed);
     }
     applyAdditiveColumns(db);
+    migrateMediaAssetConstraints(db);
     // 崩溃中断的回合必须从"隐身"变成可解释的终态；在启动建表阶段统一修复。
     db.prepare(
       `UPDATE turn_traces

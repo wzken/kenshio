@@ -304,11 +304,7 @@ export class ToolRegistry {
         droppedTools++;
         continue;
       }
-      if (
-        allowedSet &&
-        !allowedSet.has(entry.exposedName) &&
-        !allowedSet.has(entry.spec.name)
-      ) {
+      if (allowedSet && !allowedSet.has(entry.exposedName)) {
         droppedTools++;
         continue;
       }

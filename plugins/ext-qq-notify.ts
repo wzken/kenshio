@@ -10,7 +10,7 @@ import {
   type WebuiRequest,
   type WebuiResponse,
   type WebuiService,
-} from '../src/contracts.ts';
+} from '#kenshio/sdk';
 
 export const name = 'ext-qq-notify';
 export const inject: string[] = ['pipeline'];

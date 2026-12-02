@@ -1,4 +1,4 @@
-import type { Context, WebuiRequest } from '../../src/contracts.ts';
+import type { Context, WebuiRequest } from '#kenshio/sdk';
 import type { BudgetGuard } from './budget.ts';
 import { SERVICE_IDS, SERVICE_LABELS, formatMoney, costOf, isServiceId, type ServiceId } from './budget.ts';
 import type { ResearchSettings } from './config.ts';

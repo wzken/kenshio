@@ -1,4 +1,4 @@
-import type { StorageService } from '../../src/contracts.ts';
+import type { StorageService } from '#kenshio/sdk';
 
 /**
  * 搜索服务计价、用量统计与预算/熔断。

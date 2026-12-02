@@ -1,4 +1,4 @@
-import type { ModelSlotValue, PluginConfigSchema } from '../../src/contracts.ts';
+import type { ModelSlotValue, PluginConfigSchema } from '#kenshio/sdk';
 import { normalizeBaseUrl, normalizeKeys, type ServiceRuntimeConfig } from './providers.ts';
 import { parseCaps, parsePriceOverrides, SERVICE_IDS, type ServiceId } from './budget.ts';
 import { DEFAULT_ORDERS, parseOrder, type Lane } from './router.ts';

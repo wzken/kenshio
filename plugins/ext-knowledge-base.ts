@@ -14,7 +14,7 @@ import {
   type PluginConfigSchema,
   type UnifiedMessageEvent,
   type WebuiRequest,
-} from '../src/contracts.ts';
+} from '#kenshio/sdk';
 
 export const name = 'ext-knowledge-base';
 export const inject = { required: ['pipeline', 'webui', 'llm', 'storage'] };

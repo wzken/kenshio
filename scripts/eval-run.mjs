@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadCorpus } from '../src/eval/scenario.ts';
-import { createV2Runner } from '../src/eval/v2-runner.ts';
+import { createRunner } from '../src/eval/runner.ts';
 import { evaluateScenario } from '../src/eval/metrics.ts';
 import { baselineFromReport, compareBaseline, formatReport, summarizeReport } from '../src/eval/report.ts';
 
@@ -123,7 +123,7 @@ async function main() {
     : undefined;
 
   try {
-    const runner = createV2Runner();
+    const runner = createRunner();
     const results = [];
     for (const scenario of scenarios) {
       const run = await runner.runScenario(scenario);

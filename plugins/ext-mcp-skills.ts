@@ -12,7 +12,7 @@ import {
   type ToolSpec,
   type WebuiRequest,
   type WebuiResponse,
-} from '../src/contracts.ts';
+} from '#kenshio/sdk';
 
 export const name = 'ext-mcp-skills';
 export const inject = { required: ['pipeline', 'webui'] };

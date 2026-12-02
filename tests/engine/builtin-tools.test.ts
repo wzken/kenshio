@@ -13,7 +13,6 @@ import type {
   UnifiedMessageEvent,
 } from '../../src/contracts.ts';
 import {
-  BUILTIN_ONDEMAND_TOOL_NAMES,
   BUILTIN_TOOL_NAMES,
   createBuiltinToolRegistry,
   pickWeighted,
@@ -21,6 +20,7 @@ import {
 import { createPersonaStore } from '../../src/ledger/personas.ts';
 import { createPrivacyWall } from '../../src/ledger/privacy.ts';
 import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
+import { ToolRegistry } from '../../src/engine/tool-registry.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
 const NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
@@ -90,23 +90,20 @@ describe('ENGINE-04 内核常驻工具', () => {
     return created;
   }
 
-  it('ENGINE-04: 内置四个 resident 工具 + read_inbound_file 按需工具', () => {
+  it('ENGINE-04: 所有内置工具常驻，入站文件读取在工具选择时可达', () => {
     const { registry } = open();
     expect(BUILTIN_TOOL_NAMES).toEqual([
       'memory_recall',
       'memory_save',
       'memory_supersede',
+      'read_inbound_file',
       'send_meme',
     ]);
-    expect(registry.tools.map((tool) => tool.name).sort()).toEqual(
-      [...BUILTIN_TOOL_NAMES, ...BUILTIN_ONDEMAND_TOOL_NAMES].sort(),
-    );
-    expect(
-      registry.tools
-        .filter((tool) => (BUILTIN_TOOL_NAMES as readonly string[]).includes(tool.name))
-        .every((tool) => tool.resident === true),
-    ).toBe(true);
-    expect(registry.get('read_inbound_file')?.resident).toBe(false);
+    const tools = new ToolRegistry();
+    for (const tool of registry.tools) tools.register('kernel', tool);
+    const selected = tools.selectForRequest(event(), { decidedBy: {} }, false).tools;
+    expect(selected.map((tool) => tool.name)).toEqual(BUILTIN_TOOL_NAMES);
+    expect(selected.every((tool) => tool.resident === true)).toBe(true);
     expect(registry.get('memory_save')?.name).toBe('memory_save');
     expect(registry.get('send_meme')?.scope).toBe('all');
     expect(registry.get('memory_supersede')?.adminOnly).toBe(true);
@@ -426,12 +423,13 @@ describe('ENGINE-04 send_meme 检索与节流', () => {
     expect(pickWeighted(['a', 'b'], () => 1 / 1.5)).toBe('b');
   });
 
-  it('ENGINE-04: 四个常驻工具都有可读的中文 description', () => {
+  it('ENGINE-04: 常驻工具都有可读的中文 description', () => {
     const { registry } = setup();
     const keywords: Record<string, string[]> = {
       memory_recall: ['记忆', 'query', 'limit'],
       memory_save: ['记忆', 'subjectKey', '偏好'],
       memory_supersede: ['subjectKey', 'targetAtomId', '取代'],
+      read_inbound_file: ['assetId', '隐私墙', '文本'],
       send_meme: ['表情包', 'mood', '文字'],
     };
     for (const tool of registry.tools) {

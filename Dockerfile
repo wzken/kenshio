@@ -60,7 +60,7 @@ ENV NODE_ENV=production \
     TMPDIR=/tmp \
     XDG_CACHE_HOME=/tmp/.cache
 
-RUN mkdir -p /app/data /app/plugins /app/core /app/models /app/scripts
+RUN mkdir -p /app/data/workspaces /app/plugins /app/core /app/models /app/scripts
 
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY package.json package-lock.json tsconfig.json ./

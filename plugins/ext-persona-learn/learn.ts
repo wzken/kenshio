@@ -1,4 +1,4 @@
-import type { LlmService, ModelSlotValue } from '../../src/contracts.ts';
+import type { LlmService, ModelSlotValue } from '#kenshio/sdk';
 import type { PersonaSample } from './sampler.ts';
 
 export interface StyleProfile {

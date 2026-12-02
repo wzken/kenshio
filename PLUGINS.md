@@ -1,6 +1,6 @@
 # PLUGINS.md — Kenshio v2 业务插件规格与索引
 
-> 本文件是 **Kenshio v2（`CONTRACT_VERSION = 2`）** 的业务插件清单与规格入口。开发任一插件时，只需读 `AGENTS.md`、`src/contracts.ts`、`docs/PLUGIN-CONTRACT.md` 与本文件对应单节。
+> 本文件是 **Kenshio v2（`CONTRACT_VERSION = 2`）** 的业务插件清单与规格入口。开发插件时参阅 `AGENTS.md`、`src/sdk.ts`、`docs/PLUGIN-CONTRACT.md` 与本文件对应单节。
 > 业务插件**不设单文件行数硬上限**；单文件插件放 `plugins/ext-<name>.ts` / `plugins/tool-<name>.ts`，复杂插件用 `plugins/ext-<name>/index.ts` 目录形态，按职责拆分文件即可。
 > 原 `memory-iris` / `ext-media` / `ext-meme` / `ext-asr` / `ext-proactive` / `ext-persona` / `ext-learning` / `ext-web-read` / `ext-memory-wiki` 已在 M6 清场；记忆、媒体与表情包能力分别由 `src/ledger/**`、`src/runtime/media-vault.ts` 与主控制台 `CognitiveView` / `MediaVaultView` 承接。
 
@@ -58,13 +58,14 @@
 ## 1. 通用插件约束（所有扩展插件必须遵守）
 
 - **代码体量与拆分**：业务插件**没有行数硬上限**（按职责拆分成多个子模块即可；原 `kind: "service"` 服务型豁免概念已随 `memory-iris` 下线退出历史）；内置业务视图统一放在 `web/src/views/`（React 19 + Tailwind v4），插件通过 `registerPage({ view })` 声明视图键，宿主不得硬编码插件 ID。仅面向外部插件的可选第 3 档页面继续使用受限沙箱 iframe + `KenshioBridge`。
-- **防穿透导入**：一律 `import { Context, ... } from '../src/contracts.ts'`（带 `.ts` 后缀，目录插件为 `../../src/contracts.ts`），**严禁**直接导入 `@deepseek-ai/cordis`、跨插件 `import`，或绕过契约访问 `src/{ledger,engine,runtime,studio}/**`。
+- 业务插件通过 `#kenshio/sdk` 导入内核契约和运行时工具。插件包内的相对导入使用 `.ts` 后缀。
 - **可逆托管**：所有监听、路由、页面、定时器、会话等待器必须经由 `ctx.on` / `ctx.effect` / `ctx.pipeline` / `ctx.webui` 注册，卡片关闭开关即毫秒级卸载干净。
 - **编码禁令**（门禁 lint，非安全隔离）：禁止 `child_process`、`worker_threads`、`process.exit`、`process.dlopen`、`createRequire`、`fs.rm*` / `fs.unlink*`；清理缓存走 `ctx.storage.cache(插件名)`，网络访问统一用 Node 原生 `fetch()`。进程与容器边界见 `docs/architecture/memory-ops.md` §9–§10。
 - **双轨存储与缓存**：短期小数据放插件内存（配 `ctx.effect` 清理定时器）；可丢弃 KV/TTL 与文件缓存统一走 `ctx.storage.cache(插件名)`（落 SQLite `plugin_cache` 与 `data/cache/<插件名>/`，由核心代删、不入备份）；持久化业务文件统一归入 `data/plugin-data/<插件名>/`（纳入热备；调 `ctx.storage.pluginDataDir(插件名)`）；严禁写 `/tmp` 或把临时缓存散落到 `data/` 根目录。
-- **门控与 v2 服务优先**：新代码优先使用 `ctx.cognitive`（认知账本）、`ctx.platform`（统一接入）、`ctx.media`（多模态资产库）、`ctx.actor`（按 `scopeKey` 串行）、`ctx.graph`（状态图）。前置拦截统一走 `ctx.pipeline.registerGuard(name, fn)`：按注册顺序串行执行、返回 `false` 即终止，`SafetyGate` 永远先于任何 guard 且不可绕过。`ctx.pipeline.filter` / `decide` 属于已淘汰的 v1 模式（2.1.11 已物理删除）；需要按会话覆盖模型/人格/工具白名单时用 `ctx.pipeline.registerTurnRule({ id, resolve })`，字段「首个写入者锁定」。`bot/prepare-context` 在 Node 5 的 `selectTools` 后触发，`req.tools` 已是本轮真实工具清单，适合按实际入选工具注入上下文；`bot/after-llm` 仍用于结束后观测。新增普通业务插件优先采用 v2 契约与控制事件。低延迟结构化判断走 `ctx.llm.judge()` 并做好失败降级。
+- 回合守卫通过 `ctx.pipeline.registerGuard(name, fn)` 注册，返回 `false` 即终止回合。工具守卫通过 `ctx.on('tools/guard', fn)` 同步返回 `{ deny: reason }` 或 `undefined`，Cordis 在首个拒绝处停止。需要人工审批时使用 `tools/pre-execute` 的 `ask` 决策。
+- 会话模型、人格和提示词由 `ctx.pipeline.registerTurnRule({ id, resolve })` 按首个写入值确定。所有规则的工具白名单取交集。`bot/prepare-context` 在工具选择后收到本轮实际工具清单。`bot/after-llm` 提供回合观测。结构化判断通过 `ctx.llm.judge()` 发起。
 - **超时、敏感配置与权限**：耗时超过 15 秒的工具必须声明 `timeoutMs`（上限 120s）；下游超时必须 `≤ 工具超时` 并在取消时传播 `signal`；API Key/Token 等字段须在 `schema` 标 `secret: true`（界面遮罩、诊断包自动脱敏，插件不得日志回显）；任何可检索表必须带 `visibility` + `scope_key` 并使用 `ctx.storage.privacyClause(event)`；`adminOnly` 只认 `ctx.auth.isAdmin(event)`。
-- **契约依赖**：本文件用到的 `registerTool()`、`registerGuard()`、`registerTurnRule()`、`listTools()`、`setToolPolicy()`、`ctx.platform.registerAdapter()`、`ctx.platform.deliver()`、`ctx.platform.deliverToSession()`、`ctx.platform.callRawAction()`、`registerEnricher()`、`llm.judge()`、`storage.cache()`、`storage.pluginDataDir()`、`ctx.cognitive` / `ctx.platform` / `ctx.media` / `ctx.actor` / `ctx.graph`、`bot/platform-event`、`bot/trace`、`llm/usage`、`bot/session-reset`、`media/ingested`、`graph/step`、`registerAuthHook()`、`registerAction()` 均已在 `src/contracts.ts` 定稿；插件无需也不得修改契约。
+- 服务与事件签名见 [插件契约](docs/PLUGIN-CONTRACT.md)。
 
 ---
 

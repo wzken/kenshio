@@ -10,7 +10,7 @@ import {
   type InboundFile,
   type ReplyContent,
   type UnifiedMessageEvent,
-} from '../src/contracts.ts';
+} from '#kenshio/sdk';
 
 /**
  * ext-workspace — 会话工作区（沙箱文件 + 直接发文件）。

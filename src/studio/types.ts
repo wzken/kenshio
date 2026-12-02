@@ -21,7 +21,7 @@ export interface StudioRouteSpec {
   csrf: 'same-origin' | 'none';
   bodyLimit?: number;
   /** 二进制流式上传（非 JSON）；media/import 与 media/upload 使用。 */
-  upload?: 'binary';
+  streamUpload?: true;
 }
 
 export interface StudioApiRequest {

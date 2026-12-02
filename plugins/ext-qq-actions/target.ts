@@ -1,4 +1,4 @@
-import type { UnifiedMessageEvent } from '../../src/contracts.ts';
+import type { UnifiedMessageEvent } from '#kenshio/sdk';
 
 /**
  * 目标绑定（P0-1 / v2.1.10）：

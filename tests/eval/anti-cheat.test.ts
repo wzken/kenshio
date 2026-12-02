@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { evaluateScenario } from '../../src/eval/metrics.ts';
 import { loadCorpus } from '../../src/eval/scenario.ts';
 import { DEFAULT_CORPUS_DIR } from '../../src/eval/runner.ts';
-import { createV2Runner } from '../../src/eval/v2-runner.ts';
+import { createRunner } from '../../src/eval/runner.ts';
 import type { EvalScenario } from '../../src/eval/types.ts';
 
 /**
@@ -25,7 +25,7 @@ function scenarioOf(id: string): EvalScenario {
 }
 
 async function evaluate(scenario: EvalScenario) {
-  const runner = createV2Runner();
+  const runner = createRunner();
   const run = await runner.runScenario(scenario);
   const result = await evaluateScenario(scenario, run);
   return { run, result };
@@ -107,7 +107,7 @@ describe('eval 门禁反作弊（真实引擎，禁止 expect → 观测回填�
   });
 
   it('TIMEOUT-01: 单场景超时是真实 deadline（不是只比较 __delayMs）', async () => {
-    const runner = createV2Runner();
+    const runner = createRunner();
     const slow = scenarioOf('smoke/private-thanks-01');
     slow.setup = {
       ...(slow.setup ?? {}),

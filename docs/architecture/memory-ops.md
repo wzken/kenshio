@@ -43,7 +43,7 @@ v2 彻底移除 v1 混用记忆层级与生命周期的 `tier` 列，以及旧 `
 - **部分索引与裁剪**：`idx_atoms_scope_observed` 只索引 `meta.observed=1` 的旁听原文，`idx_atoms_directive_pending` 只索引 `kind='directive'` 且状态为 `pending/sending` 的行；两条查询均由 `EXPLAIN QUERY PLAN` 单测锁定命中。`runPrune()` 同时裁剪 `turn_traces`、`proactive_feedback` 与 `inbound_dedupe`。
 
 - **插件 SQL 访问红线（`ISOL-01`）**：业务插件**严禁**对 `atoms`、`links`、`core_blocks`、`personas`、`persona_sessions`、`persona_evolutions`、`member_aliases`、`media_assets`、`turn_traces`、`proactive_config`、`proactive_feedback` 这 11 张核心表执行任何原生 SQL（含 `SELECT` / `INSERT` / `UPDATE` / `DELETE` / `REPLACE` / `DROP` / `ALTER`），读取认知或媒体数据必须经 `ctx.cognitive` / `ctx.media` 契约，防止绕过 `PrivacyWall`。
-- **插件持久化原子性与双轨存储**：业务插件 JSON 落盘统一走 `writeJsonAtomic()`（`src/plugin-kit.ts`，经 `contracts.ts` 导出）。可丢弃缓存走 `ctx.storage.cache(owner)`（SQLite `plugin_cache` + 锁死在 `data/cache/<owner>/` 的文件代删）；持久化业务数据放 `ctx.storage.pluginDataDir(owner)`（`data/plugin-data/<owner>/`，纳入热备）。
+- 业务插件通过 `#kenshio/sdk` 的 `writeJsonAtomic()` 写入 JSON 配置。可重建的缓存使用 `ctx.storage.cache(owner)`，持久化业务数据使用 `ctx.storage` 的插件私有表。
 
 ### 8.3 核心认知与多模态优化机制
 
@@ -93,7 +93,7 @@ v1 一次性迁移脚本已移除。需要迁移历史 v1 库时，先冷备 `da
 2. **进程权限层（Node Permission Model）**：`boot.mjs` 以 `--permission --allow-fs-read=/app --allow-fs-write=/app/data,/app/plugins --allow-addons --allow-worker [--allow-net] /app/src/kernel.ts` 拉起子进程，不授予 `--allow-child-process`。
 3. **开发期代码检查层**：
    - `npm run check` 执行后端/前端 `tsc --noEmit`、Vitest、ESLint 预算与架构测试；
-   - `ISOL-01` 由测试和代码审查拦截业务插件直接深引 `src/{ledger,engine,runtime,studio}/**`、绕过 `src/contracts.ts` 或对 11 张核心认知/媒体表执行原生 SQL；
+   - `ISOL-01` 门禁要求业务插件通过 `#kenshio/sdk` 导入内核契约，并通过服务访问核心认知与媒体数据。
    - 这些检查只用于开发/CI，不是运行期沙箱；WebUI 不提供在线源码安装、AST 门禁或后台类型检查 worker。
 4. **运行时隔舱层**：`ExplicitStateGraph` 对工具执行施加 `timeoutMs` + `AbortSignal` 取消，对钩子施加超时与异常隔离；工具报错与运行时诊断只写日志，与 `atoms`/`links` 物理隔离（0 写入）。Docker Sandbox 的 HTTP 服务固定 UID 1000，每个工作区分配独立的 200000+ runner UID，通过 ACL 只授予当前作用域，执行结束后撤销，并以 `SETUID`/`SETGID` 降权启动、`PR_SET_DUMPABLE=0` 阻断 `/proc` 窥探。
 

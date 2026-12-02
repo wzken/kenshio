@@ -7,7 +7,7 @@ import {
   type PluginConfigSchema,
   type TurnRouting,
   type UnifiedMessageEvent,
-} from '../src/contracts.ts';
+} from '#kenshio/sdk';
 
 export const name = 'ext-session-rules';
 // 安全/限流/唤醒策略由核心 governance 执行；本插件只做规则管理与回合规则覆盖。

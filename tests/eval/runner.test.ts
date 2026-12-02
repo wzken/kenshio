@@ -6,13 +6,6 @@ import { createRunner, type Runner } from '../../src/eval/runner.ts';
 import { normalizeScopeKey } from '../../src/eval/engine-harness.ts';
 import type { EvalScenario, ScenarioRun } from '../../src/eval/types.ts';
 
-/** 跑器自身会创建/清理的临时目录前缀（用于隔离性断言）。 */
-const TEMP_PREFIX = 'kenshio-eval-run-';
-
-function evalTempDirs(): string[] {
-  return fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(TEMP_PREFIX)).sort();
-}
-
 function makeScenario(overrides: Partial<EvalScenario> = {}): EvalScenario {
   return {
     id: 'smoke/basic-01',
@@ -74,7 +67,7 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
     expect(run.memoryRecall).toBeUndefined();
   });
 
-  it('stays silent when the script is exhausted (no empty-reply fallback text)', async () => {
+  it('reports exhausted scripts as scenario errors', async () => {
     const runner = makeRunner();
     const run = await runner.runScenario(makeScenario({
       turns: [{ text: '随便聊聊', isAtBot: true }, { text: '还是随便聊聊', isAtBot: true }],
@@ -82,10 +75,10 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
       expect: { silence: true },
     }));
 
-    expect(run.error).toBeUndefined();
+    expect(run.error).toContain('script exhausted');
     expect(run.turns).toHaveLength(2);
     for (const turn of run.turns) {
-      expect(turn.reply).toBeUndefined();
+      expect(turn.error).toContain('script exhausted');
       expect(turn.toolCalls).toEqual([]);
       // 脚本耗尽后仍会调用一次模型（返回空文本），但没有任何兜底文案。
       expect(turn.completionTokens).toBe(0);
@@ -146,7 +139,7 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
         ],
         llmScript: [{ text: '百花山呀' }],
       },
-      turns: [{ text: '上次说的那座山叫什么？' }],
+      turns: [{ text: '上次说的那座山叫什么？', isAtBot: true }],
       expect: {
         shouldReply: true,
         memoryRecall: {
@@ -227,9 +220,8 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
     expect(run.turns[2]?.promptTokens).toBe(0);
   });
 
-  it('records scenario timeouts as error, cleans temp dirs, and keeps the runner usable', async () => {
+  it('records scenario timeouts as error and keeps the runner usable', async () => {
     const runner = makeRunner({ timeoutMs: 25 });
-    const before = evalTempDirs();
 
     const timedOut = await runner.runScenario(makeScenario({
       id: 'tools/slow-01',
@@ -240,9 +232,7 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
 
     expect(timedOut.error).toContain('场景执行超时（25ms）');
     expect(timedOut.scenarioId).toBe('tools/slow-01');
-    expect(evalTempDirs()).toEqual(before);
-
-    // 超时场景不污染下一个场景（独立 Context / 独立临时目录 / 模拟时钟已还原）。
+    // 超时场景不污染下一个场景（独立 Context 与内存账本）。
     const healthy = await runner.runScenario(makeScenario({
       id: 'smoke/after-timeout-01',
       setup: { llmScript: [{ text: '好的' }] },
@@ -250,7 +240,6 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
     expect(healthy.error).toBeUndefined();
     expect(healthy.turns[0]?.reply).toBe('好的');
     expect(healthy.durationMs).toBeLessThan(5_000);
-    expect(evalTempDirs()).toEqual(before);
   });
 
   it('turns setup-time and unknown-plugin problems into ScenarioRun.error instead of throwing', async () => {
@@ -284,7 +273,7 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
           { text: '百花山，你上次说想再去一次。' },
         ],
       },
-      turns: [{ text: '我上次说想去哪座山？' }],
+      turns: [{ text: '我上次说想去哪座山？', isAtBot: true }],
       expect: {
         shouldReply: true,
         allowedTools: ['eval_lookup'],
@@ -308,7 +297,7 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
     const slow = runner.runScenario(makeScenario({
       id: 'tools/concurrent-01',
       tier: 'tools',
-      setup: { llmScript: [{ toolCalls: [{ name: 'eval_slow', args: { __delayMs: 150 } }] }] },
+      setup: { llmScript: [{ toolCalls: [{ name: 'eval_slow', args: { __delayMs: 150 } }] }, { text: '完成' }] },
       expect: { allowedTools: ['eval_slow'] },
     }));
     const overlapping = await runner.runScenario(makeScenario({ id: 'smoke/concurrent-02' }));
@@ -347,7 +336,7 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
   });
 
   it('drives the real proactive scheduler: native chime_in producer creates one plan', async () => {
-    const runner = makeRunner({ now: () => Date.parse('2026-01-01T20:00:00+08:00') });
+    const runner = makeRunner();
     const scenario = makeScenario({
       id: 'proactive/engine-01',
       tier: 'proactive',

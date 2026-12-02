@@ -1,4 +1,4 @@
-import { pluginLogger, type Context } from '../../src/contracts.ts';
+import { pluginLogger, type Context } from '#kenshio/sdk';
 import { BudgetGuard } from './budget.ts';
 import { normalizeSettings, schema } from './config.ts';
 import { CallLedger } from './ledger.ts';

@@ -8,7 +8,7 @@ import type {
   ReplyContent,
   ScopeKey,
   UnifiedImpulse,
-} from '../../src/contracts.ts';
+} from '#kenshio/sdk';
 
 /** 定时任务里与"投递/执行"相关的字段；持久化壳由 index.ts 维护。 */
 export interface ScheduledCronJob {

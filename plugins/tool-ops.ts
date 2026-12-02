@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Context, pluginLogger, type PluginConfigSchema, type UnifiedMessageEvent } from '../src/contracts.ts';
+import { Context, pluginLogger, type PluginConfigSchema, type UnifiedMessageEvent } from '#kenshio/sdk';
 
 export const name = 'tool-ops';
 export const inject = { required: ['pipeline'], optional: ['pluginManager', 'lifecycle'] };

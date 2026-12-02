@@ -42,6 +42,14 @@ describe('eval scenario contract', () => {
     expect(validateScenario(invalid).errors.join(' ')).toContain('createdAt 必须是数字');
   });
 
+  it('validates scripted error types and error codes', () => {
+    expect(validateScenario(validScenario({ setup: { llmScript: [{ type: 'throw', code: 'SERVER', message: '503' }, { type: 'hang' }] } })).ok).toBe(true);
+    const invalid = validateScenario(validScenario({ setup: { llmScript: [{ type: 'unknown', code: 'bad-code', message: 503 }] } }));
+    expect(invalid.errors.join(' ')).toContain('.type 无效');
+    expect(invalid.errors.join(' ')).toContain('.code 无效');
+    expect(invalid.errors.join(' ')).toContain('.message 必须是字符串');
+  });
+
   it('parses jsonl lines, skips comments and reports line numbers on errors', () => {
     expect(parseScenarioLine('', 'a:1')).toBeNull();
     expect(parseScenarioLine('# comment', 'a:1')).toBeNull();

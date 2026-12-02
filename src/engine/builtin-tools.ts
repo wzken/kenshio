@@ -16,16 +16,14 @@ import { indexAtomFts } from '../ledger/indexes.ts';
 import { applySupersede } from '../ledger/supersede.ts';
 import { scopeKeyOf, viewerOf as viewerOfEvent } from './scope.ts';
 
-/** 四个常驻工具（按 name 排序后进入 Segment 1 稳态前缀）。 */
+/** 常驻工具（按 name 排序后进入 Segment 1 稳态前缀）。 */
 export const BUILTIN_TOOL_NAMES = [
   'memory_recall',
   'memory_save',
   'memory_supersede',
+  'read_inbound_file',
   'send_meme',
 ] as const;
-
-/** 非常驻按需工具：只在模型明确需要读取入站文件时调用。 */
-export const BUILTIN_ONDEMAND_TOOL_NAMES = ['read_inbound_file'] as const;
 
 type Args = Record<string, unknown>;
 
@@ -132,13 +130,12 @@ const PARAMS: Record<string, ToolSpec['parameters']> = {
   },
 };
 
-function specOf(name: string): ToolSpec {
-  const resident = (BUILTIN_TOOL_NAMES as readonly string[]).includes(name);
+function specOf(name: typeof BUILTIN_TOOL_NAMES[number]): ToolSpec {
   return {
     name,
     description: DESCRIPTIONS[name] ?? name,
     parameters: PARAMS[name]!,
-    resident,
+    resident: true,
     scope: 'all',
     ...(name === 'memory_supersede' ? { adminOnly: true } : {}),
     // 直接持有 ToolSpec 的调用方无法绕过 registry 的权限/审批链。
@@ -208,7 +205,7 @@ export function pickWeighted<T>(list: readonly T[], random: () => number = Math.
 export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinToolRegistry {
   const maxChars = options.maxResultChars ?? 4000;
   const memeCooldownMs = Math.max(0, Math.floor(options.memeCooldownMs ?? MEME_COOLDOWN_MS));
-  const tools = [...BUILTIN_TOOL_NAMES, ...BUILTIN_ONDEMAND_TOOL_NAMES].map(specOf);
+  const tools = BUILTIN_TOOL_NAMES.map(specOf);
 
   async function askApproval(
     name: string,
@@ -238,6 +235,7 @@ export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinT
     },
 
     async execute(name: string, args: Args, call: ToolCallContext): Promise<BuiltinToolResult> {
+      call.signal.throwIfAborted();
       const spec = tools.find((tool) => tool.name === name);
       if (!spec) return { ok: false, reason: '未知工具' };
       const event = call.event;
@@ -268,7 +266,9 @@ export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinT
           plugin: 'kernel',
           args,
           event,
+          signal: call.signal,
         });
+        call.signal.throwIfAborted();
         if (decision?.kind === 'deny') return { ok: false, reason: decision.reason };
         if (decision?.kind === 'ask') {
           approvalGranted = await askApproval(
@@ -292,6 +292,7 @@ export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinT
         if (!approvalGranted) return { ok: false, reason: '审批未通过' };
       }
 
+      call.signal.throwIfAborted();
       try {
         let result: string | ReplyContent;
         if (name === 'memory_recall') {

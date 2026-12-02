@@ -3,7 +3,7 @@
  *
  * 页面文件见 `examples/ui/example-panel.html`（复制到 `plugins/ui/` 后生效），通过 `data-theme` 自动跟随主控制台明暗。
  */
-import { Context, type PluginConfigSchema, type WebuiRequest, type WebuiService } from '../src/contracts.ts';
+import { Context, type PluginConfigSchema, type WebuiRequest, type WebuiService } from '#kenshio/sdk';
 
 export const name = 'example-panel';
 export const inject: string[] = ['pipeline'];

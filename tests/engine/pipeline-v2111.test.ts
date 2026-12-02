@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context, type PipelineRequest, type ReplyContent, type UnifiedMessageEvent } from '../../src/contracts.ts';
 import * as pipelinePlugin from '../../src/engine/pipeline.ts';
 import {
@@ -191,6 +191,77 @@ describe('PIPE-V2111 工具注册表（扶正后语义不变）', () => {
 });
 
 describe('PIPE-V2111 tools 事件桥（tools/pre-execute、tools/post-execute）', () => {
+  function registerGuardedTool(ctx: Context) {
+    const execute = vi.fn(async () => 'ok');
+    ctx.pipeline.registerTool({
+      name: 'guarded',
+      description: 'guarded',
+      parameters: { type: 'object', properties: {} },
+      execute,
+    });
+    return execute;
+  }
+
+  it('Cordis guard 首个 veto 拒绝执行，卸载插件后自动解除', async () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, {});
+    const execute = registerGuardedTool(ctx);
+    ctx.on('tools/guard', () => undefined);
+    const policy = ctx.plugin((child: Context) => {
+      child.on('tools/guard', () => ({ deny: '已拒绝' }));
+    });
+    await policy;
+    const afterVeto = vi.fn(() => undefined);
+    const pre = vi.fn(() => ({ kind: 'allow' as const }));
+    ctx.on('tools/guard', afterVeto);
+    ctx.on('tools/pre-execute', pre);
+
+    await expect(ctx.pipeline.runTool('guarded', {}, event())).rejects.toThrow('已拒绝');
+    expect(afterVeto).not.toHaveBeenCalled();
+    expect(pre).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    await policy.dispose();
+    await expect(ctx.pipeline.runTool('guarded', {}, event())).resolves.toBe('ok');
+    expect(afterVeto).toHaveBeenCalledOnce();
+  });
+
+  it('guard 抛错、超时或预取消均在 pre-execute 之前停止', async () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, { hookTimeoutMs: 10 });
+    const execute = registerGuardedTool(ctx);
+    const pre = vi.fn(() => undefined);
+    ctx.on('tools/pre-execute', pre);
+    const throwingGuard = vi.fn(() => { throw new Error('guard 崩溃'); });
+    const off = ctx.on('tools/guard', throwingGuard);
+
+    await expect(ctx.pipeline.runTool('guarded', {}, event(), AbortSignal.abort())).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(throwingGuard).not.toHaveBeenCalled();
+    await expect(ctx.pipeline.runTool('guarded', {}, event())).rejects.toThrow('guard 崩溃');
+    off();
+    ctx.on('tools/guard', () => {
+      const until = performance.now() + 12;
+      while (performance.now() < until) { /* exercise synchronous guard budget */ }
+    });
+    await expect(ctx.pipeline.runTool('guarded', {}, event())).rejects.toThrow(/tools\/guard.*10ms/);
+    expect(pre).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('pre-execute 的 allow 无法跳过后续拒绝', async () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, {});
+    const execute = registerGuardedTool(ctx);
+    ctx.on('tools/pre-execute', () => ({ kind: 'allow' }));
+    ctx.on('tools/pre-execute', () => ({ kind: 'deny', reason: '第二个策略拒绝' }));
+    await expect(ctx.pipeline.runTool('guarded', {}, event())).rejects.toThrow('第二个策略拒绝');
+    expect(execute).not.toHaveBeenCalled();
+  });
+
   it('PIPE-V2111: pre 钩子把 deny / ask 决策翻译成工具拒绝，post 钩子可替换结果', async () => {
     const ctx = new Context();
     cleanups.push(() => ctx.root.fiber.dispose());
@@ -247,6 +318,21 @@ describe('PIPE-V2111 纯函数', () => {
 });
 
 describe('PIPE-V2111 流水线服务（回合规则 / 控制面 / 归属校验）', () => {
+  it.each([true, false])('工具白名单交集保留空限制（QQ 规则先注册：%s）', async (qqFirst) => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, {});
+    const qq = { id: 'ext-qq-sense', resolve: () => ({ allowedTools: [] }) };
+    const session = { id: 'ext-session-rules', resolve: () => ({ allowedTools: ['memory_save', 'memory_recall'] }) };
+    for (const rule of qqFirst ? [qq, session] : [session, qq]) {
+      ctx.pipeline.registerTurnRule(rule);
+    }
+    const req = request({ decision: { allowedTools: ['memory_recall'], decidedBy: { allowedTools: 'initial' } } });
+    await ctx.pipeline.runTurnRules(req);
+    expect(req.decision.allowedTools).toEqual([]);
+    expect(req.decision.decidedBy.allowedTools).toBe('initial');
+  });
+
   it('PIPE-V2111: 回合规则首个写入者锁定，halt 终止本轮', async () => {
     const ctx = new Context();
     cleanups.push(() => ctx.root.fiber.dispose());

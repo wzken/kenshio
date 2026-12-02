@@ -44,6 +44,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
 
   async function setupWebui(opts: {
     password?: string;
+    authDisabled?: boolean;
     systemJson?: Record<string, unknown>;
     corePlugins?: CorePluginMeta[];
     host?: string;
@@ -78,6 +79,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
         host: opts.host ?? '127.0.0.1',
         port: 0,
         password: opts.password ?? 'test-pass-123',
+        authDisabled: opts.authDisabled,
         trustedHosts: opts.trustedHosts,
         corePlugins: opts.corePlugins,
         onListening: (p) => {
@@ -2555,7 +2557,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
 
     // Non-whitelisted config -> 404
     expect((await fetch(`${baseUrl}/api/configs/unknown.json`, { headers: authOnly })).status).toBe(404);
-    expect((await rawHttpRequest(baseUrl, 'GET', '/api/configs/..%2Fpackage.json', authOnly)).status).toBe(404);
+    expect((await rawHttpRequest(baseUrl, 'GET', '/api/configs/..%2Fpackage.json', authOnly)).status).toBe(400);
 
     // GET system.json masks webuiPasswordHash; PUT system.json uses updateSettings & rejects hash overwrite
     const getSysCfg = (await (await fetch(`${baseUrl}/api/configs/system.json`, { headers: authOnly })).json()) as {
@@ -3353,6 +3355,90 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       Origin: 'http://ui.example.test',
     });
     expect(trusted.status).toBe(200);
+  });
+
+  it('dispatches canonical API paths to auth, models, and extension routes with their queries', async () => {
+    const { ctx, baseUrl } = await setupWebui({ password: 'pw' });
+    ctx.webui.registerRoute('canonical-ext', 'GET', '/items/:item', (req) => ({
+      item: req.params?.item,
+      query: req.query,
+    }));
+    const token = await loginAsAdmin(baseUrl, 'pw');
+    const headers = { Authorization: `Bearer ${token}` };
+
+    const status = await rawHttpRequest(baseUrl, 'GET', '/api//auth/%73tatus/', headers);
+    expect(status.status).toBe(200);
+    expect(JSON.parse(status.body)).toMatchObject({ authenticated: true });
+
+    const providers = await rawHttpRequest(baseUrl, 'GET', '/api/models//%70roviders/?source=missing', headers);
+    expect(providers.status).toBe(200);
+    expect(JSON.parse(providers.body)).toMatchObject({ providers: [] });
+
+    const extension = await rawHttpRequest(
+      baseUrl,
+      'GET',
+      '/api/ext/canonical-ext//items/value/?filter=a%2Fb&limit=2',
+      headers,
+    );
+    expect(extension.status).toBe(200);
+    expect(JSON.parse(extension.body)).toEqual({
+      item: 'value',
+      query: { filter: 'a/b', limit: '2' },
+    });
+
+    const percent = await rawHttpRequest(baseUrl, 'GET', '/api/ext/canonical-ext/items/100%25', headers);
+    expect(percent.status).toBe(200);
+    expect(JSON.parse(percent.body)).toEqual({ item: '100%', query: {} });
+    const encodedParam = await rawHttpRequest(baseUrl, 'GET', '/api/ext/canonical-ext/items/a%2Fb%23c%20', headers);
+    expect(encodedParam.status).toBe(200);
+    expect(JSON.parse(encodedParam.body)).toEqual({ item: 'a/b#c ', query: {} });
+    const doubleEncoded = await rawHttpRequest(baseUrl, 'GET', '/api/ext/canonical-ext/%2569tems/value', headers);
+    expect(doubleEncoded.status).toBe(404);
+
+    const unauthenticated = await rawHttpRequest(baseUrl, 'GET', '/api//%73tatus/');
+    expect(unauthenticated.status).toBe(401);
+    const crossSite = await rawHttpRequest(baseUrl, 'GET', '/api//%73tatus/', {
+      ...headers,
+      'Sec-Fetch-Site': 'cross-site',
+    });
+    expect(crossSite.status).toBe(403);
+  });
+
+  it('applies the anonymous-mode path restriction before extension dispatch', async () => {
+    const { ctx, baseUrl } = await setupWebui({ authDisabled: true });
+    const diagnostics = vi.fn(() => ({ ok: true }));
+    ctx.webui.registerRoute('ext-maintenance', 'GET', '/diagnostics', diagnostics);
+    expect((await rawHttpRequest(baseUrl, 'GET', '/api/ext/ext-maintenance//%64iagnostics/')).status).toBe(403);
+    expect((await rawHttpRequest(baseUrl, 'GET', '/api/ext/ext-maintenance/diagnostics%20')).status).toBe(404);
+    expect(diagnostics).not.toHaveBeenCalled();
+  });
+
+  it('requires streamUpload on the first matching extension route for binary bodies', async () => {
+    const { ctx, baseUrl } = await setupWebui({ password: 'pw' });
+    const ordinary = vi.fn(() => ({ ok: true }));
+    const shadowedUpload = vi.fn(() => ({ ok: true }));
+    ctx.webui.registerRoute('body-ext', 'POST', '/:operation', ordinary);
+    ctx.webui.registerRoute('body-ext', 'POST', '/upload', shadowedUpload, { streamUpload: true });
+    const token = await loginAsAdmin(baseUrl, 'pw');
+    const auth = { Authorization: `Bearer ${token}` };
+
+    for (const contentType of ['text/plain', 'application/octet-stream', 'application/zip', 'image/png']) {
+      const response = await rawHttpRequest(baseUrl, 'POST', '/api/ext/body-ext/upload', {
+        ...auth,
+        'Content-Type': contentType,
+      }, '{}');
+      expect(response.status).toBe(415);
+    }
+    expect(ordinary).not.toHaveBeenCalled();
+    expect(shadowedUpload).not.toHaveBeenCalled();
+
+    const json = await rawHttpRequest(baseUrl, 'POST', '/api/ext/body-ext/upload', {
+      ...auth,
+      'Content-Type': 'application/json',
+    }, '{}');
+    expect(json.status).toBe(200);
+    expect(ordinary).toHaveBeenCalledOnce();
+    expect(shadowedUpload).not.toHaveBeenCalled();
   });
 
   it('P1.1 Carrier only auto-trusts RFC1918 hosts for wildcard binds without a whitelist', async () => {

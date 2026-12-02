@@ -31,6 +31,17 @@ export default tseslint.config(
     },
   },
   {
+    files: ['plugins/**/*.ts'],
+    rules: {
+      'no-restricted-imports': ['error', {
+        patterns: [{
+          group: ['@deepseek-ai/cordis', '**/src/**'],
+          message: '业务插件的核心契约只能从 #kenshio/sdk 导入。',
+        }],
+      }],
+    },
+  },
+  {
     files: ['tests/**/*.ts'],
     rules: {
       '@typescript-eslint/no-explicit-any': 'off',

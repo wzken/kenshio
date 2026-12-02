@@ -3,24 +3,24 @@
 
 安全边界：
 - 只挂 sandbox_net（internal），无公网、无宿主机、无业务源码；
-- HTTP 服务与子进程使用不同 UID，工作区通过每会话 ACL 隔离；
-- 子进程只获得当前 scope 的 ACL 与独立 TMPDIR，无法读取其它会话；
+- HTTP 协调器仅持身份切换、ACL 清理与进程终止能力，工作区通过每会话 ACL 隔离；
+- 子进程只获得当前 scope 的 ACL 与独立 TMPDIR，并安装禁网 seccomp；
 - SANDBOX_TOKEN 只保留在服务进程内存，并从环境与子进程环境中移除；
 - 服务进程设置 PR_SET_DUMPABLE=0，子进程无法读取其 /proc 内存/环境；
 - 脚本完成后撤销 runner ACL，拒绝符号链接和特殊文件回流；
-- 超时后通过同 UID 辅助进程 killpg，整个执行进程组被强制终止。
+- 脚本无法离开独立进程组，请求结束时协调器终止并检查该组的进程。
 """
 
 import ctypes
-import errno
 import hmac
 import json
 import os
 import re
-import shlex
 import shutil
+import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -34,10 +34,11 @@ os.environ.pop("SANDBOX_TOKEN", None)
 WORKSPACES_ROOT = Path(os.environ.get("WORKSPACES_ROOT", "/workspaces")).resolve()
 BIND_HOST = os.environ.get("SANDBOX_BIND", "0.0.0.0")
 BIND_PORT = int(os.environ.get("SANDBOX_PORT", "8080"))
-RUNNER_UID_BASE = int(os.environ.get("SANDBOX_RUNNER_UID_BASE", "200000"))
+RUNNER_UID_BASE = 200_000
 RUNNER_UID_LIMIT = 2_000_000_000
-UID_STATE_FILE = WORKSPACES_ROOT / ".kenshio-sandbox-uid"
-UID_XATTR = "user.kenshio.sandbox_uid"
+UID_STATE_ROOT = WORKSPACES_ROOT / ".sandbox-state"
+UID_STATE_FILE = UID_STATE_ROOT / "next-uid"
+BOT_UID = 1000
 
 SCOPE_RE = re.compile(r"^[a-f0-9]{16,64}$")
 MAX_BODY_BYTES = 256 * 1024
@@ -47,10 +48,12 @@ MAX_OUTPUT = 64 * 1024
 MAX_CHANGED_FILES = 200
 MAX_SCAN_FILES = 5000
 MAX_WORKSPACE_BYTES = 256 * 1024 * 1024
-MAX_FILE_BLOCKS = 64 * 1024
 PR_SET_DUMPABLE = 4
 CAP_SETGID = 6
 CAP_SETUID = 7
+CAP_DAC_OVERRIDE = 1
+CAP_FOWNER = 3
+CAP_KILL = 5
 
 
 class ScopeLock:
@@ -88,7 +91,7 @@ def scope_guard(scope_hash: str) -> Iterator[None]:
 
 
 def write_uid_state(next_uid: int) -> None:
-    fd, temp_path = tempfile.mkstemp(prefix=".kenshio-sandbox-uid-", dir=WORKSPACES_ROOT)
+    fd, temp_path = tempfile.mkstemp(prefix=".next-uid-", dir=UID_STATE_ROOT)
     try:
         with os.fdopen(fd, "w", encoding="ascii") as handle:
             handle.write(f"{next_uid}\n")
@@ -119,18 +122,15 @@ def read_uid_state() -> int | None:
 def discover_next_uid() -> int:
     next_uid = RUNNER_UID_BASE
     scanned = 0
-    for entry in WORKSPACES_ROOT.iterdir():
-        if entry.is_symlink() or not entry.is_dir():
+    for entry in UID_STATE_ROOT.iterdir():
+        if not SCOPE_RE.fullmatch(entry.name):
             continue
+        if entry.is_symlink() or not entry.is_file():
+            raise RuntimeError("invalid sandbox identity file")
         scanned += 1
         if scanned > MAX_SCAN_FILES:
             raise RuntimeError("too many workspaces to initialize UID state")
-        try:
-            value = parse_runner_uid(os.getxattr(entry, UID_XATTR))
-        except OSError as exc:
-            if exc.errno == errno.ENODATA:
-                continue
-            raise RuntimeError("workspace UID xattr unavailable") from exc
+        value = parse_runner_uid(entry.read_bytes())
         next_uid = max(next_uid, value + 1)
     if next_uid >= RUNNER_UID_LIMIT:
         raise RuntimeError("sandbox UID space exhausted")
@@ -148,26 +148,21 @@ def parse_runner_uid(raw_uid: bytes) -> int:
 
 
 def runner_identity(workdir: Path) -> tuple[int, int]:
-    try:
-        uid = parse_runner_uid(os.getxattr(workdir, UID_XATTR))
-        return uid, uid
-    except OSError as exc:
-        if exc.errno != errno.ENODATA:
-            raise RuntimeError("workspace UID xattr unavailable") from exc
-
+    identity_file = UID_STATE_ROOT / workdir.name
     with _UID_ALLOC_GUARD:
+        if identity_file.is_symlink():
+            raise RuntimeError("invalid sandbox identity file")
         try:
-            uid = parse_runner_uid(os.getxattr(workdir, UID_XATTR))
+            uid = parse_runner_uid(identity_file.read_bytes())
             return uid, uid
-        except OSError as exc:
-            if exc.errno != errno.ENODATA:
-                raise RuntimeError("workspace UID xattr unavailable") from exc
-
-        next_uid = read_uid_state()
-        if next_uid is None:
-            next_uid = discover_next_uid()
+        except FileNotFoundError:
+            pass
+        next_uid = read_uid_state() or discover_next_uid()
         write_uid_state(next_uid + 1)
-        os.setxattr(workdir, UID_XATTR, str(next_uid).encode("ascii"))
+        with identity_file.open("x", encoding="ascii") as handle:
+            handle.write(f"{next_uid}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         return next_uid, next_uid
 
 
@@ -192,45 +187,32 @@ def setfacl(paths: list[str], entries: str, recursive: bool = False) -> bool:
     return result.returncode == 0
 
 
-def grant_runtime_dir(path: Path, runner_uid: int) -> bool:
-    access = f"u:{os.getuid()}:rwx,u:{runner_uid}:rwx,m::rwx,o::---"
-    default = f"d:u:{os.getuid()}:rwx,d:u:{runner_uid}:rwx,d:m::rwx,d:o::---"
-    return setfacl([str(path)], access, recursive=True) and setfacl([str(path)], default)
-
-
 def grant_workspace(path: Path, runner_uid: int) -> bool:
-    access = f"u:{os.getuid()}:rwx,u:{runner_uid}:rwx,m::rwx,o::---"
-    default = f"d:u:{os.getuid()}:rwx,d:u:{runner_uid}:rwx,d:m::rwx,d:o::---"
+    access = f"u:{BOT_UID}:rwX,u:{runner_uid}:rwX,o::---"
+    default = f"d:u:{BOT_UID}:rwx,d:u:{runner_uid}:rwx,d:m::rwx,d:o::---"
     return setfacl([str(path)], access, recursive=True) and setfacl([str(path)], default)
-
-
-def directory_paths(root: Path) -> list[str]:
-    paths: list[str] = []
-    for dirpath, dirnames, _filenames in os.walk(root, followlinks=False):
-        paths.append(dirpath)
-        dirnames[:] = [
-            name for name in dirnames if not os.path.islink(os.path.join(dirpath, name))
-        ]
-        if len(paths) >= MAX_SCAN_FILES:
-            break
-    return paths
 
 
 def revoke_workspace(path: Path, runner_uid: int) -> bool:
-    access = f"u:{runner_uid}:---,m::rwx"
-    default = f"d:u:{runner_uid}:---,d:m::rwx"
-    if not setfacl([str(path)], access, recursive=True):
-        return False
-    return setfacl(directory_paths(path), default)
+    # The root is owned by the bot or coordinator. Closing it also protects
+    # runner-owned descendants, for which a named ACL cannot override ownership.
+    return setfacl([str(path)], f"u:{runner_uid}:---,d:u:{runner_uid}:---,o::---")
 
 
 def inspect_tree(root: Path) -> tuple[int, int, bool, bool]:
-    """返回 (总字节, 普通文件数, 是否含符号链接/特殊文件, 是否完整扫描)。"""
+    """返回 (总字节, 条目数, 是否含链接/特殊文件, 是否完整扫描)。"""
     total = 0
     files = 0
     unsafe = False
     complete = True
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    def mark_incomplete(_error: OSError) -> None:
+        nonlocal complete
+        complete = False
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False, onerror=mark_incomplete):
+        files += len(dirnames) + len(filenames)
+        if files > MAX_SCAN_FILES:
+            return total, files, unsafe, False
         for name in dirnames:
             if os.path.islink(os.path.join(dirpath, name)):
                 unsafe = True
@@ -244,9 +226,8 @@ def inspect_tree(root: Path) -> tuple[int, int, bool, bool]:
             if _is_unsafe_stat(entry_stat):
                 unsafe = True
                 continue
-            files += 1
             total += entry_stat.st_size
-            if files > MAX_SCAN_FILES or total > MAX_WORKSPACE_BYTES:
+            if total > MAX_WORKSPACE_BYTES:
                 complete = False
                 break
         if not complete:
@@ -255,7 +236,7 @@ def inspect_tree(root: Path) -> tuple[int, int, bool, bool]:
 
 
 def _is_unsafe_stat(entry_stat: os.stat_result) -> bool:
-    return stat.S_ISLNK(entry_stat.st_mode) or not stat.S_ISREG(entry_stat.st_mode)
+    return not stat.S_ISREG(entry_stat.st_mode) or entry_stat.st_nlink != 1
 
 
 def snapshot_files(root: Path) -> dict[str, tuple[int, int]]:
@@ -284,13 +265,15 @@ def snapshot_files(root: Path) -> dict[str, tuple[int, int]]:
 
 
 def prepare_workspace(scope_hash: str) -> Path:
+    if not SCOPE_RE.fullmatch(scope_hash):
+        raise ValueError("invalid scopeHash")
     raw_path = WORKSPACES_ROOT / scope_hash
     try:
         raw_stat = raw_path.lstat()
     except FileNotFoundError:
-        raw_path.mkdir(mode=0o700)
+        raw_path.mkdir(mode=0o700, exist_ok=True)
         raw_stat = raw_path.lstat()
-    if stat.S_ISLNK(raw_stat.st_mode) or not stat.S_ISDIR(raw_stat.st_mode):
+    if not stat.S_ISDIR(raw_stat.st_mode) or raw_stat.st_uid not in (0, BOT_UID):
         raise ValueError("invalid workspace")
     resolved = raw_path.resolve(strict=True)
     if resolved != raw_path or resolved.parent != WORKSPACES_ROOT:
@@ -322,8 +305,8 @@ def harden_server_process() -> None:
 
 
 def require_runner_caps() -> None:
-    if os.geteuid() == 0:
-        return
+    if os.geteuid() != 0:
+        raise RuntimeError("sandbox coordinator requires UID 0 with scoped capabilities")
     try:
         status_text = Path("/proc/self/status").read_text(encoding="utf-8")
         effective_line = next(
@@ -334,7 +317,11 @@ def require_runner_caps() -> None:
         raise RuntimeError("cannot inspect process capabilities") from exc
     missing = [
         name
-        for bit, name in ((CAP_SETGID, "CAP_SETGID"), (CAP_SETUID, "CAP_SETUID"))
+        for bit, name in (
+            (CAP_SETGID, "CAP_SETGID"), (CAP_SETUID, "CAP_SETUID"),
+            (CAP_DAC_OVERRIDE, "CAP_DAC_OVERRIDE"), (CAP_FOWNER, "CAP_FOWNER"),
+            (CAP_KILL, "CAP_KILL"),
+        )
         if effective & (1 << bit) == 0
     ]
     if missing:
@@ -355,26 +342,17 @@ def runner_helper(uid: int, gid: int, command: list[str]) -> list[str]:
     ]
 
 
-def kill_runner_group(pid: int, uid: int, gid: int) -> None:
-    subprocess.run(
-        runner_helper(uid, gid, ["bash", "-c", f"kill -KILL -- -{pid}"]),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=5,
-        check=False,
-    )
-
-
-def kill_runner_processes(uid: int, gid: int) -> None:
-    subprocess.run(
-        runner_helper(uid, gid, ["bash", "-c", "kill -KILL -1 2>/dev/null || true"]),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=5,
-        check=False,
-    )
+def wait_for_runner(pid: int, timeout: int) -> bool:
+    deadline = time.monotonic() + timeout
+    while True:
+        # Keep the leader waitable until cleanup so its process-group ID
+        # cannot be reused for a different execution.
+        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(0.02, remaining))
 
 
 def runner_processes_alive(uid: int, timeout: float = 2.0) -> bool:
@@ -389,10 +367,10 @@ def runner_processes_alive(uid: int, timeout: float = 2.0) -> bool:
                 uid_line = next(
                     line for line in status_text.splitlines() if line.startswith("Uid:")
                 )
-            except (OSError, StopIteration):
+            except (FileNotFoundError, ProcessLookupError):
                 continue
             values = uid_line.split(":", 1)[1].split()
-            if str(uid) in values[:2]:
+            if str(uid) in values:
                 alive = True
                 break
         if not alive:
@@ -401,7 +379,31 @@ def runner_processes_alive(uid: int, timeout: float = 2.0) -> bool:
     return True
 
 
+def finish_runner(proc: subprocess.Popen, runner_uid: int) -> int:
+    try:
+        # The seccomp filter prevents the runner and its children from leaving
+        # the group, so cleanup does not require allocating a process slot.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        exit_code = proc.wait(timeout=5)
+        if not runner_processes_alive(runner_uid):
+            return exit_code
+    except (OSError, subprocess.SubprocessError, StopIteration):
+        pass
+    # Exiting the container's main process lets Docker tear down its entire
+    # PID namespace. Never return this UID to service after uncertain cleanup.
+    print("sandbox runner cleanup failed, terminating sidecar", file=sys.stderr, flush=True)
+    os._exit(1)
+
+
 def execute_request(scope_hash: str, language: str, code: str, timeout: int) -> tuple[int, dict]:
+    with scope_guard(scope_hash):
+        return execute_in_workspace(scope_hash, language, code, timeout)
+
+
+def execute_in_workspace(scope_hash: str, language: str, code: str, timeout: int) -> tuple[int, dict]:
     try:
         workdir = prepare_workspace(scope_hash)
     except ValueError as exc:
@@ -413,125 +415,113 @@ def execute_request(scope_hash: str, language: str, code: str, timeout: int) -> 
         runner_uid, runner_gid = runner_identity(workdir)
     except (OSError, RuntimeError):
         return 500, {"error": "cannot allocate isolated runner identity"}
-    with scope_guard(scope_hash):
-        total_before, _files_before, unsafe_before, complete_before = inspect_tree(workdir)
-        if unsafe_before:
-            return 400, {"error": "workspace contains symlink or special file"}
-        if not complete_before:
-            return 413, {"error": "workspace scan limit exceeded"}
-        if total_before > MAX_WORKSPACE_BYTES:
-            return 413, {"error": "workspace quota exceeded"}
-        if not grant_workspace(workdir, runner_uid):
-            revoke_workspace(workdir, runner_uid)
-            return 500, {"error": "cannot apply workspace ACL"}
+    total_before, _files_before, unsafe_before, complete_before = inspect_tree(workdir)
+    if total_before > MAX_WORKSPACE_BYTES:
+        return 413, {"error": "workspace quota exceeded"}
+    if unsafe_before:
+        return 400, {"error": "workspace contains a link or special file"}
+    if not complete_before:
+        return 413, {"error": "workspace scan limit exceeded"}
+    if not grant_workspace(workdir, runner_uid):
+        revoke_workspace(workdir, runner_uid)
+        return 500, {"error": "cannot apply workspace ACL"}
 
+    timed_out = False
+    exit_code = -1
+    stdout_text = ""
+    stderr_text = ""
+    cleanup_failed = False
+    run_dir: Path | None = None
+    try:
         before = snapshot_files(workdir)
-        timed_out = False
-        exit_code = -1
-        stdout_text = ""
-        stderr_text = ""
-        cleanup_failed = False
-        run_dir: Path | None = None
-        try:
-            run_dir = Path(tempfile.mkdtemp(prefix="kenshio-sandbox-", dir="/tmp"))
-            os.chmod(run_dir, 0o700)
-            tmp_dir = run_dir / "tmp"
-            mpl_dir = run_dir / "matplotlib"
-            tmp_dir.mkdir(mode=0o700)
-            mpl_dir.mkdir(mode=0o700)
-            suffix = ".py" if language == "python" else ".sh"
-            script_path = run_dir / f"main{suffix}"
-            script_path.write_text(code, encoding="utf-8")
-            os.chmod(script_path, 0o600)
-            if not grant_runtime_dir(run_dir, runner_uid):
-                return 500, {"error": "cannot apply runtime ACL"}
+        run_dir = Path(tempfile.mkdtemp(prefix="kenshio-sandbox-", dir="/tmp"))
+        os.chmod(run_dir, 0o700)
+        tmp_dir = run_dir / "tmp"
+        mpl_dir = run_dir / "matplotlib"
+        tmp_dir.mkdir(mode=0o700)
+        mpl_dir.mkdir(mode=0o700)
+        suffix = ".py" if language == "python" else ".sh"
+        script_path = run_dir / f"main{suffix}"
+        script_path.write_text(code, encoding="utf-8")
+        os.chmod(script_path, 0o600)
+        if not setfacl([str(tmp_dir), str(mpl_dir)], f"u:{runner_uid}:rwx,o::---"):
+            return 500, {"error": "cannot apply runtime ACL"}
+        if not setfacl([str(run_dir), str(script_path)], f"u:{runner_uid}:rX"):
+            return 500, {"error": "cannot grant runner read-only access to its script"}
 
-            interpreter = "python3" if language == "python" else "bash"
-            limits = (
-                f"ulimit -f {MAX_FILE_BLOCKS} 2>/dev/null; "
-                f"ulimit -t {timeout + 1} 2>/dev/null; "
-                "ulimit -u 64 2>/dev/null; ulimit -n 256 2>/dev/null; "
-            )
-            shell_code = f"{limits}exec {interpreter} {shlex.quote(str(script_path))}"
-            command = runner_helper(runner_uid, runner_gid, ["bash", "-c", shell_code])
-            env = {
-                "PATH": "/usr/local/bin:/usr/bin:/bin",
-                "HOME": str(tmp_dir),
-                "TMPDIR": str(tmp_dir),
-                "LANG": "C.UTF-8",
-                "LC_ALL": "C.UTF-8",
-                "PYTHONIOENCODING": "utf-8",
-                "PYTHONDONTWRITEBYTECODE": "1",
-                "MPLCONFIGDIR": str(mpl_dir),
-                "MPLBACKEND": "Agg",
-                "MATPLOTLIBRC": "/opt/sandbox/matplotlibrc",
-            }
-            with tempfile.TemporaryFile(dir=run_dir) as out_file, tempfile.TemporaryFile(
-                dir=run_dir
-            ) as err_file:
-                proc = subprocess.Popen(
-                    command,
-                    cwd=str(workdir),
-                    env=env,
-                    stdout=out_file,
-                    stderr=err_file,
-                    stdin=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                try:
-                    exit_code = proc.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    try:
-                        kill_runner_group(proc.pid, runner_uid, runner_gid)
-                    except (OSError, subprocess.SubprocessError):
-                        cleanup_failed = True
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        cleanup_failed = True
-                try:
-                    kill_runner_processes(runner_uid, runner_gid)
-                except (OSError, subprocess.SubprocessError):
-                    cleanup_failed = True
-                if runner_processes_alive(runner_uid):
-                    cleanup_failed = True
-                stdout_text = read_bounded(out_file)
-                stderr_text = read_bounded(err_file)
-        except OSError as exc:
-            stderr_text = f"sandbox exec error: {exc}"
-        finally:
-            if run_dir is not None:
-                try:
-                    shutil.rmtree(run_dir)
-                except OSError:
-                    cleanup_failed = True
-            if not revoke_workspace(workdir, runner_uid):
-                cleanup_failed = True
-
-        after = snapshot_files(workdir)
-        total_after, _files_after, unsafe_after, complete_after = inspect_tree(workdir)
-        if cleanup_failed:
-            return 500, {"error": "sandbox cleanup failed"}
-        if unsafe_after or not complete_after:
-            return 400, {"error": "workspace produced symlink, special file, or exceeded scan limit"}
-        if total_after > MAX_WORKSPACE_BYTES:
-            return 413, {"error": "workspace quota exceeded"}
-
-        changed_files = [
-            {"path": rel, "size": size}
-            for rel, (size, mtime) in sorted(after.items())
-            if rel not in before or before[rel] != (size, mtime)
-        ][:MAX_CHANGED_FILES]
-
-        return 200, {
-            "ok": not timed_out and exit_code == 0,
-            "exitCode": exit_code,
-            "timedOut": timed_out,
-            "stdout": stdout_text,
-            "stderr": stderr_text,
-            "changedFiles": changed_files,
+        interpreter = "python3" if language == "python" else "bash"
+        command = runner_helper(runner_uid, runner_gid, [
+            "python3", "/opt/sandbox/runner.py", interpreter, str(script_path), str(timeout),
+        ])
+        env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "HOME": str(tmp_dir),
+            "TMPDIR": str(tmp_dir),
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "MPLCONFIGDIR": str(mpl_dir),
+            "MPLBACKEND": "Agg",
+            "MATPLOTLIBRC": "/opt/sandbox/matplotlibrc",
         }
+        with tempfile.TemporaryFile(dir=run_dir) as out_file, tempfile.TemporaryFile(
+            dir=run_dir
+        ) as err_file:
+            proc = subprocess.Popen(
+                command,
+                cwd=str(workdir),
+                env=env,
+                stdout=out_file,
+                stderr=err_file,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            try:
+                timed_out = not wait_for_runner(proc.pid, timeout)
+            finally:
+                exit_code = finish_runner(proc, runner_uid)
+            stdout_text = read_bounded(out_file)
+            stderr_text = read_bounded(err_file)
+    except OSError as exc:
+        print(f"sandbox execution setup failed: {exc}", file=sys.stderr, flush=True)
+        return 500, {"error": "cannot start isolated sandbox runner"}
+    finally:
+        if run_dir is not None:
+            try:
+                shutil.rmtree(run_dir)
+            except OSError:
+                cleanup_failed = True
+        if not revoke_workspace(workdir, runner_uid):
+            cleanup_failed = True
+
+    if cleanup_failed:
+        return 500, {"error": "sandbox cleanup failed"}
+    total_after, _files_after, unsafe_after, complete_after = inspect_tree(workdir)
+    if total_after > MAX_WORKSPACE_BYTES:
+        return 413, {"error": "workspace quota exceeded"}
+    if not complete_after:
+        return 413, {"error": "workspace scan limit exceeded"}
+    if unsafe_after:
+        return 400, {"error": "workspace produced a link or special file"}
+    if not setfacl([str(workdir)], f"u:{BOT_UID}:rwX,o::---", recursive=True):
+        return 500, {"error": "cannot restore bot workspace access"}
+    after = snapshot_files(workdir)
+
+    changed_files = [
+        {"path": rel, "size": size}
+        for rel, (size, mtime) in sorted(after.items())
+        if rel not in before or before[rel] != (size, mtime)
+    ][:MAX_CHANGED_FILES]
+
+    return 200, {
+        "ok": not timed_out and exit_code == 0,
+        "exitCode": exit_code,
+        "timedOut": timed_out,
+        "stdout": stdout_text,
+        "stderr": stderr_text,
+        "changedFiles": changed_files,
+    }
 
 
 class SandboxHandler(BaseHTTPRequestHandler):
@@ -612,10 +602,19 @@ def main() -> None:
     harden_server_process()
     require_runner_caps()
     WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(WORKSPACES_ROOT, 0o711)
-    except OSError:
-        pass
+    os.chmod(WORKSPACES_ROOT, 0o711)
+    if not setfacl([str(WORKSPACES_ROOT)], f"u:{BOT_UID}:rwx,m::rwx,o::--x"):
+        raise SystemExit("cannot grant bot workspace access")
+    if UID_STATE_ROOT.is_symlink():
+        raise SystemExit("invalid sandbox identity directory")
+    UID_STATE_ROOT.mkdir(mode=0o700, exist_ok=True)
+    state_stat = UID_STATE_ROOT.lstat()
+    if not stat.S_ISDIR(state_stat.st_mode) or state_stat.st_uid != 0:
+        raise SystemExit("sandbox identity directory must be owned by the coordinator")
+    os.chmod(UID_STATE_ROOT, 0o700)
+    with tempfile.TemporaryDirectory(prefix="acl-probe-", dir=UID_STATE_ROOT) as probe:
+        if not grant_workspace(Path(probe), RUNNER_UID_BASE):
+            raise SystemExit("workspace volume must support POSIX ACLs, use a Linux Docker named volume")
     server = SandboxServer((BIND_HOST, BIND_PORT), SandboxHandler)
     server.serve_forever()
 

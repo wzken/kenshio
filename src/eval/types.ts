@@ -29,6 +29,9 @@ export interface EvalMemorySeed {
 }
 
 export interface EvalScriptStep {
+  type?: 'reply' | 'throw' | 'hang';
+  code?: import('../plugins/llm-router/openai-driver.ts').LlmErrorCode;
+  message?: string;
   /** 本次 chat 返回的文本（模拟模型输出）。 */
   text?: string;
   /** 本次 chat 返回的工具调用（模拟模型决定调用工具）。 */
@@ -125,7 +128,7 @@ export interface EvalV2Expect {
 export interface EvalSetup {
   /** 固定“当前时间”，proactive 场景必需（ISO 字符串）。 */
   time?: string;
-  /** 脚本化模型输出：按顺序消费；缺省时返回空文本（不回复）。 */
+  /** 脚本化模型输出：按顺序消费；耗尽或场景结束仍未消费完即报错。 */
   llmScript?: EvalScriptStep[];
   personaSystemPrompt?: string;
   memories?: EvalMemorySeed[];

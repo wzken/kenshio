@@ -1,4 +1,4 @@
-import { Context, type PluginConfigSchema, type ReplyContent, type UnifiedMessageEvent } from '../src/contracts.ts';
+import { Context, type PluginConfigSchema, type ReplyContent, type UnifiedMessageEvent } from '#kenshio/sdk';
 
 export const name = 'tool-help';
 export const inject: string[] = ['pipeline'];

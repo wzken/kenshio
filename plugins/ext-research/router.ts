@@ -1,4 +1,4 @@
-import type { ToolResultDecision } from '../../src/contracts.ts';
+import type { ToolResultDecision } from '#kenshio/sdk';
 import { SERVICE_LABELS, type ServiceId } from './budget.ts';
 import type { BudgetGuard, ServiceAvailability } from './budget.ts';
 import type { CallLedger } from './ledger.ts';

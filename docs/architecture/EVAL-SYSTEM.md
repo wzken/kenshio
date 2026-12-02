@@ -1,6 +1,6 @@
 # EVAL-SYSTEM — v2 评估驱动开发底座
 
-> 目标：把"改完看感觉"换成"改完看分数"。本文件是评估系统的**接口与语料契约**：跑器真实装配 v2 账本/隐私墙/召回/Actor/8 节点 TurnRunner（`src/eval/engine-harness.ts`），只把模型与平台换成确定性替身；`src/eval/v2-runner.ts` 是薄封装，**不再改写任何观测**。当前 80 场景 / 273 检查，`eval/baseline.json` 记录 15 个已暴露的能力缺口（见 §3 约定）。
+离线跑器通过 `src/eval/runner.ts` 装配账本、隐私墙、召回、Actor、TurnRunner 和内置工具。模型和平台使用确定性夹具。`eval/baseline.json` 记录 80 个场景及已有能力缺口（见 §3）。
 
 ## 1. 非目标
 
@@ -13,10 +13,10 @@
 | 路径 | 说明 |
 | :--- | :--- |
 | `eval/corpus/<tier>.jsonl` | 场景语料，一行一个 `EvalScenario`（见 `src/eval/types.ts`），当前共 **80 场景** |
-| `eval/baseline.json` | v2 基线（提交进仓库），锁定 **80 场景 / 273 检查 100%** |
+| `eval/baseline.json` | 80 个离线场景的已记录检查结果 |
 | `eval/README.md` | 人读说明与新增语料指南 |
 | `data/cache/eval/` | 运行产物（`last-run.json`、逐场景明细），gitignored |
-| `src/eval/` | v2 真实引擎跑器（`engine-harness.ts` + `runner.ts`）、薄封装（`v2-runner.ts`）、指标、judge 封装与影子评估 |
+| `src/eval/` | 引擎夹具（`engine-harness.ts`）、跑器（`runner.ts`）、指标、judge 封装与影子评估 |
 
 tier 取值：`smoke`（10 场景）、`memory`（30 场景）、`persona`（7 场景）、`proactive`（17 场景）、`safety`（8 场景）、`tools`（8 场景）——合计 80 场景（原 75 场景 Parity + 5 组 v2 新增能力场景：私聊自动跨群召回、多模态入图谱、确定性 `SUPERSEDES` 回滚、主动与聊天 Actor 串行防撞车、状态图 `Fork & Replay` 零污染）。
 
@@ -99,6 +99,9 @@ export interface Runner {
 要求：
 - 每个场景独立临时目录与独立 v2 `CognitiveLedger` + `ExplicitStateGraph` + `ActorScheduler` 上下文，**不共享状态**；结束后清理；
 - 模型调用一律走可脚本化的 fake `llm`（按场景注入固定回复/工具调用），**不访问外网**；
+- 每次聊天调用消费一条 `llmScript`。脚本耗尽或场景结束时有未消费步骤，跑器记录错误。`type` 支持 `reply`、按 `code` 注入模型错误的 `throw`，以及等待取消的 `hang`。
+- 工具参数中的 `{{fromRequest:<regex>}}` 匹配序列化后的真实聊天请求，优先取第一个捕获组，可提取动态 atomId。找不到匹配会报告脚本错误。
+- `setup.plugins` 可挂载真实的 `approval` 和 `governance`。内置工具默认使用真实注册表，脚本中其他工具名使用确定性替身。
 - 捕获：每轮回复文本、工具调用（名字 + 成败）、延迟、prompt/completion/cached tokens、错误；
 - 超时保护：单场景默认 30s，超时记为 `error` 而不是挂起；
 - 结果确定性：同一语料两次运行结果一致（judge 不可用时跳过 judge）；`WorkingMemoryAssembler` 注入场景模拟时钟（默认关闭现实墙钟注入 Segment 4）。

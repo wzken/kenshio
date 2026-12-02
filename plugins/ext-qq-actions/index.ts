@@ -7,7 +7,7 @@ import {
   type ScopeKey,
   type UnifiedMessageEvent,
   type PluginConfigSchema,
-} from '../../src/contracts.ts';
+} from '#kenshio/sdk';
 import { createApprovalFlow, sanitizeAuditParams } from './approval.ts';
 import {
   DEFAULT_PACKS,

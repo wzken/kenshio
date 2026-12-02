@@ -3,7 +3,7 @@
  *
  * 关键点：定时器回调里 **必须** 用 `void fn().catch(...)`，否则未捕获异常会杀掉进程。
  */
-import { Context, pluginLogger, type PluginConfigSchema } from '../src/contracts.ts';
+import { Context, pluginLogger, type PluginConfigSchema } from '#kenshio/sdk';
 
 export const name = 'example-daily';
 export const inject: string[] = ['platform'];

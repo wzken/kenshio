@@ -313,9 +313,8 @@ export function evaluateApiRequestTrust(
 }
 
 /**
- * 对所有 `/api/*` 路径做一次 decode + 去重复斜杠 + 去尾斜杠。
- * 安全判断与路由分发必须共同使用该结果，避免 `%64iagnostics/` 这类等价路径
- * 在门禁处未命中、在业务路由处又被解码命中。
+ * 解码并重新编码各个 API 路径段，移除重复与末尾的分隔符。
+ * 门禁与路由共用结果，参数里的编码分隔符仍属于同一个路径段。
  */
 export function canonicalizeApiPath(rawPathname: string): string | undefined {
   if (!rawPathname.startsWith('/')) return undefined;
@@ -324,14 +323,8 @@ export function canonicalizeApiPath(rawPathname: string): string | undefined {
     if (rawSegment === '') continue;
     const segment = safeDecodeURIComponent(rawSegment);
     if (segment === undefined || segment.includes('\0')) return undefined;
-    for (const part of segment.split(/[\\/]+/)) {
-      if (!part || part === '.') continue;
-      if (part === '..') {
-        segments.pop();
-      } else {
-        segments.push(part);
-      }
-    }
+    if (segment.split(/[\\/]+/).some((part) => part.trim() === '..')) return undefined;
+    segments.push(encodeURIComponent(segment));
   }
   return segments.length > 0 ? `/${segments.join('/')}` : '/';
 }

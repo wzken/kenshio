@@ -86,7 +86,7 @@ describe('eval corpus', () => {
   it('gives every scenario a deterministic llmScript and at least one expectation', () => {
     for (const scenario of corpus.scenarios) {
       const script = scenario.setup?.llmScript;
-      expect(Array.isArray(script) && script.length > 0, `场景 ${scenario.id} 缺少 setup.llmScript`).toBe(true);
+      expect(Array.isArray(script), `场景 ${scenario.id} 缺少 setup.llmScript`).toBe(true);
       const hasCheck = CHECK_KEYS.some((key) => scenario.expect[key] !== undefined);
       expect(hasCheck, `场景 ${scenario.id} 的 expect 至少要有 1 个检查项`).toBe(true);
       if (scenario.tier === 'proactive') {

@@ -10,6 +10,7 @@ services:
       KENSHIO_BOOT_STATE_PATH: /app/core/.boot-state.json
     volumes:
       - ./data:/app/data
+      - kenshio-workspaces:/app/data/workspaces
       - ./plugins:/app/plugins
       - kenshio-core:/app/core
     networks:
@@ -22,7 +23,8 @@ services:
       dockerfile: Dockerfile
     init: true
     read_only: true
-    user: "1000:1000"
+    user: "0:0"
+    ipc: none
     mem_limit: 512m
     cpus: "1.0"
     pids_limit: 64
@@ -31,17 +33,19 @@ services:
     cap_add:
       - SETUID
       - SETGID
+      - DAC_OVERRIDE
+      - FOWNER
+      - KILL
     security_opt:
       - no-new-privileges:true
     tmpfs:
-      - /tmp:size=128m,mode=1777
+      - /tmp:size=128m,mode=0755
     environment:
       SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-change-me-in-env}
       WORKSPACES_ROOT: /workspaces
-      MPLCONFIGDIR: /tmp/matplotlib
       SANDBOX_PORT: "8080"
     volumes:
-      - ./data/workspaces:/workspaces:rw
+      - kenshio-workspaces:/workspaces:rw
     networks:
       - sandbox_net
     restart: unless-stopped
@@ -49,6 +53,7 @@ services:
 
 volumes:
   kenshio-core:
+  kenshio-workspaces:
 
 networks:
   sandbox_net:

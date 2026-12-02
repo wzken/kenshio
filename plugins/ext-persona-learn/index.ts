@@ -10,7 +10,7 @@ import {
   type WebuiRequest,
   type WebuiResponse,
   type WebuiService,
-} from '../../src/contracts.ts';
+} from '#kenshio/sdk';
 import { isUsableSample, sanitizeSample, stratifiedSample, type PersonaSample } from './sampler.ts';
 import { analyzeStyle, generateCandidate, reviewCandidate, type StyleProfile } from './learn.ts';
 

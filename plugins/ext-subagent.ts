@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { WebuiRequest, WebuiResponse } from '../src/contracts.ts';
-import { Context, writeJsonAtomic, type ChatMessage, type ChatType, type Decision, type ModelSlotValue, type PluginConfigSchema, type ToolSchema, type UnifiedMessageEvent } from '../src/contracts.ts';
+import type { WebuiRequest, WebuiResponse } from '#kenshio/sdk';
+import { Context, writeJsonAtomic, type ChatMessage, type ChatType, type Decision, type ModelSlotValue, type PluginConfigSchema, type ToolSchema, type UnifiedMessageEvent } from '#kenshio/sdk';
 
 export const name = 'ext-subagent';
 export const inject = { required: ['pipeline', 'llm', 'webui'] };
@@ -204,12 +204,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
       if (isDelegateTool(info.name) || isDelegateTool(info.spec.name)) continue;
       if (!privilegedAllowed && (isPrivilegedTool(info.name) || isPrivilegedTool(info.spec.name))) continue;
       if (info.policy?.enabled === false) continue;
-      if (!allowed.has(info.name) && !allowed.has(info.spec.name)) continue;
-      if (
-        sessionAllowed &&
-        !sessionAllowed.has(info.name) &&
-        !sessionAllowed.has(info.spec.name)
-      ) continue;
+      if (!allowed.has(info.name) || (sessionAllowed && !sessionAllowed.has(info.name))) continue;
       const effScope = info.policy?.scope ?? info.spec.scope ?? 'all';
       if (event?.chatType && effScope !== 'all' && effScope !== event.chatType) continue;
       const effAdmin = info.policy?.adminOnly ?? info.spec.adminOnly ?? false;

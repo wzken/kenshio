@@ -14,7 +14,7 @@ import {
   type ReplyContent,
   type StorageService,
   type UnifiedMessageEvent,
-} from '../../src/contracts.ts';
+} from '#kenshio/sdk';
 import {
   buildScheduledFraming,
   isValidCron,

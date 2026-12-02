@@ -1,4 +1,4 @@
-import type { MessageSegment } from '../../src/contracts.ts';
+import type { MessageSegment } from '#kenshio/sdk';
 import { lookupFaceName } from './face-names.ts';
 
 export interface ParsedComponents {

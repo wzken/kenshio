@@ -1,0 +1,144 @@
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+
+def load_module(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(f"{name}.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+server = load_module("server")
+runner = load_module("runner")
+
+
+class CoordinatorTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(server.signal, "SIGKILL", 9, create=True))
+
+    def test_capabilities_are_required_even_for_root(self):
+        with patch.object(server.os, "geteuid", return_value=0, create=True):
+            with patch.object(server.Path, "read_text", return_value="CapEff:\t0000000000000000\n"):
+                with self.assertRaisesRegex(RuntimeError, "CAP_SETUID"):
+                    server.require_runner_caps()
+            with patch.object(server.Path, "read_text", return_value="CapEff:\t00000000000000ea\n"):
+                server.require_runner_caps()
+
+    def test_nonroot_coordinator_fails_before_serving(self):
+        with patch.object(server.os, "geteuid", return_value=1000, create=True):
+            with self.assertRaisesRegex(RuntimeError, "UID 0"):
+                server.require_runner_caps()
+
+    def test_scope_identities_are_persisted_separately_and_never_reused(self):
+        with tempfile.TemporaryDirectory() as root:
+            state_root = Path(root) / ".sandbox-state"
+            state_root.mkdir()
+            scope_a = Path(root) / ("a" * 16)
+            scope_b = Path(root) / ("b" * 16)
+            with patch.object(server, "UID_STATE_ROOT", state_root):
+                with patch.object(server, "UID_STATE_FILE", state_root / "next-uid"):
+                    first = server.runner_identity(scope_a)
+                    second = server.runner_identity(scope_b)
+                    self.assertEqual(server.runner_identity(scope_a), first)
+                    self.assertNotEqual(first, second)
+                    self.assertFalse(scope_a.exists())
+                    (state_root / "next-uid").unlink()
+                    self.assertGreater(server.runner_identity(Path(root) / ("c" * 16))[0], second[0])
+
+    def test_corrupt_identity_state_fails_closed(self):
+        with tempfile.TemporaryDirectory() as root:
+            state_root = Path(root)
+            identity = state_root / ("a" * 16)
+            identity.write_text("0", encoding="ascii")
+            with patch.object(server, "UID_STATE_ROOT", state_root):
+                with self.assertRaisesRegex(RuntimeError, "out of range"):
+                    server.runner_identity(Path(root) / identity.name)
+
+    def test_workspace_acl_preserves_bot_access_without_sharing_runner_groups(self):
+        with patch.object(server, "setfacl", return_value=True) as acl:
+            self.assertTrue(server.grant_workspace(Path("scope"), 200001))
+            for call in acl.call_args_list:
+                self.assertRegex(call.args[1], r"u:1000:rw[xX]")
+                self.assertRegex(call.args[1], r"u:200001:rw[xX]")
+                self.assertIn("o::---", call.args[1])
+        command = server.runner_helper(200001, 200001, ["python3"])
+        self.assertIn("--clear-groups", command)
+        self.assertIn("--no-new-privs", command)
+
+    def test_acl_failure_prevents_execution(self):
+        with tempfile.TemporaryDirectory() as root:
+            with patch.object(server, "prepare_workspace", return_value=Path(root)):
+                with patch.object(server, "runner_identity", return_value=(200001, 200001)):
+                    with patch.object(server, "grant_workspace", return_value=False):
+                        with patch.object(server, "revoke_workspace", return_value=True):
+                            with patch.object(server.subprocess, "Popen") as execute:
+                                status, payload = server.execute_request("a" * 16, "python", "print(1)", 1)
+                                self.assertEqual(status, 500)
+                                self.assertIn("ACL", payload["error"])
+                                execute.assert_not_called()
+
+    def test_invalid_scope_cannot_prepare_a_path(self):
+        for scope in ("../other", "/tmp/other", "a" * 15, "g" * 16):
+            with self.assertRaisesRegex(ValueError, "scopeHash"):
+                server.prepare_workspace(scope)
+
+    def test_group_is_signaled_before_leader_is_reaped(self):
+        proc = Mock(pid=123)
+        proc.wait.return_value = 0
+        calls = Mock()
+        calls.attach_mock(proc.wait, "wait")
+        with patch.object(server.os, "killpg", calls.killpg, create=True):
+            with patch.object(server, "runner_processes_alive", calls.alive):
+                calls.alive.return_value = False
+                self.assertEqual(server.finish_runner(proc, 200001), 0)
+        self.assertEqual([call[0] for call in calls.mock_calls], ["killpg", "wait", "alive"])
+        calls.killpg.assert_called_once_with(123, server.signal.SIGKILL)
+        calls.alive.assert_called_once_with(200001)
+
+    def test_uncertain_process_cleanup_terminates_the_sidecar(self):
+        proc = Mock(pid=123)
+        with patch.object(server.os, "killpg", create=True):
+            with patch.object(server, "runner_processes_alive", return_value=True):
+                with patch.object(server.os, "_exit", side_effect=SystemExit) as terminate:
+                    with self.assertRaises(SystemExit):
+                        server.finish_runner(proc, 200001)
+                    terminate.assert_called_once_with(1)
+
+    def test_revoke_closes_runners_access_at_workspace_root(self):
+        with patch.object(server, "setfacl", return_value=True) as acl:
+            self.assertTrue(server.revoke_workspace(Path("scope"), 200001))
+        acl.assert_called_once_with(["scope"], "u:200001:---,d:u:200001:---,o::---")
+
+
+class RunnerTests(unittest.TestCase):
+    def test_seccomp_blocks_socket_creation_and_releases_context(self):
+        library = Mock()
+        library.seccomp_init.return_value = 123
+        library.seccomp_syscall_resolve_name.side_effect = [41, 53, 425, 112, 109]
+        library.seccomp_rule_add.return_value = 0
+        library.seccomp_load.return_value = 0
+        with patch.object(runner.ctypes, "CDLL", return_value=library):
+            runner.install_filter()
+        self.assertEqual(library.seccomp_rule_add.call_count, 5)
+        self.assertEqual([call.args[0] for call in library.seccomp_syscall_resolve_name.call_args_list],
+                         [b"socket", b"socketpair", b"io_uring_setup", b"setsid", b"setpgid"])
+        library.seccomp_release.assert_called_once_with(123)
+
+    def test_seccomp_install_failure_fails_closed(self):
+        library = Mock()
+        library.seccomp_init.return_value = 123
+        library.seccomp_syscall_resolve_name.return_value = 41
+        library.seccomp_rule_add.return_value = 0
+        library.seccomp_load.return_value = -1
+        with patch.object(runner.ctypes, "CDLL", return_value=library):
+            with self.assertRaisesRegex(RuntimeError, "activate"):
+                runner.install_filter()
+        library.seccomp_release.assert_called_once_with(123)
+
+
+if __name__ == "__main__":
+    unittest.main()

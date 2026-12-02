@@ -323,7 +323,7 @@ describe('ext-qq-sense & ext-qq-actions static constraints', () => {
       for (const re of forbidden) {
         expect(src, `${rel} matched forbidden ${re}`).not.toMatch(re);
       }
-      if (src.includes(`from '../src/contracts.ts'`) || src.includes(`from '../../src/contracts.ts'`)) contractsImports++;
+      if (src.includes(`from '#kenshio/sdk'`)) contractsImports++;
     }
     // 至少要有一个文件从内核契约导入（子模块可只依赖同目录 defs）
     expect(contractsImports).toBeGreaterThan(0);
@@ -899,10 +899,10 @@ describe('ext-qq-actions: status / send capability packs (qq_enhance gap fill)',
 
     // 管理员事件：真正调用适配器，且文本/图片被拼成消息段
     const { event } = makeEvent({ senderId: '10001' });
-    await ctx.pipeline.invokeTool('qq_send', { action: 'send_group_msg', group_id: '888001', text: '晚上开会', image: 'https://example.com/y.png' }, event);
+    await ctx.pipeline.invokeTool('qq_send', { action: 'send_group_msg', group_id: '888001', text: '晚上开会', image: 'https://1.1.1.1/y.png' }, event);
     expect(actionCalls[2]).toEqual({
       action: 'send_group_msg',
-      params: { group_id: 888001, message: [{ type: 'text', data: { text: '晚上开会' } }, { type: 'image', data: { file: 'https://example.com/y.png' } }] },
+      params: { group_id: 888001, message: [{ type: 'text', data: { text: '晚上开会' } }, { type: 'image', data: { file: 'https://1.1.1.1/y.png' } }] },
     });
 
     // 缺 text/image 时给出明确错误，而不是发空消息
@@ -1035,7 +1035,7 @@ describe('ext-qq-actions: 群文件能力包（读直通 / 写审批）', () => 
     const { event } = makeEvent({ senderId: '10001' });
     const message = [
       { type: 'text', data: { text: '看这个' } },
-      { type: 'image', data: { file: 'https://example.com/a.png' } },
+      { type: 'image', data: { file: 'https://1.1.1.1/a.png' } },
       { type: 'face', data: { id: '14' } },
     ];
     await ctx.pipeline.invokeTool('qq_send', { action: 'send_group_msg', message }, event);

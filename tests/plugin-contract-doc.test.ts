@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 /**
- * 契约文档新鲜度：`docs/PLUGIN-CONTRACT.md` 必须与 `src/contracts.ts` 同步。
+ * 契约文档新鲜度：`docs/PLUGIN-CONTRACT.md` 必须与 `src/sdk.ts` 同步。
  *
  * 背景：给大模型/新接手者看的契约文档如果手写，几轮之后一定腐烂；
  * 这里让 `scripts/gen-plugin-contract.mjs` 从 AST 生成，再由本测试兜住"改了契约忘了更新文档"。
@@ -14,7 +14,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const DOC = path.join(REPO_ROOT, 'docs', 'PLUGIN-CONTRACT.md');
 
 describe('plugin contract doc', () => {
-  it('is in sync with src/contracts.ts', () => {
+  it('is in sync with src/sdk.ts', () => {
     expect(fs.existsSync(DOC), '缺少 docs/PLUGIN-CONTRACT.md，请运行 npm run docs:contract').toBe(true);
     let ok = true;
     let stderr = '';
@@ -29,7 +29,7 @@ describe('plugin contract doc', () => {
 
   it('covers every service and event exposed to plugins', () => {
     const doc = fs.readFileSync(DOC, 'utf8');
-    for (const must of ['ctx.pipeline', 'registerTool', 'bot/message-observe', 'bot/prepare-context', 'tools/pre-execute']) {
+    for (const must of ['#kenshio/sdk', 'ctx.pipeline', 'registerTool', 'bot/message-observe', 'bot/prepare-context', 'tools/pre-execute', 'tools/guard']) {
       expect(doc, `契约速查缺少 ${must}`).toContain(must);
     }
   });

@@ -8,7 +8,7 @@ import {
   type PipelineRequest,
   type PluginConfigSchema,
   type TraceRecord,
-} from '../src/contracts.ts';
+} from '#kenshio/sdk';
 
 export const name = 'ext-observability';
 export const inject = { required: ['pipeline', 'webui', 'storage'] };

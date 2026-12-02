@@ -469,12 +469,8 @@ export async function importPluginDirectory(
   if (!fs.existsSync(path.join(srcDir, 'index.ts'))) {
     throw new Error(`Plugin directory "${id}" has no index.ts`);
   }
-  // 副本目录必须与被复制插件**同深度**（plugins/<X>/），否则子模块里的相对导入会失效：
-  // 插件约定从 `../../src/contracts.ts` 引内核（plugins/<id>/store.ts → 仓库根）。
-  // 若复制到 plugins/.cache/<id>/<nonce>/，同一句就会指向 plugins/.cache/src/... 而报错。
-  // 副本必须和源插件**同深度**（都在 plugins/ 下第一层），否则 `../../src/contracts.ts`
-  // 会解析到 plugins/src 而报「Cannot find module」。以 `.` 开头命名，发现器会忽略它
-  // （listPluginTargets 直接跳过点开头的条目），不会被当成新插件。
+  // 暂存副本留在当前包内，确保 #kenshio/sdk 使用根 package.json 的 imports 映射。
+  // 以 `.` 开头命名，发现器会忽略它（listPluginTargets 跳过点开头的条目）。
   const cacheRoot = pluginsDir;
   const copyPrefix = `.copy-${id}-`;
   const destDir = path.join(cacheRoot, `${copyPrefix}${Date.now()}_${nonce}`);

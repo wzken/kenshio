@@ -1,4 +1,4 @@
-import type { StorageService } from '../../src/contracts.ts';
+import type { StorageService } from '#kenshio/sdk';
 import type { ServiceId } from './budget.ts';
 import { callsSince, costSince, successCallsSince, summarizeUsage, type UsageSummary } from './budget.ts';
 import type { SearchAttempt } from './router.ts';

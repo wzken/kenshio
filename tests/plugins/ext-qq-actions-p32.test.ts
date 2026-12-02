@@ -359,6 +359,8 @@ describe('P3.2 params, controlled media & protocol dialect', () => {
 
     expect(await assertControlledMedia(local, roots, resolvePublicHost)).toBe(fs.realpathSync(local));
     expect(await assertControlledMedia('https://example.com/a.png', roots, resolvePublicHost)).toBe('https://example.com/a.png');
+    expect(await assertControlledMedia('https://8.8.8.8/a.png', roots, resolveLoopbackHost)).toBe('https://8.8.8.8/a.png');
+    await expect(assertControlledMedia('http://8.8.8/a.png', roots, resolvePublicHost)).rejects.toThrow(/公开地址/);
     await expect(assertControlledMedia(outside, roots)).rejects.toThrow(/不在工作区/);
     await expect(assertControlledMedia('http://127.0.0.1/a.png', roots)).rejects.toThrow(/公开地址/);
     await expect(assertControlledMedia('http://localhost/a.png', roots)).rejects.toThrow(/公开地址/);

@@ -13,7 +13,7 @@ import {
   type WebuiRequest,
   type WebuiResponse,
   type WebuiService,
-} from '../../src/contracts.ts';
+} from '#kenshio/sdk';
 import { BLOCK_START, lineDiff, writeBlock } from './block.ts';
 
 interface EvolutionSnapshot {
@@ -164,7 +164,7 @@ export async function decideCognitive(
   }
 }
 
-function proposalView(store: PersonaStore, record: import('../../src/contracts.ts').PersonaEvolutionRecord): Record<string, unknown> {
+function proposalView(store: PersonaStore, record: import('#kenshio/sdk').PersonaEvolutionRecord): Record<string, unknown> {
   const persona = store.get(record.personaId);
   return {
     ...record,
@@ -181,7 +181,7 @@ function proposalView(store: PersonaStore, record: import('../../src/contracts.t
 function proposalRecord(
   store: PersonaStore,
   input: { personaId?: string; block: string; goal?: string; maxBlockChars: number },
-): { ok: true; record: import('../../src/contracts.ts').PersonaEvolutionRecord } | { ok: false; error: string } {
+): { ok: true; record: import('#kenshio/sdk').PersonaEvolutionRecord } | { ok: false; error: string } {
   const personas = store.list();
   if (personas.length === 0) return { ok: false, error: '还没有创建过人格，请先在「人格设定」保存一个人格。' };
   const persona = input.personaId ? store.get(input.personaId) : personas[0]!;

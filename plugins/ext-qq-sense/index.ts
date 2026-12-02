@@ -14,7 +14,7 @@ import {
   type WebuiRequest,
   type WebuiResponse,
   type WebuiService,
-} from '../../src/contracts.ts';
+} from '#kenshio/sdk';
 import { parseComponents } from './parser.ts';
 
 const escapeXml = (value: string): string =>

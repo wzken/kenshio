@@ -9,7 +9,7 @@ import {
   type ToolInfo,
   type ToolPolicy,
   type WebuiResponse,
-} from '../src/contracts.ts';
+} from '#kenshio/sdk';
 
 export const name = 'ext-command-mgr';
 export const inject = { required: ['pipeline', 'webui'] };

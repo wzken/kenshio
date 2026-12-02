@@ -253,7 +253,7 @@ describe('v2.1.5 qq-sense 注入、冷却与 Milky 一致性', () => {
       expect(decision.decidedBy.allowedTools).toBe('ext-qq-sense');
     }
 
-    const pokeDecision: Decision = { allowedTools: ['qq_group'], decidedBy: {} };
+    const pokeDecision: Decision = { decidedBy: {} };
     await ctx.pipeline.runTurnRules({
       event: { synthetic: true, platform: 'onebot', raw: { __qqNoticeKind: 'poke' } } as unknown as UnifiedMessageEvent,
       decision: pokeDecision,

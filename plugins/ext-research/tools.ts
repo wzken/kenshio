@@ -3,7 +3,7 @@ import { lookup } from 'node:dns/promises';
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
-import type { Context, LlmService, ModelSlotValue, UnifiedMessageEvent } from '../../src/contracts.ts';
+import type { Context, LlmService, ModelSlotValue, UnifiedMessageEvent } from '#kenshio/sdk';
 import type { ResearchSettings } from './config.ts';
 import { SERVICE_LABELS } from './budget.ts';
 import type { SearchHit } from './providers.ts';

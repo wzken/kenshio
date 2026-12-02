@@ -27,6 +27,7 @@ services:
       KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-change-me-in-env}
     volumes:
       - ./data:/app/data
+      - kenshio-workspaces:/app/data/workspaces
       - ./plugins:/app/plugins
       - kenshio-core:/app/core
     ports:
@@ -38,8 +39,8 @@ services:
       # 与 sandbox 共享的隔离内网：只用于 http://sandbox:8080，不提供公网出口。
       - sandbox_net
 
-  # 隔离沙箱 Sidecar：只连 internal 网络、只挂 data/workspaces，无密钥、无公网。
-  # 首次启动前请确保宿主目录可写：mkdir -p data/workspaces && chown -R 1000:1000 data/workspaces
+  # Linux 命名卷保留 POSIX ACL，兼容 Windows/macOS Docker Desktop。
+  # 协调器仅持 UID 切换、ACL 清理和进程终止能力，脚本使用独立 UID 与禁网 seccomp。
   sandbox:
     build:
       context: ./docker/sandbox
@@ -47,7 +48,8 @@ services:
     image: kenshio/sandbox:latest
     init: true
     read_only: true
-    user: "1000:1000"
+    user: "0:0"
+    ipc: none
     mem_limit: 512m
     cpus: "1.0"
     pids_limit: 64
@@ -56,18 +58,19 @@ services:
     cap_add:
       - SETUID
       - SETGID
+      - DAC_OVERRIDE
+      - FOWNER
+      - KILL
     security_opt:
       - no-new-privileges:true
     tmpfs:
-      - /tmp:size=128m,mode=1777
+      - /tmp:size=128m,mode=0755
     environment:
       SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-change-me-in-env}
       WORKSPACES_ROOT: /workspaces
-      MPLCONFIGDIR: /tmp/matplotlib
       SANDBOX_PORT: "8080"
     volumes:
-      # 唯一挂载：与 bot 共享的会话工作区。绝不挂 data/ 根或 plugins/。
-      - ./data/workspaces:/workspaces:rw
+      - kenshio-workspaces:/workspaces:rw
     networks:
       - sandbox_net
     restart: unless-stopped
@@ -81,3 +84,4 @@ networks:
 
 volumes:
   kenshio-core:
+  kenshio-workspaces:

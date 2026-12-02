@@ -1,14 +1,13 @@
-import type { Context, ReplyContent, UnifiedMessageEvent } from '../contracts.ts';
+import type { Context, ReplyContent, ToolDecision, UnifiedMessageEvent } from '../contracts.ts';
 import { HookTimeoutError } from './reply-format.ts';
 import type { RegisteredToolEntry } from './tool-registry.ts';
 
 /**
- * 工具拦截链的事件桥：把 `tools/pre-execute` / `tools/post-execute` 事件转成
- * ToolRegistry 需要的钩子。
+ * 工具拦截链的事件桥。`tools/guard` 通过 Cordis bail 收集首个同步拒绝，
+ * 通过后才进入支持异步审批的 `tools/pre-execute`。
  *
  * 语义（与 DSH 的拦截 waterfall 对齐，但保持 Cordis `dispatch('serial')` 的既有写法）：
- * - 按注册顺序询问监听器，**首个非空决策生效**；
- * - 前置：`allow` 放行、`deny` 拒绝并把 reason 回填给模型、`ask` 在无审批通道时按拒绝处理（fail-closed）；
+ * - 前置：任何 `deny` 都拒绝。`ask` 只有获得一次性审批才可继续；
  * - 后置：`block` 用纠错反馈替换结果，模型不会看到原始输出；
  * - 前置监听器抛错/超时：fail-closed；后置监听器抛错：保留原结果并记录日志；
  * - 前置、审批、后置都接受调用方 signal，`/stop` 等取消可立即打断等待。
@@ -28,6 +27,7 @@ function withAbortableTimeout<T>(
 ): Promise<T> {
   if (signal?.aborted) return Promise.reject(cancellationError());
   return new Promise<T>((resolve, reject) => {
+    const startedAt = performance.now();
     let settled = false;
     const cleanup = (): void => {
       clearTimeout(timer);
@@ -46,9 +46,15 @@ function withAbortableTimeout<T>(
     );
     signal?.addEventListener('abort', onAbort, { once: true });
     Promise.resolve()
-      .then(fn)
+      .then(() => {
+        if (settled) throw cancellationError();
+        return fn();
+      })
       .then(
-        (value) => finish(() => resolve(value)),
+        (value) => finish(() => {
+          if (performance.now() - startedAt >= timeoutMs) reject(new HookTimeoutError(label, timeoutMs));
+          else resolve(value);
+        }),
         (error: unknown) => finish(() => reject(error)),
       );
   });
@@ -62,18 +68,35 @@ export async function runToolPreHooks(
   event?: UnifiedMessageEvent,
   signal?: AbortSignal,
 ): Promise<{ deny?: string } | void> {
+  if (signal?.aborted) throw cancellationError();
   const exec = { toolName: entry.exposedName, plugin: entry.plugin, args, event, signal };
+  const startedAt = performance.now();
+  const veto = ctx.bail('tools/guard', exec);
+  if (veto !== undefined && typeof veto.deny !== 'string') {
+    // Cordis bail is synchronous. A Promise from a JavaScript plugin must not
+    // conceal subsequent guards, including when it eventually abstains.
+    void Promise.resolve(veto).catch(() => {});
+    throw new Error('tools/guard 必须同步返回拒绝或 undefined');
+  }
+  if (performance.now() - startedAt >= hookTimeoutMs) {
+    throw new HookTimeoutError('tools/guard', hookTimeoutMs);
+  }
+  if (signal?.aborted) throw cancellationError();
+  if (veto) return veto;
+
   const callbacks = ctx.events.dispatch('serial', ['tools/pre-execute', exec]);
   for (const cb of callbacks) {
-    const decision = await withAbortableTimeout(
+    const decision: ToolDecision | undefined = await withAbortableTimeout(
       'tools/pre-execute',
       hookTimeoutMs,
       signal,
       () => cb(exec),
     );
-    if (!decision) continue;
-    if (decision.kind === 'allow') return;
-    if (decision.kind === 'deny') return { deny: decision.reason };
+    if (decision === undefined || decision?.kind === 'allow') continue;
+    if (decision?.kind === 'deny' && typeof decision.reason === 'string') return { deny: decision.reason };
+    if (decision?.kind !== 'ask' || (decision.reason !== undefined && typeof decision.reason !== 'string')) {
+      throw new Error('tools/pre-execute 返回无效决策');
+    }
     // ask：交给审批 seam；只有 allowed-once 才继续，其余一律拒绝（fail-closed）
     const approval = ctx.get('approval');
     if (!approval) {
@@ -86,7 +109,7 @@ export async function runToolPreHooks(
       sessionId: event?.sessionId,
       requesterId: event?.senderId,
     }, signal);
-    if (outcome === 'allowed-once') return;
+    if (outcome === 'allowed-once') continue;
     const reasonMap: Record<string, string> = {
       rejected: '审批被拒绝',
       cancelled: '审批超时或被撤回',

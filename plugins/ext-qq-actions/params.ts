@@ -6,7 +6,7 @@ import {
   resolveHostAddresses,
   type Context,
   type UnifiedMessageEvent,
-} from '../../src/contracts.ts';
+} from '#kenshio/sdk';
 import { pagedRequestCount, reqId, toInt32, toNum, type Dialect } from './defs.ts';
 
 // ---------------------------------------------------------------------------
@@ -69,11 +69,15 @@ async function isPublicHttpUrl(raw: string, resolveHosts: HostAddressResolver): 
   if (bareHost.endsWith('.localhost') || bareHost.endsWith('.local') || bareHost.endsWith('.internal')) {
     return false;
   }
-  if (!bareHost.includes('.') && !isIpLiteral(bareHost)) return false;
-  // 十进制/十六进制整数主机是实现相关的私网绕过写法。
-  if (/^(?:0x[0-9a-f]+|\d+)$/i.test(bareHost)) return false;
-  if (bareHost.split('.').every((part) => /^(?:0x[0-9a-f]+|\d+)$/i.test(part))) return false;
-  if (isIpLiteral(bareHost)) return !isPrivateAddress(bareHost);
+  if (isIpLiteral(bareHost)) {
+    if (isPrivateAddress(bareHost)) return false;
+    if (bareHost.includes(':')) return true;
+    // OneBot receives the original URL. Require canonical IPv4 to avoid
+    // disagreements with its URL parser over octal or short IPv4 forms.
+    const originalHost = /^https?:\/\/([\d.]+)(?=[:/?#]|$)/i.exec(raw)?.[1];
+    return originalHost === bareHost;
+  }
+  if (!bareHost.includes('.')) return false;
   let addresses: readonly string[];
   try {
     addresses = await resolveHosts(bareHost);

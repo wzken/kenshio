@@ -1,4 +1,4 @@
-import type { Context, UnifiedMessageEvent } from '../../src/contracts.ts';
+import type { Context, UnifiedMessageEvent } from '#kenshio/sdk';
 import { ADMIN_DIRECT, HIGH_RISK } from './defs.ts';
 import { isSafeStructuredMessage } from './params.ts';
 import { checkTargetBinding, type PermissionTarget } from './target.ts';

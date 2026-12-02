@@ -5,7 +5,7 @@ import {
   type Context,
   type PlatformManager,
   type UnifiedMessageEvent,
-} from '../../src/contracts.ts';
+} from '#kenshio/sdk';
 import { fmtRes, toNum, type AuditEntry, type PendingOp } from './defs.ts';
 import {
   checkMessageOwnership,

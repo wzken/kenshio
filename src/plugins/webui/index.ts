@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { MEDIA_ROUTES } from '../../studio/media-api.ts';
 import { Context, Service, type ExtPage, type PluginConfigSchema, type WebuiRequest, type WebuiService } from '../../contracts.ts';
 import {
   compileRoute, handleApiRequest, sendJson,
@@ -82,7 +83,9 @@ const AUTH_DISABLED_WRITE_ERROR = '当前处于无鉴权模式，已禁止写操
 const AUTH_DISABLED_READ_ERROR = '当前处于无鉴权模式，已禁止访问高敏感接口';
 
 function authDisabledRejection(method: string, pathname: string): string | undefined {
-  if (AUTH_DISABLED_SENSITIVE_READS.some((pattern) => pattern.test(pathname))) {
+  // For the deny check only, also recognize sensitive paths with encoded separators.
+  const policyPath = pathname.replace(/%2f|%5c/gi, '/').replace(/\/{2,}/g, '/').replace(/\/$/, '');
+  if (AUTH_DISABLED_SENSITIVE_READS.some((pattern) => pattern.test(pathname) || pattern.test(policyPath))) {
     return AUTH_DISABLED_READ_ERROR;
   }
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return undefined;
@@ -103,18 +106,21 @@ function allowsNonJsonBody(
   pathname: string,
   routes: readonly RegisteredRoute[],
 ): boolean {
-  if (pathname === '/api/media/import' || pathname === '/api/media/upload') return true;
   if (!isUploadContentType(req)) return false;
+  if (MEDIA_ROUTES.some((route) => route.streamUpload && route.method === method && route.path === pathname)) {
+    return true;
+  }
   const extMatch = pathname.match(/^\/api\/ext\/([^/]+)(\/.*)?$/);
   if (!extMatch) return false;
   const plugin = extMatch[1];
   const actualSegments = normalizeRouteSegments(extMatch[2] ?? '/');
-  return routes.some(
+  const route = routes.find(
     (route) =>
       route.plugin === plugin &&
       route.method === method &&
       matchRoute(route.segments, actualSegments) !== undefined,
   );
+  return route?.streamUpload === true;
 }
 
 function sendText(res: http.ServerResponse, status: number, body: string): void {
@@ -484,8 +490,9 @@ class WebuiServiceImpl extends Service implements WebuiService {
       }
 
       // 所有 `/api/*` 已通过同一 Carrier 门禁；子模块只负责自己的路由分发。
-      if (await handleModelsRoutes(apiCtx, req, res, urlObj, urlObj.pathname)) return;
-      await handleApiRequest(apiCtx, req, res, urlObj, urlObj.pathname);
+      urlObj.pathname = pathname;
+      if (await handleModelsRoutes(apiCtx, req, res, urlObj, pathname)) return;
+      await handleApiRequest(apiCtx, req, res, urlObj, pathname);
       return;
     }
     if (req.headers['x-kenshio-ext-plugin'] !== undefined) {

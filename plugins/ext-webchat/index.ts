@@ -21,7 +21,7 @@ import {
   type UnifiedMessageEvent,
   type WebuiResponse,
   writeJsonAtomic,
-} from '../../src/contracts.ts';
+} from '#kenshio/sdk';
 
 export const name = 'ext-webchat';
 export const inject = { required: ['pipeline', 'webui'] };

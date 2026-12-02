@@ -129,8 +129,8 @@ function checkIdentity(scenario, where) {
   }
 
   const script = scenario.setup?.llmScript;
-  if (!Array.isArray(script) || script.length === 0) {
-    issues.push(`${where}: setup.llmScript 必须是非空数组（否则跑器只会得到空回复）`);
+  if (!Array.isArray(script)) {
+    issues.push(`${where}: setup.llmScript 必须是数组（空数组断言不应调用模型）`);
   }
   if (scenario.tier === 'proactive' && !scenario.setup?.time) {
     issues.push(`${where}: proactive 场景必须给 setup.time`);

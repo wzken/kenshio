@@ -1,9 +1,7 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runScenarioOnEngine } from './engine-harness.ts';
+import { KNOWN_SCENARIO_PLUGINS, runScenarioOnEngine } from './engine-harness.ts';
 import { loadCorpus } from './scenario.ts';
+import { evaluateScenario } from './metrics.ts';
 import type {
   EvalScenario,
   Runner,
@@ -13,15 +11,9 @@ import type {
 
 export const DEFAULT_SCENARIO_TIMEOUT_MS = 30_000;
 export const DEFAULT_CORPUS_DIR = fileURLToPath(new URL('../../eval/corpus', import.meta.url));
-const TEMP_PREFIX = 'kenshio-eval-run-';
-const KNOWN_SCENARIO_PLUGINS = new Set<string>();
+export { KNOWN_SCENARIO_PLUGINS } from './engine-harness.ts';
 
 export interface RunnerOptions {
-  /**
-   * 模拟时钟（保留签名兼容旧调用点）。真实引擎跑器以墙钟计时；
-   * 场景内所有“当前时间”由 `setup.time` 或真实时间决定。
-   */
-  now?: () => number;
   /** 单场景**真实**超时（毫秒）：到点 abort 在途回合并记 ScenarioRun.error。 */
   timeoutMs?: number;
   corpusDir?: string;
@@ -103,9 +95,43 @@ export function createRunner(options: RunnerOptions = {}): Runner {
   return new EngineEvalRunner(options);
 }
 
-/** 兼容旧测试对临时目录隔离的观测：真实引擎跑器使用内存库，不落临时目录。 */
-export function evalTempDirs(): string[] {
-  return fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith(TEMP_PREFIX)).sort();
+export interface ScenarioResult {
+  scenarioId: string;
+  passed: boolean;
+  checks: number;
+  failed: number;
+  skipped: number;
+  detail?: string;
 }
 
-void path;
+export interface ParityReport {
+  total: number;
+  passed: number;
+  failed: number;
+  skipped: number;
+  scenarios: ScenarioResult[];
+}
+
+export async function runParity(scenarios: readonly EvalScenario[]): Promise<ParityReport> {
+  const runner = createRunner();
+  const results: ScenarioResult[] = [];
+  for (const scenario of scenarios) {
+    const run = await runner.runScenario(scenario);
+    const evaluated = await evaluateScenario(scenario, run);
+    results.push({
+      scenarioId: scenario.id,
+      passed: evaluated.passed,
+      checks: evaluated.checks.length,
+      failed: evaluated.checks.filter((check) => check.status === 'fail').length,
+      skipped: evaluated.checks.filter((check) => check.status === 'skip').length,
+      ...(run.error ? { detail: run.error } : {}),
+    });
+  }
+  return {
+    total: results.length,
+    passed: results.filter((result) => result.passed).length,
+    failed: results.filter((result) => !result.passed).length,
+    skipped: results.reduce((sum, result) => sum + result.skipped, 0),
+    scenarios: results,
+  };
+}

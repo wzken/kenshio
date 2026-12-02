@@ -32,7 +32,7 @@ describe('LIVE 媒体富化', () => {
     await h.send(groupEvent({
       text: '看我的猫',
       messageId: 'm-media',
-      images: [{ url: 'https://example.com/cat.png' }],
+      images: [{ url: 'https://1.1.1.1/cat.png' }],
     }));
 
     const asset = h.db.prepare('SELECT sha256, role, visibility, scope_key, caption, enriched_text FROM media_assets').get() as {
@@ -68,7 +68,7 @@ describe('LIVE 媒体富化', () => {
     await h.send(groupEvent({
       text: '还是看猫',
       messageId: 'm-media-fail',
-      images: [{ url: 'https://example.com/cat2.png' }],
+      images: [{ url: 'https://1.1.1.1/cat2.png' }],
       reply: async (content) => { replies.push(content); },
     }));
 
@@ -88,7 +88,7 @@ describe('LIVE 媒体富化', () => {
     await h.send(groupEvent({
       text: '听一下这条语音',
       messageId: 'm-voice-ok',
-      audios: [{ url: 'https://example.com/voice.wav' }],
+      audios: [{ url: 'https://1.1.1.1/voice.wav' }],
     }));
 
     expect(h.llm.transcribeCalls).toHaveLength(1);
@@ -144,7 +144,7 @@ describe('LIVE 媒体富化', () => {
       await h.send(groupEvent({
         text: '语音但没配 ASR',
         messageId: 'm-voice-no-asr',
-        audios: [{ url: 'https://example.com/voice.wav' }],
+        audios: [{ url: 'https://1.1.1.1/voice.wav' }],
       }));
 
       expect(h.llm.transcribeCalls).toHaveLength(1);
@@ -175,7 +175,7 @@ describe('LIVE 媒体富化', () => {
     await h.send(groupEvent({
       text: '语音上游失败',
       messageId: 'm-voice-500',
-      audios: [{ url: 'https://example.com/voice.wav' }],
+      audios: [{ url: 'https://1.1.1.1/voice.wav' }],
     }));
 
     expect(h.llm.transcribeCalls).toHaveLength(1);
@@ -202,7 +202,7 @@ describe('LIVE 媒体富化', () => {
     await h.send(groupEvent({
       text: '空转写语音',
       messageId: 'm-voice-empty',
-      audios: [{ url: 'https://example.com/voice.wav' }],
+      audios: [{ url: 'https://1.1.1.1/voice.wav' }],
     }));
 
     expect(h.llm.transcribeCalls).toHaveLength(1);
@@ -231,7 +231,7 @@ describe('LIVE 媒体富化', () => {
     await bad.send(groupEvent({
       text: '畸形语音',
       messageId: 'm-voice-bad',
-      audios: [{ url: 'https://example.com/bad.wav' }],
+      audios: [{ url: 'https://1.1.1.1/bad.wav' }],
     }));
     expect(bad.llm.transcribeCalls).toHaveLength(0);
     const badUtterance = atomRows(bad.db, 'qq:group:100').find((row) => row.content.includes('畸形语音'))!;
@@ -247,7 +247,7 @@ describe('LIVE 媒体富化', () => {
     await silk.send(groupEvent({
       text: 'SILK 语音',
       messageId: 'm-voice-silk',
-      audios: [{ url: 'https://example.com/voice.silk' }],
+      audios: [{ url: 'https://1.1.1.1/voice.silk' }],
     }));
     expect(silk.llm.transcribeCalls).toHaveLength(0);
     const silkUtterance = atomRows(silk.db, 'qq:group:100').find((row) => row.content.includes('SILK 语音'))!;

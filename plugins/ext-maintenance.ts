@@ -9,7 +9,7 @@ import {
   writeJsonAtomic,
   type PluginConfigSchema,
   type WebuiResponse,
-} from '../src/contracts.ts';
+} from '#kenshio/sdk';
 
 export const name = 'ext-maintenance';
 export const inject = { required: ['webui', 'storage'], optional: ['lifecycle', 'pluginManager'] };

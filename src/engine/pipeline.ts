@@ -30,7 +30,7 @@ export const inject: string[] = [];
 export type PipelinePluginConfig = Partial<PipelineRuntimeConfig>;
 
 /** 由插件配置决定、参与本轮决策的受控字段。 */
-const TURN_ROUTING_FIELDS = ['model', 'personaId', 'systemPrompt', 'allowedTools'] as const;
+const TURN_ROUTING_FIELDS = ['model', 'personaId', 'systemPrompt'] as const;
 
 export const schema: PluginConfigSchema = {
   title: '消息流水线',
@@ -332,9 +332,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
     const allowedTools = Array.isArray(decision.allowedTools)
       ? new Set(decision.allowedTools)
       : undefined;
-    const allowedBySession = !allowedTools ||
-      allowedTools.has(view.entry.exposedName) ||
-      allowedTools.has(view.entry.spec.name);
+    const allowedBySession = !allowedTools || allowedTools.has(view.entry.exposedName);
     if (halted || decision.abort || !allowedBySession) {
       try {
         await event.reply('拒绝执行：这个指令已在当前会话策略中禁用。');
@@ -359,7 +357,8 @@ class PipelineServiceImpl extends Service implements PipelineService {
   }
 
   /**
-   * 执行已注册回合规则：字段「首个写入者锁定」，规则异常/超时只跳过该规则。
+   * 模型、人格和系统提示采用首个写入值，工具白名单取所有限制的交集。
+   * 规则异常或超时只跳过该规则。
    * 返回 halt 原因（无则 undefined）。
    */
   async runTurnRules(req: PipelineRequest): Promise<string | undefined> {
@@ -380,6 +379,13 @@ class PipelineServiceImpl extends Service implements PipelineService {
         decision.abort = true;
         decision.decidedBy.abort ??= rule.id;
         continue;
+      }
+      if (Array.isArray(routing.allowedTools)) {
+        const allowed = new Set(routing.allowedTools);
+        decision.allowedTools = decision.allowedTools
+          ? [...new Set(decision.allowedTools)].filter((name) => allowed.has(name))
+          : [...allowed];
+        decision.decidedBy.allowedTools ??= rule.id;
       }
       for (const field of TURN_ROUTING_FIELDS) {
         const value = routing[field];

@@ -44,16 +44,16 @@ eval/
 - `source`：`replay`（来自真实聊天的脱敏重放）或 `synthetic`（手工构造）。
 - `turns` 至少 1 条；只有最后一轮参与默认断言；`replyIncludes` 长度 = `turns` 长度时逐轮断言。
 - `expect` 至少有 1 个检查项；`silence: true` 表示所有轮都不该有回复，优先级高于 `shouldReply`。
-- **`setup.llmScript` 必须非空**：跑器用脚本化模型输出保证确定性；没有脚本时模型没有输出，场景会被判成「该回却沉默」。
-  - 每个 `{ "text": "..." }` 对应一次 `llm.chat` 调用；
-  - `{ "toolCalls": [{ "name": "web_search", "args": {...} }] }` 表示模型决定调用工具，工具执行后会继续消费下一段脚本，`[{toolCalls}, {text}]` 就是「先调工具、再回复」；
-  - 工具失败可用 `args: { "__fail": true }` 模拟（跑器会观测到 `ok: false`，然后继续消费下一段脚本）。
+- `setup.llmScript` 按实际模型调用顺序填写。脚本耗尽或有步骤未消费时，场景报告错误。门控在模型调用前终止的场景可省略脚本。
+  - `{ "text": "..." }` 回复文本。`{ "toolCalls": [{ "name": "web_search", "args": {...} }] }` 发起工具调用，下一次模型请求消费下一步。
+  - `{ "type": "throw", "code": "CONTEXT_OVERFLOW" }` 注入模型错误。`{ "type": "hang" }` 等待超时或取消。
+  - `{{fromRequest:<regex>}}` 从真实请求提取动态参数。模拟工具可通过 `args: { "__fail": true }` 注入失败。
 - **`proactive` 场景必须给 `setup.time`**（ISO 时间，模拟「当前时间」）；`turns[].waitMs` 用于推进模拟时钟（冷却/连聊窗口）。
 - `memory` 场景用 `setup.memories` 播种记忆，用 `expect.memoryRecall` 断言召回：
   - `expectContains` 必须 100% 出现在召回文本里才算通过；
   - `mustNotContain` 命中即隐私墙失败；
   - `scopeKey` 缺省取 `session.sessionId`，建议显式写 `group:gNN` / `private:uNN`，`visibility` 取 `group_shared` / `private`。
-- 跑器装配的是真实 v2 内核（账本/隐私墙/召回/Actor/TurnRunner），只挂载 `setup.llmScript` 里出现的工具作为确定性替身；`setup.plugins` 当前白名单为空（仅核心插件默认加载），写未知 id 会直接报错。
+- 跑器装配账本、隐私墙、召回、Actor、TurnRunner 和真实内置工具。脚本中出现的其他工具使用确定性替身。`setup.plugins` 支持 `approval`、`governance`，未知 id 会报错。
 - 门控配置经 `setup.pluginConfigs` 映射到真实配置：`pipeline.blockedWords`（SafetyGate）、`chat-gate`（groupBlacklist/groupWhitelist/cooldownMs/sameSenderWindowMs）、`governance.strangerMaxRepliesPerDay`（陌生私聊日限）。v2 唤醒门控没有 v1 的 `wakeWords`。
 - 跑器**不读 `expect` 构造观测**：缺失能力会真实失败并记录在 `eval/baseline.json`（当前 15 个已记录缺口），详见 `docs/architecture/EVAL-SYSTEM.md`。
 - 工具策略：`allowedTools` 是白名单（有调用则必须 ⊆ 白名单；未调用也算通过），`forbiddenTools` 是黑名单（调用即失败）。「必须先调用某工具」暂不支持，请用 `replyIncludes`/`judge` 断言效果。
