@@ -77,3 +77,96 @@ jobs:
 
       - name: Core release smoke build
         run: npm run release:core -- --version 0.0.0-ci --out dist/ci --dry-run
+
+  docker-sandbox:
+    name: Docker sandbox smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      COMPOSE_FILE: docker-compose.yml
+      COMPOSE_PROJECT_NAME: kenshio-sandbox-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run sandbox Python unit tests
+        run: python3 -B -m unittest discover -s docker/sandbox -p test_server.py -v
+
+      - name: Generate a disposable sandbox token
+        id: sandbox-token
+        shell: bash
+        run: |
+          token=$(openssl rand -hex 32)
+          echo "::add-mask::$token"
+          echo "KENSHIO_SANDBOX_TOKEN=$token" >> "$GITHUB_ENV"
+
+      - name: Start the sandbox service and wait for health
+        run: docker compose up -d --build --wait --wait-timeout 90 sandbox
+
+      - name: Check authentication and workspace execution
+        run: |
+          docker compose exec -T sandbox python3 - <<'PY'
+          import http.client
+          import json
+          import os
+
+          token = os.environ["SANDBOX_TOKEN"]
+          first_scope = "a" * 16
+          second_scope = "b" * 16
+
+          def request(method, path, body=None, authenticated=False):
+              headers = {"Content-Type": "application/json"}
+              if authenticated:
+                  headers["Authorization"] = f"Bearer {token}"
+              connection = http.client.HTTPConnection("127.0.0.1", 8080, timeout=15)
+              try:
+                  connection.request(method, path, body, headers)
+                  response = connection.getresponse()
+                  return response.status, json.load(response)
+              finally:
+                  connection.close()
+
+          def execute(scope, language, code, authenticated=True):
+              payload = json.dumps({
+                  "scopeHash": scope, "language": language, "code": code, "timeoutSec": 5,
+              })
+              return request("POST", "/exec", payload, authenticated)
+
+          health = request("GET", "/health")
+          assert health == (200, {"ok": True}), health
+          denied = execute(first_scope, "python", "print('smoke')", authenticated=False)
+          assert denied == (401, {"error": "unauthorized"}), denied
+
+          status, created = execute(
+              first_scope, "bash", "set -e\nprintf smoke > smoke.txt\nprintf '%s\\n' \"$EUID\"",
+          )
+          assert status == 200 and created["ok"], (status, created)
+          assert {"path": "smoke.txt", "size": 5} in created["changedFiles"], created
+          first_uid = int(created["stdout"])
+          assert first_uid > 0, first_uid
+
+          status, other = execute(second_scope, "python", "import os\nprint(os.geteuid())")
+          assert status == 200 and other["ok"], (status, other)
+          second_uid = int(other["stdout"])
+          assert second_uid > 0 and second_uid != first_uid, (first_uid, second_uid)
+
+          status, read = execute(first_scope, "python", """
+          import os
+          from pathlib import Path
+
+          file = Path('smoke.txt')
+          assert file.is_file()
+          print(os.geteuid())
+          print(file.read_text())
+          """)
+          assert status == 200 and read["ok"], (status, read)
+          assert read["stdout"].splitlines() == [str(first_uid), "smoke"], read
+          PY
+
+      - name: Show sandbox logs on failure
+        if: failure() && steps.sandbox-token.outcome == 'success'
+        run: docker compose logs --no-color sandbox
+
+      - name: Remove the smoke test project and its volumes
+        if: always() && steps.sandbox-token.outcome == 'success'
+        run: docker compose down --volumes

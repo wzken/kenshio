@@ -81,6 +81,15 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export function stateAfterChildFailure(state, exitCode, signal, uptimeMs, healthyTimerFired) {
+  const healthy = healthyTimerFired || uptimeMs >= HEALTHY_UPTIME_MS;
+  if (exitCode === 42 && !signal && healthy) {
+    return { ...markHealthy(state), safeMode: false };
+  }
+  const next = healthy ? markHealthy(state) : state;
+  return { ...next, crashCount: next.crashCount + 1 };
+}
+
 async function runSupervisor() {
   ensureRuntimeDirs();
   let state = normalizeState(loadState());
@@ -160,18 +169,11 @@ async function runSupervisor() {
       continue;
     }
 
-    if (exitCode === 42 && !signal) {
-      // 42 = 优雅重启：健康进程立即重启；启动窗口内的 42 仍按崩溃计数，防止热循环绕过安全模式。
-      if (healthy || uptimeMs >= HEALTHY_UPTIME_MS) {
-        state = { ...state, crashCount: 0, safeMode: false, backoffMs: 0 };
-        saveState(state);
-        continue;
-      }
-      state = { ...state, crashCount: state.crashCount + 1 };
-    } else if (healthy) {
-      state = { ...state, crashCount: 1, safeMode: false, backoffMs: 0 };
-    } else {
-      state = { ...state, crashCount: state.crashCount + 1 };
+    // 健康后的显式 42 立即重启，启动窗口内的 42 仍计入崩溃。
+    state = stateAfterChildFailure(state, exitCode, signal, uptimeMs, healthy);
+    if (state.crashCount === 0) {
+      saveState(state);
+      continue;
     }
 
     if (state.crashCount >= CRASH_THRESHOLD) {

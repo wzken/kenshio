@@ -8,6 +8,22 @@ const image = fs.readFileSync(new URL('../docker/sandbox/Dockerfile', import.met
 const runner = fs.readFileSync(new URL('../docker/sandbox/runner.py', import.meta.url), 'utf8');
 
 describe('Docker sandbox isolation configuration', () => {
+  it('defines a local build target for the Bot image', () => {
+    const bot = compose.slice(0, compose.indexOf('\n  sandbox:'));
+    expect(bot).toMatch(/build:\s+context: \.\s+target: \$\{KENSHIO_BOT_TARGET:-full\}/);
+    expect(bot).toContain('image: kenshio/bot:${KENSHIO_BOT_TARGET:-full}');
+    expect(bot).toContain('KENSHIO_WEBUI_HOST: ${KENSHIO_WEBUI_HOST:-0.0.0.0}');
+    expect(bot).toContain('KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}');
+  });
+
+  it('requires an explicitly configured shared token in both Compose services', () => {
+    const assignment = '${KENSHIO_SANDBOX_TOKEN:?Set the shared sandbox token}';
+    for (const config of [compose, fs.readFileSync(new URL('../docker/sandbox/compose-snippet.yml', import.meta.url), 'utf8')]) {
+      expect(config.match(/^\s+(?:KENSHIO_)?SANDBOX_TOKEN:.+$/gm)?.map((line) => line.trim().split(': ')[1]))
+        .toEqual([assignment, assignment]);
+    }
+  });
+
   it('uses the same Linux named workspace volume in both services', () => {
     expect(compose).toContain('kenshio-workspaces:/app/data/workspaces');
     expect(sandbox).toContain('kenshio-workspaces:/workspaces:rw');
@@ -39,6 +55,9 @@ describe('Docker sandbox isolation configuration', () => {
     expect(server).toContain('UID_STATE_ROOT = WORKSPACES_ROOT / ".sandbox-state"');
     expect(server).toContain('os.chmod(UID_STATE_ROOT, 0o700)');
     expect(server).toContain('workspace volume must support POSIX ACLs');
+    const identityProbe = server.indexOf('    probe_runner(probe_uid)');
+    expect(identityProbe).toBeGreaterThan(-1);
+    expect(identityProbe).toBeLessThan(server.indexOf('    server = SandboxServer('));
   });
 
   it('installs a fail-closed inherited network filter with fixed resource limits', () => {

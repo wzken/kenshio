@@ -162,6 +162,19 @@ describe('ext-research tools + routing', () => {
     expect(out).toContain('来自 Bing');
   });
 
+  it('records each hop once and distinguishes empty results from success', async () => {
+    const { tool, routes } = await boot({ mock: { deepseekResults: [] }, config: { generalOrder: 'deepseek,bing' } });
+    await tool('web_search')!.execute({ query: 'AI 新闻' }, { event: makeEvent(), signal: new AbortController().signal });
+    const { total, items } = routes.get('GET /calls')!({ query: { limit: '5' } }) as { total: number; items: unknown[] };
+    const empty = { service: 'deepseek', status: 'empty' };
+    const success = { service: 'bing', status: 'ok' };
+    expect(total).toBe(2);
+    expect(items).toEqual([
+      expect.objectContaining({ ...success, results: 2, attempts: [empty, success] }),
+      expect.objectContaining({ ...empty, cost: 0, results: 0, attempts: [empty] }),
+    ]);
+  });
+
   it('blocks capped engines and reports no usable service', async () => {
     const { tool, ctx } = await boot({ config: { serviceCaps: 'deepseek=1', bingEnabled: false, duckduckgoEnabled: false, tavilyEnabled: false } });
     const first = String(await tool('web_search')!.execute({ query: '第一次' }, { event: makeEvent(), signal: new AbortController().signal }));

@@ -10,6 +10,7 @@ import type {
   Visibility,
 } from '../../src/contracts.ts';
 import {
+  createAsrEnricher,
   createInboundEnricher,
   createVisionEnricher,
 } from '../../src/runtime/media-ingest.ts';
@@ -372,6 +373,24 @@ describe('MEDIA-INGEST Vision 超时', () => {
     await expect(enricher(input)).rejects.toThrow(/视觉描述超时（30ms）/);
     expect(signals).toHaveLength(1);
     expect(signals[0]?.aborted).toBe(true);
+  });
+
+  it.each(['vision', 'asr'] as const)('forwards caller cancellation to %s and stops waiting for its result', async (kind) => {
+    const caller = new AbortController();
+    const modelResult = Promise.withResolvers<{ text: string; model: string }>();
+    const model = vi.fn((_request: { signal?: AbortSignal }) => modelResult.promise);
+    const run = kind === 'vision'
+      ? createVisionEnricher(() => ({ chat: model }))
+      : createAsrEnricher(() => ({ transcribe: model }));
+    const data = kind === 'vision' ? png(43) : wav(43);
+    const result = run({ asset, data, signal: caller.signal });
+    const modelSignal = model.mock.calls[0]?.[0].signal;
+    expect(modelSignal?.aborted).toBe(false);
+    const reason = new Error('caller requested cancellation');
+    caller.abort(reason);
+    await expect(result).rejects.toBe(reason);
+    expect(modelSignal?.reason).toBe(reason);
+    modelResult.resolve({ text: 'late result', model: 'test-model' });
   });
 
   it('MEDIA-INGEST-09: 入站富化吞掉 Vision 超时，只 warn 不打断主链', async () => {

@@ -177,15 +177,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     saveSamples();
   });
 
-  // 采样必须发生在治理/安全门控放行之后：turn/completed 只会由真正提交成功的回合触发。
-  ctx.on('turn/completed', (turn) => {
-    if (turn.outcome !== 'committed') return;
-    const event = turn.event;
+  // 仅采集通过门控的旁听消息和成功提交的回合。
+  const sampleEvent = (event: UnifiedMessageEvent, scopeKey: string): void => {
     if (event.chatType !== 'group' || event.synthetic || event.skipMemory === true || !event.groupId || !event.senderId) return;
+    if (!scopeTarget(scopeKey)) return;
     if (event.text.trim().startsWith('/')) return;
     const text = sanitizeSample(event.text);
     if (!isUsableSample(text)) return;
-    const scopeKey = scopeOfEvent(event);
     const dedupe = event.messageId
       ? `mid:${scopeKey}:${event.messageId}`
       : crypto.createHash('sha256').update(`${scopeKey}|${event.senderId}|${text}`).digest('hex').slice(0, 24);
@@ -209,6 +207,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
     if (samples.length > MAX_SAMPLES) samples.splice(0, samples.length - MAX_SAMPLES);
     scheduleSave();
+  };
+  ctx.on('turn/observed', ({ event, scopeKey }) => sampleEvent(event, scopeKey));
+  ctx.on('turn/completed', ({ event, scopeKey, outcome }) => {
+    if (outcome === 'committed') sampleEvent(event, scopeKey);
   });
 
   function scopeSamples(scopeKey: string): PersonaSample[] {

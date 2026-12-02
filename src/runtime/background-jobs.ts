@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Database } from 'better-sqlite3';
+import { pruneTransportOutbox } from '../engine/effects.ts';
 import type {
   Distiller,
   MediaVault,
@@ -34,7 +35,7 @@ export interface BackgroundJobsOptions {
   };
   /** 冷媒体保留时长（默认 14 天，与 MediaVault 默认一致）。 */
   ephemeralMaxAgeMs?: number;
-  /** 已投递幂等记录保留时长（默认 30 天；在途/未完成记录永不清理）。 */
+  /** 幂等记录保留时长（默认 30 天）。活跃传输和回复路径的 sending 记录受保护。 */
   outboxRetentionMs?: number;
   /** 每轮蒸馏最多处理的 scope 数。 */
   distillScopesPerRound?: number;
@@ -205,13 +206,13 @@ export function startBackgroundJobs(options: BackgroundJobsOptions): BackgroundJ
     running.prune = true;
     try {
       const at = now();
-      // 1) effect_outbox GC：只删"已投递且超过保留期"的记录；
-      //    sending（在途/崩溃待补偿）与未完成记录一律保留，避免丢掉幂等凭证。
+      // 1) effect_outbox GC：清理过期的已送达记录和遗留的后台投递认领。
       const retention = Math.max(0, Math.floor(options.outboxRetentionMs ?? DEFAULT_OUTBOX_RETENTION_MS));
-      const expiredOutbox = db
+      const expiredTransport = pruneTransportOutbox(db, at - retention);
+      const expiredOutbox = expiredTransport + db
         .prepare("DELETE FROM effect_outbox WHERE status = 'delivered' AND updated_at < ?")
         .run(at - retention).changes;
-      if (expiredOutbox > 0) log.info(`幂等 outbox GC：清理 ${expiredOutbox} 条已投递记录`);
+      if (expiredOutbox > 0) log.info(`幂等 outbox GC：清理 ${expiredOutbox} 条过期记录`);
 
       // 2) 观测/调度历史裁剪：先按时间，再按行数上限兜底，避免一次性大库拖垮 prune。
       const expiredTraces = db

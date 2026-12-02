@@ -219,11 +219,31 @@ describe('ENGINE-02 按 scopeKey 串行化的 Actor 调度器', () => {
     expect(await Promise.all(accepted.map((receipt) => receipt.consumed))).toEqual([
       true, true, true, true, true,
     ]);
-    expect(followups.sort()).toEqual(['admin', 'cross', 'overflow', 'slash'].sort());
+    expect(scheduler.steer(makeRequest('after-drain', 'u1'))).toMatchObject({ reason: 'steer_limit' });
+    expect(followups.sort()).toEqual(['admin', 'cross', 'overflow', 'slash', 'after-drain'].sort());
 
     release();
     scheduler.stop(SCOPE);
     await run;
+  });
+
+  it('cancels a queued job without aborting adjacent jobs of the same sender', async () => {
+    const scheduler = createActorScheduler({ debounceMs: 0 });
+    const active = Promise.withResolvers<void>();
+    const activeRunner = vi.fn(async () => active.promise);
+    const activeResult = scheduler.submit(job('active', 'u1'), activeRunner);
+    const controller = new AbortController();
+    const cancelledRunner = vi.fn();
+    const cancelledResult = scheduler.submit({ ...job('queued', 'u1'), signal: controller.signal }, cancelledRunner);
+    const nextRunner = vi.fn();
+    const nextResult = scheduler.submit(job('next', 'u1'), nextRunner);
+    controller.abort();
+    expect(await cancelledResult).toMatchObject({ status: 'aborted', ids: ['queued'] });
+    expect(cancelledRunner).not.toHaveBeenCalled();
+    expect(nextRunner).not.toHaveBeenCalled();
+    active.resolve();
+    expect(await activeResult).toMatchObject({ status: 'completed', ids: ['active'] });
+    expect(await nextResult).toMatchObject({ status: 'completed', ids: ['next'] });
   });
 
   it('P3.4: 回合结束仍未消费的 steer 自动 resolve=false 并转 followup', async () => {

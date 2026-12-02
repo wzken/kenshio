@@ -722,6 +722,18 @@ describe('models-store (two-file model storage)', () => {
     expect(JSON.stringify(view)).not.toContain('sk-secret');
   });
 
+  it('reports an unreadable store path and refuses to treat it as an empty catalog', () => {
+    const dataDir = makeDataDir();
+    writeJson(dataDir, 'endpoints.json', baseEndpoints());
+    fs.mkdirSync(path.join(dataDir, 'model-catalog.json'));
+
+    expect(findCorruptModelStoreFiles(dataDir)).toEqual(['model-catalog.json']);
+    expect(captureSyncStoreError(() => readModelsView(dataDir))).toMatchObject({
+      status: 500,
+      details: { corruptFiles: ['model-catalog.json'] },
+    });
+  });
+
   it('rejects reads/writes when either of the two store files is corrupted instead of treating it as empty', async () => {
     const cases: Array<{ name: 'endpoints.json' | 'model-catalog.json'; content: string }> = [
       { name: 'endpoints.json', content: '{ broken' },

@@ -28,37 +28,19 @@ export const storePaths = (dataDir: string): Record<StoreFile, string> => ({
   'model-catalog.json': path.join(dataDir, 'model-catalog.json'),
 });
 
-interface JsonState {
-  exists: boolean;
-  ok: boolean;
-  value: unknown;
-}
-
-export function readState(filePath: string): JsonState {
-  let raw: string;
+// undefined is a missing file; null is an existing or unreadable invalid file.
+function readObject(filePath: string): Obj | undefined | null {
   try {
-    raw = fs.readFileSync(filePath, 'utf8');
-  } catch {
-    return { exists: false, ok: true, value: undefined };
+    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return plain(parsed) ? parsed : null;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : null;
   }
-  if (!raw.trim()) return { exists: true, ok: false, value: undefined };
-  try {
-    return { exists: true, ok: true, value: JSON.parse(raw) };
-  } catch {
-    return { exists: true, ok: false, value: undefined };
-  }
-}
-
-export function corruptFiles(dataDir: string): StoreFile[] {
-  const paths = storePaths(dataDir);
-  return (Object.keys(paths) as StoreFile[]).filter((name) => {
-    const state = readState(paths[name]);
-    return state.exists && (!state.ok || !plain(state.value));
-  });
 }
 
 export function findCorruptModelStoreFiles(dataDir: string): StoreFile[] {
-  return corruptFiles(dataDir);
+  const paths = storePaths(dataDir);
+  return (Object.keys(paths) as StoreFile[]).filter((name) => readObject(paths[name]) === null);
 }
 
 export function defaultEndpoints(): Obj {
@@ -149,6 +131,10 @@ export function normalizeModelsStore(
   dataDir: string,
   _options: { logger?: ModelsStoreLogger } = {},
 ): NormalizeModelsResult {
+  return normalizeStore(dataDir).result;
+}
+
+function normalizeStore(dataDir: string) {
   const result: NormalizeModelsResult = {
     changed: false,
     changedFiles: [],
@@ -168,13 +154,15 @@ export function normalizeModelsStore(
   }
 
   const writes: FileWrite[] = [];
+  const corrupt: StoreFile[] = [];
   const paths = storePaths(dataDir);
-  const endpointsState = readState(paths['endpoints.json']);
+  const rawEndpoints = readObject(paths['endpoints.json']);
   let endpoints = defaultEndpoints();
-  if (endpointsState.exists && (!endpointsState.ok || !plain(endpointsState.value))) {
+  if (rawEndpoints === null) {
+    corrupt.push('endpoints.json');
     result.warnings.push('endpoints.json 不是合法 JSON 对象，已跳过迁移（原文件未改动）');
-  } else if (endpointsState.exists && plain(endpointsState.value)) {
-    const next: Obj = { ...endpointsState.value };
+  } else if (rawEndpoints) {
+    const next: Obj = { ...rawEndpoints };
     let changed = false;
     if (!Array.isArray(next.endpoints)) {
       next.endpoints = [];
@@ -208,14 +196,15 @@ export function normalizeModelsStore(
     }
   }
 
-  const catalogState = readState(paths['model-catalog.json']);
+  const rawCatalog = readObject(paths['model-catalog.json']);
   let catalog: Obj = {};
-  if (catalogState.exists && (!catalogState.ok || !plain(catalogState.value))) {
+  if (rawCatalog === null) {
+    corrupt.push('model-catalog.json');
     result.warnings.push('model-catalog.json 不是合法 JSON 对象，已跳过迁移（原文件未改动）');
-  } else if (catalogState.exists && plain(catalogState.value)) {
+  } else if (rawCatalog) {
     const next: Obj = {};
     let changed = false;
-    for (const [uid, raw] of Object.entries(catalogState.value)) {
+    for (const [uid, raw] of Object.entries(rawCatalog)) {
       if (RESERVED_KEYS.has(uid)) {
         changed = true;
         result.warnings.push(`model-catalog.json 含保留键 "${uid}"，已忽略`);
@@ -267,12 +256,14 @@ export function normalizeModelsStore(
     const endpointId = typeof entry.endpointId === 'string' ? entry.endpointId : endpointOfUid(uid);
     if (!endpointId || !ids.has(endpointId)) result.orphanUids.push(uid);
   }
-  return result;
+  return { result, corrupt, endpoints, catalog, ids };
 }
 
 export function assertModelStoreReadable(dataDir: string): void {
-  normalizeModelsStore(dataDir);
-  const corrupt = corruptFiles(dataDir);
+  assertReadable(normalizeStore(dataDir).corrupt);
+}
+
+function assertReadable(corrupt: StoreFile[]): void {
   if (corrupt.length === 0) return;
   fail(
     500,
@@ -296,14 +287,8 @@ export interface LoadedStore {
 }
 
 export function loadStore(dataDir: string): LoadedStore {
-  assertModelStoreReadable(dataDir);
-  const paths = storePaths(dataDir);
-  const readObject = (name: StoreFile): Obj | undefined => {
-    const state = readState(paths[name]);
-    return state.exists && plain(state.value) ? state.value : undefined;
-  };
-  const endpoints = readObject('endpoints.json') ?? defaultEndpoints();
-  const catalogRaw = readObject('model-catalog.json') ?? {};
+  const { endpoints, catalog: catalogRaw, corrupt, ids } = normalizeStore(dataDir);
+  assertReadable(corrupt);
   const endpointsList = endpointList(endpoints);
   const sourceById = new Map<string, Obj>();
   for (const source of endpointsList) {
@@ -318,7 +303,7 @@ export function loadStore(dataDir: string): LoadedStore {
     catalogRaw,
     catalog: objectMap(catalogRaw),
     overrides: objectMap(endpoints.overrides),
-    endpointIds: endpointIds(endpoints),
+    endpointIds: ids,
     roles: plain(endpoints.roles) ? endpoints.roles : {},
     embedProfiles: plain(endpoints.embedProfiles) ? endpoints.embedProfiles : {},
     ignoredUids: uidList(endpoints.ignoredUids),

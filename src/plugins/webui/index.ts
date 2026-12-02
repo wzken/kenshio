@@ -76,6 +76,7 @@ const AUTH_DISABLED_SENSITIVE_READS: readonly RegExp[] = [
   /^\/api\/ext\/ext-maintenance\/backups\/[^/]+$/,
   /^\/api\/ext\/ext-maintenance\/diagnostics$/,
   /^\/api\/ext\/ext-knowledge-base\/(?:test-)?search$/,
+  /^\/api\/ext\/ext-webchat\/(?:file|sessions|stream\/[^/]+)$/,
   /^\/api\/media\/export$/,
 ];
 
@@ -283,6 +284,10 @@ class WebuiServiceImpl extends Service implements WebuiService {
   registerAuthHook(fn: (req: WebuiRequest) => Promise<boolean>): () => void {
     this.ctx.fiber.assertActive();
     return this.bindCallerEffect(this.auth.registerAuthHook(fn));
+  }
+
+  invalidateSessions(): void {
+    this.auth.clearAll();
   }
 
   startServer(host: string, port: number, onListening?: (boundPort: number) => void): void {

@@ -191,10 +191,10 @@ export function createWorkingMemoryAssembler(
     const clause = privacy.clause(input.viewer, 'a');
     const floor = windowFloors.get(input.scopeKey);
     const floorSql = floor === undefined ? '' : ' AND a.seq > ?';
-    const floorParams = floor === undefined ? [] : [floor];
     const baseSql = `SELECT a.seq, a.content, a.author_id, a.author_name, a.enriched_text, a.meta
       FROM atoms a
       WHERE a.seq < ? AND a.scope_key = ? AND ${clause.sql}${floorSql}`;
+    const windowParams = [currentSeq, input.scopeKey, ...clause.params, ...(floor === undefined ? [] : [floor])];
     const activeQueryLimit = Math.min(200, Math.max(activeLimit + 8, activeLimit * 3));
 
     const activeRows = db
@@ -203,14 +203,14 @@ export function createWorkingMemoryAssembler(
          AND COALESCE(CASE WHEN json_valid(a.meta) THEN json_extract(a.meta, '$.observed') END, 0) <> 1
          ORDER BY a.seq DESC LIMIT ?`,
       )
-      .all(currentSeq, input.scopeKey, ...clause.params, ...floorParams, activeQueryLimit) as AtomWindowRow[];
+      .all(...windowParams, activeQueryLimit) as AtomWindowRow[];
     const observedRows = db
       .prepare(
         `${baseSql}
          AND COALESCE(CASE WHEN json_valid(a.meta) THEN json_extract(a.meta, '$.observed') END, 0) = 1
          ORDER BY a.seq DESC LIMIT ?`,
       )
-      .all(currentSeq, input.scopeKey, ...clause.params, ...floorParams, observeLimit) as AtomWindowRow[];
+      .all(...windowParams, observeLimit) as AtomWindowRow[];
 
     let rows: WindowRow[] = [
       ...activeRows.map((row) => ({ ...row, observed: false })),
@@ -271,7 +271,7 @@ export function createWorkingMemoryAssembler(
     return segment(3, 'auto_memory', lines.join('\n\n'));
   }
 
-  function buildSegment4(input: WorkingMemoryInput): WorkingMemorySegment {
+  function buildSegment4(input: WorkingMemoryInput, currentSeq: number): WorkingMemorySegment {
     const current = input.current;
     const receivedAt = current.receivedAt ?? Date.now();
     const lines = ['### 当前刺激', current.text];
@@ -283,9 +283,10 @@ export function createWorkingMemoryAssembler(
     }
     if (current.messageId) lines.push(`消息ID：${current.messageId}`);
     lines.push(`时间：${formatLocalTimestamp(receivedAt)}`);
+    const clause = privacy.clause(input.viewer, 'a');
     const previous = db
-      .prepare('SELECT created_at FROM atoms WHERE scope_key = ? AND seq < ? ORDER BY seq DESC LIMIT 1')
-      .get(input.scopeKey, current.seq ?? Number.MAX_SAFE_INTEGER) as { created_at: number } | undefined;
+      .prepare(`SELECT a.created_at FROM atoms a WHERE a.scope_key = ? AND a.seq < ? AND ${clause.sql} ORDER BY a.seq DESC LIMIT 1`)
+      .get(input.scopeKey, currentSeq, ...clause.params) as { created_at: number } | undefined;
     if (previous && Number.isFinite(previous.created_at)) {
       lines.push(`距上条：${formatElapsed(receivedAt - previous.created_at)}`);
     }
@@ -299,7 +300,7 @@ export function createWorkingMemoryAssembler(
       const s1 = buildSegment1(input);
       const s2WithCounts = buildSegment2(input, currentSeq);
       const s3 = buildSegment3(input.autoMemory, input.memeDigest);
-      const s4 = buildSegment4(input);
+      const s4 = buildSegment4(input, currentSeq);
       const segments = [s1, s2WithCounts, s3, s4] as WorkingMemorySegment[];
       // 段间必须显式分隔：此前 join('') 会把上一段末行与下一段标题粘成一行，
       // 模型读到的系统前缀边界因此模糊（尤其 core_blocks 与「近期现场窗」之间）。

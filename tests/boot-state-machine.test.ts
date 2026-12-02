@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { stateAfterChildFailure } from '../boot.mjs';
 import {
   CRASH_THRESHOLD,
   createInitialState,
@@ -21,6 +22,19 @@ import {
 } from '../boot-state-machine.mjs';
 
 describe('boot-state-machine', () => {
+  it.each([true, false])('keeps safe mode after a healthy crash whether the timer fired (%s)', (timerFired) => {
+    const state = { ...createInitialState(), safeMode: true, crashCount: 7, backoffMs: 10_000 };
+    const uptime = HEALTHY_UPTIME_MS + 1;
+    expect(stateAfterChildFailure(state, 1, null, uptime, timerFired))
+      .toMatchObject({ safeMode: true, crashCount: 1, backoffMs: 0 });
+    expect(stateAfterChildFailure(state, null, 'SIGTERM', uptime, timerFired))
+      .toMatchObject({ safeMode: true, crashCount: 1 });
+    expect(stateAfterChildFailure(state, EXIT_RESTART, null, uptime, timerFired))
+      .toMatchObject({ safeMode: false, crashCount: 0, backoffMs: 0 });
+    expect(stateAfterChildFailure(state, EXIT_RESTART, null, HEALTHY_UPTIME_MS - 1, false))
+      .toMatchObject({ safeMode: true, crashCount: 8 });
+  });
+
   it('exits cleanly on exit code 0 without restarting', () => {
     const state = { ...createInitialState(), crashCount: 2, backoffMs: 5000 };
     const res = decide(state, { exitCode: EXIT_OK, uptimeMs: 100 });

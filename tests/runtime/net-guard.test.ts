@@ -51,4 +51,19 @@ describe('出网地址判定（SSRF 基线，唯一实现）', () => {
     expect(isIpLiteral('127.0.0.1')).toBe(true);
     expect(isIpLiteral('example.com')).toBe(false);
   });
+
+  it('classifies IPv6 URL hostnames and scoped IPv6 literals consistently', () => {
+    for (const host of [new URL('http://[::1]/').hostname, 'fe80::1%eth0', '[fe80::1%25eth0]']) {
+      expect(isIpLiteral(host), host).toBe(true);
+      expect(isPrivateAddress(host), host).toBe(true);
+    }
+    for (const host of ['[2001:4860::8888]', '2606:4700:4700::1111', '8.8.8.8']) {
+      expect(isIpLiteral(host), host).toBe(true);
+      expect(isPrivateAddress(host), host).toBe(false);
+    }
+    for (const host of ['example.com', '[example.com]', '[127.0.0.1]']) {
+      expect(isIpLiteral(host), host).toBe(false);
+      expect(isPrivateAddress(host), host).toBe(false);
+    }
+  });
 });

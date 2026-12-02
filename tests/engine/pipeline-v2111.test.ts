@@ -318,6 +318,33 @@ describe('PIPE-V2111 纯函数', () => {
 });
 
 describe('PIPE-V2111 流水线服务（回合规则 / 控制面 / 归属校验）', () => {
+  it('取消等待中的斜杠回合规则，不开启工具钩子或发送回复', async () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, {});
+    let started!: () => void;
+    let release!: () => void;
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    ctx.pipeline.registerTurnRule({ id: 'slow-rule', async resolve() {
+      started();
+      await new Promise<void>((resolve) => { release = resolve; });
+    } });
+    const execute = vi.fn(async () => 'result');
+    const pre = vi.fn();
+    const reply = vi.fn(async () => {});
+    ctx.on('tools/pre-execute', pre);
+    ctx.pipeline.registerTool({ name: 'slow_cmd', slashCommand: 'slow', description: 'test', parameters: {}, execute });
+    const controller = new AbortController();
+    const pending = ctx.pipeline.handleControl(event({ text: '/slow', reply }), controller.signal);
+    await running;
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    release();
+    expect(pre).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(reply).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])('工具白名单交集保留空限制（QQ 规则先注册：%s）', async (qqFirst) => {
     const ctx = new Context();
     cleanups.push(() => ctx.root.fiber.dispose());

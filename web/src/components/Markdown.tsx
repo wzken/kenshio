@@ -99,9 +99,10 @@ export interface MarkdownTextProps {
   text: string;
   onPrompt?: (prompt: string) => void;
   onNavigate?: (route: string) => void;
+  actionsDisabled?: boolean;
 }
 
-export function MarkdownText({ text, onPrompt, onNavigate }: MarkdownTextProps) {
+export function MarkdownText({ text, onPrompt, onNavigate, actionsDisabled }: MarkdownTextProps) {
   const blocks = React.useMemo(() => {
     const out: Array<
       { type: 'text'; content: string } | { type: 'code'; lang: string; content: string }
@@ -129,6 +130,7 @@ export function MarkdownText({ text, onPrompt, onNavigate }: MarkdownTextProps) 
                 raw={block.content}
                 onPrompt={onPrompt}
                 onNavigate={onNavigate}
+                disabled={actionsDisabled}
               />
             );
           }

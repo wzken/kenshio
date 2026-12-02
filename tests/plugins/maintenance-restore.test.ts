@@ -8,17 +8,18 @@ import zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context, type WebuiResponse } from '../../src/contracts.ts';
 import * as lifecyclePlugin from '../../src/plugins/lifecycle.ts';
+import * as storagePlugin from '../../src/plugins/storage-sqlite/index.ts';
 import type { ApiContext } from '../../src/plugins/webui/api-routes.ts';
 import { handleConsoleRoutes } from '../../src/plugins/webui/console-routes.ts';
 import { compileRoute } from '../../src/plugins/webui/http-utils.ts';
 import * as webuiPlugin from '../../src/plugins/webui/index.ts';
 import * as maintenance from '../../plugins/ext-maintenance.ts';
 
-const cleanups: Array<() => void> = [];
+const cleanups: Array<() => void | Promise<void>> = [];
 
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
-  while (cleanups.length > 0) cleanups.pop()!();
+  while (cleanups.length > 0) await cleanups.pop()!();
 });
 
 function tempRoot(prefix: string): string {
@@ -196,7 +197,7 @@ function createBackupContext(root: string, dbBytes: Buffer) {
   return { ctx: ctx as unknown as Context, dataDir };
 }
 
-async function startWebui(root: string, authDisabled: boolean): Promise<string> {
+async function startWebui(root: string, authDisabled: boolean, mountMaintenance = false): Promise<string> {
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(path.join(root, 'public'), { recursive: true });
   fs.mkdirSync(path.join(root, 'plugins', 'ui'), { recursive: true });
@@ -221,10 +222,17 @@ async function startWebui(root: string, authDisabled: boolean): Promise<string> 
       },
     });
   });
-  cleanups.push(() => {
-    void ctx.root.fiber.dispose();
-  });
+  cleanups.push(async () => { await ctx.root.fiber.dispose(); });
   await ready;
+  if (mountMaintenance) {
+    vi.spyOn(ctx.lifecycle, 'restartBot').mockImplementation(() => new Promise<never>(() => {}));
+    await ctx.plugin(storagePlugin, { dataDir, dbPath: path.join(dataDir, 'memory.db') });
+    await ctx.plugin({
+      name: maintenance.name,
+      inject: [...maintenance.inject.required, 'lifecycle'],
+      apply: maintenance.apply,
+    }, {});
+  }
   return `http://127.0.0.1:${port}`;
 }
 
@@ -559,6 +567,39 @@ describe('P5.3 maintenance signed atomic restore', () => {
       { route: 'precheck', body: { probe: true } },
       { route: 'apply', body: { probe: true } },
     ]);
+  });
+
+  it('revokes the live WebUI session after a successful restore clears the session file', async () => {
+    const root = tempRoot('kenshio-restore-login-');
+    const dataDir = path.join(root, 'data');
+    const base = await startWebui(root, false, true);
+    const login = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { Origin: base, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'test-pass-123' }),
+    });
+    expect(login.status).toBe(200);
+    const { token } = await login.json() as { token: string };
+    const headers = { Authorization: `Bearer ${token}`, Origin: base, 'Content-Type': 'application/json' };
+    const status = () => fetch(`${base}/api/status`, { headers });
+    expect((await status()).status).toBe(200);
+    const sessionFile = path.join(dataDir, 'webui-sessions.json');
+    expect(fs.existsSync(sessionFile)).toBe(true);
+
+    const archive = signedArchive([
+      { name: 'memory.db', data: sqliteBytes(root, 'backup-db') },
+      { name: 'plugin-data/example/data.json', data: Buffer.from('{}') },
+    ]);
+    const { stagingDir } = maintenance.preCheckRestore({
+      dataDir, archivePath: writeArchive(root, archive), currentVersion: '2.1.13',
+    });
+    const restored = await fetch(`${base}/api/maintenance/restore/apply`, {
+      method: 'POST', headers, body: JSON.stringify({ stagingDir }),
+    });
+    expect(await restored.json()).toMatchObject({ ok: true, clearedCredentials: ['webui-sessions.json'] });
+    expect(restored.status).toBe(200);
+    expect(fs.existsSync(sessionFile)).toBe(false);
+    expect((await status()).status).toBe(401);
   });
 
   it('keeps canonical restore routes behind the carrier session and authDisabled write gate', async () => {

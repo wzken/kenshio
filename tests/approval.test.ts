@@ -131,6 +131,23 @@ describe('ctx.approval (closed, fail-closed approval seam)', () => {
       clock.mockRestore();
     }
   });
+
+  it('isolates explicit human waiting to the requesting approval', async () => {
+    const { ctx } = await setup({ defaultTimeoutMs: 5_000 });
+    const onPending = vi.fn();
+    const first = ctx.approval.request({ ...req, waitForHuman: true, onPending });
+    const otherOnPending = vi.fn();
+    await expect(ctx.approval.request({ ...req, onPending: otherOnPending })).resolves.toBe('unavailable');
+    expect(otherOnPending).not.toHaveBeenCalled();
+
+    const controller = new AbortController();
+    controller.abort();
+    await expect(ctx.approval.request({ ...req, waitForHuman: true, onPending: otherOnPending }, controller.signal))
+      .resolves.toBe('cancelled');
+    expect(otherOnPending).not.toHaveBeenCalled();
+    expect(ctx.approval.decide(onPending.mock.calls[0]![0] as string, true)).toBe(true);
+    await expect(first).resolves.toBe('allowed-once');
+  });
 });
 
 describe('approval over the pending queue (WebUI / command answerer)', () => {

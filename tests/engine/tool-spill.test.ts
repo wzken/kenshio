@@ -6,6 +6,7 @@ import type { ChatMessage } from '../../src/contracts.ts';
 import {
   isContextOverflowError,
   pruneContextForLlm,
+  resolveToolSpill,
   spillToolOutput,
 } from '../../src/engine/tool-spill.ts';
 
@@ -33,6 +34,7 @@ describe('tool spill', () => {
 
     const inline = spillToolOutput(text, {
       dataDir,
+      scopeKey: 'web:private:one',
       turnId: '../turn/one',
       callId: 'a/b',
       maxChars: 1000,
@@ -42,11 +44,15 @@ describe('tool spill', () => {
     expect(inline.endsWith(tail)).toBe(true);
     expect(inline).toContain('省略');
     expect(inline).toContain('data/cache/tool-spill/');
-    expect(inline).toContain('turn_one-a_b.txt');
 
     const spillDir = path.join(dataDir, 'cache', 'tool-spill');
     const files = fs.readdirSync(spillDir);
-    expect(files).toEqual(['turn_one-a_b.txt']);
+    expect(files).toHaveLength(1);
+    const hint = `data/cache/tool-spill/${files[0]}`;
+    expect(inline).toContain(hint);
+    expect(resolveToolSpill(dataDir, hint, 'web:private:one', '../turn/one')).toBe(path.join(spillDir, files[0]!));
+    expect(resolveToolSpill(dataDir, hint, 'web:private:two')).toBeUndefined();
+    expect(resolveToolSpill(dataDir, hint, 'web:private:one', 'wrong-turn')).toBeUndefined();
     expect(fs.readFileSync(path.join(spillDir, files[0]!), 'utf8')).toBe(text);
   });
 
@@ -58,6 +64,7 @@ describe('tool spill', () => {
 
     const inline = spillToolOutput(text, {
       dataDir: blocked,
+      scopeKey: 'web:private:one',
       turnId: 'turn',
       callId: 'call',
       maxChars: 800,
@@ -146,6 +153,52 @@ describe('single-turn zero-cost pruner', () => {
     expect(result.prunedImages).toBe(0);
     expect(result.prunedToolMessages).toBe(0);
     expect(result.messages[0]!.content).toEqual([{ type: 'image', path: '/old.png' }]);
+  });
+
+  it('图片卸载后低于阈值时不再压缩历史工具输出', () => {
+    const oldTool = 'X'.repeat(2000);
+    const result = pruneContextForLlm({
+      messages: [
+        { role: 'user', content: [{ type: 'image', path: '/old.png' }] },
+        { role: 'assistant', content: '', toolCalls: [{ id: 't1', name: 'lookup', args: {} }] },
+        { role: 'tool', toolCallId: 't1', name: 'lookup', content: oldTool },
+        { role: 'user', content: 'new' },
+      ],
+      contextWindow: 1000,
+      reservedTokens: 0,
+      thresholdRatio: 1,
+    });
+    expect(result.initialTokens).toBeGreaterThan(1000);
+    expect(result.estimatedTokens).toBeLessThan(1000);
+    expect(result.prunedImages).toBe(1);
+    expect(result.prunedToolMessages).toBe(0);
+    expect(result.messages[2]?.content).toBe(oldTool);
+  });
+
+  it('辅助用户消息不截断最新工具批次，重复裁剪也保留标记', () => {
+    const output = 'Y'.repeat(2000);
+    const tail: ChatMessage[] = [
+      { role: 'user', content: [{ type: 'image', path: '/review.png' }] },
+      { role: 'user', content: '同一轮的插话' },
+      { role: 'user', content: '请结束本轮' },
+    ];
+    const options = { auxiliaryUsers: new WeakSet(tail), contextWindow: 100, reservedTokens: 0, force: true };
+    const first = pruneContextForLlm({
+      ...options,
+      messages: [
+        { role: 'user', content: [{ type: 'image', path: '/current.png' }] },
+        { role: 'assistant', content: '', toolCalls: [{ id: 't1', name: 'lookup', args: {} }] },
+        { role: 'tool', toolCallId: 't1', name: 'lookup', content: output },
+        ...tail,
+      ],
+    });
+    const second = pruneContextForLlm({ ...options, messages: first.messages });
+    for (const result of [first, second]) {
+      expect(result.prunedToolMessages).toBe(0);
+      expect(result.prunedImages).toBe(0);
+      expect(result.messages[2]?.content).toBe(output);
+      expect(result.messages.slice(3)).toEqual(tail);
+    }
   });
 });
 

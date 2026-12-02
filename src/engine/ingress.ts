@@ -9,6 +9,7 @@ import type {
   UnifiedMessageEvent,
 } from '../contracts.ts';
 import type { TurnRunner } from './turn-runner.ts';
+import type { IngressResult, TurnIngress } from './contracts.ts';
 
 /**
  * 入站统一入口。
@@ -31,10 +32,12 @@ export interface IngressOptions {
   log?: { info(message: string): void; warn(message: string, error?: unknown): void };
 }
 
-export interface Ingress {
-  submit(event: UnifiedMessageEvent): Promise<void>;
-  /** 交给 `platform.onInbound` 注册；由 ingest 在通过校验后调用。 */
-  deliver(inbound: InboundMessage): Promise<void>;
+export type Ingress = TurnIngress;
+
+interface PendingIngress {
+  event: UnifiedMessageEvent;
+  signal?: AbortSignal;
+  receipt?: IngressResult;
 }
 
 const DEFAULT_MAX_MEDIA = 4;
@@ -93,7 +96,7 @@ function mediaFromEvent(event: UnifiedMessageEvent, limit: number): InboundMedia
   }
   for (const audio of event.audios ?? []) {
     if (media.length >= limit) break;
-    if (audio.data?.byteLength || audio.url) media.push(audio);
+    if (audio.data?.byteLength || audio.url || audio.resolve) media.push(audio);
   }
   for (const file of event.files ?? []) {
     if (media.length >= limit) break;
@@ -168,16 +171,19 @@ export function createIngress(options: IngressOptions): Ingress {
   const warn = (message: string, error?: unknown): void =>
     options.log?.warn(message, error) ?? console.warn(`[ingress] ${message}`, error ?? '');
   /** ingest 在返回前会同步调用 deliver，用它把"原始事件"带给状态图（保留 isAtBot/onProgress）。 */
-  const inflight = new Map<string, UnifiedMessageEvent>();
+  const inflight = new Map<string, PendingIngress>();
   const keyOf = (adapterId: string, messageId: string): string => `${adapterId}:${messageId}`;
 
   return {
-    async submit(event: UnifiedMessageEvent): Promise<void> {
+    async submit(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<IngressResult> {
+      signal?.throwIfAborted();
       // 0) 入站净化：必须在落账/工作记忆/模型上下文之前完成，否则清洗只作用于副本，
       //    atoms、近期现场窗与当前刺激仍会带出伪造标记（ext-qq-sense 的反欺骗边界）。
       ctx.emit('bot/inbound-sanitize', event);
       // 1) 控制面：斜杠 / SafetyGate 命中即消费，绝不写 atoms。
-      if (await pipeline.handleControl(event)) return;
+      const handled = await pipeline.handleControl(event, signal);
+      signal?.throwIfAborted();
+      if (handled) return { kind: 'handled' };
 
       const messageId = event.messageId ?? `syn-${randomUUID().slice(0, 12)}`;
       // 与 scopeKeyOf 保持同一规则：私聊回包目标以 sessionId 为准（WebChat 会话可自定义）。
@@ -198,27 +204,37 @@ export function createIngress(options: IngressOptions): Ingress {
         ...(event.raw !== undefined ? { raw: event.raw } : {}),
       };
       const media = mediaFromEvent(event, maxMedia);
-      inflight.set(keyOf(event.platform, messageId), event);
+      const key = keyOf(event.platform, messageId);
+      if (inflight.has(key)) return { kind: 'rejected', reason: 'duplicate' };
+      const pending: PendingIngress = { event, signal };
+      inflight.set(key, pending);
       try {
         const outcome = await platform.ingest({ ...base, media });
-        const rejectReason = outcome.accepted ? '' : String(outcome.reason ?? 'unknown');
         if (!outcome.accepted) {
-          warn(`入站被拒：${rejectReason}（session=${event.sessionId}）`);
+          const reason = outcome.reason ?? 'unknown';
+          warn(`入站被拒：${reason}（session=${event.sessionId}）`);
+          return { kind: 'rejected', reason };
         }
+        return pending.receipt ?? { kind: 'rejected', reason: 'turn-not-submitted' };
       } finally {
-        inflight.delete(keyOf(event.platform, messageId));
+        inflight.delete(key);
       }
     },
 
     async deliver(inbound: InboundMessage): Promise<void> {
       const key = keyOf(inbound.adapterId, inbound.messageId);
-      const event = inflight.get(key) ?? eventFromInbound(inbound, platform);
+      const pending = inflight.get(key);
+      const event = pending?.event ?? eventFromInbound(inbound, platform);
       try {
-        await runner.submit(event, inbound);
+        const result = pending?.signal
+          ? await runner.submit(event, inbound, pending.signal)
+          : await runner.submit(event, inbound);
+        if (pending) pending.receipt = { kind: 'turn', result };
       } catch (err) {
         // 单条消息失败不得让 ingest 拒绝（否则适配器会当作入站错误重试），但必须可观测：
         // 至少输出含 messageId 的 warn，避免"消息已记账却没有任何回复"静默消失。
         warn(`turn runner 失败（消息已记账）: ${inbound.messageId}`, err);
+        if (pending) pending.receipt = { kind: 'rejected', reason: 'turn-runner-failed' };
       }
     },
   };

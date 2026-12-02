@@ -1,3 +1,4 @@
+import { spillToolOutput } from '../../src/engine/tool-spill.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -163,19 +164,18 @@ describe('present_artifact 显式交稿', () => {
   it('受控 spill 目录只允许本轮文件', async () => {
     const { ctx, dataDir, pipeline } = await createEnv();
     const event = makeEvent('qq:group:6004', 'turn-1');
-    const spillRoot = path.join(dataDir, 'cache', 'tool-spill');
-    fs.mkdirSync(spillRoot, { recursive: true });
-    fs.writeFileSync(path.join(spillRoot, 'turn-1-call-1.txt'), 'long output', 'utf8');
-    fs.writeFileSync(path.join(spillRoot, 'turn-2-call-1.txt'), 'other turn', 'utf8');
+    const spill = (turnId: string) => spillToolOutput('long output', {
+      dataDir, scopeKey: 'qq:group:6004', turnId, callId: 'call-1', maxChars: 4,
+    }).match(/data\/cache\/tool-spill\/[\w.-]+\.txt/)![0];
 
     const ok = presented(await pipeline.invokeTool('present_artifact', {
-      path: 'data/cache/tool-spill/turn-1-call-1.txt',
+      path: spill('turn-1'),
     }, event));
     expect(ok.deliverables?.[0]?.kind).toBe('code');
     expect(ok.deliverables?.[0]?.mime).toBe('text/plain');
 
     const denied = await pipeline.invokeTool('present_artifact', {
-      path: 'data/cache/tool-spill/turn-2-call-1.txt',
+      path: spill('turn-2'),
     }, event);
     expect(String(denied)).toContain('其他会话');
     await ctx.root.fiber.dispose();

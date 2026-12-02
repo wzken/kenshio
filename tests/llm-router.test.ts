@@ -447,6 +447,32 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     }
   });
 
+  it('falls back when Decisions JSON and ordinary judge answers are malformed', async () => {
+    const calledModels: string[] = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const { model } = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+      calledModels.push(model);
+      if (model === 'jev-primary') return new Response('invalid JSON');
+      const answer = model === 'bad-judge' ? { unrelated: true } : { ok: true };
+      return jsonResponse({ choices: [{ message: { content: JSON.stringify(answer) } }] });
+    };
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(llmRouterPlugin, {
+      fetchImpl: mockFetch,
+      endpointsConfig: {
+        endpoints: [{ id: 'ep', protocol: 'openai', baseUrl: 'https://mock.local/v1' }],
+        roles: { judge: { primary: 'ep/bad-judge', fallback: 'ep/good-judge' } },
+      },
+    });
+    await expect(ctx.llm.judge({
+      model: { uid: 'ep/jev-primary' },
+      state: 'test',
+      questions: { ok: { kind: 'boolean', instruction: 'Is it valid?' } },
+    })).resolves.toEqual({ ok: { kind: 'boolean', probability: 0.95 } });
+    expect(calledModels).toEqual(['jev-primary', 'bad-judge', 'good-judge']);
+  });
+
   it('streams SSE deltas including reasoning_content and tool_calls', async () => {
     const sseChunks = [
       'data: {"choices":[{"delta":{"reasoning_content":"step1 "}}]}\n\n',

@@ -15,28 +15,16 @@ import { EXT_BRIDGE_SCRIPT } from '../../src/plugins/webui/ext-bridge.ts';
  *
  * 修复方式：bridge 提供 `KenshioBridge.confirm()` / `KenshioBridge.prompt()`
  * 的页内异步弹窗。这里用静态扫描守住三件事：
- * 1. 扩展页里不再出现任何裸 `confirm(` / `prompt(` 调用；
- * 2. 仍在使用 Vue 扩展页的页面确实改用 bridge，且调用点数量不缩水；
+ * 1. 扩展示例的脚本不调用原生 `confirm` / `prompt`，并通过 bridge 请求数据；
+ * 2. 迁入 React 的视图也不调用原生弹窗；
  * 3. 注入脚本本身能编译（模板字符串转义写错会直接让所有扩展页脚本白屏）。
  *
- * 这些页面是纯静态 HTML + 浏览器内 Vue，没有构建期类型，也没有 DOM 环境可执行，
- * 因此源码门禁是唯一能长期防回退的手段。
  */
 
-const UI_DIR = path.resolve('plugins', 'ui');
+const EXAMPLE = new URL('../../examples/ui/example-panel.html', import.meta.url);
 const THEME_CSS = path.resolve('web', 'public', 'theme.css');
 const BRIDGE_TS = path.resolve('src', 'plugins', 'webui', 'ext-bridge.ts');
 const APP_TSX = path.resolve('web', 'src', 'App.tsx');
-
-/** P4.2 已迁入 React 内置视图的旧 Vue 页面。 */
-const MIGRATED_PAGES = [
-  'cron.html',
-  'knowledge-base.html',
-  'persona-center.html',
-  'qq-social.html',
-  'research.html',
-  'subagent.html',
-];
 
 /**
  * 裸调用检测（四条都要过）。
@@ -55,29 +43,20 @@ function read(file: string): string {
   return fs.readFileSync(file, 'utf8');
 }
 
-function uiPageNames(): string[] {
-  return fs.readdirSync(UI_DIR).filter((name) => name.endsWith('.html')).sort();
-}
-
 describe('扩展页页内弹窗（P0：sandbox 下原生 confirm/prompt 静默失效）', () => {
-  it('UI-MODAL-01: 所有扩展页零裸 confirm(/prompt( 调用', () => {
-    const offenders: string[] = [];
-    for (const page of uiPageNames()) {
-      const html = read(path.join(UI_DIR, page));
-      const lines = html.split('\n');
-      for (const { label, re } of BARE_DIALOG_PATTERNS) {
-        lines.forEach((line, index) => {
-          if (re.test(line)) offenders.push(`${page}:${index + 1} 命中 ${label} -> ${line.trim()}`);
-        });
-      }
+  it('UI-MODAL-01: 扩展示例通过 bridge 通信且不调用原生弹窗', () => {
+    const html = fs.readFileSync(EXAMPLE, 'utf8');
+    expect(html).toContain('<script src="/ext-bridge.js">');
+    const script = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)]
+      .map((match) => match[1]).join('\n');
+    expect(script).toContain('KenshioBridge.apiGet(');
+    expect(script).toContain('KenshioBridge.apiPost(');
+    for (const { label, re } of BARE_DIALOG_PATTERNS) {
+      expect(script, `扩展示例不应调用原生 ${label}`).not.toMatch(re);
     }
-    expect(offenders, `这些页面仍在使用原生弹窗（sandbox 下会静默失效）：\n${offenders.join('\n')}`).toEqual([]);
   });
 
-  it('UI-MODAL-02: 六个人格/QQ/调度旧 Vue 页已清理并迁入 React 内置视图', () => {
-    for (const page of MIGRATED_PAGES) {
-      expect(fs.existsSync(path.join(UI_DIR, page)), `${page} 应已删除`).toBe(false);
-    }
+  it('UI-MODAL-02: 六个 React 内置扩展视图不调用原生弹窗', () => {
     const views = [
       'CronView.tsx',
       'KnowledgeBaseView.tsx',

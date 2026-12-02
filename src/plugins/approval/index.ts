@@ -59,7 +59,6 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
     PendingApproval & { settle: (outcome: ApprovalOutcome, reason?: string) => void }
   >();
   /** 当前明确在等待人工裁决的请求数。 */
-  private activeWatchers = 0;
   /** WebUI 最近一次拉取待决策队列的时间；超过保鲜期即视为通道消失。 */
   private lastListPollAt = 0;
   private readonly defaultTimeoutMs: number;
@@ -130,6 +129,9 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
     if (signal?.aborted) return settle('cancelled');
     // 无人值守策略：不打扰任何应答者，确定性拒绝
     if (this.effectivePolicy(normalized.sessionId) === 'never') return settle('rejected');
+    // waitForHuman 仅对当前请求有效，其他请求必须看到实际的队列轮询。
+    const waitsForHuman = normalized.waitForHuman === true || this.hasHumanChannel();
+    if (this.answerers.length === 0 && !waitsForHuman) return settle('unavailable');
 
     const timeoutMs = normalized.timeoutMs ?? this.defaultTimeoutMs;
     const askOne = async (fn: ApprovalAnswerer): Promise<ApprovalOutcome> => {
@@ -164,22 +166,11 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       onAbort = () => resolve('cancelled');
       signal?.addEventListener('abort', onAbort, { once: true });
     });
-    let countedWatcher = false;
-
     try {
+      if (signal?.aborted) return settle('cancelled');
       // 参与者：人工裁决（pending 队列）+ 超时/取消守卫 + 可选应答者链。
       // 没有应答者时**不能**把"立即 unavailable"的链放进竞速，否则会立刻压过
       // 人工裁决（微任务先于用户点击），让 WebUI 审批形同虚设。
-      // 没有活跃人工通道（waitForHuman / 15s 内轮询过队列 / 已有等待者）时
-      // 立即 fail-closed，不把人肉审批的微任务误当成“立刻不可用”。
-      const waitsForHuman = normalized.waitForHuman === true || this.hasHumanChannel();
-      if (this.answerers.length === 0 && !waitsForHuman) {
-        return settle('unavailable');
-      }
-      if (waitsForHuman) {
-        this.activeWatchers += 1;
-        countedWatcher = true;
-      }
       const racers: Array<Promise<ApprovalOutcome>> = [guards];
       if (waitsForHuman) racers.push(humanDecision);
       if (this.answerers.length > 0) {
@@ -203,7 +194,6 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       return settle(outcome, decisionReason);
     } finally {
       this.pending.delete(requestId);
-      if (countedWatcher && this.activeWatchers > 0) this.activeWatchers -= 1;
       if (timer) clearTimeout(timer);
       if (onAbort) signal?.removeEventListener('abort', onAbort);
     }
@@ -224,8 +214,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
   }
 
   private hasHumanChannel(): boolean {
-    return this.activeWatchers > 0 ||
-      (this.lastListPollAt > 0 && Date.now() - this.lastListPollAt <= HUMAN_QUEUE_FRESH_MS);
+    return this.lastListPollAt > 0 && Date.now() - this.lastListPollAt <= HUMAN_QUEUE_FRESH_MS;
   }
 
   private safeEmit(name: 'approval/asked' | 'approval/decided', payload: unknown): void {

@@ -56,6 +56,7 @@ export interface ReasonLoopOptions {
   reservedTokens?: number;
   /** 核心 data 根目录；提供后超长工具输出会落到 data/cache/tool-spill。 */
   dataDir?: string;
+  scopeKey?: string;
   /** 轮询/等待类工具，同名同参重复不计入连续重复提醒。 */
   pollingTools?: readonly string[];
   /**
@@ -153,6 +154,12 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
   } = options;
 
   let messages: ChatMessage[] = [];
+  const auxiliaryUsers = new WeakSet<ChatMessage>();
+  const pushAuxiliaryUser = (content: ChatMessage['content']): void => {
+    const message: ChatMessage = { role: 'user', content };
+    auxiliaryUsers.add(message);
+    messages.push(message);
+  };
   if (historyText?.trim()) messages.push({ role: 'user', content: historyText });
   messages.push({ role: 'user', content: userText });
   const toolSchemas = tools.map((tool) => ({
@@ -224,13 +231,10 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
   for (let turn = 0; turn <= maxToolTurns; turn += 1) {
     if (signal?.aborted) return finish(buffered.join('\n'), true);
     const softLanding = softLandingReminder(maxToolTurns, turn);
-    if (softLanding) messages.push({ role: 'user', content: softLanding });
+    if (softLanding) pushAuxiliaryUser(softLanding);
     const isFinalTurn = turn === maxToolTurns;
     if (isFinalTurn && toolTurns > 0) {
-      messages.push({
-        role: 'user',
-        content: '（工具调用轮次已达上限，请直接基于现有信息作答，不要再调用工具。）',
-      });
+      pushAuxiliaryUser('（工具调用轮次已达上限，请直接基于现有信息作答，不要再调用工具。）');
     }
     const allowTools = !isFinalTurn && toolSchemas.length > 0;
     const hasToolSchemas = toolSchemas.length > 0;
@@ -242,6 +246,7 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     while (!result) {
       messages = pruneContextForLlm({
         messages,
+        auxiliaryUsers,
         systemPrompt,
         ...(systemBlocks ? { systemBlocks } : {}),
         contextWindow,
@@ -379,6 +384,7 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
       if (signal?.aborted) return finish(buffered.join('\n'), true);
       output = spillToolOutput(output, {
         ...(dataDir ? { dataDir } : {}),
+        ...(options.scopeKey ? { scopeKey: options.scopeKey } : {}),
         turnId: spillTurnId,
         callId: call.id,
         maxChars: toolResultMaxChars,
@@ -393,43 +399,30 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     if (!reviewImageInjected && pendingReviewImages.length > 0 && supportsVision()) {
       reviewImageInjected = true;
       reviewImages.push(pendingReviewImages[0]!);
-      messages.push({
-        role: 'user',
-        content: [
-          {
-            type: 'text',
-            text: '（视觉自检）请检查这张刚生成图片的清晰度、内容与裁切是否正确；不合格就修正后重新生成，合格后再用 present_artifact 交稿。',
-          },
-          { type: 'image', path: pendingReviewImages[0]! },
-        ],
-      });
+      pushAuxiliaryUser([
+        {
+          type: 'text',
+          text: '（视觉自检）请检查这张刚生成图片的清晰度、内容与裁切是否正确；不合格就修正后重新生成，合格后再用 present_artifact 交稿。',
+        },
+        { type: 'image', path: pendingReviewImages[0]! },
+      ]);
     }
 
     // 工具批次结束是 steer 的唯一安全边界：此时当前批次的所有副作用与 tool 消息都已落链，
     // 先落 atoms，再以一条新的 user 消息进入下一步推理；失败则放弃 steer 转 followup。
     const steers = options.drainSteer?.() ?? [];
     for (const steer of steers) {
-      if (signal?.aborted) {
-        steer.resolve(false);
-        try {
-          void Promise.resolve(steer.followup()).catch(() => undefined);
-        } catch {
-          // 回合取消时 followup 入队失败不得拖死清理。
-        }
-        continue;
-      }
       try {
-        await raceWithSignal(Promise.resolve().then(() => steer.commit()), signal);
-        const label = steer.isAdmin ? '[管理员插话]' : '[同用户追问]';
-        messages.push({ role: 'user', content: `${label} ${steer.text}` });
-        steer.resolve(true);
+        if (signal?.aborted) continue;
+        await raceWithSignal(Promise.resolve(steer.commit(signal, (isAdmin) => {
+          const label = isAdmin ? '[管理员插话]' : '[同用户追问]';
+          pushAuxiliaryUser(`${label} ${JSON.stringify(steer.text)}`);
+          steer.resolve(true);
+        })), signal);
       } catch {
+        // 取消或校验失败后交回普通队列。
+      } finally {
         steer.resolve(false);
-        try {
-          void Promise.resolve(steer.followup()).catch(() => undefined);
-        } catch {
-          // 同轮放弃 steer 后仍需继续推理，不因 followup 异常中断。
-        }
       }
     }
   }

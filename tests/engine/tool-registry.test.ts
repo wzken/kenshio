@@ -146,6 +146,50 @@ describe('P1.4 ToolRegistry cancellation and timeout boundary', () => {
     expect(cleaned).toBe(true);
   });
 
+  it('races cooperative cleanup against the grace period and reports one cancellation', async () => {
+    vi.useFakeTimers();
+    try {
+      const settled = vi.fn();
+      const registry = new ToolRegistry({ settled });
+      const controller = new AbortController();
+      const registered = registry.register('demo', tool((_args, call) => new Promise<string>((resolve) => {
+        call.signal.addEventListener('abort', () => setTimeout(() => resolve('cleaned'), 10), { once: true });
+      })));
+      const pending = registry.executeView(registry.resolveView(registered.entry), {}, undefined, controller.signal);
+      const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.advanceTimersByTimeAsync(0);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(settled).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: 'cancelled' }));
+      await rejected;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('caps cleanup for a non-cooperative tool at 1500ms', async () => {
+    vi.useFakeTimers();
+    try {
+      const settled = vi.fn();
+      const registry = new ToolRegistry({ settled }, { cleanupGraceMs: 20_000 });
+      const controller = new AbortController();
+      const registered = registry.register('demo', tool(() => new Promise(() => {})));
+      const pending = registry.executeView(registry.resolveView(registered.entry), {}, undefined, controller.signal);
+      const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.advanceTimersByTimeAsync(0);
+      controller.abort();
+      await vi.advanceTimersByTimeAsync(1499);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await rejected;
+      expect(settled).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('interrupts a hanging post hook and a pending human approval', async () => {
     let postStarted!: () => void;
     const postSeen = new Promise<void>((resolve) => { postStarted = resolve; });

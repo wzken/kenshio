@@ -109,12 +109,20 @@ export function privateIPv6(address: string): boolean {
   return false;
 }
 
+function ipVersion(address: string): number {
+  if (address.startsWith('[') && address.endsWith(']')) {
+    const parsed = isIP(address.slice(1, -1));
+    return parsed === 6 ? parsed : 0;
+  }
+  return isIP(address);
+}
+
 export function isIpLiteral(host: string): boolean {
-  return isIP(host) !== 0;
+  return ipVersion(host) !== 0;
 }
 
 export function isPrivateAddress(address: string): boolean {
-  const version = isIP(address);
+  const version = ipVersion(address);
   if (version === 4) return privateIPv4(address);
   if (version === 6) return privateIPv6(address);
   return false;

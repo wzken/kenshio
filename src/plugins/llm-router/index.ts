@@ -45,6 +45,7 @@ import { isDecisionModel, callDecisionModel } from './decisions-driver.ts';
 import { discoverGeminiModels } from './gemini-driver.ts';
 import { buildJudgePrompt, parseJudgeResponse } from './judge.ts';
 import { discoverOllamaModels } from './ollama-driver.ts';
+import { LLM_ERROR_CODES, LlmRequestError } from './openai-driver.ts';
 import { DEFAULT_ASR_TIMEOUT_MS, transcribeWithFallback } from './asr.ts';
 import {
   classifyLlmError,
@@ -531,7 +532,13 @@ export class LlmRouterService extends Service implements LlmService {
           { responseFormatJson: true },
           streamState,
         );
-        return parseJudgeResponse(res.text, req.questions);
+        try {
+          return parseJudgeResponse(res.text, req.questions);
+        } catch {
+          throw new LlmRequestError('Judge model returned an invalid answer', {
+            code: LLM_ERROR_CODES.MALFORMED_RESPONSE,
+          });
+        }
       } catch (err) {
         lastError = err;
         if (

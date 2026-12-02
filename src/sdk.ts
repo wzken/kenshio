@@ -4,6 +4,7 @@ export { pluginLogger, writeJsonAtomic } from './plugin-kit.ts';
 export { buildFtsMatchQuery, rrfFuse } from './plugins/storage-sqlite/segmenter.ts';
 export type { RankedCandidate } from './plugins/storage-sqlite/segmenter.ts';
 export { isIpLiteral, isPrivateAddress, resolveHostAddresses } from './runtime/net-guard.ts';
+export { isToolSpillPath, resolveToolSpill } from './engine/tool-spill.ts';
 
 export type {
   ActionCard,
@@ -129,6 +130,7 @@ export type {
   SupersedeResult,
   ToolCall,
   ToolCallContext,
+  ToolCompletion,
   ToolDecision,
   ToolExecution,
   ToolInfo,

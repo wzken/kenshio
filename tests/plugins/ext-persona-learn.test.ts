@@ -107,7 +107,7 @@ describe('ext-persona-learn command', () => {
         text: `这是第 ${i} 条有意义的群聊样本`,
         reply: async () => {},
       } as unknown as UnifiedMessageEvent;
-      ctx.emit('turn/completed', { event: ev, scopeKey: 'qq:group:learn', outcome: 'committed', committedAt: Date.now() });
+      ctx.emit('turn/observed', { event: ev, scopeKey: 'qq:group:learn' });
     }
 
     const spec = ctx.pipeline.listTools().find((t) => t.name === 'persona_learn')!.spec;
@@ -125,6 +125,30 @@ describe('ext-persona-learn command', () => {
     expect(propose.ok).toBe(true);
     expect(propose.result).toContain('rev_test');
     expect(proposed).toContain('回复更简短');
+    await ctx.root.fiber.dispose();
+  });
+
+  it('deduplicates by canonical observed scope and excludes non-memory messages', async () => {
+    const ctx = new Context();
+    await ctx.plugin(pipelinePlugin, {});
+    await ctx.plugin(personaLearnPlugin, { __dataDir: tempDataDir() });
+    const event: UnifiedMessageEvent = {
+      platform: 'onebot', chatType: 'group', sessionId: 'group:learn', groupId: 'learn',
+      scopeKey: 'wrong:group:learn', messageId: 'same-id', senderId: 'user', senderName: 'User',
+      isAtBot: false, isReplyToBot: false, text: '这是普通群聊里值得采样的发言', reply: async () => {},
+    };
+    ctx.emit('turn/observed', { event, scopeKey: 'qq:group:learn' });
+    ctx.emit('turn/completed', { event, scopeKey: 'qq:group:learn', outcome: 'committed', committedAt: Date.now() });
+    ctx.emit('turn/observed', { event, scopeKey: 'web:group:learn' });
+    ctx.emit('turn/observed', { event: { ...event, messageId: 'skip', skipMemory: true }, scopeKey: 'qq:group:learn' });
+    ctx.emit('turn/observed', { event: { ...event, messageId: 'synthetic', synthetic: true }, scopeKey: 'qq:group:learn' });
+
+    const summary = ctx.pipeline.listTools().find((tool) => tool.name === 'persona_learn_summary')!.spec;
+    const result = JSON.parse(String(await summary.execute({}, { event, signal: new AbortController().signal })));
+    expect(result.byScope).toEqual([
+      { scopeKey: 'qq:group:learn', samples: 1 },
+      { scopeKey: 'web:group:learn', samples: 1 },
+    ]);
     await ctx.root.fiber.dispose();
   });
 

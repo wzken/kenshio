@@ -8,7 +8,7 @@ import type {
   PlatformManager,
   ScopeKey,
 } from '../../src/contracts.ts';
-import { createEffectDispatcher } from '../../src/engine/effects.ts';
+import { createEffectDispatcher, TRANSPORT_OUTBOX_MAX_ROWS } from '../../src/engine/effects.ts';
 import { openLedgerDb } from '../ledger/ledger-test-utils.ts';
 
 /**
@@ -148,5 +148,53 @@ describe('W3-01 reply.send 幂等 outbox', () => {
     ]);
     expect(deliver).toHaveBeenCalledTimes(2);
     expect((db.prepare('SELECT COUNT(*) AS c FROM effect_outbox').get() as { c: number }).c).toBe(2);
+  });
+
+  it('deduplicates transport-only effects by scope and adapter without writing atoms', async () => {
+    const { db, deliver, effects } = setup();
+    const effect = {
+      type: 'message.deliver', scopeKey: SCOPE, adapterId: 'onebot', idempotencyKey: 'terminal-1',
+      content: { text: 'result' },
+    } as const;
+    const outcomes = await effects.dispatch([
+      effect,
+      effect,
+      { ...effect, adapterId: 'milky' },
+      { ...effect, scopeKey: 'qq:group:200' },
+    ]);
+    expect(deliver).toHaveBeenCalledTimes(3);
+    expect(outcomes.map((outcome) => outcome.receipt?.messageId)).toEqual(['msg-1', 'msg-1', 'msg-2', 'msg-3']);
+    expect(outcomes.every((outcome) => outcome.ok && outcome.atomIds.length === 0)).toBe(true);
+    expect(db.prepare('SELECT 1 FROM atoms LIMIT 1').get()).toBeUndefined();
+  });
+
+  it('retains uncertain transport claims across dispatcher recreation and the stale-send window', async () => {
+    const { db, deliver, effects } = setup(async (req) => ({
+      ...receipt(req.scopeKey, 'unused'), ok: false, deliveryUnknown: true, error: 'ack timeout',
+    }));
+    const effect = {
+      type: 'message.deliver', scopeKey: SCOPE, idempotencyKey: 'terminal-2', content: { text: 'result' },
+    } as const;
+    expect((await effects.dispatch([effect]))[0]).toMatchObject({ ok: false, error: 'ack timeout' });
+    const recreated = createEffectDispatcher({ db, platform: { deliver }, now: () => Date.now() + 300_000 });
+    expect((await recreated.dispatch([effect]))[0]).toMatchObject({ ok: false, error: 'effect_delivery_unknown' });
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds transport claims without evicting unexpired keys at capacity', async () => {
+    const { db, deliver, effects } = setup();
+    const effect = {
+      type: 'message.deliver', scopeKey: SCOPE, idempotencyKey: 'first', content: { text: 'result' },
+    } as const;
+    await effects.dispatch([effect]);
+    db.prepare(`WITH RECURSIVE seq(n) AS (
+      VALUES(1) UNION ALL SELECT n + 1 FROM seq WHERE n < ?
+    ) INSERT INTO effect_outbox(scope_key, idempotency_key, status, created_at, updated_at)
+      SELECT ?, 'message.deliver:seed-' || n, 'sending', ?, ? FROM seq`)
+      .run(TRANSPORT_OUTBOX_MAX_ROWS - 1, SCOPE, NOW, NOW);
+    const blocked = await effects.dispatch([{ ...effect, idempotencyKey: 'at-capacity' }]);
+    expect(blocked[0]).toMatchObject({ ok: false, error: 'effect_outbox_full' });
+    expect((await effects.dispatch([effect]))[0]).toMatchObject({ ok: true, receipt: { messageId: 'msg-1' } });
+    expect(deliver).toHaveBeenCalledTimes(1);
   });
 });

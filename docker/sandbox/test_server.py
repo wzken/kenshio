@@ -33,6 +33,34 @@ class CoordinatorTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "UID 0"):
                 server.require_runner_caps()
 
+    def test_invalid_bearer_config_fails_before_startup(self):
+        for token in ("", "two words", "  token  ", "令牌"):
+            with self.subTest(token=token), patch.object(server, "TOKEN", token):
+                with patch.object(server, "harden_server_process") as harden:
+                    with self.assertRaisesRegex(SystemExit, "ASCII bearer token"):
+                        server.main()
+                    harden.assert_not_called()
+
+    def test_invalid_bearer_header_returns_unauthorized(self):
+        handler = Mock(path="/exec", headers={"Authorization": "Bearer clé"})
+        with patch.object(server, "TOKEN", "fixture-token"):
+            server.SandboxHandler.do_POST(handler)
+        handler._send.assert_called_once_with(401, {"error": "unauthorized"})
+
+    def test_startup_probe_runs_the_real_drop_privilege_entrypoint(self):
+        with patch.object(server.subprocess, "run", return_value=Mock(returncode=0)) as run:
+            server.probe_runner(20400)
+        command = run.call_args.args[0]
+        self.assertIn("--reuid=20400", command)
+        self.assertIn("--regid=20400", command)
+        self.assertIn("/opt/sandbox/runner.py", command)
+        self.assertEqual(set(run.call_args.kwargs["env"]), {"PATH"})
+
+    def test_startup_probe_refuses_unusable_uid_or_filter(self):
+        with patch.object(server.subprocess, "run", return_value=Mock(returncode=1)):
+            with self.assertRaisesRegex(RuntimeError, "UID/GID 20400"):
+                server.probe_runner(20400)
+
     def test_scope_identities_are_persisted_separately_and_never_reused(self):
         with tempfile.TemporaryDirectory() as root:
             state_root = Path(root) / ".sandbox-state"
@@ -43,11 +71,26 @@ class CoordinatorTests(unittest.TestCase):
                 with patch.object(server, "UID_STATE_FILE", state_root / "next-uid"):
                     first = server.runner_identity(scope_a)
                     second = server.runner_identity(scope_b)
+                    self.assertGreater(first[0], server.BOT_UID)
+                    self.assertLess(second[0], 65_536)
                     self.assertEqual(server.runner_identity(scope_a), first)
                     self.assertNotEqual(first, second)
                     self.assertFalse(scope_a.exists())
                     (state_root / "next-uid").unlink()
                     self.assertGreater(server.runner_identity(Path(root) / ("c" * 16))[0], second[0])
+
+    def test_runner_identity_exhaustion_keeps_existing_scopes_usable(self):
+        with tempfile.TemporaryDirectory() as root:
+            state_root = Path(root)
+            next_uid = state_root / "next-uid"
+            last_uid = server.RUNNER_UID_LIMIT - 1
+            next_uid.write_text(str(last_uid), encoding="ascii")
+            with patch.object(server, "UID_STATE_ROOT", state_root), patch.object(server, "UID_STATE_FILE", next_uid):
+                scope = state_root / ("a" * 16)
+                self.assertEqual(server.runner_identity(scope), (last_uid, last_uid))
+                with self.assertRaisesRegex(RuntimeError, "UID space exhausted"):
+                    server.runner_identity(state_root / ("b" * 16))
+                self.assertEqual(server.runner_identity(scope), (last_uid, last_uid))
 
     def test_corrupt_identity_state_fails_closed(self):
         with tempfile.TemporaryDirectory() as root:

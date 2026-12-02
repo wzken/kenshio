@@ -126,8 +126,11 @@ describe('LIVE v2 主线闭环', () => {
     expect(send).toBeTruthy();
     const result = await send!({
       body: { sessionId: 'private:web-live', chatType: 'private', text: '网页上问一句' },
-    }, {}) as { ok: boolean };
+    }, {}) as { ok: boolean; replies: Array<{ atomId: string; role: string; text: string }> };
     expect(result.ok).toBe(true);
+    expect(result.replies).toEqual([expect.objectContaining({
+      atomId: expect.any(String), role: 'assistant', text: '收到啦', telemetry: expect.any(Object),
+    })]);
 
     // 回复经 PlatformManager.deliver → webchat adapter → 插件会话存储
     const sessions = await routes.get('GET /sessions')!({ query: {} }, {}) as {
@@ -135,7 +138,7 @@ describe('LIVE v2 主线闭环', () => {
     };
     const session = sessions.sessions.find((item) => item.id === 'private:web-live');
     expect(session).toBeTruthy();
-    expect(session!.messages.some((msg) => msg.role === 'assistant' && msg.text === '收到啦')).toBe(true);
+    expect(session!.messages.find((msg) => msg.role === 'assistant')).toEqual(result.replies[0]);
     // allowObserveMemory=true：入站与回复都落账本
     expect(atomRows(h.db, 'web:private:web-live').map((atom) => atom.content)).toEqual(['网页上问一句', '收到啦']);
   });

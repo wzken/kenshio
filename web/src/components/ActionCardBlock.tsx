@@ -94,13 +94,14 @@ export interface ActionCardBlockProps {
   raw: string;
   onPrompt?: (prompt: string) => void;
   onNavigate?: (route: string) => void;
+  disabled?: boolean;
 }
 
 /**
  * 零副作用动作卡片：渲染阶段只解析 JSON，不调用任何 API。
  * 只有用户点击按钮后才发送 prompt 或导航到白名单 Studio 路由。
  */
-export function ActionCardBlock({ raw, onPrompt, onNavigate }: ActionCardBlockProps) {
+export function ActionCardBlock({ raw, onPrompt, onNavigate, disabled }: ActionCardBlockProps) {
   const card = React.useMemo(() => parseActionCard(raw), [raw]);
   if (!card) return null;
 
@@ -124,11 +125,12 @@ export function ActionCardBlock({ raw, onPrompt, onNavigate }: ActionCardBlockPr
           <button
             key={`${action.kind}-${action.label}-${index}`}
             type="button"
+            disabled={disabled || !(action.kind === 'prompt' ? onPrompt : onNavigate)}
             onClick={() => {
               if (action.kind === 'prompt') onPrompt?.(action.prompt);
               else onNavigate?.(action.route);
             }}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-teal-600/20 bg-white px-3 py-1.5 text-[12.5px] font-medium text-teal-800 shadow-2xs transition-colors hover:border-teal-500/40 hover:bg-teal-50 dark:border-teal-400/20 dark:bg-[#181b21] dark:text-teal-200 dark:hover:bg-teal-950/40"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-teal-600/20 bg-white px-3 py-1.5 text-[12.5px] font-medium text-teal-800 shadow-2xs transition-colors hover:border-teal-500/40 hover:bg-teal-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-teal-400/20 dark:bg-[#181b21] dark:text-teal-200 dark:hover:bg-teal-950/40"
           >
             {action.label}
             {action.kind === 'navigate' && <ArrowUpRight className="size-3" />}

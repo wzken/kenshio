@@ -75,11 +75,14 @@ export interface DeliveryTarget {
   scopeKey: ScopeKey;
   chatType: ChatType;
   targetId: string;
+  /** Cancels delivery steps that have not started. */
+  signal?: AbortSignal;
 }
 
-export interface AdapterSendResult {
-  messageId?: string;
-}
+export type AdapterSendResult =
+  | { messageId?: string }
+  /** The adapter can prove it did not start any part of this delivery. */
+  | { notSent: string };
 
 /**
  * 平台按需引用解析结果（只读、轻量）。
@@ -192,6 +195,8 @@ export interface InboundFile {
 }
 
 export interface InboundMedia {
+  /** 通过回合初步门控后才解析的语音；返回值仍须通过媒体校验。 */
+  resolve?: (signal: AbortSignal) => Promise<InboundMedia | undefined>;
   /** 远程地址（可选）；只允许 http(s) 且必须通过 SSRF 校验。 */
   url?: string;
   /** 已下载字节（可选）；有它时做 10MB 上限与 magic bytes 校验。 */
@@ -279,6 +284,7 @@ export interface PlatformError extends Error {
 export interface DeliveryRequest {
   scopeKey: ScopeKey;
   content: OutboundMessage;
+  signal?: AbortSignal;
   /** 强制指定适配器；缺省按网络挑一个能力最匹配的。 */
   adapterId?: string;
   /** 期望能力；缺能力时按降级策略处理并在回执里记录。 */
@@ -295,6 +301,8 @@ export interface DeliveryReceipt {
   degraded: readonly PlatformCapability[];
   latencyMs: number;
   error?: string;
+  /** The adapter began sending and cannot confirm that nothing reached the recipient. */
+  deliveryUnknown?: true;
 }
 
 export interface PlatformManagerOptions {
@@ -324,6 +332,7 @@ export interface PlatformManager {
   removeAdapter(adapterId: string): Promise<void>;
   listAdapters(): readonly AdapterInfo[];
   scopeKeyFor(adapterId: string, endpoint: Endpoint): ScopeKey;
+  scopeKeyForSession(adapterId: string, sessionId: string): ScopeKey;
   endpointFor(adapterId: string, scopeKey: ScopeKey): Endpoint;
   endpointsFor(scopeKey: ScopeKey): readonly Endpoint[];
   onInbound(handler: (message: InboundMessage) => void | Promise<void>): () => void;

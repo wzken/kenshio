@@ -60,7 +60,7 @@ describe('public plugin SDK', () => {
     expect(names).not.toContain('MediaVaultOptions');
   });
 
-  it('ISOL-01 routes every plugin core import, export and type query through the SDK', () => {
+  it('ISOL-01: routes every plugin core import, export and type query through the SDK', () => {
     const violations: string[] = [];
     for (const file of pluginFiles(path.join(ROOT, 'plugins'))) {
       const source = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);

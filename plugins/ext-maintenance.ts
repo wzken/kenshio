@@ -1420,6 +1420,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         },
       });
       applied = true;
+      ctx.webui.invalidateSessions();
       return result;
     } catch (error) {
       return sendRouteError(res, 500, errorText(error));

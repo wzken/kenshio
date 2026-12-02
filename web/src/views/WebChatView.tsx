@@ -31,15 +31,6 @@ import { ArtifactDrawer, type ArtifactItem } from '../components/ArtifactDrawer'
 import { MarkdownText } from '../components/Markdown';
 import { api, authHeaders, cn, formatTimeShort, errorCopy } from '../lib/utils';
 
-interface ReplyPayload {
-  text?: string;
-  images?: string[];
-  files?: ChatFile[];
-  deliverables?: Deliverable[];
-  atomId?: string;
-  ts?: string;
-}
-
 interface ChatFile {
   name?: string;
   file?: string;
@@ -152,19 +143,10 @@ function isImage(file: ChatFile): boolean {
   return /\.(png|jpe?g|webp|gif)$/i.test(fileNameOf(file));
 }
 
-function messageFromReply(reply: string | ReplyPayload): ChatMessage {
-  if (typeof reply === 'string') {
-    return { role: 'assistant', text: reply, ts: new Date().toISOString() };
-  }
-  return {
-    role: 'assistant',
-    text: String(reply.text ?? ''),
-    ...(reply.atomId ? { atomId: reply.atomId } : {}),
-    ...(reply.images?.length ? { images: reply.images } : {}),
-    ...(reply.files?.length ? { files: reply.files as ChatFile[] } : {}),
-    ...(reply.deliverables?.length ? { deliverables: reply.deliverables } : {}),
-    ts: reply.ts ?? new Date().toISOString(),
-  };
+function mergeSavedMessages(current: ChatMessage[], saved: ChatMessage[]): ChatMessage[] {
+  const known = new Set(current.map((item) => item.atomId));
+  const added = saved.filter((item) => item.atomId && !known.has(item.atomId));
+  return added.length ? [...current, ...added].sort((a, b) => a.ts.localeCompare(b.ts)) : current;
 }
 
 function ReasoningAccordion({ reasoning }: { reasoning: string }) {
@@ -221,12 +203,12 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
   const activeIdRef = React.useRef('');
   const sseAbortRef = React.useRef<AbortController | null>(null);
   const sseSessionRef = React.useRef('');
-  const replySeqRef = React.useRef(0);
   const artifactCountRef = React.useRef(0);
 
-  React.useEffect(() => {
-    activeIdRef.current = activeId;
-  }, [activeId]);
+  const activate = React.useCallback((sessionId: string) => {
+    activeIdRef.current = sessionId;
+    setActiveId(sessionId);
+  }, []);
 
   const loadSessions = React.useCallback(async (selectId?: string) => {
     setLoading(true);
@@ -243,13 +225,17 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
           setNewChatMode(data.defaults.defaultMode);
         }
       }
-      const target = selectId && next.some((item) => item.id === selectId) ? selectId : activeId || next[0]?.id || '';
+      if (selectId && activeIdRef.current !== selectId) return;
+      const currentId = activeIdRef.current;
+      const target = currentId || next[0]?.id || '';
       if (target) {
         const found = next.find((item) => item.id === target);
-        setActiveId(target);
-        setMessages((current) => (current.length > 0 && target === activeId ? current : found?.messages ?? []));
+        activate(target);
+        setMessages((current) => target === currentId && current.length
+          ? mergeSavedMessages(current, found?.messages ?? [])
+          : found?.messages ?? []);
       } else {
-        setActiveId('');
+        activate('');
         setMessages([]);
       }
     } catch (err) {
@@ -257,7 +243,7 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
     } finally {
       setLoading(false);
     }
-  }, [activeId, showToast]);
+  }, [activate, showToast]);
 
   const closeSse = React.useCallback(() => {
     sseAbortRef.current?.abort();
@@ -291,7 +277,7 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
       });
 
       const handleEvent = (event: string, data: unknown) => {
-        if (sseSessionRef.current !== sessionId) return;
+        if (sseAbortRef.current !== ac || activeIdRef.current !== sessionId) return;
         if (event === 'ready') {
           resolveReady(true);
           return;
@@ -326,26 +312,12 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
           setDrawerOpen(true);
           return;
         }
-        if (event === 'reply') {
-          const payload = data as ChatMessage;
-          if (!payload || payload.role !== 'assistant') return;
-          replySeqRef.current += 1;
-          setMessages((current) => {
-            if (payload.atomId && current.some((message) => message.atomId === payload.atomId)) {
-              return current;
-            }
-            return [...current, payload];
-          });
-          setStreaming(EMPTY_STREAM);
-          if (payload.deliverables?.length) setDrawerOpen(true);
-          return;
-        }
-        if (event === 'failed') {
-          const message = typeof data === 'object' && data !== null && 'message' in data
-            ? String((data as { message?: unknown }).message ?? '')
-            : '';
-          if (message) showToast(errorCopy('本轮执行失败', '请稍后重试或查看实时日志', message), 'error');
-          setSending(false);
+        if (event === 'message_saved') {
+          const payload = data as { sessionId?: string; message?: ChatMessage } | null;
+          const saved = payload?.message;
+          if (payload?.sessionId !== sessionId || !saved?.atomId) return;
+          setMessages((current) => mergeSavedMessages(current, [saved]));
+          if (saved.deliverables?.length) setDrawerOpen(true);
         }
       };
 
@@ -426,7 +398,7 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
         new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 2500)),
       ]);
     },
-    [closeSse, showToast],
+    [closeSse],
   );
 
   React.useEffect(() => {
@@ -460,7 +432,7 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
   }, [draft]);
 
   const selectSession = (session: ChatSession) => {
-    setActiveId(session.id);
+    activate(session.id);
     setMessages(session.messages ?? []);
     setStreaming(EMPTY_STREAM);
     setQuotedMessage(null);
@@ -468,7 +440,7 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
   };
 
   const newChat = () => {
-    setActiveId('');
+    activate('');
     setMessages([]);
     setDraft('');
     setStreaming(EMPTY_STREAM);
@@ -610,7 +582,6 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
     const likelySandbox = SANDBOX_HINTS.some((hint) => lowerText.includes(hint.toLowerCase()));
     const now = Date.now();
     const quoted = quotedOverride === undefined ? quotedMessage : quotedOverride;
-    const userAnchor = `web-${crypto.randomUUID()}`;
     setSending(true);
     setSendingSandbox(likelySandbox);
     setStartedAt(now);
@@ -620,25 +591,14 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
     setDraft('');
     setPendingFiles([]);
     setQuotedMessage(null);
-    setMessages((current) => [
-      ...current,
-      {
-        role: 'user',
-        atomId: userAnchor,
-        text,
-        ...(filesToSend.length ? { files: filesToSend.map((file) => ({ name: file.name })) } : {}),
-        ts: new Date(now).toISOString(),
-      },
-    ]);
-    if (!activeId) setActiveId(targetSessionId);
-    const streamReady = await connectSse(targetSessionId);
-    const replySeqBefore = replySeqRef.current;
+    if (!activeId) activate(targetSessionId);
     try {
+      await connectSse(targetSessionId);
       const data = await api<{
         ok: boolean;
         sessionId?: string;
-        atomId?: string;
-        replies?: Array<string | ReplyPayload>;
+        message?: ChatMessage;
+        replies?: ChatMessage[];
         error?: string;
       }>(
         'POST',
@@ -662,27 +622,19 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
             : {}),
         },
       );
+      if (activeIdRef.current === targetSessionId) {
+        const saved = [...(data.message ? [data.message] : []), ...(data.replies ?? [])];
+        if (saved.length) setMessages((current) => mergeSavedMessages(current, saved));
+        setStreaming(EMPTY_STREAM);
+      }
+      if (data.sessionId) await loadSessions(data.sessionId);
       if (!data.ok) throw new Error(data.error || '发送失败');
-      const replies = (data.replies ?? []).map(messageFromReply);
-      if (!streamReady && replies.length) {
-        setMessages((current) => [...current, ...replies]);
-      } else if (streamReady && replies.length && replySeqRef.current === replySeqBefore) {
-        // SSE 已建立但服务端在 POST 返回前还没把 reply 帧冲出来：短等一次再降级。
-        await new Promise((resolve) => window.setTimeout(resolve, 300));
-        if (replySeqRef.current === replySeqBefore) {
-          setMessages((current) => [...current, ...replies]);
-        }
-      }
-      if (data.sessionId) {
-        setActiveId(data.sessionId);
-        await loadSessions(data.sessionId);
-      }
     } catch (err) {
       showToast(errorCopy('发送失败', '请刷新页面后重试', err), 'error');
     } finally {
       setSending(false);
       setSendingSandbox(false);
-      setStreaming((current) => (current.text || current.reasoning ? current : EMPTY_STREAM));
+      if (activeIdRef.current === targetSessionId) setStreaming(EMPTY_STREAM);
     }
   };
 
@@ -961,6 +913,7 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
                         <MarkdownText
                           text={message.text || (message.files?.length || message.deliverables?.length ? '已为你生成以下文件：' : '')}
                           onPrompt={(prompt) => void send(prompt)}
+                          actionsDisabled={sending || Boolean(streaming.text || streaming.reasoning || streaming.tools.length)}
                           onNavigate={(route) => {
                             const [nav, subTab] = route.includes('/') ? route.split('/') : [route, undefined];
                             if (nav) onNavigate?.(nav, subTab ?? '');
@@ -1108,6 +1061,7 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
                       )}
                       <button
                         type="button"
+                        onMouseDown={(event) => event.preventDefault()}
                         onClick={() => quoteMessage(message)}
                         className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 opacity-0 transition-[background-color,border-color,color,box-shadow,opacity,transform] hover:bg-zinc-100 hover:text-zinc-700 group-hover:opacity-100 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
                         title="引用这条消息追问"
@@ -1145,7 +1099,7 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
                 <div className="max-w-[85%] rounded-2xl rounded-bl-md border border-teal-200/80 bg-teal-50/50 px-4 py-3 text-[13px] text-zinc-700 dark:border-teal-900/50 dark:bg-teal-950/25 dark:text-zinc-200">
                   {streaming.reasoning && <ReasoningAccordion reasoning={streaming.reasoning} />}
                   {streaming.text ? (
-                    <MarkdownText text={streaming.text} />
+                    <MarkdownText text={streaming.text} actionsDisabled />
                   ) : (
                   <div className="flex items-center gap-2 font-medium">
                     <Loader2 className="size-3.5 animate-spin text-teal-600 dark:text-teal-400" />

@@ -61,6 +61,19 @@ function insertUtterance(
 }
 
 const OUTBOX_STALE_MS = 120_000;
+const TRANSPORT_KEY_PREFIX = 'message.deliver:';
+export const TRANSPORT_OUTBOX_MAX_ROWS = 50_000;
+
+// The kernel shares its SQLite connection between the dispatcher and background GC.
+const activeTransportRows = new WeakMap<Database, Set<number>>();
+
+export function pruneTransportOutbox(db: Database, cutoff: number): number {
+  return db.prepare(
+    `DELETE FROM effect_outbox
+     WHERE idempotency_key GLOB ? AND updated_at < ?
+       AND rowid NOT IN (SELECT value FROM json_each(?))`,
+  ).run(`${TRANSPORT_KEY_PREFIX}*`, cutoff, JSON.stringify([...(activeTransportRows.get(db) ?? [])])).changes;
+}
 
 /** 同一条 effect 在重试时必须得到同一个键：impulseId + 正文指纹（投递前即可确定）。 */
 function idempotencyKeyOf(effect: Extract<KernelEffect, { type: 'reply.send' }>): string {
@@ -159,39 +172,56 @@ function ackFollowups(db: Database, ids: readonly string[] | undefined, now: num
 
 export function createEffectDispatcher(options: EffectDispatcherOptions): EffectDispatcher {
   const now = options.now ?? (() => Date.now());
+  const activeTransport = activeTransportRows.get(options.db) ?? new Set<number>();
+  activeTransportRows.set(options.db, activeTransport);
 
-  async function execute(effect: KernelEffect): Promise<EffectOutcome> {
+  async function execute(effect: KernelEffect, signal?: AbortSignal): Promise<EffectOutcome> {
+    if (signal?.aborted) return { effect, ok: false, atomIds: [], error: 'delivery_cancelled' };
     const createdAt = now();
     try {
       switch (effect.type) {
-        case 'reply.send': {
+        case 'reply.send':
+        case 'message.deliver': {
           if (!options.platform) {
             return { effect, ok: false, atomIds: [], error: 'platform unavailable' };
           }
           const scopeKey = effect.scopeKey;
-          const key = idempotencyKeyOf(effect);
+          const transportOnly = effect.type === 'message.deliver';
+          const adapterId = transportOnly ? effect.adapterId : undefined;
+          // Separate transport messages by explicit adapter and namespace, without truncating caller keys.
+          const key = transportOnly
+            ? `${TRANSPORT_KEY_PREFIX}${createHash('sha256').update(JSON.stringify([adapterId, effect.idempotencyKey])).digest('hex')}`
+            : idempotencyKeyOf(effect);
           const outbox = options.db;
-          const claimed = outbox
-            .prepare(
-              `INSERT OR IGNORE INTO effect_outbox
-                 (scope_key, idempotency_key, status, created_at, updated_at)
-               VALUES (?, ?, 'sending', ?, ?)`,
-            )
-            .run(scopeKey, key, createdAt, createdAt);
+          // At capacity, keep existing dedupe claims for their full retention window.
+          const claimSql = `INSERT OR IGNORE INTO effect_outbox
+            (scope_key, idempotency_key, status, created_at, updated_at)`;
+          const claimed = transportOnly
+            ? outbox.prepare(`${claimSql}
+                SELECT ?, ?, 'sending', ?, ? WHERE NOT EXISTS (
+                  SELECT 1 FROM effect_outbox WHERE idempotency_key GLOB ? LIMIT 1 OFFSET ?
+                )`,
+              ).run(scopeKey, key, createdAt, createdAt, `${TRANSPORT_KEY_PREFIX}*`, TRANSPORT_OUTBOX_MAX_ROWS - 1)
+            : outbox.prepare(`${claimSql} VALUES (?, ?, 'sending', ?, ?)`)
+              .run(scopeKey, key, createdAt, createdAt);
           let row = outbox
             .prepare(
-              'SELECT status, message_id, atom_id, updated_at FROM effect_outbox WHERE scope_key = ? AND idempotency_key = ?',
+              'SELECT rowid, status, message_id, atom_id, updated_at FROM effect_outbox WHERE scope_key = ? AND idempotency_key = ?',
             )
             .get(scopeKey, key) as
-            | { status: string; message_id: string | null; atom_id: string | null; updated_at: number }
+            | { rowid: number; status: string; message_id: string | null; atom_id: string | null; updated_at: number }
             | undefined;
-          if (!row) return { effect, ok: false, atomIds: [], error: 'effect outbox unavailable' };
+          if (!row) return { effect, ok: false, atomIds: [], error: transportOnly ? 'effect_outbox_full' : 'effect outbox unavailable' };
+          if (transportOnly && row.status === 'delivery_unknown') {
+            return { effect, ok: false, atomIds: [], error: 'effect_delivery_unknown' };
+          }
 
           let receipt: DeliveryReceipt | undefined;
           if (row.status !== 'delivered') {
             // 另一个在途投递（未超 stale 窗口）→ 让调用方稍后重试，绝不并发重投。
             const stale = createdAt - Number(row.updated_at) >= OUTBOX_STALE_MS;
-            if (claimed.changes === 0 && !stale) {
+            // A previous transport-only send may have reached its target before the process stopped.
+            if (claimed.changes === 0 && (transportOnly || !stale)) {
               return { effect, ok: false, atomIds: [], error: 'effect_in_flight' };
             }
             outbox
@@ -199,13 +229,31 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
                 "UPDATE effect_outbox SET status = 'sending', updated_at = ? WHERE scope_key = ? AND idempotency_key = ?",
               )
               .run(createdAt, scopeKey, key);
-            receipt = await options.platform.deliver({ scopeKey, content: effect.content });
+            const markUnknown = () => outbox.prepare(
+              "UPDATE effect_outbox SET status = 'delivery_unknown', updated_at = ? WHERE scope_key = ? AND idempotency_key = ?",
+            ).run(now(), scopeKey, key);
+            if (transportOnly) activeTransport.add(row.rowid);
+            try {
+              receipt = await options.platform.deliver({
+                scopeKey,
+                ...(adapterId ? { adapterId } : {}),
+                content: effect.content,
+                ...(signal ? { signal } : {}),
+              });
+            } catch (error) {
+              if (transportOnly) markUnknown();
+              throw error;
+            } finally {
+              if (transportOnly) activeTransport.delete(row.rowid);
+            }
             if (!receipt.ok) {
-              // 投递失败：释放 outbox 认领（删除行），让下一次重试可以重新投递；
-              // 保留 sending 会让"投递失败"被误判成"在途"，重试永远拿不到锁。
-              outbox
-                .prepare('DELETE FROM effect_outbox WHERE scope_key = ? AND idempotency_key = ?')
-                .run(scopeKey, key);
+              if (transportOnly && receipt.deliveryUnknown) {
+                markUnknown();
+              } else {
+                outbox
+                  .prepare('DELETE FROM effect_outbox WHERE scope_key = ? AND idempotency_key = ?')
+                  .run(scopeKey, key);
+              }
               return { effect, ok: false, atomIds: [], receipt, error: receipt.error ?? 'delivery failed' };
             }
             // 关键顺序：先记录"已投递"，再做落库事务。落库失败时重试只会补写，不会二次发送。
@@ -213,12 +261,13 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
               .prepare(
                 "UPDATE effect_outbox SET status = 'delivered', message_id = ?, updated_at = ? WHERE scope_key = ? AND idempotency_key = ?",
               )
-              .run(receipt.messageId ?? null, createdAt, scopeKey, key);
+              .run(receipt.messageId ?? null, transportOnly ? now() : createdAt, scopeKey, key);
             row = { ...row, status: 'delivered', message_id: receipt.messageId ?? null };
           } else {
-            receipt = receiptFromRow(scopeKey, 'outbox', row.message_id);
+            receipt = receiptFromRow(scopeKey, adapterId ?? 'outbox', row.message_id);
           }
 
+          if (transportOnly) return { effect, ok: true, atomIds: [], receipt };
           const text = textOf(effect.content);
           const messageId = receipt?.messageId ?? row.message_id ?? undefined;
           if (row.atom_id) {
@@ -367,9 +416,9 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
   }
 
   return {
-    async dispatch(effects: readonly KernelEffect[]): Promise<readonly EffectOutcome[]> {
+    async dispatch(effects, context): Promise<readonly EffectOutcome[]> {
       const outcomes: EffectOutcome[] = [];
-      for (const effect of effects) outcomes.push(await execute(effect));
+      for (const effect of effects) outcomes.push(await execute(effect, context?.signal));
       return outcomes;
     },
   };

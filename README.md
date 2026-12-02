@@ -106,14 +106,12 @@ KENSHIO_WEBUI_PASSWORD=your-admin-password npm start
 镜像提供 `slim`（默认，首次使用 bge-m3 时下载到 `data/models/`）与 `full`（内置 bge-m3-q8 权重）两种形态：
 
 ```bash
-# 准备宿主卷；core/ 使用 compose 内置的 kenshio-core 命名卷（Boot 独占写入）
-mkdir -p data plugins data/workspaces
+# Linux 上准备可写挂载目录。Compose 会自动创建引导状态和工作区命名卷。
+mkdir -p data plugins
 sudo chown -R 1000:1000 data plugins
 
-docker build -t kenshio/bot:slim .
-docker build --target full -t kenshio/bot:full .
-
-docker compose up -d   # 默认使用 kenshio/bot:full
+export KENSHIO_SANDBOX_TOKEN="$(openssl rand -hex 32)"
+docker compose up -d --build   # 默认构建 full，可设置 KENSHIO_BOT_TARGET=slim
 ```
 
 本体 Release 打包（生成根级 `src/` + `public/` 的 ZIP 与 `release.json`）：

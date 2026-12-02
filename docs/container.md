@@ -26,10 +26,10 @@ docker build --target full -t kenshio/bot:full .
 
 ## 2. 运行前准备
 
-根文件系统是只读的。Bot 使用宿主 `data/`、`plugins/` 挂载与独立 `kenshio-core` 命名卷；`data/workspaces` 需额外给 Sandbox 共享：
+根文件系统是只读的。Bot 挂载宿主 `data/`、`plugins/`，并单独挂载 `kenshio-core` 和 `kenshio-workspaces` 命名卷。Linux 宿主可这样准备可写目录。
 
 ```bash
-mkdir -p data plugins data/workspaces
+mkdir -p data plugins
 sudo chown -R 1000:1000 data plugins
 ```
 
@@ -38,24 +38,34 @@ sudo chown -R 1000:1000 data plugins
 然后：
 
 ```bash
-export KENSHIO_WEBUI_PASSWORD='change-me'
-export KENSHIO_SANDBOX_TOKEN="$(openssl rand -hex 32)"   # Sidecar 共享令牌（可选但强烈建议）
-docker compose up -d
+export KENSHIO_SANDBOX_TOKEN="$(openssl rand -hex 32)"   # Bot 与 Sidecar 共用令牌
+docker compose up -d --build
 ```
+
+Windows PowerShell 7 可以这样生成同格式的令牌。
+
+```powershell
+$env:KENSHIO_SANDBOX_TOKEN = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+docker compose up -d --build
+```
+
+Compose 默认构建 `full`。设置 `KENSHIO_BOT_TARGET=slim` 可跳过内置模型权重构建。建议把 `KENSHIO_SANDBOX_TOKEN` 保存到部署环境或 Compose 的 `.env`，后续启动与构建沿用此值。
 
 镜像直接把 `src/`、`specs/` 与构建后的 `public/` 复制到 `/app`；`boot.mjs` 只拉起 `/app/src/kernel.ts`。核心升级通过重新构建镜像完成，不存在 `core/current` 软链或旧 release 覆盖风险。
 `plugins` 卷为空时，入口脚本会把镜像自带的 `plugins-seed/` 复制进去（不会覆盖已有文件）。
 
 镜像内已写入 `/app/node_modules/.kenshio-lock-hash`，值等于 `sha256(package-lock.json)`；发布/验收时可与 `release.json.lockHash` 对照，确认清单与镜像一致。
 
-### 2.1 隔离沙箱 Sidecar（可选）
+### 2.1 隔离沙箱 Sidecar
 
-`docker-compose.yml` 内置 `sandbox` 服务：`internal: true` 的 `sandbox_net` 断网内网、只读根、非 root、`mem_limit: 512m` / `cpus: "1.0"` / `pids_limit: 64`，且**只挂载 `./data/workspaces:/workspaces:rw`**（不挂 `data/memory.db`、`plugins/` 或任何密钥）。Bot 通过 `http://sandbox:8080/exec` 调用，令牌由 `KENSHIO_SANDBOX_TOKEN` 同时注入两端。
+`docker-compose.yml` 的 `sandbox` 服务使用 `internal: true` 的 `sandbox_net`、只读根和 `mem_limit: 512m` / `cpus: "1.0"` / `pids_limit: 64`。Bot 将 `kenshio-workspaces` 挂到 `/app/data/workspaces`，Sidecar 只将同一卷挂到 `/workspaces`。卷由 Docker 的 Linux 文件系统提供 POSIX ACL，Windows/macOS 的宿主 bind mount 因此无需支持 ACL 或 `user.*` 扩展属性。已有宿主 `data/workspaces/` 仍在磁盘上。需要延续历史工作区时，停机备份，再将会话子目录导入命名卷并设置 `1000:1000` 所有权。
+
+Bot 通过 `http://sandbox:8080/exec` 调用，令牌由 `KENSHIO_SANDBOX_TOKEN` 同时注入两端。脚本运行环境与请求凭据隔离。
 
 ```bash
 # 只启动沙箱（不影响正在运行的 bot）
-docker compose up -d --build sandbox
-curl -fsS http://127.0.0.1:8080/health   # 容器内验证；宿主默认不映射端口
+docker compose up -d --build --wait sandbox
+docker compose exec -T sandbox python3 -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).read().decode())"
 
 # 全量重建（含 bot 侧新增插件/引擎改动）
 docker compose up -d --build
@@ -63,7 +73,7 @@ docker compose up -d --build
 
 Sidecar 预装 `pandas` / `matplotlib` / `openpyxl` / `pypdf` / `reportlab` / `pillow` / `python-docx` / `ebooklib` 与 `fonts-noto-cjk`，中文图表可直接渲染，知识库的 DOCX/XLSX/EPUB 也只在容器内解析。未配置 `KENSHIO_SANDBOX_URL` / `KENSHIO_SANDBOX_TOKEN` 或容器不可达时，`ext-sandbox` 只返回友好降级提示，不会影响其他功能。
 
-> 隔离边界：HTTP 服务固定 UID 1000，每个 `scopeHash` 工作区由服务端分配独立的 200000+ runner UID，并通过 POSIX ACL 仅授予当前作用域；执行结束立即撤销，其他作用域目录不可读。子进程经 `SETUID`/`SETGID` 降权、清空 ambient/inherited capabilities、启用 `no-new-privileges` 和 `PR_SET_DUMPABLE=0`，并使用独立 `/tmp/kenshio-sandbox-*`（0700）。工作区需位于支持 `user.*` xattr 与 POSIX ACL 的卷上；不支持时会 fail-closed 返回隔离初始化错误。
+HTTP 协调器使用 UID 0 和 Compose 中明确列出的最小权限。协调器为各工作区分配独立的非特权 UID/GID，范围为 20000–59999，通过 POSIX ACL 临时授权当前工作区。执行器清空补充组、继承和 ambient capabilities，设置 `no-new-privileges`，并通过 seccomp 禁止联网。协调器限制 `/proc` 窥探，并在执行结束后终止进程组、撤销 ACL。Sidecar 开放监听前检查卷的 ACL 并实际启动一次降权执行器。使用自定义 Docker 用户命名空间时，映射需要包含分配范围。探针失败时可查看 `docker compose logs sandbox`。
 
 Boot 状态路径由 `KENSHIO_BOOT_STATE_PATH` 覆盖，容器默认 `/app/core/.boot-state.json`；健康存活只清零崩溃计数与退避，不会清除安全模式。
 

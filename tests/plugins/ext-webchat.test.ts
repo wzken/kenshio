@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context } from '../../src/contracts.ts';
+import { spillToolOutput, resolveToolSpill } from '../../src/engine/tool-spill.ts';
 import * as webchat from '../../plugins/ext-webchat/index.ts';
 
 /**
@@ -22,7 +23,7 @@ describe('ext-webchat incremental session persistence', () => {
     ctx: Context;
     routes: Map<string, (req: any, res?: any) => any>;
     dir: string;
-    send: (sid: string, text: string) => Promise<void>;
+    send: (sid: string, content: string | { text?: string }) => Promise<void>;
   }
 
   /** 伪 SSE 响应：记录 write 出来的帧，模拟 webui 扩展路由(res.writeHead/write/end)。 */
@@ -74,7 +75,7 @@ describe('ext-webchat incremental session persistence', () => {
 
   const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
 
-  async function setup(dir?: string, opts: { dispatch?: (event: any) => Promise<void>; config?: Record<string, unknown> } = {}): Promise<Harness> {
+  async function setup(dir?: string, opts: { dispatch?: Context['ingress']['submit']; config?: Record<string, unknown> } = {}): Promise<Harness> {
     const dataDir = dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-webchat-'));
     if (!dir) cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     const ctx = new Context();
@@ -96,7 +97,7 @@ describe('ext-webchat incremental session persistence', () => {
       },
     } as never);
     ctx.provide('ingress', {
-      submit: opts.dispatch ?? (async () => {}),
+      submit: opts.dispatch ?? (async () => ({ kind: 'handled' })),
       deliver: async () => {},
     } as never);
     ctx.provide('webui', {
@@ -113,12 +114,12 @@ describe('ext-webchat incremental session persistence', () => {
       ctx,
       routes,
       dir: dataDir,
-      send: async (sid, text) => {
+      send: async (sid, content) => {
         if (!adapter) throw new Error('webchat adapter not registered');
         const idx = sid.indexOf(':');
         const chatType = (idx >= 0 ? sid.slice(0, idx) : 'private') as 'private' | 'group';
         const targetId = idx >= 0 ? sid.slice(idx + 1) : sid;
-        await adapter.send({ chatType, targetId }, { text });
+        await adapter.send({ chatType, targetId }, typeof content === 'string' ? { text: content } : { ...content });
       },
     };
   }
@@ -344,6 +345,7 @@ describe('ext-webchat incremental session persistence', () => {
         if (dispatchMode === 'throw') throw new Error('mock upstream exploded');
         await event.reply('hello reply');
         await event.reply({ text: 'second', images: ['data:image/png;base64,AA=='] });
+        return { kind: 'handled' };
       },
     });
     const sse = openSse(h.routes, 'private:send-route');
@@ -365,14 +367,55 @@ describe('ext-webchat incremental session persistence', () => {
     sse.res.frames.length = 0;
     const failed = await sendRoute({ body: { sessionId: 'private:send-route', chatType: 'private', text: 'boom' } }, {});
     expect(failed.ok).toBe(false);
-    expect(failed.error).toContain('mock upstream exploded');
+    expect(failed.error).toBe('本轮执行失败，请稍后重试。');
     const errFrames = sse.res.frames.join('');
     expect(errFrames).toContain('event: failed');
-    expect(errFrames).toContain('mock upstream exploded');
+    expect(errFrames).toContain(failed.error);
+    expect(errFrames).not.toContain('mock upstream exploded');
+    expect(errFrames).not.toContain('event: done');
     expect(errFrames).not.toContain('event: error\ndata:');
 
     sse.close();
     await sse.pending;
+  });
+
+  it.each([
+    { label: 'ingress rejection', receipt: { kind: 'rejected', reason: 'internal-detail' }, error: '消息未被接收，请稍后重试。' },
+    { label: 'actor failure', receipt: { kind: 'turn', result: { ids: [], status: 'failed', error: 'internal-detail', startedAt: 0, finishedAt: 1 } }, error: '本轮执行失败，请稍后重试。' },
+    { label: 'turn failure after actor completion', receipt: { kind: 'turn', result: { ids: [], status: 'completed', outcome: 'failed', error: 'internal-detail', startedAt: 0, finishedAt: 1 } }, error: '本轮执行失败，请稍后重试。' },
+    { label: 'aborted actor', receipt: { kind: 'turn', result: { ids: [], status: 'aborted', startedAt: 0, finishedAt: 1 } }, error: '本轮已中止。' },
+    { label: 'aborted turn after actor completion', receipt: { kind: 'turn', result: { ids: [], status: 'completed', outcome: 'aborted', startedAt: 0, finishedAt: 1 } }, error: '本轮已中止。' },
+    { label: 'handled command', receipt: { kind: 'handled' } },
+    { label: 'observed message', receipt: { kind: 'turn', result: { ids: [], status: 'completed', outcome: 'observed', startedAt: 0, finishedAt: 1 } } },
+    { label: 'committed silent turn', receipt: { kind: 'turn', result: { ids: [], status: 'completed', outcome: 'committed', startedAt: 0, finishedAt: 1 } } },
+    { label: 'steer consumed without turn outcome', receipt: { kind: 'turn', result: { ids: [], status: 'completed', startedAt: 0, finishedAt: 1 } } },
+    { label: 'blocked turn with user notice', receipt: { kind: 'turn', result: { ids: [], status: 'completed', outcome: 'blocked', startedAt: 0, finishedAt: 1 } } },
+  ] satisfies Array<{ label: string; receipt: Awaited<ReturnType<Context['ingress']['submit']>>; error?: string }>)('reflects $label in JSON, SSE, and history', async ({ receipt, error }) => {
+    const sessionId = 'private:receipt-check';
+    const saveReply = receipt.kind === 'turn' && (receipt.result.outcome === 'blocked' || receipt.result.outcome === 'failed');
+    const h = await setup(undefined, { dispatch: async (event) => {
+      if (saveReply) await event.reply('已保存的通知');
+      return receipt;
+    } });
+    const sse = openSse(h.routes, sessionId);
+    const post = await h.routes.get('POST /send')!({ body: { sessionId, text: 'hi' } }, {});
+    sse.close();
+    await sse.pending;
+    expect(post).toMatchObject({ ok: error === undefined, sessionId, message: { role: 'user', text: 'hi' } });
+    expect(post.error).toBe(error);
+    expect(post.replies).toHaveLength(saveReply ? 1 : 0);
+    const frames = sse.res.frames.map((frame) => {
+      const [event, data] = frame.trim().split('\n');
+      return { event: event!.slice('event: '.length), data: JSON.parse(data!.slice('data: '.length)) };
+    });
+    const saved = [post.message, ...post.replies];
+    expect(frames.filter(({ event }) => event === 'message_saved').map(({ data }) => data.message)).toEqual(saved);
+    expect(frames.filter(({ event }) => event === 'done' || event === 'failed')).toEqual([
+      error ? { event: 'failed', data: { sessionId, message: error } }
+        : { event: 'done', data: { sessionId, replyCount: post.replies.length } },
+    ]);
+    expect(JSON.stringify(post)).not.toContain('internal-detail');
+    expect(h.routes.get('GET /sessions')!({}, {}).sessions[0].messages).toEqual(saved);
   });
 
   it('P4.2: 主动消息先落盘 atomId，再推 reply/message_saved；产物 deliverable 先于终态 reply', async () => {
@@ -382,6 +425,7 @@ describe('ext-webchat incremental session persistence', () => {
           text: '带产物的回复',
           deliverables: [{ path: 'out/report.md', kind: 'markdown', title: '报告' }],
         });
+        return { kind: 'handled' };
       },
     });
     const sse = openSse(h.routes, 'private:artifact');
@@ -444,7 +488,10 @@ describe('ext-webchat incremental session persistence', () => {
   });
   it('validates uploaded image/audio data URLs, forwards bytes to the event, and honors writeMemory', async () => {
     let captured: any;
-    const h = await setup(undefined, { dispatch: async (event: any) => { captured = event; } });
+    const h = await setup(undefined, { dispatch: async (event) => {
+      captured = event;
+      return { kind: 'handled' };
+    } });
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]).toString('base64');
     const wav = Buffer.from('RIFFxxxxWAVE').toString('base64');
     const res = await h.routes.get('POST /send')!({
@@ -480,24 +527,59 @@ describe('ext-webchat incremental session persistence', () => {
     expect(localPath.ok).toBe(false);
   });
 
-  it('attaches after-llm usage/timings telemetry to the next assistant message', async () => {
-    const h = await setup();
-    h.ctx.emit('bot/after-llm', {
-      event: { sessionId: 'private:telemetry', chatType: 'private' },
-      decision: { decidedBy: {} },
-      contextSlots: {}, tools: [{ name: 'weather_query' }], history: [],
-    } as any, 'reply', {
-      usage: { promptTokens: 1000, cachedTokens: 700, completionTokens: 80 },
-      timings: { compileMs: 12, reasonMs: 340, totalMs: 360 },
-    } as any);
-    await h.send('private:telemetry', '带遥测的回复');
-    const listed = h.routes.get('GET /sessions')!({}, {});
-    const session = listed.sessions.find((item: any) => item.id === 'private:telemetry');
-    expect(session.messages[0].telemetry).toMatchObject({
+  it('returns the same saved adapter reply through SSE, POST, and refreshed history', async () => {
+    const h = await setup(undefined, { dispatch: async (event) => {
+      event.onProgress?.({ kind: 'reasoning', text: 'step 1. ' });
+      event.onProgress?.({ kind: 'reasoning', text: 'step 2.' });
+      const req = {
+        event: { ...event },
+        decision: { decidedBy: {} },
+        contextSlots: {}, tools: [{ name: 'weather_query' }], history: [],
+      };
+      const meta = {
+        usage: { promptTokens: 1000, cachedTokens: 700, completionTokens: 80 },
+        timings: { compileMs: 12, reasonMs: 340, totalMs: 360 },
+      };
+      const reply = { text: 'reply with telemetry' };
+      const [attach] = h.ctx.events.dispatch('serial', ['bot/after-llm', req, reply, meta]);
+      const annotated = await attach!(req, reply, meta) as typeof reply;
+      await h.send(event.sessionId, 'unrelated proactive delivery');
+      await h.send(event.sessionId, annotated);
+      return { kind: 'handled' };
+    } });
+    const sessionId = 'private:telemetry';
+    const sse = openSse(h.routes, sessionId);
+    const post = await h.routes.get('POST /send')!({ body: { sessionId, text: 'hi' } }, {});
+    sse.close();
+    await sse.pending;
+    const saved = sse.res.frames.filter((frame) => frame.startsWith('event: message_saved\n'))
+      .map((frame) => JSON.parse(frame.split('\n')[1]!.slice('data: '.length)).message);
+    expect(saved[0]).toEqual(post.message);
+    expect(saved[1].reasoning).toBeUndefined();
+    expect(saved[2]).toEqual(post.replies[0]);
+    expect(post.replies).toHaveLength(1);
+    expect(post.replies[0].reasoning).toBe('step 1. step 2.');
+    expect(post.replies[0].telemetry).toMatchObject({
       compileMs: 12, reasonMs: 340, totalMs: 360, promptTokens: 1000,
       cachedTokens: 700, completionTokens: 80, cacheHitRate: 0.7,
     });
-    expect(session.messages[0].telemetry.tools).toContain('weather_query');
+    expect(post.replies[0].telemetry.tools).toContain('weather_query');
+    await h.ctx.root.fiber.dispose();
+    const fresh = await setup(h.dir);
+    const listed = fresh.routes.get('GET /sessions')!({}, {});
+    expect(listed.sessions.find((item: any) => item.id === sessionId).messages).toEqual(saved);
+  });
+
+  it('only publishes a saved message after its storage append succeeds', async () => {
+    const h = await setup();
+    const sessionId = 'private:append-failure';
+    const sse = openSse(h.routes, sessionId);
+    vi.spyOn(fs, 'appendFileSync').mockImplementationOnce(() => { throw new Error('storage unavailable'); });
+    const post = await h.routes.get('POST /send')!({ body: { sessionId, text: 'hi' } }, {});
+    expect(post.ok).toBe(false);
+    expect(sse.res.frames.join('')).not.toContain('event: message_saved');
+    sse.close();
+    await sse.pending;
   });
 
   it('v2.1.6: 超过 50 个活跃会话后仍能从磁盘回读旧会话', async () => {
@@ -514,7 +596,10 @@ describe('ext-webchat incremental session persistence', () => {
     let captured: any;
     const h = await setup(undefined, {
       config: { allowObserveMemory: false },
-      dispatch: async (event) => { captured = event; },
+      dispatch: async (event) => {
+        captured = event;
+        return { kind: 'handled' };
+      },
     });
     const res = await h.routes.get('POST /send')!({
       body: { sessionId: 'private:locked', chatType: 'private', text: '不应写记忆', writeMemory: true },
@@ -592,10 +677,38 @@ describe('ext-webchat incremental session persistence', () => {
     handler!({ query: { sessionId: '../etc', path: 'note.md' } }, badSession);
     expect(badSession.status).toBe(400);
   });
+  it('downloads a published tool spill within its WebChat scope', async () => {
+    const sessionId = 'private:spill';
+    const h = await setup(undefined, { dispatch: async (event) => {
+      const inline = spillToolOutput('complete tool output', {
+        dataDir: h.dir, scopeKey: `web:${sessionId}`, turnId: event.messageId!, callId: 'tool', maxChars: 3,
+      });
+      const hint = inline.match(/data\/cache\/tool-spill\/[\w.-]+\.txt/)![0];
+      const file = resolveToolSpill(h.dir, hint, `web:${sessionId}`)!;
+      const unpublished = fakeSseRes();
+      h.routes.get('GET /file')!({ query: { path: file, sessionId } }, unpublished);
+      expect(unpublished.status).toBe(404);
+      await event.reply({ text: 'tool output', deliverables: [{ path: file, kind: 'code' }] });
+      return { kind: 'handled' };
+    } });
+    const result = await h.routes.get('POST /send')!({ body: { sessionId, text: 'show spill' } }, {});
+    const spill = result.replies[0].deliverables[0].path;
+    const file = h.routes.get('GET /file')!;
+    const response = { ...fakeSseRes(), end: vi.fn() };
+    file({ query: { path: spill, sessionId } }, response);
+    expect(response.end).toHaveBeenCalledWith(Buffer.from('complete tool output'));
+    const denied = fakeSseRes();
+    file({ query: { path: spill, sessionId: 'private:other' } }, denied);
+    expect(denied.status).toBe(404);
+  });
+
   it('POST /send 接收数据文件并交给 ingress（event.files），用于写入会话工作区', async () => {
     let received: any;
     const h = await setup(undefined, {
-      dispatch: async (event: any) => { received = event; },
+      dispatch: async (event) => {
+        received = event;
+        return { kind: 'handled' };
+      },
     });
     const sendRoute = h.routes.get('POST /send')!;
     const csv = Buffer.from('月份,金额\n1,100\n', 'utf8').toString('base64');
@@ -652,6 +765,19 @@ describe('WebChatView live-render wiring (static gate)', () => {
     expect(source).toContain('message.images');
     expect(source).toContain('cacheHitRate');
     expect(source).toContain('sandbox_exec');
+  });
+
+  it('preserves the selected quote on mouse down and disables streamed card actions', () => {
+    expect(source).toMatch(/onMouseDown=\{\(event\) => event\.preventDefault\(\)\}\s+onClick=\{\(\) => quoteMessage\(message\)\}/);
+    expect(source).toContain('<MarkdownText text={streaming.text} actionsDisabled />');
+  });
+
+  it('keeps the draft stream across unrelated saved messages and merges the failed POST receipt', () => {
+    const savedHandler = source.match(/if \(event === 'message_saved'\) \{[\s\S]*?\n        \}/)?.[0];
+    expect(savedHandler).toContain('mergeSavedMessages');
+    expect(savedHandler).not.toContain('setStreaming');
+    const sendHandler = source.slice(source.indexOf('  const send = async'), source.indexOf('  const activeSession ='));
+    expect(sendHandler).toMatch(/mergeSavedMessages\(current, saved\)[\s\S]*if \(!data\.ok\)/);
   });
 
 });

@@ -4,8 +4,6 @@ import {
   Context,
   writeJsonAtomic,
   type PluginConfigSchema,
-  type ReplyContent,
-  type ToolExecution,
   type ToolInfo,
   type ToolPolicy,
   type WebuiResponse,
@@ -118,11 +116,6 @@ const sanitizePolicy = (raw: Record<string, unknown>, strict = false): ToolPolic
   return out;
 };
 
-function resultLooksLikeError(result: string | ReplyContent): boolean {
-  const text = typeof result === 'string' ? result : String(result?.text ?? '');
-  return /^(?:错误|失败|执行失败|工具执行失败|搜索失败|抓取失败|研究失败|超时|已取消|权限不足)|^Error\s*[:：]/i.test(text.trim());
-}
-
 export function apply(ctx: Context, config: Record<string, unknown> = {}) {
   const storeDir = typeof config.__dataDir === 'string'
     ? path.join(config.__dataDir, 'plugin-data', name)
@@ -168,11 +161,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     }
     appliedKeys.clear();
     toolStats.clear();
-    for (const pending of allPending) {
-      clearTimeout(pending.timer);
-      if (pending.signal && pending.onAbort) pending.signal.removeEventListener('abort', pending.onAbort);
-    }
-    allPending.clear();
   });
 
   const effectiveOf = (t: ToolInfo, persisted?: ToolPolicy) => {
@@ -188,64 +176,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     };
   };
 
-  // 轻量有界统计：pre 记 calls/lastUsedAt，post 记耗时与结果形态。
+  // 完成通知覆盖拒绝、超时及异常，不依赖前置/后置之间推测调用身份。
   const toolStats = new Map<string, MutableToolStat>();
-  interface PendingCall {
-    stat: MutableToolStat;
-    startedAt: number;
-    timer: NodeJS.Timeout;
-    signal?: AbortSignal;
-    onAbort?: () => void;
-    settled: boolean;
-  }
-  const allPending = new Set<PendingCall>();
-  const pendingByArgs = new WeakMap<object, PendingCall>();
-  const pendingByEvent = new WeakMap<object, Map<string, PendingCall>>();
-  const pendingFallback = new Map<string, PendingCall[]>();
-
-  const putPending = (exec: ToolExecution, pending: PendingCall): void => {
-    allPending.add(pending);
-    const args = exec.args;
-    if (args && typeof args === 'object') {
-      pendingByArgs.set(args, pending);
-      return;
-    }
-    if (exec.event) {
-      const byTool = pendingByEvent.get(exec.event) ?? new Map<string, PendingCall>();
-      byTool.set(exec.toolName, pending);
-      pendingByEvent.set(exec.event, byTool);
-      return;
-    }
-    const queue = pendingFallback.get(exec.toolName) ?? [];
-    queue.push(pending);
-    if (queue.length > 200) queue.shift();
-    pendingFallback.set(exec.toolName, queue);
-  };
-  const takePending = (exec: ToolExecution): PendingCall | undefined => {
-    const args = exec.args;
-    if (args && typeof args === 'object') {
-      const found = pendingByArgs.get(args);
-      pendingByArgs.delete(args);
-      return found;
-    }
-    if (exec.event) {
-      const byTool = pendingByEvent.get(exec.event);
-      const found = byTool?.get(exec.toolName);
-      byTool?.delete(exec.toolName);
-      return found;
-    }
-    const queue = pendingFallback.get(exec.toolName);
-    return queue?.shift();
-  };
-  const finishPending = (pending: PendingCall, failed: boolean): void => {
-    if (pending.settled) return;
-    pending.settled = true;
-    clearTimeout(pending.timer);
-    pending.signal?.removeEventListener('abort', pending.onAbort!);
-    allPending.delete(pending);
-    pending.stat.totalMs += Math.max(0, Date.now() - pending.startedAt);
-    if (failed) pending.stat.errors += 1;
-  };
   const statOf = (toolName: string): MutableToolStat => {
     const found = toolStats.get(toolName);
     if (found) return found;
@@ -258,31 +190,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     return fresh;
   };
 
-  ctx.on('tools/pre-execute', (exec: ToolExecution) => {
-    const stat = statOf(exec.toolName);
+  ctx.on('tools/settled', (completion) => {
+    const stat = statOf(completion.toolName);
     stat.calls += 1;
-    stat.lastUsedAt = Date.now();
-    const configured = ctx.pipeline.listTools().find((tool) => tool.name === exec.toolName)?.spec.timeoutMs;
-    const effectiveTimeout = Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, Number(configured) || 15_000));
-    const pending: PendingCall = {
-      stat,
-      startedAt: stat.lastUsedAt,
-      settled: false,
-      // 拒绝/异常/超时不会触发 post-execute；到点仍未见后置钩子，按失败并统一清理。
-      timer: setTimeout(() => finishPending(pending, true), effectiveTimeout + 1_500),
-      ...(exec.signal ? { signal: exec.signal } : {}),
-    };
-    pending.onAbort = () => finishPending(pending, true);
-    pending.timer.unref?.();
-    exec.signal?.addEventListener('abort', pending.onAbort!, { once: true });
-    if (exec.signal?.aborted) finishPending(pending, true);
-    else putPending(exec, pending);
-    return undefined;
-  });
-  ctx.on('tools/post-execute', (exec: ToolExecution, result: string | ReplyContent) => {
-    const pending = takePending(exec);
-    if (pending) finishPending(pending, resultLooksLikeError(result));
-    return undefined;
+    stat.lastUsedAt = completion.finishedAt;
+    stat.totalMs += completion.durationMs;
+    if (completion.outcome !== 'success') stat.errors += 1;
   });
 
   const statsOf = (toolName: string): ToolStat => {

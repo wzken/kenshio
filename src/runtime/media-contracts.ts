@@ -87,6 +87,9 @@ export interface MediaMemeDigest {
 export interface MediaEnrichOptions {
   sha256: string;
   kind: 'vision' | 'asr';
+  signal?: AbortSignal;
+  /** Inbound callers defer atom writes until SafetyGate has inspected the result. */
+  backfillAtoms?: boolean;
   /** true 时忽略缓存强制重新富化（默认 false，同 sha256 0-token 复用）。 */
   force?: boolean;
   /** 缓存命中时仍需回填的目标原子（可与 sha 无关，例如转发的同一张图）。 */
@@ -97,6 +100,7 @@ export interface MediaEnrichOptions {
 export interface MediaEnricherInput {
   asset: MediaAsset;
   data: Uint8Array;
+  signal?: AbortSignal;
 }
 
 export interface MediaVisionResult {

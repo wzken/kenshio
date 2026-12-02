@@ -431,6 +431,7 @@ describe('reason-loop（v2 主线推理）', () => {
         llm: service,
         pipeline,
         event: { ...makeEvent(), messageId: 'turn-1' },
+        scopeKey: 'web:private:tool-spill-test',
         systemPrompt: 'sys',
         userText: 'user',
         tools: [{
@@ -448,8 +449,9 @@ describe('reason-loop（v2 主线推理）', () => {
       const content = String(toolMessage?.content);
       expect(content.startsWith(head)).toBe(true);
       expect(content).toContain(tail);
-      expect(content).toContain('data/cache/tool-spill/turn-1-spill-1.txt');
-      expect(fs.existsSync(path.join(dataDir, 'cache', 'tool-spill', 'turn-1-spill-1.txt'))).toBe(true);
+      const spillName = fs.readdirSync(path.join(dataDir, 'cache', 'tool-spill'))[0];
+      expect(spillName).toMatch(/^(?:[a-f0-9]{32}-){2}[a-f0-9]{32}\.txt$/);
+      expect(content).toContain(`data/cache/tool-spill/${spillName}`);
     } finally {
       fs.rmSync(dataDir, { recursive: true, force: true });
     }
@@ -533,7 +535,7 @@ describe('reason-loop（v2 主线推理）', () => {
       { text: '收到补充' },
     ]);
     const pipeline = { async runTool() { return 'ok'; } } as unknown as PipelineService;
-    const commit = vi.fn();
+    const commit = vi.fn((_signal: AbortSignal | undefined, inject: (isAdmin: boolean) => void) => inject(false));
     const resolve = vi.fn();
     const result = await runReasonLoop({
       llm: service,
@@ -552,17 +554,15 @@ describe('reason-loop（v2 主线推理）', () => {
         text: '还有一点',
         senderId: 'u1',
         targetActorUid: 'u1',
-        isAdmin: false,
         receivedAt: 1,
         commit,
-        followup: vi.fn(),
         resolve,
       }],
     });
     expect(result.text).toBe('收到补充');
     expect(commit).toHaveBeenCalledTimes(1);
     expect(resolve).toHaveBeenCalledWith(true);
-    expect(calls[1]!.messages.some((message) => String(message.content).includes('[同用户追问] 还有一点'))).toBe(true);
+    expect(calls[1]!.messages).toContainEqual({ role: 'user', content: '[同用户追问] "还有一点"' });
   });
 
   it('P3.4: 支持 vision 时引用图最多 3 张以续轮消息注入，非 http 图直接忽略', async () => {

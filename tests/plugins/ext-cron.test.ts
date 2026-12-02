@@ -9,10 +9,12 @@ import {
   type ToolCallContext,
   type ToolSpec,
   type UnifiedMessageEvent,
+  type WebuiRequest,
 } from '../../src/contracts.ts';
 import * as storageSqlitePlugin from '../../src/plugins/storage-sqlite/index.ts';
 import * as extCron from '../../plugins/ext-cron/index.ts';
 import { submitScheduledViaActor } from '../../plugins/ext-cron/scheduling.ts';
+import { createFakeLlm, createLiveHarness, groupEvent } from '../engine/live-harness.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -59,6 +61,7 @@ async function createCronEnv(options: {
   tickIntervalMs?: number;
   jobTimeoutMs?: number;
   legacy?: LegacyState;
+  onAgent?: (event: UnifiedMessageEvent, signal: AbortSignal) => Promise<void>;
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `kenshio-ext-cron-${++dirSeq}-`));
   const dataDir = path.join(root, 'data');
@@ -87,12 +90,12 @@ async function createCronEnv(options: {
       tools.set(spec.name, spec);
       return () => tools.delete(spec.name);
     },
-    async invokeTool(name: string, args: unknown, event?: UnifiedMessageEvent) {
+    async invokeTool(name: string, args: unknown, event?: UnifiedMessageEvent, signal?: AbortSignal) {
       const spec = tools.get(name);
       if (!spec) throw new Error(`Tool not found: ${name}`);
       return spec.execute(args as Record<string, unknown>, {
         event,
-        signal: new AbortController().signal,
+        signal: signal ?? new AbortController().signal,
       });
     },
   } as never);
@@ -159,9 +162,11 @@ async function createCronEnv(options: {
   } as never);
 
   ctx.provide('ingress', {
-    async submit(event: UnifiedMessageEvent) {
+    async submit(event: UnifiedMessageEvent, signal: AbortSignal) {
       ingressEvents.push(event);
-      await event.reply('agent-reply');
+      if (options.onAgent) await options.onAgent(event, signal);
+      else await event.reply('agent-reply');
+      return { kind: 'turn', result: { ids: [], status: 'completed', outcome: 'committed', startedAt: 0, finishedAt: 0 } };
     },
     async deliver() {},
   } as never);
@@ -642,11 +647,13 @@ describe('ext-cron atomic scheduling', () => {
   it('drains an in-flight execution before deleting a job and never delivers the late tool result', async () => {
     const h = await createCronEnv();
     let started = false;
+    let executionSignal: AbortSignal | undefined;
     h.tools.set('slow_tool', {
       name: 'slow_tool',
       description: '慢工具',
       parameters: { type: 'object', properties: {} },
-      async execute() {
+      async execute(_args, { signal }) {
+        executionSignal = signal;
         started = true;
         await new Promise((resolve) => setTimeout(resolve, 120));
         return 'late-result';
@@ -673,11 +680,129 @@ describe('ext-cron atomic scheduling', () => {
     const startedDelete = Date.now();
     expect(await h.routes.get('DELETE /jobs/:id')!({ params: { id: 'drain-me' } }, {})).toEqual({ ok: true });
     expect(Date.now() - startedDelete).toBeGreaterThanOrEqual(60);
+    expect(executionSignal?.aborted).toBe(true);
     await running;
 
     expect(Number((h.ctx.storage.db.prepare('SELECT COUNT(*) AS n FROM ext_cron_jobs').get() as { n: number }).n)).toBe(0);
     expect(Number((h.ctx.storage.db.prepare('SELECT COUNT(*) AS n FROM ext_cron_runs').get() as { n: number }).n)).toBe(0);
     expect(h.sentMessages).toHaveLength(0);
+  });
+
+  it('lets a scheduled tool cancel its own run without waiting on itself or recreating history', async () => {
+    const h = await createCronEnv();
+    let cancelResult: unknown;
+    h.tools.set('cancel_self', {
+      name: 'cancel_self',
+      description: '取消当前任务',
+      parameters: { type: 'object', properties: {} },
+      async execute(_args, context) {
+        cancelResult = await h.tools.get('cancel_task')!.execute({ id: 'self' }, context);
+        return 'late-result';
+      },
+    });
+    h.routes.get('POST /jobs')!({
+      body: {
+        id: 'self', name: '自删', delayMinutes: 5, action: 'tool', payload: 'cancel_self',
+        target: { platform: 'onebot', sessionId: 'onebot:group:500' },
+      },
+    }, {});
+
+    await h.routes.get('POST /jobs/:id/run')!({ params: { id: 'self' } }, {});
+    await waitFor(() => cancelResult !== undefined, 400);
+    expect(cancelResult).toContain('已取消任务 [self]');
+    expect(h.routes.get('GET /jobs')!({}, {})).toMatchObject({ jobs: [], logs: [] });
+    expect(h.sentMessages).toEqual([]);
+  });
+
+  it('passes targeted cancellation to a scheduled agent turn on delete', async () => {
+    let executionSignal: AbortSignal | undefined;
+    const h = await createCronEnv({ onAgent: async (_event, signal) => {
+      executionSignal = signal;
+      expect(signal).toBeInstanceOf(AbortSignal);
+      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+    } });
+    h.routes.get('POST /jobs')!({
+      body: {
+        id: 'stop-agent', name: '终止唤醒', delayMinutes: 5, action: 'agent', payload: '提醒内容',
+        target: { platform: 'onebot', sessionId: 'onebot:group:500' },
+      },
+    }, {});
+
+    const running = h.routes.get('POST /jobs/:id/run')!({ params: { id: 'stop-agent' } }, {});
+    try {
+      await waitFor(() => executionSignal !== undefined);
+      expect(await h.routes.get('DELETE /jobs/:id')!({ params: { id: 'stop-agent' } }, {})).toEqual({ ok: true });
+      expect(executionSignal?.aborted).toBe(true);
+    } finally {
+      await running;
+    }
+    expect(h.routes.get('GET /jobs')!({}, {})).toMatchObject({ jobs: [], logs: [] });
+  });
+
+  async function createLiveCron(llm = createFakeLlm()) {
+    const h = await createLiveHarness({ llm });
+    cleanups.push(() => h.close());
+    type Route = (req: Pick<WebuiRequest, 'body' | 'params'>) => unknown;
+    const routes = new Map<string, Route>();
+    h.ctx.provide('webui', {
+      registerPage: () => () => {},
+      registerRoute(_plugin: string, method: string, route: string, handler: Route) {
+        routes.set(`${method} ${route}`, handler);
+        return () => {};
+      },
+    } as never);
+    await h.ctx.plugin({ name: extCron.name, inject: extCron.inject.required, apply: extCron.apply }, { tickIntervalMs: 60_000 });
+    const add = (id: string, payload: string, platform = 'onebot') => routes.get('POST /jobs')!({ body: {
+      id, name: id, delayMinutes: 10, action: 'agent', payload, target: { platform, sessionId: `${platform}:group:100` },
+    } });
+    return { h, add, run: (id: string) => routes.get('POST /jobs/:id/run')!({ params: { id } }), list: () => routes.get('GET /jobs')!({}) };
+  }
+
+  it('retains own-run authorization through the live Actor queue and cloned turn event', async () => {
+    const llm = createFakeLlm({ toolCallsQueue: [[], [{ id: 'check-cron', name: 'cron_fixture_cancel', args: {} }]] });
+    const cron = await createLiveCron(llm);
+    const { h } = cron;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const chat = llm.service.chat.bind(llm.service);
+    llm.service.chat = async (req) => {
+      if (req.task === 'chat' && llm.calls.every((call) => call.task !== 'chat')) await gate;
+      return chat(req);
+    };
+    let neighborReply: string | undefined;
+    h.ctx.pipeline.registerTool({
+      name: 'cron_fixture_cancel', description: 'Test cron authorization', resident: true,
+      parameters: { type: 'object', properties: {} },
+      async execute(_args, { event, signal }) {
+        neighborReply = String(await h.ctx.pipeline.invokeTool('cancel_task', { id: 'neighbor' }, event, signal));
+        return h.ctx.pipeline.invokeTool('cancel_task', { id: 'self' }, event, signal);
+      },
+    });
+    expect(cron.add('neighbor', '另一个任务')).toMatchObject({ ok: true });
+    expect(cron.add('self', '取消当前任务')).toMatchObject({ ok: true });
+    const first = h.send(groupEvent({ messageId: 'hold-cron', text: '先等一下' }));
+    let scheduled: unknown;
+    try {
+      await h.waitFor(() => Boolean(h.ctx.actor!.running('qq:group:100')));
+      scheduled = cron.run('self');
+      await h.waitFor(() => h.ctx.actor!.pending('qq:group:100') > 0);
+    } finally {
+      release();
+      await Promise.all([first, scheduled]);
+    }
+    expect(neighborReply).toContain('拒绝操作');
+    expect(cron.list()).toMatchObject({ jobs: [expect.objectContaining({ id: 'neighbor' })], logs: [] });
+  });
+
+  it('records rejected ingress and failed or blocked turns as failed scheduled runs', async () => {
+    const cron = await createLiveCron(createFakeLlm({ failChat: true }));
+    expect(cron.add('reject', '触发入口拒绝', 'unknown')).toMatchObject({ ok: true });
+    expect(cron.add('fail', '触发模型失败')).toMatchObject({ ok: true });
+    expect(await cron.run('reject')).toMatchObject({ log: { ok: false, detail: expect.stringContaining('adapter-unknown') } });
+    expect(await cron.run('fail')).toMatchObject({ log: { ok: false, detail: expect.stringContaining('failed') } });
+    cron.h.ctx.pipeline.registerGuard('cron-test-deny', () => false);
+    expect(cron.add('blocked', '触发拦截')).toMatchObject({ ok: true });
+    expect(await cron.run('blocked')).toMatchObject({ log: { ok: false, detail: expect.stringContaining('blocked') } });
   });
 
   it('prunes runs by 30 days AND 200 rows after every write', async () => {

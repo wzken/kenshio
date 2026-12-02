@@ -19,10 +19,11 @@ import {
   withTimeout,
   type PipelineRuntimeConfig,
 } from './reply-format.ts';
-import { bindSlashArgs, ToolRegistry } from './tool-registry.ts';
+import { bindSlashArgs, ToolDeniedError, ToolRegistry } from './tool-registry.ts';
 import { runToolPostHooks, runToolPreHooks } from './tool-interception.ts';
 import { installControlTools, trackTurns, TurnControl } from './pipeline-control.ts';
 import { evaluateSafetyGate } from './nodes/safety-gate.ts';
+import { raceWithSignal } from './timeout.ts';
 
 export const name = 'pipeline';
 export const inject: string[] = [];
@@ -124,6 +125,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
       runToolPreHooks(this.ownerCtx, this.config.hookTimeoutMs, entry, args, event, signal),
     post: (entry, args, result, event, signal) =>
       runToolPostHooks(this.ownerCtx, this.config.hookTimeoutMs, entry, args, result, event, signal),
+    settled: (completion) => this.ownerCtx.emit('tools/settled', Object.freeze(completion)),
   });
   /** 在途回合（/stop 归属校验）。 */
   private readonly turns = new TurnControl();
@@ -197,33 +199,45 @@ class PipelineServiceImpl extends Service implements PipelineService {
     toolName: string,
     args: unknown,
     event?: UnifiedMessageEvent,
+    signal?: AbortSignal,
   ): Promise<string | ReplyContent> {
     const view = this.registry.findByName(toolName);
-    if (!view || !view.enabled) {
-      throw new Error(`Tool "${toolName}" is not registered or disabled`);
-    }
+    if (!view) throw new Error(`Tool "${toolName}" is not registered or disabled`);
+    const deny = (reason: string): never => {
+      this.emitToolDenial(view.entry.exposedName);
+      throw new ToolDeniedError(view.entry.exposedName, reason);
+    };
+    if (!view.enabled) deny(`Tool "${toolName}" is not registered or disabled`);
     // 无 event 表示"系统内部调用"，缺少任何可验证的身份上下文：不能据此绕过
     // adminOnly（契约：管理员权限只认 ctx.auth.isAdmin(event)）。scope 同理，
     // 无法判定会话类型时仅允许 'all' 工具。
     if (view.adminOnly && !event) {
-      throw new Error(
+      deny(
         `Permission denied: tool "${toolName}" is admin-only and requires an event context`,
       );
     }
     if (!event && view.scope !== 'all') {
-      throw new Error(
+      deny(
         `Tool "${toolName}" is restricted to the "${view.scope}" chat type and requires an event context`,
       );
     }
     if (event) {
       if (view.scope !== 'all' && view.scope !== event.chatType) {
-        throw new Error(`Tool "${toolName}" is not allowed in ${event.chatType} chat`);
+        deny(`Tool "${toolName}" is not allowed in ${event.chatType} chat`);
       }
       if (view.adminOnly && !this.isAdmin(event)) {
-        throw new Error(`Permission denied: tool "${toolName}" is restricted to Bot admins`);
+        deny(`Permission denied: tool "${toolName}" is restricted to Bot admins`);
       }
     }
-    return this.registry.executeView(view, args, event);
+    return this.registry.executeView(view, args, event, signal);
+  }
+
+  private emitToolDenial(toolName: string): void {
+    try {
+      this.ownerCtx.emit('tools/settled', Object.freeze({ toolName, outcome: 'denied', durationMs: 0, finishedAt: Date.now() }));
+    } catch (error) {
+      console.error('[pipeline] completion listener failed:', error);
+    }
   }
 
   listTools(): ToolInfo[] {
@@ -235,19 +249,21 @@ class PipelineServiceImpl extends Service implements PipelineService {
   }
 
   /**
-   * 斜杠直通执行体：控制面唯一入口。
-   * 返回 trace note（`cmd` / `denied:cmd` / `error:cmd`），不回抛异常。
+   * 斜杠执行错误转为用户提示。调用方取消时立即停止。
    */
   private async runSlash(
     event: UnifiedMessageEvent,
     parsed: { cmd: string; args: string },
     view: ReturnType<ToolRegistry['findBySlash']> & object,
-  ): Promise<string> {
+    signal?: AbortSignal,
+  ): Promise<void> {
+    signal?.throwIfAborted();
     if (view.adminOnly && !this.isAdmin(event)) {
+      this.emitToolDenial(view.entry.exposedName);
       if (this.config.noPermissionReply) {
         try { await event.reply('这个指令要管理员才能用，你可以在群里找管理员帮忙。'); } catch { /* 回复失败不影响判定 */ }
       }
-      return `denied:${parsed.cmd}`;
+      return;
     }
     // 0-Token 直通同样要发工具进度：WebChat 等前端据此渲染工具 chip，
     // 未发 tool_end 会让 chip 一直挂到本轮结束。这里只加旁路事件，不改执行/超时/权限语义。
@@ -262,6 +278,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
     };
     // 回复失败只记日志：指令本身已执行完，不该走下面的失败分支（原实现会二次 reply + 二次 end）。
     const replySafely = async (content: string | ReplyContent): Promise<void> => {
+      if (signal?.aborted) return;
       try {
         await event.reply(content);
       } catch (replyErr) {
@@ -274,17 +291,17 @@ class PipelineServiceImpl extends Service implements PipelineService {
         view,
         bindSlashArgs(view.entry.spec, parsed.args),
         event,
+        signal,
       );
       emitToolEnd(slashProgressSummary(result));
       if (result) await replySafely(result);
-      return parsed.cmd;
     } catch (err) {
       // 执行失败也要发 tool_end：否则前端工具 chip 会悬挂，等 done 才消失。
-      emitToolEnd('执行失败');
+      emitToolEnd(signal?.aborted ? '已取消' : '执行失败');
+      signal?.throwIfAborted();
       // 细节只进日志：slash 是 0-Token 直通，给用户看内部异常既难懂又可能泄漏实现细节。
       console.error(`[pipeline] slash command "/${parsed.cmd}" failed:`, err);
       await replySafely('这个指令没跑通，我先记下来了；你换个说法或稍后再试（细节已写进日志）。');
-      return `error:${parsed.cmd}`;
     }
   }
 
@@ -292,7 +309,8 @@ class PipelineServiceImpl extends Service implements PipelineService {
    * v2 主线唯一控制面入口：SafetyGate → 斜杠直通。
    * 返回 true 表示事件已被消费，不得再进 8 节点状态图。
    */
-  async handleControl(event: UnifiedMessageEvent): Promise<boolean> {
+  async handleControl(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
     const enrichedText =
       typeof (event as UnifiedMessageEvent & { enrichedText?: unknown }).enrichedText === 'string'
         ? (event as UnifiedMessageEvent & { enrichedText: string }).enrichedText
@@ -322,18 +340,20 @@ class PipelineServiceImpl extends Service implements PipelineService {
     // 斜杠直通也受当前会话回合规则约束；否则 disabledPlugins 只裁 LLM schema，
     // 用户仍能通过 0-token 指令调用被禁用插件。
     const decision: Decision = { decidedBy: {} };
-    const halted = await this.runTurnRules({
+    const halted = await raceWithSignal(this.runTurnRules({
       event,
       decision,
       contextSlots: {},
       tools: [],
       history: [],
-    });
+    }, signal), signal);
+    signal?.throwIfAborted();
     const allowedTools = Array.isArray(decision.allowedTools)
       ? new Set(decision.allowedTools)
       : undefined;
     const allowedBySession = !allowedTools || allowedTools.has(view.entry.exposedName);
     if (halted || decision.abort || !allowedBySession) {
+      this.emitToolDenial(view.entry.exposedName);
       try {
         await event.reply('拒绝执行：这个指令已在当前会话策略中禁用。');
       } catch {
@@ -341,7 +361,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
       }
       return true;
     }
-    await this.runSlash(event, parsed, view);
+    await this.runSlash(event, parsed, view, signal);
     return true;
   }
 
@@ -361,11 +381,12 @@ class PipelineServiceImpl extends Service implements PipelineService {
    * 规则异常或超时只跳过该规则。
    * 返回 halt 原因（无则 undefined）。
    */
-  async runTurnRules(req: PipelineRequest): Promise<string | undefined> {
+  async runTurnRules(req: PipelineRequest, signal?: AbortSignal): Promise<string | undefined> {
     const { decision } = req;
     const locked = new Set<string>();
     let halted: string | undefined;
     for (const { rule } of [...this.turnRules]) {
+      signal?.throwIfAborted();
       let routing: TurnRouting | undefined | void;
       try {
         routing = await withTimeout(`turn-rule:${rule.id}`, this.config.hookTimeoutMs, () => rule.resolve(req));
@@ -416,15 +437,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
     event: UnifiedMessageEvent,
     signal?: AbortSignal,
   ): Promise<string | ReplyContent> {
-    const view = this.registry.findByName(toolName);
-    if (!view || !view.enabled) throw new Error(`Tool "${toolName}" is not registered or disabled`);
-    if (view.scope !== 'all' && view.scope !== event.chatType) {
-      throw new Error(`Tool "${toolName}" is not allowed in ${event.chatType} chat`);
-    }
-    if (view.adminOnly && !this.isAdmin(event)) {
-      throw new Error(`Permission denied: tool "${toolName}" is restricted to Bot admins`);
-    }
-    return this.registry.executeView(view, args, event, signal);
+    return this.invokeTool(toolName, args, event, signal);
   }
 
   /** 顺序执行的全部回合前守卫；返回首个终止者的名字。 */
@@ -435,6 +448,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
         if (verdict === false) return guard.name;
       } catch (err) {
         console.error(`[pipeline] guard "${guard.name}" error:`, err);
+        return guard.name;
       }
     }
     return undefined;

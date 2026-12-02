@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ChatMessage, ContentPart } from '../contracts.ts';
@@ -12,12 +13,38 @@ export const TOOL_RESULT_PRUNE_TAIL_CHARS = 400;
 const SPILL_DIR = ['cache', 'tool-spill'] as const;
 const SPILL_HINT_PREFIX = 'data/cache/tool-spill';
 
-function sanitizeFileSegment(raw: string): string {
-  const cleaned = raw
-    .replace(/[^A-Za-z0-9._-]+/g, '_')
-    .replace(/\.{2,}/g, '_')
-    .replace(/^[._-]+|[._-]+$/g, '');
-  return cleaned.slice(0, 80) || 'unknown';
+function digestSegment(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 32);
+}
+
+function validSpillScope(value: string): boolean {
+  return /^[A-Za-z0-9_-]+:(?:group|private):[^\u0000-\u0020]+$/.test(value);
+}
+
+/** Recognize the published path or an absolute path supplied in a deliverable. */
+export function isToolSpillPath(dataDir: string, rawPath: string): boolean {
+  return rawPath.replace(/\\/g, '/').startsWith(`${SPILL_HINT_PREFIX}/`)
+    || (path.isAbsolute(rawPath) && path.dirname(path.resolve(rawPath)) === path.resolve(dataDir, ...SPILL_DIR));
+}
+
+/** Resolve a scoped spill and optionally narrow it to the active turn. */
+export function resolveToolSpill(dataDir: string, rawPath: string, scopeKey: string, turnId?: string): string | undefined {
+  if (!validSpillScope(scopeKey) || !isToolSpillPath(dataDir, rawPath)) return undefined;
+  const normalized = rawPath.replace(/\\/g, '/');
+  const file = path.isAbsolute(rawPath) ? path.basename(rawPath) : normalized.slice(SPILL_HINT_PREFIX.length + 1);
+  if (!/^[a-f0-9]{32}-[a-f0-9]{32}-[a-f0-9]{32}\.txt$/.test(file)) return undefined;
+  const prefix = `${digestSegment(scopeKey)}-${turnId === undefined ? '' : `${digestSegment(turnId)}-`}`;
+  if (!file.startsWith(prefix) || normalized.split('/').includes('..')) return undefined;
+  try {
+    const root = path.join(fs.realpathSync(dataDir), ...SPILL_DIR);
+    if (path.relative(root, fs.realpathSync(root))) return undefined;
+    const candidate = path.join(root, file);
+    if (!fs.lstatSync(candidate).isFile()) return undefined;
+    const realFile = fs.realpathSync(candidate);
+    return path.relative(candidate, realFile) === '' ? realFile : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function omittedLineCount(text: string): number {
@@ -32,6 +59,7 @@ function omittedLineCount(text: string): number {
 export interface ToolSpillOptions {
   /** 核心 data 根目录；缺省时只做安全内联降级，不落盘。 */
   dataDir?: string;
+  scopeKey?: string;
   turnId: string;
   callId: string;
   maxChars?: number;
@@ -53,12 +81,13 @@ export function spillToolOutput(text: string, options: ToolSpillOptions): string
   const omittedLines = omittedLineCount(omitted);
 
   let locationHint = '完整内容暂不可用';
-  if (options.dataDir) {
-    const fileName = `${sanitizeFileSegment(options.turnId)}-${sanitizeFileSegment(options.callId)}.txt`;
-    const dir = path.join(options.dataDir, ...SPILL_DIR);
+  if (options.dataDir && options.scopeKey && validSpillScope(options.scopeKey)) {
+    const fileName = `${digestSegment(options.scopeKey)}-${digestSegment(options.turnId)}-${digestSegment(options.callId)}.txt`;
     try {
+      const dir = path.join(fs.realpathSync(options.dataDir), ...SPILL_DIR);
       fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, fileName), text, 'utf8');
+      if (path.relative(dir, fs.realpathSync(dir))) throw new Error('spill directory resolved outside its configured path');
+      fs.writeFileSync(path.join(dir, fileName), text, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
       locationHint = `完整内容已保存至 ${SPILL_HINT_PREFIX}/${fileName}`;
     } catch {
       locationHint = '完整内容暂不可用';
@@ -95,15 +124,17 @@ function imageRef(part: Extract<ContentPart, { type: 'image' }>): string {
   return raw.length > 160 ? `${raw.slice(0, 157)}...` : raw;
 }
 
-function latestUserIndex(messages: readonly ChatMessage[]): number {
+function latestUserIndex(messages: readonly ChatMessage[], auxiliaryUsers?: WeakSet<ChatMessage>): number {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index]!.role === 'user') return index;
+    const message = messages[index]!;
+    if (message.role === 'user' && !auxiliaryUsers?.has(message)) return index;
   }
-  return messages.length;
+  return 0;
 }
 
-function latestToolRoundStart(messages: readonly ChatMessage[]): number {
+function latestToolRoundStart(messages: readonly ChatMessage[], auxiliaryUsers?: WeakSet<ChatMessage>): number {
   let anchor = messages.length - 1;
+  while (anchor >= 0 && auxiliaryUsers?.has(messages[anchor]!)) anchor -= 1;
   while (anchor >= 0 && messages[anchor]!.role === 'tool') anchor -= 1;
   return anchor >= 0 && messages[anchor]!.role === 'assistant' ? anchor : messages.length;
 }
@@ -115,6 +146,8 @@ export interface ContextPruneOptions {
   contextWindow: number;
   reservedTokens?: number;
   thresholdRatio?: number;
+  /** 本轮引擎插入的用户角色提示不构成真实的对话轮次。 */
+  auxiliaryUsers?: WeakSet<ChatMessage>;
   /** 400 溢出后的强制裁剪：跳过阈值判断并同时执行 Pass 1 + Pass 2。 */
   force?: boolean;
 }
@@ -162,9 +195,15 @@ export function pruneContextForLlm(options: ContextPruneOptions): ContextPruneRe
     };
   }
 
-  const messages = options.messages.map(cloneMessage);
+  // Use the original messages for the identity-based markers before cloning.
+  const lastUser = latestUserIndex(options.messages, options.auxiliaryUsers);
+  const protectedFrom = latestToolRoundStart(options.messages, options.auxiliaryUsers);
+  const messages = options.messages.map((message) => {
+    const cloned = cloneMessage(message);
+    if (options.auxiliaryUsers?.has(message)) options.auxiliaryUsers.add(cloned);
+    return cloned;
+  });
   let prunedImages = 0;
-  const lastUser = latestUserIndex(messages);
   for (let index = 0; index < lastUser; index += 1) {
     const message = messages[index]!;
     if (!Array.isArray(message.content)) continue;
@@ -184,8 +223,7 @@ export function pruneContextForLlm(options: ContextPruneOptions): ContextPruneRe
 
   let estimatedTokens = tokenCount();
   let prunedToolMessages = 0;
-  if (options.force || initialTokens > threshold) {
-    const protectedFrom = latestToolRoundStart(messages);
+  if (options.force || estimatedTokens > threshold) {
     for (let index = 0; index < protectedFrom; index += 1) {
       const message = messages[index]!;
       if (message.role !== 'tool') continue;

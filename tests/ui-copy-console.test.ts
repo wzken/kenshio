@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 /**
  * 主控制台文案门禁（web/src/**）。
  *
- * `tests/ui-copy.test.ts` 只扫 `plugins/ui/*.html`；主控制台（React 源码里的 JSX 文案、
+ * `tests/ui-copy.test.ts` 只扫扩展示例页；主控制台（React 源码里的 JSX 文案、
  * toast、页面标题）此前完全不在门禁内，导致 KV-Cache / SQLite / Exit 43 / L3 Quirks
  * 这类内部术语和「失败就完事」的错误 toast 一路进到用户眼前。这里补上主控制台的规则：
  *

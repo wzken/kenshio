@@ -89,13 +89,13 @@ v1 一次性迁移脚本已移除。需要迁移历史 v1 库时，先冷备 `da
 
 ### 9.2 四层防护（防误操作 + 认知硬隔离 + 审计回滚）
 
-1. **容器层**：`read_only: true` 根文件系统、`user: "1000:1000"`、`mem_limit: 2g`、`/tmp` 使用 `tmpfs`；Bot 挂载 `./data`、`./plugins` 与 `kenshio-core:/app/core`，Sandbox 只挂载 `./data/workspaces`。
+1. **容器层**。Bot 以 UID 1000 运行，根文件系统只读，使用 2 GB 内存限额与 `/tmp` 的 `tmpfs`。Bot 挂载 `./data`、`./plugins` 和 `kenshio-core:/app/core`。`kenshio-workspaces` Linux 命名卷是 Bot 与 Sandbox 之间唯一共享的挂载。
 2. **进程权限层（Node Permission Model）**：`boot.mjs` 以 `--permission --allow-fs-read=/app --allow-fs-write=/app/data,/app/plugins --allow-addons --allow-worker [--allow-net] /app/src/kernel.ts` 拉起子进程，不授予 `--allow-child-process`。
 3. **开发期代码检查层**：
    - `npm run check` 执行后端/前端 `tsc --noEmit`、Vitest、ESLint 预算与架构测试；
    - `ISOL-01` 门禁要求业务插件通过 `#kenshio/sdk` 导入内核契约，并通过服务访问核心认知与媒体数据。
    - 这些检查只用于开发/CI，不是运行期沙箱；WebUI 不提供在线源码安装、AST 门禁或后台类型检查 worker。
-4. **运行时隔舱层**：`ExplicitStateGraph` 对工具执行施加 `timeoutMs` + `AbortSignal` 取消，对钩子施加超时与异常隔离；工具报错与运行时诊断只写日志，与 `atoms`/`links` 物理隔离（0 写入）。Docker Sandbox 的 HTTP 服务固定 UID 1000，每个工作区分配独立的 200000+ runner UID，通过 ACL 只授予当前作用域，执行结束后撤销，并以 `SETUID`/`SETGID` 降权启动、`PR_SET_DUMPABLE=0` 阻断 `/proc` 窥探。
+4. **运行时隔舱层**。`ExplicitStateGraph` 对工具应用 `timeoutMs` 和 `AbortSignal`，钩子异常或超时时拒绝执行。工具报错与运行时诊断只写日志。Sandbox 协调器以裁剪 capabilities 的 UID 0 运行，使用 `PR_SET_DUMPABLE=0` 阻断窥探。每个工作区分配独立的非特权 runner UID/GID。工作区 ACL 只授权当前执行身份，结束时撤销，脚本另受资源限额与禁网 seccomp 约束。
 
 ### 9.3 本地插件目录管理现状（`src/plugins/webui/plugin-manager.ts`）
 
@@ -124,6 +124,7 @@ services:
     tmpfs: [/tmp]
     volumes:
       - ./data:/app/data
+      - kenshio-workspaces:/app/data/workspaces
       - ./plugins:/app/plugins
       - kenshio-core:/app/core
     environment:

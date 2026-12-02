@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ActorScheduler, ScopeKey, TurnTraceRecord, UnifiedMessageEvent } from '../../src/contracts.ts';
+import type { ActorScheduler, PipelineService, ScopeKey, TurnTraceRecord, UnifiedMessageEvent } from '../../src/contracts.ts';
 import type { ControlledSteerScheduler } from '../../src/engine/actor.ts';
 import {
   createFakeLlm,
@@ -145,6 +145,156 @@ const activeFollowupCases: ActiveFollowupCase[] = [
 ];
 
 describe('TurnRunner cancellation boundaries', () => {
+  it.each(['throws', 'invalid words'] as const)('blocks normal turns and observation sampling when live safety %s', async (failure) => {
+    const h = await createLiveHarness();
+    cleanups.push(() => h.close());
+    vi.spyOn(h.ctx.pipeline as Required<PipelineService>, 'getSafetyPolicy').mockImplementation(() => {
+      if (failure === 'throws') throw new Error('policy unavailable');
+      return { blockedWords: [1] as unknown as string[], replyText: 'blocked' };
+    });
+    const observed = vi.fn();
+    h.ctx.on('turn/observed', observed);
+    const turn = await h.runner.submit(groupEvent({ text: 'hey' }));
+    const passive = await h.runner.submit(groupEvent({ text: 'passive', isAtBot: false, observeOnly: true }));
+    expect(turn.outcome).toBe('blocked');
+    expect(passive.outcome).toBe('observed');
+    expect(observed).not.toHaveBeenCalled();
+    expect(h.llm.calls).toHaveLength(0);
+    expect(h.delivered).toHaveLength(0);
+    expect(h.db.prepare("SELECT error FROM turn_traces WHERE outcome = 'blocked'").get())
+      .toEqual({ error: 'safety_policy_unavailable' });
+  });
+
+  it.each([false, true])('carries turn cancellation to delivery with skipMemory=%s', async (skipMemory) => {
+    const h = await createLiveHarness({ llm: createFakeLlm({ reply: 'First! Second!' }) });
+    cleanups.push(() => h.close());
+    const firstSent = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const sent: string[] = [];
+    await h.platform.removeAdapter('onebot');
+    h.platform.registerAdapter({
+      id: 'onebot',
+      network: 'qq',
+      capabilities: { streaming: false, quote: true, forward: true, segmentedReply: true, richSegments: true, actions: [] },
+      async send(target, content) {
+        for (const segment of content.segments ?? []) {
+          target.signal?.throwIfAborted();
+          sent.push(segment);
+          firstSent.resolve();
+          await resume.promise;
+        }
+      },
+    });
+    const controller = new AbortController();
+    const result = h.runner.submit(groupEvent({ skipMemory }), undefined, controller.signal);
+    try {
+      await firstSent.promise;
+      controller.abort();
+    } finally {
+      resume.resolve();
+    }
+    expect(await result).toMatchObject({ status: 'aborted', outcome: 'aborted' });
+    expect(sent).toEqual(['First!']);
+  });
+
+  it.each(['observe', 'denied', 'counter failure', 'body safety', 'quote safety'] as const)(
+    'does not fetch media or references for %s',
+    async (scenario) => {
+      const fetchImpl = vi.fn<typeof fetch>();
+      const h = await createLiveHarness({ governance: {}, blockedWords: ['blocked phrase'], fetchImpl });
+      cleanups.push(() => h.close());
+      if (scenario === 'denied') {
+        vi.spyOn(h.ctx.governance, 'getRule').mockReturnValue({
+          sessionId: 'group:100', enabled: true, mode: 'deny', wakeMode: 'inherit',
+        });
+      }
+      if (scenario === 'counter failure') {
+        vi.spyOn(h.ctx.governance as Required<typeof h.ctx.governance>, 'counters').mockImplementation(() => {
+          throw new Error('counter storage failed');
+        });
+      }
+      const observed = vi.fn();
+      h.ctx.on('turn/observed', observed);
+      const event = groupEvent({
+        messageId: 'guarded-media',
+        isAtBot: scenario !== 'observe',
+        text: scenario === 'body safety' ? 'blocked phrase' : 'look at this',
+        ...(scenario === 'quote safety' ? { quoted: { text: 'blocked phrase' } } : {}),
+        replyToId: 'ref', images: [{ url: 'https://8.8.8.8/input.png' }],
+      });
+      if (scenario === 'body safety' || scenario === 'quote safety') {
+        // Submit directly to exercise the runner's safety gate as well as the ingress gate.
+        const inbound = {
+          adapterId: 'onebot', endpoint: h.platform.endpointFor('onebot', SCOPE), scopeKey: SCOPE,
+          chatType: 'group' as const, targetId: '100', messageId: 'guarded-media', senderId: event.senderId,
+          text: event.text, receivedAt: Date.now(), media: [{ url: 'https://8.8.8.8/input.png' }],
+        };
+        await h.runner.submit(event, inbound);
+      } else {
+        await h.send(event);
+      }
+      expect(fetchImpl).not.toHaveBeenCalled();
+      expect(h.referenceCalls.reply).toBe(0);
+      expect(h.llm.calls).toHaveLength(0);
+      expect(observed).toHaveBeenCalledTimes(scenario === 'observe' ? 1 : 0);
+      const outcomes = {
+        observe: { outcome: 'observed', error: 'unwoken_group_observe' },
+        denied: { outcome: 'blocked', error: 'session_denied' },
+        'counter failure': { outcome: 'blocked', error: 'governance_counters_unavailable' },
+        'body safety': { outcome: 'blocked', error: 'sensitive_word' },
+        'quote safety': { outcome: 'blocked', error: 'sensitive_word' },
+      };
+      expect(h.db.prepare('SELECT outcome, error FROM turn_traces').all()).toEqual([outcomes[scenario]]);
+    },
+  );
+
+  it('blocks enriched caption text before reference fetching or recall', async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => new Response(PNG_BYTES, {
+      headers: { 'content-type': 'image/png' },
+    }));
+    const h = await createLiveHarness({
+      fetchImpl, blockedWords: ['blocked phrase'], visionEnricher: async () => ({ caption: 'blocked phrase' }),
+    });
+    cleanups.push(() => h.close());
+    await h.send(groupEvent({
+      messageId: 'unsafe-caption', text: 'look at this', replyToId: 'ref',
+      images: [{ url: 'https://8.8.8.8/input.png' }],
+    }));
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(h.referenceCalls.reply).toBe(0);
+    expect(h.llm.calls).toHaveLength(0);
+    expect(h.db.prepare('SELECT outcome, error FROM turn_traces').all())
+      .toEqual([{ outcome: 'blocked', error: 'sensitive_word' }]);
+    expect(h.db.prepare("SELECT enriched_text FROM atoms WHERE message_id = 'unsafe-caption'").get())
+      .toEqual({ enriched_text: null });
+  });
+
+  it('aborts a media download with the targeted turn signal', async () => {
+    const downloadStarted = Promise.withResolvers<AbortSignal>();
+    const h = await createLiveHarness({
+      fetchImpl: async (_url, init) => {
+        const signal = init?.signal;
+        if (!signal) throw new Error('download lacked cancellation');
+        downloadStarted.resolve(signal);
+        signal.throwIfAborted();
+        return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      },
+    });
+    cleanups.push(() => h.close());
+    const controller = new AbortController();
+    const event = groupEvent({ messageId: 'media', text: 'look at this' });
+    const result = h.runner.submit(event, {
+      adapterId: 'onebot', endpoint: h.platform.endpointFor('onebot', SCOPE), scopeKey: SCOPE,
+      chatType: 'group', targetId: '100', messageId: 'media', senderId: event.senderId,
+      text: event.text, receivedAt: Date.now(), media: [{ url: 'https://8.8.8.8/input.png' }],
+    }, controller.signal);
+    const downloadSignal = await downloadStarted.promise;
+    controller.abort();
+    expect(downloadSignal.aborted).toBe(true);
+    expect(await result).toMatchObject({ status: 'aborted' });
+    expectAborted(h);
+  });
+
   it('stops before turn rules when reference expansion is cancelled', async () => {
     const h = await createLiveHarness();
     cleanups.push(() => h.close());
@@ -299,11 +449,165 @@ describe('TurnRunner cancellation boundaries', () => {
     await Promise.all([first, second]);
 
     expect(h.llm.calls).toHaveLength(2);
-    expect(JSON.stringify(h.llm.calls[1]!.messages)).toContain('[同用户追问] 补充一句');
+    expect(h.llm.calls[1]!.messages).toContainEqual({ role: 'user', content: '[同用户追问] "补充一句"' });
     expect(steerSpy).toHaveBeenCalledTimes(1);
     expect(h.delivered).toHaveLength(1);
     expect(h.db.prepare('SELECT COUNT(*) AS n FROM atoms').get()).toMatchObject({ n: 3 });
     expect(h.db.prepare('SELECT COUNT(*) AS n FROM turn_traces').get()).toMatchObject({ n: 1 });
+  });
+
+  it.each(['safety', 'policy failure', 'governance', 'counter failure', 'guard exception', 'revoked admin', 'stop during guard'] as const)(
+    'checks %s before consuming a steer and awaits the actual separate result',
+    async (caseName) => {
+      const toolStarted = Promise.withResolvers<void>();
+      const toolRelease = Promise.withResolvers<void>();
+      const guardStarted = Promise.withResolvers<void>();
+      const guardRelease = Promise.withResolvers<void>();
+      const h = await createLiveHarness({
+        admins: ['200'],
+        governance: {},
+        llm: createFakeLlm({ toolCallsQueue: [[{ id: 'wait-call', name: 'wait_tool', args: {} }]] }),
+      });
+      cleanups.push(() => h.close());
+      h.ctx.pipeline.registerTool({
+        name: 'wait_tool', description: 'wait', resident: true, parameters: { type: 'object' },
+        execute: async () => { toolStarted.resolve(); await toolRelease.promise; return 'done'; },
+      });
+      const activeActor = h.ctx.actor as ActorScheduler & ControlledSteerScheduler;
+      const steerSpy = vi.spyOn(activeActor, 'steer');
+      const submitSpy = vi.spyOn(activeActor, 'submit');
+      const policy = vi.spyOn(h.ctx.pipeline as Required<PipelineService>, 'getSafetyPolicy');
+      const rule = vi.spyOn(h.ctx.governance, 'getRule');
+      const auth = vi.spyOn(h.ctx.auth, 'isAdmin');
+      const throwingGuard = vi.fn((event: UnifiedMessageEvent) => {
+        if (event.messageId === 'guarded') throw new Error('guard unavailable');
+      });
+      if (caseName === 'guard exception') h.ctx.pipeline.registerGuard('broken-guard', throwingGuard);
+      if (caseName === 'stop during guard') {
+        let calls = 0;
+        h.ctx.pipeline.registerGuard('pause-steer', async (event) => {
+          if (event.messageId !== 'guarded' || calls++ > 0) return;
+          guardStarted.resolve();
+          await guardRelease.promise;
+        });
+      }
+      const first = h.runner.submit(groupEvent({ messageId: 'active', text: 'first turn' }));
+      await toolStarted.promise;
+      const second = h.runner.submit(groupEvent({
+        messageId: 'guarded', text: 'guarded phrase',
+        ...(caseName === 'revoked admin' ? { senderId: '200', senderRole: 'admin' } : {}),
+      }));
+      expect(steerSpy.mock.results[0]?.value).toMatchObject({ accepted: true });
+      if (caseName === 'safety') policy.mockReturnValue({ blockedWords: ['guarded'], replyText: 'blocked' });
+      if (caseName === 'policy failure') policy.mockImplementation(() => { throw new Error('policy unavailable'); });
+      if (caseName === 'governance') {
+        rule.mockReturnValue({ sessionId: 'group:100', enabled: false, mode: 'deny', wakeMode: 'inherit' });
+      }
+      if (caseName === 'counter failure') {
+        vi.spyOn(h.ctx.governance as Required<typeof h.ctx.governance>, 'counters').mockImplementation(() => {
+          throw new Error('counter storage failed');
+        });
+      }
+      if (caseName === 'revoked admin') auth.mockReturnValue(false);
+      toolRelease.resolve();
+      if (caseName === 'stop during guard') {
+        await guardStarted.promise;
+        activeActor.stop(SCOPE);
+        guardRelease.resolve();
+      }
+      const [, result] = await Promise.all([first, second]);
+      expect(await steerSpy.mock.results[0]?.value.consumed).toBe(false);
+      expect(submitSpy).toHaveBeenCalledTimes(2);
+      const secondRun = submitSpy.mock.results[1]?.value;
+      expect(result).toMatchObject(await secondRun);
+      const blocked = ['safety', 'policy failure', 'governance', 'counter failure', 'guard exception'].includes(caseName);
+      expect(result.outcome).toBe(blocked ? 'blocked' : 'committed');
+      if (caseName === 'guard exception') {
+        expect(throwingGuard.mock.calls.filter(([event]) => event.messageId === 'guarded')).toHaveLength(2);
+        expect(h.db.prepare("SELECT error FROM turn_traces WHERE outcome = 'blocked'").get())
+          .toEqual({ error: 'guard:broken-guard' });
+      }
+      expect(JSON.stringify(h.llm.calls[1]?.messages ?? [])).not.toContain('[同用户追问]');
+      expect(JSON.stringify(h.llm.calls[1]?.messages ?? [])).not.toContain('[管理员插话]');
+      expect(h.db.prepare("SELECT COUNT(*) AS n FROM atoms WHERE message_id = 'guarded'").get()).toEqual({ n: 1 });
+    },
+  );
+
+  it('marks every atom in a merged observation and emits only safety-approved events', async () => {
+    const h = await createLiveHarness({ actorDebounceMs: 50, blockedWords: ['blocked phrase'] });
+    cleanups.push(() => h.close());
+    const observations: Array<{ messageId?: string; text: string; scopeKey: ScopeKey }> = [];
+    h.ctx.on('turn/observed', ({ event, scopeKey }) => {
+      observations.push({ ...(event.messageId ? { messageId: event.messageId } : {}), text: event.text, scopeKey });
+    });
+    await Promise.all([
+      h.runner.submit(groupEvent({ messageId: 'obs1', text: 'safe phrase', isAtBot: false })),
+      h.runner.submit(groupEvent({ messageId: 'obs2', text: 'blocked phrase', isAtBot: false })),
+    ]);
+    expect(h.db.prepare(`SELECT message_id FROM atoms WHERE json_extract(meta, '$.observed') = 1 ORDER BY seq`).all())
+      .toEqual([{ message_id: 'obs1' }, { message_id: 'obs2' }]);
+    expect(observations).toEqual([{ messageId: 'obs1', text: 'safe phrase', scopeKey: SCOPE }]);
+    expect(h.llm.calls).toHaveLength(0);
+  });
+
+  it('blocks unsafe quoted text on a non-leading message in a merged turn', async () => {
+    const h = await createLiveHarness({ actorDebounceMs: 50, blockedWords: ['blocked phrase'] });
+    cleanups.push(() => h.close());
+    await Promise.all([
+      h.runner.submit(groupEvent({ messageId: 'lead', text: 'start' })),
+      h.runner.submit(groupEvent({ messageId: 'later', text: 'later', quoted: { text: 'blocked phrase' } })),
+    ]);
+    expect(h.llm.calls).toHaveLength(0);
+    expect(h.db.prepare('SELECT outcome, error FROM turn_traces').all())
+      .toEqual([{ outcome: 'blocked', error: 'sensitive_word' }]);
+  });
+
+  it('blocks unsafe text fetched during reference expansion before using the model', async () => {
+    const h = await createLiveHarness({
+      blockedWords: ['blocked phrase'],
+      references: { forwards: { ref: [{ senderName: 'Carol', text: 'blocked phrase' }] } },
+    });
+    cleanups.push(() => h.close());
+    await h.runner.submit(groupEvent({ text: 'look at the forward', forwardIds: ['ref'] }));
+    expect(h.referenceCalls.forward).toBe(1);
+    expect(h.llm.calls).toHaveLength(0);
+    expect(h.db.prepare('SELECT outcome, error FROM turn_traces').all())
+      .toEqual([{ outcome: 'blocked', error: 'sensitive_word' }]);
+  });
+
+  it.each([false, true])('delivers the reply prefix with attachment=%s', async (attachment) => {
+    const image = 'https://example.test/output.png';
+    const llm = createFakeLlm({
+      reply: attachment ? 'First! Second!' : 'Reply',
+      toolCallsQueue: attachment ? [[{ id: 'image', name: 'send_meme', args: {} }]] : [],
+    });
+    const h = await createLiveHarness({ llm, runnerConfig: { replyPrefix: 'Bot: ' } });
+    cleanups.push(() => h.close());
+    h.ctx.pipeline.registerTool({
+      name: 'send_meme', description: 'send image', resident: true, parameters: { type: 'object', properties: {} },
+      execute: async () => ({ text: 'done', images: [image] }),
+    });
+    if (attachment) vi.spyOn(h.ctx.pipeline, 'runTool').mockResolvedValue({ text: 'done', images: [image] });
+    await h.runner.submit(groupEvent());
+    expect(h.delivered).toHaveLength(1);
+    expect(h.delivered[0]?.content).toMatchObject(attachment
+      ? { text: 'Bot: First! Second!', images: [image] }
+      : { text: 'Bot: Reply' });
+    expect(h.delivered[0]?.content).not.toHaveProperty('segments');
+  });
+
+  it('retains the reply prefix in the group forward node', async () => {
+    const h = await createLiveHarness({
+      llm: createFakeLlm({ reply: 'Long response' }),
+      runnerConfig: { replyPrefix: 'Bot: ', forwardThreshold: 10 },
+    });
+    cleanups.push(() => h.close());
+    await h.runner.submit(groupEvent());
+    expect(h.delivered).toHaveLength(1);
+    expect(h.delivered[0]?.content).toMatchObject({
+      forward: true,
+      forwardNodes: [{ name: '合并转发', text: 'Bot: Long response' }],
+    });
   });
 
   it.each(activeFollowupCases)(

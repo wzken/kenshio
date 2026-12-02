@@ -264,7 +264,7 @@ export interface InboundEnricherOptions {
   log?: { warn(message: string, error?: unknown): void };
 }
 
-/** 入站媒体 → `media.put` + `media.enrich`；结果由 MediaVault 回写 `atoms.enriched_text`。 */
+/** 入站媒体 → `media.put` + `media.enrich`；富化文本由回合通过安全门后落库。 */
 export function createInboundEnricher(options: InboundEnricherOptions): InboundEnricher {
   const maxImageBytes = Math.max(
     1,
@@ -295,6 +295,7 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
       return undefined;
     }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    if (parsed.username || parsed.password) return undefined;
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
     if (!host) return undefined;
     if (host === 'localhost' || host.endsWith('.localhost')) return undefined;
@@ -304,6 +305,7 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
       const addresses = await resolveHostAddresses(host).catch(() => [] as readonly string[]);
       if (addresses.length === 0 || addresses.some((address) => isPrivateAddress(address))) return undefined;
     }
+    signal.throwIfAborted();
     const fetchImpl = options.fetchImpl ?? fetch;
     const res = await fetchImpl(url, { signal, redirect: 'error' });
     if (!res.ok) return undefined;
@@ -342,6 +344,10 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
         media: IngestMediaLike,
         signal: AbortSignal,
       ): Promise<IngestMediaItem | undefined> {
+        signal.throwIfAborted();
+        const resolved = media.resolve ? await raceWithSignal(media.resolve(signal), signal) : undefined;
+        signal.throwIfAborted();
+        if (resolved) media = resolved;
         // URL-only 的入站媒体没有 ext/mime：必须下载后按 magic bytes 判定，再决定 vision / asr。
         let data: Uint8Array | undefined = media.data ? new Uint8Array(media.data) : undefined;
         let mime = media.mime?.trim().toLowerCase();
@@ -350,9 +356,13 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
           data = fetched?.data;
           mime = fetched?.mime ?? mime;
         }
+        signal.throwIfAborted();
         if (!data || data.byteLength === 0) return undefined;
 
         const detected = detectMediaFormat(data);
+        if (resolved && (detected?.kind !== 'audio' ||
+          (resolved.mime && resolved.mime !== detected.mime) ||
+          (resolved.ext && resolved.ext !== detected.ext))) return undefined;
         let ext: string;
         let kind: 'vision' | 'asr' | 'file';
         if (detected) {
@@ -404,6 +414,7 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
           sourceAtomId: input.impulse.id,
           ...(media.isAnimatedMeme === true ? { isAnimatedMeme: true } : {}),
         });
+        signal.throwIfAborted();
 
         if (kind === 'file') {
           return {
@@ -418,6 +429,7 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
           if (kind !== 'asr') return undefined;
           const deadline = createDeadline(signal, Math.min(DEFAULT_PTT_TIMEOUT_MS, budgetMs), 'PTT_TEXT_FETCH');
           try {
+            deadline.signal.throwIfAborted();
             const text = await raceWithSignal(
               options.fetchPttText({ media, impulse: input.impulse, signal: deadline.signal }),
               deadline.signal,
@@ -444,11 +456,12 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
         let enrichedText: string | undefined;
         try {
           const outcome = await raceWithSignal(
-            options.media.enrich({ sha256: asset.sha256, kind, atomId: input.impulse.id }),
+            options.media.enrich({ sha256: asset.sha256, kind, atomId: input.impulse.id, signal, backfillAtoms: false }),
             signal,
           );
           enrichedText = outcome.asset.enrichedText;
         } catch (error) {
+          signal.throwIfAborted();
           if (kind === 'asr' && isAsrNotConfigured(error)) {
             // 可选能力未启用：只提示一次，避免每条语音都刷一条 warn。
             if (!warnedAsrUnconfigured) {
@@ -481,7 +494,7 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
       const worker = async (): Promise<void> => {
         while (cursor < limited.length) {
           if (budget.signal.aborted) {
-            if (!budgetWarned) {
+            if (!budgetWarned && timeoutOf(budget.signal, 'MEDIA_INGEST_BUDGET')) {
               budgetWarned = true;
               warn(`媒体富化超过 ${budgetMs}ms 总预算，剩余附件已跳过`);
             }
@@ -514,6 +527,7 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
       } finally {
         budget.dispose();
       }
+      if (input.signal?.aborted) return {};
       const settled = results.filter((item): item is IngestMediaItem => Boolean(item));
 
       const head = settled[0];
@@ -619,18 +633,13 @@ export function createVisionEnricher(
   const timeoutLabel = timeoutMs % 1000 === 0 ? `${timeoutMs / 1000}s` : `${timeoutMs}ms`;
 
   return async (input) => {
+    input.signal?.throwIfAborted();
     const llm = getLlm();
     if (!llm) throw new Error('vision enricher unavailable: no llm service');
     const url = imageUrl(input.data, input.asset.mime);
-    // `MediaEnricherInput` 不带 signal：enricher 自己兜一个超时，避免上游不响应时整条主链被拖住。
-    const controller = new AbortController();
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort(new Error('vision timeout'));
-    }, timeoutMs);
+    const deadline = createDeadline(input.signal, timeoutMs, 'MEDIA_VISION_TIMEOUT');
     try {
-      const result = await llm.chat({
+      const result = await raceWithSignal(llm.chat({
         task: 'vision',
         sessionId: `media-enrich:${input.asset.sha256.slice(0, 8)}`,
         messages: [
@@ -642,15 +651,16 @@ export function createVisionEnricher(
             ],
           },
         ],
-        signal: controller.signal,
-      });
+        signal: deadline.signal,
+      }), deadline.signal);
+      deadline.signal.throwIfAborted();
       return parseVision(String(result.text ?? ''));
     } catch (error) {
       // 可读中文提示：调用方（createInboundEnricher）会把它降级成一条 warn，绝不冒泡打断主链。
-      if (timedOut) throw new Error(`视觉描述超时（${timeoutLabel}），已跳过本轮图片描述`);
+      if (timeoutOf(deadline.signal, 'MEDIA_VISION_TIMEOUT')) throw new Error(`视觉描述超时（${timeoutLabel}），已跳过本轮图片描述`);
       throw error;
     } finally {
-      clearTimeout(timer);
+      deadline.dispose();
     }
   };
 }
@@ -670,6 +680,7 @@ export function createAsrEnricher(
   const maxBytes = Math.max(1, Math.floor(options.maxBytes ?? DEFAULT_MAX_AUDIO_BYTES));
 
   return async (input) => {
+    input.signal?.throwIfAborted();
     const llm = getLlm();
     if (!llm || typeof llm.transcribe !== 'function') {
       throw Object.assign(new Error('ASR 未配置：llm 服务未就绪'), {
@@ -691,16 +702,22 @@ export function createAsrEnricher(
       });
     }
 
-    const result = await llm.transcribe({
-      audio: data,
-      mimeType: detected.mime,
-      filename: `${input.asset.sha256.slice(0, 12)}.${detected.ext}`,
-      timeoutMs,
-    });
-    const transcript = String(result?.text ?? '').trim();
-    if (!transcript) throw new Error('ASR 返回空转写，已跳过回写');
-
-    return { transcript, enrichedText: `[语音转写] ${transcript}` };
+    const deadline = createDeadline(input.signal, timeoutMs, 'MEDIA_ASR_TIMEOUT');
+    try {
+      const result = await raceWithSignal(llm.transcribe({
+        audio: data,
+        mimeType: detected.mime,
+        filename: `${input.asset.sha256.slice(0, 12)}.${detected.ext}`,
+        timeoutMs,
+        signal: deadline.signal,
+      }), deadline.signal);
+      deadline.signal.throwIfAborted();
+      const transcript = String(result?.text ?? '').trim();
+      if (!transcript) throw new Error('ASR 返回空转写，已跳过回写');
+      return { transcript, enrichedText: `[语音转写] ${transcript}` };
+    } finally {
+      deadline.dispose();
+    }
   };
 }
 

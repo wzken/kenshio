@@ -1,12 +1,12 @@
 # 架构底座：目录、权限与契约
 
-> 本文由 `ARCHITECTURE.md` 拆出，**章节号保持原样**（§2–§3），便于旧引用直接定位；内容已全面对齐 Kenshio v2（`v2.0.0` / `CONTRACT_VERSION = 2`）。
+> 章节编号沿用 `ARCHITECTURE.md`（§2–§3）。插件契约版本为 `CONTRACT_VERSION = 2`。
 
 ## 2. 仓库目录与权限边界
 
 ```text
 kenshio/
-├── AGENTS.md                     # 给 AI Coding Agent 的强约束宪章（v2 铁律与三回合 TDD 门禁）
+├── AGENTS.md                     # 运行时红线、插件隔离与交付门禁
 ├── ARCHITECTURE.md               # 架构分册索引
 ├── PLUGINS.md                    # 19 个现行扩展插件规格与索引
 ├── HANDOFF.md                    # 当前开发基线、环境踩坑与交接清单
@@ -14,7 +14,7 @@ kenshio/
 ├── boot-state-machine.mjs        # 纯函数状态机 decide(state, exit) → action（可单测）
 ├── docker-compose.yml            # bot（read_only + tmpfs）+ sandbox Sidecar（internal 网络）
 ├── Dockerfile                    # slim / full 多阶段镜像
-├── docker/sandbox/               # Sidecar 镜像与零依赖执行器（Python/Bash、非 root、断网）
+├── docker/sandbox/               # Sidecar 协调器、非 root 执行进程与禁网策略
 ├── package.json / tsconfig.json / vitest.config.ts
 ├── specs/
 │   └── v2-manifest.json          # 48 项机器可校验功能账本（M1–M6 全 verified）
@@ -31,27 +31,26 @@ kenshio/
 │   ├── plugin-history/           # 插件升级前快照（单文件；目录化插件见 §2.1）
 │   ├── models/                   # slim 镜像按需下载的本地模型目录
 │   ├── plugin-data/<plugin>/     # 插件持久化数据（纳入热备）
-│   ├── workspaces/<scopeHash>/   # 会话工作区沙箱（ext-workspace 工具读写；按 scopeKey 哈希隔离）
+│   ├── workspaces/<scopeHash>/   # 按 scopeKey 隔离的会话工作区（Compose 下单独命名卷）
 │   ├── cache/<plugin>/           # 可丢弃缓存（不入备份，核心代删）
 │   ├── .restore-staging-<ts>/    # 验签通过的待恢复 staging（0700；apply 后清理/保留供审计）
 │   ├── .pre-restore-rollback-<ts>/ # 恢复前活数据快照与失败回滚副本（0700）
-│   ├── self-evolve/              # 插件安装账本（registry/lineage/snapshots；历史自演进数据只读兼容）
 │   ├── webui-sessions.json       # WebUI 会话 token SHA-256 哈希持久化（0600）
 │   └── reboot-ticket.json        # 整机重启回执
 ├── plugins/                      # [业务插件可写区] 当前 18 个保留业务插件
-│   ├── ui/<page>.html            # 独立扩展页（当前 10 个，见 webui.md §12.2）
 │   ├── ext-*.ts / tool-*.ts      # 单文件业务插件（不设行数硬上限）
 │   └── <id>/{index.ts,...}       # 目录形态业务插件（如 ext-webchat/、ext-cron/、ext-qq-actions/）
 ├── src/                          # [核心底座；生产态直接 COPY 到 /app/src]
 │   ├── kernel.ts                 # 23 步显式内核装配器、安全模式与 KENSHIO_SMOKE_EXIT 入口
-│   ├── contracts.ts              # 全局唯一契约（CONTRACT_VERSION = 2）+ Cordis 原语转发层（§3）
-│   ├── plugin-kit.ts             # 插件共享工具（writeJsonAtomic / pluginLogger），经 contracts 导出
+│   ├── sdk.ts                    # `#kenshio/sdk` 唯一业务插件入口（§3）
+│   ├── contracts.ts              # 内核装配服务与事件契约，领域类型下沉到对应模块
+│   ├── plugin-kit.ts             # 插件共享工具（writeJsonAtomic / pluginLogger），经 SDK 导出
 │   ├── workers/embed-worker.ts   # bge-m3 推理 worker_thread
 │   ├── ledger/                   # Layer 2 认知账本（schema/indexes/privacy/supersede/personas/working-memory/recall/distiller）
 │   ├── engine/                   # Layer 3 显式状态图引擎（graph/actor/effects/builtin-tools/slash/persona-command/replay/nodes/proactive/pipeline/工具/守卫/回合规则）
 │   ├── runtime/                  # Layer 1 运行时底座（platform-manager / media-vault）
 │   ├── studio/                   # Layer 4 Studio 后端（cognitive-api / media-api / http）
-│   ├── eval/                     # v2 评估跑器（runner / v2-runner / shadow）
+│   ├── eval/                     # 单一离线跑器、真实引擎夹具与影子评估
 │   └── plugins/                  # 核心插件：<name>/index.ts 为主，轻量服务可保留单文件入口（§2.1）
 │       ├── lifecycle.ts          ├── auth.ts              ├── embed-builtin.ts
 │       ├── llm-router.ts         ├── adapter-onebot/      ├── approval/
@@ -63,7 +62,7 @@ kenshio/
 ├── public/                       # 构建产物（vite 独占，emptyOutDir:true）
 │   ├── index.html | theme.css | assets/
 ├── eval/                         # 80 场景脱敏语料（eval/corpus/）与 v2 基线（eval/baseline.json）
-├── tests/                        # 109 个 vitest 套件 / 1250 用例（全绿）
+├── tests/                        # Vitest 单测、集成回归与 Segment 1 黄金快照
 └── scripts/                      # check-feature-manifest / check-api-wiring / check-test-coverage / check-lint-budget / gen-plugin-contract / release-core
 ```
 
@@ -89,23 +88,19 @@ src/plugins/webui/
 ```text
 # 形态 A：单文件（轻量单文件插件）
 plugins/ext-<name>.ts             # 行数不限，导出 name/inject/schema/apply
-plugins/ui/<name>.html            # 可选扩展页
 
 # 形态 B：目录（复杂插件标准形态，禁止同时保留顶层同名 .ts）
 plugins/<id>/
 ├── index.ts                      # 入口，导出 name/inject/schema/apply
-├── <submodule>.ts                # 同目录子模块（引入内核写 ../../src/contracts.ts）
-└── ui/<name>.html                # 可选扩展页（或放在 plugins/ui/<id>.html）
+└── <submodule>.ts                # 包内相对导入，内核能力通过 #kenshio/sdk 导入
 ```
 
 - **严禁「顶层 `.ts` + 同名子目录」混血形态**：目录形态必须删除顶层同名 `.ts`（如 `ext-webchat`、`ext-cron` 均已转为标准目录插件 `plugins/<id>/index.ts`）。否则单文件重载时 Node ESM 会永久缓存子目录模块，且快照/回滚会漏掉子模块。
 - **业务插件不设行数硬上限**：按职责拆分即可，门禁只校验契约导入、禁止 API、核心目录写入与核心表原生 SQL；原 `plugins/memory-iris/` 的 `kind: "service"` 服务型豁免概念已随其 M6 下线退出历史。
 - **两种形态由 `listPluginTargets()` 统一发现**：`plugins/x.ts` 或 `plugins/x/index.ts`；
-- **目录形态的加载语义**：整个目录先复制到 `plugins/.copy-<id>-<nonce>/` 再从副本导入。原因：Node ESM 对静态导入的子模块会长期缓存，只对入口加 `?v=nonce` 时**改子模块等于没改**；复制目录使每个子模块都成为新文件。副本同时充当加载期快照，失败即丢弃。
-  - **副本必须与源插件同深度**（都在 `plugins/` 第一层）：子模块按约定从 `../../src/contracts.ts` 引内核，若复制到 `plugins/.cache/<id>/<nonce>/`（多一层），相对导入会指向 `plugins/.cache/src/...` 直接报错。现有回归用例（`tests/plugin-directory.test.ts`）锁死。
-  - 副本目录以 `.` 开头，`listPluginTargets()` 明确跳过点开头条目，因此不会被当成新插件；`.gitignore` / `.dockerignore` 同步忽略 `plugins/.copy-*/`。
+- **目录插件热重载**使用 `plugins/.copy-<id>-<nonce>/` 快照更新各子模块的 ESM 路径。插件发现和构建忽略这些快照。业务插件继续按同一 `#kenshio/sdk` 别名解析契约。
 - **快照与回滚按形态区分**：由 `pluginManager` 的本地快照能力托管；单文件与目录均保留完整包内相对路径，目录插件不做路径拍平。
-- **命名约定**：核心插件 `kebab-case`；业务插件 `ext-`（扩展能力）/ `tool-`（指令工具）前缀；扩展页与插件同名（如 `ext-cron/` ↔ `ui/cron.html`）。
+- **命名约定**采用 `kebab-case`。业务插件使用 `ext-` 或 `tool-` 前缀并通过元数据注册扩展页。内置页面位于 `web/src/`。
 
 ### 2.2 内核装配顺序（`src/kernel.ts`）
 
@@ -129,7 +124,7 @@ plugins/<id>/
 | 14 | `Distiller` | `distiller` | 单一云端低价蒸馏器（UTC 日预算、持久化游标、指数退避） |
 | 15 | `ExplicitStateGraph` | `graph` | 8 节点显式状态图拓扑与执行器（直接驱动 Flow Lens） |
 | 16 | `ActorScheduler` | `actor` | 按 `scopeKey` 串行的防抖合并与多源 `UnifiedImpulse` 调度器 |
-| 17 | `EffectDispatcher` + `BuiltinToolRegistry` | —（内核执行面） | 统一执行 `KernelEffect` 并挂载 4 个内置常驻工具 |
+| 17 | `EffectDispatcher` + `BuiltinToolRegistry` | —（内核执行面） | 统一执行 `KernelEffect`，连接任务结果投递并挂载内置常驻工具 |
 | 18 | `ProactiveFeedback` + `ProactiveScheduler` | `proactive` | 原生主动脉冲、`Directive(followup)` 调度与 30 分钟接话率反馈窗 |
 | 19 | `pipeline` 服务 | `pipeline` | `src/engine/pipeline.ts`：工具注册/权限链、守卫与显式回合规则；`registerGuard` 顺序执行，不恢复优先级竞争，不可绕过 `SafetyGate` |
 | 20 | `governance` | `governance` | 会话启停 / 限流 / 陌生会话 / `wakeMode` 规则数据源 |
@@ -151,13 +146,17 @@ plugins/<id>/
 | 出网 | 允许 | 允许 | `--allow-net`；插件出网需靠容器网络策略限制 |
 | 附加访问 | — | `--allow-addons` / `--allow-worker` | 供 `better-sqlite3` 原生绑定与 `embedding`/`wasm` worker 使用 |
 
-> **信任边界口径（与 `memory-ops.md` §9.1 一致）**：原生业务插件（`plugins/*`）运行于同一 Node 进程，本质上是**受信代码**——Node `--permission` 只防误操作、不是进程级隔离边界。真正的自动化隔离边界由 **`ISOL-01` 静态门禁**提供：严禁业务插件修改 `src/{ledger,engine,runtime,studio}/**` 或对 11 张核心表执行原生 SQL；安装器只接受管理员显式安装的原生插件，`auto` principal 在契约层硬拒。
+原生业务插件作为受信代码运行于同一 Node 进程。`--permission` 限制进程的文件访问与子进程能力。`ISOL-01` 静态门禁约束业务插件通过 SDK 访问内核，通过 `ctx.storage` 管理私有 SQLite 表，并禁止对核心认知与媒体表执行原生 SQL。
+
+Compose 下，Bot 以 UID 1000 运行。Bot 和边车共用 `kenshio-workspaces` Linux 命名卷，分别挂载到 `/app/data/workspaces` 和 `/workspaces`。POSIX ACL 在命名卷内生效。已有宿主 `data/workspaces/` 文件继续保存在原目录。需要延续历史工作区的部署可把会话子目录导入该卷。
+
+沙箱 HTTP 协调器以裁剪 capabilities 的 UID 0 启动，探测工作区 ACL，并以非特权 UID 运行一次启动探针。脚本在独立的非特权 UID、限额和临时目录下运行。边车只加入隔离内网，脚本另受 seccomp 网络限制。协调器在完成后终止进程组、撤销执行 UID 的 ACL，并检查留给 Bot 的产物。进程清理无法确认时，边车退出，由容器回收进程。
 
 ---
 
-## 3. 契约总览（`src/contracts.ts`，`CONTRACT_VERSION = 2`）
+## 3. 插件契约（`#kenshio/sdk`，`CONTRACT_VERSION = 2`）
 
-> 所有插件（核心插件外部引用与业务插件）只允许从 `src/contracts.ts` 导入，**禁止直接 `import '@deepseek-ai/cordis'`** 或绕过契约深引 `src/ledger/**`、`src/engine/**`、`src/runtime/**`、`src/studio/**`。完整自动生成的服务、事件与类型签名清单见 [`../PLUGIN-CONTRACT.md`](../PLUGIN-CONTRACT.md)。
+Node 22 通过 `package.json` 的 subpath imports 将 `#kenshio/sdk` 解析到 `src/sdk.ts`。业务插件通过这个入口取用 `Context`、服务与共享类型。`npm run docs:contract` 根据 SDK 导出和服务事件声明生成契约文档。[插件契约速查](../PLUGIN-CONTRACT.md)
 
 ### 3.1 v2 核心服务矩阵（`Context` 挂载）
 
@@ -185,5 +184,14 @@ plugins/<id>/
   - `Visibility = 'public' | 'group_shared' | 'private'`
 - **认知 DAG 原语**：`AtomKind = 'utterance' | 'claim' | 'directive'`、`LinkRelation = 'RELATES' | 'SUPERSEDES' | 'DERIVED_FROM'`、`AtomRecord`、`LinkRecord`、`SupersedeResult`、`SupersedeRollbackResult`、`CoreBlock`、`PersonaRecord`、`PersonaEvolutionRecord`（仅允许 `IRIS_EVOLUTION` 区块）。
 - **状态图与脉冲原语**：`GraphNodeId`（8 节点）、`GraphTerminalId`（`observe_branch | halt | done`）、`GraphTopology`、`ImpulseKind`（`'message' | 'group_event' | 'proactive' | 'scheduled' | 'replay'`）、`UnifiedImpulse`、`KernelEffect`、`EffectOutcome`、`TurnTraceRecord`、`ReplayOptions` / `ReplayResult`。
-- **多模态与平台原语**：`MediaRole = 'ephemeral' | 'meme' | 'pinned'`、`MediaReviewStatus = 'pending' | 'approved' | 'rejected'`、`MediaAsset`、`AdapterCapabilities`、`DeliveryRequest`、`DeliveryReceipt`、`PlatformNotice`。
+- **多模态与平台原语**包括 `MediaRole = 'ephemeral' | 'meme' | 'pinned' | 'file'`、媒体审核状态、`MediaAsset`、`AdapterCapabilities`、`DeliveryRequest`、`DeliveryReceipt` 和 `PlatformNotice`。
 - **核心事件（`ctx.on`）**：`cognitive/atom-appended`、`cognitive/superseded`、`cognitive/supersede-rolled-back`、`cognitive/persona-evolution-proposed`、`platform/inbound`、`platform/notice`、`platform/delivered`、`media/ingested`、`media/reviewed`、`graph/step`、`tools/pre-execute`、`tools/post-execute`、`approval/asked`、`approval/decided`、`llm/usage`、`bot/before-shutdown` 等（详见 [`../PLUGIN-CONTRACT.md`](../PLUGIN-CONTRACT.md) §2）。
+
+### 3.3 运行期持久化与验证
+
+- `tools/guard` 通过 Cordis `ctx.bail` 收集首个否决。`tools/pre-execute` 的审批仅接受 `allowed-once`。前置链异常、超时和预取消均停止工具执行。`tools/settled` 提供完成、失败、拒绝、超时和取消的终态统计。
+- 后台任务和普通回复共享 `effect_outbox`。任务投递独立去重，明确未发送可重试一次。无法确认送达时记录 `delivery_unknown`，在保留期内阻止重复发送。任务投递记录默认保留 30 天，上限为 50,000 条。旧 `job_deliveries` 停止写入，默认保留最近 100 条且最长 24 小时。
+- Cron 通过 `ctx.storage` 管理持久化任务。唤醒时重新校验权限，取消信号跟随所属工具或 Actor 回合。维护恢复切换成功后吊销 WebUI 内存与磁盘会话凭证。
+- 模型库同次读取 `endpoints.json` 和 `model-catalog.json` 生成规范化视图。前者管理来源、角色和手工覆写，后者保存目录探测与模型兼容性缓存。WebUI 视图负责凭证脱敏。
+- Research 的文本搜索、网页抓取及图片搜索由 `SearchRouter` 统一编排。`BudgetGuard` 管理配额与熔断，`CallLedger` 在插件私有 SQLite 表记录每次尝试。
+- 离线 Eval 通过 `src/eval/runner.ts` 挂载真实引擎和内置工具。模型脚本支持回复、抛错、挂起和从请求捕获动态参数，并在结束时检查脚本消费。Segment 1 黄金快照锁定系统前缀与工具声明。

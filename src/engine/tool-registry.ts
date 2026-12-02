@@ -1,6 +1,7 @@
 import type {
   Decision,
   ReplyContent,
+  ToolCompletion,
   ToolInfo,
   ToolPolicy,
   ToolSpec,
@@ -12,29 +13,10 @@ export const DEFAULT_TOOL_TIMEOUT_MS = 15_000;
 export const MAX_TOOL_TIMEOUT_MS = 120_000;
 export const DEFAULT_TOOL_CLEANUP_GRACE_MS = 1_500;
 
-/** 工具失败的归因结果（原自演进信号模块内联保留，供日志/诊断复用）。 */
-export type ToolOutcome = 'success' | 'error' | 'timeout' | 'denied';
-
-function normalizeErrorClass(raw: unknown): string {
-  const name =
-    raw instanceof Error ? raw.name : typeof raw === 'string' ? raw.trim().slice(0, 64) : '';
-  if (name === 'ToolTimeoutError' || name === 'ToolDeniedError' || name === 'AbortError') return name;
-  return 'Error';
-}
-
-/** 由抛错对象得到 outcome/errorClass/message（调用方取消单独归一为 AbortError）。 */
-export function describeToolFailure(
-  err: unknown,
-  options: { cancelled?: boolean } = {},
-): { outcome: ToolOutcome; errorClass: string; message: string } {
-  const name = err instanceof Error ? err.name : '';
-  const message = err instanceof Error ? err.message : String(err);
-  if (name === 'ToolTimeoutError') return { outcome: 'timeout', errorClass: 'ToolTimeoutError', message };
-  if (name === 'ToolDeniedError') return { outcome: 'denied', errorClass: 'ToolDeniedError', message };
-  if (options.cancelled) {
-    return { outcome: 'error', errorClass: 'AbortError', message: message || '工具执行已取消' };
-  }
-  return { outcome: 'error', errorClass: normalizeErrorClass(name), message };
+function failureOutcome(error: unknown, signal?: AbortSignal): ToolCompletion['outcome'] {
+  if (error instanceof ToolTimeoutError) return 'timeout';
+  if (error instanceof ToolDeniedError) return 'denied';
+  return signal?.aborted ? 'cancelled' : 'error';
 }
 
 export interface RegisteredToolEntry {
@@ -70,6 +52,7 @@ export class ToolDeniedError extends Error {
 }
 
 export interface ToolInterceptionHooks {
+  settled?(completion: ToolCompletion): void;
   /** 返回 deny 时工具不执行；返回 undefined/allow 继续。抛错/超时一律 fail-closed。 */
   pre?(
     entry: RegisteredToolEntry,
@@ -121,10 +104,14 @@ function cancellationError(): Error {
   return error;
 }
 
-function waitForCleanup(graceMs: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, Math.max(0, graceMs));
-  });
+async function waitForCleanup(execution: Promise<unknown>, graceMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const grace = new Promise<void>((resolve) => { timer = setTimeout(resolve, graceMs); });
+  try {
+    await Promise.race([execution.then(() => {}, () => {}), grace]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export class ToolRegistry {
@@ -138,7 +125,7 @@ export class ToolRegistry {
     this.hooks = hooks;
     const requestedGrace = Number(options.cleanupGraceMs ?? DEFAULT_TOOL_CLEANUP_GRACE_MS);
     this.cleanupGraceMs = Number.isFinite(requestedGrace)
-      ? Math.max(0, Math.floor(requestedGrace))
+      ? Math.min(DEFAULT_TOOL_CLEANUP_GRACE_MS, Math.max(0, Math.floor(requestedGrace)))
       : DEFAULT_TOOL_CLEANUP_GRACE_MS;
   }
 
@@ -337,18 +324,34 @@ export class ToolRegistry {
     };
   }
 
-  /**
-   * 执行工具（超时/取消/hook 语义见 `executeViewCore()`）。
-   *
-   * 自 v2.1.13 起自演进信号采集已下线；保留此薄封装以维持既有调用面。
-   */
+  /** 工具返回或失败后只报告一次终态。 */
   async executeView(
     view: EffectiveToolView,
     args: unknown,
     event?: UnifiedMessageEvent,
     signal?: AbortSignal,
   ): Promise<string | ReplyContent> {
-    return this.executeViewCore(view, args, event, signal);
+    const startedAt = performance.now();
+    let outcome: ToolCompletion['outcome'] = 'error';
+    try {
+      const result = await this.executeViewCore(view, args, event, signal);
+      outcome = result.outcome;
+      return result.value;
+    } catch (error) {
+      outcome = failureOutcome(error, signal);
+      throw error;
+    } finally {
+      try {
+        this.hooks.settled?.({
+          toolName: view.entry.exposedName,
+          outcome,
+          durationMs: performance.now() - startedAt,
+          finishedAt: Date.now(),
+        });
+      } catch (error) {
+        console.error('[tool-registry] completion listener failed:', error);
+      }
+    }
   }
 
   private async executeViewCore(
@@ -356,7 +359,7 @@ export class ToolRegistry {
     args: unknown,
     event?: UnifiedMessageEvent,
     signal?: AbortSignal,
-  ): Promise<string | ReplyContent> {
+  ): Promise<{ outcome: 'success' | 'denied'; value: string | ReplyContent }> {
     // 预取消必须在任何策略钩子之前短路：既不能跑 pre，也不能启动执行计时器。
     if (signal?.aborted) throw cancellationError();
 
@@ -386,25 +389,22 @@ export class ToolRegistry {
     // 只有 execute 本体消耗工具执行超时；pre/审批/清理/post 均不计入。
     const deadline = createDeadline(signal, view.timeoutMs, 'TOOL_EXECUTE');
 
-    let rawResult: string | ReplyContent | null | undefined;
+    const execPromise = Promise.resolve().then(() => {
+      if (deadline.signal.aborted) {
+        throw deadline.signal.reason instanceof Error
+          ? deadline.signal.reason
+          : cancellationError();
+      }
+      return view.entry.spec.execute(args as Record<string, unknown>, { event, signal: deadline.signal });
+    });
+    let rawResult: string | ReplyContent;
     try {
-      const execPromise = Promise.resolve().then(() => {
-        if (deadline.signal.aborted) {
-          throw deadline.signal.reason instanceof Error
-            ? deadline.signal.reason
-            : cancellationError();
-        }
-        return (view.entry.spec.execute as (
-          a: Record<string, unknown>,
-          o: { event?: typeof event; signal: AbortSignal },
-        ) => unknown)(args as Record<string, unknown>, { event, signal: deadline.signal });
-      }) as Promise<string | ReplyContent | null | undefined>;
       rawResult = await raceWithSignal(execPromise, deadline.signal);
     } catch (err) {
       if (!deadline.signal.aborted) throw err;
       deadline.dispose();
-      // 超时/取消先让工具看到 abort，再给协作清理一个宽限；0ms 也至少让出一个事件循环。
-      await waitForCleanup(this.cleanupGraceMs);
+      // 已协作结束的工具立即退出，未结束的工具最多等完宽限。
+      await waitForCleanup(execPromise, this.cleanupGraceMs);
       if (timeoutOf(deadline.signal, 'TOOL_EXECUTE')) throw new ToolTimeoutError(view.entry.exposedName, view.timeoutMs);
       throw cancellationError();
     } finally {
@@ -418,12 +418,8 @@ export class ToolRegistry {
           Promise.resolve().then(() => this.hooks.post!(view.entry, args, rawResult, event, signal)),
           signal,
         );
-        if (
-          verdict &&
-          typeof verdict === 'object' &&
-          typeof (verdict as { block?: unknown }).block === 'string'
-        ) {
-          return String((verdict as { block: string }).block);
+        if (verdict && typeof verdict.block === 'string') {
+          return { outcome: 'denied', value: verdict.block };
         }
       } catch (err) {
         if (signal?.aborted) throw cancellationError();
@@ -431,7 +427,7 @@ export class ToolRegistry {
       }
     }
     if (signal?.aborted) throw cancellationError();
-    return rawResult ?? '';
+    return { outcome: 'success', value: rawResult ?? '' };
   }
 }
 

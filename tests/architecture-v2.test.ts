@@ -12,6 +12,7 @@ import {
   EXIT_RESTART,
   HEALTHY_UPTIME_MS,
 } from '../boot-state-machine.mjs';
+import { listPluginTargets } from '../src/plugins/webui/plugin-targets.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGINS_ROOT = path.join(REPO_ROOT, 'plugins');
@@ -267,10 +268,31 @@ describe('CLEAN-01 v1 清场门禁', () => {
 
 describe('CLEAN-01 非安全模式冷启', () => {
   it('CLEAN-01: 非安全模式加载全部保留业务插件，全部 running 且 0 failed', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-clean-full-smoke-'));
+    // Keep the isolated copies in the package so Node resolves #kenshio/sdk and dependencies.
+    const cacheDir = path.join(fs.realpathSync(REPO_ROOT), 'data', 'cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    expect(fs.realpathSync(cacheDir)).toBe(cacheDir);
+    const root = fs.mkdtempSync(path.join(cacheDir, 'kenshio-clean-full-smoke-'));
     try {
-      fs.mkdirSync(path.join(root, 'data'), { recursive: true });
-      fs.symlinkSync(path.join(REPO_ROOT, 'plugins'), path.join(root, 'plugins'), 'dir');
+      const pluginsDir = path.join(root, 'plugins');
+      fs.mkdirSync(pluginsDir);
+      const targets = listPluginTargets(PLUGINS_ROOT);
+      for (const target of targets) {
+        const entry = path.join(PLUGINS_ROOT, target.relPath);
+        expect(fs.lstatSync(entry).isFile(), `${target.relPath} must be a regular file`).toBe(true);
+        if (target.kind === 'file') {
+          fs.copyFileSync(entry, path.join(pluginsDir, target.relPath));
+        } else {
+          fs.cpSync(path.join(PLUGINS_ROOT, target.id), path.join(pluginsDir, target.id), {
+            recursive: true,
+            filter(source) {
+              const name = path.basename(source);
+              const stat = fs.lstatSync(source);
+              return !name.startsWith('.') && name !== 'node_modules' && (stat.isDirectory() || stat.isFile());
+            },
+          });
+        }
+      }
       const res = spawnSync(process.execPath, ['src/kernel.ts'], {
         cwd: REPO_ROOT,
         env: {
@@ -287,11 +309,14 @@ describe('CLEAN-01 非安全模式冷启', () => {
       const line = res.stdout.split('\n').find((item) => item.startsWith('[kernel-smoke]'));
       expect(line, res.stderr).toBeTruthy();
       const report = JSON.parse(line!.slice('[kernel-smoke] '.length)) as { plugins: Array<{ id: string; status: string }> };
-      expect(report.plugins.length).toBeGreaterThanOrEqual(17);
+      expect(targets.length).toBeGreaterThanOrEqual(17);
       expect(report.plugins.map((plugin) => plugin.id)).not.toContain('evolver-pi');
-      expect(report.plugins.filter((plugin) => plugin.status !== 'running')).toEqual([]);
+      expect(report.plugins.sort((a, b) => a.id.localeCompare(b.id))).toEqual(
+        targets.map(({ id }) => ({ id, status: 'running' })),
+      );
       expect(res.stderr).not.toContain('pending');
     } finally {
+      expect(fs.realpathSync(root)).toBe(root);
       fs.rmSync(root, { recursive: true, force: true });
     }
   });

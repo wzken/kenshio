@@ -509,18 +509,35 @@ describe('WM-03 KV-Cache 稳定前缀与 S1/S2 分离', () => {
   it('WM-03: S4 输出本地时区时间并附距上条间隔', () => {
     const { db, assembler } = setup();
     seedAtom(db, { id: 'previous', content: 'previous', createdAt: NOW - 90_000 });
-    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW });
+    seedAtom(db, { id: 'hidden', scopeKey: SCOPE, visibility: 'private', createdAt: NOW - 5_000 });
+    seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW });
     const frame = assembler.assemble({
       personaId: 'persona-1',
       tools: [],
       scopeKey: SCOPE as PrivacyViewer['scopeKey'],
       viewer,
-      current: currentInput(currentSeq, 'CURRENT'),
+      current: { atomId: 'current', text: 'CURRENT', receivedAt: NOW },
     });
 
     const current = frame.segments[3]!.text;
     expect(current).toMatch(/时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}/);
     expect(current).not.toMatch(/时间：\S+T/);
     expect(current).toContain('距上条：1 分钟');
+  });
+
+  it('WM-03: 预算放宽后，已越过 window floor 的旁听原子不会重新出现', () => {
+    const { db, assembler } = setup();
+    seedAtom(db, { id: 'old-observed', content: 'OLD OBSERVED', meta: { observed: true } });
+    seedAtom(db, { id: 'long-prior', content: 'X'.repeat(300) });
+    seedAtom(db, { id: 'new-observed', content: 'NEW OBSERVED', meta: { observed: true } });
+    const seq = seedAtom(db, { id: 'current', content: 'CURRENT' });
+    const input = { personaId: 'persona-1', tools: [], scopeKey: viewer.scopeKey, viewer, current: currentInput(seq) };
+    const evicted = assembler.assemble({ ...input, recentCharBudget: 100 });
+    const relaxed = assembler.assemble({ ...input, recentCharBudget: 1000 });
+    for (const frame of [evicted, relaxed]) {
+      expect(frame.segments[1]?.text).not.toContain('OLD OBSERVED');
+      expect(frame.segments[1]?.text).toContain('NEW OBSERVED');
+      expect(frame.observeCount).toBe(1);
+    }
   });
 });

@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   Context,
+  isToolSpillPath,
+  resolveToolSpill,
   pluginLogger,
   type Deliverable,
   type DeliverableKind,
@@ -55,8 +57,6 @@ const WORKSPACE_GC_INTERVAL_MS = 6 * 60 * 60_000;
 const WORKSPACE_GC_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
 const ARTIFACT_MAX_BYTES = 20 * 1024 * 1024;
 const ARTIFACT_HEADER_BYTES = 32;
-const SPILL_DIR_SEGMENTS = ['cache', 'tool-spill'] as const;
-const SPILL_INPUT_PREFIXES = ['data/cache/tool-spill/', 'cache/tool-spill/', 'tool-spill/'] as const;
 
 const IMAGE_MIME_BY_EXT = new Map<string, string>([
   ['.png', 'image/png'],
@@ -358,25 +358,6 @@ function isInside(root: string, target: string): boolean {
   return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative);
 }
 
-/** 与 `tool-spill` 的 turnId 清洗规则保持一致，用于把 spill 文件锁到本轮会话。 */
-function spillTurnPrefix(event: UnifiedMessageEvent): string {
-  const raw = event.messageId?.trim() || String(event.sessionId ?? '').trim();
-  return raw
-    .replace(/[^A-Za-z0-9._-]+/g, '_')
-    .replace(/\.{2,}/g, '_')
-    .replace(/^[._-]+|[._-]+$/g, '')
-    .slice(0, 80);
-}
-
-function spillRelativeOf(rawPath: string): string | undefined {
-  const lowered = rawPath.toLowerCase();
-  for (const prefix of SPILL_INPUT_PREFIXES) {
-    if (lowered.startsWith(prefix)) return rawPath.slice(prefix.length);
-  }
-  return undefined;
-}
-
-/** 根目录本身必须是真实目录，且真实路径仍落在 data 根内（防止把 cache 换成外链）。 */
 function realControlledRoot(dataDir: string, root: string): string | undefined {
   let stat: fs.Stats;
   try {
@@ -504,37 +485,11 @@ function resolveArtifactTarget(
   rawPath: string,
   limits: WorkspaceLimits,
 ): ArtifactTarget {
-  const spillRel = spillRelativeOf(rawPath);
-  if (spillRel !== undefined) {
-    if (!spillRel || spillRel.includes('/') || spillRel.includes('\\')) {
-      return { ok: false, error: '受控 spill 目录只允许交稿单个文件' };
-    }
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(spillRel)) {
-      return { ok: false, error: '非法 spill 文件名' };
-    }
-    const spillRoot = path.join(dataDir, ...SPILL_DIR_SEGMENTS);
-    const realRoot = realControlledRoot(dataDir, spillRoot);
-    if (!realRoot) return { ok: false, error: '受控 spill 目录不存在或不在 data 根内' };
-    const prefix = spillTurnPrefix(event);
-    if (!prefix || !spillRel.startsWith(`${prefix}-`)) {
-      return { ok: false, error: '拒绝交稿其他会话/回合的 spill 文件' };
-    }
-    const requested = path.join(spillRoot, spillRel);
-    let stat: fs.Stats;
-    try {
-      stat = fs.lstatSync(requested);
-    } catch {
-      return { ok: false, error: `文件不存在：${spillRel}` };
-    }
-    if (stat.isSymbolicLink() || !stat.isFile()) return { ok: false, error: '目标不是普通文件，拒绝交稿' };
-    let realTarget: string;
-    try {
-      realTarget = fs.realpathSync(requested);
-    } catch {
-      return { ok: false, error: `文件不存在：${spillRel}` };
-    }
-    if (!isInside(realRoot, realTarget)) return { ok: false, error: 'spill 路径越出受控目录' };
-    return { ok: true, absPath: realTarget, relPath: `data/cache/tool-spill/${spillRel}` };
+  if (isToolSpillPath(dataDir, rawPath)) {
+    const turnId = event.messageId?.trim();
+    const spill = turnId && resolveToolSpill(dataDir, rawPath, scopeKeyOfEvent(event), turnId);
+    if (!spill) return { ok: false, error: '拒绝交稿其他会话/回合或无法验证的 spill 文件' };
+    return { ok: true, absPath: spill, relPath: `data/cache/tool-spill/${path.basename(spill)}` };
   }
 
   const resolved = resolveWorkspacePath(workspaceRoot, rawPath, limits);

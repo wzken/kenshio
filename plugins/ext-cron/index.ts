@@ -126,6 +126,7 @@ interface CronRunRow {
 interface ActiveRun {
   controller: AbortController;
   done: Promise<void>;
+  deleted: Set<string>;
 }
 
 const MAX_NAME_CHARS = 100;
@@ -626,6 +627,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const deleting = new Set<string>();
   const runningJobIds = new Set<string>();
   const activeRuns = new Map<string, ActiveRun>();
+  // The scheduler creates a fresh reply function for each execution. It survives event
+  // copies in the Actor and cannot be supplied by incoming message data or tool arguments.
+  const replyRuns = new WeakMap<UnifiedMessageEvent['reply'], { run: ActiveRun; jobId: string }>();
   const activeControllers = new Set<AbortController>();
   let unloading = false;
 
@@ -809,13 +813,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   const runDirectGroup = async (
     claims: readonly ClaimedJob[],
-    controller: AbortController,
+    active: ActiveRun,
     recorded: Set<string>,
   ): Promise<void> => {
     const primary = claims[0];
     if (!primary) return;
+    const { controller } = active;
     const finish = (job: CronJob, ok: boolean, detail: string): void => {
-      if (recorded.has(job.id) || unloading) return;
+      if (recorded.has(job.id) || active.deleted.has(job.id) || unloading) return;
       recorded.add(job.id);
       try {
         repo.finish(job.id, { jobId: job.id, jobName: job.name, ts: Date.now(), ok, detail });
@@ -842,7 +847,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
             replied = true;
             await deliver(job, content);
           });
-          const result = await ctx.pipeline.invokeTool(job.payload, job.toolArgs ?? {}, event);
+          replyRuns.set(event.reply, { run: active, jobId: job.id });
+          const result = await ctx.pipeline.invokeTool(job.payload, job.toolArgs ?? {}, event, controller.signal);
           if (!replied && result !== undefined && result !== null) {
             assertActive(controller);
             await deliver(job, result);
@@ -858,18 +864,19 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     };
 
     const pulseText = claims.map(({ job }) => job.payload).join('\n');
-    const submitted = await submitScheduledPulseViaActor(ctx, primary.job, run, pulseText);
+    const submitted = await submitScheduledPulseViaActor(ctx, primary.job, run, pulseText, controller.signal);
     if (!submitted) await run();
   };
 
   const runAgentGroup = async (
     claims: readonly ClaimedJob[],
-    controller: AbortController,
+    active: ActiveRun,
     recorded: Set<string>,
   ): Promise<void> => {
     const first = claims[0];
     if (!first) return;
-    const ingress = ctx.get('ingress') as { submit(event: UnifiedMessageEvent): Promise<void> } | undefined;
+    const { controller } = active;
+    const ingress = ctx.get('ingress') as Context['ingress'] | undefined;
     if (!ingress) throw new Error('ingress 未装配：无法执行 agent 定时任务');
     const occurrenceAt = Math.max(...claims.map((claim) => claim.occurrenceAt));
     const frame = buildScheduledFraming(
@@ -881,8 +888,15 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       assertActive(controller);
       await deliver(first.job, content);
     });
-    await ingress.submit(event);
+    replyRuns.set(event.reply, { run: active, jobId: first.job.id });
+    const receipt = await ingress.submit(event, controller.signal);
     assertActive(controller);
+    if (receipt.kind === 'rejected') throw new Error(`定时入站被拒：${receipt.reason}`);
+    if (receipt.kind === 'handled') throw new Error('定时入站在控制层结束');
+    const { status, outcome, error } = receipt.result;
+    if (status !== 'completed' || outcome !== 'committed') {
+      throw new Error(`定时 Agent 回合未提交：${outcome ?? status}${error ? ` (${error})` : ''}`);
+    }
     for (const { job } of claims) {
       if (recorded.has(job.id) || unloading) continue;
       recorded.add(job.id);
@@ -906,6 +920,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     for (const group of groupClaims(claims)) {
       const eligible: ClaimedJob[] = [];
       for (const claim of group) {
+        if (deleting.has(claim.job.id) || !repo.get(claim.job.id)) continue;
         if (!canWake(claim.job)) {
           if (!recorded.has(claim.job.id) && !unloading) {
             recorded.add(claim.job.id);
@@ -934,19 +949,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       const done = new Promise<void>((resolve) => {
         resolveDone = resolve;
       });
-      for (const claim of eligible) activeRuns.set(claim.job.id, { controller, done });
+      const active: ActiveRun = { controller, done, deleted: new Set() };
+      for (const claim of eligible) activeRuns.set(claim.job.id, active);
 
       let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
       const timeoutPromise = new Promise<never>((_, reject) => {
         timeoutTimer = setTimeout(() => {
           reject(new Error(`任务超时（${jobTimeoutMs}ms）`));
           controller.abort(new Error('job timeout'));
-          const actor = ctx.get('actor') as { stop(scopeKey?: string): number } | undefined;
-          try {
-            actor?.stop(scopeOf(eligible[0]!.job).scopeKey);
-          } catch {
-            // 中止失败不改变已经超时的结算
-          }
         }, jobTimeoutMs);
         timeoutTimer.unref?.();
       });
@@ -957,14 +967,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       const task = (async () => {
         const direct = eligible.filter(({ job }) => job.action !== 'agent');
         const agents = eligible.filter(({ job }) => job.action === 'agent');
-        if (direct.length) await runDirectGroup(direct, controller, recorded);
-        if (agents.length) await runAgentGroup(agents, controller, recorded);
+        if (direct.length) await runDirectGroup(direct, active, recorded);
+        if (agents.length) await runAgentGroup(agents, active, recorded);
       })();
       const settled = task
         .catch((error) => {
           const detail = error instanceof Error ? error.message : String(error);
           for (const { job } of eligible) {
-            if (recorded.has(job.id) || unloading) continue;
+            if (recorded.has(job.id) || active.deleted.has(job.id) || unloading) continue;
             recorded.add(job.id);
             log.error(`定时任务 ${job.id} 执行失败: ${detail}`, error);
             try {
@@ -995,7 +1005,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         for (const { job } of eligible) {
-          if (recorded.has(job.id) || unloading) continue;
+          if (recorded.has(job.id) || active.deleted.has(job.id) || unloading) continue;
           recorded.add(job.id);
           try {
             repo.finish(job.id, {
@@ -1013,12 +1023,22 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
   };
 
-  const deleteJob = async (id: string): Promise<boolean> => {
-    if (!repo.get(id)) return false;
+  const deleteJob = async (id: string, event?: UnifiedMessageEvent): Promise<boolean> => {
+    if (deleting.has(id) || !repo.get(id)) return false;
     deleting.add(id);
     try {
       const active = activeRuns.get(id);
       if (active) {
+        const caller = event && replyRuns.get(event.reply)?.run;
+        if (caller === active) {
+          // The caller is part of this run and must return before the run can settle.
+          const removed = repo.remove(id);
+          if (removed) {
+            active.deleted.add(id);
+            active.controller.abort(new Error(`任务 ${id} 已删除`));
+          }
+          return removed;
+        }
         active.controller.abort(new Error(`任务 ${id} 已删除`));
         await active.done;
       }
@@ -1087,7 +1107,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       creatorIsAdmin: owner.creatorIsAdmin,
       origin: owner.origin,
     };
-    if (!repo.insert(job)) return { ok: false, error: `任务 ID 已存在: ${job.id}` };
+    if (runningJobIds.has(job.id) || !repo.insert(job)) return { ok: false, error: `任务 ID 已存在: ${job.id}` };
     return { ok: true, job };
   };
 
@@ -1216,10 +1236,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       if (!job || job.target.sessionId !== event?.sessionId) {
         return '拒绝操作：任务不存在或不属于当前会话';
       }
-      if (!canManage(job, event)) {
+      const source = event && replyRuns.get(event.reply);
+      const isOwnRun = source?.jobId === job.id && source.run === activeRuns.get(job.id);
+      if (!isOwnRun && !canManage(job, event)) {
         return '拒绝操作：仅任务创建者或 Bot 管理员可以取消该任务';
       }
-      const removed = await deleteJob(job.id);
+      const removed = await deleteJob(job.id, event);
       return removed ? `已取消任务 [${job.id}] ${job.name}` : '拒绝操作：任务已不存在';
     },
   });

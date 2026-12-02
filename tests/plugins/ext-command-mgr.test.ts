@@ -400,7 +400,10 @@ describe('ext-command-mgr v2.1.4: validation / patch / stats / reset-plugin', ()
         c.pipeline.registerTool({
           name: 'demo_alpha', slashCommand: 'alpha', scope: 'all',
           description: 'Alpha', parameters: { type: 'object', properties: { q: { type: 'string' } } },
-          async execute() { return 'ALPHA'; },
+          async execute(args) {
+            if (args.q === 'throw') throw new Error('failed');
+            return args.q === 'error-text' ? '错误示例，仅供参考' : 'ALPHA';
+          },
         });
         c.pipeline.registerTool({
           name: 'demo_beta', slashCommand: 'beta', scope: 'all',
@@ -502,22 +505,27 @@ describe('ext-command-mgr v2.1.4: validation / patch / stats / reset-plugin', ()
     expect(ctx.pipeline.listTools().find((t) => t.name === 'demo_alpha')?.policy).toBeUndefined();
   });
 
-  it('CMD-P43-01: isolates stats per invocation, counts failed post-hooks, and rejects empty toolName with 400', async () => {
+  it('CMD-P43-01: counts denied and failed calls at settlement and rejects empty toolName with 400', async () => {
     const { ctx, baseUrl } = await setup();
     const ev = event('/alpha').ev;
-    const execA = { toolName: 'demo_alpha', plugin: 'plugin-demo', args: { q: 'a' }, event: ev };
-    const execB = { toolName: 'demo_alpha', plugin: 'plugin-demo', args: { q: 'b' }, event: ev };
-
-    ctx.emit('tools/pre-execute', execA);
-    ctx.emit('tools/pre-execute', execB);
-    // 后置钩子只回填 B 的失败与 A 的成功，验证统计不会按工具名互相覆写。
-    ctx.emit('tools/post-execute', execB, '错误：B 执行失败');
-    ctx.emit('tools/post-execute', execA, 'OK');
+    ctx.on('tools/guard', (exec) => {
+      if ((exec.args as { q?: string }).q === 'deny') return { deny: 'policy' };
+    });
+    ctx.on('tools/post-execute', (exec) => {
+      if ((exec.args as { q?: string }).q === 'block') return { kind: 'block', feedback: 'blocked' };
+    });
+    const run = (q: string) => ctx.pipeline.invokeTool('demo_alpha', { q }, ev);
+    await Promise.all([
+      expect(run('deny')).rejects.toThrow('policy'),
+      expect(run('throw')).rejects.toThrow('failed'),
+      expect(run('block')).resolves.toBe('blocked'),
+      expect(run('error-text')).resolves.toBe('错误示例，仅供参考'),
+    ]);
 
     const listed = await (await apiFetch(`${baseUrl}/api/ext/ext-command-mgr/tools`)).json();
     const alpha = listed.tools.find((tool: { name: string }) => tool.name === 'demo_alpha');
-    expect(alpha.stats.calls).toBe(2);
-    expect(alpha.stats.errors).toBe(1);
+    expect(alpha.stats.calls).toBe(4);
+    expect(alpha.stats.errors).toBe(3);
 
     const empty = await apiFetch(`${baseUrl}/api/ext/ext-command-mgr/reset/%20`, {
       method: 'POST',

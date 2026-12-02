@@ -119,8 +119,8 @@ function buildAnthropicPayload(opts: OpenAiChatCallOptions): Record<string, unkn
   const pushMsg = (role: 'user' | 'assistant', blocks: AnthropicBlock[]) => {
     if (blocks.length === 0) return;
     const prev = messages[messages.length - 1];
-    const prevHasBreakpoint = Boolean(prev?.content[prev.content.length - 1]?.cache_control);
-    if (prev?.role === role && !prevHasBreakpoint) prev.content.push(...blocks);
+    // Cache breakpoints belong to blocks, including when user blocks share a message.
+    if (prev?.role === role) prev.content.push(...blocks);
     else messages.push({ role, content: [...blocks] });
   };
 

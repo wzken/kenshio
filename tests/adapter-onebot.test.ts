@@ -28,7 +28,9 @@ import {
 } from '../src/plugins/adapter-onebot/normalize.ts';
 import { OneBotWsTransport, reverseListenRetryDelay } from '../src/plugins/adapter-onebot/transport.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
+import { expandMessageReferences } from '../src/engine/reference-context.ts';
 import { createPlatformManager } from '../src/runtime/platform-manager.ts';
+import { createFakeLlm, createLiveHarness, groupEvent } from './engine/live-harness.ts';
 
 class EchoLlmService extends Service implements LlmService {
   constructor(ctx: Context) {
@@ -220,8 +222,11 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
       },
       replyFn: async () => {},
     });
+    expect(requested).toEqual([]);
+    expect(converted.audios?.[0]).toMatchObject({ url: 'https://example.com/a.silk', ext: 'silk' });
+    expect(await converted.audios?.[0]?.resolve?.(new AbortController().signal))
+      .toEqual({ url: 'https://cdn.example.com/a.mp3', ext: 'mp3' });
     expect(requested).toEqual(['https://example.com/a.silk']);
-    expect(converted.audios).toEqual([{ url: 'https://cdn.example.com/a.mp3', ext: 'mp3' }]);
 
     const fallback = await normalizeOneBotMessage({
       raw: {
@@ -232,7 +237,8 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
       getRecord: async () => { throw new Error('get_record unsupported'); },
       replyFn: async () => {},
     });
-    expect(fallback.audios).toEqual([{ url: 'https://example.com/a.amr', ext: 'amr' }]);
+    expect(fallback.audios?.[0]).toMatchObject({ url: 'https://example.com/a.amr', ext: 'amr' });
+    expect(await fallback.audios?.[0]?.resolve?.(new AbortController().signal)).toBeUndefined();
   });
 
   it('decodes inline base64 audio returned by get_record without touching local paths', async () => {
@@ -246,8 +252,9 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
       replyFn: async () => {},
     });
     expect(inline.audios).toHaveLength(1);
-    expect(inline.audios?.[0]?.data).toBeInstanceOf(Uint8Array);
-    expect(Buffer.from(inline.audios![0]!.data!).toString('utf8')).toBe('ID3fake-mp3');
+    const audio = await inline.audios?.[0]?.resolve?.(new AbortController().signal);
+    expect(audio?.data).toBeInstanceOf(Uint8Array);
+    expect(Buffer.from(audio!.data!).toString('utf8')).toBe('ID3fake-mp3');
 
     const localOnly = await normalizeOneBotMessage({
       raw: {
@@ -258,7 +265,31 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
       getRecord: async () => ({ file: '/napcat/voice/2.mp3' }),
       replyFn: async () => {},
     });
-    expect(localOnly.audios).toBeUndefined();
+    expect(await localOnly.audios?.[0]?.resolve?.(new AbortController().signal)).toBeUndefined();
+  });
+
+  it('defers get_record on observed turns and transcribes after wake', async () => {
+    const getRecord = vi.fn(async () => ({ base64: Buffer.from('ID3fake-mp3').toString('base64') }));
+    const llm = createFakeLlm({ transcriptReply: '测试语音已转写' });
+    const harness = await createLiveHarness({ llm });
+    try {
+      for (const [messageId, isAtBot] of [[501, false], [502, true]] as const) {
+        const normalized = await normalizeOneBotMessage({
+          raw: {
+            post_type: 'message', message_type: 'group', group_id: 100, user_id: 888, message_id: messageId,
+            sender: { user_id: 888, nickname: '语音发送者' },
+            message: [{ type: 'record', data: { file: 'voice-1.silk' } }],
+          },
+          getRecord,
+          replyFn: async () => {},
+        });
+        await harness.send(groupEvent({ messageId: String(messageId), text: normalized.text, audios: normalized.audios, isAtBot }));
+        expect(getRecord).toHaveBeenCalledTimes(isAtBot ? 1 : 0);
+      }
+      expect(llm.transcribeCalls).toHaveLength(1);
+    } finally {
+      await harness.close();
+    }
   });
 
   it('renders inbound forward/node segments as readable placeholders (text never empty)', async () => {
@@ -384,6 +415,12 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
     cleanups.push(() => ctx.root.fiber.dispose());
     await listeningReady;
     expect(boundPort).toBeGreaterThan(0);
+
+    const disconnected = await ctx.platform.deliver({
+      adapterId: 'onebot', scopeKey: 'qq:group:123456', content: { text: 'before connection' },
+    });
+    expect(disconnected).toMatchObject({ ok: false, error: 'OneBot WebSocket is not connected' });
+    expect(disconnected.deliveryUnknown).toBeUndefined();
 
     // 1. Wrong Bearer token is rejected with 401
     const badAuthErr = await new Promise<Error | null>((resolve) => {
@@ -1194,6 +1231,7 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
     await ready;
 
     const actions: Array<{ action: string; params: Record<string, unknown> }> = [];
+    const deliveryAbort = new AbortController();
     const clientWs = new WebSocket(`ws://127.0.0.1:${boundPort}/onebot/v11/ws`);
     cleanups.push(() => {
       if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
@@ -1205,6 +1243,10 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
         echo: string;
       };
       actions.push({ action: msg.action, params: msg.params });
+      if (msg.action === 'upload_group_file') {
+        deliveryAbort.abort(new Error('delivery cancelled during upload'));
+        return;
+      }
       clientWs.send(JSON.stringify({ status: 'ok', retcode: 0, echo: msg.echo, data: { message_id: 1 } }));
     });
     await new Promise<void>((resolve, reject) => {
@@ -1248,6 +1290,17 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
         },
       ],
     });
+
+    const actionsBeforeUpload = actions.length;
+    const delivery = await ctx.platform.deliver({
+      scopeKey: 'qq:group:55555',
+      adapterId: 'onebot',
+      signal: deliveryAbort.signal,
+      content: { files: [{ name: 'first.txt', file: 'base64://Zg==' }, { name: 'second.txt', file: 'base64://cw==' }] },
+    });
+    expect(delivery.ok).toBe(false);
+    expect(delivery.deliveryUnknown).toBe(true);
+    expect(actions.slice(actionsBeforeUpload).map(({ action }) => action)).toEqual(['send_group_msg', 'upload_group_file']);
   });
   it('parses get_msg/get_forward_msg payloads into safe reply/forward summaries', () => {
     const reply = resolveReplyFromRaw({
@@ -1289,6 +1342,31 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
       ],
     });
     expect(nodeArray?.[0]).toMatchObject({ senderName: 'D', text: '内联节点' });
+  });
+
+  it.each(['reply', 'forward'] as const)('resolves an opaque OneBot %s image ID through get_image', async (source) => {
+    const message = [
+      { type: 'image', data: { file: 'file:///tmp/image.png' } },
+      { type: 'image', data: { file: 'C:\\local\\image.png' } },
+      { type: 'image', data: { file: '/tmp/image.png' } },
+      { type: 'image', data: { file: 'onebot_image-id.png' } },
+    ];
+    const reply = resolveReplyFromRaw({ message, sender: { nickname: 'Alice' } }, 'id');
+    const forward = resolveForwardFromRaw({ messages: [{ message, sender: { nickname: 'Alice' } }] });
+    expect(reply.images).toEqual(['onebot_image-id.png']);
+    expect(forward?.[0]?.images).toEqual(['onebot_image-id.png']);
+    const callRawAction = vi.fn(async () => ({ data: { url: 'https://img.example.com/resolved.png' } }));
+    const result = await expandMessageReferences({
+      adapterId: 'onebot',
+      ...(source === 'reply' ? { replyToId: 'id' } : { forwardIds: ['id'] }),
+      platform: {
+        resolveReplyMessage: async () => reply,
+        resolveForwardMessage: async () => forward,
+        callRawAction,
+      } as unknown as Parameters<typeof expandMessageReferences>[0]['platform'],
+    });
+    expect(callRawAction).toHaveBeenCalledExactlyOnceWith('onebot', 'get_image', { file: 'onebot_image-id.png' }, expect.any(Object));
+    expect(result.images).toEqual(['https://img.example.com/resolved.png']);
   });
 
 });

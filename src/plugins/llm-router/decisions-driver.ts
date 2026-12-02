@@ -2,7 +2,7 @@ import type { JudgeAnswer, JudgeQuestion, JudgeRequest, LlmUsage } from '../../c
 import { createDeadline } from '../../engine/timeout.ts';
 import type { EndpointConfig, ModelCapabilities, ModelCatalogEntry } from './catalog.ts';
 import { resolveGeminiBase } from './gemini-driver.ts';
-import { fetchUpstream, HttpStatusError } from './openai-driver.ts';
+import { fetchUpstream, HttpStatusError, LLM_ERROR_CODES, LlmRequestError } from './openai-driver.ts';
 
 /**
  * Gemini Decisions API 驱动（`gemini-decision-1`）。
@@ -202,8 +202,16 @@ export async function callDecisionModel(opts: DecisionCallOptions): Promise<Reco
         resp.headers.get('retry-after'),
       );
     }
-    const data = (await resp.json()) as Record<string, unknown>;
-    const answers = parseAnswers(data, opts.request.questions);
+    const data = await resp.json().catch((error: unknown) => {
+      if (!(error instanceof SyntaxError)) throw error;
+      throw new LlmRequestError('Decisions endpoint returned invalid JSON', { code: LLM_ERROR_CODES.MALFORMED_RESPONSE });
+    }) as Record<string, unknown>;
+    let answers: Record<string, JudgeAnswer>;
+    try {
+      answers = parseAnswers(data, opts.request.questions);
+    } catch {
+      throw new LlmRequestError('Decisions endpoint returned an invalid answer', { code: LLM_ERROR_CODES.MALFORMED_RESPONSE });
+    }
     const usage = (data.usage && typeof data.usage === 'object' ? data.usage : {}) as Record<string, unknown>;
     const promptTokens =
       Number(usage.total_input_tokens ?? usage.prompt_tokens ?? usage.promptTokenCount ?? usage.input_tokens ?? 0) || 0;

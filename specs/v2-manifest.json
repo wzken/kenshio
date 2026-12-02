@@ -329,9 +329,9 @@
       "id": "ISOL-01",
       "milestone": "M4",
       "domain": "isolation",
-      "desc": "业务插件隔离由架构源码扫描持续校验：禁止插件直接导入 Cordis 或内核内部实现、禁止事务内 vec0 DDL；WebUI 仅管理本地 plugins/ 目录",
-      "ownerFile": "tests/architecture-v2.test.ts",
-      "testFile": "tests/architecture-v2.test.ts",
+      "desc": "业务插件从 #kenshio/sdk 导入内核契约，源码扫描禁止直接导入 Cordis 或内核内部实现",
+      "ownerFile": "src/sdk.ts",
+      "testFile": "tests/sdk.test.ts",
       "status": "verified"
     },
     {

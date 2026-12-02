@@ -70,10 +70,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | PipelineService | runGuards | runGuards(event: UnifiedMessageEvent): Promise<string \| undefined>; |
 | PipelineService | registerTurnRule | registerTurnRule(rule: TurnRule): () => void; |
 | PipelineService | registerTool | registerTool(spec: ToolSpec): () => void; |
-| PipelineService | invokeTool | invokeTool(name: string, args: unknown, event?: UnifiedMessageEvent): Promise<string \| ReplyContent>; |
+| PipelineService | invokeTool | invokeTool(name: string, args: unknown, event?: UnifiedMessageEvent, signal?: AbortSignal): Promise<string \| ReplyContent>; |
 | PipelineService | listTools | listTools(): ToolInfo[]; |
 | PipelineService | setToolPolicy | setToolPolicy(name: string, policy: ToolPolicy \| null): void; |
-| PipelineService | handleControl | handleControl(event: UnifiedMessageEvent): Promise<boolean>; |
+| PipelineService | handleControl | handleControl(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<boolean>; |
 | PipelineService | getSafetyPolicy | getSafetyPolicy?(): { blockedWords: readonly string[]; replyText: string }; |
 | PipelineService | runTurnRules | runTurnRules(req: PipelineRequest): Promise<string \| undefined>; |
 | PipelineService | selectTools | selectTools( event: UnifiedMessageEvent, decision: Decision, isAdmin: boolean, ): { tools: ToolSpec[]; droppedTools: number }; |
@@ -102,6 +102,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | WebuiService | registerRoute | registerRoute( plugin: string, method: string, subPath: string, handler: (req: WebuiRequest, res: WebuiResponse) => unknown, options?: { maxBodyBytes?: number; |
 | WebuiService | registerAction | registerAction( plugin: string, action: { id: string; label: string; run(): Promise<string> }, ): () => void; |
 | WebuiService | registerAuthHook | registerAuthHook(fn: (req: WebuiRequest) => Promise<boolean>): () => void; |
+| WebuiService | invalidateSessions | invalidateSessions(): void; |
 ## 2. 事件（`ctx.on('<name>', handler)`）
 
 | 事件 | 签名 |
@@ -112,6 +113,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | bot/prepare-context | 'bot/prepare-context'(req: PipelineRequest): void \| Promise<void>; |
 | bot/after-llm | 'bot/after-llm'( req: PipelineRequest, reply: ReplyContent, meta?: TurnMeta, ): ReplyContent \| null \| void \| Promise<ReplyContent \| null \| void>; |
 | turn/started | 'turn/started'(turn: TurnStarted): void; |
+| turn/observed | 'turn/observed'(turn: { event: UnifiedMessageEvent; scopeKey: ScopeKey }): void; |
 | turn/completed | 'turn/completed'(turn: TurnCompleted): void; |
 | bot/trace | 'bot/trace'(trace: TraceRecord): void; |
 | qq/sense-control | 'qq/sense-control'(request: { op: 'snapshot' \| 'configure' \| 'clear'; config?: Record<string, unknown>; reply(state: Record<string, unknown>): void; }): void; |
@@ -127,6 +129,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | approval/decided | 'approval/decided'(result: { requestId: string; outcome: ApprovalOutcome; action: string; /** 人工拒绝/批准时填写的原因，原样进入审计事件。 */ reason?: string; }): void; |
 | tools/pre-execute | 'tools/pre-execute'(exec: ToolExecution): ToolDecision \| undefined \| Promise<ToolDecision \| undefined>; |
 | tools/guard | 'tools/guard'(exec: ToolExecution): { deny: string } \| void; |
+| tools/settled | 'tools/settled'(completion: ToolCompletion): void; |
 | tools/post-execute | 'tools/post-execute'( exec: ToolExecution, result: string \| ReplyContent, ): ToolResultDecision \| undefined \| Promise<ToolResultDecision \| undefined>; |
 | cognitive/atom-appended | 'cognitive/atom-appended'(atom: AtomRecord): void; |
 | cognitive/superseded | 'cognitive/superseded'(result: SupersedeResult): void; |
@@ -226,8 +229,8 @@ ctx.pipeline.registerTool({
 | Deliverable | interface | export interface Deliverable { path: string; title?: string; mime?: string; kind: DeliverableKind; } |
 | DeliverableKind | type | export type DeliverableKind = 'markdown' \| 'code' \| 'image' \| 'table' \| 'file'; |
 | DeliveryReceipt | interface | export interface DeliveryReceipt { ok: boolean; adapterId: string; endpoint: Endpoint; scopeKey: ScopeKey; messageId?: string; /** 本次实际被降级的能力（空数组表示原样投递）。 */ deg |
-| DeliveryRequest | interface | export interface DeliveryRequest { scopeKey: ScopeKey; content: OutboundMessage; /** 强制指定适配器；缺省按网络挑一个能力最匹配的。 */ adapterId?: string; /** 期望能力；缺能力时按降级策略处理并在回执里记录。 |
-| DeliveryTarget | interface | export interface DeliveryTarget { adapterId: string; endpoint: Endpoint; scopeKey: ScopeKey; chatType: ChatType; targetId: string; } |
+| DeliveryRequest | interface | export interface DeliveryRequest { scopeKey: ScopeKey; content: OutboundMessage; signal?: AbortSignal; /** 强制指定适配器；缺省按网络挑一个能力最匹配的。 */ adapterId?: string; /** 期望 |
+| DeliveryTarget | interface | export interface DeliveryTarget { adapterId: string; endpoint: Endpoint; scopeKey: ScopeKey; chatType: ChatType; targetId: string; /** Cancels delivery steps th |
 | DirectiveInput | interface | export interface DirectiveInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; directive: FollowupDirective; authorId?: string; createdAt?: number; |
 | EmbedProfile | interface | export interface EmbedProfile { id: string; modality: 'text' \| 'vision'; /** 实际使用的模型 uid（`endpointId/modelId`）。换同名同维度模型时靠它触发向量重建。 */ modelUid?: string; dim: num |
 | EmbedRequest | interface | export interface EmbedRequest { texts: string[]; kind: 'query' \| 'document'; modality?: 'text' \| 'vision'; signal?: AbortSignal; } |
@@ -241,7 +244,7 @@ ctx.pipeline.registerTool({
 | GovernanceRule | interface | export interface GovernanceRule { id?: string; name?: string; sessionId: string; enabled: boolean; mode: 'allow' \| 'deny'; wakeMode: GovernanceWakeMode; rateLim |
 | GovernanceWakeMode | type | export type GovernanceWakeMode = 'inherit' \| 'always' \| 'at_only' \| 'command_only'; |
 | InboundFile | interface | export interface InboundFile { /** 原始文件名；落盘前必须再做 basename/字符清洗。 */ name: string; data?: Uint8Array; mime?: string; } |
-| InboundMedia | interface | export interface InboundMedia { /** 远程地址（可选）；只允许 http(s) 且必须通过 SSRF 校验。 */ url?: string; /** 已下载字节（可选）；有它时做 10MB 上限与 magic bytes 校验。 */ data?: Uint8Array; /** 适 |
+| InboundMedia | interface | export interface InboundMedia { /** 通过回合初步门控后才解析的语音；返回值仍须通过媒体校验。 */ resolve?: (signal: AbortSignal) => Promise<InboundMedia \| undefined>; /** 远程地址（可选）；只允许 http( |
 | InboundMessage | interface | export interface InboundMessage { adapterId: string; endpoint: Endpoint; scopeKey: ScopeKey; chatType: ChatType; targetId: string; messageId: string; senderId: |
 | InboundMessageInput | interface | export interface InboundMessageInput { adapterId: string; chatType: ChatType; /** 群号或用户 ID。 */ targetId: string; messageId: string; senderId: string; senderName |
 | InboundOutcome | interface | export interface InboundOutcome { accepted: boolean; reason?: InboundRejectReason; message?: InboundMessage; } |
@@ -267,7 +270,7 @@ ctx.pipeline.registerTool({
 | MediaAssetPatch | interface | export interface MediaAssetPatch { caption?: string; ocrText?: string; moodTags?: readonly string[]; /** 仅在管理员显式晋升公共库时使用；其余场景只允许 `'global'`。 */ scopeKey?: Scope |
 | MediaBatchAction | type | export type MediaBatchAction = 'approve' \| 'reject' \| 'set_role' \| 'enrich'; |
 | MediaBatchOutcome | interface | export interface MediaBatchOutcome { ok: number; failed: number; errors: readonly MediaRejectDetail[]; } |
-| MediaEnrichOptions | interface | export interface MediaEnrichOptions { sha256: string; kind: 'vision' \| 'asr'; /** true 时忽略缓存强制重新富化（默认 false，同 sha256 0-token 复用）。 */ force?: boolean; /** 缓存命中时仍 |
+| MediaEnrichOptions | interface | export interface MediaEnrichOptions { sha256: string; kind: 'vision' \| 'asr'; signal?: AbortSignal; /** Inbound callers defer atom writes until SafetyGate has i |
 | MediaImportResult | interface | export interface MediaImportResult { imported: number; skipped: number; /** 路径穿越/非法扩展名/sha 不匹配/host-sync 等被拒绝的条目名。 */ rejected: readonly string[]; /** 与 `reject |
 | MediaListQuery | interface | export interface MediaListQuery { /** 空串表示不过滤（`global` / `all` 由 API 层展开）。 */ scopeKey?: string; role?: MediaRole; reviewStatus?: MediaReviewStatus; q?: string; |
 | MediaListResult | interface | export interface MediaListResult { assets: MediaAsset[]; total: number; /** 全量（同一筛选条件）聚合摘要；分页不影响它。 */ stats: MediaStats; } |
@@ -314,6 +317,7 @@ ctx.pipeline.registerTool({
 | SupersedeResult | interface | export interface SupersedeResult { claim: AtomRecord; superseded: readonly AtomRecord[]; edges: readonly LinkRecord[]; } |
 | ToolCall | interface | export interface ToolCall { id: string; name: string; args: unknown; /** * 驱动解析工具参数失败时的原因。 * 存在该字段时 reason-loop 绝不执行该调用，只回传结构化纠错提示。 */ parseError?: string; } |
 | ToolCallContext | interface | export interface ToolCallContext { event?: UnifiedMessageEvent; signal: AbortSignal; } |
+| ToolCompletion | interface | export interface ToolCompletion { toolName: string; outcome: 'success' \| 'error' \| 'timeout' \| 'denied' \| 'cancelled'; durationMs: number; finishedAt: number; } |
 | ToolDecision | type | export type ToolDecision = \| { kind: 'allow' } \| { kind: 'deny'; reason: string } \| { kind: 'ask'; reason?: string }; |
 | ToolExecution | interface | export interface ToolExecution { readonly toolName: string; readonly plugin: string; readonly args: unknown; readonly event?: UnifiedMessageEvent; /** `/stop`、A |
 | ToolInfo | interface | export interface ToolInfo { name: string; plugin: string; spec: ToolSpec; policy?: ToolPolicy; conflictAlias?: string; } |

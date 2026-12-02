@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type {
   ActorJob,
-  ActorJobResult,
   ActorScheduler,
   Context,
   Decision,
@@ -36,7 +35,7 @@ import { mergeActorJobs, type ControlledSteerScheduler, type MergedActorBatch } 
 import { ingestAndEnrich } from './graph.ts';
 import { decorateReply } from './nodes/decorate-effects.ts';
 import { evaluateGovernanceGate, type GovernanceGateConfig } from './nodes/governance-gate.ts';
-import { evaluateSafetyGate } from './nodes/safety-gate.ts';
+import { evaluateSafetyGate, type SafetyScanImpulse } from './nodes/safety-gate.ts';
 import { evaluateWakeGate, type WakeGateConfig, type WakeGateState } from './nodes/wake-gate.ts';
 import { runReasonLoop } from './reason-loop.ts';
 import { createPersonaResolver, type PersonaResolver } from './persona-resolve.ts';
@@ -46,6 +45,7 @@ import { impulseFromEvent, sessionIdOfScope, viewerOf, visibilityOfChat } from '
 import { estimateTextTokens } from './token-estimate.ts';
 import type { InboundEnricher } from '../runtime/media-ingest.ts';
 import { createDeadline, raceWithSignal, timeoutOf } from './timeout.ts';
+import type { TurnJobResult } from './contracts.ts';
 
 /**
  * v2 主线执行器：按 `graph.routePath('chat')` 依次跑 8 个节点。
@@ -103,21 +103,17 @@ export interface TurnRunnerOptions {
 }
 
 export interface TurnRunner {
-  submit(event: UnifiedMessageEvent, inbound?: InboundMessage): Promise<ActorJobResult>;
+  submit(event: UnifiedMessageEvent, inbound?: InboundMessage, signal?: AbortSignal): Promise<TurnJobResult>;
   shutdown(): Promise<void>;
   /** 最近一次编译出的稳定前缀（测试/自检用）。 */
   lastStablePrefix(scopeKey: ScopeKey): string | undefined;
-}
-
-interface PendingTurn {
-  event: UnifiedMessageEvent;
-  inbound?: InboundMessage;
 }
 
 interface TurnBatchEntry {
   impulse: UnifiedImpulse;
   event: UnifiedMessageEvent;
   inbound?: InboundMessage;
+  outcome?: TurnJobResult['outcome'];
 }
 
 function errorMessage(err: unknown): string {
@@ -128,7 +124,7 @@ const STEERABLE_SEGMENT_TYPES = new Set(['text', 'at', 'face']);
 
 function canSteer(event: UnifiedMessageEvent, inbound?: InboundMessage): boolean {
   const text = event.text.trim();
-  if (!text || text.startsWith('/')) return false;
+  if (!event.senderId || !text || text.startsWith('/') || event.synthetic || event.observeOnly || event.mentionsAll) return false;
   if (
     event.images?.length ||
     event.audios?.length ||
@@ -183,7 +179,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     ...(config.defaultPersonaBody ? { defaultPersonaBody: config.defaultPersonaBody } : {}),
     log: { info: (message: string) => console.log(`[turn] ${message}`) },
   });
-  const pending = new Map<string, PendingTurn>();
+  const pending = new Map<string, TurnBatchEntry>();
   const wakeStates = new Map<ScopeKey, WakeGateState>();
   // 未显式配置唤醒词时，默认用 Bot 人格名（如「栞汐」）承接"叫名字就回"的产品语义。
   const wakeConfig: WakeGateConfig = {
@@ -301,22 +297,23 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     event: UnifiedMessageEvent,
     scopeKey: ScopeKey,
     at: number,
-  ): { sentThisMinute: number; privateMessagesToday: number } {
+  ): { sentThisMinute: number; privateMessagesToday: number } | undefined {
     const sessionId = sessionIdFor(scopeKey, event);
     const senderId = event.senderId;
-    const counters = (() => {
+    if (options.governance?.counters) {
       try {
-        return options.governance?.counters?.({ sessionId, ...(senderId ? { senderId } : {}), now: at });
+        const counters = options.governance.counters({ sessionId, ...(senderId ? { senderId } : {}), now: at });
+        if (!Number.isFinite(counters.sentThisMinute) || !Number.isFinite(counters.privateMessagesToday)) {
+          throw new Error('invalid governance counters');
+        }
+        return {
+          sentThisMinute: Math.max(0, Math.floor(counters.sentThisMinute)),
+          privateMessagesToday: Math.max(0, Math.floor(counters.privateMessagesToday)),
+        };
       } catch (err) {
-        log.warn('读取治理计数失败（按 0 处理并继续）', err);
+        log.warn('读取治理计数失败，拦截本次请求', err);
         return undefined;
       }
-    })();
-    if (counters) {
-      return {
-        sentThisMinute: Math.max(0, Math.floor(counters.sentThisMinute)),
-        privateMessagesToday: Math.max(0, Math.floor(counters.privateMessagesToday)),
-      };
     }
     const stamps = (localRateWindows.get(sessionId) ?? []).filter((stamp) => at - stamp < 60_000);
     localRateWindows.set(sessionId, stamps);
@@ -347,23 +344,28 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     });
   }
 
-  /**
-   * SafetyGate 词表：与斜杠控制面共用 pipeline 插件当前配置（单一信源），
-   * 每轮动态读取；读取失败时回退到构造期配置并告警。
-   */
-  function safetyPolicy(): { blockedWords: readonly string[]; replyText?: string } {
+  function scanSafety(impulse: SafetyScanImpulse): ReturnType<typeof evaluateSafetyGate> {
     try {
-      const live = pipeline.getSafetyPolicy?.();
-      if (live && Array.isArray(live.blockedWords)) {
-        return { blockedWords: live.blockedWords, ...(live.replyText ? { replyText: live.replyText } : {}) };
+      if (pipeline.getSafetyPolicy === undefined) {
+        return evaluateSafetyGate({
+          impulse,
+          config: {
+            blockedWords: config.blockedWords ?? [],
+            ...(config.safetyReplyText ? { replyText: config.safetyReplyText } : {}),
+          },
+        });
       }
+      const live = pipeline.getSafetyPolicy();
+      if (!live || !Array.isArray(live.blockedWords) ||
+        !Array.from(live.blockedWords).every((word) => typeof word === 'string') ||
+        typeof live.replyText !== 'string') {
+        throw new Error('invalid safety policy');
+      }
+      return evaluateSafetyGate({ impulse, config: live });
     } catch (err) {
-      log.warn('读取 SafetyGate 实时词表失败（回退构造期配置）', err);
+      log.warn('读取 SafetyGate 实时词表失败，拦截本次请求', err);
+      return { allowed: false, reason: 'safety_policy_unavailable', silent: true };
     }
-    return {
-      blockedWords: config.blockedWords ?? [],
-      ...(config.safetyReplyText ? { replyText: config.safetyReplyText } : {}),
-    };
   }
 
   /**
@@ -431,9 +433,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     }
   }
 
-  async function deliverText(scopeKey: ScopeKey, text: string): Promise<void> {
+  async function deliverText(scopeKey: ScopeKey, text: string, signal: AbortSignal): Promise<void> {
     if (!text.trim()) return;
-    const receipt = await platform.deliver({ scopeKey, content: { text } });
+    const receipt = await platform.deliver({ scopeKey, content: { text }, signal });
     if (!receipt.ok) log.warn(`系统提示投递失败: ${receipt.error ?? 'unknown'}`);
     else wakeStateOf(scopeKey).lastBotMessageAt = now();
   }
@@ -487,11 +489,13 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     signal: AbortSignal,
   ): Promise<void> {
     const leadEntry = entries.find((entry) => entry.impulse.id === batch.lead.id) ?? entries[0]!;
-    const event = leadEntry.event;
-    event.text = batch.text;
-    if (batch.images.length > 0) event.images = [...batch.images];
-    event.isAtBot = batch.isAtBot;
-    event.isReplyToBot = batch.isReplyToBot;
+    const event: UnifiedMessageEvent = {
+      ...leadEntry.event,
+      text: batch.text,
+      ...(batch.images.length > 0 ? { images: [...batch.images] } : {}),
+      isAtBot: batch.isAtBot,
+      isReplyToBot: batch.isReplyToBot,
+    };
     const impulse: UnifiedImpulse = {
       ...batch.lead.impulse,
       text: batch.text,
@@ -575,10 +579,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
      */
     const finish = (
       base: Omit<TurnTraceRecord, 'outcome' | 'finishedAt' | 'error'>,
-      result: TurnTraceRecord['outcome'],
+      result: NonNullable<TurnJobResult['outcome']>,
       error?: string,
       committedContent?: ReplyContent,
     ): void => {
+      for (const entry of entries) entry.outcome = result;
       recordFinish(base, result, error);
       if (!turnStarted) return;
       turnStarted = false;
@@ -613,6 +618,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       // ---- Node 1: ingest_enrich ----
       enterNode('ingest_enrich');
       for (const entry of entries) {
+        if (abortTurn()) return;
         const item = entry.impulse;
         ingestAndEnrich(db, item);
         // 群成员授权必须在"所有合法群消息"上刷新（含旁听），否则不 @Bot 的群友
@@ -638,43 +644,13 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           }
         }
         await dispatchParallel('bot/message-observe', entry.event, signal);
-        if (options.enricher && entry.inbound) {
-          try {
-            const enriched = await options.enricher.ingest({
-              inbound: entry.inbound,
-              impulse: item,
-              visibility: visibilityOfChat(item.chatType),
-            });
-            if (enriched.enrichedText) {
-              item.enrichedText = enriched.enrichedText;
-              const seq = atomSeqOf(item.id);
-              if (seq !== undefined) {
-                db.prepare('UPDATE atoms SET enriched_text = ? WHERE id = ?').run(enriched.enrichedText, item.id);
-                indexAtomFts(db, { seq, content: item.text, enrichedText: enriched.enrichedText });
-              }
-            }
-          } catch (err) {
-            log.warn('媒体富化失败（已降级）', err);
-          }
-        }
       }
-      const enrichedText = entries
-        .map((entry) => entry.impulse.enrichedText?.trim())
-        .filter((part): part is string => Boolean(part))
-        .join('\n');
-      if (enrichedText) impulse.enrichedText = enrichedText;
 
       // ---- Node 2: wake_or_pulse_gate ----
       if (abortTurn()) return;
       enterNode('wake_or_pulse_gate');
       const wake = evaluateWakeGate({ impulse, config: wakeConfig, state: wakeStateOf(scopeKey) });
       gates.push({ node: 'wake_or_pulse_gate', allowed: wake.route === 'chat', reason: wake.reason });
-      const state = wakeStateOf(scopeKey);
-      if (wake.route === 'chat') {
-        state.lastWakeAt = impulse.receivedAt;
-        state.lastSenderId = impulse.senderId;
-        state.lastSenderAt = impulse.receivedAt;
-      }
       if (wake.route === 'ignore' || wake.route === 'wait') {
         enterNode('halt');
         finish(trace(), 'blocked', wake.reason);
@@ -682,7 +658,18 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }
       if (wake.route === 'observe') {
         enterNode('observe_branch');
-        markObserved(impulse.id);
+        for (const entry of entries) {
+          if (abortTurn()) return;
+          markObserved(entry.impulse.id);
+          if (entry.impulse.chatType !== 'group' || entry.event.synthetic || entry.impulse.skipMemory) continue;
+          if (governanceConfigFor(entry.event, scopeKey).deniedSessions?.includes(scopeKey)) continue;
+          if (!scanSafety(entry.impulse).allowed) continue;
+          try {
+            ctx.emit('turn/observed', { event: entry.event, scopeKey });
+          } catch (err) {
+            log.warn('turn/observed 监听器失败（忽略）', err);
+          }
+        }
         finish(trace(), 'observed', wake.reason);
         return;
       }
@@ -691,12 +678,13 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       enterNode('governance_gate');
       // 门控读取真实运行时计数（治理服务快照 / 本地计数），只读不写：
       // 计数由治理守卫在放行时递增，门控与守卫不会对同一条消息重复计数。
-      const governance = evaluateGovernanceGate({
+      const counters = governanceStateFor(event, scopeKey, now());
+      const governance = counters ? evaluateGovernanceGate({
         impulse,
         config: governanceConfigFor(event, scopeKey),
-        state: governanceStateFor(event, scopeKey, impulse.receivedAt),
+        state: counters,
         isKnownUser: impulse.senderId ? knownUser(impulse.senderId) : undefined,
-      });
+      }) : { route: 'block' as const, reason: 'governance_counters_unavailable', detail: undefined };
       gates.push({ node: 'governance_gate', allowed: governance.route === 'allow', reason: governance.reason, ...(governance.detail ? { detail: governance.detail } : {}) });
       if (governance.route !== 'allow') {
         enterNode('halt');
@@ -717,19 +705,24 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
 
       // ---- Node 4: safety_gate ----
       enterNode('safety_gate');
-      const safetyConfig = safetyPolicy();
-      const safety = evaluateSafetyGate({
-        impulse,
-        config: safetyConfig,
-      });
-      gates.push({ node: 'safety_gate', allowed: safety.allowed, reason: safety.reason });
-      if (!safety.allowed) {
-        if (safety.reply && !safety.silent) await deliverText(scopeKey, safety.reply);
+      const blockUnsafeInput = async (safety: ReturnType<typeof evaluateSafetyGate>): Promise<void> => {
+        gates.push({ node: 'safety_gate', allowed: false, reason: safety.reason });
+        if (safety.reply && !safety.silent) await deliverText(scopeKey, safety.reply, signal);
+        if (abortTurn()) return;
         enterNode('halt');
         finish(trace(), 'blocked', safety.reason);
+      };
+      const scan = (...extraText: Array<string | undefined>) => scanSafety({
+        ...impulse,
+        enrichedText: [...entries.flatMap(({ impulse: item }) => [item.quoted?.text, item.enrichedText]), ...extraText]
+          .filter(Boolean).join('\n'),
+      });
+      const safety = scan();
+      if (!safety.allowed) {
+        await blockUnsafeInput(safety);
         return;
       }
-      // 进入推理主链：宣告本轮开始，`/stop` 据此做「本人或管理员」归属校验。
+      // 先宣告回合开始，保留富化和引用展开期间的 /stop 归属检查。
       turnStarted = true;
       try {
         ctx.emit('turn/started', { event, scopeKey });
@@ -737,11 +730,26 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         log.warn('turn/started 监听器失败（忽略）', err);
       }
 
-      // ---- Node 5: compile_working_memory ----
       if (abortTurn()) return;
-      enterNode('compile_working_memory');
-      const compileStartedAt = now();
-      // 只有通过 Wake/Governance/Safety 的 chat 分支才会到这里；旁听/拦截已在上面 return。
+      const enrichedByAtom = new Map<UnifiedImpulse, string>();
+      for (const { impulse: item, inbound } of entries) {
+        if (!options.enricher || !inbound?.media.length) continue;
+        try {
+          const enriched = await options.enricher.ingest({
+            inbound, impulse: item, visibility: visibilityOfChat(item.chatType), signal,
+          });
+          if (enriched.enrichedText) enrichedByAtom.set(item, enriched.enrichedText);
+        } catch (err) {
+          if (!signal.aborted) log.warn('媒体富化失败（已降级）', err);
+        }
+        if (abortTurn()) return;
+      }
+      const enrichedSafety = scan(...enrichedByAtom.values());
+      if (!enrichedSafety.allowed) {
+        await blockUnsafeInput(enrichedSafety);
+        return;
+      }
+
       // 引用/转发展开只注入动态 Segment 3/4，绝不进入 stablePrefix。
       const reference = event.replyToId || event.forwardIds?.length
         ? await expandMessageReferences({
@@ -757,12 +765,36 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         : undefined;
       const referenceText = reference?.trim() ?? '';
       const referenceImages = [...(reference?.images ?? [])];
-      if (referenceText) {
-        impulse.enrichedText = [impulse.enrichedText, referenceText]
-          .filter((part): part is string => Boolean(part?.trim()))
-          .join('\n\n');
-      }
       if (abortTurn()) return;
+      if (referenceText) {
+        const referenceSafety = scan(...enrichedByAtom.values(), referenceText);
+        if (!referenceSafety.allowed) {
+          await blockUnsafeInput(referenceSafety);
+          return;
+        }
+      }
+      gates.push({ node: 'safety_gate', allowed: true });
+      for (const [item, enrichedText] of enrichedByAtom) {
+        item.enrichedText = enrichedText;
+        const seq = atomSeqOf(item.id);
+        if (seq !== undefined) {
+          db.prepare('UPDATE atoms SET enriched_text = ? WHERE id = ?').run(enrichedText, item.id);
+          indexAtomFts(db, { seq, content: item.text, enrichedText });
+        }
+      }
+      const enrichedText = [...entries.map(({ impulse: item }) => item.enrichedText), referenceText]
+        .map((part) => part?.trim())
+        .filter(Boolean)
+        .join('\n\n');
+      if (enrichedText) impulse.enrichedText = enrichedText;
+      const state = wakeStateOf(scopeKey);
+      state.lastWakeAt = impulse.receivedAt;
+      state.lastSenderId = impulse.senderId;
+      state.lastSenderAt = impulse.receivedAt;
+
+      // ---- Node 5: compile_working_memory ----
+      enterNode('compile_working_memory');
+      const compileStartedAt = now();
       const decision: Decision = { decidedBy: {} };
       const req: PipelineRequest = { event, decision, contextSlots: {}, tools: [], history: [] };
       // 显式回合规则（模型/人格/工具白名单）：首个写入字段锁定，无优先级竞争。
@@ -866,7 +898,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       if (abortTurn()) return;
       enterNode('slash_bypass_or_reason_loop');
       if (!options.llm) {
-        await deliverText(scopeKey, '我还没接上聊天模型，请先在控制台配置「主力对话」模型。');
+        await deliverText(scopeKey, '我还没接上聊天模型，请先在控制台配置「主力对话」模型。', signal);
+        if (abortTurn()) return;
         finish(trace(), 'failed', 'llm_unavailable');
         return;
       }
@@ -878,6 +911,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         llm: llmWithCaller(options.llm, callerIdOf(impulse)),
         pipeline,
         event,
+        scopeKey,
         systemPrompt: frame.segment1.text,
         systemBlocks: [{ text: frame.segment1.text, cache: true }],
         historyText: frame.segments[1]?.text ?? '',
@@ -903,7 +937,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }
       if (reason.error) {
         const custom = req.decision.customErrorMessage?.trim();
-        await deliverText(scopeKey, custom || '刚才模型那边没接上，要不再说一遍，或者过会儿再叫我？');
+        await deliverText(scopeKey, custom || '刚才模型那边没接上，要不再说一遍，或者过会儿再叫我？', signal);
+        if (abortTurn()) return;
         finish(trace(), 'failed', reason.error);
         return;
       }
@@ -931,7 +966,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           ...(config.replyPrefix ? { replyPrefix: config.replyPrefix } : {}),
           ...(config.forwardThreshold !== undefined ? { forwardThreshold: config.forwardThreshold } : {}),
         },
-        { chatType: impulse.chatType },
+        { chatType: impulse.chatType, hasImages: outboundImages.length > 0 || outboundFiles.length > 0 || outboundDeliverables.length > 0 },
       );
       const content: OutboundMessage = decorated.forward
         ? { text, forward: true, ...(decorated.forwardNodes ? { forwardNodes: decorated.forwardNodes } : {}) }
@@ -941,7 +976,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
               segments: decorated.segments,
               segmentDelaysMs: decorated.delaysMs,
             }
-          : { text };
+          : { text: decorated.segments[0] ?? '' };
       if (outboundImages.length > 0) {
         content.images = outboundImages;
       }
@@ -969,7 +1004,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       ];
       if (impulse.skipMemory === true) {
         // skipMemory = 不落账本：连回复原子也不写，直接投递（WebChat 测试台默认如此）。
-        const receipt = await platform.deliver({ scopeKey, content: finalContent });
+        const receipt = await platform.deliver({ scopeKey, content: finalContent, signal });
         outcomes = [{
           effect: effectsBatch[0]!,
           ok: receipt.ok,
@@ -978,8 +1013,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           ...(receipt.error ? { error: receipt.error } : {}),
         }] as unknown as typeof outcomes;
       } else {
-        outcomes = await effects.dispatch(effectsBatch, { impulse });
+        outcomes = await effects.dispatch(effectsBatch, { impulse, signal });
       }
+      if (abortTurn()) return;
       const ok = outcomes.every((item) => item.ok);
       if (!ok) {
         const failed = outcomes.find((item) => !item.ok);
@@ -995,7 +1031,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     }
   }
 
-  function makeJob(event: UnifiedMessageEvent): ActorJob {
+  function makeJob(event: UnifiedMessageEvent, signal?: AbortSignal): ActorJob {
     const impulse = impulseFromEvent(event);
     if (event.mentionsAll === true) impulse.mentionsAll = true;
     return {
@@ -1003,6 +1039,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       scopeKey: impulse.scopeKey,
       actorUid: event.senderId || 'unknown',
       impulse,
+      ...(signal ? { signal } : {}),
     };
   }
 
@@ -1010,11 +1047,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     job: ActorJob,
     event: UnifiedMessageEvent,
     inbound?: InboundMessage,
-  ): Promise<ActorJobResult> {
+  ): Promise<TurnJobResult> {
     if (closed) throw new Error('turn runner closed');
-    pending.set(job.id, { event, ...(inbound ? { inbound } : {}) });
+    const entry: TurnBatchEntry = { impulse: job.impulse, event, ...(inbound ? { inbound } : {}) };
+    pending.set(job.id, entry);
     try {
-      return await actor.submit(job, async (bucket) => {
+      const result = await actor.submit(job, async (bucket) => {
         if (bucket.signal.aborted) return;
         const entries: TurnBatchEntry[] = [];
         const mergedJobs: ActorJob[] = [];
@@ -1023,30 +1061,32 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           if (!entry) continue;
           pending.delete(item.id);
           mergedJobs.push(item);
-          entries.push({
-            impulse: item.impulse,
-            event: entry.event,
-            ...(entry.inbound ? { inbound: entry.inbound } : {}),
-          });
+          entries.push(entry);
         }
         const merged = mergeActorJobs(mergedJobs);
         if (!merged || entries.length === 0) return;
         await runTurn(merged, entries, bucket.signal);
       });
+      return entry.outcome ? { ...result, outcome: entry.outcome } : result;
     } finally {
       pending.delete(job.id);
     }
   }
 
   return {
-    async submit(event, inbound): Promise<ActorJobResult> {
-      const job = makeJob(event);
+    async submit(event, inbound, signal): Promise<TurnJobResult> {
+      const job = makeJob(event, signal);
+      if (closed) throw new Error('turn runner closed');
+      if (signal) return enqueueJob(job, event, inbound);
       const activeKey = actor.running(job.scopeKey);
       const prefix = `${job.scopeKey}:`;
       const targetActorUid = activeKey?.startsWith(prefix)
         ? activeKey.slice(prefix.length)
         : undefined;
       if (targetActorUid && canSteer(event, inbound)) {
+        let nextRun: Promise<TurnJobResult> | undefined;
+        const followup = (): Promise<TurnJobResult> => (nextRun ??= enqueueJob(job, event, inbound));
+        const startedAt = now();
         const receipt = actor.steer({
           id: job.id,
           scopeKey: job.scopeKey,
@@ -1054,20 +1094,34 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           senderId: job.actorUid,
           text: job.impulse.text,
           receivedAt: job.impulse.receivedAt,
-          ...(event.observeOnly === true ? { observeOnly: true } : {}),
           isAdmin: isAdmin(event),
-          commit: () => {
-            ingestAndEnrich(db, job.impulse);
+          commit: async (activeSignal, inject) => {
+            const { impulse, scopeKey } = job;
+            const sameSender = job.actorUid === targetActorUid;
+            const counters = governanceStateFor(event, scopeKey, now());
+            if (!counters) return;
+            const canInject = () => {
+              if (activeSignal?.aborted || (!sameSender && !isAdmin(event))) return false;
+              if (!scanSafety(impulse).allowed) return false;
+              return evaluateGovernanceGate({
+                impulse,
+                config: governanceConfigFor(event, scopeKey),
+                state: counters,
+                isKnownUser: impulse.senderId ? knownUser(impulse.senderId) : undefined,
+              }).route === 'allow';
+            };
+            if (!canInject() || await pipeline.runGuards(event) || !canInject()) return;
+            ingestAndEnrich(db, impulse);
+            inject(!sameSender);
+            noteGovernanceTrigger(event, scopeKey, now());
           },
-          followup: async () => {
-            await enqueueJob(job, event, inbound);
-          },
+          followup: () => followup().then(() => undefined),
         });
-        if (receipt.mode === 'steer') await receipt.consumed;
+        if (!await receipt.consumed) return followup();
         return {
           ids: [job.id],
           status: 'completed',
-          startedAt: now(),
+          startedAt,
           finishedAt: now(),
         };
       }

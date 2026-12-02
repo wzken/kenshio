@@ -14,7 +14,6 @@
    - `ingress.submit` 在 `handleControl`/`platform.ingest` **之前**广播该事件，监听方可原地清洗 `event.text`；落账、近期现场窗与当前刺激因此共用同一份净化文本（`ext-qq-sense` 用它剥离用户手打的 `<qq_verified_components/>` / `<qq_message_id/>` 伪标签）。该钩子只做平台层已知伪造标记的清洗，不得用于业务改写或阻断（拦截走 `registerGuard`）。
 1. **Node 1 — `ingest_enrich`（入库与富化）**：
    - 将有效真人输入写入 `atoms`（`kind='utterance'`，当 `skipMemory=true` 或为斜杠指令时**不写入**聊天记忆）；
-   - 通过 `MediaVault` 对图片/表情包/语音/合并转发执行异步或缓存富化，回填 `atoms.enriched_text` 并同步更新 `fts_atoms`；
    - 消费 `group_decrease` 平台通知，即时删除对应 `member_aliases` 授权；更新 `ProactiveFeedback` 30 分钟反馈窗统计。
 2. **Node 2 — `wake_or_pulse_gate`（唤醒与脉冲门控）**：
    - **聊天分支**：校验私聊前缀、群黑白名单与冷却、忽略 `@全体成员`、45 秒同人连聊窗口；空 `@Bot` 由 `evaluateWakeGate` 判为 `wait` 路由（`waitMs=60s`）。v2.1.11 起 v1 `waitSession` 等待器已删除，`wait` 与 `ignore` 一样直接 `halt`，空 @Bot 不再进入模型；**未唤醒的群聊消息分叉进入终态 `observe_branch`**，仅以 `meta.observed=true` 静默留痕于 `atoms`，不进入 LLM。
@@ -24,14 +23,14 @@
    - 通过 `evaluateGovernanceGate` 后立即执行 `pipeline.runGuards(event)`：业务插件（含 governance 自身的活跃清单、限流计数与闲置窗口）的 `registerGuard` 在这里串行执行，返回 `false` 即 `halt`；这是 v2.1.11 删除 v1 `dispatch` 后守卫的唯一执行点。
 4. **Node 4 — `safety_gate`（内容安全硬节点）**：
    - **绝对不可绕过的内核硬节点**（任何业务插件的 `registerGuard` 均无法覆盖或短路它）；
-   - 同时扫描入站正文、引用正文（`quoted.text`）与多模态富化文本（`enrichedText`），大小写不敏感；8 节点主链与斜杠 `handleControl` 共用同一判定。命中即 `halt`；仅在私聊、`@Bot`、回复 Bot 时返回安全提示，群旁听命中时静默拦截防刷屏（纯函数仍接受 `hasWaiter`，但 2.1.11 起没有等待器注册者）。
+   - 8 节点主链与斜杠 `handleControl` 共用内容安全判定。入站正文、已有引用文本和已有富化文本先扫描一次。唤醒、治理与初次扫描通过后才展开远程引用并调用媒体富化。新文本复检通过后回填 `atoms.enriched_text`，同步更新 `fts_atoms`。命中时结束回合，仅向私聊、`@Bot` 或回复 Bot 的消息返回安全提示。
 5. **Node 5a — `slash_bypass_or_reason_loop`（斜杠 0-Token 直通分支）**：
    - 匹配 `/cmd`（含内核内置 `/人格` 指令及插件注册的 `slashCommand`）且校验 `scope` 与 `adminOnly`（仅认 `ctx.auth.isAdmin`）通过后，**跳过 `compile_working_memory` 与 LLM**，`skipMemory=true`，直通工具执行并脱敏异常；核心 `/stop` 在队列前立即通过 `AbortSignal` 取消同 `scopeKey` 在途生成。
 6. **Node 5b — `compile_working_memory` → `slash_bypass_or_reason_loop`（4 段工作记忆 + 多轮推理循环）**：
    - 调用 `WorkingMemoryAssembler` 组装 4 段只读上下文帧（§7），记录各段字符/Token 与 `RecallDebug` 5 路漏斗明细；
    - 多轮 Tool Calling 受 `maxToolTurns` 限制。工具在预取消和权限校验后进入 `tools/guard`。Cordis `ctx.bail` 在首个同步 veto 处停止，守卫和 `tools/pre-execute` 抛错或超时都会拒绝执行。`ask` 仅在 `ctx.approval` 返回 `allowed-once` 后继续。工具执行计时从 `execute` 开始，结束后通过 `tools/post-execute` 审核并截断结果。
    - Token 预算使用 IM 感知估算（CJK 0.6、Emoji 2、其它 0.3，图片 765、音频 500，并计入 `toolCalls`/`reasoning`）；每次调用前以 `floor((contextWindow - reserved) * 0.78)` 为阈值执行零成本 Pruner：先卸载非最新轮历史图片，再从旧到新压缩历史 `role:'tool'` 输出，始终保护最新一轮。捕获 `CONTEXT_OVERFLOW` 后强制裁剪并仅重试一次。
-   - 单条工具输出超过 8000 字符时落盘到 `data/cache/tool-spill/<turnId>-<callId>.txt`，内联只保留首 60% + 尾 40%；写盘失败则安全降级为无路径提示。
+   - 单条工具输出超过 8000 字符时，完整输出按作用域、回合和调用 ID 的摘要落盘到 `data/cache/tool-spill/`。内联保留首 60% 与尾 40%。写盘失败时只显示无路径的截断提示。WebChat 只允许下载当前会话已随消息交付的产物。
    - 同名同参连续调用在第 3/5/8 次追加温和提醒（轮询工具豁免），接近工具轮次上限时追加软着陆提示；`finishReason='length'` 直接丢弃残缺 `toolCalls`，坏 JSON/非对象参数只回传结构化纠错、绝不执行工具，并保留同轮 assistant `reasoning`。
 7. **Node 6 — `decorate_effects`（输出装饰）**：
    - 对齐 AstrBot `segmentedReply` 规则（默认阈值 150 字、`regex|word` 切分、`random|log` 发送间隔、`cleanupRule`、含图片或合并转发时不分段、仅首段保留引用与 `@`）；句末标点随气泡保留，围栏代码块内部永不切分，超长无标点文本仅在围栏外兜底切块；
@@ -44,17 +43,18 @@
 ### 4.2 Actor 调度、常驻工具与兼容层
 
 - **`ActorScheduler`（`src/engine/actor.ts`）**：按 `scopeKey` 严格串行互斥执行；同 `scopeKey:actorUid` 的连续短碎句默认按 800ms 真合并（逐条 job 仍各写一个 `atoms`，但只启动一次治理/工作记忆/`reason_loop`），携带图片的 `urgent` 消息立即 flush 不等待；聊天消息、群事件、主动脉冲、定时提醒全部走同一队列，彻底消灭抢话与状态竞写。
-  - **受控 steer**：同一回合内的同用户追问或管理员插话进入 `ActiveRun.steers`，只在工具批次的安全边界消费；消费前必须先落 atoms，失败或回合结束/超时则自动转普通 followup，单回合上限 5 条。斜杠指令与旁听消息永不 steer；跨用户插话默认拒绝（管理员除外）。
+  - **受控 steer**。同用户追问或已鉴权 Bot 管理员的插话可进入 `ActiveRun.steers`，只在工具批次边界消费。消费时复核权限并重跑治理和内容安全。未被消费的追问按普通 followup 接续。单回合最多接收 5 条插话，斜杠指令与旁听消息各走自己的流程。
   - `src/engine/timeout.ts` 统一 deadline、空闲 watchdog 与阶段归因：`LLM_STREAM_IDLE` 60s < 单次 LLM 硬上限 150s < Actor watchdog 300s。超时通过 `TimeoutReason.code` 与外部取消区分，timer 均 `unref()` 并在完成或取消后清理；流空闲 timer 只覆盖等待下一帧，心跳 `pulse()` 复位。
   - Embedding 请求同样使用 `EMBED_CALL` 阶段 deadline 与可中断竞速；超时直接切换候选，外部取消不重试、不 fallback。
   - Actor watchdog 与 `/stop` 触发取消后给 5s 协作收尾，耗时始终从真实启动时刻计算。强制结算只通知调用方，scope 槽位保留到旧 runner 真正退出才继续泵队，避免新旧回合并发；完全不响应取消的 runner 会隔离占用该 scope。
   - TurnRunner 在编译工作记忆前后、推理/装饰前及 `atomic_commit` 前检查取消，桶内后续任务也不再执行；取消回合记为 `outcome='aborted'`，不投递消息。工具取消直接退出推理循环，不产生虚假的 `tool_end` 错误。
   - `turn/started` 前先落一行 `outcome='running'` 的 `turn_traces` 骨架，收尾时 `UPDATE` 同一行；进程崩溃留下的 `running` 行由内核启动时统一标为 `interrupted`，因此中断回合不再在 Trace 中隐身。
 - **零模型 `Replay / Fork`（`src/engine/replay.ts`）**：支持基于历史 `impulseId` 发起零模型重演或覆盖参数/人格的分叉干跑（`dryRun: true`）。全流程走完并生成 `outcome='replayed'` 的 `TurnTraceRecord`，但**绝不向真实 `atoms`、`links`、`proactive_feedback` 写任何行，也不调用真实 `PlatformManager.deliver()`**；Studio 指标查询自动过滤 `outcome='replayed'`。
-- **4 个内核常驻工具（`src/engine/builtin-tools.ts`，`resident: true`）**：
+- **5 个内核常驻工具（`src/engine/builtin-tools.ts`，`resident: true`）**：
   - `memory_recall`（深挖远古记录与多跳/私聊跨群回忆，强制过隐私墙）；
   - `memory_save`（显式写入长期 `claim`）；
   - `memory_supersede`（`adminOnly: true`，防普通群友提示词注入恶意覆写他人记忆）；
+  - `read_inbound_file`（只读取当前会话经隐私墙授权的入站文本文件）；
   - `send_meme`（`scope: 'all'`，群聊/私聊均可按语义/情绪检索并发送已审核 `approved` 表情包）。
 - **「万物皆 LLM Tool」三合一机制**：业务插件通过 `ctx.pipeline.registerTool(spec)` 一次注册即可按需具备斜杠指令（`slashCommand`）、关键词唤醒（`triggers`）与跨插件盲调（`invokeTool`）能力；同名冲突按先到占短名、后者自动降级命名空间别名。
 - **`pipeline.ts` 正式服务**：`src/engine/pipeline.ts` 向业务插件提供 `registerTool` / `listTools` / `setToolPolicy` / `invokeTool` / `runTool` / `selectTools` / `runGuards` / `registerTurnRule` / `runTurnRules` / `handleControl`；出站投递与平台动作统一走 `ctx.platform`（`deliver` / `deliverToSession` / `callRawAction`）。v1 的 `dispatch` / `filter` / `decide` / `waitSession`、会话历史表与适配器兼容通道已在 2.1.11 物理删除；`registerGuard` 仅按注册顺序执行，**不再恢复优先级竞争，且绝不允许绕过 `SafetyGate`**。
@@ -88,7 +88,7 @@ v2 废弃了旧版独立插件 `ext-proactive`（及其 `ThreadBook` 与写死 `
 
 - **有界终态保留**：`ctx.jobs` 对已结束任务最多保留最近 100 条且 TTL 24h，在途任务永不被淘汰；超出上限按 `finishedAt` 从旧到新回收，避免长期运行进程的 `JobRecord` 无限累积。
 - **统一事件流**：`JobService.subscribe(listener)` 只投递三类事件 `registered | output | settled`，事件携带任务快照（`output` 另带增量 `chunk`）；单个监听器抛错会被隔离，不影响任务执行与其余订阅者。
-- **幂等投递**：结果投递先以 `job_deliveries(idempotency_key, status, updated_at)` 抢占 `sending`，成功后才标记 `delivered`；同一任务终态不会重复回投，首次投递失败保留一次 300ms 重试，持久化凭据使重启后也不会重复发送。
+- **幂等投递**。后台任务与普通回复共用 `effect_outbox`。只有明确未发送的投递可重试一次，送达不明则记录 `delivery_unknown` 并抑制重发。后台任务的投递凭据默认保留 30 天，上限 50,000 条。旧 `job_deliveries` 停止写入，默认保留最近 100 条且最多 24 小时。
 - **调用方归因**：`ChatRequest.callerId` 可显式覆盖；未提供时按 `task` / `sessionId` 推导为 `chat` / `proactive` / `ext-cron` / `ext-research` / `distill`。`LlmUsage` 同时回传 `callerId` 与 `ttftMs`（首个有效 delta 距本次尝试开始的时间），供观测插件按调用方聚合 Token 与首字延迟。
 
 ---

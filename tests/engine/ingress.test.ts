@@ -64,6 +64,34 @@ function makeInbound(overrides: Partial<InboundMessage> = {}): InboundMessage {
 }
 
 describe('P3.4 ingress 文件入站', () => {
+  it('passes the cancellation signal only to the originating turn', async () => {
+    const signal = new AbortController().signal;
+    const submit = vi.fn(async () => ({ ids: [], status: 'completed' as const, startedAt: 0, finishedAt: 0 }));
+    const handleControl = vi.fn(async () => false);
+    const platform = {
+      async ingest(input: InboundMessageInput) {
+        await ingress.deliver(makeInbound({ messageId: input.messageId }));
+        return { accepted: true };
+      },
+    } as unknown as PlatformManager;
+    const ingress = createIngress({
+      ctx: { emit: vi.fn() } as unknown as Context,
+      platform,
+      pipeline: { handleControl } as unknown as PipelineService,
+      runner: { submit } as unknown as TurnRunner,
+    });
+    const event = makeEvent({ synthetic: true });
+    await ingress.submit(event, signal);
+    expect(handleControl).toHaveBeenCalledWith(event, signal);
+    expect(submit).toHaveBeenCalledWith(event, expect.objectContaining({ messageId: event.messageId }), signal);
+    await expect(ingress.submit(event, AbortSignal.abort())).rejects.toThrow();
+    expect(handleControl).toHaveBeenCalledTimes(1);
+
+    const neighbor = makeEvent({ messageId: 'm2' });
+    await ingress.submit(neighbor);
+    expect(submit).toHaveBeenLastCalledWith(neighbor, expect.objectContaining({ messageId: neighbor.messageId }));
+  });
+
   it('event.files 映射为 kind=file，并清洗文件名', async () => {
     const { platform, ingested } = makePlatform();
     const handleControl = vi.fn(async () => false);

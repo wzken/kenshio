@@ -757,6 +757,14 @@ export type ToolResultDecision =
   | { kind: 'accept' }
   | { kind: 'block'; feedback: string };
 
+/** 工具调用终态，仅含统计字段，监听器不能影响执行结果。 */
+export interface ToolCompletion {
+  toolName: string;
+  outcome: 'success' | 'error' | 'timeout' | 'denied' | 'cancelled';
+  durationMs: number;
+  finishedAt: number;
+}
+
 // ===== 后台任务（长任务 seam）=====
 export type JobStatus = 'running' | 'stopping' | 'completed' | 'killed' | 'failed';
 export interface JobHandle {
@@ -889,7 +897,7 @@ export interface PipelineService {
   /** 显式回合规则（模型/人格/工具白名单）：首个写入字段锁定，无优先级竞争。 */
   registerTurnRule(rule: TurnRule): () => void;
   registerTool(spec: ToolSpec): () => void;
-  invokeTool(name: string, args: unknown, event?: UnifiedMessageEvent): Promise<string | ReplyContent>;
+  invokeTool(name: string, args: unknown, event?: UnifiedMessageEvent, signal?: AbortSignal): Promise<string | ReplyContent>;
   listTools(): ToolInfo[];
   setToolPolicy(name: string, policy: ToolPolicy | null): void;
 
@@ -898,7 +906,7 @@ export interface PipelineService {
    * 0-token 控制面：SafetyGate → 斜杠直通。
    * 返回 true 表示该事件已被消费（调用方不得再进状态图）。
    */
-  handleControl(event: UnifiedMessageEvent): Promise<boolean>;
+  handleControl(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<boolean>;
   /**
    * SafetyGate 的实时策略源（与 `handleControl` 同一份配置）：
    * 主链每轮动态读取，配置热更新后无需重建 runner 即可生效。
@@ -1049,6 +1057,8 @@ export interface WebuiService {
     action: { id: string; label: string; run(): Promise<string> },
   ): () => void;
   registerAuthHook(fn: (req: WebuiRequest) => Promise<boolean>): () => void;
+  /** 吊销内存中的 WebUI 会话与扩展令牌，不重建落盘的会话文件。 */
+  invalidateSessions(): void;
 }
 export interface LifecycleService {
   readonly safeMode: boolean;
@@ -1103,6 +1113,8 @@ declare module '@deepseek-ai/cordis' {
     ): ReplyContent | null | void | Promise<ReplyContent | null | void>;
     /** v2 回合开始（`/stop` 归属校验与观测用）。 */
     'turn/started'(turn: TurnStarted): void;
+    /** 通过安全与会话访问检查的真人群聊旁听消息。 */
+    'turn/observed'(turn: { event: UnifiedMessageEvent; scopeKey: ScopeKey }): void;
     /** v2 回合已提交（回复投递成功）：治理计数与连聊窗口的唯一信号源。 */
     'turn/completed'(turn: TurnCompleted): void;
     'bot/trace'(trace: TraceRecord): void;
@@ -1167,6 +1179,8 @@ declare module '@deepseek-ai/cordis' {
     'tools/pre-execute'(exec: ToolExecution): ToolDecision | undefined | Promise<ToolDecision | undefined>;
     /** 同步单调守卫：返回 deny 否决执行，undefined 表示弃权。 */
     'tools/guard'(exec: ToolExecution): { deny: string } | void;
+    /** 只读的调用终态统计，覆盖策略拒绝、执行异常、超时和取消。 */
+    'tools/settled'(completion: ToolCompletion): void;
     /**
      * 工具执行后置策略链：返回 `block` 可把结果替换为纠错反馈（不写入工具输出，
      * 模型只看到 feedback），用于脱敏、内容审核与"结果不合格重试"提示。

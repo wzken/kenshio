@@ -14,6 +14,7 @@ import {
   capabilities,
   endpointOfUid,
   fail,
+  has,
   objectMap,
   plain,
   quirks,
@@ -266,7 +267,7 @@ export async function discoverSourceModels(
       const nextOverrides: Obj = { ...latest.overrides };
       let overridesChanged = false;
       for (const uid of merged.removed) {
-        if (hasOwn(nextOverrides, uid)) {
+        if (has(nextOverrides, uid)) {
           delete nextOverrides[uid];
           overridesChanged = true;
         }
@@ -292,8 +293,4 @@ export async function discoverSourceModels(
       protectedUids: merged.protectedUids,
     };
   });
-}
-
-function hasOwn(value: Obj, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(value, key);
 }

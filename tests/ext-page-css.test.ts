@@ -13,30 +13,12 @@ import { describe, expect, it } from 'vitest';
  * 三条规则：
  * 1. 每个扩展页必须 link `/theme.css`（否则没有令牌，深色模式也失效）；
  * 2. **禁止重新定义** theme.css 已定义的类名（尤其 `.k-*` 与 `.dark`）；
- * 3. 内联 `<style>` 行数有上限（白名单逐页收紧，迁移一页就调小一页）。
+ * 3. 内联 `<style>` 行数有上限。
  */
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const UI_DIR = path.join(REPO_ROOT, 'plugins', 'ui');
 const THEME = path.join(REPO_ROOT, 'web', 'public', 'theme.css');
-
-/** 内联样式行数上限：迁移推进后逐页下调，新页面默认 60。 */
-const INLINE_STYLE_BUDGET: Record<string, number> = {
-  'command-mgr.html': 21,
-  'cron.html': 21,
-  'iris-memory.html': 7,
-  'knowledge-base.html': 41,
-  'maintenance.html': 15,
-  'mcp-skills.html': 39,
-  'media.html': 8,
-  'meme.html': 6,
-  'memory-wiki.html': 11,
-  'observability.html': 27,
-  'persona.html': 28,
-  'session-rules.html': 27,
-  'subagent.html': 40,
-  'webchat.html': 155,
-};
-const DEFAULT_BUDGET = 30;
+const example = fs.readFileSync(path.join(REPO_ROOT, 'examples', 'ui', 'example-panel.html'), 'utf8');
+const INLINE_STYLE_BUDGET = 2;
 
 function themeClassNames(): Set<string> {
   const css = fs.readFileSync(THEME, 'utf8');
@@ -70,50 +52,26 @@ function globalRedefinitions(styleBlock: string, themeClasses: Set<string>): str
   return [...found];
 }
 
-const pages = fs.readdirSync(UI_DIR).filter((f) => f.endsWith('.html'));
-
-describe('扩展页复用 /theme.css 设计系统', () => {
+describe('扩展示例页复用 /theme.css 设计系统', () => {
   it('links the shared theme stylesheet', () => {
-    for (const page of pages) {
-      const html = fs.readFileSync(path.join(UI_DIR, page), 'utf8');
-      expect(html.includes('href="/theme.css"'), `${page} 缺少 /theme.css`).toBe(true);
-    }
+    expect(example).toMatch(/<link\b[^>]*\brel="stylesheet"[^>]*\bhref="\/theme\.css"/i);
   });
 
   it('never redefines a class that theme.css already owns', () => {
     const themeClasses = themeClassNames();
     expect(themeClasses.size).toBeGreaterThan(80); // 防止解析失效导致门禁空转
-    const offenders: string[] = [];
-    for (const page of pages) {
-      const html = fs.readFileSync(path.join(UI_DIR, page), 'utf8');
-      for (const cls of globalRedefinitions(inlineStyle(html), themeClasses)) {
-        if (themeClasses.has(cls)) offenders.push(`${page}: .${cls}`);
-      }
-    }
+    const offenders = globalRedefinitions(inlineStyle(example), themeClasses);
     expect(offenders, `以下页面全局重定义了 theme.css 的类（会覆盖设计系统）：\n${offenders.join('\n')}`).toEqual([]);
   });
 
   it('uses design tokens instead of hardcoded colors in page CSS', () => {
-    const offenders: string[] = [];
-    for (const page of pages) {
-      const html = fs.readFileSync(path.join(UI_DIR, page), 'utf8');
-      const style = inlineStyle(html);
-      // 允许 `#` 出现在选择器/注释里的情况极少，这里只扫声明值中的颜色字面量
-      const hex = style.match(/#[0-9a-fA-F]{3,8}\b/g) ?? [];
-      const rgba = style.match(/\brgba?\(\s*\d/g) ?? [];
-      if (hex.length + rgba.length > 0) offenders.push(`${page}: ${[...hex, ...rgba].join(', ')}`);
-    }
+    const style = inlineStyle(example);
+    const offenders = style.match(/#[0-9a-fA-F]{3,8}\b|\brgba?\(\s*\d/g) ?? [];
     expect(offenders, `页面 CSS 里出现硬编码颜色，请改用 --coss-* 令牌：\n${offenders.join('\n')}`).toEqual([]);
   });
 
-  it('keeps inline page CSS within per-page budget (ratchets down as pages migrate)', () => {
-    const over: string[] = [];
-    for (const page of pages) {
-      const html = fs.readFileSync(path.join(UI_DIR, page), 'utf8');
-      const lines = inlineStyle(html).split('\n').length;
-      const budget = INLINE_STYLE_BUDGET[page] ?? DEFAULT_BUDGET;
-      if (lines > budget) over.push(`${page}: ${lines} > ${budget}`);
-    }
-    expect(over, `内联样式超预算（迁移该页后可下调 INLINE_STYLE_BUDGET）：\n${over.join('\n')}`).toEqual([]);
+  it('keeps example-specific CSS within the inline style budget', () => {
+    const lines = inlineStyle(example).split('\n').filter((line) => line.trim());
+    expect(lines.length).toBeLessThanOrEqual(INLINE_STYLE_BUDGET);
   });
 });

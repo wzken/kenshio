@@ -524,11 +524,10 @@ describe('llm-router multi-protocol drivers (gemini, anthropic, ollama, embed_vi
       ],
     });
     const msgs3 = sentBodies[2].messages as Array<{ role: string; content: Array<Record<string, unknown>> }>;
-    expect(msgs3).toHaveLength(2);
+    expect(msgs3).toHaveLength(1);
+    expect(msgs3[0].role).toBe('user');
     expect(msgs3[0].content).toEqual([
       { type: 'text', text: 'hist u1', cache_control: { type: 'ephemeral' } },
-    ]);
-    expect(msgs3[1].content).toEqual([
       { type: 'text', text: '<ephemeral_context>slot</ephemeral_context>' },
       { type: 'text', text: 'cur u2' },
     ]);

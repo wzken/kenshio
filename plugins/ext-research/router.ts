@@ -1,5 +1,5 @@
 import type { ToolResultDecision } from '#kenshio/sdk';
-import { SERVICE_LABELS, type ServiceId } from './budget.ts';
+import { SERVICE_LABELS, isServiceId, type ServiceId } from './budget.ts';
 import type { BudgetGuard, ServiceAvailability } from './budget.ts';
 import type { CallLedger } from './ledger.ts';
 import {
@@ -36,10 +36,6 @@ export function classifyLane(query: string): Lane {
     if (text.includes(hint)) return 'tech';
   }
   return 'general';
-}
-
-function isServiceId(value: string): value is ServiceId {
-  return (Object.keys(SERVICE_LABELS) as ServiceId[]).includes(value as ServiceId);
 }
 
 /** 解析配置里的排序文本，自动补全缺失服务并过滤未知项。 */
@@ -122,80 +118,22 @@ export interface RouterOptions {
 
 export type AvailabilityMap = Record<ServiceId, ServiceAvailability & { enabled: boolean; configured: boolean }>;
 
-function costFor(id: ServiceId, opts: RouterOptions): number {
-  // 单价成本由 ledger 以统一口径计算；这里直接复用 budget 的单价折算。
-  return opts.budget.unitCost(id);
+interface AttemptRequest {
+  tool: string;
+  query: string;
+  signal?: AbortSignal;
 }
 
-function recordSuccess(opts: RouterOptions, input: {
-  tool: string;
-  service: ServiceId;
-  query: string;
-  ms: number;
+interface AttemptResult<T> {
+  value: T;
   results: number;
   firstTitle?: string;
   firstUrl?: string;
-  attempts: SearchAttempt[];
-}): void {
-  opts.ledger.record({
-    tool: input.tool,
-    service: input.service,
-    status: 'ok',
-    query: input.query,
-    ms: input.ms,
-    cost: costFor(input.service, opts),
-    results: input.results,
-    attempts: input.attempts,
-    ...(input.firstTitle ? { firstTitle: input.firstTitle } : {}),
-    ...(input.firstUrl ? { firstUrl: input.firstUrl } : {}),
-  });
-  opts.budget.recordSuccess(input.service);
 }
 
-function recordFailure(opts: RouterOptions, input: {
-  tool: string;
-  service: ServiceId;
-  query: string;
-  ms: number;
-  aborted: boolean;
-  error: string;
-  attempts: SearchAttempt[];
-}): SearchAttempt {
-  const status = input.aborted ? 'timeout' : 'error';
-  opts.ledger.record({
-    tool: input.tool,
-    service: input.service,
-    status,
-    query: input.query,
-    ms: input.ms,
-    cost: 0,
-    error: input.error,
-    attempts: input.attempts,
-  });
-  if (!input.aborted) opts.budget.recordFailure(input.service);
-  opts.log(`${input.tool} via ${input.service} failed: ${input.error}`);
-  return { service: input.service, status, message: input.error };
-}
-
-function recordEmpty(opts: RouterOptions, input: {
-  tool: string;
-  service: ServiceId;
-  query: string;
-  ms: number;
-  attempts: SearchAttempt[];
-}): SearchAttempt {
-  opts.ledger.record({
-    tool: input.tool,
-    service: input.service,
-    status: 'empty',
-    query: input.query,
-    ms: input.ms,
-    cost: 0,
-    results: 0,
-    attempts: input.attempts,
-  });
-  return { service: input.service, status: 'empty' };
-}
+type AttemptOutcome<T> =
+  | { ok: true; value: T; via: ServiceId; attempts: SearchAttempt[] }
+  | { ok: false; attempts: SearchAttempt[] };
 
 const RESEARCH_TOOLS = new Set(['web_search', 'web_fetch', 'deep_research']);
 const FAILURE_HINT = /失败|超时|没有搜到|没搜到|所有搜索引擎/;
@@ -232,11 +170,7 @@ export class SearchRouter {
 
   availability(): AvailabilityMap {
     const out = {} as AvailabilityMap;
-    for (const [id, cfg] of Object.entries(this.opts.services) as Array<[ServiceId, ServiceRuntimeConfig]>) {
-      const enabled = cfg.enabled !== false;
-      const configured = isConfigured(id, cfg);
-      out[id] = { ...this.opts.budget.check(id, { enabled, configured }), enabled, configured };
-    }
+    for (const id of Object.keys(this.opts.services) as ServiceId[]) out[id] = this.stateOf(id);
     return out;
   }
 
@@ -257,7 +191,7 @@ export class SearchRouter {
   }
 
   failoverAdvice(toolName: string, exclude: ServiceId[] = []): string {
-    const lane: Lane = toolName === 'web_fetch' ? 'fetch' : toolName === 'image_search' ? 'general' : 'general';
+    const lane: Lane = toolName === 'web_fetch' ? 'fetch' : 'general';
     const names = this.order(lane).filter((id) => {
       if (exclude.includes(id)) return false;
       const cfg = this.opts.services[id];
@@ -276,68 +210,59 @@ export class SearchRouter {
     return { ...this.opts.budget.check(service, { enabled, configured }), enabled, configured };
   }
 
-  private async attempt(service: ServiceId, input: {
-    tool: string;
-    query: string;
-    count: number;
-    needContent: boolean;
-    oriQuestion?: string;
-    signal?: AbortSignal;
-  }, attemptsBefore: SearchAttempt[]): Promise<{ hits: SearchHit[]; attempt: SearchAttempt; ms: number }> {
-    const cfg = this.opts.services[service];
-    const started = Date.now();
-    this.opts.budget.hold(service);
-    try {
-      const hits = await searchWithService({
-        ...cfg,
-        service,
-        query: input.query,
-        count: input.count,
-        needContent: input.needContent,
-        oriQuestion: input.oriQuestion,
-        ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
-        timeoutMs: this.opts.timeoutMs,
-        signal: input.signal,
-      });
-      const ms = Date.now() - started;
-      if (hits.length > 0) {
-        const success: SearchAttempt = { service, status: 'ok' };
-        recordSuccess(this.opts, {
-          tool: input.tool,
-          service,
-          query: input.query,
-          ms,
-          results: hits.length,
-          firstTitle: hits[0]?.title,
-          firstUrl: hits[0]?.url,
-          attempts: [...attemptsBefore, success],
-        });
-        return { hits, attempt: success, ms };
+  private makeServiceOptions(service: ServiceId, signal?: AbortSignal) {
+    return {
+      ...this.opts.services[service],
+      service,
+      fetchImpl: this.opts.fetchImpl,
+      timeoutMs: this.opts.timeoutMs,
+      signal,
+    };
+  }
+
+  private async tryServices<T>(
+    services: ServiceId[],
+    request: AttemptRequest,
+    invoke: (service: ServiceId) => Promise<AttemptResult<T>>,
+  ): Promise<AttemptOutcome<T>> {
+    const { budget, ledger, log } = this.opts;
+    const { tool, query, signal } = request;
+    const attempts: SearchAttempt[] = [];
+    for (const service of services) {
+      if (signal?.aborted) throw new RouterError('已取消', attempts, '');
+      const state = this.stateOf(service);
+      if (!state.ok) {
+        attempts.push({ service, status: 'skipped', message: state.message });
+        continue;
       }
-      const empty: SearchAttempt = { service, status: 'empty' };
-      recordEmpty(this.opts, { tool: input.tool, service, query: input.query, ms, attempts: [...attemptsBefore, empty] });
-      return { hits, attempt: empty, ms };
-    } catch (err) {
-      const ms = Date.now() - started;
-      const aborted = input.signal?.aborted === true || (err instanceof Error && err.name === 'AbortError');
-      const error = err instanceof Error ? err.message : String(err);
-      const failure = recordFailure(this.opts, {
-        tool: input.tool,
-        service,
-        query: input.query,
-        ms,
-        aborted,
-        error,
-        attempts: [...attemptsBefore, {
-          service,
-          status: aborted ? 'timeout' : 'error',
-          message: error,
-        }],
-      });
-      return { hits: [], attempt: failure, ms };
-    } finally {
-      this.opts.budget.release(service);
+      const started = Date.now();
+      budget.hold(service);
+      try {
+        const { value, results, firstTitle, firstUrl } = await invoke(service);
+        const status = results > 0 ? 'ok' : 'empty';
+        attempts.push({ service, status });
+        ledger.record({
+          tool, service, status, query, ms: Date.now() - started, results,
+          cost: status === 'ok' ? budget.unitCost(service) : 0,
+          firstTitle, firstUrl, attempts,
+        });
+        if (status === 'ok') {
+          budget.recordSuccess(service);
+          return { ok: true, value, via: service, attempts };
+        }
+      } catch (err) {
+        const aborted = signal?.aborted === true || (err instanceof Error && err.name === 'AbortError');
+        const status = aborted ? 'timeout' : 'error';
+        const error = err instanceof Error ? err.message : String(err);
+        attempts.push({ service, status, message: error });
+        ledger.record({ tool, service, status, query, ms: Date.now() - started, cost: 0, error, attempts });
+        if (!aborted) budget.recordFailure(service);
+        log(`${tool} via ${service} failed: ${error}`);
+      } finally {
+        budget.release(service);
+      }
     }
+    return { ok: false, attempts };
   }
 
   async search(input: {
@@ -352,25 +277,19 @@ export class SearchRouter {
     const query = String(input.query ?? '').trim();
     if (!query) throw new RouterError('搜索关键词为空', [], '给我一个关键词再试。');
     const lane = input.lane ?? classifyLane(query);
-    const attempts: SearchAttempt[] = [];
-    for (const service of this.order(lane)) {
-      if (input.signal?.aborted) throw new RouterError('已取消', attempts, '');
-      const state = this.stateOf(service);
-      if (!state.ok) {
-        attempts.push({ service, status: 'skipped', message: state.message });
-        continue;
-      }
-      const result = await this.attempt(service, {
-        tool: input.tool,
+    const count = Math.max(1, Math.min(20, Number(input.count) || this.opts.count));
+    const outcome = await this.tryServices(this.order(lane), { tool: input.tool, query, signal: input.signal }, async (service) => {
+      const hits = await searchWithService({
+        ...this.makeServiceOptions(service, input.signal),
         query,
-        count: Math.max(1, Math.min(20, Number(input.count) || this.opts.count)),
+        count,
         needContent: input.needContent ?? this.opts.needContent,
         oriQuestion: input.oriQuestion,
-        signal: input.signal,
-      }, attempts);
-      attempts.push(result.attempt);
-      if (result.hits.length > 0) return { hits: result.hits, via: service, attempts };
-    }
+      });
+      return { value: hits, results: hits.length, firstTitle: hits[0]?.title, firstUrl: hits[0]?.url };
+    });
+    const { attempts } = outcome;
+    if (outcome.ok) return { hits: outcome.value, via: outcome.via, attempts };
     const reasons = attempts
       .filter((a) => a.status !== 'skipped')
       .map((a) => `${SERVICE_LABELS[a.service]}：${a.message ?? (a.status === 'empty' ? '没有结果' : '失败')}`)
@@ -388,57 +307,12 @@ export class SearchRouter {
   }
 
   async fetchPage(url: string, opts: { tool?: string; signal?: AbortSignal } = {}): Promise<{ title: string; content: string; via: ServiceId }> {
-    const attempts: SearchAttempt[] = [];
-    for (const service of this.order('fetch')) {
-      if (opts.signal?.aborted) throw new RouterError('已取消', attempts, '');
-      const state = this.stateOf(service);
-      if (!state.ok) {
-        attempts.push({ service, status: 'skipped', message: state.message });
-        continue;
-      }
-      const started = Date.now();
-      this.opts.budget.hold(service);
-      try {
-        const page = await fetchWithService({
-          ...this.opts.services[service],
-          service,
-          url,
-          ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
-          timeoutMs: this.opts.timeoutMs,
-          signal: opts.signal,
-        });
-        const success: SearchAttempt = { service, status: 'ok' };
-        recordSuccess(this.opts, {
-          tool: opts.tool ?? 'web_fetch',
-          service,
-          query: url,
-          ms: Date.now() - started,
-          results: 1,
-          firstTitle: page.title,
-          firstUrl: url,
-          attempts: [...attempts, success],
-        });
-        return { ...page, via: service };
-      } catch (err) {
-        const aborted = opts.signal?.aborted === true || (err instanceof Error && err.name === 'AbortError');
-        const error = err instanceof Error ? err.message : String(err);
-        attempts.push(recordFailure(this.opts, {
-          tool: opts.tool ?? 'web_fetch',
-          service,
-          query: url,
-          ms: Date.now() - started,
-          aborted,
-          error,
-          attempts: [...attempts, {
-            service,
-            status: aborted ? 'timeout' : 'error',
-            message: error,
-          }],
-        }));
-      } finally {
-        this.opts.budget.release(service);
-      }
-    }
+    const outcome = await this.tryServices(this.order('fetch'), { tool: opts.tool ?? 'web_fetch', query: url, signal: opts.signal }, async (service) => {
+      const page = await fetchWithService({ ...this.makeServiceOptions(service, opts.signal), url });
+      return { value: page, results: 1, firstTitle: page.title, firstUrl: url };
+    });
+    if (outcome.ok) return { ...outcome.value, via: outcome.via };
+    const { attempts } = outcome;
     const reason = attempts.filter((a) => a.status !== 'skipped').map((a) => a.message).join('；');
     throw new RouterError(`网页抓取失败${reason ? `（${reason}）` : ''}`, attempts, this.failoverAdvice('web_fetch', attempts.map((item) => item.service)));
   }
@@ -447,59 +321,13 @@ export class SearchRouter {
     const query = String(input.query ?? '').trim();
     if (!query) throw new RouterError('搜图关键词为空', [], '给我一个关键词再试。');
     const count = Math.max(1, Math.min(3, Math.floor(Number(input.count) || 1)));
-    const attempts: SearchAttempt[] = [];
-    for (const service of this.order('general').filter((id) => IMAGE_SERVICES.includes(id))) {
-      if (input.signal?.aborted) throw new RouterError('已取消', attempts, '');
-      const state = this.stateOf(service);
-      if (!state.ok) {
-        attempts.push({ service, status: 'skipped', message: state.message });
-        continue;
-      }
-      const started = Date.now();
-      this.opts.budget.hold(service);
-      try {
-        const candidates = await searchImagesWithService({
-          ...this.opts.services[service],
-          service,
-          query,
-          count,
-          ...(this.opts.fetchImpl ? { fetchImpl: this.opts.fetchImpl } : {}),
-          timeoutMs: this.opts.timeoutMs,
-          signal: input.signal,
-        });
-        const ms = Date.now() - started;
-        if (candidates.length > 0) {
-          const success: SearchAttempt = { service, status: 'ok' };
-          recordSuccess(this.opts, {
-            tool: 'image_search',
-            service,
-            query,
-            ms,
-            results: candidates.length,
-            firstUrl: candidates[0]?.url,
-            attempts: [...attempts, success],
-          });
-          return { candidates, via: service, attempts: [...attempts, success] };
-        }
-        const empty: SearchAttempt = { service, status: 'empty' };
-        recordEmpty(this.opts, { tool: 'image_search', service, query, ms, attempts: [...attempts, empty] });
-        attempts.push(empty);
-      } catch (err) {
-        const aborted = input.signal?.aborted === true || (err instanceof Error && err.name === 'AbortError');
-        const error = err instanceof Error ? err.message : String(err);
-        attempts.push(recordFailure(this.opts, {
-          tool: 'image_search',
-          service,
-          query,
-          ms: Date.now() - started,
-          aborted,
-          error,
-          attempts: [...attempts, { service, status: aborted ? 'timeout' : 'error', message: error }],
-        }));
-      } finally {
-        this.opts.budget.release(service);
-      }
-    }
+    const services = this.order('general').filter((id) => IMAGE_SERVICES.includes(id));
+    const outcome = await this.tryServices(services, { tool: 'image_search', query, signal: input.signal }, async (service) => {
+      const candidates = await searchImagesWithService({ ...this.makeServiceOptions(service, input.signal), query, count });
+      return { value: candidates, results: candidates.length, firstUrl: candidates[0]?.url };
+    });
+    const { attempts } = outcome;
+    if (outcome.ok) return { candidates: outcome.value, via: outcome.via, attempts };
     throw new RouterError(
       `所有图片搜索服务都没成功（${attempts.map((item) => `${SERVICE_LABELS[item.service]}：${item.message ?? item.status}`).join('；')}）`,
       attempts,

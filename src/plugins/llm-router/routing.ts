@@ -149,6 +149,7 @@ export function classifyLlmError(
     code === LLM_ERROR_CODES.QUOTA ||
     code === LLM_ERROR_CODES.CONTENT_FILTER ||
     code === LLM_ERROR_CODES.AUTH ||
+    code === LLM_ERROR_CODES.MALFORMED_RESPONSE ||
     code === LLM_ERROR_CODES.CONTEXT_OVERFLOW
   ) {
     disposition = 'fallback';

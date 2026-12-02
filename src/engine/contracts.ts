@@ -87,8 +87,13 @@ export interface ImpulseImage {
  * 入站统一入口：适配器不再直接 `pipeline.dispatch`，而是交给 ingress。
  * v2 开启时走 `platform.ingest → onInbound → TurnRunner`；关闭时回落 v1。
  */
+export type IngressResult =
+  | { kind: 'handled' }
+  | { kind: 'rejected'; reason: string }
+  | { kind: 'turn'; result: TurnJobResult };
+
 export interface TurnIngress {
-  submit(event: UnifiedMessageEvent): Promise<void>;
+  submit(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<IngressResult>;
   /** 由 `platform.onInbound` 注册，仅供 PlatformManager 在通过校验后调用。 */
   deliver(inbound: InboundMessage): Promise<void>;
 }
@@ -136,6 +141,14 @@ export type KernelEffect =
       idempotencyKey?: string;
       /** 投递成功后 ack 的跟进原子。 */
       followupAtomIds?: readonly string[];
+    }
+  | {
+      /** Transport-only message. No conversation atom is recorded. */
+      type: 'message.deliver';
+      scopeKey: ScopeKey;
+      adapterId?: string;
+      content: OutboundMessage;
+      idempotencyKey: string;
     }
   | {
       type: 'memory.upsert';
@@ -190,7 +203,7 @@ export interface EffectOutcome {
 export interface EffectDispatcher {
   dispatch(
     effects: readonly KernelEffect[],
-    context?: { impulse?: UnifiedImpulse },
+    context?: { impulse?: UnifiedImpulse; signal?: AbortSignal },
   ): Promise<readonly EffectOutcome[]>;
 }
 
@@ -202,6 +215,8 @@ export interface ActorJob {
   impulse: UnifiedImpulse;
   /** 带图消息立即 flush，不等待防抖窗口。 */
   urgent?: boolean;
+  /** 单独排队，可在等待或运行时取消此任务。 */
+  signal?: AbortSignal;
 }
 
 export type ActorJobStatus = 'completed' | 'failed' | 'aborted';
@@ -212,6 +227,10 @@ export interface ActorJobResult {
   error?: string;
   startedAt: number;
   finishedAt: number;
+}
+
+export interface TurnJobResult extends ActorJobResult {
+  outcome?: Exclude<TurnTraceRecord['outcome'], 'running'>;
 }
 
 export interface ActorRunnerContext {

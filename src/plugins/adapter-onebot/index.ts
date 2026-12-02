@@ -231,24 +231,39 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
     action: string,
     params: Record<string, unknown> = {},
     timeoutMs = actionTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<unknown> => {
     return new Promise((resolve, reject) => {
+      signal?.throwIfAborted();
       if (!transport.isOpen) {
         reject(new Error(`OneBot WebSocket is not connected (action=${action})`));
         return;
       }
       const echo = `ks_${Date.now()}_${echoSeq++}`;
-      const timer = setTimeout(() => {
+      const clear = () => {
+        clearTimeout(timer);
         pendingActions.delete(echo);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        clear();
+        reject(signal?.reason);
+      };
+      const timer = setTimeout(() => {
+        clear();
         reject(new Error(`OneBot action "${action}" timed out after ${timeoutMs}ms`));
       }, timeoutMs);
 
-      pendingActions.set(echo, { resolve, reject, timer });
+      pendingActions.set(echo, {
+        resolve: (value) => { clear(); resolve(value); },
+        reject: (error) => { clear(); reject(error); },
+        timer,
+      });
+      signal?.addEventListener('abort', onAbort, { once: true });
       try {
         transport.sendJson({ action, params, echo });
       } catch (err) {
-        clearTimeout(timer);
-        pendingActions.delete(echo);
+        clear();
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -275,7 +290,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
       }
       if (signal.aborted) throw new Error('OneBot segmented send cancelled');
       const req = plan.requests[index]!;
-      const result = await callAction(req.action, req.params);
+      const result = await callAction(req.action, req.params, actionTimeoutMs, signal);
       if (index === 0 && result && typeof result === 'object') {
         const messageId = (result as { message_id?: unknown }).message_id;
         if (messageId !== undefined && messageId !== null && String(messageId).trim()) {
@@ -294,9 +309,11 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
     const targetIdRaw = sessionId.replace(/^(group|private):/, '');
     const numericId = /^\d+$/.test(targetIdRaw) ? Number(targetIdRaw) : targetIdRaw;
     for (const upload of uploads) {
+      signal.throwIfAborted();
       try {
-        await callAction(upload.action, upload.params);
+        await callAction(upload.action, upload.params, actionTimeoutMs, signal);
       } catch (err) {
+        signal.throwIfAborted();
         log.warn(`文件上传失败（尝试 file 段降级）: ${upload.params.name}`, err);
         const fallbackFile = String(upload.params.file ?? '');
         if (!fallbackFile) continue;
@@ -307,8 +324,9 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
               type: 'file',
               data: { file: fallbackFile, ...(upload.params.name ? { name: upload.params.name } : {}) },
             }],
-          });
+          }, actionTimeoutMs, signal);
         } catch (fallbackErr) {
+          signal.throwIfAborted();
           log.warn(`文件降级发送也失败: ${upload.params.name}`, fallbackErr);
         }
       }
@@ -335,21 +353,8 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
   };
 
   /** SILK/AMR 转码：get_record 是扩展动作，3s 内拿不到就回退原链接，绝不卡住入站。 */
-  const getRecordForAsr = async (file: string): Promise<unknown> => {
-    const pending = callAction('get_record', { file, out_format: 'mp3' });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('get_record timeout')), 3000);
-      timer.unref?.();
-    });
-    try {
-      return await Promise.race([pending, timeout]);
-    } finally {
-      if (timer) clearTimeout(timer);
-      // 竞速失败后 action 仍可能晚到；吞掉其结果，避免 unhandledRejection。
-      void pending.catch(() => {});
-    }
-  };
+  const getRecordForAsr = (file: string, signal: AbortSignal): Promise<unknown> =>
+    callAction('get_record', { file, out_format: 'mp3' }, Math.min(actionTimeoutMs, 3000), signal);
 
   const getGroupNameCached = async (groupId: string): Promise<string | undefined> => {
     const now = Date.now();
@@ -558,9 +563,14 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
         ],
       },
       send: async (target, content) => {
+        const signal = target.signal ? AbortSignal.any([sendAbort.signal, target.signal]) : sendAbort.signal;
+        if (signal.aborted) return { notSent: 'delivery_cancelled' };
+        if (!transport.isOpen) return { notSent: 'OneBot WebSocket is not connected' };
         const messageId = await sendReply(
           `${target.chatType}:${target.targetId}`,
           content as ReplyContent,
+          undefined,
+          signal,
         );
         return messageId ? { messageId } : undefined;
       },

@@ -18,6 +18,7 @@ interface Bucket {
   runner: ActorRunner;
   waiters: Array<(result: ActorJobResult) => void>;
   timer?: ReturnType<typeof setTimeout>;
+  detachQueuedAbort?: () => void;
 }
 
 interface ActiveRun {
@@ -29,6 +30,8 @@ interface ActiveRun {
   stopGrace?: ReturnType<typeof setTimeout>;
   /** 同一回合内受控 steer 队列；只允许同 actorUid 或管理员进入。 */
   steers: SteerInjection[];
+  unresolvedSteers: Set<SteerInjection>;
+  acceptedSteers: number;
 }
 
 interface ScopeState {
@@ -64,8 +67,8 @@ export interface SteerRequest {
   slashCommand?: boolean;
   observeOnly?: boolean;
   receivedAt?: number;
-  /** 真正注入前必须先落 atoms；失败则本次 steer 放弃并转 followup。 */
-  commit: () => Promise<void> | void;
+  /** 校验结束后同步落账并调用 inject；未调用则改走普通入站。 */
+  commit: (signal: AbortSignal | undefined, inject: (isAdmin: boolean) => void) => Promise<void> | void;
   /** 回合已结束/队列满/不满足 steer 条件时转普通入站队列。 */
   followup: () => Promise<void> | void;
 }
@@ -75,10 +78,8 @@ export interface SteerInjection {
   text: string;
   senderId: string;
   targetActorUid: string;
-  isAdmin: boolean;
   receivedAt: number;
-  commit: () => Promise<void> | void;
-  followup: () => Promise<void> | void;
+  commit: SteerRequest['commit'];
   resolve(consumed: boolean): void;
 }
 
@@ -200,6 +201,14 @@ export function createActorScheduler(
     for (const waiter of bucket.waiters.splice(0)) waiter(result);
   }
 
+  function startFollowup(followup: SteerRequest['followup']): void {
+    try {
+      void Promise.resolve(followup()).catch(() => undefined);
+    } catch {
+      // 调用方通过回执获取后续结果，调度器不等待下一回合。
+    }
+  }
+
   function pump(scopeKey: ScopeKey): void {
     const state = stateOf(scopeKey);
     if (state.active) return;
@@ -208,9 +217,12 @@ export function createActorScheduler(
       resolveIdle(state);
       return;
     }
+    bucket.detachQueuedAbort?.();
     const controller = new AbortController();
     const startedAt = now();
-    const deadline = createDeadline(controller.signal, timeoutMs, 'ACTOR_WATCHDOG');
+    const jobSignal = bucket.jobs[0]?.signal;
+    const upstream = jobSignal ? AbortSignal.any([controller.signal, jobSignal]) : controller.signal;
+    const deadline = createDeadline(upstream, timeoutMs, 'ACTOR_WATCHDOG');
     const ids = bucket.jobs.map((job) => job.id);
 
     const settle = (
@@ -221,7 +233,7 @@ export function createActorScheduler(
       active.settled = true;
       clearTimers(active);
       // watchdog/stop 先到时也要立即解除 steer 等待，不能等非协作 runner 真正退出。
-      for (const steer of active.steers.splice(0)) fallbackSteer(steer);
+      abandonSteers();
       if (status === 'aborted' && !error) {
         error = timeoutOf(deadline.signal, 'ACTOR_WATCHDOG') ? `watchdog_timeout:${timeoutMs}ms` : 'stopped';
       }
@@ -234,29 +246,29 @@ export function createActorScheduler(
       });
     };
 
-    const active: ActiveRun = { bucket, controller, deadline, settled: false, steers: [] };
+    const active: ActiveRun = {
+      bucket, controller, deadline, settled: false, steers: [], unresolvedSteers: new Set(), acceptedSteers: 0,
+    };
     state.active = active;
-    const fallbackSteer = (steer: SteerInjection): void => {
-      steer.resolve(false);
-      try {
-        // 回合结束时尚未消费的 steer 不再写入本轮 atoms，交由 followup 的普通入站路径统一落账，
-        // 避免同一消息在"steer 落账 + followup 落账"之间重复。
-        void Promise.resolve(steer.followup()).catch(() => undefined);
-      } catch {
-        // followup 入队失败不得阻塞槽位释放；调用方仍可从 consumed=false 感知。
-      }
+    const abandonSteers = (): void => {
+      active.steers.length = 0;
+      for (const steer of active.unresolvedSteers) steer.resolve(false);
     };
     const onAbort = (): void => {
       if (active.settled || active.stopGrace) return;
+      abandonSteers();
       active.stopGrace = setTimeout(() => settle(
         'aborted', timeoutOf(deadline.signal, 'ACTOR_WATCHDOG') ? `watchdog_timeout:${timeoutMs}ms` : 'stopped',
       ), DEFAULT_STOP_GRACE_MS);
       active.stopGrace.unref();
     };
     deadline.signal.addEventListener('abort', onAbort, { once: true });
+    if (deadline.signal.aborted) onAbort();
 
     Promise.resolve()
-      .then(() => bucket.runner({ signal: deadline.signal, jobs: bucket.jobs }))
+      .then(() => {
+        if (!deadline.signal.aborted) return bucket.runner({ signal: deadline.signal, jobs: bucket.jobs });
+      })
       .then(
         () => settle(deadline.signal.aborted ? 'aborted' : 'completed'),
         (error: unknown) => {
@@ -267,8 +279,6 @@ export function createActorScheduler(
       .finally(() => {
         deadline.signal.removeEventListener('abort', onAbort);
         clearTimers(active);
-        // 回合结束是 steer 的硬边界：未消费的一律 resolve=false 并自动转 followup。
-        for (const steer of active.steers.splice(0)) fallbackSteer(steer);
         if (state.active === active) state.active = undefined;
         resolveIdle(state);
         pump(scopeKey);
@@ -314,6 +324,27 @@ export function createActorScheduler(
       const state = stateOf(job.scopeKey);
       const key = `${job.scopeKey}:${job.actorUid}`;
       const result = new Promise<ActorJobResult>((resolve) => {
+        const signal = job.signal;
+        if (signal) {
+          const bucket: Bucket = {
+            key, scopeKey: job.scopeKey, actorUid: job.actorUid, jobs: [job], runner: run, waiters: [resolve],
+          };
+          const onAbort = (): void => {
+            const index = state.ready.indexOf(bucket);
+            if (index >= 0) state.ready.splice(index, 1);
+            const at = now();
+            finish(bucket, { ids: [job.id], status: 'aborted', error: 'stopped', startedAt: at, finishedAt: at });
+            resolveIdle(state);
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+          bucket.detachQueuedAbort = () => signal.removeEventListener('abort', onAbort);
+          readyBucket(bucket);
+          return;
+        }
         const existing = state.buckets.get(key);
         if (existing) {
           existing.jobs.push(job);
@@ -377,18 +408,16 @@ export function createActorScheduler(
       const state = stateOf(request.scopeKey);
       const active = state.active;
       const reject = (mode: SteerMode, reason: string): SteerReceipt => {
-        try {
-          void Promise.resolve(request.followup()).catch(() => undefined);
-        } catch {
-          // followup 只是兜底排队；任何异常都不能让 steer 调用方拿到悬挂 Promise。
-        }
+        startFollowup(request.followup);
         return { mode, accepted: false, reason, consumed: Promise.resolve(false) };
       };
 
       if (request.slashCommand === true || request.observeOnly === true) {
         return reject('inject', request.slashCommand ? 'slash_command' : 'observe_only');
       }
-      if (!active) return reject('followup', 'no_active_turn');
+      if (!active || active.settled || active.deadline.signal.aborted || active.bucket.jobs[0]?.signal) {
+        return reject('followup', 'no_active_turn');
+      }
       if (active.bucket.actorUid !== request.targetActorUid) {
         return reject('followup', 'actor_mismatch');
       }
@@ -396,28 +425,27 @@ export function createActorScheduler(
       if (!sameSender && request.isAdmin !== true) {
         return reject('followup', 'cross_user_blocked');
       }
-      if (active.steers.length >= DEFAULT_STEER_LIMIT) {
+      if (active.acceptedSteers >= DEFAULT_STEER_LIMIT) {
         return reject('followup', 'steer_limit');
       }
 
       const consumed = deferredConsumed();
-      let settled = false;
-      const settle = (value: boolean): void => {
-        if (settled) return;
-        settled = true;
-        consumed.resolve(value);
-      };
-      active.steers.push({
+      const injection: SteerInjection = {
         id: request.id,
         text: request.text,
         senderId: request.senderId,
         targetActorUid: request.targetActorUid,
-        isAdmin: request.isAdmin === true,
         receivedAt: request.receivedAt ?? now(),
         commit: request.commit,
-        followup: request.followup,
-        resolve: settle,
-      });
+        resolve(value) {
+          if (!active.unresolvedSteers.delete(injection)) return;
+          consumed.resolve(value);
+          if (!value) startFollowup(request.followup);
+        },
+      };
+      active.acceptedSteers += 1;
+      active.unresolvedSteers.add(injection);
+      active.steers.push(injection);
       return { mode: 'steer', accepted: true, consumed: consumed.promise };
     },
 

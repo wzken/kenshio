@@ -544,7 +544,7 @@ export function createPlatformManager(
         return undefined;
       }
 
-      if (!media.url) return 'media-magic-mismatch';
+      if (!media.url) return kindHint === 'audio' && typeof media.resolve === 'function' ? undefined : 'media-magic-mismatch';
       let parsed: URL;
       try {
         parsed = new URL(media.url);
@@ -731,6 +731,7 @@ export function createPlatformManager(
         scopeKey: request.scopeKey,
         chatType: parts.chatType,
         targetId: parts.targetId,
+        ...(request.signal ? { signal: request.signal } : {}),
       };
       const { content, degraded } = degradeContent(request.content, adapter.capabilities);
       // require 是调用方显式声明的最低能力；即便内容暂未使用，也如实记录降级。
@@ -741,9 +742,19 @@ export function createPlatformManager(
             : adapter.capabilities[capability];
         if (!supported && !degraded.includes(capability)) degraded.push(capability);
       }
+      if (request.signal?.aborted) {
+        return deliveryFailure(adapter.id, target.endpoint, request.scopeKey, 'delivery_cancelled');
+      }
       const startedAt = now();
       try {
         const result = await adapter.send(target, content);
+        if (result && 'notSent' in result) {
+          return {
+            ...deliveryFailure(adapter.id, target.endpoint, request.scopeKey, result.notSent),
+            degraded,
+            latencyMs: Math.max(0, now() - startedAt),
+          };
+        }
         return {
           ok: true,
           adapterId: adapter.id,
@@ -762,34 +773,28 @@ export function createPlatformManager(
           degraded,
           latencyMs: Math.max(0, now() - startedAt),
           error: err instanceof Error ? err.message : String(err),
+          deliveryUnknown: true,
         };
       }
     }
 
-    async deliverToSession(
-      adapterId: string,
-      sessionId: string,
-      content: OutboundMessage | string,
-    ): Promise<DeliveryReceipt> {
+    scopeKeyForSession(adapterId: string, sessionId: string): ScopeKey {
       const adapter = getAdapter(adapterId);
       const raw = String(sessionId ?? '').trim();
       if (!raw) {
         throw platformError('ENDPOINT_INVALID', 'sessionId must not be empty');
       }
-      const normalized: OutboundMessage = typeof content === 'string' ? { text: content } : content;
       // 三段式 scopeKey（`qq:group:100` / `web:private:u1`）直接复用；
       // 其余按 `<chatType>:<targetId>` 补上适配器网络，交给统一 deliver 寻址。
       const asScope = parseScopeKey(raw as ScopeKey);
       if (asScope) {
         if (asScope.network === adapter.network) {
-          return this.deliver({ scopeKey: raw as ScopeKey, content: normalized, adapterId });
+          return raw as ScopeKey;
         }
         // 存量插件（ext-cron 等）把 `target.sessionId` 存成 `<adapterId>:<chatType>:<targetId>`：
         // 首段是适配器 ID 而不是网络名，这里按适配器网络重写后投递，绝不因格式差异丢消息。
         if (asScope.network === adapter.id) {
-          const scopeKey =
-            `${adapter.network}:${asScope.chatType}:${asScope.targetId}` as ScopeKey;
-          return this.deliver({ scopeKey, content: normalized, adapterId });
+          return `${adapter.network}:${asScope.chatType}:${asScope.targetId}` as ScopeKey;
         }
         throw platformError(
           'SCOPE_INVALID',
@@ -802,8 +807,16 @@ export function createPlatformManager(
       if ((chatType !== 'group' && chatType !== 'private') || !targetId) {
         throw platformError('ENDPOINT_INVALID', `Invalid sessionId: ${raw}`);
       }
-      const scopeKey = `${adapter.network}:${chatType}:${targetId}` as ScopeKey;
-      return this.deliver({ scopeKey, content: normalized, adapterId });
+      return `${adapter.network}:${chatType}:${targetId}` as ScopeKey;
+    }
+
+    async deliverToSession(
+      adapterId: string,
+      sessionId: string,
+      content: OutboundMessage | string,
+    ): Promise<DeliveryReceipt> {
+      const scopeKey = this.scopeKeyForSession(adapterId, sessionId);
+      return this.deliver({ scopeKey, content: typeof content === 'string' ? { text: content } : content, adapterId });
     }
 
     callRawAction(

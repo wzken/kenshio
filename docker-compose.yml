@@ -1,9 +1,9 @@
 services:
   bot:
-    # 构建：
-    #   docker build --target full -t kenshio/bot:full .
-    #   docker build --target slim -t kenshio/bot:slim .
-    image: kenshio/bot:full          # 或 :slim（不含内置 bge-m3 模型，首次使用下载到 data/models）
+    build:
+      context: .
+      target: ${KENSHIO_BOT_TARGET:-full}
+    image: kenshio/bot:${KENSHIO_BOT_TARGET:-full}
     init: true
     read_only: true
     user: "1000:1000"
@@ -11,20 +11,18 @@ services:
     stop_grace_period: 20s
     mem_limit: 2g
     tmpfs: [/tmp]
-    # 宿主 shell / .env 里的同名变量会注入容器；未设置时传空串，
-    # 代码侧对空串一律按"未配置"处理（见 auth-session / embed-builtin / webui）。
+    # 宿主 shell 或 .env 可覆盖下列设置。
     environment:
       KENSHIO_WEBUI_PASSWORD: ${KENSHIO_WEBUI_PASSWORD:-}
-      KENSHIO_WEBUI_HOST: ${KENSHIO_WEBUI_HOST:-}
+      KENSHIO_WEBUI_HOST: ${KENSHIO_WEBUI_HOST:-0.0.0.0}
       KENSHIO_WEBUI_PORT: ${KENSHIO_WEBUI_PORT:-}
       KENSHIO_WEBUI_TRUSTED_HOSTS: ${KENSHIO_WEBUI_TRUSTED_HOSTS:-}
       KENSHIO_BOOT_STATE_PATH: ${KENSHIO_BOOT_STATE_PATH:-/app/core/.boot-state.json}
       KENSHIO_SAFE_MODE: ${KENSHIO_SAFE_MODE:-}
-      KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-}
-      # Sidecar 沙箱（可选）：未配置或容器不可达时 ext-sandbox 会给出友好降级提示。
-      # 生产环境请在宿主 .env 覆盖成随机长串，并与 sandbox 服务共用同一个值。
+      KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}
+      # Sidecar 不可达时 ext-sandbox 会给出降级提示。
       KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-http://sandbox:8080}
-      KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-change-me-in-env}
+      KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:?Set the shared sandbox token}
     volumes:
       - ./data:/app/data
       - kenshio-workspaces:/app/data/workspaces
@@ -66,7 +64,7 @@ services:
     tmpfs:
       - /tmp:size=128m,mode=0755
     environment:
-      SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-change-me-in-env}
+      SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:?Set the shared sandbox token}
       WORKSPACES_ROOT: /workspaces
       SANDBOX_PORT: "8080"
     volumes:

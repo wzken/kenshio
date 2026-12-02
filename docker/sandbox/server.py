@@ -29,13 +29,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator
 
-TOKEN = os.environ.get("SANDBOX_TOKEN", "")
-os.environ.pop("SANDBOX_TOKEN", None)
+TOKEN = os.environ.pop("SANDBOX_TOKEN", "")
 WORKSPACES_ROOT = Path(os.environ.get("WORKSPACES_ROOT", "/workspaces")).resolve()
 BIND_HOST = os.environ.get("SANDBOX_BIND", "0.0.0.0")
 BIND_PORT = int(os.environ.get("SANDBOX_PORT", "8080"))
-RUNNER_UID_BASE = 200_000
-RUNNER_UID_LIMIT = 2_000_000_000
+# Reserve a range that also fits Docker's common 0–65535 user namespace.
+RUNNER_UID_BASE = 20_000
+RUNNER_UID_LIMIT = 60_000
 UID_STATE_ROOT = WORKSPACES_ROOT / ".sandbox-state"
 UID_STATE_FILE = UID_STATE_ROOT / "next-uid"
 BOT_UID = 1000
@@ -114,7 +114,7 @@ def read_uid_state() -> int | None:
         return None
     except (OSError, ValueError) as exc:
         raise RuntimeError("invalid sandbox UID state") from exc
-    if value < RUNNER_UID_BASE or value >= RUNNER_UID_LIMIT:
+    if value < RUNNER_UID_BASE or value > RUNNER_UID_LIMIT:
         raise RuntimeError("sandbox UID state out of range")
     return value
 
@@ -132,8 +132,6 @@ def discover_next_uid() -> int:
             raise RuntimeError("too many workspaces to initialize UID state")
         value = parse_runner_uid(entry.read_bytes())
         next_uid = max(next_uid, value + 1)
-    if next_uid >= RUNNER_UID_LIMIT:
-        raise RuntimeError("sandbox UID space exhausted")
     return next_uid
 
 
@@ -158,6 +156,8 @@ def runner_identity(workdir: Path) -> tuple[int, int]:
         except FileNotFoundError:
             pass
         next_uid = read_uid_state() or discover_next_uid()
+        if next_uid >= RUNNER_UID_LIMIT:
+            raise RuntimeError("sandbox UID space exhausted")
         write_uid_state(next_uid + 1)
         with identity_file.open("x", encoding="ascii") as handle:
             handle.write(f"{next_uid}\n")
@@ -340,6 +340,26 @@ def runner_helper(uid: int, gid: int, command: list[str]) -> list[str]:
         "--",
         *command,
     ]
+
+
+def probe_runner(uid: int) -> None:
+    command = runner_helper(uid, uid, [
+        "python3", "/opt/sandbox/runner.py", "bash", "/dev/null", "2",
+    ])
+    try:
+        result = subprocess.run(
+            command,
+            env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+            cwd="/",
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError("cannot run sandbox startup probe") from exc
+    if result.returncode != 0:
+        raise RuntimeError(f"cannot start isolated runner with UID/GID {uid}; check the container ID map and seccomp")
 
 
 def wait_for_runner(pid: int, timeout: int) -> bool:
@@ -550,7 +570,7 @@ class SandboxHandler(BaseHTTPRequestHandler):
 
         auth = self.headers.get("Authorization", "")
         expected = f"Bearer {TOKEN}"
-        if not TOKEN or not hmac.compare_digest(auth, expected):
+        if not TOKEN or not auth.isascii() or not hmac.compare_digest(auth, expected):
             return self._send(401, {"error": "unauthorized"})
 
         try:
@@ -597,8 +617,8 @@ class SandboxServer(ThreadingHTTPServer):
 
 
 def main() -> None:
-    if not TOKEN:
-        raise SystemExit("SANDBOX_TOKEN is required")
+    if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", TOKEN):
+        raise SystemExit("SANDBOX_TOKEN must be a non-empty ASCII bearer token without whitespace")
     harden_server_process()
     require_runner_caps()
     WORKSPACES_ROOT.mkdir(parents=True, exist_ok=True)
@@ -612,9 +632,12 @@ def main() -> None:
     if not stat.S_ISDIR(state_stat.st_mode) or state_stat.st_uid != 0:
         raise SystemExit("sandbox identity directory must be owned by the coordinator")
     os.chmod(UID_STATE_ROOT, 0o700)
+    next_uid = read_uid_state() or discover_next_uid()
+    probe_uid = next_uid if next_uid < RUNNER_UID_LIMIT else RUNNER_UID_BASE
     with tempfile.TemporaryDirectory(prefix="acl-probe-", dir=UID_STATE_ROOT) as probe:
-        if not grant_workspace(Path(probe), RUNNER_UID_BASE):
-            raise SystemExit("workspace volume must support POSIX ACLs, use a Linux Docker named volume")
+        if not grant_workspace(Path(probe), probe_uid):
+            raise SystemExit("workspace volume must support POSIX ACLs and mapped runner IDs")
+    probe_runner(probe_uid)
     server = SandboxServer((BIND_HOST, BIND_PORT), SandboxHandler)
     server.serve_forever()
 

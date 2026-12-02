@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { Context, type ReplyContent, type StorageService } from '../src/contracts.ts';
+import { Context, type DeliveryRequest, type ReplyContent, type StorageService } from '../src/contracts.ts';
 import * as jobsPlugin from '../src/plugins/jobs/index.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import { createPlatformManager } from '../src/runtime/platform-manager.ts';
+import { createEffectDispatcher } from '../src/engine/effects.ts';
+import { openLedgerDb } from './ledger/ledger-test-utils.ts';
 
 /**
  * `ctx.jobs`：长任务 seam。
@@ -24,11 +25,15 @@ describe('ctx.jobs (long-running task seam)', () => {
     while (cleanups.length) await cleanups.pop()!();
   });
 
-  async function setup(config: jobsPlugin.JobsPluginConfig = {}) {
+  async function setup(config: jobsPlugin.JobsPluginConfig = {}, seed?: (db: ReturnType<typeof openLedgerDb>) => void) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-jobs-'));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     const sent: { adapterId: string; sessionId: string; content: ReplyContent }[] = [];
     const ctx = new Context();
+    const db = openLedgerDb();
+    cleanups.push(() => { db.close(); });
+    seed?.(db);
+    ctx.provide('storage', { db } as StorageService);
     await ctx.plugin(lifecyclePlugin, {
       dataDir: dir,
       safeMode: false,
@@ -54,9 +59,10 @@ describe('ctx.jobs (long-running task seam)', () => {
         sent.push({ adapterId: 'webchat', sessionId: `${target.chatType}:${target.targetId}`, content: content as ReplyContent });
       },
     });
-    await ctx.plugin(jobsPlugin, config);
+    const effects = createEffectDispatcher({ db, platform });
+    await ctx.plugin(jobsPlugin, { ...config, effects });
     cleanups.push(() => ctx.root.fiber.dispose());
-    return { ctx, sent };
+    return { ctx, db, platform, sent };
   }
 
   const waitFor = async (fn: () => boolean, timeoutMs = 2000) => {
@@ -290,39 +296,76 @@ describe('ctx.jobs (long-running task seam)', () => {
   });
 
   it('P5.2: job result delivery uses a persistent idempotent ledger and retries once', async () => {
-    const db = new Database(':memory:');
-    const ctx = new Context();
-    let attempts = 0;
-    ctx.provide('storage', { db } as unknown as StorageService);
-    ctx.provide('platform', {
-      async deliverToSession() {
-        attempts += 1;
-        if (attempts === 1) {
-          return { ok: false, error: 'temporary network failure' };
-        }
-        return { ok: true, messageId: 'm-1', degraded: [] };
-      },
-    } as never);
-    await ctx.plugin(jobsPlugin, {});
-    cleanups.push(() => ctx.root.fiber.dispose());
-    cleanups.push(() => {
-      db.close();
-    });
+    const { ctx, db, platform, sent } = await setup();
+    const deliver = platform.deliver.bind(platform);
+    const requests: DeliveryRequest[] = [];
+    const keys: string[] = [];
+    platform.deliver = (request) => {
+      requests.push(request);
+      const row = db.prepare('SELECT idempotency_key FROM effect_outbox').get() as { idempotency_key: string };
+      keys.push(row.idempotency_key);
+      if (requests.length !== 1) return deliver(request);
+      return Promise.resolve({
+        ok: false, error: 'adapter unavailable', adapterId: 'onebot', endpoint: 'onebot:group:9',
+        scopeKey: request.scopeKey, degraded: [], latencyMs: 0,
+      });
+    };
 
     ctx.jobs.start({
       kind: 'report',
       label: '幂等投递',
-      owner: 'group:9',
+      owner: 'onebot:group:9',
       async run() {
         return 'done';
       },
       deliver: () => '结果',
     });
 
-    await waitFor(() => attempts === 2);
+    await waitFor(() => sent.length === 1);
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toMatchObject({ scopeKey: 'qq:group:9', adapterId: 'onebot' });
+    expect(requests[0]).toEqual(requests[1]);
+    expect(keys[0]).toEqual(keys[1]);
     const row = db
-      .prepare('SELECT status FROM job_deliveries')
-      .get() as { status: string } | undefined;
-    expect(row?.status).toBe('delivered');
+      .prepare('SELECT status, atom_id FROM effect_outbox')
+      .get();
+    expect(row).toEqual({ status: 'delivered', atom_id: null });
+    expect(db.prepare('SELECT 1 FROM atoms LIMIT 1').get()).toBeUndefined();
+    expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'job_deliveries'").get()).toBeUndefined();
+  });
+
+  it('does not retry when an adapter might have sent part of the result', async () => {
+    const { ctx, db, platform } = await setup();
+    let attempts = 0;
+    platform.registerAdapter({
+      id: 'partial', network: 'qq', capabilities: platform.listAdapters()[0]!.capabilities,
+      async send() {
+        attempts += 1;
+        throw new Error('ack timed out');
+      },
+    });
+    ctx.jobs.start({
+      kind: 'report', label: 'partial delivery', ownerScopeKey: 'qq:group:9', ownerAdapterId: 'partial',
+      async run() {}, deliver: () => '结果',
+    });
+    await waitFor(() => attempts > 0);
+    await new Promise((resolve) => setTimeout(resolve, 330));
+    expect(attempts).toBe(1);
+    expect(db.prepare('SELECT status FROM effect_outbox').get()).toEqual({ status: 'delivery_unknown' });
+  });
+
+  it('bounds historical job delivery rows and expires them even with no new work', async () => {
+    const { db } = await setup({ maxTerminalRecords: 2, terminalRetentionMs: 250 }, (db) => {
+      db.exec(`CREATE TABLE job_deliveries (idempotency_key TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at INTEGER NOT NULL)`);
+      const insert = db.prepare("INSERT INTO job_deliveries VALUES (?, 'delivered', ?)");
+      const now = Date.now();
+      insert.run('old', now - 1000);
+      insert.run('a', now - 3);
+      insert.run('b', now - 2);
+      insert.run('c', now - 1);
+    });
+    const keys = db.prepare('SELECT idempotency_key FROM job_deliveries ORDER BY idempotency_key').pluck();
+    expect(keys.all()).toEqual(['b', 'c']);
+    await waitFor(() => keys.all().length === 0);
   });
 });

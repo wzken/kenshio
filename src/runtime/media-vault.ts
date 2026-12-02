@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { Database } from 'better-sqlite3';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import * as sqliteVec from 'sqlite-vec';
+import { raceWithSignal } from '../engine/timeout.ts';
 import {
   MEDIA_BUNDLE_MANIFEST,
   MEDIA_VEC_TABLE,
@@ -250,6 +251,8 @@ function tableExists(db: Database, name: string): boolean {
 }
 
 export interface ScopedMediaVault extends MediaVault {
+  /** 为 Studio 的跨作用域查询预计算一次向量，null 表示仅走 FTS。 */
+  embedQueryText(text: string | undefined): Promise<Float32Array | null>;
   get(sha256: string, scopeKey?: string): MediaAsset | undefined;
   enrich(
     input: MediaEnrichOptions & { scopeKey?: string },
@@ -395,30 +398,33 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
   }
 
   /** 把一条资产（图文混合优先，缺失时回退文本）写入 `vec_media`；任何失败都只降级，不影响主链。 */
-  async function writeVector(row: MediaRow): Promise<void> {
+  async function writeVector(row: MediaRow, signal?: AbortSignal): Promise<void> {
     if (!embedder && !documentEmbedder) return;
     const payload = searchableText(row).trim();
     let vector: Float32Array | null = null;
     if (documentEmbedder && (row.kind === 'image' || payload)) {
       try {
-        vector = await documentEmbedder({
+        vector = await raceWithSignal(documentEmbedder({
           text: payload,
           kind: row.kind as MediaKind,
           mime: row.mime,
           sha256: row.sha256,
           blobPath: blobPath(row.sha256, row.ext),
-        });
+        }), signal);
       } catch {
+        signal?.throwIfAborted();
         vector = null;
       }
     }
     if (!vector && embedder && payload) {
       try {
-        vector = await embedder(payload);
+        vector = await raceWithSignal(embedder(payload), signal);
       } catch {
+        signal?.throwIfAborted();
         return;
       }
     }
+    signal?.throwIfAborted();
     if (!vector || vector.length === 0) return;
     // 首次写入用真实向量维度建表：MRL 模型的实际输出长度才是 vec0 的正确维度。
     if (!tableExists(db, MEDIA_VEC_TABLE)) embedDim = vector.length;
@@ -880,6 +886,8 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     },
 
     async enrich(input: MediaEnrichOptions): Promise<MediaEnrichOutcome> {
+      const { signal } = input;
+      signal?.throwIfAborted();
       const requestedScope = (input as MediaEnrichOptions & { scopeKey?: string }).scopeKey;
       let scopeKey: string | undefined;
       if (requestedScope) {
@@ -903,14 +911,18 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
           ? Boolean(row.caption || row.ocr_text || row.enriched_text)
           : Boolean(row.transcript || row.enriched_text));
       if (cached) {
-        backfillAtoms(row, { atomId: input.atomId, atomSeq: input.atomSeq });
+        if (input.backfillAtoms !== false) backfillAtoms(row, { atomId: input.atomId, atomSeq: input.atomSeq });
         return { asset: toAsset(pullRow(row.seq)), cached: true, tokens: 0 };
       }
 
       const enricher = input.kind === 'vision' ? enrichers.vision : enrichers.asr;
       if (!enricher) throw new Error(`no ${input.kind} enricher configured`);
       const data = fs.readFileSync(blobPath(row.sha256, row.ext));
-      const result = await enricher({ asset: toAsset(row), data });
+      const result = await raceWithSignal<MediaVisionResult | MediaAsrResult>(
+        enricher({ asset: toAsset(row), data, signal }),
+        signal,
+      );
+      signal?.throwIfAborted();
 
       let caption = row.caption;
       let ocrText = row.ocr_text;
@@ -965,8 +977,8 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       const fresh = pullRow(row.seq);
       indexMedia(fresh);
       applyMemeIntake(fresh);
-      await writeVector(pullRow(row.seq));
-      backfillAtoms(pullRow(row.seq), { atomId: input.atomId, atomSeq: input.atomSeq });
+      if (input.backfillAtoms !== false) backfillAtoms(pullRow(row.seq), { atomId: input.atomId, atomSeq: input.atomSeq });
+      await writeVector(pullRow(row.seq), signal);
       return { asset: toAsset(pullRow(row.seq)), cached: false, tokens: 0 };
     },
 
@@ -983,18 +995,11 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
         .map(toAsset);
     },
 
+    embedQueryText,
+
     async searchHybrid(query: MediaSearchQuery): Promise<MediaAsset[]> {
-      const limit = Math.max(1, Math.floor(query.limit ?? 20));
       const embedding = query.embedding ?? (await embedQueryText(query.text));
-      return searchRows({
-        text: query.text,
-        moodTags: query.moodTags,
-        embedding,
-        limit: Math.max(limit * 4, 40),
-      })
-        .filter((row) => visible(row, query))
-        .slice(0, limit)
-        .map(toAsset);
+      return vault.search(embedding ? { ...query, embedding } : query);
     },
 
     searchMemes(query: MediaMemeQuery): MediaAsset[] {

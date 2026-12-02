@@ -541,6 +541,25 @@ describe('STUDIO-05 Media Vault API 契约', () => {
     expect(failedBody.enrichError).toContain('模型超时');
   });
 
+  it('STUDIO-05: 晋升 global 后用新 scope 重新富化同一个资产', async () => {
+    const vision = vi.fn(async () => ({ caption: '公共库新描述' }));
+    const { media, api } = setup({ enrichers: { vision } });
+    const asset = await putImage(media, png(61));
+    const response = await api.handle({
+      method: 'PATCH',
+      path: `/api/media/assets/${asset.sha256}`,
+      query: { scopeKey: SCOPE },
+      body: { scopeKey: 'global', reEnrich: true },
+    });
+    expect(response.status).toBe(200);
+    expect(response.body).toMatchObject({
+      reEnriched: true,
+      asset: { sha256: asset.sha256, scopeKey: 'global', visibility: 'public', caption: '公共库新描述' },
+    });
+    expect(media.get(asset.sha256, SCOPE)).toBeUndefined();
+    expect(vision).toHaveBeenCalledTimes(1);
+  });
+
   it('STUDIO-05: upload 直传 PNG、415/413、scopeKey=global 强制 public', async () => {
     const { media, api } = setup();
     const bytes = png(13);
@@ -732,10 +751,12 @@ describe('STUDIO-05 Media Vault API 契约', () => {
     expect(exported.body).toBeInstanceOf(Uint8Array);
   });
 
-  it('STUDIO-05: 管理员 all 视图的混合搜索遍历所有作用域', async () => {
+  it.each([true, false])('STUDIO-05: 全库搜索只嵌入一次并覆盖多作用域（有查询向量：%s）', async (hasVector) => {
+    const vector = new Float32Array([1, 0, 0, 0]);
+    const embedder = vi.fn(async (_query: string) => hasVector ? vector : null);
     const { media, api } = setup({
-      embedder: async () => new Float32Array([1, 0, 0, 0]),
-      documentEmbedder: async () => new Float32Array([1, 0, 0, 0]),
+      embedder,
+      documentEmbedder: async () => vector,
       dimension: 4,
     });
     const privateAsset = await media.put({
@@ -755,16 +776,19 @@ describe('STUDIO-05 Media Vault API 契约', () => {
       caption: '无双关词组素材',
     });
 
+    embedder.mockClear();
+    const query = hasVector ? '纯语义查询词' : '无双关词';
     const response = await api.handle({
       method: 'GET',
       path: '/api/media/assets',
-      query: { scopeKey: 'all', q: '纯语义查询词' },
+      query: { scopeKey: 'all', q: query },
     });
     expect(response.status).toBe(200);
     const shas = (response.body as { assets: Array<{ sha256: string }> }).assets.map(
       (asset) => asset.sha256,
     );
     expect(shas).toEqual(expect.arrayContaining([privateAsset.sha256, groupAsset.sha256]));
+    expect(embedder).toHaveBeenCalledExactlyOnceWith(query);
   });
 
   it('STUDIO-05: upload autoEnrich=1 富化成功，缺富化器只降级 enrichError', async () => {

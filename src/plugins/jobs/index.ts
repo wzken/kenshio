@@ -1,14 +1,17 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   Service,
   type Context,
+  type EffectDispatcher,
   type JobHandle,
   type JobEvent,
   type JobInfo,
   type JobService,
   type JobSpec,
   type JobStatus,
+  type KernelEffect,
   type PluginConfigSchema,
   type ReplyContent,
   type ScopeKey,
@@ -16,8 +19,7 @@ import {
 } from '../../contracts.ts';
 
 export const name = 'jobs';
-// 结果投递统一经平台枢纽（按 scopeKey/适配器动态寻址）
-export const inject: string[] = ['platform'];
+export const inject: string[] = ['platform', 'storage'];
 
 export const schema: PluginConfigSchema = {
   title: '后台任务（长任务）',
@@ -54,17 +56,12 @@ export interface JobsPluginConfig {
   terminalRetentionMs?: number;
 }
 
+type JobsPluginOptions = JobsPluginConfig & { effects: EffectDispatcher };
+
 const HARD_MAX_DURATION_MS = 30 * 60_000;
 const DELIVER_RETRY_MS = 300;
 const TERMINAL_RETENTION_MS = 24 * 60 * 60_000;
 const MAX_TERMINAL_RECORDS = 100;
-const DELIVERY_TABLE_DDL = `
-  CREATE TABLE IF NOT EXISTS job_deliveries (
-    idempotency_key TEXT PRIMARY KEY,
-    status TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-  )
-`;
 
 interface JobRecord {
   info: JobInfo;
@@ -94,13 +91,14 @@ class JobsServiceImpl extends Service implements JobService {
   private readonly terminalRetentionMs: number;
   private readonly records = new Map<string, JobRecord>();
   private readonly listeners = new Set<(event: JobEvent) => void>();
-  private readonly deliveredKeys = new Set<string>();
-  private deliveryTableReady = false;
+  private readonly effects: EffectDispatcher;
+  private disposed = false;
   private seq = 1;
 
-  constructor(ctx: Context, config: JobsPluginConfig = {}) {
+  constructor(ctx: Context, config: JobsPluginOptions) {
     super(ctx, 'jobs');
     this.ownerCtx = ctx;
+    this.effects = config.effects;
     const logs = ctx.get('logs') as { forPlugin(name: string): unknown } | undefined;
     this.log = logs?.forPlugin('jobs') as typeof this.log;
     this.maxJobs = Math.max(1, Math.floor(config.maxJobs ?? 32));
@@ -112,6 +110,7 @@ class JobsServiceImpl extends Service implements JobService {
     this.outputLimitChars = Math.max(256, Math.floor(config.outputLimitChars ?? 8192));
     this.maxTerminalRecords = Math.max(1, Math.floor(config.maxTerminalRecords ?? MAX_TERMINAL_RECORDS));
     this.terminalRetentionMs = Math.max(0, Math.floor(config.terminalRetentionMs ?? TERMINAL_RETENTION_MS));
+    this.scheduleDeliveryHistoryPrune();
 
     // 关机/卸载：先发 stop 信号，再统一清理（不等待业务方，避免拖死退出流程）
     ctx.on('bot/before-shutdown', async () => {
@@ -123,6 +122,7 @@ class JobsServiceImpl extends Service implements JobService {
       for (const record of this.records.values()) {
         if (!record.settled) this.settle(record, 'killed', { detail: '核心卸载' });
       }
+      this.disposed = true;
       this.records.clear();
     });
   }
@@ -277,60 +277,32 @@ class JobsServiceImpl extends Service implements JobService {
     }
   }
 
-  private deliveryDb() {
+  private scheduleDeliveryHistoryPrune(): void {
     const storage = this.ownerCtx.get('storage') as StorageService | undefined;
     const db = storage?.db;
-    if (!db) return undefined;
-    if (!this.deliveryTableReady) {
-      db.exec(DELIVERY_TABLE_DDL);
-      this.deliveryTableReady = true;
-    }
-    return db;
-  }
+    if (!db?.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'job_deliveries'").get()) return;
 
-  /**
-   * 统一幂等投递闸门：同一 job+终态只允许成功投递一次。
-   * 有 `ctx.storage` 时落插件私有表（重启/并发安全），否则退化为进程内键集。
-   */
-  private claimDelivery(key: string): boolean {
-    const db = this.deliveryDb();
-    if (!db) {
-      if (this.deliveredKeys.has(key)) return false;
-      this.deliveredKeys.add(key);
-      return true;
-    }
-    const row = db
-      .prepare('SELECT status FROM job_deliveries WHERE idempotency_key = ?')
-      .get(key) as { status: string } | undefined;
-    if (row?.status === 'delivered') return false;
-    db.prepare(
-      `INSERT INTO job_deliveries (idempotency_key, status, updated_at)
-       VALUES (?, 'sending', ?)
-       ON CONFLICT(idempotency_key) DO UPDATE SET status = 'sending', updated_at = excluded.updated_at`,
-    ).run(key, Date.now());
-    return true;
-  }
+    const prune = () => db.prepare(
+      `DELETE FROM job_deliveries
+       WHERE updated_at <= ? OR idempotency_key IN (
+         SELECT idempotency_key FROM job_deliveries
+         ORDER BY updated_at DESC, idempotency_key DESC LIMIT -1 OFFSET ?
+       )`,
+    ).run(Date.now() - this.terminalRetentionMs, this.maxTerminalRecords);
 
-  private markDeliveryDelivered(key: string): void {
-    const db = this.deliveryDb();
-    if (!db) {
-      this.deliveredKeys.add(key);
-      return;
-    }
-    db.prepare(
-      `INSERT INTO job_deliveries (idempotency_key, status, updated_at)
-       VALUES (?, 'delivered', ?)
-       ON CONFLICT(idempotency_key) DO UPDATE SET status = 'delivered', updated_at = excluded.updated_at`,
-    ).run(key, Date.now());
-  }
-
-  private releaseDelivery(key: string): void {
-    const db = this.deliveryDb();
-    if (!db) {
-      this.deliveredKeys.delete(key);
-      return;
-    }
-    db.prepare('DELETE FROM job_deliveries WHERE idempotency_key = ?').run(key);
+    prune();
+    if (!db.prepare('SELECT 1 FROM job_deliveries LIMIT 1').get()) return;
+    // Only databases with historical rows need scheduled pruning. New deliveries use the shared outbox.
+    const timer = setInterval(() => {
+      try {
+        prune();
+        if (!db.prepare('SELECT 1 FROM job_deliveries LIMIT 1').get()) clearInterval(timer);
+      } catch (error) {
+        this.log?.warn('清理后台任务投递历史失败', error);
+      }
+    }, Math.max(1, Math.min(this.terminalRetentionMs, 60 * 60_000)));
+    timer.unref?.();
+    this.ownerCtx.effect(() => () => clearInterval(timer));
   }
 
   private settle(
@@ -351,14 +323,16 @@ class JobsServiceImpl extends Service implements JobService {
     }
     this.emit({ type: 'settled', at: Date.now(), job: this.snapshot(record) });
     this.pruneSettled(Date.now());
-    this.deliverResult(record, status, extra);
+    void this.deliverResult(record, status, extra).catch((error: unknown) => {
+      this.log?.error('结果投递最终失败', error);
+    });
   }
 
-  private deliverResult(
+  private async deliverResult(
     record: JobRecord,
     status: JobStatus,
     extra: { value?: unknown; detail?: string },
-  ): void {
+  ): Promise<void> {
     const owner = record.info.owner;
     // 投递目标：owner（+ ownerAdapterId）或显式 ownerScopeKey，二者有一个即可。
     if ((!owner && !record.ownerScopeKey) || !record.deliver) return;
@@ -369,44 +343,35 @@ class JobsServiceImpl extends Service implements JobService {
       this.log?.error('deliver() 抛出异常', err);
       return;
     }
-    if (payload === undefined) return;
-    // 统一成 OutboundMessage：字符串结果也要按 { text } 投递，避免适配器拿到裸字符串。
-    const content: ReplyContent =
-      typeof payload === 'string' ? ({ text: payload } as ReplyContent) : payload;
-    const sendOnce = async (): Promise<void> => {
-      if (!this.claimDelivery(`${record.deliveryKey}:${status}`)) {
-        this.log?.info(`结果已投递过，跳过重复发送: ${record.info.id}`);
-        return;
-      }
-      const platform = this.ownerCtx.get('platform');
-      try {
-        if (!platform) throw new Error('平台枢纽未装配，后台任务结果无法投递');
-        // v2：按 scopeKey / ownerAdapterId 动态解析适配器，绝不再写死 onebot。
-        const receipt = record.ownerScopeKey
-          ? await platform.deliver({
-              scopeKey: record.ownerScopeKey,
-              content: content as unknown as Parameters<typeof platform.deliver>[0]['content'],
-              ...(record.ownerAdapterId ? { adapterId: record.ownerAdapterId } : {}),
-            })
-          : await platform.deliverToSession(record.ownerAdapterId ?? 'onebot', owner!, content);
-        if (!receipt.ok) throw new Error(receipt.error ?? '结果投递失败');
-        this.markDeliveryDelivered(`${record.deliveryKey}:${status}`);
-      } catch (err) {
-        this.releaseDelivery(`${record.deliveryKey}:${status}`);
-        throw err;
-      }
+    if (payload === undefined || this.disposed) return;
+    const platform = this.ownerCtx.get('platform');
+    if (!platform) throw new Error('平台枢纽未装配，后台任务结果无法投递');
+    let scopeKey = record.ownerScopeKey;
+    let adapterId = record.ownerAdapterId;
+    if (!scopeKey) {
+      if (!owner) return;
+      adapterId ??= 'onebot';
+      scopeKey = platform.scopeKeyForSession(adapterId, owner);
+    }
+    const effect: KernelEffect = {
+      type: 'message.deliver',
+      scopeKey,
+      adapterId,
+      content: typeof payload === 'string' ? { text: payload } : payload,
+      idempotencyKey: `${record.deliveryKey}:${status}`,
     };
-    const send = () =>
-      sendOnce().catch(async (err: unknown) => {
-        // 投递失败重试一次：结果不该因为一次网络抖动就丢失
-        this.log?.warn('结果投递失败，重试一次', err instanceof Error ? err.message : err);
-        await new Promise((resolve) => setTimeout(resolve, DELIVER_RETRY_MS));
-        await sendOnce().catch((e: unknown) => this.log?.error('结果投递最终失败', e));
-      });
-    void send();
+    const [first] = await this.effects.dispatch([effect]);
+    if (first?.ok) return;
+    // Only retry a receipt that confirms transport never started.
+    if (!first?.receipt || first.receipt.deliveryUnknown) throw new Error(first?.error ?? '结果投递失败');
+    this.log?.warn('结果投递失败，重试一次', first.error);
+    await delay(DELIVER_RETRY_MS, undefined, { ref: false });
+    if (this.disposed) return;
+    const [second] = await this.effects.dispatch([effect]);
+    if (!second?.ok) throw new Error(second?.error ?? '结果投递失败');
   }
 }
 
-export function apply(ctx: Context, config: JobsPluginConfig = {}): void {
+export function apply(ctx: Context, config: JobsPluginOptions): void {
   new JobsServiceImpl(ctx, config);
 }

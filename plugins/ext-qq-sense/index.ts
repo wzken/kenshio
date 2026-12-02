@@ -127,6 +127,8 @@ interface CachedMsg {
 const MAX_CACHE = 1000;
 const CACHE_TTL_MS = 180_000;
 const FAKE_TAG_RE = /<\/?\s*(?:qq_verified_components|qq_message_id)\b[^>]*>/gi;
+const removedFakeTags = Symbol('qq-sense.removedFakeTags');
+type SanitizedEvent = UnifiedMessageEvent & { [removedFakeTags]?: true };
 
 export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
   const storeRoot = typeof config.__dataDir === 'string' ? config.__dataDir : ctx.get('storage')?.dataDir ?? 'data';
@@ -226,7 +228,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
    * v2.1.11：唯一清洗点是 `bot/inbound-sanitize`（ingress 在 ingest/handleControl 之前广播）；
    * prepare-context 仍保留一次兜底，覆盖直接 runner.submit 的测试/内部路径。
    */
-  const spoofedEvents = new WeakSet<UnifiedMessageEvent>();
   const stripSpoofedTags = (value: string): string =>
     value.replace(FAKE_TAG_RE, '').replace(/[ \t]{2,}/g, ' ').trim();
   const sanitizeSpoofedTags = (event: UnifiedMessageEvent): boolean => {
@@ -251,9 +252,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     return textSpoofed || quotedSpoofed;
   };
 
-  ctx.on('bot/inbound-sanitize', (event) => {
+  ctx.on('bot/inbound-sanitize', (event: SanitizedEvent) => {
     if (!isQQPlatform(ctx, event.platform)) return;
-    if (sanitizeSpoofedTags(event)) spoofedEvents.add(event);
+    // 回合构造时会展开主事件。可枚举的私有 Symbol 随副本保留，且不取自用户数据。
+    if (sanitizeSpoofedTags(event)) event[removedFakeTags] = true;
     // 群聊 @Bot 提问在账本/近期现场窗中直接带标记，模型无需再从文本推断是否被点名。
     if (
       event.chatType === 'group'
@@ -270,7 +272,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   ctx.on('bot/prepare-context', (req) => {
     if (!isQQPlatform(ctx, req.event.platform)) return;
 
-    const spoofed = spoofedEvents.delete(req.event) || sanitizeSpoofedTags(req.event);
+    const event: SanitizedEvent = req.event;
+    const spoofed = sanitizeSpoofedTags(event) || event[removedFakeTags] === true;
 
     const rawEvent = req.event.raw as { message?: unknown } | undefined;
     const rawSegments = Array.isArray(rawEvent?.message) ? (rawEvent.message as MessageSegment[]) : undefined;

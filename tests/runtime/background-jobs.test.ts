@@ -11,6 +11,7 @@ import type {
   ScopeKey,
 } from '../../src/contracts.ts';
 import { startBackgroundJobs, type BackgroundJobs } from '../../src/runtime/background-jobs.ts';
+import { createEffectDispatcher } from '../../src/engine/effects.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
 /**
@@ -177,6 +178,53 @@ describe('W3-04 后台定时四件套', () => {
     ).map((row) => row.idempotency_key);
     expect(remaining).toEqual(['fresh-delivered', 'old-sending']);
     expect(deps.prune).toHaveBeenCalledTimes(1);
+  });
+
+  it('expires orphaned and uncertain transport claims, preserving active sends and reply compensation', async () => {
+    const db = makeDb();
+    let now = 1_000;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const effects = createEffectDispatcher({
+      db, now: () => now,
+      platform: { async deliver({ scopeKey, content }) {
+        if (content.text === 'active') await gate;
+        return {
+          ok: false, scopeKey, adapterId: 'onebot', endpoint: 'onebot:group:100',
+          degraded: [], latencyMs: 0, deliveryUnknown: true,
+        };
+      } },
+    });
+    const jobs = start(db, fakes(), {
+      now: () => now, outboxRetentionMs: 100,
+      intervals: { proactiveMs: 10_000, distillMs: 10_000, pruneMs: 10_000 },
+    });
+    const insert = db.prepare(`INSERT INTO effect_outbox(scope_key, idempotency_key, status, created_at, updated_at)
+      VALUES (?, ?, 'sending', ?, ?)`);
+    insert.run(SCOPE, 'ordinary-reply', now, now);
+    insert.run(SCOPE, 'message.deliver:orphan', now, now);
+    const transport = (idempotencyKey: string) => ({
+      type: 'message.deliver' as const, scopeKey: SCOPE, idempotencyKey, content: { text: idempotencyKey },
+    });
+    await effects.dispatch([transport('uncertain')]);
+    const pending = effects.dispatch([transport('active')]);
+    const states = db.prepare('SELECT status FROM effect_outbox ORDER BY status').pluck();
+    now += 50;
+    await jobs.runPrune();
+    expect(states.all()).toEqual(['delivery_unknown', 'sending', 'sending', 'sending']);
+
+    now += 51;
+    await jobs.runPrune();
+    expect(states.all()).toEqual(['sending', 'sending']);
+    expect((await effects.dispatch([transport('active')]))[0]).toMatchObject({ error: 'effect_in_flight' });
+
+    release();
+    await pending;
+    await jobs.runPrune();
+    expect(states.all()).toEqual(['delivery_unknown', 'sending']);
+    now += 101;
+    await jobs.runPrune();
+    expect(db.prepare('SELECT idempotency_key FROM effect_outbox').pluck().all()).toEqual(['ordinary-reply']);
   });
 
   it('P5.2: runPrune 三表裁剪（turn_traces 行数上限、proactive_feedback 与 inbound_dedupe TTL）', async () => {

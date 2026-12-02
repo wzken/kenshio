@@ -242,6 +242,7 @@ export async function submitScheduledPulseViaActor(
   job: ScheduledCronJob,
   run: () => Promise<void>,
   text = job.payload,
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const actor = ctx.get('actor') as
     | {
@@ -263,7 +264,7 @@ export async function submitScheduledPulseViaActor(
     meta: { source: 'ext-cron', action: job.action, ...(job.model?.uid ? { model: job.model } : {}) },
   };
 
-  const result = await actor.submit({ id: impulse.id, scopeKey, actorUid: 'ext-cron', impulse }, async () => {
+  const result = await actor.submit({ id: impulse.id, scopeKey, actorUid: 'ext-cron', impulse, signal }, async () => {
     await run();
   });
 

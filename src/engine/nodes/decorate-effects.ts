@@ -129,11 +129,12 @@ export function decorateReply(
   const forwardThreshold = Math.max(1, Math.floor(options.forwardThreshold ?? 1500));
 
   if (context.chatType === 'group' && content.length >= forwardThreshold) {
+    const text = `${prefix}${content}`;
     return {
-      segments: Object.freeze([content]),
+      segments: Object.freeze([text]),
       delaysMs: Object.freeze([0]),
       forward: true,
-      forwardNodes: Object.freeze([{ name: '合并转发', text: content }]),
+      forwardNodes: Object.freeze([{ name: '合并转发', text }]),
       ...(quote !== undefined ? { quote } : {}),
       ...(ats && ats.length > 0 ? { ats: Object.freeze([...ats]) } : {}),
     };

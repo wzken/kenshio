@@ -335,13 +335,13 @@ function getRecordRef(value: unknown): string | undefined {
 /**
  * OneBot record 段 → 入站语音：
  * 1. 有 http(s) 直链且不是 .silk/.amr 时直接使用；
- * 2. 无直链或为 QQ 原生 SILK/AMR 时，优先调 `get_record` + `out_format: 'mp3'` 转码；
+ * 2. 无直链或为 QQ 原生 SILK/AMR 时，延迟到回合门控通过后调用 `get_record` 转码；
  * 3. 转码失败回退原链接，由媒体层识别编码后决定跳过转写（绝不阻断入站）。
  */
-async function resolveAudioMedia(
+function collectAudioMedia(
   segments: MessageSegment[],
-  getRecord?: (file: string) => Promise<unknown>,
-): Promise<InboundMedia[]> {
+  getRecord?: (file: string, signal: AbortSignal) => Promise<unknown>,
+): InboundMedia[] {
   const audios: InboundMedia[] = [];
   for (const seg of segments) {
     if (audios.length >= MAX_AUDIO_PER_MESSAGE) break;
@@ -353,18 +353,26 @@ async function resolveAudioMedia(
     const ext = audioExtOf(directUrl ?? fileRef ?? urlRef);
     const needsConversion = !directUrl || ext === 'silk' || ext === 'amr';
 
-    let media: InboundMedia | undefined;
+    const original = directUrl ? { url: directUrl, ...(ext ? { ext } : {}) } : audioFromRef(fileRef) ?? audioFromRef(urlRef);
     const sourceRef = fileRef || urlRef;
-    if (needsConversion && getRecord && sourceRef) {
-      try {
-        media = audioFromRef(getRecordRef(await getRecord(sourceRef)));
-      } catch {
-        // get_record 不支持/超时：回退原链接或跳过
-      }
+    if (needsConversion && getRecord && sourceRef && !original?.data) {
+      audios.push({
+        ...(original ?? { ext: 'mp3' }),
+        async resolve(signal) {
+          signal.throwIfAborted();
+          try {
+            const converted = await getRecord(sourceRef, signal);
+            signal.throwIfAborted();
+            return audioFromRef(getRecordRef(converted));
+          } catch {
+            signal.throwIfAborted();
+            return undefined;
+          }
+        },
+      });
+    } else if (original) {
+      audios.push(original);
     }
-    if (!media && directUrl) media = { url: directUrl, ...(ext ? { ext } : {}) };
-    if (!media) media = audioFromRef(fileRef) ?? audioFromRef(urlRef);
-    if (media) audios.push(media);
   }
   return audios;
 }
@@ -432,6 +440,23 @@ function extractImagesFromSegments(
   return images;
 }
 
+function extractReferenceImages(segments: MessageSegment[], limit: number): string[] {
+  const images: string[] = [];
+  for (const { type, data } of segments) {
+    if (type !== 'image' && type !== 'mface') continue;
+    const url = extractHttpImageUrl(data.url) ?? extractHttpImageUrl(data.file);
+    if (url) {
+      images.push(url);
+    } else if (type === 'image' && typeof data.file === 'string') {
+      const file = data.file.trim();
+      // 仅将不含路径分隔符、URI 语法或转义字符的 ID 传给 get_image。
+      if (/^[A-Za-z0-9_-]{1,240}(?:\.[A-Za-z0-9]{1,12})?$/.test(file)) images.push(file);
+    }
+    if (images.length >= limit) break;
+  }
+  return images;
+}
+
 function normalizeSenderRole(role?: string): 'owner' | 'admin' | 'member' | undefined {
   if (role === 'owner' || role === 'admin' || role === 'member') return role;
   return undefined;
@@ -444,7 +469,7 @@ export async function normalizeOneBotMessage(params: {
   isBotMessageId?: (messageId: string) => boolean;
   getGroupName?: (groupId: string) => Promise<string | undefined>;
   /** OneBot 扩展动作 get_record（out_format: mp3）；用于 SILK/AMR 转码。 */
-  getRecord?: (file: string) => Promise<unknown>;
+  getRecord?: (file: string, signal: AbortSignal) => Promise<unknown>;
   replyFn: (content: ReplyContent) => Promise<void>;
 }): Promise<UnifiedMessageEvent> {
   const { raw, getGroupName, replyFn } = params;
@@ -475,7 +500,7 @@ export async function normalizeOneBotMessage(params: {
     .filter(Boolean)
     .join(' ');
   const images = extractImagesFromSegments(segments, MAX_QUOTE_IMAGES);
-  const audios = await resolveAudioMedia(segments, params.getRecord);
+  const audios = collectAudioMedia(segments, params.getRecord);
   const mentionsAll = segments.some(
     (seg) => seg.type === 'at' && String(seg.data.qq ?? '').trim() === 'all',
   );
@@ -545,7 +570,7 @@ export function resolveReplyFromRaw(
     .filter(Boolean)
     .join(' ')
     .trim();
-  const images = extractImagesFromSegments(segments, 2).map((item) => item.url!).filter(Boolean);
+  const images = extractReferenceImages(segments, 2);
   const flags: string[] = [];
   if (segments.some((seg) => seg.type === 'record')) flags.push('语音');
   if (segments.some((seg) => seg.type === 'file')) flags.push('文件');
@@ -596,7 +621,7 @@ function forwardNodeOf(input: unknown): ResolvedForwardNode | undefined {
   const senderName = String(
     sender?.card ?? sender?.nickname ?? data.nickname ?? data.name ?? sender?.user_id ?? data.user_id ?? '',
   ).trim() || undefined;
-  const images = extractImagesFromSegments(segments, 2).map((item) => item.url!).filter(Boolean);
+  const images = extractReferenceImages(segments, 2);
   const flags: string[] = [];
   if (segments.some((seg) => seg.type === 'record')) flags.push('语音');
   if (segments.some((seg) => seg.type === 'file')) flags.push('文件');

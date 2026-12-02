@@ -180,7 +180,6 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
 
   await ctx.plugin(llmRouterPlugin, { ...sanitizeSavedCoreConfig(saved['llm-router']?.config, llmRouterPlugin.schema), dataDir });
   await ctx.plugin(embedBuiltinPlugin, { ...sanitizeSavedCoreConfig(saved['embed-builtin']?.config, embedBuiltinPlugin.schema), dataDir });
-  await ctx.plugin(jobsPlugin, { ...sanitizeSavedCoreConfig(saved.jobs?.config, jobsPlugin.schema) });
 
   const llm = ctx.get('llm');
 
@@ -262,6 +261,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   const actor = createActorScheduler();
   ctx.provide('actor', actor);
   const effects = createEffectDispatcher({ db, platform, personas: cognitive.personas });
+  await ctx.plugin(jobsPlugin, { ...sanitizeSavedCoreConfig(saved.jobs?.config, jobsPlugin.schema), effects });
   const tools = createBuiltinToolRegistry({
     db,
     privacy: cognitive.privacy,

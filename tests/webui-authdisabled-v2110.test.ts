@@ -50,6 +50,9 @@ describe('AUTH-V2110 authDisabled 集中式 fail-closed', () => {
     ['ext-maintenance', '/diagnostics'],
     ['ext-knowledge-base', '/search'],
     ['ext-knowledge-base', '/test-search'],
+    ['ext-webchat', '/file'],
+    ['ext-webchat', '/sessions'],
+    ['ext-webchat', '/stream/private:session'],
   ];
 
   async function setup(opts: { authDisabled: boolean }) {
@@ -194,6 +197,9 @@ describe('AUTH-V2110 authDisabled 集中式 fail-closed', () => {
     for (const [plugin, subPath] of sensitiveReads) {
       const res = await fetch(`${baseUrl}/api/ext/${plugin}${subPath}`, { headers: headers() });
       expect(res.status, `GET ${plugin}${subPath}`).toBe(200);
+      if (plugin === 'ext-webchat') {
+        expect((await fetch(`${baseUrl}/api/ext/${plugin}${subPath}`)).status).toBe(401);
+      }
     }
   });
 

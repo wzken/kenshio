@@ -242,6 +242,9 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           const scopeKey = text(request.query?.scopeKey);
           // 作用域口径：`global` 是字面作用域，`all`/空表示全库（Studio 已登录会话）。
           // 具体 scopeKey 时统一走 `scope_key + visibility` 双条件，不只看 scope_key。
+          if (scopeKey && scopeKey !== 'all' && scopeKey !== 'global' && !SAFE_SCOPE_KEY_RE.test(scopeKey)) {
+            return error(400, 'invalid scopeKey');
+          }
           const scopeFilter = scopedReadFilter(scopeKey);
           const scopeConditions: string[] = scopeFilter ? [scopeFilter.sql] : [];
           const scopeBinds: string[] = scopeFilter ? [...scopeFilter.binds] : [];
@@ -291,22 +294,19 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
                       .prepare('SELECT DISTINCT scope_key FROM media_assets ORDER BY scope_key LIMIT 200')
                       .all() as Array<{ scope_key: string }>
                   ).map((row) => row.scope_key);
-              const batches = await Promise.all(
-                searchScopes.map(async (effectiveScope) => {
-                  const [network, chatType] = effectiveScope.split(':');
-                  return media.searchHybrid({
-                    text: q,
-                    scopeKey: effectiveScope as ScopeKey,
-                    visibility: chatType === 'private' ? 'private' : 'group_shared',
-                    viewer: {
-                      scopeKey: effectiveScope as ScopeKey,
-                      network: network ?? 'qq',
-                      chatType: (chatType ?? 'group') as 'group' | 'private',
-                    },
-                    limit: MAX_LIST_LIMIT,
-                  });
-                }),
-              );
+              const embedding = searchScopes.length > 0 ? await media.embedQueryText(q) : null;
+              const batches = searchScopes.map((effectiveScope) => {
+                const network = effectiveScope.split(':', 1)[0]!;
+                const chatType = effectiveScope.includes(':private:') ? 'private' : 'group';
+                return media.search({
+                  text: q,
+                  ...(embedding ? { embedding } : {}),
+                  scopeKey: effectiveScope as ScopeKey,
+                  visibility: chatType === 'private' ? 'private' : 'group_shared',
+                  viewer: { scopeKey: effectiveScope as ScopeKey, network, chatType },
+                  limit: MAX_LIST_LIMIT,
+                });
+              });
               // 混合检索内部按 isScopeReadable（含 global/public）取候选；本接口的
               // 作用域视图要求"同作用域 + 可见性自洽"，因此在返回前再按同一段
               // 双条件过滤，保证与 LIKE 兜底/主查询结果集完全一致。
@@ -515,7 +515,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
                 sha256: sha,
                 kind,
                 force: true,
-                scopeKey,
+                scopeKey: updated.scopeKey,
               });
               updated = outcome.asset;
               reEnriched = true;

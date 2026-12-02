@@ -321,6 +321,47 @@ describe('MEDIA-02 一次富化全局复用', () => {
     expect(searchAtomsFts(db, '拿铁').map((hit: { seq: number }) => hit.seq)).toContain(seq);
   });
 
+  it('drops late results from a non-cooperative enricher after cancellation', async () => {
+    const deferred = Promise.withResolvers<{ caption: string; ocrText: string }>();
+    const vision = vi.fn(() => deferred.promise);
+    const { db, vault } = setup({ enrichers: { vision } });
+    const data = png(89);
+    const digest = sha256(data);
+    seedAtom(db, { id: 'atom-cancel', content: '图片', mediaSha256: digest });
+    await vault.put({ data, ext: 'png', scopeKey: SCOPE as PrivacyViewer['scopeKey'], visibility: 'group_shared', sourceAtomId: 'atom-cancel' });
+    const controller = new AbortController();
+    const reason = new Error('caller cancelled');
+    const result = vault.enrich({ sha256: digest, kind: 'vision', signal: controller.signal });
+    expect(vision).toHaveBeenCalledWith(expect.objectContaining({ signal: controller.signal }));
+    controller.abort(reason);
+    await expect(result).rejects.toBe(reason);
+    deferred.resolve({ caption: 'late caption', ocrText: 'lateocr' });
+    await deferred.promise;
+
+    expect(vault.get(digest)?.enrichedText).toBeUndefined();
+    expect(db.prepare('SELECT enriched_text FROM atoms WHERE id = ?').get('atom-cancel')).toEqual({ enriched_text: null });
+    expect(searchAtomsFts(db, 'lateocr')).toEqual([]);
+  });
+
+  it('defers atom writes for both fresh and cached inbound enrichment', async () => {
+    const vision = vi.fn(async () => ({ caption: 'fresh caption', ocrText: 'heldocr' }));
+    const { db, vault } = setup({ enrichers: { vision } });
+    const data = png(90);
+    const digest = sha256(data);
+    seedAtom(db, { id: 'atom-fresh', content: '图片', mediaSha256: digest });
+    seedAtom(db, { id: 'atom-cached', content: '另一张图片', mediaSha256: digest });
+    await vault.put({ data, ext: 'png', scopeKey: SCOPE as PrivacyViewer['scopeKey'], visibility: 'group_shared', sourceAtomId: 'atom-fresh' });
+
+    for (const [atomId, cached] of [['atom-fresh', false], ['atom-cached', true]] as const) {
+      const result = await vault.enrich({ sha256: digest, kind: 'vision', atomId, backfillAtoms: false });
+      expect(result.cached).toBe(cached);
+      expect(result.asset.enrichedText).toContain('heldocr');
+      expect(db.prepare('SELECT enriched_text FROM atoms WHERE id = ?').get(atomId)).toEqual({ enriched_text: null });
+    }
+    expect(vision).toHaveBeenCalledTimes(1);
+    expect(searchAtomsFts(db, 'heldocr')).toEqual([]);
+  });
+
   it('MEDIA-02: ASR 自动转写并进入媒体检索', async () => {
     const asr = vi.fn(async () => ({ transcript: '明天下午三点开会' }));
     const { db, vault } = setup({ enrichers: { asr } });
