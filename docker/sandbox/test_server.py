@@ -208,6 +208,38 @@ class RunnerTests(unittest.TestCase):
                          [b"socket", b"socketpair", b"io_uring_setup", b"setsid", b"setpgid"])
         library.seccomp_release.assert_called_once_with(123)
 
+    def test_local_seccomp_handles_python_file_open_and_realpath(self):
+        library = Mock()
+        library.seccomp_init.return_value = 456
+        resolved = {}
+
+        def resolve(name):
+            resolved.setdefault(name, len(resolved) + 1)
+            return resolved[name]
+
+        library.seccomp_syscall_resolve_name.side_effect = resolve
+        library.seccomp_rule_add.return_value = 0
+        library.seccomp_rule_add_array.return_value = 0
+        library.seccomp_load.return_value = 0
+        with patch.object(runner.ctypes, "CDLL", return_value=library):
+            runner.install_filter(local=True)
+        self.assertIn(b"readlink", resolved)
+        self.assertIn(b"readlinkat", resolved)
+        self.assertIn(b"flock", resolved)
+        self.assertIn(b"ioctl", resolved)
+        self.assertIn(b"openat2", resolved)
+        ioctl_calls = [
+            call.args for call in library.seccomp_rule_add.call_args_list
+            if call.args[2] == resolved[b"ioctl"]
+        ]
+        self.assertEqual(ioctl_calls, [(456, 0x00050000 | runner.errno.ENOTTY, resolved[b"ioctl"], 0)])
+        openat2_calls = [
+            call.args for call in library.seccomp_rule_add.call_args_list
+            if call.args[2] == resolved[b"openat2"]
+        ]
+        self.assertEqual(openat2_calls, [(456, 0x00050000 | runner.errno.ENOSYS, resolved[b"openat2"], 0)])
+        library.seccomp_release.assert_called_once_with(456)
+
     def test_seccomp_install_failure_fails_closed(self):
         library = Mock()
         library.seccomp_init.return_value = 123

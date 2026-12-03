@@ -19,15 +19,17 @@ class SeccompArgument(ctypes.Structure):
 # link creation are absent. Argument-sensitive operations are added separately.
 LOCAL_SYSCALLS = b"""
     access faccessat faccessat2 stat lstat fstat statx newfstatat statfs fstatfs
+    readlink readlinkat
     open openat close close_range read write readv writev pread64 pwrite64
-    preadv preadv2 pwritev pwritev2 lseek getdents64 getcwd chdir
+    preadv preadv2 pwritev pwritev2 lseek getdents getdents64 getcwd chdir fchdir
     dup dup2 dup3 pipe pipe2 poll ppoll select pselect6 epoll_create1
-    epoll_ctl epoll_wait epoll_pwait eventfd2
-    mkdir mkdirat rmdir unlink unlinkat rename renameat renameat2
-    truncate ftruncate fsync fdatasync umask sendfile copy_file_range
+    epoll_ctl epoll_wait epoll_pwait eventfd2 flock
+    mkdir mkdirat rmdir unlink unlinkat rename renameat renameat2 utimensat
+    truncate ftruncate fsync fdatasync umask sendfile copy_file_range fadvise64
     brk mmap mprotect munmap madvise mremap msync mincore
     futex getrandom getpid getppid gettid getpgrp getuid geteuid
     getgid getegid getgroups getresuid getresgid getcpu uname times sysinfo
+    sched_getaffinity
     rt_sigaction rt_sigprocmask rt_sigpending rt_sigtimedwait rt_sigsuspend
     rt_sigreturn sigaltstack
     arch_prctl set_tid_address set_robust_list rseq membarrier
@@ -80,15 +82,29 @@ def install_filter(local: bool = False) -> None:
                 | 0x013C0000  # SYSVSEM, SETTLS, PARENT_SETTID, CHILD_CLEARTID, CHILD_SETTID.
             )
             allow_argument(b"clone", 0, 7, 0xFFFFFFFFFFFFFFFF ^ clone_flags)
-            for name in (b"prlimit64", b"getpgid", b"getsid", b"sched_getaffinity"):
+            for name in (b"prlimit64", b"getpgid", b"getsid"):
                 allow_argument(name, 0, 4, 0)  # Only this process, including for hard resource limits.
             # fcntl commands for dup, descriptor flags, and file status flags.
             for command in (0, 1, 2, 3, 4, 1030):
                 allow_argument(b"fcntl", 1, 4, command)
-            # glibc retries thread creation with clone on ENOSYS from clone3.
-            clone3 = library.seccomp_syscall_resolve_name(b"clone3")
-            if clone3 >= 0 and library.seccomp_rule_add(context, 0x00050000 | errno.ENOSYS, clone3, 0) != 0:
-                raise RuntimeError("cannot configure sandbox clone3 response")
+            # CPython's _Py_set_inheritable() calls ioctl(fd, FIOCLEX) and isatty() calls
+            # ioctl(fd, TCGETS). Returning ENOTTY blocks all device ioctls while allowing
+            # CPython to fall back cleanly to fcntl(F_SETFD, FD_CLOEXEC) instead of failing
+            # _Py_fopen_obj() with EPERM ("Operation not permitted").
+            ioctl_nr = library.seccomp_syscall_resolve_name(b"ioctl")
+            if ioctl_nr >= 0 and library.seccomp_rule_add(context, 0x00050000 | errno.ENOTTY, ioctl_nr, 0) != 0:
+                raise RuntimeError("cannot configure sandbox ioctl response")
+            # glibc retries thread creation with clone on ENOSYS from clone3;
+            # similarly libraries fall back from openat2 on ENOSYS.
+            for fallback_name in (b"clone3", b"openat2"):
+                fallback_nr = library.seccomp_syscall_resolve_name(fallback_name)
+                if fallback_nr >= 0 and library.seccomp_rule_add(context, 0x00050000 | errno.ENOSYS, fallback_nr, 0) != 0:
+                    raise RuntimeError(f"cannot configure sandbox {fallback_name!r} response")
+            # Read-only xattr probes (cp / shutil.copy2) expect EOPNOTSUPP instead of EPERM.
+            for xattr_name in (b"getxattr", b"lgetxattr", b"fgetxattr", b"listxattr", b"llistxattr", b"flistxattr"):
+                xattr_nr = library.seccomp_syscall_resolve_name(xattr_name)
+                if xattr_nr >= 0 and library.seccomp_rule_add(context, 0x00050000 | errno.EOPNOTSUPP, xattr_nr, 0) != 0:
+                    raise RuntimeError(f"cannot configure sandbox {xattr_name!r} response")
         else:
             for name in BLOCKED_SYSCALLS:
                 syscall = library.seccomp_syscall_resolve_name(name)
@@ -170,12 +186,12 @@ def install_landlock(workspace_fd, scratch, script):
     try:
         # Every other path, including parent workspaces, application data,
         # /proc, and /dev/shm, remains outside the filesystem allowlist.
-        for path in ("/usr/bin", "/bin", "/usr/lib", "/lib", "/lib64", "/usr/lib64"):
+        for path in ("/usr/bin", "/bin", "/usr/lib", "/lib", "/lib64", "/usr/lib64", "/usr/local/lib"):
             add_path(path, execute | read_file | read_dir, optional=True)
         for path in ("/usr/share/fonts", "/usr/share/fontconfig", "/usr/share/kenshio", "/usr/share/zoneinfo",
                      "/usr/share/locale", "/etc/fonts", "/var/cache/fontconfig"):
             add_path(path, read_file | read_dir, optional=True)
-        for path in ("/etc/ld.so.cache", "/dev/urandom", "/dev/random"):
+        for path in ("/etc/ld.so.cache", "/etc/localtime", "/dev/urandom", "/dev/random"):
             add_path(path, read_file, optional=True)
         add_path("/dev/null", read_file | write_file | truncate)
         regular_files = read_file | read_dir | write_file | remove_dir | remove_file | make_dir | make_reg | refer | truncate
