@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Code2,
   Copy,
+  Download,
   FileJson,
   LayoutGrid,
   Lock,
@@ -33,7 +34,7 @@ import {
   Modal,
   Switch,
 } from '../components/ui/coss';
-import { api, cn, formatTimeShort } from '../lib/utils';
+import { api, authHeaders, cn, formatTimeShort } from '../lib/utils';
 import type { ConfigFileMeta, LogEntry, ModelsPayload, PluginConfigSchema, PluginItem } from '../types';
 import { ConfigVisualEditor } from './ConfigVisualEditors';
 import { PluginSchemaFields } from './PluginsView';
@@ -1079,6 +1080,34 @@ function LogsConsole({
     }
   };
 
+  const [exportingLogs, setExportingLogs] = React.useState(false);
+
+  const handleExportLogs = async () => {
+    setExportingLogs(true);
+    try {
+      const res = await fetch('/api/logs/export?days=7', {
+        credentials: 'same-origin',
+        headers: authHeaders(),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const disposition = res.headers.get('content-disposition') ?? '';
+      const match = /filename="?([^";]+)"?/i.exec(disposition);
+      const filename = match?.[1] || `kenshio-logs-${new Date().toISOString().slice(0, 10)}.zip`;
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('已导出近 7 天脱敏日志与诊断包', 'success');
+    } catch {
+      showToast('导出日志诊断包失败，请确认登录状态后重试', 'error');
+    } finally {
+      setExportingLogs(false);
+    }
+  };
+
   const handleCopyLogs = async () => {
     if (filteredLogs.length === 0) {
       showToast('当前视图没有可复制的日志', 'info');
@@ -1156,6 +1185,15 @@ function LogsConsole({
           <Button variant="outline" size="xs" onClick={() => void handleCopyLogs()}>
             {copied ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
             复制当前日志
+          </Button>
+          <Button
+            variant="outline"
+            size="xs"
+            loading={exportingLogs}
+            onClick={() => void handleExportLogs()}
+          >
+            <Download className="size-3.5" />
+            导出诊断包
           </Button>
           <Button
             variant="outline"

@@ -26,6 +26,12 @@ interface EvolutionSnapshot {
   decidedAt: number;
 }
 
+type PersonaDeletionStore = PersonaStore & {
+  delete(id: string, options?: { force?: boolean }):
+    | { ok: true; id: string; affectedSessions: number; deletedEvolutions: number }
+    | { ok: false; code: string; error: string; affectedSessions: number };
+};
+
 interface PersonaBinding {
   scopeKey: string;
   personaId: string;
@@ -485,10 +491,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     view: 'persona-center',
   });
 
-  const route = (method: string, subPath: string, handler: (req: WebuiRequest) => unknown): void => {
+  const route = (method: string, subPath: string, handler: (req: WebuiRequest, res: WebuiResponse) => unknown): void => {
     webui.registerRoute(name, method, subPath, async (req, res: WebuiResponse) => {
       try {
-        return await handler(req);
+        return await handler(req, res);
       } catch (error) {
         log.error('人格演化路由失败', error);
         const message = '人格演化操作失败，请稍后重试；若持续失败请查看服务端日志。';
@@ -640,6 +646,35 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : '保存人格失败，请稍后重试。' };
     }
+  });
+
+  route('DELETE', '/personas/:id', (req, res) => {
+    const reject = (status: number, result: Record<string, unknown>): unknown => {
+      if (res?.writeHead) {
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end?.(JSON.stringify(result));
+        return;
+      }
+      return result;
+    };
+    const personaStore = store() as PersonaDeletionStore | undefined;
+    if (!personaStore || typeof personaStore.delete !== 'function') {
+      return reject(503, { ok: false, error: '人格仓库未就绪，无法确认会话绑定，已拒绝删除。' });
+    }
+    const id = String(req.params?.id ?? '').trim();
+    if (!id) return reject(400, { ok: false, code: 'invalid_id', error: '缺少人格 ID。', affectedSessions: 0 });
+    const queryForce = req.query?.force;
+    const bodyForce = req.body?.force;
+    if ((queryForce !== undefined && queryForce !== '1') || (bodyForce !== undefined && typeof bodyForce !== 'boolean')) {
+      return reject(400, { ok: false, error: 'force 查询参数仅支持 1，正文 force 必须是布尔值。' });
+    }
+    const result = personaStore.delete(id, { force: queryForce === '1' || bodyForce === true });
+    if (!result.ok) return reject(result.code === 'not_found' ? 404 : result.code === 'invalid_id' ? 400 : 409, result);
+    bindings = bindings.filter((binding) => binding.personaId !== id);
+    snapshots = snapshots.filter((snapshot) => snapshot.personaId !== id);
+    saveBindings();
+    saveSnapshots();
+    return { ...result, message: `已删除人格，解绑 ${result.affectedSessions} 个会话并删除 ${result.deletedEvolutions} 条演化记录。` };
   });
 
   route('POST', '/personas/bind', (req) => {

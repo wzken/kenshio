@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { AlertTriangle, Blocks, ChevronRight, History, RefreshCw, RotateCcw, Save, Search, Settings2 } from 'lucide-react';
-import { Badge, Button, EmptyState, Input, Modal, SchemaForm, Switch } from '../components/ui/coss';
+import { Badge, Button, EmptyState, Input, Modal, SchemaForm, Select, Switch } from '../components/ui/coss';
 import { api, errorCopy } from '../lib/utils';
 import { resolveExtensionIcon } from '../navigation';
 import { CommandToolsPanel } from './CommandToolsPanel';
@@ -49,6 +49,9 @@ export function PluginsView({
   const [configPlugin, setConfigPlugin] = React.useState<PluginItem | null>(null);
   const [configDraft, setConfigDraft] = React.useState<Record<string, unknown>>({});
   const [savingConfig, setSavingConfig] = React.useState(false);
+  const [defaultLogLevel, setDefaultLogLevel] = React.useState('info');
+  const [logLevels, setLogLevels] = React.useState<Record<string, string>>({});
+  const [savingLogLevel, setSavingLogLevel] = React.useState(false);
   const [snapshotPlugin, setSnapshotPlugin] = React.useState<PluginItem | null>(null);
   const [snapshots, setSnapshots] = React.useState<string[]>([]);
   const [snapshotLoading, setSnapshotLoading] = React.useState(false);
@@ -56,10 +59,42 @@ export function PluginsView({
   const [pendingRollback, setPendingRollback] = React.useState<string | null>(null);
   const snapshotRequest = React.useRef(0);
 
+  const loadLogLevels = React.useCallback(async () => {
+    try {
+      const data = await api<{ defaultLevel?: string; levels?: Record<string, string> }>('GET', '/api/logs/levels');
+      if (data.defaultLevel) setDefaultLogLevel(data.defaultLevel);
+      setLogLevels(data.levels && typeof data.levels === 'object' ? data.levels : {});
+    } catch {
+      /* 日志级别接口不可用时保持默认 */
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadLogLevels();
+  }, [loadLogLevels]);
+
+  const updatePluginLogLevel = async (pluginName: string, nextValue: string) => {
+    setSavingLogLevel(true);
+    try {
+      const level = nextValue === '' ? null : nextValue;
+      const res = await api<{ levels?: Record<string, string> }>('PUT', '/api/logs/levels', { plugin: pluginName, level });
+      if (res.levels && typeof res.levels === 'object') setLogLevels(res.levels);
+      else await loadLogLevels();
+      showToast(level ? `已将 ${pluginName} 日志级别设为 ${level}（立即生效）` : `已将 ${pluginName} 日志级别恢复跟随全局`, 'success');
+    } catch (error) {
+      showToast(errorCopy('更新插件日志级别失败', '请稍后重试', error), 'error');
+    } finally {
+      setSavingLogLevel(false);
+    }
+  };
+
   const openConfig = React.useCallback((plugin: PluginItem) => {
     setConfigPlugin(plugin);
     setConfigDraft(structuredClone(plugin.config ?? {}));
-  }, []);
+    void loadLogLevels();
+  }, [loadLogLevels]);
+
+  const failedPlugins = React.useMemo(() => plugins.filter((plugin) => plugin.status === 'failed'), [plugins]);
 
   const filtered = plugins.filter((plugin) => {
     if (filter === 'user' && plugin.isCore) return false;
@@ -175,6 +210,36 @@ export function PluginsView({
           <Input inputSize="sm" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索插件名称或文件名" aria-label="搜索插件" className="pl-8" />
         </div>
       </div>
+      {failedPlugins.length > 0 && (
+        <section className="rounded-xl border border-amber-300/70 bg-amber-50/75 px-4 py-3 dark:border-amber-800/70 dark:bg-amber-950/30">
+          <div className="flex items-center gap-2 text-[13px] font-semibold text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>加载失败插件（{failedPlugins.length}）</span>
+          </div>
+          <div className="mt-2 divide-y divide-amber-200/70 dark:divide-amber-900/50">
+            {failedPlugins.map((plugin) => {
+              const target = plugin.file || plugin.id;
+              return (
+                <div key={target} className="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0 last:pb-0">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2 text-[13px] font-medium text-amber-950 dark:text-amber-100">
+                      <span>{plugin.schema?.title || plugin.name}</span>
+                      <span className="font-mono text-[12px] text-amber-700/80 dark:text-amber-300/80">{target}</span>
+                    </div>
+                    {plugin.error && <p className="mt-0.5 break-all text-[12px] text-amber-800 dark:text-amber-300">{plugin.error}</p>}
+                  </div>
+                  {!plugin.isCore && (
+                    <Button variant="outline" size="xs" disabled={busyKey === target} onClick={() => void operate(plugin, 'reload')}>
+                      <RefreshCw className="size-3.5" />
+                      重载
+                    </Button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
       {extPages.length > 0 && (
         <section className="space-y-2">
           <h2 className="kenshio-section-title">扩展工作台</h2>
@@ -210,7 +275,10 @@ export function PluginsView({
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
                     {plugin.hasPage && <Button variant="ghost" size="xs" onClick={() => onOpenExt(plugin.name)}>打开页面<ChevronRight className="size-3" /></Button>}
-                    {plugin.schema && <Button variant="ghost" size="xs" disabled={busy} onClick={() => openConfig(plugin)}><Settings2 className="size-3.5" />参数配置</Button>}
+                    <Button variant="ghost" size="xs" disabled={busy} onClick={() => openConfig(plugin)}>
+                      <Settings2 className="size-3.5" />
+                      {plugin.schema ? '参数配置' : '日志级别'}
+                    </Button>
                     {!plugin.isCore && <>
                       <Button variant="ghost" size="xs" disabled={busy || !plugin.enabled} onClick={() => void operate(plugin, 'reload')}><RefreshCw className="size-3.5" />热重载</Button>
                       <Button variant="ghost" size="xs" disabled={busy} onClick={() => void openSnapshots(plugin)}><History className="size-3.5" />历史快照</Button>
@@ -226,11 +294,41 @@ export function PluginsView({
         </section>
       )}
       <Modal open={Boolean(configPlugin)} onClose={() => !savingConfig && setConfigPlugin(null)} preventClose={savingConfig} size="lg"
-        title={`${configPlugin?.schema?.title || configPlugin?.name || ''} · 参数配置`}
-        description={configPlugin?.isCore ? '核心配置保存后需重启生效' : '保存后自动热重载生效'}
-        footer={<><Button variant="outline" size="sm" disabled={savingConfig} onClick={() => setConfigPlugin(null)}>取消</Button><Button size="sm" loading={savingConfig} disabled={configPlugin?.configHidden} onClick={() => void saveConfig()}><Save className="size-3.5" />保存并应用</Button></>}>
-        {configPlugin?.configHidden && <p className="text-[13px] text-amber-600">缺少可信配置字段记录，配置已隐藏。请先启用并成功加载插件。</p>}
-        {configPlugin?.schema && <PluginSchemaFields schema={configPlugin.schema} value={configDraft} onChange={setConfigDraft} modelsData={modelsData} />}
+        title={`${configPlugin?.schema?.title || configPlugin?.name || ''} · ${configPlugin?.schema ? '参数配置' : '日志设置'}`}
+        description={configPlugin?.schema ? (configPlugin.isCore ? '核心配置保存后需重启生效；日志级别修改立即生效' : '参数保存后自动热重载；日志级别修改立即生效') : '单插件日志级别修改后立即生效，无需重启'}
+        footer={
+          configPlugin?.schema ? (
+            <><Button variant="outline" size="sm" disabled={savingConfig} onClick={() => setConfigPlugin(null)}>取消</Button><Button size="sm" loading={savingConfig} disabled={configPlugin?.configHidden} onClick={() => void saveConfig()}><Save className="size-3.5" />保存并应用</Button></>
+          ) : (
+            <Button variant="outline" size="sm" onClick={() => setConfigPlugin(null)}>关闭</Button>
+          )
+        }>
+        {configPlugin && (
+          <div className="space-y-4">
+            <div className="flex flex-col gap-2 border-b border-black/[0.07] pb-3.5 sm:flex-row sm:items-center sm:justify-between dark:border-white/[0.08]">
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium text-zinc-900 dark:text-zinc-100">日志级别</div>
+                <p className="mt-0.5 text-[12px] text-zinc-500 dark:text-zinc-400">仅影响该插件的日志输出，立即生效，无需重启</p>
+              </div>
+              <Select
+                selectSize="sm"
+                wrapperClassName="w-full sm:w-44"
+                disabled={savingLogLevel}
+                value={logLevels[configPlugin.name] ?? ''}
+                onChange={(event) => void updatePluginLogLevel(configPlugin.name, event.target.value)}
+                aria-label="插件日志级别"
+              >
+                <option value="">跟随全局（{defaultLogLevel}）</option>
+                <option value="debug">debug</option>
+                <option value="info">info</option>
+                <option value="warn">warn</option>
+                <option value="error">error</option>
+              </Select>
+            </div>
+            {configPlugin.configHidden && <p className="text-[13px] text-amber-600">缺少可信配置字段记录，配置已隐藏。请先启用并成功加载插件。</p>}
+            {configPlugin.schema && <PluginSchemaFields schema={configPlugin.schema} value={configDraft} onChange={setConfigDraft} modelsData={modelsData} />}
+          </div>
+        )}
       </Modal>
       <Modal open={Boolean(snapshotPlugin)} onClose={() => { if (!snapshotBusy) { snapshotRequest.current++; setSnapshotPlugin(null); } }} preventClose={snapshotBusy}
         title={`${snapshotPlugin?.name || ''} · 历史快照与回滚`} size="md">

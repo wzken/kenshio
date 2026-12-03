@@ -223,8 +223,8 @@ export function ObservabilityView({ subTab, showToast }: ObservabilityViewProps)
         ))}
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)] xl:divide-x xl:divide-black/[0.07] xl:gap-0 dark:xl:divide-white/[0.07]">
-        <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
+      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)] xl:divide-x xl:divide-black/[0.07] xl:gap-0 dark:xl:divide-white/[0.07]">
+        <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07] xl:pr-6">
           <div className="mb-3 flex items-center justify-between">
             <h2 className="flex items-center gap-1.5 text-[13px] font-semibold text-zinc-900 dark:text-zinc-100"><Clock3 className="size-3.5 text-zinc-400" />调用趋势</h2>
             <span className="text-[12px] text-zinc-400">失败/降级 {summary.degradedRequests} · {pct(summary.degradedRate)}</span>
@@ -239,7 +239,7 @@ export function ObservabilityView({ subTab, showToast }: ObservabilityViewProps)
                 <div key={point.hour} className="group flex min-w-0 flex-1 flex-col items-center justify-end gap-1" title={`${timeLabel(point.hour)} · ${point.calls} 次调用 / ${point.degraded} 降级`}>
                   <div className="flex w-full flex-col justify-end overflow-hidden rounded-t-sm" style={{ height: `${Math.max(3, ((point.calls + point.degraded) / maxHourly) * 100)}%` }}>
                     {point.degraded > 0 && <div className="w-full bg-amber-400/80" style={{ height: `${(point.degraded / Math.max(1, point.calls + point.degraded)) * 100}%` }} />}
-                    <div className="w-full flex-1 bg-sky-500/80 transition-colors group-hover:bg-sky-400" />
+                    <div className="w-full flex-1 bg-teal-600/80 transition-colors group-hover:bg-teal-500 dark:bg-teal-400/80" />
                   </div>
                   <span className="text-[12px] text-zinc-400">{timeLabel(point.hour).slice(0, 2)}</span>
                 </div>
@@ -248,7 +248,7 @@ export function ObservabilityView({ subTab, showToast }: ObservabilityViewProps)
           )}
         </section>
 
-        <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07] xl:border-t-0 xl:pl-6 xl:pt-0">
+        <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07] xl:border-t-0 xl:px-6 xl:pt-0">
           <h2 className="mb-3 text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">按模型</h2>
           {summary.byModel.length === 0 ? (
             <div className="py-6 text-center text-[12.5px] text-zinc-400">还没有模型调用</div>
@@ -258,10 +258,31 @@ export function ObservabilityView({ subTab, showToast }: ObservabilityViewProps)
                 <div key={row.modelUid ?? 'unknown'} className="space-y-1">
                   <div className="flex items-center justify-between gap-2 text-[12px]">
                     <span className="min-w-0 truncate font-mono text-zinc-700 dark:text-zinc-300">{row.modelUid ?? '未记录'}</span>
-                    <span className="shrink-0 text-zinc-400">{compact(row.totalTokens)} tok · {row.calls} 次</span>
+                    <span className="shrink-0 tabular-nums text-zinc-400">{compact(row.totalTokens)} tok · {row.calls} 次</span>
                   </div>
                   <div className="h-1.5 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
-                    <div className="h-full rounded-full bg-sky-500/80" style={{ width: `${Math.max(4, (row.totalTokens / Math.max(1, summary.totalTokens)) * 100)}%` }} />
+                    <div className="h-full rounded-full bg-teal-600/80 dark:bg-teal-400/80" style={{ width: `${Math.max(4, (row.totalTokens / Math.max(1, summary.totalTokens)) * 100)}%` }} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07] xl:border-t-0 xl:pl-6 xl:pt-0">
+          <h2 className="mb-3 text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">按会话用量</h2>
+          {summary.bySession.length === 0 ? (
+            <div className="py-6 text-center text-[12.5px] text-zinc-400">还没有会话用量记录</div>
+          ) : (
+            <div className="space-y-2">
+              {summary.bySession.slice(0, 6).map((row) => (
+                <div key={row.sessionId ?? 'unknown'} className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-[12px]">
+                    <span className="min-w-0 truncate font-mono text-zinc-700 dark:text-zinc-300" title={row.sessionId ?? ''}>{row.sessionId ?? '未归属会话'}</span>
+                    <span className="shrink-0 tabular-nums text-zinc-400">{compact(row.totalTokens)} tok · {row.calls} 次</span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+                    <div className="h-full rounded-full bg-teal-600/65 dark:bg-teal-400/65" style={{ width: `${Math.max(4, (row.totalTokens / Math.max(1, summary.totalTokens)) * 100)}%` }} />
                   </div>
                 </div>
               ))}

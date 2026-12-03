@@ -1,7 +1,9 @@
 import * as React from 'react';
 import {
+  Brain,
   Check,
   Download,
+  Eye,
   Pencil,
   Plus,
   Search,
@@ -192,10 +194,29 @@ export function ProviderModelsPanel({
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="break-all font-mono text-[12.5px] font-medium text-zinc-900 dark:text-zinc-100">
+                    <span className="break-all font-mono text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
                       {provider.model || provider.uid}
                     </span>
                     {ctx && <span className="font-mono text-[12px] text-zinc-400">{ctx}</span>}
+                    {!embedding && (
+                      <span className="inline-flex items-center gap-1.5 text-zinc-400">
+                        {provider.effectiveCapabilities.vision && (
+                          <TooltipHint content="支持图像视觉输入">
+                            <Eye className="size-3.5 text-teal-600 dark:text-teal-400" aria-label="支持视觉" />
+                          </TooltipHint>
+                        )}
+                        {provider.effectiveCapabilities.tools && (
+                          <TooltipHint content="支持工具调用 (Function Calling)">
+                            <Wrench className="size-3.5 text-zinc-500 dark:text-zinc-400" aria-label="支持工具" />
+                          </TooltipHint>
+                        )}
+                        {provider.effectiveCapabilities.reasoning && (
+                          <TooltipHint content="支持深度思考 / 推理链">
+                            <Brain className="size-3.5 text-amber-600 dark:text-amber-400" aria-label="支持思考" />
+                          </TooltipHint>
+                        )}
+                      </span>
+                    )}
                     {provider.manual && (
                       <Badge variant={providerOriginVariant(provider)} size="xs">
                         {providerOriginLabel(provider)}

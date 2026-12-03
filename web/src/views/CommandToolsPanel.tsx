@@ -54,6 +54,7 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
   const [saving, setSaving] = React.useState('');
   const [query, setQuery] = React.useState('');
   const [plugin, setPlugin] = React.useState('all');
+  const [statusFilter, setStatusFilter] = React.useState<'all' | 'enabled' | 'disabled' | 'conflict' | 'admin'>('all');
 
   const load = React.useCallback(async () => {
     setLoading(true);
@@ -72,8 +73,13 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
   React.useEffect(() => { void load(); }, [load]);
 
   const plugins = React.useMemo(() => ['all', ...new Set(tools.map((tool) => tool.plugin))], [tools]);
+  const conflictCount = React.useMemo(() => tools.filter((tool) => tool.hasConflict).length, [tools]);
   const filtered = tools.filter((tool) => {
     if (plugin !== 'all' && tool.plugin !== plugin) return false;
+    if (statusFilter === 'enabled' && !tool.effective.enabled) return false;
+    if (statusFilter === 'disabled' && tool.effective.enabled) return false;
+    if (statusFilter === 'conflict' && !tool.hasConflict) return false;
+    if (statusFilter === 'admin' && !tool.effective.adminOnly) return false;
     const keyword = query.trim().toLowerCase();
     if (!keyword) return true;
     return `${tool.name} ${tool.plugin} ${tool.effective.slashCommand} ${(tool.spec.description ?? '')}`.toLowerCase().includes(keyword);
@@ -147,6 +153,44 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
         </div>
       </div>
 
+      <div className="flex flex-wrap items-center gap-1.5">
+        {([
+          ['all', `全部 (${tools.length})`],
+          ['enabled', '已启用'],
+          ['disabled', '已禁用'],
+          ['conflict', `别名冲突 (${conflictCount})`],
+          ['admin', '仅管理员'],
+        ] as const).map(([key, label]) => (
+          <button
+            key={key}
+            type="button"
+            onClick={() => setStatusFilter(key)}
+            className={cn(
+              'cursor-pointer rounded-lg px-2.5 py-1 text-[12px] transition-colors',
+              statusFilter === key
+                ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                : 'border border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-900',
+            )}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {conflictCount > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300/70 bg-amber-50/75 px-3.5 py-2.5 text-[12px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200">
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <AlertTriangle className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+            发现 {conflictCount} 个工具存在斜杠别名冲突，建议修改别名避免命令覆盖。
+          </span>
+          {statusFilter !== 'conflict' && (
+            <button type="button" onClick={() => setStatusFilter('conflict')} className="cursor-pointer font-medium text-amber-800 underline dark:text-amber-200">
+              只看冲突项
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="space-y-2">
         {filtered.length === 0 ? (
           <div className="rounded-2xl border border-dashed border-zinc-200 py-12 text-center text-[13px] text-zinc-400 dark:border-zinc-800">{loading ? '加载中…' : '没有匹配的工具'}</div>
@@ -160,8 +204,13 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="font-mono text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">{tool.name}</span>
                       <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[12px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">{tool.plugin}</span>
-                      {tool.effective.slashCommand && <span className="rounded bg-sky-50 px-1.5 py-0.5 font-mono text-[12px] text-sky-600 dark:bg-sky-950/40 dark:text-sky-300">/{tool.effective.slashCommand}</span>}
-                      {tool.hasConflict && <span className="inline-flex items-center gap-0.5 rounded bg-amber-50 px-1.5 py-0.5 text-[12px] text-amber-600 dark:bg-amber-950/40 dark:text-amber-300"><AlertTriangle className="size-2.5" />别名冲突</span>}
+                      {tool.effective.slashCommand && <span className="rounded bg-teal-50 px-1.5 py-0.5 font-mono text-[12px] text-teal-700 dark:bg-teal-950/40 dark:text-teal-300">/{tool.effective.slashCommand}</span>}
+                      {tool.hasConflict && (
+                        <span className="inline-flex items-center gap-1 rounded bg-amber-50 px-1.5 py-0.5 text-[12px] text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
+                          <AlertTriangle className="size-3" />
+                          {tool.conflictOwner ? `与 ${tool.conflictOwner.name} (${tool.conflictOwner.plugin}) 冲突` : '别名冲突'}
+                        </span>
+                      )}
                       {!tool.effective.enabled && <span className="rounded bg-red-50 px-1.5 py-0.5 text-[12px] text-red-500 dark:bg-red-950/40 dark:text-red-300">已禁用</span>}
                     </div>
                     <p className="mt-1 line-clamp-2 text-[12px] text-zinc-500 dark:text-zinc-400">{tool.spec.description || '—'}</p>

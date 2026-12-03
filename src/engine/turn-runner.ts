@@ -181,7 +181,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     ...(config.defaultPersonaId ? { defaultPersonaId: config.defaultPersonaId } : {}),
     ...(config.defaultPersonaName ? { defaultPersonaName: config.defaultPersonaName } : {}),
     ...(config.defaultPersonaBody ? { defaultPersonaBody: config.defaultPersonaBody } : {}),
-    log: { info: (message: string) => console.log(`[turn] ${message}`) },
+    log: { info: (message: string) => log.info(message) },
   });
   const pending = new Map<string, TurnBatchEntry>();
   const wakeStates = new Map<ScopeKey, WakeGateState>();

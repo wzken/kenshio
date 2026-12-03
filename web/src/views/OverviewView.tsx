@@ -66,6 +66,10 @@ export function OverviewView({
     reachable: boolean;
     workspaceCount: number;
   } | null>(null);
+  const [hostStats, setHostStats] = React.useState<{
+    process?: { memory?: { rss?: number } };
+    host?: { memory?: { usedPercent?: number } };
+  } | null>(null);
 
   React.useEffect(() => {
     let alive = true;
@@ -78,6 +82,16 @@ export function OverviewView({
       })
       .catch(() => {
         /* 旧后端没有该接口时保持「未检测」，不影响总览其它状态 */
+      });
+    void api<{
+      process?: { memory?: { rss?: number } };
+      host?: { memory?: { usedPercent?: number } };
+    }>('GET', '/api/system/host-stats')
+      .then((next) => {
+        if (alive) setHostStats(next);
+      })
+      .catch(() => {
+        /* 接口不可用时不展示资源条 */
       });
     return () => {
       alive = false;
@@ -247,6 +261,23 @@ export function OverviewView({
             {!sandbox ? '未检测' : !sandbox.configured ? '未配置' : sandbox.reachable ? '在线' : '离线'}
           </span>
         </button>
+
+        {hostStats?.host?.memory?.usedPercent !== undefined && (
+          <button
+            type="button"
+            onClick={() => onNavigate('system', 'maintenance')}
+            title="查看内存与运行诊断"
+            className="flex cursor-pointer items-center gap-2 text-zinc-600 transition-colors hover:text-zinc-950 dark:text-zinc-300 dark:hover:text-white"
+          >
+            <span>内存</span>
+            <span className="font-mono tabular-nums text-zinc-900 dark:text-zinc-100">
+              {Math.round(hostStats.host.memory.usedPercent)}%
+              {hostStats.process?.memory?.rss
+                ? ` · 进程 ${Math.round(hostStats.process.memory.rss / 1024 / 1024)}MB`
+                : ''}
+            </span>
+          </button>
+        )}
       </div>
 
       {/* 首次运行引导 / 核心更新提醒（无边框的轻提示带） */}

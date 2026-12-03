@@ -459,7 +459,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
           const platform = ctx.get('platform') as { ingestNotice?: (input: { adapterId: string; raw: unknown }) => unknown } | undefined;
           platform?.ingestNotice?.({ adapterId: 'onebot', raw: payload });
         } catch (err) {
-          console.error('[adapter-onebot] notice ingest failed:', err);
+          log.error('notice ingest failed', err);
         }
         const callbacks = ctx.events.dispatch('parallel', ['bot/platform-event', notice]);
         await Promise.all(
@@ -467,7 +467,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
             try {
               await cb(notice);
             } catch (err) {
-              console.error('[adapter-onebot] bot/platform-event listener error:', err);
+              log.error('bot/platform-event listener error', err);
             }
           }),
         );
@@ -529,7 +529,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
     onServerError: config.onServerError,
     onFrame: (text) => {
       void handleIncomingFrame(text).catch((err) => {
-        console.error('[adapter-onebot] frame processing error:', err);
+        log.error('frame processing error', err);
       });
     },
     onConnected: () => {

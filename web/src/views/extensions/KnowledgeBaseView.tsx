@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { BookOpen, Database, FileText, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-react';
+import { BookOpen, Database, FileText, Pencil, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, Select, Textarea } from '../../components/ui/coss';
 import { extApi } from '../../lib/ext-api';
 import { api, errorCopy } from '../../lib/utils';
@@ -8,11 +8,13 @@ import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection, fmtTime } from
 interface KbBase {
   id: number;
   name: string;
+  description?: string;
   scopeKey: string;
   visibility: string;
   docCount?: number;
   chunkCount?: number;
   pendingCount?: number;
+  params?: { chunkSize?: number; chunkOverlap?: number; topK?: number };
   created_at?: number;
 }
 
@@ -95,6 +97,8 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
   const [searchMeta, setSearchMeta] = React.useState('');
   const [showBaseForm, setShowBaseForm] = React.useState(false);
   const [baseForm, setBaseForm] = React.useState({ name: '', visibility: 'public', scopeKey: '' });
+  const [editingBase, setEditingBase] = React.useState<KbBase | null>(null);
+  const [editBaseForm, setEditBaseForm] = React.useState({ name: '', description: '', chunkSize: '', chunkOverlap: '', topK: '' });
   const [showUpload, setShowUpload] = React.useState(false);
   const [uploadFile, setUploadFile] = React.useState<File | null>(null);
   const [uploadTitle, setUploadTitle] = React.useState('');
@@ -303,6 +307,64 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
     }
   };
 
+  const openEditBase = (base: KbBase) => {
+    setEditingBase(base);
+    setEditBaseForm({
+      name: base.name,
+      description: base.description ?? '',
+      chunkSize: base.params?.chunkSize !== undefined ? String(base.params.chunkSize) : '',
+      chunkOverlap: base.params?.chunkOverlap !== undefined ? String(base.params.chunkOverlap) : '',
+      topK: base.params?.topK !== undefined ? String(base.params.topK) : '',
+    });
+  };
+
+  const saveEditBase = async () => {
+    if (!editingBase || !editBaseForm.name.trim()) {
+      setError('知识库名称不能为空');
+      return;
+    }
+    setBusy('edit-base');
+    try {
+      const params: Record<string, number> = {};
+      if (editBaseForm.chunkSize.trim()) params.chunkSize = Number(editBaseForm.chunkSize);
+      if (editBaseForm.chunkOverlap.trim()) params.chunkOverlap = Number(editBaseForm.chunkOverlap);
+      if (editBaseForm.topK.trim()) params.topK = Number(editBaseForm.topK);
+      const res = await extApi<{ ok?: boolean; error?: string }>(pluginName, 'PATCH', `kbs/${editingBase.id}`, {
+        name: editBaseForm.name.trim(),
+        description: editBaseForm.description.trim(),
+        ...(Object.keys(params).length > 0 ? { params } : {}),
+      });
+      if (res.ok === false) {
+        setError(res.error || '更新知识库失败');
+        return;
+      }
+      setEditingBase(null);
+      await load();
+    } catch (err) {
+      setError(errorCopy('更新知识库失败', '请检查分块大小(100-2000)、重叠(0-400)与召回条数(1-12)后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const removeChunk = async (chunk: KbChunk) => {
+    if (!chunkDoc) return;
+    setBusy(`del-chunk:${chunk.id}`);
+    try {
+      const res = await extApi<{ ok?: boolean; error?: string }>(pluginName, 'DELETE', `kbs/${chunkDoc.base_id}/chunks/${chunk.id}`);
+      if (res.ok === false) {
+        setError(res.error || '删除分块失败');
+        return;
+      }
+      setChunks((current) => current.filter((item) => item.id !== chunk.id));
+      await load();
+    } catch (err) {
+      setError(errorCopy('删除分块失败', '请稍后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
   const openChunks = async (doc: KbDoc) => {
     const base = bases.find((item) => item.id === doc.base_id);
     const scopeKey = scopeOf(base);
@@ -394,9 +456,14 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
                         <Badge variant="outline" size="xs">{base.chunkCount ?? 0} 块</Badge>
                       </div>
                     </button>
-                    <Button variant="ghost" size="icon" onClick={() => setDeletingBase(base)} aria-label="删除知识库">
-                      <Trash2 className="size-3.5 text-red-500" />
-                    </Button>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      <Button variant="ghost" size="icon" onClick={() => openEditBase(base)} aria-label="编辑知识库">
+                        <Pencil className="size-3.5 text-zinc-500" />
+                      </Button>
+                      <Button variant="ghost" size="icon" onClick={() => setDeletingBase(base)} aria-label="删除知识库">
+                        <Trash2 className="size-3.5 text-red-500" />
+                      </Button>
+                    </div>
                   </div>
                 );
               })}
@@ -586,15 +653,67 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
           <div className="max-h-[60vh] space-y-2 overflow-y-auto pr-1">
             {chunks.map((chunk) => (
               <article key={chunk.id} className="rounded-xl border border-black/[0.06] px-3 py-2 dark:border-white/[0.08]">
-                <div className="mb-1 flex items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
-                  <Badge variant="outline" size="xs">#{chunk.index}</Badge>
-                  <span className="font-mono">{chunk.vecStatus}</span>
+                <div className="mb-1 flex items-center justify-between gap-2 text-[12px] text-zinc-500 dark:text-zinc-400">
+                  <div className="flex items-center gap-2">
+                    <Badge variant="outline" size="xs">#{chunk.index}</Badge>
+                    <span className="font-mono">{chunk.vecStatus}</span>
+                    <span className="tabular-nums">{chunk.content.length} 字</span>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    loading={busy === `del-chunk:${chunk.id}`}
+                    onClick={() => void removeChunk(chunk)}
+                    aria-label={`删除分块 #${chunk.index}`}
+                  >
+                    <Trash2 className="size-3.5 text-red-500" />
+                    删除
+                  </Button>
                 </div>
-                <Textarea readOnly rows={4} value={chunk.content} className="font-mono text-[11.5px]" />
+                <Textarea readOnly rows={4} value={chunk.content} className="font-mono text-[12px]" />
               </article>
             ))}
           </div>
         )}
+      </Modal>
+
+      <Modal
+        open={Boolean(editingBase)}
+        onOpenChange={(open) => { if (!open && busy !== 'edit-base') setEditingBase(null); }}
+        title="编辑知识库"
+        description={editingBase ? `ID ${editingBase.id} · 修改分块与召回参数` : undefined}
+        size="md"
+        footer={
+          <>
+            <Button variant="outline" size="sm" disabled={busy === 'edit-base'} onClick={() => setEditingBase(null)}>取消</Button>
+            <Button variant="brand" size="sm" loading={busy === 'edit-base'} onClick={() => void saveEditBase()}>保存</Button>
+          </>
+        }
+      >
+        <div className="space-y-3">
+          <label className="space-y-1 text-[12px] font-medium">
+            <span>名称</span>
+            <Input value={editBaseForm.name} onChange={(event) => setEditBaseForm({ ...editBaseForm, name: event.target.value })} />
+          </label>
+          <label className="space-y-1 text-[12px] font-medium">
+            <span>描述（可选）</span>
+            <Input value={editBaseForm.description} onChange={(event) => setEditBaseForm({ ...editBaseForm, description: event.target.value })} placeholder="知识库用途说明" />
+          </label>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <label className="space-y-1 text-[12px] font-medium">
+              <span>分块字数</span>
+              <Input type="number" min={100} max={2000} value={editBaseForm.chunkSize} onChange={(event) => setEditBaseForm({ ...editBaseForm, chunkSize: event.target.value })} placeholder="默认" />
+            </label>
+            <label className="space-y-1 text-[12px] font-medium">
+              <span>分块重叠</span>
+              <Input type="number" min={0} max={400} value={editBaseForm.chunkOverlap} onChange={(event) => setEditBaseForm({ ...editBaseForm, chunkOverlap: event.target.value })} placeholder="默认" />
+            </label>
+            <label className="space-y-1 text-[12px] font-medium">
+              <span>召回条数</span>
+              <Input type="number" min={1} max={12} value={editBaseForm.topK} onChange={(event) => setEditBaseForm({ ...editBaseForm, topK: event.target.value })} placeholder="默认" />
+            </label>
+          </div>
+        </div>
       </Modal>
 
       <Modal

@@ -92,9 +92,9 @@ export function verifyTotp(secret: string, code: string, nowMs = Date.now()): bo
 
 export const RECOVERY_CODE_COUNT = 8;
 
-/** 统一恢复码格式：大写十六进制、忽略分隔符（便于用户手输）。 */
+/** 统一恢复码格式：大写字母数字、忽略连字符（便于用户手输）。 */
 export function normalizeRecoveryCode(raw: unknown): string {
-  return String(raw ?? '').toUpperCase().replace(/[^A-F0-9]/g, '');
+  return typeof raw === 'string' ? raw.trim().toUpperCase().replace(/-/g, '') : '';
 }
 
 export function hashRecoveryCode(raw: unknown): string {
@@ -880,6 +880,24 @@ interface TotpState {
 const BACKUP_STATE_FILE = 'backup-state.json'; // lastAutoDay 持久化，插件重载/重启后同一分钟不重复自动备份
 const BACKUP_FILE_RE = /^backup-slot-\d+\.tar\.gz$/;
 const BACKUP_TICK_MS = 30_000;
+const CLEANUP_DAY_MS = 86_400_000;
+const CLEANUP_LOG_RETENTION_DAYS = 14;
+const CLEANUP_TRACE_RETENTION_DAYS = 30;
+const CLEANUP_TRACE_BATCH = 1000;
+const CLEANUP_JSONL_LOG_RE = /^kenshio-(\d{4})-(\d{2})-(\d{2})(?:\.\d+)?\.jsonl$/;
+const CLEANUP_LEGACY_LOG_RE = /^kenshio-(\d{4})-(\d{2})-(\d{2})(?:\.\d+)?\.log(?:\.\d+)?(?:\.gz)?$/;
+
+function localDayKey(date: Date): string {
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function localDayStart(year: number, month: number, day: number): number {
+  const date = new Date(year, month - 1, day);
+  return date.getFullYear() === year && date.getMonth() === month - 1 && date.getDate() === day
+    ? date.getTime()
+    : Number.NaN;
+}
 
 /** 可选服务读取：真实 Context 用 get()，测试桩/旧宿主允许回落到属性读取。 */
 function optionalService<T>(ctx: Context, name: string): T | undefined {
@@ -1214,7 +1232,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (!isTotpOn()) return true;
     const raw =
       req?.body?.totpCode ?? req?.body?.code ?? req?.headers?.['x-totp'] ?? req?.headers?.['X-TOTP'];
-    return verifyTotp(totp.secret, Array.isArray(raw) ? raw[0] : String(raw ?? ''));
+    const code = Array.isArray(raw) ? raw[0] : raw;
+    const recovery = req?.body?.recoveryCode ?? req?.body?.recovery_code ?? req?.body?.backupCode
+      ?? (typeof code === 'string' && !/^\d{6}$/.test(code.trim()) ? code : undefined);
+    return verifyCurrentTotpOrRecovery(code, recovery);
   });
 
 
@@ -1222,14 +1243,15 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const code = String(rawCode ?? '').trim();
     if (isTotpOn() && /^\d{6}$/.test(code) && verifyTotp(totp.secret, code)) return true;
     const recovery = normalizeRecoveryCode(rawRecovery);
-    if (!recovery) return false;
+    if (!/^[A-Z0-9]{8,16}$/.test(recovery)) return false;
     const candidate = hashRecoveryCode(recovery);
     const hashes = totp.recoveryHashes ?? [];
     const index = hashes.findIndex((stored) => recoveryHashMatches(stored, candidate));
     if (index < 0) return false;
     // 一次性：用掉即从持久化列表移除。
-    totp.recoveryHashes = hashes.filter((_, i) => i !== index);
-    writeJson(totpPath, totp);
+    const next = { ...totp, recoveryHashes: hashes.filter((_, i) => i !== index) };
+    writeJson(totpPath, next);
+    totp = next;
     return true;
   };
 
@@ -1258,6 +1280,96 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       return { ok: false, result: error instanceof Error ? error.message : String(error) };
     }
   };
+
+  ctx.webui.registerRoute(name, 'POST', '/cleanup', (req, res) => {
+    const target = req?.body?.target;
+    if (target !== 'cache' && target !== 'logs' && target !== 'traces' && target !== 'all') {
+      return sendRouteError(res, 400, 'Invalid cleanup target');
+    }
+    const now = Date.now();
+    const details = {
+      cache: { removedFiles: 0, reclaimedBytes: 0, retentionDays: 1 },
+      logs: { removedFiles: 0, reclaimedBytes: 0, retentionDays: CLEANUP_LOG_RETENTION_DAYS },
+      traces: {
+        removedRows: 0,
+        reclaimedBytes: 0,
+        retentionDays: CLEANUP_TRACE_RETENTION_DAYS,
+        batchLimit: CLEANUP_TRACE_BATCH,
+      },
+    };
+    let dataRoot: string;
+    try {
+      dataRoot = fs.realpathSync(dataDir);
+    } catch (error) {
+      log.warn('Cleanup failed', error);
+      return sendRouteError(res, 500, 'Cleanup failed');
+    }
+    const inside = (root: string, candidate: string): boolean => {
+      const relative = path.relative(root, candidate);
+      return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+    };
+    const cleanFiles = (kind: 'cache' | 'logs'): void => {
+      const cacheRoot = fs.realpathSync(cache.dir);
+      if (fs.lstatSync(cache.dir).isSymbolicLink() || !inside(dataRoot, cacheRoot)) {
+        throw new Error('Plugin cache directory escapes data directory');
+      }
+      const directory = path.join(dataDir, kind);
+      if (!fs.existsSync(directory)) return;
+      if (fs.lstatSync(directory).isSymbolicLink()) return;
+      const root = fs.realpathSync(directory);
+      if (!inside(dataRoot, root)) return;
+      const nowDate = new Date(now);
+      const todayStart = localDayStart(nowDate.getFullYear(), nowDate.getMonth() + 1, nowDate.getDate());
+      const todayKey = localDayKey(nowDate);
+      const cacheCutoff = now - details.cache.retentionDays * CLEANUP_DAY_MS;
+      const logCutoff = todayStart - (CLEANUP_LOG_RETENTION_DAYS - 1) * CLEANUP_DAY_MS;
+      const walk = (current: string, depth: number): void => {
+        if (depth > 8 || fs.lstatSync(current).isSymbolicLink()) return;
+        const currentReal = fs.realpathSync(current);
+        if (currentReal !== root && !inside(root, currentReal)) return;
+        for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+          if (entry.isSymbolicLink()) continue;
+          const full = path.join(current, entry.name);
+          if (!inside(root, full)) continue;
+          if (kind === 'cache' && current === root && (entry.name === name || entry.name === 'webui-uploads')) continue;
+          if (entry.isDirectory()) {
+            walk(full, depth + 1);
+          } else if (entry.isFile()) {
+            const stat = fs.lstatSync(full);
+            if (!stat.isFile()) continue;
+            if (kind === 'cache') {
+              if (stat.mtimeMs >= cacheCutoff) continue;
+            } else {
+              const match = CLEANUP_JSONL_LOG_RE.exec(entry.name) ?? CLEANUP_LEGACY_LOG_RE.exec(entry.name);
+              if (!match) continue;
+              const dayStart = localDayStart(Number(match[1]), Number(match[2]), Number(match[3]));
+              const dayKey = `${match[1]}-${match[2]}-${match[3]}`;
+              if (!Number.isFinite(dayStart) || dayStart >= logCutoff || dayKey === todayKey) continue;
+            }
+            if (!inside(root, fs.realpathSync(full))) continue;
+            discardPath(full);
+            details[kind].removedFiles++;
+            details[kind].reclaimedBytes += stat.size;
+          }
+        }
+      };
+      walk(root, 0);
+    };
+    try {
+      if (target === 'cache' || target === 'all') cleanFiles('cache');
+      if (target === 'logs' || target === 'all') cleanFiles('logs');
+      if (target === 'traces' || target === 'all') {
+        const result = ctx.storage.db.prepare(
+          "DELETE FROM turn_traces WHERE rowid IN (SELECT rowid FROM turn_traces WHERE started_at < ? AND finished_at > 0 AND outcome != 'running' ORDER BY started_at LIMIT ?)",
+        ).run(now - details.traces.retentionDays * CLEANUP_DAY_MS, details.traces.batchLimit);
+        details.traces.removedRows = Number(result.changes);
+      }
+      return { ok: true, reclaimedBytes: details.cache.reclaimedBytes + details.logs.reclaimedBytes, details };
+    } catch (error) {
+      log.warn('Cleanup failed', error);
+      return sendRouteError(res, 500, 'Cleanup failed');
+    }
+  });
 
   ctx.webui.registerRoute(name, 'POST', '/backup', async (req, res) => {
     if (req?.body?.redact !== undefined && typeof req.body.redact !== 'boolean') {

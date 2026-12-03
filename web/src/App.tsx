@@ -1250,14 +1250,13 @@ export default function App() {
                     className="flex items-center gap-1.5 text-[13px] font-medium text-slate-700 dark:text-slate-300"
                   >
                     <ShieldCheck className="size-3.5 text-teal-600 dark:text-teal-400" />
-                    动态验证码 <span className="text-slate-400 font-normal">（如已开启两步验证）</span>
+                    动态码或恢复码 <span className="text-slate-400 font-normal">（如已开启两步验证）</span>
                   </label>
                   <Input
                     id="kenshio-login-totp"
                     autoComplete="one-time-code"
-                    inputMode="numeric"
-                    maxLength={8}
-                    placeholder="6 位动态码，未开启可留空"
+                    maxLength={24}
+                    placeholder="6 位动态码或恢复码，未开启可留空"
                     value={loginTotp}
                     onChange={(e) => setLoginTotp(e.target.value)}
                   />

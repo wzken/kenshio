@@ -2,7 +2,7 @@ import * as React from 'react';
 import { Bot, FlaskConical, Pencil, Play, Plus, RefreshCw, Square, Trash2 } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, Select, Switch, Textarea } from '../../components/ui/coss';
 import { extApi } from '../../lib/ext-api';
-import { errorCopy } from '../../lib/utils';
+import { api, errorCopy } from '../../lib/utils';
 import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection, fmtTime } from './shared';
 
 interface SubAgent {
@@ -60,10 +60,12 @@ interface TestResult {
 }
 
 interface AgentForm {
+  editingId: string;
   id: string;
   name: string;
   description: string;
   prompt: string;
+  modelUid: string;
   triggersText: string;
   allowedTools: string[];
   maxTurns: string;
@@ -74,10 +76,12 @@ interface AgentForm {
 }
 
 const EMPTY_FORM: AgentForm = {
+  editingId: '',
   id: '',
   name: '',
   description: '',
   prompt: '',
+  modelUid: '',
   triggersText: '',
   allowedTools: [],
   maxTurns: '',
@@ -90,6 +94,7 @@ const EMPTY_FORM: AgentForm = {
 export function SubagentView({ pluginName }: { pluginName: string }) {
   const [agents, setAgents] = React.useState<SubAgent[]>([]);
   const [tools, setTools] = React.useState<AvailableTool[]>([]);
+  const [modelUids, setModelUids] = React.useState<string[]>([]);
   const [history, setHistory] = React.useState<HistoryEntry[]>([]);
   const [running, setRunning] = React.useState(0);
   const [timeoutMs, setTimeoutMs] = React.useState(45_000);
@@ -112,13 +117,19 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [agentData, historyData] = await Promise.all([
+      const [agentData, historyData, modelsData] = await Promise.all([
         extApi<AgentsResponse>(pluginName, 'GET', 'agents'),
         extApi<{ history?: HistoryEntry[] }>(pluginName, 'GET', 'history?limit=100').catch(() => ({ history: [] })),
+        api<{ providers?: Array<{ uid: string; effectiveEnabled?: boolean; enable?: boolean }> }>('GET', '/api/models').catch(() => ({ providers: [] })),
       ]);
       const nextAgents = Array.isArray(agentData.agents) ? agentData.agents : [];
       setAgents(nextAgents);
       setTools(Array.isArray(agentData.availableTools) ? agentData.availableTools : []);
+      setModelUids(
+        Array.isArray(modelsData.providers)
+          ? modelsData.providers.filter((item) => item.effectiveEnabled !== false && item.enable !== false).map((item) => item.uid)
+          : [],
+      );
       setRunning(Number(agentData.running) || 0);
       if (typeof agentData.timeoutMs === 'number') setTimeoutMs(agentData.timeoutMs);
       setHistory(Array.isArray(historyData.history) ? historyData.history : []);
@@ -142,10 +153,12 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
 
   const openEdit = (agent: SubAgent) => {
     setForm({
+      editingId: agent.id,
       id: agent.id,
       name: agent.name,
       description: agent.description,
       prompt: agent.prompt,
+      modelUid: agent.model?.uid ?? '',
       triggersText: (agent.triggers ?? []).join(', '),
       allowedTools: Array.isArray(agent.allowedTools) ? [...agent.allowedTools] : [],
       maxTurns: agent.maxTurns ? String(agent.maxTurns) : '',
@@ -164,12 +177,14 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
     }
     setBusy('save');
     try {
+      const trimmedId = (form.editingId || form.id).trim();
       const payload = {
-        mode: form.id ? 'upsert' : 'create',
-        ...(form.id ? { id: form.id } : {}),
+        mode: form.editingId ? 'upsert' : 'create',
+        ...(trimmedId ? { id: trimmedId } : {}),
         name: form.name.trim(),
         description: form.description.trim(),
         prompt: form.prompt,
+        ...(form.modelUid.trim() ? { model: { uid: form.modelUid.trim() } } : {}),
         triggers: form.triggersText.split(/[,，\n]+/).map((item) => item.trim()).filter(Boolean),
         allowedTools: form.allowedTools,
         ...(form.maxTurns ? { maxTurns: Number(form.maxTurns) } : {}),
@@ -432,7 +447,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
       <Modal
         open={formOpen}
         onOpenChange={setFormOpen}
-        title={form.id ? '编辑子代理' : '新建子代理'}
+        title={form.editingId ? '编辑子代理' : '新建子代理'}
         description="ID 会变成 delegate_<id> 工具名；保存后立即热注册。"
         size="lg"
         footer={
@@ -446,17 +461,31 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="space-y-1 text-[12px] font-medium">
               <span>ID（新建可留空自动生成）</span>
-              <Input className="font-mono" value={form.id} disabled={Boolean(form.id)} onChange={(event) => setForm({ ...form, id: event.target.value })} />
+              <Input className="font-mono" value={form.id} disabled={Boolean(form.editingId)} onChange={(event) => setForm({ ...form, id: event.target.value })} />
             </label>
             <label className="space-y-1 text-[12px] font-medium">
               <span>名称</span>
               <Input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} />
             </label>
           </div>
-          <label className="space-y-1 text-[12px] font-medium">
-            <span>描述</span>
-            <Input value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} />
-          </label>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <label className="space-y-1 text-[12px] font-medium">
+              <span>描述</span>
+              <Input value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} />
+            </label>
+            <label className="space-y-1 text-[12px] font-medium">
+              <span>专属模型（可选）</span>
+              <Select value={form.modelUid} onChange={(event) => setForm({ ...form, modelUid: event.target.value })} selectSize="sm">
+                <option value="">跟随默认对话模型</option>
+                {form.modelUid && !modelUids.includes(form.modelUid) && (
+                  <option value={form.modelUid}>{form.modelUid}（当前配置）</option>
+                )}
+                {modelUids.map((uid) => (
+                  <option key={uid} value={uid}>{uid}</option>
+                ))}
+              </Select>
+            </label>
+          </div>
           <label className="space-y-1 text-[12px] font-medium">
             <span>系统提示词</span>
             <Textarea rows={7} className="font-mono text-[12px]" value={form.prompt} onChange={(event) => setForm({ ...form, prompt: event.target.value })} />

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { unzipSync, zipSync } from 'fflate';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
   Context,
@@ -45,10 +46,13 @@ function makeEvent(text: string, chatType: 'group' | 'private' = 'group'): Unifi
 async function createTestEnv(opts: {
   config?: Record<string, any>;
   onChat?: (req: ChatRequest) => Promise<ChatResult> | ChatResult;
+  setup?: (dirs: ReturnType<typeof makeDirs>) => void;
 } = {}) {
   const dirs = makeDirs();
+  opts.setup?.(dirs);
   const ctx = new Context();
   const routes = new Map<string, (req: any, res: any) => any>();
+  const routeOptions = new Map<string, { streamUpload?: boolean; maxBodyBytes?: number }>();
   const pages: any[] = [];
   const chatCalls: ChatRequest[] = [];
 
@@ -82,8 +86,9 @@ async function createTestEnv(opts: {
   ctx.provide('llm', llm);
   ctx.provide('webui', {
     registerPage(page: any) { pages.push(page); return () => {}; },
-    registerRoute(_plugin: string, method: string, subPath: string, handler: (req: any, res: any) => any) {
+    registerRoute(_plugin: string, method: string, subPath: string, handler: (req: any, res: any) => any, options?: { streamUpload?: boolean; maxBodyBytes?: number }) {
       routes.set(`${method.toUpperCase()} ${subPath}`, handler);
+      if (options) routeOptions.set(`${method.toUpperCase()} ${subPath}`, options);
       return () => {};
     },
     registerAction() { return () => {}; },
@@ -95,7 +100,7 @@ async function createTestEnv(opts: {
     { mcpAllowPrivateHosts: ['127.0.0.1', 'localhost'], ...(opts.config ?? {}), __dataDir: dirs.dataDir, __skillsDir: dirs.skillsDir },
   );
 
-  return { ctx, dirs, routes, pages, chatCalls, pluginScope };
+  return { ctx, dirs, routes, routeOptions, pages, chatCalls, pluginScope };
 }
 
 const activeServers: http.Server[] = [];
@@ -207,6 +212,243 @@ async function startHeaderCaptureServer() {
 afterAll(async () => {
   await Promise.all(activeServers.map((s) => new Promise<void>((r) => s.close(() => r()))));
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
+
+describe('ext-mcp-skills package upload and export', () => {
+  const manual = (name = 'uploaded-skill') => `---\nname: ${name}\ndescription: Uploaded manual\n---\nUse this skill.`;
+  const uploadBody = (filename: string, bytes: Uint8Array) => ({ body: { filename, contentBase64: Buffer.from(bytes).toString('base64') } });
+  const markZipEncrypted = (archive: Uint8Array): Uint8Array => {
+    const bytes = Buffer.from(archive);
+    let offset = 0;
+    while ((offset = bytes.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]), offset)) >= 0) {
+      bytes[offset + 8] = (bytes[offset + 8] ?? 0) | 1;
+      offset += 4;
+    }
+    return bytes;
+  };
+
+  it('uploads markdown, refreshes cached skills immediately, and rejects collisions', async () => {
+    const env = await createTestEnv();
+    const list = env.routes.get('GET /skills')!;
+    const upload = env.routes.get('POST /skills/upload')!;
+    expect(list({}, {}).skills).toEqual([]);
+    expect(env.routeOptions.get('POST /skills/upload')).toMatchObject({ streamUpload: true });
+    const body = uploadBody('guide.md', Buffer.from(manual()));
+    const result = upload(body, {});
+    expect(result).toMatchObject({ ok: true, skill: { id: 'disk:uploaded-skill', filePath: 'data/skills/uploaded-skill/SKILL.md' } });
+    expect(list({}, {}).skills).toHaveLength(1);
+    expect(await env.ctx.pipeline.invokeTool('load_skill', { name: 'uploaded-skill' })).toBe('Use this skill.');
+    expect(JSON.stringify(list({}, {}))).not.toContain(env.dirs.base);
+    expect(fs.readFileSync(path.join(env.dirs.skillsDir, 'uploaded-skill', 'SKILL.md'), 'utf8')).toBe(manual());
+    expect(upload(body, {})).toMatchObject({ ok: false });
+    expect(fs.readdirSync(env.dirs.skillsDir)).toEqual(['uploaded-skill']);
+    let downloaded: Uint8Array | undefined;
+    let downloadHeaders: Record<string, unknown> = {};
+    env.routes.get('GET /skills/:id/export')!({ params: { id: 'disk:uploaded-skill' } }, {
+      writeHead(_status: number, headers: Record<string, unknown>) { downloadHeaders = headers; },
+      end(data: Uint8Array) { downloaded = data; },
+    });
+    expect(Buffer.from(downloaded!).toString()).toBe(manual());
+    expect(downloadHeaders['Content-Type']).toBe('text/markdown; charset=utf-8');
+    expect(downloadHeaders['Content-Disposition']).toBe('attachment; filename="uploaded-skill.md"');
+    expect(downloadHeaders['Content-Length']).toBe(Buffer.byteLength(manual()));
+    await env.pluginScope.dispose();
+  });
+
+  it('refuses disk export when an asset is a symlink', async () => {
+    const env = await createTestEnv();
+    env.routes.get('POST /skills/upload')!(uploadBody('guide.md', Buffer.from(manual())), {});
+    const outside = path.join(env.dirs.base, 'secret');
+    fs.writeFileSync(outside, 'secret');
+    fs.symlinkSync(outside, path.join(env.dirs.skillsDir, 'uploaded-skill', 'linked'), 'file');
+    const result = env.routes.get('GET /skills/:id/export')!({ params: { id: 'disk:uploaded-skill' } }, {});
+    expect(result).toMatchObject({ ok: false });
+    expect(JSON.stringify(result)).not.toContain(env.dirs.base);
+    await env.pluginScope.dispose();
+  });
+
+  it('uploads ZIP packages with assets and exports their exact contents', async () => {
+    const env = await createTestEnv();
+    const archive = zipSync({ 'bundle/SKILL.md': Buffer.from(manual()), 'bundle/assets/example.txt': Buffer.from('example') });
+    expect(env.routes.get('POST /skills/upload')!(uploadBody('bundle.zip', archive), {})).toMatchObject({ ok: true });
+    let output: Uint8Array | undefined;
+    let headers: Record<string, unknown> = {};
+    env.routes.get('GET /skills/:id/export')!({ params: { id: 'disk:uploaded-skill' } }, {
+      writeHead(status: number, value: Record<string, unknown>) { expect(status).toBe(200); headers = value; },
+      end(data: Uint8Array) { output = data; },
+    });
+    expect(headers['Content-Type']).toBe('application/zip');
+    expect(headers['Content-Disposition']).toBe('attachment; filename="uploaded-skill.zip"');
+    const files = unzipSync(output!);
+    expect(Object.keys(files).sort()).toEqual(['SKILL.md', 'assets/example.txt']);
+    expect(Buffer.from(files['SKILL.md']!).toString()).toBe(manual());
+    expect(Buffer.from(files['assets/example.txt']!).toString()).toBe('example');
+    expect(headers['Content-Length']).toBe(output!.length);
+    await env.pluginScope.dispose();
+  });
+
+  it('supports a nested package root and rejects files outside it', async () => {
+    const env = await createTestEnv();
+    const upload = env.routes.get('POST /skills/upload')!;
+    const nested = zipSync({
+      'outer/inner/SKILL.md': Buffer.from(manual('nested-skill')),
+      'outer/inner/assets/example.txt': Buffer.from('nested'),
+    });
+    expect(upload(uploadBody('nested.zip', nested), {})).toMatchObject({
+      ok: true,
+      skill: { id: 'disk:nested-skill', filePath: 'data/skills/nested-skill/SKILL.md' },
+    });
+    expect(fs.readFileSync(path.join(env.dirs.skillsDir, 'nested-skill', 'assets', 'example.txt'), 'utf8')).toBe('nested');
+
+    const mixedRoots = zipSync({
+      'outer/inner/SKILL.md': Buffer.from(manual('mixed-root')),
+      'other/asset.txt': Buffer.from('outside'),
+    });
+    expect(upload(uploadBody('mixed.zip', mixedRoots), {})).toMatchObject({ ok: false });
+    expect(fs.readdirSync(env.dirs.skillsDir)).toEqual(['nested-skill']);
+    await env.pluginScope.dispose();
+  });
+
+  it('handles raw and JSON uploads through the stream upload file', async () => {
+    const env = await createTestEnv();
+    const uploadDir = path.join(env.dirs.dataDir, 'cache', 'webui-uploads');
+    fs.mkdirSync(uploadDir, { recursive: true });
+    const uploadPath = path.join(uploadDir, 'request');
+    const upload = env.routes.get('POST /skills/upload')!;
+    fs.writeFileSync(uploadPath, manual('raw-skill'));
+    expect(upload({ body: { uploadPath }, headers: { 'x-filename': 'raw.md', 'content-type': 'application/octet-stream' } }, {})).toMatchObject({ ok: true });
+    fs.writeFileSync(uploadPath, JSON.stringify(uploadBody('json.md', Buffer.from(manual('json-skill'))).body));
+    expect(upload({ body: { uploadPath }, headers: { 'content-type': 'application/json' } }, {})).toMatchObject({ ok: true });
+    expect(upload({ body: { uploadPath: path.join(env.dirs.skillsDir, 'raw-skill', 'SKILL.md'), filename: 'bad.md' } }, {})).toMatchObject({ ok: false });
+    const symlinkPath = path.join(uploadDir, 'symlink-request');
+    const outside = path.join(env.dirs.base, 'outside-upload.md');
+    fs.writeFileSync(outside, manual('outside'));
+    fs.symlinkSync(outside, symlinkPath, 'file');
+    expect(upload({ body: { uploadPath: symlinkPath }, headers: { 'x-filename': 'outside.md' } }, {})).toMatchObject({ ok: false });
+    expect(fs.existsSync(path.join(env.dirs.skillsDir, 'outside'))).toBe(false);
+    await env.pluginScope.dispose();
+  });
+
+  it.each(['../escape.txt', '/absolute.txt', 'C:/absolute.txt', 'assets\\escape.txt', 'assets/../escape.txt', 'assets/file:stream'])('rejects unsafe ZIP path %s', async (entry) => {
+    const env = await createTestEnv();
+    const archive = zipSync({ 'SKILL.md': Buffer.from(manual()), [entry]: Buffer.from('bad') });
+    expect(env.routes.get('POST /skills/upload')!(uploadBody('unsafe.zip', archive), {})).toMatchObject({ ok: false });
+    expect(fs.readdirSync(env.dirs.skillsDir)).toEqual([]);
+    await env.pluginScope.dispose();
+  });
+
+  it('rejects symlinks, duplicate paths, too many files, and oversized archives', async () => {
+    const env = await createTestEnv();
+    const upload = env.routes.get('POST /skills/upload')!;
+    const symlink = zipSync({ 'SKILL.md': Buffer.from(manual()), link: [Buffer.from('outside'), { os: 3, attrs: 0xa1ff0000 }] });
+    const duplicates = zipSync({ 'SKILL.md': Buffer.from(manual()), file: Buffer.from('one'), FILE: Buffer.from('two') });
+    const many = zipSync(Object.fromEntries([['SKILL.md', Buffer.from(manual())], ...Array.from({ length: 32 }, (_, index) => [`file-${index}`, Buffer.from('x')])]));
+    const bomb = zipSync({ 'SKILL.md': Buffer.from(manual()), large: new Uint8Array(2 * 1024 * 1024) });
+    const encrypted = markZipEncrypted(zipSync({ 'SKILL.md': Buffer.from(manual()) }));
+    const conflictingFiles = zipSync({ 'SKILL.md': Buffer.from(manual()), item: Buffer.from('file'), 'item/nested': Buffer.from('nested') });
+    for (const archive of [symlink, duplicates, many, bomb, encrypted, conflictingFiles]) {
+      expect(upload(uploadBody('bad.zip', archive), {})).toMatchObject({ ok: false });
+    }
+    expect(upload(uploadBody('huge.zip', new Uint8Array(2 * 1024 * 1024 + 1)), {})).toMatchObject({ ok: false });
+    expect(fs.readdirSync(env.dirs.skillsDir)).toEqual([]);
+    await env.pluginScope.dispose();
+  });
+
+  it('allows 32 files when directory entries are also present', async () => {
+    const env = await createTestEnv();
+    const files: Record<string, Uint8Array> = {
+      'bundle/': new Uint8Array(0),
+      'bundle/SKILL.md': Buffer.from(manual('directory-skill')),
+      ...Object.fromEntries(Array.from({ length: 31 }, (_, index) => [`bundle/assets/${index}.txt`, Buffer.from('x')])),
+    };
+    expect(env.routes.get('POST /skills/upload')!(uploadBody('directory.zip', zipSync(files)), {})).toMatchObject({ ok: true });
+    expect(fs.readdirSync(path.join(env.dirs.skillsDir, 'directory-skill', 'assets'))).toHaveLength(31);
+    let output: Uint8Array | undefined;
+    env.routes.get('GET /skills/:id/export')!({ params: { id: 'disk:directory-skill' } }, {
+      writeHead() {},
+      end(data: Uint8Array) { output = data; },
+    });
+    expect(Object.keys(unzipSync(output!))).toHaveLength(32);
+    await env.pluginScope.dispose();
+  });
+
+  it.each([
+    'plain markdown',
+    '---\ndescription: Missing name\n---\nBody',
+    manual('../escape'),
+    manual('Bad Name'),
+    manual('valid-name').replace('Use this skill.', ''),
+    '---\nname: first\nname: second\n---\nBody',
+  ])('rejects invalid SKILL.md', async (content) => {
+    const env = await createTestEnv();
+    expect(env.routes.get('POST /skills/upload')!(uploadBody('bad.md', Buffer.from(content)), {})).toMatchObject({ ok: false });
+    await env.pluginScope.dispose();
+  });
+
+  it('rejects missing and multiple manuals, malformed Base64 and upload filenames', async () => {
+    const env = await createTestEnv();
+    const upload = env.routes.get('POST /skills/upload')!;
+    const packages: Record<string, Uint8Array>[] = [{ 'readme.md': Buffer.from('missing') }, { 'SKILL.md': Buffer.from(manual()), 'other/SKILL.md': Buffer.from(manual()) }];
+    for (const files of packages) {
+      expect(upload(uploadBody('bad.zip', zipSync(files)), {})).toMatchObject({ ok: false });
+    }
+    expect(upload({ body: { filename: 'guide.md', contentBase64: 'invalid!' } }, {})).toMatchObject({ ok: false });
+    for (const filename of ['../guide.md', '/guide.md', 'C:\\guide.md', 'guide.txt']) {
+      expect(upload(uploadBody(filename, Buffer.from(manual())), {})).toMatchObject({ ok: false });
+    }
+    await env.pluginScope.dispose();
+  });
+
+  it('exports managed skills as markdown or a requested ZIP', async () => {
+    const env = await createTestEnv();
+    env.routes.get('POST /skills')!({ body: { name: 'managed-skill', content: manual('managed-skill') } }, {});
+    const download = env.routes.get('GET /skills/:id/export')!;
+    let output: Uint8Array | undefined;
+    let contentType: unknown;
+    const response = {
+      writeHead(_status: number, headers: Record<string, unknown>) { contentType = headers['Content-Type']; },
+      end(data: Uint8Array) { output = data; },
+    };
+    download({ params: { id: 'managed-skill' } }, response);
+    expect(contentType).toBe('text/markdown; charset=utf-8');
+    expect(Buffer.from(output!).toString()).toBe(manual('managed-skill'));
+    download({ params: { id: 'managed-skill' }, query: { format: 'zip' } }, response);
+    expect(contentType).toBe('application/zip');
+    expect(Buffer.from(unzipSync(output!)['SKILL.md']!).toString()).toBe(manual('managed-skill'));
+    expect(download({ params: { id: '../missing' } }, {})).toMatchObject({ ok: false });
+    let errorStatus = 0;
+    let errorBody = '';
+    const errorResult = download({ params: { id: 'missing' } }, {
+      writeHead(status: number) { errorStatus = status; },
+      end(data: Uint8Array) { errorBody = Buffer.from(data).toString(); },
+    });
+    expect(errorResult).toBeUndefined();
+    expect(errorStatus).toBe(400);
+    expect(JSON.parse(errorBody)).toMatchObject({ ok: false, status: 400, error: '技能不存在' });
+    await env.pluginScope.dispose();
+  });
+
+  it('never exposes a persisted absolute filePath for managed skills', async () => {
+    const env = await createTestEnv({
+      setup(dirs) {
+        fs.writeFileSync(path.join(dirs.dataDir, 'skills.json'), JSON.stringify([{
+          id: 'managed',
+          name: 'managed',
+          description: 'managed',
+          content: manual('managed'),
+          body: 'Use this skill.',
+          enabled: true,
+          source: 'webui',
+          filePath: path.join(dirs.base, 'secret'),
+        }]));
+      },
+    });
+    const listed = env.routes.get('GET /skills')!({}, {});
+    expect(listed.skills).toHaveLength(1);
+    expect(listed.skills[0].filePath).toBeUndefined();
+    expect(JSON.stringify(listed)).not.toContain(env.dirs.base);
+    await env.pluginScope.dispose();
+  });
 });
 
 describe('ext-mcp-skills plugin', () => {

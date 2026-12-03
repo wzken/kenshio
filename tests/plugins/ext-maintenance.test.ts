@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as extMaintenance from '../../plugins/ext-maintenance.ts';
 
@@ -142,6 +143,125 @@ describe('ext-maintenance plugin', () => {
     };
     return ctx;
   }
+
+  it.each([undefined, '', '../cache', 'ALL', 1, {}, ['cache']])('rejects invalid cleanup target %j', async (target) => {
+    extMaintenance.apply(createMockCtx());
+    expect(await routes.get('POST /cleanup')!({ body: { target } }, undefined)).toMatchObject({ ok: false, status: 400 });
+  });
+
+  it.each(['cache', 'logs', 'traces', 'all'])('cleans %s with retention and active-file protection', async (target) => {
+    const database = new DatabaseSync(':memory:');
+    try {
+      database.exec('CREATE TABLE turn_traces (id TEXT, started_at INTEGER, finished_at INTEGER, outcome TEXT)');
+      const now = Date.now();
+      const old = now - 40 * 86_400_000;
+      const insert = database.prepare('INSERT INTO turn_traces VALUES (?, ?, ?, ?)');
+      insert.run('old', old, old + 1, 'committed');
+      insert.run('recent', now, now + 1, 'committed');
+      insert.run('running', old, 0, 'running');
+      const ctx = createMockCtx();
+      ctx.storage.db.prepare = database.prepare.bind(database);
+      extMaintenance.apply(ctx);
+      const write = (relative: string, expired = true): string => {
+        const full = path.join(dataDir, relative);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, '12345');
+        if (expired) fs.utimesSync(full, new Date(old), new Date(old));
+        return full;
+      };
+      const cacheFile = write('cache/other/old.bin');
+      const recentCache = write('cache/other/new.bin', false);
+      const uploads = write('cache/webui-uploads/active.bin');
+      const backupScratch = write('cache/ext-maintenance/backup.db');
+      const expiredLog = write('logs/kenshio-2020-01-01.log');
+      const expiredJsonl = write('logs/kenshio-2020-01-02.jsonl');
+      const expiredRotatedJsonl = write('logs/kenshio-2020-01-03.2.jsonl');
+      const expiredRotatedLegacy = write('logs/kenshio-2020-01-04.log.1');
+      const recentLog = write('logs/recent.log', false);
+      const today = new Intl.DateTimeFormat('en-CA').format(new Date());
+      const activeLog = write(`logs/kenshio-${today}.log`);
+      const activeJsonl = write(`logs/kenshio-${today}.jsonl`);
+      const activeRotatedJsonl = write(`logs/kenshio-${today}.1.jsonl`);
+      const unrelatedLog = write('logs/application.log');
+      const unrelatedJsonl = write('logs/notes.jsonl');
+      const unrelated = write('logs/settings.json');
+      const result = await routes.get('POST /cleanup')!({ body: { target } }, undefined);
+      const cacheRemoved = target === 'cache' || target === 'all';
+      const logsRemoved = target === 'logs' || target === 'all';
+      const tracesRemoved = target === 'traces' || target === 'all';
+      expect(result).toMatchObject({
+        ok: true,
+        reclaimedBytes: Number(cacheRemoved) * 5 + Number(logsRemoved) * 20,
+        details: {
+          cache: { removedFiles: Number(cacheRemoved) },
+          logs: { removedFiles: Number(logsRemoved) * 4, retentionDays: 14 },
+          traces: { removedRows: Number(tracesRemoved), retentionDays: 30, batchLimit: 1000 },
+        },
+      });
+      expect(fs.existsSync(cacheFile)).toBe(!cacheRemoved);
+      for (const expired of [expiredLog, expiredJsonl, expiredRotatedJsonl, expiredRotatedLegacy]) {
+        expect(fs.existsSync(expired)).toBe(!logsRemoved);
+      }
+      for (const preserved of [
+        recentCache,
+        uploads,
+        backupScratch,
+        recentLog,
+        activeLog,
+        activeJsonl,
+        activeRotatedJsonl,
+        unrelatedLog,
+        unrelatedJsonl,
+        unrelated,
+      ]) {
+        expect(fs.existsSync(preserved)).toBe(true);
+      }
+      expect(database.prepare('SELECT id FROM turn_traces ORDER BY id').all().map((row) => row.id)).toEqual(tracesRemoved ? ['recent', 'running'] : ['old', 'recent', 'running']);
+    } finally {
+      database.close();
+    }
+  });
+
+  it('skips junctions that escape the cleanup root', async () => {
+    extMaintenance.apply(createMockCtx());
+    const outside = path.join(rootDir, 'outside');
+    fs.mkdirSync(outside);
+    const victim = path.join(outside, 'keep.log');
+    fs.writeFileSync(victim, 'preserved');
+    fs.utimesSync(victim, new Date(0), new Date(0));
+    fs.symlinkSync(outside, path.join(dataDir, 'cache', 'escape'), 'junction');
+    fs.mkdirSync(path.join(dataDir, 'logs'), { recursive: true });
+    const logVictim = path.join(outside, 'kenshio-2000-01-01.jsonl');
+    fs.writeFileSync(logVictim, 'preserved');
+    fs.utimesSync(logVictim, new Date(0), new Date(0));
+    fs.symlinkSync(outside, path.join(dataDir, 'logs', 'escape'), 'junction');
+    expect(await routes.get('POST /cleanup')!({ body: { target: 'cache' } }, undefined)).toMatchObject({
+      ok: true,
+      reclaimedBytes: 0,
+      details: { cache: { removedFiles: 0 } },
+    });
+    expect(await routes.get('POST /cleanup')!({ body: { target: 'logs' } }, undefined)).toMatchObject({
+      ok: true,
+      reclaimedBytes: 0,
+      details: { logs: { removedFiles: 0 } },
+    });
+    expect(fs.readFileSync(victim, 'utf8')).toBe('preserved');
+    expect(fs.readFileSync(logVictim, 'utf8')).toBe('preserved');
+  });
+
+  it('bounds trace pruning per request', async () => {
+    const database = new DatabaseSync(':memory:');
+    try {
+      database.exec("CREATE TABLE turn_traces (started_at INTEGER, finished_at INTEGER, outcome TEXT); WITH RECURSIVE rows(count) AS (SELECT 1 UNION ALL SELECT count + 1 FROM rows WHERE count < 1001) INSERT INTO turn_traces SELECT 1, 2, 'committed' FROM rows");
+      const ctx = createMockCtx();
+      ctx.storage.db.prepare = database.prepare.bind(database);
+      extMaintenance.apply(ctx);
+      expect(await routes.get('POST /cleanup')!({ body: { target: 'traces' } }, undefined)).toMatchObject({ ok: true, details: { traces: { removedRows: 1000 } } });
+      expect(database.prepare('SELECT count(*) AS remaining FROM turn_traces').get()?.remaining).toBe(1);
+    } finally {
+      database.close();
+    }
+  });
 
   it('encodes/decodes Base32 and computes RFC 6238 TOTP with [-1, 0, +1] window tolerance', () => {
     const raw = Buffer.from('12345678901234567890', 'ascii');

@@ -125,7 +125,15 @@ function toEvolutionRecord(row: EvolutionRow): PersonaEvolutionRecord {
   };
 }
 
-export function createPersonaStore(db: Database): PersonaStore {
+export type PersonaDeleteResult =
+  | { ok: true; id: string; affectedSessions: number; deletedEvolutions: number }
+  | { ok: false; code: 'invalid_id' | 'not_found' | 'default_persona' | 'last_persona' | 'bound_sessions'; error: string; affectedSessions: number };
+
+export interface DeletablePersonaStore extends PersonaStore {
+  delete(id: string, options?: { force?: boolean }): PersonaDeleteResult;
+}
+
+export function createPersonaStore(db: Database): DeletablePersonaStore {
   function getRow(id: string): PersonaRow | undefined {
     return db.prepare('SELECT * FROM personas WHERE id = ?').get(id) as PersonaRow | undefined;
   }
@@ -142,7 +150,7 @@ export function createPersonaStore(db: Database): PersonaStore {
     return row;
   }
 
-  const store: PersonaStore = {
+  const store: DeletablePersonaStore = {
     create(input: PersonaCreateInput): PersonaRecord {
       const id = String(input.id ?? '').trim();
       const name = String(input.name ?? '').trim();
@@ -219,6 +227,33 @@ export function createPersonaStore(db: Database): PersonaStore {
         return toPersonaRecord(requirePersona(id));
       });
       return run();
+    },
+
+    delete(id: string, options?: { force?: boolean }): PersonaDeleteResult {
+      const personaId = String(id ?? '').trim();
+      if (!personaId) return { ok: false, code: 'invalid_id', error: '缺少人格 ID。', affectedSessions: 0 };
+      return db.transaction((): PersonaDeleteResult => {
+        if (!getRow(personaId)) {
+          return { ok: false, code: 'not_found', error: `人格 ${personaId} 不存在。`, affectedSessions: 0 };
+        }
+        const sessions = db.prepare('SELECT session_id FROM persona_sessions WHERE persona_id = ?')
+          .all(personaId) as Array<{ session_id: string }>;
+        const affectedSessions = sessions.length;
+        if (personaId === 'kenshio') {
+          return { ok: false, code: 'default_persona', error: '不能删除内置默认人格栞汐（kenshio）。', affectedSessions };
+        }
+        const count = db.prepare('SELECT COUNT(*) AS total FROM personas').get() as { total: number };
+        if (count.total <= 1) {
+          return { ok: false, code: 'last_persona', error: '只剩最后一个人格，不能删除；必须保留一个默认人格。', affectedSessions };
+        }
+        if (affectedSessions > 0 && options?.force !== true) {
+          return { ok: false, code: 'bound_sessions', error: `该人格仍绑定 ${affectedSessions} 个会话；请明确使用 force=1 解绑后删除。`, affectedSessions };
+        }
+        db.prepare('DELETE FROM persona_sessions WHERE persona_id = ?').run(personaId);
+        const deletedEvolutions = db.prepare('DELETE FROM persona_evolutions WHERE persona_id = ?').run(personaId).changes;
+        db.prepare('DELETE FROM personas WHERE id = ?').run(personaId);
+        return { ok: true, id: personaId, affectedSessions, deletedEvolutions };
+      })();
     },
 
     bindSession(sessionId: string, personaId: string): void {

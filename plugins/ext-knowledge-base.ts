@@ -77,6 +77,10 @@ interface KbBaseRow {
   scope_key: string;
   visibility: string;
   name?: string;
+  description?: string;
+  chunk_size?: number | null;
+  chunk_overlap?: number | null;
+  top_k?: number | null;
   [key: string]: unknown;
 }
 
@@ -812,6 +816,42 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   ctx.storage.migrate(name, 2, [
     'ALTER TABLE kb_docs ADD COLUMN content_hash TEXT',
   ]);
+  ctx.storage.migrate(name, 3, [
+    "ALTER TABLE kb_bases ADD COLUMN description TEXT NOT NULL DEFAULT ''",
+    'ALTER TABLE kb_bases ADD COLUMN chunk_size INTEGER',
+    'ALTER TABLE kb_bases ADD COLUMN chunk_overlap INTEGER',
+    'ALTER TABLE kb_bases ADD COLUMN top_k INTEGER',
+  ]);
+
+  const baseParams = (base: KbBaseRow) => ({
+    chunkSize: base.chunk_size ?? chunkSize,
+    chunkOverlap: base.chunk_overlap ?? chunkOverlap,
+    topK: base.top_k ?? defaultTopK,
+  });
+
+  const baseView = (base: KbBaseRow) => ({ ...base, scopeKey: base.scope_key, params: baseParams(base) });
+
+  const editableBase = (req: WebuiRequest, id: number): KbBaseRow => {
+    const requestedScope = req.query?.scopeKey ?? req.body?.scopeKey;
+    let condition = '';
+    const params: unknown[] = [id];
+    if (requestedScope !== undefined) {
+      if (requestedScope === 'global') {
+        condition = " AND b.visibility='public'";
+      } else {
+        try {
+          const privacy = ctx.storage.privacyClause(eventForScope(String(requestedScope)), 'b');
+          condition = ` AND ${privacy.sql}`;
+          params.push(...privacy.params);
+        } catch {
+          throw new KbNotFoundError('Knowledge base not found or inaccessible');
+        }
+      }
+    }
+    const base = db.prepare(`SELECT b.* FROM kb_bases b WHERE b.id=?${condition}`).get(...params) as KbBaseRow | undefined;
+    if (!base) throw new KbNotFoundError('Knowledge base not found or inaccessible');
+    return base;
+  };
 
   let disposed = false;
   let rebuilding = false;
@@ -1042,7 +1082,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const ingestDocument = async (baseId: number, title: string, source: string, text: string) => {
     const base =
       Number.isInteger(baseId) && baseId > 0
-        ? (db.prepare('SELECT id, scope_key, visibility FROM kb_bases WHERE id=?').get(baseId) as KbBaseRow | undefined)
+        ? (db.prepare('SELECT * FROM kb_bases WHERE id=?').get(baseId) as KbBaseRow | undefined)
         : null;
     if (!base) throw new KbInputError(`知识库 #${baseId} 不存在`);
 
@@ -1052,7 +1092,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       .get(baseId, contentHash) as { id?: number } | undefined;
     if (duplicate?.id) throw new KbInputError(`该知识库已存在完全相同内容的文档（#${duplicate.id}）`);
 
-    const parts = chunkText(text, chunkSize, chunkOverlap);
+    const settings = baseParams(base);
+    const parts = chunkText(text, settings.chunkSize, settings.chunkOverlap);
     if (!parts.length) throw new KbInputError('文档内容为空');
 
     const now = Date.now();
@@ -1104,13 +1145,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const searchKnowledgeBase = async (
     event: UnifiedMessageEvent,
     query: string,
-    topK = defaultTopK,
+    topK: number | undefined = undefined,
     baseId?: number,
     signal?: AbortSignal,
     publicOnly = false,
   ) => {
     const trimmed = query.trim();
-    const limit = Math.max(1, Math.min(20, Math.floor(topK || defaultTopK)));
+    const base = baseId ? db.prepare('SELECT * FROM kb_bases WHERE id=?').get(baseId) as KbBaseRow | undefined : undefined;
+    const limit = Math.max(1, Math.min(20, Math.floor(topK || (base ? baseParams(base).topK : defaultTopK))));
     if (!trimmed) {
       return { query: trimmed, usedVector: false, reranked: false, rerankCircuitOpen: false, hits: [] as KbHit[] };
     }
@@ -1374,7 +1416,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
            FROM kb_bases b ORDER BY b.id DESC`,
         )
         .all() as Array<KbBaseRow & { scope_key: string }>
-    ).map((base) => ({ ...base, scopeKey: base.scope_key })),
+    ).map(baseView),
     docs: db
       .prepare(
         `SELECT d.*,
@@ -1437,6 +1479,52 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       id,
       base: { id, name: title, scope_key: scope, scopeKey: scope, visibility, created_at: createdAt },
     };
+  });
+
+  route('PATCH', '/kbs/:id', (req) => {
+    const id = Number(req.params?.id);
+    if (!Number.isInteger(id) || id <= 0) throw new KbInputError('Invalid knowledge base ID');
+    const base = editableBase(req, id);
+    const body = req.body ?? {};
+    const title = body.name === undefined ? base.name : body.name;
+    const description = body.description === undefined ? base.description : body.description;
+    if (typeof title !== 'string' || !title.trim()) throw new KbInputError('Name must be a nonempty string');
+    if (typeof description !== 'string') throw new KbInputError('description must be a string');
+    if (body.params !== undefined && (body.params === null || typeof body.params !== 'object' || Array.isArray(body.params))) {
+      throw new KbInputError('params must be an object');
+    }
+    const updates = (body.params ?? {}) as Record<string, unknown>;
+    if (Object.keys(updates).some((key) => !['chunkSize', 'chunkOverlap', 'topK'].includes(key))) {
+      throw new KbInputError('params contains unsupported fields');
+    }
+    const settings = { ...baseParams(base), ...updates };
+    const validInteger = (value: unknown, min: number, max: number): value is number =>
+      typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
+    if (!validInteger(settings.chunkSize, 100, 2000)
+      || !validInteger(settings.chunkOverlap, 0, Math.min(400, Number(settings.chunkSize) - 1))
+      || !validInteger(settings.topK, 1, 12)) {
+      throw new KbInputError('chunkSize must be an integer in 100..2000, chunkOverlap in 0..400 and below chunkSize, topK in 1..12');
+    }
+    db.prepare('UPDATE kb_bases SET name=?,description=?,chunk_size=?,chunk_overlap=?,top_k=? WHERE id=?')
+      .run(title.trim(), description, settings.chunkSize, settings.chunkOverlap, settings.topK, id);
+    return { ok: true, id, base: baseView(editableBase(req, id)) };
+  });
+
+  route('DELETE', '/kbs/:id/chunks/:chunkId', (req) => {
+    const id = Number(req.params?.id);
+    const chunkId = Number(req.params?.chunkId);
+    if (!Number.isInteger(id) || id <= 0) throw new KbInputError('Invalid knowledge base ID');
+    if (!Number.isInteger(chunkId) || chunkId <= 0) throw new KbInputError('Invalid chunk ID');
+    const hasVectorTable = Boolean(tableSql('vec_kb'));
+    db.transaction(() => {
+      editableBase(req, id);
+      const chunk = db.prepare('SELECT id FROM kb_chunks WHERE id=? AND base_id=?').get(chunkId, id);
+      if (!chunk) throw new KbNotFoundError('Chunk not found or inaccessible');
+      db.prepare('DELETE FROM fts_kb WHERE rowid = CAST(? AS INTEGER)').run(chunkId);
+      if (hasVectorTable) db.prepare('DELETE FROM vec_kb WHERE rowid = CAST(? AS INTEGER)').run(chunkId);
+      db.prepare('DELETE FROM kb_chunks WHERE id=? AND base_id=?').run(chunkId, id);
+    })();
+    return { ok: true, id, chunkId, deleted: true };
   });
 
   route('DELETE', '/bases/:id', (req) => {
@@ -1579,7 +1667,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     return searchKnowledgeBase(
       makeTestEvent(chatType, chatType === 'group' ? String(body.groupId || 'default') : undefined, senderId, query),
       query,
-      Number(body.topK) || defaultTopK,
+      Number(body.topK) || undefined,
       body.baseId ? Number(body.baseId) : undefined,
     );
   });
@@ -1594,7 +1682,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const result = await searchKnowledgeBase(
       event,
       query,
-      Number(body.topK) || defaultTopK,
+      Number(body.topK) || undefined,
       body.baseId ? Number(body.baseId) : undefined,
       undefined,
       scopeKey === 'global',

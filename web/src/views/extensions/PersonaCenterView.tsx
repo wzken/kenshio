@@ -93,6 +93,7 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
   const [personaForm, setPersonaForm] = React.useState<PersonaForm>(emptyPersonaForm);
   const [personaError, setPersonaError] = React.useState('');
   const [expandedSources, setExpandedSources] = React.useState<Record<string, boolean>>({});
+  const [deletingPersona, setDeletingPersona] = React.useState<{ persona: Persona; boundCount?: number } | null>(null);
   const [deciding, setDeciding] = React.useState<{ proposal: Proposal; decision: 'approve' | 'reject' } | null>(null);
 
   const load = React.useCallback(async () => {
@@ -208,6 +209,41 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
       await load();
     } catch (err) {
       setPersonaError(errorCopy('保存人格失败', '请检查 ID 与长度后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const deletePersona = async (force = false) => {
+    if (!deletingPersona) return;
+    setBusy('delete-persona');
+    try {
+      const targetId = deletingPersona.persona.id;
+      const result = await extApi<{ ok?: boolean; error?: string; boundSessions?: number; affectedSessions?: number }>(
+        pluginName,
+        'DELETE',
+        `personas/${encodeURIComponent(targetId)}${force ? '?force=1' : ''}`,
+      );
+      if (result.ok === false) {
+        const count = result.boundSessions ?? result.affectedSessions;
+        if (!force && typeof count === 'number' && count > 0) {
+          setDeletingPersona({ persona: deletingPersona.persona, boundCount: count });
+          return;
+        }
+        setError(result.error || '删除人格失败');
+        setDeletingPersona(null);
+        return;
+      }
+      setDeletingPersona(null);
+      await load();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!force && /409|绑定|会话/.test(msg)) {
+        setDeletingPersona({ persona: deletingPersona.persona, boundCount: deletingPersona.boundCount ?? 1 });
+        return;
+      }
+      setError(errorCopy('删除人格失败', '默认人格或仅剩一个人格不可删除，请检查后重试', err));
+      setDeletingPersona(null);
     } finally {
       setBusy('');
     }
@@ -421,19 +457,31 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
                       </div>
                       <div className="font-mono text-[12px] text-zinc-500 dark:text-zinc-400">rev {persona.revision} · {persona.id}</div>
                     </div>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      onClick={() => {
-                        setPersonaForm({ ...persona, beginDialogs: persona.beginDialogs.map((dialog) => ({ ...dialog })), selectedTools: [...persona.selectedTools] });
-                        setPersonaError('');
-                        setExpandedSources({});
-                        setPersonaModal('edit');
-                      }}
-                    >
-                      <Pencil className="size-3.5" />
-                      编辑
-                    </Button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => {
+                          setPersonaForm({ ...persona, beginDialogs: persona.beginDialogs.map((dialog) => ({ ...dialog })), selectedTools: [...persona.selectedTools] });
+                          setPersonaError('');
+                          setExpandedSources({});
+                          setPersonaModal('edit');
+                        }}
+                      >
+                        <Pencil className="size-3.5" />
+                        编辑
+                      </Button>
+                      {persona.id !== 'kenshio' && personas.length > 1 && (
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          aria-label={`删除人格 ${persona.name}`}
+                          onClick={() => setDeletingPersona({ persona })}
+                        >
+                          <Trash2 className="size-3.5 text-red-500" />
+                        </Button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -642,6 +690,33 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
           </section>
           </div>
         </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(deletingPersona)}
+        onOpenChange={(open) => { if (!open && busy !== 'delete-persona') setDeletingPersona(null); }}
+        title={deletingPersona?.boundCount ? '该人格正被会话绑定' : '删除人格？'}
+        description={deletingPersona ? `${deletingPersona.persona.name} (${deletingPersona.persona.id})` : undefined}
+        size="sm"
+        footer={
+          <>
+            <Button variant="outline" size="sm" disabled={busy === 'delete-persona'} onClick={() => setDeletingPersona(null)}>取消</Button>
+            <Button
+              variant="destructive"
+              size="sm"
+              loading={busy === 'delete-persona'}
+              onClick={() => void deletePersona(Boolean(deletingPersona?.boundCount))}
+            >
+              {deletingPersona?.boundCount ? '解绑并删除' : '确认删除'}
+            </Button>
+          </>
+        }
+      >
+        <p className="text-[13px] leading-relaxed text-zinc-600 dark:text-zinc-300">
+          {deletingPersona?.boundCount
+            ? `仍有会话绑定到此人格，确认后将先自动解绑并改回默认人格，再删除该人格及演化记录。`
+            : '删除后该人格及其演化记录会被永久移除，且不可撤销。'}
+        </p>
       </Modal>
 
       <Modal

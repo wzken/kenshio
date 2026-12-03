@@ -1,5 +1,6 @@
 import * as React from 'react';
 import {
+  ArrowDown,
   ArrowDownToLine,
   Bot,
   Brain,
@@ -15,11 +16,13 @@ import {
   MessageSquarePlus,
   PanelRightOpen,
   Paperclip,
+  Pencil,
   Quote,
   RefreshCw,
   Search,
   Send,
   Sparkles,
+  Square,
   Terminal,
   Trash2,
   User,
@@ -186,6 +189,7 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [sending, setSending] = React.useState(false);
+  const [aborting, setAborting] = React.useState(false);
   const [sendingSandbox, setSendingSandbox] = React.useState(false);
   const [startedAt, setStartedAt] = React.useState(0);
   const [elapsed, setElapsed] = React.useState(0);
@@ -194,12 +198,18 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
   const [previewImage, setPreviewImage] = React.useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = React.useState<ChatSession | null>(null);
   const [deleting, setDeleting] = React.useState(false);
+  const [renamingId, setRenamingId] = React.useState('');
+  const [renameDraft, setRenameDraft] = React.useState('');
+  const [renaming, setRenaming] = React.useState(false);
   const [streaming, setStreaming] = React.useState<StreamingState>(EMPTY_STREAM);
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [drawerWidth, setDrawerWidth] = React.useState(420);
   const [quotedMessage, setQuotedMessage] = React.useState<ChatMessage | null>(null);
+  const [showScrollBottom, setShowScrollBottom] = React.useState(false);
+  const [dragActive, setDragActive] = React.useState(false);
   const listRef = React.useRef<HTMLDivElement | null>(null);
   const endRef = React.useRef<HTMLDivElement | null>(null);
+  const pinnedToBottomRef = React.useRef(true);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
   const activeIdRef = React.useRef('');
   const sseAbortRef = React.useRef<AbortController | null>(null);
@@ -430,9 +440,25 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
     return () => window.clearInterval(timer);
   }, [sending, startedAt]);
 
+  const scrollToBottom = React.useCallback((behavior: ScrollBehavior = 'smooth') => {
+    pinnedToBottomRef.current = true;
+    setShowScrollBottom(false);
+    endRef.current?.scrollIntoView({ block: 'end', behavior });
+  }, []);
+
+  const handleMessageScroll = React.useCallback((event: React.UIEvent<HTMLDivElement>) => {
+    const el = event.currentTarget;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const pinned = distanceFromBottom < 80;
+    pinnedToBottomRef.current = pinned;
+    setShowScrollBottom(!pinned && el.scrollHeight > el.clientHeight + 120);
+  }, []);
+
   React.useEffect(() => {
-    endRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' });
-  }, [messages.length, sending]);
+    if (pinnedToBottomRef.current) {
+      endRef.current?.scrollIntoView({ block: 'end', behavior: 'smooth' });
+    }
+  }, [messages.length, sending, streaming.text]);
 
   // 输入框按内容自动增高（上限 140px）
   React.useEffect(() => {
@@ -447,7 +473,29 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
     setMessages(session.messages ?? []);
     setStreaming(EMPTY_STREAM);
     setQuotedMessage(null);
+    pinnedToBottomRef.current = true;
+    setShowScrollBottom(false);
     void connectSse(session.id);
+  };
+
+  const commitRenameSession = async (sessionId: string) => {
+    const title = renameDraft.trim();
+    if (!title) {
+      setRenamingId('');
+      return;
+    }
+    setRenaming(true);
+    try {
+      const res = await api<{ ok?: boolean; error?: string }>('PATCH', `/api/ext/${WEBCHAT}/sessions/${encodeURIComponent(sessionId)}`, { title });
+      if (res.ok === false) throw new Error(res.error || '重命名失败');
+      setSessions((current) => current.map((item) => (item.id === sessionId ? { ...item, title } : item)));
+      setRenamingId('');
+      showToast('会话标题已更新', 'success');
+    } catch (err) {
+      showToast(errorCopy('重命名会话失败', '请稍后重试', err), 'error');
+    } finally {
+      setRenaming(false);
+    }
   };
 
   const newChat = () => {
@@ -458,6 +506,21 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
     setQuotedMessage(null);
     closeSse();
     textareaRef.current?.focus();
+  };
+
+  const abortActiveTurn = async () => {
+    const sid = activeIdRef.current;
+    if (!sid || aborting) return;
+    setAborting(true);
+    try {
+      await api<{ ok?: boolean; aborted?: boolean }>('POST', `/api/ext/${WEBCHAT}/sessions/${encodeURIComponent(sid)}/abort`);
+      setStreaming(EMPTY_STREAM);
+      showToast('已请求停止本次生成', 'info');
+    } catch (err) {
+      showToast(errorCopy('停止生成失败', '请稍后重试', err), 'error');
+    } finally {
+      setAborting(false);
+    }
   };
 
   const confirmDeleteSession = async () => {
@@ -769,23 +832,78 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
                       : 'text-zinc-600 hover:bg-black/[0.035] dark:text-zinc-300 dark:hover:bg-white/[0.05]',
                   )}
                 >
-                  <button type="button" className="min-w-0 flex-1 cursor-pointer text-left" onClick={() => selectSession(session)}>
-                    <div className="truncate font-medium">{session.title || '未命名对话'}</div>
-                    <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-zinc-400">
-                      <span>{session.chatType === 'group' ? '模拟群聊' : '私聊'}</span>
-                      <span>·</span>
-                      <span>{formatTimeShort(session.updatedAt)}</span>
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    title="删除对话"
-                    aria-label="删除对话"
-                    className="rounded-md p-1 text-zinc-400 opacity-0 transition-[background-color,border-color,color,box-shadow,opacity,transform] hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
-                    onClick={() => setPendingDelete(session)}
-                  >
-                    <Trash2 className="size-3.5" />
-                  </button>
+                  {renamingId === session.id ? (
+                    <form
+                      className="flex min-w-0 flex-1 items-center gap-1"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void commitRenameSession(session.id);
+                      }}
+                    >
+                      <input
+                        autoFocus
+                        maxLength={80}
+                        value={renameDraft}
+                        disabled={renaming}
+                        onChange={(event) => setRenameDraft(event.target.value)}
+                        onKeyDown={(event) => {
+                          if (event.key === 'Escape') setRenamingId('');
+                        }}
+                        aria-label="编辑会话标题"
+                        className="min-w-0 flex-1 rounded border border-teal-500/50 bg-white px-1.5 py-0.5 text-[12px] text-zinc-900 outline-none dark:bg-zinc-900 dark:text-zinc-100"
+                      />
+                      <button
+                        type="submit"
+                        disabled={renaming}
+                        aria-label="保存标题"
+                        className="rounded p-1 text-teal-600 hover:bg-teal-50 dark:text-teal-400 dark:hover:bg-teal-950/40"
+                      >
+                        <Check className="size-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRenamingId('')}
+                        aria-label="取消重命名"
+                        className="rounded p-1 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                      >
+                        <X className="size-3.5" />
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      <button type="button" className="min-w-0 flex-1 cursor-pointer text-left" onClick={() => selectSession(session)}>
+                        <div className="truncate font-medium">{session.title || '未命名对话'}</div>
+                        <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-zinc-400">
+                          <span>{session.chatType === 'group' ? '模拟群聊' : '私聊'}</span>
+                          <span>·</span>
+                          <span>{formatTimeShort(session.updatedAt)}</span>
+                        </div>
+                      </button>
+                      <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                        <button
+                          type="button"
+                          title="重命名对话"
+                          aria-label="重命名对话"
+                          className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-black/[0.05] hover:text-zinc-700 dark:hover:bg-white/[0.08] dark:hover:text-zinc-200"
+                          onClick={() => {
+                            setRenamingId(session.id);
+                            setRenameDraft(session.title || '');
+                          }}
+                        >
+                          <Pencil className="size-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          title="删除对话"
+                          aria-label="删除对话"
+                          className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
+                          onClick={() => setPendingDelete(session)}
+                        >
+                          <Trash2 className="size-3.5" />
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               );
             })
@@ -863,7 +981,11 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
         </header>
 
         {/* 消息流 */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6">
+        <div
+          ref={listRef}
+          onScroll={handleMessageScroll}
+          className="relative min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6"
+        >
           <div className="mx-auto max-w-3xl space-y-5">
             {messages.length === 0 && !sending ? (
               <div className="mx-auto max-w-xl py-10 text-center">
@@ -1185,7 +1307,38 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
                 </button>
               </div>
             )}
-            <div className="flex items-end gap-2 rounded-[14px] border border-black/[0.09] bg-white p-2 transition-colors focus-within:border-[#0f766e] focus-within:ring-2 focus-within:ring-[#0f766e]/15 dark:border-white/[0.1] dark:bg-[#14161a] dark:focus-within:border-[#38b2ac] dark:focus-within:ring-[#38b2ac]/20">
+            {showScrollBottom && (
+              <div className="pointer-events-none sticky bottom-3 z-10 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => scrollToBottom('smooth')}
+                  className="pointer-events-auto inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-3 py-1.5 text-[12px] font-medium text-zinc-700 shadow-sm transition-colors hover:border-[#0f766e]/40 hover:text-[#0f766e] dark:border-white/[0.12] dark:bg-[#181a1f] dark:text-zinc-200 dark:hover:text-[#38b2ac]"
+                >
+                  <ArrowDown className="size-3.5" />
+                  回到底部
+                </button>
+              </div>
+            )}
+            <div
+              onDragOver={(event) => {
+                if (authDisabled || sending) return;
+                event.preventDefault();
+                if (!dragActive) setDragActive(true);
+              }}
+              onDragLeave={() => setDragActive(false)}
+              onDrop={(event) => {
+                event.preventDefault();
+                setDragActive(false);
+                if (authDisabled || sending) return;
+                if (event.dataTransfer.files?.length) void addPendingFiles(event.dataTransfer.files);
+              }}
+              className={cn(
+                'flex items-end gap-2 rounded-[14px] border bg-white p-2 transition-colors focus-within:border-[#0f766e] focus-within:ring-2 focus-within:ring-[#0f766e]/15 dark:bg-[#14161a] dark:focus-within:border-[#38b2ac] dark:focus-within:ring-[#38b2ac]/20',
+                dragActive
+                  ? 'border-[#0f766e] ring-2 ring-[#0f766e]/20 dark:border-[#38b2ac]'
+                  : 'border-black/[0.09] dark:border-white/[0.1]',
+              )}
+            >
               <input
                 ref={fileInputRef}
                 type="file"
@@ -1235,27 +1388,48 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
                 <textarea
                   ref={textareaRef}
                   value={draft}
+                  disabled={authDisabled}
                   onChange={(event) => setDraft(event.target.value)}
+                  onPaste={(event) => {
+                    if (authDisabled || sending) return;
+                    const files = event.clipboardData?.files;
+                    if (files && files.length > 0) {
+                      event.preventDefault();
+                      void addPendingFiles(files);
+                    }
+                  }}
                   onKeyDown={(event) => {
-                    if (event.key === 'Enter' && !event.shiftKey) {
+                    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                       event.preventDefault();
                       void send();
                     }
                   }}
                   rows={1}
-                  placeholder="给栞汐发消息… 可附带 csv/xlsx/pdf 等数据文件"
-                  className="max-h-[140px] min-h-[38px] w-full resize-none bg-transparent px-2.5 py-2 text-[13px] leading-relaxed text-zinc-900 outline-none placeholder:text-zinc-400 dark:text-zinc-100"
+                  placeholder="给栞汐发消息… 支持拖拽或粘贴数据文件"
+                  className="max-h-[140px] min-h-[38px] w-full resize-none bg-transparent px-2.5 py-2 text-[13px] leading-relaxed text-zinc-900 outline-none placeholder:text-zinc-400 disabled:opacity-50 dark:text-zinc-100"
                 />
               </div>
-              <button
-                type="button"
-                onClick={() => void send()}
-                disabled={(!draft.trim() && pendingFiles.length === 0) || sending}
-                className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#0f766e] px-4 text-[13px] font-medium text-white transition-colors hover:bg-[#115e59] disabled:cursor-not-allowed disabled:opacity-40 dark:bg-[#38b2ac] dark:text-[#051d1c] dark:hover:bg-[#4fd1c5]"
-              >
-                {sending ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
-                <span>发送</span>
-              </button>
+              {sending && activeId ? (
+                <button
+                  type="button"
+                  onClick={() => void abortActiveTurn()}
+                  disabled={aborting}
+                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[10px] border border-rose-300 bg-rose-50 px-3.5 text-[13px] font-medium text-rose-700 transition-colors hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-rose-800/80 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-950/70"
+                >
+                  {aborting ? <Loader2 className="size-3.5 animate-spin" /> : <Square className="size-3.5 fill-current" />}
+                  <span>停止</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void send()}
+                  disabled={authDisabled || (!draft.trim() && pendingFiles.length === 0) || sending}
+                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#0f766e] px-4 text-[13px] font-medium text-white transition-colors hover:bg-[#115e59] disabled:cursor-not-allowed disabled:opacity-40 dark:bg-[#38b2ac] dark:text-[#051d1c] dark:hover:bg-[#4fd1c5]"
+                >
+                  {sending ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
+                  <span>发送</span>
+                </button>
+              )}
             </div>
             <div className="mt-1.5 flex items-center justify-between px-1 text-[12px] text-zinc-400">
               <span className="inline-flex items-center gap-1">

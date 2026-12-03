@@ -68,6 +68,7 @@ interface WebChatReplyPayload {
 const webChatTurn = Symbol('webchat-turn');
 interface WebChatTurn {
   sessionId: string;
+  signal: AbortSignal;
   reasoning: string;
   replies: ChatMsg[];
   telemetry?: ChatTelemetry;
@@ -110,6 +111,7 @@ export function createWebChatPlatformAdapter(options: WebChatAdapterOptions): Pl
       const sessionId = sessionIdOf(target);
       const turn = (content as OutboundMessage & { [webChatTurn]?: WebChatTurn })[webChatTurn];
       const current = turn?.sessionId === sessionId ? turn : undefined;
+      if (current?.signal.aborted) return;
       const message = options.persistReply(sessionId, {
         text: outboundText(content),
         ...(content.images?.length ? { images: [...content.images] } : {}),
@@ -424,6 +426,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const effectiveMockAdmin = Boolean(config.mockAsAdmin) && adminUids.has(mockUserId);
 
   const sseClients = new Map<string, Set<WebuiResponse>>();
+  const activeTurns = new Map<string, AbortController>();
   const sessions = new Map<string, ChatSession>();
   const sessionIndex = new Map<string, SessionMeta>();
   const turns = new WeakMap<NonNullable<UnifiedMessageEvent['onProgress']>, WebChatTurn>();
@@ -620,6 +623,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   };
 
   const deleteSession = (sessionId: string): void => {
+    abortTurn(sessionId);
     sessions.delete(sessionId);
     sessionIndex.delete(sessionId);
     try {
@@ -761,6 +765,19 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         : sessionIndex.size),
       defaults,
     };
+  });
+
+  const abortTurn = (sessionId: string): boolean => {
+    const controller = activeTurns.get(sessionId);
+    if (!controller) return false;
+    activeTurns.delete(sessionId);
+    controller.abort();
+    pushSse(sessionId, 'done', { sessionId, aborted: true });
+    return true;
+  };
+
+  ctx.webui.registerRoute(name, 'POST', '/sessions/:id/abort', (req) => {
+    return { ok: true, aborted: abortTurn(req.params?.id ?? '') };
   });
 
   ctx.webui.registerRoute(name, 'DELETE', '/sessions/:id', (req) => {
@@ -958,7 +975,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       files: decodedFiles.items.length ? decodedFiles.items.map((item) => ({ name: item.name })) : undefined,
       ts: userTs,
     };
-    const turn: WebChatTurn = { sessionId, reasoning: '', replies: [] };
+    if (activeTurns.has(sessionId)) return { ok: false, error: '本会话正在执行，请等待完成或中止本轮。' };
+    const controller = new AbortController();
+    activeTurns.set(sessionId, controller);
+    const turn: WebChatTurn = { sessionId, signal: controller.signal, reasoning: '', replies: [] };
 
     const event: UnifiedMessageEvent = {
       platform: 'webchat',
@@ -987,6 +1007,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       synthetic: true,
       skipMemory,
       onProgress: (progress: ProgressEvent) => {
+        if (controller.signal.aborted) return;
         const config = pipelineConfig();
         if (progress.kind === 'reasoning') {
           if (config?.displayReasoningText !== true) return;
@@ -998,6 +1019,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         pushSse(sessionId, progress.kind, progress);
       },
       reply: async (content) => {
+        if (controller.signal.aborted) return;
         const normalized = normalizeReply(content);
         const message = persistAssistantReply(sessionId, {
           ...normalized,
@@ -1012,7 +1034,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     let savedMessage: ChatMsg | undefined;
     const fail = (error: string) => {
       // ext-bridge reserves the SSE event name `error` for transport errors.
-      pushSse(sessionId, 'failed', { sessionId, message: error });
+      if (!controller.signal.aborted) pushSse(sessionId, 'failed', { sessionId, message: error });
       return { ok: false, sessionId, message: savedMessage, replies: turn.replies, error };
     };
     try {
@@ -1021,7 +1043,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       pushSse(sessionId, 'message_saved', { sessionId, message: userMessage });
       const ingress = ctx.get('ingress') as Context['ingress'] | undefined;
       if (!ingress) return fail('本轮执行失败，请稍后重试。');
-      const receipt = await ingress.submit(event);
+      const receipt = await ingress.submit(event, controller.signal);
+      if (controller.signal.aborted) return fail('本轮已中止。');
       if (receipt.kind === 'rejected') return fail('消息未被接收，请稍后重试。');
       if (receipt.kind === 'turn') {
         const { status, outcome } = receipt.result;
@@ -1031,11 +1054,15 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       pushSse(sessionId, 'done', { sessionId, replyCount: turn.replies.length });
       return { ok: true, sessionId, message: userMessage, replies: turn.replies };
     } catch {
+      if (controller.signal.aborted) return fail('本轮已中止。');
       return fail(savedMessage ? '本轮执行失败，请稍后重试。' : '消息保存失败，请稍后重试。');
+    } finally {
+      if (activeTurns.get(sessionId) === controller) activeTurns.delete(sessionId);
     }
   }, { maxBodyBytes: 32 * 1024 * 1024 });
 
   ctx.effect(() => () => {
+    for (const sessionId of activeTurns.keys()) abortTurn(sessionId);
     for (const clients of sseClients.values()) {
       for (const response of clients) {
         try {

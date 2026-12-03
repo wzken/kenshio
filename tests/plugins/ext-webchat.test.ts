@@ -369,6 +369,100 @@ describe('ext-webchat incremental session persistence', () => {
     await expect(h.send('private:sse-bad', '空 Set 清理后仍可安全推送')).resolves.toBeUndefined();
   });
 
+  it('aborts the current turn and broadcasts one terminal event to every session client', async () => {
+    let signal: AbortSignal | undefined;
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const h = await setup(undefined, { dispatch: async (event, currentSignal) => {
+      signal = currentSignal;
+      await pending;
+      event.onProgress?.({ kind: 'delta', text: 'late delta' });
+      await event.reply('late reply');
+      throw new Error('aborted upstream');
+    } });
+    const sessionId = 'private:abort';
+    const first = openSse(h.routes, sessionId);
+    const second = openSse(h.routes, sessionId);
+    const other = openSse(h.routes, 'private:other');
+    const sending = h.routes.get('POST /send')!({ body: { sessionId, text: 'hello' } });
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    const abort = h.routes.get('POST /sessions/:id/abort')!;
+    expect(abort({ params: { id: sessionId } })).toEqual({ ok: true, aborted: true });
+    expect(signal!.aborted).toBe(true);
+    expect(abort({ params: { id: sessionId } })).toEqual({ ok: true, aborted: false });
+    release();
+    expect(await sending).toMatchObject({ ok: false, error: '本轮已中止。', replies: [] });
+    for (const client of [first, second]) {
+      const terminal = client.res.frames.filter((frame) => frame.startsWith('event: done'));
+      expect(terminal).toEqual([`event: done\ndata: ${JSON.stringify({ sessionId, aborted: true })}\n\n`]);
+      expect(client.res.frames.join('')).not.toContain('late');
+      expect(client.res.frames.join('')).not.toContain('event: failed');
+    }
+    expect(other.res.frames.join('')).not.toContain('event: done');
+    for (const client of [first, second, other]) client.close();
+    await Promise.all([first.pending, second.pending, other.pending]);
+  });
+
+  it('returns aborted false without an active turn and cleans up completed turns', async () => {
+    const h = await setup();
+    const sessionId = 'private:idle';
+    const abort = () => h.routes.get('POST /sessions/:id/abort')!({ params: { id: sessionId } });
+    expect(abort()).toEqual({ ok: true, aborted: false });
+    await h.routes.get('POST /send')!({ body: { sessionId, text: 'hello' } });
+    expect(abort()).toEqual({ ok: true, aborted: false });
+  });
+
+  it('keeps later turns abortable after an older aborted turn settles', async () => {
+    const signals: AbortSignal[] = [];
+    const releases: Array<() => void> = [];
+    const h = await setup(undefined, { dispatch: async (_event, signal) => {
+      signals.push(signal!);
+      await new Promise<void>((resolve) => { releases.push(resolve); });
+      return { kind: 'handled' };
+    } });
+    const sessionId = 'private:next';
+    const send = () => h.routes.get('POST /send')!({ body: { sessionId, text: 'hello' } });
+    const abort = () => h.routes.get('POST /sessions/:id/abort')!({ params: { id: sessionId } });
+    const first = send();
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    expect(await send()).toMatchObject({ ok: false });
+    expect(signals).toHaveLength(1);
+    expect(abort().aborted).toBe(true);
+    const second = send();
+    await vi.waitFor(() => expect(signals).toHaveLength(2));
+    releases[0]();
+    await first;
+    expect(signals[1].aborted).toBe(false);
+    expect(abort().aborted).toBe(true);
+    expect(signals[1].aborted).toBe(true);
+    releases[1]();
+    await second;
+  });
+
+  it.each(['delete', 'dispose'] as const)('aborts in-flight turns on session %s', async (action) => {
+    let signal: AbortSignal | undefined;
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const h = await setup(undefined, { dispatch: async (event, currentSignal) => {
+      signal = currentSignal;
+      await pending;
+      await event.reply('late reply');
+      return { kind: 'handled' };
+    } });
+    const sessionId = 'private:cleanup';
+    const sending = h.routes.get('POST /send')!({ body: { sessionId, text: 'hello' } });
+    await vi.waitFor(() => expect(signal).toBeDefined());
+    if (action === 'delete') h.routes.get('DELETE /sessions/:id')!({ params: { id: sessionId } });
+    else await h.ctx.root.fiber.dispose();
+    expect(signal!.aborted).toBe(true);
+    release();
+    expect(await sending).toMatchObject({ ok: false, replies: [] });
+    if (action === 'delete') {
+      const result = h.routes.get('GET /sessions')!({ query: {} });
+      expect(result.sessions).toHaveLength(0);
+    }
+  });
+
   it('POST /send 把 reply 推成 SSE reply 事件；dispatch 抛错时推 failed（而非被 ext-bridge 吞掉的 error）', async () => {
     let dispatchMode: 'reply' | 'throw' = 'reply';
     const h = await setup(undefined, {

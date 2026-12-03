@@ -66,6 +66,81 @@ describe('LEDGER-05 共用大脑与人格事务', () => {
     expect(link).toEqual({ scope_key: 'qq:group:100', visibility: 'group_shared' });
   });
 
+  it('保护内置默认人格与最后一个隐式默认人格，即使强制也不删除', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    store.create({ id: 'custom', name: '自定义', body: '正文' });
+    expect(store.delete('custom', { force: true })).toMatchObject({ ok: false, code: 'last_persona', error: expect.stringContaining('最后一个') });
+    store.create({ id: 'kenshio', name: '栞汐', body: '默认' });
+    expect(store.delete('kenshio', { force: true })).toMatchObject({ ok: false, code: 'default_persona' });
+    expect(store.list()).toHaveLength(2);
+  });
+
+  it('默认拒绝删除已绑定人格并报告全部受影响会话', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    store.create({ id: 'kenshio', name: '默认', body: '默认' });
+    store.create({ id: 'custom', name: '自定义', body: '正文' });
+    store.bindSession('qq:group:1', 'custom');
+    store.bindSession('qq:private:2', 'custom');
+    const evolution = store.proposeEvolution({ personaId: 'custom', proposedBody: '演化正文' });
+    expect(store.delete('custom')).toMatchObject({ ok: false, code: 'bound_sessions', affectedSessions: 2, error: expect.stringContaining('2') });
+    expect(store.personaForSession('qq:group:1')?.id).toBe('custom');
+    expect(store.listEvolutions('custom')[0]?.id).toBe(evolution.id);
+  });
+
+  it('强制删除原子解绑会话并清理人格演化，不删除认知记忆', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    store.create({ id: 'kenshio', name: '默认', body: '默认' });
+    store.create({ id: 'custom', name: '自定义', body: '正文' });
+    store.bindSession('qq:group:1', 'custom');
+    store.bindSession('qq:group:2', 'kenshio');
+    store.proposeEvolution({ personaId: 'custom', proposedBody: '演化正文' });
+    seedAtom(db, { id: 'retained-memory', kind: 'utterance', content: '保留的记忆' });
+    expect(store.delete('custom', { force: true })).toEqual({ ok: true, id: 'custom', affectedSessions: 1, deletedEvolutions: 1 });
+    expect(store.get('custom')).toBeUndefined();
+    expect(store.personaForSession('qq:group:1')).toBeUndefined();
+    expect(store.personaForSession('qq:group:2')?.id).toBe('kenshio');
+    expect(store.listEvolutions('custom')).toEqual([]);
+    expect(db.prepare('SELECT id FROM atoms WHERE id = ?').get('retained-memory')).toBeTruthy();
+    expect(db.pragma('foreign_key_check')).toEqual([]);
+  });
+
+  it('无绑定人格直接删除，空 ID 与不存在 ID 返回结构化失败', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    store.create({ id: 'kenshio', name: '默认', body: '默认' });
+    store.create({ id: 'custom', name: '自定义', body: '正文' });
+    expect(store.delete(' ')).toMatchObject({ ok: false, code: 'invalid_id' });
+    expect(store.delete('missing')).toMatchObject({ ok: false, code: 'not_found' });
+    expect(store.delete('custom')).toEqual({ ok: true, id: 'custom', affectedSessions: 0, deletedEvolutions: 0 });
+  });
+
+  it('无法枚举绑定时拒绝删除', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    store.create({ id: 'kenshio', name: '默认', body: '默认' });
+    store.create({ id: 'custom', name: '自定义', body: '正文' });
+    db.exec('DROP TABLE persona_sessions');
+    expect(() => store.delete('custom', { force: true })).toThrow();
+    expect(store.get('custom')).toBeDefined();
+  });
+
+  it('删除失败会回滚已解绑会话与已清理演化', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    store.create({ id: 'kenshio', name: '默认', body: '默认' });
+    store.create({ id: 'custom', name: '自定义', body: '正文' });
+    store.bindSession('qq:group:1', 'custom');
+    store.proposeEvolution({ personaId: 'custom', proposedBody: '演化正文' });
+    db.exec("CREATE TRIGGER prevent_persona_delete BEFORE DELETE ON personas BEGIN SELECT RAISE(ABORT, 'test deletion failure'); END");
+    expect(() => store.delete('custom', { force: true })).toThrow('test deletion failure');
+    expect(store.get('custom')).toBeDefined();
+    expect(store.personaForSession('qq:group:1')?.id).toBe('custom');
+    expect(store.listEvolutions('custom')).toHaveLength(1);
+  });
+
   it('LEDGER-05: 人格正文与会话绑定持久化，更新按 revision 递增', () => {
     db = openLedgerDb();
     const store = createPersonaStore(db);

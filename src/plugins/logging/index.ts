@@ -32,6 +32,115 @@ export interface LoggingPluginConfig {
 
 const LEVEL_WEIGHT: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
 const LEVELS: LogLevel[] = ['debug', 'info', 'warn', 'error'];
+const MAX_LOG_FILE_BYTES = 10 * 1024 * 1024;
+const LOG_RETENTION_DAYS = 14;
+const DAY_MS = 24 * 60 * 60_000;
+const LOG_FILE_RE = /^kenshio-(\d{4})-(\d{2})-(\d{2})(?:\.\d+)?\.jsonl$/;
+const REDACTED = '[REDACTED]';
+
+export interface RecentLogEntry {
+  ts: string;
+  level: LogLevel;
+  message: string;
+  plugin?: string;
+}
+
+/**
+ * 统一日志脱敏：终端、事件流与落盘内容必须使用同一份结果，避免某一路泄露密钥。
+ * 覆盖常见 Bearer/API key、敏感键值对以及 URL 查询串参数。
+ */
+export function redactLogText(raw: unknown): string {
+  let text = String(raw ?? '');
+  text = text.replace(
+    /("(?:api[_-]?key|apikey|access[_-]?token|accesstoken|refresh[_-]?token|refreshtoken|token|password|passwd|secret|authorization)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
+    (_match, prefix: string) => `${prefix}"${REDACTED}"`,
+  );
+  text = text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, `Bearer ${REDACTED}`);
+  text = text.replace(
+    /(\b(?:api[_-]?key|apikey|access[_-]?token|accesstoken|refresh[_-]?token|refreshtoken|token|password|passwd|secret|authorization)\b\s*[:=]\s*)(["']?)[^\s"',;&}]+\2/gi,
+    (_match, prefix: string, quote: string) => `${prefix}${quote}${REDACTED}${quote}`,
+  );
+  text = text.replace(/([?&](?:token|access_token|refresh_token|api_key|apikey|key|password|secret|auth)=)[^&#\s]+/gi, `$1${REDACTED}`);
+  text = text.replace(/\bsk-[A-Za-z0-9][A-Za-z0-9_-]{4,}\b/g, `sk-${REDACTED}`);
+  return text;
+}
+
+function terminalLine(level: LogLevel, line: string): string {
+  return `[${new Date().toISOString()}] [${level.toUpperCase()}] ${line}`;
+}
+
+function writeConsole(level: LogLevel, line: string): void {
+  const formatted = terminalLine(level, line);
+  if (level === 'error') console.error(formatted);
+  else if (level === 'warn') console.warn(formatted);
+  else console.log(formatted);
+}
+
+function localDayKey(date = new Date()): string {
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function dayStartMs(dayKey: string): number {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dayKey);
+  if (!match) return Number.NaN;
+  return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3])).getTime();
+}
+
+function readLogDirectory(logDir: string, limit: number, sinceMs?: number): RecentLogEntry[] {
+  const cappedLimit = Math.max(1, Math.min(500_000, Math.floor(limit)));
+  let names: string[];
+  try {
+    names = fs.readdirSync(logDir).filter((name) => LOG_FILE_RE.test(name));
+  } catch {
+    return [];
+  }
+  const files = names
+    .flatMap((name) => {
+      const filePath = path.join(logDir, name);
+      try {
+        const stat = fs.lstatSync(filePath);
+        if (!stat.isFile() || stat.isSymbolicLink()) return [];
+        return [{ filePath, mtimeMs: stat.mtimeMs }];
+      } catch {
+        return [];
+      }
+    })
+    .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+  const entries: RecentLogEntry[] = [];
+  for (const file of files) {
+    let raw = '';
+    try {
+      raw = fs.readFileSync(file.filePath, 'utf8');
+    } catch {
+      continue;
+    }
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const parsed = JSON.parse(line) as Partial<RecentLogEntry>;
+        if (
+          typeof parsed.ts !== 'string' ||
+          typeof parsed.message !== 'string' ||
+          !isLevel(parsed.level)
+        ) continue;
+        const tsMs = Date.parse(parsed.ts);
+        if (sinceMs !== undefined && Number.isFinite(tsMs) && tsMs < sinceMs) continue;
+        entries.push({
+          ts: parsed.ts,
+          level: parsed.level,
+          message: redactLogText(parsed.message),
+          ...(typeof parsed.plugin === 'string' && parsed.plugin ? { plugin: parsed.plugin } : {}),
+        });
+        if (entries.length > cappedLimit) entries.shift();
+      } catch {
+        // 半截/损坏行跳过，不能让一条坏日志堵住整个历史读取
+      }
+    }
+  }
+  return entries;
+}
 
 function isLevel(value: unknown): value is LogLevel {
   return typeof value === 'string' && (LEVELS as string[]).includes(value);
@@ -57,14 +166,20 @@ class LoggerServiceImpl extends Service implements LoggerService {
   readonly defaultLevel: LogLevel;
   private readonly ownerCtx: Context;
   private readonly levelsPath?: string;
+  private readonly dataDir?: string;
+  private readonly logDir?: string;
   private readonly levels = new Map<string, LogLevel>();
+  private activeDay = '';
 
   constructor(ctx: Context, config: LoggingPluginConfig = {}) {
     super(ctx, 'logs');
     this.ownerCtx = ctx;
     this.defaultLevel = isLevel(config.defaultLevel) ? config.defaultLevel : 'info';
     if (config.dataDir) {
+      this.dataDir = path.resolve(config.dataDir);
+      this.logDir = path.join(this.dataDir, 'logs');
       this.levelsPath = path.join(config.dataDir, 'log-levels.json');
+      this.cleanupExpiredLogs();
       try {
         if (fs.existsSync(this.levelsPath)) {
           const raw = JSON.parse(fs.readFileSync(this.levelsPath, 'utf8')) as Record<string, unknown>;
@@ -85,16 +200,15 @@ class LoggerServiceImpl extends Service implements LoggerService {
     const service = this;
     const emit = (level: LogLevel, message: string, rest: unknown[]) => {
       if (LEVEL_WEIGHT[level] < LEVEL_WEIGHT[service.effectiveLevel(plugin)]) return;
-      const line = `[plugin:${plugin}] ${String(message)}${formatExtra(rest)}`;
-      // 统一出口：先走事件（webui 日志流按插件过滤），再写控制台便于容器日志排查
+      const line = redactLogText(`[plugin:${plugin}] ${String(message)}${formatExtra(rest)}`);
+      service.appendPersisted(level, plugin, line);
+      // 统一出口：事件供 WebUI 实时流消费，控制台供容器日志排查；两路均已脱敏。
       try {
         service.ownerCtx.emit('log/entry', { level, plugin, message: line, ts: Date.now() });
       } catch {
         // 事件监听器抛错不影响业务
       }
-      if (level === 'error') console.error(line);
-      else if (level === 'warn') console.warn(line);
-      else console.log(line);
+      writeConsole(level, line);
     };
     return {
       get level() {
@@ -119,6 +233,16 @@ class LoggerServiceImpl extends Service implements LoggerService {
     return Object.fromEntries(this.levels);
   }
 
+  readRecentLogs(limit: number, sinceMs?: number): RecentLogEntry[] {
+    if (!this.logDir) return [];
+    try {
+      return readLogDirectory(this.ensureLogDir(), limit, sinceMs);
+    } catch (error) {
+      writeConsole('warn', `[logging] 读取日志目录失败: ${error instanceof Error ? error.message : String(error)}`);
+      return [];
+    }
+  }
+
   private effectiveLevel(plugin: string): LogLevel {
     return this.levels.get(plugin) ?? this.defaultLevel;
   }
@@ -128,7 +252,81 @@ class LoggerServiceImpl extends Service implements LoggerService {
     try {
       writeJsonAtomic(this.levelsPath, this.listLevels());
     } catch (err) {
-      console.warn('[logging] 保存日志级别失败:', err instanceof Error ? err.message : err);
+      writeConsole('warn', `[logging] 保存日志级别失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private ensureLogDir(): string {
+    if (!this.dataDir || !this.logDir) throw new Error('日志目录未配置');
+    fs.mkdirSync(this.dataDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.logDir, { recursive: true, mode: 0o700 });
+    const realDataDir = fs.realpathSync(this.dataDir);
+    const realLogDir = fs.realpathSync(this.logDir);
+    if (!realLogDir.startsWith(realDataDir + path.sep)) {
+      throw new Error('日志目录越出 dataDir');
+    }
+    return realLogDir;
+  }
+
+  private rotateIfNeeded(filePath: string, incomingBytes: number): void {
+    try {
+      const stat = fs.lstatSync(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('日志文件不是普通文件');
+      if (stat.size + incomingBytes <= MAX_LOG_FILE_BYTES) return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return;
+    }
+    const logDir = path.dirname(filePath);
+    const stem = path.basename(filePath, '.jsonl');
+    let index = 1;
+    while (fs.existsSync(path.join(logDir, `${stem}.${index}.jsonl`))) index += 1;
+    fs.renameSync(filePath, path.join(logDir, `${stem}.${index}.jsonl`));
+  }
+
+  private appendPersisted(level: LogLevel, plugin: string, message: string): void {
+    if (!this.logDir) return;
+    try {
+      const day = localDayKey();
+      if (day !== this.activeDay) {
+        this.activeDay = day;
+        this.cleanupExpiredLogs();
+      }
+      const logDir = this.ensureLogDir();
+      const filePath = path.join(logDir, `kenshio-${day}.jsonl`);
+      const entry: RecentLogEntry = {
+        ts: new Date().toISOString(),
+        level,
+        message,
+        plugin,
+      };
+      const payload = `${JSON.stringify(entry)}\n`;
+      this.rotateIfNeeded(filePath, Buffer.byteLength(payload, 'utf8'));
+      fs.appendFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+    } catch (error) {
+      writeConsole('warn', `[logging] 写入日志文件失败（业务继续）: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private cleanupExpiredLogs(now = new Date()): void {
+    if (!this.logDir) return;
+    try {
+      const logDir = this.ensureLogDir();
+      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      const cutoff = today - (LOG_RETENTION_DAYS - 1) * DAY_MS;
+      for (const name of fs.readdirSync(logDir)) {
+        const match = LOG_FILE_RE.exec(name);
+        if (!match) continue;
+        const dayMs = dayStartMs(`${match[1]}-${match[2]}-${match[3]}`);
+        if (!Number.isFinite(dayMs) || dayMs >= cutoff) continue;
+        try {
+          fs.unlinkSync(path.join(logDir, name));
+        } catch (error) {
+          writeConsole('warn', `[logging] 清理过期日志失败 ${name}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    } catch (error) {
+      writeConsole('warn', `[logging] 清理日志目录失败: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 }

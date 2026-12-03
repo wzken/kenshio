@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   Context,
   Service,
+  pluginLogger,
   type ChatRequest,
   type ChatResult,
   type EmbedProfile,
@@ -15,6 +16,7 @@ import {
   type LlmTranscribeResult,
   type ModelInfo,
   type PluginConfigSchema,
+  type PluginLogger,
 } from '../../contracts.ts';
 import { discoverAnthropicModels } from './anthropic-driver.ts';
 import {
@@ -126,6 +128,7 @@ export interface LlmRouterConfig {
 
 export class LlmRouterService extends Service implements LlmService {
   private readonly ownerCtx: Context;
+  private readonly log: PluginLogger;
   private readonly dataDir?: string;
   private readonly retryCount: number;
   private readonly retryBaseDelayMs: number;
@@ -154,6 +157,7 @@ export class LlmRouterService extends Service implements LlmService {
   constructor(ctx: Context, config: LlmRouterConfig) {
     super(ctx, 'llm');
     this.ownerCtx = ctx;
+    this.log = pluginLogger(ctx, 'llm-router');
     this.dataDir = config.dataDir;
     this.retryCount = Math.max(0, Math.floor(config.retryCount ?? 2));
     this.retryBaseDelayMs = Math.max(0, Math.floor(config.retryBaseDelayMs ?? 300));
@@ -283,9 +287,7 @@ export class LlmRouterService extends Service implements LlmService {
       const diskState = this.readCatalogForWrite(catalogPath);
       if (!diskState.ok) {
         // 损坏文件绝不能被"内存整表"覆盖：保留现场，等人工修复/恢复 .bak。
-        console.error(
-          '[llm-router] model-catalog.json is corrupted; skip persisting catalog to avoid clobbering it',
-        );
+        this.log.error('model-catalog.json is corrupted; skip persisting catalog to avoid clobbering it');
         return;
       }
       const next: Record<string, ModelCatalogEntry> = { ...diskState.entries };
@@ -311,7 +313,7 @@ export class LlmRouterService extends Service implements LlmService {
       this.catalog = next;
       this.catalogSig = readFileSignature(catalogPath);
     } catch (err) {
-      console.error('[llm-router] failed to persist model-catalog.json:', err);
+      this.log.error('failed to persist model-catalog.json', err);
     }
   }
 
@@ -611,7 +613,7 @@ export class LlmRouterService extends Service implements LlmService {
       maxImageBytes: this.maxImageBytes,
       allowedImageDirs: this.allowedImageDirs,
       imageResizer: this.imageResizer,
-      log: (message, detail) => console.warn(`[llm-router] ${message}`, detail ?? ''),
+      log: (message, detail) => this.log.warn(message, detail),
     });
   }
 }

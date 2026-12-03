@@ -224,9 +224,11 @@ describe('ext-knowledge-base plugin', () => {
     expect([...routes.keys()].sort()).toEqual([
       'DELETE /bases/:id',
       'DELETE /docs/:id',
+      'DELETE /kbs/:id/chunks/:chunkId',
       'GET /bases',
       'GET /docs',
       'GET /docs/:id/chunks',
+      'PATCH /kbs/:id',
       'POST /bases',
       'POST /docs/:id/reindex',
       'POST /import-url',
@@ -342,6 +344,95 @@ describe('ext-knowledge-base plugin', () => {
     expect((storage.db.prepare('SELECT COUNT(*) AS c FROM fts_kb').get() as any).c).toBe(0);
     if (storage.vecAvailable) {
       expect((storage.db.prepare('SELECT COUNT(*) AS c FROM vec_kb').get() as any).c).toBe(0);
+    }
+  });
+
+  it('updates base metadata and applies persisted chunk and retrieval parameters', async () => {
+    const { routes, storage } = await setupEnv();
+    const created = await routes.get('POST /bases')!({ body: { name: 'Original', visibility: 'public' } }, {});
+    const untouched = await routes.get('POST /bases')!({ body: { name: 'Untouched', visibility: 'public' } }, {});
+    const params = { chunkSize: 100, chunkOverlap: 0, topK: 1 };
+    const updated = await routes.get('PATCH /kbs/:id')!({
+      params: { id: String(created.id) }, body: { name: ' Updated ', description: 'Manual', params },
+    }, {});
+    expect(updated.base).toMatchObject({ name: 'Updated', description: 'Manual', params });
+    const listed = await routes.get('GET /bases')!({}, {});
+    expect(listed.bases.find((base: { id: number }) => base.id === created.id)).toMatchObject(updated.base);
+    expect(listed.bases.find((base: { id: number }) => base.id === untouched.id)).toMatchObject({
+      name: 'Untouched', description: '', params: { chunkSize: 500, chunkOverlap: 80, topK: 4 },
+    });
+    const uploaded = await routes.get('POST /upload')!({
+      body: { baseId: created.id, filename: 'manual.txt', content: 'deployment manual '.repeat(40) },
+    }, {});
+    expect(uploaded.chunkCount).toBeGreaterThan(1);
+    const chunks = storage.db.prepare('SELECT content FROM kb_chunks WHERE base_id=?').all(created.id) as Array<{ content: string }>;
+    expect(chunks.every((chunk) => chunk.content.length <= 100)).toBe(true);
+    const result = await routes.get('POST /search')!({ body: { baseId: created.id, scopeKey: 'global', query: 'deployment' } }, {});
+    expect(result.hits).toHaveLength(1);
+  });
+
+  it('rejects invalid edits atomically and hides bases outside the requested scope', async () => {
+    const { routes, storage } = await setupEnv();
+    const created = await routes.get('POST /bases')!({ body: { name: 'Private', visibility: 'private', scopeKey: 'private:alice' } }, {});
+    const edit = routes.get('PATCH /kbs/:id')!;
+    const requestParams = { id: String(created.id) };
+    const original = storage.db.prepare('SELECT * FROM kb_bases WHERE id=?').get(created.id);
+    for (const params of [
+      { chunkSize: 99 }, { chunkSize: 2001 }, { chunkSize: 100.5 }, { chunkSize: '100' },
+      { chunkOverlap: -1 }, { chunkOverlap: 401 }, { chunkOverlap: 1.5 },
+      { chunkSize: 100, chunkOverlap: 100 }, { topK: 0 }, { topK: 13 }, { topK: 1.5 }, { topK: null },
+      { unknown: 1 }, null, [],
+    ]) {
+      await expect(edit({ params: requestParams, body: { name: 'Changed', params } }, {})).rejects.toThrow();
+      expect(storage.db.prepare('SELECT * FROM kb_bases WHERE id=?').get(created.id)).toEqual(original);
+    }
+    for (const scopeKey of ['private:bob', 'group:123', 'global', 'invalid', '']) {
+      let status = 0;
+      await edit({ params: requestParams, body: { name: 'Leaked', scopeKey } }, {
+        writeHead(code: number) { status = code; }, end() {},
+      });
+      expect(status).toBe(404);
+    }
+    expect(storage.db.prepare('SELECT * FROM kb_bases WHERE id=?').get(created.id)).toEqual(original);
+    expect((await edit({ params: requestParams, body: { name: 'Allowed', scopeKey: 'private:alice' } }, {})).base.name).toBe('Allowed');
+    await expect(edit({ params: { id: '99999' }, body: { name: 'Missing' } }, {})).rejects.toThrow(/not found/);
+  });
+
+  it.each([false, true])('deletes precisely one chunk and its indexes (disableVec=%s)', async (disableVec) => {
+    const { routes, storage } = await setupEnv({ disableVec });
+    const created = await routes.get('POST /bases')!({ body: { name: 'Base', visibility: 'public' } }, {});
+    const other = await routes.get('POST /bases')!({ body: { name: 'Other', visibility: 'public' } }, {});
+    await routes.get('POST /upload')!({ body: { baseId: created.id, filename: 'first.txt', content: 'deployment first' } }, {});
+    await routes.get('POST /upload')!({ body: { baseId: created.id, filename: 'second.txt', content: 'deployment second' } }, {});
+    const chunks = storage.db.prepare('SELECT id FROM kb_chunks WHERE base_id=? ORDER BY id').all(created.id) as Array<{ id: number }>;
+    const chunkId = chunks[0]!.id;
+    const remove = routes.get('DELETE /kbs/:id/chunks/:chunkId')!;
+    for (const id of [other.id, 99999]) {
+      let status = 0;
+      await remove({ params: { id: String(id), chunkId: String(chunkId) } }, { writeHead(code: number) { status = code; }, end() {} });
+      expect(status).toBe(404);
+    }
+    const result = await remove({ params: { id: String(created.id), chunkId: String(chunkId) } }, {});
+    expect(result).toMatchObject({ ok: true, deleted: true, chunkId });
+    for (const table of ['kb_chunks', 'fts_kb', ...(storage.vecAvailable ? ['vec_kb'] : [])]) {
+      expect(storage.db.prepare(`SELECT rowid FROM ${table} WHERE rowid=?`).get(chunkId)).toBeUndefined();
+      expect(storage.db.prepare(`SELECT rowid FROM ${table} WHERE rowid=?`).get(chunks[1]!.id)).toBeDefined();
+    }
+    let status = 0;
+    await remove({ params: { id: String(created.id), chunkId: String(chunkId) } }, { writeHead(code: number) { status = code; }, end() {} });
+    expect(status).toBe(404);
+    await expect(remove({ params: { id: String(created.id), chunkId: '1.5' } }, {})).rejects.toThrow(/Invalid chunk/);
+  });
+
+  it('rolls back both indexes when chunk deletion fails', async () => {
+    const { routes, storage } = await setupEnv();
+    const created = await routes.get('POST /bases')!({ body: { name: 'Base', visibility: 'public' } }, {});
+    await routes.get('POST /upload')!({ body: { baseId: created.id, filename: 'manual.txt', content: 'deployment manual' } }, {});
+    const chunk = storage.db.prepare('SELECT id FROM kb_chunks WHERE base_id=?').get(created.id) as { id: number };
+    storage.db.exec("CREATE TRIGGER prevent_chunk_delete BEFORE DELETE ON kb_chunks BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+    await expect(routes.get('DELETE /kbs/:id/chunks/:chunkId')!({ params: { id: String(created.id), chunkId: String(chunk.id) } }, {})).rejects.toThrow();
+    for (const table of ['kb_chunks', 'fts_kb', ...(storage.vecAvailable ? ['vec_kb'] : [])]) {
+      expect(storage.db.prepare(`SELECT rowid FROM ${table} WHERE rowid=?`).get(chunk.id)).toBeDefined();
     }
   });
 

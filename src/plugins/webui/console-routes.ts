@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import type http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
-import type { PluginConfigSchema } from '../../contracts.ts';
+import { strToU8, zipSync } from 'fflate';
+import type { LoggerService, PluginConfigSchema } from '../../contracts.ts';
 import type { ApiContext } from './api-routes.ts';
+import { redactLogText, type RecentLogEntry } from '../logging/index.ts';
 import { getPublicSystemSettings, writeJsonAtomic } from './auth-session.ts';
 import { handleExtRoute, sendBodyError } from './ext-routes.ts';
 import { readJsonFile, readRequestBody, safeDecodeURIComponent, sendJson } from './http-utils.ts';
@@ -21,6 +24,111 @@ interface ConfigFileSpec { readonly name: string; readonly label: string; readon
 
 const RESERVED_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_JSON_SCAN_NODES = 200_000;
+const LOG_EXPORT_DAY_MS = 24 * 60 * 60_000;
+const LOG_EXPORT_MAX_DAYS = 14;
+const LOG_EXPORT_MAX_ENTRIES = 100_000;
+
+interface RecentLogReader extends LoggerService {
+  readRecentLogs(limit: number, sinceMs?: number): RecentLogEntry[];
+}
+
+interface HostStats {
+  generatedAt: string;
+  process: {
+    pid: number;
+    uptimeSec: number;
+    nodeVersion: string;
+    platform: NodeJS.Platform;
+    arch: string;
+    cpuPercent: number;
+    memory: ReturnType<typeof process.memoryUsage>;
+  };
+  host: {
+    cpuCount: number;
+    cpuModel: string;
+    loadAverage: { one: number; five: number; fifteen: number };
+    memory: { totalBytes: number; freeBytes: number; usedBytes: number; usedPercent: number };
+  };
+  dataDir: {
+    relativePath: string;
+    available: boolean;
+    totalBytes?: number;
+    freeBytes?: number;
+    usedBytes?: number;
+    usedPercent?: number;
+    error?: string;
+  };
+}
+
+function relativeDataDir(api: ApiContext): string {
+  const rootDir = path.resolve(api.rootDir ?? process.cwd());
+  const dataDir = path.resolve(api.dataDir);
+  const relative = path.relative(rootDir, dataDir).replace(/\\/g, '/');
+  return relative && !relative.startsWith('..') && !path.isAbsolute(relative) ? relative : 'data';
+}
+
+function dataDirDisk(api: ApiContext): HostStats['dataDir'] {
+  const relativePath = relativeDataDir(api);
+  try {
+    const stat = fs.statfsSync(api.dataDir);
+    const totalBytes = Number(stat.blocks) * Number(stat.bsize);
+    const freeBytes = Number(stat.bavail) * Number(stat.bsize);
+    const usedBytes = Math.max(0, totalBytes - freeBytes);
+    return {
+      relativePath,
+      available: true,
+      totalBytes,
+      freeBytes,
+      usedBytes,
+      usedPercent: totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 10_000) / 100 : 0,
+    };
+  } catch {
+    return {
+      relativePath,
+      available: false,
+      error: 'disk-stats-unavailable',
+    };
+  }
+}
+
+function readHostStats(api: ApiContext): HostStats {
+  const memory = process.memoryUsage();
+  const cpuUsage = process.cpuUsage();
+  const uptimeSec = Math.max(0, process.uptime());
+  const hostTotal = os.totalmem();
+  const hostFree = os.freemem();
+  const cpus = os.cpus();
+  return {
+    generatedAt: new Date().toISOString(),
+    process: {
+      pid: process.pid,
+      uptimeSec: Math.floor(uptimeSec),
+      nodeVersion: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      cpuPercent:
+        uptimeSec > 0
+          ? Math.round((((cpuUsage.user + cpuUsage.system) / 1_000_000) / uptimeSec) * 10_000) / 100
+          : 0,
+      memory,
+    },
+    host: {
+      cpuCount: cpus.length,
+      cpuModel: cpus[0]?.model?.trim() || 'unknown',
+      loadAverage: (() => {
+        const [one = 0, five = 0, fifteen = 0] = os.loadavg();
+        return { one, five, fifteen };
+      })(),
+      memory: {
+        totalBytes: hostTotal,
+        freeBytes: hostFree,
+        usedBytes: Math.max(0, hostTotal - hostFree),
+        usedPercent: hostTotal > 0 ? Math.round(((hostTotal - hostFree) / hostTotal) * 10_000) / 100 : 0,
+      },
+    },
+    dataDir: dataDirDisk(api),
+  };
+}
 
 const CONFIG_WHITELIST: readonly ConfigFileSpec[] = [
   { name: 'system.json', label: '系统设置', description: '全局时区、代理镜像、缓存上限、登录限流与受控 CLI 白名单', readonly: false, defaultData: () => ({}) },
@@ -506,6 +614,11 @@ export async function handleConsoleRoutes(
     return true;
   }
 
+  if (pathname === '/api/system/host-stats' && method === 'GET') {
+    sendJson(res, 200, readHostStats(api));
+    return true;
+  }
+
   if (pathname === '/api/configs' && method === 'GET') {
     // 静态白名单在前（保持既有顺序），动态插件参数追加在后；两者数组顺序均稳定，便于 UI diff。
     const configs = [
@@ -562,6 +675,62 @@ export async function handleConsoleRoutes(
     const plugin = new URL(req.url ?? '/', 'http://localhost').searchParams.get('plugin')?.trim();
     const logs = plugin ? api.logs.filter((entry) => entry.plugin === plugin) : api.logs;
     sendJson(res, 200, { logs });
+    return true;
+  }
+  if (pathname === '/api/logs/export' && method === 'GET') {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const rawDays = url.searchParams.get('days');
+    const days = rawDays === null ? 7 : Number(rawDays);
+    if (!Number.isInteger(days) || days < 1 || days > LOG_EXPORT_MAX_DAYS) {
+      sendJson(res, 400, { error: `days 必须是 1-${LOG_EXPORT_MAX_DAYS} 的整数` });
+      return true;
+    }
+    const logs = api.ownerCtx.get('logs');
+    if (!logs) {
+      sendJson(res, 503, { error: 'Log service unavailable' });
+      return true;
+    }
+    try {
+      const sinceMs = Date.now() - days * LOG_EXPORT_DAY_MS;
+      const entries = (logs as RecentLogReader).readRecentLogs(LOG_EXPORT_MAX_ENTRIES, sinceMs);
+      const logText = entries
+        .map((entry) => JSON.stringify({
+          ts: entry.ts,
+          level: entry.level,
+          ...(entry.plugin ? { plugin: entry.plugin } : {}),
+          message: redactLogText(entry.message),
+        }))
+        .join('\n');
+      const diagnostics = {
+        generatedAt: new Date().toISOString(),
+        days,
+        version: api.version,
+        logEntries: entries.length,
+        host: readHostStats(api),
+        plugins: api.pluginManager.listDetailed().map((item) => ({
+          id: item.id,
+          name: item.name,
+          isCore: item.isCore,
+          enabled: item.enabled,
+          status: item.status,
+        })),
+      };
+      const diagnosticsText = redactLogText(JSON.stringify(diagnostics, null, 2));
+      const archive = zipSync({
+        'logs/recent.jsonl': strToU8(logText ? `${logText}\n` : ''),
+        'diagnostics.json': strToU8(`${diagnosticsText}\n`),
+      });
+      const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': `attachment; filename="kenshio-logs-${stamp}.zip"`,
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(archive);
+    } catch {
+      sendJson(res, 500, { error: '日志导出失败，请稍后重试' });
+    }
     return true;
   }
   if (pathname === '/api/logs/levels' && method === 'GET') {

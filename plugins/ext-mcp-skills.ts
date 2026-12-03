@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { unzipSync, zipSync } from 'fflate';
 import {
   Context,
   isIpLiteral,
@@ -63,6 +64,7 @@ export interface SkillEntry {
   body: string;
   enabled: boolean;
   source: 'webui' | 'disk';
+  filePath?: string;
   updatedAt?: number;
 }
 
@@ -80,6 +82,9 @@ const MAX_ERROR_BODY_BYTES = 2048;
 const MAX_REDIRECT_HOPS = 4;
 const MAX_SKILL_CONTENT_CHARS = 1_000_000;
 const MAX_SKILL_FILE_BYTES = 64 * 1024;
+const MAX_SKILL_PACKAGE_BYTES = 2 * 1024 * 1024;
+const MAX_SKILL_PACKAGE_FILES = 32;
+const MAX_SKILL_UPLOAD_BODY_BYTES = Math.ceil(MAX_SKILL_PACKAGE_BYTES / 3) * 4 + 4096;
 const MAX_NAME_CHARS = 100;
 const MAX_MCP_RESULT_CHARS = 32 * 1024;
 const MAX_TOOLS_PER_SERVER = 64;
@@ -234,6 +239,90 @@ export function parseSkillMd(
     else if (entry[1] === 'description' && value) description = sanitizeSkillLabel(value, '', 500);
   }
   return { name: skillName, description, body: match[2]!.trim() };
+}
+
+function validateSkillPackagePath(filename: string): void {
+  const segments = filename.replace(/\/$/, '').split('/');
+  if (!filename || filename.includes('\\') || segments.some((segment) =>
+    !segment || segment === '.' || segment === '..' || /[\x00-\x1f<>:"|?*]/.test(segment)
+    || /[. ]$/.test(segment) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(segment))) {
+    throw new McpInputError('技能包包含不安全的文件路径');
+  }
+}
+
+function readSkillPackage(filename: string, bytes: Buffer): { directory: string; files: Record<string, Uint8Array> } {
+  validateSkillPackagePath(filename);
+  if (filename.includes('/') || !/\.(?:md|zip)$/i.test(filename)) throw new McpInputError('仅支持 .md 或 .zip 技能包');
+  if (!bytes.length || bytes.length > MAX_SKILL_PACKAGE_BYTES) throw new McpInputError('技能包必须在 2MB 以内且不能为空');
+  let files: Record<string, Uint8Array>;
+  if (/\.md$/i.test(filename)) {
+    files = { 'SKILL.md': bytes };
+  } else {
+    let end = bytes.length - 22;
+    const minimum = Math.max(0, end - 65535);
+    while (end >= minimum && (bytes.readUInt32LE(end) !== 0x06054b50 || end + 22 + bytes.readUInt16LE(end + 20) !== bytes.length)) end--;
+    if (end < minimum) throw new McpInputError('无效的 ZIP 技能包');
+    const count = bytes.readUInt16LE(end + 10);
+    if (bytes.readUInt32LE(end + 4) !== 0 || bytes.readUInt16LE(end + 8) !== count || count > MAX_SKILL_PACKAGE_FILES * 2) {
+      throw new McpInputError('技能包最多包含 32 个文件，且不支持分卷 ZIP');
+    }
+    let offset = bytes.readUInt32LE(end + 16);
+    const centralEnd = offset + bytes.readUInt32LE(end + 12);
+    if (centralEnd !== end) throw new McpInputError('无效的 ZIP 目录');
+    let total = 0;
+    let fileCount = 0;
+    let directoryCount = 0;
+    const paths = new Set<string>();
+    for (let index = 0; index < count; index++) {
+      if (offset + 46 > centralEnd || bytes.readUInt32LE(offset) !== 0x02014b50) throw new McpInputError('无效的 ZIP 文件记录');
+      const nameLength = bytes.readUInt16LE(offset + 28);
+      const next = offset + 46 + nameLength + bytes.readUInt16LE(offset + 30) + bytes.readUInt16LE(offset + 32);
+      if (next > centralEnd) throw new McpInputError('无效的 ZIP 文件记录');
+      const entryName = bytes.subarray(offset + 46, offset + 46 + nameLength).toString('utf8');
+      validateSkillPackagePath(entryName);
+      const mode = (bytes.readUInt32LE(offset + 38) >>> 16) & 0xf000;
+      if ((mode && mode !== 0x8000 && mode !== 0x4000) || (bytes.readUInt16LE(offset + 8) & 1)) {
+        throw new McpInputError('技能包不允许符号链接、特殊文件或加密文件');
+      }
+      const key = entryName.replace(/\/$/, '').toLowerCase();
+      if (paths.has(key)) throw new McpInputError('技能包包含重复文件路径');
+      paths.add(key);
+      if (entryName.endsWith('/')) {
+        if (++directoryCount > MAX_SKILL_PACKAGE_FILES) throw new McpInputError('技能包目录数量超过 32 个');
+      } else if (++fileCount > MAX_SKILL_PACKAGE_FILES) {
+        throw new McpInputError('技能包最多包含 32 个文件');
+      }
+      total += bytes.readUInt32LE(offset + 24);
+      if (total > MAX_SKILL_PACKAGE_BYTES) throw new McpInputError('解压后的技能包超过 2MB');
+      offset = next;
+    }
+    if (offset !== centralEnd) throw new McpInputError('无效的 ZIP 目录');
+    files = unzipSync(bytes, { filter: (file) => {
+      validateSkillPackagePath(file.name);
+      if (file.originalSize > MAX_SKILL_PACKAGE_BYTES) throw new McpInputError('解压后的技能包超过 2MB');
+      return !file.name.endsWith('/');
+    } });
+  }
+  const entries = Object.entries(files);
+  if (entries.length > MAX_SKILL_PACKAGE_FILES || entries.reduce((total, [, data]) => total + data.length, 0) > MAX_SKILL_PACKAGE_BYTES) {
+    throw new McpInputError('技能包超过文件数量或 2MB 大小上限');
+  }
+  const manuals = entries.filter(([entryName]) => entryName === 'SKILL.md' || entryName.endsWith('/SKILL.md'));
+  if (manuals.length !== 1) throw new McpInputError('技能包必须包含且仅包含一个 SKILL.md');
+  const [manualPath, manualBytes] = manuals[0]!;
+  if (manualBytes.length > MAX_SKILL_FILE_BYTES) throw new McpInputError('SKILL.md 超过 64KB');
+  const content = new TextDecoder('utf-8', { fatal: true }).decode(manualBytes);
+  const frontMatter = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+  const declaredName = frontMatter?.[1]?.match(/^name:\s*(['"]?)([a-z0-9]+(?:-[a-z0-9]+)*)\1\s*$/m)?.[2];
+  const parsed = parseSkillMd(content);
+  if (!declaredName || declaredName.length > 64 || parsed.name !== declaredName || !parsed.body) {
+    throw new McpInputError('SKILL.md 需要有效的 front matter、名称和正文');
+  }
+  const prefix = manualPath.slice(0, -'SKILL.md'.length);
+  if (prefix && entries.some(([entryName]) => !entryName.startsWith(prefix))) {
+    throw new McpInputError('技能包只能包含一个技能目录');
+  }
+  return { directory: declaredName, files: Object.fromEntries(entries.map(([entryName, data]) => [entryName.slice(prefix.length), data])) };
 }
 
 function normalizeTriggers(value: unknown, fallback: string[] = []): string[] {
@@ -496,6 +585,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
         const skillDir = path.join(rootReal, entry.name);
         try {
+          validateSkillPackagePath(entry.name);
           const directoryReal = fs.realpathSync(skillDir);
           if (directoryReal === rootReal || !isPathWithin(rootReal, directoryReal)) {
             log.warn(`磁盘技能目录越界，已跳过: ${entry.name}`);
@@ -534,6 +624,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
             body: parsed.body,
             enabled: true,
             source: 'disk',
+            filePath: `data/skills/${entry.name}/SKILL.md`,
           });
         } catch (error) {
           log.warn(`读取磁盘技能 ${entry.name} 失败，已跳过`, error);
@@ -543,10 +634,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     for (const skill of managedSkills) {
       const skillName = sanitizeSkillLabel(skill.name, skill.id, MAX_NAME_CHARS);
       byName.set(skillName.toLowerCase(), {
-        ...skill,
+        id: skill.id,
         name: skillName,
         description: sanitizeSkillLabel(skill.description, '', 500),
+        content: String(skill.content ?? ''),
+        body: String(skill.body ?? ''),
+        enabled: skill.enabled !== false,
         source: 'webui',
+        updatedAt: skill.updatedAt,
       });
     }
     const items = [...byName.values()];
@@ -878,6 +973,136 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   });
 
   ctx.webui.registerRoute(name, 'GET', '/skills', () => ({ skills: getAllSkills(), maxSkillChars }));
+
+  const skillRouteError = (res: WebuiResponse | undefined, error: unknown): unknown => {
+    const payload = {
+      ok: false,
+      status: 400,
+      error: error instanceof McpInputError ? error.message : '技能包处理失败，请检查文件格式与内容',
+    };
+    if (res?.writeHead && typeof res.end === 'function' && !res.headersSent && !res.writableEnded) {
+      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end?.(JSON.stringify(payload));
+      return undefined;
+    }
+    return payload;
+  };
+
+  const skillsRoot = (): string => {
+    fs.mkdirSync(diskSkillsDir, { recursive: true });
+    if (fs.lstatSync(diskSkillsDir).isSymbolicLink()) throw new McpInputError('技能目录不能是符号链接');
+    return fs.realpathSync(diskSkillsDir);
+  };
+
+  ctx.webui.registerRoute(name, 'POST', '/skills/upload', (req, res) => {
+    let staging: string | undefined;
+    try {
+      let body = req.body ?? {};
+      let bytes: Buffer | undefined;
+      if (typeof body.uploadPath === 'string') {
+        const dataRoot = fs.realpathSync(dataDir);
+        const uploads = fs.realpathSync(path.join(dataRoot, 'cache', 'webui-uploads'));
+        if (uploads === dataRoot || !isPathWithin(dataRoot, uploads)) throw new McpInputError('无效的上传目录');
+        const uploadStat = fs.lstatSync(body.uploadPath);
+        if (!uploadStat.isFile() || uploadStat.isSymbolicLink() || !isPathWithin(uploads, fs.realpathSync(body.uploadPath))) {
+          throw new McpInputError('无效的上传文件');
+        }
+        if (uploadStat.size > MAX_SKILL_UPLOAD_BODY_BYTES) throw new McpInputError('上传内容超过大小上限');
+        bytes = fs.readFileSync(body.uploadPath);
+        if (String(req.headers?.['content-type'] ?? '').toLowerCase().includes('application/json')) {
+          const parsed: unknown = JSON.parse(bytes.toString('utf8'));
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new McpInputError('上传请求必须为 JSON 对象');
+          body = parsed as Record<string, unknown>;
+          bytes = undefined;
+        }
+      }
+      const filename = String(body.filename ?? req.query?.filename ?? req.headers?.['x-filename'] ?? req.headers?.['x-file-name'] ?? '');
+      if (!bytes) {
+        const encoded = body.contentBase64;
+        if (typeof encoded !== 'string' || encoded.length > Math.ceil(MAX_SKILL_PACKAGE_BYTES / 3) * 4
+          || encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) {
+          throw new McpInputError('无效或超过 2MB 的 Base64 技能包');
+        }
+        bytes = Buffer.from(encoded, 'base64');
+      }
+      const skillPackage = readSkillPackage(filename, bytes);
+      validateSkillPackagePath(skillPackage.directory);
+      const root = skillsRoot();
+      const destination = path.join(root, skillPackage.directory);
+      invalidateSkillsCache();
+      if (fs.existsSync(destination) || getAllSkills().some((skill) => skill.name.toLowerCase() === skillPackage.directory)) {
+        throw new McpInputError('同名技能已存在');
+      }
+      staging = fs.mkdtempSync(path.join(root, '.upload-'));
+      for (const [relative, data] of Object.entries(skillPackage.files)) {
+        const target = path.resolve(staging, relative);
+        if (!isPathWithin(staging, target)) throw new McpInputError('技能文件路径越界');
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, data, { flag: 'wx' });
+      }
+      fs.renameSync(staging, destination);
+      staging = undefined;
+      invalidateSkillsCache();
+      return { ok: true, skill: getAllSkills().find((skill) => skill.id === `disk:${skillPackage.directory}`) };
+    } catch (error) {
+      return skillRouteError(res, error);
+    } finally {
+      if (staging) fs.rmSync(staging, { recursive: true, force: true });
+    }
+  }, { streamUpload: true, maxBodyBytes: MAX_SKILL_UPLOAD_BODY_BYTES });
+
+  ctx.webui.registerRoute(name, 'GET', '/skills/:id/export', (req, res) => {
+    try {
+      const skill = getAllSkills().find((item) => item.id === req.params?.id);
+      if (!skill) throw new McpInputError('技能不存在');
+      const files: Record<string, Uint8Array> = Object.create(null) as Record<string, Uint8Array>;
+      if (skill.source === 'disk') {
+        const directory = skill.id.slice('disk:'.length);
+        validateSkillPackagePath(directory);
+        if (directory.includes('/')) throw new McpInputError('技能目录无效');
+        const root = skillsRoot();
+        const skillDirectory = path.join(root, directory);
+        if (fs.lstatSync(skillDirectory).isSymbolicLink() || !isPathWithin(root, fs.realpathSync(skillDirectory))) {
+          throw new McpInputError('技能目录越界');
+        }
+        let total = 0;
+        let fileCount = 0;
+        let directoryCount = 0;
+        const collect = (directoryPath: string, prefix = ''): void => {
+          for (const entry of fs.readdirSync(directoryPath, { withFileTypes: true })) {
+            const relative = prefix + entry.name;
+            validateSkillPackagePath(relative);
+            const target = path.join(directoryPath, entry.name);
+            const stat = fs.lstatSync(target);
+            if (stat.isSymbolicLink() || !isPathWithin(skillDirectory, fs.realpathSync(target))) throw new McpInputError('技能包包含不安全的链接');
+            if (stat.isDirectory()) {
+              if (++directoryCount > MAX_SKILL_PACKAGE_FILES) throw new McpInputError('技能包目录数量超过 32 个');
+              collect(target, `${relative}/`);
+            } else if (stat.isFile()) {
+              if (++fileCount > MAX_SKILL_PACKAGE_FILES) throw new McpInputError('技能包最多包含 32 个文件');
+              total += stat.size;
+              if (total > MAX_SKILL_PACKAGE_BYTES) throw new McpInputError('技能包超过 2MB');
+              files[relative] = fs.readFileSync(target);
+            } else throw new McpInputError('技能包包含特殊文件');
+          }
+        };
+        collect(skillDirectory);
+      } else files['SKILL.md'] = Buffer.from(skill.content, 'utf8');
+      const markdown = Object.keys(files).length === 1 && files['SKILL.md'] && req.query?.format !== 'zip';
+      const extension = markdown ? 'md' : 'zip';
+      const downloadName = `${safeId(skill.name)}.${extension}`;
+      const data = markdown ? files['SKILL.md']! : zipSync(files);
+      res.writeHead?.(200, {
+        'Content-Type': markdown ? 'text/markdown; charset=utf-8' : 'application/zip',
+        'Content-Disposition': `attachment; filename="${downloadName}"`,
+        'Content-Length': data.length,
+      });
+      res.end?.(data);
+      return undefined;
+    } catch (error) {
+      return skillRouteError(res, error);
+    }
+  });
 
   ctx.webui.registerRoute(name, 'POST', '/skills', (req) => {
     const body = req.body ?? {};

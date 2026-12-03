@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { MEDIA_ROUTES } from '../../studio/media-api.ts';
-import { Context, Service, type ExtPage, type PluginConfigSchema, type WebuiRequest, type WebuiService } from '../../contracts.ts';
+import { Context, Service, type ExtPage, type LoggerService, type PluginConfigSchema, type WebuiRequest, type WebuiService } from '../../contracts.ts';
 import {
   compileRoute, handleApiRequest, sendJson,
   type ApiContext, type LogEntry, type RegisteredAction, type RegisteredRoute,
@@ -13,6 +13,7 @@ import { enforceExtPluginScopeHeader } from './ext-routes.ts';
 import { handleModelsRoutes } from './models-routes.ts';
 import { failRequest, transportWarning } from './transport.ts';
 import { readCurrentVersion } from './version.ts';
+import type { RecentLogEntry } from '../logging/index.ts';
 import {
   canonicalizeApiPath,
   evaluateApiRequestTrust,
@@ -78,10 +79,15 @@ const AUTH_DISABLED_SENSITIVE_READS: readonly RegExp[] = [
   /^\/api\/ext\/ext-knowledge-base\/(?:test-)?search$/,
   /^\/api\/ext\/ext-webchat\/(?:file|sessions|stream\/[^/]+)$/,
   /^\/api\/media\/export$/,
+  /^\/api\/logs\/export$/,
 ];
 
 const AUTH_DISABLED_WRITE_ERROR = '当前处于无鉴权模式，已禁止写操作';
 const AUTH_DISABLED_READ_ERROR = '当前处于无鉴权模式，已禁止访问高敏感接口';
+
+interface RecentLogReader {
+  readRecentLogs(limit: number): RecentLogEntry[];
+}
 
 function authDisabledRejection(method: string, pathname: string): string | undefined {
   // For the deny check only, also recognize sensitive paths with encoded separators.
@@ -172,10 +178,21 @@ class WebuiServiceImpl extends Service implements WebuiService {
     ctx.on('plugin/reloaded', (file) => this.pushLog('info', `[plugin] reloaded ${file}`));
     // 插件日志统一出口：带级别与插件前缀，可在 /api/logs 与网页日志流中按插件过滤
     ctx.on('log/entry', (entry) => this.pushLog(entry.level, entry.message, entry.plugin));
+    // 重启后先恢复崩溃前落盘日志，再接收新事件；否则控制台每次都从空白开始，
+    // 启动期崩溃（WebUI 尚未起来）没有任何可回看证据。
+    try {
+      const logs = this.ownerCtx.get('logs') as (RecentLogReader & LoggerService) | undefined;
+      const recent = logs?.readRecentLogs(MAX_LOG_ENTRIES) ?? [];
+      for (const entry of recent) {
+        this.pushLog(entry.level, entry.message, entry.plugin, entry.ts);
+      }
+    } catch {
+      // 历史日志损坏/不可读不能阻断 WebUI 启动
+    }
   }
 
-  pushLog(level: LogEntry['level'], message: string, plugin?: string): void {
-    const entry: LogEntry = { ts: new Date().toISOString(), level, message, ...(plugin ? { plugin } : {}) };
+  pushLog(level: LogEntry['level'], message: string, plugin?: string, ts?: string): void {
+    const entry: LogEntry = { ts: ts ?? new Date().toISOString(), level, message, ...(plugin ? { plugin } : {}) };
     this.logs.push(entry);
     if (this.logs.length > MAX_LOG_ENTRIES) {
       this.logs.splice(0, this.logs.length - MAX_LOG_ENTRIES);

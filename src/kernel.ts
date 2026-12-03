@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Context, type PlatformManager, type StorageService } from './contracts.ts';
+import { Context, pluginLogger, type PlatformManager, type StorageService } from './contracts.ts';
 import * as onebotAdapterPlugin from './plugins/adapter-onebot/index.ts';
 import * as approvalPlugin from './plugins/approval/index.ts';
 import * as authPlugin from './plugins/auth.ts';
@@ -176,6 +176,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   ];
   await ctx.plugin(lifecyclePlugin, { dataDir, safeMode, registerSignalHandlers: options.registerSignalHandlers ?? true });
   await ctx.plugin(loggingPlugin, { ...sanitizeSavedCoreConfig(saved.logging?.config, loggingPlugin.schema), dataDir });
+  const kernelLog = pluginLogger(ctx, 'kernel');
   await ctx.plugin(approvalPlugin, { ...sanitizeSavedCoreConfig(saved.approval?.config, approvalPlugin.schema) });
   await ctx.plugin(authPlugin, { adminsPath: path.join(dataDir, 'admins.json') });
 
@@ -191,8 +192,10 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
 
   const cognitive = createCognitiveLedger(db);
   ctx.provide('cognitive', cognitive);
+  const platformLog = pluginLogger(ctx, 'platform');
   const platform = createPlatformManager({
     db,
+    log: { warn: (message, error) => platformLog.warn(message, error) },
     ...(options.maxInboundAudioBytes ? { maxInboundAudioBytes: options.maxInboundAudioBytes } : {}),
   });
   ctx.provide('platform', platform);
@@ -256,7 +259,10 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
     ),
   );
   const workingMemory = createWorkingMemoryAssembler(db);
-  const recall = createRecallService(db);
+  const recallLog = pluginLogger(ctx, 'recall');
+  const recall = createRecallService(db, {
+    log: { warn: (message, detail) => recallLog.warn(message, detail) },
+  });
   ctx.provide('workingMemory', workingMemory);
   ctx.provide('recall', recall);
   const distiller = llm ? createDistiller({ db, llm }) : undefined;
@@ -316,6 +322,8 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   await ctx.plugin(governancePlugin, { ...sanitizeSavedCoreConfig(saved.governance?.config, governancePlugin.schema), dataDir });
 
   // ---- v2 主链：ingress → platform.ingest → onInbound → TurnRunner(8 节点) → effects → deliver ----
+  const turnLog = pluginLogger(ctx, 'turn');
+  const mediaIngestLog = pluginLogger(ctx, 'media-ingest');
   const runner = createTurnRunner({
     ctx,
     db,
@@ -336,26 +344,30 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
       media,
       ...(options.maxInboundAudioBytes ? { maxAudioBytes: options.maxInboundAudioBytes } : {}),
       fetchPttText: createPttTextFetcher(platform),
-      log: { warn: (message, error) => console.warn(`[media-ingest] ${message}`, error ?? '') },
+      log: { warn: (message, error) => mediaIngestLog.warn(message, error) },
     }),
+    log: { info: (message) => turnLog.info(message), warn: (message, error) => turnLog.warn(message, error) },
     config: initialPipelineConfig,
     getConfig: () => ctx.pipeline.getConfig?.() ?? initialPipelineConfig,
   });
+  const ingressLog = pluginLogger(ctx, 'ingress');
   const ingress = createIngress({
     ctx,
     platform,
     pipeline: ctx.pipeline,
     runner,
+    log: { info: (message) => ingressLog.info(message), warn: (message, error) => ingressLog.warn(message, error) },
   });
   ctx.provide('ingress', ingress);
   platform.onInbound((message) => ingress.deliver(message));
   platform.onNotice((notice) => {
     const { revoked } = cognitive.privacy.handleNotice(notice);
-    if (revoked > 0) console.log(`[privacy] group_decrease 已收权 ${revoked} 条成员别名`);
+    if (revoked > 0) kernelLog.info(`[privacy] group_decrease 已收权 ${revoked} 条成员别名`);
   });
 
   // ---- 后台定时四件套（主动跟进 + 接话率扫描 / 蒸馏 / 媒体 GC）----
   // 主动跟进只在 v2 主链开启时运行；蒸馏与 GC 与主链解耦，始终可用。
+  const backgroundLog = pluginLogger(ctx, 'background-jobs');
   const background: BackgroundJobs = startBackgroundJobs({
     db,
     proactive,
@@ -365,6 +377,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
     dataDir,
     cacheMaxMb: () => readSystemSettings(dataDir).cacheMaxMb,
     enableProactive: v2Turn,
+    log: { info: (message) => backgroundLog.info(message), warn: (message, error) => backgroundLog.warn(message, error) },
   });
 
   // ---- 向量索引：启动时建表，异步回填历史原子（in-flight 互斥，失败不阻断） ----
@@ -380,16 +393,21 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
         type: 'float',
         modelId: profile.modelUid ?? '',
       });
-      if (!status.available) console.warn(`[kernel] 向量索引降级：${status.reason ?? 'unknown'}`);
+      if (!status.available) kernelLog.warn(`向量索引降级：${status.reason ?? 'unknown'}`);
       else if (llm) {
+        const embedBackfillLog = pluginLogger(ctx, 'embed-backfill');
         backfill = startEmbeddingBackfill({
           db,
           embed: async (texts) => (await llm.embed({ texts, kind: 'document' })).vectors,
+          log: {
+            warn: (message, error) => embedBackfillLog.warn(message, error),
+            info: (message) => embedBackfillLog.info(message),
+          },
         });
       }
     }
   } catch (err) {
-    console.warn('[kernel] 初始化向量索引失败（已降级，召回回退 FTS/图谱）：', err);
+    kernelLog.warn('初始化向量索引失败（已降级，召回回退 FTS/图谱）', err);
   }
   if (backfill) ctx.provide('embeddingBackfill', backfill);
 
@@ -409,11 +427,11 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
     const pm = ctx.get('pluginManager') as PluginManagerServiceImpl | undefined;
     if (pm) await pm.loadAllUserPlugins();
   } else {
-    console.warn('[kernel] KENSHIO_SAFE_MODE=1 active: skipped loading plugins/*');
+    kernelLog.warn('KENSHIO_SAFE_MODE=1 active: skipped loading plugins/*');
   }
 
   if (!v2Turn) {
-    console.warn('[kernel] KENSHIO_V2_TURN=0 ignored: v1 pipeline.dispatch was removed in 2.1.11; inbound always uses the v2 turn chain (proactive jobs stay disabled)');
+    kernelLog.warn('KENSHIO_V2_TURN=0 ignored: v1 pipeline.dispatch was removed in 2.1.11; inbound always uses the v2 turn chain (proactive jobs stay disabled)');
   }
   ctx.on('bot/before-shutdown', async () => {
     background.stop();
@@ -440,7 +458,8 @@ export function isKernelEntryPoint(argv1: string | undefined, moduleUrl: string 
 if (isKernelEntryPoint(process.argv[1], import.meta.url)) {
   createKernel()
     .then(async (ctx) => {
-      console.log(`[kernel] Kenshio started (safeMode=${ctx.lifecycle.safeMode})`);
+      const log = pluginLogger(ctx, 'kernel');
+      log.info(`Kenshio started (safeMode=${ctx.lifecycle.safeMode})`);
       if (process.env.KENSHIO_SMOKE_EXIT === '1') {
         const pm = ctx.get('pluginManager') as { listDetailed?: () => Array<{ id: string; isCore?: boolean; status?: string }> } | undefined;
         if (pm?.listDetailed) {

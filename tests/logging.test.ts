@@ -39,6 +39,103 @@ describe('ctx.logs (per-plugin logger)', () => {
     expect(entries[0]?.message).toBe('[plugin:ext-demo] hello {"a":1}');
   });
 
+  it('redacts bearer keys, API keys, secret fields, and URL query tokens in every sink', async () => {
+    const { ctx, dir } = await setup();
+    const raw = [
+      'Authorization: Bearer abc.def-123',
+      'apiKey=sk-live-123456',
+      'password="hunter2"',
+      '{"access_token":"json-secret"}',
+      'https://example.test/cb?token=query-secret&safe=1',
+    ].join(' ');
+    expect(loggingPlugin.redactLogText(raw)).toBe(
+      'Authorization: [REDACTED] [REDACTED] apiKey=[REDACTED] password="[REDACTED]" ' +
+        '{"access_token":"[REDACTED]"} https://example.test/cb?token=[REDACTED]&safe=1',
+    );
+    ctx.logs.forPlugin('ext-demo').warn(raw);
+    const now = new Date();
+    const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const file = path.join(dir, 'logs', `kenshio-${day}.jsonl`);
+    const serialized = fs.readFileSync(file, 'utf8');
+    for (const secret of ['abc.def-123', 'sk-live-123456', 'hunter2', 'json-secret', 'query-secret']) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(serialized).toContain('[plugin:ext-demo]');
+  });
+
+  it('reloads persisted logs after a restart and keeps the original plugin prefix', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-logging-restart-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const first = new Context();
+    await first.plugin(loggingPlugin, { dataDir: dir });
+    first.logs.forPlugin('ext-before-crash').info('survives restart', { turn: 2 });
+    await first.root.fiber.dispose();
+
+    const second = new Context();
+    await second.plugin(loggingPlugin, { dataDir: dir });
+    cleanups.push(() => second.root.fiber.dispose());
+    const history = (second.logs as typeof second.logs & { readRecentLogs(limit: number): Array<{ ts: string; level: string; plugin?: string; message: string }> }).readRecentLogs(10);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({
+      level: 'info',
+      plugin: 'ext-before-crash',
+      message: '[plugin:ext-before-crash] survives restart {"turn":2}',
+    });
+    expect(Number.isNaN(Date.parse(history[0]!.ts))).toBe(false);
+  });
+
+  it('rotates a daily file before appending past 10MB and removes logs older than 14 days', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-logging-rotate-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const logDir = path.join(dir, 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    const oldFile = path.join(logDir, 'kenshio-2000-01-01.jsonl');
+    fs.writeFileSync(oldFile, '{"ts":"2000-01-01T00:00:00.000Z","level":"info","message":"old"}\n');
+    const day = (() => {
+      const now = new Date();
+      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    })();
+    const active = path.join(logDir, `kenshio-${day}.jsonl`);
+    fs.writeFileSync(active, Buffer.alloc(10 * 1024 * 1024 + 1, 0x20));
+
+    const ctx = new Context();
+    await ctx.plugin(loggingPlugin, { dataDir: dir });
+    cleanups.push(() => ctx.root.fiber.dispose());
+    expect(fs.existsSync(oldFile)).toBe(false);
+    ctx.logs.forPlugin('ext-demo').info('after rotation');
+    expect(fs.existsSync(active)).toBe(true);
+    expect(fs.existsSync(path.join(logDir, `kenshio-${day}.1.jsonl`))).toBe(true);
+    const history = (ctx.logs as typeof ctx.logs & { readRecentLogs(limit: number): Array<{ message: string }> }).readRecentLogs(10);
+    expect(history.at(-1)?.message).toBe('[plugin:ext-demo] after rotation');
+  });
+
+  it('prefixes terminal output with an ISO timestamp and level', async () => {
+    const { ctx } = await setup();
+    const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      ctx.logs.forPlugin('ext-demo').info('timestamped');
+      expect(spy).toHaveBeenCalledWith(
+        expect.stringMatching(/^\[\d{4}-\d{2}-\d{2}T[^\]]+Z\] \[INFO\] \[plugin:ext-demo\] timestamped$/),
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('only warns and never throws when the log file cannot be written', async () => {
+    const { ctx, dir } = await setup();
+    const logDir = path.join(dir, 'logs');
+    fs.rmSync(logDir, { recursive: true, force: true });
+    fs.writeFileSync(logDir, 'not-a-directory');
+    const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(() => ctx.logs.forPlugin('ext-demo').info('still alive')).not.toThrow();
+      expect(spy).toHaveBeenCalledWith(expect.stringContaining('写入日志文件失败'));
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('filters by level and honors per-plugin overrides persisted to disk', async () => {
     const { ctx, dir, entries } = await setup({ defaultLevel: 'info' });
     const demo = ctx.logs.forPlugin('ext-demo');

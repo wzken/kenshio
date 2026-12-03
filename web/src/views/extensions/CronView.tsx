@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Clock3, Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Clock3, Pencil, Play, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, Select, Switch, Textarea } from '../../components/ui/coss';
 import { extApi } from '../../lib/ext-api';
 import { api, cn, errorCopy } from '../../lib/utils';
@@ -83,6 +83,43 @@ const ACTION_LABEL: Record<string, string> = {
   agent: 'AI 执行',
 };
 
+const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+
+function toLocalDateTimeInput(ts: number): string {
+  const date = new Date(ts);
+  if (Number.isNaN(date.getTime())) return '';
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+  return local.toISOString().slice(0, 16);
+}
+
+function describeCron(expression?: string): string {
+  const raw = String(expression ?? '').trim();
+  if (!raw) return '';
+  const parts = raw.split(/\s+/);
+  if (parts.length !== 5) return raw;
+  const [min, hour, dom, mon, dow] = parts;
+  if (min?.startsWith('*/') && hour === '*' && dom === '*' && mon === '*' && dow === '*') {
+    return `每 ${min.slice(2)} 分钟`;
+  }
+  if (min === '0' && hour?.startsWith('*/') && dom === '*' && mon === '*' && dow === '*') {
+    return `每 ${hour.slice(2)} 小时`;
+  }
+  if (min === '0' && hour === '*' && dom === '*' && mon === '*' && dow === '*') {
+    return '每小时整点';
+  }
+  if (/^\d+$/.test(min ?? '') && /^\d+$/.test(hour ?? '') && mon === '*') {
+    const time = `${hour!.padStart(2, '0')}:${min!.padStart(2, '0')}`;
+    if (dom === '*' && dow === '*') return `每天 ${time}`;
+    if (dom === '*' && dow === '1-5') return `工作日 ${time}`;
+    if (dom === '*' && /^[0-7]$/.test(dow ?? '')) {
+      const idx = Number(dow) % 7;
+      return `每${WEEKDAY_LABELS[idx]} ${time}`;
+    }
+    if (/^\d+$/.test(dom ?? '') && dow === '*') return `每月 ${dom} 日 ${time}`;
+  }
+  return raw;
+}
+
 export function CronView({ pluginName }: { pluginName: string }) {
   const [jobs, setJobs] = React.useState<CronJob[]>([]);
   const [logs, setLogs] = React.useState<CronLog[]>([]);
@@ -94,9 +131,15 @@ export function CronView({ pluginName }: { pluginName: string }) {
   const [busyId, setBusyId] = React.useState('');
   const [showForm, setShowForm] = React.useState(false);
   const [form, setForm] = React.useState<FormState>(EMPTY_FORM);
+  const [builderMode, setBuilderMode] = React.useState<'custom' | 'interval' | 'daily' | 'weekly' | 'monthly'>('custom');
+  const [builderEvery, setBuilderEvery] = React.useState('30');
+  const [builderTime, setBuilderTime] = React.useState('09:00');
+  const [builderWeekday, setBuilderWeekday] = React.useState('1');
+  const [builderMonthday, setBuilderMonthday] = React.useState('1');
   const [cronHint, setCronHint] = React.useState('');
   const [saving, setSaving] = React.useState(false);
   const [deleting, setDeleting] = React.useState<CronJob | null>(null);
+  const [jobQuery, setJobQuery] = React.useState('');
   const [logJobFilter, setLogJobFilter] = React.useState('');
   const [logStatusFilter, setLogStatusFilter] = React.useState('');
 
@@ -168,8 +211,51 @@ export function CronView({ pluginName }: { pluginName: string }) {
     [logJobFilter, logStatusFilter, logs],
   );
 
+  const visibleJobs = React.useMemo(() => {
+    const keyword = jobQuery.trim().toLowerCase();
+    return [...jobs]
+      .filter((job) => {
+        if (!keyword) return true;
+        return `${job.name} ${job.id} ${job.payload ?? ''} ${job.target?.sessionId ?? ''} ${job.cron ?? ''}`
+          .toLowerCase()
+          .includes(keyword);
+      })
+      .sort((a, b) => {
+        if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+        return (a.nextRunAt ?? Number.MAX_SAFE_INTEGER) - (b.nextRunAt ?? Number.MAX_SAFE_INTEGER);
+      });
+  }, [jobQuery, jobs]);
+
+  const applyBuilder = (
+    mode: 'interval' | 'daily' | 'weekly' | 'monthly',
+    every = builderEvery,
+    time = builderTime,
+    weekday = builderWeekday,
+    monthday = builderMonthday,
+  ) => {
+    const [hhRaw, mmRaw] = time.split(':');
+    const hh = Math.min(23, Math.max(0, Number(hhRaw) || 0));
+    const mm = Math.min(59, Math.max(0, Number(mmRaw) || 0));
+    let nextCron = '';
+    if (mode === 'interval') {
+      const mins = Math.min(59, Math.max(1, Number(every) || 30));
+      nextCron = `*/${mins} * * * *`;
+    } else if (mode === 'daily') {
+      nextCron = `${mm} ${hh} * * *`;
+    } else if (mode === 'weekly') {
+      const wd = Math.min(6, Math.max(0, Number(weekday) || 1));
+      nextCron = `${mm} ${hh} * * ${wd}`;
+    } else {
+      const md = Math.min(31, Math.max(1, Number(monthday) || 1));
+      nextCron = `${mm} ${hh} ${md} * *`;
+    }
+    setBuilderMode(mode);
+    setForm((prev) => ({ ...prev, cron: nextCron, runAtLocal: '', delayMinutes: '' }));
+  };
+
   const openCreate = () => {
     setForm(EMPTY_FORM);
+    setBuilderMode('custom');
     setCronHint('');
     setShowForm(true);
   };
@@ -181,12 +267,13 @@ export function CronView({ pluginName }: { pluginName: string }) {
       platform: job.target?.platform ?? 'onebot',
       sessionId: job.target?.sessionId ?? '',
       cron: job.cron ?? '',
-      runAtLocal: job.runAt ? new Date(job.runAt).toISOString().slice(0, 16) : '',
+      runAtLocal: job.runAt ? toLocalDateTimeInput(job.runAt) : '',
       delayMinutes: '',
       action: job.action === 'tool' || job.action === 'agent' ? job.action : 'message',
       payload: job.payload ?? '',
       toolArgsText: job.toolArgs ? JSON.stringify(job.toolArgs, null, 2) : '',
     });
+    setBuilderMode('custom');
     setCronHint('');
     setShowForm(true);
   };
@@ -346,46 +433,64 @@ export function CronView({ pluginName }: { pluginName: string }) {
             action={<Button variant="brand" size="sm" onClick={openCreate}><Plus className="size-3.5" />新建任务</Button>}
           />
         ) : (
-          <div className="space-y-2">
-            {jobs.map((job) => (
-              <article
-                key={job.id}
-                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-black/[0.07] bg-white px-3.5 py-2.5 dark:border-white/[0.08] dark:bg-white/[0.02]"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">{job.name || job.id}</span>
-                    <Badge variant={job.enabled ? 'success' : 'outline'}>{job.enabled ? '已启用' : '已停用'}</Badge>
-                    <Badge variant="secondary">{ACTION_LABEL[job.action ?? 'message'] ?? job.action}</Badge>
-                  </div>
-                  <div className="font-mono text-[11px] text-zinc-500 dark:text-zinc-400">
-                    {job.cron || (job.runAt ? fmtTime(job.runAt) : '一次性')} · {job.target?.platform ?? '-'}:{job.target?.sessionId ?? '-'}
-                  </div>
-                  <div className="text-[11.5px] text-zinc-500 dark:text-zinc-400">
-                    下次触发：{job.nextRunAt ? fmtTime(job.nextRunAt) : '—'}
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <Switch
-                    checked={job.enabled}
-                    disabled={busyId === job.id}
-                    onCheckedChange={() => void toggle(job)}
-                    aria-label={`${job.name} 启停`}
-                  />
-                  <Button variant="outline" size="xs" loading={busyId === job.id} onClick={() => void runNow(job)}>
-                    <Play className="size-3.5" />
-                    试跑
-                  </Button>
-                  <Button variant="ghost" size="xs" onClick={() => openEdit(job)}>
-                    <Pencil className="size-3.5" />
-                    编辑
-                  </Button>
-                  <Button variant="ghost" size="xs" onClick={() => setDeleting(job)}>
-                    <Trash2 className="size-3.5 text-red-500" />
-                  </Button>
-                </div>
-              </article>
-            ))}
+          <div className="space-y-3">
+            <div className="relative max-w-xs">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
+              <Input
+                inputSize="sm"
+                value={jobQuery}
+                onChange={(event) => setJobQuery(event.target.value)}
+                placeholder="搜索任务名、内容或会话…"
+                aria-label="搜索定时任务"
+                className="pl-8"
+              />
+            </div>
+            {visibleJobs.length === 0 ? (
+              <p className="py-6 text-center text-[13px] text-zinc-500 dark:text-zinc-400">没有匹配的定时任务。</p>
+            ) : (
+              <div className="divide-y divide-black/[0.06] dark:divide-white/[0.07]">
+                {visibleJobs.map((job) => (
+                  <article
+                    key={job.id}
+                    className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">{job.name || job.id}</span>
+                        <Badge variant={job.enabled ? 'success' : 'outline'} size="xs">{job.enabled ? '已启用' : '已停用'}</Badge>
+                        <span className="text-[12px] text-zinc-500 dark:text-zinc-400">{ACTION_LABEL[job.action ?? 'message'] ?? job.action}</span>
+                        {job.cron && <span className="text-[12px] font-medium text-teal-700 dark:text-teal-400">{describeCron(job.cron)}</span>}
+                      </div>
+                      {job.payload && (
+                        <p className="line-clamp-1 text-[12px] text-zinc-600 dark:text-zinc-300">{job.payload}</p>
+                      )}
+                      <div className="font-mono text-[12px] text-zinc-500 dark:text-zinc-400">
+                        {job.cron || (job.runAt ? fmtTime(job.runAt) : '一次性')} · {job.target?.platform ?? '-'}:{job.target?.sessionId ?? '-'} · 下次 {job.nextRunAt ? fmtTime(job.nextRunAt) : '—'}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Switch
+                        checked={job.enabled}
+                        disabled={busyId === job.id}
+                        onCheckedChange={() => void toggle(job)}
+                        aria-label={`${job.name} 启停`}
+                      />
+                      <Button variant="outline" size="xs" loading={busyId === job.id} onClick={() => void runNow(job)}>
+                        <Play className="size-3.5" />
+                        试跑
+                      </Button>
+                      <Button variant="ghost" size="xs" onClick={() => openEdit(job)}>
+                        <Pencil className="size-3.5" />
+                        编辑
+                      </Button>
+                      <Button variant="ghost" size="xs" onClick={() => setDeleting(job)}>
+                        <Trash2 className="size-3.5 text-red-500" />
+                      </Button>
+                    </div>
+                  </article>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </ExtSection>
@@ -463,26 +568,117 @@ export function CronView({ pluginName }: { pluginName: string }) {
               </Select>
             </label>
           )}
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              {PRESETS.map((preset) => (
+              {([
+                ['interval', '每隔 N 分钟'],
+                ['daily', '每天'],
+                ['weekly', '每周'],
+                ['monthly', '每月'],
+                ['custom', '自定义 Cron'],
+              ] as const).map(([mode, label]) => (
                 <Button
-                  key={preset.cron}
-                  variant="outline"
+                  key={mode}
+                  variant={builderMode === mode ? 'default' : 'outline'}
                   size="xs"
-                  onClick={() => setForm({ ...form, cron: preset.cron, runAtLocal: '', delayMinutes: '' })}
+                  onClick={() => {
+                    if (mode === 'custom') setBuilderMode('custom');
+                    else applyBuilder(mode);
+                  }}
                 >
-                  {preset.label}
+                  {label}
                 </Button>
               ))}
             </div>
+            {builderMode === 'interval' && (
+              <div className="flex items-center gap-2 text-[12px]">
+                <span className="text-zinc-500">每隔</span>
+                <Input
+                  type="number"
+                  inputSize="sm"
+                  min={1}
+                  max={59}
+                  value={builderEvery}
+                  onChange={(event) => {
+                    setBuilderEvery(event.target.value);
+                    applyBuilder('interval', event.target.value);
+                  }}
+                  className="w-24 font-mono"
+                />
+                <span className="text-zinc-500">分钟执行一次</span>
+              </div>
+            )}
+            {(builderMode === 'daily' || builderMode === 'weekly' || builderMode === 'monthly') && (
+              <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                {builderMode === 'weekly' && (
+                  <Select
+                    value={builderWeekday}
+                    selectSize="sm"
+                    wrapperClassName="w-28"
+                    onChange={(event) => {
+                      setBuilderWeekday(event.target.value);
+                      applyBuilder('weekly', builderEvery, builderTime, event.target.value);
+                    }}
+                  >
+                    {WEEKDAY_LABELS.map((label, idx) => (
+                      <option key={label} value={String(idx)}>每{label}</option>
+                    ))}
+                  </Select>
+                )}
+                {builderMode === 'monthly' && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-zinc-500">每月</span>
+                    <Input
+                      type="number"
+                      inputSize="sm"
+                      min={1}
+                      max={31}
+                      value={builderMonthday}
+                      onChange={(event) => {
+                        setBuilderMonthday(event.target.value);
+                        applyBuilder('monthly', builderEvery, builderTime, builderWeekday, event.target.value);
+                      }}
+                      className="w-20 font-mono"
+                    />
+                    <span className="text-zinc-500">日</span>
+                  </div>
+                )}
+                <Input
+                  type="time"
+                  inputSize="sm"
+                  value={builderTime}
+                  onChange={(event) => {
+                    setBuilderTime(event.target.value);
+                    applyBuilder(builderMode, builderEvery, event.target.value);
+                  }}
+                  className="w-32 font-mono"
+                />
+              </div>
+            )}
+            {builderMode === 'custom' && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {PRESETS.map((preset) => (
+                  <Button
+                    key={preset.cron}
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setForm({ ...form, cron: preset.cron, runAtLocal: '', delayMinutes: '' })}
+                  >
+                    {preset.label}
+                  </Button>
+                ))}
+              </div>
+            )}
             <Input
               className="font-mono"
               value={form.cron}
-              onChange={(event) => setForm({ ...form, cron: event.target.value, runAtLocal: '', delayMinutes: '' })}
+              onChange={(event) => {
+                setBuilderMode('custom');
+                setForm({ ...form, cron: event.target.value, runAtLocal: '', delayMinutes: '' });
+              }}
               placeholder="0 8 * * *"
             />
-            <p className="text-[12px] text-zinc-500 dark:text-zinc-400">{cronHint || '选择预设或输入 5 段 Cron 表达式'}</p>
+            <p className="text-[12px] text-zinc-500 dark:text-zinc-400">{cronHint || '选择上方周期或输入 5 段 Cron 表达式'}</p>
           </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="space-y-1.5 text-[12px] font-medium">
