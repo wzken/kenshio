@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AlertTriangle, Blocks, ChevronRight, History, RefreshCw, RotateCcw, Save, Search, Settings2 } from 'lucide-react';
+import { AlertTriangle, Blocks, ChevronDown, ChevronRight, History, RefreshCw, RotateCcw, Save, Search, Settings2 } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, SchemaForm, Select, Switch } from '../components/ui/coss';
 import { api, errorCopy } from '../lib/utils';
 import { resolveExtensionIcon } from '../navigation';
@@ -42,7 +42,8 @@ export function PluginSchemaFields({ schema, value, onChange, modelsData, change
 export function PluginsView({
   plugins, modelsData, extPages = [], onReload, onOpenExt, showToast, subTab,
 }: PluginsViewProps) {
-  const [filter, setFilter] = React.useState<'all' | 'user' | 'core' | 'failed' | 'hasPage'>('all');
+  const [filter, setFilter] = React.useState<'all' | 'failed' | 'hasPage'>('all');
+  const [showSystemPlugins, setShowSystemPlugins] = React.useState(false);
   const [query, setQuery] = React.useState('');
   const [refreshing, setRefreshing] = React.useState(false);
   const [busyKey, setBusyKey] = React.useState<string | null>(null);
@@ -96,15 +97,29 @@ export function PluginsView({
 
   const failedPlugins = React.useMemo(() => plugins.filter((plugin) => plugin.status === 'failed'), [plugins]);
 
-  const filtered = plugins.filter((plugin) => {
-    if (filter === 'user' && plugin.isCore) return false;
-    if (filter === 'core' && !plugin.isCore) return false;
-    if (filter === 'failed' && plugin.status !== 'failed') return false;
-    if (filter === 'hasPage' && !plugin.hasPage) return false;
+  const matchesQuery = React.useCallback((plugin: PluginItem) => {
     const search = query.trim().toLowerCase();
     return !search || [plugin.name, plugin.id, plugin.file ?? '', plugin.schema?.title ?? '']
       .some((value) => value.toLowerCase().includes(search));
-  });
+  }, [query]);
+
+  const userPlugins = React.useMemo(() => plugins.filter((plugin) => {
+    if (plugin.isCore) return false;
+    if (filter === 'failed' && plugin.status !== 'failed') return false;
+    if (filter === 'hasPage' && !plugin.hasPage) return false;
+    return matchesQuery(plugin);
+  }), [plugins, filter, matchesQuery]);
+
+  const systemPlugins = React.useMemo(() => plugins.filter((plugin) => {
+    if (!plugin.isCore) return false;
+    if (filter === 'failed' && plugin.status !== 'failed') return false;
+    if (filter === 'hasPage' && !plugin.hasPage) return false;
+    return matchesQuery(plugin);
+  }), [plugins, filter, matchesQuery]);
+
+  const totalSystemCount = React.useMemo(() => plugins.filter((plugin) => plugin.isCore).length, [plugins]);
+  const hasFailedSystem = React.useMemo(() => plugins.some((plugin) => plugin.isCore && plugin.status === 'failed'), [plugins]);
+  const systemExpanded = showSystemPlugins || hasFailedSystem || (query.trim().length > 0 && systemPlugins.length > 0);
 
   const refresh = async () => {
     setRefreshing(true);
@@ -184,23 +199,57 @@ export function PluginsView({
   };
 
   if (subTab === 'commands') return <CommandToolsPanel showToast={showToast} />;
-  if (subTab === 'mcp-skills') return <McpSkillsPanel showToast={showToast} />;
+  if (subTab === 'skills') return <McpSkillsPanel section="skills" showToast={showToast} />;
+  if (subTab === 'mcp' || subTab === 'mcp-skills') return <McpSkillsPanel section="mcp" showToast={showToast} />;
+
+  const renderPluginRow = (plugin: PluginItem) => {
+    const target = plugin.file || plugin.id;
+    const busy = busyKey === target;
+    return (
+      <div key={target} className="border-b border-black/[0.06] py-3 last:border-b-0 dark:border-white/[0.06]">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="text-[14px] font-medium">{plugin.schema?.title || plugin.name}</span>
+              <Badge variant="outline" size="xs">{plugin.isCore ? '系统内置' : '本地'}</Badge>
+              <Badge variant={plugin.status === 'failed' ? 'warning' : 'outline'} size="xs">{plugin.status === 'running' ? '运行中' : plugin.status === 'failed' ? '加载失败' : '已停用'}</Badge>
+            </div>
+            <p className="mt-1 truncate font-mono text-[12px] text-zinc-400">{plugin.file || plugin.id}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {plugin.hasPage && <Button variant="ghost" size="xs" onClick={() => onOpenExt(plugin.name)}>打开页面<ChevronRight className="size-3" /></Button>}
+            <Button variant="ghost" size="xs" disabled={busy} onClick={() => openConfig(plugin)}>
+              <Settings2 className="size-3.5" />
+              {plugin.schema ? '参数配置' : '日志级别'}
+            </Button>
+            {!plugin.isCore && <>
+              <Button variant="ghost" size="xs" disabled={busy || !plugin.enabled} onClick={() => void operate(plugin, 'reload')}><RefreshCw className="size-3.5" />热重载</Button>
+              <Button variant="ghost" size="xs" disabled={busy} onClick={() => void openSnapshots(plugin)}><History className="size-3.5" />历史快照</Button>
+              <Switch checked={plugin.enabled} disabled={busy} onCheckedChange={(enabled) => void operate(plugin, 'toggle', enabled)} aria-label={`启用 ${plugin.name}`} />
+            </>}
+            {plugin.actions?.map((action) => <Button key={action.id} variant="outline" size="xs" disabled={busy} onClick={() => void runAction(plugin, action)}>{action.label}</Button>)}
+          </div>
+        </div>
+        {plugin.error && <p className="mt-2 flex items-start gap-2 break-all text-[12px] text-rose-600 dark:text-rose-400"><AlertTriangle className="size-3.5 shrink-0" />{plugin.error}</p>}
+      </div>
+    );
+  };
 
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between gap-3">
         <div>
-          <h1 className="text-[19px] font-semibold text-zinc-950 dark:text-zinc-50">插件与能力</h1>
-          <p className="mt-1 text-[13px] text-zinc-500">管理本地 plugins/ 目录中的插件：启停、配置与热重载。</p>
+          <h1 className="text-[19px] font-semibold text-zinc-950 dark:text-zinc-50">已安装插件</h1>
+          <p className="mt-1 text-[13px] text-zinc-500">管理本地 plugins/ 目录中的业务插件；系统内置模块默认收起在底部。</p>
         </div>
         <Button variant="ghost" size="icon" loading={refreshing} onClick={() => void refresh()} title="刷新插件列表">
           <RefreshCw className="size-4" />
         </Button>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {([
-            ['all', '全部'], ['user', '业务插件'], ['core', '核心底座'], ['failed', '异常'], ['hasPage', '含独立页'],
+            ['all', '全部业务'], ['failed', '异常'], ['hasPage', '含独立页'],
           ] as const).map(([value, label]) => (
             <Button key={value} variant={filter === value ? 'default' : 'ghost'} size="xs" onClick={() => setFilter(value)}>{label}</Button>
           ))}
@@ -257,40 +306,53 @@ export function PluginsView({
           </div>
         </section>
       )}
-      {filtered.length === 0 ? <EmptyState icon={<Blocks className="size-5" />} title="没有匹配的插件" description="调整筛选或搜索词；新增插件请放入本地 plugins/ 目录后刷新。" /> : (
-        <section>
-          {filtered.map((plugin) => {
-            const target = plugin.file || plugin.id;
-            const busy = busyKey === target;
-            return (
-              <div key={target} className="border-b border-black/[0.06] py-3 dark:border-white/[0.06]">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-[14px] font-medium">{plugin.schema?.title || plugin.name}</span>
-                      <Badge variant="outline" size="xs">{plugin.isCore ? '核心' : '本地'}</Badge>
-                      <Badge variant={plugin.status === 'failed' ? 'warning' : 'outline'} size="xs">{plugin.status === 'running' ? '运行中' : plugin.status === 'failed' ? '加载失败' : '已停用'}</Badge>
-                    </div>
-                    <p className="mt-1 truncate font-mono text-[12px] text-zinc-400">{plugin.file || plugin.id}</p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {plugin.hasPage && <Button variant="ghost" size="xs" onClick={() => onOpenExt(plugin.name)}>打开页面<ChevronRight className="size-3" /></Button>}
-                    <Button variant="ghost" size="xs" disabled={busy} onClick={() => openConfig(plugin)}>
-                      <Settings2 className="size-3.5" />
-                      {plugin.schema ? '参数配置' : '日志级别'}
-                    </Button>
-                    {!plugin.isCore && <>
-                      <Button variant="ghost" size="xs" disabled={busy || !plugin.enabled} onClick={() => void operate(plugin, 'reload')}><RefreshCw className="size-3.5" />热重载</Button>
-                      <Button variant="ghost" size="xs" disabled={busy} onClick={() => void openSnapshots(plugin)}><History className="size-3.5" />历史快照</Button>
-                      <Switch checked={plugin.enabled} disabled={busy} onCheckedChange={(enabled) => void operate(plugin, 'toggle', enabled)} aria-label={`启用 ${plugin.name}`} />
-                    </>}
-                    {plugin.actions?.map((action) => <Button key={action.id} variant="outline" size="xs" disabled={busy} onClick={() => void runAction(plugin, action)}>{action.label}</Button>)}
-                  </div>
+      {userPlugins.length === 0 ? (
+        <EmptyState icon={<Blocks className="size-5" />} title="没有匹配的业务插件" description="调整筛选或搜索词；新增插件请放入本地 plugins/ 目录后刷新。" />
+      ) : (
+        <section className="border-y border-black/[0.06] dark:border-white/[0.06]">
+          {userPlugins.map(renderPluginRow)}
+        </section>
+      )}
+      {totalSystemCount > 0 && (
+        <section className="rounded-xl border border-black/[0.08] bg-zinc-50/60 dark:border-white/[0.08] dark:bg-zinc-900/35">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+            <button
+              type="button"
+              onClick={() => setShowSystemPlugins((prev) => !prev)}
+              className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+              aria-expanded={systemExpanded}
+            >
+              {systemExpanded ? <ChevronDown className="size-4 shrink-0 text-zinc-400" /> : <ChevronRight className="size-4 shrink-0 text-zinc-400" />}
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">系统插件</span>
+                  <span className="font-mono text-[12px] text-zinc-500 dark:text-zinc-400">
+                    {systemPlugins.length === totalSystemCount ? `${totalSystemCount}` : `${systemPlugins.length} / ${totalSystemCount}`}
+                  </span>
                 </div>
-                {plugin.error && <p className="mt-2 flex items-start gap-2 break-all text-[12px] text-rose-600 dark:text-rose-400"><AlertTriangle className="size-3.5 shrink-0" />{plugin.error}</p>}
+                <p className="mt-0.5 text-[12px] text-zinc-500 dark:text-zinc-400">
+                  内核常驻内置模块（不可停用，可调整参数配置与日志级别）
+                </p>
               </div>
-            );
-          })}
+            </button>
+            <div className="flex items-center gap-2">
+              <span className="text-[12px] text-zinc-500 dark:text-zinc-400">{systemExpanded ? '已展开' : '已收起'}</span>
+              <Switch
+                checked={systemExpanded}
+                onCheckedChange={(checked) => setShowSystemPlugins(checked)}
+                aria-label="显示系统插件"
+              />
+            </div>
+          </div>
+          {systemExpanded && (
+            <div className="border-t border-black/[0.06] px-4 dark:border-white/[0.06]">
+              {systemPlugins.length === 0 ? (
+                <p className="py-4 text-[13px] text-zinc-500 dark:text-zinc-400">当前筛选条件下无匹配的系统插件。</p>
+              ) : (
+                systemPlugins.map(renderPluginRow)
+              )}
+            </div>
+          )}
         </section>
       )}
       <Modal open={Boolean(configPlugin)} onClose={() => !savingConfig && setConfigPlugin(null)} preventClose={savingConfig} size="lg"

@@ -281,10 +281,11 @@ export interface SelectProps extends React.SelectHTMLAttributes<HTMLSelectElemen
 }
 
 export const Select = React.forwardRef<HTMLSelectElement, SelectProps>(
-  ({ className, wrapperClassName, options, selectSize = 'md', children, ...props }, ref) => (
+  ({ className, wrapperClassName, options, selectSize = 'md', children, style, ...props }, ref) => (
     <div className={cn('relative inline-flex w-full items-center', wrapperClassName)}>
       <select
         ref={ref}
+        style={{ appearance: 'none', WebkitAppearance: 'none', MozAppearance: 'none', ...style }}
         className={cn(
           fieldBaseClass,
           'appearance-none pr-8 cursor-pointer dark:bg-zinc-900',

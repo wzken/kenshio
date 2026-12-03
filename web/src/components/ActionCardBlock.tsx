@@ -17,7 +17,7 @@ const STUDIO_ROUTES: Readonly<Record<string, readonly string[]>> = {
   config: ['ai', 'platforms', 'access', 'sessions', 'raw-json'],
   models: ['providers', 'routing', 'embedding', 'catalog'],
   cognitive: ['space', 'wm', 'flow', 'media'],
-  extensions: ['installed', 'commands', 'mcp-skills'],
+  extensions: ['installed', 'skills', 'mcp', 'commands', 'mcp-skills'],
   observability: ['stats', 'logs', 'trace'],
   system: ['general', 'security', 'maintenance', 'storage'],
 };

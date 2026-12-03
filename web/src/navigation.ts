@@ -118,9 +118,10 @@ export const WORKSPACE_SUB_TABS: Record<PrimaryNavId, readonly SubTabSpec[]> = {
     { id: 'media', label: '媒体与表情包' },
   ],
   extensions: [
-    { id: 'installed', label: '已装插件' },      // 含一键重载与右上角“新建/导入插件”入口
+    { id: 'installed', label: '插件' },
+    { id: 'skills', label: '技能' },
+    { id: 'mcp', label: 'MCP' },
     { id: 'commands', label: '指令与工具' },
-    { id: 'mcp-skills', label: 'MCP 与技能' },
   ],
   observability: [
     { id: 'stats', label: '统计与缓存' },
@@ -175,7 +176,7 @@ const LEGACY_EXT_REDIRECTS: Record<string, ResolvedRoute> = {
   'ext-webchat': { nav: 'chat', subTab: 'webchat' },
   'ext-session-rules': { nav: 'config', subTab: 'sessions' },
   'ext-command-mgr': { nav: 'extensions', subTab: 'commands' },
-  'ext-mcp-skills': { nav: 'extensions', subTab: 'mcp-skills' },
+  'ext-mcp-skills': { nav: 'extensions', subTab: 'mcp' },
   'ext-observability': { nav: 'observability', subTab: 'stats' },
   'ext-maintenance': { nav: 'system', subTab: 'maintenance' },
 };
