@@ -11,7 +11,7 @@ import {
 } from '../../src/contracts.ts';
 import * as authPlugin from '../../src/plugins/auth.ts';
 import * as pipelinePlugin from '../../src/engine/pipeline.ts';
-import * as extSubagent from '../../plugins/ext-subagent.ts';
+import * as extSubagent from '../../plugins/ext-subagent/index.ts';
 
 const tempDirs: string[] = [];
 

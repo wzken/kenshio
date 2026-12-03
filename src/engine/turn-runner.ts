@@ -39,7 +39,7 @@ import { evaluateGovernanceGate, type GovernanceGateConfig } from './nodes/gover
 import { evaluateSafetyGate, type SafetyScanImpulse } from './nodes/safety-gate.ts';
 import { evaluateWakeGate, type WakeGateConfig, type WakeGateState } from './nodes/wake-gate.ts';
 import { runReasonLoop } from './reason-loop.ts';
-import { createPersonaResolver, personaContextOf, turnPersonaContexts } from './persona-resolve.ts';
+import { createPersonaResolver, personaContextOf, turnPersonaContexts, turnToolCeilings } from './persona-resolve.ts';
 import { restrictPersonaTools } from './persona-tool-policy.ts';
 import { expandMessageReferences, type ReferenceLimits } from './reference-context.ts';
 import { recordTurnTrace } from './replay.ts';
@@ -911,6 +911,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       activePersonas.set(scopeKey, personaContext);
       persistInbound();
       req.decision.allowedTools = restrictPersonaTools(persona, req.decision.allowedTools);
+      if (req.decision.allowedTools) turnToolCeilings.set(event, Object.freeze([...req.decision.allowedTools]));
       const selected = pipeline.selectTools(event, req.decision, isAdmin(event));
       req.tools = selected.tools;
       // 上下文钩子需要看到本轮真实工具清单，才能只在搜索工具实际入选时注入分工提示。
@@ -1154,6 +1155,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       finish(trace(), 'failed', errorMessage(err));
     } finally {
       turnPersonaContexts.delete(event);
+      turnToolCeilings.delete(event);
       if (personaContext && activePersonas.get(scopeKey) === personaContext) activePersonas.delete(scopeKey);
     }
   }

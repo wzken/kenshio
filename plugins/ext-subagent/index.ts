@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { WebuiRequest, WebuiResponse } from '#kenshio/sdk';
-import { Context, writeJsonAtomic, type ChatMessage, type ChatType, type Decision, type ModelSlotValue, type PluginConfigSchema, type ToolSchema, type UnifiedMessageEvent } from '#kenshio/sdk';
+import type { JobHandle, WebuiRequest } from '#kenshio/sdk';
+import { Context, scopeKeyOf, writeJsonAtomic, type ChatMessage, type ChatType, type Decision, type ModelSlotValue, type PluginConfigSchema, type ToolSchema, type UnifiedMessageEvent } from '#kenshio/sdk';
+import { setupBackground, backgroundSchema } from './background.ts';
+import { isPrivilegedTool, isRecursiveTool, sendRouteError } from './tool-policy.ts';
 
 export const name = 'ext-subagent';
-export const inject = { required: ['pipeline', 'llm', 'webui'] };
+export const inject = { required: ['pipeline', 'llm', 'webui'], optional: ['jobs'] };
 export const schema: PluginConfigSchema = {
   title: '子代理编排器',
   fields: {
@@ -13,6 +16,7 @@ export const schema: PluginConfigSchema = {
     timeoutMs: { type: 'number', label: '子代理总超时 (ms)', default: 45000 },
     allowPrivilegedTools: { type: 'boolean', label: '允许子代理调用特权工具（evolve/ops/config/lifecycle，默认关闭）', default: false },
     enableDynamicAgent: { type: 'boolean', label: '启用按需动态子代理 spawn_subagent', default: false },
+    ...backgroundSchema,
     maxConcurrentPerSession: {
       type: 'number',
       label: '每会话并发子代理数（1..8）',
@@ -49,7 +53,7 @@ const MAX_TOOL_OUTPUT_CHARS = 8_000;
 const MAX_TIMEOUT_MS = 600_000;
 const GLOBAL_QUEUE_BUCKET = '__global__';
 
-interface SubAgentRunResult {
+export interface SubAgentRunResult {
   text: string;
   turnsUsed: number;
   toolLog: Array<{ name: string; ok: boolean; output: string }>;
@@ -57,10 +61,17 @@ interface SubAgentRunResult {
   files?: Array<{ file: string; name?: string }>;
 }
 
+export interface BackgroundRun {
+  job: JobHandle;
+  policy: (signal: AbortSignal) => Promise<Set<string> | undefined>;
+  onTurn(turn: number): void;
+  onTool(entry: SubAgentRunResult['toolLog'][number]): void;
+}
+
 interface QueueJob {
   controller: AbortController;
   bucket: string;
-  timer: ReturnType<typeof setTimeout>;
+  timer?: ReturnType<typeof setTimeout>;
   state: 'queued' | 'running' | 'done';
   run: (controller: AbortController) => Promise<SubAgentRunResult>;
   resolve: (value: SubAgentRunResult) => void;
@@ -83,20 +94,6 @@ function clipToolOutput(text: string): string {
 }
 
 export const sanitizeAgentId = (s: string) => s.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'agent';
-const isDelegateTool = (t: string) => t.startsWith('delegate_');
-const isRecursiveTool = (t: string) => isDelegateTool(t) || t === 'spawn_subagent';
-/** 特权工具默认 deny-list：子代理沿用父事件身份，若父会话被提示注入，不能借管理员身份动自演进/运维/配置/生命周期 */
-const PRIVILEGED_TOOL_RE = /^(?:evolve_plugin|rollback_plugin|ops_|config_|lifecycle_)|_(?:config|lifecycle)$/;
-const isPrivilegedTool = (t: string) => PRIVILEGED_TOOL_RE.test(t);
-
-function sendRouteError(res: WebuiResponse | undefined, status: number, error: string): unknown {
-  if (res?.writeHead) {
-    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end?.(JSON.stringify({ ok: false, error }));
-    return undefined;
-  }
-  return { ok: false, status, error };
-}
 function normalizeAgent(raw: unknown): SubAgentConfig | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const item = raw as Record<string, unknown>;
@@ -223,10 +220,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     activeControllers.delete(controller);
   };
 
-  const resolveSubTools = async (agent: SubAgentConfig, event?: UnifiedMessageEvent): Promise<{ schemas: ToolSchema[]; visible: Set<string> }> => {
+  const resolveSubTools = async (agent: SubAgentConfig, event?: UnifiedMessageEvent, background?: { run: BackgroundRun; signal: AbortSignal }): Promise<{ schemas: ToolSchema[]; visible: Set<string> }> => {
     const allowed = new Set((agent.allowedTools ?? []).map(String).filter((t) => t && !isRecursiveTool(t)));
     let sessionAllowed: Set<string> | undefined;
-    if (event) {
+    if (background) {
+      sessionAllowed = await background.run.policy(background.signal);
+    } else if (event) {
       const decision: Decision = { decidedBy: {} };
       const halted = await ctx.pipeline.runTurnRules({
         event,
@@ -251,14 +250,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     const schemas: ToolSchema[] = [], visible = new Set<string>();
     for (const info of ctx.pipeline.listTools()) {
       if (isRecursiveTool(info.name) || isRecursiveTool(info.spec.name)) continue;
-      if (!privilegedAllowed && (isPrivilegedTool(info.name) || isPrivilegedTool(info.spec.name))) continue;
+      if ((background || !privilegedAllowed) && (isPrivilegedTool(info.name) || isPrivilegedTool(info.spec.name))) continue;
       if (info.policy?.enabled === false) continue;
       if (!allowed.has(info.name) || (sessionAllowed && !sessionAllowed.has(info.name))) continue;
       const effScope = info.policy?.scope ?? info.spec.scope ?? 'all';
       if (event?.chatType && effScope !== 'all' && effScope !== event.chatType) continue;
       const effAdmin = info.policy?.adminOnly ?? info.spec.adminOnly ?? false;
       // fail-closed：没有 event 或 auth 服务不可用时，绝不向子代理暴露 adminOnly 工具。
-      if (effAdmin && !admin) continue;
+      if (effAdmin && (background || !admin)) continue;
       schemas.push({ name: info.name, description: info.spec.description, parameters: info.spec.parameters });
       visible.add(info.name);
     }
@@ -266,9 +265,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     return { schemas, visible };
   };
 
-  const runSubAgent = async (agent: SubAgentConfig, taskText: string, event: UnifiedMessageEvent | undefined, signal: AbortSignal | undefined, runId: string): Promise<SubAgentRunResult> => {
+  const runSubAgent = async (agent: SubAgentConfig, taskText: string, event: UnifiedMessageEvent | undefined, signal: AbortSignal, runId: string, background?: BackgroundRun): Promise<SubAgentRunResult> => {
     const maxTurns = Math.max(1, Math.min(12, Number(agent.maxTurns ?? defaultMaxTurns) || defaultMaxTurns));
-    const { schemas, visible } = await resolveSubTools(agent, event);
+    const live = () => resolveSubTools(agent, event, background && { run: background, signal });
+    const { schemas, visible } = await live();
     const messages: ChatMessage[] = [{ role: 'user', content: taskText }];
     const toolLog: { name: string; ok: boolean; output: string }[] = [];
     // 需要沙箱/工作区的子代理默认走「代码与分析」角色；未绑定时路由器自动回退 chat 链。
@@ -283,27 +283,34 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     const sessionId = `subagent:${agent.id}:${runId}`;
 
     for (let turn = 0; turn < maxTurns; turn++) {
-      if (signal?.aborted) throw new Error('子代理执行已中止');
+      signal.throwIfAborted();
+      if (background && turn > 0) await background.policy(signal);
       const isLast = turn === maxTurns - 1;
-      const turnTools = !isLast && schemas.length > 0 ? schemas : undefined;
+      const turnTools = schemas.length > 0 ? schemas : undefined;
       // 跨厂商协议兼容：收尾指令必须是 user，不能把 system 插到对话中段。
       if (isLast && turnsUsed > 0) messages.push({ role: 'user', content: '工具调用轮次已达上限，请直接汇总最终结论，不要再调用工具。' });
       const res = await ctx.llm.chat({
         model: agent.model?.uid ? agent.model : undefined,
         task: codingTask ? 'coding' : 'chat', sessionId,
         systemPrompt: agent.prompt, messages, tools: turnTools, signal,
+        ...(isLast && turnTools ? { toolChoice: 'none' as const } : {}),
       });
       turnsUsed++;
-      if (signal?.aborted) throw new Error('子代理执行已中止');
+      background?.onTurn(turnsUsed);
+      signal.throwIfAborted();
       if (res.text?.trim()) finalText = res.text.trim();
-      const calls = turnTools && res.toolCalls?.length ? res.toolCalls : [];
+      const calls = !isLast && turnTools && res.finishReason !== 'length' ? res.toolCalls ?? [] : [];
       if (!calls.length) { finalText = res.text || finalText; break; }
-      messages.push({ role: 'assistant', content: res.text || '', toolCalls: calls.map((c) => ({ id: c.id, name: c.name, args: c.args })) });
+      messages.push({ role: 'assistant', content: res.text || '', toolCalls: calls });
       for (const tc of calls) {
         if (signal?.aborted) throw new Error('子代理执行已中止');
         let out: string, ok = true;
         if (isRecursiveTool(tc.name)) { ok = false; out = `拒绝执行 "${tc.name}"：禁止子代理递归调用委派或动态子代理工具。`; }
-        else if (!visible.has(tc.name)) { ok = false; out = `拒绝执行 "${tc.name}"：工具未授权或当前会话无权调用。`; }
+        else if (!visible.has(tc.name) || (background && !(await live()).visible.has(tc.name))) { ok = false; out = `拒绝执行 "${tc.name}"：工具未授权或当前会话无权调用。`; }
+        else if (tc.parseError || !tc.args || typeof tc.args !== 'object' || Array.isArray(tc.args)) {
+          ok = false;
+          out = '工具参数必须是合法 JSON 对象，本次调用未执行。';
+        }
         else {
           try {
             if (!event) throw new Error('缺少会话上下文，已拒绝执行工具');
@@ -331,7 +338,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
           catch (err) { ok = false; out = `工具 "${tc.name}" 执行失败: ${errorText(err)}`; }
         }
         const clipped = clipToolOutput(out);
-        toolLog.push({ name: tc.name, ok, output: clipped.slice(0, 200) });
+        const entry = { name: tc.name, ok, output: clipped.slice(0, 200) };
+        if (toolLog.length < 40) toolLog.push(entry);
+        background?.onTool(entry);
         messages.push({ role: 'tool', toolCallId: tc.id, name: tc.name, content: clipped });
       }
     }
@@ -388,6 +397,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     bucketName: string,
     run: (controller: AbortController) => Promise<SubAgentRunResult>,
     parent?: AbortSignal,
+    deadlineMs?: number,
   ): Promise<SubAgentRunResult> => new Promise((resolve, reject) => {
     const controller = linkController(parent);
     if (controller.signal.aborted) {
@@ -398,12 +408,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     const job: QueueJob = {
       controller,
       bucket: bucketName,
-      timer: setTimeout(
-        () => controller.abort(new Error(`子代理执行超时（${timeoutMs}ms，含排队等待）`)),
-        timeoutMs,
+      timer: deadlineMs === undefined ? undefined : setTimeout(
+        () => controller.abort(new Error(`子代理执行超时（${deadlineMs}ms，含排队等待）`)),
+        deadlineMs,
       ),
       state: 'queued',
-      run,
+      run: AsyncLocalStorage.bind(run),
       resolve,
       reject,
     };
@@ -428,7 +438,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     kind: 'delegate' | 'test',
   ): Promise<SubAgentRunResult> => {
     const startedAt = Date.now();
-    const bucket = String(event?.sessionId ?? '').trim() || GLOBAL_QUEUE_BUCKET;
+    const bucket = event ? scopeKeyOf(event) : GLOBAL_QUEUE_BUCKET;
     try {
       const result = await scheduleRun(bucket, async (runController) => {
         if (runController.signal.aborted) throw runController.signal.reason;
@@ -436,7 +446,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
         const value = await runSubAgent(agent, taskText, event, runController.signal, runId);
         if (runController.signal.aborted) throw runController.signal.reason;
         return value;
-      }, signal);
+      }, signal, timeoutMs);
       recordHistory({
         runId, agentId: agent.id, agentName: agent.name, kind, startedAt,
         durationMs: Date.now() - startedAt, turnsUsed: result.turnsUsed, ok: true,
@@ -545,6 +555,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
   };
 
   rebuildTools();
+  const backgroundSettings = setupBackground(ctx, config, {
+    findAgent: (id) => agents.find((agent) => agent.id === id),
+    run: (agent, task, event, background, onStart) => scheduleRun(scopeKeyOf(event), (controller) => {
+      onStart();
+      return runSubAgent(agent, task, event, controller.signal, background.job.id, background);
+    }, background.job.signal),
+  });
   ctx.effect(() => () => {
     disposeTools();
     for (const ac of [...activeControllers]) {
@@ -565,6 +582,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
   ctx.webui.registerRoute(name, 'GET', '/agents', () => ({
     agents, maxTurns: defaultMaxTurns, timeoutMs, running: activeRuns.size, queued: queuedCount(),
     enableDynamicAgent: dynamicAgentEnabled, maxConcurrentPerSession,
+    ...backgroundSettings(),
     availableTools: ctx.pipeline.listTools().filter((t) => !isRecursiveTool(t.name) && (privilegedAllowed || !isPrivilegedTool(t.name))).map((t) => ({ name: t.name, plugin: t.plugin, description: t.spec.description, scope: t.policy?.scope ?? t.spec.scope ?? 'all', adminOnly: t.policy?.adminOnly ?? t.spec.adminOnly ?? false })),
   }));
 

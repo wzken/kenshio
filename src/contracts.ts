@@ -813,7 +813,7 @@ export interface JobSpec {
   /** 最长运行时间（默认 10 分钟，上限 30 分钟）；超时按 killed 结算。 */
   maxDurationMs?: number;
   /** 终态结果的投递内容；缺省时不主动投递（调用方自行处理）。 */
-  deliver?: (result: { status: JobStatus; value?: unknown; error?: string }) => ReplyContent | undefined;
+  deliver?: (result: { status: JobStatus; value?: unknown; error?: string; termination?: 'cancelled' | 'timeout' | 'shutdown' }) => ReplyContent | undefined;
   run(job: JobHandle): Promise<unknown>;
 }
 export interface JobInfo {
@@ -945,7 +945,7 @@ export interface PipelineService {
   /** 配置中心保存后原子替换运行配置；非法字段回退到安全默认值。 */
   updateConfig?(raw: Record<string, unknown>): void;
   /** 按注册顺序执行回合规则；返回 halt 原因（无则 undefined）。 */
-  runTurnRules(req: PipelineRequest): Promise<string | undefined>;
+  runTurnRules(req: PipelineRequest, signal?: AbortSignal, options?: { failClosed?: boolean }): Promise<string | undefined>;
   /** 按本轮 event/decision 选出可用工具（resident 工具恒在）。 */
   selectTools(
     event: UnifiedMessageEvent,

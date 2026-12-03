@@ -7,6 +7,21 @@ export function personaContextOf(persona: PersonaRecord): PersonaContext {
 /** 运行时选定的人格随本轮事件传递。 */
 export const turnPersonaContexts = new WeakMap<UnifiedMessageEvent, PersonaContext>();
 
+export const turnToolCeilings = new WeakMap<UnifiedMessageEvent, readonly string[]>();
+
+/** Carry the original turn's persona and policy across a detached tool invocation. */
+export function snapshotToolEvent(event: UnifiedMessageEvent): {
+  event: UnifiedMessageEvent;
+  personaContext?: Readonly<PersonaContext>;
+  allowedTools?: readonly string[];
+} {
+  const snapshot = { ...event, onProgress: undefined };
+  const persona = turnPersonaContexts.get(event);
+  const personaContext = persona ? Object.freeze({ ...persona }) : undefined;
+  if (personaContext) turnPersonaContexts.set(snapshot, personaContext);
+  return { event: snapshot, personaContext, allowedTools: turnToolCeilings.get(event) };
+}
+
 /**
  * 人格解析（turn-runner 与主动回复共用）。
  *

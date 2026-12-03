@@ -578,7 +578,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
    * 规则异常或超时只跳过该规则。
    * 返回 halt 原因（无则 undefined）。
    */
-  async runTurnRules(req: PipelineRequest, signal?: AbortSignal): Promise<string | undefined> {
+  async runTurnRules(req: PipelineRequest, signal?: AbortSignal, options?: { failClosed?: boolean }): Promise<string | undefined> {
     const { decision } = req;
     const locked = new Set<string>();
     let halted: string | undefined;
@@ -589,6 +589,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
         routing = await withTimeout(`turn-rule:${rule.id}`, this.config.hookTimeoutMs, () => rule.resolve(req));
       } catch (err) {
         console.error(`[pipeline] turn rule "${rule.id}" error:`, err);
+        if (options?.failClosed) return 'turn_rule_unavailable';
         continue;
       }
       if (!routing) continue;

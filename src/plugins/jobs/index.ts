@@ -77,6 +77,8 @@ interface JobRecord {
   deliveryKey: string;
 }
 
+type JobSettlement = Omit<Parameters<NonNullable<JobSpec['deliver']>>[0], 'status' | 'error'> & { detail?: string };
+
 /** 用于识别"job 内再 start job"，避免递归放大。 */
 const jobScope = new AsyncLocalStorage<string>();
 
@@ -93,7 +95,6 @@ class JobsServiceImpl extends Service implements JobService {
   private readonly listeners = new Set<(event: JobEvent) => void>();
   private readonly effects: EffectDispatcher;
   private disposed = false;
-  private seq = 1;
 
   constructor(ctx: Context, config: JobsPluginOptions) {
     super(ctx, 'jobs');
@@ -115,12 +116,12 @@ class JobsServiceImpl extends Service implements JobService {
     // 关机/卸载：先发 stop 信号，再统一清理（不等待业务方，避免拖死退出流程）
     ctx.on('bot/before-shutdown', async () => {
       for (const record of this.records.values()) {
-        if (!record.settled) this.settle(record, 'killed', { detail: '关机中止' });
+        if (!record.settled) this.settle(record, 'killed', { detail: '关机中止', termination: 'shutdown' });
       }
     });
     ctx.effect(() => () => {
       for (const record of this.records.values()) {
-        if (!record.settled) this.settle(record, 'killed', { detail: '核心卸载' });
+        if (!record.settled) this.settle(record, 'killed', { detail: '核心卸载', termination: 'shutdown' });
       }
       this.disposed = true;
       this.records.clear();
@@ -141,14 +142,14 @@ class JobsServiceImpl extends Service implements JobService {
       throw new Error(`后台任务已达全局上限 (${this.maxJobs})`);
     }
     const owner = spec.owner?.trim() || undefined;
-    if (owner) {
-      const owned = running.filter((r) => r.info.owner === owner).length;
+    if (spec.ownerScopeKey || owner) {
+      const owned = running.filter((r) => (r.ownerScopeKey ?? r.info.owner) === (spec.ownerScopeKey ?? owner)).length;
       if (owned >= this.maxJobsPerOwner) {
         throw new Error(`该会话的后台任务已达上限 (${this.maxJobsPerOwner})`);
       }
     }
 
-    const id = `${kind}-${String(this.seq++).padStart(4, '0')}`;
+    const id = `${kind}-${randomUUID()}`;
     const controller = new AbortController();
     const record: JobRecord = {
       info: {
@@ -192,7 +193,7 @@ class JobsServiceImpl extends Service implements JobService {
     };
 
     record.timer = setTimeout(() => {
-      if (!record.settled) this.settle(record, 'killed', { detail: `任务超时（>${record.maxDurationMs}ms）` });
+      if (!record.settled) this.settle(record, 'killed', { detail: `任务超时（>${record.maxDurationMs}ms）`, termination: 'timeout' });
     }, record.maxDurationMs);
     record.timer.unref?.();
 
@@ -238,7 +239,7 @@ class JobsServiceImpl extends Service implements JobService {
   cancel(id: string, reason?: string): boolean {
     const record = this.records.get(id);
     if (!record || record.settled) return false;
-    this.settle(record, 'killed', { detail: reason?.trim() || '用户取消' });
+    this.settle(record, 'killed', { detail: reason?.trim() || '用户取消', termination: 'cancelled' });
     return true;
   }
 
@@ -308,7 +309,7 @@ class JobsServiceImpl extends Service implements JobService {
   private settle(
     record: JobRecord,
     status: Exclude<JobStatus, 'running' | 'stopping'>,
-    extra: { value?: unknown; detail?: string },
+    extra: JobSettlement,
   ): void {
     if (record.settled) return;
     record.settled = true;
@@ -331,14 +332,14 @@ class JobsServiceImpl extends Service implements JobService {
   private async deliverResult(
     record: JobRecord,
     status: JobStatus,
-    extra: { value?: unknown; detail?: string },
+    extra: JobSettlement,
   ): Promise<void> {
     const owner = record.info.owner;
     // 投递目标：owner（+ ownerAdapterId）或显式 ownerScopeKey，二者有一个即可。
     if ((!owner && !record.ownerScopeKey) || !record.deliver) return;
     let payload: ReplyContent | undefined;
     try {
-      payload = record.deliver({ status, value: extra.value, error: extra.detail });
+      payload = record.deliver({ status, value: extra.value, error: extra.detail, termination: extra.termination });
     } catch (err) {
       this.log?.error('deliver() 抛出异常', err);
       return;

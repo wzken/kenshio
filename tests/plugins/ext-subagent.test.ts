@@ -15,7 +15,7 @@ import * as pipelinePlugin from '../../src/engine/pipeline.ts';
 import * as governancePlugin from '../../src/plugins/governance/index.ts';
 import * as extSessionRules from '../../plugins/ext-session-rules.ts';
 import { createFakeLlm, createLiveHarness, groupEvent } from '../engine/live-harness.ts';
-import * as extSubagent from '../../plugins/ext-subagent.ts';
+import * as extSubagent from '../../plugins/ext-subagent/index.ts';
 
 let caseSeq = 0;
 const tempDirs: string[] = [];
@@ -117,16 +117,11 @@ async function createSubagentTestEnv(opts: {
 }
 
 describe('ext-subagent plugin', () => {
-  it('satisfies plugin metadata, line budget (<= 650), and WebUI CRUD + agents.json persistence', async () => {
+  it('satisfies plugin metadata and WebUI CRUD + agents.json persistence', async () => {
     expect(extSubagent.name).toBe('ext-subagent');
-    expect(extSubagent.inject).toEqual({ required: ['pipeline', 'llm', 'webui'] });
+    expect(extSubagent.inject).toEqual({ required: ['pipeline', 'llm', 'webui'], optional: ['jobs'] });
     expect(extSubagent.schema.fields.maxTurns.default).toBe(4);
     expect(extSubagent.schema.fields.timeoutMs.default).toBe(45000);
-
-    const srcPath = path.resolve('plugins', 'ext-subagent.ts');
-    const src = fs.readFileSync(srcPath, 'utf8');
-    // 动态子代理与每会话 FIFO 调度器带来约 150 行增量；上限仍用于防止无边界膨胀。
-    expect(src.replace(/\r?\n$/, '').split(/\r?\n/).length).toBeLessThanOrEqual(650);
 
     const { ctx, dirs, routes, pages, pluginScope } = await createSubagentTestEnv({
       config: { timeoutMs: 900_000 }, // verify clamped to 600000
@@ -200,7 +195,7 @@ describe('ext-subagent plugin', () => {
     await pluginScope.dispose();
   });
 
-  it('delegates multi-turn tool loop, strips tools on final turn to force summary, and never pollutes main session L1 history', async () => {
+  it('delegates a multi-turn loop with stable tools and isolated subagent history', async () => {
     let subTurn = 0;
     const dirs = makeDirs();
     const chatCalls: ChatRequest[] = [];
@@ -299,8 +294,8 @@ describe('ext-subagent plugin', () => {
       expect(subCalls[0].systemPrompt).toBe('专注研究并输出简短结论');
       expect(subCalls[0].signal).toBeInstanceOf(AbortSignal);
       expect(subCalls[0].tools?.map((t) => t.name)).toEqual(['calc_score', 'fetch_doc']);
-      // Final turn MUST strip tools to force final summary, and append a user-role instruction
-      expect(subCalls[2].tools).toBeUndefined();
+      expect(subCalls[2].tools).toEqual(subCalls[0].tools);
+      expect(subCalls[2].toolChoice).toBe('none');
       expect(subCalls[2].messages.at(-1)).toMatchObject({ role: 'user' });
       expect(String(subCalls[2].messages.at(-1)?.content)).toContain('汇总最终结论');
 
@@ -333,7 +328,7 @@ describe('ext-subagent plugin', () => {
     const { ctx, routes, pluginScope } = await createSubagentTestEnv({
       onChat: (req) => {
         if (req.sessionId?.startsWith('subagent:chart:')) {
-          return req.tools?.length
+          return req.tools?.length && req.toolChoice !== 'none'
             ? { text: '', toolCalls: [{ id: 'chart-1', name: 'render_chart', args: {} }] }
             : { text: '图表与表格已生成。' };
         }

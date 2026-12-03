@@ -43,6 +43,7 @@ describe('AUTH-V2110 authDisabled 集中式 fail-closed', () => {
     ['ext-qq-notify', 'PUT', '/sense-config'],
     ['ext-research', 'POST', '/calls/clear'],
     ['ext-research', 'POST', '/try'],
+    ['ext-subagent', 'POST', '/background/test-job/cancel'],
   ];
 
   const sensitiveReads: Array<[string, string]> = [
@@ -50,6 +51,7 @@ describe('AUTH-V2110 authDisabled 集中式 fail-closed', () => {
     ['ext-maintenance', '/diagnostics'],
     ['ext-knowledge-base', '/search'],
     ['ext-knowledge-base', '/test-search'],
+    ['ext-subagent', '/background'],
     ['ext-webchat', '/file'],
     ['ext-webchat', '/sessions'],
     ['ext-webchat', '/stream/private:session'],

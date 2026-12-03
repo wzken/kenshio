@@ -77,7 +77,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | PipelineService | getSafetyPolicy | getSafetyPolicy?(): { blockedWords: readonly string[]; replyText: string }; |
 | PipelineService | getConfig | getConfig?(): PipelineRuntimeConfig; |
 | PipelineService | updateConfig | updateConfig?(raw: Record<string, unknown>): void; |
-| PipelineService | runTurnRules | runTurnRules(req: PipelineRequest): Promise<string \| undefined>; |
+| PipelineService | runTurnRules | runTurnRules(req: PipelineRequest, signal?: AbortSignal, options?: { failClosed?: boolean }): Promise<string \| undefined>; |
 | PipelineService | selectTools | selectTools( event: UnifiedMessageEvent, decision: Decision, isAdmin: boolean, ): { tools: ToolSpec[]; droppedTools: number }; |
 | PipelineService | waitNextReply | waitNextReply(options: WaitNextReplyOptions): Promise<UnifiedMessageEvent \| null>; |
 | PipelineService | consumePendingWaiter | consumePendingWaiter?(event: UnifiedMessageEvent): boolean; |
