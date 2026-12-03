@@ -71,12 +71,12 @@ export function createPrivacyWall(
     if (!ttlStatement || !noTtlStatement) {
       ttlStatement = db.prepare(
         `SELECT DISTINCT scope_key FROM member_aliases
-         WHERE uid = ? AND visibility = 'group_shared' AND scope_key LIKE ? AND last_seen >= ?
+         WHERE uid = ? AND visibility = 'group_shared' AND scope_key GLOB ? AND last_seen >= ?
          ORDER BY scope_key`,
       );
       noTtlStatement = db.prepare(
         `SELECT DISTINCT scope_key FROM member_aliases
-         WHERE uid = ? AND visibility = 'group_shared' AND scope_key LIKE ?
+         WHERE uid = ? AND visibility = 'group_shared' AND scope_key GLOB ?
          ORDER BY scope_key`,
       );
     }
@@ -90,12 +90,12 @@ export function createPrivacyWall(
 
     if (!aliasesAvailable()) return [];
     const now = viewer.now ?? Date.now();
-    const pattern = `${network}:group:%`;
+    const pattern = `${network}:group:*`;
     const statements = aliasStatements();
     const rows = ttl > 0
       ? (statements.ttl.all(viewer.uid, pattern, now - ttl) as ScopeRow[])
       : (statements.noTtl.all(viewer.uid, pattern) as ScopeRow[]);
-    return rows.map((row) => row.scope_key);
+    return rows.map((row) => row.scope_key).filter((scopeKey) => SAFE_SCOPE_KEY_RE.test(scopeKey));
   }
 
   const service: PrivacyWall = {

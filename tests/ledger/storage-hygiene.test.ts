@@ -54,38 +54,8 @@ describe('P5.2 storage hygiene (schema migrations, partial indexes, crash repair
     expect(directivePlan).toContain('idx_atoms_directive_pending');
   });
 
-  it('migrates legacy turn_traces outcome CHECK and repairs crashed running rows to interrupted', () => {
-    db = new Database(':memory:');
-    db.exec(`
-      CREATE TABLE turn_traces (
-        id TEXT PRIMARY KEY,
-        impulse_id TEXT NOT NULL,
-        scope_key TEXT NOT NULL,
-        route TEXT NOT NULL,
-        node_path TEXT NOT NULL DEFAULT '[]',
-        segment_tokens TEXT NOT NULL DEFAULT '[]',
-        prompt_tokens INTEGER NOT NULL DEFAULT 0,
-        completion_tokens INTEGER NOT NULL DEFAULT 0,
-        cached_tokens INTEGER NOT NULL DEFAULT 0,
-        recall_debug TEXT,
-        gate_decisions TEXT NOT NULL DEFAULT '[]',
-        effects TEXT NOT NULL DEFAULT '[]',
-        impulse_json TEXT NOT NULL,
-        persona_id TEXT,
-        parameters_json TEXT NOT NULL DEFAULT '{}',
-        outcome TEXT NOT NULL CHECK (outcome IN ('committed', 'observed', 'blocked', 'failed', 'aborted', 'replayed')),
-        error TEXT,
-        started_at INTEGER NOT NULL,
-        finished_at INTEGER NOT NULL
-      );
-    `);
-    db.prepare(
-      `INSERT INTO turn_traces (
-         id, impulse_id, scope_key, route, impulse_json, outcome, started_at, finished_at
-       ) VALUES ('legacy', 'impulse-legacy', 'qq:group:1', 'chat', '{}', 'committed', 1, 2)`,
-    ).run();
-
-    initLedgerSchema(db);
+  it('repairs crashed running rows to interrupted', () => {
+    db = openLedgerDb();
     db.prepare(
       `INSERT INTO turn_traces (
          id, impulse_id, scope_key, route, impulse_json, outcome, started_at, finished_at
@@ -96,8 +66,8 @@ describe('P5.2 storage hygiene (schema migrations, partial indexes, crash repair
     const rows = db
       .prepare('SELECT id, outcome, finished_at, error FROM turn_traces ORDER BY started_at')
       .all() as Array<{ id: string; outcome: string; finished_at: number; error: string | null }>;
-    expect(rows[0]).toMatchObject({ id: 'legacy', outcome: 'committed', finished_at: 2 });
-    expect(rows[1]).toMatchObject({
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
       id: 'crashed',
       outcome: 'interrupted',
       finished_at: 3,

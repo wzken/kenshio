@@ -9,9 +9,11 @@ import {
   pluginLogger,
   resolveHostAddresses,
   rrfFuse,
+  SAFE_SCOPE_KEY_RE,
   type EmbedProfile,
   type PipelineRequest,
   type PluginConfigSchema,
+  type ScopeKey,
   type UnifiedMessageEvent,
   type WebuiRequest,
 } from '#kenshio/sdk';
@@ -677,27 +679,6 @@ function rerankFingerprint(config: RerankConfig): string {
   return crypto.createHash('sha256').update(`${config.baseUrl}\n${keyHash}`).digest('hex');
 }
 
-/** 构造 auto_slot / 命中测试需要的合成事件（不写入任何真实会话）。 */
-function makeTestEvent(
-  chatType: 'group' | 'private',
-  groupId: string | undefined,
-  senderId: string,
-  text: string,
-): UnifiedMessageEvent {
-  return {
-    platform: 'webchat',
-    chatType,
-    sessionId: chatType === 'group' ? `group:${groupId}` : `private:${senderId}`,
-    groupId,
-    senderId,
-    senderName: senderId,
-    isAtBot: true,
-    isReplyToBot: false,
-    text,
-    reply: async () => {},
-  };
-}
-
 // ---------------------------------------------------------------------------
 // 插件入口
 // ---------------------------------------------------------------------------
@@ -705,37 +686,16 @@ function makeTestEvent(
 /** WebUI 检索测试台传入的 scopeKey → 受隐私墙保护的合成事件。 */
 function eventForScope(scopeKey: string): UnifiedMessageEvent {
   const raw = String(scopeKey || '').trim();
-  if (raw === 'global') {
-    return {
-      platform: 'webchat',
-      chatType: 'private',
-      sessionId: 'private:__public__',
-      senderId: '__public__',
-      senderName: 'public',
-      isAtBot: true,
-      isReplyToBot: false,
-      text: '',
-      reply: async () => {},
-    };
+  if (!SAFE_SCOPE_KEY_RE.test(raw)) {
+    throw new KbInputError('scopeKey 必须形如 qq:group:123 或 web:private:uid');
   }
-  const parts = raw.split(':');
-  let network = 'qq';
-  let chatType: 'group' | 'private';
-  let targetId: string;
-  if ((parts[0] === 'qq' || parts[0] === 'web') && (parts[1] === 'group' || parts[1] === 'private')) {
-    network = parts[0];
-    chatType = parts[1];
-    targetId = parts.slice(2).join(':');
-  } else if (parts[0] === 'group' || parts[0] === 'private') {
-    chatType = parts[0];
-    targetId = parts.slice(1).join(':');
-  } else {
-    throw new KbInputError('scopeKey 必须形如 qq:group:123、web:private:uid 或 group:123');
-  }
-  if (!targetId) throw new KbInputError('scopeKey 缺少目标 ID');
+  const [network, kind, ...target] = raw.split(':');
+  const chatType = kind as 'group' | 'private';
+  const targetId = target.join(':');
   return {
     platform: network === 'web' ? 'webchat' : 'onebot',
     chatType,
+    scopeKey: raw as ScopeKey,
     sessionId: chatType === 'group' ? `group:${targetId}` : `private:${targetId}`,
     ...(chatType === 'group' ? { groupId: targetId } : {}),
     senderId: chatType === 'private' ? targetId : 'web-test',
@@ -750,18 +710,14 @@ function eventForScope(scopeKey: string): UnifiedMessageEvent {
 function normalizeKbScope(visibility: string, raw: string): string {
   const value = raw.trim();
   if (visibility === 'public') return 'global';
-  const prefix = visibility === 'group_shared' ? 'group:' : 'private:';
-  const networkMatch = /^(?:qq|web):(group|private):(.+)$/i.exec(value);
-  if (networkMatch) {
-    const kind = networkMatch[1]!.toLowerCase();
-    const expected = visibility === 'group_shared' ? 'group' : 'private';
-    return kind === expected ? `${prefix}${networkMatch[2]}` : '';
-  }
-  if (value.startsWith('group:') || value.startsWith('private:')) {
-    return value.startsWith(prefix) ? value : '';
-  }
-  if (value.startsWith(prefix)) return value;
-  return `${prefix}${value}`;
+  if (!SAFE_SCOPE_KEY_RE.test(value)) return '';
+  const expected = visibility === 'group_shared' ? 'group' : 'private';
+  return value.split(':')[1] === expected ? value : '';
+}
+
+function hasValidKbScope(base: { visibility: string; scope_key: string }): boolean {
+  return ALLOWED_VISIBILITIES.has(base.visibility)
+    && normalizeKbScope(base.visibility, base.scope_key) === base.scope_key;
 }
 
 export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
@@ -849,7 +805,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       }
     }
     const base = db.prepare(`SELECT b.* FROM kb_bases b WHERE b.id=?${condition}`).get(...params) as KbBaseRow | undefined;
-    if (!base) throw new KbNotFoundError('Knowledge base not found or inaccessible');
+    if (!base || !hasValidKbScope(base)) throw new KbNotFoundError('Knowledge base not found or inaccessible');
     return base;
   };
 
@@ -1085,6 +1041,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         ? (db.prepare('SELECT * FROM kb_bases WHERE id=?').get(baseId) as KbBaseRow | undefined)
         : null;
     if (!base) throw new KbInputError(`知识库 #${baseId} 不存在`);
+    if (!hasValidKbScope(base)) throw new KbInputError('知识库作用域无效，请重新创建知识库');
 
     const contentHash = crypto.createHash('sha256').update(text).digest('hex');
     const duplicate = db
@@ -1143,7 +1100,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   };
 
   const searchKnowledgeBase = async (
-    event: UnifiedMessageEvent,
+    event: UnifiedMessageEvent | undefined,
     query: string,
     topK: number | undefined = undefined,
     baseId?: number,
@@ -1158,8 +1115,15 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
 
     // 所有召回路径都必须拼隐私墙（visibility + scope_key），不能只依赖 FTS/向量结果。
-    const privacy = ctx.storage.privacyClause(event, 'c');
-    const publicFilterSql = publicOnly ? " AND c.visibility='public'" : '';
+    const clause = publicOnly
+      ? { sql: "(c.visibility='public' AND c.scope_key='global')", params: [] }
+      : event ? ctx.storage.privacyClause(event, 'c') : { sql: '1 = 0', params: [] };
+    const privacy = {
+      sql: `${clause.sql} AND EXISTS (SELECT 1 FROM kb_bases owner WHERE owner.id=c.base_id
+        AND owner.scope_key=c.scope_key AND owner.visibility=c.visibility
+        AND (owner.visibility<>'public' OR owner.scope_key='global'))`,
+      params: clause.params,
+    };
     const baseFilterSql = baseId ? ' AND c.base_id=?' : '';
     const baseFilterParams = baseId ? [baseId] : [];
     const candidateLimit = Math.max(limit * 4, 24);
@@ -1175,7 +1139,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         const baseRows = db
           .prepare(
             `SELECT DISTINCT c.base_id FROM kb_chunks c
-             WHERE ${privacy.sql}${publicFilterSql}${baseFilterSql}
+             WHERE ${privacy.sql}${baseFilterSql}
              ORDER BY c.base_id LIMIT 65`,
           )
           .all(...privacy.params, ...baseFilterParams) as Array<{ base_id: number }>;
@@ -1188,7 +1152,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
             .prepare(
               `SELECT c.id, c.base_id, -bm25(fts_kb) AS raw_score
                FROM fts_kb f JOIN kb_chunks c ON c.id=f.rowid
-               WHERE f.content_seg MATCH ? AND ${privacy.sql}${publicFilterSql} AND c.base_id=?
+               WHERE f.content_seg MATCH ? AND ${privacy.sql} AND c.base_id=?
                ORDER BY raw_score DESC LIMIT ?`,
             )
             .all(ftsExpression, ...privacy.params, Number(candidateBaseId), candidateLimit) as Array<{
@@ -1230,7 +1194,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
               (
                 db
                   .prepare(
-                    `SELECT c.id FROM kb_chunks c WHERE c.id IN (${placeholders}) AND ${privacy.sql}${publicFilterSql}${baseFilterSql}`,
+                    `SELECT c.id FROM kb_chunks c WHERE c.id IN (${placeholders}) AND ${privacy.sql}${baseFilterSql}`,
                   )
                   .all(...ids, ...privacy.params, ...baseFilterParams) as Array<{ id: number }>
               ).map((row) => Number(row.id)),
@@ -1270,7 +1234,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
          FROM kb_chunks c
          JOIN kb_docs d ON d.id=c.doc_id
          JOIN kb_bases b ON b.id=c.base_id
-         WHERE c.id IN (${placeholders}) AND ${privacy.sql}${publicFilterSql}${baseFilterSql}`,
+         WHERE c.id IN (${placeholders}) AND ${privacy.sql}${baseFilterSql}`,
       )
       .all(...ranked.map((item) => item.id), ...privacy.params, ...baseFilterParams) as KbChunkRow[];
 
@@ -1322,8 +1286,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       async execute(args, { event, signal }) {
         const query = String(args?.query ?? '').trim();
         if (!query) return '请提供要检索的关键词或问题。';
+        if (!event) return '知识库检索需要有效的会话作用域。';
         const { hits } = await searchKnowledgeBase(
-          event ?? makeTestEvent('group', '__public__', '', query),
+          event,
           query,
           Number(args?.topK) || defaultTopK,
           undefined,
@@ -1448,23 +1413,16 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       throw new KbInputError('名称不能为空且 visibility 仅限 public/group_shared/private');
     }
 
-    const rawScope = String(
-      body.scopeKey ??
-        body.scope_key ??
-        (visibility === 'group_shared' && body.groupId
-          ? `group:${body.groupId}`
-          : visibility === 'private' && body.senderId
-            ? `private:${body.senderId}`
-            : ''),
-    ).trim();
+    const rawScope = String(body.scopeKey ?? '').trim();
 
     let scope = '';
     if (visibility === 'public') {
+      if (rawScope && rawScope !== 'global') throw new KbInputError('公共知识库的 scopeKey 必须为 global');
       scope = 'global';
     } else {
-      if (!rawScope) throw new KbInputError(`${visibility} 必须指定 scope_key`);
+      if (!rawScope) throw new KbInputError(`${visibility} 必须指定 scopeKey`);
       const normalized = normalizeKbScope(visibility, rawScope);
-      if (!normalized) throw new KbInputError('scope_key 的 group/private 类型与 visibility 不一致');
+      if (!normalized) throw new KbInputError('scopeKey 必须为 v2 作用域且 group/private 类型与 visibility 一致');
       scope = normalized;
     }
 
@@ -1659,26 +1617,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
   });
 
-  route('POST', '/test-search', (req) => {
-    const body = req.body ?? {};
-    const chatType = body.chatType === 'private' ? 'private' : 'group';
-    const senderId = String(body.senderId || 'web-test');
-    const query = String(body.query ?? '');
-    return searchKnowledgeBase(
-      makeTestEvent(chatType, chatType === 'group' ? String(body.groupId || 'default') : undefined, senderId, query),
-      query,
-      Number(body.topK) || undefined,
-      body.baseId ? Number(body.baseId) : undefined,
-    );
-  });
-
-  route('POST', '/search', async (req) => {
+  const searchRoute = async (req: WebuiRequest) => {
     const body = req.body ?? {};
     const scopeKey = String(body.scopeKey ?? '').trim();
     const query = String(body.query ?? '').trim();
     if (!scopeKey) throw new KbInputError('请提供 scopeKey');
     if (!query) throw new KbInputError('请输入检索关键词');
-    const event = eventForScope(scopeKey);
+    const event = scopeKey === 'global' ? undefined : eventForScope(scopeKey);
     const result = await searchKnowledgeBase(
       event,
       query,
@@ -1688,7 +1633,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       scopeKey === 'global',
     );
     return { ok: true, scopeKey, ...result };
-  });
+  };
+  route('POST', '/test-search', searchRoute);
+  route('POST', '/search', searchRoute);
 
   route('GET', '/docs', (req) => {
     const q = String(req.query?.q ?? '').trim();
@@ -1765,13 +1712,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       .get(id) as
       | { id: number; title: string; source: string; base_id: number; base_name: string; scope_key: string; visibility: string }
       | undefined;
-    if (!doc) throw new KbNotFoundError();
+    if (!doc || !hasValidKbScope(doc)) throw new KbNotFoundError();
 
     const requestedScope = String(req.query?.scopeKey ?? '').trim();
     if (!requestedScope) throw new KbInputError('必须提供 scopeKey（公共库使用 global）');
     let rows = db
-      .prepare('SELECT id, content, vec_status, created_at FROM kb_chunks WHERE doc_id=? ORDER BY id ASC')
-      .all(id) as Array<{ id: number; content: string; vec_status: string; created_at: number }>;
+      .prepare('SELECT id, content, vec_status, created_at FROM kb_chunks WHERE doc_id=? AND base_id=? AND scope_key=? AND visibility=? ORDER BY id ASC')
+      .all(id, doc.base_id, doc.scope_key, doc.visibility) as Array<{ id: number; content: string; vec_status: string; created_at: number }>;
     if (requestedScope === 'global') {
       if (doc.visibility !== 'public') throw new KbNotFoundError();
     } else {

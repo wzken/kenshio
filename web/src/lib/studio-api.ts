@@ -523,14 +523,12 @@ export interface TraceQuery {
 
 export async function fetchTraces(query: TraceQuery = {}): Promise<{
   items: StudioTrace[];
-  traces: StudioTrace[];
   total: number;
   limit: number;
   offset: number;
 }> {
   return api<{
     items: StudioTrace[];
-    traces: StudioTrace[];
     total: number;
     limit: number;
     offset: number;

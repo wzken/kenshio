@@ -23,7 +23,6 @@ import {
   discoverOpenAiModels,
   inferModelCatalogEntry,
   mergeModelCallParams,
-  migrateLegacyModelStoreFiles,
   normalizeCatalogMap,
   normalizeEndpointsFileConfig,
   readJsonSafe,
@@ -181,7 +180,6 @@ export class LlmRouterService extends Service implements LlmService {
 
     const endpointsPath = this.dataDir ? path.join(this.dataDir, 'endpoints.json') : undefined;
     const catalogPath = this.dataDir ? path.join(this.dataDir, 'model-catalog.json') : undefined;
-    if (this.dataDir) migrateLegacyModelStoreFiles(this.dataDir);
 
     this.endpointsConfig = normalizeEndpointsFileConfig(
       config.endpointsConfig ??

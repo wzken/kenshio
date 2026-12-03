@@ -66,8 +66,6 @@ export interface ModelOverrideEntry {
 }
 
 export const MODEL_STORE_SCHEMA_VERSION = 3;
-const LEGACY_OVERRIDES_FILE = 'model-overrides.json';
-const LEGACY_IGNORE_FILE = 'model-catalog-ignore.json';
 
 export const SYSTEM_DEFAULT_PARAMS: ModelCallParams = {
   temperature: 0.7,
@@ -491,102 +489,6 @@ export function normalizeIgnoredUids(raw: unknown): string[] {
     if (uid && !out.includes(uid)) out.push(uid);
   }
   return out;
-}
-
-interface StrictJsonObject {
-  exists: boolean;
-  ok: boolean;
-  value: Record<string, unknown>;
-}
-
-function readStrictObject(filePath: string): StrictJsonObject {
-  if (!fs.existsSync(filePath)) return { exists: false, ok: true, value: {} };
-  try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    if (!raw.trim()) return { exists: true, ok: false, value: {} };
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { exists: true, ok: false, value: {} };
-    }
-    return { exists: true, ok: true, value: parsed as Record<string, unknown> };
-  } catch {
-    return { exists: true, ok: false, value: {} };
-  }
-}
-
-function readLegacyIgnoredUids(filePath: string): string[] {
-  const raw = fs.readFileSync(filePath, 'utf8');
-  if (!raw.trim()) throw new Error(`${path.basename(filePath)} is empty`);
-  const parsed: unknown = JSON.parse(raw);
-  if (!Array.isArray(parsed)) throw new Error(`${path.basename(filePath)} must be a JSON array`);
-  return normalizeIgnoredUids(parsed);
-}
-
-function moveToMigratedBackup(filePath: string): void {
-  const backupPath = `${filePath}.migrated.bak`;
-  fs.rmSync(backupPath, { force: true });
-  fs.renameSync(filePath, backupPath);
-}
-
-/**
- * 一次性把旧 `model-overrides.json` / `model-catalog-ignore.json` 合入 endpoints.json。
- * 成功后旧文件改名为 `.migrated.bak`；损坏时抛错且绝不改名，避免静默丢数据。
- */
-export function migrateLegacyModelStoreFiles(dataDir: string): { changed: boolean; warnings: string[] } {
-  const endpointsPath = path.join(dataDir, 'endpoints.json');
-  const overridesPath = path.join(dataDir, LEGACY_OVERRIDES_FILE);
-  const ignorePath = path.join(dataDir, LEGACY_IGNORE_FILE);
-  const hasOverrides = fs.existsSync(overridesPath);
-  const hasIgnore = fs.existsSync(ignorePath);
-  if (!hasOverrides && !hasIgnore) return { changed: false, warnings: [] };
-
-  const endpointsState = readStrictObject(endpointsPath);
-  if (!endpointsState.ok) {
-    throw new Error('endpoints.json is corrupted; legacy model store files were left untouched');
-  }
-  const endpoints: Record<string, unknown> = { ...endpointsState.value };
-  const warnings: string[] = [];
-  let changed = false;
-
-  if (hasOverrides) {
-    const legacy = readStrictObject(overridesPath);
-    if (!legacy.ok) throw new Error(`${LEGACY_OVERRIDES_FILE} is corrupted; migration aborted`);
-    const current = normalizeOverridesMap(endpoints.overrides);
-    endpoints.overrides = { ...legacy.value, ...current };
-    changed = true;
-    warnings.push(`migrated ${LEGACY_OVERRIDES_FILE} into endpoints.json`);
-  }
-  if (hasIgnore) {
-    let legacyUids: string[];
-    try {
-      legacyUids = readLegacyIgnoredUids(ignorePath);
-    } catch (err) {
-      throw new Error(`${LEGACY_IGNORE_FILE} is corrupted; migration aborted: ${(err as Error).message}`);
-    }
-    const current = normalizeIgnoredUids(endpoints.ignoredUids);
-    endpoints.ignoredUids = [...new Set([...current, ...legacyUids])];
-    changed = true;
-    warnings.push(`migrated ${LEGACY_IGNORE_FILE} into endpoints.json`);
-  }
-  // 迁移结果必须已经是规范化形状，否则 normalizeModelsStore 会再写一次并覆盖迁移前的 .bak。
-  if (!Array.isArray(endpoints.endpoints)) endpoints.endpoints = [];
-  for (const key of ['roles', 'embedProfiles', 'overrides'] as const) {
-    if (!isRecord(endpoints[key])) endpoints[key] = {};
-  }
-  endpoints.ignoredUids = normalizeIgnoredUids(endpoints.ignoredUids);
-  endpoints.schemaVersion = MODEL_STORE_SCHEMA_VERSION;
-
-  try {
-    if (endpointsState.exists) {
-      fs.writeFileSync(`${endpointsPath}.bak`, fs.readFileSync(endpointsPath, 'utf8'), 'utf8');
-    }
-    writeJsonAtomic(endpointsPath, endpoints);
-    if (hasOverrides) moveToMigratedBackup(overridesPath);
-    if (hasIgnore) moveToMigratedBackup(ignorePath);
-  } catch (err) {
-    throw new Error(`Failed to migrate legacy model store: ${(err as Error).message}`);
-  }
-  return { changed, warnings };
 }
 
 export function normalizeOverridesMap(raw: unknown): Record<string, ModelOverrideEntry> {

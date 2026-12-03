@@ -278,28 +278,12 @@ export function createReplayService(options: ReplayServiceOptions): ReplayServic
     return rows.map(toRecord);
   }
 
-  function sourceRow(replay: ReplayOptions): TraceRow {
-    // 精确 traceId 优先：分叉链里同一 impulse 可能有多条轨迹，按时间取"最新"会自我漂移。
-    if (replay.traceId) {
-      const row = options.db.prepare('SELECT * FROM turn_traces WHERE id = ?').get(replay.traceId) as
-        | TraceRow
-        | undefined;
-      if (!row) throw new Error(`trace not found: ${replay.traceId}`);
-      return row;
-    }
-    if (replay.impulseId) {
-      const row = options.db
-        .prepare('SELECT * FROM turn_traces WHERE impulse_id = ? ORDER BY started_at DESC LIMIT 1')
-        .get(replay.impulseId) as TraceRow | undefined;
-      if (!row) throw new Error(`trace not found for impulse: ${replay.impulseId}`);
-      return row;
-    }
-    throw new Error('traceId or impulseId is required');
-  }
-
   return {
     async replay(replay: ReplayOptions): Promise<ReplayResult> {
-      const original = toRecord(sourceRow(replay));
+      if (!replay.traceId) throw new Error('traceId is required');
+      const row = options.db.prepare('SELECT * FROM turn_traces WHERE id = ?').get(replay.traceId) as TraceRow | undefined;
+      if (!row) throw new Error(`trace not found: ${replay.traceId}`);
+      const original = toRecord(row);
       const overrides = replay.overrides ?? {};
       const scopeKey = (overrides.scopeKey ?? original.scopeKey) as ScopeKey;
       const chatType = String(scopeKey).split(':')[1] === 'private' ? 'private' : 'group';

@@ -86,9 +86,10 @@ describe('STUDIO-04 Flow Lens 数据契约', () => {
       query: { scopeKey: SCOPE, limit: '10' },
     });
     expect(list.status).toBe(200);
-    const listBody = list.body as { traces: Array<{ id: string; nodePath: string[] }>; total: number };
+    const listBody = list.body as { items: Array<{ id: string; nodePath: string[] }>; total: number };
+    expect(Object.keys(listBody).sort()).toEqual(['items', 'limit', 'offset', 'total']);
     expect(listBody.total).toBe(1);
-    expect(listBody.traces[0]?.nodePath).toHaveLength(8);
+    expect(listBody.items[0]?.nodePath).toHaveLength(8);
 
     const detail = await api.handle({ method: 'GET', path: '/api/cognitive/traces/trace-1' });
     expect(detail.status).toBe(200);

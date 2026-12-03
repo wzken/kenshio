@@ -34,7 +34,7 @@ import {
 /**
  * 双文件模型存储：endpoints.json + model-catalog.json。
  *
- * 覆盖旧文件一次性迁移、source/provider CRUD、覆写与忽略清单内嵌、手动条目保护、
+ * 覆盖 source/provider CRUD、覆写与忽略清单内嵌、手动条目保护、
  * 探测预览/落盘、角色读写、损坏文件保护。
  */
 describe('models-store (two-file model storage)', () => {
@@ -108,84 +108,6 @@ describe('models-store (two-file model storage)', () => {
     }
     throw new Error('expected ModelsStoreError to be thrown');
   }
-
-  it('migrates legacy files into endpoints.json once, renames them, and is idempotent', () => {
-    const dataDir = makeDataDir();
-    writeJson(dataDir, 'endpoints.json', {
-      endpoints: [{ id: 'openai', protocol: 'openai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-live-1' }],
-      roles: { chat: { primary: 'openai/gpt-4o' } },
-    });
-    writeJson(dataDir, 'model-catalog.json', {
-      'openai/gpt-4o': autoEntry('openai/gpt-4o', { quirks: { dropTopP: true } }),
-      'ghost/orphan': autoEntry('ghost/orphan', { manual: 'true' }),
-    });
-    writeJson(dataDir, 'model-overrides.json', {
-      'openai/gpt-4o': { enabled: false, capabilities: { vision: true } },
-    });
-    writeJson(dataDir, 'model-catalog-ignore.json', ['ghost/orphan']);
-    const originalEndpoints = readText(dataDir, 'endpoints.json');
-    const originalCatalog = readText(dataDir, 'model-catalog.json');
-    const originalOverrides = readText(dataDir, 'model-overrides.json');
-    const originalIgnore = readText(dataDir, 'model-catalog-ignore.json');
-
-    const first = normalizeModelsStore(dataDir);
-    expect(first.changed).toBe(true);
-    expect(first.changedFiles.sort()).toEqual(['endpoints.json', 'model-catalog.json']);
-    expect(first.orphanUids).toEqual(['ghost/orphan']);
-    expect(first.warnings.join('\n')).toContain('model-overrides.json');
-
-    const endpoints = readJson(dataDir, 'endpoints.json');
-    expect(endpoints.schemaVersion).toBe(MODEL_STORE_SCHEMA_VERSION);
-    expect(endpoints.roles).toEqual({ chat: { primary: 'openai/gpt-4o' } });
-    expect(endpoints.embedProfiles).toEqual({});
-    expect(endpoints.endpoints[0].apiKey).toBe('sk-live-1');
-    expect(endpoints.overrides).toEqual({
-      'openai/gpt-4o': { enabled: false, capabilities: { vision: true } },
-    });
-    expect(endpoints.ignoredUids).toEqual(['ghost/orphan']);
-
-    const catalog = readJson(dataDir, 'model-catalog.json');
-    expect(Object.keys(catalog).sort()).toEqual(['ghost/orphan', 'openai/gpt-4o']);
-    expect(catalog['openai/gpt-4o'].quirks).toEqual({ dropTopP: true });
-    expect(catalog['ghost/orphan'].manual).toBe(true);
-
-    // 旧文件原样改名为 .migrated.bak，不再参与读写。
-    expect(fs.existsSync(path.join(dataDir, 'model-overrides.json'))).toBe(false);
-    expect(fs.existsSync(path.join(dataDir, 'model-catalog-ignore.json'))).toBe(false);
-    expect(readText(dataDir, 'model-overrides.json.migrated.bak')).toBe(originalOverrides);
-    expect(readText(dataDir, 'model-catalog-ignore.json.migrated.bak')).toBe(originalIgnore);
-    expect(readText(dataDir, 'endpoints.json.bak')).toBe(originalEndpoints);
-    expect(readText(dataDir, 'model-catalog.json.bak')).toBe(originalCatalog);
-
-    const snapshot = {
-      endpoints: readText(dataDir, 'endpoints.json'),
-      catalog: readText(dataDir, 'model-catalog.json'),
-      endpointsBak: readText(dataDir, 'endpoints.json.bak'),
-    };
-    const second = normalizeModelsStore(dataDir);
-    expect(second.changed).toBe(false);
-    expect(second.changedFiles).toEqual([]);
-    expect(second.warnings).toEqual([]);
-    expect(readText(dataDir, 'endpoints.json')).toBe(snapshot.endpoints);
-    expect(readText(dataDir, 'model-catalog.json')).toBe(snapshot.catalog);
-    expect(readText(dataDir, 'endpoints.json.bak')).toBe(snapshot.endpointsBak);
-  });
-
-  it('aborts migration when a legacy file is corrupt and never renames it', () => {
-    const dataDir = makeDataDir();
-    writeJson(dataDir, 'endpoints.json', baseEndpoints());
-    writeJson(dataDir, 'model-overrides.json', {});
-    fs.writeFileSync(path.join(dataDir, 'model-catalog-ignore.json'), '{ broken', 'utf8');
-    const endpointsBefore = readText(dataDir, 'endpoints.json');
-
-    const err = captureSyncStoreError(() => normalizeModelsStore(dataDir));
-    expect(err.status).toBe(500);
-    expect(err.message).toContain('model-catalog-ignore.json');
-    expect(readText(dataDir, 'endpoints.json')).toBe(endpointsBefore);
-    expect(fs.existsSync(path.join(dataDir, 'model-overrides.json'))).toBe(true);
-    expect(fs.existsSync(path.join(dataDir, 'model-catalog-ignore.json'))).toBe(true);
-    expect(fs.existsSync(path.join(dataDir, 'model-catalog-ignore.json.migrated.bak'))).toBe(false);
-  });
 
   it('creates/updates sources with masked apiKey and header sentinel semantics', async () => {
     const dataDir = makeDataDir();

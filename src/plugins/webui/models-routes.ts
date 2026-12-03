@@ -137,9 +137,11 @@ async function readBodyObject(req: http.IncomingMessage): Promise<PlainObject> {
   return body;
 }
 
-/** 兼容两种载荷：`{ source: {...} }`（设计文档形状）或直接 source 对象。 */
-function unwrapSourcePayload(body: PlainObject): unknown {
-  return hasOwn(body, 'source') ? body.source : body;
+function sourcePayload(body: PlainObject): PlainObject {
+  if (Object.keys(body).length !== 1 || !isPlainObject(body.source)) {
+    throw new ModelsStoreError(400, 'Invalid request body: expected { source: {...} }');
+  }
+  return body.source;
 }
 
 function queryFlag(urlObj: URL, key: string): boolean {
@@ -305,7 +307,7 @@ async function dispatchModelsRoute(
     }
     case 'sources.create': {
       const body = await readBodyObject(req);
-      const source = await createSource(api.dataDir, unwrapSourcePayload(body));
+      const source = await createSource(api.dataDir, sourcePayload(body));
       reloadLlm(api);
       sendJson(res, 200, { ok: true, source });
       return;
@@ -320,7 +322,7 @@ async function dispatchModelsRoute(
     case 'sources.update': {
       const id = decodeParam(match.params.id, 'source id');
       const body = await readBodyObject(req);
-      const result = await updateSource(api.dataDir, id, unwrapSourcePayload(body));
+      const result = await updateSource(api.dataDir, id, sourcePayload(body));
       reloadLlm(api);
       sendJson(res, 200, { ok: true, ...result });
       return;

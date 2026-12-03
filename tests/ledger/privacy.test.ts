@@ -130,6 +130,19 @@ describe('PRIV-01 全库检索隐私墙', () => {
     expect(MEMBER_ALIAS_TTL_MS).toBe(30 * DAY);
   });
 
+  it('PRIV-01: 私聊群授权精确匹配网络前缀，区分下划线与大小写', () => {
+    db = openLedgerDb();
+    const wall = createPrivacyWall(db);
+    wall.grantMembership({ uid: 'u1', scopeKey: 'q_:group:100', alias: 'alice', lastSeen: NOW });
+    wall.grantMembership({ uid: 'u1', scopeKey: 'qq:group:200', alias: 'alice', lastSeen: NOW });
+    wall.grantMembership({ uid: 'u1', scopeKey: 'Q_:group:300', alias: 'alice', lastSeen: NOW });
+    wall.grantMembership({ uid: 'u1', scopeKey: 'q_:group:malformed scope', alias: 'alice', lastSeen: NOW });
+
+    expect(wall.recallScopes(privateViewer('u1', 'q_'))).toEqual(['q_:private:u1', 'q_:group:100']);
+    expect(wall.clause(privateViewer('u1', 'q_'), undefined, { memberAliasTtlMs: 0 }).params)
+      .toEqual(['q_:private:u1', 'q_:group:100']);
+  });
+
   it('PRIV-01: canRead 与 SQL 片段语义一致（群聊/私聊各一组正反例）', () => {
     db = openLedgerDb();
     seedCorpus(db);

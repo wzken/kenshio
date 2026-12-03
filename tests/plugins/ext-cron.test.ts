@@ -52,23 +52,13 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2500): Promise<void
   if (!predicate()) throw new Error(`等待条件超时（${timeoutMs}ms）`);
 }
 
-interface LegacyState {
-  jobs?: unknown[];
-  logs?: unknown[];
-}
-
 async function createCronEnv(options: {
   tickIntervalMs?: number;
   jobTimeoutMs?: number;
-  legacy?: LegacyState;
   onAgent?: (event: UnifiedMessageEvent, signal: AbortSignal) => Promise<void>;
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `kenshio-ext-cron-${++dirSeq}-`));
   const dataDir = path.join(root, 'data');
-  const legacyDir = path.join(dataDir, 'plugin-data', 'ext-cron');
-  fs.mkdirSync(legacyDir, { recursive: true });
-  const legacyFile = path.join(legacyDir, 'jobs.json');
-  if (options.legacy) fs.writeFileSync(legacyFile, JSON.stringify(options.legacy), 'utf8');
 
   const ctx = new Context();
   await ctx.plugin(storageSqlitePlugin, { dataDir, dbPath: path.join(dataDir, 'memory.db') });
@@ -200,7 +190,6 @@ async function createCronEnv(options: {
       apply: extCron.apply,
     },
     {
-      __dataDir: legacyDir,
       tickIntervalMs: options.tickIntervalMs ?? 60_000,
       jobTimeoutMs: options.jobTimeoutMs ?? 2_000,
     },
@@ -220,8 +209,6 @@ async function createCronEnv(options: {
   return {
     ctx,
     dataDir,
-    legacyDir,
-    legacyFile,
     tools,
     routes,
     pages,
@@ -360,7 +347,6 @@ describe('ext-cron SQLite persistence', () => {
     expect(tables.map((row) => row.name).sort()).toEqual(['ext_cron_jobs', 'ext_cron_runs']);
     expect(Number((h.ctx.storage.db.prepare('SELECT COUNT(*) AS n FROM ext_cron_jobs').get() as { n: number }).n)).toBe(3);
     expect(Number((h.ctx.storage.db.prepare('SELECT COUNT(*) AS n FROM ext_cron_runs').get() as { n: number }).n)).toBe(3);
-    expect(fs.existsSync(path.join(h.legacyDir, 'jobs.json'))).toBe(false);
 
     await h.reload();
     const persisted = list({}, {}) as { jobs: Array<{ id: string }>; logs: unknown[] };
@@ -373,42 +359,19 @@ describe('ext-cron SQLite persistence', () => {
     expect(Number((h.ctx.storage.db.prepare('SELECT COUNT(*) AS n FROM ext_cron_runs').get() as { n: number }).n)).toBe(2);
   });
 
-  it('imports legacy jobs.json once, renames it to .migrated.bak, and never duplicates on reload', async () => {
-    const createdAt = Date.now() - 10_000;
-    const h = await createCronEnv({
-      legacy: {
-        jobs: [{
-          id: 'legacy-job',
-          name: '旧任务',
-          cron: '0 8 * * *',
-          action: 'message',
-          payload: '旧提醒',
-          target: { platform: 'onebot', sessionId: 'onebot:group:100' },
-          chatType: 'group',
-          enabled: true,
-          createdAt,
-        }],
-        logs: [{ jobId: 'legacy-job', jobName: '旧任务', ts: createdAt + 1, ok: true, detail: 'legacy-run' }],
-      },
-    });
-
-    expect(fs.existsSync(h.legacyFile)).toBe(false);
-    expect(fs.existsSync(`${h.legacyFile}.migrated.bak`)).toBe(true);
-    expect(JSON.parse(fs.readFileSync(`${h.legacyFile}.migrated.bak`, 'utf8'))).toMatchObject({
-      jobs: [{ id: 'legacy-job' }],
-    });
-
-    const count = (table: string) => Number(
-      (h.ctx.storage.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n,
-    );
-    expect(count('ext_cron_jobs')).toBe(1);
-    expect(count('ext_cron_runs')).toBe(1);
-    const state = h.routes.get('GET /jobs')!({}, {}) as { jobs: Array<{ id: string; creatorId: string; origin: string }> };
-    expect(state.jobs[0]).toMatchObject({ id: 'legacy-job', creatorId: 'webui', origin: 'webui' });
+  it('loads scheduled state exclusively from SQLite', async () => {
+    const h = await createCronEnv();
+    const oldDir = path.join(h.dataDir, 'plugin-data', 'ext-cron');
+    fs.mkdirSync(oldDir, { recursive: true });
+    const oldFile = path.join(oldDir, 'jobs.json');
+    const oldState = JSON.stringify({ jobs: [{ id: 'old-job' }], logs: [] });
+    fs.writeFileSync(oldFile, oldState, 'utf8');
 
     await h.reload();
-    expect(count('ext_cron_jobs')).toBe(1);
-    expect(count('ext_cron_runs')).toBe(1);
+
+    expect(h.routes.get('GET /jobs')!({}, {})).toMatchObject({ jobs: [], logs: [] });
+    expect(fs.readFileSync(oldFile, 'utf8')).toBe(oldState);
+    expect(fs.existsSync(`${oldFile}.migrated.bak`)).toBe(false);
   });
 });
 

@@ -44,24 +44,10 @@ export interface ReferenceExpandInput {
   log?: { warn(message: string, error?: unknown): void };
 }
 
-export class ReferenceExpansion {
+export interface ReferenceExpansion {
   readonly text: string;
   /** 已解析出的引用/转发图片 URL；最多 3 张，供 TurnRunner 透传 vision 续轮。 */
-  readonly images: string[];
-
-  constructor(text: string, images: readonly string[]) {
-    this.text = text;
-    this.images = [...images];
-  }
-
-  trim(): string {
-    return this.text.trim();
-  }
-
-  /** 兼容把展开结果直接拼进字符串的旧调用方；新调用方应显式读取 `.text`。 */
-  toString(): string {
-    return this.text;
-  }
+  readonly images: readonly string[];
 }
 
 const TRUNCATED = '[...内容过长已截断]';
@@ -256,8 +242,7 @@ function timeoutPromise<T>(task: Promise<T>, ms: number): Promise<T | undefined>
 export async function expandMessageReferences(input: ReferenceExpandInput): Promise<ReferenceExpansion> {
   const { platform, adapterId, replyToId } = input;
   const forwardIds = [...new Set((input.forwardIds ?? []).map((id) => String(id).trim()).filter(Boolean))];
-  if (!replyToId && forwardIds.length === 0) return new ReferenceExpansion('', []);
-  if (!platform || !adapterId) return new ReferenceExpansion('', []);
+  if ((!replyToId && forwardIds.length === 0) || !platform || !adapterId) return { text: '', images: [] };
 
   const limits = normalizeLimits(input.limits);
   const deadline = Date.now() + limits.overallTimeoutMs;
@@ -426,5 +411,5 @@ export async function expandMessageReferences(input: ReferenceExpandInput): Prom
   controller.abort();
 
   if (truncated) lines.push(TRUNCATED);
-  return new ReferenceExpansion(lines.length > 0 ? lines.join('\n') : '', images);
+  return { text: lines.join('\n'), images };
 }

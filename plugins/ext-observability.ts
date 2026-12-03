@@ -125,40 +125,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     )`,
   ]);
 
-  // 旧版 usage_metrics 以 (hour, model, session) 为 PK，且没有归因/TTFT 列；
-  // 直接 ALTER 无法修改主键，因此一次性重建并保留历史用量（旧行归因为 unknown）。
-  const usageColumns = ctx.storage.db
-    .prepare('PRAGMA table_info(usage_metrics)')
-    .all() as Array<{ name: string }>;
-  if (!usageColumns.some((column) => column.name === 'caller_id')) {
-    ctx.storage.db.exec('BEGIN IMMEDIATE');
-    try {
-      ctx.storage.db.exec('ALTER TABLE usage_metrics RENAME TO usage_metrics_legacy');
-      ctx.storage.db.exec(usageMetricsDdl);
-      ctx.storage.db.exec(`
-        INSERT INTO usage_metrics (
-          hour_bucket, model_uid, session_id, caller_id,
-          prompt_tokens, cached_tokens, completion_tokens, latency_ms,
-          ttft_ms, ttft_calls, calls
-        )
-        SELECT
-          hour_bucket, model_uid, session_id, 'unknown',
-          prompt_tokens, cached_tokens, completion_tokens, latency_ms,
-          0, 0, calls
-        FROM usage_metrics_legacy
-      `);
-      ctx.storage.db.exec('DROP TABLE usage_metrics_legacy');
-      ctx.storage.db.exec('COMMIT');
-    } catch (error) {
-      try {
-        ctx.storage.db.exec('ROLLBACK');
-      } catch {
-        // 事务已由 SQLite 回滚时忽略二次 ROLLBACK 失败。
-      }
-      throw error;
-    }
-  }
-
   let traceEnabled = Boolean(config.enableTrace);
   if (stateFile) {
     try {

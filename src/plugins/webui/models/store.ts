@@ -4,7 +4,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { writeJsonAtomic } from '../../../contracts.ts';
 import {
   MODEL_STORE_SCHEMA_VERSION,
-  migrateLegacyModelStoreFiles,
   splitModelUid,
 } from '../../llm-router/catalog.ts';
 import {
@@ -145,13 +144,6 @@ function normalizeStore(dataDir: string) {
     result.changed = true;
     if (!result.changedFiles.includes(name)) result.changedFiles.push(name);
   };
-  try {
-    const migrated = migrateLegacyModelStoreFiles(dataDir);
-    result.warnings.push(...migrated.warnings);
-    if (migrated.changed) markChanged('endpoints.json');
-  } catch (err) {
-    fail(500, errorMessage(err));
-  }
 
   const writes: FileWrite[] = [];
   const corrupt: StoreFile[] = [];

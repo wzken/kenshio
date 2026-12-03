@@ -9,11 +9,9 @@ import * as extObservability from '../../plugins/ext-observability.ts';
 async function createTestEnv(
   config: Record<string, any> = {},
   dbPath?: string,
-  prepare?: (db: DatabaseSync) => void,
 ) {
   const ctx = new Context();
   const db = new DatabaseSync(dbPath ?? ':memory:');
-  prepare?.(db);
   const tools = new Map<string, { spec: ToolSpec; policy?: ToolPolicy }>();
   const routes = new Map<string, (req: any, res: any) => any>();
   const pages: any[] = [];
@@ -278,23 +276,14 @@ describe('ext-observability plugin', () => {
 });
 
 describe('ext-observability persistence', () => {
-  it('P5.2: migrates legacy usage_metrics to caller/TTFT schema without losing history', async () => {
-    const env = await createTestEnv({ enableTrace: false }, undefined, (legacy) => {
-      legacy.exec(`CREATE TABLE usage_metrics (
-        hour_bucket INTEGER NOT NULL, model_uid TEXT NOT NULL, session_id TEXT NOT NULL,
-        prompt_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0,
-        completion_tokens INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0,
-        calls INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (hour_bucket, model_uid, session_id)
-      )`);
-      legacy.prepare(
-        `INSERT INTO usage_metrics (hour_bucket, model_uid, session_id, prompt_tokens, cached_tokens, completion_tokens, latency_ms, calls)
-         VALUES (?, 'legacy:m', 'legacy:s', 100, 20, 10, 30, 1)`,
-      ).run(Math.floor(Date.now() / 3_600_000) * 3_600_000);
-    });
-    const summary = env.routes.get('GET /summary')!({ query: { range: '24h' } }, {});
-    expect(summary.promptTokens).toBe(100);
-    expect(summary.byCaller.find((item: { callerId?: string }) => item.callerId === 'unknown'))
-      .toMatchObject({ calls: 1, promptTokens: 100 });
+  it('creates the current caller and TTFT usage schema', async () => {
+    const env = await createTestEnv({ enableTrace: false });
+    const columns = env.db.prepare('PRAGMA table_info(usage_metrics)').all();
+    expect(columns).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'caller_id', pk: 4 }),
+      expect.objectContaining({ name: 'ttft_ms', dflt_value: '0' }),
+      expect.objectContaining({ name: 'ttft_calls', dflt_value: '0' }),
+    ]));
     await env.ctx.root.fiber.dispose();
     env.db.close();
   });

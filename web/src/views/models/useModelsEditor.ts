@@ -114,7 +114,7 @@ function validateDraft(
  * 提供商工作台状态机：对齐 AstrBot `useProviderSources` 的核心语义。
  *
  * - 数据来源：`/api/models/sources`、`/api/models/providers`、`/api/models/roles` 三个新接口；
- *   旧 `/api/models` 仍经 `onReload` 刷新，供 ModelPicker / 兼容视图读取。
+ *   旧 `/api/models` 仍经 `onReload` 刷新，供 ModelPicker 读取。
  * - 保存顺序：探测前若草稿脏必先保存；写操作成功后先 `onReload()` 再重拉新视图。
  * - 删除：默认阻塞（409 带引用明细）→ 用户确认后才 `cascade=true` 级联清理。
  */
@@ -201,13 +201,6 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
       if (rolesResult.status === 'fulfilled') {
         setRolesSnapshot(rolesResult.value);
       } else {
-        // 新接口不可用时退回旧 /api/models 的 roles/embedProfiles（旧数据兼容）。
-        const legacy = modelsDataRef.current.endpoints;
-        setRolesSnapshot({
-          roles: (legacy?.roles ?? {}) as RolesSnapshot['roles'],
-          embedProfiles: legacy?.embedProfiles ?? {},
-          warnings: [],
-        });
         failed = failed || backendErrorCopy('加载任务路由失败', '请刷新页面或稍后重试', rolesResult.reason);
       }
       if (failed) setLoadError(failed);

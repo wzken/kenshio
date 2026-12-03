@@ -214,6 +214,7 @@ describe('ENGINE-06 step_trace 与零模型 Replay/Fork', () => {
     recordTurnTrace(db, trace());
     const service = createReplayService({ db });
     await expect(service.replay({ traceId: 'trace-missing' })).rejects.toThrow(/trace not found/);
+    await expect(service.replay({ traceId: '' })).rejects.toThrow('traceId is required');
   });
 
   it('ENGINE-06: listTraces 可按 scope 读取历史轨迹', async () => {

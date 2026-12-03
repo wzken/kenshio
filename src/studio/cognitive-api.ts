@@ -1260,8 +1260,7 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
             (db.prepare(`SELECT COUNT(*) AS c FROM turn_traces ${where}`).get(...values) as { c: number }).c,
           );
           const items = rows.map(traceFromRow);
-          // `items` 是新契约；`traces` 保留给旧调用方，避免升级瞬间白屏。
-          return { status: 200, body: { items, traces: items, total, limit, offset } };
+          return { status: 200, body: { items, total, limit, offset } };
         }
         case 'GET /api/cognitive/traces/:id': {
           const row = db.prepare('SELECT * FROM turn_traces WHERE id = ?').get(params.id) as Record<string, unknown> | undefined;

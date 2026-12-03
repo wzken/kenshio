@@ -53,13 +53,15 @@ interface DecisionsAnswer {
   legend?: string[];
 }
 
-export interface DecisionsCallOptions {
+export interface DecisionCallOptions {
   endpoint: EndpointConfig;
   modelId: string;
   modelUid: string;
   request: JudgeRequest;
   fetchImpl: typeof fetch;
   onUsage?: (usage: LlmUsage) => void;
+  /** 缺省按 endpoint.protocol 推断。 */
+  protocol?: 'gemini' | 'openai';
 }
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
@@ -147,11 +149,6 @@ function parseAnswers(
   return out;
 }
 
-export interface DecisionCallOptions extends DecisionsCallOptions {
-  /** 缺省按 endpoint.protocol 推断；显式传入可用于单测。 */
-  protocol?: 'gemini' | 'openai';
-}
-
 function decisionAuthHeaders(endpoint: EndpointConfig, protocol: 'gemini' | 'openai'): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -230,9 +227,4 @@ export async function callDecisionModel(opts: DecisionCallOptions): Promise<Reco
   } finally {
     deadline.dispose();
   }
-}
-
-/** 兼容旧名称：Gemini 专用入口（现在按 endpoint.protocol 自动选择协议）。 */
-export function callGeminiDecisions(opts: DecisionsCallOptions): Promise<Record<string, JudgeAnswer>> {
-  return callDecisionModel({ ...opts, protocol: 'gemini' });
 }

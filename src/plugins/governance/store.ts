@@ -21,43 +21,6 @@ export class GovernanceStore {
   constructor(dataDir: string) {
     this.file = path.join(dataDir, 'governance.json');
     this.data = this.load();
-    if (Object.keys(this.data.rules).length === 0) {
-      const legacy = this.loadLegacyRules(path.join(dataDir, 'plugin-data', 'ext-session-rules', 'rules.json'));
-      if (legacy) {
-        this.data.rules = legacy;
-        this.dirty = true;
-        this.flush();
-      }
-    }
-  }
-
-  /** 兼容旧 ext-session-rules 的 rules.json（数组或对象两种形态）。 */
-  private loadLegacyRules(file: string): Record<string, GovernanceRule> | undefined {
-    try {
-      if (!fs.existsSync(file)) return undefined;
-      const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
-      const entries = Array.isArray(raw)
-        ? raw
-        : raw && typeof raw === 'object' ? Object.values(raw as Record<string, unknown>) : [];
-      const rules: Record<string, GovernanceRule> = {};
-      for (const item of entries) {
-        if (!item || typeof item !== 'object') continue;
-        const rec = item as Record<string, unknown>;
-        const sessionId = typeof rec.sessionId === 'string' ? rec.sessionId.trim() : '';
-        if (!sessionId) continue;
-        rules[sessionId] = {
-          ...(rec as unknown as GovernanceRule),
-          sessionId,
-          enabled: rec.enabled !== false,
-          mode: rec.mode === 'deny' ? 'deny' : 'allow',
-          wakeMode: typeof rec.wakeMode === 'string' ? rec.wakeMode as GovernanceRule['wakeMode'] : 'inherit',
-          rateLimitPerMin: typeof rec.rateLimitPerMin === 'number' ? rec.rateLimitPerMin : undefined,
-        };
-      }
-      return Object.keys(rules).length > 0 ? rules : undefined;
-    } catch {
-      return undefined;
-    }
   }
 
   private load(): GovernanceSnapshot {

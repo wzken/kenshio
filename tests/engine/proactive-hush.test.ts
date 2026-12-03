@@ -113,7 +113,7 @@ describe('proactive hush 负反馈止损', () => {
     ).pluck().get()).toBe('replied');
   });
 
-  it('旧 proactive_feedback 表迁移补 action_tier/hushed，且重复初始化幂等', () => {
+  it('重建不兼容的 proactive_feedback 表，且重复初始化幂等', () => {
     const db = new Database(':memory:');
     cleanups.push(() => db.close());
     db.exec(`
@@ -135,7 +135,7 @@ describe('proactive hush 负反馈止损', () => {
     initLedgerSchema(db, 789);
     expect(db.prepare(
       "SELECT action_tier, status FROM proactive_feedback WHERE impulse_id = 'legacy'",
-    ).get()).toEqual({ action_tier: 'text', status: 'replied' });
+    ).get()).toBeUndefined();
     expect(() => db.prepare(
       `INSERT INTO proactive_feedback
          (impulse_id, scope_key, status, action_tier, value_multiplier, delivered_at)

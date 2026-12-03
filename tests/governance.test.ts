@@ -7,6 +7,7 @@ import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import * as governancePlugin from '../src/plugins/governance/index.ts';
 import { evaluateGovernanceGate } from '../src/engine/nodes/governance-gate.ts';
 import { StrangerLimiter, isStrangerPrivate } from '../src/plugins/governance/policy.ts';
+import { GovernanceStore } from '../src/plugins/governance/store.ts';
 import { CONTINUOUS_CHAT_WINDOW_MS } from '../src/plugins/governance/policy.ts';
 
 /**
@@ -134,6 +135,22 @@ describe('core governance: 流水线接线', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
   afterEach(async () => {
     while (cleanups.length) await cleanups.pop()!();
+  });
+
+  it('loads rules exclusively from governance.json', () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-governance-store-'));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const oldDir = path.join(dataDir, 'plugin-data', 'ext-session-rules');
+    fs.mkdirSync(oldDir, { recursive: true });
+    const oldFile = path.join(oldDir, 'rules.json');
+    const oldRules = JSON.stringify([{ sessionId: 'onebot:group:100', mode: 'deny' }]);
+    fs.writeFileSync(oldFile, oldRules, 'utf8');
+
+    const store = new GovernanceStore(dataDir);
+    expect(store.rules).toEqual({});
+    expect(fs.existsSync(store.file)).toBe(false);
+    expect(fs.readFileSync(oldFile, 'utf8')).toBe(oldRules);
+    store.dispose();
   });
 
   function makeEvent(subType: string, chatType: 'private' | 'group' = 'private'): UnifiedMessageEvent {

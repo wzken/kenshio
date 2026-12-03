@@ -9,6 +9,7 @@ export {
 } from './plugin-kit.ts';
 export type { PluginJsonStore, PluginJsonStoreOptions } from './plugin-kit.ts';
 export { buildFtsMatchQuery, rrfFuse } from './plugins/storage-sqlite/segmenter.ts';
+export { SAFE_SCOPE_KEY_RE } from './ledger/privacy.ts';
 export type { RankedCandidate } from './plugins/storage-sqlite/segmenter.ts';
 export { isIpLiteral, isPrivateAddress, resolveHostAddresses } from './runtime/net-guard.ts';
 export { isToolSpillPath, resolveToolSpill } from './engine/tool-spill.ts';

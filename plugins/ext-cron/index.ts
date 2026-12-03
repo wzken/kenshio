@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { Database } from 'better-sqlite3';
 import {
   Context,
@@ -88,7 +86,6 @@ interface CronRepository {
   release(id: string): void;
   finish(jobId: string, log: CronLog): void;
   listRuns(): CronLog[];
-  importRuns(logs: readonly CronLog[]): void;
 }
 
 interface CronJobRow {
@@ -172,15 +169,12 @@ const CRON_DDL = [
     job_name TEXT NOT NULL,
     ts INTEGER NOT NULL,
     ok INTEGER NOT NULL,
-    detail TEXT NOT NULL,
-    run_key TEXT
+    detail TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_ext_cron_runs_job_ts
      ON ext_cron_runs (job_id, ts DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_ext_cron_runs_ts
      ON ext_cron_runs (ts DESC)`,
-  `CREATE UNIQUE INDEX IF NOT EXISTS idx_ext_cron_runs_key
-     ON ext_cron_runs (run_key) WHERE run_key IS NOT NULL`,
 ];
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -441,27 +435,6 @@ class SqliteCronRepository implements CronRepository {
     }));
   }
 
-  importRuns(logs: readonly CronLog[]): void {
-    const insert = this.db.prepare(
-      `INSERT OR IGNORE INTO ext_cron_runs (job_id, job_name, ts, ok, detail, run_key)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    );
-    const migrate = this.db.transaction(() => {
-      for (const log of logs) {
-        insert.run(
-          log.jobId,
-          log.jobName,
-          log.ts,
-          log.ok ? 1 : 0,
-          log.detail,
-          `${log.jobId}:${log.ts}:${log.detail}`,
-        );
-      }
-      this.pruneRuns();
-    });
-    migrate();
-  }
-
   private pruneRuns(): void {
     this.db.prepare('DELETE FROM ext_cron_runs WHERE ts < ?').run(Date.now() - RUNS_MAX_AGE_MS);
     this.db
@@ -478,7 +451,6 @@ class MemoryCronRepository implements CronRepository {
   private jobs: CronJob[] = [];
   private runs: CronLog[] = [];
   private claiming = new Set<string>();
-  private importedRunKeys = new Set<string>();
 
   resetClaims(): void {
     this.claiming.clear();
@@ -568,20 +540,6 @@ class MemoryCronRepository implements CronRepository {
   listRuns(): CronLog[] {
     return [...this.runs].sort((a, b) => b.ts - a.ts).slice(0, RUNS_MAX);
   }
-
-  importRuns(logs: readonly CronLog[]): void {
-    for (const log of logs) {
-      const key = `${log.jobId}:${log.ts}:${log.detail}`;
-      if (this.importedRunKeys.has(key)) continue;
-      this.importedRunKeys.add(key);
-      this.runs.push(log);
-    }
-    const cutoff = Date.now() - RUNS_MAX_AGE_MS;
-    this.runs = this.runs
-      .filter((run) => run.ts >= cutoff)
-      .sort((a, b) => b.ts - a.ts)
-      .slice(0, RUNS_MAX);
-  }
 }
 
 function cronSummary(expr: string): string {
@@ -607,14 +565,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const jobTimeoutMs = Math.max(50, Number(config.jobTimeoutMs) || 90_000);
   const defaultModel = parseModel(config.model);
   const storage = ctx.get('storage') as StorageService | undefined;
-  const configText = (key: string): string => (typeof config[key] === 'string' ? String(config[key]) : '');
-  const legacyDir =
-    configText('__dataDir') ||
-    configText('dataDir') ||
-    storage?.pluginDataDir(name) ||
-    path.resolve('data', 'plugin-data', name);
-  const legacyFile = path.join(legacyDir, 'jobs.json');
-
   storage?.migrate(name, 1, CRON_DDL);
   const repo: CronRepository = storage
     ? new SqliteCronRepository(storage.db)
@@ -647,92 +597,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (platformId === 'webchat' || platformId === 'web') return 'web';
     return 'qq';
   };
-
-  const legacyJob = (raw: unknown): CronJob | undefined => {
-    const value = asRecord(raw);
-    if (!value) return undefined;
-    const target = asRecord(value.target);
-    const id = String(value.id ?? '').trim();
-    const platform = String(target?.platform ?? '').trim();
-    const sessionId = String(target?.sessionId ?? '').trim();
-    if (!id || !SAFE_ID_RE.test(id) || !platform || !sessionId) return undefined;
-    const cron = value.cron ? normalizeCron(String(value.cron)) : undefined;
-    if (cron && !isValidCron(cron)) return undefined;
-    const runAt = finiteNumber(value.runAt);
-    if (!cron && runAt === undefined) return undefined;
-    const enabled = value.enabled !== false;
-    const nextRunAt = enabled ? (cron ? nextCronRunAt(cron, Date.now(), timeZone) : runAt) : undefined;
-    if (enabled && nextRunAt === undefined) return undefined;
-    const toolArgs = asRecord(value.toolArgs);
-    const chatType = normalizeChatType(value.chatType);
-    const lastRunAt = finiteNumber(value.lastRunAt);
-    const lastMinuteKey = finiteNumber(value.lastMinuteKey);
-    return {
-      id,
-      name: String(value.name ?? value.payload ?? '定时任务').slice(0, MAX_NAME_CHARS),
-      ...(cron ? { cron } : {}),
-      ...(runAt !== undefined ? { runAt } : {}),
-      ...(nextRunAt !== undefined ? { nextRunAt } : {}),
-      action: normalizeAction(value.action) ?? 'message',
-      payload: String(value.payload ?? value.text ?? ''),
-      ...(toolArgs ? { toolArgs } : {}),
-      target: { platform, sessionId },
-      ...(chatType ? { chatType } : {}),
-      network: platformNetwork(platform),
-      ...(defaultModel ? { model: defaultModel } : {}),
-      enabled,
-      createdAt: finiteNumber(value.createdAt) ?? Date.now(),
-      ...(lastRunAt !== undefined ? { lastRunAt } : {}),
-      ...(lastMinuteKey !== undefined ? { lastMinuteKey } : {}),
-      creatorId: 'webui',
-      creatorIsAdmin: true,
-      origin: 'webui',
-    };
-  };
-
-  const migrateLegacyJobs = (): void => {
-    if (!storage || !fs.existsSync(legacyFile)) return;
-    let raw: unknown;
-    try {
-      raw = JSON.parse(fs.readFileSync(legacyFile, 'utf8')) as unknown;
-    } catch (error) {
-      log.error('旧 jobs.json 解析失败，保留原文件且不删除数据', error);
-      return;
-    }
-    const record = asRecord(raw);
-    const rawJobs: unknown[] = Array.isArray(raw) ? raw : Array.isArray(record?.jobs) ? record?.jobs ?? [] : [];
-    const rawLogs: unknown[] = Array.isArray(record?.logs) ? record?.logs ?? [] : [];
-    let imported = 0;
-    for (const item of rawJobs) {
-      const job = legacyJob(item);
-      if (job && repo.insert(job)) imported += 1;
-    }
-    const logs: CronLog[] = [];
-    for (const item of rawLogs.slice(0, RUNS_MAX)) {
-      const value = asRecord(item);
-      const jobId = String(value?.jobId ?? '').trim();
-      const ts = finiteNumber(value?.ts);
-      if (!jobId || ts === undefined) continue;
-      logs.push({
-        jobId,
-        jobName: String(value?.jobName ?? jobId),
-        ts,
-        ok: value?.ok === true,
-        detail: String(value?.detail ?? ''),
-      });
-    }
-    repo.importRuns(logs);
-    try {
-      const backup = `${legacyFile}.migrated.bak`;
-      if (fs.existsSync(backup)) fs.rmSync(backup, { force: true });
-      fs.renameSync(legacyFile, backup);
-      log.info(`旧 jobs.json 已迁移至 SQLite（${imported} 个任务），原文件改名为 ${path.basename(backup)}`);
-    } catch (error) {
-      log.error('旧 jobs.json 已导入 SQLite，但改名备份失败，将在下次启动幂等重试', error);
-    }
-  };
-
-  migrateLegacyJobs();
 
   const buildAuthEvent = (job: CronJob): UnifiedMessageEvent => {
     const chatType = job.chatType ?? (job.target.sessionId.includes('group') ? 'group' : 'private');

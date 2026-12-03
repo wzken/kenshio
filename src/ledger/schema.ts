@@ -438,88 +438,6 @@ function readLedgerSchemaVersion(db: Database): number | undefined {
   }
 }
 
-/**
- * 旧版 `turn_traces.outcome` CHECK 不允许 running/interrupted。
- * `CREATE TABLE IF NOT EXISTS` 不会修改既有约束，因此这里做一次显式重建。
- */
-function migrateTurnTraceOutcomeConstraint(db: Database): void {
-  const row = db
-    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'turn_traces'")
-    .get() as { sql: string | null } | undefined;
-  const sql = row?.sql;
-  if (!sql || ["'running'", "'interrupted'", "'aborted'"].every((outcome) => sql.includes(outcome))) return;
-
-  db.exec(`
-    DROP INDEX IF EXISTS idx_turn_traces_scope_time;
-    DROP INDEX IF EXISTS idx_turn_traces_impulse;
-    ALTER TABLE turn_traces RENAME TO turn_traces_legacy;
-  `);
-  db.exec(TURN_TRACES_DDL);
-  db.exec(`
-    INSERT INTO turn_traces (
-      id, impulse_id, scope_key, route, node_path, segment_tokens,
-      prompt_tokens, completion_tokens, cached_tokens, recall_debug,
-      gate_decisions, effects, impulse_json, persona_id, parameters_json,
-      outcome, error, started_at, finished_at
-    )
-    SELECT
-      id, impulse_id, scope_key, route, node_path, segment_tokens,
-      prompt_tokens, completion_tokens, cached_tokens, recall_debug,
-      gate_decisions, effects, impulse_json, persona_id, parameters_json,
-      outcome, error, started_at, finished_at
-    FROM turn_traces_legacy;
-    DROP TABLE turn_traces_legacy;
-  `);
-}
-
-/**
- * 2.0 反馈表同时扩展 status(hushed) 与 action_tier。
- * SQLite 无法原地修改 CHECK，因此仅在约束/列缺失时重建；重复执行完全幂等。
- */
-function migrateProactiveFeedbackSchema(db: Database): void {
-  const table = db
-    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'proactive_feedback'")
-    .get() as { sql: string | null } | undefined;
-  if (!table?.sql) return;
-  const columns = db.prepare('PRAGMA table_info(proactive_feedback)').all() as Array<{ name: string }>;
-  const hasActionTier = columns.some((column) => column.name === 'action_tier');
-  if (table.sql.includes("'hushed'") && hasActionTier) return;
-
-  const entering = db
-    .prepare("SELECT COALESCE(MAX(id), 0) AS id FROM proactive_feedback")
-    .get() as { id: number } | undefined;
-  db.exec(`
-    DROP INDEX IF EXISTS idx_proactive_feedback_scope;
-    DROP INDEX IF EXISTS idx_proactive_feedback_delivery;
-    ALTER TABLE proactive_feedback RENAME TO proactive_feedback_legacy;
-  `);
-  db.exec(PROACTIVE_FEEDBACK_DDL);
-  const legacyColumns = new Set(
-    (db.prepare('PRAGMA table_info(proactive_feedback_legacy)').all() as Array<{ name: string }>)
-      .map((column) => column.name),
-  );
-  db.exec(`
-    INSERT INTO proactive_feedback (
-      id, impulse_id, scope_key, status, action_tier, value_multiplier,
-      delivered_at, replied_at, swept_at
-    )
-    SELECT
-      id, impulse_id, scope_key, status,
-      ${legacyColumns.has('action_tier') ? "COALESCE(action_tier, 'text')" : "'text'"},
-      value_multiplier, delivered_at, replied_at, swept_at
-    FROM proactive_feedback_legacy;
-    DROP TABLE proactive_feedback_legacy;
-  `);
-  if (entering?.id) {
-    const updated = db
-      .prepare("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'proactive_feedback'")
-      .run(entering.id);
-    if (updated.changes === 0) {
-      db.prepare("INSERT INTO sqlite_sequence(name, seq) VALUES ('proactive_feedback', ?)").run(entering.id);
-    }
-  }
-}
-
 function setLedgerMeta(db: Database, key: string, value: string, now: number): void {
   db.prepare(
     `INSERT INTO ledger_meta (key, value, updated_at) VALUES (?, ?, ?)
@@ -528,13 +446,10 @@ function setLedgerMeta(db: Database, key: string, value: string, now: number): v
 }
 
 /**
- * `CREATE TABLE IF NOT EXISTS` 不会给已存在的老库补列，表情包判定列必须显式 ALTER。
+ * `CREATE TABLE IF NOT EXISTS` 不会给已存在的人格表补列，因此显式添加能力配置列。
  * 只做**纯增列**（带默认值/nullable），幂等且可安全重复执行；不做任何数据回填。
  */
 const ADDITIVE_COLUMNS: readonly { table: string; column: string; ddl: string }[] = [
-  { table: 'media_assets', column: 'is_animated_meme', ddl: 'INTEGER NOT NULL DEFAULT 0' },
-  { table: 'media_assets', column: 'is_meme', ddl: 'INTEGER' },
-  { table: 'media_assets', column: 'meme_confidence', ddl: 'REAL' },
   {
     table: 'personas',
     column: 'tool_mode',
@@ -552,47 +467,6 @@ function applyAdditiveColumns(db: Database): void {
   }
 }
 
-function migrateMediaAssetConstraints(db: Database): void {
-  const table = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'media_assets'")
-    .get() as { sql: string };
-  const uniqueIndexes = db.prepare('SELECT name, partial FROM pragma_index_list(?) WHERE "unique" = 1')
-    .all('media_assets') as Array<{ name: string; partial: number }>;
-  let hasScopedIdentity = false;
-  const obsoleteIndexes = new Set<string>();
-  for (const index of uniqueIndexes) {
-    const columns = db.prepare('SELECT name FROM pragma_index_info(?) ORDER BY seqno')
-      .all(index.name) as Array<{ name: string | null }>;
-    if (columns.length === 1 && columns[0]?.name === 'sha256') obsoleteIndexes.add(index.name);
-    if (index.partial === 0 && columns.length === 2
-      && columns.some((column) => column.name === 'sha256')
-      && columns.some((column) => column.name === 'scope_key')) hasScopedIdentity = true;
-  }
-  const allowsFile = ['kind', 'role'].every((column) => {
-    const constraint = new RegExp(`CHECK\\s*\\(\\s*${column}\\s+IN\\s*\\(([^)]*)\\)`, 'i').exec(table.sql);
-    return constraint?.[1]?.includes("'file'");
-  });
-  if (hasScopedIdentity && obsoleteIndexes.size === 0 && allowsFile) return;
-
-  const indexes = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'media_assets' AND sql IS NOT NULL")
-    .all() as Array<{ name: string; sql: string }>;
-  const sequence = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'media_assets'")
-    .get() as { seq: number } | undefined;
-  const columns = db.prepare('PRAGMA table_info(media_assets)').all() as Array<{ name: string }>;
-  const columnList = columns.map((column) => `"${column.name.replaceAll('"', '""')}"`).join(', ');
-  db.exec(MEDIA_ASSETS_DDL.replace('IF NOT EXISTS media_assets', 'media_assets_migrated'));
-  db.exec(`INSERT INTO media_assets_migrated (${columnList}) SELECT ${columnList} FROM media_assets`);
-  db.exec('DROP TABLE media_assets; ALTER TABLE media_assets_migrated RENAME TO media_assets');
-  for (const index of indexes) {
-    if (!obsoleteIndexes.has(index.name)) db.exec(index.sql);
-  }
-  if (sequence) {
-    const updated = db.prepare("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'media_assets'").run(sequence.seq);
-    if (updated.changes === 0) {
-      db.prepare("INSERT OR REPLACE INTO sqlite_sequence(name, seq) VALUES ('media_assets', ?)").run(sequence.seq);
-    }
-  }
-}
-
 /**
  * 初始化/升级账本结构。幂等，可安全地对已有库重复调用。
  *
@@ -607,14 +481,20 @@ export function initLedgerSchema(db: Database, now: number = Date.now()): void {
     );
   }
   const apply = db.transaction(() => {
-    migrateTurnTraceOutcomeConstraint(db);
-    migrateProactiveFeedbackSchema(db);
+    const normalizeDdl = (sql: string): string => sql.replace(/IF NOT EXISTS/gi, '').replace(/(CREATE TABLE\s+)"(\w+)"/i, '$1$2').replace(/\s+/g, ' ').trim().replace(/;$/, '');
+    for (const [table, ddl] of [['turn_traces', TURN_TRACES_DDL], ['proactive_feedback', PROACTIVE_FEEDBACK_DDL], ['media_assets', MEDIA_ASSETS_DDL]] as const) {
+      const existing = db.prepare<[string], { sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
+      const extraUnique = table === 'media_assets' && db.prepare("SELECT 1 FROM pragma_index_list(?) WHERE \"unique\" = 1 AND origin = 'c'").get(table);
+      if (existing && (normalizeDdl(existing.sql) !== normalizeDdl(ddl) || extraUnique)) {
+        db.exec(`DROP TABLE ${table}`);
+        if (table === 'media_assets') db.exec('DROP TABLE IF EXISTS fts_media');
+      }
+    }
     for (const statement of LEDGER_DDL) {
       const trimmed = statement.trim();
       if (trimmed) db.exec(trimmed);
     }
     applyAdditiveColumns(db);
-    migrateMediaAssetConstraints(db);
     // 崩溃中断的回合必须从"隐身"变成可解释的终态；在启动建表阶段统一修复。
     db.prepare(
       `UPDATE turn_traces

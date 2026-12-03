@@ -533,6 +533,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     const leadEntry = entries.find((entry) => entry.impulse.id === batch.lead.id) ?? entries[0]!;
     const event: UnifiedMessageEvent = {
       ...leadEntry.event,
+      scopeKey: batch.lead.impulse.scopeKey,
       text: batch.text,
       ...(batch.images.length > 0 ? { images: [...batch.images] } : {}),
       isAtBot: batch.isAtBot,
@@ -837,7 +838,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             log: { warn: (message, error) => log.warn(message, error) },
           })
         : undefined;
-      const referenceText = reference?.trim() ?? '';
+      const referenceText = reference?.text.trim() ?? '';
       const referenceImages = [...(reference?.images ?? [])];
       if (abortTurn()) return;
       if (referenceText) {

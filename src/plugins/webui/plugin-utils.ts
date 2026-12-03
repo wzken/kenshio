@@ -252,11 +252,7 @@ export class SnapshotNotFoundError extends Error {
 function isCompleteSnapshotDir(dirPath: string, name: string): boolean {
   if (name.startsWith('.') || name.endsWith('.partial')) return false;
   try {
-    if (fs.existsSync(path.join(dirPath, SNAPSHOT_COMPLETE_MARKER))) return true;
-    // 兼容修复（2026-11-23 F3）之前创建的目录快照：它们没有完成标记，若不认会导致
-    // 升级后历史快照从列表消失。以入口文件存在作为弱完成标记；新快照一律写强标记。
-    // shortcut: 旧版半拷贝残骸如果有 index.ts 仍可能被列出，等历史快照自然淘汰后可删除此分支。
-    return fs.existsSync(path.join(dirPath, 'index.ts'));
+    return fs.existsSync(path.join(dirPath, SNAPSHOT_COMPLETE_MARKER));
   } catch {
     return false;
   }
@@ -533,15 +529,3 @@ export async function importPluginModule(
   const url = `${pathToFileURL(fullPath).href}?v=${Date.now()}_${nonce}`;
   return (await import(url)) as RawPluginModule;
 }
-
-// 兼容旧导入路径：标识与路径相关工具已迁移到 plugin-targets.ts
-export {
-  SAFE_PLUGIN_FILE_RE,
-  SAFE_PLUGIN_ID_RE,
-  assertSafePluginFile,
-  listPluginTargets,
-  normalizePluginId,
-  pluginIdOfSafeFile,
-  resolvePluginTarget,
-  type PluginTarget,
-} from './plugin-targets.ts';

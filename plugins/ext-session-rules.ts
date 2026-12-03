@@ -18,15 +18,7 @@ export const inject = {
 
 export const schema: PluginConfigSchema = {
   title: '会话配置映射与权限治理',
-  fields: {
-    defaultRateLimitPerMin: {
-      type: 'number',
-      label: '单会话每分钟最大触发次数（兼容旧配置）',
-      default: 12,
-      slider: { min: 0, max: 120, step: 1 },
-      help: '已迁移到核心 governance 配置；此键保留仅为兼容旧 plugin-configs。',
-    },
-  },
+  fields: {},
 };
 
 export type WakeMode = 'inherit' | 'always' | 'at_only' | 'command_only';

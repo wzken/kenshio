@@ -9,6 +9,7 @@ import {
   type EmbedProfile,
   type EmbedRequest,
   type PipelineRequest,
+  type ScopeKey,
   type UnifiedMessageEvent,
 } from '../../src/contracts.ts';
 import * as pipelinePlugin from '../../src/engine/pipeline.ts';
@@ -301,7 +302,7 @@ describe('ext-knowledge-base plugin', () => {
 
     // Hybrid RRF recall
     const searchRes = await testSearch(
-      { body: { query: 'Docker 部署监听端口和 Nginx 配置', chatType: 'group', groupId: '999', senderId: 'u1' } },
+      { body: { query: 'Docker 部署监听端口和 Nginx 配置', scopeKey: 'qq:group:999' } },
       {},
     );
     expect(searchRes.usedVector).toBe(storage.vecAvailable);
@@ -319,7 +320,7 @@ describe('ext-knowledge-base plugin', () => {
       );
       expect(vecOnlyDoc.embeddedCount).toBe(1);
       const semanticRes = await testSearch(
-        { body: { query: '考勤', chatType: 'group', groupId: '999', senderId: 'u1', topK: 5 } },
+        { body: { query: '考勤', scopeKey: 'qq:group:999', topK: 5 } },
         {},
       );
       expect(semanticRes.usedVector).toBe(true);
@@ -373,7 +374,7 @@ describe('ext-knowledge-base plugin', () => {
 
   it('rejects invalid edits atomically and hides bases outside the requested scope', async () => {
     const { routes, storage } = await setupEnv();
-    const created = await routes.get('POST /bases')!({ body: { name: 'Private', visibility: 'private', scopeKey: 'private:alice' } }, {});
+    const created = await routes.get('POST /bases')!({ body: { name: 'Private', visibility: 'private', scopeKey: 'qq:private:alice' } }, {});
     const edit = routes.get('PATCH /kbs/:id')!;
     const requestParams = { id: String(created.id) };
     const original = storage.db.prepare('SELECT * FROM kb_bases WHERE id=?').get(created.id);
@@ -386,7 +387,7 @@ describe('ext-knowledge-base plugin', () => {
       await expect(edit({ params: requestParams, body: { name: 'Changed', params } }, {})).rejects.toThrow();
       expect(storage.db.prepare('SELECT * FROM kb_bases WHERE id=?').get(created.id)).toEqual(original);
     }
-    for (const scopeKey of ['private:bob', 'group:123', 'global', 'invalid', '']) {
+    for (const scopeKey of ['qq:private:bob', 'qq:group:123', 'global', 'invalid', '']) {
       let status = 0;
       await edit({ params: requestParams, body: { name: 'Leaked', scopeKey } }, {
         writeHead(code: number) { status = code; }, end() {},
@@ -394,7 +395,7 @@ describe('ext-knowledge-base plugin', () => {
       expect(status).toBe(404);
     }
     expect(storage.db.prepare('SELECT * FROM kb_bases WHERE id=?').get(created.id)).toEqual(original);
-    expect((await edit({ params: requestParams, body: { name: 'Allowed', scopeKey: 'private:alice' } }, {})).base.name).toBe('Allowed');
+    expect((await edit({ params: requestParams, body: { name: 'Allowed', scopeKey: 'qq:private:alice' } }, {})).base.name).toBe('Allowed');
     await expect(edit({ params: { id: '99999' }, body: { name: 'Missing' } }, {})).rejects.toThrow(/not found/);
   });
 
@@ -521,9 +522,9 @@ describe('ext-knowledge-base plugin', () => {
     const testSearch = routes.get('POST /test-search')!;
 
     const pubBase = await createBase({ body: { name: '公共库', visibility: 'public' } }, {});
-    const groupABase = await createBase({ body: { name: 'A群库', visibility: 'group_shared', scopeKey: 'group:1001' } }, {});
-    const groupBBase = await createBase({ body: { name: 'B群库', visibility: 'group_shared', scopeKey: 'group:2002' } }, {});
-    const alicePrivBase = await createBase({ body: { name: 'Alice私密库', visibility: 'private', scopeKey: 'private:alice' } }, {});
+    const groupABase = await createBase({ body: { name: 'A群库', visibility: 'group_shared', scopeKey: 'qq:group:1001' } }, {});
+    const groupBBase = await createBase({ body: { name: 'B群库', visibility: 'group_shared', scopeKey: 'qq:group:2002' } }, {});
+    const alicePrivBase = await createBase({ body: { name: 'Alice私密库', visibility: 'private', scopeKey: 'qq:private:alice' } }, {});
 
     await upload({ body: { baseId: pubBase.id, title: '公共公告.md', content: '机密代号指南：PUBLIC_TOKEN_000 全部可见。' } }, {});
     await upload({ body: { baseId: groupABase.id, title: 'A群机密.md', content: '机密代号指南：GROUP_A_TOKEN_111 仅A群内部可见。' } }, {});
@@ -532,7 +533,7 @@ describe('ext-knowledge-base plugin', () => {
 
     // Group A sees Public + Group A, NEVER Group B or Alice's Private
     const groupARes = await testSearch(
-      { body: { query: '机密代号指南', chatType: 'group', groupId: '1001', senderId: 'bob', topK: 10 } },
+      { body: { query: '机密代号指南', scopeKey: 'qq:group:1001', topK: 10 } },
       {},
     );
     const groupAText = groupARes.hits.map((h: any) => h.content).join('\n');
@@ -554,14 +555,14 @@ describe('ext-knowledge-base plugin', () => {
 
     // Passing private baseId explicitly from group chat MUST STILL be blocked by privacyClause
     const bypassAttempt = await testSearch(
-      { body: { query: 'ALICE_PRIVATE_999 机密代号指南', chatType: 'group', groupId: '1001', senderId: 'alice', baseId: alicePrivBase.id } },
+      { body: { query: 'ALICE_PRIVATE_999 机密代号指南', scopeKey: 'qq:group:1001', baseId: alicePrivBase.id } },
       {},
     );
     expect(bypassAttempt.hits).toHaveLength(0);
 
     // Alice in private chat sees Public + Alice's Private, NOT Group A / Group B (no member_aliases)
     const alicePrivRes = await testSearch(
-      { body: { query: '机密代号指南', chatType: 'private', senderId: 'alice', topK: 10 } },
+      { body: { query: '机密代号指南', scopeKey: 'qq:private:alice', topK: 10 } },
       {},
     );
     const alicePrivText = alicePrivRes.hits.map((h: any) => h.content).join('\n');
@@ -572,7 +573,7 @@ describe('ext-knowledge-base plugin', () => {
 
     // Bob in private chat sees ONLY Public, NEVER Alice's Private
     const bobPrivRes = await testSearch(
-      { body: { query: '机密代号指南', chatType: 'private', senderId: 'bob', topK: 10 } },
+      { body: { query: '机密代号指南', scopeKey: 'qq:private:bob', topK: 10 } },
       {},
     );
     const bobPrivText = bobPrivRes.hits.map((h: any) => h.content).join('\n');
@@ -679,7 +680,7 @@ describe('ext-knowledge-base plugin', () => {
     expect(okRes.title).toBe('GraphQL 爬虫指南');
     expect(okRes.url).toBe('https://docs.example.com/guide.html');
 
-    const hitRes = await testSearch({ body: { query: 'GraphQL 分页游标限流', chatType: 'group', groupId: '1', senderId: 'u1' } }, {});
+    const hitRes = await testSearch({ body: { query: 'GraphQL 分页游标限流', scopeKey: 'qq:group:1' } }, {});
     expect(hitRes.hits).toHaveLength(1);
     expect(hitRes.hits[0].content).toContain('使用分页游标 & 限流策略安全抓取公开接口');
     expect(hitRes.hits[0].content).not.toContain('<script>');
@@ -698,7 +699,7 @@ describe('ext-knowledge-base plugin', () => {
     expect(up1.ok).toBe(true);
     expect(up1.pendingCount).toBe(up1.chunkCount);
     const s1 = await noVecEnv.routes.get('POST /test-search')!(
-      { body: { query: '中文分词检索', chatType: 'group', groupId: '1', senderId: 'u1' } },
+      { body: { query: '中文分词检索', scopeKey: 'qq:group:1' } },
       {},
     );
     expect(s1.usedVector).toBe(false);
@@ -715,7 +716,7 @@ describe('ext-knowledge-base plugin', () => {
     expect(up2.embeddedCount).toBe(0);
     expect(up2.pendingCount).toBe(1);
     const s2 = await failEnv.routes.get('POST /test-search')!(
-      { body: { query: '关键词命中', chatType: 'group', groupId: '1', senderId: 'u1' } },
+      { body: { query: '关键词命中', scopeKey: 'qq:group:1' } },
       {},
     );
     expect(s2.usedVector).toBe(false);
@@ -734,7 +735,7 @@ describe('ext-knowledge-base plugin', () => {
 
       // Search triggered right after dimension change degrades to FTS5 while rebuilding
       const duringRebuild = await switchEnv.routes.get('POST /test-search')!(
-        { body: { query: 'Docker 微服务端口', chatType: 'group', groupId: '1', senderId: 'u1' } },
+        { body: { query: 'Docker 微服务端口', scopeKey: 'qq:group:1' } },
         {},
       );
       expect(duringRebuild.usedVector).toBe(false);
@@ -744,7 +745,7 @@ describe('ext-knowledge-base plugin', () => {
       await new Promise((r) => setTimeout(r, 150));
       switchEnv.setEmbedDelay(0);
       const afterRebuild = await switchEnv.routes.get('POST /test-search')!(
-        { body: { query: 'Docker 微服务端口', chatType: 'group', groupId: '1', senderId: 'u1' } },
+        { body: { query: 'Docker 微服务端口', scopeKey: 'qq:group:1' } },
         {},
       );
       expect(afterRebuild.usedVector).toBe(true);
@@ -765,7 +766,7 @@ describe('ext-knowledge-base plugin', () => {
     const chunksRoute = routes.get('GET /docs/:id/chunks')!;
 
     const publicBase = await createBase({ body: { name: '公开手册', visibility: 'public' } }, {});
-    const privateBase = await createBase({ body: { name: '私密手册', visibility: 'private', scopeKey: 'private:u1' } }, {});
+    const privateBase = await createBase({ body: { name: '私密手册', visibility: 'private', scopeKey: 'qq:private:u1' } }, {});
     const publicDoc = await upload(
       { body: { baseId: publicBase.id, title: '公开部署.md', content: '公开部署端口是 8080，Nginx 负责反向代理。' } },
       {},
@@ -804,12 +805,12 @@ describe('ext-knowledge-base plugin', () => {
     expect(missingBody).toContain('文档不存在');
   });
 
-  it('v2.1.6: 归一化完整 qq:group scope，且 global 允许公共库分块', async () => {
+  it('保留完整 v2 scope，且 global 允许公共库分块', async () => {
     const { routes } = await setupEnv({ pluginConfig: { chunkSize: 80, chunkOverlap: 10, topK: 4 } });
     const created = await routes.get('POST /bases')!({
       body: { name: '群规', visibility: 'group_shared', scopeKey: 'qq:group:123' },
     }, {});
-    expect((created as { base: { scope_key: string } }).base.scope_key).toBe('group:123');
+    expect((created as { base: { scope_key: string } }).base.scope_key).toBe('qq:group:123');
 
     const publicBase = await routes.get('POST /bases')!({ body: { name: '公共', visibility: 'public' } }, {});
     const doc = await routes.get('POST /upload')!({
@@ -827,6 +828,80 @@ describe('ext-knowledge-base plugin', () => {
       { writeHead(code: number) { status = code; }, end() {} },
     );
     expect(status).toBe(400);
+  });
+
+  it('rejects v1 and malformed scopes at both KB creation and preview APIs', async () => {
+    const { routes } = await setupEnv({ disableVec: true });
+    const create = routes.get('POST /bases')!;
+    for (const scopeKey of ['group:123', '123', 'qq:group:', 'qq:group:bad value', 'qq:private:123']) {
+      await expect(create({ body: { name: 'Invalid', visibility: 'group_shared', scopeKey } }, {})).rejects.toThrow(/scopeKey/);
+    }
+    await expect(create({ body: { name: 'Legacy', visibility: 'group_shared', groupId: '123' } }, {})).rejects.toThrow(/scopeKey/);
+    await expect(create({ body: { name: 'Invalid public', visibility: 'public', scopeKey: 'group:123' } }, {})).rejects.toThrow(/global/);
+    for (const endpoint of ['POST /search', 'POST /test-search']) {
+      for (const scopeKey of ['group:123', 'private:alice', 'qq:group:bad value', '']) {
+        await expect(routes.get(endpoint)!({ body: { scopeKey, query: '知识库' } }, {})).rejects.toThrow(/scopeKey/);
+      }
+    }
+  });
+
+  it('isolates matching QQ/web targets and authorizes memberships using the event actor', async () => {
+    const { ctx, routes, storage } = await setupEnv({ disableVec: true });
+    const create = routes.get('POST /bases')!;
+    for (const scopeKey of ['qq:group:100', 'web:group:100', 'qq:private:session', 'web:private:session']) {
+      const base = await create({ body: { name: scopeKey, visibility: scopeKey.includes(':group:') ? 'group_shared' : 'private', scopeKey } }, {});
+      await routes.get('POST /upload')!({ body: { baseId: base.id, title: scopeKey, content: `作用域隔离知识库 ${scopeKey}` } }, {});
+    }
+    storage.db.exec(`CREATE TABLE IF NOT EXISTS member_aliases (
+      uid TEXT, scope_key TEXT, alias TEXT, visibility TEXT, first_seen INTEGER, last_seen INTEGER
+    )`);
+    storage.db.prepare("INSERT INTO member_aliases VALUES (?, ?, ?, 'group_shared', ?, ?)")
+      .run('actor', 'qq:group:100', 'member', Date.now(), Date.now());
+    const event = {
+      ...makeEvent({ chatType: 'private', senderId: 'actor', text: '知识库' }),
+      platform: 'webchat',
+      sessionId: 'private:unrelated',
+      scopeKey: 'qq:private:session' as ScopeKey,
+    };
+    const result = String(await ctx.pipeline.invokeTool('search_knowledge_base', { query: '作用域隔离知识库', topK: 10 }, event));
+    expect(result).toContain('qq:private:session');
+    expect(result).toContain('qq:group:100');
+    expect(result).not.toContain('web:private:session');
+    expect(result).not.toContain('web:group:100');
+    storage.db.prepare('DELETE FROM member_aliases WHERE uid=?').run('actor');
+    const revoked = String(await ctx.pipeline.invokeTool('search_knowledge_base', { query: '作用域隔离知识库', topK: 10 }, event));
+    expect(revoked).not.toContain('qq:group:100');
+    const web = await routes.get('POST /test-search')!({ body: { scopeKey: 'web:group:100', query: '作用域隔离知识库', topK: 10 } }, {});
+    expect(web.hits.map((hit: { scopeKey: string }) => hit.scopeKey)).toEqual(['web:group:100']);
+  });
+
+  it('keeps legacy and inconsistent public data inert in searches and chunk previews', async () => {
+    const { ctx, routes, storage } = await setupEnv();
+    const create = routes.get('POST /bases')!;
+    const upload = routes.get('POST /upload')!;
+    const legacy = await create({ body: { name: 'Legacy', visibility: 'public' } }, {});
+    const legacyDoc = await upload({ body: { baseId: legacy.id, title: 'Legacy', content: '旧库机密检索 SHOULD_STAY_HIDDEN' } }, {});
+    storage.db.prepare('UPDATE kb_bases SET scope_key=? WHERE id=?').run('group:100', legacy.id);
+    storage.db.prepare('UPDATE kb_chunks SET scope_key=? WHERE base_id=?').run('group:100', legacy.id);
+    const invalidChunkBase = await create({ body: { name: 'Invalid chunk', visibility: 'public' } }, {});
+    const invalidDoc = await upload({ body: { baseId: invalidChunkBase.id, title: 'Invalid chunk', content: '旧库机密检索 CHUNK_STAYS_HIDDEN' } }, {});
+    storage.db.prepare('UPDATE kb_chunks SET scope_key=? WHERE base_id=?').run('private:alice', invalidChunkBase.id);
+    const search = routes.get('POST /search')!;
+    for (const scopeKey of ['global', 'qq:group:100', 'web:private:alice']) {
+      const result = await search({ body: { scopeKey, query: '旧库机密检索', topK: 10 } }, {});
+      expect(result.hits).toEqual([]);
+    }
+    const tool = String(await ctx.pipeline.invokeTool('search_knowledge_base', { query: '旧库机密检索' }, {
+      ...makeEvent({ chatType: 'group', groupId: '100', senderId: 'alice', text: '知识库' }),
+      scopeKey: 'group:100' as ScopeKey,
+    }));
+    expect(tool).not.toContain('SHOULD_STAY_HIDDEN');
+    expect(tool).not.toContain('CHUNK_STAYS_HIDDEN');
+    await expect(upload({ body: { baseId: legacy.id, title: 'Rejected', content: '新内容' } }, {})).rejects.toThrow(/作用域无效/);
+    await expect(routes.get('GET /docs/:id/chunks')!({ params: { id: String(legacyDoc.docId) }, query: { scopeKey: 'global' } }, {})).rejects.toThrow();
+    const chunks = await routes.get('GET /docs/:id/chunks')!({ params: { id: String(invalidDoc.docId) }, query: { scopeKey: 'global' } }, {});
+    expect(chunks.chunks).toEqual([]);
+    expect(storage.db.prepare('SELECT scope_key FROM kb_bases WHERE id=?').get(legacy.id)).toEqual({ scope_key: 'group:100' });
   });
 
   it('v2.1.6: 单文档 2MB 上限、同库完全相同内容去重、DELETE /docs/:id 级联', async () => {
@@ -942,7 +1017,7 @@ describe('ext-knowledge-base plugin', () => {
     await routes.get('POST /upload')!({ body: { baseId: baseB.id, title: 'B.md', content: duplicate } }, {});
 
     const result = await routes.get('POST /test-search')!(
-      { body: { query: '跨库相同正文去重', chatType: 'group', groupId: '1', senderId: 'u1', topK: 6 } },
+      { body: { query: '跨库相同正文去重', scopeKey: 'qq:group:1', topK: 6 } },
       {},
     );
     expect(result.hits.filter((hit: { content: string }) => hit.content === duplicate)).toHaveLength(1);
@@ -983,7 +1058,7 @@ describe('ext-knowledge-base plugin', () => {
     vi.stubGlobal('fetch', fetchSpy);
 
     const result = await routes.get('POST /test-search')!(
-      { body: { query: '部署流程端口', chatType: 'group', groupId: '1', senderId: 'u1', topK: 4 } },
+      { body: { query: '部署流程端口', scopeKey: 'qq:group:1', topK: 4 } },
       {},
     );
     expect(result.reranked).toBe(true);
@@ -1019,11 +1094,11 @@ describe('ext-knowledge-base plugin', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     const first = await routes.get('POST /test-search')!(
-      { body: { query: '熔断测试网关', chatType: 'group', groupId: '1', senderId: 'u1' } },
+      { body: { query: '熔断测试网关', scopeKey: 'qq:group:1' } },
       {},
     );
     const second = await routes.get('POST /test-search')!(
-      { body: { query: '熔断测试网关', chatType: 'group', groupId: '1', senderId: 'u1' } },
+      { body: { query: '熔断测试网关', scopeKey: 'qq:group:1' } },
       {},
     );
 

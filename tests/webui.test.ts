@@ -1324,6 +1324,10 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     // 缺失/非法字段一律 400，不落盘。
     for (const bad of [
       {},
+      { id: 'my-src', protocol: 'openai', baseUrl: 'https://api.example.com/v1' },
+      { source: null },
+      { source: [] },
+      { source: { id: 'my-src', protocol: 'openai', baseUrl: 'https://api.example.com/v1' }, enabled: true },
       { source: { id: '', protocol: 'openai', baseUrl: 'https://api.example.com/v1' } },
       { source: { id: 'my-src', protocol: 'openai', baseUrl: 'ftp://nope' } },
       { source: { id: 'my-src', protocol: 'builtin', baseUrl: 'https://api.example.com/v1' } },
@@ -1346,6 +1350,16 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       }),
     });
     expect(createRes.status).toBe(200);
+    expect(reloadCalls).toBe(1);
+
+    for (const bad of [{ enabled: false }, { source: null }, { source: [] }, { source: { enabled: false }, enabled: true }]) {
+      const res = await fetch(`${baseUrl}/api/models/sources/my-src`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify(bad),
+      });
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+    }
     expect(reloadCalls).toBe(1);
 
     const updateRes = await fetch(`${baseUrl}/api/models/sources/my-src`, {
@@ -3579,14 +3593,16 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(fs.existsSync(path.join(snapDir, SNAPSHOT_COMPLETE_MARKER))).toBe(true);
     expect(fs.readdirSync(path.join(historyDir, 'atomic-ext')).some((n) => n.endsWith('.partial'))).toBe(false);
 
-    // 半拷贝残骸：`.partial` 目录即便含 index.ts 也不算；无完成标记且无 index.ts 的目录也不算
+    // 半拷贝残骸和缺少完成标记的目录均不能作为可用快照。
     const partialDir = path.join(historyDir, 'atomic-ext', '3000-01-01T00-00-00-000Z.partial');
     fs.mkdirSync(partialDir, { recursive: true });
     fs.writeFileSync(path.join(partialDir, 'index.ts'), 'half-copied', 'utf8');
     const incompleteDir = path.join(historyDir, 'atomic-ext', '2999-01-01T00-00-00-000Z');
     fs.mkdirSync(incompleteDir, { recursive: true });
-    fs.writeFileSync(path.join(incompleteDir, 'junk.txt'), 'junk', 'utf8');
+    fs.writeFileSync(path.join(incompleteDir, 'index.ts'), 'half-copied', 'utf8');
     expect(listPluginSnapshots(historyDir, 'atomic-ext/index.ts')).toEqual([ts]);
+    expect(() => restorePluginSnapshot(pluginsDir, historyDir, 'atomic-ext/index.ts', path.basename(incompleteDir)))
+      .toThrow(/not found/);
 
     // 回滚拷贝失败：现目录必须原样保留（不得先 rm），错误必须上抛
     fs.writeFileSync(path.join(pluginDir, 'helper.ts'), 'export const helper = "v2";\n', 'utf8');

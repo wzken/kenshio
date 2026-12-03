@@ -9,12 +9,11 @@ import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import * as webuiPlugin from '../src/plugins/webui/index.ts';
 import type { PluginManagerServiceImpl } from '../src/plugins/webui/plugin-manager.ts';
 import {
-  assertSafePluginFile,
   createPluginSnapshot,
   listPluginSnapshots,
-  pluginIdOfSafeFile,
   restorePluginSnapshot,
 } from '../src/plugins/webui/plugin-utils.ts';
+import { assertSafePluginFile, pluginIdOfSafeFile } from '../src/plugins/webui/plugin-targets.ts';
 
 /**
  * 目录形态插件（`plugins/<id>/index.ts` + 同目录子模块）。

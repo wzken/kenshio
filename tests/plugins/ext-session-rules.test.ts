@@ -64,6 +64,10 @@ class RecordingLlm extends Service implements LlmService {
 }
 
 describe('ext-session-rules plugin', () => {
+  it('exposes no obsolete plugin rate-limit settings', () => {
+    expect(extSessionRules.schema.fields).toEqual({});
+  });
+
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {

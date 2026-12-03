@@ -9,12 +9,7 @@ import type {
   UnifiedMessageEvent,
 } from '../../contracts.ts';
 
-/**
- * @deprecated v2.1.1 起引用正文改为 TurnRunner 门控后按需解析；
- * 保留导出仅为兼容旧调用方，归一化不再使用。
- */
-export const MAX_QUOTE_DEPTH = 4;
-export const MAX_QUOTE_IMAGES = 8;
+const MAX_IMAGES_PER_MESSAGE = 8;
 export const MAX_AUDIO_PER_MESSAGE = 2;
 const MAX_AUDIO_REF_BYTES = 15 * 1024 * 1024;
 
@@ -499,7 +494,7 @@ export async function normalizeOneBotMessage(params: {
   const text = [extractTextFromSegments(segments), extractRichTextFromSegments(segments, selfId)]
     .filter(Boolean)
     .join(' ');
-  const images = extractImagesFromSegments(segments, MAX_QUOTE_IMAGES);
+  const images = extractImagesFromSegments(segments, MAX_IMAGES_PER_MESSAGE);
   const audios = collectAudioMedia(segments, params.getRecord);
   const mentionsAll = segments.some(
     (seg) => seg.type === 'at' && String(seg.data.qq ?? '').trim() === 'all',

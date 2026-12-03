@@ -339,13 +339,8 @@ export interface TurnTraceRecord {
 }
 
 export interface ReplayOptions {
-  /**
-   * 精确源轨迹 ID（`turn_traces.id`）。提供时必须命中该行，
-   * 修复旧实现按 `impulse_id + started_at DESC` 取"最新"导致分叉链自我漂移的问题。
-   */
-  traceId?: string;
-  /** 兼容旧调用：按 impulse_id 取最新轨迹；有 traceId 时忽略。 */
-  impulseId?: string;
+  /** 精确源轨迹 ID（`turn_traces.id`）。 */
+  traceId: string;
   fork?: boolean;
   overrides?: {
     text?: string;

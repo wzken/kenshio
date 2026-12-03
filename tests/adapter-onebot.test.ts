@@ -19,7 +19,6 @@ import * as onebotPlugin from '../src/plugins/adapter-onebot/index.ts';
 import {
   buildOneBotSendRequest,
   normalizeOneBotMessage,
-  MAX_QUOTE_IMAGES,
   normalizeOneBotNotice,
   parseSegments,
   resolveForwardFromRaw,
