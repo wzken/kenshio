@@ -26,29 +26,33 @@ docker build --target full -t kenshio/bot:full .
 
 ## 2. 运行前准备
 
-仓库提供三份 Compose 配置与配套模板（均共用 `./data`、`./plugins`、`kenshio-core` 与 `kenshio-workspaces`，可随时无损互切）：
+仓库提供三档专用 Compose 配置及默认兼容入口（均共用 `./data`、`./plugins`、`kenshio-core` 与 `kenshio-workspaces`，可随时无损互切）：
 
 | 文件 | 配套模板 | 形态 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `docker-compose.full.yml` | `.env.full.example` | Full 完整版 | 内置 `bge-m3-q8` 权重 + Python 数据/图表/文档解析库与中文字体 + 内置 Linux 沙箱 + 可选 `--profile sidecar` |
-| `docker-compose.slim.yml` | `.env.slim.example` | Slim 轻量版 | 跳过 ~570 MB `bge-m3` 权重与重型 Python 库/字体（`mem_limit: 1g`），极速构建，适合低配机或外部 Embedding API |
-| `docker-compose.yml` | `.env.example` | 兼容默认入口 | 默认按 Full 构建，可通过 `.env` 切换 `KENSHIO_BOT_TARGET` 与 `INSTALL_SANDBOX_PY` |
+| `docker-compose.full.yml` | `.env.full.example` | Full 完整版（双容器） | `bot` + 独立 Docker `sandbox` Sidecar 默认同时启动；含 `bge-m3-q8` + Python 图表/文档库与中文字体，需配置 `KENSHIO_SANDBOX_TOKEN` |
+| `docker-compose.standard.yml` | `.env.standard.example` | Standard 中位版（单容器全功能） | 仅启动 `bot` 单容器（无独立 Docker Sidecar）；保留 `bge-m3-q8` + Python 图表/文档库与中文字体 + 内置 Linux Landlock/seccomp 沙箱 |
+| `docker-compose.slim.yml` | `.env.slim.example` | Slim 轻量版（单容器精简） | 跳过 ~570 MB `bge-m3` 权重与重型 Python 库/字体（`mem_limit: 1g`），极速构建，适合低配机或外部 Embedding API |
+| `docker-compose.yml` | `.env.example` | 兼容默认入口 | 默认单容器 full 构建，可通过 `.env` 切换 `KENSHIO_BOT_TARGET`、`INSTALL_SANDBOX_PY` 或 `--profile sidecar` |
 
 > 需要让 AI 代理自动完成环境探测、国内镜像源加速、部署与验收时，请直接让其阅读并执行 [AI 自动化 Docker 部署手册](./deploy-ai.md)。
 
-根文件系统是只读的。Bot 挂载宿主 `data/`、`plugins/`，并单独挂载 `kenshio-core` 和 `kenshio-workspaces` 命名卷。Linux 宿主使用以下三条命令启动（Full 或 Slim 任选其一）：
+根文件系统是只读的。Bot 挂载宿主 `data/`、`plugins/`，并单独挂载 `kenshio-core` 和 `kenshio-workspaces` 命名卷。Linux 宿主按所需档位执行：
 
 ```bash
-# Full 完整版
-cp .env.full.example .env
 mkdir -p data plugins
 sudo chown -R 1000:1000 data plugins
-DOCKER_BUILDKIT=1 docker compose -f docker-compose.full.yml up -d --build
 
-# Slim 轻量版
+# Full 完整版（bot + 独立 Docker sandbox 双容器；先在 .env 填入随机 KENSHIO_SANDBOX_TOKEN）
+cp .env.full.example .env
+DOCKER_BUILDKIT=1 docker compose -f docker-compose.full.yml up -d --build --wait
+
+# Standard 中位版（单容器全功能：bge-m3 + 图表/文档库 + 内置沙箱，无独立 Docker 沙盒）
+cp .env.standard.example .env
+DOCKER_BUILDKIT=1 docker compose -f docker-compose.standard.yml up -d --build
+
+# Slim 轻量版（单容器精简：无内置 bge-m3 与重型 Python 库）
 cp .env.slim.example .env
-mkdir -p data plugins
-sudo chown -R 1000:1000 data plugins
 DOCKER_BUILDKIT=1 docker compose -f docker-compose.slim.yml up -d --build
 ```
 

@@ -1,0 +1,60 @@
+# Kenshio Standard 中位版 Docker 部署配置（单容器全功能，无独立 Docker Sidecar 沙盒）
+#
+# 包含能力：
+#   - 镜像内置 Xenova/bge-m3 q8 本地向量模型（/app/models/bge-m3-q8，约 570 MB）
+#   - 预装内置沙箱 Python 数据/图表/文档解析库（matplotlib/pandas/openpyxl/pypdf/python-docx/EbookLib）与中文字体
+#   - 默认启用内置 Linux Landlock + seccomp 单容器沙箱（要求 Linux 内核 >= 5.13 与 Docker >= 23）
+#   - 不包含独立 Docker Sidecar 沙盒容器（仅启动单个 bot 容器，无需配置 KENSHIO_SANDBOX_TOKEN）
+#
+# 快速启动（Linux）：
+#   cp .env.standard.example .env
+#   mkdir -p data plugins && sudo chown -R 1000:1000 data plugins
+#   DOCKER_BUILDKIT=1 docker compose -f docker-compose.standard.yml up -d --build
+#
+# 完整 AI 自动化部署指引见 docs/deploy-ai.md
+
+services:
+  bot:
+    build:
+      context: .
+      target: full
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+        KENSHIO_MODEL_MIRROR: ${KENSHIO_MODEL_MIRROR:-https://huggingface.co}
+        INSTALL_SANDBOX_PY: "true"
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+    image: kenshio/bot:full
+    init: true
+    read_only: true
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    restart: on-failure               # 退出码 0 视为正常关机，不再拉起
+    stop_grace_period: 20s
+    mem_limit: 2g
+    tmpfs: [/tmp]
+    environment:
+      KENSHIO_WEBUI_PASSWORD: ${KENSHIO_WEBUI_PASSWORD:-}
+      KENSHIO_WEBUI_HOST: ${KENSHIO_WEBUI_HOST:-0.0.0.0}
+      KENSHIO_WEBUI_PORT: ${KENSHIO_WEBUI_PORT:-}
+      KENSHIO_WEBUI_TRUSTED_HOSTS: ${KENSHIO_WEBUI_TRUSTED_HOSTS:-}
+      KENSHIO_BOOT_STATE_PATH: ${KENSHIO_BOOT_STATE_PATH:-/app/core/.boot-state.json}
+      KENSHIO_SAFE_MODE: ${KENSHIO_SAFE_MODE:-}
+      KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}
+      KENSHIO_LOCAL_SANDBOX: ${KENSHIO_LOCAL_SANDBOX:-1}
+      KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-}
+      KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}
+    volumes:
+      - ./data:/app/data
+      - kenshio-workspaces:/app/data/workspaces
+      - ./plugins:/app/plugins
+      - kenshio-core:/app/core
+    ports:
+      - "${KENSHIO_HOST_PORT:-5340}:5340"   # WebUI / Studio
+      # adapter-onebot 默认 reverse 模式监听 6199；NapCat 以 ws client 连宿主 <宿主IP>:6199/ws
+      - "${KENSHIO_ONEBOT_PORT:-6199}:6199"
+
+volumes:
+  kenshio-core:
+  kenshio-workspaces:

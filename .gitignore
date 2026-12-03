@@ -17,6 +17,7 @@ dist/
 .env.*
 !.env.example
 !.env.full.example
+!.env.standard.example
 !.env.slim.example
 *.pem
 *.key

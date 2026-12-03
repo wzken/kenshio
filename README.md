@@ -103,22 +103,30 @@ KENSHIO_WEBUI_PASSWORD=your-admin-password npm start
 
 ### Docker 生产部署
 
-仓库内置 **Full 完整版**（`docker-compose.full.yml` + `.env.full.example`）与 **Slim 轻量版**（`docker-compose.slim.yml` + `.env.slim.example`）两套独立配置，同时保留默认 `docker-compose.yml` 兼容入口；两者共享数据卷，可随时无损互切。
+仓库内置三档独立 Docker 配置，同时保留默认 `docker-compose.yml` 兼容入口；所有档位共享数据卷，可随时无损互切：
+
+- **Full 完整版（双容器）**：`docker-compose.full.yml` + `.env.full.example`（`bge-m3-q8` + 图表/文档库 + 默认同时拉起独立无公网 Docker `sandbox` Sidecar 容器）
+- **Standard 中位版（单容器全功能）**：`docker-compose.standard.yml` + `.env.standard.example`（保留 `bge-m3-q8` + 图表/文档库 + 内置 Linux 单容器沙箱，不含独立 Docker Sidecar 沙盒容器）
+- **Slim 轻量版（单容器精简）**：`docker-compose.slim.yml` + `.env.slim.example`（跳过 ~570 MB `bge-m3` 权重与重型 Python 库/字体，`mem_limit: 1g`）
 
 ```bash
 mkdir -p data plugins
 sudo chown -R 1000:1000 data plugins
 
-# Full 完整版（内置 bge-m3-q8 权重 + 图表/文档解析 Python 库 + 中文字体 + 内置 Linux 沙箱）
+# Full 完整版（双容器；需在 .env 填入随机 KENSHIO_SANDBOX_TOKEN）
 cp .env.full.example .env
-DOCKER_BUILDKIT=1 docker compose -f docker-compose.full.yml up -d --build
+DOCKER_BUILDKIT=1 docker compose -f docker-compose.full.yml up -d --build --wait
 
-# Slim 轻量版（跳过 ~570 MB 权重与重型 Python 库/字体，构建更快、内存上限 1g）
+# Standard 中位版（单容器全功能，无独立 Docker 沙盒）
+cp .env.standard.example .env
+DOCKER_BUILDKIT=1 docker compose -f docker-compose.standard.yml up -d --build
+
+# Slim 轻量版（单容器精简）
 cp .env.slim.example .env
 DOCKER_BUILDKIT=1 docker compose -f docker-compose.slim.yml up -d --build
 ```
 
-在 `http://localhost:5340` 打开控制台，通过 `docker compose -f <配置文件> logs bot` 查看首次启动生成的随机密码。内置执行的 Linux 内核要求与可选 Sidecar 见 [容器部署指南](./docs/container.md)；交由 AI 编程/运维代理自动部署时，请让其遵循 [AI 自动化部署手册](./docs/deploy-ai.md)。
+在 `http://localhost:5340` 打开控制台，通过 `docker compose -f <配置文件> logs bot` 查看首次启动生成的随机密码。内置执行的 Linux 内核要求与 Sidecar 原理见 [容器部署指南](./docs/container.md)；交由 AI 编程/运维代理自动部署时，请让其遵循 [AI 自动化部署手册](./docs/deploy-ai.md)。
 
 本体 Release 打包（生成根级 `src/` + `public/` 的 ZIP 与 `release.json`）：
 
@@ -158,10 +166,12 @@ kenshio/
 ├── Dockerfile                 # slim / full 多阶段生产镜像（lockHash、健康检查）
 ├── docker/entrypoint.sh       # 容器入口（可写卷校验、空 plugins 卷播种）
 ├── docker/sandbox/            # Sidecar 镜像 + 零依赖执行器（Python/Bash、断网、非 root）
-├── docker-compose.yml         # 默认 Compose 配置（兼容入口，默认 full）
-├── docker-compose.full.yml    # Full 完整版部署配置（含 bge-m3 + 图表/文档库 + 可选 sidecar）
-├── docker-compose.slim.yml    # Slim 轻量版部署配置（跳过模型与重型 Python 库，低内存极速构建）
+├── docker-compose.yml         # 默认 Compose 配置（兼容入口，默认 full 单容器）
+├── docker-compose.full.yml    # Full 完整版配置（bot + 独立 Docker sandbox 双容器）
+├── docker-compose.standard.yml# Standard 中位版配置（单容器全功能：bge-m3 + 图表/文档库 + 内置沙箱）
+├── docker-compose.slim.yml    # Slim 轻量版配置（单容器精简：跳过模型与重型 Python 库）
 ├── .env.full.example          # Full 完整版环境变量模板
+├── .env.standard.example      # Standard 中位版环境变量模板
 ├── .env.slim.example          # Slim 轻量版环境变量模板
 ├── scripts/                   # 门禁 / 契约生成 / 评估 / 发布脚本
 ├── src/

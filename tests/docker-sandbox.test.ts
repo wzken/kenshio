@@ -115,24 +115,40 @@ describe('Docker sandbox isolation configuration', () => {
     expect(sandbox).toContain('PIP_INDEX_URL: ${PIP_INDEX_URL:-}');
   });
 
-  it('ships dedicated Full and Slim Docker compose presets with env templates and AI deploy guide', () => {
+  it('ships dedicated Full, Standard, and Slim Docker compose presets with env templates and AI deploy guide', () => {
     const fullCompose = fs.readFileSync(new URL('../docker-compose.full.yml', import.meta.url), 'utf8');
+    const standardCompose = fs.readFileSync(new URL('../docker-compose.standard.yml', import.meta.url), 'utf8');
     const slimCompose = fs.readFileSync(new URL('../docker-compose.slim.yml', import.meta.url), 'utf8');
     const fullEnv = fs.readFileSync(new URL('../.env.full.example', import.meta.url), 'utf8');
+    const standardEnv = fs.readFileSync(new URL('../.env.standard.example', import.meta.url), 'utf8');
     const slimEnv = fs.readFileSync(new URL('../.env.slim.example', import.meta.url), 'utf8');
     const deployAiDoc = fs.readFileSync(new URL('../docs/deploy-ai.md', import.meta.url), 'utf8');
 
     const fullBot = fullCompose.slice(0, fullCompose.indexOf('\n  sandbox:'));
     const fullSandbox = fullCompose.slice(fullCompose.indexOf('\n  sandbox:'), fullCompose.indexOf('\nnetworks:'));
 
-    // Full preset: target full + Python data/doc libs + baked bge-m3 + optional sidecar
+    // Full preset: dual-container bot + sandbox enabled by default (no sidecar profile gate)
     expect(fullBot).toMatch(/target:\s*full/);
     expect(fullBot).toContain('INSTALL_SANDBOX_PY: "true"');
     expect(fullBot).toContain('image: kenshio/bot:full');
     expect(fullBot).toContain('KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}');
+    expect(fullBot).toContain('KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-http://sandbox:8080}');
+    expect(fullBot).toMatch(/KENSHIO_SANDBOX_TOKEN:\s*\$\{KENSHIO_SANDBOX_TOKEN:\?/);
+    expect(fullBot).toMatch(/depends_on:\s+sandbox:\s+condition:\s*service_healthy/);
     expect(fullBot).toContain('mem_limit: 2g');
-    expect(fullSandbox).toContain('profiles: [sidecar]');
+    expect(fullSandbox).not.toContain('profiles:');
+    expect(fullSandbox).toMatch(/SANDBOX_TOKEN:\s*\$\{KENSHIO_SANDBOX_TOKEN:\?/);
     expect(fullCompose).toMatch(/^  sandbox_net:\s+driver: bridge\s+internal: true/m);
+
+    // Standard preset: single-container full (bge-m3 + Python data/doc libs + built-in local sandbox, NO Docker sidecar)
+    expect(standardCompose).toMatch(/target:\s*full/);
+    expect(standardCompose).toContain('INSTALL_SANDBOX_PY: "true"');
+    expect(standardCompose).toContain('image: kenshio/bot:full');
+    expect(standardCompose).toContain('KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}');
+    expect(standardCompose).toContain('KENSHIO_LOCAL_SANDBOX: ${KENSHIO_LOCAL_SANDBOX:-1}');
+    expect(standardCompose).toContain('mem_limit: 2g');
+    expect(standardCompose).not.toMatch(/^\s+sandbox:/m);
+    expect(standardCompose).not.toContain('sandbox_net');
 
     // Slim preset: target slim + skip heavy Python libs + no forced baked bge-m3 dir + lower mem_limit
     expect(slimCompose).toMatch(/target:\s*slim/);
@@ -141,9 +157,10 @@ describe('Docker sandbox isolation configuration', () => {
     expect(slimCompose).toContain('KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-}');
     expect(slimCompose).toContain('mem_limit: 1g');
     expect(slimCompose).not.toContain('/app/models/bge-m3-q8');
+    expect(slimCompose).not.toMatch(/^\s+sandbox:/m);
 
-    // Both presets keep strict non-root read-only hardening and shared volumes for lossless switching
-    for (const botSection of [fullBot, slimCompose]) {
+    // All three presets keep strict non-root read-only hardening and shared volumes for lossless switching
+    for (const botSection of [fullBot, standardCompose, slimCompose]) {
       expect(botSection).toContain('user: "1000:1000"');
       expect(botSection).toContain('read_only: true');
       expect(botSection).toContain('no-new-privileges:true');
@@ -157,9 +174,14 @@ describe('Docker sandbox isolation configuration', () => {
 
     // Env templates & AI deploy runbook stay aligned
     expect(fullEnv).toContain('docker-compose.full.yml');
+    expect(fullEnv).toContain('KENSHIO_SANDBOX_URL=http://sandbox:8080');
     expect(fullEnv).toContain('KENSHIO_MODEL_MIRROR');
+    expect(standardEnv).toContain('docker-compose.standard.yml');
+    expect(standardEnv).toContain('KENSHIO_MODEL_MIRROR');
+    expect(standardEnv).not.toContain('KENSHIO_SANDBOX_TOKEN');
     expect(slimEnv).toContain('docker-compose.slim.yml');
     expect(deployAiDoc).toContain('docker-compose.full.yml');
+    expect(deployAiDoc).toContain('docker-compose.standard.yml');
     expect(deployAiDoc).toContain('docker-compose.slim.yml');
     expect(deployAiDoc).toContain('--local-probe');
     expect(deployAiDoc).toContain('KENSHIO_WEBUI_TRUSTED_HOSTS');

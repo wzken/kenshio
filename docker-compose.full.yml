@@ -1,13 +1,14 @@
-# Kenshio Full Docker 部署配置（单容器开箱即用 + 可选独立 Sidecar）
+# Kenshio Full 完整版 Docker 部署配置（bot + 独立 Docker Sidecar 沙盒双容器）
 #
 # 包含能力：
 #   - 镜像内置 Xenova/bge-m3 q8 本地向量模型（/app/models/bge-m3-q8，约 570 MB）
-#   - 预装内置沙箱 Python 数据/图表/文档解析库（matplotlib/pandas/openpyxl/pypdf/python-docx/EbookLib）与中文字体
-#   - 默认启用内置 Linux Landlock + seccomp 沙箱（要求 Linux 内核 >= 5.13 与 Docker >= 23）
-#   - 可通过 --profile sidecar 按需启用独立沙箱容器
+#   - 预装 Python 数据/图表/文档解析库与中文字体
+#   - 默认同时拉起独立无公网 Sidecar 沙盒容器（sandbox），跨容器 UID/ACL + seccomp 强隔离
+#   - 如只需单容器全功能（保留 bge-m3 与内置单容器沙盒、不要独立 Docker 沙盒），请改用 docker-compose.standard.yml
 #
 # 快速启动（Linux）：
 #   cp .env.full.example .env
+#   # 在 .env 中填入随机 KENSHIO_SANDBOX_TOKEN（可用 openssl rand -hex 32 生成）
 #   mkdir -p data plugins && sudo chown -R 1000:1000 data plugins
 #   DOCKER_BUILDKIT=1 docker compose -f docker-compose.full.yml up -d --build
 #
@@ -30,6 +31,9 @@ services:
     user: "1000:1000"
     security_opt:
       - no-new-privileges:true
+    depends_on:
+      sandbox:
+        condition: service_healthy
     restart: on-failure               # 退出码 0 视为正常关机，不再拉起
     stop_grace_period: 20s
     mem_limit: 2g
@@ -43,8 +47,8 @@ services:
       KENSHIO_SAFE_MODE: ${KENSHIO_SAFE_MODE:-}
       KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}
       KENSHIO_LOCAL_SANDBOX: ${KENSHIO_LOCAL_SANDBOX:-1}
-      KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-}
-      KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}
+      KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-http://sandbox:8080}
+      KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:?请在 .env 中配置 KENSHIO_SANDBOX_TOKEN（可用 openssl rand -hex 32 生成）}
     volumes:
       - ./data:/app/data
       - kenshio-workspaces:/app/data/workspaces
@@ -59,9 +63,8 @@ services:
       # 与 sandbox 共享的隔离内网：只用于 http://sandbox:8080，不提供公网出口。
       - sandbox_net
 
-  # 可选独立 Sidecar（使用 --profile sidecar 启动，并配置 KENSHIO_SANDBOX_URL 与 KENSHIO_SANDBOX_TOKEN）
+  # 默认拉起的独立 Docker 沙盒容器（无公网出口、独立 UID/ACL 降权、seccomp 禁网）
   sandbox:
-    profiles: [sidecar]
     build:
       context: ./docker/sandbox
       dockerfile: Dockerfile
@@ -89,7 +92,7 @@ services:
     tmpfs:
       - /tmp:size=128m,mode=0755
     environment:
-      SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}
+      SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:?请在 .env 中配置 KENSHIO_SANDBOX_TOKEN（可用 openssl rand -hex 32 生成）}
       WORKSPACES_ROOT: /workspaces
       SANDBOX_PORT: "8080"
     volumes:
