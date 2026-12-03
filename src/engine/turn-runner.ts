@@ -39,6 +39,7 @@ import { evaluateSafetyGate, type SafetyScanImpulse } from './nodes/safety-gate.
 import { evaluateWakeGate, type WakeGateConfig, type WakeGateState } from './nodes/wake-gate.ts';
 import { runReasonLoop } from './reason-loop.ts';
 import { createPersonaResolver, type PersonaResolver } from './persona-resolve.ts';
+import { restrictPersonaTools } from './persona-tool-policy.ts';
 import { expandMessageReferences, type ReferenceLimits } from './reference-context.ts';
 import { recordTurnTrace } from './replay.ts';
 import { impulseFromEvent, sessionIdOfScope, viewerOf, visibilityOfChat } from './scope.ts';
@@ -823,17 +824,19 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         finish(trace(), 'blocked', `rule_halt:${halted}`);
         return;
       }
-      const selected = pipeline.selectTools(event, req.decision, isAdmin(event));
-      req.tools = selected.tools;
-      // 上下文钩子需要看到本轮真实工具清单，才能只在搜索工具实际入选时注入分工提示。
-      await dispatchParallel('bot/prepare-context', req, signal);
-      if (abortTurn()) return;
       // decider（ext-session-rules 等）显式指定的人格优先；否则走会话绑定/默认人格。
       personaId = personaResolver.resolve({
         scopeKey,
         sessionId: sessionIdFor(scopeKey, event),
         ...(req.decision.personaId ? { preferredId: req.decision.personaId } : {}),
       });
+      const persona = personas.get(personaId);
+      req.decision.allowedTools = restrictPersonaTools(persona, req.decision.allowedTools);
+      const selected = pipeline.selectTools(event, req.decision, isAdmin(event));
+      req.tools = selected.tools;
+      // 上下文钩子需要看到本轮真实工具清单，才能只在搜索工具实际入选时注入分工提示。
+      await dispatchParallel('bot/prepare-context', req, signal);
+      if (abortTurn()) return;
       const queryEmbedding = await queryEmbeddingForRecall(impulse.text, signal);
       if (abortTurn()) return;
       const recalled = recall.recall({
@@ -955,7 +958,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         return;
       }
       if (reason.error) {
-        const custom = req.decision.customErrorMessage?.trim();
+        const custom = req.decision.customErrorMessage?.trim() || persona?.errorReply?.trim();
         await deliverText(scopeKey, custom || '刚才模型那边没接上，要不再说一遍，或者过会儿再叫我？', signal);
         if (abortTurn()) return;
         finish(trace(), 'failed', reason.error);

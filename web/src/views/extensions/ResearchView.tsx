@@ -299,7 +299,7 @@ export function ResearchView({ pluginName }: { pluginName: string }) {
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           {(['general', 'tech', 'fetch'] as const).map((laneId) => (
             <div key={laneId} className="rounded-xl border border-dashed border-black/[0.08] px-3 py-2 dark:border-white/[0.1]">
-              <div className="text-[11px] font-medium uppercase tracking-wide text-zinc-500">{laneId}</div>
+              <div className="text-[12px] font-medium text-zinc-500 dark:text-zinc-400">{laneId}</div>
               <div className="mt-1 flex flex-wrap gap-1">
                 {(overview.lanes?.[laneId] ?? []).map((item) => <Badge key={item} variant="secondary" size="xs">{item}</Badge>)}
                 {!(overview.lanes?.[laneId] ?? []).length && <span className="text-[12px] text-zinc-400">未配置</span>}
@@ -371,7 +371,7 @@ export function ResearchView({ pluginName }: { pluginName: string }) {
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full min-w-[720px] text-left text-[12px]">
-              <thead className="text-[11px] uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+              <thead className="text-[12px] text-zinc-500 dark:text-zinc-400">
                 <tr>
                   <th className="py-1.5 pr-3 font-medium">时间</th>
                   <th className="py-1.5 pr-3 font-medium">工具 / 服务</th>

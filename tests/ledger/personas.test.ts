@@ -88,6 +88,62 @@ describe('LEDGER-05 共用大脑与人格事务', () => {
     expect(store.personaForSession('qq:private:9')?.id).toBe('persona-a');
   });
 
+  it('LEDGER-05: 人格能力、报错文案与 beginDialogs 完整存取并规范化', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    const created = store.create({
+      id: 'persona-tools',
+      name: '工具人格',
+      body: '你是工具人格',
+      beginDialogs: [
+        { role: 'user', content: '帮我查一下' },
+        { role: 'assistant', content: '好的' },
+      ],
+      toolMode: 'selected',
+      selectedTools: ['memory_recall', ' memory_recall ', '', 'web_search'],
+      errorReply: '  模型暂时不可用  ',
+    });
+
+    expect(created).toMatchObject({
+      toolMode: 'selected',
+      selectedTools: ['memory_recall', 'web_search'],
+      errorReply: '模型暂时不可用',
+      beginDialogs: [
+        { role: 'user', content: '帮我查一下' },
+        { role: 'assistant', content: '好的' },
+      ],
+    });
+
+    const updated = store.update('persona-tools', {
+      toolMode: 'none',
+      selectedTools: ['web_search', 'web_search'],
+      errorReply: '  自定义失败回复  ',
+      beginDialogs: [{ role: 'assistant', content: '开场白' }],
+    });
+    expect(updated).toMatchObject({
+      toolMode: 'none',
+      selectedTools: ['web_search'],
+      errorReply: '自定义失败回复',
+      beginDialogs: [{ role: 'assistant', content: '开场白' }],
+    });
+
+    const defaults = store.create({ id: 'persona-defaults', name: '默认能力', body: '默认' });
+    expect(defaults).toMatchObject({ toolMode: 'all', selectedTools: [], errorReply: '' });
+
+    const proposal = store.proposeEvolution({
+      personaId: 'persona-tools',
+      proposedBody: '演化后的正文',
+    });
+    store.decideEvolution(proposal.id, 'allowed-once');
+    expect(store.get('persona-tools')).toMatchObject({
+      body: '演化后的正文',
+      toolMode: 'none',
+      selectedTools: ['web_search'],
+      errorReply: '自定义失败回复',
+      beginDialogs: [{ role: 'assistant', content: '开场白' }],
+    });
+  });
+
   it('LEDGER-05: 人格更新为事务性：版本冲突时正文与会话绑定均不落库', () => {
     db = openLedgerDb();
     const store = createPersonaStore(db);

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   Context,
   Service,
@@ -42,7 +42,106 @@ class StubLlm extends Service implements LlmService {
 
 describe('v2.1.2 persona center integration', () => {
   const cleanups: Array<() => void> = [];
-  afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
+  afterEach(() => { vi.restoreAllMocks(); while (cleanups.length) cleanups.pop()!(); });
+
+  async function setupPersonaRoutes() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-persona-api-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const db = openLedgerDb();
+    cleanups.push(() => db.close());
+    const personas = createPersonaStore(db);
+    const ctx = new Context();
+    await ctx.plugin(pipelinePlugin, {});
+    ctx.provide('cognitive', { personas } as never);
+    const routes = new Map<string, (req: WebuiRequest, res?: WebuiResponse) => unknown>();
+    ctx.provide('webui', {
+      registerPage() { return () => {}; },
+      registerRoute(_plugin: string, method: string, sub: string, handler: (req: WebuiRequest, res?: WebuiResponse) => unknown) {
+        routes.set(`${method} ${sub}`, handler);
+        return () => {};
+      },
+    } as never);
+    await ctx.plugin(evolvePlugin, { __dataDir: dir });
+    cleanups.push(() => { void ctx.root.fiber.dispose(); });
+    return { ctx, personas, routes };
+  }
+
+  it('persists and returns persona settings, preserving omitted settings and revision conflicts', async () => {
+    const { personas, routes } = await setupPersonaRoutes();
+    const save = routes.get('POST /personas')!;
+    expect(await save({ body: {
+      id: 'settings', name: '设置', body: '人格正文', toolMode: 'selected',
+      selectedTools: [' memory_recall ', 'memory_recall', '', ' mcp_demo_search '],
+      errorReply: ' 暂时无法回复 ',
+      beginDialogs: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '欢迎' }],
+    } }, {})).toMatchObject({ ok: true });
+    const created = personas.get('settings')!;
+    expect(created).toMatchObject({ toolMode: 'selected', selectedTools: ['memory_recall', 'mcp_demo_search'], errorReply: '暂时无法回复', beginDialogs: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '欢迎' }] });
+    expect(await routes.get('GET /personas')!({ query: {} }, {})).toMatchObject({ ok: true, personas: [created], toolSources: expect.any(Array) });
+    expect(await save({ body: { id: created.id, name: '改名', body: '新正文', expectedRevision: created.revision } }, {})).toMatchObject({ ok: true });
+    expect(personas.get(created.id)).toMatchObject({ toolMode: created.toolMode, selectedTools: created.selectedTools, errorReply: created.errorReply, beginDialogs: created.beginDialogs });
+    expect(await save({ body: { id: created.id, name: '冲突', body: '冲突正文', toolMode: 'none', expectedRevision: created.revision } }, {})).toMatchObject({ ok: false });
+    expect(personas.get(created.id)?.toolMode).toBe('selected');
+    expect(await save({ body: { id: created.id, name: '清空', body: '新正文', toolMode: 'none', selectedTools: [], errorReply: ' ', beginDialogs: [] } }, {})).toMatchObject({ ok: true });
+    expect(personas.get(created.id)).toMatchObject({ toolMode: 'none', selectedTools: [], errorReply: '', beginDialogs: [] });
+    expect(await save({ body: { id: 'defaults', name: '默认', body: '正文' } }, {})).toMatchObject({ ok: true, persona: { toolMode: 'all', selectedTools: [], errorReply: '', beginDialogs: [] } });
+  });
+
+  it.each([
+    { toolMode: 'other' }, { toolMode: null },
+    { selectedTools: 'memory_recall' }, { selectedTools: ['memory_recall', 1] }, { selectedTools: null },
+    { errorReply: 1 }, { errorReply: null },
+    { beginDialogs: {} }, { beginDialogs: null }, { beginDialogs: [null] },
+    { beginDialogs: [{ role: 'system', content: '禁止' }] },
+    { beginDialogs: [{ role: 'user', content: ' ' }] },
+    { beginDialogs: [{ role: 'assistant', content: 1 }] },
+    { beginDialogs: [{ content: '缺少角色' }] },
+  ])('rejects invalid persona settings %j before changing storage', async (settings) => {
+    const { personas, routes } = await setupPersonaRoutes();
+    const original = personas.create({ id: 'invalid', name: '原始', body: '原始正文' });
+    expect(await routes.get('POST /personas')!({ body: { id: original.id, name: '修改', body: '新正文', ...settings } }, {})).toMatchObject({ ok: false, error: expect.any(String) });
+    expect(personas.get(original.id)).toEqual(original);
+  });
+
+  it.each([false, true])('groups canonical tools and global availability with plugin metadata=%s', async (withMetadata) => {
+    const { ctx, routes } = await setupPersonaRoutes();
+    if (withMetadata) {
+      ctx.provide('pluginManager', {
+        listDetailed: () => [
+          { id: 'ext-demo', name: 'ext-demo', enabled: true, status: 'running', schema: { title: '示例插件' } },
+          { id: 'ext-off', name: 'ext-off', enabled: false, status: 'disabled' },
+          { id: 'core-demo', name: 'core-demo', isCore: true, enabled: true, status: 'running' },
+        ],
+      } as never);
+    }
+    const tools = [
+      { name: 'memory_recall', plugin: 'anonymous', enabled: true },
+      { name: 'demo_alias', plugin: 'ext-demo', enabled: true },
+      { name: 'demo_disabled', plugin: 'ext-demo', enabled: false },
+      { name: 'off_tool', plugin: 'ext-off', enabled: true },
+      { name: 'core_tool', plugin: 'core-demo', enabled: true },
+      { name: 'mcp_demo_search', plugin: 'ext-mcp-skills', enabled: true },
+      { name: 'load_skill', plugin: 'ext-mcp-skills', enabled: true },
+    ];
+    vi.spyOn(ctx.pipeline, 'listTools').mockReturnValue(tools.map((tool) => ({
+      name: tool.name, plugin: tool.plugin, policy: { enabled: tool.enabled },
+      spec: { name: 'original', description: `说明 ${tool.name}`, parameters: { type: 'object', properties: {} }, execute: async () => '' },
+    })));
+    const response = await routes.get('GET /personas')!({ query: {} }, {}) as {
+      ok: boolean;
+      toolSources: Array<{ id: string; label: string; kind: string; enabled: boolean; tools: Array<{ name: string; description: string; enabled: boolean }> }>;
+    };
+    expect(response.ok).toBe(true);
+    expect(response.toolSources.find((source) => source.kind === 'builtin')?.tools).toContainEqual({ name: 'memory_recall', description: '说明 memory_recall', enabled: true });
+    expect(response.toolSources.find((source) => source.id === 'plugin:ext-demo')).toMatchObject({ label: withMetadata ? '示例插件' : 'ext-demo', kind: 'plugin', enabled: true, tools: [
+      { name: 'demo_alias', description: '说明 demo_alias', enabled: true },
+      { name: 'demo_disabled', description: '说明 demo_disabled', enabled: false },
+    ] });
+    expect(response.toolSources.find((source) => source.id === 'plugin:ext-off')).toMatchObject({ enabled: !withMetadata, tools: [{ name: 'off_tool', enabled: !withMetadata }] });
+    expect(response.toolSources.find((source) => source.tools.some((tool) => tool.name === 'core_tool'))?.kind).toBe(withMetadata ? 'builtin' : 'plugin');
+    expect(response.toolSources.find((source) => source.kind === 'mcp')).toMatchObject({ tools: [{ name: 'mcp_demo_search' }] });
+    expect(response.toolSources.find((source) => source.kind === 'skill')).toMatchObject({ tools: [{ name: 'load_skill' }] });
+  });
 
   it('learn -> pending proposal -> approve updates PersonaStore; reject leaves body intact', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-persona-center-'));

@@ -228,15 +228,13 @@
   border-color: rgba(255, 255, 255, 0.16);
 }
 
-/* 4. 顶部吸顶条与柔和半透明桌面侧栏 */
+/* 4. 顶部吸顶条与桌面侧栏（吸顶条与移动端抽屉采用 100% 实底，彻底杜绝滚动穿字） */
 .kenshio-sticky-bar {
-  background-color: rgba(245, 245, 247, 0.82);
-  backdrop-filter: blur(18px) saturate(1.25);
-  -webkit-backdrop-filter: blur(18px) saturate(1.25);
+  background-color: var(--coss-bg);
 }
 
 .dark .kenshio-sticky-bar {
-  background-color: rgba(12, 13, 16, 0.8);
+  background-color: var(--coss-bg);
 }
 
 .kenshio-shell-bg {
@@ -244,15 +242,31 @@
 }
 
 .kenshio-sidebar-bg {
-  background-color: rgba(251, 251, 253, 0.82);
-  backdrop-filter: blur(24px) saturate(1.35);
-  -webkit-backdrop-filter: blur(24px) saturate(1.35);
+  background-color: var(--coss-surface);
 }
 
-.dark .kenshio-sidebar-bg {
-  background-color: rgba(18, 20, 24, 0.82);
-  backdrop-filter: blur(24px) saturate(1.2);
-  -webkit-backdrop-filter: blur(24px) saturate(1.2);
+@media (min-width: 1024px) {
+  .kenshio-sidebar-bg {
+    background-color: rgba(251, 251, 253, 0.92);
+    backdrop-filter: blur(20px) saturate(1.25);
+    -webkit-backdrop-filter: blur(20px) saturate(1.25);
+  }
+
+  .dark .kenshio-sidebar-bg {
+    background-color: rgba(18, 20, 24, 0.92);
+    backdrop-filter: blur(20px) saturate(1.2);
+    -webkit-backdrop-filter: blur(20px) saturate(1.2);
+  }
+}
+
+/* 横向二级 Tab 容器：保留触控滑动，隐藏原生粗滚动条 */
+.kenshio-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.kenshio-no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 /* 5. cmdk 命令面板（Raycast 风格） */
@@ -272,10 +286,8 @@
 
 .kenshio-cmdk-panel [cmdk-group-heading] {
   padding: 6px 10px 4px;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
   color: var(--coss-muted);
 }
 
@@ -285,7 +297,7 @@
   gap: 10px;
   padding: 8px 10px;
   border-radius: 10px;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--coss-text);
   cursor: pointer;
   user-select: none;

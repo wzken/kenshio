@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Boxes, RefreshCw, Save, ShieldCheck, ShieldAlert } from 'lucide-react';
-import { Badge, Button, Input, Switch } from '../components/ui/coss';
+import { Button, Input, Switch } from '../components/ui/coss';
 import { api, cn, errorCopy } from '../lib/utils';
 
 type Toast = (text: string, type?: 'info' | 'error' | 'success') => void;
@@ -53,6 +53,8 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
   const [statusError, setStatusError] = React.useState<string | null>(null);
   const [config, setConfig] = React.useState<SandboxConfig>({});
   const [draft, setDraft] = React.useState<SandboxConfig>(DEFAULTS);
+  const [timeoutInput, setTimeoutInput] = React.useState(String(DEFAULTS.defaultTimeoutSec));
+  const [maxFileInput, setMaxFileInput] = React.useState(String(DEFAULTS.maxFileSizeMb));
   const [dirty, setDirty] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [probing, setProbing] = React.useState(false);
@@ -69,19 +71,25 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
     try {
       const cfg = await api<{ data?: SandboxConfig }>('GET', '/api/configs/plugin:ext-sandbox');
       const data = cfg?.data ?? {};
+      const nextTimeout = clampInt(data.defaultTimeoutSec, DEFAULTS.defaultTimeoutSec, 5, 60);
+      const nextMaxFile = clampInt(data.maxFileSizeMb, DEFAULTS.maxFileSizeMb, 1, 100);
       setConfig(data);
       setDraft({
         ...DEFAULTS,
         ...data,
         enabled: data.enabled !== false,
-        defaultTimeoutSec: clampInt(data.defaultTimeoutSec, DEFAULTS.defaultTimeoutSec, 5, 60),
-        maxFileSizeMb: clampInt(data.maxFileSizeMb, DEFAULTS.maxFileSizeMb, 1, 100),
+        defaultTimeoutSec: nextTimeout,
+        maxFileSizeMb: nextMaxFile,
       });
+      setTimeoutInput(String(nextTimeout));
+      setMaxFileInput(String(nextMaxFile));
       setDirty(false);
     } catch {
       // 插件未加载/未启用时仍展示状态与排查提示，不把整块变成错误页。
       setConfig({});
       setDraft(DEFAULTS);
+      setTimeoutInput(String(DEFAULTS.defaultTimeoutSec));
+      setMaxFileInput(String(DEFAULTS.maxFileSizeMb));
     }
   }, []);
 
@@ -92,6 +100,18 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
   const update = <K extends keyof SandboxConfig>(key: K, value: SandboxConfig[K]) => {
     setDraft((prev) => ({ ...prev, [key]: value }));
     setDirty(true);
+  };
+
+  const commitTimeoutInput = () => {
+    const clamped = clampInt(timeoutInput, DEFAULTS.defaultTimeoutSec, 5, 60);
+    setTimeoutInput(String(clamped));
+    setDraft((prev) => ({ ...prev, defaultTimeoutSec: clamped }));
+  };
+
+  const commitMaxFileInput = () => {
+    const clamped = clampInt(maxFileInput, DEFAULTS.maxFileSizeMb, 1, 100);
+    setMaxFileInput(String(clamped));
+    setDraft((prev) => ({ ...prev, maxFileSizeMb: clamped }));
   };
 
   const probe = async () => {
@@ -117,18 +137,22 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
   const save = async () => {
     setSaving(true);
     try {
+      const nextTimeout = clampInt(timeoutInput, DEFAULTS.defaultTimeoutSec, 5, 60);
+      const nextMaxFile = clampInt(maxFileInput, DEFAULTS.maxFileSizeMb, 1, 100);
+      setTimeoutInput(String(nextTimeout));
+      setMaxFileInput(String(nextMaxFile));
       const payload: SandboxConfig = {
         ...config,
         enabled: draft.enabled !== false,
         allowGroupUsers: Boolean(draft.allowGroupUsers),
         allowPrivateUsers: Boolean(draft.allowPrivateUsers),
-        defaultTimeoutSec: clampInt(draft.defaultTimeoutSec, DEFAULTS.defaultTimeoutSec, 5, 60),
-        maxFileSizeMb: clampInt(draft.maxFileSizeMb, DEFAULTS.maxFileSizeMb, 1, 100),
+        defaultTimeoutSec: nextTimeout,
+        maxFileSizeMb: nextMaxFile,
       };
-      await api('PUT', '/api/configs/plugin:ext-sandbox', { data: payload });
+      const res = await api<{ requiresRestart?: boolean }>('PUT', '/api/configs/plugin:ext-sandbox', { data: payload });
       setConfig(payload);
       setDirty(false);
-      showToast('沙箱设置已保存并生效', 'success');
+      showToast(res?.requiresRestart ? '沙箱设置已保存，重启后生效' : '沙箱设置已保存并生效', 'success');
       await load();
     } catch (err) {
       showToast(errorCopy('保存沙箱设置失败', '请检查插件状态后重试', err), 'error');
@@ -148,8 +172,8 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
         <div className="flex items-start gap-2.5">
           <Boxes className="mt-0.5 size-4 shrink-0 text-zinc-400" />
           <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-[13.5px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
                 隔离沙箱与工作区
               </h2>
               <span className="inline-flex items-center gap-1.5 text-[12px] text-zinc-600 dark:text-zinc-300">
@@ -164,9 +188,9 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
                 {statusText}
               </span>
               {status && status.workspaceCount >= 0 && (
-                <Badge variant="secondary" size="xs">
-                  已建 {status.workspaceCount} 个工作区
-                </Badge>
+                <span className="text-[12px] tabular-nums text-zinc-500 dark:text-zinc-400">
+                  · 已建 {status.workspaceCount} 个工作区
+                </span>
               )}
             </div>
             <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
@@ -212,49 +236,57 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
         </p>
       )}
 
-      <div className="mt-3.5 grid gap-3 sm:grid-cols-2">
-        <label className="flex h-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/[0.08]">
-          <span className="text-[12.5px] text-zinc-700 dark:text-zinc-200">启用沙箱</span>
+      <div className="mt-3.5 divide-y divide-black/[0.06] border-t border-black/[0.06] dark:divide-white/[0.06] dark:border-white/[0.06]">
+        <label className="flex cursor-pointer items-center justify-between gap-4 py-2.5">
+          <span className="text-[13px] text-zinc-800 dark:text-zinc-200">启用沙箱</span>
           <Switch checked={draft.enabled !== false} onCheckedChange={(v) => update('enabled', v)} aria-label="启用沙箱" />
         </label>
-        <label className="flex h-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/[0.08]">
-          <span className="text-[12.5px] text-zinc-700 dark:text-zinc-200">允许群聊普通成员调用</span>
+        <label className="flex cursor-pointer items-center justify-between gap-4 py-2.5">
+          <span className="text-[13px] text-zinc-800 dark:text-zinc-200">允许群聊普通成员调用</span>
           <Switch
             checked={Boolean(draft.allowGroupUsers)}
             onCheckedChange={(v) => update('allowGroupUsers', v)}
             aria-label="允许群聊普通成员调用"
           />
         </label>
-        <label className="flex h-full cursor-pointer items-center justify-between gap-3 rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/[0.08]">
-          <span className="text-[12.5px] text-zinc-700 dark:text-zinc-200">允许非管理员私聊调用</span>
+        <label className="flex cursor-pointer items-center justify-between gap-4 py-2.5">
+          <span className="text-[13px] text-zinc-800 dark:text-zinc-200">允许非管理员私聊调用</span>
           <Switch
             checked={Boolean(draft.allowPrivateUsers)}
             onCheckedChange={(v) => update('allowPrivateUsers', v)}
             aria-label="允许非管理员私聊调用"
           />
         </label>
-        <div className="grid h-full grid-cols-2 gap-3 rounded-lg border border-black/[0.07] px-3 py-2 dark:border-white/[0.08]">
+        <div className="grid grid-cols-1 gap-3 pt-3 sm:grid-cols-2">
           <label className="space-y-1">
-            <span className="block text-[12px] text-zinc-500 dark:text-zinc-400">执行超时（秒）</span>
+            <span className="block text-[12px] text-zinc-500 dark:text-zinc-400">执行超时（5–60 秒）</span>
             <Input
               type="number"
               inputSize="sm"
               min={5}
               max={60}
-              value={String(draft.defaultTimeoutSec ?? DEFAULTS.defaultTimeoutSec)}
-              onChange={(e) => update('defaultTimeoutSec', clampInt(e.target.value, DEFAULTS.defaultTimeoutSec, 5, 60))}
+              value={timeoutInput}
+              onChange={(e) => {
+                setTimeoutInput(e.target.value);
+                setDirty(true);
+              }}
+              onBlur={commitTimeoutInput}
               className="font-mono"
             />
           </label>
           <label className="space-y-1">
-            <span className="block text-[12px] text-zinc-500 dark:text-zinc-400">单文件上限（MB）</span>
+            <span className="block text-[12px] text-zinc-500 dark:text-zinc-400">单文件上限（1–100 MB）</span>
             <Input
               type="number"
               inputSize="sm"
               min={1}
               max={100}
-              value={String(draft.maxFileSizeMb ?? DEFAULTS.maxFileSizeMb)}
-              onChange={(e) => update('maxFileSizeMb', clampInt(e.target.value, DEFAULTS.maxFileSizeMb, 1, 100))}
+              value={maxFileInput}
+              onChange={(e) => {
+                setMaxFileInput(e.target.value);
+                setDirty(true);
+              }}
+              onBlur={commitMaxFileInput}
               className="font-mono"
             />
           </label>

@@ -315,12 +315,20 @@ export interface CoreBlockStore {
 
 // ---------- 人格（SQLite 事务化） ----------
 
+export type PersonaToolMode = 'all' | 'selected' | 'none';
+
 export interface PersonaRecord {
   id: string;
   name: string;
   /** 人格正文（对应 v1 systemPrompt）。 */
   body: string;
   beginDialogs: ChatMessage[];
+  /** 人格级工具范围：全部 / 仅选中 / 完全禁用。 */
+  toolMode: PersonaToolMode;
+  /** `toolMode === 'selected'` 时允许的工具名（规范去重后的暴露名）。 */
+  selectedTools: string[];
+  /** 该人格的 LLM 调用失败时优先使用的自定义回复。 */
+  errorReply: string;
   revision: number;
   createdAt: number;
   updatedAt: number;
@@ -331,12 +339,18 @@ export interface PersonaCreateInput {
   name: string;
   body: string;
   beginDialogs?: readonly ChatMessage[];
+  toolMode?: PersonaToolMode;
+  selectedTools?: readonly string[];
+  errorReply?: string;
 }
 
 export interface PersonaPatch {
   name?: string;
   body?: string;
   beginDialogs?: readonly ChatMessage[];
+  toolMode?: PersonaToolMode;
+  selectedTools?: readonly string[];
+  errorReply?: string;
 }
 
 export interface PersonaEvolutionRecord {

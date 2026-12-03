@@ -63,6 +63,7 @@ export type {
   PersonaRecord,
   PersonaCreateInput,
   PersonaPatch,
+  PersonaToolMode,
   PersonaEvolutionRecord,
   PersonaEvolutionInput,
   PersonaStore,

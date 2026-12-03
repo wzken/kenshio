@@ -7,7 +7,18 @@ describe('kernel /人格 slash command', () => {
     const specs: ToolSpec[] = [];
     const bindSession = vi.fn();
     const personas = {
-      list: () => [{ id: 'p1', name: '栞汐', body: '', beginDialogs: [], revision: 1, createdAt: 1, updatedAt: 1 }],
+      list: () => [{
+        id: 'p1',
+        name: '栞汐',
+        body: '',
+        beginDialogs: [],
+        toolMode: 'all',
+        selectedTools: [],
+        errorReply: '',
+        revision: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      }],
       personaForSession: () => undefined,
       bindSession,
     } as unknown as PersonaStore;

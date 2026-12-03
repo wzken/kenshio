@@ -20,6 +20,7 @@ import {
   Cpu,
   Database,
   FileCode2,
+  FlaskConical,
   FolderOpen,
   LayoutDashboard,
   Layers,
@@ -27,11 +28,13 @@ import {
   Network,
   Puzzle,
   ScrollText,
+  Search,
   Settings,
   ShieldCheck,
   SlidersHorizontal,
   Terminal,
   UserRound,
+  Users,
   Wrench,
 } from 'lucide-react';
 
@@ -245,7 +248,10 @@ export function resolveExtensionIcon(
   const emoji = page.icon || '';
   if (emoji.includes('💬') || emoji.includes('🗨')) return MessageSquare;
   if (emoji.includes('🧠')) return Brain;
+  if (emoji.includes('🧬')) return FlaskConical;
   if (emoji.includes('🎭') || emoji.includes('👤')) return UserRound;
+  if (emoji.includes('🤝')) return Users;
+  if (emoji.includes('🔎') || emoji.includes('🔍')) return Search;
   if (emoji.includes('📚') || emoji.includes('📖')) return BookOpen;
   if (emoji.includes('🛡')) return ShieldCheck;
   if (emoji.includes('⚡') || emoji.includes('⌨')) return Terminal;

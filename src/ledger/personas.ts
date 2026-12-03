@@ -9,6 +9,7 @@ import type {
   PersonaPatch,
   PersonaRecord,
   PersonaStore,
+  PersonaToolMode,
 } from '../contracts.ts';
 
 /**
@@ -25,6 +26,9 @@ interface PersonaRow {
   name: string;
   body: string;
   begin_dialogs: string;
+  tool_mode: PersonaToolMode;
+  selected_tools: string;
+  error_reply: string;
   revision: number;
   created_at: number;
   updated_at: number;
@@ -44,6 +48,7 @@ interface EvolutionRow {
 }
 
 const CHAT_ROLES = new Set(['system', 'user', 'assistant', 'tool']);
+const PERSONA_TOOL_MODES = new Set<PersonaToolMode>(['all', 'selected', 'none']);
 
 function parseBeginDialogs(raw: string): ChatMessage[] {
   try {
@@ -63,12 +68,41 @@ function parseBeginDialogs(raw: string): ChatMessage[] {
   }
 }
 
+function normalizeToolMode(value: unknown): PersonaToolMode {
+  if (typeof value === 'string' && PERSONA_TOOL_MODES.has(value as PersonaToolMode)) {
+    return value as PersonaToolMode;
+  }
+  throw new Error('persona toolMode must be all/selected/none');
+}
+
+function normalizeSelectedTools(values: readonly string[] | undefined): string[] {
+  const names = new Set<string>();
+  for (const value of values ?? []) {
+    const name = String(value).trim();
+    if (name) names.add(name);
+  }
+  return [...names];
+}
+
+function parseSelectedTools(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return normalizeSelectedTools(parsed.filter((item): item is string => typeof item === 'string'));
+  } catch {
+    return [];
+  }
+}
+
 function toPersonaRecord(row: PersonaRow): PersonaRecord {
   return {
     id: row.id,
     name: row.name,
     body: row.body,
     beginDialogs: parseBeginDialogs(row.begin_dialogs),
+    toolMode: normalizeToolMode(row.tool_mode),
+    selectedTools: parseSelectedTools(row.selected_tools),
+    errorReply: row.error_reply,
     revision: row.revision,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -114,11 +148,25 @@ export function createPersonaStore(db: Database): PersonaStore {
       const name = String(input.name ?? '').trim();
       const body = String(input.body ?? '');
       if (!id || !name || !body.trim()) throw new Error('persona requires id/name/body');
+      const toolMode = normalizeToolMode(input.toolMode ?? 'all');
+      const selectedTools = normalizeSelectedTools(input.selectedTools);
+      const errorReply = String(input.errorReply ?? '').trim();
       const now = Date.now();
       db.prepare(
-        `INSERT INTO personas (id, name, body, begin_dialogs, revision, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 1, ?, ?)`,
-      ).run(id, name, body, JSON.stringify(input.beginDialogs ?? []), now, now);
+        `INSERT INTO personas
+           (id, name, body, begin_dialogs, tool_mode, selected_tools, error_reply, revision, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      ).run(
+        id,
+        name,
+        body,
+        JSON.stringify(input.beginDialogs ?? []),
+        toolMode,
+        JSON.stringify(selectedTools),
+        errorReply,
+        now,
+        now,
+      );
       return toPersonaRecord(requirePersona(id));
     },
 
@@ -152,11 +200,22 @@ export function createPersonaStore(db: Database): PersonaStore {
           patch.beginDialogs === undefined
             ? current.begin_dialogs
             : JSON.stringify(patch.beginDialogs);
+        const toolMode =
+          patch.toolMode === undefined ? normalizeToolMode(current.tool_mode) : normalizeToolMode(patch.toolMode);
+        const selectedTools = JSON.stringify(
+          patch.selectedTools === undefined
+            ? parseSelectedTools(current.selected_tools)
+            : normalizeSelectedTools(patch.selectedTools),
+        );
+        const errorReply =
+          patch.errorReply === undefined ? current.error_reply : String(patch.errorReply).trim();
         const now = Date.now();
         db.prepare(
-          `UPDATE personas SET name = ?, body = ?, begin_dialogs = ?, revision = ?, updated_at = ?
+          `UPDATE personas
+           SET name = ?, body = ?, begin_dialogs = ?, tool_mode = ?, selected_tools = ?, error_reply = ?,
+               revision = ?, updated_at = ?
            WHERE id = ?`,
-        ).run(name, body, beginDialogs, current.revision + 1, now, id);
+        ).run(name, body, beginDialogs, toolMode, selectedTools, errorReply, current.revision + 1, now, id);
         return toPersonaRecord(requirePersona(id));
       });
       return run();

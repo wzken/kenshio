@@ -291,12 +291,13 @@ ctx.pipeline.registerTool({
 | ModelTaskRole | type | export type ModelTaskRole = \| 'chat' \| 'vision' \| 'asr' \| 'distill' \| 'judge' \| 'coding' \| 'embed_text' \| 'embed_vision'; |
 | OutboundMessage | interface | export interface OutboundMessage { text?: string; /** 分段气泡；需要 `segmentedReply` 能力，否则合并为单条。 */ segments?: readonly string[]; /** 与 `segments` 对齐的泡间延迟（毫秒）；首元素不参与等 |
 | PendingApproval | interface | export interface PendingApproval { requestId: string; action: string; summary: string; details?: unknown; sessionId?: string; requesterId?: string; createdAt: n |
-| PersonaCreateInput | interface | export interface PersonaCreateInput { id: string; name: string; body: string; beginDialogs?: readonly ChatMessage[]; } |
+| PersonaCreateInput | interface | export interface PersonaCreateInput { id: string; name: string; body: string; beginDialogs?: readonly ChatMessage[]; toolMode?: PersonaToolMode; selectedTools?: |
 | PersonaEvolutionInput | interface | export interface PersonaEvolutionInput { personaId: string; proposedBody: string; rationale?: string; baseRevision?: number; } |
 | PersonaEvolutionRecord | interface | export interface PersonaEvolutionRecord { id: string; personaId: string; /** 受控演化区块：只允许 IRIS_EVOLUTION。 */ block: 'IRIS_EVOLUTION'; status: 'pending' \| 'approve |
-| PersonaPatch | interface | export interface PersonaPatch { name?: string; body?: string; beginDialogs?: readonly ChatMessage[]; } |
-| PersonaRecord | interface | export interface PersonaRecord { id: string; name: string; /** 人格正文（对应 v1 systemPrompt）。 */ body: string; beginDialogs: ChatMessage[]; revision: number; created |
+| PersonaPatch | interface | export interface PersonaPatch { name?: string; body?: string; beginDialogs?: readonly ChatMessage[]; toolMode?: PersonaToolMode; selectedTools?: readonly string |
+| PersonaRecord | interface | export interface PersonaRecord { id: string; name: string; /** 人格正文（对应 v1 systemPrompt）。 */ body: string; beginDialogs: ChatMessage[]; /** 人格级工具范围：全部 / 仅选中 / 完全 |
 | PersonaStore | interface | export interface PersonaStore { create(input: PersonaCreateInput): PersonaRecord; get(id: string): PersonaRecord \| undefined; list(): PersonaRecord[]; update(id |
+| PersonaToolMode | type | export type PersonaToolMode = 'all' \| 'selected' \| 'none'; |
 | PipelineRequest | interface | export interface PipelineRequest { event: UnifiedMessageEvent; decision: Decision; contextSlots: Record<string, string>; tools: ToolSpec[]; history: ChatMessage |
 | PipelineRuntimeConfig | interface | export interface PipelineRuntimeConfig { /** 钩子/守卫/回合规则的统一超时（毫秒）。 */ hookTimeoutMs: number; /** 无权限指令是否回一句提示。 */ noPermissionReply: boolean; /** v2 SafetyGate 拦 |
 | PlatformAdapter | interface | export interface PlatformAdapter { readonly id: string; /** 逻辑记忆域：`qq` 或 `web`（不是适配器 ID，也不是 `webchat`）。 */ readonly network: string; /** Bot 自身账号 ID：用于入站防自回环。 * |

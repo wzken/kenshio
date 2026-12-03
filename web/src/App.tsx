@@ -1012,7 +1012,7 @@ export default function App() {
       );
     }
     if (nav === 'chat') {
-      return <WebChatView showToast={showToast} onNavigate={navigateFromChat} />;
+      return <WebChatView showToast={showToast} onNavigate={navigateFromChat} authDisabled={authDisabled} />;
     }
     if (nav === 'config') {
       return (
@@ -1152,13 +1152,13 @@ export default function App() {
 
       {/* Unified Sonner Toast Center */}
       <Toaster
-        position="top-right"
+        position="bottom-right"
         theme={theme}
         closeButton
         toastOptions={{
           style: {
             borderRadius: '12px',
-            fontSize: '12px',
+            fontSize: '13px',
             border: theme === 'dark' ? '1px solid rgba(255,255,255,0.1)' : '1px solid rgba(15,23,42,0.1)',
             background: theme === 'dark' ? 'rgba(20,22,26,0.95)' : 'rgba(255,255,255,0.96)',
             color: theme === 'dark' ? '#f2f3f5' : '#111318',
@@ -1294,10 +1294,10 @@ export default function App() {
             />
           )}
 
-          {/* Sidebar：Raycast/Apple 半透明侧栏；进入聊天页平滑收窄为极简图标细栏 */}
+          {/* Sidebar：桌面端吸顶定高，进入聊天页平滑收窄为极简图标细栏；移动端实底抽屉 */}
           <aside
             className={cn(
-              'kenshio-sidebar-bg kenshio-drawer fixed inset-y-0 left-0 z-40 flex flex-col border-r border-black/[0.08] dark:border-white/[0.08] lg:static lg:translate-x-0',
+              'kenshio-sidebar-bg kenshio-drawer fixed inset-y-0 left-0 z-40 flex flex-col border-r border-black/[0.08] dark:border-white/[0.08] lg:sticky lg:top-0 lg:h-dvh lg:shrink-0 lg:translate-x-0',
               isCompactRail ? 'w-[252px] lg:w-[68px]' : 'w-[252px]',
               drawerOpen ? 'translate-x-0' : '-translate-x-full',
             )}
@@ -1319,23 +1319,11 @@ export default function App() {
                   汐
                 </span>
                 <div className={cn('leading-tight', isCompactRail && 'lg:hidden')}>
-                  <div className="text-[14.5px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
+                  <div className="text-[15px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
                     Kenshio
                   </div>
                 </div>
               </button>
-
-              {!isCompactRail && (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  onClick={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
-                  title={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
-                  className="size-8 rounded-lg"
-                >
-                  {theme === 'dark' ? <Sun className="size-4 text-zinc-300" /> : <Moon className="size-4 text-zinc-500" />}
-                </Button>
-              )}
             </div>
 
             {/* Raycast 快捷命令入口（Cmd/Ctrl + K） */}
@@ -1372,7 +1360,7 @@ export default function App() {
                 >
                   <Search className="size-4 shrink-0 opacity-70" />
                   <span className="flex-1 truncate text-left">快速搜索或跳转…</span>
-                  <kbd className="rounded border border-black/[0.08] bg-white/80 px-1.5 py-0.5 font-mono text-[12px] text-zinc-400 dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-400">
+                  <kbd className="hidden rounded border border-black/[0.08] bg-white/80 px-1.5 py-0.5 font-mono text-[12px] text-zinc-400 dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-400 lg:inline-block">
                     ⌘K
                   </kbd>
                 </button>
@@ -1575,7 +1563,7 @@ export default function App() {
 
             {/* Workspace Sub Tabs（chat 沉浸模式和独立扩展页不显示二级栏） */}
             {activeRoute.nav !== 'chat' && !extShell && WORKSPACE_SUB_TABS[activeRoute.nav].length > 1 && (
-              <div className="kenshio-sticky-bar sticky top-0 z-10 shrink-0 overflow-x-auto border-b border-black/[0.07] px-4 py-2.5 dark:border-white/[0.07] sm:px-6 lg:px-8">
+              <div className="kenshio-sticky-bar kenshio-no-scrollbar sticky top-12 z-10 shrink-0 overflow-x-auto border-b border-black/[0.07] px-4 py-2.5 dark:border-white/[0.07] sm:px-6 lg:top-0 lg:px-8">
                 <div className="flex items-center gap-1.5">
                   {WORKSPACE_SUB_TABS[activeRoute.nav].map((spec) => {
                     const active = activeRoute.subTab === spec.id;

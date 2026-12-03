@@ -101,6 +101,8 @@ const SUB_TAB_COPY: Record<string, { title: string; description: string }> = {
   storage: { title: '本地存储', description: '记忆库归档、磁盘占用上限与本地缓存策略' },
 };
 
+const SANDBOX_SEARCH_TEXT = '隔离沙箱与工作区 sandbox python bash sidecar 执行超时 单文件上限 群聊普通成员 私聊调用 启用沙箱'.toLowerCase();
+
 export interface ConfigCenterViewProps {
   subTab: string;
   plugins: PluginItem[];
@@ -333,7 +335,7 @@ export function ConfigCenterView({
             <Icon className="mt-0.5 size-4 shrink-0 text-zinc-400" />
             <div className="space-y-0.5">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-[13.5px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+                <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
                   {plugin.schema?.title || mod.title}
                 </h2>
                 {plugin.status !== 'running' && (
@@ -448,15 +450,17 @@ export function ConfigCenterView({
     );
   }
 
+  const sandboxVisible = subTab === 'ai' && (!searchTerm || SANDBOX_SEARCH_TEXT.includes(searchTerm));
+
   return (
     <div className="mx-auto max-w-4xl pb-20">
       <div className="min-w-0 space-y-5">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <h1 className="text-[17px] font-semibold tracking-[-0.01em] text-zinc-950 dark:text-zinc-50">
+            <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-zinc-950 dark:text-zinc-50">
               {copy.title}
             </h1>
-            <p className="mt-0.5 text-[12.5px] text-zinc-500 dark:text-zinc-400">{copy.description}</p>
+            <p className="mt-0.5 text-[13px] text-zinc-500 dark:text-zinc-400">{copy.description}</p>
           </div>
           <Button variant="outline" size="xs" loading={pluginsLoading} onClick={() => void onReloadPlugins()}>
             <RefreshCw className="size-3" />
@@ -472,7 +476,7 @@ export function ConfigCenterView({
               type="search"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder="实时搜索配置项（如 限流 / 超时 / 防抖 / 重连 / 存储）"
+              placeholder="搜索配置项，如 限流 / 超时 / 防抖 / 沙箱"
               aria-label="搜索配置项"
               className="h-9 w-full rounded-[10px] border border-black/[0.09] bg-white pl-9 pr-14 text-[13px] text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 focus:border-[#0f766e] focus:ring-2 focus:ring-[#0f766e]/15 dark:border-white/[0.09] dark:bg-[#14161a] dark:text-zinc-100 dark:focus:border-[#38b2ac] dark:focus:ring-[#38b2ac]/20"
             />
@@ -520,7 +524,7 @@ export function ConfigCenterView({
           </div>
         )}
 
-        {subTab === 'ai' && <SandboxPanel showToast={showToast} />}
+        {sandboxVisible && <SandboxPanel showToast={showToast} />}
 
         {pluginsLoading && plugins.length === 0 ? (
           <div className="space-y-4 rounded-[14px] border border-black/[0.08] bg-white p-5 dark:border-white/[0.08] dark:bg-[#14161a]">
@@ -553,7 +557,7 @@ export function ConfigCenterView({
           </div>
         ) : (
           <div className="space-y-4">
-            {filteredModules.length === 0 ? (
+            {filteredModules.length === 0 && !sandboxVisible ? (
               <EmptyState
                 icon={<Search className="size-5" />}
                 title={`本分区未匹配到「${search.trim()}」`}

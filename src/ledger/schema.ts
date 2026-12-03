@@ -260,6 +260,9 @@ export const LEDGER_DDL: readonly string[] = [
     name TEXT NOT NULL,
     body TEXT NOT NULL,
     begin_dialogs TEXT NOT NULL DEFAULT '[]',
+    tool_mode TEXT NOT NULL DEFAULT 'all' CHECK (tool_mode IN ('all', 'selected', 'none')),
+    selected_tools TEXT NOT NULL DEFAULT '[]',
+    error_reply TEXT NOT NULL DEFAULT '',
     revision INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -480,6 +483,13 @@ const ADDITIVE_COLUMNS: readonly { table: string; column: string; ddl: string }[
   { table: 'media_assets', column: 'is_animated_meme', ddl: 'INTEGER NOT NULL DEFAULT 0' },
   { table: 'media_assets', column: 'is_meme', ddl: 'INTEGER' },
   { table: 'media_assets', column: 'meme_confidence', ddl: 'REAL' },
+  {
+    table: 'personas',
+    column: 'tool_mode',
+    ddl: "TEXT NOT NULL DEFAULT 'all' CHECK (tool_mode IN ('all', 'selected', 'none'))",
+  },
+  { table: 'personas', column: 'selected_tools', ddl: "TEXT NOT NULL DEFAULT '[]'" },
+  { table: 'personas', column: 'error_reply', ddl: "TEXT NOT NULL DEFAULT ''" },
 ];
 
 function applyAdditiveColumns(db: Database): void {

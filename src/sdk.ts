@@ -105,6 +105,7 @@ export type {
   PersonaPatch,
   PersonaRecord,
   PersonaStore,
+  PersonaToolMode,
   PipelineRequest,
   PipelineRuntimeConfig,
   PipelineService,

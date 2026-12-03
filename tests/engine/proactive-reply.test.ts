@@ -64,7 +64,7 @@ describe('proactive reply working memory', () => {
       now: () => NOW,
       ...(residentTools ? { residentTools } : {}),
     });
-    return { calls, generator };
+    return { calls, generator, personas };
   }
 
   it('sends segment 3 auto memory and segment 4 current stimulus to llm.chat', async () => {
@@ -167,5 +167,22 @@ describe('proactive reply working memory', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]!.systemPrompt).toContain('load_skill');
     expect(calls[0]!.systemPrompt).toContain('按需加载技能');
+  });
+
+  it.each(['all', 'selected', 'none'] as const)('filters proactive schemas using scope persona mode %s', async (toolMode) => {
+    const resident = ['policy_first', 'policy_second'].map((name): ToolSpec => ({
+      name, description: name, resident: true,
+      parameters: { type: 'object', properties: {} },
+      execute: async () => 'done',
+    }));
+    const { calls, generator, personas } = setup(() => resident);
+    personas.create({ id: 'proactive-policy', name: 'Proactive policy', body: 'Test persona', toolMode, selectedTools: ['policy_first'] });
+    personas.bindSession(SCOPE, 'proactive-policy');
+
+    await generator({ scopeKey: SCOPE, directives: [] });
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.systemPrompt?.includes('policy_first')).toBe(toolMode !== 'none');
+    expect(calls[0]!.systemPrompt?.includes('policy_second')).toBe(toolMode === 'all');
   });
 });

@@ -100,6 +100,7 @@ const EMPTY_STREAM: StreamingState = { text: '', reasoning: '', tools: [] };
 export interface WebChatViewProps {
   showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
   onNavigate?: (nav: string, subTab: string) => void;
+  authDisabled?: boolean;
 }
 
 const WEBCHAT = 'ext-webchat';
@@ -173,7 +174,7 @@ function ReasoningAccordion({ reasoning }: { reasoning: string }) {
   );
 }
 
-export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
+export function WebChatView({ showToast, onNavigate, authDisabled = false }: WebChatViewProps) {
   const [sessions, setSessions] = React.useState<ChatSession[]>([]);
   const [sessionFilter, setSessionFilter] = React.useState('');
   const [activeId, setActiveId] = React.useState('');
@@ -211,6 +212,13 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
   }, []);
 
   const loadSessions = React.useCallback(async (selectId?: string) => {
+    if (authDisabled) {
+      setSessions([]);
+      activate('');
+      setMessages([]);
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const data = await api<{ sessions: ChatSession[]; defaults?: ChatDefaults }>(
@@ -243,7 +251,7 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
     } finally {
       setLoading(false);
     }
-  }, [activate, showToast]);
+  }, [activate, authDisabled, showToast]);
 
   const closeSse = React.useCallback(() => {
     sseAbortRef.current?.abort();
@@ -869,17 +877,24 @@ export function WebChatView({ showToast, onNavigate }: WebChatViewProps) {
                   这里与真实消息链路完全一致，支持长期记忆召回、工具调用与隔离沙箱执行。生成的图表、表格或文档会自动以卡片回传。
                 </p>
 
-                <div className="mt-6 grid gap-2.5 text-left sm:grid-cols-2">
+                {authDisabled && (
+                  <div className="mx-auto mt-4 max-w-md rounded-xl border border-amber-200/80 bg-amber-50/80 px-3.5 py-2.5 text-left text-[12px] leading-relaxed text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-200">
+                    当前处于无鉴权只读模式，为保护聊天历史与工作区文件，WebChat 会话读取与发送接口已自动锁定。开启管理员密码登录后即可正常对话。
+                  </div>
+                )}
+
+                <div className="mt-6 grid gap-2.5 sm:grid-cols-2">
                   {STARTER_PROMPTS.map((item) => (
                     <button
                       key={item.title}
                       type="button"
+                      disabled={authDisabled}
                       onClick={() => void send(item.prompt)}
-                      className="group rounded-2xl border border-zinc-200/85 bg-zinc-50/60 p-3.5 transition-[background-color,border-color,color,box-shadow,opacity,transform] hover:border-teal-400/60 hover:bg-teal-50/40 hover:shadow-xs dark:border-zinc-800 dark:bg-zinc-900/50 dark:hover:border-teal-500/40 dark:hover:bg-teal-950/25"
+                      className="group cursor-pointer rounded-2xl border border-zinc-200/85 bg-zinc-50/60 p-3.5 text-left transition-[background-color,border-color,color,box-shadow,opacity,transform] hover:border-teal-400/60 hover:bg-teal-50/40 hover:shadow-xs disabled:cursor-not-allowed disabled:opacity-55 dark:border-zinc-800 dark:bg-zinc-900/50 dark:hover:border-teal-500/40 dark:hover:bg-teal-950/25"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">{item.title}</span>
-                        <span className="rounded-full bg-teal-500/12 px-2 py-0.5 text-[12px] font-medium text-teal-700 dark:text-teal-300">
+                        <span className="text-[12px] font-medium text-teal-700 dark:text-teal-400">
                           {item.tag}
                         </span>
                       </div>

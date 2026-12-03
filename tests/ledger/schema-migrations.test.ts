@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LEDGER_DDL, initLedgerSchema } from '../../src/ledger/schema.ts';
+import { createPersonaStore } from '../../src/ledger/personas.ts';
 
 const mediaDdl = LEDGER_DDL.find((statement) => statement.includes('CREATE TABLE IF NOT EXISTS media_assets'))!;
 const traceDdl = LEDGER_DDL.find((statement) => statement.includes('CREATE TABLE IF NOT EXISTS turn_traces'))!;
@@ -117,4 +118,53 @@ describe('existing ledger constraint repairs', () => {
       expect(db.prepare('SELECT outcome FROM turn_traces WHERE id = ?').get('old')).toEqual({ outcome: 'committed' });
     },
   );
+
+  it('adds persona capability columns to an existing database without data loss and is idempotent', () => {
+    db = new Database(':memory:');
+    db.exec(`
+      CREATE TABLE personas (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        body TEXT NOT NULL,
+        begin_dialogs TEXT NOT NULL DEFAULT '[]',
+        revision INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      )
+    `);
+    db.prepare(
+      `INSERT INTO personas (id, name, body, begin_dialogs, revision, created_at, updated_at)
+       VALUES ('legacy', '旧人格', '保留正文', '[{"role":"user","content":"在吗"}]', 7, 1, 2)`,
+    ).run();
+
+    initLedgerSchema(db);
+    initLedgerSchema(db);
+
+    const columns = db.prepare('PRAGMA table_info(personas)').all() as Array<{
+      name: string;
+      dflt_value: string | null;
+    }>;
+    const defaults = Object.fromEntries(columns.map((column) => [column.name, column.dflt_value]));
+    expect(defaults).toMatchObject({
+      tool_mode: "'all'",
+      selected_tools: "'[]'",
+      error_reply: "''",
+    });
+
+    const store = createPersonaStore(db);
+    expect(store.get('legacy')).toMatchObject({
+      id: 'legacy',
+      name: '旧人格',
+      body: '保留正文',
+      beginDialogs: [{ role: 'user', content: '在吗' }],
+      toolMode: 'all',
+      selectedTools: [],
+      errorReply: '',
+      revision: 7,
+      createdAt: 1,
+      updatedAt: 2,
+    });
+    expect(() => db.prepare("UPDATE personas SET tool_mode = 'invalid' WHERE id = 'legacy'").run())
+      .toThrow(/CHECK/);
+  });
 });

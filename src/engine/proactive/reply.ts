@@ -9,6 +9,7 @@ import type {
   WorkingMemoryAssembler,
 } from '../../contracts.ts';
 import { createPersonaResolver } from '../persona-resolve.ts';
+import { restrictPersonaTools } from '../persona-tool-policy.ts';
 import { sessionIdOfScope } from '../scope.ts';
 import type { FollowupDirectiveRecord } from './scheduler.ts';
 
@@ -70,6 +71,8 @@ export function createProactiveReplyGenerator(
     let frame;
     try {
       personaId = resolver.resolve({ scopeKey });
+      const allowedTools = restrictPersonaTools(options.personas.get(personaId));
+      const allowedSet = allowedTools === undefined ? undefined : new Set(allowedTools);
       const recalled = options.recall.recall({
         scopeKey,
         viewer,
@@ -84,7 +87,7 @@ export function createProactiveReplyGenerator(
       }
       frame = options.workingMemory.assemble({
         personaId,
-        tools: options.residentTools?.() ?? [],
+        tools: (options.residentTools?.() ?? []).filter((tool) => allowedSet === undefined || allowedSet.has(tool.name)),
         scopeKey,
         viewer,
         current: { text: '（主动跟进）', receivedAt: at },

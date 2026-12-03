@@ -310,12 +310,12 @@ export function ObservabilityView({ subTab, showToast }: ObservabilityViewProps)
                   {open && (
                     <div className="grid gap-3 border-t border-zinc-100 bg-zinc-50/50 px-3 py-3 text-[12px] dark:border-zinc-800 dark:bg-zinc-950/40 md:grid-cols-[1.2fr_1fr]">
                       <div className="space-y-1.5">
-                        <div className="text-[12px] font-medium uppercase tracking-wide text-zinc-400">阶段时间线</div>
+                        <div className="text-[12px] font-medium text-zinc-500 dark:text-zinc-400">阶段时间线</div>
                         {trace.stages.map((stage, index) => (
                           <div key={`${stage.name}-${index}`} className="flex items-center gap-2">
                             <span className="w-28 shrink-0 truncate font-mono text-zinc-600 dark:text-zinc-300">{stage.name}</span>
                             <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-zinc-200/70 dark:bg-zinc-800">
-                              <div className="h-full rounded-full bg-violet-500/70" style={{ width: `${Math.max(2, (stage.ms / Math.max(1, totalMs)) * 100)}%` }} />
+                              <div className="h-full rounded-full bg-teal-600/75 dark:bg-teal-400/75" style={{ width: `${Math.max(2, (stage.ms / Math.max(1, totalMs)) * 100)}%` }} />
                             </div>
                             <span className="w-12 shrink-0 text-right text-zinc-400">{stage.ms}ms</span>
                           </div>

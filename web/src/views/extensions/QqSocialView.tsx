@@ -496,7 +496,7 @@ export function QqSocialView({ pluginName }: { pluginName: string }) {
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[640px] text-left text-[12px]">
-                  <thead className="text-[11px] uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                  <thead className="text-[12px] text-zinc-500 dark:text-zinc-400">
                     <tr>
                       <th className="py-1.5 pr-3 font-medium">时间</th>
                       <th className="py-1.5 pr-3 font-medium">状态</th>

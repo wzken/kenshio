@@ -33,6 +33,55 @@ interface PersonaBinding {
   boundBy: string;
 }
 
+interface ToolSource {
+  id: string;
+  label: string;
+  kind: 'builtin' | 'plugin' | 'mcp' | 'skill';
+  enabled: boolean;
+  tools: Array<{ name: string; description: string; enabled: boolean }>;
+}
+
+function personaToolSources(ctx: Context): ToolSource[] {
+  const manager = ctx.get('pluginManager') as {
+    listDetailed?: () => Array<{
+      id: string;
+      name: string;
+      isCore?: boolean;
+      enabled: boolean;
+      status?: string;
+      schema?: { title?: string };
+    }>;
+  } | undefined;
+  const metadata = manager?.listDetailed?.() ?? [];
+  const groups = new Map<string, ToolSource>();
+  for (const tool of ctx.pipeline.listTools()) {
+    const source = metadata.find((item) => item.id === tool.plugin || item.name === tool.plugin);
+    const enabled = source?.enabled !== false && (source?.status === undefined || source.status === 'running');
+    const kind = tool.plugin === 'ext-mcp-skills' && tool.name.startsWith('mcp_')
+      ? 'mcp'
+      : tool.plugin === 'ext-mcp-skills' && tool.name === 'load_skill'
+        ? 'skill'
+        : source?.isCore || tool.plugin === 'anonymous' || tool.plugin === 'kernel'
+          ? 'builtin'
+          : 'plugin';
+    const id = kind === 'plugin' ? `plugin:${source?.id ?? tool.plugin}` : kind;
+    let group = groups.get(id);
+    if (!group) {
+      group = {
+        id,
+        label: kind === 'builtin' ? '内置工具' : kind === 'mcp' ? 'MCP' : kind === 'skill' ? '技能' : source?.schema?.title ?? tool.plugin,
+        kind,
+        enabled,
+        tools: [],
+      };
+      groups.set(id, group);
+    }
+    group.enabled ||= enabled;
+    group.tools.push({ name: tool.name, description: tool.spec.description, enabled: enabled && tool.policy?.enabled !== false });
+  }
+  return [...groups.values()];
+}
+
 export const name = 'ext-persona-evolve';
 export const inject: string[] = ['pipeline', 'cognitive'];
 
@@ -529,11 +578,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const bound = scopeKey ? personaStore.personaForSession(scopeKey) : undefined;
     return {
       ok: true,
-      personas: personaStore.list().map((persona) => ({
-        id: persona.id, name: persona.name, body: persona.body, revision: persona.revision,
-        createdAt: persona.createdAt, updatedAt: persona.updatedAt,
-        beginDialogs: persona.beginDialogs,
-      })),
+      personas: personaStore.list(),
+      toolSources: personaToolSources(ctx),
       bindings,
       ...(scopeKey ? { scopeKey, boundPersona: bound ? { id: bound.id, name: bound.name } : null } : {}),
     };
@@ -549,6 +595,34 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (!name || name.length > 64) return { ok: false, error: '人格名称不能为空且不超过 64 字。' };
     if (!text.trim() || text.length > 200_000) return { ok: false, error: '人格正文不能为空且不超过 200000 字。' };
     if (id && !/^[a-zA-Z0-9_.-]{1,64}$/.test(id)) return { ok: false, error: '人格 ID 只允许字母/数字/._-（1–64 字）。' };
+    const settings: Pick<Partial<PersonaRecord>, 'toolMode' | 'selectedTools' | 'errorReply' | 'beginDialogs'> = {};
+    if (body.toolMode !== undefined) {
+      if (body.toolMode !== 'all' && body.toolMode !== 'selected' && body.toolMode !== 'none') {
+        return { ok: false, error: 'toolMode 只允许 all、selected 或 none。' };
+      }
+      settings.toolMode = body.toolMode;
+    }
+    if (body.selectedTools !== undefined) {
+      if (!Array.isArray(body.selectedTools) || !body.selectedTools.every((tool: unknown) => typeof tool === 'string')) {
+        return { ok: false, error: 'selectedTools 必须是字符串数组。' };
+      }
+      settings.selectedTools = [...new Set((body.selectedTools as string[]).map((tool) => tool.trim()).filter(Boolean))];
+    }
+    if (body.errorReply !== undefined) {
+      if (typeof body.errorReply !== 'string') return { ok: false, error: 'errorReply 必须是字符串。' };
+      settings.errorReply = body.errorReply.trim();
+    }
+    if (body.beginDialogs !== undefined) {
+      if (!Array.isArray(body.beginDialogs)) return { ok: false, error: 'beginDialogs 必须是消息数组。' };
+      settings.beginDialogs = [];
+      for (const dialog of body.beginDialogs as unknown[]) {
+        if (typeof dialog !== 'object' || dialog === null || !('role' in dialog) || !('content' in dialog)
+          || (dialog.role !== 'user' && dialog.role !== 'assistant') || typeof dialog.content !== 'string' || !dialog.content.trim()) {
+          return { ok: false, error: 'beginDialogs 仅允许 user/assistant 角色及非空字符串 content。' };
+        }
+        settings.beginDialogs.push({ role: dialog.role, content: dialog.content });
+      }
+    }
     try {
       const existing = id ? personaStore.get(id) : undefined;
       const expectedRaw = body.expectedRevision;
@@ -560,8 +634,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         return { ok: false, error: `人格已被其他编辑更新（当前 revision=${existing.revision}），请刷新后重试。` };
       }
       const record = existing
-        ? personaStore.update(existing.id, { name, body: text }, { expectedRevision: expectedRevision ?? existing.revision })
-        : personaStore.create({ id: id || `persona-${Date.now().toString(36)}`, name, body: text });
+        ? personaStore.update(existing.id, { name, body: text, ...settings }, { expectedRevision: expectedRevision ?? existing.revision })
+        : personaStore.create({ id: id || `persona-${Date.now().toString(36)}`, name, body: text, ...settings });
       return { ok: true, persona: record };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : '保存人格失败，请稍后重试。' };

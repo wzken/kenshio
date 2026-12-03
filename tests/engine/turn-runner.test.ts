@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ActorScheduler, PipelineService, ScopeKey, TurnTraceRecord, UnifiedMessageEvent } from '../../src/contracts.ts';
 import type { ControlledSteerScheduler } from '../../src/engine/actor.ts';
 import type { TurnRunnerConfig } from '../../src/engine/turn-runner.ts';
+import { restrictPersonaTools } from '../../src/engine/persona-tool-policy.ts';
 import {
   createFakeLlm,
   createLiveHarness,
@@ -20,6 +21,78 @@ const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
   vi.restoreAllMocks();
   while (cleanups.length) await cleanups.pop()!();
+});
+
+describe('TurnRunner persona policy', () => {
+  it('copies a selected whitelist and preserves an unrestricted prior whitelist', () => {
+    const selectedTools = ['policy_first'];
+    expect(restrictPersonaTools({ toolMode: 'selected', selectedTools })).toEqual(selectedTools);
+    expect(restrictPersonaTools({ toolMode: 'selected', selectedTools })).not.toBe(selectedTools);
+    const prior = ['policy_second'];
+    expect(restrictPersonaTools({ toolMode: 'all', selectedTools }, prior)).toBe(prior);
+  });
+
+  it.each([
+    { mode: 'none' as const, prior: undefined, expected: [] },
+    { mode: 'none' as const, prior: ['policy_first'], expected: [] },
+    { mode: 'selected' as const, prior: undefined, expected: ['policy_first'] },
+    { mode: 'selected' as const, prior: ['policy_first', 'policy_second'], expected: ['policy_first'] },
+    { mode: 'selected' as const, prior: ['policy_second'], expected: [] },
+    { mode: 'selected' as const, prior: [], expected: [] },
+    { mode: 'all' as const, prior: [], expected: [] },
+    { mode: 'all' as const, prior: ['policy_second'], expected: ['policy_second'] },
+  ])('applies $mode with prior $prior before context hooks and chat', async ({ mode, prior, expected }) => {
+    const h = await createLiveHarness();
+    cleanups.push(() => h.close());
+    const personas = h.ctx.cognitive.personas;
+    personas.create({ id: 'restricted', name: 'Restricted', body: 'Test persona', toolMode: mode, selectedTools: ['policy_first'] });
+    personas.create({ id: 'bound', name: 'Bound', body: 'Bound persona', toolMode: 'all' });
+    personas.bindSession(SCOPE, 'bound');
+    h.ctx.pipeline.registerTurnRule({
+      id: 'persona-policy',
+      resolve: () => ({ personaId: 'restricted', ...(prior === undefined ? {} : { allowedTools: prior }) }),
+    });
+    for (const name of ['policy_first', 'policy_second']) {
+      h.ctx.pipeline.registerTool({
+        name, description: name, resident: true,
+        parameters: { type: 'object', properties: {} },
+        execute: async () => 'done',
+      });
+    }
+    let hookTools: string[] | undefined;
+    h.ctx.on('bot/prepare-context', (request) => { hookTools = request.tools.map((tool) => tool.name); });
+
+    await h.send(groupEvent());
+
+    expect(hookTools).toEqual(expected);
+    expect(h.llm.calls).toHaveLength(1);
+    expect((h.llm.calls[0]!.tools ?? []).map((tool) => tool.name)).toEqual(expected);
+  });
+
+  it.each([
+    { custom: ' rule failure ', personaReply: ' persona failure ', expected: 'rule failure' },
+    { custom: '   ', personaReply: ' persona failure ', expected: 'persona failure' },
+    { custom: undefined, personaReply: ' persona failure ', expected: 'persona failure' },
+    { custom: undefined, personaReply: '   ', expected: '刚才模型那边没接上，要不再说一遍，或者过会儿再叫我？' },
+  ])('uses error reply precedence for $custom and $personaReply', async ({ custom, personaReply, expected }) => {
+    const h = await createLiveHarness({ llm: createFakeLlm({ failChat: true }) });
+    cleanups.push(() => h.close());
+    h.ctx.cognitive.personas.create({ id: 'errors', name: 'Errors', body: 'Test persona', errorReply: personaReply });
+    h.ctx.cognitive.personas.bindSession(SCOPE, 'errors');
+    h.ctx.pipeline.registerTurnRule({
+      id: 'custom-error',
+      resolve(request) {
+        request.decision.customErrorMessage = custom;
+        return {};
+      },
+    });
+
+    await h.send(groupEvent());
+
+    expect(h.delivered).toHaveLength(1);
+    const content = h.delivered[0]!.content;
+    expect(typeof content === 'string' ? content : content.text).toBe(expected);
+  });
 });
 
 function expectAborted(h: LiveHarness): void {
