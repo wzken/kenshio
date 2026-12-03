@@ -33,6 +33,7 @@ interface SandboxStatus {
   workspaceCount: number;
   driver: 'local' | 'sidecar-http';
   isolation: { seccomp: boolean; landlock: boolean; bwrap: boolean };
+  reason?: string;
 }
 
 const driverModes = {
@@ -70,7 +71,11 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
 }
 
 function sandboxIssue(status: SandboxStatus): string {
-  if (status.driver === 'local') return '内置沙箱当前不可用。请检查 Linux 隔离支持，或配置独立 Sidecar。';
+  if (status.driver === 'local') {
+    return status.reason
+      ? `内置沙箱当前不可用：${status.reason}。`
+      : '内置沙箱当前不可用。请检查 Linux 隔离支持，或配置独立 Sidecar。';
+  }
   if (!status.configured) return '请为 Sidecar 配置沙箱地址和令牌。';
   return '连接 Sidecar 失败，请检查容器状态和网络。';
 }

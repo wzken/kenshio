@@ -34,6 +34,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | 服务 | 成员 | 签名 |
 | :--- | :--- | :--- |
 | LocalSandboxService | available | available(): Promise<boolean>; |
+| LocalSandboxService | unavailableReason | unavailableReason?(): string \| undefined; |
 | LocalSandboxService | execute | execute(request: LocalSandboxRequest): Promise<SandboxResponse>; |
 | ApprovalService | request | request(req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalOutcome>; |
 | ApprovalService | listPending | listPending(): PendingApproval[]; |

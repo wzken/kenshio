@@ -266,6 +266,36 @@ describe('ext-tts outbound speech', () => {
     }
   });
 
+  it('preserves a substantive multi-line LLM reply alongside tts_speak when dualOutput=true', async () => {
+    const bytes = Uint8Array.from([0x49, 0x44, 0x33, 7, 8, 9]);
+    vi.stubGlobal('fetch', vi.fn(async () => fakeAudioResponse(bytes)));
+    const llm = createFakeLlm({ reply: '1. 第一条要点\n2. 第二条要点\n3. 第三条要点' });
+    const h = await createLiveHarness({ llm });
+    mockWebui(h.ctx);
+    try {
+      await h.ctx.plugin(extTts, { enabled: true, baseUrl: 'https://8.8.8.8', mode: 'tool', dualOutput: true });
+      llm.controller.toolCallsQueue.push([{ id: 'tts-2', name: 'tts_speak', args: { text: '已为你整理好三条要点。' } }]);
+      await h.send(privateEvent({ text: '列个清单并用语音总结一下' }));
+      expect(h.delivered).toHaveLength(1);
+      expect(h.delivered[0]!.content).toMatchObject({
+        text: '1. 第一条要点\n2. 第二条要点\n3. 第三条要点',
+        records: [expect.any(String)],
+      });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('accepts browser-reported video/mp4, video/ogg and octet-stream MIME when audio magic bytes match', () => {
+    const m4a = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from('ftypM4A ', 'latin1'), Buffer.alloc(8)]);
+    const ogg = Buffer.from([0x4f, 0x67, 0x67, 0x53, 0x00, 0x02]);
+    const mp3 = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    expect(extTts.validateReferenceAudio(m4a, 'voice.m4a', 'video/mp4').mime).toBe('audio/mp4');
+    expect(extTts.validateReferenceAudio(ogg, 'voice.ogg', 'video/ogg').mime).toBe('audio/ogg');
+    expect(extTts.validateReferenceAudio(mp3, 'voice.mp3', 'application/octet-stream').mime).toBe('audio/mpeg');
+    expect(() => extTts.validateReferenceAudio(Buffer.from('not-audio'), 'voice.m4a', 'video/mp4')).toThrow('不符');
+  });
+
   it('calls the OpenAI-compatible endpoint, filters Markdown, caches a controlled audio file and reports status without secrets', async () => {
     const fetchMock = vi.fn(async () => fakeAudioResponse(Uint8Array.from([0x49, 0x44, 0x33, 1, 2, 3])));
     vi.stubGlobal('fetch', fetchMock);

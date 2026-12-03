@@ -1192,6 +1192,7 @@ export interface LocalSandboxRequest {
 
 export interface LocalSandboxService {
   available(): Promise<boolean>;
+  unavailableReason?(): string | undefined;
   execute(request: LocalSandboxRequest): Promise<SandboxResponse>;
 }
 

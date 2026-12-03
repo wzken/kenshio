@@ -47,6 +47,8 @@ describe('Docker sandbox isolation configuration', () => {
     expect(botDockerfile).toContain('--target /usr/lib/python3/dist-packages');
     expect(botDockerfile).toContain('matplotlib pandas openpyxl pypdf python-docx EbookLib');
     expect(botDockerfile).toContain('fontconfig fonts-noto-cjk');
+    expect(botDockerfile).toContain('fc-cache -f');
+    expect(botDockerfile).not.toContain('--only-binary=:all:');
     expect(botDockerfile).toContain('/usr/share/kenshio/matplotlibrc');
     expect(bot).toContain('INSTALL_SANDBOX_PY: ${INSTALL_SANDBOX_PY:-true}');
   });

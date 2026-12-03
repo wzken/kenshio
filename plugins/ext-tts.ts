@@ -46,9 +46,9 @@ type NewVoice = Omit<VoiceProfile, 'id' | 'createdAt' | 'localAudioFile' | 'last
 const REFERENCE_AUDIO_MIME = {
   wav: ['audio/wav', 'audio/wave', 'audio/x-wav', 'audio/vnd.wave'],
   mp3: ['audio/mpeg', 'audio/mp3', 'audio/mpeg3', 'audio/x-mp3', 'audio/x-mpeg-3'],
-  ogg: ['audio/ogg', 'application/ogg', 'audio/x-ogg'],
+  ogg: ['audio/ogg', 'application/ogg', 'audio/x-ogg', 'video/ogg'],
   flac: ['audio/flac', 'audio/x-flac'],
-  m4a: ['audio/mp4', 'audio/m4a', 'audio/x-m4a'],
+  m4a: ['audio/mp4', 'audio/m4a', 'audio/x-m4a', 'video/mp4'],
 };
 
 type AudioExtension = keyof typeof REFERENCE_AUDIO_MIME;
@@ -114,7 +114,12 @@ export function validateReferenceAudio(bytes: Buffer, fileName: unknown, mime?: 
   const extension = audioExtension(fileName);
   if (!extension) throw new VoiceStoreError(400, '参考音频格式仅支持 WAV、MP3、OGG、FLAC 或 M4A');
   const suppliedMime = typeof mime === 'string' ? mime.split(';', 1)[0].trim().toLowerCase() : mime;
-  if (suppliedMime !== undefined && suppliedMime !== '' && !REFERENCE_AUDIO_MIME[extension].some((value) => value === suppliedMime)) {
+  if (
+    suppliedMime !== undefined &&
+    suppliedMime !== '' &&
+    suppliedMime !== 'application/octet-stream' &&
+    !REFERENCE_AUDIO_MIME[extension].some((value) => value === suppliedMime)
+  ) {
     throw new VoiceStoreError(400, '参考音频的 MIME 类型与文件扩展名不符');
   }
   if (!audioHasMagic(bytes, extension)) throw new VoiceStoreError(400, '参考音频内容与文件扩展名不符');
@@ -888,7 +893,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   if (configured && cfg.mode === 'tool') {
     const disposeTool = ctx.pipeline.registerTool({
       name: 'tts_speak',
-      description: '当用户希望听到语音时，将给定文本合成为一条语音消息发送到当前会话。可使用默认音色或指定音色名称、音色库 ID。语音会随本轮回复自动发送。',
+      description: '当用户希望听到语音时，将给定文本合成为一条语音消息发送到当前会话。可使用默认音色或指定音色名称、音色库 ID。语音会随本轮回复自动发送；若用户同时需要详细文字清单或长正文，请在本轮最终回复中完整输出。',
       resident: false,
       triggers: ['发语音', '读给我听', '用语音回复', '语音', '朗读', '念给我', '读给我', '用声音', 'tts', 'read aloud', 'voice message', 'say it aloud', 'speak'],
       timeoutMs: cfg.timeoutMs,

@@ -152,10 +152,18 @@ describe('sandbox status probe', () => {
   });
 
   it('reports unavailable isolation and keeps explicit sidecar selection when credentials are missing', async () => {
-    const options = { dataDir: makeDataDir(), env: {}, localSandbox: { available: async () => false } };
+    const options = {
+      dataDir: makeDataDir(),
+      env: {},
+      localSandbox: {
+        available: async () => false,
+        unavailableReason: () => '宿主机内核未启用 Landlock（需 Linux 5.13+），或请启用独立 Sidecar 沙盒',
+      },
+    };
     expect(await getSandboxStatus(options)).toMatchObject({
       configured: true, reachable: false, driver: 'local',
       isolation: { seccomp: false, landlock: false, bwrap: false },
+      reason: expect.stringContaining('Landlock'),
     });
     expect(await getSandboxStatus({ ...options, config: { driverMode: 'sidecar' } })).toMatchObject({
       configured: false, reachable: false, driver: 'sidecar-http',

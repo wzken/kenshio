@@ -12,6 +12,22 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const PROBE_CACHE_MS = 15_000;
 const UNAVAILABLE = 'isolated local sandbox unavailable';
 
+const PROBE_REASON_LABELS: Record<string, string> = {
+  landlock_unsupported: '宿主机内核未启用 Landlock（需 Linux 5.13+），或请启用独立 Sidecar 沙盒',
+  seccomp_unsupported: '容器环境未启用 seccomp 或缺少 libseccomp2',
+  unsupported_arch: '当前 CPU 架构暂不支持内置沙盒（仅支持 x86_64 / arm64）',
+  root_uid_forbidden: '内置沙盒禁止以 root 身份运行，请使用非特权用户（如 UID 1000）',
+  workspace_invalid: '工作区目录不可写或路径无效',
+  probe_failed: '内置沙盒自检未通过，请确认 python3 与系统隔离特性可用',
+};
+
+function describeProbeReason(raw: unknown): string {
+  if (typeof raw === 'string' && Object.hasOwn(PROBE_REASON_LABELS, raw)) {
+    return PROBE_REASON_LABELS[raw]!;
+  }
+  return PROBE_REASON_LABELS.probe_failed!;
+}
+
 function invoke(
   runner: string, root: string, timeoutMs: number, request?: LocalSandboxRequest,
 ): Promise<unknown> {
@@ -85,6 +101,7 @@ export function createLocalSandbox(workspacesRoot: string): LocalSandboxService 
   const root = resolve(workspacesRoot);
   let probe: Promise<boolean> | undefined;
   let probedAt = 0;
+  let lastReason: string | undefined;
   let running = false;
 
   function runnerPath(): string {
@@ -92,12 +109,30 @@ export function createLocalSandbox(workspacesRoot: string): LocalSandboxService 
   }
 
   function available(): Promise<boolean> {
-    if (process.platform !== 'linux' || !process.getuid?.()) return Promise.resolve(false);
+    if (process.platform !== 'linux') {
+      lastReason = '内置隔离沙盒仅支持 Linux 容器环境，当前平台请配置独立 Sidecar';
+      return Promise.resolve(false);
+    }
+    if (!process.getuid?.()) {
+      lastReason = PROBE_REASON_LABELS.root_uid_forbidden;
+      return Promise.resolve(false);
+    }
     if (!probe || Date.now() - probedAt >= PROBE_CACHE_MS) {
       probedAt = Date.now();
       probe = Promise.resolve().then(() => invoke(runnerPath(), root, 8_000)).then(
-        (result) => Boolean(result && typeof result === 'object' && 'ready' in result && result.ready === true),
-        () => false,
+        (result) => {
+          if (result && typeof result === 'object' && 'ready' in result && result.ready === true) {
+            lastReason = undefined;
+            return true;
+          }
+          const code = result && typeof result === 'object' && 'reason' in result ? (result as { reason?: unknown }).reason : undefined;
+          lastReason = describeProbeReason(code);
+          return false;
+        },
+        () => {
+          lastReason = PROBE_REASON_LABELS.probe_failed;
+          return false;
+        },
       );
     }
     return probe;
@@ -105,6 +140,7 @@ export function createLocalSandbox(workspacesRoot: string): LocalSandboxService 
 
   return {
     available,
+    unavailableReason: () => lastReason,
     async execute(request) {
       request.signal.throwIfAborted();
       if (!/^[a-f0-9]{16,64}$/.test(request.scopeHash)

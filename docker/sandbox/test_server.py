@@ -246,6 +246,27 @@ class RunnerTests(unittest.TestCase):
             ],
         )
 
+    def test_local_resource_limits_allow_scientific_python_virtual_memory(self):
+        resource = Mock()
+        resource.RLIM_INFINITY = -1
+        resource.RLIMIT_CORE = 1
+        resource.RLIMIT_FSIZE = 2
+        resource.RLIMIT_CPU = 3
+        resource.RLIMIT_NPROC = 4
+        resource.RLIMIT_NOFILE = 5
+        resource.RLIMIT_AS = 6
+        resource.getrlimit.side_effect = [(-1, -1)] * 6
+        runner.apply_limits(30, resource, local=True)
+        limits = dict(call.args for call in resource.setrlimit.call_args_list)
+        self.assertEqual(limits[6], (2048 * 1024 * 1024, 2048 * 1024 * 1024))
+
+    def test_probe_failure_reason_maps_known_isolation_causes(self):
+        self.assertEqual(runner.probe_failure_reason(RuntimeError("landlock_unsupported")), "landlock_unsupported")
+        self.assertEqual(runner.probe_failure_reason(RuntimeError("cannot activate runner seccomp filter")), "seccomp_unsupported")
+        self.assertEqual(runner.probe_failure_reason(RuntimeError("unsupported sandbox architecture")), "unsupported_arch")
+        self.assertEqual(runner.probe_failure_reason(RuntimeError("local sandbox requires an unprivileged identity")), "root_uid_forbidden")
+        self.assertEqual(runner.probe_failure_reason(RuntimeError("unexpected")), "probe_failed")
+
 
 if __name__ == "__main__":
     unittest.main()

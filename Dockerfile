@@ -93,8 +93,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     apt-get install -y --no-install-recommends python3 libseccomp2; \
     if [ "$INSTALL_SANDBOX_PY" = "true" ]; then \
       apt-get install -y --no-install-recommends python3-pip fontconfig fonts-noto-cjk; \
+      fc-cache -f; \
       PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.org/simple}" \
-        /usr/bin/python3 -m pip install --only-binary=:all: --target /usr/lib/python3/dist-packages \
+        /usr/bin/python3 -m pip install --target /usr/lib/python3/dist-packages \
         matplotlib pandas openpyxl pypdf python-docx EbookLib; \
       install -D -m 0644 /tmp/kenshio-matplotlibrc /usr/share/kenshio/matplotlibrc; \
     fi; \

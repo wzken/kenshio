@@ -338,13 +338,26 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           }
           payload = response.payload;
         }
-      } catch {
-        log.warn(`沙箱调用失败（${mode}）`);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const lowered = message.toLowerCase();
+        log.warn(`沙箱调用失败（${mode}）：${message.slice(0, 160)}`);
         if (signal.aborted) return '沙箱调用已取消，本次没有产生任何文件。';
         if (timeoutController.signal.aborted) {
           return `沙箱调用等待超时（${timeoutSec + 15}s），本次未投递文件。`;
         }
-        return mode === 'local' ? '内置沙箱不可用，请查看配置中心的隔离状态。' : '独立沙箱暂时无法连接。';
+        if (mode === 'local') {
+          if (lowered.includes('busy')) return '内置沙箱正忙（已有脚本正在运行），请稍后重试。';
+          if (lowered.includes('memory budget')) return '脚本超出内置沙箱内存上限（384 MB），已强制终止。';
+          if (lowered.includes('workspace') || lowered.includes('link or special file')) {
+            return '工作区超出容量/条目限额或包含不安全链接，已拒绝执行。';
+          }
+          const detail = local?.unavailableReason?.();
+          return detail
+            ? `内置沙箱不可用：${detail}。`
+            : '内置沙箱不可用，请查看配置中心的隔离状态。';
+        }
+        return '独立沙箱暂时无法连接。';
       } finally {
         clearTimeout(timer);
       }

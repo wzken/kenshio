@@ -19,6 +19,7 @@ export interface SandboxStatus {
   workspaceCount: number;
   driver: 'local' | 'sidecar-http';
   isolation: { seccomp: boolean; landlock: boolean; bwrap: boolean };
+  reason?: string;
 }
 
 export interface SandboxStatusOptions {
@@ -27,7 +28,7 @@ export interface SandboxStatusOptions {
   /** ext-sandbox 的持久化配置（plugin-configs.json 中该插件条目）。 */
   config?: Record<string, unknown>;
   fetchImpl?: typeof fetch;
-  localSandbox?: Pick<LocalSandboxService, 'available'>;
+  localSandbox?: Pick<LocalSandboxService, 'available' | 'unavailableReason'>;
   /** 默认 2000ms；单测可缩短。 */
   timeoutMs?: number;
 }
@@ -90,11 +91,14 @@ export async function getSandboxStatus(options: SandboxStatusOptions): Promise<S
     }
   }
 
+  const reason = driver === 'local' && !reachable ? options.localSandbox?.unavailableReason?.() : undefined;
+
   return {
     configured: driver === 'local' ? Boolean(options.localSandbox) : Boolean(healthUrl),
     reachable,
     driver,
     isolation: { seccomp: reachable, landlock: reachable && driver === 'local', bwrap: false },
+    ...(reason ? { reason } : {}),
     allowGroupUsers: boolOf(config.allowGroupUsers, false),
     allowPrivateUsers: boolOf(config.allowPrivateUsers, false),
     timeoutSec: intOf(config.defaultTimeoutSec, DEFAULT_TIMEOUT_SEC, MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC),

@@ -1058,7 +1058,17 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       const outboundImages = reason.outboundImages ?? [];
       const outboundFiles = reason.outboundFiles ?? [];
       const voiceReply = reason.voiceReply;
-      const text = voiceReply ? voiceReply.text : reason.text || turnConfig.emptyReplyFallback || '';
+      const reasonText = reason.text?.trim() ?? '';
+      // `dualOutput=false`（voiceReply.text 为空）严格只发语音；
+      // `dualOutput=true` 时，若模型在工具调用后输出了多行或长正文，保留正文避免丢失；
+      // 仅在模型只回了一句简短确认（如“已发送语音”）时用语音台词兜底。
+      const text = voiceReply
+        ? (voiceReply.text
+            ? (reasonText && (reasonText.includes('\n') || reasonText.length > Math.max(voiceReply.text.length * 2, 60))
+                ? reason.text
+                : voiceReply.text)
+            : '')
+        : reason.text || turnConfig.emptyReplyFallback || '';
       const outboundDeliverables = reason.deliverables ?? [];
       // 附件和产物可以单独发送。只有没有文字也没有内容才是空回复。
       if (

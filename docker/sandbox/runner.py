@@ -109,7 +109,10 @@ def apply_limits(timeout: int, resource_module, local: bool = False) -> None:
         (resource_module.RLIMIT_NOFILE, 256),
     ]
     if local:
-        limits.append((resource_module.RLIMIT_AS, 384 * 1024 * 1024))
+        # Virtual address space cap (2 GiB) stops unbounded mmap bombs while allowing
+        # NumPy/OpenBLAS/pandas/matplotlib shared libraries to load; real group RSS
+        # is still enforced at MAX_GROUP_RSS_BYTES (384 MiB) by enforce_group_memory().
+        limits.append((resource_module.RLIMIT_AS, 2048 * 1024 * 1024))
     for limit, requested in limits:
         _soft, hard = resource_module.getrlimit(limit)
         value = requested if hard == resource_module.RLIM_INFINITY else min(requested, hard)
@@ -128,11 +131,17 @@ def install_landlock(workspace_fd, scratch, script):
         raise RuntimeError("unsupported sandbox architecture")
     libc = ctypes.CDLL(None, use_errno=True)
     create_ruleset, add_rule, restrict_self = 444, 445, 446
-    if libc.syscall(create_ruleset, None, 0, 1) < 3:  # ABI 3 added truncate mediation.
-        raise RuntimeError("sandbox requires Landlock ABI 3 or newer")
+    abi = libc.syscall(create_ruleset, None, 0, 1)
+    if abi < 1:  # ABI 1 (Linux 5.13+); ABI 2 adds refer (5.19+); ABI 3 adds truncate (6.2+).
+        raise RuntimeError("landlock_unsupported")
     execute, write_file, read_file, read_dir = (1 << bit for bit in range(4))
     remove_dir, remove_file, make_dir, make_reg, refer, truncate = (1 << bit for bit in (4, 5, 7, 8, 13, 14))
-    handled = ctypes.c_uint64((1 << 15) - 1)
+    handled_bits = (1 << 13) - 1
+    if abi >= 2:
+        handled_bits |= refer
+    if abi >= 3:
+        handled_bits |= truncate
+    handled = ctypes.c_uint64(handled_bits)
     ruleset = libc.syscall(create_ruleset, ctypes.byref(handled), ctypes.sizeof(handled), 0)
     if ruleset < 0:
         raise OSError(ctypes.get_errno(), "cannot create sandbox filesystem rules")
@@ -142,7 +151,7 @@ def install_landlock(workspace_fd, scratch, script):
         _fields_ = [("access", ctypes.c_uint64), ("fd", ctypes.c_int)]
 
     def add(fd, access):
-        rule = PathRule(access, fd)
+        rule = PathRule(access & handled_bits, fd)
         if libc.syscall(add_rule, ruleset, 1, ctypes.byref(rule), 0) < 0:
             raise OSError(ctypes.get_errno(), "cannot add sandbox filesystem rule")
 
@@ -375,7 +384,10 @@ def run_local(directory_fd, scratch, interpreter, code, timeout, control_fd):
             # The leader can exit with data still buffered in the kernel pipes.
             for stream, buffer in outputs.items():
                 while len(buffer) < MAX_OUTPUT_BYTES:
-                    data = os.read(stream.fileno(), MAX_OUTPUT_BYTES - len(buffer))
+                    try:
+                        data = os.read(stream.fileno(), MAX_OUTPUT_BYTES - len(buffer))
+                    except BlockingIOError:
+                        break
                     if not data:
                         break
                     buffer.extend(data)
@@ -475,6 +487,19 @@ with open('probe.txt', 'w') as file:
         raise RuntimeError("local sandbox readiness probe failed")
 
 
+def probe_failure_reason(error: Exception) -> str:
+    text = str(error).lower()
+    if "landlock_unsupported" in text or "landlock" in text:
+        return "landlock_unsupported"
+    if "seccomp" in text:
+        return "seccomp_unsupported"
+    if "unsupported sandbox architecture" in text:
+        return "unsupported_arch"
+    if "unprivileged identity" in text:
+        return "root_uid_forbidden"
+    return "probe_failed"
+
+
 def main() -> None:
     import resource
 
@@ -483,9 +508,15 @@ def main() -> None:
         try:
             print(json.dumps(local_main(sys.argv[1], sys.argv[2]), ensure_ascii=True))
         except WorkspaceError as error:
-            print(json.dumps({"error": str(error)}))
-        except Exception:
-            print(json.dumps({"error": "isolated local sandbox unavailable"}))
+            if sys.argv[1] == "--local-probe":
+                print(json.dumps({"ready": False, "reason": "workspace_invalid"}))
+            else:
+                print(json.dumps({"error": str(error)}))
+        except Exception as error:
+            if sys.argv[1] == "--local-probe":
+                print(json.dumps({"ready": False, "reason": probe_failure_reason(error)}))
+            else:
+                print(json.dumps({"error": "isolated local sandbox unavailable"}))
         return
     if os.geteuid() == 0 or len(sys.argv) != 4 or sys.argv[1] not in ("python3", "bash"):
         raise SystemExit("runner must execute a supported script as a non-root identity")

@@ -338,4 +338,36 @@ describe('ext-sandbox 隔离沙箱插件', () => {
     expect(result).toContain('已发送文件：（无）');
     await ctx.root.fiber.dispose();
   });
+
+  it('SANDBOX-03: 内置沙盒错误区分并发繁忙、内存超限、工作区限额与不可用原因', async () => {
+    vi.stubEnv('KENSHIO_SANDBOX_URL', '');
+    vi.stubEnv('KENSHIO_SANDBOX_TOKEN', '');
+    const cases: Array<{ err: Error; reason?: string; expected: string }> = [
+      { err: new Error('local sandbox busy'), expected: '内置沙箱正忙' },
+      { err: new Error('local sandbox process group exceeded its memory budget'), expected: '内存上限' },
+      { err: new Error('workspace byte limit exceeded'), expected: '工作区超出容量' },
+      { err: new Error('isolated local sandbox unavailable'), reason: '宿主机内核未启用 Landlock', expected: 'Landlock' },
+    ];
+    for (const item of cases) {
+      const dataDir = makeDataDir();
+      const ctx = new Context();
+      await ctx.plugin(pipelinePlugin, {});
+      ctx.provide('auth', { isAdmin: () => true } as never);
+      ctx.provide('localSandbox', {
+        available: async () => false,
+        unavailableReason: () => item.reason,
+        execute: async () => { throw item.err; },
+      });
+      await ctx.plugin(
+        { name: extSandbox.name, inject: extSandbox.inject.required, apply: extSandbox.apply },
+        { allowPrivateUsers: true, __dataDir: dataDir },
+      );
+      const pipeline = ctx.get('pipeline') as unknown as {
+        invokeTool(name: string, args: unknown, event?: UnifiedMessageEvent): Promise<string | ReplyContent>;
+      };
+      const out = String(await pipeline.invokeTool('sandbox_exec', { language: 'python', code: 'print(1)' }, makeEvent({ senderId: ADMIN_ID })));
+      expect(out).toContain(item.expected);
+      await ctx.root.fiber.dispose();
+    }
+  });
 });
