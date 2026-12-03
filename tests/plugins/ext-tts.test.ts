@@ -9,6 +9,8 @@ import {
   type ReplyContent,
   type ToolSpec,
   type UnifiedMessageEvent,
+  type WebuiRequest,
+  type WebuiResponse,
 } from '../../src/contracts.ts';
 import { buildOneBotSendRequest } from '../../src/plugins/adapter-onebot/send.ts';
 import { fillSchemaDefaults } from '../../src/plugins/webui/plugin-utils.ts';
@@ -68,15 +70,7 @@ function makePipelineRequest(event = makeEvent()): PipelineRequest {
 async function createTtsEnv(config: Record<string, unknown> = {}) {
   const dataDir = makeDataDir();
   const ctx = new Context();
-  const routes = new Map<string, (req: {
-    body?: Record<string, unknown>;
-    query?: Record<string, string>;
-    params?: Record<string, string>;
-  }, res?: {
-    status?: number;
-    headers?: Record<string, unknown>;
-    payload?: unknown;
-  }) => unknown>();
+  const routes = new Map<string, (req: WebuiRequest, res?: WebuiResponse) => unknown>();
   const warnings: string[] = [];
   const tools = new Map<string, ToolSpec>();
   ctx.provide('pipeline', {
@@ -145,6 +139,44 @@ function fakeAudioResponse(bytes: Uint8Array, status = 200): Response {
     status,
     headers: { 'Content-Type': 'audio/mpeg', 'Content-Length': String(bytes.byteLength) },
   });
+}
+
+const referenceWav = Buffer.from(
+  '524946462800000057415645666d74201000000001000100803e0000007d000002001000646174610400000000000000',
+  'hex',
+);
+const referenceUpload = {
+  fileName: 'reference.wav',
+  mimeType: 'audio/wav',
+  audioBase64: referenceWav.toString('base64'),
+  promptText: '这段是参考音频。',
+  promptLang: 'zh',
+  textLang: 'en',
+};
+
+async function createVoice(env: Awaited<ReturnType<typeof createTtsEnv>>, body: Record<string, unknown>) {
+  const result = await env.routes.get('POST /voices')!({ body }) as {
+    ok: boolean;
+    voice: { id: string; voiceId?: string; localAudioFile?: string };
+  };
+  expect(result).toMatchObject({ ok: true, voice: { id: expect.any(String) } });
+  return result.voice;
+}
+
+async function getReferenceSample(env: Awaited<ReturnType<typeof createTtsEnv>>, id: string) {
+  const response = {
+    status: 0,
+    headers: new Headers(),
+    chunks: [] as Buffer[],
+    writeHead(status: number, headers?: Record<string, string | number | string[]>) {
+      this.status = status;
+      for (const [key, value] of Object.entries(headers ?? {})) this.headers.set(key, String(value));
+    },
+    write(chunk: string | Uint8Array) { this.chunks.push(Buffer.from(chunk)); },
+    end(chunk?: string | Uint8Array) { if (chunk !== undefined) this.chunks.push(Buffer.from(chunk)); },
+  };
+  await env.routes.get('GET /voices/:id/sample')!({ params: { id } }, response);
+  return { status: response.status, headers: response.headers, bytes: Buffer.concat(response.chunks) };
 }
 
 describe('ext-tts outbound speech', () => {
@@ -251,7 +283,7 @@ describe('ext-tts outbound speech', () => {
 
     const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe('https://8.8.8.8/audio/speech');
-    expect((init.headers as Record<string, string>).Authorization).toBe('Bearer sk-test-secret-12345');
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer sk-test-secret-12345');
     const body = JSON.parse(String(init.body)) as Record<string, unknown>;
     expect(body).toMatchObject({ model: 'tts-1', voice: 'nova', response_format: 'mp3' });
     expect(body.input).toBe('Hello world');
@@ -444,6 +476,250 @@ describe('ext-tts outbound speech', () => {
     expect(fs.existsSync(stale)).toBe(false);
     expect(fs.existsSync(fresh)).toBe(true);
     await scope.dispose();
+  });
+});
+
+describe('ext-tts voice library', () => {
+  it('uploads a SiliconFlow sample, synchronizes the cloud catalog, synthesizes with the URI and removes it on both sides', async () => {
+    const uri = 'speech:mock-model:uploaded-voice';
+    const remoteUri = 'speech:mock-model:remote-voice';
+    const fetchMock = vi.fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(Response.json({ uri }))
+      .mockResolvedValueOnce(Response.json({ results: [
+        { uri, customName: 'Cloud duplicate' },
+        { uri: remoteUri, customName: 'Remote only' },
+      ] }))
+      .mockResolvedValueOnce(fakeAudioResponse(Uint8Array.from([1, 2])))
+      .mockResolvedValueOnce(Response.json({}));
+    vi.stubGlobal('fetch', fetchMock);
+    const model = 'FunAudioLLM/CosyVoice2-0.5B';
+    const env = await createTtsEnv({ provider: 'siliconflow', baseUrl: 'https://8.8.8.8/v1', model });
+    try {
+      const voice = await createVoice(env, { name: 'My voice', ...referenceUpload, keepLocal: true });
+      expect(voice).toMatchObject({ name: 'My voice', voiceId: uri, provider: 'siliconflow' });
+      const [uploadUrl, uploadInit] = fetchMock.mock.calls[0]!;
+      expect(uploadUrl).toBe('https://8.8.8.8/v1/uploads/audio/voice');
+      expect(uploadInit).toMatchObject({ method: 'POST', redirect: 'error' });
+      const headers = new Headers(uploadInit.headers);
+      expect(headers.get('Authorization')).toBe('Bearer sk-test-secret-12345');
+      expect(headers.has('Content-Type')).toBe(false); // Fetch adds the multipart boundary.
+      expect(uploadInit.body).toBeInstanceOf(FormData);
+      const form = uploadInit.body as FormData;
+      expect(form.get('model')).toBe(model);
+      expect(form.get('customName')).toBe('My voice');
+      expect(form.get('text')).toBe(referenceUpload.promptText);
+      const file = form.get('file') as File;
+      expect(file).toBeInstanceOf(File);
+      expect(file.type).toBe('audio/wav');
+      expect(Buffer.from(await file.arrayBuffer())).toEqual(referenceWav);
+      expect(fs.readFileSync(path.join(env.dataDir, 'tts-voices', 'index.json'), 'utf8')).toContain(uri);
+
+      const list = env.routes.get('GET /voices')!;
+      expect(await list({})).toMatchObject({ ok: true, voices: [expect.objectContaining({ id: voice.id, voiceId: uri })] });
+      expect(fetchMock).toHaveBeenCalledOnce();
+      const synced = await list({ query: { sync: '1' } }) as { ok: boolean; voices: Array<{ voiceId: string }> };
+      expect(synced.ok).toBe(true);
+      expect(synced.voices.map(({ voiceId }) => voiceId).sort()).toEqual([remoteUri, uri].sort());
+      expect(synced.voices).toContainEqual(expect.objectContaining({ id: voice.id, name: 'My voice' }));
+      expect(fetchMock).toHaveBeenNthCalledWith(2, 'https://8.8.8.8/v1/audio/voice/list', expect.objectContaining({ method: 'GET', redirect: 'error' }));
+
+      expect(await env.routes.get('POST /preview')!({ body: { text: 'Try this voice', voiceProfileId: voice.id } })).toMatchObject({ ok: true });
+      const [speechUrl, speechInit] = fetchMock.mock.calls[2]!;
+      expect(speechUrl).toBe('https://8.8.8.8/v1/audio/speech');
+      expect(speechInit.redirect).toBe('error');
+      expect(JSON.parse(String(speechInit.body))).toMatchObject({ model, voice: uri, input: 'Try this voice' });
+
+      expect(await env.routes.get('DELETE /voices/:id')!({ params: { id: voice.id }, query: { remote: '1' } })).toMatchObject({ ok: true });
+      const [deleteUrl, deleteInit] = fetchMock.mock.calls[3]!;
+      expect(deleteUrl).toBe('https://8.8.8.8/v1/audio/voice/deletions');
+      expect(deleteInit).toMatchObject({ method: 'POST', redirect: 'error' });
+      expect(JSON.parse(String(deleteInit.body))).toEqual({ uri });
+      expect(fs.existsSync(path.join(env.dataDir, 'tts-voices', voice.localAudioFile!))).toBe(false);
+      expect(await list({})).toMatchObject({ voices: expect.not.arrayContaining([expect.objectContaining({ voiceId: uri })]) });
+    } finally {
+      await env.pluginScope.dispose();
+    }
+  });
+
+  it('rejects private SiliconFlow endpoints and keeps local deletion consistent when remote deletion fails', async () => {
+    const secret = 'sk-test-secret-12345';
+    const upstreamBearer = 'provider-bearer-private';
+    const baseUrl = 'http://127.0.0.1:9876/v1';
+    const upstreamError = `request to ${baseUrl} failed: apiKey=${secret} Authorization: Bearer ${upstreamBearer}, host 192.168.2.17`;
+    const fetchMock = vi.fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockRejectedValue(new Error(upstreamError));
+    vi.stubGlobal('fetch', fetchMock);
+    const blocked = await createTtsEnv({ provider: 'siliconflow', baseUrl });
+    const allowed = await createTtsEnv({ provider: 'siliconflow', baseUrl, allowPrivateEndpoint: true });
+    try {
+      const upload = { name: 'Clone request', ...referenceUpload };
+      expect(await blocked.routes.get('POST /voices')!({ body: upload })).toMatchObject({ ok: false });
+      await blocked.routes.get('GET /voices')!({ query: { sync: '1' } });
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      const failedUpload = await allowed.routes.get('POST /voices')!({ body: upload });
+      expect(failedUpload).toMatchObject({ ok: false });
+      const failedSync = await allowed.routes.get('GET /voices')!({ query: { sync: '1' } });
+      const local = await createVoice(allowed, { name: 'Existing remote voice', voiceId: 'speech:example' });
+      const deleted = await allowed.routes.get('DELETE /voices/:id')!({ params: { id: local.id }, query: { remote: '1' } });
+      expect(deleted).toMatchObject({ ok: true, warning: expect.any(String) });
+      expect(await allowed.routes.get('GET /voices')!({})).toMatchObject({ ok: true, voices: [] });
+      const visible = JSON.stringify([failedUpload, failedSync, deleted, allowed.routes.get('GET /status')!({}), allowed.warnings]);
+      for (const value of [secret, upstreamBearer, '127.0.0.1', '192.168.2.17']) {
+        expect(visible).not.toContain(value);
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(fetchMock.mock.calls.every(([, init]) => init.redirect === 'error')).toBe(true);
+    } finally {
+      await blocked.pluginScope.dispose();
+      await allowed.pluginScope.dispose();
+    }
+  });
+
+  it('stores GPT-SoVITS reference audio under a generated filename and uses the mapped path for preview and the speech tool', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => fakeAudioResponse(Uint8Array.from([1, 2])));
+    vi.stubGlobal('fetch', fetchMock);
+    const env = await createTtsEnv({ provider: 'gpt_sovits', format: 'wav', mode: 'tool' });
+    try {
+      const voice = await createVoice(env, { name: 'Japanese reader', ...referenceUpload, promptLang: 'ja', remoteAudioRoot: '/tts-mount' });
+      expect(voice).toMatchObject({
+        provider: 'gpt_sovits', name: 'Japanese reader', promptText: referenceUpload.promptText,
+        promptLang: 'ja', textLang: 'en', createdAt: expect.any(String),
+      });
+      expect(voice.localAudioFile).toMatch(/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}\.wav$/i);
+      expect(JSON.stringify(voice)).not.toContain(env.dataDir);
+      const file = path.join(env.dataDir, 'tts-voices', voice.localAudioFile!);
+      expect(fs.readFileSync(file)).toEqual(referenceWav);
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      const sample = await getReferenceSample(env, voice.id);
+      expect(sample.status).toBe(200);
+      expect(sample.headers.get('Content-Type')).toBe('audio/wav');
+      expect(sample.bytes).toEqual(referenceWav);
+      expect(await env.routes.get('POST /preview')!({ body: { text: 'Hello', voiceProfileId: voice.id } })).toMatchObject({ ok: true, mimeType: 'audio/wav' });
+      const tool = env.tools.get('tts_speak')!;
+      for (const selection of ['Japanese reader', voice.id]) {
+        await tool.execute({ text: 'Hello', voice: selection }, { signal: new AbortController().signal });
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      for (const [url, init] of fetchMock.mock.calls) {
+        expect(url).toBe('https://8.8.8.8/tts');
+        expect(init).toMatchObject({ method: 'POST', redirect: 'error' });
+        expect(JSON.parse(String(init.body))).toMatchObject({
+          text: 'Hello',
+          text_lang: 'en',
+          ref_audio_path: `/tts-mount/${voice.localAudioFile}`,
+          prompt_text: referenceUpload.promptText,
+          prompt_lang: 'ja',
+          media_type: 'wav',
+        });
+      }
+    } finally {
+      await env.pluginScope.dispose();
+    }
+  });
+
+  it('rejects malformed reference uploads, traversal and links out of the voice directory', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const env = await createTtsEnv({ provider: 'gpt_sovits' });
+    const outsideDir = makeDataDir();
+    try {
+      const upload = { name: 'Local voice', ...referenceUpload };
+      const post = env.routes.get('POST /voices')!;
+      for (const invalid of [
+        { mimeType: 'audio/mpeg' },
+        { fileName: 'reference.mp4' },
+        { fileName: '../reference.wav' },
+        { audioBase64: '!!!' },
+        { audioBase64: Buffer.from('not a wave file').toString('base64') },
+      ]) {
+        expect(await post({ body: { ...upload, ...invalid } })).toMatchObject({ ok: false, status: 400 });
+      }
+      expect(await env.routes.get('GET /voices')!({})).toMatchObject({ ok: true, voices: [] });
+
+      const voice = await createVoice(env, upload);
+      expect((await getReferenceSample(env, '../secret.wav')).status).toBe(404);
+      const root = path.join(env.dataDir, 'tts-voices');
+      const index = path.join(root, 'index.json');
+      const samplePath = path.join(root, voice.localAudioFile!);
+      const originalIndex = fs.readFileSync(index, 'utf8');
+      const bytes = Buffer.from('private bytes outside the voice directory');
+      fs.writeFileSync(path.join(env.dataDir, 'secret.wav'), bytes);
+      fs.writeFileSync(index, originalIndex.replace(voice.localAudioFile!, '../secret.wav'));
+      const tampered = await getReferenceSample(env, voice.id);
+      expect(tampered.status).toBeGreaterThanOrEqual(400);
+      expect(tampered.bytes.includes(bytes)).toBe(false);
+      expect(tampered.bytes.toString()).not.toContain(env.dataDir);
+      fs.writeFileSync(index, originalIndex);
+
+      const outsideSample = path.join(outsideDir, voice.localAudioFile!);
+      fs.writeFileSync(outsideSample, referenceWav);
+      fs.unlinkSync(samplePath);
+      expect((await getReferenceSample(env, voice.id)).status).toBe(404);
+      fs.linkSync(outsideSample, samplePath);
+      expect((await getReferenceSample(env, voice.id)).status).toBeGreaterThanOrEqual(400);
+      fs.unlinkSync(samplePath);
+
+      fs.renameSync(root, path.join(env.dataDir, 'unlinked-voices'));
+      fs.writeFileSync(path.join(outsideDir, 'index.json'), originalIndex);
+      fs.symlinkSync(outsideDir, root, 'junction');
+      expect((await getReferenceSample(env, voice.id)).status).toBeGreaterThanOrEqual(400);
+      expect(await post({ body: upload })).toMatchObject({ ok: false });
+      expect(fs.readdirSync(outsideDir).sort()).toEqual([voice.localAudioFile!, 'index.json'].sort());
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      await env.pluginScope.dispose();
+    }
+  });
+
+  it('sends Fish Speech local audio as JSON base64 and cloud audio by reference_id', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => fakeAudioResponse(Uint8Array.from([1, 2])));
+    vi.stubGlobal('fetch', fetchMock);
+    const env = await createTtsEnv({ provider: 'fish_speech', baseUrl: 'https://8.8.8.8/v1' });
+    try {
+      const local = await createVoice(env, { name: 'Self-hosted voice', ...referenceUpload });
+      const cloud = await createVoice(env, { name: 'Cloud voice', voiceId: 'fish-reference-123' });
+      expect(cloud.localAudioFile).toBeFalsy();
+      expect(fetchMock).not.toHaveBeenCalled();
+      for (const voice of [local, cloud]) {
+        expect(await env.routes.get('POST /preview')!({ body: { text: 'Hello', voiceProfileId: voice.id } })).toMatchObject({ ok: true });
+      }
+      for (const [url, init] of fetchMock.mock.calls) {
+        expect(url).toBe('https://8.8.8.8/v1/tts');
+        expect(init).toMatchObject({ method: 'POST', redirect: 'error' });
+        expect(new Headers(init.headers).get('Content-Type')).toBe('application/json');
+      }
+      const localBody = JSON.parse(String(fetchMock.mock.calls[0]?.[1].body));
+      expect(localBody).toMatchObject({ text: 'Hello', format: 'mp3', references: [{ audio: referenceUpload.audioBase64, text: referenceUpload.promptText }] });
+      expect(localBody.reference_id).toBeUndefined();
+      const cloudBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1].body));
+      expect(cloudBody).toMatchObject({ text: 'Hello', format: 'mp3', reference_id: cloud.voiceId });
+      expect(cloudBody.references ?? []).toEqual([]);
+    } finally {
+      await env.pluginScope.dispose();
+    }
+  });
+
+  it.each(['openai_compatible', 'custom_clone'])('saves %s voice IDs and uses them without changing the configured default', async (provider) => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => fakeAudioResponse(Uint8Array.from([1, 2])));
+    vi.stubGlobal('fetch', fetchMock);
+    const env = await createTtsEnv({ provider, voice: 'default-voice' });
+    try {
+      const voice = await createVoice(env, { name: 'Gateway voice', voiceId: 'gateway:123', note: 'Try with calm narration' });
+      expect(voice).toMatchObject({ provider, note: 'Try with calm narration' });
+      const preview = env.routes.get('POST /preview')!;
+      expect(await preview({ body: { text: 'Hello', voiceProfileId: voice.id } })).toMatchObject({ ok: true });
+      expect(await preview({ body: { text: 'Hello' } })).toMatchObject({ ok: true });
+      expect(await env.routes.get('GET /voices')!({})).toMatchObject({
+        ok: true,
+        voices: [expect.objectContaining({ id: voice.id, lastPreviewAt: expect.any(String) })],
+      });
+      expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['https://8.8.8.8/audio/speech', 'https://8.8.8.8/audio/speech']);
+      expect(fetchMock.mock.calls.map(([, init]) => JSON.parse(String(init.body)).voice)).toEqual(['gateway:123', 'default-voice']);
+    } finally {
+      await env.pluginScope.dispose();
+    }
   });
 });
 

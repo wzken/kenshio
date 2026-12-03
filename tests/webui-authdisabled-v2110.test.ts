@@ -7,6 +7,7 @@ import { Context, type WebuiService } from '../src/contracts.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import * as webuiPlugin from '../src/plugins/webui/index.ts';
+import * as extTts from '../plugins/ext-tts.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -175,6 +176,8 @@ describe('AUTH-V2110 authDisabled 集中式 fail-closed', () => {
       ['GET', '/api/ext/ext-maintenance/diagnostics/'],
       ['GET', '/api/ext/ext-maintenance/%64iagnostics'],
       ['GET', '/api/ext/ext-maintenance/%2Fdiagnostics'],
+      ['GET', '/api/ext/ext-tts/voices?sync=1'],
+      ['GET', '/api/ext/ext-tts/%76oices/11111111-1111-4111-8111-111111111111/%73ample/'],
       ['POST', '/api/cognitive/recall-sandbox'],
     ];
     for (const [method, url] of cases) {
@@ -247,5 +250,53 @@ describe('AUTH-V2110 authDisabled 集中式 fail-closed', () => {
     });
     expect(clear.status).toBe(200);
     expect(JSON.parse(fs.readFileSync(adminsPath, 'utf8'))).toEqual([]);
+  });
+
+  it('requires a session for TTS audio and accepts a 10 MiB WAV through the actual extension upload route', async () => {
+    const { ctx, baseUrl, dataDir, headers } = await setup({ authDisabled: false });
+    await ctx.plugin({ name: extTts.name, apply: extTts.apply, inject: extTts.inject }, {
+      enabled: true,
+      provider: 'gpt_sovits',
+      __dataDir: dataDir,
+    });
+    const voicesUrl = `${baseUrl}/api/ext/ext-tts/voices`;
+    expect((await fetch(voicesUrl)).status).toBe(401);
+
+    const maxBytes = 10 * 1024 * 1024;
+    const wav = Buffer.alloc(maxBytes);
+    Buffer.from('524946460000000057415645666d74201000000001000100803e0000007d0000020010006461746100000000', 'hex').copy(wav);
+    wav.writeUInt32LE(wav.length - 8, 4);
+    wav.writeUInt32LE(wav.length - 44, 40);
+    const upload = (audio: Buffer, name: string) => fetch(voicesUrl, {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify({
+        name,
+        fileName: 'reference.wav',
+        mimeType: 'audio/wav',
+        audioBase64: audio.toString('base64'),
+        promptText: '参考音频文字',
+        promptLang: 'zh',
+        textLang: 'zh',
+      }),
+    });
+    const response = await upload(wav, '10 MiB voice');
+    const result = await response.json() as { ok: boolean; voice: { id: string; localAudioFile: string } };
+    expect(response.ok, JSON.stringify(result)).toBe(true);
+    expect(result).toMatchObject({ ok: true, voice: { id: expect.any(String), localAudioFile: expect.any(String) } });
+    const sampleUrl = `${voicesUrl}/${result.voice.id}/sample`;
+    expect((await fetch(sampleUrl)).status).toBe(401);
+    const sample = await fetch(sampleUrl, { headers: headers() });
+    expect(sample.status).toBe(200);
+    expect(sample.headers.get('Content-Type')).toBe('audio/wav');
+    expect(Buffer.from(await sample.arrayBuffer()).equals(wav)).toBe(true);
+
+    const tooLarge = Buffer.concat([wav, Buffer.alloc(2)]);
+    tooLarge.writeUInt32LE(tooLarge.length - 8, 4);
+    tooLarge.writeUInt32LE(tooLarge.length - 44, 40);
+    const oversized = await upload(tooLarge, 'Oversized voice');
+    expect([400, 413]).toContain(oversized.status);
+    expect(await oversized.json()).toMatchObject({ ok: false });
+    expect(fs.readdirSync(path.join(dataDir, 'tts-voices')).sort()).toEqual(['index.json', result.voice.localAudioFile].sort());
   });
 });

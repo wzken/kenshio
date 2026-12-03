@@ -142,9 +142,11 @@
 
 ### 8.1 出站语音合成（`ext-tts`）
 
-- **定位**：通过 `bot/after-llm` 串行钩子把文本回复追加为 OneBot `record`；失败始终放行原文本。
-- **文件落点**：`plugins/ext-tts.ts`；`inject = ['webui']`。音频缓存固定在 `data/cache/ext-tts/`，WebChat 只暴露受控播放路由。
-- **安全边界**：所有端点经 net-guard；默认拒绝私网/回环；响应上限 5MB；状态接口不返回 `apiKey` 或 Base URL。
+- `tts_speak` 可按名称或记录 ID 选择音色。自动模式按配置概率合成，失败时继续发送原文本。控制台可用已保存的服务设置试听，试听无需启用出站语音。
+- OpenAI 兼容、自定义克隆网关和 Edge 支持登记已有音色 ID。SiliconFlow 使用 `https://api.siliconflow.cn/v1`、API 密钥和支持克隆的模型，例如 `FunAudioLLM/CosyVoice2-0.5B`，支持上传、同步和删除云端音色。
+- GPT-SoVITS 使用 `api_v2.py` 的服务根地址，上传参考音频和台词并选择参考及目标语种。跨容器部署时，在 GPT-SoVITS 容器中挂载同一份 `data/tts-voices`，再填写服务侧看到的绝对目录。输出为 WAV。
+- Fish Audio 使用 `https://api.fish.audio`、API 密钥和已有 `reference_id`，模型可选，例如 `s3-pro`。自建 Fish Speech 可接收 JSON Base64 参考音频和台词。
+- 本地参考音频和清单保存在 `data/tts-voices`，单文件上限 10 MiB。上传、同步和原声回放需要控制台登录。合成响应上限 5 MiB，私网服务须显式允许，所有服务请求均拒绝重定向。
 
 ### 9. 运维备份、脱敏诊断与安全增强（`ext-maintenance`）
 

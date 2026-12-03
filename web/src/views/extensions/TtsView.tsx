@@ -14,11 +14,13 @@ import { extApi } from '../../lib/ext-api';
 import { emitToast } from '../../lib/use-toast';
 import { api, cn, errorCopy } from '../../lib/utils';
 import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection } from './shared';
+import { TtsAudioPlayer, TtsLanguageSelect, TtsVoiceLibrary } from './TtsVoiceLibrary';
+import { TTS_PROVIDERS, type TtsProvider, type VoiceProfile } from './tts-options';
 
 interface TtsStatus {
   enabled: boolean;
   mode: 'tool' | 'auto';
-  provider: 'openai_compatible' | 'edge_http';
+  provider: TtsProvider;
   model: string;
   voice: string;
   format: 'mp3' | 'wav' | 'opus';
@@ -34,12 +36,16 @@ interface TtsStatus {
 interface TtsDraft {
   enabled: boolean;
   mode: TtsStatus['mode'];
-  provider: 'openai_compatible' | 'edge_http';
+  provider: TtsProvider;
   baseUrl: string;
   allowPrivateEndpoint: boolean;
   apiKey: string;
   model: string;
   voice: string;
+  voiceProfileId: string;
+  promptLang: string;
+  textLang: string;
+  remoteAudioRoot: string;
   format: 'mp3' | 'wav' | 'opus';
   dualOutput: boolean;
   triggerProbability: number;
@@ -57,6 +63,10 @@ const DEFAULT_DRAFT: TtsDraft = {
   apiKey: '',
   model: 'tts-1',
   voice: 'alloy',
+  voiceProfileId: '',
+  promptLang: 'zh',
+  textLang: 'zh',
+  remoteAudioRoot: '',
   format: 'mp3',
   dualOutput: true,
   triggerProbability: 1,
@@ -89,10 +99,10 @@ const PROBABILITY_PRESETS = [
 ] as const;
 
 const VOICE_PRESETS = [
-  { label: 'alloy（通用）', value: 'alloy' },
-  { label: 'nova（柔和）', value: 'nova' },
-  { label: 'shimmer（清亮）', value: 'shimmer' },
-  { label: '晓晓（Edge 中文）', value: 'zh-CN-XiaoxiaoNeural' },
+  { label: 'alloy（通用）', value: 'alloy', provider: 'openai_compatible' },
+  { label: 'nova（柔和）', value: 'nova', provider: 'openai_compatible' },
+  { label: 'shimmer（清亮）', value: 'shimmer', provider: 'openai_compatible' },
+  { label: '晓晓（Edge 中文）', value: 'zh-CN-XiaoxiaoNeural', provider: 'edge_http' },
 ] as const;
 
 const SAMPLE_LINES = [
@@ -106,7 +116,9 @@ function toDraft(raw: Record<string, unknown> | undefined, fallback?: TtsStatus 
     const parsed = Number(value);
     return Number.isFinite(parsed) ? Math.max(min, Math.min(max, parsed)) : def;
   };
-  const provider = (raw?.provider ?? fallback?.provider) === 'edge_http' ? 'edge_http' : 'openai_compatible';
+  const providerValue = raw?.provider ?? fallback?.provider;
+  const provider = typeof providerValue === 'string' && Object.hasOwn(TTS_PROVIDERS, providerValue)
+    ? providerValue as TtsProvider : 'openai_compatible';
   const rawFormat = raw?.format ?? fallback?.format;
   const format = rawFormat === 'wav' || rawFormat === 'opus' ? rawFormat : 'mp3';
   return {
@@ -117,9 +129,13 @@ function toDraft(raw: Record<string, unknown> | undefined, fallback?: TtsStatus 
     allowPrivateEndpoint: raw?.allowPrivateEndpoint !== undefined
       ? raw.allowPrivateEndpoint === true
       : Boolean(fallback?.allowPrivateEndpoint),
-    apiKey: typeof raw?.apiKey === 'string' ? raw.apiKey : '',
-    model: typeof raw?.model === 'string' && raw.model.trim() ? raw.model : (fallback?.model || 'tts-1'),
-    voice: typeof raw?.voice === 'string' && raw.voice.trim() ? raw.voice : (fallback?.voice || 'alloy'),
+    apiKey: '',
+    model: typeof raw?.model === 'string' ? raw.model : TTS_PROVIDERS[provider].defaultModel,
+    voice: typeof raw?.voice === 'string' ? raw.voice : TTS_PROVIDERS[provider].defaultVoice,
+    voiceProfileId: typeof raw?.voiceProfileId === 'string' ? raw.voiceProfileId : '',
+    promptLang: typeof raw?.promptLang === 'string' ? raw.promptLang : 'zh',
+    textLang: typeof raw?.textLang === 'string' ? raw.textLang : 'zh',
+    remoteAudioRoot: typeof raw?.remoteAudioRoot === 'string' ? raw.remoteAudioRoot : '',
     format,
     dualOutput: raw?.dualOutput !== undefined ? raw.dualOutput !== false : (fallback?.dualOutput ?? true),
     triggerProbability: num(raw?.triggerProbability ?? fallback?.triggerProbability, 0, 1, 1),
@@ -137,21 +153,28 @@ export function TtsView({ pluginName }: { pluginName: string }) {
   const [loading, setLoading] = React.useState(true);
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState('');
+  const [keyConfigured, setKeyConfigured] = React.useState(false);
+  const [settingId, setSettingId] = React.useState<string | null>(null);
+  const [voices, setVoices] = React.useState<VoiceProfile[]>([]);
+  const [voicesLoading, setVoicesLoading] = React.useState(true);
+  const [voicesError, setVoicesError] = React.useState('');
 
   const [previewText, setPreviewText] = React.useState<string>(SAMPLE_LINES[0]);
   const [previewing, setPreviewing] = React.useState(false);
-  const [audioUrl, setAudioUrl] = React.useState<string | null>(null);
+  const [previewSelection, setPreviewSelection] = React.useState('');
+  const [previewAudio, setPreviewAudio] = React.useState<{ audio: Blob; name: string } | null>(null);
+  const previewSection = React.useRef<HTMLDivElement>(null);
+  const configPath = `/api/configs/${encodeURIComponent(`plugin:${pluginName}`)}`;
 
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
       const [statusData, configData] = await Promise.all([
         extApi<TtsStatus>(pluginName, 'GET', 'status'),
-        api<{ data?: Record<string, unknown> }>('GET', `/api/configs/${encodeURIComponent(`plugin:${pluginName}`)}`).catch(() => ({
-          data: undefined,
-        })),
+        api<{ data?: Record<string, unknown> }>('GET', configPath),
       ]);
       const nextDraft = toDraft(configData.data, statusData);
+      setKeyConfigured(Boolean(configData.data?.apiKey));
       setStatus(statusData);
       setSavedDraft(nextDraft);
       setDraft(nextDraft);
@@ -162,20 +185,45 @@ export function TtsView({ pluginName }: { pluginName: string }) {
     } finally {
       setLoading(false);
     }
+  }, [configPath, pluginName]);
+
+  const loadVoices = React.useCallback(async (sync = false) => {
+    setVoicesLoading(true);
+    setVoicesError('');
+    try {
+      const result = await extApi<{ ok: true; voices: VoiceProfile[] }>(pluginName, 'GET', sync ? 'voices?sync=1' : 'voices');
+      setVoices(result.voices);
+      if (sync) emitToast('云端音色已同步', 'success');
+    } catch (err) {
+      setVoicesError(errorCopy(sync ? '同步云端音色失败' : '音色库加载失败',
+        sync ? '请检查硅基流动服务设置后重试' : '请刷新后重试', err));
+    } finally {
+      setVoicesLoading(false);
+    }
   }, [pluginName]);
 
   React.useEffect(() => {
     void load();
-  }, [load]);
-
-  React.useEffect(() => {
-    return () => {
-      if (audioUrl) URL.revokeObjectURL(audioUrl);
-    };
-  }, [audioUrl]);
+    void loadVoices();
+  }, [load, loadVoices]);
 
   const update = <K extends keyof TtsDraft>(key: K, value: TtsDraft[K]) => {
     setDraft((prev) => ({ ...prev, [key]: value }));
+    setDirty(true);
+  };
+
+  const updateProvider = (provider: TtsProvider) => {
+    const next = TTS_PROVIDERS[provider];
+    setDraft((prev) => provider === savedDraft.provider
+      ? { ...prev, provider, baseUrl: savedDraft.baseUrl, model: savedDraft.model, voice: savedDraft.voice,
+          voiceProfileId: savedDraft.voiceProfileId, format: savedDraft.format, apiKey: '' }
+      : { ...prev, provider, baseUrl: '', model: next.defaultModel, voice: next.defaultVoice,
+          voiceProfileId: '', format: provider === 'gpt_sovits' ? 'wav' : prev.format, apiKey: '' });
+    setDirty(true);
+  };
+
+  const updateVoice = (voice: string) => {
+    setDraft((prev) => ({ ...prev, voice, voiceProfileId: '' }));
     setDirty(true);
   };
 
@@ -190,20 +238,33 @@ export function TtsView({ pluginName }: { pluginName: string }) {
       setError('启用出站语音合成前，请先填写服务地址。');
       return;
     }
+    if (draft.enabled && draft.provider === 'siliconflow' && !draft.apiKey.trim() &&
+      (!keyConfigured || draft.provider !== savedDraft.provider || trimmedBase !== savedDraft.baseUrl)) {
+      setError('启用硅基流动服务前，请填写 API 密钥。');
+      return;
+    }
     setSaving(true);
     setError('');
     try {
-      const payload: TtsDraft = {
+      const sameEndpoint = draft.provider === savedDraft.provider && trimmedBase === savedDraft.baseUrl;
+      const payload = {
         ...draft,
         baseUrl: trimmedBase,
-        model: draft.model.trim() || 'tts-1',
-        voice: draft.voice.trim() || 'alloy',
+        apiKey: draft.apiKey.trim() || (sameEndpoint ? undefined : ''),
+        model: draft.model.trim() || TTS_PROVIDERS[draft.provider].defaultModel,
+        voice: draft.voice.trim() || TTS_PROVIDERS[draft.provider].defaultVoice,
+        remoteAudioRoot: draft.remoteAudioRoot.trim(),
+        format: draft.provider === 'gpt_sovits' ? 'wav' : draft.format,
         triggerProbability: Math.round(Math.max(0, Math.min(1, draft.triggerProbability)) * 100) / 100,
         maxChars: Math.round(Math.max(20, Math.min(2000, draft.maxChars || 300))),
         timeoutMs: Math.round(Math.max(3000, Math.min(60000, draft.timeoutMs || 15000))),
       };
-      await api('PUT', `/api/configs/${encodeURIComponent(`plugin:${pluginName}`)}`, { data: payload });
+      await api('PUT', configPath, { data: payload });
       emitToast('语音合成配置已保存并即时生效', 'success');
+      if (draft.provider !== savedDraft.provider) {
+        setPreviewSelection('');
+        setPreviewAudio(null);
+      }
       await load();
     } catch (err) {
       const message = errorCopy('保存语音合成配置失败', '请检查服务地址与参数后重试', err);
@@ -214,23 +275,68 @@ export function TtsView({ pluginName }: { pluginName: string }) {
     }
   };
 
-  const runPreview = async () => {
+  const saveCurrentVoice = async (voice?: VoiceProfile): Promise<boolean> => {
+    const changes: Partial<TtsDraft> = voice
+      ? { voice: voice.voiceId || voice.id, voiceProfileId: voice.id }
+      : { voice: TTS_PROVIDERS[savedDraft.provider].defaultVoice, voiceProfileId: '', enabled: false };
+    setSaving(true);
+    setSettingId(voice?.id ?? null);
+    setError('');
+    try {
+      const next = { ...savedDraft, ...changes };
+      await api('PUT', configPath, { data: { ...next, apiKey: undefined } });
+      setSavedDraft(next);
+      setDraft((prev) => prev.provider === savedDraft.provider ? { ...prev, ...changes } : prev);
+      if (voice) emitToast('已设为当前音色', 'success');
+      try {
+        setStatus(await extApi<TtsStatus>(pluginName, 'GET', 'status'));
+      } catch (err) {
+        setError(errorCopy('音色设置已保存，状态加载失败', '请刷新后核对', err));
+      }
+      return true;
+    } catch (err) {
+      const message = errorCopy('保存当前音色失败', '请检查语音合成配置后重试', err);
+      setError(message);
+      emitToast(message, 'error');
+      return false;
+    } finally {
+      setSaving(false);
+      setSettingId(null);
+    }
+  };
+
+  const libraryConnected = Boolean(savedDraft.baseUrl) && (savedDraft.provider !== 'siliconflow' || keyConfigured);
+  const canPreview = Boolean(status) && libraryConnected;
+  const providerEditing = draft.provider !== savedDraft.provider;
+  const matchingVoices = voices.filter((voice) => voice.provider === savedDraft.provider);
+  const liveVoice = matchingVoices.find((voice) => voice.id === savedDraft.voiceProfileId);
+  const manualPreview = !providerEditing && draft.provider !== 'gpt_sovits'
+    && Boolean(draft.voice.trim()) && draft.voice !== savedDraft.voice;
+  const selectedVoice = matchingVoices.find((voice) => voice.id === previewSelection);
+  const previewValue = selectedVoice?.id ?? (previewSelection === 'draft' && manualPreview ? 'draft' : '');
+
+  const runPreview = async (voice?: VoiceProfile) => {
+    if (!canPreview || previewing) return;
     const text = previewText.trim();
     if (!text) {
       emitToast('请输入试听文案后再合成', 'error');
       return;
     }
+    setError('');
     setPreviewing(true);
     try {
+      const profile = voice ?? selectedVoice;
+      const useDraftVoice = !profile && previewValue === 'draft';
       const res = await extApi<{ ok?: boolean; audioBase64?: string; mimeType?: string; error?: string }>(
         pluginName,
         'POST',
         'preview',
         {
           text,
-          voice: draft.voice.trim() || undefined,
-          model: draft.model.trim() || undefined,
-          format: draft.format,
+          voiceProfileId: profile?.id,
+          voice: useDraftVoice ? draft.voice.trim() : undefined,
+          model: !providerEditing ? draft.model.trim() || undefined : undefined,
+          format: !providerEditing ? (draft.provider === 'gpt_sovits' ? 'wav' : draft.format) : undefined,
         },
       );
       if (res.ok === false || !res.audioBase64) {
@@ -239,11 +345,15 @@ export function TtsView({ pluginName }: { pluginName: string }) {
       const binary = atob(res.audioBase64);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-      const nextUrl = URL.createObjectURL(new Blob([bytes], { type: res.mimeType || 'audio/mpeg' }));
-      setAudioUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return nextUrl;
+      setPreviewAudio({
+        audio: new Blob([bytes], { type: res.mimeType || 'audio/mpeg' }),
+        name: profile?.name ?? (useDraftVoice ? draft.voice : liveVoice?.name ?? '当前音色'),
       });
+      const profileId = profile?.id ?? (useDraftVoice ? '' : liveVoice?.id);
+      if (profileId) {
+        setVoices((prev) => prev.map((item) => item.id === profileId
+          ? { ...item, lastPreviewAt: new Date().toISOString() } : item));
+      }
       emitToast('试听音频已生成', 'success');
     } catch (err) {
       const message = errorCopy('合成试听失败', '请确认已保存服务地址且音色有效后重试', err);
@@ -259,13 +369,17 @@ export function TtsView({ pluginName }: { pluginName: string }) {
   const liveMode = status?.mode ?? draft.mode;
   const statusTone = status?.configured ? 'success' : status?.enabled ? 'warning' : 'default';
   const statusLabel = !status?.enabled ? '未启用' : status.configured ? '已就绪' : '缺少服务地址';
+  const settings = TTS_PROVIDERS[draft.provider];
+  const liveSettings = TTS_PROVIDERS[savedDraft.provider];
+  const presets = VOICE_PRESETS.filter((preset) => preset.provider === draft.provider);
+  const draftVoice = voices.find((voice) => voice.id === draft.voiceProfileId);
 
   return (
     <>
       <ExtPageHeader
         icon={<Volume2 className="size-4.5" />}
         title="语音合成"
-        description="设置语音的发送方式、接入端点和音色，或在这里试听"
+        description="设置语音服务、管理克隆音色并在线试听"
         actions={
           <>
             {dirty && (
@@ -274,11 +388,14 @@ export function TtsView({ pluginName }: { pluginName: string }) {
                 撤销更改
               </Button>
             )}
-            <Button variant="outline" size="sm" loading={loading} onClick={() => void load()}>
+            <Button variant="outline" size="sm" loading={loading} disabled={saving || voicesLoading} onClick={() => {
+              void load();
+              void loadVoices();
+            }}>
               <RefreshCw className="size-3.5" />
               刷新
             </Button>
-            <Button variant="brand" size="sm" loading={saving} disabled={!dirty && !saving} onClick={() => void save()}>
+            <Button variant="brand" size="sm" loading={saving} disabled={!dirty || loading || previewing} onClick={() => void save()}>
               <Save className="size-3.5" />
               保存并生效
             </Button>
@@ -296,7 +413,7 @@ export function TtsView({ pluginName }: { pluginName: string }) {
             <ExtKpi
               label="服务状态"
               value={statusLabel}
-              detail={draft.provider === 'edge_http' ? 'Edge 语音网关 /tts' : 'OpenAI 兼容 /audio/speech'}
+              detail={`${liveSettings.label} · ${liveSettings.path}`}
               tone={statusTone}
             />
             <ExtKpi
@@ -311,7 +428,9 @@ export function TtsView({ pluginName }: { pluginName: string }) {
             />
             <ExtKpi
               label="音色与字数上限"
-              value={status?.voice || draft.voice || '—'}
+              value={<span className="block truncate" title={liveVoice?.name || status?.voice || undefined}>
+                {liveVoice?.name || status?.voice || '—'}
+              </span>}
               detail={`${(status?.format || draft.format).toUpperCase()} · 单条最多 ${status?.maxChars ?? draft.maxChars} 字`}
             />
           </div>
@@ -474,37 +593,36 @@ export function TtsView({ pluginName }: { pluginName: string }) {
           </ExtSection>
 
           <ExtSection
-            title="语音克隆音色与接入端点"
-            description="兼容 OpenAI 协议的语音克隆服务（CosyVoice / Fish Speech / GPT-SoVITS 网关）可直接填写自定义音色 ID"
+            title="语音服务接入"
+            description={settings.description}
           >
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
                 <span>服务协议</span>
                 <Select
                   value={draft.provider}
-                  onChange={(event) =>
-                    update('provider', event.target.value === 'edge_http' ? 'edge_http' : 'openai_compatible')
-                  }
+                  aria-label="服务协议"
+                  onValueChange={(value) => updateProvider(value as TtsProvider)}
                 >
-                  <option value="openai_compatible">OpenAI 兼容（/audio/speech）</option>
-                  <option value="edge_http">Edge 语音网关（/tts）</option>
+                  {Object.entries(TTS_PROVIDERS).map(([value, provider]) => <option key={value} value={value}>{provider.label}</option>)}
                 </Select>
               </label>
 
-              <label className="space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
-                <span>音频格式</span>
-                <Select
-                  value={draft.format}
-                  onChange={(event) => {
-                    const next = event.target.value;
-                    update('format', next === 'wav' || next === 'opus' ? next : 'mp3');
-                  }}
-                >
-                  <option value="mp3">MP3（通用推荐）</option>
-                  <option value="wav">WAV（无损）</option>
-                  <option value="opus">OPUS（轻量高压缩）</option>
-                </Select>
-              </label>
+              {draft.provider === 'gpt_sovits' ? (
+                <label className="space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
+                  <span>音频格式</span>
+                  <Input readOnly value="WAV" />
+                </label>
+              ) : (
+                <label className="space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
+                  <span>音频格式</span>
+                  <Select value={draft.format} aria-label="音频格式" onValueChange={(value) => update('format', value as TtsDraft['format'])}>
+                    <option value="mp3">MP3（通用推荐）</option>
+                    <option value="wav">WAV（无损）</option>
+                    <option value="opus">OPUS（轻量高压缩）</option>
+                  </Select>
+                </label>
+              )}
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -513,57 +631,72 @@ export function TtsView({ pluginName }: { pluginName: string }) {
                 <Input
                   value={draft.baseUrl}
                   onChange={(event) => update('baseUrl', event.target.value)}
-                  placeholder="https://api.example.com/v1 或 http://127.0.0.1:8080"
+                  placeholder={settings.example}
                   className="font-mono"
                 />
               </label>
 
               <label className="space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
-                <span>API 密钥（留空或保持占位即沿用旧密钥）</span>
+                <span>API 密钥{draft.provider === 'siliconflow' ? '（必填）' : '（按服务要求）'}</span>
                 <PasswordInput
                   value={draft.apiKey}
                   onChange={(event) => update('apiKey', event.target.value)}
-                  placeholder="不需要鉴权可留空"
+                  placeholder={keyConfigured && !providerEditing && draft.baseUrl.trim() === savedDraft.baseUrl ? '已保存，留空沿用' : '输入服务密钥'}
                   className="font-mono"
                 />
               </label>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <label className="space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
-                <span>模型名称</span>
-                <Input
-                  value={draft.model}
-                  onChange={(event) => update('model', event.target.value)}
-                  placeholder="tts-1 / FunAudioLLM/CosyVoice2-0.5B"
-                  className="font-mono"
-                />
-              </label>
+            {draft.provider === 'gpt_sovits' ? (
+              <>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <label className="space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
+                    <span>默认参考语种</span>
+                    <TtsLanguageSelect label="默认参考语种" value={draft.promptLang} onChange={(value) => update('promptLang', value)} required />
+                  </label>
+                  <label className="space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
+                    <span>默认合成语种</span>
+                    <TtsLanguageSelect label="默认合成语种" value={draft.textLang} onChange={(value) => update('textLang', value)} required />
+                  </label>
+                </div>
+                <label className="block space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
+                  <span>参考音频挂载路径（可选）</span>
+                  <Input value={draft.remoteAudioRoot} onChange={(event) => update('remoteAudioRoot', event.target.value)}
+                    placeholder="例如 /app/tts-voices" maxLength={512} className="font-mono" />
+                  <span className="block font-normal leading-relaxed text-zinc-500 dark:text-zinc-400">
+                    分开部署时，请将 Kenshio 的音色目录挂载到 GPT-SoVITS 容器，并填写容器内的实际路径。同环境可留空。
+                  </span>
+                </label>
+              </>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {draft.provider !== 'edge_http' && (
+                  <label className="space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
+                    <span>模型名称{draft.provider === 'fish_speech' ? '（可选）' : ''}</span>
+                    <Input value={draft.model} onChange={(event) => update('model', event.target.value)}
+                      placeholder={settings.defaultModel || '留空使用服务默认模型'} maxLength={160} className="font-mono" />
+                  </label>
+                )}
+                <label className="space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
+                  <span>{draft.provider === 'fish_speech' ? '参考音色 ID' : '音色名称或 ID'}</span>
+                  <Input value={draftVoice?.localAudioFile && !draftVoice.voiceId ? '' : draft.voice}
+                    onChange={(event) => updateVoice(event.target.value)}
+                    placeholder={draftVoice?.name || settings.defaultVoice || '输入音色 ID 或从下方音色库选择'}
+                    maxLength={512} className="font-mono" />
+                </label>
+              </div>
+            )}
 
-              <label className="space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
-                <span>音色 / 语音克隆参考音色 ID</span>
-                <Input
-                  value={draft.voice}
-                  onChange={(event) => update('voice', event.target.value)}
-                  placeholder="alloy 或自定义克隆音色 URI / ID"
-                  className="font-mono"
-                />
-              </label>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[12px] text-zinc-400">常用音色：</span>
-              {VOICE_PRESETS.map((preset) => (
-                <Button
-                  key={preset.value}
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => update('voice', preset.value)}
-                >
-                  {preset.label}
-                </Button>
-              ))}
-            </div>
+            {presets.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[12px] text-zinc-500">常用音色</span>
+                {presets.map((preset) => (
+                  <Button key={preset.value} variant="ghost" size="xs" onClick={() => updateVoice(preset.value)}>
+                    {preset.label}
+                  </Button>
+                ))}
+              </div>
+            )}
 
             <div className="flex items-center justify-between gap-3 rounded-xl border border-black/[0.06] px-3.5 py-3 dark:border-white/[0.08]">
               <div className="min-w-0">
@@ -580,27 +713,47 @@ export function TtsView({ pluginName }: { pluginName: string }) {
             </div>
           </ExtSection>
 
-          <ExtSection
-            title="在线合成试听"
-            description="使用当前已保存的端点与页面所选音色即时试听，不发往聊天群"
-            actions={
-              <Button
-                variant="brand"
-                size="sm"
-                loading={previewing}
-                disabled={!status?.configured}
-                onClick={() => void runPreview()}
-              >
-                <Play className="size-3.5" />
-                合成试听
-              </Button>
-            }
-          >
-            {!status?.configured && (
+          <TtsVoiceLibrary
+            pluginName={pluginName} provider={savedDraft.provider} providerEditing={providerEditing}
+            configured={canPreview} connected={libraryConnected} activeVoiceId={savedDraft.voiceProfileId} activeEnabled={savedDraft.enabled}
+            promptLang={savedDraft.promptLang} textLang={savedDraft.textLang} voices={voices} loading={voicesLoading}
+            loadingError={voicesError} disabled={loading || saving || !status} previewing={previewing} settingId={settingId}
+            onRefresh={loadVoices} onCreated={(voice) => setVoices((prev) => [voice, ...prev])}
+            onPreview={(voice) => {
+              setPreviewSelection(voice.id);
+              previewSection.current?.scrollIntoView({ block: 'nearest' });
+              previewSection.current?.focus({ preventScroll: true });
+              void runPreview(voice);
+            }}
+            onActivate={(voice) => { void saveCurrentVoice(voice); }} onClearActive={() => saveCurrentVoice()}
+            onRemoved={(voice) => {
+              setVoices((prev) => prev.filter((item) => item.id !== voice.id));
+              setPreviewSelection((prev) => prev === voice.id ? '' : prev);
+            }}
+          />
+
+          <div ref={previewSection} tabIndex={-1} aria-label="在线合成试听" className="rounded-2xl focus:outline-none">
+            <ExtSection title="在线合成试听" description="使用已保存的服务端点合成音频，仅在此处回放"
+              actions={
+                <Button variant="brand" size="sm" loading={previewing} disabled={!canPreview || loading || saving}
+                  onClick={() => void runPreview()}>
+                  <Play className="size-3.5" aria-hidden="true" /> 合成试听
+                </Button>
+              }>
+            {!canPreview && (
               <div className="rounded-xl border border-amber-200/80 bg-amber-50/70 px-3.5 py-2.5 text-[12px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-200">
-                请先在上方开启语音合成、填写服务地址并点击「保存并生效」，保存后即可试听。
+                请在上方填写服务地址和所需密钥，保存后即可试听。
               </div>
             )}
+
+            <label className="block space-y-1.5 text-[12px] font-medium text-zinc-700 dark:text-zinc-300">
+              <span>试听音色</span>
+              <Select value={previewValue} aria-label="试听音色" onValueChange={setPreviewSelection} searchable>
+                <option value="">{liveVoice ? `当前音色 · ${liveVoice.name}` : '当前已保存音色'}</option>
+                {manualPreview && <option value="draft">使用页面填写的音色</option>}
+                {matchingVoices.map((voice) => <option value={voice.id} key={voice.id}>{voice.name}</option>)}
+              </Select>
+            </label>
 
             <Textarea
               rows={3}
@@ -624,17 +777,19 @@ export function TtsView({ pluginName }: { pluginName: string }) {
                   </Button>
                 ))}
               </div>
-              <span className={cn('font-mono', previewText.trim().length > draft.maxChars && 'text-red-500')}>
-                {previewText.trim().length} / {draft.maxChars} 字
+              <span className={cn('font-mono', previewText.trim().length > savedDraft.maxChars && 'text-red-500')}>
+                {previewText.trim().length} / {savedDraft.maxChars} 字
               </span>
             </div>
 
-            {audioUrl && (
-              <div className="rounded-xl border border-black/[0.06] bg-zinc-50/70 p-3 dark:border-white/[0.08] dark:bg-white/[0.025]">
-                <audio controls autoPlay src={audioUrl} className="h-9 w-full max-w-md rounded-lg" />
+            {previewAudio && (
+              <div className="space-y-1.5 rounded-xl border border-black/[0.06] bg-zinc-50/70 p-3 dark:border-white/[0.08] dark:bg-white/[0.025]">
+                <p className="break-words text-[12px] text-zinc-600 dark:text-zinc-300">合成结果 · {previewAudio.name}</p>
+                <TtsAudioPlayer audio={previewAudio.audio} name={`${previewAudio.name}的合成试听`} autoPlay />
               </div>
             )}
-          </ExtSection>
+            </ExtSection>
+          </div>
         </>
       )}
     </>

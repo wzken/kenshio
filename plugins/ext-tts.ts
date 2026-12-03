@@ -7,6 +7,7 @@ import {
   isPrivateAddress,
   pluginLogger,
   resolveHostAddresses,
+  writeJsonAtomic,
   type PipelineRequest,
   type PluginConfigSchema,
   type ReplyContent,
@@ -14,6 +15,395 @@ import {
   type WebuiRequest,
   type WebuiResponse,
 } from '#kenshio/sdk';
+
+export const TTS_PROVIDERS = [
+  'openai_compatible', 'edge_http', 'siliconflow', 'gpt_sovits', 'fish_speech', 'custom_clone',
+] as const;
+
+export type TtsProvider = typeof TTS_PROVIDERS[number];
+
+export function isTtsProvider(provider: unknown): provider is TtsProvider {
+  return TTS_PROVIDERS.some((value) => value === provider);
+}
+
+export interface VoiceProfile {
+  id: string;
+  name: string;
+  provider: TtsProvider;
+  voiceId: string;
+  localAudioFile?: string;
+  promptText: string;
+  promptLang: string;
+  textLang: string;
+  createdAt: string;
+  note?: string;
+  lastPreviewAt?: string;
+  remoteAudioRoot?: string;
+}
+
+type NewVoice = Omit<VoiceProfile, 'id' | 'createdAt' | 'localAudioFile' | 'lastPreviewAt'>;
+
+const REFERENCE_AUDIO_MIME = {
+  wav: ['audio/wav', 'audio/wave', 'audio/x-wav', 'audio/vnd.wave'],
+  mp3: ['audio/mpeg', 'audio/mp3', 'audio/mpeg3', 'audio/x-mp3', 'audio/x-mpeg-3'],
+  ogg: ['audio/ogg', 'application/ogg', 'audio/x-ogg'],
+  flac: ['audio/flac', 'audio/x-flac'],
+  m4a: ['audio/mp4', 'audio/m4a', 'audio/x-m4a'],
+};
+
+type AudioExtension = keyof typeof REFERENCE_AUDIO_MIME;
+
+export interface ReferenceAudio {
+  bytes: Buffer;
+  extension: AudioExtension;
+  mime: string;
+}
+
+export const MAX_REFERENCE_AUDIO_BYTES = 10 * 1024 * 1024;
+const MAX_BASE64_LENGTH = 4 * Math.ceil(MAX_REFERENCE_AUDIO_BYTES / 3);
+const VOICES_DIR = 'tts-voices';
+const INDEX_FILE = 'index.json';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+
+export class VoiceStoreError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function audioExtension(fileName: unknown): AudioExtension | undefined {
+  if (typeof fileName !== 'string' || /[/\\:\r\n\0]/.test(fileName)) return undefined;
+  const extension = path.extname(fileName).slice(1).toLowerCase();
+  if (Object.hasOwn(REFERENCE_AUDIO_MIME, extension)) return extension as AudioExtension;
+}
+
+function audioHasMagic(bytes: Buffer, extension: AudioExtension): boolean {
+  const signature = bytes.toString('latin1', 0, 4);
+  switch (extension) {
+    case 'wav':
+      return ['RIFF', 'RF64', 'RIFX'].includes(signature) && bytes.toString('latin1', 8, 12) === 'WAVE';
+    case 'flac':
+      return signature === 'fLaC';
+    case 'ogg':
+      return signature === 'OggS' && bytes[4] === 0;
+    case 'm4a':
+      return bytes.length >= 16 && bytes.toString('latin1', 4, 8) === 'ftyp'
+        && /^(?:M4[ABP] |isom|iso[2-9]|mp4[12]|qt  |dash)$/.test(bytes.toString('latin1', 8, 12));
+    case 'mp3': {
+      if (signature.startsWith('ID3')) {
+        return bytes.length >= 10 && bytes[3] >= 2 && bytes[3] <= 4
+          && bytes.subarray(6, 10).every((byte) => byte < 128);
+      }
+      // MPEG frame sync, a valid MPEG version, layer III, bitrate, and sample rate.
+      return bytes.length >= 4 && bytes[0] === 0xff && (bytes[1] & 0xe6) === 0xe2
+        && (bytes[1] & 0x18) !== 0x08 && (bytes[2] & 0xf0) !== 0xf0 && (bytes[2] & 0x0c) !== 0x0c;
+    }
+  }
+}
+
+function audioTooLarge(): VoiceStoreError {
+  return new VoiceStoreError(413, '参考音频不能超过 10 MB');
+}
+
+export function validateReferenceAudio(bytes: Buffer, fileName: unknown, mime?: unknown): ReferenceAudio {
+  if (bytes.length > MAX_REFERENCE_AUDIO_BYTES) throw audioTooLarge();
+  const extension = audioExtension(fileName);
+  if (!extension) throw new VoiceStoreError(400, '参考音频格式仅支持 WAV、MP3、OGG、FLAC 或 M4A');
+  const suppliedMime = typeof mime === 'string' ? mime.split(';', 1)[0].trim().toLowerCase() : mime;
+  if (suppliedMime !== undefined && suppliedMime !== '' && !REFERENCE_AUDIO_MIME[extension].some((value) => value === suppliedMime)) {
+    throw new VoiceStoreError(400, '参考音频的 MIME 类型与文件扩展名不符');
+  }
+  if (!audioHasMagic(bytes, extension)) throw new VoiceStoreError(400, '参考音频内容与文件扩展名不符');
+  return { bytes, extension, mime: REFERENCE_AUDIO_MIME[extension][0] };
+}
+
+export function decodeReferenceAudio(base64: unknown, fileName: unknown, mime?: unknown): ReferenceAudio {
+  if (typeof base64 !== 'string' || !base64) throw new VoiceStoreError(400, '参考音频必须使用有效的 Base64 编码');
+  if (base64.length > MAX_BASE64_LENGTH) throw audioTooLarge();
+
+  const padding = base64.endsWith('==') ? 2 : Number(base64.endsWith('='));
+  const encoded = base64.slice(0, base64.length - padding);
+  if (base64.length % 4 !== 0 || /[^A-Za-z0-9+/]/.test(encoded)) {
+    throw new VoiceStoreError(400, '参考音频必须使用有效的 Base64 编码');
+  }
+  if (base64.length / 4 * 3 - padding > MAX_REFERENCE_AUDIO_BYTES) throw audioTooLarge();
+  const bytes = Buffer.from(base64, 'base64');
+  if (bytes.toString('base64') !== base64) throw new VoiceStoreError(400, '参考音频必须使用有效的 Base64 编码');
+  return validateReferenceAudio(bytes, fileName, mime);
+}
+
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+}
+
+function storeUnavailable(): VoiceStoreError {
+  return new VoiceStoreError(500, '音色库或参考音频无法安全访问');
+}
+
+function withStoreErrors<T>(run: () => T): T {
+  try {
+    return run();
+  } catch (error) {
+    throw error instanceof VoiceStoreError ? error : storeUnavailable();
+  }
+}
+
+function lstatOrMissing(filePath: string): fs.Stats | undefined {
+  return fs.lstatSync(filePath, { throwIfNoEntry: false });
+}
+
+function safeFile(root: string, fileName: string): { filePath: string; stat: fs.Stats } | undefined {
+  const filePath = path.join(root, fileName);
+  const stat = lstatOrMissing(filePath);
+  if (!stat) return undefined;
+  if (!stat.isFile() || stat.nlink !== 1 || path.relative(root, fs.realpathSync(filePath)) !== fileName) {
+    throw storeUnavailable();
+  }
+  return { filePath, stat };
+}
+
+function sameFile(left: fs.Stats, right: fs.Stats): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function withSafeFile<T>(root: string, fileName: string, read: (fd: number, stat: fs.Stats) => T): T | undefined {
+  const entry = safeFile(root, fileName);
+  if (!entry) return undefined;
+  const fd = fs.openSync(entry.filePath, READ_FLAGS);
+  try {
+    const opened = fs.fstatSync(fd);
+    const current = safeFile(root, fileName);
+    if (!opened.isFile() || opened.nlink !== 1 || !sameFile(opened, entry.stat) || !current || !sameFile(opened, current.stat)) {
+      throw storeUnavailable();
+    }
+    return read(fd, opened);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readBoundedAudio(fd: number, size: number): Buffer {
+  if (size <= 0 || size > MAX_REFERENCE_AUDIO_BYTES) throw storeUnavailable();
+  const bytes = Buffer.allocUnsafe(size);
+  let offset = 0;
+  while (offset < bytes.length) {
+    const read = fs.readSync(fd, bytes, offset, bytes.length - offset, null);
+    if (read === 0) throw storeUnavailable();
+    offset += read;
+  }
+  if (fs.readSync(fd, Buffer.alloc(1), 0, 1, null) !== 0) throw storeUnavailable();
+  return bytes;
+}
+
+function isAudioFileOf(id: string, fileName: string): boolean {
+  const extension = audioExtension(fileName);
+  return !!extension && fileName === `${id}.${extension}`;
+}
+
+function parseVoiceProfile(raw: unknown): VoiceProfile {
+  if (!raw || typeof raw !== 'object') throw storeUnavailable();
+  const {
+    id, name, provider, voiceId, localAudioFile, promptText, promptLang, textLang, createdAt,
+    note, lastPreviewAt, remoteAudioRoot,
+  } = raw as Record<string, unknown>;
+  if (typeof id !== 'string' || id.length !== 36 || !UUID.test(id)
+    || typeof name !== 'string' || !isTtsProvider(provider) || typeof voiceId !== 'string'
+    || typeof promptText !== 'string' || typeof promptLang !== 'string' || typeof textLang !== 'string'
+    || typeof createdAt !== 'string' || (note !== undefined && typeof note !== 'string')
+    || (lastPreviewAt !== undefined && typeof lastPreviewAt !== 'string')
+    || (remoteAudioRoot !== undefined && typeof remoteAudioRoot !== 'string')
+    || (localAudioFile !== undefined && (typeof localAudioFile !== 'string' || !isAudioFileOf(id, localAudioFile)))) {
+    throw storeUnavailable();
+  }
+  return { id, name, provider, voiceId, localAudioFile, promptText, promptLang, textLang, createdAt, note, lastPreviewAt, remoteAudioRoot };
+}
+
+function loadIndex(root: string): VoiceProfile[] {
+  const json = withSafeFile(root, INDEX_FILE, (fd) => fs.readFileSync(fd, 'utf8'));
+  if (json === undefined) return [];
+  const value: unknown = JSON.parse(json);
+  if (!Array.isArray(value)) throw storeUnavailable();
+  const profiles = value.map(parseVoiceProfile);
+  if (new Set(profiles.map(({ id }) => id)).size !== profiles.length) throw storeUnavailable();
+  return profiles;
+}
+
+function saveIndex(root: string, profiles: VoiceProfile[]): void {
+  safeFile(root, INDEX_FILE);
+  writeJsonAtomic(path.join(root, INDEX_FILE), profiles);
+}
+
+export function createVoiceStore(dataDir: string) {
+  function getRoot(create: boolean): string | undefined {
+    const dataPath = path.resolve(dataDir);
+    if (create) fs.mkdirSync(dataPath, { recursive: true, mode: 0o700 });
+    const dataStat = lstatOrMissing(dataPath);
+    if (!dataStat) return undefined;
+    if (!dataStat.isDirectory()) throw storeUnavailable();
+    const realData = fs.realpathSync(dataPath);
+    if (!sameFile(dataStat, fs.statSync(realData))) throw storeUnavailable();
+    const rootPath = path.join(realData, VOICES_DIR);
+    if (create) {
+      try {
+        fs.mkdirSync(rootPath, { mode: 0o700 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+    }
+    const rootStat = lstatOrMissing(rootPath);
+    if (!rootStat) return undefined;
+    if (!rootStat.isDirectory()) throw storeUnavailable();
+    const root = fs.realpathSync(rootPath);
+    if (path.relative(realData, root) !== VOICES_DIR || !sameFile(rootStat, fs.statSync(root))) {
+      throw storeUnavailable();
+    }
+    return root;
+  }
+
+  function list(): VoiceProfile[] {
+    return withStoreErrors(() => {
+      const root = getRoot(false);
+      return root ? loadIndex(root) : [];
+    });
+  }
+
+  function create(input: NewVoice, audio?: ReferenceAudio): VoiceProfile {
+    const validated = audio && validateReferenceAudio(audio.bytes, `sample.${audio.extension}`, audio.mime);
+    return withStoreErrors(() => {
+      const root = getRoot(true);
+      if (!root) throw storeUnavailable();
+      const profiles = loadIndex(root);
+      const id = crypto.randomUUID();
+      const localAudioFile = validated && `${id}.${validated.extension}`;
+      const profile = parseVoiceProfile({ ...input, id, localAudioFile, createdAt: new Date().toISOString() });
+      const filePath = localAudioFile && path.join(root, localAudioFile);
+      let createdFile = false;
+      try {
+        if (filePath && validated) {
+          const fd = fs.openSync(filePath, 'wx', 0o600);
+          createdFile = true;
+          try {
+            fs.writeFileSync(fd, validated.bytes);
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+        saveIndex(root, [...profiles, profile]);
+      } catch (error) {
+        if (createdFile && localAudioFile) {
+          const entry = safeFile(root, localAudioFile);
+          if (entry) fs.unlinkSync(entry.filePath);
+        }
+        throw error;
+      }
+      return profile;
+    });
+  }
+
+  function markPreview(id: string): void {
+    withStoreErrors(() => {
+      const root = getRoot(false);
+      if (!root) return;
+      const profiles = loadIndex(root);
+      const profile = profiles.find((entry) => entry.id === id);
+      if (!profile) return;
+      profile.lastPreviewAt = new Date().toISOString();
+      saveIndex(root, profiles);
+    });
+  }
+
+  function mergeCloudVoices(input: readonly NewVoice[]): VoiceProfile[] {
+    return withStoreErrors(() => {
+      if (input.length === 0) return list();
+      const root = getRoot(true);
+      if (!root) throw storeUnavailable();
+      const profiles = loadIndex(root);
+      const known = new Set(profiles.filter((profile) => profile.provider === 'siliconflow').map((profile) => profile.voiceId));
+      const initialCount = profiles.length;
+      const createdAt = new Date().toISOString();
+      for (const voice of input) {
+        if (known.has(voice.voiceId)) continue;
+        profiles.push(parseVoiceProfile({ ...voice, id: crypto.randomUUID(), createdAt }));
+        known.add(voice.voiceId);
+      }
+      if (profiles.length > initialCount) saveIndex(root, profiles);
+      return profiles;
+    });
+  }
+
+  function deleteVoice(id: string): VoiceProfile | undefined {
+    return withStoreErrors(() => {
+      const root = getRoot(false);
+      if (!root) return undefined;
+      const profiles = loadIndex(root);
+      const profile = profiles.find((entry) => entry.id === id);
+      if (!profile) return undefined;
+      const fileName = profile.localAudioFile;
+      const audioFile = fileName && safeFile(root, fileName);
+      saveIndex(root, profiles.filter((entry) => entry.id !== id));
+      if (fileName && audioFile) {
+        try {
+          const current = safeFile(root, fileName);
+          if (current) {
+            if (!sameFile(audioFile.stat, current.stat)) throw storeUnavailable();
+            fs.unlinkSync(current.filePath);
+          }
+        } catch (error) {
+          if (!isMissing(error)) {
+            saveIndex(root, profiles);
+            throw error;
+          }
+        }
+      }
+      return profile;
+    });
+  }
+
+  function withProfileAudio<T>(profile: VoiceProfile, read: (fd: number, stat: fs.Stats, filePath: string, extension: AudioExtension) => T): T {
+    return withStoreErrors(() => {
+      const fileName = profile.localAudioFile;
+      if (fileName && (profile.id.length !== 36 || !UUID.test(profile.id) || !isAudioFileOf(profile.id, fileName))) {
+        throw storeUnavailable();
+      }
+      const extension = audioExtension(fileName);
+      const root = getRoot(false);
+      if (root && fileName && extension) {
+        const result = withSafeFile(root, fileName, (fd, stat) => read(fd, stat, path.join(root, fileName), extension));
+        if (result !== undefined) return result;
+      }
+      throw new VoiceStoreError(404, '参考音频不存在');
+    });
+  }
+
+  return {
+    list,
+    get: (id: string) => list().find((entry) => entry.id === id),
+    create,
+    mergeCloudVoices,
+    markPreview,
+    delete: deleteVoice,
+    audioPath(profile: VoiceProfile): string {
+      return withProfileAudio(profile, (fd, stat, filePath, extension) => {
+        if (stat.size > MAX_REFERENCE_AUDIO_BYTES) throw storeUnavailable();
+        const header = Buffer.alloc(16);
+        const read = fs.readSync(fd, header, 0, header.length, null);
+        if (!audioHasMagic(header.subarray(0, read), extension)) throw storeUnavailable();
+        return filePath;
+      });
+    },
+    readAudio(profile: VoiceProfile): ReferenceAudio {
+      return withProfileAudio(profile, (fd, stat, _filePath, extension) => {
+        const bytes = readBoundedAudio(fd, stat.size);
+        if (!audioHasMagic(bytes, extension)) throw storeUnavailable();
+        return { bytes, extension, mime: REFERENCE_AUDIO_MIME[extension][0] };
+      });
+    },
+  };
+}
 
 export const name = 'ext-tts';
 export const inject: string[] = ['webui', 'pipeline'];
@@ -33,8 +423,8 @@ export const schema: PluginConfigSchema = {
     provider: {
       type: 'select',
       label: '服务协议',
-      options: ['openai_compatible', 'edge_http'],
-      labels: ['OpenAI 兼容 /audio/speech', 'Edge HTTP 网关 /tts'],
+      options: [...TTS_PROVIDERS],
+      labels: ['OpenAI 兼容', 'Edge 语音网关', '硅基流动 SiliconFlow', '自建 GPT-SoVITS', 'Fish Speech / Fish Audio', '自定义 OpenAI 兼容克隆'],
       default: 'openai_compatible',
     },
     baseUrl: { type: 'string', label: '服务 Base URL（必填才生效）', default: '' },
@@ -42,6 +432,10 @@ export const schema: PluginConfigSchema = {
     apiKey: { type: 'string', label: 'API Key', default: '', secret: true },
     model: { type: 'string', label: '模型', default: 'tts-1' },
     voice: { type: 'string', label: '音色 / 语音克隆参考音色 ID', default: 'alloy' },
+    voiceProfileId: { type: 'string', label: '当前音色库记录 ID', default: '' },
+    promptLang: { type: 'string', label: '参考语种', default: 'zh' },
+    textLang: { type: 'string', label: '目标语种', default: 'zh' },
+    remoteAudioRoot: { type: 'string', label: 'GPT-SoVITS 服务侧参考音频目录', default: '' },
     format: {
       type: 'select',
       label: '音频格式',
@@ -71,7 +465,6 @@ export const schema: PluginConfigSchema = {
   },
 };
 
-type TtsProvider = 'openai_compatible' | 'edge_http';
 type TtsFormat = 'mp3' | 'wav' | 'opus';
 
 export interface TtsConfig {
@@ -83,6 +476,10 @@ export interface TtsConfig {
   apiKey: string;
   model: string;
   voice: string;
+  voiceProfileId: string;
+  promptLang: string;
+  textLang: string;
+  remoteAudioRoot: string;
   format: TtsFormat;
   dualOutput: boolean;
   triggerProbability: number;
@@ -92,6 +489,8 @@ export interface TtsConfig {
 }
 
 const MAX_AUDIO_BYTES = 5 * 1024 * 1024;
+const MAX_CLOUD_JSON_BYTES = 1024 * 1024;
+const MAX_VOICE_ID = 512;
 const MAX_CACHE_AGE_MS = 60 * 60_000;
 const CACHE_SWEEP_MS = 15 * 60_000;
 const AUDIO_MIME: Record<TtsFormat, string> = {
@@ -105,8 +504,12 @@ function clampNumber(raw: unknown, min: number, max: number, fallback: number): 
   return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : fallback;
 }
 
+function textField(raw: unknown, limit: number): string {
+  return typeof raw === 'string' ? raw.trim().slice(0, limit) : '';
+}
+
 export function normalizeTtsConfig(raw: Record<string, unknown> = {}): TtsConfig {
-  const provider: TtsProvider = raw.provider === 'edge_http' ? 'edge_http' : 'openai_compatible';
+  const provider = isTtsProvider(raw.provider) ? raw.provider : 'openai_compatible';
   const format: TtsFormat = raw.format === 'wav' || raw.format === 'opus' ? raw.format : 'mp3';
   return {
     enabled: raw.enabled === true,
@@ -115,9 +518,13 @@ export function normalizeTtsConfig(raw: Record<string, unknown> = {}): TtsConfig
     baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : '',
     allowPrivateEndpoint: raw.allowPrivateEndpoint === true,
     apiKey: typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '',
-    model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim().slice(0, 160) : 'tts-1',
-    voice: typeof raw.voice === 'string' && raw.voice.trim() ? raw.voice.trim().slice(0, 160) : 'alloy',
-    format,
+    model: textField(raw.model, 160) || 'tts-1',
+    voice: textField(raw.voice, MAX_VOICE_ID) || (['openai_compatible', 'edge_http'].includes(provider) ? 'alloy' : ''),
+    voiceProfileId: textField(raw.voiceProfileId, 80),
+    promptLang: textField(raw.promptLang, 32) || 'zh',
+    textLang: textField(raw.textLang, 32) || 'zh',
+    remoteAudioRoot: textField(raw.remoteAudioRoot, 512),
+    format: provider === 'gpt_sovits' ? 'wav' : format,
     dualOutput: raw.dualOutput !== false,
     triggerProbability: clampNumber(raw.triggerProbability, 0, 1, 1),
     maxChars: Math.floor(clampNumber(raw.maxChars, 20, 2000, 300)),
@@ -183,7 +590,11 @@ export async function validateTtsEndpoint(rawUrl: string, allowPrivateEndpoint: 
 
 export function ttsEndpointOf(config: TtsConfig, baseUrl: URL): string {
   const base = baseUrl.toString().replace(/\/+$/, '');
-  const suffix = config.provider === 'openai_compatible' ? '/audio/speech' : '/tts';
+  const suffix = config.provider === 'edge_http' || config.provider === 'gpt_sovits' ? '/tts' : '/audio/speech';
+  if (config.provider === 'fish_speech') {
+    if (base.endsWith('/v1/tts')) return base;
+    return base.endsWith('/v1') ? `${base}/tts` : `${base}/v1/tts`;
+  }
   return base.endsWith(suffix) ? base : `${base}${suffix}`;
 }
 
@@ -191,16 +602,14 @@ function responseMime(format: TtsFormat): string {
   return AUDIO_MIME[format];
 }
 
-async function readAudioBounded(response: Response): Promise<Uint8Array> {
+async function readBoundedResponse(response: Response, maxBytes: number, label: string): Promise<Uint8Array> {
+  const tooLarge = `${label}超过 ${maxBytes} bytes 上限`;
   const declared = Number(response.headers.get('content-length') ?? '');
-  if (Number.isFinite(declared) && declared > MAX_AUDIO_BYTES) {
-    throw new Error(`TTS 音频超过 ${MAX_AUDIO_BYTES} bytes 上限`);
+  if (declared > maxBytes) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(tooLarge);
   }
-  if (!response.body) {
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    if (bytes.byteLength > MAX_AUDIO_BYTES) throw new Error(`TTS 音频超过 ${MAX_AUDIO_BYTES} bytes 上限`);
-    return bytes;
-  }
+  if (!response.body) return new Uint8Array();
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -210,9 +619,9 @@ async function readAudioBounded(response: Response): Promise<Uint8Array> {
       if (done) break;
       if (!value?.byteLength) continue;
       total += value.byteLength;
-      if (total > MAX_AUDIO_BYTES) {
+      if (total > maxBytes) {
         await reader.cancel(new Error('TTS audio too large')).catch(() => {});
-        throw new Error(`TTS 音频超过 ${MAX_AUDIO_BYTES} bytes 上限`);
+        throw new Error(tooLarge);
       }
       chunks.push(value);
     }
@@ -228,9 +637,16 @@ async function readAudioBounded(response: Response): Promise<Uint8Array> {
   return output;
 }
 
-function redactTtsError(error: unknown, apiKey: string): string {
+function redactTtsError(error: unknown, apiKey: string, baseUrl = ''): string {
   let text = error instanceof Error ? error.message : String(error);
   if (apiKey) text = text.split(apiKey).join('[REDACTED]');
+  if (baseUrl) {
+    try {
+      const { hostname, host } = new URL(baseUrl);
+      if (host) text = text.replaceAll(host, '[REDACTED]');
+      if (hostname && hostname !== host) text = text.replaceAll(hostname, '[REDACTED]');
+    } catch { /* invalid URLs are reported without their original text */ }
+  }
   return text
     .replace(
       /("(?:api[_-]?key|apikey|access[_-]?token|token|password|passwd|secret|authorization)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi,
@@ -243,7 +659,73 @@ function redactTtsError(error: unknown, apiKey: string): string {
     )
     .replace(/\bsk-[A-Za-z0-9][A-Za-z0-9_-]{4,}\b/g, 'sk-[REDACTED]')
     .replace(/([?&](?:token|access_token|api_key|key|secret)=)[^&#\s]+/gi, '$1[REDACTED]')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[REDACTED]')
+    .replace(/\b(?:localhost|[a-z0-9.-]+\.(?:internal|local|localhost))(?::\d+)?\b/gi, '[REDACTED]')
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b|\[[a-f0-9:%]+\](?::\d+)?/gi, '[REDACTED]')
     .slice(0, 800);
+}
+
+type VoiceStore = ReturnType<typeof createVoiceStore>;
+
+function resolveVoiceProfile(store: VoiceStore, cfg: TtsConfig, overrides?: SynthesisOverrides): VoiceProfile | undefined {
+  const selector = overrides?.voice || overrides?.voiceProfileId || cfg.voiceProfileId;
+  if (!selector) return undefined;
+  const profiles = store.list();
+  const byId = profiles.find((entry) => entry.id === selector);
+  if (byId && byId.provider !== cfg.provider) throw new VoiceStoreError(400, '所选音色与当前服务协议不匹配');
+  if (byId) return byId;
+  if (!overrides?.voice) throw new VoiceStoreError(404, '所选音色已不存在，请从音色库重新选择');
+  const matching = profiles.filter((entry) => entry.provider === cfg.provider && entry.name === selector);
+  if (matching.length > 1) throw new VoiceStoreError(400, '有多个同名音色，请指定音色 ID');
+  return matching[0];
+}
+
+interface SynthesisOverrides {
+  voice?: string;
+  voiceProfileId?: string;
+  model?: string;
+  format?: TtsFormat;
+}
+
+function referencePath(store: VoiceStore, profile: VoiceProfile, remoteAudioRoot: string): string {
+  const local = store.audioPath(profile);
+  const root = profile.remoteAudioRoot || remoteAudioRoot;
+  if (!root) return local;
+  if (root.startsWith('/') && !root.startsWith('//')) return path.posix.join(root, path.basename(local));
+  if (/^[A-Za-z]:[\\/]/.test(root)) return path.win32.join(root, path.basename(local));
+  throw new VoiceStoreError(400, '服务侧参考音频目录必须是绝对路径');
+}
+
+function synthesisRequest(
+  cfg: TtsConfig, store: VoiceStore, text: string, voice: string, model: string, format: TtsFormat,
+  profile?: VoiceProfile,
+): RequestInit {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: responseMime(format) };
+  let body: Record<string, unknown>;
+  switch (cfg.provider) {
+    case 'edge_http':
+      body = { text, voice, format };
+      break;
+    case 'gpt_sovits':
+      if (!profile?.localAudioFile) throw new VoiceStoreError(400, '请先从音色库选择带参考音频的音色');
+      body = {
+        text, text_lang: profile.textLang, ref_audio_path: referencePath(store, profile, cfg.remoteAudioRoot),
+        prompt_text: profile.promptText, prompt_lang: profile.promptLang, media_type: format,
+      };
+      break;
+    case 'fish_speech':
+      if (model !== 'tts-1') headers.model = model;
+      body = { text, format };
+      if (profile?.localAudioFile) {
+        // Fish Speech accepts JSON base64, as well as binary audio in MessagePack.
+        body.references = [{ audio: store.readAudio(profile).bytes.toString('base64'), text: profile.promptText }];
+      } else if (voice) body.reference_id = voice;
+      else throw new VoiceStoreError(400, '请填写参考音色 ID 或选择带参考音频的音色');
+      break;
+    default:
+      body = { model, input: text, voice, response_format: format };
+  }
+  return { method: 'POST', headers, body: JSON.stringify(body) };
 }
 
 function ensureCacheDir(dataDir: string): string {
@@ -311,57 +793,102 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     ? path.resolve(config.__dataDir)
     : (ctx.get('storage')?.dataDir ?? path.resolve('data'));
   const configured = cfg.enabled && Boolean(cfg.baseUrl);
+  const voices = createVoiceStore(dataDir);
+  const redact = (value: unknown) => redactTtsError(value, cfg.apiKey, cfg.baseUrl);
 
   cleanupCache(dataDir);
   const sweepTimer = setInterval(() => cleanupCache(dataDir), CACHE_SWEEP_MS);
   sweepTimer.unref?.();
   ctx.effect(() => () => clearInterval(sweepTimer));
 
-  const synthesize = async (
-    text: string,
-    overrides?: { voice?: string; model?: string; format?: TtsFormat },
+  async function requestTts<T>(
+    endpoint: (base: URL) => string,
+    init: RequestInit,
+    read: (response: Response) => Promise<T>,
     signal?: AbortSignal,
-  ): Promise<{ bytes: Uint8Array; mimeType: string }> => {
-    if (!configured) throw new Error('TTS 未启用或未配置 baseUrl');
+  ): Promise<T> {
+    if (!cfg.baseUrl) throw new VoiceStoreError(400, '请先保存语音服务地址');
     signal?.throwIfAborted();
     const baseUrl = await validateTtsEndpoint(cfg.baseUrl, cfg.allowPrivateEndpoint);
     signal?.throwIfAborted();
-    const voice = overrides?.voice?.trim() ? overrides.voice.trim().slice(0, 160) : cfg.voice;
-    const model = overrides?.model?.trim() ? overrides.model.trim().slice(0, 160) : cfg.model;
-    const format: TtsFormat = overrides?.format === 'wav' || overrides?.format === 'opus' || overrides?.format === 'mp3'
-      ? overrides.format
-      : cfg.format;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error(`TTS 合成超时（${cfg.timeoutMs}ms）`)), cfg.timeoutMs);
+    const timeout = AbortSignal.timeout(cfg.timeoutMs);
+    const headers = new Headers(init.headers);
+    if (cfg.apiKey) headers.set('Authorization', `Bearer ${cfg.apiKey}`);
+    let response: Response;
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Accept: responseMime(format),
-      };
-      if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
-      const body = cfg.provider === 'openai_compatible'
-        ? { model, input: text, voice, response_format: format }
-        : { text, voice, format };
-      const response = await fetch(ttsEndpointOf(cfg, baseUrl), {
-        method: 'POST',
+      response = await fetch(endpoint(baseUrl), {
+        ...init,
         headers,
-        body: JSON.stringify(body),
-        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         redirect: 'error',
       });
-      if (!response.ok) throw new Error(`TTS 服务返回 HTTP ${response.status}`);
-      const bytes = await readAudioBounded(response);
-      if (!bytes.byteLength) throw new Error('TTS 服务返回了空音频');
-      return { bytes, mimeType: responseMime(format) };
-    } finally {
-      clearTimeout(timer);
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (timeout.aborted) throw new Error(`TTS 服务请求超时（${cfg.timeoutMs}ms）`);
+      const detail = redact(error);
+      throw new Error(detail.includes('[REDACTED]') ? 'TTS 服务连接失败 [REDACTED]' : 'TTS 服务连接失败');
     }
-  };
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`TTS 服务返回 HTTP ${response.status}`);
+    }
+    return read(response);
+  }
+
+  async function synthesize(text: string, overrides?: SynthesisOverrides, signal?: AbortSignal) {
+    if (!cfg.baseUrl) throw new VoiceStoreError(400, '请先保存语音服务地址');
+    signal?.throwIfAborted();
+    const profile = resolveVoiceProfile(voices, cfg, overrides);
+    const voice = profile?.voiceId ?? (overrides?.voice || cfg.voice);
+    const model = overrides?.model || cfg.model;
+    const format = cfg.provider === 'gpt_sovits' ? 'wav' : overrides?.format ?? cfg.format;
+    const init = synthesisRequest(cfg, voices, text, voice, model, format, profile);
+    const bytes = await requestTts((base) => ttsEndpointOf(cfg, base), init, async (response) => {
+      const audio = await readBoundedResponse(response, MAX_AUDIO_BYTES, 'TTS 音频');
+      if (!audio.byteLength) throw new Error('TTS 服务返回了空音频');
+      return audio;
+    }, signal);
+    return { bytes, mimeType: responseMime(format), format, profileId: profile?.id };
+  }
+
+  function cloudRequest<T>(suffix: string, init: RequestInit, read: (response: Response) => Promise<T>) {
+    if (cfg.provider !== 'siliconflow' || !cfg.apiKey) throw new VoiceStoreError(400, '请先保存硅基流动服务设置和密钥');
+    return requestTts((url) => {
+      const base = url.toString().replace(/\/+$/, '').replace(/\/audio\/speech$/, '');
+      return `${base}${suffix}`;
+    }, init, read);
+  }
+
+  async function cloudJson(response: Response): Promise<Record<string, unknown>> {
+    const bytes = await readBoundedResponse(response, MAX_CLOUD_JSON_BYTES, '云端音色响应');
+    try {
+      const json: unknown = JSON.parse(Buffer.from(bytes).toString('utf8'));
+      if (json && typeof json === 'object' && !Array.isArray(json)) return json as Record<string, unknown>;
+    } catch { /* do not expose the remote response body */ }
+    throw new Error('云端音色响应格式无效');
+  }
+
+  async function deleteCloudVoice(uri: string): Promise<void> {
+    await cloudRequest('/audio/voice/deletions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uri }),
+    }, async (response) => { await response.body?.cancel().catch(() => {}); });
+  }
+
+  function routeError(res: WebuiResponse | undefined, error: unknown) {
+    const status = error instanceof VoiceStoreError ? error.status : 502;
+    return sendJson(res, status, { ok: false, error: redact(error) });
+  }
+
+  function publicVoice({ remoteAudioRoot: _remoteAudioRoot, ...profile }: VoiceProfile) {
+    return profile;
+  }
 
   if (configured && cfg.mode === 'tool') {
     const disposeTool = ctx.pipeline.registerTool({
       name: 'tts_speak',
-      description: '当用户希望听到语音时，将给定文本合成为一条语音消息发送到当前会话。可以使用配置中的默认音色或指定音色 ID。语音会随本轮回复自动发送。',
+      description: '当用户希望听到语音时，将给定文本合成为一条语音消息发送到当前会话。可使用默认音色或指定音色名称、音色库 ID。语音会随本轮回复自动发送。',
       resident: false,
       triggers: ['发语音', '读给我听', '用语音回复', '语音', '朗读', '念给我', '读给我', '用声音', 'tts', 'read aloud', 'voice message', 'say it aloud', 'speak'],
       timeoutMs: cfg.timeoutMs,
@@ -369,7 +896,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         type: 'object',
         properties: {
           text: { type: 'string', description: '要朗读的文本。', maxLength: cfg.maxChars },
-          voice: { type: 'string', description: '可选音色 ID。留空时使用已配置的默认音色。', maxLength: 160 },
+          voice: { type: 'string', description: '可选音色名称或 ID。留空时使用已配置的默认音色。', maxLength: MAX_VOICE_ID },
         },
         required: ['text'],
         additionalProperties: false,
@@ -378,16 +905,16 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         const text = cleanTtsText(typeof args?.text === 'string' ? args.text : '', cfg.filterMarkdown);
         if (!text) throw new Error('text 不能为空或仅包含代码块/Markdown');
         if (text.length > cfg.maxChars) throw new Error(`text 超过 maxChars（${cfg.maxChars}）`);
-        const voice = typeof args.voice === 'string' ? args.voice : undefined;
+        const voice = textField(args.voice, MAX_VOICE_ID);
         try {
           const audio = await synthesize(text, { voice }, signal);
           signal.throwIfAborted();
           return {
             ...(cfg.dualOutput ? { text } : {}),
-            records: [writeAudioCache(dataDir, audio.bytes, cfg.format)],
+            records: [writeAudioCache(dataDir, audio.bytes, audio.format)],
           };
         } catch (error) {
-          throw new Error(`TTS 合成失败：${redactTtsError(error, cfg.apiKey)}`);
+          throw new Error(`TTS 合成失败：${redact(error)}`);
         }
       },
     });
@@ -401,7 +928,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (!text || text.length > cfg.maxChars) return undefined;
     try {
       const audio = await synthesize(text);
-      const filePath = writeAudioCache(dataDir, audio.bytes, cfg.format);
+      const filePath = writeAudioCache(dataDir, audio.bytes, audio.format);
       const base = replyBase(reply);
       return {
         ...base,
@@ -409,7 +936,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         records: [filePath],
       };
     } catch (error) {
-      log.warn(`TTS 合成失败，已原样放行文本：${redactTtsError(error, cfg.apiKey)}`);
+      log.warn(`TTS 合成失败，已原样放行文本：${redact(error)}`);
       return undefined;
     }
   });
@@ -426,8 +953,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     enabled: cfg.enabled,
     mode: cfg.mode,
     provider: cfg.provider,
-    model: cfg.model,
-    voice: cfg.voice,
+    model: statusText(cfg.model),
+    voice: statusText(cfg.voice),
+    voiceProfileId: statusText(cfg.voiceProfileId),
     format: cfg.format,
     dualOutput: cfg.dualOutput,
     triggerProbability: cfg.triggerProbability,
@@ -438,33 +966,150 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     configured,
   }));
 
+  function statusText(value: string): string {
+    const safe = redact(value);
+    // Values are shown only when redaction did not detect endpoint or secret data.
+    return safe === value ? value : '';
+  }
+
+  ctx.webui.registerRoute(name, 'GET', '/voices', async (req, res) => {
+    try {
+      if (req.query?.sync === '1' && cfg.provider === 'siliconflow') {
+        const remote = await cloudRequest('/audio/voice/list', { method: 'GET' }, cloudJson);
+        if (!Array.isArray(remote.results)) throw new Error('云端音色列表格式无效');
+        const incoming = remote.results.flatMap((item: unknown) => {
+          if (!item || typeof item !== 'object') return [];
+          const data = item as Record<string, unknown>;
+          const uri = siliconVoiceUri(data.uri);
+          if (!uri) return [];
+          const title = textField(data.customName, 80) || textField(uri.split(':')[1], 80) || '云端音色';
+          return [{
+            name: statusText(title) || '云端音色', provider: 'siliconflow' as const, voiceId: uri,
+            promptText: '', promptLang: '', textLang: '',
+          }];
+        });
+        return { ok: true, voices: voices.mergeCloudVoices(incoming).map(publicVoice) };
+      }
+      return { ok: true, voices: voices.list().map(publicVoice) };
+    } catch (error) {
+      return routeError(res, error);
+    }
+  });
+
+  function siliconVoiceUri(raw: unknown): string {
+    if (typeof raw !== 'string' || raw.length > MAX_VOICE_ID || !/^speech:[^\s\x00-\x1f\x7f]+$/.test(raw)) return '';
+    return statusText(raw);
+  }
+
+  ctx.webui.registerRoute(name, 'POST', '/voices', async (req, res) => {
+    try {
+      const body = req.body ?? {};
+      const title = textField(body.name, 80);
+      if (!title) throw new VoiceStoreError(400, '请填写音色名称');
+      const provider = cfg.provider;
+      const promptText = textField(body.promptText, 2000);
+      const promptLang = textField(body.promptLang, 32) || cfg.promptLang;
+      const textLang = textField(body.textLang, 32) || cfg.textLang;
+      const note = textField(body.note, 500);
+      const remoteAudioRoot = provider === 'gpt_sovits' ? textField(body.remoteAudioRoot, 512) : '';
+      if (remoteAudioRoot && !/^\/(?!\/)|^[A-Za-z]:[\\/]/.test(remoteAudioRoot)) {
+        throw new VoiceStoreError(400, '服务侧参考音频目录必须是绝对路径');
+      }
+      let voiceId = textField(body.voiceId, MAX_VOICE_ID);
+      const cloning = provider === 'siliconflow' || provider === 'gpt_sovits' || provider === 'fish_speech';
+      const audio = body.audioBase64 === undefined ? undefined : decodeReferenceAudio(body.audioBase64, body.fileName, body.mimeType);
+      if (audio && !cloning) throw new VoiceStoreError(400, '该协议使用网关已有的音色 ID');
+      if (audio && voiceId) throw new VoiceStoreError(400, '请选择上传参考音频或登记已有音色');
+      if (audio && !promptText) throw new VoiceStoreError(400, '请填写参考音频的台词');
+      if (provider === 'gpt_sovits' && !audio) throw new VoiceStoreError(400, 'GPT-SoVITS 需要参考音频');
+      if (!audio && !voiceId) throw new VoiceStoreError(400, '请填写音色 ID 或上传参考音频');
+      if (provider === 'siliconflow' && voiceId && !siliconVoiceUri(voiceId)) {
+        throw new VoiceStoreError(400, '硅基流动克隆音色 ID 应以 speech: 开头');
+      }
+      if (provider === 'siliconflow' && audio) {
+        voices.list(); // Validate local storage before creating a remote voice.
+        const form = new FormData();
+        form.set('model', cfg.model);
+        form.set('customName', title);
+        form.set('text', promptText);
+        form.set('file', new Blob([Uint8Array.from(audio.bytes)], { type: audio.mime }), `reference.${audio.extension}`);
+        const uploaded = await cloudRequest('/uploads/audio/voice', { method: 'POST', body: form }, cloudJson);
+        voiceId = siliconVoiceUri(uploaded.uri);
+        if (!voiceId) throw new Error('硅基流动未返回有效的音色 ID');
+      }
+      try {
+        const voice = voices.create({
+          name: title, provider, voiceId, promptText, promptLang, textLang,
+          ...(note ? { note } : {}), ...(remoteAudioRoot ? { remoteAudioRoot } : {}),
+        }, provider !== 'siliconflow' || body.keepLocal === true ? audio : undefined);
+        return { ok: true, voice: publicVoice(voice) };
+      } catch (error) {
+        if (provider === 'siliconflow' && audio) {
+          try { await deleteCloudVoice(voiceId); }
+          catch { throw new Error('本地保存失败，云端音色可能仍存在，请在云端音色列表核对'); }
+        }
+        throw error;
+      }
+    } catch (error) {
+      return routeError(res, error);
+    }
+  }, { maxBodyBytes: 16 * 1024 * 1024 });
+
+  ctx.webui.registerRoute(name, 'GET', '/voices/:id/sample', (req, res) => {
+    try {
+      const voice = voices.get(req.params?.id ?? '');
+      if (!voice?.localAudioFile) throw new VoiceStoreError(404, '参考音频不存在');
+      const audio = voices.readAudio(voice);
+      res?.writeHead?.(200, {
+        'Content-Type': audio.mime, 'Content-Length': audio.bytes.length,
+        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+      });
+      res?.end?.(audio.bytes);
+    } catch (error) {
+      return routeError(res, error);
+    }
+  });
+
+  ctx.webui.registerRoute(name, 'DELETE', '/voices/:id', async (req, res) => {
+    try {
+      const voice = voices.delete(req.params?.id ?? '');
+      if (!voice) throw new VoiceStoreError(404, '所选音色已不存在');
+      if (req.query?.remote === '1' && voice.provider === 'siliconflow') {
+        try { await deleteCloudVoice(voice.voiceId); }
+        catch (error) { return { ok: true, warning: `本地音色已删除，云端删除失败：${redact(error)}` }; }
+      }
+      return { ok: true };
+    } catch (error) {
+      return routeError(res, error);
+    }
+  });
+
   ctx.webui.registerRoute(name, 'POST', '/preview', async (req: WebuiRequest, res?: WebuiResponse) => {
     const text = cleanTtsText(String(req.body?.text ?? ''), cfg.filterMarkdown);
     if (!text) return sendJson(res, 400, { ok: false, error: 'text 不能为空或仅包含代码块/Markdown' });
     if (text.length > cfg.maxChars) {
       return sendJson(res, 400, { ok: false, error: `text 超过 maxChars（${cfg.maxChars}）` });
     }
-    const rawVoice = typeof req.body?.voice === 'string' ? req.body.voice.trim() : undefined;
-    const rawModel = typeof req.body?.model === 'string' ? req.body.model.trim() : undefined;
+    const rawProfileId = textField(req.body?.voiceProfileId, 80);
+    const rawVoice = textField(req.body?.voice, MAX_VOICE_ID);
+    const rawModel = textField(req.body?.model, 160);
     const rawFormat = req.body?.format === 'wav' || req.body?.format === 'opus' || req.body?.format === 'mp3'
       ? req.body.format
       : undefined;
     try {
       const audio = await synthesize(text, {
-        ...(rawVoice ? { voice: rawVoice } : {}),
+        ...(rawProfileId ? { voiceProfileId: rawProfileId } : { voice: rawVoice }),
         ...(rawModel ? { model: rawModel } : {}),
         ...(rawFormat ? { format: rawFormat } : {}),
       });
+      if (audio.profileId) voices.markPreview(audio.profileId);
       return {
         ok: true,
         audioBase64: Buffer.from(audio.bytes).toString('base64'),
         mimeType: audio.mimeType,
       };
     } catch (error) {
-      return sendJson(res, 502, {
-        ok: false,
-        error: redactTtsError(error, cfg.apiKey),
-      });
+      return routeError(res, error);
     }
   });
 }
