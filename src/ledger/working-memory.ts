@@ -93,17 +93,57 @@ function segment(
   return { index, name, text, chars: text.length };
 }
 
-function formatLocalTimestamp(timestamp: number): string {
+const WEEKDAYS = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'] as const;
+
+function normalizeOffset(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === 'GMT' || trimmed === 'UTC') return '+00:00';
+  const match = /^(?:GMT|UTC)?([+-])(\d{1,2})(?::?(\d{2}))?$/.exec(trimmed);
+  if (!match) return undefined;
+  return `${match[1]}${match[2].padStart(2, '0')}:${(match[3] ?? '00').padStart(2, '0')}`;
+}
+
+function formatLocalTimestamp(timestamp: number, timeZone?: string): string {
   const date = new Date(timestamp);
+  const tz = timeZone?.trim();
+  if (tz) {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: tz,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+        timeZoneName: 'longOffset',
+      }).formatToParts(date);
+      const map = new Map(parts.map((part) => [part.type, part.value]));
+      const year = map.get('year');
+      const month = map.get('month');
+      const day = map.get('day');
+      const rawHour = map.get('hour');
+      const minute = map.get('minute');
+      const second = map.get('second');
+      const offset = normalizeOffset(map.get('timeZoneName'));
+      if (year && month && day && rawHour && minute && second && offset) {
+        const hour = rawHour === '24' ? '00' : rawHour;
+        const weekday = new Intl.DateTimeFormat('zh-CN', { timeZone: tz, weekday: 'long' }).format(date);
+        return `${year}-${month}-${day} ${hour}:${minute}:${second} ${offset}（${weekday}）`;
+      }
+    } catch {
+      // 非法或运行环境不支持的 IANA 时区：静默回退到宿主机本地时区，绝不中断主链。
+    }
+  }
   const pad = (value: number): string => String(value).padStart(2, '0');
   const offsetMinutes = -date.getTimezoneOffset();
   const sign = offsetMinutes >= 0 ? '+' : '-';
   const absoluteOffset = Math.abs(offsetMinutes);
-  return [
-    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
-    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`,
-    `${sign}${pad(Math.floor(absoluteOffset / 60))}:${pad(absoluteOffset % 60)}`,
-  ].join(' ');
+  const offset = `${sign}${pad(Math.floor(absoluteOffset / 60))}:${pad(absoluteOffset % 60)}`;
+  const weekday = WEEKDAYS[date.getDay()] ?? '';
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())} ${offset}（${weekday}）`;
 }
 
 function formatElapsed(ms: number): string {
@@ -124,6 +164,11 @@ export function createWorkingMemoryAssembler(
   const defaultObserve = clampInt(options.observeLimit, DEFAULT_OBSERVE_LIMIT, MIN_OBSERVE, MAX_OBSERVE);
   const defaultBudget = options.recentCharBudget ?? DEFAULT_RECENT_CHAR_BUDGET;
   const defaultCoreLimit = options.coreBlockLimit ?? DEFAULT_CORE_BLOCK_LIMIT;
+  const resolveTimezone = (override?: string): string | undefined => {
+    if (override?.trim()) return override.trim();
+    const configured = typeof options.timezone === 'function' ? options.timezone() : options.timezone;
+    return configured?.trim() || undefined;
+  };
   const privacy = createPrivacyWall(db);
   /** 每个 scope 已淘汰到的位置（exclusive）：只有窗口触顶才批量推进。 */
   const windowFloors = new Map<ScopeKey, number>();
@@ -282,7 +327,7 @@ export function createWorkingMemoryAssembler(
       if (quotedText) lines.push(`引用 ${sender}：${quotedText}`);
     }
     if (current.messageId) lines.push(`消息ID：${current.messageId}`);
-    lines.push(`时间：${formatLocalTimestamp(receivedAt)}`);
+    lines.push(`时间：${formatLocalTimestamp(receivedAt, resolveTimezone(input.timezone))}`);
     const clause = privacy.clause(input.viewer, 'a');
     const previous = db
       .prepare(`SELECT a.created_at FROM atoms a WHERE a.scope_key = ? AND a.seq < ? AND ${clause.sql} ORDER BY a.seq DESC LIMIT 1`)

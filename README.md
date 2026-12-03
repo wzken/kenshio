@@ -20,11 +20,11 @@ Kenshio v2 是「单文件 SQLite 认知 DAG + 8 节点显式状态图 + 统一�
   - `ledger`：只读认知账本（`atoms` + `links` + `core_blocks` + SQLite 事务化 `personas`）、隐私墙、确定性 `SUPERSEDES`、4 段式工作记忆、单一云端低价 `Distiller`；
   - `engine`：8 节点显式类型化状态图、按 `scopeKey` 串行的 `ActorScheduler`、统一 `EffectDispatcher`、零模型 `Replay / Fork` 与正式流水线服务 `pipeline`（工具注册/权限链、守卫、显式回合规则）；
   - `studio`：`/api/cognitive/*`（15 条）+ `/api/media/*`（11 条）与主控制台「认知中心（Space / Working Memory / Flow 三视图）」+「媒体与表情包」一级工作台。
-- **认知内核写死、插件只读隔离**：`src/ledger/**`、`src/engine/**`、`src/runtime/**` 只读且不可热卸载；业务插件必须经 `src/contracts.ts` 访问核心能力，开发期由 `npm run check` 与架构测试拦截核心目录深引和核心表原生 SQL，运行时诊断绝不写入 `atoms` / `links`（`ISOL-01`）。
+- **认知内核写死、插件只读隔离**：`src/ledger/**`、`src/engine/**`、`src/runtime/**` 只读且不可热卸载；业务插件统一从 `#kenshio/sdk` 访问核心能力，开发期由 `npm run check` 与架构测试拦截核心目录深引和核心表原生 SQL，运行时诊断绝不写入 `atoms` / `links`（`ISOL-01`）。
 - **务实缓存优先 + 尾部极速工作记忆**：上下文严格分为稳态锚点（人格 + 常驻工具 Schema + 低频核心块）/ 近期现场窗 / 动态工作记忆尾槽（本地 FTS5 + 热冷 `vec0` + 图谱 + 别名的多路 RRF 融合，强制过隐私墙）/ 当前刺激四段，兼顾 KV-Cache 与召回质量。
 - **统一边界与共用大脑**：`Utterance` / `Claim` / `RELATES` / `SUPERSEDES` 仅按 `scope_key` + `visibility` 隔离；`ext-knowledge-base` 与 `ext-mcp-skills` 保持独立热加载插件，仅通过工具原语交互。
 - **双轨接入与多模态一等公民**：`PlatformManager` 解耦传输地址 `endpoint`（`<adapterId>:<chatType>:<targetId>`）与认知作用域 `scopeKey`（`<network>:group:<gid>` / `<network>:private:<uid>`），OneBot v11 与后续 Milky 共享 `qq:` 记忆域；`MediaVault` 以 `data/media/blobs/<2hex>/<sha256>.<ext>` 内容寻址共享底层字节，但 caption/OCR/ASR/审核/角色元数据严格按 `(sha256, scope_key)` 隔离。
-- **多协议模型路由与自愈**：`openai`（含 DeepSeek / 聚合反代 / `llama.cpp`）、`gemini`、`anthropic`、`ollama`；L1 端点元数据直采 → L2 启发式补全 → L3 运行时 400 Quirks 自愈；7 种任务角色（`chat` / `vision` / `distill` / `judge` / `coding` / `embed_text` / `embed_vision`）+ 重试/Fallback。
+- **多协议模型路由与自愈**：`openai`（含 DeepSeek / 聚合反代 / `llama.cpp`）、`gemini`、`anthropic`、`ollama`；L1 端点元数据直采 → L2 启发式补全 → L3 运行时 400 Quirks 自愈；8 种任务角色（`chat` / `vision` / `distill` / `judge` / `coding` / `embed_text` / `embed_vision` / `asr`）+ 重试/Fallback。
 - **现代主控制台（React 19 + Vite 7 + Tailwind v4）**：运行态纯静态托管，默认端口 **`5340`**；一级工作台 `CognitiveView`（`react-force-graph` 记忆星图 / 纯 SVG 工作记忆 / `@xyflow/react` 流程）与 `MediaVaultView`（鉴权 Blob + `URL.createObjectURL`），另有受限沙箱扩展页。
 - **隔离执行 Sidecar（`ext-sandbox`）**：Python/Bash 只在断网、无密钥、限额的 `sandbox` 容器运行，且只共享 `data/workspaces`；图表/Excel/PDF 产物经 `outboundFiles`/`outboundImages` 直接发回聊天窗口。
 - **本地插件目录管理**：插件源码直接放入 `plugins/`，WebUI 只负责发现、启停、配置与热重载；在线 GitHub 安装、`plugin-sources.json` 溯源与运行期 AST/typecheck 假沙箱已下线，代码准入统一由开发/CI 期的 `npm run check` 完成。
@@ -82,10 +82,10 @@ KENSHIO_WEBUI_PASSWORD=your-admin-password npm start
 
 启动后打开浏览器访问控制台：**`http://localhost:5340`**
 
-1. 登录 WebUI → **模型提供商**：添加一个 OpenAI / Gemini / Anthropic / Ollama 端点，点击「探测模型」拉到模型列表，然后在角色绑定里把「主力对话」（及可选「记忆蒸馏」「代码自演进」）指给对应模型；
-2. 左侧 **认知中心** 查看 Space / Working Memory / Flow 三视图，**媒体与表情包** 查看 `MediaVault` 资产；
-3. 左侧展开 **扩展功能 → 聊天测试台** 即可直接对话测试；
-4. 如需接入 QQ，在 **唤醒与核心策略 → OneBot v11** 填写正向或反向 WebSocket 地址与 Token 即可。
+1. 登录 WebUI → **配置中心 → 模型服务**：添加一个 OpenAI / Gemini / Anthropic / Ollama 端点，点击「探测模型」拉到模型列表，然后在角色绑定里把「主力对话」（及可选「记忆蒸馏」「视觉理解」「语音识别」）指给对应模型；
+2. 左侧 **认知中心** 查看记忆星图 / 工作记忆 / 流程三视图，**媒体库** 查看 `MediaVault` 资产与表情包；
+3. 左侧 **聊天** 即可直接进入 WebChat 对话测试（支持流式输出、中断生成与右侧产物抽屉）；
+4. 如需接入 QQ，在 **配置中心 → 平台接入（OneBot v11）** 填写正向或反向 WebSocket 地址与 Token 即可。
 
 > **接入提醒**：OneBot 建立连接（含 NapCat 掉线后的自动重连）会写一条 `info` 运行日志（`[plugin:adapter-onebot] OneBot 已接入：QQ … · 协议端 … · 上次断开 …`），断开时写 `warn` 日志；均可在 WebUI「日志」页查看，不会私聊发消息。
 
@@ -138,8 +138,8 @@ npm run docs:contract             # 从 src/contracts.ts 重新生成 docs/PLUGI
 ```
 
 > 首次启动与本体 Release 打包前须执行 `npm run build:ui`（Release 可用 `--build-ui` 自动执行）。
-> `public/` 为生成目录，不提交构建产物；共享主题与 vendor 静态资源源文件位于 `web/public/`。
-> 控制台验收使用 `npm run dev` 启动的真实 WebUI；Docker 构建会自动生成前端产物。
+> `public/` 为生成目录，不提交构建产物；控制台验收使用 `npm run dev` 启动的真实 WebUI，Docker 构建会自动生成前端产物。
+> 完整使用与开发文档网站位于 `docs-site/`（数据源为 `docs/guide/*.md`），可执行 `npm run docs:dev` 本地预览或 `npm run docs:build` 生成静态站点。
 
 ---
 
@@ -179,10 +179,10 @@ kenshio/
 
 ## 编写你的第一个插件
 
-在 `plugins/` 下新建一个 `.ts` 文件（仅从 `../src/contracts.ts` 导入原语，相对导入须带 `.ts` 后缀；行数不限，按职责拆分即可），或在 WebUI 右下角 `+` 号 / **AI 自主编程工坊** 中直接生成：
+在 `plugins/` 下新建一个 `.ts` 文件（统一从 `#kenshio/sdk` 导入原语，相对导入须带 `.ts` 后缀；行数不限，按职责拆分即可）：
 
 ```ts
-import { Context, type PluginConfigSchema } from '../src/contracts.ts';
+import { Context, type PluginConfigSchema } from '#kenshio/sdk';
 
 export const name = 'tool-hello';
 export const inject: string[] = ['pipeline'];
@@ -254,6 +254,8 @@ WebUI 控制台是**明文 HTTP**服务，源码运行默认只监听 `127.0.0.1
 
 ## 进阶文档
 
+- **用户与开发文档站（`docs/guide/` + `docs-site/`）**：
+  - [什么是 Kenshio](./docs/guide/what-is-kenshio.md) · [WebUI 控制台](./docs/guide/webui.md) · [接入大模型](./docs/guide/providers.md) · [接入 QQ](./docs/guide/platform-qq.md) · [插件开发指南](./docs/guide/plugin-dev.md) · [路线图](./docs/guide/roadmap.md)
 - [ARCHITECTURE.md](./ARCHITECTURE.md) — **唯一现行架构总览**与分册索引
 - [PLUGINS.md](./PLUGINS.md) — 业务插件清单与规格
 - [docs/PLUGIN-CONTRACT.md](./docs/PLUGIN-CONTRACT.md) — 自动生成的契约速查（服务/事件/类型/踩坑）

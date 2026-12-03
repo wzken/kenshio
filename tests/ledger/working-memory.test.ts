@@ -520,9 +520,65 @@ describe('WM-03 KV-Cache 稳定前缀与 S1/S2 分离', () => {
     });
 
     const current = frame.segments[3]!.text;
-    expect(current).toMatch(/时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}/);
+    expect(current).toMatch(/时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}（星期[日一二三四五六]）/);
     expect(current).not.toMatch(/时间：\S+T/);
     expect(current).toContain('距上条：1 分钟');
+  });
+
+  it('WM-03: S4 支持配置 IANA 时区、动态时区与星期几，非法时区安全回退且不破坏 S1 缓存前缀', () => {
+    const { db } = setup();
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW });
+    // 2026-01-01T12:00:00Z -> Asia/Shanghai 为 2026-01-01 20:00:00 +08:00（星期四）；
+    // 2026-01-01T20:30:00Z -> Asia/Shanghai 跨日为 2026-01-02 04:30:00 +08:00（星期五），UTC 仍是 2026-01-01（星期四）。
+    let activeTz = 'Asia/Shanghai';
+    const assembler = createWorkingMemoryAssembler(db, { timezone: () => activeTz });
+    const crossDayTs = Date.UTC(2026, 0, 1, 20, 30, 0);
+
+    const shFrame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [makeTool('alpha')],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: { atomId: 'current', seq: currentSeq, text: 'CURRENT', receivedAt: crossDayTs },
+    });
+    expect(shFrame.segments[3]!.text).toContain('时间：2026-01-02 04:30:00 +08:00（星期五）');
+
+    activeTz = 'UTC';
+    const utcFrame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [makeTool('alpha')],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: { atomId: 'current', seq: currentSeq, text: 'CURRENT', receivedAt: crossDayTs },
+    });
+    expect(utcFrame.segments[3]!.text).toContain('时间：2026-01-01 20:30:00 +00:00（星期四）');
+
+    const overrideFrame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [makeTool('alpha')],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      timezone: 'America/New_York',
+      current: { atomId: 'current', seq: currentSeq, text: 'CURRENT', receivedAt: crossDayTs },
+    });
+    expect(overrideFrame.segments[3]!.text).toContain('时间：2026-01-01 15:30:00 -05:00（星期四）');
+
+    const fallbackFrame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [makeTool('alpha')],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      timezone: 'Invalid/Zone_Name',
+      current: { atomId: 'current', seq: currentSeq, text: 'CURRENT', receivedAt: crossDayTs },
+    });
+    expect(fallbackFrame.segments[3]!.text).toMatch(
+      /时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}（星期[日一二三四五六]）/,
+    );
+
+    // 无论时间戳和时区怎么变，Segment 1 稳态前缀必须逐字节一致（零 KV-Cache 损耗）。
+    expect(shFrame.stablePrefix).toBe(utcFrame.stablePrefix);
+    expect(utcFrame.stablePrefix).toBe(overrideFrame.stablePrefix);
+    expect(overrideFrame.stablePrefix).toBe(fallbackFrame.stablePrefix);
   });
 
   it('WM-03: 预算放宽后，已越过 window floor 的旁听原子不会重新出现', () => {

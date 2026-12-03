@@ -1,0 +1,261 @@
+import whatIsKenshioMd from '../../docs/guide/what-is-kenshio.md?raw';
+import webuiMd from '../../docs/guide/webui.md?raw';
+import providersMd from '../../docs/guide/providers.md?raw';
+import platformQqMd from '../../docs/guide/platform-qq.md?raw';
+import pluginDevMd from '../../docs/guide/plugin-dev.md?raw';
+import roadmapMd from '../../docs/guide/roadmap.md?raw';
+
+export interface DocHeading {
+  id: string;
+  text: string;
+  level: 2 | 3;
+}
+
+export interface DocPage {
+  slug: string;
+  title: string;
+  group: string;
+  summary: string;
+  markdown: string;
+  headings: DocHeading[];
+}
+
+export interface DocGroup {
+  title: string;
+  items: DocPage[];
+}
+
+export interface SearchHit {
+  slug: string;
+  pageTitle: string;
+  group: string;
+  sectionId?: string;
+  sectionTitle?: string;
+  snippet: string;
+  score: number;
+}
+
+function stripInlineMarkdown(text: string): string {
+  return text
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .trim();
+}
+
+export function slugifyHeading(raw: string): string {
+  const cleaned = stripInlineMarkdown(raw)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .trim()
+    .replace(/\s+/g, '-');
+  return cleaned || 'section';
+}
+
+export function createHeadingIdGenerator(): (rawText: string) => string {
+  const seen = new Map<string, number>();
+  return (rawText: string) => {
+    const base = slugifyHeading(rawText);
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    return count === 0 ? base : `${base}-${count + 1}`;
+  };
+}
+
+export function extractHeadings(markdown: string): DocHeading[] {
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n');
+  const nextId = createHeadingIdGenerator();
+  const headings: DocHeading[] = [];
+  let inCodeFence = false;
+
+  for (const line of lines) {
+    if (/^```/.test(line.trim())) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+    if (inCodeFence) continue;
+
+    const match = /^(#{2,3})\s+(.+?)\s*$/.exec(line);
+    if (!match) continue;
+    const level = match[1].length as 2 | 3;
+    const text = stripInlineMarkdown(match[2]);
+    headings.push({
+      id: nextId(match[2]),
+      text,
+      level,
+    });
+  }
+  return headings;
+}
+
+function makeDoc(
+  slug: string,
+  title: string,
+  group: string,
+  summary: string,
+  markdown: string,
+): DocPage {
+  return {
+    slug,
+    title,
+    group,
+    summary,
+    markdown,
+    headings: extractHeadings(markdown),
+  };
+}
+
+export const DOC_GROUPS: DocGroup[] = [
+  {
+    title: '入门与使用',
+    items: [
+      makeDoc(
+        'what-is-kenshio',
+        '什么是 Kenshio',
+        '入门与使用',
+        '单文件 SQLite 认知 DAG、低 Token KV-Cache 与整体架构速览',
+        whatIsKenshioMd,
+      ),
+      makeDoc(
+        'webui',
+        'WebUI 控制台指南',
+        '入门与使用',
+        '首次启动、导航地图、2FA 恢复码登录与日志诊断导出',
+        webuiMd,
+      ),
+      makeDoc(
+        'providers',
+        '接入大模型服务商',
+        '入门与使用',
+        'DeepSeek、OpenAI 兼容、Gemini、Anthropic 与 8 种任务角色绑定',
+        providersMd,
+      ),
+      makeDoc(
+        'platform-qq',
+        '接入 QQ（OneBot v11）',
+        '入门与使用',
+        'NapCat / Lagrange 正反向 WebSocket 对接、群聊唤醒与排障',
+        platformQqMd,
+      ),
+    ],
+  },
+  {
+    title: '开发与演进',
+    items: [
+      makeDoc(
+        'plugin-dev',
+        '插件开发指南',
+        '开发与演进',
+        '基于 #kenshio/sdk 编写工具、守卫、配置表单与扩展页',
+        pluginDevMd,
+      ),
+      makeDoc(
+        'roadmap',
+        '路线图与演进方向',
+        '开发与演进',
+        'v2 已交付里程碑、下一阶段计划与架构取舍边界',
+        roadmapMd,
+      ),
+    ],
+  },
+];
+
+export const ALL_DOCS: DocPage[] = DOC_GROUPS.flatMap((group) => group.items);
+
+export function getDocBySlug(slug: string): DocPage {
+  return ALL_DOCS.find((doc) => doc.slug === slug) ?? ALL_DOCS[0];
+}
+
+export function getNeighborDocs(slug: string): { prev: DocPage | null; next: DocPage | null } {
+  const index = ALL_DOCS.findIndex((doc) => doc.slug === slug);
+  if (index === -1) return { prev: null, next: null };
+  return {
+    prev: index > 0 ? ALL_DOCS[index - 1] : null,
+    next: index < ALL_DOCS.length - 1 ? ALL_DOCS[index + 1] : null,
+  };
+}
+
+export function searchDocs(query: string): SearchHit[] {
+  const q = query.trim().toLowerCase();
+  if (!q) {
+    return ALL_DOCS.map((doc) => ({
+      slug: doc.slug,
+      pageTitle: doc.title,
+      group: doc.group,
+      snippet: doc.summary,
+      score: 1,
+    }));
+  }
+
+  const hits: SearchHit[] = [];
+
+  for (const doc of ALL_DOCS) {
+    const titleMatch = doc.title.toLowerCase().includes(q) || doc.summary.toLowerCase().includes(q);
+    if (titleMatch) {
+      hits.push({
+        slug: doc.slug,
+        pageTitle: doc.title,
+        group: doc.group,
+        snippet: doc.summary,
+        score: doc.title.toLowerCase().includes(q) ? 100 : 75,
+      });
+    }
+
+    const lines = doc.markdown.replace(/\r\n/g, '\n').split('\n');
+    const nextId = createHeadingIdGenerator();
+    let currentSectionId: string | undefined;
+    let currentSectionTitle: string | undefined;
+    let inCodeFence = false;
+    let sectionHits = 0;
+
+    for (const rawLine of lines) {
+      if (/^```/.test(rawLine.trim())) {
+        inCodeFence = !inCodeFence;
+        continue;
+      }
+      if (inCodeFence) continue;
+
+      const headingMatch = /^(#{2,3})\s+(.+?)\s*$/.exec(rawLine);
+      if (headingMatch) {
+        currentSectionId = nextId(headingMatch[2]);
+        currentSectionTitle = stripInlineMarkdown(headingMatch[2]);
+        if (currentSectionTitle.toLowerCase().includes(q)) {
+          hits.push({
+            slug: doc.slug,
+            pageTitle: doc.title,
+            group: doc.group,
+            sectionId: currentSectionId,
+            sectionTitle: currentSectionTitle,
+            snippet: currentSectionTitle,
+            score: 85,
+          });
+          sectionHits += 1;
+        }
+        continue;
+      }
+
+      if (sectionHits >= 3) continue;
+      const plain = stripInlineMarkdown(rawLine).replace(/^[-*>\d.|]+\s*/, '').trim();
+      if (!plain || plain.length < 4) continue;
+      const idx = plain.toLowerCase().indexOf(q);
+      if (idx === -1) continue;
+
+      const start = Math.max(0, idx - 28);
+      const end = Math.min(plain.length, idx + q.length + 64);
+      const snippet = `${start > 0 ? '…' : ''}${plain.slice(start, end)}${end < plain.length ? '…' : ''}`;
+      hits.push({
+        slug: doc.slug,
+        pageTitle: doc.title,
+        group: doc.group,
+        sectionId: currentSectionId,
+        sectionTitle: currentSectionTitle,
+        snippet,
+        score: 50,
+      });
+      sectionHits += 1;
+    }
+  }
+
+  return hits.sort((a, b) => b.score - a.score).slice(0, 14);
+}

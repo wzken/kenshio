@@ -481,6 +481,8 @@ export interface WorkingMemoryInput {
    * 在 Segment 3 附一行极简提示，帮助模型判断"现在能不能发表情包"。
    */
   memeDigest?: MediaMemeDigest;
+  /** 本轮覆盖的 IANA 时区（如 `Asia/Shanghai`）；缺省沿用 assembler 时区配置。 */
+  timezone?: string;
 }
 
 /**
@@ -513,6 +515,8 @@ export interface WorkingMemoryOptions {
   observeLimit?: number;
   recentCharBudget?: number;
   coreBlockLimit?: number;
+  /** 可选 IANA 时区或动态读取函数；缺省或非法时回退宿主机本地时区。 */
+  timezone?: string | (() => string | undefined);
 }
 
 // ---------- 本地四路同源召回（M2） ----------

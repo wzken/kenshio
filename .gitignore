@@ -32,6 +32,7 @@ public/assets/
 public/index.html
 public/theme.css
 public/vendor/
+docs-site/dist/
 .release-test/
 .docker-test/
 .docker-config/

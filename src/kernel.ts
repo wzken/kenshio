@@ -258,7 +258,10 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
       options.maxInboundAudioBytes ? { maxBytes: options.maxInboundAudioBytes } : {},
     ),
   );
-  const workingMemory = createWorkingMemoryAssembler(db);
+  const systemSettings = readSystemSettings(dataDir);
+  const workingMemory = createWorkingMemoryAssembler(db, {
+    timezone: () => readSystemSettings(dataDir).timezone,
+  });
   const recallLog = pluginLogger(ctx, 'recall');
   const recall = createRecallService(db, {
     log: { warn: (message, detail) => recallLog.warn(message, detail) },
@@ -286,7 +289,6 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
     approval: ctx.get('approval'),
   });
   const feedback = createProactiveFeedback({ db });
-  const systemSettings = readSystemSettings(dataDir);
   const proactive = createProactiveScheduler({
     db, actor, effects, feedback,
     // 系统时区作为 proactive_config 未显式设置 timezone 时的兜底（安静时段判定）。
