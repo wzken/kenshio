@@ -259,6 +259,44 @@ describe('ext-tts outbound speech', () => {
     await env.pluginScope.dispose();
   });
 
+  it('registers a standalone tts extension page and supports preview voice overrides', async () => {
+    const fetchMock = vi.fn(async () => fakeAudioResponse(Uint8Array.from([4, 5, 6])));
+    vi.stubGlobal('fetch', fetchMock);
+    const pages: Array<Record<string, unknown>> = [];
+    const routes = new Map<string, (req: { body?: Record<string, unknown> }) => unknown>();
+    const ctx = new Context();
+    ctx.provide('webui', {
+      registerPage(meta: Record<string, unknown>) { pages.push(meta); return () => {}; },
+      registerRoute(_plugin: string, method: string, route: string, handler: (req: { body?: Record<string, unknown> }) => unknown) {
+        routes.set(`${method} ${route}`, handler);
+        return () => {};
+      },
+      registerAction() { return () => {}; },
+      registerAuthHook() { return () => {}; },
+    } as never);
+    const scope = await ctx.plugin(
+      { name: extTts.name, inject: extTts.inject, apply: extTts.apply },
+      { enabled: true, baseUrl: 'https://8.8.8.8', triggerProbability: 0.35, __dataDir: makeDataDir() },
+    );
+    expect(pages).toContainEqual(expect.objectContaining({
+      pluginName: 'ext-tts',
+      title: '语音合成',
+      view: 'tts',
+    }));
+    const status = routes.get('GET /status')!({}) as Record<string, unknown>;
+    expect(status.triggerProbability).toBe(0.35);
+    const preview = await routes.get('POST /preview')!({
+      body: { text: '试听自定义克隆音色', voice: 'speech:custom-clone-voice:123', format: 'wav' },
+    }) as Record<string, unknown>;
+    expect(preview).toMatchObject({ ok: true, mimeType: 'audio/wav' });
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toMatchObject({
+      voice: 'speech:custom-clone-voice:123',
+      response_format: 'wav',
+    });
+    await scope.dispose();
+  });
+
   it('cleans audio cache files older than one hour on startup', async () => {
     const dataDir = makeDataDir();
     const cache = path.join(dataDir, 'cache', 'ext-tts');

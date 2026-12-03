@@ -9,7 +9,10 @@
   <script>
     (function () {
       try {
-        var t = localStorage.getItem('kenshio_theme') === 'dark' ? 'dark' : 'light';
+        var saved = localStorage.getItem('kenshio_theme');
+        var t = saved === 'dark' || saved === 'light'
+          ? saved
+          : (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
         document.documentElement.dataset.theme = t;
         document.documentElement.classList.toggle('dark', t === 'dark');
       } catch (e) {}

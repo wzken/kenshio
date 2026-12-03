@@ -5,6 +5,7 @@ import { PersonaCenterView } from './PersonaCenterView';
 import { QqSocialView } from './QqSocialView';
 import { ResearchView } from './ResearchView';
 import { SubagentView } from './SubagentView';
+import { TtsView } from './TtsView';
 import type { BuiltinViewKey } from './view-keys';
 
 const VIEWS: Record<BuiltinViewKey, React.ComponentType<{ pluginName: string }>> = {
@@ -14,6 +15,7 @@ const VIEWS: Record<BuiltinViewKey, React.ComponentType<{ pluginName: string }>>
   'qq-social': QqSocialView,
   research: ResearchView,
   subagent: SubagentView,
+  tts: TtsView,
 };
 
 export function BuiltinExtensionView({

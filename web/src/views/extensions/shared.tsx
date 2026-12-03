@@ -43,12 +43,12 @@ export function ExtSection({
   return (
     <Card className={className}>
       {(title || description || actions) && (
-        <CardHeader className="flex flex-row items-start justify-between gap-3">
-          <div className="min-w-0 space-y-1">
+        <CardHeader className="flex flex-col items-stretch gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <div className="min-w-0 flex-1 space-y-1">
             {title && <CardTitle>{title}</CardTitle>}
             {description && <CardDescription>{description}</CardDescription>}
           </div>
-          {actions && <div className="flex shrink-0 flex-wrap items-center gap-1.5">{actions}</div>}
+          {actions && <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">{actions}</div>}
         </CardHeader>
       )}
       <CardContent className="space-y-3 px-5 pb-5">{children}</CardContent>

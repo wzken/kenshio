@@ -17,6 +17,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sun,
+  X,
   XCircle,
 } from 'lucide-react';
 import { CommandPalette } from './components/CommandPalette';
@@ -205,11 +206,21 @@ function readInitialRoute(): ResolvedRoute {
 export default function App() {
   const [theme, setTheme] = React.useState<'light' | 'dark'>(() => {
     try {
-      return localStorage.getItem('kenshio_theme') === 'dark' ? 'dark' : 'light';
+      const saved = localStorage.getItem('kenshio_theme');
+      if (saved === 'dark' || saved === 'light') return saved;
+      if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      return 'light';
     } catch {
       return 'light';
     }
   });
+  const [isDesktop, setIsDesktop] = React.useState<boolean>(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(min-width: 1024px)').matches
+      : true,
+  );
   const [drawerOpen, setDrawerOpen] = React.useState(false);
   const [extExpanded, setExtExpanded] = React.useState(true);
   const [pinnedExt, setPinnedExt] = React.useState<string[]>(() => readPinnedExtensions());
@@ -346,6 +357,31 @@ export default function App() {
     document.documentElement.dataset.theme = theme;
     document.documentElement.classList.toggle('dark', theme === 'dark');
   }, [theme]);
+
+  React.useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(min-width: 1024px)');
+    const onChange = (event: MediaQueryListEvent) => setIsDesktop(event.matches);
+    setIsDesktop(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  React.useEffect(() => {
+    if (isDesktop && drawerOpen) setDrawerOpen(false);
+  }, [drawerOpen, isDesktop]);
+
+  React.useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (!isDesktop && drawerOpen) {
+      const prev = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+      return () => {
+        document.body.style.overflow = prev;
+      };
+    }
+    return undefined;
+  }, [drawerOpen, isDesktop]);
 
   // --- Data Loaders ---
   const loadStatus = React.useCallback(async () => {
@@ -904,7 +940,7 @@ export default function App() {
     }),
     [approvals.length, plugins],
   );
-  const isCompactRail = activeRoute.nav === 'chat';
+  const isCompactRail = isDesktop && activeRoute.nav === 'chat';
   // 进入聊天沉浸模式前的页面：点「返回导航」恢复，而不是永远回总览。
   const lastNonChatRouteRef = React.useRef<ResolvedRoute>({ nav: 'overview', subTab: 'dashboard' });
   React.useEffect(() => {
@@ -1139,7 +1175,7 @@ export default function App() {
   };
 
   return (
-    <div className="kenshio-shell-bg min-h-screen flex flex-col text-slate-900 dark:text-slate-100">
+    <div className="kenshio-shell-bg min-h-screen flex flex-col overflow-x-clip text-slate-900 dark:text-slate-100">
       {/* Persistent Safe Mode Warning Banner */}
       {status.safeMode && (
         <div className="z-50 flex flex-wrap items-center justify-between gap-2 bg-rose-600 px-4 py-2 text-[13px] font-medium text-white shadow-sm">
@@ -1303,36 +1339,60 @@ export default function App() {
             />
           )}
 
-          {/* Sidebar：桌面端吸顶定高，进入聊天页平滑收窄为极简图标细栏；移动端实底抽屉 */}
+          {/* Sidebar：桌面端吸顶定高，进入聊天页平滑收窄为极简图标细栏；移动端紧凑实底抽屉 */}
           <aside
             className={cn(
-              'kenshio-sidebar-bg kenshio-drawer fixed inset-y-0 left-0 z-40 flex flex-col border-r border-black/[0.08] dark:border-white/[0.08] lg:sticky lg:top-0 lg:h-dvh lg:shrink-0 lg:translate-x-0',
-              isCompactRail ? 'w-[252px] lg:w-[68px]' : 'w-[252px]',
+              'kenshio-sidebar-bg kenshio-drawer fixed inset-y-0 left-0 z-40 flex h-dvh flex-col border-r border-black/[0.08] dark:border-white/[0.08] lg:sticky lg:top-0 lg:shrink-0 lg:translate-x-0',
+              isCompactRail ? 'w-[228px] max-w-[74vw] lg:w-[68px]' : 'w-[228px] max-w-[74vw] lg:w-[252px]',
               drawerOpen ? 'translate-x-0' : '-translate-x-full',
             )}
           >
             {/* Brand Header */}
             <div
               className={cn(
-                'flex h-14 shrink-0 items-center border-b border-black/[0.06] dark:border-white/[0.06]',
-                isCompactRail ? 'justify-center px-2' : 'justify-between px-4',
+                'flex h-12 shrink-0 items-center border-b border-black/[0.06] dark:border-white/[0.06] lg:h-14',
+                isCompactRail ? 'justify-center px-2' : 'justify-between px-3.5 lg:px-4',
               )}
             >
               <button
                 type="button"
                 onClick={() => selectNav('overview')}
-                className="group flex items-center gap-2.5 text-left cursor-pointer"
+                className="group flex min-w-0 items-center gap-2.5 text-left cursor-pointer"
                 title="Kenshio 总览"
               >
-                <span className="kenshio-brand-mark flex size-8 shrink-0 items-center justify-center rounded-[10px] text-[13px] font-semibold text-white">
+                <span className="kenshio-brand-mark flex size-7 shrink-0 items-center justify-center rounded-[9px] text-[12.5px] font-semibold text-white lg:size-8 lg:rounded-[10px] lg:text-[13px]">
                   汐
                 </span>
                 <div className={cn('leading-tight', isCompactRail && 'lg:hidden')}>
-                  <div className="text-[15px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">
+                  <div className="text-[14.5px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50 lg:text-[15px]">
                     Kenshio
                   </div>
                 </div>
               </button>
+              {!isCompactRail && (
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
+                    title={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
+                    aria-label={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
+                    className="size-8 rounded-lg text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+                  >
+                    {theme === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => setDrawerOpen(false)}
+                    title="关闭侧边栏"
+                    aria-label="关闭侧边栏"
+                    className="size-8 rounded-lg text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 lg:hidden"
+                  >
+                    <X className="size-4" />
+                  </Button>
+                </div>
+              )}
             </div>
 
             {/* Raycast 快捷命令入口（Cmd/Ctrl + K） */}
@@ -1394,8 +1454,8 @@ export default function App() {
                     title={item.label}
                     onClick={() => selectNav(item.id)}
                     className={cn(
-                      'relative flex w-full items-center rounded-[10px] text-[13.5px] font-medium transition-colors cursor-pointer',
-                      isCompactRail ? 'justify-center py-2.5 px-0' : 'gap-3 px-3 py-2.5',
+                      'relative flex w-full items-center rounded-[10px] text-[13px] font-medium transition-colors cursor-pointer lg:text-[13.5px]',
+                      isCompactRail ? 'justify-center py-2.5 px-0' : 'gap-2.5 px-2.5 py-2 lg:gap-3 lg:px-3 lg:py-2.5',
                       active
                         ? 'bg-black/[0.06] text-zinc-950 dark:bg-white/[0.09] dark:text-zinc-50'
                         : 'text-zinc-600 hover:bg-black/[0.04] hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/[0.05] dark:hover:text-zinc-100',
@@ -1497,9 +1557,13 @@ export default function App() {
                     type="button"
                     title={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
                     onClick={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
-                    className="rounded-md p-1.5 hover:bg-black/[0.05] hover:text-zinc-800 dark:hover:bg-white/[0.08] dark:hover:text-zinc-200 transition-colors cursor-pointer"
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded-md hover:bg-black/[0.05] hover:text-zinc-800 dark:hover:bg-white/[0.08] dark:hover:text-zinc-200 transition-colors cursor-pointer',
+                      isCompactRail ? 'p-1.5' : 'px-2 py-1.5',
+                    )}
                   >
                     {theme === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
+                    {!isCompactRail && <span>{theme === 'dark' ? '浅色' : '深色'}</span>}
                   </button>
                   {!authDisabled && (
                     <button

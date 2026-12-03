@@ -5,6 +5,7 @@ export const BUILTIN_VIEW_KEYS = [
   'qq-social',
   'research',
   'subagent',
+  'tts',
 ] as const;
 
 export type BuiltinViewKey = (typeof BUILTIN_VIEW_KEYS)[number];

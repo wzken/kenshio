@@ -162,9 +162,11 @@ interface TtsStatus {
 }
 
 function TtsQuickPanel({
+  onOpenTtsPage,
   onOpenPlugins,
   showToast,
 }: {
+  onOpenTtsPage?: () => void;
   onOpenPlugins?: () => void;
   showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
 }) {
@@ -255,11 +257,16 @@ function TtsQuickPanel({
             </p>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           <Button variant="ghost" size="xs" onClick={() => void load()}>
             <RefreshCw className="size-3" />
             刷新
           </Button>
+          {onOpenTtsPage && (
+            <Button variant="brand" size="xs" onClick={onOpenTtsPage}>
+              打开语音合成页
+            </Button>
+          )}
           {onOpenPlugins && (
             <Button variant="outline" size="xs" onClick={onOpenPlugins}>
               前往插件配置
@@ -905,6 +912,7 @@ export function ConfigCenterView({
         {sandboxVisible && <SandboxPanel showToast={showToast} />}
         {ttsVisible && (
           <TtsQuickPanel
+            onOpenTtsPage={() => onOpenExtByName('ext-tts')}
             onOpenPlugins={onNavigate ? () => onNavigate('extensions', 'installed') : undefined}
             showToast={showToast}
           />

@@ -499,12 +499,12 @@ export function CronView({ pluginName }: { pluginName: string }) {
         title="最近运行日志"
         description="近 100 条执行记录；筛选后最多展示 100 条。"
         actions={
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Select value={logJobFilter} onChange={(event) => setLogJobFilter(event.target.value)} selectSize="sm" wrapperClassName="w-40">
+          <div className="grid w-full grid-cols-2 gap-1.5 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+            <Select value={logJobFilter} onChange={(event) => setLogJobFilter(event.target.value)} selectSize="sm" wrapperClassName="w-full sm:w-40">
               <option value="">全部任务</option>
               {jobs.map((job) => <option key={job.id} value={job.id}>{job.name || job.id}</option>)}
             </Select>
-            <Select value={logStatusFilter} onChange={(event) => setLogStatusFilter(event.target.value)} selectSize="sm" wrapperClassName="w-32">
+            <Select value={logStatusFilter} onChange={(event) => setLogStatusFilter(event.target.value)} selectSize="sm" wrapperClassName="w-full sm:w-32">
               <option value="">全部状态</option>
               <option value="ok">成功</option>
               <option value="fail">失败</option>

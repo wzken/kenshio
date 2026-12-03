@@ -35,6 +35,7 @@ import {
   Terminal,
   UserRound,
   Users,
+  Volume2,
   Wrench,
 } from 'lucide-react';
 
@@ -235,6 +236,7 @@ const ICON_TOKEN_MAP: Record<string, React.ComponentType<{ className?: string }>
   wrench: Wrench,
   user: UserRound,
   brain: Brain,
+  volume: Volume2,
 };
 
 /**
@@ -262,6 +264,7 @@ export function resolveExtensionIcon(
   if (emoji.includes('🎛') || emoji.includes('🎚')) return SlidersHorizontal;
   if (emoji.includes('⏰') || emoji.includes('🕒')) return Clock;
   if (emoji.includes('📁') || emoji.includes('🗂')) return FolderOpen;
+  if (emoji.includes('🔊') || emoji.includes('🎙')) return Volume2;
   return Puzzle;
 }
 

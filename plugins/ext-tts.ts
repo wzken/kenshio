@@ -33,7 +33,7 @@ export const schema: PluginConfigSchema = {
     allowPrivateEndpoint: { type: 'boolean', label: '允许私网/回环 TTS 端点（仅受信部署开启）', default: false },
     apiKey: { type: 'string', label: 'API Key', default: '', secret: true },
     model: { type: 'string', label: '模型', default: 'tts-1' },
-    voice: { type: 'string', label: '音色', default: 'alloy' },
+    voice: { type: 'string', label: '音色 / 语音克隆参考音色 ID', default: 'alloy' },
     format: {
       type: 'select',
       label: '音频格式',
@@ -43,7 +43,7 @@ export const schema: PluginConfigSchema = {
     dualOutput: { type: 'boolean', label: '同时发送文本与语音', default: true },
     triggerProbability: {
       type: 'number',
-      label: '触发概率（0..1）',
+      label: '语音触发概率（0..1，1 表示 100%）',
       default: 1,
       slider: { min: 0, max: 1, step: 0.05 },
     },
@@ -105,8 +105,8 @@ export function normalizeTtsConfig(raw: Record<string, unknown> = {}): TtsConfig
     baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : '',
     allowPrivateEndpoint: raw.allowPrivateEndpoint === true,
     apiKey: typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '',
-    model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim().slice(0, 80) : 'tts-1',
-    voice: typeof raw.voice === 'string' && raw.voice.trim() ? raw.voice.trim().slice(0, 80) : 'alloy',
+    model: typeof raw.model === 'string' && raw.model.trim() ? raw.model.trim().slice(0, 160) : 'tts-1',
+    voice: typeof raw.voice === 'string' && raw.voice.trim() ? raw.voice.trim().slice(0, 160) : 'alloy',
     format,
     dualOutput: raw.dualOutput !== false,
     triggerProbability: clampNumber(raw.triggerProbability, 0, 1, 1),
@@ -307,20 +307,28 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   sweepTimer.unref?.();
   ctx.effect(() => () => clearInterval(sweepTimer));
 
-  const synthesize = async (text: string): Promise<{ bytes: Uint8Array; mimeType: string }> => {
+  const synthesize = async (
+    text: string,
+    overrides?: { voice?: string; model?: string; format?: TtsFormat },
+  ): Promise<{ bytes: Uint8Array; mimeType: string }> => {
     if (!configured) throw new Error('TTS 未启用或未配置 baseUrl');
     const baseUrl = await validateTtsEndpoint(cfg.baseUrl, cfg.allowPrivateEndpoint);
+    const voice = overrides?.voice?.trim() ? overrides.voice.trim().slice(0, 160) : cfg.voice;
+    const model = overrides?.model?.trim() ? overrides.model.trim().slice(0, 160) : cfg.model;
+    const format: TtsFormat = overrides?.format === 'wav' || overrides?.format === 'opus' || overrides?.format === 'mp3'
+      ? overrides.format
+      : cfg.format;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error(`TTS 合成超时（${cfg.timeoutMs}ms）`)), cfg.timeoutMs);
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
-        Accept: responseMime(cfg.format),
+        Accept: responseMime(format),
       };
       if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
       const body = cfg.provider === 'openai_compatible'
-        ? { model: cfg.model, input: text, voice: cfg.voice, response_format: cfg.format }
-        : { text, voice: cfg.voice, format: cfg.format };
+        ? { model, input: text, voice, response_format: format }
+        : { text, voice, format };
       const response = await fetch(ttsEndpointOf(cfg, baseUrl), {
         method: 'POST',
         headers,
@@ -331,7 +339,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       if (!response.ok) throw new Error(`TTS 服务返回 HTTP ${response.status}`);
       const bytes = await readAudioBounded(response);
       if (!bytes.byteLength) throw new Error('TTS 服务返回了空音频');
-      return { bytes, mimeType: responseMime(cfg.format) };
+      return { bytes, mimeType: responseMime(format) };
     } finally {
       clearTimeout(timer);
     }
@@ -357,6 +365,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
   });
 
+  ctx.webui.registerPage({
+    pluginName: name,
+    title: '语音合成',
+    group: 'extension',
+    icon: '🔊',
+    view: 'tts',
+  });
+
   ctx.webui.registerRoute(name, 'GET', '/status', () => ({
     enabled: cfg.enabled,
     provider: cfg.provider,
@@ -366,6 +382,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     dualOutput: cfg.dualOutput,
     triggerProbability: cfg.triggerProbability,
     maxChars: cfg.maxChars,
+    filterMarkdown: cfg.filterMarkdown,
+    timeoutMs: cfg.timeoutMs,
+    allowPrivateEndpoint: cfg.allowPrivateEndpoint,
     configured,
   }));
 
@@ -375,8 +394,17 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (text.length > cfg.maxChars) {
       return sendJson(res, 400, { ok: false, error: `text 超过 maxChars（${cfg.maxChars}）` });
     }
+    const rawVoice = typeof req.body?.voice === 'string' ? req.body.voice.trim() : undefined;
+    const rawModel = typeof req.body?.model === 'string' ? req.body.model.trim() : undefined;
+    const rawFormat = req.body?.format === 'wav' || req.body?.format === 'opus' || req.body?.format === 'mp3'
+      ? req.body.format
+      : undefined;
     try {
-      const audio = await synthesize(text);
+      const audio = await synthesize(text, {
+        ...(rawVoice ? { voice: rawVoice } : {}),
+        ...(rawModel ? { model: rawModel } : {}),
+        ...(rawFormat ? { format: rawFormat } : {}),
+      });
       return {
         ok: true,
         audioBase64: Buffer.from(audio.bytes).toString('base64'),
