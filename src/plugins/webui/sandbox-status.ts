@@ -6,6 +6,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { sandboxSidecarEndpoint, selectSandboxDriver } from '../../runtime/sandbox-config.ts';
+import type { LocalSandboxService } from '../../contracts.ts';
 
 export interface SandboxStatus {
   configured: boolean;
@@ -15,6 +17,8 @@ export interface SandboxStatus {
   timeoutSec: number;
   maxFileSizeMb: number;
   workspaceCount: number;
+  driver: 'local' | 'sidecar-http';
+  isolation: { seccomp: boolean; landlock: boolean; bwrap: boolean };
 }
 
 export interface SandboxStatusOptions {
@@ -23,6 +27,7 @@ export interface SandboxStatusOptions {
   /** ext-sandbox 的持久化配置（plugin-configs.json 中该插件条目）。 */
   config?: Record<string, unknown>;
   fetchImpl?: typeof fetch;
+  localSandbox?: Pick<LocalSandboxService, 'available'>;
   /** 默认 2000ms；单测可缩短。 */
   timeoutMs?: number;
 }
@@ -47,20 +52,7 @@ function intOf(raw: unknown, fallback: number, min: number, max: number): number
 
 /** 把 `KENSHIO_SANDBOX_URL` 归一成健康检查地址；非法/未配置返回 undefined。 */
 export function resolveSandboxHealthUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const rawUrl = String(env.KENSHIO_SANDBOX_URL ?? '').trim();
-  const token = String(env.KENSHIO_SANDBOX_TOKEN ?? '').trim();
-  if (!rawUrl || !token) return undefined;
-  try {
-    const url = new URL(rawUrl);
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined;
-    if (url.username || url.password) return undefined;
-    url.hash = '';
-    url.search = '';
-    url.pathname = `${url.pathname.replace(/\/+$/, '')}/health`;
-    return url.toString();
-  } catch {
-    return undefined;
-  }
+  return sandboxSidecarEndpoint('health', env)?.endpoint;
 }
 
 function countWorkspaces(dataDir: string): number {
@@ -76,17 +68,21 @@ function countWorkspaces(dataDir: string): number {
 export async function getSandboxStatus(options: SandboxStatusOptions): Promise<SandboxStatus> {
   const env = options.env ?? process.env;
   const config = options.config ?? {};
-  const healthUrl = resolveSandboxHealthUrl(env);
+  const driver = selectSandboxDriver(config.driverMode, env);
+  const healthUrl = driver === 'sidecar-http' ? resolveSandboxHealthUrl(env) : undefined;
   const timeoutMs = intOf(options.timeoutMs, DEFAULT_PROBE_TIMEOUT_MS, 100, 10_000);
   let reachable = false;
 
-  if (healthUrl) {
+  if (driver === 'local') {
+    reachable = await options.localSandbox?.available().catch(() => false) ?? false;
+  } else if (healthUrl) {
     const fetchImpl = options.fetchImpl ?? fetch;
     try {
       const resp = await fetchImpl(healthUrl, {
         method: 'GET',
         headers: { Accept: 'application/json' },
         signal: AbortSignal.timeout(timeoutMs),
+        redirect: 'error',
       });
       reachable = resp.ok;
     } catch {
@@ -95,8 +91,10 @@ export async function getSandboxStatus(options: SandboxStatusOptions): Promise<S
   }
 
   return {
-    configured: Boolean(healthUrl),
+    configured: driver === 'local' ? Boolean(options.localSandbox) : Boolean(healthUrl),
     reachable,
+    driver,
+    isolation: { seccomp: reachable, landlock: reachable && driver === 'local', bwrap: false },
     allowGroupUsers: boolOf(config.allowGroupUsers, false),
     allowPrivateUsers: boolOf(config.allowPrivateUsers, false),
     timeoutSec: intOf(config.defaultTimeoutSec, DEFAULT_TIMEOUT_SEC, MIN_TIMEOUT_SEC, MAX_TIMEOUT_SEC),

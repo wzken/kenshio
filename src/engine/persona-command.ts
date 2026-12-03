@@ -20,7 +20,9 @@ export function registerPersonaSlash(ctx: Context, personas: PersonaStore): void
       // 人格绑定键是 scopeKey（迁移后的 persona_sessions.session_id 也是 scopeKey）。
       const scopeKey = call.event ? scopeKeyOf(call.event) : undefined;
       if (!raw) {
-        const current = scopeKey ? personas.personaForSession(scopeKey) : undefined;
+        const current = (scopeKey ? personas.personaForSession(scopeKey) : undefined)
+          ?? (call.event?.sessionId ? personas.personaForSession(call.event.sessionId) : undefined)
+          ?? items.find((persona) => persona.isDefault);
         return items.length === 0
           ? '还没有人格配置。'
           : items.map((persona) => `${persona.id === current?.id ? '● ' : '· '}${persona.name} (${persona.id})`).join('\n');

@@ -116,8 +116,9 @@ function expectReply(value: string | ReplyContent): RichReply {
 describe('ext-sandbox 隔离沙箱插件', () => {
   it('SANDBOX-01: 元数据/配置项正确，sandbox_exec 非常驻且 triggers 完整', async () => {
     expect(extSandbox.name).toBe('ext-sandbox');
-    expect(extSandbox.inject).toEqual({ required: ['pipeline'], optional: ['webui'] });
+    expect(extSandbox.inject).toEqual({ required: ['pipeline'], optional: ['webui', 'localSandbox'] });
     expect(extSandbox.schema.fields.enabled.default).toBe(true);
+    expect(extSandbox.schema.fields.driverMode.default).toBe('auto');
     expect(extSandbox.schema.fields.allowGroupUsers.default).toBe(false);
     expect(extSandbox.schema.fields.allowPrivateUsers.default).toBe(false);
     expect(extSandbox.schema.fields.defaultTimeoutSec.default).toBe(30);
@@ -187,19 +188,19 @@ describe('ext-sandbox 隔离沙箱插件', () => {
   });
 
   it('SANDBOX-01: 沙箱 URL/TOKEN 未配置或网络失败时优雅降级不崩溃', async () => {
-    const { ctx, pipeline } = await createEnv();
     vi.stubEnv('KENSHIO_SANDBOX_URL', '');
+    const { ctx, pipeline } = await createEnv();
+    const fetchMock = mockFetch(OK_PAYLOAD);
     const missing = String(await pipeline.invokeTool('sandbox_exec', { language: 'python', code: 'print(1)' }, makeEvent()));
-    expect(missing).toContain('沙箱暂不可用');
-    expect(missing).toContain('KENSHIO_SANDBOX_URL');
+    expect(missing).toContain('内置沙箱不可用');
+    expect(fetchMock).not.toHaveBeenCalled();
     await ctx.root.fiber.dispose();
 
     vi.stubEnv('KENSHIO_SANDBOX_URL', SANDBOX_URL);
     const offlineEnv = await createEnv();
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed'); }));
     const offline = String(await offlineEnv.pipeline.invokeTool('sandbox_exec', { language: 'python', code: 'print(1)' }, makeEvent()));
-    expect(offline).toContain('沙箱服务未启动或不可达');
-    expect(offline).toContain('本次没有执行任何代码');
+    expect(offline).toContain('独立沙箱暂时无法连接');
     await offlineEnv.ctx.root.fiber.dispose();
   });
 

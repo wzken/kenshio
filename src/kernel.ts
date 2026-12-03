@@ -45,9 +45,11 @@ import { createBuiltinToolRegistry } from './engine/builtin-tools.ts';
 import { createProactiveFeedback } from './engine/proactive/feedback.ts';
 import { createProactiveScheduler } from './engine/proactive/scheduler.ts';
 import { createTurnRunner } from './engine/turn-runner.ts';
+import { DEFAULT_PERSONA_BODY, DEFAULT_PERSONA_ID, DEFAULT_PERSONA_NAME } from './engine/persona-resolve.ts';
 import { createIngress } from './engine/ingress.ts';
 import { createProactiveReplyGenerator } from './engine/proactive/reply.ts';
 import { startBackgroundJobs, type BackgroundJobs } from './runtime/background-jobs.ts';
+import { createLocalSandbox } from './runtime/local-sandbox.ts';
 import { registerPersonaSlash } from './engine/persona-command.ts';
 import { registerMemoryCommand } from './engine/memory-command.ts';
 import { registerMemeCommand } from './engine/meme-command.ts';
@@ -169,6 +171,9 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
     sanitizeSavedCoreConfig(saved.pipeline?.config, pipelinePlugin.schema),
   );
   const ctx = new Context();
+  if (process.platform === 'linux' && process.env.KENSHIO_LOCAL_SANDBOX === '1') {
+    ctx.provide('localSandbox', createLocalSandbox(path.join(dataDir, 'workspaces')));
+  }
   const coreMetas: CorePluginMeta[] = [
     {
       name: pipelinePlugin.name,
@@ -204,6 +209,9 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   const llm = ctx.get('llm');
 
   const cognitive = createCognitiveLedger(db);
+  if (!cognitive.personas.getDefault()) {
+    cognitive.personas.create({ id: DEFAULT_PERSONA_ID, name: DEFAULT_PERSONA_NAME, body: DEFAULT_PERSONA_BODY });
+  }
   ctx.provide('cognitive', cognitive);
   const platformLog = pluginLogger(ctx, 'platform');
   const platform = createPlatformManager({

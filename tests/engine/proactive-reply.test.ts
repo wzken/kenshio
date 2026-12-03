@@ -76,10 +76,12 @@ describe('proactive reply working memory', () => {
     };
   }
 
-  it('uses the bound isolated brain for recalled memories, recent messages and directives', async () => {
+  it.each(['bound', 'global default'] as const)('uses the %s isolated brain for recalled memories, recent messages and directives', async (mode) => {
     const { db, calls, generator, personas } = setup();
+    personas.create({ id: 'kenshio', name: '栞汐', body: '共享角色' });
     personas.create({ id: 'a', name: '甲', body: '角色甲', memoryMode: 'persona' });
-    personas.bindSession(SCOPE, 'a');
+    if (mode === 'bound') personas.bindSession(SCOPE, 'a');
+    else personas.setDefault('a');
     for (const [id, personaId, content] of [
       ['shared', undefined, '共享秘密咖啡'], ['a', 'a', '角色甲咖啡'], ['b', 'b', '角色乙秘密咖啡'],
     ] as const) {

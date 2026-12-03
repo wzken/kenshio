@@ -78,4 +78,30 @@ describe('LIVE 人格与前缀缓存', () => {
     expect(switched).toContain('严格助手');
     expect(switched).not.toContain('栞汐');
   });
+
+  it('全局默认用于未绑定会话，并且让位于会话绑定和显式规则', async () => {
+    const h = await harness();
+    const { personas } = h.ctx.cognitive;
+    personas.create({ id: 'kenshio', name: '栞汐', body: '旧角色提示词' });
+    personas.create({ id: 'global', name: '全局角色', body: '全局角色提示词' });
+    personas.create({ id: 'bound', name: '绑定角色', body: '绑定角色提示词' });
+    personas.create({ id: 'explicit', name: '规则角色', body: '规则角色提示词' });
+    personas.setDefault('global');
+
+    await h.send(groupEvent({ messageId: 'default' }));
+    expect(h.llm.calls.at(-1)?.systemPrompt).toContain('全局角色提示词');
+
+    personas.bindSession('qq:group:100', 'bound');
+    await h.send(groupEvent({ messageId: 'bound' }));
+    expect(h.llm.calls.at(-1)?.systemPrompt).toContain('绑定角色提示词');
+
+    const unregister = h.ctx.pipeline.registerTurnRule({ id: 'test-persona', resolve: () => ({ personaId: 'explicit' }) });
+    await h.send(groupEvent({ messageId: 'explicit' }));
+    expect(h.llm.calls.at(-1)?.systemPrompt).toContain('规则角色提示词');
+
+    unregister();
+    personas.unbindSession('qq:group:100', 'bound');
+    await h.send(groupEvent({ messageId: 'unbound' }));
+    expect(h.llm.calls.at(-1)?.systemPrompt).toContain('全局角色提示词');
+  });
 });

@@ -17,17 +17,8 @@ ARG NODE_IMAGE=node:22-bookworm-slim
 ARG APT_MIRROR=""
 ARG NPM_REGISTRY=https://registry.npmjs.org
 
-# ---------------------------------------------------------------------------
-# Production dependencies (native modules built once, copied into runtime)
-# ---------------------------------------------------------------------------
-FROM ${NODE_IMAGE} AS prod-deps
-ARG TRANSFORMERS_VERSION=3.7.6
+FROM ${NODE_IMAGE} AS debian-base
 ARG APT_MIRROR
-ARG NPM_REGISTRY
-WORKDIR /app
-ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
-    NPM_CONFIG_FUND=false \
-    ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 RUN set -eu; \
     if [ -n "${APT_MIRROR}" ]; then \
       mirror="${APT_MIRROR#https://}"; \
@@ -36,8 +27,19 @@ RUN set -eu; \
       for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
         [ -f "$f" ] && sed -i -E "s|https?://deb\.debian\.org|https://${mirror}|g; s|https?://security\.debian\.org|https://${mirror}|g" "$f"; \
       done; \
-    fi; \
-    apt-get update \
+    fi
+
+# ---------------------------------------------------------------------------
+# Production dependencies (native modules built once, copied into runtime)
+# ---------------------------------------------------------------------------
+FROM debian-base AS prod-deps
+ARG TRANSFORMERS_VERSION=3.7.6
+ARG NPM_REGISTRY
+WORKDIR /app
+ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NPM_CONFIG_FUND=false \
+    ONNXRUNTIME_NODE_INSTALL_CUDA=skip
+RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates python3 make g++ \
  && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
@@ -68,23 +70,42 @@ RUN npm run build:ui
 # ---------------------------------------------------------------------------
 # Runtime base
 # ---------------------------------------------------------------------------
-FROM ${NODE_IMAGE} AS runtime
+FROM debian-base AS runtime
 ARG KENSHIO_VERSION=""
+ARG INSTALL_SANDBOX_PY=true
+ARG PIP_INDEX_URL=""
 WORKDIR /app
 ENV NODE_ENV=production \
     KENSHIO_WEBUI_HOST=0.0.0.0 \
     KENSHIO_WEBUI_PORT=5340 \
+    KENSHIO_LOCAL_SANDBOX=1 \
     HOME=/tmp \
     TMPDIR=/tmp \
     XDG_CACHE_HOME=/tmp/.cache
 
 RUN mkdir -p /app/data/workspaces /app/plugins /app/core /app/models /app/scripts
 
+# Use Debian's system import path, which the isolated runner may read.
+RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=bind,source=docker/sandbox/matplotlibrc,target=/tmp/kenshio-matplotlibrc \
+    set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends python3 libseccomp2; \
+    if [ "$INSTALL_SANDBOX_PY" = "true" ]; then \
+      apt-get install -y --no-install-recommends python3-pip fontconfig fonts-noto-cjk; \
+      PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.org/simple}" \
+        /usr/bin/python3 -m pip install --only-binary=:all: --target /usr/lib/python3/dist-packages \
+        matplotlib pandas openpyxl pypdf python-docx EbookLib; \
+      install -D -m 0644 /tmp/kenshio-matplotlibrc /usr/share/kenshio/matplotlibrc; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*
+
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY package.json package-lock.json tsconfig.json ./
 COPY boot.mjs boot-state-machine.mjs ./
 COPY scripts/lock-hash.mjs scripts/fetch-bge-m3.mjs ./scripts/
 COPY docker/entrypoint.sh /usr/local/bin/kenshio-entrypoint
+COPY docker/sandbox/runner.py /opt/sandbox/runner.py
 COPY plugins ./plugins-seed
 COPY src ./src
 COPY specs ./specs

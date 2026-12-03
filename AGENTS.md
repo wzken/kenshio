@@ -14,7 +14,7 @@
 4. **安全防线（WebUI / SSRF / XSS / 路径逃逸 / 沙箱 / 内容安全）**：
    - 所有 `/api/*` 的 `Host` 权威校验（防 DNS Rebinding，覆盖 `GET`）、`Sec-Fetch-Site` / `Origin`、`auth` 与 `authDisabled` 只读拦截**必须收敛在 `handleHttp` 单一入口**，严禁在子路由分散补丁式鉴权。
    - 所有外部 URL 请求过 `src/runtime/net-guard.ts`；扩展页严禁裸 `confirm`/`prompt`（统一走 `KenshioBridge`）并保持无 `allow-same-origin` 的 iframe `sandbox`。
-   - 会话工作区与媒体读写严格锁死在各自沙箱根内并经 `realpath` 校验，禁止 `..` 与符号链接逃逸；任意代码/脚本/文档解析必须运行在**无密钥、断网、限额的独立沙箱容器（Sidecar）**内，禁止在挂载 `data/` 的主容器内开放未隔离 Shell。
+   - 会话工作区与媒体读写严格锁死在各自沙箱根内并经 `realpath` 校验，禁止 `..` 与符号链接逃逸。任意代码或脚本只能由**无密钥、断网、限额**的 Sidecar 或内核 Linux 沙盒执行。内置执行必须先启用文件系统与系统调用隔离，隔离能力不可用时拒绝执行。文档解析同样遵守隔离要求。
    - `SafetyGate` 必须同时扫描入站正文、引用文本（`quoted.text`）与多模态富化文本（`enrichedText`）。
 5. **TS 与 SQLite 硬约束**：
    - 运行时为 Node.js ≥ 22.18 纯 ESM 原生类型剥离；遵守 `strict`、`erasableSyntaxOnly`、`allowImportingTsExtensions`、`verbatimModuleSyntax`；禁止 `enum`、`namespace`、构造函数参数属性、无 `.ts` 后缀相对导入，以及业务代码中的显式 `any`。

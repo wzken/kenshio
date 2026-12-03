@@ -345,6 +345,7 @@ export type PersonaToolMode = 'all' | 'selected' | 'none';
 export interface PersonaRecord {
   id: string;
   name: string;
+  isDefault: boolean;
   /** 人格正文（对应 v1 systemPrompt）。 */
   body: string;
   memoryMode: PersonaMemoryMode;
@@ -413,12 +414,16 @@ export interface PersonaStore {
   create(input: PersonaCreateInput): PersonaRecord;
   get(id: string): PersonaRecord | undefined;
   list(): PersonaRecord[];
+  getDefault(): PersonaRecord | undefined;
+  setDefault(id: string): PersonaRecord;
   update(id: string, patch: PersonaPatch, options?: { expectedRevision?: number }): PersonaRecord;
   listSelfMemories(id: string, limit?: number): AtomRecord[];
   addSelfMemory(id: string, input: { content: string; subjectKey?: string }): AtomRecord;
   deleteSelfMemory(id: string, atomId: string): boolean;
   listSelfCoreBlocks(id: string, limit?: number): CoreBlock[];
   bindSession(sessionId: string, personaId: string): void;
+  unbindSession(sessionId: string, expectedPersonaId: string): boolean;
+  listBindings(): Array<{ scopeKey: string; personaId: string; boundAt: number }>;
   personaForSession(sessionId: string): PersonaRecord | undefined;
   proposeEvolution(input: PersonaEvolutionInput): PersonaEvolutionRecord;
   listEvolutions(

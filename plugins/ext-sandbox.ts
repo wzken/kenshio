@@ -3,8 +3,13 @@ import path from 'node:path';
 import {
   Context,
   pluginLogger,
+  sandboxSidecarEndpoint,
+  SAFE_SCOPE_KEY_RE,
+  selectSandboxDriver,
   type PluginConfigSchema,
+  type LocalSandboxRequest,
   type ReplyContent,
+  type SandboxResponse,
   type UnifiedMessageEvent,
   type WebuiService,
 } from '#kenshio/sdk';
@@ -18,21 +23,20 @@ import {
 } from './ext-workspace.ts';
 
 /**
- * ext-sandbox — 隔离沙箱执行器（Sidecar）。
- *
- * Bot 主容器不开放 Shell；Python/Bash 全部在 `kenshio/sandbox` 容器执行（internal 网络、
- * 只读根、非 root、只挂 data/workspaces、无密钥）。`sandbox_exec` 非常驻，仅按 triggers
- * 暴露（保住 KV-Cache）；产物写回共享工作区后经 outboundFiles/outboundImages 投递，
- * 模型全程不接触绝对路径。
+ * `sandbox_exec` 按需执行，产物经当前工作区的路径校验后投递。
  */
 
 export const name = 'ext-sandbox';
-export const inject = { required: ['pipeline'], optional: ['webui'] };
+export const inject = { required: ['pipeline'], optional: ['webui', 'localSandbox'] };
 
 export const schema: PluginConfigSchema = {
   title: '隔离沙箱（Python/Bash）',
   fields: {
     enabled: { type: 'boolean', label: '启用沙箱执行工具', default: true },
+    driverMode: {
+      type: 'select', label: '执行模式', options: ['auto', 'local', 'sidecar'],
+      labels: ['自动选择', '单容器内置沙盒', '独立 Sidecar 容器'], default: 'auto',
+    },
     allowGroupUsers: {
       type: 'boolean',
       label: '允许群聊普通成员调用（关闭时仅管理员可用）',
@@ -91,15 +95,6 @@ const IMAGE_MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
 };
 const TRIGGERS = ['画图', '图表', 'python', '运行代码', '分析表格', '生成pdf', '生成excel', '沙箱', '脚本'];
 
-export interface SandboxResponse {
-  ok: boolean;
-  exitCode: number;
-  timedOut: boolean;
-  stdout: string;
-  stderr: string;
-  changedFiles: Array<{ path: string; size: number }>;
-}
-
 export interface SandboxPermissionMatrix {
   admin: { group: boolean; private: boolean };
   member: { group: boolean; private: boolean };
@@ -121,7 +116,7 @@ export interface SandboxDriverResult {
   payload: unknown;
 }
 
-/** 唯一代码执行扩展点：默认实现只连断网 Sidecar，不允许在宿主进程内执行脚本。 */
+/** HTTP 驱动接口，也供传输测试注入。 */
 export interface SandboxDriver {
   readonly id: string;
   execute(request: SandboxDriverRequest): Promise<SandboxDriverResult>;
@@ -181,8 +176,6 @@ function resolveDriver(config: Record<string, unknown>): SandboxDriver {
   return sidecarSandboxDriver;
 }
 
-const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
-
 function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
   const value = Number(raw);
   return Math.max(min, Math.min(max, Number.isFinite(value) ? Math.floor(value) : fallback));
@@ -197,30 +190,6 @@ function formatBytes(bytes: number): string {
 function truncate(text: string, max = OUTPUT_CHARS): string {
   const value = text.trim();
   return value.length <= max ? value : `${value.slice(0, max)}…（输出已截断）`;
-}
-
-/** 读取 Sidecar 地址/令牌：只从环境变量注入，避免把秘密写进插件配置与日志。 */
-export function resolveSandbox(
-  env: NodeJS.ProcessEnv = process.env,
-): { ok: true; endpoint: string; token: string; timeoutSec: number } | { ok: false; reason: string } {
-  const rawUrl = String(env.KENSHIO_SANDBOX_URL ?? '').trim();
-  const token = String(env.KENSHIO_SANDBOX_TOKEN ?? '').trim();
-  if (!rawUrl) return { ok: false, reason: '未配置沙箱地址（KENSHIO_SANDBOX_URL）' };
-  if (!token) return { ok: false, reason: '未配置沙箱访问令牌（KENSHIO_SANDBOX_TOKEN）' };
-  let url: URL;
-  try {
-    url = new URL(rawUrl);
-  } catch {
-    return { ok: false, reason: '沙箱地址不是合法 URL' };
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-    return { ok: false, reason: `沙箱地址协议不受支持：${url.protocol}` };
-  }
-  if (url.username || url.password) return { ok: false, reason: '沙箱地址不能携带用户名/密码' };
-  url.hash = '';
-  url.search = '';
-  url.pathname = `${url.pathname.replace(/\/+$/, '')}/exec`;
-  return { ok: true, endpoint: url.toString(), token, timeoutSec: 0 };
 }
 
 /** 防御式解析 Sidecar 响应：字段缺失/类型漂移视为失败，绝不把脏数据传给模型。 */
@@ -272,11 +241,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const dataDir = typeof config.__dataDir === 'string' ? path.resolve(config.__dataDir) : (ctx.get('storage')?.dataDir ?? path.resolve('data'));
   const permissions = resolveSandboxPermissions(config);
   const driver = resolveDriver(config);
+  const mode = selectSandboxDriver(config.driverMode);
+  const local = ctx.get('localSandbox');
+  const sidecar = sandboxSidecarEndpoint('exec');
   const enabled = config.enabled !== false;
   const webui = ctx.get('webui') as WebuiService | undefined;
   if (webui) {
     webui.registerRoute(name, 'GET', '/policy', () => {
-      const configured = resolveSandbox().ok;
       return {
         ok: true,
         enabled,
@@ -284,8 +255,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           admin: { group: permissions.admin.group, private: permissions.admin.private },
           member: { group: permissions.member.group, private: permissions.member.private },
         },
-        sidecar: { configured },
-        driver: safeDriverId(driver),
+        sidecar: { configured: Boolean(sidecar) },
+        driver: mode === 'local' ? 'local' : safeDriverId(driver),
         hostExecution: false,
       };
     });
@@ -305,7 +276,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     resident: false,
     timeoutMs: 90_000,
     description:
-      '在断网隔离的沙箱容器里执行 Python/Bash（pandas/matplotlib/openpyxl/pypdf 可用），'
+      '在断网的隔离环境里执行 Python/Bash（可使用已安装的 pandas/matplotlib/openpyxl/pypdf），'
       + '生成图表/Excel/PDF 等文件，并在成功后把指定文件直接发回当前聊天窗口',
     parameters: {
       type: 'object',
@@ -343,50 +314,41 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       const code = typeof args.code === 'string' ? args.code : '';
       if (!code.trim()) return '沙箱执行失败：code 不能为空。';
       if (code.length > MAX_CODE_CHARS) return `沙箱执行失败：脚本超过 ${formatBytes(MAX_CODE_CHARS)} 上限。`;
-      const language = args.language === 'bash' ? 'bash' : 'python';
-      const sandbox = resolveSandbox();
-      if (!sandbox.ok) {
-        return `沙箱暂不可用：${sandbox.reason}。请确认 Sidecar 容器已启动，且 docker-compose 已注入 `
-          + 'KENSHIO_SANDBOX_URL / KENSHIO_SANDBOX_TOKEN；本次没有执行任何代码。';
-      }
+      const language = args.language;
+      if (language !== 'bash' && language !== 'python') return '请选择 Python 或 Bash。';
+      if (mode === 'local' && !local) return '内置沙箱不可用。请在支持隔离的 Linux 容器运行，或配置独立 Sidecar。';
+      if (mode === 'sidecar-http' && !sidecar) return '请为独立沙箱配置有效的服务地址和访问令牌。';
       const timeoutSec = clampInt(args.timeoutSec, 1, MAX_TIMEOUT_SEC, defaultTimeoutSec);
       const scopeKey = scopeKeyOfEvent(event);
+      if (!SAFE_SCOPE_KEY_RE.test(scopeKey)) return '沙箱执行需要有效的会话作用域。';
       const scopeHash = scopeHashOf(scopeKey);
 
       const timeoutController = new AbortController();
       const timer = setTimeout(() => timeoutController.abort(), timeoutSec * 1000 + 15_000);
       const requestSignal = AbortSignal.any([signal, timeoutController.signal]);
-      let response: SandboxDriverResult;
       let payload: unknown;
       try {
-        response = await driver.execute({
-          endpoint: sandbox.endpoint,
-          token: sandbox.token,
-          scopeHash,
-          language,
-          code,
-          timeoutSec,
-          signal: requestSignal,
-        });
-        payload = response.payload;
-      } catch (err) {
-        log.warn(`沙箱调用失败：${errorMessage(err)}`);
+        const request: LocalSandboxRequest = { scopeHash, language, code, timeoutSec, signal: requestSignal };
+        if (mode === 'local' && local) {
+          payload = await local.execute(request);
+        } else if (sidecar) {
+          const response = await driver.execute({ ...request, ...sidecar });
+          if (!response.ok) {
+            return response.status === 401 ? '沙箱认证失败，请检查两端令牌是否一致。' : '独立沙箱拒绝了本次请求。';
+          }
+          payload = response.payload;
+        }
+      } catch {
+        log.warn(`沙箱调用失败（${mode}）`);
         if (signal.aborted) return '沙箱调用已取消，本次没有产生任何文件。';
         if (timeoutController.signal.aborted) {
-          return `沙箱调用超时（网络等待超过 ${timeoutSec + 15}s），本次没有产生任何文件。`;
+          return `沙箱调用等待超时（${timeoutSec + 15}s），本次未投递文件。`;
         }
-        return '沙箱服务未启动或不可达，请确认 sidecar 容器已启动；本次没有执行任何代码。';
+        return mode === 'local' ? '内置沙箱不可用，请查看配置中心的隔离状态。' : '独立沙箱暂时无法连接。';
       } finally {
         clearTimeout(timer);
       }
 
-      if (!response.ok) {
-        const detail = payload && typeof payload === 'object' && typeof (payload as { error?: unknown }).error === 'string'
-          ? String((payload as { error: string }).error)
-          : `HTTP ${response.status}`;
-        log.warn(`沙箱返回错误：${detail}`);
-        return `沙箱调用失败：${detail}。如为 401，请检查 KENSHIO_SANDBOX_TOKEN 是否与 sidecar 一致。`;
-      }
       const result = parseSandboxResponse(payload);
       if (!result) return '沙箱返回了无法识别的响应，本次没有产生任何文件。';
 
@@ -420,10 +382,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     },
   });
 
-  const resolved = resolveSandbox();
-  log.info(resolved.ok
-    ? `沙箱工具已就绪：driver=${driver.id}（默认超时 ${defaultTimeoutSec}s，群聊普通成员${permissions.member.group ? '可用' : '禁用'}，非管理员私聊${permissions.member.private ? '可用' : '禁用'}）`
-    : `沙箱工具已注册但暂不可用：${resolved.reason}`);
+  log.info(`已注册沙箱工具（${mode}，默认超时 ${defaultTimeoutSec}s）`);
 }
 
 /** 复用 ext-workspace 的路径安全校验，把合法产物转成本轮 `outboundFiles` / `outboundImages`。 */

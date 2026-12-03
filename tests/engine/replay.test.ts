@@ -8,6 +8,7 @@ import type {
 } from '../../src/contracts.ts';
 import { createReplayService, recordTurnTrace } from '../../src/engine/replay.ts';
 import { indexAtomFts } from '../../src/ledger/indexes.ts';
+import { createPersonaStore } from '../../src/ledger/personas.ts';
 import { createRecallService } from '../../src/ledger/recall.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
@@ -207,6 +208,24 @@ describe('ENGINE-06 step_trace 与零模型 Replay/Fork', () => {
     expect(result.diffSummary.routeChanged).toBe(true);
     expect(result.segments).toHaveLength(0);
     expect(counts(db).traces).toBe(before.traces);
+  });
+
+  it('uses the global default only when a replay has no available trace persona', async () => {
+    const { db } = setup();
+    const store = createPersonaStore(db);
+    store.create({ id: 'global', name: '全局角色', body: '全局角色提示词', memoryMode: 'persona' });
+    store.setDefault('global');
+    const content = '全局角色的咖啡记忆';
+    const seq = seedAtom(db, { id: 'global-memory', personaId: 'global', scopeKey: SCOPE, content, createdAt: NOW - 10 });
+    indexAtomFts(db, { seq, content });
+    recordTurnTrace(db, trace({ id: 'original-persona' }));
+    recordTurnTrace(db, trace({ id: 'missing-persona', personaId: undefined }));
+    const service = createReplayService({ db });
+
+    const original = await service.replay({ traceId: 'original-persona', overrides: { text: content } });
+    expect(original.recallHits).toEqual([]);
+    const fallback = await service.replay({ traceId: 'missing-persona', overrides: { text: content } });
+    expect(fallback.recallHits.map((hit) => hit.atomId)).toEqual(['global-memory']);
   });
 
   it('ENGINE-06: 未知 traceId 直接报错，不会回退到最新轨迹', async () => {

@@ -24,7 +24,7 @@ import { createWorkingMemoryAssembler } from '../ledger/working-memory.ts';
 import { evaluateGovernanceGate, type GovernanceGateConfig } from './nodes/governance-gate.ts';
 import { evaluateSafetyGate } from './nodes/safety-gate.ts';
 import { evaluateWakeGate, type WakeGateConfig, type WakeGateState } from './nodes/wake-gate.ts';
-import { personaContextOf } from './persona-resolve.ts';
+import { DEFAULT_PERSONA_ID, personaContextOf } from './persona-resolve.ts';
 
 export interface ReplayGateConfig {
   wake?: WakeGateConfig;
@@ -215,9 +215,9 @@ function resolvePersonaId(
   for (const id of candidates) {
     if (db.prepare('SELECT 1 AS hit FROM personas WHERE id = ?').get(id)) return id;
   }
-  const row = db.prepare('SELECT id FROM personas ORDER BY created_at ASC LIMIT 1').get() as
-    | { id: string }
-    | undefined;
+  const row = db.prepare<[string], { id: string }>(`
+    SELECT id FROM personas ORDER BY is_default DESC, (id = ?) DESC, created_at ASC, id ASC LIMIT 1
+  `).get(DEFAULT_PERSONA_ID);
   return row?.id;
 }
 

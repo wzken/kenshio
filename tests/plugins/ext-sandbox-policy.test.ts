@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   Context,
+  type LocalSandboxService,
   type ScopeKey,
   type UnifiedMessageEvent,
 } from '../../src/contracts.ts';
@@ -47,11 +48,12 @@ interface RouteRequest {
   body?: Record<string, unknown>;
 }
 
-async function createSandboxEnv(config: Record<string, unknown> = {}) {
+async function createSandboxEnv(config: Record<string, unknown> = {}, localSandbox?: LocalSandboxService) {
   const dataDir = makeDataDir();
   const ctx = new Context();
   const routes = new Map<string, (req: RouteRequest, res?: unknown) => unknown>();
   await ctx.plugin(pipelinePlugin, {});
+  if (localSandbox) ctx.provide('localSandbox', localSandbox);
   ctx.provide('auth', {
     isAdmin: (event: UnifiedMessageEvent) => event.senderId === ADMIN_ID,
   } as never);
@@ -201,6 +203,27 @@ describe('ext-sandbox permission matrix and driver boundary', () => {
     expect((env.routes.get('GET /policy')!({}) as {
       driver: string;
     }).driver).toBe('remote-test-driver');
+    await env.scope.dispose();
+  });
+
+  it('routes auto mode to the injected local service and checks permissions first', async () => {
+    vi.stubEnv('KENSHIO_SANDBOX_URL', '');
+    vi.stubEnv('KENSHIO_SANDBOX_TOKEN', '');
+    const execute = vi.fn<LocalSandboxService['execute']>().mockResolvedValue(SANDBOX_OK);
+    const env = await createSandboxEnv({}, { available: async () => true, execute });
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const args = { language: 'python', code: 'print("ok")' };
+    const member = await env.ctx.pipeline.invokeTool('sandbox_exec', args, makeEvent());
+    expect(member).toContain('非管理员私聊默认不能执行');
+    expect(execute).not.toHaveBeenCalled();
+    const admin = await env.ctx.pipeline.invokeTool('sandbox_exec', args, makeEvent({ senderId: ADMIN_ID }));
+    expect(admin).toContain('沙箱执行完成');
+    expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      ...args, scopeHash: expect.stringMatching(/^[a-f0-9]+$/), signal: expect.any(AbortSignal),
+    }));
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(env.routes.get('GET /policy')!({})).toMatchObject({ driver: 'local', hostExecution: false });
     await env.scope.dispose();
   });
 });

@@ -215,6 +215,7 @@ function toOutbound(content: ReplyContent): OutboundMessage {
     ...(content.text ? { text: content.text } : {}),
     ...(content.images?.length ? { images: content.images } : {}),
     ...(content.videos?.length ? { videos: content.videos } : {}),
+    ...(content.records?.length ? { records: content.records } : {}),
   };
 }
 

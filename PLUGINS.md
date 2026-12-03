@@ -25,7 +25,7 @@
 | **QQ 生态增强** | 表情/骰子/卡片语义化、群管动作 | **`ext-qq-sense` + `ext-qq-actions`** | 读/写职责拆两个插件，高危动作走审批与一次性确认码 |
 | **人格采样与演化** | 群聊语料采样、受控区块候选与审批 | **`ext-persona-learn` + `ext-persona-evolve`** | 采样与审批分离，演化落 SQLite 事务 |
 | **平台适配器中心 (PlatformPage)** | 多 IM 平台重型配置页 | **不单做总控页** | 适配器独立插件化，由 `PlatformManager` 能力矩阵 + 主控制台卡片管理 |
-| **Agent Sandbox (容器内 Shell)** | 聊天中直接执行任意代码/Shell | **不引入** | 违背只读容器与禁止 `child_process` 红线；插件仅由部署侧放入本地 `plugins/`，WebUI 不提供在线安装或运行期沙箱 |
+| **隔离执行** | 聊天中运行 Python/Bash | **`ext-sandbox`** | 通过内核 Linux 沙箱或独立 Sidecar 执行，工作区按会话隔离 |
 | **媒体 / 表情包管理** | 图片归档、按会话回看、表情包库 | **核心 `MediaVault` + `MediaVaultView`** | 内容寻址 `data/media/blobs/` + `media_assets` 单表，一级工作台承接，不再保留 v1 独立插件 |
 | **自定义侧边栏拖拽排序** | 拖拽重排一级/二级菜单 | **不引入** | 保持「主导航 + 可折叠扩展分组」的零构建轻量前端 |
 
@@ -231,13 +231,13 @@
 
 ### 18. 隔离沙箱（`ext-sandbox`）
 
-- **文件落点**：`plugins/ext-sandbox.ts`；`inject = { required: ['pipeline'], optional: ['webui'] }`；不注册扩展页（零侵入，纯工具）。
-- **安全边界**：代码只在 `docker/sandbox` Sidecar 执行——`internal: true` 断网网络、只读根、非 root（1000:1000）、`mem_limit/cpus/pids_limit`、`tmpfs /tmp`，且**只挂载 `data/workspaces`**（不挂 `data/memory.db`、`plugins/` 或任何密钥）。
+- **文件落点**：`plugins/ext-sandbox.ts`，通过内核注入的 `localSandbox` 或 Sidecar 发起隔离执行。控制台在配置中心展示隔离状态。
+- **安全边界**：内置执行通过 Landlock 限定文件系统访问，通过 seccomp 禁网并限制系统调用。脚本仅获得自身工作区、临时目录与必要的只读系统文件。Sidecar 保留内部网络、只读根、独立执行身份和资源上限，仅共享 `data/workspaces` 卷。
 - **Sidecar 协议**：`POST /exec` + `Authorization: Bearer $KENSHIO_SANDBOX_TOKEN`，请求 `{scopeHash, language, code, timeoutSec}`；服务端校验 scopeHash（`^[a-f0-9]{16,64}$`）并把 cwd 锁在 `/workspaces/<scopeHash>/`，超时 `killpg(SIGKILL)`，返回 `exitCode/timedOut/stdout/stderr/changedFiles`。
 - **工具**：`sandbox_exec`（`language: python|bash`、`code`、`timeoutSec 1-60`、`sendFiles[]`）；`resident=false`，仅按 `triggers` 暴露（`画图`/`图表`/`python`/`运行代码`/`分析表格`/`生成pdf`/`生成excel`/`沙箱`/`脚本`）。
-- **权限与配置**：`enabled`（默认 true）、`allowGroupUsers`（默认 false，群聊普通成员默认拒绝，仅 Bot 管理员与私聊可用）、`defaultTimeoutSec`（默认 30，5–60）、`maxFileSizeMb`（默认 20，单文件投递上限）；Sidecar 地址与令牌只从 `KENSHIO_SANDBOX_URL` / `KENSHIO_SANDBOX_TOKEN` 注入。
+- **权限与配置**：默认仅 Bot 管理员可执行。可分别配置普通成员与管理员在群聊和私聊中的权限。`driverMode` 默认 `auto`，同时配置 `KENSHIO_SANDBOX_URL` 与 `KENSHIO_SANDBOX_TOKEN` 时选择 Sidecar，其余情况选择内置执行。`defaultTimeoutSec` 默认 30 秒，`maxFileSizeMb` 默认 20 MB。
 - **产物投递**：`sendFiles` 复用 `ext-workspace` 的路径校验（`..`/绝对路径/符号链接逃逸全部拒绝），合法文件写入本轮 `outboundFiles`，图片（png/jpg/webp）走 `outboundImages`（WebChat 自动转 data URL 直接渲染）。
-- **降级**：未配置 URL/TOKEN、容器不可达、401、超时、非零退出都返回可读提示，绝不抛未捕获异常；非零退出不投递任何文件。
+- **失败处理**：隔离能力不可用、容器不可达、鉴权失败或超时时提示对应状态。仅成功执行后投递文件。
 - **子代理联动**：`sandbox_exec` 与 `workspace_*` 不在特权 deny-list，可直接在 `ext-subagent` 的工具勾选面板中加入白名单，实现「写代码 → 看报错 → 修正 → 产出文件」的多轮闭环。
 - **验收**：鉴权头、scopeHash、路径逃逸、图片/文件投递、离线降级均有单测；`docker compose up -d --build` 后可用中文折线图用例做端到端验证。
 

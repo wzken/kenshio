@@ -2,43 +2,67 @@ import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 const compose = fs.readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8');
-const sandbox = compose.slice(compose.indexOf('\n  sandbox:'));
+const bot = compose.slice(0, compose.indexOf('\n  sandbox:'));
+const sandbox = compose.slice(compose.indexOf('\n  sandbox:'), compose.indexOf('\nnetworks:'));
 const server = fs.readFileSync(new URL('../docker/sandbox/server.py', import.meta.url), 'utf8');
-const image = fs.readFileSync(new URL('../docker/sandbox/Dockerfile', import.meta.url), 'utf8');
+const sidecarDockerfile = fs.readFileSync(new URL('../docker/sandbox/Dockerfile', import.meta.url), 'utf8');
+const botDockerfile = fs.readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
 const runner = fs.readFileSync(new URL('../docker/sandbox/runner.py', import.meta.url), 'utf8');
+const example = fs.readFileSync(new URL('../.env.example', import.meta.url), 'utf8');
 
 describe('Docker sandbox isolation configuration', () => {
   it('defines a local build target for the Bot image', () => {
-    const bot = compose.slice(0, compose.indexOf('\n  sandbox:'));
     expect(bot).toMatch(/build:\s+context: \.\s+target: \$\{KENSHIO_BOT_TARGET:-full\}/);
     expect(bot).toContain('image: kenshio/bot:${KENSHIO_BOT_TARGET:-full}');
     expect(bot).toContain('KENSHIO_WEBUI_HOST: ${KENSHIO_WEBUI_HOST:-0.0.0.0}');
     expect(bot).toContain('KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}');
   });
 
-  it('requires an explicitly configured shared token in both Compose services', () => {
-    const assignment = '${KENSHIO_SANDBOX_TOKEN:?Set the shared sandbox token}';
-    for (const config of [compose, fs.readFileSync(new URL('../docker/sandbox/compose-snippet.yml', import.meta.url), 'utf8')]) {
-      expect(config.match(/^\s+(?:KENSHIO_)?SANDBOX_TOKEN:.+$/gm)?.map((line) => line.trim().split(': ')[1]))
-        .toEqual([assignment, assignment]);
-    }
+  it('defaults to the local runner without a sidecar URL or token', () => {
+    expect(sandbox).toContain('profiles: [sidecar]');
+    expect(bot).toContain('KENSHIO_LOCAL_SANDBOX: ${KENSHIO_LOCAL_SANDBOX:-1}');
+    expect(bot).toContain('KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-}');
+    expect(bot).toContain('KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}');
+    expect(sandbox).toContain('SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}');
+    expect(server.indexOf('SANDBOX_TOKEN must be a non-empty ASCII bearer token without whitespace'))
+      .toBeLessThan(server.indexOf('    server = SandboxServer('));
+    expect(server).toContain('SANDBOX_TOKEN must be a non-empty ASCII bearer token without whitespace');
+    expect(example).not.toContain('KENSHIO_SANDBOX_TOKEN');
+  });
+
+  it('ships the local runner and its native requirements in an unprivileged Bot', () => {
+    expect(botDockerfile).toContain('KENSHIO_LOCAL_SANDBOX=1');
+    expect(botDockerfile).toContain('apt-get install -y --no-install-recommends python3 libseccomp2');
+    expect(botDockerfile).toContain('COPY docker/sandbox/runner.py /opt/sandbox/runner.py');
+    expect(botDockerfile).toContain('USER node');
+    expect(bot).toContain('user: "1000:1000"');
+    expect(bot).toContain('no-new-privileges:true');
+    expect(bot).toContain('read_only: true');
+    expect(bot).not.toMatch(/privileged:\s*true|cap_add:|seccomp[=:]/);
+  });
+
+  it('installs optional data and document libraries in the system Python import path', () => {
+    expect(botDockerfile).toContain('ARG INSTALL_SANDBOX_PY=true');
+    expect(botDockerfile).toContain('if [ "$INSTALL_SANDBOX_PY" = "true" ]; then');
+    expect(botDockerfile).toContain('--target /usr/lib/python3/dist-packages');
+    expect(botDockerfile).toContain('matplotlib pandas openpyxl pypdf python-docx EbookLib');
+    expect(botDockerfile).toContain('fontconfig fonts-noto-cjk');
+    expect(botDockerfile).toContain('/usr/share/kenshio/matplotlibrc');
+    expect(bot).toContain('INSTALL_SANDBOX_PY: ${INSTALL_SANDBOX_PY:-true}');
   });
 
   it('uses the same Linux named workspace volume in both services', () => {
-    expect(compose).toContain('kenshio-workspaces:/app/data/workspaces');
+    expect(bot).toContain('./data:/app/data');
+    expect(bot).toContain('./plugins:/app/plugins');
+    expect(bot).toContain('kenshio-core:/app/core');
+    expect(bot).toContain('kenshio-workspaces:/app/data/workspaces');
     expect(sandbox).toContain('kenshio-workspaces:/workspaces:rw');
     expect(sandbox).not.toContain('./data/workspaces:');
-    const snippet = fs.readFileSync(new URL('../docker/sandbox/compose-snippet.yml', import.meta.url), 'utf8');
-    expect(snippet).toContain('kenshio-workspaces:/app/data/workspaces');
-    expect(snippet).toContain('kenshio-workspaces:/workspaces:rw');
-    expect(snippet).toContain('user: "0:0"');
-    expect(snippet).not.toContain('./data/workspaces:');
-    expect(fs.readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8'))
-      .toContain('mkdir -p /app/data/workspaces');
+    expect(botDockerfile).toContain('mkdir -p /app/data/workspaces');
   });
 
   it('starts a capability-limited coordinator and drops script identities', () => {
-    expect(image).toContain('USER 0:0');
+    expect(sidecarDockerfile).toContain('USER 0:0');
     expect(sandbox).toContain('user: "0:0"');
     expect(sandbox).toMatch(/cap_drop:\s+- ALL/);
     expect(sandbox).toMatch(/cap_add:\s+- SETUID\s+- SETGID\s+- DAC_OVERRIDE\s+- FOWNER\s+- KILL\s+security_opt:/);
@@ -61,27 +85,31 @@ describe('Docker sandbox isolation configuration', () => {
   });
 
   it('installs a fail-closed inherited network filter with fixed resource limits', () => {
-    expect(image).toContain('libseccomp2');
-    expect(image).toContain('COPY runner.py /opt/sandbox/runner.py');
+    expect(sidecarDockerfile).toContain('libseccomp2');
+    expect(sidecarDockerfile).toContain('COPY runner.py /opt/sandbox/runner.py');
     expect(server).toContain('"python3", "/opt/sandbox/runner.py"');
     expect(runner).toContain('b"socket", b"socketpair", b"io_uring_setup", b"setsid", b"setpgid"');
     expect(runner).toContain('if library.seccomp_load(context) != 0:');
-    expect(runner.indexOf('    install_filter()')).toBeLessThan(runner.indexOf('    os.execvp('));
-    for (const setting of ['read_only: true', 'ipc: none', 'mem_limit: 512m', 'pids_limit: 64', 'internal: true']) {
+    expect(runner).toMatch(/    install_filter\(\)\s+os\.execvp\(/);
+    for (const setting of ['read_only: true', 'ipc: none', 'mem_limit: 512m', 'cpus: "1.0"', 'pids_limit: 64']) {
       expect(sandbox).toContain(setting);
     }
+    expect(sandbox).toMatch(/networks:\s+- sandbox_net\s+restart:/);
+    expect(sandbox).not.toMatch(/^ {4}(?:ports|privileged):/m);
+    expect(compose).toMatch(/^  sandbox_net:\s+driver: bridge\s+internal: true/m);
   });
 
   it('supports optional mirror build args and BuildKit caches without altering upstream defaults', () => {
-    const botDockerfile = fs.readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
     expect(botDockerfile).toContain('ARG NPM_REGISTRY=https://registry.npmjs.org');
     expect(botDockerfile).toContain('ARG APT_MIRROR=""');
+    expect(botDockerfile).toContain('ARG PIP_INDEX_URL=""');
     expect(botDockerfile).toContain('--mount=type=cache,target=/root/.npm');
-    expect(image).toContain('ARG APT_MIRROR=""');
-    expect(image).toContain('ARG PIP_INDEX_URL=""');
-    expect(image).toContain('--mount=type=cache,target=/root/.cache/pip');
-    expect(compose).toContain('NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}');
-    expect(compose).toContain('PIP_INDEX_URL: ${PIP_INDEX_URL:-}');
-    expect(fs.existsSync(new URL('../.env.example', import.meta.url))).toBe(true);
+    expect(botDockerfile).toContain('--mount=type=cache,target=/root/.cache/pip');
+    expect(sidecarDockerfile).toContain('ARG APT_MIRROR=""');
+    expect(sidecarDockerfile).toContain('ARG PIP_INDEX_URL=""');
+    expect(sidecarDockerfile).toContain('--mount=type=cache,target=/root/.cache/pip');
+    expect(bot).toContain('NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}');
+    expect(bot).toContain('PIP_INDEX_URL: ${PIP_INDEX_URL:-}');
+    expect(sandbox).toContain('PIP_INDEX_URL: ${PIP_INDEX_URL:-}');
   });
 });

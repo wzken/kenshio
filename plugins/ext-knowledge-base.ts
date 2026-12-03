@@ -9,8 +9,11 @@ import {
   pluginLogger,
   resolveHostAddresses,
   rrfFuse,
+  sandboxSidecarEndpoint,
   SAFE_SCOPE_KEY_RE,
+  selectSandboxDriver,
   type EmbedProfile,
+  type LocalSandboxService,
   type PipelineRequest,
   type PluginConfigSchema,
   type ScopeKey,
@@ -19,7 +22,7 @@ import {
 } from '#kenshio/sdk';
 
 export const name = 'ext-knowledge-base';
-export const inject = { required: ['pipeline', 'webui', 'llm', 'storage'] };
+export const inject = { required: ['pipeline', 'webui', 'llm', 'storage'], optional: ['localSandbox'] };
 
 export const schema: PluginConfigSchema = {
   title: '轻量知识库 RAG 工作台',
@@ -280,7 +283,7 @@ function assertBinaryMagic(data: Uint8Array, format: SandboxFormat): void {
   }
 }
 
-/** 流式读取网页文本并硬截断；超过上限立即取消 reader，避免远端超大 body 进内存。 */
+/** 流式读取并在超过上限时取消 reader，避免远端超大 body 进内存。 */
 async function readResponseTextCapped(response: Response, maxBytes: number): Promise<string> {
   if (!response.body) return '';
   const reader = response.body.getReader();
@@ -391,47 +394,89 @@ function sandboxExtractionCode(format: SandboxFormat, filename: string): string 
   ].join('\n');
 }
 
-/** 通过隔离 Sidecar 抽取 PDF/Office/EPUB 文本；未配置沙箱时给管理员可执行的提示。 */
+function sandboxInbox(dataDir: string, scopeHash: string): string {
+  let directory = fs.realpathSync(dataDir);
+  for (const segment of ['workspaces', scopeHash, 'inbox']) {
+    directory = path.join(directory, segment);
+    if (!fs.lstatSync(directory, { throwIfNoEntry: false })) {
+      try { fs.mkdirSync(directory, { mode: 0o700 }); } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+    }
+    if (!fs.lstatSync(directory).isDirectory() || path.relative(directory, fs.realpathSync(directory)) !== '') {
+      throw new KbInputError('文档解析工作区路径无效。');
+    }
+  }
+  return directory;
+}
+
+/** PDF/Office/EPUB 的解析只在隔离沙箱执行。 */
 async function extractSandboxText(
   data: Uint8Array,
   format: SandboxFormat,
   scopeKey: string,
   dataDir: string,
+  local: LocalSandboxService | undefined,
 ): Promise<string> {
-  const base = String(process.env.KENSHIO_SANDBOX_URL ?? '').trim().replace(/\/+$/, '');
-  const token = String(process.env.KENSHIO_SANDBOX_TOKEN ?? '').trim();
-  if (!base || !token) {
-    throw new KbInputError(
-      '文档解析需要隔离沙箱：请先启动 docker compose 的 sandbox 服务，并配置 KENSHIO_SANDBOX_URL 与 KENSHIO_SANDBOX_TOKEN。',
-    );
+  const mode = selectSandboxDriver('auto');
+  const sidecar = mode === 'sidecar-http' ? sandboxSidecarEndpoint('exec') : undefined;
+  if (mode === 'sidecar-http' && !sidecar) {
+    throw new KbInputError('文档解析需要有效的独立沙箱地址和访问令牌。');
   }
+  if (!sidecar && !local) throw new KbInputError('文档解析需要隔离沙箱，请启用内置沙箱或配置独立沙箱。');
+
   const scopeHash = crypto.createHash('sha256').update(scopeKey).digest('hex').slice(0, 16);
-  const dir = path.join(dataDir, 'workspaces', scopeHash, 'inbox');
-  fs.mkdirSync(dir, { recursive: true });
-  const filename = `kb-import-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.${format}`;
-  const abs = path.join(dir, filename);
-  fs.writeFileSync(abs, data, { mode: 0o600 });
-  const code = sandboxExtractionCode(format, filename);
+  const filename = `kb-import-${crypto.randomUUID()}.${format}`;
+  let fd: number | undefined;
+  let staged = false;
   try {
-    const resp = await fetch(`${base}/exec`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ scopeHash, language: 'python', timeoutSec: 30, code }),
-      signal: AbortSignal.timeout(45_000),
-    });
-    const payload = (await resp.json().catch(() => ({}))) as { ok?: boolean; stdout?: string; stderr?: string };
-    if (!resp.ok || payload.ok !== true) {
+    const file = path.join(sandboxInbox(dataDir, scopeHash), filename);
+    fd = fs.openSync(file, 'wx', 0o600);
+    const opened = fs.fstatSync(fd);
+    const entry = fs.lstatSync(file);
+    if (!opened.isFile() || !entry.isFile() || path.relative(file, fs.realpathSync(file)) !== ''
+      || opened.dev !== entry.dev || opened.ino !== entry.ino) {
+      throw new KbInputError('文档解析工作区路径无效。');
+    }
+    staged = true;
+    fs.writeFileSync(fd, data);
+
+    const code = sandboxExtractionCode(format, `inbox/${filename}`);
+    const request = { scopeHash, language: 'python' as const, timeoutSec: 30, code };
+    const signal = AbortSignal.timeout(45_000);
+    let payload: { ok?: boolean; stdout?: string } | undefined;
+    if (sidecar) {
+      const resp = await fetch(sidecar.endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sidecar.token}` },
+        body: JSON.stringify(request),
+        redirect: 'error',
+        signal,
+      });
+      if (resp.ok) {
+        const json = await readResponseTextCapped(resp, MAX_UPLOAD_BYTES);
+        try { payload = JSON.parse(json) ?? undefined; } catch { /* invalid response */ }
+      } else await resp.body?.cancel().catch(() => {});
+    } else if (local) {
+      payload = await local.execute({ ...request, signal });
+    }
+    if (payload?.ok !== true || typeof payload.stdout !== 'string') {
       throw new KbInputError(`${format.toUpperCase()} 解析失败：沙箱无法读取该文件。可先转成文本后再上传。`);
     }
-    const text = String(payload.stdout ?? '').trim();
+    const text = payload.stdout.trim();
     if (!text) throw new KbInputError(`${format.toUpperCase()} 没有可抽取的文本；请先转成文本或 OCR 后再上传。`);
     return text;
   } catch (err) {
     if (err instanceof KbInputError) throw err;
-    throw new KbInputError('文档解析服务暂时不可用，请检查 sandbox 容器与令牌后重试。');
+    throw new KbInputError('文档解析服务暂时不可用，请检查沙箱配置后重试。');
   } finally {
-    // 插件静态门禁禁止删除文件：清空内容，文件由工作区 7 天 GC 回收。
-    try { fs.truncateSync(abs, 0); } catch { /* 忽略 */ }
+    // 通过暂存时打开的描述符清空，交由工作区 GC 回收空文件。
+    if (fd !== undefined) {
+      if (staged) {
+        try { fs.ftruncateSync(fd, 0); } catch { /* best effort */ }
+      }
+      fs.closeSync(fd);
+    }
   }
 }
 
@@ -1528,14 +1573,16 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       throw new KbInputError('仅支持 .md / .txt / .json / .csv / .html / .pdf / .docx / .xlsx / .epub 文件');
     }
     const baseId = Number(body.baseId);
-    const baseRow = db.prepare('SELECT scope_key FROM kb_bases WHERE id=?').get(baseId) as { scope_key?: string } | undefined;
-    if (!baseRow?.scope_key) throw new KbInputError('知识库不存在，请刷新后重新选择');
+    const baseRow = db.prepare('SELECT scope_key, visibility FROM kb_bases WHERE id=?').get(baseId) as
+      Pick<KbBaseRow, 'scope_key' | 'visibility'> | undefined;
+    if (!baseRow) throw new KbInputError('知识库不存在，请刷新后重新选择');
+    if (!hasValidKbScope(baseRow)) throw new KbInputError('知识库作用域无效，请重新创建知识库');
 
     let text = raw;
     if (binaryFormat) {
       const data = decodeBase64Upload(String(body.dataBase64 ?? ''));
       assertBinaryMagic(data, binaryFormat);
-      text = await extractSandboxText(data, binaryFormat, baseRow.scope_key, ctx.storage.dataDir);
+      text = await extractSandboxText(data, binaryFormat, baseRow.scope_key, ctx.storage.dataDir, ctx.get('localSandbox'));
     } else if (declaredFormat === 'json' || /\.json$/i.test(filename)) {
       try {
         text = JSON.stringify(JSON.parse(raw), null, 2);

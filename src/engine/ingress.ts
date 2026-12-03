@@ -47,11 +47,12 @@ function tailAfterColon(sessionId: string): string | undefined {
   return idx >= 0 && idx < sessionId.length - 1 ? sessionId.slice(idx + 1) : undefined;
 }
 
-function toOutbound(content: ReplyContent): { text?: string; images?: string[] } {
+function toOutbound(content: ReplyContent): { text?: string; images?: string[]; records?: string[] } {
   if (typeof content === 'string') return { text: content };
   return {
     ...(content.text ? { text: content.text } : {}),
     ...(content.images?.length ? { images: [...content.images] } : {}),
+    ...(content.records?.length ? { records: [...content.records] } : {}),
   };
 }
 

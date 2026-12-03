@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Play, RefreshCw, RotateCcw, Save, SlidersHorizontal, Sparkles, Volume2 } from 'lucide-react';
+import { MessageSquare, Play, RefreshCw, RotateCcw, Save, SlidersHorizontal, Sparkles, Volume2, Waves } from 'lucide-react';
 import {
   Badge,
   Button,
@@ -17,6 +17,7 @@ import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection } from './share
 
 interface TtsStatus {
   enabled: boolean;
+  mode: 'tool' | 'auto';
   provider: 'openai_compatible' | 'edge_http';
   model: string;
   voice: string;
@@ -32,6 +33,7 @@ interface TtsStatus {
 
 interface TtsDraft {
   enabled: boolean;
+  mode: TtsStatus['mode'];
   provider: 'openai_compatible' | 'edge_http';
   baseUrl: string;
   allowPrivateEndpoint: boolean;
@@ -48,6 +50,7 @@ interface TtsDraft {
 
 const DEFAULT_DRAFT: TtsDraft = {
   enabled: false,
+  mode: 'tool',
   provider: 'openai_compatible',
   baseUrl: '',
   allowPrivateEndpoint: false,
@@ -61,6 +64,21 @@ const DEFAULT_DRAFT: TtsDraft = {
   filterMarkdown: true,
   timeoutMs: 15000,
 };
+
+const MODE_OPTIONS = [
+  {
+    value: 'tool',
+    label: '按需语音（推荐）',
+    description: '用户提出语音请求时，由 AI 调用工具发送语音。你可以试试「用语音回复」或「读给我听」。',
+    Icon: MessageSquare,
+  },
+  {
+    value: 'auto',
+    label: '概率自动转语音',
+    description: '符合条件的回复按设定概率转成语音。',
+    Icon: Waves,
+  },
+] as const;
 
 const PROBABILITY_PRESETS = [
   { label: '关闭 0%', value: 0 },
@@ -93,6 +111,7 @@ function toDraft(raw: Record<string, unknown> | undefined, fallback?: TtsStatus 
   const format = rawFormat === 'wav' || rawFormat === 'opus' ? rawFormat : 'mp3';
   return {
     enabled: raw?.enabled !== undefined ? raw.enabled === true : Boolean(fallback?.enabled),
+    mode: fallback?.mode ?? (raw?.mode === 'auto' ? 'auto' : 'tool'),
     provider,
     baseUrl: typeof raw?.baseUrl === 'string' ? raw.baseUrl : '',
     allowPrivateEndpoint: raw?.allowPrivateEndpoint !== undefined
@@ -237,6 +256,7 @@ export function TtsView({ pluginName }: { pluginName: string }) {
 
   const probPercent = Math.round(draft.triggerProbability * 100);
   const liveProbPercent = Math.round((status?.triggerProbability ?? draft.triggerProbability) * 100);
+  const liveMode = status?.mode ?? draft.mode;
   const statusTone = status?.configured ? 'success' : status?.enabled ? 'warning' : 'default';
   const statusLabel = !status?.enabled ? '未启用' : status.configured ? '已就绪' : '缺少服务地址';
 
@@ -245,7 +265,7 @@ export function TtsView({ pluginName }: { pluginName: string }) {
       <ExtPageHeader
         icon={<Volume2 className="size-4.5" />}
         title="语音合成"
-        description="自定义语音触发概率、克隆音色参数与在线试听"
+        description="设置语音的发送方式、接入端点和音色，或在这里试听"
         actions={
           <>
             {dirty && (
@@ -280,16 +300,14 @@ export function TtsView({ pluginName }: { pluginName: string }) {
               tone={statusTone}
             />
             <ExtKpi
-              label="当前触发概率"
-              value={`${liveProbPercent}%`}
+              label="当前触发模式"
+              value={liveMode === 'tool' ? '按需语音' : '自动语音'}
               detail={
-                dirty && probPercent !== liveProbPercent
-                  ? `草稿已调为 ${probPercent}%（未保存）`
-                  : draft.dualOutput
-                    ? '文字 + 语音双发'
-                    : '仅发送语音'
+                draft.mode !== liveMode
+                  ? `${draft.mode === 'tool' ? '按需语音' : '自动语音'}（未保存）`
+                  : liveMode === 'tool' ? '由 AI 按需调用' : `触发概率 ${liveProbPercent}%`
               }
-              tone={liveProbPercent === 0 ? 'warning' : 'info'}
+              tone={liveMode === 'auto' && liveProbPercent === 0 ? 'warning' : 'info'}
             />
             <ExtKpi
               label="音色与字数上限"
@@ -299,20 +317,14 @@ export function TtsView({ pluginName }: { pluginName: string }) {
           </div>
 
           <ExtSection
-            title="触发概率与播报策略"
-            description="控制每条回复转成语音的概率；默认 100% 会对所有合规回复发语音"
-            actions={
-              <div className="flex items-center gap-2">
-                {dirty && <Badge variant="warning">待保存</Badge>}
-                <Badge variant="outline" className="font-mono">{probPercent}%</Badge>
-              </div>
-            }
+            title="触发与播报"
+            actions={dirty && <Badge variant="warning">待保存</Badge>}
           >
             <div className="flex items-center justify-between gap-3 rounded-xl border border-black/[0.06] bg-zinc-50/70 px-3.5 py-3 dark:border-white/[0.08] dark:bg-white/[0.025]">
               <div className="min-w-0 space-y-0.5">
                 <div className="text-[13px] font-medium text-zinc-900 dark:text-zinc-100">启用出站语音合成</div>
                 <div className="text-[12px] text-zinc-500 dark:text-zinc-400">
-                  开启后将按下方概率把回复合成为语音发往 QQ 语音条或 WebChat 播放器
+                  将合成的语音发送到 QQ 或 WebChat。
                 </div>
               </div>
               <Switch
@@ -322,62 +334,90 @@ export function TtsView({ pluginName }: { pluginName: string }) {
               />
             </div>
 
-            <div className="space-y-3 rounded-xl border border-black/[0.06] px-3.5 py-3.5 dark:border-white/[0.08]">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
-                  <SlidersHorizontal className="size-3.5 text-teal-600 dark:text-teal-400" />
-                  <span>语音触发概率（0% – 100%）</span>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <Input
-                    type="number"
-                    inputSize="sm"
-                    min={0}
-                    max={100}
-                    step={5}
-                    value={probPercent}
-                    onChange={(event) => {
-                      const next = Number(event.target.value);
-                      if (Number.isFinite(next)) {
-                        update('triggerProbability', Math.max(0, Math.min(100, next)) / 100);
-                      }
-                    }}
-                    aria-label="触发概率百分比"
-                    className="w-20 text-right font-mono"
+            <fieldset className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <legend className="mb-2 text-[13px] font-medium text-zinc-900 dark:text-zinc-100">触发模式</legend>
+              {MODE_OPTIONS.map(({ value, label, description, Icon }) => (
+                <label key={value} className={cn(
+                  'flex cursor-pointer items-start gap-3 rounded-xl border px-3.5 py-3 text-[13px]',
+                  'has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-teal-600',
+                  draft.mode === value
+                    ? 'border-teal-500/40 bg-teal-50/70 dark:border-teal-400/35 dark:bg-teal-400/10'
+                    : 'border-black/[0.06] hover:bg-zinc-50 dark:border-white/[0.08] dark:hover:bg-white/[0.025]',
+                )}>
+                  <Icon className="mt-0.5 size-4 shrink-0 text-teal-600 dark:text-teal-400" aria-hidden="true" />
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="font-medium text-zinc-900 dark:text-zinc-100">{label}</div>
+                    <div className="text-[12px] leading-relaxed text-zinc-600 dark:text-zinc-400">{description}</div>
+                    {value === 'tool' && draft.mode === 'tool' && <code className="text-xs text-zinc-500 dark:text-zinc-400">tts_speak</code>}
+                  </div>
+                  <input
+                    type="radio"
+                    name="tts-mode"
+                    value={value}
+                    checked={draft.mode === value}
+                    onChange={() => update('mode', value)}
+                    aria-label={label}
+                    className="mt-0.5 size-4 shrink-0 accent-teal-600"
                   />
-                  <span className="text-[12px] text-zinc-500">%</span>
+                </label>
+              ))}
+            </fieldset>
+
+            {draft.mode === 'auto' && (
+              <div className="space-y-3 rounded-xl border border-black/[0.06] px-3.5 py-3.5 dark:border-white/[0.08]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
+                    <SlidersHorizontal className="size-3.5 text-teal-600 dark:text-teal-400" />
+                    <span>语音触发概率（0% – 100%）</span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      type="number"
+                      inputSize="sm"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={probPercent}
+                      onChange={(event) => {
+                        const next = Number(event.target.value);
+                        if (Number.isFinite(next)) {
+                          update('triggerProbability', Math.max(0, Math.min(100, next)) / 100);
+                        }
+                      }}
+                      aria-label="触发概率百分比"
+                      className="w-20 text-right font-mono"
+                    />
+                    <span className="text-[12px] text-zinc-500">%</span>
+                  </div>
                 </div>
+                <Slider
+                  min={0}
+                  max={100}
+                  step={5}
+                  value={probPercent}
+                  onValueChange={(value) => update('triggerProbability', value / 100)}
+                  aria-label="调整语音触发概率"
+                />
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {PROBABILITY_PRESETS.map((preset) => {
+                    const active = Math.abs(draft.triggerProbability - preset.value) < 0.005;
+                    return (
+                      <Button
+                        key={preset.label}
+                        variant={active ? 'default' : 'outline'}
+                        size="xs"
+                        onClick={() => update('triggerProbability', preset.value)}
+                      >
+                        {preset.label}
+                      </Button>
+                    );
+                  })}
+                </div>
+                <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  设为 100% 时，每条符合条件的回复都会转成语音。较低概率可以减少播报频率和额度消耗。
+                </p>
               </div>
-
-              <Slider
-                min={0}
-                max={100}
-                step={5}
-                value={probPercent}
-                onValueChange={(value) => update('triggerProbability', value / 100)}
-                aria-label="调整语音触发概率"
-              />
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {PROBABILITY_PRESETS.map((preset) => {
-                  const active = Math.abs(draft.triggerProbability - preset.value) < 0.005;
-                  return (
-                    <Button
-                      key={preset.label}
-                      variant={active ? 'default' : 'outline'}
-                      size="xs"
-                      onClick={() => update('triggerProbability', preset.value)}
-                    >
-                      {preset.label}
-                    </Button>
-                  );
-                })}
-              </div>
-
-              <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                说明：历史默认值为 100%（满足字数上限的每条回复都触发合成）。如果搭配语音克隆使用，日常聊天建议设为 20%–35%，避免刷屏并节省额度。
-              </p>
-            </div>
+            )}
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="flex items-center justify-between gap-3 rounded-xl border border-black/[0.06] px-3.5 py-3 dark:border-white/[0.08]">

@@ -26,7 +26,7 @@ Kenshio v2 是「单文件 SQLite 认知 DAG + 8 节点显式状态图 + 统一�
 - **双轨接入与多模态一等公民**：`PlatformManager` 解耦传输地址 `endpoint`（`<adapterId>:<chatType>:<targetId>`）与认知作用域 `scopeKey`（`<network>:group:<gid>` / `<network>:private:<uid>`），OneBot v11 与后续 Milky 共享 `qq:` 记忆域；`MediaVault` 以 `data/media/blobs/<2hex>/<sha256>.<ext>` 内容寻址共享底层字节，但 caption/OCR/ASR/审核/角色元数据严格按 `(sha256, scope_key)` 隔离。
 - **多协议模型路由与自愈**：`openai`（含 DeepSeek / 聚合反代 / `llama.cpp`）、`gemini`、`anthropic`、`ollama`；L1 端点元数据直采 → L2 启发式补全 → L3 运行时 400 Quirks 自愈；8 种任务角色（`chat` / `vision` / `distill` / `judge` / `coding` / `embed_text` / `embed_vision` / `asr`）+ 重试/Fallback。
 - **现代主控制台（React 19 + Vite 7 + Tailwind v4）**：运行态纯静态托管，默认端口 **`5340`**；一级工作台 `CognitiveView`（`react-force-graph` 记忆星图 / 纯 SVG 工作记忆 / `@xyflow/react` 流程）与 `MediaVaultView`（鉴权 Blob + `URL.createObjectURL`），另有受限沙箱扩展页。
-- **隔离执行 Sidecar（`ext-sandbox`）**：Python/Bash 只在断网、无密钥、限额的 `sandbox` 容器运行，且只共享 `data/workspaces`；图表/Excel/PDF 产物经 `outboundFiles`/`outboundImages` 直接发回聊天窗口。
+- **隔离执行（`ext-sandbox`）**：默认使用容器内的 Linux 沙箱运行 Python/Bash，也可配置独立 Sidecar。脚本断网、无密钥、限额，图表/Excel/PDF 产物可直接发回聊天窗口。
 - **本地插件目录管理**：插件源码直接放入 `plugins/`，WebUI 只负责发现、启停、配置与热重载；在线 GitHub 安装、`plugin-sources.json` 溯源与运行期 AST/typecheck 假沙箱已下线，代码准入统一由开发/CI 期的 `npm run check` 完成。
 - **7×24 守护**：外层 `boot.mjs` 以 Node `--permission` 拉起 Bot；连续崩溃自动进入 `KENSHIO_SAFE_MODE=1` 并按指数退避重启；核心升级通过替换镜像/容器完成，不再做进程内 A/B 热更新。
 - **评估驱动**：`src/eval/**` + `eval/**` 提供 80 场景脱敏语料、273 项检查基线、真实模型影子评估（`eval:shadow`）与趋势追踪（`eval:shadow:trend`）。
@@ -55,7 +55,7 @@ Kenshio v2 是「单文件 SQLite 认知 DAG + 8 节点显式状态图 + 统一�
 | `ext-persona-learn` | 群聊语料分层采样，生成人格候选并交给 `ext-persona-evolve` 审批 | — |
 | `ext-persona-evolve` | 人格受控区块的候选、审批、diff 与回滚（SQLite 事务化） | `PersonaCenterView` |
 | `ext-workspace` | 会话沙箱工作区：5 个非常驻工具（读写/列表/直接发文件/显式交稿 `present_artifact`）+ 路径穿越与符号链接防御 | — |
-| `ext-sandbox` | 断网 Sidecar 沙箱里跑 Python/Bash，生成图表/Excel/PDF 并直接发回聊天窗口 | — |
+| `ext-sandbox` | 在内置 Linux 沙箱或可选 Sidecar 中运行 Python/Bash，并将产物直接发回聊天窗口 | — |
 | `tool-help` | `/help` 能力目录（按插件分组、关键词过滤） | — |
 | `tool-ops` | `/reload` 插件热重载与 `/reboot` 整机优雅重启运维指令 | — |
 
@@ -103,16 +103,15 @@ KENSHIO_WEBUI_PASSWORD=your-admin-password npm start
 
 ### Docker 生产部署
 
-镜像提供 `slim`（默认，首次使用 bge-m3 时下载到 `data/models/`）与 `full`（内置 bge-m3-q8 权重）两种形态：
+默认启动一个 Bot 容器，内置隔离的 Python/Bash 执行器。Linux 首次部署使用以下三条命令。
 
 ```bash
-# Linux 上准备可写挂载目录。Compose 会自动创建引导状态和工作区命名卷。
 mkdir -p data plugins
 sudo chown -R 1000:1000 data plugins
-
-export KENSHIO_SANDBOX_TOKEN="$(openssl rand -hex 32)"
-docker compose up -d --build   # 默认构建 full，可设置 KENSHIO_BOT_TARGET=slim
+docker compose up -d --build
 ```
+
+在 `http://localhost:5340` 打开控制台，通过 `docker compose logs bot` 查看首次启动生成的密码。Compose 默认构建内置 bge-m3 权重和图表、文档解析库的 `full` 镜像。可将 `.env.example` 复制为 `.env`，设置 `KENSHIO_BOT_TARGET=slim` 按需下载权重，或设置 `INSTALL_SANDBOX_PY=false` 跳过图表和文档解析库。内置执行的 Linux 内核要求与可选 Sidecar 配置见 [容器部署指南](./docs/container.md)。
 
 本体 Release 打包（生成根级 `src/` + `public/` 的 ZIP 与 `release.json`）：
 

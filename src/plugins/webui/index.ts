@@ -79,6 +79,7 @@ const AUTH_DISABLED_SENSITIVE_READS: readonly RegExp[] = [
   /^\/api\/ext\/ext-maintenance\/backups\/[^/]+$/,
   /^\/api\/ext\/ext-maintenance\/diagnostics$/,
   /^\/api\/ext\/ext-knowledge-base\/(?:test-)?search$/,
+  /^\/api\/ext\/ext-persona-evolve\/personas$/,
   /^\/api\/ext\/ext-subagent\/background$/,
   /^\/api\/ext\/ext-webchat\/(?:file|sessions|stream\/[^/]+)$/,
   /^\/api\/media\/export$/,

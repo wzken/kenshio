@@ -1173,6 +1173,28 @@ export interface AuthService {
   isAdmin(event: UnifiedMessageEvent): boolean;
 }
 
+export interface SandboxResponse {
+  ok: boolean;
+  exitCode: number;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  changedFiles: Array<{ path: string; size: number }>;
+}
+
+export interface LocalSandboxRequest {
+  scopeHash: string;
+  language: 'python' | 'bash';
+  code: string;
+  timeoutSec: number;
+  signal: AbortSignal;
+}
+
+export interface LocalSandboxService {
+  available(): Promise<boolean>;
+  execute(request: LocalSandboxRequest): Promise<SandboxResponse>;
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     pipeline: PipelineService;
@@ -1184,6 +1206,7 @@ declare module '@deepseek-ai/cordis' {
     auth: AuthService;
     jobs: JobService;
     approval: ApprovalService;
+    readonly localSandbox: LocalSandboxService;
     governance: GovernanceService;
     /** 插件日志服务（`ctx.logger` 已被 Cordis 占用，故命名 `ctx.logs`） */
     logs: LoggerService;
@@ -1366,6 +1389,8 @@ export type SchemaField =
       options: string[];
       labels?: string[];
       default?: string;
+      /** Default for a missing field in an existing saved config. */
+      legacyDefault?: string;
       help?: string;
       group?: string;
     }

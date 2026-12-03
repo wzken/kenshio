@@ -115,6 +115,7 @@ describe('ledger schema initialization', () => {
       selected_tools: "'[]'",
       error_reply: "''",
       memory_mode: "'shared'",
+      is_default: '0',
     });
 
     const store = createPersonaStore(db);
@@ -127,12 +128,30 @@ describe('ledger schema initialization', () => {
       selectedTools: [],
       errorReply: '',
       memoryMode: 'shared',
+      isDefault: true,
       revision: 7,
       createdAt: 1,
       updatedAt: 2,
     });
     expect(() => db.prepare("UPDATE personas SET tool_mode = 'invalid' WHERE id = 'legacy'").run())
       .toThrow(/CHECK/);
+  });
+
+  it('backfills kenshio as the global default without overwriting later user selections', () => {
+    db = new Database(':memory:');
+    const personaDdl = LEDGER_DDL.find((statement) => statement.includes('CREATE TABLE IF NOT EXISTS personas'))!;
+    db.exec(personaDdl.replace(/^    is_default.*\n/m, ''));
+    db.exec(`INSERT INTO personas (id, name, body, created_at, updated_at) VALUES
+      ('older', 'Older', 'older body', 1, 1), ('kenshio', 'Kenshio', 'kenshio body', 2, 2)`);
+
+    initLedgerSchema(db);
+    const store = createPersonaStore(db);
+    expect(store.getDefault()?.id).toBe('kenshio');
+    expect(() => db.prepare("UPDATE personas SET is_default = 1 WHERE id = 'older'").run()).toThrow(/UNIQUE/);
+    store.setDefault('older');
+    initLedgerSchema(db);
+    expect(store.getDefault()?.id).toBe('older');
+    expect(store.get('kenshio')).toMatchObject({ body: 'kenshio body', isDefault: false });
   });
 
   it('preserves existing atom and core-block rows while creating independent brain partitions', () => {

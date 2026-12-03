@@ -15,8 +15,12 @@ export { snapshotToolEvent } from './engine/persona-resolve.ts';
 export type { RankedCandidate } from './plugins/storage-sqlite/segmenter.ts';
 export { isIpLiteral, isPrivateAddress, resolveHostAddresses } from './runtime/net-guard.ts';
 export { isToolSpillPath, resolveToolSpill } from './engine/tool-spill.ts';
+export { sandboxSidecarEndpoint, selectSandboxDriver, type SandboxDriverMode } from './runtime/sandbox-config.ts';
 
 export type {
+  LocalSandboxRequest,
+  LocalSandboxService,
+  SandboxResponse,
   ActionCard,
   ActionCardAction,
   ActorJobResult,

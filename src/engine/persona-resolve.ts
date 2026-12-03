@@ -25,7 +25,7 @@ export function snapshotToolEvent(event: UnifiedMessageEvent): {
 /**
  * 人格解析（turn-runner 与主动回复共用）。
  *
- * 优先级：decider 显式指定 → 会话绑定 → 内置默认人格 → 库内第一个人格 → 空表时幂等创建默认人格。
+ * 优先级：decider 显式指定 → 会话绑定 → 全局默认 → 栞汐 → 库内第一个人格。
  * 任何分支都必须返回一个真实存在的 persona id：`WorkingMemoryAssembler` 的段 1 不接受缺失人格。
  */
 
@@ -59,20 +59,6 @@ export interface PersonaResolver {
 
 export function createPersonaResolver(options: PersonaResolverOptions): PersonaResolver {
   const { personas } = options;
-  const defaultId = options.defaultPersonaId ?? DEFAULT_PERSONA_ID;
-
-  function ensureDefault(): string | undefined {
-    const existing = personas.get(defaultId);
-    if (existing) return existing.id;
-    if (personas.list().length > 0) return undefined;
-    const created = personas.create({
-      id: defaultId,
-      name: options.defaultPersonaName ?? DEFAULT_PERSONA_NAME,
-      body: options.defaultPersonaBody ?? DEFAULT_PERSONA_BODY,
-    });
-    options.log?.info(`已写入默认人格 ${created.id}`);
-    return created.id;
-  }
 
   return {
     resolve({ scopeKey, sessionId, preferredId }): string {
@@ -83,12 +69,15 @@ export function createPersonaResolver(options: PersonaResolverOptions): PersonaR
       const bound = personas.personaForSession(String(scopeKey))
         ?? (sessionId ? personas.personaForSession(sessionId) : undefined);
       if (bound) return bound.id;
-      const created = ensureDefault();
-      if (created) return created;
-      const first = personas.list()[0];
-      if (first) return first.id;
-      // 理论上不可达：ensureDefault 在空表时一定创建成功；保底仍返回默认 id。
-      return defaultId;
+      const fallback = personas.getDefault() ?? personas.get(DEFAULT_PERSONA_ID) ?? personas.list()[0];
+      if (fallback) return fallback.id;
+      const created = personas.create({
+        id: options.defaultPersonaId ?? DEFAULT_PERSONA_ID,
+        name: options.defaultPersonaName ?? DEFAULT_PERSONA_NAME,
+        body: options.defaultPersonaBody ?? DEFAULT_PERSONA_BODY,
+      });
+      options.log?.info(`已写入默认人格 ${created.id}`);
+      return created.id;
     },
   };
 }

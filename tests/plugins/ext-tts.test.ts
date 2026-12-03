@@ -7,8 +7,12 @@ import {
   type PipelineRequest,
   type PluginLogger,
   type ReplyContent,
+  type ToolSpec,
   type UnifiedMessageEvent,
 } from '../../src/contracts.ts';
+import { buildOneBotSendRequest } from '../../src/plugins/adapter-onebot/send.ts';
+import { fillSchemaDefaults } from '../../src/plugins/webui/plugin-utils.ts';
+import { createFakeLlm, createLiveHarness, privateEvent } from '../engine/live-harness.ts';
 import * as webchat from '../../plugins/ext-webchat/index.ts';
 import * as extTts from '../../plugins/ext-tts.ts';
 
@@ -27,6 +31,13 @@ function makeDataDir(): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-tts-'));
   tempDirs.push(dir);
   return dir;
+}
+
+function mockWebui(ctx: Context): void {
+  ctx.provide('webui', {
+    registerPage() { return () => {}; },
+    registerRoute() { return () => {}; },
+  } as never);
 }
 
 function makeEvent(overrides: Partial<UnifiedMessageEvent> = {}): UnifiedMessageEvent {
@@ -67,6 +78,13 @@ async function createTtsEnv(config: Record<string, unknown> = {}) {
     payload?: unknown;
   }) => unknown>();
   const warnings: string[] = [];
+  const tools = new Map<string, ToolSpec>();
+  ctx.provide('pipeline', {
+    registerTool(tool: ToolSpec) {
+      tools.set(tool.name, tool);
+      return () => { tools.delete(tool.name); };
+    },
+  } as never);
   const logger: PluginLogger = {
     level: 'debug',
     debug() {},
@@ -96,15 +114,15 @@ async function createTtsEnv(config: Record<string, unknown> = {}) {
   } as never);
   const pluginScope = await ctx.plugin(
     { name: extTts.name, inject: extTts.inject, apply: extTts.apply },
-    {
+    fillSchemaDefaults(extTts.schema, {
       enabled: true,
       baseUrl: 'https://8.8.8.8',
       apiKey: 'sk-test-secret-12345',
       ...config,
       __dataDir: dataDir,
-    },
+    }),
   );
-  return { ctx, dataDir, routes, warnings, pluginScope };
+  return { ctx, dataDir, routes, tools, warnings, pluginScope };
 }
 
 async function runAfterLlm(
@@ -130,6 +148,92 @@ function fakeAudioResponse(bytes: Uint8Array, status = 200): Response {
 }
 
 describe('ext-tts outbound speech', () => {
+  it('sets on-demand mode for a fresh install and preserves the automatic mode for existing configs', () => {
+    expect(fillSchemaDefaults(extTts.schema, undefined).mode).toBe('tool');
+    expect(fillSchemaDefaults(extTts.schema, { enabled: true }).mode).toBe('auto');
+    expect(fillSchemaDefaults(extTts.schema, { enabled: true, mode: 'tool' }).mode).toBe('tool');
+    expect(fillSchemaDefaults(extTts.schema, { enabled: true, mode: 'auto' }).mode).toBe('auto');
+  });
+
+  it('registers a non-resident speech tool, uses default and override voices, and never auto-synthesizes in tool mode', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => fakeAudioResponse(Uint8Array.from([1, 2])));
+    vi.stubGlobal('fetch', fetchMock);
+    const env = await createTtsEnv({ mode: 'tool', voice: 'nova', triggerProbability: 0, maxChars: 20 });
+    try {
+      const tool = env.tools.get('tts_speak')!;
+      expect(tool).toMatchObject({ resident: false, triggers: expect.arrayContaining(['发语音', '读给我听', '用语音回复']) });
+      expect(await runAfterLlm(env.ctx, 'plain reply')).toBe('plain reply');
+      const call = { signal: new AbortController().signal };
+      await expect(tool.execute({ text: '```text\nsymbols\n```' }, call)).rejects.toThrow('不能为空');
+      await expect(tool.execute({ text: 'x'.repeat(21) }, call)).rejects.toThrow('maxChars');
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      const result = await tool.execute({ text: 'Hello **world**' }, call);
+      expect(result).toMatchObject({ text: 'Hello world', records: [expect.any(String)] });
+      expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1].body))).toMatchObject({ input: 'Hello world', voice: 'nova' });
+      await tool.execute({ text: 'Hi', voice: ' speech:clone ' }, call);
+      expect(JSON.parse(String(fetchMock.mock.calls[1]?.[1].body))).toMatchObject({ voice: 'speech:clone' });
+      expect(env.routes.get('GET /status')!({})).toMatchObject({ mode: 'tool' });
+    } finally {
+      await env.pluginScope.dispose();
+    }
+    expect(env.tools.size).toBe(0);
+  });
+
+  it('cancels an in-flight tool synthesis without caching a partial result', async () => {
+    const controller = new AbortController();
+    const env = await createTtsEnv({ mode: 'tool' });
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      controller.abort(new Error('已取消'));
+      expect(init.signal?.aborted).toBe(true);
+      return fakeAudioResponse(Uint8Array.from([1, 2]));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      await expect(env.tools.get('tts_speak')!.execute({ text: '你好' }, { signal: controller.signal })).rejects.toThrow('已取消');
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(fs.readdirSync(path.join(env.dataDir, 'cache', 'ext-tts'))).toEqual([]);
+    } finally {
+      await env.pluginScope.dispose();
+    }
+  });
+
+  it.each([true, false])('delivers one OneBot record through the live pipeline with dualOutput=%s', async (dualOutput) => {
+    const bytes = Uint8Array.from([0x49, 0x44, 0x33, 1, 2, 3]);
+    const fetchMock = vi.fn(async () => fakeAudioResponse(bytes));
+    vi.stubGlobal('fetch', fetchMock);
+    const llm = createFakeLlm({ reply: '你好' });
+    const h = await createLiveHarness({ llm });
+    mockWebui(h.ctx);
+    try {
+      await h.ctx.plugin(extTts, { enabled: true, baseUrl: 'https://8.8.8.8', mode: 'tool', dualOutput });
+      await h.send(privateEvent());
+      expect(llm.calls[0]?.tools?.some((tool) => tool.name === 'tts_speak')).toBeFalsy();
+      expect(fetchMock).not.toHaveBeenCalled();
+      const dataDir = path.join(h.root, 'data');
+      llm.controller.reply = '已经给你发了语音。';
+      llm.controller.toolCallsQueue.push([{ id: 'tts-1', name: 'tts_speak', args: { text: '你好，我来读给你听。' } }]);
+      await h.send(privateEvent({ text: '用语音回复' }));
+      expect(h.delivered).toHaveLength(2);
+      const delivered = h.delivered[1]!;
+      expect(delivered.adapterId).toBe('onebot');
+      expect(delivered.content).toMatchObject({ text: dualOutput ? '你好，我来读给你听。' : '', records: [expect.any(String)] });
+      expect(JSON.stringify(llm.calls)).not.toContain('ext-tts');
+      const request = buildOneBotSendRequest({
+        sessionId: 'private:u1',
+        content: delivered.content as ReplyContent,
+        mediaRoots: [path.join(dataDir, 'cache')],
+      });
+      const record = { type: 'record', data: { file: `base64://${Buffer.from(bytes).toString('base64')}` } };
+      expect(request).toEqual({ action: 'send_private_msg', params: {
+        user_id: 'u1',
+        message: dualOutput ? [{ type: 'text', data: { text: '你好，我来读给你听。' } }, record] : [record],
+      } });
+    } finally {
+      await h.close();
+    }
+  });
+
   it('calls the OpenAI-compatible endpoint, filters Markdown, caches a controlled audio file and reports status without secrets', async () => {
     const fetchMock = vi.fn(async () => fakeAudioResponse(Uint8Array.from([0x49, 0x44, 0x33, 1, 2, 3])));
     vi.stubGlobal('fetch', fetchMock);
@@ -156,6 +260,7 @@ describe('ext-tts outbound speech', () => {
     const status = env.routes.get('GET /status')!({}) as Record<string, unknown>;
     expect(status).toMatchObject({
       enabled: true,
+      mode: 'auto',
       provider: 'openai_compatible',
       model: 'tts-1',
       voice: 'nova',
@@ -167,6 +272,7 @@ describe('ext-tts outbound speech', () => {
     });
     expect(JSON.stringify(status)).not.toContain('sk-test-secret-12345');
     expect(JSON.stringify(status)).not.toContain('8.8.8.8');
+    expect(env.tools.size).toBe(0);
     await env.pluginScope.dispose();
   });
 
@@ -204,6 +310,20 @@ describe('ext-tts outbound speech', () => {
     expect(await runAfterLlm(zero.ctx, 'hello')).toBe('hello');
     expect(fetchMock).not.toHaveBeenCalled();
     await zero.pluginScope.dispose();
+  });
+
+  it('uses the configured probability in automatic mode', async () => {
+    const fetchMock = vi.fn(async () => fakeAudioResponse(Uint8Array.from([1])));
+    vi.stubGlobal('fetch', fetchMock);
+    const env = await createTtsEnv({ mode: 'auto', triggerProbability: 0.35 });
+    vi.spyOn(Math, 'random').mockReturnValueOnce(0.35).mockReturnValueOnce(0.34);
+    try {
+      expect(await runAfterLlm(env.ctx, 'hello')).toBe('hello');
+      expect(await runAfterLlm(env.ctx, 'hello')).toMatchObject({ records: [expect.any(String)] });
+      expect(fetchMock).toHaveBeenCalledOnce();
+    } finally {
+      await env.pluginScope.dispose();
+    }
   });
 
   it('rejects private endpoints by default and only allows configured private endpoints explicitly', async () => {
@@ -265,6 +385,7 @@ describe('ext-tts outbound speech', () => {
     const pages: Array<Record<string, unknown>> = [];
     const routes = new Map<string, (req: { body?: Record<string, unknown> }) => unknown>();
     const ctx = new Context();
+    ctx.provide('pipeline', {} as never);
     ctx.provide('webui', {
       registerPage(meta: Record<string, unknown>) { pages.push(meta); return () => {}; },
       registerRoute(_plugin: string, method: string, route: string, handler: (req: { body?: Record<string, unknown> }) => unknown) {
@@ -276,7 +397,7 @@ describe('ext-tts outbound speech', () => {
     } as never);
     const scope = await ctx.plugin(
       { name: extTts.name, inject: extTts.inject, apply: extTts.apply },
-      { enabled: true, baseUrl: 'https://8.8.8.8', triggerProbability: 0.35, __dataDir: makeDataDir() },
+      { enabled: true, mode: 'auto', baseUrl: 'https://8.8.8.8', triggerProbability: 0.35, __dataDir: makeDataDir() },
     );
     expect(pages).toContainEqual(expect.objectContaining({
       pluginName: 'ext-tts',
@@ -309,6 +430,7 @@ describe('ext-tts outbound speech', () => {
     fs.utimesSync(stale, old, old);
 
     const ctx = new Context();
+    ctx.provide('pipeline', {} as never);
     ctx.provide('webui', {
       registerPage() { return () => {}; },
       registerRoute() { return () => {}; },

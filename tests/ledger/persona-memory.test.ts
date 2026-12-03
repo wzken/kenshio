@@ -174,6 +174,7 @@ describe('Persona Memory 2.0 retrieval boundaries', () => {
     expect(assembler.assemble(frameInput(beta)).segments[2]!.text).not.toContain('alpha self core');
     expect(ledger.personas.deleteSelfMemory('alpha', own.id)).toBe(true);
     expect(ledger.getAtom(own.id)!.isActive).toBe(false);
+    ledger.personas.setDefault('beta');
     const deleted = createPersonaStore(db).delete('alpha');
     expect(deleted.ok).toBe(true);
     expect(db.prepare("SELECT COUNT(*) AS n FROM atoms WHERE scope_key = 'persona:alpha' AND is_active = 1").get()).toEqual({ n: 0 });

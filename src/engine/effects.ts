@@ -34,6 +34,7 @@ function textOf(content: OutboundMessage): string {
   if (content.segments?.length) return content.segments.join('');
   if (content.forwardNodes?.length) return content.forwardNodes.map((node) => node.text ?? '').join('\n');
   if (content.images?.length) return '[图片]';
+  if (content.records?.length) return '[语音]';
   return '';
 }
 

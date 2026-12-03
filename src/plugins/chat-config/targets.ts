@@ -178,6 +178,7 @@ export function createConfigTargets(ctx: Context, proactiveDefaults?: Partial<Pr
           : personas.get(turnPersonaContexts.get(event)?.personaId ?? '')
             ?? personas.personaForSession(scopeKeyOf(event))
             ?? personas.personaForSession(event.sessionId)
+            ?? personas.getDefault()
             ?? personas.get(DEFAULT_PERSONA_ID)
             ?? personas.list()[0];
         if (!persona) throw new ConfigInputError('角色不存在');

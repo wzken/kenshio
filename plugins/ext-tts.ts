@@ -16,12 +16,20 @@ import {
 } from '#kenshio/sdk';
 
 export const name = 'ext-tts';
-export const inject: string[] = ['webui'];
+export const inject: string[] = ['webui', 'pipeline'];
 
 export const schema: PluginConfigSchema = {
   title: '出站语音合成',
   fields: {
     enabled: { type: 'boolean', label: '启用出站 TTS', default: false },
+    mode: {
+      type: 'select',
+      label: '触发模式',
+      options: ['tool', 'auto'],
+      labels: ['按需语音（工具）', '自动语音（概率）'],
+      default: 'tool',
+      legacyDefault: 'auto',
+    },
     provider: {
       type: 'select',
       label: '服务协议',
@@ -43,7 +51,7 @@ export const schema: PluginConfigSchema = {
     dualOutput: { type: 'boolean', label: '同时发送文本与语音', default: true },
     triggerProbability: {
       type: 'number',
-      label: '语音触发概率（0..1，1 表示 100%）',
+      label: '自动模式触发概率（0..1，1 表示 100%）',
       default: 1,
       slider: { min: 0, max: 1, step: 0.05 },
     },
@@ -68,6 +76,7 @@ type TtsFormat = 'mp3' | 'wav' | 'opus';
 
 export interface TtsConfig {
   enabled: boolean;
+  mode: 'tool' | 'auto';
   provider: TtsProvider;
   baseUrl: string;
   allowPrivateEndpoint: boolean;
@@ -101,6 +110,7 @@ export function normalizeTtsConfig(raw: Record<string, unknown> = {}): TtsConfig
   const format: TtsFormat = raw.format === 'wav' || raw.format === 'opus' ? raw.format : 'mp3';
   return {
     enabled: raw.enabled === true,
+    mode: raw.mode === 'tool' ? 'tool' : 'auto',
     provider,
     baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : '',
     allowPrivateEndpoint: raw.allowPrivateEndpoint === true,
@@ -310,9 +320,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const synthesize = async (
     text: string,
     overrides?: { voice?: string; model?: string; format?: TtsFormat },
+    signal?: AbortSignal,
   ): Promise<{ bytes: Uint8Array; mimeType: string }> => {
     if (!configured) throw new Error('TTS 未启用或未配置 baseUrl');
+    signal?.throwIfAborted();
     const baseUrl = await validateTtsEndpoint(cfg.baseUrl, cfg.allowPrivateEndpoint);
+    signal?.throwIfAborted();
     const voice = overrides?.voice?.trim() ? overrides.voice.trim().slice(0, 160) : cfg.voice;
     const model = overrides?.model?.trim() ? overrides.model.trim().slice(0, 160) : cfg.model;
     const format: TtsFormat = overrides?.format === 'wav' || overrides?.format === 'opus' || overrides?.format === 'mp3'
@@ -333,7 +346,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         method: 'POST',
         headers,
         body: JSON.stringify(body),
-        signal: controller.signal,
+        signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
         redirect: 'error',
       });
       if (!response.ok) throw new Error(`TTS 服务返回 HTTP ${response.status}`);
@@ -345,8 +358,44 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
   };
 
+  if (configured && cfg.mode === 'tool') {
+    const disposeTool = ctx.pipeline.registerTool({
+      name: 'tts_speak',
+      description: '当用户希望听到语音时，将给定文本合成为一条语音消息发送到当前会话。可以使用配置中的默认音色或指定音色 ID。语音会随本轮回复自动发送。',
+      resident: false,
+      triggers: ['发语音', '读给我听', '用语音回复', '语音', '朗读', '念给我', '读给我', '用声音', 'tts', 'read aloud', 'voice message', 'say it aloud', 'speak'],
+      timeoutMs: cfg.timeoutMs,
+      parameters: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: '要朗读的文本。', maxLength: cfg.maxChars },
+          voice: { type: 'string', description: '可选音色 ID。留空时使用已配置的默认音色。', maxLength: 160 },
+        },
+        required: ['text'],
+        additionalProperties: false,
+      },
+      async execute(args, { signal }) {
+        const text = cleanTtsText(typeof args?.text === 'string' ? args.text : '', cfg.filterMarkdown);
+        if (!text) throw new Error('text 不能为空或仅包含代码块/Markdown');
+        if (text.length > cfg.maxChars) throw new Error(`text 超过 maxChars（${cfg.maxChars}）`);
+        const voice = typeof args.voice === 'string' ? args.voice : undefined;
+        try {
+          const audio = await synthesize(text, { voice }, signal);
+          signal.throwIfAborted();
+          return {
+            ...(cfg.dualOutput ? { text } : {}),
+            records: [writeAudioCache(dataDir, audio.bytes, cfg.format)],
+          };
+        } catch (error) {
+          throw new Error(`TTS 合成失败：${redactTtsError(error, cfg.apiKey)}`);
+        }
+      },
+    });
+    ctx.effect(() => disposeTool);
+  }
+
   ctx.on('bot/after-llm', async (req: PipelineRequest, reply: ReplyContent) => {
-    if (!configured || shouldSkipReply(reply, req.event)) return undefined;
+    if (!configured || cfg.mode !== 'auto' || shouldSkipReply(reply, req.event)) return undefined;
     if (cfg.triggerProbability <= 0 || Math.random() >= cfg.triggerProbability) return undefined;
     const text = cleanTtsText(textOfReply(reply), cfg.filterMarkdown);
     if (!text || text.length > cfg.maxChars) return undefined;
@@ -356,7 +405,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       const base = replyBase(reply);
       return {
         ...base,
-        text: cfg.dualOutput ? String(base.text ?? '') : '',
+        ...(!cfg.dualOutput ? { text: '', segments: undefined, segmentDelaysMs: undefined } : {}),
         records: [filePath],
       };
     } catch (error) {
@@ -375,6 +424,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   ctx.webui.registerRoute(name, 'GET', '/status', () => ({
     enabled: cfg.enabled,
+    mode: cfg.mode,
     provider: cfg.provider,
     model: cfg.model,
     voice: cfg.voice,

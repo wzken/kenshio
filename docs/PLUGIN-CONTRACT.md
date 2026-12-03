@@ -33,6 +33,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
 | 服务 | 成员 | 签名 |
 | :--- | :--- | :--- |
+| LocalSandboxService | available | available(): Promise<boolean>; |
+| LocalSandboxService | execute | execute(request: LocalSandboxRequest): Promise<SandboxResponse>; |
 | ApprovalService | request | request(req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalOutcome>; |
 | ApprovalService | listPending | listPending(): PendingApproval[]; |
 | ApprovalService | registerProposal | registerProposal(input: ApprovalProposalInput): ApprovalProposalRegistration; |
@@ -215,6 +217,9 @@ ctx.pipeline.registerTool({
 | PluginJsonStore | interface | export interface PluginJsonStore<T> { readonly filePath: string; load(): T; save(value: T): void; update(mutator: (current: T) => T): T; } |
 | PluginJsonStoreOptions | interface | export interface PluginJsonStoreOptions<T> { /** 文件不存在或内容不可用时返回的新值；每次都会重新调用并做深拷贝。 */ defaultValue: () => T; /** 可选的结构校验；失败时退回 `defaultValue()`。 */ validate?: (v |
 | RankedCandidate | interface | export interface RankedCandidate { id: number; score?: number; } |
+| SandboxDriverMode | type | export type SandboxDriverMode = 'auto' \| 'local' \| 'sidecar'; |
+| LocalSandboxRequest | interface | export interface LocalSandboxRequest { scopeHash: string; language: 'python' \| 'bash'; code: string; timeoutSec: number; signal: AbortSignal; } |
+| SandboxResponse | interface | export interface SandboxResponse { ok: boolean; exitCode: number; timedOut: boolean; stdout: string; stderr: string; changedFiles: Array<{ path: string; size: n |
 | ActionCard | interface | export interface ActionCard { title: string; description?: string; actions: ActionCardAction[]; } |
 | ActionCardAction | type | export type ActionCardAction = \| { label: string; kind: 'prompt'; prompt: string } \| { label: string; kind: 'navigate'; route: string } \| { label: string; kind: |
 | ActorJobResult | interface | export interface ActorJobResult { ids: readonly string[]; status: ActorJobStatus; error?: string; startedAt: number; finishedAt: number; } |
@@ -309,10 +314,10 @@ ctx.pipeline.registerTool({
 | PersonaEvolutionInput | interface | export interface PersonaEvolutionInput { personaId: string; proposedBody: string; rationale?: string; baseRevision?: number; } |
 | PersonaEvolutionRecord | interface | export interface PersonaEvolutionRecord { id: string; personaId: string; /** 受控演化区块：只允许 IRIS_EVOLUTION。 */ block: 'IRIS_EVOLUTION'; status: 'pending' \| 'approve |
 | PersonaPatch | interface | export interface PersonaPatch { memoryMode?: PersonaMemoryMode; name?: string; body?: string; beginDialogs?: readonly ChatMessage[]; toolMode?: PersonaToolMode; |
-| PersonaRecord | interface | export interface PersonaRecord { id: string; name: string; /** 人格正文（对应 v1 systemPrompt）。 */ body: string; memoryMode: PersonaMemoryMode; beginDialogs: ChatMessa |
+| PersonaRecord | interface | export interface PersonaRecord { id: string; name: string; isDefault: boolean; /** 人格正文（对应 v1 systemPrompt）。 */ body: string; memoryMode: PersonaMemoryMode; beg |
 | PersonaMemoryMode | type | export type PersonaMemoryMode = 'shared' \| 'persona'; |
 | PersonaContext | interface | export interface PersonaContext { personaId: string; memoryMode: PersonaMemoryMode; } |
-| PersonaStore | interface | export interface PersonaStore { create(input: PersonaCreateInput): PersonaRecord; get(id: string): PersonaRecord \| undefined; list(): PersonaRecord[]; update(id |
+| PersonaStore | interface | export interface PersonaStore { create(input: PersonaCreateInput): PersonaRecord; get(id: string): PersonaRecord \| undefined; list(): PersonaRecord[]; getDefaul |
 | PersonaToolMode | type | export type PersonaToolMode = 'all' \| 'selected' \| 'none'; |
 | PipelineRequest | interface | export interface PipelineRequest { event: UnifiedMessageEvent; decision: Decision; contextSlots: Record<string, string>; tools: ToolSpec[]; history: ChatMessage |
 | PipelineRuntimeConfig | interface | export interface PipelineRuntimeConfig { /** 钩子/守卫/回合规则的统一超时（毫秒）。 */ hookTimeoutMs: number; /** 无权限指令是否回一句提示。 */ noPermissionReply: boolean; /** v2 SafetyGate 拦 |

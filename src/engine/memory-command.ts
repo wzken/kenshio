@@ -76,7 +76,7 @@ function formatOverview(overview: LedgerScopeOverview): string {
     `📚 记忆概览（${overview.scopeKey}）`,
     `活跃事实：${overview.activeClaims} · 总原子：${overview.totalAtoms}`,
     `向量回填：${coverage}`,
-    `核心块：${overview.coreBlocks} · 已绑定人格：${overview.persona ? `${overview.persona.name}（${overview.persona.id}）` : '未绑定'}`,
+    `核心块：${overview.coreBlocks} · 当前人格：${overview.persona ? `${overview.persona.name}（${overview.persona.id}）` : '未配置'}`,
   ].join('\n');
 }
 

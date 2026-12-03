@@ -67,14 +67,31 @@ describe('LEDGER-05 共用大脑与人格事务', () => {
     expect(link).toEqual({ scope_key: 'qq:group:100', visibility: 'group_shared' });
   });
 
-  it('保护内置默认人格与最后一个隐式默认人格，即使强制也不删除', () => {
+  it('保护当前默认人格，切换后可删除栞汐，并始终保留一个角色', () => {
     db = openLedgerDb();
     const store = createPersonaStore(db);
-    store.create({ id: 'custom', name: '自定义', body: '正文' });
-    expect(store.delete('custom', { force: true })).toMatchObject({ ok: false, code: 'last_persona', error: expect.stringContaining('最后一个') });
     store.create({ id: 'kenshio', name: '栞汐', body: '默认' });
+    store.create({ id: 'custom', name: '自定义', body: '正文' });
     expect(store.delete('kenshio', { force: true })).toMatchObject({ ok: false, code: 'default_persona' });
-    expect(store.list()).toHaveLength(2);
+    expect(store.setDefault('custom')).toMatchObject({ id: 'custom', isDefault: true, revision: 1 });
+    expect(store.get('kenshio')?.isDefault).toBe(false);
+    expect(store.delete('kenshio').ok).toBe(true);
+    expect(store.delete('custom', { force: true })).toMatchObject({ ok: false, code: 'default_persona' });
+    expect(store.list()).toEqual([store.getDefault()]);
+  });
+
+  it('首次创建即为默认，切换失败后保留之前的默认人格', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    const original = store.create({ id: 'custom', name: '自定义', body: '正文' });
+    expect(original.isDefault).toBe(true);
+    expect(store.create({ id: 'kenshio', name: '栞汐', body: '正文' }).isDefault).toBe(false);
+    expect(() => store.setDefault('missing')).toThrow('persona not found');
+    expect(store.setDefault('custom')).toEqual(original);
+    db.exec(`CREATE TRIGGER reject_test_default BEFORE UPDATE OF is_default ON personas
+      WHEN NEW.id = 'kenshio' AND NEW.is_default = 1 BEGIN SELECT RAISE(ABORT, 'cannot switch'); END`);
+    expect(() => store.setDefault('kenshio')).toThrow('cannot switch');
+    expect(store.getDefault()).toEqual(original);
   });
 
   it('默认拒绝删除已绑定人格并报告全部受影响会话', () => {

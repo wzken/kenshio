@@ -199,6 +199,17 @@ describe('LIVE /记忆 kernel command', () => {
     expect(ledger.getAtom(atom.id)?.isActive).toBe(true);
   });
 
+  it('writes to the isolated global default when the session has no persona binding', async () => {
+    const h = await harness();
+    const ledger = h.ctx.get('cognitive')!;
+    ledger.personas.create({ id: 'kenshio', name: '栞汐', body: 'Shared persona' });
+    ledger.personas.create({ id: 'global', name: '默认角色', body: 'Default persona', memoryMode: 'persona' });
+    ledger.personas.setDefault('global');
+    expect(await command(h, '/记忆 记 默认角色喜欢喝茶')).toContain('已记住');
+    const atom = atomRows(h.db, 'qq:group:100').find((row) => row.content === '默认角色喜欢喝茶')!;
+    expect(ledger.getAtom(atom.id)?.personaId).toBe('global');
+  });
+
   it('passes the resolved isolated persona to manual distillation', async () => {
     const h = await harness();
     const ledger = h.ctx.get('cognitive')!;

@@ -21,7 +21,7 @@ import type { Database } from 'better-sqlite3';
  */
 
 /** 账本结构版本（写入 ledger_meta，用于未来的结构演进；与 CONTRACT_VERSION 独立）。 */
-export const LEDGER_SCHEMA_VERSION = 6;
+export const LEDGER_SCHEMA_VERSION = 7;
 
 /** 必须存在的普通表（不含 FTS5 虚表）。 */
 export const LEDGER_TABLES = [
@@ -276,6 +276,7 @@ export const LEDGER_DDL: readonly string[] = [
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     body TEXT NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1)),
     memory_mode TEXT NOT NULL DEFAULT 'shared' CHECK (memory_mode IN ('shared', 'persona')),
     begin_dialogs TEXT NOT NULL DEFAULT '[]',
     tool_mode TEXT NOT NULL DEFAULT 'all' CHECK (tool_mode IN ('all', 'selected', 'none')),
@@ -468,6 +469,7 @@ const ADDITIVE_COLUMNS: readonly { table: string; column: string; ddl: string }[
   },
   { table: 'personas', column: 'selected_tools', ddl: "TEXT NOT NULL DEFAULT '[]'" },
   { table: 'personas', column: 'error_reply', ddl: "TEXT NOT NULL DEFAULT ''" },
+  { table: 'personas', column: 'is_default', ddl: 'INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1))' },
 ];
 
 function applyAdditiveColumns(db: Database): void {
@@ -506,6 +508,14 @@ export function initLedgerSchema(db: Database, now: number = Date.now()): void {
       if (trimmed) db.exec(trimmed);
     }
     applyAdditiveColumns(db);
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_personas_default ON personas (is_default) WHERE is_default = 1;
+      UPDATE personas SET is_default = 1
+      WHERE NOT EXISTS (SELECT 1 FROM personas WHERE is_default = 1)
+        AND id = (
+          SELECT id FROM personas ORDER BY (id = 'kenshio') DESC, created_at ASC, id ASC LIMIT 1
+        );
+    `);
     const coreColumns = db.prepare('PRAGMA table_info(core_blocks)').all() as Array<{ name: string; pk: number }>;
     if (coreColumns.some((column) => column.pk > 0)) {
       db.exec(`
@@ -549,7 +559,7 @@ export function initLedgerSchema(db: Database, now: number = Date.now()): void {
     db.prepare(
       `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
        VALUES (?, ?, ?)`,
-    ).run(LEDGER_SCHEMA_VERSION, 'scoped_message_identity', now);
+    ).run(LEDGER_SCHEMA_VERSION, 'global_persona_default', now);
     // storage-sqlite 在 ledger 初始化之前就要能拒绝高版本库，因此在它自己的 meta 表同步一份版本。
     try {
       db.prepare(

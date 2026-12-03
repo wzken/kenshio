@@ -36,23 +36,64 @@ describe('人格删除路由', () => {
     } as never);
     await ctx.plugin(evolvePlugin, { __dataDir: dir });
     cleanups.push(() => ctx.root.fiber.dispose());
-    const remove = async (req: WebuiRequest) => {
+    const call = async (route: string, req: WebuiRequest) => {
       let status = 200;
       let body: unknown;
-      const result = await routes.get('DELETE /personas/:id')!(req, {
+      const result = await routes.get(route)!(req, {
         writeHead(code) { status = code; },
         end(chunk) { body = JSON.parse(String(chunk)); },
       });
       return { status, body: body ?? result };
     };
-    return { db, personas, routes, remove };
+    return { db, personas, routes, call, remove: (req: WebuiRequest) => call('DELETE /personas/:id', req) };
   }
 
-  it('内置人格返回 409，空 ID 返回 400，不存在人格返回 404', async () => {
+  it('默认人格返回 409，空 ID 返回 400，不存在人格返回 404', async () => {
     const { remove } = await setup();
     expect(await remove({ params: { id: 'kenshio' }, query: { force: '1' } })).toMatchObject({ status: 409, body: { ok: false, code: 'default_persona', error: expect.any(String) } });
     expect(await remove({ params: {} })).toMatchObject({ status: 400, body: { code: 'invalid_id' } });
     expect(await remove({ params: { id: 'missing' } })).toMatchObject({ status: 404, body: { code: 'not_found' } });
+  });
+
+  it('列出并切换全局默认，切换后可以删除栞汐', async () => {
+    const { call, remove } = await setup();
+    const route = 'POST /personas/:id/default';
+    expect(await call(route, { params: { id: 'not/valid' } })).toMatchObject({ status: 400 });
+    expect(await call(route, { params: { id: 'missing' } })).toMatchObject({ status: 404 });
+    expect(await call(route, { params: { id: 'custom' } })).toMatchObject({
+      status: 200, body: { ok: true, defaultPersonaId: 'custom', persona: { isDefault: true } },
+    });
+    expect(await call('GET /personas', {})).toMatchObject({ body: {
+      defaultPersonaId: 'custom', personas: expect.arrayContaining([
+        expect.objectContaining({ id: 'kenshio', isDefault: false }),
+        expect.objectContaining({ id: 'custom', isDefault: true }),
+      ]),
+    } });
+    expect(await remove({ params: { id: 'kenshio' } })).toMatchObject({ status: 200 });
+    expect(await remove({ params: { id: 'custom' }, query: { force: '1' } })).toMatchObject({ status: 409 });
+  });
+
+  it('列出 SQLite 中的会话绑定，解绑时验证 ID 并且只移除指定的绑定', async () => {
+    const { personas, call } = await setup();
+    personas.bindSession('qq:group:1', 'custom');
+    personas.bindSession('qq:group:2', 'custom');
+    personas.bindSession('group:3', 'custom');
+    expect(await call('GET /personas', {})).toMatchObject({ body: { bindings: expect.arrayContaining([
+      { scopeKey: 'qq:group:1', personaId: 'custom', boundAt: expect.any(Number) },
+      { scopeKey: 'group:3', personaId: 'custom', boundAt: expect.any(Number) },
+    ]) } });
+
+    const route = 'POST /personas/unbind';
+    const scopeKey = 'qq:group:1';
+    expect(await call(route, { body: { scopeKey: 'persona:custom', personaId: 'custom' } })).toMatchObject({ status: 400 });
+    expect(await call(route, { body: { scopeKey } })).toMatchObject({ status: 400 });
+    personas.bindSession(scopeKey, 'kenshio');
+    expect(await call(route, { body: { scopeKey, personaId: 'custom' } })).toMatchObject({ status: 404 });
+    expect(personas.personaForSession(scopeKey)?.id).toBe('kenshio');
+    expect(await call(route, { body: { scopeKey, personaId: 'kenshio' } })).toMatchObject({ status: 200, body: { ok: true, scopeKey } });
+    expect(await call(route, { body: { scopeKey: 'group:3', personaId: 'custom' } })).toMatchObject({ status: 200 });
+    expect(personas.personaForSession(scopeKey)).toBeUndefined();
+    expect(personas.personaForSession('qq:group:2')?.id).toBe('custom');
   });
 
   it('绑定会话默认返回 409 与受影响数量', async () => {

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  SAFE_SCOPE_KEY_RE,
   pluginLogger,
   writeJsonAtomic,
   type Context,
@@ -32,12 +33,8 @@ type PersonaDeletionStore = PersonaStore & {
     | { ok: false; code: string; error: string; affectedSessions: number };
 };
 
-interface PersonaBinding {
-  scopeKey: string;
-  personaId: string;
-  boundAt: number;
-  boundBy: string;
-}
+const PERSONA_ID_RE = /^[a-zA-Z0-9_.-]{1,64}$/;
+const LEGACY_PERSONA_SESSION_RE = /^(?:group|private):[A-Za-z0-9_.:@-]+$/;
 
 interface ToolSource {
   id: string;
@@ -135,11 +132,8 @@ export function proposeCognitive(
     maxBlockChars: number;
   },
 ): string {
-  const personas = store.list();
-  if (personas.length === 0) return '还没创建过人格（请先在「人格设定」页保存一个人格）。';
-
-  const persona = input.personaId ? store.get(input.personaId) : personas[0]!;
-  if (!persona) return `找不到人格 ${input.personaId ?? ''}。`;
+  const persona = input.personaId ? store.get(input.personaId) : store.getDefault();
+  if (!persona) return input.personaId ? `找不到人格 ${input.personaId}。` : '还没有默认角色。';
 
   const block = String(input.block ?? '').trim();
   if (!block) return '候选内容为空。';
@@ -247,10 +241,8 @@ function proposalRecord(
   store: PersonaStore,
   input: { personaId?: string; block: string; goal?: string; maxBlockChars: number },
 ): { ok: true; record: import('#kenshio/sdk').PersonaEvolutionRecord } | { ok: false; error: string } {
-  const personas = store.list();
-  if (personas.length === 0) return { ok: false, error: '还没有创建过人格，请先在「人格设定」保存一个人格。' };
-  const persona = input.personaId ? store.get(input.personaId) : personas[0]!;
-  if (!persona) return { ok: false, error: `找不到人格 ${input.personaId ?? ''}。` };
+  const persona = input.personaId ? store.get(input.personaId) : store.getDefault();
+  if (!persona) return { ok: false, error: input.personaId ? `找不到人格 ${input.personaId}。` : '还没有默认角色。' };
   const block = String(input.block ?? '').trim();
   if (!block) return { ok: false, error: '候选内容不能为空。' };
   if (block.length > input.maxBlockChars) return { ok: false, error: `候选内容过长（${block.length} > ${input.maxBlockChars}），请压缩。` };
@@ -286,9 +278,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     'ext-persona-evolve',
   );
   const snapshotsFile = path.join(storeDir, 'evolution-snapshots.json');
-  const bindingsFile = path.join(storeDir, 'persona-bindings.json');
   let snapshots: EvolutionSnapshot[] = [];
-  let bindings: PersonaBinding[] = [];
   try {
     const raw = JSON.parse(fs.readFileSync(snapshotsFile, 'utf8')) as unknown;
     if (Array.isArray(raw)) {
@@ -297,28 +287,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         && typeof (item as EvolutionSnapshot).personaId === 'string')).slice(-200);
     }
   } catch { /* first run */ }
-  try {
-    const raw = JSON.parse(fs.readFileSync(bindingsFile, 'utf8')) as unknown;
-    if (Array.isArray(raw)) {
-      bindings = raw.filter((item): item is PersonaBinding => Boolean(item && typeof item === 'object'
-        && typeof (item as PersonaBinding).scopeKey === 'string'
-        && typeof (item as PersonaBinding).personaId === 'string')).slice(-500);
-    }
-  } catch { /* first run */ }
   const saveSnapshots = (): void => {
     try {
       fs.mkdirSync(storeDir, { recursive: true });
       writeJsonAtomic(snapshotsFile, snapshots.slice(-200));
     } catch (error) {
       log.error('保存人格演化快照失败', error);
-    }
-  };
-  const saveBindings = (): void => {
-    try {
-      fs.mkdirSync(storeDir, { recursive: true });
-      writeJsonAtomic(bindingsFile, bindings.slice(-500));
-    } catch (error) {
-      log.error('保存人格绑定失败', error);
     }
   };
   const rememberSnapshot = (evolution: PersonaEvolutionRecord, before: PersonaRecord | undefined, decidedBy: string): void => {
@@ -335,12 +309,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     });
     if (snapshots.length > 200) snapshots.splice(0, snapshots.length - 200);
     saveSnapshots();
-  };
-  const rememberBinding = (scopeKey: string, personaId: string, boundBy: string): void => {
-    bindings = bindings.filter((item) => item.scopeKey !== scopeKey);
-    bindings.push({ scopeKey, personaId, boundAt: Date.now(), boundBy });
-    if (bindings.length > 500) bindings.splice(0, bindings.length - 500);
-    saveBindings();
   };
 
   const tools: ToolSpec[] = [
@@ -592,11 +560,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (!personaStore) return { ok: false, error: '人格仓库未就绪。' };
     const scopeKey = typeof req.query?.scopeKey === 'string' ? req.query.scopeKey : '';
     const bound = scopeKey ? personaStore.personaForSession(scopeKey) : undefined;
+    const personas = personaStore.list();
     return {
       ok: true,
-      personas: personaStore.list(),
+      personas,
+      defaultPersonaId: personas.find((persona) => persona.isDefault)?.id ?? null,
       toolSources: personaToolSources(ctx),
-      bindings,
+      bindings: personaStore.listBindings(),
       ...(scopeKey ? { scopeKey, boundPersona: bound ? { id: bound.id, name: bound.name } : null } : {}),
     };
   });
@@ -610,7 +580,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const text = String(body.body ?? '');
     if (!name || name.length > 64) return { ok: false, error: '人格名称不能为空且不超过 64 字。' };
     if (!text.trim() || text.length > 200_000) return { ok: false, error: '人格正文不能为空且不超过 200000 字。' };
-    if (id && !/^[a-zA-Z0-9_.-]{1,64}$/.test(id)) return { ok: false, error: '人格 ID 只允许字母/数字/._-（1–64 字）。' };
+    if (id && !PERSONA_ID_RE.test(id)) return { ok: false, error: '人格 ID 只允许字母/数字/._-（1–64 字）。' };
     const settings: Pick<Partial<PersonaRecord>, 'memoryMode' | 'toolMode' | 'selectedTools' | 'errorReply' | 'beginDialogs'> = {};
     if (body.memoryMode !== undefined) {
       if (body.memoryMode !== 'shared' && body.memoryMode !== 'persona') {
@@ -666,11 +636,21 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   route('POST', '/personas', savePersona);
   route('PUT', '/personas', (req, res) => {
     const id = req.body?.id;
-    if (typeof id !== 'string' || !/^[a-zA-Z0-9_.-]{1,64}$/.test(id)) {
+    if (typeof id !== 'string' || !PERSONA_ID_RE.test(id)) {
       return rejectRequest(res, 400, '人格 ID 格式非法。');
     }
     if (!store()?.get(id)) return rejectRequest(res, 404, '人格不存在。');
     return savePersona(req, res);
+  });
+
+  route('POST', '/personas/:id/default', (req, res) => {
+    const id = req.params?.id;
+    if (typeof id !== 'string' || !PERSONA_ID_RE.test(id)) return rejectRequest(res, 400, '人格 ID 格式非法。');
+    const personaStore = store();
+    if (!personaStore) return rejectRequest(res, 503, '人格仓库未就绪。');
+    if (!personaStore.get(id)) return rejectRequest(res, 404, '人格不存在。');
+    const persona = personaStore.setDefault(id);
+    return { ok: true, defaultPersonaId: persona.id, persona };
   });
 
   route('GET', '/personas/:id/memories', (req, res) => {
@@ -749,9 +729,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
     const result = personaStore.delete(id, { force: queryForce === '1' || bodyForce === true });
     if (!result.ok) return reject(result.code === 'not_found' ? 404 : result.code === 'invalid_id' ? 400 : 409, result);
-    bindings = bindings.filter((binding) => binding.personaId !== id);
     snapshots = snapshots.filter((snapshot) => snapshot.personaId !== id);
-    saveBindings();
     saveSnapshots();
     return { ...result, message: `已删除人格，解绑 ${result.affectedSessions} 个会话并删除 ${result.deletedEvolutions} 条演化记录。` };
   });
@@ -761,17 +739,28 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (!personaStore) return { ok: false, error: '人格仓库未就绪。' };
     const scopeKey = String(req.body?.scopeKey ?? '').trim();
     const personaId = String(req.body?.personaId ?? '').trim();
-    if (!/^[A-Za-z0-9_-]+:(?:group|private):[A-Za-z0-9_.:@-]+$/.test(scopeKey)) {
+    if (!SAFE_SCOPE_KEY_RE.test(scopeKey)) {
       return { ok: false, error: 'scopeKey 格式非法，例如 qq:group:123。' };
     }
     if (!personaStore.get(personaId)) return { ok: false, error: `找不到人格 ${personaId}。` };
     try {
       personaStore.bindSession(scopeKey, personaId);
-      rememberBinding(scopeKey, personaId, String(req.body?.boundBy ?? 'webui').slice(0, 80));
       return { ok: true, scopeKey, personaId };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : '绑定人格失败，请稍后重试。' };
     }
+  });
+
+  route('POST', '/personas/unbind', (req, res) => {
+    const { scopeKey, personaId } = req.body ?? {};
+    if (typeof scopeKey !== 'string' || (!SAFE_SCOPE_KEY_RE.test(scopeKey) && !LEGACY_PERSONA_SESSION_RE.test(scopeKey))) {
+      return rejectRequest(res, 400, '会话键格式非法。');
+    }
+    if (typeof personaId !== 'string' || !PERSONA_ID_RE.test(personaId)) return rejectRequest(res, 400, '人格 ID 格式非法。');
+    const personaStore = store();
+    if (!personaStore) return rejectRequest(res, 503, '人格仓库未就绪。');
+    if (!personaStore.unbindSession(scopeKey, personaId)) return rejectRequest(res, 404, '会话绑定不存在或已变更。');
+    return { ok: true, scopeKey };
   });
 
   route('POST', '/proposals/:id/rollback', (req) => {

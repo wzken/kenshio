@@ -168,6 +168,15 @@ describe('lifecycle plugin & Node --permission sandbox', () => {
     expect(res.stdout).toContain('Kenshio started (safeMode=true)');
   });
 
+  it('grants process creation for the opted-in Linux runner only', () => {
+    expect(buildChildArgs(ROOT_DIR, {}, 'linux')).not.toContain('--allow-child-process');
+    const env = { KENSHIO_LOCAL_SANDBOX: '1' };
+    expect(buildChildArgs(ROOT_DIR, env, 'win32')).not.toContain('--allow-child-process');
+    expect(buildChildArgs(ROOT_DIR, env, 'linux')).toEqual(expect.arrayContaining([
+      '--permission', '--allow-child-process', '--allow-fs-read=/opt/sandbox/runner.py',
+    ]));
+  });
+
   it('shares shutdownPromise on concurrent exits and isolates failing shutdown hooks (P1-4)', async () => {
     const dir = makeTempRoot();
     const dataDir = path.join(dir, 'data');

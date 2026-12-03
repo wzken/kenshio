@@ -305,7 +305,9 @@ function degradeContent(
   if (hasRichContent(content) && !capabilities.richSegments) {
     for (const url of content.images ?? []) append(url);
     for (const url of content.videos ?? []) append(url);
-    for (const url of content.records ?? []) append(url);
+    for (const source of content.records ?? []) {
+      append(/^https?:\/\//i.test(source) ? source : '[语音]');
+    }
     for (const file of content.files ?? []) append(file.url ?? file.file ?? file.name ?? '');
     for (const card of content.jsonCards ?? []) append(card);
     for (const share of content.shares ?? []) append(share.url);

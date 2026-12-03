@@ -161,6 +161,10 @@ describe('Chat-to-Config approval', () => {
     store.create({ id: 'chatcfg-base', name: '基准', body: 'base secret body' });
     store.create({ id: 'chatcfg-turn', name: '本轮', body: 'turn secret body' });
     store.bindSession('qq:group:700', 'chatcfg-base');
+    store.setDefault('chatcfg-turn');
+    expect(await inspect('persona_memory', {}, makeEvent({ sessionId: 'group:701', groupId: '701' })))
+      .toMatchObject({ personaId: 'chatcfg-turn' });
+    expect(await inspect('persona_memory', {}, event)).toMatchObject({ personaId: 'chatcfg-base' });
     turnPersonaContexts.set(event, { personaId: 'chatcfg-turn', memoryMode: 'shared' });
     expect(await inspect('persona_memory', {}, event)).toEqual({ personaId: 'chatcfg-turn', name: '本轮', memoryMode: 'shared' });
     expect(await inspect('persona_memory', { personaId: 'chatcfg-base' })).toMatchObject({ personaId: 'chatcfg-base' });

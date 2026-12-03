@@ -1055,15 +1055,17 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         finish(trace(), 'failed', reason.error);
         return;
       }
-      const text = reason.text || turnConfig.emptyReplyFallback || '';
       const outboundImages = reason.outboundImages ?? [];
       const outboundFiles = reason.outboundFiles ?? [];
+      const voiceReply = reason.voiceReply;
+      const text = voiceReply ? voiceReply.text : reason.text || turnConfig.emptyReplyFallback || '';
       const outboundDeliverables = reason.deliverables ?? [];
-      // 空文本 + 图片/文件/产物是合法回复；只有"既没字也没附件"才真的没话说。
+      // 附件和产物可以单独发送。只有没有文字也没有内容才是空回复。
       if (
         !text.trim() &&
         outboundImages.length === 0 &&
         outboundFiles.length === 0 &&
+        !voiceReply &&
         outboundDeliverables.length === 0
       ) {
         finish(trace(), 'committed');
@@ -1077,18 +1079,18 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         text,
         {
           segmentedReply: turnConfig.segmentedReply ?? true,
-          ...(turnConfig.replyPrefix ? { replyPrefix: turnConfig.replyPrefix } : {}),
+          ...(text && turnConfig.replyPrefix ? { replyPrefix: turnConfig.replyPrefix } : {}),
           ...(turnConfig.forwardThreshold !== undefined ? { forwardThreshold: turnConfig.forwardThreshold } : {}),
         },
         {
-          chatType: impulse.chatType,
-          hasImages: outboundImages.length > 0 || outboundFiles.length > 0 || outboundDeliverables.length > 0,
+          ...(voiceReply ? {} : { chatType: impulse.chatType }),
+          hasImages: outboundImages.length > 0 || outboundFiles.length > 0 || Boolean(voiceReply) || outboundDeliverables.length > 0,
           ...(turnConfig.replyWithMention === true && impulse.chatType === 'group' && impulse.senderId
             ? { ats: [impulse.senderId] }
             : {}),
         },
       );
-      const replyPrefix = turnConfig.replyPrefix ?? '';
+      const replyPrefix = text ? turnConfig.replyPrefix ?? '' : '';
       const replyText = `${replyPrefix}${text}`;
       const content: OutboundMessage = decorated.forward
         ? {
@@ -1113,6 +1115,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }
       if (outboundFiles.length > 0) {
         content.files = outboundFiles;
+      }
+      if (voiceReply) {
+        content.records = [voiceReply.record];
+        content.forward = false;
       }
       if (outboundDeliverables.length > 0) {
         content.deliverables = outboundDeliverables;

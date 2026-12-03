@@ -14,9 +14,6 @@ interface SandboxPolicyResponse {
   ok?: boolean;
   enabled?: boolean;
   policy?: { admin: RolePermission; member: RolePermission };
-  sidecar?: { configured: boolean };
-  driver?: string;
-  hostExecution?: boolean;
 }
 
 interface WorkspacePolicyResponse {
@@ -34,10 +31,19 @@ interface SandboxStatus {
   timeoutSec: number;
   maxFileSizeMb: number;
   workspaceCount: number;
+  driver: 'local' | 'sidecar-http';
+  isolation: { seccomp: boolean; landlock: boolean; bwrap: boolean };
 }
+
+const driverModes = {
+  auto: '自动选择',
+  local: '单容器内置沙盒',
+  sidecar: '独立 Sidecar 容器',
+} as const;
 
 interface SandboxConfig {
   enabled?: boolean;
+  driverMode?: keyof typeof driverModes;
   allowGroupUsers?: boolean;
   allowPrivateUsers?: boolean;
   defaultTimeoutSec?: number;
@@ -63,10 +69,16 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
   return Math.min(max, Math.max(min, Math.floor(value)));
 }
 
+function sandboxIssue(status: SandboxStatus): string {
+  if (status.driver === 'local') return '内置沙箱当前不可用。请检查 Linux 隔离支持，或配置独立 Sidecar。';
+  if (!status.configured) return '请为 Sidecar 配置沙箱地址和令牌。';
+  return '连接 Sidecar 失败，请检查容器状态和网络。';
+}
+
 /**
  * 「配置中心 → AI 与流水线」的隔离沙箱入口。
  *
- * 状态来自只读 `/api/system/sandbox-status`（后端 2s 探测 Sidecar /health），
+ * 状态来自只读 `/api/system/sandbox-status`，
  * 开关写 ext-sandbox 现有插件配置；不复制任何密钥，也不在前端推断在线状态。
  */
 export function SandboxPanel({ showToast }: SandboxPanelProps) {
@@ -148,14 +160,7 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
     try {
       const next = await api<SandboxStatus>('GET', '/api/system/sandbox-status');
       setStatus(next);
-      showToast(
-        next.configured
-          ? next.reachable
-            ? '沙箱 Sidecar 连通正常'
-            : '已配置但连不上，请检查 sandbox 容器与令牌'
-          : '还没有配置沙箱地址或令牌',
-        next.reachable ? 'success' : 'info',
-      );
+      showToast(next.reachable ? '沙箱就绪' : sandboxIssue(next), next.reachable ? 'success' : 'info');
     } catch (err) {
       showToast(errorCopy('测试连通性失败', '请确认后端已启动后重试', err), 'error');
     } finally {
@@ -173,6 +178,7 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
       const payload: SandboxConfig = {
         ...config,
         enabled: draft.enabled !== false,
+        driverMode: draft.driverMode ?? 'auto',
         allowGroupUsers: Boolean(draft.allowGroupUsers),
         allowPrivateUsers: Boolean(draft.allowPrivateUsers),
         defaultTimeoutSec: nextTimeout,
@@ -192,8 +198,10 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
 
   const configured = status?.configured ?? false;
   const reachable = status?.reachable ?? false;
-  const statusText = !status ? '状态未知' : !configured ? '未配置' : reachable ? '在线' : '离线';
-  const tone = !status ? 'zinc' : !configured ? 'zinc' : reachable ? 'emerald' : 'amber';
+  const statusText = !status ? '状态未知' : reachable ? '就绪' : '不可用';
+  const tone = !status ? 'zinc' : reachable ? 'emerald' : 'amber';
+  const activeMode = status ? driverModes[status.driver === 'local' ? 'local' : 'sidecar'] : undefined;
+  const isolation = status?.isolation;
 
   return (
     <section className="border-y border-black/[0.08] py-4 dark:border-white/[0.08]">
@@ -223,14 +231,14 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
               )}
             </div>
             <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-              Python / Bash 在独立 Sidecar 容器执行，只读写共享工作区，主容器不开放 Shell。
+              {activeMode ?? '当前模式待检测'} · Python 和 Bash 在会话工作区内隔离执行
             </p>
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           <Button variant="outline" size="xs" loading={probing} onClick={() => void probe()}>
             <RefreshCw className="size-3" />
-            测试连通性
+            检查状态
           </Button>
           {dirty && (
             <Button variant="brand" size="xs" loading={saving} onClick={() => void save()}>
@@ -250,18 +258,18 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
       {status && (!configured || !reachable) && (
         <div className="mt-2.5 flex items-start gap-2 rounded-lg bg-zinc-500/[0.06] px-3 py-2 text-[12px] leading-relaxed text-zinc-600 dark:bg-white/[0.05] dark:text-zinc-300">
           <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
-          <span>
-            {!configured
-              ? '还没有配置沙箱地址或令牌。请确认 docker compose 已启动 sandbox 服务，并为 bot 与 sandbox 设置同一个 KENSHIO_SANDBOX_TOKEN。'
-              : '沙箱地址已配置，但 /health 探测失败。请检查 sandbox 容器是否运行、地址是否可互通、令牌是否与容器一致。'}
-          </span>
+          <span>{sandboxIssue(status)}</span>
         </div>
       )}
 
-      {status?.configured && status.reachable && (
+      {reachable && isolation && (
         <p className="mt-2 flex items-center gap-1.5 text-[12px] text-emerald-700 dark:text-emerald-400">
           <ShieldCheck className="size-3.5" />
-          Sidecar 与工作区均正常，模型不会接触宿主机路径。
+          {[
+            isolation.seccomp && 'seccomp 禁网',
+            isolation.landlock && 'Landlock 工作区隔离',
+            isolation.bwrap && 'bubblewrap 隔离',
+          ].filter(Boolean).join(' · ')}
         </p>
       )}
 
@@ -270,7 +278,7 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.06] bg-zinc-50/80 px-3 py-2 text-[12px] text-zinc-500 dark:border-white/[0.07] dark:bg-zinc-900/60 dark:text-zinc-400">
             <span className="font-medium text-zinc-800 dark:text-zinc-200">身份权限矩阵</span>
             <span className="font-mono">
-              驱动：{sandboxPolicy?.driver || 'sidecar'} · 宿主机裸跑：{sandboxPolicy?.hostExecution ? '开启' : '已禁止'}
+              {activeMode ?? '状态待检测'}
             </span>
           </div>
           <div className="overflow-x-auto">
@@ -325,6 +333,21 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
       )}
 
       <div className="mt-3.5 divide-y divide-black/[0.06] border-t border-black/[0.06] dark:divide-white/[0.06] dark:border-white/[0.06]">
+        <label className="flex items-center justify-between gap-4 py-2.5 text-[13px] text-zinc-800 dark:text-zinc-200">
+          <span>执行模式</span>
+          <select
+            className="rounded-md border border-black/10 bg-white px-2 py-1 dark:border-white/10 dark:bg-zinc-900"
+            value={draft.driverMode ?? 'auto'}
+            onChange={(event) => {
+              const value = event.target.value;
+              update('driverMode', value === 'local' || value === 'sidecar' ? value : 'auto');
+            }}
+          >
+            <option value="auto">{driverModes.auto}</option>
+            <option value="local">{driverModes.local}</option>
+            <option value="sidecar">{driverModes.sidecar}</option>
+          </select>
+        </label>
         <label className="flex cursor-pointer items-center justify-between gap-4 py-2.5">
           <span className="text-[13px] text-zinc-800 dark:text-zinc-200">启用沙箱</span>
           <Switch checked={draft.enabled !== false} onCheckedChange={(v) => update('enabled', v)} aria-label="启用沙箱" />

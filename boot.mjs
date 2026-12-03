@@ -61,7 +61,7 @@ function saveState(state) {
 }
 
 /** Build Node Permission Model CLI args for the Bot child process. */
-export function buildChildArgs(rootDir = ROOT_DIR) {
+export function buildChildArgs(rootDir = ROOT_DIR, env = process.env, platform = process.platform) {
   const dataDir = path.join(rootDir, 'data');
   const pluginsDir = path.join(rootDir, 'plugins');
   const kernelEntry = path.join(rootDir, 'src', 'kernel.ts');
@@ -72,6 +72,10 @@ export function buildChildArgs(rootDir = ROOT_DIR) {
     `--allow-fs-write=${pluginsDir}`,
     '--allow-addons',
     '--allow-worker',
+    // The bundled Linux executor starts a fixed, isolated runner. The default
+    // permission policy remains in effect for hosts without local execution.
+    ...(platform === 'linux' && env.KENSHIO_LOCAL_SANDBOX === '1'
+      ? ['--allow-child-process', '--allow-fs-read=/opt/sandbox/runner.py'] : []),
     ...(process.allowedNodeEnvironmentFlags?.has('--allow-net') ? ['--allow-net'] : []),
     kernelEntry,
   ];

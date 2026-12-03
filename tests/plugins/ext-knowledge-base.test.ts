@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import {
   type ChatResult,
   type EmbedProfile,
   type EmbedRequest,
+  type LocalSandboxService,
   type PipelineRequest,
   type ScopeKey,
   type UnifiedMessageEvent,
@@ -78,6 +80,7 @@ describe('ext-knowledge-base plugin', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     while (cleanups.length) await cleanups.pop()!();
@@ -90,12 +93,14 @@ describe('ext-knowledge-base plugin', () => {
     embedDelayMs?: number;
     disableVec?: boolean;
     onChat?: (req: ChatRequest) => Promise<ChatResult>;
+    localSandbox?: LocalSandboxService;
   } = {}) {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-kb-'));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
     const ctx = new Context();
     await ctx.plugin(storageSqlitePlugin, { dataDir, dbPath: path.join(dataDir, 'memory.db') });
+    if (opts.localSandbox) ctx.provide('localSandbox', opts.localSandbox);
     if (opts.disableVec) {
       Object.defineProperty(ctx.storage, 'vecAvailable', { value: false, configurable: true });
     }
@@ -200,7 +205,7 @@ describe('ext-knowledge-base plugin', () => {
   });
   it('satisfies metadata and unloads with zero residuals (no line cap)', async () => {
     expect(extKb.name).toBe('ext-knowledge-base');
-    expect(extKb.inject).toEqual({ required: ['pipeline', 'webui', 'llm', 'storage'] });
+    expect(extKb.inject).toEqual({ required: ['pipeline', 'webui', 'llm', 'storage'], optional: ['localSandbox'] });
     expect(Object.keys(extKb.schema.fields)).toEqual([
       'chunkSize',
       'chunkOverlap',
@@ -1111,61 +1116,111 @@ describe('ext-knowledge-base plugin', () => {
     expect(logged).not.toContain('token=query-secret');
   });
 
-  it('DOCX/XLSX/EPUB 仅在隔离沙箱抽取，主容器不加载解析库', async () => {
-    const { routes } = await setupEnv({ disableVec: true });
+  it('extracts a binary upload with the local service and clears the staged document', async () => {
+    vi.stubEnv('KENSHIO_SANDBOX_URL', undefined);
+    vi.stubEnv('KENSHIO_SANDBOX_TOKEN', undefined);
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const uploadedBytes = Buffer.from('%PDF example');
+    const scopeKey = 'qq:private:alice';
+    const execute = vi.fn<LocalSandboxService['execute']>();
+    const { routes, storage } = await setupEnv({ disableVec: true, localSandbox: { available: async () => true, execute } });
+    const scopeHash = crypto.createHash('sha256').update(scopeKey).digest('hex').slice(0, 16);
+    let clearedPath = '';
+    let replacementPath = '';
+    execute.mockImplementationOnce(async (request) => {
+      expect(request).toMatchObject({ scopeHash, language: 'python', timeoutSec: 30 });
+      expect(request.signal).toBeInstanceOf(AbortSignal);
+      const relativePath = /PdfReader\("(inbox\/kb-import-[a-f0-9-]+\.pdf)"\)/.exec(request.code)?.[1];
+      expect(relativePath).toBeDefined();
+      replacementPath = path.join(storage.dataDir, 'workspaces', scopeHash, relativePath!);
+      expect(fs.readFileSync(replacementPath)).toEqual(uploadedBytes);
+      // Simulate the inbox entry changing while the parser holds the staged document.
+      clearedPath = `${replacementPath}.previous`;
+      fs.renameSync(replacementPath, clearedPath);
+      fs.writeFileSync(replacementPath, 'unrelated file');
+      return { ok: true, exitCode: 0, timedOut: false, stdout: 'PDF 提取正文', stderr: '', changedFiles: [] };
+    });
+    const base = await routes.get('POST /bases')!({ body: { name: '文档库', visibility: 'private', scopeKey } }, {});
+    const result = await routes.get('POST /upload')!(
+      { body: { baseId: base.id, filename: '文档.pdf', dataBase64: uploadedBytes.toString('base64') } }, {},
+    );
+    expect(result.ok).toBe(true);
+    expect(storage.db.prepare('SELECT content FROM kb_chunks WHERE doc_id=?').get(result.docId)).toEqual({ content: 'PDF 提取正文' });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(fs.statSync(clearedPath).size).toBe(0);
+    expect(fs.readFileSync(replacementPath, 'utf8')).toBe('unrelated file');
+  });
+
+  it('rejects document staging when the inbox resolves outside the workspace', async () => {
+    vi.stubEnv('KENSHIO_SANDBOX_URL', undefined);
+    vi.stubEnv('KENSHIO_SANDBOX_TOKEN', undefined);
+    const execute = vi.fn<LocalSandboxService['execute']>();
+    const { routes, storage } = await setupEnv({ disableVec: true, localSandbox: { available: async () => true, execute } });
+    const base = await routes.get('POST /bases')!({ body: { name: '文档库', visibility: 'public' } }, {});
+    const scopeHash = crypto.createHash('sha256').update('global').digest('hex').slice(0, 16);
+    const inbox = path.join(fs.realpathSync(storage.dataDir), 'workspaces', scopeHash, 'inbox');
+    const otherDir = path.join(storage.dataDir, 'other');
+    fs.mkdirSync(inbox, { recursive: true });
+    fs.mkdirSync(otherDir);
+    const realpath = fs.realpathSync;
+    vi.spyOn(fs, 'realpathSync').mockImplementation((target, options) =>
+      target === inbox ? otherDir : realpath(target, options),
+    );
+    await expect(routes.get('POST /upload')!(
+      { body: { baseId: base.id, filename: '文档.pdf', dataBase64: Buffer.from('%PDF example').toString('base64') } }, {},
+    )).rejects.toThrow(/工作区路径无效/);
+    expect(execute).not.toHaveBeenCalled();
+    expect(fs.readdirSync(inbox)).toEqual([]);
+    expect(fs.readdirSync(otherDir)).toEqual([]);
+  });
+
+  it('uses the authenticated Sidecar for DOCX/XLSX/EPUB when both credentials are supplied', async () => {
+    vi.stubEnv('KENSHIO_SANDBOX_URL', 'http://sandbox:8080');
+    vi.stubEnv('KENSHIO_SANDBOX_TOKEN', 'sandbox-token');
+    const execute = vi.fn<LocalSandboxService['execute']>();
+    const { routes } = await setupEnv({ disableVec: true, localSandbox: { available: async () => true, execute } });
     const base = await routes.get('POST /bases')!({ body: { name: '办公文档库', visibility: 'public' } }, {});
-    const previousUrl = process.env.KENSHIO_SANDBOX_URL;
-    const previousToken = process.env.KENSHIO_SANDBOX_TOKEN;
-    process.env.KENSHIO_SANDBOX_URL = 'http://sandbox:8080';
-    process.env.KENSHIO_SANDBOX_TOKEN = 'sandbox-token';
 
     const calls: Array<{ code: string; timeoutSec: number }> = [];
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (_input: unknown, init?: RequestInit) => {
-        const request = JSON.parse(String(init?.body)) as { code: string; timeoutSec: number };
-        calls.push(request);
-        return new Response(JSON.stringify({ ok: true, stdout: `提取正文 ${calls.length}` }), {
-          status: 200,
-          headers: { 'content-type': 'application/json' },
-        });
-      }),
-    );
-    try {
-      const zipData = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]).toString('base64');
-      for (const [filename, marker] of [
-        ['手册.docx', 'from docx import Document'],
-        ['表格.xlsx', 'from openpyxl import load_workbook'],
-        ['电子书.epub', 'from ebooklib import epub'],
-      ] as const) {
-        const uploaded = await routes.get('POST /upload')!(
-          { body: { baseId: base.id, filename, dataBase64: zipData } },
-          {},
-        );
-        expect(uploaded.ok).toBe(true);
-        expect(calls[calls.length - 1]!.code).toContain(marker);
-      }
-      expect(calls).toHaveLength(3);
-      expect(calls.every((call) => call.timeoutSec === 30)).toBe(true);
-
-      await expect(
-        routes.get('POST /upload')!(
-          {
-            body: {
-              baseId: base.id,
-              filename: '伪文档.docx',
-              dataBase64: Buffer.from('not-a-zip').toString('base64'),
-            },
-          },
-          {},
-        ),
-      ).rejects.toThrow(/ZIP|OOXML/);
-    } finally {
-      if (previousUrl !== undefined) process.env.KENSHIO_SANDBOX_URL = previousUrl;
-      else delete process.env.KENSHIO_SANDBOX_URL;
-      if (previousToken !== undefined) process.env.KENSHIO_SANDBOX_TOKEN = previousToken;
-      else delete process.env.KENSHIO_SANDBOX_TOKEN;
+    const fetchSpy = vi.fn(async (url: unknown, init?: RequestInit) => {
+      expect(url).toBe('http://sandbox:8080/exec');
+      expect(init).toMatchObject({ headers: { Authorization: 'Bearer sandbox-token' }, redirect: 'error' });
+      const request = JSON.parse(String(init?.body)) as { code: string; timeoutSec: number };
+      calls.push(request);
+      return Response.json({ ok: true, stdout: `提取正文 ${calls.length}` });
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    const zipData = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]).toString('base64');
+    for (const [filename, marker] of [
+      ['手册.docx', 'from docx import Document'],
+      ['表格.xlsx', 'from openpyxl import load_workbook'],
+      ['电子书.epub', 'from ebooklib import epub'],
+    ] as const) {
+      const uploaded = await routes.get('POST /upload')!(
+        { body: { baseId: base.id, filename, dataBase64: zipData } }, {},
+      );
+      expect(uploaded.ok).toBe(true);
+      expect(calls.at(-1)?.code).toContain(marker);
+      expect(calls.at(-1)?.code).toContain('"inbox/kb-import-');
     }
+    expect(calls).toHaveLength(3);
+    expect(calls.every((call) => call.timeoutSec === 30)).toBe(true);
+
+    const upload = routes.get('POST /upload')!;
+    await expect(upload(
+      { body: { baseId: base.id, filename: '伪文档.docx', dataBase64: Buffer.from('not-a-zip').toString('base64') } }, {},
+    )).rejects.toThrow(/ZIP|OOXML/);
+
+    fetchSpy.mockResolvedValueOnce(new Response(null, { status: 401 }));
+    await expect(upload({ body: { baseId: base.id, filename: '手册.docx', dataBase64: zipData } }, {}))
+      .rejects.toThrow(/解析失败/);
+
+    fetchSpy.mockResolvedValueOnce(Response.json({ ok: true, stdout: 'x'.repeat(2 * 1024 * 1024) }));
+    await expect(upload({ body: { baseId: base.id, filename: '手册.docx', dataBase64: zipData } }, {}))
+      .rejects.toThrow(/超过 2MB 上限/);
+    expect(execute).not.toHaveBeenCalled();
   });
 
 });

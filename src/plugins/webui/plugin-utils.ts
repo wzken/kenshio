@@ -95,8 +95,11 @@ export function fillSchemaDefaults(
   const out: Record<string, unknown> = {};
   if (schema) {
     for (const [key, field] of Object.entries(schema.fields)) {
-      if (field.default !== undefined) {
-        out[key] = structuredClone(field.default);
+      const defaultValue = saved && field.type === 'select'
+        ? field.legacyDefault ?? field.default
+        : field.default;
+      if (defaultValue !== undefined) {
+        out[key] = structuredClone(defaultValue);
       }
     }
   }

@@ -84,6 +84,8 @@ export interface ReasonLoopResult {
    * 由 turn-runner 填进 `OutboundMessage.images`；绝不作为文本喂回模型。
    */
   outboundImages: string[];
+  /** A tool's voice reply, including the caption it requests to send. */
+  voiceReply?: { record: string; text: string };
   /**
    * 本轮工具声明要投递的文件（工作区产物等），与 `outboundImages` 对称：
    * 由 turn-runner 填进 `OutboundMessage.files`；路径同样绝不喂回模型。
@@ -184,6 +186,7 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
   let toolTurns = 0;
   const buffered: string[] = [];
   const outboundImages: string[] = [];
+  let voiceReply: ReasonLoopResult['voiceReply'];
   const outboundFiles: Array<{ file: string; name?: string }> = [];
   const deliverables: Deliverable[] = [];
   const pendingReviewImages: string[] = [];
@@ -202,6 +205,7 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     aborted,
     ...(error ? { error } : {}),
     outboundImages: [...outboundImages],
+    ...(voiceReply ? { voiceReply } : {}),
     outboundFiles: [...outboundFiles],
     deliverables: [...deliverables],
     ...(reviewImages.length > 0 ? { reviewImages: [...reviewImages] } : {}),
@@ -354,6 +358,13 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
             for (const image of images) {
               if (outboundImages.length >= MAX_TURN_IMAGES) break;
               if (!outboundImages.includes(image)) outboundImages.push(image);
+            }
+            // At most one voice message per turn. Keep storage paths out of model context.
+            if (!voiceReply && Array.isArray(raw.records)) {
+              const record = raw.records.find((item) => typeof item === 'string' && item.trim());
+              if (record) {
+                voiceReply = { record: record.trim(), text: raw.text?.trim() ?? '' };
+              }
             }
             // 文件投递同样是"待投递副作用"：只收声明，不把路径/元数据喂回模型。
             const files = Array.isArray(raw.files) ? raw.files : [];

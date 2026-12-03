@@ -31,6 +31,7 @@ import { createCognitiveLedger } from './service.ts';
 interface PersonaRow {
   id: string;
   name: string;
+  is_default: 0 | 1;
   body: string;
   memory_mode: PersonaMemoryMode;
   begin_dialogs: string;
@@ -139,6 +140,7 @@ function toPersonaRecord(row: PersonaRow): PersonaRecord {
   return {
     id: row.id,
     name: row.name,
+    isDefault: row.is_default === 1,
     body: row.body,
     memoryMode: normalizeMemoryMode(row.memory_mode),
     beginDialogs: parseBeginDialogs(row.begin_dialogs),
@@ -207,8 +209,8 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
       const now = Date.now();
       db.prepare(
         `INSERT INTO personas
-           (id, name, body, begin_dialogs, tool_mode, selected_tools, error_reply, memory_mode, revision, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+           (id, name, body, begin_dialogs, tool_mode, selected_tools, error_reply, memory_mode, revision, created_at, updated_at, is_default)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NOT EXISTS (SELECT 1 FROM personas WHERE is_default = 1))`,
       ).run(
         id,
         name,
@@ -234,6 +236,21 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
         .prepare('SELECT * FROM personas ORDER BY created_at ASC, id ASC')
         .all() as PersonaRow[];
       return rows.map(toPersonaRecord);
+    },
+
+    getDefault(): PersonaRecord | undefined {
+      const row = db.prepare<[], PersonaRow>('SELECT * FROM personas WHERE is_default = 1').get();
+      return row ? toPersonaRecord(row) : undefined;
+    },
+
+    setDefault(id: string): PersonaRecord {
+      return db.transaction(() => {
+        const target = requirePersona(id);
+        if (target.is_default === 1) return toPersonaRecord(target);
+        db.prepare('UPDATE personas SET is_default = 0 WHERE is_default = 1').run();
+        db.prepare('UPDATE personas SET is_default = 1 WHERE id = ?').run(id);
+        return toPersonaRecord(requirePersona(id));
+      }).immediate();
     },
 
     update(id: string, patch: PersonaPatch, options?: { expectedRevision?: number }): PersonaRecord {
@@ -337,14 +354,15 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
       const personaId = String(id ?? '').trim();
       if (!personaId) return { ok: false, code: 'invalid_id', error: '缺少人格 ID。', affectedSessions: 0 };
       return db.transaction((): PersonaDeleteResult => {
-        if (!getRow(personaId)) {
+        const persona = getRow(personaId);
+        if (!persona) {
           return { ok: false, code: 'not_found', error: `人格 ${personaId} 不存在。`, affectedSessions: 0 };
         }
         const sessions = db.prepare('SELECT session_id FROM persona_sessions WHERE persona_id = ?')
           .all(personaId) as Array<{ session_id: string }>;
         const affectedSessions = sessions.length;
-        if (personaId === 'kenshio') {
-          return { ok: false, code: 'default_persona', error: '不能删除内置默认人格栞汐（kenshio）。', affectedSessions };
+        if (persona.is_default === 1) {
+          return { ok: false, code: 'default_persona', error: '不能删除当前默认角色，请先将其他角色设为默认。', affectedSessions };
         }
         const count = db.prepare('SELECT COUNT(*) AS total FROM personas').get() as { total: number };
         if (count.total <= 1) {
@@ -365,7 +383,7 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
         const deletedEvolutions = db.prepare('DELETE FROM persona_evolutions WHERE persona_id = ?').run(personaId).changes;
         db.prepare('DELETE FROM personas WHERE id = ?').run(personaId);
         return { ok: true, id: personaId, affectedSessions, deletedEvolutions };
-      })();
+      }).immediate();
     },
 
     bindSession(sessionId: string, personaId: string): void {
@@ -381,6 +399,18 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
         ).run(session, personaId, Date.now());
       });
       run();
+    },
+
+    unbindSession(sessionId: string, expectedPersonaId: string): boolean {
+      return db.prepare('DELETE FROM persona_sessions WHERE session_id = ? AND persona_id = ?')
+        .run(sessionId, expectedPersonaId).changes === 1;
+    },
+
+    listBindings(): Array<{ scopeKey: string; personaId: string; boundAt: number }> {
+      return db.prepare<[], { scopeKey: string; personaId: string; boundAt: number }>(`
+        SELECT session_id AS scopeKey, persona_id AS personaId, bound_at AS boundAt
+        FROM persona_sessions ORDER BY bound_at DESC, session_id ASC
+      `).all();
     },
 
     personaForSession(sessionId: string): PersonaRecord | undefined {

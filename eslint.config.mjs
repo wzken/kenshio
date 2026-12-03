@@ -34,6 +34,10 @@ export default tseslint.config(
     files: ['plugins/**/*.ts'],
     rules: {
       'no-restricted-imports': ['error', {
+        paths: ['node:child_process', 'child_process'].map((name) => ({
+          name,
+          message: '业务插件不得启动子进程，请使用内核提供的隔离执行服务。',
+        })),
         patterns: [{
           group: ['@deepseek-ai/cordis', '**/src/**'],
           message: '业务插件的核心契约只能从 #kenshio/sdk 导入。',

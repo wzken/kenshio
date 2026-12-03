@@ -85,6 +85,7 @@ jobs:
     env:
       COMPOSE_FILE: docker-compose.yml
       COMPOSE_PROJECT_NAME: kenshio-sandbox-ci-${{ github.run_id }}-${{ github.run_attempt }}
+      KENSHIO_BOT_TARGET: slim
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -92,8 +93,58 @@ jobs:
       - name: Run sandbox Python unit tests
         run: python3 -B -m unittest discover -s docker/sandbox -p test_server.py -v
 
+      - name: Start the default single-container deployment
+        run: |
+          test "$(docker compose config --services)" = bot
+          mkdir -p data
+          sudo chown 1000:1000 data plugins
+          docker compose up -d --build --wait --wait-timeout 90
+
+      - name: Render a chart with the built-in sandbox
+        run: |
+          docker compose exec -T bot node --permission --allow-child-process --allow-fs-read=/app --allow-fs-read=/opt/sandbox/runner.py --input-type=module - <<'JS'
+          import assert from 'node:assert/strict';
+          import { createLocalSandbox } from './src/runtime/local-sandbox.ts';
+
+          assert.equal(process.env.KENSHIO_LOCAL_SANDBOX, '1');
+          const sandbox = createLocalSandbox('/app/data/workspaces');
+          assert.equal(await sandbox.available(), true, 'built-in sandbox probe failed');
+          const result = await sandbox.execute({
+            scopeHash: 'c'.repeat(16),
+            language: 'python',
+            code: `
+          import socket
+          from pathlib import Path
+
+          import docx
+          from ebooklib import epub
+          from matplotlib import pyplot
+          import openpyxl
+          import pandas
+          import pypdf
+
+          for operation in (lambda: socket.socket(), lambda: Path('/app/package.json').read_bytes()):
+              try:
+                  operation()
+              except PermissionError:
+                  continue
+              raise AssertionError('sandbox isolation failed')
+
+          pyplot.plot([1, 2], [3, 5])
+          pyplot.title('图表')
+          pyplot.savefig('chart.png')
+          print('rendered')
+          `,
+            timeoutSec: 20,
+            signal: AbortSignal.timeout(30_000),
+          });
+          assert.equal(result.ok, true, result.stderr);
+          assert.equal(result.stdout.trim(), 'rendered');
+          assert.doesNotMatch(result.stderr, /Glyph \d+ .* missing from font/);
+          assert.ok(result.changedFiles.some(({ path, size }) => path === 'chart.png' && size > 0));
+          JS
+
       - name: Generate a disposable sandbox token
-        id: sandbox-token
         shell: bash
         run: |
           token=$(openssl rand -hex 32)
@@ -101,11 +152,11 @@ jobs:
           echo "KENSHIO_SANDBOX_TOKEN=$token" >> "$GITHUB_ENV"
 
       - name: Start the sandbox service and wait for health
-        run: docker compose up -d --build --wait --wait-timeout 90 sandbox
+        run: docker compose --profile sidecar up -d --build --wait --wait-timeout 90 sandbox
 
       - name: Check authentication and workspace execution
         run: |
-          docker compose exec -T sandbox python3 - <<'PY'
+          docker compose --profile sidecar exec -T sandbox python3 - <<'PY'
           import http.client
           import json
           import os
@@ -164,9 +215,9 @@ jobs:
           PY
 
       - name: Show sandbox logs on failure
-        if: failure() && steps.sandbox-token.outcome == 'success'
-        run: docker compose logs --no-color sandbox
+        if: failure()
+        run: docker compose --profile sidecar logs --no-color
 
       - name: Remove the smoke test project and its volumes
-        if: always() && steps.sandbox-token.outcome == 'success'
-        run: docker compose down --volumes
+        if: always()
+        run: docker compose --profile sidecar down --volumes

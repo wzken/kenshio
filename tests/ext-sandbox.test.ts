@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { getSandboxStatus, resolveSandboxHealthUrl } from '../src/plugins/webui/sandbox-status.ts';
 import { handleConsoleRoutes } from '../src/plugins/webui/console-routes.ts';
 import type { ApiContext } from '../src/plugins/webui/api-routes.ts';
+import { sandboxSidecarEndpoint, selectSandboxDriver } from '../src/runtime/sandbox-config.ts';
 
 const tempDirs: string[] = [];
 
@@ -69,6 +70,8 @@ describe('sandbox status probe', () => {
     expect(status).toEqual({
       configured: true,
       reachable: true,
+      driver: 'sidecar-http',
+      isolation: { seccomp: true, landlock: false, bwrap: false },
       allowGroupUsers: true,
       allowPrivateUsers: false,
       timeoutSec: 60,
@@ -127,6 +130,36 @@ describe('sandbox status probe', () => {
       fetchImpl: (async () => new Response('nope', { status: 503 })) as typeof fetch,
     });
     expect(status.reachable).toBe(false);
+  });
+
+  it('selects local without sidecar credentials, or when explicitly configured', async () => {
+    const sidecarEnv = { KENSHIO_SANDBOX_URL: 'http://sandbox:8080', KENSHIO_SANDBOX_TOKEN: 'secret' };
+    expect(selectSandboxDriver('auto', { KENSHIO_SANDBOX_URL: sidecarEnv.KENSHIO_SANDBOX_URL })).toBe('local');
+    expect(selectSandboxDriver('auto', sidecarEnv)).toBe('sidecar-http');
+    expect(selectSandboxDriver('sidecar', {})).toBe('sidecar-http');
+    expect(sandboxSidecarEndpoint('exec', { ...sidecarEnv, KENSHIO_SANDBOX_URL: 'http://user:pass@sandbox' })).toBeUndefined();
+    for (const [env, config] of [[{}, {}], [sidecarEnv, { driverMode: 'local' }]] as const) {
+      const status = await getSandboxStatus({
+        dataDir: makeDataDir(), env, config,
+        localSandbox: { available: async () => true },
+        fetchImpl: async () => { throw new Error('unexpected network request'); },
+      });
+      expect(status).toMatchObject({
+        configured: true, reachable: true, driver: 'local',
+        isolation: { seccomp: true, landlock: true, bwrap: false },
+      });
+    }
+  });
+
+  it('reports unavailable isolation and keeps explicit sidecar selection when credentials are missing', async () => {
+    const options = { dataDir: makeDataDir(), env: {}, localSandbox: { available: async () => false } };
+    expect(await getSandboxStatus(options)).toMatchObject({
+      configured: true, reachable: false, driver: 'local',
+      isolation: { seccomp: false, landlock: false, bwrap: false },
+    });
+    expect(await getSandboxStatus({ ...options, config: { driverMode: 'sidecar' } })).toMatchObject({
+      configured: false, reachable: false, driver: 'sidecar-http',
+    });
   });
 });
 
@@ -192,6 +225,8 @@ describe('GET /api/system/sandbox-status route', () => {
       expect(payload).toEqual({
         configured: true,
         reachable: true,
+        driver: 'sidecar-http',
+        isolation: { seccomp: true, landlock: false, bwrap: false },
         allowGroupUsers: true,
         allowPrivateUsers: false,
         timeoutSec: 45,

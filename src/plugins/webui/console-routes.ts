@@ -617,6 +617,7 @@ export async function handleConsoleRoutes(
       const status = await getSandboxStatus({
         dataDir: api.dataDir,
         config: sandbox?.config,
+        localSandbox: api.ownerCtx?.get('localSandbox'),
       });
       sendJson(res, 200, status);
     } catch (err) {
