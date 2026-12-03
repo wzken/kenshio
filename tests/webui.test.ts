@@ -1860,7 +1860,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(read('web/src/types.ts')).toContain('reasoningEffort?: string;');
 
     // 参数面板共用 ReasoningEffortPicker：low/medium/high 快捷档 + ≤32 字符自定义输入。
-    const coss = read('web/src/components/ui/coss.tsx');
+    const coss = read('web/src/components/ui/model-picker.tsx');
     expect(coss).toContain('export function ReasoningEffortPicker');
     expect(coss).toContain('export const MAX_REASONING_EFFORT_LENGTH = 32;');
     expect(coss).toContain('maxLength={MAX_REASONING_EFFORT_LENGTH}');

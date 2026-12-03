@@ -2,6 +2,7 @@ import type { Database } from 'better-sqlite3';
 import type {
   AtomRecord,
   LlmService,
+  PersonaContext,
   PrivacyViewer,
   PrivacyWall,
   ProactiveConfig,
@@ -34,6 +35,7 @@ type ProactiveEmbedder = Pick<LlmService, 'embed'> & {
 };
 
 export interface ProactiveSignalsOptions {
+  personaContext?: PersonaContext;
   db: Database;
   privacy: PrivacyWall;
   recall?: Pick<RecallService, 'recall'>;
@@ -49,6 +51,7 @@ interface HumanRow {
   id: string;
   kind: string;
   scope_key: string;
+  persona_id: string | null;
   visibility: string;
   content: string;
   subject_key: string | null;
@@ -85,6 +88,7 @@ function atomRecordOf(row: HumanRow): AtomRecord {
     id: row.id,
     kind: row.kind as AtomRecord['kind'],
     scopeKey: row.scope_key as ScopeKey,
+    ...(row.persona_id ? { personaId: row.persona_id } : {}),
     visibility: row.visibility as AtomRecord['visibility'],
     content: row.content,
     anchors: String(row.anchors ?? '').split(/\s+/).filter(Boolean),
@@ -206,11 +210,11 @@ function primarySignal(signals: readonly ProactiveSignalHit[]): ProactiveSignalH
 export async function evaluateProactiveSignals(
   options: ProactiveSignalsOptions,
 ): Promise<ProactiveSignalReport> {
-  const clause = options.privacy.clause(options.viewer, 'a');
+  const clause = options.privacy.clause(options.viewer, 'a', { personaContext: options.personaContext });
   const dedupLimit = Math.max(3, options.config.memorySurprise?.dedupRecentMessages ?? 12);
   const recent = options.db
     .prepare(
-      `SELECT a.seq, a.id, a.kind, a.scope_key, a.visibility, a.content, a.subject_key,
+      `SELECT a.seq, a.id, a.kind, a.scope_key, a.persona_id, a.visibility, a.content, a.subject_key,
               a.anchors, a.meta, a.is_active, a.created_at
        FROM atoms a
        WHERE a.kind = 'utterance' AND a.author_id IS NOT NULL AND a.is_active = 1
@@ -271,6 +275,7 @@ export async function evaluateProactiveSignals(
       const recalled = options.recall.recall({
         scopeKey: options.scopeKey,
         viewer: options.viewer,
+        personaContext: options.personaContext,
         text: recent
           .slice(0, 3)
           .map((row) => row.content)
@@ -283,17 +288,17 @@ export async function evaluateProactiveSignals(
         const placeholders = ids.map(() => '?').join(',');
         const rows = options.db
           .prepare(
-            `SELECT a.seq, a.id, a.kind, a.scope_key, a.visibility, a.content, a.subject_key,
+            `SELECT a.seq, a.id, a.kind, a.scope_key, a.persona_id, a.visibility, a.content, a.subject_key,
                     a.anchors, a.meta, a.is_active, a.created_at
-             FROM atoms a WHERE a.id IN (${placeholders})`,
+             FROM atoms a WHERE a.id IN (${placeholders}) AND ${clause.sql}`,
           )
-          .all(...ids) as HumanRow[];
+          .all(...ids, ...clause.params) as HumanRow[];
         const byId = new Map(rows.map((row) => [row.id, row]));
         for (const hit of recalled.hits) {
           const row = byId.get(hit.atomId);
           if (!row) continue;
           if (row.kind !== 'claim' && row.kind !== 'core_block') continue;
-          if (!options.privacy.canRead(options.viewer, atomRecordOf(row))) continue;
+          if (!options.privacy.canRead(options.viewer, atomRecordOf(row), { personaContext: options.personaContext })) continue;
           const meta = parseObject(row.meta);
           const score = clamp01(Number(meta.confidence ?? hit.score));
           if (score < (memory.minRecallScore ?? 0.55)) continue;

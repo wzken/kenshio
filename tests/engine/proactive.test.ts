@@ -14,6 +14,7 @@ import type {
 } from '../../src/contracts.ts';
 import { normalizeProactiveConfig } from '../../src/contracts.ts';
 import { createEffectDispatcher } from '../../src/engine/effects.ts';
+import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { createProactiveFeedback } from '../../src/engine/proactive/feedback.ts';
 import {
   evaluateProactiveHardGates,
@@ -308,6 +309,49 @@ describe('PROACT-2.0 调度器', () => {
     });
     return { db, deliver, feedback, scheduler, submitted };
   }
+
+  it('defers inactive persona directives and tags generated replies with the active brain', async () => {
+    const { db, deliver, scheduler, submitted } = setup();
+    const personas = createCognitiveLedger(db).personas;
+    personas.create({ id: 'a', name: '甲', body: '角色甲', memoryMode: 'persona' });
+    personas.create({ id: 'b', name: '乙', body: '角色乙', memoryMode: 'persona' });
+    personas.bindSession(SCOPE, 'a');
+    seedFollowup(db, 'shared-directive', NOW);
+    const own = scheduler.scheduleFollowup({ scopeKey: SCOPE, visibility: 'group_shared', dueAt: NOW, reason: '甲的跟进' });
+    const foreign = scheduler.scheduleFollowup({ scopeKey: SCOPE, visibility: 'group_shared', dueAt: NOW, reason: '乙的跟进', personaContext: { personaId: 'b', memoryMode: 'persona' } });
+    const result = await scheduler.tick(NOW);
+    expect(result).toMatchObject({ due: 3, deferred: 2, enqueued: 1 });
+    expect(submitted[0]?.impulse.directiveAtomIds).toEqual([own]);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(db.prepare("SELECT persona_id FROM atoms WHERE kind = 'utterance' AND author_id IS NULL").all())
+      .toEqual([{ persona_id: 'a' }]);
+    expect(JSON.parse(db.prepare('SELECT directive_json FROM atoms WHERE id = ?').pluck().get(foreign) as string))
+      .toMatchObject({ status: 'pending', lastDeferReason: 'persona_inactive', attempts: 0 });
+  });
+
+  it('reschedules a captured directive when the persona changes during generation', async () => {
+    const { db, deliver } = setup();
+    const personas = createCognitiveLedger(db).personas;
+    personas.create({ id: 'a', name: '甲', body: '角色甲', memoryMode: 'persona' });
+    personas.create({ id: 'b', name: '乙', body: '角色乙', memoryMode: 'persona' });
+    personas.bindSession(SCOPE, 'a');
+    const { actor } = immediateActor();
+    const scheduler = createProactiveScheduler({
+      db, actor, personas,
+      effects: createEffectDispatcher({ db, platform: { deliver }, now: () => NOW }),
+      config: config({ followUp: { enabled: true, minSilenceMinutes: 0 } }),
+      now: () => NOW,
+      generateReply: () => {
+        personas.bindSession(SCOPE, 'b');
+        return { text: '甲的回复' };
+      },
+    });
+    const id = scheduler.scheduleFollowup({ scopeKey: SCOPE, visibility: 'group_shared', dueAt: NOW, reason: '甲的跟进' });
+    await scheduler.tick(NOW);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(JSON.parse(db.prepare('SELECT directive_json FROM atoms WHERE id = ?').pluck().get(id) as string))
+      .toMatchObject({ status: 'pending', lastError: 'persona_changed', attempts: 1 });
+  });
 
   it('合并同 scope 到期 followup，并按真实投递成功 ack', async () => {
     const { db, deliver, scheduler, submitted } = setup();

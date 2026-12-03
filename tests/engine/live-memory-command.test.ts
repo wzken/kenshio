@@ -154,7 +154,63 @@ describe('LIVE /记忆 kernel command', () => {
     const ok = await command(h, '/记忆 蒸馏', { senderId: 'admin-1' });
     expect(ok).toContain('蒸馏完成');
     expect(ok).toContain('新增 2');
-    expect(distill).toHaveBeenCalledWith('qq:group:100');
+    expect(distill).toHaveBeenCalledWith('qq:group:100', { personaId: 'kenshio', memoryMode: 'shared' });
+  });
+
+  it('isolates slash saves, searches, exact-ID forgetting and keyword forgetting between bound personas', async () => {
+    const h = await harness();
+    const ledger = h.ctx.get('cognitive')!;
+    ledger.personas.create({ id: 'isolated-a', name: 'A', body: 'A persona', memoryMode: 'persona' });
+    ledger.personas.create({ id: 'isolated-b', name: 'B', body: 'B persona', memoryMode: 'persona' });
+    ledger.personas.create({ id: 'shared', name: 'Shared', body: 'Shared persona' });
+    ledger.personas.bindSession('qq:group:100', 'isolated-a');
+    expect(await command(h, '/记忆 记 独立角色喜欢乌龙茶')).toContain('已记住');
+    const atom = atomRows(h.db, 'qq:group:100').find((row) => row.content === '独立角色喜欢乌龙茶')!;
+    expect(ledger.getAtom(atom.id)?.personaId).toBe('isolated-a');
+    expect(await command(h, '/记忆 查 乌龙茶')).toContain('独立角色喜欢乌龙茶');
+    expect(await command(h, '/记忆')).toContain('活跃事实：1');
+
+    for (const personaId of ['isolated-b', 'shared']) {
+      ledger.personas.bindSession('qq:group:100', personaId);
+      expect(await command(h, '/记忆')).toContain('活跃事实：0');
+      expect(await command(h, '/记忆 查 乌龙茶')).toContain('没有找到');
+      expect(await command(h, `/记忆 忘 ${atom.id}`)).toContain('没有找到');
+      expect(await command(h, '/记忆 忘 乌龙茶')).toContain('没有找到');
+      expect(ledger.getAtom(atom.id)?.isActive).toBe(true);
+    }
+
+    ledger.personas.bindSession('qq:group:100', 'isolated-a');
+    expect(await command(h, `/记忆 忘 ${atom.id}`)).toContain('已忘记');
+    expect(ledger.getAtom(atom.id)?.isActive).toBe(false);
+    const tombstone = h.db.prepare("SELECT persona_id FROM atoms WHERE id = (SELECT src_id FROM links WHERE dst_id = ? AND relation = 'SUPERSEDES')").get(atom.id);
+    expect(tombstone).toEqual({ persona_id: 'isolated-a' });
+  });
+
+  it('keeps shared claims inaccessible to isolated personas and saves shared claims without persona_id', async () => {
+    const h = await harness();
+    const ledger = h.ctx.get('cognitive')!;
+    expect(await command(h, '/记忆 记 共用角色喜欢龙井茶')).toContain('已记住');
+    const atom = atomRows(h.db, 'qq:group:100').find((row) => row.content === '共用角色喜欢龙井茶')!;
+    expect(ledger.getAtom(atom.id)?.personaId).toBeUndefined();
+    ledger.personas.create({ id: 'isolated', name: 'Isolated', body: 'Isolated persona', memoryMode: 'persona' });
+    ledger.personas.bindSession('qq:group:100', 'isolated');
+    expect(await command(h, '/记忆 查 龙井茶')).toContain('没有找到');
+    expect(await command(h, `/记忆 忘 ${atom.id}`)).toContain('没有找到');
+    expect(ledger.getAtom(atom.id)?.isActive).toBe(true);
+  });
+
+  it('passes the resolved isolated persona to manual distillation', async () => {
+    const h = await harness();
+    const ledger = h.ctx.get('cognitive')!;
+    ledger.personas.create({ id: 'isolated', name: 'Isolated', body: 'Isolated persona', memoryMode: 'persona' });
+    ledger.personas.bindSession('qq:group:100', 'isolated');
+    const distill = vi.fn(async () => ({
+      ok: true, processed: 1, claims: 0, supersedes: 0, relations: 0, coreBlocks: 0, tokensUsed: 0,
+      budget: { day: '2026-12-03', limit: 1000, spent: 0, remaining: 1000 },
+    }));
+    h.ctx.provide('distiller', { distill });
+    expect(await command(h, '/记忆 蒸馏', { senderId: 'admin-1' })).toContain('蒸馏完成');
+    expect(distill).toHaveBeenCalledWith('qq:group:100', { personaId: 'isolated', memoryMode: 'persona' });
   });
 
   it('returns a friendly message when no distiller is configured instead of throwing', async () => {

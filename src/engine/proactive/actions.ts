@@ -3,6 +3,7 @@ import type {
   MediaAsset,
   MediaVault,
   PlatformManager,
+  PersonaContext,
   PrivacyViewer,
   PrivacyWall,
   ProactiveActionTier,
@@ -28,6 +29,7 @@ export interface ProactiveActionPlan {
 }
 
 export interface ProactiveActionOptions {
+  personaContext?: PersonaContext;
   db: Database;
   privacy: PrivacyWall;
   config: ProactiveConfig;
@@ -78,7 +80,7 @@ function reactionQuotaAllows(options: ProactiveActionOptions): boolean {
 }
 
 function latestHumanTarget(options: ProactiveActionOptions): HumanTargetRow | undefined {
-  const clause = options.privacy.clause(options.viewer, 'a');
+  const clause = options.privacy.clause(options.viewer, 'a', { personaContext: options.personaContext });
   return options.db
     .prepare(
       `SELECT a.id, a.adapter_id, a.message_id, a.content

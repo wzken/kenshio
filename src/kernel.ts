@@ -291,6 +291,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   const tools = createBuiltinToolRegistry({
     db,
     privacy: cognitive.privacy,
+    personas: cognitive.personas,
     recall,
     media,
     platform,
@@ -300,6 +301,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   const feedback = createProactiveFeedback({ db });
   const proactive = createProactiveScheduler({
     db, actor, effects, feedback,
+    personas: cognitive.personas,
     privacy: cognitive.privacy,
     recall,
     media,

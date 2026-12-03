@@ -76,6 +76,46 @@ describe('LIVE v2 主线闭环', () => {
     expect(h.llm.calls[0]!.sessionId).toBe('private:web-guest');
   });
 
+  it('用 turn rule 选定人格隔离入站、工具保存与出站，自我记忆跨会话进入动态段', async () => {
+    const h = await harness();
+    const personas = h.ctx.cognitive.personas;
+    for (const id of ['alpha', 'beta']) {
+      personas.create({ id, name: id, body: `人格 ${id}`, memoryMode: 'persona' });
+    }
+    personas.create({ id: 'shared', name: '共享', body: '共用人格' });
+    personas.bindSession('qq:group:100', 'shared');
+    let current = 'alpha';
+    h.ctx.pipeline.registerTurnRule({ id: 'memory-persona', resolve: () => ({ personaId: current }) });
+    h.llm.controller.toolCallsQueue.push([
+      { id: 'fact', name: 'memory_save', args: { content: '青柠暗号', subjectKey: '代号' } },
+      { id: 'self', name: 'memory_save', args: { content: '我开始练习写短诗', target: 'persona_self' } },
+    ]);
+    await h.send(groupEvent({ text: '讨论青柠暗号', messageId: 'alpha-first' }));
+    const alphaCall = h.llm.calls[0]!;
+    expect(personas.listSelfMemories('alpha').map((atom) => atom.content)).toEqual(['我开始练习写短诗']);
+    expect(h.db.prepare('SELECT DISTINCT persona_id FROM atoms WHERE scope_key = ?').all('qq:group:100'))
+      .toEqual([{ persona_id: 'alpha' }]);
+
+    current = 'beta';
+    const betaIndex = h.llm.calls.length;
+    await h.send(groupEvent({ text: '换个话题', messageId: 'beta-first' }));
+    expect(JSON.stringify(h.llm.calls[betaIndex]!.messages)).not.toMatch(/青柠暗号|练习写短诗/);
+    current = 'shared';
+    const sharedIndex = h.llm.calls.length;
+    await h.send(groupEvent({ text: '再换个话题', messageId: 'shared-first' }));
+    expect(JSON.stringify(h.llm.calls[sharedIndex]!.messages)).not.toMatch(/青柠暗号|练习写短诗/);
+
+    current = 'alpha';
+    const privateIndex = h.llm.calls.length;
+    h.llm.controller.toolCallsQueue.push([{ id: 'private-self', name: 'memory_save', args: { content: '我收藏了紫色书签', target: 'persona_self' } }]);
+    await h.send(privateEvent({ text: '聊聊写作', messageId: 'alpha-private' }));
+    const privateCall = h.llm.calls[privateIndex]!;
+    expect(privateCall.systemPrompt).toBe(alphaCall.systemPrompt);
+    expect(JSON.stringify(privateCall.messages)).toContain('我开始练习写短诗');
+    expect(JSON.stringify(privateCall.messages)).not.toContain('青柠暗号');
+    expect(personas.listSelfMemories('alpha').map((atom) => atom.content)).toEqual(['我开始练习写短诗']);
+  });
+
   it('LIVE-01d: 分段回复透传 segmentDelaysMs，标点保留且代码块不被拆散', async () => {
     const reply = '第一句。第二句！第三句？';
     const h = await harness({ llm: createFakeLlm({ reply }) });

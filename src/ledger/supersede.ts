@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
+import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
 import type {
   AtomKind,
   AtomRecord,
@@ -12,6 +13,7 @@ import type {
   SupersedeRollbackResult,
   Visibility,
 } from '../contracts.ts';
+import { validatePersonaSelfMemoryContent } from './personas.ts';
 import {
   archiveAtomVector,
   indexAtomFts,
@@ -50,6 +52,7 @@ interface AtomRow {
   id: string;
   kind: AtomKind;
   scope_key: string;
+  persona_id: string | null;
   visibility: Visibility;
   adapter_id: string | null;
   content: string;
@@ -113,6 +116,7 @@ function toAtomRecord(row: AtomRow): AtomRecord {
     kind: row.kind,
     scopeKey: row.scope_key as AtomRecord['scopeKey'],
     visibility: row.visibility,
+    ...(row.persona_id ? { personaId: row.persona_id } : {}),
     ...(row.adapter_id ? { adapterId: row.adapter_id } : {}),
     content: row.content,
     ...(row.subject_key ? { subjectKey: row.subject_key } : {}),
@@ -211,6 +215,9 @@ function findSupersedeTarget(
     if (row.scope_key !== input.scopeKey || row.visibility !== input.visibility) {
       throw new Error(`SUPERSEDES target scope/visibility mismatch: ${input.targetAtomId}`);
     }
+    if (row.persona_id !== (input.personaId ?? null)) {
+      throw new Error(`SUPERSEDES target persona mismatch: ${input.targetAtomId}`);
+    }
     if (row.subject_key !== input.subjectKey) {
       throw new Error(`SUPERSEDES target subject mismatch: ${input.targetAtomId}`);
     }
@@ -224,10 +231,10 @@ function findSupersedeTarget(
     .prepare(
       `SELECT * FROM atoms
        WHERE kind = 'claim' AND is_active = 1
-         AND scope_key = ? AND visibility = ? AND subject_key = ?
+         AND scope_key = ? AND visibility = ? AND subject_key = ? AND persona_id IS ?
        ORDER BY seq DESC`,
     )
-    .all(input.scopeKey, input.visibility, input.subjectKey) as AtomRow[];
+    .all(input.scopeKey, input.visibility, input.subjectKey, input.personaId ?? null) as AtomRow[];
   for (const row of rows) {
     const existing = meaningfulAnchors(row.anchors.split(/\s+/).filter(Boolean), input.subjectKey);
     if (existing.some((token) => wantedSet.has(token))) return row;
@@ -273,6 +280,16 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
   if (!input.content.trim()) throw new Error('SUPERSEDES content must not be empty');
   if (!input.subjectKey.trim()) throw new Error('SUPERSEDES subjectKey must not be empty');
 
+  if (String(input.scopeKey).startsWith('persona:')) {
+    if (!PERSONA_SELF_SCOPE_RE.test(input.scopeKey) || !input.personaId || input.scopeKey !== `persona:${input.personaId}` || input.visibility !== 'public') {
+      throw new Error('persona self memory scope/persona/visibility mismatch');
+    }
+    if (!db.prepare('SELECT 1 FROM personas WHERE id = ?').get(input.personaId)) {
+      throw new Error(`persona not found: ${input.personaId}`);
+    }
+    validatePersonaSelfMemoryContent(input.content);
+  }
+
   const run = db.transaction((): SupersedeResult => {
     const anchors = normalizeAnchors(input);
     const createdAt = input.createdAt ?? Date.now();
@@ -280,8 +297,8 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
     const target = findSupersedeTarget(db, input, anchors);
 
     db.prepare(
-      `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at)
-       VALUES (?, 'claim', ?, ?, ?, ?, ?, '{}', ?)`,
+      `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id)
+       VALUES (?, 'claim', ?, ?, ?, ?, ?, '{}', ?, ?)`,
     ).run(
       claimId,
       input.scopeKey,
@@ -290,6 +307,7 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
       input.subjectKey,
       anchors.join(' '),
       createdAt,
+      input.personaId ?? null,
     );
 
     const edges: LinkRecord[] = [];
@@ -314,8 +332,8 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
 
     for (const sourceId of input.sourceAtomIds ?? []) {
       const exists = db
-        .prepare('SELECT 1 AS hit FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ?')
-        .get(sourceId, input.scopeKey, input.visibility);
+        .prepare('SELECT 1 AS hit FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ? AND persona_id IS ?')
+        .get(sourceId, input.scopeKey, input.visibility, input.personaId ?? null);
       if (!exists || sourceId === claimId) continue;
       insertLink(db, {
         srcId: claimId,

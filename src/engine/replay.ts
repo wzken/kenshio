@@ -19,10 +19,12 @@ import type {
   WorkingMemoryAssembler,
 } from '../contracts.ts';
 import { createRecallService } from '../ledger/recall.ts';
+import { createPersonaStore } from '../ledger/personas.ts';
 import { createWorkingMemoryAssembler } from '../ledger/working-memory.ts';
 import { evaluateGovernanceGate, type GovernanceGateConfig } from './nodes/governance-gate.ts';
 import { evaluateSafetyGate } from './nodes/safety-gate.ts';
 import { evaluateWakeGate, type WakeGateConfig, type WakeGateState } from './nodes/wake-gate.ts';
+import { personaContextOf } from './persona-resolve.ts';
 
 export interface ReplayGateConfig {
   wake?: WakeGateConfig;
@@ -353,9 +355,18 @@ export function createReplayService(options: ReplayServiceOptions): ReplayServic
       let compileError: string | undefined;
       if (predictedRoute === 'chat') {
         const viewer = viewerFor(scopeKey, impulse);
+        const personaId = resolvePersonaId(
+          options.db,
+          overrides.personaId,
+          original.personaId,
+          options.personaId,
+        );
+        const persona = personaId ? createPersonaStore(options.db).get(personaId) : undefined;
+        const personaContext = persona ? personaContextOf(persona) : undefined;
         const recalled = (options.recall ?? createRecallService(options.db)).recall({
           scopeKey,
           viewer,
+          personaContext,
           text,
           limit: 8,
         });
@@ -367,18 +378,13 @@ export function createReplayService(options: ReplayServiceOptions): ReplayServic
           score: hit.score,
           paths: hit.paths,
         }));
-        const personaId = resolvePersonaId(
-          options.db,
-          overrides.personaId,
-          original.personaId,
-          options.personaId,
-        );
         if (!personaId) {
           compileError = 'no persona available for working memory preview';
         } else {
           try {
             const frame = (options.workingMemory ?? createWorkingMemoryAssembler(options.db)).assemble({
               personaId,
+              personaContext,
               tools: [],
               scopeKey,
               viewer,

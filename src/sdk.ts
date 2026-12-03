@@ -1,5 +1,5 @@
 export { Context, Service } from '@deepseek-ai/cordis';
-export { CONTRACT_VERSION } from './contracts.ts';
+export { CONTRACT_VERSION, PERSONA_SELF_SCOPE_RE } from './contracts.ts';
 export {
   createActionCardBlock,
   createDeliverable,
@@ -112,6 +112,8 @@ export type {
   PersonaEvolutionRecord,
   PersonaPatch,
   PersonaRecord,
+  PersonaMemoryMode,
+  PersonaContext,
   PersonaStore,
   PersonaToolMode,
   PipelineRequest,

@@ -66,6 +66,7 @@ describe('proactive reply working memory', () => {
       ...(residentTools ? { residentTools } : {}),
     });
     return {
+      db,
       calls,
       generator,
       personas,
@@ -74,6 +75,30 @@ describe('proactive reply working memory', () => {
       },
     };
   }
+
+  it('uses the bound isolated brain for recalled memories, recent messages and directives', async () => {
+    const { db, calls, generator, personas } = setup();
+    personas.create({ id: 'a', name: '甲', body: '角色甲', memoryMode: 'persona' });
+    personas.bindSession(SCOPE, 'a');
+    for (const [id, personaId, content] of [
+      ['shared', undefined, '共享秘密咖啡'], ['a', 'a', '角色甲咖啡'], ['b', 'b', '角色乙秘密咖啡'],
+    ] as const) {
+      seedAtom(db, { id, personaId, scopeKey: SCOPE, content, authorId: 'u1', createdAt: NOW - 1000 });
+    }
+    await generator({
+      scopeKey: SCOPE, motive: 'follow_up', actionTier: 'full_text', maxChars: 300,
+      directives: [
+        { atomId: 'own', personaId: 'a', scopeKey: SCOPE, visibility: 'group_shared', dueAt: NOW, reason: '甲的跟进', attempts: 0 },
+        { atomId: 'foreign', personaId: 'b', scopeKey: SCOPE, visibility: 'group_shared', dueAt: NOW, reason: '乙的秘密', attempts: 0 },
+      ],
+    });
+    const request = JSON.stringify(calls[0]);
+    expect(request).toContain('角色甲咖啡');
+    expect(request).toContain('甲的跟进');
+    expect(request).not.toContain('共享秘密');
+    expect(request).not.toContain('角色乙秘密');
+    expect(request).not.toContain('乙的秘密');
+  });
 
   it('sends segment 3 auto memory and segment 4 current stimulus to llm.chat', async () => {
     const db = openLedgerDb();

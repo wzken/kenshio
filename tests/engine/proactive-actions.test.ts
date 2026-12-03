@@ -99,6 +99,19 @@ describe('proactive actions L0–L4 动作阶梯', () => {
     return { db, privacy: createPrivacyWall(db) };
   }
 
+  it('reaction targets follow the selected brain and shared targets exclude isolated messages', () => {
+    const { db, privacy } = setup();
+    seedAtom(db, { id: 'a-target', personaId: 'a', scopeKey: SCOPE, authorId: 'u1', adapterId: 'onebot', messageId: 'a-message', createdAt: NOW - 1000 });
+    const base = {
+      db, privacy, config: config({ actions: { allowReact: true, reactCooldownMinutes: 0 } }),
+      scopeKey: SCOPE, viewer: viewer(), now: NOW, motive: 'interest' as const,
+      signalScore: 0.3, rhythm: rhythm(), platform: reactionPlatform(),
+    };
+    expect(createProactiveActionPlan(base).reaction?.messageId).toBe('m-1');
+    expect(createProactiveActionPlan({ ...base, personaContext: { personaId: 'a', memoryMode: 'persona' } }).reaction?.messageId).toBe('a-message');
+    expect(createProactiveActionPlan({ ...base, personaContext: { personaId: 'b', memoryMode: 'persona' } }).reaction).toBeUndefined();
+  });
+
   it('L1 react 只在适配器支持、存在消息 id、配额/冷却允许时产生', async () => {
     const { db, privacy } = setup();
     const platform = reactionPlatform();

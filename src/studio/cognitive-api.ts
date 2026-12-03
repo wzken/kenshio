@@ -134,7 +134,7 @@ function viewerFor(scopeKey: ScopeKey): PrivacyViewer {
 
 /**
  * 把 atoms 行还原成 `PrivacyWall.canRead` 需要的记录形状。
- * `canRead` 只使用 `visibility` 与 `scopeKey`（见 `src/ledger/privacy.ts`），
+ * `canRead` 同时检查可见性、作用域和人格分区，
  * 其余字段按行原样映射，避免为了过墙而伪造一个"看起来可信"的对象。
  */
 function atomRecordOf(row: Record<string, unknown>): AtomRecord {
@@ -143,6 +143,7 @@ function atomRecordOf(row: Record<string, unknown>): AtomRecord {
     id: String(row.id),
     kind: String(row.kind) as AtomRecord['kind'],
     scopeKey: String(row.scope_key) as ScopeKey,
+    ...(row.persona_id != null ? { personaId: String(row.persona_id) } : {}),
     visibility: String(row.visibility) as AtomRecord['visibility'],
     content: String(row.content),
     anchors: String(row.anchors ?? '').split(/\s+/).filter(Boolean),
@@ -931,18 +932,26 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
           const scopeKey = text(request.body?.scopeKey) || text(request.query?.scopeKey);
           if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
           const link = db
-            .prepare('SELECT seq, relation, scope_key FROM links WHERE seq = ?')
-            .get(seq) as { seq: number; relation: string; scope_key: string } | undefined;
+            .prepare('SELECT seq, relation, scope_key, src_id, dst_id FROM links WHERE seq = ?')
+            .get(seq) as { seq: number; relation: string; scope_key: string; src_id: string; dst_id: string } | undefined;
           if (!link) return error(404, 'link not found');
           if (link.relation !== 'SUPERSEDES') return error(400, 'only SUPERSEDES links can be rolled back');
           if (link.scope_key !== scopeKey) return error(403, 'link is not in this scope');
+          const viewer = viewerFor(scopeKey as ScopeKey);
+          const source = cognitive.getAtom(link.src_id);
+          const target = cognitive.getAtom(link.dst_id);
+          if (!source || !target || !privacy.canRead(viewer, source) || !privacy.canRead(viewer, target)) {
+            return error(403, 'link is not visible in this scope');
+          }
           const result = rollbackSupersede(db, seq);
           return { status: 200, body: { ok: result.restored, result } };
         }
         case 'GET /api/cognitive/scopes': {
           // LIMIT 必须有：atoms 是 append-only，无界 GROUP BY 会在请求线程里同步阻塞事件循环。
           const rows = db.prepare(
-            'SELECT scope_key, COUNT(*) AS atoms, MAX(created_at) AS lastAt FROM atoms GROUP BY scope_key ORDER BY lastAt DESC LIMIT 200',
+            `SELECT scope_key, COUNT(*) AS atoms, MAX(created_at) AS lastAt FROM atoms
+             WHERE persona_id IS NULL AND scope_key NOT GLOB 'persona:*'
+             GROUP BY scope_key ORDER BY lastAt DESC LIMIT 200`,
           ).all() as Array<{ scope_key: string; atoms: number; lastAt: number }>;
           return { status: 200, body: { scopes: rows.map((row) => ({ scopeKey: row.scope_key, atoms: Number(row.atoms), lastAt: Number(row.lastAt) })) } };
         }

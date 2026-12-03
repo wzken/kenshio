@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Database } from 'better-sqlite3';
 import { createPersonaStore } from '../../src/ledger/personas.ts';
+import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { openLedgerDb, seedAtom } from './ledger-test-utils.ts';
 
 /**
@@ -294,5 +295,101 @@ describe('LEDGER-05 共用大脑与人格事务', () => {
     expect(store.get('persona-a')?.body).toBe('v2（人工修订）');
     expect(store.get('persona-a')?.revision).toBe(2);
     expect(store.listEvolutions('persona-a', 'pending')).toHaveLength(1);
+  });
+
+  it('defaults to shared memory and persists explicit persona brain switches with revision checks', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    expect(store.create({ id: 'shared', name: 'shared', body: 'body' }).memoryMode).toBe('shared');
+    expect(store.create({ id: 'isolated', name: 'isolated', body: 'body', memoryMode: 'persona' }).memoryMode).toBe('persona');
+    expect(store.update('shared', { memoryMode: 'persona' }, { expectedRevision: 1 })).toMatchObject({ memoryMode: 'persona', revision: 2 });
+    expect(store.update('shared', { name: 'renamed' }).memoryMode).toBe('persona');
+    expect(() => store.update('shared', { memoryMode: 'invalid' as never })).toThrow(/memoryMode/);
+    expect(() => store.update('shared', { memoryMode: null as never })).toThrow(/memoryMode/);
+    expect(() => store.create({ id: 'bad', name: 'bad', body: 'body', memoryMode: 'invalid' as never })).toThrow(/memoryMode/);
+    expect(store.get('shared')?.revision).toBe(3);
+  });
+
+  it('stores bounded self memories with exact persona ownership and soft deletion evidence', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    store.create({ id: 'a', name: 'A', body: 'body' });
+    store.create({ id: 'b', name: 'B', body: 'body' });
+    const first = store.addSelfMemory('a', { content: ' 我开始喜欢读诗。 ', subjectKey: 'self:reading' });
+    const second = store.addSelfMemory('a', { content: '我练习用更清楚的方式表达。' });
+    const other = store.addSelfMemory('b', { content: '我喜欢绘画。' });
+    expect(first).toMatchObject({ kind: 'claim', scopeKey: 'persona:a', personaId: 'a', visibility: 'public', content: '我开始喜欢读诗。', isActive: true });
+    expect(store.listSelfMemories('a').map((atom) => atom.id)).toEqual([second.id, first.id]);
+    expect(store.listSelfMemories('a', 1).map((atom) => atom.id)).toEqual([second.id]);
+    expect(store.deleteSelfMemory('a', other.id)).toBe(false);
+    expect(store.deleteSelfMemory('a', first.id)).toBe(true);
+    expect(store.deleteSelfMemory('a', first.id)).toBe(false);
+    expect(store.listSelfMemories('a').map((atom) => atom.id)).toEqual([second.id]);
+    expect(db.prepare('SELECT is_active FROM atoms WHERE id = ?').get(first.id)).toEqual({ is_active: 0 });
+    expect(db.prepare("SELECT relation FROM links WHERE dst_id = ? AND relation = 'SUPERSEDES'").get(first.id)).toEqual({ relation: 'SUPERSEDES' });
+    expect(db.prepare('SELECT rowid FROM fts_atoms WHERE rowid = ?').get(first.seq)).toBeUndefined();
+    expect(() => store.listSelfMemories('a', 0)).toThrow(RangeError);
+    expect(() => store.addSelfMemory('missing', { content: '我喜欢读诗。' })).toThrow(/not found/);
+    expect(() => store.addSelfMemory('../a', { content: '我喜欢读诗。' })).toThrow(TypeError);
+  });
+
+  it.each(['', 'a\u0000b', 'a\u202eb', '我记得他的QQ号是12345678', '联系人 a@example.com', '我记住密码：abc', '诗'.repeat(501)])(
+    'rejects unsafe self-memory content %j at the store boundary', (content) => {
+      db = openLedgerDb();
+      const store = createPersonaStore(db);
+      store.create({ id: 'a', name: 'A', body: 'body' });
+      expect(() => store.addSelfMemory('a', { content })).toThrow();
+      expect(store.listSelfMemories('a')).toEqual([]);
+    },
+  );
+
+  it('accepts the Unicode character limit and validates subject keys', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    store.create({ id: 'a', name: 'A', body: 'body' });
+    expect(store.addSelfMemory('a', { content: '🌱'.repeat(500) }).content).toBe('🌱'.repeat(500));
+    for (const subjectKey of ['', 'x\nb', 'x'.repeat(129)]) {
+      expect(() => store.addSelfMemory('a', { content: '我喜欢诗。', subjectKey })).toThrow();
+    }
+  });
+
+  it('applies the self-memory ownership and privacy checks to direct ledger writes', () => {
+    db = openLedgerDb();
+    const ledger = createCognitiveLedger(db);
+    ledger.personas.create({ id: 'a', name: 'A', body: 'body' });
+    ledger.personas.create({ id: 'invalid:id', name: 'invalid', body: 'body' });
+    const claim = { scopeKey: 'persona:a' as const, personaId: 'a', visibility: 'public' as const, content: '我喜欢诗。', subjectKey: 'self:poetry' };
+    expect(() => ledger.appendClaim({ ...claim, content: '私人邮箱 a@example.com' })).toThrow();
+    expect(() => ledger.appendClaim({ ...claim, personaId: 'b' })).toThrow();
+    expect(() => ledger.appendClaim({ ...claim, visibility: 'private' })).toThrow();
+    expect(() => ledger.appendClaim({ ...claim, personaId: 'invalid:id', scopeKey: 'persona:invalid:id' })).toThrow();
+    expect(() => ledger.appendUtterance(claim)).toThrow();
+    expect(() => ledger.appendDirective({ ...claim, directive: { kind: 'followup', reason: '我喜欢诗。', dueAt: 1 } })).toThrow();
+    expect(() => ledger.supersede({ ...claim, content: '账号是12345678' })).toThrow();
+    expect(() => ledger.coreBlocks.upsert({ ...claim, key: 'profile', label: '成长', content: '私人邮箱 a@example.com' })).toThrow();
+    expect(() => ledger.coreBlocks.upsert({ ...claim, key: 'profile', label: '联系人 a@example.com' })).toThrow();
+    expect(ledger.personas.listSelfMemories('a')).toEqual([]);
+  });
+
+  it('deleting a persona atomically retires its self atoms and removes its self core blocks', () => {
+    db = openLedgerDb();
+    const store = createPersonaStore(db);
+    store.create({ id: 'kenshio', name: 'K', body: 'body' });
+    store.create({ id: 'a', name: 'A', body: 'body' });
+    const memory = store.addSelfMemory('a', { content: '我练习写诗。' });
+    const ledger = createCognitiveLedger(db);
+    ledger.coreBlocks.upsert({ scopeKey: 'persona:a', personaId: 'a', key: 'growth', label: '成长', content: '我喜欢诗。', visibility: 'public' });
+    ledger.coreBlocks.upsert({ scopeKey: 'persona:kenshio', personaId: 'kenshio', key: 'growth', label: '成长', content: '我喜欢绘画。', visibility: 'public' });
+    expect(store.listSelfCoreBlocks('a')).toHaveLength(1);
+    db.exec("CREATE TRIGGER reject_persona_removal BEFORE DELETE ON personas BEGIN SELECT RAISE(ABORT, 'injected failure'); END");
+    expect(() => store.delete('a')).toThrow(/injected failure/);
+    expect(store.listSelfMemories('a')).toHaveLength(1);
+    expect(store.listSelfCoreBlocks('a')).toHaveLength(1);
+    db.exec('DROP TRIGGER reject_persona_removal');
+    expect(store.delete('a')).toMatchObject({ ok: true });
+    expect(db.prepare('SELECT is_active FROM atoms WHERE id = ?').get(memory.id)).toEqual({ is_active: 0 });
+    expect(db.prepare("SELECT key FROM core_blocks WHERE scope_key = 'persona:a'").all()).toEqual([]);
+    expect(store.listSelfCoreBlocks('kenshio')).toHaveLength(1);
+    expect(store.listSelfMemories('a')).toEqual([]);
   });
 });

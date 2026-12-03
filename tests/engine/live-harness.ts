@@ -358,6 +358,7 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   ctx.provide('actor', actor);
   const effects = createEffectDispatcher({ db, platform, personas: cognitive.personas });
   const tools = createBuiltinToolRegistry({
+    personas: cognitive.personas,
     db, privacy: cognitive.privacy, recall, media, platform,
     auth: ctx.get('auth'), approval: ctx.get('approval'),
   });

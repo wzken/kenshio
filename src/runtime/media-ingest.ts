@@ -456,7 +456,10 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
         let enrichedText: string | undefined;
         try {
           const outcome = await raceWithSignal(
-            options.media.enrich({ sha256: asset.sha256, kind, atomId: input.impulse.id, signal, backfillAtoms: false }),
+            options.media.enrich({
+              sha256: asset.sha256, kind, scopeKey: input.impulse.scopeKey,
+              atomId: input.impulse.id, signal, backfillAtoms: false,
+            }),
             signal,
           );
           enrichedText = outcome.asset.enrichedText;

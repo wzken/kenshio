@@ -225,25 +225,25 @@ ctx.pipeline.registerTool({
 | ChatRequest | interface | export interface ChatRequest { model?: ModelSlotValue; task: ModelTaskRole; sessionId: string; /** * 调用方归因（`chat` / `proactive` / `ext-cron` / `ext-research` / |
 | ChatResult | interface | export interface ChatResult { text: string; reasoning?: string; toolCalls?: ToolCall[]; /** 各协议归一化后的停止原因；`length` 时 toolCalls 已被驱动剥离。 */ finishReason?: ChatFini |
 | ChatType | type | export type ChatType = 'group' \| 'private'; |
-| ClaimInput | interface | export interface ClaimInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; content: string; /** 更替匹配的实体键（如 `user:u1:favorite-drink`）。 */ subjectKey: |
+| ClaimInput | interface | export interface ClaimInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; personaId?: string; content: string; /** 更替匹配的实体键（如 `user:u1:favorite-dri |
 | CognitiveLedger | interface | export interface CognitiveLedger { appendUtterance(input: UtteranceInput): AtomRecord; appendClaim(input: ClaimInput): AtomRecord; appendDirective(input: Direct |
 | ContentPart | type | export type ContentPart = \| { type: 'text'; text: string } \| { type: 'image'; path?: string; url?: string }; |
-| CoreBlock | interface | export interface CoreBlock { scopeKey: ScopeKey; key: string; visibility: Visibility; label: string; content: string; revision: number; updatedAt: number; meta: |
-| CoreBlockStore | interface | export interface CoreBlockStore { get(scopeKey: ScopeKey, key: string): CoreBlock \| undefined; list(scopeKey: ScopeKey): CoreBlock[]; upsert(input: CoreBlockUps |
-| CoreBlockUpsert | interface | export interface CoreBlockUpsert { scopeKey: ScopeKey; key: string; visibility: Visibility; label: string; content: string; meta?: Record<string, unknown>; expe |
+| CoreBlock | interface | export interface CoreBlock { scopeKey: ScopeKey; personaId?: string; key: string; visibility: Visibility; label: string; content: string; revision: number; upda |
+| CoreBlockStore | interface | export interface CoreBlockStore { get(scopeKey: ScopeKey, key: string, personaId?: string): CoreBlock \| undefined; list(scopeKey: ScopeKey, personaId?: string): |
+| CoreBlockUpsert | interface | export interface CoreBlockUpsert { scopeKey: ScopeKey; personaId?: string; key: string; visibility: Visibility; label: string; content: string; meta?: Record<st |
 | Decision | interface | export interface Decision { model?: ModelSlotValue; personaId?: string; systemPrompt?: string; allowedTools?: string[]; /** 人格的 few-shot 起始对话（成对 user/assistant） |
 | Deliverable | interface | export interface Deliverable { path: string; title?: string; mime?: string; kind: DeliverableKind; } |
 | DeliverableKind | type | export type DeliverableKind = 'markdown' \| 'code' \| 'image' \| 'table' \| 'file'; |
 | DeliveryReceipt | interface | export interface DeliveryReceipt { ok: boolean; adapterId: string; endpoint: Endpoint; scopeKey: ScopeKey; messageId?: string; /** 本次实际被降级的能力（空数组表示原样投递）。 */ deg |
 | DeliveryRequest | interface | export interface DeliveryRequest { scopeKey: ScopeKey; content: OutboundMessage; signal?: AbortSignal; /** 强制指定适配器；缺省按网络挑一个能力最匹配的。 */ adapterId?: string; /** 期望 |
 | DeliveryTarget | interface | export interface DeliveryTarget { adapterId: string; endpoint: Endpoint; scopeKey: ScopeKey; chatType: ChatType; targetId: string; /** Cancels delivery steps th |
-| DirectiveInput | interface | export interface DirectiveInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; directive: FollowupDirective; authorId?: string; createdAt?: number; |
+| DirectiveInput | interface | export interface DirectiveInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; personaId?: string; directive: FollowupDirective; authorId?: string; |
 | EmbedProfile | interface | export interface EmbedProfile { id: string; modality: 'text' \| 'vision'; /** 实际使用的模型 uid（`endpointId/modelId`）。换同名同维度模型时靠它触发向量重建。 */ modelUid?: string; dim: num |
 | EmbedRequest | interface | export interface EmbedRequest { texts: string[]; kind: 'query' \| 'document'; modality?: 'text' \| 'vision'; signal?: AbortSignal; } |
 | EmbedResult | interface | export interface EmbedResult { vectors: Float32Array[]; profile: EmbedProfile; } |
 | Endpoint | type | export type Endpoint = `${string}:${ChatType}:${string}`; |
 | ExtPage | interface | export interface ExtPage { pluginName: string; title: string; group?: 'extension'; icon?: string; tooltip?: string; /** * 内置 React 视图键（如 `cron` / `knowledge-bas |
-| ForgetClaimInput | interface | export interface ForgetClaimInput { atomId: string; scopeKey: ScopeKey; /** 可审计原因；写入 SUPERSEDES evidence。 */ reason?: string; now?: number; } |
+| ForgetClaimInput | interface | export interface ForgetClaimInput { atomId: string; scopeKey: ScopeKey; personaId?: string; /** 可审计原因；写入 SUPERSEDES evidence。 */ reason?: string; now?: number; |
 | ForwardNode | interface | export interface ForwardNode extends RichMessageParts { uin?: string; name?: string; text?: string; images?: string[]; videos?: string[]; } |
 | GovernanceActiveSession | interface | export interface GovernanceActiveSession { sessionId: string; platform: string; chatType: ChatType; groupId?: string; groupName?: string; lastSender?: string; l |
 | GovernanceCounters | interface | export interface GovernanceCounters { /** 该会话最近 60s 内已放行的触发次数。 */ sentThisMinute: number; /** 该发送者当日已放行的陌生私聊回复次数。 */ privateMessagesToday: number; } |
@@ -276,7 +276,7 @@ ctx.pipeline.registerTool({
 | MediaAssetPatch | interface | export interface MediaAssetPatch { caption?: string; ocrText?: string; moodTags?: readonly string[]; /** 仅在管理员显式晋升公共库时使用；其余场景只允许 `'global'`。 */ scopeKey?: Scope |
 | MediaBatchAction | type | export type MediaBatchAction = 'approve' \| 'reject' \| 'set_role' \| 'enrich'; |
 | MediaBatchOutcome | interface | export interface MediaBatchOutcome { ok: number; failed: number; errors: readonly MediaRejectDetail[]; } |
-| MediaEnrichOptions | interface | export interface MediaEnrichOptions { sha256: string; kind: 'vision' \| 'asr'; signal?: AbortSignal; /** Inbound callers defer atom writes until SafetyGate has i |
+| MediaEnrichOptions | interface | export interface MediaEnrichOptions { sha256: string; kind: 'vision' \| 'asr'; scopeKey?: string; signal?: AbortSignal; /** Inbound callers defer atom writes unt |
 | MediaImportResult | interface | export interface MediaImportResult { imported: number; skipped: number; /** 路径穿越/非法扩展名/sha 不匹配/host-sync 等被拒绝的条目名。 */ rejected: readonly string[]; /** 与 `reject |
 | MediaListQuery | interface | export interface MediaListQuery { /** 空串表示不过滤（`global` / `all` 由 API 层展开）。 */ scopeKey?: string; role?: MediaRole; reviewStatus?: MediaReviewStatus; q?: string; |
 | MediaListResult | interface | export interface MediaListResult { assets: MediaAsset[]; total: number; /** 全量（同一筛选条件）聚合摘要；分页不影响它。 */ stats: MediaStats; } |
@@ -295,11 +295,13 @@ ctx.pipeline.registerTool({
 | ModelTaskRole | type | export type ModelTaskRole = \| 'chat' \| 'vision' \| 'asr' \| 'distill' \| 'judge' \| 'coding' \| 'embed_text' \| 'embed_vision'; |
 | OutboundMessage | interface | export interface OutboundMessage { text?: string; /** 分段气泡；需要 `segmentedReply` 能力，否则合并为单条。 */ segments?: readonly string[]; /** 与 `segments` 对齐的泡间延迟（毫秒）；首元素不参与等 |
 | PendingApproval | interface | export interface PendingApproval { requestId: string; action: string; summary: string; details?: unknown; sessionId?: string; requesterId?: string; createdAt: n |
-| PersonaCreateInput | interface | export interface PersonaCreateInput { id: string; name: string; body: string; beginDialogs?: readonly ChatMessage[]; toolMode?: PersonaToolMode; selectedTools?: |
+| PersonaCreateInput | interface | export interface PersonaCreateInput { id: string; name: string; body: string; memoryMode?: PersonaMemoryMode; beginDialogs?: readonly ChatMessage[]; toolMode?: |
 | PersonaEvolutionInput | interface | export interface PersonaEvolutionInput { personaId: string; proposedBody: string; rationale?: string; baseRevision?: number; } |
 | PersonaEvolutionRecord | interface | export interface PersonaEvolutionRecord { id: string; personaId: string; /** 受控演化区块：只允许 IRIS_EVOLUTION。 */ block: 'IRIS_EVOLUTION'; status: 'pending' \| 'approve |
-| PersonaPatch | interface | export interface PersonaPatch { name?: string; body?: string; beginDialogs?: readonly ChatMessage[]; toolMode?: PersonaToolMode; selectedTools?: readonly string |
-| PersonaRecord | interface | export interface PersonaRecord { id: string; name: string; /** 人格正文（对应 v1 systemPrompt）。 */ body: string; beginDialogs: ChatMessage[]; /** 人格级工具范围：全部 / 仅选中 / 完全 |
+| PersonaPatch | interface | export interface PersonaPatch { memoryMode?: PersonaMemoryMode; name?: string; body?: string; beginDialogs?: readonly ChatMessage[]; toolMode?: PersonaToolMode; |
+| PersonaRecord | interface | export interface PersonaRecord { id: string; name: string; /** 人格正文（对应 v1 systemPrompt）。 */ body: string; memoryMode: PersonaMemoryMode; beginDialogs: ChatMessa |
+| PersonaMemoryMode | type | export type PersonaMemoryMode = 'shared' \| 'persona'; |
+| PersonaContext | interface | export interface PersonaContext { personaId: string; memoryMode: PersonaMemoryMode; } |
 | PersonaStore | interface | export interface PersonaStore { create(input: PersonaCreateInput): PersonaRecord; get(id: string): PersonaRecord \| undefined; list(): PersonaRecord[]; update(id |
 | PersonaToolMode | type | export type PersonaToolMode = 'all' \| 'selected' \| 'none'; |
 | PipelineRequest | interface | export interface PipelineRequest { event: UnifiedMessageEvent; decision: Decision; contextSlots: Record<string, string>; tools: ToolSpec[]; history: ChatMessage |
@@ -319,9 +321,9 @@ ctx.pipeline.registerTool({
 | ReplyContent | type | export type ReplyContent = \| string \| (RichMessageParts & { text?: string; images?: string[]; /** * 显式交稿产物：由 `present_artifact` 等工具返回。 * WebChat 用它在右侧产物抽屉中打开预览； |
 | RichMessageParts | interface | export interface RichMessageParts { /** @ 目标 QQ（OneBot `at` 段）。 */ ats?: string[]; /** QQ 表情 ID（OneBot `face` 段）。 */ faces?: number[]; /** 语音文件/URL（OneBot `reco |
 | SchemaField | type | export type SchemaField = \| { type: 'string' \| 'textarea' \| 'string[]'; label: string; default?: unknown; help?: string; secret?: boolean; group?: string; } \| { |
-| ScopeKey | type | export type ScopeKey = `${string}:${ChatType}:${string}`; |
+| ScopeKey | type | export type ScopeKey = `${string}:${ChatType}:${string}` \| `persona:${string}`; |
 | SenderRole | type | export type SenderRole = 'owner' \| 'admin' \| 'member'; |
-| SupersedeInput | interface | export interface SupersedeInput { scopeKey: ScopeKey; visibility: Visibility; content: string; subjectKey: string; anchors?: readonly string[]; sourceAtomIds?: |
+| SupersedeInput | interface | export interface SupersedeInput { scopeKey: ScopeKey; visibility: Visibility; personaId?: string; content: string; subjectKey: string; anchors?: readonly string |
 | SupersedeResult | interface | export interface SupersedeResult { claim: AtomRecord; superseded: readonly AtomRecord[]; edges: readonly LinkRecord[]; } |
 | ToolCall | interface | export interface ToolCall { id: string; name: string; args: unknown; /** * 驱动解析工具参数失败时的原因。 * 存在该字段时 reason-loop 绝不执行该调用，只回传结构化纠错提示。 */ parseError?: string; } |
 | ToolCallContext | interface | export interface ToolCallContext { event?: UnifiedMessageEvent; signal: AbortSignal; } |
@@ -341,7 +343,7 @@ ctx.pipeline.registerTool({
 | TurnStarted | interface | export interface TurnStarted { event: UnifiedMessageEvent; scopeKey: ScopeKey; } |
 | UnifiedImpulse | interface | export interface UnifiedImpulse { id: string; kind: ImpulseKind; scopeKey: ScopeKey; chatType: ChatType; /** 逻辑记忆域：qq / web。 */ network: string; adapterId?: str |
 | UnifiedMessageEvent | interface | export interface UnifiedMessageEvent { platform: string; chatType: ChatType; /** 适配器视角的会话键（`group:<gid>` / `private:<uid>`）；仅供插件历史与 WebChat 使用。 */ sessionId: st |
-| UtteranceInput | interface | export interface UtteranceInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; adapterId?: string; content: string; enrichedText?: string; mediaSha2 |
+| UtteranceInput | interface | export interface UtteranceInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; personaId?: string; adapterId?: string; content: string; enrichedText |
 | Visibility | type | export type Visibility = 'public' \| 'group_shared' \| 'private'; |
 | WaitNextReplyOptions | interface | export interface WaitNextReplyOptions { sessionId: string; senderId?: string; /** 默认 60s，最终钳制在 1s..300s。 */ timeoutMs?: number; signal?: AbortSignal; filter?: ( |
 | WebuiRequest | interface | export interface WebuiRequest { params?: Record<string, string>; query?: Record<string, string \| undefined>; body?: Record<string, unknown>; headers?: Record<st |

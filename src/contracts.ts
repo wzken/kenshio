@@ -38,6 +38,7 @@ export type {
   EndpointParts,
   PrivacyViewer,
   PrivacyClause,
+  PrivacyClauseOptions,
   MemberAliasInput,
   PrivacyWall,
   AtomKind,
@@ -61,6 +62,8 @@ export type {
   CoreBlockUpsert,
   CoreBlockStore,
   PersonaRecord,
+  PersonaMemoryMode,
+  PersonaContext,
   PersonaCreateInput,
   PersonaPatch,
   PersonaToolMode,
@@ -95,7 +98,7 @@ export type {
   Distiller,
   DistillerOptions,
 } from './ledger/contracts.ts';
-export { ADMIN_DIRECTORY_PATH, MEMBER_ALIAS_TTL_MS } from './ledger/contracts.ts';
+export { ADMIN_DIRECTORY_PATH, MEMBER_ALIAS_TTL_MS, PERSONA_SELF_SCOPE_RE } from './ledger/contracts.ts';
 export type {
   MediaRole,
   MediaReviewStatus,

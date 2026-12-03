@@ -469,7 +469,7 @@ describe('提供商与配置中心：错误原因、密钥哨兵与并发一致�
 
   it('keeps model page single-level tabs and reloads plugins after config-center saves', () => {
     const page = TSX_FILES.find((item) => item.rel === 'views/models/ModelsPage.tsx');
-    const tabs = TSX_FILES.find((item) => item.rel === 'components/ui/coss.tsx');
+    const tabs = TSX_FILES.find((item) => item.rel === 'components/ui/primitives.tsx');
     const app = TSX_FILES.find((item) => item.rel === 'App.tsx');
     expect(page).toBeDefined();
     expect(tabs).toBeDefined();
@@ -559,7 +559,7 @@ describe('提供商与配置中心：错误原因、密钥哨兵与并发一致�
   });
 
   it('groups pipeline schema fields and lets config-center search groups and restore drafts', () => {
-    const schemaForm = fs.readFileSync(path.join(CONSOLE_SRC, 'components', 'ui', 'coss.tsx'), 'utf8');
+    const schemaForm = fs.readFileSync(path.join(CONSOLE_SRC, 'components', 'ui', 'schema-form.tsx'), 'utf8');
     const configCenter = fs.readFileSync(path.join(CONSOLE_SRC, 'views', 'ConfigCenterView.tsx'), 'utf8');
 
     expect(schemaForm).toContain("String(field.group ?? '')");

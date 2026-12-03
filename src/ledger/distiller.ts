@@ -11,6 +11,7 @@ import type {
   Distiller,
   DistillerOptions,
   LlmUsage,
+  PersonaContext,
   ScopeKey,
   Visibility,
 } from '../contracts.ts';
@@ -271,6 +272,7 @@ export function createDistiller(options: DistillerOptions): Distiller {
   function sourceAtomIds(
     scopeKey: string,
     visibility: Visibility,
+    personaId: string | null,
     seqs: readonly number[] | undefined,
   ): string[] {
     if (!seqs || seqs.length === 0) return [];
@@ -278,15 +280,16 @@ export function createDistiller(options: DistillerOptions): Distiller {
       .prepare(
         `SELECT id FROM atoms
          WHERE seq IN (${seqs.map(() => '?').join(', ')})
-           AND scope_key = ? AND visibility = ?`,
+           AND scope_key = ? AND visibility = ? AND persona_id IS ?`,
       )
-      .all(...seqs, scopeKey, visibility) as Array<{ id: string }>;
+      .all(...seqs, scopeKey, visibility, personaId) as Array<{ id: string }>;
     return rows.map((row) => row.id);
   }
 
   function insertRelation(
     scopeKey: string,
     visibility: Visibility,
+    personaId: string | null,
     relation: { srcAtomId: string; dstAtomId: string; evidence?: string; weight?: number },
     now: number,
   ): boolean {
@@ -294,8 +297,8 @@ export function createDistiller(options: DistillerOptions): Distiller {
     const exists = (id: string) =>
       Boolean(
         db
-          .prepare('SELECT 1 AS hit FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ?')
-          .get(id, scopeKey, visibility),
+          .prepare('SELECT 1 AS hit FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ? AND persona_id IS ?')
+          .get(id, scopeKey, visibility, personaId),
       );
     if (!exists(relation.srcAtomId) || !exists(relation.dstAtomId)) return false;
     const weight =
@@ -320,17 +323,19 @@ export function createDistiller(options: DistillerOptions): Distiller {
   function applyCoreBlocks(
     scopeKey: string,
     visibility: Visibility,
+    personaId: string | null,
+    partitionKey: string,
     blocks: readonly DistillCoreBlockDraft[],
     now: number,
   ): number {
     if (blocks.length === 0) return 0;
-    const refreshKey = `distill:core-refresh:${scopeKey}`;
+    const refreshKey = `distill:core-refresh:${partitionKey}`;
     const last = Number(getLedgerMeta(db, refreshKey) ?? 0);
     if (last > 0 && now - last < coreRefreshMs) return 0;
     const upsert = db.prepare(
-      `INSERT INTO core_blocks (scope_key, key, visibility, label, content, revision, updated_at, meta)
-       VALUES (?, ?, ?, ?, ?, 1, ?, '{}')
-       ON CONFLICT(scope_key, key) DO UPDATE SET
+      `INSERT INTO core_blocks (scope_key, key, visibility, label, content, revision, updated_at, meta, persona_id)
+       VALUES (?, ?, ?, ?, ?, 1, ?, '{}', ?)
+       ON CONFLICT DO UPDATE SET
          visibility = excluded.visibility,
          label = excluded.label,
          content = excluded.content,
@@ -346,6 +351,7 @@ export function createDistiller(options: DistillerOptions): Distiller {
         block.label,
         block.content,
         now,
+        personaId,
       );
       applied += 1;
     }
@@ -356,13 +362,14 @@ export function createDistiller(options: DistillerOptions): Distiller {
   function insertClaim(
     scopeKey: string,
     visibility: Visibility,
+    personaId: string | null,
     claim: DistillClaimDraft,
     now: number,
   ): string {
     const id = `dclaim-${randomUUID()}`;
     db.prepare(
-      `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at)
-       VALUES (?, 'claim', ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id)
+       VALUES (?, 'claim', ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       scopeKey,
@@ -372,12 +379,13 @@ export function createDistiller(options: DistillerOptions): Distiller {
       normalizeAnchors(claim.anchors, claim.content).join(' '),
       JSON.stringify({ distilled: true, ...(claim.confidence !== undefined ? { confidence: claim.confidence } : {}) }),
       now,
+      personaId,
     );
     const seq = Number(
       (db.prepare('SELECT seq FROM atoms WHERE id = ?').get(id) as { seq: number }).seq,
     );
     indexAtomFts(db, { seq, content: claim.content });
-    for (const sourceId of sourceAtomIds(scopeKey, visibility, claim.sourceSeqs)) {
+    for (const sourceId of sourceAtomIds(scopeKey, visibility, personaId, claim.sourceSeqs)) {
       db.prepare(
         `INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, meta, created_at)
          VALUES (?, ?, 'DERIVED_FROM', ?, ?, '{}', ?)`,
@@ -386,185 +394,220 @@ export function createDistiller(options: DistillerOptions): Distiller {
     return id;
   }
 
-  const distiller: Distiller = {
+  async function distillPartition(scopeKey: ScopeKey, personaId: string | null): Promise<DistillResult> {
+    const partitionKey = personaId === null ? scopeKey : JSON.stringify([scopeKey, personaId]);
+    const now = nowFn();
+    const emptyBudget = budgetSnapshot(now);
+    const base = {
+      processed: 0,
+      claims: 0,
+      relations: 0,
+      supersedes: 0,
+      coreBlocks: 0,
+      tokensUsed: 0,
+      budget: emptyBudget,
+    };
+    // 入口先做 scope 合法性校验：非法 scope 一律拒绝写入并告警，绝不 fail-open 成 public。
+    if (!SAFE_SCOPE_KEY_RE.test(String(scopeKey ?? ''))) {
+      console.warn('[distiller] 非法 scopeKey，已拒绝蒸馏（fail-closed）', {
+        scopeKey: String(scopeKey ?? ''),
+      });
+      return { ok: false, error: `invalid scopeKey: ${String(scopeKey ?? '')}`, ...base };
+    }
+    if (inFlightScopes.has(partitionKey)) {
+      return { ok: false, error: `distillation already in flight: ${scopeKey}`, ...base };
+    }
+    inFlightScopes.add(partitionKey);
+    try {
+      const cursor = readCursor(partitionKey);
+      const pending = db
+        .prepare(
+          `SELECT seq, id, content, scope_key, visibility, created_at FROM atoms
+           WHERE kind = 'utterance' AND scope_key = ? AND persona_id IS ? AND seq > ?
+           ORDER BY seq ASC LIMIT ?`,
+        )
+        .all(scopeKey, personaId, cursor, batchSize) as UtteranceRow[];
+      if (pending.length === 0) {
+        return { ok: true, skipped: 'empty', ...base };
+      }
+
+      const backoff = readBackoff(partitionKey);
+      if (backoff && backoff.next_at > now) {
+        return {
+          ok: false,
+          skipped: 'backoff',
+          retryAt: backoff.next_at,
+          ...base,
+        };
+      }
+      if (emptyBudget.spent >= emptyBudget.limit) {
+        return { ok: false, skipped: 'budget', ...base };
+      }
+
+      const request: ChatRequest = {
+        task: 'distill',
+        sessionId: `distill:${partitionKey}`,
+        messages: [
+          {
+            role: 'system',
+            content:
+              '你是记忆蒸馏器。只输出 JSON：{"claims":[{"content":string,"subjectKey":string,"anchors":string[],"sourceSeqs":number[]}],' +
+              '"relations":[{"srcAtomId":string,"dstAtomId":string,"evidence":string}],' +
+              '"supersedes":[{"content":string,"subjectKey":string,"anchors":string[],"targetAtomId":string,"sourceSeqs":number[]}],' +
+              '"coreBlocks":[{"key":string,"label":string,"content":string}]}。不要输出 Markdown。',
+          },
+          {
+            role: 'user',
+            content: pending.map((row) => `[${row.seq}] ${row.content}`).join('\n'),
+          },
+        ],
+        ...(options.model ? { model: options.model } : {}),
+      };
+
+      let responseText: string;
+      let usage: LlmUsage | undefined;
+      try {
+        const response = await llm.chat(request);
+        responseText = response.text;
+        usage = response.usage;
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        const backoffState = recordBackoff(partitionKey, now, error);
+        return {
+          ok: false,
+          error,
+          retryAt: backoffState.nextAt,
+          ...base,
+          budget: budgetSnapshot(now),
+        };
+      }
+
+      const tokensUsed = recordUsage(now, usage);
+      const budget = budgetSnapshot(now);
+      const output = parseOutput(responseText);
+      if (!output) {
+        const backoffState = recordBackoff(partitionKey, now, 'invalid distill JSON');
+        return {
+          ok: false,
+          error: 'invalid distill JSON',
+          retryAt: backoffState.nextAt,
+          ...base,
+          tokensUsed,
+          budget,
+        };
+      }
+
+      const visibility = scopeVisibility(scopeKey);
+      const lastSeq = pending[pending.length - 1]!.seq;
+      try {
+        const applied = db.transaction(() => {
+          let claims = 0;
+          for (const claim of output.claims ?? []) {
+            insertClaim(scopeKey, visibility, personaId, claim, now);
+            claims += 1;
+          }
+
+          let relations = 0;
+          for (const relation of output.relations ?? []) {
+            if (insertRelation(scopeKey, visibility, personaId, relation, now)) relations += 1;
+          }
+
+          let supersedes = 0;
+          for (const supersede of output.supersedes ?? []) {
+            try {
+              const result = applySupersede(db, {
+                scopeKey,
+                ...(personaId === null ? {} : { personaId }),
+                visibility,
+                content: supersede.content,
+                subjectKey: supersede.subjectKey,
+                anchors: normalizeAnchors(supersede.anchors, supersede.content),
+                sourceAtomIds: sourceAtomIds(scopeKey, visibility, personaId, supersede.sourceSeqs),
+                ...(supersede.targetAtomId ? { targetAtomId: supersede.targetAtomId } : {}),
+                createdAt: now,
+              });
+              if (result.edges.length > 0) supersedes += 1;
+            } catch (err) {
+              console.warn('[distiller] 跳过无效 SUPERSEDES 目标，批次继续', {
+                scopeKey,
+                targetAtomId: supersede.targetAtomId ?? '',
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+
+          const coreBlocks = applyCoreBlocks(scopeKey, visibility, personaId, partitionKey, output.coreBlocks ?? [], now);
+          writeCursor(partitionKey, lastSeq, now);
+          db.prepare('DELETE FROM distill_backoff WHERE scope_key = ?').run(partitionKey);
+          return { claims, relations, supersedes, coreBlocks };
+        })();
+
+        return {
+          ok: true,
+          processed: pending.length,
+          cursor: lastSeq,
+          claims: applied.claims,
+          relations: applied.relations,
+          supersedes: applied.supersedes,
+          coreBlocks: applied.coreBlocks,
+          tokensUsed,
+          budget,
+        };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        const backoffState = recordBackoff(partitionKey, now, error);
+        return {
+          ok: false,
+          error,
+          retryAt: backoffState.nextAt,
+          ...base,
+          tokensUsed,
+          budget,
+        };
+      }
+    } finally {
+      inFlightScopes.delete(partitionKey);
+    }
+  }
+
+  return {
     budget(): DistillBudgetSnapshot {
       return budgetSnapshot(nowFn());
     },
 
-    async distill(scopeKey: ScopeKey): Promise<DistillResult> {
-      const now = nowFn();
-      const emptyBudget = budgetSnapshot(now);
-      const base = {
-        processed: 0,
-        claims: 0,
-        relations: 0,
-        supersedes: 0,
-        coreBlocks: 0,
-        tokensUsed: 0,
-        budget: emptyBudget,
+    async distill(scopeKey: ScopeKey, personaContext?: PersonaContext): Promise<DistillResult> {
+      if (personaContext) {
+        if (personaContext.memoryMode === 'persona' && !personaContext.personaId) {
+          return {
+            ok: false, error: 'invalid personaId', processed: 0, claims: 0, relations: 0,
+            supersedes: 0, coreBlocks: 0, tokensUsed: 0, budget: budgetSnapshot(nowFn()),
+          };
+        }
+        return distillPartition(scopeKey, personaContext.memoryMode === 'persona' ? personaContext.personaId : null);
+      }
+      const partitions = db.prepare(
+        "SELECT persona_id FROM atoms WHERE kind = 'utterance' AND scope_key = ? GROUP BY persona_id ORDER BY MIN(seq)",
+      ).all(scopeKey) as Array<{ persona_id: string | null }>;
+      if (partitions.length <= 1) return distillPartition(scopeKey, partitions[0]?.persona_id ?? null);
+      const results: DistillResult[] = [];
+      for (const partition of partitions) {
+        results.push(await distillPartition(scopeKey, partition.persona_id));
+      }
+      const failed = results.find((result) => !result.ok);
+      return {
+        ok: !failed,
+        ...(failed?.error ? { error: failed.error } : {}),
+        ...(failed?.retryAt ? { retryAt: failed.retryAt } : {}),
+        ...(failed?.skipped ? { skipped: failed.skipped } : {}),
+        ...(results.every((result) => result.skipped === 'empty') ? { skipped: 'empty' as const } : {}),
+        processed: results.reduce((sum, result) => sum + result.processed, 0),
+        claims: results.reduce((sum, result) => sum + result.claims, 0),
+        relations: results.reduce((sum, result) => sum + result.relations, 0),
+        supersedes: results.reduce((sum, result) => sum + result.supersedes, 0),
+        coreBlocks: results.reduce((sum, result) => sum + result.coreBlocks, 0),
+        tokensUsed: results.reduce((sum, result) => sum + result.tokensUsed, 0),
+        budget: budgetSnapshot(nowFn()),
       };
-      // 入口先做 scope 合法性校验：非法 scope 一律拒绝写入并告警，绝不 fail-open 成 public。
-      if (!SAFE_SCOPE_KEY_RE.test(String(scopeKey ?? ''))) {
-        console.warn('[distiller] 非法 scopeKey，已拒绝蒸馏（fail-closed）', {
-          scopeKey: String(scopeKey ?? ''),
-        });
-        return { ok: false, error: `invalid scopeKey: ${String(scopeKey ?? '')}`, ...base };
-      }
-      if (inFlightScopes.has(scopeKey)) {
-        return { ok: false, error: `distillation already in flight: ${scopeKey}`, ...base };
-      }
-      inFlightScopes.add(scopeKey);
-      try {
-        const cursor = readCursor(scopeKey);
-        const pending = db
-          .prepare(
-            `SELECT seq, id, content, scope_key, visibility, created_at FROM atoms
-             WHERE kind = 'utterance' AND scope_key = ? AND seq > ?
-             ORDER BY seq ASC LIMIT ?`,
-          )
-          .all(scopeKey, cursor, batchSize) as UtteranceRow[];
-        if (pending.length === 0) {
-          return { ok: true, skipped: 'empty', ...base };
-        }
-
-        const backoff = readBackoff(scopeKey);
-        if (backoff && backoff.next_at > now) {
-          return {
-            ok: false,
-            skipped: 'backoff',
-            retryAt: backoff.next_at,
-            ...base,
-          };
-        }
-        if (emptyBudget.spent >= emptyBudget.limit) {
-          return { ok: false, skipped: 'budget', ...base };
-        }
-
-        const request: ChatRequest = {
-          task: 'distill',
-          sessionId: `distill:${scopeKey}`,
-          messages: [
-            {
-              role: 'system',
-              content:
-                '你是记忆蒸馏器。只输出 JSON：{"claims":[{"content":string,"subjectKey":string,"anchors":string[],"sourceSeqs":number[]}],' +
-                '"relations":[{"srcAtomId":string,"dstAtomId":string,"evidence":string}],' +
-                '"supersedes":[{"content":string,"subjectKey":string,"anchors":string[],"targetAtomId":string,"sourceSeqs":number[]}],' +
-                '"coreBlocks":[{"key":string,"label":string,"content":string}]}。不要输出 Markdown。',
-            },
-            {
-              role: 'user',
-              content: pending.map((row) => `[${row.seq}] ${row.content}`).join('\n'),
-            },
-          ],
-          ...(options.model ? { model: options.model } : {}),
-        };
-
-        let responseText: string;
-        let usage: LlmUsage | undefined;
-        try {
-          const response = await llm.chat(request);
-          responseText = response.text;
-          usage = response.usage;
-        } catch (err) {
-          const error = err instanceof Error ? err.message : String(err);
-          const backoffState = recordBackoff(scopeKey, now, error);
-          return {
-            ok: false,
-            error,
-            retryAt: backoffState.nextAt,
-            ...base,
-            budget: budgetSnapshot(now),
-          };
-        }
-
-        const tokensUsed = recordUsage(now, usage);
-        const budget = budgetSnapshot(now);
-        const output = parseOutput(responseText);
-        if (!output) {
-          const backoffState = recordBackoff(scopeKey, now, 'invalid distill JSON');
-          return {
-            ok: false,
-            error: 'invalid distill JSON',
-            retryAt: backoffState.nextAt,
-            ...base,
-            tokensUsed,
-            budget,
-          };
-        }
-
-        const visibility = scopeVisibility(scopeKey);
-        const lastSeq = pending[pending.length - 1]!.seq;
-        try {
-          const applied = db.transaction(() => {
-            let claims = 0;
-            for (const claim of output.claims ?? []) {
-              insertClaim(scopeKey, visibility, claim, now);
-              claims += 1;
-            }
-
-            let relations = 0;
-            for (const relation of output.relations ?? []) {
-              if (insertRelation(scopeKey, visibility, relation, now)) relations += 1;
-            }
-
-            let supersedes = 0;
-            for (const supersede of output.supersedes ?? []) {
-              try {
-                const result = applySupersede(db, {
-                  scopeKey: scopeKey,
-                  visibility,
-                  content: supersede.content,
-                  subjectKey: supersede.subjectKey,
-                  anchors: normalizeAnchors(supersede.anchors, supersede.content),
-                  sourceAtomIds: sourceAtomIds(scopeKey, visibility, supersede.sourceSeqs),
-                  ...(supersede.targetAtomId ? { targetAtomId: supersede.targetAtomId } : {}),
-                  createdAt: now,
-                });
-                if (result.edges.length > 0) supersedes += 1;
-              } catch (err) {
-                console.warn('[distiller] 跳过无效 SUPERSEDES 目标，批次继续', {
-                  scopeKey,
-                  targetAtomId: supersede.targetAtomId ?? '',
-                  error: err instanceof Error ? err.message : String(err),
-                });
-              }
-            }
-
-            const coreBlocks = applyCoreBlocks(scopeKey, visibility, output.coreBlocks ?? [], now);
-            writeCursor(scopeKey, lastSeq, now);
-            db.prepare('DELETE FROM distill_backoff WHERE scope_key = ?').run(scopeKey);
-            return { claims, relations, supersedes, coreBlocks };
-          })();
-
-          return {
-            ok: true,
-            processed: pending.length,
-            cursor: lastSeq,
-            claims: applied.claims,
-            relations: applied.relations,
-            supersedes: applied.supersedes,
-            coreBlocks: applied.coreBlocks,
-            tokensUsed,
-            budget,
-          };
-        } catch (err) {
-          const error = err instanceof Error ? err.message : String(err);
-          const backoffState = recordBackoff(scopeKey, now, error);
-          return {
-            ok: false,
-            error,
-            retryAt: backoffState.nextAt,
-            ...base,
-            tokensUsed,
-            budget,
-          };
-        }
-      } finally {
-        inFlightScopes.delete(scopeKey);
-      }
     },
   };
-
-  return distiller;
 }

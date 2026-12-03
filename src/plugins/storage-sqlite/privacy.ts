@@ -18,5 +18,6 @@ export function buildPrivacyClause(
 ): { sql: string; params: unknown[] } {
   return createPrivacyWall(db).clause(viewerOf(event), alias, {
     memberAliasTtlMs: options.memberAliasTtlMs ?? 0,
+    visibilityOnly: true,
   });
 }

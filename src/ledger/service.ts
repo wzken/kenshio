@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
+import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
 import type {
   AtomRecord,
   ClaimInput,
@@ -15,13 +16,14 @@ import type {
   LinkInput,
   LinkRecord,
   MemberAliasRecord,
+  PersonaContext,
   RecentAtomsOptions,
   ScopeKey,
   SupersedeResult,
   UtteranceInput,
 } from '../contracts.ts';
 import { indexAtomFts, removeAtomFts } from './indexes.ts';
-import { createPersonaStore } from './personas.ts';
+import { createPersonaStore, validatePersonaSelfMemoryContent } from './personas.ts';
 import { createPrivacyWall } from './privacy.ts';
 import { applySupersede, rollbackSupersede } from './supersede.ts';
 
@@ -39,6 +41,7 @@ function atomFromRow(row: Row): AtomRecord {
     kind: String(row.kind) as AtomRecord['kind'],
     scopeKey: String(row.scope_key) as ScopeKey,
     visibility: String(row.visibility) as AtomRecord['visibility'],
+    ...(row.persona_id ? { personaId: String(row.persona_id) } : {}),
     ...(row.adapter_id ? { adapterId: String(row.adapter_id) } : {}),
     content: String(row.content),
     ...(row.subject_key ? { subjectKey: String(row.subject_key) } : {}),
@@ -77,11 +80,12 @@ function normalizeAnchors(anchors: readonly string[] | undefined): string {
 }
 
 function coreBlockStore(db: Database): CoreBlockStore {
-  const list = (scopeKey: ScopeKey): CoreBlock[] =>
-    (db.prepare('SELECT * FROM core_blocks WHERE scope_key = ? ORDER BY key').all(scopeKey) as Row[]).map((row) => ({
+  const list = (scopeKey: ScopeKey, personaId?: string): CoreBlock[] =>
+    (db.prepare('SELECT * FROM core_blocks WHERE scope_key = ? AND persona_id IS ? ORDER BY key').all(scopeKey, personaId ?? null) as Row[]).map((row) => ({
       scopeKey: String(row.scope_key) as ScopeKey,
       key: String(row.key),
       visibility: String(row.visibility) as CoreBlock['visibility'],
+      ...(row.persona_id ? { personaId: String(row.persona_id) } : {}),
       label: String(row.label),
       content: String(row.content),
       revision: Number(row.revision),
@@ -89,29 +93,39 @@ function coreBlockStore(db: Database): CoreBlockStore {
       meta: parseJson(row.meta, {}) as Record<string, unknown>,
     }));
   return {
-    get(scopeKey, key) { return list(scopeKey).find((block) => block.key === key); },
+    get(scopeKey, key, personaId) { return list(scopeKey, personaId).find((block) => block.key === key); },
     list,
     upsert(input: CoreBlockUpsert): CoreBlock {
       const run = db.transaction((): CoreBlock => {
-        const current = db.prepare('SELECT revision FROM core_blocks WHERE scope_key = ? AND key = ?').get(input.scopeKey, input.key) as { revision: number } | undefined;
+        if (String(input.scopeKey).startsWith('persona:')) {
+          if (!PERSONA_SELF_SCOPE_RE.test(input.scopeKey) || !input.personaId || input.scopeKey !== `persona:${input.personaId}` || input.visibility !== 'public') {
+            throw new Error('persona self memory scope/persona/visibility mismatch');
+          }
+          if (!db.prepare('SELECT 1 FROM personas WHERE id = ?').get(input.personaId)) {
+            throw new Error(`persona not found: ${input.personaId}`);
+          }
+          validatePersonaSelfMemoryContent(input.content);
+          validatePersonaSelfMemoryContent(input.label);
+        }
+        const current = db.prepare('SELECT revision FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?').get(input.scopeKey, input.key, input.personaId ?? null) as { revision: number } | undefined;
         if (input.expectedRevision !== undefined && (current?.revision ?? 0) !== input.expectedRevision) {
           throw new Error(`core block revision conflict: expected ${input.expectedRevision}`);
         }
         const revision = (current?.revision ?? 0) + 1;
         db.prepare(
-          `INSERT INTO core_blocks (scope_key, key, visibility, label, content, revision, updated_at, meta)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(scope_key, key) DO UPDATE SET
+          `INSERT INTO core_blocks (scope_key, key, visibility, label, content, revision, updated_at, meta, persona_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT DO UPDATE SET
              visibility=excluded.visibility, label=excluded.label, content=excluded.content,
              revision=excluded.revision, updated_at=excluded.updated_at, meta=excluded.meta`,
-        ).run(input.scopeKey, input.key, input.visibility, input.label, input.content, revision, Date.now(), JSON.stringify(input.meta ?? {}));
-        const block = list(input.scopeKey).find((item) => item.key === input.key);
+        ).run(input.scopeKey, input.key, input.visibility, input.label, input.content, revision, Date.now(), JSON.stringify(input.meta ?? {}), input.personaId ?? null);
+        const block = list(input.scopeKey, input.personaId).find((item) => item.key === input.key);
         if (!block) throw new Error('failed to read core block');
         return block;
       });
       return run();
     },
-    remove(scopeKey, key) { return db.prepare('DELETE FROM core_blocks WHERE scope_key = ? AND key = ?').run(scopeKey, key).changes > 0; },
+    remove(scopeKey, key, personaId) { return db.prepare('DELETE FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?').run(scopeKey, key, personaId ?? null).changes > 0; },
   };
 }
 
@@ -125,12 +139,13 @@ function tableExists(db: Database, name: string): boolean {
 function vectorCoverage(
   db: Database,
   scopeKey: ScopeKey,
+  personaId: string | null,
 ): { eligible: number; vectorized: number; pending: number; ratio: number } {
   const eligible = db
     .prepare(
-      "SELECT seq FROM atoms WHERE scope_key = ? AND is_active = 1 AND length(trim(content)) > 0",
+      "SELECT seq FROM atoms WHERE scope_key = ? AND persona_id IS ? AND is_active = 1 AND length(trim(content)) > 0",
     )
-    .all(scopeKey) as Array<{ seq: number | bigint }>;
+    .all(scopeKey, personaId) as Array<{ seq: number | bigint }>;
   if (eligible.length === 0) return { eligible: 0, vectorized: 0, pending: 0, ratio: 0 };
 
   const vectorSeqs = new Set<number>();
@@ -152,7 +167,7 @@ function vectorCoverage(
   };
 }
 
-function scopeCounts(db: Database, scopeKey: ScopeKey): {
+function scopeCounts(db: Database, scopeKey: ScopeKey, personaId: string | null): {
   totalAtoms: number;
   activeAtoms: number;
   activeClaims: number;
@@ -160,14 +175,14 @@ function scopeCounts(db: Database, scopeKey: ScopeKey): {
   kinds: LedgerKindStat[];
 } {
   const totalAtoms = Number(
-    (db.prepare('SELECT COUNT(*) AS c FROM atoms WHERE scope_key = ?').get(scopeKey) as { c: number }).c,
+    (db.prepare('SELECT COUNT(*) AS c FROM atoms WHERE scope_key = ? AND persona_id IS ?').get(scopeKey, personaId) as { c: number }).c,
   );
   const active = db
     .prepare(
       `SELECT kind, COUNT(*) AS total, SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active
-       FROM atoms WHERE scope_key = ? GROUP BY kind`,
+       FROM atoms WHERE scope_key = ? AND persona_id IS ? GROUP BY kind`,
     )
-    .all(scopeKey) as Array<{ kind: string; total: number; active: number | null }>;
+    .all(scopeKey, personaId) as Array<{ kind: string; total: number; active: number | null }>;
   const byKind = new Map(active.map((row) => [row.kind, row]));
   const kinds: LedgerKindStat[] = (['utterance', 'claim', 'directive'] as const).map((kind) => ({
     kind,
@@ -179,7 +194,7 @@ function scopeCounts(db: Database, scopeKey: ScopeKey): {
     activeAtoms: kinds.reduce((sum, row) => sum + row.active, 0),
     activeClaims: kinds.find((row) => row.kind === 'claim')?.active ?? 0,
     coreBlocks: Number(
-      (db.prepare('SELECT COUNT(*) AS c FROM core_blocks WHERE scope_key = ?').get(scopeKey) as { c: number }).c,
+      (db.prepare('SELECT COUNT(*) AS c FROM core_blocks WHERE scope_key = ? AND persona_id IS ?').get(scopeKey, personaId) as { c: number }).c,
     ),
     kinds,
   };
@@ -194,19 +209,27 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
     id?: string; kind: AtomRecord['kind']; scopeKey: ScopeKey; visibility: AtomRecord['visibility'];
     content: string; subjectKey?: string; anchors?: readonly string[]; authorId?: string; authorName?: string;
     adapterId?: string; messageId?: string; enrichedText?: string; mediaSha256?: string;
-    directiveJson?: string; createdAt?: number; meta?: Record<string, unknown>;
+    directiveJson?: string; createdAt?: number; meta?: Record<string, unknown>; personaId?: string;
   }): AtomRecord {
+    if (String(input.scopeKey).startsWith('persona:')) {
+      if (input.kind !== 'claim') throw new Error('persona self memory only supports claims');
+      if (!PERSONA_SELF_SCOPE_RE.test(input.scopeKey) || !input.personaId || input.scopeKey !== `persona:${input.personaId}` || input.visibility !== 'public') {
+        throw new Error('persona self memory scope/persona/visibility mismatch');
+      }
+      if (!personas.get(input.personaId)) throw new Error(`persona not found: ${input.personaId}`);
+      validatePersonaSelfMemoryContent(input.content);
+    }
     const id = input.id ?? `${input.kind}-${randomUUID()}`;
     const info = db.prepare(
       `INSERT INTO atoms (id, kind, scope_key, visibility, adapter_id, content, subject_key, anchors,
-        author_id, author_name, message_id, enriched_text, media_sha256, directive_json, meta, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        author_id, author_name, message_id, enriched_text, media_sha256, directive_json, meta, created_at, persona_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id, input.kind, input.scopeKey, input.visibility, input.adapterId ?? null, input.content,
       input.subjectKey ?? null, normalizeAnchors(input.anchors), input.authorId ?? null,
       input.authorName ?? null, input.messageId ?? null, input.enrichedText ?? null,
       input.mediaSha256 ?? null, input.directiveJson ?? null, JSON.stringify(input.meta ?? {}),
-      input.createdAt ?? Date.now(),
+      input.createdAt ?? Date.now(), input.personaId ?? null,
     );
     const row = db.prepare('SELECT * FROM atoms WHERE id = ?').get(id) as Row;
     indexAtomFts(db, { seq: Number(info.lastInsertRowid), content: input.content, ...(input.enrichedText ? { enrichedText: input.enrichedText } : {}) });
@@ -224,7 +247,7 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       return db.transaction(() => {
         const atom = insertAtom({ ...input, kind: 'claim' });
         for (const sourceId of input.sourceAtomIds ?? []) {
-          if (!db.prepare('SELECT 1 FROM atoms WHERE id = ?').get(sourceId)) continue;
+          if (!db.prepare('SELECT 1 FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ? AND persona_id IS ?').get(sourceId, input.scopeKey, input.visibility, input.personaId ?? null)) continue;
           db.prepare(
             "INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, meta, created_at) VALUES (?, ?, 'DERIVED_FROM', ?, ?, '{}', ?)",
           ).run(atom.id, sourceId, input.scopeKey, input.visibility, input.createdAt ?? Date.now());
@@ -236,6 +259,7 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       return db.transaction(() => insertAtom({
         id: input.id,
         kind: 'directive',
+        personaId: input.personaId,
         scopeKey: input.scopeKey,
         visibility: input.visibility,
         content: input.directive.reason,
@@ -246,6 +270,12 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       }))();
     },
     link(input: LinkInput): LinkRecord {
+      const source = db.prepare('SELECT scope_key, visibility, persona_id FROM atoms WHERE id = ?').get(input.srcId) as Row | undefined;
+      const target = db.prepare('SELECT scope_key, visibility, persona_id FROM atoms WHERE id = ?').get(input.dstId) as Row | undefined;
+      if (!source || !target || source.scope_key !== input.scopeKey || target.scope_key !== input.scopeKey ||
+          source.visibility !== input.visibility || target.visibility !== input.visibility || source.persona_id !== target.persona_id) {
+        throw new Error('link endpoints must share scope, visibility and persona');
+      }
       db.prepare(
         `INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, weight, evidence, meta, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -262,8 +292,9 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       return row ? atomFromRow(row) : undefined;
     },
     recentAtoms(scopeKey, options: RecentAtomsOptions = {}) {
-      const conditions = ['scope_key = ?'];
-      const params: unknown[] = [scopeKey];
+      const conditions = ['scope_key = ?', 'persona_id IS ?'];
+      const personaId = options.personaContext?.memoryMode === 'persona' ? options.personaContext.personaId : null;
+      const params: unknown[] = [scopeKey, personaId];
       if (!options.includeInactive) conditions.push('is_active = 1');
       if (options.kinds?.length) {
         conditions.push(`kind IN (${options.kinds.map(() => '?').join(',')})`);
@@ -278,11 +309,13 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
         if (!targetRow) throw new Error(`forget target not found: ${input.atomId}`);
         const target = atomFromRow(targetRow);
         if (target.scopeKey !== input.scopeKey) throw new Error('forget target is outside this scope');
+        if (target.personaId !== input.personaId) throw new Error('forget target is outside this persona');
         if (target.kind !== 'claim') throw new Error('only claims can be forgotten');
         if (!target.isActive) throw new Error('claim is already inactive');
         if (!target.subjectKey) throw new Error('claim has no subject key');
         const result = applySupersede(db, {
           scopeKey: input.scopeKey,
+          personaId: input.personaId,
           visibility: target.visibility,
           content: '（已忘记）',
           subjectKey: target.subjectKey,
@@ -304,10 +337,11 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       });
       return run();
     },
-    scopeOverview(scopeKey: ScopeKey): LedgerScopeOverview {
-      const counts = scopeCounts(db, scopeKey);
-      const coverage = vectorCoverage(db, scopeKey);
-      const persona = personas.personaForSession(scopeKey);
+    scopeOverview(scopeKey: ScopeKey, personaContext?: PersonaContext): LedgerScopeOverview {
+      const personaId = personaContext?.memoryMode === 'persona' ? personaContext.personaId : null;
+      const counts = scopeCounts(db, scopeKey, personaId);
+      const coverage = vectorCoverage(db, scopeKey, personaId);
+      const persona = personaContext ? personas.get(personaContext.personaId) : personas.personaForSession(scopeKey);
       return {
         scopeKey,
         activeClaims: counts.activeClaims,
@@ -321,8 +355,8 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       };
     },
     scopeHealth(scopeKey: ScopeKey): LedgerScopeHealth {
-      const counts = scopeCounts(db, scopeKey);
-      const coverage = vectorCoverage(db, scopeKey);
+      const counts = scopeCounts(db, scopeKey, null);
+      const coverage = vectorCoverage(db, scopeKey, null);
       const members = Number(
         (db.prepare('SELECT COUNT(*) AS c FROM member_aliases WHERE scope_key = ?').get(scopeKey) as { c: number }).c,
       );

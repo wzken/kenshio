@@ -59,6 +59,20 @@ describe('proactive signals 0-Token 信号引擎', () => {
     };
   }
 
+  it('reads human/bot signals only from the selected brain and defaults to shared', async () => {
+    const { db, privacy } = setup();
+    seedAtom(db, { id: 'shared', scopeKey: SCOPE, content: '共享问题吗？', authorId: 'u', createdAt: NOW - 300_000 });
+    seedAtom(db, { id: 'a', personaId: 'a', scopeKey: SCOPE, content: '甲的问题吗？', authorId: 'u', createdAt: NOW - 200_000 });
+    seedAtom(db, { id: 'b', personaId: 'b', scopeKey: SCOPE, content: '乙的问题吗？', authorId: 'u', createdAt: NOW - 100_000 });
+    seedAtom(db, { id: 'b-bot', personaId: 'b', scopeKey: SCOPE, content: '乙已回答', createdAt: NOW - 50_000 });
+    const base = { db, privacy, config: config({ unansweredQuestion: { enabled: true, minSilenceSec: 0 } }), scopeKey: SCOPE, viewer: viewer(SCOPE), now: NOW };
+    expect(await evaluateProactiveSignals(base)).toMatchObject({ latestHumanText: '共享问题吗？', unansweredQuestion: true });
+    expect(await evaluateProactiveSignals({ ...base, personaContext: { personaId: 'a', memoryMode: 'persona' } }))
+      .toMatchObject({ latestHumanText: '甲的问题吗？', unansweredQuestion: true });
+    expect(await evaluateProactiveSignals({ ...base, personaContext: { personaId: 'b', memoryMode: 'persona' } }))
+      .toMatchObject({ latestHumanText: '乙的问题吗？', unansweredQuestion: false });
+  });
+
   it('未答提问要求问题晚于 Bot 且达到静默阈值', async () => {
     const { db, privacy } = setup();
     seedAtom(db, {

@@ -830,7 +830,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       // 没有隐私墙时不能证明"可读"，一律 fail-closed。
       if (!privacy) return undefined;
       try {
-        const clause = privacy.clause(input.viewer);
+        const clause = privacy.clause(input.viewer, undefined, { visibilityOnly: true });
         const row = db
           .prepare(
             `SELECT * FROM media_assets
@@ -888,7 +888,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     async enrich(input: MediaEnrichOptions): Promise<MediaEnrichOutcome> {
       const { signal } = input;
       signal?.throwIfAborted();
-      const requestedScope = (input as MediaEnrichOptions & { scopeKey?: string }).scopeKey;
+      const requestedScope = input.scopeKey;
       let scopeKey: string | undefined;
       if (requestedScope) {
         scopeKey = requestedScope;
@@ -903,6 +903,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
           | undefined;
         scopeKey = atom?.scope_key;
       }
+      if (!scopeKey && (input.atomId || typeof input.atomSeq === 'number')) throw new Error('media enrichment atom scope unavailable');
       const row = rowBySha(input.sha256, scopeKey);
       if (!row) throw new Error(`media not found: ${input.sha256}`);
       const cached =

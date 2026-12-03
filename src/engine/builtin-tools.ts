@@ -12,8 +12,11 @@ import type {
   UnifiedMessageEvent,
   Visibility,
 } from '../contracts.ts';
+import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
+import { SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { applySupersede } from '../ledger/supersede.ts';
+import { turnPersonaContexts } from './persona-resolve.ts';
 import { scopeKeyOf, viewerOf as viewerOfEvent } from './scope.ts';
 
 /** 常驻工具（按 name 排序后进入 Segment 1 稳态前缀）。 */
@@ -64,7 +67,9 @@ const DESCRIPTIONS: Record<string, string> = {
   memory_save:
     '把值得长期记住的稳定事实或偏好写进记忆（例：称呼、口味、作息、长期目标、双方约定）。' +
     'subjectKey 是这条事实的主题键（例：「称呼」「喜欢的饮料」「时区」）：同一 subjectKey 后续可以用 memory_supersede 更新；' +
-    '省略 subjectKey 时按普通对话原文保存。只存稳定信息，不要存一次性闲聊、抱怨或临时状态，否则会污染长期记忆。',
+    '省略 subjectKey 时按普通对话原文保存。只存稳定信息，不要存一次性闲聊、抱怨或临时状态。' +
+    'target 默认 conversation。persona_self 只记角色自身的经历、成长、偏好和设定，内容会跨会话使用。' +
+    '禁止写入任何用户姓名、QQ 号、身份标识、私聊秘密或其他用户隐私。私聊中请使用 conversation。',
   memory_supersede:
     '当旧事实被新事实取代时使用：写入新事实并让旧事实失效（例：用户换了工作、常去的店搬了、改了称呼）。' +
     '必须同时给出 subjectKey（与旧事实相同的主题键）和 targetAtomId（被取代原子的 id，可先用 memory_recall 查到）；' +
@@ -94,6 +99,7 @@ const PARAMS: Record<string, ToolSpec['parameters']> = {
     properties: {
       content: { type: 'string' },
       subjectKey: { type: 'string' },
+      target: { type: 'string', enum: ['conversation', 'persona_self'] },
     },
     required: ['content'],
   },
@@ -252,8 +258,11 @@ export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinT
         return { ok: false, reason: '该工具仅限私聊' };
       }
       const viewer = viewerOf(event);
+      if (!SAFE_SCOPE_KEY_RE.test(viewer.scopeKey)) return { ok: false, reason: '隐私墙拒绝该作用域' };
+      const personaContext = turnPersonaContexts.get(event);
+      const personaId = personaContext?.memoryMode === 'persona' ? personaContext.personaId : undefined;
       try {
-        options.privacy.clause(viewer, 'a');
+        options.privacy.clause(viewer, 'a', { personaContext });
       } catch {
         return { ok: false, reason: '隐私墙拒绝该作用域' };
       }
@@ -301,14 +310,40 @@ export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinT
           const recalled = options.recall.recall({
             scopeKey: scopeKeyOf(event),
             viewer,
+            personaContext,
             text: query,
             limit: typeof args.limit === 'number' ? args.limit : 8,
           });
-          result = recalled.text;
+          const self = personaContext && options.personas
+            && PERSONA_SELF_SCOPE_RE.test(`persona:${personaContext.personaId}`)
+            && options.personas.get(personaContext.personaId)
+            ? options.personas.listSelfMemories(personaContext.personaId, 4)
+            : [];
+          result = self.length
+            ? [recalled.text, `### 角色自我记忆\n${JSON.stringify(self.map(({ id, content }) => ({ id, content })))}`].filter(Boolean).join('\n\n')
+            : recalled.text;
         } else if (name === 'memory_save') {
           const content = str(args, 'content');
           if (!content) return { ok: false, reason: '缺少记忆内容' };
           const subjectKey = str(args, 'subjectKey');
+          if (args.target !== undefined && args.target !== 'conversation' && args.target !== 'persona_self') {
+            return { ok: false, reason: 'target 必须是 conversation 或 persona_self' };
+          }
+          if (args.target === 'persona_self') {
+            if (!personaContext || !options.personas || event.chatType !== 'group' || event.synthetic === true) {
+              return { ok: false, reason: '跨会话自我记忆只能由已解析人格的真实群聊回合写入' };
+            }
+            const proposed = `${content}\n${subjectKey ?? ''}`.normalize('NFKC').toLowerCase();
+            const sender = event.senderName?.trim().normalize('NFKC').toLowerCase();
+            if ((sender && proposed.includes(sender)) || /(?:用户|群友|网友|私聊|他[的叫是]|她[的叫是]|\buser\b)/iu.test(proposed)) {
+              return { ok: false, reason: '角色自我记忆不得包含用户身份或会话隐私' };
+            }
+            options.personas.addSelfMemory(personaContext.personaId, {
+              content: args.content as string,
+              ...(args.subjectKey !== undefined ? { subjectKey: args.subjectKey as string } : {}),
+            });
+            return { ok: true, content: '角色自我记忆已保存', truncated: false };
+          }
           const id = `tool-${randomUUID()}`;
           // 原子落盘 + FTS：进程崩在两步之间会留下"有原子、搜不到"的幽灵记忆。
           const save = options.db.transaction(() => {
@@ -316,18 +351,18 @@ export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinT
               const info = options.db
                 .prepare(
                   `INSERT INTO atoms
-                     (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at)
-                   VALUES (?, 'claim', ?, ?, ?, ?, '', '{}', ?)`,
+                     (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id)
+                   VALUES (?, 'claim', ?, ?, ?, ?, '', '{}', ?, ?)`,
                 )
-                .run(id, scopeKeyOf(event), visibilityOf(event), content, subjectKey, Date.now());
+                .run(id, scopeKeyOf(event), visibilityOf(event), content, subjectKey, Date.now(), personaId ?? null);
               indexAtomFts(options.db, { seq: Number(info.lastInsertRowid), content });
               return;
             }
             const info = options.db
               .prepare(
                 `INSERT INTO atoms
-                   (id, kind, scope_key, visibility, content, author_id, author_name, meta, created_at)
-                 VALUES (?, 'utterance', ?, ?, ?, ?, ?, '{}', ?)`,
+                   (id, kind, scope_key, visibility, content, author_id, author_name, meta, created_at, persona_id)
+                 VALUES (?, 'utterance', ?, ?, ?, ?, ?, '{}', ?, ?)`,
               )
               .run(
                 id,
@@ -337,6 +372,7 @@ export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinT
                 event.senderId,
                 event.senderName ?? null,
                 Date.now(),
+                personaId ?? null,
               );
             indexAtomFts(options.db, { seq: Number(info.lastInsertRowid), content });
           });
@@ -352,6 +388,7 @@ export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinT
             visibility: visibilityOf(event),
             content,
             subjectKey,
+            personaId,
             ...(str(args, 'targetAtomId') ? { targetAtomId: str(args, 'targetAtomId')! } : {}),
           });
           result = '记忆已更替';

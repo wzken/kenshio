@@ -1,20 +1,30 @@
 import * as React from 'react';
-import { BadgeCheck, ChevronDown, ChevronRight, FlaskConical, Pencil, Plus, RefreshCw, Sparkles, Trash2, UserRound } from 'lucide-react';
+import { BadgeCheck, BookOpen, ChevronDown, ChevronRight, FlaskConical, Pencil, Plus, RefreshCw, Sparkles, Trash2, UserRound } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, Select, Textarea } from '../../components/ui/coss';
 import { extApi } from '../../lib/ext-api';
 import { api, errorCopy } from '../../lib/utils';
 import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection, fmtTime } from './shared';
+
+type PersonaMemoryMode = 'shared' | 'persona';
 
 interface Persona {
   id: string;
   name: string;
   body: string;
   revision: number;
+  memoryMode?: PersonaMemoryMode;
   beginDialogs: Array<{ role: 'user' | 'assistant'; content: string }>;
   toolMode: 'all' | 'selected' | 'none';
   selectedTools: string[];
   errorReply: string;
   updatedAt?: number;
+}
+
+interface SelfMemoryItem {
+  id: string;
+  content: string;
+  subjectKey?: string;
+  createdAt?: number;
 }
 
 interface ToolSource {
@@ -25,10 +35,13 @@ interface ToolSource {
   tools: Array<{ name: string; description: string; enabled: boolean }>;
 }
 
-type PersonaForm = Omit<Persona, 'updatedAt' | 'revision'> & { revision?: number };
+type PersonaForm = Omit<Persona, 'updatedAt' | 'revision' | 'memoryMode'> & {
+  revision?: number;
+  memoryMode: PersonaMemoryMode;
+};
 
 const emptyPersonaForm = (): PersonaForm => ({
-  id: '', name: '', body: '', beginDialogs: [], toolMode: 'all', selectedTools: [], errorReply: '',
+  id: '', name: '', body: '', memoryMode: 'shared', beginDialogs: [], toolMode: 'all', selectedTools: [], errorReply: '',
 });
 
 const SOURCE_LABEL = { builtin: '内置', plugin: '插件', mcp: 'MCP', skill: '技能' };
@@ -95,6 +108,12 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
   const [expandedSources, setExpandedSources] = React.useState<Record<string, boolean>>({});
   const [deletingPersona, setDeletingPersona] = React.useState<{ persona: Persona; boundCount?: number } | null>(null);
   const [deciding, setDeciding] = React.useState<{ proposal: Proposal; decision: 'approve' | 'reject' } | null>(null);
+  const [selfMemPersona, setSelfMemPersona] = React.useState<Persona | null>(null);
+  const [selfMemories, setSelfMemories] = React.useState<SelfMemoryItem[]>([]);
+  const [selfMemLoading, setSelfMemLoading] = React.useState(false);
+  const [selfMemError, setSelfMemError] = React.useState('');
+  const [selfMemContent, setSelfMemContent] = React.useState('');
+  const [selfMemSubject, setSelfMemSubject] = React.useState('');
 
   const load = React.useCallback(async () => {
     setLoading(true);
@@ -195,6 +214,7 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
         ...(trimmedId ? { id: trimmedId } : {}),
         name: personaForm.name.trim(),
         body: personaForm.body,
+        memoryMode: personaForm.memoryMode,
         beginDialogs: personaForm.beginDialogs,
         toolMode: personaForm.toolMode,
         selectedTools: personaForm.selectedTools,
@@ -209,6 +229,93 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
       await load();
     } catch (err) {
       setPersonaError(errorCopy('保存人格失败', '请检查 ID 与长度后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const loadSelfMemories = React.useCallback(async (persona: Persona) => {
+    setSelfMemLoading(true);
+    setSelfMemError('');
+    try {
+      const data = await extApi<{ ok?: boolean; memories?: SelfMemoryItem[]; error?: string }>(
+        pluginName,
+        'GET',
+        `personas/${encodeURIComponent(persona.id)}/memories`,
+      );
+      if (data.ok === false) {
+        setSelfMemError(data.error || '加载自我记忆失败，请刷新后重试');
+        setSelfMemories([]);
+        return;
+      }
+      setSelfMemories(Array.isArray(data.memories) ? data.memories : []);
+    } catch (err) {
+      setSelfMemError(errorCopy('加载角色自我记忆失败', '请确认人格 ID 仅含字母/数字/_/- 并刷新重试', err));
+      setSelfMemories([]);
+    } finally {
+      setSelfMemLoading(false);
+    }
+  }, [pluginName]);
+
+  const openSelfMemories = (persona: Persona) => {
+    setSelfMemPersona(persona);
+    setSelfMemContent('');
+    setSelfMemSubject('');
+    void loadSelfMemories(persona);
+  };
+
+  const addSelfMemory = async () => {
+    if (!selfMemPersona) return;
+    const content = selfMemContent.trim();
+    if (!content) {
+      setSelfMemError('请输入自我记忆正文后再添加');
+      return;
+    }
+    if ([...content].length > 500) {
+      setSelfMemError('自我记忆正文最多 500 字，请精简后重试');
+      return;
+    }
+    setBusy('add-self-memory');
+    setSelfMemError('');
+    try {
+      const subject = selfMemSubject.trim();
+      const res = await extApi<{ ok?: boolean; error?: string }>(
+        pluginName,
+        'POST',
+        `personas/${encodeURIComponent(selfMemPersona.id)}/memories`,
+        { content, ...(subject ? { subjectKey: subject } : {}) },
+      );
+      if (res.ok === false) {
+        setSelfMemError(res.error || '添加自我记忆失败，请检查内容后重试');
+        return;
+      }
+      setSelfMemContent('');
+      setSelfMemSubject('');
+      await loadSelfMemories(selfMemPersona);
+    } catch (err) {
+      setSelfMemError(errorCopy('添加自我记忆失败', '请检查内容不包含私密个人标识与控制字符后重试', err));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const removeSelfMemory = async (atomId: string) => {
+    if (!selfMemPersona) return;
+    setBusy(`del-self-${atomId}`);
+    setSelfMemError('');
+    try {
+      const res = await extApi<{ ok?: boolean; error?: string }>(
+        pluginName,
+        'DELETE',
+        `personas/${encodeURIComponent(selfMemPersona.id)}/memories/${encodeURIComponent(atomId)}`,
+      );
+      if (res.ok === false) {
+        setSelfMemError(res.error || '删除自我记忆失败，请刷新后重试');
+        return;
+      }
+      await loadSelfMemories(selfMemPersona);
+    } catch (err) {
+      setSelfMemError(errorCopy('删除自我记忆失败', '请刷新后重试', err));
     } finally {
       setBusy('');
     }
@@ -454,6 +561,9 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
                         <span className="text-[12px] text-teal-700 dark:text-teal-400">
                           {persona.toolMode === 'none' ? '纯对话无工具' : persona.toolMode === 'selected' ? `已选 ${persona.selectedTools.length} 个工具` : '全部工具'}
                         </span>
+                        <span className="text-[12px] text-zinc-500 dark:text-zinc-400">
+                          · {persona.memoryMode === 'persona' ? '独立记忆' : '共用记忆'}
+                        </span>
                       </div>
                       <div className="font-mono text-[12px] text-zinc-500 dark:text-zinc-400">rev {persona.revision} · {persona.id}</div>
                     </div>
@@ -461,8 +571,21 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
                       <Button
                         variant="ghost"
                         size="xs"
+                        onClick={() => openSelfMemories(persona)}
+                      >
+                        <BookOpen className="size-3.5" />
+                        自我记忆
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
                         onClick={() => {
-                          setPersonaForm({ ...persona, beginDialogs: persona.beginDialogs.map((dialog) => ({ ...dialog })), selectedTools: [...persona.selectedTools] });
+                          setPersonaForm({
+                            ...persona,
+                            memoryMode: persona.memoryMode === 'persona' ? 'persona' : 'shared',
+                            beginDialogs: persona.beginDialogs.map((dialog) => ({ ...dialog })),
+                            selectedTools: [...persona.selectedTools],
+                          });
                           setPersonaError('');
                           setExpandedSources({});
                           setPersonaModal('edit');
@@ -581,6 +704,26 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
               <Input value={personaForm.name} onChange={(event) => setPersonaForm({ ...personaForm, name: event.target.value })} />
             </label>
           </div>
+          <div className="space-y-1 text-[12px] font-medium">
+            <span>记忆隔离模式</span>
+            <Select
+              selectSize="sm"
+              aria-label="记忆隔离模式"
+              value={personaForm.memoryMode}
+              onValueChange={(next) =>
+                setPersonaForm({ ...personaForm, memoryMode: next === 'persona' ? 'persona' : 'shared' })
+              }
+              options={[
+                { value: 'shared', label: '共用大脑（默认，同会话共享记忆）' },
+                { value: 'persona', label: '角色独立记忆（同会话切换角色不串戏）' },
+              ]}
+            />
+            <p className="font-normal leading-relaxed text-zinc-500 dark:text-zinc-400">
+              {personaForm.memoryMode === 'persona'
+                ? '独立模式下，该角色在对话中产生和召回的长期记忆与其他角色完全隔离，互不串戏。'
+                : '共用模式下，该角色读写当前会话的公共记忆池，切换角色仍能接续历史背景。'}
+            </p>
+          </div>
           <label className="block space-y-1 text-[12px] font-medium">
             <span>人格正文</span>
             <Textarea rows={11} className="font-mono text-[12px]" value={personaForm.body} onChange={(event) => setPersonaForm({ ...personaForm, body: event.target.value })} />
@@ -689,6 +832,100 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
             </div>}
           </section>
           </div>
+        </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(selfMemPersona)}
+        onOpenChange={(open) => { if (!open) setSelfMemPersona(null); }}
+        title={selfMemPersona ? `自我记忆 · ${selfMemPersona.name}` : '角色自我记忆'}
+        description="跨群聊与私聊持续可见的角色自身经历、习惯与成长记录；仅写角色本人，勿记录用户私聊隐私。"
+        size="lg"
+        footer={
+          <Button variant="outline" size="sm" onClick={() => setSelfMemPersona(null)}>关闭</Button>
+        }
+      >
+        <div className="space-y-4">
+          {selfMemError && (
+            <p role="alert" className="rounded-xl bg-red-50 p-3 text-[13px] text-red-700 dark:bg-red-500/10 dark:text-red-300">
+              {selfMemError}
+            </p>
+          )}
+
+          <div className="space-y-2.5 rounded-xl border border-black/[0.08] bg-zinc-50/70 p-3.5 dark:border-white/[0.08] dark:bg-white/[0.03]">
+            <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_180px]">
+              <Input
+                inputSize="sm"
+                placeholder="可选主题键，例如：爱好、近期经历、口癖"
+                value={selfMemSubject}
+                maxLength={128}
+                onChange={(event) => setSelfMemSubject(event.target.value)}
+              />
+              <div className="flex items-center justify-end text-[12px] font-mono text-zinc-400">
+                {[...selfMemContent.trim()].length} / 500 字
+              </div>
+            </div>
+            <Textarea
+              rows={3}
+              placeholder="写下角色自己的稳定经历或设定成长，例如：最近迷上手冲浅烘咖啡，聊到咖啡会特别兴奋。"
+              value={selfMemContent}
+              onChange={(event) => setSelfMemContent(event.target.value)}
+            />
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12px] text-zinc-500 dark:text-zinc-400">
+                自动参与跨会话召回（每轮最多带入 4 条活跃自传）
+              </span>
+              <Button
+                variant="brand"
+                size="xs"
+                loading={busy === 'add-self-memory'}
+                disabled={!selfMemContent.trim()}
+                onClick={() => void addSelfMemory()}
+              >
+                <Plus className="size-3.5" />
+                写入自传
+              </Button>
+            </div>
+          </div>
+
+          {selfMemLoading ? (
+            <p className="py-6 text-center text-[13px] text-zinc-500">正在加载角色自我记忆…</p>
+          ) : selfMemories.length === 0 ? (
+            <EmptyState
+              icon={<BookOpen className="size-4.5" />}
+              title="还没有角色自我记忆"
+              description="你可以在上方手动写入，角色也会在群聊互动中自主沉淀关于自身的经历。"
+            />
+          ) : (
+            <div className="divide-y divide-black/[0.06] rounded-xl border border-black/[0.07] dark:divide-white/[0.07] dark:border-white/[0.08]">
+              {selfMemories.map((item) => (
+                <div key={item.id} className="flex items-start justify-between gap-3 px-3.5 py-3">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 text-[12px]">
+                      {item.subjectKey && (
+                        <span className="font-mono text-teal-700 dark:text-teal-400">{item.subjectKey}</span>
+                      )}
+                      {item.createdAt && (
+                        <span className="text-zinc-400">{fmtTime(item.createdAt)}</span>
+                      )}
+                    </div>
+                    <p className="break-words text-[13px] leading-relaxed text-zinc-800 dark:text-zinc-200">
+                      {item.content}
+                    </p>
+                  </div>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    loading={busy === `del-self-${item.id}`}
+                    aria-label="删除该条自我记忆"
+                    onClick={() => void removeSelfMemory(item.id)}
+                  >
+                    <Trash2 className="size-3.5 text-red-500" />
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </Modal>
 

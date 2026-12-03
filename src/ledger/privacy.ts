@@ -106,32 +106,56 @@ export function createPrivacyWall(
         return { sql: '1 = 0', params: [] };
       }
       const ttl = normalizeTtl(clauseOptions?.memberAliasTtlMs, defaultTtl);
+      const context = clauseOptions?.personaContext;
+      if (context && (typeof context.personaId !== 'string' || !context.personaId.trim()
+        || !['shared', 'persona'].includes(context.memoryMode))) {
+        return { sql: '1 = 0', params: [] };
+      }
+      const partition = clauseOptions?.visibilityOnly
+        ? ''
+        : context?.memoryMode === 'persona'
+          ? ` AND ${prefix}persona_id = ?`
+          : ` AND ${prefix}persona_id IS NULL`;
+      const partitionParams = !clauseOptions?.visibilityOnly && context?.memoryMode === 'persona'
+        ? [context.personaId]
+        : [];
+      const restrict = (visibility: PrivacyClause): PrivacyClause => ({
+        sql: `(${visibility.sql} AND ${prefix}scope_key NOT GLOB 'persona:*'${partition})`,
+        params: [...visibility.params, ...partitionParams],
+      });
 
       if (viewer.chatType === 'group') {
-        return {
+        return restrict({
           sql: `(${prefix}visibility = 'public' OR (${prefix}visibility = 'group_shared' AND ${prefix}scope_key = ?))`,
           params: [viewer.scopeKey],
-        };
+        });
       }
 
       const scopes = authorizedGroupScopes(viewer, ttl);
       if (scopes.length === 0) {
-        return {
+        return restrict({
           sql: `(${prefix}visibility = 'public' OR (${prefix}visibility = 'private' AND ${prefix}scope_key = ?))`,
           params: [viewer.scopeKey],
-        };
+        });
       }
       const placeholders = scopes.map(() => '?').join(', ');
-      return {
+      return restrict({
         sql:
           `(${prefix}visibility = 'public'` +
           ` OR (${prefix}visibility = 'private' AND ${prefix}scope_key = ?)` +
           ` OR (${prefix}visibility = 'group_shared' AND ${prefix}scope_key IN (${placeholders})))`,
         params: [viewer.scopeKey, ...scopes],
-      };
+      });
     },
 
-    canRead(viewer, atom: AtomRecord): boolean {
+    canRead(viewer, atom: AtomRecord, readOptions): boolean {
+      if (!SAFE_SCOPE_KEY_RE.test(viewer.scopeKey) || atom.scopeKey.startsWith('persona:')) return false;
+      const context = readOptions?.personaContext;
+      if (context && (typeof context.personaId !== 'string' || !context.personaId.trim()
+        || !['shared', 'persona'].includes(context.memoryMode))) return false;
+      if (context?.memoryMode === 'persona') {
+        if (atom.personaId !== context.personaId) return false;
+      } else if (atom.personaId != null) return false;
       if (atom.visibility === 'public') return true;
       if (atom.visibility === 'private') {
         return viewer.chatType === 'private' && atom.scopeKey === viewer.scopeKey;
@@ -141,6 +165,7 @@ export function createPrivacyWall(
     },
 
     recallScopes(viewer, clauseOptions): PrivacyViewer['scopeKey'][] {
+      if (!SAFE_SCOPE_KEY_RE.test(viewer.scopeKey)) return [];
       const ttl = normalizeTtl(clauseOptions?.memberAliasTtlMs, defaultTtl);
       const scopes: PrivacyViewer['scopeKey'][] = [viewer.scopeKey];
       if (viewer.chatType === 'private') {

@@ -134,6 +134,7 @@ export type KernelEffect =
       scopeKey: ScopeKey;
       content: OutboundMessage;
       impulseId?: string;
+      personaId?: string;
       /**
        * 幂等键：同一 (scopeKey, idempotencyKey) 只会向平台投递一次。
        * 缺省由 `impulseId + 正文指纹` 推导（见 effects.ts）。
@@ -156,6 +157,7 @@ export type KernelEffect =
       visibility: Visibility;
       content: string;
       atomKind?: 'utterance' | 'claim';
+      personaId?: string;
       subjectKey?: string;
       anchors?: readonly string[];
       sourceAtomIds?: readonly string[];
@@ -166,6 +168,7 @@ export type KernelEffect =
       type: 'memory.supersede';
       scopeKey: ScopeKey;
       visibility: Visibility;
+      personaId?: string;
       content: string;
       subjectKey: string;
       anchors?: readonly string[];
@@ -176,6 +179,7 @@ export type KernelEffect =
       type: 'graph.upsert';
       scopeKey: ScopeKey;
       visibility: Visibility;
+      personaId?: string;
       srcId: string;
       dstId: string;
       relation: LinkRelation;
@@ -187,6 +191,7 @@ export type KernelEffect =
       type: 'followup.schedule';
       scopeKey: ScopeKey;
       visibility: Visibility;
+      personaId?: string;
       dueAt: number;
       reason: string;
       sourceAtomId?: string;
@@ -269,6 +274,7 @@ export interface BuiltinToolResult {
 export interface BuiltinToolOptions {
   db: Database;
   privacy: PrivacyWall;
+  personas?: import('../ledger/contracts.ts').PersonaStore;
   recall?: RecallService;
   media?: MediaVault;
   platform?: PlatformManager;

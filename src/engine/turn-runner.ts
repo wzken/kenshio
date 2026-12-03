@@ -15,6 +15,7 @@ import type {
   LlmUsage,
   MediaVault,
   OutboundMessage,
+  PersonaContext,
   PersonaStore,
   PipelineRequest,
   PipelineService,
@@ -31,7 +32,6 @@ import type {
   WorkingMemoryAssembler,
 } from '../contracts.ts';
 import { normalizeProactiveConfig } from '../contracts.ts';
-import { indexAtomFts } from '../ledger/indexes.ts';
 import { mergeActorJobs, type ControlledSteerScheduler, type MergedActorBatch } from './actor.ts';
 import { ingestAndEnrich } from './graph.ts';
 import { decorateReply } from './nodes/decorate-effects.ts';
@@ -39,7 +39,7 @@ import { evaluateGovernanceGate, type GovernanceGateConfig } from './nodes/gover
 import { evaluateSafetyGate, type SafetyScanImpulse } from './nodes/safety-gate.ts';
 import { evaluateWakeGate, type WakeGateConfig, type WakeGateState } from './nodes/wake-gate.ts';
 import { runReasonLoop } from './reason-loop.ts';
-import { createPersonaResolver, type PersonaResolver } from './persona-resolve.ts';
+import { createPersonaResolver, personaContextOf, turnPersonaContexts } from './persona-resolve.ts';
 import { restrictPersonaTools } from './persona-tool-policy.ts';
 import { expandMessageReferences, type ReferenceLimits } from './reference-context.ts';
 import { recordTurnTrace } from './replay.ts';
@@ -205,7 +205,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
        SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
     ).run(scopeKey, JSON.stringify({ ...config, suppressedUntil: until }), at);
   }
-  const personaResolver: PersonaResolver = createPersonaResolver({
+  const personaResolver = createPersonaResolver({
     personas,
     ...(config.defaultPersonaId ? { defaultPersonaId: config.defaultPersonaId } : {}),
     ...(config.defaultPersonaName ? { defaultPersonaName: config.defaultPersonaName } : {}),
@@ -213,6 +213,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     log: { info: (message: string) => log.info(message) },
   });
   const pending = new Map<string, TurnBatchEntry>();
+  const activePersonas = new Map<ScopeKey, PersonaContext>();
   const wakeStates = new Map<ScopeKey, WakeGateState>();
   const stablePrefixes = new Map<ScopeKey, string>();
   /**
@@ -310,11 +311,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     } catch (err) {
       log.warn('标记旁听失败（忽略）', err);
     }
-  }
-
-  function atomSeqOf(atomId: string): number | undefined {
-    const row = db.prepare('SELECT seq FROM atoms WHERE id = ?').get(atomId) as { seq: number } | undefined;
-    return row?.seq;
   }
 
   function governanceConfigFor(event: UnifiedMessageEvent, scopeKey: ScopeKey): GovernanceGateConfig {
@@ -615,6 +611,24 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     });
     /** 是否已对外宣告本轮开始（只有进入推理主链后才宣告，旁听/拦截不算）。 */
     let turnStarted = false;
+    let personaContext: PersonaContext | undefined;
+    const seenEntries: TurnBatchEntry[] = [];
+    let inboundPersisted = false;
+    const persistInbound = () => {
+      if (inboundPersisted || seenEntries.length === 0) return;
+      // Before a turn rule selects a persona, the current binding owns the observed input.
+      const owner = personaContext ?? personaContextOf(personas.get(personaResolver.resolve({
+        scopeKey,
+        sessionId: sessionIdFor(scopeKey, event),
+      }))!);
+      const write = db.transaction(() => {
+        for (const entry of seenEntries) {
+          ingestAndEnrich(db, entry.impulse, owner.memoryMode === 'persona' ? owner.personaId : undefined);
+        }
+      });
+      write();
+      inboundPersisted = true;
+    };
     /**
      * 回合收尾：写 trace + 广播 `turn/completed`。
      *
@@ -627,6 +641,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       error?: string,
       committedContent?: ReplyContent,
     ): void => {
+      persistInbound();
       for (const entry of entries) entry.outcome = result;
       recordFinish(base, result, error);
       if (!turnStarted) return;
@@ -664,7 +679,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       for (const entry of entries) {
         if (abortTurn()) return;
         const item = entry.impulse;
-        ingestAndEnrich(db, item);
+        seenEntries.push(entry);
         // 群成员授权必须在"所有合法群消息"上刷新（含旁听），否则不 @Bot 的群友
         // 事后私聊永远召回不到群记忆。
         if (item.chatType === 'group' && item.senderId) {
@@ -733,6 +748,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }
       if (wake.route === 'observe') {
         enterNode('observe_branch');
+        persistInbound();
         for (const entry of entries) {
           if (abortTurn()) return;
           markObserved(entry.impulse.id);
@@ -857,11 +873,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }
       for (const [item, enrichedText] of enrichedByAtom) {
         item.enrichedText = enrichedText;
-        const seq = atomSeqOf(item.id);
-        if (seq !== undefined) {
-          db.prepare('UPDATE atoms SET enriched_text = ? WHERE id = ?').run(enrichedText, item.id);
-          indexAtomFts(db, { seq, content: item.text, enrichedText });
-        }
       }
       const enrichedText = [...entries.map(({ impulse: item }) => item.enrichedText), referenceText]
         .map((part) => part?.trim())
@@ -894,6 +905,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         ...(req.decision.personaId ? { preferredId: req.decision.personaId } : {}),
       });
       const persona = personas.get(personaId);
+      if (!persona) throw new Error('turn persona unavailable');
+      personaContext = personaContextOf(persona);
+      turnPersonaContexts.set(event, personaContext);
+      activePersonas.set(scopeKey, personaContext);
+      persistInbound();
       req.decision.allowedTools = restrictPersonaTools(persona, req.decision.allowedTools);
       const selected = pipeline.selectTools(event, req.decision, isAdmin(event));
       req.tools = selected.tools;
@@ -905,6 +921,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       const recalled = recall.recall({
         scopeKey,
         viewer,
+        personaContext,
         text: impulse.text,
         limit: 8,
         ...(queryEmbedding ? { embedding: queryEmbedding } : {}),
@@ -943,6 +960,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }
       const frame = workingMemory.assemble({
         personaId,
+        personaContext,
         tools: req.tools.filter((tool) => tool.resident === true),
         scopeKey,
         viewer,
@@ -1103,7 +1121,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       if (abortTurn()) return;
       enterNode('atomic_commit');
       const effectsBatch: KernelEffect[] = [
-        { type: 'reply.send', scopeKey, content: finalContent, impulseId: impulse.id },
+        {
+          type: 'reply.send', scopeKey, content: finalContent, impulseId: impulse.id,
+          ...(personaContext.memoryMode === 'persona' ? { personaId: personaContext.personaId } : {}),
+        },
       ];
       if (impulse.skipMemory === true) {
         // skipMemory = 不落账本：连回复原子也不写，直接投递（WebChat 测试台默认如此）。
@@ -1131,6 +1152,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       if (abortTurn()) return;
       log.warn(`turn 执行失败: ${errorMessage(err)}`);
       finish(trace(), 'failed', errorMessage(err));
+    } finally {
+      turnPersonaContexts.delete(event);
+      if (personaContext && activePersonas.get(scopeKey) === personaContext) activePersonas.delete(scopeKey);
     }
   }
 
@@ -1214,7 +1238,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
               }).route === 'allow';
             };
             if (!canInject() || await pipeline.runGuards(event) || !canInject()) return;
-            ingestAndEnrich(db, impulse);
+            const owner = activePersonas.get(scopeKey);
+            if (!owner) return;
+            ingestAndEnrich(db, impulse, owner.memoryMode === 'persona' ? owner.personaId : undefined);
             inject(!sameSender);
             noteGovernanceTrigger(event, scopeKey, now());
           },

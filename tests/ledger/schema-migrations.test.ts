@@ -114,6 +114,7 @@ describe('ledger schema initialization', () => {
       tool_mode: "'all'",
       selected_tools: "'[]'",
       error_reply: "''",
+      memory_mode: "'shared'",
     });
 
     const store = createPersonaStore(db);
@@ -125,11 +126,42 @@ describe('ledger schema initialization', () => {
       toolMode: 'all',
       selectedTools: [],
       errorReply: '',
+      memoryMode: 'shared',
       revision: 7,
       createdAt: 1,
       updatedAt: 2,
     });
     expect(() => db.prepare("UPDATE personas SET tool_mode = 'invalid' WHERE id = 'legacy'").run())
       .toThrow(/CHECK/);
+  });
+
+  it('preserves existing atom and core-block rows while creating independent brain partitions', () => {
+    db = new Database(':memory:');
+    const atomDdl = LEDGER_DDL.find((statement) => statement.includes('CREATE TABLE IF NOT EXISTS atoms'))!;
+    const coreDdl = LEDGER_DDL.find((statement) => statement.includes('CREATE TABLE IF NOT EXISTS core_blocks'))!;
+    db.exec(atomDdl.replace('    persona_id TEXT,\n', ''));
+    db.exec(coreDdl.replace('    persona_id TEXT,\n', '').replace("    meta TEXT NOT NULL DEFAULT '{}'", "    meta TEXT NOT NULL DEFAULT '{}',\n    PRIMARY KEY (scope_key, key)"));
+    db.prepare(`INSERT INTO atoms(id, kind, scope_key, visibility, content, created_at)
+      VALUES ('original', 'utterance', 'qq:group:1', 'group_shared', 'original content', 1)`).run();
+    db.prepare(`INSERT INTO core_blocks(scope_key, key, visibility, label, content, revision, updated_at)
+      VALUES ('qq:group:1', 'profile', 'group_shared', 'original label', 'original block', 8, 9)`).run();
+
+    initLedgerSchema(db);
+    initLedgerSchema(db);
+
+    expect(db.prepare('SELECT id, content, persona_id FROM atoms').all()).toEqual([
+      { id: 'original', content: 'original content', persona_id: null },
+    ]);
+    expect(db.prepare('SELECT content, revision, updated_at, persona_id FROM core_blocks').all()).toEqual([
+      { content: 'original block', revision: 8, updated_at: 9, persona_id: null },
+    ]);
+    const insert = db.prepare(`INSERT INTO core_blocks(scope_key, persona_id, key, visibility, label, content, updated_at)
+      VALUES ('qq:group:1', ?, 'profile', 'group_shared', 'label', 'independent', 10)`);
+    insert.run('role-a');
+    insert.run('role-b');
+    expect(() => insert.run(null)).toThrow(/UNIQUE/);
+    expect(() => insert.run('role-a')).toThrow(/UNIQUE/);
+    expect(db.prepare('SELECT COUNT(*) AS total FROM core_blocks').get()).toEqual({ total: 3 });
+    expect(() => db.prepare("UPDATE atoms SET persona_id = 'role-a' WHERE id = 'original'").run()).toThrow(/append-only/);
   });
 });

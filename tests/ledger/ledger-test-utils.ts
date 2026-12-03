@@ -58,6 +58,7 @@ export function columnNames(db: TestDb, table: string): string[] {
 
 export interface SeedAtomInput {
   id: string;
+  personaId?: string;
   kind?: AtomKind;
   scopeKey?: string;
   visibility?: Visibility;
@@ -82,8 +83,8 @@ export function seedAtom(db: TestDb, input: SeedAtomInput): number {
     .prepare(
       `INSERT INTO atoms (
         id, kind, scope_key, visibility, adapter_id, content, subject_key, anchors,
-        author_id, author_name, sender_role, message_id, enriched_text, media_sha256, directive_json, meta, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        author_id, author_name, sender_role, message_id, enriched_text, media_sha256, directive_json, meta, created_at, persona_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.id,
@@ -103,6 +104,7 @@ export function seedAtom(db: TestDb, input: SeedAtomInput): number {
       input.directiveJson ?? null,
       JSON.stringify(input.meta ?? {}),
       input.createdAt ?? Date.now(),
+      input.personaId ?? null,
     );
   return Number(info.lastInsertRowid);
 }
@@ -122,7 +124,7 @@ export function insertCoreBlock(
   db.prepare(
     `INSERT INTO core_blocks (scope_key, key, visibility, label, content, revision, updated_at, meta)
      VALUES (?, ?, ?, ?, ?, ?, ?, '{}')
-     ON CONFLICT(scope_key, key) DO UPDATE SET
+     ON CONFLICT DO UPDATE SET
        visibility = excluded.visibility,
        label = excluded.label,
        content = excluded.content,

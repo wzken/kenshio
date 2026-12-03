@@ -1,0 +1,425 @@
+import * as React from 'react';
+import { X } from 'lucide-react';
+import { api, cn } from '../../lib/utils';
+import type { ModelsPayload, PluginConfigSchema, SchemaField } from '../../types';
+import { Button, Input, PasswordInput, Slider, Switch, Textarea, TooltipHint } from './primitives';
+import { Select } from './select';
+import { ModelPicker } from './model-picker';
+
+// 后端 GET 用哨兵替代 secret 明文，前端展示为“已设置”空输入，回传哨兵即保持原值
+const SECRET_PLACEHOLDER = '__KENSHIO_KEEP__';
+function PersonaFieldPicker({ value, onChange }: { value: string; onChange: (next: string) => void }) {
+  const [options, setOptions] = React.useState<Array<{ id: string; name: string }>>([]);
+  const [loaded, setLoaded] = React.useState(false);
+
+  React.useEffect(() => {
+    let active = true;
+    api<{ personas?: Array<{ id?: string; name?: string }> }>('GET', '/api/ext/ext-persona-evolve/personas')
+      .then((res) => {
+        if (!active) return;
+        const list = Array.isArray(res?.personas)
+          ? res.personas
+              .filter((item): item is { id: string; name?: string } => typeof item?.id === 'string' && Boolean(item.id))
+              .map((item) => ({ id: item.id, name: item.name || item.id }))
+          : [];
+        setOptions(list);
+      })
+      .catch(() => {
+        if (active) setOptions([]);
+      })
+      .finally(() => {
+        if (active) setLoaded(true);
+      });
+    return () => { active = false; };
+  }, []);
+
+  const hasCurrent = !value || options.some((opt) => opt.id === value);
+  return (
+    <div className="space-y-1.5">
+      <Select selectSize="sm" value={value} onChange={(e) => onChange(e.target.value)} aria-label="选择人格">
+        <option value="">{loaded ? '留空（跟随默认人格）' : '正在加载人格列表…'}</option>
+        {!hasCurrent && <option value={value}>{value}（当前配置）</option>}
+        {options.map((opt) => (
+          <option key={opt.id} value={opt.id}>{opt.name} ({opt.id})</option>
+        ))}
+      </Select>
+    </div>
+  );
+}
+
+function ScopeFieldPicker({
+  value,
+  multiple,
+  onChange,
+}: {
+  value: string | string[];
+  multiple: boolean;
+  onChange: (next: string | string[]) => void;
+}) {
+  const [scopes, setScopes] = React.useState<Array<{ scopeKey: string; atoms?: number }>>([]);
+  const [customInput, setCustomInput] = React.useState('');
+
+  React.useEffect(() => {
+    let active = true;
+    api<{ scopes?: Array<{ scopeKey?: string; atoms?: number }> }>('GET', '/api/cognitive/scopes')
+      .then((res) => {
+        if (!active) return;
+        const list = Array.isArray(res?.scopes)
+          ? res.scopes
+              .filter((item): item is { scopeKey: string; atoms?: number } => typeof item?.scopeKey === 'string' && Boolean(item.scopeKey))
+          : [];
+        setScopes(list);
+      })
+      .catch(() => {
+        if (active) setScopes([]);
+      });
+    return () => { active = false; };
+  }, []);
+
+  if (!multiple) {
+    const single = typeof value === 'string' ? value : Array.isArray(value) ? (value[0] ?? '') : '';
+    const hasCurrent = !single || scopes.some((item) => item.scopeKey === single);
+    return (
+      <div className="space-y-1.5">
+        <Select selectSize="sm" value={single} onChange={(e) => onChange(e.target.value)} aria-label="选择会话作用域">
+          <option value="">留空（不限定作用域）</option>
+          {!hasCurrent && <option value={single}>{single}</option>}
+          {scopes.map((item) => (
+            <option key={item.scopeKey} value={item.scopeKey}>{item.scopeKey}</option>
+          ))}
+        </Select>
+        <Input
+          inputSize="sm"
+          value={single}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder="也可直接输入，例如 qq:group:123456"
+          className="font-mono text-[12px]"
+        />
+      </div>
+    );
+  }
+
+  const selected = Array.isArray(value)
+    ? value.map((item) => String(item).trim()).filter(Boolean)
+    : typeof value === 'string' && value.trim()
+      ? [value.trim()]
+      : [];
+  const toggleScope = (key: string) => {
+    const next = selected.includes(key) ? selected.filter((item) => item !== key) : [...selected, key];
+    onChange(next);
+  };
+  const addCustom = () => {
+    const nextKey = customInput.trim();
+    if (!nextKey) return;
+    if (!selected.includes(nextKey)) onChange([...selected, nextKey]);
+    setCustomInput('');
+  };
+
+  return (
+    <div className="space-y-2">
+      {selected.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {selected.map((key) => (
+            <span
+              key={key}
+              className="inline-flex items-center gap-1 rounded-md border border-teal-300/70 bg-teal-50 px-2 py-0.5 font-mono text-[12px] text-teal-800 dark:border-teal-800/70 dark:bg-teal-950/50 dark:text-teal-300"
+            >
+              {key}
+              <button
+                type="button"
+                onClick={() => toggleScope(key)}
+                className="cursor-pointer opacity-70 hover:opacity-100"
+                aria-label={`移除 ${key}`}
+              >
+                <X className="size-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {scopes.length > 0 && (
+        <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-black/[0.08] p-2 dark:border-white/[0.08]">
+          {scopes.map((item) => {
+            const checked = selected.includes(item.scopeKey);
+            return (
+              <button
+                key={item.scopeKey}
+                type="button"
+                onClick={() => toggleScope(item.scopeKey)}
+                className={cn(
+                  'cursor-pointer rounded-md border px-2 py-0.5 font-mono text-[12px] transition-colors',
+                  checked
+                    ? 'border-teal-500 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/60 dark:text-teal-200'
+                    : 'border-black/[0.08] text-zinc-600 hover:bg-zinc-100 dark:border-white/[0.1] dark:text-zinc-300 dark:hover:bg-zinc-800',
+                )}
+              >
+                {item.scopeKey}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <div className="flex gap-1.5">
+        <Input
+          inputSize="sm"
+          value={customInput}
+          onChange={(e) => setCustomInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              addCustom();
+            }
+          }}
+          placeholder="手动添加作用域，例如 qq:group:123456"
+          className="font-mono text-[12px]"
+        />
+        <Button type="button" variant="outline" size="sm" onClick={addCustom}>添加</Button>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Reusable SchemaForm (for Core Rules view & Plugin Config Modals)           */
+/* -------------------------------------------------------------------------- */
+
+export interface SchemaFormProps {
+  schema: PluginConfigSchema;
+  value: Record<string, any>;
+  onChange: (next: Record<string, any>) => void;
+  modelsData: ModelsPayload;
+  columns?: 1 | 2;
+  /** 配置中心实时搜索：只渲染命中的字段并高亮关键词。 */
+  filterTerm?: string;
+}
+
+export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, filterTerm = '' }: SchemaFormProps) {
+  const term = filterTerm.trim().toLowerCase();
+  const allEntries = Object.entries(schema.fields || {});
+  const entries = term
+    ? allEntries.filter(([key, field]) =>
+        key.toLowerCase().includes(term) ||
+        String(field.label ?? '').toLowerCase().includes(term) ||
+        String(field.help ?? '').toLowerCase().includes(term) ||
+        String(field.group ?? '').toLowerCase().includes(term))
+    : allEntries;
+  const groupedEntries = new Map<string, Array<[string, SchemaField]>>();
+  for (const entry of entries) {
+    const group = String(entry[1].group ?? '').trim();
+    const bucket = groupedEntries.get(group) ?? [];
+    bucket.push(entry);
+    groupedEntries.set(group, bucket);
+  }
+  const highlight = (text: string): React.ReactNode => {
+    if (!term) return text;
+    const lower = text.toLowerCase();
+    const index = lower.indexOf(term);
+    if (index < 0) return text;
+    return (
+      <>
+        {text.slice(0, index)}
+        <mark className="rounded-sm bg-amber-200/80 px-0.5 text-inherit dark:bg-amber-400/30">
+          {text.slice(index, index + term.length)}
+        </mark>
+        {text.slice(index + term.length)}
+      </>
+    );
+  };
+  const updateField = (key: string, nextVal: unknown) => {
+    onChange({ ...value, [key]: nextVal });
+  };
+
+  const renderField = (key: string, field: SchemaField) => {
+    const val = value[key] !== undefined ? value[key] : field.default;
+
+    if (field.type === 'boolean') {
+      return (
+        <div
+          key={key}
+          className={cn(
+            'group flex items-start justify-between gap-4 transition-colors',
+            columns === 1
+              ? 'py-3 first:pt-0 last:pb-0'
+              : 'rounded-[10px] border border-black/[0.07] bg-black/[0.015] px-3.5 py-2.5 dark:border-white/[0.08] dark:bg-white/[0.02]',
+          )}
+        >
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
+              <span>{highlight(String(field.label ?? ''))}</span>
+              <span
+                className={cn(
+                  'rounded bg-black/[0.04] px-1 py-0.5 font-mono text-[11px] text-zinc-400 transition-opacity dark:bg-white/[0.06] dark:text-zinc-500',
+                  term ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+                )}
+              >
+                {highlight(key)}
+              </span>
+            </div>
+            {field.help && <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">{highlight(String(field.help))}</p>}
+          </div>
+          <Switch checked={Boolean(val)} onCheckedChange={(checked) => updateField(key, checked)} />
+        </div>
+      );
+    }
+
+    return (
+      <div
+        key={key}
+        className={cn('group space-y-1.5', columns === 1 && 'py-3 first:pt-0 last:pb-0')}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <label className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-slate-800 dark:text-slate-200">
+            <span>{highlight(String(field.label ?? ''))}</span>
+            <span
+              className={cn(
+                'rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] font-normal text-slate-400 transition-opacity dark:bg-slate-800/80 dark:text-slate-500',
+                term ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+              )}
+            >
+              {highlight(key)}
+            </span>
+          </label>
+        </div>
+        {field.help && <p className="text-[12px] leading-relaxed text-slate-500 dark:text-slate-400">{highlight(String(field.help))}</p>}
+
+        {field.type === 'textarea' ? (
+          <Textarea
+            rows={4}
+            value={typeof val === 'string' ? val : ''}
+            onChange={(e) => updateField(key, e.target.value)}
+            className="text-[13px]"
+          />
+        ) : field.type === 'string[]' ? (
+          <Textarea
+            rows={3}
+            placeholder="每行一项"
+            value={Array.isArray(val) ? val.join('\n') : ''}
+            onChange={(e) =>
+              updateField(
+                key,
+                e.target.value
+                  .split('\n')
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              )
+            }
+            className="text-[13px] font-mono"
+          />
+        ) : field.type === 'select' ? (
+          <Select
+            selectSize="sm"
+            value={typeof val === 'string' ? val : field.options[0] ?? ''}
+            onChange={(e) => updateField(key, e.target.value)}
+            options={field.options.map((opt, idx) => ({
+              value: opt,
+              label: field.labels?.[idx] || opt,
+            }))}
+          />
+        ) : field.type === 'number' ? (
+          <div className="flex items-center gap-3">
+            {field.slider && (
+              <Slider
+                min={field.slider.min}
+                max={field.slider.max}
+                step={field.slider.step ?? 1}
+                value={typeof val === 'number' ? val : field.slider.min}
+                onValueChange={(num) => updateField(key, num)}
+                className="flex-1"
+              />
+            )}
+            <Input
+              type="number"
+              inputSize="sm"
+              value={val ?? ''}
+              onChange={(e) => {
+                const raw = e.target.value;
+                updateField(key, raw === '' ? undefined : Number(raw));
+              }}
+              className={cn('font-mono', field.slider ? 'w-28' : 'w-full')}
+            />
+          </div>
+        ) : field.type === 'model' ? (
+          <ModelPicker
+            value={val && typeof val === 'object' ? val : { uid: typeof val === 'string' ? val : '' }}
+            onChange={(next) => updateField(key, next)}
+            modelsData={modelsData}
+            filter={
+              field.modelFilter?.capability === 'vision'
+                ? { vision: true }
+                : field.modelFilter?.capability === 'embedding'
+                  ? { embedding: true }
+                  : field.modelFilter?.capability === 'tools'
+                    ? { tools: true }
+                    : undefined
+            }
+            placeholder="留空走全局角色默认，或选择/输入模型 UID"
+          />
+        ) : field.type === 'persona' ? (
+          <PersonaFieldPicker
+            value={typeof val === 'string' ? val : ''}
+            onChange={(next) => updateField(key, next)}
+          />
+        ) : field.type === 'scope' ? (
+          <ScopeFieldPicker
+            value={field.multiple ? (Array.isArray(val) ? val : []) : (typeof val === 'string' ? val : '')}
+            multiple={Boolean(field.multiple)}
+            onChange={(next) => updateField(key, next)}
+          />
+        ) : field.secret ? (
+          <PasswordInput
+            inputSize="sm"
+            value={typeof val === 'string' && val === SECRET_PLACEHOLDER ? '' : typeof val === 'string' ? val : ''}
+            placeholder={
+              typeof val === 'string' && val === SECRET_PLACEHOLDER
+                ? '已设置（留空表示保持不变）'
+                : '未设置'
+            }
+            onChange={(e) => updateField(key, e.target.value)}
+          />
+        ) : (
+          <Input
+            inputSize="sm"
+            value={typeof val === 'string' ? val : ''}
+            onChange={(e) => updateField(key, e.target.value)}
+          />
+        )}
+      </div>
+    );
+  };
+
+  const fieldsClassName = cn(
+    columns === 2
+      ? 'grid grid-cols-1 gap-4 md:grid-cols-2'
+      : 'flex flex-col divide-y divide-black/[0.06] dark:divide-white/[0.06]',
+  );
+
+  return (
+    <div className="space-y-5">
+      {entries.length === 0 ? (
+        <p className="rounded-xl border border-dashed border-zinc-200 px-4 py-6 text-center text-[13px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+          没有匹配「{filterTerm}」的配置项，换个关键词试试。
+        </p>
+      ) : (
+        [...groupedEntries.entries()].map(([group, items]) => (
+          <section key={group || '__default'} className="space-y-1">
+            {group && (
+              <div className="flex items-center gap-2 pb-1">
+                <h3 className="text-[12px] font-semibold tracking-wide text-zinc-500 dark:text-zinc-400">
+                  {highlight(group)}
+                </h3>
+                <span className="rounded bg-black/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-400 dark:bg-white/[0.06] dark:text-zinc-500">
+                  {items.length}
+                </span>
+                <span className="h-px flex-1 bg-black/[0.06] dark:bg-white/[0.07]" />
+              </div>
+            )}
+            <div className={fieldsClassName}>
+              {items.map(([key, field]) => renderField(key, field))}
+            </div>
+          </section>
+        ))
+      )}
+    </div>
+  );
+}
+

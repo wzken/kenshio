@@ -3,14 +3,15 @@ import { pluginLogger } from '../plugin-kit.ts';
 import type {
   Context,
   LedgerScopeOverview,
+  PersonaContext,
   PrivacyViewer,
   RecallHit,
   RecallPath,
   ScopeKey,
-  UnifiedMessageEvent,
 } from '../contracts.ts';
 import { segmentForFts } from '../ledger/indexes.ts';
 import { scopeKeyOf, viewerOf, visibilityOfChat } from './scope.ts';
+import { createPersonaResolver, personaContextOf } from './persona-resolve.ts';
 
 /**
  * 内核 `/记忆` 斜杠指令（0-token 控制面）。
@@ -44,7 +45,7 @@ interface BackfillLike {
 }
 
 interface DistillerLike {
-  distill(scopeKey: ScopeKey): Promise<{
+  distill(scopeKey: ScopeKey, personaContext: PersonaContext): Promise<{
     ok: boolean;
     skipped?: string;
     error?: string;
@@ -109,6 +110,11 @@ export function registerMemoryCommand(ctx: Context): void {
       if (!event || !cognitive) return '记忆账本尚未就绪。';
       const scopeKey = scopeKeyOf(event);
       const viewer = viewerOf(event);
+      const personaId = createPersonaResolver({ personas: cognitive.personas }).resolve({ scopeKey, sessionId: event.sessionId });
+      const persona = cognitive.personas.get(personaId);
+      if (!persona) return '当前人格尚未就绪。';
+      const personaContext = personaContextOf(persona);
+      const memoryPersonaId = personaContext.memoryMode === 'persona' ? personaContext.personaId : undefined;
       const raw = typeof input._raw === 'string'
         ? input._raw
         : typeof input.input === 'string'
@@ -117,7 +123,7 @@ export function registerMemoryCommand(ctx: Context): void {
       const { command, rest } = parseSubcommand(raw);
       const backfill = ctx.get('embeddingBackfill') as BackfillLike | undefined;
 
-      if (!command) return formatOverview(cognitive.scopeOverview(scopeKey));
+      if (!command) return formatOverview(cognitive.scopeOverview(scopeKey, personaContext));
 
       if (command === '查' || command === '查询' || command === 'search') {
         if (!rest) return '请提供要检索的关键词。';
@@ -134,6 +140,7 @@ export function registerMemoryCommand(ctx: Context): void {
           const result = recall.recall({
             scopeKey,
             viewer,
+            personaContext,
             text: rest,
             limit: 5,
             ...(embedding ? { embedding } : {}),
@@ -154,6 +161,7 @@ export function registerMemoryCommand(ctx: Context): void {
           const atom = cognitive.appendClaim({
             scopeKey,
             visibility: visibilityOfChat(event.chatType),
+            personaId: memoryPersonaId,
             content: rest,
             subjectKey,
             anchors: segmentForFts(rest).split(/\s+/).filter(Boolean),
@@ -173,8 +181,8 @@ export function registerMemoryCommand(ctx: Context): void {
           ctx,
           scopeKey,
           viewer,
+          personaContext,
           query: rest,
-          event,
         });
         if (candidates.length === 0) return `没有找到当前作用域内可忘记的事实：「${truncate(rest, 40)}」。`;
         if (candidates.length > 1) {
@@ -188,6 +196,7 @@ export function registerMemoryCommand(ctx: Context): void {
           const result = cognitive.forgetClaim({
             atomId: target.id,
             scopeKey,
+            personaId: memoryPersonaId,
             reason: `chat /记忆 忘 by ${event.senderId}`,
           });
           const edge = result.edges.find((item) => item.relation === 'SUPERSEDES');
@@ -206,7 +215,7 @@ export function registerMemoryCommand(ctx: Context): void {
         const distiller = ctx.get('distiller') as DistillerLike | undefined;
         if (!distiller) return '蒸馏服务未就绪：请先配置可用的记忆蒸馏模型。';
         try {
-          const result = await distiller.distill(scopeKey);
+          const result = await distiller.distill(scopeKey, personaContext);
           if (!result.ok) {
             if (result.skipped === 'empty') return `蒸馏完成：${scopeKey} 没有待处理的新消息。`;
             if (result.skipped === 'budget') return '蒸馏预算已用尽（UTC 日预算），请明日再试或调高预算。';
@@ -236,16 +245,16 @@ async function findForgetCandidates(params: {
   ctx: Context;
   scopeKey: ScopeKey;
   viewer: PrivacyViewer;
+  personaContext: PersonaContext;
   query: string;
-  event: UnifiedMessageEvent;
 }): Promise<Array<{ id: string; content: string; seq: number }>> {
-  const { ctx, scopeKey, viewer, query } = params;
+  const { ctx, scopeKey, viewer, personaContext, query } = params;
   const cognitive = ctx.get('cognitive');
   if (!cognitive) return [];
 
   // 精确 atomId 优先：避免关键词误伤多条事实。
   const direct = cognitive.getAtom(query);
-  if (direct && direct.kind === 'claim' && direct.scopeKey === scopeKey && direct.isActive && cognitive.privacy.canRead(viewer, direct)) {
+  if (direct && direct.kind === 'claim' && direct.scopeKey === scopeKey && direct.isActive && cognitive.privacy.canRead(viewer, direct, { personaContext })) {
     return [{ id: direct.id, content: direct.content, seq: direct.seq }];
   }
 
@@ -261,6 +270,7 @@ async function findForgetCandidates(params: {
   const result = recall.recall({
     scopeKey,
     viewer,
+    personaContext,
     text: query,
     limit: 12,
     ...(embedding ? { embedding } : {}),
@@ -272,7 +282,7 @@ async function findForgetCandidates(params: {
     seen.add(hit.atomId);
     const atom = cognitive.getAtom(hit.atomId);
     if (!atom || atom.kind !== 'claim' || !atom.isActive) continue;
-    if (atom.scopeKey !== scopeKey || !cognitive.privacy.canRead(viewer, atom)) continue;
+    if (atom.scopeKey !== scopeKey || !cognitive.privacy.canRead(viewer, atom, { personaContext })) continue;
     candidates.push({ id: atom.id, content: atom.content, seq: atom.seq });
   }
   return candidates;

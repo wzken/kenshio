@@ -1,4 +1,11 @@
-import type { PersonaStore, ScopeKey } from '../contracts.ts';
+import type { PersonaContext, PersonaRecord, PersonaStore, ScopeKey, UnifiedMessageEvent } from '../contracts.ts';
+
+export function personaContextOf(persona: PersonaRecord): PersonaContext {
+  return { personaId: persona.id, memoryMode: persona.memoryMode };
+}
+
+/** 运行时选定的人格随本轮事件传递。 */
+export const turnPersonaContexts = new WeakMap<UnifiedMessageEvent, PersonaContext>();
 
 /**
  * 人格解析（turn-runner 与主动回复共用）。

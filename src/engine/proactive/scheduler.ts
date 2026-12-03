@@ -11,6 +11,8 @@ import type {
   LlmService,
   MediaVault,
   OutboundMessage,
+  PersonaContext,
+  PersonaStore,
   PlatformManager,
   PrivacyViewer,
   PrivacyWall,
@@ -26,6 +28,8 @@ import type {
   Visibility,
 } from '../../contracts.ts';
 import { normalizeProactiveConfig } from '../../contracts.ts';
+import { createPersonaStore } from '../../ledger/personas.ts';
+import { createPersonaResolver, personaContextOf } from '../persona-resolve.ts';
 import { createPrivacyWall } from '../../ledger/privacy.ts';
 import {
   createProactiveActionPlan,
@@ -43,6 +47,7 @@ import {
 } from './signals.ts';
 
 export interface FollowupDirectiveRecord {
+  personaId?: string;
   atomId: string;
   scopeKey: ScopeKey;
   visibility: Visibility;
@@ -61,6 +66,7 @@ export interface NativeProactivePlan {
 }
 
 export interface ProactiveReplyInput {
+  personaContext?: PersonaContext;
   scopeKey: ScopeKey;
   motive: ProactiveMotive;
   actionTier: Extract<ProactiveActionTier, 'short_text' | 'full_text'>;
@@ -72,6 +78,7 @@ export interface ProactiveReplyInput {
 
 export interface ProactiveSchedulerOptions {
   db: Database;
+  personas?: PersonaStore;
   actor: ActorScheduler;
   effects?: EffectDispatcher;
   feedback?: ProactiveFeedback;
@@ -107,6 +114,7 @@ export interface ProactiveScheduler {
     dueAt: number;
     reason: string;
     sourceAtomId?: string;
+    personaContext?: PersonaContext;
   }): string;
 }
 
@@ -130,6 +138,7 @@ export function nextProactiveRetryDelay(
 interface DirectiveRow {
   id: string;
   scope_key: string;
+  persona_id: string | null;
   visibility: Visibility;
   directive_json: string;
 }
@@ -235,6 +244,18 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   const now = options.now ?? (() => Date.now());
   const db = options.db;
   const privacy = options.privacy ?? createPrivacyWall(db);
+  const personas = options.personas ?? createPersonaStore(db);
+  const resolver = createPersonaResolver({ personas });
+  function activePersona(scopeKey: ScopeKey): PersonaContext {
+    const id = resolver.resolve({ scopeKey });
+    const persona = personas.get(id);
+    if (!persona) throw new Error('proactive persona unavailable');
+    return personaContextOf(persona);
+  }
+  function samePersona(scopeKey: ScopeKey, context: PersonaContext): boolean {
+    const current = activePersona(scopeKey);
+    return current.personaId === context.personaId && current.memoryMode === context.memoryMode;
+  }
   const retryDelays = options.retryDelaysMs ?? DEFAULT_PROACTIVE_RETRY_DELAYS_MS;
   const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? DEFAULT_MAX_PROACTIVE_ATTEMPTS));
   const sendingTimeoutMs = Math.max(1_000, Math.floor(options.sendingTimeoutMs ?? DEFAULT_SENDING_TIMEOUT_MS));
@@ -242,7 +263,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   const defaultConfig = normalizeProactiveConfig(options.config ?? {});
 
   const selectDue = db.prepare(
-    `SELECT id, scope_key, visibility, directive_json FROM atoms
+    `SELECT id, scope_key, persona_id, visibility, directive_json FROM atoms
      WHERE kind = 'directive'
        AND COALESCE(json_extract(directive_json, '$.status'), 'pending') = 'pending'
        AND CAST(json_extract(directive_json, '$.dueAt') AS INTEGER) <= ?
@@ -265,7 +286,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
 
   function readState(atomId: string): { row: DirectiveRow; state: DirectiveState } | undefined {
     const row = db
-      .prepare('SELECT id, scope_key, visibility, directive_json FROM atoms WHERE id = ?')
+      .prepare('SELECT id, scope_key, persona_id, visibility, directive_json FROM atoms WHERE id = ?')
       .get(atomId) as DirectiveRow | undefined;
     if (!row) return undefined;
     const state = parseDirective(row.directive_json);
@@ -340,13 +361,13 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     }
   }
 
-  function lastBotAtomAt(scopeKey: ScopeKey): number | undefined {
+  function lastBotAtomAt(scopeKey: ScopeKey, personaContext: PersonaContext): number | undefined {
     const row = db
       .prepare(
         `SELECT MAX(created_at) AS at FROM atoms
-         WHERE scope_key = ? AND kind = 'utterance' AND is_active = 1 AND author_id IS NULL`,
+         WHERE scope_key = ? AND persona_id IS ? AND kind = 'utterance' AND is_active = 1 AND author_id IS NULL`,
       )
-      .get(scopeKey) as { at: number | null } | undefined;
+      .get(scopeKey, personaContext.memoryMode === 'persona' ? personaContext.personaId : null) as { at: number | null } | undefined;
     return row?.at === null || row?.at === undefined ? undefined : Number(row.at);
   }
 
@@ -495,9 +516,10 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     report: ProactiveSignalReport,
     stats: FeedbackStats,
     rhythm: ReturnType<typeof evaluateProactiveRhythm>,
+    personaContext: PersonaContext,
   ): ProactivePolicyContext {
     const motive = report.motive ?? 'icebreak';
-    const lastBotAt = Math.max(lastBotAtomAt(scopeKey) ?? 0, stats.lastDeliveredAt ?? 0);
+    const lastBotAt = Math.max(lastBotAtomAt(scopeKey, personaContext) ?? 0, stats.lastDeliveredAt ?? 0);
     return {
       scopeKey,
       now: at,
@@ -524,6 +546,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     scopeKey: ScopeKey,
     config: ProactiveConfig,
     at: number,
+    personaContext: PersonaContext,
   ): Promise<ProactiveSignalReport> {
     return evaluateProactiveSignals({
       db,
@@ -531,6 +554,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       config,
       scopeKey,
       viewer: viewerOf(scopeKey, at),
+      personaContext,
       now: at,
       ...(options.recall ? { recall: options.recall } : {}),
       ...(options.llm ? { llm: options.llm } : {}),
@@ -544,6 +568,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     report: ProactiveSignalReport,
     decision: ProactivePolicyDecision,
     rhythm: ReturnType<typeof evaluateProactiveRhythm>,
+    personaContext: PersonaContext,
   ): Promise<ProactiveActionPlan> {
     return createProactiveActionPlan({
       db,
@@ -551,6 +576,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       config,
       scopeKey,
       viewer: viewerOf(scopeKey, at),
+      personaContext,
       now: at,
       motive: decision.motive,
       signalScore: report.totalScore,
@@ -576,6 +602,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   }
 
   async function executeAction(input: {
+    personaContext: PersonaContext;
     scopeKey: ScopeKey;
     at: number;
     motive: ProactiveMotive;
@@ -586,6 +613,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     config: ProactiveConfig;
     idempotencyKey: string;
   }): Promise<{ ok: boolean; error?: string }> {
+    if (!samePersona(input.scopeKey, input.personaContext)) return { ok: false, error: 'persona_changed' };
     if (input.plan.tier === 'silent') return { ok: false, error: 'silent' };
     if (input.plan.tier === 'react') {
       if (!options.platform || !input.plan.reaction) return { ok: false, error: 'react_unavailable' };
@@ -612,6 +640,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       try {
         content = await options.generateReply({
           scopeKey: input.scopeKey,
+          personaContext: input.personaContext,
           motive: input.motive,
           actionTier: input.plan.tier,
           maxChars,
@@ -624,9 +653,11 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       }
       if (!hasSendableContent(content)) return { ok: false, error: 'empty_reply' };
     }
+    if (!samePersona(input.scopeKey, input.personaContext)) return { ok: false, error: 'persona_changed' };
     const outcomes: readonly EffectOutcome[] = await options.effects.dispatch(
       [{
         type: 'reply.send',
+        ...(input.personaContext.memoryMode === 'persona' ? { personaId: input.personaContext.personaId } : {}),
         scopeKey: input.scopeKey,
         content,
         impulseId: input.impulse.id,
@@ -660,6 +691,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     plans: NativeProactivePlan[],
   ): Promise<number> {
     const config = scopeConfig(scopeKey);
+    const personaContext = activePersona(scopeKey);
     if (!config.enabled || !config.allowedScopes.includes(scopeKey)) return 0;
     const rhythm = evaluateProactiveRhythm({
       db,
@@ -667,13 +699,14 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       config,
       scopeKey,
       viewer: viewerOf(scopeKey, at),
+      personaContext,
       now: at,
     });
     if (rhythm.rejectedBy) return 0;
-    const report = await signalsFor(scopeKey, config, at);
+    const report = await signalsFor(scopeKey, config, at, personaContext);
     if (!report.hasSignal || !report.motive) return 0;
     const stats = feedbackStats(scopeKey, at);
-    const context = contextFor(scopeKey, at, report, stats, rhythm);
+    const context = contextFor(scopeKey, at, report, stats, rhythm, personaContext);
     if (!evaluateProactiveHardGates(config, context).allow) return 0;
     const judge = await judgeGate(config, context, report);
     if (judge.skip) return 0;
@@ -682,7 +715,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       ...(judge.judge ? { judge: judge.judge } : {}),
     });
     if (!decision.allow) return 0;
-    const action = await actionFor(scopeKey, config, at, report, decision, rhythm);
+    const action = await actionFor(scopeKey, config, at, report, decision, rhythm, personaContext);
     if (action.tier === 'silent') return 0;
     const impulse: UnifiedImpulse = {
       id: `proactive-native-${scopeKey}-${at}`,
@@ -699,6 +732,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     const result = await options.actor.submit(job, async () => {
       const outcome = await executeAction({
         scopeKey,
+        personaContext,
         at,
         motive: decision.motive,
         plan: action,
@@ -743,14 +777,22 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
 
       for (const [scopeKey, items] of grouped) {
         due += items.length;
-        const records: FollowupDirectiveRecord[] = items.map(({ row, state }) => ({
+        const personaContext = activePersona(scopeKey);
+        const brainId = personaContext.memoryMode === 'persona' ? personaContext.personaId : null;
+        const allRecords: FollowupDirectiveRecord[] = items.map(({ row, state }) => ({
           atomId: row.id,
+          ...(row.persona_id === null ? {} : { personaId: row.persona_id }),
           scopeKey,
           visibility: row.visibility,
           dueAt: Number(state.dueAt ?? 0),
           reason: String(state.reason ?? '跟进'),
           attempts: Number(state.attempts ?? 0),
         }));
+        const records = allRecords.filter((record) => (record.personaId ?? null) === brainId);
+        const inactive = allRecords.filter((record) => (record.personaId ?? null) !== brainId);
+        defer(inactive, at, 'persona_inactive');
+        deferred += inactive.length;
+        if (records.length === 0) continue;
         const config = scopeConfig(scopeKey);
         const rhythm = evaluateProactiveRhythm({
           db,
@@ -758,6 +800,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
           config,
           scopeKey,
           viewer: viewerOf(scopeKey, at),
+          personaContext,
           now: at,
         });
         if (rhythm.rejectedBy || rhythm.maxActionTier === 'silent') {
@@ -766,9 +809,9 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
           continue;
         }
         const stats = feedbackStats(scopeKey, at);
-        const report = withFollowupSignal(await signalsFor(scopeKey, config, at), config, records);
+        const report = withFollowupSignal(await signalsFor(scopeKey, config, at, personaContext), config, records);
         const context: ProactivePolicyContext = {
-          ...contextFor(scopeKey, at, report, stats, rhythm),
+          ...contextFor(scopeKey, at, report, stats, rhythm, personaContext),
           motive: 'follow_up',
         };
         const hard = evaluateProactiveHardGates(config, context);
@@ -792,7 +835,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
           deferred += records.length;
           continue;
         }
-        const action = await actionFor(scopeKey, config, at, report, decision, rhythm);
+        const action = await actionFor(scopeKey, config, at, report, decision, rhythm, personaContext);
         if (action.tier === 'silent') {
           defer(records, at, action.reasons[action.reasons.length - 1] ?? 'action_silent');
           deferred += records.length;
@@ -820,6 +863,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         await options.actor.submit(job, async () => {
           const outcome = await executeAction({
             scopeKey,
+            personaContext,
             at,
             motive: 'follow_up',
             plan: action,
@@ -848,6 +892,12 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     },
 
     scheduleFollowup(input): string {
+      const personaContext = input.personaContext ?? activePersona(input.scopeKey);
+      const personaId = personaContext.memoryMode === 'persona' ? personaContext.personaId : null;
+      if (input.sourceAtomId && !db.prepare('SELECT 1 FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ? AND persona_id IS ?')
+        .get(input.sourceAtomId, input.scopeKey, input.visibility, personaId)) {
+        throw new Error('followup source scope/visibility/persona mismatch');
+      }
       const id = `followup-${randomUUID()}`;
       const directive = {
         kind: 'followup',
@@ -859,9 +909,9 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       };
       db.prepare(
         `INSERT INTO atoms
-           (id, kind, scope_key, visibility, content, directive_json, meta, created_at)
-         VALUES (?, 'directive', ?, ?, ?, ?, '{}', ?)`,
-      ).run(id, input.scopeKey, input.visibility, input.reason, JSON.stringify(directive), now());
+           (id, kind, scope_key, visibility, content, directive_json, meta, created_at, persona_id)
+         VALUES (?, 'directive', ?, ?, ?, ?, '{}', ?, ?)`,
+      ).run(id, input.scopeKey, input.visibility, input.reason, JSON.stringify(directive), now(), personaId);
       return id;
     },
   };

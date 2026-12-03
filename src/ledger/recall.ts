@@ -1,5 +1,6 @@
 import type { Database } from 'better-sqlite3';
 import type {
+  PersonaContext,
   PrivacyViewer,
   RecallDebug,
   RecallFunnel,
@@ -12,7 +13,7 @@ import type {
   ScopeKey,
   Visibility,
 } from '../contracts.ts';
-import { searchAtomsFts } from './indexes.ts';
+import { buildFtsQuery } from './indexes.ts';
 import { readVectorIndexMarker } from './indexes.ts';
 import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
 
@@ -168,10 +169,11 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
   function hydrate(
     viewer: PrivacyViewer,
     seqs: readonly number[],
+    personaContext?: PersonaContext,
   ): { rows: AtomRow[]; candidates: number; allowed: number; supersededDropped: number } {
     const ids = uniqueNumbers(seqs);
     if (ids.length === 0) return { rows: [], candidates: 0, allowed: 0, supersededDropped: 0 };
-    const clause = privacy.clause(viewer, 'a');
+    const clause = privacy.clause(viewer, 'a', { personaContext });
     const rows = db
       .prepare(
         `SELECT a.seq, a.id, a.scope_key, a.visibility, a.content, a.enriched_text, a.is_active,
@@ -207,8 +209,9 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     viewer: PrivacyViewer,
     seqs: readonly number[],
     startedAt: number,
+    personaContext?: PersonaContext,
   ): PathResult {
-    const hydrated = hydrate(viewer, seqs);
+    const hydrated = hydrate(viewer, seqs, personaContext);
     return {
       path,
       ids: hydrated.rows.map((row) => row.seq),
@@ -258,10 +261,24 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     return { uids: matchedUids, aliases };
   }
 
+  function ftsSeqs(query: RecallQuery, text: string, limit: number): number[] {
+    const match = buildFtsQuery(text);
+    if (!match || !tableExists(db, 'fts_atoms')) return [];
+    const clause = privacy.clause(query.viewer, 'a', { personaContext: query.personaContext });
+    const rows = db.prepare(
+      `SELECT f.rowid AS seq FROM fts_atoms f
+       JOIN atoms a ON a.seq = f.rowid
+       WHERE fts_atoms MATCH ? AND ${clause.sql}
+       ORDER BY bm25(fts_atoms) LIMIT ?`,
+    ).all(match, ...clause.params, Math.max(1, Math.min(200, limit))) as Array<{ seq: number }>;
+    return rows.map((row) => row.seq);
+  }
+
   function vectorSeqs(
     table: 'vec_atoms_hot' | 'vec_atoms_cold',
     embedding: Float32Array,
     limit: number,
+    query: RecallQuery,
   ): number[] {
     if (!tableExists(db, table) || embedding.length === 0) return [];
     // 维度/编码口径必须与建表、回填完全一致；不一致时宁可这一路 0 命中并告警，
@@ -284,14 +301,16 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       return [];
     }
     const bytes = Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength);
+    const clause = privacy.clause(query.viewer, 'a', { personaContext: query.personaContext });
     try {
       const rows = db
         .prepare(
           `SELECT rowid FROM ${table}
            WHERE embedding MATCH ? AND k = CAST(? AS INTEGER)
+             AND rowid IN (SELECT a.seq FROM atoms a WHERE ${clause.sql})
            ORDER BY distance ASC`,
         )
-        .all(bytes, Math.max(limit * 3, 30)) as Array<{ rowid: number | bigint }>;
+        .all(bytes, Math.min(4096, Math.max(limit * 3, 30)), ...clause.params) as Array<{ rowid: number | bigint }>;
       return rows.map((row) => Number(row.rowid));
     } catch (err) {
       warnOnce(
@@ -334,10 +353,10 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     return ids.map((id) => seqById.get(id)).filter((seq): seq is number => typeof seq === 'number');
   }
 
-  function aliasAuthorSeqs(expansion: AliasExpansion, viewer: PrivacyViewer, limit: number): number[] {
+  function aliasAuthorSeqs(expansion: AliasExpansion, viewer: PrivacyViewer, limit: number, personaContext?: PersonaContext): number[] {
     if (expansion.uids.size === 0) return [];
     const uids = [...expansion.uids];
-    const clause = privacy.clause(viewer, 'a');
+    const clause = privacy.clause(viewer, 'a', { personaContext });
     const rows = db
       .prepare(
         `SELECT a.seq FROM atoms a
@@ -358,36 +377,33 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
 
       const ftsText = [query.text, ...expansion.aliases].filter((part) => part.trim()).join(' ');
       const ftsStarted = performance.now();
-      const ftsSeq =
-        ftsText.trim() && tableExists(db, 'fts_atoms')
-          ? searchAtomsFts(db, ftsText, candidateLimit).map((hit) => hit.seq)
-          : [];
-      paths.push(pathResult('fts', query.viewer, ftsSeq, ftsStarted));
+      const ftsSeq = ftsSeqs(query, ftsText, candidateLimit);
+      paths.push(pathResult('fts', query.viewer, ftsSeq, ftsStarted, query.personaContext));
 
       const hotStarted = performance.now();
       const hotSeq = query.embedding
-        ? vectorSeqs('vec_atoms_hot', query.embedding, candidateLimit)
+        ? vectorSeqs('vec_atoms_hot', query.embedding, candidateLimit, query)
         : [];
-      paths.push(pathResult('hot', query.viewer, hotSeq, hotStarted));
+      paths.push(pathResult('hot', query.viewer, hotSeq, hotStarted, query.personaContext));
 
       const coldStarted = performance.now();
       const coldSeq = query.embedding
-        ? vectorSeqs('vec_atoms_cold', query.embedding, candidateLimit)
+        ? vectorSeqs('vec_atoms_cold', query.embedding, candidateLimit, query)
         : [];
-      paths.push(pathResult('cold', query.viewer, coldSeq, coldStarted));
+      paths.push(pathResult('cold', query.viewer, coldSeq, coldStarted, query.personaContext));
 
       const seedRows = [...paths[0]!.rows, ...paths[1]!.rows, ...paths[2]!.rows];
       const graphStarted = performance.now();
-      paths.push(pathResult('graph', query.viewer, graphSeqs(seedRows, candidateLimit), graphStarted));
+      paths.push(pathResult('graph', query.viewer, graphSeqs(seedRows, candidateLimit), graphStarted, query.personaContext));
 
       const aliasStarted = performance.now();
       const aliasSeq = [
-        ...(expansion.aliases.length > 0 && tableExists(db, 'fts_atoms')
-          ? searchAtomsFts(db, expansion.aliases.join(' '), candidateLimit).map((hit) => hit.seq)
+        ...(expansion.aliases.length > 0
+          ? ftsSeqs(query, expansion.aliases.join(' '), candidateLimit)
           : []),
-        ...aliasAuthorSeqs(expansion, query.viewer, candidateLimit),
+        ...aliasAuthorSeqs(expansion, query.viewer, candidateLimit, query.personaContext),
       ];
-      paths.push(pathResult('alias', query.viewer, aliasSeq, aliasStarted));
+      paths.push(pathResult('alias', query.viewer, aliasSeq, aliasStarted, query.personaContext));
 
       const scores = new Map<number, { score: number; paths: Set<RecallPath>; row: AtomRow }>();
       const addedByPath = new Map<RecallPath, number>();

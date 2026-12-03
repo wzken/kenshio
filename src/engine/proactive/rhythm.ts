@@ -1,5 +1,6 @@
 import type { Database } from 'better-sqlite3';
 import type {
+  PersonaContext,
   PrivacyViewer,
   ProactiveActionTier,
   ProactiveConfig,
@@ -19,6 +20,7 @@ export interface ProactiveRhythmReport {
 }
 
 export interface ProactiveRhythmOptions {
+  personaContext?: PersonaContext;
   db: Database;
   privacy: PrivacyWall;
   config: ProactiveConfig;
@@ -37,7 +39,7 @@ export function evaluateProactiveRhythm(options: ProactiveRhythmOptions): Proact
     return { state: 'open', msgsPerMin: 0, pauseSec: null, boost: 0, reasons: [] };
   }
 
-  const clause = options.privacy.clause(options.viewer, 'a');
+  const clause = options.privacy.clause(options.viewer, 'a', { personaContext: options.personaContext });
   const windowSec = Math.max(30, config.windowSec ?? 180);
   const since = options.now - windowSec * 1_000;
   const windowRow = options.db

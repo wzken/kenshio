@@ -14,6 +14,7 @@ import type {
   Visibility,
 } from '../contracts.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
+import { SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { applySupersede } from '../ledger/supersede.ts';
 
 export interface EffectDispatcherOptions {
@@ -44,6 +45,7 @@ function insertUtterance(
     meta: Record<string, unknown>;
     createdAt: number;
     id?: string;
+    personaId?: string;
   },
 ): { id: string; seq: number } {
   const id = input.id ?? `effect-${randomUUID()}`;
@@ -51,10 +53,10 @@ function insertUtterance(
   const info = db
     .prepare(
       `INSERT INTO atoms
-         (id, kind, scope_key, visibility, content, meta, created_at)
-       VALUES (?, 'utterance', ?, ?, ?, ?, ?)`,
+         (id, kind, scope_key, visibility, content, meta, created_at, persona_id)
+       VALUES (?, 'utterance', ?, ?, ?, ?, ?, ?)`,
     )
-    .run(id, input.scopeKey, visibility, input.content, JSON.stringify(input.meta), input.createdAt);
+    .run(id, input.scopeKey, visibility, input.content, JSON.stringify(input.meta), input.createdAt, input.personaId ?? null);
   const seq = Number(info.lastInsertRowid);
   indexAtomFts(db, { seq, content: input.content });
   return { id, seq };
@@ -115,8 +117,8 @@ function insertClaim(
   const info = db
     .prepare(
       `INSERT INTO atoms
-         (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at)
-       VALUES (?, 'claim', ?, ?, ?, ?, ?, ?, ?)`,
+         (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id)
+       VALUES (?, 'claim', ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       id,
@@ -127,6 +129,7 @@ function insertClaim(
       anchors,
       JSON.stringify({ source: 'memory.upsert' }),
       createdAt,
+      effect.personaId ?? null,
     );
   const seq = Number(info.lastInsertRowid);
   indexAtomFts(db, { seq, content: effect.content });
@@ -140,10 +143,12 @@ function linkSources(
   scopeKey: ScopeKey,
   visibility: Visibility,
   createdAt: number,
+  personaId?: string,
 ): void {
   for (const sourceId of sourceAtomIds ?? []) {
     if (sourceId === srcId) continue;
-    const exists = db.prepare('SELECT 1 AS hit FROM atoms WHERE id = ?').get(sourceId);
+    const exists = db.prepare('SELECT 1 AS hit FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ? AND persona_id IS ?')
+      .get(sourceId, scopeKey, visibility, personaId ?? null);
     if (!exists) continue;
     db.prepare(
       `INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, meta, created_at)
@@ -179,6 +184,9 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
     if (signal?.aborted) return { effect, ok: false, atomIds: [], error: 'delivery_cancelled' };
     const createdAt = now();
     try {
+      if ('scopeKey' in effect && !SAFE_SCOPE_KEY_RE.test(effect.scopeKey)) {
+        return { effect, ok: false, atomIds: [], error: 'invalid conversation scope' };
+      }
       switch (effect.type) {
         case 'reply.send':
         case 'message.deliver': {
@@ -280,6 +288,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
           const write = outbox.transaction(() => {
             const atom = insertUtterance(outbox, {
               scopeKey,
+              personaId: effect.personaId,
               content: text,
               meta: {
                 source: 'reply.send',
@@ -305,6 +314,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
             if (effect.atomKind === 'utterance') {
               return insertUtterance(options.db, {
                 scopeKey: effect.scopeKey,
+                personaId: effect.personaId,
                 content: effect.content,
                 meta: { source: 'memory.upsert' },
                 createdAt,
@@ -319,6 +329,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
               effect.scopeKey,
               effect.visibility,
               createdAt,
+              effect.personaId,
             );
             return atom;
           });
@@ -334,25 +345,25 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
               visibility: effect.visibility,
               content: effect.content,
               subjectKey: effect.subjectKey,
+              personaId: effect.personaId,
               ...(effect.anchors ? { anchors: effect.anchors } : {}),
               ...(effect.targetAtomId ? { targetAtomId: effect.targetAtomId } : {}),
               ...(effect.sourceAtomIds ? { sourceAtomIds: effect.sourceAtomIds } : {}),
               createdAt,
             });
-            linkSources(
-              options.db,
-              result.claim.id,
-              effect.sourceAtomIds,
-              effect.scopeKey,
-              effect.visibility,
-              createdAt,
-            );
             return result;
           });
           const result = write();
           return { effect, ok: true, atomIds: [result.claim.id] };
         }
         case 'graph.upsert': {
+          const endpoint = options.db.prepare(
+            'SELECT 1 FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ? AND persona_id IS ?',
+          );
+          const belongs = (id: string) => endpoint.get(id, effect.scopeKey, effect.visibility, effect.personaId ?? null);
+          if (!belongs(effect.srcId) || !belongs(effect.dstId)) {
+            throw new Error('link endpoints must share scope, visibility and persona');
+          }
           options.db
             .prepare(
               `INSERT OR IGNORE INTO links
@@ -377,6 +388,11 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
           return { effect, ok: true, atomIds: [] };
         }
         case 'followup.schedule': {
+          if (effect.sourceAtomId && !options.db.prepare(
+            'SELECT 1 FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ? AND persona_id IS ?',
+          ).get(effect.sourceAtomId, effect.scopeKey, effect.visibility, effect.personaId ?? null)) {
+            throw new Error('followup source must share scope, visibility and persona');
+          }
           const id = `followup-${randomUUID()}`;
           const directive = {
             kind: 'followup',
@@ -389,8 +405,8 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
           options.db
             .prepare(
               `INSERT INTO atoms
-                 (id, kind, scope_key, visibility, content, directive_json, meta, created_at)
-               VALUES (?, 'directive', ?, ?, ?, ?, '{}', ?)`,
+                 (id, kind, scope_key, visibility, content, directive_json, meta, created_at, persona_id)
+               VALUES (?, 'directive', ?, ?, ?, ?, '{}', ?, ?)`,
             )
             .run(
               id,
@@ -399,6 +415,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
               effect.reason,
               JSON.stringify(directive),
               createdAt,
+              effect.personaId ?? null,
             );
           return { effect, ok: true, atomIds: [id] };
         }

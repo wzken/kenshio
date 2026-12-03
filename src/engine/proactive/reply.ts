@@ -2,6 +2,7 @@ import type {
   LlmService,
   OutboundMessage,
   PersonaStore,
+  PersonaContext,
   PrivacyViewer,
   ProactiveActionTier,
   ProactiveMotive,
@@ -10,7 +11,7 @@ import type {
   ToolSpec,
   WorkingMemoryAssembler,
 } from '../../contracts.ts';
-import { createPersonaResolver } from '../persona-resolve.ts';
+import { createPersonaResolver, personaContextOf } from '../persona-resolve.ts';
 import { restrictPersonaTools } from '../persona-tool-policy.ts';
 import { sessionIdOfScope } from '../scope.ts';
 import type { FollowupDirectiveRecord } from './scheduler.ts';
@@ -26,6 +27,7 @@ export interface ProactiveReplyOptions {
 }
 
 export interface ProactiveReplyInput {
+  personaContext?: PersonaContext;
   scopeKey: ScopeKey;
   motive: ProactiveMotive;
   actionTier: Extract<ProactiveActionTier, 'short_text' | 'full_text'>;
@@ -75,18 +77,23 @@ export function createProactiveReplyGenerator(
     const at = now();
     const scopeKey = input.scopeKey;
     const viewer = viewerOf(scopeKey, at);
-    const directivePlan = input.directives.map((directive) => `- ${directive.reason}`).join('\n');
     const maxChars = Math.max(20, Math.min(600, Math.floor(input.maxChars)));
     let personaId: string;
     let frame;
     try {
-      personaId = resolver.resolve({ scopeKey });
-      const allowedTools = restrictPersonaTools(options.personas.get(personaId));
+      personaId = input.personaContext?.personaId ?? resolver.resolve({ scopeKey });
+      const persona = options.personas.get(personaId);
+      if (!persona || (input.personaContext && persona.memoryMode !== input.personaContext.memoryMode)) return { text: '' };
+      const personaContext = personaContextOf(persona);
+      const directives = input.directives.filter((directive) => directive.scopeKey === scopeKey && directive.personaId === (persona.memoryMode === 'persona' ? persona.id : undefined));
+      const safeDirectivePlan = directives.map((directive) => `- ${directive.reason}`).join('\n');
+      const allowedTools = restrictPersonaTools(persona);
       const allowedSet = allowedTools === undefined ? undefined : new Set(allowedTools);
       const recalled = options.recall.recall({
         scopeKey,
         viewer,
-        text: input.signalHint || directivePlan || '最近聊过的话题',
+        personaContext,
+        text: input.signalHint || safeDirectivePlan || '最近聊过的话题',
         limit: 6,
       });
       let nativeTools = true;
@@ -97,6 +104,7 @@ export function createProactiveReplyGenerator(
       }
       frame = options.workingMemory.assemble({
         personaId,
+        personaContext,
         tools: (options.residentTools?.() ?? []).filter(
           (tool) => allowedSet === undefined || allowedSet.has(tool.name),
         ),
@@ -106,7 +114,7 @@ export function createProactiveReplyGenerator(
         nativeTools,
         autoMemory: [
           recalled.text,
-          directivePlan ? `### 跟进事项\n${directivePlan}` : '',
+          safeDirectivePlan ? `### 跟进事项\n${safeDirectivePlan}` : '',
         ].filter((part) => part.trim()).join('\n\n'),
       });
     } catch {

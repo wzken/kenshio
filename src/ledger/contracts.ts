@@ -13,7 +13,17 @@ export type Visibility = 'public' | 'group_shared' | 'private';
  * network 是**逻辑记忆域**，只允许 `qq` / `web`：OneBot v11 与 Milky 共享 `qq:`，
  * WebChat 适配器使用 `web:`（`webchat` 只作为 adapterId，不进入 scopeKey）。
  */
-export type ScopeKey = `${string}:${ChatType}:${string}`;
+export type ScopeKey = `${string}:${ChatType}:${string}` | `persona:${string}`;
+
+/** 专用于角色自传记忆，不能作为真实聊天隐私墙的会话作用域。 */
+export const PERSONA_SELF_SCOPE_RE = /^persona:[A-Za-z0-9_-]{1,64}$/;
+
+export type PersonaMemoryMode = 'shared' | 'persona';
+
+export interface PersonaContext {
+  personaId: string;
+  memoryMode: PersonaMemoryMode;
+}
 
 /** 传输地址：`<adapterId>:<chatType>:<targetId>`；与 scopeKey 一一解耦。 */
 export type Endpoint = `${string}:${ChatType}:${string}`;
@@ -59,6 +69,13 @@ export interface PrivacyClause {
   params: unknown[];
 }
 
+export interface PrivacyClauseOptions {
+  memberAliasTtlMs?: number;
+  personaContext?: PersonaContext;
+  /** 非原子表（媒体与知识库）仅使用会话可见性条件。 */
+  visibilityOnly?: boolean;
+}
+
 export interface MemberAliasInput {
   uid: string;
   /** 群作用域（`<network>:group:<gid>`）。 */
@@ -79,9 +96,9 @@ export interface PrivacyWall {
   clause(
     viewer: PrivacyViewer,
     tableAlias?: string,
-    options?: { memberAliasTtlMs?: number },
+    options?: PrivacyClauseOptions,
   ): PrivacyClause;
-  canRead(viewer: PrivacyViewer, atom: AtomRecord): boolean;
+  canRead(viewer: PrivacyViewer, atom: AtomRecord, options?: { personaContext?: PersonaContext }): boolean;
   recallScopes(viewer: PrivacyViewer, options?: { memberAliasTtlMs?: number }): ScopeKey[];
   grantMembership(input: MemberAliasInput): void;
   /** 退群即时收权；返回删除的别名行数。 */
@@ -116,6 +133,7 @@ export interface AtomRecord {
   kind: AtomKind;
   scopeKey: ScopeKey;
   visibility: Visibility;
+  personaId?: string;
   /** 入站适配器 ID（与 messageId 组合做写级幂等）。 */
   adapterId?: string;
   content: string;
@@ -142,6 +160,7 @@ export interface UtteranceInput {
   id?: string;
   scopeKey: ScopeKey;
   visibility: Visibility;
+  personaId?: string;
   adapterId?: string;
   content: string;
   enrichedText?: string;
@@ -158,6 +177,7 @@ export interface ClaimInput {
   id?: string;
   scopeKey: ScopeKey;
   visibility: Visibility;
+  personaId?: string;
   content: string;
   /** 更替匹配的实体键（如 `user:u1:favorite-drink`）。 */
   subjectKey: string;
@@ -173,6 +193,7 @@ export interface DirectiveInput {
   id?: string;
   scopeKey: ScopeKey;
   visibility: Visibility;
+  personaId?: string;
   directive: FollowupDirective;
   authorId?: string;
   createdAt?: number;
@@ -213,6 +234,7 @@ export interface LinkInput {
 export interface SupersedeInput {
   scopeKey: ScopeKey;
   visibility: Visibility;
+  personaId?: string;
   content: string;
   subjectKey: string;
   anchors?: readonly string[];
@@ -242,6 +264,7 @@ export interface SupersedeRollbackResult {
 export interface ForgetClaimInput {
   atomId: string;
   scopeKey: ScopeKey;
+  personaId?: string;
   /** 可审计原因；写入 SUPERSEDES evidence。 */
   reason?: string;
   now?: number;
@@ -286,6 +309,7 @@ export interface LedgerScopeHealth extends LedgerScopeOverview {
 
 export interface CoreBlock {
   scopeKey: ScopeKey;
+  personaId?: string;
   key: string;
   visibility: Visibility;
   label: string;
@@ -297,6 +321,7 @@ export interface CoreBlock {
 
 export interface CoreBlockUpsert {
   scopeKey: ScopeKey;
+  personaId?: string;
   key: string;
   visibility: Visibility;
   label: string;
@@ -307,10 +332,10 @@ export interface CoreBlockUpsert {
 
 /** 可编辑的核心块（低频刷新，参与稳态前缀而不是尾部召回）。 */
 export interface CoreBlockStore {
-  get(scopeKey: ScopeKey, key: string): CoreBlock | undefined;
-  list(scopeKey: ScopeKey): CoreBlock[];
+  get(scopeKey: ScopeKey, key: string, personaId?: string): CoreBlock | undefined;
+  list(scopeKey: ScopeKey, personaId?: string): CoreBlock[];
   upsert(input: CoreBlockUpsert): CoreBlock;
-  remove(scopeKey: ScopeKey, key: string): boolean;
+  remove(scopeKey: ScopeKey, key: string, personaId?: string): boolean;
 }
 
 // ---------- 人格（SQLite 事务化） ----------
@@ -322,6 +347,7 @@ export interface PersonaRecord {
   name: string;
   /** 人格正文（对应 v1 systemPrompt）。 */
   body: string;
+  memoryMode: PersonaMemoryMode;
   beginDialogs: ChatMessage[];
   /** 人格级工具范围：全部 / 仅选中 / 完全禁用。 */
   toolMode: PersonaToolMode;
@@ -338,6 +364,7 @@ export interface PersonaCreateInput {
   id: string;
   name: string;
   body: string;
+  memoryMode?: PersonaMemoryMode;
   beginDialogs?: readonly ChatMessage[];
   toolMode?: PersonaToolMode;
   selectedTools?: readonly string[];
@@ -345,6 +372,7 @@ export interface PersonaCreateInput {
 }
 
 export interface PersonaPatch {
+  memoryMode?: PersonaMemoryMode;
   name?: string;
   body?: string;
   beginDialogs?: readonly ChatMessage[];
@@ -386,6 +414,10 @@ export interface PersonaStore {
   get(id: string): PersonaRecord | undefined;
   list(): PersonaRecord[];
   update(id: string, patch: PersonaPatch, options?: { expectedRevision?: number }): PersonaRecord;
+  listSelfMemories(id: string, limit?: number): AtomRecord[];
+  addSelfMemory(id: string, input: { content: string; subjectKey?: string }): AtomRecord;
+  deleteSelfMemory(id: string, atomId: string): boolean;
+  listSelfCoreBlocks(id: string, limit?: number): CoreBlock[];
   bindSession(sessionId: string, personaId: string): void;
   personaForSession(sessionId: string): PersonaRecord | undefined;
   proposeEvolution(input: PersonaEvolutionInput): PersonaEvolutionRecord;
@@ -402,6 +434,7 @@ export interface PersonaStore {
 // ---------- 认知账本服务 ----------
 
 export interface RecentAtomsOptions {
+  personaContext?: PersonaContext;
   limit?: number;
   kinds?: readonly AtomKind[];
   /** 默认 false：只返回活跃原子。 */
@@ -420,7 +453,7 @@ export interface CognitiveLedger {
   rollbackSupersede(edgeSeq: number): SupersedeRollbackResult;
   getAtom(id: string): AtomRecord | undefined;
   recentAtoms(scopeKey: ScopeKey, options?: RecentAtomsOptions): AtomRecord[];
-  scopeOverview(scopeKey: ScopeKey): LedgerScopeOverview;
+  scopeOverview(scopeKey: ScopeKey, personaContext?: PersonaContext): LedgerScopeOverview;
   scopeHealth(scopeKey: ScopeKey): LedgerScopeHealth;
   listGroupMembers(scopeKey: ScopeKey): MemberAliasRecord[];
   grantGroupMembership(input: MemberAliasInput): void;
@@ -459,6 +492,7 @@ export interface CurrentStimulus {
 
 export interface WorkingMemoryInput {
   personaId: string;
+  personaContext?: PersonaContext;
   /** 常驻工具表：只序列化 `resident === true` 的 Schema，并按 name 排序。 */
   tools: readonly ToolSpec[];
   scopeKey: ScopeKey;
@@ -524,6 +558,7 @@ export interface WorkingMemoryOptions {
 export type RecallPath = 'fts' | 'hot' | 'cold' | 'graph' | 'alias';
 
 export interface RecallQuery {
+  personaContext?: PersonaContext;
   scopeKey: ScopeKey;
   viewer: PrivacyViewer;
   text: string;
@@ -659,7 +694,7 @@ export interface DistillResult {
 }
 
 export interface Distiller {
-  distill(scopeKey: ScopeKey): Promise<DistillResult>;
+  distill(scopeKey: ScopeKey, personaContext?: PersonaContext): Promise<DistillResult>;
   budget(): DistillBudgetSnapshot;
 }
 

@@ -3,6 +3,9 @@ import type { Database } from 'better-sqlite3';
 import type {
   ApprovalOutcome,
   ChatMessage,
+  AtomRecord,
+  CognitiveLedger,
+  CoreBlock,
   PersonaCreateInput,
   PersonaEvolutionInput,
   PersonaEvolutionRecord,
@@ -10,7 +13,11 @@ import type {
   PersonaRecord,
   PersonaStore,
   PersonaToolMode,
+  PersonaMemoryMode,
+  ScopeKey,
 } from '../contracts.ts';
+import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
+import { createCognitiveLedger } from './service.ts';
 
 /**
  * 人格仓库：正文、会话绑定与 IRIS_EVOLUTION 受控演化统一落 SQLite。
@@ -25,6 +32,7 @@ interface PersonaRow {
   id: string;
   name: string;
   body: string;
+  memory_mode: PersonaMemoryMode;
   begin_dialogs: string;
   tool_mode: PersonaToolMode;
   selected_tools: string;
@@ -49,6 +57,39 @@ interface EvolutionRow {
 
 const CHAT_ROLES = new Set(['system', 'user', 'assistant', 'tool']);
 const PERSONA_TOOL_MODES = new Set<PersonaToolMode>(['all', 'selected', 'none']);
+const UNSAFE_SELF_TEXT = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+const SELF_PRIVATE_DATA = /(?:\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b|\b(?:\+?86[- ]?)?1[3-9]\d{9}\b|(?:QQ|ＱＱ|微信|微\s*信|手机号|身份证|账号|帳號|密码|密碼|口令|住址|家庭地址|私聊秘密|私聊隐私|用户姓名|真实姓名|真實姓名)\s*(?:号|號|码|碼|为|為|是|[:：])\s*\S+|\b\d{5,}\b)/iu;
+
+/** 所有自我记忆写入共用此边界，避免通用账本入口绕过管理接口校验。 */
+export function validatePersonaSelfMemoryContent(value: unknown): string {
+  if (typeof value !== 'string' || UNSAFE_SELF_TEXT.test(value)) {
+    throw new TypeError('persona self memory content contains invalid control characters');
+  }
+  const content = value.trim();
+  if (!content) throw new TypeError('persona self memory content must not be empty');
+  if ([...content].length > 500) throw new RangeError('persona self memory content must be at most 500 characters');
+  if (SELF_PRIVATE_DATA.test(content)) throw new TypeError('persona self memory must not contain personal identifiers or private facts');
+  return content;
+}
+
+function normalizeMemoryMode(value: unknown): PersonaMemoryMode {
+  if (value === 'shared' || value === 'persona') return value;
+  throw new TypeError('persona memoryMode must be shared/persona');
+}
+
+function selfScope(id: string): ScopeKey {
+  const scope = `persona:${id}` as const;
+  if (!PERSONA_SELF_SCOPE_RE.test(scope)) throw new TypeError('invalid persona self memory id');
+  return scope;
+}
+
+function selfMemoryLimit(limit: number | undefined): number {
+  if (limit === undefined) return 100;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+    throw new RangeError('persona self memory limit must be an integer from 1 to 500');
+  }
+  return limit;
+}
 
 function parseBeginDialogs(raw: string): ChatMessage[] {
   try {
@@ -99,6 +140,7 @@ function toPersonaRecord(row: PersonaRow): PersonaRecord {
     id: row.id,
     name: row.name,
     body: row.body,
+    memoryMode: normalizeMemoryMode(row.memory_mode),
     beginDialogs: parseBeginDialogs(row.begin_dialogs),
     toolMode: normalizeToolMode(row.tool_mode),
     selectedTools: parseSelectedTools(row.selected_tools),
@@ -134,6 +176,8 @@ export interface DeletablePersonaStore extends PersonaStore {
 }
 
 export function createPersonaStore(db: Database): DeletablePersonaStore {
+  let memoryLedger: CognitiveLedger | undefined;
+  const ledger = (): CognitiveLedger => memoryLedger ??= createCognitiveLedger(db);
   function getRow(id: string): PersonaRow | undefined {
     return db.prepare('SELECT * FROM personas WHERE id = ?').get(id) as PersonaRow | undefined;
   }
@@ -157,13 +201,14 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
       const body = String(input.body ?? '');
       if (!id || !name || !body.trim()) throw new Error('persona requires id/name/body');
       const toolMode = normalizeToolMode(input.toolMode ?? 'all');
+      const memoryMode = normalizeMemoryMode(input.memoryMode === undefined ? 'shared' : input.memoryMode);
       const selectedTools = normalizeSelectedTools(input.selectedTools);
       const errorReply = String(input.errorReply ?? '').trim();
       const now = Date.now();
       db.prepare(
         `INSERT INTO personas
-           (id, name, body, begin_dialogs, tool_mode, selected_tools, error_reply, revision, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+           (id, name, body, begin_dialogs, tool_mode, selected_tools, error_reply, memory_mode, revision, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
       ).run(
         id,
         name,
@@ -172,6 +217,7 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
         toolMode,
         JSON.stringify(selectedTools),
         errorReply,
+        memoryMode,
         now,
         now,
       );
@@ -210,6 +256,7 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
             : JSON.stringify(patch.beginDialogs);
         const toolMode =
           patch.toolMode === undefined ? normalizeToolMode(current.tool_mode) : normalizeToolMode(patch.toolMode);
+        const memoryMode = normalizeMemoryMode(patch.memoryMode === undefined ? current.memory_mode : patch.memoryMode);
         const selectedTools = JSON.stringify(
           patch.selectedTools === undefined
             ? parseSelectedTools(current.selected_tools)
@@ -220,13 +267,70 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
         const now = Date.now();
         db.prepare(
           `UPDATE personas
-           SET name = ?, body = ?, begin_dialogs = ?, tool_mode = ?, selected_tools = ?, error_reply = ?,
+           SET name = ?, body = ?, begin_dialogs = ?, tool_mode = ?, selected_tools = ?, error_reply = ?, memory_mode = ?,
                revision = ?, updated_at = ?
            WHERE id = ?`,
-        ).run(name, body, beginDialogs, toolMode, selectedTools, errorReply, current.revision + 1, now, id);
+        ).run(name, body, beginDialogs, toolMode, selectedTools, errorReply, memoryMode, current.revision + 1, now, id);
         return toPersonaRecord(requirePersona(id));
       });
       return run();
+    },
+
+    listSelfMemories(id: string, limit?: number): AtomRecord[] {
+      const scope = selfScope(id);
+      const count = selfMemoryLimit(limit);
+      if (!getRow(id)) return [];
+      const rows = db.prepare(`
+        SELECT id FROM atoms AS a
+        WHERE scope_key = ? AND persona_id = ? AND kind = 'claim' AND visibility = 'public'
+          AND is_active = 1 AND NOT EXISTS (
+            SELECT 1 FROM links WHERE relation = 'SUPERSEDES' AND dst_id = a.id
+          )
+        ORDER BY seq DESC LIMIT ?
+      `).all(scope, id, count) as Array<{ id: string }>;
+      return rows.map((row) => ledger().getAtom(row.id)).filter((atom): atom is AtomRecord => atom !== undefined);
+    },
+
+    addSelfMemory(id: string, input: { content: string; subjectKey?: string }): AtomRecord {
+      const scope = selfScope(id);
+      const content = validatePersonaSelfMemoryContent(input.content);
+      const subjectKey = input.subjectKey === undefined ? `self:${randomUUID()}` : input.subjectKey;
+      if (typeof subjectKey !== 'string' || !subjectKey.trim() || UNSAFE_SELF_TEXT.test(subjectKey)) {
+        throw new TypeError('persona self memory subjectKey must be nonempty text without control characters');
+      }
+      if ([...subjectKey.trim()].length > 128) throw new RangeError('persona self memory subjectKey must be at most 128 characters');
+      return db.transaction(() => {
+        requirePersona(id);
+        return ledger().appendClaim({
+          scopeKey: scope,
+          visibility: 'public',
+          personaId: id,
+          content,
+          subjectKey: subjectKey.trim(),
+          meta: { personaSelfMemory: true },
+        });
+      })();
+    },
+
+    deleteSelfMemory(id: string, atomId: string): boolean {
+      const scope = selfScope(id);
+      return db.transaction(() => {
+        requirePersona(id);
+        const atom = ledger().getAtom(atomId);
+        if (!atom || !atom.isActive || atom.kind !== 'claim' || atom.scopeKey !== scope || atom.personaId !== id || atom.visibility !== 'public') return false;
+        ledger().forgetClaim({ atomId, scopeKey: scope, personaId: id, reason: 'persona self memory removed' });
+        return true;
+      })();
+    },
+
+    listSelfCoreBlocks(id: string, limit?: number): CoreBlock[] {
+      const scope = selfScope(id);
+      const count = selfMemoryLimit(limit);
+      if (!getRow(id)) return [];
+      return ledger().coreBlocks.list(scope, id)
+        .filter((block) => block.visibility === 'public')
+        .sort((left, right) => right.updatedAt - left.updatedAt || left.key.localeCompare(right.key))
+        .slice(0, count);
     },
 
     delete(id: string, options?: { force?: boolean }): PersonaDeleteResult {
@@ -249,6 +353,14 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
         if (affectedSessions > 0 && options?.force !== true) {
           return { ok: false, code: 'bound_sessions', error: `该人格仍绑定 ${affectedSessions} 个会话；请明确使用 force=1 解绑后删除。`, affectedSessions };
         }
+        const selfMemories = db.prepare(`
+          SELECT id FROM atoms
+          WHERE scope_key = ? AND persona_id = ? AND kind = 'claim' AND is_active = 1
+        `).all(`persona:${personaId}`, personaId) as Array<{ id: string }>;
+        for (const memory of selfMemories) {
+          ledger().forgetClaim({ atomId: memory.id, scopeKey: `persona:${personaId}`, personaId, reason: 'persona deleted' });
+        }
+        db.prepare('DELETE FROM core_blocks WHERE scope_key = ?').run(`persona:${personaId}`);
         db.prepare('DELETE FROM persona_sessions WHERE persona_id = ?').run(personaId);
         const deletedEvolutions = db.prepare('DELETE FROM persona_evolutions WHERE persona_id = ?').run(personaId).changes;
         db.prepare('DELETE FROM personas WHERE id = ?').run(personaId);

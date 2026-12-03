@@ -39,6 +39,16 @@ describe('proactive rhythm 群聊节拍门控', () => {
     return { db, privacy: createPrivacyWall(db) };
   }
 
+  it('counts rhythm messages inside one brain', () => {
+    const { db, privacy } = setup();
+    seedAtom(db, { id: 'shared', scopeKey: SCOPE, authorId: 'u', createdAt: NOW - 120_000 });
+    seedAtom(db, { id: 'isolated', personaId: 'a', scopeKey: SCOPE, authorId: 'u', createdAt: NOW - 10_000 });
+    const base = { db, privacy, config: config({ minPauseSec: 60 }), scopeKey: SCOPE, viewer: viewer(SCOPE), now: NOW };
+    expect(evaluateProactiveRhythm(base)).toMatchObject({ state: 'breathing_gap', pauseSec: 120 });
+    expect(evaluateProactiveRhythm({ ...base, personaContext: { personaId: 'a', memoryMode: 'persona' } }))
+      .toMatchObject({ rejectedBy: 'rhythm_too_fresh', pauseSec: 10 });
+  });
+
   it('热聊 busyAction=silent 直接拒绝', () => {
     const { db, privacy } = setup();
     for (let index = 0; index < 3; index += 1) {

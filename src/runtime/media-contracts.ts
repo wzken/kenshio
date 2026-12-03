@@ -87,6 +87,7 @@ export interface MediaMemeDigest {
 export interface MediaEnrichOptions {
   sha256: string;
   kind: 'vision' | 'asr';
+  scopeKey?: string;
   signal?: AbortSignal;
   /** Inbound callers defer atom writes until SafetyGate has inspected the result. */
   backfillAtoms?: boolean;

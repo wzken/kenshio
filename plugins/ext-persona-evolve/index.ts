@@ -47,6 +47,16 @@ interface ToolSource {
   tools: Array<{ name: string; description: string; enabled: boolean }>;
 }
 
+function rejectRequest(res: WebuiResponse, status: number, error: string): unknown {
+  const result = { ok: false, error };
+  if (res?.writeHead) {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end?.(JSON.stringify(result));
+    return;
+  }
+  return result;
+}
+
 function personaToolSources(ctx: Context): ToolSource[] {
   const manager = ctx.get('pluginManager') as {
     listDetailed?: () => Array<{
@@ -591,7 +601,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     };
   });
 
-  route('POST', '/personas', (req) => {
+  const savePersona = (req: WebuiRequest, res: WebuiResponse): unknown => {
     const personaStore = store();
     if (!personaStore) return { ok: false, error: '人格仓库未就绪。' };
     const body = req.body ?? {};
@@ -601,7 +611,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (!name || name.length > 64) return { ok: false, error: '人格名称不能为空且不超过 64 字。' };
     if (!text.trim() || text.length > 200_000) return { ok: false, error: '人格正文不能为空且不超过 200000 字。' };
     if (id && !/^[a-zA-Z0-9_.-]{1,64}$/.test(id)) return { ok: false, error: '人格 ID 只允许字母/数字/._-（1–64 字）。' };
-    const settings: Pick<Partial<PersonaRecord>, 'toolMode' | 'selectedTools' | 'errorReply' | 'beginDialogs'> = {};
+    const settings: Pick<Partial<PersonaRecord>, 'memoryMode' | 'toolMode' | 'selectedTools' | 'errorReply' | 'beginDialogs'> = {};
+    if (body.memoryMode !== undefined) {
+      if (body.memoryMode !== 'shared' && body.memoryMode !== 'persona') {
+        return rejectRequest(res, 400, 'memoryMode 只允许 shared 或 persona。');
+      }
+      settings.memoryMode = body.memoryMode;
+    }
     if (body.toolMode !== undefined) {
       if (body.toolMode !== 'all' && body.toolMode !== 'selected' && body.toolMode !== 'none') {
         return { ok: false, error: 'toolMode 只允许 all、selected 或 none。' };
@@ -646,6 +662,69 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : '保存人格失败，请稍后重试。' };
     }
+  };
+  route('POST', '/personas', savePersona);
+  route('PUT', '/personas', (req, res) => {
+    const id = req.body?.id;
+    if (typeof id !== 'string' || !/^[a-zA-Z0-9_.-]{1,64}$/.test(id)) {
+      return rejectRequest(res, 400, '人格 ID 格式非法。');
+    }
+    if (!store()?.get(id)) return rejectRequest(res, 404, '人格不存在。');
+    return savePersona(req, res);
+  });
+
+  route('GET', '/personas/:id/memories', (req, res) => {
+    const id = req.params?.id;
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+      return rejectRequest(res, 400, '人格自我记忆 ID 只允许字母、数字、_ 或 -（1–64 字）。');
+    }
+    const personaStore = store();
+    if (!personaStore) return rejectRequest(res, 503, '人格仓库未就绪。');
+    if (!personaStore.get(id)) return rejectRequest(res, 404, '人格不存在。');
+    return { ok: true, memories: personaStore.listSelfMemories(id) };
+  });
+
+  route('POST', '/personas/:id/memories', (req, res) => {
+    const id = req.params?.id;
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+      return rejectRequest(res, 400, '人格自我记忆 ID 只允许字母、数字、_ 或 -（1–64 字）。');
+    }
+    const personaStore = store();
+    if (!personaStore) return rejectRequest(res, 503, '人格仓库未就绪。');
+    if (!personaStore.get(id)) return rejectRequest(res, 404, '人格不存在。');
+    const { content, subjectKey } = req.body ?? {};
+    if (typeof content !== 'string' || !content.trim() || [...content.trim()].length > 500
+      || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(content)) {
+      return rejectRequest(res, 400, 'content 必须是非空字符串，不超过 500 字且不含控制字符。');
+    }
+    if (subjectKey !== undefined && (typeof subjectKey !== 'string' || !subjectKey.trim()
+      || [...subjectKey.trim()].length > 128 || /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(subjectKey))) {
+      return rejectRequest(res, 400, 'subjectKey 必须是非空字符串，不超过 128 字且不含控制字符。');
+    }
+    try {
+      const memory = personaStore.addSelfMemory(id, {
+        content: content.trim(),
+        ...(typeof subjectKey === 'string' ? { subjectKey: subjectKey.trim() } : {}),
+      });
+      return { ok: true, memory };
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof RangeError) return rejectRequest(res, 400, error.message);
+      throw error;
+    }
+  });
+
+  route('DELETE', '/personas/:id/memories/:atomId', (req, res) => {
+    const id = req.params?.id;
+    const atomId = req.params?.atomId;
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)
+      || typeof atomId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(atomId)) {
+      return rejectRequest(res, 400, '人格或记忆 ID 格式非法。');
+    }
+    const personaStore = store();
+    if (!personaStore) return rejectRequest(res, 503, '人格仓库未就绪。');
+    if (!personaStore.get(id)) return rejectRequest(res, 404, '人格不存在。');
+    if (!personaStore.deleteSelfMemory(id, atomId)) return rejectRequest(res, 404, '自我记忆不存在。');
+    return { ok: true, id: atomId };
   });
 
   route('DELETE', '/personas/:id', (req, res) => {

@@ -7,11 +7,14 @@
  */
 import {
   ArrowRight,
+  Check,
   ChevronRight,
+  Compass,
   MessageSquare,
   MoreHorizontal,
   RotateCw,
   Sparkles,
+  X,
 } from 'lucide-react';
 import * as React from 'react';
 import { Button, DropdownMenu } from '../components/ui/coss';
@@ -70,6 +73,30 @@ export function OverviewView({
     process?: { memory?: { rss?: number } };
     host?: { memory?: { usedPercent?: number } };
   } | null>(null);
+  const [onboardingDismissed, setOnboardingDismissed] = React.useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('kenshio:onboarding-dismissed') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [onboardingForced, setOnboardingForced] = React.useState(false);
+
+  const dismissOnboarding = () => {
+    setOnboardingDismissed(true);
+    setOnboardingForced(false);
+    try {
+      window.localStorage.setItem('kenshio:onboarding-dismissed', '1');
+    } catch { /* ignore */ }
+  };
+
+  const reopenOnboarding = () => {
+    setOnboardingDismissed(false);
+    setOnboardingForced(true);
+    try {
+      window.localStorage.removeItem('kenshio:onboarding-dismissed');
+    } catch { /* ignore */ }
+  };
 
   React.useEffect(() => {
     let alive = true;
@@ -113,6 +140,11 @@ export function OverviewView({
   const readyRoleCount = TASK_MATRIX_ROLES.filter((role) =>
     Boolean(roles[role]?.primary?.trim()),
   ).length;
+  const chatModelReady = enabledEndpoints.length > 0 && Boolean(roles.chat?.primary?.trim());
+  const onebotReady = plugins.some((p) => p.name === 'adapter-onebot' && p.enabled && p.status === 'running');
+  const personaExtPage = (status.pages ?? []).find((p) => p.pluginName === 'ext-persona-evolve');
+  const showOnboarding = onboardingForced || (!onboardingDismissed && !chatModelReady);
+  const onboardingDoneCount = Number(chatModelReady) + Number(Boolean(personaExtPage)) + Number(onebotReady);
 
   const stats = [
     {
@@ -180,6 +212,13 @@ export function OverviewView({
               </Button>
             }
             items={[
+              {
+                id: 'onboarding',
+                label: '快速开始向导',
+                icon: <Compass className="size-3.5" />,
+                onClick: reopenOnboarding,
+              },
+              { separator: true },
               {
                 id: 'restart',
                 label: '整机重启',
@@ -280,20 +319,129 @@ export function OverviewView({
         )}
       </div>
 
-      {/* 首次运行引导 / 核心更新提醒（无边框的轻提示带） */}
-      {enabledEndpoints.length === 0 && (
-        <div className="flex flex-col gap-3 rounded-xl bg-[#0f766e]/[0.06] px-4 py-3 text-[13px] dark:bg-[#38b2ac]/[0.08] sm:flex-row sm:items-center sm:justify-between">
-          <div className="space-y-0.5 text-zinc-800 dark:text-zinc-100">
-            <p className="font-medium">还差一步即可开始对话</p>
-            <p className="text-[12.5px] text-zinc-600 dark:text-zinc-300">
-              先添加一个模型端点，再前往聊天测试台打声招呼，或绑定 OneBot 接入群聊。
-            </p>
+      {/* 首次开机 3 步快速开始向导（模型未就绪时自动展开，可随时收起或从右上角重开） */}
+      {showOnboarding && (
+        <section
+          aria-label="首次使用快速开始向导"
+          className="rounded-2xl border border-black/[0.08] bg-white p-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)] dark:border-white/[0.08] dark:bg-[#14161a]"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-[14px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+                  3 步快速上手
+                </h2>
+                <span className="font-mono text-[12px] text-teal-700 dark:text-teal-400">
+                  已完成 {onboardingDoneCount}/3
+                </span>
+              </div>
+              <p className="mt-0.5 text-[12.5px] text-zinc-500 dark:text-zinc-400">
+                完成模型配置后即可开始对话，也可以按需定制人格记忆与群聊接入。
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={dismissOnboarding}
+              aria-label="收起快速开始向导"
+              className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg text-zinc-400 transition-colors hover:bg-black/[0.05] hover:text-zinc-700 dark:hover:bg-white/[0.08] dark:hover:text-zinc-200"
+            >
+              <X className="size-4" />
+            </button>
           </div>
-          <Button variant="brand" size="xs" className="shrink-0" onClick={() => onNavigate('models')}>
-            去添加模型端点
-            <ArrowRight className="size-3" />
-          </Button>
-        </div>
+
+          <div className="mt-3.5 grid grid-cols-1 gap-2.5 md:grid-cols-3">
+            {/* Step 1 */}
+            <div className="flex flex-col justify-between gap-3 rounded-xl border border-black/[0.07] bg-zinc-50/60 p-3.5 dark:border-white/[0.07] dark:bg-white/[0.025]">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
+                  <span
+                    className={cn(
+                      'inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-mono',
+                      chatModelReady
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-teal-600/12 text-teal-700 dark:bg-teal-400/15 dark:text-teal-300',
+                    )}
+                  >
+                    {chatModelReady ? <Check className="size-3" /> : '1'}
+                  </span>
+                  <span>连接首个模型并绑定对话</span>
+                </div>
+                <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  {chatModelReady
+                    ? `主力对话已绑定 ${roles.chat?.primary}`
+                    : '添加一个模型提供商并探测模型，随后绑定主力对话角色。'}
+                </p>
+              </div>
+              <div>
+                <Button
+                  variant={chatModelReady ? 'outline' : 'brand'}
+                  size="xs"
+                  onClick={() => onNavigate('models', enabledEndpoints.length > 0 ? 'routing' : 'providers')}
+                >
+                  {chatModelReady ? '调整路由' : enabledEndpoints.length > 0 ? '绑定主力对话' : '添加模型源'}
+                  <ArrowRight className="size-3" />
+                </Button>
+              </div>
+            </div>
+
+            {/* Step 2 */}
+            <div className="flex flex-col justify-between gap-3 rounded-xl border border-black/[0.07] bg-zinc-50/60 p-3.5 dark:border-white/[0.07] dark:bg-white/[0.025]">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
+                  <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-teal-600/12 font-mono text-[11px] text-teal-700 dark:bg-teal-400/15 dark:text-teal-300">
+                    2
+                  </span>
+                  <span>设定角色人格与记忆模式</span>
+                </div>
+                <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  编辑说话风格、切换「共用大脑 / 角色独立记忆」，或为角色写入跨会话自我记忆。
+                </p>
+              </div>
+              <div>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() =>
+                    personaExtPage ? onOpenExt(personaExtPage) : onNavigate('extensions', 'installed')
+                  }
+                >
+                  打开人格中心
+                  <ArrowRight className="size-3" />
+                </Button>
+              </div>
+            </div>
+
+            {/* Step 3 */}
+            <div className="flex flex-col justify-between gap-3 rounded-xl border border-black/[0.07] bg-zinc-50/60 p-3.5 dark:border-white/[0.07] dark:bg-white/[0.025]">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
+                  <span
+                    className={cn(
+                      'inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-mono',
+                      onebotReady
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-teal-600/12 text-teal-700 dark:bg-teal-400/15 dark:text-teal-300',
+                    )}
+                  >
+                    {onebotReady ? <Check className="size-3" /> : '3'}
+                  </span>
+                  <span>立即试聊或接入群聊</span>
+                </div>
+                <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  可直接进入聊天测试台验证回复与记忆，或配置 OneBot 协议接入 QQ 群聊。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button variant="outline" size="xs" onClick={() => onNavigate('chat')}>
+                  进入聊天台
+                </Button>
+                <Button variant="ghost" size="xs" onClick={() => onNavigate('config', 'platforms')}>
+                  配置 OneBot
+                </Button>
+              </div>
+            </div>
+          </div>
+        </section>
       )}
 
       {/* 系统快照：无卡片、无图标块，三列细线分隔 */}

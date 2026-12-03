@@ -188,13 +188,13 @@ describe('LEDGER-01 认知 DAG 核心表结构', () => {
     ).toThrow();
   });
 
-  it('LEDGER-01: 共用大脑表结构不落 persona_id，人格与会话绑定独立成表', () => {
+  it('LEDGER-01: 人格脑分区标记落原子与核心块，关系与会话绑定独立成表', () => {
     db = openLedgerDb();
-    for (const table of ['atoms', 'links']) {
-      expect(columnNames(db!, table), `${table} 不得按 persona 切分`).not.toContain('persona_id');
-    }
+    expect(columnNames(db!, 'atoms')).toContain('persona_id');
+    expect(columnNames(db!, 'core_blocks')).toContain('persona_id');
+    expect(columnNames(db!, 'links')).not.toContain('persona_id');
     expect(columnNames(db!, 'personas')).toEqual(
-      expect.arrayContaining(['id', 'name', 'body', 'begin_dialogs', 'revision']),
+      expect.arrayContaining(['id', 'name', 'body', 'begin_dialogs', 'revision', 'memory_mode']),
     );
     expect(columnNames(db!, 'persona_sessions')).toEqual(
       expect.arrayContaining(['session_id', 'persona_id', 'bound_at']),

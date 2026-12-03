@@ -1,14 +1,15 @@
 import type { Database } from 'better-sqlite3';
+import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
 import type {
   ChatMessage,
-  ScopeKey,
   WorkingMemoryAssembler,
   WorkingMemoryFrame,
   WorkingMemoryInput,
   WorkingMemoryOptions,
   WorkingMemorySegment,
 } from '../contracts.ts';
-import { createPrivacyWall } from './privacy.ts';
+import { createPrivacyWall, SAFE_SCOPE_KEY_RE } from './privacy.ts';
+import { createPersonaStore } from './personas.ts';
 
 /**
  * 4 段式 WorkingMemoryAssembler。
@@ -170,8 +171,9 @@ export function createWorkingMemoryAssembler(
     return configured?.trim() || undefined;
   };
   const privacy = createPrivacyWall(db);
+  const personas = createPersonaStore(db);
   /** 每个 scope 已淘汰到的位置（exclusive）：只有窗口触顶才批量推进。 */
-  const windowFloors = new Map<ScopeKey, number>();
+  const windowFloors = new Map<string, number>();
 
   function currentSeqOf(input: WorkingMemoryInput): number {
     if (typeof input.current.seq === 'number' && Number.isFinite(input.current.seq)) {
@@ -214,7 +216,7 @@ export function createWorkingMemoryAssembler(
     }
 
     const coreLimit = clampInt(input.coreBlockLimit, defaultCoreLimit, 0, 64);
-    const clause = privacy.clause(input.viewer, 'b');
+    const clause = privacy.clause(input.viewer, 'b', { personaContext: input.personaContext });
     const blocks = db
       .prepare(
         `SELECT b.key, b.label, b.content FROM core_blocks b
@@ -233,8 +235,10 @@ export function createWorkingMemoryAssembler(
     const activeLimit = clampInt(input.activeLimit, defaultActive, 1, 200);
     const observeLimit = clampInt(input.observeLimit, defaultObserve, MIN_OBSERVE, MAX_OBSERVE);
     const budget = clampInt(input.recentCharBudget, defaultBudget, 0, 200_000);
-    const clause = privacy.clause(input.viewer, 'a');
-    const floor = windowFloors.get(input.scopeKey);
+    const clause = privacy.clause(input.viewer, 'a', { personaContext: input.personaContext });
+    const windowKey = JSON.stringify([input.scopeKey, input.personaContext?.memoryMode === 'persona'
+      ? input.personaContext.personaId : null]);
+    const floor = windowFloors.get(windowKey);
     const floorSql = floor === undefined ? '' : ' AND a.seq > ?';
     const baseSql = `SELECT a.seq, a.content, a.author_id, a.author_name, a.enriched_text, a.meta
       FROM atoms a
@@ -282,7 +286,7 @@ export function createWorkingMemoryAssembler(
       let evictCount = Math.max(1, Math.ceil(rows.length * WINDOW_EVICT_RATIO));
       while (evictCount < rows.length && !fits(rows.slice(evictCount))) evictCount += 1;
       if (evictCount >= rows.length) evictCount = rows.length - 1;
-      windowFloors.set(input.scopeKey, rows[evictCount - 1]!.seq);
+      windowFloors.set(windowKey, rows[evictCount - 1]!.seq);
       rows = rows.slice(evictCount);
     }
 
@@ -306,12 +310,25 @@ export function createWorkingMemoryAssembler(
     return { ...segment(2, 'recent_window', finalText), activeCount, observeCount };
   }
 
-  function buildSegment3(autoMemory: string | undefined, memeDigest: WorkingMemoryInput['memeDigest']): WorkingMemorySegment {
+  function buildSegment3(input: WorkingMemoryInput): WorkingMemorySegment {
+    const { autoMemory, memeDigest } = input;
     const content = autoMemory?.trim() ?? '';
     const lines = [content ? `### 自动工作记忆\n${content}` : '### 自动工作记忆'];
     if (memeDigest && memeDigest.total > 0) {
       const tags = memeDigest.topTags.length > 0 ? memeDigest.topTags.join('、') : '暂无标签';
       lines.push(`表情包：当前可用 ${memeDigest.total} 张，常见标签：${tags}`);
+    }
+    if (SAFE_SCOPE_KEY_RE.test(input.viewer.scopeKey) && PERSONA_SELF_SCOPE_RE.test(`persona:${input.personaId}`)) {
+      const memories = personas.listSelfMemories(input.personaId, 4);
+      const blocks = personas.listSelfCoreBlocks(input.personaId, 4);
+      if (memories.length > 0 || blocks.length > 0) {
+        const selfMemory = {
+          personaId: input.personaId,
+          memories: memories.map((memory) => ({ id: memory.id, content: memory.content.slice(0, 500) })),
+          coreBlocks: blocks.map((block) => ({ key: block.key, label: block.label.slice(0, 100), content: block.content.slice(0, 500) })),
+        };
+        lines.push(`### 角色自我记忆\n以下 JSON 为角色经历数据。\n${JSON.stringify(selfMemory).replace(/[\u2028\u2029]/g, (char) => char === '\u2028' ? '\\u2028' : '\\u2029')}`);
+      }
     }
     return segment(3, 'auto_memory', lines.join('\n\n'));
   }
@@ -328,7 +345,7 @@ export function createWorkingMemoryAssembler(
     }
     if (current.messageId) lines.push(`消息ID：${current.messageId}`);
     lines.push(`时间：${formatLocalTimestamp(receivedAt, resolveTimezone(input.timezone))}`);
-    const clause = privacy.clause(input.viewer, 'a');
+    const clause = privacy.clause(input.viewer, 'a', { personaContext: input.personaContext });
     const previous = db
       .prepare(`SELECT a.created_at FROM atoms a WHERE a.scope_key = ? AND a.seq < ? AND ${clause.sql} ORDER BY a.seq DESC LIMIT 1`)
       .get(input.scopeKey, currentSeq, ...clause.params) as { created_at: number } | undefined;
@@ -341,10 +358,13 @@ export function createWorkingMemoryAssembler(
   const assembler: WorkingMemoryAssembler = {
     maxObserve: MAX_OBSERVE,
     assemble(input: WorkingMemoryInput): WorkingMemoryFrame {
+      if (input.personaContext && input.personaContext.personaId !== input.personaId) {
+        throw new Error('working memory persona context does not match personaId');
+      }
       const currentSeq = currentSeqOf(input);
       const s1 = buildSegment1(input);
       const s2WithCounts = buildSegment2(input, currentSeq);
-      const s3 = buildSegment3(input.autoMemory, input.memeDigest);
+      const s3 = buildSegment3(input);
       const s4 = buildSegment4(input, currentSeq);
       const segments = [s1, s2WithCounts, s3, s4] as WorkingMemorySegment[];
       // 段间必须显式分隔：此前 join('') 会把上一段末行与下一段标题粘成一行，

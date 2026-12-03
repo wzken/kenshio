@@ -564,4 +564,50 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(confidence('高置信')).toBe(1);
   });
 
+  it('distills every brain separately and isolates cursors, core refresh, links and supersede targets', async () => {
+    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
+    const shared = seedAtom(db, { id: 'shared-source', content: '共享发言' });
+    const own = seedAtom(db, { id: 'a-source', content: '角色甲发言', personaId: 'a' });
+    const foreign = seedAtom(db, { id: 'b-source', content: '角色乙发言', personaId: 'b' });
+    seedAtom(db, { id: 'b-claim', kind: 'claim', subjectKey: 'drink', anchors: ['咖啡'], personaId: 'b' });
+    llm.response = JSON.stringify({
+      claims: [{ content: '蒸馏结果', subjectKey: 'summary', sourceSeqs: [shared, own, foreign] }],
+      coreBlocks: [{ key: 'summary', label: '概况', content: '当前角色概况' }],
+      relations: [{ srcAtomId: 'a-source', dstAtomId: 'b-source' }],
+      supersedes: [{ content: '禁止跨角色更替', subjectKey: 'drink', targetAtomId: 'b-claim' }],
+    });
+    const result = await distiller.distill(SCOPE);
+    expect(result).toMatchObject({ ok: true, processed: 3, claims: 3, coreBlocks: 3, relations: 0, supersedes: 1 });
+    expect(llm.calls.map((call) => call.messages[1]?.content)).toEqual([
+      `[${shared}] 共享发言`, `[${own}] 角色甲发言`, `[${foreign}] 角色乙发言`,
+    ]);
+    const claims = db.prepare("SELECT id, persona_id FROM atoms WHERE content = '蒸馏结果' ORDER BY seq").all() as Array<{ id: string; persona_id: string | null }>;
+    expect(claims.map((claim) => claim.persona_id)).toEqual([null, 'a', 'b']);
+    for (const claim of claims) {
+      const source = claim.persona_id === null ? 'shared-source' : `${claim.persona_id}-source`;
+      expect(db.prepare("SELECT dst_id FROM links WHERE src_id = ? AND relation = 'DERIVED_FROM'").all(claim.id))
+        .toEqual([{ dst_id: source }]);
+    }
+    expect(db.prepare('SELECT persona_id, revision FROM core_blocks ORDER BY persona_id').all())
+      .toEqual([{ persona_id: null, revision: 1 }, { persona_id: 'a', revision: 1 }, { persona_id: 'b', revision: 1 }]);
+    expect(db.prepare('SELECT COUNT(*) AS n FROM distill_cursor').get()).toEqual({ n: 3 });
+    expect((await distiller.distill(SCOPE)).skipped).toBe('empty');
+    expect(llm.calls).toHaveLength(3);
+  });
+
+  it('an isolated failure backs off only that brain and an explicit context selects one partition', async () => {
+    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
+    seedAtom(db, { id: 'a-source', content: '角色甲发言', personaId: 'a' });
+    seedAtom(db, { id: 'b-source', content: '角色乙发言', personaId: 'b' });
+    llm.response = 'invalid';
+    const a = { personaId: 'a', memoryMode: 'persona' } as const;
+    const b = { personaId: 'b', memoryMode: 'persona' } as const;
+    expect((await distiller.distill(SCOPE, a)).retryAt).toBe(NOW + 1000);
+    llm.response = '{}';
+    expect(await distiller.distill(SCOPE, b)).toMatchObject({ ok: true, processed: 1 });
+    expect(await distiller.distill(SCOPE, a)).toMatchObject({ ok: false, skipped: 'backoff' });
+    expect(await distiller.distill(SCOPE, { personaId: 'a', memoryMode: 'shared' })).toMatchObject({ ok: true, skipped: 'empty' });
+    expect(llm.calls).toHaveLength(2);
+  });
+
 });

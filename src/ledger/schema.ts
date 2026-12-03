@@ -9,7 +9,7 @@ import type { Database } from 'better-sqlite3';
  *   以及 Directive 的 `directive_json` 运营状态（pending → acked/cancelled）。
  * - 全局单调 `seq`（`INTEGER PRIMARY KEY AUTOINCREMENT`）同时作为 FTS5/vec0 的 rowid。
  * - **不建 `tier` 列**：v1 把层级与生命周期混用，v2 用 `kind` + `is_active` + SUPERSEDES 边表达。
- * - **不建 `persona_id` 列**：共用大脑只按 `scope_key` + `visibility` 隔离；人格只影响稳态前缀。
+ * - `persona_id` 为 NULL 时属于共用大脑，独立人格的分区仍须经过作用域与可见性校验。
  * - SUPERSEDES 的激活/回滚由链接表触发器维护：插入边即停用旧 Claim，删除边即恢复，
  *   因此回滚不需要第二份状态，天然与原文字段解耦。
  * - 被更替 Claim 的原始向量字节归档在普通表 `atom_embeddings`：`vec_atoms_hot` /
@@ -21,7 +21,7 @@ import type { Database } from 'better-sqlite3';
  */
 
 /** 账本结构版本（写入 ledger_meta，用于未来的结构演进；与 CONTRACT_VERSION 独立）。 */
-export const LEDGER_SCHEMA_VERSION = 4;
+export const LEDGER_SCHEMA_VERSION = 5;
 
 /** 必须存在的普通表（不含 FTS5 虚表）。 */
 export const LEDGER_TABLES = [
@@ -75,6 +75,7 @@ const ATOMS_DDL = `
     kind TEXT NOT NULL CHECK (kind IN ('utterance', 'claim', 'directive')),
     scope_key TEXT NOT NULL,
     visibility TEXT NOT NULL CHECK (visibility IN ('public', 'group_shared', 'private')),
+    persona_id TEXT,
     adapter_id TEXT,
     content TEXT NOT NULL,
     subject_key TEXT,
@@ -149,7 +150,7 @@ const TURN_TRACES_DDL = `
 const TRIGGER_DDL: readonly string[] = [
   `
   CREATE TRIGGER IF NOT EXISTS trg_atoms_append_only
-  BEFORE UPDATE OF id, kind, scope_key, visibility, adapter_id, content, subject_key, anchors,
+  BEFORE UPDATE OF id, kind, scope_key, visibility, persona_id, adapter_id, content, subject_key, anchors,
     author_id, author_name, sender_role, message_id, created_at
   ON atoms
   BEGIN
@@ -194,6 +195,7 @@ const TRIGGER_DDL: readonly string[] = [
         AND new_atom.scope_key = NEW.scope_key
         AND new_atom.visibility = old_atom.visibility
         AND new_atom.visibility = NEW.visibility
+        AND new_atom.persona_id IS old_atom.persona_id
         AND new_atom.subject_key = old_atom.subject_key
         AND new_atom.subject_key IS NOT NULL
     ) = 0 THEN RAISE(ABORT, 'SUPERSEDES edge must join claims in the same scope/visibility/subject')
@@ -259,14 +261,14 @@ export const LEDGER_DDL: readonly string[] = [
   `
   CREATE TABLE IF NOT EXISTS core_blocks (
     scope_key TEXT NOT NULL,
+    persona_id TEXT,
     key TEXT NOT NULL,
     visibility TEXT NOT NULL CHECK (visibility IN ('public', 'group_shared', 'private')),
     label TEXT NOT NULL,
     content TEXT NOT NULL,
     revision INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL,
-    meta TEXT NOT NULL DEFAULT '{}',
-    PRIMARY KEY (scope_key, key)
+    meta TEXT NOT NULL DEFAULT '{}'
   );
   `,
   `
@@ -274,6 +276,7 @@ export const LEDGER_DDL: readonly string[] = [
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     body TEXT NOT NULL,
+    memory_mode TEXT NOT NULL DEFAULT 'shared' CHECK (memory_mode IN ('shared', 'persona')),
     begin_dialogs TEXT NOT NULL DEFAULT '[]',
     tool_mode TEXT NOT NULL DEFAULT 'all' CHECK (tool_mode IN ('all', 'selected', 'none')),
     selected_tools TEXT NOT NULL DEFAULT '[]',
@@ -452,6 +455,13 @@ function setLedgerMeta(db: Database, key: string, value: string, now: number): v
 const ADDITIVE_COLUMNS: readonly { table: string; column: string; ddl: string }[] = [
   {
     table: 'personas',
+    column: 'memory_mode',
+    ddl: "TEXT NOT NULL DEFAULT 'shared' CHECK (memory_mode IN ('shared', 'persona'))",
+  },
+  { table: 'atoms', column: 'persona_id', ddl: 'TEXT' },
+  { table: 'core_blocks', column: 'persona_id', ddl: 'TEXT' },
+  {
+    table: 'personas',
     column: 'tool_mode',
     ddl: "TEXT NOT NULL DEFAULT 'all' CHECK (tool_mode IN ('all', 'selected', 'none'))",
   },
@@ -495,6 +505,37 @@ export function initLedgerSchema(db: Database, now: number = Date.now()): void {
       if (trimmed) db.exec(trimmed);
     }
     applyAdditiveColumns(db);
+    const coreColumns = db.prepare('PRAGMA table_info(core_blocks)').all() as Array<{ name: string; pk: number }>;
+    if (coreColumns.some((column) => column.pk > 0)) {
+      db.exec(`
+        CREATE TABLE core_blocks_partitioned (
+          scope_key TEXT NOT NULL,
+          persona_id TEXT,
+          key TEXT NOT NULL,
+          visibility TEXT NOT NULL CHECK (visibility IN ('public', 'group_shared', 'private')),
+          label TEXT NOT NULL,
+          content TEXT NOT NULL,
+          revision INTEGER NOT NULL DEFAULT 1,
+          updated_at INTEGER NOT NULL,
+          meta TEXT NOT NULL DEFAULT '{}'
+        );
+        INSERT INTO core_blocks_partitioned
+          (scope_key, persona_id, key, visibility, label, content, revision, updated_at, meta)
+        SELECT scope_key, persona_id, key, visibility, label, content, revision, updated_at, meta
+        FROM core_blocks;
+        DROP TABLE core_blocks;
+        ALTER TABLE core_blocks_partitioned RENAME TO core_blocks;
+      `);
+    }
+    db.exec(`
+      CREATE UNIQUE INDEX IF NOT EXISTS uq_core_blocks_partition
+        ON core_blocks(scope_key, key, COALESCE(persona_id, ''));
+      CREATE INDEX IF NOT EXISTS idx_core_blocks_scope ON core_blocks(scope_key, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_atoms_scope_persona ON atoms(scope_key, persona_id, is_active, seq DESC);
+      DROP TRIGGER IF EXISTS trg_atoms_append_only;
+      DROP TRIGGER IF EXISTS trg_links_supersede_scope;
+    `);
+    for (const statement of TRIGGER_DDL) db.exec(statement);
     // 崩溃中断的回合必须从"隐身"变成可解释的终态；在启动建表阶段统一修复。
     db.prepare(
       `UPDATE turn_traces
@@ -507,7 +548,7 @@ export function initLedgerSchema(db: Database, now: number = Date.now()): void {
     db.prepare(
       `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
        VALUES (?, ?, ?)`,
-    ).run(LEDGER_SCHEMA_VERSION, 'p5_2_storage_hygiene', now);
+    ).run(LEDGER_SCHEMA_VERSION, 'persona_memory_2', now);
     // storage-sqlite 在 ledger 初始化之前就要能拒绝高版本库，因此在它自己的 meta 表同步一份版本。
     try {
       db.prepare(

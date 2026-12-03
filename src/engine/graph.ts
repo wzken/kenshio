@@ -235,7 +235,7 @@ export function shouldPersistImpulse(impulse: UnifiedImpulse): boolean {
 }
 
 /** Node 0：IngestAndEnrich。斜杠/skipMemory 不写 atoms；普通消息落 utterance 并建 FTS。 */
-export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse): IngestResult {
+export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId?: string): IngestResult {
   if (impulse.skipMemory === true) {
     return { persisted: false, atomsAdded: 0, reason: 'skip_memory' };
   }
@@ -249,8 +249,8 @@ export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse): IngestRe
       .prepare(
         `INSERT OR IGNORE INTO atoms
            (id, kind, scope_key, visibility, adapter_id, content, author_id, author_name,
-            message_id, enriched_text, meta, created_at)
-         VALUES (?, 'utterance', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            message_id, enriched_text, meta, created_at, persona_id)
+         VALUES (?, 'utterance', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         impulse.id,
@@ -264,6 +264,7 @@ export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse): IngestRe
         impulse.enrichedText ?? null,
         JSON.stringify({ ...(impulse.meta ?? {}), impulseId: impulse.id }),
         impulse.receivedAt,
+        personaId ?? null,
       );
     if (info.changes > 0) {
       indexAtomFts(db, {
