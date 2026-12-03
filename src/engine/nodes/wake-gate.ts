@@ -1,4 +1,5 @@
 import type { UnifiedImpulse } from '../../contracts.ts';
+import { matchChatWakePrefix, stripLeadingBotMention } from '../wake-prefix.ts';
 
 export type WakeRoute = 'chat' | 'observe' | 'wait' | 'ignore';
 
@@ -6,6 +7,8 @@ export interface WakeGateConfig {
   botUid?: string;
   /** 群聊唤醒词（如 Bot 名字）：命中即视为叫到 Bot，无需 @。 */
   wakeWords?: readonly string[];
+  wakePrefixes?: readonly string[];
+  chatWakePrefix?: string;
   privatePrefixes?: readonly string[];
   groupWhitelist?: readonly string[];
   groupBlacklist?: readonly string[];
@@ -32,6 +35,7 @@ export interface WakeGateDecision {
   reason: string;
   waitMs?: number;
   observed?: boolean;
+  strippedText?: string;
 }
 
 const DEFAULT_SAME_SENDER_WINDOW_MS = 45_000;
@@ -40,6 +44,14 @@ const DEFAULT_EMPTY_AT_WAIT_MS = 60_000;
 function targetOf(scopeKey: string): string {
   const last = scopeKey.lastIndexOf(':');
   return last >= 0 ? scopeKey.slice(last + 1) : scopeKey;
+}
+
+/** Adapters usually remove the bot mention. Accept the remaining bot marker in addressed groups. */
+export function wakeTextOf(impulse: UnifiedImpulse, botUid?: string): string {
+  if (impulse.chatType !== 'group' || !impulse.isAtBot) return impulse.text;
+  const text = impulse.text.trimStart();
+  const stripped = botUid ? stripLeadingBotMention(text, botUid) : text;
+  return stripped === text ? stripLeadingBotMention(text, 'Bot') : stripped;
 }
 
 export function evaluateWakeGate(input: WakeGateInput): WakeGateDecision {
@@ -57,21 +69,38 @@ export function evaluateWakeGate(input: WakeGateInput): WakeGateDecision {
   if (impulse.observeOnly === true) {
     return { route: 'observe', reason: 'explicit_observe', observed: true };
   }
+  if (impulse.chatType === 'group') {
+    const target = targetOf(impulse.scopeKey);
+    if ((config.groupBlacklist ?? []).includes(target)) {
+      return { route: 'ignore', reason: 'group_blacklisted' };
+    }
+    const whitelist = config.groupWhitelist ?? [];
+    if (whitelist.length > 0 && !whitelist.includes(target)) {
+      return { route: 'ignore', reason: 'group_not_whitelisted' };
+    }
+  }
+
+  const requiredPrefix = config.chatWakePrefix?.trim();
+  let strippedText: string | undefined;
+  if (requiredPrefix) {
+    const match = matchChatWakePrefix(wakeTextOf(impulse, config.botUid), config.wakePrefixes, requiredPrefix);
+    if (!match.matched) {
+      return impulse.chatType === 'private'
+        ? { route: 'ignore', reason: 'chat_wake_prefix_required' }
+        : { route: 'observe', reason: 'chat_wake_prefix_required', observed: true };
+    }
+    strippedText = match.strippedText;
+    if (!strippedText) return { route: 'ignore', reason: 'empty_chat_wake_prefix' };
+  }
+
   if (impulse.chatType === 'private') {
     const prefixes = config.privatePrefixes ?? [];
     if (prefixes.length > 0 && !prefixes.some((prefix) => text.startsWith(prefix))) {
       return { route: 'ignore', reason: 'private_prefix_required' };
     }
-    return { route: 'chat', reason: 'private_addressed' };
-  }
-
-  const target = targetOf(impulse.scopeKey);
-  if ((config.groupBlacklist ?? []).includes(target)) {
-    return { route: 'ignore', reason: 'group_blacklisted' };
-  }
-  const whitelist = config.groupWhitelist ?? [];
-  if (whitelist.length > 0 && !whitelist.includes(target)) {
-    return { route: 'ignore', reason: 'group_not_whitelisted' };
+    return strippedText === undefined
+      ? { route: 'chat', reason: 'private_addressed' }
+      : { route: 'chat', reason: 'chat_wake_prefix', strippedText };
   }
 
   if (config.cooldownMs && state.lastWakeAt !== undefined) {
@@ -81,9 +110,12 @@ export function evaluateWakeGate(input: WakeGateInput): WakeGateDecision {
         route: 'wait',
         reason: 'cooldown',
         waitMs: Math.max(0, config.cooldownMs - elapsed),
+        ...(strippedText === undefined ? {} : { strippedText }),
       };
     }
   }
+
+  if (strippedText !== undefined) return { route: 'chat', reason: 'chat_wake_prefix', strippedText };
 
   if (impulse.isAtBot === true) {
     const botUid = config.botUid;

@@ -1,3 +1,5 @@
+import { matchCommandPrefix } from './wake-prefix.ts';
+
 /**
  * 0-token 斜杠指令旁路：
  * - 直通执行，`skipMemory=true`，不写聊天 atoms、不调用 CompileWorkingMemory 与 LLM；
@@ -38,14 +40,15 @@ function tokenize(raw: string): string[] {
   return tokens;
 }
 
-export function parseSlashCommand(input: string): SlashCommand | undefined {
+export function parseSlashCommand(input: string, prefixes?: readonly string[]): SlashCommand | undefined {
   const trimmed = String(input ?? '').trim();
-  if (!trimmed.startsWith('/')) return undefined;
-  const withoutSlash = trimmed.slice(1);
-  const space = withoutSlash.search(/\s/);
-  const name = (space === -1 ? withoutSlash : withoutSlash.slice(0, space)).trim();
+  const match = matchCommandPrefix(trimmed, prefixes);
+  if (!match) return undefined;
+  const { rest } = match;
+  const space = rest.search(/\s/);
+  const name = (space === -1 ? rest : rest.slice(0, space)).trim();
   if (!name || name.includes('/')) return undefined;
-  const raw = space === -1 ? '' : withoutSlash.slice(space + 1).trim();
+  const raw = space === -1 ? '' : rest.slice(space + 1).trim();
   const args: Record<string, string | number | boolean> = {};
   const tokens = tokenize(raw);
   let positional = 0;
@@ -76,8 +79,9 @@ export function parseSlashCommand(input: string): SlashCommand | undefined {
 export async function executeSlashCommand(
   input: string,
   handlers: Record<string, SlashHandler>,
+  prefixes?: readonly string[],
 ): Promise<SlashExecutionResult> {
-  const command = parseSlashCommand(input);
+  const command = parseSlashCommand(input, prefixes);
   if (!command) throw new Error(sanitizeSlashError(new Error('not a slash command')));
   const handler = handlers[command.name];
   if (!handler) throw new Error(sanitizeSlashError(new Error('unknown slash command')));

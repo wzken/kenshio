@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { wakePrefixExamples } from '../web/src/lib/wake-prefix.ts';
 
 /**
  * 主控制台文案门禁（web/src/**）。
@@ -568,6 +569,18 @@ describe('提供商与配置中心：错误原因、密钥哨兵与并发一致�
     expect(configCenter).toContain("String(field.group ?? '')");
     expect(configCenter).toContain('handleDiscardDirty');
     expect(configCenter).toContain('已还原未保存的修改');
+  });
+
+  it('shows the effective command and chat prefix examples from the current draft', () => {
+    expect(wakePrefixExamples()).toEqual({ commandPrefix: '/', chatPrefix: '' });
+    expect(wakePrefixExamples({ wakePrefixes: [' / '], chatWakePrefix: ' chat ' }))
+      .toEqual({ commandPrefix: '/', chatPrefix: '/chat' });
+    expect(wakePrefixExamples({ wakePrefixes: ['!'], chatWakePrefix: 'chat' }))
+      .toEqual({ commandPrefix: '!', chatPrefix: '!chat' });
+    expect(wakePrefixExamples({ wakePrefixes: [' ', '!', ' !! '], chatWakePrefix: 'chat' }))
+      .toEqual({ commandPrefix: '!!', chatPrefix: '!!chat' });
+    expect(wakePrefixExamples({ wakePrefixes: [], chatWakePrefix: ' chat ' }))
+      .toEqual({ commandPrefix: '/', chatPrefix: '/chat' });
   });
 
   it('saves overrides incrementally instead of replacing the whole table', () => {

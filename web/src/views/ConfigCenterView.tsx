@@ -29,6 +29,7 @@ import {
   SchemaForm,
 } from '../components/ui/coss';
 import { api, cn, errorCopy } from '../lib/utils';
+import { wakePrefixExamples } from '../lib/wake-prefix';
 import type { PrimaryNavId } from '../navigation';
 import type { LogEntry, ModelsPayload, PluginItem } from '../types';
 import { ConfigsAndLogsView } from './ConfigsAndLogsView';
@@ -63,7 +64,7 @@ const INFRA_CORE_MODULES = [
   {
     id: 'pipeline',
     title: '消息流水线',
-    subtitle: '配置防抖聚合、推理/工具护栏、群聊唤醒与回复展示形态',
+    subtitle: '配置消息合并、唤醒与指令前缀、推理限制和回复样式',
     icon: Workflow,
   },
   {
@@ -337,6 +338,23 @@ export interface ConfigCenterViewProps {
   onConfigSaved?: (name: string) => void | Promise<void>;
   onClearLogs: () => Promise<void>;
   showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
+}
+
+function WakePrefixPreview({ draft, isDirty }: { draft: Record<string, unknown>; isDirty: boolean }) {
+  const { commandPrefix, chatPrefix } = wakePrefixExamples(draft);
+  return (
+    <div aria-live="polite" className="space-y-1 rounded-[10px] border border-black/[0.07] bg-zinc-50/75 px-3.5 py-2.5 text-[12.5px] text-zinc-600 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-300">
+      <p>
+        指令示例：<code className="break-all text-zinc-900 dark:text-zinc-100">{commandPrefix}人格</code>
+        {isDirty && <span className="ml-2 text-zinc-500 dark:text-zinc-400">（未保存）</span>}
+      </p>
+      <p>
+        聊天唤醒：{chatPrefix ? (
+          <>发送 <code className="break-all text-zinc-900 dark:text-zinc-100">{chatPrefix} 内容</code> 才会触发 AI 回复，网页聊天也适用</>
+        ) : '私聊直接发送，群聊可 @Bot 或使用唤醒词'}
+      </p>
+    </div>
+  );
 }
 
 export function ConfigCenterView({
@@ -749,6 +767,8 @@ export function ConfigCenterView({
               模块运行出错：{plugin.error}。请点「重新加载」；若持续失败，查看「实时日志」。
             </div>
           )}
+
+          {mod.id === 'pipeline' && <WakePrefixPreview draft={draft} isDirty={isDirty} />}
 
           {plugin.schema ? (
             <SchemaForm

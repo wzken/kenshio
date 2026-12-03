@@ -16,6 +16,8 @@
    - 将有效真人输入写入 `atoms`（`kind='utterance'`，当 `skipMemory=true` 或为斜杠指令时**不写入**聊天记忆）；
    - 消费 `group_decrease` 平台通知，即时删除对应 `member_aliases` 授权；更新 `ProactiveFeedback` 30 分钟反馈窗统计。
 2. **Node 2 — `wake_or_pulse_gate`（唤醒与脉冲门控）**：
+   - 可在配置中心的「群聊唤醒」设置 `wakePrefixes` 和 `chatWakePrefix`。前者默认 `['/']`，多项前缀优先匹配最长项。后者留空时沿用常规唤醒。设置为 `chat` 后，私聊、群聊及 WebChat 都需要发送组合前缀和正文，例如 `!chat 你好`。群聊中可先 @ 机器人。单独发送前缀会结束当前请求，群聊中未带前缀的普通消息仍可旁听。每条消息独立判断，主动回复及定时任务继续按原有规则运行。
+   - 已注册的同名指令在控制面优先处理，仍执行原有的安全与权限检查，且跳过聊天记忆和模型请求。聊天唤醒命中后用剥离前缀的正文入账和推理，WebChat 仍可按会话设置关闭记忆。
    - **聊天分支**：校验私聊前缀、群黑白名单与冷却、忽略 `@全体成员`、45 秒同人连聊窗口；空 `@Bot` 由 `evaluateWakeGate` 判为 `wait` 路由（`waitMs=60s`）。v2.1.11 起 v1 `waitSession` 等待器已删除，`wait` 与 `ignore` 一样直接 `halt`，空 @Bot 不再进入模型；**未唤醒的群聊消息分叉进入终态 `observe_branch`**，仅以 `meta.observed=true` 静默留痕于 `atoms`，不进入 LLM。
    - **主动脉冲分支**：执行 0-token 硬门控与可解释价值评估（见 §4.3），未过门控静默结束（`halt`），绝不降级成其他动机。
 3. **Node 3 — `governance_gate`（治理守卫）**：

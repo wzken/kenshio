@@ -432,6 +432,43 @@ describe('PIPE-V2111 流水线服务（回合规则 / 控制面 / 归属校验�
     expect(bindSlashArgs({ name: 'echo_cmd' } as never, 'raw')).toEqual({ input: 'raw', _raw: 'raw' });
   });
 
+  it('applies live command prefixes and prioritizes registered commands over chat wake', async () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, { wakePrefixes: ['!', '!!'], chatWakePrefix: 'chat' });
+    const reply = vi.fn();
+    ctx.pipeline.registerTool({
+      name: 'persona_cmd', slashCommand: '人格', slashOnly: true, scope: 'all',
+      description: '选择人格', parameters: { type: 'object', properties: { text: { type: 'string' } } },
+      async execute(args) { return `persona:${String((args as { text?: string }).text ?? '')}`; },
+    });
+
+    expect(pipelinePlugin.parseSlashCommand('!!人格 测试', ['!', '!!'])).toEqual({ cmd: '人格', args: '测试' });
+    expect(ctx.pipeline.isSlashOnlyCommand('!!人格')).toBe(true);
+    expect(ctx.pipeline.isSlashOnlyCommand('/人格')).toBe(false);
+    await expect(ctx.pipeline.handleControl(event({ text: '/人格 测试', reply }))).resolves.toBe(false);
+    await expect(ctx.pipeline.handleControl(event({ text: '!!人格 测试', reply }))).resolves.toBe(true);
+    expect(reply).toHaveBeenCalledExactlyOnceWith('persona:测试');
+    await expect(ctx.pipeline.handleControl(event({ text: '!chat 私密参数', reply }))).resolves.toBe(false);
+
+    const execute = vi.fn(async () => 'command');
+    ctx.pipeline.registerTool({ name: 'chat_cmd', slashCommand: 'chat', scope: 'private', description: '聊天指令', parameters: {}, execute });
+    await expect(ctx.pipeline.handleControl(event({ text: '!chat 私密参数', reply }))).resolves.toBe(true);
+    expect(reply).toHaveBeenLastCalledWith('这个指令不能在当前会话中使用。');
+    await expect(ctx.pipeline.handleControl(event({ text: '@Bot !chat 私密参数', reply }))).resolves.toBe(true);
+    expect(reply).toHaveBeenLastCalledWith('这个指令不能在当前会话中使用。');
+    await expect(ctx.pipeline.handleControl(event({ text: '@Bot !chat 私密参数', isAtBot: false, reply }))).resolves.toBe(false);
+    expect(execute).not.toHaveBeenCalled();
+    await expect(ctx.pipeline.handleControl(event({ chatType: 'private', text: '!chat 私密参数', reply }))).resolves.toBe(true);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(reply).toHaveBeenLastCalledWith('command');
+
+    ctx.pipeline.updateConfig!({ wakePrefixes: [], chatWakePrefix: ' ' });
+    expect(ctx.pipeline.isSlashOnlyCommand('/人格')).toBe(true);
+    expect(ctx.pipeline.isSlashOnlyCommand('!人格')).toBe(false);
+    await expect(ctx.pipeline.handleControl(event({ text: '/chat 文本', reply }))).resolves.toBe(false);
+  });
+
   it('PIPE-V2111: /stop 仅触发者本人或管理员可中止，turn 事件驱动在途登记', async () => {
     const ctx = new Context();
     cleanups.push(() => ctx.root.fiber.dispose());

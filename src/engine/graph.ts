@@ -15,7 +15,7 @@ import { indexAtomFts } from '../ledger/indexes.ts';
 export interface IngestResult {
   persisted: boolean;
   atomsAdded: number;
-  reason: 'persisted' | 'slash' | 'skip_memory';
+  reason: 'persisted' | 'skip_memory';
 }
 
 function frozenNode(node: GraphNodeSpec): GraphNodeSpec {
@@ -226,21 +226,17 @@ export function createExplicitStateGraph(): ExplicitStateGraph {
 }
 
 /**
- * Node 0 的入库判定：斜杠指令或显式 skipMemory 一律跳过 atoms 写入，
- * 保证到达 SlashBypass 前后 atoms 增量为 0。
+ * 已注册指令在 ingress 的控制面被消费，进入状态图的消息只按显式 skipMemory 判断。
+ * 聊天正文可能以指令前缀起头，不能凭字符串形状跳过入账。
  */
 export function shouldPersistImpulse(impulse: UnifiedImpulse): boolean {
-  if (impulse.skipMemory === true) return false;
-  return !String(impulse.text ?? '').trim().startsWith('/');
+  return impulse.skipMemory !== true;
 }
 
 /** Node 0：IngestAndEnrich。斜杠/skipMemory 不写 atoms；普通消息落 utterance 并建 FTS。 */
 export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId?: string): IngestResult {
-  if (impulse.skipMemory === true) {
-    return { persisted: false, atomsAdded: 0, reason: 'skip_memory' };
-  }
   if (!shouldPersistImpulse(impulse)) {
-    return { persisted: false, atomsAdded: 0, reason: 'slash' };
+    return { persisted: false, atomsAdded: 0, reason: 'skip_memory' };
   }
   const visibility = impulse.chatType === 'group' ? 'group_shared' : 'private';
   // atoms 落库与 FTS 必须同一事务：崩在两步之间会留下"有原子、召回不到"的幽灵消息。

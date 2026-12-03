@@ -23,6 +23,10 @@ export interface PipelineRuntimeConfig {
   maxToolTurns: number;
   llmTimeoutMs: number;
   toolResultMaxChars: number;
+  /** 指令及聊天唤醒的起始前缀。 */
+  wakePrefixes: readonly string[];
+  /** 选填，接在唤醒前缀后才能发起普通聊天。 */
+  chatWakePrefix: string;
   /** 群聊中无需 @ 即可唤醒 Bot 的名字/短语。 */
   wakeWords: readonly string[];
   /** 群聊唤醒冷却（毫秒，0 = 关闭）。 */

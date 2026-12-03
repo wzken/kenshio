@@ -25,6 +25,7 @@ import { runToolPostHooks, runToolPreHooks } from './tool-interception.ts';
 import { installControlTools, trackTurns, TurnControl } from './pipeline-control.ts';
 import { evaluateSafetyGate } from './nodes/safety-gate.ts';
 import { raceWithSignal } from './timeout.ts';
+import { matchChatWakePrefix, matchCommandPrefix, normalizeWakePrefixes, stripLeadingBotMention } from './wake-prefix.ts';
 
 export const name = 'pipeline';
 export const inject: string[] = [];
@@ -43,6 +44,8 @@ export const DEFAULT_PIPELINE_RUNTIME_CONFIG: Readonly<PipelineRuntimeConfig> = 
   maxToolTurns: 8,
   llmTimeoutMs: 120_000,
   toolResultMaxChars: 8000,
+  wakePrefixes: normalizeWakePrefixes(),
+  chatWakePrefix: '',
   wakeWords: [],
   cooldownMs: 0,
   replyPrefix: '',
@@ -117,6 +120,20 @@ export const schema: PluginConfigSchema = {
       slider: { min: 500, max: 50_000, step: 500 },
       help: '工具输出回灌模型前的最大字符数；超出部分截断或落入受控 spill。',
       group: '并发与推理护栏',
+    },
+    wakePrefixes: {
+      type: 'string[]',
+      label: '指令/唤醒前缀',
+      default: DEFAULT_PIPELINE_RUNTIME_CONFIG.wakePrefixes,
+      help: '发指令时用其中任一前缀，例如「!人格」。留空时使用「/」。',
+      group: '群聊唤醒',
+    },
+    chatWakePrefix: {
+      type: 'string',
+      label: '额外聊天唤醒前缀',
+      default: DEFAULT_PIPELINE_RUNTIME_CONFIG.chatWakePrefix,
+      help: '填写后，私聊、群聊和网页聊天都要带组合前缀，例如「/chat 你好」。留空时按原方式唤醒，同名指令优先。',
+      group: '群聊唤醒',
     },
     wakeWords: {
       type: 'string[]',
@@ -215,6 +232,8 @@ export function buildRuntimeConfig(raw: PipelinePluginConfig = {}): PipelineRunt
     maxToolTurns: integer(raw.maxToolTurns, DEFAULT_PIPELINE_RUNTIME_CONFIG.maxToolTurns, 0, 32),
     llmTimeoutMs: integer(raw.llmTimeoutMs, DEFAULT_PIPELINE_RUNTIME_CONFIG.llmTimeoutMs, 1, 3_600_000),
     toolResultMaxChars: integer(raw.toolResultMaxChars, DEFAULT_PIPELINE_RUNTIME_CONFIG.toolResultMaxChars, 1, 500_000),
+    wakePrefixes: normalizeWakePrefixes(raw.wakePrefixes),
+    chatWakePrefix: trimmed(raw.chatWakePrefix, DEFAULT_PIPELINE_RUNTIME_CONFIG.chatWakePrefix),
     wakeWords: strings(raw.wakeWords),
     cooldownMs: integer(raw.cooldownMs, DEFAULT_PIPELINE_RUNTIME_CONFIG.cooldownMs, 0, 86_400_000),
     replyPrefix: typeof raw.replyPrefix === 'string' ? raw.replyPrefix : DEFAULT_PIPELINE_RUNTIME_CONFIG.replyPrefix,
@@ -227,16 +246,20 @@ export function buildRuntimeConfig(raw: PipelinePluginConfig = {}): PipelineRunt
   };
 }
 
-export function parseSlashCommand(text: string): { cmd: string; args: string } | undefined {
-  const trimmed = text.trim();
-  if (!trimmed.startsWith('/') || trimmed.length <= 1) return undefined;
-  const spaceIdx = trimmed.search(/\s/);
+export function parseSlashCommand(
+  text: string,
+  prefixes?: readonly string[],
+): { cmd: string; args: string } | undefined {
+  const match = matchCommandPrefix(text.trimEnd(), prefixes);
+  if (!match?.rest) return undefined;
+  const { rest } = match;
+  const spaceIdx = rest.search(/\s/);
   if (spaceIdx === -1) {
-    return { cmd: trimmed.slice(1), args: '' };
+    return { cmd: rest, args: '' };
   }
   return {
-    cmd: trimmed.slice(1, spaceIdx),
-    args: trimmed.slice(spaceIdx + 1).trim(),
+    cmd: rest.slice(0, spaceIdx),
+    args: rest.slice(spaceIdx + 1).trim(),
   };
 }
 
@@ -468,7 +491,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
         await event.reply(content);
       } catch (replyErr) {
         if (view.entry.spec.slashOnly) console.error('[pipeline] human slash command reply failed');
-        else console.error(`[pipeline] slash command "/${parsed.cmd}" reply failed:`, replyErr);
+        else console.error(`[pipeline] slash command "${parsed.cmd}" reply failed:`, replyErr);
       }
     };
     try {
@@ -489,13 +512,13 @@ class PipelineServiceImpl extends Service implements PipelineService {
       signal?.throwIfAborted();
       // 细节只进日志：slash 是 0-Token 直通，给用户看内部异常既难懂又可能泄漏实现细节。
       if (view.entry.spec.slashOnly) console.error('[pipeline] human slash command failed');
-      else console.error(`[pipeline] slash command "/${parsed.cmd}" failed:`, err);
+      else console.error(`[pipeline] slash command "${parsed.cmd}" failed:`, err);
       await replySafely('这个指令没跑通，我先记下来了；你换个说法或稍后再试（细节已写进日志）。');
     }
   }
 
   isSlashOnlyCommand(text: string): boolean {
-    const parsed = parseSlashCommand(text);
+    const parsed = parseSlashCommand(text, this.config.wakePrefixes);
     return parsed !== undefined && this.registry.findBySlash(parsed.cmd)?.entry.spec.slashOnly === true;
   }
 
@@ -526,11 +549,22 @@ class PipelineServiceImpl extends Service implements PipelineService {
       }
       return true;
     }
-    const parsed = parseSlashCommand(event.text);
+    // 已注册的同名指令在聊天唤醒判断前执行。
+    const commandText = this.config.chatWakePrefix && event.chatType === 'group' && event.isAtBot
+      ? stripLeadingBotMention(event.text, 'Bot')
+      : event.text;
+    const parsed = parseSlashCommand(commandText, this.config.wakePrefixes);
     if (!parsed) return false;
     const view = this.registry.findBySlash(parsed.cmd);
     if (!view) return false;
-    if (view.scope !== 'all' && view.scope !== event.chatType) return false;
+    if (view.scope !== 'all' && view.scope !== event.chatType) {
+      // 保留平时的会话范围判断，但不能把与聊天唤醒同名的指令交给模型。
+      if (!matchChatWakePrefix(commandText, this.config.wakePrefixes, this.config.chatWakePrefix).matched) {
+        return false;
+      }
+      try { await event.reply('这个指令不能在当前会话中使用。'); } catch { /* 回复失败不影响拒绝 */ }
+      return true;
+    }
     // 斜杠直通也受当前会话回合规则约束；否则 disabledPlugins 只裁 LLM schema，
     // 用户仍能通过 0-token 指令调用被禁用插件。
     const decision: Decision = { decidedBy: {} };
@@ -574,6 +608,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
     return {
       ...this.config,
       blockedWords: [...this.config.blockedWords],
+      wakePrefixes: [...this.config.wakePrefixes],
       wakeWords: [...this.config.wakeWords],
     };
   }

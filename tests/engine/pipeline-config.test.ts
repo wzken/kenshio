@@ -13,7 +13,7 @@ describe('pipeline runtime config', () => {
     const keys = [
       'hookTimeoutMs', 'noPermissionReply', 'blockedWords', 'safetyReplyText',
       'debounceMs', 'maxToolTurns', 'llmTimeoutMs', 'toolResultMaxChars',
-      'wakeWords', 'cooldownMs', 'replyPrefix', 'segmentedReply',
+      'wakePrefixes', 'chatWakePrefix', 'wakeWords', 'cooldownMs', 'replyPrefix', 'segmentedReply',
       'forwardThreshold', 'replyWithMention', 'displayReasoningText',
       'showToolUseStatus', 'emptyReplyFallback',
     ] as const;
@@ -26,6 +26,9 @@ describe('pipeline runtime config', () => {
     }
 
     expect(pipelinePlugin.buildRuntimeConfig()).toEqual(pipelinePlugin.DEFAULT_PIPELINE_RUNTIME_CONFIG);
+    expect(pipelinePlugin.buildRuntimeConfig()).toMatchObject({ wakePrefixes: ['/'], chatWakePrefix: '' });
+    expect(pipelinePlugin.schema.fields.wakePrefixes).toMatchObject({ type: 'string[]', default: ['/'] });
+    expect(pipelinePlugin.schema.fields.chatWakePrefix).toMatchObject({ type: 'string', default: '' });
     const malformed = {
       hookTimeoutMs: 0,
       noPermissionReply: 'no',
@@ -35,6 +38,8 @@ describe('pipeline runtime config', () => {
       maxToolTurns: 99,
       llmTimeoutMs: 0,
       toolResultMaxChars: Number.NaN,
+      wakePrefixes: [' ! ', '', '!', 42, ' !! ', '.'],
+      chatWakePrefix: ' chat ',
       wakeWords: [' 栞汐 ', '', '栞汐', 'Kenshio'],
       cooldownMs: -10,
       replyPrefix: '  ',
@@ -54,6 +59,8 @@ describe('pipeline runtime config', () => {
       maxToolTurns: 32,
       llmTimeoutMs: 1,
       toolResultMaxChars: 8000,
+      wakePrefixes: ['!!', '!', '.'],
+      chatWakePrefix: 'chat',
       wakeWords: ['栞汐', 'Kenshio'],
       cooldownMs: 0,
       replyPrefix: '  ',
@@ -68,10 +75,14 @@ describe('pipeline runtime config', () => {
       hookTimeoutMs: '',
       llmTimeoutMs: null,
       toolResultMaxChars: true,
+      wakePrefixes: '/',
+      chatWakePrefix: 0,
     } as unknown as pipelinePlugin.PipelinePluginConfig)).toMatchObject({
       hookTimeoutMs: 3000,
       llmTimeoutMs: 120_000,
       toolResultMaxChars: 8000,
+      wakePrefixes: ['/'],
+      chatWakePrefix: '',
     });
   });
 
@@ -92,6 +103,8 @@ describe('pipeline runtime config', () => {
       safetyReplyText: '新的拦截文案',
       replyPrefix: '新: ',
       debounceMs: 0,
+      wakePrefixes: ['!'],
+      chatWakePrefix: 'chat',
       wakeWords: ['新唤醒词'],
       displayReasoningText: true,
     });
@@ -102,9 +115,12 @@ describe('pipeline runtime config', () => {
       safetyReplyText: '新的拦截文案',
       replyPrefix: '新: ',
       debounceMs: 0,
+      wakePrefixes: ['!'],
+      chatWakePrefix: 'chat',
       wakeWords: ['新唤醒词'],
       displayReasoningText: true,
       segmentedReply: true,
     });
+    expect(ctx.pipeline.getConfig!().wakePrefixes).not.toBe(ctx.pipeline.getConfig!().wakePrefixes);
   });
 });

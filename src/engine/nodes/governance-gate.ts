@@ -1,4 +1,5 @@
 import type { UnifiedImpulse } from '../../contracts.ts';
+import { matchCommandPrefix } from '../wake-prefix.ts';
 
 export type GovernanceRoute = 'allow' | 'block' | 'wait';
 
@@ -6,6 +7,7 @@ export interface GovernanceGateConfig {
   deniedSessions?: readonly string[];
   strangerPrivateDailyLimit?: number;
   wakeMode?: 'inherit' | 'command_only' | 'at_only' | 'always';
+  wakePrefixes?: readonly string[];
   rateLimitPerMin?: number;
   sameSenderWindowMs?: number;
 }
@@ -56,7 +58,7 @@ export function evaluateGovernanceGate(input: GovernanceGateInput): GovernanceGa
   }
 
   const mode = config.wakeMode ?? 'inherit';
-  if (mode === 'command_only' && !text.startsWith('/')) {
+  if (mode === 'command_only' && !matchCommandPrefix(text, config.wakePrefixes)) {
     return { route: 'block', reason: 'wake_mode_command_only', detail: { reason: 'wake_mode_command_only' } };
   }
 

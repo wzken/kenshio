@@ -47,23 +47,19 @@ describe('ENGINE-05 0-token 斜杠旁路', () => {
     expect(result.command.name).toBe('ping');
   });
 
-  it('ENGINE-05: 斜杠/skipMemory 在 IngestAndEnrich 即跳过 atoms，SlashBypass 前增量 0', () => {
+  it('ENGINE-05: IngestAndEnrich 尊重 skipMemory，允许带前缀的聊天正文', () => {
     const db = openLedgerDb();
     const before = (db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c;
-
-    expect(shouldPersistImpulse(impulse({ text: '/ping' }))).toBe(false);
-    const slash = ingestAndEnrich(db, impulse({ text: '/ping' }));
-    expect(slash).toMatchObject({ persisted: false, atomsAdded: 0, reason: 'slash' });
-    expect((db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c).toBe(before);
 
     expect(shouldPersistImpulse(impulse({ text: '普通消息', skipMemory: true }))).toBe(false);
     const skipped = ingestAndEnrich(db, impulse({ text: '普通消息', skipMemory: true }));
     expect(skipped).toMatchObject({ persisted: false, atomsAdded: 0, reason: 'skip_memory' });
     expect((db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c).toBe(before);
 
-    const persisted = ingestAndEnrich(db, impulse({ text: '普通消息' }));
+    const persisted = ingestAndEnrich(db, impulse({ text: '/路径是聊天正文' }));
     expect(persisted).toMatchObject({ persisted: true, atomsAdded: 1, reason: 'persisted' });
     expect((db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c).toBe(before + 1);
+    expect(db.prepare('SELECT content FROM atoms WHERE id = ?').get('impulse-1')).toEqual({ content: '/路径是聊天正文' });
     db.close();
   });
 

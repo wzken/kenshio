@@ -8,6 +8,32 @@ import { ModelPicker } from './model-picker';
 
 // 后端 GET 用哨兵替代 secret 明文，前端展示为“已设置”空输入，回传哨兵即保持原值
 const SECRET_PLACEHOLDER = '__KENSHIO_KEEP__';
+
+function StringListField({ value, label, onChange }: {
+  value: unknown;
+  label: string;
+  onChange: (next: string[]) => void;
+}) {
+  const formatted = Array.isArray(value) ? value.join('\n') : '';
+  const [edit, setEdit] = React.useState<{ text: string; formatted: string }>();
+  return (
+    <Textarea
+      rows={3}
+      aria-label={label}
+      placeholder="每行一项"
+      value={edit?.formatted === formatted ? edit.text : formatted}
+      onChange={(event) => {
+        const text = event.target.value;
+        const items = text.split('\n').map((item) => item.trim()).filter(Boolean);
+        setEdit({ text, formatted: items.join('\n') });
+        onChange(items);
+      }}
+      onBlur={() => setEdit(undefined)}
+      className="text-[13px] font-mono"
+    />
+  );
+}
+
 function PersonaFieldPicker({ value, onChange }: { value: string; onChange: (next: string) => void }) {
   const [options, setOptions] = React.useState<Array<{ id: string; name: string }>>([]);
   const [loaded, setLoaded] = React.useState(false);
@@ -290,21 +316,7 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
             className="text-[13px]"
           />
         ) : field.type === 'string[]' ? (
-          <Textarea
-            rows={3}
-            placeholder="每行一项"
-            value={Array.isArray(val) ? val.join('\n') : ''}
-            onChange={(e) =>
-              updateField(
-                key,
-                e.target.value
-                  .split('\n')
-                  .map((s) => s.trim())
-                  .filter(Boolean),
-              )
-            }
-            className="text-[13px] font-mono"
-          />
+          <StringListField value={val} label={field.label} onChange={(next) => updateField(key, next)} />
         ) : field.type === 'select' ? (
           <Select
             selectSize="sm"
@@ -379,6 +391,7 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
         ) : (
           <Input
             inputSize="sm"
+            aria-label={field.label}
             value={typeof val === 'string' ? val : ''}
             onChange={(e) => updateField(key, e.target.value)}
           />

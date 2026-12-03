@@ -13,6 +13,7 @@ import {
   type UnifiedMessageEvent,
 } from '../../contracts.ts';
 import { scopeKeyOf } from '../../sdk.ts';
+import { matchCommandPrefix } from '../../engine/wake-prefix.ts';
 import { CONTINUOUS_CHAT_WINDOW_MS, isStrangerPrivate, MAX_ACTIVE, resolveRule, sanitizeRule, StrangerLimiter } from './policy.ts';
 import { GovernanceStore } from './store.ts';
 import { installSessionTools } from './tools.ts';
@@ -229,15 +230,14 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     }
   }
 
-  private filterRateLimit(ev: UnifiedMessageEvent, rule: GovernanceRule | undefined): boolean {
+  private filterRateLimit(ev: UnifiedMessageEvent, rule: GovernanceRule | undefined, hasPrefix: boolean): boolean {
     const limit = rule?.rateLimitPerMin ?? this.defaultRateLimitPerMin;
     const wake = rule?.wakeMode ?? 'inherit';
-    const isSlash = ev.text.trim().startsWith('/');
     const now = this.now();
     const windowKey = this.windowKey(ev);
     // 显式触发（私聊/@/回复/斜杠/waiter/规则强唤醒）保持既有语义：无论有无连聊窗口都计入限流。
     const explicitTrigger = wake !== 'inherit' || rule?.rateLimitPerMin !== undefined
-      || ev.chatType === 'private' || ev.isAtBot || ev.isReplyToBot || isSlash;
+      || ev.chatType === 'private' || ev.isAtBot || ev.isReplyToBot || hasPrefix;
     // 连聊窗口触发的普通群消息以前完全绕过计数；现在同样计入，否则连聊阶段可无限触发。
     const inContinuousWindow = this.inContinuousWindow(windowKey, now);
     const shouldLimit = limit > 0 && (explicitTrigger || inContinuousWindow);
@@ -291,15 +291,15 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     }
 
     const wake = rule?.wakeMode ?? 'inherit';
-    const isSlash = ev.text.trim().startsWith('/');
-    if (wake === 'command_only' && !isSlash) return false;
-    if (wake === 'at_only' && !(ev.isAtBot || ev.isReplyToBot || isSlash)) {
+    const hasPrefix = Boolean(matchCommandPrefix(ev.text, this.ownerCtx.pipeline.getConfig?.().wakePrefixes));
+    if (wake === 'command_only' && !hasPrefix) return false;
+    if (wake === 'at_only' && !(ev.isAtBot || ev.isReplyToBot || hasPrefix)) {
       return false;
     }
     // 只补唤醒，不跳过 v2 唤醒门控 的白名单/黑名单/冷却。
     if (wake === 'always') ev.isAtBot = true;
 
-    if (!this.filterRateLimit(ev, rule)) return false;
+    if (!this.filterRateLimit(ev, rule, hasPrefix)) return false;
     return undefined;
   }
 }

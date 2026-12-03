@@ -2,6 +2,7 @@ import { mkdtemp, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { ChatType, QuotedMessage, ReplyContent, UnifiedMessageEvent } from '../../contracts.ts';
+import { stripLeadingBotMention } from '../../engine/wake-prefix.ts';
 
 export interface TelegramReplyRoute {
   chatId: string;
@@ -22,6 +23,7 @@ interface NormalizeTelegramOptions {
   raw: unknown;
   botId: string;
   botUsername: string;
+  stripWakeMention?: boolean;
   allowGroups?: boolean;
   allowedChatIds?: ReadonlySet<string>;
   isBotMessage?: (chatId: string, messageId: string) => boolean;
@@ -113,7 +115,8 @@ export function normalizeTelegramMessage(options: NormalizeTelegramOptions): Nor
   if (options.allowedChatIds?.size && !options.allowedChatIds.has(chatId)) return undefined;
 
   const sanitize = options.sanitize ?? ((text: string) => text);
-  const { text, mentioned } = addressedText(message, options.botUsername);
+  const { text: addressed, mentioned } = addressedText(message, options.botUsername);
+  const text = options.stripWakeMention && mentioned ? stripLeadingBotMention(addressed, options.botUsername) : addressed;
   const photoFileId = preferredPhoto(message.photo);
   if (!text && !photoFileId) return undefined;
 

@@ -108,6 +108,9 @@ const EDGE_LABELS: Record<string, string> = {
   ok: '通过',
   woken: '已唤醒',
   unwoken_group: '群聊未唤醒',
+  chat_wake_prefix: '已匹配聊天唤醒前缀',
+  chat_wake_prefix_required: '缺少聊天唤醒前缀',
+  empty_chat_wake_prefix: '只有聊天唤醒前缀，缺少正文',
   allow: '放行',
   deny_or_wait: '拦截或等待',
   effects_ready: '动作就绪',
@@ -268,7 +271,7 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
           status: statusOf(node.id),
           ms,
           ratio: ms / totalMs,
-          summary: gate?.reason ?? (node.guards ?? []).slice(0, 2).join(' · ') ?? '',
+          summary: gate?.reason ? edgeLabel(gate.reason) : (node.guards ?? []).slice(0, 2).join(' · '),
           theme,
         } satisfies TelemetryData,
         draggable: false,
@@ -573,14 +576,14 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
                   <p className="mb-1 text-[12px] font-medium text-zinc-500">原记录</p>
                   <p className="text-[12px]">记忆命中 <b>{preview.diffSummary.originalRecallHits}</b></p>
                   <p className="mt-1 whitespace-pre-wrap text-[12px] text-zinc-500">
-                    {(preview.diffSummary.gateDiffs ?? []).map((diff) => `${nodeLabel(diff.node)}: ${diff.original ? `${diff.original.allowed ? '通过' : '拦截'} ${diff.original.reason ?? ''}` : '未执行'}`).join('\n')}
+                    {(preview.diffSummary.gateDiffs ?? []).map((diff) => `${nodeLabel(diff.node)}: ${diff.original ? `${diff.original.allowed ? '通过' : '拦截'} ${edgeLabel(diff.original.reason ?? '')}` : '未执行'}`).join('\n')}
                   </p>
                 </div>
                 <div className="rounded-xl border border-zinc-200/80 bg-white/80 p-2 dark:border-zinc-800 dark:bg-zinc-950/50">
                   <p className="mb-1 text-[12px] font-medium text-zinc-500">预演结果</p>
                   <p className="text-[12px]">记忆命中 <b>{preview.diffSummary.previewRecallHits}</b>（Δ{preview.diffSummary.recallDelta >= 0 ? '+' : ''}{preview.diffSummary.recallDelta}）</p>
                   <p className="mt-1 whitespace-pre-wrap text-[12px] text-zinc-500">
-                    {preview.gateDecisions.map((gate) => `${nodeLabel(gate.node)}: ${gate.allowed ? '通过' : '拦截'} ${gate.reason ?? ''}${typeof gate.deduction === 'number' ? ` -${gate.deduction}` : ''}`).join('\n')}
+                    {preview.gateDecisions.map((gate) => `${nodeLabel(gate.node)}: ${gate.allowed ? '通过' : '拦截'} ${edgeLabel(gate.reason ?? '')}${typeof gate.deduction === 'number' ? ` -${gate.deduction}` : ''}`).join('\n')}
                   </p>
                 </div>
               </div>
@@ -638,7 +641,7 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
             </div>
             {detail.gate && (
               <p className={`rounded-xl p-2 text-[12px] ${detail.gate.allowed ? 'bg-teal-50 text-teal-800 dark:bg-teal-950/40 dark:text-teal-300' : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'}`}>
-                规则判断：{detail.gate.allowed ? '放行' : '拦截'} · {detail.gate.reason ?? '—'}
+                规则判断：{detail.gate.allowed ? '放行' : '拦截'} · {edgeLabel(detail.gate.reason ?? '—')}
                 {typeof detail.gate.deduction === 'number' ? ` · 扣分 ${detail.gate.deduction}` : ''}
               </p>
             )}

@@ -2,6 +2,7 @@ import * as React from 'react';
 import { AlertTriangle, Blocks, ChevronDown, ChevronRight, History, RefreshCw, RotateCcw, Save, Search, Settings2 } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, SchemaForm, Select, Switch } from '../components/ui/coss';
 import { api, errorCopy } from '../lib/utils';
+import { wakePrefixExamples } from '../lib/wake-prefix';
 import { resolveExtensionIcon } from '../navigation';
 import { CommandToolsPanel } from './CommandToolsPanel';
 import { McpSkillsPanel } from './McpSkillsPanel';
@@ -198,7 +199,11 @@ export function PluginsView({
     finally { setSnapshotBusy(false); }
   };
 
-  if (subTab === 'commands') return <CommandToolsPanel showToast={showToast} />;
+  if (subTab === 'commands') {
+    const pipeline = plugins.find((plugin) => plugin.name === 'pipeline' || plugin.id === 'pipeline');
+    const { commandPrefix } = wakePrefixExamples(pipeline?.config);
+    return <CommandToolsPanel commandPrefix={commandPrefix} showToast={showToast} />;
+  }
   if (subTab === 'skills') return <McpSkillsPanel section="skills" showToast={showToast} />;
   if (subTab === 'mcp' || subTab === 'mcp-skills') return <McpSkillsPanel section="mcp" showToast={showToast} />;
 

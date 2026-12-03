@@ -26,6 +26,22 @@ function impulse(overrides: Partial<UnifiedImpulse> = {}): UnifiedImpulse {
 }
 
 describe('GUARD-01 唤醒守卫', () => {
+  it('checks the combined prefix before other chat triggers and retains the group allowlist and cooldown', () => {
+    const config = { wakePrefixes: ['!'], chatWakePrefix: 'chat', cooldownMs: 60_000 };
+    expect(evaluateWakeGate({ impulse: impulse({ text: '!chatbot', isReplyToBot: true }), config }))
+      .toMatchObject({ route: 'observe', reason: 'chat_wake_prefix_required' });
+    expect(evaluateWakeGate({ impulse: impulse({ text: '!chat' }), config }))
+      .toMatchObject({ reason: 'empty_chat_wake_prefix' });
+    const chat = impulse({ text: '@Bot !chat排队', isAtBot: true });
+    expect(evaluateWakeGate({ impulse: chat, config }))
+      .toMatchObject({ route: 'chat', reason: 'chat_wake_prefix', strippedText: '排队' });
+    expect(evaluateWakeGate({ impulse: chat, config: { ...config, groupWhitelist: ['200'] } }))
+      .toMatchObject({ route: 'ignore', reason: 'group_not_whitelisted' });
+    expect(evaluateWakeGate({ impulse: chat, config, state: { lastWakeAt: NOW - 1000 } }))
+      .toMatchObject({ route: 'wait', reason: 'cooldown', strippedText: '排队' });
+    expect(evaluateWakeGate({ impulse: impulse({ kind: 'scheduled' }), config }))
+      .toMatchObject({ route: 'chat', reason: 'pulse_bypass_wake' });
+  });
   it('GUARD-01: 私聊前缀门控、群黑白名单与冷却', () => {
     const privateImpulse = impulse({ chatType: 'private', scopeKey: 'qq:private:u1' as ScopeKey });
     expect(
@@ -112,6 +128,13 @@ describe('GUARD-01 唤醒守卫', () => {
 });
 
 describe('GUARD-02 治理守卫', () => {
+  it('uses configured command prefixes when evaluating command-only sessions', () => {
+    const config = { wakeMode: 'command_only' as const, wakePrefixes: ['!'] };
+    expect(evaluateGovernanceGate({ impulse: impulse({ text: '/chat 你好' }), config }))
+      .toMatchObject({ route: 'block', reason: 'wake_mode_command_only' });
+    expect(evaluateGovernanceGate({ impulse: impulse({ text: '!chat 你好' }), config }))
+      .toMatchObject({ route: 'allow' });
+  });
   it('GUARD-02: 会话 deny 直接拦截', () => {
     const decision = evaluateGovernanceGate({
       impulse: impulse(),

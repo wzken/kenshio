@@ -229,6 +229,10 @@ export function createIngress(options: IngressOptions): Ingress {
       const pending = inflight.get(key);
       const event = pending?.event ?? eventFromInbound(inbound, platform);
       try {
+        if (!pending) {
+          ctx.emit('bot/inbound-sanitize', event);
+          if (await pipeline.handleControl(event)) return;
+        }
         const result = pending?.signal
           ? await runner.submit(event, inbound, pending.signal)
           : await runner.submit(event, inbound);

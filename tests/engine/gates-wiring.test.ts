@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createLiveHarness, groupEvent, privateEvent, type LiveHarness } from './live-harness.ts';
+import { atomRows, createLiveHarness, groupEvent, privateEvent, webchatEvent, type LiveHarness } from './live-harness.ts';
 
 /**
  * GATE-WIRING：把 SafetyGate / GovernanceGate 从“存在但不可达”接成真实运行时状态。
@@ -23,6 +23,85 @@ function lastTrace(h: LiveHarness): {
     gates: JSON.parse(row.gate_decisions) as Array<{ node: string; allowed: boolean; reason?: string }>,
   };
 }
+
+describe('configured chat and command prefixes through ingress', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    while (cleanups.length) await cleanups.pop()!();
+  });
+
+  async function setup(wakePrefixes: string[], actorDebounceMs = 0) {
+    const h: LiveHarness = await createLiveHarness({
+      actorDebounceMs,
+      governance: { defaultRateLimitPerMin: 0 },
+      runnerGetConfig: () => h.ctx.pipeline.getConfig?.() ?? {},
+    });
+    cleanups.push(() => h.close());
+    h.ctx.pipeline.updateConfig?.({ wakePrefixes, chatWakePrefix: 'chat', wakeWords: ['栞汐'] });
+    return h;
+  }
+
+  it('requires each message to wake chat and only sends and persists the stripped request', async () => {
+    const h = await setup(['/']);
+    await h.send(privateEvent({ text: '普通私聊' }));
+    expect(lastTrace(h)).toMatchObject({ outcome: 'blocked', reason: 'chat_wake_prefix_required' });
+    await h.send(groupEvent({ text: '@Bot 栞汐请回答' }));
+    expect(lastTrace(h)).toMatchObject({ outcome: 'observed', reason: 'chat_wake_prefix_required' });
+    await h.send(groupEvent({ text: '/chatbot 不是聊天前缀' }));
+    expect(lastTrace(h)).toMatchObject({ outcome: 'observed' });
+    await h.send(privateEvent({ text: '/chat' }));
+    expect(lastTrace(h)).toMatchObject({ outcome: 'blocked', reason: 'empty_chat_wake_prefix' });
+    expect(h.llm.calls).toHaveLength(0);
+
+    await h.send(groupEvent({ text: ' @Bot /chat 请回答这条', messageId: 'strict-chat' }));
+    expect(lastTrace(h).gates.find(({ node }) => node === 'wake_or_pulse_gate')).toMatchObject({ reason: 'chat_wake_prefix' });
+    expect(h.llm.calls).toHaveLength(1);
+    expect(String(h.llm.calls[0]!.messages.at(-1)?.content)).toContain('请回答这条');
+    expect(String(h.llm.calls[0]!.messages.at(-1)?.content)).not.toContain('/chat');
+    expect(h.db.prepare('SELECT content FROM atoms WHERE message_id = ?').get('strict-chat')).toEqual({ content: '请回答这条' });
+
+    await h.send(groupEvent({ text: '同一个发送者继续聊', isAtBot: false }));
+    expect(lastTrace(h)).toMatchObject({ outcome: 'observed', reason: 'chat_wake_prefix_required' });
+    expect(h.llm.calls).toHaveLength(1);
+  });
+
+  it('优先处理已注册指令，替换旧前缀，并保留治理和网页聊天规则', async () => {
+    const h = await setup(['!']);
+    const reply = vi.fn(async () => {});
+    for (const command of ['!人格', '!stop']) {
+      await expect(h.ingress.submit(privateEvent({ text: command, reply }))).resolves.toEqual({ kind: 'handled' });
+    }
+    expect(reply).toHaveBeenCalledTimes(2);
+    expect(atomRows(h.db)).toHaveLength(0);
+    await h.send(privateEvent({ text: '/人格', reply }));
+    expect(reply).toHaveBeenCalledTimes(2);
+    await h.send(webchatEvent({ text: '/chat 旧前缀' }));
+    expect(h.llm.calls).toHaveLength(0);
+    await h.send(webchatEvent({ text: '!chat 网页正文', skipMemory: true }));
+    expect(String(h.llm.calls.at(-1)?.messages.at(-1)?.content)).toContain('网页正文');
+    expect(atomRows(h.db)).toHaveLength(0);
+
+    h.ctx.get('governance')!.upsertRule({ sessionId: 'group:100', wakeMode: 'command_only', rateLimitPerMin: 1 });
+    await h.send(groupEvent({ text: '!chat 治理通过', isAtBot: false }));
+    expect(lastTrace(h).outcome).toBe('committed');
+    await h.send(groupEvent({ text: '!chat 超额请求', isAtBot: false }));
+    expect(lastTrace(h)).toMatchObject({ outcome: 'blocked', reason: 'rate_limit_exceeded' });
+    expect(h.llm.calls).toHaveLength(2);
+  });
+
+  it('keeps independent wake decisions in a single debounce window and preserves scheduled tasks', async () => {
+    const h = await setup(['/'], 30);
+    await Promise.all([
+      h.send(privateEvent({ text: '不会注入这一轮' })),
+      h.send(privateEvent({ text: '/chat 只有这一条进入推理' })),
+      h.send(privateEvent({ text: '这条也不会注入' })),
+    ]);
+    expect(h.llm.calls).toHaveLength(1);
+    expect(JSON.stringify(h.llm.calls[0]?.messages)).not.toContain('不会注入');
+    await h.send(privateEvent({ text: '受信定时任务', synthetic: true, senderId: 'ext-cron', raw: { __cronJobId: 'test' }, skipMemory: true }));
+    expect(h.llm.calls).toHaveLength(2);
+  });
+});
 
 describe('GATE-WIRING: SafetyGate 接入真实词表', () => {
   const cleanups: Array<() => Promise<void>> = [];

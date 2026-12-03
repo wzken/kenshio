@@ -37,7 +37,8 @@ import { ingestAndEnrich } from './graph.ts';
 import { decorateReply } from './nodes/decorate-effects.ts';
 import { evaluateGovernanceGate, type GovernanceGateConfig } from './nodes/governance-gate.ts';
 import { evaluateSafetyGate, type SafetyScanImpulse } from './nodes/safety-gate.ts';
-import { evaluateWakeGate, type WakeGateConfig, type WakeGateState } from './nodes/wake-gate.ts';
+import { evaluateWakeGate, wakeTextOf, type WakeGateConfig, type WakeGateState } from './nodes/wake-gate.ts';
+import { matchCommandPrefix } from './wake-prefix.ts';
 import { runReasonLoop } from './reason-loop.ts';
 import { createPersonaResolver, personaContextOf, turnPersonaContexts, turnToolCeilings } from './persona-resolve.ts';
 import { restrictPersonaTools } from './persona-tool-policy.ts';
@@ -118,9 +119,10 @@ function errorMessage(err: unknown): string {
 
 const STEERABLE_SEGMENT_TYPES = new Set(['text', 'at', 'face']);
 
-function canSteer(event: UnifiedMessageEvent, inbound?: InboundMessage): boolean {
+function canSteer(event: UnifiedMessageEvent, inbound: InboundMessage | undefined, wake: WakeGateConfig): boolean {
   const text = event.text.trim();
-  if (!event.senderId || !text || text.startsWith('/') || event.synthetic || event.observeOnly || event.mentionsAll) return false;
+  if (wake.chatWakePrefix?.trim() || !event.senderId || !text || matchCommandPrefix(text, wake.wakePrefixes)
+    || event.synthetic || event.observeOnly || event.mentionsAll) return false;
   if (
     event.images?.length ||
     event.audios?.length ||
@@ -244,6 +246,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     const staticWords = (base.wakeWords ?? []).map((word) => String(word ?? '').trim()).filter(Boolean);
     return {
       ...base,
+      wakePrefixes: turnConfig.wakePrefixes ?? base.wakePrefixes,
+      chatWakePrefix: turnConfig.chatWakePrefix ?? base.chatWakePrefix,
       wakeWords: liveWords.length > 0
         ? liveWords
         : staticWords.length > 0
@@ -313,11 +317,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     }
   }
 
-  function governanceConfigFor(event: UnifiedMessageEvent, scopeKey: ScopeKey): GovernanceGateConfig {
+  function governanceConfigFor(event: UnifiedMessageEvent, scopeKey: ScopeKey, wake?: WakeGateConfig): GovernanceGateConfig {
     const rule = options.governance?.getRule(sessionIdFor(scopeKey, event), event.chatType);
     const denied = rule && (!rule.enabled || rule.mode === 'deny') ? [scopeKey] : [];
     const strangerLimit = options.governance?.strangerPrivateDailyLimit ?? config.strangerPrivateDailyLimit;
     return {
+      wakePrefixes: wake?.wakePrefixes,
       ...(denied.length > 0 ? { deniedSessions: denied } : {}),
       ...(rule?.wakeMode ? { wakeMode: rule.wakeMode } : {}),
       ...(rule?.rateLimitPerMin !== undefined ? { rateLimitPerMin: rule.rateLimitPerMin } : {}),
@@ -534,6 +539,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     batch: MergedActorBatch,
     entries: readonly TurnBatchEntry[],
     signal: AbortSignal,
+    turnConfig: TurnRunnerConfig,
+    wakeConfig: WakeGateConfig,
   ): Promise<void> {
     const leadEntry = entries.find((entry) => entry.impulse.id === batch.lead.id) ?? entries[0]!;
     const event: UnifiedMessageEvent = {
@@ -557,7 +564,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     else delete impulse.mentionsAll;
     if (entries.every((entry) => entry.impulse.skipMemory === true)) impulse.skipMemory = true;
     else delete impulse.skipMemory;
-    const turnConfig = currentConfig();
     const startedAt = now();
     const traceId = `trace-${randomUUID()}`;
     const scopeKey = impulse.scopeKey;
@@ -623,8 +629,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     let personaContext: PersonaContext | undefined;
     const seenEntries: TurnBatchEntry[] = [];
     let inboundPersisted = false;
+    let inboundSuppressed = false;
     const persistInbound = () => {
-      if (inboundPersisted || seenEntries.length === 0) return;
+      if (inboundPersisted || inboundSuppressed || seenEntries.length === 0) return;
       // Before a turn rule selects a persona, the current binding owns the observed input.
       const owner = personaContext ?? personaContextOf(personas.get(personaResolver.resolve({
         scopeKey,
@@ -744,13 +751,22 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       // ---- Node 2: wake_or_pulse_gate ----
       if (abortTurn()) return;
       enterNode('wake_or_pulse_gate');
+      // Cron agent jobs arrive through ingress as trusted synthetic messages, unlike WebChat input.
+      const scheduled = event.synthetic === true && event.senderId === 'ext-cron'
+        && typeof (event.raw as { __cronJobId?: unknown } | undefined)?.__cronJobId === 'string';
       const wake = evaluateWakeGate({
         impulse,
-        config: wakeConfigFor(turnConfig),
+        config: scheduled ? { ...wakeConfig, chatWakePrefix: '' } : wakeConfig,
         state: wakeStateOf(scopeKey),
       });
+      const rawText = impulse.text;
+      if (wake.strippedText !== undefined) {
+        impulse.text = wake.strippedText;
+        leadEntry.impulse.text = wake.strippedText;
+      }
       gates.push({ node: 'wake_or_pulse_gate', allowed: wake.route === 'chat', reason: wake.reason });
       if (wake.route === 'ignore' || wake.route === 'wait') {
+        inboundSuppressed = wake.reason === 'empty_chat_wake_prefix' || wake.reason === 'chat_wake_prefix_required';
         enterNode('halt');
         finish(trace(), 'blocked', wake.reason);
         return;
@@ -779,9 +795,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       // 门控读取真实运行时计数（治理服务快照 / 本地计数），只读不写：
       // 计数由治理守卫在放行时递增，门控与守卫不会对同一条消息重复计数。
       const counters = governanceStateFor(event, scopeKey, now());
+      const governanceText = wake.strippedText === undefined ? rawText : wakeTextOf({ ...impulse, text: rawText }, wakeConfig.botUid);
       const governance = counters ? evaluateGovernanceGate({
-        impulse,
-        config: governanceConfigFor(event, scopeKey),
+        impulse: { ...impulse, text: governanceText },
+        config: governanceConfigFor(event, scopeKey, wakeConfig),
         state: counters,
         isKnownUser: impulse.senderId ? knownUser(impulse.senderId, impulse.network) : undefined,
       }) : { route: 'block' as const, reason: 'governance_counters_unavailable', detail: undefined };
@@ -793,7 +810,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }
       // Step 2.5: 已注册的插件守卫（治理插件等）。v1 dispatch 删除后，这里是
       // 守卫的唯一执行点：限流、陌生私聊日限、会话白黑名单与会话活跃清单都在此生效。
+      if (wake.strippedText !== undefined) event.text = governanceText;
       const blockedByGuard = await pipeline.runGuards(event);
+      if (wake.strippedText !== undefined) {
+        const addedText = event.text.startsWith(governanceText) ? event.text.slice(governanceText.length) : '';
+        event.text = impulse.text + addedText;
+      }
       if (abortTurn()) return;
       if (blockedByGuard) {
         gates.push({ node: 'governance_gate', allowed: false, reason: `guard:${blockedByGuard}` });
@@ -814,7 +836,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       };
       const scan = (...extraText: Array<string | undefined>) => scanSafety({
         ...impulse,
-        enrichedText: [...entries.flatMap(({ impulse: item }) => [item.quoted?.text, item.enrichedText]), ...extraText]
+        text: rawText,
+        enrichedText: [wake.strippedText, ...entries.flatMap(({ impulse: item }) => [item.quoted?.text, item.enrichedText]), ...extraText]
           .filter(Boolean).join('\n'),
       });
       const safety = scan();
@@ -1217,9 +1240,19 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           mergedJobs.push(item);
           entries.push(entry);
         }
-        const merged = mergeActorJobs(mergedJobs);
-        if (!merged || entries.length === 0) return;
-        await runTurn(merged, entries, bucket.signal);
+        const turnConfig = currentConfig();
+        const wake = wakeConfigFor(turnConfig);
+        // Every message must carry its own prefix, even when the actor has batched arrivals.
+        if (wake.chatWakePrefix?.trim()) {
+          for (const [index, item] of mergedJobs.entries()) {
+            if (bucket.signal.aborted) break;
+            const batch = mergeActorJobs([item])!;
+            await runTurn(batch, [entries[index]!], bucket.signal, turnConfig, wake);
+          }
+        } else {
+          const merged = mergeActorJobs(mergedJobs);
+          if (merged) await runTurn(merged, entries, bucket.signal, turnConfig, wake);
+        }
       });
       return entry.outcome ? { ...result, outcome: entry.outcome } : result;
     } finally {
@@ -1237,7 +1270,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       const targetActorUid = activeKey?.startsWith(prefix)
         ? activeKey.slice(prefix.length)
         : undefined;
-      if (targetActorUid && canSteer(event, inbound)) {
+      const wake = wakeConfigFor(currentConfig());
+      if (targetActorUid && canSteer(event, inbound, wake)) {
         let nextRun: Promise<TurnJobResult> | undefined;
         const followup = (): Promise<TurnJobResult> => (nextRun ??= enqueueJob(job, event, inbound));
         const startedAt = now();
@@ -1256,10 +1290,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             if (!counters) return;
             const canInject = () => {
               if (activeSignal?.aborted || (!sameSender && !isAdmin(event))) return false;
+              const liveWake = wakeConfigFor(currentConfig());
+              if (liveWake.chatWakePrefix?.trim() || matchCommandPrefix(event.text, liveWake.wakePrefixes)) return false;
               if (!scanSafety(impulse).allowed) return false;
               return evaluateGovernanceGate({
                 impulse,
-                config: governanceConfigFor(event, scopeKey),
+                config: governanceConfigFor(event, scopeKey, liveWake),
                 state: counters,
                 isKnownUser: impulse.senderId ? knownUser(impulse.senderId, impulse.network) : undefined,
               }).route === 'allow';

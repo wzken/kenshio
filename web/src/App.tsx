@@ -45,6 +45,7 @@ import {
   errorCopy,
   resolveExtApiUrl,
 } from './lib/utils';
+import { wakePrefixExamples } from './lib/wake-prefix';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -1048,9 +1049,12 @@ export default function App() {
       );
     }
     if (nav === 'chat') {
+      const pipeline = plugins.find((plugin) => plugin.name === 'pipeline' || plugin.id === 'pipeline');
+      const { chatPrefix } = wakePrefixExamples(pipeline?.config);
       return (
         <WebChatView
           showToast={showToast}
+          chatPrefix={chatPrefix}
           onNavigate={navigateFromChat}
           authDisabled={authDisabled}
           approvals={approvals}

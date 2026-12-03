@@ -211,6 +211,7 @@ export function apply(ctx: Context, config: TelegramConfig) {
       const raw = (update as { message?: unknown }).message;
       const message = normalizeTelegramMessage({
         raw, botId: status.botId, botUsername: status.botUsername, sanitize,
+        stripWakeMention: Boolean(pipeline.getConfig?.().chatWakePrefix),
         allowGroups: config.allowGroups, allowedChatIds, isBotMessage: sender.isBotMessage,
         async reply(route, content) {
           const receipt = await platform.deliver({

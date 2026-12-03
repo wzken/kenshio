@@ -208,7 +208,10 @@ function PermissionMenu({ adminOnly, disabled, onChange }: PermissionMenuProps) 
   );
 }
 
-export function CommandToolsPanel({ showToast }: { showToast: (text: string, type?: 'info' | 'error' | 'success') => void }) {
+export function CommandToolsPanel({ commandPrefix, showToast }: {
+  commandPrefix: string;
+  showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
+}) {
   const [viewMode, setViewMode] = React.useState<'commands' | 'tools'>('commands');
   const [tools, setTools] = React.useState<ToolRow[]>([]);
   const [loading, setLoading] = React.useState(true);
@@ -279,11 +282,11 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
       if (statusFilter === 'disabled' && row.effective.enabled) return false;
       if (statusFilter === 'conflict' && !row.hasConflict) return false;
       if (!keyword) return true;
-      return `${row.effective.slashCommand} ${row.name} ${row.plugin} ${row.spec.description ?? ''}`
+      return `${commandPrefix}${row.effective.slashCommand} ${row.name} ${row.plugin} ${row.spec.description ?? ''}`
         .toLowerCase()
         .includes(keyword);
     });
-  }, [commandRows, effectiveShowSystem, pluginFilter, scopeFilter, permissionFilter, statusFilter, query]);
+  }, [commandRows, effectiveShowSystem, pluginFilter, scopeFilter, permissionFilter, statusFilter, query, commandPrefix]);
 
   const filteredTools = React.useMemo(() => {
     const keyword = query.trim().toLowerCase();
@@ -296,11 +299,12 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
       if (statusFilter === 'enabled' && !row.effective.enabled) return false;
       if (statusFilter === 'disabled' && row.effective.enabled) return false;
       if (!keyword) return true;
-      return `${row.name} ${row.plugin} ${row.effective.slashCommand} ${row.spec.description ?? ''} ${row.effective.triggers.join(' ')}`
+      const command = row.effective.slashCommand ? `${commandPrefix}${row.effective.slashCommand}` : '';
+      return `${row.name} ${row.plugin} ${command} ${row.spec.description ?? ''} ${row.effective.triggers.join(' ')}`
         .toLowerCase()
         .includes(keyword);
     });
-  }, [tools, pluginFilter, permissionFilter, residentFilter, statusFilter, query]);
+  }, [tools, pluginFilter, permissionFilter, residentFilter, statusFilter, query, commandPrefix]);
 
   const activeRows = viewMode === 'commands' ? filteredCommands : filteredTools;
   const totalPages = Math.max(1, Math.ceil(activeRows.length / pageSize));
@@ -427,7 +431,7 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
         <div className="min-w-0 flex-1">
           <h1 className="text-[19px] font-semibold text-zinc-950 dark:text-zinc-50">指令与工具</h1>
           <p className="mt-1 text-[13px] text-zinc-500 dark:text-zinc-400">
-            统一管理斜杠指令与模型函数工具：即时调整权限、启停状态、别名与参数说明。
+            管理指令与模型工具的权限、启停状态和别名。
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -583,7 +587,7 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300/70 bg-amber-50/75 px-3.5 py-2.5 text-[12px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-200">
           <span className="inline-flex items-center gap-1.5 font-medium">
             <AlertTriangle className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
-            发现 {conflictCount} 个指令存在斜杠别名冲突，建议点击编辑修改别名避免覆盖。
+            发现 {conflictCount} 个指令存在别名冲突，请编辑别名以避免覆盖。
           </span>
           {statusFilter !== 'conflict' && (
             <button type="button" onClick={() => setStatusFilter('conflict')} className="cursor-pointer font-medium text-amber-800 underline dark:text-amber-200">
@@ -619,7 +623,7 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
                 ) : (
                   pagedRows.map((row) => {
                     const busy = busyTool === row.name;
-                    const cmdLabel = row.effective.slashCommand ? `/${row.effective.slashCommand}` : row.name;
+                    const cmdLabel = row.effective.slashCommand ? `${commandPrefix}${row.effective.slashCommand}` : row.name;
                     return (
                       <tr
                         key={row.name}
@@ -765,7 +769,7 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
                           <td className="px-4 py-2.5">
                             <div className="font-mono text-[13px] font-medium text-zinc-900 dark:text-zinc-100">{row.name}</div>
                             {row.effective.slashCommand && (
-                              <div className="mt-0.5 font-mono text-[12px] text-teal-700 dark:text-teal-400">/{row.effective.slashCommand}</div>
+                              <div className="mt-0.5 font-mono text-[12px] text-teal-700 dark:text-teal-400">{commandPrefix}{row.effective.slashCommand}</div>
                             )}
                           </td>
                           <td className="max-w-[300px] px-3 py-2.5 text-zinc-500 dark:text-zinc-400">
@@ -979,9 +983,9 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
         {editDraft && (
           <div className="space-y-4 text-[13px]">
             <label className="block space-y-1">
-              <span className="text-[12px] font-medium text-zinc-700 dark:text-zinc-300">斜杠指令别名（留空恢复默认）</span>
+              <span className="text-[12px] font-medium text-zinc-700 dark:text-zinc-300">指令别名（留空恢复默认）</span>
               <div className="flex items-center gap-1.5">
-                <span className="font-mono text-zinc-400">/</span>
+                <span className="font-mono text-zinc-400">{commandPrefix}</span>
                 <Input
                   inputSize="sm"
                   value={editDraft.slashAlias}
@@ -1052,7 +1056,7 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
       <Modal
         open={Boolean(detailsTool)}
         onClose={() => setDetailsTool(null)}
-        title={`指令详情 · ${detailsTool?.effective.slashCommand ? `/${detailsTool.effective.slashCommand}` : (detailsTool?.name ?? '')}`}
+        title={`指令详情 · ${detailsTool?.effective.slashCommand ? `${commandPrefix}${detailsTool.effective.slashCommand}` : (detailsTool?.name ?? '')}`}
         description={detailsTool ? `工具标识：${detailsTool.name} · 所属插件：${detailsTool.plugin}` : undefined}
         size="lg"
         footer={<Button variant="outline" size="sm" onClick={() => setDetailsTool(null)}>关闭</Button>}
@@ -1074,7 +1078,7 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
             <div>
               <div className="text-[12px] font-medium text-zinc-500 dark:text-zinc-400">唤醒触发词</div>
               <p className="mt-1 text-zinc-700 dark:text-zinc-300">
-                {detailsTool.effective.triggers.length > 0 ? detailsTool.effective.triggers.join('、') : '未设置（仅常驻或显式斜杠触发）'}
+                {detailsTool.effective.triggers.length > 0 ? detailsTool.effective.triggers.join('、') : '未设置（仅常驻或通过指令触发）'}
               </p>
             </div>
 

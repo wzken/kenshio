@@ -104,6 +104,7 @@ const EMPTY_STREAM: StreamingState = { text: '', reasoning: '', tools: [] };
 
 export interface WebChatViewProps {
   showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
+  chatPrefix: string;
   onNavigate?: (nav: string, subTab: string) => void;
   authDisabled?: boolean;
   approvals?: PendingApproval[];
@@ -185,6 +186,7 @@ function ReasoningAccordion({ reasoning }: { reasoning: string }) {
 
 export function WebChatView({
   showToast,
+  chatPrefix,
   onNavigate,
   authDisabled = false,
   approvals,
@@ -1025,7 +1027,14 @@ export function WebChatView({
                       key={item.title}
                       type="button"
                       disabled={authDisabled}
-                      onClick={() => void send(item.prompt)}
+                      onClick={() => {
+                        if (chatPrefix) {
+                          setDraft(`${chatPrefix} ${item.prompt}`);
+                          textareaRef.current?.focus();
+                        } else {
+                          void send(item.prompt);
+                        }
+                      }}
                       className="group cursor-pointer rounded-2xl border border-zinc-200/85 bg-zinc-50/60 p-3.5 text-left transition-[background-color,border-color,color,box-shadow,opacity,transform] hover:border-teal-400/60 hover:bg-teal-50/40 hover:shadow-xs disabled:cursor-not-allowed disabled:opacity-55 dark:border-zinc-800 dark:bg-zinc-900/50 dark:hover:border-teal-500/40 dark:hover:bg-teal-950/25"
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -1445,7 +1454,8 @@ export function WebChatView({
                     }
                   }}
                   rows={1}
-                  placeholder="给栞汐发消息… 支持拖拽或粘贴数据文件"
+                  aria-label="给栞汐发消息"
+                  placeholder={chatPrefix ? `发送 ${chatPrefix} 内容 来唤醒栞汐` : '给栞汐发消息… 支持拖拽或粘贴数据文件'}
                   className="max-h-[140px] min-h-[38px] w-full resize-none bg-transparent px-2.5 py-2 text-[13px] leading-relaxed text-zinc-900 outline-none placeholder:text-zinc-400 disabled:opacity-50 dark:text-zinc-100"
                 />
               </div>
