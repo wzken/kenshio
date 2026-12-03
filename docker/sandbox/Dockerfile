@@ -1,7 +1,11 @@
+# syntax=docker/dockerfile:1.7
 # Kenshio Sidecar 沙箱镜像（Python/Bash 执行 + 中文图表 / PDF / Office / EPUB）。
 #
 # 协调器使用最小 capabilities，脚本降权到独立 UID 并禁网。
 FROM python:3.12-slim
+
+ARG APT_MIRROR=""
+ARG PIP_INDEX_URL=""
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -10,7 +14,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LC_ALL=C.UTF-8
 
 # 中文字体（matplotlib 中文标签必须）+ 最小运行依赖。
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN set -eu; \
+    if [ -n "${APT_MIRROR}" ]; then \
+      mirror="${APT_MIRROR#https://}"; \
+      mirror="${mirror#http://}"; \
+      mirror="${mirror%/}"; \
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        [ -f "$f" ] && sed -i -E "s|https?://deb\.debian\.org|https://${mirror}|g; s|https?://security\.debian\.org|https://${mirror}|g" "$f"; \
+      done; \
+    fi; \
+    apt-get update && apt-get install -y --no-install-recommends \
       acl \
       fonts-noto-cjk \
       ca-certificates \
@@ -20,7 +33,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # 高频数据处理 / 图表 / 表格 / PDF / Office / EPUB 库；不安装任何 Web 框架。
 COPY requirements.txt /opt/sandbox/requirements.txt
-RUN pip install --no-cache-dir -r /opt/sandbox/requirements.txt
+RUN --mount=type=cache,target=/root/.cache/pip \
+    set -eu; \
+    if [ -n "${PIP_INDEX_URL}" ]; then \
+      PIP_NO_CACHE_DIR=0 pip install -i "${PIP_INDEX_URL}" -r /opt/sandbox/requirements.txt; \
+    else \
+      PIP_NO_CACHE_DIR=0 pip install -r /opt/sandbox/requirements.txt; \
+    fi
 
 RUN install -d -m 0711 -o 1000 -g 1000 /workspaces
 

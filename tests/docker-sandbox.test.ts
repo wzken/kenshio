@@ -71,4 +71,17 @@ describe('Docker sandbox isolation configuration', () => {
       expect(sandbox).toContain(setting);
     }
   });
+
+  it('supports optional mirror build args and BuildKit caches without altering upstream defaults', () => {
+    const botDockerfile = fs.readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
+    expect(botDockerfile).toContain('ARG NPM_REGISTRY=https://registry.npmjs.org');
+    expect(botDockerfile).toContain('ARG APT_MIRROR=""');
+    expect(botDockerfile).toContain('--mount=type=cache,target=/root/.npm');
+    expect(image).toContain('ARG APT_MIRROR=""');
+    expect(image).toContain('ARG PIP_INDEX_URL=""');
+    expect(image).toContain('--mount=type=cache,target=/root/.cache/pip');
+    expect(compose).toContain('NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}');
+    expect(compose).toContain('PIP_INDEX_URL: ${PIP_INDEX_URL:-}');
+    expect(fs.existsSync(new URL('../.env.example', import.meta.url))).toBe(true);
+  });
 });

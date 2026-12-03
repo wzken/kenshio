@@ -3,6 +3,10 @@ services:
     build:
       context: .
       target: ${KENSHIO_BOT_TARGET:-full}
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+        KENSHIO_MODEL_MIRROR: ${KENSHIO_MODEL_MIRROR:-https://huggingface.co}
     image: kenshio/bot:${KENSHIO_BOT_TARGET:-full}
     init: true
     read_only: true
@@ -43,6 +47,9 @@ services:
     build:
       context: ./docker/sandbox
       dockerfile: Dockerfile
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
     image: kenshio/sandbox:latest
     init: true
     read_only: true

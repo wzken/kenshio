@@ -14,36 +14,54 @@
 # ./data and ./plugins (see docker-compose.yml).
 
 ARG NODE_IMAGE=node:22-bookworm-slim
+ARG APT_MIRROR=""
+ARG NPM_REGISTRY=https://registry.npmjs.org
 
 # ---------------------------------------------------------------------------
 # Production dependencies (native modules built once, copied into runtime)
 # ---------------------------------------------------------------------------
 FROM ${NODE_IMAGE} AS prod-deps
 ARG TRANSFORMERS_VERSION=3.7.6
+ARG APT_MIRROR
+ARG NPM_REGISTRY
 WORKDIR /app
 ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
     NPM_CONFIG_FUND=false \
     ONNXRUNTIME_NODE_INSTALL_CUDA=skip
-RUN apt-get update \
+RUN set -eu; \
+    if [ -n "${APT_MIRROR}" ]; then \
+      mirror="${APT_MIRROR#https://}"; \
+      mirror="${mirror#http://}"; \
+      mirror="${mirror%/}"; \
+      for f in /etc/apt/sources.list /etc/apt/sources.list.d/debian.sources; do \
+        [ -f "$f" ] && sed -i -E "s|https?://deb\.debian\.org|https://${mirror}|g; s|https?://security\.debian\.org|https://${mirror}|g" "$f"; \
+      done; \
+    fi; \
+    apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates python3 make g++ \
  && rm -rf /var/lib/apt/lists/*
 COPY package.json package-lock.json ./
 # Keep install scripts enabled: better-sqlite3 may need to compile for the
 # image ABI (Node 22 has prebuilds, but arm64/other images may not).
-RUN npm ci --omit=dev --legacy-peer-deps \
- && npm install --omit=dev --no-save --no-package-lock --legacy-peer-deps \
-      "@huggingface/transformers@${TRANSFORMERS_VERSION}" \
- && npm cache clean --force
+RUN --mount=type=cache,target=/root/.npm \
+    NPM_CONFIG_REGISTRY="${NPM_REGISTRY}" \
+    npm ci --omit=dev --legacy-peer-deps \
+ && NPM_CONFIG_REGISTRY="${NPM_REGISTRY}" \
+    npm install --omit=dev --no-save --no-package-lock --legacy-peer-deps \
+      "@huggingface/transformers@${TRANSFORMERS_VERSION}"
 
 # ---------------------------------------------------------------------------
 # WebUI build (React/Vite/Tailwind; dev deps only, no native modules needed)
 # ---------------------------------------------------------------------------
 FROM ${NODE_IMAGE} AS web
+ARG NPM_REGISTRY
 WORKDIR /app
 ENV NPM_CONFIG_UPDATE_NOTIFIER=false \
     NPM_CONFIG_FUND=false
 COPY package.json package-lock.json ./
-RUN npm ci --ignore-scripts --legacy-peer-deps
+RUN --mount=type=cache,target=/root/.npm \
+    NPM_CONFIG_REGISTRY="${NPM_REGISTRY}" \
+    npm ci --ignore-scripts --legacy-peer-deps
 COPY web ./web
 RUN npm run build:ui
 

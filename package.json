@@ -31,6 +31,7 @@
     "docs:build": "vite build --config docs-site/vite.config.ts",
     "docs:preview": "vite preview --config docs-site/vite.config.ts --port 5341",
     "release:core": "node scripts/build-release.mjs",
+    "pack:clean": "node scripts/pack-clean.mjs",
     "fetch:model": "node scripts/fetch-bge-m3.mjs",
     "check:coverage": "node scripts/check-test-coverage.mjs --strict",
     "bench": "node scripts/bench.mjs",
