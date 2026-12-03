@@ -172,7 +172,8 @@ export function createIngress(options: IngressOptions): Ingress {
     options.log?.warn(message, error) ?? console.warn(`[ingress] ${message}`, error ?? '');
   /** ingest 在返回前会同步调用 deliver，用它把"原始事件"带给状态图（保留 isAtBot/onProgress）。 */
   const inflight = new Map<string, PendingIngress>();
-  const keyOf = (adapterId: string, messageId: string): string => `${adapterId}:${messageId}`;
+  const keyOf = ({ adapterId, chatType, targetId, messageId }: Pick<InboundMessage, 'adapterId' | 'chatType' | 'targetId' | 'messageId'>): string =>
+    JSON.stringify([adapterId, chatType, targetId, messageId]);
 
   return {
     async submit(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<IngressResult> {
@@ -204,7 +205,7 @@ export function createIngress(options: IngressOptions): Ingress {
         ...(event.raw !== undefined ? { raw: event.raw } : {}),
       };
       const media = mediaFromEvent(event, maxMedia);
-      const key = keyOf(event.platform, messageId);
+      const key = keyOf(base);
       if (inflight.has(key)) return { kind: 'rejected', reason: 'duplicate' };
       const pending: PendingIngress = { event, signal };
       inflight.set(key, pending);
@@ -222,7 +223,7 @@ export function createIngress(options: IngressOptions): Ingress {
     },
 
     async deliver(inbound: InboundMessage): Promise<void> {
-      const key = keyOf(inbound.adapterId, inbound.messageId);
+      const key = keyOf(inbound);
       const pending = inflight.get(key);
       const event = pending?.event ?? eventFromInbound(inbound, platform);
       try {

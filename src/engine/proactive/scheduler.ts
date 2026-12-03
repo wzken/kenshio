@@ -184,7 +184,7 @@ function parseDirective(raw: string): DirectiveState | undefined {
 }
 
 function chatTypeOf(scopeKey: string): ChatType {
-  return scopeKey.includes(':group:') ? 'group' : 'private';
+  return scopeKey.split(':', 2)[1] === 'group' ? 'group' : 'private';
 }
 
 function networkOf(scopeKey: string): string {

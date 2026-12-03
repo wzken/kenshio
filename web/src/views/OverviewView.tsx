@@ -141,10 +141,28 @@ export function OverviewView({
     Boolean(roles[role]?.primary?.trim()),
   ).length;
   const chatModelReady = enabledEndpoints.length > 0 && Boolean(roles.chat?.primary?.trim());
-  const onebotReady = plugins.some((p) => p.name === 'adapter-onebot' && p.enabled && p.status === 'running');
+  const onebotPlugin = plugins.find((p) => p.name === 'adapter-onebot');
+  const telegramPlugin = plugins.find((p) => p.name === 'adapter-telegram');
+  const onebotReady = Boolean(
+    onebotPlugin &&
+    onebotPlugin.enabled &&
+    onebotPlugin.status === 'running' &&
+    onebotPlugin.config?.mode &&
+    onebotPlugin.config.mode !== 'disabled',
+  );
+  const telegramReady = Boolean(
+    telegramPlugin &&
+    telegramPlugin.enabled &&
+    telegramPlugin.status === 'running' &&
+    telegramPlugin.config?.enabled === true,
+  );
+  const platformReady = onebotReady || telegramReady;
+  const activePlatformsLabel = [onebotReady ? 'OneBot (QQ)' : '', telegramReady ? 'Telegram' : '']
+    .filter(Boolean)
+    .join(' + ');
   const personaExtPage = (status.pages ?? []).find((p) => p.pluginName === 'ext-persona-evolve');
   const showOnboarding = onboardingForced || (!onboardingDismissed && !chatModelReady);
-  const onboardingDoneCount = Number(chatModelReady) + Number(Boolean(personaExtPage)) + Number(onebotReady);
+  const onboardingDoneCount = Number(chatModelReady) + Number(Boolean(personaExtPage)) + Number(platformReady);
 
   const stats = [
     {
@@ -418,17 +436,19 @@ export function OverviewView({
                   <span
                     className={cn(
                       'inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-mono',
-                      onebotReady
+                      platformReady
                         ? 'bg-emerald-600 text-white'
                         : 'bg-teal-600/12 text-teal-700 dark:bg-teal-400/15 dark:text-teal-300',
                     )}
                   >
-                    {onebotReady ? <Check className="size-3" /> : '3'}
+                    {platformReady ? <Check className="size-3" /> : '3'}
                   </span>
-                  <span>立即试聊或接入群聊</span>
+                  <span>立即试聊或接入聊天平台</span>
                 </div>
                 <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                  可直接进入聊天测试台验证回复与记忆，或配置 OneBot 协议接入 QQ 群聊。
+                  {platformReady
+                    ? `已开启 ${activePlatformsLabel} 接入，也可随时在聊天测试台直接验证。`
+                    : '可直接进入聊天测试台验证回复与记忆，或配置 QQ (OneBot) 与 Telegram 接入。'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -436,7 +456,7 @@ export function OverviewView({
                   进入聊天台
                 </Button>
                 <Button variant="ghost" size="xs" onClick={() => onNavigate('config', 'platforms')}>
-                  配置 OneBot
+                  接入聊天平台
                 </Button>
               </div>
             </div>

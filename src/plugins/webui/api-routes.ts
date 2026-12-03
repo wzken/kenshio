@@ -1,6 +1,7 @@
 import type http from 'node:http';
 import path from 'node:path';
 import type { Context, ExtPage } from '../../contracts.ts';
+import { disabledTelegramStatus, testTelegramConnection } from '../adapter-telegram/index.ts';
 import { getPublicSystemSettings, writeJsonAtomic, type WebuiAuthManager } from './auth-session.ts';
 import { handleConsoleRoutes } from './console-routes.ts';
 import { handleExtRoute, sendBodyError } from './ext-routes.ts';
@@ -79,6 +80,24 @@ export async function handleApiRequest(
   // --- Studio Cognitive / Media APIs (already authenticated + same-origin checked above) ---
   if (pathname.startsWith('/api/cognitive/') || pathname.startsWith('/api/media/')) {
     await handleStudioRequest(api, req, res, urlObj, pathname);
+    return;
+  }
+
+  if (pathname === '/api/adapters/telegram/status' && method === 'GET') {
+    sendJson(res, 200, api.ownerCtx.get('telegramAdapter')?.status() ?? disabledTelegramStatus);
+    return;
+  }
+  if (pathname === '/api/adapters/telegram/test' && method === 'POST') {
+    let body: Record<string, unknown>;
+    try {
+      body = await readJsonBody(req);
+    } catch (error) {
+      const { status } = error as { status?: number };
+      sendJson(res, status === 413 || status === 415 ? status : 400, { ok: false, error: '无效的 JSON 请求体' });
+      return;
+    }
+    const saved = readJsonFile<Record<string, { config?: Record<string, unknown> }> | null>(path.join(api.dataDir, 'plugin-configs.json'), null);
+    sendJson(res, 200, await testTelegramConnection(saved?.['adapter-telegram']?.config ?? {}, body));
     return;
   }
 

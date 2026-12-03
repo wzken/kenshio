@@ -13,7 +13,6 @@ import type {
 } from '../../contracts.ts';
 import { createPersonaResolver, personaContextOf } from '../persona-resolve.ts';
 import { restrictPersonaTools } from '../persona-tool-policy.ts';
-import { sessionIdOfScope } from '../scope.ts';
 import type { FollowupDirectiveRecord } from './scheduler.ts';
 
 export interface ProactiveReplyOptions {
@@ -46,11 +45,11 @@ const MOTIVE_PROMPT: Readonly<Record<ProactiveMotive, string>> = {
 };
 
 function viewerOf(scopeKey: ScopeKey, now: number): PrivacyViewer {
-  const [network, chatType, ...target] = scopeKey.split(':');
+  const [network = 'unknown', chatType, ...target] = scopeKey.split(':');
   const isPrivate = chatType === 'private';
   return {
     scopeKey,
-    network: network ?? 'qq',
+    network,
     chatType: isPrivate ? 'private' : 'group',
     ...(isPrivate ? { uid: target.join(':') } : {}),
     now,
@@ -138,7 +137,7 @@ export function createProactiveReplyGenerator(
     try {
       const result = await options.llm.chat({
         task: 'chat',
-        sessionId: sessionIdOfScope(scopeKey),
+        sessionId: scopeKey,
         callerId: 'proactive',
         systemPrompt: frame.segment1.text,
         systemBlocks: [{ text: frame.segment1.text, cache: true }],

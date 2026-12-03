@@ -263,4 +263,21 @@ describe('core governance: 流水线接线', () => {
     expect(await admitted(ctx, makeEvent('other'))).toBe(true);
     expect(await admitted(ctx, makeEvent('other'))).toBe(false);
   });
+
+  it('keeps stranger quotas distinct when QQ and Telegram have the same sender ID', async () => {
+    const now = Date.now();
+    const { ctx } = await setup({ strangerMaxRepliesPerDay: 1, now: () => now });
+    const qq = makeEvent('other');
+    const telegram = { ...qq, platform: 'telegram', sessionId: 'telegram:private:30003', raw: undefined };
+    const count = (event: UnifiedMessageEvent, scopeKey: 'qq:private:30003' | 'telegram:private:30003') =>
+      ctx.governance.counters!({ sessionId: event.sessionId, scopeKey, senderId: event.senderId, now }).privateMessagesToday;
+
+    expect(await admitted(ctx, qq)).toBe(true);
+    expect(await admitted(ctx, qq)).toBe(false);
+    expect(count(qq, 'qq:private:30003')).toBe(2);
+    expect(count(telegram, 'telegram:private:30003')).toBe(0);
+    expect(await admitted(ctx, telegram)).toBe(true);
+    expect(await admitted(ctx, telegram)).toBe(false);
+    expect(count(telegram, 'telegram:private:30003')).toBe(2);
+  });
 });

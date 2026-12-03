@@ -72,6 +72,7 @@ interface JobRecord {
   /** 结果投递目标：v2 scopeKey 优先，其次 owner + ownerAdapterId。 */
   ownerScopeKey?: ScopeKey;
   ownerAdapterId?: string;
+  ownerThreadId?: string;
   timer?: ReturnType<typeof setTimeout>;
   settled: boolean;
   deliveryKey: string;
@@ -167,6 +168,7 @@ class JobsServiceImpl extends Service implements JobService {
       deliver: spec.deliver,
       ...(spec.ownerScopeKey ? { ownerScopeKey: spec.ownerScopeKey } : {}),
       ...(spec.ownerAdapterId ? { ownerAdapterId: spec.ownerAdapterId } : {}),
+      ...(spec.ownerThreadId ? { ownerThreadId: spec.ownerThreadId } : {}),
       settled: false,
       deliveryKey: `job:${randomUUID()}`,
     };
@@ -348,16 +350,20 @@ class JobsServiceImpl extends Service implements JobService {
     const platform = this.ownerCtx.get('platform');
     if (!platform) throw new Error('平台枢纽未装配，后台任务结果无法投递');
     let scopeKey = record.ownerScopeKey;
-    let adapterId = record.ownerAdapterId;
+    const adapterId = record.ownerAdapterId;
     if (!scopeKey) {
       if (!owner) return;
-      adapterId ??= 'onebot';
-      scopeKey = platform.scopeKeyForSession(adapterId, owner);
+      if (adapterId) {
+        scopeKey = platform.scopeKeyForSession(adapterId, owner);
+      } else {
+        scopeKey = /^(?:group|private):/.test(owner) ? `qq:${owner}` as ScopeKey : owner as ScopeKey;
+      }
     }
     const effect: KernelEffect = {
       type: 'message.deliver',
       scopeKey,
       adapterId,
+      ...(record.ownerThreadId ? { threadId: record.ownerThreadId } : {}),
       content: typeof payload === 'string' ? { text: payload } : payload,
       idempotencyKey: `${record.deliveryKey}:${status}`,
     };

@@ -1,0 +1,187 @@
+import { mkdtemp, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import type { ChatType, QuotedMessage, ReplyContent, UnifiedMessageEvent } from '../../contracts.ts';
+
+export interface TelegramReplyRoute {
+  chatId: string;
+  chatType: ChatType;
+  /** The incoming message ID, used by quote:true or replyWithQuote. */
+  messageId: string;
+  threadId?: string;
+}
+
+export interface TelegramInboundPhoto {
+  path: string;
+  data: Uint8Array;
+  mime: string;
+  ext: string;
+}
+
+interface NormalizeTelegramOptions {
+  raw: unknown;
+  botId: string;
+  botUsername: string;
+  allowGroups?: boolean;
+  allowedChatIds?: ReadonlySet<string>;
+  isBotMessage?: (chatId: string, messageId: string) => boolean;
+  downloadPhoto?: (fileId: string) => Promise<TelegramInboundPhoto | undefined>;
+  onPhotoError?: () => void;
+  sanitize?: (text: string) => string;
+  reply: (route: TelegramReplyRoute, content: ReplyContent) => Promise<void>;
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function numberId(value: unknown, signed = false): string | undefined {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) return undefined;
+  return (signed ? value !== 0 : value > 0) ? String(value) : undefined;
+}
+
+function stringOf(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function messageText(message: Record<string, unknown>): string {
+  return stringOf(message.text ?? message.caption);
+}
+
+function displayName(user?: Record<string, unknown>): string {
+  return [stringOf(user?.first_name).trim(), stringOf(user?.last_name).trim()]
+    .filter(Boolean)
+    .join(' ') || stringOf(user?.username).trim();
+}
+
+function addressedText(message: Record<string, unknown>, username: string): { text: string; mentioned: boolean } {
+  const rawText = messageText(message);
+  if (!/^[A-Za-z0-9_]+$/.test(username)) return { text: rawText.trim(), mentioned: false };
+
+  const command = new RegExp(`^(\\s*/[A-Za-z0-9_]+)@${username}(?=\\s|$)`, 'i');
+  if (command.test(rawText)) {
+    return { text: rawText.replace(command, '$1').trim(), mentioned: true };
+  }
+
+  const entities = typeof message.text === 'string' ? message.entities : message.caption_entities;
+  // Telegram's MessageEntity offsets and lengths are expressed in UTF-16 code units.
+  const entityMention = Array.isArray(entities) && entities.some((value: unknown) => {
+    const entity = record(value);
+    const offset = entity?.offset;
+    const length = entity?.length;
+    return entity?.type === 'mention' && typeof offset === 'number' && Number.isSafeInteger(offset) && offset >= 0 &&
+      length === username.length + 1 && rawText.slice(offset, offset + length).toLowerCase() === `@${username.toLowerCase()}`;
+  });
+  const textMention = new RegExp(`(?:^|[^A-Za-z0-9_@])@${username}(?![A-Za-z0-9_])`, 'i');
+  return { text: rawText.trim(), mentioned: entityMention || textMention.test(rawText) };
+}
+
+function preferredPhoto(photos: unknown): string | undefined {
+  if (!Array.isArray(photos)) return undefined;
+  let best: { fileId: string; area: number } | undefined;
+  for (const value of photos as unknown[]) {
+    const photo = record(value);
+    const fileId = stringOf(photo?.file_id);
+    const width = photo?.width;
+    const height = photo?.height;
+    if (fileId && typeof width === 'number' && width > 0 && typeof height === 'number' && height > 0) {
+      const area = width * height;
+      if (Number.isSafeInteger(area) && (!best || area > best.area)) best = { fileId, area };
+    }
+  }
+  return best?.fileId;
+}
+
+export async function normalizeTelegramMessage(options: NormalizeTelegramOptions): Promise<UnifiedMessageEvent | undefined> {
+  const message = record(options.raw);
+  if (!message) return undefined;
+  const chat = record(message.chat);
+  const type = chat?.type;
+  if (type !== 'private' && type !== 'group' && type !== 'supergroup') return undefined;
+  const chatType = type === 'private' ? 'private' : 'group';
+  const chatId = numberId(chat?.id, chatType === 'group');
+  const from = record(message.from);
+  const senderId = numberId(from?.id);
+  const messageId = numberId(message.message_id);
+  if (!chatId || !senderId || !messageId || senderId === options.botId) return undefined;
+  if (chatType === 'group' && options.allowGroups === false) return undefined;
+  if (options.allowedChatIds?.size && !options.allowedChatIds.has(chatId)) return undefined;
+
+  const sanitize = options.sanitize ?? ((text: string) => text);
+  const { text, mentioned } = addressedText(message, options.botUsername);
+  const photo = preferredPhoto(message.photo);
+  if (!text && !photo) return undefined;
+
+  const threadId = type === 'supergroup' && (message.is_topic_message === true || chat?.is_forum === true)
+    ? numberId(message.message_thread_id)
+    : undefined;
+  const route: TelegramReplyRoute = { chatId, chatType, messageId, ...(threadId ? { threadId } : {}) };
+  const original = record(message.reply_to_message);
+  const replyToId = numberId(original?.message_id);
+  const originalFrom = record(original?.from);
+  const originalSenderId = numberId(originalFrom?.id);
+  let quoted: QuotedMessage | undefined;
+  if (original && replyToId) {
+    const originalSenderName = displayName(originalFrom);
+    quoted = {
+      messageId: replyToId,
+      text: sanitize(messageText(original)),
+      ...(originalSenderId ? { senderId: originalSenderId } : {}),
+      ...(originalSenderName ? { senderName: sanitize(originalSenderName) } : {}),
+    };
+  }
+
+  const image = photo && options.downloadPhoto
+    ? await options.downloadPhoto(photo).catch(() => {
+        options.onPhotoError?.();
+        return undefined;
+      })
+    : undefined;
+  const sessionId = `telegram:${chatType}:${chatId}` as const;
+  const groupName = chatType === 'group' ? stringOf(chat?.title).trim() : '';
+  return {
+    platform: 'telegram',
+    chatType,
+    sessionId,
+    scopeKey: sessionId,
+    ...(chatType === 'group' ? { groupId: chatId } : {}),
+    ...(groupName ? { groupName: sanitize(groupName) } : {}),
+    ...(threadId ? { threadId } : {}),
+    messageId,
+    senderId,
+    senderName: sanitize(displayName(from) || senderId),
+    isAtBot: chatType === 'private' || mentioned,
+    isReplyToBot: Boolean(replyToId && (originalSenderId === options.botId || options.isBotMessage?.(chatId, replyToId))),
+    text: sanitize(text || '[图片]'),
+    ...(image ? { images: [image] } : {}),
+    ...(quoted ? { quoted, replyToId } : {}),
+    reply: (content) => options.reply(route, content),
+  };
+}
+
+/** Stage validated bytes under a private temporary directory until ingress has consumed them. */
+export async function writeTelegramPhoto(photo: {
+  bytes: Uint8Array;
+  mimeType: string;
+  extension: string;
+}): Promise<{ image: TelegramInboundPhoto; cleanup: () => Promise<void> }> {
+  if (!/^(jpg|png|gif|webp)$/.test(photo.extension)) throw new Error('Telegram returned an unsupported image format');
+  const directory = await mkdtemp(path.join(await realpath(tmpdir()), 'kenshio-telegram-'));
+  const file = path.join(directory, `photo.${photo.extension}`);
+  const cleanup = async (): Promise<void> => {
+    await rm(file, { force: true });
+    await rmdir(directory);
+  };
+  try {
+    await writeFile(file, photo.bytes, { flag: 'wx', mode: 0o600 });
+    return {
+      image: { path: file, data: photo.bytes, mime: photo.mimeType, ext: photo.extension },
+      cleanup,
+    };
+  } catch (error) {
+    await cleanup().catch(() => undefined);
+    throw error;
+  }
+}

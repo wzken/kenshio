@@ -16,16 +16,21 @@ export { MEMBER_ALIAS_TTL_MS };
  *
  * - 群聊：`visibility = 'public' OR (group_shared AND scope_key = 本群)`；
  * - 私聊：`public`、本人 `private`、以及 TTL 内 `member_aliases` 授权的群 `group_shared`；
- * - scope_key 的网络前缀只允许 `qq` / `web`，天然隔离两个记忆域；
+ * - scope_key 的网络前缀隔离私聊和群共享记忆；公开记忆仍可全局召回；
  * - `tableAlias` 只接受 `[A-Za-z_][A-Za-z0-9_]*` 白名单，值全部参数绑定（防 SQL 注入）；
  * - `memberAliasTtlMs` 缺省 30 天，传 0 关闭 TTL；
  * - `group_decrease` 通知立即删除别名，私聊瞬间失去该群跨群召回。
  */
 
 const SAFE_ALIAS_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const SAFE_NETWORK_RE = /^[A-Za-z0-9_-]+$/;
 /** 只接受 `<network>:(group|private):<id>`；非法 scope 一律 fail-closed。 */
 export const SAFE_SCOPE_KEY_RE = /^[A-Za-z0-9_-]+:(?:group|private):[A-Za-z0-9_.:@-]+$/;
+
+function validViewer(viewer: PrivacyViewer): boolean {
+  if (!SAFE_SCOPE_KEY_RE.test(viewer.scopeKey)) return false;
+  const [network, chatType] = viewer.scopeKey.split(':', 2);
+  return viewer.network === network && viewer.chatType === chatType;
+}
 
 function aliasPrefix(alias?: string): string {
   if (alias === undefined || alias === '') return '';
@@ -85,12 +90,10 @@ export function createPrivacyWall(
 
   function authorizedGroupScopes(viewer: PrivacyViewer, ttl: number): string[] {
     if (viewer.chatType !== 'private' || !viewer.uid) return [];
-    const network = viewer.network.trim();
-    if (!SAFE_NETWORK_RE.test(network)) return [];
 
     if (!aliasesAvailable()) return [];
     const now = viewer.now ?? Date.now();
-    const pattern = `${network}:group:*`;
+    const pattern = `${viewer.network}:group:*`;
     const statements = aliasStatements();
     const rows = ttl > 0
       ? (statements.ttl.all(viewer.uid, pattern, now - ttl) as ScopeRow[])
@@ -102,7 +105,7 @@ export function createPrivacyWall(
     clause(viewer, alias, clauseOptions): PrivacyClause {
       const prefix = aliasPrefix(alias);
       // 非法 scopeKey 不得静默退化成 public 查询；直接返回永不命中的片段。
-      if (!SAFE_SCOPE_KEY_RE.test(String(viewer.scopeKey ?? ''))) {
+      if (!validViewer(viewer)) {
         return { sql: '1 = 0', params: [] };
       }
       const ttl = normalizeTtl(clauseOptions?.memberAliasTtlMs, defaultTtl);
@@ -149,7 +152,7 @@ export function createPrivacyWall(
     },
 
     canRead(viewer, atom: AtomRecord, readOptions): boolean {
-      if (!SAFE_SCOPE_KEY_RE.test(viewer.scopeKey) || atom.scopeKey.startsWith('persona:')) return false;
+      if (!validViewer(viewer) || atom.scopeKey.startsWith('persona:')) return false;
       const context = readOptions?.personaContext;
       if (context && (typeof context.personaId !== 'string' || !context.personaId.trim()
         || !['shared', 'persona'].includes(context.memoryMode))) return false;
@@ -165,7 +168,7 @@ export function createPrivacyWall(
     },
 
     recallScopes(viewer, clauseOptions): PrivacyViewer['scopeKey'][] {
-      if (!SAFE_SCOPE_KEY_RE.test(viewer.scopeKey)) return [];
+      if (!validViewer(viewer)) return [];
       const ttl = normalizeTtl(clauseOptions?.memberAliasTtlMs, defaultTtl);
       const scopes: PrivacyViewer['scopeKey'][] = [viewer.scopeKey];
       if (viewer.chatType === 'private') {

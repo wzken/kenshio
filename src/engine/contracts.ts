@@ -132,6 +132,9 @@ export type KernelEffect =
   | {
       type: 'reply.send';
       scopeKey: ScopeKey;
+      adapterId?: string;
+      threadId?: string;
+      replyToMessageId?: string;
       content: OutboundMessage;
       impulseId?: string;
       personaId?: string;
@@ -148,6 +151,7 @@ export type KernelEffect =
       type: 'message.deliver';
       scopeKey: ScopeKey;
       adapterId?: string;
+      threadId?: string;
       content: OutboundMessage;
       idempotencyKey: string;
     }

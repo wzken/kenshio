@@ -134,7 +134,8 @@ export async function resolveHostAddresses(host: string): Promise<readonly strin
 }
 
 /** 流式读取响应体；超过上限立即取消 reader，避免 chunked/伪造长度绕过。 */
-export async function readResponseBytesBounded(res: Response, maxBytes: number): Promise<Uint8Array> {
+export async function readResponseBytesBounded(res: Response, maxBytes: number, signal?: AbortSignal): Promise<Uint8Array> {
+  signal?.throwIfAborted();
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     throw new Error('响应体上限必须是正整数');
   }
@@ -144,6 +145,7 @@ export async function readResponseBytesBounded(res: Response, maxBytes: number):
   }
   if (!res.body) {
     const bytes = new Uint8Array(await res.arrayBuffer());
+    signal?.throwIfAborted();
     if (bytes.byteLength > maxBytes) {
       throw new Error(`响应体超过上限（${bytes.byteLength} > ${maxBytes} bytes）`);
     }
@@ -151,21 +153,25 @@ export async function readResponseBytesBounded(res: Response, maxBytes: number):
   }
 
   const reader = res.body.getReader();
+  const onAbort = (): void => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener('abort', onAbort, { once: true });
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
     while (true) {
       const { done, value } = await reader.read();
+      signal?.throwIfAborted();
       if (done) break;
       if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel(new Error(`响应体超过上限 ${maxBytes} bytes`)).catch(() => {});
+        void reader.cancel().catch(() => {});
         throw new Error(`响应体超过上限（${total} > ${maxBytes} bytes）`);
       }
       chunks.push(value);
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     reader.releaseLock();
   }
 

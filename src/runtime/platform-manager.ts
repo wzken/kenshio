@@ -36,9 +36,9 @@ import type {
  * 统一接入枢纽。
  *
  * - `endpoint`（`<adapterId>:<chatType>:<targetId>`）与 `scopeKey`
- *   （`<network>:<chatType>:<targetId>`，network 只允许 qq/web）双轨解耦；
+ *   （`<network>:<chatType>:<targetId>`）双轨解耦；
  * - 投递按 `AdapterCapabilities` 自动降级并统一返回 `DeliveryReceipt`（失败不抛）；
- * - 入站公共防护：`adapterId+messageId` LRU 幂等、防自回环、10MB/magic bytes/防 SSRF、
+ * - 入站公共防护：以适配器、会话和消息 ID 作为 LRU 幂等键，防自回环、10MB/magic bytes/防 SSRF、
  *   notice 归一化、`callRawAction` 超时与断连清理。
  */
 
@@ -576,7 +576,9 @@ export function createPlatformManager(
         return { accepted: false, reason: 'invalid-endpoint' };
       }
 
-      const dedupeKey = `${input.adapterId}:${input.messageId}`;
+      // Some protocols (such as Telegram) assign message IDs within each chat.
+      const chatMessageId = JSON.stringify([input.chatType, input.targetId, input.messageId]);
+      const dedupeKey = `${input.adapterId}:${chatMessageId}`;
       if (dedupe.has(dedupeKey)) {
         rememberMessage(dedupeKey);
         return { accepted: false, reason: 'duplicate' };
@@ -596,7 +598,7 @@ export function createPlatformManager(
         media.push(item);
       }
 
-      rememberMessage(dedupeKey, input.adapterId, input.messageId);
+      rememberMessage(dedupeKey, input.adapterId, chatMessageId);
       const message: InboundMessage = {
         adapterId: input.adapterId,
         endpoint: `${input.adapterId}:${input.chatType}:${input.targetId}` as Endpoint,
@@ -731,6 +733,8 @@ export function createPlatformManager(
         scopeKey: request.scopeKey,
         chatType: parts.chatType,
         targetId: parts.targetId,
+        ...(request.threadId ? { threadId: request.threadId } : {}),
+        ...(request.replyToMessageId ? { replyToMessageId: request.replyToMessageId } : {}),
         ...(request.signal ? { signal: request.signal } : {}),
       };
       const { content, degraded } = degradeContent(request.content, adapter.capabilities);

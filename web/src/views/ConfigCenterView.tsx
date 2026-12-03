@@ -6,6 +6,7 @@ import * as React from 'react';
 import {
   ArrowRight,
   Brain,
+  Check,
   Cpu,
   Database,
   Network,
@@ -15,6 +16,7 @@ import {
   RotateCw,
   Save,
   Search,
+  Send,
   SlidersHorizontal,
   Volume2,
   Workflow,
@@ -40,6 +42,13 @@ const CORE_RULE_MODULES = [
     title: 'OneBot v11 协议连接',
     subtitle: '管理正向/反向连接地址、访问令牌与断线自动重连参数',
     icon: Network,
+  },
+  {
+    id: 'adapter-telegram',
+    tabLabel: 'Telegram Bot',
+    title: 'Telegram Bot 接入',
+    subtitle: '配置机器人令牌、长轮询超时、群聊开关与白名单',
+    icon: Send,
   },
   {
     id: 'governance',
@@ -81,7 +90,7 @@ const ALL_RULE_MODULES = [...CORE_RULE_MODULES, ...INFRA_CORE_MODULES] as const;
 
 const SUB_TAB_MODULES: Record<string, readonly string[]> = {
   ai: ['pipeline', 'llm-router', 'embed-builtin'],
-  platforms: ['adapter-onebot'],
+  platforms: ['adapter-onebot', 'adapter-telegram'],
   access: ['governance'],
   storage: ['storage-sqlite'],
 };
@@ -91,16 +100,49 @@ const MODULE_OWNER_NAV: Record<string, { nav: PrimaryNavId; subTab: string; labe
   'llm-router': { nav: 'config', subTab: 'ai', label: 'AI 与流水线' },
   'embed-builtin': { nav: 'config', subTab: 'ai', label: 'AI 与流水线' },
   'adapter-onebot': { nav: 'config', subTab: 'platforms', label: '平台与消息' },
+  'adapter-telegram': { nav: 'config', subTab: 'platforms', label: '平台与消息' },
   governance: { nav: 'config', subTab: 'access', label: '访问与限流' },
   'storage-sqlite': { nav: 'system', subTab: 'storage', label: '本地存储' },
 };
 
 const SUB_TAB_COPY: Record<string, { title: string; description: string }> = {
   ai: { title: 'AI 与流水线', description: '消息流水线、模型路由与向量引擎的运行时参数' },
-  platforms: { title: '平台与消息', description: 'OneBot v11 连接、令牌与重连策略' },
+  platforms: { title: '平台与消息', description: 'OneBot v11 与 Telegram Bot 接入、连通性检测与重连策略' },
   access: { title: '访问与限流', description: '会话治理、限流与陌生会话保护' },
   'raw-json': { title: '源码配置', description: '直接编辑系统、模型与全部插件的参数文件' },
   storage: { title: '本地存储', description: '记忆库归档、磁盘占用上限与本地缓存策略' },
+};
+
+const SECRET_KEEP_SENTINEL = '__KENSHIO_KEEP__';
+
+interface TelegramAdapterStatus {
+  enabled: boolean;
+  configured: boolean;
+  state: 'disabled' | 'connecting' | 'polling' | 'retrying' | 'error' | 'stopped';
+  botUsername: string | null;
+  botId: string | null;
+  lastPollAt: number | null;
+  lastError: string | null;
+}
+
+interface TelegramTestResult {
+  ok: boolean;
+  botUsername?: string;
+  botId?: string;
+  firstName?: string;
+  error?: string;
+}
+
+const TELEGRAM_STATE_META: Record<
+  TelegramAdapterStatus['state'],
+  { label: string; dot: string; text: string }
+> = {
+  polling: { label: '轮询在线', dot: 'bg-emerald-500', text: 'text-emerald-700 dark:text-emerald-400' },
+  connecting: { label: '正在连接', dot: 'bg-amber-500', text: 'text-amber-700 dark:text-amber-400' },
+  retrying: { label: '重连退避中', dot: 'bg-amber-500', text: 'text-amber-700 dark:text-amber-400' },
+  error: { label: '连接异常', dot: 'bg-rose-500', text: 'text-rose-700 dark:text-rose-400' },
+  stopped: { label: '已停止', dot: 'bg-zinc-400', text: 'text-zinc-500 dark:text-zinc-400' },
+  disabled: { label: '未启用', dot: 'bg-zinc-400', text: 'text-zinc-500 dark:text-zinc-400' },
 };
 
 const SANDBOX_SEARCH_TEXT = '隔离沙箱与工作区 sandbox python bash sidecar 执行超时 单文件上限 群聊普通成员 私聊调用 启用沙箱 权限矩阵'.toLowerCase();
@@ -312,6 +354,58 @@ export function ConfigCenterView({
   const [runningActionKey, setRunningActionKey] = React.useState<string | null>(null);
   const [needsRestartMap, setNeedsRestartMap] = React.useState<Record<string, boolean>>({});
   const [search, setSearch] = React.useState('');
+  const [telegramStatus, setTelegramStatus] = React.useState<TelegramAdapterStatus | null>(null);
+  const [telegramTesting, setTelegramTesting] = React.useState(false);
+  const [telegramTestResult, setTelegramTestResult] = React.useState<TelegramTestResult | null>(null);
+
+  const loadTelegramStatus = React.useCallback(async () => {
+    try {
+      const next = await api<TelegramAdapterStatus>('GET', '/api/adapters/telegram/status');
+      setTelegramStatus(next);
+    } catch {
+      /* 接口不可用时静默跳过，不干扰配置编辑 */
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (subTab !== 'platforms') return;
+    void loadTelegramStatus();
+  }, [subTab, loadTelegramStatus]);
+
+  const handleTestTelegram = async (draft: Record<string, any>) => {
+    setTelegramTesting(true);
+    setTelegramTestResult(null);
+    try {
+      const payload: { botToken?: string; apiBaseUrl?: string } = {};
+      if (typeof draft.botToken === 'string') {
+        const trimmed = draft.botToken.trim();
+        if (trimmed && trimmed !== SECRET_KEEP_SENTINEL) payload.botToken = trimmed;
+      }
+      if (typeof draft.apiBaseUrl === 'string' && draft.apiBaseUrl.trim()) {
+        payload.apiBaseUrl = draft.apiBaseUrl.trim();
+      }
+      const res = await api<TelegramTestResult>('POST', '/api/adapters/telegram/test', payload);
+      setTelegramTestResult(res);
+      if (res.ok) {
+        const who = res.botUsername ? `@${res.botUsername}` : (res.firstName || 'Telegram Bot');
+        showToast(`Telegram 连通成功：${who}`, 'success');
+      } else {
+        showToast(
+          errorCopy('Telegram 连通性测试失败', '请检查机器人令牌、网络或代理地址后重试', res.error),
+          'error',
+        );
+      }
+    } catch (e: any) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setTelegramTestResult({ ok: false, error: msg });
+      showToast(
+        errorCopy('Telegram 连通性测试失败', '请检查后端服务状态与网络连接后重试', e),
+        'error',
+      );
+    } finally {
+      setTelegramTesting(false);
+    }
+  };
 
   const visibleModuleIds = React.useMemo(
     () => SUB_TAB_MODULES[subTab] ?? ALL_RULE_MODULES.map((m) => m.id),
@@ -394,6 +488,7 @@ export function ConfigCenterView({
       );
       setDirtyMap((prev) => ({ ...prev, [moduleId]: false }));
       await onReloadPlugins();
+      if (moduleId === 'adapter-telegram') void loadTelegramStatus();
       if (res.requiresRestart) {
         setNeedsRestartMap((prev) => ({ ...prev, [moduleId]: true }));
         showToast(`${plugin.schema?.title || plugin.name} 配置已保存，重启后生效`, 'info');
@@ -521,6 +616,17 @@ export function ConfigCenterView({
           </div>
 
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+            {mod.id === 'adapter-telegram' && (
+              <Button
+                variant="outline"
+                size="xs"
+                loading={telegramTesting}
+                onClick={() => void handleTestTelegram(draft)}
+              >
+                <Send className="size-3" />
+                测试连通性
+              </Button>
+            )}
             {plugin.hasPage && (
               <Button variant="outline" size="xs" onClick={() => onOpenExtByName(plugin.name)}>
                 <ArrowRight className="size-3" />
@@ -557,6 +663,70 @@ export function ConfigCenterView({
         </div>
 
         <div className="space-y-4 pt-4">
+          {mod.id === 'adapter-telegram' && (
+            <div className="space-y-2 rounded-[10px] border border-black/[0.07] bg-zinc-50/75 px-3.5 py-2.5 text-[12.5px] dark:border-white/[0.08] dark:bg-white/[0.03]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {(() => {
+                    const meta = TELEGRAM_STATE_META[telegramStatus?.state ?? 'disabled'];
+                    return (
+                      <>
+                        <span className={cn('size-2 shrink-0 rounded-full', meta.dot)} />
+                        <span className={cn('font-medium', meta.text)}>{meta.label}</span>
+                      </>
+                    );
+                  })()}
+                  {telegramStatus?.botUsername && (
+                    <span className="font-mono text-[12px] text-zinc-700 dark:text-zinc-200">
+                      @{telegramStatus.botUsername}
+                    </span>
+                  )}
+                  {telegramStatus?.configured && !telegramStatus.enabled && (
+                    <span className="text-[12px] text-zinc-500 dark:text-zinc-400">
+                      · 已保存令牌，开启开关并重启后启动轮询
+                    </span>
+                  )}
+                </div>
+                {telegramStatus?.lastPollAt && (
+                  <span className="font-mono text-[11.5px] tabular-nums text-zinc-400">
+                    最近轮询 {new Date(telegramStatus.lastPollAt).toLocaleTimeString('zh-CN', { hour12: false })}
+                  </span>
+                )}
+              </div>
+              {telegramStatus?.lastError && (
+                <p className="break-all text-[12px] text-rose-600 dark:text-rose-400">
+                  最近异常：{telegramStatus.lastError}
+                </p>
+              )}
+              {telegramTestResult && (
+                <div
+                  className={cn(
+                    'flex items-center gap-1.5 text-[12px]',
+                    telegramTestResult.ok
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-rose-600 dark:text-rose-400',
+                  )}
+                >
+                  {telegramTestResult.ok ? (
+                    <>
+                      <Check className="size-3.5 shrink-0" />
+                      <span>
+                        连通校验通过：
+                        {telegramTestResult.botUsername ? `@${telegramTestResult.botUsername}` : telegramTestResult.firstName}
+                        {telegramTestResult.botId ? `（ID ${telegramTestResult.botId}）` : ''}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <XCircle className="size-3.5 shrink-0" />
+                      <span className="break-all">连通校验未通过：{telegramTestResult.error || '请检查配置后重试'}</span>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {needsRestart && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-amber-200/80 bg-amber-50/75 px-3.5 py-2 text-[13px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-300">
               <span>配置已保存，部分连接参数需要整机重启后生效。</span>
@@ -635,7 +805,15 @@ export function ConfigCenterView({
             </h1>
             <p className="mt-0.5 text-[13px] text-zinc-500 dark:text-zinc-400">{copy.description}</p>
           </div>
-          <Button variant="outline" size="xs" loading={pluginsLoading} onClick={() => void onReloadPlugins()}>
+          <Button
+            variant="outline"
+            size="xs"
+            loading={pluginsLoading}
+            onClick={() => {
+              void onReloadPlugins();
+              if (subTab === 'platforms') void loadTelegramStatus();
+            }}
+          >
             <RefreshCw className="size-3" />
             刷新状态
           </Button>

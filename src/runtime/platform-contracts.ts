@@ -75,6 +75,9 @@ export interface DeliveryTarget {
   scopeKey: ScopeKey;
   chatType: ChatType;
   targetId: string;
+  threadId?: string;
+  /** 原入站消息，用于适配器的默认引用策略。 */
+  replyToMessageId?: string;
   /** Cancels delivery steps that have not started. */
   signal?: AbortSignal;
 }
@@ -116,7 +119,7 @@ export interface ResolvedForwardNode {
 
 export interface PlatformAdapter {
   readonly id: string;
-  /** 逻辑记忆域：`qq` 或 `web`（不是适配器 ID，也不是 `webchat`）。 */
+  /** 逻辑记忆域，例如 `qq`、`web` 或 `telegram`，可与适配器 ID 不同。 */
   readonly network: string;
   /** Bot 自身账号 ID：用于入站防自回环。 */
   readonly selfId?: string;
@@ -285,6 +288,8 @@ export interface DeliveryRequest {
   scopeKey: ScopeKey;
   content: OutboundMessage;
   signal?: AbortSignal;
+  threadId?: string;
+  replyToMessageId?: string;
   /** 强制指定适配器；缺省按网络挑一个能力最匹配的。 */
   adapterId?: string;
   /** 期望能力；缺能力时按降级策略处理并在回执里记录。 */

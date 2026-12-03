@@ -102,7 +102,9 @@ describe('GATE-WIRING: GovernanceGate 接入真实计数', () => {
     const gate = trace.gates.find((item) => item.node === 'governance_gate' && item.allowed === false);
     expect(gate?.reason).toBe('rate_limit_exceeded');
     // 只读快照，不因拦截再次计数：窗口内仍恰好 2 次。
-    expect(governance!.counters!({ sessionId: 'private:u1', senderId: 'u1', now: Date.now() }).sentThisMinute).toBe(2);
+    expect(governance!.counters!({
+      sessionId: 'private:u1', scopeKey: 'qq:private:u1', senderId: 'u1', now: Date.now(),
+    }).sentThisMinute).toBe(2);
   });
 
   it('GATE-WIRING: 陌生私聊日限经真实 privateMessagesToday 触发拦截', async () => {
@@ -127,6 +129,30 @@ describe('GATE-WIRING: GovernanceGate 接入真实计数', () => {
     expect(trace.outcome).toBe('blocked');
     const gate = trace.gates.find((item) => item.node === 'governance_gate' && item.allowed === false);
     expect(gate?.reason).toBe('stranger_private_daily_limit');
+  });
+
+  it('isolates known Telegram senders from QQ memberships and honors Telegram memberships', async () => {
+    const h = await createLiveHarness({ governance: { strangerMaxRepliesPerDay: 1 } });
+    cleanups.push(() => h.close());
+    h.ctx.platform.registerAdapter({
+      id: 'telegram', network: 'telegram', capabilities: h.ctx.platform.listAdapters()[0]!.capabilities,
+      async send() {},
+    });
+    const privacy = h.ctx.cognitive.privacy;
+    const telegram = (messageId: string) => privateEvent({
+      platform: 'telegram', sessionId: 'telegram:private:42', scopeKey: 'telegram:private:42', senderId: '42', messageId, raw: undefined,
+    });
+    privacy.grantMembership({ uid: '42', scopeKey: 'qq:group:1', alias: 'Ada' });
+
+    await h.runner.submit(telegram('first'));
+    await h.runner.submit(telegram('second'));
+    expect(h.llm.calls).toHaveLength(1);
+    expect(lastTrace(h).gates).toContainEqual(expect.objectContaining({ node: 'governance_gate', allowed: false, reason: 'stranger_private_daily_limit' }));
+
+    privacy.grantMembership({ uid: '42', scopeKey: 'telegram:group:-1001', alias: 'Ada' });
+    await h.runner.submit(telegram('third'));
+    expect(h.llm.calls).toHaveLength(2);
+    expect(lastTrace(h).outcome).toBe('committed');
   });
 
   it('GATE-WIRING: 治理服务缺失时用本地计数兜底（配置仍能生效）', async () => {

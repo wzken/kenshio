@@ -21,7 +21,7 @@ import type { Database } from 'better-sqlite3';
  */
 
 /** 账本结构版本（写入 ledger_meta，用于未来的结构演进；与 CONTRACT_VERSION 独立）。 */
-export const LEDGER_SCHEMA_VERSION = 5;
+export const LEDGER_SCHEMA_VERSION = 6;
 
 /** 必须存在的普通表（不含 FTS5 虚表）。 */
 export const LEDGER_TABLES = [
@@ -371,8 +371,9 @@ export const LEDGER_DDL: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_atoms_active_subject ON atoms (scope_key, visibility, subject_key, is_active);',
   'CREATE INDEX IF NOT EXISTS idx_atoms_kind_time ON atoms (kind, created_at DESC);',
   'CREATE INDEX IF NOT EXISTS idx_atoms_media ON atoms (media_sha256);',
-  `CREATE UNIQUE INDEX IF NOT EXISTS uq_atoms_adapter_message
-    ON atoms (adapter_id, message_id)
+  'DROP INDEX IF EXISTS uq_atoms_adapter_message;',
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_atoms_adapter_scope_message
+    ON atoms (adapter_id, scope_key, message_id)
     WHERE adapter_id IS NOT NULL AND message_id IS NOT NULL;`,
   'CREATE INDEX IF NOT EXISTS idx_links_dst_relation ON links (dst_id, relation);',
   'CREATE INDEX IF NOT EXISTS idx_links_src_relation ON links (src_id, relation);',
@@ -548,7 +549,7 @@ export function initLedgerSchema(db: Database, now: number = Date.now()): void {
     db.prepare(
       `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
        VALUES (?, ?, ?)`,
-    ).run(LEDGER_SCHEMA_VERSION, 'persona_memory_2', now);
+    ).run(LEDGER_SCHEMA_VERSION, 'scoped_message_identity', now);
     // storage-sqlite 在 ledger 初始化之前就要能拒绝高版本库，因此在它自己的 meta 表同步一份版本。
     try {
       db.prepare(

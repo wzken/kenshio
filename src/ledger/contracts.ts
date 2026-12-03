@@ -10,8 +10,8 @@ export type Visibility = 'public' | 'group_shared' | 'private';
 
 /**
  * 认知作用域：`<network>:<chatType>:<targetId>`。
- * network 是**逻辑记忆域**，只允许 `qq` / `web`：OneBot v11 与 Milky 共享 `qq:`，
- * WebChat 适配器使用 `web:`（`webchat` 只作为 adapterId，不进入 scopeKey）。
+ * network 是独立于适配器 ID 的逻辑记忆域，例如 `qq`、`web` 或 `telegram`。
+ * Telegram 超群以带符号的 chat ID 为目标，论坛话题只影响回复的投递地址。
  */
 export type ScopeKey = `${string}:${ChatType}:${string}` | `persona:${string}`;
 

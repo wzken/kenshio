@@ -380,6 +380,8 @@ export interface UnifiedMessageEvent {
   groupId?: string;
   groupName?: string;
   messageId?: string;
+  /** 可选的传输话题 ID；同一会话内的话题共享认知作用域。 */
+  threadId?: string;
   senderId: string;
   senderName: string;
   senderRole?: 'owner' | 'admin' | 'member';
@@ -740,13 +742,13 @@ export interface GovernanceService {
    * 治理运行时计数（只读快照）：供 `GovernanceGate` 在**守卫之前**做状态门控。
    * 计数由治理守卫在放行时递增；门控只读不写，确保同一条消息只被计一次。
    */
-  counters?(input: { sessionId: string; senderId?: string; now: number }): GovernanceCounters;
+  counters?(input: { sessionId: string; scopeKey: ScopeKey; senderId?: string; now: number }): GovernanceCounters;
 }
 
 export interface GovernanceCounters {
   /** 该会话最近 60s 内已放行的触发次数。 */
   sentThisMinute: number;
-  /** 该发送者当日已放行的陌生私聊回复次数。 */
+  /** 该网络内该发送者当日已放行的陌生私聊回复次数。 */
   privateMessagesToday: number;
 }
 
@@ -808,8 +810,10 @@ export interface JobSpec {
    * 显式给出可保证跨平台（Milky/WebChat）不投错端。
    */
   ownerScopeKey?: ScopeKey;
-  /** 拥有者会话的适配器 ID（缺省沿用 `onebot` 兼容旧调用）。 */
+  /** 拥有者会话的适配器 ID，缺省按作用域网络选择。 */
   ownerAdapterId?: string;
+  /** 回推原会话时保留传输话题。 */
+  ownerThreadId?: string;
   /** 最长运行时间（默认 10 分钟，上限 30 分钟）；超时按 killed 结算。 */
   maxDurationMs?: number;
   /** 终态结果的投递内容；缺省时不主动投递（调用方自行处理）。 */

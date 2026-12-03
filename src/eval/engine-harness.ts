@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Database as SqliteDatabase } from 'better-sqlite3';
-import { Context, type ChatRequest, type ChatResult, type LlmService, type PlatformAdapter, type ReplyContent, type UnifiedMessageEvent } from '../contracts.ts';
+import { Context, type ChatRequest, type ChatResult, type LlmService, type PlatformAdapter, type ReplyContent, type ScopeKey, type UnifiedMessageEvent } from '../contracts.ts';
 import { createCognitiveLedger } from '../ledger/service.ts';
 import { initLedgerSchema } from '../ledger/schema.ts';
 import { createWorkingMemoryAssembler } from '../ledger/working-memory.ts';
@@ -18,6 +18,7 @@ import { normalizeProactiveConfig } from '../engine/contracts.ts';
 import { createTurnRunner, type TurnRunner, type TurnRunnerConfig } from '../engine/turn-runner.ts';
 import * as pipelinePlugin from '../engine/pipeline.ts';
 import { createBuiltinToolRegistry } from '../engine/builtin-tools.ts';
+import { networkOfPlatform } from '../engine/scope.ts';
 import * as approvalPlugin from '../plugins/approval/index.ts';
 import * as governancePlugin from '../plugins/governance/index.ts';
 import { LlmRequestError } from '../plugins/llm-router/openai-driver.ts';
@@ -66,8 +67,7 @@ export function normalizeScopeKey(
 }
 
 function networkOfScenario(scenario: EvalScenario): string {
-  const platform = (scenario.session.platform ?? 'webchat').toLowerCase();
-  return platform === 'webchat' || platform === 'web' ? 'web' : 'qq';
+  return networkOfPlatform(scenario.session.platform ?? 'webchat');
 }
 
 function simulatedNow(scenario: EvalScenario): number {
@@ -698,6 +698,7 @@ export async function runScenarioOnEngine(
         platform: scenario.session.platform ?? 'webchat',
         chatType: scenario.session.chatType,
         sessionId: scenario.session.sessionId,
+        scopeKey: normalizeScopeKey(scenario.session.sessionId, scenario.session.chatType, network) as ScopeKey,
         ...(scenario.session.groupId ? { groupId: scenario.session.groupId } : {}),
         messageId: `eval-${scenario.id}-${messageSeq}`,
         senderId: turn.senderId ?? scenario.session.senderId,

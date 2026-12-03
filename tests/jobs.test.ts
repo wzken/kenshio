@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { Context, type DeliveryRequest, type ReplyContent, type StorageService } from '../src/contracts.ts';
+import { Context, type DeliveryRequest, type DeliveryTarget, type ReplyContent, type StorageService } from '../src/contracts.ts';
 import * as jobsPlugin from '../src/plugins/jobs/index.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
@@ -133,6 +133,22 @@ describe('ctx.jobs (long-running task seam)', () => {
     expect(sent[0]?.adapterId).toBe('webchat');
     expect(sent[0]?.sessionId).toBe('private:u9');
     expect(sent[0]?.content).toEqual({ text: '到了吗' });
+  });
+
+  it('returns a Telegram job result to its signed chat and forum topic', async () => {
+    const { ctx, platform, sent } = await setup();
+    const targets: DeliveryTarget[] = [];
+    platform.registerAdapter({
+      id: 'telegram', network: 'telegram', capabilities: platform.listAdapters()[0]!.capabilities,
+      async send(target) { targets.push(target); },
+    });
+    ctx.jobs.start({
+      kind: 'report', label: 'Telegram result', owner: 'telegram:group:-1001234567890', ownerThreadId: '42',
+      async run() {}, deliver: () => 'done',
+    });
+    await waitFor(() => targets.length === 1);
+    expect(targets[0]).toMatchObject({ adapterId: 'telegram', scopeKey: 'telegram:group:-1001234567890', targetId: '-1001234567890', threadId: '42' });
+    expect(sent).toEqual([]);
   });
 
   it('exposes progress and bounded output while running', async () => {
@@ -315,6 +331,7 @@ describe('ctx.jobs (long-running task seam)', () => {
       kind: 'report',
       label: '幂等投递',
       owner: 'onebot:group:9',
+      ownerAdapterId: 'onebot',
       async run() {
         return 'done';
       },

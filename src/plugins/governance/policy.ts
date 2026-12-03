@@ -25,9 +25,10 @@ function today(now = Date.now()): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-/** OneBot 私聊里 `sub_type=friend` 才是好友；其余/缺失按陌生处理。 */
+/** Telegram Bot API 无好友关系；OneBot 私聊根据 `sub_type` 判断。 */
 export function isStrangerPrivate(ev: UnifiedMessageEvent): boolean {
   if (ev.chatType !== 'private') return false;
+  if (ev.platform === 'telegram') return true;
   const raw = ev.raw as Record<string, unknown> | undefined;
   const sub = typeof raw?.sub_type === 'string' ? raw.sub_type : '';
   if (sub === 'friend') return false;

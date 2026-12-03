@@ -16,12 +16,16 @@ import type {
  * 把 `group:123` 直接当 scopeKey 传进去会被隐私墙 fail-closed（`1 = 0`）。
  */
 
-/** 平台 → 逻辑记忆域。`webchat` 只作为适配器 ID，不进 scopeKey。 */
+/** 平台 → 逻辑记忆域；已知别名共用同一个网络。 */
 export function networkOfPlatform(platform: string | undefined): string {
-  if (!platform) return 'qq';
-  const normalized = platform.trim().toLowerCase();
-  if (normalized === 'webchat' || normalized === 'web') return 'web';
-  return 'qq';
+  const normalized = platform?.trim() ?? '';
+  if (!normalized) return 'qq';
+  if (!/^[A-Za-z0-9_-]+$/.test(normalized)) throw new Error('Invalid platform name');
+  const name = normalized.toLowerCase();
+  if (name === 'webchat') return 'web';
+  if (name === 'onebot') return 'qq';
+  if (name === 'tg') return 'telegram';
+  return name;
 }
 
 function tailAfterColon(sessionId: string): string | undefined {
@@ -29,8 +33,8 @@ function tailAfterColon(sessionId: string): string | undefined {
   return idx >= 0 && idx < sessionId.length - 1 ? sessionId.slice(idx + 1) : undefined;
 }
 
-/** 已经是三段式（`qq:group:1` / `web:private:u1`）的会话键可直接作为 scopeKey。 */
-function scopeFromSessionId(sessionId: string | undefined): ScopeKey | undefined {
+/** 三段式会话键保留目标，但以事件平台为网络来源。 */
+function scopeFromSessionId(sessionId: string | undefined, platform: string | undefined): ScopeKey | undefined {
   if (!sessionId) return undefined;
   const parts = String(sessionId).split(':');
   if (parts.length < 3) return undefined;
@@ -38,7 +42,7 @@ function scopeFromSessionId(sessionId: string | undefined): ScopeKey | undefined
   if (!network || !/^[A-Za-z0-9_-]+$/.test(network)) return undefined;
   if (chatType !== 'group' && chatType !== 'private') return undefined;
   const target = rest.join(':');
-  return target ? (`${network}:${chatType}:${target}` as ScopeKey) : undefined;
+  return target ? `${networkOfPlatform(platform || network)}:${chatType}:${target}` : undefined;
 }
 
 function chatTypeOf(event: UnifiedMessageEvent): ChatType {
@@ -51,8 +55,7 @@ function chatTypeOf(event: UnifiedMessageEvent): ChatType {
 
 export function scopeKeyOf(event: UnifiedMessageEvent): ScopeKey {
   if (event.scopeKey) return event.scopeKey;
-  // 适配器/测试可能已经给了三段式 sessionId（如 `qq:group:1`），直接用。
-  const fromSession = scopeFromSessionId(event.sessionId);
+  const fromSession = scopeFromSessionId(event.sessionId, event.platform);
   if (fromSession) return fromSession;
   const network = networkOfPlatform(event.platform);
   const chatType = chatTypeOf(event);
@@ -66,11 +69,11 @@ export function scopeKeyOf(event: UnifiedMessageEvent): ScopeKey {
 
 export function viewerOf(event: UnifiedMessageEvent, now = Date.now()): PrivacyViewer {
   const scopeKey = scopeKeyOf(event);
-  const [network, keyChatType] = scopeKey.split(':');
+  const [network = 'unknown', keyChatType] = scopeKey.split(':');
   const chatType = (keyChatType === 'private' ? 'private' : 'group') as ChatType;
   return {
     scopeKey,
-    network: network ?? 'qq',
+    network,
     chatType,
     ...(chatType === 'private' ? { uid: event.senderId } : {}),
     now,
@@ -88,14 +91,13 @@ export function sessionIdOfScope(scopeKey: ScopeKey): string {
 }
 
 export function impulseFromEvent(event: UnifiedMessageEvent, now = Date.now()): UnifiedImpulse {
-  const scopeKey = scopeKeyOf(event);
-  const chatType = (scopeKey.split(':')[1] === 'private' ? 'private' : 'group') as ChatType;
+  const { scopeKey, chatType, network } = viewerOf(event, now);
   return {
     id: `impulse-${randomUUID()}`,
     kind: 'message',
     scopeKey,
     chatType,
-    network: scopeKey.split(':')[0] ?? 'qq',
+    network,
     ...(event.platform ? { adapterId: event.platform } : {}),
     ...(event.messageId ? { messageId: event.messageId } : {}),
     senderId: event.senderId,

@@ -10,6 +10,7 @@ import {
 } from './contracts.ts';
 import { isSchemaFieldValueValid } from './plugin-kit.ts';
 import * as onebotAdapterPlugin from './plugins/adapter-onebot/index.ts';
+import * as telegramAdapterPlugin from './plugins/adapter-telegram/index.ts';
 import * as approvalPlugin from './plugins/approval/index.ts';
 import * as authPlugin from './plugins/auth.ts';
 import * as embedBuiltinPlugin from './plugins/embed-builtin.ts';
@@ -181,6 +182,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
     { name: storageSqlitePlugin.name, schema: storageSqlitePlugin.schema },
     { name: governancePlugin.name, schema: governancePlugin.schema },
     { name: onebotAdapterPlugin.name, schema: onebotAdapterPlugin.schema },
+    { name: telegramAdapterPlugin.name, schema: telegramAdapterPlugin.schema },
     { name: webuiPlugin.name, schema: webuiPlugin.schema },
   ];
   await ctx.plugin(lifecyclePlugin, { dataDir, safeMode, registerSignalHandlers: options.registerSignalHandlers ?? true });
@@ -426,6 +428,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   if (backfill) ctx.provide('embeddingBackfill', backfill);
 
   await ctx.plugin(onebotAdapterPlugin, { ...sanitizeSavedCoreConfig(saved['adapter-onebot']?.config, onebotAdapterPlugin.schema) });
+  await ctx.plugin(telegramAdapterPlugin, { ...sanitizeSavedCoreConfig(saved['adapter-telegram']?.config, telegramAdapterPlugin.schema), dataDir });
   await ctx.plugin(webuiPlugin, {
     ...sanitizeSavedCoreConfig(saved.webui?.config, webuiPlugin.schema),
     rootDir, dataDir,

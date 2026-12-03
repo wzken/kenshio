@@ -195,7 +195,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
           }
           const scopeKey = effect.scopeKey;
           const transportOnly = effect.type === 'message.deliver';
-          const adapterId = transportOnly ? effect.adapterId : undefined;
+          const { adapterId, threadId } = effect;
           // Separate transport messages by explicit adapter and namespace, without truncating caller keys.
           const key = transportOnly
             ? `${TRANSPORT_KEY_PREFIX}${createHash('sha256').update(JSON.stringify([adapterId, effect.idempotencyKey])).digest('hex')}`
@@ -245,6 +245,8 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
               receipt = await options.platform.deliver({
                 scopeKey,
                 ...(adapterId ? { adapterId } : {}),
+                ...(threadId ? { threadId } : {}),
+                ...(!transportOnly && effect.replyToMessageId ? { replyToMessageId: effect.replyToMessageId } : {}),
                 content: effect.content,
                 ...(signal ? { signal } : {}),
               });

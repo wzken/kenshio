@@ -339,7 +339,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     const senderId = event.senderId;
     if (options.governance?.counters) {
       try {
-        const counters = options.governance.counters({ sessionId, ...(senderId ? { senderId } : {}), now: at });
+        const counters = options.governance.counters({ sessionId, scopeKey, ...(senderId ? { senderId } : {}), now: at });
         if (!Number.isFinite(counters.sentThisMinute) || !Number.isFinite(counters.privateMessagesToday)) {
           throw new Error('invalid governance counters');
         }
@@ -354,7 +354,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     }
     const stamps = (localRateWindows.get(sessionId) ?? []).filter((stamp) => at - stamp < 60_000);
     localRateWindows.set(sessionId, stamps);
-    const daily = senderId ? localPrivateDaily.get(senderId) : undefined;
+    const daily = senderId ? localPrivateDaily.get(`${scopeKey.split(':', 1)[0]}:private:${senderId}`) : undefined;
     const privateMessagesToday =
       daily && daily.day === utcDayOf(at) ? daily.count : 0;
     return { sentThisMinute: stamps.length, privateMessagesToday };
@@ -374,8 +374,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     const senderId = event.senderId;
     if (!senderId || event.chatType !== 'private') return;
     const day = utcDayOf(at);
-    const current = localPrivateDaily.get(senderId);
-    localPrivateDaily.set(senderId, {
+    const dailyKey = `${scopeKey.split(':', 1)[0]}:private:${senderId}`;
+    const current = localPrivateDaily.get(dailyKey);
+    localPrivateDaily.set(dailyKey, {
       day,
       count: current && current.day === day ? current.count + 1 : 1,
     });
@@ -463,17 +464,25 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     }
   }
 
-  function knownUser(uid: string): boolean {
+  function knownUser(uid: string, network: string): boolean {
+    if (!/^[A-Za-z0-9_-]+$/.test(network)) return false;
     try {
-      return Boolean(db.prepare('SELECT 1 AS hit FROM member_aliases WHERE uid = ? LIMIT 1').get(uid));
+      return Boolean(db.prepare('SELECT 1 FROM member_aliases WHERE uid = ? AND scope_key GLOB ? LIMIT 1').get(uid, `${network}:group:*`));
     } catch {
       return false;
     }
   }
 
-  async function deliverText(scopeKey: ScopeKey, text: string, signal: AbortSignal): Promise<void> {
+  function replyRoute(event: UnifiedMessageEvent) {
+    return {
+      ...(event.threadId ? { threadId: event.threadId } : {}),
+      ...(event.messageId ? { replyToMessageId: event.messageId } : {}),
+    };
+  }
+
+  async function deliverText(scopeKey: ScopeKey, event: UnifiedMessageEvent, text: string, signal: AbortSignal): Promise<void> {
     if (!text.trim()) return;
-    const receipt = await platform.deliver({ scopeKey, content: { text }, signal });
+    const receipt = await platform.deliver({ scopeKey, ...replyRoute(event), content: { text }, signal });
     if (!receipt.ok) log.warn(`系统提示投递失败: ${receipt.error ?? 'unknown'}`);
     else wakeStateOf(scopeKey).lastBotMessageAt = now();
   }
@@ -774,7 +783,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         impulse,
         config: governanceConfigFor(event, scopeKey),
         state: counters,
-        isKnownUser: impulse.senderId ? knownUser(impulse.senderId) : undefined,
+        isKnownUser: impulse.senderId ? knownUser(impulse.senderId, impulse.network) : undefined,
       }) : { route: 'block' as const, reason: 'governance_counters_unavailable', detail: undefined };
       gates.push({ node: 'governance_gate', allowed: governance.route === 'allow', reason: governance.reason, ...(governance.detail ? { detail: governance.detail } : {}) });
       if (governance.route !== 'allow') {
@@ -798,7 +807,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       enterNode('safety_gate');
       const blockUnsafeInput = async (safety: ReturnType<typeof evaluateSafetyGate>): Promise<void> => {
         gates.push({ node: 'safety_gate', allowed: false, reason: safety.reason });
-        if (safety.reply && !safety.silent) await deliverText(scopeKey, safety.reply, signal);
+        if (safety.reply && !safety.silent) await deliverText(scopeKey, event, safety.reply, signal);
         if (abortTurn()) return;
         enterNode('halt');
         finish(trace(), 'blocked', safety.reason);
@@ -1000,7 +1009,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       if (abortTurn()) return;
       enterNode('slash_bypass_or_reason_loop');
       if (!options.llm) {
-        await deliverText(scopeKey, '我还没接上聊天模型，请先在控制台配置「主力对话」模型。', signal);
+        await deliverText(scopeKey, event, '我还没接上聊天模型，请先在控制台配置「主力对话」模型。', signal);
         if (abortTurn()) return;
         finish(trace(), 'failed', 'llm_unavailable');
         return;
@@ -1041,7 +1050,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }
       if (reason.error) {
         const custom = req.decision.customErrorMessage?.trim() || persona?.errorReply?.trim();
-        await deliverText(scopeKey, custom || '刚才模型那边没接上，要不再说一遍，或者过会儿再叫我？', signal);
+        await deliverText(scopeKey, event, custom || '刚才模型那边没接上，要不再说一遍，或者过会儿再叫我？', signal);
         if (abortTurn()) return;
         finish(trace(), 'failed', reason.error);
         return;
@@ -1123,13 +1132,13 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       enterNode('atomic_commit');
       const effectsBatch: KernelEffect[] = [
         {
-          type: 'reply.send', scopeKey, content: finalContent, impulseId: impulse.id,
+          type: 'reply.send', scopeKey, ...replyRoute(event), content: finalContent, impulseId: impulse.id,
           ...(personaContext.memoryMode === 'persona' ? { personaId: personaContext.personaId } : {}),
         },
       ];
       if (impulse.skipMemory === true) {
         // skipMemory = 不落账本：连回复原子也不写，直接投递（WebChat 测试台默认如此）。
-        const receipt = await platform.deliver({ scopeKey, content: finalContent, signal });
+        const receipt = await platform.deliver({ scopeKey, ...replyRoute(event), content: finalContent, signal });
         outcomes = [{
           effect: effectsBatch[0]!,
           ok: receipt.ok,
@@ -1236,7 +1245,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
                 impulse,
                 config: governanceConfigFor(event, scopeKey),
                 state: counters,
-                isKnownUser: impulse.senderId ? knownUser(impulse.senderId) : undefined,
+                isKnownUser: impulse.senderId ? knownUser(impulse.senderId, impulse.network) : undefined,
               }).route === 'allow';
             };
             if (!canInject() || await pipeline.runGuards(event) || !canInject()) return;

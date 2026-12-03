@@ -47,7 +47,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | GovernanceService | listActive | listActive(): GovernanceActiveSession[]; |
 | GovernanceService | defaultRateLimitPerMin | readonly defaultRateLimitPerMin: number; |
 | GovernanceService | strangerPrivateDailyLimit | readonly strangerPrivateDailyLimit?: number; |
-| GovernanceService | counters | counters?(input: { sessionId: string; senderId?: string; now: number }): GovernanceCounters; |
+| GovernanceService | counters | counters?(input: { sessionId: string; scopeKey: ScopeKey; senderId?: string; now: number }): GovernanceCounters; |
 | JobService | start | start(spec: JobSpec): string; |
 | JobService | list | list(filter?: { owner?: string; status?: JobStatus }): JobInfo[]; |
 | JobService | get | get(id: string): JobInfo \| undefined; |
@@ -235,8 +235,8 @@ ctx.pipeline.registerTool({
 | Deliverable | interface | export interface Deliverable { path: string; title?: string; mime?: string; kind: DeliverableKind; } |
 | DeliverableKind | type | export type DeliverableKind = 'markdown' \| 'code' \| 'image' \| 'table' \| 'file'; |
 | DeliveryReceipt | interface | export interface DeliveryReceipt { ok: boolean; adapterId: string; endpoint: Endpoint; scopeKey: ScopeKey; messageId?: string; /** 本次实际被降级的能力（空数组表示原样投递）。 */ deg |
-| DeliveryRequest | interface | export interface DeliveryRequest { scopeKey: ScopeKey; content: OutboundMessage; signal?: AbortSignal; /** 强制指定适配器；缺省按网络挑一个能力最匹配的。 */ adapterId?: string; /** 期望 |
-| DeliveryTarget | interface | export interface DeliveryTarget { adapterId: string; endpoint: Endpoint; scopeKey: ScopeKey; chatType: ChatType; targetId: string; /** Cancels delivery steps th |
+| DeliveryRequest | interface | export interface DeliveryRequest { scopeKey: ScopeKey; content: OutboundMessage; signal?: AbortSignal; threadId?: string; replyToMessageId?: string; /** 强制指定适配器 |
+| DeliveryTarget | interface | export interface DeliveryTarget { adapterId: string; endpoint: Endpoint; scopeKey: ScopeKey; chatType: ChatType; targetId: string; threadId?: string; /** 原入站消息， |
 | DirectiveInput | interface | export interface DirectiveInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; personaId?: string; directive: FollowupDirective; authorId?: string; |
 | EmbedProfile | interface | export interface EmbedProfile { id: string; modality: 'text' \| 'vision'; /** 实际使用的模型 uid（`endpointId/modelId`）。换同名同维度模型时靠它触发向量重建。 */ modelUid?: string; dim: num |
 | EmbedRequest | interface | export interface EmbedRequest { texts: string[]; kind: 'query' \| 'document'; modality?: 'text' \| 'vision'; signal?: AbortSignal; } |
@@ -246,7 +246,7 @@ ctx.pipeline.registerTool({
 | ForgetClaimInput | interface | export interface ForgetClaimInput { atomId: string; scopeKey: ScopeKey; personaId?: string; /** 可审计原因；写入 SUPERSEDES evidence。 */ reason?: string; now?: number; |
 | ForwardNode | interface | export interface ForwardNode extends RichMessageParts { uin?: string; name?: string; text?: string; images?: string[]; videos?: string[]; } |
 | GovernanceActiveSession | interface | export interface GovernanceActiveSession { sessionId: string; platform: string; chatType: ChatType; groupId?: string; groupName?: string; lastSender?: string; l |
-| GovernanceCounters | interface | export interface GovernanceCounters { /** 该会话最近 60s 内已放行的触发次数。 */ sentThisMinute: number; /** 该发送者当日已放行的陌生私聊回复次数。 */ privateMessagesToday: number; } |
+| GovernanceCounters | interface | export interface GovernanceCounters { /** 该会话最近 60s 内已放行的触发次数。 */ sentThisMinute: number; /** 该网络内该发送者当日已放行的陌生私聊回复次数。 */ privateMessagesToday: number; } |
 | GovernanceRule | interface | export interface GovernanceRule { id?: string; name?: string; sessionId: string; enabled: boolean; mode: 'allow' \| 'deny'; wakeMode: GovernanceWakeMode; rateLim |
 | GovernanceWakeMode | type | export type GovernanceWakeMode = 'inherit' \| 'always' \| 'at_only' \| 'command_only'; |
 | InboundFile | interface | export interface InboundFile { /** 原始文件名；落盘前必须再做 basename/字符清洗。 */ name: string; data?: Uint8Array; mime?: string; } |
@@ -306,7 +306,7 @@ ctx.pipeline.registerTool({
 | PersonaToolMode | type | export type PersonaToolMode = 'all' \| 'selected' \| 'none'; |
 | PipelineRequest | interface | export interface PipelineRequest { event: UnifiedMessageEvent; decision: Decision; contextSlots: Record<string, string>; tools: ToolSpec[]; history: ChatMessage |
 | PipelineRuntimeConfig | interface | export interface PipelineRuntimeConfig { /** 钩子/守卫/回合规则的统一超时（毫秒）。 */ hookTimeoutMs: number; /** 无权限指令是否回一句提示。 */ noPermissionReply: boolean; /** v2 SafetyGate 拦 |
-| PlatformAdapter | interface | export interface PlatformAdapter { readonly id: string; /** 逻辑记忆域：`qq` 或 `web`（不是适配器 ID，也不是 `webchat`）。 */ readonly network: string; /** Bot 自身账号 ID：用于入站防自回环。 * |
+| PlatformAdapter | interface | export interface PlatformAdapter { readonly id: string; /** 逻辑记忆域，例如 `qq`、`web` 或 `telegram`，可与适配器 ID 不同。 */ readonly network: string; /** Bot 自身账号 ID：用于入站防自回环。 |
 | PlatformCapability | type | export type PlatformCapability = \| 'streaming' \| 'quote' \| 'forward' \| 'segmentedReply' \| 'richSegments' \| 'actions'; |
 | PlatformManager | interface | export interface PlatformManager { registerAdapter(adapter: PlatformAdapter): () => void; removeAdapter(adapterId: string): Promise<void>; listAdapters(): reado |
 | PlatformNotice | interface | export interface PlatformNotice { adapterId: string; /** 归一化后的标准类型；未知原始类型统一为 `unknown` 并保留 raw。 */ kind: PlatformNoticeKind; /** 原始 notice_type（诊断用）。 */ rawKind |

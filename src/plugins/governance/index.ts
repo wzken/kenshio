@@ -5,11 +5,14 @@ import {
   type ChatType,
   type Context,
   type GovernanceActiveSession,
+  type GovernanceCounters,
   type GovernanceRule,
   type GovernanceService,
   type PluginConfigSchema,
+  type ScopeKey,
   type UnifiedMessageEvent,
 } from '../../contracts.ts';
+import { scopeKeyOf } from '../../sdk.ts';
 import { CONTINUOUS_CHAT_WINDOW_MS, isStrangerPrivate, MAX_ACTIVE, resolveRule, sanitizeRule, StrangerLimiter } from './policy.ts';
 import { GovernanceStore } from './store.ts';
 import { installSessionTools } from './tools.ts';
@@ -48,6 +51,10 @@ export interface GovernanceConfig {
   strangerNotifyAdmins?: boolean;
   /** 可注入时钟（测试用）；默认 Date.now。 */
   now?: () => number;
+}
+
+function privateSenderKey(scopeKey: ScopeKey, senderId: string): string {
+  return `${scopeKey.split(':', 1)[0]}:private:${senderId}`;
 }
 
 class GovernanceServiceImpl extends Service implements GovernanceService {
@@ -115,13 +122,12 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
    * `GovernanceGate` 的状态源：与守卫共用同一份内存计数（限流窗口 + 陌生私聊
    * 当日计数），只读快照、绝不递增，避免同一条消息被门控与守卫双倍计数。
    */
-  counters(input: { sessionId: string; senderId?: string; now: number }): {
-    sentThisMinute: number;
-    privateMessagesToday: number;
-  } {
+  counters(input: { sessionId: string; scopeKey: ScopeKey; senderId?: string; now: number }): GovernanceCounters {
     const stamps = this.rateWindows.get(input.sessionId) ?? [];
     const sentThisMinute = stamps.filter((t) => input.now - t < 60_000).length;
-    const privateMessagesToday = input.senderId ? this.limiter.countOf(input.senderId, input.now) : 0;
+    const privateMessagesToday = input.senderId
+      ? this.limiter.countOf(privateSenderKey(input.scopeKey, input.senderId), input.now)
+      : 0;
     return { sentThisMinute, privateMessagesToday };
   }
 
@@ -267,13 +273,20 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     if (rule?.mode === 'deny') return false;
 
     if (this.strangerGuardEnabled && isStrangerPrivate(ev)) {
-      if (this.strangerBlockAll) return false;
-      const verdict = this.limiter.note(ev.senderId);
-      this.store.replaceCounters(this.limiter.snapshot());
-      if (!verdict.allowed) {
-        // 通知是旁路动作：不能 await，否则 filter 3s 超时会被流水线当作放行。
-        if (verdict.firstOverflow) void this.notifyAdminOnce(ev, verdict.count).catch(() => {});
-        return false;
+      const scopeKey = scopeKeyOf(ev);
+      const [network = 'unknown'] = scopeKey.split(':', 1);
+      const knownTelegramUser = network === 'telegram' && (this.ownerCtx.get('cognitive')?.privacy.recallScopes(
+        { scopeKey, network, chatType: 'private', uid: ev.senderId }, { memberAliasTtlMs: 0 },
+      ).length ?? 0) > 1;
+      if (!knownTelegramUser) {
+        if (this.strangerBlockAll) return false;
+        const verdict = this.limiter.note(privateSenderKey(scopeKey, ev.senderId), this.now());
+        this.store.replaceCounters(this.limiter.snapshot());
+        if (!verdict.allowed) {
+          // 通知是旁路动作：不能 await，否则 filter 3s 超时会被流水线当作放行。
+          if (verdict.firstOverflow) void this.notifyAdminOnce(ev, verdict.count).catch(() => {});
+          return false;
+        }
       }
     }
 

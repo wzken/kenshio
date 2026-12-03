@@ -235,6 +235,7 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
         let output: SubAgentRunResult | undefined;
         const jobId = jobs.start({
           kind: 'subagent', label, owner: owner.sessionId, ownerScopeKey: owner.scopeKey, ownerAdapterId: owner.adapterId,
+          ...(event.threadId ? { ownerThreadId: event.threadId } : {}),
           maxDurationMs: backgroundTimeoutMs,
           async run(job) {
             const record: BackgroundTaskRecord = row = {
