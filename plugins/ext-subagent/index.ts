@@ -249,6 +249,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     }
     const schemas: ToolSchema[] = [], visible = new Set<string>();
     for (const info of ctx.pipeline.listTools()) {
+      if (info.spec.slashOnly) continue;
       if (isRecursiveTool(info.name) || isRecursiveTool(info.spec.name)) continue;
       if ((background || !privilegedAllowed) && (isPrivilegedTool(info.name) || isPrivilegedTool(info.spec.name))) continue;
       if (info.policy?.enabled === false) continue;

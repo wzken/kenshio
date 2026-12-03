@@ -3,12 +3,14 @@ import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { pluginLogger, type Context, type PluginConfigSchema } from '../../contracts.ts';
 import type { ScopedMediaVault } from '../../runtime/media-vault.ts';
-import { normalizeTelegramMessage, writeTelegramPhoto } from './normalize.ts';
+import { normalizeTelegramMessage, writeTelegramPhoto, type NormalizedTelegramMessage } from './normalize.ts';
 import { createTelegramSender } from './send.ts';
 import { TELEGRAM_API_BASE_URL, TelegramTransport, TelegramTransportError, validateTelegramApiBaseUrl, type TelegramTransportOptions } from './transport.ts';
 
 export const name = 'adapter-telegram';
-export const inject = ['platform', 'ingress'];
+export const inject = ['platform', 'ingress', 'pipeline'];
+
+const MAX_ORDINARY_UPDATES = 64;
 
 export const schema: PluginConfigSchema = {
   title: 'Telegram Bot 适配器',
@@ -106,7 +108,7 @@ export function apply(ctx: Context, config: TelegramConfig) {
     return;
   }
 
-  const { platform, ingress } = ctx;
+  const { platform, ingress, pipeline } = ctx;
   const encodedToken = encodeURIComponent(token);
   const sanitize = (text: string) => text.replaceAll(token, '[redacted]').replaceAll(encodedToken, '[redacted]');
   const dataDir = path.resolve(config.dataDir ?? 'data');
@@ -133,9 +135,56 @@ export function apply(ctx: Context, config: TelegramConfig) {
     },
   });
 
+  const ordinaryQueue: NormalizedTelegramMessage[] = [];
+  let ordinaryWorker: Promise<void> | undefined;
+  let queueFull = false;
+  const onUpdateFailure = () => {
+    if (!transport.signal.aborted) log.warn(new TelegramTransportError('update-handler').message);
+  };
+  const drainOrdinaryQueue = async () => {
+    try {
+      while (!transport.signal.aborted) {
+        const next = ordinaryQueue.shift();
+        if (!next) return;
+        queueFull = false;
+        let photo: Awaited<ReturnType<typeof writeTelegramPhoto>> | undefined;
+        try {
+          if (next.photoFileId && config.downloadMedia !== false) {
+            try {
+              photo = await writeTelegramPhoto(await transport.downloadPhoto(next.photoFileId));
+              next.event.images = [photo.image];
+            } catch {
+              if (!transport.signal.aborted) log.warn('Telegram 入站图片下载失败');
+            }
+          }
+          await ingress.submit(next.event, transport.signal);
+        } catch {
+          onUpdateFailure();
+        } finally {
+          await photo?.cleanup().catch(() => log.warn('Telegram 临时图片清理失败'));
+        }
+      }
+    } finally {
+      ordinaryWorker = undefined;
+    }
+  };
+  const enqueueOrdinaryUpdate = (message: NormalizedTelegramMessage) => {
+    // Keep ordinary updates in order, with one active and up to 63 waiting.
+    // A full queue must not stop polling because a later update may approve the active turn.
+    if (ordinaryQueue.length + (ordinaryWorker ? 1 : 0) >= MAX_ORDINARY_UPDATES) {
+      if (!queueFull) log.warn('Telegram 普通消息处理队列已满，跳过超量消息');
+      queueFull = true;
+      return;
+    }
+    ordinaryQueue.push(message);
+    if (!ordinaryWorker) {
+      ordinaryWorker = drainOrdinaryQueue().catch(onUpdateFailure);
+    }
+  };
   let unregister: (() => void) | undefined;
   const stop = () => {
     transport.dispose();
+    ordinaryQueue.length = 0;
     unregister?.();
     unregister = undefined;
   };
@@ -160,28 +209,23 @@ export function apply(ctx: Context, config: TelegramConfig) {
     async onUpdate(update) {
       if (!status.botId || !status.botUsername) return;
       const raw = (update as { message?: unknown }).message;
-      let photo: Awaited<ReturnType<typeof writeTelegramPhoto>> | undefined;
-      try {
-        const event = await normalizeTelegramMessage({
-          raw, botId: status.botId, botUsername: status.botUsername, sanitize,
-          allowGroups: config.allowGroups, allowedChatIds, isBotMessage: sender.isBotMessage,
-          onPhotoError: () => { if (!transport.signal.aborted) log.warn('Telegram 入站图片下载失败'); },
-          downloadPhoto: config.downloadMedia === false ? undefined : async (fileId) => {
-            photo = await writeTelegramPhoto(await transport.downloadPhoto(fileId));
-            return photo.image;
-          },
-          async reply(route, content) {
-            const receipt = await platform.deliver({
-              adapterId: 'telegram', scopeKey: `telegram:${route.chatType}:${route.chatId}`,
-              threadId: route.threadId, replyToMessageId: route.messageId, signal: transport.signal,
-              content: typeof content === 'string' ? { text: content } : content,
-            });
-            if (!receipt.ok) throw new Error('Telegram 回复投递失败');
-          },
-        });
-        if (event) await ingress.submit(event, transport.signal);
-      } finally {
-        await photo?.cleanup().catch(() => log.warn('Telegram 临时图片清理失败'));
+      const message = normalizeTelegramMessage({
+        raw, botId: status.botId, botUsername: status.botUsername, sanitize,
+        allowGroups: config.allowGroups, allowedChatIds, isBotMessage: sender.isBotMessage,
+        async reply(route, content) {
+          const receipt = await platform.deliver({
+            adapterId: 'telegram', scopeKey: `telegram:${route.chatType}:${route.chatId}`,
+            threadId: route.threadId, replyToMessageId: route.messageId, signal: transport.signal,
+            content: typeof content === 'string' ? { text: content } : content,
+          });
+          if (!receipt.ok) throw new Error('Telegram 回复投递失败');
+        },
+      });
+      if (!message) return;
+      if (pipeline.isSlashOnlyCommand(message.event.text)) {
+        await ingress.submit(message.event, transport.signal, { controlOnly: true });
+      } else {
+        enqueueOrdinaryUpdate(message);
       }
     },
     onError(error, retrying) {
@@ -199,10 +243,10 @@ export function apply(ctx: Context, config: TelegramConfig) {
     fail(safeError(error));
     stop();
   });
-  const shutdown = () => {
+  const shutdown = async () => {
     stop();
     if (status.state !== 'error') status.state = 'stopped';
-    return polling;
+    await Promise.all([polling, ordinaryWorker]);
   };
   ctx.on('bot/before-shutdown', shutdown);
   ctx.effect(() => shutdown);

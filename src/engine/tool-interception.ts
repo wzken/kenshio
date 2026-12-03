@@ -97,6 +97,7 @@ export async function runToolPreHooks(
     if (decision?.kind !== 'ask' || (decision.reason !== undefined && typeof decision.reason !== 'string')) {
       throw new Error('tools/pre-execute 返回无效决策');
     }
+    if (entry.spec.slashOnly) return { deny: '真人控制指令不能发起递归审批' };
     // ask：交给审批 seam；只有 allowed-once 才继续，其余一律拒绝（fail-closed）
     const approval = ctx.get('approval');
     if (!approval) {

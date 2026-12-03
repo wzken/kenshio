@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Context, Service, type PluginManagerService } from '../../contracts.ts';
+import { isDeepStrictEqual } from 'node:util';
+import { Context, Service, type PluginConfigSchema, type PluginManagerService } from '../../contracts.ts';
+import { isSchemaFieldValueValid } from '../../plugin-kit.ts';
 import { writeJsonAtomic } from './auth-session.ts';
 import { cleanupLegacyCopyDirs } from './plugin-cleanup.ts';
 import {
@@ -556,6 +558,73 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         return { reloaded: true, requiresRestart: false };
       }
       return { reloaded: false, requiresRestart: false };
+    });
+  }
+
+  private configTarget(idOrFile: string) {
+    const core = this.coreMetas.find((meta) => meta.name === idOrFile);
+    if (core) return { key: core.name, schema: core.schema, core };
+    const file = this.resolveSafePluginFile(idOrFile);
+    if (!fs.existsSync(path.join(this.pluginsDir, file))) throw new Error('配置目标不可用');
+    const entry = this.ensureEntry(file);
+    return { key: file, schema: entry.schema, entry };
+  }
+
+  private selectConfigFields(schema: PluginConfigSchema | undefined, saved: Record<string, unknown> | undefined, fields: readonly string[]) {
+    if (!schema) throw new Error('配置目标缺少可信 Schema');
+    for (const key of fields) {
+      const field = Object.hasOwn(schema.fields, key) ? schema.fields[key] : undefined;
+      if (!field || (field.type === 'string' && field.secret)) throw new Error('配置字段不可访问');
+    }
+    return Object.fromEntries(fields.filter((key) => saved && Object.hasOwn(saved, key)).map((key) => [key, structuredClone(saved?.[key])]));
+  }
+
+  getConfigFields(idOrFile: string, fields: readonly string[]): Record<string, unknown> {
+    const target = this.configTarget(idOrFile);
+    const saved = target.entry ? this.getSavedConfigForEntry(target.entry) : this.savedConfigs[target.key];
+    return this.selectConfigFields(target.schema, saved?.config, fields);
+  }
+
+  async patchConfigFields(idOrFile: string, patch: Record<string, unknown>, expected: Record<string, unknown>) {
+    const { key } = this.configTarget(idOrFile);
+    const proposed = structuredClone(patch);
+    const previous = structuredClone(expected);
+    const fields = Object.keys(proposed);
+    return this.withFileLock(key, async () => {
+      const { core, entry, schema } = this.configTarget(idOrFile);
+      const saved = entry ? this.getSavedConfigForEntry(entry) : this.savedConfigs[key];
+      if (this.disposed || fields.length === 0 || !schema
+        || !isDeepStrictEqual(this.selectConfigFields(schema, saved?.config, fields), previous)) {
+        throw new Error('配置已变更，请重新发起提案');
+      }
+      for (const field of fields) {
+        if (!isSchemaFieldValueValid(schema.fields[field]!, proposed[field])) throw new Error('配置字段值无效');
+      }
+      const config = { ...saved?.config, ...proposed };
+      const id = entry?.id ?? key;
+      const existing = this.savedConfigs[id];
+      this.savedConfigs[id] = { ...saved, enabled: entry?.enabled ?? true, config };
+      try {
+        this.persistSavedConfigs();
+      } catch (error) {
+        if (existing) this.savedConfigs[id] = existing;
+        else delete this.savedConfigs[id];
+        throw error;
+      }
+      // Persistence succeeded. Report activation separately if reload fails.
+      try {
+        if (core?.hotReload) {
+          core.hotReload(config);
+          return { reloaded: true, requiresRestart: false };
+        }
+        if (entry?.enabled) {
+          await this.reloadUnlocked(entry.file);
+          return { reloaded: true, requiresRestart: false };
+        }
+      } catch {
+        return { reloaded: false, requiresRestart: true };
+      }
+      return { reloaded: false, requiresRestart: Boolean(core) };
     });
   }
 

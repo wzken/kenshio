@@ -75,6 +75,7 @@ const STATIC_MIME: Record<string, string> = {
 
 const AUTH_DISABLED_SENSITIVE_READS: readonly RegExp[] = [
   /^\/api\/adapters\/telegram\/status$/,
+  /^\/api\/approvals$/,
   /^\/api\/ext\/ext-maintenance\/backups\/[^/]+$/,
   /^\/api\/ext\/ext-maintenance\/diagnostics$/,
   /^\/api\/ext\/ext-knowledge-base\/(?:test-)?search$/,

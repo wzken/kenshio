@@ -409,6 +409,8 @@ export interface UnifiedMessageEvent {
   segments?: MessageSegment[];
   raw?: unknown;
   synthetic?: boolean;
+  /** Set by the trusted ingress adapter for authenticated human input carried as a synthetic event. */
+  humanInput?: true;
   skipMemory?: boolean;
   onProgress?: (ev: ProgressEvent) => void;
   reply(content: ReplyContent): Promise<void>;
@@ -586,6 +588,8 @@ export interface ToolCallContext {
 }
 export interface ToolSpec<A = Record<string, unknown>> extends ToolSchema {
   slashCommand?: string;
+  /** Human input through handleControl only. Tool policies cannot expose it to the model. */
+  slashOnly?: boolean;
   triggers?: string[];
   scope?: 'all' | 'group' | 'private';
   adminOnly?: boolean;
@@ -678,6 +682,11 @@ export interface ApprovalRequest {
 }
 /** 应答者：返回 `allowed-once` 才算同意；其余（含抛错）都按拒绝处理。 */
 export type ApprovalAnswerer = (request: ApprovalRequest) => Promise<ApprovalOutcome> | ApprovalOutcome;
+export interface ApprovalDiffEntry {
+  readonly field: string;
+  readonly before: unknown;
+  readonly after: unknown;
+}
 export interface PendingApproval {
   requestId: string;
   action: string;
@@ -686,14 +695,50 @@ export interface PendingApproval {
   sessionId?: string;
   requesterId?: string;
   createdAt: number;
+  kind?: 'blocking' | 'proposal';
+  category?: string;
+  expiresAt?: number;
+  diff?: readonly ApprovalDiffEntry[];
 }
+export interface ApprovalProposalApplication {
+  applied: boolean;
+  summary?: string;
+  requiresRestart?: boolean;
+  error?: string;
+}
+export interface ApprovalProposalInput {
+  action: string;
+  summary: string;
+  category?: string;
+  sessionId?: string;
+  requesterId?: string;
+  /** Defaults to five minutes and is capped at fifteen minutes. */
+  ttlMs?: number;
+  diff?: readonly ApprovalDiffEntry[];
+  onApprove(): ApprovalProposalApplication | Promise<ApprovalProposalApplication>;
+}
+export type ApprovalProposalRegistration =
+  | { ok: true; requestId: string; expiresAt: number }
+  | { ok: false; error: string };
+export type ApprovalDecisionResult = {
+  ok: boolean;
+  allow: boolean;
+  kind?: 'blocking' | 'proposal';
+  applied?: boolean;
+  summary?: string;
+  requiresRestart?: boolean;
+  error?: string;
+};
 export interface ApprovalService {
   /** 发起一次审批；结果闭合且 fail-closed。 */
   request(req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalOutcome>;
   /** 当前等待人工决策的审批（WebUI 审批卡片/命令使用） */
   listPending(): PendingApproval[];
-  /** 由人工/外部通道裁决；返回是否命中在途请求。 */
+  /** 注册非阻塞提案，仅在人工批准之后执行回调。 */
+  registerProposal(input: ApprovalProposalInput): ApprovalProposalRegistration;
+  /** 由人工/外部通道裁决；返回是否认领请求。需要执行结果时使用 decideWithResult。 */
   decide(requestId: string, allow: boolean, reason?: string): boolean;
+  decideWithResult(requestId: string, allow: boolean, reason?: string): Promise<ApprovalDecisionResult>;
   /** 注册应答者（UI、QQ 确认码、自动化桥都可挂），返回注销函数 */
   registerAnswerer(answerer: ApprovalAnswerer, priority?: number): () => void;
   /** 按会话读取策略：ask（默认）/ never（无人值守，一律拒绝） */
@@ -934,6 +979,8 @@ export interface PipelineService {
   setToolPolicy(name: string, policy: ToolPolicy | null): void;
 
   // ---- v2 主线复用的控制面（不跑 LLM 主流程）----
+  /** Match a registered human-only slash command before an adapter's ordinary turn queue. */
+  isSlashOnlyCommand(text: string): boolean;
   /**
    * 0-token 控制面：SafetyGate → 斜杠直通。
    * 返回 true 表示该事件已被消费（调用方不得再进状态图）。
@@ -1117,6 +1164,10 @@ export interface PluginManagerService {
   setEnabled(file: string, on: boolean): Promise<void>;
   snapshot(file: string): Promise<string>;
   rollback(file: string, ts?: string): Promise<void>;
+  /** 读取指定的非密钥 Schema 字段，未保存的字段省略。 */
+  getConfigFields(idOrFile: string, fields: readonly string[]): Record<string, unknown>;
+  /** 在保存锁内比较已批准字段的旧值，仅合并本次变更。 */
+  patchConfigFields(idOrFile: string, patch: Record<string, unknown>, expected: Record<string, unknown>): Promise<{ reloaded: boolean; requiresRestart: boolean }>;
 }
 export interface AuthService {
   isAdmin(event: UnifiedMessageEvent): boolean;
@@ -1210,7 +1261,7 @@ declare module '@deepseek-ai/cordis' {
       requestId: string;
       outcome: ApprovalOutcome;
       action: string;
-      /** 人工拒绝/批准时填写的原因，原样进入审计事件。 */
+      /** 人工拒绝/批准时填写的原因，脱敏后进入审计事件。 */
       reason?: string;
     }): void;
     /**

@@ -1030,11 +1030,12 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
       );
 
       await new Promise((r) => setTimeout(r, 80));
-      return observed.map((ev) => `${ev.senderId}:${ev.text}`);
+      return observed.map(({ senderId, text, synthetic }) => ({ senderId, text, synthetic }));
     };
 
-    expect(await runScenario(false)).toEqual(['20002:user hello']);
-    expect(await runScenario(true)).toEqual(['10000:bot echo', '20002:user hello']);
+    const user = { senderId: '20002', text: 'user hello', synthetic: undefined };
+    expect(await runScenario(false)).toEqual([user]);
+    expect(await runScenario(true)).toEqual([{ senderId: '10000', text: 'bot echo', synthetic: true }, user]);
   });
 
   it('builds rich outbound segments (face/record/file/json/share) and keeps them inside forward nodes', () => {

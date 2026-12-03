@@ -1,7 +1,6 @@
 import type http from 'node:http';
 import type { ApiContext } from './api-routes.ts';
-import { readJsonBody, safeDecodeURIComponent, sendJson } from './http-utils.ts';
-import { sendBodyError } from './ext-routes.ts';
+import { HttpStatusError, PayloadTooLargeError, readJsonBody, safeDecodeURIComponent, sendJson } from './http-utils.ts';
 
 /**
  * 审批的 HTTP 面：`GET /api/approvals`（待决策列表）与
@@ -37,14 +36,20 @@ export async function handleApprovalRoutes(
       sendJson(res, 400, { error: 'Malformed URL encoding in approval id' });
       return true;
     }
+    let body: Record<string, unknown>;
     try {
-      const body = (await readJsonBody(req)) as { allow?: unknown; reason?: unknown };
-      const allow = body?.allow === true;
-      const reason = typeof body?.reason === 'string' ? body.reason.slice(0, 200) : undefined;
-      sendJson(res, 200, { ok: approval.decide(id, allow, reason), allow });
-    } catch (err) {
-      sendBodyError(res, err);
+      body = await readJsonBody(req);
+    } catch (error) {
+      const status = error instanceof PayloadTooLargeError || error instanceof HttpStatusError ? error.status : 400;
+      sendJson(res, status, { ok: false, error: 'Invalid approval request body' });
+      return true;
     }
+    if (typeof body.allow !== 'boolean') {
+      sendJson(res, 400, { ok: false, error: 'allow must be a boolean' });
+      return true;
+    }
+    const reason = typeof body.reason === 'string' ? body.reason : undefined;
+    sendJson(res, 200, await approval.decideWithResult(id, body.allow, reason));
     return true;
   }
 

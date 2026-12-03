@@ -27,7 +27,7 @@ import type {
   UnifiedImpulse,
   Visibility,
 } from '../../contracts.ts';
-import { normalizeProactiveConfig } from '../../contracts.ts';
+import { createProactiveConfigStore } from '../../ledger/proactive-config.ts';
 import { createPersonaStore } from '../../ledger/personas.ts';
 import { createPersonaResolver, personaContextOf } from '../persona-resolve.ts';
 import { createPrivacyWall } from '../../ledger/privacy.ts';
@@ -260,7 +260,8 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? DEFAULT_MAX_PROACTIVE_ATTEMPTS));
   const sendingTimeoutMs = Math.max(1_000, Math.floor(options.sendingTimeoutMs ?? DEFAULT_SENDING_TIMEOUT_MS));
   const maxDirectives = Math.max(1, Math.floor(options.maxDirectivesPerTick ?? 200));
-  const defaultConfig = normalizeProactiveConfig(options.config ?? {});
+  const configStore = createProactiveConfigStore(db, options.config);
+  const { defaultConfig } = configStore;
 
   const selectDue = db.prepare(
     `SELECT id, scope_key, persona_id, visibility, directive_json FROM atoms
@@ -350,15 +351,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   }
 
   function scopeConfig(scopeKey: ScopeKey): ProactiveConfig {
-    const row = db
-      .prepare('SELECT config_json FROM proactive_config WHERE scope_key = ?')
-      .get(scopeKey) as { config_json: string } | undefined;
-    if (!row) return defaultConfig;
-    try {
-      return normalizeProactiveConfig(JSON.parse(row.config_json), defaultConfig);
-    } catch {
-      return defaultConfig;
-    }
+    return configStore.get(scopeKey).effective;
   }
 
   function lastBotAtomAt(scopeKey: ScopeKey, personaContext: PersonaContext): number | undefined {

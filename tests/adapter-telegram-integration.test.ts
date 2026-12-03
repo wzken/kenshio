@@ -66,7 +66,9 @@ it('runs a real Telegram turn and replies to the original forum topic', async ()
   };
   await harness.ctx.plugin(telegram, { enabled: true, botToken: TOKEN, apiBaseUrl: API, replyWithQuote: true, fetch: fetchBot });
   await vi.waitFor(() => expect(pollSignal).toBeDefined());
-  expect(messages).toEqual([expect.objectContaining({ chat_id: -1001234567890, message_thread_id: 42, reply_parameters: { message_id: 71 } })]);
+  await vi.waitFor(() => expect(messages).toEqual([
+    expect.objectContaining({ chat_id: -1001234567890, message_thread_id: 42, reply_parameters: { message_id: 71 } }),
+  ]));
   expect(atomRows(harness.db, 'telegram:group:-1001234567890')).toEqual(expect.arrayContaining([
     expect.objectContaining({ content: '你好 @wave_test_bot [redacted]' }),
   ]));
@@ -75,6 +77,69 @@ it('runs a real Telegram turn and replies to the original forum topic', async ()
   expect(pollSignal?.aborted).toBe(true);
   expect(harness.ctx.telegramAdapter.status().state).toBe('stopped');
   expect(harness.platform.listAdapters().map((adapter) => adapter.id)).not.toContain('telegram');
+});
+
+it('polls past a full ordinary-message queue to authorize the waiting turn in the same Telegram chat', async () => {
+  const harness = await createLiveHarness({ admins: [{ platform: 'telegram', uid: '2' }] });
+  cleanups.push(() => harness.close());
+  const sessionId = 'telegram:group:-1001234567890';
+  const sent: { text: string; reply_parameters?: { message_id: number } }[] = [];
+  let outcome: string | undefined;
+  let announcePending!: (id: string) => void;
+  const pending = new Promise<string>((resolve) => { announcePending = resolve; });
+  harness.ctx.pipeline.registerTool({
+    name: 'wait_telegram_approval', description: 'Wait for a Telegram chat approval', resident: true, parameters: { type: 'object' },
+    async execute(_args, call) {
+      outcome = await harness.ctx.approval.request({
+        action: 'telegram-approval-test', summary: 'Confirm the Telegram operation', sessionId,
+        requesterId: '2', waitForHuman: true, timeoutMs: 5_000, onPending: announcePending,
+      }, call.signal);
+      return outcome;
+    },
+  });
+  harness.llm.controller.toolCallsQueue.push([{ id: 'tg-wait', name: 'wait_telegram_approval', args: {} }]);
+  function update(id: number, text: string, senderId = 2) {
+    return { update_id: id, message: {
+      message_id: id, from: { id: senderId, first_name: 'Telegram User' },
+      chat: { id: -1001234567890, type: 'supergroup' }, text,
+    } };
+  }
+  let deniedWhilePending = false;
+  let pollCount = 0;
+  const fetchBot: typeof fetch = async (input, init) => {
+    const method = new URL(String(input)).pathname.split('/').pop();
+    if (method === 'getMe') return ok(identity);
+    if (method === 'getUpdates') {
+      pollCount += 1;
+      if (pollCount === 1) return ok([update(1, '执行 Telegram 操作 @wave_test_bot')]);
+      if (pollCount === 2) {
+        const requestId = await pending;
+        const ordinary = Array.from({ length: 64 }, (_, index) => update(2 + index, `排队 ${index}`));
+        return ok([...ordinary, update(66, `/approve@wave_test_bot ${requestId}`, 3)]);
+      }
+      if (pollCount === 3) {
+        const requestId = await pending;
+        deniedWhilePending = harness.ctx.approval.listPending().some((item) => item.requestId === requestId);
+        return ok([update(67, `/approve@wave_test_bot ${requestId}`)]);
+      }
+      const signal = init?.signal;
+      return new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    }
+    if (method === 'sendMessage') {
+      sent.push(JSON.parse(String(init?.body)) as (typeof sent)[number]);
+      return ok({ message_id: 1_000 + sent.length });
+    }
+    throw new Error('unexpected Telegram method');
+  };
+  await harness.ctx.plugin(telegram, { enabled: true, botToken: TOKEN, apiBaseUrl: API, replyWithQuote: true, fetch: fetchBot });
+  await vi.waitFor(() => expect(outcome).toBe('allowed-once'));
+  expect(deniedWhilePending).toBe(true);
+  await vi.waitFor(() => expect(sent).toEqual(expect.arrayContaining([
+    expect.objectContaining({ text: expect.stringContaining('管理员'), reply_parameters: { message_id: 66 } }),
+    expect.objectContaining({ text: expect.stringContaining('批准'), reply_parameters: { message_id: 67 } }),
+  ])));
+  await vi.waitFor(() => expect(atomRows(harness.db, sessionId).some((row) => row.content === '排队 62')).toBe(true));
+  expect(atomRows(harness.db, sessionId).some((row) => row.content === '排队 63' || row.content.startsWith('/approve'))).toBe(false);
 });
 
 it('publishes a sanitized fatal status and unregisters after an unauthorized poll', async () => {

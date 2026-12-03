@@ -13,6 +13,12 @@ import { cn } from '../lib/utils';
 import type { PendingApproval } from '../types';
 
 const ACTION_LABELS: Record<string, string> = {
+  config_propose_change: '对话配置提案',
+  'chat_config:proactive': '主动互动配置',
+  'chat_config:persona_memory': '角色记忆模式',
+  'chat_config:pipeline': '流水线热调参数',
+  'chat_config:subagent': '子代理后台委托',
+  memory_supersede: '记忆覆写确认',
   persona_evolve_decide: '人格演化审批',
   persona_evolve_propose: '人格演化提议',
   qq_send: 'QQ 消息发送',
@@ -26,8 +32,31 @@ const ACTION_LABELS: Record<string, string> = {
   send_private_msg: '发送私聊消息',
 };
 
-function actionLabel(action: string): string {
-  return ACTION_LABELS[action] ?? '需要人工确认的操作';
+function actionLabel(action: string, category?: string): string {
+  if (ACTION_LABELS[action]) return ACTION_LABELS[action];
+  if (category === 'chat_config') return '对话配置提案';
+  return '需要人工确认的操作';
+}
+
+function formatDiffValue(value: unknown): string {
+  if (value === undefined) return '（未设置）';
+  if (value === null) return 'null';
+  if (typeof value === 'boolean') return value ? '开启' : '关闭';
+  if (typeof value === 'string') return value || '（空）';
+  if (typeof value === 'number') return String(value);
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function formatRemainingTtl(expiresAt?: number): string | null {
+  if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) return null;
+  const leftSec = Math.ceil((expiresAt - Date.now()) / 1000);
+  if (leftSec <= 0) return '即将过期';
+  if (leftSec < 60) return `剩余 ${leftSec} 秒`;
+  return `剩余 ${Math.ceil(leftSec / 60)} 分钟`;
 }
 
 export interface ApprovalsViewProps {
@@ -92,7 +121,7 @@ export function ApprovalsView({
               )}
             </h1>
             <p className="mt-1 text-[12.5px] text-zinc-500 dark:text-zinc-400">
-              高危操作会先停在这里，等你批准或拒绝后才执行。列表每 5 秒自动刷新。
+              高危操作与对话配置提案会先停在这里，也支持在聊天内直接发 /approve 或 /reject 处理。
             </p>
           </div>
           <Button
@@ -123,13 +152,15 @@ export function ApprovalsView({
             <div className="py-8">
               <p className="text-[13px] text-zinc-600 dark:text-zinc-300">当前没有待审批事项</p>
               <p className="mt-1 text-[12.5px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                人格修订、群管动作等不可逆操作会在这里等你批准或拒绝。没有待办说明一切正常。
+                人格修订、群管动作与管理员在聊天中发起的配置变更提案都会在这里等待确认；没有待办说明一切正常。
               </p>
             </div>
           )}
 
           {approvals.map((item) => {
             const deciding = decidingId === item.requestId;
+            const isProposal = item.kind === 'proposal';
+            const ttlText = formatRemainingTtl(item.expiresAt);
             return (
               <div
                 key={item.requestId}
@@ -139,13 +170,25 @@ export function ApprovalsView({
                 )}
               >
                 <div className="flex flex-wrap items-center gap-2">
-                  <Badge variant="warning" size="xs" title={item.action ? `原始动作：${item.action}` : '原始动作未记录'}>
-                    {actionLabel(item.action || '')}
+                  <Badge
+                    variant={isProposal ? 'info' : 'warning'}
+                    size="xs"
+                    title={item.action ? `原始动作：${item.action}` : '原始动作未记录'}
+                  >
+                    {actionLabel(item.action || '', item.category)}
                   </Badge>
+                  <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[11px] text-zinc-600 dark:bg-white/[0.08] dark:text-zinc-300">
+                    {item.requestId}
+                  </span>
                   <span className="flex items-center gap-1 text-[12px] text-zinc-400">
                     <Clock className="size-3" />
                     {formatApprovalTime(item.createdAt)}
                   </span>
+                  {ttlText && (
+                    <span className="text-[12px] text-amber-600 dark:text-amber-400">
+                      {ttlText}
+                    </span>
+                  )}
                   {item.sessionId && (
                     <span className="truncate text-[12px] text-zinc-400">
                       <span title={item.sessionId}>会话 {item.sessionId.length > 18 ? `${item.sessionId.slice(0, 18)}…` : item.sessionId}</span>
@@ -155,6 +198,32 @@ export function ApprovalsView({
                 <p className="text-sm leading-relaxed text-zinc-800 dark:text-zinc-100">
                   {item.summary || '（该审批没有填写说明，批准前请先核对来源）'}
                 </p>
+                {item.diff && item.diff.length > 0 && (
+                  <div className="overflow-x-auto rounded-lg border border-black/[0.07] bg-zinc-50/80 dark:border-white/[0.08] dark:bg-black/20">
+                    <table className="w-full min-w-[260px] border-collapse text-left text-[12px]">
+                      <thead>
+                        <tr className="border-b border-black/[0.06] text-zinc-400 dark:border-white/[0.06]">
+                          <th className="px-2.5 py-1.5 font-medium">配置项</th>
+                          <th className="px-2.5 py-1.5 font-medium">原值</th>
+                          <th className="px-2.5 py-1.5 font-medium">新值</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.05]">
+                        {item.diff.map((row) => (
+                          <tr key={row.field}>
+                            <td className="px-2.5 py-1.5 font-mono text-zinc-700 dark:text-zinc-200">{row.field}</td>
+                            <td className="px-2.5 py-1.5 font-mono text-rose-600/85 line-through dark:text-rose-400/85">
+                              {formatDiffValue(row.before)}
+                            </td>
+                            <td className="px-2.5 py-1.5 font-mono font-medium text-emerald-700 dark:text-emerald-400">
+                              {formatDiffValue(row.after)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
                 <div className="flex flex-wrap items-center justify-end gap-2">
                   <Button
                     variant="destructive"
@@ -163,7 +232,7 @@ export function ApprovalsView({
                     onClick={() => onDecide(item.requestId, false)}
                   >
                     <XCircle className="size-3.5" />
-                    拒绝并中止
+                    {isProposal ? '拒绝变更' : '拒绝并中止'}
                   </Button>
                   <Button
                     variant="success"
@@ -172,7 +241,7 @@ export function ApprovalsView({
                     onClick={() => onDecide(item.requestId, true)}
                   >
                     <CheckCircle2 className="size-3.5" />
-                    批准一次
+                    {isProposal ? '批准并应用' : '批准一次'}
                   </Button>
                 </div>
               </div>

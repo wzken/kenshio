@@ -3,8 +3,8 @@ import type { ActionCard, ActionCardAction } from '../contracts.ts';
 /**
  * WebChat `action-card` fenced block 的服务端闸门。
  *
- * 模型只能声明两种动作：`prompt`（点击后预填/发送文本）与 `navigate`（跳转应用内
- * 白名单 Studio 路由）。卡片解析失败或包含未知动作/路由时，整块降级为普通 `json`
+ * 支持发送文本、跳转白名单 Studio 路由以及通过鉴权接口裁决审批。
+ * 卡片解析失败或包含未知动作/路由时，整块降级为普通 `json`
  * 代码块，前端不会得到可点击按钮，因此点击前不存在任何副作用。
  */
 
@@ -64,6 +64,11 @@ function parseAction(value: unknown): ActionCardAction | undefined {
     const route = normalizeActionCardRoute(value.route);
     if (!route) return undefined;
     return { label, kind: 'navigate', route };
+  }
+  if (value.kind === 'approval' && typeof value.requestId === 'string'
+    && /^(?:apr|cfg)-[a-f0-9]{6,16}$/.test(value.requestId)
+    && typeof value.allow === 'boolean') {
+    return { label, kind: 'approval', requestId: value.requestId, allow: value.allow };
   }
   return undefined;
 }

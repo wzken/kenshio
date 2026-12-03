@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { Check, Copy } from 'lucide-react';
+import type { ApprovalDecisionResult, PendingApproval } from '../types';
 import { ActionCardBlock, parseActionCard } from './ActionCardBlock';
 
 function renderInline(line: string, keyPrefix: string): React.ReactNode[] {
@@ -99,10 +100,23 @@ export interface MarkdownTextProps {
   text: string;
   onPrompt?: (prompt: string) => void;
   onNavigate?: (route: string) => void;
+  approvals?: PendingApproval[];
+  decidingApprovalId?: string | null;
+  onDecideApproval?: (requestId: string, allow: boolean) => Promise<ApprovalDecisionResult | undefined>;
+  onRefreshApprovals?: () => void;
   actionsDisabled?: boolean;
 }
 
-export function MarkdownText({ text, onPrompt, onNavigate, actionsDisabled }: MarkdownTextProps) {
+export function MarkdownText({
+  text,
+  onPrompt,
+  onNavigate,
+  approvals,
+  decidingApprovalId,
+  onDecideApproval,
+  onRefreshApprovals,
+  actionsDisabled,
+}: MarkdownTextProps) {
   const blocks = React.useMemo(() => {
     const out: Array<
       { type: 'text'; content: string } | { type: 'code'; lang: string; content: string }
@@ -130,6 +144,10 @@ export function MarkdownText({ text, onPrompt, onNavigate, actionsDisabled }: Ma
                 raw={block.content}
                 onPrompt={onPrompt}
                 onNavigate={onNavigate}
+                approvals={approvals}
+                decidingApprovalId={decidingApprovalId}
+                onDecideApproval={onDecideApproval}
+                onRefreshApprovals={onRefreshApprovals}
                 disabled={actionsDisabled}
               />
             );

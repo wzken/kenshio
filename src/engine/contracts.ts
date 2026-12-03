@@ -93,7 +93,8 @@ export type IngressResult =
   | { kind: 'turn'; result: TurnJobResult };
 
 export interface TurnIngress {
-  submit(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<IngressResult>;
+  /** `controlOnly` rejects the event if the control handler did not consume it. */
+  submit(event: UnifiedMessageEvent, signal?: AbortSignal, options?: { controlOnly?: boolean }): Promise<IngressResult>;
   /** 由 `platform.onInbound` 注册，仅供 PlatformManager 在通过校验后调用。 */
   deliver(inbound: InboundMessage): Promise<void>;
 }

@@ -216,9 +216,10 @@ export class ToolRegistry {
       entry,
       enabled: policy?.enabled ?? true,
       scope: policy?.scope ?? entry.spec.scope ?? 'all',
-      adminOnly: policy?.adminOnly ?? entry.spec.adminOnly ?? false,
-      triggers: policy?.triggers ?? entry.spec.triggers ?? [],
-      resident: policy?.resident ?? entry.spec.resident ?? false,
+      adminOnly: entry.spec.slashOnly && entry.spec.adminOnly === true
+        ? true : policy?.adminOnly ?? entry.spec.adminOnly ?? false,
+      triggers: entry.spec.slashOnly ? [] : policy?.triggers ?? entry.spec.triggers ?? [],
+      resident: entry.spec.slashOnly ? false : policy?.resident ?? entry.spec.resident ?? false,
       timeoutMs,
       slashCommand: slashAlias ?? entry.defaultSlash,
     };
@@ -276,7 +277,7 @@ export class ToolRegistry {
 
     for (const entry of this.entries) {
       const view = this.resolveView(entry);
-      if (!view.enabled) {
+      if (!view.enabled || entry.spec.slashOnly) {
         droppedTools++;
         continue;
       }

@@ -35,7 +35,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | :--- | :--- | :--- |
 | ApprovalService | request | request(req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalOutcome>; |
 | ApprovalService | listPending | listPending(): PendingApproval[]; |
+| ApprovalService | registerProposal | registerProposal(input: ApprovalProposalInput): ApprovalProposalRegistration; |
 | ApprovalService | decide | decide(requestId: string, allow: boolean, reason?: string): boolean; |
+| ApprovalService | decideWithResult | decideWithResult(requestId: string, allow: boolean, reason?: string): Promise<ApprovalDecisionResult>; |
 | ApprovalService | registerAnswerer | registerAnswerer(answerer: ApprovalAnswerer, priority?: number): () => void; |
 | ApprovalService | effectivePolicy | effectivePolicy(sessionId?: string): ApprovalPolicy; |
 | ApprovalService | setPolicy | setPolicy(sessionId: string, policy: ApprovalPolicy): void; |
@@ -73,6 +75,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | PipelineService | invokeTool | invokeTool(name: string, args: unknown, event?: UnifiedMessageEvent, signal?: AbortSignal): Promise<string \| ReplyContent>; |
 | PipelineService | listTools | listTools(): ToolInfo[]; |
 | PipelineService | setToolPolicy | setToolPolicy(name: string, policy: ToolPolicy \| null): void; |
+| PipelineService | isSlashOnlyCommand | isSlashOnlyCommand(text: string): boolean; |
 | PipelineService | handleControl | handleControl(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<boolean>; |
 | PipelineService | getSafetyPolicy | getSafetyPolicy?(): { blockedWords: readonly string[]; replyText: string }; |
 | PipelineService | getConfig | getConfig?(): PipelineRuntimeConfig; |
@@ -87,6 +90,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | PluginManagerService | setEnabled | setEnabled(file: string, on: boolean): Promise<void>; |
 | PluginManagerService | snapshot | snapshot(file: string): Promise<string>; |
 | PluginManagerService | rollback | rollback(file: string, ts?: string): Promise<void>; |
+| PluginManagerService | getConfigFields | getConfigFields(idOrFile: string, fields: readonly string[]): Record<string, unknown>; |
+| PluginManagerService | patchConfigFields | patchConfigFields(idOrFile: string, patch: Record<string, unknown>, expected: Record<string, unknown>): Promise<{ reloaded: boolean; requiresRestart: boolean }> |
 | StorageService | db | db: Database; |
 | StorageService | dataDir | readonly dataDir: string; |
 | StorageService | vecAvailable | readonly vecAvailable: boolean; |
@@ -130,7 +135,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | plugin/reloaded | 'plugin/reloaded'(file: string): void; |
 | log/entry | 'log/entry'(entry: { level: LogLevel; plugin: string; message: string; ts: number }): void; |
 | approval/asked | 'approval/asked'(request: ApprovalRequest & { requestId: string }): void; |
-| approval/decided | 'approval/decided'(result: { requestId: string; outcome: ApprovalOutcome; action: string; /** 人工拒绝/批准时填写的原因，原样进入审计事件。 */ reason?: string; }): void; |
+| approval/decided | 'approval/decided'(result: { requestId: string; outcome: ApprovalOutcome; action: string; /** 人工拒绝/批准时填写的原因，脱敏后进入审计事件。 */ reason?: string; }): void; |
 | tools/pre-execute | 'tools/pre-execute'(exec: ToolExecution): ToolDecision \| undefined \| Promise<ToolDecision \| undefined>; |
 | tools/guard | 'tools/guard'(exec: ToolExecution): { deny: string } \| void; |
 | tools/settled | 'tools/settled'(completion: ToolCompletion): void; |
@@ -211,12 +216,17 @@ ctx.pipeline.registerTool({
 | PluginJsonStoreOptions | interface | export interface PluginJsonStoreOptions<T> { /** 文件不存在或内容不可用时返回的新值；每次都会重新调用并做深拷贝。 */ defaultValue: () => T; /** 可选的结构校验；失败时退回 `defaultValue()`。 */ validate?: (v |
 | RankedCandidate | interface | export interface RankedCandidate { id: number; score?: number; } |
 | ActionCard | interface | export interface ActionCard { title: string; description?: string; actions: ActionCardAction[]; } |
-| ActionCardAction | type | export type ActionCardAction = \| { label: string; kind: 'prompt'; prompt: string } \| { label: string; kind: 'navigate'; route: string }; |
+| ActionCardAction | type | export type ActionCardAction = \| { label: string; kind: 'prompt'; prompt: string } \| { label: string; kind: 'navigate'; route: string } \| { label: string; kind: |
 | ActorJobResult | interface | export interface ActorJobResult { ids: readonly string[]; status: ActorJobStatus; error?: string; startedAt: number; finishedAt: number; } |
 | AdapterCapabilities | interface | export interface AdapterCapabilities { streaming: boolean; quote: boolean; forward: boolean; segmentedReply: boolean; richSegments: boolean; /** 适配器支持的原始动作白名单（c |
 | ApprovalAnswerer | type | export type ApprovalAnswerer = (request: ApprovalRequest) => Promise<ApprovalOutcome> \| ApprovalOutcome; |
+| ApprovalDecisionResult | type | export type ApprovalDecisionResult = { ok: boolean; allow: boolean; kind?: 'blocking' \| 'proposal'; applied?: boolean; summary?: string; requiresRestart?: boole |
+| ApprovalDiffEntry | interface | export interface ApprovalDiffEntry { readonly field: string; readonly before: unknown; readonly after: unknown; } |
 | ApprovalOutcome | type | export type ApprovalOutcome = 'allowed-once' \| 'rejected' \| 'cancelled' \| 'unavailable'; |
 | ApprovalPolicy | type | export type ApprovalPolicy = 'ask' \| 'never'; |
+| ApprovalProposalApplication | interface | export interface ApprovalProposalApplication { applied: boolean; summary?: string; requiresRestart?: boolean; error?: string; } |
+| ApprovalProposalInput | interface | export interface ApprovalProposalInput { action: string; summary: string; category?: string; sessionId?: string; requesterId?: string; /** Defaults to five minu |
+| ApprovalProposalRegistration | type | export type ApprovalProposalRegistration = \| { ok: true; requestId: string; expiresAt: number } \| { ok: false; error: string }; |
 | ApprovalRequest | interface | export interface ApprovalRequest { /** 请求来源（工具名、操作名），用于审计与人读 */ readonly action: string; /** 面向审批人的简要说明 */ readonly summary: string; /** 结构化参数（会被截断/序列化后展示），不要放密 |
 | AtomKind | type | export type AtomKind = 'utterance' \| 'claim' \| 'directive'; |
 | AtomRecord | interface | export interface AtomRecord { /** 全局单调递增序号（SQLite AUTOINCREMENT），同时是 FTS/vec 的 rowid。 */ seq: number; id: string; kind: AtomKind; scopeKey: ScopeKey; visibility |
@@ -334,7 +344,7 @@ ctx.pipeline.registerTool({
 | ToolPolicy | type | export type ToolPolicy = Partial< Pick<ToolSpec, 'scope' \| 'adminOnly' \| 'triggers' \| 'resident' \| 'timeoutMs'> > & { enabled?: boolean; slashAlias?: string; }; |
 | ToolResultDecision | type | export type ToolResultDecision = \| { kind: 'accept' } \| { kind: 'block'; feedback: string }; |
 | ToolSchema | interface | export interface ToolSchema { name: string; description: string; parameters: JsonSchema; } |
-| ToolSpec | interface | export interface ToolSpec<A = Record<string, unknown>> extends ToolSchema { slashCommand?: string; triggers?: string[]; scope?: 'all' \| 'group' \| 'private'; adm |
+| ToolSpec | interface | export interface ToolSpec<A = Record<string, unknown>> extends ToolSchema { slashCommand?: string; /** Human input through handleControl only. Tool policies can |
 | TraceRecord | interface | export interface TraceRecord { sessionId: string; stages: { name: string; ms: number; note?: string }[]; droppedTools: number; usage?: LlmUsage; } |
 | TurnCompleted | interface | export interface TurnCompleted { event: UnifiedMessageEvent; scopeKey: ScopeKey; /** `committed` 才会被治理/统计计入；blocked/failed 仅用于清理在途状态。 */ outcome: 'committed' \| |
 | TurnMeta | interface | export interface TurnMeta { usage?: LlmUsage; timings: { compileMs: number; reasonMs: number; totalMs: number; }; } |

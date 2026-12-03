@@ -203,3 +203,126 @@ describe('approval over the pending queue (WebUI / command answerer)', () => {
     });
   });
 });
+
+describe('deferred approval proposals', () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+  afterEach(async () => {
+    vi.useRealTimers();
+    while (cleanups.length) await cleanups.pop()!();
+  });
+
+  async function setup() {
+    const ctx = new Context();
+    await ctx.plugin(approvalPlugin, {});
+    cleanups.push(() => ctx.root.fiber.dispose());
+    const requested = vi.fn();
+    const decided = vi.fn();
+    ctx.on('approval/asked', requested);
+    ctx.on('approval/decided', decided);
+    return { approval: ctx.approval, requested, decided };
+  }
+
+  const input = {
+    action: 'config:proactive', summary: 'Enable proactive replies', category: 'proactive',
+    diff: [{ field: 'enabled', before: false, after: true }],
+    onApprove: () => ({ applied: true }),
+  };
+
+  it('adds a five-minute proposal, snapshots its display values, and applies once across concurrent decisions', async () => {
+    const { approval, requested, decided } = await setup();
+    vi.useFakeTimers();
+    const now = Date.now();
+    const application = Promise.withResolvers<{ applied: boolean; summary: string; requiresRestart: true }>();
+    const onApprove = vi.fn(() => application.promise);
+    const result = approval.registerProposal({ ...input, onApprove });
+    expect(result).toEqual({ ok: true, requestId: expect.stringMatching(/^cfg-[a-f0-9]{8}$/), expiresAt: now + 300_000 });
+    if (!result.ok) throw new Error(result.error);
+    const { requestId } = result;
+    const item = approval.listPending()[0]!;
+    expect(item).toMatchObject({ requestId, kind: 'proposal', category: 'proactive', expiresAt: result.expiresAt, diff: input.diff });
+    item.summary = 'caller mutation';
+    expect(approval.listPending()[0]?.summary).toBe(input.summary);
+    expect(onApprove).not.toHaveBeenCalled();
+    expect(requested).toHaveBeenCalledWith(expect.objectContaining({ requestId }));
+
+    const first = approval.decideWithResult(requestId, true, 'change verified');
+    const second = approval.decideWithResult(requestId, true);
+    expect(approval.listPending()).toHaveLength(0);
+    expect(approval.decide(requestId, true)).toBe(false);
+    await expect(second).resolves.toMatchObject({ ok: false, allow: true, error: expect.any(String) });
+    application.resolve({ applied: true, summary: 'Saved', requiresRestart: true });
+    await expect(first).resolves.toEqual({ ok: true, allow: true, kind: 'proposal', applied: true, summary: 'Saved', requiresRestart: true });
+    expect(onApprove).toHaveBeenCalledOnce();
+    expect(decided).toHaveBeenCalledExactlyOnceWith({ requestId, action: input.action, outcome: 'allowed-once', reason: 'change verified' });
+  });
+
+  it('rejects with no callback and atomically claims through the synchronous decide path', async () => {
+    const { approval, decided } = await setup();
+    const onApprove = vi.fn(input.onApprove);
+    const result = approval.registerProposal({ ...input, onApprove });
+    if (!result.ok) throw new Error(result.error);
+    await expect(approval.decideWithResult(result.requestId, 'true' as never)).resolves.toMatchObject({ ok: false });
+    expect(onApprove).not.toHaveBeenCalled();
+    await expect(approval.decideWithResult(result.requestId, false, 'denied')).resolves.toEqual({ ok: true, allow: false, kind: 'proposal' });
+    expect(onApprove).not.toHaveBeenCalled();
+    expect(decided).toHaveBeenCalledExactlyOnceWith({ requestId: result.requestId, action: input.action, outcome: 'rejected', reason: 'denied' });
+    const next = approval.registerProposal({ ...input, onApprove });
+    if (!next.ok) throw new Error(next.error);
+    expect(approval.decide(next.requestId, true)).toBe(true);
+    expect(approval.decide(next.requestId, true)).toBe(false);
+    expect(onApprove).toHaveBeenCalledOnce();
+  });
+
+  it('caps TTL at fifteen minutes and audits expiry once whether discovered by list or decision', async () => {
+    const { approval, decided } = await setup();
+    vi.useFakeTimers();
+    const now = Date.now();
+    const onApprove = vi.fn(input.onApprove);
+    const short = approval.registerProposal({ ...input, ttlMs: 10, onApprove });
+    const capped = approval.registerProposal({ ...input, ttlMs: 1_000_000, onApprove });
+    if (!short.ok || !capped.ok) throw new Error('proposal registration failed');
+    expect(capped.expiresAt).toBe(now + 900_000);
+    vi.setSystemTime(now + 10);
+    expect(approval.listPending().map((item) => item.requestId)).toEqual([capped.requestId]);
+    expect(approval.listPending()).toHaveLength(1);
+    vi.setSystemTime(capped.expiresAt);
+    await expect(approval.decideWithResult(capped.requestId, true)).resolves.toMatchObject({ ok: false, allow: true });
+    expect(approval.listPending()).toHaveLength(0);
+    expect(onApprove).not.toHaveBeenCalled();
+    expect(decided.mock.calls.map(([event]) => event)).toEqual([short, capped].map(({ requestId }) => ({
+      requestId, action: input.action, outcome: 'cancelled', reason: 'expired',
+    })));
+  });
+
+  it('rejects new proposals at capacity and recovers capacity on expiry without clearing live entries', async () => {
+    const { approval, requested } = await setup();
+    vi.useFakeTimers();
+    expect(approval.registerProposal({ ...input, ttlMs: 10 }).ok).toBe(true);
+    for (let index = 1; index < 50; index++) expect(approval.registerProposal(input).ok).toBe(true);
+    expect(approval.registerProposal(input)).toMatchObject({ ok: false });
+    expect(approval.listPending()).toHaveLength(50);
+    expect(requested).toHaveBeenCalledTimes(50);
+    vi.setSystemTime(Date.now() + 10);
+    expect(approval.registerProposal(input).ok).toBe(true);
+    expect(approval.listPending()).toHaveLength(50);
+  });
+
+  it('redacts structured secret fields, text credentials, decision reasons, and thrown application errors', async () => {
+    const { approval, requested, decided } = await setup();
+    const registered = approval.registerProposal({
+      ...input,
+      summary: 'Update twoFactorSecret="test-long value"',
+      diff: [
+        { field: 'auth.apiToken', before: 'test-previous', after: 'test-updated' },
+        { field: 'enabled', before: { enabled: false, clientSecret: 'test-nested' }, after: true },
+      ],
+      onApprove() { throw new Error('test-callback-error'); },
+    });
+    if (!registered.ok) throw new Error(registered.error);
+    const [pending] = approval.listPending();
+    expect(pending?.diff).toEqual([{ field: 'enabled', before: { enabled: false }, after: true }]);
+    const result = await approval.decideWithResult(registered.requestId, true, 'password="test-long password"');
+    expect(result).toMatchObject({ ok: true, applied: false, error: expect.any(String) });
+    expect(JSON.stringify([pending, requested.mock.calls, decided.mock.calls, result])).not.toContain('test-');
+  });
+});

@@ -176,7 +176,7 @@ export function createIngress(options: IngressOptions): Ingress {
     JSON.stringify([adapterId, chatType, targetId, messageId]);
 
   return {
-    async submit(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<IngressResult> {
+    async submit(event, signal, submitOptions): Promise<IngressResult> {
       signal?.throwIfAborted();
       // 0) 入站净化：必须在落账/工作记忆/模型上下文之前完成，否则清洗只作用于副本，
       //    atoms、近期现场窗与当前刺激仍会带出伪造标记（ext-qq-sense 的反欺骗边界）。
@@ -185,6 +185,7 @@ export function createIngress(options: IngressOptions): Ingress {
       const handled = await pipeline.handleControl(event, signal);
       signal?.throwIfAborted();
       if (handled) return { kind: 'handled' };
+      if (submitOptions?.controlOnly) return { kind: 'rejected', reason: 'unhandled-control' };
 
       const messageId = event.messageId ?? `syn-${randomUUID().slice(0, 12)}`;
       // 与 scopeKeyOf 保持同一规则：私聊回包目标以 sessionId 为准（WebChat 会话可自定义）。

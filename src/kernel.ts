@@ -12,6 +12,7 @@ import { isSchemaFieldValueValid } from './plugin-kit.ts';
 import * as onebotAdapterPlugin from './plugins/adapter-onebot/index.ts';
 import * as telegramAdapterPlugin from './plugins/adapter-telegram/index.ts';
 import * as approvalPlugin from './plugins/approval/index.ts';
+import * as chatConfigPlugin from './plugins/chat-config/index.ts';
 import * as authPlugin from './plugins/auth.ts';
 import * as embedBuiltinPlugin from './plugins/embed-builtin.ts';
 import * as governancePlugin from './plugins/governance/index.ts';
@@ -175,6 +176,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
       hotReload: (config) => { ctx.get('pipeline')?.updateConfig?.(config); },
     },
     { name: approvalPlugin.name, schema: approvalPlugin.schema },
+    { name: chatConfigPlugin.name },
     { name: loggingPlugin.name, schema: loggingPlugin.schema },
     { name: jobsPlugin.name, schema: jobsPlugin.schema },
     { name: llmRouterPlugin.name, schema: llmRouterPlugin.schema },
@@ -320,6 +322,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
             llm,
             residentTools: () => (ctx.get('pipeline')?.listTools() ?? [])
               .filter((tool) =>
+                tool.spec.slashOnly !== true &&
                 tool.policy?.enabled !== false &&
                 (tool.policy?.resident ?? tool.spec.resident ?? false) === true)
               .map((tool) => ({ ...tool.spec, name: tool.name, resident: true })),
@@ -446,6 +449,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   } else {
     kernelLog.warn('KENSHIO_SAFE_MODE=1 active: skipped loading plugins/*');
   }
+  await ctx.plugin(chatConfigPlugin, { proactiveDefaults: { timezone: systemSettings.timezone } });
 
   if (!v2Turn) {
     kernelLog.warn('KENSHIO_V2_TURN=0 ignored: v1 pipeline.dispatch was removed in 2.1.11; inbound always uses the v2 turn chain (proactive jobs stay disabled)');

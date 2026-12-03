@@ -33,6 +33,7 @@ import { Modal } from '../components/ui/coss';
 import { ArtifactDrawer, type ArtifactItem } from '../components/ArtifactDrawer';
 import { MarkdownText } from '../components/Markdown';
 import { api, authHeaders, cn, formatTimeShort, errorCopy } from '../lib/utils';
+import type { ApprovalDecisionResult, PendingApproval } from '../types';
 
 interface ChatFile {
   name?: string;
@@ -105,6 +106,10 @@ export interface WebChatViewProps {
   showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
   onNavigate?: (nav: string, subTab: string) => void;
   authDisabled?: boolean;
+  approvals?: PendingApproval[];
+  decidingApprovalId?: string | null;
+  onDecideApproval?: (requestId: string, allow: boolean) => Promise<ApprovalDecisionResult | undefined>;
+  onRefreshApprovals?: () => void;
 }
 
 const WEBCHAT = 'ext-webchat';
@@ -178,7 +183,15 @@ function ReasoningAccordion({ reasoning }: { reasoning: string }) {
   );
 }
 
-export function WebChatView({ showToast, onNavigate, authDisabled = false }: WebChatViewProps) {
+export function WebChatView({
+  showToast,
+  onNavigate,
+  authDisabled = false,
+  approvals,
+  decidingApprovalId,
+  onDecideApproval,
+  onRefreshApprovals,
+}: WebChatViewProps) {
   const [sessions, setSessions] = React.useState<ChatSession[]>([]);
   const [sessionFilter, setSessionFilter] = React.useState('');
   const [activeId, setActiveId] = React.useState('');
@@ -1061,6 +1074,10 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
                                 : '')
                           }
                           onPrompt={(prompt) => void send(prompt)}
+                          approvals={approvals}
+                          decidingApprovalId={decidingApprovalId}
+                          onDecideApproval={onDecideApproval}
+                          onRefreshApprovals={onRefreshApprovals}
                           actionsDisabled={sending || Boolean(streaming.text || streaming.reasoning || streaming.tools.length)}
                           onNavigate={(route) => {
                             const [nav, subTab] = route.includes('/') ? route.split('/') : [route, undefined];

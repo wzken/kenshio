@@ -1012,7 +1012,17 @@ export default function App() {
       );
     }
     if (nav === 'chat') {
-      return <WebChatView showToast={showToast} onNavigate={navigateFromChat} authDisabled={authDisabled} />;
+      return (
+        <WebChatView
+          showToast={showToast}
+          onNavigate={navigateFromChat}
+          authDisabled={authDisabled}
+          approvals={approvals}
+          decidingApprovalId={decidingApprovalId}
+          onDecideApproval={decideApproval}
+          onRefreshApprovals={() => void loadApprovals({ silent: true })}
+        />
+      );
     }
     if (nav === 'config') {
       return (

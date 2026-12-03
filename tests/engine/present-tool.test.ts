@@ -183,6 +183,23 @@ describe('present_artifact 显式交稿', () => {
 });
 
 describe('action-card 零副作用协议', () => {
+  it.each(['apr-abcdef', 'cfg-1234abcd'])('保留合法审批卡片 %s', (requestId) => {
+    const actions = [{ label: '批准', kind: 'approval', requestId, allow: true },
+      { label: '拒绝', kind: 'approval', requestId, allow: false }];
+    const payload = { title: '审批', actions };
+    const block = ['```action-card', JSON.stringify(payload), '```'].join('\n');
+    expect(parseActionCard(payload)).toEqual(payload);
+    expect(sanitizeActionCards(block)).toBe(block);
+  });
+
+  it.each([{ requestId: 'apr-ABCDEF', allow: true }, { requestId: 'cfg-1234abcd', allow: 'true' },
+    { requestId: 'cfg-12345', allow: false }, { requestId: '../cfg-1234abcd', allow: false }])('整块降级非法审批卡片 %j', (input) => {
+    const payload = { title: '审批', actions: [{ label: '确认', kind: 'approval', ...input }] };
+    const json = JSON.stringify(payload);
+    expect(parseActionCard(payload)).toBeUndefined();
+    expect(sanitizeActionCards(['```action-card', json, '```'].join('\n'))).toBe(['```json', json, '```'].join('\n'));
+  });
+
   it('合法 prompt/navigate 白名单保留原块', () => {
     const block = [
       '```action-card',

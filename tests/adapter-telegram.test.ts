@@ -18,7 +18,7 @@ function message(extra: Record<string, unknown> = {}): Record<string, unknown> {
 }
 
 function normalize(raw: unknown, options: Partial<Parameters<typeof normalizeTelegramMessage>[0]> = {}) {
-  return normalizeTelegramMessage({ raw, botId: BOT_ID, botUsername: BOT_USERNAME, reply: async () => {}, ...options });
+  return normalizeTelegramMessage({ raw, botId: BOT_ID, botUsername: BOT_USERNAME, reply: async () => {}, ...options })?.event;
 }
 
 const groupTarget: DeliveryTarget = {
@@ -86,40 +86,37 @@ describe('Telegram message normalization', () => {
     expect(await normalize(message(), { allowedChatIds: new Set(['-15']) })).toBeDefined();
   });
 
-  it('uses a private photo path and validated bytes, with no Telegram file URL in the event', async () => {
-    const staging = await writeTelegramPhoto({ bytes: PNG, mimeType: 'image/png', extension: 'png' });
-    const downloadPhoto = vi.fn(async () => staging.image);
+  it('marks Telegram bot sender accounts as synthetic', () => {
+    expect(normalize(message({ from: { id: 11, is_bot: true } }))).toMatchObject({ synthetic: true });
+  });
+
+  it('selects the largest photo without doing I/O at admission', () => {
     const raw = message({ text: undefined, caption: '🌻 @KenshioBot', photo: [
       { file_id: 'large', width: 300, height: 300 }, { file_id: 'small', width: 100, height: 100 },
     ] });
+    const normalized = normalizeTelegramMessage({ raw, botId: BOT_ID, botUsername: BOT_USERNAME, reply: async () => {} });
+    expect(normalized).toMatchObject({ photoFileId: 'large', event: { text: '🌻 @KenshioBot', isAtBot: true } });
+    expect(normalized?.event.images).toBeUndefined();
+  });
+
+  it('uses a private photo path and removes the staged bytes on cleanup', async () => {
+    const staging = await writeTelegramPhoto({ bytes: PNG, mimeType: 'image/png', extension: 'png' });
     try {
-      const event = await normalize(raw, { downloadPhoto });
-      expect(downloadPhoto).toHaveBeenCalledExactlyOnceWith('large');
-      expect(event).toMatchObject({ text: '🌻 @KenshioBot', isAtBot: true });
-      expect(event?.images?.[0]).toEqual(staging.image);
-      expect(event?.images?.[0]?.url).toBeUndefined();
       expect(await readFile(staging.image.path)).toEqual(PNG);
-      expect(JSON.stringify(event)).not.toContain(TOKEN);
-      expect((await normalize(raw))?.images).toBeUndefined();
     } finally {
       await staging.cleanup();
     }
     await expect(lstat(staging.image.path)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('degrades a failed photo without leaking the fetch error, and redacts reflected text', async () => {
-    const onPhotoError = vi.fn();
-    const event = await normalize(message({
+  it('redacts reflected text and captions', () => {
+    const event = normalize(message({
       text: undefined, caption: `replay ${TOKEN}`, photo: [{ file_id: 'picture', width: 200, height: 200 }],
       reply_to_message: { message_id: 9, text: `earlier ${TOKEN}` },
     }), {
-      downloadPhoto: async () => { throw new Error(`https://api.telegram.org/file/bot${TOKEN}/photos/p.png`); },
-      onPhotoError,
       sanitize: (text) => text.replaceAll(TOKEN, '[redacted]'),
     });
-    expect(onPhotoError).toHaveBeenCalledExactlyOnceWith();
     expect(event).toMatchObject({ text: 'replay [redacted]', quoted: { text: 'earlier [redacted]' } });
-    expect(event?.images).toBeUndefined();
     expect(JSON.stringify(event)).not.toContain(TOKEN);
   });
 });

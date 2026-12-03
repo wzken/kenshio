@@ -37,7 +37,8 @@ export interface Deliverable {
  */
 export type ActionCardAction =
   | { label: string; kind: 'prompt'; prompt: string }
-  | { label: string; kind: 'navigate'; route: string };
+  | { label: string; kind: 'navigate'; route: string }
+  | { label: string; kind: 'approval'; requestId: string; allow: boolean };
 
 export interface ActionCard {
   title: string;

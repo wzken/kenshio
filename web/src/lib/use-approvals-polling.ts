@@ -1,5 +1,5 @@
 import * as React from 'react';
-import type { PendingApproval } from '../types';
+import type { ApprovalDecisionResult, PendingApproval } from '../types';
 import { api, errorCopy } from './utils';
 
 export interface ApprovalsPollingState {
@@ -8,7 +8,7 @@ export interface ApprovalsPollingState {
   approvalsLoading: boolean;
   decidingApprovalId: string | null;
   loadApprovals: (opts?: { silent?: boolean }) => Promise<void>;
-  decideApproval: (requestId: string, allow: boolean) => Promise<void>;
+  decideApproval: (requestId: string, allow: boolean) => Promise<ApprovalDecisionResult | undefined>;
 }
 
 export function useApprovalsPolling({
@@ -51,23 +51,40 @@ export function useApprovalsPolling({
   }, []);
 
   const decideApproval = React.useCallback(
-    async (requestId: string, allow: boolean) => {
-      if (!requestId || decidingApprovalId) return;
+    async (requestId: string, allow: boolean): Promise<ApprovalDecisionResult | undefined> => {
+      if (!requestId || decidingApprovalId) return undefined;
       setDecidingApprovalId(requestId);
       try {
-        const res = await api<{ ok?: boolean }>(
+        const res = await api<ApprovalDecisionResult>(
           'POST',
           `/api/approvals/${encodeURIComponent(requestId)}/decide`,
           { allow },
         );
-        showToast(
-          res.ok === false
-            ? '该审批已超时或已被处理，列表已自动刷新'
-            : allow
-              ? '已批准一次，操作即将执行'
-              : '已拒绝，本次操作已中止',
-          res.ok === false ? 'info' : 'success',
-        );
+        if (res.ok === false) {
+          showToast(
+            res.error
+              ? errorCopy('审批未生效', '请刷新待审批列表并核对最新配置后重试', res.error)
+              : '该审批已超时或已被处理，列表已自动刷新',
+            res.error ? 'error' : 'info',
+          );
+        } else if (res.kind === 'proposal' && allow) {
+          if (res.applied === false) {
+            showToast(
+              errorCopy('配置变更未生效', '请检查当前配置是否已被修改后重新发起提案', res.error),
+              'error',
+            );
+          } else if (res.requiresRestart) {
+            showToast(`${res.summary || '配置变更已保存'}，请重启 Bot 使新配置生效`, 'info');
+          } else {
+            showToast(res.summary || '配置变更已批准并热生效', 'success');
+          }
+        } else {
+          showToast(
+            allow ? '已批准一次，操作即将执行' : '已拒绝，本次操作已中止',
+            'success',
+          );
+        }
+        return res;
       } catch (err) {
         const status = (err as { status?: number } | null)?.status;
         showToast(
@@ -76,6 +93,7 @@ export function useApprovalsPolling({
             : errorCopy('审批操作失败', '列表会自动刷新，请稍后重试', err),
           'error',
         );
+        return undefined;
       } finally {
         setDecidingApprovalId(null);
         await loadApprovals({ silent: true });

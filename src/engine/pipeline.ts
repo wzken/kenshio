@@ -389,6 +389,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
       throw new ToolDeniedError(view.entry.exposedName, reason);
     };
     if (!view.enabled) deny(`Tool "${toolName}" is not registered or disabled`);
+    if (view.entry.spec.slashOnly) deny(`Tool "${toolName}" requires a human slash command`);
     // 无 event 表示"系统内部调用"，缺少任何可验证的身份上下文：不能据此绕过
     // adminOnly（契约：管理员权限只认 ctx.auth.isAdmin(event)）。scope 同理，
     // 无法判定会话类型时仅允许 'all' 工具。
@@ -439,7 +440,8 @@ class PipelineServiceImpl extends Service implements PipelineService {
     signal?: AbortSignal,
   ): Promise<void> {
     signal?.throwIfAborted();
-    if (view.adminOnly && !this.isAdmin(event)) {
+    if ((view.entry.spec.slashOnly && event.synthetic === true && event.humanInput !== true)
+      || (view.adminOnly && !this.isAdmin(event))) {
       this.emitToolDenial(view.entry.exposedName);
       if (this.config.noPermissionReply) {
         try { await event.reply('这个指令要管理员才能用，你可以在群里找管理员帮忙。'); } catch { /* 回复失败不影响判定 */ }
@@ -465,7 +467,8 @@ class PipelineServiceImpl extends Service implements PipelineService {
       try {
         await event.reply(content);
       } catch (replyErr) {
-        console.error(`[pipeline] slash command "/${parsed.cmd}" reply failed:`, replyErr);
+        if (view.entry.spec.slashOnly) console.error('[pipeline] human slash command reply failed');
+        else console.error(`[pipeline] slash command "/${parsed.cmd}" reply failed:`, replyErr);
       }
     };
     try {
@@ -485,9 +488,15 @@ class PipelineServiceImpl extends Service implements PipelineService {
       emitToolEnd(signal?.aborted ? '已取消' : '执行失败');
       signal?.throwIfAborted();
       // 细节只进日志：slash 是 0-Token 直通，给用户看内部异常既难懂又可能泄漏实现细节。
-      console.error(`[pipeline] slash command "/${parsed.cmd}" failed:`, err);
+      if (view.entry.spec.slashOnly) console.error('[pipeline] human slash command failed');
+      else console.error(`[pipeline] slash command "/${parsed.cmd}" failed:`, err);
       await replySafely('这个指令没跑通，我先记下来了；你换个说法或稍后再试（细节已写进日志）。');
     }
+  }
+
+  isSlashOnlyCommand(text: string): boolean {
+    const parsed = parseSlashCommand(text);
+    return parsed !== undefined && this.registry.findBySlash(parsed.cmd)?.entry.spec.slashOnly === true;
   }
 
   /**

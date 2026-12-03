@@ -138,7 +138,25 @@ export interface PluginItem {
   actions?: PluginActionItem[];
 }
 
-/** 一条等待人工裁决的高危操作（`GET /api/approvals` 返回）。 */
+/** 审批变更的单个字段前后对比。 */
+export interface ApprovalDiffEntry {
+  field: string;
+  before: unknown;
+  after: unknown;
+}
+
+/** `POST /api/approvals/:id/decide` 响应。 */
+export interface ApprovalDecisionResult {
+  ok: boolean;
+  allow: boolean;
+  kind?: 'blocking' | 'proposal';
+  applied?: boolean;
+  summary?: string;
+  requiresRestart?: boolean;
+  error?: string;
+}
+
+/** 一条等待人工裁决的高危操作或配置变更提案（`GET /api/approvals` 返回）。 */
 export interface PendingApproval {
   requestId: string;
   action: string;
@@ -148,6 +166,10 @@ export interface PendingApproval {
   requesterId?: string;
   /** 入队时间（Unix 毫秒） */
   createdAt: number;
+  kind?: 'blocking' | 'proposal';
+  category?: string;
+  expiresAt?: number;
+  diff?: ApprovalDiffEntry[];
 }
 
 export type EndpointProtocol = 'openai' | 'gemini' | 'anthropic' | 'ollama' | 'builtin';

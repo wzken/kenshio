@@ -79,6 +79,7 @@ describe('ext-webchat incremental session persistence', () => {
     dispatch?: Context['ingress']['submit'];
     config?: Record<string, unknown>;
     pipelineConfig?: Record<string, unknown>;
+    isSlashOnlyCommand?: Context['pipeline']['isSlashOnlyCommand'];
   } = {}): Promise<Harness> {
     const dataDir = dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-webchat-'));
     if (!dir) cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
@@ -95,6 +96,7 @@ describe('ext-webchat incremental session persistence', () => {
     // v2 装配缝：入站只走 ingress，平台适配器注册到 ctx.platform（v1 pipeline 适配器已删除）。
     ctx.provide('pipeline', {
       getConfig: () => ({ ...(opts.pipelineConfig ?? {}) }),
+      isSlashOnlyCommand: opts.isSlashOnlyCommand ?? (() => false),
     } as never);
     ctx.provide('platform', {
       registerAdapter(a: typeof adapter) {
@@ -410,6 +412,42 @@ describe('ext-webchat incremental session persistence', () => {
     expect(abort()).toEqual({ ok: true, aborted: false });
     await h.routes.get('POST /send')!({ body: { sessionId, text: 'hello' } });
     expect(abort()).toEqual({ ok: true, aborted: false });
+  });
+
+  it('keeps the original active turn abortable and its SSE stream open after a control reply', async () => {
+    let signal: AbortSignal | undefined;
+    const h = await setup(undefined, {
+      isSlashOnlyCommand: (text) => text.startsWith('/approve '),
+      dispatch: async (event, currentSignal, options) => {
+        if (options?.controlOnly) {
+          expect(currentSignal).not.toBe(signal);
+          expect(event.humanInput).toBe(true);
+          await event.reply('已批准');
+          return { kind: 'handled' };
+        }
+        signal = currentSignal;
+        await new Promise<void>((resolve) => { signal?.addEventListener('abort', () => resolve(), { once: true }); });
+        return { kind: 'handled' };
+      },
+    });
+    const sessionId = 'private:concurrent-control';
+    const stream = openSse(h.routes, sessionId);
+    const send = (text: string) => h.routes.get('POST /send')!({ body: { sessionId, text } });
+    const first = send('hold this turn');
+    try {
+      await vi.waitFor(() => expect(signal).toBeDefined());
+      expect(await send('/approve apr-123456 request-only reason')).toMatchObject({ ok: true });
+      expect(stream.res.frames.filter((frame) => frame.startsWith('event: done'))).toHaveLength(0);
+      expect(stream.res.frames.join('')).not.toContain('request-only reason');
+      const abort = h.routes.get('POST /sessions/:id/abort')!;
+      expect(abort({ params: { id: sessionId } })).toEqual({ ok: true, aborted: true });
+      expect(signal?.aborted).toBe(true);
+      expect(await first).toMatchObject({ ok: false, error: '本轮已中止。' });
+      expect(stream.res.frames.filter((frame) => frame.startsWith('event: done'))).toHaveLength(1);
+    } finally {
+      stream.close();
+      await stream.pending;
+    }
   });
 
   it('keeps later turns abortable after an older aborted turn settles', async () => {

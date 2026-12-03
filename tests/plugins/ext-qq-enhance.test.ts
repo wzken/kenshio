@@ -670,7 +670,8 @@ describe('ext-qq-actions dialect adaptation, confirmation flow & /qq security', 
     const { ctx, actionCalls } = await setupEnv({
       actionsConfig: { enabledPacks: ['interact', 'message'] },
     });
-    const names = ctx.pipeline.listTools().map((t) => t.name).filter((n) => !['stop_generation', 'conversation_new', 'qq_sense_snapshot', 'qq_sense_configure', 'qq_sense_clear'].includes(n)).sort();
+    const names = ctx.pipeline.listTools().filter((tool) => !tool.spec.slashOnly)
+      .map((tool) => tool.name).filter((name) => !['stop_generation', 'conversation_new', 'qq_sense_snapshot', 'qq_sense_configure', 'qq_sense_clear'].includes(name)).sort();
     expect(names).toEqual(['qq_admin', 'qq_interact', 'qq_message']);
     expect(ctx.pipeline.listTools().find((t) => t.name === 'qq_interact')?.spec.resident).toBe(true);
     expect(ctx.pipeline.listTools().find((t) => t.name === 'qq_admin')?.spec.resident).toBe(false);

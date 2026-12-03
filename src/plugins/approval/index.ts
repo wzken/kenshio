@@ -2,14 +2,19 @@ import crypto from 'node:crypto';
 import {
   Service,
   type ApprovalAnswerer,
+  type ApprovalDecisionResult,
   type ApprovalOutcome,
   type ApprovalPolicy,
+  type ApprovalProposalInput,
+  type ApprovalProposalRegistration,
   type ApprovalRequest,
   type ApprovalService,
   type Context,
   type PendingApproval,
   type PluginConfigSchema,
 } from '../../contracts.ts';
+import { approvalDiff, approvalText, approvalValue } from './display.ts';
+import { registerApprovalCommands } from './commands.ts';
 
 export const name = 'approval';
 export const inject: string[] = [];
@@ -48,17 +53,26 @@ interface AnswererEntry {
 }
 
 const MAX_TIMEOUT_MS = 600_000;
+const DEFAULT_PROPOSAL_TTL_MS = 300_000;
+const MAX_PROPOSAL_TTL_MS = 900_000;
+const MAX_PENDING_PROPOSALS = 50;
+
+type QueueEntry = PendingApproval & { expiresAt: number };
+type BlockingEntry = {
+  item: QueueEntry;
+  signal?: AbortSignal;
+  settle: (outcome: ApprovalOutcome, reason?: string) => void;
+};
+type DeferredEntry = { item: QueueEntry; onApprove: ApprovalProposalInput['onApprove'] };
+type Decision = ApprovalDecisionResult | Promise<ApprovalDecisionResult>;
 
 class ApprovalServiceImpl extends Service implements ApprovalService {
   private readonly ownerCtx: Context;
   private readonly answerers: AnswererEntry[] = [];
   private readonly policies = new Map<string, ApprovalPolicy>();
   /** 等待人工裁决的审批：requestId → 结算回调 */
-  private readonly pending = new Map<
-    string,
-    PendingApproval & { settle: (outcome: ApprovalOutcome, reason?: string) => void }
-  >();
-  /** 当前明确在等待人工裁决的请求数。 */
+  private readonly pending = new Map<string, BlockingEntry>();
+  private readonly proposals = new Map<string, DeferredEntry>();
   /** WebUI 最近一次拉取待决策队列的时间；超过保鲜期即视为通道消失。 */
   private lastListPollAt = 0;
   private readonly defaultTimeoutMs: number;
@@ -98,7 +112,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
   }
 
   async request(req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalOutcome> {
-    const requestId = `apr-${crypto.randomBytes(4).toString('hex')}`;
+    const requestId = this.newId('apr', this.pending);
     const normalized: ApprovalRequest = {
       action: String(req?.action ?? 'unknown').slice(0, 120),
       summary: String(req?.summary ?? '').slice(0, 500),
@@ -114,13 +128,25 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       ...(req?.waitForHuman === true ? { waitForHuman: true } : {}),
     };
     // 审计对：asked → decided，二者共用 requestId
-    this.safeEmit('approval/asked', { ...normalized, requestId });
+    const createdAt = Date.now();
+    const item: QueueEntry = {
+      requestId,
+      action: approvalText(normalized.action, 120),
+      summary: approvalText(normalized.summary),
+      details: approvalValue(normalized.details),
+      sessionId: normalized.sessionId,
+      requesterId: normalized.requesterId,
+      kind: 'blocking',
+      createdAt,
+      expiresAt: createdAt + (normalized.timeoutMs ?? this.defaultTimeoutMs),
+    };
+    this.safeEmit('approval/asked', { ...structuredClone(item), timeoutMs: normalized.timeoutMs });
 
     const settle = (outcome: ApprovalOutcome, reason?: string): ApprovalOutcome => {
       this.safeEmit('approval/decided', {
         requestId,
         outcome,
-        action: normalized.action,
+        action: item.action,
         ...(reason ? { reason } : {}),
       });
       return outcome;
@@ -145,9 +171,8 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
     let decisionReason: string | undefined;
     const humanDecision = new Promise<ApprovalOutcome>((resolve) => {
       this.pending.set(requestId, {
-        ...normalized,
-        requestId,
-        createdAt: Date.now(),
+        item,
+        signal,
         settle: (outcome, reason) => {
           decisionReason = reason;
           resolve(outcome);
@@ -171,8 +196,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       // 参与者：人工裁决（pending 队列）+ 超时/取消守卫 + 可选应答者链。
       // 没有应答者时**不能**把"立即 unavailable"的链放进竞速，否则会立刻压过
       // 人工裁决（微任务先于用户点击），让 WebUI 审批形同虚设。
-      const racers: Array<Promise<ApprovalOutcome>> = [guards];
-      if (waitsForHuman) racers.push(humanDecision);
+      const racers: Array<Promise<ApprovalOutcome>> = [guards, humanDecision];
       if (this.answerers.length > 0) {
         racers.push(
           (async (): Promise<ApprovalOutcome> => {
@@ -200,17 +224,120 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
   }
 
   listPending(): PendingApproval[] {
-    this.lastListPollAt = Date.now();
-    return [...this.pending.values()].map(({ settle: _settle, ...rest }) => rest);
+    const now = Date.now();
+    this.lastListPollAt = now;
+    this.clearExpiredProposals(now);
+    return [
+      ...[...this.pending.values()]
+        .filter(({ item, signal }) => item.expiresAt > now && !signal?.aborted),
+      ...this.proposals.values(),
+    ].map(({ item }) => structuredClone(item));
+  }
+
+  registerProposal(input: ApprovalProposalInput): ApprovalProposalRegistration {
+    const now = Date.now();
+    this.clearExpiredProposals(now);
+    if (this.proposals.size >= MAX_PENDING_PROPOSALS) {
+      return { ok: false, error: '待审批提案已满，请先处理现有提案。' };
+    }
+    const ttl = input.ttlMs ?? DEFAULT_PROPOSAL_TTL_MS;
+    if (!Number.isFinite(ttl) || ttl < 1 || typeof input.onApprove !== 'function') {
+      return { ok: false, error: '无效的审批提案。' };
+    }
+    const expiresAt = now + Math.min(Math.floor(ttl), MAX_PROPOSAL_TTL_MS);
+    const requestId = this.newId('cfg', this.proposals);
+    const item: QueueEntry = {
+      requestId,
+      action: approvalText(input.action, 120),
+      summary: approvalText(input.summary),
+      ...(input.category ? { category: approvalText(input.category, 120) } : {}),
+      ...(input.diff ? { diff: approvalDiff(input.diff) } : {}),
+      sessionId: input.sessionId,
+      requesterId: input.requesterId,
+      kind: 'proposal',
+      createdAt: now,
+      expiresAt,
+    };
+    this.proposals.set(requestId, { item, onApprove: input.onApprove });
+    this.safeEmit('approval/asked', structuredClone(item));
+    return { ok: true, requestId, expiresAt };
   }
 
   decide(requestId: string, allow: boolean, reason?: string): boolean {
+    const decision = this.settleDecision(requestId, allow, reason);
+    // Legacy caller only needs to know whether the request was claimed.
+    return decision instanceof Promise || decision.ok;
+  }
+
+  async decideWithResult(requestId: string, allow: boolean, reason?: string): Promise<ApprovalDecisionResult> {
+    return this.settleDecision(requestId, allow, reason);
+  }
+
+  private settleDecision(requestId: string, allow: boolean, reason?: string): Decision {
+    if (typeof allow !== 'boolean') return { ok: false, allow: false, error: '审批决定必须是布尔值。' };
+    const now = Date.now();
+    const normalizedReason = typeof reason === 'string' ? approvalText(reason.trim()) || undefined : undefined;
+    if (requestId.startsWith('cfg-')) {
+      const entry = this.proposals.get(requestId);
+      if (!entry) return { ok: false, allow, error: '提案已处理、不存在或已过期。' };
+      // Claim before emitting any event or running an asynchronous callback.
+      this.proposals.delete(requestId);
+      if (entry.item.expiresAt <= now) {
+        this.emitProposalDecision(entry, 'cancelled', 'expired');
+        return { ok: false, allow, error: '提案已过期。' };
+      }
+      this.emitProposalDecision(entry, allow ? 'allowed-once' : 'rejected', normalizedReason);
+      return allow ? this.applyProposal(entry) : { ok: true, allow, kind: 'proposal' };
+    }
     const entry = this.pending.get(requestId);
-    if (!entry) return false;
+    if (!entry || entry.item.expiresAt <= now || entry.signal?.aborted) {
+      return { ok: false, allow, kind: 'blocking' };
+    }
     this.pending.delete(requestId);
-    const normalizedReason = typeof reason === 'string' ? reason.trim().slice(0, 500) : '';
-    entry.settle(allow ? 'allowed-once' : 'rejected', normalizedReason || undefined);
-    return true;
+    entry.settle(allow ? 'allowed-once' : 'rejected', normalizedReason);
+    return { ok: true, allow, kind: 'blocking' };
+  }
+
+  private async applyProposal(entry: DeferredEntry): Promise<ApprovalDecisionResult> {
+    const decision = { ok: true, allow: true, kind: 'proposal' as const };
+    try {
+      const result = await entry.onApprove();
+      return {
+        ...decision,
+        applied: result.applied === true,
+        ...(result.summary ? { summary: approvalText(result.summary) } : {}),
+        ...(typeof result.requiresRestart === 'boolean' ? { requiresRestart: result.requiresRestart } : {}),
+        ...(result.error ? { error: approvalText(result.error) } : {}),
+      };
+    } catch {
+      return { ...decision, applied: false, error: '应用提案失败。' };
+    }
+  }
+
+  private emitProposalDecision(entry: DeferredEntry, outcome: ApprovalOutcome, reason?: string): void {
+    this.safeEmit('approval/decided', {
+      requestId: entry.item.requestId,
+      action: entry.item.action,
+      outcome,
+      ...(reason ? { reason } : {}),
+    });
+  }
+
+  private clearExpiredProposals(now: number): void {
+    for (const [id, entry] of this.proposals) {
+      if (entry.item.expiresAt <= now) {
+        this.proposals.delete(id);
+        this.emitProposalDecision(entry, 'cancelled', 'expired');
+      }
+    }
+  }
+
+  private newId(prefix: 'apr' | 'cfg', entries: ReadonlyMap<string, unknown>): string {
+    let id: string;
+    do {
+      id = `${prefix}-${crypto.randomBytes(4).toString('hex')}`;
+    } while (entries.has(id));
+    return id;
   }
 
   private hasHumanChannel(): boolean {
@@ -227,5 +354,6 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
 }
 
 export function apply(ctx: Context, config: ApprovalPluginConfig = {}): void {
-  new ApprovalServiceImpl(ctx, config);
+  const approval = new ApprovalServiceImpl(ctx, config);
+  ctx.inject(['pipeline'], (commandCtx) => registerApprovalCommands(commandCtx, approval));
 }

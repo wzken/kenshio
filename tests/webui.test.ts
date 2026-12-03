@@ -857,6 +857,61 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(again.allow).toBe(true);
   });
 
+  it('lists and settles deferred approvals through authenticated WebUI requests', async () => {
+    const { ctx, baseUrl } = await setupWebui();
+    await ctx.plugin(approvalPlugin, {});
+    const token = await loginAsAdmin(baseUrl, 'test-pass-123');
+    const headers = { ...authHeaders(token), 'Content-Type': 'application/json' };
+    const onApprove = vi.fn(() => ({ applied: true, summary: '已更新配置', requiresRestart: false }));
+    const diff = [{ field: 'debounceMs', before: 200, after: 350 }];
+    const proposal = ctx.approval.registerProposal({ action: 'config-update', summary: '修改防抖', category: 'pipeline', diff, onApprove });
+    if (!proposal.ok) throw new Error(proposal.error);
+    const url = `${baseUrl}/api/approvals`;
+    expect((await fetch(url)).status).toBe(401);
+    const listed = await (await fetch(url, { headers })).json();
+    expect(listed).toMatchObject({ approvals: [{ requestId: proposal.requestId, kind: 'proposal', category: 'pipeline', expiresAt: proposal.expiresAt, diff }] });
+    const decide = (allow: unknown) => fetch(`${url}/${proposal.requestId}/decide`, { method: 'POST', headers, body: JSON.stringify({ allow }) });
+    expect((await decide('true')).status).toBe(400);
+    expect(onApprove).not.toHaveBeenCalled();
+    expect(await (await decide(true)).json()).toEqual({ ok: true, allow: true, kind: 'proposal', applied: true, summary: '已更新配置', requiresRestart: false });
+    expect(await (await decide(true)).json()).toMatchObject({ ok: false, allow: true });
+    expect(onApprove).toHaveBeenCalledOnce();
+  });
+
+  it('blocks approval reads and writes in authDisabled mode', async () => {
+    const { ctx, baseUrl } = await setupWebui({ authDisabled: true });
+    await ctx.plugin(approvalPlugin, {});
+    const onApprove = vi.fn(() => ({ applied: true }));
+    const proposal = ctx.approval.registerProposal({ action: 'config-update', summary: '待审核', onApprove });
+    if (!proposal.ok) throw new Error(proposal.error);
+    const url = `${baseUrl}/api/approvals`;
+    expect((await fetch(url)).status).toBe(403);
+    expect((await fetch(`${url}/${proposal.requestId}/decide`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"allow":true}' })).status).toBe(403);
+    expect(onApprove).not.toHaveBeenCalled();
+  });
+
+  it('applies an approved partial plugin patch without overwriting unrelated saved fields', async () => {
+    const hotReload = vi.fn();
+    const { ctx, tempRoot } = await setupWebui({ corePlugins: [{ name: 'patch-target', hotReload, schema: { title: '测试', fields: {
+      timeout: { type: 'number', label: '超时' },
+      enabled: { type: 'boolean', label: '开关' },
+      token: { type: 'string', label: 'Token', secret: true },
+    } } }] });
+    const manager = ctx.pluginManager as PluginManagerServiceImpl;
+    await manager.savePluginConfig('patch-target', { timeout: 100, enabled: true, token: 'test-secret' });
+    expect(() => manager.getConfigFields('patch-target', ['token'])).toThrow('不可访问');
+    const before = manager.getConfigFields('patch-target', ['timeout']);
+    const outcomes = await Promise.allSettled([
+      manager.patchConfigFields('patch-target', { timeout: 200 }, before),
+      manager.patchConfigFields('patch-target', { timeout: 300 }, before),
+    ]);
+    expect(outcomes.map((outcome) => outcome.status)).toEqual(['fulfilled', 'rejected']);
+    await expect(manager.patchConfigFields('patch-target', { token: 'replacement' }, {})).rejects.toThrow('不可访问');
+    const saved: unknown = JSON.parse(fs.readFileSync(path.join(tempRoot, 'data', 'plugin-configs.json'), 'utf8'));
+    expect(saved).toMatchObject({ 'patch-target': { config: { timeout: 200, enabled: true, token: 'test-secret' } } });
+    expect(hotReload).toHaveBeenLastCalledWith({ timeout: 200, enabled: true, token: 'test-secret' });
+  });
+
   it('enforces streamUpload body limits: 413 on overrun, cleans partial file, keeps normal uploads working', async () => {
     const { ctx, tempRoot, baseUrl } = await setupWebui({ password: 'pw' });
     const uploadDir = path.join(tempRoot, 'data', 'cache', 'webui-uploads');

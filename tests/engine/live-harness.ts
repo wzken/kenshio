@@ -219,7 +219,7 @@ export interface LiveHarnessOptions {
   actorDebounceMs?: number;
   /** 是否预注册 WebChat 平台适配器（加载真实 ext-webchat 插件时应置 false，避免重复注册）。 */
   registerWebchatAdapter?: boolean;
-  admins?: readonly string[];
+  admins?: readonly (string | { platform: string; uid: string })[];
 }
 
 export interface LiveHarness {
@@ -259,7 +259,9 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-live-'));
   const dataDir = path.join(root, 'data');
   fs.mkdirSync(dataDir, { recursive: true });
-  fs.writeFileSync(path.join(dataDir, 'admins.json'), JSON.stringify((options.admins ?? []).map((uid) => ({ platform: 'onebot', uid }))));
+  fs.writeFileSync(path.join(dataDir, 'admins.json'), JSON.stringify((options.admins ?? []).map((entry) => (
+    typeof entry === 'string' ? { platform: 'onebot', uid: entry } : entry
+  ))));
 
   const ctx = new Context();
   await ctx.plugin(lifecyclePlugin, { dataDir, safeMode: false, registerSignalHandlers: false });

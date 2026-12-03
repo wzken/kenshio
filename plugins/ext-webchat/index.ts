@@ -466,6 +466,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   const sseClients = new Map<string, Set<WebuiResponse>>();
   const activeTurns = new Map<string, AbortController>();
+  const activeControls = new Map<string, AbortController>();
   const sessions = new Map<string, ChatSession>();
   const sessionIndex = new Map<string, SessionMeta>();
   const turns = new WeakMap<NonNullable<UnifiedMessageEvent['onProgress']>, WebChatTurn>();
@@ -663,6 +664,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   const deleteSession = (sessionId: string): void => {
     abortTurn(sessionId);
+    activeControls.get(sessionId)?.abort();
+    activeControls.delete(sessionId);
     sessions.delete(sessionId);
     sessionIndex.delete(sessionId);
     try {
@@ -1038,6 +1041,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (!text && decodedImages.items.length === 0 && decodedAudios.items.length === 0 && decodedFiles.items.length === 0) {
       return { ok: false, error: '消息内容不能为空' };
     }
+    const slashOnly = ctx.pipeline.isSlashOnlyCommand(text);
+    const concurrentControl = activeTurns.has(sessionId);
+    if (concurrentControl && (!slashOnly || activeControls.has(sessionId))) {
+      return { ok: false, error: '本会话正在执行，请等待完成或中止本轮。' };
+    }
     const displayImages = decodedImages.items.map((item) => item.display);
     const displayAudios = decodedAudios.items.map((item) => item.display);
     const userAtomId = crypto.randomUUID();
@@ -1053,15 +1061,16 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const userMessage: ChatMsg = {
       role: 'user',
       atomId: userAtomId,
-      text,
+      // Slash arguments can include a sensitive decision reason. Keep only the command in history.
+      text: slashOnly ? text.split(/\s/, 1)[0] : text,
       images: displayImages.length ? displayImages : undefined,
       audios: displayAudios.length ? displayAudios : undefined,
       files: decodedFiles.items.length ? decodedFiles.items.map((item) => ({ name: item.name })) : undefined,
       ts: userTs,
     };
-    if (activeTurns.has(sessionId)) return { ok: false, error: '本会话正在执行，请等待完成或中止本轮。' };
     const controller = new AbortController();
-    activeTurns.set(sessionId, controller);
+    const requests = concurrentControl ? activeControls : activeTurns;
+    requests.set(sessionId, controller);
     const turn: WebChatTurn = { sessionId, signal: controller.signal, reasoning: '', replies: [] };
 
     const event: UnifiedMessageEvent = {
@@ -1089,9 +1098,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         : {}),
       ...(quoted ? { quoted } : {}),
       synthetic: true,
+      // /send is reachable only through the central authenticated WebUI write gate.
+      humanInput: true,
       skipMemory,
       onProgress: (progress: ProgressEvent) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || concurrentControl) return;
         const config = pipelineConfig();
         if (progress.kind === 'reasoning') {
           if (config?.displayReasoningText !== true) return;
@@ -1118,7 +1129,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     let savedMessage: ChatMsg | undefined;
     const fail = (error: string) => {
       // ext-bridge reserves the SSE event name `error` for transport errors.
-      if (!controller.signal.aborted) pushSse(sessionId, 'failed', { sessionId, message: error });
+      if (!controller.signal.aborted && !concurrentControl) pushSse(sessionId, 'failed', { sessionId, message: error });
       return { ok: false, sessionId, message: savedMessage, replies: turn.replies, error };
     };
     try {
@@ -1127,7 +1138,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       pushSse(sessionId, 'message_saved', { sessionId, message: userMessage });
       const ingress = ctx.get('ingress') as Context['ingress'] | undefined;
       if (!ingress) return fail('本轮执行失败，请稍后重试。');
-      const receipt = await ingress.submit(event, controller.signal);
+      const receipt = await ingress.submit(event, controller.signal, { controlOnly: slashOnly });
       if (controller.signal.aborted) return fail('本轮已中止。');
       if (receipt.kind === 'rejected') return fail('消息未被接收，请稍后重试。');
       if (receipt.kind === 'turn') {
@@ -1135,18 +1146,21 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         if (status === 'aborted' || outcome === 'aborted') return fail('本轮已中止。');
         if (status === 'failed' || outcome === 'failed') return fail('本轮执行失败，请稍后重试。');
       }
-      pushSse(sessionId, 'done', { sessionId, replyCount: turn.replies.length });
+      // Session SSE terminal events belong to the ordinary turn while it is active.
+      if (!concurrentControl) pushSse(sessionId, 'done', { sessionId, replyCount: turn.replies.length });
       return { ok: true, sessionId, message: userMessage, replies: turn.replies };
     } catch {
       if (controller.signal.aborted) return fail('本轮已中止。');
       return fail(savedMessage ? '本轮执行失败，请稍后重试。' : '消息保存失败，请稍后重试。');
     } finally {
-      if (activeTurns.get(sessionId) === controller) activeTurns.delete(sessionId);
+      if (requests.get(sessionId) === controller) requests.delete(sessionId);
     }
   }, { maxBodyBytes: 32 * 1024 * 1024 });
 
   ctx.effect(() => () => {
     for (const sessionId of activeTurns.keys()) abortTurn(sessionId);
+    for (const controller of activeControls.values()) controller.abort();
+    activeControls.clear();
     for (const clients of sseClients.values()) {
       for (const response of clients) {
         try {

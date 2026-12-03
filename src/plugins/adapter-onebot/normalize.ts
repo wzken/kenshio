@@ -468,7 +468,7 @@ export async function normalizeOneBotMessage(params: {
   replyFn: (content: ReplyContent) => Promise<void>;
 }): Promise<UnifiedMessageEvent> {
   const { raw, getGroupName, replyFn } = params;
-  const selfId = params.selfId ?? (raw.self_id !== undefined ? String(raw.self_id) : '');
+  const selfId = params.selfId || (raw.self_id !== undefined ? String(raw.self_id) : '');
   const chatType = raw.message_type === 'group' ? 'group' : 'private';
   const senderId = raw.user_id !== undefined ? String(raw.user_id) : 'unknown';
   const groupId =
@@ -551,6 +551,7 @@ export async function normalizeOneBotMessage(params: {
     quoted,
     segments,
     raw,
+    ...(selfId && senderId === selfId ? { synthetic: true } : {}),
     reply: replyFn,
   };
 }

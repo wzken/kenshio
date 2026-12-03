@@ -228,7 +228,10 @@ export function createActionCardBlock(card: ActionCard): string {
         route: requiredCardText(action.route, '动作卡片 route', false),
       };
     }
-    throw new Error('动作卡片按钮类型必须是 prompt 或 navigate');
+    if (action.kind === 'approval') {
+      return { label, kind: 'approval', requestId: action.requestId, allow: action.allow };
+    }
+    throw new Error('未知的动作卡片按钮类型');
   });
   const normalized = parseActionCard({
     title,

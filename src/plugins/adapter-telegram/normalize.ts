@@ -25,10 +25,13 @@ interface NormalizeTelegramOptions {
   allowGroups?: boolean;
   allowedChatIds?: ReadonlySet<string>;
   isBotMessage?: (chatId: string, messageId: string) => boolean;
-  downloadPhoto?: (fileId: string) => Promise<TelegramInboundPhoto | undefined>;
-  onPhotoError?: () => void;
   sanitize?: (text: string) => string;
   reply: (route: TelegramReplyRoute, content: ReplyContent) => Promise<void>;
+}
+
+export interface NormalizedTelegramMessage {
+  event: UnifiedMessageEvent;
+  photoFileId?: string;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
@@ -94,7 +97,7 @@ function preferredPhoto(photos: unknown): string | undefined {
   return best?.fileId;
 }
 
-export async function normalizeTelegramMessage(options: NormalizeTelegramOptions): Promise<UnifiedMessageEvent | undefined> {
+export function normalizeTelegramMessage(options: NormalizeTelegramOptions): NormalizedTelegramMessage | undefined {
   const message = record(options.raw);
   if (!message) return undefined;
   const chat = record(message.chat);
@@ -111,8 +114,8 @@ export async function normalizeTelegramMessage(options: NormalizeTelegramOptions
 
   const sanitize = options.sanitize ?? ((text: string) => text);
   const { text, mentioned } = addressedText(message, options.botUsername);
-  const photo = preferredPhoto(message.photo);
-  if (!text && !photo) return undefined;
+  const photoFileId = preferredPhoto(message.photo);
+  if (!text && !photoFileId) return undefined;
 
   const threadId = type === 'supergroup' && (message.is_topic_message === true || chat?.is_forum === true)
     ? numberId(message.message_thread_id)
@@ -133,31 +136,29 @@ export async function normalizeTelegramMessage(options: NormalizeTelegramOptions
     };
   }
 
-  const image = photo && options.downloadPhoto
-    ? await options.downloadPhoto(photo).catch(() => {
-        options.onPhotoError?.();
-        return undefined;
-      })
-    : undefined;
   const sessionId = `telegram:${chatType}:${chatId}` as const;
   const groupName = chatType === 'group' ? stringOf(chat?.title).trim() : '';
   return {
-    platform: 'telegram',
-    chatType,
-    sessionId,
-    scopeKey: sessionId,
-    ...(chatType === 'group' ? { groupId: chatId } : {}),
-    ...(groupName ? { groupName: sanitize(groupName) } : {}),
-    ...(threadId ? { threadId } : {}),
-    messageId,
-    senderId,
-    senderName: sanitize(displayName(from) || senderId),
-    isAtBot: chatType === 'private' || mentioned,
-    isReplyToBot: Boolean(replyToId && (originalSenderId === options.botId || options.isBotMessage?.(chatId, replyToId))),
-    text: sanitize(text || '[图片]'),
-    ...(image ? { images: [image] } : {}),
-    ...(quoted ? { quoted, replyToId } : {}),
-    reply: (content) => options.reply(route, content),
+    ...(photoFileId ? { photoFileId } : {}),
+    event: {
+      platform: 'telegram',
+      chatType,
+      sessionId,
+      scopeKey: sessionId,
+      ...(chatType === 'group' ? { groupId: chatId } : {}),
+      ...(groupName ? { groupName: sanitize(groupName) } : {}),
+      ...(threadId ? { threadId } : {}),
+      messageId,
+      senderId,
+      senderName: sanitize(displayName(from) || senderId),
+      // Telegram attests whether the sender is a bot. Only human users may settle approvals.
+      ...(from?.is_bot === true ? { synthetic: true } : {}),
+      isAtBot: chatType === 'private' || mentioned,
+      isReplyToBot: Boolean(replyToId && (originalSenderId === options.botId || options.isBotMessage?.(chatId, replyToId))),
+      text: sanitize(text || '[图片]'),
+      ...(quoted ? { quoted, replyToId } : {}),
+      reply: (content) => options.reply(route, content),
+    },
   };
 }
 

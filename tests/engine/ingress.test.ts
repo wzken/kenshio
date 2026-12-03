@@ -92,6 +92,22 @@ describe('P3.4 ingress 文件入站', () => {
     expect(submit).toHaveBeenLastCalledWith(neighbor, expect.objectContaining({ messageId: neighbor.messageId }));
   });
 
+  it('keeps bypassed events out of the actor when control does not recognize them', async () => {
+    const { platform, ingested } = makePlatform();
+    const handleControl = vi.fn(async () => false);
+    const emit = vi.fn((_name: string, event: UnifiedMessageEvent) => { event.text = 'rewritten'; });
+    const ingress = createIngress({
+      ctx: { emit } as unknown as Context,
+      platform,
+      pipeline: { handleControl } as unknown as PipelineService,
+      runner: {} as TurnRunner,
+    });
+    await expect(ingress.submit(makeEvent({ text: '/approve apr-123456' }), undefined, { controlOnly: true }))
+      .resolves.toEqual({ kind: 'rejected', reason: 'unhandled-control' });
+    expect(handleControl).toHaveBeenCalledWith(expect.objectContaining({ text: 'rewritten' }), undefined);
+    expect(ingested).toHaveLength(0);
+  });
+
   it('event.files 映射为 kind=file，并清洗文件名', async () => {
     const { platform, ingested } = makePlatform();
     const handleControl = vi.fn(async () => false);
