@@ -119,9 +119,13 @@ function errorMessage(err: unknown): string {
 
 const STEERABLE_SEGMENT_TYPES = new Set(['text', 'at', 'face']);
 
+function requiresChatWakePrefix(chatType: 'private' | 'group', wake: WakeGateConfig): boolean {
+  return Boolean(wake.chatWakePrefix?.trim()) && !(chatType === 'private' && wake.privateBypassChatWakePrefix === true);
+}
+
 function canSteer(event: UnifiedMessageEvent, inbound: InboundMessage | undefined, wake: WakeGateConfig): boolean {
   const text = event.text.trim();
-  if (wake.chatWakePrefix?.trim() || !event.senderId || !text || matchCommandPrefix(text, wake.wakePrefixes)
+  if (requiresChatWakePrefix(event.chatType, wake) || !event.senderId || !text || matchCommandPrefix(text, wake.wakePrefixes)
     || event.synthetic || event.observeOnly || event.mentionsAll) return false;
   if (
     event.images?.length ||
@@ -248,6 +252,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       ...base,
       wakePrefixes: turnConfig.wakePrefixes ?? base.wakePrefixes,
       chatWakePrefix: turnConfig.chatWakePrefix ?? base.chatWakePrefix,
+      privateBypassChatWakePrefix: turnConfig.privateBypassChatWakePrefix ?? base.privateBypassChatWakePrefix,
       wakeWords: liveWords.length > 0
         ? liveWords
         : staticWords.length > 0
@@ -1242,8 +1247,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         }
         const turnConfig = currentConfig();
         const wake = wakeConfigFor(turnConfig);
-        // Every message must carry its own prefix, even when the actor has batched arrivals.
-        if (wake.chatWakePrefix?.trim()) {
+        // Every message must carry its own prefix when chatWakePrefix applies, even if batched.
+        if (entries.some((item) => requiresChatWakePrefix(item.impulse.chatType, wake))) {
           for (const [index, item] of mergedJobs.entries()) {
             if (bucket.signal.aborted) break;
             const batch = mergeActorJobs([item])!;
@@ -1291,7 +1296,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             const canInject = () => {
               if (activeSignal?.aborted || (!sameSender && !isAdmin(event))) return false;
               const liveWake = wakeConfigFor(currentConfig());
-              if (liveWake.chatWakePrefix?.trim() || matchCommandPrefix(event.text, liveWake.wakePrefixes)) return false;
+              if (requiresChatWakePrefix(event.chatType, liveWake) || matchCommandPrefix(event.text, liveWake.wakePrefixes)) return false;
               if (!scanSafety(impulse).allowed) return false;
               return evaluateGovernanceGate({
                 impulse,

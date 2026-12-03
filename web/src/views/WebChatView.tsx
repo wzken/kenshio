@@ -105,6 +105,7 @@ const EMPTY_STREAM: StreamingState = { text: '', reasoning: '', tools: [] };
 export interface WebChatViewProps {
   showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
   chatPrefix: string;
+  privateBypassChatWakePrefix?: boolean;
   onNavigate?: (nav: string, subTab: string) => void;
   authDisabled?: boolean;
   approvals?: PendingApproval[];
@@ -187,6 +188,7 @@ function ReasoningAccordion({ reasoning }: { reasoning: string }) {
 export function WebChatView({
   showToast,
   chatPrefix,
+  privateBypassChatWakePrefix = false,
   onNavigate,
   authDisabled = false,
   approvals,
@@ -729,6 +731,8 @@ export function WebChatView({
   };
 
   const activeSession = sessions.find((item) => item.id === activeId);
+  const activeChatType = activeSession?.chatType ?? newChatMode;
+  const effectiveChatPrefix = activeChatType === 'private' && privateBypassChatWakePrefix ? '' : chatPrefix;
   const artifacts = React.useMemo<ArtifactItem[]>(() => {
     const items: ArtifactItem[] = [];
     const seen = new Set<string>();
@@ -1028,8 +1032,8 @@ export function WebChatView({
                       type="button"
                       disabled={authDisabled}
                       onClick={() => {
-                        if (chatPrefix) {
-                          setDraft(`${chatPrefix} ${item.prompt}`);
+                        if (effectiveChatPrefix) {
+                          setDraft(`${effectiveChatPrefix} ${item.prompt}`);
                           textareaRef.current?.focus();
                         } else {
                           void send(item.prompt);
@@ -1455,7 +1459,7 @@ export function WebChatView({
                   }}
                   rows={1}
                   aria-label="给栞汐发消息"
-                  placeholder={chatPrefix ? `发送 ${chatPrefix} 内容 来唤醒栞汐` : '给栞汐发消息… 支持拖拽或粘贴数据文件'}
+                  placeholder={effectiveChatPrefix ? `发送 ${effectiveChatPrefix} 内容 来唤醒栞汐` : '给栞汐发消息… 支持拖拽或粘贴数据文件'}
                   className="max-h-[140px] min-h-[38px] w-full resize-none bg-transparent px-2.5 py-2 text-[13px] leading-relaxed text-zinc-900 outline-none placeholder:text-zinc-400 disabled:opacity-50 dark:text-zinc-100"
                 />
               </div>

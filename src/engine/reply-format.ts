@@ -27,6 +27,8 @@ export interface PipelineRuntimeConfig {
   wakePrefixes: readonly string[];
   /** 选填，接在唤醒前缀后才能发起普通聊天。 */
   chatWakePrefix: string;
+  /** 开启后私聊（含网页私聊）免填额外聊天唤醒前缀。 */
+  privateBypassChatWakePrefix: boolean;
   /** 群聊中无需 @ 即可唤醒 Bot 的名字/短语。 */
   wakeWords: readonly string[];
   /** 群聊唤醒冷却（毫秒，0 = 关闭）。 */

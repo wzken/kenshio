@@ -13,7 +13,7 @@ describe('pipeline runtime config', () => {
     const keys = [
       'hookTimeoutMs', 'noPermissionReply', 'blockedWords', 'safetyReplyText',
       'debounceMs', 'maxToolTurns', 'llmTimeoutMs', 'toolResultMaxChars',
-      'wakePrefixes', 'chatWakePrefix', 'wakeWords', 'cooldownMs', 'replyPrefix', 'segmentedReply',
+      'wakePrefixes', 'chatWakePrefix', 'privateBypassChatWakePrefix', 'wakeWords', 'cooldownMs', 'replyPrefix', 'segmentedReply',
       'forwardThreshold', 'replyWithMention', 'displayReasoningText',
       'showToolUseStatus', 'emptyReplyFallback',
     ] as const;
@@ -26,9 +26,14 @@ describe('pipeline runtime config', () => {
     }
 
     expect(pipelinePlugin.buildRuntimeConfig()).toEqual(pipelinePlugin.DEFAULT_PIPELINE_RUNTIME_CONFIG);
-    expect(pipelinePlugin.buildRuntimeConfig()).toMatchObject({ wakePrefixes: ['/'], chatWakePrefix: '' });
+    expect(pipelinePlugin.buildRuntimeConfig()).toMatchObject({
+      wakePrefixes: ['/'],
+      chatWakePrefix: '',
+      privateBypassChatWakePrefix: false,
+    });
     expect(pipelinePlugin.schema.fields.wakePrefixes).toMatchObject({ type: 'string[]', default: ['/'] });
     expect(pipelinePlugin.schema.fields.chatWakePrefix).toMatchObject({ type: 'string', default: '' });
+    expect(pipelinePlugin.schema.fields.privateBypassChatWakePrefix).toMatchObject({ type: 'boolean', default: false });
     const malformed = {
       hookTimeoutMs: 0,
       noPermissionReply: 'no',

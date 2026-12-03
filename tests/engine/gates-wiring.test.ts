@@ -30,14 +30,14 @@ describe('configured chat and command prefixes through ingress', () => {
     while (cleanups.length) await cleanups.pop()!();
   });
 
-  async function setup(wakePrefixes: string[], actorDebounceMs = 0) {
+  async function setup(wakePrefixes: string[], actorDebounceMs = 0, privateBypassChatWakePrefix = false) {
     const h: LiveHarness = await createLiveHarness({
       actorDebounceMs,
       governance: { defaultRateLimitPerMin: 0 },
       runnerGetConfig: () => h.ctx.pipeline.getConfig?.() ?? {},
     });
     cleanups.push(() => h.close());
-    h.ctx.pipeline.updateConfig?.({ wakePrefixes, chatWakePrefix: 'chat', wakeWords: ['栞汐'] });
+    h.ctx.pipeline.updateConfig?.({ wakePrefixes, chatWakePrefix: 'chat', privateBypassChatWakePrefix, wakeWords: ['栞汐'] });
     return h;
   }
 
@@ -63,6 +63,34 @@ describe('configured chat and command prefixes through ingress', () => {
     await h.send(groupEvent({ text: '同一个发送者继续聊', isAtBot: false }));
     expect(lastTrace(h)).toMatchObject({ outcome: 'observed', reason: 'chat_wake_prefix_required' });
     expect(h.llm.calls).toHaveLength(1);
+  });
+
+  it('allows private and WebChat private chats to bypass chatWakePrefix when enabled while keeping groups strict', async () => {
+    const h = await setup(['/'], 0, true);
+
+    await h.send(privateEvent({ text: '私聊直接说', messageId: 'priv-direct' }));
+    expect(lastTrace(h).outcome).toBe('committed');
+    expect(String(h.llm.calls[0]!.messages.at(-1)?.content)).toContain('私聊直接说');
+
+    await h.send(privateEvent({ text: '/chat 私聊带前缀', messageId: 'priv-stripped' }));
+    expect(lastTrace(h).outcome).toBe('committed');
+    expect(String(h.llm.calls[1]!.messages.at(-1)?.content)).toContain('私聊带前缀');
+    expect(String(h.llm.calls[1]!.messages.at(-1)?.content)).not.toContain('/chat');
+
+    await h.send(privateEvent({ text: '/chat' }));
+    expect(lastTrace(h)).toMatchObject({ outcome: 'blocked', reason: 'empty_chat_wake_prefix' });
+
+    await h.send(webchatEvent({ text: '网页私聊直聊', skipMemory: true }));
+    expect(lastTrace(h).outcome).toBe('committed');
+    expect(String(h.llm.calls[2]!.messages.at(-1)?.content)).toContain('网页私聊直聊');
+
+    await h.send(groupEvent({ text: '@Bot 群聊没带前缀' }));
+    expect(lastTrace(h)).toMatchObject({ outcome: 'observed', reason: 'chat_wake_prefix_required' });
+    expect(h.llm.calls).toHaveLength(3);
+
+    await h.send(groupEvent({ text: '/chat 群聊带前缀', isAtBot: false }));
+    expect(lastTrace(h).outcome).toBe('committed');
+    expect(h.llm.calls).toHaveLength(4);
   });
 
   it('优先处理已注册指令，替换旧前缀，并保留治理和网页聊天规则', async () => {

@@ -8,3 +8,7 @@ export function wakePrefixExamples(config?: Record<string, unknown>) {
   const chatWakePrefix = typeof config?.chatWakePrefix === 'string' ? config.chatWakePrefix.trim() : '';
   return { commandPrefix, chatPrefix: chatWakePrefix ? `${commandPrefix}${chatWakePrefix}` : '' };
 }
+
+export function isPrivateBypassChatWakePrefix(config?: Record<string, unknown>): boolean {
+  return config?.privateBypassChatWakePrefix === true;
+}

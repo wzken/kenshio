@@ -9,6 +9,7 @@ export interface WakeGateConfig {
   wakeWords?: readonly string[];
   wakePrefixes?: readonly string[];
   chatWakePrefix?: string;
+  privateBypassChatWakePrefix?: boolean;
   privatePrefixes?: readonly string[];
   groupWhitelist?: readonly string[];
   groupBlacklist?: readonly string[];
@@ -84,13 +85,14 @@ export function evaluateWakeGate(input: WakeGateInput): WakeGateDecision {
   let strippedText: string | undefined;
   if (requiredPrefix) {
     const match = matchChatWakePrefix(wakeTextOf(impulse, config.botUid), config.wakePrefixes, requiredPrefix);
-    if (!match.matched) {
+    if (match.matched) {
+      strippedText = match.strippedText;
+      if (!strippedText) return { route: 'ignore', reason: 'empty_chat_wake_prefix' };
+    } else if (impulse.chatType !== 'private' || config.privateBypassChatWakePrefix !== true) {
       return impulse.chatType === 'private'
         ? { route: 'ignore', reason: 'chat_wake_prefix_required' }
         : { route: 'observe', reason: 'chat_wake_prefix_required', observed: true };
     }
-    strippedText = match.strippedText;
-    if (!strippedText) return { route: 'ignore', reason: 'empty_chat_wake_prefix' };
   }
 
   if (impulse.chatType === 'private') {

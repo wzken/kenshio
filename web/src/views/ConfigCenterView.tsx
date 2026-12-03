@@ -29,7 +29,7 @@ import {
   SchemaForm,
 } from '../components/ui/coss';
 import { api, cn, errorCopy } from '../lib/utils';
-import { wakePrefixExamples } from '../lib/wake-prefix';
+import { isPrivateBypassChatWakePrefix, wakePrefixExamples } from '../lib/wake-prefix';
 import type { PrimaryNavId } from '../navigation';
 import type { LogEntry, ModelsPayload, PluginItem } from '../types';
 import { ConfigsAndLogsView } from './ConfigsAndLogsView';
@@ -342,6 +342,7 @@ export interface ConfigCenterViewProps {
 
 function WakePrefixPreview({ draft, isDirty }: { draft: Record<string, unknown>; isDirty: boolean }) {
   const { commandPrefix, chatPrefix } = wakePrefixExamples(draft);
+  const privateBypass = isPrivateBypassChatWakePrefix(draft);
   return (
     <div aria-live="polite" className="space-y-1 rounded-[10px] border border-black/[0.07] bg-zinc-50/75 px-3.5 py-2.5 text-[12.5px] text-zinc-600 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-300">
       <p>
@@ -350,7 +351,11 @@ function WakePrefixPreview({ draft, isDirty }: { draft: Record<string, unknown>;
       </p>
       <p>
         聊天唤醒：{chatPrefix ? (
-          <>发送 <code className="break-all text-zinc-900 dark:text-zinc-100">{chatPrefix} 内容</code> 才会触发 AI 回复，网页聊天也适用</>
+          privateBypass ? (
+            <>群聊需发送 <code className="break-all text-zinc-900 dark:text-zinc-100">{chatPrefix} 内容</code> 才会触发 AI 回复；私聊与网页私聊可直接发送</>
+          ) : (
+            <>发送 <code className="break-all text-zinc-900 dark:text-zinc-100">{chatPrefix} 内容</code> 才会触发 AI 回复，网页聊天也适用</>
+          )
         ) : '私聊直接发送，群聊可 @Bot 或使用唤醒词'}
       </p>
     </div>
