@@ -57,6 +57,7 @@ export const schema: PluginConfigSchema = {
 interface WebChatReplyPayload {
   text: string;
   images?: string[];
+  audios?: string[];
   files?: ChatMsg['files'];
   deliverables?: Deliverable[];
   reasoning?: string;
@@ -80,6 +81,8 @@ interface WebChatAdapterOptions {
   publish: (sessionId: string, message: ChatMsg) => void;
   /** 原生流式增量（仅 sendStream 使用）；终态仍由 persistReply + publish 落盘。 */
   publishDelta?: (sessionId: string, text: string) => void;
+  /** 把受控本地语音路径映射成当前 WebChat 的鉴权播放 URL，绝不把宿主绝对路径下发前端。 */
+  resolveAudio?: (rawPath: string, sessionId: string) => string | undefined;
 }
 
 const WEB_CHAT_CAPABILITIES: AdapterCapabilities = {
@@ -115,6 +118,13 @@ export function createWebChatPlatformAdapter(options: WebChatAdapterOptions): Pl
       const message = options.persistReply(sessionId, {
         text: outboundText(content),
         ...(content.images?.length ? { images: [...content.images] } : {}),
+        ...(content.records?.length
+          ? {
+              audios: content.records
+                .map((record) => options.resolveAudio?.(record, sessionId))
+                .filter((audio): audio is string => Boolean(audio)),
+            }
+          : {}),
         ...(content.files?.length ? { files: content.files.map((file) => ({ ...file })) } : {}),
         ...(content.deliverables?.length ? { deliverables: [...content.deliverables] } : {}),
         ...(current?.reasoning ? { reasoning: current.reasoning } : {}),
@@ -235,6 +245,11 @@ const DOWNLOAD_MIME: Record<string, string> = {
   '.gif': 'image/gif',
   '.webp': 'image/webp',
   '.zip': 'application/zip',
+};
+const TTS_AUDIO_MIME: Record<string, string> = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.opus': 'audio/ogg',
 };
 
 const IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -411,6 +426,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const storeDir = path.join(dataRoot, 'plugin-data', name);
   const storePath = path.join(storeDir, 'sessions.json');
   const messageDir = path.join(storeDir, 'messages');
+  const ttsAudioRoot = path.join(path.resolve(dataRoot), 'cache', 'ext-tts');
   const mockUserId = String(config.mockUserId || 'web-admin');
   let adminUids = new Set<string>();
   try {
@@ -424,6 +440,29 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     // 没有 admins.json 时 mockAsAdmin 一律降级为普通测试身份
   }
   const effectiveMockAdmin = Boolean(config.mockAsAdmin) && adminUids.has(mockUserId);
+
+  const resolveControlledTtsAudio = (rawPath: string): string | undefined => {
+    const ext = path.extname(rawPath).toLowerCase();
+    if (!TTS_AUDIO_MIME[ext]) return undefined;
+    try {
+      const realRoot = fs.realpathSync(ttsAudioRoot);
+      const candidate = path.resolve(rawPath);
+      const realFile = fs.realpathSync(candidate);
+      const relative = path.relative(realRoot, realFile);
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return undefined;
+      const stat = fs.lstatSync(candidate);
+      if (stat.isSymbolicLink() || !stat.isFile() || stat.size > 5 * 1024 * 1024) return undefined;
+      return realFile;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const ttsAudioUrl = (rawPath: string, sessionId: string): string | undefined => {
+    const file = resolveControlledTtsAudio(rawPath);
+    if (!file) return undefined;
+    return `/api/ext/ext-webchat/audio?sessionId=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(path.basename(file))}`;
+  };
 
   const sseClients = new Map<string, Set<WebuiResponse>>();
   const activeTurns = new Map<string, AbortController>();
@@ -651,11 +690,15 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   const normalizeReply = (
     content: ReplyContent,
-  ): { text: string; images?: string[]; files?: ChatMsg['files']; deliverables?: Deliverable[] } => {
+    sessionId: string,
+  ): { text: string; images?: string[]; audios?: string[]; files?: ChatMsg['files']; deliverables?: Deliverable[] } => {
     if (typeof content === 'string') return { text: content };
 
     const parts: string[] = [];
     const images: string[] = [...(content.images ?? [])];
+    const audios = (content.records ?? [])
+      .map((record) => ttsAudioUrl(record, sessionId))
+      .filter((audio): audio is string => Boolean(audio));
     // 网页端没有视频播放器的通用能力，统一降级为可点击链接（附在文本末尾）
     for (const video of content.videos ?? []) {
       if (video) parts.push(`🎬 ${video}`);
@@ -669,6 +712,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     return {
       text: parts.join('\n'),
       ...(images.length ? { images } : {}),
+      ...(audios.length ? { audios } : {}),
       ...(content.files?.length ? { files: content.files } : {}),
       ...(content.deliverables?.length ? { deliverables: content.deliverables } : {}),
     };
@@ -685,6 +729,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       atomId: payload.atomId ?? crypto.randomUUID(),
       text: payload.text,
       ...(payload.images?.length ? { images: payload.images } : {}),
+      ...(payload.audios?.length ? { audios: payload.audios } : {}),
       ...(payload.files?.length ? { files: payload.files } : {}),
       ...(payload.deliverables?.length ? { deliverables: payload.deliverables } : {}),
       ...(showReasoning && payload.reasoning ? { reasoning: payload.reasoning } : {}),
@@ -715,6 +760,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     persistReply: persistAssistantReply,
     publish: publishStoredMessage,
     publishDelta: (sessionId, text) => pushSse(sessionId, 'delta', { text }),
+    resolveAudio: ttsAudioUrl,
   });
   if (disposePlatformAdapter) ctx.effect(() => disposePlatformAdapter);
 
@@ -853,6 +899,44 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       return fail(404, '文件不存在');
     }
     return undefined;
+  });
+
+  /** ext-tts 的受控播放路由：只允许 data/cache/ext-tts 内真实文件，前端不接触宿主绝对路径。 */
+  ctx.webui.registerRoute(name, 'GET', '/audio', (req, res) => {
+    const fail = (status: number): undefined => {
+      try {
+        res.writeHead?.(status, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end?.(JSON.stringify({ ok: false, error: '音频不存在' }));
+      } catch {
+        // 客户端已断开
+      }
+      return undefined;
+    };
+    const sessionId = String(req.query?.sessionId ?? '');
+    const audioName = String(req.query?.name ?? '');
+    if (!/^(?:private|group):[A-Za-z0-9_.@-]{1,128}$/.test(sessionId)) return fail(400);
+    if (!/^[0-9a-f-]{36}\.(?:mp3|wav|opus)$/i.test(audioName)) return fail(404);
+    const file = resolveControlledTtsAudio(path.join(ttsAudioRoot, audioName));
+    if (!file) return fail(404);
+    const expectedUrl = `/api/ext/ext-webchat/audio?sessionId=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(audioName)}`;
+    const published = hydrateSession(sessionId)?.messages.some((message) => message.audios?.includes(expectedUrl));
+    if (!published) return fail(404);
+    try {
+      const stat = fs.statSync(file);
+      const mime = TTS_AUDIO_MIME[path.extname(file).toLowerCase()];
+      if (!mime || stat.size > 5 * 1024 * 1024) return fail(404);
+      res.writeHead?.(200, {
+        'Content-Type': mime,
+        'Content-Length': String(stat.size),
+        'Content-Disposition': `inline; filename="${audioName}"`,
+        'Cache-Control': 'private, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end?.(fs.readFileSync(file));
+      return undefined;
+    } catch {
+      return fail(404);
+    }
   });
 
   ctx.webui.registerRoute(name, 'GET', '/stream/:sessionId', async (req, res) => {
@@ -1020,7 +1104,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       },
       reply: async (content) => {
         if (controller.signal.aborted) return;
-        const normalized = normalizeReply(content);
+        const normalized = normalizeReply(content, sessionId);
         const message = persistAssistantReply(sessionId, {
           ...normalized,
           ...(turn.reasoning ? { reasoning: turn.reasoning } : {}),

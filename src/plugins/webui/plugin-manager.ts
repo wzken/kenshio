@@ -544,10 +544,11 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         );
       }
       const { __rootDir: _r, __dataDir: _d, ...cleanCfg } = newConfig;
+      const merged = mergeSchemaSecrets(entry.schema, cleanCfg, prevCfg?.config, fallbackKeys);
       this.savedConfigs[entry.id] = {
         ...(prevCfg ?? {}),
         enabled: entry.enabled,
-        config: mergeSchemaSecrets(entry.schema, cleanCfg, prevCfg?.config, fallbackKeys),
+        config: entry.schema ? filterConfigBySchema(entry.schema, merged) : merged,
       };
       this.cleanupLegacyNameKey(entry);
       this.persistSavedConfigs();

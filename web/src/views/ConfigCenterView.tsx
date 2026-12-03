@@ -16,12 +16,14 @@ import {
   Save,
   Search,
   SlidersHorizontal,
+  Volume2,
   Workflow,
   XCircle,
 } from 'lucide-react';
 import {
   Button,
   EmptyState,
+  Input,
   SchemaForm,
 } from '../components/ui/coss';
 import { api, cn, errorCopy } from '../lib/utils';
@@ -101,7 +103,175 @@ const SUB_TAB_COPY: Record<string, { title: string; description: string }> = {
   storage: { title: '本地存储', description: '记忆库归档、磁盘占用上限与本地缓存策略' },
 };
 
-const SANDBOX_SEARCH_TEXT = '隔离沙箱与工作区 sandbox python bash sidecar 执行超时 单文件上限 群聊普通成员 私聊调用 启用沙箱'.toLowerCase();
+const SANDBOX_SEARCH_TEXT = '隔离沙箱与工作区 sandbox python bash sidecar 执行超时 单文件上限 群聊普通成员 私聊调用 启用沙箱 权限矩阵'.toLowerCase();
+const TTS_SEARCH_TEXT = '语音合成 tts 音色 试听 dualOutput 双发 触发概率 openai_compatible edge_http 语音回复'.toLowerCase();
+
+interface TtsStatus {
+  enabled: boolean;
+  provider: string;
+  model: string;
+  voice: string;
+  format: string;
+  dualOutput: boolean;
+  triggerProbability: number;
+  maxChars: number;
+  configured: boolean;
+}
+
+function TtsQuickPanel({
+  onOpenPlugins,
+  showToast,
+}: {
+  onOpenPlugins?: () => void;
+  showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
+}) {
+  const [status, setStatus] = React.useState<TtsStatus | null>(null);
+  const [previewText, setPreviewText] = React.useState('你好，这是一条语音合成试听测试。');
+  const [previewing, setPreviewing] = React.useState(false);
+  const [audioUrl, setAudioUrl] = React.useState<string | null>(null);
+
+  const load = React.useCallback(async () => {
+    try {
+      const data = await api<TtsStatus>('GET', '/api/ext/ext-tts/status');
+      setStatus(data);
+    } catch {
+      setStatus(null);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  React.useEffect(() => {
+    return () => {
+      if (audioUrl) URL.revokeObjectURL(audioUrl);
+    };
+  }, [audioUrl]);
+
+  const runPreview = async () => {
+    const text = previewText.trim();
+    if (!text) {
+      showToast('请输入试听文本后再试听', 'error');
+      return;
+    }
+    setPreviewing(true);
+    try {
+      const res = await api<{ ok?: boolean; audioBase64?: string; mimeType?: string; error?: string }>(
+        'POST',
+        '/api/ext/ext-tts/preview',
+        { text },
+      );
+      if (res.ok === false || !res.audioBase64) {
+        throw new Error(res.error || '语音合成未返回音频数据');
+      }
+      const binary = atob(res.audioBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      const nextUrl = URL.createObjectURL(new Blob([bytes], { type: res.mimeType || 'audio/mpeg' }));
+      setAudioUrl((prev) => {
+        if (prev) URL.revokeObjectURL(prev);
+        return nextUrl;
+      });
+      showToast('试听音频已生成', 'success');
+    } catch (err) {
+      showToast(errorCopy('语音试听失败', '请检查 TTS 端点配置与网络后重试', err), 'error');
+    } finally {
+      setPreviewing(false);
+    }
+  };
+
+  if (!status) return null;
+
+  return (
+    <section className="border-b border-black/[0.08] py-4 dark:border-white/[0.08]">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="flex items-start gap-2.5">
+          <Volume2 className="mt-0.5 size-4 shrink-0 text-zinc-400" />
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+                语音合成（TTS）
+              </h2>
+              <span className="inline-flex items-center gap-1.5 text-[12px] text-zinc-600 dark:text-zinc-300">
+                <span
+                  className={cn(
+                    'size-1.5 rounded-full',
+                    status.enabled && status.configured
+                      ? 'bg-emerald-500'
+                      : status.enabled
+                        ? 'bg-amber-500'
+                        : 'bg-zinc-300 dark:bg-zinc-600',
+                  )}
+                />
+                {!status.enabled ? '未启用' : status.configured ? '已就绪' : '缺少端点配置'}
+              </span>
+            </div>
+            <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              将回复合成为语音发往 QQ 语音段或 WebChat 播放器；支持文字+语音双发与概率触发。
+            </p>
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button variant="ghost" size="xs" onClick={() => void load()}>
+            <RefreshCw className="size-3" />
+            刷新
+          </Button>
+          {onOpenPlugins && (
+            <Button variant="outline" size="xs" onClick={onOpenPlugins}>
+              前往插件配置
+            </Button>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-3 grid grid-cols-2 gap-2 text-[12px] sm:grid-cols-4">
+        <div className="rounded-lg border border-black/[0.06] px-2.5 py-2 dark:border-white/[0.07]">
+          <div className="text-zinc-400">音色 / 格式</div>
+          <div className="mt-0.5 truncate font-mono text-zinc-900 dark:text-zinc-100">{status.voice} · {status.format}</div>
+        </div>
+        <div className="rounded-lg border border-black/[0.06] px-2.5 py-2 dark:border-white/[0.07]">
+          <div className="text-zinc-400">模型</div>
+          <div className="mt-0.5 truncate font-mono text-zinc-900 dark:text-zinc-100">{status.model}</div>
+        </div>
+        <div className="rounded-lg border border-black/[0.06] px-2.5 py-2 dark:border-white/[0.07]">
+          <div className="text-zinc-400">输出模式</div>
+          <div className="mt-0.5 text-zinc-900 dark:text-zinc-100">{status.dualOutput ? '文字 + 语音双发' : '仅发语音'}</div>
+        </div>
+        <div className="rounded-lg border border-black/[0.06] px-2.5 py-2 dark:border-white/[0.07]">
+          <div className="text-zinc-400">触发概率 / 字数上限</div>
+          <div className="mt-0.5 font-mono text-zinc-900 dark:text-zinc-100">{Math.round(status.triggerProbability * 100)}% · {status.maxChars} 字</div>
+        </div>
+      </div>
+
+      <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+        <Input
+          inputSize="sm"
+          value={previewText}
+          onChange={(e) => setPreviewText(e.target.value)}
+          placeholder="输入一段试听文案…"
+          aria-label="语音试听文案"
+          className="sm:flex-1"
+        />
+        <Button
+          variant="outline"
+          size="sm"
+          loading={previewing}
+          disabled={!status.configured}
+          onClick={() => void runPreview()}
+        >
+          <Play className="size-3.5" />
+          合成试听
+        </Button>
+      </div>
+      {audioUrl && (
+        <div className="mt-2.5">
+          <audio controls autoPlay src={audioUrl} className="h-9 w-full max-w-sm rounded-lg" />
+        </div>
+      )}
+    </section>
+  );
+}
 
 export interface ConfigCenterViewProps {
   subTab: string;
@@ -451,6 +621,7 @@ export function ConfigCenterView({
   }
 
   const sandboxVisible = subTab === 'ai' && (!searchTerm || SANDBOX_SEARCH_TEXT.includes(searchTerm));
+  const ttsVisible = subTab === 'ai' && (!searchTerm || TTS_SEARCH_TEXT.includes(searchTerm));
 
   return (
     <div className="mx-auto max-w-4xl pb-20">
@@ -525,6 +696,12 @@ export function ConfigCenterView({
         )}
 
         {sandboxVisible && <SandboxPanel showToast={showToast} />}
+        {ttsVisible && (
+          <TtsQuickPanel
+            onOpenPlugins={onNavigate ? () => onNavigate('extensions', 'installed') : undefined}
+            showToast={showToast}
+          />
+        )}
 
         {pluginsLoading && plugins.length === 0 ? (
           <div className="space-y-4 rounded-[14px] border border-black/[0.08] bg-white p-5 dark:border-white/[0.08] dark:bg-[#14161a]">
@@ -557,7 +734,7 @@ export function ConfigCenterView({
           </div>
         ) : (
           <div className="space-y-4">
-            {filteredModules.length === 0 && !sandboxVisible ? (
+            {filteredModules.length === 0 && !sandboxVisible && !ttsVisible ? (
               <EmptyState
                 icon={<Search className="size-5" />}
                 title={`本分区未匹配到「${search.trim()}」`}

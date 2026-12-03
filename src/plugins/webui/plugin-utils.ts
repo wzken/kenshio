@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pluginIdOfSafeFile } from './plugin-targets.ts';
 import { pathToFileURL } from 'node:url';
 import type { Context, PluginConfigSchema, PluginManifest } from '../../contracts.ts';
+import { isSchemaFieldValueValid } from '../../plugin-kit.ts';
 
 export interface SavedPluginConfig {
   enabled?: boolean;
@@ -226,9 +227,10 @@ export function filterConfigBySchema(
   const allowed = new Set(Object.keys(schema.fields));
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (allowed.has(key)) {
-      out[key] = value;
-    }
+    if (!allowed.has(key)) continue;
+    const field = schema.fields[key];
+    if (field && !isSchemaFieldValueValid(field, value)) continue;
+    out[key] = value;
   }
   return out;
 }

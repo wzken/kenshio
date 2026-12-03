@@ -792,6 +792,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         }
       }
       gates.push({ node: 'safety_gate', allowed: true });
+      // SafetyGate 已完整通过（含富化与引用文本）。等待器只能在这里消费消息：
+      // 命中后本轮不进入工作记忆编译/ReasonLoop，由等待方自己通过 event.reply 回复。
+      if (pipeline.consumePendingWaiter?.(event)) {
+        finish(trace(), 'blocked', 'wait_next_reply');
+        return;
+      }
       for (const [item, enrichedText] of enrichedByAtom) {
         item.enrichedText = enrichedText;
         const seq = atomSeqOf(item.id);

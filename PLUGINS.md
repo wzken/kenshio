@@ -45,6 +45,7 @@
 | 统计与链路追踪 | `plugins/ext-observability.ts` | 数据与日志 | pipeline, webui, storage |
 | MCP 与 Skills | `plugins/ext-mcp-skills.ts` | 插件与能力 | pipeline, webui（`storage` 运行期 get） |
 | 子代理编排 | `plugins/ext-subagent.ts` | `view: subagent`（`SubagentView`） | pipeline, llm, webui |
+| 出站语音合成 | `plugins/ext-tts.ts` | 系统设置 | webui（`bot/after-llm` 串行钩子） |
 | 运维/备份 | `plugins/ext-maintenance.ts` | 系统设置 | webui, storage |
 | 联网研究 | `plugins/ext-research/` | `view: research`（`ResearchView`） | pipeline, storage, webui?, llm? |
 | QQ 拟人感知 | `plugins/ext-qq-sense/` | — | pipeline（`platform/storage/webui` 运行期 `ctx.get`） |
@@ -139,6 +140,12 @@
 - **配置**：子代理列表（`id` / `name` / `description` / `triggers` / `resident` / `scope` / `adminOnly` / 模型与工具白名单）。
 - **验收**：子代理不能再次委派自身；卸载时中断进行中的子会话；超时向工具透传 `signal`。
 
+### 8.1 出站语音合成（`ext-tts`）
+
+- **定位**：通过 `bot/after-llm` 串行钩子把文本回复追加为 OneBot `record`；失败始终放行原文本。
+- **文件落点**：`plugins/ext-tts.ts`；`inject = ['webui']`。音频缓存固定在 `data/cache/ext-tts/`，WebChat 只暴露受控播放路由。
+- **安全边界**：所有端点经 net-guard；默认拒绝私网/回环；响应上限 5MB；状态接口不返回 `apiKey` 或 Base URL。
+
 ### 9. 运维备份、脱敏诊断与安全增强（`ext-maintenance`）
 
 - **文件落点**：`plugins/ext-maintenance.ts`；交互面吸收进「系统设置」；`inject = { required: ['webui', 'storage'] }`。
@@ -214,7 +221,7 @@
 
 ### 17. 会话工作区（`ext-workspace`）
 
-- **文件落点**：`plugins/ext-workspace.ts`；`inject = { required: ['pipeline'], optional: ['storage'] }`；不注册扩展页（零侵入，纯工具）。
+- **文件落点**：`plugins/ext-workspace.ts`；`inject = { required: ['pipeline'], optional: ['storage', 'webui'] }`；不注册扩展页（零侵入，纯工具）。
 - **隔离**：每个 `scopeKey` 独立目录 `data/workspaces/<sha256(scopeKey).slice(0,16)>/`，群/私聊/网络之间物理隔离；路径先归一化为 posix 相对路径，拒绝绝对路径、`..`、NUL、反斜杠与隐藏段，写入/读取前逐段 `lstat` 拒绝符号链接并做 realpath 包含性校验。
 - **配额**：`maxFileKb`（默认 2048）/ `maxTotalMb`（64）/ `maxFiles`（200）/ `maxDepth`（6），全部可配置且非法值回退默认。
 - **工具**：`workspace_write`、`workspace_read`、`workspace_list`、`workspace_send_file`、`present_artifact`；全部 `resident=false`（不进 System Prompt 稳态前缀，保住 KV-Cache），仅按 `triggers` 在相关话术下暴露。
@@ -224,7 +231,7 @@
 
 ### 18. 隔离沙箱（`ext-sandbox`）
 
-- **文件落点**：`plugins/ext-sandbox.ts`；`inject = { required: ['pipeline'], optional: ['storage'] }`；不注册扩展页（零侵入，纯工具）。
+- **文件落点**：`plugins/ext-sandbox.ts`；`inject = { required: ['pipeline'], optional: ['webui'] }`；不注册扩展页（零侵入，纯工具）。
 - **安全边界**：代码只在 `docker/sandbox` Sidecar 执行——`internal: true` 断网网络、只读根、非 root（1000:1000）、`mem_limit/cpus/pids_limit`、`tmpfs /tmp`，且**只挂载 `data/workspaces`**（不挂 `data/memory.db`、`plugins/` 或任何密钥）。
 - **Sidecar 协议**：`POST /exec` + `Authorization: Bearer $KENSHIO_SANDBOX_TOKEN`，请求 `{scopeHash, language, code, timeoutSec}`；服务端校验 scopeHash（`^[a-f0-9]{16,64}$`）并把 cwd 锁在 `/workspaces/<scopeHash>/`，超时 `killpg(SIGKILL)`，返回 `exitCode/timedOut/stdout/stderr/changedFiles`。
 - **工具**：`sandbox_exec`（`language: python|bash`、`code`、`timeoutSec 1-60`、`sendFiles[]`）；`resident=false`，仅按 `triggers` 暴露（`画图`/`图表`/`python`/`运行代码`/`分析表格`/`生成pdf`/`生成excel`/`沙箱`/`脚本`）。

@@ -79,6 +79,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | PipelineService | updateConfig | updateConfig?(raw: Record<string, unknown>): void; |
 | PipelineService | runTurnRules | runTurnRules(req: PipelineRequest): Promise<string \| undefined>; |
 | PipelineService | selectTools | selectTools( event: UnifiedMessageEvent, decision: Decision, isAdmin: boolean, ): { tools: ToolSpec[]; droppedTools: number }; |
+| PipelineService | waitNextReply | waitNextReply(options: WaitNextReplyOptions): Promise<UnifiedMessageEvent \| null>; |
+| PipelineService | consumePendingWaiter | consumePendingWaiter?(event: UnifiedMessageEvent): boolean; |
 | PipelineService | runTool | runTool( name: string, args: unknown, event: UnifiedMessageEvent, signal?: AbortSignal, ): Promise<string \| ReplyContent>; |
 | PluginManagerService | list | list(): { file: string; enabled: boolean; status: 'running' \| 'failed' \| 'disabled' }[]; |
 | PluginManagerService | reload | reload(file: string): Promise<void>; |
@@ -205,6 +207,8 @@ ctx.pipeline.registerTool({
 
 | 类型 | 种类 | 签名 |
 | :--- | :--- | :--- |
+| PluginJsonStore | interface | export interface PluginJsonStore<T> { readonly filePath: string; load(): T; save(value: T): void; update(mutator: (current: T) => T): T; } |
+| PluginJsonStoreOptions | interface | export interface PluginJsonStoreOptions<T> { /** 文件不存在或内容不可用时返回的新值；每次都会重新调用并做深拷贝。 */ defaultValue: () => T; /** 可选的结构校验；失败时退回 `defaultValue()`。 */ validate?: (v |
 | RankedCandidate | interface | export interface RankedCandidate { id: number; score?: number; } |
 | ActionCard | interface | export interface ActionCard { title: string; description?: string; actions: ActionCardAction[]; } |
 | ActionCardAction | type | export type ActionCardAction = \| { label: string; kind: 'prompt'; prompt: string } \| { label: string; kind: 'navigate'; route: string }; |
@@ -339,6 +343,7 @@ ctx.pipeline.registerTool({
 | UnifiedMessageEvent | interface | export interface UnifiedMessageEvent { platform: string; chatType: ChatType; /** 适配器视角的会话键（`group:<gid>` / `private:<uid>`）；仅供插件历史与 WebChat 使用。 */ sessionId: st |
 | UtteranceInput | interface | export interface UtteranceInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; adapterId?: string; content: string; enrichedText?: string; mediaSha2 |
 | Visibility | type | export type Visibility = 'public' \| 'group_shared' \| 'private'; |
+| WaitNextReplyOptions | interface | export interface WaitNextReplyOptions { sessionId: string; senderId?: string; /** 默认 60s，最终钳制在 1s..300s。 */ timeoutMs?: number; signal?: AbortSignal; filter?: ( |
 | WebuiRequest | interface | export interface WebuiRequest { params?: Record<string, string>; query?: Record<string, string \| undefined>; body?: Record<string, unknown>; headers?: Record<st |
 | WebuiResponse | interface | export interface WebuiResponse { writeHead?(status: number, headers?: Record<string, string \| number \| string[]>): unknown; write?(chunk: string \| Uint8Array): |
 ---

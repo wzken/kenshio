@@ -60,7 +60,7 @@ async function createEnv(config: Record<string, unknown> = {}) {
 describe('ext-workspace 会话工作区沙箱', () => {
   it('WORKSPACE-01: 满足插件元数据，且 5 个工具默认非常驻（不进 System Prompt 稳态前缀）', async () => {
     expect(extWorkspace.name).toBe('ext-workspace');
-    expect(extWorkspace.inject).toEqual({ required: ['pipeline'], optional: ['storage'] });
+    expect(extWorkspace.inject).toEqual({ required: ['pipeline'], optional: ['storage', 'webui'] });
     expect(extWorkspace.schema.fields.maxFileKb.default).toBe(2048);
 
     const { ctx, pipeline } = await createEnv();

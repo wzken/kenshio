@@ -881,6 +881,16 @@ export interface TurnCompleted {
   content?: ReplyContent;
   committedAt: number;
 }
+export interface WaitNextReplyOptions {
+  sessionId: string;
+  senderId?: string;
+  /** 默认 60s，最终钳制在 1s..300s。 */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  filter?: (event: UnifiedMessageEvent) => boolean;
+  /** 默认 ['取消', '/cancel', '算了']；命中后消费该消息并返回 null。 */
+  cancelWords?: string[];
+}
 export interface PipelineService {
   /**
    * 开始一段新对话：v2 没有「可变会话历史」，本方法只广播
@@ -927,6 +937,13 @@ export interface PipelineService {
     decision: Decision,
     isAdmin: boolean,
   ): { tools: ToolSpec[]; droppedTools: number };
+  /**
+   * 等待同一会话/发送者的下一条消息。超时、取消词、signal 中止、会话重置、
+   * 插件卸载或同键重复注册都会以 null 结算，避免插件自建 Map + 定时器泄漏。
+   */
+  waitNextReply(options: WaitNextReplyOptions): Promise<UnifiedMessageEvent | null>;
+  /** TurnRunner 在 SafetyGate 之后调用；命中并消费时返回 true。 */
+  consumePendingWaiter?(event: UnifiedMessageEvent): boolean;
   /** 带完整权限链执行工具；`signal` 透传到工具与审批。 */
   runTool(
     name: string,
@@ -1287,6 +1304,21 @@ export type SchemaField =
       label: string;
       default?: ModelSlotValue;
       modelFilter?: { task?: ModelTaskRole; capability?: string };
+      help?: string;
+      group?: string;
+    }
+  | {
+      type: 'persona';
+      label: string;
+      default?: string;
+      help?: string;
+      group?: string;
+    }
+  | {
+      type: 'scope';
+      label: string;
+      multiple?: boolean;
+      default?: string | string[];
       help?: string;
       group?: string;
     };

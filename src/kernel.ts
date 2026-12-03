@@ -1,7 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Context, pluginLogger, type PlatformManager, type StorageService } from './contracts.ts';
+import {
+  Context,
+  pluginLogger,
+  type PlatformManager,
+  type SchemaField,
+  type StorageService,
+} from './contracts.ts';
+import { isSchemaFieldValueValid } from './plugin-kit.ts';
 import * as onebotAdapterPlugin from './plugins/adapter-onebot/index.ts';
 import * as approvalPlugin from './plugins/approval/index.ts';
 import * as authPlugin from './plugins/auth.ts';
@@ -69,13 +76,15 @@ const RESERVED_CORE_CONFIG_KEYS = new Set([
   '__rootDir', '__dataDir',
 ]);
 
-function sanitizeSavedCoreConfig(raw: Record<string, unknown> | undefined, schema?: { fields: Record<string, unknown> }): Record<string, unknown> {
+function sanitizeSavedCoreConfig(raw: Record<string, unknown> | undefined, schema?: { fields: Record<string, SchemaField> }): Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const allowed = schema?.fields ? new Set(Object.keys(schema.fields)) : undefined;
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
     if (RESERVED_CORE_CONFIG_KEYS.has(key)) continue;
     if (allowed && !allowed.has(key)) continue;
+    const field = schema?.fields[key];
+    if (field && !isSchemaFieldValueValid(field, value)) continue;
     out[key] = value;
   }
   return out;

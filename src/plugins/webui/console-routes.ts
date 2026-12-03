@@ -9,7 +9,12 @@ import { redactLogText, type RecentLogEntry } from '../logging/index.ts';
 import { getPublicSystemSettings, writeJsonAtomic } from './auth-session.ts';
 import { handleExtRoute, sendBodyError } from './ext-routes.ts';
 import { readJsonFile, readRequestBody, safeDecodeURIComponent, sendJson } from './http-utils.ts';
-import { mergeSchemaSecrets, mergeUnknownSecrets, redactSchemaSecrets } from './plugin-utils.ts';
+import {
+  filterConfigBySchema,
+  mergeSchemaSecrets,
+  mergeUnknownSecrets,
+  redactSchemaSecrets,
+} from './plugin-utils.ts';
 import type { DetailedPluginInfo } from './plugin-utils.ts';
 import {
   MODEL_STORE_SCHEMA_VERSION,
@@ -449,7 +454,13 @@ function mergePluginConfigsFile(
     const schema = schemaById.get(key);
     if (schema) {
       out[key] = isPlainObject(entry.config)
-        ? { ...entry, config: mergeSchemaSecrets(schema, entry.config, prevConfig) }
+        ? {
+            ...entry,
+            config: filterConfigBySchema(
+              schema,
+              mergeSchemaSecrets(schema, entry.config, prevConfig),
+            ),
+          }
         : withPrevious(entry, prevEntry, prevConfig);
       continue;
     }

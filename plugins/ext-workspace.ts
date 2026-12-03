@@ -12,6 +12,7 @@ import {
   type InboundFile,
   type ReplyContent,
   type UnifiedMessageEvent,
+  type WebuiService,
 } from '#kenshio/sdk';
 
 /**
@@ -29,7 +30,7 @@ import {
 
 export const name = 'ext-workspace';
 
-export const inject = { required: ['pipeline'], optional: ['storage'] };
+export const inject = { required: ['pipeline'], optional: ['storage', 'webui'] };
 
 export const schema: PluginConfigSchema = {
   title: '会话工作区（沙箱文件）',
@@ -39,6 +40,10 @@ export const schema: PluginConfigSchema = {
     maxTotalMb: { type: 'number', label: '每会话工作区上限（MB）', default: 100 },
     maxFiles: { type: 'number', label: '每会话文件数上限', default: 200 },
     maxDepth: { type: 'number', label: '目录深度上限', default: 6 },
+    allowMemberGroup: { type: 'boolean', label: '允许普通成员使用群聊工作区', default: true },
+    allowMemberPrivate: { type: 'boolean', label: '允许普通成员使用私聊工作区', default: true },
+    allowAdminGroup: { type: 'boolean', label: '允许管理员使用群聊工作区', default: true },
+    allowAdminPrivate: { type: 'boolean', label: '允许管理员使用私聊工作区', default: true },
   },
 };
 
@@ -121,6 +126,24 @@ export interface WorkspaceLimits {
   maxTotalBytes: number;
   maxFiles: number;
   maxDepth: number;
+}
+
+export interface WorkspacePermissionMatrix {
+  admin: { group: boolean; private: boolean };
+  member: { group: boolean; private: boolean };
+}
+
+export function resolveWorkspacePermissions(config: Record<string, unknown>): WorkspacePermissionMatrix {
+  return {
+    admin: {
+      group: config.allowAdminGroup !== false,
+      private: config.allowAdminPrivate !== false,
+    },
+    member: {
+      group: config.allowMemberGroup !== false,
+      private: config.allowMemberPrivate !== false,
+    },
+  };
 }
 
 function positiveNumber(raw: unknown, fallback: number): number {
@@ -524,6 +547,15 @@ function requireEvent(event: UnifiedMessageEvent | undefined): UnifiedMessageEve
   return event;
 }
 
+function isAdminEvent(ctx: Context, event: UnifiedMessageEvent): boolean {
+  try {
+    const auth = ctx.get('auth') as { isAdmin?: (event: UnifiedMessageEvent) => boolean } | undefined;
+    return auth?.isAdmin?.(event) === true;
+  } catch {
+    return false;
+  }
+}
+
 export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
   const log = pluginLogger(ctx, name);
   const dataDir =
@@ -532,8 +564,29 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       : (ctx.get('storage')?.dataDir ?? path.resolve('data'));
   const limits = resolveLimits(config);
   const enabled = config.enabled !== false;
+  const permissions = resolveWorkspacePermissions(config);
 
   const dirFor = (event: UnifiedMessageEvent): string => workspaceDirOf(dataDir, scopeKeyOfEvent(event));
+  const deniedFor = (event: UnifiedMessageEvent): string | undefined => {
+    const admin = isAdminEvent(ctx, event);
+    const allowed = admin ? permissions.admin[event.chatType] : permissions.member[event.chatType];
+    if (allowed) return undefined;
+    return `已拒绝：${admin ? '管理员' : '普通成员'}的${event.chatType === 'group' ? '群聊' : '私聊'}工作区访问已被权限矩阵关闭。`;
+  };
+
+  const webui = ctx.get('webui') as WebuiService | undefined;
+  if (webui) {
+    webui.registerRoute(name, 'GET', '/policy', () => ({
+      ok: true,
+      enabled,
+      isolation: 'scopeKey',
+      limits,
+      policy: {
+        admin: { group: permissions.admin.group, private: permissions.admin.private },
+        member: { group: permissions.member.group, private: permissions.member.private },
+      },
+    }));
+  }
 
   const writeTool = {
     name: 'workspace_write',
@@ -551,6 +604,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     },
     async execute(args: Record<string, unknown>, { event }: { event?: UnifiedMessageEvent }) {
       const evt = requireEvent(event);
+      const denied = deniedFor(evt);
+      if (denied) return denied;
       const root = dirFor(evt);
       const resolved = resolveWorkspacePath(root, args.path, limits);
       if (!resolved.ok) return resolved.error;
@@ -598,6 +653,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     },
     async execute(args: Record<string, unknown>, { event }: { event?: UnifiedMessageEvent }) {
       const evt = requireEvent(event);
+      const denied = deniedFor(evt);
+      if (denied) return denied;
       const resolved = resolveWorkspacePath(dirFor(evt), args.path, limits);
       if (!resolved.ok) return resolved.error;
       let stat: fs.Stats;
@@ -630,6 +687,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     parameters: { type: 'object', properties: {} },
     async execute(_args: Record<string, unknown>, { event }: { event?: UnifiedMessageEvent }) {
       const evt = requireEvent(event);
+      const denied = deniedFor(evt);
+      if (denied) return denied;
       const root = dirFor(evt);
       if (!fs.existsSync(root)) return '当前会话工作区为空。';
       const entries: string[] = [];
@@ -679,6 +738,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     },
     async execute(args: Record<string, unknown>, { event }: { event?: UnifiedMessageEvent }): Promise<string | ReplyContent> {
       const evt = requireEvent(event);
+      const denied = deniedFor(evt);
+      if (denied) return denied;
       const resolved = resolveWorkspacePath(dirFor(evt), args.path, limits);
       if (!resolved.ok) return resolved.error;
       let stat: fs.Stats;
@@ -720,6 +781,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     },
     async execute(args: Record<string, unknown>, { event }: { event?: UnifiedMessageEvent }): Promise<string | ReplyContent> {
       const evt = requireEvent(event);
+      const denied = deniedFor(evt);
+      if (denied) return denied;
       const rawPath = typeof args.path === 'string' ? args.path.trim() : '';
       if (!rawPath) return 'path 不能为空';
       const target = resolveArtifactTarget(dataDir, dirFor(evt), evt, rawPath, limits);
@@ -773,6 +836,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   });
   ctx.pipeline.registerGuard('ext-workspace-inbox', async (event) => {
     if (!enabled || !event.files?.length) return;
+    if (deniedFor(event)) return;
     const saved = syncInboundFiles(dirFor(event), event.files, limits);
     if (saved.length === 0) return;
     const note = saved.length === 1

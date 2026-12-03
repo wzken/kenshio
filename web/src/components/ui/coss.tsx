@@ -22,7 +22,7 @@ import {
   SlidersHorizontal,
   X,
 } from 'lucide-react';
-import { cn, formatContextWindow } from '../../lib/utils';
+import { api, cn, formatContextWindow } from '../../lib/utils';
 import type {
   ModelCallParams,
   ModelsPayload,
@@ -1432,6 +1432,177 @@ export function ModelPicker({
   );
 }
 
+function PersonaFieldPicker({ value, onChange }: { value: string; onChange: (next: string) => void }) {
+  const [options, setOptions] = React.useState<Array<{ id: string; name: string }>>([]);
+  const [loaded, setLoaded] = React.useState(false);
+
+  React.useEffect(() => {
+    let active = true;
+    api<{ personas?: Array<{ id?: string; name?: string }> }>('GET', '/api/ext/ext-persona-evolve/personas')
+      .then((res) => {
+        if (!active) return;
+        const list = Array.isArray(res?.personas)
+          ? res.personas
+              .filter((item): item is { id: string; name?: string } => typeof item?.id === 'string' && Boolean(item.id))
+              .map((item) => ({ id: item.id, name: item.name || item.id }))
+          : [];
+        setOptions(list);
+      })
+      .catch(() => {
+        if (active) setOptions([]);
+      })
+      .finally(() => {
+        if (active) setLoaded(true);
+      });
+    return () => { active = false; };
+  }, []);
+
+  const hasCurrent = !value || options.some((opt) => opt.id === value);
+  return (
+    <div className="space-y-1.5">
+      <Select selectSize="sm" value={value} onChange={(e) => onChange(e.target.value)} aria-label="选择人格">
+        <option value="">{loaded ? '留空（跟随默认人格）' : '正在加载人格列表…'}</option>
+        {!hasCurrent && <option value={value}>{value}（当前配置）</option>}
+        {options.map((opt) => (
+          <option key={opt.id} value={opt.id}>{opt.name} ({opt.id})</option>
+        ))}
+      </Select>
+    </div>
+  );
+}
+
+function ScopeFieldPicker({
+  value,
+  multiple,
+  onChange,
+}: {
+  value: string | string[];
+  multiple: boolean;
+  onChange: (next: string | string[]) => void;
+}) {
+  const [scopes, setScopes] = React.useState<Array<{ scopeKey: string; atoms?: number }>>([]);
+  const [customInput, setCustomInput] = React.useState('');
+
+  React.useEffect(() => {
+    let active = true;
+    api<{ scopes?: Array<{ scopeKey?: string; atoms?: number }> }>('GET', '/api/cognitive/scopes')
+      .then((res) => {
+        if (!active) return;
+        const list = Array.isArray(res?.scopes)
+          ? res.scopes
+              .filter((item): item is { scopeKey: string; atoms?: number } => typeof item?.scopeKey === 'string' && Boolean(item.scopeKey))
+          : [];
+        setScopes(list);
+      })
+      .catch(() => {
+        if (active) setScopes([]);
+      });
+    return () => { active = false; };
+  }, []);
+
+  if (!multiple) {
+    const single = typeof value === 'string' ? value : Array.isArray(value) ? (value[0] ?? '') : '';
+    const hasCurrent = !single || scopes.some((item) => item.scopeKey === single);
+    return (
+      <div className="space-y-1.5">
+        <Select selectSize="sm" value={single} onChange={(e) => onChange(e.target.value)} aria-label="选择会话作用域">
+          <option value="">留空（不限定作用域）</option>
+          {!hasCurrent && <option value={single}>{single}</option>}
+          {scopes.map((item) => (
+            <option key={item.scopeKey} value={item.scopeKey}>{item.scopeKey}</option>
+          ))}
+        </Select>
+        <Input
+          inputSize="sm"
+          value={single}
+          onChange={(e) => onChange(e.target.value)}
+          placeholder="也可直接输入，例如 qq:group:123456"
+          className="font-mono text-[12px]"
+        />
+      </div>
+    );
+  }
+
+  const selected = Array.isArray(value)
+    ? value.map((item) => String(item).trim()).filter(Boolean)
+    : typeof value === 'string' && value.trim()
+      ? [value.trim()]
+      : [];
+  const toggleScope = (key: string) => {
+    const next = selected.includes(key) ? selected.filter((item) => item !== key) : [...selected, key];
+    onChange(next);
+  };
+  const addCustom = () => {
+    const nextKey = customInput.trim();
+    if (!nextKey) return;
+    if (!selected.includes(nextKey)) onChange([...selected, nextKey]);
+    setCustomInput('');
+  };
+
+  return (
+    <div className="space-y-2">
+      {selected.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {selected.map((key) => (
+            <span
+              key={key}
+              className="inline-flex items-center gap-1 rounded-md border border-teal-300/70 bg-teal-50 px-2 py-0.5 font-mono text-[12px] text-teal-800 dark:border-teal-800/70 dark:bg-teal-950/50 dark:text-teal-300"
+            >
+              {key}
+              <button
+                type="button"
+                onClick={() => toggleScope(key)}
+                className="cursor-pointer opacity-70 hover:opacity-100"
+                aria-label={`移除 ${key}`}
+              >
+                <X className="size-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+      {scopes.length > 0 && (
+        <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-black/[0.08] p-2 dark:border-white/[0.08]">
+          {scopes.map((item) => {
+            const checked = selected.includes(item.scopeKey);
+            return (
+              <button
+                key={item.scopeKey}
+                type="button"
+                onClick={() => toggleScope(item.scopeKey)}
+                className={cn(
+                  'cursor-pointer rounded-md border px-2 py-0.5 font-mono text-[12px] transition-colors',
+                  checked
+                    ? 'border-teal-500 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/60 dark:text-teal-200'
+                    : 'border-black/[0.08] text-zinc-600 hover:bg-zinc-100 dark:border-white/[0.1] dark:text-zinc-300 dark:hover:bg-zinc-800',
+                )}
+              >
+                {item.scopeKey}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      <div className="flex gap-1.5">
+        <Input
+          inputSize="sm"
+          value={customInput}
+          onChange={(e) => setCustomInput(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              addCustom();
+            }
+          }}
+          placeholder="手动添加作用域，例如 qq:group:123456"
+          className="font-mono text-[12px]"
+        />
+        <Button type="button" variant="outline" size="sm" onClick={addCustom}>添加</Button>
+      </div>
+    </div>
+  );
+}
+
 /* -------------------------------------------------------------------------- */
 /* Reusable SchemaForm (for Core Rules view & Plugin Config Modals)           */
 /* -------------------------------------------------------------------------- */
@@ -1606,6 +1777,17 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
                     : undefined
             }
             placeholder="留空走全局角色默认，或选择/输入模型 UID"
+          />
+        ) : field.type === 'persona' ? (
+          <PersonaFieldPicker
+            value={typeof val === 'string' ? val : ''}
+            onChange={(next) => updateField(key, next)}
+          />
+        ) : field.type === 'scope' ? (
+          <ScopeFieldPicker
+            value={field.multiple ? (Array.isArray(val) ? val : []) : (typeof val === 'string' ? val : '')}
+            multiple={Boolean(field.multiple)}
+            onChange={(next) => updateField(key, next)}
           />
         ) : field.secret ? (
           <PasswordInput

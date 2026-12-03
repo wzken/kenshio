@@ -12,6 +12,7 @@ import {
   type TurnRule,
   type TurnRouting,
   type UnifiedMessageEvent,
+  type WaitNextReplyOptions,
 } from '../contracts.ts';
 import {
   clampToolResult,
@@ -260,6 +261,24 @@ interface RegisteredTurnRule {
   readonly rule: TurnRule;
 }
 
+interface PendingReplyWaiter {
+  readonly key: string;
+  readonly sessionId: string;
+  readonly senderId?: string;
+  readonly resolve: (event: UnifiedMessageEvent | null) => void;
+  readonly cancelWords: ReadonlySet<string>;
+  readonly filter?: (event: UnifiedMessageEvent) => boolean;
+  timer?: ReturnType<typeof setTimeout>;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+  settled?: boolean;
+}
+
+const DEFAULT_CANCEL_WORDS = ['取消', '/cancel', '算了'] as const;
+const DEFAULT_WAIT_NEXT_REPLY_TIMEOUT_MS = 60_000;
+const MIN_WAIT_NEXT_REPLY_TIMEOUT_MS = 1_000;
+const MAX_WAIT_NEXT_REPLY_TIMEOUT_MS = 300_000;
+
 /**
  * v2 流水线服务：工具注册/权限链、回合前守卫、显式回合规则、0-token 控制面。
  *
@@ -281,6 +300,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
   });
   /** 在途回合（/stop 归属校验）。 */
   private readonly turns = new TurnControl();
+  private readonly waiters = new Map<string, PendingReplyWaiter>();
   private nextHookId = 1;
   private nextRuleSeq = 1;
 
@@ -293,6 +313,15 @@ class PipelineServiceImpl extends Service implements PipelineService {
     ctx.effect(() => () => {
       untrack();
       this.turns.clearAll();
+    });
+    ctx.effect(() => {
+      const offReset = ctx.on('bot/session-reset', (sessionId) => {
+        this.cancelWaitersForSession(sessionId);
+      });
+      return () => {
+        offReset();
+        this.cancelAllWaiters();
+      };
     });
 
     // 0-Token 停止/新会话指令：斜杠在进入状态图之前处理，不占模型轮次。
@@ -594,6 +623,104 @@ class PipelineServiceImpl extends Service implements PipelineService {
     isAdmin: boolean,
   ): { tools: ToolSpec[]; droppedTools: number } {
     return this.registry.selectForRequest(event, decision, isAdmin);
+  }
+
+  private waiterKey(sessionId: string, senderId?: string): string {
+    return JSON.stringify([sessionId, senderId ?? null]);
+  }
+
+  private settleWaiter(waiter: PendingReplyWaiter, event: UnifiedMessageEvent | null): void {
+    if (waiter.settled) return;
+    waiter.settled = true;
+    if (waiter.timer) clearTimeout(waiter.timer);
+    if (waiter.signal && waiter.onAbort) {
+      waiter.signal.removeEventListener('abort', waiter.onAbort);
+    }
+    if (this.waiters.get(waiter.key) === waiter) {
+      this.waiters.delete(waiter.key);
+    }
+    waiter.resolve(event);
+  }
+
+  private cancelWaitersForSession(sessionId: string): void {
+    for (const waiter of [...this.waiters.values()]) {
+      if (waiter.sessionId === sessionId) this.settleWaiter(waiter, null);
+    }
+  }
+
+  private cancelAllWaiters(): void {
+    for (const waiter of [...this.waiters.values()]) this.settleWaiter(waiter, null);
+  }
+
+  waitNextReply(options: WaitNextReplyOptions): Promise<UnifiedMessageEvent | null> {
+    const sessionId = options.sessionId;
+    if (!sessionId || !sessionId.trim()) return Promise.resolve(null);
+    if (options.signal?.aborted) return Promise.resolve(null);
+    const rawTimeout = options.timeoutMs ?? DEFAULT_WAIT_NEXT_REPLY_TIMEOUT_MS;
+    const timeoutMs = Math.max(
+      MIN_WAIT_NEXT_REPLY_TIMEOUT_MS,
+      Math.min(
+        MAX_WAIT_NEXT_REPLY_TIMEOUT_MS,
+        Number.isFinite(rawTimeout)
+          ? Math.trunc(rawTimeout)
+          : DEFAULT_WAIT_NEXT_REPLY_TIMEOUT_MS,
+      ),
+    );
+    const cancelWords = new Set(
+      (options.cancelWords ?? [...DEFAULT_CANCEL_WORDS])
+        .map((word) => word.trim().toLowerCase())
+        .filter(Boolean),
+    );
+    const key = this.waiterKey(sessionId, options.senderId);
+    const previous = this.waiters.get(key);
+    if (previous) this.settleWaiter(previous, null);
+
+    return new Promise((resolve) => {
+      const waiter: PendingReplyWaiter = {
+        key,
+        sessionId,
+        ...(options.senderId !== undefined ? { senderId: options.senderId } : {}),
+        resolve,
+        cancelWords,
+        ...(options.filter ? { filter: options.filter } : {}),
+      };
+      waiter.timer = setTimeout(() => this.settleWaiter(waiter, null), timeoutMs);
+      waiter.timer.unref?.();
+      if (options.signal) {
+        const onAbort = () => this.settleWaiter(waiter, null);
+        waiter.signal = options.signal;
+        waiter.onAbort = onAbort;
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+      this.waiters.set(key, waiter);
+    });
+  }
+
+  consumePendingWaiter(event: UnifiedMessageEvent): boolean {
+    const exact = this.waiters.get(this.waiterKey(event.sessionId, event.senderId));
+    const wildcard = this.waiters.get(this.waiterKey(event.sessionId));
+    for (const waiter of exact === wildcard ? [exact] : [exact, wildcard]) {
+      if (!waiter) continue;
+      const text = event.text.trim().toLowerCase();
+      if (waiter.cancelWords.has(text)) {
+        this.settleWaiter(waiter, null);
+        return true;
+      }
+      let matched = true;
+      if (waiter.filter) {
+        try {
+          matched = waiter.filter(event);
+        } catch (err) {
+          console.error('[pipeline] waitNextReply filter error:', err);
+          matched = false;
+        }
+      }
+      if (matched) {
+        this.settleWaiter(waiter, event);
+        return true;
+      }
+    }
+    return false;
   }
 
   /**

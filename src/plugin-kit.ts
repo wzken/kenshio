@@ -1,6 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Context, PluginLogger } from './contracts.ts';
+import { parseActionCard } from './engine/action-card.ts';
+import type {
+  ActionCard,
+  ActionCardAction,
+  Context,
+  Deliverable,
+  DeliverableKind,
+  PluginLogger,
+  SchemaField,
+} from './contracts.ts';
 
 /**
  * 插件可用的安全工具函数（经 `src/contracts.ts` 统一导出，插件仍只依赖 contracts）。
@@ -27,6 +36,251 @@ export function writeJsonAtomic(filePath: string, data: unknown): void {
     }
     throw err;
   }
+}
+
+export interface PluginJsonStoreOptions<T> {
+  /** 文件不存在或内容不可用时返回的新值；每次都会重新调用并做深拷贝。 */
+  defaultValue: () => T;
+  /** 可选的结构校验；失败时退回 `defaultValue()`。 */
+  validate?: (value: unknown) => boolean;
+  /** 可选迁移；在 JSON 解析后、`validate` 之前执行。 */
+  migrate?: (raw: unknown) => T;
+  /** 单测隔离用数据根目录；仅在缺少 `storage` 服务时生效。 */
+  dataDir?: string;
+}
+
+export interface PluginJsonStore<T> {
+  readonly filePath: string;
+  load(): T;
+  save(value: T): void;
+  update(mutator: (current: T) => T): T;
+}
+
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/;
+const WINDOWS_RESERVED_STEM_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+function assertSafePathSegment(raw: string, label: string): string {
+  if (typeof raw !== 'string' || !raw) {
+    throw new Error(`${label} 不能为空`);
+  }
+  if (raw === '.' || raw === '..' || raw.includes('..')) {
+    throw new Error(`${label} 不能包含路径穿越片段 ".."`);
+  }
+  if (raw.includes('/') || raw.includes('\\')) {
+    throw new Error(`${label} 必须是单段路径，不能包含目录分隔符`);
+  }
+  if (/[<>:"|?*]/.test(raw)) {
+    throw new Error(`${label} 不能包含 Windows 非法字符`);
+  }
+  if (CONTROL_CHARS_RE.test(raw)) {
+    throw new Error(`${label} 不能包含控制字符`);
+  }
+  if (raw !== raw.trim() || raw.endsWith('.')) {
+    throw new Error(`${label} 不能以空格或 "." 结尾`);
+  }
+  const stem = raw.split('.', 1)[0] ?? '';
+  if (WINDOWS_RESERVED_STEM_RE.test(stem)) {
+    throw new Error(`${label} 不能使用 Windows 保留名 "${stem}"`);
+  }
+  return raw;
+}
+
+function assertScopedPath(baseDir: string, fileName: string): string {
+  const base = path.resolve(baseDir);
+  const target = path.resolve(base, fileName);
+  const relative = path.relative(base, target);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error(`文件路径越出插件数据目录: "${fileName}"`);
+  }
+  return target;
+}
+
+function assertNotSymlink(filePath: string): void {
+  try {
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      throw new Error(`拒绝通过符号链接读写插件数据: "${filePath}"`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw err;
+  }
+}
+
+/**
+ * 创建插件私有 JSON 存储。
+ *
+ * 路径优先使用 `ctx.storage.pluginDataDir(pluginName)`；无 storage 时退回
+ * `<dataDir|data>/plugin-data/<pluginName>`。文件名只允许单段安全名称，
+ * 写入始终走 `writeJsonAtomic`，损坏文件与校验失败都回落到默认值。
+ */
+export function createPluginJsonStore<T>(
+  ctx: Context,
+  pluginName: string,
+  fileName: string,
+  options: PluginJsonStoreOptions<T>,
+): PluginJsonStore<T> {
+  const safePluginName = assertSafePathSegment(pluginName, 'pluginName');
+  const safeFileName = assertSafePathSegment(fileName, 'fileName');
+  const storage = typeof ctx?.get === 'function' ? ctx.get('storage') : undefined;
+  const baseDir = storage
+    ? path.resolve(storage.pluginDataDir(safePluginName))
+    : path.resolve(options.dataDir ?? 'data', 'plugin-data', safePluginName);
+  fs.mkdirSync(baseDir, { recursive: true });
+  const filePath = assertScopedPath(baseDir, safeFileName);
+  const cloneDefault = (): T => structuredClone(options.defaultValue());
+  const load = (): T => {
+    try {
+      assertNotSymlink(filePath);
+      const raw = fs.readFileSync(filePath, 'utf8');
+      let value: unknown = JSON.parse(raw) as unknown;
+      if (options.migrate) value = options.migrate(value);
+      if (options.validate && !options.validate(value)) return cloneDefault();
+      return value as T;
+    } catch {
+      return cloneDefault();
+    }
+  };
+  const save = (value: T): void => {
+    assertNotSymlink(filePath);
+    assertScopedPath(baseDir, safeFileName);
+    writeJsonAtomic(filePath, value);
+  };
+
+  return {
+    filePath,
+    load,
+    save,
+    update(mutator: (current: T) => T): T {
+      const next = mutator(load());
+      save(next);
+      return next;
+    },
+  };
+}
+
+/** 服务端配置归一化：新选择器只放行约定类型，其余字段保持原有宽松策略。 */
+export function isSchemaFieldValueValid(field: SchemaField, value: unknown): boolean {
+  if (field.type === 'persona') {
+    return typeof value === 'string' && value.length <= 128;
+  }
+  if (field.type === 'scope') {
+    if (field.multiple === true) {
+      return Array.isArray(value) && value.every((item) => typeof item === 'string');
+    }
+    return typeof value === 'string';
+  }
+  return true;
+}
+
+const DELIVERABLE_KINDS = new Set<DeliverableKind>([
+  'markdown',
+  'code',
+  'image',
+  'table',
+  'file',
+]);
+
+function stripControlChars(value: string, keepWhitespace: boolean): string {
+  return value.replace(
+    keepWhitespace
+      ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g
+      : /[\u0000-\u001f\u007f-\u009f]/g,
+    '',
+  );
+}
+
+function requiredCardText(value: unknown, label: string, keepWhitespace: boolean): string {
+  if (typeof value !== 'string') throw new Error(`${label} 必须是字符串`);
+  const text = stripControlChars(value, keepWhitespace).trim();
+  if (!text) throw new Error(`${label} 不能为空`);
+  return text;
+}
+
+/**
+ * 构造可直接交给 WebChat 渲染的 `action-card` Markdown 块。
+ * 复用服务端 action-card 解析器，确保标题、按钮数量与 Studio 路由全部通过同一闸门。
+ */
+export function createActionCardBlock(card: ActionCard): string {
+  if (!card || typeof card !== 'object' || !Array.isArray(card.actions)) {
+    throw new Error('动作卡片必须包含 actions 数组');
+  }
+  const title = requiredCardText(card.title, '动作卡片标题', false);
+  const description =
+    card.description === undefined
+      ? undefined
+      : requiredCardText(card.description, '动作卡片描述', false);
+  const actions = card.actions.map((action: ActionCardAction): ActionCardAction => {
+    if (!action || typeof action !== 'object') {
+      throw new Error('动作卡片按钮必须是对象');
+    }
+    const label = requiredCardText(action.label, '动作卡片按钮标题', false);
+    if (action.kind === 'prompt') {
+      return {
+        label,
+        kind: 'prompt',
+        prompt: requiredCardText(action.prompt, '动作卡片 prompt', true),
+      };
+    }
+    if (action.kind === 'navigate') {
+      return {
+        label,
+        kind: 'navigate',
+        route: requiredCardText(action.route, '动作卡片 route', false),
+      };
+    }
+    throw new Error('动作卡片按钮类型必须是 prompt 或 navigate');
+  });
+  const normalized = parseActionCard({
+    title,
+    ...(description !== undefined ? { description } : {}),
+    actions,
+  });
+  if (!normalized) {
+    throw new Error('动作卡片不合法：标题/按钮数量/按钮内容或路由超出限制');
+  }
+  return `\`\`\`action-card\n${JSON.stringify(normalized)}\n\`\`\``;
+}
+
+/** 规范化交稿产物；拒绝未知 kind、绝对路径与任何 `..` 路径段。 */
+export function createDeliverable(input: Deliverable): Deliverable {
+  if (!input || typeof input !== 'object') throw new Error('交稿产物必须是对象');
+  if (!DELIVERABLE_KINDS.has(input.kind)) {
+    throw new Error(`不支持的交稿产物类型: ${String(input.kind)}`);
+  }
+  if (typeof input.path !== 'string') throw new Error('交稿产物路径必须是字符串');
+  if (CONTROL_CHARS_RE.test(input.path)) throw new Error('交稿产物路径不能包含控制字符');
+  const filePath = input.path.trim();
+  if (!filePath) throw new Error('交稿产物路径不能为空');
+  if (
+    path.posix.isAbsolute(filePath) ||
+    path.win32.isAbsolute(filePath) ||
+    /^[a-z][a-z0-9+.-]*:/i.test(filePath)
+  ) {
+    throw new Error('交稿产物路径必须是相对路径');
+  }
+  if (filePath.split(/[\\/]+/).some((segment) => segment === '..')) {
+    throw new Error('交稿产物路径不能包含 ".."');
+  }
+  let title: string | undefined;
+  if (input.title !== undefined) {
+    if (typeof input.title !== 'string') throw new Error('交稿产物标题必须是字符串');
+    title = stripControlChars(input.title, false).trim();
+    if (!title) throw new Error('交稿产物标题不能为空');
+    if (title.length > 200) throw new Error('交稿产物标题不能超过 200 个字符');
+  }
+  let mime: string | undefined;
+  if (input.mime !== undefined) {
+    if (typeof input.mime !== 'string') throw new Error('交稿产物 MIME 必须是字符串');
+    mime = stripControlChars(input.mime, false).trim();
+    if (!mime) throw new Error('交稿产物 MIME 不能为空');
+    if (mime.length > 128) throw new Error('交稿产物 MIME 不能超过 128 个字符');
+  }
+  return {
+    path: filePath,
+    kind: input.kind,
+    ...(title !== undefined ? { title } : {}),
+    ...(mime !== undefined ? { mime } : {}),
+  };
 }
 
 /**

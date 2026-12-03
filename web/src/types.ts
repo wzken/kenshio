@@ -94,6 +94,21 @@ export type SchemaField =
       modelFilter?: { task?: ModelTaskRole; capability?: string };
       help?: string;
       group?: string;
+    }
+  | {
+      type: 'persona';
+      label: string;
+      default?: string;
+      help?: string;
+      group?: string;
+    }
+  | {
+      type: 'scope';
+      label: string;
+      multiple?: boolean;
+      default?: string | string[];
+      help?: string;
+      group?: string;
     };
 
 export interface PluginConfigSchema {

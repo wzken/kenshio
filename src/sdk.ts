@@ -1,6 +1,13 @@
 export { Context, Service } from '@deepseek-ai/cordis';
 export { CONTRACT_VERSION } from './contracts.ts';
-export { pluginLogger, writeJsonAtomic } from './plugin-kit.ts';
+export {
+  createActionCardBlock,
+  createDeliverable,
+  createPluginJsonStore,
+  pluginLogger,
+  writeJsonAtomic,
+} from './plugin-kit.ts';
+export type { PluginJsonStore, PluginJsonStoreOptions } from './plugin-kit.ts';
 export { buildFtsMatchQuery, rrfFuse } from './plugins/storage-sqlite/segmenter.ts';
 export type { RankedCandidate } from './plugins/storage-sqlite/segmenter.ts';
 export { isIpLiteral, isPrivateAddress, resolveHostAddresses } from './runtime/net-guard.ts';
@@ -150,6 +157,7 @@ export type {
   UnifiedMessageEvent,
   UtteranceInput,
   Visibility,
+  WaitNextReplyOptions,
   WebuiRequest,
   WebuiResponse,
   WebuiService,

@@ -71,7 +71,7 @@ async function createEnv(config: Record<string, unknown> = {}) {
     isAdmin: (event: UnifiedMessageEvent) => event.senderId === ADMIN_ID,
   } as never);
   await ctx.plugin(
-    { name: extSandbox.name, inject: extSandbox.inject, apply: extSandbox.apply },
+    { name: extSandbox.name, inject: extSandbox.inject.required, apply: extSandbox.apply },
     { allowPrivateUsers: true, ...config, __dataDir: dataDir },
   );
   const pipeline = ctx.get('pipeline') as unknown as {
@@ -116,7 +116,7 @@ function expectReply(value: string | ReplyContent): RichReply {
 describe('ext-sandbox 隔离沙箱插件', () => {
   it('SANDBOX-01: 元数据/配置项正确，sandbox_exec 非常驻且 triggers 完整', async () => {
     expect(extSandbox.name).toBe('ext-sandbox');
-    expect(extSandbox.inject).toEqual(['pipeline']);
+    expect(extSandbox.inject).toEqual({ required: ['pipeline'], optional: ['webui'] });
     expect(extSandbox.schema.fields.enabled.default).toBe(true);
     expect(extSandbox.schema.fields.allowGroupUsers.default).toBe(false);
     expect(extSandbox.schema.fields.allowPrivateUsers.default).toBe(false);

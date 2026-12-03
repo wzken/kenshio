@@ -3,6 +3,11 @@ import webuiMd from '../../docs/guide/webui.md?raw';
 import providersMd from '../../docs/guide/providers.md?raw';
 import platformQqMd from '../../docs/guide/platform-qq.md?raw';
 import pluginDevMd from '../../docs/guide/plugin-dev.md?raw';
+import pluginToolsMd from '../../docs/guide/plugin-tools.md?raw';
+import pluginMessagingMd from '../../docs/guide/plugin-messaging.md?raw';
+import pluginConfigStorageMd from '../../docs/guide/plugin-config-storage.md?raw';
+import pluginAiJobsMd from '../../docs/guide/plugin-ai-jobs.md?raw';
+import pluginWebuiMd from '../../docs/guide/plugin-webui.md?raw';
 import roadmapMd from '../../docs/guide/roadmap.md?raw';
 
 export interface DocHeading {
@@ -141,19 +146,59 @@ export const DOC_GROUPS: DocGroup[] = [
     ],
   },
   {
-    title: '开发与演进',
+    title: '插件开发',
     items: [
       makeDoc(
         'plugin-dev',
-        '插件开发指南',
-        '开发与演进',
-        '基于 #kenshio/sdk 编写工具、守卫、配置表单与扩展页',
+        '快速开始与生命周期',
+        '插件开发',
+        '目录规范、#kenshio/sdk 唯一入口、inject 与 ctx.effect 自动清理',
         pluginDevMd,
       ),
       makeDoc(
+        'plugin-tools',
+        '指令、工具与多轮等待器',
+        '插件开发',
+        'registerTool 0-Token 斜杠指令、守卫、回合规则与 waitNextReply',
+        pluginToolsMd,
+      ),
+      makeDoc(
+        'plugin-messaging',
+        '消息收发与交互产物',
+        '插件开发',
+        'ReplyContent 多模态、createActionCardBlock、createDeliverable 与主动推送',
+        pluginMessagingMd,
+      ),
+      makeDoc(
+        'plugin-config-storage',
+        '配置表单、存储与日志',
+        '插件开发',
+        'PluginConfigSchema（含 model/persona/scope）、createPluginJsonStore 与 pluginLogger',
+        pluginConfigStorageMd,
+      ),
+      makeDoc(
+        'plugin-ai-jobs',
+        '调用 AI、认知账本与任务',
+        '插件开发',
+        'ctx.llm 对话与结构化判断、ctx.cognitive 只读查询与 ctx.jobs 后台任务',
+        pluginAiJobsMd,
+      ),
+      makeDoc(
+        'plugin-webui',
+        'WebUI 路由与扩展页',
+        '插件开发',
+        'ctx.webui.registerRoute、registerPage、同源鉴权与命名空间隔离',
+        pluginWebuiMd,
+      ),
+    ],
+  },
+  {
+    title: '演进方向',
+    items: [
+      makeDoc(
         'roadmap',
         '路线图与演进方向',
-        '开发与演进',
+        '演进方向',
         'v2 已交付里程碑、下一阶段计划与架构取舍边界',
         roadmapMd,
       ),

@@ -63,6 +63,7 @@ interface ChatMessage {
   text: string;
   atomId?: string;
   images?: string[];
+  audios?: string[];
   files?: ChatFile[];
   deliverables?: Deliverable[];
   reasoning?: string;
@@ -1051,7 +1052,14 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
                     >
                       {message.role === 'assistant' ? (
                         <MarkdownText
-                          text={message.text || (message.files?.length || message.deliverables?.length ? '已为你生成以下文件：' : '')}
+                          text={
+                            message.text
+                            || (message.files?.length || message.deliverables?.length
+                              ? '已为你生成以下文件：'
+                              : message.audios?.length
+                                ? '已发送语音回复：'
+                                : '')
+                          }
                           onPrompt={(prompt) => void send(prompt)}
                           actionsDisabled={sending || Boolean(streaming.text || streaming.reasoning || streaming.tools.length)}
                           onNavigate={(route) => {
@@ -1063,6 +1071,21 @@ export function WebChatView({ showToast, onNavigate, authDisabled = false }: Web
                         message.text
                       )}
                     </div>
+
+                    {/* 语音消息（TTS 出站语音或用户语音附件） */}
+                    {message.audios && message.audios.length > 0 && (
+                      <div className={cn('flex flex-wrap gap-2', message.role === 'user' && 'justify-end')}>
+                        {message.audios.map((src, audioIndex) => (
+                          <audio
+                            key={`${src.slice(0, 36)}-${audioIndex}`}
+                            controls
+                            preload="metadata"
+                            src={src}
+                            className="h-9 max-w-[300px] rounded-lg"
+                          />
+                        ))}
+                      </div>
+                    )}
 
                     {/* 图片产物（支持点击放大预览） */}
                     {message.images && message.images.length > 0 && (

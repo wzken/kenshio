@@ -5,6 +5,27 @@ import { api, cn, errorCopy } from '../lib/utils';
 
 type Toast = (text: string, type?: 'info' | 'error' | 'success') => void;
 
+interface RolePermission {
+  group: boolean;
+  private: boolean;
+}
+
+interface SandboxPolicyResponse {
+  ok?: boolean;
+  enabled?: boolean;
+  policy?: { admin: RolePermission; member: RolePermission };
+  sidecar?: { configured: boolean };
+  driver?: string;
+  hostExecution?: boolean;
+}
+
+interface WorkspacePolicyResponse {
+  ok?: boolean;
+  enabled?: boolean;
+  isolation?: string;
+  policy?: { admin: RolePermission; member: RolePermission };
+}
+
 interface SandboxStatus {
   configured: boolean;
   reachable: boolean;
@@ -50,6 +71,8 @@ function clampInt(raw: unknown, fallback: number, min: number, max: number): num
  */
 export function SandboxPanel({ showToast }: SandboxPanelProps) {
   const [status, setStatus] = React.useState<SandboxStatus | null>(null);
+  const [sandboxPolicy, setSandboxPolicy] = React.useState<SandboxPolicyResponse | null>(null);
+  const [workspacePolicy, setWorkspacePolicy] = React.useState<WorkspacePolicyResponse | null>(null);
   const [statusError, setStatusError] = React.useState<string | null>(null);
   const [config, setConfig] = React.useState<SandboxConfig>({});
   const [draft, setDraft] = React.useState<SandboxConfig>(DEFAULTS);
@@ -62,8 +85,14 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
   const load = React.useCallback(async () => {
     setStatusError(null);
     try {
-      const next = await api<SandboxStatus>('GET', '/api/system/sandbox-status');
+      const [next, sPol, wPol] = await Promise.all([
+        api<SandboxStatus>('GET', '/api/system/sandbox-status'),
+        api<SandboxPolicyResponse>('GET', '/api/ext/ext-sandbox/policy').catch(() => null),
+        api<WorkspacePolicyResponse>('GET', '/api/ext/ext-workspace/policy').catch(() => null),
+      ]);
       setStatus(next);
+      setSandboxPolicy(sPol);
+      setWorkspacePolicy(wPol);
     } catch (err) {
       setStatus(null);
       setStatusError(errorCopy('读取沙箱状态失败', '请检查后端是否已更新并重启', err));
@@ -234,6 +263,65 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
           <ShieldCheck className="size-3.5" />
           Sidecar 与工作区均正常，模型不会接触宿主机路径。
         </p>
+      )}
+
+      {(sandboxPolicy?.policy || workspacePolicy?.policy) && (
+        <div className="mt-3 overflow-hidden rounded-lg border border-black/[0.08] bg-white/70 dark:border-white/[0.08] dark:bg-zinc-950/50">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-black/[0.06] bg-zinc-50/80 px-3 py-2 text-[12px] text-zinc-500 dark:border-white/[0.07] dark:bg-zinc-900/60 dark:text-zinc-400">
+            <span className="font-medium text-zinc-800 dark:text-zinc-200">身份权限矩阵</span>
+            <span className="font-mono">
+              驱动：{sandboxPolicy?.driver || 'sidecar'} · 宿主机裸跑：{sandboxPolicy?.hostExecution ? '开启' : '已禁止'}
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-[12px]">
+              <thead>
+                <tr className="border-b border-black/[0.06] text-zinc-500 dark:border-white/[0.06] dark:text-zinc-400">
+                  <th className="px-3 py-1.5 font-medium">身份与场景</th>
+                  <th className="px-3 py-1.5 font-medium">工作区文件访问</th>
+                  <th className="px-3 py-1.5 font-medium">断网沙箱执行代码</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-black/[0.05] dark:divide-white/[0.06]">
+                {[
+                  {
+                    label: '普通成员 · 群聊',
+                    ws: workspacePolicy?.policy?.member.group,
+                    sb: sandboxPolicy?.policy?.member.group,
+                  },
+                  {
+                    label: '普通成员 · 私聊',
+                    ws: workspacePolicy?.policy?.member.private,
+                    sb: sandboxPolicy?.policy?.member.private,
+                  },
+                  {
+                    label: '管理员 · 群聊 / 私聊',
+                    ws: workspacePolicy?.policy ? (workspacePolicy.policy.admin.group && workspacePolicy.policy.admin.private) : undefined,
+                    sb: sandboxPolicy?.policy ? (sandboxPolicy.policy.admin.group && sandboxPolicy.policy.admin.private) : undefined,
+                  },
+                ].map((row) => (
+                  <tr key={row.label}>
+                    <td className="px-3 py-1.5 font-medium text-zinc-800 dark:text-zinc-200">{row.label}</td>
+                    <td className="px-3 py-1.5">
+                      {row.ws === undefined ? '—' : row.ws ? (
+                        <span className="text-emerald-700 dark:text-emerald-400">仅当前会话工作区</span>
+                      ) : (
+                        <span className="text-zinc-400">禁止</span>
+                      )}
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {row.sb === undefined ? '—' : row.sb ? (
+                        <span className="text-emerald-700 dark:text-emerald-400">允许</span>
+                      ) : (
+                        <span className="text-zinc-400">禁止</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
       )}
 
       <div className="mt-3.5 divide-y divide-black/[0.06] border-t border-black/[0.06] dark:divide-white/[0.06] dark:border-white/[0.06]">

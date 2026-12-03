@@ -117,7 +117,7 @@ async function createSubagentTestEnv(opts: {
 }
 
 describe('ext-subagent plugin', () => {
-  it('satisfies plugin metadata, line budget (<= 470), and WebUI CRUD + agents.json persistence', async () => {
+  it('satisfies plugin metadata, line budget (<= 650), and WebUI CRUD + agents.json persistence', async () => {
     expect(extSubagent.name).toBe('ext-subagent');
     expect(extSubagent.inject).toEqual({ required: ['pipeline', 'llm', 'webui'] });
     expect(extSubagent.schema.fields.maxTurns.default).toBe(4);
@@ -125,11 +125,11 @@ describe('ext-subagent plugin', () => {
 
     const srcPath = path.resolve('plugins', 'ext-subagent.ts');
     const src = fs.readFileSync(srcPath, 'utf8');
-    // P4.3: signal 透传 / auth fail-closed / runId 防覆盖 / 代理数上限带来约 30 行增量。
-    expect(src.replace(/\r?\n$/, '').split(/\r?\n/).length).toBeLessThanOrEqual(470);
+    // 动态子代理与每会话 FIFO 调度器带来约 150 行增量；上限仍用于防止无边界膨胀。
+    expect(src.replace(/\r?\n$/, '').split(/\r?\n/).length).toBeLessThanOrEqual(650);
 
     const { ctx, dirs, routes, pages, pluginScope } = await createSubagentTestEnv({
-      config: { timeoutMs: 300_000 }, // verify clamped to 120000
+      config: { timeoutMs: 900_000 }, // verify clamped to 600000
       onChat: () => ({ text: 'ok' }),
     });
 
@@ -156,7 +156,7 @@ describe('ext-subagent plugin', () => {
 
     const toolInfo = ctx.pipeline.listTools().find((t) => t.name === 'delegate_translator');
     expect(toolInfo).toBeDefined();
-    expect(toolInfo!.spec.timeoutMs).toBe(120_000);
+    expect(toolInfo!.spec.timeoutMs).toBe(600_000);
     expect(toolInfo!.spec.triggers).toEqual(['翻译']);
 
     expect(JSON.parse(fs.readFileSync(path.join(dirs.dataDir, 'agents.json'), 'utf8'))).toHaveLength(1);

@@ -32,6 +32,9 @@ interface AgentsResponse {
   maxTurns?: number;
   timeoutMs?: number;
   running?: number;
+  queued?: number;
+  enableDynamicAgent?: boolean;
+  maxConcurrentPerSession?: number;
   availableTools?: AvailableTool[];
 }
 
@@ -97,6 +100,9 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
   const [modelUids, setModelUids] = React.useState<string[]>([]);
   const [history, setHistory] = React.useState<HistoryEntry[]>([]);
   const [running, setRunning] = React.useState(0);
+  const [queued, setQueued] = React.useState(0);
+  const [enableDynamicAgent, setEnableDynamicAgent] = React.useState(false);
+  const [maxConcurrentPerSession, setMaxConcurrentPerSession] = React.useState(3);
   const [timeoutMs, setTimeoutMs] = React.useState(45_000);
   const [selectedId, setSelectedId] = React.useState('');
   const [loading, setLoading] = React.useState(true);
@@ -131,6 +137,9 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
           : [],
       );
       setRunning(Number(agentData.running) || 0);
+      setQueued(Number(agentData.queued) || 0);
+      setEnableDynamicAgent(agentData.enableDynamicAgent === true);
+      if (typeof agentData.maxConcurrentPerSession === 'number') setMaxConcurrentPerSession(agentData.maxConcurrentPerSession);
       if (typeof agentData.timeoutMs === 'number') setTimeoutMs(agentData.timeoutMs);
       setHistory(Array.isArray(historyData.history) ? historyData.history : []);
       setSelectedId((current) => (nextAgents.some((agent) => agent.id === current) ? current : nextAgents[0]?.id ?? ''));
@@ -295,7 +304,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
       <ExtPageHeader
         icon={<Bot className="size-4.5" />}
         title="子代理编排"
-        description={`delegate_* 工具按触发词路由；单次 ${Math.round(timeoutMs / 1000)}s 超时。`}
+        description={`delegate_* 按触发词路由 · 每会话并发上限 ${maxConcurrentPerSession} · 单次 ${Math.round(timeoutMs / 1000)}s 超时${enableDynamicAgent ? ' · 动态通用子代理 spawn_subagent 已启用' : ''}。`}
         actions={
           <>
             <Button variant="outline" size="sm" loading={loading} onClick={() => void load()}>
@@ -312,9 +321,19 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
 
       <ExtError message={error} onRetry={() => void load()} />
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-        <ExtKpi label="子代理" value={agents.length} detail={`${agents.filter((agent) => agent.enabled).length} 个启用`} tone="info" />
-        <ExtKpi label="运行中" value={running} detail="含群聊触发与试跑" tone={running ? 'warning' : 'success'} />
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <ExtKpi
+          label="子代理"
+          value={agents.length}
+          detail={`${agents.filter((agent) => agent.enabled).length} 个启用${enableDynamicAgent ? ' · 含动态子代理' : ''}`}
+          tone="info"
+        />
+        <ExtKpi
+          label="运行 / 排队"
+          value={queued > 0 ? `${running} / ${queued}` : running}
+          detail={`每会话并发上限 ${maxConcurrentPerSession}`}
+          tone={running || queued ? 'warning' : 'success'}
+        />
         <ExtKpi label="历史成功率" value={`${historySuccess}%`} detail={`${history.length} 条历史`} />
         <ExtKpi label="可用工具" value={tools.length} detail="排除 delegate_* 与特权工具" />
       </div>

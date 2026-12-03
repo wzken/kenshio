@@ -1,6 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { Context, pluginLogger, type PluginConfigSchema, type ReplyContent, type UnifiedMessageEvent } from '#kenshio/sdk';
+import {
+  Context,
+  pluginLogger,
+  type PluginConfigSchema,
+  type ReplyContent,
+  type UnifiedMessageEvent,
+  type WebuiService,
+} from '#kenshio/sdk';
 import {
   resolveLimits,
   resolveWorkspacePath,
@@ -20,7 +27,7 @@ import {
  */
 
 export const name = 'ext-sandbox';
-export const inject: string[] = ['pipeline'];
+export const inject = { required: ['pipeline'], optional: ['webui'] };
 
 export const schema: PluginConfigSchema = {
   title: '隔离沙箱（Python/Bash）',
@@ -35,6 +42,24 @@ export const schema: PluginConfigSchema = {
       type: 'boolean',
       label: '允许非管理员私聊调用',
       default: false,
+    },
+    allowMemberGroup: {
+      type: 'boolean',
+      label: '普通成员群聊覆盖（留空沿用 allowGroupUsers）',
+    },
+    allowMemberPrivate: {
+      type: 'boolean',
+      label: '普通成员私聊覆盖（留空沿用 allowPrivateUsers）',
+    },
+    allowAdminGroup: {
+      type: 'boolean',
+      label: '允许管理员在群聊执行',
+      default: true,
+    },
+    allowAdminPrivate: {
+      type: 'boolean',
+      label: '允许管理员私聊执行',
+      default: true,
     },
     defaultTimeoutSec: {
       type: 'number',
@@ -73,6 +98,87 @@ export interface SandboxResponse {
   stdout: string;
   stderr: string;
   changedFiles: Array<{ path: string; size: number }>;
+}
+
+export interface SandboxPermissionMatrix {
+  admin: { group: boolean; private: boolean };
+  member: { group: boolean; private: boolean };
+}
+
+export interface SandboxDriverRequest {
+  endpoint: string;
+  token: string;
+  scopeHash: string;
+  language: 'python' | 'bash';
+  code: string;
+  timeoutSec: number;
+  signal: AbortSignal;
+}
+
+export interface SandboxDriverResult {
+  ok: boolean;
+  status: number;
+  payload: unknown;
+}
+
+/** 唯一代码执行扩展点：默认实现只连断网 Sidecar，不允许在宿主进程内执行脚本。 */
+export interface SandboxDriver {
+  readonly id: string;
+  execute(request: SandboxDriverRequest): Promise<SandboxDriverResult>;
+}
+
+export const sidecarSandboxDriver: SandboxDriver = {
+  id: 'sidecar-http',
+  async execute(request) {
+    const response = await fetch(request.endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${request.token}` },
+      body: JSON.stringify({
+        scopeHash: request.scopeHash,
+        language: request.language,
+        code: request.code,
+        timeoutSec: request.timeoutSec,
+      }),
+      signal: request.signal,
+      redirect: 'error',
+    });
+    const payload = await response.json().catch(() => undefined);
+    return { ok: response.ok, status: response.status, payload };
+  },
+};
+
+export function resolveSandboxPermissions(config: Record<string, unknown>): SandboxPermissionMatrix {
+  const memberGroup = typeof config.allowMemberGroup === 'boolean'
+    ? config.allowMemberGroup
+    : config.allowGroupUsers === true;
+  const memberPrivate = typeof config.allowMemberPrivate === 'boolean'
+    ? config.allowMemberPrivate
+    : config.allowPrivateUsers === true;
+  return {
+    admin: {
+      group: config.allowAdminGroup !== false,
+      private: config.allowAdminPrivate !== false,
+    },
+    member: { group: memberGroup, private: memberPrivate },
+  };
+}
+
+function safeDriverId(driver: SandboxDriver): string {
+  const raw = String(driver.id ?? '').trim();
+  return /^[a-zA-Z0-9._-]{1,64}$/.test(raw) ? raw : 'custom';
+}
+
+function resolveDriver(config: Record<string, unknown>): SandboxDriver {
+  const candidate = config.driver;
+  if (
+    candidate &&
+    typeof candidate === 'object' &&
+    typeof (candidate as { id?: unknown }).id === 'string' &&
+    typeof (candidate as { execute?: unknown }).execute === 'function'
+  ) {
+    return candidate as SandboxDriver;
+  }
+  return sidecarSandboxDriver;
 }
 
 const errorMessage = (err: unknown): string => (err instanceof Error ? err.message : String(err));
@@ -164,12 +270,30 @@ function isAdminEvent(ctx: Context, event: UnifiedMessageEvent): boolean {
 export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
   const log = pluginLogger(ctx, name);
   const dataDir = typeof config.__dataDir === 'string' ? path.resolve(config.__dataDir) : (ctx.get('storage')?.dataDir ?? path.resolve('data'));
-  if (config.enabled === false) {
+  const permissions = resolveSandboxPermissions(config);
+  const driver = resolveDriver(config);
+  const enabled = config.enabled !== false;
+  const webui = ctx.get('webui') as WebuiService | undefined;
+  if (webui) {
+    webui.registerRoute(name, 'GET', '/policy', () => {
+      const configured = resolveSandbox().ok;
+      return {
+        ok: true,
+        enabled,
+        policy: {
+          admin: { group: permissions.admin.group, private: permissions.admin.private },
+          member: { group: permissions.member.group, private: permissions.member.private },
+        },
+        sidecar: { configured },
+        driver: safeDriverId(driver),
+        hostExecution: false,
+      };
+    });
+  }
+  if (!enabled) {
     log.info('沙箱执行工具已禁用（config.enabled=false）');
     return;
   }
-  const allowGroupUsers = config.allowGroupUsers === true;
-  const allowPrivateUsers = config.allowPrivateUsers === true;
   const defaultTimeoutSec = clampInt(config.defaultTimeoutSec, MIN_DEFAULT_TIMEOUT_SEC, MAX_TIMEOUT_SEC, 30);
   const maxFileBytes = clampInt(config.maxFileSizeMb, 1, 100, 20) * 1024 * 1024;
   const workspaceLimits = resolveLimits(config);
@@ -203,12 +327,16 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     ) {
       if (!event) return '沙箱执行需要会话上下文（event），当前调用缺少 event。';
       if (signal.aborted) return '沙箱调用已取消，本次没有执行任何代码。';
-      // 权限：默认仅 Bot 管理员可用；群聊/私聊分别由 allowGroupUsers / allowPrivateUsers 放开。
-      if (!isAdminEvent(ctx, event)) {
-        if (event.chatType === 'group' && !allowGroupUsers) {
+      const admin = isAdminEvent(ctx, event);
+      const allowed = admin ? permissions.admin[event.chatType] : permissions.member[event.chatType];
+      if (!allowed) {
+        if (admin) {
+          return `已拒绝：管理员${event.chatType === 'group' ? '群聊' : '私聊'}代码执行已被权限矩阵关闭。`;
+        }
+        if (event.chatType === 'group') {
           return '已拒绝：群聊普通成员默认不能执行沙箱代码。请让 Bot 管理员在「隔离沙箱」配置中开启「允许群聊普通成员调用」。';
         }
-        if (event.chatType === 'private' && !allowPrivateUsers) {
+        if (event.chatType === 'private') {
           return '已拒绝：非管理员私聊默认不能执行沙箱代码。请让 Bot 管理员在「隔离沙箱」配置中开启「允许非管理员私聊调用」。';
         }
       }
@@ -228,17 +356,19 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       const timeoutController = new AbortController();
       const timer = setTimeout(() => timeoutController.abort(), timeoutSec * 1000 + 15_000);
       const requestSignal = AbortSignal.any([signal, timeoutController.signal]);
-      let response: Response;
+      let response: SandboxDriverResult;
       let payload: unknown;
       try {
-        response = await fetch(sandbox.endpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sandbox.token}` },
-          body: JSON.stringify({ scopeHash, language, code, timeoutSec }),
+        response = await driver.execute({
+          endpoint: sandbox.endpoint,
+          token: sandbox.token,
+          scopeHash,
+          language,
+          code,
+          timeoutSec,
           signal: requestSignal,
-          redirect: 'error',
         });
-        payload = await response.json().catch(() => undefined);
+        payload = response.payload;
       } catch (err) {
         log.warn(`沙箱调用失败：${errorMessage(err)}`);
         if (signal.aborted) return '沙箱调用已取消，本次没有产生任何文件。';
@@ -292,7 +422,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   const resolved = resolveSandbox();
   log.info(resolved.ok
-    ? `沙箱工具已就绪：${resolved.endpoint}（默认超时 ${defaultTimeoutSec}s，群聊普通成员${allowGroupUsers ? '可用' : '禁用'}，非管理员私聊${allowPrivateUsers ? '可用' : '禁用'}）`
+    ? `沙箱工具已就绪：driver=${driver.id}（默认超时 ${defaultTimeoutSec}s，群聊普通成员${permissions.member.group ? '可用' : '禁用'}，非管理员私聊${permissions.member.private ? '可用' : '禁用'}）`
     : `沙箱工具已注册但暂不可用：${resolved.reason}`);
 }
 
