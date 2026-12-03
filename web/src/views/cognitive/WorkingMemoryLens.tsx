@@ -10,7 +10,7 @@ import { friendlyError, isApiStatus } from '../../lib/ui-errors';
 import type { ScopeSelection } from '../../lib/use-scope-selection';
 import { useToast, InlineToast } from '../../lib/use-toast';
 import { ScopeField } from '../../components/ScopeField';
-import { Modal } from '../../components/ui/coss';
+import { Modal, Select } from '../../components/ui/coss';
 import { ProactiveConfigCard } from './ProactiveConfigCard';
 
 const PATH_LABELS: Record<string, string> = {
@@ -488,7 +488,7 @@ export function WorkingMemoryLens({
             </div>
           </div>
 
-          <div className="grid gap-4 xl:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2 [&>*]:min-w-0">
             {/* 长期画像卡编辑器 */}
             <div className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
               <div className="mb-3 flex items-center justify-between gap-2">
@@ -549,18 +549,19 @@ export function WorkingMemoryLens({
                     placeholder="例如 群聊概况"
                   />
                 </label>
-                <label className="block text-[12px] font-medium text-zinc-600 dark:text-zinc-400">
-                  可见范围
-                  <select
-                    className="mt-1 w-full rounded-xl border border-zinc-200 bg-white px-2.5 py-1.5 text-[13px] dark:border-zinc-700 dark:bg-zinc-900"
+                <div className="block text-[12px] font-medium text-zinc-600 dark:text-zinc-400">
+                  <span className="mb-1 block">可见范围</span>
+                  <Select
+                    selectSize="sm"
+                    aria-label="画像可见范围"
                     value={draft.visibility}
-                    onChange={(event) => setDraft((current) => ({ ...current, visibility: event.target.value }))}
+                    onValueChange={(next) => setDraft((current) => ({ ...current, visibility: next }))}
                   >
                     <option value="group_shared">{formatVisibility('group_shared')}</option>
                     <option value="private">{formatVisibility('private')}</option>
                     <option value="public">{formatVisibility('public')}</option>
-                  </select>
-                </label>
+                  </Select>
+                </div>
               </div>
 
               <label className="mt-3 block text-[12px] font-medium text-zinc-600 dark:text-zinc-400">

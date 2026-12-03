@@ -30,6 +30,7 @@ import type {
   UnifiedMessageEvent,
   WorkingMemoryAssembler,
 } from '../contracts.ts';
+import { normalizeProactiveConfig } from '../contracts.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
 import { mergeActorJobs, type ControlledSteerScheduler, type MergedActorBatch } from './actor.ts';
 import { ingestAndEnrich } from './graph.ts';
@@ -175,6 +176,34 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       log.warn('读取流水线实时配置失败，沿用启动配置', err);
       return config;
     }
+  }
+  function proactiveConfigFor(scopeKey: ScopeKey): ReturnType<typeof normalizeProactiveConfig> {
+    const row = db
+      .prepare('SELECT config_json FROM proactive_config WHERE scope_key = ?')
+      .get(scopeKey) as { config_json: string } | undefined;
+    if (!row) return normalizeProactiveConfig({});
+    try {
+      return normalizeProactiveConfig(JSON.parse(row.config_json));
+    } catch {
+      return normalizeProactiveConfig({});
+    }
+  }
+  function suppressProactive(
+    scopeKey: ScopeKey,
+    at: number,
+    cooldownMinutes: number,
+  ): void {
+    const config = proactiveConfigFor(scopeKey);
+    const until = Math.max(
+      config.suppressedUntil ?? 0,
+      at + Math.max(0, Math.floor(cooldownMinutes)) * 60_000,
+    );
+    db.prepare(
+      `INSERT INTO proactive_config (scope_key, config_json, updated_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(scope_key) DO UPDATE
+       SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
+    ).run(scopeKey, JSON.stringify({ ...config, suppressedUntil: until }), at);
   }
   const personaResolver: PersonaResolver = createPersonaResolver({
     personas,
@@ -649,12 +678,39 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             log.warn('刷新成员别名失败（忽略）', err);
           }
         }
-        // 真人消息进入反馈窗：30 分钟内被回复的主动消息记为 replied（驱动接话率乘子）。
+        // 真人消息进入反馈窗：先识别“闭嘴”类 hush；命中后写冷静期且绝不奖励为 replied。
         if (item.kind === 'message' && item.skipMemory !== true) {
+          let hushed = false;
           try {
-            options.feedback?.recordHumanReply(item.scopeKey, item.receivedAt);
+            const proactiveConfig = proactiveConfigFor(item.scopeKey);
+            const hush = proactiveConfig.hush;
+            const body = String(item.text ?? '').trim();
+            if (
+              options.feedback &&
+              entry.event.synthetic !== true &&
+              hush?.enabled === true &&
+              body.length > 0 &&
+              body.length <= (hush.maxMessageChars ?? 24)
+            ) {
+              const normalized = body.toLowerCase();
+              const matched = (hush.keywords ?? []).some((keyword) =>
+                normalized.includes(keyword.toLowerCase()),
+              );
+              if (matched) {
+                const updated = options.feedback.recordHush(
+                  item.scopeKey,
+                  item.receivedAt,
+                  Math.max(30, hush.windowSec ?? 180) * 1_000,
+                );
+                if (updated > 0) {
+                  suppressProactive(item.scopeKey, item.receivedAt, hush.cooldownMinutes ?? 180);
+                  hushed = true;
+                }
+              }
+            }
+            if (!hushed) options.feedback?.recordHumanReply(item.scopeKey, item.receivedAt);
           } catch (err) {
-            log.warn('记录真人回复失败（忽略）', err);
+            log.warn('处理主动回复反馈失败（忽略）', err);
           }
         }
         await dispatchParallel('bot/message-observe', entry.event, signal);

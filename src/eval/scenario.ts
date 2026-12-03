@@ -39,7 +39,8 @@ export function validateScenario(raw: unknown): ScenarioValidation {
   }
 
   const turns = scenario.turns;
-  if (!Array.isArray(turns) || turns.length === 0) {
+  const proactiveTick = scenario.tier === 'proactive' && isObject(scenario.setup) && isObject(scenario.setup.proactive);
+  if (!Array.isArray(turns) || (turns.length === 0 && !proactiveTick)) {
     errors.push('turns 至少要有 1 条');
   } else {
     for (const [index, turn] of turns.entries()) {

@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Activity, Plus, RefreshCw, Save, Search, Trash2, Wand2, X } from 'lucide-react';
-import { Modal } from '../components/ui/coss';
+import { Modal, Select } from '../components/ui/coss';
 import { formatScopeKey } from '../lib/humanize';
 import { api, cn, errorCopy } from '../lib/utils';
 
@@ -197,11 +197,11 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
             <h3 className="mb-2 flex items-center gap-1.5 text-[13px] font-semibold text-zinc-900 dark:text-zinc-100"><Save className="size-3.5 text-zinc-400" />{editing ? `编辑 ${editing}` : '新增规则'}</h3>
             <div className="grid gap-2 sm:grid-cols-2">
               <label className="space-y-1 sm:col-span-2"><span className="text-[12px] text-zinc-500">目标对话标识（群号或私聊 ID）</span><input className={inputClass} value={form.sessionId} onChange={(event) => setForm({ ...form, sessionId: event.target.value })} placeholder="例如 group:123456 或 private:u01" /></label>
-              <label className="space-y-1"><span className="text-[12px] text-zinc-500">模式</span><select className={inputClass} value={form.mode} onChange={(event) => setForm({ ...form, mode: event.target.value as 'allow' | 'deny' })}><option value="allow">放行</option><option value="deny">拒绝</option></select></label>
-              <label className="space-y-1"><span className="text-[12px] text-zinc-500">唤醒模式</span><select className={inputClass} value={form.wakeMode} onChange={(event) => setForm({ ...form, wakeMode: event.target.value })}>{WAKE_MODES.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label>
+              <div className="space-y-1"><span className="text-[12px] text-zinc-500">模式</span><Select selectSize="sm" aria-label="规则模式" value={form.mode} onValueChange={(next) => setForm({ ...form, mode: next as 'allow' | 'deny' })}><option value="allow">放行</option><option value="deny">拒绝</option></Select></div>
+              <div className="space-y-1"><span className="text-[12px] text-zinc-500">唤醒模式</span><Select selectSize="sm" aria-label="唤醒模式" value={form.wakeMode} onValueChange={(next) => setForm({ ...form, wakeMode: next })}>{WAKE_MODES.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</Select></div>
               <label className="space-y-1"><span className="text-[12px] text-zinc-500">每分钟限流</span><input type="number" min={0} className={inputClass} value={form.rateLimitPerMin ?? ''} onChange={(event) => setForm({ ...form, rateLimitPerMin: event.target.value ? Number(event.target.value) : undefined })} placeholder={String(data.defaultRateLimitPerMin)} /></label>
-              <label className="space-y-1"><span className="text-[12px] text-zinc-500">人格覆盖</span><select className={inputClass} value={form.personaId ?? ''} onChange={(event) => setForm({ ...form, personaId: event.target.value || undefined })}><option value="">跟随默认</option>{data.personas.map((id) => <option key={id} value={id}>{data.personaLabels[id] ?? id}</option>)}</select></label>
-              <label className="space-y-1"><span className="text-[12px] text-zinc-500">模型覆盖</span><select className={inputClass} value={form.modelOverride?.uid ?? ''} onChange={(event) => setForm({ ...form, modelOverride: event.target.value ? { uid: event.target.value } : undefined })}><option value="">跟随任务路由</option>{data.models.map((uid) => <option key={uid} value={uid}>{uid}</option>)}</select></label>
+              <div className="space-y-1"><span className="text-[12px] text-zinc-500">人格覆盖</span><Select selectSize="sm" searchable searchPlaceholder="搜索人格…" aria-label="人格覆盖" value={form.personaId ?? ''} onValueChange={(next) => setForm({ ...form, personaId: next || undefined })}><option value="">跟随默认</option>{data.personas.map((id) => <option key={id} value={id}>{data.personaLabels[id] ?? id}</option>)}</Select></div>
+              <div className="space-y-1"><span className="text-[12px] text-zinc-500">模型覆盖</span><Select selectSize="sm" searchable searchPlaceholder="搜索模型…" aria-label="模型覆盖" value={form.modelOverride?.uid ?? ''} onValueChange={(next) => setForm({ ...form, modelOverride: next ? { uid: next } : undefined })}><option value="">跟随任务路由</option>{data.models.map((uid) => <option key={uid} value={uid}>{uid}</option>)}</Select></div>
               <label className="flex items-center gap-2 text-[12px] text-zinc-600 dark:text-zinc-300"><input type="checkbox" checked={form.enabled} onChange={(event) => setForm({ ...form, enabled: event.target.checked })} />启用此规则</label>
             </div>
             <div className="mt-2 space-y-1">
@@ -225,7 +225,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
             <h3 className="mb-2 flex items-center gap-1.5 text-[13px] font-semibold text-zinc-900 dark:text-zinc-100"><Wand2 className="size-3.5 text-zinc-400" />规则模拟</h3>
             <div className="flex gap-2">
               <input className={inputClass} value={simSession} onChange={(event) => setSimSession(event.target.value)} placeholder="输入对话标识试算命中结果" />
-              <select className="rounded-lg border border-zinc-200 bg-white px-2 text-[12px] dark:border-zinc-800 dark:bg-zinc-900" value={simChatType} onChange={(event) => setSimChatType(event.target.value as 'group' | 'private')}><option value="group">群聊</option><option value="private">私聊</option></select>
+              <Select selectSize="sm" wrapperClassName="w-24 shrink-0" className="text-[12px]" aria-label="试算会话类型" value={simChatType} onValueChange={(next) => setSimChatType(next as 'group' | 'private')}><option value="group">群聊</option><option value="private">私聊</option></Select>
               <button type="button" disabled={simulating || !simSession.trim()} onClick={() => void simulate()} className="shrink-0 rounded-lg border border-zinc-200 px-2.5 text-[12px] text-zinc-600 disabled:opacity-40 dark:border-zinc-800 dark:text-zinc-300">试算</button>
             </div>
             {simResult?.effective && (

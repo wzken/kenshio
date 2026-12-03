@@ -105,6 +105,7 @@ const SUB_TAB_COPY: Record<string, { title: string; description: string }> = {
 
 const SANDBOX_SEARCH_TEXT = '隔离沙箱与工作区 sandbox python bash sidecar 执行超时 单文件上限 群聊普通成员 私聊调用 启用沙箱 权限矩阵'.toLowerCase();
 const TTS_SEARCH_TEXT = '语音合成 tts 音色 试听 dualOutput 双发 触发概率 openai_compatible edge_http 语音回复'.toLowerCase();
+const PROACTIVE_SEARCH_TEXT = '主动回复 主动互动 2.0 群聊节拍 兴趣话题 记忆增量 贴表情 表情包 负反馈 止损 冷静期 免打扰'.toLowerCase();
 
 interface TtsStatus {
   enabled: boolean;
@@ -622,6 +623,7 @@ export function ConfigCenterView({
 
   const sandboxVisible = subTab === 'ai' && (!searchTerm || SANDBOX_SEARCH_TEXT.includes(searchTerm));
   const ttsVisible = subTab === 'ai' && (!searchTerm || TTS_SEARCH_TEXT.includes(searchTerm));
+  const proactiveVisible = subTab === 'ai' && (!searchTerm || PROACTIVE_SEARCH_TEXT.includes(searchTerm));
 
   return (
     <div className="mx-auto max-w-4xl pb-20">
@@ -695,6 +697,33 @@ export function ConfigCenterView({
           </div>
         )}
 
+        {proactiveVisible && onNavigate && (
+          <section className="border-b border-black/[0.08] py-4 dark:border-white/[0.08]">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-2.5">
+                <Brain className="mt-0.5 size-4 shrink-0 text-teal-600 dark:text-teal-400" />
+                <div className="min-w-0 space-y-1">
+                  <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+                    主动互动策略
+                  </h2>
+                  <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                    按对话空间独立配置群聊节拍、本地记忆增量、兴趣话题雷达、贴表情/梗图/短句阶梯与负反馈止损。
+                  </p>
+                </div>
+              </div>
+              <Button
+                variant="outline"
+                size="xs"
+                className="shrink-0"
+                onClick={() => onNavigate('cognitive', 'wm')}
+              >
+                前往按空间配置
+                <ArrowRight className="size-3" />
+              </Button>
+            </div>
+          </section>
+        )}
+
         {sandboxVisible && <SandboxPanel showToast={showToast} />}
         {ttsVisible && (
           <TtsQuickPanel
@@ -734,7 +763,7 @@ export function ConfigCenterView({
           </div>
         ) : (
           <div className="space-y-4">
-            {filteredModules.length === 0 && !sandboxVisible && !ttsVisible ? (
+            {filteredModules.length === 0 && !sandboxVisible && !ttsVisible && !proactiveVisible ? (
               <EmptyState
                 icon={<Search className="size-5" />}
                 title={`本分区未匹配到「${search.trim()}」`}

@@ -14,7 +14,7 @@ import { friendlyError, isApiStatus } from '../lib/ui-errors';
 import { useScopeSelection } from '../lib/use-scope-selection';
 import { useToast, InlineToast } from '../lib/use-toast';
 import { ScopeField } from '../components/ScopeField';
-import { Modal, Switch } from '../components/ui/coss';
+import { Modal, Select, Switch } from '../components/ui/coss';
 import { cn } from '../lib/utils';
 
 const PAGE_SIZE = 60;
@@ -66,7 +66,6 @@ const BTN_SUCCESS = 'inline-flex cursor-pointer items-center justify-center gap-
 const BTN_DANGER = 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-red-300 px-2.5 py-1.5 text-[13px] text-red-700 transition-colors hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-800 dark:text-red-300 dark:hover:bg-red-950/40';
 const BTN_AMBER = 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-amber-300 px-2.5 py-1.5 text-[13px] text-amber-700 transition-colors hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-amber-800 dark:text-amber-300 dark:hover:bg-amber-950/40';
 const ICON_BTN = 'inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200';
-const SELECT = 'ml-0.5 rounded-lg border border-zinc-300 bg-transparent px-2 py-1.5 text-[13px] dark:border-zinc-700 dark:bg-zinc-900';
 const INPUT = 'rounded-lg border border-zinc-300 bg-transparent px-2.5 py-1.5 text-[13px] placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:focus:border-zinc-600';
 const TEXTAREA = 'mt-1 w-full rounded-lg border border-zinc-300 bg-transparent px-2 py-1.5 text-[12px] leading-relaxed placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:focus:border-zinc-600';
 
@@ -938,26 +937,26 @@ export function MediaVaultView(props: {
 
       <div className="space-y-2 border-b border-black/[0.08] pb-3 text-[13px] dark:border-white/[0.08]">
         <div className="flex flex-wrap items-center gap-2">
-          <label className="inline-flex items-center gap-1 text-zinc-500 dark:text-zinc-400">
-            角色
-            <select className={SELECT} value={role} onChange={(event) => setRole(event.target.value)} aria-label="按角色筛选">
+          <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+            <span className="shrink-0">角色</span>
+            <Select selectSize="sm" wrapperClassName="w-24" className="h-8 text-[12px]" value={role} onValueChange={setRole} aria-label="按角色筛选">
               <option value="">全部</option>
               {Object.entries(ROLE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
-          </label>
-          <label className="inline-flex items-center gap-1 text-zinc-500 dark:text-zinc-400">
-            审核
-            <select className={SELECT} value={reviewStatus} onChange={(event) => setReviewStatus(event.target.value)} aria-label="按审核状态筛选">
+            </Select>
+          </div>
+          <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+            <span className="shrink-0">审核</span>
+            <Select selectSize="sm" wrapperClassName="w-24" className="h-8 text-[12px]" value={reviewStatus} onValueChange={setReviewStatus} aria-label="按审核状态筛选">
               <option value="">全部</option>
               {Object.entries(REVIEW_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
-          </label>
-          <label className="inline-flex items-center gap-1 text-zinc-500 dark:text-zinc-400">
-            排序
-            <select className={SELECT} value={sort} onChange={(event) => setSort(event.target.value as MediaSort)} aria-label="排序方式">
+            </Select>
+          </div>
+          <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+            <span className="shrink-0">排序</span>
+            <Select selectSize="sm" wrapperClassName="w-28" className="h-8 text-[12px]" value={sort} onValueChange={(next) => setSort(next as MediaSort)} aria-label="排序方式">
               {SORT_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-            </select>
-          </label>
+            </Select>
+          </div>
           <label className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
             <Switch size="sm" checked={untaggedOnly} onCheckedChange={setUntaggedOnly} aria-label="仅显示未打标资产" />
             仅未打标
@@ -980,13 +979,13 @@ export function MediaVaultView(props: {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 border-t border-zinc-100 pt-2 dark:border-zinc-800/80">
-          <label className="inline-flex items-center gap-1 text-zinc-500 dark:text-zinc-400">
-            上传角色
-            <select className={SELECT} value={uploadRole} onChange={(event) => setUploadRole(event.target.value as MediaRole)} aria-label="上传后的资产角色">
+          <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+            <span className="shrink-0">上传角色</span>
+            <Select selectSize="sm" wrapperClassName="w-28" className="h-8 text-[12px]" value={uploadRole} onValueChange={(next) => setUploadRole(next as MediaRole)} aria-label="上传后的资产角色">
               <option value="ephemeral">普通媒体</option>
               <option value="meme">表情包</option>
-            </select>
-          </label>
+            </Select>
+          </div>
           <label className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
             <Switch size="sm" checked={autoEnrich} onCheckedChange={setAutoEnrich} aria-label="上传后自动进行 AI 打标" />
             自动 AI 打标
@@ -1016,9 +1015,16 @@ export function MediaVaultView(props: {
           </button>
           <span className="inline-flex items-center gap-1 text-zinc-500 dark:text-zinc-400">
             <Trash2 className="size-3.5" />
-            <select className={SELECT} value={pruneDays} onChange={(event) => setPruneDays(Number(event.target.value))} aria-label="长期未用保留天数">
+            <Select
+              selectSize="sm"
+              wrapperClassName="w-28"
+              className="h-8 text-[12px]"
+              value={String(pruneDays)}
+              onValueChange={(next) => setPruneDays(Number(next))}
+              aria-label="长期未用保留天数"
+            >
               {[7, 30, 90].map((days) => <option key={days} value={days}>保留 {days} 天</option>)}
-            </select>
+            </Select>
             <button type="button" className={BTN} onClick={startPrune} disabled={busy} aria-label={`预演清理超过 ${pruneDays} 天的长期未用素材`}>
               清理长期未用
             </button>

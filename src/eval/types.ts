@@ -54,16 +54,27 @@ export interface EvalProactiveMessage {
 export interface EvalProactiveSeed {
   /** 真人消息时间线（按 minutesAgo 由远到近执行 observe）。 */
   messages: EvalProactiveMessage[];
-  /** 主动意愿 0–100，默认 50。 */
-  willingness?: number;
-  /** 模拟“机器人已经连续主动 N 次没人回应”（先 observe 再补发 N 次）。 */
-  streak?: number;
-  /** 历史接话率 0–1（默认 0.5）。 */
-  feedbackRate?: number;
-  /** 引擎配置覆盖（gateModel/minValue/cooldownMinutes 等）。 */
+  /** 记忆增量场景的 claim 夹具（真实写入 atoms kind='claim'）。 */
+  claims?: Array<{
+    text: string;
+    subjectKey: string;
+    confidence?: number;
+    minutesAgo?: number;
+  }>;
+  /** 引擎 2.0 配置覆盖（未知 v1 字段会被归一化器丢弃）。 */
   config?: Record<string, unknown>;
-  /** 决策返回的话术，默认取 llmScript[0].text。 */
-  askReply?: string;
+  /** 预置主动反馈样本，用于验证接话率熔断/连发止损。 */
+  feedback?: {
+    sent?: number;
+    replied?: number;
+    ignored?: number;
+    hushed?: number;
+    react?: number;
+    /** 反馈样本距场景基准时间多少分钟前，默认 120。 */
+    minutesAgo?: number;
+  };
+  /** 主动生成器的确定性文本，默认“主动问候”。 */
+  replyText?: string;
 }
 
 export interface EvalProactiveExpect {

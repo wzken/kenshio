@@ -53,6 +53,21 @@ export const LEDGER_FTS_TABLES = ['fts_atoms', 'fts_media'] as const;
 export const VEC_HOT_TABLE = 'vec_atoms_hot';
 export const VEC_COLD_TABLE = 'vec_atoms_cold';
 
+const PROACTIVE_FEEDBACK_DDL = `
+  CREATE TABLE IF NOT EXISTS proactive_feedback (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    impulse_id TEXT NOT NULL UNIQUE,
+    scope_key TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('sent', 'replied', 'ignored', 'hushed')),
+    action_tier TEXT NOT NULL DEFAULT 'text'
+      CHECK (action_tier IN ('react', 'meme', 'short_text', 'full_text', 'text')),
+    value_multiplier REAL NOT NULL DEFAULT 1,
+    delivered_at INTEGER NOT NULL,
+    replied_at INTEGER,
+    swept_at INTEGER
+  );
+  `;
+
 const ATOMS_DDL = `
   CREATE TABLE IF NOT EXISTS atoms (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -325,18 +340,7 @@ export const LEDGER_DDL: readonly string[] = [
     updated_at INTEGER NOT NULL
   );
   `,
-  `
-  CREATE TABLE IF NOT EXISTS proactive_feedback (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    impulse_id TEXT NOT NULL UNIQUE,
-    scope_key TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ('sent', 'replied', 'ignored')),
-    value_multiplier REAL NOT NULL DEFAULT 1,
-    delivered_at INTEGER NOT NULL,
-    replied_at INTEGER,
-    swept_at INTEGER
-  );
-  `,
+  PROACTIVE_FEEDBACK_DDL,
   `
   CREATE TABLE IF NOT EXISTS distill_cursor (
     scope_key TEXT PRIMARY KEY,
@@ -468,6 +472,54 @@ function migrateTurnTraceOutcomeConstraint(db: Database): void {
   `);
 }
 
+/**
+ * 2.0 反馈表同时扩展 status(hushed) 与 action_tier。
+ * SQLite 无法原地修改 CHECK，因此仅在约束/列缺失时重建；重复执行完全幂等。
+ */
+function migrateProactiveFeedbackSchema(db: Database): void {
+  const table = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'proactive_feedback'")
+    .get() as { sql: string | null } | undefined;
+  if (!table?.sql) return;
+  const columns = db.prepare('PRAGMA table_info(proactive_feedback)').all() as Array<{ name: string }>;
+  const hasActionTier = columns.some((column) => column.name === 'action_tier');
+  if (table.sql.includes("'hushed'") && hasActionTier) return;
+
+  const entering = db
+    .prepare("SELECT COALESCE(MAX(id), 0) AS id FROM proactive_feedback")
+    .get() as { id: number } | undefined;
+  db.exec(`
+    DROP INDEX IF EXISTS idx_proactive_feedback_scope;
+    DROP INDEX IF EXISTS idx_proactive_feedback_delivery;
+    ALTER TABLE proactive_feedback RENAME TO proactive_feedback_legacy;
+  `);
+  db.exec(PROACTIVE_FEEDBACK_DDL);
+  const legacyColumns = new Set(
+    (db.prepare('PRAGMA table_info(proactive_feedback_legacy)').all() as Array<{ name: string }>)
+      .map((column) => column.name),
+  );
+  db.exec(`
+    INSERT INTO proactive_feedback (
+      id, impulse_id, scope_key, status, action_tier, value_multiplier,
+      delivered_at, replied_at, swept_at
+    )
+    SELECT
+      id, impulse_id, scope_key, status,
+      ${legacyColumns.has('action_tier') ? "COALESCE(action_tier, 'text')" : "'text'"},
+      value_multiplier, delivered_at, replied_at, swept_at
+    FROM proactive_feedback_legacy;
+    DROP TABLE proactive_feedback_legacy;
+  `);
+  if (entering?.id) {
+    const updated = db
+      .prepare("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'proactive_feedback'")
+      .run(entering.id);
+    if (updated.changes === 0) {
+      db.prepare("INSERT INTO sqlite_sequence(name, seq) VALUES ('proactive_feedback', ?)").run(entering.id);
+    }
+  }
+}
+
 function setLedgerMeta(db: Database, key: string, value: string, now: number): void {
   db.prepare(
     `INSERT INTO ledger_meta (key, value, updated_at) VALUES (?, ?, ?)
@@ -556,6 +608,7 @@ export function initLedgerSchema(db: Database, now: number = Date.now()): void {
   }
   const apply = db.transaction(() => {
     migrateTurnTraceOutcomeConstraint(db);
+    migrateProactiveFeedbackSchema(db);
     for (const statement of LEDGER_DDL) {
       const trimmed = statement.trim();
       if (trimmed) db.exec(trimmed);

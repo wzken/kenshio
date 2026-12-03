@@ -56,22 +56,94 @@ export interface StudioRecallResult {
     candidates?: number; allowed?: number; final?: number; truncated?: boolean; ms?: number;
   };
 }
+export interface StudioProactiveRhythmConfig {
+  enabled: boolean;
+  windowSec?: number;
+  busyMsgsPerMin?: number;
+  busyAction?: 'silent' | 'react_only';
+  minPauseSec?: number;
+  maxPauseSec?: number;
+}
+
+export interface StudioProactiveFollowUpConfig {
+  enabled: boolean;
+  minSilenceMinutes?: number;
+}
+
+export interface StudioProactiveUnansweredQuestionConfig {
+  enabled: boolean;
+  minSilenceSec?: number;
+  boost?: number;
+}
+
+export interface StudioProactiveMemorySurpriseConfig {
+  enabled: boolean;
+  minRecallScore?: number;
+  dedupRecentMessages?: number;
+  boost?: number;
+}
+
+export interface StudioProactiveInterestConfig {
+  enabled: boolean;
+  topics: string[];
+  matcher?: 'auto' | 'keyword';
+  threshold?: number;
+  boost?: number;
+}
+
+export interface StudioProactiveIcebreakConfig {
+  enabled: boolean;
+  minSilenceMinutes?: number;
+  boost?: number;
+}
+
+export interface StudioProactiveJudgeConfig {
+  enabled: boolean;
+  mode?: 'worth' | 'risk';
+  gateBySignals?: boolean;
+  maxRisk?: number;
+}
+
+export interface StudioProactiveActionsConfig {
+  allowReact?: boolean;
+  reactEmojiIds?: string[];
+  reactDailyQuota?: number;
+  reactCooldownMinutes?: number;
+  allowMeme?: boolean;
+  memeMinConfidence?: number;
+  chimeMaxChars?: number;
+  followUpMaxChars?: number;
+  antiAssistantTone?: boolean;
+}
+
+export interface StudioProactiveHushConfig {
+  enabled: boolean;
+  windowSec?: number;
+  cooldownMinutes?: number;
+  keywords?: string[];
+  maxMessageChars?: number;
+}
+
 export interface StudioProactiveConfig {
   enabled?: boolean;
   allowedScopes?: string[];
-  quietHours?: { start: string; end: string };
+  quietHours?: { start: string; end: string; timezone?: string };
   timezone?: string;
-  suppressedUntil?: number;
+  suppressedUntil?: number | null;
   maxUnanswered?: number;
   cooldownMinutes?: number;
   hourlyQuota?: number;
   dailyQuota?: number;
-  minSilenceMinutes?: number;
-  askCooldownMinutes?: number;
-  mode?: 'watch' | 'local' | 'llm' | 'decision';
-  minValueScore?: number;
-  motivations?: Partial<Record<'watch' | 'follow_up' | 'chime_in' | 'initiate', boolean>>;
-  followUp?: { minSilenceMinutes?: number; askCooldownMinutes?: number };
+  minScore?: number;
+  rhythm?: StudioProactiveRhythmConfig;
+  followUp?: StudioProactiveFollowUpConfig;
+  unansweredQuestion?: StudioProactiveUnansweredQuestionConfig;
+  memorySurprise?: StudioProactiveMemorySurpriseConfig;
+  interest?: StudioProactiveInterestConfig;
+  icebreak?: StudioProactiveIcebreakConfig;
+  judge?: StudioProactiveJudgeConfig;
+  actions?: StudioProactiveActionsConfig;
+  hush?: StudioProactiveHushConfig;
 }
 
 export interface StudioProactiveTelemetry {
@@ -85,11 +157,16 @@ export interface StudioProactiveTelemetry {
   dailyQuota: number;
   nextAllowedAt: number;
   pendingDirectives: Array<{ atomId: string; dueAt: number; reason: string; status: string }>;
+  hushedCount24h?: number;
+  reactSentLast24h?: number;
+  reactDailyQuota?: number;
+  suppressedUntil?: number | null;
+  lastActionTier?: string | null;
 }
 
 export interface StudioProactive {
   config: StudioProactiveConfig | null;
-  feedback: { sent: number; replied: number; ignored: number; valueMultiplier: number };
+  feedback: { sent: number; replied: number; ignored: number; hushed?: number; valueMultiplier: number };
   telemetry?: StudioProactiveTelemetry;
 }
 export interface StudioFollowup {

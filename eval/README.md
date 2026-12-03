@@ -119,7 +119,7 @@ npm run eval -- --update-baseline
 - **多轮场景乱用 `replyExcludes`**：它只检查最后一轮；要每轮都排除某词请拆成单轮场景。
 - **`silence: true` 混用 `shouldReply`**：silence 优先，`shouldReply` 不再单独计分。
 - **proactive 场景用私聊**：私聊默认放行，测不到群聊门控；要测「该不该开口」请用 `chatType: "group"`。
-- **想测主动价值模型/门控**：用 `setup.proactive`（消息时间线 + willingness/streak/feedbackRate/config）和 `expect.proactive`（plans/motives/reasonIncludes/silent）；这类场景不跑对话流水线，直接测引擎 tick。
+- **想测主动回复 2.0 的门控/动机/动作分层**：用 `setup.proactive`（真人消息时间线、claims、feedback、`config` 覆盖）和 `expect.proactive`（plans/motives/reasonIncludes/silent）；这类场景不跑对话流水线，直接测真实 2.0 调度器 tick。
 - **期望精确延迟**：延迟与机器负载有关，只写上限（`maxLatencyMs`）。
 - **在语料里写真实群号/昵称**：`--check` 的 PII 正则会拦数字 ID/联系方式，但昵称仍靠人工审查。
 

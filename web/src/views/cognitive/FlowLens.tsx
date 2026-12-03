@@ -20,6 +20,7 @@ import { formatScopeKey } from '../../lib/humanize';
 import { friendlyError } from '../../lib/ui-errors';
 import type { ScopeSelection } from '../../lib/use-scope-selection';
 import { useToast, InlineToast } from '../../lib/use-toast';
+import { Select } from '../../components/ui/coss';
 
 const OUTCOME_LABELS: Record<string, string> = {
   committed: '已回复', observed: '静默旁听', blocked: '已拦截', failed: '执行异常', replayed: '假设推演',
@@ -418,31 +419,37 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
         </div>
 
         <div className="mb-3 flex flex-wrap gap-1.5">
-          <select
+          <Select
+            selectSize="sm"
+            wrapperClassName="w-32"
+            className="h-8 rounded-xl text-[12px]"
             aria-label="对话空间范围"
-            className="rounded-xl border border-zinc-200 bg-white px-2 py-1 text-[12px] dark:border-zinc-700 dark:bg-zinc-900"
             value={scopeMode}
-            onChange={(event) => setScopeMode(event.target.value as 'current' | 'all')}
+            onValueChange={(next) => setScopeMode(next as 'current' | 'all')}
           >
             <option value="current">当前对话空间</option>
             <option value="all">全部对话空间</option>
-          </select>
-          <select
+          </Select>
+          <Select
+            selectSize="sm"
+            wrapperClassName="w-28"
+            className="h-8 rounded-xl text-[12px]"
             aria-label="路径筛选"
-            className="rounded-xl border border-zinc-200 bg-white px-2 py-1 text-[12px] dark:border-zinc-700 dark:bg-zinc-900"
             value={routeFilter}
-            onChange={(event) => setRouteFilter(event.target.value)}
+            onValueChange={setRouteFilter}
           >
             {ROUTE_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-          </select>
-          <select
+          </Select>
+          <Select
+            selectSize="sm"
+            wrapperClassName="w-28"
+            className="h-8 rounded-xl text-[12px]"
             aria-label="结果筛选"
-            className="rounded-xl border border-zinc-200 bg-white px-2 py-1 text-[12px] dark:border-zinc-700 dark:bg-zinc-900"
             value={outcomeFilter}
-            onChange={(event) => setOutcomeFilter(event.target.value)}
+            onValueChange={setOutcomeFilter}
           >
             {OUTCOME_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-          </select>
+          </Select>
           <input
             aria-label="关键词筛选"
             className="min-w-[140px] flex-1 rounded-xl border border-zinc-200 bg-white px-2.5 py-1 text-[12px] dark:border-zinc-700 dark:bg-zinc-900"

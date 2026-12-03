@@ -94,8 +94,8 @@ describe('eval 门禁反作弊（真实引擎，禁止 expect → 观测回填�
   });
 
   it('PROACTIVE-01-RED: 缺失生产者时 proactive 断言必须 FAIL（不被 expect 回填计划）', async () => {
-    const scenario = scenarioOf('proactive/value-question-01');
-    // 去掉会触发原生 chime_in 的真人消息：生产者为空时仍是 0 条计划，
+    const scenario = scenarioOf('proactive/unanswered-question-01');
+    // 去掉会触发未答问题生产者的真人消息：生产者为空时仍是 0 条计划，
     // 期望的 1 条绝不会被 expect 回填伪造。
     scenario.setup = { ...(scenario.setup ?? {}), proactive: { messages: [] } };
     const { run, result } = await evaluate(scenario);

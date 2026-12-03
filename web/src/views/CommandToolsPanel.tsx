@@ -906,16 +906,19 @@ export function CommandToolsPanel({ showToast }: { showToast: (text: string, typ
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-black/[0.07] px-4 py-2.5 text-[12px] text-zinc-500 dark:border-white/[0.08] dark:text-zinc-400">
             <div className="flex items-center gap-2">
               <span>每页</span>
-              <select
-                value={pageSize}
-                onChange={(e) => setPageSize(Number(e.target.value))}
+              <Select
+                selectSize="sm"
+                wrapperClassName="w-20"
+                className="h-7 rounded-md px-2 text-[12px]"
+                value={String(pageSize)}
+                onValueChange={(next) => setPageSize(Number(next))}
                 aria-label="每页条数"
-                className="rounded-md border border-black/[0.1] bg-transparent px-2 py-1 text-[12px] text-zinc-800 outline-none dark:border-white/[0.12] dark:text-zinc-200"
-              >
-                <option value={10}>10</option>
-                <option value={20}>20</option>
-                <option value={50}>50</option>
-              </select>
+                options={[
+                  { value: '10', label: '10' },
+                  { value: '20', label: '20' },
+                  { value: '50', label: '50' },
+                ]}
+              />
               <span>条</span>
             </div>
             <div className="flex items-center gap-3">

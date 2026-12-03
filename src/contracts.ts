@@ -201,8 +201,20 @@ export type {
   ReplayDiffSummary,
   ReplayResult,
   ProactiveQuietHours,
-  ProactiveMotivation,
+  ProactiveActionTier,
+  ProactiveMotive,
+  ProactiveRhythmState,
+  ProactiveDeliveryTier,
   ProactiveConfig,
+  ProactiveRhythmConfig,
+  ProactiveFollowUpConfig,
+  ProactiveUnansweredQuestionConfig,
+  ProactiveMemorySurpriseConfig,
+  ProactiveInterestConfig,
+  ProactiveIcebreakConfig,
+  ProactiveJudgeConfig,
+  ProactiveActionsConfig,
+  ProactiveHushConfig,
   ProactivePolicyContext,
   ProactivePolicyDecision,
   ProactivePolicy,
@@ -214,7 +226,7 @@ export type {
   DecorateOptions,
   DecoratedReply,
 } from './engine/contracts.ts';
-export { GRAPH_TOPOLOGY_VERSION } from './engine/contracts.ts';
+export { GRAPH_TOPOLOGY_VERSION, normalizeProactiveConfig } from './engine/contracts.ts';
 export type { PipelineRuntimeConfig } from './engine/reply-format.ts';
 
 // ===== 内核 Cordis 类型（业务插件使用 #kenshio/sdk）=====

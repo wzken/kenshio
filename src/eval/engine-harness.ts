@@ -13,6 +13,8 @@ import { createExplicitStateGraph } from '../engine/graph.ts';
 import { createActorScheduler } from '../engine/actor.ts';
 import { createEffectDispatcher } from '../engine/effects.ts';
 import { createProactiveScheduler } from '../engine/proactive/scheduler.ts';
+import { createProactiveFeedback } from '../engine/proactive/feedback.ts';
+import { normalizeProactiveConfig } from '../engine/contracts.ts';
 import { createTurnRunner, type TurnRunner, type TurnRunnerConfig } from '../engine/turn-runner.ts';
 import * as pipelinePlugin from '../engine/pipeline.ts';
 import { createBuiltinToolRegistry } from '../engine/builtin-tools.ts';
@@ -425,6 +427,7 @@ export async function createEvalEngine(
     recall,
     personas: cognitive.personas,
     privacy: cognitive.privacy,
+    feedback: createProactiveFeedback({ db }),
     llm: llm.service,
     config,
     now: () => Date.now(),
@@ -493,6 +496,42 @@ export async function createEvalEngine(
           meta: { eval_seed: true, proactive_seed: true },
         });
       }
+      for (const [index, claim] of (proactive.claims ?? []).entries()) {
+        cognitive.appendClaim({
+          id: `eval-${scenario.id}-claim-${index}`,
+          scopeKey: viewerScope as never,
+          visibility: chatType === 'group' ? 'group_shared' : 'private',
+          content: claim.text,
+          subjectKey: claim.subjectKey,
+          meta: {
+            eval_seed: true,
+            proactive_seed: true,
+            ...(claim.confidence === undefined ? {} : { confidence: claim.confidence }),
+          },
+          createdAt: now0 - Math.max(0, Number(claim.minutesAgo ?? 1_440)) * 60_000,
+        });
+      }
+      const feedback = proactive.feedback;
+      if (feedback) {
+        const deliveredAt = now0 - Math.max(0, Number(feedback.minutesAgo ?? 120)) * 60_000;
+        const insert = db.prepare(
+          `INSERT INTO proactive_feedback
+             (impulse_id, scope_key, status, action_tier, value_multiplier, delivered_at)
+           VALUES (?, ?, ?, ?, 1, ?)`,
+        );
+        const groups = [
+          ['sent', feedback.sent ?? 0, 'text'],
+          ['replied', feedback.replied ?? 0, 'text'],
+          ['ignored', feedback.ignored ?? 0, 'text'],
+          ['hushed', feedback.hushed ?? 0, 'text'],
+          ['sent', feedback.react ?? 0, 'react'],
+        ] as const;
+        for (const [status, count, tier] of groups) {
+          for (let index = 0; index < Math.max(0, Math.floor(count)); index += 1) {
+            insert.run(`eval-${scenario.id}-${tier}-${status}-${index}`, viewerScope, status, tier, deliveredAt);
+          }
+        }
+      }
     }
   }
 
@@ -535,37 +574,32 @@ export async function createEvalEngine(
     },
     async runProactiveTick(at) {
       const setup = scenario.setup?.proactive;
-      const config = (setup?.config ?? {}) as Record<string, unknown>;
       const channels = scenario.setup?.v2?.channels?.length
         ? scenario.setup.v2.channels
         : [String(viewerScope)];
       const allowedScopes = channels.map((scope) => normalizeScopeKey(scope, chatType, network));
+      const config = normalizeProactiveConfig({
+        enabled: true,
+        ...(setup?.config ?? {}),
+        allowedScopes,
+      });
       const proactive = createProactiveScheduler({
         db,
         actor,
         effects,
-        config: {
-          enabled: true,
-          allowedScopes: allowedScopes as never[],
-          mode: 'local',
-          ...(typeof config.minValueScore === 'number' ? { minValueScore: config.minValueScore } : {}),
-          ...(typeof config.maxUnanswered === 'number' ? { maxUnanswered: config.maxUnanswered } : {}),
-        },
-        nativeInitiatives: true,
-        nativeContext: {
-          ...(typeof setup?.willingness === 'number' ? { willingness: setup.willingness } : {}),
-          ...(typeof setup?.feedbackRate === 'number' ? { replyRate: setup.feedbackRate } : {}),
-          ...(typeof setup?.streak === 'number' ? { streak: setup.streak } : {}),
-          probabilityFallback: config.gateModel === 'probability',
-        },
+        config,
+        privacy: cognitive.privacy,
+        recall,
         now: () => at,
+        generateReply: () => ({ text: setup?.replyText ?? '主动问候' }),
       });
+      const deliveredBefore = delivered.length;
       const result = await proactive.tick(at);
       return {
         enqueued: result.enqueued,
         motives: result.plans.map((plan) => plan.motive),
         reasons: result.plans.flatMap((plan) => plan.reasons),
-        texts: [],
+        texts: delivered.slice(deliveredBefore).map((item) => deliveredText(item.content)).filter(Boolean),
       };
     },
     abort() {

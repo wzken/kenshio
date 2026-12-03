@@ -122,7 +122,7 @@ export interface UnifiedImpulse {
   receivedAt: number;
   /** 主动/定时脉冲关联的 Directive(followup) 原子。 */
   directiveAtomIds?: readonly string[];
-  proactiveKind?: ProactiveMotivation;
+  proactiveKind?: ProactiveMotive;
   /** Node 0 直接跳过 atoms 写入（斜杠旁路/纯系统刺激）。 */
   skipMemory?: boolean;
   meta?: Record<string, unknown>;
@@ -426,13 +426,91 @@ export interface ReplayResult {
   compileError?: string;
 }
 
+export type ProactiveActionTier = 'silent' | 'react' | 'meme' | 'short_text' | 'full_text';
+export type ProactiveMotive =
+  | 'follow_up'
+  | 'unanswered_question'
+  | 'memory_surprise'
+  | 'interest'
+  | 'icebreak';
+export type ProactiveRhythmState = 'open' | 'busy' | 'breathing_gap' | 'quiet';
+export type ProactiveDeliveryTier = Exclude<ProactiveActionTier, 'silent'> | 'text';
+
 export interface ProactiveQuietHours {
+  /** `HH:00` */
   start: string;
+  /** `HH:00` */
   end: string;
   timezone?: string;
 }
 
-export type ProactiveMotivation = 'watch' | 'follow_up' | 'chime_in' | 'initiate';
+export interface ProactiveRhythmConfig {
+  enabled: boolean;
+  windowSec?: number;
+  busyMsgsPerMin?: number;
+  busyAction?: 'silent' | 'react_only';
+  minPauseSec?: number;
+  maxPauseSec?: number;
+}
+
+export interface ProactiveFollowUpConfig {
+  enabled: boolean;
+  minSilenceMinutes?: number;
+}
+
+export interface ProactiveUnansweredQuestionConfig {
+  enabled: boolean;
+  minSilenceSec?: number;
+  boost?: number;
+}
+
+export interface ProactiveMemorySurpriseConfig {
+  enabled: boolean;
+  minRecallScore?: number;
+  dedupRecentMessages?: number;
+  boost?: number;
+}
+
+export interface ProactiveInterestConfig {
+  enabled: boolean;
+  topics: readonly string[];
+  matcher?: 'auto' | 'keyword';
+  threshold?: number;
+  boost?: number;
+}
+
+export interface ProactiveIcebreakConfig {
+  enabled: boolean;
+  minSilenceMinutes?: number;
+  boost?: number;
+}
+
+export interface ProactiveJudgeConfig {
+  enabled: boolean;
+  mode?: 'worth' | 'risk';
+  gateBySignals?: boolean;
+  maxRisk?: number;
+}
+
+export interface ProactiveActionsConfig {
+  allowReact?: boolean;
+  reactEmojiIds?: readonly string[];
+  reactDailyQuota?: number;
+  reactCooldownMinutes?: number;
+  allowMeme?: boolean;
+  memeMinConfidence?: number;
+  chimeMaxChars?: number;
+  followUpMaxChars?: number;
+  antiAssistantTone?: boolean;
+}
+
+export interface ProactiveHushConfig {
+  enabled: boolean;
+  windowSec?: number;
+  cooldownMinutes?: number;
+  keywords?: readonly string[];
+  maxMessageChars?: number;
+}
 
 export interface ProactiveConfig {
   enabled: boolean;
@@ -445,45 +523,360 @@ export interface ProactiveConfig {
   cooldownMinutes?: number;
   hourlyQuota?: number;
   dailyQuota?: number;
-  minSilenceMinutes?: number;
-  askCooldownMinutes?: number;
-  /** watch 直接短路永不发言；local/llm/decision 为生成档位。 */
-  mode?: 'watch' | 'local' | 'llm' | 'decision';
-  minValueScore?: number;
-  /** 四种主动动机独立开关；缺省视为允许。 */
-  motivations?: Partial<Record<ProactiveMotivation, boolean>>;
-  followUp?: {
-    minSilenceMinutes?: number;
-    askCooldownMinutes?: number;
+  minScore?: number;
+  rhythm?: ProactiveRhythmConfig;
+  followUp?: ProactiveFollowUpConfig;
+  unansweredQuestion?: ProactiveUnansweredQuestionConfig;
+  memorySurprise?: ProactiveMemorySurpriseConfig;
+  interest?: ProactiveInterestConfig;
+  icebreak?: ProactiveIcebreakConfig;
+  judge?: ProactiveJudgeConfig;
+  actions?: ProactiveActionsConfig;
+  hush?: ProactiveHushConfig;
+}
+
+const PROACTIVE_SCOPE_RE = /^[A-Za-z0-9_-]+:(?:group|private):[A-Za-z0-9_.:@-]+$/;
+export const DEFAULT_PROACTIVE_HUSH_KEYWORDS = [
+  '闭嘴',
+  '别吵',
+  '别插嘴',
+  '别说话',
+  '好吵',
+  '安静点',
+  '退下',
+  '滚',
+] as const;
+
+function recordOf(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function numberIn(value: unknown, fallback: number, min: number, max: number, integer = false): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  const clamped = Math.min(max, Math.max(min, parsed));
+  return integer ? Math.round(clamped) : clamped;
+}
+
+function booleanValue(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
+function stringList(value: unknown, maxItems: number, maxChars: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value.slice(0, maxItems)) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.length > maxChars || out.includes(trimmed)) continue;
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function clockOf(value: unknown): string | undefined {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value >= 0 && value <= 23
+      ? `${String(value).padStart(2, '0')}:00`
+      : undefined;
+  }
+  if (typeof value !== 'string') return undefined;
+  const match = /^(\d{1,2})(?::00)?$/.exec(value.trim());
+  if (!match) return undefined;
+  const hour = Number(match[1]);
+  return hour >= 0 && hour <= 23 ? `${String(hour).padStart(2, '0')}:00` : undefined;
+}
+
+function quietHoursOf(raw: unknown, fallback?: ProactiveQuietHours): ProactiveQuietHours | undefined {
+  const input = recordOf(raw);
+  if (!input) return fallback ? { ...fallback } : undefined;
+  const start = clockOf(input.start) ?? fallback?.start;
+  const end = clockOf(input.end) ?? fallback?.end;
+  if (!start || !end) return fallback ? { ...fallback } : undefined;
+  const timezone = typeof input.timezone === 'string' ? input.timezone.trim() : fallback?.timezone;
+  return { start, end, ...(timezone && timezone.length <= 64 ? { timezone } : {}) };
+}
+
+function mergeSection<T extends object>(
+  fallback: T,
+  raw: unknown,
+  build: (input: Record<string, unknown>, base: T) => T,
+): T {
+  const input = recordOf(raw);
+  return input ? build(input, fallback) : { ...fallback };
+}
+
+function defaultProactiveConfig(): ProactiveConfig {
+  return {
+    enabled: false,
+    allowedScopes: [],
+    maxUnanswered: 3,
+    cooldownMinutes: 30,
+    hourlyQuota: 3,
+    dailyQuota: 12,
+    minScore: 0.35,
+    rhythm: {
+      enabled: false,
+      windowSec: 180,
+      busyMsgsPerMin: 6,
+      busyAction: 'react_only',
+      minPauseSec: 60,
+      maxPauseSec: 600,
+    },
+    followUp: { enabled: true, minSilenceMinutes: 20 },
+    unansweredQuestion: { enabled: true, minSilenceSec: 90, boost: 0.4 },
+    memorySurprise: { enabled: false, minRecallScore: 0.55, dedupRecentMessages: 12, boost: 0.35 },
+    interest: { enabled: false, topics: [], matcher: 'auto', threshold: 0.58, boost: 0.35 },
+    icebreak: { enabled: false, minSilenceMinutes: 180, boost: 0.35 },
+    judge: { enabled: false, mode: 'worth', gateBySignals: true, maxRisk: 2.5 },
+    actions: {
+      allowReact: false,
+      reactEmojiIds: ['76', '128077', '63'],
+      reactDailyQuota: 15,
+      reactCooldownMinutes: 5,
+      allowMeme: false,
+      memeMinConfidence: 0.5,
+      chimeMaxChars: 60,
+      followUpMaxChars: 300,
+      antiAssistantTone: true,
+    },
+    hush: {
+      enabled: false,
+      windowSec: 180,
+      cooldownMinutes: 180,
+      keywords: [...DEFAULT_PROACTIVE_HUSH_KEYWORDS],
+      maxMessageChars: 24,
+    },
   };
+}
+
+function normalizeProactiveConfigSection(
+  raw: unknown,
+  base: ProactiveConfig,
+): ProactiveConfig {
+  const input = recordOf(raw) ?? {};
+  const quietHours = input.quietHours === undefined
+    ? base.quietHours ? { ...base.quietHours } : undefined
+    : quietHoursOf(input.quietHours, base.quietHours);
+  const timezoneRaw = typeof input.timezone === 'string' ? input.timezone.trim() : base.timezone;
+  const allowedScopesRaw = Array.isArray(input.allowedScopes) ? input.allowedScopes : base.allowedScopes;
+  const allowedScopes: ScopeKey[] = [];
+  for (const scope of allowedScopesRaw.slice(0, 100)) {
+    if (typeof scope !== 'string') continue;
+    const trimmed = scope.trim();
+    if (!PROACTIVE_SCOPE_RE.test(trimmed) || allowedScopes.includes(trimmed as ScopeKey)) continue;
+    allowedScopes.push(trimmed as ScopeKey);
+  }
+  const rhythmBase = base.rhythm ?? defaultProactiveConfig().rhythm!;
+  const followBase = base.followUp ?? defaultProactiveConfig().followUp!;
+  const unansweredBase = base.unansweredQuestion ?? defaultProactiveConfig().unansweredQuestion!;
+  const memoryBase = base.memorySurprise ?? defaultProactiveConfig().memorySurprise!;
+  const interestBase = base.interest ?? defaultProactiveConfig().interest!;
+  const icebreakBase = base.icebreak ?? defaultProactiveConfig().icebreak!;
+  const judgeBase = base.judge ?? defaultProactiveConfig().judge!;
+  const actionsBase = base.actions ?? defaultProactiveConfig().actions!;
+  const hushBase = base.hush ?? defaultProactiveConfig().hush!;
+
+  const rhythm = mergeSection(rhythmBase, input.rhythm, (section, fallback) => {
+    const minPauseSec = numberIn(section.minPauseSec, fallback.minPauseSec ?? 60, 0, 3600, true);
+    const maxPauseSec = numberIn(section.maxPauseSec, fallback.maxPauseSec ?? 600, 60, 86400, true);
+    return {
+      enabled: booleanValue(section.enabled, fallback.enabled),
+      windowSec: numberIn(section.windowSec, fallback.windowSec ?? 180, 30, 1800, true),
+      busyMsgsPerMin: numberIn(section.busyMsgsPerMin, fallback.busyMsgsPerMin ?? 6, 1, 60, true),
+      busyAction: section.busyAction === 'silent' || section.busyAction === 'react_only'
+        ? section.busyAction
+        : fallback.busyAction ?? 'react_only',
+      minPauseSec,
+      maxPauseSec: Math.max(minPauseSec, maxPauseSec),
+    };
+  });
+  const followUp = mergeSection(followBase, input.followUp, (section, fallback) => ({
+    enabled: booleanValue(section.enabled, fallback.enabled),
+    minSilenceMinutes: numberIn(
+      section.minSilenceMinutes,
+      fallback.minSilenceMinutes ?? 20,
+      0,
+      10080,
+      true,
+    ),
+  }));
+  const unansweredQuestion = mergeSection(unansweredBase, input.unansweredQuestion, (section, fallback) => ({
+    enabled: booleanValue(section.enabled, fallback.enabled),
+    minSilenceSec: numberIn(section.minSilenceSec, fallback.minSilenceSec ?? 90, 0, 86400, true),
+    boost: numberIn(section.boost, fallback.boost ?? 0.4, 0, 1),
+  }));
+  const memorySurprise = mergeSection(memoryBase, input.memorySurprise, (section, fallback) => ({
+    enabled: booleanValue(section.enabled, fallback.enabled),
+    minRecallScore: numberIn(section.minRecallScore, fallback.minRecallScore ?? 0.55, 0.1, 1),
+    dedupRecentMessages: numberIn(
+      section.dedupRecentMessages,
+      fallback.dedupRecentMessages ?? 12,
+      1,
+      50,
+      true,
+    ),
+    boost: numberIn(section.boost, fallback.boost ?? 0.35, 0, 1),
+  }));
+  const interest = mergeSection(interestBase, input.interest, (section, fallback) => ({
+    enabled: booleanValue(section.enabled, fallback.enabled),
+    topics: stringList(
+      Array.isArray(section.topics) ? section.topics : fallback.topics,
+      30,
+      40,
+    ),
+    matcher: section.matcher === 'auto' || section.matcher === 'keyword'
+      ? section.matcher
+      : fallback.matcher ?? 'auto',
+    threshold: numberIn(section.threshold, fallback.threshold ?? 0.58, 0.2, 0.95),
+    boost: numberIn(section.boost, fallback.boost ?? 0.35, 0, 1),
+  }));
+  const icebreak = mergeSection(icebreakBase, input.icebreak, (section, fallback) => ({
+    enabled: booleanValue(section.enabled, fallback.enabled),
+    minSilenceMinutes: numberIn(
+      section.minSilenceMinutes,
+      fallback.minSilenceMinutes ?? 180,
+      10,
+      10080,
+      true,
+    ),
+    boost: numberIn(section.boost, fallback.boost ?? 0.35, 0, 1),
+  }));
+  const judge = mergeSection(judgeBase, input.judge, (section, fallback) => ({
+    enabled: booleanValue(section.enabled, fallback.enabled),
+    mode: section.mode === 'worth' || section.mode === 'risk' ? section.mode : fallback.mode ?? 'worth',
+    gateBySignals: booleanValue(section.gateBySignals, fallback.gateBySignals ?? true),
+    maxRisk: numberIn(section.maxRisk, fallback.maxRisk ?? 2.5, 0, 5),
+  }));
+  const actions = mergeSection(actionsBase, input.actions, (section, fallback) => ({
+    allowReact: booleanValue(section.allowReact, fallback.allowReact ?? false),
+    reactEmojiIds: stringList(
+      Array.isArray(section.reactEmojiIds) ? section.reactEmojiIds : fallback.reactEmojiIds ?? [],
+      20,
+      64,
+    ),
+    reactDailyQuota: numberIn(
+      section.reactDailyQuota,
+      fallback.reactDailyQuota ?? 15,
+      0,
+      200,
+      true,
+    ),
+    reactCooldownMinutes: numberIn(
+      section.reactCooldownMinutes,
+      fallback.reactCooldownMinutes ?? 5,
+      0,
+      1440,
+      true,
+    ),
+    allowMeme: booleanValue(section.allowMeme, fallback.allowMeme ?? false),
+    memeMinConfidence: numberIn(
+      section.memeMinConfidence,
+      fallback.memeMinConfidence ?? 0.5,
+      0,
+      1,
+    ),
+    chimeMaxChars: numberIn(section.chimeMaxChars, fallback.chimeMaxChars ?? 60, 20, 300, true),
+    followUpMaxChars: numberIn(
+      section.followUpMaxChars,
+      fallback.followUpMaxChars ?? 300,
+      40,
+      600,
+      true,
+    ),
+    antiAssistantTone: booleanValue(section.antiAssistantTone, fallback.antiAssistantTone ?? true),
+  }));
+  const hush = mergeSection(hushBase, input.hush, (section, fallback) => ({
+    enabled: booleanValue(section.enabled, fallback.enabled),
+    windowSec: numberIn(section.windowSec, fallback.windowSec ?? 180, 30, 1800, true),
+    cooldownMinutes: numberIn(
+      section.cooldownMinutes,
+      fallback.cooldownMinutes ?? 180,
+      10,
+      10080,
+      true,
+    ),
+    keywords: Array.isArray(section.keywords)
+      ? stringList(section.keywords, 40, 20)
+      : [...(fallback.keywords ?? DEFAULT_PROACTIVE_HUSH_KEYWORDS)],
+    maxMessageChars: numberIn(
+      section.maxMessageChars,
+      fallback.maxMessageChars ?? 24,
+      6,
+      80,
+      true,
+    ),
+  }));
+  const suppressedRaw = Object.prototype.hasOwnProperty.call(input, 'suppressedUntil')
+    ? input.suppressedUntil
+    : base.suppressedUntil;
+  const suppressed = suppressedRaw === null || suppressedRaw === undefined
+    ? undefined
+    : numberIn(suppressedRaw, 0, 0, Number.MAX_SAFE_INTEGER, true);
+
+  return {
+    enabled: typeof input.enabled === 'boolean' ? input.enabled : base.enabled,
+    allowedScopes,
+    ...(quietHours ? { quietHours } : {}),
+    ...(timezoneRaw && timezoneRaw.length <= 64 ? { timezone: timezoneRaw } : {}),
+    ...(suppressed !== undefined ? { suppressedUntil: suppressed } : {}),
+    maxUnanswered: numberIn(input.maxUnanswered, base.maxUnanswered ?? 3, 0, 1000, true),
+    cooldownMinutes: numberIn(input.cooldownMinutes, base.cooldownMinutes ?? 30, 0, 10080, true),
+    hourlyQuota: numberIn(input.hourlyQuota, base.hourlyQuota ?? 3, 0, 1000, true),
+    dailyQuota: numberIn(input.dailyQuota, base.dailyQuota ?? 12, 0, 10000, true),
+    minScore: numberIn(input.minScore, base.minScore ?? 0.35, 0, 1),
+    rhythm,
+    followUp,
+    unansweredQuestion,
+    memorySurprise,
+    interest,
+    icebreak,
+    judge,
+    actions,
+    hush,
+  };
+}
+
+/**
+ * v1 配置一律经此清洗：只保留 2.0 已知字段，缺省回落安全默认值。
+ * `enabled` 仅在显式布尔 `true` 时开启，避免字符串 "true" 之类的意外唤醒。
+ */
+export function normalizeProactiveConfig(
+  raw: unknown,
+  fallback?: Partial<ProactiveConfig>,
+): ProactiveConfig {
+  const defaults = defaultProactiveConfig();
+  const base = fallback
+    ? normalizeProactiveConfigSection(fallback, defaults)
+    : defaults;
+  return normalizeProactiveConfigSection(raw, base);
 }
 
 export interface ProactivePolicyContext {
   scopeKey: ScopeKey;
   now: number;
-  kind: ProactiveMotivation;
+  motive: ProactiveMotive;
   lastHumanAt?: number;
   lastBotAt?: number;
   unansweredCount?: number;
+  /** 仅统计非 react 的文本/表情包投递。 */
   sentLastHour?: number;
+  /** 仅统计非 react 的文本/表情包投递。 */
   sentLast24h?: number;
-  /** 0–100；valueScore 的第一项。 */
-  willingness?: number;
-  /** 最近 30 分钟真人消息数（热聊惩罚）。 */
-  hotChatMessagesLast30m?: number;
-  /** 连续主动发言次数（连发惩罚）。 */
-  streak?: number;
-  /** 最近反馈接话率 0–1；缺省 0.5。 */
+  reactSentLast24h?: number;
+  /** 0–1；有效样本为 replied + ignored + hushed。 */
   replyRate?: number;
-  /** 是否存在未回复的提问。 */
-  hasUnansweredQuestion?: boolean;
-  llm?: {
-    whyNow?: string;
-    topicSource?: string;
-    valueScore?: number;
-    reasons?: readonly string[];
-  };
-  decision?: {
+  feedbackSamples?: number;
+  streak?: number;
+  signalScore?: number;
+  signalHint?: string;
+  rhythmState?: ProactiveRhythmState;
+  rhythmBoost?: number;
+  rhythmRejectedBy?: string;
+  maxActionTier?: ProactiveActionTier;
+  judge?: {
     approved?: boolean;
     risk?: number;
     reasons?: readonly string[];
@@ -492,10 +885,10 @@ export interface ProactivePolicyContext {
 
 export interface ProactivePolicyDecision {
   allow: boolean;
-  kind: ProactiveMotivation;
+  motive: ProactiveMotive;
   reasons: readonly string[];
   valueScore: number;
-  mode: 'watch' | 'local' | 'llm' | 'decision';
+  suggestedTier: ProactiveActionTier;
   rejectedBy?: string;
 }
 
@@ -507,7 +900,8 @@ export interface ProactiveFeedbackRecord {
   id: number;
   impulseId: string;
   scopeKey: ScopeKey;
-  status: 'sent' | 'replied' | 'ignored';
+  status: 'sent' | 'replied' | 'ignored' | 'hushed';
+  actionTier: ProactiveDeliveryTier;
   valueMultiplier: number;
   deliveredAt: number;
   repliedAt?: number;
@@ -544,11 +938,14 @@ export interface ProactiveFeedback {
   recordDelivery(input: {
     impulseId: string;
     scopeKey: ScopeKey;
+    actionTier: ProactiveDeliveryTier;
     deliveredAt?: number;
   }): ProactiveFeedbackRecord;
-  /** 反馈窗内收到真人 Utterance：返回被标记 replied 的条数。 */
+  /** 反馈窗内收到真人 Utterance：只结算非 react 的 sent 记录。 */
   recordHumanReply(scopeKey: ScopeKey, at?: number): number;
-  /** 超时未回复的 sent 记录扫为 ignored，返回条数。 */
+  /** 将窗内非 react 的 sent 记录置为 hushed，返回条数。 */
+  recordHush(scopeKey: ScopeKey, at?: number, windowMs?: number): number;
+  /** 超时未回复的非 react sent 记录扫为 ignored，返回条数。 */
   sweep(now?: number): number;
   valueMultiplier(scopeKey: ScopeKey): number;
   list(scopeKey?: ScopeKey): readonly ProactiveFeedbackRecord[];

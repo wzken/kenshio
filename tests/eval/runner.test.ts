@@ -335,7 +335,7 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
     expect(onlyId.map((run) => run.scenarioId)).toEqual(['smoke/runall-02']);
   });
 
-  it('drives the real proactive scheduler: native chime_in producer creates one plan', async () => {
+  it('drives the real proactive scheduler: unanswered question producer creates one plan', async () => {
     const runner = makeRunner();
     const scenario = makeScenario({
       id: 'proactive/engine-01',
@@ -343,16 +343,22 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
       setup: {
         time: '2026-01-01T20:00:00+08:00',
         llmScript: [{ text: '在呢，算我一个' }],
-        proactive: { messages: [{ text: '今晚有人一起打本吗？', minutesAgo: 120 }], willingness: 50, feedbackRate: 0.5 },
+        proactive: {
+          messages: [{ text: '今晚有人一起打本吗？', minutesAgo: 120 }],
+          config: {
+            unansweredQuestion: { enabled: true, minSilenceSec: 60 },
+            followUp: { enabled: false },
+            cooldownMinutes: 0,
+          },
+        },
       },
-      expect: { proactive: { plans: 1, motives: ['chime_in'] } },
+      expect: { proactive: { plans: 1, motives: ['unanswered_question'] } },
     });
     const run = await runner.runScenario(scenario);
-    // v2.2 起原生 chime_in 生产者按静默/未答问题生成计划：必须真实观测到 1 条，
-    // 不是由 expect 回填。
+    // 真实调度器按未答问题生成计划：必须观测到 1 条，而不是由 expect 回填。
     expect(run.error).toBeUndefined();
     expect(run.proactive?.planCount).toBe(1);
-    expect(run.proactive?.motives).toEqual(['chime_in']);
+    expect(run.proactive?.motives).toEqual(['unanswered_question']);
   });
 
   it('runAll without injected scenarios reads the corpus directory', async () => {

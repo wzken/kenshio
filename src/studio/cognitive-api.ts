@@ -5,11 +5,13 @@ import type {
   CoreBlock,
   GraphTopology,
   PrivacyViewer,
+  ProactiveConfig,
   ReplayOptions,
   ScopeKey,
   TurnTraceRecord,
   Visibility,
 } from '../contracts.ts';
+import { normalizeProactiveConfig } from '../contracts.ts';
 import { createCognitiveLedger } from '../ledger/service.ts';
 import { createPrivacyWall, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { createRecallService } from '../ledger/recall.ts';
@@ -247,95 +249,277 @@ function traceFromRow(row: Record<string, unknown>): TurnTraceRecord {
 }
 
 
-/** 主动回复配置白名单校验：只接受真实 schema 字段，越界一律 400。 */
-function sanitizeProactiveConfig(raw: unknown): { config: Record<string, unknown> } | { error: string } {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { error: 'config required' };
-  const input = raw as Record<string, unknown>;
-  const config: Record<string, unknown> = {};
-  if (input.enabled !== undefined) {
-    if (typeof input.enabled !== 'boolean') return { error: 'enabled must be boolean' };
-    config.enabled = input.enabled;
+function plainRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+interface NumericFieldRule {
+  key: string;
+  min: number;
+  max: number;
+  integer: boolean;
+}
+
+const PROACTIVE_BOOLEAN_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  '': ['enabled'],
+  rhythm: ['enabled'],
+  followUp: ['enabled'],
+  unansweredQuestion: ['enabled'],
+  memorySurprise: ['enabled'],
+  interest: ['enabled'],
+  icebreak: ['enabled'],
+  judge: ['enabled', 'gateBySignals'],
+  actions: ['allowReact', 'allowMeme', 'antiAssistantTone'],
+  hush: ['enabled'],
+};
+
+const PROACTIVE_NUMERIC_FIELDS: Readonly<Record<string, readonly NumericFieldRule[]>> = {
+  '': [
+    { key: 'maxUnanswered', min: 0, max: 1000, integer: true },
+    { key: 'cooldownMinutes', min: 0, max: 10080, integer: true },
+    { key: 'hourlyQuota', min: 0, max: 1000, integer: true },
+    { key: 'dailyQuota', min: 0, max: 10000, integer: true },
+    { key: 'minScore', min: 0, max: 1, integer: false },
+  ],
+  rhythm: [
+    { key: 'windowSec', min: 30, max: 1800, integer: true },
+    { key: 'busyMsgsPerMin', min: 1, max: 60, integer: true },
+    { key: 'minPauseSec', min: 0, max: 3600, integer: true },
+    { key: 'maxPauseSec', min: 60, max: 86400, integer: true },
+  ],
+  followUp: [
+    { key: 'minSilenceMinutes', min: 0, max: 10080, integer: true },
+  ],
+  unansweredQuestion: [
+    { key: 'minSilenceSec', min: 0, max: 86400, integer: true },
+    { key: 'boost', min: 0, max: 1, integer: false },
+  ],
+  memorySurprise: [
+    { key: 'minRecallScore', min: 0.1, max: 1, integer: false },
+    { key: 'dedupRecentMessages', min: 1, max: 50, integer: true },
+    { key: 'boost', min: 0, max: 1, integer: false },
+  ],
+  interest: [
+    { key: 'threshold', min: 0.2, max: 0.95, integer: false },
+    { key: 'boost', min: 0, max: 1, integer: false },
+  ],
+  icebreak: [
+    { key: 'minSilenceMinutes', min: 10, max: 10080, integer: true },
+    { key: 'boost', min: 0, max: 1, integer: false },
+  ],
+  judge: [
+    { key: 'maxRisk', min: 0, max: 5, integer: false },
+  ],
+  actions: [
+    { key: 'reactDailyQuota', min: 0, max: 200, integer: true },
+    { key: 'reactCooldownMinutes', min: 0, max: 1440, integer: true },
+    { key: 'memeMinConfidence', min: 0, max: 1, integer: false },
+    { key: 'chimeMaxChars', min: 20, max: 300, integer: true },
+    { key: 'followUpMaxChars', min: 40, max: 600, integer: true },
+  ],
+  hush: [
+    { key: 'windowSec', min: 30, max: 1800, integer: true },
+    { key: 'cooldownMinutes', min: 10, max: 10080, integer: true },
+    { key: 'maxMessageChars', min: 6, max: 80, integer: true },
+  ],
+};
+
+function proactiveClock(value: unknown): boolean {
+  if (typeof value === 'number') return Number.isInteger(value) && value >= 0 && value <= 23;
+  if (typeof value !== 'string') return false;
+  const match = /^(\d{1,2})(?::00)?$/.exec(value.trim());
+  if (!match) return false;
+  const hour = Number(match[1]);
+  return hour >= 0 && hour <= 23;
+}
+
+function validateProactiveSection(
+  input: Record<string, unknown>,
+  section: string,
+  errors: string[],
+): Record<string, unknown> | undefined {
+  const raw = input[section];
+  if (raw === undefined) return undefined;
+  const value = plainRecord(raw);
+  if (!value) {
+    errors.push(`${section} must be an object`);
+    return undefined;
   }
-  if (input.allowedScopes !== undefined) {
-    if (!Array.isArray(input.allowedScopes)) return { error: 'allowedScopes must be an array' };
-    const scopes: string[] = [];
-    for (const item of input.allowedScopes.slice(0, 100)) {
-      if (typeof item !== 'string' || !SAFE_SCOPE_KEY_RE.test(item.trim())) return { error: 'allowedScopes contains invalid scopeKey' };
-      if (!scopes.includes(item.trim())) scopes.push(item.trim());
+  for (const key of PROACTIVE_BOOLEAN_FIELDS[section] ?? []) {
+    if (value[key] !== undefined && typeof value[key] !== 'boolean') {
+      errors.push(`${section}.${key} must be boolean`);
     }
-    config.allowedScopes = scopes;
   }
-  if (input.quietHours !== undefined) {
-    if (!input.quietHours || typeof input.quietHours !== 'object') return { error: 'quietHours must be {start,end}' };
-    const quiet = input.quietHours as Record<string, unknown>;
-    const hourOf = (value: unknown): number | undefined => {
-      if (typeof value === 'number') return Number.isInteger(value) && value >= 0 && value <= 23 ? value : undefined;
-      const match = /^(\d{1,2})(?::00)?$/.exec(String(value ?? '').trim());
-      if (!match) return undefined;
-      const hour = Number(match[1]);
-      return hour >= 0 && hour <= 23 ? hour : undefined;
-    };
-    const start = hourOf(quiet.start); const end = hourOf(quiet.end);
-    if (start === undefined || end === undefined) return { error: 'quietHours start/end must be hours 0-23' };
-    config.quietHours = { start: `${String(start).padStart(2, '0')}:00`, end: `${String(end).padStart(2, '0')}:00` };
+  for (const rule of PROACTIVE_NUMERIC_FIELDS[section] ?? []) {
+    const field = value[rule.key];
+    if (field === undefined) continue;
+    if (typeof field !== 'number' || !Number.isFinite(field) || (rule.integer && !Number.isInteger(field))) {
+      errors.push(`${section}.${rule.key} must be ${rule.integer ? 'an integer' : 'a number'} ${rule.min}-${rule.max}`);
+      continue;
+    }
+    if (field < rule.min || field > rule.max) {
+      errors.push(`${section}.${rule.key} must be ${rule.min}-${rule.max}`);
+    }
+  }
+  return value;
+}
+
+/**
+ * 主动回复 2.0 配置白名单校验：已知字段严格拒绝非法类型/越界；
+ * v1 未知识别字段直接丢弃，保存时始终落 2.0 归一化后的完整配置。
+ */
+function sanitizeProactiveConfig(raw: unknown): { config: ProactiveConfig } | { error: string } {
+  const input = plainRecord(raw);
+  if (!input) return { error: 'config required' };
+  const errors: string[] = [];
+
+  if (input.allowedScopes !== undefined) {
+    if (!Array.isArray(input.allowedScopes)) {
+      errors.push('allowedScopes must be an array');
+    } else if (input.allowedScopes.length > 100) {
+      errors.push('allowedScopes supports at most 100 entries');
+    } else {
+      for (const item of input.allowedScopes) {
+        if (typeof item !== 'string' || !SAFE_SCOPE_KEY_RE.test(item.trim())) {
+          errors.push('allowedScopes contains invalid scopeKey');
+          break;
+        }
+      }
+    }
   }
   if (input.timezone !== undefined) {
-    const tz = String(input.timezone).trim();
-    if (tz.length > 64) return { error: 'timezone too long' };
-    config.timezone = tz;
-  }
-  const integerFields: Array<[string, number]> = [
-    ['maxUnanswered', 1000], ['cooldownMinutes', 10080], ['hourlyQuota', 1000],
-    ['dailyQuota', 10000], ['minSilenceMinutes', 10080], ['askCooldownMinutes', 10080],
-  ];
-  for (const [key, max] of integerFields) {
-    if (input[key] === undefined) continue;
-    const value = Number(input[key]);
-    if (!Number.isInteger(value) || value < 0 || value > max) return { error: `${key} must be an integer 0-${max}` };
-    config[key] = value;
-  }
-  if (input.minValueScore !== undefined) {
-    const value = Number(input.minValueScore);
-    if (!Number.isFinite(value) || value < 0 || value > 1) return { error: 'minValueScore must be 0-1' };
-    config.minValueScore = value;
-  }
-  if (input.mode !== undefined) {
-    if (!['watch', 'local', 'llm', 'decision'].includes(String(input.mode))) return { error: 'mode is invalid' };
-    config.mode = String(input.mode);
-  }
-  if (input.suppressedUntil !== undefined) {
-    const value = Number(input.suppressedUntil);
-    if (!Number.isFinite(value) || value < 0) return { error: 'suppressedUntil must be a non-negative timestamp' };
-    config.suppressedUntil = value;
-  }
-  if (input.motivations !== undefined) {
-    if (!input.motivations || typeof input.motivations !== 'object' || Array.isArray(input.motivations)) return { error: 'motivations must be an object' };
-    const rawMotivations = input.motivations as Record<string, unknown>;
-    const motivations: Record<string, boolean> = {};
-    for (const key of ['follow_up', 'chime_in', 'initiate'] as const) {
-      if (rawMotivations[key] === undefined) continue;
-      if (typeof rawMotivations[key] !== 'boolean') return { error: `motivations.${key} must be boolean` };
-      motivations[key] = rawMotivations[key] as boolean;
+    if (typeof input.timezone !== 'string' || input.timezone.trim().length > 64) {
+      errors.push('timezone must be a string up to 64 characters');
     }
-    if (rawMotivations.watch !== undefined) {
-      if (typeof rawMotivations.watch !== 'boolean') return { error: 'motivations.watch must be boolean' };
-      motivations.watch = rawMotivations.watch as boolean;
-    }
-    config.motivations = motivations;
   }
-  if (input.followUp !== undefined) {
-    if (!input.followUp || typeof input.followUp !== 'object' || Array.isArray(input.followUp)) return { error: 'followUp must be an object' };
-    const follow = input.followUp as Record<string, unknown>;
-    const sanitized: Record<string, number> = {};
-    for (const key of ['minSilenceMinutes', 'askCooldownMinutes']) {
-      if (follow[key] === undefined) continue;
-      const value = Number(follow[key]);
-      if (!Number.isInteger(value) || value < 0 || value > 10080) return { error: `followUp.${key} must be an integer 0-10080` };
-      sanitized[key] = value;
+  if (input.suppressedUntil !== undefined && input.suppressedUntil !== null) {
+    if (
+      typeof input.suppressedUntil !== 'number'
+      || !Number.isSafeInteger(input.suppressedUntil)
+      || input.suppressedUntil < 0
+    ) {
+      errors.push('suppressedUntil must be null or a non-negative integer timestamp');
     }
-    config.followUp = sanitized;
   }
-  return { config };
+  if (input.quietHours !== undefined) {
+    const quiet = plainRecord(input.quietHours);
+    if (!quiet) {
+      errors.push('quietHours must be {start,end}');
+    } else {
+      if (!proactiveClock(quiet.start) || !proactiveClock(quiet.end)) {
+        errors.push('quietHours start/end must be hours 0-23');
+      }
+      if (quiet.timezone !== undefined) {
+        if (typeof quiet.timezone !== 'string' || quiet.timezone.trim().length > 64) {
+          errors.push('quietHours.timezone must be a string up to 64 characters');
+        }
+      }
+    }
+  }
+
+  for (const key of PROACTIVE_BOOLEAN_FIELDS[''] ?? []) {
+    if (input[key] !== undefined && typeof input[key] !== 'boolean') {
+      errors.push(`${key} must be boolean`);
+    }
+  }
+  for (const rule of PROACTIVE_NUMERIC_FIELDS[''] ?? []) {
+    const value = input[rule.key];
+    if (value === undefined) continue;
+    if (typeof value !== 'number' || !Number.isFinite(value) || (rule.integer && !Number.isInteger(value))) {
+      errors.push(`${rule.key} must be ${rule.integer ? 'an integer' : 'a number'} ${rule.min}-${rule.max}`);
+    } else if (value < rule.min || value > rule.max) {
+      errors.push(`${rule.key} must be ${rule.min}-${rule.max}`);
+    }
+  }
+
+  const sections = new Map<string, Record<string, unknown> | undefined>();
+  for (const section of [
+    'rhythm',
+    'followUp',
+    'unansweredQuestion',
+    'memorySurprise',
+    'interest',
+    'icebreak',
+    'judge',
+    'actions',
+    'hush',
+  ]) {
+    sections.set(section, validateProactiveSection(input, section, errors));
+  }
+
+  const rhythm = sections.get('rhythm');
+  if (
+    rhythm &&
+    typeof rhythm.minPauseSec === 'number' &&
+    typeof rhythm.maxPauseSec === 'number' &&
+    rhythm.maxPauseSec < rhythm.minPauseSec
+  ) {
+    errors.push('rhythm.maxPauseSec must be greater than or equal to rhythm.minPauseSec');
+  }
+  if (rhythm?.busyAction !== undefined && rhythm.busyAction !== 'silent' && rhythm.busyAction !== 'react_only') {
+    errors.push('rhythm.busyAction must be silent or react_only');
+  }
+
+  const interest = sections.get('interest');
+  if (interest?.matcher !== undefined && interest.matcher !== 'auto' && interest.matcher !== 'keyword') {
+    errors.push('interest.matcher must be auto or keyword');
+  }
+  if (interest?.topics !== undefined) {
+    if (!Array.isArray(interest.topics)) {
+      errors.push('interest.topics must be an array');
+    } else if (interest.topics.length > 30) {
+      errors.push('interest.topics supports at most 30 entries');
+    } else {
+      for (const topic of interest.topics) {
+        if (typeof topic !== 'string' || topic.trim().length < 1 || topic.trim().length > 40) {
+          errors.push('interest.topics entries must be strings of 1-40 characters');
+          break;
+        }
+      }
+    }
+  }
+
+  const judge = sections.get('judge');
+  if (judge?.mode !== undefined && judge.mode !== 'worth' && judge.mode !== 'risk') {
+    errors.push('judge.mode must be worth or risk');
+  }
+
+  const actions = sections.get('actions');
+  if (actions?.reactEmojiIds !== undefined) {
+    if (!Array.isArray(actions.reactEmojiIds)) {
+      errors.push('actions.reactEmojiIds must be an array');
+    } else if (actions.reactEmojiIds.length > 20) {
+      errors.push('actions.reactEmojiIds supports at most 20 entries');
+    } else {
+      for (const emoji of actions.reactEmojiIds) {
+        if (typeof emoji !== 'string' || emoji.trim().length < 1 || emoji.trim().length > 64) {
+          errors.push('actions.reactEmojiIds entries must be strings of 1-64 characters');
+          break;
+        }
+      }
+    }
+  }
+
+  const hush = sections.get('hush');
+  if (hush?.keywords !== undefined) {
+    if (!Array.isArray(hush.keywords)) {
+      errors.push('hush.keywords must be an array');
+    } else if (hush.keywords.length > 40) {
+      errors.push('hush.keywords supports at most 40 entries');
+    } else {
+      for (const keyword of hush.keywords) {
+        if (typeof keyword !== 'string' || keyword.trim().length < 1 || keyword.trim().length > 20) {
+          errors.push('hush.keywords entries must be strings of 1-20 characters');
+          break;
+        }
+      }
+    }
+  }
+
+  if (errors.length > 0) return { error: errors[0]! };
+  return { config: normalizeProactiveConfig(input) };
 }
 
 export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
@@ -890,14 +1074,28 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
           const viewer = viewerFor(scopeKey as ScopeKey);
           const clause = privacy.clause(viewer, 'a');
           const configRow = db.prepare('SELECT config_json FROM proactive_config WHERE scope_key = ?').get(scopeKey) as { config_json: string } | undefined;
+          let config: ProactiveConfig | null = null;
+          if (configRow) {
+            try {
+              config = normalizeProactiveConfig(JSON.parse(configRow.config_json));
+            } catch {
+              config = normalizeProactiveConfig({});
+            }
+          }
+          const effective = config ?? normalizeProactiveConfig({});
           const feedbackRows = db.prepare(
             "SELECT status, COUNT(*) AS count FROM proactive_feedback WHERE scope_key = ? GROUP BY status",
           ).all(scopeKey) as Array<{ status: string; count: number }>;
           const latest = db.prepare(
-            'SELECT value_multiplier FROM proactive_feedback WHERE scope_key = ? ORDER BY delivered_at DESC, id DESC LIMIT 1',
+            `SELECT value_multiplier FROM proactive_feedback
+             WHERE scope_key = ? AND action_tier != 'react'
+             ORDER BY delivered_at DESC, id DESC LIMIT 1`,
           ).get(scopeKey) as { value_multiplier: number } | undefined;
+          const lastAction = db.prepare(
+            `SELECT action_tier FROM proactive_feedback
+             WHERE scope_key = ? ORDER BY delivered_at DESC, id DESC LIMIT 1`,
+          ).get(scopeKey) as { action_tier: string } | undefined;
           const now = Date.now();
-          const config = configRow ? JSON.parse(configRow.config_json) as Record<string, unknown> : null;
           const lastHuman = db.prepare(
             `SELECT a.created_at FROM atoms a
              WHERE a.scope_key = ? AND a.kind = 'utterance' AND a.author_id IS NOT NULL AND ${clause.sql}
@@ -911,14 +1109,28 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
           ).get(scopeKey, ...clause.params) as { created_at: number } | undefined;
           const quota = db.prepare(
             `SELECT
-               SUM(CASE WHEN delivered_at >= ? THEN 1 ELSE 0 END) AS lastHour,
-               SUM(CASE WHEN delivered_at >= ? THEN 1 ELSE 0 END) AS lastDay,
-               SUM(CASE WHEN status = 'sent' AND delivered_at >= ? THEN 1 ELSE 0 END) AS unanswered
+               SUM(CASE WHEN action_tier != 'react' AND delivered_at >= ? THEN 1 ELSE 0 END) AS lastHour,
+               SUM(CASE WHEN action_tier != 'react' AND delivered_at >= ? THEN 1 ELSE 0 END) AS lastDay,
+               SUM(CASE WHEN action_tier != 'react' AND status = 'sent' AND delivered_at >= ? THEN 1 ELSE 0 END) AS unanswered,
+               SUM(CASE WHEN action_tier = 'react' AND delivered_at >= ? THEN 1 ELSE 0 END) AS reactDay,
+               SUM(CASE WHEN status = 'hushed' AND delivered_at >= ? THEN 1 ELSE 0 END) AS hushedDay
              FROM proactive_feedback WHERE scope_key = ?`,
-          ).get(now - 3_600_000, now - 86_400_000, now - 86_400_000, scopeKey) as
-            { lastHour: number | null; lastDay: number | null; unanswered: number | null } | undefined;
-          const cooldown = Math.max(0, Number(config?.cooldownMinutes ?? 30));
-          const minSilence = Math.max(0, Number(config?.minSilenceMinutes ?? 20));
+          ).get(
+            now - 3_600_000,
+            now - 86_400_000,
+            now - 86_400_000,
+            now - 86_400_000,
+            now - 86_400_000,
+            scopeKey,
+          ) as {
+            lastHour: number | null;
+            lastDay: number | null;
+            unanswered: number | null;
+            reactDay: number | null;
+            hushedDay: number | null;
+          } | undefined;
+          const cooldown = Math.max(0, effective.cooldownMinutes ?? 30);
+          const minSilence = Math.max(0, effective.followUp?.minSilenceMinutes ?? 20);
           const nextAllowedAt = Math.max(
             now,
             (lastBot?.created_at ?? 0) + cooldown * 60_000,
@@ -947,6 +1159,7 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
                 sent: feedbackRows.find((row) => row.status === 'sent')?.count ?? 0,
                 replied: feedbackRows.find((row) => row.status === 'replied')?.count ?? 0,
                 ignored: feedbackRows.find((row) => row.status === 'ignored')?.count ?? 0,
+                hushed: feedbackRows.find((row) => row.status === 'hushed')?.count ?? 0,
                 valueMultiplier: latest?.value_multiplier ?? 1,
               },
               telemetry: {
@@ -956,10 +1169,15 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
                 unansweredCount: Number(quota?.unanswered ?? 0),
                 sentLastHour: Number(quota?.lastHour ?? 0),
                 sentLast24h: Number(quota?.lastDay ?? 0),
-                hourlyQuota: Math.max(0, Number(config?.hourlyQuota ?? 3)),
-                dailyQuota: Math.max(0, Number(config?.dailyQuota ?? 12)),
+                hourlyQuota: Math.max(0, effective.hourlyQuota ?? 3),
+                dailyQuota: Math.max(0, effective.dailyQuota ?? 12),
                 nextAllowedAt,
                 pendingDirectives,
+                hushedCount24h: Number(quota?.hushedDay ?? 0),
+                reactSentLast24h: Number(quota?.reactDay ?? 0),
+                reactDailyQuota: Math.max(0, effective.actions?.reactDailyQuota ?? 15),
+                suppressedUntil: config?.suppressedUntil ?? null,
+                lastActionTier: lastAction?.action_tier ?? null,
               },
             },
           };

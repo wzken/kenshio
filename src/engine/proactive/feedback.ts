@@ -1,4 +1,5 @@
 import type {
+  ProactiveDeliveryTier,
   ProactiveFeedback,
   ProactiveFeedbackOptions,
   ProactiveFeedbackRecord,
@@ -9,7 +10,8 @@ interface FeedbackRow {
   id: number;
   impulse_id: string;
   scope_key: string;
-  status: 'sent' | 'replied' | 'ignored';
+  status: ProactiveFeedbackRecord['status'];
+  action_tier: ProactiveDeliveryTier;
   value_multiplier: number;
   delivered_at: number;
   replied_at: number | null;
@@ -21,6 +23,7 @@ function toRecord(row: FeedbackRow): ProactiveFeedbackRecord {
     impulseId: row.impulse_id,
     scopeKey: row.scope_key as ScopeKey,
     status: row.status,
+    actionTier: row.action_tier,
     valueMultiplier: row.value_multiplier,
     deliveredAt: row.delivered_at,
     ...(row.replied_at !== null ? { repliedAt: row.replied_at } : {}),
@@ -44,10 +47,10 @@ export function createProactiveFeedback(options: ProactiveFeedbackOptions): Proa
       const info = options.db
         .prepare(
           `INSERT INTO proactive_feedback
-             (impulse_id, scope_key, status, value_multiplier, delivered_at)
-           VALUES (?, ?, 'sent', 1, ?)`,
+             (impulse_id, scope_key, status, action_tier, value_multiplier, delivered_at)
+           VALUES (?, ?, 'sent', ?, 1, ?)`,
         )
-        .run(input.impulseId, input.scopeKey, deliveredAt);
+        .run(input.impulseId, input.scopeKey, input.actionTier, deliveredAt);
       return get(Number(info.lastInsertRowid));
     },
 
@@ -56,10 +59,23 @@ export function createProactiveFeedback(options: ProactiveFeedbackOptions): Proa
         .prepare(
           `UPDATE proactive_feedback
              SET status = 'replied', replied_at = ?, value_multiplier = 1.2
-           WHERE scope_key = ? AND status = 'sent'
+           WHERE scope_key = ? AND status = 'sent' AND action_tier != 'react'
              AND delivered_at >= ? AND delivered_at <= ?`,
         )
         .run(at, scopeKey, at - windowMs, at);
+      return info.changes;
+    },
+
+    recordHush(scopeKey: ScopeKey, at = now(), overrideWindowMs?: number): number {
+      const window = Math.max(0, Math.floor(overrideWindowMs ?? windowMs));
+      const info = options.db
+        .prepare(
+          `UPDATE proactive_feedback
+             SET status = 'hushed', replied_at = ?, value_multiplier = 0.5
+           WHERE scope_key = ? AND status = 'sent' AND action_tier != 'react'
+             AND delivered_at >= ? AND delivered_at <= ?`,
+        )
+        .run(at, scopeKey, at - window, at);
       return info.changes;
     },
 
@@ -68,7 +84,8 @@ export function createProactiveFeedback(options: ProactiveFeedbackOptions): Proa
         .prepare(
           `UPDATE proactive_feedback
              SET status = 'ignored', value_multiplier = 0.8, swept_at = ?
-           WHERE status = 'sent' AND delivered_at <= ?`,
+           WHERE status = 'sent' AND action_tier != 'react'
+             AND delivered_at <= ?`,
         )
         .run(at, at - windowMs);
       return info.changes;

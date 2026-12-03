@@ -1,6 +1,7 @@
-import { ChevronDown, Edit3, ListFilter, MessageCircle, RefreshCw } from 'lucide-react';
+import { Edit3, ListFilter, MessageCircle, RefreshCw } from 'lucide-react';
 import type { StudioScope } from '../lib/studio-api';
 import { formatScopeKey } from '../lib/humanize';
+import { Select } from './ui/coss';
 import { cn } from '../lib/utils';
 
 export function ScopeField(props: {
@@ -30,19 +31,17 @@ export function ScopeField(props: {
         )}
 
         {!props.manual ? (
-          <div className="relative min-w-0 flex-1">
-            <select
+          <div className="min-w-0 flex-1">
+            <Select
+              selectSize="sm"
+              searchable
+              searchPlaceholder="搜索对话空间…"
               aria-label="选择对话空间"
               title={props.value ? `${friendlyCurrent.label}（${props.value}）` : '选择对话空间'}
-              className={cn(
-                'w-full appearance-none truncate rounded-xl border border-slate-200/90 bg-white pr-8 font-medium text-slate-800 shadow-2xs transition-[background-color,border-color,color,box-shadow,opacity,transform] cursor-pointer',
-                'hover:border-slate-300 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500/20 disabled:opacity-50',
-                'dark:border-slate-700/80 dark:bg-slate-900/90 dark:text-slate-100 dark:hover:border-slate-600 dark:focus:border-teal-400',
-                props.compact ? 'h-9 pl-2.5 text-[13px]' : 'h-9 pl-3 text-[13px]',
-              )}
               value={props.value}
               disabled={props.loading}
-              onChange={(event) => props.onChange(event.target.value)}
+              onValueChange={props.onChange}
+              className="rounded-xl font-medium"
             >
               <option value="">{props.loading ? '正在加载对话空间…' : '选择一个对话空间'}</option>
               {props.value && !props.scopes.some((scope) => scope.scopeKey === props.value) && (
@@ -58,8 +57,7 @@ export function ScopeField(props: {
                   </option>
                 );
               })}
-            </select>
-            <ChevronDown className="pointer-events-none absolute right-2.5 top-1/2 size-3.5 -translate-y-1/2 text-slate-400" />
+            </Select>
           </div>
         ) : (
           <input

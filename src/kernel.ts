@@ -300,10 +300,12 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   const feedback = createProactiveFeedback({ db });
   const proactive = createProactiveScheduler({
     db, actor, effects, feedback,
+    privacy: cognitive.privacy,
+    recall,
+    media,
+    platform,
     // 系统时区作为 proactive_config 未显式设置 timezone 时的兜底（安静时段判定）。
     config: { enabled: false, allowedScopes: [], timezone: systemSettings.timezone },
-    // 原生主动脉冲（chime_in / initiate）：只扫描 proactive_config 里已启用且列入白名单的 scope。
-    nativeInitiatives: true,
     // 真实主动生成器：复用同一套人格 + 4 段工作记忆；无模型时调度器按失败重试，绝不发空消息。
     ...(llm
       ? {
@@ -318,7 +320,6 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
                 (tool.policy?.resident ?? tool.spec.resident ?? false) === true)
               .map((tool) => ({ ...tool.spec, name: tool.name, resident: true })),
           }),
-          // llm/decision 模式先过 0-token 硬门控，再交给 judge 评估开口价值与打扰风险。
           llm,
         }
       : {}),

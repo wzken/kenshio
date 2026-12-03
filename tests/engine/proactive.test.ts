@@ -7,19 +7,24 @@ import type {
   DeliveryReceipt,
   DeliveryRequest,
   Endpoint,
-  KernelEffect,
   PlatformManager,
   ProactiveConfig,
   ProactivePolicyContext,
   ScopeKey,
 } from '../../src/contracts.ts';
+import { normalizeProactiveConfig } from '../../src/contracts.ts';
 import { createEffectDispatcher } from '../../src/engine/effects.ts';
-import { evaluateProactivePolicy, resolveProactiveTimeZone } from '../../src/engine/proactive/policy.ts';
 import { createProactiveFeedback } from '../../src/engine/proactive/feedback.ts';
+import {
+  evaluateProactiveHardGates,
+  evaluateProactivePolicy,
+  resolveProactiveTimeZone,
+} from '../../src/engine/proactive/policy.ts';
 import {
   DEFAULT_PROACTIVE_RETRY_DELAYS_MS,
   createProactiveScheduler,
   nextProactiveRetryDelay,
+  type ProactiveSchedulerOptions,
 } from '../../src/engine/proactive/scheduler.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
@@ -28,23 +33,30 @@ const MINUTE = 60_000;
 const SCOPE = 'qq:group:100' as ScopeKey;
 const WEB_SCOPE = 'web:group:200' as ScopeKey;
 
-const baseConfig: ProactiveConfig = {
-  enabled: true,
-  allowedScopes: [SCOPE, WEB_SCOPE],
-  mode: 'local',
-  minValueScore: 0,
-};
+function config(overrides: Record<string, unknown> = {}): ProactiveConfig {
+  return normalizeProactiveConfig({
+    enabled: true,
+    allowedScopes: [SCOPE, WEB_SCOPE],
+    cooldownMinutes: 0,
+    minScore: 0,
+    ...overrides,
+  });
+}
 
 function context(overrides: Partial<ProactivePolicyContext> = {}): ProactivePolicyContext {
   return {
     scopeKey: SCOPE,
     now: NOW,
-    kind: 'chime_in',
+    motive: 'interest',
     lastHumanAt: NOW - 60 * MINUTE,
-    lastBotAt: NOW - 60 * MINUTE,
     unansweredCount: 0,
     sentLastHour: 0,
     sentLast24h: 0,
+    signalScore: 0.5,
+    rhythmState: 'open',
+    replyRate: 0.5,
+    feedbackSamples: 0,
+    streak: 0,
     ...overrides,
   };
 }
@@ -94,24 +106,194 @@ function receipt(ok: boolean, scopeKey: ScopeKey): DeliveryReceipt {
     scopeKey,
     degraded: [],
     latencyMs: 1,
-    ...(ok ? {} : { error: 'delivery failed' }),
+    ...(ok ? { messageId: 'm-proactive' } : { error: 'delivery failed' }),
   };
 }
 
-describe('PROACT-01 跟进调度器', () => {
+function judgeLlm(judge: NonNullable<ProactiveSchedulerOptions['llm']>['judge']) {
+  return {
+    judge,
+    embed: vi.fn(async () => ({ vectors: [] })),
+    embedProfile: vi.fn(() => undefined),
+  } as unknown as NonNullable<ProactiveSchedulerOptions['llm']>;
+}
+
+describe('PROACT-2.0 配置归一化与硬门控', () => {
+  it('丢弃 v1 字段并只接受显式布尔 enabled，未知配置不会开启', () => {
+    const normalized = normalizeProactiveConfig({
+      enabled: 'true',
+      allowedScopes: [SCOPE, 'bad', SCOPE],
+      mode: 'decision',
+      motivations: { chime_in: true },
+      minValueScore: 0.9,
+      minSilenceMinutes: 1,
+      followUp: { minSilenceMinutes: 7, askCooldownMinutes: 3 },
+    });
+    expect(normalized.enabled).toBe(false);
+    expect(normalized.allowedScopes).toEqual([SCOPE]);
+    expect(normalized).not.toHaveProperty('mode');
+    expect(normalized).not.toHaveProperty('motivations');
+    expect(normalized).not.toHaveProperty('minValueScore');
+    expect(normalized.followUp).toMatchObject({ enabled: true, minSilenceMinutes: 7 });
+  });
+
+  it('白名单/开关/安静时段/冷静期/配额均为不可绕过硬门控', () => {
+    expect(evaluateProactiveHardGates(config({ enabled: false }), context()).rejectedBy).toBe('disabled');
+    expect(evaluateProactiveHardGates(
+      config({ enabled: false }),
+      context({ rhythmRejectedBy: 'rhythm_busy' }),
+    ).rejectedBy).toBe('disabled');
+    expect(evaluateProactiveHardGates(config({ allowedScopes: [] }), context()).rejectedBy).toBe('whitelist_empty');
+    expect(evaluateProactiveHardGates(config(), context({ scopeKey: 'qq:group:999' as ScopeKey })).rejectedBy)
+      .toBe('scope_not_allowed');
+    expect(evaluateProactiveHardGates(
+      config({ quietHours: { start: '23:00', end: '07:00', timezone: 'Asia/Shanghai' } }),
+      context({ now: Date.UTC(2026, 0, 1, 15, 0, 0) }),
+    ).rejectedBy).toBe('quiet_hours');
+    expect(evaluateProactiveHardGates(
+      config({ suppressedUntil: NOW + MINUTE }),
+      context(),
+    ).rejectedBy).toBe('suppressed_until');
+    expect(evaluateProactiveHardGates(
+      config({ maxUnanswered: 2 }),
+      context({ unansweredCount: 2 }),
+    ).rejectedBy).toBe('max_unanswered');
+    expect(evaluateProactiveHardGates(
+      config(),
+      context({ replyRate: 0, feedbackSamples: 10 }),
+    ).rejectedBy).toBe('reply_rate_too_low');
+    expect(evaluateProactiveHardGates(
+      config({ cooldownMinutes: 30 }),
+      context({ lastBotAt: NOW - 10 * MINUTE }),
+    ).rejectedBy).toBe('cooldown');
+    expect(evaluateProactiveHardGates(
+      config({ hourlyQuota: 2 }),
+      context({ sentLastHour: 2 }),
+    ).rejectedBy).toBe('hourly_quota');
+    expect(evaluateProactiveHardGates(
+      config({ dailyQuota: 4 }),
+      context({ sentLast24h: 4 }),
+    ).rejectedBy).toBe('daily_quota');
+  });
+
+  it('quietHours 支持跨零点，并按 quietHours > config > 系统时区解析', () => {
+    const quiet = config({ quietHours: { start: '23:00', end: '07:00', timezone: 'Asia/Shanghai' } });
+    expect(evaluateProactiveHardGates(quiet, context({ now: Date.UTC(2026, 0, 1, 15, 0, 0) })).allow).toBe(false);
+    expect(evaluateProactiveHardGates(quiet, context({ now: Date.UTC(2026, 0, 1, 4, 0, 0) })).allow).toBe(true);
+    const systemTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
+    expect(resolveProactiveTimeZone()).toBe(systemTz);
+    expect(resolveProactiveTimeZone({ timezone: 'Asia/Tokyo' }, { timezone: 'UTC' })).toBe('Asia/Tokyo');
+    expect(resolveProactiveTimeZone({ timezone: '   ' }, { timezone: 'America/New_York' }))
+      .toBe('America/New_York');
+  });
+
+  it('综合价值分 = 信号 + 换气加分 - 连发惩罚，再乘接话率乘子', () => {
+    const decision = evaluateProactivePolicy(
+      config({ minScore: 0.4 }),
+      context({ signalScore: 0.5, rhythmBoost: 0.1, streak: 1, replyRate: 0.5 }),
+    );
+    expect(decision.allow).toBe(true);
+    expect(decision.valueScore).toBeCloseTo(0.45, 3);
+    expect(decision.reasons.join(' ')).toMatch(/signal:0.5/);
+    expect(decision.reasons.join(' ')).toMatch(/rhythm_boost:0.1/);
+    expect(decision.reasons.join(' ')).toMatch(/streak_penalty:0.15/);
+    expect(decision.suggestedTier).toBe('short_text');
+  });
+
+  it('Judge 拒绝/风险阈值与 followUp 开关在策略层不可绕过', () => {
+    const judged = evaluateProactivePolicy(
+      config({ judge: { enabled: true, mode: 'worth' } }),
+      context({ judge: { approved: false, reasons: ['judge_worth:0.1'] } }),
+    );
+    expect(judged.rejectedBy).toBe('judge_rejected');
+
+    const risky = evaluateProactivePolicy(
+      config({ judge: { enabled: true, mode: 'risk', maxRisk: 2.5 } }),
+      context({ judge: { risk: 3, reasons: ['judge_risk:3'] } }),
+    );
+    expect(risky.rejectedBy).toBe('judge_risk');
+
+    const followDisabled = evaluateProactivePolicy(
+      config({ followUp: { enabled: false } }),
+      context({ motive: 'follow_up' }),
+    );
+    expect(followDisabled.rejectedBy).toBe('follow_up_disabled');
+
+    expect(evaluateProactivePolicy(
+      config(),
+      context({ motive: 'follow_up', maxActionTier: 'react' }),
+    ).suggestedTier).toBe('react');
+  });
+});
+
+describe('PROACT-2.0 反馈闭环', () => {
   const cleanups: Array<() => void> = [];
   afterEach(() => {
     while (cleanups.length) cleanups.pop()!();
   });
 
-  function setup(deliverOk = true) {
+  it('文本反馈 replied/ignored/hushed，react 不进入忽略统计', () => {
     const db = openLedgerDb();
-    cleanups.push(() => {
-      db.close();
+    cleanups.push(() => db.close());
+    const feedback = createProactiveFeedback({ db, now: () => NOW, windowMs: 30 * MINUTE });
+    const replied = feedback.recordDelivery({
+      impulseId: 'p-replied',
+      scopeKey: SCOPE,
+      actionTier: 'full_text',
+      deliveredAt: NOW,
     });
+    expect(replied.actionTier).toBe('full_text');
+    expect(feedback.recordHumanReply(SCOPE, NOW + 5 * MINUTE)).toBe(1);
+
+    feedback.recordDelivery({
+      impulseId: 'p-ignored',
+      scopeKey: SCOPE,
+      actionTier: 'short_text',
+      deliveredAt: NOW + 10 * MINUTE,
+    });
+    feedback.recordDelivery({
+      impulseId: 'p-react',
+      scopeKey: SCOPE,
+      actionTier: 'react',
+      deliveredAt: NOW + 15 * MINUTE,
+    });
+    expect(feedback.sweep(NOW + 45 * MINUTE)).toBe(1);
+    expect(feedback.list(SCOPE).map((row) => `${row.impulseId}:${row.status}`)).toEqual([
+      'p-replied:replied',
+      'p-ignored:ignored',
+      'p-react:sent',
+    ]);
+
+    const hushed = feedback.recordDelivery({
+      impulseId: 'p-hushed',
+      scopeKey: SCOPE,
+      actionTier: 'short_text',
+      deliveredAt: NOW + 50 * MINUTE,
+    });
+    expect(hushed.status).toBe('sent');
+    expect(feedback.recordHush(SCOPE, NOW + 55 * MINUTE, 10 * MINUTE)).toBe(1);
+    expect(feedback.list(SCOPE).find((row) => row.impulseId === 'p-hushed')).toMatchObject({
+      status: 'hushed',
+      valueMultiplier: 0.5,
+    });
+  });
+});
+
+describe('PROACT-2.0 调度器', () => {
+  const cleanups: Array<() => void> = [];
+  afterEach(() => {
+    while (cleanups.length) cleanups.pop()!();
+  });
+
+  function setup(deliverOk = true, overrides: Record<string, unknown> = {}) {
+    const db = openLedgerDb();
+    cleanups.push(() => db.close());
     const deliver = vi.fn(async (request: DeliveryRequest) => receipt(deliverOk, request.scopeKey));
-    const platform = { deliver } as unknown as Pick<PlatformManager, 'deliver'>;
-    const effects = createEffectDispatcher({ db, platform, now: () => NOW });
+    const effects = createEffectDispatcher({
+      db,
+      platform: { deliver } as unknown as Pick<PlatformManager, 'deliver'>,
+      now: () => NOW,
+    });
     const feedback = createProactiveFeedback({ db, now: () => NOW, windowMs: 30 * MINUTE });
     const { actor, submitted } = immediateActor();
     const scheduler = createProactiveScheduler({
@@ -119,652 +301,165 @@ describe('PROACT-01 跟进调度器', () => {
       actor,
       effects,
       feedback,
-      config: baseConfig,
+      config: config({ followUp: { enabled: true, minSilenceMinutes: 0 }, ...overrides }),
       now: () => NOW,
       generateReply: () => ({ text: '主动问候' }),
       retryDelaysMs: DEFAULT_PROACTIVE_RETRY_DELAYS_MS,
     });
-    return { db, deliver, effects, feedback, scheduler, submitted };
+    return { db, deliver, feedback, scheduler, submitted };
   }
 
-  it('PROACT-01: 合并同会话同 tick 多条到期 followup 为一条 Impulse', async () => {
-    const { db, scheduler, submitted } = setup();
+  it('合并同 scope 到期 followup，并按真实投递成功 ack', async () => {
+    const { db, deliver, scheduler, submitted } = setup();
     seedFollowup(db, 'f1', NOW - 1000);
     seedFollowup(db, 'f2', NOW - 500);
-
     const result = await scheduler.tick(NOW);
-    expect(result.due).toBe(2);
-    expect(result.enqueued).toBe(1);
+    expect(result).toMatchObject({ due: 2, enqueued: 1 });
     expect(submitted).toHaveLength(1);
-    expect(submitted[0]?.scopeKey).toBe(SCOPE);
-    expect(submitted[0]?.impulse.kind).toBe('proactive');
-    expect(submitted[0]?.impulse.directiveAtomIds).toEqual(
-      expect.arrayContaining(['f1', 'f2']),
-    );
+    expect(submitted[0]?.impulse.directiveAtomIds).toEqual(expect.arrayContaining(['f1', 'f2']));
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const states = db.prepare("SELECT directive_json FROM atoms WHERE kind = 'directive'")
+      .all() as Array<{ directive_json: string }>;
+    for (const state of states) expect(JSON.parse(state.directive_json)).toMatchObject({ status: 'acked' });
   });
 
-  it('PROACT-01: 不同 scope 分别入队，未到期/已 ack 不投递', async () => {
-    const { db, scheduler, submitted } = setup();
+  it('不同 scope 分别入队，未到期/终态不投递；失败按退避表重试', async () => {
+    const { db, scheduler } = setup();
     seedFollowup(db, 'qq-1', NOW - 1000, SCOPE);
     seedFollowup(db, 'web-1', NOW - 1000, WEB_SCOPE);
     seedFollowup(db, 'future', NOW + 1000, SCOPE);
     seedFollowup(db, 'acked', NOW - 1000, SCOPE, 'acked');
-
     const result = await scheduler.tick(NOW);
     expect(result.due).toBe(2);
     expect(result.enqueued).toBe(2);
-    expect(submitted.map((job) => job.scopeKey).sort()).toEqual([SCOPE, WEB_SCOPE].sort());
-    for (const job of submitted) {
-      expect(job.impulse.directiveAtomIds).not.toContain('future');
-      expect(job.impulse.directiveAtomIds).not.toContain('acked');
-    }
-  });
 
-  it('PROACT-01: scheduleFollowup 创建 Directive(followup) 原子', async () => {
-    const { db, scheduler } = setup();
-    const atomId = scheduler.scheduleFollowup({
-      scopeKey: SCOPE,
-      visibility: 'group_shared',
-      dueAt: NOW + MINUTE,
-      reason: '稍后跟进',
-    });
-    const row = db.prepare('SELECT kind, directive_json FROM atoms WHERE id = ?').get(atomId) as {
-      kind: string;
-      directive_json: string;
-    };
-    expect(row.kind).toBe('directive');
-    expect(JSON.parse(row.directive_json)).toMatchObject({
-      kind: 'followup',
-      status: 'pending',
-      reason: '稍后跟进',
-    });
-  });
-
-  it('PROACT-03: qq/web 全平台投递，receipt.ok 才落回复原子并 ack 跟进', async () => {
-    const { db, deliver, scheduler } = setup(true);
-    seedFollowup(db, 'qq-follow', NOW - 1000, SCOPE);
-    seedFollowup(db, 'web-follow', NOW - 1000, WEB_SCOPE);
-
-    await scheduler.tick(NOW);
-    expect(deliver).toHaveBeenCalledTimes(2);
-    expect(
-      db.prepare("SELECT scope_key FROM atoms WHERE content = '主动问候' ORDER BY scope_key").all(),
-    ).toEqual([{ scope_key: SCOPE }, { scope_key: WEB_SCOPE }]);
-    const directives = db
-      .prepare("SELECT id, directive_json FROM atoms WHERE kind = 'directive'")
-      .all() as Array<{ id: string; directive_json: string }>;
-    for (const directive of directives) {
-      expect(JSON.parse(directive.directive_json)).toMatchObject({ status: 'acked' });
-    }
-  });
-
-  it('PROACT-03: 投递失败不落 atoms、不 ack，按 1m/5m/15m/30m 退避', async () => {
-    const { db, scheduler } = setup(false);
-    seedFollowup(db, 'failed-follow', NOW, SCOPE);
-    await scheduler.tick(NOW);
-
-    expect(
-      db.prepare("SELECT COUNT(*) AS c FROM atoms WHERE content = '主动问候'").get(),
-    ).toMatchObject({ c: 0 });
+    const failed = setup(false);
+    seedFollowup(failed.db, 'failed', NOW, SCOPE);
+    await failed.scheduler.tick(NOW);
     const directive = JSON.parse(
-      (db.prepare("SELECT directive_json FROM atoms WHERE id = 'failed-follow'").pluck().get() as string),
-    ) as { status: string; dueAt: number; attempts: number };
-    expect(directive.status).toBe('pending');
-    expect(directive.attempts).toBe(1);
-    expect(directive.dueAt).toBe(NOW + 60_000);
-
-    expect([0, 1, 2, 3, 4].map((attempt) => nextProactiveRetryDelay(attempt))).toEqual([
+      failed.db.prepare("SELECT directive_json FROM atoms WHERE id = 'failed'").pluck().get() as string,
+    ) as { status: string; attempts: number; dueAt: number };
+    expect(directive).toMatchObject({ status: 'pending', attempts: 1, dueAt: NOW + 60_000 });
+    expect([0, 1, 2, 3, 4, 8].map((attempt) => nextProactiveRetryDelay(attempt))).toEqual([
       60_000,
-      5 * 60_000,
-      15 * 60_000,
-      30 * 60_000,
-      30 * 60_000,
+      5 * MINUTE,
+      15 * MINUTE,
+      30 * MINUTE,
+      30 * MINUTE,
+      30 * MINUTE,
     ]);
   });
-});
 
-describe('PROACT-02 主动门控与价值模型', () => {
-  it('PROACT-02: proactive_config 按 scope 持久化并驱动门控', () => {
-    const db = openLedgerDb();
-    db.prepare(
-      'INSERT OR REPLACE INTO proactive_config (scope_key, config_json, updated_at) VALUES (?, ?, ?)',
-    ).run(SCOPE, JSON.stringify(baseConfig), NOW);
-    const raw = db.prepare('SELECT config_json FROM proactive_config WHERE scope_key = ?').pluck().get(SCOPE) as string;
-    const config = JSON.parse(raw) as ProactiveConfig;
-    expect(config).toMatchObject({ enabled: true, allowedScopes: [SCOPE, WEB_SCOPE] });
-    expect(evaluateProactivePolicy(config, context()).allow).toBe(true);
-    db.close();
-  });
-
-  it('PROACT-02: 白名单为空即全关，enabled=false/scope 不匹配均拒绝', () => {
-    const emptyWhitelist = evaluateProactivePolicy(
-      { ...baseConfig, allowedScopes: [] },
-      context(),
-    );
-    expect(emptyWhitelist.allow).toBe(false);
-    expect(emptyWhitelist.reasons.join(' ')).toMatch(/whitelist|白名单|disabled/i);
-
-    const disabled = evaluateProactivePolicy({ ...baseConfig, enabled: false }, context());
-    expect(disabled.allow).toBe(false);
-
-    const otherScope = evaluateProactivePolicy(baseConfig, context({ scopeKey: 'qq:group:999' as ScopeKey }));
-    expect(otherScope.allow).toBe(false);
-  });
-
-  it('PROACT-02: quietHours 跨零点且按时区读取', () => {
-    const quietConfig: ProactiveConfig = {
-      ...baseConfig,
-      quietHours: { start: '23:00', end: '07:00', timezone: 'Asia/Shanghai' },
-    };
-    const atShanghai23 = evaluateProactivePolicy(
-      quietConfig,
-      context({ now: Date.UTC(2026, 0, 1, 15, 0, 0) }),
-    );
-    expect(atShanghai23.allow).toBe(false);
-    expect(atShanghai23.reasons.join(' ')).toMatch(/quiet|安静/i);
-
-    const shanghaiNoon = Date.UTC(2026, 0, 1, 4, 0, 0);
-    const atShanghai12 = evaluateProactivePolicy(
-      quietConfig,
-      context({
-        now: shanghaiNoon,
-        lastHumanAt: shanghaiNoon - 60 * MINUTE,
-        lastBotAt: shanghaiNoon - 60 * MINUTE,
-      }),
-    );
-    expect(atShanghai12.allow).toBe(true);
-  });
-
-  it('PROACT-02b: 未配置时区时按系统时区判定安静时段，不再硬兜底 UTC', () => {
-    const systemTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Shanghai';
-    // 纯函数语义：quietHours.timezone > config.timezone > 系统时区
-    expect(resolveProactiveTimeZone()).toBe(systemTz);
-    expect(resolveProactiveTimeZone({ timezone: 'Asia/Tokyo' }, { timezone: 'UTC' })).toBe('Asia/Tokyo');
-    expect(resolveProactiveTimeZone({}, { timezone: 'Europe/London' })).toBe('Europe/London');
-    // 空白时区按"未配置"处理：空串交给 Intl 会抛 RangeError，进而静默按 UTC 计算
-    expect(resolveProactiveTimeZone({ timezone: '   ' }, { timezone: 'America/New_York' })).toBe('America/New_York');
-    // 本机时区不是 UTC 时，"不硬兜底 UTC" 必须可观测
-    if (systemTz !== 'UTC') expect(resolveProactiveTimeZone()).not.toBe('UTC');
-
-    const quietConfig: ProactiveConfig = {
-      ...baseConfig,
-      quietHours: { start: '23:00', end: '08:00' },
-      minSilenceMinutes: 0,
-    };
-    // 用本地时间构造时刻：不管宿主时区是哪个，本地 23:30 必须命中安静时段（旧实现硬按 UTC 会时好时坏）
-    const followUpAt = (now: number) =>
-      context({ now, kind: 'follow_up', lastHumanAt: now - 60 * MINUTE, lastBotAt: now - 60 * MINUTE });
-    const lateNight = new Date(2026, 0, 15, 23, 30, 0, 0).getTime();
-    const quiet = evaluateProactivePolicy(quietConfig, followUpAt(lateNight));
-    expect(quiet.allow).toBe(false);
-    expect(quiet.reasons.join(' ')).toMatch(/quiet|安静/i);
-
-    // 本地正午必须放行：证明不是"永远拒绝"式的假绿
-    const noon = new Date(2026, 0, 15, 12, 0, 0, 0).getTime();
-    expect(evaluateProactivePolicy(quietConfig, followUpAt(noon)).allow).toBe(true);
-  });
-
-  it('PROACT-02: suppressedUntil/maxUnanswered/cooldown/小时与24h配额', () => {
-    expect(
-      evaluateProactivePolicy({ ...baseConfig, suppressedUntil: NOW + MINUTE }, context()).allow,
-    ).toBe(false);
-    expect(
-      evaluateProactivePolicy({ ...baseConfig, maxUnanswered: 2 }, context({ unansweredCount: 2 })).allow,
-    ).toBe(false);
-    expect(
-      evaluateProactivePolicy({ ...baseConfig, cooldownMinutes: 30 }, context({ lastBotAt: NOW - 10 * MINUTE })).allow,
-    ).toBe(false);
-    expect(
-      evaluateProactivePolicy({ ...baseConfig, hourlyQuota: 2 }, context({ sentLastHour: 2 })).allow,
-    ).toBe(false);
-    expect(
-      evaluateProactivePolicy({ ...baseConfig, dailyQuota: 5 }, context({ sentLast24h: 5 })).allow,
-    ).toBe(false);
-  });
-
-  it('PROACT-02: follow_up 放宽 minSilence/askCooldown，门控失败绝不降级为 chime_in', () => {
-    const config: ProactiveConfig = {
-      ...baseConfig,
-      minSilenceMinutes: 60,
-      askCooldownMinutes: 30,
-      followUp: { minSilenceMinutes: 5, askCooldownMinutes: 5 },
-    };
-    const followUp = evaluateProactivePolicy(
-      config,
-      context({ kind: 'follow_up', lastHumanAt: NOW - 10 * MINUTE, lastBotAt: NOW - 10 * MINUTE }),
-    );
-    expect(followUp.allow).toBe(true);
-    expect(followUp.kind).toBe('follow_up');
-
-    const chimeIn = evaluateProactivePolicy(
-      config,
-      context({ kind: 'chime_in', lastHumanAt: NOW - 10 * MINUTE, lastBotAt: NOW - 10 * MINUTE }),
-    );
-    expect(chimeIn.allow).toBe(true);
-    expect(chimeIn.kind).toBe('chime_in');
-
-    const failedFollowUp = evaluateProactivePolicy(
-      config,
-      context({ kind: 'follow_up', lastHumanAt: NOW - 10 * MINUTE, lastBotAt: NOW - 2 * MINUTE }),
-    );
-    expect(failedFollowUp.allow).toBe(false);
-    expect(failedFollowUp.kind).toBe('follow_up');
-    expect(failedFollowUp.kind).not.toBe('chime_in');
-  });
-
-  it('PROACT-02: valueScore 严格公式（willingness/静默/未提问/热聊/streak/接话率）与 reasons', () => {
-    const decision = evaluateProactivePolicy(
-      {
-        ...baseConfig,
-        minValueScore: 0.5,
-        minSilenceMinutes: 30,
-      },
-      context({
-        kind: 'follow_up',
-        lastHumanAt: NOW - 60 * MINUTE,
-        hasUnansweredQuestion: true,
-        willingness: 100,
-        hotChatMessagesLast30m: 0,
-        streak: 0,
-        replyRate: 0.5,
-      }),
-    );
-    expect(decision.allow).toBe(true);
-    expect(decision.valueScore).toBeCloseTo(0.742, 3);
-    expect(decision.reasons).toEqual(
-      expect.arrayContaining([
-        expect.stringMatching(/follow_up_due/),
-        expect.stringMatching(/willingness/),
-        expect.stringMatching(/silence/),
-        expect.stringMatching(/unanswered/),
-        expect.stringMatching(/hot_chat/),
-        expect.stringMatching(/streak/),
-        expect.stringMatching(/reply_rate/),
-      ]),
-    );
-  });
-
-  it('PROACT-02: watch 模式直接短路永不发言', () => {
-    const decision = evaluateProactivePolicy(
-      { ...baseConfig, mode: 'watch' },
-      context({
-        kind: 'watch',
-        willingness: 100,
-        hasUnansweredQuestion: true,
-        lastHumanAt: NOW - 600 * MINUTE,
-      }),
-    );
-    expect(decision.allow).toBe(false);
-    expect(decision.reasons.join(' ')).toMatch(/watch/i);
-    expect(decision.valueScore).toBe(0);
-  });
-
-  it('PROACT-02: 热聊刷屏降分拦截', () => {
-    const decision = evaluateProactivePolicy(
-      { ...baseConfig, minValueScore: 0.5, minSilenceMinutes: 30 },
-      context({
-        willingness: 100,
-        lastHumanAt: NOW - 60 * MINUTE,
-        hotChatMessagesLast30m: 4,
-        hasUnansweredQuestion: false,
-        streak: 0,
-      }),
-    );
-    expect(decision.allow).toBe(false);
-    expect(decision.valueScore).toBeCloseTo(0.292, 3);
-    expect(decision.reasons.join(' ')).toMatch(/hot_chat/);
-  });
-
-  it('PROACT-02: 连发 streak 惩罚', () => {
-    const decision = evaluateProactivePolicy(
-      { ...baseConfig, minValueScore: 0.5, minSilenceMinutes: 30 },
-      context({
-        willingness: 100,
-        lastHumanAt: NOW - 60 * MINUTE,
-        hotChatMessagesLast30m: 0,
-        hasUnansweredQuestion: false,
-        streak: 3,
-      }),
-    );
-    expect(decision.allow).toBe(false);
-    expect(decision.valueScore).toBeCloseTo(0.192, 3);
-    expect(decision.reasons.join(' ')).toMatch(/streak/);
-  });
-
-  it('PROACT-02: initiate 长静默破冰，chime_in 超阈值必须改走 initiate', () => {
-    const config = { ...baseConfig, minValueScore: 0.5, minSilenceMinutes: 30 };
-    const initiate = evaluateProactivePolicy(
-      config,
-      context({
-        kind: 'initiate',
-        willingness: 100,
-        lastHumanAt: NOW - 130 * MINUTE,
-        lastBotAt: NOW - 130 * MINUTE,
-        hasUnansweredQuestion: false,
-        hotChatMessagesLast30m: 0,
-        streak: 0,
-      }),
-    );
-    expect(initiate.allow).toBe(true);
-    expect(initiate.kind).toBe('initiate');
-    expect(initiate.valueScore).toBeCloseTo(0.589, 3);
-    expect(initiate.reasons.join(' ')).toMatch(/initiate|silence/i);
-
-    const mislabeledChimeIn = evaluateProactivePolicy(
-      config,
-      context({
-        kind: 'chime_in',
-        willingness: 100,
-        lastHumanAt: NOW - 130 * MINUTE,
-        lastBotAt: NOW - 130 * MINUTE,
-      }),
-    );
-    expect(mislabeledChimeIn.allow).toBe(false);
-    expect(mislabeledChimeIn.reasons.join(' ')).toMatch(/initiate|silence/i);
-  });
-
-  it('PROACT-02: llm 模式缺 why_now/topic_source 弃用，齐备后按严格公式计分', () => {
-    const llmConfig: ProactiveConfig = { ...baseConfig, mode: 'llm', minValueScore: 0.5 };
-    const missing = evaluateProactivePolicy(
-      llmConfig,
-      context({ llm: { valueScore: 0.9 } }),
-    );
-    expect(missing.allow).toBe(false);
-    expect(missing.reasons.join(' ')).toMatch(/why_now|topic_source|弃用/i);
-
-    const complete = evaluateProactivePolicy(
-      llmConfig,
-      context({
-        willingness: 100,
-        lastHumanAt: NOW - 60 * MINUTE,
-        hasUnansweredQuestion: true,
-        llm: {
-          whyNow: '群里刚聊到这件事',
-          topicSource: '最近 10 分钟群聊',
-          valueScore: 0.83,
-          reasons: ['llm_topic_interest'],
-        },
-      }),
-    );
-    expect(complete.allow).toBe(true);
-    expect(complete.valueScore).toBeCloseTo(0.742, 3);
-    expect(complete.reasons).toContain('llm_topic_interest');
-  });
-
-  it('PROACT-02: decision 模式 risk >= 2.5 一票否决', () => {
-    const decisionConfig: ProactiveConfig = { ...baseConfig, mode: 'decision' };
-    const vetoed = evaluateProactivePolicy(
-      decisionConfig,
-      context({ decision: { approved: true, risk: 2.5, reasons: ['risky'] } }),
-    );
-    expect(vetoed.allow).toBe(false);
-    expect(vetoed.reasons.join(' ')).toMatch(/risk|risk>=2.5/i);
-
-    const allowed = evaluateProactivePolicy(
-      decisionConfig,
-      context({ decision: { approved: true, risk: 1.2, reasons: ['safe'] } }),
-    );
-    expect(allowed.allow).toBe(true);
-  });
-});
-
-describe('PROACT-03 反馈闭环', () => {
-  const cleanups: Array<() => void> = [];
-  afterEach(() => {
-    while (cleanups.length) cleanups.pop()!();
-  });
-
-  it('PROACT-03: 30 分钟反馈窗内 replied，超时扫为 ignored 并回喂乘子', () => {
-    const db = openLedgerDb();
-    cleanups.push(() => {
-      db.close();
-    });
-    const feedback = createProactiveFeedback({ db, now: () => NOW, windowMs: 30 * MINUTE });
-
-    const first = feedback.recordDelivery({ impulseId: 'p1', scopeKey: SCOPE, deliveredAt: NOW });
-    expect(first.status).toBe('sent');
-    expect(feedback.recordHumanReply(SCOPE, NOW + 5 * MINUTE)).toBe(1);
-    expect(feedback.valueMultiplier(SCOPE)).toBeGreaterThan(1);
-
-    feedback.recordDelivery({ impulseId: 'p2', scopeKey: SCOPE, deliveredAt: NOW + 10 * MINUTE });
-    expect(feedback.sweep(NOW + 45 * MINUTE)).toBe(1);
-    expect(feedback.list(SCOPE).map((item) => item.status).sort()).toEqual(['ignored', 'replied']);
-    expect(feedback.valueMultiplier(SCOPE)).toBeLessThan(1);
-
-    // 重复 sweep 幂等
-    expect(feedback.sweep(NOW + 60 * MINUTE)).toBe(0);
-  });
-  it('PROACT-02: 低意愿/低接话率门控与“有未答问题可接话”边界', () => {
-    expect(
-      evaluateProactivePolicy(baseConfig, context({ kind: 'chime_in', willingness: 10 })).reasons.join(' '),
-    ).toMatch(/willingness_too_low/);
-    expect(
-      evaluateProactivePolicy(baseConfig, context({ kind: 'chime_in', replyRate: 0 })).reasons.join(' '),
-    ).toMatch(/reply_rate_too_low/);
-    expect(
-      evaluateProactivePolicy(
-        { ...baseConfig, maxUnanswered: 2 },
-        context({ kind: 'initiate', streak: 2, lastHumanAt: NOW - 200 * MINUTE }),
-      ).allow,
-    ).toBe(false);
-
-    // 有未回答提问时长静默仍可 chime_in（回答比重新起话题更有价值）。
-    const answerPending = evaluateProactivePolicy(
-      { ...baseConfig, minValueScore: 0 },
-      context({
-        kind: 'chime_in',
-        lastHumanAt: NOW - 130 * MINUTE,
-        lastBotAt: NOW - 300 * MINUTE,
-        hasUnansweredQuestion: true,
-        willingness: 50,
-        replyRate: 0.5,
-      }),
-    );
-    expect(answerPending.allow).toBe(true);
-    expect(answerPending.kind).toBe('chime_in');
-    expect(answerPending.reasons.join(' ')).toMatch(/未回答的问题/);
-    expect(answerPending.reasons.join(' ')).toMatch(/价值评分/);
-  });
-
-  it('PROACT-03: 原生主动扫描按静默与未答问题生成 chime_in/initiate 计划', async () => {
-    const db = openLedgerDb();
-    cleanups.push(() => db.close());
-    const { actor, submitted } = immediateActor();
-    const scheduler = createProactiveScheduler({
-      db,
-      actor,
-      config: { ...baseConfig, allowedScopes: [SCOPE] },
-      nativeInitiatives: true,
-      nativeContext: { willingness: 50, replyRate: 0.5 },
-      nativeCooldownMs: 0,
-      now: () => NOW,
+  it('原生扫描用 Unanswered Question 触发完整动作，并写入 action_tier', async () => {
+    const { db, scheduler } = setup(true, {
+      unansweredQuestion: { enabled: true, minSilenceSec: 0, boost: 0.5 },
+      followUp: { enabled: false },
     });
     seedAtom(db, {
-      id: 'native-human-question',
+      id: 'human-question',
       content: '今晚有人一起打本吗？',
       scopeKey: SCOPE,
       authorId: 'u1',
       createdAt: NOW - 120 * MINUTE,
     });
-
     const result = await scheduler.tick(NOW);
     expect(result.enqueued).toBe(1);
-    expect(result.plans).toHaveLength(1);
-    expect(result.plans[0]).toMatchObject({ scopeKey: SCOPE, motive: 'chime_in' });
-    expect(result.plans[0]!.reasons.join(' ')).toMatch(/未回答的问题/);
-    expect(result.plans[0]!.reasons.join(' ')).toMatch(/价值评分/);
-    expect(submitted).toHaveLength(1);
-  });
-
-  it('P5.2: 原生主动冷却从 proactive_feedback 恢复，重启后不会立刻重复开口', async () => {
-    const db = openLedgerDb();
-    cleanups.push(() => db.close());
-    const { actor } = immediateActor();
-    db.prepare(
-      `INSERT INTO proactive_feedback (impulse_id, scope_key, status, value_multiplier, delivered_at)
-       VALUES ('previous-native', ?, 'sent', 1, ?)`,
-    ).run(SCOPE, NOW);
-    seedAtom(db, {
-      id: 'restart-human',
-      content: '有人在吗？',
+    expect(result.plans[0]).toMatchObject({
       scopeKey: SCOPE,
-      authorId: 'u1',
-      createdAt: NOW - 120 * MINUTE,
+      motive: 'unanswered_question',
+      tier: 'full_text',
     });
-    const scheduler = createProactiveScheduler({
-      db,
-      actor,
-      config: { ...baseConfig, allowedScopes: [SCOPE] },
-      nativeInitiatives: true,
-      nativeContext: { willingness: 50, replyRate: 0.5 },
-      nativeCooldownMs: 30 * MINUTE,
-      now: () => NOW + 2 * MINUTE,
-    });
-
-    const result = await scheduler.tick(NOW + 2 * MINUTE);
-    expect(result.enqueued).toBe(0);
-    expect(result.plans).toHaveLength(0);
+    const row = db.prepare(
+      "SELECT action_tier, status FROM proactive_feedback WHERE scope_key = ? AND action_tier != 'react'",
+    ).get(SCOPE) as { action_tier: string; status: string };
+    expect(row).toMatchObject({ action_tier: 'full_text', status: 'sent' });
   });
 
-
-  it('PROACT-04: decision 模式先本地门控，再用 judge 评估开口价值与打扰风险', async () => {
+  it('无信号时根本不调用 Judge；Judge 拒绝时静默不投递', async () => {
+    const judge = vi.fn(async () => ({
+      worth_speaking: { kind: 'boolean' as const, probability: 0.9 },
+    }));
     const db = openLedgerDb();
     cleanups.push(() => db.close());
     const { actor, submitted } = immediateActor();
-    let calls = 0;
+    const deliver = vi.fn(async (request: DeliveryRequest) => receipt(true, request.scopeKey));
+    const effects = createEffectDispatcher({
+      db,
+      platform: { deliver } as unknown as Pick<PlatformManager, 'deliver'>,
+      now: () => NOW,
+    });
     const scheduler = createProactiveScheduler({
       db,
       actor,
-      config: { ...baseConfig, mode: 'decision' },
-      nativeInitiatives: true,
-      nativeContext: { willingness: 50, replyRate: 0.5 },
-      nativeCooldownMs: 0,
+      effects,
+      config: config({ judge: { enabled: true, mode: 'worth' }, followUp: { enabled: false } }),
       now: () => NOW,
-      llm: {
-        judge: async () => {
-          calls += 1;
-          return {
-            worth_speaking: { kind: 'boolean', probability: 0.9 },
-            disturb_risk: { kind: 'score', score: 2, confidence: 0.8 },
-          };
-        },
-      } as never,
+      llm: judgeLlm(judge),
+      generateReply: () => ({ text: '不该出现' }),
     });
+    expect((await scheduler.tick(NOW)).enqueued).toBe(0);
+    expect(judge).not.toHaveBeenCalled();
+
     seedAtom(db, {
-      id: 'decision-human',
-      content: '有人知道这个怎么配置吗？',
+      id: 'judge-human',
+      content: '周末去爬山吗？',
       scopeKey: SCOPE,
       authorId: 'u1',
       createdAt: NOW - 120 * MINUTE,
     });
-
-    const result = await scheduler.tick(NOW);
-    expect(calls).toBe(1);
-    expect(result.enqueued).toBe(1);
-    expect(result.plans[0]?.motive).toBe('chime_in');
-    expect(result.plans[0]?.reasons.join(' ')).toMatch(/risk:2/);
-    expect(submitted).toHaveLength(1);
-  });
-
-  it('PROACT-05: decision 风险 ≥ 2.5 触发 veto，不投递也不重试', async () => {
-    const db = openLedgerDb();
-    cleanups.push(() => db.close());
-    const { actor, submitted } = immediateActor();
-    const scheduler = createProactiveScheduler({
+    const rejected = createProactiveScheduler({
       db,
       actor,
-      config: { ...baseConfig, mode: 'decision' },
-      nativeInitiatives: true,
-      nativeContext: { willingness: 50, replyRate: 0.5 },
-      nativeCooldownMs: 0,
+      effects,
+      config: config({
+        judge: { enabled: true, mode: 'worth' },
+        unansweredQuestion: { enabled: true, minSilenceSec: 0 },
+        followUp: { enabled: false },
+      }),
       now: () => NOW,
-      llm: {
-        judge: async () => ({
-          worth_speaking: { kind: 'boolean', probability: 0.9 },
-          disturb_risk: { kind: 'score', score: 4, confidence: 0.9 },
-        }),
-      } as never,
+      llm: judgeLlm(vi.fn(async () => ({
+        worth_speaking: { kind: 'boolean' as const, probability: 0.2 },
+      }))),
+      generateReply: () => ({ text: '不该出现' }),
     });
-    seedAtom(db, {
-      id: 'risky-human',
-      content: '有人在吗？',
-      scopeKey: SCOPE,
-      authorId: 'u1',
-      createdAt: NOW - 120 * MINUTE,
-    });
-
-    const result = await scheduler.tick(NOW);
-    expect(result.enqueued).toBe(0);
-    expect(result.plans).toHaveLength(0);
+    expect((await rejected.tick(NOW)).enqueued).toBe(0);
     expect(submitted).toHaveLength(0);
   });
 
-  it('PROACT-06: llm 模式把 whyNow / topicSource 写入决策上下文', async () => {
+  it('低接话率与旧库 v1 JSON 合并时仍按 2.0 规则 fail-closed', async () => {
     const db = openLedgerDb();
     cleanups.push(() => db.close());
-    const { actor, submitted } = immediateActor();
+    db.prepare(
+      'INSERT OR REPLACE INTO proactive_config (scope_key, config_json, updated_at) VALUES (?, ?, ?)',
+    ).run(SCOPE, JSON.stringify({
+      enabled: true,
+      allowedScopes: [SCOPE],
+      mode: 'decision',
+      minValueScore: 0,
+      motivations: { chime_in: true },
+    }), NOW);
+    const insert = db.prepare(
+      `INSERT INTO proactive_feedback (impulse_id, scope_key, status, action_tier, value_multiplier, delivered_at)
+       VALUES (?, ?, 'ignored', 'text', 1, ?)`,
+    );
+    for (let index = 0; index < 10; index += 1) insert.run(`ignored-${index}`, SCOPE, NOW - 10 * MINUTE);
+    const { actor } = immediateActor();
     const scheduler = createProactiveScheduler({
       db,
       actor,
-      config: { ...baseConfig, mode: 'llm' },
-      nativeInitiatives: true,
-      nativeContext: { willingness: 50, replyRate: 0.5 },
-      nativeCooldownMs: 0,
+      config: config({ allowedScopes: [SCOPE] }),
       now: () => NOW,
-      llm: {
-        judge: async () => ({
-          worth_speaking: { kind: 'boolean', probability: 0.88 },
-          why_now: { kind: 'choice', choice: 'unanswered_question', confidence: 0.9 },
-          topic_source: { kind: 'choice', choice: 'last_human_message', confidence: 0.8 },
-        }),
-      } as never,
+      generateReply: () => ({ text: '不该出现' }),
     });
     seedAtom(db, {
-      id: 'llm-human',
-      content: '周末有人一起去爬山吗？',
+      id: 'low-rate-human',
+      content: '有人知道吗？',
       scopeKey: SCOPE,
       authorId: 'u1',
-      createdAt: NOW - 130 * MINUTE,
+      createdAt: NOW - 120 * MINUTE,
     });
-
     const result = await scheduler.tick(NOW);
-    expect(result.enqueued).toBe(1);
-    expect(result.plans[0]?.reasons.join(' ')).toMatch(/why:unanswered_question/);
-    expect(submitted).toHaveLength(1);
-  });
-
-  it('PROACT-07: judge 失败/超时静默跳过；本地硬门控失败时根本不调用 judge', async () => {
-    for (const [label, judge, motivations] of [
-      ['throws', async () => { throw new Error('judge down'); }, undefined],
-      ['timeout', async () => new Promise(() => {}), undefined],
-      ['local-veto', async () => { throw new Error('should not be called'); }, { chime_in: false }],
-    ] as const) {
-      const db = openLedgerDb();
-      cleanups.push(() => db.close());
-      const { actor, submitted } = immediateActor();
-      let calls = 0;
-      const scheduler = createProactiveScheduler({
-        db,
-        actor,
-        config: { ...baseConfig, mode: 'decision', ...(motivations ? { motivations } : {}) },
-        nativeInitiatives: true,
-        nativeContext: { willingness: 50, replyRate: 0.5 },
-        nativeCooldownMs: 0,
-        now: () => NOW,
-        llm: { judge: async () => { calls += 1; return judge(); } } as never,
-      });
-      seedAtom(db, {
-        id: `judge-${label}-human`,
-        content: '这个报错怎么解决？',
-        scopeKey: SCOPE,
-        authorId: 'u1',
-        createdAt: NOW - 120 * MINUTE,
-      });
-      const result = await scheduler.tick(NOW);
-      expect(result.enqueued, label).toBe(0);
-      expect(submitted, label).toHaveLength(0);
-      if (label === 'local-veto') expect(calls, label).toBe(0);
-      else expect(calls, label).toBeGreaterThan(0);
-    }
+    expect(result.enqueued).toBe(0);
+    expect(result.plans).toHaveLength(0);
   });
 });

@@ -24,10 +24,11 @@ describe('proactive reply working memory', () => {
     const workingMemory = createWorkingMemoryAssembler(db);
     const recall = createRecallService(db);
     const calls: ChatRequest[] = [];
+    let reply = '主动跟进消息';
     const llm: LlmService = {
       async chat(request) {
         calls.push(request);
-        return { text: '主动跟进消息' };
+        return { text: reply };
       },
       resolveModelInfo(_task, model) {
         return {
@@ -64,7 +65,14 @@ describe('proactive reply working memory', () => {
       now: () => NOW,
       ...(residentTools ? { residentTools } : {}),
     });
-    return { calls, generator, personas };
+    return {
+      calls,
+      generator,
+      personas,
+      setReply: (value: string) => {
+        reply = value;
+      },
+    };
   }
 
   it('sends segment 3 auto memory and segment 4 current stimulus to llm.chat', async () => {
@@ -130,7 +138,13 @@ describe('proactive reply working memory', () => {
       attempts: 0,
     }];
 
-    const result = await generator({ scopeKey: SCOPE, directives });
+    const result = await generator({
+      scopeKey: SCOPE,
+      motive: 'follow_up',
+      actionTier: 'full_text',
+      maxChars: 300,
+      directives,
+    });
     expect(result.text).toBe('面试顺利吗？');
     expect(calls).toHaveLength(1);
     expect(calls[0]!.messages[0]!.content).toContain('### 近期现场窗');
@@ -140,13 +154,13 @@ describe('proactive reply working memory', () => {
       : message.content.map((part) => part.type === 'text' ? part.text : '').join('\n');
     expect(message.role).toBe('user');
     expect(content).toContain('### 自动工作记忆');
-    expect(content).toContain('### 跟进计划');
+    expect(content).toContain('### 跟进事项');
     expect(content).toContain('问问他今天面试的结果');
     expect(content).toContain('### 当前刺激');
-    expect(content).toContain('（主动跟进）');
-    expect(content).toContain('现在轮到你主动开口');
+    expect(content).toContain('（主动接话）');
+    expect(content).toContain('现在由你主动开口');
     expect(content.indexOf('### 自动工作记忆')).toBeLessThan(content.indexOf('### 当前刺激'));
-    expect(content.indexOf('### 当前刺激')).toBeLessThan(content.indexOf('现在轮到你主动开口'));
+    expect(content.indexOf('### 当前刺激')).toBeLessThan(content.indexOf('现在由你主动开口'));
     expect(calls[0]!.systemPrompt).not.toContain('### 自动工作记忆');
     expect(calls[0]!.systemPrompt).not.toContain('### 当前刺激');
   });
@@ -162,7 +176,13 @@ describe('proactive reply working memory', () => {
       },
     };
     const { calls, generator } = setup(() => [resident]);
-    await generator({ scopeKey: SCOPE, directives: [] });
+    await generator({
+      scopeKey: SCOPE,
+      motive: 'interest',
+      actionTier: 'short_text',
+      maxChars: 60,
+      directives: [],
+    });
 
     expect(calls).toHaveLength(1);
     expect(calls[0]!.systemPrompt).toContain('load_skill');
@@ -179,10 +199,56 @@ describe('proactive reply working memory', () => {
     personas.create({ id: 'proactive-policy', name: 'Proactive policy', body: 'Test persona', toolMode, selectedTools: ['policy_first'] });
     personas.bindSession(SCOPE, 'proactive-policy');
 
-    await generator({ scopeKey: SCOPE, directives: [] });
+    await generator({
+      scopeKey: SCOPE,
+      motive: 'interest',
+      actionTier: 'short_text',
+      maxChars: 60,
+      directives: [],
+    });
 
     expect(calls).toHaveLength(1);
     expect(calls[0]!.systemPrompt?.includes('policy_first')).toBe(toolMode !== 'none');
     expect(calls[0]!.systemPrompt?.includes('policy_second')).toBe(toolMode === 'all');
+  });
+
+  it('strictly caps output at maxChars and keeps the anti-assistant instruction', async () => {
+    const { calls, generator, setReply } = setup();
+    setReply('这是非常长的一段主动回复，用来验证硬截断不会超过配置字数。');
+    const result = await generator({
+      scopeKey: SCOPE,
+      motive: 'interest',
+      actionTier: 'short_text',
+      maxChars: 12,
+      signalHint: '兴趣话题：咖啡',
+      directives: [],
+    });
+    expect([...(result.text ?? '')]).toHaveLength(20);
+    expect(result.text?.endsWith('…')).toBe(true);
+    const content = calls[0]!.messages[1]!.content;
+    const body = typeof content === 'string'
+      ? content
+      : content.map((part) => part.type === 'text' ? part.text : '').join('\n');
+    expect(body).toContain('不要“作为AI”口吻');
+    expect(body).toContain('兴趣话题：咖啡');
+  });
+
+  it('respects antiAssistantTone=false while keeping the tier instruction', async () => {
+    const { calls, generator } = setup();
+    await generator({
+      scopeKey: SCOPE,
+      motive: 'interest',
+      actionTier: 'short_text',
+      maxChars: 60,
+      antiAssistantTone: false,
+      signalHint: '兴趣话题：咖啡',
+      directives: [],
+    });
+    const content = calls[0]!.messages[1]!.content;
+    const body = typeof content === 'string'
+      ? content
+      : content.map((part) => part.type === 'text' ? part.text : '').join('\n');
+    expect(body).toContain('只回 1~2 句自然口语');
+    expect(body).not.toContain('不要“作为AI”口吻');
   });
 });
