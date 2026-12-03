@@ -1,0 +1,58 @@
+# Kenshio Slim 轻量 Docker 部署配置（低内存 / 极速构建 / 仅云端或按需模型）
+#
+# 精简项（相比 docker-compose.full.yml）：
+#   - target: slim，不预装约 570 MB 的 bge-m3 本地权重（推荐在 WebUI 配置外部 embed_text API，或运行期按需下载到 data/models/）
+#   - INSTALL_SANDBOX_PY=false，跳过 matplotlib/pandas/文档解析库与中文字体，大幅缩短构建耗时与镜像体积
+#   - 仍保留内置基础 Python 3 / Bash 沙箱（可在 .env 设 KENSHIO_LOCAL_SANDBOX=0 关闭），与 Full 共享数据卷无损互切
+#
+# 快速启动（Linux）：
+#   cp .env.slim.example .env
+#   mkdir -p data plugins && sudo chown -R 1000:1000 data plugins
+#   DOCKER_BUILDKIT=1 docker compose -f docker-compose.slim.yml up -d --build
+#
+# 完整 AI 自动化部署指引见 docs/deploy-ai.md
+
+services:
+  bot:
+    build:
+      context: .
+      target: slim
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+        INSTALL_SANDBOX_PY: "false"
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+    image: kenshio/bot:slim
+    init: true
+    read_only: true
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    restart: on-failure               # 退出码 0 视为正常关机，不再拉起
+    stop_grace_period: 20s
+    mem_limit: 1g
+    tmpfs: [/tmp]
+    environment:
+      KENSHIO_WEBUI_PASSWORD: ${KENSHIO_WEBUI_PASSWORD:-}
+      KENSHIO_WEBUI_HOST: ${KENSHIO_WEBUI_HOST:-0.0.0.0}
+      KENSHIO_WEBUI_PORT: ${KENSHIO_WEBUI_PORT:-}
+      KENSHIO_WEBUI_TRUSTED_HOSTS: ${KENSHIO_WEBUI_TRUSTED_HOSTS:-}
+      KENSHIO_BOOT_STATE_PATH: ${KENSHIO_BOOT_STATE_PATH:-/app/core/.boot-state.json}
+      KENSHIO_SAFE_MODE: ${KENSHIO_SAFE_MODE:-}
+      KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-}
+      KENSHIO_LOCAL_SANDBOX: ${KENSHIO_LOCAL_SANDBOX:-1}
+      KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-}
+      KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}
+    volumes:
+      - ./data:/app/data
+      - kenshio-workspaces:/app/data/workspaces
+      - ./plugins:/app/plugins
+      - kenshio-core:/app/core
+    ports:
+      - "${KENSHIO_HOST_PORT:-5340}:5340"   # WebUI / Studio
+      # adapter-onebot 默认 reverse 模式监听 6199；NapCat 以 ws client 连宿主 <宿主IP>:6199/ws
+      - "${KENSHIO_ONEBOT_PORT:-6199}:6199"
+
+volumes:
+  kenshio-core:
+  kenshio-workspaces:

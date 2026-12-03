@@ -1,0 +1,110 @@
+# Kenshio Full Docker 部署配置（单容器开箱即用 + 可选独立 Sidecar）
+#
+# 包含能力：
+#   - 镜像内置 Xenova/bge-m3 q8 本地向量模型（/app/models/bge-m3-q8，约 570 MB）
+#   - 预装内置沙箱 Python 数据/图表/文档解析库（matplotlib/pandas/openpyxl/pypdf/python-docx/EbookLib）与中文字体
+#   - 默认启用内置 Linux Landlock + seccomp 沙箱（要求 Linux 内核 >= 5.13 与 Docker >= 23）
+#   - 可通过 --profile sidecar 按需启用独立沙箱容器
+#
+# 快速启动（Linux）：
+#   cp .env.full.example .env
+#   mkdir -p data plugins && sudo chown -R 1000:1000 data plugins
+#   DOCKER_BUILDKIT=1 docker compose -f docker-compose.full.yml up -d --build
+#
+# 完整 AI 自动化部署指引见 docs/deploy-ai.md
+
+services:
+  bot:
+    build:
+      context: .
+      target: full
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+        KENSHIO_MODEL_MIRROR: ${KENSHIO_MODEL_MIRROR:-https://huggingface.co}
+        INSTALL_SANDBOX_PY: "true"
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+    image: kenshio/bot:full
+    init: true
+    read_only: true
+    user: "1000:1000"
+    security_opt:
+      - no-new-privileges:true
+    restart: on-failure               # 退出码 0 视为正常关机，不再拉起
+    stop_grace_period: 20s
+    mem_limit: 2g
+    tmpfs: [/tmp]
+    environment:
+      KENSHIO_WEBUI_PASSWORD: ${KENSHIO_WEBUI_PASSWORD:-}
+      KENSHIO_WEBUI_HOST: ${KENSHIO_WEBUI_HOST:-0.0.0.0}
+      KENSHIO_WEBUI_PORT: ${KENSHIO_WEBUI_PORT:-}
+      KENSHIO_WEBUI_TRUSTED_HOSTS: ${KENSHIO_WEBUI_TRUSTED_HOSTS:-}
+      KENSHIO_BOOT_STATE_PATH: ${KENSHIO_BOOT_STATE_PATH:-/app/core/.boot-state.json}
+      KENSHIO_SAFE_MODE: ${KENSHIO_SAFE_MODE:-}
+      KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}
+      KENSHIO_LOCAL_SANDBOX: ${KENSHIO_LOCAL_SANDBOX:-1}
+      KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-}
+      KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}
+    volumes:
+      - ./data:/app/data
+      - kenshio-workspaces:/app/data/workspaces
+      - ./plugins:/app/plugins
+      - kenshio-core:/app/core
+    ports:
+      - "${KENSHIO_HOST_PORT:-5340}:5340"   # WebUI / Studio
+      # adapter-onebot 默认 reverse 模式监听 6199；NapCat 以 ws client 连宿主 <宿主IP>:6199/ws
+      - "${KENSHIO_ONEBOT_PORT:-6199}:6199"
+    networks:
+      - default
+      # 与 sandbox 共享的隔离内网：只用于 http://sandbox:8080，不提供公网出口。
+      - sandbox_net
+
+  # 可选独立 Sidecar（使用 --profile sidecar 启动，并配置 KENSHIO_SANDBOX_URL 与 KENSHIO_SANDBOX_TOKEN）
+  sandbox:
+    profiles: [sidecar]
+    build:
+      context: ./docker/sandbox
+      dockerfile: Dockerfile
+      args:
+        APT_MIRROR: ${APT_MIRROR:-}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
+    image: kenshio/sandbox:latest
+    init: true
+    read_only: true
+    user: "0:0"
+    ipc: none
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 64
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - DAC_OVERRIDE
+      - FOWNER
+      - KILL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=128m,mode=0755
+    environment:
+      SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}
+      WORKSPACES_ROOT: /workspaces
+      SANDBOX_PORT: "8080"
+    volumes:
+      - kenshio-workspaces:/workspaces:rw
+    networks:
+      - sandbox_net
+    restart: unless-stopped
+    stop_grace_period: 10s
+
+networks:
+  # internal: true = 无公网出口；sandbox 容器无法访问宿主/公网/NapCat。
+  sandbox_net:
+    driver: bridge
+    internal: true
+
+volumes:
+  kenshio-core:
+  kenshio-workspaces:

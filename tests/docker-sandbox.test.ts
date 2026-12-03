@@ -114,4 +114,55 @@ describe('Docker sandbox isolation configuration', () => {
     expect(bot).toContain('PIP_INDEX_URL: ${PIP_INDEX_URL:-}');
     expect(sandbox).toContain('PIP_INDEX_URL: ${PIP_INDEX_URL:-}');
   });
+
+  it('ships dedicated Full and Slim Docker compose presets with env templates and AI deploy guide', () => {
+    const fullCompose = fs.readFileSync(new URL('../docker-compose.full.yml', import.meta.url), 'utf8');
+    const slimCompose = fs.readFileSync(new URL('../docker-compose.slim.yml', import.meta.url), 'utf8');
+    const fullEnv = fs.readFileSync(new URL('../.env.full.example', import.meta.url), 'utf8');
+    const slimEnv = fs.readFileSync(new URL('../.env.slim.example', import.meta.url), 'utf8');
+    const deployAiDoc = fs.readFileSync(new URL('../docs/deploy-ai.md', import.meta.url), 'utf8');
+
+    const fullBot = fullCompose.slice(0, fullCompose.indexOf('\n  sandbox:'));
+    const fullSandbox = fullCompose.slice(fullCompose.indexOf('\n  sandbox:'), fullCompose.indexOf('\nnetworks:'));
+
+    // Full preset: target full + Python data/doc libs + baked bge-m3 + optional sidecar
+    expect(fullBot).toMatch(/target:\s*full/);
+    expect(fullBot).toContain('INSTALL_SANDBOX_PY: "true"');
+    expect(fullBot).toContain('image: kenshio/bot:full');
+    expect(fullBot).toContain('KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}');
+    expect(fullBot).toContain('mem_limit: 2g');
+    expect(fullSandbox).toContain('profiles: [sidecar]');
+    expect(fullCompose).toMatch(/^  sandbox_net:\s+driver: bridge\s+internal: true/m);
+
+    // Slim preset: target slim + skip heavy Python libs + no forced baked bge-m3 dir + lower mem_limit
+    expect(slimCompose).toMatch(/target:\s*slim/);
+    expect(slimCompose).toContain('INSTALL_SANDBOX_PY: "false"');
+    expect(slimCompose).toContain('image: kenshio/bot:slim');
+    expect(slimCompose).toContain('KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-}');
+    expect(slimCompose).toContain('mem_limit: 1g');
+    expect(slimCompose).not.toContain('/app/models/bge-m3-q8');
+
+    // Both presets keep strict non-root read-only hardening and shared volumes for lossless switching
+    for (const botSection of [fullBot, slimCompose]) {
+      expect(botSection).toContain('user: "1000:1000"');
+      expect(botSection).toContain('read_only: true');
+      expect(botSection).toContain('no-new-privileges:true');
+      expect(botSection).not.toMatch(/privileged:\s*true|cap_add:|seccomp[=:]/);
+      expect(botSection).toContain('./data:/app/data');
+      expect(botSection).toContain('./plugins:/app/plugins');
+      expect(botSection).toContain('kenshio-core:/app/core');
+      expect(botSection).toContain('kenshio-workspaces:/app/data/workspaces');
+      expect(botSection).toContain('"${KENSHIO_HOST_PORT:-5340}:5340"');
+    }
+
+    // Env templates & AI deploy runbook stay aligned
+    expect(fullEnv).toContain('docker-compose.full.yml');
+    expect(fullEnv).toContain('KENSHIO_MODEL_MIRROR');
+    expect(slimEnv).toContain('docker-compose.slim.yml');
+    expect(deployAiDoc).toContain('docker-compose.full.yml');
+    expect(deployAiDoc).toContain('docker-compose.slim.yml');
+    expect(deployAiDoc).toContain('--local-probe');
+    expect(deployAiDoc).toContain('KENSHIO_WEBUI_TRUSTED_HOSTS');
+    expect(deployAiDoc).toContain('DOCKER_CONFIG');
+  });
 });

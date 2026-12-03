@@ -26,12 +26,30 @@ docker build --target full -t kenshio/bot:full .
 
 ## 2. 运行前准备
 
-根文件系统是只读的。Bot 挂载宿主 `data/`、`plugins/`，并单独挂载 `kenshio-core` 和 `kenshio-workspaces` 命名卷。Linux 宿主使用以下三条命令启动。
+仓库提供三份 Compose 配置与配套模板（均共用 `./data`、`./plugins`、`kenshio-core` 与 `kenshio-workspaces`，可随时无损互切）：
+
+| 文件 | 配套模板 | 形态 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `docker-compose.full.yml` | `.env.full.example` | Full 完整版 | 内置 `bge-m3-q8` 权重 + Python 数据/图表/文档解析库与中文字体 + 内置 Linux 沙箱 + 可选 `--profile sidecar` |
+| `docker-compose.slim.yml` | `.env.slim.example` | Slim 轻量版 | 跳过 ~570 MB `bge-m3` 权重与重型 Python 库/字体（`mem_limit: 1g`），极速构建，适合低配机或外部 Embedding API |
+| `docker-compose.yml` | `.env.example` | 兼容默认入口 | 默认按 Full 构建，可通过 `.env` 切换 `KENSHIO_BOT_TARGET` 与 `INSTALL_SANDBOX_PY` |
+
+> 需要让 AI 代理自动完成环境探测、国内镜像源加速、部署与验收时，请直接让其阅读并执行 [AI 自动化 Docker 部署手册](./deploy-ai.md)。
+
+根文件系统是只读的。Bot 挂载宿主 `data/`、`plugins/`，并单独挂载 `kenshio-core` 和 `kenshio-workspaces` 命名卷。Linux 宿主使用以下三条命令启动（Full 或 Slim 任选其一）：
 
 ```bash
+# Full 完整版
+cp .env.full.example .env
 mkdir -p data plugins
 sudo chown -R 1000:1000 data plugins
-docker compose up -d --build
+DOCKER_BUILDKIT=1 docker compose -f docker-compose.full.yml up -d --build
+
+# Slim 轻量版
+cp .env.slim.example .env
+mkdir -p data plugins
+sudo chown -R 1000:1000 data plugins
+DOCKER_BUILDKIT=1 docker compose -f docker-compose.slim.yml up -d --build
 ```
 
 `kenshio-core:/app/core` 由 compose 自动创建，只保存 `.boot-state.json`；如需改为宿主目录，可显式挂载 `./core:/app/core` 并确保 UID 1000 可写。不得把 `core/` 并入 Bot 的 Node 可写白名单。
@@ -54,7 +72,7 @@ docker compose up -d --build
 
 单容器部署默认启用内置 Python/Bash 执行器。执行环境使用 Landlock 限制文件访问，使用 seccomp 禁止联网，并限制运行时间和资源。脚本使用隔离的环境变量和当前会话工作区。可用性可在配置中心查看。
 
-内置执行要求 Linux x86-64 或 arm64，内核启用 Landlock ABI 3 或更高版本（上游 Linux 6.2 起），并要求 Docker 的 seccomp 配置允许 `landlock_create_ruleset`、`landlock_add_rule` 与 `landlock_restrict_self`。Docker Engine 23 及更新版本的默认配置允许它们。Docker Desktop 由 Linux 虚拟机提供内核。隔离探测失败时，Bot 继续运行，内置执行保持禁用。可设置 `KENSHIO_LOCAL_SANDBOX=0` 显式禁用。
+内置执行要求 Linux x86-64 或 arm64，内核启用 Landlock ABI 1 或更高版本（上游 Linux 5.13 起；5.19+ 自动启用 ABI 2，6.2+ 自动启用 ABI 3），并要求 Docker 的 seccomp 配置允许 `landlock_create_ruleset`、`landlock_add_rule` 与 `landlock_restrict_self`。Docker Engine 23 及更新版本的默认配置允许它们。Docker Desktop 由 Linux 虚拟机提供内核。隔离探测失败时，Bot 继续运行，内置执行保持禁用。可设置 `KENSHIO_LOCAL_SANDBOX=0` 显式禁用。
 
 默认安装 `matplotlib`、`pandas`、`openpyxl`、`pypdf`、`python-docx`、`EbookLib` 与中文字体。Matplotlib 使用无界面的 `Agg` 后端，字体缓存位于每次执行的临时目录。可在 `.env` 中设置 `INSTALL_SANDBOX_PY=false` 并重建 Bot，省去这些库与字体。
 

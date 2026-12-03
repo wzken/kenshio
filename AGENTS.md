@@ -1,6 +1,6 @@
 # AGENTS.md — Kenshio 工程护栏与开发规范
 
-> 本文件对所有开发者与编程 Agent 生效。只保留**现行不可动摇的运行时红线、插件边界与交付门禁**；架构分册见 `docs/README.md`，历史调研见 `docs/archive/`。
+> 本文件对所有开发者与编程 Agent 生效。只保留**现行不可动摇的运行时红线、插件边界与交付门禁**；架构分册见 `docs/README.md`，容器自动化部署见 `docs/deploy-ai.md`（配套 `docker-compose.full.yml` / `docker-compose.slim.yml`），历史调研见 `docs/archive/`。
 
 ---
 
