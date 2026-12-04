@@ -1259,6 +1259,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           text: impulse.text,
           receivedAt: impulse.receivedAt,
           ...(impulse.messageId ? { messageId: impulse.messageId } : {}),
+          ...(impulse.senderId ? { senderId: impulse.senderId } : {}),
+          ...(impulse.senderName ? { senderName: impulse.senderName } : {}),
           atomId: impulse.id,
           ...(impulse.enrichedText ? { enrichedText: impulse.enrichedText } : {}),
           ...(impulse.quoted ? { quoted: impulse.quoted } : {}),

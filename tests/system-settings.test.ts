@@ -90,15 +90,21 @@ describe('system settings proxy configuration', () => {
     expect(settings.noProxy).toEqual(['localhost', '*.internal']);
 
     const patched = applySystemSettingsPatch(settings, {
-      httpProxy: 'socks5://127.0.0.1:1080',
+      httpProxy: ' https://127.0.0.1:7890 ',
       noProxy: ['localhost', '127.0.0.1', '10.0.0.0/8'],
     });
-    expect(patched.next.httpProxy).toBe('socks5://127.0.0.1:1080');
+    expect(patched.next.httpProxy).toBe('https://127.0.0.1:7890');
     expect(patched.next.noProxy).toEqual(['localhost', '127.0.0.1', '10.0.0.0/8']);
     expect(patched.next.noProxy).not.toBe(settings.noProxy);
     expect(patched.next.authRateLimit).not.toBe(settings.authRateLimit);
     expect(() => applySystemSettingsPatch(settings, { httpProxy: 1 })).toThrow(
       'Field "httpProxy" must be a string',
+    );
+    expect(() => applySystemSettingsPatch(settings, { httpProxy: 'socks5://127.0.0.1:1080' })).toThrow(
+      'http:// or https://',
+    );
+    expect(() => applySystemSettingsPatch(settings, { httpProxy: 'not a url' })).toThrow(
+      'http:// or https://',
     );
     expect(() => applySystemSettingsPatch(settings, { noProxy: [1] })).toThrow(
       'Field "noProxy" must be an array of strings',

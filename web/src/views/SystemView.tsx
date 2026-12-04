@@ -433,7 +433,7 @@ export function SystemView({
               className="font-mono"
             />
             <p className="text-[12px] text-zinc-400">
-              模型请求与联网搜索共用；保存后立即应用，无需重启
+              仅支持 http:// 或 https://（不支持 SOCKS）；模型请求与联网搜索共用，保存后立即应用
             </p>
           </div>
           <div className="space-y-1.5 md:col-span-2">

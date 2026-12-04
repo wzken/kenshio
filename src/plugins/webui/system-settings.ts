@@ -28,6 +28,15 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   trustProxyHeaders: false,
 };
 
+function isHttpProxyUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * scrypt 成本参数。生产默认 N=16384（单次约 60–90ms，故意慢）；测试环境降到 N=1024
  * （约 5ms），否则 webui 套件里 20+ 次建服/登录会各付一次 80ms。
@@ -176,7 +185,15 @@ export function applySystemSettingsPatch(
   for (const key of stringKeys) {
     if (patch[key] !== undefined) {
       if (typeof patch[key] !== 'string') throw new Error(`Field "${key}" must be a string`);
-      next[key] = patch[key];
+      if (key === 'httpProxy') {
+        const proxy = patch[key].trim();
+        if (proxy && !isHttpProxyUrl(proxy)) {
+          throw new Error('Field "httpProxy" must be an http:// or https:// URL');
+        }
+        next.httpProxy = proxy;
+      } else {
+        next[key] = patch[key];
+      }
     }
   }
 

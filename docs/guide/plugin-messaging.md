@@ -18,6 +18,25 @@ const reply: ReplyContent = {
 };
 ```
 
+需要把多条内容合并为一条可展开的聊天记录时，设置 `forward: true` 并传入 `forwardNodes`：
+
+```ts
+import type { ForwardNode, ReplyContent } from '#kenshio/sdk';
+
+const nodes: ForwardNode[] = [
+  { uin: '10001', name: 'Alice', text: '第一条原始消息' },
+  { name: 'Kenshio', text: '第二条汇总消息', images: ['/path/to/chart.png'] },
+];
+
+const reply: ReplyContent = {
+  text: '以下是本轮讨论的合并转发记录。',
+  forward: true,
+  forwardNodes: nodes,
+};
+```
+
+适配器声明 `capabilities.forward: true` 时会发送原生合并转发；不支持该能力的平台会自动把各节点的发送者与正文展开为普通消息。
+
 ## 2. 零副作用交互卡片（`createActionCardBlock`）
 
 想在聊天里给用户提供「一键继续」或「跳转到控制台某页」按钮时，使用 `createActionCardBlock` 生成标准 `action-card` 区块，用户点击前零副作用：

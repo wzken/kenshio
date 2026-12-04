@@ -356,6 +356,12 @@ export function createWorkingMemoryAssembler(
       : `${options.promptPrefix}${current.text}`;
     const lines = ['### 当前刺激'];
     if (options.groupNameDisplay && current.groupName) lines.push(`群名：${current.groupName}`);
+    if (options.identifier) {
+      const name = current.senderName?.trim();
+      const id = current.senderId?.trim();
+      const sender = name && id && name !== id ? `${name}（UID ${id}）` : name ?? id;
+      if (sender) lines.push(`发送者：${sender}`);
+    }
     lines.push(prompt);
     if (current.enrichedText) lines.push(`富化：${current.enrichedText}`);
     if (current.quoted) {
@@ -363,7 +369,7 @@ export function createWorkingMemoryAssembler(
       const quotedText = current.quoted.text ?? current.quoted.images?.[0]?.url ?? '';
       if (quotedText) lines.push(`引用 ${sender}：${quotedText}`);
     }
-    if (options.identifier && current.messageId) lines.push(`消息ID：${current.messageId}`);
+    if (current.messageId) lines.push(`消息ID：${current.messageId}`);
     if (options.datetimeSystemPrompt) {
       lines.push(`时间：${formatLocalTimestamp(receivedAt, resolveTimezone(input.timezone))}`);
     }

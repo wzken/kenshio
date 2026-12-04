@@ -348,11 +348,14 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     const target = ev.groupId
       ?? ev.sessionId.replace(/^(?:[^:]+:)?(?:group|private):/, '');
     const blacklisted = this.idBlacklist.size > 0 && this.isIdListed([...this.idBlacklist], candidates);
-    const legacyIgnored = ev.chatType === 'group'
+    const legacyIgnored = ev.platform === 'onebot'
+      && ev.chatType === 'group'
       && this.legacyConfigCache.blacklist.has(target);
     if (blacklisted || legacyIgnored) return false;
 
     if (!this.enableIdWhitelist) return true;
+    // WebChat 是本地调试入口：全局白名单面向外部 IM 群/用户，不应连带拦截网页会话。
+    if (ev.platform === 'webchat') return true;
     const whitelist = [...this.idWhitelist];
     if (ev.platform === 'telegram') whitelist.push(...this.legacyConfigCache.whitelist);
     if (whitelist.length === 0 || this.isIdListed(whitelist, candidates)) return true;

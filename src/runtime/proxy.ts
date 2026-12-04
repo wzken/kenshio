@@ -169,7 +169,7 @@ export function shouldBypassProxy(rawUrl: string | URL, noProxy: readonly string
 function validProxyUrl(proxy: string): boolean {
   try {
     const url = new URL(proxy);
-    return ['http:', 'https:', 'socks:', 'socks5:'].includes(url.protocol);
+    return ['http:', 'https:'].includes(url.protocol);
   } catch {
     return false;
   }

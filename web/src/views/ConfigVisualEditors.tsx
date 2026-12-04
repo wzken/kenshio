@@ -90,7 +90,7 @@ const SYSTEM_SCHEMA: PluginConfigSchema = {
     httpProxy: {
       type: 'string',
       label: 'HTTP 代理',
-      help: '模型请求与联网搜索共用；留空直连。',
+      help: '仅支持 http:// 或 https://（不支持 SOCKS）；模型请求与联网搜索共用，留空直连。',
     },
     noProxy: {
       type: 'string[]',

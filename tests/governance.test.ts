@@ -350,6 +350,42 @@ describe('core governance: 流水线接线', () => {
     expect(await admitted(ctx, groupEvent())).toBe(false);
   });
 
+  it('keeps the qq-sense legacy blacklist scoped to OneBot groups', async () => {
+    const { ctx } = await setup({}, {
+      'ext-qq-sense': { config: { ignoredGroups: ['888001'] } },
+    });
+
+    expect(await admitted(ctx, groupEvent())).toBe(false);
+    expect(await admitted(ctx, {
+      ...groupEvent(),
+      platform: 'telegram',
+      sessionId: 'telegram:group:888001',
+      raw: undefined,
+    })).toBe(true);
+    expect(await admitted(ctx, {
+      ...groupEvent(),
+      platform: 'webchat',
+      sessionId: 'webchat:group:888001',
+    })).toBe(true);
+  });
+
+  it('lets WebChat bypass the global whitelist but still enforces the blacklist', async () => {
+    const { ctx } = await setup({
+      idWhitelist: ['qq-only-group'],
+      idBlacklist: ['blocked-web-user'],
+    });
+    const webchat = {
+      ...groupEvent(),
+      platform: 'webchat',
+      sessionId: 'webchat:group:local',
+      groupId: 'local',
+      senderId: 'local-debug-user',
+    };
+
+    expect(await admitted(ctx, webchat)).toBe(true);
+    expect(await admitted(ctx, { ...webchat, senderId: 'blocked-web-user' })).toBe(false);
+  });
+
   it('hot-reloads the central allow/deny lists without recreating the pipeline', async () => {
     const { ctx } = await setup({ idWhitelist: [] });
     expect(await admitted(ctx, groupEvent())).toBe(true);

@@ -489,6 +489,8 @@ export interface CurrentStimulus {
   text: string;
   receivedAt?: number;
   messageId?: string;
+  senderId?: string;
+  senderName?: string;
   groupName?: string;
   atomId?: string;
   seq?: number;

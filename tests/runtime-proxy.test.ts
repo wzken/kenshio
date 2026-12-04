@@ -268,11 +268,13 @@ describe('system proxy runtime wiring', () => {
     }
   });
 
-  it('does not install the same proxy configuration twice and rejects unusable proxy URLs', () => {
+  it('does not install the same proxy configuration twice and rejects unsupported proxy protocols', () => {
     const config = { httpProxy: 'http://proxy.internal:8080', noProxy: ['localhost'] };
     expect(configureSystemProxy(config)).toBe(true);
     expect(configureSystemProxy(config)).toBe(true);
     expect(configureSystemProxy({ httpProxy: 'ftp://127.0.0.1:1080' })).toBe(false);
+    expect(configureSystemProxy({ httpProxy: 'socks://127.0.0.1:1080' })).toBe(false);
+    expect(configureSystemProxy({ httpProxy: 'socks5://127.0.0.1:1080' })).toBe(false);
     expect(configureSystemProxy({ httpProxy: 'not a url' })).toBe(false);
   });
 });

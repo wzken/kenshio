@@ -283,7 +283,7 @@ export const schema: PluginConfigSchema = {
       default: DEFAULT_SEGMENT4_RUNTIME_CONFIG,
       advanced: true,
       group: '记忆与上下文',
-      help: 'datetimeSystemPrompt、identifier、groupNameDisplay、promptPrefix；不会影响 Segment 1 或稳定前缀。',
+      help: 'datetimeSystemPrompt、identifier、groupNameDisplay、promptPrefix；identifier 控制当前发送者昵称/UID，消息ID 始终注入；不会影响 Segment 1 或稳定前缀。',
     },
     emptyReplyFallback: {
       type: 'string',

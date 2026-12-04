@@ -182,7 +182,8 @@ describe('LIVE v2 主线闭环', () => {
     expect(beforePrefix).toBeTruthy();
     expect(currentSegment(0)).toContain('时间：');
     expect(currentSegment(0)).not.toContain('群名：');
-    expect(currentSegment(0)).not.toContain('消息ID：');
+    expect(currentSegment(0)).toContain('消息ID：m-segment4-before');
+    expect(currentSegment(0)).not.toContain('发送者：');
 
     liveConfig = {
       segment4: {
@@ -202,6 +203,7 @@ describe('LIVE v2 主线闭环', () => {
     expect(currentSegment(1)).toContain('群名：测试群');
     expect(currentSegment(1)).toContain('前缀：第二轮');
     expect(currentSegment(1)).toContain('消息ID：m-segment4-after');
+    expect(currentSegment(1)).toContain('发送者：Alice（UID u1）');
     expect(currentSegment(1)).not.toContain('时间：');
   });
 

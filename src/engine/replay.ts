@@ -375,6 +375,8 @@ export function createReplayService(options: ReplayServiceOptions): ReplayServic
                 receivedAt: impulse.receivedAt,
                 atomId: impulse.id,
                 ...(impulse.messageId ? { messageId: impulse.messageId } : {}),
+                ...(impulse.senderId ? { senderId: impulse.senderId } : {}),
+                ...(impulse.senderName ? { senderName: impulse.senderName } : {}),
                 ...(impulse.enrichedText ? { enrichedText: impulse.enrichedText } : {}),
                 ...(impulse.quoted ? { quoted: impulse.quoted } : {}),
               },

@@ -60,6 +60,8 @@ describe('pipeline runtime config', () => {
     expect(pipelinePlugin.schema.fields.alsoUseInResponse).toMatchObject({ type: 'boolean', default: false });
     expect(pipelinePlugin.schema.fields.emptyMentionWaiting).toMatchObject({ type: 'boolean', default: true });
     expect(pipelinePlugin.schema.fields.emptyMentionWaitingNeedReply).toMatchObject({ type: 'boolean', default: true });
+    expect(pipelinePlugin.schema.fields.segment4.help).toContain('identifier 控制当前发送者昵称/UID');
+    expect(pipelinePlugin.schema.fields.segment4.help).toContain('消息ID 始终注入');
     const malformed = {
       hookTimeoutMs: 0,
       noPermissionReply: 'no',
