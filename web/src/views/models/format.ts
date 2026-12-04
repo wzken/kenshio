@@ -237,8 +237,9 @@ export function cleanParams(params?: ModelCallParams): ModelCallParams | undefin
   if (typeof params.topP === 'number' && Number.isFinite(params.topP)) {
     out.topP = params.topP;
   }
-  if (params.reasoningEffort) {
-    out.reasoningEffort = params.reasoningEffort;
+  if (typeof params.reasoningEffort === 'string') {
+    const effort = params.reasoningEffort.trim();
+    if (effort) out.reasoningEffort = effort;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }

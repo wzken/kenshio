@@ -449,6 +449,12 @@ describe('PIPE-V2111 流水线服务（回合规则 / 控制面 / 归属校验�
     await expect(ctx.pipeline.handleControl(event({ text: '/人格 测试', reply }))).resolves.toBe(false);
     await expect(ctx.pipeline.handleControl(event({ text: '!!人格 测试', reply }))).resolves.toBe(true);
     expect(reply).toHaveBeenCalledExactlyOnceWith('persona:测试');
+    expect(ctx.pipeline.isSlashOnlyCommand('/人格', 'private')).toBe(false);
+    await expect(ctx.pipeline.handleControl(event({ chatType: 'private', text: '/人格 测试', reply }))).resolves.toBe(false);
+    await expect(ctx.pipeline.handleControl(event({ text: '人格 测试', reply }))).resolves.toBe(false);
+    expect(ctx.pipeline.isSlashOnlyCommand('人格 测试', 'private')).toBe(true);
+    await expect(ctx.pipeline.handleControl(event({ chatType: 'private', text: '人格 测试', reply }))).resolves.toBe(true);
+    expect(reply).toHaveBeenLastCalledWith('persona:测试');
     await expect(ctx.pipeline.handleControl(event({ text: '!chat 私密参数', reply }))).resolves.toBe(false);
 
     const execute = vi.fn(async () => 'command');
@@ -463,10 +469,17 @@ describe('PIPE-V2111 流水线服务（回合规则 / 控制面 / 归属校验�
     expect(execute).toHaveBeenCalledOnce();
     expect(reply).toHaveBeenLastCalledWith('command');
 
+    ctx.pipeline.updateConfig!({ ...ctx.pipeline.getConfig?.(), privateWakePrefixRequired: true });
+    expect(ctx.pipeline.isSlashOnlyCommand('人格', 'private')).toBe(false);
+    await expect(ctx.pipeline.handleControl(event({ chatType: 'private', text: '人格 测试', reply }))).resolves.toBe(false);
+    await expect(ctx.pipeline.handleControl(event({ chatType: 'private', text: '!人格 测试', reply }))).resolves.toBe(true);
+    expect(reply).toHaveBeenLastCalledWith('persona:测试');
+
     ctx.pipeline.updateConfig!({ wakePrefixes: [], chatWakePrefix: ' ' });
     expect(ctx.pipeline.isSlashOnlyCommand('/人格')).toBe(true);
     expect(ctx.pipeline.isSlashOnlyCommand('!人格')).toBe(false);
-    await expect(ctx.pipeline.handleControl(event({ text: '/chat 文本', reply }))).resolves.toBe(false);
+    await expect(ctx.pipeline.handleControl(event({ text: '/chat 文本', reply }))).resolves.toBe(true);
+    expect(reply).toHaveBeenLastCalledWith('这个指令不能在当前会话中使用。');
   });
 
   it('PIPE-V2111: /stop 仅触发者本人或管理员可中止，turn 事件驱动在途登记', async () => {

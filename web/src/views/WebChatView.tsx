@@ -14,6 +14,7 @@ import {
   Image as ImageIcon,
   Loader2,
   MessageSquarePlus,
+  Mic,
   PanelRightOpen,
   Paperclip,
   Pencil,
@@ -58,6 +59,7 @@ const DATA_FILE_ACCEPT = '.csv,.xlsx,.pdf,.txt,.md,.json';
 const DATA_FILE_EXTS = new Set(['.csv', '.xlsx', '.pdf', '.txt', '.md', '.json']);
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_PENDING_TOTAL_BYTES = 24 * 1024 * 1024;
+const MAX_TRANSCRIBE_BYTES = 5 * 1024 * 1024;
 
 interface ChatMessage {
   role: 'user' | 'assistant';
@@ -100,12 +102,60 @@ interface StreamingState {
   tools: string[];
 }
 
+type WebChatPanel = 'artifacts' | 'plugin' | null;
+
 const EMPTY_STREAM: StreamingState = { text: '', reasoning: '', tools: [] };
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    let timer = 0;
+    const finish = () => {
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    timer = window.setTimeout(finish, ms);
+    signal.addEventListener('abort', finish, { once: true });
+  });
+}
+
+function waitForReadyOrAbort(
+  ready: Promise<boolean>,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = 0;
+    function finish(value: boolean) {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      resolve(value);
+    }
+    function onAbort() {
+      finish(false);
+    }
+    if (signal.aborted) {
+      finish(false);
+      return;
+    }
+    timer = window.setTimeout(() => finish(false), timeoutMs);
+    signal.addEventListener('abort', onAbort, { once: true });
+    void ready.then(finish);
+  });
+}
 
 export interface WebChatViewProps {
   showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
   chatPrefix: string;
-  privateBypassChatWakePrefix?: boolean;
+  groupWakePrefixRequired: boolean;
+  privateWakePrefixRequired: boolean;
   onNavigate?: (nav: string, subTab: string) => void;
   authDisabled?: boolean;
   approvals?: PendingApproval[];
@@ -188,7 +238,8 @@ function ReasoningAccordion({ reasoning }: { reasoning: string }) {
 export function WebChatView({
   showToast,
   chatPrefix,
-  privateBypassChatWakePrefix = false,
+  groupWakePrefixRequired,
+  privateWakePrefixRequired,
   onNavigate,
   authDisabled = false,
   approvals,
@@ -220,8 +271,10 @@ export function WebChatView({
   const [renameDraft, setRenameDraft] = React.useState('');
   const [renaming, setRenaming] = React.useState(false);
   const [streaming, setStreaming] = React.useState<StreamingState>(EMPTY_STREAM);
-  const [drawerOpen, setDrawerOpen] = React.useState(false);
+  const [activePanel, setActivePanel] = React.useState<WebChatPanel>(null);
   const [drawerWidth, setDrawerWidth] = React.useState(420);
+  const [recording, setRecording] = React.useState(false);
+  const [transcribing, setTranscribing] = React.useState(false);
   const [quotedMessage, setQuotedMessage] = React.useState<ChatMessage | null>(null);
   const [showScrollBottom, setShowScrollBottom] = React.useState(false);
   const [dragActive, setDragActive] = React.useState(false);
@@ -233,6 +286,15 @@ export function WebChatView({
   const sseAbortRef = React.useRef<AbortController | null>(null);
   const sseSessionRef = React.useRef('');
   const artifactCountRef = React.useRef(0);
+  const sendInFlightRef = React.useRef(new Set<string>());
+  const streamSeqRef = React.useRef(0);
+  const streamTurnRef = React.useRef('');
+  const mediaRecorderRef = React.useRef<MediaRecorder | null>(null);
+  const recordingStreamRef = React.useRef<MediaStream | null>(null);
+  const recordingChunksRef = React.useRef<Blob[]>([]);
+  const recordingCancelledRef = React.useRef(false);
+  const recordingStartRef = React.useRef(false);
+  const mountedRef = React.useRef(true);
 
   const activate = React.useCallback((sessionId: string) => {
     activeIdRef.current = sessionId;
@@ -311,31 +373,106 @@ export function WebChatView({
           resolve(value);
         };
       });
+      let reconnectAttempt = 0;
 
       const handleEvent = (event: string, data: unknown) => {
         if (sseAbortRef.current !== ac || activeIdRef.current !== sessionId) return;
         if (event === 'ready') {
+          reconnectAttempt = 0;
           resolveReady(true);
+          // The turn may finish between the last history read and this connection becoming ready.
+          void loadSessions(sessionId);
+          return;
+        }
+        if (event === 'resume' || event === 'state') {
+          const payload = data as {
+            sessionId?: unknown;
+            active?: unknown;
+            turnId?: unknown;
+            startedAt?: unknown;
+            elapsedMs?: unknown;
+            text?: unknown;
+            reasoning?: unknown;
+            tools?: unknown;
+            seq?: unknown;
+          } | null;
+          if (payload?.sessionId !== sessionId) return;
+          if (payload.active === false) {
+            if (streamSeqRef.current > 0 || Boolean(streamTurnRef.current)) {
+              streamSeqRef.current = 0;
+              streamTurnRef.current = '';
+              setSendingSandbox(false);
+              setStreaming(EMPTY_STREAM);
+            }
+            if (sendInFlightRef.current.has(sessionId)) return;
+            setSending(false);
+            setSendingSandbox(false);
+            return;
+          }
+          const resumedElapsedMs = typeof payload.elapsedMs === 'number' && Number.isFinite(payload.elapsedMs)
+            ? Math.max(0, payload.elapsedMs)
+            : undefined;
+          const startedAt = resumedElapsedMs !== undefined
+            ? Date.now() - resumedElapsedMs
+            : typeof payload.startedAt === 'number' && Number.isFinite(payload.startedAt)
+              ? payload.startedAt
+              : Date.now();
+          streamTurnRef.current = typeof payload.turnId === 'string' ? payload.turnId : '';
+          streamSeqRef.current = typeof payload.seq === 'number' && Number.isFinite(payload.seq)
+            ? Math.max(0, payload.seq)
+            : 0;
+          setStreaming({
+            text: typeof payload.text === 'string' ? payload.text : '',
+            reasoning: typeof payload.reasoning === 'string' ? payload.reasoning : '',
+            tools: Array.isArray(payload.tools)
+              ? payload.tools.filter((tool): tool is string => typeof tool === 'string')
+              : [],
+          });
+          setSending(true);
+          setSendingSandbox(false);
+          setStartedAt(startedAt);
+          setElapsed(Math.max(0, Math.floor((Date.now() - startedAt) / 1000)));
           return;
         }
         if (event === 'delta') {
-          const text = typeof data === 'object' && data !== null && 'text' in data
-            ? String((data as { text?: unknown }).text ?? '')
-            : '';
+          const payload = data as { text?: unknown; seq?: unknown; turnId?: unknown } | null;
+          const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
+          if (turnId && streamTurnRef.current && turnId !== streamTurnRef.current) return;
+          const seq = typeof payload?.seq === 'number' && Number.isFinite(payload.seq) ? payload.seq : 0;
+          if (seq > 0) {
+            if (seq <= streamSeqRef.current) return;
+            streamSeqRef.current = seq;
+          }
+          if (turnId) streamTurnRef.current = turnId;
+          const text = typeof payload?.text === 'string' ? payload.text : '';
           if (text) setStreaming((current) => ({ ...current, text: current.text + text }));
           return;
         }
         if (event === 'reasoning') {
-          const text = typeof data === 'object' && data !== null && 'text' in data
-            ? String((data as { text?: unknown }).text ?? '')
-            : '';
+          const payload = data as { text?: unknown; seq?: unknown; turnId?: unknown } | null;
+          const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
+          if (turnId && streamTurnRef.current && turnId !== streamTurnRef.current) return;
+          const seq = typeof payload?.seq === 'number' && Number.isFinite(payload.seq) ? payload.seq : 0;
+          if (seq > 0) {
+            if (seq <= streamSeqRef.current) return;
+            streamSeqRef.current = seq;
+          }
+          if (turnId) streamTurnRef.current = turnId;
+          const text = typeof payload?.text === 'string' ? payload.text : '';
           if (text) setStreaming((current) => ({ ...current, reasoning: current.reasoning + text }));
           return;
         }
         if (event === 'tool_start' || event === 'tool_end') {
-          const tool = typeof data === 'object' && data !== null && 'tool' in data
-            ? String((data as { tool?: unknown }).tool ?? '').trim()
-            : '';
+          const payload = data as { tool?: unknown; seq?: unknown; turnId?: unknown } | null;
+          const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
+          if (turnId && streamTurnRef.current && turnId !== streamTurnRef.current) return;
+          const seq = typeof payload?.seq === 'number' && Number.isFinite(payload.seq) ? payload.seq : 0;
+          if (seq > 0) {
+            if (seq <= streamSeqRef.current) return;
+            streamSeqRef.current = seq;
+          }
+          if (turnId) streamTurnRef.current = turnId;
+          const tool = typeof payload?.tool === 'string' ? payload.tool.trim() : '';
           if (tool) {
             setStreaming((current) => ({
               ...current,
@@ -345,99 +482,117 @@ export function WebChatView({
           return;
         }
         if (event === 'deliverable') {
-          setDrawerOpen(true);
+          setActivePanel('artifacts');
           return;
         }
         if (event === 'message_saved') {
-          const payload = data as { sessionId?: string; message?: ChatMessage } | null;
+          const payload = data as { sessionId?: string; turnId?: string; message?: ChatMessage } | null;
           const saved = payload?.message;
           if (payload?.sessionId !== sessionId || !saved?.atomId) return;
           setMessages((current) => mergeSavedMessages(current, [saved]));
-          if (saved.role === 'assistant') setStreaming(EMPTY_STREAM);
-          if (saved.deliverables?.length) setDrawerOpen(true);
+          if (
+            saved.role === 'assistant'
+            && payload.turnId
+            && (!streamTurnRef.current || streamTurnRef.current === payload.turnId)
+          ) {
+            setStreaming(EMPTY_STREAM);
+          }
+          if (saved.deliverables?.length) setActivePanel('artifacts');
           return;
         }
-        if (event === 'done' || event === 'failed') setStreaming(EMPTY_STREAM);
+        if (event === 'done' || event === 'failed') {
+          const payload = data as { turnId?: unknown } | null;
+          const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
+          if (streamTurnRef.current && turnId !== streamTurnRef.current) return;
+          streamSeqRef.current = 0;
+          streamTurnRef.current = '';
+          setSending(false);
+          setSendingSandbox(false);
+          setStreaming(EMPTY_STREAM);
+        }
       };
 
       const run = async () => {
-        try {
-          const res = await fetch(`/api/ext/${WEBCHAT}/stream/${encodeURIComponent(sessionId)}`, {
-            headers: authHeaders(),
-            signal: ac.signal,
-          });
-          if (res.status === 401) {
-            window.dispatchEvent(new CustomEvent('kenshio:unauthorized'));
-            resolveReady(false);
-            return;
-          }
-          if (!res.ok || !res.body) {
-            resolveReady(false);
-            return;
-          }
-          reader = res.body.getReader();
-          resolveReady(true);
-          const decoder = new TextDecoder();
-          let buffer = '';
-          let eventName = 'message';
-          let dataLines: string[] = [];
-          const flush = () => {
-            if (dataLines.length) {
-              const raw = dataLines.join('\n');
-              let parsed: unknown = raw;
-              try {
-                parsed = JSON.parse(raw) as unknown;
-              } catch {
-                /* 非 JSON 帧直接忽略 */
+        while (!ac.signal.aborted) {
+          try {
+            const res = await fetch(`/api/ext/${WEBCHAT}/stream/${encodeURIComponent(sessionId)}`, {
+              headers: authHeaders(),
+              signal: ac.signal,
+            });
+            if (res.status === 401) {
+              window.dispatchEvent(new CustomEvent('kenshio:unauthorized'));
+              ac.abort();
+              return;
+            }
+            if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
+            reader = res.body.getReader();
+            const decoder = new TextDecoder();
+            let buffer = '';
+            let eventName = 'message';
+            let dataLines: string[] = [];
+            const flush = () => {
+              if (dataLines.length) {
+                const raw = dataLines.join('\n');
+                let parsed: unknown = raw;
+                try {
+                  parsed = JSON.parse(raw) as unknown;
+                } catch {
+                  /* 非 JSON 帧直接忽略 */
+                }
+                handleEvent(eventName, parsed);
               }
-              handleEvent(eventName, parsed);
+              eventName = 'message';
+              dataLines = [];
+            };
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              let index: number;
+              while ((index = buffer.indexOf('\n')) !== -1) {
+                const line = buffer.slice(0, index).replace(/\r$/, '');
+                buffer = buffer.slice(index + 1);
+                if (!line) flush();
+                else if (line.startsWith('event:')) eventName = line.slice(6).trim();
+                else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+              }
             }
-            eventName = 'message';
-            dataLines = [];
-          };
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-            let index: number;
-            while ((index = buffer.indexOf('\n')) !== -1) {
-              const line = buffer.slice(0, index).replace(/\r$/, '');
-              buffer = buffer.slice(index + 1);
-              if (!line) flush();
-              else if (line.startsWith('event:')) eventName = line.slice(6).trim();
-              else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+            flush();
+          } catch {
+            if (ac.signal.aborted) break;
+          } finally {
+            if (reader) {
+              try {
+                await reader.cancel();
+              } catch {
+                /* 已关闭 */
+              }
+              try {
+                reader.releaseLock();
+              } catch {
+                /* 已释放 */
+              }
+              reader = undefined;
             }
           }
-          flush();
-        } catch {
-          resolveReady(false);
-        } finally {
-          if (reader) {
-            try {
-              await reader.cancel();
-            } catch {
-              /* 已关闭 */
-            }
-            try {
-              reader.releaseLock();
-            } catch {
-              /* 已释放 */
-            }
-          }
-          if (sseAbortRef.current === ac) {
-            sseAbortRef.current = null;
-            sseSessionRef.current = '';
-          }
+          if (ac.signal.aborted) break;
+          reconnectAttempt += 1;
+          await abortableDelay(
+            Math.min(5000, 400 * 2 ** Math.min(reconnectAttempt - 1, 4)),
+            ac.signal,
+          );
         }
+        if (sseAbortRef.current === ac) {
+          sseAbortRef.current = null;
+          sseSessionRef.current = '';
+        }
+        resolveReady(false);
       };
 
       void run();
-      return Promise.race([
-        ready,
-        new Promise<boolean>((resolve) => window.setTimeout(() => resolve(false), 2500)),
-      ]);
+      return waitForReadyOrAbort(ready, ac.signal, 2500);
     },
-    [closeSse],
+    [closeSse, loadSessions],
   );
 
   React.useEffect(() => {
@@ -487,8 +642,14 @@ export function WebChatView({
   }, [draft]);
 
   const selectSession = (session: ChatSession) => {
+    if (session.id === activeIdRef.current) return;
     activate(session.id);
     setMessages(session.messages ?? []);
+    streamSeqRef.current = 0;
+    streamTurnRef.current = '';
+    setSending(false);
+    setSendingSandbox(false);
+    setAborting(false);
     setStreaming(EMPTY_STREAM);
     setQuotedMessage(null);
     pinnedToBottomRef.current = true;
@@ -520,6 +681,11 @@ export function WebChatView({
     activate('');
     setMessages([]);
     setDraft('');
+    streamSeqRef.current = 0;
+    streamTurnRef.current = '';
+    setSending(false);
+    setSendingSandbox(false);
+    setAborting(false);
     setStreaming(EMPTY_STREAM);
     setQuotedMessage(null);
     closeSse();
@@ -528,16 +694,31 @@ export function WebChatView({
 
   const abortActiveTurn = async () => {
     const sid = activeIdRef.current;
-    if (!sid || aborting) return;
+    const turnId = streamTurnRef.current;
+    if (!sid || !turnId || aborting) return;
     setAborting(true);
     try {
-      await api<{ ok?: boolean; aborted?: boolean }>('POST', `/api/ext/${WEBCHAT}/sessions/${encodeURIComponent(sid)}/abort`);
+      const result = await api<{ ok?: boolean; aborted?: boolean }>(
+        'POST',
+        `/api/ext/${WEBCHAT}/sessions/${encodeURIComponent(sid)}/abort`,
+        { turnId },
+      );
+      if (activeIdRef.current !== sid) return;
+      if (turnId ? streamTurnRef.current !== turnId : Boolean(streamTurnRef.current)) return;
+      if (result.aborted !== true) {
+        showToast('本轮已结束或已切换，无需停止', 'info');
+        return;
+      }
+      streamSeqRef.current = 0;
+      streamTurnRef.current = '';
+      setSending(false);
+      setSendingSandbox(false);
       setStreaming(EMPTY_STREAM);
       showToast('已请求停止本次生成', 'info');
     } catch (err) {
-      showToast(errorCopy('停止生成失败', '请稍后重试', err), 'error');
+      if (activeIdRef.current === sid) showToast(errorCopy('停止生成失败', '请稍后重试', err), 'error');
     } finally {
-      setAborting(false);
+      if (activeIdRef.current === sid) setAborting(false);
     }
   };
 
@@ -661,23 +842,236 @@ export function WebChatView({
     if (incoming.length) setPendingFiles((current) => [...current, ...incoming].slice(0, 6));
   };
 
+  const releaseRecordingStream = () => {
+    const stream = recordingStreamRef.current;
+    recordingStreamRef.current = null;
+    stream?.getTracks().forEach((track) => track.stop());
+  };
+
+  const transcribeRecording = async (blob: Blob): Promise<void> => {
+    if (!blob.size) {
+      showToast('没有录到声音，请靠近麦克风重试或直接输入文字', 'error');
+      return;
+    }
+    if (blob.size > MAX_TRANSCRIBE_BYTES) {
+      showToast('录音不能超过 5MB，请缩短录音后重试', 'error');
+      return;
+    }
+    setTranscribing(true);
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(new Error('读取录音失败'));
+        reader.readAsDataURL(blob);
+      });
+      const mime = blob.type.split(';', 1)[0]?.toLowerCase() ?? '';
+      const extension = mime === 'audio/mp4' || mime === 'audio/x-m4a' || mime === 'audio/m4a'
+        ? 'm4a'
+        : mime === 'audio/ogg'
+          ? 'ogg'
+          : mime === 'audio/wav' || mime === 'audio/x-wav' || mime === 'audio/wave'
+            ? 'wav'
+            : mime === 'audio/mpeg' || mime === 'audio/mp3'
+              ? 'mp3'
+              : 'webm';
+      const result = await api<{ ok?: boolean; text?: string; error?: string }>(
+        'POST',
+        `/api/ext/${WEBCHAT}/transcribe`,
+        { audio: dataUrl, filename: `recording.${extension}` },
+      );
+      if (result.ok === false) {
+        showToast(String(result.error || '语音转写失败，请检查语音模型配置后重试'), 'error');
+        return;
+      }
+      const text = String(result.text ?? '').trim();
+      if (!text) {
+        showToast('没有识别到语音内容，请靠近麦克风重试或直接输入文字', 'error');
+        return;
+      }
+      setDraft((current) => (current.trim() ? `${current.trimEnd()}\n${text}` : text));
+      textareaRef.current?.focus();
+      showToast('语音已转写，请确认后发送', 'success');
+    } catch (err) {
+      showToast(errorCopy('语音转写失败', '请检查语音模型配置后重试', err), 'error');
+    } finally {
+      setTranscribing(false);
+    }
+  };
+
+  const beginRecording = async (): Promise<void> => {
+    if (recording || transcribing || sending) return;
+    if (authDisabled) {
+      showToast('无鉴权模式已禁止录音，请登录后再试', 'error');
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      showToast('当前浏览器不支持录音，请切换到最新版 Chrome 或 Edge，或直接输入文字', 'error');
+      return;
+    }
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (error) {
+      const name = error && typeof error === 'object' && 'name' in error
+        ? String((error as { name?: unknown }).name ?? '')
+        : '';
+      showToast(
+        name === 'NotAllowedError' || name === 'SecurityError'
+          ? '麦克风权限被拒绝，请在浏览器地址栏允许麦克风后重试'
+          : '无法启动麦克风，请检查系统录音权限后重试',
+        'error',
+      );
+      return;
+    }
+    if (!mountedRef.current) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+
+    const preferredMime = [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/ogg;codecs=opus',
+      'audio/mp4',
+    ].find((mime) => MediaRecorder.isTypeSupported(mime));
+    let recorder: MediaRecorder;
+    try {
+      recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+    } catch {
+      stream.getTracks().forEach((track) => track.stop());
+      showToast('无法启动录音，请检查麦克风设备后重试', 'error');
+      return;
+    }
+
+    recordingStreamRef.current = stream;
+    recordingChunksRef.current = [];
+    recordingCancelledRef.current = false;
+    mediaRecorderRef.current = recorder;
+    setRecording(true);
+
+    recorder.addEventListener('dataavailable', (event) => {
+      if (event.data.size > 0) recordingChunksRef.current.push(event.data);
+    });
+    recorder.addEventListener('error', () => {
+      recordingCancelledRef.current = true;
+      setRecording(false);
+      releaseRecordingStream();
+      showToast('录音过程中出现问题，请检查麦克风权限后重试', 'error');
+    });
+    recorder.addEventListener('stop', () => {
+      setRecording(false);
+      releaseRecordingStream();
+      const chunks = recordingChunksRef.current;
+      recordingChunksRef.current = [];
+      mediaRecorderRef.current = null;
+      if (recordingCancelledRef.current) {
+        recordingCancelledRef.current = false;
+        return;
+      }
+      if (!chunks.length) {
+        showToast('没有录到声音，请靠近麦克风重试或直接输入文字', 'error');
+        return;
+      }
+      const type = recorder.mimeType || preferredMime || 'audio/webm';
+      void transcribeRecording(new Blob(chunks, { type }));
+    });
+    try {
+      recorder.start(250);
+    } catch {
+      mediaRecorderRef.current = null;
+      recordingChunksRef.current = [];
+      setRecording(false);
+      releaseRecordingStream();
+      showToast('无法启动录音，请检查麦克风设备后重试', 'error');
+    }
+  };
+
+  const startRecording = async (): Promise<void> => {
+    if (recordingStartRef.current) return;
+    recordingStartRef.current = true;
+    try {
+      await beginRecording();
+    } finally {
+      recordingStartRef.current = false;
+    }
+  };
+
+  const stopRecording = (): void => {
+    const recorder = mediaRecorderRef.current;
+    if (!recorder || recorder.state === 'inactive') return;
+    recorder.stop();
+  };
+
+  const cancelRecording = (): void => {
+    const recorder = mediaRecorderRef.current;
+    recordingCancelledRef.current = true;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+    } else {
+      releaseRecordingStream();
+      setRecording(false);
+      recordingChunksRef.current = [];
+    }
+    showToast('已取消本次录音', 'info');
+  };
+
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      recordingCancelledRef.current = true;
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        try {
+          recorder.stop();
+        } catch {
+          // Recorder may already be shutting down.
+        }
+      }
+      const stream = recordingStreamRef.current;
+      recordingStreamRef.current = null;
+      stream?.getTracks().forEach((track) => track.stop());
+      recordingChunksRef.current = [];
+    };
+  }, []);
+
+  const activeChatType = activeId ? (activeId.startsWith('group:') ? 'group' : 'private') : newChatMode;
+  const wakePrefixRequired = activeChatType === 'group' ? groupWakePrefixRequired : privateWakePrefixRequired;
+  const composerPlaceholder = wakePrefixRequired
+    ? `发送「${chatPrefix} 你好」来唤醒栞汐`
+    : activeChatType === 'group'
+      ? `已模拟 @栞汐，可直接发送或输入「${chatPrefix} 你好」`
+      : '给栞汐发消息… 支持拖拽或粘贴数据文件';
+
   const send = async (overrideText?: string, quotedOverride?: ChatMessage | null) => {
     const text = (overrideText ?? draft).trim();
-    if ((!text && pendingFiles.length === 0) || sending) return;
-    const chatType = activeId ? (activeId.startsWith('group:') ? 'group' : 'private') : newChatMode;
+    const chatType = activeChatType;
     const targetSessionId =
       activeId ||
       (chatType === 'group'
         ? `group:${chatDefaults.mockGroupId || 'webchat-test-group'}`
         : `private:${chatDefaults.senderId || 'web-guest'}`);
+    if (
+      (!text && pendingFiles.length === 0)
+      || sending
+      || recording
+      || transcribing
+      || sendInFlightRef.current.has(targetSessionId)
+    ) return;
     const lowerText = text.toLowerCase();
     const likelySandbox = SANDBOX_HINTS.some((hint) => lowerText.includes(hint.toLowerCase()));
     const now = Date.now();
     const quoted = quotedOverride === undefined ? quotedMessage : quotedOverride;
+    sendInFlightRef.current.add(targetSessionId);
     setSending(true);
     setSendingSandbox(likelySandbox);
     setStartedAt(now);
     setElapsed(0);
+    streamSeqRef.current = 0;
+    streamTurnRef.current = '';
     setStreaming(EMPTY_STREAM);
     const filesToSend = pendingFiles;
     setDraft('');
@@ -685,7 +1079,8 @@ export function WebChatView({
     setQuotedMessage(null);
     if (!activeId) activate(targetSessionId);
     try {
-      await connectSse(targetSessionId);
+      const connected = await connectSse(targetSessionId);
+      if (!connected) throw new Error('实时连接未就绪，请刷新页面后重试');
       const data = await api<{
         ok: boolean;
         sessionId?: string;
@@ -717,22 +1112,27 @@ export function WebChatView({
       if (activeIdRef.current === targetSessionId) {
         const saved = [...(data.message ? [data.message] : []), ...(data.replies ?? [])];
         if (saved.length) setMessages((current) => mergeSavedMessages(current, saved));
-        setStreaming(EMPTY_STREAM);
+        if (streamSeqRef.current === 0 && !streamTurnRef.current) setStreaming(EMPTY_STREAM);
       }
       if (data.sessionId) await loadSessions(data.sessionId);
       if (!data.ok) throw new Error(data.error || '发送失败');
     } catch (err) {
       showToast(errorCopy('发送失败', '请刷新页面后重试', err), 'error');
     } finally {
-      setSending(false);
-      setSendingSandbox(false);
-      if (activeIdRef.current === targetSessionId) setStreaming(EMPTY_STREAM);
+      sendInFlightRef.current.delete(targetSessionId);
+      if (activeIdRef.current !== targetSessionId) return;
+      const streamStillActive = streamSeqRef.current > 0 || Boolean(streamTurnRef.current);
+      if (streamStillActive) {
+        setSending(true);
+      } else {
+        setSending(false);
+        setSendingSandbox(false);
+        setStreaming(EMPTY_STREAM);
+      }
     }
   };
 
   const activeSession = sessions.find((item) => item.id === activeId);
-  const activeChatType = activeSession?.chatType ?? newChatMode;
-  const effectiveChatPrefix = activeChatType === 'private' && privateBypassChatWakePrefix ? '' : chatPrefix;
   const artifacts = React.useMemo<ArtifactItem[]>(() => {
     const items: ArtifactItem[] = [];
     const seen = new Set<string>();
@@ -770,7 +1170,7 @@ export function WebChatView({
 
   React.useEffect(() => {
     if (artifacts.length > artifactCountRef.current && messages.some((message) => message.deliverables?.length)) {
-      setDrawerOpen(true);
+      setActivePanel('artifacts');
     }
     artifactCountRef.current = artifacts.length;
   }, [artifacts.length, messages]);
@@ -957,7 +1357,7 @@ export function WebChatView({
           {artifacts.length > 0 && (
             <button
               type="button"
-              onClick={() => setDrawerOpen((value) => !value)}
+              onClick={() => setActivePanel((value) => (value === 'artifacts' ? null : 'artifacts'))}
               className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200/90 bg-white px-2.5 py-1.5 text-[12px] font-medium text-zinc-600 shadow-2xs hover:border-teal-400/60 hover:text-teal-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-teal-500/40 dark:hover:text-teal-300"
             >
               <PanelRightOpen className="size-3.5" />
@@ -1032,8 +1432,8 @@ export function WebChatView({
                       type="button"
                       disabled={authDisabled}
                       onClick={() => {
-                        if (effectiveChatPrefix) {
-                          setDraft(`${effectiveChatPrefix} ${item.prompt}`);
+                        if (wakePrefixRequired) {
+                          setDraft(`${chatPrefix} ${item.prompt}`);
                           textareaRef.current?.focus();
                         } else {
                           void send(item.prompt);
@@ -1202,7 +1602,7 @@ export function WebChatView({
                             <button
                               key={`${deliverable.path}-${deliverableIndex}`}
                               type="button"
-                              onClick={() => setDrawerOpen(true)}
+                              onClick={() => setActivePanel('artifacts')}
                               className="flex items-center gap-3 rounded-xl border border-teal-200/70 bg-teal-50/40 px-3 py-2.5 text-left text-[13px] text-zinc-700 shadow-2xs transition-colors hover:border-teal-400/70 hover:bg-teal-50 dark:border-teal-900/60 dark:bg-teal-950/20 dark:text-zinc-200 dark:hover:border-teal-500/50 dark:hover:bg-teal-950/35"
                             >
                               <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-teal-600/10 text-teal-700 dark:bg-teal-400/10 dark:text-teal-300">
@@ -1413,7 +1813,48 @@ export function WebChatView({
               >
                 <Paperclip className="size-4" />
               </button>
+              <button
+                type="button"
+                aria-label={recording ? '停止录音并转写' : '开始语音输入'}
+                title={recording ? '停止录音并转写为文字' : '录音后将自动转写，不会直接发送'}
+                disabled={sending || transcribing || authDisabled}
+                onClick={() => {
+                  if (recording) stopRecording();
+                  else void startRecording();
+                }}
+                className={cn(
+                  'inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-[10px] transition-colors disabled:cursor-not-allowed disabled:opacity-40',
+                  recording
+                    ? 'bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-300'
+                    : 'text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200',
+                )}
+              >
+                {transcribing ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : recording ? (
+                  <Square className="size-3.5 fill-current" />
+                ) : (
+                  <Mic className="size-4" />
+                )}
+              </button>
+              {recording && (
+                <button
+                  type="button"
+                  aria-label="取消录音"
+                  title="取消录音并丢弃本次音频"
+                  onClick={cancelRecording}
+                  className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-[10px] text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-rose-600 dark:hover:bg-zinc-800 dark:hover:text-rose-300"
+                >
+                  <X className="size-4" />
+                </button>
+              )}
               <div className="min-w-0 flex-1">
+                {transcribing && (
+                  <div className="mb-1.5 flex items-center gap-1.5 px-1 text-[12px] text-teal-700 dark:text-teal-300">
+                    <Loader2 className="size-3 animate-spin" />
+                    正在把录音转成文字，请稍候…
+                  </div>
+                )}
                 {pendingFiles.length > 0 && (
                   <div className="mb-1.5 flex flex-wrap gap-1.5 px-1">
                     {pendingFiles.map((file, index) => (
@@ -1459,7 +1900,7 @@ export function WebChatView({
                   }}
                   rows={1}
                   aria-label="给栞汐发消息"
-                  placeholder={effectiveChatPrefix ? `发送 ${effectiveChatPrefix} 内容 来唤醒栞汐` : '给栞汐发消息… 支持拖拽或粘贴数据文件'}
+                  placeholder={composerPlaceholder}
                   className="max-h-[140px] min-h-[38px] w-full resize-none bg-transparent px-2.5 py-2 text-[13px] leading-relaxed text-zinc-900 outline-none placeholder:text-zinc-400 disabled:opacity-50 dark:text-zinc-100"
                 />
               </div>
@@ -1467,7 +1908,7 @@ export function WebChatView({
                 <button
                   type="button"
                   onClick={() => void abortActiveTurn()}
-                  disabled={aborting}
+                  disabled={aborting || !streamTurnRef.current}
                   className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[10px] border border-rose-300 bg-rose-50 px-3.5 text-[13px] font-medium text-rose-700 transition-colors hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-rose-800/80 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-950/70"
                 >
                   {aborting ? <Loader2 className="size-3.5 animate-spin" /> : <Square className="size-3.5 fill-current" />}
@@ -1477,7 +1918,7 @@ export function WebChatView({
                 <button
                   type="button"
                   onClick={() => void send()}
-                  disabled={authDisabled || (!draft.trim() && pendingFiles.length === 0) || sending}
+                  disabled={authDisabled || (!draft.trim() && pendingFiles.length === 0) || sending || recording || transcribing}
                   className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#0f766e] px-4 text-[13px] font-medium text-white transition-colors hover:bg-[#115e59] disabled:cursor-not-allowed disabled:opacity-40 dark:bg-[#38b2ac] dark:text-[#051d1c] dark:hover:bg-[#4fd1c5]"
                 >
                   {sending ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
@@ -1487,7 +1928,17 @@ export function WebChatView({
             </div>
             <div className="mt-1.5 flex items-center justify-between px-1 text-[12px] text-zinc-400">
               <span className="inline-flex items-center gap-1">
-                {draftLooksSandbox ? (
+                {recording ? (
+                  <>
+                    <span className="size-1.5 animate-pulse rounded-full bg-rose-500" />
+                    <span className="text-rose-600 dark:text-rose-300">正在录音，点击停止后转写，不会自动发送</span>
+                  </>
+                ) : transcribing ? (
+                  <>
+                    <Loader2 className="size-3 animate-spin text-teal-500" />
+                    <span className="text-teal-700 dark:text-teal-300">语音转写中，完成后会填入输入框</span>
+                  </>
+                ) : draftLooksSandbox ? (
                   <>
                     <Sparkles className="size-3 text-teal-500" />
                     <span className="text-teal-700 dark:text-teal-300">已识别到绘图/脚本需求，将自动调用隔离沙箱并返回产物</span>
@@ -1503,8 +1954,8 @@ export function WebChatView({
       </section>
 
       <ArtifactDrawer
-        open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
+        open={activePanel === 'artifacts'}
+        onClose={() => setActivePanel(null)}
         artifacts={artifacts}
         sessionId={activeId}
         width={drawerWidth}

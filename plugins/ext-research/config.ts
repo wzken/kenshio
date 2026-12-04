@@ -1,4 +1,4 @@
-import type { ModelSlotValue, PluginConfigSchema } from '#kenshio/sdk';
+import { normalizeNoProxy, type ModelSlotValue, type PluginConfigSchema } from '#kenshio/sdk';
 import { normalizeBaseUrl, normalizeKeys, type ServiceRuntimeConfig } from './providers.ts';
 import { parseCaps, parsePriceOverrides, SERVICE_IDS, type ServiceId } from './budget.ts';
 import { DEFAULT_ORDERS, parseOrder, type Lane } from './router.ts';
@@ -24,6 +24,8 @@ export interface ResearchSettings {
   callLogDays: number;
   guideEnabled: boolean;
   adminOnly: boolean;
+  httpProxy: string;
+  noProxy: string[];
   /** 测试注入。 */
   fetchImpl?: typeof fetch;
 }
@@ -85,6 +87,8 @@ export function normalizeSettings(config: Record<string, unknown> = {}): Researc
     callLogDays: num(config.callLogDays, 14, 1, 90),
     guideEnabled: config.guideEnabled !== false,
     adminOnly: config.adminOnly === true,
+    httpProxy: text(config.httpProxy),
+    noProxy: normalizeNoProxy(config.noProxy),
     ...(config.fetchImpl ? { fetchImpl: config.fetchImpl as typeof fetch } : {}),
   };
 }

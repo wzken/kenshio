@@ -18,12 +18,12 @@ const APPROVAL_REQUEST_ID_RE = /^(?:apr|cfg)-[a-f0-9]{6,16}$/;
 const STUDIO_ROUTES: Readonly<Record<string, readonly string[]>> = {
   overview: ['dashboard', 'approvals'],
   chat: ['webchat'],
-  config: ['ai', 'platforms', 'access', 'sessions', 'raw-json'],
+  config: ['ai', 'platforms', 'access', 'system', 'raw-json'],
   models: ['providers', 'routing', 'embedding', 'catalog'],
   cognitive: ['space', 'wm', 'flow', 'media'],
   extensions: ['installed', 'skills', 'mcp', 'commands', 'mcp-skills'],
   observability: ['stats', 'logs', 'trace'],
-  system: ['general', 'security', 'maintenance', 'storage'],
+  system: ['general', 'security', 'maintenance'],
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {

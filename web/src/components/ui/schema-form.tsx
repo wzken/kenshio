@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { X } from 'lucide-react';
+import { RotateCw, X } from 'lucide-react';
 import { api, cn } from '../../lib/utils';
 import type { ModelsPayload, PluginConfigSchema, SchemaField } from '../../types';
 import { Button, Input, PasswordInput, Slider, Switch, Textarea, TooltipHint } from './primitives';
@@ -31,6 +31,54 @@ function StringListField({ value, label, onChange }: {
       onBlur={() => setEdit(undefined)}
       className="text-[13px] font-mono"
     />
+  );
+}
+
+function JsonField({ value, label, onChange }: {
+  value: unknown;
+  label: string;
+  onChange: (next: unknown) => void;
+}) {
+  const formatted = React.useMemo(() => JSON.stringify(value ?? null, null, 2), [value]);
+  const [draft, setDraft] = React.useState(formatted);
+  const [error, setError] = React.useState('');
+  const lastEmitted = React.useRef<unknown>(value);
+
+  React.useEffect(() => {
+    if (JSON.stringify(value) === JSON.stringify(lastEmitted.current)) return;
+    lastEmitted.current = value;
+    setDraft(formatted);
+    setError('');
+  }, [formatted, value]);
+
+  return (
+    <div className="space-y-1.5">
+      <Textarea
+        rows={6}
+        aria-label={label}
+        spellCheck={false}
+        value={draft}
+        onChange={(event) => {
+          const text = event.target.value;
+          setDraft(text);
+          try {
+            const parsed: unknown = JSON.parse(text);
+            lastEmitted.current = parsed;
+            setError('');
+            onChange(parsed);
+          } catch (err) {
+            setError(err instanceof Error ? err.message : 'JSON 格式无效');
+          }
+        }}
+        onBlur={() => {
+          if (!error) setDraft(JSON.stringify(lastEmitted.current ?? null, null, 2));
+        }}
+        className="text-[13px] font-mono"
+      />
+      {error
+        ? <p className="text-[12px] text-red-600 dark:text-red-400">JSON 格式无效：{error}</p>
+        : <p className="text-[12px] text-zinc-400">支持对象、数组与标量；只有合法 JSON 才会写入配置。</p>}
+    </div>
   );
 }
 
@@ -251,6 +299,15 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
       </>
     );
   };
+  const restartBadge = (field: SchemaField) => field.requiresRestart === true ? (
+    <span
+      className="inline-flex items-center gap-0.5 rounded border border-amber-300/70 bg-amber-50 px-1 py-0.5 text-[10.5px] font-medium text-amber-700 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-300"
+      title="修改此字段后需要重启 Kenshio 才会生效"
+    >
+      <RotateCw className="size-2.5" />
+      需重启
+    </span>
+  ) : null;
   const updateField = (key: string, nextVal: unknown) => {
     onChange({ ...value, [key]: nextVal });
   };
@@ -272,6 +329,7 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
           <div className="space-y-0.5 min-w-0">
             <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
               <span>{highlight(String(field.label ?? ''))}</span>
+              {restartBadge(field)}
               <span
                 className={cn(
                   'rounded bg-black/[0.04] px-1 py-0.5 font-mono text-[11px] text-zinc-400 transition-opacity dark:bg-white/[0.06] dark:text-zinc-500',
@@ -296,6 +354,7 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
         <div className="flex items-center justify-between gap-2">
           <label className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-slate-800 dark:text-slate-200">
             <span>{highlight(String(field.label ?? ''))}</span>
+            {restartBadge(field)}
             <span
               className={cn(
                 'rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] font-normal text-slate-400 transition-opacity dark:bg-slate-800/80 dark:text-slate-500',
@@ -314,6 +373,12 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
             value={typeof val === 'string' ? val : ''}
             onChange={(e) => updateField(key, e.target.value)}
             className="text-[13px]"
+          />
+        ) : field.type === 'json' ? (
+          <JsonField
+            value={val}
+            label={field.label}
+            onChange={(next) => updateField(key, next)}
           />
         ) : field.type === 'string[]' ? (
           <StringListField value={val} label={field.label} onChange={(next) => updateField(key, next)} />
@@ -426,9 +491,34 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
                 <span className="h-px flex-1 bg-black/[0.06] dark:bg-white/[0.07]" />
               </div>
             )}
-            <div className={fieldsClassName}>
-              {items.map(([key, field]) => renderField(key, field))}
-            </div>
+            {(() => {
+              const basic = items.filter(([, field]) => field.advanced !== true);
+              const advanced = items.filter(([, field]) => field.advanced === true);
+              return (
+                <>
+                  {basic.length > 0 && (
+                    <div className={fieldsClassName}>
+                      {basic.map(([key, field]) => renderField(key, field))}
+                    </div>
+                  )}
+                  {advanced.length > 0 && (
+                    <details
+                      open={term ? true : undefined}
+                      data-schema-advanced="true"
+                      className="mt-2 rounded-xl border border-black/[0.07] px-3 py-2 dark:border-white/[0.08]"
+                    >
+                      <summary className="cursor-pointer select-none text-[12px] font-medium text-zinc-500 dark:text-zinc-400">
+                        高级设置（{advanced.length}）
+                        {term && <span className="ml-1.5 text-[11px] font-normal text-amber-600 dark:text-amber-400">搜索匹配已展开</span>}
+                      </summary>
+                      <div className={cn('mt-2', fieldsClassName)}>
+                        {advanced.map(([key, field]) => renderField(key, field))}
+                      </div>
+                    </details>
+                  )}
+                </>
+              );
+            })()}
           </section>
         ))
       )}

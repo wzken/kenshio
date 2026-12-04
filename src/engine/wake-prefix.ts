@@ -36,17 +36,19 @@ export function matchChatWakePrefix(
   botUid?: string,
 ): { matched: boolean; strippedText: string } {
   const chatPrefix = chatWakePrefix?.trim();
-  if (chatPrefix) {
-    const input = stripLeadingBotMention(text, botUid).trimStart();
-    const needsBoundary = /[A-Za-z0-9]$/.test(chatPrefix);
-    for (const prefix of normalizeWakePrefixes(wakePrefixes)) {
-      const combined = prefix + chatPrefix;
-      if (!input.startsWith(combined)) continue;
-      const rest = input.slice(combined.length);
-      // An underscore continues an ASCII identifier, even though it is punctuation in Unicode.
-      if (needsBoundary && rest && !/^(?!_)[\s\p{Script=Han}\p{Punctuation}]/u.test(rest)) continue;
-      return { matched: true, strippedText: rest.trim() };
-    }
+  if (!chatPrefix) {
+    const match = matchCommandPrefix(stripLeadingBotMention(text, botUid), wakePrefixes);
+    return match ? { matched: true, strippedText: match.rest.trim() } : { matched: false, strippedText: text };
+  }
+  const input = stripLeadingBotMention(text, botUid).trimStart();
+  const needsBoundary = /[A-Za-z0-9]$/.test(chatPrefix);
+  for (const prefix of normalizeWakePrefixes(wakePrefixes)) {
+    const combined = prefix + chatPrefix;
+    if (!input.startsWith(combined)) continue;
+    const rest = input.slice(combined.length);
+    // An underscore continues an ASCII identifier, even though it is punctuation in Unicode.
+    if (needsBoundary && rest && !/^(?!_)[\s\p{Script=Han}\p{Punctuation}]/u.test(rest)) continue;
+    return { matched: true, strippedText: rest.trim() };
   }
   return { matched: false, strippedText: text };
 }

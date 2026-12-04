@@ -14,22 +14,32 @@ import type {
  */
 
 export interface ReferenceLimits {
-  /** 顶层算第 1 层；默认 2。 */
+  /** 消息组件链深度上限；默认 4。 */
+  maxChainDepth: number;
+  /** 合并转发顶层算第 1 层；默认 6。 */
   maxForwardDepth: number;
+  /** 单次最多拉取/展开的合并转发节点；默认 32。 */
   maxForwardNodes: number;
+  /** 注入模型的引用图片上限；默认 20。 */
+  maxImages: number;
   maxExpandedChars: number;
   /** 单次拉取上限；默认 3s。 */
   perFetchTimeoutMs: number;
   /** 整体预算；默认 5s。 */
   overallTimeoutMs: number;
+  /** 拉取失败时是否写 warn；默认 false（AstrBot 对齐）。 */
+  warnOnActionFailure: boolean;
 }
 
 export const DEFAULT_REFERENCE_LIMITS: ReferenceLimits = {
-  maxForwardDepth: 2,
-  maxForwardNodes: 20,
+  maxChainDepth: 4,
+  maxForwardDepth: 6,
+  maxForwardNodes: 32,
+  maxImages: 20,
   maxExpandedChars: 4000,
   perFetchTimeoutMs: 3000,
   overallTimeoutMs: 5000,
+  warnOnActionFailure: false,
 };
 
 export interface ReferenceExpandInput {
@@ -46,7 +56,7 @@ export interface ReferenceExpandInput {
 
 export interface ReferenceExpansion {
   readonly text: string;
-  /** 已解析出的引用/转发图片 URL；最多 3 张，供 TurnRunner 透传 vision 续轮。 */
+  /** 已解析出的引用/转发图片 URL；按运行时上限裁剪，供 TurnRunner 透传 vision 续轮。 */
   readonly images: readonly string[];
 }
 
@@ -57,7 +67,6 @@ const DEEPER_OMITTED = '[更深层合并转发已省略]';
 const CYCLE_OMITTED = '[循环合并转发已省略]';
 const NODE_LIMIT = (remaining: number): string => `[合并转发节点数已达上限，剩余 ${remaining} 条已省略]`;
 const SPOOFED_TAG_RE = /<\/?\s*(?:qq_verified_components|qq_message_id)\b[^>]*>/gi;
-const MAX_REFERENCE_IMAGES = 3;
 
 /** 引用/转发原文同样可能携带用户手打的伪造标签：展开后必须与正文同一清洗边界。 */
 function stripSpoofedTags(value: string): string {
@@ -71,13 +80,16 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
   return Math.max(min, Math.min(max, Math.floor(parsed)));
 }
 
-function normalizeLimits(input?: Partial<ReferenceLimits>): ReferenceLimits {
+export function normalizeReferenceLimits(input?: Partial<ReferenceLimits>): ReferenceLimits {
   return {
-    maxForwardDepth: clampInt(input?.maxForwardDepth, DEFAULT_REFERENCE_LIMITS.maxForwardDepth, 1, 4),
+    maxChainDepth: clampInt(input?.maxChainDepth, DEFAULT_REFERENCE_LIMITS.maxChainDepth, 1, 8),
+    maxForwardDepth: clampInt(input?.maxForwardDepth, DEFAULT_REFERENCE_LIMITS.maxForwardDepth, 1, 8),
     maxForwardNodes: clampInt(input?.maxForwardNodes, DEFAULT_REFERENCE_LIMITS.maxForwardNodes, 1, 100),
+    maxImages: clampInt(input?.maxImages, DEFAULT_REFERENCE_LIMITS.maxImages, 0, 100),
     maxExpandedChars: clampInt(input?.maxExpandedChars, DEFAULT_REFERENCE_LIMITS.maxExpandedChars, 100, 20_000),
     perFetchTimeoutMs: clampInt(input?.perFetchTimeoutMs, DEFAULT_REFERENCE_LIMITS.perFetchTimeoutMs, 50, 10_000),
     overallTimeoutMs: clampInt(input?.overallTimeoutMs, DEFAULT_REFERENCE_LIMITS.overallTimeoutMs, 50, 30_000),
+    warnOnActionFailure: input?.warnOnActionFailure === true,
   };
 }
 
@@ -234,7 +246,7 @@ function timeoutPromise<T>(task: Promise<T>, ms: number): Promise<T | undefined>
     timer = setTimeout(() => resolve(undefined), ms);
     timer.unref?.();
   });
-  return Promise.race([task.catch(() => undefined), timeout]).finally(() => {
+  return Promise.race([task, timeout]).finally(() => {
     if (timer) clearTimeout(timer);
   });
 }
@@ -244,7 +256,10 @@ export async function expandMessageReferences(input: ReferenceExpandInput): Prom
   const forwardIds = [...new Set((input.forwardIds ?? []).map((id) => String(id).trim()).filter(Boolean))];
   if ((!replyToId && forwardIds.length === 0) || !platform || !adapterId) return { text: '', images: [] };
 
-  const limits = normalizeLimits(input.limits);
+  const limits = normalizeReferenceLimits(input.limits);
+  const warnFailure = (message: string, error: unknown): void => {
+    if (limits.warnOnActionFailure) input.log?.warn(message, error);
+  };
   const deadline = Date.now() + limits.overallTimeoutMs;
   const controller = new AbortController();
   const onAbort = (): void => controller.abort(input.signal?.reason);
@@ -268,7 +283,7 @@ export async function expandMessageReferences(input: ReferenceExpandInput): Prom
         const item = candidate.trim();
         return Boolean(item) && !httpUrlOf(item);
       });
-    const limit = Math.max(0, MAX_REFERENCE_IMAGES - (hasPendingImageAction ? 1 : 0));
+    const limit = Math.max(0, limits.maxImages - (hasPendingImageAction ? 1 : 0));
     for (const candidate of candidates ?? []) {
       if (images.length >= limit) return;
       const url = httpUrlOf(candidate);
@@ -281,7 +296,7 @@ export async function expandMessageReferences(input: ReferenceExpandInput): Prom
 
   /** 仅当解析结果里出现非 http 的图片标识时，按需调一次 get_image；绝不提前跑重型动作。 */
   const resolveImageRefs = async (candidates: readonly string[] | undefined): Promise<void> => {
-    if (imageActionTried || images.length >= MAX_REFERENCE_IMAGES) return;
+    if (imageActionTried || images.length >= limits.maxImages) return;
     const pending = (candidates ?? [])
       .map((item) => item.trim())
       .filter((item) => item && !httpUrlOf(item));
@@ -293,12 +308,12 @@ export async function expandMessageReferences(input: ReferenceExpandInput): Prom
         Math.max(1, Math.min(limits.perFetchTimeoutMs, deadline - Date.now())),
       );
       const url = imageUrlFromAction(resolved);
-      if (url && !imageSeen.has(url) && images.length < MAX_REFERENCE_IMAGES) {
+      if (url && !imageSeen.has(url) && images.length < limits.maxImages) {
         imageSeen.add(url);
         images.push(url);
       }
     } catch (error) {
-      input.log?.warn('引用图片解析失败（已降级）', error);
+      warnFailure('引用图片解析失败（已降级）', error);
     }
   };
 
@@ -330,7 +345,7 @@ export async function expandMessageReferences(input: ReferenceExpandInput): Prom
           Math.max(1, Math.min(limits.perFetchTimeoutMs, deadline - Date.now())),
         );
       } catch (error) {
-        input.log?.warn('引用消息展开失败（已降级）', error);
+        warnFailure('引用消息展开失败（已降级）', error);
       }
       append(reply ? replyLine(reply) : UNAVAILABLE_REPLY);
       if (reply) {
@@ -365,7 +380,7 @@ export async function expandMessageReferences(input: ReferenceExpandInput): Prom
           Math.max(1, Math.min(limits.perFetchTimeoutMs, deadline - Date.now())),
         );
       } catch (error) {
-        input.log?.warn('合并转发展开失败（已降级）', error);
+        warnFailure('合并转发展开失败（已降级）', error);
       }
       if (!nodes || nodes.length === 0) {
         const fallback = extractMultimsgSummary(input.raw);

@@ -1,6 +1,11 @@
 import type { ChatFinishReason, ChatResult, LlmUsage, ModelTaskRole } from '../../contracts.ts';
 import { createIdleWatchdog } from '../../engine/timeout.ts';
-import { inferModelCatalogEntry, type EndpointConfig, type ModelCatalogEntry } from './catalog.ts';
+import {
+  capabilityOverridesFromMeta,
+  inferModelCatalogEntry,
+  type EndpointConfig,
+  type ModelCatalogEntry,
+} from './catalog.ts';
 import {
   closeStreamReader,
   describeUpstreamError,
@@ -16,6 +21,7 @@ import {
   withStreamContext,
   type OpenAiChatCallOptions,
 } from './openai-driver.ts';
+import { endpointSecretValues } from './redaction.ts';
 import type { OpenAiWireMessage } from './sanitize.ts';
 
 export type GeminiPart =
@@ -201,6 +207,7 @@ function consumeGeminiChunk(
   chunk: Record<string, unknown>,
   state: GeminiParseState,
   onDelta?: (delta: { text?: string; reasoning?: string }) => void,
+  secrets: readonly string[] = [],
 ): void {
   if (chunk.usageMetadata && typeof chunk.usageMetadata === 'object') {
     state.rawUsage = chunk.usageMetadata as Record<string, unknown>;
@@ -211,6 +218,7 @@ function consumeGeminiChunk(
       message,
       streamErrorCode(message),
       state.sawEffectiveFrame,
+      { secrets },
     );
   }
 
@@ -223,6 +231,7 @@ function consumeGeminiChunk(
       `Gemini blocked the prompt (blockReason: ${blockReason}${typeof blockMessage === 'string' && blockMessage ? `: ${blockMessage}` : ''})`,
       LLM_ERROR_CODES.CONTENT_FILTER,
       state.sawEffectiveFrame,
+      { secrets },
     );
   }
 
@@ -263,12 +272,14 @@ function consumeGeminiChunk(
       `Gemini stopped generating (finishReason: ${finishReason})`,
       LLM_ERROR_CODES.CONTENT_FILTER,
       state.sawEffectiveFrame,
+      { secrets },
     );
   }
 }
 
 export async function callGeminiChat(opts: OpenAiChatCallOptions): Promise<ChatResult> {
   const startedAt = Date.now();
+  const secrets = endpointSecretValues(opts.endpoint);
   const base = resolveGeminiBase(opts.endpoint.baseUrl);
   const modelName = opts.modelId.replace(/^models\//i, '').trim();
   const isStream = Boolean(opts.onDelta);
@@ -279,12 +290,13 @@ export async function callGeminiChat(opts: OpenAiChatCallOptions): Promise<ChatR
     headers: buildGeminiHeaders(opts.endpoint, true),
     body: JSON.stringify(buildGeminiPayload(opts)),
     signal: opts.signal,
-  });
+  }, secrets);
   if (!resp.ok) {
     throw new HttpStatusError(
       resp.status,
       await resp.text().catch(() => ''),
       resp.headers.get('retry-after'),
+      secrets,
     );
   }
 
@@ -308,13 +320,13 @@ export async function callGeminiChat(opts: OpenAiChatCallOptions): Promise<ChatR
       } catch {
         return;
       }
-      consumeGeminiChunk(parsed, state, opts.onDelta);
+      consumeGeminiChunk(parsed, state, opts.onDelta, secrets);
     };
     const readNext = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
       try {
         return await idle.raceNext(reader.read());
       } catch (error) {
-        throw withStreamContext(error, state.sawEffectiveFrame, LLM_ERROR_CODES.TRANSPORT);
+        throw withStreamContext(error, state.sawEffectiveFrame, LLM_ERROR_CODES.TRANSPORT, secrets);
       }
     };
     let completed = false;
@@ -337,13 +349,13 @@ export async function callGeminiChat(opts: OpenAiChatCallOptions): Promise<ChatR
         handleLine(buffer);
       }
     } catch (error) {
-      throw withStreamContext(error, state.sawEffectiveFrame, LLM_ERROR_CODES.UNKNOWN);
+      throw withStreamContext(error, state.sawEffectiveFrame, LLM_ERROR_CODES.UNKNOWN, secrets);
     } finally {
       await closeStreamReader(reader, completed);
       idle.dispose();
     }
   } else {
-    consumeGeminiChunk((await resp.json()) as Record<string, unknown>, state, opts.onDelta);
+    consumeGeminiChunk((await resp.json()) as Record<string, unknown>, state, opts.onDelta, secrets);
   }
 
   const finishReason =
@@ -354,6 +366,7 @@ export async function callGeminiChat(opts: OpenAiChatCallOptions): Promise<ChatR
       'Gemini response produced no usable content after length truncation',
       LLM_ERROR_CODES.UNKNOWN,
       true,
+      { secrets },
     );
   }
   return {
@@ -373,6 +386,7 @@ export async function callGeminiEmbed(params: {
   signal?: AbortSignal; fetchImpl: typeof fetch;
 }): Promise<Float32Array[]> {
   if (params.inputs.length === 0) return [];
+  const secrets = endpointSecretValues(params.endpoint);
   const base = resolveGeminiBase(params.endpoint.baseUrl);
   const modelName = params.modelId.replace(/^models\//i, '').trim();
   const fullModel = `models/${modelName}`;
@@ -388,13 +402,20 @@ export async function callGeminiEmbed(params: {
 
   const isSingle = params.inputs.length === 1;
   const url = `${base}/models/${encodeURIComponent(modelName)}:${isSingle ? 'embedContent' : 'batchEmbedContents'}`;
-  const resp = await params.fetchImpl(url, {
+  const resp = await fetchUpstream(params.fetchImpl, url, {
     method: 'POST',
     headers: buildGeminiHeaders(params.endpoint, true),
     body: JSON.stringify(isSingle ? buildReq(params.inputs[0]) : { requests: params.inputs.map(buildReq) }),
     signal: params.signal,
-  });
-  if (!resp.ok) throw new HttpStatusError(resp.status, await resp.text().catch(() => ''));
+  }, secrets);
+  if (!resp.ok) {
+    throw new HttpStatusError(
+      resp.status,
+      await resp.text().catch(() => ''),
+      undefined,
+      secrets,
+    );
+  }
 
   const json = (await resp.json()) as { embedding?: { values?: number[] }; embeddings?: Array<{ values?: number[] }> };
   const rawVectors = isSingle
@@ -435,16 +456,39 @@ export async function discoverGeminiModels(
       const canGenerate =
         methods.length > 0 ? methods.includes('generateContent') : !baseEntry.capabilities.embedding;
       const canEmbed = methods.includes('embedContent') || methods.includes('batchEmbedContents');
+      const upstream = capabilityOverridesFromMeta(item);
+      const capabilities = { ...baseEntry.capabilities };
+      if (upstream.vision !== undefined) capabilities.vision = upstream.vision;
+      else capabilities.vision = canGenerate && capabilities.vision;
+      if (upstream.tools !== undefined) capabilities.tools = upstream.tools;
+      else capabilities.tools = canGenerate;
+      if (upstream.jsonMode !== undefined) capabilities.jsonMode = upstream.jsonMode;
+      else capabilities.jsonMode = canGenerate;
+      if (upstream.reasoning !== undefined) {
+        capabilities.reasoning = upstream.reasoning;
+      } else {
+        capabilities.reasoning =
+          canGenerate &&
+          (capabilities.reasoning || item.thinking === true || /thinking/i.test(modelId));
+      }
+      if (upstream.embedding !== undefined) capabilities.embedding = upstream.embedding;
+      else capabilities.embedding = canEmbed || capabilities.embedding;
+      if (upstream.decision !== undefined) {
+        capabilities.decision = upstream.decision;
+      } else {
+        capabilities.decision =
+          methods.some((m) => /decide|decision/i.test(m)) ||
+          capabilities.decision === true;
+      }
       entries.push({
         ...baseEntry,
-        contextWindow: typeof item.inputTokenLimit === 'number' ? item.inputTokenLimit : baseEntry.contextWindow,
         capabilities: {
-          vision: canGenerate ? baseEntry.capabilities.vision || /gemini/i.test(modelId) : false,
-          tools: canGenerate,
-          jsonMode: canGenerate,
-          reasoning: canGenerate && (baseEntry.capabilities.reasoning || item.thinking === true || /thinking/i.test(modelId)),
-          embedding: canEmbed || baseEntry.capabilities.embedding,
-          decision: methods.some((m) => /decide|decision/i.test(m)) || baseEntry.capabilities.decision === true,
+          vision: capabilities.vision,
+          tools: capabilities.tools,
+          jsonMode: capabilities.jsonMode,
+          reasoning: capabilities.reasoning,
+          embedding: capabilities.embedding,
+          decision: capabilities.decision,
         },
       });
     }

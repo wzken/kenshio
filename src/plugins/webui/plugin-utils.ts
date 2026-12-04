@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { pluginIdOfSafeFile } from './plugin-targets.ts';
 import { pathToFileURL } from 'node:url';
 import type { Context, PluginConfigSchema, PluginManifest } from '../../contracts.ts';
@@ -15,7 +16,44 @@ export interface CorePluginMeta {
   name: string;
   schema?: PluginConfigSchema;
   /** 保存后可在当前进程安全替换的配置；缺省表示需要整机重启。 */
-  hotReload?: (config: Record<string, unknown>) => void;
+  hotReload?: (config: Record<string, unknown>) => void | Promise<void>;
+  getStatus?: () => { status: 'running' } | { status: 'failed'; error: string };
+}
+
+export class CoreConfigActivationError extends Error {
+  readonly restored: boolean;
+
+  constructor(message: string, restored = false) {
+    super(message);
+    this.restored = restored;
+  }
+}
+
+export async function disposePluginFiber(fiber: Context['fiber']): Promise<void> {
+  let cleanupError: Error | undefined;
+  const target = fiber.ctx.fiber;
+  const removeExporter = target.ctx.root.logger.exporter({
+    export(message) {
+      if (message.type !== 'error' || cleanupError) return;
+      let owner = message.fiber?.deref();
+      while (owner) {
+        if (owner === target) {
+          const cause: unknown = message.args[0];
+          cleanupError = cause instanceof Error ? cause : new Error(String(cause));
+          break;
+        }
+        const parent = owner.parent.fiber;
+        if (parent === owner) break;
+        owner = parent;
+      }
+    },
+  });
+  try {
+    await fiber.dispose();
+    if (cleanupError) throw cleanupError;
+  } finally {
+    await removeExporter();
+  }
 }
 
 export interface DetailedPluginInfo {
@@ -60,7 +98,8 @@ export interface ManagedUserPlugin {
   status: 'running' | 'failed' | 'disabled';
   error?: string;
   schema?: PluginConfigSchema;
-  fiber?: { dispose(): Promise<void> | void };
+  fiber?: Context['fiber'];
+  disposalError?: string;
 }
 
 export function normalizePluginModule(mod: RawPluginModule, fallbackName: string) {
@@ -238,6 +277,21 @@ export function filterConfigBySchema(
   return out;
 }
 
+/** 只比较标了 `requiresRestart` 的字段；缺失值先按 schema 默认值补齐。 */
+export function configChangesRequireRestart(
+  schema: PluginConfigSchema | undefined,
+  previous: Record<string, unknown> | undefined,
+  next: Record<string, unknown> | undefined,
+): boolean {
+  if (!schema) return false;
+  const before = fillSchemaDefaults(schema, previous);
+  const after = fillSchemaDefaults(schema, next);
+  for (const [key, field] of Object.entries(schema.fields)) {
+    if (field.requiresRestart === true && !isDeepStrictEqual(before[key], after[key])) return true;
+  }
+  return false;
+}
+
 /**
  * 目录快照完成标记（F3）：目录快照先完整拷到 `<ts>.partial/`，写入本标记后再 `rename`
  * 成正式目录；列表只认带标记的目录。半拷贝残骸（进程被杀/磁盘满）永远不会被当成可用版本。
@@ -285,8 +339,9 @@ export function createPluginSnapshot(
   pluginsDir: string,
   historyDir: string,
   safeFile: string,
+  srcPath = path.join(pluginsDir, safeFile),
+  protectedRevision?: string,
 ): string {
-  const srcPath = path.join(pluginsDir, safeFile);
   if (!fs.existsSync(srcPath)) {
     throw new Error(`Cannot snapshot missing plugin "${safeFile}"`);
   }
@@ -342,7 +397,7 @@ export function createPluginSnapshot(
   }
   // 快照保留策略：每个插件只保留最新 10 份，避免长期演进把 data/plugin-history 撑爆
   // （2GB 容器 + 目录插件整目录 cpSync，旧版本累积很快）。
-  prunePluginSnapshots(historyDir, safeFile, MAX_PLUGIN_SNAPSHOTS);
+  prunePluginSnapshots(historyDir, safeFile, MAX_PLUGIN_SNAPSHOTS, protectedRevision);
   return ts;
 }
 
@@ -350,7 +405,7 @@ export function createPluginSnapshot(
 export const MAX_PLUGIN_SNAPSHOTS = 10;
 
 /** 删除超出保留份数的旧快照（含崩溃残留的 `.partial`）；失败只忽略，不影响本次快照。 */
-function prunePluginSnapshots(historyDir: string, safeFile: string, keep: number): void {
+function prunePluginSnapshots(historyDir: string, safeFile: string, keep: number, protectedRevision?: string): void {
   if (!Number.isFinite(keep) || keep <= 0) return;
   const pluginId = pluginIdOfSafeFile(safeFile);
   const dir = path.join(historyDir, pluginId);
@@ -366,6 +421,7 @@ function prunePluginSnapshots(historyDir: string, safeFile: string, keep: number
   }
   const snapshots = listPluginSnapshots(historyDir, safeFile);
   for (const stale of snapshots.slice(keep)) {
+    if (stale === protectedRevision) continue;
     const asDir = path.join(dir, stale);
     const asFile = path.join(dir, `${stale}.ts`);
     try {
@@ -383,8 +439,17 @@ export function restorePluginSnapshot(
   safeFile: string,
   ts?: string,
 ): string {
+  const staged = preparePluginSnapshotRestore(pluginsDir, historyDir, safeFile, ts);
+  try {
+    staged.restore();
+    return staged.revision;
+  } finally {
+    staged.dispose();
+  }
+}
+
+export function resolvePluginSnapshot(historyDir: string, safeFile: string, ts?: string) {
   const pluginId = pluginIdOfSafeFile(safeFile);
-  const isDir = safeFile.endsWith('/index.ts');
   const dir = path.join(historyDir, pluginId);
   const snaps = listPluginSnapshots(historyDir, safeFile);
   if (snaps.length === 0) {
@@ -394,63 +459,61 @@ export function restorePluginSnapshot(
   if (!snaps.includes(targetTs)) {
     throw new SnapshotNotFoundError(`Snapshot "${ts}" not found for "${safeFile}"`);
   }
-  if (isDir) {
-    const source = path.join(dir, targetTs);
-    const targetDir = path.dirname(path.join(pluginsDir, safeFile));
-    // 先 rename 现目录为隐藏备份（`.` 开头不会被插件发现器扫描），失败可原样恢复；
-    // 绝不再"先 rm 再 cp"——那样拷贝失败会让插件目录直接消失。
-    let backupDir: string | undefined;
-    if (fs.existsSync(targetDir)) {
-      backupDir = path.join(
-        pluginsDir,
-        `.${path.basename(targetDir)}.rollback-bak-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-      );
-      fs.renameSync(targetDir, backupDir);
-    }
-    try {
-      fs.mkdirSync(targetDir, { recursive: true });
-      fs.cpSync(source, targetDir, {
+  const entry = safeFile.endsWith('/index.ts') ? path.join(dir, targetTs, 'index.ts') : path.join(dir, `${targetTs}.ts`);
+  return { revision: targetTs, entry };
+}
+
+export function preparePluginSnapshotRestore(pluginsDir: string, historyDir: string, safeFile: string, ts?: string) {
+  const { revision, entry } = resolvePluginSnapshot(historyDir, safeFile, ts);
+  const isDir = safeFile.endsWith('/index.ts');
+  const target = isDir ? path.dirname(path.join(pluginsDir, safeFile)) : path.join(pluginsDir, safeFile);
+  const suffix = `${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const staging = path.join(pluginsDir, `.${path.basename(target)}.rollback-partial-${suffix}`);
+  const dispose = () => {
+    try { fs.rmSync(staging, { recursive: isDir, force: true }); } catch { /* ignore cleanup error */ }
+  };
+  try {
+    if (isDir) {
+      fs.cpSync(path.dirname(entry), staging, {
         recursive: true,
         dereference: false,
         filter: (src) =>
           path.basename(src) !== SNAPSHOT_COMPLETE_MARKER &&
           !src.includes(`${path.sep}node_modules`),
       });
-    } catch (err) {
-      try { fs.rmSync(targetDir, { recursive: true, force: true }); } catch { /* ignore */ }
-      if (backupDir) {
-        try {
-          fs.renameSync(backupDir, targetDir);
-        } catch (restoreErr) {
-          const detail = restoreErr instanceof Error ? restoreErr.message : String(restoreErr);
-          throw new Error(
-            `回滚失败且旧目录恢复失败（备份保留在 ${backupDir}）：${detail}`,
-          );
-        }
-      }
-      throw err;
+      if (!fs.statSync(path.join(staging, 'index.ts')).isFile()) throw new Error('Directory snapshot has no index.ts');
+    } else {
+      fs.copyFileSync(entry, staging);
     }
-    if (backupDir) {
-      try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch { /* 点开头残留不会被当成插件 */ }
-    }
-  } else {
-    const source = path.join(dir, `${targetTs}.ts`);
-    const targetPath = path.join(pluginsDir, safeFile);
-    const partialFile = path.join(
-      path.dirname(targetPath),
-      `.${path.basename(targetPath)}.rollback-partial-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-    );
-    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-    try {
-      // 单文件回滚同样用 tmp+rename：拷贝失败时旧版本保持原样。
-      fs.copyFileSync(source, partialFile);
-      fs.renameSync(partialFile, targetPath);
-    } catch (err) {
-      try { if (fs.existsSync(partialFile)) fs.unlinkSync(partialFile); } catch { /* ignore */ }
-      throw err;
-    }
+  } catch (error) {
+    dispose();
+    throw error;
   }
-  return targetTs;
+
+  return {
+    revision,
+    dispose,
+    restore() {
+      const backup = isDir && fs.existsSync(target)
+        ? path.join(pluginsDir, `.${path.basename(target)}.rollback-bak-${suffix}`)
+        : undefined;
+      if (backup) fs.renameSync(target, backup);
+      try {
+        fs.renameSync(staging, target);
+      } catch (error) {
+        if (!backup) throw error;
+        try {
+          fs.renameSync(backup, target);
+        } catch (restoreErr) {
+          throw new Error(`回滚失败且旧目录恢复失败（备份保留在 ${backup}）：${String(restoreErr)}`, { cause: error });
+        }
+        throw error;
+      }
+      if (backup) {
+        try { fs.rmSync(backup, { recursive: true, force: true }); } catch { /* ignore cleanup error */ }
+      }
+    },
+  };
 }
 
 /**
@@ -467,8 +530,8 @@ export async function importPluginDirectory(
   pluginsDir: string,
   id: string,
   nonce: number,
+  srcDir: string,
 ): Promise<RawPluginModule> {
-  const srcDir = path.join(pluginsDir, id);
   if (!fs.existsSync(path.join(srcDir, 'index.ts'))) {
     throw new Error(`Plugin directory "${id}" has no index.ts`);
   }
@@ -481,7 +544,7 @@ export async function importPluginDirectory(
   fs.cpSync(srcDir, destDir, {
     recursive: true,
     dereference: false,
-    filter: (src) => !src.includes(`${path.sep}node_modules${path.sep}`) && !src.endsWith(`${path.sep}node_modules`),
+    filter: (src) => path.basename(src) !== SNAPSHOT_COMPLETE_MARKER && !src.includes(`${path.sep}node_modules${path.sep}`) && !src.endsWith(`${path.sep}node_modules`),
   });
   // 清理更早的副本（同插件的旧 nonce 目录 + 超过 5 分钟的历史遗留），避免无限增长
   try {
@@ -507,28 +570,16 @@ export async function importPluginDirectory(
   return (await import(`${pathToFileURL(entryPath).href}?v=${Date.now()}_${nonce}`)) as RawPluginModule;
 }
 
-let vitestReloadSeq = 1;
-
 export async function importPluginModule(
   fullPath: string,
   nonce: number,
+  source: string,
 ): Promise<RawPluginModule> {
-  if (process.env.VITEST) {
-    const tmpPath = path.join(
-      path.dirname(fullPath),
-      `~vitest-reload-${Date.now()}-${vitestReloadSeq++}-${path.basename(fullPath)}`,
-    );
-    fs.copyFileSync(fullPath, tmpPath);
-    try {
-      return (await import(pathToFileURL(tmpPath).href)) as RawPluginModule;
-    } finally {
-      try {
-        fs.unlinkSync(tmpPath);
-      } catch {
-        // ignore cleanup error
-      }
-    }
+  const tmpPath = path.join(path.dirname(fullPath), `.load-${Date.now()}-${nonce}-${path.basename(fullPath)}`);
+  fs.copyFileSync(source, tmpPath);
+  try {
+    return (await import(pathToFileURL(tmpPath).href)) as RawPluginModule;
+  } finally {
+    try { fs.unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
   }
-  const url = `${pathToFileURL(fullPath).href}?v=${Date.now()}_${nonce}`;
-  return (await import(url)) as RawPluginModule;
 }

@@ -23,6 +23,11 @@ export interface OneBotTransportOptions {
 /** 反向 listen 失败的重试上限：端口占用等瞬时故障不能把适配器永久钉在离线状态。 */
 export const REVERSE_LISTEN_RETRY_MAX_MS = 60_000;
 
+interface Startup {
+  resolve(): void;
+  reject(error: Error): void;
+}
+
 /** 反向 listen 的指数退避：base * 2^attempt，封顶 60s（纯函数便于回归测试）。 */
 export function reverseListenRetryDelay(baseMs: number, attempt: number, maxMs = REVERSE_LISTEN_RETRY_MAX_MS): number {
   const base = Math.max(1, Math.floor(Number(baseMs)) || 1000);
@@ -51,6 +56,8 @@ export class OneBotWsTransport {
   private disposed = false;
   private activeSocket?: WebSocket;
   private connectingSocket?: WebSocket;
+  private readonly sockets = new Set<WebSocket>();
+  private disposal?: Promise<void>;
   private httpServer?: http.Server;
   private wss?: WebSocketServer;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
@@ -69,6 +76,15 @@ export class OneBotWsTransport {
     } else if (this.opts.mode === 'reverse') {
       this.startReverseServer();
     }
+  }
+
+  startConnected(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const startup = { resolve, reject };
+      if (this.opts.mode === 'reverse') this.startReverseServer(startup);
+      else if (this.opts.mode === 'forward') this.connectForward(startup);
+      else resolve();
+    });
   }
 
   get isOpen(): boolean {
@@ -114,7 +130,11 @@ export class OneBotWsTransport {
     }
   }
 
-  dispose(): void {
+  dispose(): Promise<void> {
+    return this.disposal ??= this.close();
+  }
+
+  private async close(): Promise<void> {
     this.disposed = true;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -130,33 +150,21 @@ export class OneBotWsTransport {
     }
     this.opts.onDisconnected('adapter-onebot disposed');
 
-    const pendingConnecting = this.connectingSocket;
     this.connectingSocket = undefined;
-    if (pendingConnecting) {
-      this.closeSocketQuietly(pendingConnecting, 1000, 'Plugin unloading');
-    }
-
-    const active = this.activeSocket;
     this.activeSocket = undefined;
-    if (active) {
-      this.closeSocketQuietly(active, 1000, 'Plugin unloading');
-    }
-    if (this.wss) {
-      try {
-        this.wss.close();
-      } catch {
-        // ignore
-      }
-      this.wss = undefined;
-    }
-    if (this.httpServer) {
-      try {
-        this.httpServer.close();
-      } catch {
-        // ignore
-      }
-      this.httpServer = undefined;
-    }
+    await Promise.all([
+      this.teardownReverseServer(),
+      ...Array.from(this.sockets, (ws) => new Promise<void>((resolve) => {
+        if (ws.readyState === WebSocket.CLOSED) return resolve();
+        ws.once('close', resolve);
+        ws.terminate();
+      })),
+    ]);
+  }
+
+  private trackSocket(ws: WebSocket): void {
+    this.sockets.add(ws);
+    ws.once('close', () => { this.sockets.delete(ws); });
   }
 
   private attachSocket(ws: WebSocket): void {
@@ -220,8 +228,11 @@ export class OneBotWsTransport {
     }, delay);
   }
 
-  private connectForward(): void {
-    if (this.disposed || !this.opts.wsUrl) return;
+  private connectForward(startup?: Startup): void {
+    if (this.disposed || !this.opts.wsUrl) {
+      startup?.reject(new Error('OneBot forward WebSocket URL is missing or the transport is closed'));
+      return;
+    }
     if (this.connectingSocket && this.connectingSocket.readyState === WebSocket.CONNECTING) {
       const prevConnecting = this.connectingSocket;
       this.connectingSocket = undefined;
@@ -233,10 +244,19 @@ export class OneBotWsTransport {
     }
     // handshakeTimeout 覆盖 TCP 已连但 Upgrade 被挂住的情况：没有它，正向连接会永久 CONNECTING，
     // 既不 onConnected 也不触发重连，适配器等于静默离线。
-    const ws = new WebSocket(this.opts.wsUrl, {
-      headers,
-      handshakeTimeout: this.opts.handshakeTimeoutMs ?? 10_000,
-    });
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(this.opts.wsUrl, {
+        headers,
+        handshakeTimeout: this.opts.handshakeTimeoutMs ?? 10_000,
+      });
+    } catch {
+      const error = new Error('OneBot forward WebSocket URL is invalid');
+      if (startup) startup.reject(error);
+      else throw error;
+      return;
+    }
+    this.trackSocket(ws);
     this.connectingSocket = ws;
     ws.once('open', () => {
       if (this.connectingSocket === ws) {
@@ -247,39 +267,37 @@ export class OneBotWsTransport {
         return;
       }
       this.attachSocket(ws);
+      startup?.resolve();
     });
     ws.once('error', (err) => {
       if (this.connectingSocket === ws) {
         this.connectingSocket = undefined;
         if (ws.readyState !== WebSocket.OPEN && !this.disposed) {
           // 握手阶段失败（含 handshakeTimeout）同样按 error 处理并退避重连。
-          console.error('[adapter-onebot] forward WebSocket connect error:', err.message);
-          this.scheduleReconnect();
+          if (!startup) {
+            console.error('[adapter-onebot] forward WebSocket connect error:', err.message);
+            this.scheduleReconnect();
+          }
         }
       }
+      startup?.reject(new Error('OneBot forward WebSocket handshake failed'));
     });
+    if (startup) ws.once('close', () => startup.reject(new Error('OneBot forward WebSocket closed during startup')));
   }
 
   /** 关闭当前反向服务端实例；供 dispose 与 listen 失败后的重建复用。 */
-  private teardownReverseServer(): void {
-    if (this.wss) {
-      const wss = this.wss;
-      this.wss = undefined;
-      try {
-        wss.close();
-      } catch {
-        // ignore
-      }
-    }
-    if (this.httpServer) {
-      const server = this.httpServer;
-      this.httpServer = undefined;
-      try {
-        server.close();
-      } catch {
-        // ignore
-      }
-    }
+  private async teardownReverseServer(): Promise<void> {
+    const wss = this.wss;
+    const server = this.httpServer;
+    this.wss = undefined;
+    this.httpServer = undefined;
+    await Promise.all([
+      wss && new Promise<void>((resolve) => wss.close(() => resolve())),
+      server && new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
+    ]);
   }
 
   private scheduleReverseRetry(): void {
@@ -292,15 +310,17 @@ export class OneBotWsTransport {
     this.reverseRetryTimer = setTimeout(() => {
       this.reverseRetryTimer = undefined;
       if (this.disposed) return;
-      // 重建实例而不是复用失败的 server：EADDRINUSE 后 close 再 listen 的时序不可靠。
-      this.teardownReverseServer();
-      this.startReverseServer();
+      void this.teardownReverseServer().then(() => this.startReverseServer()).catch((error) => {
+        console.error('[adapter-onebot] reverse WS retry failed:', error);
+      });
     }, delay);
   }
 
-  private startReverseServer(): void {
-    if (this.disposed) return;
-    this.teardownReverseServer();
+  private startReverseServer(startup?: Startup): void {
+    if (this.disposed) {
+      startup?.reject(new Error('OneBot reverse WebSocket transport is closed'));
+      return;
+    }
     const wss = new WebSocketServer({ noServer: true });
     this.wss = wss;
     wss.on('error', (err) => {
@@ -320,8 +340,12 @@ export class OneBotWsTransport {
       );
       this.opts.onServerError?.(err);
       // 仅「尚未监听成功」的错误走退避重启；运行期错误不替换正在工作的服务端。
-      if (!server.listening) this.scheduleReverseRetry();
+      if (!server.listening) {
+        if (startup) startup.reject(err);
+        else this.scheduleReverseRetry();
+      }
     });
+    if (startup) server.once('close', () => startup.reject(new Error('OneBot reverse WebSocket closed during startup')));
 
     server.on('upgrade', (req, socket, head) => {
       let pathname = '/';
@@ -346,6 +370,7 @@ export class OneBotWsTransport {
       }
 
       wss.handleUpgrade(req, socket, head, (ws) => {
+        this.trackSocket(ws);
         this.attachSocket(ws);
       });
     });
@@ -354,6 +379,7 @@ export class OneBotWsTransport {
       this.reverseRetryAttempt = 0;
       const addr = server.address();
       const boundPort = typeof addr === 'object' && addr ? addr.port : this.opts.reversePort;
+      startup?.resolve();
       this.opts.onReverseListening?.(boundPort);
     });
   }

@@ -9,7 +9,7 @@ import {
   Select,
   Switch,
 } from '../../components/ui/coss';
-import { cn } from '../../lib/utils';
+import { cn, formatContextWindow } from '../../lib/utils';
 import type { ModelCallParams, ModelCapabilities, ModelQuirks } from '../../types';
 import {
   CAPABILITY_METAS,
@@ -17,7 +17,12 @@ import {
   QUIRK_METAS,
   cleanParams,
 } from './format';
-import type { ModelEntryInput, ProviderSourceView, ProviderView } from './types';
+import type {
+  ModelEntryInput,
+  ModelMetadataView,
+  ProviderSourceView,
+  ProviderView,
+} from './types';
 
 interface ParamsDraft {
   temperature: string;
@@ -66,7 +71,7 @@ export interface ProviderModelDialogProps {
   defaultModelId?: string;
   provider?: ProviderView | null;
   initialCapabilities?: ModelCapabilities;
-  initialContextWindow?: number;
+  initialMetadata?: ModelMetadataView;
   saving: boolean;
   onClose: () => void;
   onSubmit: (input: ModelEntryInput) => Promise<boolean>;
@@ -88,7 +93,7 @@ export function ProviderModelDialog({
   defaultModelId = '',
   provider,
   initialCapabilities,
-  initialContextWindow,
+  initialMetadata,
   saving,
   onClose,
   onSubmit,
@@ -101,6 +106,7 @@ export function ProviderModelDialog({
   const [contextWindow, setContextWindow] = React.useState('');
   const [params, setParams] = React.useState<ParamsDraft>(() => paramsToDraft());
   const [quirks, setQuirks] = React.useState<ModelQuirks>({});
+  const [discovered, setDiscovered] = React.useState<ModelMetadataView>({});
   const [formError, setFormError] = React.useState('');
 
   React.useEffect(() => {
@@ -110,22 +116,54 @@ export function ProviderModelDialog({
       setPickedSourceId(provider.sourceId);
       setModelId(provider.model);
       setCapabilities({ ...provider.effectiveCapabilities });
-      setContextWindow(provider.contextWindow ? String(provider.contextWindow) : '');
+      setContextWindow(
+        provider.manual && provider.contextLength ? String(provider.contextLength) : '',
+      );
       setParams(paramsToDraft(provider.defaultParams));
       setQuirks({ ...provider.quirks });
+      setDiscovered({
+        ...(provider.contextLength !== undefined ? { contextLength: provider.contextLength } : {}),
+        ...(provider.maxOutputTokens !== undefined ? { maxOutputTokens: provider.maxOutputTokens } : {}),
+        ...(provider.supportedParameters !== undefined
+          ? { supportedParameters: provider.supportedParameters }
+          : {}),
+        ...(provider.reasoningLevels !== undefined
+          ? { reasoningLevels: provider.reasoningLevels }
+          : {}),
+        ...(provider.modalities !== undefined ? { modalities: provider.modalities } : {}),
+      });
     } else {
       setPickedSourceId(sourceId);
       setModelId(defaultModelId);
       setCapabilities({ ...(initialCapabilities ?? MANUAL_MODEL_DEFAULT_CAPABILITIES) });
-      setContextWindow(initialContextWindow ? String(initialContextWindow) : '');
+      setContextWindow('');
       setParams(paramsToDraft());
       setQuirks({});
+      setDiscovered({ ...(initialMetadata ?? {}) });
     }
-  }, [open, mode, provider, sourceId, defaultModelId]);
+  }, [open, mode, provider, sourceId, defaultModelId, initialCapabilities, initialMetadata]);
 
   const isAutoEdit = mode === 'edit' && Boolean(provider) && !provider?.manual;
   const trimmedModelId = modelId.trim();
   const uid = pickedSourceId && trimmedModelId ? `${pickedSourceId}/${trimmedModelId}` : '';
+  const reasoningLevels = discovered.reasoningLevels ?? [];
+  const reasoningChoice = !params.reasoningEffort
+    ? ''
+    : reasoningLevels.includes(params.reasoningEffort)
+      ? params.reasoningEffort
+      : '__custom__';
+  const discoveredContext = formatContextWindow(discovered.contextLength);
+  const discoveredOutput = formatContextWindow(discovered.maxOutputTokens);
+  const contextPlaceholder = isAutoEdit
+    ? discoveredContext
+      ? `上游上下文 ${discoveredContext}`
+      : '由自动探测结果决定'
+    : discoveredContext
+      ? `上游 ${discoveredContext}（可覆盖）`
+      : '例如 128000';
+  const maxOutputPlaceholder = discoveredOutput
+    ? `上游上限 ${discoveredOutput}`
+    : '默认 2048';
 
   const toggleCapability = (key: keyof ModelCapabilities) => {
     setCapabilities((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -169,6 +207,22 @@ export function ProviderModelDialog({
       quirks,
       ...(paramsValue ? { defaultParams: paramsValue } : {}),
       ...(context !== undefined ? { contextWindow: context } : {}),
+      ...(!isAutoEdit
+        ? {
+            ...(discovered.maxOutputTokens !== undefined
+              ? { maxOutputTokens: discovered.maxOutputTokens }
+              : {}),
+            ...(discovered.supportedParameters && discovered.supportedParameters.length > 0
+              ? { supportedParameters: discovered.supportedParameters }
+              : {}),
+            ...(discovered.reasoningLevels && discovered.reasoningLevels.length > 0
+              ? { reasoningLevels: discovered.reasoningLevels }
+              : {}),
+            ...(discovered.modalities && discovered.modalities.length > 0
+              ? { modalities: discovered.modalities }
+              : {}),
+          }
+        : {}),
     });
     if (ok) onClose();
   };
@@ -282,23 +336,79 @@ export function ProviderModelDialog({
               value={contextWindow}
               disabled={isAutoEdit}
               onChange={(event) => setContextWindow(event.target.value)}
-              placeholder={isAutoEdit ? '由自动探测结果决定' : '例如 128000'}
+              placeholder={contextPlaceholder}
               className="font-mono"
             />
-            {isAutoEdit && (
-              <p className="text-[12px] text-zinc-400">自动探测模型的上下文长度随探测更新，不在这里手改</p>
-            )}
+            <p className="text-[12px] text-zinc-400">
+              {isAutoEdit
+                ? '自动探测模型的上下文长度随上游更新，不在这里手改'
+                : discoveredContext
+                  ? `上游发现 ${discoveredContext}；留空则使用探测值`
+                  : '留空则不写入手动上下文上限'}
+            </p>
           </div>
           <div className="space-y-1">
             <label className="text-[12px] font-medium text-zinc-500 dark:text-zinc-400">
               默认思考程度
             </label>
-            <ReasoningEffortPicker
-              value={params.reasoningEffort || undefined}
-              onChange={(next) =>
-                setParams((prev) => ({ ...prev, reasoningEffort: next ?? '' }))
-              }
-            />
+            {reasoningLevels.length > 0 ? (
+              <div className="space-y-1">
+                <Select
+                  selectSize="sm"
+                  value={reasoningChoice}
+                  onChange={(event) => {
+                    const next = event.target.value;
+                    setParams((prev) => ({
+                      ...prev,
+                      reasoningEffort:
+                        next === '__custom__'
+                          ? reasoningLevels.includes(prev.reasoningEffort)
+                            ? ''
+                            : prev.reasoningEffort
+                          : next,
+                    }));
+                  }}
+                  options={[
+                    { value: '', label: '默认（继承模型目录）' },
+                    ...reasoningLevels.map((level) => ({
+                      value: level,
+                      label: `上游档位：${level}`,
+                    })),
+                    { value: '__custom__', label: '自定义档位' },
+                  ]}
+                />
+                {reasoningChoice === '__custom__' && (
+                  <Input
+                    inputSize="sm"
+                    value={params.reasoningEffort}
+                    maxLength={MAX_REASONING_EFFORT_LENGTH}
+                    placeholder="自定义档位（最多 32 字符）"
+                    aria-label="自定义思考程度"
+                    className="font-mono"
+                    onChange={(event) => {
+                      const next = event.target.value;
+                      setParams((prev) => ({ ...prev, reasoningEffort: next }));
+                    }}
+                    onBlur={(event) => {
+                      const trimmed = event.target.value.trim();
+                      if (trimmed !== event.target.value) {
+                        setParams((prev) => ({ ...prev, reasoningEffort: trimmed }));
+                      }
+                    }}
+                  />
+                )}
+                <p className="text-[12px] text-zinc-400">
+                  上游声明了 {reasoningLevels.join(' / ')}；也可自定义档位。
+                </p>
+              </div>
+            ) : (
+              <ReasoningEffortPicker
+                value={params.reasoningEffort || undefined}
+                onChange={(next) =>
+                  setParams((prev) => ({ ...prev, reasoningEffort: next ?? '' }))
+                }
+              />
+            )}
           </div>
         </div>
 
@@ -344,9 +454,14 @@ export function ProviderModelDialog({
               step={256}
               value={params.maxTokens}
               onChange={(event) => setParams((prev) => ({ ...prev, maxTokens: event.target.value }))}
-              placeholder="默认 2048"
+              placeholder={maxOutputPlaceholder}
               className="font-mono"
             />
+            <p className="text-[12px] text-zinc-400">
+              {discoveredOutput
+                ? `上游最大输出 ${discoveredOutput}；这里只设置默认调用值`
+                : '未探测到上游输出上限，沿用系统默认'}
+            </p>
           </div>
         </div>
 
@@ -372,6 +487,18 @@ export function ProviderModelDialog({
                 />
               </div>
             ))}
+            {(discovered.supportedParameters?.length || discovered.modalities?.length) && (
+              <div className="space-y-1 border-t border-zinc-200 pt-2 text-[12px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+                {discovered.supportedParameters?.length ? (
+                  <p className="break-words">
+                    上游支持参数：{discovered.supportedParameters.join(', ')}
+                  </p>
+                ) : null}
+                {discovered.modalities?.length ? (
+                  <p className="break-words">上游输入模态：{discovered.modalities.join(', ')}</p>
+                ) : null}
+              </div>
+            )}
           </div>
         </details>
 

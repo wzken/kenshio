@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   Service,
+  pluginLogger,
   type ChatType,
   type Context,
   type GovernanceActiveSession,
@@ -40,6 +41,48 @@ export const schema: PluginConfigSchema = {
     },
     strangerBlockAll: { type: 'boolean', label: '完全拒绝非好友私聊', default: false },
     strangerNotifyAdmins: { type: 'boolean', label: '首次超限通知 Bot 管理员', default: true },
+    enableIdWhitelist: {
+      type: 'boolean',
+      label: '启用 ID 白名单',
+      default: true,
+      group: '统一黑白名单',
+      help: '白名单为空时放行全部会话；仅在填入内容后拦截。',
+    },
+    idWhitelist: {
+      type: 'string[]',
+      label: 'ID 白名单',
+      default: [],
+      group: '统一黑白名单',
+      help: '可填群号、用户 ID、会话键或 platform:chatType:id。',
+    },
+    idBlacklist: {
+      type: 'string[]',
+      label: 'ID 黑名单',
+      default: [],
+      group: '统一黑白名单',
+      help: '优先级高于白名单与管理员豁免。',
+    },
+    idWhitelistLog: {
+      type: 'boolean',
+      label: '记录白名单拦截',
+      default: true,
+      group: '统一黑白名单',
+      advanced: true,
+    },
+    wlIgnoreAdminOnGroup: {
+      type: 'boolean',
+      label: '群聊中管理员跳过白名单',
+      default: true,
+      group: '统一黑白名单',
+      advanced: true,
+    },
+    wlIgnoreAdminOnFriend: {
+      type: 'boolean',
+      label: '私聊中管理员跳过白名单',
+      default: true,
+      group: '统一黑白名单',
+      advanced: true,
+    },
   },
 };
 
@@ -50,6 +93,12 @@ export interface GovernanceConfig {
   strangerMaxRepliesPerDay?: number;
   strangerBlockAll?: boolean;
   strangerNotifyAdmins?: boolean;
+  enableIdWhitelist?: boolean;
+  idWhitelist?: string[];
+  idBlacklist?: string[];
+  idWhitelistLog?: boolean;
+  wlIgnoreAdminOnGroup?: boolean;
+  wlIgnoreAdminOnFriend?: boolean;
   /** 可注入时钟（测试用）；默认 Date.now。 */
   now?: () => number;
 }
@@ -58,17 +107,29 @@ function privateSenderKey(scopeKey: ScopeKey, senderId: string): string {
   return `${scopeKey.split(':', 1)[0]}:private:${senderId}`;
 }
 
+function normalizeIdList(value: unknown): string[] {
+  const raw = Array.isArray(value) ? value : typeof value === 'string' ? value.split(/[,，\s]+/) : [];
+  return [...new Set(raw.map((item) => String(item ?? '').trim()).filter(Boolean))];
+}
+
 class GovernanceServiceImpl extends Service implements GovernanceService {
-  readonly defaultRateLimitPerMin: number;
-  /** 与守卫 `StrangerLimiter` 同源，供 GovernanceGate 在守卫之前做日限门控。 */
-  readonly strangerPrivateDailyLimit: number;
   private readonly ownerCtx: Context;
   private readonly dataDir: string;
   private readonly store: GovernanceStore;
-  private readonly limiter: StrangerLimiter;
-  private readonly strangerGuardEnabled: boolean;
-  private readonly strangerBlockAll: boolean;
-  private readonly strangerNotifyAdmins: boolean;
+  private readonly log: ReturnType<typeof pluginLogger>;
+  private limiter: StrangerLimiter;
+  private defaultRateLimit = 12;
+  private strangerGuardEnabled = true;
+  private strangerBlockAll = false;
+  private strangerNotifyAdmins = true;
+  private enableIdWhitelist = true;
+  private idWhitelist = new Set<string>();
+  private idBlacklist = new Set<string>();
+  private idWhitelistLog = true;
+  private wlIgnoreAdminOnGroup = true;
+  private wlIgnoreAdminOnFriend = true;
+  private readonly whitelistNoticeAt = new Map<string, number>();
+  private legacyConfigCache = { mtimeMs: -1, whitelist: new Set<string>(), blacklist: new Set<string>() };
   private readonly active = new Map<string, GovernanceActiveSession>();
   private readonly rateWindows = new Map<string, number[]>();
   private readonly rateNoticeAt = new Map<string, number>();
@@ -81,17 +142,14 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     this.ownerCtx = ctx;
     this.now = config.now ?? (() => Date.now());
     this.dataDir = config.dataDir ?? path.resolve('data');
-    this.defaultRateLimitPerMin = Math.max(0, Math.floor(Number(config.defaultRateLimitPerMin ?? 12)));
-    this.strangerGuardEnabled = config.strangerGuardEnabled !== false;
-    this.strangerBlockAll = config.strangerBlockAll === true;
-    this.strangerNotifyAdmins = config.strangerNotifyAdmins !== false;
+    this.log = pluginLogger(ctx, name);
     this.store = new GovernanceStore(this.dataDir);
     this.limiter = new StrangerLimiter(
       Math.max(0, Math.floor(Number(config.strangerMaxRepliesPerDay ?? 5))),
       undefined,
       this.store.counters,
     );
-    this.strangerPrivateDailyLimit = this.limiter.maxPerDay;
+    this.updateConfig(config as unknown as Record<string, unknown>);
 
     ctx.effect(() => () => {
       this.store.replaceCounters(this.limiter.snapshot());
@@ -113,6 +171,36 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
 
     ctx.pipeline.registerGuard(name, async (ev) => this.filter(ev));
     installSessionTools(ctx, this);
+  }
+
+  get defaultRateLimitPerMin(): number {
+    return this.defaultRateLimit;
+  }
+
+  get strangerPrivateDailyLimit(): number {
+    return this.limiter.maxPerDay;
+  }
+
+  updateConfig(config: Record<string, unknown>): void {
+    const integer = (value: unknown, fallback: number): number => {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : fallback;
+    };
+    this.defaultRateLimit = integer(config.defaultRateLimitPerMin, 12);
+    this.strangerGuardEnabled = config.strangerGuardEnabled !== false;
+    this.strangerBlockAll = config.strangerBlockAll === true;
+    this.strangerNotifyAdmins = config.strangerNotifyAdmins !== false;
+    this.enableIdWhitelist = config.enableIdWhitelist !== false;
+    this.idWhitelist = new Set(normalizeIdList(config.idWhitelist));
+    this.idBlacklist = new Set(normalizeIdList(config.idBlacklist));
+    this.idWhitelistLog = config.idWhitelistLog !== false;
+    this.wlIgnoreAdminOnGroup = config.wlIgnoreAdminOnGroup !== false;
+    this.wlIgnoreAdminOnFriend = config.wlIgnoreAdminOnFriend !== false;
+    const maxPerDay = integer(config.strangerMaxRepliesPerDay, 5);
+    if (this.limiter.maxPerDay !== maxPerDay) {
+      this.limiter = new StrangerLimiter(maxPerDay, undefined, this.limiter.snapshot());
+    }
+    this.legacyConfigCache.mtimeMs = -1;
   }
 
   getRule(sessionId: string, chatType: ChatType): GovernanceRule | undefined {
@@ -206,6 +294,91 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     }
   }
 
+  private ensureLegacyLists(): void {
+    const configPath = path.join(this.dataDir, 'plugin-configs.json');
+    let mtimeMs = -1;
+    try {
+      mtimeMs = fs.statSync(configPath).mtimeMs;
+    } catch {
+      this.legacyConfigCache = { mtimeMs: -1, whitelist: new Set(), blacklist: new Set() };
+      return;
+    }
+    if (mtimeMs === this.legacyConfigCache.mtimeMs) return;
+    const whitelist = new Set<string>();
+    const blacklist = new Set<string>();
+    try {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+      for (const [pluginName, entry] of Object.entries(parsed)) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const config = (entry as { config?: unknown }).config;
+        if (!config || typeof config !== 'object' || Array.isArray(config)) continue;
+        const values = config as Record<string, unknown>;
+        if (pluginName.includes('telegram')) {
+          for (const id of normalizeIdList(values.allowedChatIds)) whitelist.add(id);
+        }
+        if (pluginName.includes('qq-sense')) {
+          for (const id of normalizeIdList(values.ignoredGroups)) blacklist.add(id);
+        }
+      }
+    } catch {
+      // 损坏的插件配置不应让治理守卫整体失败。
+    }
+    this.legacyConfigCache = { mtimeMs, whitelist, blacklist };
+  }
+
+  private idCandidates(ev: UnifiedMessageEvent): string[] {
+    const target = ev.groupId
+      ?? ev.sessionId.replace(/^(?:[^:]+:)?(?:group|private):/, '');
+    return [...new Set([
+      ev.sessionId,
+      target,
+      ev.groupId,
+      ev.senderId,
+      `${ev.platform}:${ev.chatType}:${target}`,
+    ].filter((item): item is string => typeof item === 'string' && item.trim() !== ''))];
+  }
+
+  private isIdListed(ids: readonly string[], candidates: readonly string[]): boolean {
+    return ids.some((id) => candidates.includes(id));
+  }
+
+  private filterIdLists(ev: UnifiedMessageEvent): boolean {
+    this.ensureLegacyLists();
+    const candidates = this.idCandidates(ev);
+    const target = ev.groupId
+      ?? ev.sessionId.replace(/^(?:[^:]+:)?(?:group|private):/, '');
+    const blacklisted = this.idBlacklist.size > 0 && this.isIdListed([...this.idBlacklist], candidates);
+    const legacyIgnored = ev.chatType === 'group'
+      && this.legacyConfigCache.blacklist.has(target);
+    if (blacklisted || legacyIgnored) return false;
+
+    if (!this.enableIdWhitelist) return true;
+    const whitelist = [...this.idWhitelist];
+    if (ev.platform === 'telegram') whitelist.push(...this.legacyConfigCache.whitelist);
+    if (whitelist.length === 0 || this.isIdListed(whitelist, candidates)) return true;
+
+    const auth = this.ownerCtx.get('auth');
+    const admin = auth
+      ? auth.isAdmin(ev) === true
+      : this.readAdminIds(ev.platform).includes(ev.senderId);
+    const adminExempt = admin
+      && (ev.chatType === 'group' ? this.wlIgnoreAdminOnGroup : this.wlIgnoreAdminOnFriend);
+    if (adminExempt) return true;
+    if (this.idWhitelistLog) {
+      const now = this.now();
+      const key = `${ev.platform}:${ev.chatType}:${target}`;
+      const last = this.whitelistNoticeAt.get(key) ?? 0;
+      if (now - last >= 60_000) {
+        this.whitelistNoticeAt.set(key, now);
+        if (this.whitelistNoticeAt.size > 500) {
+          this.whitelistNoticeAt.delete(this.whitelistNoticeAt.keys().next().value!);
+        }
+        this.log.info(`ID 白名单拦截会话 ${key}`);
+      }
+    }
+    return false;
+  }
+
   private windowKey(ev: UnifiedMessageEvent): string {
     return `${ev.sessionId}:${ev.senderId}`;
   }
@@ -269,6 +442,7 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
   private async filter(ev: UnifiedMessageEvent): Promise<boolean | void> {
     this.touchActive(ev);
     if (ev.synthetic) return undefined;
+    if (!this.filterIdLists(ev)) return false;
     const rule = this.getRule(ev.sessionId, ev.chatType);
     if (rule?.mode === 'deny') return false;
 

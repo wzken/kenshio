@@ -9,6 +9,7 @@ export interface EndpointConfig {
   protocol: EndpointProtocol;
   baseUrl: string;
   apiKey?: string;
+  accessToken?: string;
   headers?: Record<string, string>;
   enabled?: boolean;
 }
@@ -52,10 +53,15 @@ export interface ModelCatalogEntry {
   endpointId: string;
   modelId: string;
   contextWindow?: number;
+  maxOutputTokens?: number;
+  supportedParameters?: string[];
+  reasoningLevels?: string[];
+  modalities?: string[];
   capabilities: ModelCapabilities;
   quirks: ModelQuirks;
   defaultParams?: ModelCallParams;
   discoveredAt?: string;
+  manual?: boolean;
 }
 
 export interface ModelOverrideEntry {
@@ -87,20 +93,190 @@ function isRecord(value: unknown): value is RawMeta {
   return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
-/** 把上游可能出现的 string[] / { input: string[] } / { input_modalities: string[] } 归一为小写列表。 */
-function stringList(value: unknown): string[] | undefined {
+const MAX_METADATA_LIST_ITEMS = 64;
+
+/**
+ * 把上游列表字段归一为字符串列表。兼容：
+ * - `string[]` / 逗号分隔字符串 / JSON 数组字符串
+ * - 对象包装（`{ input: [...] }`、`{ tools: true }`）
+ * - 对象数组（`[{ name: 'low' }, { effort: 'high' }]`）
+ */
+function stringValues(value: unknown): string[] | undefined {
+  const pushUnique = (target: string[], item: string): void => {
+    const trimmed = item.trim();
+    if (!trimmed) return;
+    if (!target.some((existing) => existing.toLowerCase() === trimmed.toLowerCase())) {
+      target.push(trimmed);
+    }
+  };
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('[')) {
+      try {
+        return stringValues(JSON.parse(trimmed) as unknown);
+      } catch {
+        // 不是合法 JSON 数组时按逗号分隔处理。
+      }
+    }
+    const out: string[] = [];
+    for (const part of trimmed.split(',')) pushUnique(out, part);
+    return out;
+  }
   if (Array.isArray(value)) {
-    return value.filter((item): item is string => typeof item === 'string').map((item) => item.toLowerCase());
+    const out: string[] = [];
+    for (const item of value) {
+      if (typeof item === 'string') {
+        pushUnique(out, item);
+      } else if (isRecord(item)) {
+        const candidate =
+          item.effort ??
+          item.level ??
+          item.name ??
+          item.id ??
+          item.value ??
+          item.label ??
+          item.slug;
+        if (typeof candidate === 'string') pushUnique(out, candidate);
+      }
+    }
+    return out;
   }
   if (isRecord(value)) {
-    return (
-      stringList(value.input) ??
-      stringList(value.input_modalities) ??
-      stringList(value.modalities) ??
-      stringList(value.items)
-    );
+    const nested =
+      value.input ??
+      value.input_modalities ??
+      value.modalities ??
+      value.items ??
+      value.efforts ??
+      value.levels;
+    if (nested !== undefined) return stringValues(nested);
+    const out: string[] = [];
+    for (const [key, item] of Object.entries(value)) {
+      if (item === true) pushUnique(out, key);
+      else if (typeof item === 'string') pushUnique(out, item);
+    }
+    return out;
   }
   return undefined;
+}
+
+/** 把上游可能出现的 string[] / { input: string[] } / { input_modalities: string[] } 归一为小写列表。 */
+function stringList(value: unknown): string[] | undefined {
+  return stringValues(value)?.map((item) => item.toLowerCase());
+}
+
+function readPath(raw: RawMeta, path: readonly string[]): unknown {
+  let current: unknown = raw;
+  for (const key of path) {
+    if (!isRecord(current)) return undefined;
+    current = current[key];
+  }
+  return current;
+}
+
+function positiveInteger(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.floor(value);
+  }
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+  }
+  return undefined;
+}
+
+const CONTEXT_LENGTH_PATHS: ReadonlyArray<readonly string[]> = [
+  ['context_length'],
+  ['context_window'],
+  ['max_model_len'],
+  ['max_context_length'],
+  ['inputTokenLimit'],
+  ['input_token_limit'],
+  ['max_input_tokens'],
+];
+
+const MAX_OUTPUT_PATHS: ReadonlyArray<readonly string[]> = [
+  ['max_output_tokens'],
+  ['maxOutputTokens'],
+  ['outputTokenLimit'],
+  ['output_token_limit'],
+  ['max_completion_tokens'],
+  ['max_completion_output_tokens'],
+  ['max_tokens'],
+  ['top_provider', 'max_completion_tokens'],
+];
+
+const SUPPORTED_PARAMETER_PATHS: ReadonlyArray<readonly string[]> = [
+  ['supported_parameters'],
+  ['supportedParameters'],
+  ['architecture', 'supported_parameters'],
+];
+
+const REASONING_LEVEL_PATHS: ReadonlyArray<readonly string[]> = [
+  ['reasoning_levels'],
+  ['reasoningLevels'],
+  ['supported_reasoning_efforts'],
+  ['reasoning_efforts'],
+  ['reasoning', 'supported_efforts'],
+  ['reasoning', 'supported_levels'],
+  ['reasoning', 'levels'],
+  ['capabilities', 'reasoning_levels'],
+  ['capabilities', 'reasoningLevels'],
+];
+
+const MODALITY_PATHS: ReadonlyArray<readonly string[]> = [
+  ['modalities'],
+  ['input_modalities'],
+  ['architecture', 'input_modalities'],
+  ['architecture', 'modalities'],
+  ['capabilities', 'input_modalities'],
+];
+
+function firstNumber(raw: RawMeta, paths: ReadonlyArray<readonly string[]>): number | undefined {
+  for (const path of paths) {
+    const parsed = positiveInteger(readPath(raw, path));
+    if (parsed !== undefined) return parsed;
+  }
+  return undefined;
+}
+
+function firstStringList(
+  raw: RawMeta,
+  paths: ReadonlyArray<readonly string[]>,
+): string[] | undefined {
+  for (const path of paths) {
+    const value = readPath(raw, path);
+    if (value === undefined || value === null) continue;
+    const parsed = stringValues(value);
+    if (parsed !== undefined) return parsed.slice(0, MAX_METADATA_LIST_ITEMS);
+  }
+  return undefined;
+}
+
+interface UpstreamModelMetadata {
+  contextWindow?: number;
+  maxOutputTokens?: number;
+  supportedParameters?: string[];
+  reasoningLevels?: string[];
+  modalities?: string[];
+}
+
+function upstreamModelMetadata(rawMeta?: RawMeta): UpstreamModelMetadata {
+  if (!rawMeta) return {};
+  const contextWindow = firstNumber(rawMeta, CONTEXT_LENGTH_PATHS);
+  const maxOutputTokens = firstNumber(rawMeta, MAX_OUTPUT_PATHS);
+  const supportedParameters = firstStringList(rawMeta, SUPPORTED_PARAMETER_PATHS);
+  const reasoningLevels = firstStringList(rawMeta, REASONING_LEVEL_PATHS);
+  const modalities = firstStringList(rawMeta, MODALITY_PATHS)?.map((item) => item.toLowerCase());
+  return {
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(supportedParameters !== undefined ? { supportedParameters } : {}),
+    ...(reasoningLevels !== undefined ? { reasoningLevels } : {}),
+    ...(modalities !== undefined ? { modalities } : {}),
+  };
 }
 
 function boolField(value: unknown, keys: readonly string[]): boolean | undefined {
@@ -114,14 +290,16 @@ function boolField(value: unknown, keys: readonly string[]): boolean | undefined
 
 function includesAny(list: readonly string[] | undefined, needles: readonly string[]): boolean | undefined {
   if (!list) return undefined;
-  return needles.some((needle) => list.some((item) => item.includes(needle)));
+  return needles.some((needle) =>
+    list.some((item) => item.toLowerCase().includes(needle.toLowerCase())),
+  );
 }
 
 /**
  * 从各协议的真实元数据里读能力；返回 undefined 表示"上游没给这个字段"，
  * 由名称启发式兜底。调用方按 vision/tools/jsonMode/reasoning/embedding/decision 顺序合并。
  */
-function capabilitiesFromMeta(rawMeta?: RawMeta): Partial<ModelCapabilities> {
+export function capabilityOverridesFromMeta(rawMeta?: RawMeta): Partial<ModelCapabilities> {
   if (!rawMeta) return {};
   const out: Partial<ModelCapabilities> = {};
 
@@ -133,7 +311,8 @@ function capabilitiesFromMeta(rawMeta?: RawMeta): Partial<ModelCapabilities> {
     stringList(rawMeta.input_modalities) ??
     stringList(rawMeta.modalities) ??
     stringList(architecture?.input_modalities) ??
-    stringList(architecture?.modalities);
+    stringList(architecture?.modalities) ??
+    stringList(capabilities?.input_modalities);
   if (modalities) out.vision = modalities.includes('image') || modalities.includes('video');
 
   // OpenRouter / LiteLLM：supported_parameters 是真实能力清单
@@ -151,6 +330,9 @@ function capabilitiesFromMeta(rawMeta?: RawMeta): Partial<ModelCapabilities> {
     ]);
     out.reasoning = includesAny(supportedParameters, ['reasoning', 'reasoning_effort', 'include_reasoning', 'thinking']);
   }
+
+  const reasoningLevels = firstStringList(rawMeta, REASONING_LEVEL_PATHS);
+  if (reasoningLevels && reasoningLevels.length > 0) out.reasoning = true;
 
   // Gemini：supportedGenerationMethods
   const generationMethods =
@@ -180,7 +362,11 @@ function capabilitiesFromMeta(rawMeta?: RawMeta): Partial<ModelCapabilities> {
   // Ollama /api/show：details.families 里出现 clip / mllama / projector 即多模态
   const details = isRecord(rawMeta.details) ? rawMeta.details : undefined;
   const families = stringList(details?.families);
-  if (families && includesAny(families, ['clip', 'mllama', 'vision', 'vl', 'projector'])) {
+  if (
+    out.vision === undefined &&
+    families &&
+    includesAny(families, ['clip', 'mllama', 'vision', 'vl', 'projector'])
+  ) {
     out.vision = true;
   }
 
@@ -216,28 +402,14 @@ export function inferModelCatalogEntry(
     );
   const isLegacyO1 = /(^|[/:_-])o1-(mini|preview)/i.test(lower);
 
-  const meta = capabilitiesFromMeta(rawMeta);
+  const metadata = upstreamModelMetadata(rawMeta);
+  const meta = capabilityOverridesFromMeta(rawMeta);
   const vision = meta.vision ?? isVision;
   const embedding = meta.embedding ?? isEmbedding;
   const decision = embedding ? false : (meta.decision ?? isDecision);
   const tools = meta.tools ?? (!embedding && !decision && !isLegacyO1);
   const jsonMode = meta.jsonMode ?? (!embedding && !decision && !isLegacyO1);
   const reasoning = meta.reasoning ?? isReasoning;
-
-  const contextWindow =
-    typeof rawMeta?.context_length === 'number'
-      ? rawMeta.context_length
-      : typeof rawMeta?.context_window === 'number'
-        ? rawMeta.context_window
-        : typeof rawMeta?.max_model_len === 'number'
-          ? rawMeta.max_model_len
-          : typeof rawMeta?.max_context_length === 'number'
-            ? rawMeta.max_context_length
-            : typeof rawMeta?.inputTokenLimit === 'number'
-              ? rawMeta.inputTokenLimit
-              : typeof rawMeta?.input_token_limit === 'number'
-                ? rawMeta.input_token_limit
-                : undefined;
 
   const quirks: ModelQuirks = {};
   if (isOpenAiReasoning) {
@@ -250,7 +422,7 @@ export function inferModelCatalogEntry(
     uid: `${endpointId}/${modelId}`,
     endpointId,
     modelId,
-    contextWindow,
+    ...metadata,
     capabilities: {
       vision,
       tools,
@@ -373,6 +545,7 @@ export function mergeModelCallParams(
   roleDefault?: ModelCallParams,
   overrideDefault?: ModelCallParams,
   slotParams?: ModelCallParams,
+  maxOutputTokens?: number,
 ): ModelCallParams {
   const merged: ModelCallParams = { ...SYSTEM_DEFAULT_PARAMS };
   for (const layer of [catalogDefault, roleDefault, overrideDefault, slotParams]) {
@@ -381,6 +554,15 @@ export function mergeModelCallParams(
     if (layer.maxTokens !== undefined) merged.maxTokens = layer.maxTokens;
     if (layer.topP !== undefined) merged.topP = layer.topP;
     if (layer.reasoningEffort !== undefined) merged.reasoningEffort = layer.reasoningEffort;
+  }
+  if (
+    typeof maxOutputTokens === 'number' &&
+    Number.isFinite(maxOutputTokens) &&
+    maxOutputTokens > 0 &&
+    merged.maxTokens !== undefined &&
+    merged.maxTokens > maxOutputTokens
+  ) {
+    merged.maxTokens = Math.floor(maxOutputTokens);
   }
   return merged;
 }

@@ -177,7 +177,7 @@ export async function handleApiRequest(
             ? (body.config as Record<string, unknown>)
             : body;
         const result = await api.pluginManager.savePluginConfig(target, cfg);
-        sendJson(res, 200, { ok: true, ...result });
+        sendJson(res, result.error ? 409 : 200, { ok: !result.error, saved: true, ...result });
       } else if (op === 'snapshot') {
         const ts = await api.pluginManager.snapshot(target);
         sendJson(res, 200, { ok: true, ts, snapshots: api.pluginManager.listSnapshots(target) });

@@ -16,16 +16,17 @@
    - 将有效真人输入写入 `atoms`（`kind='utterance'`，当 `skipMemory=true` 或为斜杠指令时**不写入**聊天记忆）；
    - 消费 `group_decrease` 平台通知，即时删除对应 `member_aliases` 授权；更新 `ProactiveFeedback` 30 分钟反馈窗统计。
 2. **Node 2 — `wake_or_pulse_gate`（唤醒与脉冲门控）**：
-   - 可在配置中心的「群聊唤醒」设置 `wakePrefixes` 和 `chatWakePrefix`。前者默认 `['/']`，多项前缀优先匹配最长项。后者留空时沿用常规唤醒。设置为 `chat` 后，私聊、群聊及 WebChat 都需要发送组合前缀和正文，例如 `!chat 你好`。群聊中可先 @ 机器人。单独发送前缀会结束当前请求，群聊中未带前缀的普通消息仍可旁听。每条消息独立判断，主动回复及定时任务继续按原有规则运行。
+   - 在配置中心的「唤醒与指令」设置 `wakePrefixes`，默认 `['/']`，多项前缀优先匹配最长项。群聊可发送 `/你好` 唤醒或发送 `/人格` 执行指令；已保存的自定义前缀会继续沿用。`chatWakePrefix` 留空时，群聊也可通过 @ 或回复机器人唤醒。填入 `chat` 后，群聊对话使用 `/chat 你好`，指令仍使用 `/人格`，同名指令优先执行。
+   - `privateWakePrefixRequired` 默认关闭，私聊及网页私聊可以直接聊天或输入指令名。开启后，聊天须带完整唤醒前缀，指令须带基础前缀。聊天唤醒后只将剥离前缀的正文交给模型并写入账本，单独发送前缀不会发起推理。群聊中未唤醒的普通消息仍可旁听，主动回复及定时任务继续按各自规则运行。
    - 已注册的同名指令在控制面优先处理，仍执行原有的安全与权限检查，且跳过聊天记忆和模型请求。聊天唤醒命中后用剥离前缀的正文入账和推理，WebChat 仍可按会话设置关闭记忆。
-   - **聊天分支**：校验私聊前缀、群黑白名单与冷却、忽略 `@全体成员`、45 秒同人连聊窗口；空 `@Bot` 由 `evaluateWakeGate` 判为 `wait` 路由（`waitMs=60s`）。v2.1.11 起 v1 `waitSession` 等待器已删除，`wait` 与 `ignore` 一样直接 `halt`，空 @Bot 不再进入模型；**未唤醒的群聊消息分叉进入终态 `observe_branch`**，仅以 `meta.observed=true` 静默留痕于 `atoms`，不进入 LLM。
+   - 聊天分支检查消息开头的前缀、群黑白名单与冷却；`ignoreAtAll` 开启时过滤 `@全体成员`。`emptyMentionWaiting` 默认开启：群聊仅 `@Bot` 且无正文/媒体时，按 `scopeKey + senderId` 建立 60 秒等待窗口，`emptyMentionWaitingNeedReply` 默认发送一条短提示；同一发送者窗口内的下一条有效消息无需再次 `@` 即可接续，独立 @ 也会消费窗口，显式旁听、机器人/定时任务等非真人合成事件或其他发送者不会消费，WebChat 等带 `humanInput` 的可信合成真人输入可以接续。重复空 `@` 会刷新并替换旧定时器，超时、接续或 TurnRunner 关闭时清理。空 `@` 在建立窗口和发送提示前同样经过治理门控、`pipeline.runGuards` 与出站词表预审；任一门控不通过时不提示、不建窗，后续正文回到旁听。接续消息在治理与安全判定中等同已唤醒。未唤醒的群聊消息进入 `observe_branch`，仅以 `meta.observed=true` 留痕于 `atoms`。
    - **主动脉冲分支**：执行 0-token 硬门控与可解释价值评估（见 §4.3），未过门控静默结束（`halt`），绝不降级成其他动机。
 3. **Node 3 — `governance_gate`（治理守卫）**：
    - 执行 `ctx.governance` 规则：会话级 `deny`、陌生私聊日限、`wakeMode`（`command_only` / `at_only` / `always`）、每分钟限流与连聊窗口校验；拦截原因与扣分结构化记入 `turn_traces`。
    - 通过 `evaluateGovernanceGate` 后立即执行 `pipeline.runGuards(event)`：业务插件（含 governance 自身的活跃清单、限流计数与闲置窗口）的 `registerGuard` 在这里串行执行，返回 `false` 即 `halt`；这是 v2.1.11 删除 v1 `dispatch` 后守卫的唯一执行点。
 4. **Node 4 — `safety_gate`（内容安全硬节点）**：
    - **绝对不可绕过的内核硬节点**（任何业务插件的 `registerGuard` 均无法覆盖或短路它）；
-   - 8 节点主链与斜杠 `handleControl` 共用内容安全判定。入站正文、已有引用文本和已有富化文本先扫描一次。唤醒、治理与初次扫描通过后才展开远程引用并调用媒体富化。新文本复检通过后回填 `atoms.enriched_text`，同步更新 `fts_atoms`。命中时结束回合，仅向私聊、`@Bot` 或回复 Bot 的消息返回安全提示。
+   - 8 节点主链与斜杠 `handleControl` 共用内容安全判定。入站正文、已有引用文本和已有富化文本先扫描一次。唤醒、治理与初次扫描通过后才展开远程引用并调用媒体富化。新文本复检通过后回填 `atoms.enriched_text`，同步更新 `fts_atoms`。命中时结束回合，仅向私聊、`@Bot` 或回复 Bot 的消息返回安全提示。`alsoUseInResponse` 默认关闭；开启后，`bot/after-llm` 后处理的最终回复（正文、分段、转发节点与 JSON/分享卡片文字）复用同一份 `blockedWords` 再审查一次，命中时整条文本替换为 `safetyReplyText` 并移除分段/转发/卡片内容，把 `sensitive_word_outbound` 写入门控轨迹。同一开关开启时，未经审查的文本增量不再直出：`delta` 一律等待最终审查后随安全回复一次发布，带文本的 `reasoning` / `tool_end` 也先过词表，命中时仅保留不含正文的状态。
 5. **Node 5a — `slash_bypass_or_reason_loop`（斜杠 0-Token 直通分支）**：
    - 匹配 `/cmd`（含内核内置 `/人格` 指令及插件注册的 `slashCommand`）且校验 `scope` 与 `adminOnly`（仅认 `ctx.auth.isAdmin`）通过后，**跳过 `compile_working_memory` 与 LLM**，`skipMemory=true`，直通工具执行并脱敏异常；核心 `/stop` 在队列前立即通过 `AbortSignal` 取消同 `scopeKey` 在途生成。
 6. **Node 5b — `compile_working_memory` → `slash_bypass_or_reason_loop`（4 段工作记忆 + 多轮推理循环）**：
@@ -45,6 +46,7 @@
 ### 4.2 Actor 调度、常驻工具与兼容层
 
 - **`ActorScheduler`（`src/engine/actor.ts`）**：按 `scopeKey` 严格串行互斥执行；同 `scopeKey:actorUid` 的连续短碎句默认按 800ms 真合并（逐条 job 仍各写一个 `atoms`，但只启动一次治理/工作记忆/`reason_loop`），携带图片的 `urgent` 消息立即 flush 不等待；聊天消息、群事件、主动脉冲、定时提醒全部走同一队列，彻底消灭抢话与状态竞写。
+  - **群内按发送者隔离（`uniqueSession`）**：开启后，群聊使用 `<network>:group:<gid>:<senderId>` 作为内部账本、召回、工作记忆与 Actor 分区 scope，每个群友拥有独立的近期上下文和连聊状态；平台投递、等待窗口、治理规则与隐私授权仍使用原群 scope，回复也写回对应发送者的内部 scope，避免共享群历史串线。
   - **受控 steer**。同用户追问或已鉴权 Bot 管理员的插话可进入 `ActiveRun.steers`，只在工具批次边界消费。消费时复核权限并重跑治理和内容安全。未被消费的追问按普通 followup 接续。单回合最多接收 5 条插话，斜杠指令与旁听消息各走自己的流程。
   - `src/engine/timeout.ts` 统一 deadline、空闲 watchdog 与阶段归因：`LLM_STREAM_IDLE` 60s < 单次 LLM 硬上限 150s < Actor watchdog 300s。超时通过 `TimeoutReason.code` 与外部取消区分，timer 均 `unref()` 并在完成或取消后清理；流空闲 timer 只覆盖等待下一帧，心跳 `pulse()` 复位。
   - Embedding 请求同样使用 `EMBED_CALL` 阶段 deadline 与可中断竞速；超时直接切换候选，外部取消不重试、不 fallback。
@@ -84,7 +86,7 @@ v2 废弃了旧版独立插件 `ext-proactive`（及其 `ThreadBook` 与写死 `
 - **能力协商矩阵与降级**：适配器静态声明 `streaming` / `quote` / `forward` / `forwardThresholdChars` / `segmentedReply` / `richSegments` / `actions`；`PlatformManager.deliver()` 按目标适配器能力自动降级（例如不支持 `segmentedReply` 时合并为单条、不支持 `forward` 时退化文本）并返回 `DeliveryReceipt`（含 `degraded` 清单）。
 - **公共防护下沉**：统一在 `PlatformManager` 内实现按 `adapterId + messageId` 的 LRU 幂等去重（默认容量 2048）并在提供 `db` 时写入 `inbound_dedupe`（7 天 TTL，重启后仍拒绝重复消息）、入站防自回环（比对 `selfId`）、媒体入站逐项校验（图片/音频 10MB、通用文件/视频 20MB、PDF/ZIP 等 magic bytes 与声明核对、SSRF 防护；坏附件只丢弃当前项，不连坐整条消息）、标准 `PlatformNotice` 归一化（`group_increase` / `group_decrease` / `group_admin` / `group_recall` / `group_mute` / `friend_add` / `friend_remove` / `unknown`），以及受控 `callRawAction`（默认 15s 超时与断连 `rejectAllPending`）。
 - **OneBot v11 适配器**：支持正向 WS / 反向 WS / `disabled` 三模式、`Authorization: Bearer <token>` 鉴权、心跳 4000ms 超时与指数退避重连、`get_version_info` 方言识别（NapCat / SnowLuma / Lagrange）及递归引用解析（深度 ≤ 4、图片 ≤ 8；引用/转发图片最多 3 张透传 vision 续轮，仅在模型声明 `vision` 时注入）。
-- **动作白名单与入站归一化**：`capabilities.actions` 声明 71 个聊天闭环/群管/文件目录/只读媒体动作，`PlatformManager.callRawAction` 严格按此放行；凭据、进程控制、QQ 空间、闪传与私有流式动作永不进入。入站 `at` 段保留普通提及文本、对 `@全体成员` 置位 `mentionsAll` 并交给 WakeGate 忽略；`notify` 保留 `group_name` / `title` / `profile_like` / `input_status` / `gray_tip` 等细分子类型，`profile_like` 优先 `operator_id`、私聊戳一戳兜底 `sender_id`；QQ JSON 分享卡片解析为 `[分享卡片] 标题 | 摘要 | 链接`。
+- **动作白名单与入站归一化**：`capabilities.actions` 声明 71 个聊天闭环/群管/文件目录/只读媒体动作，`PlatformManager.callRawAction` 严格按此放行；凭据、进程控制、QQ 空间、闪传与私有流式动作永不进入。入站 `at` 段保留普通提及文本、对 `@全体成员` 置位 `mentionsAll` 并交给 WakeGate 按 `ignoreAtAll` 配置处理；`notify` 保留 `group_name` / `title` / `profile_like` / `input_status` / `gray_tip` 等细分子类型，`profile_like` 优先 `operator_id`、私聊戳一戳兜底 `sender_id`；QQ JSON 分享卡片解析为 `[分享卡片] 标题 | 摘要 | 链接`。
 
 ### 4.5 后台任务与模型用量归因（`src/plugins/jobs/` & `src/plugins/llm-router/`）
 
@@ -105,8 +107,8 @@ v2 废弃了旧版独立插件 `ext-proactive`（及其 `ThreadBook` 与写死 `
 
 | 维度 | 私聊模式 (`private`) | 群聊模式 (`group`) |
 | :--- | :--- | :--- |
-| **唤醒门控 (`wake_or_pulse_gate`)** | 默认 100% 直通放行（可选配额外聊天前缀 `chatPrefix`） | 校验群黑白名单与冷却；仅斜杠指令、`@Bot`、引用 Bot、唤醒词或 45 秒同人连聊窗放行；未唤醒旁听走 `observe_branch` 静默留痕 |
-| **防回环与高频防护** | `ignoreSelfMessage`（默认 `true`）；`adminBypassWhitelist`（默认 `true`） | 同左；另含 `ignoreAtAll`（默认 `true`，忽略 `@全体成员`）；空 `@Bot` 判为 `wait` 路由并直接 `halt`（v2.1.11 起无 `waitSession` 等待器） |
+| **唤醒门控 (`wake_or_pulse_gate`)** | 默认直达，开启 `privateWakePrefixRequired` 后须带前缀 | 检查群黑白名单与冷却。消息带聊天唤醒前缀时进入对话。额外聊天前缀留空时也可通过 @ 或回复机器人唤醒 |
+| **防回环与高频防护** | `ignoreSelfMessage`（默认 `true`）；`adminBypassWhitelist`（默认 `true`） | 同左；`ignoreAtAll` 默认 `false`，开启后才忽略 `@全体成员`；空 `@Bot` 默认建立 60 秒同发送者接续窗口，超时后回到旁听 |
 | **记忆隐私墙** | 写入 `visibility='private'`、`scope_key='<network>:private:<uid>'` | 写入 `group_shared`（`scope_key='<network>:group:<gid>'`）或 `public`；检索见 §5.3 |
 | **工具可见性 (`scope`)** | 隐藏 `group` 专属工具，开放 `private` 与 `all` 工具 | 隐藏 `private` 工具，开放 `group` 与 `all` 工具 |
 | **管理指令 (`adminOnly`)** | 仅 `ctx.auth.isAdmin` 为真时可见可用 | 同左；群主/群管（`senderRole`）**永不**授予 Bot 管理员权限 |
@@ -137,7 +139,7 @@ v2 废弃了旧版独立插件 `ext-proactive`（及其 `ThreadBook` 与写死 `
 
 ### 6.2 三级模型参数自主发现与自愈
 
-1. **L1 端点元数据直采**：拉取 `/v1/models`、`/v1beta/models`、`/props`（`llama.cpp`）或 `/api/show`（Ollama），提取真实 `contextWindow`、模态与向量维度。
+1. **L1 端点元数据直采**：拉取 `/v1/models`、`/v1beta/models`、`/props`（`llama.cpp`）或 `/api/show`（Ollama），提取真实上下文上限（`context_length` / `context_window` / `max_model_len` / `inputTokenLimit` 等）、最大输出（`max_output_tokens` / `outputTokenLimit` 等）、`supported_parameters`、上游声明的思考档位与输入模态。目录内部沿用 `contextWindow`，WebUI/API 视图统一映射为 `contextLength` 并同时返回 `maxOutputTokens`、`supportedParameters`、`reasoningLevels`、`modalities` 与能力布尔值；只有上游缺失对应字段时才退回名称启发式，且探测合并绝不覆盖 `manual: true` 的手动模型条目。
 2. **L2 启发式补全**：对只返回裸 ID 的反代网关，按规则补全 `vision` / `tools` / `jsonMode` / `reasoning`、`max_tokens` vs `max_completion_tokens` 与 `supportsTemperature`。
 3. **L3 运行时自愈**：遇 `400` 提示不支持 `response_format` 或 `temperature` 等参数时自动剔除字段重试，并将修正后的 `quirks` 写入 `data/model-catalog.json`。
 
@@ -149,6 +151,7 @@ v2 废弃了旧版独立插件 `ext-proactive`（及其 `ThreadBook` 与写死 `
 - **插件声明式选模**：插件在 `schema.fields` 声明 `type: 'model'`（可带 `modelFilter`），值类型为 `ModelSlotValue`，调用时传入 `ctx.llm.chat({ model: config.xxx, task })`。
 - **参数合并优先级**：`系统安全默认 < 模型库全局 defaultParams < 插件卡片 slot.params < 运行时覆盖`，最终经 `quirks` 过滤后发出。
 - **故障分级、流清理与历史净化**：
+  - 所有 `llm-router` 共享错误边界（HTTP 状态、传输、流内协议错误）与模型探测错误统一经 `redactLogText` 脱敏，`Bearer` / `sk-*` / `api_key` 等凭据不会进入错误消息或日志；WebUI 扩展路径令牌与管理员会话分表校验，不能作为 `/api/*` 普通会话使用。
   - 四个聊天驱动统一接入 `src/engine/timeout.ts` 的 `createIdleWatchdog`：`LLM_STREAM_IDLE = 60_000ms` 只覆盖等待下一帧，SSE 注释/心跳与 NDJSON 行均 `pulse()` 复位；总超时层级仍为 60s 空闲 < 150s 单次调用 < 300s Actor。
   - 流读取统一 `try/finally`：正常 EOF 只 `releaseLock()`；失败、空闲超时或调用方取消时先 `reader.cancel()` 再释放锁，禁止遗留半开响应体。
   - `LlmErrorCode` 为 `as const` 字符串联合，统一分类入口决定同模重试、切换候选或立即终止：

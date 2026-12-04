@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { hashPassword, readSystemSettings, verifyPasswordHash } from '../src/plugins/webui/system-settings.ts';
+import {
+  applySystemSettingsPatch,
+  DEFAULT_SYSTEM_SETTINGS,
+  hashPassword,
+  readSystemSettings,
+  verifyPasswordHash,
+} from '../src/plugins/webui/system-settings.ts';
 
 /**
  * 口令哈希：格式升级为 `scrypt:<N>:<salt>:<hash>` 后必须同时满足
@@ -45,18 +51,17 @@ describe('webui password hashing', () => {
   });
 });
 
-describe('system settings legacy compatibility', () => {
+describe('system settings proxy configuration', () => {
   const dirs: string[] = [];
   afterEach(() => {
     for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('silently ignores removed proxy / CLI profile fields from old system.json', () => {
+  it('defaults proxy fields and ignores unrelated legacy system.json fields', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-settings-'));
     dirs.push(dir);
     fs.writeFileSync(path.join(dir, 'system.json'), JSON.stringify({
       timezone: 'UTC',
-      httpProxy: 'http://127.0.0.1:7890',
       noProxy: 'localhost',
       githubProxy: 'https://ghfast.top',
       allowedCliProfiles: ['pi', 'dsh'],
@@ -66,9 +71,37 @@ describe('system settings legacy compatibility', () => {
     const settings = readSystemSettings(dir);
     expect(settings.timezone).toBe('UTC');
     expect(settings.cacheMaxMb).toBe(256);
-    expect(settings).not.toHaveProperty('httpProxy');
-    expect(settings).not.toHaveProperty('noProxy');
+    expect(settings.httpProxy).toBe('');
+    expect(settings.noProxy).toEqual(DEFAULT_SYSTEM_SETTINGS.noProxy);
     expect(settings).not.toHaveProperty('githubProxy');
     expect(settings).not.toHaveProperty('allowedCliProfiles');
+  });
+
+  it('reads, validates and persists proxy settings', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-settings-'));
+    dirs.push(dir);
+    fs.writeFileSync(path.join(dir, 'system.json'), JSON.stringify({
+      httpProxy: ' http://127.0.0.1:7890 ',
+      noProxy: [' localhost ', 'localhost', '', '*.internal'],
+    }), 'utf8');
+
+    const settings = readSystemSettings(dir);
+    expect(settings.httpProxy).toBe('http://127.0.0.1:7890');
+    expect(settings.noProxy).toEqual(['localhost', '*.internal']);
+
+    const patched = applySystemSettingsPatch(settings, {
+      httpProxy: 'socks5://127.0.0.1:1080',
+      noProxy: ['localhost', '127.0.0.1', '10.0.0.0/8'],
+    });
+    expect(patched.next.httpProxy).toBe('socks5://127.0.0.1:1080');
+    expect(patched.next.noProxy).toEqual(['localhost', '127.0.0.1', '10.0.0.0/8']);
+    expect(patched.next.noProxy).not.toBe(settings.noProxy);
+    expect(patched.next.authRateLimit).not.toBe(settings.authRateLimit);
+    expect(() => applySystemSettingsPatch(settings, { httpProxy: 1 })).toThrow(
+      'Field "httpProxy" must be a string',
+    );
+    expect(() => applySystemSettingsPatch(settings, { noProxy: [1] })).toThrow(
+      'Field "noProxy" must be an array of strings',
+    );
   });
 });

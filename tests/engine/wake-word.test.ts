@@ -3,7 +3,7 @@ import type { UnifiedImpulse } from '../../src/contracts.ts';
 import { evaluateWakeGate } from '../../src/engine/nodes/wake-gate.ts';
 
 /**
- * PROACT-04：群聊唤醒词（叫 Bot 名字即回，无需 @）与未命中时旁听。
+ * PROACT-04：群聊以配置前缀唤醒，未命中时旁听。
  */
 const NOW = Date.now();
 
@@ -25,19 +25,20 @@ function impulse(text: string, overrides: Partial<UnifiedImpulse> = {}): Unified
 }
 
 describe('PROACT-04 群聊唤醒词', () => {
-  it('命中 wakeWords 时进入 chat，未命中保持 observe', () => {
-    const config = { wakeWords: ['栞汐', 'Kenshio'] };
+  it('只在消息开头匹配唤醒词，并返回去掉唤醒词的正文', () => {
+    const config = { wakePrefixes: ['栞汐', 'Kenshio'] };
     expect(evaluateWakeGate({ impulse: impulse('栞汐今天好安静'), config, state: {} })).toMatchObject({
       route: 'chat',
-      reason: 'wake_word',
+      reason: 'chat_wake_prefix',
+      strippedText: '今天好安静',
     });
-    expect(evaluateWakeGate({ impulse: impulse('今天好热啊'), config, state: {} })).toMatchObject({
+    expect(evaluateWakeGate({ impulse: impulse('今天栞汐好安静'), config, state: {} })).toMatchObject({
       route: 'observe',
     });
   });
 
   it('@Bot / 回复 Bot / 私聊的既有优先级不被唤醒词破坏', () => {
-    const config = { wakeWords: ['栞汐'] };
+    const config = { wakePrefixes: ['栞汐'] };
     expect(evaluateWakeGate({ impulse: impulse('随便聊聊', { isAtBot: true }), config, state: {} }).reason).toBe('at_bot');
     expect(evaluateWakeGate({ impulse: impulse('随便聊聊', { isReplyToBot: true }), config, state: {} }).reason).toBe('reply_to_bot');
     expect(

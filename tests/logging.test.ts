@@ -109,6 +109,50 @@ describe('ctx.logs (per-plugin logger)', () => {
     expect(history.at(-1)?.message).toBe('[plugin:ext-demo] after rotation');
   });
 
+  it('configures the optional rotated file sink at runtime and stays inside dataDir', async () => {
+    const { ctx, dir } = await setup();
+    const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      ctx.logs.updateConfig({
+        defaultLevel: 'debug',
+        logFileEnable: true,
+        logFilePath: 'custom/app.log',
+        logFileMaxMb: 1,
+      });
+      expect(ctx.logs.defaultLevel).toBe('debug');
+
+      const appLog = path.join(dir, 'custom', 'app.log');
+      ctx.logs.forPlugin('ext-sink').debug('x'.repeat(1024 * 1024 + 32));
+      expect(fs.statSync(appLog).size).toBeGreaterThan(1024 * 1024);
+      ctx.logs.forPlugin('ext-sink').info('after rotation');
+
+      expect(fs.existsSync(`${appLog}.1`)).toBe(true);
+      expect(fs.readFileSync(appLog, 'utf8')).toContain('after rotation');
+
+      const outside = path.join(dir, '..', 'escape.log');
+      const outsideExisted = fs.existsSync(outside);
+      ctx.logs.updateConfig({ logFilePath: '../escape.log' });
+      ctx.logs.forPlugin('ext-sink').info('must not escape');
+      expect(fs.existsSync(outside)).toBe(outsideExisted);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps file logging disabled by default with the documented path and size', async () => {
+    const { ctx, dir } = await setup();
+    const spy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      expect(loggingPlugin.schema.fields.logFileEnable?.default).toBe(false);
+      expect(loggingPlugin.schema.fields.logFilePath?.default).toBe('logs/kenshio.log');
+      expect(loggingPlugin.schema.fields.logFileMaxMb?.default).toBe(20);
+      ctx.logs.forPlugin('ext-sink').info('daily only');
+      expect(fs.existsSync(path.join(dir, 'logs', 'kenshio.log'))).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('prefixes terminal output with an ISO timestamp and level', async () => {
     const { ctx } = await setup();
     const spy = vi.spyOn(console, 'log').mockImplementation(() => {});

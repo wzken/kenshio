@@ -22,17 +22,42 @@ export const schema: PluginConfigSchema = {
       options: ['debug', 'info', 'warn', 'error'],
       default: 'info',
     },
+    logFileEnable: {
+      type: 'boolean',
+      label: '附加文件日志',
+      default: false,
+      help: '在按日 JSONL 日志之外，再写入一个可配置路径的轮转文本文件。',
+    },
+    logFilePath: {
+      type: 'string',
+      label: '文件日志路径',
+      default: 'logs/kenshio.log',
+      help: '相对 data 目录；不允许越出 data 目录。',
+      advanced: true,
+    },
+    logFileMaxMb: {
+      type: 'number',
+      label: '单个文件日志上限（MB）',
+      default: 20,
+      slider: { min: 1, max: 512, step: 1 },
+      advanced: true,
+    },
   },
 };
 
 export interface LoggingPluginConfig {
   dataDir?: string;
   defaultLevel?: LogLevel;
+  logFileEnable?: boolean;
+  logFilePath?: string;
+  logFileMaxMb?: number;
 }
 
 const LEVEL_WEIGHT: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
 const LEVELS: LogLevel[] = ['debug', 'info', 'warn', 'error'];
 const MAX_LOG_FILE_BYTES = 10 * 1024 * 1024;
+const DEFAULT_APP_LOG_FILE = 'logs/kenshio.log';
+const DEFAULT_APP_LOG_MAX_MB = 20;
 const LOG_RETENTION_DAYS = 14;
 const DAY_MS = 24 * 60 * 60_000;
 const LOG_FILE_RE = /^kenshio-(\d{4})-(\d{2})-(\d{2})(?:\.\d+)?\.jsonl$/;
@@ -163,18 +188,22 @@ function formatExtra(rest: unknown[]): string {
 }
 
 class LoggerServiceImpl extends Service implements LoggerService {
-  readonly defaultLevel: LogLevel;
+  private currentDefaultLevel: LogLevel;
   private readonly ownerCtx: Context;
   private readonly levelsPath?: string;
   private readonly dataDir?: string;
   private readonly logDir?: string;
   private readonly levels = new Map<string, LogLevel>();
+  private logFileEnable = false;
+  private logFilePath = DEFAULT_APP_LOG_FILE;
+  private logFileMaxBytes = DEFAULT_APP_LOG_MAX_MB * 1024 * 1024;
   private activeDay = '';
 
   constructor(ctx: Context, config: LoggingPluginConfig = {}) {
     super(ctx, 'logs');
     this.ownerCtx = ctx;
-    this.defaultLevel = isLevel(config.defaultLevel) ? config.defaultLevel : 'info';
+    this.currentDefaultLevel = isLevel(config.defaultLevel) ? config.defaultLevel : 'info';
+    this.updateConfig(config as unknown as Record<string, unknown>);
     if (config.dataDir) {
       this.dataDir = path.resolve(config.dataDir);
       this.logDir = path.join(this.dataDir, 'logs');
@@ -193,6 +222,22 @@ class LoggerServiceImpl extends Service implements LoggerService {
     }
   }
 
+  get defaultLevel(): LogLevel {
+    return this.currentDefaultLevel;
+  }
+
+  updateConfig(config: Record<string, unknown>): void {
+    if (isLevel(config.defaultLevel)) this.currentDefaultLevel = config.defaultLevel;
+    if (typeof config.logFileEnable === 'boolean') this.logFileEnable = config.logFileEnable;
+    if (typeof config.logFilePath === 'string' && config.logFilePath.trim()) {
+      this.logFilePath = config.logFilePath.trim();
+    }
+    const maxMb = Number(config.logFileMaxMb);
+    if (Number.isFinite(maxMb)) {
+      this.logFileMaxBytes = Math.max(1, Math.min(512, Math.floor(maxMb))) * 1024 * 1024;
+    }
+  }
+
   forPlugin(rawName: string): PluginLogger {
     const plugin = String(rawName ?? '').trim().slice(0, 64) || 'anonymous';
     // 嵌套 emit 用箭头函数捕获 this 会让长方法更绕，这里保留别名
@@ -202,6 +247,7 @@ class LoggerServiceImpl extends Service implements LoggerService {
       if (LEVEL_WEIGHT[level] < LEVEL_WEIGHT[service.effectiveLevel(plugin)]) return;
       const line = redactLogText(`[plugin:${plugin}] ${String(message)}${formatExtra(rest)}`);
       service.appendPersisted(level, plugin, line);
+      service.appendConfiguredFile(level, line);
       // 统一出口：事件供 WebUI 实时流消费，控制台供容器日志排查；两路均已脱敏。
       try {
         service.ownerCtx.emit('log/entry', { level, plugin, message: line, ts: Date.now() });
@@ -244,7 +290,7 @@ class LoggerServiceImpl extends Service implements LoggerService {
   }
 
   private effectiveLevel(plugin: string): LogLevel {
-    return this.levels.get(plugin) ?? this.defaultLevel;
+    return this.levels.get(plugin) ?? this.currentDefaultLevel;
   }
 
   private persist(): void {
@@ -305,6 +351,52 @@ class LoggerServiceImpl extends Service implements LoggerService {
       fs.appendFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
     } catch (error) {
       writeConsole('warn', `[logging] 写入日志文件失败（业务继续）: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private configuredFilePath(): string | undefined {
+    if (!this.dataDir || !this.logFileEnable) return undefined;
+    const root = path.resolve(this.dataDir);
+    const target = path.isAbsolute(this.logFilePath)
+      ? path.resolve(this.logFilePath)
+      : path.resolve(root, this.logFilePath);
+    const relative = path.relative(root, target);
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      return undefined;
+    }
+    return target;
+  }
+
+  private rotateConfiguredIfNeeded(filePath: string, incomingBytes: number): void {
+    try {
+      const stat = fs.lstatSync(filePath);
+      if (stat.isSymbolicLink() || !stat.isFile()) throw new Error('日志文件不是普通文件');
+      if (stat.size + incomingBytes <= this.logFileMaxBytes) return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return;
+    }
+    let index = 1;
+    while (fs.existsSync(`${filePath}.${index}`)) index += 1;
+    fs.renameSync(filePath, `${filePath}.${index}`);
+  }
+
+  private appendConfiguredFile(level: LogLevel, message: string): void {
+    const filePath = this.configuredFilePath();
+    if (!filePath) return;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+      const realRoot = fs.realpathSync(path.resolve(this.dataDir!));
+      const realParent = fs.realpathSync(path.dirname(filePath));
+      const relative = path.relative(realRoot, realParent);
+      if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+        throw new Error('日志文件目录越出 dataDir');
+      }
+      const payload = `${terminalLine(level, message)}\n`;
+      this.rotateConfiguredIfNeeded(filePath, Buffer.byteLength(payload, 'utf8'));
+      fs.appendFileSync(filePath, payload, { encoding: 'utf8', mode: 0o600 });
+    } catch (error) {
+      writeConsole('warn', `[logging] 写入附加日志文件失败（业务继续）: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

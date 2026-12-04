@@ -197,7 +197,7 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
           'chat-gate': { cooldownMs: 10_000 },
         },
       },
-      // 真实 v2 唤醒门控：群消息必须 @Bot（或回复 Bot/命中同人窗）才会进入推理链；
+      // 群消息须带唤醒前缀、@Bot 或回复 Bot 才会进入推理链。
       // 冷却窗口内的第二次 @Bot 会走 wait 分支并保持沉默。
       turns: [
         { text: '大家好，今天好热', isAtBot: false },

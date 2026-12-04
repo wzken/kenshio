@@ -59,6 +59,57 @@ describe('OpenAI-compatible model discovery', () => {
     ).rejects.toThrow(/404/);
     expect(urls).toEqual(['https://gateway.example/v1/models']);
   });
+
+  it('returns real upstream metadata for a brand-new model id', async () => {
+    const entries = await discoverOpenAiModels(
+      endpoint,
+      (async () =>
+        jsonResponse({
+          data: [
+            {
+              id: 'acme/quantum-9',
+              context_window: 131072,
+              max_output_tokens: 16384,
+              supported_parameters: ['tools', 'response_format', 'reasoning'],
+              supported_reasoning_efforts: ['low', 'high'],
+              architecture: { input_modalities: ['text', 'image'] },
+            },
+          ],
+        })) as typeof fetch,
+    );
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      uid: 'gw/acme/quantum-9',
+      contextWindow: 131072,
+      maxOutputTokens: 16384,
+      supportedParameters: ['tools', 'response_format', 'reasoning'],
+      reasoningLevels: ['low', 'high'],
+      modalities: ['text', 'image'],
+      capabilities: {
+        vision: true,
+        tools: true,
+        jsonMode: true,
+        reasoning: true,
+        embedding: false,
+        decision: false,
+      },
+    });
+  });
+
+  it('accepts the documented context/output aliases', () => {
+    const cases: Array<[Record<string, unknown>, number, number]> = [
+      [{ context_length: 32000, max_output_tokens: 4096 }, 32000, 4096],
+      [{ context_window: 64000, maxOutputTokens: 8192 }, 64000, 8192],
+      [{ max_model_len: 96000, outputTokenLimit: 12288 }, 96000, 12288],
+      [{ inputTokenLimit: 128000, output_token_limit: 16384 }, 128000, 16384],
+      [{ input_token_limit: 192000, max_completion_tokens: 24576 }, 192000, 24576],
+    ];
+    for (const [meta, contextWindow, maxOutputTokens] of cases) {
+      const entry = inferModelCatalogEntry('gw', 'brand-new-model', meta);
+      expect(entry.contextWindow, JSON.stringify(meta)).toBe(contextWindow);
+      expect(entry.maxOutputTokens, JSON.stringify(meta)).toBe(maxOutputTokens);
+    }
+  });
 });
 
 describe('capability inference from upstream metadata', () => {
@@ -87,6 +138,26 @@ describe('capability inference from upstream metadata', () => {
     });
     expect(entry.capabilities.vision).toBe(false);
     expect(entry.capabilities.tools).toBe(false);
+  });
+
+  it('keeps declared reasoning levels and modalities even when the name is unknown', () => {
+    const entry = inferModelCatalogEntry('gw', 'vendor/unknown-2027', {
+      context_length: 1000000,
+      max_output_tokens: 64000,
+      supported_parameters: ['tools', 'reasoning'],
+      reasoningLevels: ['minimal', 'low', 'medium', 'high'],
+      modalities: ['text', 'image', 'audio'],
+    });
+    expect(entry.contextWindow).toBe(1000000);
+    expect(entry.maxOutputTokens).toBe(64000);
+    expect(entry.supportedParameters).toEqual(['tools', 'reasoning']);
+    expect(entry.reasoningLevels).toEqual(['minimal', 'low', 'medium', 'high']);
+    expect(entry.modalities).toEqual(['text', 'image', 'audio']);
+    expect(entry.capabilities).toMatchObject({
+      vision: true,
+      tools: true,
+      reasoning: true,
+    });
   });
 
   it('reads Gemini supportedGenerationMethods for embedding and decision', () => {

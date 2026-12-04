@@ -10,6 +10,8 @@ export interface AuthRateLimitConfig {
 export interface SystemSettings {
   timezone: string;
   hfMirror: string;
+  httpProxy: string;
+  noProxy: string[];
   cacheMaxMb: number;
   authRateLimit: AuthRateLimitConfig;
   trustProxyHeaders: boolean;
@@ -19,6 +21,8 @@ export interface SystemSettings {
 export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   timezone: 'Asia/Shanghai',
   hfMirror: '',
+  httpProxy: '',
+  noProxy: ['localhost', '127.0.0.1', '::1', '10.*', '192.168.*'],
   cacheMaxMb: 512,
   authRateLimit: { maxAttempts: 5, windowMs: 15 * 60_000 },
   trustProxyHeaders: false,
@@ -83,6 +87,7 @@ export function readSystemSettings(dataDir: string): SystemSettings {
   const defaults = (): SystemSettings => ({
     ...DEFAULT_SYSTEM_SETTINGS,
     authRateLimit: { ...DEFAULT_SYSTEM_SETTINGS.authRateLimit },
+    noProxy: [...DEFAULT_SYSTEM_SETTINGS.noProxy],
   });
   try {
     if (!fs.existsSync(filePath)) return defaults();
@@ -94,6 +99,17 @@ export function readSystemSettings(dataDir: string): SystemSettings {
       ...DEFAULT_SYSTEM_SETTINGS,
       ...(typeof parsed.timezone === 'string' ? { timezone: parsed.timezone } : {}),
       ...(typeof parsed.hfMirror === 'string' ? { hfMirror: parsed.hfMirror } : {}),
+      ...(typeof parsed.httpProxy === 'string' ? { httpProxy: parsed.httpProxy.trim() } : {}),
+      noProxy: Array.isArray(parsed.noProxy)
+        ? [
+            ...new Set(
+              parsed.noProxy
+                .filter((item): item is string => typeof item === 'string')
+                .map((item) => item.trim())
+                .filter(Boolean),
+            ),
+          ]
+        : [...DEFAULT_SYSTEM_SETTINGS.noProxy],
       cacheMaxMb:
         typeof rawCacheMaxMb === 'number' && Number.isFinite(rawCacheMaxMb) && rawCacheMaxMb >= 16
           ? rawCacheMaxMb
@@ -131,6 +147,7 @@ export function getPublicSystemSettings(
   const { webuiPasswordHash, ...rest } = settings;
   return {
     ...rest,
+    noProxy: [...rest.noProxy],
     hasPassword: Boolean(webuiPasswordHash),
   };
 }
@@ -152,14 +169,29 @@ export function applySystemSettingsPatch(
   const next: SystemSettings = {
     ...current,
     authRateLimit: { ...current.authRateLimit },
+    noProxy: [...current.noProxy],
   };
 
-  const stringKeys = ['timezone', 'hfMirror'] as const;
+  const stringKeys = ['timezone', 'hfMirror', 'httpProxy'] as const;
   for (const key of stringKeys) {
     if (patch[key] !== undefined) {
       if (typeof patch[key] !== 'string') throw new Error(`Field "${key}" must be a string`);
       next[key] = patch[key];
     }
+  }
+
+  if (patch.noProxy !== undefined) {
+    if (!Array.isArray(patch.noProxy) || patch.noProxy.some((item) => typeof item !== 'string')) {
+      throw new Error('Field "noProxy" must be an array of strings');
+    }
+    const items = patch.noProxy.filter((item): item is string => typeof item === 'string');
+    next.noProxy = [
+      ...new Set(
+        items
+          .map((item) => item.trim())
+          .filter((item) => item && !item.includes('\0')),
+      ),
+    ];
   }
 
   if (patch.cacheMaxMb !== undefined) {

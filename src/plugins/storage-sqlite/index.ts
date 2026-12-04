@@ -26,7 +26,24 @@ export const inject: string[] = [];
 
 export const schema: PluginConfigSchema = {
   title: 'SQLite 统一存储与向量检索',
-  fields: {},
+  fields: {
+    dbPath: {
+      type: 'string',
+      label: '数据库文件路径（留空使用 data/memory.db）',
+      default: '',
+      requiresRestart: true,
+      advanced: true,
+    },
+    memberAliasTtlDays: {
+      type: 'number',
+      label: '群成员身份兜底有效期（天）',
+      default: 30,
+      slider: { min: 0, max: 365, step: 1 },
+      requiresRestart: true,
+      advanced: true,
+      help: '0 表示不启用；退群事件缺失时用于避免永久保留群记忆访问权限。',
+    },
+  },
 };
 
 export interface StorageSqliteConfig {

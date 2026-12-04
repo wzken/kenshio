@@ -1,11 +1,22 @@
 import {
   Context,
   pluginLogger,
+  type OutboundMessage,
   type PlatformAdapter,
   type PluginConfigSchema,
+  type TurnCompleted,
+  type TurnStarted,
   type UnifiedMessageEvent,
   type ReplyContent,
 } from '../../contracts.ts';
+import {
+  mapDeliveryContentPaths,
+  normalizePathMappings,
+} from '../adapter-path-mapping.ts';
+import {
+  normalizePreAckEmoji,
+  pickPreAckEmoji,
+} from '../adapter-pre-ack.ts';
 import {
   buildOneBotFileUploadRequests,
   buildOneBotSendPlan,
@@ -86,6 +97,19 @@ export const schema: PluginConfigSchema = {
       label: '允许处理机器人自身回显消息（谨慎开启，防回环）',
       default: false,
     },
+    preAckEmoji: {
+      type: 'json',
+      label: '思考前贴表情',
+      default: { enable: false, emojis: [] },
+      help: 'OneBot: { "enable": true, "emojis": ["76"] }；回合结束后默认撤回，可加 "keepOnComplete": true 保留。',
+    },
+    pathMapping: {
+      type: 'json',
+      label: '容器媒体路径映射',
+      default: [],
+      advanced: true,
+      help: '例如 [{ "from": "/app/data", "to": "D:/kenshio/data" }]；最长前缀优先，仅映射路径段边界。',
+    },
   },
 };
 
@@ -104,8 +128,45 @@ export interface OneBotAdapterConfig {
   forwardThresholdChars?: number;
   replyWithQuote?: boolean;
   allowSelfMessage?: boolean;
+  preAckEmoji?: unknown;
+  pathMapping?: unknown;
   onReverseListening?: (port: number) => void;
   onServerError?: (err: Error) => void;
+  requireConnection?: boolean;
+}
+
+declare module '@deepseek-ai/cordis' {
+  interface Context { onebotAdapter: { updateConfig(config: OneBotAdapterConfig): void } }
+}
+
+function connectionConfig(config: OneBotAdapterConfig) {
+  return {
+    mode: config.mode ?? (config.wsUrl ? 'forward' : 'disabled'),
+    wsUrl: config.wsUrl ?? '',
+    reverseHost: config.reverseHost ?? '127.0.0.1',
+    reversePort: config.reversePort ?? 6199,
+    reversePath: config.reversePath ?? '/onebot/v11/ws',
+    accessToken: config.accessToken?.trim() ?? '',
+    reconnectBaseMs: Math.max(50, config.reconnectBaseMs ?? 1000),
+    reconnectMaxMs: Math.max(50, config.reconnectMaxMs ?? 30_000),
+    handshakeTimeoutMs: Math.max(100, Math.floor(Number(config.handshakeTimeoutMs) || 10_000)),
+    heartbeatTimeoutMs: config.heartbeatTimeoutMs,
+  } as const;
+}
+
+export function connectionFingerprint(config: OneBotAdapterConfig): string {
+  return JSON.stringify(connectionConfig(config));
+}
+
+function strategyConfig(config: OneBotAdapterConfig) {
+  return {
+    actionTimeoutMs: Math.max(100, config.actionTimeoutMs ?? 15_000),
+    forwardThresholdChars: config.forwardThresholdChars ?? 1500,
+    replyWithQuote: config.replyWithQuote === true,
+    allowSelfMessage: config.allowSelfMessage === true,
+    preAckEmoji: normalizePreAckEmoji(config.preAckEmoji, { emojis: [] }),
+    pathMapping: normalizePathMappings(config.pathMapping),
+  };
 }
 
 export interface OneBotVersionInfo {
@@ -180,16 +241,9 @@ export function applyReplyQuotePolicy(
     : { ...content, quote: content.quote ?? replyWithQuote };
 }
 
-export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
-  const mode = config.mode ?? (config.wsUrl ? 'forward' : 'disabled');
-  const actionTimeoutMs = Math.max(100, config.actionTimeoutMs ?? 15_000);
-  const handshakeTimeoutMs = Math.max(
-    100,
-    Math.floor(Number(config.handshakeTimeoutMs) || 10_000),
-  );
-  const forwardThresholdChars = config.forwardThresholdChars ?? 1500;
-  const replyWithQuote = config.replyWithQuote === true;
-  const allowSelfMessage = config.allowSelfMessage === true;
+export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Promise<void> {
+  let strategy = strategyConfig(config);
+  ctx.provide('onebotAdapter', { updateConfig: (next) => { strategy = strategyConfig(next); } });
   const log = pluginLogger(ctx, name);
 
   let echoSeq = 1;
@@ -230,7 +284,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
   const callAction = (
     action: string,
     params: Record<string, unknown> = {},
-    timeoutMs = actionTimeoutMs,
+    timeoutMs = strategy.actionTimeoutMs,
     signal?: AbortSignal,
   ): Promise<unknown> => {
     return new Promise((resolve, reject) => {
@@ -271,13 +325,15 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
 
   const sendReply = async (
     sessionId: string,
-    content: ReplyContent,
+    content: ReplyContent | OutboundMessage,
     replyToMessageId?: string,
     signal: AbortSignal = sendAbort.signal,
   ): Promise<string | undefined> => {
+    const { actionTimeoutMs, pathMapping, forwardThresholdChars } = strategy;
+    const mappedContent = mapDeliveryContentPaths(content, pathMapping);
     const plan = buildOneBotSendPlan({
       sessionId,
-      content,
+      content: mappedContent,
       replyToMessageId,
       selfId,
       forwardThresholdChars,
@@ -302,7 +358,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
 
     // 文件：OneBot 用独立的 upload_group_file / upload_private_file 动作，
     // 不能塞进消息段（部分协议端会静默丢弃）。逐个投递，单个失败降级为 file 段。
-    const files = typeof content === 'string' ? [] : (content.files ?? []);
+    const files = typeof mappedContent === 'string' ? [] : (mappedContent.files ?? []);
     if (files.length === 0) return firstMessageId;
     const uploads = buildOneBotFileUploadRequests({ sessionId, files });
     const isGroup = sessionId.startsWith('group:');
@@ -354,7 +410,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
 
   /** SILK/AMR 转码：get_record 是扩展动作，3s 内拿不到就回退原链接，绝不卡住入站。 */
   const getRecordForAsr = (file: string, signal: AbortSignal): Promise<unknown> =>
-    callAction('get_record', { file, out_format: 'mp3' }, Math.min(actionTimeoutMs, 3000), signal);
+    callAction('get_record', { file, out_format: 'mp3' }, Math.min(strategy.actionTimeoutMs, 3000), signal);
 
   const getGroupNameCached = async (groupId: string): Promise<string | undefined> => {
     const now = Date.now();
@@ -398,6 +454,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
    */
   const announceConnected = async (probed: Promise<void>): Promise<void> => {
     await probed;
+    if (unloading) return;
     let login: Record<string, unknown> | undefined;
     try {
       const data = await callAction('get_login_info', {});
@@ -405,6 +462,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
     } catch {
       // 拿不到登录信息不影响提醒，退回心跳学到的 selfId
     }
+    if (unloading) return;
     const uin = String(login?.user_id ?? '') || selfId || '未知';
     const nickname = typeof login?.nickname === 'string' ? login.nickname.trim() : '';
     const app = versionInfo ? `${versionInfo.appName} ${versionInfo.appVersion}`.trim() : '未知协议端';
@@ -480,7 +538,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
       const effectiveSelfId =
         selfId || (rawMsg.self_id !== undefined ? String(rawMsg.self_id) : '');
       if (
-        !allowSelfMessage &&
+        !strategy.allowSelfMessage &&
         effectiveSelfId &&
         rawMsg.user_id !== undefined &&
         String(rawMsg.user_id) === effectiveSelfId
@@ -501,10 +559,11 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
         getGroupName: getGroupNameCached,
         getRecord: getRecordForAsr,
         replyFn: async (content) => {
-          const normalized = applyReplyQuotePolicy(content, replyWithQuote);
+          const normalized = applyReplyQuotePolicy(content, strategy.replyWithQuote);
           await sendReply(targetSessionId, normalized, msgId);
         },
       });
+      if (unloading) return;
 
       // v2 主线唯一入口：ingress 内部完成 handleControl → platform.ingest → TurnRunner。
       // v2.1.11 起没有 v1 dispatch 回滚路径：缺少 ingress 视为内核装配错误，直接拒绝。
@@ -515,16 +574,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
   };
 
   transport = new OneBotWsTransport({
-    mode,
-    wsUrl: config.wsUrl,
-    reverseHost: config.reverseHost ?? '127.0.0.1',
-    reversePort: config.reversePort ?? 6199,
-    reversePath: config.reversePath ?? '/onebot/v11/ws',
-    accessToken: config.accessToken?.trim() ?? '',
-    reconnectBaseMs: Math.max(50, config.reconnectBaseMs ?? 1000),
-    reconnectMaxMs: Math.max(50, config.reconnectMaxMs ?? 30_000),
-    handshakeTimeoutMs,
-    heartbeatTimeoutMs: config.heartbeatTimeoutMs,
+    ...connectionConfig(config),
     onReverseListening: config.onReverseListening,
     onServerError: config.onServerError,
     onFrame: (text) => {
@@ -534,7 +584,7 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
     },
     onConnected: () => {
       sendAbort = new AbortController();
-      void announceConnected(probeVersionInfo());
+      void announceConnected(probeVersionInfo()).catch((error) => log.warn('OneBot 接入通知失败', error));
     },
     onDisconnected: (reason) => {
       sendAbort.abort();
@@ -544,6 +594,46 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
       if (!unloading) log.warn(`OneBot 连接断开：${reason}（协议端会自动重连）`);
       rejectAllPending(reason);
     },
+  });
+
+  const preAckReactions = new Map<string, { messageId: string; emoji: string; keepOnComplete: boolean }>();
+  const preAckKey = (event: UnifiedMessageEvent): string =>
+    `${event.sessionId}:${event.messageId ?? ''}`;
+  ctx.on('turn/started', (turn: TurnStarted) => {
+    const { event } = turn;
+    if (event.platform !== 'onebot' || !event.messageId) return;
+    const emoji = pickPreAckEmoji(strategy.preAckEmoji);
+    if (!emoji) return;
+    const key = preAckKey(event);
+    preAckReactions.set(key, { messageId: event.messageId, emoji, keepOnComplete: strategy.preAckEmoji.keepOnComplete });
+    const messageId = /^-?\d+$/.test(event.messageId) ? Number(event.messageId) : event.messageId;
+    void callAction('set_msg_emoji_like', {
+      message_id: messageId,
+      emoji_id: emoji,
+      set: true,
+    }, Math.min(strategy.actionTimeoutMs, 3000)).catch((error) => {
+      preAckReactions.delete(key);
+      log.warn('预回应表情设置失败（忽略）', error);
+    });
+  });
+  ctx.on('turn/completed', (turn: TurnCompleted) => {
+    const { event } = turn;
+    if (event.platform !== 'onebot' || !event.messageId) return;
+    const key = preAckKey(event);
+    const pending = preAckReactions.get(key);
+    if (!pending) return;
+    preAckReactions.delete(key);
+    if (pending.keepOnComplete) return;
+    const messageId = /^-?\d+$/.test(pending.messageId)
+      ? Number(pending.messageId)
+      : pending.messageId;
+    void callAction('set_msg_emoji_like', {
+      message_id: messageId,
+      emoji_id: pending.emoji,
+      set: false,
+    }, Math.min(strategy.actionTimeoutMs, 3000)).catch((error) => {
+      log.warn('预回应表情撤回失败（忽略）', error);
+    });
   });
 
   const platform = ctx.get('platform');
@@ -568,8 +658,8 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
         if (!transport.isOpen) return { notSent: 'OneBot WebSocket is not connected' };
         const messageId = await sendReply(
           `${target.chatType}:${target.targetId}`,
-          content as ReplyContent,
-          undefined,
+          { ...content, quote: content.quote ?? strategy.replyWithQuote },
+          target.replyToMessageId,
           signal,
         );
         return messageId ? { messageId } : undefined;
@@ -584,11 +674,11 @@ export function apply(ctx: Context, config: OneBotAdapterConfig = {}): void {
     });
   }
 
-  transport.start();
-
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     unloading = true;
     sendAbort.abort();
-    transport.dispose();
+    await transport.dispose();
   });
+  if (config.requireConnection) return transport.startConnected();
+  transport.start();
 }

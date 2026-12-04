@@ -550,8 +550,9 @@ describe('提供商与配置中心：错误原因、密钥哨兵与并发一致�
     expect(configView!.src).not.toContain('插件参数暂不提供可视化表单');
 
     // 保存仍走既有 PUT，成功后刷新插件配置状态
-    expect(configView!.src).toContain('/api/configs/${encodeURIComponent(selectedName)}');
-    expect(configView!.src).toContain('onConfigSaved?.(selectedName)');
+    expect(configView!.src).toContain('const name = selectedName;');
+    expect(configView!.src).toContain('/api/configs/${encodeURIComponent(name)}');
+    expect(configView!.src).toContain('onConfigSaved?.(name)');
 
     // 停用/加载失败的插件在清单与详情都要标注状态
     expect(configView!.src).toContain("return '已停用'");
@@ -572,15 +573,30 @@ describe('提供商与配置中心：错误原因、密钥哨兵与并发一致�
   });
 
   it('shows the effective command and chat prefix examples from the current draft', () => {
-    expect(wakePrefixExamples()).toEqual({ commandPrefix: '/', chatPrefix: '' });
-    expect(wakePrefixExamples({ wakePrefixes: [' / '], chatWakePrefix: ' chat ' }))
-      .toEqual({ commandPrefix: '/', chatPrefix: '/chat' });
-    expect(wakePrefixExamples({ wakePrefixes: ['!'], chatWakePrefix: 'chat' }))
-      .toEqual({ commandPrefix: '!', chatPrefix: '!chat' });
-    expect(wakePrefixExamples({ wakePrefixes: [' ', '!', ' !! '], chatWakePrefix: 'chat' }))
-      .toEqual({ commandPrefix: '!!', chatPrefix: '!!chat' });
-    expect(wakePrefixExamples({ wakePrefixes: [], chatWakePrefix: ' chat ' }))
-      .toEqual({ commandPrefix: '/', chatPrefix: '/chat' });
+    expect(wakePrefixExamples()).toEqual({
+      commandPrefix: '/',
+      chatPrefix: '/',
+      groupWakePrefixRequired: false,
+      privateWakePrefixRequired: false,
+    });
+    expect(wakePrefixExamples({ wakePrefixes: [' ! '], chatWakePrefix: ' ', privateWakePrefixRequired: true })).toEqual({
+      commandPrefix: '!',
+      chatPrefix: '!',
+      groupWakePrefixRequired: false,
+      privateWakePrefixRequired: true,
+    });
+    expect(wakePrefixExamples({ wakePrefixes: [' ', '!', ' !! '], chatWakePrefix: ' chat ' })).toEqual({
+      commandPrefix: '!!',
+      chatPrefix: '!!chat',
+      groupWakePrefixRequired: true,
+      privateWakePrefixRequired: false,
+    });
+    expect(wakePrefixExamples({ wakePrefixes: [], chatWakePrefix: 'chat', privateWakePrefixRequired: true })).toEqual({
+      commandPrefix: '/',
+      chatPrefix: '/chat',
+      groupWakePrefixRequired: true,
+      privateWakePrefixRequired: true,
+    });
   });
 
   it('saves overrides incrementally instead of replacing the whole table', () => {

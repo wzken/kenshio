@@ -110,6 +110,7 @@ export class WebuiAuthManager {
   private readonly authDisabled: boolean;
   private readonly sessionTtlMs: number;
   private readonly sessionsPath: string;
+  private readonly onSettingsChanged?: (settings: SystemSettings) => void;
   /** key = token 的 SHA-256 哈希；明文 token 只出现在请求/响应里，不长期驻留内存。 */
   private readonly sessions = new Map<string, SessionRecord>();
   private readonly extTokens = new Map<string, ExtPathTokenRecord>();
@@ -125,10 +126,12 @@ export class WebuiAuthManager {
     password?: string;
     authDisabled?: boolean;
     sessionTtlMs?: number;
+    onSettingsChanged?: (settings: SystemSettings) => void;
   }) {
     this.dataDir = opts.dataDir;
     this.authDisabled = opts.authDisabled ?? false;
     this.sessionTtlMs = opts.sessionTtlMs ?? 24 * 60 * 60_000;
+    this.onSettingsChanged = opts.onSettingsChanged;
     this.sessionsPath = path.join(opts.dataDir, SESSION_STORE_FILE);
     this.settings = readSystemSettings(this.dataDir);
     this.loadSessions();
@@ -258,6 +261,7 @@ export class WebuiAuthManager {
     const { next, passwordChanged } = applySystemSettingsPatch(this.settings, patch);
     saveSystemSettings(this.dataDir, next);
     this.settings = next;
+    this.onSettingsChanged?.(this.getSettings());
     if (passwordChanged) {
       this.generatedPassword = undefined;
       this.sessions.clear();

@@ -11,6 +11,7 @@ import type {
   UnifiedMessageEvent,
 } from '../contracts.ts';
 import { sanitizeActionCards } from './action-card.ts';
+import { clampToolResult } from './reply-format.ts';
 import type { SteerInjection } from './actor.ts';
 import { RepeatToolGuard, softLandingReminder } from './repeat-tool-guard.ts';
 import { createDeadline, raceWithSignal, timeoutOf } from './timeout.ts';
@@ -21,6 +22,7 @@ import {
   pruneContextForLlm,
   spillToolOutput,
 } from './tool-spill.ts';
+import { redactLogText } from '../plugins/logging/index.ts';
 
 /**
  * v2 主线推理循环。
@@ -36,6 +38,8 @@ export interface ReasonLoopOptions {
   llm: LlmService;
   pipeline: PipelineService;
   event: UnifiedMessageEvent;
+  /** 内部会话键；群聊 uniqueSession 开启时与投递 sessionId 分离。 */
+  sessionId?: string;
   systemPrompt: string;
   /** 与 systemPrompt 同源的真实系统块；Anthropic 按块打缓存断点。 */
   systemBlocks?: readonly { text: string; cache?: boolean }[];
@@ -54,6 +58,8 @@ export interface ReasonLoopOptions {
   displayReasoningText?: boolean;
   /** 是否向前端推送工具开始/结束状态，默认 true。 */
   showToolUseStatus?: boolean;
+  /** 工具完成时是否附带脱敏、截断后的结果摘要，默认 false。 */
+  showToolCallResult?: boolean;
   /** 目标模型上下文窗口；缺省按 128k 估算。 */
   contextWindow?: number;
   /** 为输出/协议开销预留的 token；缺省 1024。 */
@@ -154,6 +160,7 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     toolResultMaxChars = DEFAULT_TOOL_RESULT_MAX_CHARS,
     displayReasoningText = false,
     showToolUseStatus = true,
+    showToolCallResult = false,
     contextWindow = 128_000,
     reservedTokens = DEFAULT_CONTEXT_RESERVED_TOKENS,
     dataDir,
@@ -180,7 +187,8 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
   });
   const progress = showToolUseStatus ? emitProgress : () => {};
   const repeatGuard = new RepeatToolGuard(pollingTools?.length ? { pollingTools } : {});
-  const spillTurnId = event.messageId?.trim() || `${event.sessionId}-${Date.now().toString(36)}`;
+  const internalSessionId = options.sessionId || event.sessionId;
+  const spillTurnId = event.messageId?.trim() || `${internalSessionId}-${Date.now().toString(36)}`;
 
   let usage: LlmUsage | undefined;
   let toolTurns = 0;
@@ -269,7 +277,7 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
         result = await raceWithSignal(llm.chat({
           task: 'chat',
           ...(options.model ? { model: options.model } : {}),
-          sessionId: event.sessionId,
+          sessionId: internalSessionId,
           systemPrompt,
           ...(systemBlocks ? { systemBlocks } : {}),
           messages,
@@ -411,7 +419,13 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
       });
       if (reminder) output = `${output}\n\n${reminder}`;
       messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: output });
-      progress('tool_end', call.name, output.slice(0, 200));
+      progress(
+        'tool_end',
+        call.name,
+        showToolCallResult
+          ? clampToolResult(redactLogText(output).replace(/\s+/g, ' ').trim(), 200)
+          : undefined,
+      );
       if (signal?.aborted) return finish(buffered.join('\n'), true);
     }
 

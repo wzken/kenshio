@@ -577,12 +577,22 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const deleting = new Set<string>();
   const runningJobIds = new Set<string>();
   const activeRuns = new Map<string, ActiveRun>();
-  // The scheduler creates a fresh reply function for each execution. It survives event
-  // copies in the Actor and cannot be supplied by incoming message data or tool arguments.
-  const replyRuns = new WeakMap<UnifiedMessageEvent['reply'], {
+  // The scheduler owns each raw event object. Keeping the run binding keyed by that
+  // object survives reply wrapping and turn-event copies without trusting message fields.
+  const rawRuns = new WeakMap<object, {
     run: ActiveRun;
     jobIds: ReadonlySet<string>;
   }>();
+  const bindRun = (
+    event: UnifiedMessageEvent,
+    binding: { run: ActiveRun; jobIds: ReadonlySet<string> },
+  ): void => {
+    if (event.raw && typeof event.raw === 'object') rawRuns.set(event.raw, binding);
+  };
+  const runOf = (event: UnifiedMessageEvent | undefined) => {
+    const raw = event?.raw;
+    return raw && typeof raw === 'object' ? rawRuns.get(raw) : undefined;
+  };
   const activeControllers = new Set<AbortController>();
   let unloading = false;
 
@@ -714,7 +724,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
             replied = true;
             await deliver(job, content);
           });
-          replyRuns.set(event.reply, { run: active, jobIds: new Set([job.id]) });
+          bindRun(event, { run: active, jobIds: new Set([job.id]) });
           const result = await ctx.pipeline.invokeTool(job.payload, job.toolArgs ?? {}, event, controller.signal);
           if (!replied && result !== undefined && result !== null) {
             assertActive(controller);
@@ -755,7 +765,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       assertActive(controller);
       await deliver(first.job, content);
     });
-    replyRuns.set(event.reply, {
+    bindRun(event, {
       run: active,
       jobIds: new Set(claims.map(({ job }) => job.id)),
     });
@@ -899,7 +909,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     try {
       const active = activeRuns.get(id);
       if (active) {
-        const caller = event && replyRuns.get(event.reply)?.run;
+        const caller = runOf(event)?.run;
         if (caller === active) {
           // The caller is part of this run and must return before the run can settle.
           const removed = repo.remove(id);
@@ -1106,7 +1116,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       if (!job || job.target.sessionId !== event?.sessionId) {
         return '拒绝操作：任务不存在或不属于当前会话';
       }
-      const source = event && replyRuns.get(event.reply);
+      const source = runOf(event);
       const isOwnRun = source?.jobIds.has(job.id) === true && source.run === activeRuns.get(job.id);
       if (!isOwnRun && !canManage(job, event)) {
         return '拒绝操作：仅任务创建者或 Bot 管理员可以取消该任务';

@@ -16,6 +16,7 @@ import {
   withStreamContext,
   type OpenAiChatCallOptions,
 } from './openai-driver.ts';
+import { endpointSecretValues } from './redaction.ts';
 import type { OpenAiWireMessage } from './sanitize.ts';
 
 interface OllamaMessage {
@@ -107,10 +108,11 @@ function consumeOllamaChunk(
   chunk: Record<string, unknown>,
   state: OllamaParseState,
   onDelta?: (delta: { text?: string; reasoning?: string }) => void,
+  secrets: readonly string[] = [],
 ): void {
   if (chunk.error !== undefined && chunk.error !== null) {
     const message = `Ollama stream error: ${describeUpstreamError(chunk.error)}`;
-    throw new UpstreamStreamError(message, streamErrorCode(message), state.sawEffectiveFrame);
+    throw new UpstreamStreamError(message, streamErrorCode(message), state.sawEffectiveFrame, { secrets });
   }
   if (typeof chunk.prompt_eval_count === 'number') state.promptEvalCount = chunk.prompt_eval_count;
   if (typeof chunk.eval_count === 'number') state.evalCount = chunk.eval_count;
@@ -151,18 +153,20 @@ function consumeOllamaChunk(
 
 export async function callOllamaChat(opts: OpenAiChatCallOptions): Promise<ChatResult> {
   const startedAt = Date.now();
+  const secrets = endpointSecretValues(opts.endpoint);
   const base = resolveOllamaBase(opts.endpoint.baseUrl);
   const resp = await fetchUpstream(opts.fetchImpl, `${base}/api/chat`, {
     method: 'POST',
     headers: buildOllamaHeaders(opts.endpoint, true),
     body: JSON.stringify(buildOllamaPayload(opts)),
     signal: opts.signal,
-  });
+  }, secrets);
   if (!resp.ok) {
     throw new HttpStatusError(
       resp.status,
       await resp.text().catch(() => ''),
       resp.headers.get('retry-after'),
+      secrets,
     );
   }
 
@@ -181,13 +185,13 @@ export async function callOllamaChat(opts: OpenAiChatCallOptions): Promise<ChatR
       } catch {
         return;
       }
-      consumeOllamaChunk(parsed, state, opts.onDelta);
+      consumeOllamaChunk(parsed, state, opts.onDelta, secrets);
     };
     const readNext = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
       try {
         return await idle.raceNext(reader.read());
       } catch (error) {
-        throw withStreamContext(error, state.sawEffectiveFrame, LLM_ERROR_CODES.TRANSPORT);
+        throw withStreamContext(error, state.sawEffectiveFrame, LLM_ERROR_CODES.TRANSPORT, secrets);
       }
     };
     let completed = false;
@@ -210,13 +214,13 @@ export async function callOllamaChat(opts: OpenAiChatCallOptions): Promise<ChatR
         processLine(buffer);
       }
     } catch (error) {
-      throw withStreamContext(error, state.sawEffectiveFrame, LLM_ERROR_CODES.UNKNOWN);
+      throw withStreamContext(error, state.sawEffectiveFrame, LLM_ERROR_CODES.UNKNOWN, secrets);
     } finally {
       await closeStreamReader(reader, completed);
       idle.dispose();
     }
   } else {
-    consumeOllamaChunk((await resp.json()) as Record<string, unknown>, state, opts.onDelta);
+    consumeOllamaChunk((await resp.json()) as Record<string, unknown>, state, opts.onDelta, secrets);
   }
 
   const finishReason =
@@ -229,6 +233,7 @@ export async function callOllamaChat(opts: OpenAiChatCallOptions): Promise<ChatR
       'Ollama response produced no usable content after length truncation',
       LLM_ERROR_CODES.UNKNOWN,
       true,
+      { secrets },
     );
   }
   if (finishReason === 'content_filter') {
@@ -236,6 +241,7 @@ export async function callOllamaChat(opts: OpenAiChatCallOptions): Promise<ChatR
       'Ollama response finished with content_filter',
       LLM_ERROR_CODES.CONTENT_FILTER,
       state.sawEffectiveFrame,
+      { secrets },
     );
   }
   return {
@@ -268,6 +274,7 @@ export async function callOllamaEmbed(params: {
   signal?: AbortSignal; fetchImpl: typeof fetch;
 }): Promise<Float32Array[]> {
   if (params.inputs.length === 0) return [];
+  const secrets = endpointSecretValues(params.endpoint);
   const base = resolveOllamaBase(params.endpoint.baseUrl);
   const dims = params.dimensions ?? (params.mrl && params.targetDim && params.targetDim > 0 ? params.targetDim : undefined);
   const body: Record<string, unknown> = {
@@ -276,13 +283,20 @@ export async function callOllamaEmbed(params: {
     ...(dims ? { dimensions: dims } : {}),
   };
 
-  const resp = await params.fetchImpl(`${base}/api/embed`, {
+  const resp = await fetchUpstream(params.fetchImpl, `${base}/api/embed`, {
     method: 'POST',
     headers: buildOllamaHeaders(params.endpoint, true),
     body: JSON.stringify(body),
     signal: params.signal,
-  });
-  if (!resp.ok) throw new HttpStatusError(resp.status, await resp.text().catch(() => ''));
+  }, secrets);
+  if (!resp.ok) {
+    throw new HttpStatusError(
+      resp.status,
+      await resp.text().catch(() => ''),
+      undefined,
+      secrets,
+    );
+  }
 
   const json = (await resp.json()) as { embeddings?: number[][]; embedding?: number[] };
   const rawVectors = Array.isArray(json.embeddings) ? json.embeddings : Array.isArray(json.embedding) ? [json.embedding] : [];
@@ -304,6 +318,30 @@ function extractOllamaContextLength(show: Record<string, unknown>): number | und
   if (typeof show.parameters === 'string') {
     const m = show.parameters.match(/\bnum_ctx\s+(\d+)/i);
     if (m) return Number(m[1]);
+  }
+  return undefined;
+}
+
+function extractOllamaMaxOutputTokens(show: Record<string, unknown>): number | undefined {
+  if (typeof show.parameters === 'string') {
+    const match = show.parameters.match(/\bnum_predict\s+(\d+)/i);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+    }
+  }
+  const modelInfo = show.model_info as Record<string, unknown> | undefined;
+  if (modelInfo && typeof modelInfo === 'object') {
+    for (const [key, value] of Object.entries(modelInfo)) {
+      if (
+        (key === 'max_output_tokens' || key.endsWith('.max_output_tokens')) &&
+        typeof value === 'number' &&
+        Number.isSafeInteger(value) &&
+        value > 0
+      ) {
+        return value;
+      }
+    }
   }
   return undefined;
 }
@@ -330,7 +368,12 @@ export async function discoverOllamaModels(
     } catch { /* fallback to L2 inference */ }
 
     const contextLength = show ? extractOllamaContextLength(show) : undefined;
-    const baseEntry = inferModelCatalogEntry(endpoint.id, modelId, { ...item, ...(contextLength ? { context_length: contextLength } : {}) });
+    const maxOutputTokens = show ? extractOllamaMaxOutputTokens(show) : undefined;
+    const baseEntry = inferModelCatalogEntry(endpoint.id, modelId, {
+      ...item,
+      ...(contextLength ? { context_length: contextLength } : {}),
+      ...(maxOutputTokens ? { max_output_tokens: maxOutputTokens } : {}),
+    });
     const caps = Array.isArray(show?.capabilities)
       ? (show.capabilities as unknown[]).filter((c): c is string => typeof c === 'string').map((c) => c.toLowerCase())
       : undefined;
@@ -340,12 +383,14 @@ export async function discoverOllamaModels(
       : [];
     const hasVisionMeta = infoKeys.some((k) => /(^|\.)(vision|clip|projector)\b/i.test(k)) || families.some((f) => /(clip|mllama|vl|vision)/i.test(f));
     const isEmbedOnly = caps ? caps.includes('embedding') && !caps.includes('completion') : baseEntry.capabilities.embedding;
+    const vision = caps ? caps.includes('vision') || hasVisionMeta : baseEntry.capabilities.vision || hasVisionMeta;
 
     entries.push({
       ...baseEntry,
       contextWindow: contextLength ?? baseEntry.contextWindow,
+      ...(vision ? { modalities: ['text', 'image'] } : {}),
       capabilities: {
-        vision: caps ? caps.includes('vision') || hasVisionMeta : baseEntry.capabilities.vision || hasVisionMeta,
+        vision,
         tools: isEmbedOnly ? false : caps ? caps.includes('tools') : baseEntry.capabilities.tools,
         jsonMode: !isEmbedOnly,
         reasoning: caps ? caps.includes('thinking') || baseEntry.capabilities.reasoning : baseEntry.capabilities.reasoning,

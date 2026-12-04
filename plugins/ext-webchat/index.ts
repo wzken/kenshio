@@ -23,6 +23,7 @@ import {
   type TurnMeta,
   type UnifiedMessageEvent,
   type WebuiResponse,
+  type WebuiService,
   writeJsonAtomic,
 } from '#kenshio/sdk';
 
@@ -69,16 +70,26 @@ interface WebChatReplyPayload {
 const webChatTurn = Symbol('webchat-turn');
 interface WebChatTurn {
   sessionId: string;
+  turnId?: string;
   signal: AbortSignal;
   reasoning: string;
   replies: ChatMsg[];
   telemetry?: ChatTelemetry;
 }
 
+interface WebChatActiveTurn {
+  turnId: string;
+  startedAt: number;
+  text: string;
+  reasoning: string;
+  tools: string[];
+  seq: number;
+}
+
 interface WebChatAdapterOptions {
   /** 先写 JSONL（并回填 atomId/telemetry），再交给 publish 推 SSE。 */
   persistReply: (sessionId: string, payload: WebChatReplyPayload) => ChatMsg;
-  publish: (sessionId: string, message: ChatMsg) => void;
+  publish: (sessionId: string, message: ChatMsg, turnId?: string) => void;
   /** 原生流式增量（仅 sendStream 使用）；终态仍由 persistReply + publish 落盘。 */
   publishDelta?: (sessionId: string, text: string) => void;
   /** 把受控本地语音路径映射成当前 WebChat 的鉴权播放 URL，绝不把宿主绝对路径下发前端。 */
@@ -131,7 +142,8 @@ export function createWebChatPlatformAdapter(options: WebChatAdapterOptions): Pl
         ...(current?.telemetry ? { telemetry: current.telemetry } : {}),
       });
       current?.replies.push(message);
-      options.publish(sessionId, message);
+      if (current?.turnId) options.publish(sessionId, message, current.turnId);
+      else options.publish(sessionId, message);
     },
     async sendStream(target, chunks) {
       const sessionId = sessionIdOf(target);
@@ -216,6 +228,8 @@ const MAX_AUDIO_BYTES = 3.5 * 1024 * 1024;
 const MAX_UPLOAD_TOTAL_BYTES = 3.5 * 1024 * 1024;
 const MAX_IMAGE_UPLOADS = 4;
 const MAX_AUDIO_UPLOADS = 2;
+const MAX_TRANSCRIBE_BYTES = 5 * 1024 * 1024;
+const TRANSCRIBE_TIMEOUT_MS = 60_000;
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_FILE_TOTAL_BYTES = 24 * 1024 * 1024;
 const MAX_FILE_UPLOADS = 6;
@@ -257,6 +271,18 @@ const AUDIO_MIME = new Set([
   'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/flac',
   'audio/mp4', 'audio/x-m4a', 'audio/amr', 'audio/silk', 'audio/x-silk',
 ]);
+const TRANSCRIBE_MIME: Record<string, string> = {
+  'audio/webm': 'webm',
+  'audio/ogg': 'ogg',
+  'audio/mp4': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+};
 const EXT_BY_MIME: Record<string, string> = {
   'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
   'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav',
@@ -306,6 +332,30 @@ function hasValidMagic(bytes: Buffer, mime: string): boolean {
     return hex.startsWith('494433') || /^ff(f|e|d)[0-9a-f]/.test(hex);
   }
   return true;
+}
+
+function hasValidTranscribeMagic(bytes: Buffer, mimeType: string): boolean {
+  if (mimeType === 'audio/webm') {
+    return bytes.length >= 4
+      && bytes[0] === 0x1a
+      && bytes[1] === 0x45
+      && bytes[2] === 0xdf
+      && bytes[3] === 0xa3;
+  }
+  if (mimeType === 'audio/ogg') return bytes.subarray(0, 4).toString('latin1') === 'OggS';
+  if (mimeType === 'audio/wav' || mimeType === 'audio/x-wav' || mimeType === 'audio/wave') {
+    return bytes.length >= 12
+      && bytes.subarray(0, 4).toString('latin1') === 'RIFF'
+      && bytes.subarray(8, 12).toString('latin1') === 'WAVE';
+  }
+  if (mimeType === 'audio/mp4' || mimeType === 'audio/m4a' || mimeType === 'audio/x-m4a') {
+    return bytes.length >= 8 && bytes.subarray(4, 8).toString('latin1') === 'ftyp';
+  }
+  if (mimeType === 'audio/mpeg' || mimeType === 'audio/mp3') {
+    return bytes.subarray(0, 3).toString('latin1') === 'ID3'
+      || (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0);
+  }
+  return false;
 }
 
 /** 前端上传只允许 data URL 或公网 http(s)；绝不接受本地路径/file://。 */
@@ -359,6 +409,42 @@ async function decodeUploads(
     items.push(decoded);
   }
   return { items };
+}
+
+/**
+ * 录音转写只接受浏览器直接产生的音频 data URL。
+ * MediaRecorder 常带 `;codecs=opus` 参数，且 WebM 不在普通音频附件白名单里，因此单独校验。
+ */
+function decodeTranscribeAudio(
+  raw: unknown,
+  rawFilename: unknown,
+): { audio: Uint8Array; mimeType: string; filename: string } | { error: string } {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return { error: '录音内容为空，请重新录制。' };
+  const match = value.match(/^data:(audio\/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[^;,]*)*);base64,([\s\S]+)$/i);
+  if (!match) return { error: '录音格式不正确，请重新录制。' };
+  const mimeType = match[1]!.split(';', 1)[0]!.trim().toLowerCase();
+  const extension = TRANSCRIBE_MIME[mimeType];
+  if (!extension) return { error: '录音格式不受支持，请改用 WebM、Ogg、MP4、WAV 或 MP3 重新录制。' };
+  const base64 = match[2]!.replace(/\s+/g, '');
+  if (!base64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+    return { error: '录音内容损坏，请重新录制。' };
+  }
+  const bytes = Buffer.from(base64, 'base64');
+  if (!bytes.byteLength) return { error: '录音内容为空，请重新录制。' };
+  if (bytes.byteLength > MAX_TRANSCRIBE_BYTES) {
+    return { error: '录音不能超过 5MB，请缩短录音后重试。' };
+  }
+  if (!hasValidTranscribeMagic(bytes, mimeType)) {
+    return { error: '录音格式不正确，请重新录制。' };
+  }
+  const requested = typeof rawFilename === 'string' ? path.basename(rawFilename.trim()) : '';
+  const safeName = requested.replace(/[^\w.-]+/g, '_').slice(0, 120);
+  return {
+    audio: new Uint8Array(bytes),
+    mimeType,
+    filename: safeName || `recording.${extension}`,
+  };
 }
 
 /** WebChat 数据文件上传：只收 data URL，按扩展名限定类型，单文件 ≤20MB / 单次 ≤24MB。 */
@@ -467,6 +553,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const sseClients = new Map<string, Set<WebuiResponse>>();
   const activeTurns = new Map<string, AbortController>();
   const activeControls = new Map<string, AbortController>();
+  const activeTurnStates = new Map<string, WebChatActiveTurn>();
   const sessions = new Map<string, ChatSession>();
   const sessionIndex = new Map<string, SessionMeta>();
   const turns = new WeakMap<NonNullable<UnifiedMessageEvent['onProgress']>, WebChatTurn>();
@@ -585,10 +672,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     // 首次启动/文件损坏：按空会话启动
   }
 
+  const sseFrame = (event: string, data: unknown): string =>
+    `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+
   const pushSse = (sessionId: string, event: string, data: unknown): void => {
     const clients = sseClients.get(sessionId);
     if (!clients) return;
-    const frame = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    const frame = sseFrame(event, data);
     for (const response of [...clients]) {
       if (response.writableEnded || response.destroyed) {
         clients.delete(response);
@@ -606,6 +696,21 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       }
     }
     if (!clients.size) sseClients.delete(sessionId);
+  };
+
+  const activeTurnPayload = (sessionId: string, state: WebChatActiveTurn): Record<string, unknown> => {
+    const config = pipelineConfig();
+    return {
+      sessionId,
+      active: true,
+      turnId: state.turnId,
+      startedAt: state.startedAt,
+      elapsedMs: Math.max(0, Date.now() - state.startedAt),
+      text: state.text,
+      reasoning: config?.displayReasoningText === true ? state.reasoning : '',
+      tools: config?.showToolUseStatus === false ? [] : [...state.tools],
+      seq: state.seq,
+    };
   };
 
   const appendMessage = (sessionId: string, chatType: 'private' | 'group', message: ChatMsg): void => {
@@ -743,18 +848,24 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     return message;
   };
 
-  const publishStoredMessage = (sessionId: string, message: ChatMsg): void => {
+  const publishStoredMessage = (sessionId: string, message: ChatMsg, turnId?: string): void => {
+    if (message.role === 'assistant' && turnId) {
+      const state = activeTurnStates.get(sessionId);
+      if (state?.turnId === turnId) state.text = '';
+    }
     for (const deliverable of message.deliverables ?? []) {
       pushSse(sessionId, 'deliverable', {
         sessionId,
         atomId: message.atomId,
         deliverable,
+        ...(turnId ? { turnId } : {}),
       });
     }
     pushSse(sessionId, 'reply', message);
     pushSse(sessionId, 'message_saved', {
       sessionId,
       message,
+      ...(turnId ? { turnId } : {}),
     });
   };
 
@@ -762,7 +873,21 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const disposePlatformAdapter = registerWebChatPlatformAdapter(ctx, {
     persistReply: persistAssistantReply,
     publish: publishStoredMessage,
-    publishDelta: (sessionId, text) => pushSse(sessionId, 'delta', { text }),
+    publishDelta: (sessionId, text) => {
+      const state = activeTurnStates.get(sessionId);
+      if (!state) {
+        pushSse(sessionId, 'delta', { text });
+        return;
+      }
+      state.text += text;
+      state.seq += 1;
+      pushSse(sessionId, 'delta', {
+        text,
+        sessionId,
+        turnId: state.turnId,
+        seq: state.seq,
+      });
+    },
     resolveAudio: ttsAudioUrl,
   });
   if (disposePlatformAdapter) ctx.effect(() => disposePlatformAdapter);
@@ -816,17 +941,26 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     };
   });
 
-  const abortTurn = (sessionId: string): boolean => {
+  const abortTurn = (sessionId: string, turnId?: string): boolean => {
+    const activeState = activeTurnStates.get(sessionId);
+    if (turnId !== undefined && activeState?.turnId !== turnId) return false;
     const controller = activeTurns.get(sessionId);
     if (!controller) return false;
+    const terminalTurnId = activeState?.turnId;
     activeTurns.delete(sessionId);
+    activeTurnStates.delete(sessionId);
     controller.abort();
-    pushSse(sessionId, 'done', { sessionId, aborted: true });
+    pushSse(sessionId, 'done', {
+      sessionId,
+      aborted: true,
+      ...(terminalTurnId ? { turnId: terminalTurnId } : {}),
+    });
     return true;
   };
 
   ctx.webui.registerRoute(name, 'POST', '/sessions/:id/abort', (req) => {
-    return { ok: true, aborted: abortTurn(req.params?.id ?? '') };
+    const turnId = typeof req.body?.turnId === 'string' ? req.body.turnId : '';
+    return { ok: true, aborted: turnId ? abortTurn(req.params?.id ?? '', turnId) : false };
   });
 
   ctx.webui.registerRoute(name, 'DELETE', '/sessions/:id', (req) => {
@@ -942,6 +1076,50 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
   });
 
+  ctx.webui.registerRoute(name, 'POST', '/transcribe', async (req) => {
+    const webui = ctx.get('webui') as WebuiService | undefined;
+    if (webui?.isAuthDisabled?.()) {
+      return { ok: false, error: '当前处于无鉴权模式，已禁止录音转写。' };
+    }
+    const decoded = decodeTranscribeAudio(req.body?.audio, req.body?.filename);
+    if ('error' in decoded) return { ok: false, error: decoded.error };
+    const llm = ctx.get('llm') as Context['llm'] | undefined;
+    if (!llm) {
+      return { ok: false, error: '语音转写尚未配置，请前往「模型与路由」为语音转写绑定模型后再试。' };
+    }
+    try {
+      const result = await llm.transcribe({
+        audio: decoded.audio,
+        mimeType: decoded.mimeType,
+        filename: decoded.filename,
+        timeoutMs: TRANSCRIBE_TIMEOUT_MS,
+      });
+      const text = result.text.trim();
+      if (!text) {
+        return { ok: false, error: '没有识别到语音内容，请靠近麦克风重试或直接输入文字。' };
+      }
+      return {
+        ok: true,
+        text,
+        ...(result.language ? { language: result.language } : {}),
+        ...(result.durationSec !== undefined ? { durationSec: result.durationSec } : {}),
+        model: result.model,
+      };
+    } catch (error) {
+      const code = error && typeof error === 'object' && 'code' in error
+        ? String((error as { code?: unknown }).code ?? '')
+        : '';
+      if (code === 'ERR_LLM_ASR_NOT_CONFIGURED') {
+        return { ok: false, error: '语音转写尚未配置，请前往「模型与路由」为语音转写绑定模型后再试。' };
+      }
+      const message = error instanceof Error ? error.message : '';
+      if (message.includes('空转写')) {
+        return { ok: false, error: '没有识别到语音内容，请靠近麦克风重试或直接输入文字。' };
+      }
+      return { ok: false, error: '语音转写失败，请检查语音模型配置后重试。' };
+    }
+  }, { maxBodyBytes: 8 * 1024 * 1024 });
+
   ctx.webui.registerRoute(name, 'GET', '/stream/:sessionId', async (req, res) => {
     const sessionId = req.params?.sessionId ?? '';
     const clients = sseClients.get(sessionId) ?? new Set<WebuiResponse>();
@@ -997,7 +1175,16 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
     });
-    res.write?.(`event: ready\ndata: ${JSON.stringify({ sessionId })}\n\n`);
+    const active = activeTurnStates.get(sessionId);
+    res.write?.(sseFrame('ready', {
+      sessionId,
+      ...(active ? { turnId: active.turnId } : {}),
+    }));
+    if (active) {
+      res.write?.(sseFrame('resume', activeTurnPayload(sessionId, active)));
+    } else {
+      res.write?.(sseFrame('state', { sessionId, active: false }));
+    }
 
     // 心跳注释帧防代理/宿主 fetch 空闲超时；对端已消失但 close 未派发时靠心跳自清理。
     timers.heartbeat = setInterval(() => {
@@ -1041,8 +1228,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (!text && decodedImages.items.length === 0 && decodedAudios.items.length === 0 && decodedFiles.items.length === 0) {
       return { ok: false, error: '消息内容不能为空' };
     }
-    const slashOnly = ctx.pipeline.isSlashOnlyCommand(text);
-    const concurrentControl = activeTurns.has(sessionId);
+    const isAtBot = body.isAtBot !== false;
+    const slashOnly = ctx.pipeline.isSlashOnlyCommand(text, chatType, isAtBot);
+    const concurrentControl = activeTurnStates.has(sessionId) || activeTurns.has(sessionId);
     if (concurrentControl && (!slashOnly || activeControls.has(sessionId))) {
       return { ok: false, error: '本会话正在执行，请等待完成或中止本轮。' };
     }
@@ -1071,7 +1259,27 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const controller = new AbortController();
     const requests = concurrentControl ? activeControls : activeTurns;
     requests.set(sessionId, controller);
-    const turn: WebChatTurn = { sessionId, signal: controller.signal, reasoning: '', replies: [] };
+    const activeState: WebChatActiveTurn | undefined = concurrentControl
+      ? undefined
+      : {
+          turnId: crypto.randomUUID(),
+          startedAt: Date.now(),
+          text: '',
+          reasoning: '',
+          tools: [],
+          seq: 0,
+        };
+    if (activeState) {
+      activeTurnStates.set(sessionId, activeState);
+      pushSse(sessionId, 'state', activeTurnPayload(sessionId, activeState));
+    }
+    const turn: WebChatTurn = {
+      sessionId,
+      signal: controller.signal,
+      reasoning: '',
+      replies: [],
+      ...(activeState ? { turnId: activeState.turnId } : {}),
+    };
 
     const event: UnifiedMessageEvent = {
       platform: 'webchat',
@@ -1082,7 +1290,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       messageId: userAtomId,
       senderId,
       senderName: String(body.senderName || (effectiveMockAdmin ? 'WebAdmin' : 'WebGuest')),
-      isAtBot: body.isAtBot !== false,
+      isAtBot,
       isReplyToBot: Boolean(body.isReplyToBot),
       text,
       images: decodedImages.items.length ? decodedImages.items.map((item) => item.media) : undefined,
@@ -1103,15 +1311,30 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       skipMemory,
       onProgress: (progress: ProgressEvent) => {
         if (controller.signal.aborted || concurrentControl) return;
+        const snapshot = activeTurnStates.get(sessionId);
+        if (!activeState || snapshot !== activeState) return;
         const config = pipelineConfig();
         if (progress.kind === 'reasoning') {
           if (config?.displayReasoningText !== true) return;
-          if (progress.text) turn.reasoning += progress.text;
+          if (progress.text) {
+            turn.reasoning += progress.text;
+            snapshot.reasoning += progress.text;
+          }
         }
         if ((progress.kind === 'tool_start' || progress.kind === 'tool_end') && config?.showToolUseStatus === false) {
           return;
         }
-        pushSse(sessionId, progress.kind, progress);
+        if (progress.kind === 'delta' && progress.text) snapshot.text += progress.text;
+        if ((progress.kind === 'tool_start' || progress.kind === 'tool_end') && progress.tool) {
+          snapshot.tools.push(progress.kind === 'tool_end' ? `${progress.tool} ✓` : progress.tool);
+        }
+        snapshot.seq += 1;
+        pushSse(sessionId, progress.kind, {
+          ...progress,
+          sessionId,
+          turnId: snapshot.turnId,
+          seq: snapshot.seq,
+        });
       },
       reply: async (content) => {
         if (controller.signal.aborted) return;
@@ -1121,15 +1344,23 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           ...(turn.reasoning ? { reasoning: turn.reasoning } : {}),
         });
         turn.replies.push(message);
-        publishStoredMessage(sessionId, message);
+        publishStoredMessage(sessionId, message, activeState?.turnId);
       },
     };
 
     turns.set(event.onProgress!, turn);
     let savedMessage: ChatMsg | undefined;
     const fail = (error: string) => {
+      const ownsActiveState = activeState !== undefined && activeTurnStates.get(sessionId) === activeState;
+      if (ownsActiveState) activeTurnStates.delete(sessionId);
       // ext-bridge reserves the SSE event name `error` for transport errors.
-      if (!controller.signal.aborted && !concurrentControl) pushSse(sessionId, 'failed', { sessionId, message: error });
+      if (!controller.signal.aborted && !concurrentControl && (activeState === undefined || ownsActiveState)) {
+        pushSse(sessionId, 'failed', {
+          sessionId,
+          message: error,
+          ...(activeState ? { turnId: activeState.turnId } : {}),
+        });
+      }
       return { ok: false, sessionId, message: savedMessage, replies: turn.replies, error };
     };
     try {
@@ -1146,19 +1377,31 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         if (status === 'aborted' || outcome === 'aborted') return fail('本轮已中止。');
         if (status === 'failed' || outcome === 'failed') return fail('本轮执行失败，请稍后重试。');
       }
-      // Session SSE terminal events belong to the ordinary turn while it is active.
-      if (!concurrentControl) pushSse(sessionId, 'done', { sessionId, replyCount: turn.replies.length });
+      // Session SSE terminal events belong only to the ordinary turn that still owns the session.
+      const ownsActiveState = activeState !== undefined && activeTurnStates.get(sessionId) === activeState;
+      if (ownsActiveState) activeTurnStates.delete(sessionId);
+      if (!concurrentControl && activeState && ownsActiveState) {
+        pushSse(sessionId, 'done', {
+          sessionId,
+          replyCount: turn.replies.length,
+          turnId: activeState.turnId,
+        });
+      }
       return { ok: true, sessionId, message: userMessage, replies: turn.replies };
     } catch {
       if (controller.signal.aborted) return fail('本轮已中止。');
       return fail(savedMessage ? '本轮执行失败，请稍后重试。' : '消息保存失败，请稍后重试。');
     } finally {
-      if (requests.get(sessionId) === controller) requests.delete(sessionId);
+      if (requests.get(sessionId) === controller) {
+        const stillRunning = activeState !== undefined && activeTurnStates.get(sessionId) === activeState;
+        if (!stillRunning) requests.delete(sessionId);
+      }
     }
   }, { maxBodyBytes: 32 * 1024 * 1024 });
 
   ctx.effect(() => () => {
     for (const sessionId of activeTurns.keys()) abortTurn(sessionId);
+    activeTurnStates.clear();
     for (const controller of activeControls.values()) controller.abort();
     activeControls.clear();
     for (const clients of sseClients.values()) {

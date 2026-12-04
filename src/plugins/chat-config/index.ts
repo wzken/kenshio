@@ -74,7 +74,7 @@ export function apply(ctx: Context, options: ChatConfigPluginOptions = {}) {
       type: 'object',
       properties: {
         ...targetProperties,
-        patch: { type: 'object', description: '只填写要变更的允许字段。主动回复支持局部嵌套改动，角色记忆只允许 memoryMode 取 shared 或 persona。流水线允许 wakeWords、debounceMs、segmentedReply、replyPrefix、maxToolRounds、showThinking。后台委托允许 enableBackgroundDelegation、backgroundTimeoutMs、maxBackgroundPerSession。' },
+        patch: { type: 'object', description: '只填写要变更的允许字段。主动回复支持局部嵌套改动，角色记忆只允许 memoryMode 取 shared 或 persona。流水线允许 wakePrefixes、chatWakePrefix、privateWakePrefixRequired、debounceMs、segmentedReply、replyPrefix、maxToolRounds、showThinking。后台委托允许 enableBackgroundDelegation、backgroundTimeoutMs、maxBackgroundPerSession。' },
         reason: { type: 'string', description: '可选的变更理由，勿包含密钥或个人信息', maxLength: 300 },
       },
       required: ['target', 'patch'],

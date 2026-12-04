@@ -2,7 +2,7 @@ import { mkdtemp, realpath, rm, rmdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type { ChatType, QuotedMessage, ReplyContent, UnifiedMessageEvent } from '../../contracts.ts';
-import { stripLeadingBotMention } from '../../engine/wake-prefix.ts';
+import { matchCommandPrefix, stripLeadingBotMention } from '../../engine/wake-prefix.ts';
 
 export interface TelegramReplyRoute {
   chatId: string;
@@ -23,7 +23,7 @@ interface NormalizeTelegramOptions {
   raw: unknown;
   botId: string;
   botUsername: string;
-  stripWakeMention?: boolean;
+  wakePrefixes?: readonly string[];
   allowGroups?: boolean;
   allowedChatIds?: ReadonlySet<string>;
   isBotMessage?: (chatId: string, messageId: string) => boolean;
@@ -61,13 +61,14 @@ function displayName(user?: Record<string, unknown>): string {
     .join(' ') || stringOf(user?.username).trim();
 }
 
-function addressedText(message: Record<string, unknown>, username: string): { text: string; mentioned: boolean } {
+function addressedText(message: Record<string, unknown>, username: string, wakePrefixes?: readonly string[]): { text: string; mentioned: boolean } {
   const rawText = messageText(message);
   if (!/^[A-Za-z0-9_]+$/.test(username)) return { text: rawText.trim(), mentioned: false };
 
-  const command = new RegExp(`^(\\s*/[A-Za-z0-9_]+)@${username}(?=\\s|$)`, 'i');
-  if (command.test(rawText)) {
-    return { text: rawText.replace(command, '$1').trim(), mentioned: true };
+  const prefixed = matchCommandPrefix(rawText, wakePrefixes);
+  const command = prefixed && new RegExp(`^([^@\\s]+)@${username}(?=\\s|$)`, 'i').exec(prefixed.rest);
+  if (prefixed && command) {
+    return { text: `${prefixed.prefix}${command[1]}${prefixed.rest.slice(command[0].length)}`.trimEnd(), mentioned: true };
   }
 
   const entities = typeof message.text === 'string' ? message.entities : message.caption_entities;
@@ -80,7 +81,8 @@ function addressedText(message: Record<string, unknown>, username: string): { te
       length === username.length + 1 && rawText.slice(offset, offset + length).toLowerCase() === `@${username.toLowerCase()}`;
   });
   const textMention = new RegExp(`(?:^|[^A-Za-z0-9_@])@${username}(?![A-Za-z0-9_])`, 'i');
-  return { text: rawText.trim(), mentioned: entityMention || textMention.test(rawText) };
+  const mentioned = entityMention || textMention.test(rawText);
+  return { text: (mentioned ? stripLeadingBotMention(rawText, username) : rawText).trim(), mentioned };
 }
 
 function preferredPhoto(photos: unknown): string | undefined {
@@ -115,8 +117,7 @@ export function normalizeTelegramMessage(options: NormalizeTelegramOptions): Nor
   if (options.allowedChatIds?.size && !options.allowedChatIds.has(chatId)) return undefined;
 
   const sanitize = options.sanitize ?? ((text: string) => text);
-  const { text: addressed, mentioned } = addressedText(message, options.botUsername);
-  const text = options.stripWakeMention && mentioned ? stripLeadingBotMention(addressed, options.botUsername) : addressed;
+  const { text, mentioned } = addressedText(message, options.botUsername, options.wakePrefixes);
   const photoFileId = preferredPhoto(message.photo);
   if (!text && !photoFileId) return undefined;
 

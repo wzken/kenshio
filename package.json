@@ -59,6 +59,7 @@
     "sonner": "^2.0.8",
     "sqlite-vec": "^0.1.6",
     "typescript": "^5.8.3",
+    "undici": "7.30.3",
     "ws": "^8.18.0"
   },
   "devDependencies": {

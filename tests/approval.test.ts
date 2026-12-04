@@ -73,6 +73,19 @@ describe('ctx.approval (closed, fail-closed approval seam)', () => {
     expect(answerer).toHaveBeenCalledTimes(1);
   });
 
+  it('hot-reloads the default policy while preserving session overrides', async () => {
+    const { ctx } = await setup({ defaultPolicy: 'ask' });
+    ctx.approval.setPolicy('group:override', 'ask');
+
+    ctx.approval.updateConfig({ defaultPolicy: 'never' });
+    expect(ctx.approval.effectivePolicy()).toBe('never');
+    expect(ctx.approval.effectivePolicy('group:new')).toBe('never');
+    expect(ctx.approval.effectivePolicy('group:override')).toBe('ask');
+
+    ctx.approval.updateConfig({ defaultPolicy: 'ask' });
+    expect(ctx.approval.effectivePolicy()).toBe('ask');
+  });
+
   it('times out as cancelled (never as allowed)', async () => {
     const { ctx } = await setup({ defaultTimeoutMs: 40 });
     ctx.approval.registerAnswerer(() => new Promise(() => {})); // 永不返回

@@ -13,6 +13,7 @@ import { enforceExtPluginScopeHeader } from './ext-routes.ts';
 import { handleModelsRoutes } from './models-routes.ts';
 import { failRequest, transportWarning } from './transport.ts';
 import { readCurrentVersion } from './version.ts';
+import { configureSystemProxy } from '../../runtime/proxy.ts';
 import type { RecentLogEntry } from '../logging/index.ts';
 import {
   canonicalizeApiPath,
@@ -31,8 +32,8 @@ export const inject: string[] = [];
 export const schema: PluginConfigSchema = {
   title: 'WebUI 控制台与插件管理器',
   fields: {
-    host: { type: 'string', label: '监听地址', default: '127.0.0.1' },
-    port: { type: 'number', label: '监听端口', default: 5340 },
+    host: { type: 'string', label: '监听地址', default: '127.0.0.1', requiresRestart: true },
+    port: { type: 'number', label: '监听端口', default: 5340, requiresRestart: true },
     trustedHosts: {
       type: 'string[]',
       label: '受信 Host（反代/自定义域名）',
@@ -649,7 +650,14 @@ export function apply(ctx: Context, config: WebuiPluginConfig = {}): void {
       .filter(Boolean),
   ];
 
-  const auth = new WebuiAuthManager({ dataDir, password: config.password, authDisabled: config.authDisabled });
+  const auth = new WebuiAuthManager({
+    dataDir,
+    password: config.password,
+    authDisabled: config.authDisabled,
+    onSettingsChanged: (settings) => {
+      configureSystemProxy(settings);
+    },
+  });
   const pluginManager = new PluginManagerServiceImpl(ctx, { rootDir, dataDir, corePlugins: config.corePlugins });
   const webui = new WebuiServiceImpl(ctx, {
     rootDir,

@@ -19,18 +19,36 @@ import {
   formatToolResultForLlm,
   withTimeout,
   type PipelineRuntimeConfig,
+  type Segment4RuntimeConfig,
 } from './reply-format.ts';
+import {
+  DEFAULT_REFERENCE_LIMITS,
+  normalizeReferenceLimits,
+  type ReferenceLimits,
+} from './reference-context.ts';
 import { bindSlashArgs, ToolDeniedError, ToolRegistry } from './tool-registry.ts';
 import { runToolPostHooks, runToolPreHooks } from './tool-interception.ts';
 import { installControlTools, trackTurns, TurnControl } from './pipeline-control.ts';
 import { evaluateSafetyGate } from './nodes/safety-gate.ts';
 import { raceWithSignal } from './timeout.ts';
-import { matchChatWakePrefix, matchCommandPrefix, normalizeWakePrefixes, stripLeadingBotMention } from './wake-prefix.ts';
+import { matchCommandPrefix, normalizeWakePrefixes, stripLeadingBotMention } from './wake-prefix.ts';
+import { redactLogText } from '../plugins/logging/index.ts';
 
 export const name = 'pipeline';
 export const inject: string[] = [];
 
-export type PipelinePluginConfig = Partial<PipelineRuntimeConfig>;
+export type PipelinePluginConfig =
+  Partial<Omit<PipelineRuntimeConfig, 'reference' | 'segment4'>> & {
+    reference?: Partial<ReferenceLimits>;
+    segment4?: Partial<Segment4RuntimeConfig>;
+  };
+
+export const DEFAULT_SEGMENT4_RUNTIME_CONFIG: Readonly<Segment4RuntimeConfig> = {
+  datetimeSystemPrompt: true,
+  identifier: false,
+  groupNameDisplay: false,
+  promptPrefix: '{{prompt}}',
+};
 
 /** 由插件配置决定、参与本轮决策的受控字段。 */
 const TURN_ROUTING_FIELDS = ['model', 'personaId', 'systemPrompt'] as const;
@@ -40,13 +58,14 @@ export const DEFAULT_PIPELINE_RUNTIME_CONFIG: Readonly<PipelineRuntimeConfig> = 
   noPermissionReply: true,
   blockedWords: [],
   safetyReplyText: '内容不合规，已拦截',
+  alsoUseInResponse: false,
   debounceMs: 800,
   maxToolTurns: 8,
   llmTimeoutMs: 120_000,
   toolResultMaxChars: 8000,
   wakePrefixes: normalizeWakePrefixes(),
   chatWakePrefix: '',
-  privateBypassChatWakePrefix: false,
+  privateWakePrefixRequired: false,
   wakeWords: [],
   cooldownMs: 0,
   replyPrefix: '',
@@ -55,6 +74,13 @@ export const DEFAULT_PIPELINE_RUNTIME_CONFIG: Readonly<PipelineRuntimeConfig> = 
   replyWithMention: false,
   displayReasoningText: false,
   showToolUseStatus: true,
+  showToolCallResult: false,
+  ignoreAtAll: false,
+  uniqueSession: false,
+  emptyMentionWaiting: true,
+  emptyMentionWaitingNeedReply: true,
+  reference: DEFAULT_REFERENCE_LIMITS,
+  segment4: DEFAULT_SEGMENT4_RUNTIME_CONFIG,
   emptyReplyFallback: '嗯……我这边没组织好语言，你再说一遍？',
 };
 
@@ -88,6 +114,13 @@ export const schema: PluginConfigSchema = {
       label: 'SafetyGate 拦截回复',
       default: '内容不合规，已拦截',
       help: '命中拦截词且允许提示时发送的固定文案。',
+      group: '基础与安全',
+    },
+    alsoUseInResponse: {
+      type: 'boolean',
+      label: '出站回复敏感词审查',
+      default: false,
+      help: '开启后复用同一份拦截词检查最终回复；命中时整条替换为上方安全文案，不向平台投递命中内容。',
       group: '基础与安全',
     },
     debounceMs: {
@@ -124,31 +157,31 @@ export const schema: PluginConfigSchema = {
     },
     wakePrefixes: {
       type: 'string[]',
-      label: '指令/唤醒前缀',
+      label: '唤醒词',
       default: DEFAULT_PIPELINE_RUNTIME_CONFIG.wakePrefixes,
-      help: '发指令时用其中任一前缀，例如「!人格」。留空时使用「/」。',
-      group: '群聊唤醒',
+      help: '填在消息开头，例如「/你好」或「/人格」。留空时使用「/」。',
+      group: '唤醒与指令',
     },
     chatWakePrefix: {
       type: 'string',
       label: '额外聊天唤醒前缀',
       default: DEFAULT_PIPELINE_RUNTIME_CONFIG.chatWakePrefix,
-      help: '填写后需要带组合前缀才会触发回复，例如「/chat 你好」。留空时按原方式唤醒，同名指令优先。',
-      group: '群聊唤醒',
+      help: '填写后，需唤醒词的聊天使用组合前缀，例如「/chat 你好」。指令只用唤醒词。',
+      group: '唤醒与指令',
     },
-    privateBypassChatWakePrefix: {
+    privateWakePrefixRequired: {
       type: 'boolean',
-      label: '私聊免用额外聊天唤醒前缀',
-      default: DEFAULT_PIPELINE_RUNTIME_CONFIG.privateBypassChatWakePrefix,
-      help: '开启后，私聊（含网页私聊）无需输入额外聊天唤醒前缀即可直接对话；仅群聊需要。',
-      group: '群聊唤醒',
+      label: '私聊消息需要唤醒词',
+      default: DEFAULT_PIPELINE_RUNTIME_CONFIG.privateWakePrefixRequired,
+      help: '开启后，私聊与网页私聊都需要前缀。关闭时可直接聊天或输入指令名。',
+      group: '唤醒与指令',
     },
     wakeWords: {
       type: 'string[]',
       label: '群聊唤醒词',
       default: [],
       help: '群聊中命中这些词即可免 @ 唤醒；留空时自动使用当前默认人格名。',
-      group: '群聊唤醒',
+      group: '唤醒与指令',
     },
     cooldownMs: {
       type: 'number',
@@ -156,7 +189,7 @@ export const schema: PluginConfigSchema = {
       default: 0,
       slider: { min: 0, max: 600_000, step: 1000 },
       help: '距上次唤醒不足该时长时进入等待而不生成；0 = 关闭冷却。',
-      group: '群聊唤醒',
+      group: '唤醒与指令',
     },
     replyPrefix: {
       type: 'string',
@@ -201,6 +234,57 @@ export const schema: PluginConfigSchema = {
       help: '工具执行期间是否推送开始/完成状态；关闭后不显示工具进度气泡。',
       group: '回复形态与展示',
     },
+    showToolCallResult: {
+      type: 'boolean',
+      label: '展示工具结果摘要',
+      default: false,
+      help: '开启后工具完成状态会附带脱敏并截断的结果摘要；不会回灌到模型上下文。',
+      group: '回复形态与展示',
+    },
+    ignoreAtAll: {
+      type: 'boolean',
+      label: '忽略 @全体成员',
+      default: false,
+      help: '开启后包含 @全体成员 的消息不触发回复，仅按群聊旁听处理。',
+      group: '群聊与会话',
+    },
+    uniqueSession: {
+      type: 'boolean',
+      label: '群聊成员独立会话',
+      default: false,
+      help: '开启后内部会话键按 platform:group:groupId:userId 隔离；对外投递目标不变。',
+      group: '群聊与会话',
+    },
+    emptyMentionWaiting: {
+      type: 'boolean',
+      label: '空 @Bot 等待接续',
+      default: true,
+      help: '群聊仅 @Bot 且无正文/媒体时，为该发送者开启 60 秒接续窗口；窗口内下一条消息无需再次 @。',
+      group: '群聊与会话',
+    },
+    emptyMentionWaitingNeedReply: {
+      type: 'boolean',
+      label: '空 @Bot 发送等待提示',
+      default: true,
+      help: '等待窗口建立时回复一条短提示，提醒用户继续说；关闭后只静默等待。',
+      group: '群聊与会话',
+    },
+    reference: {
+      type: 'json',
+      label: '引用展开护栏',
+      default: DEFAULT_REFERENCE_LIMITS,
+      advanced: true,
+      group: '记忆与上下文',
+      help: '可配置链深度、转发深度、节点/图片上限、字符预算、超时和失败告警。',
+    },
+    segment4: {
+      type: 'json',
+      label: '当前刺激裁剪（仅 Segment 4）',
+      default: DEFAULT_SEGMENT4_RUNTIME_CONFIG,
+      advanced: true,
+      group: '记忆与上下文',
+      help: 'datetimeSystemPrompt、identifier、groupNameDisplay、promptPrefix；不会影响 Segment 1 或稳定前缀。',
+    },
     emptyReplyFallback: {
       type: 'string',
       label: '空回复兜底文案',
@@ -230,22 +314,39 @@ export function buildRuntimeConfig(raw: PipelinePluginConfig = {}): PipelineRunt
     const text = typeof value === 'string' ? value.trim() : '';
     return text || fallback;
   };
+  const record = (value: unknown): Record<string, unknown> =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : {};
+  const segment4Raw = record(raw.segment4);
+  const segment4: Segment4RuntimeConfig = {
+    datetimeSystemPrompt: bool(
+      segment4Raw.datetimeSystemPrompt,
+      DEFAULT_SEGMENT4_RUNTIME_CONFIG.datetimeSystemPrompt,
+    ),
+    identifier: bool(segment4Raw.identifier, DEFAULT_SEGMENT4_RUNTIME_CONFIG.identifier),
+    groupNameDisplay: bool(
+      segment4Raw.groupNameDisplay,
+      DEFAULT_SEGMENT4_RUNTIME_CONFIG.groupNameDisplay,
+    ),
+    promptPrefix: typeof segment4Raw.promptPrefix === 'string' && segment4Raw.promptPrefix.trim()
+      ? segment4Raw.promptPrefix
+      : DEFAULT_SEGMENT4_RUNTIME_CONFIG.promptPrefix,
+  };
 
   return {
     hookTimeoutMs: integer(raw.hookTimeoutMs, DEFAULT_PIPELINE_RUNTIME_CONFIG.hookTimeoutMs, 1, 300_000),
     noPermissionReply: bool(raw.noPermissionReply, DEFAULT_PIPELINE_RUNTIME_CONFIG.noPermissionReply),
     blockedWords: strings(raw.blockedWords),
     safetyReplyText: trimmed(raw.safetyReplyText, DEFAULT_PIPELINE_RUNTIME_CONFIG.safetyReplyText),
+    alsoUseInResponse: bool(raw.alsoUseInResponse, DEFAULT_PIPELINE_RUNTIME_CONFIG.alsoUseInResponse),
     debounceMs: integer(raw.debounceMs, DEFAULT_PIPELINE_RUNTIME_CONFIG.debounceMs, 0, 300_000),
     maxToolTurns: integer(raw.maxToolTurns, DEFAULT_PIPELINE_RUNTIME_CONFIG.maxToolTurns, 0, 32),
     llmTimeoutMs: integer(raw.llmTimeoutMs, DEFAULT_PIPELINE_RUNTIME_CONFIG.llmTimeoutMs, 1, 3_600_000),
     toolResultMaxChars: integer(raw.toolResultMaxChars, DEFAULT_PIPELINE_RUNTIME_CONFIG.toolResultMaxChars, 1, 500_000),
     wakePrefixes: normalizeWakePrefixes(raw.wakePrefixes),
     chatWakePrefix: trimmed(raw.chatWakePrefix, DEFAULT_PIPELINE_RUNTIME_CONFIG.chatWakePrefix),
-    privateBypassChatWakePrefix: bool(
-      raw.privateBypassChatWakePrefix,
-      DEFAULT_PIPELINE_RUNTIME_CONFIG.privateBypassChatWakePrefix,
-    ),
+    privateWakePrefixRequired: raw.privateWakePrefixRequired === true,
     wakeWords: strings(raw.wakeWords),
     cooldownMs: integer(raw.cooldownMs, DEFAULT_PIPELINE_RUNTIME_CONFIG.cooldownMs, 0, 86_400_000),
     replyPrefix: typeof raw.replyPrefix === 'string' ? raw.replyPrefix : DEFAULT_PIPELINE_RUNTIME_CONFIG.replyPrefix,
@@ -254,6 +355,16 @@ export function buildRuntimeConfig(raw: PipelinePluginConfig = {}): PipelineRunt
     replyWithMention: bool(raw.replyWithMention, DEFAULT_PIPELINE_RUNTIME_CONFIG.replyWithMention),
     displayReasoningText: bool(raw.displayReasoningText, DEFAULT_PIPELINE_RUNTIME_CONFIG.displayReasoningText),
     showToolUseStatus: bool(raw.showToolUseStatus, DEFAULT_PIPELINE_RUNTIME_CONFIG.showToolUseStatus),
+    showToolCallResult: bool(raw.showToolCallResult, DEFAULT_PIPELINE_RUNTIME_CONFIG.showToolCallResult),
+    ignoreAtAll: bool(raw.ignoreAtAll, DEFAULT_PIPELINE_RUNTIME_CONFIG.ignoreAtAll),
+    uniqueSession: bool(raw.uniqueSession, DEFAULT_PIPELINE_RUNTIME_CONFIG.uniqueSession),
+    emptyMentionWaiting: bool(raw.emptyMentionWaiting, DEFAULT_PIPELINE_RUNTIME_CONFIG.emptyMentionWaiting),
+    emptyMentionWaitingNeedReply: bool(
+      raw.emptyMentionWaitingNeedReply,
+      DEFAULT_PIPELINE_RUNTIME_CONFIG.emptyMentionWaitingNeedReply,
+    ),
+    reference: normalizeReferenceLimits(raw.reference),
+    segment4,
     emptyReplyFallback: trimmed(raw.emptyReplyFallback, DEFAULT_PIPELINE_RUNTIME_CONFIG.emptyReplyFallback),
   };
 }
@@ -263,8 +374,11 @@ export function parseSlashCommand(
   prefixes?: readonly string[],
 ): { cmd: string; args: string } | undefined {
   const match = matchCommandPrefix(text.trimEnd(), prefixes);
-  if (!match?.rest) return undefined;
-  const { rest } = match;
+  return match ? parseCommandBody(match.rest) : undefined;
+}
+
+function parseCommandBody(rest: string): { cmd: string; args: string } | undefined {
+  if (!rest || /^\s/.test(rest)) return undefined;
   const spaceIdx = rest.search(/\s/);
   if (spaceIdx === -1) {
     return { cmd: rest, args: '' };
@@ -280,9 +394,13 @@ export function parseSlashCommand(
  * slash 是 0-Token 直通、不进 LLM 工具循环，若不在这里补发事件，WebChat 聊天测试台
  * 就看不到工具 chip（只有 LLM 工具调用会发 tool_start/tool_end）。
  */
-function slashProgressSummary(result: string | ReplyContent): string {
+function slashProgressSummary(
+  result: string | ReplyContent,
+  showToolCallResult: boolean,
+): string | undefined {
+  if (!showToolCallResult) return undefined;
   const text = formatToolResultForLlm(result).content.replace(/\s+/g, ' ').trim();
-  return clampToolResult(text || '已完成', 200);
+  return clampToolResult(redactLogText(text || '已完成'), 200);
 }
 
 interface RegisteredGuard {
@@ -489,7 +607,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
     // 同一个 tool_start 最多一个 tool_end：reply 抛错（平台写入失败）不得被当成
     // 执行失败再补发一次 tool_end，否则前端会看到重复的结束事件。
     let ended = false;
-    const emitToolEnd = (text: string): void => {
+    const emitToolEnd = (text?: string): void => {
       if (ended) return;
       ended = true;
       if (this.config.showToolUseStatus) {
@@ -516,7 +634,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
         event,
         signal,
       );
-      emitToolEnd(slashProgressSummary(result));
+      emitToolEnd(slashProgressSummary(result, this.config.showToolCallResult));
       if (result) await replySafely(result);
     } catch (err) {
       // 执行失败也要发 tool_end：否则前端工具 chip 会悬挂，等 done 才消失。
@@ -529,8 +647,21 @@ class PipelineServiceImpl extends Service implements PipelineService {
     }
   }
 
-  isSlashOnlyCommand(text: string): boolean {
-    const parsed = parseSlashCommand(text, this.config.wakePrefixes);
+  private commandOf(text: string, chatType?: UnifiedMessageEvent['chatType'], isAtBot?: boolean) {
+    const commandText = chatType === 'group' && isAtBot ? stripLeadingBotMention(text, 'Bot') : text;
+    const match = matchCommandPrefix(commandText.trimEnd(), this.config.wakePrefixes);
+    if (match) {
+      const parsed = parseCommandBody(match.rest);
+      return parsed && { ...parsed, prefixed: true };
+    }
+    if (chatType === 'private' && !this.config.privateWakePrefixRequired) {
+      const parsed = parseCommandBody(text.trim());
+      return parsed && { ...parsed, prefixed: false };
+    }
+  }
+
+  isSlashOnlyCommand(text: string, chatType?: UnifiedMessageEvent['chatType'], isAtBot?: boolean): boolean {
+    const parsed = this.commandOf(text, chatType, isAtBot);
     return parsed !== undefined && this.registry.findBySlash(parsed.cmd)?.entry.spec.slashOnly === true;
   }
 
@@ -562,18 +693,12 @@ class PipelineServiceImpl extends Service implements PipelineService {
       return true;
     }
     // 已注册的同名指令在聊天唤醒判断前执行。
-    const commandText = this.config.chatWakePrefix && event.chatType === 'group' && event.isAtBot
-      ? stripLeadingBotMention(event.text, 'Bot')
-      : event.text;
-    const parsed = parseSlashCommand(commandText, this.config.wakePrefixes);
+    const parsed = this.commandOf(event.text, event.chatType, event.isAtBot);
     if (!parsed) return false;
     const view = this.registry.findBySlash(parsed.cmd);
     if (!view) return false;
     if (view.scope !== 'all' && view.scope !== event.chatType) {
-      // 保留平时的会话范围判断，但不能把与聊天唤醒同名的指令交给模型。
-      if (!matchChatWakePrefix(commandText, this.config.wakePrefixes, this.config.chatWakePrefix).matched) {
-        return false;
-      }
+      if (!parsed.prefixed) return false;
       try { await event.reply('这个指令不能在当前会话中使用。'); } catch { /* 回复失败不影响拒绝 */ }
       return true;
     }
@@ -622,6 +747,8 @@ class PipelineServiceImpl extends Service implements PipelineService {
       blockedWords: [...this.config.blockedWords],
       wakePrefixes: [...this.config.wakePrefixes],
       wakeWords: [...this.config.wakeWords],
+      reference: { ...this.config.reference },
+      segment4: { ...this.config.segment4 },
     };
   }
 

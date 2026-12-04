@@ -8,6 +8,7 @@ import type {
 } from '../../contracts.ts';
 import { createIdleWatchdog, TimeoutReason } from '../../engine/timeout.ts';
 import type { EndpointConfig, ModelCapabilities, ModelQuirks } from './catalog.ts';
+import { endpointSecretValues, redactUpstreamText } from './redaction.ts';
 import type { OpenAiWireMessage } from './sanitize.ts';
 
 export const LLM_ERROR_CODES = {
@@ -35,6 +36,7 @@ export interface LlmRequestErrorOptions {
   status?: number;
   retryAfterMs?: number;
   sawEffectiveFrame?: boolean;
+  secrets?: readonly string[];
 }
 
 function isRetryableCode(code: LlmErrorCode, retryAfterMs?: number): boolean {
@@ -54,14 +56,17 @@ export class LlmRequestError extends Error {
   readonly retryAfterMs?: number;
   readonly sawEffectiveFrame: boolean;
   readonly retryable: boolean;
+  readonly secrets: readonly string[];
 
   constructor(message: string, options: LlmRequestErrorOptions) {
-    super(message);
+    const secrets = options.secrets ?? [];
+    super(redactUpstreamText(message, secrets));
     this.name = 'LlmRequestError';
     this.code = options.code;
     this.status = options.status;
     this.retryAfterMs = options.retryAfterMs;
     this.sawEffectiveFrame = options.sawEffectiveFrame === true;
+    this.secrets = secrets;
     this.retryable = !this.sawEffectiveFrame && isRetryableCode(this.code, this.retryAfterMs);
   }
 }
@@ -70,16 +75,22 @@ export class HttpStatusError extends LlmRequestError {
   override readonly status: number;
   readonly body: string;
 
-  constructor(status: number, body: string, retryAfterHeader?: string | null) {
+  constructor(
+    status: number,
+    body: string,
+    retryAfterHeader?: string | null,
+    secrets: readonly string[] = [],
+  ) {
     const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
     super(`Upstream HTTP ${status}: ${body.slice(0, 300)}`, {
       code: classifyHttpStatus(status, body),
       status,
       retryAfterMs,
+      secrets,
     });
     this.name = 'HttpStatusError';
     this.status = status;
-    this.body = body;
+    this.body = redactUpstreamText(body, secrets);
   }
 }
 
@@ -94,9 +105,14 @@ export class UpstreamStreamError extends LlmRequestError {
     message: string,
     code: LlmErrorCode,
     sawEffectiveFrame: boolean,
-    retryAfterMs?: number,
+    options: { retryAfterMs?: number; secrets?: readonly string[] } = {},
   ) {
-    super(message, { code, sawEffectiveFrame, retryAfterMs });
+    super(message, {
+      code,
+      sawEffectiveFrame,
+      retryAfterMs: options.retryAfterMs,
+      secrets: options.secrets,
+    });
     this.name = 'UpstreamStreamError';
   }
 }
@@ -166,6 +182,7 @@ export async function fetchUpstream(
   fetchImpl: typeof fetch,
   input: string | URL | Request,
   init?: RequestInit,
+  secrets: readonly string[] = [],
 ): Promise<Response> {
   try {
     return await fetchImpl(input, init);
@@ -174,6 +191,7 @@ export async function fetchUpstream(
     const detail = error instanceof Error ? error.message : String(error);
     throw new LlmRequestError(`Upstream transport failed: ${detail}`, {
       code: LLM_ERROR_CODES.TRANSPORT,
+      secrets,
     });
   }
 }
@@ -198,6 +216,7 @@ export function withStreamContext(
   error: unknown,
   sawEffectiveFrame: boolean,
   fallbackCode: LlmErrorCode = LLM_ERROR_CODES.TRANSPORT,
+  secrets: readonly string[] = [],
 ): LlmRequestError {
   if (error instanceof LlmRequestError) {
     if (!sawEffectiveFrame || error.sawEffectiveFrame) return error;
@@ -206,6 +225,7 @@ export function withStreamContext(
       status: error.status,
       retryAfterMs: error.retryAfterMs,
       sawEffectiveFrame: true,
+      secrets: error.secrets,
     });
   }
   if (isAbortLike(error)) {
@@ -217,10 +237,11 @@ export function withStreamContext(
     return new LlmRequestError(error instanceof Error ? error.message : String(error), {
       code,
       sawEffectiveFrame: true,
+      secrets,
     });
   }
   const message = error instanceof Error ? error.message : String(error);
-  return new LlmRequestError(message, { code: fallbackCode, sawEffectiveFrame });
+  return new LlmRequestError(message, { code: fallbackCode, sawEffectiveFrame, secrets });
 }
 
 export async function closeStreamReader(
@@ -267,6 +288,7 @@ export interface OpenAiChatCallOptions {
   sessionId: string;
   messages: OpenAiWireMessage[];
   params: ModelCallParams;
+  maxOutputTokens?: number;
   quirks: ModelQuirks;
   capabilities: ModelCapabilities;
   tools?: readonly ToolSchema[];
@@ -413,6 +435,7 @@ async function consumeSseStream(
   opts: OpenAiChatCallOptions,
   startedAt: number,
 ): Promise<ChatResult> {
+  const secrets = endpointSecretValues(opts.endpoint);
   const reader = resp.body?.getReader();
   if (!reader) {
     throw new Error('Upstream returned empty streaming body');
@@ -446,6 +469,7 @@ async function consumeSseStream(
         message,
         streamErrorCode(message),
         sawEffectiveFrame,
+        { secrets },
       );
     }
 
@@ -503,6 +527,7 @@ async function consumeSseStream(
         'OpenAI stream finished with finish_reason=content_filter',
         LLM_ERROR_CODES.CONTENT_FILTER,
         sawEffectiveFrame,
+        { secrets },
       );
     }
   };
@@ -511,7 +536,7 @@ async function consumeSseStream(
     try {
       return await idle.raceNext(reader.read());
     } catch (error) {
-      throw withStreamContext(error, sawEffectiveFrame, LLM_ERROR_CODES.TRANSPORT);
+      throw withStreamContext(error, sawEffectiveFrame, LLM_ERROR_CODES.TRANSPORT, secrets);
     }
   };
 
@@ -539,7 +564,7 @@ async function consumeSseStream(
       handleDataLine(buffer.trim().slice(5));
     }
   } catch (error) {
-    throw withStreamContext(error, sawEffectiveFrame, LLM_ERROR_CODES.UNKNOWN);
+    throw withStreamContext(error, sawEffectiveFrame, LLM_ERROR_CODES.UNKNOWN, secrets);
   } finally {
     await closeStreamReader(reader, completed);
     idle.dispose();
@@ -566,6 +591,7 @@ async function consumeSseStream(
       'OpenAI stream produced no usable content frame',
       LLM_ERROR_CODES.UNKNOWN,
       true,
+      { secrets },
     );
   }
 
@@ -585,6 +611,7 @@ async function consumeSseStream(
 
 export async function callOpenAiChat(opts: OpenAiChatCallOptions): Promise<ChatResult> {
   const startedAt = Date.now();
+  const secrets = endpointSecretValues(opts.endpoint);
   const base = opts.endpoint.baseUrl.replace(/\/+$/, '');
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -600,11 +627,11 @@ export async function callOpenAiChat(opts: OpenAiChatCallOptions): Promise<ChatR
     headers,
     body: JSON.stringify(payload),
     signal: opts.signal,
-  });
+  }, secrets);
 
   if (!resp.ok) {
     const bodyText = await resp.text().catch(() => '');
-    throw new HttpStatusError(resp.status, bodyText, resp.headers.get('retry-after'));
+    throw new HttpStatusError(resp.status, bodyText, resp.headers.get('retry-after'), secrets);
   }
 
   const contentType = resp.headers.get('content-type') ?? '';
@@ -650,6 +677,7 @@ export async function callOpenAiChat(opts: OpenAiChatCallOptions): Promise<ChatR
       'OpenAI response produced no usable content after length truncation',
       LLM_ERROR_CODES.UNKNOWN,
       true,
+      { secrets },
     );
   }
 
@@ -658,6 +686,7 @@ export async function callOpenAiChat(opts: OpenAiChatCallOptions): Promise<ChatR
       'OpenAI response finished with finish_reason=content_filter',
       LLM_ERROR_CODES.CONTENT_FILTER,
       Boolean(text || reasoning || toolCalls?.length),
+      { secrets },
     );
   }
 
@@ -694,6 +723,7 @@ export async function callOpenAiEmbed(params: {
   signal?: AbortSignal;
   fetchImpl: typeof fetch;
 }): Promise<Float32Array[]> {
+  const secrets = endpointSecretValues(params.endpoint);
   const base = params.endpoint.baseUrl.replace(/\/+$/, '');
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -703,16 +733,16 @@ export async function callOpenAiEmbed(params: {
     headers.Authorization = `Bearer ${params.endpoint.apiKey}`;
   }
 
-  const resp = await params.fetchImpl(`${base}/embeddings`, {
+  const resp = await fetchUpstream(params.fetchImpl, `${base}/embeddings`, {
     method: 'POST',
     headers,
     body: JSON.stringify({ model: params.modelId, input: params.inputs }),
     signal: params.signal,
-  });
+  }, secrets);
 
   if (!resp.ok) {
     const bodyText = await resp.text().catch(() => '');
-    throw new HttpStatusError(resp.status, bodyText);
+    throw new HttpStatusError(resp.status, bodyText, undefined, secrets);
   }
 
   const json = (await resp.json()) as {

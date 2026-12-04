@@ -35,6 +35,7 @@ import {
   Switch,
 } from '../components/ui/coss';
 import { api, authHeaders, cn, formatTimeShort } from '../lib/utils';
+import { validateConfigShape } from '../lib/config-validation';
 import type { ConfigFileMeta, LogEntry, ModelsPayload, PluginConfigSchema, PluginItem } from '../types';
 import { ConfigVisualEditor } from './ConfigVisualEditors';
 import { PluginSchemaFields } from './PluginsView';
@@ -214,10 +215,15 @@ function ConfigsCenter({
   const [selectedConfigHidden, setSelectedConfigHidden] = React.useState(false);
   const [selectedSchema, setSelectedSchema] = React.useState<PluginConfigSchema | undefined>(undefined);
   const [contentLoading, setContentLoading] = React.useState(false);
+  const [configLoadError, setConfigLoadError] = React.useState('');
   const [saving, setSaving] = React.useState(false);
   const [copied, setCopied] = React.useState(false);
   const [listFilter, setListFilter] = React.useState('');
   const [pendingSwitchName, setPendingSwitchName] = React.useState<string | null>(null);
+  const selectedNameRef = React.useRef('');
+  const editorTextRef = React.useRef('');
+  const saveSeqRef = React.useRef(0);
+  editorTextRef.current = editorText;
 
   const jsonValidation = React.useMemo(() => {
     const trimmed = editorText.trim();
@@ -250,6 +256,23 @@ function ConfigsCenter({
     const item = plugins.find((p) => p.id === fromList || p.name === fromList);
     return visualSchemaOf(item?.schema);
   }, [selectedConfigHidden, selectedSchema, selectedName, files, plugins]);
+
+  const configShapeError = React.useMemo(() => {
+    if (!selectedName || !jsonValidation.valid) return '';
+    const schema = selectedName.startsWith('plugin:') ? pluginSchema : undefined;
+    return validateConfigShape(selectedName, jsonValidation.parsed, schema) ?? '';
+  }, [selectedName, jsonValidation.valid, jsonValidation.parsed, pluginSchema]);
+
+  const canSaveConfig = Boolean(
+    selectedName
+    && !selectedReadonly
+    && !selectedConfigHidden
+    && !contentLoading
+    && !configLoadError
+    && !saving
+    && jsonValidation.valid
+    && !configShapeError,
+  );
 
   /** 当前编辑中的配置对象（可视化表单 / 变更高亮共用）。 */
   const parsedRecord = React.useMemo<Record<string, unknown>>(() => {
@@ -287,12 +310,24 @@ function ConfigsCenter({
     async (name: string) => {
       if (!name) return;
       const seq = ++contentSeqRef.current;
+      saveSeqRef.current += 1;
+      setSaving(false);
+      selectedNameRef.current = name;
+      setSelectedName(name);
+      setSelectedSchema(undefined);
+      setSelectedReadonly(false);
+      setSelectedConfigHidden(false);
+      setEditorText('');
+      setOriginalText('');
+      setConfigLoadError('');
       setContentLoading(true);
       try {
         const res = await api<PluginConfigResponse>('GET', `/api/configs/${encodeURIComponent(name)}`);
         if (seq !== contentSeqRef.current) return;
         const formatted = JSON.stringify(res.data ?? {}, null, 2);
-        setSelectedName(res.name || name);
+        const resolvedName = res.name || name;
+        selectedNameRef.current = resolvedName;
+        setSelectedName(resolvedName);
         setSelectedReadonly(Boolean(res.readonly));
         setSelectedConfigHidden(Boolean(res.configHidden));
         setEditorText(formatted);
@@ -304,10 +339,9 @@ function ConfigsCenter({
         setViewMode(isPlugin && !schema ? 'json' : 'visual');
       } catch (err) {
         if (seq !== contentSeqRef.current) return;
-        showToast(
-          backendErrorCopy(`读取配置「${name}」失败`, '请稍后重试；若持续失败，刷新页面再试', err),
-          'error',
-        );
+        const message = backendErrorCopy(`读取配置「${name}」失败`, '请点击重试；若持续失败，刷新页面再试', err);
+        setConfigLoadError(message);
+        showToast(`${message}；可点击下方重试`, 'error');
       } finally {
         if (seq === contentSeqRef.current) setContentLoading(false);
       }
@@ -352,11 +386,11 @@ function ConfigsCenter({
       });
       setFiles(normalized);
       if (normalized.length > 0) {
-        setSelectedName((prev) => {
-          const target = prev && normalized.some((f) => f.name === prev) ? prev : normalized[0].name;
-          void loadConfigContent(target);
-          return target;
-        });
+        const current = selectedNameRef.current;
+        const target = current && normalized.some((f) => f.name === current) ? current : normalized[0].name;
+        selectedNameRef.current = target;
+        setSelectedName(target);
+        void loadConfigContent(target);
       }
     } catch (err) {
       showToast(backendErrorCopy('加载配置文件清单失败', '请刷新页面后重试', err), 'error');
@@ -370,6 +404,7 @@ function ConfigsCenter({
   }, [loadConfigList]);
 
   const selectFile = (name: string) => {
+    if (saving) return;
     if (name === selectedName) return;
     if (isDirty) {
       setPendingSwitchName(name);
@@ -388,31 +423,53 @@ function ConfigsCenter({
   };
 
   const saveConfig = async () => {
-    if (!selectedName || selectedReadonly || selectedConfigHidden || !jsonValidation.valid) return;
-    const pluginItem = files.find((f) => f.name === selectedName && f.kind === 'plugin');
+    if (!jsonValidation.valid) {
+      showToast(`配置未保存，请先修正 JSON 语法后重试：${jsonValidation.error}`, 'error');
+      return;
+    }
+    if (configShapeError) {
+      showToast(`配置未保存，请按红色提示修正配置结构后重试：${configShapeError}`, 'error');
+      return;
+    }
+    if (!canSaveConfig) return;
+    const name = selectedName;
+    const contentSeq = contentSeqRef.current;
+    const submittedText = editorText;
+    const payload = jsonValidation.parsed;
+    const request = ++saveSeqRef.current;
+    const pluginItem = files.find((f) => f.name === name && f.kind === 'plugin');
+    const isCurrent = (expectedText: string) => (
+      request === saveSeqRef.current
+      && selectedNameRef.current === name
+      && contentSeqRef.current === contentSeq
+      && editorTextRef.current === expectedText
+    );
     setSaving(true);
     try {
       const res = await api<PluginConfigResponse>(
         'PUT',
-        `/api/configs/${encodeURIComponent(selectedName)}`,
-        { data: jsonValidation.parsed },
+        `/api/configs/${encodeURIComponent(name)}`,
+        { data: payload },
       );
+      if (!isCurrent(submittedText)) return;
       const nextText =
         res.data !== undefined
           ? JSON.stringify(res.data, null, 2)
-          : JSON.stringify(jsonValidation.parsed, null, 2);
+          : JSON.stringify(payload, null, 2);
       setEditorText(nextText);
       setOriginalText(nextText);
+      editorTextRef.current = nextText;
       if (res.schema) setSelectedSchema(visualSchemaOf(res.schema));
       setFiles((prev) =>
-        prev.map((f) => (f.name === selectedName ? { ...f, exists: true } : f)),
+        prev.map((f) => (f.name === name ? { ...f, exists: true } : f)),
       );
       let refreshFailed = false;
       try {
-        await Promise.resolve(onConfigSaved?.(selectedName));
+        await Promise.resolve(onConfigSaved?.(name));
       } catch {
         refreshFailed = true;
       }
+      if (!isCurrent(nextText)) return;
       if (pluginItem) {
         const effect = res.requiresRestart
           ? '核心插件参数已保存，整机重启后生效'
@@ -421,12 +478,15 @@ function ConfigsCenter({
             : '插件参数已保存，已热重载生效';
         showToast(`「${pluginItem.label}」${effect}`, 'success');
       } else {
-        showToast(`配置 ${selectedName} 已保存并应用`, 'success');
+        showToast(res.requiresRestart
+          ? `配置 ${name} 已保存，重启后全部生效`
+          : `配置 ${name} 已保存并应用`, 'success');
       }
       if (refreshFailed) {
         showToast('配置已保存，但控制台数据刷新失败；请刷新页面后确认新配置已生效', 'error');
       }
     } catch (err) {
+      if (!isCurrent(submittedText)) return;
       if (pluginItem) {
         showToast(
           backendErrorCopy(
@@ -438,12 +498,12 @@ function ConfigsCenter({
         );
       } else {
         showToast(
-          backendErrorCopy(`保存配置「${selectedName}」失败`, '请检查 JSON 内容后重试', err),
+          backendErrorCopy(`保存配置「${name}」失败`, '请检查 JSON 内容后重试', err),
           'error',
         );
       }
     } finally {
-      setSaving(false);
+      if (request === saveSeqRef.current) setSaving(false);
     }
   };
 
@@ -468,6 +528,10 @@ function ConfigsCenter({
       }
       if (!jsonValidation.valid) {
         showToast(`当前 JSON 存在语法错误，请先修复后再切换到可视化表单：${jsonValidation.error}`, 'error');
+        return;
+      }
+      if (configShapeError) {
+        showToast(`当前配置结构不符合要求，请先修复后再切换到可视化表单：${configShapeError}`, 'error');
         return;
       }
     }
@@ -499,7 +563,7 @@ function ConfigsCenter({
       });
     } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
-      if (jsonValidation.valid && !saving) void saveConfig();
+      if (canSaveConfig) void saveConfig();
     }
   };
 
@@ -761,11 +825,16 @@ function ConfigsCenter({
                         {Object.keys(pluginSchema.fields).length} 项可视化参数
                       </Badge>
                     ) : (
-                      <Badge variant={jsonValidation.valid ? 'success' : 'destructive'} size="xs">
-                        {jsonValidation.valid ? (
+                      <Badge variant={jsonValidation.valid && !configShapeError ? 'success' : 'destructive'} size="xs">
+                        {jsonValidation.valid && !configShapeError ? (
                           <>
                             <CheckCircle2 className="size-3" />
                             JSON 语法有效
+                          </>
+                        ) : jsonValidation.valid ? (
+                          <>
+                            <XCircle className="size-3" />
+                            配置结构有误
                           </>
                         ) : (
                           <>
@@ -786,7 +855,7 @@ function ConfigsCenter({
                 <Button
                   variant="ghost"
                   size="xs"
-                  disabled={!selectedName || contentLoading}
+                  disabled={!selectedName || contentLoading || Boolean(configLoadError)}
                   onClick={() => void copyJson()}
                 >
                   {copied ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
@@ -796,7 +865,7 @@ function ConfigsCenter({
                   <Button
                     variant="outline"
                     size="xs"
-                    disabled={!selectedName || selectedReadonly || selectedConfigHidden || contentLoading || !jsonValidation.valid}
+                    disabled={!selectedName || selectedReadonly || selectedConfigHidden || contentLoading || Boolean(configLoadError) || !jsonValidation.valid || saving}
                     onClick={formatJson}
                   >
                     <Sparkles className="size-3.5" />
@@ -807,7 +876,7 @@ function ConfigsCenter({
                   variant="outline"
                   size="xs"
                   loading={contentLoading}
-                  disabled={!selectedName}
+                  disabled={!selectedName || saving}
                   onClick={() => void loadConfigContent(selectedName)}
                 >
                   <RefreshCw className="size-3.5" />
@@ -818,7 +887,7 @@ function ConfigsCenter({
                     variant="default"
                     size="xs"
                     loading={saving}
-                    disabled={!selectedName || contentLoading || !jsonValidation.valid}
+                    disabled={!canSaveConfig}
                     onClick={() => void saveConfig()}
                   >
                     <Save className="size-3.5" />
@@ -875,6 +944,18 @@ function ConfigsCenter({
               <div className="h-[460px] flex items-center justify-center rounded-xl border border-zinc-200 dark:border-zinc-800 text-[13px] text-zinc-400">
                 正在读取 {selectedName}...
               </div>
+            ) : configLoadError ? (
+              <div className="flex min-h-[460px] flex-col items-center justify-center gap-3 rounded-xl border border-red-200/80 bg-red-50/60 px-6 text-center dark:border-red-900/60 dark:bg-red-950/25">
+                <XCircle className="size-6 text-red-500" />
+                <div className="max-w-xl space-y-1">
+                  <div className="text-[14px] font-semibold text-red-700 dark:text-red-300">配置读取失败</div>
+                  <p className="break-all text-[12.5px] text-red-600 dark:text-red-400">{configLoadError}</p>
+                </div>
+                <Button variant="outline" size="sm" onClick={() => void loadConfigContent(selectedName)}>
+                  <RefreshCw className="size-3.5" />
+                  重试读取
+                </Button>
+              </div>
             ) : selectedIsPlugin ? (
               viewMode === 'visual' && pluginVisualAvailable && pluginSchema ? (
                 <PluginSchemaFields
@@ -895,11 +976,11 @@ function ConfigsCenter({
                   className={cn(
                     'w-full min-h-[460px] rounded-xl border p-4 font-mono text-[13px] leading-relaxed focus:outline-none focus:ring-2 resize-y',
                     'bg-zinc-950 text-zinc-100 border-zinc-800 focus:ring-zinc-500/40',
-                    !jsonValidation.valid && 'border-red-500/80 focus:ring-red-500/30',
+                    (!jsonValidation.valid || Boolean(configShapeError)) && 'border-red-500/80 focus:ring-red-500/30',
                   )}
                 />
               )
-            ) : viewMode === 'visual' && jsonValidation.valid ? (
+            ) : viewMode === 'visual' && jsonValidation.valid && !configShapeError ? (
               <ConfigVisualEditor
                 fileName={selectedName}
                 data={jsonValidation.parsed}
@@ -920,15 +1001,17 @@ function ConfigsCenter({
                 className={cn(
                   'w-full min-h-[460px] rounded-xl border p-4 font-mono text-[13px] leading-relaxed focus:outline-none focus:ring-2 resize-y',
                   'bg-zinc-950 text-zinc-100 border-zinc-800 focus:ring-zinc-500/40',
-                  !jsonValidation.valid && 'border-red-500/80 focus:ring-red-500/30',
+                  (!jsonValidation.valid || Boolean(configShapeError)) && 'border-red-500/80 focus:ring-red-500/30',
                 )}
               />
             )}
 
-            {!jsonValidation.valid && !contentLoading && selectedName && (
+            {!contentLoading && !configLoadError && selectedName && (!jsonValidation.valid || configShapeError) && (
               <div className="rounded-xl border border-red-200 bg-red-50/80 px-3.5 py-2.5 text-[13px] text-red-700 font-mono flex items-center gap-2 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-300">
                 <XCircle className="size-4 shrink-0" />
-                <span className="break-all">JSON 解析失败：{jsonValidation.error}</span>
+                <span className="break-all">
+                  {jsonValidation.valid ? `配置结构无效：${configShapeError}` : `JSON 解析失败：${jsonValidation.error}`}
+                </span>
               </div>
             )}
           </CardContent>

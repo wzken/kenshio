@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { strToU8, zipSync } from 'fflate';
 import type { LoggerService, PluginConfigSchema } from '../../contracts.ts';
+import { isSchemaFieldValueValid } from '../../plugin-kit.ts';
 import type { ApiContext } from './api-routes.ts';
 import { redactLogText, type RecentLogEntry } from '../logging/index.ts';
 import { getPublicSystemSettings, writeJsonAtomic } from './auth-session.ts';
@@ -362,16 +363,16 @@ async function handlePutPluginConfig(
     return;
   }
   try {
-    // 核心插件参数走 savePluginConfig 的 requiresRestart 分支（落盘但不热更新），
-    // 本路由不提供任何核心只读绕过：源码/只读配置文件仍只能通过各自入口访问。
     const result = await api.pluginManager.savePluginConfig(detail.id, payload);
     const after = findPluginConfigTarget(api, detail.id);
-    sendJson(res, 200, {
-      ok: true,
+    sendJson(res, result.error ? 409 : 200, {
+      ok: !result.error,
       name: `${PLUGIN_CONFIG_PREFIX}${detail.id}`,
       saved: true,
       reloaded: result.reloaded,
       requiresRestart: result.requiresRestart,
+      ...(result.activationFailed ? { activationFailed: true, restored: result.restored } : {}),
+      ...(result.error ? { error: result.error } : {}),
       data: after?.config ?? {},
       ...(after?.configHidden ? { configHidden: true } : {}),
     });
@@ -429,7 +430,41 @@ function mergePluginConfigsFile(
   incoming: Record<string, unknown>,
   existing: unknown,
 ): Record<string, unknown> {
-  const schemaById = collectSchemaById(api.pluginManager.listDetailed());
+  const plugins = api.pluginManager.listDetailed();
+  const schemaById = collectSchemaById(plugins);
+  for (const [id, entry] of Object.entries(incoming)) {
+    if (!isPlainObject(entry)) throw new Error(`Invalid plugin-configs.json entry "${id}": expected an object`);
+    for (const key of ['enabled', 'configHidden']) {
+      if (Object.hasOwn(entry, key) && typeof entry[key] !== 'boolean') {
+        throw new Error(`Invalid plugin-configs.json entry "${id}.${key}": expected a boolean`);
+      }
+    }
+    for (const key of ['id', 'kind']) {
+      if (Object.hasOwn(entry, key) && typeof entry[key] !== 'string') {
+        throw new Error(`Invalid plugin-configs.json entry "${id}.${key}": expected a string`);
+      }
+    }
+    if (!Object.hasOwn(entry, 'config')) continue;
+    if (!isPlainObject(entry.config)) throw new Error(`Invalid plugin-configs.json entry "${id}.config": expected an object`);
+    const fields = schemaById.get(id)?.fields;
+    if (!fields) continue;
+    for (const [key, value] of Object.entries(entry.config)) {
+      const field = Object.hasOwn(fields, key) ? fields[key] : undefined;
+      if (!field) continue;
+      let valid = isSchemaFieldValueValid(field, value);
+      switch (field.type) {
+        case 'string':
+        case 'textarea': valid = typeof value === 'string'; break;
+        case 'string[]': valid = Array.isArray(value) && value.every((item) => typeof item === 'string'); break;
+        case 'boolean': valid = typeof value === 'boolean'; break;
+        case 'number': valid = typeof value === 'number' && Number.isFinite(value); break;
+        case 'select': valid = typeof value === 'string' && field.options.includes(value); break;
+        case 'model': valid = isPlainObject(value) && typeof value.uid === 'string'
+          && (!Object.hasOwn(value, 'params') || isPlainObject(value.params)); break;
+      }
+      if (!valid) throw new Error(`Invalid plugin-configs.json field "${id}.config.${key}"`);
+    }
+  }
   const prevAll = isPlainObject(existing) ? existing : {};
   const withPrevious = (
     entry: Record<string, unknown>,
@@ -443,10 +478,7 @@ function mergePluginConfigsFile(
   });
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(incoming)) {
-    if (!isPlainObject(value)) {
-      out[key] = value;
-      continue;
-    }
+    if (!isPlainObject(value)) continue;
     const { configHidden: _uiMarker, ...entry } = value;
     const prevEntry = isPlainObject(prevAll[key]) ? (prevAll[key] as Record<string, unknown>) : undefined;
     const prevConfig =
@@ -566,10 +598,12 @@ async function handlePutConfig(
       writeJsonAtomic(filePath, merged);
       // 配置中心整表 PUT 绕过 pluginManager.savePluginConfig：必须让它从磁盘重载内存副本，
       // 否则下一次插件启停/保存会用内存旧值回写，把这次修改整体覆盖掉（双源 P1）。
-      api.pluginManager.reloadSavedConfigs();
-      return sendJson(res, 200, {
-        ok: true,
+      const activation = await api.pluginManager.reloadSavedConfigs();
+      return sendJson(res, activation.error ? 409 : 200, {
+        ok: !activation.error,
         name: spec.name,
+        saved: true,
+        ...activation,
         data: redactPluginConfigsFile(api, merged),
       });
     }

@@ -18,6 +18,7 @@ import {
   getSource,
   listProviders,
   listSources,
+  listSourceModels,
   mergeDiscoveredCatalog,
   normalizeModelsStore,
   previewSourceModels,
@@ -377,6 +378,113 @@ describe('models-store (two-file model storage)', () => {
     expect(failure.status).toBe(502);
     expect(failure.message).toContain('Model discovery failed');
     expect(readText(dataDir, 'model-catalog.json')).toBe(catalogAfterDiscover);
+  });
+
+  it('persists upstream metadata, exposes contextLength, and never overwrites a manual entry', async () => {
+    const dataDir = makeDataDir();
+    writeJson(dataDir, 'endpoints.json', baseEndpoints());
+    writeJson(dataDir, 'model-catalog.json', {
+      'src-a/manual-model': {
+        ...autoEntry('src-a/manual-model'),
+        contextWindow: 9999,
+        maxOutputTokens: 111,
+        supportedParameters: ['manual_parameter'],
+        reasoningLevels: ['manual_level'],
+        modalities: ['text'],
+        manual: true,
+      },
+    });
+    const mockFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: 'manual-model',
+              context_length: 262144,
+              max_output_tokens: 32768,
+              supported_parameters: ['tools', 'response_format'],
+              reasoning_levels: ['low', 'high'],
+              architecture: { input_modalities: ['text', 'image'] },
+            },
+            {
+              id: 'brand-new-model',
+              context_window: 131072,
+              max_completion_tokens: 8192,
+              supported_parameters: ['tools', 'reasoning'],
+              supported_reasoning_efforts: ['minimal', 'medium'],
+              modalities: ['text', 'image'],
+              capabilities: { vision: true, tools: true, reasoning: true },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    const preview = await previewSourceModels(dataDir, 'src-a', { fetchImpl: mockFetch });
+    const previewNew = preview.models.find((model) => model.uid === 'src-a/brand-new-model')!;
+    expect(previewNew).toMatchObject({
+      contextLength: 131072,
+      maxOutputTokens: 8192,
+      supportedParameters: ['tools', 'reasoning'],
+      reasoningLevels: ['minimal', 'medium'],
+      modalities: ['text', 'image'],
+      configured: false,
+    });
+    const previewManual = preview.models.find((model) => model.uid === 'src-a/manual-model')!;
+    expect(previewManual).toMatchObject({
+      contextLength: 9999,
+      maxOutputTokens: 111,
+      supportedParameters: ['manual_parameter'],
+      reasoningLevels: ['manual_level'],
+      modalities: ['text'],
+      manual: true,
+    });
+
+    const discovered = await discoverSourceModels(dataDir, 'src-a', { fetchImpl: mockFetch });
+    expect(discovered.protectedUids).toEqual(['src-a/manual-model']);
+    const catalog = readJson(dataDir, 'model-catalog.json');
+    expect(catalog['src-a/brand-new-model']).toMatchObject({
+      contextWindow: 131072,
+      maxOutputTokens: 8192,
+      supportedParameters: ['tools', 'reasoning'],
+      reasoningLevels: ['minimal', 'medium'],
+      modalities: ['text', 'image'],
+    });
+    expect(catalog['src-a/manual-model']).toMatchObject({
+      contextWindow: 9999,
+      maxOutputTokens: 111,
+      supportedParameters: ['manual_parameter'],
+      reasoningLevels: ['manual_level'],
+      modalities: ['text'],
+    });
+
+    const listed = listSourceModels(dataDir, 'src-a').models.find(
+      (model) => model.uid === 'src-a/brand-new-model',
+    )!;
+    expect(listed).toMatchObject({
+      contextLength: 131072,
+      maxOutputTokens: 8192,
+      supportedParameters: ['tools', 'reasoning'],
+      reasoningLevels: ['minimal', 'medium'],
+      modalities: ['text', 'image'],
+    });
+    const provider = getProvider(dataDir, 'src-a/brand-new-model')!;
+    expect(provider).toMatchObject({
+      contextLength: 131072,
+      maxOutputTokens: 8192,
+      supportedParameters: ['tools', 'reasoning'],
+      reasoningLevels: ['minimal', 'medium'],
+      modalities: ['text', 'image'],
+      capabilities: expect.objectContaining({ vision: true, tools: true, reasoning: true }),
+    });
+    const metadata = listProviders(dataDir).modelMetadata['src-a/brand-new-model'];
+    expect(metadata).toMatchObject({
+      contextLength: 131072,
+      maxOutputTokens: 8192,
+      supportedParameters: ['tools', 'reasoning'],
+      reasoningLevels: ['minimal', 'medium'],
+      modalities: ['text', 'image'],
+    });
   });
 
   it('reads/writes task roles and embedProfiles without touching the endpoints array', async () => {

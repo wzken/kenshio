@@ -26,6 +26,7 @@ import {
 } from '../src/plugins/webui/plugin-utils.ts';
 import { hashPassword } from '../src/plugins/webui/auth-session.ts';
 import { EXT_BRIDGE_SCRIPT, injectBridgeIntoHtml } from '../src/plugins/webui/ext-bridge.ts';
+import { groupEvent } from './engine/live-harness.ts';
 
 /** 目录快照完成标记的文件名（与 `plugin-utils.ts` 的 SNAPSHOT_COMPLETE_MARKER 一致）。 */
 const SNAPSHOT_COMPLETE_MARKER = '.kenshio-snapshot-complete';
@@ -2084,7 +2085,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(onDisk.endpoints[0].enabled).toBe(false);
   });
 
-  it('reloads pluginManager savedConfigs after a whole-file plugin-configs.json PUT (no stale overwrite)', async () => {
+  it('applies user plugin config and enablement from a whole-file plugin-configs.json PUT', async () => {
     const { ctx, tempRoot, baseUrl } = await setupWebui({ password: 'pw' });
     const contractsImport = path.join(REPO_ROOT, 'src', 'contracts.ts');
     const writePlugin = (file: string, pluginName: string, withSchema: boolean): void => {
@@ -2117,15 +2118,25 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const authOnly = { Authorization: `Bearer ${token}` };
     const configsPath = path.join(tempRoot, 'data', 'plugin-configs.json');
 
-    // 配置中心整表 PUT 绕过 pluginManager.savePluginConfig，只落盘文件。
+    const configUrl = `${baseUrl}/api/configs/plugin-configs.json`;
+    const route = (id: string) => fetch(`${baseUrl}/api/ext/${id}/hi`, { headers: authOnly });
+    expect(await (await route('cfg-owner')).json()).toEqual({ g: null });
+    expect((await route('toggle-target')).status).toBe(200);
+
     const putRes = await fetch(`${baseUrl}/api/configs/plugin-configs.json`, {
       method: 'PUT',
       headers,
       body: JSON.stringify({
-        data: { 'cfg-owner': { enabled: true, config: { greeting: 'from-config-center' } } },
+        data: {
+          'cfg-owner': { enabled: true, config: { greeting: 'from-config-center' } },
+          'toggle-target': { enabled: false },
+        },
       }),
     });
     expect(putRes.status).toBe(200);
+    expect(await putRes.json()).toMatchObject({ ok: true, requiresRestart: false });
+    expect(await (await route('cfg-owner')).json()).toEqual({ g: 'from-config-center' });
+    expect((await route('toggle-target')).status).toBe(404);
     expect(
       JSON.parse(fs.readFileSync(configsPath, 'utf8'))['cfg-owner'].config.greeting,
     ).toBe('from-config-center');
@@ -2137,6 +2148,16 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(afterPut.plugins.find((plugin) => plugin.id === 'cfg-owner')?.config?.greeting).toBe(
       'from-config-center',
     );
+
+    const enable = await fetch(configUrl, {
+      method: 'PUT', headers,
+      body: JSON.stringify({ data: {
+        'cfg-owner': { enabled: true, config: { greeting: 'from-config-center' } },
+        'toggle-target': { enabled: true },
+      } }),
+    });
+    expect(await enable.json()).toMatchObject({ ok: true, requiresRestart: false });
+    expect((await route('toggle-target')).status).toBe(200);
 
     // 任意后续 pluginManager 写操作（启停另一个插件）都会整表回写 savedConfigs；
     // 若内存副本没有重载，这次回写会抹掉刚保存的 cfg-owner 配置。
@@ -2152,6 +2173,113 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     >;
     expect(persisted['cfg-owner']?.config?.greeting).toBe('from-config-center');
     expect(persisted['toggle-target']?.enabled).toBe(false);
+  });
+
+  it('rejects malformed whole-file plugin configs before writing or activating them', async () => {
+    let current = 3;
+    const hotReload = vi.fn((config: Record<string, unknown>) => { current = Number(config.threshold); });
+    const { baseUrl, tempRoot, ctx } = await setupWebui({ password: 'pw', corePlugins: [{
+      name: 'schema-core', hotReload, schema: { title: 'Test', fields: {
+        threshold: { type: 'number', label: 'Threshold', default: 3 },
+      } },
+    }] });
+    fs.writeFileSync(
+      path.join(tempRoot, 'plugins', 'schema-user.ts'),
+      [
+        "export const name = 'schema-user';",
+        "export const schema = { title: 'User', fields: { threshold: { type: 'number', label: 'Threshold', default: 3 } } };",
+        'export function apply() {}',
+      ].join('\n'),
+      'utf8',
+    );
+    const pm = ctx.get('pluginManager') as PluginManagerServiceImpl;
+    await pm.reload('schema-user.ts');
+    const token = await loginAsAdmin(baseUrl, 'pw');
+    const url = `${baseUrl}/api/configs/plugin-configs.json`;
+    const put = (data: unknown) => fetch(url, {
+      method: 'PUT', headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data }),
+    });
+    expect((await put({ 'schema-core': { config: { threshold: 7 } } })).status).toBe(200);
+    expect(current).toBe(7);
+    const configPath = path.join(tempRoot, 'data', 'plugin-configs.json');
+    const before = fs.readFileSync(configPath, 'utf8');
+
+    for (const malformed of [
+      { 'new-plugin': 'invalid', 'schema-core': { config: { threshold: 1 } } },
+      { 'schema-core': { config: { threshold: 'invalid' } } },
+      { 'schema-user': { config: { threshold: 'invalid' } } },
+      { 'schema-core': { enabled: 'invalid' } },
+      { 'schema-core': { config: [] } },
+    ]) {
+      const response = await put(malformed);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: expect.stringContaining('Invalid plugin-configs.json') });
+      expect(fs.readFileSync(configPath, 'utf8')).toBe(before);
+      expect(current).toBe(7);
+    }
+    expect(hotReload).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies wake prefixes saved by a whole-file config PUT to running commands and chat', async () => {
+    const dataDir = makeStandaloneDataDir('kenshio-wake-prefix-');
+    let onWebuiListening!: (port: number) => void;
+    const listening = new Promise<number>((resolve) => { onWebuiListening = resolve; });
+    const ctx = await createKernel({
+      rootDir: path.dirname(dataDir),
+      safeMode: true,
+      registerSignalHandlers: false,
+      webuiPort: 0,
+      webuiPassword: 'wake-test-password',
+      onWebuiListening,
+    });
+    cleanups.push(() => ctx.root.fiber.dispose());
+    const unregister = ctx.platform.registerAdapter({
+      id: 'wake-test',
+      network: 'wake-test',
+      capabilities: {
+        streaming: false, quote: false, forward: false, segmentedReply: false, richSegments: false, actions: [],
+      },
+      async send() {},
+    });
+    cleanups.push(unregister);
+    const chat = vi.spyOn(ctx.llm, 'chat').mockResolvedValue({ text: '收到' });
+    const embedProfile = vi.spyOn(ctx.llm, 'embedProfile').mockReturnValue(undefined);
+    cleanups.push(() => {
+      chat.mockRestore();
+      embedProfile.mockRestore();
+    });
+
+    const baseUrl = `http://127.0.0.1:${await listening}`;
+    const token = await loginAsAdmin(baseUrl, 'wake-test-password');
+    const reply = vi.fn(async () => {});
+    const submit = (text: string) => ctx.ingress.submit(groupEvent({ platform: 'wake-test', isAtBot: false, text, reply }));
+
+    await expect(submit('/人格')).resolves.toEqual({ kind: 'handled' });
+    await expect(submit('!你好')).resolves.toMatchObject({ kind: 'turn', result: { outcome: 'observed' } });
+    expect(chat).not.toHaveBeenCalled();
+
+    const saved = await fetch(`${baseUrl}/api/configs/plugin-configs.json`, {
+      method: 'PUT',
+      headers: { ...authHeaders(token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        data: { pipeline: { config: { wakePrefixes: ['!'], debounceMs: 0 } } },
+      }),
+    });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ ok: true, requiresRestart: false });
+
+    await expect(submit('/人格')).resolves.toMatchObject({ kind: 'turn', result: { outcome: 'observed' } });
+    await expect(submit('!人格')).resolves.toEqual({ kind: 'handled' });
+    expect(reply).toHaveBeenCalledTimes(2);
+
+    const result = await submit('!请回答这条');
+    const trace = ctx.storage.db.prepare('SELECT error FROM turn_traces ORDER BY rowid DESC LIMIT 1').get();
+    expect(result, JSON.stringify(trace)).toMatchObject({ kind: 'turn', result: { outcome: 'committed' } });
+    expect(chat).toHaveBeenCalledTimes(1);
+    const prompt = String(chat.mock.calls[0]?.[0].messages.at(-1)?.content);
+    expect(prompt).toContain('请回答这条');
+    expect(prompt).not.toContain('!请回答这条');
   });
 
   it('serializes concurrent pluginManager operations, migrates legacy name keys to id, and filters core schemas', async () => {

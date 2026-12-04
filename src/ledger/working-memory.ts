@@ -7,6 +7,7 @@ import type {
   WorkingMemoryInput,
   WorkingMemoryOptions,
   WorkingMemorySegment,
+  Segment4PromptOptions,
 } from '../contracts.ts';
 import { createPrivacyWall, SAFE_SCOPE_KEY_RE } from './privacy.ts';
 import { createPersonaStore } from './personas.ts';
@@ -32,6 +33,12 @@ const MAX_OBSERVE = 10;
 const WINDOW_EVICT_RATIO = 0.3;
 /** 4 段拼接的稳定分隔符：两行空行，避免段边界与段内换行混淆。 */
 const SEGMENT_SEPARATOR = '\n\n';
+const DEFAULT_SEGMENT4_OPTIONS: Readonly<Segment4PromptOptions> = {
+  datetimeSystemPrompt: true,
+  identifier: false,
+  groupNameDisplay: false,
+  promptPrefix: '{{prompt}}',
+};
 
 interface PersonaRow {
   id: string;
@@ -336,15 +343,30 @@ export function createWorkingMemoryAssembler(
   function buildSegment4(input: WorkingMemoryInput, currentSeq: number): WorkingMemorySegment {
     const current = input.current;
     const receivedAt = current.receivedAt ?? Date.now();
-    const lines = ['### 当前刺激', current.text];
+    const options: Segment4PromptOptions = {
+      datetimeSystemPrompt: input.segment4?.datetimeSystemPrompt ?? DEFAULT_SEGMENT4_OPTIONS.datetimeSystemPrompt,
+      identifier: input.segment4?.identifier ?? DEFAULT_SEGMENT4_OPTIONS.identifier,
+      groupNameDisplay: input.segment4?.groupNameDisplay ?? DEFAULT_SEGMENT4_OPTIONS.groupNameDisplay,
+      promptPrefix: typeof input.segment4?.promptPrefix === 'string' && input.segment4.promptPrefix.trim()
+        ? input.segment4.promptPrefix
+        : DEFAULT_SEGMENT4_OPTIONS.promptPrefix,
+    };
+    const prompt = options.promptPrefix.includes('{{prompt}}')
+      ? options.promptPrefix.replaceAll('{{prompt}}', current.text)
+      : `${options.promptPrefix}${current.text}`;
+    const lines = ['### 当前刺激'];
+    if (options.groupNameDisplay && current.groupName) lines.push(`群名：${current.groupName}`);
+    lines.push(prompt);
     if (current.enrichedText) lines.push(`富化：${current.enrichedText}`);
     if (current.quoted) {
       const sender = current.quoted.senderName ?? current.quoted.senderId ?? '未知';
       const quotedText = current.quoted.text ?? current.quoted.images?.[0]?.url ?? '';
       if (quotedText) lines.push(`引用 ${sender}：${quotedText}`);
     }
-    if (current.messageId) lines.push(`消息ID：${current.messageId}`);
-    lines.push(`时间：${formatLocalTimestamp(receivedAt, resolveTimezone(input.timezone))}`);
+    if (options.identifier && current.messageId) lines.push(`消息ID：${current.messageId}`);
+    if (options.datetimeSystemPrompt) {
+      lines.push(`时间：${formatLocalTimestamp(receivedAt, resolveTimezone(input.timezone))}`);
+    }
     const clause = privacy.clause(input.viewer, 'a', { personaContext: input.personaContext });
     const previous = db
       .prepare(`SELECT a.created_at FROM atoms a WHERE a.scope_key = ? AND a.seq < ? AND ${clause.sql} ORDER BY a.seq DESC LIMIT 1`)

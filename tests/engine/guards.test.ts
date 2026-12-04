@@ -47,13 +47,13 @@ describe('GUARD-01 唤醒守卫', () => {
     expect(
       evaluateWakeGate({
         impulse: privateImpulse,
-        config: { privatePrefixes: ['栞汐'] },
+        config: { wakePrefixes: ['栞汐'], privateWakePrefixRequired: true },
       }).route,
     ).toBe('ignore');
     expect(
       evaluateWakeGate({
         impulse: { ...privateImpulse, text: '栞汐 在吗' },
-        config: { privatePrefixes: ['栞汐'] },
+        config: { wakePrefixes: ['栞汐'], privateWakePrefixRequired: true },
       }).route,
     ).toBe('chat');
 
@@ -79,31 +79,27 @@ describe('GUARD-01 唤醒守卫', () => {
     expect(cooldown.waitMs).toBe(30_000);
   });
 
-  it('GUARD-01: 忽略 @全体成员', () => {
+  it('GUARD-01: @全体成员默认放行，仅显式开启 ignoreAtAll 时忽略', () => {
     expect(
       evaluateWakeGate({
         impulse: impulse({ text: '@全体成员 开会', mentionsAll: true, isAtBot: true }),
         config: {},
       }).route,
+    ).toBe('chat');
+    expect(
+      evaluateWakeGate({
+        impulse: impulse({ text: '@全体成员 开会', mentionsAll: true, isAtBot: true }),
+        config: { ignoreAtAll: true },
+      }).route,
     ).toBe('ignore');
   });
 
-  it('GUARD-01: 45s 同人连聊窗口继续会话，其他发送者转旁听', () => {
-    const continueChat = evaluateWakeGate({
+  it('GUARD-01: 群聊上一轮已唤醒时，普通后续消息仍走旁听', () => {
+    expect(evaluateWakeGate({
       impulse: impulse({ text: '接着刚才的话题' }),
-      config: { sameSenderWindowMs: 45_000 },
-      state: { lastSenderId: 'u1', lastSenderAt: NOW - 30_000, lastWakeAt: NOW - 30_000 },
-    });
-    expect(continueChat.route).toBe('chat');
-    expect(continueChat.reason).toContain('same_sender');
-
-    const observe = evaluateWakeGate({
-      impulse: impulse({ text: '另一个人插话', senderId: 'u2' }),
-      config: { sameSenderWindowMs: 45_000 },
-      state: { lastSenderId: 'u1', lastSenderAt: NOW - 30_000, lastWakeAt: NOW - 30_000 },
-    });
-    expect(observe.route).toBe('observe');
-    expect(observe.observed).toBe(true);
+      config: {},
+      state: { lastWakeAt: NOW - 30_000 },
+    })).toMatchObject({ route: 'observe', observed: true });
   });
 
   it('GUARD-01: 空 @Bot 进入 60s waitSession', () => {

@@ -45,7 +45,7 @@ import {
   errorCopy,
   resolveExtApiUrl,
 } from './lib/utils';
-import { isPrivateBypassChatWakePrefix, wakePrefixExamples } from './lib/wake-prefix';
+import { wakePrefixExamples } from './lib/wake-prefix';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -127,6 +127,8 @@ const DEFAULT_MODELS: ModelsPayload = {
 const DEFAULT_SYSTEM: SystemSettings = {
   timezone: 'Asia/Shanghai',
   hfMirror: '',
+  httpProxy: '',
+  noProxy: ['localhost', '127.0.0.1', '::1', '10.*', '192.168.*'],
   cacheMaxMb: 512,
   trustProxyHeaders: false,
   authRateLimit: { maxAttempts: 5, windowMs: 15 * 60_000 },
@@ -1050,13 +1052,13 @@ export default function App() {
     }
     if (nav === 'chat') {
       const pipeline = plugins.find((plugin) => plugin.name === 'pipeline' || plugin.id === 'pipeline');
-      const { chatPrefix } = wakePrefixExamples(pipeline?.config);
-      const privateBypass = isPrivateBypassChatWakePrefix(pipeline?.config);
+      const { chatPrefix, groupWakePrefixRequired, privateWakePrefixRequired } = wakePrefixExamples(pipeline?.config);
       return (
         <WebChatView
           showToast={showToast}
           chatPrefix={chatPrefix}
-          privateBypassChatWakePrefix={privateBypass}
+          groupWakePrefixRequired={groupWakePrefixRequired}
+          privateWakePrefixRequired={privateWakePrefixRequired}
           onNavigate={navigateFromChat}
           authDisabled={authDisabled}
           approvals={approvals}
@@ -1148,25 +1150,6 @@ export default function App() {
         );
       }
       return <ObservabilityView subTab={subTab} showToast={showToast} />;
-    }
-    if (activeRoute.subTab === 'storage') {
-      return (
-        <ConfigCenterView
-          subTab="storage"
-          plugins={plugins}
-          pluginsLoading={pluginsLoading}
-          pluginsError={pluginsError}
-          modelsData={modelsData}
-          logs={logs}
-          onReloadPlugins={reloadPluginsAndStatus}
-          onOpenExtByName={openExtensionByName}
-          onNavigate={selectNav}
-          onRestart={restartBot}
-          onConfigSaved={handleConfigSaved}
-          onClearLogs={clearLogs}
-          showToast={showToast}
-        />
-      );
     }
     return (
       <SystemView

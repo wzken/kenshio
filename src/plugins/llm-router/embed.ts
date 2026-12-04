@@ -4,7 +4,9 @@ import { createDeadline, raceWithSignal, timeoutOf } from '../../engine/timeout.
 import { splitModelUid, type EndpointConfig, type EndpointsFileConfig } from './catalog.ts';
 import { callGeminiEmbed, imageUrlToGeminiPart, type GeminiPart } from './gemini-driver.ts';
 import { callOllamaEmbed, stripBase64DataPrefix, type OllamaEmbedInput } from './ollama-driver.ts';
-import { callOpenAiEmbed, HttpStatusError, l2Normalize } from './openai-driver.ts';
+import { callOpenAiEmbed, fetchUpstream, HttpStatusError, l2Normalize } from './openai-driver.ts';
+import { redactLogText } from '../logging/index.ts';
+import { endpointSecretValues } from './redaction.ts';
 import { isAbortError, sleepWithSignal } from './routing.ts';
 import { buildSanitizedOpenAiMessages, DEFAULT_MAX_IMAGE_BYTES, type ImageResizerFn } from './sanitize.ts';
 
@@ -321,6 +323,7 @@ async function callOpenAiMultimodalEmbed(params: {
   endpoint: EndpointConfig; modelId: string; items: PreparedEmbedItem[];
   targetDim?: number; mrl?: boolean; signal?: AbortSignal; fetchImpl: typeof fetch;
 }): Promise<Float32Array[]> {
+  const secrets = endpointSecretValues(params.endpoint);
   const base = params.endpoint.baseUrl.replace(/\/+$/, '');
   const headers: Record<string, string> = { 'Content-Type': 'application/json', ...(params.endpoint.headers ?? {}) };
   if (params.endpoint.apiKey) headers.Authorization = `Bearer ${params.endpoint.apiKey}`;
@@ -334,7 +337,7 @@ async function callOpenAiMultimodalEmbed(params: {
     return { content: parts };
   });
 
-  const resp = await params.fetchImpl(`${base}/embeddings`, {
+  const resp = await fetchUpstream(params.fetchImpl, `${base}/embeddings`, {
     method: 'POST',
     headers,
     body: JSON.stringify({
@@ -343,8 +346,15 @@ async function callOpenAiMultimodalEmbed(params: {
       ...(params.mrl && params.targetDim && params.targetDim > 0 ? { dimensions: params.targetDim } : {}),
     }),
     signal: params.signal,
-  });
-  if (!resp.ok) throw new HttpStatusError(resp.status, await resp.text().catch(() => ''));
+  }, secrets);
+  if (!resp.ok) {
+    throw new HttpStatusError(
+      resp.status,
+      await resp.text().catch(() => ''),
+      undefined,
+      secrets,
+    );
+  }
 
   const json = (await resp.json()) as { data?: Array<{ index?: number; embedding: number[] }> };
   return [...(json.data ?? [])]
@@ -412,7 +422,17 @@ export async function runEmbedRequest(params: {
   req.signal?.throwIfAborted();
   const modality = req.modality ?? 'text';
   const log = params.log ?? ((message: string, detail?: unknown) => {
-    console.warn(message, detail ?? '');
+    let detailText = '';
+    if (detail instanceof Error) detailText = `${detail.name}: ${detail.message}`;
+    else if (typeof detail === 'string') detailText = detail;
+    else if (detail !== undefined) {
+      try {
+        detailText = JSON.stringify(detail);
+      } catch {
+        detailText = String(detail);
+      }
+    }
+    console.warn(redactLogText(detailText ? `${message} ${detailText}` : message));
   });
 
   if (shouldUseBuiltin(endpointsConfig, modality, builtin)) {

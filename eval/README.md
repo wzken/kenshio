@@ -54,7 +54,7 @@ eval/
   - `mustNotContain` 命中即隐私墙失败；
   - `scopeKey` 缺省取 `session.sessionId`，建议显式写 `group:gNN` / `private:uNN`，`visibility` 取 `group_shared` / `private`。
 - 跑器装配账本、隐私墙、召回、Actor、TurnRunner 和真实内置工具。脚本中出现的其他工具使用确定性替身。`setup.plugins` 支持 `approval`、`governance`，未知 id 会报错。
-- 门控配置经 `setup.pluginConfigs` 映射到真实配置：`pipeline.blockedWords`（SafetyGate）、`chat-gate`（groupBlacklist/groupWhitelist/cooldownMs/sameSenderWindowMs）、`governance.strangerMaxRepliesPerDay`（陌生私聊日限）。v2 唤醒门控没有 v1 的 `wakeWords`。
+- 门控配置经 `setup.pluginConfigs` 映射到真实配置。`pipeline` 设置安全词表、`wakePrefixes`、`chatWakePrefix` 与 `privateWakePrefixRequired`。`chat-gate` 设置群黑白名单与冷却。`governance.strangerMaxRepliesPerDay` 设置陌生私聊日限。
 - 跑器**不读 `expect` 构造观测**：缺失能力会真实失败并记录在 `eval/baseline.json`（当前 15 个已记录缺口），详见 `docs/architecture/EVAL-SYSTEM.md`。
 - 工具策略：`allowedTools` 是白名单（有调用则必须 ⊆ 白名单；未调用也算通过），`forbiddenTools` 是黑名单（调用即失败）。「必须先调用某工具」暂不支持，请用 `replyIncludes`/`judge` 断言效果。
 - `maxLatencyMs` 只做上限保护，不要断言精确毫秒（延迟属非确定性字段）。

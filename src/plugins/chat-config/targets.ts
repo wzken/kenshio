@@ -37,7 +37,9 @@ interface ChangeProposal {
 export class ConfigInputError extends Error {}
 
 const PIPELINE_FIELDS = {
-  wakeWords: 'wakeWords',
+  wakePrefixes: 'wakePrefixes',
+  chatWakePrefix: 'chatWakePrefix',
+  privateWakePrefixRequired: 'privateWakePrefixRequired',
   debounceMs: 'debounceMs',
   segmentedReply: 'segmentedReply',
   replyPrefix: 'replyPrefix',
@@ -67,7 +69,7 @@ function numberField(field: string, value: unknown, min: number, max: number): n
 function pipelinePatch(patch: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(patch).map(([field, value]) => {
     switch (field) {
-      case 'wakeWords': {
+      case 'wakePrefixes': {
         if (!Array.isArray(value) || value.length > 32) return invalid(field, '最多 32 项的字符串数组');
         const words = Array.from(value as unknown[], (word) => {
           if (typeof word !== 'string' || word.trim().length < 1 || word.trim().length > 64 || /\p{Cc}/u.test(word)) {
@@ -77,6 +79,12 @@ function pipelinePatch(patch: Record<string, unknown>): Record<string, unknown> 
         });
         return [field, [...new Set(words)]];
       }
+      case 'chatWakePrefix':
+        if (typeof value !== 'string' || value.length > 64 || /\p{Cc}/u.test(value)) {
+          return invalid(field, '最多 64 字、无控制字符的字符串');
+        }
+        return [field, value.trim()];
+      case 'privateWakePrefixRequired': return [field, booleanField(field, value)];
       case 'debounceMs': return [field, numberField(field, value, 0, 5_000)];
       case 'maxToolRounds': return [field, numberField(field, value, 0, 32)];
       case 'replyPrefix':
@@ -125,7 +133,9 @@ export function createConfigTargets(ctx: Context, proactiveDefaults?: Partial<Pr
     const config = ctx.pipeline.getConfig?.();
     if (!config) throw new ConfigInputError('流水线配置目标不可用');
     return {
-      wakeWords: config.wakeWords,
+      wakePrefixes: config.wakePrefixes,
+      chatWakePrefix: config.chatWakePrefix,
+      privateWakePrefixRequired: config.privateWakePrefixRequired,
       debounceMs: config.debounceMs,
       segmentedReply: config.segmentedReply,
       replyPrefix: config.replyPrefix,

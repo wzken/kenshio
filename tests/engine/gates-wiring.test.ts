@@ -30,14 +30,14 @@ describe('configured chat and command prefixes through ingress', () => {
     while (cleanups.length) await cleanups.pop()!();
   });
 
-  async function setup(wakePrefixes: string[], actorDebounceMs = 0, privateBypassChatWakePrefix = false) {
+  async function setup(wakePrefixes: string[], actorDebounceMs = 0, privateWakePrefixRequired = true, chatWakePrefix = 'chat') {
     const h: LiveHarness = await createLiveHarness({
       actorDebounceMs,
       governance: { defaultRateLimitPerMin: 0 },
       runnerGetConfig: () => h.ctx.pipeline.getConfig?.() ?? {},
     });
     cleanups.push(() => h.close());
-    h.ctx.pipeline.updateConfig?.({ wakePrefixes, chatWakePrefix: 'chat', privateBypassChatWakePrefix, wakeWords: ['栞汐'] });
+    h.ctx.pipeline.updateConfig?.({ wakePrefixes, chatWakePrefix, privateWakePrefixRequired });
     return h;
   }
 
@@ -65,8 +65,8 @@ describe('configured chat and command prefixes through ingress', () => {
     expect(h.llm.calls).toHaveLength(1);
   });
 
-  it('allows private and WebChat private chats to bypass chatWakePrefix when enabled while keeping groups strict', async () => {
-    const h = await setup(['/'], 0, true);
+  it('allows private and WebChat private chats to send directly with the requirement turned off', async () => {
+    const h = await setup(['/'], 0, false);
 
     await h.send(privateEvent({ text: '私聊直接说', messageId: 'priv-direct' }));
     expect(lastTrace(h).outcome).toBe('committed');

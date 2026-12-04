@@ -117,7 +117,7 @@ describe('Chat-to-Config approval', () => {
       { target: 'pipeline', patch: { debounceMs: 5001 } },
       { target: 'pipeline', patch: { maxToolRounds: 3.5 } },
       { target: 'pipeline', patch: { displayReasoningText: true } },
-      { target: 'pipeline', patch: { wakeWords: [false] } },
+      { target: 'pipeline', patch: { wakePrefixes: [false] } },
       { target: 'pipeline', patch: {} },
       { target: 'subagent', patch: { enableBackgroundDelegation: 'true' } },
       { target: 'subagent', patch: { backgroundTimeoutMs: 14_999 } },
@@ -179,7 +179,7 @@ describe('Chat-to-Config approval', () => {
   it('writes only approved pipeline fields, hot-applies them and delivers a valid WebChat approval card', async () => {
     const event = makeEvent({ platform: 'webchat', senderId: 'web-admin', synthetic: true, humanInput: true, reply: vi.fn(async () => {}) });
     expect(await inspect('pipeline', {}, event)).toEqual({
-      wakeWords: [], debounceMs: 800, segmentedReply: true, replyPrefix: '', maxToolRounds: 8, showThinking: false,
+      wakePrefixes: ['/'], chatWakePrefix: '', privateWakePrefixRequired: false, debounceMs: 800, segmentedReply: true, replyPrefix: '', maxToolRounds: 8, showThinking: false,
     });
     const before = fs.readFileSync(configsPath, 'utf8');
     const proposal = await propose('pipeline', { debounceMs: 150, maxToolRounds: 4, showThinking: true }, event);

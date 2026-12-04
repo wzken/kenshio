@@ -3,10 +3,15 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { Context, Service, type PluginConfigSchema, type PluginManagerService } from '../../contracts.ts';
 import { isSchemaFieldValueValid } from '../../plugin-kit.ts';
+import { redactLogText } from '../logging/index.ts';
 import { writeJsonAtomic } from './auth-session.ts';
+import { readSystemSettings } from './system-settings.ts';
 import { cleanupLegacyCopyDirs } from './plugin-cleanup.ts';
 import {
   createPluginSnapshot,
+  CoreConfigActivationError,
+  configChangesRequireRestart,
+  disposePluginFiber,
   fillSchemaDefaults,
   filterConfigBySchema,
   mergeSchemaSecrets,
@@ -16,7 +21,8 @@ import {
   listPluginSnapshots,
   importPluginDirectory,
   normalizePluginModule,
-  restorePluginSnapshot,
+  preparePluginSnapshotRestore,
+  resolvePluginSnapshot,
   type CorePluginMeta,
   type DetailedPluginInfo,
   type ManagedUserPlugin,
@@ -43,6 +49,14 @@ export {
  */
 const PLUGIN_SCHEMAS_VERSION = 1;
 
+interface ConfigActivationResult {
+  reloaded: boolean;
+  requiresRestart: boolean;
+  error?: string;
+  activationFailed?: boolean;
+  restored?: boolean;
+}
+
 interface SavedPluginSchemasFile {
   version: number;
   plugins: Record<string, string[]>;
@@ -59,6 +73,8 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   private readonly coreMetas: CorePluginMeta[];
   private readonly managed = new Map<string, ManagedUserPlugin>();
   private readonly fileLocks = new Map<string, Promise<void>>();
+  private readonly runningCoreConfigs = new Map<string, Record<string, unknown>>();
+  private readonly workingSnapshots = new Map<string, { revision: string; config: Record<string, unknown> }>();
   private savedConfigs: Record<string, SavedPluginConfig>;
   /** 插件名/id → schema 里 `secret: true` 的键名（持久化兜底，见 PLUGIN_SCHEMAS_VERSION 注释） */
   private savedSecretKeys: Record<string, string[]>;
@@ -89,6 +105,8 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     // 核心插件由内核在启动时注入 schema，不会走 loadEntry：这里同步落一份键名记录，
     // 保证即便某个核心插件后续不可用，其 secret 配置也不会明文下发。
     for (const meta of this.coreMetas) {
+      const saved = this.savedConfigs[meta.name]?.config ?? {};
+      this.runningCoreConfigs.set(meta.name, structuredClone(meta.schema ? filterConfigBySchema(meta.schema, saved) : saved));
       if (meta.schema) this.recordPluginSecretKeys(meta.name, [...secretFieldKeys(meta.schema)]);
     }
 
@@ -144,10 +162,80 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
    *
    * 配置中心的整体文件 PUT（`PUT /api/configs/plugin-configs.json`）不经过本服务，
    * 若不同步内存副本，下一次插件启停/保存会用旧的 `savedConfigs` 整表回写，
-   * 把刚保存的配置整体覆盖掉（双源回写 P1）。只重读配置文件，不重启任何插件。
+   * 把刚保存的配置整体覆盖掉（双源回写 P1）。同时通知支持热更新的核心模块。
    */
-  reloadSavedConfigs(): void {
-    this.savedConfigs = this.readSavedConfigs();
+  async reloadSavedConfigs(): Promise<Omit<ConfigActivationResult, 'reloaded'>> {
+    const previous = this.savedConfigs;
+    const next = this.readSavedConfigs();
+    this.savedConfigs = { ...next };
+    const results = await Promise.all([
+      ...this.coreMetas.map((core) => this.withFileLock(core.name, () => this.applyCoreConfig(core, next[core.name]?.config ?? {}))),
+      ...Array.from(this.managed.values(), (entry) => this.withFileLock(entry.file, () => this.reconcileUserConfig(entry, previous, next))),
+    ]);
+    const failures = results.filter((result) => result.error);
+    return {
+      requiresRestart: results.some((result) => result.requiresRestart),
+      ...(failures.length ? {
+        activationFailed: true,
+        restored: failures.every((result) => result.restored === true),
+        error: failures.map((result) => result.error).join('\n'),
+      } : {}),
+    };
+  }
+
+  private async applyCoreConfig(core: CorePluginMeta, config: Record<string, unknown>, explicit = false): Promise<ConfigActivationResult> {
+    const running = this.runningCoreConfigs.get(core.name) ?? {};
+    const candidate = core.schema ? filterConfigBySchema(core.schema, config) : config;
+    const equivalent = (left: Record<string, unknown>, right: Record<string, unknown>) =>
+      isDeepStrictEqual(fillSchemaDefaults(core.schema, left), fillSchemaDefaults(core.schema, right));
+    if (!core.hotReload) return { reloaded: false, requiresRestart: explicit || !equivalent(running, candidate) };
+
+    const requiresRestart = configChangesRequireRestart(core.schema, running, candidate);
+    const next = { ...candidate };
+    for (const [key, field] of Object.entries(core.schema?.fields ?? {})) {
+      if (!field.requiresRestart) continue;
+      if (Object.hasOwn(running, key)) next[key] = running[key];
+      else delete next[key];
+    }
+    if (core.getStatus?.().status !== 'failed' && (!explicit || requiresRestart) && isDeepStrictEqual(running, next)) {
+      return { reloaded: false, requiresRestart };
+    }
+    try {
+      const applied = structuredClone(next);
+      await core.hotReload(next);
+      this.runningCoreConfigs.set(core.name, applied);
+      return { reloaded: true, requiresRestart };
+    } catch (error) {
+      console.error(`[pluginManager] failed to hot-reload core "${core.name}":`, error);
+      if (error instanceof CoreConfigActivationError) {
+        return { reloaded: false, requiresRestart, activationFailed: true, restored: error.restored, error: error.message };
+      }
+      const status = core.getStatus?.();
+      if (status?.status === 'failed') return { reloaded: false, requiresRestart: false, error: status.error };
+      return { reloaded: false, requiresRestart: true };
+    }
+  }
+
+  private async reconcileUserConfig(entry: ManagedUserPlugin, previous: Record<string, SavedPluginConfig>, next: Record<string, SavedPluginConfig>): Promise<ConfigActivationResult> {
+    const before = this.getSavedConfigForEntry(entry, previous);
+    const desired = this.getSavedConfigForEntry(entry, next);
+    const enabled = desired?.enabled !== false;
+    const unchanged = { reloaded: false, requiresRestart: false };
+    if (entry.status === 'disabled' && !entry.fiber && isDeepStrictEqual(before, desired)) return unchanged;
+    if (this.disposed) return { ...unchanged, requiresRestart: !isDeepStrictEqual(before, desired) };
+    try {
+      if (!enabled) {
+        if (entry.enabled || entry.fiber) await this.setUserPluginEnabled(entry, false);
+        return unchanged;
+      }
+      const live = this.workingSnapshots.get(entry.file);
+      if (entry.status === 'running' && entry.enabled && isDeepStrictEqual(live?.config, fillSchemaDefaults(entry.schema, desired?.config))) return unchanged;
+      entry.enabled = true;
+      await this.reloadUnlocked(entry.file, { config: desired?.config ?? {} });
+      return { ...unchanged, reloaded: true };
+    } catch (error) {
+      return { ...unchanged, error: `${entry.id}: ${error instanceof Error ? error.message : String(error)}` };
+    }
   }
 
   private readSavedSecretKeys(): Record<string, string[]> {
@@ -243,10 +331,10 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     return { config: {}, configHidden: Object.keys(filled).length > 0 };
   }
 
-  private getSavedConfigForEntry(entry: ManagedUserPlugin): SavedPluginConfig | undefined {
+  private getSavedConfigForEntry(entry: ManagedUserPlugin, configs = this.savedConfigs): SavedPluginConfig | undefined {
     return (
-      this.savedConfigs[entry.id] ??
-      (entry.name !== entry.id ? this.savedConfigs[entry.name] : undefined)
+      configs[entry.id] ??
+      (entry.name !== entry.id ? configs[entry.name] : undefined)
     );
   }
 
@@ -291,9 +379,16 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   private pruneStaleEntries(): void {
     for (const [file, item] of this.managed) {
       if (fs.existsSync(path.join(this.pluginsDir, file))) continue;
-      // 文件已删除：运行中/失败的实例都应卸载，否则残留 fiber 会继续持有旧模块与工具。
-      if (item.fiber) void Promise.resolve(item.fiber.dispose?.()).catch(() => {});
-      this.managed.delete(file);
+      if (item.disposalError || this.fileLocks.has(file)) continue;
+      if (!item.fiber) {
+        this.managed.delete(file);
+        continue;
+      }
+      void this.withFileLock(file, async () => {
+        if (fs.existsSync(path.join(this.pluginsDir, file))) return;
+        await this.unloadEntry(item);
+        this.managed.delete(file);
+      }).catch(() => {});
     }
   }
 
@@ -316,39 +411,42 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
           entry.status = 'disabled';
           return;
         }
-        await this.loadEntry(entry);
+        await this.reloadUnlocked(file).catch(() => {});
       });
     }
   }
 
   private async unloadEntry(entry: ManagedUserPlugin): Promise<void> {
-    if (entry.fiber) {
-      const prev = entry.fiber;
+    if (entry.disposalError) throw new Error(entry.disposalError);
+    const previous = entry.fiber;
+    if (!previous) return;
+    try {
+      await disposePluginFiber(previous);
       entry.fiber = undefined;
-      await Promise.resolve(prev.dispose());
+    } catch (error) {
+      entry.status = 'failed';
+      entry.disposalError = `Cannot confirm plugin "${entry.file}" stopped: ${redactLogText(error instanceof Error ? error.message : String(error))}`;
+      entry.error = entry.disposalError;
+      console.error(entry.error);
+      throw new Error(entry.error);
     }
   }
 
-  private async loadEntry(entry: ManagedUserPlugin): Promise<void> {
-    await this.unloadEntry(entry);
+  private async loadEntry(entry: ManagedUserPlugin, revision: string, options: { config?: Record<string, unknown>; restoredConfig?: Record<string, unknown> }): Promise<void> {
     if (this.disposed) return;
 
-    const fullPath = path.join(this.pluginsDir, entry.file);
-    if (!fs.existsSync(fullPath)) {
-      entry.status = 'failed';
-      entry.error = `Plugin file not found: ${entry.file}`;
-      throw new Error(entry.error);
-    }
-
     try {
-      // 目录形态走"复制到缓存目录再导入"，让同目录子模块也获得全新实例
+      const fullPath = path.join(this.pluginsDir, entry.file);
+      const source = resolvePluginSnapshot(this.workingHistoryDir, entry.file, revision).entry;
       const mod = entry.file.endsWith('/index.ts')
-        ? await importPluginDirectory(this.pluginsDir, entry.id, this.importNonce++)
-        : await importPluginModule(fullPath, this.importNonce++);
+        ? await importPluginDirectory(this.pluginsDir, entry.id, this.importNonce++, path.dirname(source))
+        : await importPluginModule(fullPath, this.importNonce++, source);
       if (this.disposed) return;
 
-      // 契约版本门禁：先比对清单，再挂载（避免缺 API 的插件在运行时神秘崩溃）
-      const manifest = mergeManifest(mod, readPluginManifest(this.pluginsDir, entry.id));
+      const sourceManifest = entry.file.endsWith('/index.ts')
+        ? readPluginManifest(path.dirname(path.dirname(source)), path.basename(path.dirname(source)))
+        : readPluginManifest(this.pluginsDir, entry.id);
+      const manifest = mergeManifest(mod, sourceManifest);
       const compat = checkContractCompatibility(manifest);
       entry.manifest = manifest;
       if (!compat.ok) {
@@ -364,17 +462,33 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
       // 这份记录也能保证旧配置不会明文下发）。
       this.recordSchemaSecretKeys(entry);
 
-      const saved = this.getSavedConfigForEntry(entry);
-      const resolvedConfig = fillSchemaDefaults(mod.schema, saved?.config);
+      const configured = options.config ?? this.getSavedConfigForEntry(entry)?.config;
+      const resolvedConfig = structuredClone(options.restoredConfig ?? fillSchemaDefaults(mod.schema, configured));
 
       // Provide rootDir/dataDir hint without polluting user schema fields
       const runtimeConfig: Record<string, unknown> = {
-        ...resolvedConfig,
+        ...structuredClone(resolvedConfig),
         __rootDir: this.rootDir,
         __dataDir: this.dataDir,
+        __systemSettings: (() => {
+          const settings = readSystemSettings(this.dataDir);
+          return { httpProxy: settings.httpProxy, noProxy: settings.noProxy };
+        })(),
       };
 
-      const fork = await this.ownerCtx.plugin(normalized, runtimeConfig);
+      const pending = this.ownerCtx.plugin(normalized, runtimeConfig);
+      let fork;
+      try {
+        fork = await pending;
+      } catch (error) {
+        entry.fiber = pending;
+        try {
+          await this.unloadEntry(entry);
+        } catch {
+          throw new Error(`${redactLogText(error instanceof Error ? error.message : String(error))}. ${entry.disposalError}`);
+        }
+        throw error;
+      }
       if (this.disposed) {
         await Promise.resolve(fork.dispose()).catch(() => {});
         return;
@@ -382,6 +496,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
       entry.fiber = fork;
       entry.status = 'running';
       entry.error = undefined;
+      this.workingSnapshots.set(entry.file, { revision, config: resolvedConfig });
     } catch (err) {
       entry.status = 'failed';
       entry.error = err instanceof Error ? err.message : String(err);
@@ -389,17 +504,69 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     }
   }
 
-  private async reloadUnlocked(safeFile: string): Promise<void> {
+  private get workingHistoryDir(): string {
+    return path.join(this.historyDir, '.working');
+  }
+
+  private async reloadUnlocked(safeFile: string, options: { snapshot?: string; config?: Record<string, unknown> } = {}): Promise<void> {
     const entry = this.ensureEntry(safeFile);
+    if (entry.disposalError) throw new Error(entry.disposalError);
+    const requestedSnapshot = options.snapshot;
     if (!entry.enabled) {
       await this.unloadEntry(entry);
+      if (requestedSnapshot !== undefined) {
+        const staged = preparePluginSnapshotRestore(this.pluginsDir, this.historyDir, safeFile, requestedSnapshot);
+        try { staged.restore(); } finally { staged.dispose(); }
+      }
       entry.status = 'disabled';
       return;
     }
-    await this.loadEntry(entry);
-    this.ownerCtx.emit('plugin/reloaded', safeFile);
-    if (entry.status === 'failed') {
-      throw new Error(entry.error ?? `Reload failed for ${safeFile}`);
+
+    const previous = this.workingSnapshots.get(safeFile);
+    let recovery: ReturnType<typeof preparePluginSnapshotRestore> | undefined;
+    let candidate: ReturnType<typeof preparePluginSnapshotRestore> | undefined;
+    try {
+      let revision: string;
+      try {
+        if (entry.fiber && !previous) throw new Error('Last working snapshot is missing');
+        if (previous) recovery = preparePluginSnapshotRestore(this.pluginsDir, this.workingHistoryDir, safeFile, previous.revision);
+        const source = requestedSnapshot === undefined ? undefined : resolvePluginSnapshot(this.historyDir, safeFile, requestedSnapshot).entry;
+        revision = createPluginSnapshot(this.pluginsDir, this.workingHistoryDir, safeFile, source, previous?.revision);
+        if (requestedSnapshot !== undefined) {
+          candidate = preparePluginSnapshotRestore(this.pluginsDir, this.workingHistoryDir, safeFile, revision);
+        }
+      } catch (error) {
+        entry.error = `Cannot prepare plugin update snapshot: ${error instanceof Error ? error.message : String(error)}`;
+        if (!entry.fiber) entry.status = 'failed';
+        throw new Error(entry.error, { cause: error });
+      }
+
+      await this.unloadEntry(entry);
+      try {
+        candidate?.restore();
+        await this.loadEntry(entry, revision, options);
+      } catch (error) {
+        entry.status = 'failed';
+        entry.error = error instanceof Error ? error.message : String(error);
+      }
+      if (entry.status !== 'failed') return;
+      const failure = entry.error ?? `Reload failed for ${safeFile}`;
+      if (previous && recovery && !entry.disposalError) {
+        try {
+          recovery.restore();
+          await this.loadEntry(entry, previous.revision, { restoredConfig: previous.config });
+          if (!entry.fiber || entry.disposalError) throw new Error(entry.error ?? 'Restored plugin failed to load');
+          entry.error = `Reload failed, restored the last working version: ${failure}`;
+        } catch (error) {
+          entry.error = `Reload failed: ${failure}; rollback failed: ${error instanceof Error ? error.message : String(error)}`;
+          console.error(`[pluginManager] failed to restore "${safeFile}":`, error);
+        }
+      }
+      throw new Error(entry.error ?? failure);
+    } finally {
+      candidate?.dispose();
+      recovery?.dispose();
+      this.ownerCtx.emit('plugin/reloaded', safeFile);
     }
   }
 
@@ -435,7 +602,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         name: meta.name,
         isCore: true,
         enabled: true,
-        status: 'running',
+        ...(meta.getStatus?.() ?? { status: 'running' as const }),
         schema: meta.schema,
         config: redacted.config,
         ...(redacted.configHidden ? { configHidden: true } : {}),
@@ -479,7 +646,6 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     return this.withFileLock(safeFile, async () => {
       const entry = this.ensureEntry(safeFile);
       const prevCfg = this.getSavedConfigForEntry(entry);
-      entry.enabled = on;
       this.savedConfigs[entry.id] = {
         ...(prevCfg ?? {}),
         enabled: on,
@@ -487,48 +653,47 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
       this.cleanupLegacyNameKey(entry);
       this.persistSavedConfigs();
 
-      if (on) {
-        await this.loadEntry(entry);
-        this.ownerCtx.emit('plugin/reloaded', safeFile);
-      } else {
-        await this.unloadEntry(entry);
-        entry.status = 'disabled';
-        entry.error = undefined;
-        this.ownerCtx.emit('plugin/reloaded', safeFile);
-      }
+      await this.setUserPluginEnabled(entry, on);
     });
+  }
+
+  private async setUserPluginEnabled(entry: ManagedUserPlugin, enabled: boolean): Promise<void> {
+    if (enabled) {
+      entry.enabled = true;
+      await this.reloadUnlocked(entry.file);
+    } else {
+      await this.unloadEntry(entry);
+      entry.enabled = false;
+      entry.status = 'disabled';
+      entry.error = undefined;
+      this.ownerCtx.emit('plugin/reloaded', entry.file);
+    }
   }
 
   async savePluginConfig(
     idOrFile: string,
     newConfig: Record<string, unknown>,
-  ): Promise<{ reloaded: boolean; requiresRestart: boolean }> {
+  ): Promise<ConfigActivationResult> {
     const core = this.coreMetas.find((m) => m.name === idOrFile);
     if (core) {
-      const prevConfig = this.savedConfigs[core.name]?.config;
-      const fallbackKeys = core.schema ? undefined : this.savedSecretKeys[core.name];
-      if (!core.schema && fallbackKeys === undefined && Object.keys(prevConfig ?? {}).length > 0) {
-        throw new Error(
-          `核心插件「${core.name}」缺少配置 Schema 记录，已拒绝保存以免覆盖现有密钥；请重启 Bot 让内核重新注入 Schema 后再保存。`,
-        );
-      }
-      const merged = mergeSchemaSecrets(core.schema, newConfig, prevConfig, fallbackKeys);
-      const filtered = core.schema ? filterConfigBySchema(core.schema, merged) : merged;
-      this.savedConfigs[core.name] = {
-        ...(this.savedConfigs[core.name] ?? {}),
-        enabled: true,
-        config: filtered,
-      };
-      this.persistSavedConfigs();
-      if (core.hotReload) {
-        try {
-          core.hotReload(filtered);
-          return { reloaded: true, requiresRestart: false };
-        } catch (err) {
-          console.error(`[pluginManager] failed to hot-reload core "${core.name}":`, err);
+      return this.withFileLock(core.name, async () => {
+        const prevConfig = this.savedConfigs[core.name]?.config;
+        const fallbackKeys = core.schema ? undefined : this.savedSecretKeys[core.name];
+        if (!core.schema && fallbackKeys === undefined && Object.keys(prevConfig ?? {}).length > 0) {
+          throw new Error(
+            `核心插件「${core.name}」缺少配置 Schema 记录，已拒绝保存以免覆盖现有密钥；请重启 Bot 让内核重新注入 Schema 后再保存。`,
+          );
         }
-      }
-      return { reloaded: false, requiresRestart: true };
+        const merged = mergeSchemaSecrets(core.schema, newConfig, prevConfig, fallbackKeys);
+        const filtered = core.schema ? filterConfigBySchema(core.schema, merged) : merged;
+        this.savedConfigs[core.name] = {
+          ...(this.savedConfigs[core.name] ?? {}),
+          enabled: true,
+          config: filtered,
+        };
+        this.persistSavedConfigs();
+        return this.applyCoreConfig(core, filtered, true);
+      });
     }
 
     const safeFile = this.resolveSafePluginFile(idOrFile);
@@ -543,7 +708,12 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
           `插件「${entry.name || entry.id}」尚未成功加载且没有可信的配置字段记录，已拒绝保存；请先在插件页启用或修复该插件并热重载，成功加载后再保存配置。`,
         );
       }
-      const { __rootDir: _r, __dataDir: _d, ...cleanCfg } = newConfig;
+      const {
+        __rootDir: _r,
+        __dataDir: _d,
+        __systemSettings: _s,
+        ...cleanCfg
+      } = newConfig;
       const merged = mergeSchemaSecrets(entry.schema, cleanCfg, prevCfg?.config, fallbackKeys);
       this.savedConfigs[entry.id] = {
         ...(prevCfg ?? {}),
@@ -601,6 +771,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         if (!isSchemaFieldValueValid(schema.fields[field]!, proposed[field])) throw new Error('配置字段值无效');
       }
       const config = { ...saved?.config, ...proposed };
+      const requiresRestart = configChangesRequireRestart(schema, saved?.config, config);
       const id = entry?.id ?? key;
       const existing = this.savedConfigs[id];
       this.savedConfigs[id] = { ...saved, enabled: entry?.enabled ?? true, config };
@@ -612,11 +783,8 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         throw error;
       }
       // Persistence succeeded. Report activation separately if reload fails.
+      if (core) return this.applyCoreConfig(core, config, true);
       try {
-        if (core?.hotReload) {
-          core.hotReload(config);
-          return { reloaded: true, requiresRestart: false };
-        }
         if (entry?.enabled) {
           await this.reloadUnlocked(entry.file);
           return { reloaded: true, requiresRestart: false };
@@ -624,7 +792,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
       } catch {
         return { reloaded: false, requiresRestart: true };
       }
-      return { reloaded: false, requiresRestart: Boolean(core) };
+      return { reloaded: false, requiresRestart };
     });
   }
 
@@ -643,8 +811,8 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   async rollback(file: string, ts?: string): Promise<void> {
     const safeFile = this.resolveSafePluginFile(file);
     return this.withFileLock(safeFile, async () => {
-      restorePluginSnapshot(this.pluginsDir, this.historyDir, safeFile, ts);
-      await this.reloadUnlocked(safeFile);
+      const { revision } = resolvePluginSnapshot(this.historyDir, safeFile, ts);
+      await this.reloadUnlocked(safeFile, { snapshot: revision });
     });
   }
 }

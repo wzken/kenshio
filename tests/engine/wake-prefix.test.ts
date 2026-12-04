@@ -39,13 +39,13 @@ describe('wake prefixes', () => {
     expect(matchChatWakePrefix(text, undefined, 'chat')).toEqual({ matched: false, strippedText: text });
   });
 
-  it('accepts custom prefixes, gives precedence to the longest combination, and honors disabled chat wake', () => {
+  it('accepts custom prefixes and uses a bare wake prefix when the suffix is empty', () => {
     expect(matchChatWakePrefix('  @Bot !!chat 你好', ['!', '!!'], 'chat', 'Bot'))
       .toEqual({ matched: true, strippedText: '你好' });
     expect(matchChatWakePrefix('!!!你', ['!', '!!'], '!'))
       .toEqual({ matched: true, strippedText: '你' });
     expect(matchChatWakePrefix('!问hello', ['!'], '问')).toEqual({ matched: true, strippedText: 'hello' });
-    expect(matchChatWakePrefix(' /chat 你好 ', ['/'], ' ')).toEqual({ matched: false, strippedText: ' /chat 你好 ' });
+    expect(matchChatWakePrefix(' /你好 ', ['/'], ' ')).toEqual({ matched: true, strippedText: '你好' });
   });
 
   it('retains structured command arguments and skip flags with a custom prefix', async () => {

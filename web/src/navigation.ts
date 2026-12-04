@@ -100,10 +100,10 @@ export const WORKSPACE_SUB_TABS: Record<PrimaryNavId, readonly SubTabSpec[]> = {
     { id: 'webchat', label: '对话工作台' },
   ],
   config: [
-    { id: 'ai', label: 'AI 与流水线' },          // pipeline + 主动回复 + 未来工作区/沙箱开关
-    { id: 'platforms', label: '平台与消息' },    // adapter-onebot 及未来适配器
-    { id: 'access', label: '访问与限流' },       // governance + 管理员 + 白名单
-    { id: 'sessions', label: '会话规则' },
+    { id: 'ai', label: 'AI 与对话' },            // pipeline + llm-router + embed-builtin
+    { id: 'platforms', label: '平台与接入' },    // adapter-onebot + adapter-telegram
+    { id: 'access', label: '访问与治理' },       // governance + approval + 会话覆盖
+    { id: 'system', label: '系统与存储' },       // system-settings + logging + storage + webui
     { id: 'raw-json', label: '源码配置' },       // 原 配置文件中心（可视化 <-> JSON）
   ],
   models: [
@@ -133,7 +133,6 @@ export const WORKSPACE_SUB_TABS: Record<PrimaryNavId, readonly SubTabSpec[]> = {
     { id: 'general', label: '常规与网络' },      // 时区、代理、镜像、缓存上限
     { id: 'security', label: '安全与 2FA' },
     { id: 'maintenance', label: '备份与诊断' },
-    { id: 'storage', label: '本地存储' },        // 原 storage-sqlite 策略
   ],
 };
 
@@ -152,7 +151,7 @@ export interface ResolvedRoute {
 const LEGACY_CORE_REDIRECTS: Record<string, ResolvedRoute> = {
   overview: { nav: 'overview', subTab: 'dashboard' },
   approvals: { nav: 'overview', subTab: 'approvals' },
-  rules: { nav: 'config', subTab: 'platforms' },
+  rules: { nav: 'config', subTab: 'access' },
   configs: { nav: 'config', subTab: 'raw-json' },
   models: { nav: 'models', subTab: 'providers' },
   plugins: { nav: 'extensions', subTab: 'installed' },
@@ -160,6 +159,13 @@ const LEGACY_CORE_REDIRECTS: Record<string, ResolvedRoute> = {
   media: { nav: 'cognitive', subTab: 'media' },
   logs: { nav: 'observability', subTab: 'logs' },
   system: { nav: 'system', subTab: 'general' },
+};
+
+/** 旧二级路由 -> 新二级路由。只保留已经存在的书签兼容，不新增额外别名。 */
+const LEGACY_SUB_REDIRECTS: Record<string, ResolvedRoute> = {
+  'config/sessions': { nav: 'config', subTab: 'access' },
+  'config/storage': { nav: 'config', subTab: 'system' },
+  'system/storage': { nav: 'config', subTab: 'system' },
 };
 
 /** 已被一级工作台吸收的内置扩展页（不再重复显示在侧边栏“扩展功能”折叠分组中） */
@@ -175,7 +181,7 @@ export const ABSORBED_BUILTIN_EXT_PLUGINS = new Set<string>([
 /** 旧 `ext:<pluginName>` 链接 -> 新一级工作台重定向 */
 const LEGACY_EXT_REDIRECTS: Record<string, ResolvedRoute> = {
   'ext-webchat': { nav: 'chat', subTab: 'webchat' },
-  'ext-session-rules': { nav: 'config', subTab: 'sessions' },
+  'ext-session-rules': { nav: 'config', subTab: 'access' },
   'ext-command-mgr': { nav: 'extensions', subTab: 'commands' },
   'ext-mcp-skills': { nav: 'extensions', subTab: 'mcp' },
   'ext-observability': { nav: 'observability', subTab: 'stats' },
@@ -183,8 +189,9 @@ const LEGACY_EXT_REDIRECTS: Record<string, ResolvedRoute> = {
 };
 
 export function resolveRoute(rawTab: string, lens?: string): ResolvedRoute {
-  if (rawTab === 'cognitive' && lens && (lens === 'space' || lens === 'wm' || lens === 'flow')) {
-    return { nav: 'cognitive', subTab: lens };
+  if (lens) {
+    const legacy = LEGACY_SUB_REDIRECTS[`${rawTab}/${lens}`];
+    if (legacy) return legacy;
   }
   if (rawTab.startsWith('ext:')) {
     const pluginName = rawTab.slice(4);
@@ -196,6 +203,9 @@ export function resolveRoute(rawTab: string, lens?: string): ResolvedRoute {
   }
   if (rawTab in WORKSPACE_SUB_TABS) {
     const nav = rawTab as PrimaryNavId;
+    if (lens && WORKSPACE_SUB_TABS[nav].some((item) => item.id === lens)) {
+      return { nav, subTab: lens };
+    }
     return { nav, subTab: WORKSPACE_SUB_TABS[nav][0]?.id ?? 'default' };
   }
   return { nav: 'overview', subTab: 'dashboard' };

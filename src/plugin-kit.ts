@@ -160,6 +160,9 @@ export function createPluginJsonStore<T>(
 
 /** 服务端配置归一化：新选择器只放行约定类型，其余字段保持原有宽松策略。 */
 export function isSchemaFieldValueValid(field: SchemaField, value: unknown): boolean {
+  if (field.type === 'json') {
+    return isJsonValue(value, new Set());
+  }
   if (field.type === 'persona') {
     return typeof value === 'string' && value.length <= 128;
   }
@@ -170,6 +173,22 @@ export function isSchemaFieldValueValid(field: SchemaField, value: unknown): boo
     return typeof value === 'string';
   }
   return true;
+}
+
+function isJsonValue(value: unknown, seen: Set<object>): boolean {
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (typeof value !== 'object') return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) return value.every((item) => isJsonValue(item, seen));
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return false;
+    return Object.values(value as Record<string, unknown>).every((item) => isJsonValue(item, seen));
+  } finally {
+    seen.delete(value);
+  }
 }
 
 const DELIVERABLE_KINDS = new Set<DeliverableKind>([

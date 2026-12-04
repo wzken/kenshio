@@ -26,6 +26,7 @@ import {
   PasswordInput,
   Select,
   Switch,
+  Textarea,
 } from '../components/ui/coss';
 import { api, cn, errorCopy, formatUptime, setAuthToken } from '../lib/utils';
 import { SecurityMaintenancePanel } from './SecurityMaintenancePanel';
@@ -60,6 +61,8 @@ interface SystemDraft {
   timezone: string;
   cacheMaxMb: number;
   hfMirror: string;
+  httpProxy: string;
+  noProxyText: string;
   trustProxyHeaders: boolean;
   maxAttempts: number;
   windowSec: number;
@@ -80,6 +83,8 @@ function buildSystemDraft(s: SystemSettings): SystemDraft {
     timezone: s.timezone || 'Asia/Shanghai',
     cacheMaxMb: typeof s.cacheMaxMb === 'number' && Number.isFinite(s.cacheMaxMb) ? s.cacheMaxMb : 512,
     hfMirror: s.hfMirror ?? '',
+    httpProxy: s.httpProxy ?? '',
+    noProxyText: Array.isArray(s.noProxy) ? s.noProxy.join('\n') : '',
     trustProxyHeaders: Boolean(s.trustProxyHeaders),
     maxAttempts:
       typeof rl?.maxAttempts === 'number' && rl.maxAttempts >= 1 ? Math.floor(rl.maxAttempts) : 5,
@@ -155,6 +160,16 @@ export function SystemView({
       showToast('封禁时长至少为 1 秒，请修改后再保存', 'error');
       return;
     }
+    const proxy = draft.httpProxy.trim();
+    if (proxy) {
+      try {
+        const url = new URL(proxy);
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('proxy protocol');
+      } catch {
+        showToast('HTTP 代理需填写完整的 http:// 或 https:// 地址', 'error');
+        return;
+      }
+    }
 
     setSavingSystem(true);
     try {
@@ -164,6 +179,11 @@ export function SystemView({
         timezone: draft.timezone.trim() || 'Asia/Shanghai',
         cacheMaxMb: Math.floor(draft.cacheMaxMb),
         hfMirror: draft.hfMirror.trim(),
+        httpProxy: proxy,
+        noProxy: draft.noProxyText
+          .split(/[\n,，]+/)
+          .map((item) => item.trim())
+          .filter(Boolean),
         trustProxyHeaders: draft.trustProxyHeaders,
         authRateLimit: {
           maxAttempts: Math.floor(draft.maxAttempts),
@@ -382,13 +402,13 @@ export function SystemView({
         <div className="pb-2">
           <CardTitle className="flex items-center gap-2">
             <Globe className="size-4 text-zinc-500" />
-            模型镜像加速
+            网络与模型镜像
           </CardTitle>
           <CardDescription>
-            配置内置向量模型的下载加速镜像；容器网络代理请通过 Docker 环境变量注入
+            统一配置内置模型下载镜像，以及模型请求和联网搜索使用的 HTTP 代理
           </CardDescription>
         </div>
-        <div className="grid grid-cols-1 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-1.5">
             <label className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200" title="配置键：hfMirror">
               HuggingFace 模型镜像
@@ -399,6 +419,33 @@ export function SystemView({
               onChange={(e) => updateDraft('hfMirror', e.target.value)}
               placeholder="例如 https://hf-mirror.com（加速内置向量模型下载）"
               className="font-mono"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200" title="配置键：httpProxy">
+              HTTP 代理
+            </label>
+            <Input
+              inputSize="sm"
+              value={draft.httpProxy}
+              onChange={(e) => updateDraft('httpProxy', e.target.value)}
+              placeholder="例如 http://127.0.0.1:7890（留空直连）"
+              className="font-mono"
+            />
+            <p className="text-[12px] text-zinc-400">
+              模型请求与联网搜索共用；保存后立即应用，无需重启
+            </p>
+          </div>
+          <div className="space-y-1.5 md:col-span-2">
+            <label className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200" title="配置键：noProxy">
+              不走代理的地址
+            </label>
+            <Textarea
+              rows={3}
+              value={draft.noProxyText}
+              onChange={(e) => updateDraft('noProxyText', e.target.value)}
+              placeholder={'每行或逗号分隔，例如：\nlocalhost\n127.0.0.1\n10.*\n192.168.*'}
+              className="text-[13px] font-mono"
             />
           </div>
         </div>

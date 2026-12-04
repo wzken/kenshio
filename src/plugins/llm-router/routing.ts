@@ -310,6 +310,7 @@ export async function executeCandidateWithHealing(ctx: CandidateExecContext): Pr
       roleConfig?.params,
       override?.defaultParams,
       req.model?.params,
+      entry.maxOutputTokens,
     );
 
     const sanitizedMessages = await buildSanitizedOpenAiMessages({
@@ -347,6 +348,7 @@ export async function executeCandidateWithHealing(ctx: CandidateExecContext): Pr
           sessionId: req.sessionId,
           messages: sanitizedMessages,
           params: mergedParams,
+          ...(entry.maxOutputTokens !== undefined ? { maxOutputTokens: entry.maxOutputTokens } : {}),
           quirks,
           capabilities,
           tools: req.tools,

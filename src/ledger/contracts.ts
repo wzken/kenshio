@@ -489,6 +489,7 @@ export interface CurrentStimulus {
   text: string;
   receivedAt?: number;
   messageId?: string;
+  groupName?: string;
   atomId?: string;
   seq?: number;
   enrichedText?: string;
@@ -522,6 +523,15 @@ export interface WorkingMemoryInput {
   memeDigest?: MediaMemeDigest;
   /** 本轮覆盖的 IANA 时区（如 `Asia/Shanghai`）；缺省沿用 assembler 时区配置。 */
   timezone?: string;
+  /** 只影响 Segment 4 当前刺激；不得改变 Segment 1 / stablePrefix。 */
+  segment4?: Partial<Segment4PromptOptions>;
+}
+
+export interface Segment4PromptOptions {
+  datetimeSystemPrompt: boolean;
+  identifier: boolean;
+  groupNameDisplay: boolean;
+  promptPrefix: string;
 }
 
 /**

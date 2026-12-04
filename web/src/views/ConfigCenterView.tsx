@@ -1,14 +1,19 @@
 /**
  * web/src/views/ConfigCenterView.tsx — Raycast / Apple 风格配置中心。
- * 布局结构：左侧固定分区目录 + 右侧舒适阅读宽度（max-w-3xl）单列排布 + 顶部实时搜索高亮 + 底部浮动未保存提醒条。
+ * 布局结构：五分区导航 + 分区模块卡片 + 单模块聚焦编辑 + 顶部实时搜索高亮 + 底部浮动未保存提醒条。
  */
 import * as React from 'react';
 import {
+  Activity,
+  AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Brain,
   Check,
   Cpu,
   Database,
+  ListChecks,
+  MessageSquare,
   Network,
   Play,
   RefreshCw,
@@ -17,7 +22,11 @@ import {
   Save,
   Search,
   Send,
-  SlidersHorizontal,
+  Server,
+  Settings2,
+  ShieldAlert,
+  ShieldCheck,
+  ScrollText,
   Volume2,
   Workflow,
   XCircle,
@@ -29,90 +38,167 @@ import {
   SchemaForm,
 } from '../components/ui/coss';
 import { api, cn, errorCopy } from '../lib/utils';
-import { isPrivateBypassChatWakePrefix, wakePrefixExamples } from '../lib/wake-prefix';
+import { wakePrefixExamples } from '../lib/wake-prefix';
 import type { PrimaryNavId } from '../navigation';
-import type { LogEntry, ModelsPayload, PluginItem } from '../types';
+import type { LogEntry, ModelsPayload, PluginConfigSchema, PluginItem } from '../types';
 import { ConfigsAndLogsView } from './ConfigsAndLogsView';
+import { ConfigVisualEditor } from './ConfigVisualEditors';
 import { SessionRulesPanel } from './SessionRulesPanel';
 import { SandboxPanel } from './SandboxPanel';
 
-const CORE_RULE_MODULES = [
-  {
-    id: 'adapter-onebot',
-    tabLabel: 'OneBot v11',
-    title: 'OneBot v11 协议连接',
-    subtitle: '管理正向/反向连接地址、访问令牌与断线自动重连参数',
-    icon: Network,
-  },
-  {
-    id: 'adapter-telegram',
-    tabLabel: 'Telegram Bot',
-    title: 'Telegram Bot 接入',
-    subtitle: '配置机器人令牌、长轮询超时、群聊开关与白名单',
-    icon: Send,
-  },
-  {
-    id: 'governance',
-    tabLabel: '会话治理',
-    title: '会话治理与限流',
-    subtitle: '配置默认限流、陌生会话保护与全局治理参数',
-    icon: SlidersHorizontal,
-  },
-] as const;
+type ConfigSectionId = 'ai' | 'platforms' | 'access' | 'system';
 
-const INFRA_CORE_MODULES = [
+interface ConfigModuleDef {
+  id: string;
+  section: ConfigSectionId;
+  title: string;
+  subtitle: string;
+  icon: React.ComponentType<{ className?: string }>;
+  custom?: 'system-settings' | 'session-rules';
+  searchText?: string;
+}
+
+const CONFIG_MODULES: readonly ConfigModuleDef[] = [
   {
     id: 'pipeline',
+    section: 'ai',
     title: '消息流水线',
-    subtitle: '配置消息合并、唤醒与指令前缀、推理限制和回复样式',
+    subtitle: '唤醒、防抖、分段、转发与回复行为',
     icon: Workflow,
   },
   {
     id: 'llm-router',
-    title: '大模型路由器',
-    subtitle: '控制请求超时、失败重试退避与多模态识图策略',
+    section: 'ai',
+    title: '对话与识图路由',
+    subtitle: '请求超时、失败重试与非视觉模型识图',
     icon: Cpu,
   },
   {
     id: 'embed-builtin',
+    section: 'ai',
     title: '内置向量引擎',
-    subtitle: '管理内置向量模型的后台推理线程与批处理参数',
+    subtitle: '本地向量模型、后台推理线程与批处理',
     icon: Brain,
   },
   {
+    id: 'adapter-onebot',
+    section: 'platforms',
+    title: 'OneBot v11 协议连接',
+    subtitle: '正向/反向连接、访问令牌与自动重连',
+    icon: Network,
+  },
+  {
+    id: 'adapter-telegram',
+    section: 'platforms',
+    title: 'Telegram Bot 接入',
+    subtitle: '机器人令牌、长轮询、群聊与本地媒体映射',
+    icon: Send,
+  },
+  {
+    id: 'governance',
+    section: 'access',
+    title: '会话治理与限流',
+    subtitle: '统一黑白名单、管理员豁免与陌生会话保护',
+    icon: ShieldCheck,
+  },
+  {
+    id: 'approval',
+    section: 'access',
+    title: '高危操作审批',
+    subtitle: '审批超时、默认策略与无人值守行为',
+    icon: ShieldAlert,
+  },
+  {
+    id: 'session-rules',
+    section: 'access',
+    title: '精细会话覆盖',
+    subtitle: '按群聊或私聊覆盖唤醒、限流、模型与人格',
+    icon: MessageSquare,
+    custom: 'session-rules',
+    searchText: '会话规则 群聊 私聊 唤醒方式 限流 模型覆盖 人格 禁用插件 精细会话 白名单',
+  },
+  {
+    id: 'system-settings',
+    section: 'system',
+    title: '系统运行设置',
+    subtitle: '时区、代理、镜像、缓存与登录防护',
+    icon: Settings2,
+    custom: 'system-settings',
+    searchText: '系统设置 时区 代理 noProxy 镜像 缓存 登录 限流 反向代理 system settings proxy',
+  },
+  {
+    id: 'logging',
+    section: 'system',
+    title: '日志与级别',
+    subtitle: '默认日志级别、文件日志与轮转上限',
+    icon: ScrollText,
+  },
+  {
+    id: 'ext-observability',
+    section: 'system',
+    title: '用量统计与链路追踪',
+    subtitle: '统计保留天数与追踪库容量上限',
+    icon: Activity,
+  },
+  {
     id: 'storage-sqlite',
+    section: 'system',
     title: '本地存储',
-    subtitle: '管理本机数据库归档与磁盘占用上限',
+    subtitle: '数据库路径、归档与本地缓存策略',
     icon: Database,
   },
-] as const;
+  {
+    id: 'webui',
+    section: 'system',
+    title: '控制台监听',
+    subtitle: '监听地址与端口，修改后需重启生效',
+    icon: Server,
+  },
+];
 
-const ALL_RULE_MODULES = [...CORE_RULE_MODULES, ...INFRA_CORE_MODULES] as const;
-
-const SUB_TAB_MODULES: Record<string, readonly string[]> = {
-  ai: ['pipeline', 'llm-router', 'embed-builtin'],
-  platforms: ['adapter-onebot', 'adapter-telegram'],
-  access: ['governance'],
-  storage: ['storage-sqlite'],
-};
-
-const MODULE_OWNER_NAV: Record<string, { nav: PrimaryNavId; subTab: string; label: string }> = {
-  pipeline: { nav: 'config', subTab: 'ai', label: 'AI 与流水线' },
-  'llm-router': { nav: 'config', subTab: 'ai', label: 'AI 与流水线' },
-  'embed-builtin': { nav: 'config', subTab: 'ai', label: 'AI 与流水线' },
-  'adapter-onebot': { nav: 'config', subTab: 'platforms', label: '平台与消息' },
-  'adapter-telegram': { nav: 'config', subTab: 'platforms', label: '平台与消息' },
-  governance: { nav: 'config', subTab: 'access', label: '访问与限流' },
-  'storage-sqlite': { nav: 'system', subTab: 'storage', label: '本地存储' },
+const SECTION_LABELS: Record<ConfigSectionId, string> = {
+  ai: 'AI 与对话',
+  platforms: '平台与接入',
+  access: '访问与治理',
+  system: '系统与存储',
 };
 
 const SUB_TAB_COPY: Record<string, { title: string; description: string }> = {
-  ai: { title: 'AI 与流水线', description: '消息流水线、模型路由与向量引擎的运行时参数' },
-  platforms: { title: '平台与消息', description: 'OneBot v11 与 Telegram Bot 接入、连通性检测与重连策略' },
-  access: { title: '访问与限流', description: '会话治理、限流与陌生会话保护' },
+  ai: { title: 'AI 与对话', description: '高频对话策略默认展开，分段裁剪、引用护栏与本地向量模型收进高级设置' },
+  platforms: { title: '平台与接入', description: '保存连接策略后自动热更新；连接参数变化时平滑重连，无需整机重启' },
+  access: { title: '访问与治理', description: '统一黑白名单、管理员豁免、审批策略与精细会话覆盖' },
+  system: { title: '系统与存储', description: '运行设置、日志轮转、追踪容量、本地数据库与控制台监听' },
   'raw-json': { title: '源码配置', description: '直接编辑系统、模型与全部插件的参数文件' },
-  storage: { title: '本地存储', description: '记忆库归档、磁盘占用上限与本地缓存策略' },
 };
+
+/** 只在前端配置中心默认折叠的字段；后端 Schema 仍保持字段语义不变。 */
+const UI_ADVANCED_FIELDS: Record<string, readonly string[]> = {
+  'adapter-onebot': [
+    'preAckEmoji',
+    'actionTimeoutMs',
+    'handshakeTimeoutMs',
+    'reconnectBaseMs',
+    'reconnectMaxMs',
+    'heartbeatTimeoutMs',
+  ],
+  'adapter-telegram': ['preAckEmoji', 'pollTimeoutSec'],
+  approval: ['defaultPolicy'],
+  webui: ['host', 'port'],
+};
+
+function schemaWithUiAdvanced(
+  schema: PluginConfigSchema | undefined,
+  moduleId: string,
+): PluginConfigSchema | undefined {
+  const advancedKeys = UI_ADVANCED_FIELDS[moduleId];
+  if (!schema || !advancedKeys || advancedKeys.length === 0) return schema;
+  const fields: PluginConfigSchema['fields'] = { ...schema.fields };
+  for (const key of advancedKeys) {
+    const field = fields[key];
+    if (field) fields[key] = { ...field, advanced: true };
+  }
+  return { ...schema, fields };
+}
 
 const SECRET_KEEP_SENTINEL = '__KENSHIO_KEEP__';
 
@@ -341,8 +427,8 @@ export interface ConfigCenterViewProps {
 }
 
 function WakePrefixPreview({ draft, isDirty }: { draft: Record<string, unknown>; isDirty: boolean }) {
-  const { commandPrefix, chatPrefix } = wakePrefixExamples(draft);
-  const privateBypass = isPrivateBypassChatWakePrefix(draft);
+  const { commandPrefix, chatPrefix, groupWakePrefixRequired, privateWakePrefixRequired } = wakePrefixExamples(draft);
+  const chatExample = <code className="break-all text-zinc-900 dark:text-zinc-100">{chatPrefix} 你好</code>;
   return (
     <div aria-live="polite" className="space-y-1 rounded-[10px] border border-black/[0.07] bg-zinc-50/75 px-3.5 py-2.5 text-[12.5px] text-zinc-600 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-300">
       <p>
@@ -350,14 +436,159 @@ function WakePrefixPreview({ draft, isDirty }: { draft: Record<string, unknown>;
         {isDirty && <span className="ml-2 text-zinc-500 dark:text-zinc-400">（未保存）</span>}
       </p>
       <p>
-        聊天唤醒：{chatPrefix ? (
-          privateBypass ? (
-            <>群聊需发送 <code className="break-all text-zinc-900 dark:text-zinc-100">{chatPrefix} 内容</code> 才会触发 AI 回复；私聊与网页私聊可直接发送</>
-          ) : (
-            <>发送 <code className="break-all text-zinc-900 dark:text-zinc-100">{chatPrefix} 内容</code> 才会触发 AI 回复，网页聊天也适用</>
-          )
-        ) : '私聊直接发送，群聊可 @Bot 或使用唤醒词'}
+        群聊对话：{groupWakePrefixRequired
+          ? <>需带组合唤醒词，例如 {chatExample}</>
+          : <>可发送 {chatExample}、@机器人或回复机器人消息</>}
       </p>
+      <p>
+        私聊（含网页私聊）：{privateWakePrefixRequired
+          ? <>对话示例 {chatExample}，指令使用上方示例的唤醒词</>
+          : '对话和指令均可直接发送'}
+      </p>
+    </div>
+  );
+}
+
+function SystemSettingsModule({
+  plugins,
+  modelsData,
+  onConfigSaved,
+  showToast,
+}: {
+  plugins: PluginItem[];
+  modelsData: ModelsPayload;
+  onConfigSaved?: (name: string) => void | Promise<void>;
+  showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
+}) {
+  const [data, setData] = React.useState<Record<string, unknown>>({});
+  const [loadedText, setLoadedText] = React.useState('');
+  const [configLoading, setConfigLoading] = React.useState(true);
+  const [configLoadError, setConfigLoadError] = React.useState('');
+  const [saving, setSaving] = React.useState(false);
+  const [requiresRestart, setRequiresRestart] = React.useState(false);
+  const loadSeqRef = React.useRef(0);
+
+  const load = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    setConfigLoading(true);
+    setConfigLoadError('');
+    try {
+      const res = await api<{ data?: unknown }>('GET', '/api/configs/system.json');
+      if (seq !== loadSeqRef.current) return;
+      if (!res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
+        throw new Error('系统设置内容不是对象');
+      }
+      const next = res.data as Record<string, unknown>;
+      const text = JSON.stringify(next, null, 2);
+      setData(next);
+      setLoadedText(text);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setConfigLoadError(errorCopy('读取系统设置失败', '请点击重试；若仍失败，刷新页面或查看实时日志', err));
+    } finally {
+      if (seq === loadSeqRef.current) setConfigLoading(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void load();
+  }, [load]);
+
+  const dirty = !configLoading && !configLoadError && JSON.stringify(data, null, 2) !== loadedText;
+  const canSaveConfig = Boolean(!configLoading && !configLoadError && dirty && !saving);
+
+  const save = async () => {
+    if (!canSaveConfig) return;
+    setSaving(true);
+    try {
+      const res = await api<{ data?: unknown; requiresRestart?: boolean }>(
+        'PUT',
+        '/api/configs/system.json',
+        { data },
+      );
+      const saved = res.data && typeof res.data === 'object' && !Array.isArray(res.data)
+        ? (res.data as Record<string, unknown>)
+        : data;
+      const text = JSON.stringify(saved, null, 2);
+      setData(saved);
+      setLoadedText(text);
+      setRequiresRestart(Boolean(res.requiresRestart));
+      await Promise.resolve(onConfigSaved?.('system.json'));
+      showToast(res.requiresRestart ? '系统设置已保存，重启后生效' : '系统设置已保存并热更新', 'success');
+    } catch (err) {
+      showToast(
+        errorCopy('保存系统设置失败', '请检查代理地址、缓存上限与登录防护参数后重试', err),
+        'error',
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (configLoading) {
+    return (
+      <div className="flex min-h-64 items-center justify-center rounded-[14px] border border-black/[0.08] bg-white text-[13px] text-zinc-400 dark:border-white/[0.08] dark:bg-[#14161a]">
+        正在读取系统设置…
+      </div>
+    );
+  }
+
+  if (configLoadError) {
+    return (
+      <div className="flex flex-col items-start gap-3 rounded-[14px] border border-red-200/80 bg-red-50/70 px-4 py-4 text-[13px] text-red-700 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-300">
+        <div className="flex items-start gap-2">
+          <XCircle className="mt-0.5 size-4 shrink-0" />
+          <span>{configLoadError}</span>
+        </div>
+        <Button variant="outline" size="xs" loading={configLoading} onClick={() => void load()}>
+          <RefreshCw className="size-3" />
+          重试读取
+        </Button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {requiresRestart && (
+        <div className="flex items-start gap-2 rounded-[10px] border border-amber-200/80 bg-amber-50/75 px-3.5 py-2 text-[13px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-300">
+          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+          <span>系统设置已保存，部分运行参数将在重启后生效。</span>
+        </div>
+      )}
+      <ConfigVisualEditor
+        fileName="system.json"
+        data={data}
+        readonly={false}
+        plugins={plugins}
+        modelsData={modelsData}
+        onChange={(next) => {
+          if (next && typeof next === 'object' && !Array.isArray(next)) {
+            setData(next as Record<string, unknown>);
+          }
+        }}
+        showToast={showToast}
+      />
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-black/[0.07] px-3.5 py-2.5 dark:border-white/[0.08]">
+        <span className="text-[12px] text-zinc-500 dark:text-zinc-400">
+          {dirty ? '有未保存修改' : '当前设置已同步'}
+        </span>
+        <div className="flex items-center gap-1.5">
+          <Button
+            variant="ghost"
+            size="xs"
+            disabled={!dirty || saving}
+            onClick={() => setData(JSON.parse(loadedText) as Record<string, unknown>)}
+          >
+            <RotateCcw className="size-3" />
+            还原
+          </Button>
+          <Button variant="brand" size="xs" loading={saving} disabled={!canSaveConfig} onClick={() => void save()}>
+            <Save className="size-3" />
+            保存系统设置
+          </Button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -384,6 +615,7 @@ export function ConfigCenterView({
   const [runningActionKey, setRunningActionKey] = React.useState<string | null>(null);
   const [needsRestartMap, setNeedsRestartMap] = React.useState<Record<string, boolean>>({});
   const [search, setSearch] = React.useState('');
+  const [activeModuleId, setActiveModuleId] = React.useState<string | null>(null);
   const [telegramStatus, setTelegramStatus] = React.useState<TelegramAdapterStatus | null>(null);
   const [telegramTesting, setTelegramTesting] = React.useState(false);
   const [telegramTestResult, setTelegramTestResult] = React.useState<TelegramTestResult | null>(null);
@@ -401,6 +633,10 @@ export function ConfigCenterView({
     if (subTab !== 'platforms') return;
     void loadTelegramStatus();
   }, [subTab, loadTelegramStatus]);
+
+  React.useEffect(() => {
+    setActiveModuleId(null);
+  }, [subTab]);
 
   const handleTestTelegram = async (draft: Record<string, any>) => {
     setTelegramTesting(true);
@@ -437,15 +673,16 @@ export function ConfigCenterView({
     }
   };
 
-  const visibleModuleIds = React.useMemo(
-    () => SUB_TAB_MODULES[subTab] ?? ALL_RULE_MODULES.map((m) => m.id),
+  const visibleModules = React.useMemo(
+    () => CONFIG_MODULES.filter((module) => module.section === subTab),
     [subTab],
   );
-  const visibleModules = ALL_RULE_MODULES.filter((m) => visibleModuleIds.includes(m.id));
+  const visibleModuleIds = React.useMemo(() => visibleModules.map((module) => module.id), [visibleModules]);
   const searchTerm = search.trim().toLowerCase();
+  const activeModule = visibleModules.find((module) => module.id === activeModuleId);
 
   const matchesModule = React.useCallback(
-    (mod: (typeof ALL_RULE_MODULES)[number]) => {
+    (mod: ConfigModuleDef) => {
       if (!searchTerm) return true;
       const plugin = plugins.find((p) => p.name === mod.id || p.id === mod.id);
       const fields = Object.entries(plugin?.schema?.fields ?? {});
@@ -453,6 +690,7 @@ export function ConfigCenterView({
         mod.id,
         mod.title,
         mod.subtitle,
+        mod.searchText ?? '',
         plugin?.schema?.title ?? '',
         ...fields.flatMap(([key, field]) => [key, String(field.label ?? ''), String(field.help ?? ''), String(field.group ?? '')]),
       ].join(' ').toLowerCase();
@@ -468,10 +706,16 @@ export function ConfigCenterView({
 
   const otherTabMatches = React.useMemo(() => {
     if (!searchTerm) return [];
-    return ALL_RULE_MODULES
+    return CONFIG_MODULES
       .filter((mod) => !visibleModuleIds.includes(mod.id) && matchesModule(mod))
-      .map((mod) => ({ mod, owner: MODULE_OWNER_NAV[mod.id] }))
-      .filter((item): item is { mod: (typeof ALL_RULE_MODULES)[number]; owner: { nav: PrimaryNavId; subTab: string; label: string } } => Boolean(item.owner));
+      .map((mod) => ({
+        mod,
+        owner: {
+          nav: 'config' as PrimaryNavId,
+          subTab: mod.section,
+          label: SECTION_LABELS[mod.section],
+        },
+      }));
   }, [searchTerm, visibleModuleIds, matchesModule]);
 
   const dirtyVisibleIds = React.useMemo(
@@ -523,7 +767,10 @@ export function ConfigCenterView({
         setNeedsRestartMap((prev) => ({ ...prev, [moduleId]: true }));
         showToast(`${plugin.schema?.title || plugin.name} 配置已保存，重启后生效`, 'info');
       } else {
-        showToast(`${plugin.schema?.title || plugin.name} 配置已保存并热生效`, 'success');
+        const hotAction = moduleId === 'adapter-onebot' || moduleId === 'adapter-telegram'
+          ? '配置已保存，连接策略已热更新；连接参数变化时已自动重连'
+          : `${plugin.schema?.title || plugin.name} 配置已保存并热生效`;
+        showToast(hotAction, 'success');
       }
     } catch (e: any) {
       showToast(errorCopy('保存配置失败', '请检查填写项后重试；若仍失败，刷新页面再试', e), 'error');
@@ -581,13 +828,9 @@ export function ConfigCenterView({
     }
   };
 
-  const renderModuleSection = (mod: {
-    id: string;
-    title: string;
-    subtitle: string;
-    icon: React.ComponentType<{ className?: string }>;
-  }) => {
+  const renderModuleSection = (mod: ConfigModuleDef) => {
     const plugin = plugins.find((p) => p.name === mod.id || p.id === mod.id);
+    const uiSchema = schemaWithUiAdvanced(plugin?.schema, mod.id);
     const Icon = mod.icon;
     const fieldFilterTerm = searchTerm && Object.entries(plugin?.schema?.fields ?? {}).some(([key, field]) =>
       key.toLowerCase().includes(searchTerm) ||
@@ -599,21 +842,74 @@ export function ConfigCenterView({
     const draft = drafts[mod.id] ?? plugin?.config ?? {};
     const isDirty = Boolean(dirtyMap[mod.id]);
     const needsRestart = Boolean(needsRestartMap[mod.id]);
+    const showBack = Boolean(activeModuleId && !searchTerm);
+    const backButton = showBack ? (
+      <button
+        type="button"
+        onClick={() => setActiveModuleId(null)}
+        className="mb-3 inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-1 py-0.5 text-[12.5px] font-medium text-zinc-500 transition-colors hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+      >
+        <ArrowLeft className="size-3.5" />
+        返回{SECTION_LABELS[mod.section]}分区
+      </button>
+    ) : null;
+
+    if (mod.custom === 'session-rules') {
+      return (
+        <section
+          key={mod.id}
+          id={`cfg-mod-${mod.id}`}
+          className="rounded-[14px] border border-black/[0.08] bg-white p-4 dark:border-white/[0.08] dark:bg-[#14161a]"
+        >
+          {backButton}
+          <SessionRulesPanel showToast={showToast} />
+        </section>
+      );
+    }
+
+    if (mod.custom === 'system-settings') {
+      return (
+        <section
+          key={mod.id}
+          id={`cfg-mod-${mod.id}`}
+          className="rounded-[14px] border border-black/[0.08] bg-white p-4 dark:border-white/[0.08] dark:bg-[#14161a]"
+        >
+          {backButton}
+          <div className="mb-4 flex items-start gap-2">
+            <Icon className="mt-0.5 size-4 shrink-0 text-zinc-400" />
+            <div>
+              <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+                {mod.title}
+              </h2>
+              <p className="text-[12px] text-zinc-500 dark:text-zinc-400">{mod.subtitle}</p>
+            </div>
+          </div>
+          <SystemSettingsModule
+            plugins={plugins}
+            modelsData={modelsData}
+            onConfigSaved={onConfigSaved}
+            showToast={showToast}
+          />
+        </section>
+      );
+    }
 
     if (!plugin) {
       return (
-        <EmptyState
-          key={mod.id}
-          icon={<Icon className="size-5" />}
-          title={`核心模块「${mod.title}」未加载`}
-          description="请点「重新加载」；仍失败就查看「实时日志」确认内核启动是否报错。"
-          action={
-            <Button variant="outline" size="xs" loading={pluginsLoading} onClick={() => void onReloadPlugins()}>
-              <RefreshCw className="size-3.5" />
-              重新加载
-            </Button>
-          }
-        />
+        <div key={mod.id}>
+          {backButton}
+          <EmptyState
+            icon={<Icon className="size-5" />}
+            title={`核心模块「${mod.title}」未加载`}
+            description="请点「重新加载」；仍失败就查看「实时日志」确认内核启动是否报错。"
+            action={
+              <Button variant="outline" size="xs" loading={pluginsLoading} onClick={() => void onReloadPlugins()}>
+                <RefreshCw className="size-3.5" />
+                重新加载
+              </Button>
+            }
+          />
+        </div>
       );
     }
 
@@ -626,6 +922,7 @@ export function ConfigCenterView({
           isDirty && 'border-amber-400/60 dark:border-amber-500/50',
         )}
       >
+        {backButton}
         <div className="flex flex-col gap-3 pb-3 sm:flex-row sm:items-start sm:justify-between">
           <div className="flex items-start gap-2">
             <Icon className="mt-0.5 size-4 shrink-0 text-zinc-400" />
@@ -693,6 +990,12 @@ export function ConfigCenterView({
         </div>
 
         <div className="space-y-4 pt-4">
+          {mod.section === 'platforms' && (
+            <div className="flex items-start gap-2 rounded-[10px] border border-teal-200/70 bg-teal-50/65 px-3.5 py-2 text-[12.5px] text-teal-800 dark:border-teal-900/60 dark:bg-teal-950/30 dark:text-teal-300">
+              <Network className="mt-0.5 size-3.5 shrink-0" />
+              <span>保存后自动应用：只改群聊、引用、超时等策略时不断线；连接地址、令牌或端口变化时平滑热重连。</span>
+            </div>
+          )}
           {mod.id === 'adapter-telegram' && (
             <div className="space-y-2 rounded-[10px] border border-black/[0.07] bg-zinc-50/75 px-3.5 py-2.5 text-[12.5px] dark:border-white/[0.08] dark:bg-white/[0.03]">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -713,7 +1016,7 @@ export function ConfigCenterView({
                   )}
                   {telegramStatus?.configured && !telegramStatus.enabled && (
                     <span className="text-[12px] text-zinc-500 dark:text-zinc-400">
-                      · 已保存令牌，开启开关并重启后启动轮询
+                      · 已保存令牌，开启开关并保存后自动建立轮询
                     </span>
                   )}
                 </div>
@@ -775,9 +1078,9 @@ export function ConfigCenterView({
 
           {mod.id === 'pipeline' && <WakePrefixPreview draft={draft} isDirty={isDirty} />}
 
-          {plugin.schema ? (
+          {uiSchema ? (
             <SchemaForm
-              schema={plugin.schema}
+              schema={uiSchema}
               value={draft}
               onChange={(next) => {
                 setDrafts((prev) => ({ ...prev, [mod.id]: next }));
@@ -794,6 +1097,66 @@ export function ConfigCenterView({
           )}
         </div>
       </section>
+    );
+  };
+
+  const renderModuleCard = (mod: ConfigModuleDef) => {
+    const plugin = plugins.find((p) => p.name === mod.id || p.id === mod.id);
+    const Icon = mod.icon;
+    const fields = Object.entries(plugin?.schema?.fields ?? {});
+    const requiresRestart = fields.some(([, field]) => field.requiresRestart === true);
+    const unavailable = !mod.custom && !plugin;
+    const isDirty = Boolean(dirtyMap[mod.id]);
+    return (
+      <button
+        key={mod.id}
+        type="button"
+        onClick={() => setActiveModuleId(mod.id)}
+        className="group flex min-h-36 cursor-pointer flex-col justify-between rounded-[14px] border border-black/[0.08] bg-white p-4 text-left transition-[border-color,background-color,transform] hover:-translate-y-0.5 hover:border-[#0f766e]/45 hover:bg-[#0f766e]/[0.025] dark:border-white/[0.08] dark:bg-[#14161a] dark:hover:border-[#38b2ac]/45 dark:hover:bg-[#38b2ac]/[0.04]"
+      >
+        <div className="space-y-3">
+          <div className="flex items-start justify-between gap-3">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-[10px] border border-black/[0.06] bg-zinc-50 text-zinc-500 dark:border-white/[0.07] dark:bg-white/[0.04] dark:text-zinc-300">
+              <Icon className="size-4" />
+            </span>
+            <ArrowRight className="size-4 text-zinc-300 transition-transform group-hover:translate-x-0.5 group-hover:text-[#0f766e] dark:text-zinc-600 dark:group-hover:text-[#38b2ac]" />
+          </div>
+          <div className="space-y-1">
+            <h2 className="text-[14px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+              {plugin?.schema?.title || mod.title}
+            </h2>
+            <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">{mod.subtitle}</p>
+          </div>
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11.5px]">
+          {unavailable ? (
+            <span className="rounded-md border border-amber-200/80 bg-amber-50 px-1.5 py-0.5 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+              未加载
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-1.5 py-0.5 text-zinc-500 dark:bg-white/[0.06] dark:text-zinc-400">
+              <ListChecks className="size-3" />
+              {mod.custom === 'session-rules' ? '按会话覆盖' : fields.length > 0 ? `${fields.length} 项参数` : '可视化可用'}
+            </span>
+          )}
+          {requiresRestart && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-amber-200/80 bg-amber-50 px-1.5 py-0.5 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
+              <RotateCw className="size-3" />
+              含需重启项
+            </span>
+          )}
+          {isDirty && (
+            <span className="rounded-md border border-amber-300/80 bg-amber-100/70 px-1.5 py-0.5 font-medium text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300">
+              未保存
+            </span>
+          )}
+          {plugin && plugin.status !== 'running' && (
+            <span className="rounded-md border border-zinc-200 px-1.5 py-0.5 text-zinc-500 dark:border-white/[0.1] dark:text-zinc-400">
+              {plugin.status === 'failed' ? '运行异常' : '已停用'}
+            </span>
+          )}
+        </div>
+      </button>
     );
   };
 
@@ -815,17 +1178,50 @@ export function ConfigCenterView({
     );
   }
 
-  if (subTab === 'sessions') {
-    return (
-      <div className="mx-auto max-w-4xl">
-        <SessionRulesPanel showToast={showToast} />
-      </div>
-    );
-  }
-
   const sandboxVisible = subTab === 'ai' && (!searchTerm || SANDBOX_SEARCH_TEXT.includes(searchTerm));
   const ttsVisible = subTab === 'ai' && (!searchTerm || TTS_SEARCH_TEXT.includes(searchTerm));
   const proactiveVisible = subTab === 'ai' && (!searchTerm || PROACTIVE_SEARCH_TEXT.includes(searchTerm));
+  const overviewMode = !searchTerm && !activeModuleId;
+  const detailModules = searchTerm ? filteredModules : activeModule ? [activeModule] : [];
+  const hasToolMatches = sandboxVisible || ttsVisible || proactiveVisible;
+  const renderAiTools = () => (
+    <div className="space-y-4">
+      {proactiveVisible && onNavigate && (
+        <section className="rounded-[14px] border border-black/[0.08] bg-white px-4 py-4 dark:border-white/[0.08] dark:bg-[#14161a]">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <Brain className="mt-0.5 size-4 shrink-0 text-teal-600 dark:text-teal-400" />
+              <div className="min-w-0 space-y-1">
+                <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+                  主动互动策略
+                </h2>
+                <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  按对话空间独立配置群聊节拍、本地记忆增量、兴趣话题雷达与负反馈止损。
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="outline"
+              size="xs"
+              className="shrink-0"
+              onClick={() => onNavigate('cognitive', 'wm')}
+            >
+              前往按空间配置
+              <ArrowRight className="size-3" />
+            </Button>
+          </div>
+        </section>
+      )}
+      {sandboxVisible && <SandboxPanel showToast={showToast} />}
+      {ttsVisible && (
+        <TtsQuickPanel
+          onOpenTtsPage={() => onOpenExtByName('ext-tts')}
+          onOpenPlugins={onNavigate ? () => onNavigate('extensions', 'installed') : undefined}
+          showToast={showToast}
+        />
+      )}
+    </div>
+  );
 
   return (
     <div className="mx-auto max-w-4xl pb-20">
@@ -859,7 +1255,7 @@ export function ConfigCenterView({
               type="search"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
-              placeholder="搜索配置项，如 限流 / 超时 / 防抖 / 沙箱"
+              placeholder="搜索全部字段（含高级设置），如 限流 / 超时 / 防抖 / 端口"
               aria-label="搜索配置项"
               className="h-9 w-full rounded-[10px] border border-black/[0.09] bg-white pl-9 pr-14 text-[13px] text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 focus:border-[#0f766e] focus:ring-2 focus:ring-[#0f766e]/15 dark:border-white/[0.09] dark:bg-[#14161a] dark:text-zinc-100 dark:focus:border-[#38b2ac] dark:focus:ring-[#38b2ac]/20"
             />
@@ -874,6 +1270,11 @@ export function ConfigCenterView({
               </button>
             )}
           </div>
+          {searchTerm && (
+            <p className="px-1 text-[11.5px] text-zinc-400 dark:text-zinc-500">
+              已同时搜索折叠的高级设置；匹配字段会自动展开并高亮。
+            </p>
+          )}
 
           {otherTabMatches.length > 0 && onNavigate && (
             <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-[#0f766e]/20 bg-[#0f766e]/[0.05] px-3 py-2 text-[12px] text-zinc-700 dark:border-[#38b2ac]/25 dark:bg-[#38b2ac]/[0.08] dark:text-zinc-200">
@@ -907,41 +1308,7 @@ export function ConfigCenterView({
           </div>
         )}
 
-        {proactiveVisible && onNavigate && (
-          <section className="border-b border-black/[0.08] py-4 dark:border-white/[0.08]">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex items-start gap-2.5">
-                <Brain className="mt-0.5 size-4 shrink-0 text-teal-600 dark:text-teal-400" />
-                <div className="min-w-0 space-y-1">
-                  <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
-                    主动互动策略
-                  </h2>
-                  <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                    按对话空间独立配置群聊节拍、本地记忆增量、兴趣话题雷达、贴表情/梗图/短句阶梯与负反馈止损。
-                  </p>
-                </div>
-              </div>
-              <Button
-                variant="outline"
-                size="xs"
-                className="shrink-0"
-                onClick={() => onNavigate('cognitive', 'wm')}
-              >
-                前往按空间配置
-                <ArrowRight className="size-3" />
-              </Button>
-            </div>
-          </section>
-        )}
-
-        {sandboxVisible && <SandboxPanel showToast={showToast} />}
-        {ttsVisible && (
-          <TtsQuickPanel
-            onOpenTtsPage={() => onOpenExtByName('ext-tts')}
-            onOpenPlugins={onNavigate ? () => onNavigate('extensions', 'installed') : undefined}
-            showToast={showToast}
-          />
-        )}
+        {!overviewMode && hasToolMatches && renderAiTools()}
 
         {pluginsLoading && plugins.length === 0 ? (
           <div className="space-y-4 rounded-[14px] border border-black/[0.08] bg-white p-5 dark:border-white/[0.08] dark:bg-[#14161a]">
@@ -974,7 +1341,7 @@ export function ConfigCenterView({
           </div>
         ) : (
           <div className="space-y-4">
-            {filteredModules.length === 0 && !sandboxVisible && !ttsVisible && !proactiveVisible ? (
+            {detailModules.length === 0 && !(searchTerm && hasToolMatches) && !overviewMode ? (
               <EmptyState
                 icon={<Search className="size-5" />}
                 title={`本分区未匹配到「${search.trim()}」`}
@@ -989,8 +1356,27 @@ export function ConfigCenterView({
                   </Button>
                 }
               />
+            ) : overviewMode ? (
+              <>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  {visibleModules.map(renderModuleCard)}
+                </div>
+                {subTab === 'ai' && (
+                  <details className="rounded-[14px] border border-black/[0.08] bg-zinc-50/55 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.025]">
+                    <summary className="cursor-pointer select-none text-[12.5px] font-medium text-zinc-600 dark:text-zinc-300">
+                      扩展工具与运行环境
+                      <span className="ml-2 text-[11.5px] font-normal text-zinc-400 dark:text-zinc-500">
+                        沙箱、语音反馈与主动互动
+                      </span>
+                    </summary>
+                    <div className="mt-3">
+                      {renderAiTools()}
+                    </div>
+                  </details>
+                )}
+              </>
             ) : (
-              filteredModules.map((mod) => renderModuleSection(mod))
+              detailModules.map((mod) => renderModuleSection(mod))
             )}
           </div>
         )}

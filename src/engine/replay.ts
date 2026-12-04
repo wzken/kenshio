@@ -23,7 +23,7 @@ import { createPersonaStore } from '../ledger/personas.ts';
 import { createWorkingMemoryAssembler } from '../ledger/working-memory.ts';
 import { evaluateGovernanceGate, type GovernanceGateConfig } from './nodes/governance-gate.ts';
 import { evaluateSafetyGate } from './nodes/safety-gate.ts';
-import { evaluateWakeGate, type WakeGateConfig, type WakeGateState } from './nodes/wake-gate.ts';
+import { evaluateWakeGate, type WakeGateConfig } from './nodes/wake-gate.ts';
 import { DEFAULT_PERSONA_ID, personaContextOf } from './persona-resolve.ts';
 
 export interface ReplayGateConfig {
@@ -152,23 +152,6 @@ function effectiveRoute(trace: TurnTraceRecord): ReplayPredictedRoute {
   if (trace.outcome === 'blocked' || path.includes('halt')) return 'blocked';
   if (trace.route === 'observe' || path.includes('observe_branch')) return 'observe';
   return 'chat';
-}
-
-/**
- * 复刻源轨迹的门控状态（只复刻能被源轨迹证明的状态）：
- * 源轨迹因同人窗放行时，预演也按同人窗放行；其它情况使用冷状态。
- * 这样"只改文本"的预演不会被一个凭空捏造的冷却状态污染。
- */
-function wakeStateFor(trace: TurnTraceRecord): WakeGateState {
-  const gate = originalGateOf(trace, 'wake_or_pulse_gate');
-  if (gate?.reason === 'same_sender_window' && trace.impulse.senderId) {
-    return {
-      lastSenderId: trace.impulse.senderId,
-      lastSenderAt: trace.impulse.receivedAt,
-      lastWakeAt: trace.impulse.receivedAt,
-    };
-  }
-  return {};
 }
 
 function governanceConfigFor(trace: TurnTraceRecord, scopeKey: ScopeKey): GovernanceGateConfig {
@@ -314,7 +297,6 @@ export function createReplayService(options: ReplayServiceOptions): ReplayServic
       const wake = evaluateWakeGate({
         impulse,
         config: options.gate?.wake ?? {},
-        state: wakeStateFor(original),
       });
       gates.push({ node: 'wake_or_pulse_gate', allowed: wake.route === 'chat', reason: wake.reason });
       if (wake.route === 'ignore' || wake.route === 'wait') {

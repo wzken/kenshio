@@ -55,6 +55,7 @@ import { registerMemoryCommand } from './engine/memory-command.ts';
 import { registerMemeCommand } from './engine/meme-command.ts';
 import { readSystemSettings } from './plugins/webui/system-settings.ts';
 import type { CorePluginMeta, PluginManagerServiceImpl } from './plugins/webui/plugin-manager.ts';
+import { CoreConfigActivationError, disposePluginFiber } from './plugins/webui/plugin-utils.ts';
 
 // Studio HTTP handlers are mounted by webui; import for the v2 architecture contract.
 import type {} from './studio/http.ts';
@@ -103,6 +104,116 @@ function readPluginConfigs(dataDir: string): Record<string, SavedPluginConfigEnt
     const parsed: unknown = JSON.parse(raw);
     return parsed && typeof parsed === 'object' ? (parsed as Record<string, SavedPluginConfigEntry>) : {};
   } catch { return {}; }
+}
+
+function createAdapterLifecycle<Config extends Record<string, unknown>>(options: {
+  name: string;
+  mount: (config: Config, requireConnection: boolean) => PromiseLike<Context['fiber']> & Context['fiber'];
+  fingerprint: (config: Config) => string;
+  updateConfig: (config: Config) => void;
+  canUpdateConfig?: () => boolean;
+  runtimeError?: () => string | undefined;
+  log: ReturnType<typeof pluginLogger>;
+}) {
+  let active: { fiber: Context['fiber']; config: Config; fingerprint: string } | undefined;
+  let queue = Promise.resolve();
+  let failure: string | undefined;
+  let disposalFailure: CoreConfigActivationError | undefined;
+
+  const errorText = (error: unknown, configs: Config[]) => {
+    let message = error instanceof Error ? error.message : String(error);
+    for (const config of configs) {
+      for (const key of ['botToken', 'accessToken']) {
+        const secret = config[key];
+        if (typeof secret === 'string' && secret) message = message.replaceAll(secret, '[REDACTED]');
+      }
+    }
+    return loggingPlugin.redactLogText(message);
+  };
+
+  const dispose = async (fiber: Context['fiber'], config: Config) => {
+    try {
+      await disposePluginFiber(fiber);
+    } catch (error) {
+      failure = `${options.name} 卸载失败，无法确认连接是否已关闭: ${errorText(error, [config])}`;
+      disposalFailure = new CoreConfigActivationError(failure);
+      options.log.error(failure);
+      throw disposalFailure;
+    }
+    active = undefined;
+  };
+
+  const mount = async (config: Config, requireConnection: boolean) => {
+    const fingerprint = options.fingerprint(config);
+    const candidate = options.mount(config, requireConnection);
+    active = { fiber: candidate, config, fingerprint };
+    try {
+      const fiber = await candidate;
+      active = { fiber, config, fingerprint };
+      failure = undefined;
+    } catch (error) {
+      try {
+        await dispose(candidate, config);
+      } catch {
+        failure = `${options.name} 启动失败: ${errorText(error, [config])}; ${failure}`;
+        disposalFailure = new CoreConfigActivationError(failure);
+        throw disposalFailure;
+      }
+      throw error;
+    }
+  };
+
+  return {
+    status(): { status: 'running' } | { status: 'failed'; error: string } {
+      const error = failure ?? options.runtimeError?.();
+      return error ? { status: 'failed', error: errorText(error, active ? [active.config] : []) } : { status: 'running' };
+    },
+    async start(config: Config) {
+      try {
+        await mount(config, false);
+      } catch (error) {
+        failure = errorText(error, [config]);
+        options.log.error(`${options.name} 启动失败`, failure);
+      }
+    },
+    hotReload(config: Config): Promise<void> {
+      const task = queue.then(async () => {
+        if (disposalFailure) throw disposalFailure;
+        const previous = active;
+        if (previous?.fingerprint === options.fingerprint(config) && options.canUpdateConfig?.() !== false) {
+          options.updateConfig(config);
+          previous.config = config;
+          return;
+        }
+        if (previous) await dispose(previous.fiber, previous.config);
+        try {
+          await mount(config, true);
+        } catch (error) {
+          if (disposalFailure) throw disposalFailure;
+          const activationError = errorText(error, [config, ...(previous ? [previous.config] : [])]);
+          failure = `${options.name} 热重连失败: ${activationError}`;
+          options.log.error(`${options.name} 热重连失败`, activationError);
+          let restored = false;
+          if (previous) {
+            try {
+              await mount(previous.config, true);
+              restored = true;
+            } catch (restoreError) {
+              failure = `${options.name} 热重连失败: ${activationError}; 恢复上一连接配置失败: ${errorText(restoreError, [config, previous.config])}`;
+              if (disposalFailure) disposalFailure = new CoreConfigActivationError(failure);
+              options.log.error(`${options.name} 恢复上一连接配置失败`, failure);
+            }
+          }
+          throw new CoreConfigActivationError(
+            restored ? `${options.name} 热重连失败，已恢复上一连接配置: ${activationError}` : failure ?? activationError,
+            restored,
+          );
+        }
+      });
+      queue = task.catch(() => {});
+      return task;
+    },
+  };
 }
 
 /**
@@ -167,6 +278,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   const loadUserPlugins = options.loadUserPlugins ?? !safeMode;
   const v2Turn = v2TurnEnabled();
   const saved = readPluginConfigs(dataDir);
+  const systemSettings = readSystemSettings(dataDir);
   const initialPipelineConfig = pipelinePlugin.buildRuntimeConfig(
     sanitizeSavedCoreConfig(saved.pipeline?.config, pipelinePlugin.schema),
   );
@@ -174,27 +286,66 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   if (process.platform === 'linux' && process.env.KENSHIO_LOCAL_SANDBOX === '1') {
     ctx.provide('localSandbox', createLocalSandbox(path.join(dataDir, 'workspaces')));
   }
+  await ctx.plugin(lifecyclePlugin, { dataDir, safeMode, registerSignalHandlers: options.registerSignalHandlers ?? true });
+  await ctx.plugin(loggingPlugin, { ...sanitizeSavedCoreConfig(saved.logging?.config, loggingPlugin.schema), dataDir });
+  const kernelLog = pluginLogger(ctx, 'kernel');
+  const onebot = createAdapterLifecycle({
+    name: onebotAdapterPlugin.name,
+    mount: (config, requireConnection) => ctx.plugin(onebotAdapterPlugin, { ...config, requireConnection }),
+    fingerprint: onebotAdapterPlugin.connectionFingerprint,
+    updateConfig: (config) => ctx.onebotAdapter.updateConfig(config),
+    log: kernelLog,
+  });
+  const telegram = createAdapterLifecycle({
+    name: telegramAdapterPlugin.name,
+    mount: (config, requireConnection) => ctx.plugin(telegramAdapterPlugin, { ...config, dataDir, requireConnection }),
+    fingerprint: telegramAdapterPlugin.connectionFingerprint,
+    updateConfig: (config) => ctx.telegramAdapter.updateConfig(config),
+    canUpdateConfig: () => ctx.telegramAdapter.status().state !== 'error',
+    runtimeError: () => {
+      const status = ctx.get('telegramAdapter')?.status();
+      return status?.state === 'error' ? status.lastError ?? 'Telegram connection failed' : undefined;
+    },
+    log: kernelLog,
+  });
   const coreMetas: CorePluginMeta[] = [
     {
       name: pipelinePlugin.name,
       schema: pipelinePlugin.schema,
       hotReload: (config) => { ctx.get('pipeline')?.updateConfig?.(config); },
     },
-    { name: approvalPlugin.name, schema: approvalPlugin.schema },
+    {
+      name: approvalPlugin.name,
+      schema: approvalPlugin.schema,
+      hotReload: (config) => { ctx.get('approval')?.updateConfig?.(config); },
+    },
     { name: chatConfigPlugin.name },
-    { name: loggingPlugin.name, schema: loggingPlugin.schema },
-    { name: jobsPlugin.name, schema: jobsPlugin.schema },
-    { name: llmRouterPlugin.name, schema: llmRouterPlugin.schema },
+    {
+      name: loggingPlugin.name,
+      schema: loggingPlugin.schema,
+      hotReload: (config) => { ctx.get('logs')?.updateConfig?.(config); },
+    },
+    {
+      name: jobsPlugin.name,
+      schema: jobsPlugin.schema,
+      hotReload: (config) => { ctx.get('jobs')?.updateConfig?.(config); },
+    },
+    {
+      name: llmRouterPlugin.name,
+      schema: llmRouterPlugin.schema,
+      hotReload: (config) => { ctx.get('llm')?.updateConfig?.(config); },
+    },
     { name: embedBuiltinPlugin.name, schema: embedBuiltinPlugin.schema },
     { name: storageSqlitePlugin.name, schema: storageSqlitePlugin.schema },
-    { name: governancePlugin.name, schema: governancePlugin.schema },
-    { name: onebotAdapterPlugin.name, schema: onebotAdapterPlugin.schema },
-    { name: telegramAdapterPlugin.name, schema: telegramAdapterPlugin.schema },
+    {
+      name: governancePlugin.name,
+      schema: governancePlugin.schema,
+      hotReload: (config) => { ctx.get('governance')?.updateConfig?.(config); },
+    },
+    { name: onebotAdapterPlugin.name, schema: onebotAdapterPlugin.schema, hotReload: onebot.hotReload, getStatus: onebot.status },
+    { name: telegramAdapterPlugin.name, schema: telegramAdapterPlugin.schema, hotReload: telegram.hotReload, getStatus: telegram.status },
     { name: webuiPlugin.name, schema: webuiPlugin.schema },
   ];
-  await ctx.plugin(lifecyclePlugin, { dataDir, safeMode, registerSignalHandlers: options.registerSignalHandlers ?? true });
-  await ctx.plugin(loggingPlugin, { ...sanitizeSavedCoreConfig(saved.logging?.config, loggingPlugin.schema), dataDir });
-  const kernelLog = pluginLogger(ctx, 'kernel');
   await ctx.plugin(approvalPlugin, { ...sanitizeSavedCoreConfig(saved.approval?.config, approvalPlugin.schema) });
   await ctx.plugin(authPlugin, { adminsPath: path.join(dataDir, 'admins.json') });
 
@@ -203,7 +354,12 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   const db = storage.db;
   initLedgerSchema(db);
 
-  await ctx.plugin(llmRouterPlugin, { ...sanitizeSavedCoreConfig(saved['llm-router']?.config, llmRouterPlugin.schema), dataDir });
+  await ctx.plugin(llmRouterPlugin, {
+    ...sanitizeSavedCoreConfig(saved['llm-router']?.config, llmRouterPlugin.schema),
+    dataDir,
+    httpProxy: systemSettings.httpProxy,
+    noProxy: systemSettings.noProxy,
+  });
   await ctx.plugin(embedBuiltinPlugin, { ...sanitizeSavedCoreConfig(saved['embed-builtin']?.config, embedBuiltinPlugin.schema), dataDir });
 
   const llm = ctx.get('llm');
@@ -279,7 +435,6 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
       options.maxInboundAudioBytes ? { maxBytes: options.maxInboundAudioBytes } : {},
     ),
   );
-  const systemSettings = readSystemSettings(dataDir);
   const workingMemory = createWorkingMemoryAssembler(db, {
     timezone: () => readSystemSettings(dataDir).timezone,
   });
@@ -438,8 +593,8 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
   }
   if (backfill) ctx.provide('embeddingBackfill', backfill);
 
-  await ctx.plugin(onebotAdapterPlugin, { ...sanitizeSavedCoreConfig(saved['adapter-onebot']?.config, onebotAdapterPlugin.schema) });
-  await ctx.plugin(telegramAdapterPlugin, { ...sanitizeSavedCoreConfig(saved['adapter-telegram']?.config, telegramAdapterPlugin.schema), dataDir });
+  await onebot.start(sanitizeSavedCoreConfig(saved[onebotAdapterPlugin.name]?.config, onebotAdapterPlugin.schema));
+  await telegram.start(sanitizeSavedCoreConfig(saved[telegramAdapterPlugin.name]?.config, telegramAdapterPlugin.schema));
   await ctx.plugin(webuiPlugin, {
     ...sanitizeSavedCoreConfig(saved.webui?.config, webuiPlugin.schema),
     rootDir, dataDir,

@@ -415,6 +415,7 @@ export function ModelCatalogPanel({
             const paramsOpen = Boolean(expandedParams[row.uid]);
             const effectiveParams = override?.defaultParams ?? {};
             const ctx = formatContextWindow(row.entry.contextWindow);
+            const maxOutput = formatContextWindow(row.entry.maxOutputTokens);
             const isManual = provider ? provider.manual : row.entry.manual === true;
 
             return (
@@ -434,6 +435,11 @@ export function ModelCatalogPanel({
                         {ctx && (
                           <Badge variant="outline" size="xs" className="font-mono">
                             上下文 {ctx}
+                          </Badge>
+                        )}
+                        {maxOutput && (
+                          <Badge variant="outline" size="xs" className="font-mono">
+                            输出 {maxOutput}
                           </Badge>
                         )}
                         {provider?.manual && (

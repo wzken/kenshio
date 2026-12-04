@@ -15,7 +15,13 @@ import { ProviderModelsPanel } from './ProviderModelsPanel';
 import { ProviderSourceDialog } from './ProviderSourceDialog';
 import { ProviderSourcesPanel } from './ProviderSourcesPanel';
 import { TaskRoutingPanel } from './TaskRoutingPanel';
-import type { ProviderModelView, ProviderTemplate, ProviderView, SourceBrandFilter } from './types';
+import type {
+  ModelMetadataView,
+  ProviderModelView,
+  ProviderTemplate,
+  ProviderView,
+  SourceBrandFilter,
+} from './types';
 import { useModelsEditor } from './useModelsEditor';
 
 /** 外层 7+1 二级 Tab 一一对应的页面（页面内不再有第二层 Tab）。 */
@@ -36,7 +42,7 @@ interface ModelDialogState {
   defaultModelId?: string;
   provider?: ProviderView | null;
   initialCapabilities?: ProviderModelView['capabilities'];
-  initialContextWindow?: number;
+  initialMetadata?: ModelMetadataView;
 }
 
 const TAB_COPY: Record<ModelsTab, { title: string; description: string }> = {
@@ -132,7 +138,19 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
       allowSourceChange: false,
       defaultModelId: candidate.model,
       initialCapabilities: candidate.capabilities,
-      initialContextWindow: candidate.contextWindow,
+      initialMetadata: {
+        ...(candidate.contextLength !== undefined ? { contextLength: candidate.contextLength } : {}),
+        ...(candidate.maxOutputTokens !== undefined
+          ? { maxOutputTokens: candidate.maxOutputTokens }
+          : {}),
+        ...(candidate.supportedParameters !== undefined
+          ? { supportedParameters: candidate.supportedParameters }
+          : {}),
+        ...(candidate.reasoningLevels !== undefined
+          ? { reasoningLevels: candidate.reasoningLevels }
+          : {}),
+        ...(candidate.modalities !== undefined ? { modalities: candidate.modalities } : {}),
+      },
     });
   };
 
@@ -361,7 +379,7 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
         defaultModelId={modelDialog?.defaultModelId ?? ''}
         provider={modelDialog?.provider ?? null}
         initialCapabilities={modelDialog?.initialCapabilities}
-        initialContextWindow={modelDialog?.initialContextWindow}
+        initialMetadata={modelDialog?.initialMetadata}
         saving={editor.savingModel}
         onClose={() => setModelDialog(null)}
         onSubmit={(input) => editor.saveModelEntry(input)}

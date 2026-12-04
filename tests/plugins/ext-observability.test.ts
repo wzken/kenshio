@@ -69,6 +69,7 @@ describe('ext-observability plugin', () => {
   it('exports standard plugin metadata and aggregates llm/usage into usage_metrics with range & retention', async () => {
     expect(extObservability.name).toBe('ext-observability');
     expect(extObservability.inject).toEqual({ required: ['pipeline', 'webui', 'storage'] });
+    expect(extObservability.schema.fields.retentionDays?.default).toBe(7);
 
     const { ctx, db, routes } = await createTestEnv({ enableTrace: false, retentionDays: 7 });
 
@@ -276,6 +277,133 @@ describe('ext-observability plugin', () => {
 });
 
 describe('ext-observability persistence', () => {
+  it('reduces the actual SQLite DB + WAL footprint at startup, not just payload length', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-obs-footprint-'));
+    const dbPath = path.join(dir, 'obs.db');
+    const seed = await createTestEnv({ enableTrace: false }, dbPath);
+    try {
+      seed.db.exec('PRAGMA journal_mode=WAL');
+      seed.db.exec('PRAGMA wal_autocheckpoint=0');
+      const insert = seed.db.prepare('INSERT INTO obs_traces (seq, ts, payload) VALUES (?, ?, ?)');
+      for (let seq = 1; seq <= 4; seq += 1) {
+        insert.run(seq, Date.now() + seq, JSON.stringify({
+          id: seq,
+          sessionId: `session-${seq}`,
+          padding: 'x'.repeat(400 * 1024),
+        }));
+      }
+      seed.db.prepare(
+        `INSERT INTO usage_metrics
+          (hour_bucket, model_uid, session_id, prompt_tokens, cached_tokens, completion_tokens, latency_ms, calls)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(Date.now(), 'kept-model', 'kept-session', 10, 0, 2, 1, 1);
+
+      const size = (): number => {
+        let total = 0;
+        for (const suffix of ['', '-wal']) {
+          try { total += fs.statSync(`${dbPath}${suffix}`).size; } catch { /* absent */ }
+        }
+        return total;
+      };
+      const before = size();
+      expect(before).toBeGreaterThan(1024 * 1024);
+
+      const env = await createTestEnv({ enableTrace: false, traceDbMaxMb: 1 }, dbPath);
+      try {
+        const after = size();
+        expect(after).toBeLessThan(before);
+        expect(after).toBeLessThanOrEqual(1024 * 1024);
+        const seqs = (env.db.prepare('SELECT seq FROM obs_traces ORDER BY seq').all() as Array<{ seq: number }>)
+          .map((row) => row.seq);
+        expect(seqs).toContain(4);
+        expect(seqs.length).toBeLessThan(4);
+        const usage = env.db.prepare('SELECT COUNT(*) AS count FROM usage_metrics').get() as { count: number };
+        expect(usage.count).toBe(1);
+      } finally {
+        await env.ctx.root.fiber.dispose();
+        env.db.close();
+      }
+    } finally {
+      await seed.ctx.root.fiber.dispose();
+      seed.db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('prunes usage metrics at startup with the default 7-day retention', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-obs-retention-'));
+    const dbPath = path.join(dir, 'obs.db');
+    const seed = await createTestEnv({ enableTrace: false }, dbPath);
+    try {
+      const now = Date.now();
+      const bucket = (daysAgo: number): number =>
+        Math.floor((now - daysAgo * 86_400_000) / 3_600_000) * 3_600_000;
+      const insert = seed.db.prepare(
+        `INSERT INTO usage_metrics
+          (hour_bucket, model_uid, session_id, prompt_tokens, cached_tokens, completion_tokens, latency_ms, calls)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      insert.run(bucket(8), 'expired', 'expired', 100, 0, 10, 1, 1);
+      insert.run(bucket(6), 'kept', 'kept', 100, 0, 10, 1, 1);
+    } finally {
+      await seed.ctx.root.fiber.dispose();
+      seed.db.close();
+    }
+    try {
+      const env = await createTestEnv({ enableTrace: false }, dbPath);
+      try {
+        const models = (env.db.prepare('SELECT model_uid FROM usage_metrics ORDER BY model_uid').all() as Array<{ model_uid: string }>)
+          .map((row) => row.model_uid);
+        expect(models).toContain('kept');
+        expect(models).not.toContain('expired');
+      } finally {
+        await env.ctx.root.fiber.dispose();
+        env.db.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('trims the oldest obs_traces payloads at startup to honor traceDbMaxMb', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-obs-max-'));
+    const dbPath = path.join(dir, 'obs.db');
+    try {
+      const seed = await createTestEnv({ enableTrace: false }, dbPath);
+      const insert = seed.db.prepare('INSERT INTO obs_traces (seq, ts, payload) VALUES (?, ?, ?)');
+      for (let seq = 1; seq <= 4; seq += 1) {
+        insert.run(seq, Date.now() + seq, JSON.stringify({
+          id: seq,
+          sessionId: `session-${seq}`,
+          padding: 'x'.repeat(400 * 1024),
+        }));
+      }
+      seed.db.prepare(
+        `INSERT INTO usage_metrics
+          (hour_bucket, model_uid, session_id, prompt_tokens, cached_tokens, completion_tokens, latency_ms, calls)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(Math.floor(Date.now() / 3_600_000) * 3_600_000, 'model', 'session', 1, 0, 1, 1, 1);
+      await seed.ctx.root.fiber.dispose();
+      seed.db.close();
+
+      const env = await createTestEnv({ enableTrace: false, traceDbMaxMb: 1 }, dbPath);
+      try {
+        const seqs = (env.db.prepare('SELECT seq FROM obs_traces ORDER BY seq').all() as Array<{ seq: number }>)
+          .map((row) => row.seq);
+        expect(seqs).toContain(4);
+        expect(seqs).not.toContain(1);
+        expect(seqs.length).toBeLessThan(4);
+        const usage = env.db.prepare('SELECT COUNT(*) AS count FROM usage_metrics').get() as { count: number };
+        expect(usage.count).toBe(1);
+      } finally {
+        await env.ctx.root.fiber.dispose();
+        env.db.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('creates the current caller and TTFT usage schema', async () => {
     const env = await createTestEnv({ enableTrace: false });
     const columns = env.db.prepare('PRAGMA table_info(usage_metrics)').all();

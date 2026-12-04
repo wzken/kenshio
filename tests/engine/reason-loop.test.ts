@@ -184,6 +184,46 @@ describe('reason-loop（v2 主线推理）', () => {
     ]);
   });
 
+  it('showToolCallResult 默认不展示结果，开启后先脱敏再截断', async () => {
+    const secretOutput = 'Authorization: Bearer super-secret-token\n' + 'x'.repeat(500);
+    const run = async (showToolCallResult: boolean) => {
+      const { service } = makeLlm([
+        { text: '', toolCalls: [{ id: 'visible-result', name: 'calc', args: {} }] },
+        { text: '最终回复' },
+      ]);
+      const progress: Array<{ kind: string; tool?: string; text?: string }> = [];
+      await runReasonLoop({
+        llm: service,
+        pipeline: { async runTool() { return secretOutput; } } as unknown as PipelineService,
+        event: {
+          ...makeEvent(),
+          onProgress: (update) => progress.push(update),
+        },
+        systemPrompt: 'sys',
+        userText: 'user',
+        tools: [{
+          name: 'calc',
+          description: '计算',
+          parameters: { type: 'object' },
+          execute: async () => '',
+        }],
+        showToolUseStatus: true,
+        showToolCallResult,
+      });
+      return progress;
+    };
+
+    const hidden = await run(false);
+    expect(hidden.find((update) => update.kind === 'tool_end')?.text).toBeUndefined();
+
+    const visible = await run(true);
+    const result = visible.find((update) => update.kind === 'tool_end')?.text ?? '';
+    expect(result).toContain('Authorization: [REDACTED] [REDACTED]');
+    expect(result).not.toContain('super-secret-token');
+    expect(result).toContain('结果过长已截断');
+    expect(result.length).toBeLessThan(secretOutput.length);
+  });
+
   it('未授权工具不执行；上游异常返回 error 而不是抛出', async () => {
     const { service } = makeLlm([{ text: '', toolCalls: [{ id: 'c1', name: 'outer_tool', args: {} }] }]);
     const runTool = vi.fn(async () => '不应执行');

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as webchatPlugin from '../../plugins/ext-webchat/index.ts';
 import * as researchPlugin from '../../plugins/ext-research/index.ts';
 import type { TurnMeta } from '../../src/contracts.ts';
+import type { TurnRunnerConfig } from '../../src/engine/turn-runner.ts';
 import { v2TurnEnabled } from '../../src/kernel.ts';
 import {
   atomRows,
@@ -131,17 +132,123 @@ describe('LIVE v2 主线闭环', () => {
     expect(content.segmentDelaysMs).toHaveLength(3);
   });
 
-  it('LIVE-01e: 归一化 mentionsAll 穿透 TurnRunner，@全体成员 不唤醒模型也不回复', async () => {
-    const h = await harness();
-    await h.send(groupEvent({
+  it('LIVE-01e: @全体成员默认正常唤醒，ignoreAtAll 开启后才静默过滤', async () => {
+    const defaultHarness = await harness();
+    await defaultHarness.send(groupEvent({
       text: '@全体成员 开会',
       mentionsAll: true,
       isAtBot: true,
       messageId: 'm-mention-all',
     }));
+    expect(defaultHarness.llm.calls).toHaveLength(1);
+    expect(defaultHarness.delivered).toHaveLength(1);
 
-    expect(h.llm.calls).toHaveLength(0);
-    expect(h.delivered).toHaveLength(0);
+    const ignoringHarness = await harness({ runnerConfig: { ignoreAtAll: true } });
+    await ignoringHarness.send(groupEvent({
+      text: '@全体成员 开会',
+      mentionsAll: true,
+      isAtBot: true,
+      messageId: 'm-mention-all-ignored',
+    }));
+    expect(ignoringHarness.llm.calls).toHaveLength(0);
+    expect(ignoringHarness.delivered).toHaveLength(0);
+  });
+
+  it('LIVE-01f: Segment 4 裁剪实时生效，但 lastStablePrefix 逐字节不变', async () => {
+    let liveConfig: TurnRunnerConfig = {
+      segment4: {
+        datetimeSystemPrompt: true,
+        identifier: false,
+        groupNameDisplay: false,
+        promptPrefix: '{{prompt}}',
+      },
+    };
+    const h = await harness({ runnerGetConfig: () => liveConfig });
+
+    const currentSegment = (index: number): string => {
+      const user = h.llm.calls[index]?.messages
+        .filter((message) => message.role === 'user')
+        .map((message) => typeof message.content === 'string' ? message.content : '')
+        .find((text) => text.includes('### 当前刺激'));
+      return user ?? '';
+    };
+
+    await h.send(groupEvent({
+      text: '第一轮',
+      messageId: 'm-segment4-before',
+      groupName: '测试群',
+    }));
+    const beforePrefix = h.runner.lastStablePrefix('qq:group:100');
+    expect(beforePrefix).toBeTruthy();
+    expect(currentSegment(0)).toContain('时间：');
+    expect(currentSegment(0)).not.toContain('群名：');
+    expect(currentSegment(0)).not.toContain('消息ID：');
+
+    liveConfig = {
+      segment4: {
+        datetimeSystemPrompt: false,
+        identifier: true,
+        groupNameDisplay: true,
+        promptPrefix: '前缀：{{prompt}}',
+      },
+    };
+    await h.send(groupEvent({
+      text: '第二轮',
+      messageId: 'm-segment4-after',
+      groupName: '测试群',
+    }));
+
+    expect(h.runner.lastStablePrefix('qq:group:100')).toBe(beforePrefix);
+    expect(currentSegment(1)).toContain('群名：测试群');
+    expect(currentSegment(1)).toContain('前缀：第二轮');
+    expect(currentSegment(1)).toContain('消息ID：m-segment4-after');
+    expect(currentSegment(1)).not.toContain('时间：');
+  });
+
+  it('LIVE-01g: uniqueSession 群内按发送者隔离 LLM 会话键，投递 scopeKey 保持不变', async () => {
+    const regular = await harness();
+    await regular.send(groupEvent({ senderId: 'u1', groupId: '100', messageId: 'm-session-default' }));
+    expect(regular.llm.calls[0]?.sessionId).toBe('group:100');
+
+    const isolated = await harness({ runnerConfig: { uniqueSession: true } });
+    await isolated.send(groupEvent({ senderId: 'u1', groupId: '100', messageId: 'm-session-unique' }));
+    expect(isolated.llm.calls[0]?.sessionId).toBe('onebot:group:100:u1');
+    expect(isolated.delivered[0]?.scopeKey).toBe('qq:group:100');
+  });
+
+  it('LIVE-01h: uniqueSession 隔离发送者的账本与近期上下文，后续仍能召回自己的内容', async () => {
+    const h = await harness({ runnerConfig: { uniqueSession: true } });
+
+    h.llm.controller.reply = 'u1 的第一条回复';
+    await h.send(groupEvent({ senderId: 'u1', messageId: 'm-unique-u1-1', text: 'u1-marker-one' }));
+    h.llm.controller.reply = 'u2 的回复';
+    await h.send(groupEvent({ senderId: 'u2', messageId: 'm-unique-u2-1', text: 'u2-marker-two' }));
+
+    expect(h.llm.calls.map((call) => call.sessionId)).toEqual([
+      'onebot:group:100:u1',
+      'onebot:group:100:u2',
+    ]);
+    expect(JSON.stringify(h.llm.calls[1]!.messages)).not.toContain('u1-marker-one');
+    expect(JSON.stringify(h.llm.calls[1]!.messages)).not.toContain('u1 的第一条回复');
+    expect(h.delivered.map((item) => item.scopeKey)).toEqual(['qq:group:100', 'qq:group:100']);
+
+    expect(atomRows(h.db, 'qq:group:100:u1').map((atom) => atom.content)).toEqual([
+      'u1-marker-one',
+      'u1 的第一条回复',
+    ]);
+    expect(atomRows(h.db, 'qq:group:100:u2').map((atom) => atom.content)).toEqual([
+      'u2-marker-two',
+      'u2 的回复',
+    ]);
+
+    h.llm.controller.reply = 'u1 的后续回复';
+    await h.send(groupEvent({ senderId: 'u1', messageId: 'm-unique-u1-2', text: '还记得我的标记吗' }));
+
+    expect(h.llm.calls[2]?.sessionId).toBe('onebot:group:100:u1');
+    expect(JSON.stringify(h.llm.calls[2]!.messages)).toContain('u1-marker-one');
+    expect(JSON.stringify(h.llm.calls[2]!.messages)).toContain('u1 的第一条回复');
+    expect(JSON.stringify(h.llm.calls[2]!.messages)).not.toContain('u2-marker-two');
+    expect(h.delivered.at(-1)?.scopeKey).toBe('qq:group:100');
   });
 
   it('LIVE-01c: 真实 ext-webchat 插件 POST /send → ingress 主链 → 回复写入会话流', async () => {

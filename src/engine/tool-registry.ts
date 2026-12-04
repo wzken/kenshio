@@ -247,20 +247,14 @@ export class ToolRegistry {
   }
 
   findBySlash(command: string): EffectiveToolView | undefined {
-    const norm = normalizeSlash(command);
-    if (!norm) return undefined;
     for (const entry of this.entries) {
       const view = this.resolveView(entry);
       if (!view.enabled) continue;
-      if (view.slashCommand === norm || entry.slashConflictAlias === norm) {
+      if (view.slashCommand === command || entry.slashConflictAlias === command) {
         return view;
       }
     }
     return undefined;
-  }
-
-  hasRegisteredSlash(command: string): boolean {
-    return this.findBySlash(command) !== undefined;
   }
 
   selectForRequest(

@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PlatformManager, ResolvedForwardNode } from '../../src/contracts.ts';
-import { expandMessageReferences } from '../../src/engine/reference-context.ts';
+import {
+  DEFAULT_REFERENCE_LIMITS,
+  expandMessageReferences,
+} from '../../src/engine/reference-context.ts';
 
 function platformWith(overrides: {
   reply?: (id: string) => Promise<unknown>;
@@ -37,6 +40,30 @@ function cqJson(card: string): string {
 }
 
 describe('v2.1.1 reference-context expansion guards', () => {
+  it('exposes the AstrBot-aligned defaults and gates failure warnings', async () => {
+    expect(DEFAULT_REFERENCE_LIMITS).toMatchObject({
+      maxChainDepth: 4,
+      maxForwardDepth: 6,
+      maxForwardNodes: 32,
+      maxImages: 20,
+      warnOnActionFailure: false,
+    });
+
+    const platform = platformWith({ reply: async () => { throw new Error('get_msg 500'); } });
+    const log = { warn: vi.fn() };
+    await expandMessageReferences({ platform, adapterId: 'onebot', replyToId: 'bad', log });
+    expect(log.warn).not.toHaveBeenCalled();
+
+    await expandMessageReferences({
+      platform,
+      adapterId: 'onebot',
+      replyToId: 'bad',
+      log,
+      limits: { warnOnActionFailure: true },
+    });
+    expect(log.warn).toHaveBeenCalledOnce();
+  });
+
   it('does nothing when there is no reply/forward ID (zero network)', async () => {
     const platform = platformWith({});
     const text = await expandMessageReferences({ platform, adapterId: 'onebot' });
@@ -80,7 +107,12 @@ describe('v2.1.1 reference-context expansion guards', () => {
         return [{ senderName: 'C', text: '三层' }];
       },
     });
-    const text = await expandMessageReferences({ platform, adapterId: 'onebot', forwardIds: ['f1'] });
+    const text = await expandMessageReferences({
+      platform,
+      adapterId: 'onebot',
+      forwardIds: ['f1'],
+      limits: { maxForwardDepth: 2 },
+    });
     expect(calls).toEqual(['f1', 'f2']);
     expect(text.text).toContain('A：一层');
     expect(text.text).toContain('B：二层');
@@ -137,7 +169,7 @@ describe('v2.1.1 reference-context expansion guards', () => {
     expect(text.text).toContain('[引用消息不可用]');
   });
 
-  it('collects at most 3 images and resolves a single non-http reference through get_image', async () => {
+  it('uses the configured image cap and resolves a single non-http reference through get_image', async () => {
     const getImage = vi.fn(async () => ({ data: { url: 'https://img.example/resolved.png' } }));
     const platform = {
       resolveReplyMessage: vi.fn(async () => ({
@@ -161,6 +193,7 @@ describe('v2.1.1 reference-context expansion guards', () => {
     expect(result.images).toEqual([
       'https://img.example/2.png',
       'https://img.example/3.png',
+      'https://img.example/4.png',
       'https://img.example/resolved.png',
     ]);
   });

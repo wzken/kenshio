@@ -79,6 +79,7 @@ export type {
   WorkingMemoryFrame,
   WorkingMemoryAssembler,
   WorkingMemoryOptions,
+  Segment4PromptOptions,
   RecallPath,
   RecallQuery,
   RecallHit,
@@ -252,6 +253,7 @@ export interface LoggerService {
   setLevel(name: string, level: LogLevel | null): void;
   listLevels(): Record<string, LogLevel>;
   readonly defaultLevel: LogLevel;
+  updateConfig(config: Record<string, unknown>): void;
 }
 
 // ===== 契约版本 =====
@@ -744,6 +746,7 @@ export interface ApprovalService {
   /** 按会话读取策略：ask（默认）/ never（无人值守，一律拒绝） */
   effectivePolicy(sessionId?: string): ApprovalPolicy;
   setPolicy(sessionId: string, policy: ApprovalPolicy): void;
+  updateConfig(config: Record<string, unknown>): void;
 }
 
 // ===== 会话治理（核心策略，插件只配置）=====
@@ -788,6 +791,7 @@ export interface GovernanceService {
    * 计数由治理守卫在放行时递增；门控只读不写，确保同一条消息只被计一次。
    */
   counters?(input: { sessionId: string; scopeKey: ScopeKey; senderId?: string; now: number }): GovernanceCounters;
+  updateConfig(config: Record<string, unknown>): void;
 }
 
 export interface GovernanceCounters {
@@ -891,6 +895,7 @@ export interface JobService {
   cancel(id: string, reason?: string): boolean;
   /** 单一事件流：注册、增量输出与终态结算；返回取消订阅函数。 */
   subscribe(listener: (event: JobEvent) => void): () => void;
+  updateConfig(config: Record<string, unknown>): void;
 }
 
 // ===== 服务 =====
@@ -980,7 +985,7 @@ export interface PipelineService {
 
   // ---- v2 主线复用的控制面（不跑 LLM 主流程）----
   /** Match a registered human-only slash command before an adapter's ordinary turn queue. */
-  isSlashOnlyCommand(text: string): boolean;
+  isSlashOnlyCommand(text: string, chatType?: ChatType, isAtBot?: boolean): boolean;
   /**
    * 0-token 控制面：SafetyGate → 斜杠直通。
    * 返回 true 表示该事件已被消费（调用方不得再进状态图）。
@@ -1030,6 +1035,7 @@ export interface LlmService {
    * 未配置 `roles.asr` 时抛出可区分的 `AsrNotConfiguredError`，调用方按"可选能力未启用"降级。
    */
   transcribe(req: LlmTranscribeRequest): Promise<LlmTranscribeResult>;
+  updateConfig?(config: Record<string, unknown>): void;
 }
 export interface ModelInfoCapabilities {
   vision: boolean;
@@ -1366,58 +1372,55 @@ declare module '@deepseek-ai/cordis' {
 }
 
 // ===== 插件配置 Schema =====
-export type SchemaField =
+interface SchemaFieldCommon {
+  label: string;
+  help?: string;
+  group?: string;
+  /** 保存后必须重启对应模块才能安全生效。 */
+  requiresRestart?: boolean;
+  /** 前端配置表单默认折叠为高级项。 */
+  advanced?: boolean;
+}
+
+export type SchemaField = SchemaFieldCommon & (
   | {
       type: 'string' | 'textarea' | 'string[]';
-      label: string;
       default?: unknown;
-      help?: string;
       secret?: boolean;
-      group?: string;
     }
   | {
       type: 'number';
-      label: string;
       default?: number;
-      help?: string;
       slider?: { min: number; max: number; step?: number };
-      group?: string;
     }
-  | { type: 'boolean'; label: string; default?: boolean; help?: string; group?: string }
+  | { type: 'boolean'; default?: boolean }
   | {
       type: 'select';
-      label: string;
       options: string[];
       labels?: string[];
       default?: string;
       /** Default for a missing field in an existing saved config. */
       legacyDefault?: string;
-      help?: string;
-      group?: string;
     }
   | {
       type: 'model';
-      label: string;
       default?: ModelSlotValue;
       modelFilter?: { task?: ModelTaskRole; capability?: string };
-      help?: string;
-      group?: string;
     }
   | {
       type: 'persona';
-      label: string;
       default?: string;
-      help?: string;
-      group?: string;
     }
   | {
       type: 'scope';
-      label: string;
       multiple?: boolean;
       default?: string | string[];
-      help?: string;
-      group?: string;
-    };
+    }
+  | {
+      type: 'json';
+      default?: unknown;
+    }
+);
 export interface PluginConfigSchema {
   title: string;
   fields: Record<string, SchemaField>;

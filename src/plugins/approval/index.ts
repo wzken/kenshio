@@ -75,17 +75,23 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
   private readonly proposals = new Map<string, DeferredEntry>();
   /** WebUI 最近一次拉取待决策队列的时间；超过保鲜期即视为通道消失。 */
   private lastListPollAt = 0;
-  private readonly defaultTimeoutMs: number;
-  private readonly defaultPolicy: ApprovalPolicy;
+  private defaultTimeoutMs: number;
+  private defaultPolicy: ApprovalPolicy;
   private nextId = 1;
 
   constructor(ctx: Context, config: ApprovalPluginConfig = {}) {
     super(ctx, 'approval');
     this.ownerCtx = ctx;
-    this.defaultTimeoutMs = Math.min(
-      MAX_TIMEOUT_MS,
-      Math.max(1000, Math.floor(config.defaultTimeoutMs ?? DEFAULT_APPROVAL_TIMEOUT_MS)),
-    );
+    this.defaultTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS;
+    this.defaultPolicy = 'ask';
+    this.updateConfig(config as unknown as Record<string, unknown>);
+  }
+
+  updateConfig(config: Record<string, unknown>): void {
+    const timeout = Number(config.defaultTimeoutMs);
+    this.defaultTimeoutMs = Number.isFinite(timeout)
+      ? Math.min(MAX_TIMEOUT_MS, Math.max(1000, Math.floor(timeout)))
+      : DEFAULT_APPROVAL_TIMEOUT_MS;
     this.defaultPolicy = config.defaultPolicy === 'never' ? 'never' : 'ask';
   }
 

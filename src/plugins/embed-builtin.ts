@@ -39,11 +39,13 @@ export const schema: PluginConfigSchema = {
       type: 'string',
       label: 'HuggingFace 模型 ID',
       default: 'Xenova/bge-m3',
+      requiresRestart: true,
     },
     localModelDir: {
       type: 'string',
       label: '本地预置模型目录（留空按需下载至 data/models/）',
       default: '',
+      requiresRestart: true,
     },
   },
 };

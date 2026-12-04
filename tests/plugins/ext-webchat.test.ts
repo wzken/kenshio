@@ -75,11 +75,46 @@ describe('ext-webchat incremental session persistence', () => {
 
   const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
 
+  interface ParsedSseFrame {
+    event: string;
+    data: Record<string, unknown>;
+  }
+
+  function parseSseFrames(res: { frames: string[] }): ParsedSseFrame[] {
+    return res.frames.flatMap((frame) => {
+      const lines = frame.trim().split('\n');
+      const event = lines.find((line) => line.startsWith('event: '))?.slice('event: '.length);
+      const data = lines.find((line) => line.startsWith('data: '))?.slice('data: '.length);
+      if (!event || data === undefined) return [];
+      return [{ event, data: JSON.parse(data) as Record<string, unknown> }];
+    });
+  }
+
+  function activeTurnIds(res: { frames: string[] }): string[] {
+    return parseSseFrames(res)
+      .filter(({ event, data }) => event === 'state' && data.active === true)
+      .map(({ data }) => {
+        if (typeof data.turnId !== 'string') throw new Error('active state is missing turnId');
+        return data.turnId;
+      });
+  }
+
+  type AudioFixtureKind = 'webm' | 'ogg' | 'wav' | 'mp4' | 'mp3';
+
+  function audioFixture(kind: AudioFixtureKind): Buffer {
+    if (kind === 'webm') return Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x42, 0x86, 0x81, 0x01]);
+    if (kind === 'ogg') return Buffer.from('OggS\0\x02\0\0\0\0\0\0', 'latin1');
+    if (kind === 'wav') return Buffer.from('RIFF\x24\0\0\0WAVEfmt ', 'latin1');
+    if (kind === 'mp4') return Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from('ftypM4A ', 'latin1')]);
+    return Buffer.from('ID3\x04\0\0\0\0\0\0', 'latin1');
+  }
+
   async function setup(dir?: string, opts: {
     dispatch?: Context['ingress']['submit'];
     config?: Record<string, unknown>;
     pipelineConfig?: Record<string, unknown>;
     isSlashOnlyCommand?: Context['pipeline']['isSlashOnlyCommand'];
+    authDisabled?: boolean;
   } = {}): Promise<Harness> {
     const dataDir = dir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-webchat-'));
     if (!dir) cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
@@ -109,6 +144,7 @@ describe('ext-webchat incremental session persistence', () => {
       deliver: async () => {},
     } as never);
     ctx.provide('webui', {
+      isAuthDisabled: () => Boolean(opts.authDisabled),
       registerPage() { return () => {}; },
       registerRoute(_plugin: string, method: string, sub: string, handler: (req: any, res?: any) => any) {
         const key = `${method.toUpperCase()} ${sub}`;
@@ -388,27 +424,48 @@ describe('ext-webchat incremental session persistence', () => {
     const other = openSse(h.routes, 'private:other');
     const sending = h.routes.get('POST /send')!({ body: { sessionId, text: 'hello' } });
     await vi.waitFor(() => expect(signal).toBeDefined());
+    const firstActiveTurnIds = activeTurnIds(first.res);
+    const secondActiveTurnIds = activeTurnIds(second.res);
+    expect(firstActiveTurnIds).toHaveLength(1);
+    expect(secondActiveTurnIds).toEqual(firstActiveTurnIds);
+    const turnId = firstActiveTurnIds[0]!;
+    const firstFrames = parseSseFrames(first.res);
+    const activeIndex = firstFrames.findIndex(({ event, data }) => event === 'state' && data.active === true);
+    const userSavedIndex = firstFrames.findIndex(({ event, data }) =>
+      event === 'message_saved'
+      && typeof data.message === 'object'
+      && data.message !== null
+      && (data.message as { role?: unknown }).role === 'user');
+    expect(activeIndex).toBeGreaterThanOrEqual(0);
+    expect(activeIndex).toBeLessThan(userSavedIndex);
     const abort = h.routes.get('POST /sessions/:id/abort')!;
-    expect(abort({ params: { id: sessionId } })).toEqual({ ok: true, aborted: true });
+    expect(abort({ params: { id: sessionId }, body: { turnId } })).toEqual({ ok: true, aborted: true });
     expect(signal!.aborted).toBe(true);
-    expect(abort({ params: { id: sessionId } })).toEqual({ ok: true, aborted: false });
+    expect(abort({ params: { id: sessionId }, body: { turnId } })).toEqual({ ok: true, aborted: false });
+    const afterAbort = openSse(h.routes, sessionId);
+    expect(parseSseFrames(afterAbort.res).map(({ event }) => event)).toEqual(['ready', 'state']);
+    expect(parseSseFrames(afterAbort.res)[1]!.data).toEqual({ sessionId, active: false });
+    expect(afterAbort.res.frames.join('')).not.toContain('event: resume');
     release();
     expect(await sending).toMatchObject({ ok: false, error: '本轮已中止。', replies: [] });
     for (const client of [first, second]) {
       const terminal = client.res.frames.filter((frame) => frame.startsWith('event: done'));
-      expect(terminal).toEqual([`event: done\ndata: ${JSON.stringify({ sessionId, aborted: true })}\n\n`]);
+      expect(terminal).toEqual([`event: done\ndata: ${JSON.stringify({ sessionId, aborted: true, turnId })}\n\n`]);
       expect(client.res.frames.join('')).not.toContain('late');
       expect(client.res.frames.join('')).not.toContain('event: failed');
     }
     expect(other.res.frames.join('')).not.toContain('event: done');
-    for (const client of [first, second, other]) client.close();
-    await Promise.all([first.pending, second.pending, other.pending]);
+    for (const client of [first, second, other, afterAbort]) client.close();
+    await Promise.all([first.pending, second.pending, other.pending, afterAbort.pending]);
   });
 
   it('returns aborted false without an active turn and cleans up completed turns', async () => {
     const h = await setup();
     const sessionId = 'private:idle';
-    const abort = () => h.routes.get('POST /sessions/:id/abort')!({ params: { id: sessionId } });
+    const abort = () => h.routes.get('POST /sessions/:id/abort')!({
+      params: { id: sessionId },
+      body: { turnId: 'stale-turn' },
+    });
     expect(abort()).toEqual({ ok: true, aborted: false });
     await h.routes.get('POST /send')!({ body: { sessionId, text: 'hello' } });
     expect(abort()).toEqual({ ok: true, aborted: false });
@@ -440,7 +497,8 @@ describe('ext-webchat incremental session persistence', () => {
       expect(stream.res.frames.filter((frame) => frame.startsWith('event: done'))).toHaveLength(0);
       expect(stream.res.frames.join('')).not.toContain('request-only reason');
       const abort = h.routes.get('POST /sessions/:id/abort')!;
-      expect(abort({ params: { id: sessionId } })).toEqual({ ok: true, aborted: true });
+      const turnId = activeTurnIds(stream.res).at(-1)!;
+      expect(abort({ params: { id: sessionId }, body: { turnId } })).toEqual({ ok: true, aborted: true });
       expect(signal?.aborted).toBe(true);
       expect(await first).toMatchObject({ ok: false, error: '本轮已中止。' });
       expect(stream.res.frames.filter((frame) => frame.startsWith('event: done'))).toHaveLength(1);
@@ -459,22 +517,84 @@ describe('ext-webchat incremental session persistence', () => {
       return { kind: 'handled' };
     } });
     const sessionId = 'private:next';
+    const stream = openSse(h.routes, sessionId);
     const send = () => h.routes.get('POST /send')!({ body: { sessionId, text: 'hello' } });
-    const abort = () => h.routes.get('POST /sessions/:id/abort')!({ params: { id: sessionId } });
+    const abort = (turnId: string) => h.routes.get('POST /sessions/:id/abort')!({
+      params: { id: sessionId },
+      body: { turnId },
+    });
     const first = send();
     await vi.waitFor(() => expect(signals).toHaveLength(1));
+    const firstTurnId = activeTurnIds(stream.res).at(-1)!;
     expect(await send()).toMatchObject({ ok: false });
     expect(signals).toHaveLength(1);
-    expect(abort().aborted).toBe(true);
+    expect(abort(firstTurnId).aborted).toBe(true);
     const second = send();
     await vi.waitFor(() => expect(signals).toHaveLength(2));
+    const secondTurnId = activeTurnIds(stream.res).at(-1)!;
+    expect(abort(firstTurnId).aborted).toBe(false);
+    expect(signals[1].aborted).toBe(false);
     releases[0]();
     await first;
     expect(signals[1].aborted).toBe(false);
-    expect(abort().aborted).toBe(true);
+    expect(abort(secondTurnId).aborted).toBe(true);
     expect(signals[1].aborted).toBe(true);
     releases[1]();
     await second;
+    stream.close();
+    await stream.pending;
+  });
+
+  it('keeps a late terminal from an aborted turn out of the next turn', async () => {
+    let releaseFirst = () => {};
+    const firstHeld = new Promise<void>((resolve) => { releaseFirst = resolve; });
+    const signals: AbortSignal[] = [];
+    const h = await setup(undefined, { dispatch: async (event, signal) => {
+      signals.push(signal!);
+      if (signals.length === 1) {
+        await firstHeld;
+        event.onProgress?.({ kind: 'delta', text: 'late first delta' });
+        await event.reply('late first reply');
+        throw new Error('late first failure');
+      }
+      event.onProgress?.({ kind: 'delta', text: 'second delta' });
+      await event.reply('second reply');
+      return { kind: 'handled' };
+    } });
+    const sessionId = 'private:late-terminal';
+    const stream = openSse(h.routes, sessionId);
+    const send = (text: string) => h.routes.get('POST /send')!({ body: { sessionId, text } });
+
+    const first = send('first');
+    await vi.waitFor(() => expect(signals).toHaveLength(1));
+    const firstTurnId = activeTurnIds(stream.res).at(-1)!;
+    expect(h.routes.get('POST /sessions/:id/abort')!({
+      params: { id: sessionId },
+      body: { turnId: firstTurnId },
+    })).toEqual({
+      ok: true,
+      aborted: true,
+    });
+
+    const second = send('second');
+    await vi.waitFor(() => expect(signals).toHaveLength(2));
+    await second;
+    const secondTurnId = activeTurnIds(stream.res).at(-1)!;
+    expect(secondTurnId).not.toBe(firstTurnId);
+
+    releaseFirst();
+    expect(await first).toMatchObject({ ok: false, error: '本轮已中止。', replies: [] });
+    await flush();
+
+    const terminal = parseSseFrames(stream.res).filter(({ event }) => event === 'done' || event === 'failed');
+    expect(terminal).toEqual([
+      { event: 'done', data: { sessionId, aborted: true, turnId: firstTurnId } },
+      { event: 'done', data: { sessionId, replyCount: 1, turnId: secondTurnId } },
+    ]);
+    expect(stream.res.frames.join('')).not.toContain('late first');
+
+    stream.close();
+    await stream.pending;
   });
 
   it.each(['delete', 'dispose'] as const)('aborts in-flight turns on session %s', async (action) => {
@@ -542,6 +662,45 @@ describe('ext-webchat incremental session persistence', () => {
     await sse.pending;
   });
 
+  it('announces a new turn to already-connected clients before progress frames', async () => {
+    const h = await setup(undefined, {
+      dispatch: async (event) => {
+        event.onProgress?.({ kind: 'delta', text: 'streaming text' });
+        await event.reply('final reply');
+        return { kind: 'handled' };
+      },
+    });
+    const sessionId = 'private:live-state';
+    const sse = openSse(h.routes, sessionId);
+    await flush();
+    sse.res.frames.length = 0;
+
+    const post = await h.routes.get('POST /send')!({ body: { sessionId, text: 'hi' } }, {});
+    expect(post).toMatchObject({ ok: true, replies: [{ text: 'final reply' }] });
+    await flush();
+
+    const frames = parseSseFrames(sse.res);
+    const stateIndex = frames.findIndex(({ event, data }) => event === 'state' && data.active === true);
+    const deltaIndex = frames.findIndex(({ event }) => event === 'delta');
+    expect(stateIndex).toBeGreaterThanOrEqual(0);
+    expect(deltaIndex).toBeGreaterThan(stateIndex);
+    const state = frames[stateIndex]!;
+    const turnId = state.data.turnId;
+    expect(turnId).toEqual(expect.any(String));
+    expect(frames[deltaIndex]!.data).toMatchObject({
+      sessionId,
+      turnId,
+      text: 'streaming text',
+      seq: 1,
+    });
+    expect(frames.filter(({ event }) => event === 'done')).toEqual([
+      { event: 'done', data: { sessionId, replyCount: 1, turnId } },
+    ]);
+
+    sse.close();
+    await sse.pending;
+  });
+
   it.each([
     { label: 'ingress rejection', receipt: { kind: 'rejected', reason: 'internal-detail' }, error: '消息未被接收，请稍后重试。' },
     { label: 'actor failure', receipt: { kind: 'turn', result: { ids: [], status: 'failed', error: 'internal-detail', startedAt: 0, finishedAt: 1 } }, error: '本轮执行失败，请稍后重试。' },
@@ -567,15 +726,16 @@ describe('ext-webchat incremental session persistence', () => {
     expect(post).toMatchObject({ ok: error === undefined, sessionId, message: { role: 'user', text: 'hi' } });
     expect(post.error).toBe(error);
     expect(post.replies).toHaveLength(saveReply ? 1 : 0);
-    const frames = sse.res.frames.map((frame) => {
-      const [event, data] = frame.trim().split('\n');
-      return { event: event!.slice('event: '.length), data: JSON.parse(data!.slice('data: '.length)) };
-    });
+    const frames = parseSseFrames(sse.res);
+    const active = frames.find(({ event, data }) => event === 'state' && data.active === true);
+    expect(active).toBeTruthy();
+    const turnId = active!.data.turnId;
+    expect(turnId).toEqual(expect.any(String));
     const saved = [post.message, ...post.replies];
     expect(frames.filter(({ event }) => event === 'message_saved').map(({ data }) => data.message)).toEqual(saved);
     expect(frames.filter(({ event }) => event === 'done' || event === 'failed')).toEqual([
-      error ? { event: 'failed', data: { sessionId, message: error } }
-        : { event: 'done', data: { sessionId, replyCount: post.replies.length } },
+      error ? { event: 'failed', data: { sessionId, message: error, turnId } }
+        : { event: 'done', data: { sessionId, replyCount: post.replies.length, turnId } },
     ]);
     expect(JSON.stringify(post)).not.toContain('internal-detail');
     expect(h.routes.get('GET /sessions')!({}, {}).sessions[0].messages).toEqual(saved);
@@ -609,6 +769,14 @@ describe('ext-webchat incremental session persistence', () => {
     let frames = sse.res.frames.join('');
     expect(frames.indexOf('event: reply')).toBeGreaterThanOrEqual(0);
     expect(frames.indexOf('event: message_saved')).toBeGreaterThan(frames.indexOf('event: reply'));
+    const proactiveSaved = sse.res.frames
+      .filter((frame) => frame.startsWith('event: message_saved'))
+      .map((frame) => JSON.parse(frame.split('\n')[1]!.slice('data: '.length)) as {
+        turnId?: string;
+        message: { text: string };
+      })
+      .find(({ message }) => message.text === '主动消息也要离线可见');
+    expect(proactiveSaved?.turnId).toBeUndefined();
 
     sse.res.frames.length = 0;
     const sendRoute = h.routes.get('POST /send')!;
@@ -691,9 +859,14 @@ describe('ext-webchat incremental session persistence', () => {
   });
 
   it('returns the same saved adapter reply through SSE, POST, and refreshed history', async () => {
+    let savedReply = () => {};
+    const replySaved = new Promise<void>((resolve) => { savedReply = resolve; });
+    let releaseReply = () => {};
+    const replyHeld = new Promise<void>((resolve) => { releaseReply = resolve; });
     const h = await setup(undefined, { pipelineConfig: { displayReasoningText: true }, dispatch: async (event) => {
       event.onProgress?.({ kind: 'reasoning', text: 'step 1. ' });
       event.onProgress?.({ kind: 'reasoning', text: 'step 2.' });
+      event.onProgress?.({ kind: 'delta', text: 'stream draft' });
       const req = {
         event: { ...event },
         decision: { decidedBy: {} },
@@ -708,18 +881,38 @@ describe('ext-webchat incremental session persistence', () => {
       const annotated = await attach!(req, reply, meta) as typeof reply;
       await h.send(event.sessionId, 'unrelated proactive delivery');
       await h.send(event.sessionId, annotated);
+      savedReply();
+      await replyHeld;
       return { kind: 'handled' };
     } });
     const sessionId = 'private:telemetry';
     const sse = openSse(h.routes, sessionId);
-    const post = await h.routes.get('POST /send')!({ body: { sessionId, text: 'hi' } }, {});
-    sse.close();
-    await sse.pending;
-    const saved = sse.res.frames.filter((frame) => frame.startsWith('event: message_saved\n'))
-      .map((frame) => JSON.parse(frame.split('\n')[1]!.slice('data: '.length)).message);
+    const sending = h.routes.get('POST /send')!({ body: { sessionId, text: 'hi' } }, {});
+    await replySaved;
+    const resumed = openSse(h.routes, sessionId);
+    await flush();
+    const resumedFrames = resumed.res.frames.map((frame) => {
+      const [event, data] = frame.trim().split('\n');
+      return { event: event!.slice('event: '.length), data: JSON.parse(data!.slice('data: '.length)) };
+    });
+    expect(resumedFrames[1]).toMatchObject({
+      event: 'resume',
+      data: { active: true, text: '', reasoning: 'step 1. step 2.', turnId: expect.any(String) },
+    });
+    releaseReply();
+    const post = await sending;
+    const savedFrames = sse.res.frames.filter((frame) => frame.startsWith('event: message_saved\n'))
+      .map((frame) => JSON.parse(frame.split('\n')[1]!.slice('data: '.length)) as {
+        turnId?: string;
+        message: Record<string, unknown>;
+      });
+    const saved = savedFrames.map(({ message }) => message);
     expect(saved[0]).toEqual(post.message);
     expect(saved[1].reasoning).toBeUndefined();
     expect(saved[2]).toEqual(post.replies[0]);
+    expect(savedFrames[0].turnId).toBeUndefined();
+    expect(savedFrames[1].turnId).toBeUndefined();
+    expect(savedFrames[2].turnId).toBe(resumedFrames[1]!.data.turnId);
     expect(post.replies).toHaveLength(1);
     expect(post.replies[0].reasoning).toBe('step 1. step 2.');
     expect(post.replies[0].telemetry).toMatchObject({
@@ -727,6 +920,8 @@ describe('ext-webchat incremental session persistence', () => {
       cachedTokens: 700, completionTokens: 80, cacheHitRate: 0.7,
     });
     expect(post.replies[0].telemetry.tools).toContain('weather_query');
+    for (const stream of [sse, resumed]) stream.close();
+    await Promise.all([sse.pending, resumed.pending]);
     await h.ctx.root.fiber.dispose();
     const fresh = await setup(h.dir, { pipelineConfig: { displayReasoningText: true } });
     const listed = fresh.routes.get('GET /sessions')!({}, {});
@@ -963,6 +1158,290 @@ describe('ext-webchat incremental session persistence', () => {
     expect(String(rejected.error)).toContain('仅支持');
   });
 
+  it('replays the active turn only to a reconnecting SSE client and stops replay after done', async () => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let progressEmitted = false;
+    const h = await setup(undefined, {
+      pipelineConfig: { displayReasoningText: true },
+      dispatch: async (event) => {
+        event.onProgress?.({ kind: 'reasoning', text: '先分析问题。' });
+        event.onProgress?.({ kind: 'tool_start', tool: 'workspace_exec' });
+        event.onProgress?.({ kind: 'delta', text: '正在生成' });
+        progressEmitted = true;
+        await held;
+        event.onProgress?.({ kind: 'tool_end', tool: 'workspace_exec' });
+        event.onProgress?.({ kind: 'delta', text: '完整回复' });
+        await event.reply('正在生成完整回复');
+        return { kind: 'handled' };
+      },
+    });
+    const sessionId = 'private:resume';
+    const first = openSse(h.routes, sessionId);
+    const sending = h.routes.get('POST /send')!({ body: { sessionId, text: '开始' } }, {});
+    await vi.waitFor(() => expect(progressEmitted).toBe(true));
+    await flush();
+
+    const resumed = openSse(h.routes, sessionId);
+    const resumedFrames = resumed.res.frames.map((frame) => {
+      const [event, data] = frame.trim().split('\n');
+      return { event: event!.slice('event: '.length), data: JSON.parse(data!.slice('data: '.length)) };
+    });
+    expect(resumedFrames.map(({ event }) => event)).toEqual(['ready', 'resume']);
+    expect(resumedFrames[1]!.data).toMatchObject({
+      sessionId,
+      active: true,
+      text: '正在生成',
+      reasoning: '先分析问题。',
+      tools: ['workspace_exec'],
+    });
+    expect(resumedFrames[1]!.data.turnId).toEqual(expect.any(String));
+    const activeTurnId = resumedFrames[1]!.data.turnId as string;
+    expect(resumedFrames[0]!.data.turnId).toBe(activeTurnId);
+    expect(resumedFrames[1]!.data.startedAt).toEqual(expect.any(Number));
+    expect(resumedFrames[1]!.data.elapsedMs).toEqual(expect.any(Number));
+    expect(resumedFrames[1]!.data.seq).toBeGreaterThanOrEqual(3);
+    expect(first.res.frames.join('')).not.toContain('event: resume');
+    expect(activeTurnIds(first.res)).toEqual([activeTurnId]);
+
+    release();
+    expect(await sending).toMatchObject({ ok: true });
+    await flush();
+    const liveFrames = resumed.res.frames.join('');
+    expect(liveFrames).toContain('event: delta');
+    expect(liveFrames).toContain('完整回复');
+    expect(liveFrames).toContain('event: done');
+    const assistantSaved = resumed.res.frames
+      .filter((frame) => frame.startsWith('event: message_saved'))
+      .map((frame) => JSON.parse(frame.split('\n')[1]!.slice('data: '.length)) as {
+        turnId?: string;
+        message: { role: string };
+      })
+      .find(({ message }) => message.role === 'assistant');
+    expect(assistantSaved).toMatchObject({ turnId: activeTurnId, message: { role: 'assistant' } });
+
+    const afterDone = openSse(h.routes, sessionId);
+    const afterDoneFrames = parseSseFrames(afterDone.res);
+    expect(afterDoneFrames.map(({ event }) => event)).toEqual(['ready', 'state']);
+    expect(afterDoneFrames[0]!.data.turnId).toBeUndefined();
+    expect(afterDoneFrames[1]!.data).toEqual({ sessionId, active: false });
+
+    for (const stream of [first, resumed, afterDone]) stream.close();
+    await Promise.all([first.pending, resumed.pending, afterDone.pending]);
+  });
+
+  it('filters suppressed reasoning and tool details out of a resumed snapshot', async () => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let progressEmitted = false;
+    const liveConfig: Record<string, unknown> = {
+      displayReasoningText: true,
+      showToolUseStatus: true,
+    };
+    const h = await setup(undefined, {
+      pipelineConfig: liveConfig,
+      dispatch: async (event) => {
+        event.onProgress?.({ kind: 'reasoning', text: '暂存思考' });
+        event.onProgress?.({ kind: 'tool_start', tool: 'workspace_exec' });
+        event.onProgress?.({ kind: 'delta', text: '处理中' });
+        progressEmitted = true;
+        await held;
+        return { kind: 'handled' };
+      },
+    });
+    const sessionId = 'private:resume-filter';
+    const sending = h.routes.get('POST /send')!({ body: { sessionId, text: '开始' } }, {});
+    await vi.waitFor(() => expect(progressEmitted).toBe(true));
+
+    liveConfig.displayReasoningText = false;
+    liveConfig.showToolUseStatus = false;
+    const stream = openSse(h.routes, sessionId);
+    const resumeFrame = stream.res.frames.find((frame) => frame.startsWith('event: resume'));
+    expect(resumeFrame).toBeTruthy();
+    const resume = JSON.parse(resumeFrame!.split('\n')[1]!.slice('data: '.length)) as {
+      reasoning: string;
+      tools: string[];
+    };
+    expect(resume.reasoning).toBe('');
+    expect(resume.tools).toEqual([]);
+
+    release();
+    await sending;
+    stream.close();
+    await stream.pending;
+  });
+
+  it.each([
+    {
+      label: 'browser WebM with codecs parameters',
+      kind: 'webm',
+      mime: 'audio/webm',
+      dataMime: 'audio/webm;codecs=opus',
+      filename: 'voice clip.webm',
+      expectedFilename: 'voice_clip.webm',
+    },
+    {
+      label: 'Ogg with codecs parameters',
+      kind: 'ogg',
+      mime: 'audio/ogg',
+      dataMime: 'audio/ogg;codecs=opus',
+      expectedFilename: 'recording.ogg',
+    },
+    {
+      label: 'WAV',
+      kind: 'wav',
+      mime: 'audio/wav',
+      dataMime: 'audio/wav',
+      expectedFilename: 'recording.wav',
+    },
+    {
+      label: 'MP4',
+      kind: 'mp4',
+      mime: 'audio/mp4',
+      dataMime: 'audio/mp4',
+      expectedFilename: 'recording.m4a',
+    },
+    {
+      label: 'M4A',
+      kind: 'mp4',
+      mime: 'audio/x-m4a',
+      dataMime: 'audio/x-m4a',
+      expectedFilename: 'recording.m4a',
+    },
+    {
+      label: 'MP3',
+      kind: 'mp3',
+      mime: 'audio/mpeg',
+      dataMime: 'audio/mpeg',
+      expectedFilename: 'recording.mp3',
+    },
+  ] satisfies Array<{
+    label: string;
+    kind: AudioFixtureKind;
+    mime: string;
+    dataMime: string;
+    filename?: string;
+    expectedFilename: string;
+  }>)('transcribes valid $label recordings and returns the draft text', async ({
+    kind,
+    mime,
+    dataMime,
+    filename,
+    expectedFilename,
+  }) => {
+    const h = await setup();
+    const bytes = audioFixture(kind);
+    const transcribe = vi.fn(async (_request: {
+      audio: Uint8Array;
+      mimeType: string;
+      filename: string;
+      timeoutMs: number;
+    }) => ({
+      text: '帮我把这段录音整理成待办',
+      language: 'zh',
+      model: 'asr/default',
+    }));
+    h.ctx.provide('llm', { transcribe } as never);
+    const result = await h.routes.get('POST /transcribe')!({
+      body: {
+        audio: `data:${dataMime};base64,${bytes.toString('base64')}`,
+        ...(filename ? { filename } : {}),
+      },
+    }, {});
+
+    expect(result).toMatchObject({
+      ok: true,
+      text: '帮我把这段录音整理成待办',
+      language: 'zh',
+      model: 'asr/default',
+    });
+    expect(transcribe).toHaveBeenCalledWith({
+      audio: expect.any(Uint8Array),
+      mimeType: mime,
+      filename: expectedFilename,
+      timeoutMs: 60_000,
+    });
+    const request = transcribe.mock.calls[0]![0];
+    expect(Buffer.from(request.audio)).toEqual(bytes);
+  });
+
+  it.each([
+    { label: 'WebM bytes declared as Ogg', kind: 'webm', dataMime: 'audio/ogg', filename: 'voice.ogg' },
+    { label: 'Ogg bytes declared as WebM', kind: 'ogg', dataMime: 'audio/webm', filename: 'voice.webm' },
+    { label: 'WAV bytes declared as MP4', kind: 'wav', dataMime: 'audio/mp4', filename: 'voice.m4a' },
+    { label: 'MP4 bytes declared as WAV', kind: 'mp4', dataMime: 'audio/wav', filename: 'voice.wav' },
+    { label: 'MP3 bytes declared as Ogg', kind: 'mp3', dataMime: 'audio/ogg', filename: 'voice.ogg' },
+  ] satisfies Array<{ label: string; kind: AudioFixtureKind; dataMime: string; filename: string }>)(
+    'rejects $label before calling ASR',
+    async ({ kind, dataMime, filename }) => {
+      const h = await setup();
+      const transcribe = vi.fn();
+      h.ctx.provide('llm', { transcribe } as never);
+      const bytes = audioFixture(kind);
+      const result = await h.routes.get('POST /transcribe')!({
+        body: {
+          audio: `data:${dataMime};base64,${bytes.toString('base64')}`,
+          filename,
+        },
+      }, {});
+      expect(result).toEqual({ ok: false, error: '录音格式不正确，请重新录制。' });
+      expect(transcribe).not.toHaveBeenCalled();
+    },
+  );
+
+  it('returns friendly ASR configuration guidance without leaking upstream errors', async () => {
+    const h = await setup();
+    h.ctx.provide('llm', {
+      transcribe: vi.fn(async () => {
+        throw Object.assign(new Error('upstream secret sk-test-key'), {
+          code: 'ERR_LLM_ASR_NOT_CONFIGURED',
+        });
+      }),
+    } as never);
+    const bytes = audioFixture('wav');
+    const result = await h.routes.get('POST /transcribe')!({
+      body: { audio: `data:audio/wav;base64,${bytes.toString('base64')}` },
+    }, {});
+    expect(result).toMatchObject({ ok: false });
+    expect(String(result.error)).toContain('语音转写尚未配置');
+    expect(String(result.error)).not.toMatch(/sk-test-key|upstream secret/i);
+  });
+
+  it('returns the same friendly guidance when the llm service is absent', async () => {
+    const h = await setup();
+    const bytes = audioFixture('wav');
+    const result = await h.routes.get('POST /transcribe')!({
+      body: { audio: `data:audio/wav;base64,${bytes.toString('base64')}` },
+    }, {});
+    expect(result).toMatchObject({ ok: false });
+    expect(String(result.error)).toContain('语音转写尚未配置');
+  });
+
+  it('rejects oversized recordings before calling ASR', async () => {
+    const h = await setup();
+    const transcribe = vi.fn();
+    h.ctx.provide('llm', { transcribe } as never);
+    const oversized = Buffer.alloc(5 * 1024 * 1024 + 1);
+    const result = await h.routes.get('POST /transcribe')!({
+      body: { audio: `data:audio/ogg;base64,${oversized.toString('base64')}` },
+    }, {});
+    expect(result).toMatchObject({ ok: false });
+    expect(String(result.error)).toContain('5MB');
+    expect(transcribe).not.toHaveBeenCalled();
+  });
+
+  it('rejects transcription when WebUI runs without authentication', async () => {
+    const h = await setup(undefined, { authDisabled: true });
+    const transcribe = vi.fn();
+    h.ctx.provide('llm', { transcribe } as never);
+    const result = await h.routes.get('POST /transcribe')!({
+      body: { audio: `data:audio/mpeg;base64,${Buffer.from('voice').toString('base64')}` },
+    }, {});
+    expect(result).toMatchObject({ ok: false });
+    expect(String(result.error)).toContain('无鉴权模式');
+    expect(transcribe).not.toHaveBeenCalled();
+  });
+
 });
 
 /**
@@ -1006,10 +1485,74 @@ describe('WebChatView live-render wiring (static gate)', () => {
   it('keeps the draft stream across unrelated saved messages and merges the failed POST receipt', () => {
     const savedHandler = source.match(/if \(event === 'message_saved'\) \{[\s\S]*?\n        \}/)?.[0];
     expect(savedHandler).toContain('mergeSavedMessages');
-    expect(savedHandler).toContain("if (saved.role === 'assistant') setStreaming(EMPTY_STREAM)");
-    expect(source).toContain("if (event === 'done' || event === 'failed') setStreaming(EMPTY_STREAM)");
+    expect(savedHandler).toContain('payload.turnId');
+    expect(savedHandler).toContain('setStreaming(EMPTY_STREAM)');
+    expect(savedHandler).not.toContain('setSending(false)');
+    expect(source).toMatch(/if \(event === 'done' \|\| event === 'failed'\) \{[\s\S]*setSending\(false\)[\s\S]*setStreaming\(EMPTY_STREAM\)/);
     const sendHandler = source.slice(source.indexOf('  const send = async'), source.indexOf('  const activeSession ='));
     expect(sendHandler).toMatch(/mergeSavedMessages\(current, saved\)[\s\S]*if \(!data\.ok\)/);
+  });
+
+  it('resumes an active turn snapshot and ignores duplicate stream sequence numbers', () => {
+    expect(source).toContain("if (event === 'resume' || event === 'state')");
+    expect(source).toContain('streamSeqRef.current');
+    expect(source).toContain('if (seq <= streamSeqRef.current) return');
+    expect(source).toContain('setStartedAt(startedAt)');
+    expect(source).toContain('setSending(true)');
+    expect(source).toContain('while (!ac.signal.aborted)');
+    expect(source).toContain('reconnectAttempt += 1');
+    expect(source).toContain('function abortableDelay');
+    expect(source).toContain('function waitForReadyOrAbort');
+    expect(source).toContain('return waitForReadyOrAbort(ready, ac.signal, 2500)');
+    const readyHandler = source.match(/if \(event === 'ready'\) \{[\s\S]*?\n        \}/)?.[0];
+    expect(readyHandler).toContain('resolveReady(true)');
+    expect(readyHandler).toContain('void loadSessions(sessionId)');
+    expect(readyHandler).not.toContain('reconnected');
+  });
+
+  it('ties abort and terminal handling to the active session and turn', () => {
+    const abortHandler = source.slice(
+      source.indexOf('  const abortActiveTurn = async'),
+      source.indexOf('  const confirmDeleteSession = async'),
+    );
+    expect(abortHandler).toContain('const turnId = streamTurnRef.current');
+    expect(abortHandler).toContain('if (!sid || !turnId || aborting) return');
+    expect(abortHandler).toContain('{ turnId }');
+    expect(abortHandler).toContain('if (result.aborted !== true)');
+    expect(abortHandler).toContain('if (activeIdRef.current !== sid) return');
+    expect(abortHandler).toContain('if (turnId ? streamTurnRef.current !== turnId : Boolean(streamTurnRef.current)) return');
+    expect(abortHandler).toContain('if (activeIdRef.current === sid) setAborting(false)');
+    expect(source).toMatch(
+      /if \(event === 'done' \|\| event === 'failed'\) \{[\s\S]*if \(streamTurnRef\.current && turnId !== streamTurnRef\.current\) return/,
+    );
+    expect(source).toContain("if (payload.active === false)");
+    expect(source).toContain('disabled={aborting || !streamTurnRef.current}');
+  });
+
+  it('keeps live turn state across selected-session clicks and cross-session POST completions', () => {
+    expect(source).toContain('if (session.id === activeIdRef.current) return;');
+    expect(source).toContain('sendInFlightRef.current.has(sessionId)');
+    expect(source).toContain('sendInFlightRef.current.has(targetSessionId)');
+    expect(source).toMatch(
+      /sendInFlightRef\.current\.delete\(targetSessionId\);\s+if \(activeIdRef\.current !== targetSessionId\) return;/,
+    );
+  });
+
+  it('records microphone audio, transcribes it, and fills the draft without sending', () => {
+    expect(source).toContain('navigator.mediaDevices.getUserMedia');
+    expect(source).toContain('new MediaRecorder');
+    expect(source).toContain('/transcribe');
+    expect(source).toContain('setDraft((current)');
+    expect(source).toContain('getTracks().forEach((track) => track.stop())');
+    expect(source).toContain('recordingCancelledRef.current = true');
+  });
+
+  it('uses one mutually exclusive right-panel state and only opens artifacts when available', () => {
+    expect(source).toContain("type WebChatPanel = 'artifacts' | 'plugin' | null");
+    expect(source).toContain("const [activePanel, setActivePanel] = React.useState<WebChatPanel>(null)");
+    expect(source).not.toContain('drawerOpen');
+    expect(source).toContain("setActivePanel('artifacts')");
+    expect(source).toContain("open={activePanel === 'artifacts'}");
   });
 
 });

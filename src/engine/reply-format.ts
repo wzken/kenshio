@@ -1,4 +1,5 @@
 import type { ReplyContent, RichMessageParts } from '../contracts.ts';
+import type { ReferenceLimits } from './reference-context.ts';
 import { createDeadline, raceWithSignal, timeoutOf } from './timeout.ts';
 
 /**
@@ -27,8 +28,8 @@ export interface PipelineRuntimeConfig {
   wakePrefixes: readonly string[];
   /** 选填，接在唤醒前缀后才能发起普通聊天。 */
   chatWakePrefix: string;
-  /** 开启后私聊（含网页私聊）免填额外聊天唤醒前缀。 */
-  privateBypassChatWakePrefix: boolean;
+  /** 私聊和网页私聊是否要求唤醒前缀。 */
+  privateWakePrefixRequired: boolean;
   /** 群聊中无需 @ 即可唤醒 Bot 的名字/短语。 */
   wakeWords: readonly string[];
   /** 群聊唤醒冷却（毫秒，0 = 关闭）。 */
@@ -39,7 +40,30 @@ export interface PipelineRuntimeConfig {
   replyWithMention: boolean;
   displayReasoningText: boolean;
   showToolUseStatus: boolean;
+  /** 工具结束后向前端附带脱敏、截断后的结果摘要。 */
+  showToolCallResult: boolean;
   emptyReplyFallback: string;
+  /** 群聊中是否忽略 @全体成员 唤醒。 */
+  ignoreAtAll: boolean;
+  /** 群聊内部会话是否按 platform:group:groupId:userId 隔离。 */
+  uniqueSession: boolean;
+  /** 群聊空 @Bot 后是否开启同发送者接续窗口。 */
+  emptyMentionWaiting: boolean;
+  /** 空 @Bot 建立等待窗口时是否发送一条等待提示。 */
+  emptyMentionWaitingNeedReply: boolean;
+  /** 出站正文是否复用同一份 blockedWords 策略。 */
+  alsoUseInResponse: boolean;
+  /** 引用/合并转发展开护栏。 */
+  reference: ReferenceLimits;
+  /** Segment 4 当前刺激的裁剪选项；S1 永远不会读取这些字段。 */
+  segment4: Segment4RuntimeConfig;
+}
+
+export interface Segment4RuntimeConfig {
+  datetimeSystemPrompt: boolean;
+  identifier: boolean;
+  groupNameDisplay: boolean;
+  promptPrefix: string;
 }
 
 export interface StageTimer {

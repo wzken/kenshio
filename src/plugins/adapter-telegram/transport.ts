@@ -61,7 +61,7 @@ interface TelegramPollCallbacks {
   onUpdateError?: (error: TelegramTransportError) => void;
 }
 
-type TelegramSendMethod = 'sendMessage' | 'sendPhoto';
+type TelegramSendMethod = 'sendMessage' | 'sendPhoto' | 'setMessageReaction';
 type TelegramMethod = 'getMe' | 'getUpdates' | 'getFile' | TelegramSendMethod;
 type TelegramPayload = Record<string, unknown> | FormData;
 
@@ -118,6 +118,16 @@ function positiveInteger(value: number | undefined, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
 }
 
+export function telegramTransportTiming(options: Partial<TelegramTransportOptions>) {
+  return {
+    requestTimeoutMs: positiveInteger(options.requestTimeoutMs, 10_000),
+    pollTimeoutSec: Math.min(50, Math.max(5, positiveInteger(options.pollTimeoutSec, 25))),
+    retryBaseMs: positiveInteger(options.retryBaseMs, 1_000),
+    retryMaxMs: positiveInteger(options.retryMaxMs, 30_000),
+    conflictRetryMs: positiveInteger(options.conflictRetryMs, 60_000),
+  };
+}
+
 async function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const delay = new Promise<void>((resolve) => { timer = setTimeout(resolve, delayMs); });
@@ -148,11 +158,12 @@ export class TelegramTransport {
     if (!/^[A-Za-z0-9_:-]{1,256}$/.test(this.#token)) throw new TelegramTransportError('invalid-token');
     this.#fetch = options.fetch ?? fetch;
     this.#resolveHostAddresses = options.resolveHostAddresses ?? resolveHostAddresses;
-    this.#timeoutMs = positiveInteger(options.requestTimeoutMs, 10_000);
-    this.#pollTimeoutSec = Math.min(50, Math.max(5, positiveInteger(options.pollTimeoutSec, 25)));
-    this.#retryBaseMs = positiveInteger(options.retryBaseMs, 1_000);
-    this.#retryMaxMs = positiveInteger(options.retryMaxMs, 30_000);
-    this.#conflictRetryMs = positiveInteger(options.conflictRetryMs, 60_000);
+    const timing = telegramTransportTiming(options);
+    this.#timeoutMs = timing.requestTimeoutMs;
+    this.#pollTimeoutSec = timing.pollTimeoutSec;
+    this.#retryBaseMs = timing.retryBaseMs;
+    this.#retryMaxMs = timing.retryMaxMs;
+    this.#conflictRetryMs = timing.conflictRetryMs;
   }
 
   get signal(): AbortSignal {
@@ -201,7 +212,7 @@ export class TelegramTransport {
     });
   }
 
-  async run(callbacks: TelegramPollCallbacks): Promise<void> {
+  async run(callbacks: TelegramPollCallbacks, probeImmediately = false): Promise<void> {
     if (this.#running) throw new TelegramTransportError('already-running');
     this.#running = true;
     let ready = false;
@@ -217,12 +228,14 @@ export class TelegramTransport {
             ready = true;
             attempts = 0;
           }
+          const timeout = probeImmediately ? 0 : this.#pollTimeoutSec;
           updates = await this.#call('getUpdates', {
-            timeout: this.#pollTimeoutSec,
+            timeout,
             offset: this.#offset,
             allowed_updates: ['message'],
-          }, undefined, this.#timeoutMs + this.#pollTimeoutSec * 1000);
+          }, undefined, this.#timeoutMs + timeout * 1000);
           if (!Array.isArray(updates)) throw new TelegramTransportError('invalid-response');
+          probeImmediately = false;
         } catch (error) {
           if (this.signal.aborted) return;
           const failure = error instanceof TelegramTransportError ? error : new TelegramTransportError('update-handler');

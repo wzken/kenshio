@@ -10,6 +10,13 @@ import type {
 } from '../contracts.ts';
 import type { TurnRunner } from './turn-runner.ts';
 import type { IngressResult, TurnIngress } from './contracts.ts';
+import {
+  replaceOutboundContent,
+  replacementForBlockedOutbound,
+  reviewOutboundContent,
+  reviewOutboundText,
+  type OutboundSafetyPolicy,
+} from './outbound-safety.ts';
 
 /**
  * 入站统一入口。
@@ -176,9 +183,53 @@ export function createIngress(options: IngressOptions): Ingress {
   const keyOf = ({ adapterId, chatType, targetId, messageId }: Pick<InboundMessage, 'adapterId' | 'chatType' | 'targetId' | 'messageId'>): string =>
     JSON.stringify([adapterId, chatType, targetId, messageId]);
 
+  function liveSafetyPolicy(): OutboundSafetyPolicy | undefined {
+    try {
+      const live = pipeline.getSafetyPolicy?.();
+      if (
+        live
+        && Array.isArray(live.blockedWords)
+        && Array.from(live.blockedWords).every((word) => typeof word === 'string')
+        && typeof live.replyText === 'string'
+      ) {
+        return { blockedWords: live.blockedWords, replyText: live.replyText };
+      }
+    } catch {
+      return undefined;
+    }
+    const config = pipeline.getConfig?.();
+    return config
+      ? { blockedWords: config.blockedWords, replyText: config.safetyReplyText }
+      : undefined;
+  }
+
+  function guardEventReply(event: UnifiedMessageEvent): void {
+    const rawReply = event.reply;
+    event.reply = async (content: ReplyContent) => {
+      const config = pipeline.getConfig?.();
+      if (config?.alsoUseInResponse !== true) return rawReply(content);
+      const policy = liveSafetyPolicy();
+      if (!policy) {
+        const replacement = replacementForBlockedOutbound(
+          undefined,
+          config.safetyReplyText,
+          config.blockedWords,
+        );
+        return rawReply(typeof content === 'string'
+          ? replacement
+          : replaceOutboundContent(content, replacement));
+      }
+      if (typeof content === 'string') {
+        return rawReply(reviewOutboundText(content, policy).text);
+      }
+      return rawReply(reviewOutboundContent(content, policy).content);
+    };
+  }
+
   return {
     async submit(event, signal, submitOptions): Promise<IngressResult> {
       signal?.throwIfAborted();
+      guardEventReply(event);
       // 0) 入站净化：必须在落账/工作记忆/模型上下文之前完成，否则清洗只作用于副本，
       //    atoms、近期现场窗与当前刺激仍会带出伪造标记（ext-qq-sense 的反欺骗边界）。
       ctx.emit('bot/inbound-sanitize', event);
@@ -230,6 +281,7 @@ export function createIngress(options: IngressOptions): Ingress {
       const event = pending?.event ?? eventFromInbound(inbound, platform);
       try {
         if (!pending) {
+          guardEventReply(event);
           ctx.emit('bot/inbound-sanitize', event);
           if (await pipeline.handleControl(event)) return;
         }

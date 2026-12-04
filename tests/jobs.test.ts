@@ -231,6 +231,22 @@ describe('ctx.jobs (long-running task seam)', () => {
     expect(() => ctx.jobs.start({ kind: 'crawl', label: 'D', owner: 'group:3', run: slow })).toThrow(/全局/);
   });
 
+  it('hot-reloads global and per-owner concurrency quotas', async () => {
+    const { ctx } = await setup({ maxJobs: 4, maxJobsPerOwner: 4 });
+    const slow = async (job: { signal: AbortSignal }) =>
+      new Promise<void>((resolve) => {
+        job.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+
+    ctx.jobs.start({ kind: 'crawl', label: 'A', owner: 'group:1', run: slow });
+    ctx.jobs.updateConfig({ maxJobs: 2, maxJobsPerOwner: 1 });
+    expect(() => ctx.jobs.start({ kind: 'crawl', label: 'B', owner: 'group:1', run: slow })).toThrow(/会话/);
+    ctx.jobs.start({ kind: 'crawl', label: 'C', owner: 'group:2', run: slow });
+
+    ctx.jobs.updateConfig({ maxJobs: 1, maxJobsPerOwner: 1 });
+    expect(() => ctx.jobs.start({ kind: 'crawl', label: 'D', owner: 'group:3', run: slow })).toThrow(/全局/);
+  });
+
   it('rejects starting a job from inside a job (no recursion)', async () => {
     const { ctx } = await setup();
     let nestedError: unknown;

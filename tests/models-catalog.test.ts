@@ -18,6 +18,11 @@ const AUTO_ENTRY = {
   uid: 'openai/gpt-4o',
   endpointId: 'openai',
   modelId: 'gpt-4o',
+  contextWindow: 128000,
+  maxOutputTokens: 16384,
+  supportedParameters: ['tools', 'response_format'],
+  reasoningLevels: ['low', 'high'],
+  modalities: ['text', 'image'],
   capabilities: { vision: true, tools: true, jsonMode: true, reasoning: false, embedding: false, decision: false },
   quirks: {},
   discoveredAt: '2026-01-01T00:00:00.000Z',
@@ -196,6 +201,90 @@ describe('webui fine-grained models API', () => {
     });
     expect(clear.status).toBe(200);
     expect(readJson(dataDir, 'endpoints.json').overrides[AUTO_ENTRY.uid]).toBeUndefined();
+  });
+
+  it('returns upstream metadata as contextLength in provider and source model views', async () => {
+    const { baseUrl } = await setupWebui();
+    const auth = await loginAsAdmin(baseUrl, 'pw-123456');
+
+    const providersRes = await fetch(`${baseUrl}/api/models/providers?source=openai`, {
+      headers: auth,
+    });
+    expect(providersRes.status).toBe(200);
+    const providersBody = (await providersRes.json()) as {
+      providers: Array<Record<string, unknown>>;
+      modelMetadata: Record<string, Record<string, unknown>>;
+    };
+    expect(providersBody.providers[0]).toMatchObject({
+      uid: AUTO_ENTRY.uid,
+      contextLength: 128000,
+      maxOutputTokens: 16384,
+      supportedParameters: ['tools', 'response_format'],
+      reasoningLevels: ['low', 'high'],
+      modalities: ['text', 'image'],
+      capabilities: expect.objectContaining({ vision: true, tools: true }),
+    });
+    expect(providersBody.providers[0]).not.toHaveProperty('contextWindow');
+    expect(providersBody.modelMetadata[AUTO_ENTRY.uid]).toMatchObject({
+      contextLength: 128000,
+      maxOutputTokens: 16384,
+      capabilities: expect.objectContaining({ vision: true, tools: true }),
+    });
+
+    const modelsRes = await fetch(`${baseUrl}/api/models/sources/openai/models`, {
+      headers: auth,
+    });
+    expect(modelsRes.status).toBe(200);
+    const modelsBody = (await modelsRes.json()) as {
+      models: Array<Record<string, unknown>>;
+    };
+    expect(modelsBody.models[0]).toMatchObject({
+      uid: AUTO_ENTRY.uid,
+      contextLength: 128000,
+      maxOutputTokens: 16384,
+      supportedParameters: ['tools', 'response_format'],
+      reasoningLevels: ['low', 'high'],
+      modalities: ['text', 'image'],
+    });
+    expect(modelsBody.models[0]).not.toHaveProperty('contextWindow');
+  });
+
+  it('persists upstream metadata supplied when adding a manual model', async () => {
+    const { dataDir, baseUrl } = await setupWebui();
+    const auth = await loginAsAdmin(baseUrl, 'pw-123456');
+    const res = await fetch(`${baseUrl}/api/models/providers`, {
+      method: 'POST',
+      headers: jsonHeaders(auth),
+      body: JSON.stringify({
+        sourceId: 'openai',
+        modelId: 'manual-with-metadata',
+        entry: {
+          contextWindow: 64000,
+          maxOutputTokens: 4096,
+          supportedParameters: ['tools'],
+          reasoningLevels: ['low'],
+          modalities: ['text'],
+          capabilities: { tools: true },
+        },
+      }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { provider: Record<string, unknown> };
+    expect(body.provider).toMatchObject({
+      contextLength: 64000,
+      maxOutputTokens: 4096,
+      supportedParameters: ['tools'],
+      reasoningLevels: ['low'],
+      modalities: ['text'],
+      manual: true,
+    });
+    expect(readJson(dataDir, 'model-catalog.json')['openai/manual-with-metadata']).toMatchObject({
+      contextWindow: 64000,
+      maxOutputTokens: 4096,
+      supportedParameters: ['tools'],
+      reasoningLevels: ['low'],
+      modalities: ['text'],
+    });
   });
 
   it('deletes manual models and moves auto models into endpoints.json.ignoredUids', async () => {

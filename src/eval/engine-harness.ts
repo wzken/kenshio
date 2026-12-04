@@ -144,7 +144,6 @@ export function turnConfigFromScenario(scenario: EvalScenario, timeoutMs: number
   const groupWhitelist = pickList(chatGate.groupWhitelist) ?? pickList(wakeCfg.groupWhitelist);
   const cooldownMs = pickNumber(chatGate.cooldownMs) ?? pickNumber(wakeCfg.cooldownMs);
   const sameSenderWindowMs = pickNumber(chatGate.sameSenderWindowMs) ?? pickNumber(wakeCfg.sameSenderWindowMs);
-  const privatePrefixes = pickList(wakeCfg.privatePrefixes) ?? pickList(chatGate.privatePrefixes);
   const strangerLimit = pickNumber(governanceCfg.strangerPrivateDailyLimit)
     ?? pickNumber(governanceCfg.strangerMaxRepliesPerDay);
 
@@ -152,12 +151,14 @@ export function turnConfigFromScenario(scenario: EvalScenario, timeoutMs: number
     // SafetyGate 词表来自真实 pipeline 插件配置（与斜杠控制面同源）。
     ...(pickList(pipelineCfg.blockedWords) ? { blockedWords: pickList(pipelineCfg.blockedWords)! } : {}),
     ...(typeof pipelineCfg.safetyReplyText === 'string' ? { safetyReplyText: pipelineCfg.safetyReplyText } : {}),
+    wakePrefixes: pickList(pipelineCfg.wakePrefixes),
+    chatWakePrefix: typeof pipelineCfg.chatWakePrefix === 'string' ? pipelineCfg.chatWakePrefix : undefined,
+    privateWakePrefixRequired: pipelineCfg.privateWakePrefixRequired === true,
     wake: {
       ...(groupBlacklist ? { groupBlacklist } : {}),
       ...(groupWhitelist ? { groupWhitelist } : {}),
       ...(cooldownMs !== undefined ? { cooldownMs } : {}),
       ...(sameSenderWindowMs !== undefined ? { sameSenderWindowMs } : {}),
-      ...(privatePrefixes ? { privatePrefixes } : {}),
     },
     ...(strangerLimit !== undefined ? { strangerPrivateDailyLimit: strangerLimit } : {}),
     maxToolTurns: 4,
@@ -336,6 +337,9 @@ export async function createEvalEngine(
 
   await ctx.plugin(pipelinePlugin, {
     hookTimeoutMs: 2_000,
+    wakePrefixes: config.wakePrefixes,
+    chatWakePrefix: config.chatWakePrefix,
+    privateWakePrefixRequired: config.privateWakePrefixRequired,
     blockedWords: [...(config.blockedWords ?? [])],
     ...(config.safetyReplyText ? { safetyReplyText: config.safetyReplyText } : {}),
   });
@@ -689,9 +693,8 @@ export async function runScenarioOnEngine(
       };
     }
 
-    const wakeWords = (scenario.setup?.pluginConfigs?.['wake-gate'] as { wakeWords?: string[] } | undefined)?.wakeWords ?? [];
     let messageSeq = 0;
-    for (const [index, turn] of scenario.turns.entries()) {
+    for (const turn of scenario.turns) {
       if (turn.waitMs && turn.waitMs > 0) await new Promise((resolve) => setTimeout(resolve, 0));
       messageSeq += 1;
       const event: UnifiedMessageEvent = {
@@ -703,7 +706,7 @@ export async function runScenarioOnEngine(
         messageId: `eval-${scenario.id}-${messageSeq}`,
         senderId: turn.senderId ?? scenario.session.senderId,
         senderName: turn.senderName ?? scenario.session.senderName,
-        isAtBot: turn.isAtBot === true || (index === 0 && wakeWords.some((word) => turn.text.includes(word))),
+        isAtBot: turn.isAtBot === true,
         isReplyToBot: false,
         text: turn.text,
         reply: async () => {},

@@ -7,6 +7,15 @@ import type {
   RoleRouteConfig,
 } from '../../types';
 
+/** 上游发现的模型元数据；内部 contextWindow 在 API 视图统一映射为 contextLength。 */
+export interface ModelMetadataView {
+  contextLength?: number;
+  maxOutputTokens?: number;
+  supportedParameters?: string[];
+  reasoningLevels?: string[];
+  modalities?: string[];
+}
+
 /** `GET /api/models/sources` 的单条返回（API Key 只可能是空串或脱敏哨兵）。 */
 export interface ProviderSourceView {
   id: string;
@@ -23,7 +32,7 @@ export interface ProviderSourceView {
 }
 
 /** `GET /api/models/providers` 的合并视图：source + catalog + override。 */
-export interface ProviderView {
+export interface ProviderView extends ModelMetadataView {
   uid: string;
   id: string;
   sourceId: string;
@@ -36,7 +45,6 @@ export interface ProviderView {
   manual: boolean;
   capabilities: ModelCapabilities;
   effectiveCapabilities: ModelCapabilities;
-  contextWindow?: number;
   quirks: ModelQuirks;
   defaultParams?: ModelCallParams;
   discoveredAt?: string;
@@ -47,7 +55,7 @@ export interface ProviderView {
 }
 
 /** `GET /api/models/sources/:id/models` 的模型条目；`configured=false` 表示探测预览候选。 */
-export interface ProviderModelView {
+export interface ProviderModelView extends ModelMetadataView {
   uid: string;
   id: string;
   sourceId: string;
@@ -55,7 +63,6 @@ export interface ProviderModelView {
   manual: boolean;
   configured: boolean;
   capabilities: ModelCapabilities;
-  contextWindow?: number;
   quirks: ModelQuirks;
   discoveredAt?: string;
 }
@@ -155,6 +162,10 @@ export interface ModelEntryInput {
   uid: string;
   capabilities: ModelCapabilities;
   contextWindow?: number;
+  maxOutputTokens?: number;
+  supportedParameters?: string[];
+  reasoningLevels?: string[];
+  modalities?: string[];
   quirks: ModelQuirks;
   defaultParams?: ModelCallParams;
 }

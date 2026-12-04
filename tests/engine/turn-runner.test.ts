@@ -607,6 +607,54 @@ describe('TurnRunner cancellation boundaries', () => {
     },
   );
 
+  it('P5.3: uniqueSession checks steer governance against the platform scope', async () => {
+    const toolStarted = Promise.withResolvers<void>();
+    const toolRelease = Promise.withResolvers<void>();
+    const h = await createLiveHarness({
+      governance: {},
+      runnerConfig: { uniqueSession: true },
+      llm: createFakeLlm({ toolCallsQueue: [[{ id: 'wait-call', name: 'wait_tool', args: {} }]] }),
+    });
+    cleanups.push(() => h.close());
+    h.ctx.pipeline.registerTool({
+      name: 'wait_tool',
+      description: 'wait',
+      resident: true,
+      parameters: { type: 'object' },
+      execute: async () => {
+        toolStarted.resolve();
+        await toolRelease.promise;
+        return 'done';
+      },
+    });
+    const activeActor = h.ctx.actor as ActorScheduler & ControlledSteerScheduler;
+    const steerSpy = vi.spyOn(activeActor, 'steer');
+
+    const first = h.runner.submit(groupEvent({ messageId: 'active-unique', senderId: 'u1', text: 'first turn' }));
+    await toolStarted.promise;
+    h.ctx.get('governance')!.upsertRule({
+      sessionId: 'group:100',
+      enabled: true,
+      mode: 'deny',
+      wakeMode: 'inherit',
+    });
+    vi.spyOn(h.ctx.pipeline, 'runGuards').mockResolvedValue(undefined);
+    const second = h.runner.submit(groupEvent({
+      messageId: 'steer-unique',
+      senderId: 'u1',
+      text: 'sneak phrase',
+    }));
+    expect(steerSpy.mock.results[0]?.value).toMatchObject({ accepted: true });
+
+    toolRelease.resolve();
+    await first;
+    const result = await second;
+
+    expect(await steerSpy.mock.results[0]?.value.consumed).toBe(false);
+    expect(result).toMatchObject({ outcome: 'blocked' });
+    expect(JSON.stringify(h.llm.calls[1]?.messages ?? [])).not.toContain('sneak phrase');
+  });
+
   it('marks every atom in a merged observation and emits only safety-approved events', async () => {
     const h = await createLiveHarness({ actorDebounceMs: 50, blockedWords: ['blocked phrase'] });
     cleanups.push(() => h.close());
@@ -684,8 +732,8 @@ describe('TurnRunner cancellation boundaries', () => {
     });
   });
 
-  it('reads live wakeWords and cooldownMs for every turn', async () => {
-    const live: TurnRunnerConfig = { wakeWords: ['小汐'], cooldownMs: 60_000 };
+  it('reads live wakePrefixes and cooldownMs for every turn', async () => {
+    const live: TurnRunnerConfig = { wakePrefixes: ['小汐'], cooldownMs: 60_000 };
     const h = await createLiveHarness({
       llm: createFakeLlm({ reply: '在呢' }),
       runnerGetConfig: () => live,
@@ -703,7 +751,7 @@ describe('TurnRunner cancellation boundaries', () => {
     expect(h.llm.calls).toHaveLength(1);
 
     live.cooldownMs = 0;
-    live.wakeWords = ['新称呼'];
+    live.wakePrefixes = ['新称呼'];
     const renamed = await h.runner.submit(groupEvent({ messageId: 'wake-3', text: '新称呼在吗', isAtBot: false }));
     expect(renamed.outcome).toBe('committed');
     expect(h.llm.calls).toHaveLength(2);

@@ -169,10 +169,20 @@ describe('core governance: 流水线接线', () => {
     } as unknown as UnifiedMessageEvent;
   }
 
-  async function setup(config: Record<string, unknown> = {}) {
+  async function setup(
+    config: Record<string, unknown> = {},
+    legacyPluginConfigs?: Record<string, { config: Record<string, unknown> }>,
+  ) {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-stranger-'));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     fs.writeFileSync(path.join(dataDir, 'admins.json'), JSON.stringify([{ platform: 'onebot', uid: '10001' }]), 'utf8');
+    if (legacyPluginConfigs) {
+      fs.writeFileSync(
+        path.join(dataDir, 'plugin-configs.json'),
+        JSON.stringify(legacyPluginConfigs),
+        'utf8',
+      );
+    }
     const ctx = new Context();
     await ctx.plugin(pipelinePlugin, {});
     await ctx.plugin(governancePlugin, { dataDir, ...config });
@@ -279,5 +289,81 @@ describe('core governance: 流水线接线', () => {
     expect(await admitted(ctx, telegram)).toBe(true);
     expect(await admitted(ctx, telegram)).toBe(false);
     expect(count(telegram, 'telegram:private:30003')).toBe(2);
+  });
+
+  it('lets an empty ID whitelist pass everything but enforces a non-empty list', async () => {
+    const empty = await setup({ idWhitelist: [] });
+    expect(await admitted(empty.ctx, groupEvent())).toBe(true);
+
+    const filtered = await setup({ idWhitelist: ['999999'] });
+    expect(await admitted(filtered.ctx, groupEvent())).toBe(false);
+    expect(await admitted(filtered.ctx, groupEvent({ groupId: '999999', sessionId: 'group:999999' }))).toBe(true);
+  });
+
+  it('honors admin exemption toggles and keeps the blacklist above admin privileges', async () => {
+    const exempt = await setup({ idWhitelist: ['allowed-chat'] });
+    expect(await admitted(exempt.ctx, groupEvent({
+      senderId: '10001',
+      senderName: 'Admin',
+    }))).toBe(true);
+
+    const noExempt = await setup({
+      idWhitelist: ['allowed-chat'],
+      wlIgnoreAdminOnGroup: false,
+      wlIgnoreAdminOnFriend: false,
+    });
+    expect(await admitted(noExempt.ctx, groupEvent({ senderId: '10001', senderName: 'Admin' }))).toBe(false);
+    expect(await admitted(noExempt.ctx, {
+      ...makeEvent('friend'),
+      senderId: '10001',
+      senderName: 'Admin',
+    })).toBe(false);
+
+    const blacklisted = await setup({
+      idWhitelist: ['allowed-chat'],
+      idBlacklist: ['10001'],
+    });
+    expect(await admitted(blacklisted.ctx, groupEvent({ senderId: '10001', senderName: 'Admin' }))).toBe(false);
+  });
+
+  it('reads legacy Telegram allowedChatIds and qq-sense ignoredGroups into the central lists', async () => {
+    const { ctx } = await setup({}, {
+      'adapter-telegram': { config: { allowedChatIds: '-100200' } },
+      'ext-qq-sense': { config: { ignoredGroups: ['888001'] } },
+    });
+
+    const telegram = (chatId: string): UnifiedMessageEvent => ({
+      platform: 'telegram',
+      chatType: 'group',
+      sessionId: `telegram:group:${chatId}`,
+      groupId: chatId,
+      senderId: '42',
+      senderName: 'Telegram user',
+      isAtBot: true,
+      isReplyToBot: false,
+      text: 'hello',
+      async reply() {},
+    }) as unknown as UnifiedMessageEvent;
+
+    expect(await admitted(ctx, telegram('-100200'))).toBe(true);
+    expect(await admitted(ctx, telegram('-100999'))).toBe(false);
+    expect(await admitted(ctx, groupEvent())).toBe(false);
+  });
+
+  it('hot-reloads the central allow/deny lists without recreating the pipeline', async () => {
+    const { ctx } = await setup({ idWhitelist: [] });
+    expect(await admitted(ctx, groupEvent())).toBe(true);
+
+    ctx.governance.updateConfig({ idWhitelist: ['999999'] });
+    expect(await admitted(ctx, groupEvent({ sessionId: 'group:888001', groupId: '888001' }))).toBe(false);
+    expect(await admitted(ctx, groupEvent({ sessionId: 'group:999999', groupId: '999999' }))).toBe(true);
+
+    ctx.governance.updateConfig({
+      idWhitelist: [],
+      enableIdWhitelist: false,
+      idBlacklist: ['888001'],
+    });
+    expect(await admitted(ctx, groupEvent({ sessionId: 'group:888001', groupId: '888001' }))).toBe(false);
+    expect(await admitted(ctx, groupEvent({ sessionId: 'group:777777', groupId: '777777' }))).toBe(true);
   });
 });

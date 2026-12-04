@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CONTRACT_VERSION, Context } from '../src/contracts.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
@@ -144,6 +144,92 @@ describe('directory-form plugins (plugins/<id>/index.ts + submodules)', () => {
     expect(files).not.toContain('ext-dir-demo.ts');
   });
 
+  it('restores working source and tools after an upgraded plugin throws during startup', async () => {
+    const { ctx, pluginsDir } = await setup();
+    const dir = writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
+    const manager = ctx.pluginManager as PluginManagerServiceImpl;
+    await manager.loadAllUserPlugins();
+    fs.writeFileSync(path.join(dir, 'helper.ts'), "export const marker = 'broken';\n");
+    const entryPath = path.join(dir, 'index.ts');
+    fs.writeFileSync(entryPath, fs.readFileSync(entryPath, 'utf8').replace('  });\n}', '  });\n  throw new Error("broken upgrade");\n}'));
+    await expect(manager.reload('ext-dir-demo')).rejects.toThrow(/restored.*broken upgrade/);
+    expect(await ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).toBe('v1');
+    expect(fs.readFileSync(path.join(dir, 'helper.ts'), 'utf8')).toContain("'v1'");
+    expect(manager.listDetailed().find((entry) => entry.id === 'ext-dir-demo')).toMatchObject({
+      status: 'running', error: expect.stringContaining('broken upgrade'),
+    });
+    await manager.reload('ext-dir-demo');
+    expect(manager.listDetailed().find((entry) => entry.id === 'ext-dir-demo')?.error).toBeUndefined();
+  });
+
+  it('keeps the same running instance and candidate source when snapshot creation fails', async () => {
+    const { ctx, pluginsDir } = await setup();
+    const dir = writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
+    const manager = ctx.pluginManager as PluginManagerServiceImpl;
+    await manager.loadAllUserPlugins();
+    const runningTool = ctx.pipeline.listTools().find((entry) => entry.name === 'ext_dir_demo_marker')?.spec;
+    const helper = path.join(dir, 'helper.ts');
+    const candidate = "export const marker = 'v2';\n";
+    fs.writeFileSync(helper, candidate);
+
+    const copy = fs.cpSync;
+    const copier = vi.spyOn(fs, 'cpSync').mockImplementation((from, to, options) => {
+      if (String(to).includes(`${path.sep}.working${path.sep}`)) throw new Error('Working snapshot disk unavailable');
+      copy(from, to, options);
+    });
+    try {
+      await expect(manager.reload('ext-dir-demo')).rejects.toThrow(/snapshot.*disk unavailable/);
+    } finally {
+      copier.mockRestore();
+    }
+    expect(manager.listDetailed().find((entry) => entry.id === 'ext-dir-demo')).toMatchObject({
+      status: 'running', error: expect.stringContaining('Working snapshot disk unavailable'),
+    });
+    expect(ctx.pipeline.listTools().find((entry) => entry.name === 'ext_dir_demo_marker')?.spec).toBe(runningTool);
+    expect(await ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).toBe('v1');
+    expect(fs.readFileSync(helper, 'utf8')).toBe(candidate);
+    expect(fs.readdirSync(pluginsDir).some((name) => name.includes('.rollback-partial-'))).toBe(false);
+
+    await manager.reload('ext-dir-demo');
+    expect(await ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).toBe('v2');
+  });
+
+  it('keeps the failed plugin visible and blocks replacement when teardown skips a cleanup', async () => {
+    const { ctx, pluginsDir, rootDir } = await setup();
+    const dir = writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
+    const indexPath = path.join(dir, 'index.ts');
+    const runtimeFile = path.join(rootDir, 'plugin-resource');
+    fs.writeFileSync(indexPath, `
+      import fs from 'node:fs';
+      import { marker } from './helper.ts';
+      export const name = 'ext-dir-demo';
+      export function apply(ctx) {
+        fs.appendFileSync(${JSON.stringify(runtimeFile)}, marker);
+        ctx.effect(function* () {
+          yield () => fs.unlinkSync(${JSON.stringify(runtimeFile)});
+          yield async () => { throw new Error('plugin cleanup fault'); };
+        });
+      }
+    `);
+    const manager = ctx.pluginManager as PluginManagerServiceImpl;
+    await manager.loadAllUserPlugins();
+    expect(fs.readFileSync(runtimeFile, 'utf8')).toBe('v1');
+    const ts = await manager.snapshot('ext-dir-demo');
+    const helper = path.join(dir, 'helper.ts');
+    const candidate = "export const marker = 'v2';\n";
+    fs.writeFileSync(helper, candidate);
+
+    await expect(manager.rollback('ext-dir-demo', ts)).rejects.toThrow(/Cannot confirm.*plugin cleanup fault/);
+    await expect(manager.reload('ext-dir-demo')).rejects.toThrow(/Cannot confirm.*plugin cleanup fault/);
+    await expect(manager.setEnabled('ext-dir-demo', false)).rejects.toThrow(/Cannot confirm.*plugin cleanup fault/);
+    expect(manager.listDetailed().find((entry) => entry.id === 'ext-dir-demo')).toMatchObject({
+      status: 'failed', enabled: true, error: expect.stringContaining('plugin cleanup fault'),
+    });
+    expect(fs.readFileSync(runtimeFile, 'utf8')).toBe('v1');
+    expect(fs.readFileSync(helper, 'utf8')).toBe(candidate);
+    expect(fs.readdirSync(pluginsDir).filter((name) => name.includes('.rollback-'))).toEqual([]);
+  });
+
   it('unloads a directory plugin cleanly and leaves no plugin cache behind on reload', async () => {
     const { ctx, pluginsDir } = await setup();
     writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
@@ -209,6 +295,29 @@ describe('directory-form plugins (plugins/<id>/index.ts + submodules)', () => {
     expect(fs.existsSync(path.join(dir, 'stray.ts'))).toBe(false);
   });
 
+  it('restores the original directory and cleans staging when committing a rollback fails', async () => {
+    const { rootDir, pluginsDir } = await setup();
+    const dir = writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
+    const historyDir = path.join(rootDir, 'data', 'plugin-history');
+    const ts = createPluginSnapshot(pluginsDir, historyDir, 'ext-dir-demo/index.ts');
+    const helper = path.join(dir, 'helper.ts');
+    const original = "export const marker = 'v2';\n";
+    fs.writeFileSync(helper, original);
+
+    const rename = fs.renameSync;
+    const renamer = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (String(from).includes('.rollback-partial-')) throw new Error('Rollback rename failed');
+      rename(from, to);
+    });
+    try {
+      expect(() => restorePluginSnapshot(pluginsDir, historyDir, 'ext-dir-demo/index.ts', ts)).toThrow('Rollback rename failed');
+    } finally {
+      renamer.mockRestore();
+    }
+    expect(fs.readFileSync(helper, 'utf8')).toBe(original);
+    expect(fs.readdirSync(pluginsDir).filter((name) => name.includes('.rollback-'))).toEqual([]);
+  });
+
   it('reads plugin.json, enforces minCoreVersion, and surfaces the manifest to the UI', async () => {
     const { ctx, pluginsDir } = await setup();
     writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
@@ -230,12 +339,36 @@ describe('directory-form plugins (plugins/<id>/index.ts + submodules)', () => {
       JSON.stringify({ version: '9.9.9', minCoreVersion: 999 }),
       'utf8',
     );
-    // reload 失败会抛出（既有行为），这里断言拒绝原因，再检查状态已落为 failed
     await expect(ctx.pluginManager.reload('ext-dir-demo/index.ts')).rejects.toThrow(/契约版本/);
     const after = (ctx.pluginManager as PluginManagerServiceImpl).listDetailed().find((p) => p.id === 'ext-dir-demo');
-    expect(after?.status).toBe('failed');
+    expect(after?.status).toBe('running');
     expect(after?.error).toContain('契约版本');
     expect(after?.error).toContain('999');
+    expect(after?.manifest?.version).toBe('1.2.3');
+    expect(await ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).toBe('v1');
+    expect(JSON.parse(fs.readFileSync(path.join(pluginsDir, 'ext-dir-demo', 'plugin.json'), 'utf8')).version).toBe('1.2.3');
+  });
+
+  it('uses the last working runtime configuration when a saved config breaks startup', async () => {
+    const { ctx, pluginsDir } = await setup();
+    const file = 'ext-config-demo.ts';
+    fs.writeFileSync(path.join(pluginsDir, file), `
+      export const inject = ['pipeline'];
+      export const schema = { title: 'Demo', fields: { value: { type: 'string', label: 'Value', default: 'working' } } };
+      export function apply(ctx, config) {
+        if (config.value === 'invalid') throw new Error('invalid demo config');
+        ctx.pipeline.registerTool({ name: 'ext_config_demo_marker', description: 'probe', parameters: { type: 'object' },
+          async execute() { return config.value; } });
+      }
+    `, 'utf8');
+    const manager = ctx.pluginManager as PluginManagerServiceImpl;
+    await manager.loadAllUserPlugins();
+
+    await expect(manager.savePluginConfig(file, { value: 'invalid' })).rejects.toThrow('invalid demo config');
+    expect(manager.listDetailed().find((plugin) => plugin.file === file)).toMatchObject({
+      status: 'running', error: expect.stringContaining('invalid demo config'),
+    });
+    expect(await ctx.pipeline.invokeTool('ext_config_demo_marker', {})).toBe('working');
   });
 
   it('validates plugin identifiers for both shapes and rejects traversal', () => {

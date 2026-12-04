@@ -1,4 +1,4 @@
-import { pluginLogger, type Context } from '#kenshio/sdk';
+import { configureSystemProxy, pluginLogger, systemProxyFetch, type Context } from '#kenshio/sdk';
 import { BudgetGuard } from './budget.ts';
 import { normalizeSettings, schema } from './config.ts';
 import { CallLedger } from './ledger.ts';
@@ -14,7 +14,23 @@ const GUIDE_TOOL_NAMES = new Set(['web_search', 'deep_research']);
 
 /** 联网研究：多引擎搜索 + 自动换家 + 用量/预算 + 扩展页面。 */
 export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
-  const settings = normalizeSettings(config);
+  const injected = config.__systemSettings;
+  const systemSettings = injected && typeof injected === 'object' && !Array.isArray(injected)
+    ? injected as Record<string, unknown>
+    : {};
+  const settings = normalizeSettings({
+    ...config,
+    ...(config.httpProxy === undefined && typeof systemSettings.httpProxy === 'string'
+      ? { httpProxy: systemSettings.httpProxy }
+      : {}),
+    ...(config.noProxy === undefined && Array.isArray(systemSettings.noProxy)
+      ? { noProxy: systemSettings.noProxy }
+      : {}),
+  });
+  configureSystemProxy(settings);
+  const runtimeSettings: typeof settings = settings.fetchImpl
+    ? settings
+    : { ...settings, fetchImpl: systemProxyFetch };
   if (!settings.enabled) return;
   const log = pluginLogger(ctx, name);
 
@@ -48,14 +64,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     priceOverrides: settings.priceOverrides,
     ledger,
     budget,
-    ...(settings.fetchImpl ? { fetchImpl: settings.fetchImpl } : {}),
+    ...(runtimeSettings.fetchImpl ? { fetchImpl: runtimeSettings.fetchImpl } : {}),
     log: (message) => log.warn(message),
   });
 
-  registerResearchTools(ctx, { ctx, router, settings, dataDir: storage.dataDir, log });
+  registerResearchTools(ctx, { ctx, router, settings: runtimeSettings, dataDir: storage.dataDir, log });
   registerResearchWebui(ctx, {
     pluginName: name,
-    settings,
+    settings: runtimeSettings,
     router,
     ledger,
     budget,

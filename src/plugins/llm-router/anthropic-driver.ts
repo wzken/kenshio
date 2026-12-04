@@ -14,6 +14,7 @@ import {
   withStreamContext,
   type OpenAiChatCallOptions,
 } from './openai-driver.ts';
+import { endpointSecretValues } from './redaction.ts';
 import type { OpenAiWireMessage } from './sanitize.ts';
 
 type CacheControl = { type: 'ephemeral' };
@@ -167,15 +168,24 @@ function buildAnthropicPayload(opts: OpenAiChatCallOptions): Record<string, unkn
   if (messages.length === 0) messages.push({ role: 'user', content: [{ type: 'text', text: ' ' }] });
   else if (messages[0].role !== 'user') messages.unshift({ role: 'user', content: [{ type: 'text', text: '(conversation start)' }] });
 
-  const maxTokens = opts.params.maxTokens ?? 2048;
-  const body: Record<string, unknown> = { model: opts.modelId, max_tokens: maxTokens, messages };
-  if (systemBlocks.length > 0) body.system = systemBlocks;
-
   const thinkingBudget = opts.capabilities.reasoning && !opts.quirks.dropReasoningEffort
     ? resolveAnthropicThinkingBudget(opts.params.reasoningEffort)
     : undefined;
-  if (thinkingBudget !== undefined) {
-    if (maxTokens <= thinkingBudget) body.max_tokens = thinkingBudget + 1024;
+  let maxTokens = opts.params.maxTokens ?? 2048;
+  if (thinkingBudget !== undefined && maxTokens <= thinkingBudget) maxTokens = thinkingBudget + 1024;
+  if (
+    typeof opts.maxOutputTokens === 'number' &&
+    Number.isFinite(opts.maxOutputTokens) &&
+    opts.maxOutputTokens > 0
+  ) {
+    maxTokens = Math.min(maxTokens, Math.floor(opts.maxOutputTokens));
+  }
+  maxTokens = Math.max(1, maxTokens);
+
+  const body: Record<string, unknown> = { model: opts.modelId, max_tokens: maxTokens, messages };
+  if (systemBlocks.length > 0) body.system = systemBlocks;
+
+  if (thinkingBudget !== undefined && maxTokens > thinkingBudget) {
     body.thinking = { type: 'enabled', budget_tokens: thinkingBudget };
   } else {
     if (opts.params.temperature !== undefined && !opts.quirks.dropTemperature) body.temperature = opts.params.temperature;
@@ -218,6 +228,7 @@ async function consumeAnthropicSse(
   opts: OpenAiChatCallOptions,
   startedAt: number,
 ): Promise<ChatResult> {
+  const secrets = endpointSecretValues(opts.endpoint);
   const reader = resp.body?.getReader();
   if (!reader) throw new Error('Anthropic returned empty streaming body');
   const idle = createIdleWatchdog(opts.signal, LLM_STREAM_IDLE_MS, 'LLM_STREAM_IDLE');
@@ -281,7 +292,7 @@ async function consumeAnthropicSse(
       mergeAnthropicUsage(usage, parsed.usage);
     } else if (type === 'error') {
       const message = `Anthropic stream error: ${String((parsed.error as Record<string, unknown> | undefined)?.message ?? 'unknown')}`;
-      throw new UpstreamStreamError(message, streamErrorCode(message), sawEffectiveFrame);
+      throw new UpstreamStreamError(message, streamErrorCode(message), sawEffectiveFrame, { secrets });
     }
   };
 
@@ -289,7 +300,7 @@ async function consumeAnthropicSse(
     try {
       return await idle.raceNext(reader.read());
     } catch (error) {
-      throw withStreamContext(error, sawEffectiveFrame, LLM_ERROR_CODES.TRANSPORT);
+      throw withStreamContext(error, sawEffectiveFrame, LLM_ERROR_CODES.TRANSPORT, secrets);
     }
   };
 
@@ -314,7 +325,7 @@ async function consumeAnthropicSse(
       handleData(buffer.trim().slice(5));
     }
   } catch (error) {
-    throw withStreamContext(error, sawEffectiveFrame, LLM_ERROR_CODES.UNKNOWN);
+    throw withStreamContext(error, sawEffectiveFrame, LLM_ERROR_CODES.UNKNOWN, secrets);
   } finally {
     await closeStreamReader(reader, completed);
     idle.dispose();
@@ -337,6 +348,7 @@ async function consumeAnthropicSse(
       'Anthropic stream produced no usable content frame',
       LLM_ERROR_CODES.UNKNOWN,
       true,
+      { secrets },
     );
   }
 
@@ -345,6 +357,7 @@ async function consumeAnthropicSse(
       'Anthropic response finished with stop_reason=content_filter',
       LLM_ERROR_CODES.CONTENT_FILTER,
       sawEffectiveFrame,
+      { secrets },
     );
   }
 
@@ -361,18 +374,20 @@ async function consumeAnthropicSse(
 
 export async function callAnthropicChat(opts: OpenAiChatCallOptions): Promise<ChatResult> {
   const startedAt = Date.now();
+  const secrets = endpointSecretValues(opts.endpoint);
   const base = resolveAnthropicBase(opts.endpoint.baseUrl);
   const resp = await fetchUpstream(opts.fetchImpl, `${base}/messages`, {
     method: 'POST',
     headers: buildAnthropicHeaders(opts.endpoint, true),
     body: JSON.stringify(buildAnthropicPayload(opts)),
     signal: opts.signal,
-  });
+  }, secrets);
   if (!resp.ok) {
     throw new HttpStatusError(
       resp.status,
       await resp.text().catch(() => ''),
       resp.headers.get('retry-after'),
+      secrets,
     );
   }
 
@@ -417,6 +432,7 @@ export async function callAnthropicChat(opts: OpenAiChatCallOptions): Promise<Ch
       'Anthropic response produced no usable content after length truncation',
       LLM_ERROR_CODES.UNKNOWN,
       true,
+      { secrets },
     );
   }
   if (finishReason === 'content_filter') {
@@ -424,6 +440,7 @@ export async function callAnthropicChat(opts: OpenAiChatCallOptions): Promise<Ch
       'Anthropic response finished with stop_reason=content_filter',
       LLM_ERROR_CODES.CONTENT_FILTER,
       Boolean(text || reasoning || toolCalls.length),
+      { secrets },
     );
   }
   return {
@@ -449,14 +466,9 @@ export async function discoverAnthropicModels(
     const baseEntry = inferModelCatalogEntry(endpoint.id, modelId, item);
     entries.push({
       ...baseEntry,
-      contextWindow: typeof item.max_input_tokens === 'number' ? item.max_input_tokens : baseEntry.contextWindow ?? (/claude/i.test(modelId) ? 200000 : undefined),
-      capabilities: {
-        vision: baseEntry.capabilities.vision || /claude/i.test(modelId),
-        tools: true, jsonMode: true,
-        reasoning: baseEntry.capabilities.reasoning || /claude-(3-7|sonnet-4|opus-4|haiku-4|4)/i.test(modelId),
-        embedding: false,
-        decision: false,
-      },
+      ...(baseEntry.contextWindow === undefined && /claude/i.test(modelId)
+        ? { contextWindow: 200000 }
+        : {}),
     });
   }
   return entries;

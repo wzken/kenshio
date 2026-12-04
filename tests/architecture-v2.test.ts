@@ -230,7 +230,7 @@ describe('CLEAN-01 v1 清场门禁', () => {
       "ctx.provide('graph'",
       "ctx.provide('actor'",
       "ctx.provide('proactive'",
-      'await ctx.plugin(onebotAdapterPlugin',
+      'await onebot.start(',
       'await ctx.plugin(webuiPlugin',
     ];
     const positions = expectedOrder.map((token) => kernel.indexOf(token));

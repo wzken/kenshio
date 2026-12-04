@@ -54,62 +54,55 @@ export interface StatusData {
   pages: ExtPageMeta[];
 }
 
-export type SchemaField =
+interface SchemaFieldCommon {
+  label: string;
+  help?: string;
+  group?: string;
+  requiresRestart?: boolean;
+  advanced?: boolean;
+}
+
+export type SchemaField = SchemaFieldCommon & (
   | {
       type: 'string' | 'textarea' | 'string[]';
-      label: string;
       default?: unknown;
-      help?: string;
       secret?: boolean;
-      group?: string;
     }
   | {
       type: 'number';
-      label: string;
       default?: number;
-      help?: string;
       slider?: { min: number; max: number; step?: number };
-      group?: string;
     }
   | {
       type: 'boolean';
-      label: string;
       default?: boolean;
-      help?: string;
-      group?: string;
     }
   | {
       type: 'select';
-      label: string;
       options: string[];
       labels?: string[];
       default?: string;
-      help?: string;
-      group?: string;
+      legacyDefault?: string;
     }
   | {
       type: 'model';
-      label: string;
       default?: ModelSlotValue;
       modelFilter?: { task?: ModelTaskRole; capability?: string };
-      help?: string;
-      group?: string;
     }
   | {
       type: 'persona';
-      label: string;
       default?: string;
-      help?: string;
-      group?: string;
     }
   | {
       type: 'scope';
-      label: string;
       multiple?: boolean;
       default?: string | string[];
-      help?: string;
-      group?: string;
-    };
+    }
+  | {
+      type: 'json';
+      default?: unknown;
+    }
+);
 
 export interface PluginConfigSchema {
   title: string;
@@ -236,10 +229,16 @@ export interface ModelCatalogEntry {
   endpointId: string;
   modelId: string;
   contextWindow?: number;
+  /** 上游返回的最大输出 token 数（与默认 defaultParams.maxTokens 区分）。 */
+  maxOutputTokens?: number;
+  supportedParameters?: string[];
+  reasoningLevels?: string[];
+  modalities?: string[];
   capabilities: ModelCapabilities;
   quirks?: ModelQuirks;
   defaultParams?: ModelCallParams;
   discoveredAt?: string;
+  manual?: boolean;
 }
 
 export interface ModelOverrideEntry {
@@ -265,6 +264,8 @@ export interface AuthRateLimitConfig {
 export interface SystemSettings {
   timezone: string;
   hfMirror: string;
+  httpProxy: string;
+  noProxy: string[];
   cacheMaxMb: number;
   trustProxyHeaders: boolean;
   authRateLimit?: AuthRateLimitConfig;

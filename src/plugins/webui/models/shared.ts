@@ -53,6 +53,49 @@ export const has = (value: Obj, key: string): boolean =>
 export const errorMessage = (err: unknown): string =>
   err instanceof Error ? err.message : String(err);
 
+export interface ModelMetadataView {
+  contextLength?: number;
+  maxOutputTokens?: number;
+  supportedParameters?: string[];
+  reasoningLevels?: string[];
+  modalities?: string[];
+}
+
+function positiveInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : undefined;
+}
+
+function metadataStrings(value: unknown, lowercase = false): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const normalized = lowercase ? trimmed.toLowerCase() : trimmed;
+    if (!out.includes(normalized)) out.push(normalized);
+  }
+  return out;
+}
+
+/** 把 catalog 内部的 contextWindow 映射为 API 的 contextLength，并只暴露合法元数据。 */
+export function modelMetadataView(entry: Obj): ModelMetadataView {
+  const contextLength = positiveInteger(entry.contextWindow);
+  const maxOutputTokens = positiveInteger(entry.maxOutputTokens);
+  const supportedParameters = metadataStrings(entry.supportedParameters);
+  const reasoningLevels = metadataStrings(entry.reasoningLevels);
+  const modalities = metadataStrings(entry.modalities, true);
+  return {
+    ...(contextLength !== undefined ? { contextLength } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(supportedParameters !== undefined ? { supportedParameters } : {}),
+    ...(reasoningLevels !== undefined ? { reasoningLevels } : {}),
+    ...(modalities !== undefined ? { modalities } : {}),
+  };
+}
+
 export function fail(status: number, message: string, details?: Obj): never {
   throw new ModelStoreError(status, message, details);
 }
@@ -97,7 +140,7 @@ export interface ProviderSourceView {
   modelCount: number;
 }
 
-export interface ProviderView {
+export interface ProviderView extends ModelMetadataView {
   uid: string;
   id: string;
   sourceId: string;
@@ -110,7 +153,6 @@ export interface ProviderView {
   manual: boolean;
   capabilities: ModelCapabilities;
   effectiveCapabilities: ModelCapabilities;
-  contextWindow?: number;
   quirks: ModelQuirks;
   defaultParams?: ModelCallParams;
   discoveredAt?: string;
@@ -120,7 +162,7 @@ export interface ProviderView {
   sourceLabel?: string;
 }
 
-export interface ProviderModelView {
+export interface ProviderModelView extends ModelMetadataView {
   uid: string;
   id: string;
   sourceId: string;
@@ -128,7 +170,6 @@ export interface ProviderModelView {
   manual: boolean;
   configured: boolean;
   capabilities: ModelCapabilities;
-  contextWindow?: number;
   quirks: ModelQuirks;
   discoveredAt?: string;
 }

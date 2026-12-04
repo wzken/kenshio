@@ -17,7 +17,15 @@ export const schema: PluginConfigSchema = {
   title: '用量统计与链路追踪',
   fields: {
     enableTrace: { type: 'boolean', label: '链路详情记录开关', default: false },
-    retentionDays: { type: 'number', label: '统计数据保留天数', default: 30 },
+    retentionDays: { type: 'number', label: '统计数据保留天数', default: 7 },
+    traceDbMaxMb: {
+      type: 'number',
+      label: '链路详情数据库上限（MB）',
+      default: 80,
+      slider: { min: 1, max: 1024, step: 1 },
+      advanced: true,
+      help: '超过后优先删除最旧的链路详情；用量统计不受影响。',
+    },
   },
 };
 
@@ -144,7 +152,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
   };
   let traceSequence = 0;
-  const retentionMs = Math.max(1, Number(config.retentionDays) || 30) * 86_400_000;
+  const retentionMs = Math.max(1, Number(config.retentionDays) || 7) * 86_400_000;
+  const traceDbMaxBytes = Math.max(1, Number(config.traceDbMaxMb) || 80) * 1024 * 1024;
 
   const traces: RecordedTrace[] = [];
   const lastUsage = new Map<string, { usage: LlmUsage; at: number }>();
@@ -236,6 +245,109 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const trimTraceStmt = ctx.storage.db.prepare(
     'DELETE FROM obs_traces WHERE seq <= (SELECT seq FROM obs_traces ORDER BY seq DESC LIMIT 1 OFFSET ?)',
   );
+  const traceBytesStmt = ctx.storage.db.prepare(
+    'SELECT COALESCE(SUM(length(CAST(payload AS BLOB))), 0) AS bytes FROM obs_traces',
+  );
+  const traceSizesStmt = ctx.storage.db.prepare(
+    'SELECT seq, length(CAST(payload AS BLOB)) AS bytes FROM obs_traces ORDER BY seq DESC',
+  );
+  const oldestTraceStmt = ctx.storage.db.prepare(
+    'SELECT seq FROM obs_traces ORDER BY seq ASC LIMIT 1',
+  );
+  const deleteOldTracesStmt = ctx.storage.db.prepare(
+    'DELETE FROM obs_traces WHERE seq <= ?',
+  );
+
+  const databaseFilePath = (): string | undefined => {
+    try {
+      const rows = ctx.storage.db.prepare('PRAGMA database_list').all() as Array<{
+        name?: unknown;
+        file?: unknown;
+      }>;
+      const main = rows.find((row) => row.name === 'main');
+      const file = typeof main?.file === 'string' ? main.file.trim() : '';
+      return file && file !== ':memory:' ? path.resolve(file) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const databaseFootprintBytes = (filePath: string): number => {
+    let total = 0;
+    for (const suffix of ['', '-wal']) {
+      try {
+        total += fs.statSync(`${filePath}${suffix}`).size;
+      } catch {
+        // Missing WAL is normal outside WAL mode.
+      }
+    }
+    return total;
+  };
+  const checkpointWal = (): void => {
+    try {
+      ctx.storage.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Checkpointing can be blocked by another reader; size will be retried next round.
+    }
+  };
+  const vacuumDatabase = (): void => {
+    try {
+      ctx.storage.db.exec('VACUUM');
+    } catch (error) {
+      log.warn('压缩链路详情数据库失败', error);
+    }
+  };
+  /**
+   * `traceDbMaxMb` applies to the real file footprint, not just payload bytes:
+   * deleting rows only frees pages, so checkpoint + VACUUM are required for the cap to take effect.
+   */
+  const trimTraceStorage = (): void => {
+    const filePath = databaseFilePath();
+    if (!filePath) return;
+    checkpointWal();
+    if (databaseFootprintBytes(filePath) <= traceDbMaxBytes) return;
+
+    vacuumDatabase();
+    checkpointWal();
+    if (databaseFootprintBytes(filePath) <= traceDbMaxBytes) return;
+
+    for (let round = 0; round < 8; round += 1) {
+      const footprint = databaseFootprintBytes(filePath);
+      if (footprint <= traceDbMaxBytes) return;
+      const current = traceBytesStmt.get() as { bytes?: unknown } | undefined;
+      const payloadBytes = Number(current?.bytes) || 0;
+      const rows = traceSizesStmt.all() as Array<{ seq: number; bytes: number }>;
+      if (rows.length === 0) return;
+
+      const overhead = Math.max(0, footprint - payloadBytes);
+      const targetPayload = Math.max(0, traceDbMaxBytes - overhead);
+      let keptBytes = 0;
+      let cutoff: number | undefined;
+      for (const row of rows) {
+        const size = Math.max(0, Number(row.bytes) || 0);
+        if (keptBytes + size > targetPayload) {
+          cutoff = row.seq;
+          break;
+        }
+        keptBytes += size;
+      }
+      if (cutoff === undefined) {
+        cutoff = (oldestTraceStmt.get() as { seq?: unknown } | undefined)?.seq as number | undefined;
+      }
+      if (cutoff === undefined) return;
+
+      deleteOldTracesStmt.run(cutoff);
+      vacuumDatabase();
+      checkpointWal();
+      if (databaseFootprintBytes(filePath) <= traceDbMaxBytes) return;
+    }
+    log.warn(`链路详情数据库仍超过 ${traceDbMaxBytes} bytes（用量统计保留，无法继续压缩）`);
+  };
+  const pruneExpiredMetrics = (now = Date.now()): void => {
+    const cutoff = now - retentionMs;
+    pruneUsageStmt.run(cutoff);
+    pruneTraceMetricsStmt.run(cutoff);
+    pruneErrorStmt.run(cutoff);
+  };
   const upsertToolStatStmt = ctx.storage.db.prepare(
     `INSERT INTO obs_tool_stats (tool_name, mount_count, uncached_tokens) VALUES (?, 1, ?)
      ON CONFLICT(tool_name) DO UPDATE SET
@@ -256,6 +368,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       },
     });
   };
+
+  try {
+    pruneExpiredMetrics();
+    trimTraceStorage();
+  } catch (error) {
+    log.warn('清理超限链路详情失败', error);
+  }
 
   ctx.on('bot/prepare-context', captureRequest);
   ctx.on('bot/after-llm', (req) => captureRequest(req));
@@ -346,6 +465,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     try {
       insertTraceStmt.run(recorded.id, recorded.ts, JSON.stringify(recorded));
       trimTraceStmt.run(MAX_TRACES);
+      trimTraceStorage();
     } catch (error) {
       // 轨迹落盘失败不影响聚合
       log.warn('链路详情落盘失败', error);

@@ -130,6 +130,16 @@ export async function addManualModel(
       quirks: input.quirks,
       defaultParams: input.defaultParams,
       ...(input.contextWindow !== undefined ? { contextWindow: input.contextWindow } : {}),
+      ...(input.maxOutputTokens !== undefined ? { maxOutputTokens: input.maxOutputTokens } : {}),
+      ...(input.supportedParameters && input.supportedParameters.length > 0
+        ? { supportedParameters: input.supportedParameters }
+        : {}),
+      ...(input.reasoningLevels && input.reasoningLevels.length > 0
+        ? { reasoningLevels: input.reasoningLevels }
+        : {}),
+      ...(input.modalities && input.modalities.length > 0
+        ? { modalities: input.modalities }
+        : {}),
     },
   });
   return data.provider;

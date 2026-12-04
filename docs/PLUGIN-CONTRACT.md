@@ -44,6 +44,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | ApprovalService | registerAnswerer | registerAnswerer(answerer: ApprovalAnswerer, priority?: number): () => void; |
 | ApprovalService | effectivePolicy | effectivePolicy(sessionId?: string): ApprovalPolicy; |
 | ApprovalService | setPolicy | setPolicy(sessionId: string, policy: ApprovalPolicy): void; |
+| ApprovalService | updateConfig | updateConfig(config: Record<string, unknown>): void; |
 | AuthService | isAdmin | isAdmin(event: UnifiedMessageEvent): boolean; |
 | GovernanceService | getRule | getRule(sessionId: string, chatType: ChatType): GovernanceRule \| undefined; |
 | GovernanceService | listRules | listRules(): GovernanceRule[]; |
@@ -53,11 +54,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | GovernanceService | defaultRateLimitPerMin | readonly defaultRateLimitPerMin: number; |
 | GovernanceService | strangerPrivateDailyLimit | readonly strangerPrivateDailyLimit?: number; |
 | GovernanceService | counters | counters?(input: { sessionId: string; scopeKey: ScopeKey; senderId?: string; now: number }): GovernanceCounters; |
+| GovernanceService | updateConfig | updateConfig(config: Record<string, unknown>): void; |
 | JobService | start | start(spec: JobSpec): string; |
 | JobService | list | list(filter?: { owner?: string; status?: JobStatus }): JobInfo[]; |
 | JobService | get | get(id: string): JobInfo \| undefined; |
 | JobService | cancel | cancel(id: string, reason?: string): boolean; |
 | JobService | subscribe | subscribe(listener: (event: JobEvent) => void): () => void; |
+| JobService | updateConfig | updateConfig(config: Record<string, unknown>): void; |
 | LifecycleService | safeMode | readonly safeMode: boolean; |
 | LifecycleService | restartBot | restartBot(opt?: { exitCode?: 42 \| 43; reason?: string; replyTo?: MessageTarget; }): Promise<never>; |
 | LlmService | chat | chat(req: ChatRequest): Promise<ChatResult>; |
@@ -66,10 +69,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | LlmService | embed | embed(req: EmbedRequest): Promise<EmbedResult>; |
 | LlmService | embedProfile | embedProfile(modality?: 'text' \| 'vision'): EmbedProfile \| undefined; |
 | LlmService | transcribe | transcribe(req: LlmTranscribeRequest): Promise<LlmTranscribeResult>; |
+| LlmService | updateConfig | updateConfig?(config: Record<string, unknown>): void; |
 | LoggerService | forPlugin | forPlugin(name: string): PluginLogger; |
 | LoggerService | setLevel | setLevel(name: string, level: LogLevel \| null): void; |
 | LoggerService | listLevels | listLevels(): Record<string, LogLevel>; |
 | LoggerService | defaultLevel | readonly defaultLevel: LogLevel; |
+| LoggerService | updateConfig | updateConfig(config: Record<string, unknown>): void; |
 | PipelineService | newConversation | newConversation(sessionId: string): void; |
 | PipelineService | registerGuard | registerGuard( name: string, fn: (event: UnifiedMessageEvent) => boolean \| void \| Promise<boolean \| void>, ): () => void; |
 | PipelineService | runGuards | runGuards(event: UnifiedMessageEvent): Promise<string \| undefined>; |
@@ -78,7 +83,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | PipelineService | invokeTool | invokeTool(name: string, args: unknown, event?: UnifiedMessageEvent, signal?: AbortSignal): Promise<string \| ReplyContent>; |
 | PipelineService | listTools | listTools(): ToolInfo[]; |
 | PipelineService | setToolPolicy | setToolPolicy(name: string, policy: ToolPolicy \| null): void; |
-| PipelineService | isSlashOnlyCommand | isSlashOnlyCommand(text: string): boolean; |
+| PipelineService | isSlashOnlyCommand | isSlashOnlyCommand(text: string, chatType?: ChatType, isAtBot?: boolean): boolean; |
 | PipelineService | handleControl | handleControl(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<boolean>; |
 | PipelineService | getSafetyPolicy | getSafetyPolicy?(): { blockedWords: readonly string[]; replyText: string }; |
 | PipelineService | getConfig | getConfig?(): PipelineRuntimeConfig; |
@@ -218,6 +223,7 @@ ctx.pipeline.registerTool({
 | PluginJsonStore | interface | export interface PluginJsonStore<T> { readonly filePath: string; load(): T; save(value: T): void; update(mutator: (current: T) => T): T; } |
 | PluginJsonStoreOptions | interface | export interface PluginJsonStoreOptions<T> { /** 文件不存在或内容不可用时返回的新值；每次都会重新调用并做深拷贝。 */ defaultValue: () => T; /** 可选的结构校验；失败时退回 `defaultValue()`。 */ validate?: (v |
 | RankedCandidate | interface | export interface RankedCandidate { id: number; score?: number; } |
+| SystemProxyConfig | interface | export interface SystemProxyConfig { httpProxy?: string; noProxy?: readonly string[]; } |
 | SandboxDriverMode | type | export type SandboxDriverMode = 'auto' \| 'local' \| 'sidecar'; |
 | LocalSandboxRequest | interface | export interface LocalSandboxRequest { scopeHash: string; language: 'python' \| 'bash'; code: string; timeoutSec: number; signal: AbortSignal; } |
 | SandboxResponse | interface | export interface SandboxResponse { ok: boolean; exitCode: number; timedOut: boolean; stdout: string; stderr: string; changedFiles: Array<{ path: string; size: n |
@@ -336,7 +342,7 @@ ctx.pipeline.registerTool({
 | QuotedMessage | interface | export interface QuotedMessage { messageId?: string; senderId?: string; senderName?: string; text?: string; images?: { url?: string; path?: string }[]; videos?: |
 | ReplyContent | type | export type ReplyContent = \| string \| (RichMessageParts & { text?: string; images?: string[]; /** * 显式交稿产物：由 `present_artifact` 等工具返回。 * WebChat 用它在右侧产物抽屉中打开预览； |
 | RichMessageParts | interface | export interface RichMessageParts { /** @ 目标 QQ（OneBot `at` 段）。 */ ats?: string[]; /** QQ 表情 ID（OneBot `face` 段）。 */ faces?: number[]; /** 语音文件/URL（OneBot `reco |
-| SchemaField | type | export type SchemaField = \| { type: 'string' \| 'textarea' \| 'string[]'; label: string; default?: unknown; help?: string; secret?: boolean; group?: string; } \| { |
+| SchemaField | type | export type SchemaField = SchemaFieldCommon & ( \| { type: 'string' \| 'textarea' \| 'string[]'; default?: unknown; secret?: boolean; } \| { type: 'number'; default |
 | ScopeKey | type | export type ScopeKey = `${string}:${ChatType}:${string}` \| `persona:${string}`; |
 | SenderRole | type | export type SenderRole = 'owner' \| 'admin' \| 'member'; |
 | SupersedeInput | interface | export interface SupersedeInput { scopeKey: ScopeKey; visibility: Visibility; personaId?: string; content: string; subjectKey: string; anchors?: readonly string |

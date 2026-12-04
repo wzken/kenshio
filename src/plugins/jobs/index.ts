@@ -86,12 +86,12 @@ const jobScope = new AsyncLocalStorage<string>();
 class JobsServiceImpl extends Service implements JobService {
   private readonly ownerCtx: Context;
   private readonly log: ReturnType<NonNullable<ReturnType<Context['get']>>['forPlugin']> | undefined;
-  private readonly maxJobs: number;
-  private readonly maxJobsPerOwner: number;
-  private readonly defaultMaxDurationMs: number;
-  private readonly outputLimitChars: number;
-  private readonly maxTerminalRecords: number;
-  private readonly terminalRetentionMs: number;
+  private maxJobs = 32;
+  private maxJobsPerOwner = 2;
+  private defaultMaxDurationMs = 600_000;
+  private outputLimitChars = 8192;
+  private maxTerminalRecords = MAX_TERMINAL_RECORDS;
+  private terminalRetentionMs = TERMINAL_RETENTION_MS;
   private readonly records = new Map<string, JobRecord>();
   private readonly listeners = new Set<(event: JobEvent) => void>();
   private readonly effects: EffectDispatcher;
@@ -103,15 +103,7 @@ class JobsServiceImpl extends Service implements JobService {
     this.effects = config.effects;
     const logs = ctx.get('logs') as { forPlugin(name: string): unknown } | undefined;
     this.log = logs?.forPlugin('jobs') as typeof this.log;
-    this.maxJobs = Math.max(1, Math.floor(config.maxJobs ?? 32));
-    this.maxJobsPerOwner = Math.max(1, Math.floor(config.maxJobsPerOwner ?? 2));
-    this.defaultMaxDurationMs = Math.min(
-      HARD_MAX_DURATION_MS,
-      Math.max(1000, Math.floor(config.maxDurationMs ?? 600_000)),
-    );
-    this.outputLimitChars = Math.max(256, Math.floor(config.outputLimitChars ?? 8192));
-    this.maxTerminalRecords = Math.max(1, Math.floor(config.maxTerminalRecords ?? MAX_TERMINAL_RECORDS));
-    this.terminalRetentionMs = Math.max(0, Math.floor(config.terminalRetentionMs ?? TERMINAL_RETENTION_MS));
+    this.updateConfig(config as unknown as Record<string, unknown>);
     this.scheduleDeliveryHistoryPrune();
 
     // 关机/卸载：先发 stop 信号，再统一清理（不等待业务方，避免拖死退出流程）
@@ -127,6 +119,20 @@ class JobsServiceImpl extends Service implements JobService {
       this.disposed = true;
       this.records.clear();
     });
+  }
+
+  updateConfig(config: Record<string, unknown>): void {
+    const integer = (value: unknown, fallback: number, min: number, max: number): number => {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? Math.min(max, Math.max(min, Math.floor(parsed))) : fallback;
+    };
+    this.maxJobs = integer(config.maxJobs, 32, 1, 1_000);
+    this.maxJobsPerOwner = integer(config.maxJobsPerOwner, 2, 1, 1_000);
+    this.defaultMaxDurationMs = integer(config.maxDurationMs, 600_000, 1000, HARD_MAX_DURATION_MS);
+    this.outputLimitChars = integer(config.outputLimitChars, 8192, 256, 1_000_000);
+    this.maxTerminalRecords = integer(config.maxTerminalRecords, MAX_TERMINAL_RECORDS, 1, 100_000);
+    this.terminalRetentionMs = integer(config.terminalRetentionMs, TERMINAL_RETENTION_MS, 0, Number.MAX_SAFE_INTEGER);
+    this.pruneSettled(Date.now());
   }
 
   start(spec: JobSpec): string {

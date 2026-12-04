@@ -18,6 +18,8 @@ import {
   parseQuirks,
   plain,
   quirks,
+  modelMetadataView,
+  type ModelMetadataView,
   type Obj,
   type ProviderView,
 } from './shared.ts';
@@ -57,6 +59,7 @@ export function buildProviderView(
   const enable = override?.enabled !== false;
   const sourceEnabled = source ? source.enabled !== false : true;
   const view: ProviderView = {
+    ...modelMetadataView(entry),
     uid,
     id: uid,
     sourceId: typeof entry.endpointId === 'string' ? entry.endpointId : (parts?.endpointId ?? ''),
@@ -74,13 +77,6 @@ export function buildProviderView(
     orphan: source === undefined,
     roleRefs: roleRefIndex.get(uid) ?? [],
   };
-  if (
-    typeof entry.contextWindow === 'number' &&
-    Number.isInteger(entry.contextWindow) &&
-    entry.contextWindow > 0
-  ) {
-    view.contextWindow = entry.contextWindow;
-  }
   const defaultParams = callParams(override?.defaultParams) ?? callParams(entry.defaultParams);
   if (defaultParams) view.defaultParams = defaultParams;
   if (typeof entry.discoveredAt === 'string' && entry.discoveredAt) {
@@ -98,10 +94,7 @@ export interface ProviderFilter {
 
 export interface ProviderListResult {
   providers: ProviderView[];
-  modelMetadata: Record<
-    string,
-    { contextWindow?: number; capabilities: ModelCapabilities }
-  >;
+  modelMetadata: Record<string, ModelMetadataView & { capabilities: ModelCapabilities }>;
 }
 
 export function listProviders(
@@ -125,8 +118,8 @@ export function listProviders(
     const sourceId = splitModelUid(uid)?.endpointId ?? '';
     const modelCapabilities = capabilities(entry.capabilities);
     modelMetadata[uid] = {
+      ...modelMetadataView(entry),
       capabilities: modelCapabilities,
-      ...(typeof entry.contextWindow === 'number' ? { contextWindow: entry.contextWindow } : {}),
     };
     if (filter.source !== undefined && sourceId !== filter.source) continue;
     const view = buildProviderView(
@@ -223,7 +216,43 @@ const MANUAL_ENTRY_KEYS = new Set([
   'quirks',
   'defaultParams',
   'contextWindow',
+  'maxOutputTokens',
+  'supportedParameters',
+  'reasoningLevels',
+  'modalities',
 ]);
+
+const MAX_MODEL_METADATA_ITEMS = 64;
+
+function parseMetadataList(raw: unknown, field: string): string[] | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (!Array.isArray(raw)) {
+    fail(400, `Invalid model entry: "${field}" must be an array of strings`);
+  }
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      fail(400, `Invalid model entry: "${field}" must only contain strings`);
+    }
+    const value = item.trim();
+    if (!value) {
+      fail(400, `Invalid model entry: "${field}" must not contain empty strings`);
+    }
+    if (!out.includes(value)) out.push(value);
+  }
+  if (out.length > MAX_MODEL_METADATA_ITEMS) {
+    fail(400, `Invalid model entry: "${field}" must contain at most ${MAX_MODEL_METADATA_ITEMS} items`);
+  }
+  return out;
+}
+
+function parseOptionalTokenLimit(raw: unknown, field: string): number | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw <= 0) {
+    fail(400, `Invalid model entry: "${field}" must be a positive integer`);
+  }
+  return raw;
+}
 
 function parseManualModelInput(raw: unknown): {
   uid: string;
@@ -285,6 +314,10 @@ export async function addManualModel(dataDir: string, rawInput: unknown): Promis
       }
       contextWindow = input.contextWindow;
     }
+    const maxOutputTokens = parseOptionalTokenLimit(input.maxOutputTokens, 'maxOutputTokens');
+    const supportedParameters = parseMetadataList(input.supportedParameters, 'supportedParameters');
+    const reasoningLevels = parseMetadataList(input.reasoningLevels, 'reasoningLevels');
+    const modalities = parseMetadataList(input.modalities, 'modalities');
     const inferred = inferModelCatalogEntry(parsed.endpointId, parsed.modelId);
     const base: Obj = existing
       ? { ...existing }
@@ -325,6 +358,17 @@ export async function addManualModel(dataDir: string, rawInput: unknown): Promis
       (typeof base.contextWindow === 'number' ? base.contextWindow : undefined);
     if (nextContextWindow !== undefined) nextEntry.contextWindow = nextContextWindow;
     else delete nextEntry.contextWindow;
+    const baseMetadata = modelMetadataView(base);
+    const nextMetadata = {
+      maxOutputTokens: maxOutputTokens ?? baseMetadata.maxOutputTokens,
+      supportedParameters: supportedParameters ?? baseMetadata.supportedParameters,
+      reasoningLevels: reasoningLevels ?? baseMetadata.reasoningLevels,
+      modalities: modalities ?? baseMetadata.modalities,
+    };
+    for (const [key, value] of Object.entries(nextMetadata)) {
+      if (value !== undefined) nextEntry[key] = value;
+      else delete nextEntry[key];
+    }
     const writes: Array<{ name: 'endpoints.json' | 'model-catalog.json'; value: unknown }> = [
       { name: 'model-catalog.json', value: { ...store.catalogRaw, [parsed.uid]: nextEntry } },
     ];

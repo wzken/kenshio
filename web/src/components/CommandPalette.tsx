@@ -74,10 +74,9 @@ const CONFIG_COMMANDS: Array<{
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: 'cfg-ai', label: '配置：AI 与流水线', hint: '消息流水线、模型路由与向量参数', keywords: 'pipeline router 超时 重试 防抖 唤醒', nav: 'config', subTab: 'ai', icon: Workflow },
-  { id: 'cfg-platforms', label: '配置：平台与消息', hint: 'OneBot v11 连接地址与重连策略', keywords: 'onebot qq ws 协议 重连 平台', nav: 'config', subTab: 'platforms', icon: Network },
-  { id: 'cfg-access', label: '配置：访问与限流', hint: '会话治理与陌生会话保护', keywords: 'governance 限流 治理 保护', nav: 'config', subTab: 'access', icon: ShieldAlert },
-  { id: 'cfg-sessions', label: '配置：对话规则', hint: '按群聊与私聊分别管理唤醒规则', keywords: 'sessions rules 对话 群聊 私聊 规则', nav: 'config', subTab: 'sessions', icon: MessageSquare },
-  { id: 'cfg-storage', label: '配置：本地存储', hint: '数据库归档与磁盘占用策略', keywords: 'storage disk 存储 归档 缓存', nav: 'system', subTab: 'storage', icon: Database },
+  { id: 'cfg-platforms', label: '配置：平台与接入', hint: 'OneBot 与 Telegram 连接策略', keywords: 'onebot telegram qq ws 协议 重连 平台', nav: 'config', subTab: 'platforms', icon: Network },
+  { id: 'cfg-access', label: '配置：访问与治理', hint: '会话治理、审批与专属规则', keywords: 'governance approval sessions 限流 治理 审批 会话', nav: 'config', subTab: 'access', icon: ShieldAlert },
+  { id: 'cfg-storage', label: '配置：系统与存储', hint: '日志、数据库归档与端口策略', keywords: 'storage logging webui system disk 存储 归档 缓存', nav: 'config', subTab: 'system', icon: Database },
   { id: 'cfg-raw', label: '配置：源码配置', hint: '查看与编辑模块及插件参数文件', keywords: 'json raw config 源码 参数文件', nav: 'config', subTab: 'raw-json', icon: FileCode2 },
 ];
 

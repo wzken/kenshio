@@ -175,7 +175,8 @@ export function ProviderModelsPanel({
       ) : (
         <div>
           {visibleProviders.map((provider) => {
-            const ctx = formatContextWindow(provider.contextWindow);
+            const ctx = formatContextWindow(provider.contextLength);
+            const maxOutput = formatContextWindow(provider.maxOutputTokens);
             const roleRefs = provider.roleRefs ?? [];
             const embedding = isEmbeddingProvider(provider);
             return (
@@ -198,6 +199,9 @@ export function ProviderModelsPanel({
                       {provider.model || provider.uid}
                     </span>
                     {ctx && <span className="font-mono text-[12px] text-zinc-400">{ctx}</span>}
+                    {maxOutput && (
+                      <span className="font-mono text-[12px] text-zinc-400">输出 {maxOutput}</span>
+                    )}
                     {!embedding && (
                       <span className="inline-flex items-center gap-1.5 text-zinc-400">
                         {provider.effectiveCapabilities.vision && (
@@ -298,7 +302,8 @@ export function ProviderModelsPanel({
           ) : (
             <div className="max-h-72 overflow-y-auto">
               {unconfigured.map((candidate) => {
-                const ctx = formatContextWindow(candidate.contextWindow);
+                const ctx = formatContextWindow(candidate.contextLength);
+                const maxOutput = formatContextWindow(candidate.maxOutputTokens);
                 return (
                   <div
                     key={candidate.uid}
@@ -317,6 +322,11 @@ export function ProviderModelsPanel({
                         {candidate.model || candidate.uid}
                       </span>
                       {ctx && <span className="ml-2 font-mono text-[12px] text-zinc-400">{ctx}</span>}
+                      {maxOutput && (
+                        <span className="ml-2 font-mono text-[12px] text-zinc-400">
+                          输出 {maxOutput}
+                        </span>
+                      )}
                     </div>
                     <Button variant="ghost" size="xs" onClick={() => onAddCandidate(candidate)}>
                       详细添加

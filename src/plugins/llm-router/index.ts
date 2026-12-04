@@ -6,6 +6,7 @@ import {
   pluginLogger,
   type ChatRequest,
   type ChatResult,
+  type ContentPart,
   type EmbedProfile,
   type EmbedRequest,
   type EmbedResult,
@@ -55,6 +56,7 @@ import {
   resolveRoleCandidates,
 } from './routing.ts';
 import { DEFAULT_MAX_IMAGE_BYTES, type ImageResizerFn } from './sanitize.ts';
+import { configureSystemProxy, systemProxyFetch } from '../../runtime/proxy.ts';
 
 export const name = 'llm-router';
 export const inject: string[] = [];
@@ -68,11 +70,32 @@ export const schema: PluginConfigSchema = {
       default: 2,
       slider: { min: 0, max: 5, step: 1 },
     },
+    retryBaseDelayMs: {
+      type: 'number',
+      label: '重试基础退避（毫秒）',
+      default: 300,
+      slider: { min: 0, max: 10_000, step: 100 },
+      advanced: true,
+    },
     maxImageEdge: {
       type: 'number',
       label: '输入图片最大边长（像素）',
       default: 1280,
       slider: { min: 256, max: 4096, step: 64 },
+    },
+    maxImageBytes: {
+      type: 'number',
+      label: '输入图片字节上限',
+      default: DEFAULT_MAX_IMAGE_BYTES,
+      slider: { min: 64 * 1024, max: 50 * 1024 * 1024, step: 64 * 1024 },
+      advanced: true,
+    },
+    allowedImageDirs: {
+      type: 'string[]',
+      label: '允许读取的图片目录',
+      default: [],
+      advanced: true,
+      help: '留空时使用 data/media/blobs、data/media-cache 与 data/cache。',
     },
     embedTimeoutMs: {
       type: 'number',
@@ -85,6 +108,25 @@ export const schema: PluginConfigSchema = {
       label: 'ASR 语音转写超时（毫秒）',
       default: 60_000,
       slider: { min: 1_000, max: 300_000, step: 1_000 },
+    },
+    imageCaption: {
+      type: 'boolean',
+      label: '非视觉模型识图回退',
+      default: false,
+      advanced: true,
+      help: '目标模型不支持图片输入时，先调用视觉模型生成中文描述，再继续原请求。',
+    },
+    defaultImageCaptionProviderId: {
+      type: 'string',
+      label: '识图回退模型（留空使用视觉角色路由）',
+      default: '',
+      advanced: true,
+    },
+    imageCaptionPrompt: {
+      type: 'textarea',
+      label: '识图提示词',
+      default: 'Please describe the image using Chinese.',
+      advanced: true,
     },
   },
 };
@@ -118,6 +160,11 @@ export interface LlmRouterConfig {
   maxImageEdge?: number;
   maxImageBytes?: number;
   allowedImageDirs?: string[];
+  imageCaption?: boolean;
+  defaultImageCaptionProviderId?: string;
+  imageCaptionPrompt?: string;
+  httpProxy?: string;
+  noProxy?: string[];
   endpointsConfig?: EndpointsFileConfig;
   catalog?: Record<string, ModelCatalogEntry>;
   overrides?: Record<string, ModelOverrideEntry>;
@@ -129,13 +176,16 @@ export class LlmRouterService extends Service implements LlmService {
   private readonly ownerCtx: Context;
   private readonly log: PluginLogger;
   private readonly dataDir?: string;
-  private readonly retryCount: number;
-  private readonly retryBaseDelayMs: number;
-  private readonly embedTimeoutMs: number;
-  private readonly asrTimeoutMs: number;
-  private readonly maxImageEdge: number;
-  private readonly maxImageBytes: number;
-  private readonly allowedImageDirs: string[];
+  private retryCount = 2;
+  private retryBaseDelayMs = 300;
+  private embedTimeoutMs = DEFAULT_EMBED_TIMEOUT_MS;
+  private asrTimeoutMs = DEFAULT_ASR_TIMEOUT_MS;
+  private maxImageEdge = 1280;
+  private maxImageBytes = DEFAULT_MAX_IMAGE_BYTES;
+  private allowedImageDirs: string[] = [];
+  private imageCaption = false;
+  private defaultImageCaptionProviderId = '';
+  private imageCaptionPrompt = 'Please describe the image using Chinese.';
   private readonly fetchImpl: typeof fetch;
   private readonly imageResizer?: ImageResizerFn;
   private readonly useDiskEndpoints: boolean;
@@ -158,12 +208,6 @@ export class LlmRouterService extends Service implements LlmService {
     this.ownerCtx = ctx;
     this.log = pluginLogger(ctx, 'llm-router');
     this.dataDir = config.dataDir;
-    this.retryCount = Math.max(0, Math.floor(config.retryCount ?? 2));
-    this.retryBaseDelayMs = Math.max(0, Math.floor(config.retryBaseDelayMs ?? 300));
-    this.embedTimeoutMs = Math.max(0, Math.floor(config.embedTimeoutMs ?? DEFAULT_EMBED_TIMEOUT_MS));
-    this.asrTimeoutMs = Math.max(1000, Math.min(300_000, Math.floor(config.asrTimeoutMs ?? DEFAULT_ASR_TIMEOUT_MS)));
-    this.maxImageEdge = Math.max(64, Math.floor(config.maxImageEdge ?? 1280));
-    this.maxImageBytes = Math.max(1, Math.floor(config.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES));
     this.allowedImageDirs =
       config.allowedImageDirs ??
       (this.dataDir
@@ -173,8 +217,20 @@ export class LlmRouterService extends Service implements LlmService {
             path.join(this.dataDir, 'cache'),
           ]
         : []);
-    this.fetchImpl = config.fetchImpl ?? globalThis.fetch;
+    this.fetchImpl = config.fetchImpl ?? systemProxyFetch;
     this.imageResizer = config.imageResizer;
+    const injected = (config as Record<string, unknown>).__systemSettings;
+    const systemSettings = injected && typeof injected === 'object' && !Array.isArray(injected)
+      ? injected as Record<string, unknown>
+      : {};
+    configureSystemProxy({
+      ...(typeof config.httpProxy === 'string'
+        ? { httpProxy: config.httpProxy }
+        : typeof systemSettings.httpProxy === 'string' ? { httpProxy: systemSettings.httpProxy } : {}),
+      ...(Array.isArray(config.noProxy)
+        ? { noProxy: config.noProxy }
+        : Array.isArray(systemSettings.noProxy) ? { noProxy: systemSettings.noProxy as string[] } : {}),
+    });
     this.useDiskEndpoints = !config.endpointsConfig && Boolean(this.dataDir);
     this.useDiskCatalog = !config.catalog && Boolean(this.dataDir);
 
@@ -192,6 +248,48 @@ export class LlmRouterService extends Service implements LlmService {
 
     if (endpointsPath) this.endpointsSig = readFileSignature(endpointsPath);
     if (catalogPath) this.catalogSig = readFileSignature(catalogPath);
+    this.updateConfig(config as Record<string, unknown>);
+  }
+
+  updateConfig(config: Record<string, unknown>): void {
+    const integer = (value: unknown, fallback: number, min: number, max: number): number => {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? Math.max(min, Math.min(max, Math.floor(parsed))) : fallback;
+    };
+    this.retryCount = integer(config.retryCount, this.retryCount, 0, 20);
+    this.retryBaseDelayMs = integer(config.retryBaseDelayMs, this.retryBaseDelayMs, 0, 60_000);
+    this.embedTimeoutMs = integer(config.embedTimeoutMs, this.embedTimeoutMs, 0, 600_000);
+    this.asrTimeoutMs = integer(config.asrTimeoutMs, this.asrTimeoutMs, 1_000, 300_000);
+    this.maxImageEdge = integer(config.maxImageEdge, this.maxImageEdge, 64, 16_384);
+    this.maxImageBytes = integer(config.maxImageBytes, this.maxImageBytes, 1, 100 * 1024 * 1024);
+    if (Array.isArray(config.allowedImageDirs)) {
+      const configured = config.allowedImageDirs
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => path.resolve(item.trim()));
+      this.allowedImageDirs = configured.length > 0
+        ? configured
+        : (this.dataDir
+            ? [
+                path.join(this.dataDir, 'media', 'blobs'),
+                path.join(this.dataDir, 'media-cache'),
+                path.join(this.dataDir, 'cache'),
+              ]
+            : []);
+    }
+    if (typeof config.imageCaption === 'boolean') this.imageCaption = config.imageCaption;
+    if (typeof config.defaultImageCaptionProviderId === 'string') {
+      this.defaultImageCaptionProviderId = config.defaultImageCaptionProviderId.trim();
+    }
+    if (typeof config.imageCaptionPrompt === 'string' && config.imageCaptionPrompt.trim()) {
+      this.imageCaptionPrompt = config.imageCaptionPrompt.trim();
+    }
+    if (Object.prototype.hasOwnProperty.call(config, 'httpProxy')
+      || Object.prototype.hasOwnProperty.call(config, 'noProxy')) {
+      configureSystemProxy({
+        ...(typeof config.httpProxy === 'string' ? { httpProxy: config.httpProxy } : {}),
+        ...(Array.isArray(config.noProxy) ? { noProxy: config.noProxy as string[] } : {}),
+      });
+    }
   }
 
   reloadConfig(): void {
@@ -258,8 +356,14 @@ export class LlmRouterService extends Service implements LlmService {
     for (const entry of discovered) {
       if (ignored.has(entry.uid)) continue;
       const existing = this.catalog[entry.uid];
+      if (existing?.manual === true) continue;
       const merged: ModelCatalogEntry = {
         ...entry,
+        contextWindow: entry.contextWindow ?? existing?.contextWindow,
+        maxOutputTokens: entry.maxOutputTokens ?? existing?.maxOutputTokens,
+        supportedParameters: entry.supportedParameters ?? existing?.supportedParameters,
+        reasoningLevels: entry.reasoningLevels ?? existing?.reasoningLevels,
+        modalities: entry.modalities ?? existing?.modalities,
         quirks: { ...entry.quirks, ...(existing?.quirks ?? {}) },
         defaultParams: existing?.defaultParams ?? entry.defaultParams,
       };
@@ -298,6 +402,7 @@ export class LlmRouterService extends Service implements LlmService {
         if (!entry || !entry.uid) continue;
         if (ignored.has(entry.uid)) continue;
         const onDisk = next[entry.uid];
+        if (onDisk?.manual === true) continue;
         next[entry.uid] = onDisk
           ? {
               ...onDisk,
@@ -404,18 +509,22 @@ export class LlmRouterService extends Service implements LlmService {
   }
 
   /** 只跑一个指定候选；judge 需要严格控制主/备顺序时直接复用。 */
-  private chatCandidate(
+  private async chatCandidate(
     uid: string,
     req: ChatRequest,
     roleConfig: RoleRouteConfig | undefined,
     extra: { responseFormatJson?: boolean },
     streamState: { emittedDelta: boolean },
+    skipImageCaption = false,
   ): Promise<ChatResult> {
     const blockText = req.systemBlocks?.map((block) => block.text).join('\n\n');
     const request: ChatRequest = blockText ? { ...req, systemPrompt: blockText } : req;
+    const captionedRequest = skipImageCaption
+      ? request
+      : await this.captionImagesForNonVisionCandidate(uid, request);
     return executeCandidateWithHealing({
       uid,
-      req: request,
+      req: captionedRequest,
       roleConfig,
       responseFormatJson: extra.responseFormatJson,
       streamState,
@@ -431,6 +540,118 @@ export class LlmRouterService extends Service implements LlmService {
       persistCatalog: (entries) => this.persistCatalog(entries),
       onUsage: (usage) => this.ownerCtx.emit('llm/usage', usage),
     });
+  }
+
+  private hasImages(req: ChatRequest): boolean {
+    return req.messages.some((message) =>
+      Array.isArray(message.content) && message.content.some((part) => part.type === 'image'),
+    );
+  }
+
+  /**
+   * 非视觉目标模型的识图回退：先用视觉模型把图片转成文字，再执行原请求。
+   * 任意失败都退回 sanitize 的 `[图片]` 占位，绝不阻断主请求。
+   */
+  private async captionImagesForNonVisionCandidate(
+    targetUid: string,
+    req: ChatRequest,
+  ): Promise<ChatRequest> {
+    if (!this.imageCaption || !this.hasImages(req)) return req;
+    const target = this.getEffectiveMeta(targetUid);
+    if (target.capabilities.vision) return req;
+
+    let providerUid = this.resolveImageCaptionProviderUid(this.defaultImageCaptionProviderId);
+    if (!providerUid) {
+      try {
+        providerUid = resolveRoleCandidates(this.endpointsConfig, 'vision').uids[0] ?? '';
+      } catch {
+        providerUid = '';
+      }
+    }
+    if (!providerUid) return req;
+    let providerVision = false;
+    try {
+      providerVision = this.getEffectiveMeta(providerUid).capabilities.vision;
+    } catch {
+      providerVision = false;
+    }
+    if (!providerVision) return req;
+
+    const messages: ChatRequest['messages'] = [];
+    for (const message of req.messages) {
+      if (!Array.isArray(message.content)) {
+        messages.push(message);
+        continue;
+      }
+      const content: typeof message.content = [];
+      for (const part of message.content) {
+        if (part.type !== 'image') {
+          content.push(part);
+          continue;
+        }
+        const caption = await this.captionOneImage(providerUid, part, req.signal);
+        content.push({
+          type: 'text',
+          text: caption ? `[图片描述] ${caption}` : '[图片]',
+        });
+      }
+      messages.push({ ...message, content });
+    }
+    return { ...req, messages };
+  }
+
+  /** 兼容 AstrBot 的 provider ID：既可填模型 UID，也可填端点 ID。 */
+  private resolveImageCaptionProviderUid(configured: string): string {
+    const value = configured.trim();
+    if (!value) return '';
+    if (!splitModelUid(value) && this.findEndpoint(value)) {
+      const candidates = Object.values(this.catalog)
+        .filter((entry) => entry.endpointId === value)
+        .sort((a, b) => Number(b.capabilities.vision) - Number(a.capabilities.vision));
+      for (const entry of candidates) {
+        try {
+          if (this.getEffectiveMeta(entry.uid).capabilities.vision) return entry.uid;
+        } catch {
+          // 跳过不可用目录项，继续找同端点下的视觉模型。
+        }
+      }
+      return '';
+    }
+    return value;
+  }
+
+  private async captionOneImage(
+    providerUid: string,
+    image: Extract<ContentPart, { type: 'image' }>,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    try {
+      signal?.throwIfAborted();
+      const result = await this.chatCandidate(
+        providerUid,
+        {
+          model: { uid: providerUid },
+          task: 'vision',
+          sessionId: 'sys:image-caption',
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'text', text: this.imageCaptionPrompt },
+              image,
+            ],
+          }],
+          ...(signal ? { signal } : {}),
+        },
+        undefined,
+        {},
+        { emittedDelta: false },
+        true,
+      );
+      return result.text.trim();
+    } catch {
+      signal?.throwIfAborted();
+      return '';
+    }
   }
 
   chat(req: ChatRequest): Promise<ChatResult> {
@@ -453,6 +674,7 @@ export class LlmRouterService extends Service implements LlmService {
       roleConfig?.params,
       meta.override?.defaultParams,
       undefined,
+      meta.entry.maxOutputTokens,
     );
     return {
       uid,

@@ -133,6 +133,8 @@ export type KernelEffect =
   | {
       type: 'reply.send';
       scopeKey: ScopeKey;
+      /** 实际投递目标；缺省与 `scopeKey` 相同。用于隔离记忆域仍投递回原会话。 */
+      deliveryScopeKey?: ScopeKey;
       adapterId?: string;
       threadId?: string;
       replyToMessageId?: string;

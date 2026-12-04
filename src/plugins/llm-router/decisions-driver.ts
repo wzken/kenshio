@@ -3,6 +3,7 @@ import { createDeadline } from '../../engine/timeout.ts';
 import type { EndpointConfig, ModelCapabilities, ModelCatalogEntry } from './catalog.ts';
 import { resolveGeminiBase } from './gemini-driver.ts';
 import { fetchUpstream, HttpStatusError, LLM_ERROR_CODES, LlmRequestError } from './openai-driver.ts';
+import { endpointSecretValues } from './redaction.ts';
 
 /**
  * Gemini Decisions API 驱动（`gemini-decision-1`）。
@@ -174,6 +175,7 @@ function decisionEndpoint(endpoint: EndpointConfig, protocol: 'gemini' | 'openai
  */
 export async function callDecisionModel(opts: DecisionCallOptions): Promise<Record<string, JudgeAnswer>> {
   const startedAt = Date.now();
+  const secrets = endpointSecretValues(opts.endpoint);
   const protocol = opts.protocol ?? (opts.endpoint.protocol === 'gemini' ? 'gemini' : 'openai');
   if (protocol !== 'gemini' && protocol !== 'openai') {
     throw new Error(`协议 "${opts.endpoint.protocol}" 不支持 Decisions 接口`);
@@ -191,12 +193,13 @@ export async function callDecisionModel(opts: DecisionCallOptions): Promise<Reco
       headers: decisionAuthHeaders(opts.endpoint, protocol),
       body: JSON.stringify(payload),
       signal: deadline.signal,
-    });
+    }, secrets);
     if (!resp.ok) {
       throw new HttpStatusError(
         resp.status,
         await resp.text().catch(() => ''),
         resp.headers.get('retry-after'),
+        secrets,
       );
     }
     const data = await resp.json().catch((error: unknown) => {

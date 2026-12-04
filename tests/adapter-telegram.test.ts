@@ -55,6 +55,16 @@ describe('Telegram message normalization', () => {
       .toMatchObject({ isAtBot: false, text: '/status@OtherBot arg' });
   });
 
+  it('uses the configured wake prefix for commands addressed to the bot', () => {
+    const options = { wakePrefixes: ['!'] };
+    expect(normalize(message({ text: '!status@KenshioBot arg' }), options))
+      .toMatchObject({ isAtBot: true, text: '!status arg' });
+    expect(normalize(message({ text: '@KenshioBot !chat 你好' }), options))
+      .toMatchObject({ isAtBot: true, text: '!chat 你好' });
+    expect(normalize(message({ text: '/status@KenshioBot arg' }), options))
+      .toMatchObject({ isAtBot: false, text: '/status@KenshioBot arg' });
+  });
+
   it('keeps a supergroup topic on immediate replies with a single chat-level scope', async () => {
     const reply = vi.fn(async () => {});
     const event = await normalize(message({

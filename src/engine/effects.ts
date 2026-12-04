@@ -82,7 +82,7 @@ export function pruneTransportOutbox(db: Database, cutoff: number): number {
 function idempotencyKeyOf(effect: Extract<KernelEffect, { type: 'reply.send' }>): string {
   if (effect.idempotencyKey) return effect.idempotencyKey.slice(0, 200);
   const digest = createHash('sha256')
-    .update(`${effect.scopeKey}\u0000${textOf(effect.content)}`)
+    .update(`${effect.deliveryScopeKey ?? effect.scopeKey}\u0000${textOf(effect.content)}`)
     .digest('hex')
     .slice(0, 24);
   return `${effect.impulseId ?? 'anon'}:${digest}`;
@@ -188,13 +188,19 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
       if ('scopeKey' in effect && !SAFE_SCOPE_KEY_RE.test(effect.scopeKey)) {
         return { effect, ok: false, atomIds: [], error: 'invalid conversation scope' };
       }
+      if (effect.type === 'reply.send' && effect.deliveryScopeKey && !SAFE_SCOPE_KEY_RE.test(effect.deliveryScopeKey)) {
+        return { effect, ok: false, atomIds: [], error: 'invalid delivery scope' };
+      }
       switch (effect.type) {
         case 'reply.send':
         case 'message.deliver': {
           if (!options.platform) {
             return { effect, ok: false, atomIds: [], error: 'platform unavailable' };
           }
-          const scopeKey = effect.scopeKey;
+          const storageScopeKey = effect.scopeKey;
+          const scopeKey = effect.type === 'reply.send'
+            ? effect.deliveryScopeKey ?? effect.scopeKey
+            : effect.scopeKey;
           const transportOnly = effect.type === 'message.deliver';
           const { adapterId, threadId } = effect;
           // Separate transport messages by explicit adapter and namespace, without truncating caller keys.
@@ -290,7 +296,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
           }
           const write = outbox.transaction(() => {
             const atom = insertUtterance(outbox, {
-              scopeKey,
+              scopeKey: storageScopeKey,
               personaId: effect.personaId,
               content: text,
               meta: {

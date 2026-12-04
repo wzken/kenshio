@@ -4,6 +4,7 @@ import type {
 } from '../../contracts.ts';
 import { splitModelUid, type EndpointConfig, type EndpointsFileConfig } from './catalog.ts';
 import { HttpStatusError } from './openai-driver.ts';
+import { endpointSecretValues, redactUpstreamText } from './redaction.ts';
 import { isAbortError, resolveRoleCandidates, sleepWithSignal } from './routing.ts';
 
 /**
@@ -107,6 +108,7 @@ export interface OpenAiTranscribeParams {
 /** 真正发 multipart 请求；错误语义与聊天驱动保持一致（HttpStatusError 可重试判定）。 */
 export async function callOpenAiTranscribe(params: OpenAiTranscribeParams): Promise<LlmTranscribeResult> {
   const { endpoint, modelId, modelUid, request, fetchImpl, timeoutMs } = params;
+  const secrets = endpointSecretValues(endpoint);
   const audioBytes = request.audio instanceof Uint8Array ? request.audio : new Uint8Array(request.audio);
   if (audioBytes.byteLength === 0) throw new Error('ASR 音频为空');
   if (audioBytes.byteLength > MAX_ASR_AUDIO_BYTES) {
@@ -139,12 +141,12 @@ export async function callOpenAiTranscribe(params: OpenAiTranscribeParams): Prom
   } catch (error) {
     if (timeoutSignal?.aborted) throw new AsrTimeoutError(timeoutMs);
     if (isAbortError(error) && request.signal?.aborted) throw error;
-    throw new Error(`ASR 请求失败：${describeTranscribeFailure(error)}`);
+    throw new Error(redactUpstreamText(`ASR 请求失败：${describeTranscribeFailure(error)}`, secrets));
   }
 
   if (!response.ok) {
     const body = await response.text().catch(() => '');
-    throw new HttpStatusError(response.status, body.slice(0, 2048));
+    throw new HttpStatusError(response.status, body.slice(0, 2048), undefined, secrets);
   }
 
   let json: Record<string, unknown>;

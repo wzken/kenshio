@@ -8,6 +8,7 @@ import {
 } from '../../llm-router/catalog.ts';
 import { discoverGeminiModels } from '../../llm-router/gemini-driver.ts';
 import { discoverOllamaModels } from '../../llm-router/ollama-driver.ts';
+import { redactLogText } from '../../logging/index.ts';
 import { countSourceModels, sourceView } from './sources.ts';
 import {
   RESERVED_KEYS,
@@ -15,6 +16,7 @@ import {
   endpointOfUid,
   fail,
   has,
+  modelMetadataView,
   objectMap,
   plain,
   quirks,
@@ -52,11 +54,10 @@ async function discoverFromSource(
     fail(400, `Protocol "${protocol}" does not support model discovery`);
   } catch (err) {
     if (err instanceof ModelStoreError) throw err;
+    const detail = redactLogText(err instanceof Error ? err.message : String(err));
     fail(
       502,
-      `Model discovery failed for source "${String(source.id ?? '')}": ${
-        err instanceof Error ? err.message : String(err)
-      }`,
+      `Model discovery failed for source "${String(source.id ?? '')}": ${detail}`,
     );
   }
 }
@@ -70,6 +71,10 @@ function compactCatalogEntry(entry: ModelCatalogEntry): Obj {
     quirks: entry.quirks,
   };
   if (entry.contextWindow !== undefined) out.contextWindow = entry.contextWindow;
+  if (entry.maxOutputTokens !== undefined) out.maxOutputTokens = entry.maxOutputTokens;
+  if (entry.supportedParameters !== undefined) out.supportedParameters = entry.supportedParameters;
+  if (entry.reasoningLevels !== undefined) out.reasoningLevels = entry.reasoningLevels;
+  if (entry.modalities !== undefined) out.modalities = entry.modalities;
   if (entry.defaultParams !== undefined) out.defaultParams = entry.defaultParams;
   if (entry.discoveredAt !== undefined) out.discoveredAt = entry.discoveredAt;
   return out;
@@ -83,6 +88,7 @@ function discoveredModelView(
   const uid = typeof entry.uid === 'string' ? entry.uid : '';
   const parts = splitModelUid(uid);
   const view: ProviderModelView = {
+    ...modelMetadataView(entry),
     uid,
     id: uid,
     sourceId,
@@ -92,7 +98,6 @@ function discoveredModelView(
     capabilities: capabilities(entry.capabilities),
     quirks: quirks(entry.quirks),
   };
-  if (typeof entry.contextWindow === 'number') view.contextWindow = entry.contextWindow;
   if (typeof entry.discoveredAt === 'string') view.discoveredAt = entry.discoveredAt;
   return view;
 }
@@ -135,13 +140,21 @@ export function mergeDiscoveredCatalog(
     const compact = compactCatalogEntry(discoveredEntry);
     const existing = next[uid];
     if (plain(existing) && existing.manual === true) {
-      const contextWindow = existing.contextWindow ?? discoveredEntry.contextWindow;
+      const contextWindow = existing.contextWindow ?? compact.contextWindow;
+      const maxOutputTokens = existing.maxOutputTokens ?? compact.maxOutputTokens;
+      const supportedParameters = existing.supportedParameters ?? compact.supportedParameters;
+      const reasoningLevels = existing.reasoningLevels ?? compact.reasoningLevels;
+      const modalities = existing.modalities ?? compact.modalities;
       next[uid] = {
         ...existing,
         uid,
         endpointId: discoveredEntry.endpointId,
         modelId: discoveredEntry.modelId,
         ...(contextWindow !== undefined ? { contextWindow } : {}),
+        ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+        ...(supportedParameters !== undefined ? { supportedParameters } : {}),
+        ...(reasoningLevels !== undefined ? { reasoningLevels } : {}),
+        ...(modalities !== undefined ? { modalities } : {}),
         ...(discoveredEntry.discoveredAt !== undefined
           ? { discoveredAt: discoveredEntry.discoveredAt }
           : {}),
@@ -152,12 +165,10 @@ export function mergeDiscoveredCatalog(
     }
     if (plain(existing)) {
       const defaultParams = existing.defaultParams ?? compact.defaultParams;
-      const contextWindow = existing.contextWindow ?? compact.contextWindow;
       next[uid] = {
         ...compact,
         quirks: { ...quirks(compact.quirks), ...quirks(existing.quirks) },
         ...(defaultParams !== undefined ? { defaultParams } : {}),
-        ...(contextWindow !== undefined ? { contextWindow } : {}),
       };
       updated += 1;
       continue;

@@ -2,6 +2,7 @@ import * as React from 'react';
 import { AlertTriangle, Blocks, ChevronDown, ChevronRight, History, RefreshCw, RotateCcw, Save, Search, Settings2 } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, SchemaForm, Select, Switch } from '../components/ui/coss';
 import { api, errorCopy } from '../lib/utils';
+import { validatePluginConfigDraft } from '../lib/config-validation';
 import { wakePrefixExamples } from '../lib/wake-prefix';
 import { resolveExtensionIcon } from '../navigation';
 import { CommandToolsPanel } from './CommandToolsPanel';
@@ -50,7 +51,12 @@ export function PluginsView({
   const [busyKey, setBusyKey] = React.useState<string | null>(null);
   const [configPlugin, setConfigPlugin] = React.useState<PluginItem | null>(null);
   const [configDraft, setConfigDraft] = React.useState<Record<string, unknown>>({});
+  const [configSchema, setConfigSchema] = React.useState<PluginConfigSchema | undefined>(undefined);
+  const [configLoading, setConfigLoading] = React.useState(false);
+  const [configLoadError, setConfigLoadError] = React.useState('');
+  const [configHidden, setConfigHidden] = React.useState(false);
   const [savingConfig, setSavingConfig] = React.useState(false);
+  const configRequest = React.useRef(0);
   const [defaultLogLevel, setDefaultLogLevel] = React.useState('info');
   const [logLevels, setLogLevels] = React.useState<Record<string, string>>({});
   const [savingLogLevel, setSavingLogLevel] = React.useState(false);
@@ -90,11 +96,57 @@ export function PluginsView({
     }
   };
 
+  const loadConfig = React.useCallback(async (plugin: PluginItem) => {
+    const request = ++configRequest.current;
+    setConfigDraft({});
+    setConfigSchema(plugin.schema);
+    setConfigHidden(Boolean(plugin.configHidden));
+    setConfigLoadError('');
+    setConfigLoading(true);
+    try {
+      const result = await api<{
+        data?: unknown;
+        schema?: PluginConfigSchema;
+        configHidden?: boolean;
+      }>('GET', `/api/configs/${encodeURIComponent(`plugin:${plugin.id}`)}`);
+      if (request !== configRequest.current) return;
+      setConfigSchema(result.schema);
+      setConfigHidden(Boolean(result.configHidden));
+      setConfigDraft(
+        result.data && typeof result.data === 'object' && !Array.isArray(result.data)
+          ? structuredClone(result.data as Record<string, unknown>)
+          : {},
+      );
+    } catch (error) {
+      if (request !== configRequest.current) return;
+      setConfigLoadError(errorCopy('读取插件配置失败', '请点击重试，或先到插件页热重载后再试', error));
+    } finally {
+      if (request === configRequest.current) setConfigLoading(false);
+    }
+  }, []);
+
   const openConfig = React.useCallback((plugin: PluginItem) => {
     setConfigPlugin(plugin);
-    setConfigDraft(structuredClone(plugin.config ?? {}));
+    setSavingConfig(false);
+    void loadConfig(plugin);
     void loadLogLevels();
-  }, [loadLogLevels]);
+  }, [loadConfig, loadLogLevels]);
+
+  const closeConfig = React.useCallback(() => {
+    if (savingConfig) return;
+    configRequest.current += 1;
+    setConfigPlugin(null);
+    setConfigDraft({});
+    setConfigSchema(undefined);
+    setConfigHidden(false);
+    setConfigLoadError('');
+    setConfigLoading(false);
+  }, [savingConfig]);
+
+  const configValidationError = React.useMemo(
+    () => validatePluginConfigDraft(configSchema, configDraft),
+    [configSchema, configDraft],
+  );
 
   const failedPlugins = React.useMemo(() => plugins.filter((plugin) => plugin.status === 'failed'), [plugins]);
 
@@ -152,16 +204,35 @@ export function PluginsView({
   };
 
   const saveConfig = async () => {
-    if (!configPlugin) return;
+    if (!configPlugin || !configSchema || configLoading || configLoadError || configHidden || savingConfig) return;
+    if (configValidationError) {
+      showToast(`配置未保存，请修正字段类型后重试：${configValidationError}`, 'error');
+      return;
+    }
+    const request = configRequest.current;
+    const target = configPlugin.file || configPlugin.id;
+    const draft = structuredClone(configDraft);
     setSavingConfig(true);
     try {
-      const target = configPlugin.file || configPlugin.id;
-      const result = await api<{ requiresRestart?: boolean }>('POST', `/api/plugins/${encodeURIComponent(target)}/config`, { config: configDraft });
-      setConfigPlugin(null);
+      const result = await api<{ requiresRestart?: boolean }>('POST', `/api/plugins/${encodeURIComponent(target)}/config`, { config: draft });
+      if (request !== configRequest.current) return;
       await onReload();
+      if (request !== configRequest.current) return;
+      configRequest.current += 1;
+      setConfigPlugin(null);
+      setConfigDraft({});
+      setConfigSchema(undefined);
+      setConfigHidden(false);
+      setConfigLoadError('');
+      setConfigLoading(false);
+      setSavingConfig(false);
       showToast(result.requiresRestart ? '核心配置已保存，重启后生效' : '配置已保存并热重载生效', 'success');
-    } catch (error) { showToast(errorCopy('保存配置失败', '请检查填写项后重试', error), 'error'); }
-    finally { setSavingConfig(false); }
+    } catch (error) {
+      if (request !== configRequest.current) return;
+      showToast(errorCopy('保存配置失败', '请检查填写项后重试', error), 'error');
+    } finally {
+      if (request === configRequest.current) setSavingConfig(false);
+    }
   };
 
   const openSnapshots = async (plugin: PluginItem) => {
@@ -360,14 +431,14 @@ export function PluginsView({
           )}
         </section>
       )}
-      <Modal open={Boolean(configPlugin)} onClose={() => !savingConfig && setConfigPlugin(null)} preventClose={savingConfig} size="lg"
-        title={`${configPlugin?.schema?.title || configPlugin?.name || ''} · ${configPlugin?.schema ? '参数配置' : '日志设置'}`}
-        description={configPlugin?.schema ? (configPlugin.isCore ? '核心配置保存后需重启生效；日志级别修改立即生效' : '参数保存后自动热重载；日志级别修改立即生效') : '单插件日志级别修改后立即生效，无需重启'}
+      <Modal open={Boolean(configPlugin)} onClose={closeConfig} preventClose={savingConfig} size="lg"
+        title={`${configSchema?.title || configPlugin?.name || ''} · ${configSchema ? '参数配置' : '日志设置'}`}
+        description={configSchema ? (configPlugin?.isCore ? '核心配置保存后需重启生效；日志级别修改立即生效' : '参数保存后自动热重载；日志级别修改立即生效') : '单插件日志级别修改后立即生效，无需重启'}
         footer={
-          configPlugin?.schema ? (
-            <><Button variant="outline" size="sm" disabled={savingConfig} onClick={() => setConfigPlugin(null)}>取消</Button><Button size="sm" loading={savingConfig} disabled={configPlugin?.configHidden} onClick={() => void saveConfig()}><Save className="size-3.5" />保存并应用</Button></>
+          configSchema ? (
+            <><Button variant="outline" size="sm" disabled={savingConfig} onClick={closeConfig}>取消</Button><Button size="sm" loading={savingConfig} disabled={savingConfig || configLoading || Boolean(configLoadError) || configHidden || Boolean(configValidationError)} onClick={() => void saveConfig()}><Save className="size-3.5" />保存并应用</Button></>
           ) : (
-            <Button variant="outline" size="sm" onClick={() => setConfigPlugin(null)}>关闭</Button>
+            <Button variant="outline" size="sm" onClick={closeConfig}>关闭</Button>
           )
         }>
         {configPlugin && (
@@ -392,8 +463,22 @@ export function PluginsView({
                 <option value="error">error</option>
               </Select>
             </div>
-            {configPlugin.configHidden && <p className="text-[13px] text-amber-600">缺少可信配置字段记录，配置已隐藏。请先启用并成功加载插件。</p>}
-            {configPlugin.schema && <PluginSchemaFields schema={configPlugin.schema} value={configDraft} onChange={setConfigDraft} modelsData={modelsData} />}
+            {configLoading ? (
+              <p className="py-5 text-center text-[13px] text-zinc-500">正在读取插件配置…</p>
+            ) : configLoadError ? (
+              <div className="flex flex-col items-start gap-2 rounded-xl border border-red-200 bg-red-50/70 px-3.5 py-3 dark:border-red-900/60 dark:bg-red-950/30">
+                <p className="text-[13px] text-red-700 dark:text-red-300">{configLoadError}</p>
+                <Button variant="outline" size="xs" onClick={() => void loadConfig(configPlugin)}>
+                  <RefreshCw className="size-3.5" />重试读取
+                </Button>
+              </div>
+            ) : (
+              <>
+                {configHidden && <p className="text-[13px] text-amber-600">缺少可信配置字段记录，配置已隐藏。请先启用并成功加载插件。</p>}
+                {configSchema && <PluginSchemaFields schema={configSchema} value={configDraft} onChange={setConfigDraft} modelsData={modelsData} />}
+                {configValidationError && <p className="text-[12px] text-red-600 dark:text-red-400">{configValidationError}</p>}
+              </>
+            )}
           </div>
         )}
       </Modal>

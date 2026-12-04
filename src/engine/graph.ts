@@ -37,8 +37,8 @@ const NODE_SEEDS: readonly GraphNodeSpec[] = [
       id: 'wake_or_pulse_gate',
       label: 'WakeOrPulseGate',
       index: 2,
-      description: '私聊前缀/群 ACL/冷却/同人窗/空 @Bot wait；未唤醒群分叉旁听。',
-      guards: ['private_prefix', 'group_acl', 'cooldown', 'same_sender_window', 'observe_branch'],
+      description: '检查消息唤醒前缀、群 ACL、冷却与空 @Bot 等待；未唤醒群聊进入旁听。',
+      guards: ['wake_prefix', 'group_acl', 'cooldown', 'observe_branch'],
     },
     {
       id: 'governance_gate',
