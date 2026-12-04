@@ -364,11 +364,24 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
           const labelSource = entityAnchor
             ? resolveGraphName(row.content, aliasByUid) ?? cleanGraphText(row.subject_key)
             : cleanGraphText(row.content) || cleanGraphText(row.subject_key);
+          const authorId = row.author_id === null || row.author_id === undefined
+            ? undefined
+            : cleanGraphText(row.author_id);
+          const authorRole = authorId ? 'user' : 'bot';
+          const authorName = resolveGraphName(row.author_name ?? authorId, aliasByUid)
+            ?? (authorRole === 'user' ? authorId : 'Bot');
           return {
             id,
             atomId: id,
             label: labelSource.slice(0, GRAPH_LABEL_MAX),
             ...(subjectName ? { subjectName } : {}),
+            ...(String(row.kind) === 'utterance'
+              ? {
+                  authorRole,
+                  ...(authorId ? { authorId } : {}),
+                  ...(authorName ? { authorName } : {}),
+                }
+              : {}),
             kind: row.kind,
             scopeKey: row.scope_key,
             visibility: row.visibility,

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFakeLlm, createLiveHarness, groupEvent, type LiveHarness } from './live-harness.ts';
 import type { RecallFunnel } from '../../src/contracts.ts';
+import { seedAtom } from '../ledger/ledger-test-utils.ts';
 
 /**
  * TURN-EMBED：主链召回必须**真实携带查询向量**，热/冷两路才能命中候选；
@@ -28,6 +29,14 @@ describe('TURN-EMBED: 主链真实传入查询向量', () => {
     cleanups.push(() => h.close());
 
     await h.send(groupEvent({ text: '历史条目：百花山在门头沟', messageId: 'm-embed-1' }));
+    seedAtom(h.db, {
+      id: 'claim-embed-mountain',
+      kind: 'claim',
+      scopeKey: 'qq:group:100',
+      content: '百花山在门头沟',
+      subjectKey: 'location',
+      createdAt: Date.now(),
+    });
     if (!h.backfill) throw new Error('backfill missing');
     expect(await h.backfill.runOnce()).toBeGreaterThan(0);
 

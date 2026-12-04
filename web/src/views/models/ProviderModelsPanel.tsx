@@ -31,11 +31,12 @@ export interface ProviderModelsPanelProps {
   candidateError: string;
   testingUid: string | null;
   togglingUid: string | null;
+  addingCandidateUid: string | null;
   deletingUid: string | null;
   onPreview: () => void;
   onAddManual: () => void;
-  onAddCandidate: (candidate: ProviderModelView) => void;
-  onEnableCandidate: (candidate: ProviderModelView) => void;
+  onQuickAddCandidate: (candidate: ProviderModelView) => void;
+  onOpenCandidate: (candidate: ProviderModelView) => void;
   onEdit: (provider: ProviderView) => void;
   onDelete: (provider: ProviderView) => void;
   onToggle: (uid: string, enabled: boolean) => void;
@@ -77,7 +78,7 @@ function EnableCheckbox({
 }
 
 /**
- * 模型清单：已配置模型（勾选启用）+ 上游候选（勾选加入并启用）。
+ * 模型清单：已配置模型（勾选启用）+ 上游候选（点 + 按需添加）。
  * 用细线列表代替逐行卡片，只保留「路由在用」这一个有决策价值的徽章。
  */
 export function ProviderModelsPanel({
@@ -89,11 +90,12 @@ export function ProviderModelsPanel({
   candidateError,
   testingUid,
   togglingUid,
+  addingCandidateUid,
   deletingUid,
   onPreview,
   onAddManual,
-  onAddCandidate,
-  onEnableCandidate,
+  onQuickAddCandidate,
+  onOpenCandidate,
   onEdit,
   onDelete,
   onToggle,
@@ -101,6 +103,7 @@ export function ProviderModelsPanel({
   onCloseCandidates,
 }: ProviderModelsPanelProps) {
   const [query, setQuery] = React.useState('');
+  const [candidateQuery, setCandidateQuery] = React.useState('');
 
   const normalized = query.trim().toLowerCase();
   const matches = (uid: string): boolean => !normalized || uid.toLowerCase().includes(normalized);
@@ -108,9 +111,17 @@ export function ProviderModelsPanel({
     () => providers.filter((provider) => matches(provider.uid)),
     [providers, normalized],
   );
-  const unconfigured = React.useMemo(
-    () => (candidates ?? []).filter((candidate) => !candidate.configured && matches(candidate.uid)),
-    [candidates, normalized],
+  const normalizedCandidateQuery = candidateQuery.trim().toLowerCase();
+  const visibleCandidates = React.useMemo(
+    () =>
+      (candidates ?? []).filter((candidate) => {
+        if (!normalizedCandidateQuery) return true;
+        return (
+          candidate.uid.toLowerCase().includes(normalizedCandidateQuery) ||
+          candidate.model.toLowerCase().includes(normalizedCandidateQuery)
+        );
+      }),
+    [candidates, normalizedCandidateQuery],
   );
   const candidateCount = (candidates ?? []).filter((candidate) => !candidate.configured).length;
   const enabledCount = providers.filter((provider) => provider.enable).length;
@@ -132,7 +143,7 @@ export function ProviderModelsPanel({
           <p className="mt-1 text-[12px] text-zinc-500 dark:text-zinc-400">
             {draftDirty
               ? '有未保存修改：探测模型时会先自动保存'
-              : '勾选启用模型；探测只补新条目，不会覆盖手动配置'}
+              : '点「探测模型」获取上游列表，再点 + 按需添加到已启用模型'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -284,24 +295,37 @@ export function ProviderModelsPanel({
 
       {candidates !== null && (
         <div className="space-y-2 border-t border-black/[0.07] pt-3 dark:border-white/[0.07]">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="text-[12.5px] font-medium text-zinc-700 dark:text-zinc-300">
-              上游返回的模型
-              <span className="ml-2 font-normal text-zinc-400">勾选即加入并启用</span>
+              探测到的模型（可添加）
+              <span className="ml-2 font-normal text-zinc-400">
+                {candidateCount > 0 ? `${candidateCount} 个未添加` : '已全部添加'}
+              </span>
             </h4>
             <Button variant="ghost" size="xs" onClick={onCloseCandidates}>
               收起
             </Button>
           </div>
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
+            <Input
+              inputSize="sm"
+              value={candidateQuery}
+              onChange={(event) => setCandidateQuery(event.target.value)}
+              placeholder="搜索候选模型"
+              className="pl-9"
+              aria-label="搜索候选模型"
+            />
+          </div>
           {candidateError ? (
             <div className="py-2 text-[12px] text-rose-600 dark:text-rose-400">{candidateError}</div>
-          ) : unconfigured.length === 0 ? (
-            <p className="py-2 text-[12px] text-zinc-400">
-              {normalized ? '没有匹配的模型' : '上游模型都已配置'}
-            </p>
+          ) : (candidates ?? []).length === 0 ? (
+            <p className="py-2 text-[12px] text-zinc-400">上游没有返回模型</p>
+          ) : visibleCandidates.length === 0 ? (
+            <p className="py-2 text-[12px] text-zinc-400">没有匹配的候选模型</p>
           ) : (
             <div className="max-h-72 overflow-y-auto">
-              {unconfigured.map((candidate) => {
+              {visibleCandidates.map((candidate) => {
                 const ctx = formatContextWindow(candidate.contextLength);
                 const maxOutput = formatContextWindow(candidate.maxOutputTokens);
                 return (
@@ -309,14 +333,6 @@ export function ProviderModelsPanel({
                     key={candidate.uid}
                     className="flex flex-wrap items-center gap-2.5 border-b border-black/[0.06] py-2 dark:border-white/[0.06]"
                   >
-                    <EnableCheckbox
-                      checked={false}
-                      busy={togglingUid === candidate.uid}
-                      label={`加入并启用 ${candidate.uid}`}
-                      onChange={(next) => {
-                        if (next) onEnableCandidate(candidate);
-                      }}
-                    />
                     <div className="min-w-0 flex-1">
                       <span className="break-all font-mono text-[12.5px] text-zinc-800 dark:text-zinc-200">
                         {candidate.model || candidate.uid}
@@ -328,9 +344,32 @@ export function ProviderModelsPanel({
                         </span>
                       )}
                     </div>
-                    <Button variant="ghost" size="xs" onClick={() => onAddCandidate(candidate)}>
-                      详细添加
-                    </Button>
+                    {candidate.configured ? (
+                      <Button variant="ghost" size="xs" disabled>
+                        <Check className="size-3.5" />
+                        已添加
+                      </Button>
+                    ) : (
+                      <>
+                        <TooltipHint content="按上游元数据加入并启用">
+                          <Button
+                            variant="outline"
+                            size="icon"
+                            className="size-7 text-[#0f766e] dark:text-[#38b2ac]"
+                            aria-label={`添加模型 ${candidate.uid}`}
+                            title={`添加模型 ${candidate.uid}`}
+                            loading={addingCandidateUid === candidate.uid}
+                            disabled={addingCandidateUid !== null}
+                            onClick={() => onQuickAddCandidate(candidate)}
+                          >
+                            <Plus className="size-3.5" />
+                          </Button>
+                        </TooltipHint>
+                        <Button variant="ghost" size="xs" onClick={() => onOpenCandidate(candidate)}>
+                          详细添加
+                        </Button>
+                      </>
+                    )}
                   </div>
                 );
               })}

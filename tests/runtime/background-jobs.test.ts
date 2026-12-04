@@ -268,6 +268,15 @@ describe('W3-04 后台定时四件套', () => {
     );
     insertInbound.run('onebot', 'm-expired', nowMs - 120_000);
     insertInbound.run('onebot', 'm-fresh', nowMs - 1_000);
+    const oldUtteranceSeq = seedAtom(db, {
+      id: 'old-distilled-utterance',
+      kind: 'utterance',
+      scopeKey: SCOPE,
+      content: '已经被蒸馏过的旧流水',
+      createdAt: nowMs - 8 * 24 * 60 * 60_000,
+    });
+    db.prepare('INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)')
+      .run(SCOPE, oldUtteranceSeq, nowMs);
 
     await jobs.runPrune();
 
@@ -283,6 +292,9 @@ describe('W3-04 后台定时四件套', () => {
       (db.prepare('SELECT message_id FROM inbound_dedupe').all() as Array<{ message_id: string }>)
         .map((row) => row.message_id),
     ).toEqual(['m-fresh']);
+    expect(
+      (db.prepare('SELECT is_active FROM atoms WHERE seq = ?').get(oldUtteranceSeq) as { is_active: number }).is_active,
+    ).toBe(0);
   });
 
   it('W3-04: cacheMaxMb 驱动 data/cache 按 mtime 从旧到新清理', async () => {

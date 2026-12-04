@@ -249,7 +249,7 @@ describe('PROACT-2.0 反馈闭环', () => {
     feedback.recordDelivery({
       impulseId: 'p-ignored',
       scopeKey: SCOPE,
-      actionTier: 'short_text',
+      actionTier: 'full_text',
       deliveredAt: NOW + 10 * MINUTE,
     });
     feedback.recordDelivery({
@@ -286,7 +286,11 @@ describe('PROACT-2.0 调度器', () => {
     while (cleanups.length) cleanups.pop()!();
   });
 
-  function setup(deliverOk = true, overrides: Record<string, unknown> = {}) {
+  function setup(
+    deliverOk = true,
+    overrides: Record<string, unknown> = {},
+    extra: Partial<ProactiveSchedulerOptions> = {},
+  ) {
     const db = openLedgerDb();
     cleanups.push(() => db.close());
     const deliver = vi.fn(async (request: DeliveryRequest) => receipt(deliverOk, request.scopeKey));
@@ -306,6 +310,7 @@ describe('PROACT-2.0 调度器', () => {
       now: () => NOW,
       generateReply: () => ({ text: '主动问候' }),
       retryDelaysMs: DEFAULT_PROACTIVE_RETRY_DELAYS_MS,
+      ...extra,
     });
     return { db, deliver, feedback, scheduler, submitted };
   }
@@ -365,6 +370,22 @@ describe('PROACT-2.0 调度器', () => {
     const states = db.prepare("SELECT directive_json FROM atoms WHERE kind = 'directive'")
       .all() as Array<{ directive_json: string }>;
     for (const state of states) expect(JSON.parse(state.directive_json)).toMatchObject({ status: 'acked' });
+    const trace = db.prepare(
+      "SELECT route, outcome, parameters_json, impulse_json FROM turn_traces WHERE route = 'pulse'",
+    ).get() as { route: string; outcome: string; parameters_json: string; impulse_json: string };
+    expect(trace.route).toBe('pulse');
+    expect(trace.outcome).toBe('committed');
+    expect(JSON.parse(trace.parameters_json)).toMatchObject({
+      motive: 'follow_up',
+      targetScope: SCOPE,
+      actionTier: 'full_text',
+      result: 'committed',
+    });
+    expect(JSON.parse(trace.impulse_json)).toMatchObject({
+      kind: 'proactive',
+      scopeKey: SCOPE,
+      directiveAtomIds: expect.arrayContaining(['f1', 'f2']),
+    });
   });
 
   it('不同 scope 分别入队，未到期/终态不投递；失败按退避表重试', async () => {
@@ -392,6 +413,87 @@ describe('PROACT-2.0 调度器', () => {
       30 * MINUTE,
       30 * MINUTE,
     ]);
+  });
+
+  it('主动回复命中出站敏感词时发送脱敏文案，并记录 blocked pulse trace', async () => {
+    const { db, deliver, scheduler } = setup(
+      true,
+      { followUp: { enabled: true, minSilenceMinutes: 0 } },
+      {
+        generateReply: () => ({ text: '这是机密项目内容' }),
+        getOutboundSafety: () => ({
+          blockedWords: ['机密'],
+          replyText: '已脱敏',
+          alsoUseInResponse: true,
+        }),
+      },
+    );
+    seedFollowup(db, 'blocked-followup', NOW);
+
+    expect((await scheduler.tick(NOW)).enqueued).toBe(1);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0]?.[0].content).toMatchObject({ text: '已脱敏' });
+
+    const trace = db.prepare(
+      "SELECT outcome, error, gate_decisions, parameters_json FROM turn_traces WHERE route = 'pulse'",
+    ).get() as {
+      outcome: string;
+      error: string | null;
+      gate_decisions: string;
+      parameters_json: string;
+    };
+    expect(trace.outcome).toBe('blocked');
+    expect(trace.error).toBeNull();
+    expect(JSON.parse(trace.gate_decisions)).toEqual([
+      { node: 'safety_gate', allowed: false, reason: 'blocked_words' },
+    ]);
+    expect(JSON.parse(trace.parameters_json)).toMatchObject({
+      motive: 'follow_up',
+      targetScope: SCOPE,
+      result: 'blocked',
+    });
+  });
+
+  it('alsoUseInResponse 关闭时跳过出站词审；生成失败仍写 failed pulse trace', async () => {
+    const bypassed = setup(
+      true,
+      { followUp: { enabled: true, minSilenceMinutes: 0 } },
+      {
+        generateReply: () => ({ text: '这是机密项目内容' }),
+        getOutboundSafety: () => ({
+          blockedWords: ['机密'],
+          replyText: '已脱敏',
+          alsoUseInResponse: false,
+        }),
+      },
+    );
+    seedFollowup(bypassed.db, 'not-reviewed', NOW);
+    await bypassed.scheduler.tick(NOW);
+    expect(bypassed.deliver.mock.calls[0]?.[0].content).toMatchObject({ text: '这是机密项目内容' });
+    expect(
+      (bypassed.db.prepare("SELECT outcome FROM turn_traces WHERE route = 'pulse'").pluck().get() as string),
+    ).toBe('committed');
+
+    const failed = setup(
+      true,
+      { followUp: { enabled: true, minSilenceMinutes: 0 } },
+      {
+        generateReply: () => {
+          throw new Error('generator down');
+        },
+      },
+    );
+    seedFollowup(failed.db, 'failed-followup', NOW);
+    expect((await failed.scheduler.tick(NOW)).enqueued).toBe(1);
+    expect(failed.deliver).not.toHaveBeenCalled();
+    const trace = failed.db.prepare(
+      "SELECT outcome, error, parameters_json FROM turn_traces WHERE route = 'pulse'",
+    ).get() as { outcome: string; error: string; parameters_json: string };
+    expect(trace).toMatchObject({ outcome: 'failed', error: 'generator down' });
+    expect(JSON.parse(trace.parameters_json)).toMatchObject({
+      result: 'failed',
+      error: 'generator down',
+    });
   });
 
   it('原生扫描用 Unanswered Question 触发完整动作，并写入 action_tier', async () => {

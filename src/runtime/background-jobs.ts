@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Database } from 'better-sqlite3';
 import { pruneTransportOutbox } from '../engine/effects.ts';
+import { pruneDistilledUtterances } from '../ledger/distiller.ts';
 import type {
   Distiller,
   MediaVault,
@@ -242,6 +243,10 @@ export function startBackgroundJobs(options: BackgroundJobsOptions): BackgroundJ
           .prepare('DELETE FROM inbound_dedupe WHERE received_at < ?')
           .run(at - inboundDedupeRetentionMs).changes;
         if (expiredInbound > 0) log.info(`inbound_dedupe GC：清理 ${expiredInbound} 条去重记录`);
+      }
+      const prunedUtterances = pruneDistilledUtterances(db, { now: at });
+      if (prunedUtterances > 0) {
+        log.info(`utterance GC：软清理 ${prunedUtterances} 条已蒸馏旧流水（claim/core_blocks 保留）`);
       }
 
       // 3) cache/ 容量 GC：按 mtime 从旧到新清理，确保系统设置里的 cacheMaxMb 真正生效。

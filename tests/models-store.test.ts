@@ -2,7 +2,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { ModelCatalogEntry } from '../src/plugins/llm-router.ts';
 import {
   MODEL_STORE_SCHEMA_VERSION,
   MASKED_API_KEY,
@@ -12,14 +11,12 @@ import {
   createSource,
   deleteModel,
   deleteSource,
-  discoverSourceModels,
   findCorruptModelStoreFiles,
   getProvider,
   getSource,
   listProviders,
   listSources,
   listSourceModels,
-  mergeDiscoveredCatalog,
   normalizeModelsStore,
   previewSourceModels,
   readIgnoredModelUids,
@@ -36,7 +33,7 @@ import {
  * 双文件模型存储：endpoints.json + model-catalog.json。
  *
  * 覆盖 source/provider CRUD、覆写与忽略清单内嵌、手动条目保护、
- * 探测预览/落盘、角色读写、损坏文件保护。
+ * 探测预览、候选手动添加、角色读写、损坏文件保护。
  */
 describe('models-store (two-file model storage)', () => {
   const cleanups: Array<() => void> = [];
@@ -277,72 +274,60 @@ describe('models-store (two-file model storage)', () => {
     expect((await captureStoreError(deleteSource(dataDir, 'src-a'))).status).toBe(404);
   });
 
-  it('protects manual catalog entries and self-healed quirks during discover merge', () => {
+  it('previews upstream metadata without changing manual entries or the catalog', async () => {
+    const dataDir = makeDataDir();
+    writeJson(dataDir, 'endpoints.json', baseEndpoints());
     const manualUid = 'src-a/manual-model';
     const autoUid = 'src-a/auto-model';
-    const current = {
+    writeJson(dataDir, 'model-catalog.json', {
       [manualUid]: {
         ...autoEntry(manualUid),
         capabilities: { ...CAPS, vision: true, tools: false },
         quirks: { dropTopP: true },
         manual: true,
       },
-      [autoUid]: { ...autoEntry(autoUid), quirks: { dropStreamOptions: true }, defaultParams: { temperature: 0.1 } },
-      'src-a/stale-auto': autoEntry('src-a/stale-auto'),
-      'src-b/other': autoEntry('src-b/other'),
-    };
-    const discovered: ModelCatalogEntry[] = [
-      {
-        uid: manualUid,
-        endpointId: 'src-a',
-        modelId: 'manual-model',
-        capabilities: { ...CAPS },
-        quirks: {},
-        contextWindow: 128000,
-        discoveredAt: '2026-02-02T00:00:00.000Z',
+      [autoUid]: {
+        ...autoEntry(autoUid),
+        quirks: { dropStreamOptions: true },
+        defaultParams: { temperature: 0.1 },
       },
-      {
-        uid: autoUid,
-        endpointId: 'src-a',
-        modelId: 'auto-model',
-        capabilities: { ...CAPS },
-        quirks: {},
-        contextWindow: 64000,
-        discoveredAt: '2026-02-02T00:00:00.000Z',
-      },
-      {
-        uid: 'src-a/brand-new',
-        endpointId: 'src-a',
-        modelId: 'brand-new',
-        capabilities: { ...CAPS, vision: true },
-        quirks: {},
-        discoveredAt: '2026-02-02T00:00:00.000Z',
-      },
-    ];
+    });
+    const catalogBefore = readText(dataDir, 'model-catalog.json');
+    const endpointsBefore = readText(dataDir, 'endpoints.json');
+    const mockFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: 'manual-model', context_length: 128000 },
+            { id: 'auto-model', context_length: 64000 },
+            { id: 'brand-new' },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
 
-    const merged = mergeDiscoveredCatalog(current, discovered, { sourceId: 'src-a' });
-    expect(merged.added).toBe(1);
-    expect(merged.updated).toBe(2);
-    expect(merged.protectedUids).toEqual([manualUid]);
-    const manual = merged.next[manualUid] as Record<string, any>;
-    expect(manual.capabilities.vision).toBe(true);
-    expect(manual.capabilities.tools).toBe(false);
-    expect(manual.quirks).toEqual({ dropTopP: true });
-    expect(manual.contextWindow).toBe(128000);
-    expect(manual.manual).toBe(true);
-    const auto = merged.next[autoUid] as Record<string, any>;
+    const preview = await previewSourceModels(dataDir, 'src-a', { fetchImpl: mockFetch });
+    expect(preview.models.map((model) => model.uid)).toEqual([
+      'src-a/auto-model',
+      'src-a/brand-new',
+      'src-a/manual-model',
+    ]);
+    expect(preview.models.find((model) => model.uid === manualUid)).toMatchObject({
+      capabilities: expect.objectContaining({ vision: true, tools: false }),
+      quirks: { dropTopP: true },
+      contextLength: 128000,
+      manual: true,
+      configured: true,
+    });
+    const auto = preview.models.find((model) => model.uid === autoUid)!;
     expect(auto.quirks).toEqual({ dropStreamOptions: true });
-    expect(auto.defaultParams).toEqual({ temperature: 0.1 });
-    expect(auto.contextWindow).toBe(64000);
-    expect(merged.next['src-a/stale-auto']).toBeTruthy();
-    expect(merged.next['src-b/other']).toBeTruthy();
-
-    const pruned = mergeDiscoveredCatalog(current, discovered, { sourceId: 'src-a', prune: true });
-    expect(pruned.removed).toEqual(['src-a/stale-auto']);
-    expect(pruned.next['src-b/other']).toBeTruthy();
+    expect(auto.contextLength).toBe(64000);
+    expect(preview.models.find((model) => model.uid === 'src-a/brand-new')?.configured).toBe(false);
+    expect(readText(dataDir, 'model-catalog.json')).toBe(catalogBefore);
+    expect(readText(dataDir, 'endpoints.json')).toBe(endpointsBefore);
   });
 
-  it('discovers models via injected fetch, protects manual entries, and never persists previews', async () => {
+  it('previews models via injected fetch and leaves the store untouched on failure', async () => {
     const dataDir = makeDataDir();
     writeJson(dataDir, 'endpoints.json', baseEndpoints());
     writeJson(dataDir, 'model-catalog.json', {
@@ -363,24 +348,17 @@ describe('models-store (two-file model storage)', () => {
     expect(readText(dataDir, 'model-catalog.json')).toBe(catalogBefore);
     expect(readText(dataDir, 'endpoints.json')).toBe(endpointsBefore);
 
-    const discovered = await discoverSourceModels(dataDir, 'src-a', { fetchImpl: mockFetch });
-    expect(discovered.added).toBe(1);
-    expect(discovered.protectedUids).toEqual(['src-a/manual-model']);
-    const catalog = readJson(dataDir, 'model-catalog.json');
-    expect(catalog['src-a/manual-model'].capabilities.vision).toBe(true);
-    expect(catalog['src-a/manual-model'].manual).toBe(true);
-    expect(catalog['src-a/new-model'].manual).toBeUndefined();
-    expect(fs.existsSync(path.join(dataDir, 'model-catalog.json.bak'))).toBe(true);
-
-    const catalogAfterDiscover = readText(dataDir, 'model-catalog.json');
     const failingFetch: typeof fetch = async () => new Response('boom', { status: 500 });
-    const failure = await captureStoreError(discoverSourceModels(dataDir, 'src-a', { fetchImpl: failingFetch }));
+    const failure = await captureStoreError(
+      previewSourceModels(dataDir, 'src-a', { fetchImpl: failingFetch }),
+    );
     expect(failure.status).toBe(502);
     expect(failure.message).toContain('Model discovery failed');
-    expect(readText(dataDir, 'model-catalog.json')).toBe(catalogAfterDiscover);
+    expect(readText(dataDir, 'model-catalog.json')).toBe(catalogBefore);
+    expect(readText(dataDir, 'endpoints.json')).toBe(endpointsBefore);
   });
 
-  it('persists upstream metadata, exposes contextLength, and never overwrites a manual entry', async () => {
+  it('adds a preview candidate with upstream metadata, stays idempotent, and restores it after deletion', async () => {
     const dataDir = makeDataDir();
     writeJson(dataDir, 'endpoints.json', baseEndpoints());
     writeJson(dataDir, 'model-catalog.json', {
@@ -440,8 +418,29 @@ describe('models-store (two-file model storage)', () => {
       manual: true,
     });
 
-    const discovered = await discoverSourceModels(dataDir, 'src-a', { fetchImpl: mockFetch });
-    expect(discovered.protectedUids).toEqual(['src-a/manual-model']);
+    const entry = {
+      capabilities: previewNew.capabilities,
+      contextWindow: previewNew.contextLength,
+      maxOutputTokens: previewNew.maxOutputTokens,
+      supportedParameters: previewNew.supportedParameters,
+      reasoningLevels: previewNew.reasoningLevels,
+      modalities: previewNew.modalities,
+    };
+    const added = await addManualModel(dataDir, {
+      sourceId: 'src-a',
+      modelId: previewNew.model,
+      entry,
+    });
+    expect(added).toMatchObject({
+      uid: 'src-a/brand-new-model',
+      manual: true,
+      contextLength: 131072,
+      maxOutputTokens: 8192,
+      supportedParameters: ['tools', 'reasoning'],
+      reasoningLevels: ['minimal', 'medium'],
+      modalities: ['text', 'image'],
+      capabilities: expect.objectContaining({ vision: true, tools: true, reasoning: true }),
+    });
     const catalog = readJson(dataDir, 'model-catalog.json');
     expect(catalog['src-a/brand-new-model']).toMatchObject({
       contextWindow: 131072,
@@ -450,6 +449,16 @@ describe('models-store (two-file model storage)', () => {
       reasoningLevels: ['minimal', 'medium'],
       modalities: ['text', 'image'],
     });
+
+    await addManualModel(dataDir, {
+      sourceId: 'src-a',
+      modelId: previewNew.model,
+      entry,
+    });
+    expect(Object.keys(readJson(dataDir, 'model-catalog.json'))).toEqual([
+      'src-a/manual-model',
+      'src-a/brand-new-model',
+    ]);
     expect(catalog['src-a/manual-model']).toMatchObject({
       contextWindow: 9999,
       maxOutputTokens: 111,
@@ -484,6 +493,13 @@ describe('models-store (two-file model storage)', () => {
       supportedParameters: ['tools', 'reasoning'],
       reasoningLevels: ['minimal', 'medium'],
       modalities: ['text', 'image'],
+    });
+
+    await deleteModel(dataDir, 'src-a/brand-new-model');
+    const afterDelete = await previewSourceModels(dataDir, 'src-a', { fetchImpl: mockFetch });
+    expect(afterDelete.models.find((model) => model.uid === 'src-a/brand-new-model')).toMatchObject({
+      configured: false,
+      manual: false,
     });
   });
 
@@ -626,7 +642,7 @@ describe('models-store (two-file model storage)', () => {
     expect(captureSyncStoreError(() => getProvider(dataDir, 'not-a-uid')).status).toBe(400);
   });
 
-  it('deletes auto models into endpoints.json.ignoredUids, skips them on discover, and restores them', async () => {
+  it('excludes deleted legacy auto models from previews and lets manual re-add clear the ignore', async () => {
     const dataDir = makeDataDir();
     writeJson(dataDir, 'endpoints.json', baseEndpoints());
     writeJson(dataDir, 'model-catalog.json', {
@@ -652,13 +668,6 @@ describe('models-store (two-file model storage)', () => {
     expect(readIgnoredModelUids(dataDir)).toEqual(['src-a/m1', 'src-a/m2']);
     expect(fs.existsSync(path.join(dataDir, 'endpoints.json.bak'))).toBe(true);
 
-    const discovered = await discoverSourceModels(dataDir, 'src-a', { fetchImpl: mockFetch });
-    expect(discovered.added).toBe(1);
-    const catalogAfterDiscover = readJson(dataDir, 'model-catalog.json');
-    expect(catalogAfterDiscover['src-a/m1']).toBeUndefined();
-    expect(catalogAfterDiscover['src-a/m2']).toBeUndefined();
-    expect(catalogAfterDiscover['src-a/m3']).toBeTruthy();
-    expect(catalogAfterDiscover['src-a/manual-model']).toBeTruthy();
     expect((await previewSourceModels(dataDir, 'src-a', { fetchImpl: mockFetch })).models.map((m) => m.uid).sort()).toEqual([
       'src-a/m3',
     ]);
@@ -667,20 +676,31 @@ describe('models-store (two-file model storage)', () => {
     expect(restored).toEqual({ uid: 'src-a/m1', restored: true });
     expect(readIgnoredModelUids(dataDir)).toEqual(['src-a/m2']);
     expect((await captureStoreError(restoreIgnoredModel(dataDir, 'src-a/m1'))).status).toBe(404);
-    await discoverSourceModels(dataDir, 'src-a', { fetchImpl: mockFetch });
-    expect(readJson(dataDir, 'model-catalog.json')['src-a/m1']).toBeTruthy();
+    expect(
+      (await previewSourceModels(dataDir, 'src-a', { fetchImpl: mockFetch })).models.find(
+        (model) => model.uid === 'src-a/m1',
+      ),
+    ).toMatchObject({ configured: false, manual: false });
 
     // 手动添加同名模型 = 用户明确要它：会从忽略清单移除。
-    await deleteModel(dataDir, 'src-a/m1');
     const manualAgain = await addManualModel(dataDir, {
       sourceId: 'src-a',
-      modelId: 'm1',
+      modelId: 'm2',
       entry: { capabilities: { vision: true } },
     });
     expect(manualAgain.manual).toBe(true);
-    expect(readIgnoredModelUids(dataDir)).toEqual(['src-a/m2']);
+    expect(readIgnoredModelUids(dataDir)).toEqual([]);
+    expect(
+      (await previewSourceModels(dataDir, 'src-a', { fetchImpl: mockFetch })).models.find(
+        (model) => model.uid === 'src-a/m2',
+      ),
+    ).toMatchObject({ configured: true, manual: true });
 
     // ignoredUids 损坏时按空处理，之后写入会修复成合法数组。
+    writeJson(dataDir, 'model-catalog.json', {
+      ...readJson(dataDir, 'model-catalog.json'),
+      'src-a/m3': autoEntry('src-a/m3'),
+    });
     writeJson(dataDir, 'endpoints.json', { ...baseEndpoints(), ignoredUids: 'broken' });
     expect(readIgnoredModelUids(dataDir)).toEqual([]);
     await deleteModel(dataDir, 'src-a/m3');

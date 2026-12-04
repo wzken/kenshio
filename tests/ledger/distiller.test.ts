@@ -12,8 +12,14 @@ import type {
   LlmService,
   ScopeKey,
 } from '../../src/contracts.ts';
-import { createDistiller } from '../../src/ledger/distiller.ts';
-import { openLedgerDb, seedAtom } from './ledger-test-utils.ts';
+import { createDistiller, pruneDistilledUtterances } from '../../src/ledger/distiller.ts';
+import { indexAtomFts } from '../../src/ledger/indexes.ts';
+import {
+  ftsContentOf,
+  insertCoreBlock,
+  openLedgerDb,
+  seedAtom,
+} from './ledger-test-utils.ts';
 
 /**
  * WM-04：单一云端 Distiller。
@@ -117,8 +123,18 @@ describe('WM-04 单一云端 Distiller', () => {
     at = NOW,
     scopeKey = SCOPE,
     visibility: 'public' | 'group_shared' | 'private' = 'group_shared',
+    authorId: string | null = 'u-test',
   ): number {
-    return seedAtom(db, { id, kind: 'utterance', content, scopeKey, visibility, createdAt: at });
+    return seedAtom(db, {
+      id,
+      kind: 'utterance',
+      content,
+      scopeKey,
+      visibility,
+      createdAt: at,
+      authorId,
+      authorName: authorId ? '测试用户' : null,
+    });
   }
 
   it('WM-04: 合法 JSON 一次性产出 Claim + DERIVED_FROM 并推进游标', async () => {
@@ -218,9 +234,38 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(system).toContain('连接确认');
     expect(system).toContain('claims 必须返回空数组 []');
     const userPrompt = String(llm.calls[0]!.messages[1]!.content);
-    expect(userPrompt).toContain(`[${valuable}] 用户长期偏好喝无糖拿铁`);
+    expect(userPrompt).toContain(`[${valuable}] 2026-01-01 [用户] 用户长期偏好喝无糖拿铁`);
     expect(userPrompt).not.toContain('你好');
     expect(userPrompt).not.toContain('[1] 1');
+  });
+
+  it('WM-04: Prompt 明确标注用户/Bot 角色并把相对时间锚定到消息日期', async () => {
+    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
+    const userSeq = seedUtterance(
+      db,
+      'u-role',
+      '昨天开始跟进 Kenshio 记忆迁移',
+      Date.UTC(2026, 0, 2, 9, 30, 0),
+    );
+    const botSeq = seedUtterance(
+      db,
+      'b-role',
+      '好的，我会继续跟进这个项目',
+      Date.UTC(2026, 0, 3, 8, 0, 0),
+      SCOPE,
+      'group_shared',
+      null,
+    );
+    llm.response = JSON.stringify({ claims: [] });
+
+    await distiller.distill(SCOPE as ScopeKey);
+
+    const system = String(llm.calls[0]!.messages[0]!.content);
+    expect(system).toContain('绝不从 [Bot] 自身的主动搭话、客套回复或自问自答中提取用户事实');
+    expect(system).toContain('必须按该条消息的时间锚定成 YYYY-MM-DD 绝对日期');
+    const prompt = String(llm.calls[0]!.messages[1]!.content);
+    expect(prompt).toContain(`[${userSeq}] 2026-01-02 [用户] 昨天开始跟进 Kenshio 记忆迁移`);
+    expect(prompt).toContain(`[${botSeq}] 2026-01-03 [Bot] 好的，我会继续跟进这个项目`);
   });
 
   it('WM-04: 低置信与规范化重复 claim 跳过写入，高价值事实正常落库', async () => {
@@ -666,9 +711,26 @@ describe('WM-04 单一云端 Distiller', () => {
 
   it('distills every brain separately and isolates cursors, core refresh, links and supersede targets', async () => {
     const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
-    const shared = seedAtom(db, { id: 'shared-source', content: '共享发言' });
-    const own = seedAtom(db, { id: 'a-source', content: '角色甲发言', personaId: 'a' });
-    const foreign = seedAtom(db, { id: 'b-source', content: '角色乙发言', personaId: 'b' });
+    const shared = seedAtom(db, {
+      id: 'shared-source',
+      content: '共享发言',
+      authorId: 'u-shared',
+      createdAt: NOW,
+    });
+    const own = seedAtom(db, {
+      id: 'a-source',
+      content: '角色甲发言',
+      personaId: 'a',
+      authorId: 'u-a',
+      createdAt: NOW,
+    });
+    const foreign = seedAtom(db, {
+      id: 'b-source',
+      content: '角色乙发言',
+      personaId: 'b',
+      authorId: 'u-b',
+      createdAt: NOW,
+    });
     seedAtom(db, { id: 'b-claim', kind: 'claim', subjectKey: 'drink', anchors: ['咖啡'], personaId: 'b' });
     llm.response = JSON.stringify({
       claims: [{
@@ -685,7 +747,9 @@ describe('WM-04 单一云端 Distiller', () => {
     const result = await distiller.distill(SCOPE);
     expect(result).toMatchObject({ ok: true, processed: 3, claims: 3, coreBlocks: 3, relations: 0, supersedes: 1 });
     expect(llm.calls.map((call) => call.messages[1]?.content)).toEqual([
-      `[${shared}] 共享发言`, `[${own}] 角色甲发言`, `[${foreign}] 角色乙发言`,
+      `[${shared}] 2026-01-01 [用户] 共享发言`,
+      `[${own}] 2026-01-01 [用户] 角色甲发言`,
+      `[${foreign}] 2026-01-01 [用户] 角色乙发言`,
     ]);
     const claims = db.prepare("SELECT id, persona_id FROM atoms WHERE content = '蒸馏结果' ORDER BY seq").all() as Array<{ id: string; persona_id: string | null }>;
     expect(claims.map((claim) => claim.persona_id)).toEqual([null, 'a', 'b']);
@@ -714,6 +778,71 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(await distiller.distill(SCOPE, a)).toMatchObject({ ok: false, skipped: 'backoff' });
     expect(await distiller.distill(SCOPE, { personaId: 'a', memoryMode: 'shared' })).toMatchObject({ ok: true, skipped: 'empty' });
     expect(llm.calls).toHaveLength(2);
+  });
+
+  it('仅软清理已蒸馏且超过近期窗口的 utterance，claim 与 core_blocks 保留', () => {
+    const { db } = setup();
+    const oldSeq = seedUtterance(
+      db,
+      'old-utterance',
+      '很久以前的普通闲聊',
+      NOW - 8 * DAY,
+    );
+    db.prepare('UPDATE atoms SET enriched_text = ?, media_sha256 = ? WHERE seq = ?')
+      .run('可重建的富化文本', 'media-sha', oldSeq);
+    indexAtomFts(db, { seq: oldSeq, content: '很久以前的普通闲聊' });
+    const afterCursorSeq = seedUtterance(
+      db,
+      'recent-utterance',
+      '蒸馏游标之后的新消息',
+      NOW - 8 * DAY,
+    );
+    db.prepare(
+      `INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)`,
+    ).run(SCOPE, oldSeq, NOW);
+    const claimSeq = seedAtom(db, {
+      id: 'keep-claim',
+      kind: 'claim',
+      scopeKey: SCOPE,
+      content: '长期保留的事实',
+      subjectKey: 'profile',
+      createdAt: NOW - 30 * DAY,
+    });
+    insertCoreBlock(db, {
+      scopeKey: SCOPE,
+      key: 'profile',
+      label: '长期概况',
+      content: '长期保留的核心块',
+      updatedAt: NOW - 30 * DAY,
+    });
+    const beforeCount = Number((db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c);
+
+    expect(pruneDistilledUtterances(db, { now: NOW })).toBe(1);
+
+    const old = db.prepare(
+      'SELECT is_active, enriched_text, media_sha256, meta FROM atoms WHERE seq = ?',
+    ).get(oldSeq) as {
+      is_active: number;
+      enriched_text: string | null;
+      media_sha256: string | null;
+      meta: string;
+    };
+    expect(old).toMatchObject({
+      is_active: 0,
+      enriched_text: null,
+      media_sha256: null,
+    });
+    expect(JSON.parse(old.meta)).toMatchObject({ pruned: 1, prunedAt: NOW });
+    expect(ftsContentOf(db, oldSeq)).toBeUndefined();
+    expect(
+      (db.prepare('SELECT is_active FROM atoms WHERE seq = ?').get(afterCursorSeq) as { is_active: number }).is_active,
+    ).toBe(1);
+    expect(
+      (db.prepare('SELECT is_active FROM atoms WHERE seq = ?').get(claimSeq) as { is_active: number }).is_active,
+    ).toBe(1);
+    expect(db.prepare("SELECT COUNT(*) AS c FROM core_blocks WHERE scope_key = ?").get(SCOPE))
+      .toEqual({ c: 1 });
+    expect(Number((db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c)).toBe(beforeCount);
   });
 
 });

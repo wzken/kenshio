@@ -14,9 +14,8 @@ import {
   saveProactive,
   type StudioProactive,
   type StudioProactiveConfig,
-  type StudioScope,
 } from '../../lib/studio-api';
-import { formatRelativeTime, formatScopeKey } from '../../lib/humanize';
+import { formatScopeKey } from '../../lib/humanize';
 import { friendlyError } from '../../lib/ui-errors';
 import { useToast, InlineToast } from '../../lib/use-toast';
 import { Button, Select, Switch } from '../../components/ui/coss';
@@ -36,39 +35,33 @@ const TIMEZONES = [
   { value: 'system', label: '跟随本机系统时区' },
 ] as const;
 
-const ACTION_TIER_LABELS: Record<string, string> = {
-  react: '贴表情回应',
-  meme: '单发表情包',
-  short_text: '口语短接话',
-  full_text: '完整跟进回复',
-  text: '文本回复',
-};
-
 const PRESETS = [
   {
-    id: 'quiet',
-    label: '安静守护',
-    desc: '仅保留跟进与退避止损，低打扰',
+    id: 'followup',
+    label: '仅跟进',
+    desc: '只接已承诺的跟进，其他闲聊不主动',
   },
   {
-    id: 'light',
-    label: '轻量存在感',
-    desc: '节拍门控 + 贴表情 / 表情包 / 50 字短句',
+    id: 'gentle',
+    label: '温和互动',
+    desc: '跟进 + 提问 + 兴趣命中，轻量表态',
   },
   {
-    id: 'interest',
-    label: '兴趣雷达',
-    desc: '命中兴趣话题或提问时自然接话',
-  },
-  {
-    id: 'memory',
-    label: '老友记忆',
-    desc: '命中本地重要记忆增量时顺口提醒',
+    id: 'active',
+    label: '活跃破冰',
+    desc: '更积极地接话、暖场与破冰',
   },
 ] as const;
 
 type PresetId = (typeof PRESETS)[number]['id'];
 type SectionKey = 'base' | 'signals' | 'rhythm' | 'actions' | 'hush' | 'judge';
+type DetailTab = 'base' | 'signals' | 'rhythm';
+
+const DETAIL_TABS: ReadonlyArray<{ id: DetailTab; label: string }> = [
+  { id: 'base', label: '基础与免打扰' },
+  { id: 'signals', label: '触发信号' },
+  { id: 'rhythm', label: '节拍与止损' },
+];
 
 function systemTimeZone(): string {
   try {
@@ -248,61 +241,78 @@ function normalize(input: StudioProactiveConfig | null, scopeKey: string): Norma
 }
 
 function applyPreset(current: NormalizedProactive, preset: PresetId): NormalizedProactive {
-  if (preset === 'quiet') {
+  if (preset === 'followup') {
     return {
       ...current,
+      enabled: true,
+      minScore: 0.5,
+      hourlyQuota: 2,
+      dailyQuota: 6,
+      cooldownMinutes: 45,
       rhythm: { ...current.rhythm, enabled: false },
       followUp: { ...current.followUp, enabled: true },
       unansweredQuestion: { ...current.unansweredQuestion, enabled: false },
       memorySurprise: { ...current.memorySurprise, enabled: false },
       interest: { ...current.interest, enabled: false },
       icebreak: { ...current.icebreak, enabled: false },
-      actions: { ...current.actions, allowReact: false, allowMeme: false, antiAssistantTone: true },
-      hush: { ...current.hush, enabled: true },
-    };
-  }
-  if (preset === 'light') {
-    return {
-      ...current,
-      rhythm: { ...current.rhythm, enabled: true, busyAction: 'react_only', minPauseSec: 60, maxPauseSec: 600 },
-      followUp: { ...current.followUp, enabled: true },
-      unansweredQuestion: { ...current.unansweredQuestion, enabled: true },
-      memorySurprise: { ...current.memorySurprise, enabled: false },
-      icebreak: { ...current.icebreak, enabled: false },
+      judge: { ...current.judge, enabled: false },
       actions: {
         ...current.actions,
-        allowReact: true,
-        allowMeme: true,
+        allowReact: false,
+        allowMeme: false,
         chimeMaxChars: 50,
         antiAssistantTone: true,
       },
       hush: { ...current.hush, enabled: true },
     };
   }
-  if (preset === 'interest') {
+  if (preset === 'gentle') {
     return {
       ...current,
-      rhythm: { ...current.rhythm, enabled: true, busyAction: 'react_only' },
+      enabled: true,
+      minScore: 0.4,
+      hourlyQuota: 3,
+      dailyQuota: 12,
+      cooldownMinutes: 30,
+      rhythm: { ...current.rhythm, enabled: true, busyAction: 'react_only', minPauseSec: 60, maxPauseSec: 600 },
+      followUp: { ...current.followUp, enabled: true },
       unansweredQuestion: { ...current.unansweredQuestion, enabled: true },
-      interest: { ...current.interest, enabled: true, matcher: 'auto' },
+      memorySurprise: { ...current.memorySurprise, enabled: false },
+      interest: { ...current.interest, enabled: true, matcher: 'auto', threshold: 0.58, boost: 0.35 },
       icebreak: { ...current.icebreak, enabled: false },
       actions: {
         ...current.actions,
         allowReact: true,
+        allowMeme: false,
         chimeMaxChars: 60,
         antiAssistantTone: true,
       },
-      judge: { ...current.judge, gateBySignals: true },
+      judge: { ...current.judge, enabled: false, gateBySignals: true },
       hush: { ...current.hush, enabled: true },
     };
   }
   return {
     ...current,
+    enabled: true,
+    minScore: 0.3,
+    hourlyQuota: 6,
+    dailyQuota: 24,
+    cooldownMinutes: 15,
     rhythm: { ...current.rhythm, enabled: true, busyAction: 'react_only' },
     followUp: { ...current.followUp, enabled: true },
     unansweredQuestion: { ...current.unansweredQuestion, enabled: true },
     memorySurprise: { ...current.memorySurprise, enabled: true },
-    actions: { ...current.actions, chimeMaxChars: 80, followUpMaxChars: 300, antiAssistantTone: true },
+    interest: { ...current.interest, enabled: true, matcher: 'auto', threshold: 0.45, boost: 0.45 },
+    icebreak: { ...current.icebreak, enabled: true, minSilenceMinutes: 90, boost: 0.45 },
+    actions: {
+      ...current.actions,
+      allowReact: true,
+      allowMeme: true,
+      chimeMaxChars: 80,
+      followUpMaxChars: 300,
+      antiAssistantTone: true,
+    },
+    judge: { ...current.judge, enabled: false, gateBySignals: true },
     hush: { ...current.hush, enabled: true },
   };
 }
@@ -400,6 +410,7 @@ function CollapsibleModule({
   enabled,
   onToggleEnabled,
   statusText,
+  className,
   children,
 }: {
   title: string;
@@ -410,10 +421,11 @@ function CollapsibleModule({
   enabled?: boolean;
   onToggleEnabled?: (next: boolean) => void;
   statusText?: string;
+  className?: string;
   children: React.ReactNode;
 }) {
   return (
-    <div className="rounded-xl border border-black/[0.08] bg-white dark:border-white/[0.08] dark:bg-[#14161a]">
+    <div className={cn('rounded-xl border border-black/[0.08] bg-white dark:border-white/[0.08] dark:bg-[#14161a]', className)}>
       <div className="flex items-center justify-between gap-3 px-3.5 py-3">
         <button
           type="button"
@@ -470,12 +482,10 @@ const NUM_INPUT_CLS =
 
 export function ProactiveConfigCard({
   scopeKey,
-  scopes,
   proactive,
   onSaved,
 }: {
   scopeKey: string;
-  scopes: readonly StudioScope[];
   proactive: StudioProactive | null;
   onSaved: () => void;
 }): React.JSX.Element {
@@ -483,6 +493,8 @@ export function ProactiveConfigCard({
   const [saving, setSaving] = React.useState(false);
   const [clearingHush, setClearingHush] = React.useState(false);
   const [activePreset, setActivePreset] = React.useState<PresetId | null>(null);
+  const [detailOpen, setDetailOpen] = React.useState(false);
+  const [detailTab, setDetailTab] = React.useState<DetailTab>('base');
   const [openSections, setOpenSections] = React.useState<Record<SectionKey, boolean>>({
     base: true,
     signals: true,
@@ -510,13 +522,6 @@ export function ProactiveConfigCard({
     ? [{ left: (start / 24) * 100, width: ((24 - start) / 24) * 100 }, { left: 0, width: (end / 24) * 100 }]
     : [{ left: (start / 24) * 100, width: (Math.max(0, end - start) / 24) * 100 }];
 
-  const known = React.useMemo(() => {
-    const map = new Map<string, number>();
-    for (const item of scopes) map.set(item.scopeKey, item.atoms);
-    for (const item of config.allowedScopes ?? []) if (!map.has(item)) map.set(item, 0);
-    return [...map.entries()];
-  }, [scopes, config.allowedScopes]);
-
   const timezoneValue = config.timezone ?? DEFAULT_TIMEZONE;
   const timezoneOptions = React.useMemo(
     () => (TIMEZONES.some((item) => item.value === timezoneValue)
@@ -530,19 +535,13 @@ export function ProactiveConfigCard({
     setConfig((current) => ({ ...current, [key]: value }));
   };
 
-  const toggleScope = (value: string): void => {
-    const current = new Set(config.allowedScopes ?? []);
-    if (current.has(value)) current.delete(value);
-    else current.add(value);
-    update('allowedScopes', [...current]);
-  };
-
   const buildPayload = (source: NormalizedProactive, overrideSuppressed?: number | null): StudioProactiveConfig => {
     const minPause = clampNum(source.rhythm.minPauseSec, 60, 0, 3600, true);
     const maxPause = Math.max(minPause, clampNum(source.rhythm.maxPauseSec, 600, 60, 86400, true));
     return {
       enabled: source.enabled === true,
-      allowedScopes: source.allowedScopes,
+      // 主动互动卡只服务当前空间；总开关即本空间白名单，不再维护全站多选列表。
+      allowedScopes: source.enabled === true && scopeKey ? [scopeKey] : [],
       quietHours: { start: hhmm(padHour(source.quietHours.start, 23)), end: hhmm(padHour(source.quietHours.end, 8)) },
       timezone: resolveTimeZone(source.timezone),
       suppressedUntil: overrideSuppressed !== undefined ? overrideSuppressed : source.suppressedUntil,
@@ -632,6 +631,29 @@ export function ProactiveConfigCard({
     }
   };
 
+  const applyPresetNow = async (preset: PresetId): Promise<void> => {
+    const next = applyPreset(config, preset);
+    setConfig(next);
+    setActivePreset(preset);
+    const presetLabel = PRESETS.find((item) => item.id === preset)?.label ?? preset;
+    if (!scopeKey) {
+      showToast(`已填入「${presetLabel}」参数，请先选择对话空间再保存。`, 'info');
+      return;
+    }
+    setSaving(true);
+    try {
+      const payload = buildPayload(next);
+      await saveProactive(scopeKey, payload);
+      setConfig(normalize(payload, scopeKey));
+      showToast(`已一键应用「${presetLabel}」并热生效，可在详细参数中继续微调。`, 'success');
+      onSaved();
+    } catch (err) {
+      showToast(`${friendlyError(err)} 预设参数已保留在草稿中，可稍后重试保存。`, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const clearSuppressed = async (): Promise<void> => {
     if (!scopeKey) return;
     setClearingHush(true);
@@ -668,159 +690,134 @@ export function ProactiveConfigCard({
 
   return (
     <section className="min-w-0 border-t border-black/[0.07] pt-4 dark:border-white/[0.07]" data-testid="proactive-config-card">
-      {/* 顶栏 */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">主动互动策略</h3>
-          <p className="mt-0.5 text-[12px] text-zinc-500">按对话空间独立开关群聊节拍、触发信号、轻重表达与负反馈止损</p>
-        </div>
-        <label className="inline-flex cursor-pointer items-center gap-2 text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
-          <span>总开关</span>
-          <Switch checked={config.enabled === true} onCheckedChange={(checked) => update('enabled', checked)} />
-        </label>
-      </div>
-
-      {/* 冷静期退避提醒条 */}
-      {inCooldown && (
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200/90 bg-amber-50/85 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-300">
-          <div className="flex items-center gap-2">
-            <VolumeX className="size-4 shrink-0" />
-            <span>本空间正处于退避冷静期，剩余约 {suppressedMinutesLeft} 分钟（期间不会主动开口）。</span>
-          </div>
-          <Button variant="outline" size="xs" loading={clearingHush} onClick={() => void clearSuppressed()}>
-            解除冷静期
-          </Button>
-        </div>
-      )}
-
-      {/* 实时状态遥测 */}
-      {telemetry && (
-        <div className="mt-3 grid gap-2 rounded-xl border border-zinc-200/80 bg-zinc-50/80 p-3 text-[12px] dark:border-zinc-800 dark:bg-zinc-900/50 sm:grid-cols-3">
+      <div className="space-y-2.5 rounded-2xl border border-black/[0.07] bg-white/75 p-3 dark:border-white/[0.07] dark:bg-white/[0.025]">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            互动意愿系数 <b className="font-mono text-teal-600 dark:text-teal-300">{telemetry.valueMultiplier.toFixed(2)}</b>
+            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">主动互动策略</h3>
+            <p className="mt-0.5 text-[12px] text-zinc-500">仅对当前对话空间生效，开关关闭即暂停本空间自动回复</p>
           </div>
-          <div>
-            连续未回应 <b className="font-mono">{telemetry.unansweredCount}</b> · 熔断 {config.maxUnanswered}
-          </div>
-          <div>
-            今日退避 <b className="font-mono">{telemetry.hushedCount24h ?? 0}</b> 次
-            {telemetry.lastActionTier && (
-              <span className="ml-1.5 text-zinc-400">· 上次：{ACTION_TIER_LABELS[telemetry.lastActionTier] ?? telemetry.lastActionTier}</span>
-            )}
-          </div>
-          <div className="sm:col-span-3">
-            <div className="mb-1 flex flex-wrap justify-between gap-1 text-zinc-500">
-              <span>
-                今日文本主动发送 <b className="font-mono text-zinc-700 dark:text-zinc-200">{quotaUsed}/{quotaMax}</b>
-                {config.actions.allowReact && (
-                  <span className="ml-2">· 贴表情 <b className="font-mono text-zinc-700 dark:text-zinc-200">{reactUsed}/{reactMax}</b></span>
-                )}
-              </span>
-              <span>
-                {inCooldown
-                  ? `冷静期中（约 ${suppressedMinutesLeft} 分钟）`
-                  : quotaPct >= 100
-                    ? '今日配额已满'
-                    : nextIn > 0
-                      ? `约 ${Math.ceil(nextIn / 60_000)} 分钟后可再触发`
-                      : '当前可触发'}
-              </span>
-            </div>
-            <div className="h-2 overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-800">
-              <div
-                className={cn(
-                  'h-full rounded-full transition-[width] duration-200 ease-[var(--ease-out)]',
-                  quotaPct >= 100 ? 'bg-rose-500' : 'bg-teal-500',
-                )}
-                style={{ width: `${quotaPct}%` }}
-              />
-            </div>
-          </div>
-          <div>最近真人发言 <b>{formatRelativeTime(telemetry.lastHumanAt)}</b></div>
-          <div className="sm:col-span-2">最近机器人发言 <b>{formatRelativeTime(telemetry.lastBotAt)}</b></div>
+          <label className="inline-flex cursor-pointer items-center gap-2 text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
+            <span>本空间总开关</span>
+            <Switch checked={config.enabled === true} onCheckedChange={(checked) => update('enabled', checked)} />
+          </label>
         </div>
-      )}
 
-      {/* 场景预设（单行分段条，填充草稿后仍可逐项微调） */}
-      <div className="mt-3.5 space-y-1.5">
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
-          <span className="font-medium text-zinc-700 dark:text-zinc-300">快速场景预设</span>
-          <span className="text-zinc-400">点击填充草稿，下方每一项仍可单独开关</span>
-        </div>
-        <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-black/[0.07] bg-zinc-100/75 p-1 dark:border-white/[0.07] dark:bg-white/[0.04] sm:grid-cols-4">
+        <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="主动互动场景预设">
           {PRESETS.map((preset) => {
             const active = activePreset === preset.id;
             return (
               <button
                 key={preset.id}
                 type="button"
-                title={preset.desc}
-                onClick={() => {
-                  setConfig((cur) => applyPreset(cur, preset.id));
-                  setActivePreset(preset.id);
-                }}
+                title={`${preset.desc}；点击一键应用并热生效`}
+                disabled={saving}
+                onClick={() => void applyPresetNow(preset.id)}
                 className={cn(
-                  'min-w-0 cursor-pointer rounded-lg px-2.5 py-1.5 text-left transition-[background-color,color,box-shadow] duration-150 ease-[var(--ease-out)]',
+                  'cursor-pointer rounded-full border px-2.5 py-1.5 text-[12px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60',
                   active
-                    ? 'bg-white text-teal-700 shadow-2xs dark:bg-zinc-800 dark:text-teal-300'
-                    : 'text-zinc-600 hover:bg-white/60 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/[0.06] dark:hover:text-zinc-100',
+                    ? 'border-teal-600 bg-teal-600 text-white'
+                    : 'border-zinc-200 bg-white text-zinc-600 hover:border-teal-300 hover:text-teal-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:text-teal-300',
                 )}
               >
-                <div className="text-[12px] font-medium">{preset.label}</div>
-                <div className="line-clamp-2 text-[11px] leading-snug opacity-75">{preset.desc}</div>
+                {preset.label}
               </button>
             );
           })}
         </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-zinc-500">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <span>
+              今日 <b className="font-mono text-zinc-700 dark:text-zinc-200">{quotaUsed}/{quotaMax}</b>
+              {config.actions.allowReact && (
+                <span className="ml-2">贴表情 <b className="font-mono text-zinc-700 dark:text-zinc-200">{reactUsed}/{reactMax}</b></span>
+              )}
+            </span>
+            <span className={cn(inCooldown && 'text-amber-700 dark:text-amber-300')}>
+              {inCooldown
+                ? `冷静期约 ${suppressedMinutesLeft} 分钟`
+                : quotaPct >= 100
+                  ? '今日配额已满'
+                  : nextIn > 0
+                    ? `约 ${Math.ceil(nextIn / 60_000)} 分钟后可再触发`
+                    : '当前可触发'}
+            </span>
+            {inCooldown && (
+              <button
+                type="button"
+                className="cursor-pointer text-amber-700 underline-offset-2 hover:underline disabled:opacity-60 dark:text-amber-300"
+                disabled={clearingHush}
+                onClick={() => void clearSuppressed()}
+              >
+                解除冷静期
+              </button>
+            )}
+          </div>
+          <Button variant="outline" size="xs" disabled={!scopeKey} onClick={() => setDetailOpen(true)}>
+            <SlidersHorizontal className="size-3" />
+            详细参数
+          </Button>
+        </div>
       </div>
 
-      {/* 6 个分模块可折叠开关区 */}
-      <div className="mt-4 space-y-2.5">
-        {/* 1. 基础门控与白名单 */}
+      {detailOpen && (
+        <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true" aria-label="主动互动详细参数">
+          <button
+            type="button"
+            aria-label="关闭详细参数"
+            className="absolute inset-0 cursor-default bg-black/35 backdrop-blur-[1px]"
+            onClick={() => setDetailOpen(false)}
+          />
+          <aside className="relative flex h-full w-full max-w-2xl flex-col border-l border-black/[0.08] bg-[#f7f8f8] shadow-2xl dark:border-white/[0.09] dark:bg-[#0d0f12]">
+            <div className="flex items-start justify-between gap-3 border-b border-black/[0.07] px-4 py-3 dark:border-white/[0.07]">
+              <div>
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">主动互动 · 详细参数</h3>
+                <p className="mt-0.5 text-[12px] text-zinc-500">
+                  {scopeKey ? formatScopeKey(scopeKey).label : '未选择对话空间'} · 保存后立即热生效
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="关闭详细参数"
+                className="inline-flex size-8 cursor-pointer items-center justify-center rounded-lg text-zinc-500 hover:bg-black/[0.06] dark:hover:bg-white/[0.08]"
+                onClick={() => setDetailOpen(false)}
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <div className="flex gap-1 overflow-x-auto border-b border-black/[0.06] px-4 py-2 dark:border-white/[0.07]" role="tablist">
+              {DETAIL_TABS.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={detailTab === tab.id}
+                  onClick={() => setDetailTab(tab.id)}
+                  className={cn(
+                    'shrink-0 cursor-pointer rounded-full px-3 py-1.5 text-[12px] font-medium transition-colors',
+                    detailTab === tab.id
+                      ? 'bg-teal-600 text-white'
+                      : 'text-zinc-600 hover:bg-black/[0.05] dark:text-zinc-300 dark:hover:bg-white/[0.07]',
+                  )}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex-1 space-y-2.5 overflow-y-auto px-4 py-3">
+        {/* 1. 基础门控与免打扰 */}
         <CollapsibleModule
-          title="基础门控与白名单"
-          desc="允许主动搭话的对话空间、免打扰时段与基础频控配额（始终优先执行）"
+          title="基础门控与免打扰"
+          desc="当前空间白名单由总开关自动维护，并配置免打扰时段与基础频控"
           icon={<SlidersHorizontal className="size-3.5" />}
           open={openSections.base}
           onToggleOpen={() => toggleSection('base')}
-          statusText={`已选 ${config.allowedScopes.length} 个空间`}
+          statusText="仅当前空间"
+          className={detailTab !== 'base' ? 'hidden' : undefined}
         >
-          <div>
-            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[12px] font-medium text-zinc-700 dark:text-zinc-300">允许主动搭话的对话空间</span>
-              <span className="text-[12px] text-zinc-400">未勾选任何空间时不会主动发消息</span>
-            </div>
-            {config.allowedScopes.length === 0 && (
-              <p className="mb-2 rounded-xl border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[12px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
-                当前白名单为空，主动互动不会实际发送，请至少勾选一个对话空间。
-              </p>
-            )}
-            <div className="flex flex-wrap gap-1.5">
-              {known.length === 0 ? (
-                <span className="text-[12px] text-zinc-400">暂无已知对话空间</span>
-              ) : (
-                known.map(([key, atoms]) => {
-                  const active = config.allowedScopes.includes(key);
-                  const readable = formatScopeKey(key);
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      title={key}
-                      className={cn(
-                        'cursor-pointer rounded-full px-2.5 py-1 text-[12px] font-medium transition-colors',
-                        active
-                          ? 'bg-teal-600 text-white shadow-2xs'
-                          : 'border border-zinc-200 text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-900',
-                      )}
-                      onClick={() => toggleScope(key)}
-                    >
-                      {readable.label}{atoms ? ` · ${atoms} 条` : ''}
-                    </button>
-                  );
-                })
-              )}
-            </div>
+          <div className="rounded-lg border border-black/[0.06] bg-zinc-50/70 px-3 py-2 text-[12px] text-zinc-500 dark:border-white/[0.06] dark:bg-white/[0.02]">
+            当前空间：<b className="font-medium text-zinc-800 dark:text-zinc-100">{scopeKey ? formatScopeKey(scopeKey).label : '未选择'}</b>
+            <span className="ml-2">总开关开启时自动写入白名单，关闭时清空。</span>
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
@@ -920,6 +917,11 @@ export function ProactiveConfigCard({
         </CollapsibleModule>
 
         {/* 2. 触发信号（5 项独立开关） */}
+        <details className={cn('rounded-xl border border-black/[0.08] bg-white dark:border-white/[0.08] dark:bg-[#14161a]', detailTab !== 'signals' && 'hidden')}>
+          <summary className="cursor-pointer px-3.5 py-3 text-[12.5px] font-semibold text-zinc-800 dark:text-zinc-100">
+            触发信号与权重 / 阈值（高级，默认折叠）
+          </summary>
+          <div className="border-t border-black/[0.06] p-2 dark:border-white/[0.07]">
         <CollapsibleModule
           title="触发信号"
           desc="决定什么情况下值得主动搭话：未竟跟进、未答提问、记忆增量、兴趣雷达与破冰"
@@ -927,6 +929,7 @@ export function ProactiveConfigCard({
           open={openSections.signals}
           onToggleOpen={() => toggleSection('signals')}
           statusText={`已开 ${activeSignalsCount}/5 项`}
+          className={detailTab !== 'signals' ? 'hidden' : undefined}
         >
           <div className="space-y-2.5">
             {/* 未竟话题跟进 */}
@@ -1220,6 +1223,8 @@ export function ProactiveConfigCard({
             </div>
           </div>
         </CollapsibleModule>
+          </div>
+        </details>
 
         {/* 3. 群聊节拍门控 */}
         <CollapsibleModule
@@ -1231,6 +1236,7 @@ export function ProactiveConfigCard({
           enabled={config.rhythm.enabled}
           onToggleEnabled={(checked) => update('rhythm', { ...config.rhythm, enabled: checked })}
           statusText={config.rhythm.enabled ? '已开启' : '已关闭'}
+          className={detailTab !== 'rhythm' ? 'hidden' : undefined}
         >
           <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
             <label className="text-[12px] text-zinc-500">
@@ -1319,6 +1325,7 @@ export function ProactiveConfigCard({
           open={openSections.actions}
           onToggleOpen={() => toggleSection('actions')}
           statusText={`短句 ≤${config.actions.chimeMaxChars ?? 60} 字`}
+          className={detailTab !== 'rhythm' ? 'hidden' : undefined}
         >
           {/* 贴表情 */}
           <div className="rounded-lg border border-black/[0.06] bg-zinc-50/50 p-3 dark:border-white/[0.06] dark:bg-white/[0.02]">
@@ -1479,6 +1486,7 @@ export function ProactiveConfigCard({
           enabled={config.hush.enabled}
           onToggleEnabled={(checked) => update('hush', { ...config.hush, enabled: checked })}
           statusText={config.hush.enabled ? `冷静 ${config.hush.cooldownMinutes ?? 180} 分` : '已关闭'}
+          className={detailTab !== 'rhythm' ? 'hidden' : undefined}
         >
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
             <label className="text-[12px] text-zinc-500">
@@ -1544,6 +1552,7 @@ export function ProactiveConfigCard({
           enabled={config.judge.enabled}
           onToggleEnabled={(checked) => update('judge', { ...config.judge, enabled: checked })}
           statusText={config.judge.enabled ? (config.judge.mode === 'risk' ? '风险模式' : '价值模式') : '已关闭'}
+          className={detailTab !== 'base' ? 'hidden' : undefined}
         >
           <div className="grid gap-2.5 sm:grid-cols-2">
             <div>
@@ -1590,23 +1599,24 @@ export function ProactiveConfigCard({
             />
           </label>
         </CollapsibleModule>
-      </div>
-
-      {/* 底部保存条 */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200/80 pt-3 dark:border-zinc-800">
-        <span className="text-[12px] text-zinc-400">
-          目标空间：{scopeKey ? formatScopeKey(scopeKey).label : '未选择'}
-        </span>
-        <Button
-          variant="brand"
-          size="sm"
-          loading={saving}
-          disabled={!scopeKey}
-          onClick={() => void save()}
-        >
-          {saving ? '保存中…' : '保存主动策略'}
-        </Button>
-      </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-black/[0.07] bg-white/85 px-4 py-3 dark:border-white/[0.07] dark:bg-[#111419]">
+              <span className="text-[12px] text-zinc-400">
+                目标空间：{scopeKey ? formatScopeKey(scopeKey).label : '未选择'}
+              </span>
+              <Button
+                variant="brand"
+                size="sm"
+                loading={saving}
+                disabled={!scopeKey}
+                onClick={() => void save()}
+              >
+                {saving ? '保存中…' : '保存并热生效'}
+              </Button>
+            </div>
+          </aside>
+        </div>
+      )}
 
       <InlineToast toast={toast} />
     </section>

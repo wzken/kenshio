@@ -1,9 +1,8 @@
 import { api } from '../../lib/utils';
-import type { ModelOverrideEntry, RoleRouteConfig } from '../../types';
+import type { EmbedProfileEntry, ModelOverrideEntry, RoleRouteConfig } from '../../types';
 import { cleanOverridesForSave, mergeOverrideChanges } from './format';
 import type {
   DeleteSourceConflict,
-  DiscoverSourceResponse,
   ModelEntryInput,
   ProviderModelView,
   ProviderSourceView,
@@ -67,6 +66,22 @@ export interface SourceRenameSummary {
   migrated: { catalog: number; overrides: number; roles: number; embedProfiles: number; ignored: number };
 }
 
+export interface EmbeddingRebuildResult {
+  ok: boolean;
+  dimension: number;
+  modelId: string;
+  profile?: EmbedProfileEntry;
+  index: {
+    available: boolean;
+    dimension: number;
+    rebuilt: boolean;
+    created: boolean;
+    reason?: string;
+  };
+  backfill: { running: boolean };
+  latencyMs: number;
+}
+
 export async function updateSource(
   id: string,
   input: SourceInput,
@@ -91,11 +106,6 @@ export async function removeSource(
 export async function fetchSourceModels(id: string, refresh = false): Promise<SourceModelsResponse> {
   const query = refresh ? '?refresh=true' : '';
   return api<SourceModelsResponse>('GET', `${sourcePath(id)}/models${query}`);
-}
-
-/** 探测并落盘（写入 model-catalog.json，保留手动条目与已自愈的兼容参数）。 */
-export async function discoverSourceModels(id: string): Promise<DiscoverSourceResponse> {
-  return api<DiscoverSourceResponse>('POST', `${sourcePath(id)}/discover`, { prune: false });
 }
 
 export async function fetchProviders(): Promise<ProviderView[]> {
@@ -193,6 +203,11 @@ export async function saveRoles(
     embedProfiles: data.embedProfiles ?? {},
     warnings: Array.isArray(data.warnings) ? data.warnings : [],
   };
+}
+
+/** 实测当前 embed_text 维度，重建热/冷向量表并立即触发回填。 */
+export async function rebuildEmbeddingIndex(): Promise<EmbeddingRebuildResult> {
+  return api<EmbeddingRebuildResult>('POST', '/api/models/embedding/rebuild');
 }
 
 /**

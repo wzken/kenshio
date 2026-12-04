@@ -110,6 +110,25 @@ function validateDraft(
   return { input };
 }
 
+function candidateInput(candidate: ProviderModelView): ModelEntryInput {
+  return {
+    uid: candidate.uid,
+    capabilities: candidate.capabilities,
+    ...(candidate.contextLength !== undefined ? { contextWindow: candidate.contextLength } : {}),
+    ...(candidate.maxOutputTokens !== undefined
+      ? { maxOutputTokens: candidate.maxOutputTokens }
+      : {}),
+    ...(candidate.supportedParameters !== undefined
+      ? { supportedParameters: candidate.supportedParameters }
+      : {}),
+    ...(candidate.reasoningLevels !== undefined
+      ? { reasoningLevels: candidate.reasoningLevels }
+      : {}),
+    ...(candidate.modalities !== undefined ? { modalities: candidate.modalities } : {}),
+    quirks: candidate.quirks,
+  };
+}
+
 /**
  * 提供商工作台状态机：对齐 AstrBot `useProviderSources` 的核心语义。
  *
@@ -145,6 +164,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
   const [candidates, setCandidates] = React.useState<ProviderModelView[] | null>(null);
   const [candidatesLoading, setCandidatesLoading] = React.useState(false);
   const [candidateError, setCandidateError] = React.useState('');
+  const [addingCandidateUid, setAddingCandidateUid] = React.useState<string | null>(null);
   const [savingModel, setSavingModel] = React.useState(false);
   const [deletingModelUid, setDeletingModelUid] = React.useState<string | null>(null);
   const [testingUid, setTestingUid] = React.useState<string | null>(null);
@@ -373,66 +393,44 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
     }
   };
 
-  const discoverModels = async () => {
-    if (!selectedSource && !sourceDraft?.isNew) {
-      showToast('请先选择或新增一个提供商，再探测模型列表', 'error');
+  const addCandidate = async (candidate: ProviderModelView) => {
+    if (candidate.configured || providers.some((provider) => provider.uid === candidate.uid)) {
+      setCandidates((prev) =>
+        prev
+          ? prev.map((model) =>
+              model.uid === candidate.uid ? { ...model, configured: true } : model,
+            )
+          : prev,
+      );
+      showToast(`模型 ${candidate.uid} 已在已添加列表中`, 'info');
       return;
     }
-    setCandidatesLoading(true);
+    if (sourceDirty || sourceDraft?.isNew) {
+      showToast('请先保存提供商配置，再添加模型', 'error');
+      return;
+    }
+    setAddingCandidateUid(candidate.uid);
     setCandidateError('');
     try {
-      let targetSourceId = selectedSourceId;
-      // 新建草稿或脏草稿：先静默保存，避免"填了地址和 Key 却提示先保存"的多余一步。
-      if (sourceDraft?.isNew || sourceDirty) {
-        const saved = await persistSourceDraft({ silent: true });
-        if (!saved) {
-          setCandidatesLoading(false);
-          return;
-        }
-        targetSourceId = saved.id;
-      }
-      const result = await modelsApi.discoverSourceModels(targetSourceId);
-      const protectedCount = result.protectedUids.length;
-      showToast(
-        `已保存模型列表：新增 ${result.added} 个、更新 ${result.updated} 个${protectedCount > 0 ? `，保留 ${protectedCount} 个手动配置` : ''}`,
-        'success',
+      await modelsApi.addManualModel(
+        candidate.sourceId,
+        candidate.model,
+        candidateInput(candidate),
       );
-      setCandidates(null);
+      setCandidates((prev) =>
+        prev
+          ? prev.map((model) =>
+              model.uid === candidate.uid ? { ...model, configured: true, manual: true } : model,
+            )
+          : prev,
+      );
+      showToast(`已添加并启用模型 ${candidate.uid}`, 'success');
       await safeReload();
-      await loadData(targetSourceId, { quiet: true });
+      await loadData(candidate.sourceId, { quiet: true });
     } catch (err) {
-      const message = backendErrorCopy('保存模型列表失败', '请检查接口地址与密钥后重试', err);
-      setCandidateError(message);
-      showToast(message, 'error');
+      showToast(backendErrorCopy('添加模型失败', '请重新探测上游列表后重试', err), 'error');
     } finally {
-      setCandidatesLoading(false);
-    }
-  };
-
-  /**
-   * 上游候选「勾选即加入并启用」。
-   *
-   * 候选条目还没进模型库，无法直接 PATCH enabled；先走一次 discover 把当前上游列表落盘
-   * （discover 是幂等合并，不会删除已配置模型），再对目标 uid 打开启用开关。
-   */
-  const enableCandidate = async (uid: string) => {
-    if (!selectedSource) {
-      showToast('请先保存提供商源，再启用模型', 'error');
-      return;
-    }
-    setTogglingUid(uid);
-    try {
-      const targetSourceId = selectedSourceId;
-      await modelsApi.discoverSourceModels(targetSourceId);
-      await modelsApi.setProviderEnabled(uid, true);
-      showToast(`已加入并启用模型 ${uid}`, 'success');
-      setCandidates((prev) => (prev ? prev.filter((model) => model.uid !== uid) : prev));
-      await safeReload();
-      await loadData(targetSourceId, { quiet: true });
-    } catch (err) {
-      showToast(backendErrorCopy('加入并启用模型失败', '请先探测模型列表后重试', err), 'error');
-    } finally {
-      setTogglingUid(null);
+      setAddingCandidateUid(null);
     }
   };
 
@@ -470,7 +468,19 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
           showToast(`已保存 ${input.uid} 的能力覆盖，自动探测条目本身保持不变`, 'success');
         }
       }
-      setCandidates((prev) => (prev ? prev.filter((model) => model.uid !== input.uid) : prev));
+      setCandidates((prev) =>
+        prev
+          ? prev.map((model) =>
+              model.uid === input.uid
+                ? {
+                    ...model,
+                    configured: true,
+                    ...(!existing || existing.manual ? { manual: true } : {}),
+                  }
+                : model,
+            )
+          : prev,
+      );
       await safeReload();
       await loadData(sourceId, { quiet: true });
       return true;
@@ -500,8 +510,16 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
           `已删除 ${uid}，并加入忽略清单：重新获取模型列表不会再自动加回；可在「忽略清单」里恢复`,
           'success',
         );
+        setCandidates((prev) => (prev ? prev.filter((model) => model.uid !== uid) : prev));
       } else {
-        showToast(`已删除手动模型 ${uid}，如需恢复请重新手动添加或从上游获取`, 'success');
+        showToast(`已删除手动模型 ${uid}，候选列表已恢复可添加状态`, 'success');
+        setCandidates((prev) =>
+          prev
+            ? prev.map((model) =>
+                model.uid === uid ? { ...model, configured: false, manual: false } : model,
+              )
+            : prev,
+        );
       }
       setPendingDeleteModel(null);
       await safeReload();
@@ -524,7 +542,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
     setRestoringUid(uid);
     try {
       await modelsApi.restoreIgnoredModel(uid);
-      showToast(`已恢复 ${uid}：点「获取模型列表」或「保存到模型库」后会再次出现`, 'success');
+      showToast(`已恢复 ${uid}：点「探测模型」后会再次出现在候选列表`, 'success');
       await loadData(undefined, { quiet: true });
     } catch (err) {
       showToast(backendErrorCopy('恢复忽略模型失败', '请刷新页面后重试', err), 'error');
@@ -620,8 +638,8 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
       setCandidates(null);
       setCandidateError('');
     },
-    discoverModels,
-    enableCandidate,
+    addCandidate,
+    addingCandidateUid,
     saveModelEntry,
     savingModel,
     requestDeleteModel,

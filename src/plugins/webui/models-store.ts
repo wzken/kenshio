@@ -71,11 +71,8 @@ export {
 } from './models/providers.ts';
 
 export {
-  discoverSourceModels,
   listSourceModels,
-  mergeDiscoveredCatalog,
   previewSourceModels,
-  type DiscoverSourceResult,
   type DiscoveryOptions,
   type SourceModelsResult,
 } from './models/discovery.ts';

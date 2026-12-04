@@ -23,6 +23,19 @@ describe('LIVE 向量索引与回填', () => {
   it('LIVE-05: ensureVectorIndex 建表 + backfill 写向量，recall 走 hot 路径且重复回填不重复插 rowid', async () => {
     const h = await harness();
     await h.send(groupEvent({ text: '向量召回测试内容', messageId: 'm-vec-1' }));
+    const utteranceSeq = Number(
+      (h.db.prepare("SELECT seq FROM atoms WHERE kind = 'utterance' AND message_id = 'm-vec-1'")
+        .get() as { seq: number }).seq,
+    );
+    // 原始流水只服务近期现场窗/FTS/蒸馏，不进入向量索引；只有提炼后的 claim 才回填。
+    const claimSeq = seedAtom(h.db, {
+      id: 'claim-vec-1',
+      kind: 'claim',
+      scopeKey: 'qq:group:100',
+      content: '向量召回测试内容',
+      subjectKey: 'topic',
+      createdAt: Date.now(),
+    });
 
     const hotBefore = Number((h.db.prepare('SELECT COUNT(*) AS c FROM vec_atoms_hot').get() as { c: number }).c);
     expect(hotBefore).toBe(0);
@@ -33,6 +46,11 @@ describe('LIVE 向量索引与回填', () => {
 
     const hotAfter = Number((h.db.prepare('SELECT COUNT(*) AS c FROM vec_atoms_hot').get() as { c: number }).c);
     expect(hotAfter).toBe(written);
+    expect(written).toBe(1);
+    const vectorRows = (h.db.prepare('SELECT rowid FROM vec_atoms_hot').all() as Array<{ rowid: number }>)
+      .map((row) => Number(row.rowid));
+    expect(vectorRows).toContain(claimSeq);
+    expect(vectorRows).not.toContain(utteranceSeq);
 
     const recall = h.ctx.get('recall');
     if (!recall) throw new Error('recall missing');
@@ -43,6 +61,7 @@ describe('LIVE 向量索引与回填', () => {
       embedding: new Float32Array([1, 0, 0, 0]),
     });
     expect(result.hits.some((hit) => hit.paths.includes('hot'))).toBe(true);
+    expect(result.hits.find((hit) => hit.atomId === 'claim-vec-1')?.paths).toContain('hot');
     expect(result.debug.paths.find((funnel) => funnel.path === 'hot')!.added).toBeGreaterThan(0);
 
     // 幂等：cursor 已推进，重复回填不得再插
@@ -54,6 +73,14 @@ describe('LIVE 向量索引与回填', () => {
   it('LIVE-05b: 回填带 in-flight 互斥 —— 并发触发不会堆叠写入', async () => {
     const h = await harness();
     await h.send(groupEvent({ text: '并发回填', messageId: 'm-vec-2' }));
+    seedAtom(h.db, {
+      id: 'claim-vec-2',
+      kind: 'claim',
+      scopeKey: 'qq:group:100',
+      content: '并发回填',
+      subjectKey: 'topic',
+      createdAt: Date.now(),
+    });
     if (!h.backfill) throw new Error('backfill missing');
 
     const [a, b, c] = await Promise.all([
@@ -80,6 +107,8 @@ describe('LIVE 向量回填退避（v2.0.1）', () => {
     ensureVectorIndex({ db, dimension: 4 });
     seedAtom(db, {
       id: 'bf-atom-1',
+      kind: 'claim',
+      subjectKey: 'bf-atom-1',
       scopeKey: 'qq:group:100',
       content: '需要回填的原子内容',
       createdAt: 1,
@@ -185,7 +214,14 @@ describe('LIVE 向量回填退避（v2.0.1）', () => {
     expect(hot).toBe(written);
 
     // 恢复后计数已重置：新原子回填再失败时，会重新从"第 1 次"开始告警
-    seedAtom(db, { id: 'bf-atom-2', scopeKey: 'qq:group:100', content: '第二条待回填原子', createdAt: 2 });
+    seedAtom(db, {
+      id: 'bf-atom-2',
+      kind: 'claim',
+      subjectKey: 'bf-atom-2',
+      scopeKey: 'qq:group:100',
+      content: '第二条待回填原子',
+      createdAt: 2,
+    });
     healthy = false;
     advance(10_000);
     expect(await backfill.runOnce()).toBe(0);

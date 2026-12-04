@@ -6,6 +6,7 @@ import type {
   ChatType,
   EffectDispatcher,
   EffectOutcome,
+  GraphNodeId,
   JudgeAnswer,
   JudgeRequest,
   LlmService,
@@ -31,6 +32,9 @@ import { createProactiveConfigStore } from '../../ledger/proactive-config.ts';
 import { createPersonaStore } from '../../ledger/personas.ts';
 import { createPersonaResolver, personaContextOf } from '../persona-resolve.ts';
 import { createPrivacyWall } from '../../ledger/privacy.ts';
+import { createExplicitStateGraph } from '../graph.ts';
+import { reviewOutboundContent, type OutboundSafetyPolicy } from '../outbound-safety.ts';
+import { recordTurnTrace } from '../replay.ts';
 import {
   createProactiveActionPlan,
   sendProactiveReaction,
@@ -89,6 +93,8 @@ export interface ProactiveSchedulerOptions {
   llm?: Pick<LlmService, 'judge' | 'embed' | 'embedProfile'>;
   /** 全局默认配置（无 `proactive_config` 行时使用）。 */
   config?: ProactiveConfig;
+  /** 每轮读取的最新出站安全策略；pipeline 在 scheduler 之后装配，因此必须延迟读取。 */
+  getOutboundSafety?: () => (OutboundSafetyPolicy & { alsoUseInResponse: boolean }) | undefined;
   now?: () => number;
   generateReply?: (input: ProactiveReplyInput) => Promise<OutboundMessage> | OutboundMessage;
   retryDelaysMs?: readonly number[];
@@ -125,6 +131,12 @@ const DEFAULT_DEFER_MS = 5 * 60_000;
 const DISABLED_DEFER_MS = 60 * 60_000;
 const JUDGE_TIMEOUT_MS = 2_500;
 const DAY_MS = 24 * 60 * 60_000;
+
+interface ProactiveActionResult {
+  ok: boolean;
+  blocked?: boolean;
+  error?: string;
+}
 
 export function nextProactiveRetryDelay(
   attempt: number,
@@ -243,6 +255,8 @@ function withFollowupSignal(
 export function createProactiveScheduler(options: ProactiveSchedulerOptions): ProactiveScheduler {
   const now = options.now ?? (() => Date.now());
   const db = options.db;
+  const graph = createExplicitStateGraph();
+  const pulsePath = graph.routePath('pulse') as readonly GraphNodeId[];
   const privacy = options.privacy ?? createPrivacyWall(db);
   const personas = options.personas ?? createPersonaStore(db);
   const resolver = createPersonaResolver({ personas });
@@ -594,6 +608,62 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     }
   }
 
+  function recordPulseTrace(input: {
+    personaContext: PersonaContext;
+    scopeKey: ScopeKey;
+    motive: ProactiveMotive;
+    plan: ProactiveActionPlan;
+    impulse: UnifiedImpulse;
+    report: ProactiveSignalReport;
+    startedAt: number;
+    finishedAt: number;
+    result: ProactiveActionResult;
+  }): void {
+    const outcome = input.result.ok
+      ? input.result.blocked
+        ? 'blocked'
+        : 'committed'
+      : 'failed';
+    try {
+      recordTurnTrace(db, {
+        id: `pulse-trace-${input.impulse.id}`,
+        impulseId: input.impulse.id,
+        scopeKey: input.scopeKey,
+        route: 'pulse',
+        nodePath: pulsePath,
+        segmentTokens: [],
+        promptTokens: 0,
+        completionTokens: 0,
+        cachedTokens: 0,
+        gateDecisions: input.result.blocked
+          ? [{ node: 'safety_gate', allowed: false, reason: 'blocked_words' }]
+          : [],
+        effects: input.plan.tier === 'react'
+          ? []
+          : [{ type: 'reply.send', ok: input.result.ok }],
+        impulse: input.impulse,
+        ...(input.personaContext.memoryMode === 'persona'
+          ? { personaId: input.personaContext.personaId }
+          : {}),
+        parameters: {
+          motive: input.motive,
+          targetScope: input.scopeKey,
+          actionTier: input.plan.tier,
+          triggerSignal: input.report.motive ?? input.motive,
+          ...(input.report.signalHint ? { signalHint: input.report.signalHint } : {}),
+          result: outcome,
+          ...(input.result.error ? { error: input.result.error } : {}),
+        },
+        outcome,
+        ...(input.result.error ? { error: input.result.error } : {}),
+        startedAt: input.startedAt,
+        finishedAt: input.finishedAt,
+      });
+    } catch {
+      // trace 写失败不能触发重发；投递结果已经确定，重复主动消息的代价更高。
+    }
+  }
+
   async function executeAction(input: {
     personaContext: PersonaContext;
     scopeKey: ScopeKey;
@@ -605,7 +675,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     report: ProactiveSignalReport;
     config: ProactiveConfig;
     idempotencyKey: string;
-  }): Promise<{ ok: boolean; error?: string }> {
+  }): Promise<ProactiveActionResult> {
     if (!samePersona(input.scopeKey, input.personaContext)) return { ok: false, error: 'persona_changed' };
     if (input.plan.tier === 'silent') return { ok: false, error: 'silent' };
     if (input.plan.tier === 'react') {
@@ -647,6 +717,17 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       if (!hasSendableContent(content)) return { ok: false, error: 'empty_reply' };
     }
     if (!samePersona(input.scopeKey, input.personaContext)) return { ok: false, error: 'persona_changed' };
+    let blocked = false;
+    try {
+      const safety = options.getOutboundSafety?.();
+      if (safety?.alsoUseInResponse === true) {
+        const reviewed = reviewOutboundContent(content, safety);
+        content = reviewed.content;
+        blocked = reviewed.blocked;
+      }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
     const outcomes: readonly EffectOutcome[] = await options.effects.dispatch(
       [{
         type: 'reply.send',
@@ -661,7 +742,35 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     const outcome = outcomes[0];
     if (!outcome?.ok) return { ok: false, error: outcome?.error ?? 'dispatch_failed' };
     recordDelivery(input.impulse.id, input.scopeKey, input.plan.tier, now());
-    return { ok: true };
+    return { ok: true, ...(blocked ? { blocked } : {}) };
+  }
+
+  async function executeAndTrace(input: {
+    personaContext: PersonaContext;
+    scopeKey: ScopeKey;
+    at: number;
+    motive: ProactiveMotive;
+    plan: ProactiveActionPlan;
+    impulse: UnifiedImpulse;
+    directives: readonly FollowupDirectiveRecord[];
+    report: ProactiveSignalReport;
+    config: ProactiveConfig;
+    idempotencyKey: string;
+  }): Promise<ProactiveActionResult> {
+    const startedAt = now();
+    const result = await executeAction(input);
+    recordPulseTrace({
+      personaContext: input.personaContext,
+      scopeKey: input.scopeKey,
+      motive: input.motive,
+      plan: input.plan,
+      impulse: input.impulse,
+      report: input.report,
+      startedAt,
+      finishedAt: now(),
+      result,
+    });
+    return result;
   }
 
   async function nativeScopes(): Promise<ScopeKey[]> {
@@ -723,7 +832,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     const job: ActorJob = { id: impulse.id, scopeKey, actorUid: 'proactive', impulse };
     let delivered = false;
     const result = await options.actor.submit(job, async () => {
-      const outcome = await executeAction({
+      const outcome = await executeAndTrace({
         scopeKey,
         personaContext,
         at,
@@ -854,7 +963,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         const job: ActorJob = { id: impulse.id, scopeKey, actorUid: 'proactive', impulse };
         enqueued += 1;
         await options.actor.submit(job, async () => {
-          const outcome = await executeAction({
+          const outcome = await executeAndTrace({
             scopeKey,
             personaContext,
             at,

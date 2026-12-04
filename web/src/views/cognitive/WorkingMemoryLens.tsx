@@ -755,7 +755,7 @@ export function WorkingMemoryLens({
             </div>
 
             <div className="space-y-4">
-              <ProactiveConfigCard scopeKey={scope.scopeKey} scopes={scope.scopes} proactive={proactive} onSaved={load} />
+              <ProactiveConfigCard scopeKey={scope.scopeKey} proactive={proactive} onSaved={load} />
               <div className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">待跟进话题队列</p>

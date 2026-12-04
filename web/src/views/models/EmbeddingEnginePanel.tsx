@@ -5,6 +5,7 @@ import {
   Database,
   Image as ImageIcon,
   Info,
+  RefreshCw,
   RotateCcw,
   Save,
   Sparkles,
@@ -64,6 +65,8 @@ export function EmbeddingEnginePanel({
   const [embedRoles, setEmbedRoles] = React.useState<Record<string, RoleRouteConfig>>({});
   const [dirty, setDirty] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
+  const [rebuilding, setRebuilding] = React.useState(false);
+  const [rebuildResult, setRebuildResult] = React.useState<modelsApi.EmbeddingRebuildResult | null>(null);
 
   React.useEffect(() => {
     if (dirty) return;
@@ -260,6 +263,25 @@ export function EmbeddingEnginePanel({
     }
   };
 
+  const rebuildIndex = async () => {
+    setRebuilding(true);
+    try {
+      const result = await modelsApi.rebuildEmbeddingIndex();
+      setRebuildResult(result);
+      showToast(
+        result.ok
+          ? `记忆向量索引已重建为 ${result.dimension} 维，历史 claim 回填已触发`
+          : `索引重建未生效：${result.index.reason ?? 'sqlite-vec 不可用'}。请检查 sqlite-vec 与当前向量模型配置后重试`,
+        result.ok ? 'success' : 'error',
+      );
+    } catch (err) {
+      setRebuildResult(null);
+      showToast(backendErrorCopy('重建记忆向量索引失败', '请检查当前向量模型是否可用后重试', err), 'error');
+    } finally {
+      setRebuilding(false);
+    }
+  };
+
   const builtinModels = Object.values(modelsData.catalog ?? {}).filter((model) =>
     /bge-m3/i.test(`${model.uid} ${model.modelId}`),
   );
@@ -289,8 +311,40 @@ export function EmbeddingEnginePanel({
             <Save className="size-3.5" />
             保存向量引擎
           </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            loading={rebuilding}
+            onClick={() => void rebuildIndex()}
+          >
+            <RefreshCw className="size-3.5" />
+            重建记忆向量索引
+          </Button>
         </div>
       </div>
+
+      {rebuildResult && (
+        <div
+          className={cn(
+            'rounded-xl border px-3 py-2.5 text-[12px]',
+            rebuildResult.ok
+              ? 'border-teal-200 bg-teal-50/70 text-teal-800 dark:border-teal-900/60 dark:bg-teal-950/30 dark:text-teal-300'
+              : 'border-rose-200 bg-rose-50/70 text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/30 dark:text-rose-300',
+          )}
+        >
+          <div className="font-medium">
+            {rebuildResult.ok
+              ? `记忆向量索引已就绪 · ${rebuildResult.dimension} 维`
+              : '记忆向量索引不可用'}
+          </div>
+          <div className="mt-0.5 opacity-80">
+            模型 {rebuildResult.modelId || rebuildResult.profile?.modelUid || '内置'}
+            {` · 热/冷表${rebuildResult.index.rebuilt ? '已重建' : rebuildResult.index.created ? '已创建' : '无需变更'}`}
+            {` · 回填${rebuildResult.backfill.running ? '运行中' : '已触发'} · ${rebuildResult.latencyMs}ms`}
+            {rebuildResult.index.reason ? ` · ${rebuildResult.index.reason}` : ''}
+          </div>
+        </div>
+      )}
 
       {/* 文本向量 */}
       <section className="space-y-3 border-t border-black/[0.07] pt-5 dark:border-white/[0.07]">

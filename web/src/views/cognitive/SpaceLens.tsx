@@ -81,6 +81,9 @@ interface StarNode extends NodeObject {
   createdAt: number;
   visibility: string;
   subjectName?: string;
+  authorRole?: 'user' | 'bot';
+  authorId?: string;
+  authorName?: string;
   mediaSha256?: string;
 }
 
@@ -166,7 +169,7 @@ const KIND_META: Record<
   },
 };
 
-const ALL_KINDS: KindFilter[] = ['entity', 'claim', 'directive', 'utterance'];
+const ALL_KINDS: KindFilter[] = ['entity', 'claim', 'directive'];
 const ALL_RELATIONS: RelationFilter[] = ['RELATES', 'SUPERSEDES', 'DERIVED_FROM'];
 
 function relationLabel(relation: string): string {
@@ -186,6 +189,12 @@ function compactNodeLabel(node: StudioGraphNode): string {
   if (!text) return `${KIND_META[kindOf(node.kind, entity)].label} #${node.seq}`;
   const limit = entity ? 14 : 18;
   return text.length > limit ? `${text.slice(0, limit)}…` : text;
+}
+
+function speakerLabel(node: StarNode): string {
+  if (node.kind !== 'utterance') return '';
+  if (node.authorRole === 'bot') return 'Bot';
+  return `用户${node.authorName || node.authorId ? ` · ${node.authorName ?? node.authorId}` : ''}`;
 }
 
 function isOrphan(node: StudioGraphNode): boolean {
@@ -284,6 +293,7 @@ export function SpaceLens({
     DERIVED_FROM: true,
   });
   const [showOrphans, setShowOrphans] = React.useState(false);
+  const [showUtterances, setShowUtterances] = React.useState(false);
   const [hudOpen, setHudOpen] = React.useState(false);
   const [fullscreen, setFullscreen] = React.useState(false);
 
@@ -536,6 +546,7 @@ export function SpaceLens({
     for (const raw of graph.nodes) {
       const kind = kindOf(raw.kind, raw.entityAnchor);
       if (!kindFilters[kind]) continue;
+      if (kind === 'utterance' && !showUtterances) continue;
       if (!showOrphans && isOrphan(raw) && !raw.entityAnchor && !raw.mediaSha256) continue;
       const cached = posCacheRef.current.get(raw.id);
       visibleIds.add(raw.id);
@@ -553,6 +564,9 @@ export function SpaceLens({
         createdAt: raw.createdAt,
         visibility: raw.visibility,
         ...(raw.subjectName ? { subjectName: raw.subjectName } : {}),
+        ...(raw.authorRole ? { authorRole: raw.authorRole } : {}),
+        ...(raw.authorId ? { authorId: raw.authorId } : {}),
+        ...(raw.authorName ? { authorName: raw.authorName } : {}),
         ...(raw.mediaSha256 ? { mediaSha256: raw.mediaSha256 } : {}),
         ...(cached ? { x: cached.x, y: cached.y } : {}),
       });
@@ -577,7 +591,7 @@ export function SpaceLens({
     }
 
     return { nodes: visibleNodes, links: visibleLinks };
-  }, [graph, kindFilters, relationFilters, showOrphans]);
+  }, [graph, kindFilters, relationFilters, showOrphans, showUtterances]);
 
   // 计算 1 跳邻接表（用于点亮星座邻域 & 抽屉里的一键飞跃）
   const adjacencyMap = React.useMemo(() => {
@@ -1070,6 +1084,11 @@ export function SpaceLens({
                   >
                     <span className={cn('size-2 shrink-0 rounded-full', KIND_META[node.kind].dotClass)} />
                     <span className="min-w-0 flex-1 truncate">{node.fullLabel}</span>
+                    {node.kind === 'utterance' && (
+                      <span className="shrink-0 rounded bg-current/10 px-1.5 py-0.5 text-[11px] font-medium opacity-75">
+                        {speakerLabel(node)}
+                      </span>
+                    )}
                     {node.mediaSha256 && <ImageIcon className="size-3 shrink-0 text-[#0f766e] dark:text-[#38b2ac]" />}
                     <span className="shrink-0 font-mono text-[12px] text-zinc-400">#{node.seq}</span>
                   </button>
@@ -1174,6 +1193,21 @@ export function SpaceLens({
                         {node.fullLabel}
                       </div>
                       <div className="mt-0.5 flex items-center gap-2 text-[12px] text-zinc-400">
+                        {node.kind === 'utterance' && (
+                          <>
+                            <span
+                              className={cn(
+                                'rounded px-1.5 py-0.5 font-medium',
+                                node.authorRole === 'bot'
+                                  ? 'bg-zinc-200/80 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300'
+                                  : 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300',
+                              )}
+                            >
+                              {speakerLabel(node)}
+                            </span>
+                            <span>·</span>
+                          </>
+                        )}
                         <span>{KIND_META[node.kind].label}</span>
                         <span>·</span>
                         <span>{formatRelativeTime(node.createdAt)}</span>
@@ -1380,6 +1414,15 @@ export function SpaceLens({
                     );
                   })}
                 </div>
+                <label className="flex cursor-pointer items-center justify-between rounded-lg border border-current/10 px-2 py-1.5 text-[12px]">
+                  <span>显示原始对话流水</span>
+                  <input
+                    type="checkbox"
+                    checked={showUtterances}
+                    onChange={(e) => setShowUtterances(e.target.checked)}
+                    className="accent-[#38b2ac]"
+                  />
+                </label>
               </div>
 
               <div className="space-y-1.5">
@@ -1632,6 +1675,21 @@ export function SpaceLens({
                     {evidence?.atom.content || selectedNode.fullLabel}
                   </p>
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[12px] opacity-65">
+                    {selectedNode.kind === 'utterance' && (
+                      <>
+                        <span
+                          className={cn(
+                            'rounded px-1.5 py-0.5 font-medium',
+                            selectedNode.authorRole === 'bot'
+                              ? 'bg-zinc-300/20 text-inherit'
+                              : 'bg-teal-500/15 text-[#2dd4bf]',
+                          )}
+                        >
+                          {speakerLabel(selectedNode)}
+                        </span>
+                        <span>·</span>
+                      </>
+                    )}
                     <span>{formatRelativeTime(selectedNode.createdAt)}</span>
                     <span>·</span>
                     <span>{formatVisibility(selectedNode.visibility)}</span>

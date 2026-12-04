@@ -249,7 +249,7 @@ export function createWorkingMemoryAssembler(
     const floorSql = floor === undefined ? '' : ' AND a.seq > ?';
     const baseSql = `SELECT a.seq, a.content, a.author_id, a.author_name, a.enriched_text, a.meta
       FROM atoms a
-      WHERE a.seq < ? AND a.scope_key = ? AND ${clause.sql}${floorSql}`;
+      WHERE a.seq < ? AND a.scope_key = ? AND a.is_active = 1 AND ${clause.sql}${floorSql}`;
     const windowParams = [currentSeq, input.scopeKey, ...clause.params, ...(floor === undefined ? [] : [floor])];
     const activeQueryLimit = Math.min(200, Math.max(activeLimit + 8, activeLimit * 3));
 

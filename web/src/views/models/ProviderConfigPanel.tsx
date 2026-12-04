@@ -250,7 +250,7 @@ export function ProviderConfigPanel({
             loading={probing}
             disabled={!canProbe && !draft.isNew}
             onClick={onProbe}
-            title={draft.isNew ? '保存后会自动探测上游模型' : '拉取上游模型并写入模型库'}
+            title={draft.isNew ? '保存后拉取上游模型候选' : '拉取上游模型候选，不会自动写入模型库'}
           >
             <Radar className="size-3.5" />
             探测模型

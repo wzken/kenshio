@@ -264,6 +264,65 @@ describe('STUDIO-02 Space Lens 图数据契约', () => {
     expect(body.scopes.map((item) => item.scopeKey)).toEqual(expect.arrayContaining([SCOPE, 'web:private:u1']));
     expect(body.scopes.every((item) => item.atoms > 0)).toBe(true);
   });
+
+  it('STUDIO-02: utterance 节点携带用户/Bot 角色，供星图默认隔离后再按需标注', async () => {
+    const { db, api } = setup();
+    seedAtom(db, {
+      id: 'utt-user',
+      kind: 'utterance',
+      scopeKey: SCOPE,
+      content: '用户发言',
+      authorId: 'u1',
+      authorName: '小汐',
+      createdAt: 10,
+    });
+    seedAtom(db, {
+      id: 'utt-bot',
+      kind: 'utterance',
+      scopeKey: SCOPE,
+      content: 'Bot 回复',
+      authorId: null,
+      createdAt: 20,
+    });
+    seedAtom(db, {
+      id: 'claim-role',
+      kind: 'claim',
+      scopeKey: SCOPE,
+      content: '长期事实',
+      subjectKey: 'fact',
+      createdAt: 30,
+    });
+    docLink(db, 'utt-user', 'claim-role');
+
+    const response = await api.handle({
+      method: 'GET',
+      path: '/api/cognitive/graph',
+      query: { scopeKey: SCOPE, hops: '1', maxNodes: '20' },
+    });
+    expect(response.status).toBe(200);
+    const body = response.body as {
+      nodes: Array<{
+        atomId: string;
+        kind: string;
+        authorRole?: 'user' | 'bot';
+        authorId?: string;
+        authorName?: string;
+      }>;
+    };
+    const byId = new Map(body.nodes.map((node) => [node.atomId, node]));
+    expect(byId.get('utt-user')).toMatchObject({
+      authorRole: 'user',
+      authorId: 'u1',
+      authorName: '小汐',
+    });
+    expect(byId.get('utt-bot')).toMatchObject({
+      authorRole: 'bot',
+      authorName: 'Bot',
+    });
+    expect(byId.get('utt-bot')?.authorId).toBeUndefined();
+    expect(byId.get('claim-role')?.authorRole).toBeUndefined();
+  });
+
   it('STUDIO-02: entityAnchor 解析本群 member_aliases 得到真实人名，跨群别名不泄漏', async () => {
     const { db, api } = setup();
     // 本群把 uid 映射到群昵称；另一个群把同一 uid 映射到别的昵称。

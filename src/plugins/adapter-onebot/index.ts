@@ -498,6 +498,22 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     }
 
     const postType = payload.post_type;
+    const effectiveSelfId = selfId
+      || (payload.self_id !== undefined ? String(payload.self_id) : '');
+
+    // OneBot 的 message_sent 与部分协议端的自身 message 回显都必须挡在主链最前端，
+    // 否则会被当作群友发言写入旁听流水，污染记忆与决策链路。
+    if (!strategy.allowSelfMessage) {
+      if (postType === 'message_sent') return;
+      if (
+        postType === 'message'
+        && effectiveSelfId
+        && payload.user_id !== undefined
+        && String(payload.user_id) === effectiveSelfId
+      ) {
+        return;
+      }
+    }
 
     if (postType === 'meta_event') {
       if (payload.meta_event_type === 'heartbeat') {
@@ -535,17 +551,6 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
 
     if (postType === 'message') {
       const rawMsg = payload as OneBotRawMessage;
-      const effectiveSelfId =
-        selfId || (rawMsg.self_id !== undefined ? String(rawMsg.self_id) : '');
-      if (
-        !strategy.allowSelfMessage &&
-        effectiveSelfId &&
-        rawMsg.user_id !== undefined &&
-        String(rawMsg.user_id) === effectiveSelfId
-      ) {
-        return;
-      }
-
       const isGroup = rawMsg.message_type === 'group';
       const msgId = rawMsg.message_id !== undefined ? String(rawMsg.message_id) : undefined;
       const targetSessionId = isGroup

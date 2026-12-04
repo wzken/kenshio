@@ -143,11 +143,18 @@ function isFiniteVector(vector: unknown): vector is Float32Array {
   return vector instanceof Float32Array && vector.length > 0;
 }
 
+function hotDimensionOf(profile: EmbedProfile): number {
+  const hotDim = Math.floor(profile.hotDim);
+  if (!Number.isInteger(hotDim) || hotDim <= 0) return profile.dim;
+  return profile.mrl && hotDim < profile.dim ? hotDim : profile.dim;
+}
+
 /**
  * 严格校验上游向量响应：
  * - 条数必须与输入文本条数严格一致（顺序一一对应，缺一即错位）；
  * - 每条都必须是非空 Float32Array，且**逐值有限**（拒绝 NaN/Infinity）；
- * - 维度必须等于已配置/已建表的 `profile.dim`，绝不静默改写档位。
+ * - 维度必须等于已配置的 `profile.dim`；MRL 且 `hotDim < dim` 时也允许上游
+ *   直接返回已截断的 `profile.hotDim`。两者都不能静默改写档位。
  *
  * 校验失败时先打结构化告警（含条数/维度/模型/端点），再抛出可识别错误。
  */
@@ -159,22 +166,25 @@ function validateVectors(params: {
   log: (message: string, detail?: unknown) => void;
 }): Float32Array[] {
   const { vectors, expectedCount, profile, modelId, log } = params;
+  const acceptedDims = new Set<number>([profile.dim]);
+  if (hotDimensionOf(profile) < profile.dim) acceptedDims.add(hotDimensionOf(profile));
+  const expectedDims = [...acceptedDims];
   if (!Array.isArray(vectors)) {
     log('[embed] 上游未返回向量数组（拒绝静默改写维度）', {
       expectedCount,
-      expectedDim: profile.dim,
+      expectedDims,
       modelId: modelId ?? profile.modelUid ?? profile.id,
     });
     throw new EmbedResponseError('count_mismatch', 'Embedding upstream returned a non-array payload', {
       expectedCount,
-      expectedDim: profile.dim,
+      expectedDims,
     });
   }
   if (vectors.length !== expectedCount) {
     log('[embed] 向量条数与输入条数不一致（拒绝静默改写维度）', {
       expectedCount,
       actualCount: vectors.length,
-      expectedDim: profile.dim,
+      expectedDims,
       modelId: modelId ?? profile.modelUid ?? profile.id,
     });
     throw new EmbedResponseError(
@@ -193,22 +203,22 @@ function validateVectors(params: {
       });
       throw new EmbedResponseError(
         'empty_vector',
-        `Embedding #${index} is empty or not a Float32Array (expected dim ${profile.dim})`,
-        { index, expectedDim: profile.dim },
+        `Embedding #${index} is empty or not a Float32Array (expected dims ${expectedDims.join('/')})`,
+        { index, expectedDims },
       );
     }
-    if (raw.length !== profile.dim) {
+    if (!acceptedDims.has(raw.length)) {
       log('[embed] 向量维度与配置不一致（拒绝静默改写 profile.dim）', {
         index,
-        expectedDim: profile.dim,
+        expectedDims,
         actualDim: raw.length,
         modelId: modelId ?? profile.modelUid ?? profile.id,
         profileId: profile.id,
       });
       throw new EmbedResponseError(
         'dim_mismatch',
-        `Embedding dimension mismatch: profile "${profile.id}" expects ${profile.dim}, got ${raw.length} (index ${index})`,
-        { index, expectedDim: profile.dim, actualDim: raw.length },
+        `Embedding dimension mismatch: profile "${profile.id}" expects ${expectedDims.join('/')}, got ${raw.length} (index ${index})`,
+        { index, expectedDims, actualDim: raw.length },
       );
     }
     for (let i = 0; i < raw.length; i += 1) {
@@ -217,18 +227,33 @@ function validateVectors(params: {
         log('[embed] 向量含 NaN/Infinity（拒绝写入索引）', {
           index,
           position: i,
-          expectedDim: profile.dim,
+          expectedDims,
         });
         throw new EmbedResponseError(
           'invalid_value',
           `Embedding #${index} contains a non-finite value at position ${i}`,
-          { index, position: i, expectedDim: profile.dim },
+          { index, position: i, expectedDims },
         );
       }
     }
     out.push(raw);
   }
   return out;
+}
+
+/**
+ * MRL 热表投影：上游无论返回原始 `dim` 还是已截断的 `hotDim`，最终统一切到
+ * `hotDim` 并重新做 L2 归一化，保证 `profile.dim` 与已建 vec0 表永不混淆。
+ */
+function projectVectorsForHotIndex(
+  vectors: readonly Float32Array[],
+  profile: EmbedProfile,
+): Float32Array[] {
+  const hotDim = hotDimensionOf(profile);
+  if (!profile.mrl || hotDim >= profile.dim) return [...vectors];
+  return vectors.map((vector) => l2Normalize(
+    vector.length === hotDim ? vector : vector.slice(0, hotDim),
+  ));
 }
 
 export function resolveEmbedProfile(
@@ -440,13 +465,16 @@ export async function runEmbedRequest(params: {
     const prefix = req.kind === 'query' ? profile.queryPrefix : profile.docPrefix;
     const vectors = await builtin!.embed(req.texts.map((t) => `${prefix}${t}`), req.kind, req.signal);
     return {
-      vectors: validateVectors({
-        vectors,
-        expectedCount: req.texts.length,
+      vectors: projectVectorsForHotIndex(
+        validateVectors({
+          vectors,
+          expectedCount: req.texts.length,
+          profile,
+          modelId: profile.modelUid ?? profile.id,
+          log,
+        }),
         profile,
-        modelId: profile.modelUid ?? profile.id,
-        log,
-      }),
+      ),
       profile,
     };
   }
@@ -514,13 +542,16 @@ export async function runEmbedRequest(params: {
           endpoint, modelId: parts.modelId, items, kind: req.kind, profile, signal: attemptSignal, fetchImpl,
         }), attemptSignal);
         return {
-          vectors: validateVectors({
-            vectors,
-            expectedCount: req.texts.length,
+          vectors: projectVectorsForHotIndex(
+            validateVectors({
+              vectors,
+              expectedCount: req.texts.length,
+              profile,
+              modelId: `${parts.endpointId}/${parts.modelId}`,
+              log,
+            }),
             profile,
-            modelId: `${parts.endpointId}/${parts.modelId}`,
-            log,
-          }),
+          ),
           profile,
         };
       } catch (err) {

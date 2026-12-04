@@ -143,13 +143,6 @@ export interface SourceModelsResponse {
   discoveredAt?: string;
 }
 
-export interface DiscoverSourceResponse extends SourceModelsResponse {
-  added: number;
-  updated: number;
-  removed: string[];
-  protectedUids: string[];
-}
-
 export interface DeleteSourceConflict {
   modelCount: number;
   models: string[];

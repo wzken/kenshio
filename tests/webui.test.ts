@@ -1470,7 +1470,29 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     // 上游 /models 桩：探测与预览都打真实 HTTP（models-store 内部用全局 fetch）。
     const discoveryServer = http.createServer((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ data: [{ id: 'm1' }, { id: 'm2' }] }));
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: 'm1',
+              context_length: 131072,
+              max_output_tokens: 8192,
+              supported_parameters: ['tools', 'response_format'],
+              reasoning_levels: ['low', 'high'],
+              modalities: ['text'],
+              capabilities: { tools: true, reasoning: true },
+            },
+            {
+              id: 'm2',
+              context_length: 65536,
+              max_output_tokens: 4096,
+              supported_parameters: ['tools'],
+              modalities: ['text'],
+              capabilities: { tools: true },
+            },
+          ],
+        }),
+      );
     });
     await new Promise<void>((resolve) => discoveryServer.listen(0, '127.0.0.1', resolve));
     cleanups.push(() => new Promise<void>((resolve) => discoveryServer.close(() => resolve())));
@@ -1596,24 +1618,142 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     // 探测预览：只读，不进 providers 列表。
     const previewRes = await fetch(`${baseUrl}/api/models/sources/src-a/models?refresh=true`, { headers: authOnly });
     expect(previewRes.status).toBe(200);
-    const preview = (await previewRes.json()) as { models: Array<{ uid: string; configured: boolean }> };
+    type PreviewCandidate = {
+      uid: string;
+      model: string;
+      configured: boolean;
+      capabilities: Record<string, boolean>;
+      contextLength?: number;
+      maxOutputTokens?: number;
+      supportedParameters?: string[];
+      reasoningLevels?: string[];
+      modalities?: string[];
+    };
+    const preview = (await previewRes.json()) as { models: PreviewCandidate[] };
     expect(preview.models.map((model) => model.uid).sort()).toEqual(['src-a/m1', 'src-a/m2']);
     expect(preview.models.every((model) => model.configured === false)).toBe(true);
     const providersAfterPreview = (await (
       await fetch(`${baseUrl}/api/models/providers?source=src-a`, { headers: authOnly })
     ).json()) as { providers: unknown[] };
     expect(providersAfterPreview.providers).toEqual([]);
+    const catalogPath = path.join(tempRoot, 'data', 'model-catalog.json');
+    const catalogBeforeDiscover = fs.existsSync(catalogPath)
+      ? fs.readFileSync(catalogPath, 'utf8')
+      : '';
 
-    // 探测落盘 → providers 合并视图可读。
+    // POST 探测同样只预览，不写入 catalog。
     const discoverRes = await fetch(`${baseUrl}/api/models/sources/src-a/discover`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ prune: false }),
     });
     expect(discoverRes.status).toBe(200);
-    const discoverPayload = (await discoverRes.json()) as { added: number; count: number };
-    expect(discoverPayload.added).toBe(2);
+    const discoverPayload = (await discoverRes.json()) as {
+      count: number;
+      models: PreviewCandidate[];
+    };
     expect(discoverPayload.count).toBe(2);
+    expect(discoverPayload.models.map((model) => model.uid).sort()).toEqual([
+      'src-a/m1',
+      'src-a/m2',
+    ]);
+    expect(
+      (
+        (await (
+          await fetch(`${baseUrl}/api/models/providers?source=src-a`, { headers: authOnly })
+        ).json()) as { providers: unknown[] }
+      ).providers,
+    ).toEqual([]);
+    expect(fs.existsSync(catalogPath) ? fs.readFileSync(catalogPath, 'utf8') : '').toBe(
+      catalogBeforeDiscover,
+    );
+
+    const candidateEntry = (candidate: PreviewCandidate) => ({
+      capabilities: candidate.capabilities,
+      ...(candidate.contextLength !== undefined ? { contextWindow: candidate.contextLength } : {}),
+      ...(candidate.maxOutputTokens !== undefined
+        ? { maxOutputTokens: candidate.maxOutputTokens }
+        : {}),
+      ...(candidate.supportedParameters !== undefined
+        ? { supportedParameters: candidate.supportedParameters }
+        : {}),
+      ...(candidate.reasoningLevels !== undefined
+        ? { reasoningLevels: candidate.reasoningLevels }
+        : {}),
+      ...(candidate.modalities !== undefined ? { modalities: candidate.modalities } : {}),
+    });
+    const addCandidate = (candidate: PreviewCandidate) =>
+      fetch(`${baseUrl}/api/models/providers`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          sourceId: 'src-a',
+          modelId: candidate.model,
+          entry: candidateEntry(candidate),
+        }),
+      });
+    const m1Candidate = preview.models.find((model) => model.uid === 'src-a/m1')!;
+    const m2Candidate = preview.models.find((model) => model.uid === 'src-a/m2')!;
+    const addM1 = await addCandidate(m1Candidate);
+    expect(addM1.status).toBe(200);
+    expect(
+      ((await addM1.json()) as {
+        provider: {
+          uid: string;
+          manual: boolean;
+          contextLength?: number;
+          maxOutputTokens?: number;
+          supportedParameters?: string[];
+          reasoningLevels?: string[];
+          modalities?: string[];
+        };
+      }).provider,
+    ).toMatchObject({
+      uid: 'src-a/m1',
+      manual: true,
+      contextLength: 131072,
+      maxOutputTokens: 8192,
+      supportedParameters: ['tools', 'response_format'],
+      reasoningLevels: ['low', 'high'],
+      modalities: ['text'],
+    });
+    expect((await addCandidate(m2Candidate)).status).toBe(200);
+    expect((await addCandidate(m1Candidate)).status).toBe(200);
+
+    const providersAfterAdd = (await (
+      await fetch(`${baseUrl}/api/models/providers?source=src-a`, { headers: authOnly })
+    ).json()) as {
+      providers: Array<{ uid: string; enable: boolean; protocol: string; manual: boolean }>;
+    };
+    expect(providersAfterAdd.providers.map((provider) => provider.uid)).toEqual([
+      'src-a/m1',
+      'src-a/m2',
+    ]);
+    expect(providersAfterAdd.providers.every((provider) => provider.manual)).toBe(true);
+    expect(providersAfterAdd.providers[0]).toMatchObject({ enable: true, protocol: 'openai' });
+    expect(
+      Object.keys(
+        JSON.parse(
+          fs.readFileSync(path.join(tempRoot, 'data', 'model-catalog.json'), 'utf8'),
+        ) as Record<string, unknown>,
+      ).sort(),
+    ).toEqual(['src-a/m1', 'src-a/m2']);
+
+    // 删除手动候选后，同一预览项立即恢复为可添加；重复添加仍保持单条。
+    const deleteAddedRes = await fetch(
+      `${baseUrl}/api/models/providers/${encodeURIComponent('src-a/m1')}`,
+      { method: 'DELETE', headers },
+    );
+    expect(deleteAddedRes.status).toBe(200);
+    expect(((await deleteAddedRes.json()) as { ignored: boolean }).ignored).toBe(false);
+    const previewAfterDelete = (await (
+      await fetch(`${baseUrl}/api/models/sources/src-a/models?refresh=true`, { headers: authOnly })
+    ).json()) as { models: PreviewCandidate[] };
+    expect(previewAfterDelete.models.find((model) => model.uid === 'src-a/m1')).toMatchObject({
+      configured: false,
+      manual: false,
+    });
+    expect((await addCandidate(m1Candidate)).status).toBe(200);
     const providersRes = await fetch(`${baseUrl}/api/models/providers?source=src-a`, { headers: authOnly });
     const providersPayload = (await providersRes.json()) as {
       providers: Array<{ uid: string; enable: boolean; protocol: string }>;
@@ -1694,77 +1834,6 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     });
     expect(addRes.status).toBe(200);
     expect(((await addRes.json()) as { provider: { manual: boolean } }).provider.manual).toBe(true);
-
-    // 删除 auto 条目：200 + ignored=true，写入忽略清单，catalog/overrides 移除。
-    const deleteAutoRes = await fetch(
-      `${baseUrl}/api/models/providers/${encodeURIComponent('src-a/m1')}`,
-      { method: 'DELETE', headers },
-    );
-    expect(deleteAutoRes.status).toBe(200);
-    const deleteAutoPayload = (await deleteAutoRes.json()) as {
-      ignored: boolean;
-      removed: { catalog: number; overrides: number };
-    };
-    expect(deleteAutoPayload.ignored).toBe(true);
-    expect(deleteAutoPayload.removed.catalog).toBe(1);
-    const endpointsPath = path.join(tempRoot, 'data', 'endpoints.json');
-    expect(
-      (JSON.parse(fs.readFileSync(endpointsPath, 'utf8')) as { ignoredUids?: string[] }).ignoredUids,
-    ).toEqual(['src-a/m1']);
-
-    // 忽略清单接口可读；providers 与旧 refresh 预览都不再包含它。
-    const ignoredRes = await fetch(`${baseUrl}/api/models/ignored`, { headers: authOnly });
-    expect(ignoredRes.status).toBe(200);
-    expect(((await ignoredRes.json()) as { uids: string[] }).uids).toEqual(['src-a/m1']);
-    const providersAfterAutoDelete = (await (
-      await fetch(`${baseUrl}/api/models/providers?source=src-a`, { headers: authOnly })
-    ).json()) as { providers: Array<{ uid: string }> };
-    expect(providersAfterAutoDelete.providers.map((provider) => provider.uid)).not.toContain('src-a/m1');
-    const refreshAfterIgnore = (await (
-      await fetch(`${baseUrl}/api/models/sources/src-a/models?refresh=true`, { headers: authOnly })
-    ).json()) as { models: Array<{ uid: string }> };
-    expect(refreshAfterIgnore.models.map((model) => model.uid)).not.toContain('src-a/m1');
-
-    // 重新探测不复活；恢复忽略后再探测重新出现；重复恢复 404。
-    const reDiscoverRes = await fetch(`${baseUrl}/api/models/sources/src-a/discover`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ prune: false }),
-    });
-    expect(reDiscoverRes.status).toBe(200);
-    expect(((await reDiscoverRes.json()) as { added: number }).added).toBe(0);
-    const restoreRes = await fetch(
-      `${baseUrl}/api/models/ignored/${encodeURIComponent('src-a/m1')}`,
-      { method: 'DELETE', headers },
-    );
-    expect(restoreRes.status).toBe(200);
-    expect((await restoreRes.json()) as { ok: boolean; uid: string; restored: boolean }).toEqual({
-      ok: true,
-      uid: 'src-a/m1',
-      restored: true,
-    });
-    expect(
-      (
-        (await (await fetch(`${baseUrl}/api/models/ignored`, { headers: authOnly })).json()) as {
-          uids: string[];
-        }
-      ).uids,
-    ).toEqual([]);
-    expect(
-      (
-        await fetch(`${baseUrl}/api/models/ignored/${encodeURIComponent('src-a/m1')}`, {
-          method: 'DELETE',
-          headers,
-        })
-      ).status,
-    ).toBe(404);
-    const restoredDiscoverRes = await fetch(`${baseUrl}/api/models/sources/src-a/discover`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ prune: false }),
-    });
-    expect(restoredDiscoverRes.status).toBe(200);
-    expect(((await restoredDiscoverRes.json()) as { added: number }).added).toBe(1);
 
     // 删除手动模型保持原行为（不进忽略清单）。
     const deleteManualRes = await fetch(
@@ -1947,6 +2016,40 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(api).toContain('ignored');
   });
 
+  it('keeps model discovery as a read-only preview with per-candidate quick add', () => {
+    const read = (rel: string): string => fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    const panel = read('web/src/views/models/ProviderModelsPanel.tsx');
+    expect(panel).toContain('探测到的模型（可添加）');
+    expect(panel).toContain('搜索候选模型');
+    expect(panel).toContain('<Plus');
+    expect(panel).toContain('已添加');
+    expect(panel).toContain('onQuickAddCandidate');
+    expect(panel).toContain('candidate.configured ?');
+
+    const hook = read('web/src/views/models/useModelsEditor.ts');
+    expect(hook).toContain('modelsApi.addManualModel');
+    expect(hook).toContain('candidate.contextLength');
+    for (const metadata of [
+      'candidate.maxOutputTokens',
+      'candidate.supportedParameters',
+      'candidate.reasoningLevels',
+      'candidate.modalities',
+    ]) {
+      expect(hook, metadata).toContain(metadata);
+    }
+    expect(hook).toContain('configured: false');
+    expect(hook).not.toContain('discoverSourceModels');
+
+    const page = read('web/src/views/models/ModelsPage.tsx');
+    expect(page).toContain('await editor.loadCandidates()');
+    expect(page).not.toContain('editor.discoverModels');
+    expect(page).toContain('探测上游列表后点 + 按需添加模型');
+
+    const routes = read('src/plugins/webui/models-routes.ts');
+    expect(routes).toContain('const result = await previewSourceModels');
+    expect(routes).not.toContain('discoverSourceModels');
+  });
+
   it('offers global and per-session scenario presets in the existing session-rule hierarchy', () => {
     const read = (rel: string): string => fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
     const panel = read('web/src/views/SessionRulesPanel.tsx');
@@ -1968,6 +2071,26 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(panel).toContain("api('POST', '/api/ext/ext-session-rules/rules'");
     expect(panel).toContain("api('DELETE', `/api/ext/ext-session-rules/rules/${encodeURIComponent(sessionId)}`)");
     expect(panel).toContain('draft.rateLimitPerMin !== undefined');
+  });
+
+  it('keeps the proactive card compact with three presets and a tabbed detail drawer', () => {
+    const card = fs.readFileSync(
+      path.join(REPO_ROOT, 'web/src/views/cognitive/ProactiveConfigCard.tsx'),
+      'utf8',
+    );
+    for (const label of ['仅跟进', '温和互动', '活跃破冰']) {
+      expect(card).toContain(label);
+    }
+    for (const tab of ['基础与免打扰', '触发信号', '节拍与止损']) {
+      expect(card).toContain(tab);
+    }
+    expect(card).toContain('详细参数');
+    expect(card).toContain('<details');
+    expect(card).toContain('allowedScopes: source.enabled === true && scopeKey ? [scopeKey] : []');
+    expect(card).not.toContain('toggleScope');
+    expect(card).not.toContain('scopes: readonly StudioScope[]');
+    expect(card).toContain('一键应用');
+    expect(card).toContain('本空间总开关');
   });
 
   it('keeps observed flow-lens branches neutral and only marks failed or blocked turns as errors', () => {

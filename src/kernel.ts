@@ -473,6 +473,15 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
     recall,
     media,
     platform,
+    getOutboundSafety: () => {
+      const config = ctx.get('pipeline')?.getConfig?.();
+      if (!config) return undefined;
+      return {
+        blockedWords: config.blockedWords,
+        replyText: config.safetyReplyText,
+        alsoUseInResponse: config.alsoUseInResponse,
+      };
+    },
     // 系统时区作为 proactive_config 未显式设置 timezone 时的兜底（安静时段判定）。
     config: { enabled: false, allowedScopes: [], timezone: systemSettings.timezone },
     // 真实主动生成器：复用同一套人格 + 4 段工作记忆；无模型时调度器按失败重试，绝不发空消息。
@@ -581,6 +590,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
         backfill = startEmbeddingBackfill({
           db,
           embed: async (texts) => (await llm.embed({ texts, kind: 'document' })).vectors,
+          modelId: profile.modelUid ?? '',
           log: {
             warn: (message, error) => embedBackfillLog.warn(message, error),
             info: (message) => embedBackfillLog.info(message),

@@ -99,4 +99,31 @@ describe('EMBED-STRICT: 上游向量响应严格校验', () => {
     expect(result.profile.hotDim).toBe(PROFILE_DIM);
     expect(result.profile.coldDim).toBe(PROFILE_DIM);
   });
+
+  it('MRL 返回原始 dim 时按 hotDim 截断并重新 L2 归一化', async () => {
+    const result = await embedWith([[3, 4, 0, 0]], {
+      profile: profile({ dim: 4, hotDim: 2, coldDim: 2, mrl: true }),
+    });
+    expect(result.profile.dim).toBe(4);
+    expect(result.profile.hotDim).toBe(2);
+    expect(result.vectors[0]![0]).toBeCloseTo(0.6, 6);
+    expect(result.vectors[0]![1]).toBeCloseTo(0.8, 6);
+  });
+
+  it('MRL 上游直接返回 hotDim 时同样放行，并保持热表维度', async () => {
+    const result = await embedWith([[3, 4]], {
+      profile: profile({ dim: 4, hotDim: 2, coldDim: 2, mrl: true }),
+    });
+    expect(result.vectors[0]).toHaveLength(2);
+    expect(result.vectors[0]![0]).toBeCloseTo(0.6, 6);
+    expect(result.vectors[0]![1]).toBeCloseTo(0.8, 6);
+  });
+
+  it('非 MRL 仍拒绝 hotDim 以外的错误维度', async () => {
+    const err = await embedWith([[1, 0]], {
+      profile: profile({ dim: 4, hotDim: 2, coldDim: 2, mrl: false }),
+    }).catch((error: unknown) => error);
+    expect(err).toBeInstanceOf(EmbedResponseError);
+    expect((err as EmbedResponseError).code).toBe('dim_mismatch');
+  });
 });

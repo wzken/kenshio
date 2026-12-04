@@ -1,5 +1,5 @@
 import type { Database } from 'better-sqlite3';
-import { readVectorIndexMarker } from './indexes.ts';
+import { ensureVectorIndex, readVectorIndexMarker, VEC_INDEX_TABLE } from './indexes.ts';
 
 /**
  * 原子向量回填：把还没有向量的 `atoms` 批量写进 `vec_atoms_hot`。
@@ -21,6 +21,8 @@ import { readVectorIndexMarker } from './indexes.ts';
 export interface EmbeddingBackfillOptions {
   db: Database;
   embed: (texts: string[], kind?: 'text') => Promise<Float32Array[]>;
+  /** 当前文本向量模型标识；自动重建索引时写入 marker，换模型可触发失配恢复。 */
+  modelId?: string;
   batch?: number;
   intervalMs?: number;
   table?: string;
@@ -38,6 +40,8 @@ export interface EmbeddingBackfill {
   kick(seq?: number): void;
   /** 立即跑一批（测试/运维用）。 */
   runOnce(): Promise<number>;
+  /** 清除连续失败计数与退避窗口（重建索引或人工恢复后立即重试）。 */
+  resetBackoff(): void;
   stop(): void;
   readonly running: boolean;
 }
@@ -92,6 +96,11 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
     }
   }
 
+  function resetBackoff(): void {
+    consecutiveFailures = 0;
+    nextRetryAt = 0;
+  }
+
   async function runOnce(): Promise<number> {
     if (running || stopped) return 0;
     // 退避窗口内静默跳过：tick 与 kick() 都不会再触发模型加载/embedding 调用。
@@ -108,6 +117,7 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
       const selectMissing = db.prepare(
         `SELECT a.seq AS seq, a.content AS content FROM atoms a
          WHERE a.seq > ?
+           AND a.kind = 'claim'
            AND a.is_active = 1
            AND length(trim(a.content)) > 0
            AND NOT EXISTS (SELECT 1 FROM ${table} v WHERE v.rowid = a.seq)
@@ -128,14 +138,49 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
         );
         return 0;
       }
+      const allValid = vectors.every(
+        (vector) => vector instanceof Float32Array && vector.length > 0,
+      );
+      const actualDims = allValid
+        ? [...new Set(vectors.map((vector) => vector.length))]
+        : [];
+      const marker = readVectorIndexMarker(db);
+      let expectedDim = marker?.dimension;
+      const configuredModelId = options.modelId;
+      const indexMismatch = allValid
+        && actualDims.length === 1
+        && table === VEC_INDEX_TABLE
+        && (
+          expectedDim !== actualDims[0]
+          || (configuredModelId !== undefined && marker?.modelId !== configuredModelId)
+        );
+      if (indexMismatch) {
+        const actualDim = actualDims[0]!;
+        const status = ensureVectorIndex({
+          db,
+          dimension: actualDim,
+          modelId: configuredModelId ?? marker?.modelId ?? '',
+        });
+        if (status.available) {
+          expectedDim = actualDim;
+          resetBackoff();
+          info(`向量索引维度失配，已自动重建为 ${actualDim} 维并重置回填退避`);
+        } else {
+          warn('向量索引维度失配，但自动重建失败，已保留待回填缺口', {
+            actualDim,
+            previousDim: marker?.dimension,
+            reason: status.reason,
+          });
+        }
+      }
       // 维度口径与建表/查询一致：写错维度会让 vec0 插入失败或留下错位索引。
-      const expectedDim = readVectorIndexMarker(db)?.dimension;
       const insert = db.prepare(
         `INSERT INTO ${table} (rowid, embedding) VALUES (CAST(? AS INTEGER), ?)`,
       );
       let written = 0;
       let empty = 0;
       let dimensionMismatch = 0;
+      const mismatchedDims = new Set<number>();
       const gapSeqs: number[] = [];
       db.transaction(() => {
         for (let i = 0; i < rows.length; i += 1) {
@@ -148,6 +193,7 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
           }
           if (expectedDim !== undefined && vector.length !== expectedDim) {
             dimensionMismatch += 1;
+            mismatchedDims.add(vector.length);
             if (gapSeqs.length < 5) gapSeqs.push(rows[i]!.seq);
             continue;
           }
@@ -167,6 +213,8 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
         warn(`本批有 ${dimensionMismatch} 条向量维度与索引不一致，已拒绝写入并保留缺口`, {
           batchSize: rows.length,
           expectedDim,
+          actualDim: mismatchedDims.size === 1 ? [...mismatchedDims][0] : undefined,
+          actualDims: [...mismatchedDims].slice(0, 8),
           seqs: gapSeqs,
         });
       }
@@ -177,8 +225,7 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
       // 成功探测：恢复后重置计数与退避窗口（只打一条 info，便于确认"已自愈"）。
       if (consecutiveFailures > 0) {
         info(`嵌入回填已恢复（此前连续失败 ${consecutiveFailures} 次）`);
-        consecutiveFailures = 0;
-        nextRetryAt = 0;
+        resetBackoff();
       }
       return written;
     } catch (err) {
@@ -200,6 +247,7 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
       void runOnce().catch((err: unknown) => warn('回填失败', err));
     },
     runOnce,
+    resetBackoff,
     stop(): void {
       stopped = true;
       if (timer) clearInterval(timer);

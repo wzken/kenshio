@@ -205,6 +205,31 @@ describe('WM-01 4 段式工作记忆', () => {
     expect((db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c).toBe(before);
   });
 
+  it('WM-01: 已软清理的 utterance 不再进入 Segment 2 近期现场窗', () => {
+    const { db, assembler } = setup();
+    seedAtom(db, { id: 'live-utterance', content: '仍在现场窗的消息', createdAt: NOW + 1 });
+    const prunedSeq = seedAtom(db, {
+      id: 'pruned-utterance',
+      content: '已经清理的旧消息',
+      createdAt: NOW + 2,
+    });
+    db.prepare('UPDATE atoms SET is_active = 0 WHERE seq = ?').run(prunedSeq);
+    const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW + 3 });
+
+    const frame = assembler.assemble({
+      personaId: 'persona-1',
+      tools: [],
+      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      viewer,
+      current: currentInput(currentSeq, 'CURRENT'),
+      activeLimit: 10,
+    });
+
+    expect(frame.segments[1]!.text).toContain('仍在现场窗的消息');
+    expect(frame.segments[1]!.text).not.toContain('已经清理的旧消息');
+    expect(frame.activeCount).toBe(1);
+  });
+
   it('WM-01: 不做头删双轨/短句折叠，长原文与 enriched_text 完整保留', () => {
     const { db, assembler } = setup();
     const long = `这是一条不会被折叠的完整原始消息-${'细节'.repeat(40)}`;

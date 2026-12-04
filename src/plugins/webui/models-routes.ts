@@ -8,7 +8,16 @@
  * 扩展页作用域、登录与 authDisabled 门禁；本模块只做模型业务分发和 body 校验。
  */
 import type http from 'node:http';
-import type { ChatRequest, ChatResult } from '../../contracts.ts';
+import type {
+  ChatRequest,
+  ChatResult,
+  EmbedProfile,
+  EmbedRequest,
+  EmbedResult,
+  StorageService,
+} from '../../contracts.ts';
+import type { EmbeddingBackfill } from '../../ledger/embedding-backfill.ts';
+import { ensureVectorIndex } from '../../ledger/indexes.ts';
 import type { ApiContext } from './api-routes.ts';
 import { sendBodyError } from './ext-routes.ts';
 import {
@@ -25,7 +34,6 @@ import {
   createSource,
   deleteModel,
   deleteSource,
-  discoverSourceModels,
   getProvider,
   getSource,
   listProviders,
@@ -47,6 +55,8 @@ type PlainObject = Record<string, unknown>;
 
 interface ModelsLlmService {
   chat?: (req: ChatRequest) => Promise<ChatResult>;
+  embed?: (req: EmbedRequest) => Promise<EmbedResult>;
+  embedProfile?: (modality?: 'text' | 'vision') => EmbedProfile | undefined;
   reloadConfig?: () => void;
 }
 
@@ -74,6 +84,9 @@ function hasOwn(value: PlainObject, key: string): boolean {
 
 /** 只匹配本模块负责的模型路由；其余路径立即返回 false。 */
 function matchModelsRoute(method: string, pathname: string): RouteMatch | undefined {
+  if (pathname === '/api/models/embedding/rebuild') {
+    return method === 'POST' ? { name: 'embedding.rebuild', params: {} } : undefined;
+  }
   if (pathname === '/api/models/sources') {
     if (method === 'GET') return { name: 'sources.list', params: {} };
     if (method === 'POST') return { name: 'sources.create', params: {} };
@@ -119,6 +132,50 @@ function matchModelsRoute(method: string, pathname: string): RouteMatch | undefi
     if (method === 'PUT') return { name: 'roles.put', params: {} };
   }
   return undefined;
+}
+
+async function handleEmbeddingRebuild(
+  api: ApiContext,
+  res: http.ServerResponse,
+): Promise<void> {
+  const llm = getLlm(api);
+  if (!llm || typeof llm.embed !== 'function') {
+    throw new ModelsStoreError(503, 'Embedding service unavailable');
+  }
+  const storage = api.ownerCtx.get('storage') as StorageService | undefined;
+  if (!storage?.db) {
+    throw new ModelsStoreError(503, 'Ledger storage unavailable');
+  }
+  const startedAt = Date.now();
+  let result: EmbedResult;
+  try {
+    result = await llm.embed({
+      texts: ['kenshio embedding dimension probe'],
+      kind: 'document',
+    });
+  } catch (err) {
+    throw new ModelsStoreError(502, `Embedding probe failed: ${errorMessage(err)}`);
+  }
+  const vector = result.vectors?.[0];
+  if (!(vector instanceof Float32Array) || vector.length === 0) {
+    throw new ModelsStoreError(502, 'Embedding probe returned no vector');
+  }
+  const dimension = vector.length;
+  const profile = result.profile ?? llm.embedProfile?.('text');
+  const modelId = profile?.modelUid ?? '';
+  const index = ensureVectorIndex({ db: storage.db, dimension, modelId });
+  const backfill = api.ownerCtx.get('embeddingBackfill') as EmbeddingBackfill | undefined;
+  backfill?.resetBackoff();
+  backfill?.kick();
+  sendJson(res, 200, {
+    ok: index.available,
+    dimension,
+    modelId,
+    profile,
+    index,
+    backfill: { running: backfill?.running ?? false },
+    latencyMs: Date.now() - startedAt,
+  });
 }
 
 function decodeParam(raw: string, label: string): string {
@@ -346,18 +403,11 @@ async function dispatchModelsRoute(
     }
     case 'sources.discover': {
       const id = decodeParam(match.params.id, 'source id');
-      const body = await readBodyObject(req);
-      if (body.prune !== undefined && typeof body.prune !== 'boolean') {
-        throw new ModelsStoreError(400, 'Invalid discover payload: "prune" must be a boolean');
-      }
-      const result = await discoverSourceModels(api.dataDir, id, { prune: body.prune === true });
-      // 探测会直接写 model-catalog.json：让运行中的 llm-router 立即重载目录（P0 单写）。
-      reloadLlm(api);
+      const result = await previewSourceModels(api.dataDir, id);
       sendJson(res, 200, {
         ok: true,
         ...result,
         count: result.models.length,
-        protectedCount: result.protectedUids.length,
       });
       return;
     }
@@ -444,6 +494,10 @@ async function dispatchModelsRoute(
       const result = await writeRoles(api.dataDir, body);
       reloadLlm(api);
       sendJson(res, 200, result);
+      return;
+    }
+    case 'embedding.rebuild': {
+      await handleEmbeddingRebuild(api, res);
       return;
     }
     default:

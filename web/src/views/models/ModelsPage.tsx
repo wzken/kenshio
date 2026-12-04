@@ -48,7 +48,7 @@ interface ModelDialogState {
 const TAB_COPY: Record<ModelsTab, { title: string; description: string }> = {
   providers: {
     title: '模型提供商',
-    description: '左侧选来源（OpenAI / DeepSeek / Gemini / Ollama / 本地），右侧填地址与密钥，一键探测后勾选启用',
+    description: '左侧选来源（OpenAI / DeepSeek / Gemini / Ollama / 本地），探测上游列表后点 + 按需添加模型',
   },
   routing: {
     title: '任务路由',
@@ -93,11 +93,11 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
     }
   };
 
-  /** 一键探测：先落盘草稿，再拉取上游模型并入模型库，随后由下方清单勾选启用。 */
+  /** 探测上游：必要时先保存草稿，只拉取候选列表，不批量写入模型库。 */
   const handleProbe = async () => {
     setProbing(true);
     try {
-      await editor.discoverModels();
+      await editor.loadCandidates();
     } finally {
       setProbing(false);
     }
@@ -288,11 +288,12 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
                         candidateError={editor.candidateError}
                         testingUid={editor.testingUid}
                         togglingUid={editor.togglingUid}
+                        addingCandidateUid={editor.addingCandidateUid}
                         deletingUid={editor.deletingModelUid}
                         onPreview={() => void editor.loadCandidates()}
                         onAddManual={openAddModelForSource}
-                        onAddCandidate={openCandidate}
-                        onEnableCandidate={(candidate) => void editor.enableCandidate(candidate.uid)}
+                        onQuickAddCandidate={(candidate) => void editor.addCandidate(candidate)}
+                        onOpenCandidate={openCandidate}
                         onEdit={openEditModel}
                         onDelete={(provider) => editor.requestDeleteModel(provider.uid, provider.manual)}
                         onToggle={(uid, enabled) => void editor.toggleModelEnabled(uid, enabled)}
@@ -302,7 +303,7 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
                     )}
                     {draft.isNew && (
                       <p className="border-t border-black/[0.07] pt-3 text-[12.5px] leading-relaxed text-zinc-500 dark:border-white/[0.07] dark:text-zinc-400">
-                        保存这份来源配置后，这里会出现模型清单；点「探测模型」拉取上游列表并勾选启用。
+                        保存这份来源配置后，点「探测模型」获取上游列表，再点 + 按需添加到已启用模型。
                       </p>
                     )}
                   </>
@@ -428,8 +429,8 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
               </p>
             ) : (
               <p>
-                这会从「已配置模型」中移除它，并加入忽略清单；之后「探测模型」「保存到模型库」
-                都不会再自动加回。需要时可在页面右上角「忽略清单」里恢复，再重新探测。
+                这会从「已配置模型」中移除它，并加入忽略清单；之后重新探测也不会自动加回。
+                需要时可在页面右上角「忽略清单」里恢复，再重新探测。
               </p>
             )}
             <p className="text-[12px] text-zinc-400">此操作不会删除提供商凭据或提供商本身。</p>
@@ -442,7 +443,7 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
         open={ignoredOpen}
         onOpenChange={setIgnoredOpen}
         title={`忽略清单（${editor.ignoredUids.length}）`}
-        description="这些自动探测模型已被删除并记住不再自动加回；恢复后重新探测即可重新出现。"
+        description="这些自动探测模型已被删除并记住不再自动加回；恢复后重新探测即可在候选列表中出现。"
         size="md"
         footer={
           <Button variant="ghost" size="sm" onClick={() => setIgnoredOpen(false)}>

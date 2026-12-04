@@ -45,9 +45,9 @@ describe('VEC-CONSISTENCY: 编码/维度/降级', () => {
 
   it('VEC-CONSISTENCY: 回填空向量不丢缺口（下一轮补齐，不被 MAX(rowid) 越过）', async () => {
     const db = setup();
-    seedAtom(db, { id: 'gap-1', content: '原子一', scopeKey: SCOPE, createdAt: 1 });
-    seedAtom(db, { id: 'gap-2', content: '原子二', scopeKey: SCOPE, createdAt: 2 });
-    seedAtom(db, { id: 'gap-3', content: '原子三', scopeKey: SCOPE, createdAt: 3 });
+    seedAtom(db, { id: 'gap-1', kind: 'claim', subjectKey: 'gap-1', content: '原子一', scopeKey: SCOPE, createdAt: 1 });
+    seedAtom(db, { id: 'gap-2', kind: 'claim', subjectKey: 'gap-2', content: '原子二', scopeKey: SCOPE, createdAt: 2 });
+    seedAtom(db, { id: 'gap-3', kind: 'claim', subjectKey: 'gap-3', content: '原子三', scopeKey: SCOPE, createdAt: 3 });
 
     let attempt = 0;
     const warns: string[] = [];
@@ -87,22 +87,25 @@ describe('VEC-CONSISTENCY: 编码/维度/降级', () => {
     expect(await backfill.runOnce()).toBe(0);
   });
 
-  it('VEC-CONSISTENCY: 回填维度与索引不一致时拒绝写入并告警（不写坏 vec0）', async () => {
+  it('VEC-CONSISTENCY: 整批有效但维度与索引不一致时自动重建 vec0 后写入', async () => {
     const db = setup();
-    seedAtom(db, { id: 'dim-1', content: '维度不一致的原子', scopeKey: SCOPE, createdAt: 1 });
+    seedAtom(db, { id: 'dim-1', kind: 'claim', subjectKey: 'dim-1', content: '维度不一致的原子', scopeKey: SCOPE, createdAt: 1 });
     const warns: string[] = [];
+    const infos: string[] = [];
     const backfill = startEmbeddingBackfill({
       db,
       intervalMs: 60_000,
       retryDelaysMs: [0],
-      log: { warn: (message) => warns.push(message), info: () => {} },
+      log: { warn: (message) => warns.push(message), info: (message) => infos.push(message) },
       embed: async (texts) => texts.map(() => vector([1, 0, 0])),
     });
     cleanups.push(() => backfill.stop());
 
-    expect(await backfill.runOnce()).toBe(0);
-    expect(Number((db.prepare('SELECT COUNT(*) AS c FROM vec_atoms_hot').get() as { c: number }).c)).toBe(0);
-    expect(warns.join(' ')).toContain('维度');
+    expect(await backfill.runOnce()).toBe(1);
+    expect(Number((db.prepare('SELECT COUNT(*) AS c FROM vec_atoms_hot').get() as { c: number }).c)).toBe(1);
+    expect(readVectorIndexMarker(db)).toMatchObject({ dimension: 3, type: 'float' });
+    expect(infos.join(' ')).toContain('已自动重建为 3 维');
+    expect(warns).toEqual([]);
   });
 
   it('VEC-CONSISTENCY: 查询向量维度不一致时该路安全降级并打结构化 warn', () => {

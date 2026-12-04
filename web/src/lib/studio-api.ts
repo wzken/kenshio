@@ -7,6 +7,10 @@ export interface StudioGraphNode {
   entityAnchor?: boolean; hasEdge?: boolean;
   /** 本群解析出的真人名/别名（`subject_key` 命中 `member_aliases` 时）。 */
   subjectName?: string;
+  /** 原始对话流水的发言角色；长期记忆节点不返回。 */
+  authorRole?: 'user' | 'bot';
+  authorId?: string;
+  authorName?: string;
   /** 当前返回集合内的连边数，供图谱按权重缩放节点。 */
   degree?: number;
   /** 关联媒体资产的内容指纹，对应 `/api/media/blobs/:sha256`。 */

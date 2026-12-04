@@ -954,7 +954,7 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
     expect(bound).toBe(port);
   });
 
-  it('P1-7: ignores self-echo messages by default when user_id === selfId unless allowSelfMessage is enabled', async () => {
+  it('P1-7: drops message_sent and self echo before ingress unless allowSelfMessage is enabled', async () => {
     const runScenario = async (allowSelfMessage: boolean) => {
       const ctx = new Context();
       await ctx.plugin(pipelinePlugin, {});
@@ -1002,6 +1002,17 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
           post_type: 'meta_event',
           meta_event_type: 'heartbeat',
           self_id: 10000,
+        }),
+      );
+      // message_sent 是 Bot 自己发出的回显，任何情况下都不该重新入站。
+      clientWs.send(
+        JSON.stringify({
+          post_type: 'message_sent',
+          message_type: 'group',
+          group_id: 55555,
+          user_id: 10000,
+          message_id: 100,
+          message: [{ type: 'text', data: { text: 'sent echo' } }],
         }),
       );
       // Send self-echo message (user_id === self_id)
