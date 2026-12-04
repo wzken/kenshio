@@ -1915,12 +1915,13 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(read('src/contracts.ts')).toContain('reasoningEffort?: string;');
     expect(read('web/src/types.ts')).toContain('reasoningEffort?: string;');
 
-    // 参数面板共用 ReasoningEffortPicker：low/medium/high 快捷档 + ≤32 字符自定义输入。
+    // 参数面板共用 ReasoningEffortPicker：minimal..xhigh 快捷档 + ≤32 字符自定义输入。
     const coss = read('web/src/components/ui/model-picker.tsx');
     expect(coss).toContain('export function ReasoningEffortPicker');
     expect(coss).toContain('export const MAX_REASONING_EFFORT_LENGTH = 32;');
     expect(coss).toContain('maxLength={MAX_REASONING_EFFORT_LENGTH}');
-    expect(coss).toContain("['low', 'medium', 'high']");
+    expect(coss).toContain("['minimal', 'low', 'medium', 'high', 'xhigh']");
+    expect(coss).toContain('自定义档位（如 none / max）');
     expect(coss.match(/<ReasoningEffortPicker/g)?.length ?? 0).toBeGreaterThanOrEqual(1);
     for (const file of [
       'web/src/views/models/ProviderModelDialog.tsx',
@@ -1944,6 +1945,45 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const api = read('web/src/views/models/api.ts');
     expect(api).toContain('/api/models/ignored');
     expect(api).toContain('ignored');
+  });
+
+  it('offers global and per-session scenario presets in the existing session-rule hierarchy', () => {
+    const read = (rel: string): string => fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    const panel = read('web/src/views/SessionRulesPanel.tsx');
+
+    for (const label of ['安静助手', '活跃群友', '仅限指令', '静默免打扰']) {
+      expect(panel).toContain(label);
+    }
+    expect(panel).toContain("const GLOBAL_SESSION_ID = '*';");
+    expect(panel).toContain("wakeMode: 'at_only'");
+    expect(panel).toContain("wakeMode: 'always'");
+    expect(panel).toContain("wakeMode: 'command_only'");
+    expect(panel).toContain('rateLimitPerMin: 12');
+    expect(panel).toContain('rateLimitPerMin: 20');
+    expect(panel).toContain('rateLimitPerMin: 15');
+    expect(panel).toContain('全部对话空间');
+    expect(panel).toContain('单个对话空间');
+    expect(panel).toContain('一键应用并热生效');
+    expect(panel).toContain('恢复继承全局');
+    expect(panel).toContain("api('POST', '/api/ext/ext-session-rules/rules'");
+    expect(panel).toContain("api('DELETE', `/api/ext/ext-session-rules/rules/${encodeURIComponent(sessionId)}`)");
+    expect(panel).toContain('draft.rateLimitPerMin !== undefined');
+  });
+
+  it('keeps observed flow-lens branches neutral and only marks failed or blocked turns as errors', () => {
+    const flow = fs.readFileSync(path.join(REPO_ROOT, 'web/src/views/cognitive/FlowLens.tsx'), 'utf8');
+    const statusBody = flow.slice(flow.indexOf('const statusOf'), flow.indexOf('const nodes'));
+
+    expect(statusBody.indexOf("activeTrace.outcome === 'observed'")).toBeGreaterThanOrEqual(0);
+    expect(statusBody.indexOf("activeTrace.outcome === 'observed'")).toBeLessThan(
+      statusBody.indexOf('gate.allowed === false'),
+    );
+    expect(flow).toContain('function isFailureOutcome');
+    expect(flow).toContain("outcome === 'failed' || outcome === 'blocked'");
+    expect(flow).toContain('旁听判断：群聊未唤醒，已静默旁听');
+    expect(flow).toContain('原因：${edgeLabel(activeTrace.error)}');
+    expect(flow).toContain('SLASH_EDGE_LABEL_OFFSET_Y');
+    expect(flow).toContain('labelOffsetY');
   });
 
   it('leaves corrupted model store files untouched and rejects model reads/writes with 5xx', async () => {

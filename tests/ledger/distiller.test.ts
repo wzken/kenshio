@@ -130,6 +130,8 @@ describe('WM-04 单一云端 Distiller', () => {
         {
           content: '用户喜欢拿铁',
           subjectKey: 'user:u1:drink',
+          category: 'preference',
+          confidence: 0.95,
           anchors: ['拿铁'],
           sourceSeqs: [first, second],
         },
@@ -163,6 +165,105 @@ describe('WM-04 单一云端 Distiller', () => {
         last_seq: number;
       }).last_seq,
     ).toBe(second);
+  });
+
+  it('WM-04: 纯寒暄与测试词在本地过滤，不调用云端且推进游标', async () => {
+    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
+    seedUtterance(db, 'u-noise-1', '1');
+    seedUtterance(db, 'u-noise-2', '你好');
+    const lastSeq = seedUtterance(db, 'u-noise-3', '连接确认');
+
+    const result = await distiller.distill(SCOPE as ScopeKey);
+
+    expect(result).toMatchObject({
+      ok: true,
+      skipped: 'empty',
+      processed: 3,
+      cursor: lastSeq,
+      claims: 0,
+      tokensUsed: 0,
+    });
+    expect(result.budget.spent).toBe(0);
+    expect(llm.calls).toHaveLength(0);
+    expect(
+      (db.prepare('SELECT last_seq FROM distill_cursor WHERE scope_key = ?').get(SCOPE) as {
+        last_seq: number;
+      }).last_seq,
+    ).toBe(lastSeq);
+  });
+
+  it('WM-04: Prompt 使用四类白名单与弃权约定，噪声不进入模型输入', async () => {
+    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
+    seedUtterance(db, 'u-noise', '你好');
+    const valuable = seedUtterance(db, 'u-valuable', '用户长期偏好喝无糖拿铁');
+    seedUtterance(db, 'u-test', '1');
+    llm.response = JSON.stringify({
+      claims: [{
+        content: '用户长期偏好无糖拿铁',
+        subjectKey: 'user:u1:drink',
+        category: 'preference',
+        confidence: 0.92,
+      }],
+    });
+
+    const result = await distiller.distill(SCOPE as ScopeKey);
+
+    expect(result).toMatchObject({ ok: true, processed: 3, claims: 1 });
+    expect(llm.calls).toHaveLength(1);
+    const system = String(llm.calls[0]!.messages[0]!.content);
+    for (const category of ['preference', 'identity', 'project_fact', 'correction']) {
+      expect(system).toContain(category);
+    }
+    expect(system).toContain('你好');
+    expect(system).toContain('连接确认');
+    expect(system).toContain('claims 必须返回空数组 []');
+    const userPrompt = String(llm.calls[0]!.messages[1]!.content);
+    expect(userPrompt).toContain(`[${valuable}] 用户长期偏好喝无糖拿铁`);
+    expect(userPrompt).not.toContain('你好');
+    expect(userPrompt).not.toContain('[1] 1');
+  });
+
+  it('WM-04: 低置信与规范化重复 claim 跳过写入，高价值事实正常落库', async () => {
+    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
+    seedUtterance(db, 'u-fact', '用户长期偏好喝无糖拿铁');
+    llm.response = JSON.stringify({
+      claims: [
+        {
+          content: '用户长期偏好无糖拿铁',
+          subjectKey: 'user:u1:drink',
+          category: 'preference',
+          confidence: 0.95,
+        },
+        {
+          content: '  用户长期偏好无糖拿铁  ',
+          subjectKey: 'user:u1:drink',
+          category: 'preference',
+          confidence: 0.99,
+        },
+        {
+          content: '这条只是临时情绪',
+          subjectKey: 'mood',
+          category: 'preference',
+          confidence: 0.4,
+        },
+        {
+          content: '你好',
+          subjectKey: 'greeting',
+          category: 'preference',
+          confidence: 0.99,
+        },
+      ],
+    });
+
+    const result = await distiller.distill(SCOPE as ScopeKey);
+
+    expect(result).toMatchObject({ ok: true, claims: 1 });
+    expect(
+      db.prepare("SELECT content, meta FROM atoms WHERE kind = 'claim'").all(),
+    ).toEqual([{
+      content: '用户长期偏好无糖拿铁',
+      meta: JSON.stringify({ distilled: true, category: 'preference', confidence: 0.95 }),
+    }]);
   });
 
   it('WM-04: 产出 RELATES 图谱与 core_blocks 低频刷新', async () => {
@@ -274,14 +375,14 @@ describe('WM-04 单一云端 Distiller', () => {
     const { db, llm, distiller, advance } = setup();
     llm.promptTokens = 70;
     llm.completionTokens = 50; // 120 tokens，超过 100 预算
-    seedUtterance(db, 'u-1', '第一条');
+    seedUtterance(db, 'u-1', '第一条长期偏好记录');
     llm.response = JSON.stringify({ claims: [] });
     const first = await distiller.distill(SCOPE as ScopeKey);
     expect(first.ok).toBe(true);
     expect(first.budget.spent).toBe(120);
     expect(first.budget.remaining).toBe(0);
 
-    seedUtterance(db, 'u-2', '第二条');
+    seedUtterance(db, 'u-2', '第二条长期偏好记录');
     const callsBefore = llm.calls.length;
     const blocked = await distiller.distill(SCOPE as ScopeKey);
     expect(blocked.skipped).toBe('budget');
@@ -295,7 +396,7 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(nextDay.spent).toBe(0);
     expect(nextDay.remaining).toBe(100);
 
-    seedUtterance(db, 'u-3', '第三条');
+    seedUtterance(db, 'u-3', '第三条长期偏好记录');
     const allowed = await distiller.distill(SCOPE as ScopeKey);
     expect(allowed.ok).toBe(true);
     expect(llm.calls.length).toBe(callsBefore + 1);
@@ -333,7 +434,7 @@ describe('WM-04 单一云端 Distiller', () => {
 
   it('WM-04: core_blocks 低频刷新，未到期不覆盖', async () => {
     const { db, llm, distiller, advance } = setup({ dailyTokenBudget: 10_000 });
-    seedUtterance(db, 'u-1', '第一轮');
+    seedUtterance(db, 'u-1', '第一轮长期项目记录');
     llm.response = JSON.stringify({
       coreBlocks: [{ key: 'group:100:summary', label: '群概况', content: '第一版概况' }],
     });
@@ -344,7 +445,7 @@ describe('WM-04 单一云端 Distiller', () => {
       }).content,
     ).toBe('第一版概况');
 
-    seedUtterance(db, 'u-2', '第二轮');
+    seedUtterance(db, 'u-2', '第二轮长期项目记录');
     llm.response = JSON.stringify({
       coreBlocks: [{ key: 'group:100:summary', label: '群概况', content: '第二版概况' }],
     });
@@ -356,7 +457,7 @@ describe('WM-04 单一云端 Distiller', () => {
     ).toBe('第一版概况');
 
     advance(60_000);
-    seedUtterance(db, 'u-3', '第三轮');
+    seedUtterance(db, 'u-3', '第三轮长期项目记录');
     llm.response = JSON.stringify({
       coreBlocks: [{ key: 'group:100:summary', label: '群概况', content: '第三版概况' }],
     });
@@ -443,6 +544,8 @@ describe('WM-04 单一云端 Distiller', () => {
         {
           content: '用户喜欢美式',
           subjectKey: 'drink',
+          category: 'preference',
+          confidence: 0.9,
           sourceSeqs: [foreignSource, ownSource],
         },
       ],
@@ -537,31 +640,28 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(lastDelay).toBe(24 * 60 * 60 * 1000);
   });
 
-  it('WM-04: NaN/Infinity usage 清洗为零，confidence 被 clamp 到 [0,1]', async () => {
+  it('WM-04: NaN/Infinity usage 清洗为零，高置信被 clamp，低置信不落库', async () => {
     const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
     seedUtterance(db, 'u-usage', '置信度和用量清洗');
     llm.promptTokens = Number.NaN;
     llm.completionTokens = Number.POSITIVE_INFINITY;
     llm.response = JSON.stringify({
       claims: [
-        { content: '低置信', subjectKey: 'confidence-low', confidence: -2 },
-        { content: '高置信', subjectKey: 'confidence-high', confidence: 7 },
+        { content: '低置信', subjectKey: 'confidence-low', category: 'preference', confidence: -2 },
+        { content: '高置信', subjectKey: 'confidence-high', category: 'preference', confidence: 7 },
       ],
     });
 
     const result = await distiller.distill(SCOPE as ScopeKey);
     expect(result.ok).toBe(true);
+    expect(result.claims).toBe(1);
     expect(result.tokensUsed).toBe(0);
     expect(result.budget.spent).toBe(0);
     const rows = db
       .prepare("SELECT content, meta FROM atoms WHERE scope_key = ? AND kind = 'claim' ORDER BY seq")
       .all(SCOPE) as Array<{ content: string; meta: string }>;
-    const confidence = (content: string): number => {
-      const row = rows.find((item) => item.content === content)!;
-      return Number((JSON.parse(row.meta) as { confidence: number }).confidence);
-    };
-    expect(confidence('低置信')).toBe(0);
-    expect(confidence('高置信')).toBe(1);
+    expect(rows.map((row) => row.content)).toEqual(['高置信']);
+    expect(JSON.parse(rows[0]!.meta)).toMatchObject({ category: 'preference', confidence: 1 });
   });
 
   it('distills every brain separately and isolates cursors, core refresh, links and supersede targets', async () => {
@@ -571,7 +671,13 @@ describe('WM-04 单一云端 Distiller', () => {
     const foreign = seedAtom(db, { id: 'b-source', content: '角色乙发言', personaId: 'b' });
     seedAtom(db, { id: 'b-claim', kind: 'claim', subjectKey: 'drink', anchors: ['咖啡'], personaId: 'b' });
     llm.response = JSON.stringify({
-      claims: [{ content: '蒸馏结果', subjectKey: 'summary', sourceSeqs: [shared, own, foreign] }],
+      claims: [{
+        content: '蒸馏结果',
+        subjectKey: 'summary',
+        category: 'project_fact',
+        confidence: 0.9,
+        sourceSeqs: [shared, own, foreign],
+      }],
       coreBlocks: [{ key: 'summary', label: '概况', content: '当前角色概况' }],
       relations: [{ srcAtomId: 'a-source', dstAtomId: 'b-source' }],
       supersedes: [{ content: '禁止跨角色更替', subjectKey: 'drink', targetAtomId: 'b-claim' }],

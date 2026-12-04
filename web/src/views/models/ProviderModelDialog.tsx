@@ -162,8 +162,8 @@ export function ProviderModelDialog({
       ? `上游 ${discoveredContext}（可覆盖）`
       : '例如 128000';
   const maxOutputPlaceholder = discoveredOutput
-    ? `上游上限 ${discoveredOutput}`
-    : '默认 2048';
+    ? `上游上限 ${discoveredOutput}（留空默认）`
+    : '留空沿用系统默认';
 
   const toggleCapability = (key: keyof ModelCapabilities) => {
     setCapabilities((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -382,7 +382,7 @@ export function ProviderModelDialog({
                     inputSize="sm"
                     value={params.reasoningEffort}
                     maxLength={MAX_REASONING_EFFORT_LENGTH}
-                    placeholder="自定义档位（最多 32 字符）"
+                    placeholder="自定义档位（如 none / max）"
                     aria-label="自定义思考程度"
                     className="font-mono"
                     onChange={(event) => {

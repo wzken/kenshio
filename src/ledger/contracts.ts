@@ -645,13 +645,16 @@ export interface RecallOptions {
 
 // ---------- 单一云端 Distiller（M2） ----------
 
+export type DistillClaimCategory = 'preference' | 'identity' | 'project_fact' | 'correction';
+
 export interface DistillClaimDraft {
   content: string;
   subjectKey: string;
+  category: DistillClaimCategory;
+  confidence: number;
   anchors?: readonly string[];
   /** 证据来源 Utterance 的 seq；写入 DERIVED_FROM。 */
   sourceSeqs?: readonly number[];
-  confidence?: number;
 }
 
 export interface DistillRelationDraft {

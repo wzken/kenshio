@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type {
   ChatRequest,
   DistillBudgetSnapshot,
+  DistillClaimCategory,
   DistillClaimDraft,
   DistillCoreBlockDraft,
   DistillOutput,
@@ -33,6 +34,31 @@ const DEFAULT_BATCH_SIZE = 10;
 const DEFAULT_BACKOFF_BASE_MS = 60_000;
 const DEFAULT_CORE_REFRESH_MS = 6 * 60 * 60 * 1000;
 const MAX_BACKOFF_MS = 24 * 60 * 60 * 1000;
+const MIN_CLAIM_CONFIDENCE = 0.75;
+const DISTILL_CLAIM_CATEGORIES = new Set<DistillClaimCategory>([
+  'preference',
+  'identity',
+  'project_fact',
+  'correction',
+]);
+
+const DISTILL_SYSTEM_PROMPT = [
+  '你是 Kenshio 的长期记忆蒸馏器。只输出严格 JSON，不要输出 Markdown 或解释。',
+  '仅允许提取以下 4 类长期稳定信息，category 必须逐条给出：',
+  '- preference：偏好与习惯（例如长期口味、称呼偏好、固定作息）。',
+  '- identity：身份背景与关系（例如职业、所在地、与他人的长期关系）。',
+  '- project_fact：持续项目或长期目标事实（例如正在推进的项目、长期计划、稳定约定）。',
+  '- correction：对既有信息的纠错与双方明确约定。',
+  '必须拒绝寒暄、测试词（如“1”“你好”“连接确认”）、一次性指令、临时情绪和无法长期复用的闲聊。',
+  '每条 claim 必须包含 content、subjectKey、category、confidence（0 到 1）；没有高价值信息时 claims 必须返回空数组 []。',
+  '输出结构：{"claims":[{"content":string,"subjectKey":string,"category":"preference|identity|project_fact|correction","confidence":number,"anchors":string[],"sourceSeqs":number[]}],',
+  '"relations":[{"srcAtomId":string,"dstAtomId":string,"evidence":string}],',
+  '"supersedes":[{"content":string,"subjectKey":string,"anchors":string[],"targetAtomId":string,"sourceSeqs":number[]}],',
+  '"coreBlocks":[{"key":string,"label":string,"content":string}]}。',
+].join('\n');
+
+const NOISE_UTTERANCE_RE = /^(?:1|你好(?:呀|啊)?|您好|hi|hello|在吗|测试(?:一下)?|test|ping|连接确认|收到|好的|ok|嗯+|哦+|哈+|谢谢|再见)[\s!！?？。.~～]*$/iu;
+const ENTITY_OR_CONVENTION_RE = /\d{2,}|\d+(?:号|点|天|周|月|年|人|次|版|区|群|键)|[a-z]{2,}\d+|\d+[a-z]{2,}|[@#][^\s]+/iu;
 
 interface UtteranceRow {
   seq: number;
@@ -65,6 +91,23 @@ function scopeVisibility(scopeKey: string): Visibility {
 function normalizeAnchors(anchors: readonly string[] | undefined, content: string): string[] {
   const raw = anchors && anchors.length > 0 ? anchors : segmentForFts(content).split(/\s+/);
   return [...new Set(raw.map((anchor) => anchor.trim().toLowerCase()).filter(Boolean))];
+}
+
+function normalizeClaimText(content: string): string {
+  return content.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function isObviousNoiseText(content: string): boolean {
+  const compact = content.normalize('NFKC').replace(/\s+/g, '').trim();
+  if (!compact) return true;
+  if (/^[\p{P}\p{S}]+$/u.test(compact)) return true;
+  return NOISE_UTTERANCE_RE.test(compact);
+}
+
+function isLowValueUtterance(content: string): boolean {
+  const compact = content.normalize('NFKC').replace(/\s+/g, '').trim();
+  if (isObviousNoiseText(compact)) return true;
+  return compact.length < 4 && !ENTITY_OR_CONVENTION_RE.test(compact);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -105,24 +148,26 @@ function parseOutput(text: string): DistillOutput | undefined {
       return undefined;
     }
     if (!item.content.trim() || !item.subjectKey.trim()) return undefined;
+    const category = typeof item.category === 'string' && DISTILL_CLAIM_CATEGORIES.has(item.category as DistillClaimCategory)
+      ? item.category as DistillClaimCategory
+      : undefined;
+    if (!category || typeof item.confidence !== 'number' || !Number.isFinite(item.confidence)) continue;
     const sourceSeqs = Array.isArray(item.sourceSeqs)
       ? item.sourceSeqs.filter(
           (value): value is number =>
             typeof value === 'number' && Number.isSafeInteger(value) && value > 0,
         )
       : [];
-    const confidence =
-      typeof item.confidence === 'number' && !Number.isNaN(item.confidence)
-        ? Math.min(1, Math.max(0, item.confidence))
-        : undefined;
+    const confidence = Math.min(1, Math.max(0, item.confidence));
     output.claims.push({
       content: item.content,
       subjectKey: item.subjectKey,
+      category,
+      confidence,
       ...(Array.isArray(item.anchors)
         ? { anchors: item.anchors.filter((value): value is string => typeof value === 'string') }
         : {}),
       ...(sourceSeqs.length > 0 ? { sourceSeqs } : {}),
-      ...(confidence !== undefined ? { confidence } : {}),
     });
   }
 
@@ -365,7 +410,19 @@ export function createDistiller(options: DistillerOptions): Distiller {
     personaId: string | null,
     claim: DistillClaimDraft,
     now: number,
-  ): string {
+  ): string | undefined {
+    if (claim.confidence < MIN_CLAIM_CONFIDENCE) return undefined;
+    if (isObviousNoiseText(claim.content)) return undefined;
+    const normalized = normalizeClaimText(claim.content);
+    if (!normalized) return undefined;
+    const existing = db
+      .prepare(
+        `SELECT content FROM atoms
+         WHERE kind = 'claim' AND scope_key = ? AND persona_id IS ?`,
+      )
+      .all(scopeKey, personaId) as Array<{ content: string }>;
+    if (existing.some((row) => normalizeClaimText(row.content) === normalized)) return undefined;
+
     const id = `dclaim-${randomUUID()}`;
     db.prepare(
       `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id)
@@ -377,7 +434,7 @@ export function createDistiller(options: DistillerOptions): Distiller {
       claim.content,
       claim.subjectKey,
       normalizeAnchors(claim.anchors, claim.content).join(' '),
-      JSON.stringify({ distilled: true, ...(claim.confidence !== undefined ? { confidence: claim.confidence } : {}) }),
+      JSON.stringify({ distilled: true, category: claim.category, confidence: claim.confidence }),
       now,
       personaId,
     );
@@ -430,6 +487,18 @@ export function createDistiller(options: DistillerOptions): Distiller {
       if (pending.length === 0) {
         return { ok: true, skipped: 'empty', ...base };
       }
+      const lastSeq = pending[pending.length - 1]!.seq;
+      const meaningful = pending.filter((row) => !isLowValueUtterance(row.content));
+      if (meaningful.length === 0) {
+        writeCursor(partitionKey, lastSeq, now);
+        return {
+          ok: true,
+          skipped: 'empty',
+          cursor: lastSeq,
+          ...base,
+          processed: pending.length,
+        };
+      }
 
       const backoff = readBackoff(partitionKey);
       if (backoff && backoff.next_at > now) {
@@ -450,15 +519,11 @@ export function createDistiller(options: DistillerOptions): Distiller {
         messages: [
           {
             role: 'system',
-            content:
-              '你是记忆蒸馏器。只输出 JSON：{"claims":[{"content":string,"subjectKey":string,"anchors":string[],"sourceSeqs":number[]}],' +
-              '"relations":[{"srcAtomId":string,"dstAtomId":string,"evidence":string}],' +
-              '"supersedes":[{"content":string,"subjectKey":string,"anchors":string[],"targetAtomId":string,"sourceSeqs":number[]}],' +
-              '"coreBlocks":[{"key":string,"label":string,"content":string}]}。不要输出 Markdown。',
+            content: DISTILL_SYSTEM_PROMPT,
           },
           {
             role: 'user',
-            content: pending.map((row) => `[${row.seq}] ${row.content}`).join('\n'),
+            content: meaningful.map((row) => `[${row.seq}] ${row.content}`).join('\n'),
           },
         ],
         ...(options.model ? { model: options.model } : {}),
@@ -498,13 +563,11 @@ export function createDistiller(options: DistillerOptions): Distiller {
       }
 
       const visibility = scopeVisibility(scopeKey);
-      const lastSeq = pending[pending.length - 1]!.seq;
       try {
         const applied = db.transaction(() => {
           let claims = 0;
           for (const claim of output.claims ?? []) {
-            insertClaim(scopeKey, visibility, personaId, claim, now);
-            claims += 1;
+            if (insertClaim(scopeKey, visibility, personaId, claim, now)) claims += 1;
           }
 
           let relations = 0;

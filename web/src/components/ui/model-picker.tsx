@@ -155,7 +155,7 @@ function CapabilityBadges({
 }
 
 /** 思考程度的通用快捷档（provider-specific：其他档位可在输入框自定义）。 */
-export const REASONING_EFFORT_PRESETS = ['low', 'medium', 'high'] as const;
+export const REASONING_EFFORT_PRESETS = ['minimal', 'low', 'medium', 'high', 'xhigh'] as const;
 /** 与后端 models-store 校验保持一致：思考程度最多 32 字符。 */
 export const MAX_REASONING_EFFORT_LENGTH = 32;
 
@@ -168,7 +168,7 @@ export interface ReasoningEffortPickerProps {
 }
 
 /**
- * 思考程度选择器（AstrBot 式）：low/medium/high 快捷档 + 自定义输入。
+ * 思考程度选择器（AstrBot 式）：minimal…xhigh 快捷档 + 自定义输入。
  *
  * `reasoningEffort` 在 contracts 里是 provider-specific 字符串（OpenAI 支持
  * minimal/none，Anthropic 用 low/medium/high 映射推理预算，自建网关可能自定义），
@@ -182,9 +182,11 @@ export function ReasoningEffortPicker({
 }: ReasoningEffortPickerProps) {
   const current = value ?? '';
   const presetLabels: Record<(typeof REASONING_EFFORT_PRESETS)[number], string> = {
+    minimal: 'minimal 极简',
     low: 'low 快速',
     medium: 'medium 均衡',
     high: 'high 深入',
+    xhigh: 'xhigh 极深',
   };
   return (
     <div className={cn('space-y-1', className)}>
@@ -226,7 +228,7 @@ export function ReasoningEffortPicker({
         inputSize="sm"
         value={current}
         maxLength={MAX_REASONING_EFFORT_LENGTH}
-        placeholder="或自定义档位（如 minimal / none / ultra，最多 32 字符）"
+        placeholder="自定义档位（如 none / max）"
         aria-label="自定义思考程度"
         className="font-mono"
         onChange={(event) => {
@@ -240,7 +242,7 @@ export function ReasoningEffortPicker({
       />
       <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
         {current ? `当前档位：${current}` : (inheritedHint ?? '留空 = 继承模型目录/角色默认')}
-        。low/medium/high 是通用快捷档；不同服务商可能支持其他档位（如 minimal、none），仅对支持思考的模型生效。
+        。minimal/low/medium/high/xhigh 是通用快捷档；不同服务商可能支持其他档位（如 none、max），仅对支持思考的模型生效。
       </p>
     </div>
   );

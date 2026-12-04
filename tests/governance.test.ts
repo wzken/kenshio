@@ -6,9 +6,13 @@ import { Context, type UnifiedImpulse, type UnifiedMessageEvent } from '../src/c
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import * as governancePlugin from '../src/plugins/governance/index.ts';
 import { evaluateGovernanceGate } from '../src/engine/nodes/governance-gate.ts';
-import { StrangerLimiter, isStrangerPrivate } from '../src/plugins/governance/policy.ts';
+import {
+  CONTINUOUS_CHAT_WINDOW_MS,
+  StrangerLimiter,
+  isStrangerPrivate,
+  resolveRule,
+} from '../src/plugins/governance/policy.ts';
 import { GovernanceStore } from '../src/plugins/governance/store.ts';
-import { CONTINUOUS_CHAT_WINDOW_MS } from '../src/plugins/governance/policy.ts';
 
 /**
  * 核心 governance：非好友私聊 / 群临时会话的每日回复上限。
@@ -70,6 +74,66 @@ describe('core governance: 分类与限额逻辑', () => {
     const limiter = new StrangerLimiter(5, 3);
     for (const id of ['a', 'b', 'c', 'd']) limiter.note(id);
     expect(Object.keys(limiter.snapshot()).length).toBeLessThanOrEqual(3);
+  });
+});
+
+describe('core governance: 规则层级与场景预设', () => {
+  const rule = (
+    sessionId: string,
+    mode: 'allow' | 'deny',
+    wakeMode: 'inherit' | 'always' | 'at_only' | 'command_only',
+    rateLimitPerMin?: number,
+  ) => ({
+    id: sessionId,
+    sessionId,
+    enabled: true,
+    mode,
+    wakeMode,
+    ...(rateLimitPerMin === undefined ? {} : { rateLimitPerMin }),
+  });
+
+  it('resolves exact session > chat-type wildcard > global preset, then falls back after restoring inherit', () => {
+    const rules = {
+      '*': rule('*', 'allow', 'at_only', 12),
+      'group:*': rule('group:*', 'allow', 'command_only', 15),
+      'private:*': rule('private:*', 'allow', 'inherit', 20),
+      'group:100': rule('group:100', 'allow', 'always', 20),
+    };
+
+    expect(resolveRule(rules, 'group:100', 'group')).toMatchObject({
+      sessionId: 'group:100',
+      wakeMode: 'always',
+      rateLimitPerMin: 20,
+    });
+    expect(resolveRule(rules, 'group:200', 'group')).toMatchObject({
+      sessionId: 'group:*',
+      wakeMode: 'command_only',
+    });
+    expect(resolveRule(rules, 'private:u1', 'private')).toMatchObject({
+      sessionId: 'private:*',
+      wakeMode: 'inherit',
+    });
+
+    delete (rules as Partial<typeof rules>)['group:100'];
+    expect(resolveRule(rules, 'group:100', 'group')?.sessionId).toBe('group:*');
+    delete (rules as Partial<typeof rules>)['group:*'];
+    expect(resolveRule(rules, 'group:100', 'group')).toMatchObject({
+      sessionId: '*',
+      mode: 'allow',
+      wakeMode: 'at_only',
+      rateLimitPerMin: 12,
+    });
+  });
+
+  it('skips disabled overrides without blocking lower-priority global defaults', () => {
+    const rules = {
+      '*': rule('*', 'deny', 'inherit'),
+      'group:*': rule('group:*', 'allow', 'always', 20),
+      'group:100': { ...rule('group:100', 'allow', 'at_only', 12), enabled: false },
+    };
+
+    expect(resolveRule(rules, 'group:100', 'group')?.sessionId).toBe('group:*');
+    expect(resolveRule(rules, 'private:u1', 'private')?.sessionId).toBe('*');
   });
 });
 

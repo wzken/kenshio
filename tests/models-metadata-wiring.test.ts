@@ -78,6 +78,10 @@ describe('upstream model metadata wiring', () => {
     expect(dialog).toContain('上游档位');
     expect(dialog).toContain('上游上下文');
     expect(dialog).toContain('上游上限');
+    expect(dialog).toContain('（留空默认）');
+    expect(dialog).toContain('留空沿用系统默认');
+    expect(dialog).toContain('自定义档位（如 none / max）');
+    expect(dialog).not.toContain('默认 2048');
     expect(dialog).toContain('<details');
 
     const api = read('web/src/views/models/api.ts');

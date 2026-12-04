@@ -88,6 +88,7 @@ export type {
   RecallResult,
   RecallService,
   RecallOptions,
+  DistillClaimCategory,
   DistillClaimDraft,
   DistillRelationDraft,
   DistillSupersedeDraft,

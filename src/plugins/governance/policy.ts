@@ -85,7 +85,7 @@ export function resolveRule(
   chatType: ChatType,
 ): GovernanceRule | undefined {
   const pick = (key: string) => (rules[key] && rules[key].enabled !== false ? rules[key] : undefined);
-  return pick(sessionId) ?? pick(`${chatType}:*`);
+  return pick(sessionId) ?? pick(`${chatType}:*`) ?? pick('*');
 }
 
 export function sanitizeRule(input: Record<string, unknown>, now = new Date()): GovernanceRule {

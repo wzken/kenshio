@@ -1,13 +1,17 @@
 import * as React from 'react';
 import {
   Background,
+  BaseEdge,
   Controls,
+  EdgeText,
   Handle,
   MiniMap,
   Position,
   ReactFlow,
   ReactFlowProvider,
+  getBezierPath,
   type Edge,
+  type EdgeProps,
   type Node,
   type NodeProps,
 } from '@xyflow/react';
@@ -108,9 +112,11 @@ const EDGE_LABELS: Record<string, string> = {
   ok: '通过',
   woken: '已唤醒',
   unwoken_group: '群聊未唤醒',
+  unwoken_group_observe: '群聊未唤醒，静默旁听',
   chat_wake_prefix: '已匹配聊天唤醒前缀',
   chat_wake_prefix_required: '缺少聊天唤醒前缀',
   empty_chat_wake_prefix: '只有聊天唤醒前缀，缺少正文',
+  slash_command: '斜杠指令',
   allow: '放行',
   deny_or_wait: '拦截或等待',
   effects_ready: '动作就绪',
@@ -129,6 +135,9 @@ function nodeLabel(node: string): string { return NODE_LABELS[node] ?? node; }
 function routeLabel(route: string): string { return ROUTE_LABELS[route] ?? route; }
 function shortId(id: string, size = 10): string { return id.length > size ? `${id.slice(0, size)}…` : id; }
 function formatTime(value: number): string { return new Date(value).toLocaleString('zh-CN', { hour12: false }); }
+function isFailureOutcome(outcome: string | undefined): boolean {
+  return outcome === 'failed' || outcome === 'blocked';
+}
 const EFFECT_LABELS: Record<string, string> = {
   reply: '回复',
   react: '表情',
@@ -137,6 +146,38 @@ const EFFECT_LABELS: Record<string, string> = {
   recall: '记忆检索',
   distill: '记忆整理',
 };
+
+const SLASH_EDGE_LABEL_OFFSET_Y = -70;
+
+function OffsetLabelEdge(props: EdgeProps): React.JSX.Element {
+  const [path, labelX, labelY] = getBezierPath({
+    sourceX: props.sourceX,
+    sourceY: props.sourceY,
+    sourcePosition: props.sourcePosition,
+    targetX: props.targetX,
+    targetY: props.targetY,
+    targetPosition: props.targetPosition,
+  });
+  const offsetY = Number((props.data as { labelOffsetY?: number } | undefined)?.labelOffsetY ?? 0);
+  return (
+    <>
+      <BaseEdge path={path} style={props.style} interactionWidth={20} />
+      {props.label ? (
+        <EdgeText
+          x={labelX}
+          y={labelY + offsetY}
+          label={String(props.label)}
+          labelStyle={props.labelStyle}
+          labelBgStyle={props.labelBgStyle}
+          labelBgPadding={[2, 4]}
+          labelBgBorderRadius={3}
+        />
+      ) : null}
+    </>
+  );
+}
+
+const EDGE_TYPES = { offsetLabel: OffsetLabelEdge };
 
 function effectSummary(effects: StudioTrace['effects']): string {
   if (!effects || effects.length === 0) return '无附加动作';
@@ -246,11 +287,11 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
 
   const statusOf = React.useCallback((nodeId: string): TelemetryStatus => {
     if (!activeTrace || !path.includes(nodeId)) return 'bypass';
+    if (activeTrace.outcome === 'observed' && nodeId === 'wake_or_pulse_gate') return 'observe';
     const gate = activeTrace.gateDecisions?.find((item) => item.node === nodeId);
     if (gate && gate.allowed === false) return 'block';
     const isLast = path[path.length - 1] === nodeId;
     if (isLast && activeTrace.outcome === 'failed') return 'fail';
-    if (activeTrace.outcome === 'observed' && nodeId === 'wake_or_pulse_gate') return 'observe';
     return 'pass';
   }, [activeTrace, path]);
 
@@ -305,6 +346,9 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
       source: edge.from,
       target: edge.to,
       label: edgeLabel(edge.when),
+      ...(edge.when === 'slash_command'
+        ? { type: 'offsetLabel', data: { labelOffsetY: SLASH_EDGE_LABEL_OFFSET_Y } }
+        : {}),
       animated: traveled,
       style: {
         stroke: traveled ? (theme === 'dark' ? '#2dd4bf' : '#0d9488') : (theme === 'dark' ? '#334155' : '#cbd5e1'),
@@ -386,6 +430,7 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
             nodes={nodes}
             edges={edges}
             nodeTypes={NODE_TYPES}
+            edgeTypes={EDGE_TYPES}
             fitView
             minZoom={0.35}
             maxZoom={1.5}
@@ -500,8 +545,14 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
                   {formatScopeKey(trace.scopeKey).label} · {formatTime(trace.startedAt)} · 缓存命中 {trace.cachedTokens}
                 </span>
                 {trace.error && (
-                  <span className="mt-0.5 block truncate text-[12px] text-rose-600 dark:text-rose-400">
-                    异常：{trace.error}
+                  <span className={`mt-0.5 block truncate text-[12px] ${
+                    isFailureOutcome(trace.outcome)
+                      ? 'text-rose-600 dark:text-rose-400'
+                      : 'text-sky-700 dark:text-sky-300'
+                  }`}>
+                    {isFailureOutcome(trace.outcome)
+                      ? `异常信息：${trace.error}`
+                      : `原因：${edgeLabel(trace.error)}`}
                   </span>
                 )}
               </button>
@@ -527,8 +578,14 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
               <span className="text-zinc-500">使用人格 <b className="text-zinc-800 dark:text-zinc-200">{activeTrace.personaId === 'default' ? '默认人格' : activeTrace.personaId ?? '默认人格'}</b></span>
             </div>
             {activeTrace.error && (
-              <p className="rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[12px] text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
-                异常信息：{activeTrace.error}
+              <p className={`rounded-xl border px-2.5 py-1.5 text-[12px] ${
+                isFailureOutcome(activeTrace.outcome)
+                  ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300'
+                  : 'border-sky-200 bg-sky-50 text-sky-700 dark:border-sky-900/60 dark:bg-sky-950/40 dark:text-sky-300'
+              }`}>
+                {isFailureOutcome(activeTrace.outcome)
+                  ? `异常信息：${activeTrace.error}`
+                  : `原因：${edgeLabel(activeTrace.error)}`}
               </p>
             )}
             <p className="text-[12px] text-zinc-500">规则扣分：{gateDeductions(activeTrace)} · 产生动作：{effectSummary(activeTrace.effects)}</p>
@@ -640,8 +697,16 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
               <span className="text-zinc-500">输入 / 输出 <b>{activeTrace?.promptTokens ?? 0} / {activeTrace?.completionTokens ?? 0}</b></span>
             </div>
             {detail.gate && (
-              <p className={`rounded-xl p-2 text-[12px] ${detail.gate.allowed ? 'bg-teal-50 text-teal-800 dark:bg-teal-950/40 dark:text-teal-300' : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'}`}>
-                规则判断：{detail.gate.allowed ? '放行' : '拦截'} · {edgeLabel(detail.gate.reason ?? '—')}
+              <p className={`rounded-xl p-2 text-[12px] ${
+                detail.gate.allowed
+                  ? 'bg-teal-50 text-teal-800 dark:bg-teal-950/40 dark:text-teal-300'
+                  : activeTrace?.outcome === 'observed'
+                    ? 'bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-300'
+                    : 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300'
+              }`}>
+                {activeTrace?.outcome === 'observed'
+                  ? '旁听判断：群聊未唤醒，已静默旁听'
+                  : `规则判断：${detail.gate.allowed ? '放行' : '拦截'} · ${edgeLabel(detail.gate.reason ?? '—')}`}
                 {typeof detail.gate.deduction === 'number' ? ` · 扣分 ${detail.gate.deduction}` : ''}
               </p>
             )}
