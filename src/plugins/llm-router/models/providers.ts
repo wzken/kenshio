@@ -5,7 +5,7 @@ import {
   splitModelUid,
   type ModelCapabilities,
   type ModelOverrideEntry,
-} from '../../llm-router/catalog.ts';
+} from '../catalog.ts';
 import { validateModelUid } from './sources.ts';
 import {
   CAPABILITY_KEYS,

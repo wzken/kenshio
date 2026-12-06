@@ -14,7 +14,7 @@ import type {
 } from './types';
 
 /**
- * AstrBot 形状的新模型 API 薄封装（`src/plugins/webui/models-routes.ts`）。
+ * AstrBot 形状的新模型 API 薄封装（`src/plugins/llm-router/webui-routes.ts`）。
  *
  * 只做 URL/载荷拼装与类型化，错误一律抛给调用方，由页面用 `backendErrorCopy` 转成
  * 「发生了什么 + 下一步怎么办」的 toast。所有 uid / source id 都走 encodeURIComponent。

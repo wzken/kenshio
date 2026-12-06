@@ -1,13 +1,13 @@
-import { discoverAnthropicModels } from '../../llm-router/anthropic-driver.ts';
+import { discoverAnthropicModels } from '../anthropic-driver.ts';
 import {
   ModelStoreError,
   discoverOpenAiModels,
   splitModelUid,
   type EndpointConfig,
   type ModelCatalogEntry,
-} from '../../llm-router/catalog.ts';
-import { discoverGeminiModels } from '../../llm-router/gemini-driver.ts';
-import { discoverOllamaModels } from '../../llm-router/ollama-driver.ts';
+} from '../catalog.ts';
+import { discoverGeminiModels } from '../gemini-driver.ts';
+import { discoverOllamaModels } from '../ollama-driver.ts';
 import { redactLogText } from '../../logging/index.ts';
 import { countSourceModels, sourceView } from './sources.ts';
 import {

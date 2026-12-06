@@ -19,7 +19,7 @@ import {
   resolveCallerId,
   sleepWithSignal,
 } from '../src/plugins/llm-router/routing.ts';
-import { addManualModel, deleteModel } from '../src/plugins/webui/models-store.ts';
+import { addManualModel, deleteModel } from '../src/plugins/llm-router/models-store.ts';
 import {
   buildSanitizedOpenAiMessages,
   LlmRouterService,

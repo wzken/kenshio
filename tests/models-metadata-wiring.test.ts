@@ -35,7 +35,7 @@ describe('upstream model metadata wiring', () => {
       expect(catalog, field).toContain(field);
     }
 
-    const discovery = read('src/plugins/webui/models/discovery.ts');
+    const discovery = read('src/plugins/llm-router/models/discovery.ts');
     for (const field of [
       'maxOutputTokens',
       'supportedParameters',
@@ -47,7 +47,7 @@ describe('upstream model metadata wiring', () => {
   });
 
   it('exposes contextLength, limits, levels, and capabilities in both model views', () => {
-    const shared = read('src/plugins/webui/models/shared.ts');
+    const shared = read('src/plugins/llm-router/models/shared.ts');
     for (const field of [
       'contextLength',
       'maxOutputTokens',
@@ -59,7 +59,7 @@ describe('upstream model metadata wiring', () => {
       expect(shared, field).toContain(field);
     }
 
-    const providers = read('src/plugins/webui/models/providers.ts');
+    const providers = read('src/plugins/llm-router/models/providers.ts');
     expect(providers).toContain('modelMetadataView(entry)');
     expect(providers).toContain('modelMetadata');
 

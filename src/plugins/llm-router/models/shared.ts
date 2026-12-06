@@ -13,7 +13,7 @@ import {
   type ModelCapabilities,
   type ModelQuirks,
   type RoleRouteConfig,
-} from '../../llm-router/catalog.ts';
+} from '../catalog.ts';
 
 export type Obj = Record<string, unknown>;
 export type StoreFile = 'endpoints.json' | 'model-catalog.json';

@@ -437,7 +437,7 @@ export function mergeSelectOptions<T extends string>(
 /* -------------------------------------------------------------------------- */
 
 /**
- * 脱敏哨兵，与后端 `plugin-utils.ts` / `models-store.ts` 的 SECRET_PLACEHOLDER 保持一致。
+ * 脱敏哨兵，与后端 `src/plugin-kit.ts` 的 SECRET_PLACEHOLDER 保持一致。
  * 后端返回的已保存密钥与敏感请求头只会是这个占位符；回传即表示「保留原值」。
  */
 export const SECRET_PLACEHOLDER = '__KENSHIO_KEEP__';

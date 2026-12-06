@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { writeStoreFiles } from '../src/plugins/webui/models/store.ts';
+import { writeStoreFiles } from '../src/plugins/llm-router/models/store.ts';
 import {
   MODEL_STORE_SCHEMA_VERSION,
   MASKED_API_KEY,
@@ -28,7 +28,7 @@ import {
   setProviderOverride,
   updateSource,
   writeRoles,
-} from '../src/plugins/webui/models-store.ts';
+} from '../src/plugins/llm-router/models-store.ts';
 import { forall } from './helpers/property.ts';
 
 /**

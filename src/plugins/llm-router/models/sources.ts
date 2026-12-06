@@ -1,4 +1,4 @@
-import { splitModelUid, type EndpointProtocol } from '../../llm-router/catalog.ts';
+import { splitModelUid, type EndpointProtocol } from '../catalog.ts';
 import { MASKED_SECRET, maskHeadersForView, mergeHeaderSentinels, stringRecord } from './secrets.ts';
 import {
   MAX_MODEL_UID_LENGTH,

@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { pluginIdOfSafeFile } from '../../runtime/plugin-targets.ts';
 import { pathToFileURL } from 'node:url';
 import type { Context, PluginConfigSchema, PluginManifest } from '../../contracts.ts';
-import { isSchemaFieldValueValid } from '../../plugin-kit.ts';
+import { isSchemaFieldValueValid, SECRET_PLACEHOLDER } from '../../plugin-kit.ts';
 
 export interface SavedPluginConfig {
   enabled?: boolean;
@@ -156,9 +156,6 @@ export function fillSchemaDefaults(
   }
   return out;
 }
-
-/** 脱敏哨兵：GET 返回 secret 字段时用它替换真实值，PUT 收到它表示"保持原值不变"。 */
-export const SECRET_PLACEHOLDER = '__KENSHIO_KEEP__';
 
 /** schema 中标了 `secret: true` 的字段名（无 schema 时为空集合）。 */
 export function secretFieldKeys(schema: PluginConfigSchema | undefined): Set<string> {

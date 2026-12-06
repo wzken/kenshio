@@ -25,7 +25,7 @@ import {
   updateSource,
   writeRoles,
   type ModelsStoreLogger,
-} from '../webui/models-store.ts';
+} from './models-store.ts';
 
 type PlainObject = Record<string, unknown>;
 

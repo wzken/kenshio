@@ -30,8 +30,8 @@ import {
   createPluginSnapshot,
   listPluginSnapshots,
   restorePluginSnapshot,
-  SECRET_PLACEHOLDER,
 } from '../src/plugins/webui/plugin-utils.ts';
+import { SECRET_PLACEHOLDER } from '../src/plugin-kit.ts';
 import { hashPassword } from '../src/plugins/webui/auth-session.ts';
 import { EXT_BRIDGE_SCRIPT, injectBridgeIntoHtml } from '../src/plugins/webui/ext-bridge.ts';
 import { groupEvent } from './engine/live-harness.ts';
@@ -2226,16 +2226,21 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     }
 
     // 配置中心对 endpoints.json 的 GET/PUT 同样拒绝（不能把损坏读成默认空表后再保存）。
-    for (const name of ['endpoints.json']) {
-      expect((await fetch(`${baseUrl}/api/configs/${name}`, { headers: authOnly })).status).toBe(500);
-      const putRes = await fetch(`${baseUrl}/api/configs/${name}`, {
-        method: 'PUT',
-        headers,
-        body: JSON.stringify({ data: { endpoints: [], roles: {} } }),
+    const configUrl = `${baseUrl}/api/configs/endpoints.json`;
+    const getConfig = await fetch(configUrl, { headers: authOnly });
+    const putConfig = await fetch(configUrl, {
+      method: 'PUT',
+      headers,
+      body: JSON.stringify({ data: { endpoints: [], roles: {} } }),
+    });
+    for (const response of [getConfig, putConfig]) {
+      expect(response.status).toBe(500);
+      expect(await response.json()).toEqual({
+        error: expect.stringContaining('Models store is corrupted'),
+        corruptFiles: ['endpoints.json'],
       });
-      expect(putRes.status, name).toBe(500);
-      expect(fs.readFileSync(path.join(dataDir, name), 'utf8'), name).toBe(corruptFiles[name]);
     }
+    expect(fs.readFileSync(path.join(dataDir, 'endpoints.json'), 'utf8')).toBe(corruptFiles['endpoints.json']);
 
     // 人工修复（恢复合法 JSON）后接口恢复可用：证明拒绝写只是保护、不是永久锁死。
     fs.writeFileSync(
@@ -2275,6 +2280,8 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
         ],
         roles: { chat: { primary: 'src-a/m1' } },
         embedProfiles: {},
+        overrides: { 'src-a/m1': { enabled: false } },
+        ignoredUids: ['src-a/ignored'],
       }),
       'utf8',
     );
@@ -2301,19 +2308,27 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       headers,
       body: JSON.stringify({
         data: {
-          ...view.data,
+          roles: view.data.roles,
+          embedProfiles: {},
           endpoints: view.data.endpoints.map((endpoint) => ({ ...endpoint, enabled: false })),
         },
       }),
     });
     expect(putRes.status).toBe(200);
+    expect(await putRes.json()).toMatchObject({
+      data: { endpoints: [{ apiKey: '__KENSHIO_KEEP__', headers: { Authorization: '__KENSHIO_KEEP__' } }] },
+    });
     const onDisk = JSON.parse(fs.readFileSync(endpointsPath, 'utf8')) as {
       endpoints: Array<{ enabled?: boolean; apiKey?: string; headers?: Record<string, string> }>;
+      overrides: unknown;
+      ignoredUids: unknown;
     };
     expect(onDisk.endpoints[0].apiKey).toBe('sk-config-center-secret');
     expect(onDisk.endpoints[0].headers?.Authorization).toBe('Bearer cc-header-secret');
     expect(onDisk.endpoints[0].headers?.['X-Org']).toBe('kenshio');
     expect(onDisk.endpoints[0].enabled).toBe(false);
+    expect(onDisk.overrides).toEqual({ 'src-a/m1': { enabled: false } });
+    expect(onDisk.ignoredUids).toEqual(['src-a/ignored']);
   });
 
   it('applies user plugin config and enablement from a whole-file plugin-configs.json PUT', async () => {

@@ -1,5 +1,5 @@
 import type { EmbedProfile, ModelTaskRole } from '../../../contracts.ts';
-import { splitModelUid, type RoleRouteConfig } from '../../llm-router/catalog.ts';
+import { splitModelUid, type RoleRouteConfig } from '../catalog.ts';
 import { validateModelUid } from './sources.ts';
 import {
   MODEL_TASK_ROLES,

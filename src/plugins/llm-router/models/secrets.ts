@@ -1,4 +1,4 @@
-import { SECRET_PLACEHOLDER } from '../plugin-utils.ts';
+import { SECRET_PLACEHOLDER } from '../../../plugin-kit.ts';
 import { fail, has, plain, type Obj } from './shared.ts';
 
 export const MASKED_API_KEY = SECRET_PLACEHOLDER;
@@ -90,15 +90,14 @@ export function maskEndpointsPayloadForView(payload: unknown): unknown {
 }
 
 export function mergeEndpointSecretsForWrite(
-  incoming: unknown[],
-  previousEndpoints: unknown[],
+  incoming: Obj[],
+  previousEndpoints: Obj[],
 ): Obj[] {
   const previousById = new Map<string, Obj>();
   for (const endpoint of previousEndpoints) {
-    if (plain(endpoint) && typeof endpoint.id === 'string') previousById.set(endpoint.id, endpoint);
+    if (typeof endpoint.id === 'string') previousById.set(endpoint.id, endpoint);
   }
   return incoming.map((raw) => {
-    if (!plain(raw)) return raw as Obj;
     const previous = typeof raw.id === 'string' ? previousById.get(raw.id) : undefined;
     const next: Obj = { ...raw };
     if (next.apiKey === MASKED_SECRET) {

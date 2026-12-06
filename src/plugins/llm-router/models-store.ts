@@ -2,7 +2,7 @@
  * 模型存储门面：只维护 endpoints.json 与 model-catalog.json 两份 JSON。
  *
  * 实现按关注点拆到 `models/`：
- * - `store.ts`：路径、原子写、损坏保护、迁移与双文件装配
+ * - `store.ts`：路径、原子写、损坏保护、迁移、双文件装配与端点配置整表读写
  * - `secrets.ts`：密钥/请求头哨兵
  * - `sources.ts`：provider source CRUD 与重命名引用迁移
  * - `providers.ts`：provider 视图、覆写、手动模型与忽略清单
@@ -17,7 +17,7 @@ export {
   MODEL_STORE_SCHEMA_VERSION,
   ModelStoreError as ModelsStoreError,
   sanitizeReasoningEffort,
-} from '../llm-router/catalog.ts';
+} from './catalog.ts';
 
 export {
   MODEL_TASK_ROLES,
@@ -35,17 +35,17 @@ export {
   MASKED_API_KEY,
   MASKED_SECRET,
   isSensitiveHeaderName,
-  maskEndpointsPayloadForView,
   maskHeadersForView,
-  mergeEndpointSecretsForWrite,
 } from './models/secrets.ts';
 
 export {
   assertModelStoreReadable,
   findCorruptModelStoreFiles,
   normalizeModelsStore,
+  readEndpointsConfigForView,
   readIgnoredModelUids,
   readModelsView,
+  writeEndpointsConfig,
 } from './models/store.ts';
 
 export {

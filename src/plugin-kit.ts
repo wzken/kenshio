@@ -11,6 +11,27 @@ import type {
   SchemaField,
 } from './contracts.ts';
 
+/** 脱敏哨兵。GET 用它替换密钥，PUT 收到它时保留已保存的值。 */
+export const SECRET_PLACEHOLDER = '__KENSHIO_KEEP__';
+
+const RESERVED_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_JSON_SCAN_NODES = 200_000;
+
+/** Returns the first prototype-polluting key found anywhere in a parsed JSON value (iterative, bounded). */
+export function findReservedKey(root: unknown): string | undefined {
+  const stack: unknown[] = [root];
+  for (let seen = 0; stack.length > 0; seen++) {
+    if (seen > MAX_JSON_SCAN_NODES) return '<too-many-nodes>';
+    const cur = stack.pop();
+    if (!cur || typeof cur !== 'object') continue;
+    for (const key of Object.keys(cur)) {
+      if (RESERVED_OBJECT_KEYS.has(key)) return key;
+      stack.push((cur as Record<string, unknown>)[key]);
+    }
+  }
+  return undefined;
+}
+
 /**
  * 插件可用的安全工具函数（经 `src/contracts.ts` 统一导出，插件仍只依赖 contracts）。
  *

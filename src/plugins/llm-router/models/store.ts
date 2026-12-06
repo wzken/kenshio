@@ -2,10 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { writeJsonAtomic } from '../../../contracts.ts';
+import { findReservedKey } from '../../../plugin-kit.ts';
 import {
   MODEL_STORE_SCHEMA_VERSION,
   splitModelUid,
-} from '../../llm-router/catalog.ts';
+} from '../catalog.ts';
 import {
   RESERVED_KEYS,
   endpointOfUid,
@@ -20,7 +21,7 @@ import {
   type Obj,
   type StoreFile,
 } from './shared.ts';
-import { maskEndpointsPayloadForView } from './secrets.ts';
+import { maskEndpointsPayloadForView, mergeEndpointSecretsForWrite } from './secrets.ts';
 
 export const storePaths = (dataDir: string): Record<StoreFile, string> => ({
   'endpoints.json': path.join(dataDir, 'endpoints.json'),
@@ -40,6 +41,51 @@ function readObject(filePath: string): Obj | undefined | null {
 export function findCorruptModelStoreFiles(dataDir: string): StoreFile[] {
   const paths = storePaths(dataDir);
   return (Object.keys(paths) as StoreFile[]).filter((name) => readObject(paths[name]) === null);
+}
+
+function readEndpointsConfig(filePath: string): Obj | undefined {
+  const raw = readObject(filePath);
+  if (raw === null) assertReadable(['endpoints.json']);
+  return raw ?? undefined;
+}
+
+export function readEndpointsConfigForView(dataDir: string): unknown {
+  const raw = readEndpointsConfig(storePaths(dataDir)['endpoints.json']);
+  return maskEndpointsPayloadForView(raw ?? { endpoints: [], roles: {} });
+}
+
+export async function writeEndpointsConfig(dataDir: string, payload: unknown): Promise<unknown> {
+  const badKey = findReservedKey(payload);
+  if (badKey) fail(400, `Invalid endpoints.json: forbidden key "${badKey}"`);
+  return withStoreWrite(dataDir, () => {
+    const filePath = storePaths(dataDir)['endpoints.json'];
+    const previous = readEndpointsConfig(filePath) ?? {};
+    if (!plain(payload) || !Array.isArray(payload.endpoints) || !payload.endpoints.every(plain)) {
+      fail(400, 'Invalid endpoints.json: "endpoints" must be an array of objects');
+    }
+    const { endpoints, roles, embedProfiles, overrides, ignoredUids } = payload;
+    if ((roles !== undefined && !plain(roles)) || (embedProfiles !== undefined && !plain(embedProfiles))) {
+      fail(400, 'Invalid endpoints.json: "roles" and "embedProfiles" must be objects');
+    }
+    if (overrides !== undefined && (!plain(overrides) || !Object.values(overrides).every(plain))) {
+      fail(400, 'Invalid endpoints.json: "overrides" must be an object of objects');
+    }
+    if (
+      ignoredUids !== undefined &&
+      (!Array.isArray(ignoredUids) || !ignoredUids.every((uid) => typeof uid === 'string' && uid.trim() !== ''))
+    ) {
+      fail(400, 'Invalid endpoints.json: "ignoredUids" must be an array of model uids');
+    }
+    const merged = withSchema({
+      ...payload,
+      // Wholesale saves can omit the overrides and ignored models managed by the model API.
+      overrides: overrides ?? (plain(previous.overrides) ? previous.overrides : {}),
+      ignoredUids: ignoredUids ?? (Array.isArray(previous.ignoredUids) ? previous.ignoredUids : []),
+      endpoints: mergeEndpointSecretsForWrite(endpoints, endpointList(previous)),
+    });
+    writeJsonAtomic(filePath, merged);
+    return maskEndpointsPayloadForView(merged);
+  });
 }
 
 export function defaultEndpoints(): Obj {
