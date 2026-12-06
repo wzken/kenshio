@@ -41,7 +41,7 @@ kenshio/
 │   ├── ext-*.ts / tool-*.ts      # 单文件业务插件（不设行数硬上限）
 │   └── <id>/{index.ts,...}       # 目录形态业务插件（如 ext-webchat/、ext-cron/、ext-qq-actions/）
 ├── src/                          # [核心底座；生产态直接 COPY 到 /app/src]
-│   ├── kernel.ts                 # 23 步显式内核装配器、安全模式与 KENSHIO_SMOKE_EXIT 入口
+│   ├── kernel.ts                 # Profile 装配器、安全模式与 KENSHIO_SMOKE_EXIT 入口
 │   ├── sdk.ts                    # `#kenshio/sdk` 唯一业务插件入口（§3）
 │   ├── contracts.ts              # 内核装配服务与事件契约，领域类型下沉到对应模块
 │   ├── plugin-kit.ts             # 插件共享工具（writeJsonAtomic / pluginLogger），经 SDK 导出
@@ -104,35 +104,15 @@ plugins/<id>/
 
 ### 2.2 内核装配顺序（`src/kernel.ts`）
 
-装配是**显式 23 步顺序**，不是自动发现——顺序即依赖：后者可以 `inject` 前者，反过来不行。
+Kernel 按 Foundation、Memory、Runtime 三个 Profile 装配内置插件。每个阶段检查已选条目的激活状态及所需服务，失败时释放已挂载资源。
 
-| # | 模块 / 插件 | 提供 (`ctx.*`) | 装配依赖与职责说明 |
-| -: | :--- | :--- | :--- |
-| 1 | `lifecycle` | `lifecycle` | 最先：关机钩子 `bot/before-shutdown` 与 `safeMode` 状态 |
-| 2 | `logging` | `logs` | 每插件隔离 logger + 级别持久化；早于其它业务/核心日志需求 |
-| 3 | `approval` | `approval` | 高危操作审批 seam（闭合结果 + fail-closed）；唯一放行态为 `allowed-once` |
-| 4 | `auth` | `auth` | `adminOnly` 唯一权威数据源（`data/admins.json`） |
-| 5 | `storage-sqlite` | `storage` | 提供 `db`、`dataDir`、`vecAvailable`、插件缓存与隐私墙委托入口 |
-| 6 | `llm-router` | `llm` | 多端点 / 重试 / Fallback / `judge` / `embed` 汇聚为 `ctx.llm` |
-| 7 | `embed-builtin` | —（注册进 llm） | 懒加载 `bge-m3` worker，必须在 `llm-router` 之后 |
-| 8 | `jobs` | `jobs` | 后台长任务承载（>120s 任务与插件后台作业） |
-| 9 | `CognitiveLedger` | `cognitive` | 初始化认知 DAG（`atoms`/`links`/`core_blocks`/`personas`）、隐私墙与索引 |
-| 10 | `PlatformManager` | `platform` | 传输 `endpoint` 与认知 `scopeKey` 双轨解耦、能力协商与入站防护 |
-| 11 | `MediaVault` | `media` | 内容寻址多模态资产库（图像/表情包/音频转写统一存储与 0-token 复用） |
-| 12 | `WorkingMemoryAssembler` | `workingMemory` | 4 段式只读上下文编译器（保 70%–80% 前缀自然缓存） |
-| 13 | `RecallService` | `recall` | 本地 `<30ms` 5 路召回（FTS5 + 热/冷 vec + 图谱 + 别名）与隐私墙过滤 |
-| 14 | `Distiller` | `distiller` | 单一云端低价蒸馏器（UTC 日预算、持久化游标、指数退避） |
-| 15 | `ExplicitStateGraph` | `graph` | 8 节点显式状态图拓扑与执行器（直接驱动 Flow Lens） |
-| 16 | `ActorScheduler` | `actor` | 按 `scopeKey` 串行的防抖合并与多源 `UnifiedImpulse` 调度器 |
-| 17 | `EffectDispatcher` + `BuiltinToolRegistry` | —（内核执行面） | 统一执行 `KernelEffect`，连接任务结果投递并挂载内置常驻工具 |
-| 18 | `ProactiveFeedback` + `ProactiveScheduler` | `proactive` | 原生主动脉冲、`Directive(followup)` 调度与 30 分钟接话率反馈窗 |
-| 19 | `pipeline` 服务 | `pipeline` | `src/engine/pipeline.ts`：工具注册/权限链、守卫与显式回合规则；`registerGuard` 顺序执行，不恢复优先级竞争，不可绕过 `SafetyGate` |
-| 20 | `governance` | `governance` | 会话启停 / 限流 / 陌生会话 / `wakeMode` 规则数据源 |
-| 21 | `adapter-onebot` | —（注册 `network='qq'`） | 接入 `PlatformManager`，保留三模式与方言识别 |
-| 22 | `webui` | `webui` | 主会话鉴权 + 同源 CSRF；内置挂载 Studio `/api/cognitive/*` 与 `/api/media/*` |
-| 23 | `pluginManager.loadAllUserPlugins()` | — | 按插件 id 字母序加载业务插件，Cordis `inject` 等待依赖 |
+| Profile | 默认职责 |
+| :--- | :--- |
+| Foundation | 生命周期、日志、审批、认证、SQLite、模型路由、内置 Embedding 和 Pipeline。当前环境满足启用条件时装配本地沙箱 |
+| Memory | 账本、近期窗口、工作记忆、可选召回与蒸馏 |
+| Runtime | WebUI、平台、媒体、治理、回合执行、后台任务、主动调度、维护、适配器和 Studio 功能 |
 
-安全模式（`KENSHIO_SAFE_MODE=1`）跳过第 23 步（只跑核心与 `webui`，用于崩溃排障）；`KENSHIO_SMOKE_EXIT=1` 在非安全模式下同样加载全部业务插件并验证 `running` 18/18、`failed=0`、`pending fiber=0` 后退出 `0`。
+Runtime 的 `user-plugin-loader` 在必需服务通过检查后调用插件管理器加载本地扩展。安全模式默认跳过自动加载。`KENSHIO_SMOKE_EXIT=1` 检查扩展状态并释放资源。有扩展加载失败时退出码为 `1`。完整顺序和配置说明见 [Profile 装配卡片](../subsystems/profiles.md)。
 
 ### 2.3 权限边界与信任模型
 
@@ -165,7 +145,7 @@ Node 22 通过 `package.json` 的 subpath imports 将 `#kenshio/sdk` 解析到 `
 | `ctx.cognitive` | Ledger | `appendUtterance` / `appendClaim` / `appendDirective`、`supersede` / `rollbackSupersede`、`coreBlocks`、`personas`（SQLite 事务与 `IRIS_EVOLUTION`）、`memberAliases`、`privacy` |
 | `ctx.workingMemory` | Ledger | 4 段式上下文帧组装（`segment1` 稳态锚点 + 近期窗 + 尾部自动记忆 + 当前刺激） |
 | `ctx.recall` | Ledger | 本地 `<30ms` 5 路 RRF 召回（`fts` / `hot` / `cold` / `graph` / `alias`）+ `RecallDebug` 漏斗 |
-| `ctx.distiller` | Ledger | 云端低价增量蒸馏（`Claim` + `RELATES` + `SUPERSEDES` + `core_blocks`）与 UTC 日预算 |
+| `ctx.distiller` | Ledger | 云端低价增量蒸馏（`Claim` + `RELATES` + `SUPERSEDES`）与 UTC 日预算 |
 | `ctx.platform` | Runtime | 适配器注册（`network` / `capabilities`）、双轨寻址、入站归一化/去重/SSRF、`deliver()` 与 `callRawAction()` |
 | `ctx.media` | Runtime | 内容寻址落盘、0-token Vision/ASR 缓存回填 `atoms.enriched_text`、meme 审核、`prune()`、ZIP 导入/导出 |
 | `ctx.graph` | Engine | 8 节点 `ExplicitStateGraph` 拓扑导出（供 Flow Lens）与状态执行 |

@@ -1,3 +1,4 @@
+import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ScopeKey, TurnTraceRecord, UnifiedImpulse } from '../../src/contracts.ts';
 import { indexAtomFts } from '../../src/ledger/indexes.ts';
@@ -67,6 +68,7 @@ describe('STUDIO-03 Working Memory Lens 数据契约', () => {
       db,
       api: createCognitiveApi({
         db,
+        cognitive: createCognitiveLedger(db),
         recall: createRecallService(db),
         ...(options.embedQuery ? { embedQuery: options.embedQuery } : {}),
       }),

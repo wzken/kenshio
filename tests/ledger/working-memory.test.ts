@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Database } from 'better-sqlite3';
-import type { PrivacyViewer, ToolSpec } from '../../src/contracts.ts';
+import type { PrivacyViewer, ToolSpec, WorkingMemoryOptions } from '../../src/contracts.ts';
 import { createPersonaStore } from '../../src/ledger/personas.ts';
 import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
+import { createRecentHistoryService } from '../../src/ledger/recent-history.ts';
+import { forall } from '../helpers/property.ts';
 import { insertCoreBlock, openLedgerDb, seedAtom } from './ledger-test-utils.ts';
 
 /**
@@ -33,6 +35,10 @@ function makeTool(name: string, resident = true): ToolSpec {
   };
 }
 
+function createAssembler(db: Database, options: Omit<WorkingMemoryOptions, 'recentHistory'> = {}) {
+  return createWorkingMemoryAssembler(db, { ...options, recentHistory: createRecentHistoryService(db, options) });
+}
+
 function baseSetup(): { db: Database; assembler: ReturnType<typeof createWorkingMemoryAssembler> } {
   const db = openLedgerDb();
   createPersonaStore(db).create({
@@ -56,7 +62,7 @@ function baseSetup(): { db: Database; assembler: ReturnType<typeof createWorking
     label: '群 A',
     content: '先排序的核心块',
   });
-  return { db, assembler: createWorkingMemoryAssembler(db) };
+  return { db, assembler: createAssembler(db) };
 }
 
 function currentInput(seq: number, text = '现在开始聊周末'): {
@@ -205,7 +211,7 @@ describe('WM-01 4 段式工作记忆', () => {
     expect((db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c).toBe(before);
   });
 
-  it('WM-01: 已软清理的 utterance 不再进入 Segment 2 近期现场窗', () => {
+  it('WM-01: 蒸馏索引软清理不改变 Segment 2 近期现场窗', () => {
     const { db, assembler } = setup();
     seedAtom(db, { id: 'live-utterance', content: '仍在现场窗的消息', createdAt: NOW + 1 });
     const prunedSeq = seedAtom(db, {
@@ -226,8 +232,33 @@ describe('WM-01 4 段式工作记忆', () => {
     });
 
     expect(frame.segments[1]!.text).toContain('仍在现场窗的消息');
-    expect(frame.segments[1]!.text).not.toContain('已经清理的旧消息');
-    expect(frame.activeCount).toBe(1);
+    expect(frame.segments[1]!.text).toContain('已经清理的旧消息');
+    expect(frame.activeCount).toBe(2);
+  });
+
+  it('WM-01: 替换 RecentHistoryService 仅改变近期段，稳态前缀与召回段保持一致', () => {
+    const { db, assembler } = setup();
+    const seq = seedAtom(db, { id: 'current', content: 'CURRENT' });
+    const input = {
+      personaId: 'persona-1', tools: [], scopeKey: viewer.scopeKey, viewer,
+      current: currentInput(seq), autoMemory: '已召回长期事实',
+    };
+    const original = assembler.assemble(input);
+    const custom = createWorkingMemoryAssembler(db, {
+      recentHistory: {
+        maxObserve: 10,
+        buildWindow: () => ({
+          index: 2, name: 'recent_window', text: '自定义近期窗口', chars: '自定义近期窗口'.length,
+          activeCount: 3, observeCount: 1,
+        }),
+      },
+    }).assemble(input);
+    expect(custom.segments[1]!.text).toBe('自定义近期窗口');
+    expect(custom.activeCount).toBe(3);
+    expect(custom.observeCount).toBe(1);
+    expect(custom.stablePrefix).toBe(original.stablePrefix);
+    expect(custom.segments[2]).toEqual(original.segments[2]);
+    expect(custom.segments[3]).toEqual(original.segments[3]);
   });
 
   it('WM-01: 不做头删双轨/短句折叠，长原文与 enriched_text 完整保留', () => {
@@ -286,7 +317,7 @@ describe('WM-02 近期现场窗与预算边界', () => {
     while (cleanups.length) cleanups.pop()!();
   });
 
-  function setup(options?: Parameters<typeof createWorkingMemoryAssembler>[1]) {
+  function setup(options?: Omit<WorkingMemoryOptions, 'recentHistory'>) {
     const db = openLedgerDb();
     cleanups.push(() => db.close());
     createPersonaStore(db).create({
@@ -294,7 +325,7 @@ describe('WM-02 近期现场窗与预算边界', () => {
       name: '栞汐',
       body: '你是栞汐',
     });
-    const assembler = createWorkingMemoryAssembler(db, options);
+    const assembler = createAssembler(db, options);
     return { db, assembler };
   }
 
@@ -386,6 +417,36 @@ describe('WM-02 近期现场窗与预算边界', () => {
     expect((db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c).toBe(before);
   });
 
+  it('budgets the recent window in characters and counts only retained rows', () => {
+    forall('recent-window-budget', (rng) => ({
+      author: rng.string('A名字', 1, 10),
+      content: rng.string('abc 中文', 24, 96),
+      observed: rng.bool(),
+      olderCount: rng.int(1, 5),
+      clippedLength: rng.int(2, 20),
+    }), ({ author, content, observed, olderCount, clippedLength }) => {
+      const { db } = setup();
+      for (let i = 0; i < olderCount; i++) seedAtom(db, { id: `old-${i}`, content: 'OLDER' });
+      const latest = seedAtom(db, { id: 'latest', authorName: author, content, meta: { observed } });
+      const seq = seedAtom(db, { id: 'current', content: 'CURRENT' });
+      const input = { personaId: 'persona-1', tools: [], scopeKey: viewer.scopeKey, viewer, current: currentInput(seq) };
+      const header = '### 近期现场窗';
+      const newest = `[${latest}] ${author}: ${content}`;
+      const fullyFits = header.length + 1 + newest.length;
+
+      for (const budget of [0, header.length - 1, header.length, header.length + 1,
+        header.length + 1 + clippedLength, fullyFits - 1, fullyFits, fullyFits + 1]) {
+        // Isolate each budget from the assembler's previous-window eviction state.
+        const frame = createAssembler(db).assemble({ ...input, recentCharBudget: budget });
+        const includesLine = budget > header.length + 1;
+        const expected = includesLine ? `${header}\n${newest}`.slice(0, budget) : header.slice(0, budget);
+        expect(frame.segments[1]?.text, `budget ${budget}`).toBe(expected);
+        expect(frame.activeCount).toBe(includesLine && !observed ? 1 : 0);
+        expect(frame.observeCount).toBe(includesLine && observed ? 1 : 0);
+      }
+    }, { runs: 20 });
+  });
+
   it('WM-02: 装配器默认选项同样钳制旁听条数', () => {
     const { db, assembler } = setup({ observeLimit: 6 });
     const currentSeq = seedObservedAndActive(db);
@@ -400,6 +461,66 @@ describe('WM-02 近期现场窗与预算边界', () => {
     expect(assembler.maxObserve).toBe(10);
     expect(frame.observeCount).toBe(6);
   });
+
+  it.each(['private', 'group'] as const)('WM-02: %s 连续对话的较早约定仍在近期窗内', (chatType) => {
+    const { db } = setup();
+    const scopeKey = `qq:${chatType}:100` as const;
+    const scenarioViewer = { ...viewer, scopeKey, chatType };
+    const mark = '周六上午九点在西门集合';
+    const visibility = chatType === 'private' ? 'private' : 'group_shared';
+    const original = createAssembler(db, { activeLimit: 12, observeLimit: 8, recentCharBudget: 4000 });
+    const middle = createAssembler(db, { activeLimit: 16, observeLimit: 9, recentCharBudget: 6000 });
+    const current = createAssembler(db);
+    const topics = [
+      '地铁换乘站', '附近的早餐店', '需要携带的雨具', '相机的电池和存储卡', '公园的步行路线',
+      '当天的天气预报', '午餐的预约', '返程的公交车', '门票优惠', '饮水补给点',
+    ];
+    const groups = chatType === 'private' ? 9 : 6;
+    const message = (id: string, text: string, observed = false, assistant = false) => seedAtom(db, {
+      id, scopeKey, visibility, content: text, authorName: assistant ? '栞汐' : observed ? '群友' : '小林',
+      meta: { observed, ...(assistant ? { source: 'reply.send' } : {}) },
+    });
+    // Each wake compiles one prompt before the assistant's reply enters history.
+    const assess = (seq: number) => [original, middle, current].map((assembler) => assembler.assemble({
+      personaId: 'persona-1', tools: [], scopeKey, viewer: scenarioViewer, current: currentInput(seq),
+    }));
+    assess(message('plan', mark));
+    message('ack', '好，我记住了，另外我们商量一下当天的行程。', false, true);
+    for (let i = 0; i < groups; i += 1) {
+      const detail = topics[i]!;
+      if (chatType === 'group') {
+        message(`side-a-${i}`, `${detail}我也想知道。`, true);
+        message(`side-b-${i}`, '之前好像讨论过，等会儿确认吧。', true);
+      }
+      const question = message(`question-${i}`, `关于${detail}，我想详细查一下。先把网上的资料列出来，考虑同行朋友的情况再做决定。`);
+      assess(question);
+      message(`answer-${i}`, `关于${detail}，${'我们可以先看当天的实际情况再作安排，注意提前准备。'.repeat(chatType === 'private' ? 8 : 2)}`, false, true);
+    }
+    const frames = assess(message('follow-up', '那我们一开始约好的集合地点和时间是什么？'));
+    expect(frames[0]!.segments[1]!.text).not.toContain(mark);
+    expect(frames[1]!.segments[1]!.text.includes(mark)).toBe(chatType === 'group');
+    expect(frames[2]!.segments[1]!.text).toContain(mark);
+    expect(frames[2]!.segments[1]!.chars).toBeLessThanOrEqual(chatType === 'private' ? 8000 : 6000);
+    expect(frames[2]!.activeCount).toBe(chatType === 'private' ? 20 : 14);
+    expect(frames[2]!.observeCount).toBe(chatType === 'private' ? 0 : 10);
+  });
+
+  it.each(['private', 'group'] as const)('WM-02: %s 长消息触发字符预算时仍保留最近原文', (chatType) => {
+    const { db, assembler } = setup();
+    const visibility = chatType === 'private' ? 'private' : 'group_shared';
+    const scopeKey = `qq:${chatType}:100` as const;
+    for (let i = 1; i <= 10; i++) {
+      seedAtom(db, { id: `long-${i}`, scopeKey, visibility, content: `detail-${i}: ${'资料'.repeat(500)}` });
+    }
+    const seq = seedAtom(db, { id: 'current', scopeKey, visibility });
+    const frame = assembler.assemble({
+      personaId: 'persona-1', tools: [], scopeKey, viewer: { ...viewer, scopeKey, chatType }, current: currentInput(seq),
+    });
+    const recent = frame.segments[1]!;
+    expect(recent.chars).toBeLessThanOrEqual(chatType === 'private' ? 8000 : 6000);
+    expect(recent.text).toContain(`detail-10: ${'资料'.repeat(500)}`);
+    expect(frame.activeCount).toBe(chatType === 'private' ? 7 : 5);
+  });
 });
 
 describe('WM-03 KV-Cache 稳定前缀与 S1/S2 分离', () => {
@@ -408,7 +529,7 @@ describe('WM-03 KV-Cache 稳定前缀与 S1/S2 分离', () => {
     while (cleanups.length) cleanups.pop()!();
   });
 
-  function setup(options?: Parameters<typeof createWorkingMemoryAssembler>[1]) {
+  function setup(options?: Omit<WorkingMemoryOptions, 'recentHistory'>) {
     const db = openLedgerDb();
     cleanups.push(() => db.close());
     createPersonaStore(db).create({
@@ -416,7 +537,7 @@ describe('WM-03 KV-Cache 稳定前缀与 S1/S2 分离', () => {
       name: '栞汐',
       body: '你是栞汐',
     });
-    return { db, assembler: createWorkingMemoryAssembler(db, options) };
+    return { db, assembler: createAssembler(db, options) };
   }
 
   it('WM-03: S1 只作为独立系统前缀，S2 不拼进 stablePrefix', () => {
@@ -534,6 +655,8 @@ describe('WM-03 KV-Cache 稳定前缀与 S1/S2 分离', () => {
   it('WM-03: S4 输出本地时区时间并附距上条间隔', () => {
     const { db, assembler } = setup();
     seedAtom(db, { id: 'previous', content: 'previous', createdAt: NOW - 90_000 });
+    seedAtom(db, { id: 'fact', kind: 'claim', subjectKey: 'fixture', createdAt: NOW - 15_000 });
+    seedAtom(db, { id: 'scheduled', kind: 'directive', directiveJson: '{}', createdAt: NOW - 10_000 });
     seedAtom(db, { id: 'hidden', scopeKey: SCOPE, visibility: 'private', createdAt: NOW - 5_000 });
     seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW });
     const frame = assembler.assemble({
@@ -556,7 +679,7 @@ describe('WM-03 KV-Cache 稳定前缀与 S1/S2 分离', () => {
     // 2026-01-01T12:00:00Z -> Asia/Shanghai 为 2026-01-01 20:00:00 +08:00（星期四）；
     // 2026-01-01T20:30:00Z -> Asia/Shanghai 跨日为 2026-01-02 04:30:00 +08:00（星期五），UTC 仍是 2026-01-01（星期四）。
     let activeTz = 'Asia/Shanghai';
-    const assembler = createWorkingMemoryAssembler(db, { timezone: () => activeTz });
+    const assembler = createAssembler(db, { timezone: () => activeTz });
     const crossDayTs = Date.UTC(2026, 0, 1, 20, 30, 0);
 
     const shFrame = assembler.assemble({

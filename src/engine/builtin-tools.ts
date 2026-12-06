@@ -13,6 +13,7 @@ import type {
   Visibility,
 } from '../contracts.ts';
 import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
+import { readMemoryEvidence } from '../ledger/evidence.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
 import { SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { applySupersede } from '../ledger/supersede.ts';
@@ -21,6 +22,7 @@ import { scopeKeyOf, viewerOf as viewerOfEvent } from './scope.ts';
 
 /** 常驻工具（按 name 排序后进入 Segment 1 稳态前缀）。 */
 export const BUILTIN_TOOL_NAMES = [
+  'memory_evidence',
   'memory_recall',
   'memory_save',
   'memory_supersede',
@@ -59,6 +61,9 @@ function truncate(
  * 参数 schema 属于对外契约（下游有测试与 schema 校验），这里只改描述。
  */
 const DESCRIPTIONS: Record<string, string> = {
+  memory_evidence:
+    '核对一条召回事实的原始对话证据。atomId 使用 memory_recall 返回的原子 ID。' +
+    '仅返回当前可见的有效事实及其直接来源原文，来源不存在时可能为空。',
   memory_recall:
     '检索长期记忆：跨会话保存的用户事实、偏好、称呼、长期目标与过往约定，也可以查群里的重要信息。' +
     '当用户问「你还记得……」、需要用到当前上下文之外的信息，或要核对过去说过的事实/偏好时调用。' +
@@ -86,6 +91,11 @@ const DESCRIPTIONS: Record<string, string> = {
 };
 
 const PARAMS: Record<string, ToolSpec['parameters']> = {
+  memory_evidence: {
+    type: 'object',
+    properties: { atomId: { type: 'string', description: '召回结果中的原子 ID' } },
+    required: ['atomId'],
+  },
   memory_recall: {
     type: 'object',
     properties: {
@@ -208,10 +218,17 @@ export function pickWeighted<T>(list: readonly T[], random: () => number = Math.
   return list[list.length - 1];
 }
 
-export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinToolRegistry {
+export type BuiltinToolName = typeof BUILTIN_TOOL_NAMES[number];
+
+export interface BuiltinToolRegistryOptions extends BuiltinToolOptions {
+  toolNames?: readonly BuiltinToolName[];
+  onMemoryAccess?: (atomIds: readonly string[]) => void;
+}
+
+export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): BuiltinToolRegistry {
   const maxChars = options.maxResultChars ?? 4000;
   const memeCooldownMs = Math.max(0, Math.floor(options.memeCooldownMs ?? MEME_COOLDOWN_MS));
-  const tools = BUILTIN_TOOL_NAMES.map(specOf);
+  const tools = (options.toolNames ?? BUILTIN_TOOL_NAMES).map(specOf);
 
   async function askApproval(
     name: string,
@@ -307,21 +324,42 @@ export function createBuiltinToolRegistry(options: BuiltinToolOptions): BuiltinT
         if (name === 'memory_recall') {
           const query = str(args, 'query');
           if (!query || !options.recall) return { ok: false, reason: '缺少检索能力' };
-          const recalled = options.recall.recall({
+          const embedding = await options.recall.queryEmbedding?.(query, call.signal);
+          call.signal.throwIfAborted();
+          const recallQuery = {
             scopeKey: scopeKeyOf(event),
             viewer,
             personaContext,
             text: query,
+            ...(embedding ? { embedding } : {}),
             limit: typeof args.limit === 'number' ? args.limit : 8,
-          });
+          };
+          const recalled = await (options.recall.recallAsync?.(recallQuery, call.signal) ?? options.recall.recall(recallQuery));
+          call.signal.throwIfAborted();
           const self = personaContext && options.personas
             && PERSONA_SELF_SCOPE_RE.test(`persona:${personaContext.personaId}`)
             && options.personas.get(personaContext.personaId)
             ? options.personas.listSelfMemories(personaContext.personaId, 4)
             : [];
-          result = self.length
-            ? [recalled.text, `### 角色自我记忆\n${JSON.stringify(self.map(({ id, content }) => ({ id, content })))}`].filter(Boolean).join('\n\n')
+          const returnedIds: string[] = [];
+          let length = 0;
+          for (const hit of recalled.hits) {
+            const header = `[atomId=${hit.atomId}] `;
+            if (length + header.length >= maxChars) break;
+            returnedIds.push(hit.atomId);
+            length += header.length + hit.content.length + (hit.enrichedText ? 3 + hit.enrichedText.length : 0) + 1;
+          }
+          if (returnedIds.length) options.onMemoryAccess?.(returnedIds);
+          const recallText = recalled.hits.length
+            ? recalled.hits.map((hit) => `[atomId=${hit.atomId}] ${hit.content}${hit.enrichedText ? `\n  ${hit.enrichedText}` : ''}`).join('\n')
             : recalled.text;
+          result = self.length
+            ? [recallText, `### 角色自我记忆\n${JSON.stringify(self.map(({ id, content }) => ({ id, content })))}`].filter(Boolean).join('\n\n')
+            : recallText;
+        } else if (name === 'memory_evidence') {
+          const atomId = str(args, 'atomId');
+          result = atomId ? readMemoryEvidence(options.db, options.privacy, { atomId, viewer, personaContext }) : 'not_found';
+          if (atomId && result !== 'not_found') options.onMemoryAccess?.([atomId]);
         } else if (name === 'memory_save') {
           const content = str(args, 'content');
           if (!content) return { ok: false, reason: '缺少记忆内容' };

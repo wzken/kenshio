@@ -26,6 +26,16 @@ describe('v2.1 Studio memory management API', () => {
     return { db, cognitive, api, kick };
   }
 
+  it('requires an injected ledger and removes optional service routes', async () => {
+    const db = openVectorLedgerDb(4);
+    cleanups.push(() => db.close());
+    const missing = createCognitiveApi({ db });
+    expect((await missing.handle({ method: 'GET', path: '/api/cognitive/scopes' })).status).toBe(503);
+    const ledgerOnly = createCognitiveApi({ db, cognitive: createCognitiveLedger(db) });
+    expect((await ledgerOnly.handle({ method: 'POST', path: '/api/cognitive/recall-sandbox', body: { scopeKey: SCOPE, text: 'coffee' } })).status).toBe(404);
+    expect(ledgerOnly.routes.some((route) => route.path === '/api/cognitive/recall-sandbox')).toBe(false);
+  });
+
   it('POST /claims writes a claim with FTS + vector kick, and supersede keeps the old atom append-only', async () => {
     const { db, api, kick } = setup();
     const first = await api.handle({
@@ -92,18 +102,17 @@ describe('v2.1 Studio memory management API', () => {
     expect(badSource.status).toBe(403);
   });
 
-  it('POST /distill returns a friendly unavailable message and reports a real distill summary', async () => {
+  it('POST /distill is absent without a provider and reports a real distill summary', async () => {
     const db = openVectorLedgerDb(4);
     cleanups.push(() => db.close());
-    const noModel = createCognitiveApi({ db });
+    const noModel = createCognitiveApi({ db, cognitive: createCognitiveLedger(db) });
     const unavailable = await noModel.handle({
       method: 'POST',
       path: '/api/cognitive/distill',
       body: { scopeKey: SCOPE },
     });
-    expect(unavailable.status).toBe(200);
-    expect(unavailable.body).toMatchObject({ ok: false, skipped: 'unavailable' });
-    expect(String((unavailable.body as { message: string }).message)).toContain('未配置');
+    expect(unavailable.status).toBe(404);
+    expect(noModel.routes.some((route) => route.path === '/api/cognitive/distill')).toBe(false);
 
     const kick = vi.fn();
     const distiller = {
@@ -118,7 +127,7 @@ describe('v2.1 Studio memory management API', () => {
         budget: { day: '2026-11-29', limit: 100, spent: 42, remaining: 58 },
       })),
     };
-    const api = createCognitiveApi({ db, distiller, backfill: { kick, running: false } });
+    const api = createCognitiveApi({ db, cognitive: createCognitiveLedger(db), distiller, backfill: { kick, running: false } });
     const result = await api.handle({ method: 'POST', path: '/api/cognitive/distill', body: { scopeKey: SCOPE } });
     expect(result.status).toBe(200);
     expect(result.body).toMatchObject({ ok: true, claims: 2, supersedes: 1 });

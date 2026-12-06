@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Context } from '../src/contracts.ts';
+import { Context, type ApprovalOutcome } from '../src/contracts.ts';
 import * as approvalPlugin from '../src/plugins/approval/index.ts';
+import { forallAsync } from './helpers/property.ts';
 
 /**
  * `ctx.approval`：高危操作的人工/策略确认。
@@ -47,6 +48,28 @@ describe('ctx.approval (closed, fail-closed approval seam)', () => {
   it('uses a 60s default timeout instead of colliding with the watchdog', () => {
     expect(approvalPlugin.DEFAULT_APPROVAL_TIMEOUT_MS).toBe(60_000);
     expect(approvalPlugin.schema.fields.defaultTimeoutMs?.default).toBe(60_000);
+  });
+
+  it('passes finite timeout bounds to answerers and uses the configured default for non-finite requests', async () => {
+    const defaultTimeoutMs = 7_000;
+    const { ctx } = await setup({ defaultTimeoutMs });
+    const answerer = vi.fn(() => 'rejected' as const);
+    ctx.approval.registerAnswerer(answerer);
+    await forallAsync('approval-timeout-normalization', (rng) => ({
+      belowMinimum: rng.int(-10_000, 999),
+      inRange: rng.int(1000, 599_999),
+      aboveMaximum: rng.int(600_001, 900_000),
+    }), async ({ belowMinimum, inRange, aboveMaximum }) => {
+      const cases = [
+        [belowMinimum, 1000], [inRange + 0.75, inRange], [aboveMaximum, 600_000],
+        [undefined, defaultTimeoutMs], [NaN, defaultTimeoutMs],
+        [Infinity, defaultTimeoutMs], [-Infinity, defaultTimeoutMs],
+      ] as const;
+      for (const [timeoutMs, expected] of cases) {
+        await expect(ctx.approval.request({ ...req, timeoutMs })).resolves.toBe('rejected');
+        expect(answerer).toHaveBeenLastCalledWith(expect.objectContaining({ timeoutMs: expected }));
+      }
+    }, { runs: 12 });
   });
 
   it('allows once when an answerer approves, and rejects on explicit rejection', async () => {
@@ -104,6 +127,47 @@ describe('ctx.approval (closed, fail-closed approval seam)', () => {
     const garbage = await setup();
     garbage.ctx.approval.registerAnswerer((() => 'yes-please') as never);
     expect(await garbage.ctx.approval.request(req)).toBe('unavailable');
+  });
+
+  it('settles approval once and resumes the answerer chain only while the request is live', async () => {
+    const { ctx, asked, decided } = await setup();
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      await forallAsync('approval-answerer-settlement', (rng) => ({
+        timeoutMs: rng.int(1000, 10_000),
+        priority: rng.int(1, 25),
+      }), async ({ timeoutMs, priority }) => {
+        for (const ending of ['answer', 'abort', 'timeout', 'human'] as const) {
+          const first = Promise.withResolvers<ApprovalOutcome>();
+          const next = vi.fn(() => 'allowed-once' as const);
+          const offFirst = ctx.approval.registerAnswerer(() => first.promise, priority);
+          const offNext = ctx.approval.registerAnswerer(next);
+          try {
+            const previousDecisions = decided.length;
+            const controller = new AbortController();
+            const result = ctx.approval.request({ ...req, timeoutMs }, controller.signal);
+            const id = asked.at(-1)!;
+            const expected = { answer: 'allowed-once', abort: 'cancelled', timeout: 'cancelled', human: 'rejected' }[ending];
+            if (ending === 'answer') first.resolve('unavailable');
+            if (ending === 'abort') controller.abort();
+            if (ending === 'human') expect(ctx.approval.decide(id, false)).toBe(true);
+            if (ending === 'timeout') await vi.advanceTimersByTimeAsync(timeoutMs);
+            await expect(result).resolves.toBe(expected);
+
+            first.resolve('unavailable');
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(next).toHaveBeenCalledTimes(ending === 'answer' ? 1 : 0);
+            expect(decided.slice(previousDecisions)).toMatchObject([{ id, outcome: expected }]);
+          } finally {
+            offFirst();
+            offNext();
+            first.resolve('unavailable');
+          }
+        }
+      }, { runs: 12 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('honours an already-aborted signal and unregisters answerers on dispose', async () => {

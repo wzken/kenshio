@@ -208,13 +208,15 @@ describe('lifecycle plugin & Node --permission sandbox', () => {
       timeline.push('disposed');
     });
 
-    const p1 = ctx.lifecycle.restartBot({ exitCode: 42 });
-    const p2 = ctx.lifecycle.restartBot({ exitCode: 43 });
+    const p1 = ctx.lifecycle.restartBot({ exitCode: 42, reason: 'first' });
+    const p2 = ctx.lifecycle.restartBot({ exitCode: 43, reason: 'second' });
     const results = await Promise.allSettled([p1, p2]);
 
     expect(results[0].status).toBe('rejected');
     expect(results[1].status).toBe('rejected');
     expect(exitCallCount).toBe(1);
+    expect(JSON.parse(fs.readFileSync(path.join(dataDir, 'reboot-ticket.json'), 'utf8')))
+      .toMatchObject({ exitCode: 42, reason: 'first' });
     expect(timeline.indexOf('slow-hook-end')).toBeGreaterThan(-1);
     expect(timeline.indexOf('disposed')).toBeGreaterThan(timeline.indexOf('slow-hook-end'));
     expect(timeline.indexOf('exit:42')).toBeGreaterThan(timeline.indexOf('disposed'));

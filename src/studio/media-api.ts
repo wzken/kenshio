@@ -1,3 +1,4 @@
+import { error, hasInvalidPathEncoding, matchPath } from './routes.ts';
 import type {
   MediaAsset,
   MediaAssetPatch,
@@ -122,40 +123,6 @@ function assetReadableInScope(asset: MediaAsset, scopeKey: string): boolean {
     : asset.visibility === 'group_shared';
 }
 
-function matchPath(pattern: string, actual: string): Record<string, string> | undefined {
-  const a = pattern.split('/').filter(Boolean);
-  const b = actual.split('/').filter(Boolean);
-  if (a.length !== b.length) return undefined;
-  const params: Record<string, string> = {};
-  for (let i = 0; i < a.length; i += 1) {
-    const seg = a[i]!;
-    if (seg.startsWith(':')) {
-      const decoded = decodePathSegment(b[i]!);
-      if (decoded === undefined) return undefined;
-      params[seg.slice(1)] = decoded;
-    }
-    else if (seg !== b[i]) return undefined;
-  }
-  return params;
-}
-
-function decodePathSegment(raw: string): string | undefined {
-  try {
-    const decoded = decodeURIComponent(raw);
-    if (!decoded || decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
-      return undefined;
-    }
-    return decoded;
-  } catch {
-    return undefined;
-  }
-}
-
-function hasInvalidPathEncoding(pathname: string): boolean {
-  return pathname.split('/').filter(Boolean).some((segment) => decodePathSegment(segment) === undefined);
-}
-
-const error = (status: number, message: string): StudioApiResponse => ({ status, body: { error: message } });
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 
 function queryInt(raw: string | undefined, fallback: number, min: number, max: number): number {
@@ -673,8 +640,8 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           return { status: 200, body: outcome };
         }
         case 'GET /api/media/export': {
-          const raw = text(request.query?.sha256);
-          const shas = raw ? raw.split(',').map((item) => item.trim()).filter((item) => SHA_RE.test(item)) : undefined;
+          const shas = request.query?.sha256?.split(',').map((item) => item.trim().toLowerCase());
+          if (shas?.some((sha) => !SHA_RE.test(sha))) return error(400, 'invalid sha256 filter');
           // 导出是高危批量读取：必须限定作用域，或由操作者对"全库导出"做显式确认（all=1）。
           const scopeKey = text(request.query?.scopeKey);
           const exportAll = text(request.query?.all) === '1';
@@ -689,7 +656,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           if (exportAll && !shas?.length && !confirmAll) {
             return error(400, '全库导出需要显式二次确认参数 confirmAll=1');
           }
-          const bundle = await media.exportBundle(shas, scopeKey ? { scopeKey: scopeKey as ScopeKey } : undefined);
+          const bundle = await media.exportBundle(shas && [...new Set(shas)], scopeKey ? { scopeKey: scopeKey as ScopeKey } : undefined);
           return {
             status: 200,
             body: bundle,

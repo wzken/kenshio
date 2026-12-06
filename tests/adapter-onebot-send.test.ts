@@ -2,8 +2,76 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { buildOneBotFileUploadRequests, buildOneBotSendRequest, isControlledMediaPath } from '../src/plugins/adapter-onebot/send.ts';
+import { buildOneBotFileUploadRequests, buildOneBotSendPlan, buildOneBotSendRequest, isControlledMediaPath } from '../src/plugins/adapter-onebot/send.ts';
 import { applyReplyQuotePolicy } from '../src/plugins/adapter-onebot/index.ts';
+import { forall } from './helpers/property.ts';
+
+describe('OneBot send: segmented replies', () => {
+  it('preserves visible segments, delays and the leading quote when inserting blank bubbles', () => {
+    forall('blank outbound segments are inert', (rng) => ({
+      sessionId: `${rng.pick(['group', 'private'])}:${rng.int(1, 1000)}`,
+      bubbles: Array.from({ length: rng.int(1, 8) }, (_, index) => ({
+        text: `${index}-${rng.string('abc文本🙂', 1, 8)}`,
+        delay: rng.int(0, 5000),
+        blanksBefore: rng.int(0, 3),
+        whiteSpace: rng.pick([' ', '\t', '\r\n', '\u3000']),
+      })),
+    }), ({ sessionId, bubbles }) => {
+      const inputs = bubbles.flatMap(({ text, delay, blanksBefore, whiteSpace }) => [
+        ...Array.from({ length: blanksBefore }, () => ({ text: whiteSpace, delay: -1 })),
+        { text: `${whiteSpace}${text}${whiteSpace}`, delay },
+      ]);
+      const plan = (images?: string[]) => buildOneBotSendPlan({
+        sessionId,
+        content: {
+          quote: 'original', images,
+          segments: inputs.map(({ text }) => text),
+          segmentDelaysMs: inputs.map(({ delay }) => delay),
+        },
+      });
+      const quote = { type: 'reply', data: { id: 'original' } };
+      const textSegment = (text: string) => ({ type: 'text', data: { text } });
+      const segmented = plan();
+      expect(segmented.delaysMs).toEqual(bubbles.map(({ delay }, index) => index === 0 ? 0 : delay));
+      expect(segmented.requests.map(({ params }) => params.message)).toEqual(
+        bubbles.map(({ text }, index) => index === 0 ? [quote, textSegment(text)] : [textSegment(text)]),
+      );
+
+      const image = 'https://cdn.example.com/photo.png';
+      const merged = plan([image]);
+      expect(merged.delaysMs).toEqual([0]);
+      expect(merged.requests.map(({ params }) => params.message)).toEqual([[
+        quote, textSegment(bubbles.map(({ text }) => text).join('\n')),
+        { type: 'image', data: { file: image } },
+      ]]);
+    });
+  });
+
+  it('keeps a single nonblank segment and merges segment-only text alongside media', () => {
+    const single = buildOneBotSendRequest({
+      sessionId: 'group:123', content: { segments: ['', ' only '] },
+    });
+    expect(single.params.message).toEqual([{ type: 'text', data: { text: 'only' } }]);
+
+    const withImage = buildOneBotSendRequest({
+      sessionId: 'group:123',
+      content: { segments: ['first', 'second'], images: ['https://cdn.example.com/photo.png'] },
+    });
+    expect(withImage.params.message).toEqual([
+      { type: 'text', data: { text: 'first\nsecond' } },
+      { type: 'image', data: { file: 'https://cdn.example.com/photo.png' } },
+    ]);
+  });
+
+  it('keeps a later segment paired with its original delay after skipping blanks', () => {
+    const plan = buildOneBotSendPlan({
+      sessionId: 'group:123',
+      content: { segments: ['first', ' ', 'third'], segmentDelaysMs: [0, 100, 300] },
+    });
+    expect(plan.requests).toHaveLength(2);
+    expect(plan.delaysMs).toEqual([0, 300]);
+  });
+});
 
 describe('OneBot send: media segments', () => {
   it('encodes images and videos as image/video segments with file urls', () => {

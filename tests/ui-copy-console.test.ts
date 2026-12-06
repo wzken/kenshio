@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { configActivationFailure } from '../web/src/lib/utils.ts';
 import { wakePrefixExamples } from '../web/src/lib/wake-prefix.ts';
 
 /**
@@ -177,6 +178,12 @@ interface CopyAllowEntry {
 const ALLOWLIST: CopyAllowEntry[] = [
   {
     rule: 'jargon',
+    file: 'views/ObservabilityView.tsx',
+    match: '按模型统计 Token',
+    reason: '模型用量的单位与提供商控制台一致，便于核对统计',
+  },
+  {
+    rule: 'jargon',
     file: 'views/models/EmbeddingEnginePanel.tsx',
     match: '例如 ollama/embeddinggemma 或 llamacpp/embeddinggemma',
     reason: '模型 ID 示例：用户要原样填进端点配置，改写会选错模型',
@@ -290,12 +297,15 @@ describe('主控制台文案：人能看懂、出错有下一步', () => {
       for (const call of findToastCalls(src)) {
         if (!/['"]error['"]/.test(call.text)) continue;
         if (isAllowed('toast', rel, call.text)) continue;
+        if (firstArgument(call.text).trim().startsWith('configActivationFailure(')) continue;
         if (!NEXT_STEP_WORDS.test(call.text)) {
           offenders.push(`${rel}:${call.line}: ${call.text.replace(/\s+/g, ' ').slice(0, 120)}`);
         }
       }
     }
     expect(offenders, `错误 toast 缺少「下一步怎么办」：\n${offenders.join('\n')}`).toEqual([]);
+    expect(configActivationFailure({ restored: true })).toMatch(NEXT_STEP_WORDS);
+    expect(configActivationFailure({ restored: false })).toMatch(NEXT_STEP_WORDS);
   });
 
   it('keeps raw error.message as secondary detail, not the primary toast copy', () => {

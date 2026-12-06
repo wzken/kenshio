@@ -98,8 +98,8 @@ KENSHIO_WEBUI_PASSWORD=your-admin-password npm start
 | `KENSHIO_WEBUI_TRUSTED_HOSTS` | 未设置 | 逗号分隔的额外 Host 白名单；反代/自定义域名部署时必配，仍受 Origin/Fetch Metadata 校验 |
 | `KENSHIO_WEBUI_PASSWORD` | 自动随机生成 | 覆盖 WebUI 管理员登录密码（写入前经哈希处理） |
 | `KENSHIO_BOOT_STATE_PATH` | `core/.boot-state.json` | Boot 崩溃计数与安全模式状态；相对路径以项目根目录解析，容器内默认 `/app/core/.boot-state.json` |
-| `KENSHIO_SAFE_MODE` | `0` | 设为 `1` 时跳过内核第 23 步业务插件装配，仅启动核心与控制台用于排障恢复 |
-| `KENSHIO_SMOKE_EXIT` | 未设置 | 设为 `1` 时按非安全模式加载全部插件，校验 `running 18/18` 后以退出码 `0` 退出（冒烟自检） |
+| `KENSHIO_SAFE_MODE` | `0` | 设为 `1` 时跳过本地扩展的自动加载，启动核心与控制台用于排障 |
+| `KENSHIO_SMOKE_EXIT` | 未设置 | 设为 `1` 时检查本地扩展状态，随后释放资源并退出。有扩展加载失败时退出码为 `1` |
 
 ### Docker 生产部署
 
@@ -142,6 +142,7 @@ v1 数据迁移脚本已移除；跨大版本升级请先冷备 `data/`，使用
 npm run dev                        # 不经 boot.mjs 守护直接启动 kernel（开发调试）
 npm run typecheck                  # 后端 TypeScript 类型检查 (tsc --noEmit)
 npm run test                       # 运行全量 Vitest 单测
+npm run check:fast                 # 快速反馈：类型检查、关键护栏/隐私/上下文/主题回归
 npm run check                      # 交付门禁：typecheck + 单测 + eval 基线 + 覆盖/预算/契约/API 装配 + build:ui
 npx tsc -p web/tsconfig.json       # WebUI 前端类型检查
 npm run build:ui                   # 重新构建 web/ 前端产物至 public/
@@ -175,7 +176,7 @@ kenshio/
 ├── .env.slim.example          # Slim 轻量版环境变量模板
 ├── scripts/                   # 门禁 / 契约生成 / 评估 / 发布脚本
 ├── src/
-│   ├── kernel.ts              # 23 步显式内核装配器（安全模式与 SMOKE_EXIT 入口）
+│   ├── kernel.ts              # Profile 装配入口（安全模式与 SMOKE_EXIT）
 │   ├── contracts.ts           # 全局唯一只读契约（CONTRACT_VERSION = 2）与 Cordis 原语转发层
 │   ├── ledger/                # 认知 DAG 账本、隐私墙、SUPERSEDES、4 段工作记忆、Distiller
 │   ├── engine/                # 8 节点状态图、Actor 调度、Effect 投递、主动引擎、pipeline（工具/守卫/回合规则）

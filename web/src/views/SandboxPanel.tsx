@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Boxes, RefreshCw, Save, ShieldCheck, ShieldAlert } from 'lucide-react';
 import { Button, Input, Switch } from '../components/ui/coss';
-import { api, cn, errorCopy } from '../lib/utils';
+import { api, cn, configActivationFailure, errorCopy, savePluginConfig } from '../lib/utils';
 
 type Toast = (text: string, type?: 'info' | 'error' | 'success') => void;
 
@@ -189,10 +189,10 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
         defaultTimeoutSec: nextTimeout,
         maxFileSizeMb: nextMaxFile,
       };
-      const res = await api<{ requiresRestart?: boolean }>('PUT', '/api/configs/plugin:ext-sandbox', { data: payload });
-      setConfig(payload);
+      const res = await savePluginConfig('PUT', '/api/configs/plugin:ext-sandbox', { data: payload });
       setDirty(false);
-      showToast(res?.requiresRestart ? '沙箱设置已保存，重启后生效' : '沙箱设置已保存并生效', 'success');
+      if (res.activationFailed) showToast(configActivationFailure(res), 'error');
+      else showToast(res.requiresRestart ? '沙箱设置已保存，重启后生效' : '沙箱设置已保存并生效', 'success');
       await load();
     } catch (err) {
       showToast(errorCopy('保存沙箱设置失败', '请检查插件状态后重试', err), 'error');

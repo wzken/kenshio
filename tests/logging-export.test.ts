@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context, type WebuiService } from '../src/contracts.ts';
 import * as loggingPlugin from '../src/plugins/logging/index.ts';
 import * as webuiPlugin from '../src/plugins/webui/index.ts';
+import * as pluginManagerPlugin from '../src/plugins/webui/plugin-manager.ts';
 
 describe('operational log export and host diagnostics', () => {
   const cleanups: Array<() => void | Promise<void>> = [];
@@ -27,20 +28,17 @@ describe('operational log export and host diagnostics', () => {
     );
 
     let port = 0;
-    const ready = new Promise<void>((resolve) => {
-      void ctx.plugin(webuiPlugin, {
-        rootDir: root,
-        dataDir,
-        host: '127.0.0.1',
-        port: 0,
-        ...(config.authDisabled ? { authDisabled: true } : { password: 'export-pass' }),
-        onListening: (value) => {
-          port = value;
-          resolve();
-        },
-      });
+    await ctx.plugin(pluginManagerPlugin, { rootDir: root, dataDir });
+    await ctx.plugin(webuiPlugin, {
+      rootDir: root,
+      dataDir,
+      host: '127.0.0.1',
+      port: 0,
+      ...(config.authDisabled ? { authDisabled: true } : { password: 'export-pass' }),
+      onListening: (value) => {
+        port = value;
+      },
     });
-    await ready;
     const baseUrl = `http://127.0.0.1:${port}`;
     let token = '';
     if (!config.authDisabled) {
@@ -157,18 +155,14 @@ describe('operational log export and host diagnostics', () => {
     await second.plugin(loggingPlugin, { dataDir });
     cleanups.push(() => second.root.fiber.dispose());
     let port = 0;
-    await new Promise<void>((resolve) => {
-      void second.plugin(webuiPlugin, {
-        rootDir: root,
-        dataDir,
-        host: '127.0.0.1',
-        port: 0,
-        authDisabled: true,
-        onListening: (value) => {
-          port = value;
-          resolve();
-        },
-      });
+    await second.plugin(pluginManagerPlugin, { rootDir: root, dataDir });
+    await second.plugin(webuiPlugin, {
+      rootDir: root,
+      dataDir,
+      host: '127.0.0.1',
+      port: 0,
+      authDisabled: true,
+      onListening: (value) => { port = value; },
     });
     const webui = second.get('webui') as WebuiService;
     expect(webui).toBeTruthy();

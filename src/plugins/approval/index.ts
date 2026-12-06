@@ -119,16 +119,17 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
 
   async request(req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalOutcome> {
     const requestId = this.newId('apr', this.pending);
+    const requestedTimeout = req?.timeoutMs;
+    const timeoutMs = typeof requestedTimeout === 'number' && Number.isFinite(requestedTimeout)
+      ? Math.min(MAX_TIMEOUT_MS, Math.max(1000, Math.floor(requestedTimeout)))
+      : this.defaultTimeoutMs;
     const normalized: ApprovalRequest = {
       action: String(req?.action ?? 'unknown').slice(0, 120),
       summary: String(req?.summary ?? '').slice(0, 500),
       details: req?.details,
       sessionId: req?.sessionId,
       requesterId: req?.requesterId,
-      timeoutMs: Math.min(
-        MAX_TIMEOUT_MS,
-        Math.max(1000, Math.floor(req?.timeoutMs ?? this.defaultTimeoutMs)),
-      ),
+      timeoutMs,
       // 回调与等待语义必须一起搬过来：漏掉会让 onPending 永不触发、waitForHuman 失效
       ...(typeof req?.onPending === 'function' ? { onPending: req.onPending } : {}),
       ...(req?.waitForHuman === true ? { waitForHuman: true } : {}),
@@ -144,7 +145,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       requesterId: normalized.requesterId,
       kind: 'blocking',
       createdAt,
-      expiresAt: createdAt + (normalized.timeoutMs ?? this.defaultTimeoutMs),
+      expiresAt: createdAt + timeoutMs,
     };
     this.safeEmit('approval/asked', { ...structuredClone(item), timeoutMs: normalized.timeoutMs });
 
@@ -165,7 +166,6 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
     const waitsForHuman = normalized.waitForHuman === true || this.hasHumanChannel();
     if (this.answerers.length === 0 && !waitsForHuman) return settle('unavailable');
 
-    const timeoutMs = normalized.timeoutMs ?? this.defaultTimeoutMs;
     const askOne = async (fn: ApprovalAnswerer): Promise<ApprovalOutcome> => {
       const raw = await Promise.resolve(fn(normalized));
       // 只认白名单值，避免应答者返回垃圾导致 fail-open
@@ -175,6 +175,8 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
     };
 
     let decisionReason: string | undefined;
+    let finished = false;
+    const expiredOrCancelled = () => signal?.aborted || Date.now() >= item.expiresAt;
     const humanDecision = new Promise<ApprovalOutcome>((resolve) => {
       this.pending.set(requestId, {
         item,
@@ -193,12 +195,12 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     const guards = new Promise<ApprovalOutcome>((resolve) => {
-      timer = setTimeout(() => resolve('cancelled'), timeoutMs);
+      timer = setTimeout(() => resolve('cancelled'), Math.max(0, item.expiresAt - Date.now()));
       onAbort = () => resolve('cancelled');
       signal?.addEventListener('abort', onAbort, { once: true });
     });
     try {
-      if (signal?.aborted) return settle('cancelled');
+      if (expiredOrCancelled()) return settle('cancelled');
       // 参与者：人工裁决（pending 队列）+ 超时/取消守卫 + 可选应答者链。
       // 没有应答者时**不能**把"立即 unavailable"的链放进竞速，否则会立刻压过
       // 人工裁决（微任务先于用户点击），让 WebUI 审批形同虚设。
@@ -207,9 +209,11 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
         racers.push(
           (async (): Promise<ApprovalOutcome> => {
             for (const entry of this.answerers) {
+              if (finished || expiredOrCancelled()) return 'cancelled';
               const result = await askOne(entry.fn).catch(
                 (): ApprovalOutcome => 'unavailable',
               );
+              if (finished || expiredOrCancelled()) return 'cancelled';
               if (result === 'allowed-once' || result === 'rejected') return result;
             }
             // `unavailable/cancelled` 不是人工裁决，不能通过 Promise.race 抢答并杀死
@@ -223,6 +227,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       const outcome = await Promise.race(racers);
       return settle(outcome, decisionReason);
     } finally {
+      finished = true;
       this.pending.delete(requestId);
       if (timer) clearTimeout(timer);
       if (onAbort) signal?.removeEventListener('abort', onAbort);

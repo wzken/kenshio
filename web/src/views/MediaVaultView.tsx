@@ -12,7 +12,7 @@ import {
 } from '../lib/studio-api';
 import { friendlyError, isApiStatus } from '../lib/ui-errors';
 import { useScopeSelection } from '../lib/use-scope-selection';
-import { useToast, InlineToast } from '../lib/use-toast';
+import { emitToast as showToast } from '../lib/use-toast';
 import { ScopeField } from '../components/ScopeField';
 import { Modal, Select, Switch } from '../components/ui/coss';
 import { cn } from '../lib/utils';
@@ -331,7 +331,6 @@ export function MediaVaultView(props: {
   const [uploadRole, setUploadRole] = React.useState<MediaRole>('ephemeral');
   const [autoEnrich, setAutoEnrich] = React.useState(true);
   const [busyLabel, setBusyLabel] = React.useState('');
-  const { toast, showToast } = useToast();
 
   const busy = busyLabel !== '';
   const busyRef = React.useRef(false);
@@ -1533,7 +1532,6 @@ export function MediaVaultView(props: {
         </div>
       </Modal>
 
-      <InlineToast toast={toast} />
     </section>
   );
 }

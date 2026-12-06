@@ -644,12 +644,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       scopeKey: scopeOf(job).scopeKey,
       ...(chatType === 'group' && targetId ? { groupId: targetId } : {}),
       senderId: 'ext-cron',
+      senderRole: 'owner',
       senderName: 'CronScheduler',
       isAtBot: true,
       isReplyToBot: false,
       text,
       synthetic: true,
       skipMemory: true,
+      callerId: name,
       raw: {
         __cronJobId: job.id,
         __cronOccurrenceAt: occurrenceAt,
@@ -674,7 +676,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const canWake = (job: CronJob): boolean => {
     if (job.action === 'message' || job.origin === 'webui') return true;
     if (!job.creatorIsAdmin) return false;
-    return isAdmin(buildAuthEvent(job));
+    try {
+      return isAdmin(buildAuthEvent(job));
+    } catch (error) {
+      log.error(`复核定时任务权限失败: ${job.id}`, error);
+      return false;
+    }
   };
 
   const deliver = async (job: CronJob, content: ReplyContent): Promise<void> => {
@@ -787,7 +794,15 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const groupClaims = (claims: readonly ClaimedJob[]): ClaimedJob[][] => {
     const groups = new Map<string, ClaimedJob[]>();
     for (const claim of claims) {
-      const key = scopeOf(claim.job).scopeKey;
+      const { job } = claim;
+      const key = JSON.stringify([
+        scopeOf(job).scopeKey,
+        job.target.platform,
+        job.target.sessionId,
+        job.action,
+        job.action === 'tool' ? job.id : null,
+        job.action === 'agent' ? job.model ?? defaultModel : null,
+      ]);
       const group = groups.get(key);
       if (group) group.push(claim);
       else groups.set(key, [claim]);
@@ -798,6 +813,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const executeClaims = async (claims: readonly ClaimedJob[]): Promise<void> => {
     const recorded = new Set<string>();
     for (const group of groupClaims(claims)) {
+      if (unloading) break;
       const eligible: ClaimedJob[] = [];
       for (const claim of group) {
         if (deleting.has(claim.job.id) || !repo.get(claim.job.id)) continue;
@@ -1268,7 +1284,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (ticking) return;
     ticking = true;
     try {
-      const claims = repo.claimDue(Date.now(), timeZone, deleting);
+      const claims = repo.claimDue(Date.now(), timeZone, new Set([...deleting, ...runningJobIds]));
       if (claims.length) await executeClaims(claims);
     } finally {
       ticking = false;

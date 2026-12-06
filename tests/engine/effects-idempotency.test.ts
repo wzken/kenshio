@@ -9,6 +9,7 @@ import type {
   ScopeKey,
 } from '../../src/contracts.ts';
 import { createEffectDispatcher, TRANSPORT_OUTBOX_MAX_ROWS } from '../../src/engine/effects.ts';
+import { forallAsync } from '../helpers/property.ts';
 import { openLedgerDb } from '../ledger/ledger-test-utils.ts';
 
 /**
@@ -148,6 +149,37 @@ describe('W3-01 reply.send 幂等 outbox', () => {
     ]);
     expect(deliver).toHaveBeenCalledTimes(2);
     expect((db.prepare('SELECT COUNT(*) AS c FROM effect_outbox').get() as { c: number }).c).toBe(2);
+  });
+
+  it('distinguishes media payloads and deduplicates equivalent retries across key order', async () => {
+    const { deliver, effects, db } = setup();
+    let run = 0;
+    await forallAsync('reply-effect-content-identity', (rng) => ({
+      slug: rng.string('abcdef0123456789', 2, 20),
+      text: rng.string('abc 中文', 1, 24),
+    }), async ({ slug, text }) => {
+      const effect = { type: 'reply.send', scopeKey: SCOPE, impulseId: `media-${run++}` } as const;
+      const a = `https://example.test/${slug}-a`;
+      const b = `https://example.test/${slug}-b`;
+      const markdown = `${slug}.md`;
+      const outcomes = await effects.dispatch([
+        { ...effect, content: { images: [`${a},${b}`] } },
+        { ...effect, content: { images: [a, b] } },
+        { ...effect, content: { images: [b, a] } },
+        { ...effect, content: { videos: [`${slug}-a.mp4`] } },
+        { ...effect, content: { videos: [`${slug}-b.mp4`] } },
+        { ...effect, content: { text, deliverables: [{ path: markdown, kind: 'markdown' }] } },
+        { ...effect, content: { deliverables: [{ kind: 'markdown', path: markdown }], text } },
+        { ...effect, content: { text, deliverables: [{ path: `${slug}-other.md`, kind: 'markdown' }] } },
+      ]);
+      expect(outcomes.every((outcome) => outcome.ok)).toBe(true);
+      const ids = outcomes.map((outcome) => outcome.receipt?.messageId);
+      expect(ids.every(Boolean)).toBe(true);
+      expect(ids[6]).toBe(ids[5]);
+      expect(new Set(ids).size).toBe(7);
+      expect(deliver).toHaveBeenCalledTimes(run * 7);
+      expect(db.prepare('SELECT COUNT(*) FROM effect_outbox').pluck().get()).toBe(run * 7);
+    }, { runs: 16 });
   });
 
   it('deduplicates transport-only effects by scope and adapter without writing atoms', async () => {

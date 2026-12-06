@@ -1,15 +1,14 @@
 import * as React from 'react';
 import {
   ChevronDown,
-  ChevronRight,
   Clock3,
   Database,
   Gauge,
   RefreshCw,
-  Search,
   Timer,
   Zap,
 } from 'lucide-react';
+import { Button } from '../components/ui/coss';
 import { api, cn, errorCopy } from '../lib/utils';
 
 interface UsageAgg {
@@ -36,7 +35,6 @@ interface HourPoint {
 
 interface Summary {
   range: string;
-  enableTrace: boolean;
   totalCalls: number;
   totalRequests: number;
   interceptedRequests: number;
@@ -52,25 +50,6 @@ interface Summary {
   hourly: HourPoint[];
   byModel: UsageAgg[];
   bySession: UsageAgg[];
-}
-
-interface TraceStage {
-  name: string;
-  ms: number;
-  note?: string;
-  at?: number;
-}
-
-interface TraceRow {
-  id: string;
-  sessionId: string;
-  createdAt?: number;
-  route?: string;
-  usage?: { modelUid?: string; promptTokens?: number; cachedTokens?: number; completionTokens?: number; totalMs?: number };
-  stages: TraceStage[];
-  mountedTools?: string[];
-  contextSlots?: Record<string, string>;
-  outcome?: string;
 }
 
 function pct(value: number | undefined): string {
@@ -90,86 +69,48 @@ function timeLabel(hour: number): string {
 }
 
 const EMPTY_SUMMARY: Summary = {
-  range: '24h', enableTrace: false, totalCalls: 0, totalRequests: 0, interceptedRequests: 0,
+  range: '24h', totalCalls: 0, totalRequests: 0, interceptedRequests: 0,
   zeroTokenRate: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0, totalTokens: 0,
   cacheHitRate: 0, avgLatencyMs: 0, degradedRate: 0, degradedRequests: 0, hourly: [],
   byModel: [], bySession: [],
 };
 
-export interface ObservabilityViewProps {
-  subTab: string;
-  showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
-}
+const cardClass = 'min-w-0 rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-4 shadow-[var(--coss-shadow-xs)] sm:p-5';
+const SUMMARY_RANGES = ['1h', '24h', '7d'] as const;
 
-export function ObservabilityView({ subTab, showToast }: ObservabilityViewProps) {
-  const [range, setRange] = React.useState<'1h' | '24h' | '7d'>('24h');
+export function ObservabilityView() {
+  const [range, setRange] = React.useState<(typeof SUMMARY_RANGES)[number]>('24h');
   const [summary, setSummary] = React.useState<Summary>(EMPTY_SUMMARY);
+  const [summaryError, setSummaryError] = React.useState('');
   const [loading, setLoading] = React.useState(true);
-  const [traces, setTraces] = React.useState<TraceRow[]>([]);
-  const [traceLoading, setTraceLoading] = React.useState(false);
-  const [traceQuery, setTraceQuery] = React.useState('');
-  const [expanded, setExpanded] = React.useState<string | null>(null);
-  const [toggleBusy, setToggleBusy] = React.useState(false);
-  const traceFocusRef = React.useRef<HTMLDivElement | null>(null);
+  const [summaryRefresh, setSummaryRefresh] = React.useState(0);
+  const [showAllModels, setShowAllModels] = React.useState(false);
 
-  const loadSummary = React.useCallback(async () => {
+  React.useEffect(() => {
+    let active = true;
     setLoading(true);
-    try {
-      const data = await api<Summary>('GET', `/api/ext/ext-observability/summary?range=${range}`);
-      setSummary({ ...EMPTY_SUMMARY, ...data });
-    } catch (err) {
-      showToast(errorCopy('读取统计摘要失败', '请刷新页面后重试', err), 'error');
-    } finally {
-      setLoading(false);
-    }
-  }, [range, showToast]);
+    setSummaryError('');
+    void api<Summary>('GET', `/api/ext/ext-observability/summary?range=${range}`)
+      .then((data) => {
+        if (active) setSummary(data);
+      })
+      .catch((err: unknown) => {
+        if (active) setSummaryError(errorCopy('读取统计摘要失败', '请刷新统计后重试', err));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, [range, summaryRefresh]);
 
-  const loadTraces = React.useCallback(async () => {
-    setTraceLoading(true);
-    try {
-      const params = new URLSearchParams({ limit: '50' });
-      if (traceQuery.trim()) params.set('q', traceQuery.trim());
-      const data = await api<{ traces?: TraceRow[] }>('GET', `/api/ext/ext-observability/traces?${params.toString()}`);
-      setTraces(Array.isArray(data.traces) ? data.traces : []);
-    } catch (err) {
-      showToast(errorCopy('读取链路失败', '请刷新页面后重试', err), 'error');
-    } finally {
-      setTraceLoading(false);
-    }
-  }, [traceQuery, showToast]);
-
-  React.useEffect(() => {
-    void loadSummary();
-  }, [loadSummary]);
-
-  React.useEffect(() => {
-    void loadTraces();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  React.useEffect(() => {
-    if (subTab === 'trace') traceFocusRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
-  }, [subTab]);
-
-  const toggleTrace = async () => {
-    setToggleBusy(true);
-    try {
-      await api('POST', '/api/ext/ext-observability/trace-toggle', { enabled: !summary.enableTrace });
-      await loadSummary();
-      showToast(summary.enableTrace ? '已关闭链路采样' : '已开启链路采样', 'success');
-    } catch (err) {
-      showToast(errorCopy('切换链路采样失败', '请刷新页面后重试', err), 'error');
-    } finally {
-      setToggleBusy(false);
-    }
-  };
-
-  const maxHourly = Math.max(1, ...summary.hourly.map((point) => point.calls + point.degraded));
+  const maxHourly = Math.max(1, ...summary.hourly.map((point) => Math.max(point.calls, point.degraded)));
+  const visibleModels = showAllModels ? summary.byModel : summary.byModel.slice(0, 6);
+  const awaitingSummary = loading || summary.range !== range;
   const cards = [
-    { icon: Zap, label: '总用量', value: compact(summary.totalTokens), hint: `输入 ${compact(summary.promptTokens)} · 缓存 ${compact(summary.cachedTokens)} · 输出 ${compact(summary.completionTokens)}`, tone: 'sky' },
-    { icon: Database, label: '缓存命中率', value: pct(summary.cacheHitRate), hint: `命中 ${compact(summary.cachedTokens)}`, tone: 'emerald' },
-    { icon: Gauge, label: '零模型拦截率', value: pct(summary.zeroTokenRate), hint: `${summary.interceptedRequests}/${summary.totalRequests} 请求`, tone: 'violet' },
-    { icon: Timer, label: '平均延迟', value: `${summary.avgLatencyMs}ms`, hint: `${summary.totalCalls} 次模型调用`, tone: 'amber' },
+    { icon: Zap, label: '总用量', value: compact(summary.totalTokens), hint: `输入 ${compact(summary.promptTokens)} · 输出 ${compact(summary.completionTokens)}` },
+    { icon: Database, label: '缓存命中率', value: pct(summary.cacheHitRate), hint: `命中 ${compact(summary.cachedTokens)}` },
+    { icon: Gauge, label: '无需模型的请求', value: pct(summary.zeroTokenRate), hint: `${summary.interceptedRequests}/${summary.totalRequests} 请求` },
+    { icon: Timer, label: '平均延迟', value: `${summary.avgLatencyMs}ms`, hint: `${summary.totalCalls} 次模型调用` },
   ] as const;
 
 
@@ -177,191 +118,174 @@ export function ObservabilityView({ subTab, showToast }: ObservabilityViewProps)
     <div className="mx-auto max-w-6xl space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="space-y-1">
-          <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-zinc-950 dark:text-zinc-50">
-            数据与日志
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--coss-text)]">
+            统计与缓存
           </h1>
-          <p className="mt-1 text-[13px] text-zinc-500 dark:text-zinc-400">
-            模型用量、缓存命中与链路耗时
+          <p className="mt-1 text-[13px] text-[var(--coss-muted)]">
+            模型用量、缓存命中与调用趋势
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <div className="flex items-center gap-1 text-[12.5px]">
-            {(['1h', '24h', '7d'] as const).map((item) => (
+          <div className="flex items-center gap-0.5 rounded-xl border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] p-1 text-[13px]">
+            {SUMMARY_RANGES.map((item) => (
               <button
                 key={item}
                 type="button"
+                aria-pressed={range === item}
                 onClick={() => setRange(item)}
                 className={cn(
-                  'cursor-pointer px-1.5 py-1 transition-colors',
+                  'min-h-8 min-w-10 cursor-pointer rounded-lg px-2.5 transition-colors focus-visible:outline-2 focus-visible:outline-[var(--coss-ring)]',
                   range === item
-                    ? 'font-medium text-zinc-950 underline decoration-[#0f766e] decoration-2 underline-offset-4 dark:text-zinc-50 dark:decoration-[#38b2ac]'
-                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100',
+                    ? 'bg-[var(--coss-surface)] font-semibold text-[var(--coss-brand-fg)] shadow-[var(--coss-shadow-xs)]'
+                    : 'text-[var(--coss-muted)] hover:text-[var(--coss-text)]',
                 )}
               >
                 {item}
               </button>
             ))}
           </div>
-          <button type="button" onClick={() => void loadSummary()} className="rounded-xl border border-zinc-200 p-2 text-zinc-500 hover:bg-zinc-50 dark:border-zinc-800 dark:hover:bg-zinc-900" title="刷新统计">
-            <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />
-          </button>
-          <button type="button" disabled={toggleBusy} onClick={() => void toggleTrace()} className={cn('rounded-xl border px-3 py-1.5 text-[12px] font-medium transition-colors disabled:opacity-50', summary.enableTrace ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300' : 'border-zinc-200 text-zinc-600 dark:border-zinc-800 dark:text-zinc-300')}>
-            {summary.enableTrace ? '链路采样已开启' : '开启链路采样'}
-          </button>
+          <Button type="button" variant="outline" size="sm" onClick={() => setSummaryRefresh((current) => current + 1)} aria-label="刷新统计" title="刷新统计">
+            <RefreshCw className={cn('size-3.5', loading && 'motion-safe:animate-spin')} />
+            刷新
+          </Button>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 border-y border-black/[0.08] sm:grid-cols-2 sm:divide-x sm:divide-black/[0.08] xl:grid-cols-4 dark:border-white/[0.08] dark:sm:divide-white/[0.08]">
-        {cards.map((card) => (
-          <div key={card.label} className="flex flex-col gap-1 border-b border-black/[0.08] py-3.5 last:border-b-0 dark:border-white/[0.08] sm:border-b-0 sm:px-5 sm:first:pl-0 sm:last:pr-0">
-            <span className="text-[12px] text-zinc-500 dark:text-zinc-400">{card.label}</span>
-            <span className="font-mono text-[20px] font-semibold leading-none tracking-tight text-zinc-950 dark:text-zinc-50">
-              {card.value}
-            </span>
-            <span className="text-[12px] text-zinc-400">{card.hint}</span>
-          </div>
-        ))}
-      </div>
-
-      <div className="grid gap-4 xl:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,1fr)] xl:divide-x xl:divide-black/[0.07] xl:gap-0 dark:xl:divide-white/[0.07]">
-        <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07] xl:pr-6">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="flex items-center gap-1.5 text-[13px] font-semibold text-zinc-900 dark:text-zinc-100"><Clock3 className="size-3.5 text-zinc-400" />调用趋势</h2>
-            <span className="text-[12px] text-zinc-400">失败/降级 {summary.degradedRequests} · {pct(summary.degradedRate)}</span>
-          </div>
-          {summary.hourly.length === 0 ? (
-            <div className="flex h-32 items-center justify-center text-[12.5px] text-zinc-400">
-              还没有调用数据，聊一轮后这里会出现趋势
+      {summaryError && <p role="alert" className="py-4 text-[13px] text-red-700 dark:text-red-300">{summaryError}</p>}
+      {!summaryError && awaitingSummary && (
+        <p role="status" className="py-4 text-[13px] text-[var(--coss-muted)]">正在读取用量统计…</p>
+      )}
+      <div className={cn('space-y-5', (summaryError || awaitingSummary) && 'hidden')}>
+        <div className="grid grid-cols-2 gap-3.5 xl:grid-cols-4">
+          {cards.map((card) => (
+            <div key={card.label} className="kenshio-bento-card flex min-w-0 flex-col justify-between gap-2 rounded-[14px] p-4">
+              <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-[var(--coss-muted)]"><card.icon className="size-3.5 shrink-0 text-[var(--coss-brand-fg)]" aria-hidden="true" />{card.label}</div>
+              <span className="block font-mono text-[24px] font-semibold leading-none tracking-tight tabular-nums text-[var(--coss-text)]">
+                {card.value}
+              </span>
+              <span className="truncate text-[12px] text-[var(--coss-muted)]">{card.hint}</span>
             </div>
-          ) : (
-            <div className="flex h-44 items-end gap-1">
-              {summary.hourly.map((point) => (
-                <div key={point.hour} className="group flex min-w-0 flex-1 flex-col items-center justify-end gap-1" title={`${timeLabel(point.hour)} · ${point.calls} 次调用 / ${point.degraded} 降级`}>
-                  <div className="flex w-full flex-col justify-end overflow-hidden rounded-t-sm" style={{ height: `${Math.max(3, ((point.calls + point.degraded) / maxHourly) * 100)}%` }}>
-                    {point.degraded > 0 && <div className="w-full bg-amber-400/80" style={{ height: `${(point.degraded / Math.max(1, point.calls + point.degraded)) * 100}%` }} />}
-                    <div className="w-full flex-1 bg-teal-600/80 transition-colors group-hover:bg-teal-500 dark:bg-teal-400/80" />
-                  </div>
-                  <span className="text-[12px] text-zinc-400">{timeLabel(point.hour).slice(0, 2)}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
+          ))}
+        </div>
 
-        <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07] xl:border-t-0 xl:px-6 xl:pt-0">
-          <h2 className="mb-3 text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">按模型</h2>
+        <section className={cardClass}>
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-[14px] font-semibold text-[var(--coss-text)]">按模型统计 Token</h2>
+            {summary.byModel.length > 0 && <span className="text-xs text-[var(--coss-muted)]">{summary.byModel.length} 个模型</span>}
+          </div>
           {summary.byModel.length === 0 ? (
-            <div className="py-6 text-center text-[12.5px] text-zinc-400">还没有模型调用</div>
+            <div className="py-6 text-center text-[13px] text-[var(--coss-muted)]">还没有模型调用</div>
           ) : (
-            <div className="space-y-2">
-              {summary.byModel.slice(0, 6).map((row) => (
-                <div key={row.modelUid ?? 'unknown'} className="space-y-1">
-                  <div className="flex items-center justify-between gap-2 text-[12px]">
-                    <span className="min-w-0 truncate font-mono text-zinc-700 dark:text-zinc-300">{row.modelUid ?? '未记录'}</span>
-                    <span className="shrink-0 tabular-nums text-zinc-400">{compact(row.totalTokens)} tok · {row.calls} 次</span>
-                  </div>
-                  <div className="h-1.5 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
-                    <div className="h-full rounded-full bg-teal-600/80 dark:bg-teal-400/80" style={{ width: `${Math.max(4, (row.totalTokens / Math.max(1, summary.totalTokens)) * 100)}%` }} />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07] xl:border-t-0 xl:pl-6 xl:pt-0">
-          <h2 className="mb-3 text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">按会话用量</h2>
-          {summary.bySession.length === 0 ? (
-            <div className="py-6 text-center text-[12.5px] text-zinc-400">还没有会话用量记录</div>
-          ) : (
-            <div className="space-y-2">
-              {summary.bySession.slice(0, 6).map((row) => (
-                <div key={row.sessionId ?? 'unknown'} className="space-y-1">
-                  <div className="flex items-center justify-between gap-2 text-[12px]">
-                    <span className="min-w-0 truncate font-mono text-zinc-700 dark:text-zinc-300" title={row.sessionId ?? ''}>{row.sessionId ?? '未归属会话'}</span>
-                    <span className="shrink-0 tabular-nums text-zinc-400">{compact(row.totalTokens)} tok · {row.calls} 次</span>
-                  </div>
-                  <div className="h-1.5 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
-                    <div className="h-full rounded-full bg-teal-600/65 dark:bg-teal-400/65" style={{ width: `${Math.max(4, (row.totalTokens / Math.max(1, summary.totalTokens)) * 100)}%` }} />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      </div>
-
-      <section ref={traceFocusRef} className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">链路明细</h2>
-          <div className="flex items-center gap-1.5">
-            <div className="relative">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3 -translate-y-1/2 text-zinc-400" />
-              <input
-                value={traceQuery}
-                onChange={(event) => setTraceQuery(event.target.value)}
-                onKeyDown={(event) => { if (event.key === 'Enter') void loadTraces(); }}
-                placeholder="搜索会话 / 模型 / 阶段"
-                className="w-56 rounded-lg border border-zinc-200 bg-white py-1.5 pl-7 pr-2 text-[12px] outline-none focus:border-sky-400 dark:border-zinc-800 dark:bg-zinc-900"
-              />
-            </div>
-            <button type="button" onClick={() => void loadTraces()} className="rounded-lg border border-zinc-200 p-1.5 text-zinc-500 hover:bg-zinc-50 dark:border-zinc-800 dark:hover:bg-zinc-900" title="刷新链路">
-              <RefreshCw className={cn('size-3.5', traceLoading && 'animate-spin')} />
-            </button>
-          </div>
-        </div>
-        {traces.length === 0 ? (
-          <p className="py-4 text-[12.5px] text-zinc-400">
-            {summary.enableTrace ? '还没有链路样本，发起一次对话后即可看到阶段耗时' : '链路采样未开启，点右上角「开启链路采样」后产生新样本'}
-          </p>
-        ) : (
-          <div className="space-y-2">
-            {traces.map((trace) => {
-              const open = expanded === trace.id;
-              const totalMs = trace.usage?.totalMs ?? trace.stages.reduce((sum, stage) => sum + (stage.ms || 0), 0);
-              return (
-                <div key={trace.id} className="overflow-hidden rounded-xl border border-zinc-200/80 dark:border-zinc-800/80">
-                  <button type="button" onClick={() => setExpanded(open ? null : trace.id)} className="flex w-full items-center gap-2 px-3 py-2 text-left text-[12px] hover:bg-zinc-50 dark:hover:bg-zinc-900/60">
-                    {open ? <ChevronDown className="size-3.5 text-zinc-400" /> : <ChevronRight className="size-3.5 text-zinc-400" />}
-                    <span className="min-w-0 flex-1 truncate font-mono text-zinc-700 dark:text-zinc-300">{trace.sessionId || trace.id}</span>
-                    <span className="shrink-0 rounded bg-zinc-100 px-1.5 py-0.5 text-[12px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">{trace.route ?? 'chat'}</span>
-                    <span className="shrink-0 text-zinc-400">{totalMs}ms</span>
-                    <span className="shrink-0 text-zinc-400">{compact((trace.usage?.promptTokens ?? 0) + (trace.usage?.completionTokens ?? 0))} tok</span>
-                  </button>
-                  {open && (
-                    <div className="grid gap-3 border-t border-zinc-100 bg-zinc-50/50 px-3 py-3 text-[12px] dark:border-zinc-800 dark:bg-zinc-950/40 md:grid-cols-[1.2fr_1fr]">
-                      <div className="space-y-1.5">
-                        <div className="text-[12px] font-medium text-zinc-500 dark:text-zinc-400">阶段时间线</div>
-                        {trace.stages.map((stage, index) => (
-                          <div key={`${stage.name}-${index}`} className="flex items-center gap-2">
-                            <span className="w-28 shrink-0 truncate font-mono text-zinc-600 dark:text-zinc-300">{stage.name}</span>
-                            <div className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-zinc-200/70 dark:bg-zinc-800">
-                              <div className="h-full rounded-full bg-teal-600/75 dark:bg-teal-400/75" style={{ width: `${Math.max(2, (stage.ms / Math.max(1, totalMs)) * 100)}%` }} />
-                            </div>
-                            <span className="w-12 shrink-0 text-right text-zinc-400">{stage.ms}ms</span>
-                          </div>
-                        ))}
-                      </div>
-                      <div className="space-y-1 text-[12px] text-zinc-500 dark:text-zinc-400">
-                        <div>模型：<span className="font-mono">{trace.usage?.modelUid ?? '—'}</span></div>
-                        <div>缓存：{compact(trace.usage?.cachedTokens ?? 0)} / 输入 {compact(trace.usage?.promptTokens ?? 0)}</div>
-                        <div>工具：{(trace.mountedTools ?? []).join('、') || '—'}</div>
-                        {trace.contextSlots && Object.keys(trace.contextSlots).length > 0 && (
-                          <div className="max-h-28 space-y-0.5 overflow-y-auto rounded-lg bg-white/70 p-2 dark:bg-zinc-900/60">
-                            {Object.entries(trace.contextSlots).map(([slot, value]) => (
-                              <div key={slot}><span className="font-mono text-zinc-400">{slot}:</span> {String(value).slice(0, 160)}</div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
+            <div className="divide-y divide-[var(--coss-border)]">
+              {visibleModels.map((row) => {
+                const tokenShare = Math.max(0, Math.min(100, (row.totalTokens / Math.max(1, summary.totalTokens)) * 100));
+                return (
+                  <div key={row.modelUid ?? 'unknown'} className="space-y-1.5 py-3 first:pt-0" title={row.modelUid ?? '未记录'}>
+                    <div className="flex items-center justify-between gap-2 text-[13px]">
+                      <span className="min-w-0 truncate font-mono text-[var(--coss-text)]">{row.modelUid ?? '未记录'}</span>
+                      <span className="flex shrink-0 items-baseline gap-2 tabular-nums"><strong className="text-[var(--coss-text)]" title={row.totalTokens.toLocaleString('zh-CN')}>{compact(row.totalTokens)}</strong><span className="text-xs text-[var(--coss-muted)]">{row.calls} 次</span></span>
                     </div>
-                  )}
+                    <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-xs text-[var(--coss-muted)]">
+                      <span>输入 {compact(row.promptTokens)}（含缓存命中 {compact(row.cachedTokens)}） · 输出 {compact(row.completionTokens)}</span>
+                    </div>
+                    <div
+                      className="h-1.5 overflow-hidden rounded-full bg-[var(--coss-surface-subtle)]"
+                      role="img"
+                      aria-label={`${row.modelUid ?? '未记录'}占总用量的 ${tokenShare.toFixed(1)}%`}
+                    >
+                      <div className="h-full rounded-full bg-[var(--coss-brand)]" style={{ width: `${tokenShare}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+              {summary.byModel.length > 6 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllModels((current) => !current)}
+                  className="flex min-h-10 w-full cursor-pointer items-center justify-center gap-1 text-[13px] text-[var(--coss-brand-fg)] hover:bg-[var(--coss-brand-soft)] focus-visible:outline-2 focus-visible:outline-[var(--coss-ring)]"
+                  aria-expanded={showAllModels}
+                >
+                  {showAllModels ? <ChevronDown className="size-3.5 rotate-180" /> : <ChevronDown className="size-3.5" />}
+                  {showAllModels ? '收起模型' : `查看全部（另有 ${summary.byModel.length - visibleModels.length} 个）`}
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+
+        <div className="grid items-stretch gap-4 xl:grid-cols-[minmax(0,1.75fr)_minmax(0,1fr)]">
+          <section className={cn(cardClass, 'flex flex-col')}>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="flex items-center gap-1.5 text-[14px] font-semibold text-[var(--coss-text)]"><Clock3 className="size-3.5 text-[var(--coss-brand-fg)]" />近 24 小时调用趋势</h2>
+              <span className="text-xs text-[var(--coss-muted)]">所选时段失败/降级 {summary.degradedRequests} · {pct(summary.degradedRate)}</span>
+            </div>
+            {!summary.hourly.some((point) => point.calls > 0 || point.degraded > 0) ? (
+              <div className="my-auto flex h-32 items-center justify-center text-[13px] text-[var(--coss-muted)]">
+                还没有调用数据，聊一轮后这里会出现趋势
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-1 gap-2">
+                  <div className="flex flex-col justify-between pb-5 text-right font-mono text-[11px] tabular-nums text-[var(--coss-muted)]" aria-hidden="true">
+                    <span>{maxHourly}</span>
+                    <span>{Math.round(maxHourly / 2)}</span>
+                    <span>0</span>
+                  </div>
+                  <div className="grid h-44 min-w-0 flex-1 grid-cols-[repeat(24,minmax(0,1fr))] gap-0.5 sm:gap-1">
+                    {summary.hourly.map((point, index) => (
+                      <div key={point.hour} className="grid min-w-0 grid-rows-[minmax(0,1fr)_1.25rem]">
+                        <div
+                          className="relative flex min-h-0 items-end justify-center gap-px border-b border-[var(--coss-border)]"
+                          role="img"
+                          aria-label={`${timeLabel(point.hour)} · ${point.calls} 次调用 / ${point.degraded} 失败或降级`}
+                          title={`${timeLabel(point.hour)} · ${point.calls} 次调用 / ${point.degraded} 失败或降级`}
+                        >
+                          <div className="w-full max-w-[14px] rounded-t-sm bg-[var(--coss-brand)]" style={{ height: `${point.calls / maxHourly * 100}%` }} />
+                          {point.degraded > 0 && (
+                            <div
+                              className="absolute bottom-0 right-0 w-[42%] max-w-[7px] rounded-t-sm bg-amber-500 dark:bg-amber-400"
+                              style={{ height: `${Math.max(8, (point.degraded / maxHourly) * 100)}%` }}
+                            />
+                          )}
+                        </div>
+                        {index % 4 === 0 && <span aria-hidden="true" className="pt-1 text-[11.5px] tabular-nums text-[var(--coss-muted)]">{timeLabel(point.hour)}</span>}
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
+                <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--coss-muted)]">
+                  <span className="flex items-center gap-1.5"><span className="size-2 rounded-sm bg-[var(--coss-brand)]" />模型调用</span>
+                  <span className="flex items-center gap-1.5"><span className="size-2 rounded-sm bg-amber-500 dark:bg-amber-400" />失败或降级</span>
+                </div>
+              </>
+            )}
+          </section>
+
+          <section className={cn(cardClass, 'flex flex-col')}>
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <h2 className="text-[14px] font-semibold text-[var(--coss-text)]">按会话用量</h2>
+              {summary.bySession.length > 0 && <span className="text-xs text-[var(--coss-muted)]">前 {Math.min(6, summary.bySession.length)} 活跃</span>}
+            </div>
+            {summary.bySession.length === 0 ? (
+              <div className="my-auto py-6 text-center text-[13px] text-[var(--coss-muted)]">还没有会话用量记录</div>
+            ) : (
+              <div className="space-y-3">
+                {summary.bySession.slice(0, 6).map((row) => (
+                  <div key={row.sessionId ?? 'unknown'} className="space-y-1.5">
+                    <div className="flex items-baseline justify-between gap-2 text-[12px]">
+                      <span className="min-w-0 flex-1 truncate font-mono text-[var(--coss-text)]" title={row.sessionId ?? ''}>{row.sessionId ?? '未归属会话'}</span>
+                      <span className="shrink-0 tabular-nums text-[var(--coss-muted)]">{compact(row.totalTokens)} · {row.calls} 次</span>
+                    </div>
+                    <div className="h-1.5 overflow-hidden rounded-full bg-[var(--coss-surface-subtle)]">
+                      <div className="h-full rounded-full bg-[var(--coss-brand)]/75" style={{ width: `${(row.totalTokens / Math.max(1, summary.totalTokens)) * 100}%` }} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      </div>
     </div>
   );
 }

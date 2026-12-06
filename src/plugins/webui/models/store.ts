@@ -112,17 +112,18 @@ export function writeStoreFiles(dataDir: string, writes: FileWrite[]): void {
       written.push(write.name);
     }
   } catch (err) {
-    for (const name of written) {
+    const failedRestores: StoreFile[] = [];
+    for (const name of written.reverse()) {
       const previousText = previous.get(name);
-      if (previousText !== undefined) {
-        try {
-          fs.writeFileSync(paths[name], previousText, 'utf8');
-        } catch {
-          // 回滚也失败时保留现场，向上抛原始错误。
-        }
+      try {
+        if (previousText === undefined) fs.rmSync(paths[name], { force: true });
+        else fs.writeFileSync(paths[name], previousText, 'utf8');
+      } catch {
+        failedRestores.push(name);
       }
     }
-    fail(500, `Failed to write models store: ${errorMessage(err)}`);
+    const rollbackError = failedRestores.length ? `; rollback failed for ${failedRestores.join(', ')}` : '';
+    fail(500, `Failed to write models store: ${errorMessage(err)}${rollbackError}`);
   }
 }
 

@@ -221,16 +221,16 @@ describe('eval runner (headless, scripted llm, isolated context)', () => {
   });
 
   it('records scenario timeouts as error and keeps the runner usable', async () => {
-    const runner = makeRunner({ timeoutMs: 25 });
+    const runner = makeRunner({ timeoutMs: 2_000 });
 
     const timedOut = await runner.runScenario(makeScenario({
       id: 'tools/slow-01',
       tier: 'tools',
-      setup: { llmScript: [{ toolCalls: [{ name: 'eval_slow', args: { __delayMs: 400 } }] }] },
+      setup: { llmScript: [{ toolCalls: [{ name: 'eval_slow', args: { __delayMs: 3_000 } }] }] },
       expect: { allowedTools: ['eval_slow'] },
     }));
 
-    expect(timedOut.error).toContain('场景执行超时（25ms）');
+    expect(timedOut.error).toContain('场景执行超时（2000ms）');
     expect(timedOut.scenarioId).toBe('tools/slow-01');
     // 超时场景不污染下一个场景（独立 Context 与内存账本）。
     const healthy = await runner.runScenario(makeScenario({

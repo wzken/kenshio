@@ -56,6 +56,9 @@ function atomFromRow(row: Row): AtomRecord {
     meta: parseJson(row.meta, {}) as Record<string, unknown>,
     isActive: Number(row.is_active) === 1,
     ...(row.superseded_at ? { supersededAt: Number(row.superseded_at) } : {}),
+    ...(row.expires_at != null ? { expiresAt: Number(row.expires_at) } : {}),
+    accessCount: Number(row.access_count),
+    ...(row.last_access_at != null ? { lastAccessAt: Number(row.last_access_at) } : {}),
     createdAt: Number(row.created_at),
   };
 }
@@ -143,9 +146,9 @@ function vectorCoverage(
 ): { eligible: number; vectorized: number; pending: number; ratio: number } {
   const eligible = db
     .prepare(
-      "SELECT seq FROM atoms WHERE scope_key = ? AND persona_id IS ? AND is_active = 1 AND length(trim(content)) > 0",
+      "SELECT seq FROM atoms WHERE scope_key = ? AND persona_id IS ? AND is_active = 1 AND (expires_at IS NULL OR expires_at > ?) AND length(trim(content)) > 0",
     )
-    .all(scopeKey, personaId) as Array<{ seq: number | bigint }>;
+    .all(scopeKey, personaId, Date.now()) as Array<{ seq: number | bigint }>;
   if (eligible.length === 0) return { eligible: 0, vectorized: 0, pending: 0, ratio: 0 };
 
   const vectorSeqs = new Set<number>();
@@ -179,10 +182,10 @@ function scopeCounts(db: Database, scopeKey: ScopeKey, personaId: string | null)
   );
   const active = db
     .prepare(
-      `SELECT kind, COUNT(*) AS total, SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) AS active
+      `SELECT kind, COUNT(*) AS total, SUM(CASE WHEN is_active = 1 AND (expires_at IS NULL OR expires_at > ?) THEN 1 ELSE 0 END) AS active
        FROM atoms WHERE scope_key = ? AND persona_id IS ? GROUP BY kind`,
     )
-    .all(scopeKey, personaId) as Array<{ kind: string; total: number; active: number | null }>;
+    .all(Date.now(), scopeKey, personaId) as Array<{ kind: string; total: number; active: number | null }>;
   const byKind = new Map(active.map((row) => [row.kind, row]));
   const kinds: LedgerKindStat[] = (['utterance', 'claim', 'directive'] as const).map((kind) => ({
     kind,
@@ -209,7 +212,7 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
     id?: string; kind: AtomRecord['kind']; scopeKey: ScopeKey; visibility: AtomRecord['visibility'];
     content: string; subjectKey?: string; anchors?: readonly string[]; authorId?: string; authorName?: string;
     adapterId?: string; messageId?: string; enrichedText?: string; mediaSha256?: string;
-    directiveJson?: string; createdAt?: number; meta?: Record<string, unknown>; personaId?: string;
+    directiveJson?: string; createdAt?: number; expiresAt?: number; meta?: Record<string, unknown>; personaId?: string;
   }): AtomRecord {
     if (String(input.scopeKey).startsWith('persona:')) {
       if (input.kind !== 'claim') throw new Error('persona self memory only supports claims');
@@ -222,14 +225,14 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
     const id = input.id ?? `${input.kind}-${randomUUID()}`;
     const info = db.prepare(
       `INSERT INTO atoms (id, kind, scope_key, visibility, adapter_id, content, subject_key, anchors,
-        author_id, author_name, message_id, enriched_text, media_sha256, directive_json, meta, created_at, persona_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        author_id, author_name, message_id, enriched_text, media_sha256, directive_json, meta, created_at, persona_id, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id, input.kind, input.scopeKey, input.visibility, input.adapterId ?? null, input.content,
       input.subjectKey ?? null, normalizeAnchors(input.anchors), input.authorId ?? null,
       input.authorName ?? null, input.messageId ?? null, input.enrichedText ?? null,
       input.mediaSha256 ?? null, input.directiveJson ?? null, JSON.stringify(input.meta ?? {}),
-      input.createdAt ?? Date.now(), input.personaId ?? null,
+      input.createdAt ?? Date.now(), input.personaId ?? null, input.expiresAt ?? null,
     );
     const row = db.prepare('SELECT * FROM atoms WHERE id = ?').get(id) as Row;
     indexAtomFts(db, { seq: Number(info.lastInsertRowid), content: input.content, ...(input.enrichedText ? { enrichedText: input.enrichedText } : {}) });
@@ -295,7 +298,10 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       const conditions = ['scope_key = ?', 'persona_id IS ?'];
       const personaId = options.personaContext?.memoryMode === 'persona' ? options.personaContext.personaId : null;
       const params: unknown[] = [scopeKey, personaId];
-      if (!options.includeInactive) conditions.push('is_active = 1');
+      if (!options.includeInactive) {
+        conditions.push('is_active = 1', '(expires_at IS NULL OR expires_at > ?)');
+        params.push(Date.now());
+      }
       if (options.kinds?.length) {
         conditions.push(`kind IN (${options.kinds.map(() => '?').join(',')})`);
         params.push(...options.kinds);
@@ -321,6 +327,7 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
           subjectKey: target.subjectKey,
           anchors: target.anchors,
           targetAtomId: target.id,
+          ...(target.expiresAt !== undefined ? { expiresAt: target.expiresAt } : {}),
           evidence: input.reason ?? 'manual forget',
           ...(input.now !== undefined ? { createdAt: input.now } : {}),
         });

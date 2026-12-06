@@ -1,0 +1,93 @@
+import type { Context, Distiller, DistillerOptions, ScopeKey } from '../contracts.ts';
+import { createDistiller, pruneDistilledUtterances } from '../ledger/distiller.ts';
+import { createReconciliation } from '../ledger/reconciliation.ts';
+import { registerMemoryDistillCommand } from '../engine/memory-command.ts';
+import { pluginLogger } from '../plugin-kit.ts';
+import { registerMemoryStudio } from '../studio/memory-registration.ts';
+
+export const name = 'memory-distill';
+export const inject = ['storage', 'cognitive', 'llm', 'pipeline'];
+
+export interface MemoryDistillConfig extends Omit<DistillerOptions, 'db' | 'llm' | 'signal'> {
+  distillIntervalMs?: number;
+  pruneIntervalMs?: number;
+  scopesPerRound?: number;
+}
+
+export function apply(ctx: Context, config: MemoryDistillConfig = {}): void {
+  const db = ctx.storage.db;
+  const controller = new AbortController();
+  const signal = controller.signal;
+  const log = pluginLogger(ctx, name);
+  const now = config.now ?? Date.now;
+  const active = new Set<Promise<unknown>>();
+  const timers: Array<ReturnType<typeof setInterval>> = [];
+  const distiller = createDistiller({ ...config, db, llm: ctx.llm, signal });
+  const reconcile = createReconciliation({ ...config, db, llm: ctx.llm, signal, budget: () => distiller.budget() });
+  let scanning = false;
+
+  function track<T>(task: () => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    const pending = task();
+    active.add(pending);
+    void pending.then(() => active.delete(pending), () => active.delete(pending));
+    return pending;
+  }
+
+  const service: Distiller = {
+    budget: () => distiller.budget(),
+    distill: (scopeKey, personaContext) => track(() => distiller.distill(scopeKey, personaContext)),
+  };
+  ctx.provide('distiller', service);
+  registerMemoryDistillCommand(ctx);
+  ctx.inject(['webui'], (child) => registerMemoryStudio(child, 'memory-distill'));
+
+  async function scan(): Promise<void> {
+    if (scanning || signal.aborted) return;
+    scanning = true;
+    try {
+      const scopes = db.prepare(
+        `SELECT scope_key FROM atoms WHERE kind = 'utterance' AND is_active = 1
+         GROUP BY scope_key ORDER BY MAX(seq) DESC LIMIT ?`,
+      ).all(Math.max(1, Math.floor(config.scopesPerRound ?? 20))) as Array<{ scope_key: string }>;
+      for (const row of scopes) {
+        signal.throwIfAborted();
+        try {
+          await service.distill(row.scope_key as ScopeKey);
+        } catch (error) {
+          if (signal.aborted) return;
+          log.warn(`蒸馏失败（${row.scope_key}，下一轮重试）`, error);
+        }
+      }
+    } finally {
+      scanning = false;
+    }
+  }
+
+  function schedule(task: () => Promise<void>, intervalMs: number): void {
+    const timer = setInterval(() => {
+      if (signal.aborted) return;
+      void track(task).catch((error: unknown) => {
+        if (!signal.aborted) log.warn('记忆后台任务失败', error);
+      });
+    }, Math.max(10, intervalMs));
+    timer.unref();
+    timers.push(timer);
+  }
+
+  schedule(scan, config.distillIntervalMs ?? 5 * 60_000);
+  schedule(async () => {
+    signal.throwIfAborted();
+    const count = pruneDistilledUtterances(db, { now: now(), signal });
+    if (count > 0) log.info(`已清理 ${count} 条蒸馏原话索引`);
+    const merged = await reconcile();
+    if (merged > 0) log.info(`已整合 ${merged} 条长期事实`);
+  }, config.pruneIntervalMs ?? 6 * 60 * 60_000);
+
+  ctx.effect(() => async () => {
+    controller.abort(new Error('memory-distill unloaded'));
+    for (const timer of timers) clearInterval(timer);
+    timers.length = 0;
+    await Promise.allSettled([...active]);
+  });
+}

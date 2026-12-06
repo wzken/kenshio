@@ -23,7 +23,7 @@ import {
 import { formatScopeKey } from '../../lib/humanize';
 import { friendlyError } from '../../lib/ui-errors';
 import type { ScopeSelection } from '../../lib/use-scope-selection';
-import { useToast, InlineToast } from '../../lib/use-toast';
+import { emitToast as showToast } from '../../lib/use-toast';
 import { Select } from '../../components/ui/coss';
 
 const OUTCOME_LABELS: Record<string, string> = {
@@ -211,7 +211,6 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
   const [traceLoading, setTraceLoading] = React.useState(false);
   const [forking, setForking] = React.useState(false);
   const [error, setError] = React.useState('');
-  const { toast, showToast } = useToast();
 
   React.useEffect(() => {
     let cancelled = false;
@@ -717,7 +716,6 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
           </div>
         )}
       </aside>
-      <InlineToast toast={toast} />
     </section>
   );
 }

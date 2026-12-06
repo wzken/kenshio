@@ -83,13 +83,10 @@ export const SYSTEM_NAV_ITEM = {
 export interface SubTabSpec {
   id: string;
   label: string;
-  /** 若过渡期仍复用原插件扩展页 iframe，指定对应的内置插件名；迁移成原生 React 组件后置空即可 */
-  legacyExtPlugin?: string;
 }
 
 /**
  * 每个一级工作台内部的二级 Tab 映射表。
- * 过渡期支持“原生 React 组件 + 旧扩展页 iframe”混排，便于分三步渐进迁移而不破坏现有功能。
  */
 export const WORKSPACE_SUB_TABS: Record<PrimaryNavId, readonly SubTabSpec[]> = {
   overview: [
@@ -131,6 +128,7 @@ export const WORKSPACE_SUB_TABS: Record<PrimaryNavId, readonly SubTabSpec[]> = {
   ],
   system: [
     { id: 'general', label: '常规与网络' },      // 时区、代理、镜像、缓存上限
+    { id: 'appearance', label: '外观与主题' },   // 20 套氛围色谱、亮暗双模、背景微纹理与实时演示
     { id: 'security', label: '安全与 2FA' },
     { id: 'maintenance', label: '备份与诊断' },
   ],

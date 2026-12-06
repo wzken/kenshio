@@ -1,5 +1,6 @@
 import type { Database } from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
+import { quoteFtsTerms, segmentText } from './fts-tokenizer.ts';
 import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
 
 /**
@@ -229,35 +230,10 @@ export function ensureVectorIndex(options: VectorIndexOptions): VectorIndexStatu
 
 // ---------- FTS5：分词与索引 ----------
 
-const ZH_STOPWORDS = new Set([
-  '的', '了', '吗', '呢', '啊', '吧', '呀', '哦', '嘛', '哈',
-  '在', '是', '我', '你', '他', '她', '它', '这', '那', '有',
-  '就', '都', '也', '很', '和', '与', '着', '过', '把', '被',
-  '给', '到', '说', '去', '来', '个', '不', '没', '太',
-]);
-
-const wordSegmenter = new Intl.Segmenter('zh', { granularity: 'word' });
-const ASCII_RE = /^[\x00-\x7F]*$/;
-const ASCII_TOKEN_RE = /[a-z0-9]+/gi;
-
 /** 中文/混合文本预分词：返回空格连接的小写词元，供 FTS5 索引与 MATCH 查询共用。 */
 export function segmentForFts(text: string): string {
-  if (!text || !text.trim()) return '';
-
-  if (ASCII_RE.test(text)) {
-    const tokens = text.toLowerCase().match(ASCII_TOKEN_RE);
-    return tokens ? tokens.join(' ') : '';
-  }
-
-  const tokens: string[] = [];
-  for (const part of wordSegmenter.segment(text)) {
-    if (!part.isWordLike) continue;
-    const token = part.segment.trim().toLowerCase();
-    if (!token) continue;
-    if (token.length === 1 && ZH_STOPWORDS.has(token)) continue;
-    tokens.push(token);
-  }
-  return mergeHanRuns(tokens).join(' ');
+  const segmented = segmentText(text);
+  return segmented ? mergeHanRuns(segmented.split(' ')).join(' ') : '';
 }
 
 /**
@@ -293,11 +269,7 @@ function mergeHanRuns(tokens: readonly string[]): string[] {
 
 /** 由用户查询构造安全的 FTS5 MATCH 表达式（OR 组合、双引号转义）。 */
 export function buildFtsQuery(text: string): string {
-  const segmented = segmentForFts(text);
-  if (!segmented) return '';
-  const unique = [...new Set(segmented.split(/\s+/).filter(Boolean))].slice(0, 24);
-  if (unique.length === 0) return '';
-  return unique.map((token) => `"${token.replace(/"/g, '""')}"`).join(' OR ');
+  return quoteFtsTerms(segmentForFts(text));
 }
 
 /** 写入/更新一条原子的 FTS 索引行（rowid = seq）。 */

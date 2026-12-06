@@ -6,6 +6,7 @@ import { Context, Service } from '../src/contracts.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import * as webuiPlugin from '../src/plugins/webui/index.ts';
+import * as pluginManagerPlugin from '../src/plugins/webui/plugin-manager.ts';
 
 /**
  * 细粒度模型 API 的真实 WebUI 上下文测试（鉴权 + 同源 + 落盘）。
@@ -75,21 +76,18 @@ describe('webui fine-grained models API', () => {
     });
 
     let port = 0;
-    const ready = new Promise<void>((resolve) => {
-      void ctx.plugin(webuiPlugin, {
-        rootDir: tempRoot,
-        dataDir,
-        host: '127.0.0.1',
-        port: 0,
-        password,
-        onListening: (p) => {
-          port = p;
-          resolve();
-        },
-      });
-    });
     cleanups.push(() => ctx.root.fiber.dispose());
-    await ready;
+    await ctx.plugin(pluginManagerPlugin, { rootDir: tempRoot, dataDir });
+    await ctx.plugin(webuiPlugin, {
+      rootDir: tempRoot,
+      dataDir,
+      host: '127.0.0.1',
+      port: 0,
+      password,
+      onListening: (p) => {
+        port = p;
+      },
+    });
     return { dataDir, baseUrl: `http://127.0.0.1:${port}`, reloadCalls: () => reloadCalls };
   }
 

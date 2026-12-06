@@ -8,6 +8,7 @@ import {
   type LiveHarness,
 } from './live-harness.ts';
 import { tableExists } from '../ledger/ledger-test-utils.ts';
+import { registerMemoryRecallCommand, registerMemoryDistillCommand } from '../../src/engine/memory-command.ts';
 
 /**
  * v2.1 `/记忆` 0-token 控制面活体闭环：
@@ -21,6 +22,8 @@ describe('LIVE /记忆 kernel command', () => {
 
   async function harness(options: Parameters<typeof createLiveHarness>[0] = {}): Promise<LiveHarness> {
     const h = await createLiveHarness({ admins: ['admin-1'], ...options });
+    registerMemoryRecallCommand(h.ctx);
+    registerMemoryDistillCommand(h.ctx);
     cleanups.push(() => h.close());
     return h;
   }

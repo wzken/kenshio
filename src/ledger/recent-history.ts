@@ -1,0 +1,145 @@
+import type { Database } from 'better-sqlite3';
+import type { RecentHistoryService, RecentHistoryWindow, WorkingMemoryInput, WorkingMemoryOptions } from '../contracts.ts';
+import { createPrivacyWall } from './privacy.ts';
+
+const PRIVATE_DEFAULTS = { activeLimit: 24, observeLimit: 8, recentCharBudget: 8000 };
+const GROUP_DEFAULTS = { activeLimit: 16, observeLimit: 10, recentCharBudget: 6000 };
+const MIN_OBSERVE = 5;
+const MAX_OBSERVE = 10;
+/** Advance the oldest boundary in batches to keep the history prefix stable. */
+const WINDOW_EVICT_RATIO = 0.3;
+
+interface AtomWindowRow {
+  seq: number;
+  content: string;
+  author_id: string | null;
+  author_name: string | null;
+  enriched_text: string | null;
+  source: string | null;
+}
+
+interface WindowRow extends AtomWindowRow {
+  observed: boolean;
+}
+
+function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
+  const raw = Number.isFinite(value) ? Math.floor(value as number) : fallback;
+  return Math.max(min, Math.min(max, raw));
+}
+
+function segment(index: 2, name: 'recent_window', text: string) {
+  return { index, name, text, chars: text.length };
+}
+
+/** Read recent conversation independently of long-term indexing and distillation. */
+export function createRecentHistoryService(
+  db: Database,
+  options: Omit<WorkingMemoryOptions, 'recentHistory'> = {},
+): RecentHistoryService {
+  const privacy = createPrivacyWall(db);
+  const windowFloors = new Map<string, number>();
+
+  function buildWindow(input: WorkingMemoryInput, currentSeq: number): RecentHistoryWindow {
+    const defaults = input.viewer.chatType === 'private' ? PRIVATE_DEFAULTS : GROUP_DEFAULTS;
+    const activeLimit = clampInt(input.activeLimit, clampInt(options.activeLimit, defaults.activeLimit, 1, 200), 1, 200);
+    const observeLimit = clampInt(input.observeLimit,
+      clampInt(options.observeLimit, defaults.observeLimit, MIN_OBSERVE, MAX_OBSERVE), MIN_OBSERVE, MAX_OBSERVE);
+    const budget = clampInt(input.recentCharBudget,
+      clampInt(options.recentCharBudget, defaults.recentCharBudget, 0, 200_000), 0, 200_000);
+    const header = '### 近期现场窗';
+    if (budget <= header.length) {
+      return { ...segment(2, 'recent_window', header.slice(0, budget)), activeCount: 0, observeCount: 0 };
+    }
+    const clause = privacy.clause(input.viewer, 'a', { personaContext: input.personaContext });
+    const windowKey = JSON.stringify([input.scopeKey, input.personaContext?.memoryMode === 'persona'
+      ? input.personaContext.personaId : null]);
+    const cachedFloor = windowFloors.get(windowKey);
+    // Replay/Fork 可能回溯历史 currentSeq：仅当 floor < currentSeq 时生效，避免静默清空窗口。
+    const floor = cachedFloor !== undefined && cachedFloor < currentSeq ? cachedFloor : undefined;
+    const floorSql = floor === undefined ? '' : ' AND a.seq > ?';
+    const baseSql = `SELECT a.seq, a.content, a.author_id, a.author_name, a.enriched_text,
+        CASE WHEN json_valid(a.meta) THEN json_extract(a.meta, '$.source') END AS source
+      FROM atoms a
+      WHERE a.seq < ? AND a.scope_key = ? AND a.kind = 'utterance'
+        AND ${clause.sql}${floorSql}`;
+    const windowParams = [currentSeq, input.scopeKey, ...clause.params, ...(floor === undefined ? [] : [floor])];
+    const activeQueryLimit = Math.min(200, Math.max(activeLimit + 8, activeLimit * 3));
+
+    const activeRows = db
+      .prepare(
+        `${baseSql}
+         AND COALESCE(CASE WHEN json_valid(a.meta) THEN json_extract(a.meta, '$.observed') END, 0) <> 1
+         ORDER BY a.seq DESC LIMIT ?`,
+      )
+      .all(...windowParams, activeQueryLimit) as AtomWindowRow[];
+    const observedRows = db
+      .prepare(
+        `${baseSql}
+         AND COALESCE(CASE WHEN json_valid(a.meta) THEN json_extract(a.meta, '$.observed') END, 0) = 1
+         ORDER BY a.seq DESC LIMIT ?`,
+      )
+      .all(...windowParams, observeLimit) as AtomWindowRow[];
+
+    let rows: WindowRow[] = [
+      ...activeRows.map((row) => ({ ...row, observed: false })),
+      ...observedRows.map((row) => ({ ...row, observed: true })),
+    ].sort((a, b) => a.seq - b.seq);
+    const linesOf = (inputRows: readonly WindowRow[]): string[] => inputRows.map((row) => {
+      const author = row.source === 'reply.send' ? '助手' : row.author_name ?? row.author_id ?? '群友';
+      const enriched = row.enriched_text ? `\n  富化：${row.enriched_text}` : '';
+      return `[${row.seq}] ${author}: ${row.content}${enriched}`;
+    });
+
+    const allLines = linesOf(rows);
+    // 预计算后缀字符数与活跃条数，消除 O(N^2) 重复格式化与切片。
+    const suffixChars = new Int32Array(rows.length + 1);
+    const suffixActive = new Int32Array(rows.length + 1);
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      suffixChars[i] = suffixChars[i + 1]! + allLines[i]!.length + 1;
+      suffixActive[i] = suffixActive[i + 1]! + (rows[i]!.observed ? 0 : 1);
+    }
+    const fitsFrom = (start: number): boolean => {
+      if (header.length + suffixChars[start]! > budget) return false;
+      return suffixActive[start]! <= activeLimit;
+    };
+
+    // 触顶才批量推进 floor（约 30%），其余轮次顶部字节保持不变。
+    let startIndex = 0;
+    if (!fitsFrom(0) && rows.length > 1) {
+      let evictCount = Math.max(1, Math.ceil(rows.length * WINDOW_EVICT_RATIO));
+      while (evictCount < rows.length && !fitsFrom(evictCount)) evictCount += 1;
+      if (evictCount >= rows.length) evictCount = rows.length - 1;
+      if (cachedFloor === undefined || rows[evictCount - 1]!.seq > cachedFloor) {
+        if (windowFloors.size >= 512 && !windowFloors.has(windowKey)) {
+          const oldest = windowFloors.keys().next().value;
+          if (oldest !== undefined) windowFloors.delete(oldest);
+        }
+        windowFloors.set(windowKey, rows[evictCount - 1]!.seq);
+      }
+      startIndex = evictCount;
+      rows = rows.slice(evictCount);
+    }
+
+    const lines = startIndex > 0 ? allLines.slice(startIndex) : allLines;
+    // 预算仍不足时从最旧裁剪：倒序累加，精确计算换行符避免 off-by-1 误删。
+    const kept: string[] = [];
+    let activeCount = 0;
+    let observeCount = 0;
+    let used = header.length;
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i]!;
+      const remaining = budget - used - 1;
+      if (remaining <= 0 || (line.length > remaining && kept.length > 0)) break;
+      const keptLine = line.slice(0, remaining);
+      used += keptLine.length + 1;
+      kept.push(keptLine);
+      if (rows[i]!.observed) observeCount += 1;
+      else activeCount += 1;
+    }
+    const text = [header, ...kept.reverse()].join('\n');
+    return { ...segment(2, 'recent_window', text), activeCount, observeCount };
+  }
+
+
+  return { buildWindow, maxObserve: MAX_OBSERVE };
+}

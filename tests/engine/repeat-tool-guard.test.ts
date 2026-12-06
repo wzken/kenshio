@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { canonicalJson } from '../../src/engine/canonical-json.ts';
 import {
   RepeatToolGuard,
-  canonicalJson,
   softLandingReminder,
 } from '../../src/engine/repeat-tool-guard.ts';
 

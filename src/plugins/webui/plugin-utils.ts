@@ -15,9 +15,18 @@ export interface SavedPluginConfig {
 export interface CorePluginMeta {
   name: string;
   schema?: PluginConfigSchema;
+  enabled?: boolean;
   /** 保存后可在当前进程安全替换的配置；缺省表示需要整机重启。 */
   hotReload?: (config: Record<string, unknown>) => void | Promise<void>;
-  getStatus?: () => { status: 'running' } | { status: 'failed'; error: string };
+  getStatus?: () => { status: 'running' | 'disabled' } | { status: 'failed'; error: string };
+}
+
+export interface ConfigActivationResult {
+  reloaded: boolean;
+  requiresRestart: boolean;
+  error?: string;
+  activationFailed?: boolean;
+  restored?: boolean;
 }
 
 export class CoreConfigActivationError extends Error {

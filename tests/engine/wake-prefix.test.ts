@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { executeSlashCommand, parseSlashCommand } from '../../src/engine/slash.ts';
 import {
   matchChatWakePrefix,
   matchCommandPrefix,
@@ -48,12 +47,4 @@ describe('wake prefixes', () => {
     expect(matchChatWakePrefix(' /你好 ', ['/'], ' ')).toEqual({ matched: true, strippedText: '你好' });
   });
 
-  it('retains structured command arguments and skip flags with a custom prefix', async () => {
-    expect(parseSlashCommand('!!demo "two words" --count=2 --ready', ['!', '!!'])).toEqual({
-      name: 'demo', _raw: '"two words" --count=2 --ready', args: { _0: 'two words', count: 2, ready: true },
-    });
-    expect(parseSlashCommand('/demo', ['!'])).toBeUndefined();
-    await expect(executeSlashCommand('!demo', { demo: () => 'ok' }, ['!']))
-      .resolves.toMatchObject({ result: 'ok', skipMemory: true, skipLlm: true });
-  });
 });

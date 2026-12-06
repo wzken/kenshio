@@ -14,6 +14,7 @@ import type {
   ScopeKey,
 } from '../../src/contracts.ts';
 import { createPlatformManager } from '../../src/runtime/platform-manager.ts';
+import { forallAsync } from '../helpers/property.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
 const NOW = Date.UTC(2026, 0, 1, 0, 0, 0);
@@ -562,6 +563,81 @@ describe('ACCESS-03 入站公共防护', () => {
     });
     expect(oversized.accepted).toBe(true);
     expect(oversized.message?.media).toEqual([]);
+  });
+
+  it('deduplicates concurrent copies while validating remote attachments', async () => {
+    const dns = Promise.withResolvers<string[]>();
+    const received: InboundMessage[] = [];
+    manager = makeManager({
+      resolveHostAddresses: () => dns.promise,
+      onInbound: (message) => { received.push(message); },
+    });
+    manager.registerAdapter(makeAdapter({ id: 'onebot' }));
+    const input = {
+      adapterId: 'onebot',
+      chatType: 'group' as const,
+      targetId: '123',
+      senderId: '5',
+      messageId: 'duplicate-media',
+      media: [{ url: 'https://cdn.example.com/photo.png' }],
+    };
+    const first = manager.ingest(input);
+    const duplicate = manager.ingest(input);
+    dns.resolve(['93.184.216.34']);
+    expect(await first).toMatchObject({ accepted: true });
+    expect(await duplicate).toEqual({ accepted: false, reason: 'duplicate' });
+    expect(received).toHaveLength(1);
+  });
+
+  it('accepts one copy per adapter and chat when message IDs overlap during attachment validation', async () => {
+    await forallAsync('concurrent inbound dedupe per chat', (rng) => ({
+      messageId: rng.string('0123456789', 1, 10),
+      targetId: String(rng.int(1, 1000)),
+      copies: Array.from({ length: 4 }, () => rng.int(2, 6)),
+      order: Array.from({ length: 4 }, () => rng.nextU32()),
+    }), async ({ messageId, targetId, copies, order }) => {
+      const dns = Promise.withResolvers<string[]>();
+      const received: InboundMessage[] = [];
+      const active = makeManager({
+        resolveHostAddresses: () => dns.promise,
+        onInbound: (message) => { received.push(message); },
+      });
+      try {
+        active.registerAdapter(makeAdapter({ id: 'onebot' }));
+        active.registerAdapter(makeAdapter({ id: 'alternate' }));
+        const scopes = [
+          { adapterId: 'onebot', chatType: 'group', targetId },
+          { adapterId: 'onebot', chatType: 'group', targetId: `${targetId}0` },
+          { adapterId: 'onebot', chatType: 'private', targetId },
+          { adapterId: 'alternate', chatType: 'group', targetId },
+        ] as const;
+        const inputs = scopes.map((scope) => ({
+          ...scope, messageId, senderId: '5000', media: [{ url: 'https://cdn.example.com/photo.png' }],
+        }));
+        const pending = inputs.map(() => [] as ReturnType<PlatformManager['ingest']>[]);
+        const sequence = order.map((_, index) => index).sort((a, b) => order[a]! - order[b]!);
+        for (let round = 0; round < Math.max(...copies); round += 1) {
+          for (const index of sequence) {
+            if (round < copies[index]!) pending[index]!.push(active.ingest(inputs[index]!));
+          }
+        }
+        dns.resolve(['93.184.216.34']);
+        for (const group of pending) {
+          const [first, ...duplicates] = await Promise.all(group);
+          expect(first).toMatchObject({ accepted: true });
+          expect(duplicates).toEqual(duplicates.map(() => ({ accepted: false, reason: 'duplicate' })));
+        }
+        for (const input of inputs) {
+          expect(await active.ingest(input)).toEqual({ accepted: false, reason: 'duplicate' });
+        }
+        expect(received.map((message) => message.endpoint).sort()).toEqual(
+          scopes.map((scope) => `${scope.adapterId}:${scope.chatType}:${scope.targetId}`).sort(),
+        );
+      } finally {
+        dns.resolve(['93.184.216.34']);
+        await active.close();
+      }
+    }, { runs: 32 });
   });
 
   it('P3.4: inbound_dedupe 跨 manager 重启恢复 7 天去重', async () => {

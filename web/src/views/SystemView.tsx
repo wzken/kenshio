@@ -29,7 +29,9 @@ import {
   Textarea,
 } from '../components/ui/coss';
 import { api, cn, errorCopy, formatUptime, setAuthToken } from '../lib/utils';
+import { AppearancePanel } from './AppearancePanel';
 import { SecurityMaintenancePanel } from './SecurityMaintenancePanel';
+import type { TextureMode } from '../lib/palettes';
 import type {
   AdminEntry,
   StatusData,
@@ -43,6 +45,12 @@ export interface SystemViewProps {
   onReload: () => Promise<void>;
   showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
   subTab?: string;
+  paletteId?: string;
+  theme?: 'light' | 'dark';
+  textureMode?: TextureMode;
+  onSelectPalette?: (id: string) => void;
+  onToggleTheme?: (next: 'light' | 'dark') => void;
+  onChangeTextureMode?: (mode: TextureMode) => void;
 }
 
 const TIMEZONE_PRESETS = [
@@ -100,6 +108,12 @@ export function SystemView({
   onReload,
   showToast,
   subTab,
+  paletteId = 'low-tide',
+  theme = 'light',
+  textureMode = 'subtle',
+  onSelectPalette,
+  onToggleTheme,
+  onChangeTextureMode,
 }: SystemViewProps) {
   const [draft, setDraft] = React.useState<SystemDraft>(() => buildSystemDraft(systemSettings));
   const [systemDirty, setSystemDirty] = React.useState(false);
@@ -277,6 +291,18 @@ export function SystemView({
     (a) => a.platform.trim() === 'webchat' && a.uid.trim() === 'web-admin',
   );
 
+  if (subTab === 'appearance') {
+    return (
+      <AppearancePanel
+        paletteId={paletteId}
+        theme={theme}
+        textureMode={textureMode}
+        onSelectPalette={(id) => onSelectPalette?.(id)}
+        onToggleTheme={(next) => onToggleTheme?.(next)}
+        onChangeTextureMode={(mode) => onChangeTextureMode?.(mode)}
+      />
+    );
+  }
   if (subTab === 'security') {
     return <SecurityMaintenancePanel section="security" showToast={showToast} />;
   }
@@ -285,12 +311,12 @@ export function SystemView({
   }
 
   return (
-    <div className="space-y-5">
+    <div className="mx-auto max-w-5xl space-y-5 pb-16">
       {/* Header */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div className="space-y-1">
           <div className="flex items-center gap-2">
-            <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-zinc-950 dark:text-zinc-50">
+            <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--coss-text)]">
               系统设置
             </h1>
             {(systemDirty || Boolean(newPassword.trim())) && (
@@ -299,7 +325,7 @@ export function SystemView({
               </Badge>
             )}
           </div>
-          <p className="mt-1 text-[13px] text-zinc-500 dark:text-zinc-400">
+          <p className="mt-1 text-[13px] text-[var(--coss-muted)]">
             时区、缓存、网络代理与管理员安全设置
           </p>
         </div>
@@ -313,10 +339,10 @@ export function SystemView({
       </div>
 
       {/* Card 1: Basic & Storage */}
-      <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
-        <div className="pb-2">
+      <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-5 shadow-[var(--coss-shadow-xs)] space-y-4">
+        <div>
           <CardTitle className="flex items-center gap-2">
-            <Clock className="size-4 text-zinc-500" />
+            <Clock className="size-4 text-[var(--coss-brand-fg)]" />
             基础与存储治理
           </CardTitle>
           <CardDescription>
@@ -326,7 +352,7 @@ export function SystemView({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
           {/* Timezone */}
           <div className="space-y-2">
-            <label className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200" title="配置键：timezone">
+            <label className="text-[13px] font-medium text-[var(--coss-text)]" title="配置键：timezone">
               时间感知时区
             </label>
             <div className="flex flex-wrap gap-1.5">
@@ -340,8 +366,8 @@ export function SystemView({
                     className={cn(
                       'rounded-lg border px-2 py-1 text-[12px] font-medium transition-colors cursor-pointer',
                       active
-                        ? 'border-zinc-900 bg-zinc-900 text-zinc-50 dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-950'
-                        : 'border-zinc-200 bg-zinc-50/70 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400 dark:hover:bg-zinc-800',
+                        ? 'border-[var(--coss-brand)] bg-[var(--coss-brand)] text-[var(--coss-brand-btn-fg)]'
+                        : 'border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] text-[var(--coss-muted)] hover:border-[var(--coss-brand-border)] hover:text-[var(--coss-text)]',
                     )}
                   >
                     {tz.value}
@@ -360,8 +386,8 @@ export function SystemView({
 
           {/* Cache Max MB */}
           <div className="space-y-2">
-            <label className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5" title="配置键：cacheMaxMb">
-              <HardDrive className="size-3.5 text-zinc-400" />
+            <label className="text-[13px] font-medium text-[var(--coss-text)] flex items-center gap-1.5" title="配置键：cacheMaxMb">
+              <HardDrive className="size-3.5 text-[var(--coss-muted)]" />
               缓存体积上限 (MB)
             </label>
             <div className="flex flex-wrap gap-1.5">
@@ -373,8 +399,8 @@ export function SystemView({
                   className={cn(
                     'rounded-lg border px-2 py-1 font-mono text-[12px] transition-colors cursor-pointer',
                     draft.cacheMaxMb === mb
-                      ? 'border-zinc-900 bg-zinc-900 text-zinc-50 dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-950'
-                      : 'border-zinc-200 bg-zinc-50/70 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400 dark:hover:bg-zinc-800',
+                      ? 'border-[var(--coss-brand)] bg-[var(--coss-brand)] text-[var(--coss-brand-btn-fg)]'
+                      : 'border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] text-[var(--coss-muted)] hover:border-[var(--coss-brand-border)] hover:text-[var(--coss-text)]',
                   )}
                 >
                   {mb} MB
@@ -388,9 +414,9 @@ export function SystemView({
               step={32}
               value={draft.cacheMaxMb}
               onChange={(e) => updateDraft('cacheMaxMb', Number(e.target.value))}
-              className="font-mono"
+              className="max-w-xs font-mono"
             />
-            <p className="text-[12px] text-zinc-400">
+            <p className="text-[12px] text-[var(--coss-muted)]">
               超出上限后核心自动按 LRU 清理插件可丢弃缓存文件（最小值 16 MB）
             </p>
           </div>
@@ -398,10 +424,10 @@ export function SystemView({
       </section>
 
       {/* Card 2: Network Mirror */}
-      <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
-        <div className="pb-2">
+      <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-5 shadow-[var(--coss-shadow-xs)] space-y-4">
+        <div>
           <CardTitle className="flex items-center gap-2">
-            <Globe className="size-4 text-zinc-500" />
+            <Globe className="size-4 text-[var(--coss-brand-fg)]" />
             网络与模型镜像
           </CardTitle>
           <CardDescription>
@@ -410,7 +436,7 @@ export function SystemView({
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-1.5">
-            <label className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200" title="配置键：hfMirror">
+            <label className="text-[13px] font-medium text-[var(--coss-text)]" title="配置键：hfMirror">
               HuggingFace 模型镜像
             </label>
             <Input
@@ -422,7 +448,7 @@ export function SystemView({
             />
           </div>
           <div className="space-y-1.5">
-            <label className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200" title="配置键：httpProxy">
+            <label className="text-[13px] font-medium text-[var(--coss-text)]" title="配置键：httpProxy">
               HTTP 代理
             </label>
             <Input
@@ -432,12 +458,12 @@ export function SystemView({
               placeholder="例如 http://127.0.0.1:7890（留空直连）"
               className="font-mono"
             />
-            <p className="text-[12px] text-zinc-400">
+            <p className="text-[12px] text-[var(--coss-muted)]">
               仅支持 http:// 或 https://（不支持 SOCKS）；模型请求与联网搜索共用，保存后立即应用
             </p>
           </div>
           <div className="space-y-1.5 md:col-span-2">
-            <label className="text-[13px] font-medium text-zinc-800 dark:text-zinc-200" title="配置键：noProxy">
+            <label className="text-[13px] font-medium text-[var(--coss-text)]" title="配置键：noProxy">
               不走代理的地址
             </label>
             <Textarea
@@ -452,10 +478,10 @@ export function SystemView({
       </section>
 
       {/* Card 3: Security & Brute-force Protection */}
-      <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
-        <div className="pb-2">
+      <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-5 shadow-[var(--coss-shadow-xs)] space-y-5">
+        <div>
           <CardTitle className="flex items-center gap-2">
-            <Shield className="size-4 text-teal-600 dark:text-teal-400" />
+            <Shield className="size-4 text-[var(--coss-brand-fg)]" />
             控制台安全与登录保护
           </CardTitle>
           <CardDescription>
@@ -463,12 +489,12 @@ export function SystemView({
           </CardDescription>
         </div>
 
-        <div className="space-y-6">
+        <div className="space-y-5">
           {/* Password Change */}
-          <div className="space-y-3 border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
+          <div className="space-y-3 border-t border-[var(--coss-border)] pt-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
-                <KeyRound className="size-3.5 text-zinc-500" />
+              <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--coss-text)]">
+                <KeyRound className="size-3.5 text-[var(--coss-muted)]" />
                 修改控制台管理员密码
               </div>
               <Badge variant={systemSettings.hasPassword ? 'success' : 'secondary'} size="xs">
@@ -478,7 +504,7 @@ export function SystemView({
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div className="space-y-1">
-                <label className="text-[12px] text-zinc-500">新密码（留空则不修改）</label>
+                <label className="text-[12px] text-[var(--coss-muted)]">新密码（留空则不修改）</label>
                 <PasswordInput
                   inputSize="sm"
                   autoComplete="new-password"
@@ -488,7 +514,7 @@ export function SystemView({
                 />
               </div>
               <div className="space-y-1">
-                <label className="text-[12px] text-zinc-500">确认新密码</label>
+                <label className="text-[12px] text-[var(--coss-muted)]">确认新密码</label>
                 <PasswordInput
                   inputSize="sm"
                   autoComplete="new-password"
@@ -505,12 +531,12 @@ export function SystemView({
           </div>
 
           {/* Trust Proxy Headers */}
-          <div className="flex items-start justify-between gap-4 rounded-xl border border-zinc-200/80 px-4 py-3 dark:border-zinc-800">
+          <div className="flex items-start justify-between gap-4 rounded-[12px] bg-[var(--coss-surface-subtle)] px-4 py-3">
             <div className="space-y-0.5">
-              <div className="text-[13px] font-medium text-zinc-900 dark:text-zinc-100" title="配置键：trustProxyHeaders">
+              <div className="text-[13px] font-medium text-[var(--coss-text)]" title="配置键：trustProxyHeaders">
                 信任反向代理来源 IP 头（X-Forwarded-For）
               </div>
-              <p className="text-[12px] text-zinc-500 dark:text-zinc-400">
+              <p className="text-[12px] text-[var(--coss-muted)]">
                 仅在通过 Nginx / Caddy / Cloudflare 等可信代理暴露控制台时开启，用于准确识别访问来源。直连公网时请保持关闭。
               </p>
             </div>
@@ -522,13 +548,13 @@ export function SystemView({
 
           {/* Auth Rate Limit */}
           <div className="space-y-3">
-            <div className="flex items-center gap-2 text-[13px] font-semibold text-zinc-900 dark:text-zinc-100" title="配置键：authRateLimit">
-              <ShieldAlert className="size-3.5 text-zinc-500" />
+            <div className="flex items-center gap-2 text-[13px] font-semibold text-[var(--coss-text)]" title="配置键：authRateLimit">
+              <ShieldAlert className="size-3.5 text-[var(--coss-muted)]" />
               登录防爆破策略
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div className="space-y-1">
-                <label className="text-[12px] text-zinc-500" title="配置键：windowSec">
+                <label className="text-[12px] text-[var(--coss-muted)]" title="配置键：windowSec">
                   统计时间窗口（秒）
                 </label>
                 <Input
@@ -547,13 +573,13 @@ export function SystemView({
                   }}
                   className="font-mono"
                 />
-                <p className="text-[12px] text-zinc-400">
+                <p className="text-[12px] text-[var(--coss-muted)]">
                   约 {Math.round((draft.windowSec / 60) * 10) / 10} 分钟内统计连续失败次数
                 </p>
               </div>
 
               <div className="space-y-1">
-                <label className="text-[12px] text-zinc-500" title="配置键：maxAttempts">
+                <label className="text-[12px] text-[var(--coss-muted)]" title="配置键：maxAttempts">
                   最大允许失败次数
                 </label>
                 <Input
@@ -564,11 +590,11 @@ export function SystemView({
                   onChange={(e) => updateDraft('maxAttempts', Number(e.target.value) || 1)}
                   className="font-mono"
                 />
-                <p className="text-[12px] text-zinc-400">窗口内连续失败达到此次数后暂时锁定</p>
+                <p className="text-[12px] text-[var(--coss-muted)]">窗口内连续失败达到此次数后暂时锁定</p>
               </div>
 
               <div className="space-y-1">
-                <label className="text-[12px] text-zinc-500" title="配置键：blockSec">
+                <label className="text-[12px] text-[var(--coss-muted)]" title="配置键：blockSec">
                   冷却封禁时长（秒）
                 </label>
                 <Input
@@ -579,12 +605,12 @@ export function SystemView({
                   onChange={(e) => updateDraft('blockSec', Number(e.target.value) || 1)}
                   className="font-mono"
                 />
-                <p className="text-[12px] text-zinc-400">触发防爆破限制后的冷却时长</p>
+                <p className="text-[12px] text-[var(--coss-muted)]">触发防爆破限制后的冷却时长</p>
               </div>
             </div>
           </div>
 
-          <div className="flex justify-end pt-2 border-t border-zinc-100 dark:border-zinc-800">
+          <div className="flex justify-end pt-3 border-t border-[var(--coss-border)]">
             <Button variant="default" size="sm" loading={savingSystem} onClick={() => void saveSystem()}>
               <Save className="size-3.5" />
               保存全部系统设置
@@ -594,12 +620,12 @@ export function SystemView({
       </section>
 
       {/* Card 4: Bot Admins Whitelist */}
-      <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
-        <div className="pb-2">
+      <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-5 shadow-[var(--coss-shadow-xs)] space-y-4">
+        <div>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <CardTitle className="flex items-center gap-2">
-                <Users className="size-4 text-zinc-500" />
+                <Users className="size-4 text-[var(--coss-brand-fg)]" />
                 Bot 管理员白名单（data/admins.json）
                 <Badge variant="secondary" size="xs" className="font-mono">
                   {adminsDraft.length}
@@ -668,7 +694,7 @@ export function SystemView({
               return (
                 <div
                   key={idx}
-                  className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 rounded-xl border border-zinc-200/80 bg-zinc-50/50 p-2.5 dark:border-zinc-800 dark:bg-zinc-950/40"
+                  className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 rounded-[10px] bg-[var(--coss-surface-subtle)] p-2.5"
                 >
                   <Select
                     selectSize="sm"
@@ -730,12 +756,12 @@ export function SystemView({
       </section>
 
       {/* Card 5: Core Version & A/B Hot Swap Update */}
-      <section className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
-        <div className="pb-2">
+      <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-5 shadow-[var(--coss-shadow-xs)] space-y-4">
+        <div>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <CardTitle className="flex items-center gap-2">
-                <ArrowUpCircle className="size-4 text-zinc-500" />
+                <ArrowUpCircle className="size-4 text-[var(--coss-brand-fg)]" />
                 版本与更新
               </CardTitle>
               <CardDescription>
@@ -758,26 +784,26 @@ export function SystemView({
 
         <div className="space-y-4">
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
-              <div className="text-[12px] text-zinc-500">当前核心版本</div>
-              <div className="mt-1 font-mono text-sm font-semibold text-zinc-950 dark:text-zinc-50">
+            <div className="rounded-[10px] bg-[var(--coss-surface-subtle)] p-3">
+              <div className="text-[12px] text-[var(--coss-muted)]">当前核心版本</div>
+              <div className="mt-1 font-mono text-sm font-semibold text-[var(--coss-text)]">
                 v{status.version}
               </div>
             </div>
-            <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
-              <div className="text-[12px] text-zinc-500">Node.js 运行时</div>
-              <div className="mt-1 font-mono text-sm font-semibold text-zinc-950 dark:text-zinc-50">
+            <div className="rounded-[10px] bg-[var(--coss-surface-subtle)] p-3">
+              <div className="text-[12px] text-[var(--coss-muted)]">Node.js 运行时</div>
+              <div className="mt-1 font-mono text-sm font-semibold text-[var(--coss-text)]">
                 {status.nodeVersion || '—'}
               </div>
             </div>
-            <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
-              <div className="text-[12px] text-zinc-500">连续在线时长</div>
-              <div className="mt-1 text-sm font-semibold text-zinc-950 dark:text-zinc-50">
+            <div className="rounded-[10px] bg-[var(--coss-surface-subtle)] p-3">
+              <div className="text-[12px] text-[var(--coss-muted)]">连续在线时长</div>
+              <div className="mt-1 text-sm font-semibold text-[var(--coss-text)]">
                 {formatUptime(status.uptimeSec)}
               </div>
             </div>
-            <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3 dark:border-zinc-800 dark:bg-zinc-950/50">
-              <div className="text-[12px] text-zinc-500">运行模式</div>
+            <div className="rounded-[10px] bg-[var(--coss-surface-subtle)] p-3">
+              <div className="text-[12px] text-[var(--coss-muted)]">运行模式</div>
               <div className="mt-1 flex items-center gap-1.5 text-sm font-semibold">
                 {status.safeMode ? (
                   <Badge variant="destructive">安全模式</Badge>
@@ -787,14 +813,13 @@ export function SystemView({
               </div>
             </div>
           </div>
-
         </div>
       </section>
 
       {/* 底部悬浮未保存提醒条 */}
       {(systemDirty || Boolean(newPassword.trim())) && (
-        <div className="fixed bottom-5 left-1/2 z-40 flex w-[min(30rem,calc(100%-2rem))] -translate-x-1/2 items-center justify-between gap-3 rounded-2xl border border-amber-300/80 bg-white/95 px-4 py-2.5 text-[13px] shadow-xl backdrop-blur-xl dark:border-amber-700/60 dark:bg-zinc-950/95">
-          <div className="flex items-center gap-2 text-amber-800 dark:text-amber-300">
+        <div className="fixed bottom-5 left-1/2 z-40 flex w-[min(30rem,calc(100%-2rem))] -translate-x-1/2 items-center justify-between gap-3 rounded-[14px] border border-[var(--coss-border-strong)] bg-[var(--coss-surface)]/95 px-4 py-2.5 text-[13px] shadow-[var(--coss-shadow-md)] backdrop-blur-xl">
+          <div className="flex items-center gap-2 text-[var(--coss-text)]">
             <span className="size-2 animate-pulse rounded-full bg-amber-500" />
             <span className="font-medium">系统设置尚未保存</span>
           </div>

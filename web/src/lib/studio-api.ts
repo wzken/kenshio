@@ -4,6 +4,7 @@ export interface StudioScope { scopeKey: string; atoms: number; lastAt: number }
 export interface StudioGraphNode {
   id: string; atomId: string; label: string; kind: string; scopeKey: string;
   visibility: string; seq: number; isActive: boolean; createdAt: number;
+  expiresAt?: number; accessCount?: number;
   entityAnchor?: boolean; hasEdge?: boolean;
   /** 本群解析出的真人名/别名（`subject_key` 命中 `member_aliases` 时）。 */
   subjectName?: string;
@@ -292,7 +293,6 @@ export interface StudioDistillResult {
   claims?: number;
   supersedes?: number;
   relations?: number;
-  coreBlocks?: number;
   tokensUsed?: number;
   budget?: { day: string; limit: number; spent: number; remaining: number };
 }

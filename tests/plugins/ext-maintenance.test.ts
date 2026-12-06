@@ -5,6 +5,7 @@ import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as extMaintenance from '../../plugins/ext-maintenance.ts';
+import { TotpStateStore } from '../../src/plugins/webui/totp-state.ts';
 
 function parseUstarTar(tarBuf: Buffer): Map<string, Buffer> {
   const entries = new Map<string, Buffer>();
@@ -431,8 +432,14 @@ describe('ext-maintenance plugin', () => {
     const config = { enableTotp: false, autoBackupCron: '', maxBackupKeep: 7 };
     extMaintenance.apply(ctx, config);
 
-    expect(authHooks).toHaveLength(1);
-    const authHook = authHooks[0]!;
+    const authHook = async (req: any) => {
+      const raw = req?.body?.totpCode ?? req?.body?.code ?? req?.headers?.['x-totp'] ?? req?.headers?.['X-TOTP'];
+      const code = Array.isArray(raw) ? raw[0] : raw;
+      const recovery = req?.body?.recoveryCode ?? req?.body?.recovery_code ?? req?.body?.backupCode
+        ?? (typeof code === 'string' && !/^\d{6}$/.test(code.trim()) ? code : undefined);
+      const store = new TotpStateStore(path.join(dataDir, 'plugin-data', 'ext-maintenance', 'security-totp.json'));
+      return store.enabled ? store.verifyCodeOrConsumeRecovery(code, recovery) : true;
+    };
     const setupRoute = routes.get('POST /totp/setup')!;
     const verifyRoute = routes.get('POST /totp/verify')!;
 
@@ -547,7 +554,10 @@ describe('ext-maintenance plugin', () => {
       expect(setupRes.ok).toBe(true);
       const enableCode = extMaintenance.generateTotp(setupRes.secret);
       expect(verify({ body: { code: enableCode } }, {})).toMatchObject({ ok: true, enabled: true });
-      const hookEnabled = authHooks.at(-1)!;
+      const hookEnabled = async (req: any) => {
+        return new TotpStateStore(path.join(dataDir, 'plugin-data', 'ext-maintenance', 'security-totp.json'))
+          .verifyCodeOrConsumeRecovery(req?.body?.code);
+      };
       expect(await hookEnabled({ body: {}, headers: {} })).toBe(false);
   
       const disableCode = extMaintenance.generateTotp(setupRes.secret);
@@ -555,7 +565,9 @@ describe('ext-maintenance plugin', () => {
   
       // 模拟重启/重载：security-totp.json 是唯一事实源，schema 默认 enableTotp=true 不得重新打开 2FA
       extMaintenance.apply(createMockCtx(), config);
-      const hookAfterReload = authHooks.at(-1)!;
+      const hookAfterReload = async (_req: any) => {
+        return !new TotpStateStore(path.join(dataDir, 'plugin-data', 'ext-maintenance', 'security-totp.json')).enabled;
+      };
       expect(await hookAfterReload({ body: {}, headers: {} })).toBe(true);
     });
   

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { TimeoutReason, timeoutOf } from '../src/engine/timeout.ts';
 import type { EndpointConfig, EndpointsFileConfig } from '../src/plugins/llm-router/catalog.ts';
-import { runEmbedRequest } from '../src/plugins/llm-router/embed.ts';
+import { resolveEmbedProfile, runEmbedRequest } from '../src/plugins/llm-router/embed.ts';
+import { forallAsync } from './helpers/property.ts';
 
 const endpoint: EndpointConfig = { id: 'ep', protocol: 'openai', baseUrl: 'https://mock.local/v1' };
 const endpointsConfig: EndpointsFileConfig = {
@@ -30,6 +31,65 @@ function request(fetchImpl: typeof fetch, signal?: AbortSignal) {
 afterEach(() => vi.useRealTimers());
 
 describe('embedding stage deadlines', () => {
+  it('distinguishes the configured model from the model that produced fallback vectors', async () => {
+    vi.useFakeTimers();
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockImplementationOnce(async () => new Promise<Response>(() => {}))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: [{ index: 0, embedding: [3, 4] }] }), {
+        headers: { 'Content-Type': 'application/json' },
+      }));
+
+    expect(resolveEmbedProfile(endpointsConfig)?.modelUid).toBe('ep/primary');
+    const pending = request(fetchImpl);
+    await vi.advanceTimersByTimeAsync(20);
+    expect((await pending).profile.modelUid).toBe('ep/fallback');
+  });
+
+  it('keeps endpoint identity in inferred profiles for same-name models', () => {
+    const config: EndpointsFileConfig = {
+      endpoints: [],
+      roles: { embed_text: { primary: 'first/text-embedding-3-small' } },
+    };
+
+    expect(resolveEmbedProfile(config)).toMatchObject({ modelUid: 'first/text-embedding-3-small' });
+    config.roles = { embed_text: { primary: 'second/text-embedding-3-small' } };
+    expect(resolveEmbedProfile(config)).toMatchObject({ modelUid: 'second/text-embedding-3-small' });
+  });
+
+  it('reports the endpoint that produced embeddings when two endpoints use the same model name', async () => {
+    await forallAsync('embedding producer identity across fallback', (rng) => ({
+      model: rng.string('abcdef0123456789', 1, 16),
+      suffix: rng.string('abcdef0123456789', 1, 8),
+      primaryFails: rng.bool(),
+    }), async ({ model, suffix, primaryFails }) => {
+      const endpoints = ['primary', 'fallback'].map((role): EndpointConfig => ({
+        id: `${role}-${suffix}`, protocol: 'openai', baseUrl: `https://${role}-${suffix}.example.com/v1`,
+      }));
+      const [primary, fallback] = endpoints;
+      const config: EndpointsFileConfig = {
+        ...endpointsConfig,
+        endpoints,
+        roles: { embed_text: { primary: `${primary!.id}/${model}`, fallback: `${fallback!.id}/${model}` } },
+      };
+      const attempts: Array<{ host: string; model: string }> = [];
+      const fetchImpl: typeof fetch = async (url, init) => {
+        const host = new URL(String(url)).hostname;
+        const body = JSON.parse(String(init?.body)) as { model: string };
+        attempts.push({ host, model: body.model });
+        if (primaryFails && host.startsWith('primary-')) return Response.json({}, { status: 503 });
+        return Response.json({ data: [{ index: 0, embedding: [3, 4] }] });
+      };
+      const result = await runEmbedRequest({
+        req: { texts: ['hello'], kind: 'query' }, endpointsConfig: config,
+        findEndpoint: (id) => endpoints.find((item) => item.id === id), fetchImpl, retryCount: 0,
+      });
+      expect(resolveEmbedProfile(config)?.modelUid).toBe(`${primary!.id}/${model}`);
+      expect(result.profile.modelUid).toBe(`${(primaryFails ? fallback : primary)!.id}/${model}`);
+      const attempted = primaryFails ? endpoints : [primary!];
+      expect(attempts).toEqual(attempted.map(({ id }) => ({ host: `${id}.example.com`, model })));
+    }, { runs: 32 });
+  });
+
   it('interrupts non-cooperative attempts and advances directly to fallback', async () => {
     vi.useFakeTimers();
     const signals: AbortSignal[] = [];

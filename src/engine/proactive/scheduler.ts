@@ -87,7 +87,7 @@ export interface ProactiveSchedulerOptions {
   effects?: EffectDispatcher;
   feedback?: ProactiveFeedback;
   privacy?: PrivacyWall;
-  recall?: Pick<RecallService, 'recall'>;
+  getRecall?: () => Pick<RecallService, 'recall'> | undefined;
   media?: MediaVault;
   platform?: PlatformManager;
   llm?: Pick<LlmService, 'judge' | 'embed' | 'embedProfile'>;
@@ -563,7 +563,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       viewer: viewerOf(scopeKey, at),
       personaContext,
       now: at,
-      ...(options.recall ? { recall: options.recall } : {}),
+      recall: options.getRecall?.(),
       ...(options.llm ? { llm: options.llm } : {}),
     });
   }

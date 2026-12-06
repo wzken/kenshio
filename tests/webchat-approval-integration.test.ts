@@ -3,6 +3,7 @@ import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import * as webchat from '../plugins/ext-webchat/index.ts';
 import * as webui from '../src/plugins/webui/index.ts';
+import * as pluginManagerPlugin from '../src/plugins/webui/plugin-manager.ts';
 import { atomRows, createLiveHarness } from './engine/live-harness.ts';
 
 it('authorizes a waiting WebChat turn through the authenticated route in the same session', async () => {
@@ -16,6 +17,7 @@ it('authorizes a waiting WebChat turn through the authenticated route in the sam
   try {
     let onListening!: (port: number) => void;
     const listening = new Promise<number>((resolve) => { onListening = resolve; });
+    await h.ctx.plugin(pluginManagerPlugin, { rootDir: h.root, dataDir });
     await h.ctx.plugin(webui, { rootDir: h.root, dataDir, host: '127.0.0.1', port: 0, password, onListening });
     const origin = `http://127.0.0.1:${await listening}`;
     await h.ctx.plugin({ name: webchat.name, inject: webchat.inject.required, apply: webchat.apply }, {

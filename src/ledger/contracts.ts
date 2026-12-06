@@ -52,7 +52,11 @@ export interface EndpointParts {
   targetId: string;
 }
 
-/** 检索视角：群聊看本群与 public；私聊看本人 private、public 与授权群。 */
+/**
+ * 检索数据视角：scopeKey 选择私聊或群聊数据作用域，uid 标识发起检索的用户。
+ * 受信任的跨会话检索中二者可以不同，不能强制 uid 与 scopeKey 的目标一致。
+ * 群聊看本群与 public；私聊看本人 private、public 与有成员别名授权的群共享数据。
+ */
 export interface PrivacyViewer {
   scopeKey: ScopeKey;
   network: string;
@@ -153,6 +157,10 @@ export interface AtomRecord {
   /** 是否存在有效入向 SUPERSEDES 边（由数据库触发器维护）。 */
   isActive: boolean;
   supersededAt?: number;
+  /** Absolute expiration timestamp in milliseconds. Omitted for durable claims. */
+  expiresAt?: number;
+  accessCount?: number;
+  lastAccessAt?: number;
   createdAt: number;
 }
 
@@ -185,6 +193,7 @@ export interface ClaimInput {
   anchors?: readonly string[];
   /** 证据来源原子：写入 DERIVED_FROM 边。 */
   sourceAtomIds?: readonly string[];
+  expiresAt?: number;
   createdAt?: number;
   meta?: Record<string, unknown>;
 }
@@ -229,7 +238,7 @@ export interface LinkInput {
  * 确定性硬更替输入：新 Claim 与候选同 `scopeKey` / `visibility` / `subjectKey`，
  * 且剔除主体词、停用词与纯数字后**至少共享 1 个锚点词**（交集非空）时写入
  * `new -> old` 的 SUPERSEDES 边。真实更新会引入新词，因此不得使用子集判定。
- * 显式传 `targetAtomId` 表示调用方已完成判定，跳过锚点启发式直接更替。
+ * 显式传 `targetAtomId` 时跳过锚点启发式，目标必须存在、活跃且同分区同主题。
  */
 export interface SupersedeInput {
   scopeKey: ScopeKey;
@@ -241,8 +250,12 @@ export interface SupersedeInput {
   sourceAtomIds?: readonly string[];
   evidence?: string;
   newClaimId?: string;
-  /** 显式指定被更替的 Claim（仍校验 scope/visibility/subject/锚点）。 */
+  meta?: Record<string, unknown>;
+  /** 显式指定被更替的活跃 Claim（校验 scope/visibility/persona/subject）。 */
   targetAtomId?: string;
+  /** 批量显式目标，必须全部活跃且同分区同主题；与 targetAtomId 互斥。 */
+  targetAtomIds?: readonly string[];
+  expiresAt?: number;
   createdAt?: number;
 }
 
@@ -508,11 +521,11 @@ export interface WorkingMemoryInput {
   current: CurrentStimulus;
   /** Segment 3 的尾部自动工作记忆（由 RecallService 产出）。 */
   autoMemory?: string;
-  /** 最近活跃交互条数，默认 12。 */
+  /** 最近活跃交互条数，默认私聊 24、群聊 16。 */
   activeLimit?: number;
-  /** 唤醒前旁听原文条数，默认 8；实现钳制在 5–10。 */
+  /** 唤醒前旁听原文条数，默认私聊 8、群聊 10，实现钳制在 5–10。 */
   observeLimit?: number;
-  /** Segment 2 字符预算（含标题/格式）。 */
+  /** Segment 2 字符预算（含标题/格式），默认私聊 8000、群聊 6000。 */
   recentCharBudget?: number;
   /** 低频 core_blocks 条数上限，默认 4。 */
   coreBlockLimit?: number;
@@ -561,7 +574,11 @@ export interface WorkingMemoryAssembler {
   readonly maxObserve: number;
 }
 
+export interface RecentHistoryWindow extends WorkingMemorySegment { activeCount: number; observeCount: number; }
+export interface RecentHistoryService { readonly maxObserve: number; buildWindow(input: WorkingMemoryInput, currentSeq: number): RecentHistoryWindow; }
+
 export interface WorkingMemoryOptions {
+  recentHistory: RecentHistoryService;
   activeLimit?: number;
   observeLimit?: number;
   recentCharBudget?: number;
@@ -632,6 +649,8 @@ export interface RecallResult {
 
 export interface RecallService {
   recall(query: RecallQuery): RecallResult;
+  recallAsync?(query: RecallQuery, signal: AbortSignal): Promise<RecallResult>;
+  queryEmbedding?(text: string, signal: AbortSignal, timeoutMs?: number): Promise<Float32Array | undefined>;
 }
 
 export interface RecallOptions {
@@ -645,12 +664,14 @@ export interface RecallOptions {
 
 // ---------- 单一云端 Distiller（M2） ----------
 
-export type DistillClaimCategory = 'preference' | 'identity' | 'project_fact' | 'correction';
+export type DistillClaimCategory = 'preference' | 'identity' | 'project_fact' | 'correction' | 'temporary';
 
 export interface DistillClaimDraft {
+  ref: string;
   content: string;
   subjectKey: string;
   category: DistillClaimCategory;
+  expiresAt?: number;
   confidence: number;
   anchors?: readonly string[];
   /** 证据来源 Utterance 的 seq；写入 DERIVED_FROM。 */
@@ -658,32 +679,21 @@ export interface DistillClaimDraft {
 }
 
 export interface DistillRelationDraft {
-  srcAtomId: string;
-  dstAtomId: string;
+  srcRef: string;
+  dstRef: string;
   evidence?: string;
   weight?: number;
 }
 
 export interface DistillSupersedeDraft {
-  content: string;
-  subjectKey: string;
-  anchors?: readonly string[];
-  targetAtomId?: string;
-  sourceSeqs?: readonly number[];
-}
-
-export interface DistillCoreBlockDraft {
-  key: string;
-  label: string;
-  content: string;
-  visibility?: Visibility;
+  srcRef: string;
+  targetAtomId: string;
 }
 
 export interface DistillOutput {
   claims?: readonly DistillClaimDraft[];
   relations?: readonly DistillRelationDraft[];
   supersedes?: readonly DistillSupersedeDraft[];
-  coreBlocks?: readonly DistillCoreBlockDraft[];
 }
 
 export type DistillSkipReason = 'budget' | 'backoff' | 'empty';
@@ -708,7 +718,6 @@ export interface DistillResult {
   claims: number;
   relations: number;
   supersedes: number;
-  coreBlocks: number;
   tokensUsed: number;
   budget: DistillBudgetSnapshot;
 }
@@ -719,6 +728,7 @@ export interface Distiller {
 }
 
 export interface DistillerOptions {
+  timezone?: string | (() => string | undefined);
   db: Database;
   llm: LlmService;
   now?: () => number;
@@ -727,6 +737,5 @@ export interface DistillerOptions {
   model?: ModelSlotValue;
   /** 指数退避基数（默认 60s；1m/2m/4m…）。 */
   backoffBaseMs?: number;
-  /** core_blocks 低频刷新间隔（默认 6h）。 */
-  coreBlockRefreshMs?: number;
+  signal?: AbortSignal;
 }

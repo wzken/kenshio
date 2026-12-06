@@ -138,7 +138,7 @@ describe('PROACT-2.0 配置归一化与硬门控', () => {
     expect(normalized.followUp).toMatchObject({ enabled: true, minSilenceMinutes: 7 });
   });
 
-  it('白名单/开关/安静时段/冷静期/配额均为不可绕过硬门控', () => {
+  it('PROACT-02: 白名单/开关/安静时段/冷静期/配额均为硬门控', () => {
     expect(evaluateProactiveHardGates(config({ enabled: false }), context()).rejectedBy).toBe('disabled');
     expect(evaluateProactiveHardGates(
       config({ enabled: false }),
@@ -233,7 +233,7 @@ describe('PROACT-2.0 反馈闭环', () => {
     while (cleanups.length) cleanups.pop()!();
   });
 
-  it('文本反馈 replied/ignored/hushed，react 不进入忽略统计', () => {
+  it('PROACT-03: 文本反馈 replied/ignored/hushed，react 不进入忽略统计', () => {
     const db = openLedgerDb();
     cleanups.push(() => db.close());
     const feedback = createProactiveFeedback({ db, now: () => NOW, windowMs: 30 * MINUTE });
@@ -358,7 +358,7 @@ describe('PROACT-2.0 调度器', () => {
       .toMatchObject({ status: 'pending', lastError: 'persona_changed', attempts: 1 });
   });
 
-  it('合并同 scope 到期 followup，并按真实投递成功 ack', async () => {
+  it('PROACT-01: 合并同 scope 到期 followup，并按真实投递成功 ack', async () => {
     const { db, deliver, scheduler, submitted } = setup();
     seedFollowup(db, 'f1', NOW - 1000);
     seedFollowup(db, 'f2', NOW - 500);

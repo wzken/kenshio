@@ -7,6 +7,7 @@ import {
   matchRoute,
   normalizeRouteSegments,
   PayloadTooLargeError,
+  readJsonBody,
   readRequestBody,
   readRequestBuffer,
   safeDecodeURIComponent,
@@ -176,6 +177,12 @@ export async function handleExtRoute(
     if (method !== 'GET' && method !== 'HEAD') {
       try {
         if (route.streamUpload && dataDir) {
+          if (route.subPath.startsWith('/api/media/')) {
+            const mime = String(req.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase();
+            if (mime !== 'application/zip' && mime !== 'application/octet-stream') {
+              throw new HttpStatusError(415, 'Content-Type must be application/zip or application/octet-stream');
+            }
+          }
           const limit = route.maxBodyBytes ?? STREAM_UPLOAD_DEFAULT_MAX_BYTES;
           // 先看声明的 Content-Length：明显超限就不必收流、建文件
           const declaredHeader = req.headers['content-length'];
@@ -188,8 +195,10 @@ export async function handleExtRoute(
           fs.mkdirSync(dir, { recursive: true });
           uploadPath = path.join(dir, `upload-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`);
           const bytes = await streamRequestToFile(req, uploadPath, limit);
-          if (bytes === 0) throw new Error('上传内容为空');
+          if (bytes === 0) throw new HttpStatusError(400, '上传内容为空');
           body = { uploadPath, uploadBytes: bytes };
+        } else if (route.subPath.startsWith('/api/media/')) {
+          body = await readJsonBody(req);
         } else {
           const ct = String(req.headers['content-type'] ?? '').toLowerCase();
           const isBinary =

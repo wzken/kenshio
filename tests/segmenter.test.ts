@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import Database from 'better-sqlite3';
 import {
   buildFtsMatchQuery,
   clearSegmentCache,
   rrfFuse,
   segmentText,
 } from '../src/plugins/storage-sqlite/segmenter.ts';
+import { forall } from './helpers/property.ts';
 
 /**
  * 分词器是索引与召回的热路径（每条消息一次、每次召回一次）。
@@ -60,6 +62,30 @@ describe('buildFtsMatchQuery', () => {
     const tokens = q.split(' OR ');
     expect(new Set(tokens).size).toBe(tokens.length);
     expect(tokens.length).toBeLessThanOrEqual(24);
+  });
+
+  it('finds either component of punctuated terms through unicode61 FTS5', () => {
+    const db = new Database(':memory:');
+    try {
+      db.exec("CREATE VIRTUAL TABLE sample USING fts5(content_seg, tokenize='unicode61')");
+      const insert = db.prepare('INSERT INTO sample (content_seg) VALUES (?)');
+      const search = db.prepare('SELECT rowid FROM sample WHERE sample MATCH ? ORDER BY rowid').pluck();
+      forall('fts-compound-components', (rng) => ({
+        left: `a${rng.string('bcdef012345', 2, 14)}`,
+        right: `z${rng.string('uvwxyz6789', 2, 14)}`,
+      }), ({ left, right }) => {
+        for (const separator of ['_', '.', ':', "'", '-', '/']) {
+          const compound = `${left.toUpperCase()}${separator}${right}`;
+          db.exec('DELETE FROM sample');
+          for (const text of [left, right, `prefix${left}${right}suffix`, `${compound} 中文`]) {
+            insert.run(segmentText(text));
+          }
+          expect(search.all(buildFtsMatchQuery(compound)), compound).toEqual([1, 2, 4]);
+        }
+      }, { runs: 16 });
+    } finally {
+      db.close();
+    }
   });
 
   it('returns an empty query for punctuation-only input (no accidental match-all)', () => {

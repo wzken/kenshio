@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CONTRACT_VERSION, Context } from '../src/contracts.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
-import * as webuiPlugin from '../src/plugins/webui/index.ts';
+import * as pluginManagerPlugin from '../src/plugins/webui/plugin-manager.ts';
 import type { PluginManagerServiceImpl } from '../src/plugins/webui/plugin-manager.ts';
 import {
   createPluginSnapshot,
@@ -35,8 +35,6 @@ describe('directory-form plugins (plugins/<id>/index.ts + submodules)', () => {
     const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-dirplugin-'));
     fs.mkdirSync(path.join(rootDir, 'data'), { recursive: true });
     fs.mkdirSync(path.join(rootDir, 'plugins'), { recursive: true });
-    fs.mkdirSync(path.join(rootDir, 'public'), { recursive: true });
-    fs.writeFileSync(path.join(rootDir, 'public', 'index.html'), '<html></html>', 'utf8');
     // 模拟生产根目录布局：插件里 `../../src/contracts.ts` 必须能解析到根下的 src/
     // （同时链一份 node_modules，让 contracts.ts 自己的依赖也能解析）
     fs.symlinkSync(path.join(REPO_ROOT, 'src'), path.join(rootDir, 'src'), 'dir');
@@ -50,12 +48,8 @@ describe('directory-form plugins (plugins/<id>/index.ts + submodules)', () => {
       registerSignalHandlers: false,
     });
     await ctx.plugin(pipelinePlugin, {});
-    await ctx.plugin(webuiPlugin, {
-      rootDir,
-      dataDir: path.join(rootDir, 'data'),
-      listen: false,
-    });
     cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pluginManagerPlugin, { rootDir, dataDir: path.join(rootDir, 'data') });
     return { ctx, rootDir, pluginsDir: path.join(rootDir, 'plugins') };
   }
 
@@ -364,9 +358,11 @@ describe('directory-form plugins (plugins/<id>/index.ts + submodules)', () => {
     const manager = ctx.pluginManager as PluginManagerServiceImpl;
     await manager.loadAllUserPlugins();
 
-    await expect(manager.savePluginConfig(file, { value: 'invalid' })).rejects.toThrow('invalid demo config');
+    await expect(manager.savePluginConfig(file, { value: 'invalid' })).resolves.toMatchObject({
+      reloaded: false, activationFailed: true, restored: true, error: expect.stringContaining('invalid demo config'),
+    });
     expect(manager.listDetailed().find((plugin) => plugin.file === file)).toMatchObject({
-      status: 'running', error: expect.stringContaining('invalid demo config'),
+      status: 'running', error: expect.stringContaining('invalid demo config'), config: { value: 'invalid' },
     });
     expect(await ctx.pipeline.invokeTool('ext_config_demo_marker', {})).toBe('working');
   });

@@ -22,15 +22,10 @@
 | [`architecture/webui.md`](./architecture/webui.md) | Studio 一级控制台、扩展页沙箱与 `ctx.approval`（§12–§14） |
 | [`architecture/EVAL-SYSTEM.md`](./architecture/EVAL-SYSTEM.md) | 评估体系：80 场景离线基线、影子评估与趋势追踪 |
 | [`architecture/TENANT-SEAMS.md`](./architecture/TENANT-SEAMS.md) | 多租户预留接缝不变量 |
+| [`subsystems/README.md`](./subsystems/README.md) | 核心子系统参考卡片、调用路径、定向验证与语义变更审查入口 |
+| [`templates/semantic-change-review.md`](./templates/semantic-change-review.md) | 记录语义变更的触发条件、前后行为、状态、失败方式和验证证据 |
+| [`changes/2026-12-console-observability-polish.md`](./changes/2026-12-console-observability-polish.md) | 控制台信息层级、模型用量与链路追踪拆分的实际变更及验证记录 |
 | [`ONEBOT_COVERAGE.md`](./ONEBOT_COVERAGE.md) | NapCat 动作覆盖表与 `PlatformManager` / `ext-qq-actions` 分发口径 |
 | [`container.md`](./container.md) | Docker 镜像构建与生产部署 |
 | [`../eval/README.md`](../eval/README.md) | 评估语料规范与基线操作 |
 | [`../models/README.md`](../models/README.md) | 本地向量模型说明 |
-
-## 归档文档（`docs/archive/`）
-
-以下文档已冻结或属于历史阶段调研，仅作背景参考，不再作为现行开发约束：
-
-- [`archive/SELF-EVOLUTION-ARCHITECTURE-V2.md`](./archive/SELF-EVOLUTION-ARCHITECTURE-V2.md)
-- [`archive/SELF-EVOLUTION-IMPLEMENTATION.md`](./archive/SELF-EVOLUTION-IMPLEMENTATION.md)
-- [`archive/ASTRBOT-PROVIDER-PARITY.md`](./archive/ASTRBOT-PROVIDER-PARITY.md)

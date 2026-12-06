@@ -1146,7 +1146,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       closed = true;
       if (timers.heartbeat) clearInterval(timers.heartbeat);
       clients.delete(res);
-      if (!clients.size) sseClients.delete(sessionId);
+      if (!clients.size && sseClients.get(sessionId) === clients) sseClients.delete(sessionId);
+      req.off?.('error', cleanup);
+      res.off?.('close', cleanup);
+      res.off?.('error', cleanup);
       try {
         if (!res.writableEnded) res.end?.();
       } catch {
@@ -1157,9 +1160,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
     const pending = new Promise<void>((resolve) => {
       settle = resolve;
-      req.on?.('close', cleanup);
       req.on?.('error', cleanup);
       res.once?.('error', cleanup);
+      res.once?.('close', cleanup);
     });
 
     // 监听挂上后立即复查：连接早已断开时直接 done，不再等心跳/close 事件。
@@ -1170,21 +1173,27 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
 
     clients.add(res);
-    res.writeHead?.(200, {
-      'Content-Type': 'text/event-stream; charset=utf-8',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-    });
-    const active = activeTurnStates.get(sessionId);
-    res.write?.(sseFrame('ready', {
-      sessionId,
-      ...(active ? { turnId: active.turnId } : {}),
-    }));
-    if (active) {
-      res.write?.(sseFrame('resume', activeTurnPayload(sessionId, active)));
-    } else {
-      res.write?.(sseFrame('state', { sessionId, active: false }));
+    try {
+      res.writeHead?.(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+      });
+      const active = activeTurnStates.get(sessionId);
+      res.write?.(sseFrame('ready', {
+        sessionId,
+        ...(active ? { turnId: active.turnId } : {}),
+      }));
+      if (active) {
+        res.write?.(sseFrame('resume', activeTurnPayload(sessionId, active)));
+      } else {
+        res.write?.(sseFrame('state', { sessionId, active: false }));
+      }
+    } catch (error) {
+      cleanup();
+      throw error;
     }
+    if (closed) return;
 
     // 心跳注释帧防代理/宿主 fetch 空闲超时；对端已消失但 close 未派发时靠心跳自清理。
     timers.heartbeat = setInterval(() => {

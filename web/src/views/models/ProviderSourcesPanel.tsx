@@ -36,7 +36,6 @@ export interface ProviderSourcesPanelProps {
   selectedId: string;
   brandFilter: SourceBrandFilter;
   creatingNew: boolean;
-  loading: boolean;
   deletingId: string | null;
   onBrandFilterChange: (filter: SourceBrandFilter) => void;
   onSelect: (id: string) => void;
@@ -54,7 +53,6 @@ export function ProviderSourcesPanel({
   selectedId,
   brandFilter,
   creatingNew,
-  loading,
   deletingId,
   onBrandFilterChange,
   onSelect,
@@ -152,17 +150,11 @@ export function ProviderSourcesPanel({
           </div>
         )}
 
-        {loading && sources.length === 0 ? (
-          <div className="py-6 text-center text-[12.5px] text-zinc-400">正在加载来源…</div>
-        ) : visible.length === 0 ? (
+        {visible.length === 0 ? (
           <EmptyState
             icon={<Server className="size-5" />}
-            title={sources.length === 0 ? '还没有模型来源' : '这个品牌下暂无来源'}
-            description={
-              sources.length === 0
-                ? '点「新增」从模板开始，填入地址与密钥后即可探测模型'
-                : '切换到「全部」查看所有来源，或新增一个对应品牌的来源'
-            }
+            title="这个品牌下暂无来源"
+            description="切换到「全部」查看所有来源，或新增一个对应品牌的来源。"
             className="px-2 py-6"
           />
         ) : (

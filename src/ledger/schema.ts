@@ -21,7 +21,7 @@ import type { Database } from 'better-sqlite3';
  */
 
 /** 账本结构版本（写入 ledger_meta，用于未来的结构演进；与 CONTRACT_VERSION 独立）。 */
-export const LEDGER_SCHEMA_VERSION = 7;
+export const LEDGER_SCHEMA_VERSION = 8;
 
 /** 必须存在的普通表（不含 FTS5 虚表）。 */
 export const LEDGER_TABLES = [
@@ -91,6 +91,9 @@ const ATOMS_DDL = `
     is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
     superseded_at INTEGER,
     created_at INTEGER NOT NULL,
+    expires_at INTEGER CHECK (expires_at IS NULL OR (kind = 'claim' AND scope_key NOT LIKE 'persona:%' AND typeof(expires_at) = 'integer' AND expires_at > created_at)),
+    access_count INTEGER NOT NULL DEFAULT 0,
+    last_access_at INTEGER,
     CHECK (kind <> 'claim' OR subject_key IS NOT NULL),
     CHECK (kind <> 'directive' OR directive_json IS NOT NULL)
   );
@@ -150,8 +153,8 @@ const TURN_TRACES_DDL = `
 const TRIGGER_DDL: readonly string[] = [
   `
   CREATE TRIGGER IF NOT EXISTS trg_atoms_append_only
-  BEFORE UPDATE OF id, kind, scope_key, visibility, persona_id, adapter_id, content, subject_key, anchors,
-    author_id, author_name, sender_role, message_id, created_at
+  BEFORE UPDATE OF seq, rowid, _rowid_, oid, id, kind, scope_key, visibility, persona_id, adapter_id, content, subject_key, anchors,
+    author_id, author_name, sender_role, message_id, created_at, expires_at
   ON atoms
   BEGIN
     SELECT RAISE(ABORT, 'atoms are append-only: content columns cannot be updated');
@@ -198,6 +201,9 @@ const TRIGGER_DDL: readonly string[] = [
         AND new_atom.persona_id IS old_atom.persona_id
         AND new_atom.subject_key = old_atom.subject_key
         AND new_atom.subject_key IS NOT NULL
+        AND new_atom.seq > old_atom.seq
+        AND new_atom.expires_at IS old_atom.expires_at
+        AND (old_atom.expires_at IS NULL OR old_atom.expires_at > NEW.created_at)
     ) = 0 THEN RAISE(ABORT, 'SUPERSEDES edge must join claims in the same scope/visibility/subject')
     END;
   END;
@@ -369,6 +375,8 @@ export const LEDGER_DDL: readonly string[] = [
   );
   `,
   'CREATE INDEX IF NOT EXISTS idx_atoms_scope_time ON atoms (scope_key, visibility, created_at DESC);',
+  `CREATE INDEX IF NOT EXISTS idx_atoms_wm_observed
+    ON atoms (scope_key, is_active, (COALESCE(CASE WHEN json_valid(meta) THEN json_extract(meta, '$.observed') END, 0) = 1), seq DESC);`,
   'CREATE INDEX IF NOT EXISTS idx_atoms_active_subject ON atoms (scope_key, visibility, subject_key, is_active);',
   'CREATE INDEX IF NOT EXISTS idx_atoms_kind_time ON atoms (kind, created_at DESC);',
   'CREATE INDEX IF NOT EXISTS idx_atoms_media ON atoms (media_sha256);',
@@ -419,6 +427,9 @@ export const LEDGER_DDL: readonly string[] = [
   `,
   'CREATE INDEX IF NOT EXISTS idx_inbound_dedupe_received ON inbound_dedupe (received_at);',
   'CREATE INDEX IF NOT EXISTS idx_effect_outbox_status ON effect_outbox (status, updated_at);',
+  `CREATE INDEX IF NOT EXISTS idx_effect_outbox_transport
+    ON effect_outbox (updated_at)
+    WHERE idempotency_key GLOB 'message.deliver:*';`,
   `CREATE INDEX IF NOT EXISTS idx_atoms_scope_observed
     ON atoms (scope_key, visibility, seq DESC)
     WHERE COALESCE(CASE WHEN json_valid(meta) THEN json_extract(meta, '$.observed') END, 0) = 1;`,
@@ -461,6 +472,9 @@ const ADDITIVE_COLUMNS: readonly { table: string; column: string; ddl: string }[
     ddl: "TEXT NOT NULL DEFAULT 'shared' CHECK (memory_mode IN ('shared', 'persona'))",
   },
   { table: 'atoms', column: 'persona_id', ddl: 'TEXT' },
+  { table: 'atoms', column: 'expires_at', ddl: "INTEGER CHECK (expires_at IS NULL OR (kind = 'claim' AND scope_key NOT LIKE 'persona:%' AND typeof(expires_at) = 'integer' AND expires_at > created_at))" },
+  { table: 'atoms', column: 'access_count', ddl: 'INTEGER NOT NULL DEFAULT 0' },
+  { table: 'atoms', column: 'last_access_at', ddl: 'INTEGER' },
   { table: 'core_blocks', column: 'persona_id', ddl: 'TEXT' },
   {
     table: 'personas',
@@ -559,7 +573,7 @@ export function initLedgerSchema(db: Database, now: number = Date.now()): void {
     db.prepare(
       `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
        VALUES (?, ?, ?)`,
-    ).run(LEDGER_SCHEMA_VERSION, 'global_persona_default', now);
+    ).run(LEDGER_SCHEMA_VERSION, 'claim_lifecycle', now);
     // storage-sqlite 在 ledger 初始化之前就要能拒绝高版本库，因此在它自己的 meta 表同步一份版本。
     try {
       db.prepare(

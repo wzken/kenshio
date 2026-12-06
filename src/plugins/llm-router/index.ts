@@ -440,6 +440,18 @@ export class LlmRouterService extends Service implements LlmService {
     );
   }
 
+  private resolveChatCandidates(task: ChatRequest['task'], model?: string) {
+    const { uids, roleConfig } = resolveRoleCandidates(this.endpointsConfig, task, model);
+    return {
+      uids: uids.filter((uid) => {
+        const parts = splitModelUid(uid);
+        const endpoint = parts && this.findEndpoint(parts.endpointId);
+        return endpoint && endpoint.protocol !== 'builtin' && this.overrides[uid]?.enabled !== false;
+      }),
+      roleConfig,
+    };
+  }
+
   private ensureCatalogEntry(uid: string): ModelCatalogEntry {
     const existing = this.catalog[uid];
     if (existing) return existing;
@@ -471,11 +483,7 @@ export class LlmRouterService extends Service implements LlmService {
     extra: { responseFormatJson?: boolean },
   ): Promise<ChatResult> {
     this.syncConfigFromDisk();
-    const { uids, roleConfig } = resolveRoleCandidates(
-      this.endpointsConfig,
-      req.task,
-      req.model?.uid,
-    );
+    const { uids, roleConfig } = this.resolveChatCandidates(req.task, req.model?.uid);
     if (uids.length === 0) throw new NoModelConfiguredError(req.task);
 
     const streamState = { emittedDelta: false };
@@ -563,7 +571,9 @@ export class LlmRouterService extends Service implements LlmService {
     let providerUid = this.resolveImageCaptionProviderUid(this.defaultImageCaptionProviderId);
     if (!providerUid) {
       try {
-        providerUid = resolveRoleCandidates(this.endpointsConfig, 'vision').uids[0] ?? '';
+        providerUid = this.resolveChatCandidates('vision').uids.find(
+          (uid) => this.getEffectiveMeta(uid).capabilities.vision,
+        ) ?? '';
       } catch {
         providerUid = '';
       }
@@ -660,14 +670,9 @@ export class LlmRouterService extends Service implements LlmService {
 
   resolveModelInfo(task: ChatRequest['task'], model?: string): ModelInfo {
     this.syncConfigFromDisk();
-    const { uids, roleConfig } = resolveRoleCandidates(this.endpointsConfig, task, model);
+    const { uids, roleConfig } = this.resolveChatCandidates(task, model);
     const uid = uids[0];
     if (!uid) throw new NoModelConfiguredError(task);
-    const parts = splitModelUid(uid);
-    if (!parts) throw new Error(`Invalid model uid "${uid}"`);
-    if (!this.findEndpoint(parts.endpointId)) {
-      throw new Error(`Endpoint "${parts.endpointId}" not found or disabled`);
-    }
     const meta = this.getEffectiveMeta(uid);
     const params = mergeModelCallParams(
       meta.entry.defaultParams,
@@ -688,7 +693,7 @@ export class LlmRouterService extends Service implements LlmService {
 
   async judge(req: JudgeRequest): Promise<Record<string, JudgeAnswer>> {
     this.syncConfigFromDisk();
-    const { uids, roleConfig } = resolveRoleCandidates(this.endpointsConfig, 'judge', req.model?.uid);
+    const { uids, roleConfig } = this.resolveChatCandidates('judge', req.model?.uid);
     if (uids.length === 0) throw new NoModelConfiguredError('judge');
 
     // judge 的主/备链可以混排「普通 LLM」与「决策模型」：

@@ -13,6 +13,12 @@ import * as approvalPlugin from '../src/plugins/approval/index.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import * as webuiPlugin from '../src/plugins/webui/index.ts';
+import * as pluginManagerPlugin from '../src/plugins/webui/plugin-manager.ts';
+import * as storagePlugin from '../src/plugins/storage-sqlite/index.ts';
+import * as memoryLedgerPlugin from '../src/plugins/memory-ledger.ts';
+import * as mediaStudioPlugin from '../src/studio/media-registration.ts';
+import { createMediaVault } from '../src/runtime/media-vault.ts';
+import { createPrivacyWall } from '../src/ledger/privacy.ts';
 import type { CorePluginMeta, PluginManagerServiceImpl } from '../src/plugins/webui/plugin-manager.ts';
 import {
   MAX_SESSIONS,
@@ -55,42 +61,39 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
   } = {}) {
     const tempRoot =
       opts.tempRoot ?? fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-webui-'));
+    const dataDir = path.join(tempRoot, 'data');
     if (!opts.tempRoot) cleanups.push(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
-    fs.mkdirSync(path.join(tempRoot, 'data'), { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(path.join(tempRoot, 'plugins', 'ui'), { recursive: true });
     fs.mkdirSync(path.join(tempRoot, 'public'), { recursive: true });
     fs.writeFileSync(path.join(tempRoot, 'public', 'index.html'), '<html><body>Kenshio UI</body></html>', 'utf8');
     if (opts.systemJson) {
-      fs.writeFileSync(path.join(tempRoot, 'data', 'system.json'), JSON.stringify(opts.systemJson), 'utf8');
+      fs.writeFileSync(path.join(dataDir, 'system.json'), JSON.stringify(opts.systemJson), 'utf8');
     }
 
     const ctx = new Context();
     await ctx.plugin(lifecyclePlugin, {
-      dataDir: path.join(tempRoot, 'data'),
+      dataDir,
       safeMode: false,
       registerSignalHandlers: false,
     });
     await ctx.plugin(pipelinePlugin, {});
 
     let port = 0;
-    const ready = new Promise<void>((resolve) => {
-      void ctx.plugin(webuiPlugin, {
-        rootDir: tempRoot,
-        dataDir: path.join(tempRoot, 'data'),
-        host: opts.host ?? '127.0.0.1',
-        port: 0,
-        password: opts.password ?? 'test-pass-123',
-        authDisabled: opts.authDisabled,
-        trustedHosts: opts.trustedHosts,
-        corePlugins: opts.corePlugins,
-        onListening: (p) => {
-          port = p;
-          resolve();
-        },
-      });
-    });
     cleanups.push(() => ctx.root.fiber.dispose());
-    await ready;
+    await ctx.plugin(pluginManagerPlugin, { rootDir: tempRoot, dataDir, corePlugins: opts.corePlugins });
+    await ctx.plugin(webuiPlugin, {
+      rootDir: tempRoot,
+      dataDir,
+      host: opts.host ?? '127.0.0.1',
+      port: 0,
+      password: opts.password ?? 'test-pass-123',
+      authDisabled: opts.authDisabled,
+      trustedHosts: opts.trustedHosts,
+      onListening: (p) => {
+        port = p;
+      },
+    });
     return { ctx, tempRoot, baseUrl: `http://127.0.0.1:${port}` };
   }
 
@@ -108,6 +111,89 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
   function authHeaders(token: string): Record<string, string> {
     return { 'X-Kenshio-Token': token };
   }
+
+  it('mounts ledger pages and cognitive routes only for the provider fiber lifetime', async () => {
+    const { ctx, baseUrl, tempRoot } = await setupWebui();
+    const headers = authHeaders(await loginAsAdmin(baseUrl, 'test-pass-123'));
+    const endpoint = `${baseUrl}/api/cognitive/scopes`;
+    expect((await fetch(endpoint)).status).toBe(401);
+    expect((await fetch(endpoint, { headers })).status).toBe(503);
+    await ctx.plugin(storagePlugin, { dataDir: path.join(tempRoot, 'data') });
+    const ledger = await ctx.plugin(memoryLedgerPlugin);
+    expect((await fetch(endpoint, { headers })).status).toBe(200);
+    const readPages = async () => (await (await fetch(`${baseUrl}/api/status`, { headers })).json()).pages;
+    expect(await readPages()).toEqual(expect.arrayContaining([expect.objectContaining({ pluginName: 'memory-ledger', group: 'cognitive' })]));
+    for (const route of ['recall-sandbox', 'distill']) {
+      const response = await fetch(`${baseUrl}/api/cognitive/${route}`, {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}',
+      });
+      expect(response.status).toBe(404);
+    }
+    await ledger.dispose();
+    expect((await fetch(endpoint, { headers })).status).toBe(503);
+    expect(await readPages()).not.toEqual(expect.arrayContaining([expect.objectContaining({ pluginName: 'memory-ledger' })]));
+  });
+
+  it('mounts and removes media Studio routes and status metadata with the provider fiber', async () => {
+    const { ctx, baseUrl, tempRoot } = await setupWebui();
+    const headers = authHeaders(await loginAsAdmin(baseUrl, 'test-pass-123'));
+    const endpoint = `${baseUrl}/api/media/assets`;
+    expect((await fetch(endpoint, { headers })).status).toBe(404);
+    await ctx.plugin(storagePlugin, { dataDir: path.join(tempRoot, 'data') });
+    await ctx.plugin(memoryLedgerPlugin);
+    const db = ctx.storage.db;
+    ctx.provide('media', createMediaVault({ db, dataDir: path.join(tempRoot, 'data'), privacy: createPrivacyWall(db) }));
+    const studio = await ctx.plugin(mediaStudioPlugin);
+    const readStatus = async () => (await fetch(`${baseUrl}/api/status`, { headers })).json();
+    const assets = await fetch(endpoint, { headers });
+    expect(assets.status, await assets.text()).toBe(200);
+    expect((await readStatus()).pages).toContainEqual(expect.objectContaining({ pluginName: 'media-studio', view: 'media' }));
+    expect((await readStatus()).routeOwners).toContain('media-studio');
+    await studio.dispose();
+    expect((await fetch(endpoint, { headers })).status).toBe(404);
+    expect((await readStatus()).pages).not.toContainEqual(expect.objectContaining({ pluginName: 'media-studio' }));
+    expect((await readStatus()).routeOwners).not.toContain('media-studio');
+  });
+
+  it('reports a saved plugin config separately from failed runtime activation', async () => {
+    const { ctx, tempRoot, baseUrl } = await setupWebui();
+    const file = 'demo-activation.ts';
+    fs.writeFileSync(path.join(tempRoot, 'plugins', file), `
+      export const schema = { title: 'Demo', fields: { value: { type: 'string', label: 'Value', default: 'initial' } } };
+      export function apply(ctx, config) {
+        if (config.value === 'invalid') throw new Error('test activation failure');
+      }
+    `);
+    const manager = ctx.get('pluginManager') as PluginManagerServiceImpl;
+    await manager.reload(file);
+    const token = await loginAsAdmin(baseUrl, 'test-pass-123');
+    const headers = { ...authHeaders(token), 'Content-Type': 'application/json' };
+    const toggle = await fetch(`${baseUrl}/api/plugins/demo-activation/toggle`, {
+      method: 'POST', headers, body: JSON.stringify({ enabled: 'false' }),
+    });
+    expect(toggle.status).toBe(400);
+
+    const response = await fetch(`${baseUrl}/api/configs/plugin:demo-activation`, {
+      method: 'PUT', headers, body: JSON.stringify({ data: { value: 'invalid' } }),
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      ok: false, saved: true, reloaded: false, activationFailed: true, restored: true, data: { value: 'invalid' },
+    });
+    const configsPath = path.join(tempRoot, 'data', 'plugin-configs.json');
+    const rename = fs.renameSync;
+    const failPersistence = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (to === configsPath) throw new Error('test persistence failure');
+      rename(from, to);
+    });
+    try {
+      await expect(manager.savePluginConfig(file, { value: 'new' })).rejects.toThrow('test persistence failure');
+    } finally {
+      failPersistence.mockRestore();
+    }
+    expect(manager.listDetailed()).toContainEqual(expect.objectContaining({ file, status: 'running', config: { value: 'invalid' } }));
+    expect(JSON.parse(fs.readFileSync(configsPath, 'utf8'))).toMatchObject({ 'demo-activation': { config: { value: 'invalid' } } });
+  });
 
   /** 直连 WebuiAuthManager（不经 HTTP）时用的最小请求对象。 */
   function fakeAuthRequest(token?: string): IncomingMessage {
@@ -2043,7 +2129,6 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const page = read('web/src/views/models/ModelsPage.tsx');
     expect(page).toContain('await editor.loadCandidates()');
     expect(page).not.toContain('editor.discoverModels');
-    expect(page).toContain('探测上游列表后点 + 按需添加模型');
 
     const routes = read('src/plugins/webui/models-routes.ts');
     expect(routes).toContain('const result = await previewSourceModels');

@@ -134,7 +134,6 @@ const V1_REMOVED_TESTS = [
   'tests/memory-iris.test.ts',
   'tests/memory-message-archive.test.ts',
   'tests/memory-pattern.test.ts',
-  'tests/memory-profile.test.ts',
   'tests/memory-supersede.test.ts',
   'tests/ext-memory-wiki.test.ts',
   'tests/heuristic-context.test.ts',
@@ -214,34 +213,17 @@ describe('CLEAN-01 v1 清场门禁', () => {
     expect(offenders, offenders.join('; ')).toEqual([]);
   });
 
-  it('CLEAN-01: kernel 完整装配 v2 服务栈且 smoke 冷启退出 0', () => {
+  it('CLEAN-01: kernel 通过 Profile 装配基础、记忆和运行时服务', () => {
     const kernel = fs.readFileSync(path.join(REPO_ROOT, 'src', 'kernel.ts'), 'utf8');
-    const expectedOrder = [
-      'await ctx.plugin(lifecyclePlugin',
-      'await ctx.plugin(storageSqlitePlugin',
-      'await ctx.plugin(llmRouterPlugin',
-      'await ctx.plugin(embedBuiltinPlugin',
-      "ctx.provide('cognitive'",
-      "ctx.provide('platform'",
-      "ctx.provide('media'",
-      "ctx.provide('workingMemory'",
-      "ctx.provide('recall'",
-      "ctx.provide('distiller'",
-      "ctx.provide('graph'",
-      "ctx.provide('actor'",
-      "ctx.provide('proactive'",
-      'await onebot.start(',
-      'await ctx.plugin(webuiPlugin',
-    ];
-    const positions = expectedOrder.map((token) => kernel.indexOf(token));
-    expect(positions.every((position) => position >= 0), `kernel 缺少 v2 装配：${expectedOrder.filter((_, index) => positions[index] < 0).join(', ')}`).toBe(true);
-    expect([...positions].sort((a, b) => a - b), 'kernel v2 装配顺序不符').toEqual(positions);
-    expect(kernel).toContain('governancePlugin');
-    expect(kernel).toContain('studio/http.ts');
-    for (const service of ['cognitive', 'platform', 'media', 'workingMemory', 'recall', 'distiller', 'graph', 'actor', 'proactive']) {
-      expect(kernel, `kernel 未 provide ${service}`).toContain(`ctx.provide('${service}'`);
-    }
+    expect(kernel).toContain('mountFoundationProfile(');
+    expect(kernel).toContain('mountMemoryProfile(');
+    expect(kernel).toContain('mountRuntimeProfile(');
+    expect(kernel).not.toMatch(/\bctx\s*\.\s*(?:plugin|provide)\s*\(/);
+    expect(kernel).not.toMatch(/\bloadAllUserPlugins\s*\(/);
+    expect(kernel).not.toMatch(/from\s+['"]\.\/(?:engine\/pipeline\.ts|plugins\/(?:lifecycle|logging|approval|auth|storage-sqlite|llm-router|embed-builtin)(?:\/|\.ts))/);
+  });
 
+  it('CLEAN-01: 默认 Profile 安全模式冷启退出 0', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-clean-smoke-'));
     try {
       fs.mkdirSync(path.join(root, 'data'), { recursive: true });

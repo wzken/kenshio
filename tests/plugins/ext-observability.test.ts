@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import { Context, type ToolPolicy, type ToolSpec } from '../../src/contracts.ts';
+import { openCompatDatabase } from '../../src/plugins/storage-sqlite/sqlite-driver.ts';
 import * as extObservability from '../../plugins/ext-observability.ts';
 
 async function createTestEnv(
@@ -11,7 +11,7 @@ async function createTestEnv(
   dbPath?: string,
 ) {
   const ctx = new Context();
-  const db = new DatabaseSync(dbPath ?? ':memory:');
+  const { db } = openCompatDatabase(dbPath ?? ':memory:');
   const tools = new Map<string, { spec: ToolSpec; policy?: ToolPolicy }>();
   const routes = new Map<string, (req: any, res: any) => any>();
   const pages: any[] = [];
@@ -66,6 +66,97 @@ async function createTestEnv(
 }
 
 describe('ext-observability plugin', () => {
+  it('supports 30d and safely falls back for invalid range keys', async () => {
+    const { ctx, db, routes } = await createTestEnv({ retentionDays: 30 });
+    try {
+      const currentBucket = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+      const insertUsage = db.prepare(
+        `INSERT INTO usage_metrics (hour_bucket, model_uid, session_id, prompt_tokens, completion_tokens, calls)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      insertUsage.run(currentBucket, 'm-current', 's-current', 120, 30, 1);
+      insertUsage.run(currentBucket - 14 * 86_400_000, 'm-old', 's-old', 900, 100, 2);
+
+      const getSummary = routes.get('GET /summary')!;
+      expect(getSummary({ query: { range: '7d' } }, {}).totalTokens).toBe(150);
+
+      const summary = getSummary({ query: { range: '30d' } }, {});
+      expect(summary).toMatchObject({ range: '30d', totalCalls: 3, totalTokens: 1150 });
+      expect(summary.byModel.map((row: { modelUid: string }) => row.modelUid)).toEqual(['m-old', 'm-current']);
+
+      for (const range of ['invalid', 'toString']) {
+        const invalidRange = getSummary({ query: { range } }, {});
+        expect(invalidRange).toMatchObject({ range: '24h', totalCalls: 1 });
+      }
+    } finally {
+      await ctx.root.fiber.dispose();
+      db.close();
+    }
+  });
+
+  it('counts an exact rolling hour across an hour boundary without backfilling from hourly buckets', async () => {
+    const { ctx, db, routes } = await createTestEnv({ enableTrace: false });
+    const now = Date.parse('2026-12-06T11:20:00.000Z');
+    const cutoff = now - 3_600_000;
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      const emit = (time: number, modelUid: string, promptTokens: number, degraded = false) => {
+        clock.mockReturnValue(time);
+        ctx.emit('llm/usage', {
+          modelUid, task: 'chat', sessionId: modelUid, callerId: 'chat',
+          promptTokens, cachedTokens: 5, completionTokens: 10, latencyMs: 200, ttftMs: 50,
+        });
+        ctx.emit('bot/trace', {
+          sessionId: modelUid,
+          stages: [{ name: 'llm', ms: 200, ...(degraded ? { note: 'upstream timeout' } : {}) }],
+          droppedTools: 0,
+        });
+      };
+      // Simulate a clock correction after a future-dated event was recorded.
+      emit(now + 1, 'future', 600);
+      emit(cutoff - 1, 'expired', 500, true);
+      emit(cutoff, 'model-a', 20, true);
+      emit(now, 'model-b', 40);
+      ctx.emit('bot/trace', {
+        sessionId: 'blocked', stages: [{ name: 'filter', ms: 1, note: 'blocked' }], droppedTools: 0,
+      });
+      clock.mockReturnValue(now);
+
+      const getSummary = routes.get('GET /summary')!;
+      const summary = getSummary({ query: { range: '1h' } }, {});
+      expect(summary).toMatchObject({
+        range: '1h', totalCalls: 2, totalRequests: 3, interceptedRequests: 1, degradedRequests: 1,
+        zeroTokenRate: 0.3333, degradedRate: 0.3333, avgLatencyMs: 200, avgTtftMs: 50,
+        promptTokens: 60, cachedTokens: 10, completionTokens: 20, totalTokens: 80,
+        byModel: [
+          expect.objectContaining({ modelUid: 'model-b', totalTokens: 50 }),
+          expect.objectContaining({ modelUid: 'model-a', totalTokens: 30 }),
+        ],
+        byCaller: [expect.objectContaining({ callerId: 'chat', totalTokens: 80 })],
+      });
+      expect(summary.hourly).toHaveLength(24);
+      expect(getSummary({ query: { range: '24h' } }, {}).totalCalls).toBe(4);
+      clock.mockReturnValue(now + 2);
+      expect(getSummary({ query: { range: '1h' } }, {}).totalTokens).toBe(660);
+    } finally {
+      clock.mockRestore();
+      await ctx.root.fiber.dispose();
+      db.close();
+    }
+  });
+
+  it('throws a safe summary error when the usage query fails', async () => {
+    const { ctx, db, routes } = await createTestEnv();
+    try {
+      db.exec('DROP TABLE usage_metrics');
+      expect(() => routes.get('GET /summary')!({ query: { range: '24h' } }, {}))
+        .toThrow('统计数据读取失败，请查看服务端日志。');
+    } finally {
+      await ctx.root.fiber.dispose();
+      db.close();
+    }
+  });
+
   it('exports standard plugin metadata and aggregates llm/usage into usage_metrics with range & retention', async () => {
     expect(extObservability.name).toBe('ext-observability');
     expect(extObservability.inject).toEqual({ required: ['pipeline', 'webui', 'storage'] });
@@ -152,6 +243,13 @@ describe('ext-observability plugin', () => {
     expect(summary.zeroTokenRate).toBeCloseTo(0.4, 4);
     expect(summary.cacheHitRate).toBeCloseTo(1200 / 1700, 3);
     expect(summary.byModel[0].modelUid).toBe('ep1:deepseek-chat');
+    expect(summary.byModel[0]).toMatchObject({
+      calls: 2,
+      promptTokens: 1500,
+      cachedTokens: 1200,
+      completionTokens: 300,
+      totalTokens: 1800,
+    });
     expect(summary.bySession[0].sessionId).toBe('onebot:group:1001');
     const chatCaller = summary.byCaller.find((item: { callerId?: string }) => item.callerId === 'chat');
     expect(chatCaller).toMatchObject({ calls: 2, promptTokens: 1500, avgTtftMs: 100 });
@@ -433,6 +531,10 @@ describe('ext-observability persistence', () => {
         stages: [{ name: 'observe', ms: 1 }, { name: 'llm', ms: 30 }],
         droppedTools: 1,
       });
+      env1.ctx.emit('llm/usage', {
+        modelUid: 'restart-model', task: 'chat', sessionId: 'llm-1',
+        promptTokens: 100, cachedTokens: 40, completionTokens: 20, latencyMs: 30,
+      });
       const sum1 = env1.routes.get('GET /summary')!({ query: { range: '24h' } }, {});
       expect(sum1.interceptedRequests).toBe(3);
       expect(sum1.totalRequests).toBe(4);
@@ -448,6 +550,8 @@ describe('ext-observability persistence', () => {
         expect(sum2.interceptedRequests).toBe(3);
         expect(sum2.totalRequests).toBe(4);
         expect(sum2.zeroTokenRate).toBeCloseTo(0.75, 4);
+        const recent = env2.routes.get('GET /summary')!({ query: { range: '1h' } }, {});
+        expect(recent).toMatchObject({ range: '1h', interceptedRequests: 3, totalRequests: 4, totalTokens: 120 });
         const traces = env2.routes.get('GET /traces')!({}, {}).traces;
         expect(traces).toHaveLength(4);
         expect(traces[0].sessionId).toBe('llm-1'); // GET /traces 按最新在前

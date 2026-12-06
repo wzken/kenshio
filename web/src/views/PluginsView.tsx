@@ -1,7 +1,7 @@
 import * as React from 'react';
-import { AlertTriangle, Blocks, ChevronDown, ChevronRight, History, RefreshCw, RotateCcw, Save, Search, Settings2 } from 'lucide-react';
-import { Badge, Button, EmptyState, Input, Modal, SchemaForm, Select, Switch } from '../components/ui/coss';
-import { api, errorCopy } from '../lib/utils';
+import { AlertTriangle, Blocks, ChevronDown, ChevronRight, History, MoreHorizontal, RefreshCw, RotateCcw, Save, Search, Settings2 } from 'lucide-react';
+import { Badge, Button, DropdownMenu, EmptyState, Input, Modal, SchemaForm, Select, Switch } from '../components/ui/coss';
+import { api, configActivationFailure, errorCopy, savePluginConfig } from '../lib/utils';
 import { validatePluginConfigDraft } from '../lib/config-validation';
 import { wakePrefixExamples } from '../lib/wake-prefix';
 import { resolveExtensionIcon } from '../navigation';
@@ -214,9 +214,14 @@ export function PluginsView({
     const draft = structuredClone(configDraft);
     setSavingConfig(true);
     try {
-      const result = await api<{ requiresRestart?: boolean }>('POST', `/api/plugins/${encodeURIComponent(target)}/config`, { config: draft });
+      const result = await savePluginConfig('POST', `/api/plugins/${encodeURIComponent(target)}/config`, { config: draft });
       if (request !== configRequest.current) return;
-      await onReload();
+      let refreshFailed = false;
+      try {
+        await onReload();
+      } catch {
+        refreshFailed = true;
+      }
       if (request !== configRequest.current) return;
       configRequest.current += 1;
       setConfigPlugin(null);
@@ -226,7 +231,9 @@ export function PluginsView({
       setConfigLoadError('');
       setConfigLoading(false);
       setSavingConfig(false);
-      showToast(result.requiresRestart ? '核心配置已保存，重启后生效' : '配置已保存并热重载生效', 'success');
+      if (result.activationFailed) showToast(configActivationFailure(result), 'error');
+      else if (refreshFailed) showToast('配置已保存，但控制台刷新失败。请刷新页面确认运行状态。', 'error');
+      else showToast(result.requiresRestart ? '核心配置已保存，重启后生效' : '配置已保存并热重载生效', 'success');
     } catch (error) {
       if (request !== configRequest.current) return;
       showToast(errorCopy('保存配置失败', '请检查填写项后重试', error), 'error');
@@ -281,77 +288,130 @@ export function PluginsView({
   const renderPluginRow = (plugin: PluginItem) => {
     const target = plugin.file || plugin.id;
     const busy = busyKey === target;
+    const statusVariant = plugin.status === 'running' ? 'success' : plugin.status === 'failed' ? 'destructive' : 'outline';
+    const statusLabel = plugin.status === 'running' ? '运行中' : plugin.status === 'failed' ? '加载失败' : '已停用';
     return (
-      <div key={target} className="border-b border-black/[0.06] py-3 last:border-b-0 dark:border-white/[0.06]">
+      <div key={target} className="border-b border-[var(--coss-border)] py-3.5 last:border-b-0">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-[14px] font-medium">{plugin.schema?.title || plugin.name}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[14px] font-medium text-[var(--coss-text)]">{plugin.schema?.title || plugin.name}</span>
+              <Badge variant={statusVariant} size="xs">{statusLabel}</Badge>
               <Badge variant="outline" size="xs">{plugin.isCore ? '系统内置' : '本地'}</Badge>
-              <Badge variant={plugin.status === 'failed' ? 'warning' : 'outline'} size="xs">{plugin.status === 'running' ? '运行中' : plugin.status === 'failed' ? '加载失败' : '已停用'}</Badge>
             </div>
-            <p className="mt-1 truncate font-mono text-[12px] text-zinc-400">{plugin.file || plugin.id}</p>
+            <p className="mt-1 truncate font-mono text-[12px] text-[var(--coss-muted)]">{plugin.file || plugin.id}</p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {plugin.hasPage && <Button variant="ghost" size="xs" onClick={() => onOpenExt(plugin.name)}>打开页面<ChevronRight className="size-3" /></Button>}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {plugin.hasPage && (
+              <Button variant="secondary" size="xs" onClick={() => onOpenExt(plugin.name)}>
+                打开页面
+                <ChevronRight className="size-3" />
+              </Button>
+            )}
             <Button variant="ghost" size="xs" disabled={busy} onClick={() => openConfig(plugin)}>
               <Settings2 className="size-3.5" />
               {plugin.schema ? '参数配置' : '日志级别'}
             </Button>
-            {!plugin.isCore && <>
-              <Button variant="ghost" size="xs" disabled={busy || !plugin.enabled} onClick={() => void operate(plugin, 'reload')}><RefreshCw className="size-3.5" />热重载</Button>
-              <Button variant="ghost" size="xs" disabled={busy} onClick={() => void openSnapshots(plugin)}><History className="size-3.5" />历史快照</Button>
-              <Switch checked={plugin.enabled} disabled={busy} onCheckedChange={(enabled) => void operate(plugin, 'toggle', enabled)} aria-label={`启用 ${plugin.name}`} />
-            </>}
-            {plugin.actions?.map((action) => <Button key={action.id} variant="outline" size="xs" disabled={busy} onClick={() => void runAction(plugin, action)}>{action.label}</Button>)}
+            {plugin.actions?.map((action) => (
+              <Button key={action.id} variant="outline" size="xs" disabled={busy} onClick={() => void runAction(plugin, action)}>
+                {action.label}
+              </Button>
+            ))}
+            {!plugin.isCore && (
+              <>
+                <DropdownMenu
+                  align="end"
+                  trigger={
+                    <Button variant="ghost" size="icon" className="size-8" disabled={busy} aria-label={`${plugin.name} 更多操作`} title="更多操作">
+                      <MoreHorizontal className="size-4" />
+                    </Button>
+                  }
+                  items={[
+                    {
+                      id: 'reload',
+                      label: '热重载插件',
+                      icon: <RefreshCw className="size-3.5" />,
+                      disabled: busy || !plugin.enabled,
+                      onClick: () => void operate(plugin, 'reload'),
+                    },
+                    {
+                      id: 'snapshots',
+                      label: '历史快照与回滚',
+                      icon: <History className="size-3.5" />,
+                      disabled: busy,
+                      onClick: () => void openSnapshots(plugin),
+                    },
+                  ]}
+                />
+                <Switch checked={plugin.enabled} disabled={busy} onCheckedChange={(enabled) => void operate(plugin, 'toggle', enabled)} aria-label={`启用 ${plugin.name}`} />
+              </>
+            )}
           </div>
         </div>
-        {plugin.error && <p className="mt-2 flex items-start gap-2 break-all text-[12px] text-rose-600 dark:text-rose-400"><AlertTriangle className="size-3.5 shrink-0" />{plugin.error}</p>}
+        {plugin.error && (
+          <p className="mt-2 flex items-start gap-2 break-all rounded-lg bg-rose-500/10 px-2.5 py-1.5 text-[12px] text-rose-700 dark:text-rose-300">
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+            {plugin.error}
+          </p>
+        )}
       </div>
     );
   };
 
   return (
-    <div className="space-y-5">
-      <div className="flex items-center justify-between gap-3">
+    <div className="mx-auto max-w-6xl space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="text-[19px] font-semibold text-zinc-950 dark:text-zinc-50">已安装插件</h1>
-          <p className="mt-1 text-[13px] text-zinc-500">管理本地 plugins/ 目录中的业务插件；系统内置模块默认收起在底部。</p>
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--coss-text)]">已安装插件</h1>
+          <p className="mt-1 text-[13px] text-[var(--coss-muted)]">管理本地 plugins/ 目录中的业务插件；系统内置模块默认收起在底部。</p>
         </div>
-        <Button variant="ghost" size="icon" loading={refreshing} onClick={() => void refresh()} title="刷新插件列表">
-          <RefreshCw className="size-4" />
+        <Button variant="outline" size="sm" loading={refreshing} onClick={() => void refresh()}>
+          <RefreshCw className="size-3.5" />
+          刷新
         </Button>
       </div>
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] p-1">
           {([
             ['all', '全部业务'], ['failed', '异常'], ['hasPage', '含独立页'],
           ] as const).map(([value, label]) => (
-            <Button key={value} variant={filter === value ? 'default' : 'ghost'} size="xs" onClick={() => setFilter(value)}>{label}</Button>
+            <button
+              key={value}
+              type="button"
+              aria-pressed={filter === value}
+              onClick={() => setFilter(value)}
+              className={
+                filter === value
+                  ? 'cursor-pointer rounded-lg bg-[var(--coss-surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--coss-brand-fg)] shadow-[var(--coss-shadow-xs)] transition-colors'
+                  : 'cursor-pointer rounded-lg px-3 py-1.5 text-[13px] font-medium text-[var(--coss-muted)] hover:text-[var(--coss-text)] transition-colors'
+              }
+            >
+              {label}
+            </button>
           ))}
         </div>
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
+        <div className="relative w-full sm:w-64">
+          <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-[var(--coss-muted)]" />
           <Input inputSize="sm" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索插件名称或文件名" aria-label="搜索插件" className="pl-8" />
         </div>
       </div>
       {failedPlugins.length > 0 && (
-        <section className="rounded-xl border border-amber-300/70 bg-amber-50/75 px-4 py-3 dark:border-amber-800/70 dark:bg-amber-950/30">
-          <div className="flex items-center gap-2 text-[13px] font-semibold text-amber-900 dark:text-amber-200">
-            <AlertTriangle className="size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+        <section className="rounded-[14px] border border-rose-500/30 bg-rose-50/85 px-4 py-3.5 dark:border-rose-400/25 dark:bg-rose-950/35">
+          <div className="flex items-center gap-2 text-[13px] font-semibold text-rose-900 dark:text-rose-200">
+            <AlertTriangle className="size-4 shrink-0 text-rose-600 dark:text-rose-400" />
             <span>加载失败插件（{failedPlugins.length}）</span>
           </div>
-          <div className="mt-2 divide-y divide-amber-200/70 dark:divide-amber-900/50">
+          <div className="mt-2.5 divide-y divide-rose-200/70 dark:divide-rose-900/50">
             {failedPlugins.map((plugin) => {
               const target = plugin.file || plugin.id;
               return (
                 <div key={target} className="flex flex-wrap items-center justify-between gap-2 py-2 first:pt-0 last:pb-0">
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 text-[13px] font-medium text-amber-950 dark:text-amber-100">
+                    <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium text-rose-950 dark:text-rose-100">
                       <span>{plugin.schema?.title || plugin.name}</span>
-                      <span className="font-mono text-[12px] text-amber-700/80 dark:text-amber-300/80">{target}</span>
+                      <span className="font-mono text-[12px] text-rose-700/80 dark:text-rose-300/80">{target}</span>
                     </div>
-                    {plugin.error && <p className="mt-0.5 break-all text-[12px] text-amber-800 dark:text-amber-300">{plugin.error}</p>}
+                    {plugin.error && <p className="mt-0.5 break-all text-[12px] text-rose-800 dark:text-rose-300">{plugin.error}</p>}
                   </div>
                   {!plugin.isCore && (
                     <Button variant="outline" size="xs" disabled={busyKey === target} onClick={() => void operate(plugin, 'reload')}>
@@ -366,17 +426,28 @@ export function PluginsView({
         </section>
       )}
       {extPages.length > 0 && (
-        <section className="space-y-2">
-          <h2 className="kenshio-section-title">扩展工作台</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 sm:gap-x-10">
+        <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-4 shadow-[var(--coss-shadow-xs)]">
+          <div className="mb-2.5 flex items-center justify-between">
+            <h2 className="kenshio-section-title">独立扩展页快捷入口</h2>
+            <span className="text-[12px] text-[var(--coss-muted)]">{extPages.length} 个页面</span>
+          </div>
+          <div className="flex flex-wrap gap-2">
             {extPages.map((page) => {
               const Icon = resolveExtensionIcon({ ...page, url: '' });
               const owner = plugins.find((plugin) => plugin.name === page.pluginName || plugin.id === page.pluginName);
+              const disabled = owner?.status !== 'running';
               return (
-                <div key={page.pluginName} className="flex items-center justify-between border-b border-black/[0.06] py-2.5 dark:border-white/[0.06]">
-                  <span className="flex items-center gap-2 text-[13px]"><Icon className="size-4" />{page.title}</span>
-                  <Button variant="ghost" size="xs" disabled={owner?.status !== 'running'} onClick={() => onOpenExt(page.pluginName)}>打开<ChevronRight className="size-3.5" /></Button>
-                </div>
+                <button
+                  key={page.pluginName}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => onOpenExt(page.pluginName)}
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] px-3 py-1.5 text-[13px] font-medium text-[var(--coss-text)] transition-colors hover:border-[var(--coss-brand-border)] hover:bg-[var(--coss-brand-soft)] hover:text-[var(--coss-brand-fg)] disabled:pointer-events-none disabled:opacity-45"
+                >
+                  <Icon className="size-3.5 text-[var(--coss-brand-fg)]" />
+                  <span>{page.title}</span>
+                  <ChevronRight className="size-3.5 opacity-60" />
+                </button>
               );
             })}
           </div>
@@ -385,34 +456,34 @@ export function PluginsView({
       {userPlugins.length === 0 ? (
         <EmptyState icon={<Blocks className="size-5" />} title="没有匹配的业务插件" description="调整筛选或搜索词；新增插件请放入本地 plugins/ 目录后刷新。" />
       ) : (
-        <section className="border-y border-black/[0.06] dark:border-white/[0.06]">
+        <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] px-4 shadow-[var(--coss-shadow-xs)]">
           {userPlugins.map(renderPluginRow)}
         </section>
       )}
       {totalSystemCount > 0 && (
-        <section className="rounded-xl border border-black/[0.08] bg-zinc-50/60 dark:border-white/[0.08] dark:bg-zinc-900/35">
-          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+        <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] shadow-[var(--coss-shadow-xs)]">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3.5">
             <button
               type="button"
               onClick={() => setShowSystemPlugins((prev) => !prev)}
               className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
               aria-expanded={systemExpanded}
             >
-              {systemExpanded ? <ChevronDown className="size-4 shrink-0 text-zinc-400" /> : <ChevronRight className="size-4 shrink-0 text-zinc-400" />}
+              {systemExpanded ? <ChevronDown className="size-4 shrink-0 text-[var(--coss-muted)]" /> : <ChevronRight className="size-4 shrink-0 text-[var(--coss-muted)]" />}
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
-                  <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">系统插件</span>
-                  <span className="font-mono text-[12px] text-zinc-500 dark:text-zinc-400">
+                  <span className="text-[13.5px] font-semibold text-[var(--coss-text)]">系统插件</span>
+                  <span className="font-mono text-[12px] text-[var(--coss-muted)]">
                     {systemPlugins.length === totalSystemCount ? `${totalSystemCount}` : `${systemPlugins.length} / ${totalSystemCount}`}
                   </span>
                 </div>
-                <p className="mt-0.5 text-[12px] text-zinc-500 dark:text-zinc-400">
+                <p className="mt-0.5 text-[12px] text-[var(--coss-muted)]">
                   内核常驻内置模块（不可停用，可调整参数配置与日志级别）
                 </p>
               </div>
             </button>
             <div className="flex items-center gap-2">
-              <span className="text-[12px] text-zinc-500 dark:text-zinc-400">{systemExpanded ? '已展开' : '已收起'}</span>
+              <span className="text-[12px] text-[var(--coss-muted)]">{systemExpanded ? '已展开' : '已收起'}</span>
               <Switch
                 checked={systemExpanded}
                 onCheckedChange={(checked) => setShowSystemPlugins(checked)}
@@ -421,9 +492,9 @@ export function PluginsView({
             </div>
           </div>
           {systemExpanded && (
-            <div className="border-t border-black/[0.06] px-4 dark:border-white/[0.06]">
+            <div className="border-t border-[var(--coss-border)] px-4">
               {systemPlugins.length === 0 ? (
-                <p className="py-4 text-[13px] text-zinc-500 dark:text-zinc-400">当前筛选条件下无匹配的系统插件。</p>
+                <p className="py-4 text-[13px] text-[var(--coss-muted)]">当前筛选条件下无匹配的系统插件。</p>
               ) : (
                 systemPlugins.map(renderPluginRow)
               )}

@@ -37,7 +37,7 @@ import {
   Input,
   SchemaForm,
 } from '../components/ui/coss';
-import { api, cn, errorCopy } from '../lib/utils';
+import { api, cn, configActivationFailure, errorCopy, savePluginConfig } from '../lib/utils';
 import { wakePrefixExamples } from '../lib/wake-prefix';
 import type { PrimaryNavId } from '../navigation';
 import type { LogEntry, ModelsPayload, PluginConfigSchema, PluginItem } from '../types';
@@ -316,16 +316,16 @@ function TtsQuickPanel({
   if (!status) return null;
 
   return (
-    <section className="border-b border-black/[0.08] py-4 dark:border-white/[0.08]">
+    <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-4 shadow-[var(--coss-shadow-xs)]">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="flex items-start gap-2.5">
-          <Volume2 className="mt-0.5 size-4 shrink-0 text-zinc-400" />
+          <Volume2 className="mt-0.5 size-4 shrink-0 text-[var(--coss-brand-fg)]" />
           <div className="min-w-0 space-y-1">
             <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-              <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+              <h2 className="text-[15px] font-semibold tracking-tight text-[var(--coss-text)]">
                 语音合成（TTS）
               </h2>
-              <span className="inline-flex items-center gap-1.5 text-[12px] text-zinc-600 dark:text-zinc-300">
+              <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--coss-muted)]">
                 <span
                   className={cn(
                     'size-1.5 rounded-full',
@@ -339,7 +339,7 @@ function TtsQuickPanel({
                 {!status.enabled ? '未启用' : status.configured ? '已就绪' : '缺少端点配置'}
               </span>
             </div>
-            <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+            <p className="text-[12px] leading-relaxed text-[var(--coss-muted)]">
               将回复合成为语音发往 QQ 语音段或 WebChat 播放器；支持文字+语音双发与概率触发。
             </p>
           </div>
@@ -362,22 +362,22 @@ function TtsQuickPanel({
         </div>
       </div>
 
-      <div className="mt-3 grid grid-cols-2 gap-2 text-[12px] sm:grid-cols-4">
-        <div className="rounded-lg border border-black/[0.06] px-2.5 py-2 dark:border-white/[0.07]">
-          <div className="text-zinc-400">音色 / 格式</div>
-          <div className="mt-0.5 truncate font-mono text-zinc-900 dark:text-zinc-100">{status.voice} · {status.format}</div>
+      <div className="mt-3.5 grid grid-cols-2 gap-2 text-[12px] sm:grid-cols-4">
+        <div className="rounded-[10px] bg-[var(--coss-surface-subtle)] px-3 py-2">
+          <div className="text-[var(--coss-muted)]">音色 / 格式</div>
+          <div className="mt-0.5 truncate font-mono text-[var(--coss-text)]">{status.voice} · {status.format}</div>
         </div>
-        <div className="rounded-lg border border-black/[0.06] px-2.5 py-2 dark:border-white/[0.07]">
-          <div className="text-zinc-400">模型</div>
-          <div className="mt-0.5 truncate font-mono text-zinc-900 dark:text-zinc-100">{status.model}</div>
+        <div className="rounded-[10px] bg-[var(--coss-surface-subtle)] px-3 py-2">
+          <div className="text-[var(--coss-muted)]">模型</div>
+          <div className="mt-0.5 truncate font-mono text-[var(--coss-text)]">{status.model}</div>
         </div>
-        <div className="rounded-lg border border-black/[0.06] px-2.5 py-2 dark:border-white/[0.07]">
-          <div className="text-zinc-400">输出模式</div>
-          <div className="mt-0.5 text-zinc-900 dark:text-zinc-100">{status.dualOutput ? '文字 + 语音双发' : '仅发语音'}</div>
+        <div className="rounded-[10px] bg-[var(--coss-surface-subtle)] px-3 py-2">
+          <div className="text-[var(--coss-muted)]">输出模式</div>
+          <div className="mt-0.5 text-[var(--coss-text)]">{status.dualOutput ? '文字 + 语音双发' : '仅发语音'}</div>
         </div>
-        <div className="rounded-lg border border-black/[0.06] px-2.5 py-2 dark:border-white/[0.07]">
-          <div className="text-zinc-400">触发概率 / 字数上限</div>
-          <div className="mt-0.5 font-mono text-zinc-900 dark:text-zinc-100">{Math.round(status.triggerProbability * 100)}% · {status.maxChars} 字</div>
+        <div className="rounded-[10px] bg-[var(--coss-surface-subtle)] px-3 py-2">
+          <div className="text-[var(--coss-muted)]">触发概率 / 字数上限</div>
+          <div className="mt-0.5 font-mono text-[var(--coss-text)]">{Math.round(status.triggerProbability * 100)}% · {status.maxChars} 字</div>
         </div>
       </div>
 
@@ -411,6 +411,7 @@ function TtsQuickPanel({
 }
 
 export interface ConfigCenterViewProps {
+  routeOwners: string[];
   subTab: string;
   plugins: PluginItem[];
   pluginsLoading: boolean;
@@ -595,6 +596,7 @@ function SystemSettingsModule({
 
 export function ConfigCenterView({
   subTab,
+  routeOwners,
   plugins,
   pluginsLoading,
   pluginsError,
@@ -673,9 +675,14 @@ export function ConfigCenterView({
     }
   };
 
+  const availableModules = React.useMemo(() => CONFIG_MODULES.filter((mod) => {
+    if (mod.id === 'session-rules') return routeOwners.includes('ext-session-rules');
+    if (mod.id === 'ext-observability') return routeOwners.includes('ext-observability');
+    return true;
+  }), [routeOwners]);
   const visibleModules = React.useMemo(
-    () => CONFIG_MODULES.filter((module) => module.section === subTab),
-    [subTab],
+    () => availableModules.filter((module) => module.section === subTab),
+    [subTab, availableModules],
   );
   const visibleModuleIds = React.useMemo(() => visibleModules.map((module) => module.id), [visibleModules]);
   const searchTerm = search.trim().toLowerCase();
@@ -706,7 +713,7 @@ export function ConfigCenterView({
 
   const otherTabMatches = React.useMemo(() => {
     if (!searchTerm) return [];
-    return CONFIG_MODULES
+    return availableModules
       .filter((mod) => !visibleModuleIds.includes(mod.id) && matchesModule(mod))
       .map((mod) => ({
         mod,
@@ -716,7 +723,7 @@ export function ConfigCenterView({
           label: SECTION_LABELS[mod.section],
         },
       }));
-  }, [searchTerm, visibleModuleIds, matchesModule]);
+  }, [searchTerm, visibleModuleIds, matchesModule, availableModules]);
 
   const dirtyVisibleIds = React.useMemo(
     () => visibleModuleIds.filter((id) => Boolean(dirtyMap[id])),
@@ -755,15 +762,24 @@ export function ConfigCenterView({
     try {
       const target = plugin.file || plugin.id;
       const cfg = drafts[moduleId] ?? plugin.config ?? {};
-      const res = await api<{ ok: boolean; requiresRestart?: boolean }>(
+      const res = await savePluginConfig(
         'POST',
         `/api/plugins/${encodeURIComponent(target)}/config`,
         { config: cfg },
       );
       setDirtyMap((prev) => ({ ...prev, [moduleId]: false }));
-      await onReloadPlugins();
+      let refreshFailed = false;
+      try {
+        await onReloadPlugins();
+      } catch {
+        refreshFailed = true;
+      }
       if (moduleId === 'adapter-telegram') void loadTelegramStatus();
-      if (res.requiresRestart) {
+      if (res.activationFailed) {
+        showToast(configActivationFailure(res), 'error');
+      } else if (refreshFailed) {
+        showToast('配置已保存，但控制台刷新失败。请刷新页面确认运行状态。', 'error');
+      } else if (res.requiresRestart) {
         setNeedsRestartMap((prev) => ({ ...prev, [moduleId]: true }));
         showToast(`${plugin.schema?.title || plugin.name} 配置已保存，重启后生效`, 'info');
       } else {
@@ -847,10 +863,10 @@ export function ConfigCenterView({
       <button
         type="button"
         onClick={() => setActiveModuleId(null)}
-        className="mb-3 inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-1 py-0.5 text-[12.5px] font-medium text-zinc-500 transition-colors hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
+        className="mb-3 inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-1 py-0.5 text-[12.5px] font-medium text-[var(--coss-muted)] transition-colors hover:text-[var(--coss-text)]"
       >
         <ArrowLeft className="size-3.5" />
-        返回{SECTION_LABELS[mod.section]}分区
+        返回 {SECTION_LABELS[mod.section]} 分区
       </button>
     ) : null;
 
@@ -859,7 +875,7 @@ export function ConfigCenterView({
         <section
           key={mod.id}
           id={`cfg-mod-${mod.id}`}
-          className="rounded-[14px] border border-black/[0.08] bg-white p-4 dark:border-white/[0.08] dark:bg-[#14161a]"
+          className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-5 shadow-[var(--coss-shadow-xs)]"
         >
           {backButton}
           <SessionRulesPanel showToast={showToast} />
@@ -872,16 +888,16 @@ export function ConfigCenterView({
         <section
           key={mod.id}
           id={`cfg-mod-${mod.id}`}
-          className="rounded-[14px] border border-black/[0.08] bg-white p-4 dark:border-white/[0.08] dark:bg-[#14161a]"
+          className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-5 shadow-[var(--coss-shadow-xs)]"
         >
           {backButton}
-          <div className="mb-4 flex items-start gap-2">
-            <Icon className="mt-0.5 size-4 shrink-0 text-zinc-400" />
+          <div className="mb-4 flex items-start gap-2.5">
+            <Icon className="mt-0.5 size-4 shrink-0 text-[var(--coss-brand-fg)]" />
             <div>
-              <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+              <h2 className="text-[15px] font-semibold tracking-tight text-[var(--coss-text)]">
                 {mod.title}
               </h2>
-              <p className="text-[12px] text-zinc-500 dark:text-zinc-400">{mod.subtitle}</p>
+              <p className="text-[12px] text-[var(--coss-muted)]">{mod.subtitle}</p>
             </div>
           </div>
           <SystemSettingsModule
@@ -918,17 +934,17 @@ export function ConfigCenterView({
         key={mod.id}
         id={`cfg-mod-${mod.id}`}
         className={cn(
-          'border-b border-black/[0.07] pb-5 dark:border-white/[0.07]',
-          isDirty && 'border-amber-400/60 dark:border-amber-500/50',
+          'rounded-[14px] border bg-[var(--coss-surface)] p-5 shadow-[var(--coss-shadow-xs)]',
+          isDirty ? 'border-amber-400/70 dark:border-amber-500/60' : 'border-[var(--coss-border)]',
         )}
       >
         {backButton}
-        <div className="flex flex-col gap-3 pb-3 sm:flex-row sm:items-start sm:justify-between">
-          <div className="flex items-start gap-2">
-            <Icon className="mt-0.5 size-4 shrink-0 text-zinc-400" />
+        <div className="flex flex-col gap-3 border-b border-[var(--coss-border)] pb-4 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex items-start gap-2.5">
+            <Icon className="mt-0.5 size-4 shrink-0 text-[var(--coss-brand-fg)]" />
             <div className="space-y-0.5">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+                <h2 className="text-[15px] font-semibold tracking-tight text-[var(--coss-text)]">
                   {plugin.schema?.title || mod.title}
                 </h2>
                 {plugin.status !== 'running' && (
@@ -938,7 +954,7 @@ export function ConfigCenterView({
                 )}
                 {isDirty && <span className="text-[12px] text-amber-600 dark:text-amber-400">未保存</span>}
               </div>
-              <p className="text-[12px] text-zinc-500 dark:text-zinc-400">{mod.subtitle}</p>
+              <p className="text-[12px] text-[var(--coss-muted)]">{mod.subtitle}</p>
             </div>
           </div>
 
@@ -991,7 +1007,7 @@ export function ConfigCenterView({
 
         <div className="space-y-4 pt-4">
           {mod.section === 'platforms' && (
-            <div className="flex items-start gap-2 rounded-[10px] border border-teal-200/70 bg-teal-50/65 px-3.5 py-2 text-[12.5px] text-teal-800 dark:border-teal-900/60 dark:bg-teal-950/30 dark:text-teal-300">
+            <div className="flex items-start gap-2 rounded-[10px] border border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)] px-3.5 py-2 text-[12.5px] text-[var(--coss-brand-fg)]">
               <Network className="mt-0.5 size-3.5 shrink-0" />
               <span>保存后自动应用：只改群聊、引用、超时等策略时不断线；连接地址、令牌或端口变化时平滑热重连。</span>
             </div>
@@ -1112,29 +1128,29 @@ export function ConfigCenterView({
         key={mod.id}
         type="button"
         onClick={() => setActiveModuleId(mod.id)}
-        className="group flex min-h-36 cursor-pointer flex-col justify-between rounded-[14px] border border-black/[0.08] bg-white p-4 text-left transition-[border-color,background-color,transform] hover:-translate-y-0.5 hover:border-[#0f766e]/45 hover:bg-[#0f766e]/[0.025] dark:border-white/[0.08] dark:bg-[#14161a] dark:hover:border-[#38b2ac]/45 dark:hover:bg-[#38b2ac]/[0.04]"
+        className="kenshio-bento-card group flex min-h-36 cursor-pointer flex-col justify-between rounded-[14px] p-4 text-left hover:-translate-y-0.5 hover:border-[var(--coss-brand-border)]"
       >
         <div className="space-y-3">
           <div className="flex items-start justify-between gap-3">
-            <span className="flex size-9 shrink-0 items-center justify-center rounded-[10px] border border-black/[0.06] bg-zinc-50 text-zinc-500 dark:border-white/[0.07] dark:bg-white/[0.04] dark:text-zinc-300">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-[10px] border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] text-[var(--coss-brand-fg)] transition-colors group-hover:bg-[var(--coss-brand-soft)]">
               <Icon className="size-4" />
             </span>
-            <ArrowRight className="size-4 text-zinc-300 transition-transform group-hover:translate-x-0.5 group-hover:text-[#0f766e] dark:text-zinc-600 dark:group-hover:text-[#38b2ac]" />
+            <ArrowRight className="size-4 text-[var(--coss-muted)] opacity-60 transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--coss-brand-fg)] group-hover:opacity-100" />
           </div>
           <div className="space-y-1">
-            <h2 className="text-[14px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+            <h2 className="text-[14px] font-semibold tracking-tight text-[var(--coss-text)]">
               {plugin?.schema?.title || mod.title}
             </h2>
-            <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">{mod.subtitle}</p>
+            <p className="text-[12px] leading-relaxed text-[var(--coss-muted)]">{mod.subtitle}</p>
           </div>
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[11.5px]">
+        <div className="mt-3 flex flex-wrap items-center gap-1.5 text-[12px]">
           {unavailable ? (
             <span className="rounded-md border border-amber-200/80 bg-amber-50 px-1.5 py-0.5 text-amber-700 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
               未加载
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 px-1.5 py-0.5 text-zinc-500 dark:bg-white/[0.06] dark:text-zinc-400">
+            <span className="inline-flex items-center gap-1 rounded-md bg-[var(--coss-surface-subtle)] px-1.5 py-0.5 text-[var(--coss-muted)]">
               <ListChecks className="size-3" />
               {mod.custom === 'session-rules' ? '按会话覆盖' : fields.length > 0 ? `${fields.length} 项参数` : '可视化可用'}
             </span>
@@ -1151,7 +1167,7 @@ export function ConfigCenterView({
             </span>
           )}
           {plugin && plugin.status !== 'running' && (
-            <span className="rounded-md border border-zinc-200 px-1.5 py-0.5 text-zinc-500 dark:border-white/[0.1] dark:text-zinc-400">
+            <span className="rounded-md border border-[var(--coss-border)] px-1.5 py-0.5 text-[var(--coss-muted)]">
               {plugin.status === 'failed' ? '运行异常' : '已停用'}
             </span>
           )}
@@ -1162,7 +1178,7 @@ export function ConfigCenterView({
 
   if (subTab === 'raw-json') {
     return (
-      <div className="mx-auto max-w-4xl">
+      <div className="mx-auto max-w-5xl">
         <div className="min-w-0 flex-1">
           <ConfigsAndLogsView
             mode="configs"
@@ -1180,22 +1196,22 @@ export function ConfigCenterView({
 
   const sandboxVisible = subTab === 'ai' && (!searchTerm || SANDBOX_SEARCH_TEXT.includes(searchTerm));
   const ttsVisible = subTab === 'ai' && (!searchTerm || TTS_SEARCH_TEXT.includes(searchTerm));
-  const proactiveVisible = subTab === 'ai' && (!searchTerm || PROACTIVE_SEARCH_TEXT.includes(searchTerm));
+  const proactiveVisible = subTab === 'ai' && Boolean(onNavigate) && (!searchTerm || PROACTIVE_SEARCH_TEXT.includes(searchTerm));
   const overviewMode = !searchTerm && !activeModuleId;
   const detailModules = searchTerm ? filteredModules : activeModule ? [activeModule] : [];
   const hasToolMatches = sandboxVisible || ttsVisible || proactiveVisible;
   const renderAiTools = () => (
     <div className="space-y-4">
       {proactiveVisible && onNavigate && (
-        <section className="rounded-[14px] border border-black/[0.08] bg-white px-4 py-4 dark:border-white/[0.08] dark:bg-[#14161a]">
+        <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] px-4 py-4 shadow-[var(--coss-shadow-xs)]">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-start gap-2.5">
-              <Brain className="mt-0.5 size-4 shrink-0 text-teal-600 dark:text-teal-400" />
+              <Brain className="mt-0.5 size-4 shrink-0 text-[var(--coss-brand-fg)]" />
               <div className="min-w-0 space-y-1">
-                <h2 className="text-[15px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+                <h2 className="text-[15px] font-semibold tracking-tight text-[var(--coss-text)]">
                   主动互动策略
                 </h2>
-                <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                <p className="text-[12px] leading-relaxed text-[var(--coss-muted)]">
                   按对话空间独立配置群聊节拍、本地记忆增量、兴趣话题雷达与负反馈止损。
                 </p>
               </div>
@@ -1224,25 +1240,25 @@ export function ConfigCenterView({
   );
 
   return (
-    <div className="mx-auto max-w-4xl pb-20">
+    <div className="mx-auto max-w-5xl pb-20">
       <div className="min-w-0 space-y-5">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
           <div>
-            <h1 className="text-[19px] font-semibold tracking-[-0.02em] text-zinc-950 dark:text-zinc-50">
+            <h1 className="text-[20px] font-semibold tracking-[-0.02em] text-[var(--coss-text)]">
               {copy.title}
             </h1>
-            <p className="mt-0.5 text-[13px] text-zinc-500 dark:text-zinc-400">{copy.description}</p>
+            <p className="mt-1 text-[13px] text-[var(--coss-muted)]">{copy.description}</p>
           </div>
           <Button
             variant="outline"
-            size="xs"
+            size="sm"
             loading={pluginsLoading}
             onClick={() => {
               void onReloadPlugins();
               if (subTab === 'platforms') void loadTelegramStatus();
             }}
           >
-            <RefreshCw className="size-3" />
+            <RefreshCw className="size-3.5" />
             刷新状态
           </Button>
         </div>
@@ -1250,44 +1266,44 @@ export function ConfigCenterView({
         {/* 顶部实时搜索与高亮 */}
         <div className="space-y-2">
           <div className="relative">
-            <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
+            <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-[var(--coss-muted)]" />
             <input
               type="search"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
               placeholder="搜索全部字段（含高级设置），如 限流 / 超时 / 防抖 / 端口"
               aria-label="搜索配置项"
-              className="h-9 w-full rounded-[10px] border border-black/[0.09] bg-white pl-9 pr-14 text-[13px] text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 focus:border-[#0f766e] focus:ring-2 focus:ring-[#0f766e]/15 dark:border-white/[0.09] dark:bg-[#14161a] dark:text-zinc-100 dark:focus:border-[#38b2ac] dark:focus:ring-[#38b2ac]/20"
+              className="h-9 w-full rounded-[10px] border border-[var(--coss-border-strong)] bg-[var(--coss-input-bg)] pl-9 pr-14 text-[13px] text-[var(--coss-text)] outline-none transition-[border-color,box-shadow] placeholder:text-[var(--coss-muted)]/70 focus:border-[var(--coss-brand)] focus:ring-2 focus:ring-[var(--coss-ring)]"
             />
             {search && (
               <button
                 type="button"
                 onClick={() => setSearch('')}
                 aria-label="清空搜索"
-                className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded-md px-2 py-0.5 text-[12px] text-zinc-400 hover:bg-black/[0.05] hover:text-zinc-700 dark:hover:bg-white/[0.08] dark:hover:text-zinc-200"
+                className="absolute right-2 top-1/2 -translate-y-1/2 cursor-pointer rounded-md px-2 py-0.5 text-[12px] text-[var(--coss-muted)] hover:bg-[var(--coss-surface-subtle)] hover:text-[var(--coss-text)]"
               >
                 清空
               </button>
             )}
           </div>
           {searchTerm && (
-            <p className="px-1 text-[11.5px] text-zinc-400 dark:text-zinc-500">
+            <p className="px-1 text-[12px] text-[var(--coss-muted)]">
               已同时搜索折叠的高级设置；匹配字段会自动展开并高亮。
             </p>
           )}
 
           {otherTabMatches.length > 0 && onNavigate && (
-            <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-[#0f766e]/20 bg-[#0f766e]/[0.05] px-3 py-2 text-[12px] text-zinc-700 dark:border-[#38b2ac]/25 dark:bg-[#38b2ac]/[0.08] dark:text-zinc-200">
-              <span className="text-zinc-500 dark:text-zinc-400">其他分区也匹配到：</span>
+            <div className="flex flex-wrap items-center gap-2 rounded-[10px] border border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)] px-3 py-2 text-[12px] text-[var(--coss-text)]">
+              <span className="text-[var(--coss-muted)]">其他分区也匹配到：</span>
               {otherTabMatches.map(({ mod, owner }) => (
                 <button
                   key={mod.id}
                   type="button"
                   onClick={() => onNavigate(owner.nav, owner.subTab)}
-                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-black/[0.09] bg-white px-2 py-0.5 font-medium text-zinc-800 transition-colors hover:border-[#0f766e] hover:text-[#0f766e] dark:border-white/[0.1] dark:bg-[#14161a] dark:text-zinc-200 dark:hover:border-[#38b2ac] dark:hover:text-[#38b2ac]"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-[var(--coss-border)] bg-[var(--coss-surface)] px-2 py-0.5 font-medium text-[var(--coss-text)] transition-colors hover:border-[var(--coss-brand-border)] hover:text-[var(--coss-brand-fg)]"
                 >
                   <span>{mod.title}</span>
-                  <span className="opacity-55">({owner.label})</span>
+                  <span className="opacity-60">({owner.label})</span>
                   <ArrowRight className="size-3" />
                 </button>
               ))}
@@ -1308,29 +1324,27 @@ export function ConfigCenterView({
           </div>
         )}
 
-        {!overviewMode && hasToolMatches && renderAiTools()}
-
         {pluginsLoading && plugins.length === 0 ? (
-          <div className="space-y-4 rounded-[14px] border border-black/[0.08] bg-white p-5 dark:border-white/[0.08] dark:bg-[#14161a]">
-            <div className="h-4 w-44 animate-pulse rounded bg-zinc-200/70 dark:bg-zinc-800" />
+          <div className="space-y-4 rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-5">
+            <div className="h-4 w-44 animate-pulse rounded bg-[var(--coss-surface-subtle)]" />
             <div className="space-y-3 pt-2">
               {[0, 1, 2, 3].map((i) => (
-                <div key={i} className="space-y-2 border-t border-black/[0.05] pt-3 dark:border-white/[0.05]">
-                  <div className="h-3 w-28 animate-pulse rounded bg-zinc-200/70 dark:bg-zinc-800" />
-                  <div className="h-8 w-full animate-pulse rounded-lg bg-zinc-100 dark:bg-zinc-800/60" />
+                <div key={i} className="space-y-2 border-t border-[var(--coss-border)] pt-3">
+                  <div className="h-3 w-28 animate-pulse rounded bg-[var(--coss-surface-subtle)]" />
+                  <div className="h-8 w-full animate-pulse rounded-lg bg-[var(--coss-surface-subtle)]/70" />
                 </div>
               ))}
             </div>
           </div>
         ) : pluginsError && plugins.length === 0 ? (
-          <div className="flex flex-col items-center space-y-3 rounded-[14px] border border-red-200/80 bg-white py-10 text-center dark:border-red-900/60 dark:bg-[#14161a]">
+          <div className="flex flex-col items-center space-y-3 rounded-[14px] border border-red-200/80 bg-[var(--coss-surface)] py-10 text-center dark:border-red-900/60">
             <span className="flex size-10 items-center justify-center rounded-xl bg-red-50 text-red-600 dark:bg-red-950/50 dark:text-red-400">
               <XCircle className="size-5" />
             </span>
             <div className="max-w-lg space-y-1 px-4">
-              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">核心模块加载失败</h2>
+              <h2 className="text-sm font-semibold text-[var(--coss-text)]">核心模块加载失败</h2>
               <p className="break-all font-mono text-[13px] text-red-600 dark:text-red-400">{pluginsError}</p>
-              <p className="text-[13px] text-zinc-500 dark:text-zinc-400">
+              <p className="text-[13px] text-[var(--coss-muted)]">
                 请确认后端服务正常运行或登录会话未过期，然后点击下方按钮重试。
               </p>
             </div>
@@ -1358,18 +1372,23 @@ export function ConfigCenterView({
               />
             ) : overviewMode ? (
               <>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div
+                  className={cn(
+                    'grid grid-cols-1 gap-3.5 sm:grid-cols-2',
+                    visibleModules.length === 3 && 'lg:grid-cols-3',
+                  )}
+                >
                   {visibleModules.map(renderModuleCard)}
                 </div>
                 {subTab === 'ai' && (
-                  <details className="rounded-[14px] border border-black/[0.08] bg-zinc-50/55 px-4 py-3 dark:border-white/[0.08] dark:bg-white/[0.025]">
-                    <summary className="cursor-pointer select-none text-[12.5px] font-medium text-zinc-600 dark:text-zinc-300">
+                  <details className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] px-4 py-3.5 shadow-[var(--coss-shadow-xs)]">
+                    <summary className="cursor-pointer select-none text-[13px] font-medium text-[var(--coss-text)]">
                       扩展工具与运行环境
-                      <span className="ml-2 text-[11.5px] font-normal text-zinc-400 dark:text-zinc-500">
+                      <span className="ml-2 text-[12px] font-normal text-[var(--coss-muted)]">
                         沙箱、语音反馈与主动互动
                       </span>
                     </summary>
-                    <div className="mt-3">
+                    <div className="mt-3.5">
                       {renderAiTools()}
                     </div>
                   </details>
@@ -1380,12 +1399,13 @@ export function ConfigCenterView({
             )}
           </div>
         )}
+        {searchTerm && hasToolMatches && renderAiTools()}
       </div>
 
       {/* 底部浮动未保存提醒条 */}
       {dirtyVisibleIds.length > 0 && (
-        <div className="fixed bottom-5 left-1/2 z-40 flex w-[min(30rem,calc(100%-2rem))] -translate-x-1/2 items-center justify-between gap-3 rounded-[14px] border border-black/[0.12] bg-white/95 px-4 py-2.5 text-[13px] shadow-lg backdrop-blur-xl dark:border-white/[0.14] dark:bg-[#181a1f]/95">
-          <div className="flex items-center gap-2 text-zinc-800 dark:text-zinc-100">
+        <div className="fixed bottom-5 left-1/2 z-40 flex w-[min(30rem,calc(100%-2rem))] -translate-x-1/2 items-center justify-between gap-3 rounded-[14px] border border-[var(--coss-border-strong)] bg-[var(--coss-surface)]/95 px-4 py-2.5 text-[13px] shadow-[var(--coss-shadow-md)] backdrop-blur-xl">
+          <div className="flex items-center gap-2 text-[var(--coss-text)]">
             <span className="size-2 rounded-full bg-amber-500" />
             <span className="font-medium">有 {dirtyVisibleIds.length} 个模块修改尚未保存</span>
           </div>

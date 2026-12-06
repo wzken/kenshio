@@ -1,20 +1,22 @@
 import type http from 'node:http';
 import path from 'node:path';
-import type { Context, ExtPage } from '../../contracts.ts';
+import type { Context, ExtPage, PluginManagerService } from '../../contracts.ts';
 import { disabledTelegramStatus, testTelegramConnection } from '../adapter-telegram/index.ts';
 import { getPublicSystemSettings, writeJsonAtomic, type WebuiAuthManager } from './auth-session.ts';
 import { handleConsoleRoutes } from './console-routes.ts';
 import { handleExtRoute, sendBodyError } from './ext-routes.ts';
 import {
-  readJsonBody, readJsonFile, safeDecodeURIComponent, sendJson,
+  readJsonBody, readJsonFile, safeDecodeURIComponent, sendJson, matchRoute, normalizeRouteSegments,
   type LogEntry, type RegisteredAction, type RegisteredRoute,
 } from './http-utils.ts';
 import { readModelsView } from './models-store.ts';
-import { assertSafePluginFile, type PluginManagerServiceImpl } from './plugin-manager.ts';
+import { assertSafePluginFile } from './plugin-targets.ts';
 import { SnapshotNotFoundError } from './plugin-utils.ts';
 import { handleApprovalRoutes } from './approval-routes.ts';
 import { handleJobRoutes } from './job-routes.ts';
-import { handleStudioRequest } from '../../studio/http.ts';
+import { COGNITIVE_ROUTES } from '../../studio/cognitive-api.ts';
+import { memoryStudioRouteOwner } from '../../studio/memory-registration.ts';
+import { hasInvalidPathEncoding, matchPath } from '../../studio/routes.ts';
 
 export { compileRoute, sendJson, type LogEntry, type RegisteredAction, type RegisteredRoute } from './http-utils.ts';
 
@@ -26,7 +28,7 @@ export interface ApiContext {
   rootDir?: string;
   dataDir: string;
   auth: WebuiAuthManager;
-  pluginManager: PluginManagerServiceImpl;
+  pluginManager: PluginManagerService;
   pages: Map<string, ExtPage>;
   routes: RegisteredRoute[];
   actions: RegisteredAction[];
@@ -79,7 +81,22 @@ export async function handleApiRequest(
 
   // --- Studio Cognitive / Media APIs (already authenticated + same-origin checked above) ---
   if (pathname.startsWith('/api/cognitive/') || pathname.startsWith('/api/media/')) {
-    await handleStudioRequest(api, req, res, urlObj, pathname);
+    if (hasInvalidPathEncoding(pathname)) {
+      sendJson(res, 400, { error: 'invalid path encoding' });
+      return;
+    }
+    const segments = normalizeRouteSegments(pathname);
+    const route = api.routes.find((item) => (item.subPath.startsWith('/api/cognitive/') || item.subPath.startsWith('/api/media/')) && item.method === method && matchRoute(item.segments, segments));
+    if (!route) {
+      const known = COGNITIVE_ROUTES.find((item) => item.method === method && matchPath(item.path, pathname));
+      if (known && memoryStudioRouteOwner(known.path) === 'memory-ledger' && !api.ownerCtx.get('cognitive')) {
+        sendJson(res, 503, { error: 'cognitive service unavailable' });
+      } else {
+        sendJson(res, 404, { error: 'route not found' });
+      }
+      return;
+    }
+    await handleExtRoute(api.routes, req, res, urlObj, method, route.plugin, pathname, api.dataDir);
     return;
   }
 
@@ -118,6 +135,7 @@ export async function handleApiRequest(
       nodeVersion: process.version,
       uptimeSec: Math.floor(process.uptime()),
       pages,
+      routeOwners: [...new Set(api.routes.map((route) => route.plugin))],
     });
     return;
   }
@@ -164,7 +182,11 @@ export async function handleApiRequest(
     try {
       if (op === 'toggle') {
         const body = await readJsonBody(req);
-        const on = Boolean(body.enabled);
+        if (typeof body.enabled !== 'boolean') {
+          sendJson(res, 400, { error: 'Invalid toggle payload: "enabled" must be a boolean' });
+          return;
+        }
+        const on = body.enabled;
         await api.pluginManager.setEnabled(target, on);
         sendJson(res, 200, { ok: true, enabled: on });
       } else if (op === 'reload') {
@@ -367,17 +389,19 @@ export async function handleApiRequest(
 
   // --- Realtime Logs SSE ---
   if (pathname === '/api/logs/stream' && method === 'GET') {
+    if (res.destroyed || res.writableEnded) return;
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
     });
+    res.once('close', () => api.sseLogClients.delete(res));
     try {
+      res.flushHeaders();
       for (const entry of api.logs) {
         res.write(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
       }
       api.sseLogClients.add(res);
-      req.on('close', () => api.sseLogClients.delete(res));
     } catch {
       api.sseLogClients.delete(res);
     }

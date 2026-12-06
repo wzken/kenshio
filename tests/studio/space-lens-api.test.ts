@@ -1,3 +1,4 @@
+import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ScopeKey } from '../../src/contracts.ts';
 import { applySupersede } from '../../src/ledger/supersede.ts';
@@ -17,7 +18,7 @@ describe('STUDIO-02 Space Lens 图数据契约', () => {
     cleanups.push(() => {
       db.close();
     });
-    return { db, api: createCognitiveApi({ db }) };
+    return { db, api: createCognitiveApi({ db, cognitive: createCognitiveLedger(db) }) };
   }
 
   it('STUDIO-02: graph 必传 scopeKey，hops 钳制 1–2，maxNodes 硬上限 300，atSeq 回溯', async () => {

@@ -21,6 +21,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import { CommandPalette } from './components/CommandPalette';
+import {
+  applyPaletteToDocument,
+  applyTextureModeToDocument,
+  loadSavedPaletteId,
+  loadSavedTextureMode,
+  type TextureMode,
+} from './lib/palettes';
 import { ViewErrorBoundary } from './components/ViewErrorBoundary';
 import { useApprovalsPolling } from './lib/use-approvals-polling';
 import { useAuthSession } from './lib/use-auth-session';
@@ -41,6 +48,8 @@ import {
 import {
   api,
   authHeaders,
+  configActivationFailure,
+  savePluginConfig,
   cn,
   errorCopy,
   resolveExtApiUrl,
@@ -73,6 +82,9 @@ const WebChatView = React.lazy(() =>
 );
 const ObservabilityView = React.lazy(() =>
   import('./views/ObservabilityView').then((m) => ({ default: m.ObservabilityView })),
+);
+const TraceView = React.lazy(() =>
+  import('./views/TraceView').then((m) => ({ default: m.TraceView })),
 );
 const SystemView = React.lazy(() =>
   import('./views/SystemView').then((m) => ({ default: m.SystemView })),
@@ -116,6 +128,7 @@ const DEFAULT_STATUS: StatusData = {
   nodeVersion: '',
   uptimeSec: 0,
   pages: [],
+  routeOwners: [],
 };
 
 const DEFAULT_MODELS: ModelsPayload = {
@@ -149,24 +162,24 @@ function ViewLoading() {
     <div className="mx-auto max-w-6xl space-y-5 py-2">
       <div className="flex items-center justify-between">
         <div className="space-y-2">
-          <div className="h-6 w-40 rounded-lg bg-slate-200/80 animate-pulse dark:bg-slate-800/80" />
-          <div className="h-3.5 w-64 rounded-md bg-slate-200/60 animate-pulse dark:bg-slate-800/50" />
+          <div className="h-6 w-40 rounded-lg bg-[var(--coss-surface-subtle)] animate-pulse" />
+          <div className="h-3.5 w-64 rounded-md bg-[var(--coss-surface-subtle)]/75 animate-pulse" />
         </div>
-        <div className="h-8 w-24 rounded-xl bg-slate-200/70 animate-pulse dark:bg-slate-800/70" />
+        <div className="h-8 w-24 rounded-xl bg-[var(--coss-surface-subtle)] animate-pulse" />
       </div>
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {[0, 1, 2, 3].map((idx) => (
           <div
             key={idx}
-            className="h-28 rounded-2xl border border-slate-200/70 bg-white/80 p-4 dark:border-slate-800/70 dark:bg-[#0f141f]/80"
+            className="h-28 rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-4"
           >
-            <div className="h-3.5 w-20 rounded bg-slate-200/70 animate-pulse dark:bg-slate-800/70" />
-            <div className="mt-4 h-7 w-24 rounded-md bg-slate-200/80 animate-pulse dark:bg-slate-800/80" />
-            <div className="mt-3 h-3 w-32 rounded bg-slate-200/50 animate-pulse dark:bg-slate-800/50" />
+            <div className="h-3.5 w-20 rounded bg-[var(--coss-surface-subtle)] animate-pulse" />
+            <div className="mt-4 h-7 w-24 rounded-md bg-[var(--coss-surface-subtle)] animate-pulse" />
+            <div className="mt-3 h-3 w-32 rounded bg-[var(--coss-surface-subtle)]/70 animate-pulse" />
           </div>
         ))}
       </div>
-      <div className="h-64 rounded-2xl border border-slate-200/70 bg-white/70 animate-pulse dark:border-slate-800/70 dark:bg-[#0f141f]/60" />
+      <div className="h-64 rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)]/80 animate-pulse" />
     </div>
   );
 }
@@ -219,6 +232,17 @@ export default function App() {
       return 'light';
     }
   });
+  const [paletteId, setPaletteId] = React.useState<string>(() => loadSavedPaletteId());
+  const [textureMode, setTextureMode] = React.useState<TextureMode>(() => loadSavedTextureMode());
+
+  React.useEffect(() => {
+    applyPaletteToDocument(paletteId, theme, true, true);
+  }, [paletteId, theme]);
+
+  React.useEffect(() => {
+    applyTextureModeToDocument(textureMode, true);
+  }, [textureMode]);
+
   const [isDesktop, setIsDesktop] = React.useState<boolean>(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
       ? window.matchMedia('(min-width: 1024px)').matches
@@ -590,10 +614,14 @@ export default function App() {
           const entry = plugins.plugins.find((p) => p.id === extPlugin || p.name === extPlugin || p.file === extPlugin);
           if (!entry) throw new Error('找不到当前插件的配置项');
           const patch = msg.patch && typeof msg.patch === 'object' ? (msg.patch as Record<string, unknown>) : {};
-          const res = await api('POST', `/api/plugins/${encodeURIComponent(entry.file || entry.id)}/config`, {
+          const res = await savePluginConfig('POST', `/api/plugins/${encodeURIComponent(entry.file || entry.id)}/config`, {
             config: { ...entry.config, ...patch },
           });
-          postToFrame({ type: 'response', id: msg.id, ok: true, data: res });
+          if (res.activationFailed) {
+            postToFrame({ type: 'response', id: msg.id, ok: false, error: configActivationFailure(res) });
+          } else {
+            postToFrame({ type: 'response', id: msg.id, ok: true, data: res });
+          }
         } catch (e: unknown) {
           postToFrame({ type: 'response', id: msg.id, ok: false, error: errorMessage(e) });
         }
@@ -730,18 +758,13 @@ export default function App() {
   /** WebChat 动作卡片只允许跳到已注册的工作台路由。 */
   const navigateFromChat = React.useCallback(
     (nav: string, subTab: string) => {
-      if (!(nav in WORKSPACE_SUB_TABS)) return;
-      selectNav(nav as PrimaryNavId, subTab || undefined);
+      if (!Object.hasOwn(WORKSPACE_SUB_TABS, nav)) return;
+      const workspace = nav as PrimaryNavId;
+      if (subTab && !WORKSPACE_SUB_TABS[workspace].some((item) => item.id === subTab)) return;
+      selectNav(workspace, subTab || undefined);
     },
     [selectNav],
   );
-
-  // 刷新/深链恢复：扩展页 sub-tab 通过 legacyExtPlugin 过渡期继续复用原 iframe。
-  const legacyExtForSubTab = React.useMemo(() => {
-    const spec = WORKSPACE_SUB_TABS[activeRoute.nav].find((item) => item.id === activeRoute.subTab);
-    return spec?.legacyExtPlugin;
-  }, [activeRoute.nav, activeRoute.subTab]);
-
 
   // 连点两个扩展页时只认最后一次点击：先发后到的旧 token 不得把页面切回去。
   const extOpenSeqRef = React.useRef(0);
@@ -837,14 +860,6 @@ export default function App() {
     }
   }, [activeRoute.nav, activeRoute.subTab]);
 
-  // 过渡期兼容：二级 Tab 声明 legacyExtPlugin 时自动打开内置视图或回退 iframe。
-  React.useEffect(() => {
-    if (!authenticated || !legacyExtForSubTab) return;
-    if (activeExtPlugin === legacyExtForSubTab) return;
-    if (!status.pages.some((pg) => pg.pluginName === legacyExtForSubTab)) return;
-    void openExtensionByName(legacyExtForSubTab);
-  }, [authenticated, legacyExtForSubTab, status.pages, activeExtPlugin, activeExtUrl, openExtensionByName]);
-
   // 旧书签 `#ext:<plugin>`：登录后自动打开对应扩展页（页面尚未注册时等下一次 status 刷新）。
   React.useEffect(() => {
     if (!authenticated || !activeRoute.extPlugin || activeExtPlugin) return;
@@ -928,6 +943,7 @@ export default function App() {
         pluginName: pg.pluginName,
         title: pg.title,
         url: '',
+        hiddenInSidebar: pg.group === 'cognitive',
         ...(pg.icon ? { icon: pg.icon } : {}),
       })),
     [status.pages],
@@ -1002,7 +1018,7 @@ export default function App() {
           title={pg.title}
           className={cn('flex min-w-0 items-center text-left cursor-pointer', compact ? 'justify-center' : 'flex-1 gap-2.5')}
         >
-          <Icon className={cn('size-3.5 shrink-0', active ? 'text-[#0f766e] dark:text-[#38b2ac]' : 'opacity-75')} />
+          <Icon className={cn('size-3.5 shrink-0', active ? 'text-[var(--coss-brand-fg)]' : 'opacity-75')} />
           {!compact && <span className="truncate">{pg.title}</span>}
         </button>
         {!compact && (
@@ -1023,9 +1039,20 @@ export default function App() {
     );
   };
 
-  // 工作区内容路由：一级 nav + 二级 subTab 决定渲染哪一页（legacyExtPlugin 已由上方 iframe 承接）。
+  // 工作区内容路由：一级 nav + 二级 subTab 决定渲染哪一页。
+  const workspaceTabs = (nav: PrimaryNavId) => WORKSPACE_SUB_TABS[nav].filter((tab) => {
+    if (nav === 'chat') return status.routeOwners.includes('ext-webchat');
+    if (nav === 'cognitive') return status.pages.some((page) => page.group === 'cognitive' && page.view === (tab.id === 'media' ? 'media' : 'memory-ledger'));
+    if (nav === 'observability' && tab.id !== 'logs') return status.routeOwners.includes('ext-observability');
+    if (nav === 'system' && (tab.id === 'security' || tab.id === 'maintenance')) return status.routeOwners.includes('ext-maintenance');
+    return true;
+  });
+
   const renderWorkspaceRoute = () => {
-    const { nav, subTab } = activeRoute;
+    const { nav } = activeRoute;
+    const allowed = workspaceTabs(nav);
+    const subTab = allowed.some((tab) => tab.id === activeRoute.subTab) ? activeRoute.subTab : allowed[0]?.id;
+    if (!subTab) return null;
     if (nav === 'overview') {
       if (subTab === 'approvals') {
         return (
@@ -1073,6 +1100,7 @@ export default function App() {
         <ConfigCenterView
           subTab={subTab}
           plugins={plugins}
+          routeOwners={status.routeOwners}
           pluginsLoading={pluginsLoading}
           pluginsError={pluginsError}
           modelsData={modelsData}
@@ -1116,6 +1144,7 @@ export default function App() {
       return (
         <CognitiveView
           theme={theme}
+          registeredViews={status.pages.flatMap((page) => page.group === 'cognitive' && page.view ? [page.view] : [])}
           activeLens={lens}
           onLensChange={(next) => selectSubTab(next)}
           initialLens={cognitiveTarget?.lens}
@@ -1149,7 +1178,8 @@ export default function App() {
           />
         );
       }
-      return <ObservabilityView subTab={subTab} showToast={showToast} />;
+      if (subTab === 'trace') return <TraceView showToast={showToast} />;
+      return <ObservabilityView />;
     }
     return (
       <SystemView
@@ -1159,12 +1189,18 @@ export default function App() {
         onReload={reloadSystemAndAdmins}
         showToast={showToast}
         subTab={subTab}
+        paletteId={paletteId}
+        theme={theme}
+        textureMode={textureMode}
+        onSelectPalette={setPaletteId}
+        onToggleTheme={applyTheme}
+        onChangeTextureMode={setTextureMode}
       />
     );
   };
 
   return (
-    <div className="kenshio-shell-bg min-h-screen flex flex-col overflow-x-clip text-slate-900 dark:text-slate-100">
+    <div className="kenshio-shell-bg min-h-screen flex flex-col overflow-x-clip text-[var(--coss-text)]">
       {/* Persistent Safe Mode Warning Banner */}
       {status.safeMode && (
         <div className="z-50 flex flex-wrap items-center justify-between gap-2 bg-rose-600 px-4 py-2 text-[13px] font-medium text-white shadow-sm">
@@ -1211,6 +1247,7 @@ export default function App() {
           onOpenChange={setCmdkOpen}
           theme={theme}
           pages={status.pages}
+          isWorkspaceRouteAvailable={(nav, subTab) => subTab ? workspaceTabs(nav).some((tab) => tab.id === subTab) : workspaceTabs(nav).length > 0}
           pendingApprovals={approvals.length}
           onNavigate={(nav, subTab) => selectNav(nav, subTab)}
           onOpenExt={(pg) => void openExtension(pg)}
@@ -1247,7 +1284,7 @@ export default function App() {
             </Button>
           </div>
 
-          <Card className="w-full max-w-[388px] border-black/[0.09] bg-white/92 shadow-[0_14px_40px_-14px_rgba(15,23,42,0.16)] backdrop-blur-xl dark:border-white/[0.1] dark:bg-[#14161a]/92 dark:shadow-[0_18px_48px_-14px_rgba(0,0,0,0.65)]">
+          <Card className="w-full max-w-[388px] border-[var(--coss-border-strong)] bg-[var(--coss-surface)]/95 shadow-[var(--coss-shadow-md)] backdrop-blur-xl">
             <CardHeader className="items-center text-center pb-2 pt-8">
               <div className="kenshio-brand-mark mb-3.5 flex size-13 items-center justify-center rounded-2xl text-xl font-bold text-white">
                 汐
@@ -1263,9 +1300,9 @@ export default function App() {
                 <div className="space-y-1.5">
                   <label
                     htmlFor="kenshio-login-password"
-                    className="flex items-center gap-1.5 text-[13px] font-medium text-slate-700 dark:text-slate-300"
+                    className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--coss-text)]"
                   >
-                    <KeyRound className="size-3.5 text-teal-600 dark:text-teal-400" />
+                    <KeyRound className="size-3.5 text-[var(--coss-brand-fg)]" />
                     管理员密码
                   </label>
                   <PasswordInput
@@ -1282,10 +1319,10 @@ export default function App() {
                 <div className="space-y-1.5">
                   <label
                     htmlFor="kenshio-login-totp"
-                    className="flex items-center gap-1.5 text-[13px] font-medium text-slate-700 dark:text-slate-300"
+                    className="flex items-center gap-1.5 text-[13px] font-medium text-[var(--coss-text)]"
                   >
-                    <ShieldCheck className="size-3.5 text-teal-600 dark:text-teal-400" />
-                    动态码或恢复码 <span className="text-slate-400 font-normal">（如已开启两步验证）</span>
+                    <ShieldCheck className="size-3.5 text-[var(--coss-brand-fg)]" />
+                    动态码或恢复码 <span className="text-[var(--coss-muted)] font-normal">（如已开启两步验证）</span>
                   </label>
                   <Input
                     id="kenshio-login-totp"
@@ -1331,7 +1368,7 @@ export default function App() {
           {/* Sidebar：桌面端吸顶定高，进入聊天页平滑收窄为极简图标细栏；移动端紧凑实底抽屉 */}
           <aside
             className={cn(
-              'kenshio-sidebar-bg kenshio-drawer fixed inset-y-0 left-0 z-40 flex h-dvh flex-col border-r border-black/[0.08] dark:border-white/[0.08] lg:sticky lg:top-0 lg:shrink-0 lg:translate-x-0',
+              'kenshio-sidebar-bg kenshio-drawer fixed inset-y-0 left-0 z-40 flex h-dvh flex-col border-r border-[var(--coss-border)] lg:sticky lg:top-0 lg:shrink-0 lg:translate-x-0',
               isCompactRail ? 'w-[228px] max-w-[74vw] lg:w-[68px]' : 'w-[228px] max-w-[74vw] lg:w-[252px]',
               drawerOpen ? 'translate-x-0' : '-translate-x-full',
             )}
@@ -1339,7 +1376,7 @@ export default function App() {
             {/* Brand Header */}
             <div
               className={cn(
-                'flex h-12 shrink-0 items-center border-b border-black/[0.06] dark:border-white/[0.06] lg:h-14',
+                'flex h-12 shrink-0 items-center border-b border-[var(--coss-border)] lg:h-14',
                 isCompactRail ? 'justify-center px-2' : 'justify-between px-3.5 lg:px-4',
               )}
             >
@@ -1353,30 +1390,20 @@ export default function App() {
                   汐
                 </span>
                 <div className={cn('leading-tight', isCompactRail && 'lg:hidden')}>
-                  <div className="text-[14.5px] font-semibold tracking-tight text-zinc-900 dark:text-zinc-50 lg:text-[15px]">
+                  <div className="text-[14.5px] font-semibold tracking-tight text-[var(--coss-text)] lg:text-[15px]">
                     Kenshio
                   </div>
                 </div>
               </button>
               {!isCompactRail && (
-                <div className="flex shrink-0 items-center gap-1">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    onClick={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
-                    title={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
-                    aria-label={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
-                    className="size-8 rounded-lg text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100"
-                  >
-                    {theme === 'dark' ? <Sun className="size-4" /> : <Moon className="size-4" />}
-                  </Button>
+                <div className="flex shrink-0 items-center gap-0.5 lg:hidden">
                   <Button
                     variant="ghost"
                     size="icon"
                     onClick={() => setDrawerOpen(false)}
                     title="关闭侧边栏"
                     aria-label="关闭侧边栏"
-                    className="size-8 rounded-lg text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100 lg:hidden"
+                    className="size-8 rounded-lg"
                   >
                     <X className="size-4" />
                   </Button>
@@ -1414,11 +1441,11 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setCmdkOpen(true)}
-                  className="flex h-9 w-full cursor-pointer items-center gap-2 rounded-[10px] border border-black/[0.08] bg-black/[0.025] px-3 text-[13px] text-zinc-500 transition-colors hover:border-black/[0.14] hover:bg-white hover:text-zinc-800 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-400 dark:hover:border-white/[0.15] dark:hover:bg-white/[0.06] dark:hover:text-zinc-200"
+                  className="flex h-9 w-full cursor-pointer items-center gap-2 rounded-xl border border-[var(--coss-border)] bg-[var(--coss-input-bg)] px-3 text-[13px] text-[var(--coss-muted)] shadow-[var(--coss-shadow-xs)] transition-colors hover:border-[var(--coss-brand-border)] hover:text-[var(--coss-text)]"
                 >
-                  <Search className="size-4 shrink-0 opacity-70" />
-                  <span className="flex-1 truncate text-left">快速搜索或跳转…</span>
-                  <kbd className="hidden rounded border border-black/[0.08] bg-white/80 px-1.5 py-0.5 font-mono text-[12px] text-zinc-400 dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-400 lg:inline-block">
+                  <Search className="size-4 shrink-0 text-[var(--coss-brand-fg)] opacity-80" />
+                  <span className="flex-1 truncate text-left">搜索功能或设置…</span>
+                  <kbd className="hidden rounded-md border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] px-1.5 py-0.5 font-mono text-[12px] font-medium text-[var(--coss-muted)] lg:inline-block">
                     ⌘K
                   </kbd>
                 </button>
@@ -1428,11 +1455,11 @@ export default function App() {
             {/* Navigation */}
             <nav className={cn('flex-1 overflow-y-auto py-3.5 space-y-0.5', isCompactRail ? 'px-2' : 'px-2.5')}>
               {!isCompactRail && (
-                <div className="px-3 pb-1.5 text-[12px] font-medium tracking-wide text-zinc-400 dark:text-zinc-500">
+                <div className="px-3 pb-1.5 text-[12px] font-medium tracking-wide text-[var(--coss-muted)]">
                   工作台
                 </div>
               )}
-              {PRIMARY_NAV_ITEMS.map((item) => {
+              {PRIMARY_NAV_ITEMS.filter((item) => workspaceTabs(item.id).length > 0).map((item) => {
                 const Icon = item.icon;
                 const active = activeRoute.nav === item.id && !extShell;
                 const badge = item.badgeKey ? navBadges[item.badgeKey] : 0;
@@ -1446,11 +1473,11 @@ export default function App() {
                       'relative flex w-full items-center rounded-[10px] text-[13px] font-medium transition-colors cursor-pointer lg:text-[13.5px]',
                       isCompactRail ? 'justify-center py-2.5 px-0' : 'gap-2.5 px-2.5 py-2 lg:gap-3 lg:px-3 lg:py-2.5',
                       active
-                        ? 'bg-black/[0.06] text-zinc-950 dark:bg-white/[0.09] dark:text-zinc-50'
-                        : 'text-zinc-600 hover:bg-black/[0.04] hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-white/[0.05] dark:hover:text-zinc-100',
+                        ? 'bg-[var(--coss-brand-soft)] text-[var(--coss-text)] font-semibold before:absolute before:left-0 before:top-2 before:bottom-2 before:w-[3px] before:rounded-r-full before:bg-[var(--coss-brand)]'
+                        : 'text-[var(--coss-muted)] hover:bg-[var(--coss-surface-subtle)] hover:text-[var(--coss-text)]',
                     )}
                   >
-                    <Icon className={cn('size-[18px] shrink-0', active ? 'text-[#0f766e] dark:text-[#38b2ac]' : 'opacity-75')} />
+                    <Icon className={cn('size-[18px] shrink-0', active ? 'text-[var(--coss-brand-fg)]' : 'opacity-75')} />
                     {!isCompactRail && <span className="truncate">{item.label}</span>}
                     {badge > 0 &&
                       (isCompactRail ? (
@@ -1466,9 +1493,9 @@ export default function App() {
 
               {/* 已置顶的外部扩展页 */}
               {pinnedExtPages.length > 0 && (
-                <div className={cn('pt-2.5 mt-2.5 border-t border-black/[0.06] dark:border-white/[0.06]', isCompactRail && 'lg:border-t-0 lg:pt-1 lg:mt-1')}>
+                <div className={cn('pt-2.5 mt-2.5 border-t border-[var(--coss-border)]', isCompactRail && 'lg:border-t-0 lg:pt-1 lg:mt-1')}>
                   {!isCompactRail && (
-                    <div className="px-3 pb-1.5 text-[12px] font-medium tracking-wide text-zinc-400 dark:text-zinc-500">
+                    <div className="px-3 pb-1.5 text-[12px] font-medium tracking-wide text-[var(--coss-muted)]">
                       已置顶
                     </div>
                   )}
@@ -1479,7 +1506,7 @@ export default function App() {
               )}
 
               {/* Collapsible Extension Workspaces Group */}
-              <div className={cn('pt-2.5 mt-2.5 border-t border-black/[0.06] dark:border-white/[0.06]', isCompactRail && 'lg:border-t-0 lg:pt-1 lg:mt-1')}>
+              <div className={cn('pt-2.5 mt-2.5 border-t border-[var(--coss-border)]', isCompactRail && 'lg:pt-2 lg:mt-2')}>
                 {isCompactRail ? (
                   <div className="space-y-0.5">
                     {collapsibleExtPages.map((pg) => renderExtNavItem(pg, true))}
@@ -1489,7 +1516,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => setExtExpanded((v) => !v)}
-                      className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-[12px] font-medium tracking-wide text-zinc-400 hover:text-zinc-700 dark:text-zinc-500 dark:hover:text-zinc-300 transition-colors cursor-pointer"
+                      className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-[12px] font-medium tracking-wide text-[var(--coss-muted)] hover:text-[var(--coss-text)] transition-colors cursor-pointer"
                     >
                       <span>扩展工作台 ({collapsibleExtPages.length})</span>
                       <ChevronRight className={cn('size-4 transition-transform duration-150', extExpanded && 'rotate-90')} />
@@ -1498,7 +1525,7 @@ export default function App() {
                     {extExpanded && (
                       <div className="mt-0.5 space-y-0.5">
                         {collapsibleExtPages.length === 0 ? (
-                          <div className="px-3 py-2 text-[12px] text-zinc-400">暂无独立扩展页</div>
+                          <div className="px-3 py-2 text-[12px] text-[var(--coss-muted)]">暂无独立扩展页</div>
                         ) : (
                           collapsibleExtPages.map((pg) => renderExtNavItem(pg, false))
                         )}
@@ -1510,7 +1537,7 @@ export default function App() {
             </nav>
 
             {/* Fixed Sidebar Footer */}
-            <div className={cn('shrink-0 border-t border-black/[0.06] dark:border-white/[0.06]', isCompactRail ? 'p-2 space-y-1.5' : 'p-3 space-y-2')}>
+            <div className={cn('shrink-0 border-t border-[var(--coss-border)]', isCompactRail ? 'p-2 space-y-1.5' : 'p-3 space-y-2')}>
               <button
                 type="button"
                 onClick={() => selectNav('system')}
@@ -1519,19 +1546,19 @@ export default function App() {
                   'relative flex w-full items-center rounded-[10px] text-[13.5px] font-medium transition-colors cursor-pointer',
                   isCompactRail ? 'justify-center py-2.5 px-0' : 'justify-between px-3 py-2.5',
                   activeRoute.nav === 'system' && !extShell
-                    ? 'bg-black/[0.06] text-zinc-950 dark:bg-white/[0.09] dark:text-zinc-50'
-                    : 'text-zinc-600 hover:bg-black/[0.04] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.05] dark:hover:text-zinc-100',
+                    ? 'bg-[var(--coss-brand-soft)] text-[var(--coss-text)] font-semibold before:absolute before:left-0 before:top-2 before:bottom-2 before:w-[3px] before:rounded-r-full before:bg-[var(--coss-brand)]'
+                    : 'text-[var(--coss-muted)] hover:bg-[var(--coss-surface-subtle)] hover:text-[var(--coss-text)]',
                 )}
               >
                 <span className="flex items-center gap-3">
-                  <Settings className={cn('size-[18px]', activeRoute.nav === 'system' && !extShell && 'text-[#0f766e] dark:text-[#38b2ac]')} />
+                  <Settings className={cn('size-[18px]', activeRoute.nav === 'system' && !extShell && 'text-[var(--coss-brand-fg)]')} />
                   {!isCompactRail && <span>{SYSTEM_NAV_ITEM.label}</span>}
                 </span>
               </button>
 
               <div
                 className={cn(
-                  'flex items-center text-[12px] text-zinc-400 dark:text-zinc-500',
+                  'flex items-center text-[12px] text-[var(--coss-muted)]',
                   isCompactRail ? 'flex-col gap-1.5' : 'justify-between px-2.5 pt-0.5',
                 )}
               >
@@ -1541,13 +1568,13 @@ export default function App() {
                     <span>{status.safeMode ? '安全模式' : '在线运行'}</span>
                   </span>
                 )}
-                <div className={cn('flex items-center shrink-0', isCompactRail ? 'flex-col gap-1' : 'gap-1.5')}>
+                <div className={cn('flex items-center shrink-0', isCompactRail ? 'flex-col gap-1' : 'gap-1')}>
                   <button
                     type="button"
                     title={theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
                     onClick={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
                     className={cn(
-                      'inline-flex items-center gap-1 rounded-md hover:bg-black/[0.05] hover:text-zinc-800 dark:hover:bg-white/[0.08] dark:hover:text-zinc-200 transition-colors cursor-pointer',
+                      'inline-flex items-center gap-1 rounded-md hover:bg-[var(--coss-surface-subtle)] hover:text-[var(--coss-text)] transition-colors cursor-pointer',
                       isCompactRail ? 'p-1.5' : 'px-2 py-1.5',
                     )}
                   >
@@ -1558,7 +1585,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => void logout()}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40 dark:hover:text-red-400 transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 hover:bg-red-500/10 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer"
                       title="退出登录"
                     >
                       <LogOut className="size-4" />
@@ -1593,7 +1620,7 @@ export default function App() {
             )}
 
             {/* Mobile Top Header */}
-            <header className="kenshio-sticky-bar sticky top-0 z-20 flex h-12 shrink-0 items-center justify-between border-b border-black/[0.08] px-3 dark:border-white/[0.08] lg:hidden">
+            <header className="kenshio-sticky-bar sticky top-0 z-20 flex h-12 shrink-0 items-center justify-between border-b border-[var(--coss-border)] px-3 lg:hidden">
               <Button
                 variant="ghost"
                 size="icon"
@@ -1624,11 +1651,11 @@ export default function App() {
             </header>
 
             {/* Workspace Sub Tabs（chat 沉浸模式和独立扩展页不显示二级栏） */}
-            {activeRoute.nav !== 'chat' && !extShell && WORKSPACE_SUB_TABS[activeRoute.nav].length > 1 && (
-              <div className="kenshio-sticky-bar kenshio-no-scrollbar sticky top-12 z-10 shrink-0 overflow-x-auto border-b border-black/[0.07] px-4 py-2.5 dark:border-white/[0.07] sm:px-6 lg:top-0 lg:px-8">
+            {activeRoute.nav !== 'chat' && !extShell && workspaceTabs(activeRoute.nav).length > 1 && (
+              <div className="kenshio-sticky-bar kenshio-no-scrollbar sticky top-12 z-20 shrink-0 overflow-x-auto border-b border-[var(--coss-border)] px-4 py-2 sm:px-6 lg:top-0 lg:px-8">
                 <div className="flex items-center gap-1.5">
-                  {WORKSPACE_SUB_TABS[activeRoute.nav].map((spec) => {
-                    const active = activeRoute.subTab === spec.id;
+                  {workspaceTabs(activeRoute.nav).map((spec) => {
+                    const active = activeRoute.subTab === spec.id || (!workspaceTabs(activeRoute.nav).some((tab) => tab.id === activeRoute.subTab) && workspaceTabs(activeRoute.nav)[0]?.id === spec.id);
                     return (
                       <button
                         key={spec.id}
@@ -1637,13 +1664,13 @@ export default function App() {
                         className={cn(
                           'relative inline-flex h-9 items-center whitespace-nowrap px-3 text-[13px] font-medium transition-colors cursor-pointer',
                           active
-                            ? 'text-zinc-950 dark:text-zinc-50'
-                            : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100',
+                            ? 'text-[var(--coss-text)] font-semibold'
+                            : 'text-[var(--coss-muted)] hover:text-[var(--coss-text)]',
                         )}
                       >
                         {spec.label}
                         {active && (
-                          <span className="absolute inset-x-3 -bottom-2.5 h-[2px] rounded-full bg-[#0f766e] dark:bg-[#38b2ac]" />
+                          <span className="absolute inset-x-3 -bottom-2 h-[2px] rounded-full bg-[var(--coss-brand)]" />
                         )}
                       </button>
                     );

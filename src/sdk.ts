@@ -13,6 +13,7 @@ export { SAFE_SCOPE_KEY_RE } from './ledger/privacy.ts';
 export { scopeKeyOf } from './engine/scope.ts';
 export { snapshotToolEvent } from './engine/persona-resolve.ts';
 export type { RankedCandidate } from './plugins/storage-sqlite/segmenter.ts';
+export { assertPublicHttpUrl, assertPublicUrl, createReranker } from './runtime/rerank.ts';
 export { isIpLiteral, isPrivateAddress, resolveHostAddresses } from './runtime/net-guard.ts';
 export {
   configureSystemProxy,
@@ -23,6 +24,17 @@ export {
 export type { SystemProxyConfig } from './runtime/proxy.ts';
 export { isToolSpillPath, resolveToolSpill } from './engine/tool-spill.ts';
 export { sandboxSidecarEndpoint, selectSandboxDriver, type SandboxDriverMode } from './runtime/sandbox-config.ts';
+export {
+  base32Decode,
+  base32Encode,
+  generateRecoveryCodes,
+  generateTotp,
+  hashRecoveryCode,
+  normalizeRecoveryCode,
+  recoveryHashMatches,
+  TotpStateStore,
+  verifyTotp,
+} from './plugins/webui/totp-state.ts';
 
 export type {
   LocalSandboxRequest,

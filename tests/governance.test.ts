@@ -13,6 +13,7 @@ import {
   resolveRule,
 } from '../src/plugins/governance/policy.ts';
 import { GovernanceStore } from '../src/plugins/governance/store.ts';
+import { forall, forallAsync } from './helpers/property.ts';
 
 /**
  * 核心 governance：非好友私聊 / 群临时会话的每日回复上限。
@@ -217,6 +218,38 @@ describe('core governance: 流水线接线', () => {
     store.dispose();
   });
 
+  it('publishes the new rule snapshot only after persistence succeeds', () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-governance-store-'));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const store = new GovernanceStore(dataDir);
+    try {
+      forall('governance-persist-before-publish', (rng) => ({
+        scope: rng.pick(['*', 'group:*', 'private:*']),
+        rate: rng.int(1, 200),
+        replace: rng.bool(),
+      }), ({ scope, rate, replace }) => {
+        const current = { [scope]: {
+          sessionId: scope, enabled: true, mode: 'deny', wakeMode: 'at_only', rateLimitPerMin: rate,
+        } } as const;
+        const next = replace ? { [scope]: { ...current[scope]!, rateLimitPerMin: rate + 1 } } : {};
+        store.replaceRules(current);
+        fs.unlinkSync(store.file);
+        fs.mkdirSync(store.file);
+        try {
+          expect(() => store.replaceRules(next)).toThrow();
+          expect(store.rules).toEqual(current);
+        } finally {
+          fs.rmdirSync(store.file);
+        }
+        store.replaceRules(next);
+        expect(store.rules).toEqual(next);
+        expect(new GovernanceStore(dataDir).rules).toEqual(next);
+      }, { runs: 16 });
+    } finally {
+      store.dispose();
+    }
+  });
+
   function makeEvent(subType: string, chatType: 'private' | 'group' = 'private'): UnifiedMessageEvent {
     return {
       platform: 'onebot',
@@ -292,6 +325,42 @@ describe('core governance: 流水线接线', () => {
     // 窗口内的普通群消息会被 chat-gate 放行进模型：旧实现完全绕过 rateWindows，连聊阶段等于无限触发。
     expect(await admitted(ctx, groupEvent({ text: '接着说' }))).toBe(true);
     expect(await admitted(ctx, groupEvent({ text: '继续聊' }))).toBe(false);
+  });
+
+  it('updates the current session without modifying its inherited governance rule', async () => {
+    const { ctx } = await setup();
+    ctx.provide('auth', { isAdmin: () => true });
+    let group = 888_001;
+    await forallAsync('governance-session-metadata-inheritance', (rng) => ({
+      rate: rng.int(1, 200),
+      label: `群-${rng.string('abcdef012345', 2, 25)}`,
+      model: `model-${rng.string('abcdef012345', 2, 25)}`,
+    }), async ({ rate, label, model }) => {
+      for (const wildcard of ['*', 'group:*']) {
+        const groupId = String(group++);
+        const event = groupEvent({ groupId, sessionId: `group:${groupId}` });
+        const sessionId = event.sessionId;
+        const initial = { mode: 'allow', wakeMode: 'at_only', rateLimitPerMin: rate } as const;
+        const inherited = ctx.governance.upsertRule({ sessionId: wildcard, ...initial });
+
+        expect(await ctx.pipeline.runTool('session_name', { _raw: label }, event)).toContain(label);
+        expect(await ctx.pipeline.runTool('session_set', { _raw: `topic ${label}` }, event)).toContain('topic');
+        expect(await ctx.pipeline.runTool('session_provider', { _raw: model }, event)).toContain(model);
+        const metadata = { id: sessionId, sessionId, name: label, modelOverride: { uid: model } };
+        expect(ctx.governance.getRule(sessionId, 'group')).toMatchObject({
+          ...metadata, ...initial, variables: { topic: label },
+        });
+        expect(ctx.governance.getRule('group:other', 'group')).toEqual(inherited);
+
+        expect(await ctx.pipeline.runTool('session_unset', { _raw: 'topic' }, event)).toContain('topic');
+        const updated = { mode: 'deny', wakeMode: 'command_only', rateLimitPerMin: rate - 1 } as const;
+        const updatedWildcard = ctx.governance.upsertRule({ sessionId: wildcard, ...updated });
+        expect(ctx.governance.getRule(sessionId, 'group')).toMatchObject({ ...metadata, ...updated });
+        expect(ctx.governance.getRule(sessionId, 'group')?.variables).toBeUndefined();
+        expect(ctx.governance.getRule('group:other', 'group')).toEqual(updatedWildcard);
+        expect(ctx.governance.deleteRule(wildcard)).toBe(true);
+      }
+    }, { runs: 12 });
   });
 
   it('opens the continuous-chat window after a real reply even when governance sees no explicit @ (wake-word path)', async () => {

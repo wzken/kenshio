@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as webchatPlugin from '../../plugins/ext-webchat/index.ts';
 import * as researchPlugin from '../../plugins/ext-research/index.ts';
 import type { TurnMeta } from '../../src/contracts.ts';
+import { createEffectDispatcher } from '../../src/engine/effects.ts';
 import type { TurnRunnerConfig } from '../../src/engine/turn-runner.ts';
 import { v2TurnEnabled } from '../../src/kernel.ts';
 import {
@@ -75,6 +76,30 @@ describe('LIVE v2 主线闭环', () => {
     expect(reply!.sessionId).toBe('private:web-guest');
     expect((reply!.data as { text: string }).text).toBe('收到啦');
     expect(h.llm.calls[0]!.sessionId).toBe('private:web-guest');
+  });
+
+  it.each([
+    ['private', 'qq:private:u1', privateEvent],
+    ['group', 'qq:group:100', groupEvent],
+  ] as const)('builds a speaker-labelled transcript from utterances only in %s chats', async (_chat, scopeKey, event) => {
+    const h = await harness();
+    await h.send(event({ senderName: 'Alice', text: '第一轮问题', messageId: 'history-first' }));
+    const effects = createEffectDispatcher({ db: h.db, platform: h.platform });
+    const visibility = scopeKey === 'qq:private:u1' ? 'private' : 'group_shared';
+    const receipts = await effects.dispatch([
+      { type: 'memory.upsert', scopeKey, visibility, content: '账本事实标记', subjectKey: 'fixture' },
+      { type: 'followup.schedule', scopeKey, visibility, dueAt: Date.now() + 60_000, reason: '调度指令标记' },
+    ]);
+    expect(receipts.map(({ ok }) => ok)).toEqual([true, true]);
+    expect(atomRows(h.db, scopeKey).map(({ kind }) => kind)).toEqual(['utterance', 'utterance', 'claim', 'directive']);
+
+    await h.send(event({ text: '第二轮问题', messageId: 'history-second' }));
+    const [first, second] = h.llm.calls;
+    const recent = second!.messages.find(({ content }) => typeof content === 'string' && content.startsWith('### 近期现场窗'));
+    expect(recent?.content).toEqual(expect.stringContaining('Alice: 第一轮问题'));
+    expect(recent?.content).not.toMatch(/账本事实标记|调度指令标记|第二轮问题/);
+    expect(recent?.content).toEqual(expect.stringContaining('助手: 收到啦'));
+    expect(second!.systemPrompt).toBe(first!.systemPrompt);
   });
 
   it('用 turn rule 选定人格隔离入站、工具保存与出站，自我记忆跨会话进入动态段', async () => {
@@ -292,7 +317,7 @@ describe('LIVE v2 主线闭环', () => {
     expect(atomRows(h.db, 'web:private:web-live').map((atom) => atom.content)).toEqual(['网页上问一句', '收到啦']);
   });
 
-  it('LIVE-03: prepare-context 槽位进入 user 消息而非 systemPrompt；斜杠 0-token 直通不写 atoms', async () => {
+  it('ENGINE-05: prepare-context 槽位进入 user 消息而非 systemPrompt；斜杠 0-token 直通不写 atoms', async () => {
     const h = await harness();
     const seen: string[] = [];
     h.ctx.on('bot/prepare-context', (req) => {

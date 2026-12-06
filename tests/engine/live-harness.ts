@@ -28,7 +28,9 @@ import type { TurnRunnerConfig } from '../../src/engine/turn-runner.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { initLedgerSchema } from '../../src/ledger/schema.ts';
 import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
+import { createRecentHistoryService } from '../../src/ledger/recent-history.ts';
 import { createRecallService } from '../../src/ledger/recall.ts';
+import { queryEmbeddingForRecall } from '../../src/engine/recall-embedding.ts';
 import { ensureVectorIndex } from '../../src/ledger/indexes.ts';
 import { startEmbeddingBackfill, type EmbeddingBackfill } from '../../src/ledger/embedding-backfill.ts';
 import { createPlatformManager } from '../../src/runtime/platform-manager.ts';
@@ -350,8 +352,10 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   } else {
     media.registerEnricher('asr', createAsrEnricher(() => llm.service));
   }
-  const workingMemory = createWorkingMemoryAssembler(db);
-  const recall = createRecallService(db);
+  const recentHistory = createRecentHistoryService(db);
+  ctx.provide('recentHistory', recentHistory);
+  const workingMemory = createWorkingMemoryAssembler(db, { recentHistory });
+  const recall = { ...createRecallService(db), queryEmbedding: (text: string, signal: AbortSignal, timeoutMs?: number) => queryEmbeddingForRecall({ llm: llm.service, db, text, signal, timeoutMs, log: { warn: (message, detail) => console.warn(message, detail) } }) };
   ctx.provide('workingMemory', workingMemory);
   ctx.provide('recall', recall);
   const graph = createExplicitStateGraph();
@@ -417,9 +421,6 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   const runner = createTurnRunner({
     ctx, db, graph, actor, effects, platform,
     pipeline: ctx.pipeline,
-    workingMemory, recall,
-    personas: cognitive.personas,
-    privacy: cognitive.privacy,
     ...(ctx.get('governance') ? { governance: ctx.get('governance') } : {}),
     llm: llm.service,
     enricher: createInboundEnricher({ media, fetchImpl, timeoutMs: 2000 }),

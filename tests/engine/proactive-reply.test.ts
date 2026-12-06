@@ -5,6 +5,7 @@ import type { FollowupDirectiveRecord } from '../../src/engine/proactive/schedul
 import { createRecallService } from '../../src/ledger/recall.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
+import { createRecentHistoryService } from '../../src/ledger/recent-history.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
 const NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
@@ -21,7 +22,7 @@ describe('proactive reply working memory', () => {
     const db = openLedgerDb();
     cleanups.push(() => db.close());
     const personas = createCognitiveLedger(db).personas;
-    const workingMemory = createWorkingMemoryAssembler(db);
+    const workingMemory = createWorkingMemoryAssembler(db, { recentHistory: createRecentHistoryService(db) });
     const recall = createRecallService(db);
     const calls: ChatRequest[] = [];
     let reply = '主动跟进消息';
@@ -59,8 +60,8 @@ describe('proactive reply working memory', () => {
     };
     const generator = createProactiveReplyGenerator({
       personas,
-      workingMemory,
-      recall,
+      getWorkingMemory: () => workingMemory,
+      getRecall: () => recall,
       llm,
       now: () => NOW,
       ...(residentTools ? { residentTools } : {}),
@@ -114,7 +115,7 @@ describe('proactive reply working memory', () => {
       createdAt: NOW - 60_000,
     });
     const personas = createCognitiveLedger(db).personas;
-    const workingMemory = createWorkingMemoryAssembler(db);
+    const workingMemory = createWorkingMemoryAssembler(db, { recentHistory: createRecentHistoryService(db) });
     const recall = createRecallService(db);
     const calls: ChatRequest[] = [];
     const llm: LlmService = {
@@ -151,8 +152,8 @@ describe('proactive reply working memory', () => {
     };
     const generator = createProactiveReplyGenerator({
       personas,
-      workingMemory,
-      recall,
+      getWorkingMemory: () => workingMemory,
+      getRecall: () => recall,
       llm,
       now: () => NOW,
     });

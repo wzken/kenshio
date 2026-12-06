@@ -12,7 +12,7 @@ import {
 } from '../../components/ui/coss';
 import { extApi } from '../../lib/ext-api';
 import { emitToast } from '../../lib/use-toast';
-import { api, cn, errorCopy } from '../../lib/utils';
+import { api, cn, configActivationFailure, errorCopy, savePluginConfig } from '../../lib/utils';
 import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection } from './shared';
 import { TtsAudioPlayer, TtsLanguageSelect, TtsVoiceLibrary } from './TtsVoiceLibrary';
 import { TTS_PROVIDERS, type TtsProvider, type VoiceProfile } from './tts-options';
@@ -259,8 +259,9 @@ export function TtsView({ pluginName }: { pluginName: string }) {
         maxChars: Math.round(Math.max(20, Math.min(2000, draft.maxChars || 300))),
         timeoutMs: Math.round(Math.max(3000, Math.min(60000, draft.timeoutMs || 15000))),
       };
-      await api('PUT', configPath, { data: payload });
-      emitToast('语音合成配置已保存并即时生效', 'success');
+      const result = await savePluginConfig('PUT', configPath, { data: payload });
+      if (result.activationFailed) emitToast(configActivationFailure(result), 'error');
+      else emitToast('语音合成配置已保存并即时生效', 'success');
       if (draft.provider !== savedDraft.provider) {
         setPreviewSelection('');
         setPreviewAudio(null);
@@ -284,7 +285,12 @@ export function TtsView({ pluginName }: { pluginName: string }) {
     setError('');
     try {
       const next = { ...savedDraft, ...changes };
-      await api('PUT', configPath, { data: { ...next, apiKey: undefined } });
+      const result = await savePluginConfig('PUT', configPath, { data: { ...next, apiKey: undefined } });
+      if (result.activationFailed) {
+        emitToast(configActivationFailure(result), 'error');
+        await load();
+        return false;
+      }
       setSavedDraft(next);
       setDraft((prev) => prev.provider === savedDraft.provider ? { ...prev, ...changes } : prev);
       if (voice) emitToast('已设为当前音色', 'success');

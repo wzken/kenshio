@@ -7,8 +7,23 @@ import {
   Context,
   pluginLogger,
   writeJsonAtomic,
+  base32Encode,
+  generateRecoveryCodes,
+  hashRecoveryCode,
+  TotpStateStore,
   type PluginConfigSchema,
   type WebuiResponse,
+} from '#kenshio/sdk';
+
+export {
+  base32Decode,
+  base32Encode,
+  generateRecoveryCodes,
+  generateTotp,
+  hashRecoveryCode,
+  normalizeRecoveryCode,
+  recoveryHashMatches,
+  verifyTotp,
 } from '#kenshio/sdk';
 
 export const name = 'ext-maintenance';
@@ -23,106 +38,7 @@ export const schema: PluginConfigSchema = {
   },
 };
 
-// ---------------------------------------------------------------------------
-// Base32 / TOTP（RFC 4648 / RFC 6238，无外部依赖）
-// ---------------------------------------------------------------------------
-
-const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-
-export function base32Encode(buffer: Uint8Array): string {
-  let bits = 0;
-  let value = 0;
-  let output = '';
-  for (const byte of buffer) {
-    value = (value << 8) | byte;
-    bits += 8;
-    while (bits >= 5) {
-      bits -= 5;
-      output += BASE32_ALPHABET[(value >> bits) & 31];
-    }
-  }
-  if (bits > 0) output += BASE32_ALPHABET[(value << (5 - bits)) & 31];
-  return output;
-}
-
-export function base32Decode(input: string): Buffer {
-  let bits = 0;
-  let value = 0;
-  const output: number[] = [];
-  for (const char of input.toUpperCase().replace(/[^A-Z2-7]/g, '')) {
-    value = (value << 5) | BASE32_ALPHABET.indexOf(char);
-    bits += 5;
-    if (bits >= 8) {
-      bits -= 8;
-      output.push((value >> bits) & 0xff);
-    }
-  }
-  return Buffer.from(output);
-}
-
-/** RFC 6238：HMAC-SHA1 + 30s 步长 + 6 位动态码。 */
-export function generateTotp(secret: string, nowMs = Date.now(), stepSec = 30): string {
-  const counter = Buffer.alloc(8);
-  counter.writeBigUInt64BE(BigInt(Math.floor(nowMs / 1000 / stepSec)));
-
-  const hmac = crypto.createHmac('sha1', base32Decode(secret)).update(counter).digest();
-  const offset = hmac[hmac.length - 1]! & 0x0f;
-  const binary =
-    ((hmac[offset]! & 0x7f) << 24) |
-    (hmac[offset + 1]! << 16) |
-    (hmac[offset + 2]! << 8) |
-    hmac[offset + 3]!;
-  return String(binary % 1_000_000).padStart(6, '0');
-}
-
-export function verifyTotp(secret: string, code: string, nowMs = Date.now()): boolean {
-  const cleaned = String(code ?? '').trim();
-  if (!secret || !/^\d{6}$/.test(cleaned)) return false;
-  return [-1, 0, 1].some((window) =>
-    crypto.timingSafeEqual(
-      Buffer.from(generateTotp(secret, nowMs + window * 30_000)),
-      Buffer.from(cleaned),
-    ),
-  );
-}
-
-// ---------------------------------------------------------------------------
-// TOTP 一次性恢复码：明文只在生成时返回一次，磁盘仅存 SHA-256
-// ---------------------------------------------------------------------------
-
-export const RECOVERY_CODE_COUNT = 8;
-
-/** 统一恢复码格式：大写字母数字、忽略连字符（便于用户手输）。 */
-export function normalizeRecoveryCode(raw: unknown): string {
-  return typeof raw === 'string' ? raw.trim().toUpperCase().replace(/-/g, '') : '';
-}
-
-export function hashRecoveryCode(raw: unknown): string {
-  return crypto.createHash('sha256').update(normalizeRecoveryCode(raw)).digest('hex');
-}
-
-/** 生成 8 个 10 位十六进制恢复码（5-5 分组显示，哈希按无分隔形式计算）。 */
-export function generateRecoveryCodes(count = RECOVERY_CODE_COUNT): string[] {
-  const total = Math.max(1, Math.min(32, Math.floor(count) || RECOVERY_CODE_COUNT));
-  const codes: string[] = [];
-  while (codes.length < total) {
-    const raw = crypto.randomBytes(5).toString('hex').toUpperCase();
-    const pretty = `${raw.slice(0, 5)}-${raw.slice(5)}`;
-    if (!codes.includes(pretty)) codes.push(pretty);
-  }
-  return codes;
-}
-
-/** 常量时间比较两个十六进制哈希（长度不一致直接判否）。 */
-export function recoveryHashMatches(stored: string, candidate: string): boolean {
-  try {
-    const left = Buffer.from(stored, 'hex');
-    const right = Buffer.from(candidate, 'hex');
-    return left.length > 0 && left.length === right.length && crypto.timingSafeEqual(left, right);
-  } catch {
-    return false;
-  }
-}
+// TOTP verification and persistent recovery-code state live in WebUI core.
 
 // ---------------------------------------------------------------------------
 // 诊断脱敏
@@ -869,14 +785,6 @@ interface BackupManifest {
   items: BackupEntry[];
 }
 
-interface TotpState {
-  secret: string;
-  pendingSecret?: string;
-  enabled: boolean;
-  /** 一次性恢复码的 SHA-256（十六进制）；明文只在启用时返回一次。 */
-  recoveryHashes?: string[];
-}
-
 const BACKUP_STATE_FILE = 'backup-state.json'; // lastAutoDay 持久化，插件重载/重启后同一分钟不重复自动备份
 const BACKUP_FILE_RE = /^backup-slot-\d+\.tar\.gz$/;
 const BACKUP_TICK_MS = 30_000;
@@ -925,7 +833,19 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       ? path.resolve(rootDir, override)
       : path.join(rootDir, 'core', '.boot-state.json');
   };
-  const totpPath = path.join(pluginDir, 'security-totp.json');
+  const webui = ctx.webui as typeof ctx.webui & { totpState?: TotpStateStore };
+  const totp = webui.totpState ?? new TotpStateStore(path.join(pluginDir, 'security-totp.json'), Boolean(config.enableTotp));
+  if (!webui.totpState) {
+    const fallbackStore = totp;
+    ctx.webui.registerAuthHook(async (req) => {
+      if (!fallbackStore.enabled) return true;
+      const raw = req?.body?.totpCode ?? req?.body?.code ?? req?.headers?.['x-totp'] ?? req?.headers?.['X-TOTP'];
+      const code = Array.isArray(raw) ? raw[0] : raw;
+      const recovery = req?.body?.recoveryCode ?? req?.body?.recovery_code ?? req?.body?.backupCode
+        ?? (typeof code === 'string' && !/^\d{6}$/.test(code.trim()) ? code : undefined);
+      return fallbackStore.verifyCodeOrConsumeRecovery(code, recovery);
+    });
+  }
   const manifestPath = path.join(backupsDir, 'manifest.json');
   const statePath = path.join(pluginDir, BACKUP_STATE_FILE);
 
@@ -997,12 +917,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
   };
 
-  // TOTP：security-totp.json 是唯一事实源。文件已存在就忽略 schema 默认 enableTotp，避免禁用后重启复活 2FA。
-  let totp: TotpState = fs.existsSync(totpPath)
-    ? readJson<TotpState>(totpPath, { secret: '', enabled: false })
-    : { secret: '', enabled: Boolean(config.enableTotp) };
-
-  const isTotpOn = (): boolean => Boolean(totp.enabled && totp.secret);
+  // security-totp.json remains the persisted source of truth. Core owns the active store.
+  const isTotpOn = (): boolean => totp.enabled;
+  const totpSnapshot = () => totp.snapshot;
 
   // 备份默认不包含 TOTP 密钥、endpoints（上游模型凭据）与自身备份状态文件。
   const isSensitiveRel = (relativePath: string): boolean =>
@@ -1228,32 +1145,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     return () => clearInterval(timer);
   });
 
-  ctx.webui.registerAuthHook(async (req) => {
-    if (!isTotpOn()) return true;
-    const raw =
-      req?.body?.totpCode ?? req?.body?.code ?? req?.headers?.['x-totp'] ?? req?.headers?.['X-TOTP'];
-    const code = Array.isArray(raw) ? raw[0] : raw;
-    const recovery = req?.body?.recoveryCode ?? req?.body?.recovery_code ?? req?.body?.backupCode
-      ?? (typeof code === 'string' && !/^\d{6}$/.test(code.trim()) ? code : undefined);
-    return verifyCurrentTotpOrRecovery(code, recovery);
-  });
-
-
-  const verifyCurrentTotpOrRecovery = (rawCode: unknown, rawRecovery: unknown): boolean => {
-    const code = String(rawCode ?? '').trim();
-    if (isTotpOn() && /^\d{6}$/.test(code) && verifyTotp(totp.secret, code)) return true;
-    const recovery = normalizeRecoveryCode(rawRecovery);
-    if (!/^[A-Z0-9]{8,16}$/.test(recovery)) return false;
-    const candidate = hashRecoveryCode(recovery);
-    const hashes = totp.recoveryHashes ?? [];
-    const index = hashes.findIndex((stored) => recoveryHashMatches(stored, candidate));
-    if (index < 0) return false;
-    // 一次性：用掉即从持久化列表移除。
-    const next = { ...totp, recoveryHashes: hashes.filter((_, i) => i !== index) };
-    writeJson(totpPath, next);
-    totp = next;
-    return true;
-  };
+  const verifyCurrentTotpOrRecovery = (rawCode: unknown, rawRecovery: unknown): boolean =>
+    totp.verifyCodeOrConsumeRecovery(rawCode, rawRecovery);
 
   const dirBytes = (dir: string): number => {
     if (!fs.existsSync(dir)) return 0;
@@ -1391,7 +1284,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         (item) => item.slot < maxKeep && fs.existsSync(path.join(backupsDir, item.file)),
       ),
       totpEnabled: isTotpOn(),
-      recoveryCodesRemaining: (totp.recoveryHashes ?? []).length,
+      recoveryCodesRemaining: (totpSnapshot().recoveryHashes ?? []).length,
       lastAutoDay,
     };
   });
@@ -1592,13 +1485,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   });
 
   ctx.webui.registerRoute(name, 'POST', '/totp/setup', (req) => {
-    const recoveryRemaining = (totp.recoveryHashes ?? []).length;
+    const current = totpSnapshot();
+    const recoveryRemaining = (current.recoveryHashes ?? []).length;
     if (req?.body?.statusOnly) {
       return {
         ok: true,
         enabled: isTotpOn(),
-        hasSecret: Boolean(totp.secret),
-        pending: Boolean(totp.pendingSecret),
+        hasSecret: Boolean(current.secret),
+        pending: Boolean(current.pendingSecret),
         recoveryCodesRemaining: recoveryRemaining,
       };
     }
@@ -1609,20 +1503,21 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         ok: false,
         enabled: true,
         error: '已启用 2FA：请先输入当前 6 位动态码或有效恢复码后再轮换密钥',
-        recoveryCodesRemaining: (totp.recoveryHashes ?? []).length,
+        recoveryCodesRemaining: (totpSnapshot().recoveryHashes ?? []).length,
       };
     }
 
+    const latest = totpSnapshot();
     const secret = base32Encode(crypto.randomBytes(20));
-    totp.pendingSecret = secret;
-    if (!totp.secret) totp.secret = secret;
-    writeJson(totpPath, totp);
+    if (!totp.save({ ...latest, pendingSecret: secret, secret: latest.secret || secret })) {
+      return { ok: false, error: '无法保存 2FA 设置' };
+    }
     return {
       ok: true,
       secret,
       otpauthUrl: `otpauth://totp/Kenshio:admin?secret=${secret}&issuer=Kenshio`,
       enabled: isTotpOn(),
-      recoveryCodesRemaining: (totp.recoveryHashes ?? []).length,
+      recoveryCodesRemaining: (totpSnapshot().recoveryHashes ?? []).length,
     };
   });
 
@@ -1632,25 +1527,27 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
     const disable =
       req?.body?.action === 'disable' || req?.body?.enable === false || req?.body?.enabled === false;
-    const candidate = disable ? totp.secret : (totp.pendingSecret || totp.secret);
-    if (!verifyTotp(candidate, code)) return { ok: false, enabled: isTotpOn(), error: '动态验证码无效' };
+    const current = totpSnapshot();
+    const candidate = disable ? current.secret : (current.pendingSecret || current.secret);
+    if (!totp.verifyTotp(code, candidate)) return { ok: false, enabled: isTotpOn(), error: '动态验证码无效' };
 
     if (disable) {
-      totp = { secret: totp.secret, enabled: false };
+      if (!totp.save({ secret: current.secret, enabled: false })) {
+        return { ok: false, enabled: isTotpOn(), error: '无法保存 2FA 设置' };
+      }
       config.enableTotp = false;
-      writeJson(totpPath, totp);
       return { ok: true, enabled: false, recoveryCodesRemaining: 0 };
     }
 
     // 启用成功才生成恢复码：磁盘只留哈希，明文仅在本次响应返回一次。
     const recoveryCodes = generateRecoveryCodes();
-    totp = {
+    const next = {
       secret: candidate,
       enabled: true,
       recoveryHashes: recoveryCodes.map((value) => hashRecoveryCode(value)),
     };
+    if (!totp.save(next)) return { ok: false, enabled: isTotpOn(), error: '无法保存 2FA 设置' };
     config.enableTotp = true;
-    writeJson(totpPath, totp);
     return {
       ok: true,
       enabled: true,

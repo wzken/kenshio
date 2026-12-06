@@ -7,41 +7,6 @@ export const SAFE_PLUGIN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
 export type PluginTarget = { id: string; kind: 'file' | 'dir'; relPath: string };
 
-/** 把外部传入的 id / 文件名 / `id/index.ts` 归一化为插件 id（不含扩展名）。 */
-export function normalizePluginId(raw: string): string {
-  const trimmed = String(raw ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  if (!trimmed || trimmed.includes('/') || trimmed.includes('..') || trimmed.startsWith('.')) {
-    throw new Error(`Invalid plugin id "${raw}"`);
-  }
-  const id = trimmed.endsWith('.ts') ? trimmed.slice(0, -3) : trimmed;
-  if (!SAFE_PLUGIN_ID_RE.test(id) || id.endsWith('.d')) {
-    throw new Error(`Invalid plugin id "${raw}"`);
-  }
-  return id;
-}
-
-/**
- * 解析插件目标形态：`plugins/<id>.ts`（单文件，历史形态）或 `plugins/<id>/index.ts`（目录形态）。
- * 目录形态允许同目录子模块，便于按职责拆分与插件内共享代码。
- */
-export function resolvePluginTarget(pluginsDir: string, raw: string): PluginTarget | undefined {
-  const id = normalizePluginId(raw);
-  const fileRel = `${id}.ts`;
-  if (fs.existsSync(path.join(pluginsDir, fileRel)) && fs.statSync(path.join(pluginsDir, fileRel)).isFile()) {
-    return { id, kind: 'file', relPath: fileRel };
-  }
-  const dirPath = path.join(pluginsDir, id);
-  const entry = path.join(dirPath, 'index.ts');
-  try {
-    if (fs.statSync(dirPath).isDirectory() && fs.statSync(entry).isFile()) {
-      return { id, kind: 'dir', relPath: `${id}/index.ts` };
-    }
-  } catch {
-    // not a directory plugin
-  }
-  return undefined;
-}
-
 /** 列出目录内所有插件目标；目录形态要求存在 `index.ts`，否则忽略（不当作插件）。 */
 export function listPluginTargets(pluginsDir: string): PluginTarget[] {
   if (!fs.existsSync(pluginsDir)) return [];

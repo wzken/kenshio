@@ -19,6 +19,7 @@ import * as authPlugin from '../../src/plugins/auth.ts';
 import * as lifecyclePlugin from '../../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../../src/engine/pipeline.ts';
 import * as webuiPlugin from '../../src/plugins/webui/index.ts';
+import * as pluginManagerPlugin from '../../src/plugins/webui/plugin-manager.ts';
 import * as extCommandMgr from '../../plugins/ext-command-mgr.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -85,14 +86,12 @@ describe('ext-command-mgr plugin', () => {
     const llm = new RecordingLlm(ctx);
 
     let port = 0;
-    const listening = new Promise<void>((resolve) => {
-      void ctx.plugin(webuiPlugin, {
-        rootDir: REPO_ROOT, dataDir: tempData, host: '127.0.0.1', port: 0, password: 'test-pass-123',
-        onListening: (p) => { port = p; resolve(); },
-      });
-    });
     cleanups.push(() => ctx.root.fiber.dispose());
-    await listening;
+    await ctx.plugin(pluginManagerPlugin, { rootDir: REPO_ROOT, dataDir: tempData });
+    await ctx.plugin(webuiPlugin, {
+      rootDir: REPO_ROOT, dataDir: tempData, host: '127.0.0.1', port: 0, password: 'test-pass-123',
+      onListening: (p) => { port = p; },
+    });
     const login = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -379,14 +378,12 @@ describe('ext-command-mgr v2.1.4: validation / patch / stats / reset-plugin', ()
     await ctx.plugin(authPlugin, { adminsPath: path.join(tempData, 'admins.json') });
     await ctx.plugin(pipelinePlugin, {});
     let port = 0;
-    const listening = new Promise<void>((resolve) => {
-      void ctx.plugin(webuiPlugin, {
-        rootDir: REPO_ROOT, dataDir: tempData, host: '127.0.0.1', port: 0, password: 'test-pass-123',
-        onListening: (p) => { port = p; resolve(); },
-      });
-    });
     cleanups.push(() => ctx.root.fiber.dispose());
-    await listening;
+    await ctx.plugin(pluginManagerPlugin, { rootDir: REPO_ROOT, dataDir: tempData });
+    await ctx.plugin(webuiPlugin, {
+      rootDir: REPO_ROOT, dataDir: tempData, host: '127.0.0.1', port: 0, password: 'test-pass-123',
+      onListening: (p) => { port = p; },
+    });
     const login = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

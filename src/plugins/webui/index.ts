@@ -2,7 +2,10 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { MEDIA_ROUTES } from '../../studio/media-api.ts';
-import { Context, Service, type ExtPage, type LoggerService, type PluginConfigSchema, type WebuiRequest, type WebuiService } from '../../contracts.ts';
+import { name as mediaStudioOwner } from '../../studio/media-registration.ts';
+import { COGNITIVE_ROUTES } from '../../studio/cognitive-api.ts';
+import { memoryStudioRouteOwner } from '../../studio/memory-registration.ts';
+import { Context, Service, type ExtPage, type LoggerService, type PluginConfigSchema, type PluginManagerService, type WebuiRequest, type WebuiService } from '../../contracts.ts';
 import {
   compileRoute, handleApiRequest, sendJson,
   type ApiContext, type LogEntry, type RegisteredAction, type RegisteredRoute,
@@ -24,10 +27,9 @@ import {
   safeDecodeURIComponent,
   type RouteHandler,
 } from './http-utils.ts';
-import { PluginManagerServiceImpl, type CorePluginMeta } from './plugin-manager.ts';
 
 export const name = 'webui';
-export const inject: string[] = [];
+export const inject = ['pluginManager'];
 
 export const schema: PluginConfigSchema = {
   title: 'WebUI 控制台与插件管理器',
@@ -52,7 +54,6 @@ export interface WebuiPluginConfig {
   password?: string;
   authDisabled?: boolean;
   trustedHosts?: string[];
-  corePlugins?: CorePluginMeta[];
   version?: string;
   onListening?: (port: number) => void;
 }
@@ -120,7 +121,7 @@ function allowsNonJsonBody(
   routes: readonly RegisteredRoute[],
 ): boolean {
   if (!isUploadContentType(req)) return false;
-  if (MEDIA_ROUTES.some((route) => route.streamUpload && route.method === method && route.path === pathname)) {
+  if (routes.some((route) => route.plugin === mediaStudioOwner && route.streamUpload && route.method === method && route.subPath === pathname)) {
     return true;
   }
   const extMatch = pathname.match(/^\/api\/ext\/([^/]+)(\/.*)?$/);
@@ -146,7 +147,7 @@ class WebuiServiceImpl extends Service implements WebuiService {
   private readonly rootDir: string;
   private readonly dataDir: string;
   private readonly auth: WebuiAuthManager;
-  private readonly pluginManager: PluginManagerServiceImpl;
+  private readonly pluginManager: PluginManagerService;
   private readonly trustedHosts: readonly string[];
   private readonly pages = new Map<string, ExtPage>();
   private readonly routes: RegisteredRoute[] = [];
@@ -163,7 +164,7 @@ class WebuiServiceImpl extends Service implements WebuiService {
       rootDir: string;
       dataDir: string;
       auth: WebuiAuthManager;
-      pluginManager: PluginManagerServiceImpl;
+      pluginManager: PluginManagerService;
       trustedHosts: readonly string[];
       version: string;
     },
@@ -285,6 +286,9 @@ class WebuiServiceImpl extends Service implements WebuiService {
   registerRoute(plugin: string, method: string, subPath: string, handler: RouteHandler, options?: { maxBodyBytes?: number; streamUpload?: boolean }): () => void {
     this.ctx.fiber.assertActive();
     this.assertCallerOwnsPluginName('路由', plugin);
+    if (subPath.startsWith('/api/') && !COGNITIVE_ROUTES.some((route) => route.path === subPath && route.method === method.toUpperCase() && memoryStudioRouteOwner(route.path) === plugin) && !(plugin === mediaStudioOwner && MEDIA_ROUTES.some((route) => route.path === subPath && route.method === method.toUpperCase()))) {
+      throw new Error('Only Studio providers may register Studio API routes');
+    }
     const route = compileRoute(this.nextId++, plugin, method, subPath, handler, options);
     this.routes.push(route);
     return this.bindCallerEffect(() => {
@@ -309,11 +313,15 @@ class WebuiServiceImpl extends Service implements WebuiService {
     return this.bindCallerEffect(this.auth.registerAuthHook(fn));
   }
 
-  invalidateSessions(): void {
-    this.auth.clearAll();
+  get totpState() {
+    return this.auth.totpState;
   }
 
-  startServer(host: string, port: number, onListening?: (boundPort: number) => void): void {
+  invalidateSessions(): void {
+    this.auth.clearAll({ persist: true });
+  }
+
+  async startServer(host: string, port: number, onListening?: (boundPort: number) => void): Promise<void> {
     const apiCtx: ApiContext = {
       ownerCtx: this.ownerCtx,
       rootDir: this.rootDir,
@@ -337,28 +345,35 @@ class WebuiServiceImpl extends Service implements WebuiService {
       this.pushLog('error', `[webui] server error: ${err.message}`);
     });
 
-    server.listen(port, host, () => {
-      const addr = server.address();
-      const boundPort = typeof addr === 'object' && addr ? addr.port : port;
-      this.pushLog('info', `[webui] listening on http://${host}:${boundPort}`);
-      const transportWarn = transportWarning(host);
-      if (transportWarn) this.pushLog('warn', transportWarn);
-      onListening?.(boundPort);
-    });
-
     this.server = server;
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, () => {
+        server.off('error', reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+    this.pushLog('info', `[webui] listening on http://${host}:${boundPort}`);
+    const transportWarn = transportWarning(host);
+    if (transportWarn) this.pushLog('warn', transportWarn);
+    onListening?.(boundPort);
   }
 
-  stopServer(): void {
+  async stopServer(): Promise<void> {
     for (const client of this.sseLogClients) {
       try { client.end(); } catch { /* ignore */ }
     }
     this.sseLogClients.clear();
     this.auth.clearAll();
-    if (this.server) {
-      try { this.server.close(); } catch { /* ignore */ }
-      this.server = undefined;
-    }
+    const server = this.server;
+    this.server = undefined;
+    if (!server?.listening) return;
+    await new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+      server.closeAllConnections();
+    });
   }
 
   private resolveExtHtml(page: ExtPage): string | undefined {
@@ -624,7 +639,7 @@ class WebuiServiceImpl extends Service implements WebuiService {
   }
 }
 
-export function apply(ctx: Context, config: WebuiPluginConfig = {}): void {
+export async function apply(ctx: Context, config: WebuiPluginConfig = {}): Promise<void> {
   const rootDir = config.rootDir ?? process.cwd();
   const dataDir = config.dataDir ?? path.join(rootDir, 'data');
   let inContainer = false;
@@ -658,16 +673,15 @@ export function apply(ctx: Context, config: WebuiPluginConfig = {}): void {
       configureSystemProxy(settings);
     },
   });
-  const pluginManager = new PluginManagerServiceImpl(ctx, { rootDir, dataDir, corePlugins: config.corePlugins });
   const webui = new WebuiServiceImpl(ctx, {
     rootDir,
     dataDir,
     auth,
-    pluginManager,
+    pluginManager: ctx.pluginManager,
     trustedHosts,
     version,
   });
 
-  if (shouldListen) webui.startServer(host, port, config.onListening);
   ctx.effect(() => () => webui.stopServer());
+  if (shouldListen) await webui.startServer(host, port, config.onListening);
 }

@@ -4,6 +4,7 @@ import type {
   CognitiveLedger,
   Distiller,
   PersonaEvolutionRecord,
+  RecentHistoryService,
   RecallService,
   ScopeKey,
   SupersedeResult,
@@ -22,6 +23,7 @@ import type {
 } from './runtime/platform-contracts.ts';
 import type {
   ActorScheduler,
+  StoppableActorScheduler,
   ExplicitStateGraph,
   GraphStepRecord,
   ProactiveScheduler,
@@ -79,6 +81,7 @@ export type {
   WorkingMemoryFrame,
   WorkingMemoryAssembler,
   WorkingMemoryOptions,
+  RecentHistoryWindow,
   Segment4PromptOptions,
   RecallPath,
   RecallQuery,
@@ -86,13 +89,13 @@ export type {
   RecallFunnel,
   RecallDebug,
   RecallResult,
+  RecentHistoryService,
   RecallService,
   RecallOptions,
   DistillClaimCategory,
   DistillClaimDraft,
   DistillRelationDraft,
   DistillSupersedeDraft,
-  DistillCoreBlockDraft,
   DistillOutput,
   DistillSkipReason,
   DistillBudgetSnapshot,
@@ -191,6 +194,7 @@ export type {
   ActorRunner,
   ActorSchedulerOptions,
   ActorScheduler,
+  StoppableActorScheduler,
   BuiltinToolResult,
   BuiltinToolOptions,
   BuiltinToolRegistry,
@@ -415,6 +419,8 @@ export interface UnifiedMessageEvent {
   /** Set by the trusted ingress adapter for authenticated human input carried as a synthetic event. */
   humanInput?: true;
   skipMemory?: boolean;
+  /** Model usage attribution supplied by the trusted scheduled producer. Grants no permissions. */
+  callerId?: string;
   onProgress?: (ev: ProgressEvent) => void;
   reply(content: ReplyContent): Promise<void>;
 }
@@ -759,6 +765,8 @@ export interface GovernanceRule {
   enabled: boolean;
   mode: 'allow' | 'deny';
   wakeMode: GovernanceWakeMode;
+  /** 仅覆盖会话元数据，拦截、唤醒与限流策略仍由通配规则决定。 */
+  inheritPolicy?: boolean;
   rateLimitPerMin?: number;
   /** 以下为会话级覆盖，由 ext-session-rules 在 decide 阶段消费；核心只负责存储。 */
   modelOverride?: ModelSlotValue;
@@ -1088,7 +1096,7 @@ export interface StorageService {
 export interface ExtPage {
   pluginName: string;
   title: string;
-  group?: 'extension';
+  group?: 'extension' | 'cognitive';
   icon?: string;
   tooltip?: string;
   /**
@@ -1166,7 +1174,13 @@ export interface LifecycleService {
   }): Promise<never>;
 }
 export interface PluginManagerService {
+  loadAllUserPlugins(): Promise<void>;
   list(): { file: string; enabled: boolean; status: 'running' | 'failed' | 'disabled' }[];
+  listDetailed(): import('./plugins/webui/plugin-utils.ts').DetailedPluginInfo[];
+  listSnapshots(file: string): string[];
+  savePluginConfig(idOrFile: string, config: Record<string, unknown>): Promise<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult>;
+  reloadSavedConfigs(): Promise<Omit<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult, 'reloaded'>>;
+  secretKeysForPlugin(idOrName: string): string[] | undefined;
   reload(file: string): Promise<void>;
   setEnabled(file: string, on: boolean): Promise<void>;
   snapshot(file: string): Promise<string>;
@@ -1347,6 +1361,7 @@ declare module '@deepseek-ai/cordis' {
     media: MediaVault;
     /** v2 4 段式工作记忆装配器（M2 提供）。 */
     workingMemory: WorkingMemoryAssembler;
+    recentHistory: RecentHistoryService;
     /** v2 本地四路自动召回（M2 提供）。 */
     recall: RecallService;
     /** v2 单一云端 Distiller（M2 提供）。 */
@@ -1354,7 +1369,10 @@ declare module '@deepseek-ai/cordis' {
     /** v2 8 节点显式状态图（M3 提供）。 */
     graph: ExplicitStateGraph;
     /** v2 按 scope 串行化的 Actor 队列（M4 提供；可缺省用于纯单元测试）。 */
-    actor?: ActorScheduler;
+    actor?: StoppableActorScheduler & import('./engine/actor.ts').ControlledSteerScheduler;
+    adapterLifecycle: import('./plugins/adapter-lifecycle.ts').AdapterLifecycleService;
+    effects: import('./engine/contracts.ts').EffectDispatcher;
+    feedback?: import('./engine/contracts.ts').ProactiveFeedback;
     /** v2 主动调度器（M6 提供）。 */
     proactive?: ProactiveScheduler;
   }

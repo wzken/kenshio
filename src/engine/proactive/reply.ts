@@ -17,8 +17,8 @@ import type { FollowupDirectiveRecord } from './scheduler.ts';
 
 export interface ProactiveReplyOptions {
   personas: PersonaStore;
-  workingMemory: WorkingMemoryAssembler;
-  recall: RecallService;
+  getWorkingMemory: () => WorkingMemoryAssembler | undefined;
+  getRecall?: () => RecallService | undefined;
   llm: LlmService;
   now?: () => number;
   defaultPersonaBody?: string;
@@ -88,7 +88,8 @@ export function createProactiveReplyGenerator(
       const safeDirectivePlan = directives.map((directive) => `- ${directive.reason}`).join('\n');
       const allowedTools = restrictPersonaTools(persona);
       const allowedSet = allowedTools === undefined ? undefined : new Set(allowedTools);
-      const recalled = options.recall.recall({
+      const recall = options.getRecall?.();
+      const recalled = recall?.recall({
         scopeKey,
         viewer,
         personaContext,
@@ -101,7 +102,9 @@ export function createProactiveReplyGenerator(
       } catch {
         // 模型未配置时仍可编译稳定前缀，最终生成会按失败处理。
       }
-      frame = options.workingMemory.assemble({
+      const workingMemory = options.getWorkingMemory();
+      if (!workingMemory) return { text: '' };
+      frame = workingMemory.assemble({
         personaId,
         personaContext,
         tools: (options.residentTools?.() ?? []).filter(
@@ -112,7 +115,7 @@ export function createProactiveReplyGenerator(
         current: { text: '（主动接话）', receivedAt: at },
         nativeTools,
         autoMemory: [
-          recalled.text,
+          recalled?.text ?? '',
           safeDirectivePlan ? `### 跟进事项\n${safeDirectivePlan}` : '',
         ].filter((part) => part.trim()).join('\n\n'),
       });

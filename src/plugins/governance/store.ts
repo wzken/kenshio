@@ -46,10 +46,11 @@ export class GovernanceStore {
   }
 
   replaceRules(rules: Record<string, GovernanceRule>): void {
-    this.data.rules = rules;
-    // 规则是低频写操作；立即落盘，避免刚保存就崩溃丢配置。
-    this.dirty = true;
-    this.flush();
+    // 持久化成功后才公开新规则，让调用者能看到写盘失败。
+    const next = { ...this.data, rules };
+    writeJsonAtomic(this.file, next);
+    this.data = next;
+    this.dirty = false;
   }
 
   replaceCounters(counters: Counters): void {

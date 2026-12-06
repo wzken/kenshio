@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Context, LifecycleService, MessageTarget } from '../contracts.ts';
+import { writeJsonAtomic, type Context, type LifecycleService, type MessageTarget } from '../contracts.ts';
 
 export interface RebootTicket {
   at: string;
@@ -29,13 +29,6 @@ const DEFAULT_TICKET_MAX_AGE_MS = 10 * 60 * 1000;
 const DEFAULT_TICKET_RETRY_INTERVAL_MS = 2_000;
 const DEFAULT_TICKET_MAX_RETRIES = 15;
 const MAX_TICKET_RETRY_DELAY_MS = 15_000;
-
-function writeJsonAtomic(filePath: string, payload: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmpPath, filePath);
-}
 
 function removeTicketFile(filePath: string): void {
   try {
@@ -151,6 +144,7 @@ export function apply(ctx: Context, config: LifecyclePluginConfig = {}) {
       return safeMode;
     },
     async restartBot(opt) {
+      if (shutdownPromise) return shutdownPromise;
       const exitCode: 42 | 43 = opt?.exitCode ?? 42;
       if (opt?.replyTo || opt?.reason) {
         const ticket: RebootTicket = {

@@ -4,6 +4,7 @@ import type {
   ActorRunner,
   ActorScheduler,
   ActorSchedulerOptions,
+  StoppableActorScheduler,
   ImpulseImage,
   ScopeKey,
   UnifiedImpulse,
@@ -166,7 +167,7 @@ function deferredConsumed(): { promise: Promise<boolean>; resolve(value: boolean
  */
 export function createActorScheduler(
   options: ActorSchedulerOptions = {},
-): ActorScheduler & ControlledSteerScheduler {
+): StoppableActorScheduler & ControlledSteerScheduler {
   const readDebounceMs = (): number => {
     const configured = typeof options.debounceMs === 'function'
       ? options.debounceMs()
@@ -176,6 +177,7 @@ export function createActorScheduler(
   const timeoutMs = Math.max(0, Math.floor(options.timeoutMs ?? DEFAULT_ACTOR_TIMEOUT_MS));
   const now = options.now ?? (() => Date.now());
   const scopes = new Map<ScopeKey, ScopeState>();
+  let shuttingDown = false;
 
   function stateOf(scopeKey: ScopeKey): ScopeState {
     let state = scopes.get(scopeKey);
@@ -216,6 +218,7 @@ export function createActorScheduler(
 
   function pump(scopeKey: ScopeKey): void {
     const state = stateOf(scopeKey);
+    if (shuttingDown) return;
     if (state.active) return;
     const bucket = state.ready.shift();
     if (!bucket) {
@@ -225,8 +228,10 @@ export function createActorScheduler(
     bucket.detachQueuedAbort?.();
     const controller = new AbortController();
     const startedAt = now();
-    const jobSignal = bucket.jobs[0]?.signal;
-    const upstream = jobSignal ? AbortSignal.any([controller.signal, jobSignal]) : controller.signal;
+    const jobSignals = bucket.jobs
+      .map((job) => job.signal)
+      .filter((sig): sig is AbortSignal => sig !== undefined);
+    const upstream = jobSignals.length > 0 ? AbortSignal.any([controller.signal, ...jobSignals]) : controller.signal;
     const deadline = createDeadline(upstream, timeoutMs, 'ACTOR_WATCHDOG');
     const ids = bucket.jobs.map((job) => job.id);
 
@@ -327,6 +332,10 @@ export function createActorScheduler(
 
   return {
     submit(job: ActorJob, run: ActorRunner): Promise<ActorJobResult> {
+      if (shuttingDown) {
+        const at = now();
+        return Promise.resolve({ ids: [job.id], status: 'aborted', error: 'stopped', startedAt: at, finishedAt: at });
+      }
       const state = stateOf(job.scopeKey);
       const key = `${job.scopeKey}:${job.actorUid}`;
       const result = new Promise<ActorJobResult>((resolve) => {
@@ -378,6 +387,34 @@ export function createActorScheduler(
         for (const bucket of [...state.buckets.values()]) readyBucket(bucket);
       }
       await waitIdle(scopeKey);
+    },
+
+    async shutdown(): Promise<void> {
+      if (shuttingDown) {
+        await waitIdle();
+        return;
+      }
+      shuttingDown = true;
+      for (const state of scopes.values()) {
+        for (const bucket of state.buckets.values()) {
+          if (bucket.timer) clearTimeout(bucket.timer);
+          bucket.timer = undefined;
+          finish(bucket, {
+            ids: bucket.jobs.map((job) => job.id), status: 'aborted', error: 'stopped',
+            startedAt: now(), finishedAt: now(),
+          });
+        }
+        state.buckets.clear();
+        for (const bucket of state.ready.splice(0)) {
+          bucket.detachQueuedAbort?.();
+          finish(bucket, {
+            ids: bucket.jobs.map((job) => job.id), status: 'aborted', error: 'stopped',
+            startedAt: now(), finishedAt: now(),
+          });
+        }
+        state.active?.controller.abort(new Error('actor scheduler shutting down'));
+      }
+      await waitIdle();
     },
 
     stop(scopeKey?: ScopeKey): number {

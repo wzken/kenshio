@@ -92,7 +92,8 @@ export function privateIPv6(address: string): boolean {
   if ((first & 0xffc0) === 0xfec0) return true;
   if ((first & 0xff00) === 0xff00) return true;
 
-  if (first === 0x2001 && second === 0x0000) return true;
+  if (first === 0x0100 && second === 0 && third === 0 && fourth === 0) return true;
+  if (first === 0x2001 && (second === 0x0000 || second === 0x0db8 || (second === 0x0002 && third === 0))) return true;
   if (first === 0x2002) return privateIPv4(ipv4FromWords(second, third));
 
   if (first === 0x0064 && second === 0xff9b) {
@@ -102,9 +103,10 @@ export function privateIPv6(address: string): boolean {
     }
   }
 
-  if (first === 0 && second === 0 && third === 0 && fourth === 0 && fifth === 0) {
-    if (sixth === 0) return true;
-    if (sixth === 0xffff) return privateIPv4(ipv4FromWords(seventh, eighth));
+  if (first === 0 && second === 0 && third === 0 && fourth === 0) {
+    if (fifth === 0 && sixth === 0) return true;
+    if (fifth === 0 && sixth === 0xffff) return privateIPv4(ipv4FromWords(seventh, eighth));
+    if (fifth === 0xffff && sixth === 0) return privateIPv4(ipv4FromWords(seventh, eighth));
   }
   return false;
 }

@@ -171,8 +171,55 @@ describe('LEDGER-03 确定性硬更替', () => {
       content: '调用方已完成同义判定的新事实',
       anchors: ['完全', '无关词'],
       targetAtomId: 'old-claim',
+      meta: { category: 'preference', confidence: 0.9 },
     });
     expect(result.superseded.map((atom) => atom.id)).toEqual(['old-claim']);
+    expect(result.claim.meta).toEqual({ category: 'preference', confidence: 0.9 });
+  });
+
+  it('LEDGER-03: 显式目标已失效或不存在时拒绝写入，保留原有账本与索引', () => {
+    const database = openVectorLedgerDb(4);
+    db = database;
+    const oldSeq = seedOldClaim('old-claim', ['拿铁', '咖啡']);
+    const sourceId = 'source-utterance';
+    seedAtom(database, { id: sourceId, kind: 'utterance', content: '我每天都喝拿铁' });
+    const input = {
+      scopeKey: 'qq:group:100',
+      visibility: 'group_shared',
+      subjectKey: 'user:u1:drink',
+      content: '用户现在喜欢美式',
+      anchors: ['咖啡'],
+      sourceAtomIds: [sourceId],
+      targetAtomId: 'old-claim',
+    } as const;
+    const first = applySupersede(database, input);
+    insertVector(database, 'vec_atoms_cold', first.claim.seq, [0, 1, 0, 0]);
+
+    const snapshot = () => ({
+      atoms: database.prepare('SELECT * FROM atoms ORDER BY seq').all(),
+      links: database.prepare('SELECT * FROM links ORDER BY seq').all(),
+      fts: database.prepare('SELECT rowid, * FROM fts_atoms ORDER BY rowid').all(),
+      hot: database.prepare('SELECT rowid, embedding FROM vec_atoms_hot ORDER BY rowid').all(),
+      cold: database.prepare('SELECT rowid, embedding FROM vec_atoms_cold ORDER BY rowid').all(),
+      archive: database.prepare('SELECT * FROM atom_embeddings ORDER BY atom_seq').all(),
+      sequences: database.prepare('SELECT * FROM sqlite_sequence ORDER BY name').all(),
+    });
+    const before = snapshot();
+    const retry = { ...input, content: '用户现在喜欢冷萃', newClaimId: 'stale-claim' };
+
+    expect(() => applySupersede(database, retry)).toThrow('SUPERSEDES target is inactive');
+    expect(snapshot()).toEqual(before);
+    for (const targetAtomId of ['missing-claim', '']) {
+      expect(() => applySupersede(database, { ...retry, targetAtomId })).toThrow('SUPERSEDES target not found');
+      expect(snapshot()).toEqual(before);
+    }
+
+    // 失败不影响已有更替边的回滚，或原始向量的恢复。
+    expect(rollbackSupersede(database, first.edges[0]!.seq)).toMatchObject({
+      restoredAtomId: 'old-claim', ftsRestored: true, vecRestored: true,
+    });
+    expect(ftsContentOf(database, oldSeq)).toMatch(/拿铁/);
+    expect(vectorSeqs(database, 'vec_atoms_hot')).toContain(oldSeq);
   });
 
   it('LEDGER-03: 旧 Claim 立即退出活跃 FTS/热向量索引，原文与 DERIVED_FROM 证据链保留', () => {

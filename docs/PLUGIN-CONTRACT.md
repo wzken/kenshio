@@ -93,7 +93,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | PipelineService | waitNextReply | waitNextReply(options: WaitNextReplyOptions): Promise<UnifiedMessageEvent \| null>; |
 | PipelineService | consumePendingWaiter | consumePendingWaiter?(event: UnifiedMessageEvent): boolean; |
 | PipelineService | runTool | runTool( name: string, args: unknown, event: UnifiedMessageEvent, signal?: AbortSignal, ): Promise<string \| ReplyContent>; |
+| PluginManagerService | loadAllUserPlugins | loadAllUserPlugins(): Promise<void>; |
 | PluginManagerService | list | list(): { file: string; enabled: boolean; status: 'running' \| 'failed' \| 'disabled' }[]; |
+| PluginManagerService | listDetailed | listDetailed(): import('./plugins/webui/plugin-utils.ts').DetailedPluginInfo[]; |
+| PluginManagerService | listSnapshots | listSnapshots(file: string): string[]; |
+| PluginManagerService | savePluginConfig | savePluginConfig(idOrFile: string, config: Record<string, unknown>): Promise<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult>; |
+| PluginManagerService | reloadSavedConfigs | reloadSavedConfigs(): Promise<Omit<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult, 'reloaded'>>; |
+| PluginManagerService | secretKeysForPlugin | secretKeysForPlugin(idOrName: string): string[] \| undefined; |
 | PluginManagerService | reload | reload(file: string): Promise<void>; |
 | PluginManagerService | setEnabled | setEnabled(file: string, on: boolean): Promise<void>; |
 | PluginManagerService | snapshot | snapshot(file: string): Promise<string>; |
@@ -264,12 +270,12 @@ ctx.pipeline.registerTool({
 | EmbedRequest | interface | export interface EmbedRequest { texts: string[]; kind: 'query' \| 'document'; modality?: 'text' \| 'vision'; signal?: AbortSignal; } |
 | EmbedResult | interface | export interface EmbedResult { vectors: Float32Array[]; profile: EmbedProfile; } |
 | Endpoint | type | export type Endpoint = `${string}:${ChatType}:${string}`; |
-| ExtPage | interface | export interface ExtPage { pluginName: string; title: string; group?: 'extension'; icon?: string; tooltip?: string; /** * 内置 React 视图键（如 `cron` / `knowledge-bas |
+| ExtPage | interface | export interface ExtPage { pluginName: string; title: string; group?: 'extension' \| 'cognitive'; icon?: string; tooltip?: string; /** * 内置 React 视图键（如 `cron` / |
 | ForgetClaimInput | interface | export interface ForgetClaimInput { atomId: string; scopeKey: ScopeKey; personaId?: string; /** 可审计原因；写入 SUPERSEDES evidence。 */ reason?: string; now?: number; |
 | ForwardNode | interface | export interface ForwardNode extends RichMessageParts { uin?: string; name?: string; text?: string; images?: string[]; videos?: string[]; } |
 | GovernanceActiveSession | interface | export interface GovernanceActiveSession { sessionId: string; platform: string; chatType: ChatType; groupId?: string; groupName?: string; lastSender?: string; l |
 | GovernanceCounters | interface | export interface GovernanceCounters { /** 该会话最近 60s 内已放行的触发次数。 */ sentThisMinute: number; /** 该网络内该发送者当日已放行的陌生私聊回复次数。 */ privateMessagesToday: number; } |
-| GovernanceRule | interface | export interface GovernanceRule { id?: string; name?: string; sessionId: string; enabled: boolean; mode: 'allow' \| 'deny'; wakeMode: GovernanceWakeMode; rateLim |
+| GovernanceRule | interface | export interface GovernanceRule { id?: string; name?: string; sessionId: string; enabled: boolean; mode: 'allow' \| 'deny'; wakeMode: GovernanceWakeMode; /** 仅覆盖 |
 | GovernanceWakeMode | type | export type GovernanceWakeMode = 'inherit' \| 'always' \| 'at_only' \| 'command_only'; |
 | InboundFile | interface | export interface InboundFile { /** 原始文件名；落盘前必须再做 basename/字符清洗。 */ name: string; data?: Uint8Array; mime?: string; } |
 | InboundMedia | interface | export interface InboundMedia { /** 通过回合初步门控后才解析的语音；返回值仍须通过媒体校验。 */ resolve?: (signal: AbortSignal) => Promise<InboundMedia \| undefined>; /** 远程地址（可选）；只允许 http( |

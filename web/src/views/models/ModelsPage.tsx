@@ -1,11 +1,12 @@
 import * as React from 'react';
-import { AlertTriangle, Cpu, Layers, RefreshCw, RotateCcw, Route, Server, Trash2 } from 'lucide-react';
+import { AlertTriangle, Cpu, Layers, Plus, RefreshCw, RotateCcw, Route, Server, Trash2 } from 'lucide-react';
 import {
   Badge,
   Button,
   EmptyState,
   Modal,
 } from '../../components/ui/coss';
+import { cn } from '../../lib/utils';
 import type { ModelsPayload } from '../../types';
 import { EmbeddingEnginePanel } from './EmbeddingEnginePanel';
 import { ModelCatalogPanel } from './ModelCatalogPanel';
@@ -48,7 +49,7 @@ interface ModelDialogState {
 const TAB_COPY: Record<ModelsTab, { title: string; description: string }> = {
   providers: {
     title: '模型提供商',
-    description: '左侧选来源（OpenAI / DeepSeek / Gemini / Ollama / 本地），探测上游列表后点 + 按需添加模型',
+    description: '连接模型服务，探测并添加需要的模型',
   },
   routing: {
     title: '任务路由',
@@ -164,6 +165,7 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
   };
 
   const draft = editor.sourceDraft;
+  const hasSources = editor.sources.length > 0;
   const showModelsPanel = Boolean(editor.selectedSource && draft && !draft.isNew);
 
   const boundRoleCount = Object.keys(editor.rolesSnapshot.roles).filter(
@@ -172,43 +174,43 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
 
   const headerCounts = (() => {
     if (tab === 'providers') {
-      return (
-        <span className="text-[12px] text-zinc-400">
+      return hasSources ? (
+        <span className="text-[12px] text-[var(--coss-muted)]">
           {editor.sources.length} 个来源 · {editor.providers.length} 个模型
         </span>
-      );
+      ) : null;
     }
     if (tab === 'routing') {
-      return <span className="text-[12px] text-zinc-400">{boundRoleCount}/6 已绑定</span>;
+      return <span className="text-[12px] text-[var(--coss-muted)]">{boundRoleCount}/6 已绑定</span>;
     }
     if (tab === 'embedding') {
       return (
-        <span className="text-[12px] text-zinc-400">
+        <span className="text-[12px] text-[var(--coss-muted)]">
           {editor.rolesSnapshot.embedProfiles.text?.dim ?? 1024} 维
         </span>
       );
     }
     return (
-      <span className="text-[12px] text-zinc-400">{Object.keys(modelsData.catalog ?? {}).length} 个模型</span>
+      <span className="text-[12px] text-[var(--coss-muted)]">{Object.keys(modelsData.catalog ?? {}).length} 个模型</span>
     );
   })();
 
   return (
-    <div className="space-y-5">
+    <div className="mx-auto max-w-6xl space-y-5">
       {/* Header：标题随二级 Tab 变化，避免"提供商与任务路由"这种混合标题 */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div className="space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h1 className="flex items-center gap-1.5 text-lg font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
-              {tab === 'providers' && <Server className="size-4 text-zinc-500" />}
-              {tab === 'routing' && <Route className="size-4 text-zinc-500" />}
-              {tab === 'embedding' && <Cpu className="size-4 text-zinc-500" />}
-              {tab === 'catalog' && <Layers className="size-4 text-zinc-500" />}
+            <h1 className="flex items-center gap-2 text-[20px] font-semibold tracking-[-0.02em] text-[var(--coss-text)]">
+              {tab === 'providers' && <Server className="size-4.5 text-[var(--coss-brand-fg)]" />}
+              {tab === 'routing' && <Route className="size-4.5 text-[var(--coss-brand-fg)]" />}
+              {tab === 'embedding' && <Cpu className="size-4.5 text-[var(--coss-brand-fg)]" />}
+              {tab === 'catalog' && <Layers className="size-4.5 text-[var(--coss-brand-fg)]" />}
               {copy.title}
             </h1>
             {headerCounts}
           </div>
-          <p className="text-[13px] text-zinc-500 dark:text-zinc-400">{copy.description}</p>
+          <p className="text-[13px] text-[var(--coss-muted)]">{copy.description}</p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           {editor.ignoredUids.length > 0 && (
@@ -241,27 +243,42 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
 
       {tab === 'providers' && (
         <>
-          {editor.loading && editor.sources.length === 0 ? (
-            <p className="py-16 text-center text-[13px] text-zinc-400">正在加载模型来源…</p>
+          {!hasSources && !draft ? (
+            editor.loading || refreshing ? (
+              <p role="status" className="py-16 text-center text-[13px] text-zinc-400">正在加载模型来源…</p>
+            ) : !editor.loadError && (
+              <EmptyState
+                icon={<Server className="size-5" />}
+                title="添加第一个模型提供商"
+                description="从 OpenAI、DeepSeek、Gemini、Ollama 等模板开始。保存连接后，即可探测并添加模型。"
+                action={
+                  <Button variant="brand" size="sm" onClick={() => setTemplatePickerOpen(true)}>
+                    <Plus className="size-3.5" />
+                    新增提供商
+                  </Button>
+                }
+              />
+            )
           ) : (
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(250px,280px)_minmax(0,1fr)] lg:gap-8">
-              <div className="h-fit lg:sticky lg:top-4">
-                <ProviderSourcesPanel
-                  sources={editor.sources}
-                  providers={editor.providers}
-                  selectedId={editor.selectedSourceId}
-                  brandFilter={brandFilter}
-                  creatingNew={Boolean(draft?.isNew)}
-                  loading={editor.loading}
-                  deletingId={editor.deletingSourceId}
-                  onBrandFilterChange={setBrandFilter}
-                  onSelect={editor.selectSource}
-                  onAdd={() => setTemplatePickerOpen(true)}
-                  onDelete={editor.requestDeleteSource}
-                />
-              </div>
+            <div className={cn(hasSources && 'grid grid-cols-1 gap-5 lg:grid-cols-[minmax(250px,280px)_minmax(0,1fr)] lg:gap-8')}>
+              {hasSources && (
+                <div className="h-fit lg:sticky lg:top-4">
+                  <ProviderSourcesPanel
+                    sources={editor.sources}
+                    providers={editor.providers}
+                    selectedId={editor.selectedSourceId}
+                    brandFilter={brandFilter}
+                    creatingNew={Boolean(draft?.isNew)}
+                    deletingId={editor.deletingSourceId}
+                    onBrandFilterChange={setBrandFilter}
+                    onSelect={editor.selectSource}
+                    onAdd={() => setTemplatePickerOpen(true)}
+                    onDelete={editor.requestDeleteSource}
+                  />
+                </div>
+              )}
 
-              <div className="min-w-0 space-y-5 lg:border-l lg:border-black/[0.07] lg:pl-8 dark:lg:border-white/[0.07]">
+              <div className={cn('min-w-0 space-y-5', hasSources && 'lg:border-l lg:border-black/[0.07] lg:pl-8 dark:lg:border-white/[0.07]')}>
                 {draft ? (
                   <>
                     <ProviderConfigPanel
@@ -310,17 +327,8 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
                 ) : (
                   <EmptyState
                     icon={<Server className="size-5" />}
-                    title={editor.sources.length === 0 ? '还没有模型提供商' : '请选择一个提供商'}
-                    description={
-                      editor.sources.length === 0
-                        ? '新增第一个提供商（OpenAI、DeepSeek、Gemini、Claude、Ollama 等），填入密钥后即可探测模型'
-                        : '在左侧选择提供商查看和修改配置，或新增一个提供商'
-                    }
-                    action={
-                      <Button variant="default" size="sm" onClick={() => setTemplatePickerOpen(true)}>
-                        新增提供商
-                      </Button>
-                    }
+                    title="请选择一个提供商"
+                    description="选择提供商查看和修改配置，或通过来源列表新增提供商。"
                   />
                 )}
               </div>

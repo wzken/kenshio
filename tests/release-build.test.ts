@@ -86,6 +86,19 @@ describe('core release builder', () => {
     expect(fs.existsSync(path.join(extracted, 'node_modules'))).toBe(false);
   });
 
+  it('runs the UI build before collecting its output', () => {
+    const root = makeReleaseRoot();
+    const pkgPath = path.join(root, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    pkg.scripts = { 'build:ui': 'node build-ui.cjs' };
+    fs.writeFileSync(pkgPath, JSON.stringify(pkg));
+    fs.writeFileSync(path.join(root, 'build-ui.cjs'), "require('node:fs').writeFileSync('public/theme.css', 'built');\n");
+    fs.unlinkSync(path.join(root, 'public', 'theme.css'));
+
+    execFileSync(process.execPath, [script, '--build-ui', '--dry-run'], { cwd: root, stdio: 'pipe' });
+    expect(fs.readFileSync(path.join(root, 'public', 'theme.css'), 'utf8')).toBe('built');
+  });
+
   it('rejects unsafe versions and missing required payload files', () => {
     const root = makeReleaseRoot();
     expect(() => execFileSync(process.execPath, [

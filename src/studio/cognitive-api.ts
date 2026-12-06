@@ -1,3 +1,4 @@
+import { error, hasInvalidPathEncoding, matchPath } from './routes.ts';
 import crypto from 'node:crypto';
 import type {
   AtomRecord,
@@ -10,13 +11,9 @@ import type {
   TurnTraceRecord,
   Visibility,
 } from '../contracts.ts';
-import { createCognitiveLedger } from '../ledger/service.ts';
-import { createPrivacyWall } from '../ledger/privacy.ts';
-import { createRecallService } from '../ledger/recall.ts';
 import { createProactiveConfigStore } from '../ledger/proactive-config.ts';
 import { rollbackSupersede } from '../ledger/supersede.ts';
 import { sanitizeProactiveConfig } from '../engine/proactive/config.ts';
-import { createExplicitStateGraph } from '../engine/graph.ts';
 import { createReplayService } from '../engine/replay.ts';
 import type { CognitiveApiOptions, StudioApi, StudioApiRequest, StudioApiResponse, StudioRouteSpec } from './types.ts';
 
@@ -148,13 +145,10 @@ function atomRecordOf(row: Record<string, unknown>): AtomRecord {
     content: String(row.content),
     anchors: String(row.anchors ?? '').split(/\s+/).filter(Boolean),
     meta: {},
-    isActive: Number(row.is_active ?? 1) === 1,
+    isActive: Number(row.is_active ?? 1) === 1 && (row.expires_at == null || Number(row.expires_at) > Date.now()),
+    ...(row.expires_at != null ? { expiresAt: Number(row.expires_at) } : {}),
     createdAt: Number(row.created_at),
   };
-}
-
-function error(status: number, message: string): StudioApiResponse {
-  return { status, body: { error: message } };
 }
 
 /** 图谱节点标签上限：与既有的 `content.slice(0, 80)` 保持一致，避免前端二次截断。 */
@@ -177,39 +171,6 @@ function resolveGraphName(raw: unknown, aliasByUid: ReadonlyMap<string, string>)
   if (direct) return direct;
   const stripped = value.replace(/^qq:/i, '').trim();
   return aliasByUid.get(stripped) ?? value;
-}
-
-function matchPath(pattern: string, actual: string): Record<string, string> | undefined {
-  const a = pattern.split('/').filter(Boolean);
-  const b = actual.split('/').filter(Boolean);
-  if (a.length !== b.length) return undefined;
-  const params: Record<string, string> = {};
-  for (let i = 0; i < a.length; i += 1) {
-    const seg = a[i]!;
-    if (seg.startsWith(':')) {
-      const decoded = decodePathSegment(b[i]!);
-      if (decoded === undefined) return undefined;
-      params[seg.slice(1)] = decoded;
-    }
-    else if (seg !== b[i]) return undefined;
-  }
-  return params;
-}
-
-function decodePathSegment(raw: string): string | undefined {
-  try {
-    const decoded = decodeURIComponent(raw);
-    if (!decoded || decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
-      return undefined;
-    }
-    return decoded;
-  } catch {
-    return undefined;
-  }
-}
-
-function hasInvalidPathEncoding(pathname: string): boolean {
-  return pathname.split('/').filter(Boolean).some((segment) => decodePathSegment(segment) === undefined);
 }
 
 function coreBlockFromRow(row: Record<string, unknown>): CoreBlock {
@@ -252,10 +213,14 @@ function traceFromRow(row: Record<string, unknown>): TurnTraceRecord {
 
 export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
   const { db } = options;
-  const privacy = createPrivacyWall(db);
-  const cognitive = options.cognitive ?? createCognitiveLedger(db);
-  const recall = options.recall ?? createRecallService(db);
-  const graph = options.graph ?? createExplicitStateGraph();
+  if (!options.cognitive) return { routes: [], handle: async () => error(503, 'cognitive service unavailable') };
+  const cognitive = options.cognitive;
+  const privacy = cognitive.privacy;
+  const recall = options.recall;
+  const routes = COGNITIVE_ROUTES.filter((route) =>
+    (route.path !== '/api/cognitive/recall-sandbox' || Boolean(recall)) &&
+    (route.path !== '/api/cognitive/distill' || Boolean(options.distiller)));
+  const graph = options.graph;
   const proactive = createProactiveConfigStore(db);
 
   function graphPayload(request: StudioApiRequest): StudioApiResponse {
@@ -386,7 +351,9 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
             scopeKey: row.scope_key,
             visibility: row.visibility,
             seq: Number(row.seq),
-            isActive: Number(row.is_active) === 1,
+            isActive: Number(row.is_active) === 1 && (row.expires_at == null || Number(row.expires_at) > Date.now()),
+            ...(row.expires_at != null ? { expiresAt: Number(row.expires_at) } : {}),
+            accessCount: Number(row.access_count ?? 0),
             entityAnchor,
             hasEdge: Number(row.has_edge) === 1,
             degree: degreeByNode.get(id) ?? 0,
@@ -430,6 +397,8 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
     const atom = {
       id: String(row.id), kind: row.kind, scopeKey: row.scope_key, visibility: row.visibility,
       content: String(row.content), seq: Number(row.seq), createdAt: Number(row.created_at), meta,
+      ...(row.expires_at != null ? { expiresAt: Number(row.expires_at) } : {}),
+      accessCount: Number(row.access_count ?? 0),
       ...(typeof meta.confidence === 'number' ? { confidence: meta.confidence } : {}),
       ...(row.media_sha256 ? { mediaSha256: String(row.media_sha256) } : {}),
     };
@@ -652,12 +621,12 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
   }
 
   return {
-    routes: COGNITIVE_ROUTES,
+    routes,
     async handle(request: StudioApiRequest): Promise<StudioApiResponse> {
       if (hasInvalidPathEncoding(request.path)) return error(400, 'invalid path encoding');
-      const route = COGNITIVE_ROUTES.find((item) => item.method === request.method && matchPath(item.path, request.path));
+      const route = routes.find((item) => item.method === request.method && matchPath(item.path, request.path));
       if (!route) {
-        const methodMismatch = COGNITIVE_ROUTES.some((item) => matchPath(item.path, request.path));
+        const methodMismatch = routes.some((item) => matchPath(item.path, request.path));
         return error(methodMismatch ? 405 : 404, methodMismatch ? 'method not allowed' : 'route not found');
       }
       const params = matchPath(route.path, request.path) ?? {};
@@ -793,6 +762,7 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
           return { status: 200, body: { samples, totals } };
         }
         case 'POST /api/cognitive/recall-sandbox': {
+          if (!recall) return error(404, 'route not found');
           const body = request.body ?? {};
           const scopeKey = text(body.scopeKey);
           if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
@@ -809,13 +779,14 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
             }
           }
           const embeddingAvailable = embedding !== undefined;
-          const result = recall.recall({
+          const recallQuery = {
             scopeKey: scopeKey as ScopeKey,
             viewer: viewerFor(scopeKey as ScopeKey),
             text: queryText,
             limit: CLAMP(body.limit, 1, 50, 8),
             ...(embedding ? { embedding } : {}),
-          });
+          };
+          const result = await (recall.recallAsync?.(recallQuery, new AbortController().signal) ?? recall.recall(recallQuery));
           return { status: 200, body: { ...result, embeddingAvailable } };
         }
         case 'GET /api/cognitive/proactive': {
@@ -965,7 +936,7 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
           return { status: 200, body: { items } };
         }
         case 'GET /api/cognitive/topology':
-          return { status: 200, body: { topology: graph.topology as GraphTopology } };
+          return graph ? { status: 200, body: { topology: graph.topology as GraphTopology } } : error(503, 'graph service unavailable');
         case 'GET /api/cognitive/traces': {
           const scopeKey = text(request.query?.scopeKey);
           if (scopeKey && !SCOPE_RE.test(scopeKey)) return error(400, 'invalid scopeKey');

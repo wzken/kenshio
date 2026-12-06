@@ -84,8 +84,22 @@ export function resolveRule(
   sessionId: string,
   chatType: ChatType,
 ): GovernanceRule | undefined {
-  const pick = (key: string) => (rules[key] && rules[key].enabled !== false ? rules[key] : undefined);
-  return pick(sessionId) ?? pick(`${chatType}:*`) ?? pick('*');
+  const pick = (key: string) => (Object.hasOwn(rules, key) && rules[key]?.enabled !== false ? rules[key] : undefined);
+  const direct = pick(sessionId);
+  const inherited = pick(`${chatType}:*`) ?? pick('*');
+  if (!direct?.inheritPolicy) return direct ?? inherited;
+
+  return {
+    ...inherited,
+    ...direct,
+    mode: inherited?.mode ?? 'allow',
+    wakeMode: inherited?.wakeMode ?? 'inherit',
+    rateLimitPerMin: inherited?.rateLimitPerMin,
+    disabledPlugins: inherited?.disabledPlugins,
+    personaId: direct.personaId ?? inherited?.personaId,
+    modelOverride: direct.modelOverride ?? inherited?.modelOverride,
+    variables: direct.variables ?? inherited?.variables,
+  };
 }
 
 export function sanitizeRule(input: Record<string, unknown>, now = new Date()): GovernanceRule {
@@ -117,6 +131,7 @@ export function sanitizeRule(input: Record<string, unknown>, now = new Date()): 
     enabled: input.enabled !== false,
     mode: input.mode === 'deny' ? 'deny' : 'allow',
     wakeMode: wake,
+    ...(input.inheritPolicy === true && !sessionId.includes('*') ? { inheritPolicy: true } : {}),
     rateLimitPerMin: Number.isFinite(rate) && rate !== undefined && rate >= 0 ? Math.floor(rate) : undefined,
     modelOverride: modelUid ? { uid: modelUid, ...(mo.params ? { params: mo.params } : {}) } : undefined,
     personaId: personaId || undefined,

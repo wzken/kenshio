@@ -23,8 +23,8 @@ v2 彻底移除 v1 混用记忆层级与生命周期的 `tier` 列，以及旧 `
 
 | 表 / 虚表 | 核心列与约束 | 用途 |
 | :--- | :--- | :--- |
-| `atoms` | `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`)、`id` (`UNIQUE`)、`kind` (`utterance \| claim \| directive`)、`scope_key`、`visibility`、`author_id`、`author_name`、`subject_key`、`content`、`enriched_text`（可变）、`media_sha256`（可变）、`meta_json`、`created_at` | Append-Only 认知原子真相源（DB 触发器保护正文不可原地篡改，仅放行 `enriched_text`/`media_sha256` 富化回填）；迁移实体锚点为 `kind='claim'`、`meta.entityAnchor=true` |
-| `links` | `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`)、`src_id`、`dst_id`、`relation` (`RELATES \| SUPERSEDES \| DERIVED_FROM`)、`scope_key`、`visibility`、`weight`、`evidence`、`valid_at`、`invalid_at`、`created_at` | 有向认知边；存在有效入向 `SUPERSEDES` 边的节点在活跃视图与召回中自动剔除 |
+| `atoms` | `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`)、`id` (`UNIQUE`)、`kind` (`utterance \| claim \| directive`)、`scope_key`、`visibility`、`author_id`、`author_name`、`subject_key`、`content`、`enriched_text`（可变）、`media_sha256`（可变）、`meta_json`、`created_at`、`expires_at`、`access_count`、`last_access_at` | Append-Only 认知原子真相源（DB 触发器保护正文不可原地篡改，仅放行 `enriched_text`/`media_sha256` 富化回填）；迁移实体锚点为 `kind='claim'`、`meta.entityAnchor=true` |
+| `links` | `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`)、`src_id`、`dst_id`、`relation` (`RELATES \| SUPERSEDES \| DERIVED_FROM`)、`scope_key`、`visibility`、`weight`、`evidence`、`created_at` | 有向认知边；存在有效入向 `SUPERSEDES` 边的节点在活跃视图与召回中自动剔除 |
 | `core_blocks` | `scope_key`、`key`、`visibility`、`label`、`content`、`revision`、`updated_at`、`meta_json` | 低频稳态核心记忆块，纳入 Working Memory Segment 1 |
 | `personas` / `persona_sessions` / `persona_evolutions` | SQLite 事务表 + `revision` 乐观锁；受控演化区块仅允许 `IRIS_EVOLUTION` | 彻底取代 `personas.json` 并发读写；变更需 `ctx.approval` `allowed-once` |
 | `member_aliases` | `uid`、`scope_key`、`alias`、`last_seen` | 私聊跨群召回授权源与多称呼映射（30 天 TTL，`group_decrease` 即时删除收权） |
@@ -45,10 +45,14 @@ v2 彻底移除 v1 混用记忆层级与生命周期的 `tier` 列，以及旧 `
 - **插件 SQL 访问红线（`ISOL-01`）**：业务插件**严禁**对 `atoms`、`links`、`core_blocks`、`personas`、`persona_sessions`、`persona_evolutions`、`member_aliases`、`media_assets`、`turn_traces`、`proactive_config`、`proactive_feedback` 这 11 张核心表执行任何原生 SQL（含 `SELECT` / `INSERT` / `UPDATE` / `DELETE` / `REPLACE` / `DROP` / `ALTER`），读取认知或媒体数据必须经 `ctx.cognitive` / `ctx.media` 契约，防止绕过 `PrivacyWall`。
 - 业务插件通过 `#kenshio/sdk` 的 `writeJsonAtomic()` 写入 JSON 配置。可重建的缓存使用 `ctx.storage.cache(owner)`，持久化业务数据使用 `ctx.storage` 的插件私有表。
 
+**`SUPERSEDES` 无环证明**。令原子 `a` 的秩为 `r(a) = a.seq`。空图无环，插入原子不改变既有秩。插入 `u → v` 时，触发器要求 `r(u) > r(v)`，且原子更新触发器固定 `seq` 及其 SQLite 别名。若存在长度 `k ≥ 1` 的环，则沿环得到 `r(a₀) > r(a₁) > … > r(aₖ) = r(a₀)`，与严格序的反自反性矛盾。删除边也无法产生环。此结论适用于从满足秩条件的账本出发、通过现行账本写入路径进行的 `SUPERSEDES` 转移。
+
+[`dag-invariant.test.ts`](../../tests/ledger/dag-invariant.test.ts) 对 4 个同作用域、同主题的普通 Claim 穷举全部 `2⁶ = 64` 个合法边集合，并检查每个状态下插入、删除及非法边拒绝后的活跃状态。该模型只涉及活动状态由 `SUPERSEDES` 边决定的普通 Claim，遗忘产生的非活跃标记有独立语义。
+
 ### 8.3 核心认知与多模态优化机制
 
 1. **5 路同源混合召回（`src/ledger/recall.ts`）**：
-   - 并行检索 `fts_atoms`（`fts`）、`vec_atoms_hot`（`hot`）、`vec_atoms_cold`（`cold`）、DAG 1 跳 `RELATES`（`graph`）与 `member_aliases` 别名路（`alias`），全部强制注入 `PrivacyWall.clause()`，在排序层以 **RRF**（$\text{Score} = \sum \frac{w}{60 + \text{rank}}$）融合并输出 `RecallDebug` 5 路漏斗。
+   - 并行检索 `fts_atoms`（`fts`）、`vec_atoms_hot`（`hot`）、`vec_atoms_cold`（`cold`）、DAG 加权双跳 `RELATES`（`graph`）与 `member_aliases` 别名路（`alias`），全部强制注入 `PrivacyWall.clause()`，在排序层以 **RRF**（$\text{Score} = \sum \frac{w}{60 + \text{rank}}$）融合并输出 `RecallDebug` 5 路漏斗。
    - **预算与作者键**：预算按字符累计，首条命中自身超预算时截断后返回，后续超预算条目跳过而非中止；作者去重键固定为 `scope_key + author_id`，避免私聊跨群召回误删其它群记录。
    - **别名扩展**：命中 `member_aliases.alias` 时，只读取最近 30 天、长度至少 2 个字符且最多 200 条的可见别名，在隐私墙可见范围内把同 `uid` 的其他已知称呼同时并入 FTS 查询词与 `author_id` 召回，确保既能命中本人 `Utterance`，也能命中正文中以另一昵称提及他的 `Claim`。
 2. **确定性硬更替（`SUPERSEDES`）与零损耗回滚（`src/ledger/supersede.ts`）**：
@@ -58,7 +62,7 @@ v2 彻底移除 v1 混用记忆层级与生命周期的 `tier` 列，以及旧 `
 3. **单一云端 `Distiller`（`src/ledger/distiller.ts`）**：
    - 绑定低价 `distill` 角色，按单个 `scope_key + visibility` 桶增量读取未蒸馏 `Utterance`，受 `distill_budget`（UTC 自然日 Token 上限，超额 fail-closed）管控；
    - 同一 `scope_key` 在进程内串行、重复触发直接跳过；模型输出的 `visibility` 永不采信，所有派生块强制继承作用域最严可见性，来源原子、关系边与替换目标均按 `scope_key + visibility` 复核。
-   - 一次性产出 `Claim + RELATES + SUPERSEDES`（附 `DERIVED_FROM` 证据边）及低频 `core_blocks` 刷新；单条幻觉/跨作用域 `targetAtomId` 只记 warn 并跳过，不回滚整批；`confidence` 钳制到 `[0,1]`，非有限 Token 用量按 0 清洗。若模型输出非合法 JSON 或解析失败，**绝不推进 `distill_cursor`**，记录 `distill_backoff` 并按指数退避重试，单次退避封顶 24 小时。
+   - 一次性产出 `Claim + RELATES + SUPERSEDES`（附 `DERIVED_FROM` 证据边），核心块由显式管理操作更新；单条幻觉/跨作用域 `targetAtomId` 只记 warn 并跳过，不回滚整批；`confidence` 钳制到 `[0,1]`，非有限 Token 用量按 0 清洗。若模型输出非合法 JSON 或解析失败，**绝不推进 `distill_cursor`**，记录 `distill_backoff` 并按指数退避重试，单次退避封顶 24 小时。
 4. **`MediaVault` 内容寻址与多模态富化（`src/runtime/media-vault.ts`）**：
    - 二进制文件按内容寻址落盘至 `data/media/blobs/<2hex>/<sha256>.<ext>`，相同 `sha256` 的底层字节共享一份；数据库元数据按 `(sha256, scope_key)` 独立，私聊图片的 caption/OCR/ASR/审核/角色不会进入群聊或全局库；
    - **0-Token 缓存与新原子回填**：图片/表情包经 Vision 一次产出 `caption + moodTags + ocrText`，语音经 ASR 自动转写；同一 `scope_key` 内再次入库返回 `cached: true, tokens: 0` 跳过模型调用，若携带了新 `atomId`/`atomSeq`，**依然必须把该作用域缓存富化文本回填至新原子的 `atoms.enriched_text` 并刷新 `fts_atoms`**；
@@ -99,7 +103,7 @@ v1 一次性迁移脚本已移除。需要迁移历史 v1 库时，先冷备 `da
 
 ### 9.3 本地插件目录管理现状（`src/plugins/webui/plugin-manager.ts`）
 
-> 自演进系统（`src/evolution/`、`src/plugins/evolver-pi/`、`quickjs-emscripten`）已于 v2.1.13 物理下线，`src/`、`web/`、`public/` **永远只读**，不存在任何自动或半自动的代码自我改写链路。历史设计文档归档于 [`../archive/`](../archive/)。
+> 自演进系统（`src/evolution/`、`src/plugins/evolver-pi/`、`quickjs-emscripten`）已于 v2.1.13 物理下线，`src/`、`web/`、`public/` **永远只读**，不存在任何自动或半自动的代码自我改写链路。
 
 - **唯一入口是本地目录**：插件由部署侧直接放入 `plugins/`（单文件或目录形态），WebUI 只负责本地发现、启停、配置编辑与热重载。
 - **快照与回滚**：`pluginManager` 保留本地快照/回滚能力；不再维护在线安装 registry、GitHub 溯源或启动对账。

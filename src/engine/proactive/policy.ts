@@ -25,6 +25,7 @@ export function resolveProactiveTimeZone(
 }
 
 function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
   return Math.min(1, Math.max(0, value));
 }
 
@@ -32,14 +33,28 @@ function round3(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
-function localMinutes(now: number, timezone: string): number {
-  try {
-    const parts = new Intl.DateTimeFormat('en-GB', {
+const clockFormatterCache = new Map<string, Intl.DateTimeFormat>();
+function getClockFormatter(timezone: string): Intl.DateTimeFormat {
+  let fmt = clockFormatterCache.get(timezone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-GB', {
       timeZone: timezone,
       hour: '2-digit',
       minute: '2-digit',
       hour12: false,
-    }).formatToParts(new Date(now));
+    });
+    if (clockFormatterCache.size >= 64) {
+      const oldest = clockFormatterCache.keys().next().value;
+      if (oldest !== undefined) clockFormatterCache.delete(oldest);
+    }
+    clockFormatterCache.set(timezone, fmt);
+  }
+  return fmt;
+}
+
+function localMinutes(now: number, timezone: string): number {
+  try {
+    const parts = getClockFormatter(timezone).formatToParts(new Date(now));
     const hour = Number(parts.find((part) => part.type === 'hour')?.value ?? '0') % 24;
     const minute = Number(parts.find((part) => part.type === 'minute')?.value ?? '0');
     return hour * 60 + minute;
@@ -49,17 +64,23 @@ function localMinutes(now: number, timezone: string): number {
   }
 }
 
-function parseClock(value: string): number {
-  const [hour, minute] = value.split(':').map(Number);
-  return ((hour ?? 0) % 24) * 60 + (minute ?? 0);
+function parseClock(value: string): number | undefined {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim());
+  if (!match) return undefined;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (hour > 24 || minute > 59 || (hour === 24 && minute > 0)) return undefined;
+  return (hour % 24) * 60 + minute;
 }
 
 function inQuietHours(config: ProactiveConfig, now: number): boolean {
   const quiet = config.quietHours;
   if (!quiet) return false;
+  if (!Number.isFinite(now)) return true;
   const minutes = localMinutes(now, resolveProactiveTimeZone(quiet, config));
   const start = parseClock(quiet.start);
   const end = parseClock(quiet.end);
+  if (start === undefined || end === undefined) return true;
   if (start === end) return true;
   return start < end ? minutes >= start && minutes < end : minutes >= start || minutes < end;
 }
@@ -100,24 +121,25 @@ export function evaluateProactiveHardGates(
   if (config.suppressedUntil !== undefined && config.suppressedUntil > context.now) {
     return reject('suppressed_until');
   }
-  if (config.maxUnanswered !== undefined && (context.unansweredCount ?? 0) >= config.maxUnanswered) {
-    return reject('max_unanswered');
+  if (config.maxUnanswered !== undefined) {
+    const unanswered = context.unansweredCount ?? 0;
+    if (!Number.isFinite(unanswered) || unanswered >= config.maxUnanswered) return reject('max_unanswered');
   }
-  if ((context.feedbackSamples ?? 0) > 0 && (context.replyRate ?? 0.5) < 0.1) {
-    return reject('reply_rate_too_low');
+  if ((context.feedbackSamples ?? 0) > 0) {
+    const rate = context.replyRate ?? 0.5;
+    if (!Number.isFinite(rate) || rate < 0.1) return reject('reply_rate_too_low');
   }
-  if (
-    config.cooldownMinutes !== undefined &&
-    context.lastBotAt !== undefined &&
-    context.now - context.lastBotAt < config.cooldownMinutes * MINUTE
-  ) {
-    return reject('cooldown');
+  if (config.cooldownMinutes !== undefined && context.lastBotAt !== undefined) {
+    const elapsed = context.now - context.lastBotAt;
+    if (!Number.isFinite(elapsed) || elapsed < config.cooldownMinutes * MINUTE) return reject('cooldown');
   }
-  if (config.hourlyQuota !== undefined && (context.sentLastHour ?? 0) >= config.hourlyQuota) {
-    return reject('hourly_quota');
+  if (config.hourlyQuota !== undefined) {
+    const sentHour = context.sentLastHour ?? 0;
+    if (!Number.isFinite(sentHour) || sentHour >= config.hourlyQuota) return reject('hourly_quota');
   }
-  if (config.dailyQuota !== undefined && (context.sentLast24h ?? 0) >= config.dailyQuota) {
-    return reject('daily_quota');
+  if (config.dailyQuota !== undefined) {
+    const sent24h = context.sentLast24h ?? 0;
+    if (!Number.isFinite(sent24h) || sent24h >= config.dailyQuota) return reject('daily_quota');
   }
   if (context.motive === 'follow_up' && config.followUp?.enabled === false) {
     return reject('follow_up_disabled');
@@ -159,11 +181,14 @@ export function evaluateProactivePolicy(
   }
   if (context.judge?.reasons) reasons.push(...context.judge.reasons);
 
+  if (context.signalScore !== undefined && !Number.isFinite(context.signalScore)) {
+    return reject('value_score_below_threshold', 0);
+  }
   const signalScore = clamp01(context.signalScore ?? 0);
-  const rhythmBoost = Math.max(0, context.rhythmBoost ?? (
-    context.rhythmState === 'breathing_gap' ? 0.1 : 0
-  ));
-  const streakPenalty = Math.min(0.3, Math.max(0, context.streak ?? 0) * 0.15);
+  const rawBoost = context.rhythmBoost ?? (context.rhythmState === 'breathing_gap' ? 0.1 : 0);
+  const rhythmBoost = Number.isFinite(rawBoost) ? Math.max(0, rawBoost) : 0;
+  const rawStreak = context.streak ?? 0;
+  const streakPenalty = Number.isFinite(rawStreak) ? Math.min(0.3, Math.max(0, rawStreak) * 0.15) : 0.3;
   const replyRate = clamp01(context.replyRate ?? 0.5);
   const rateMultiplier = 0.7 + 0.6 * replyRate;
   const valueScore = round3(clamp01((signalScore + rhythmBoost - streakPenalty) * rateMultiplier));

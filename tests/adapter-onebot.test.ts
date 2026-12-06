@@ -1255,7 +1255,14 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
       };
       actions.push({ action: msg.action, params: msg.params });
       if (msg.action === 'upload_group_file') {
-        deliveryAbort.abort(new Error('delivery cancelled during upload'));
+        if (msg.params.name === 'first.txt') deliveryAbort.abort(new Error('delivery cancelled during upload'));
+        if (msg.params.name === 'rejected.txt') {
+          clientWs.send(JSON.stringify({ status: 'failed', retcode: 100, echo: msg.echo }));
+        }
+        return;
+      }
+      if (msg.params.message instanceof Array && msg.params.message.some((segment) => segment?.type === 'file')) {
+        clientWs.send(JSON.stringify({ status: 'failed', retcode: 100, echo: msg.echo }));
         return;
       }
       clientWs.send(JSON.stringify({ status: 'ok', retcode: 0, echo: msg.echo, data: { message_id: 1 } }));
@@ -1311,7 +1318,16 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
     });
     expect(delivery.ok).toBe(false);
     expect(delivery.deliveryUnknown).toBe(true);
-    expect(actions.slice(actionsBeforeUpload).map(({ action }) => action)).toEqual(['send_group_msg', 'upload_group_file']);
+    expect(actions.slice(actionsBeforeUpload).map(({ action }) => action)).toEqual(['upload_group_file']);
+
+    const actionsBeforeRejection = actions.length;
+    const rejected = await ctx.platform.deliver({
+      scopeKey: 'qq:group:55555',
+      adapterId: 'onebot',
+      content: { files: [{ name: 'rejected.txt', file: 'base64://Zg==' }] },
+    });
+    expect(rejected).toMatchObject({ ok: false, error: 'OneBot file upload and fallback failed' });
+    expect(actions.slice(actionsBeforeRejection).map(({ action }) => action)).toEqual(['upload_group_file', 'send_group_msg']);
   });
   it('parses get_msg/get_forward_msg payloads into safe reply/forward summaries', () => {
     const reply = resolveReplyFromRaw({

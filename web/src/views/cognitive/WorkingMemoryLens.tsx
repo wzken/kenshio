@@ -8,7 +8,7 @@ import {
 import { formatScopeKey, formatVisibility } from '../../lib/humanize';
 import { friendlyError, isApiStatus } from '../../lib/ui-errors';
 import type { ScopeSelection } from '../../lib/use-scope-selection';
-import { useToast, InlineToast } from '../../lib/use-toast';
+import { emitToast as showToast } from '../../lib/use-toast';
 import { ScopeField } from '../../components/ScopeField';
 import { Modal, Select } from '../../components/ui/coss';
 import { ProactiveConfigCard } from './ProactiveConfigCard';
@@ -241,8 +241,10 @@ function draftOf(block: StudioCoreBlock | undefined): BlockDraft {
 export function WorkingMemoryLens({
   scope,
   onOpenAtomInSpace,
+  recallAvailable,
 }: {
   scope: ScopeSelection;
+  recallAvailable: boolean;
   onOpenAtomInSpace?: (atomId: string) => void;
 }): React.JSX.Element {
   const [blocks, setBlocks] = React.useState<StudioCoreBlock[]>([]);
@@ -258,7 +260,6 @@ export function WorkingMemoryLens({
   const [recallLoading, setRecallLoading] = React.useState(false);
   const [confirmState, setConfirmState] = React.useState<ConfirmState | null>(null);
   const [error, setError] = React.useState('');
-  const { toast, showToast } = useToast();
 
   const loadSeqRef = React.useRef(0);
   const loadedScopeRef = React.useRef('');
@@ -642,7 +643,7 @@ export function WorkingMemoryLens({
             </div>
 
             {/* 记忆回忆测试台（五路召回漏斗） */}
-            <div className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
+            {recallAvailable && <div className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
               <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">回忆测试台</p>
@@ -752,7 +753,7 @@ export function WorkingMemoryLens({
                   </div>
                 </div>
               )}
-            </div>
+            </div>}
 
             <div className="space-y-4">
               <ProactiveConfigCard scopeKey={scope.scopeKey} proactive={proactive} onSaved={load} />
@@ -821,7 +822,6 @@ export function WorkingMemoryLens({
         </p>
       </Modal>
 
-      <InlineToast toast={toast} />
     </section>
   );
 }

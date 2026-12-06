@@ -16,6 +16,7 @@ import type {
 import { indexAtomFts } from '../ledger/indexes.ts';
 import { SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { applySupersede } from '../ledger/supersede.ts';
+import { canonicalJson } from './canonical-json.ts';
 
 export interface EffectDispatcherOptions {
   db: Database;
@@ -73,16 +74,17 @@ const activeTransportRows = new WeakMap<Database, Set<number>>();
 export function pruneTransportOutbox(db: Database, cutoff: number): number {
   return db.prepare(
     `DELETE FROM effect_outbox
-     WHERE idempotency_key GLOB ? AND updated_at < ?
+     WHERE idempotency_key GLOB 'message.deliver:*' AND updated_at < ?
        AND rowid NOT IN (SELECT value FROM json_each(?))`,
-  ).run(`${TRANSPORT_KEY_PREFIX}*`, cutoff, JSON.stringify([...(activeTransportRows.get(db) ?? [])])).changes;
+  ).run(cutoff, JSON.stringify([...(activeTransportRows.get(db) ?? [])])).changes;
 }
 
-/** 同一条 effect 在重试时必须得到同一个键：impulseId + 正文指纹（投递前即可确定）。 */
+/** 同一条 effect 在重试时必须得到同一个键：impulseId + 投递参数指纹。 */
 function idempotencyKeyOf(effect: Extract<KernelEffect, { type: 'reply.send' }>): string {
   if (effect.idempotencyKey) return effect.idempotencyKey.slice(0, 200);
+  const { scopeKey, deliveryScopeKey, adapterId, threadId, replyToMessageId, content } = effect;
   const digest = createHash('sha256')
-    .update(`${effect.deliveryScopeKey ?? effect.scopeKey}\u0000${textOf(effect.content)}`)
+    .update(canonicalJson([deliveryScopeKey ?? scopeKey, adapterId, threadId, replyToMessageId, content]))
     .digest('hex')
     .slice(0, 24);
   return `${effect.impulseId ?? 'anon'}:${digest}`;
@@ -213,10 +215,10 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
             (scope_key, idempotency_key, status, created_at, updated_at)`;
           const claimed = transportOnly
             ? outbox.prepare(`${claimSql}
-                SELECT ?, ?, 'sending', ?, ? WHERE NOT EXISTS (
-                  SELECT 1 FROM effect_outbox WHERE idempotency_key GLOB ? LIMIT 1 OFFSET ?
-                )`,
-              ).run(scopeKey, key, createdAt, createdAt, `${TRANSPORT_KEY_PREFIX}*`, TRANSPORT_OUTBOX_MAX_ROWS - 1)
+                SELECT ?, ?, 'sending', ?, ? WHERE (
+                  SELECT COUNT(*) FROM effect_outbox WHERE idempotency_key GLOB 'message.deliver:*'
+                ) < ?`,
+              ).run(scopeKey, key, createdAt, createdAt, TRANSPORT_OUTBOX_MAX_ROWS)
             : outbox.prepare(`${claimSql} VALUES (?, ?, 'sending', ?, ?)`)
               .run(scopeKey, key, createdAt, createdAt);
           let row = outbox

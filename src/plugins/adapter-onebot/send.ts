@@ -261,7 +261,7 @@ function singleSendRequest(params: {
   forwardThresholdChars?: number;
   /** 允许 base64 内联的受控媒体根目录；缺省为 data/{media,plugin-data,cache}。 */
   mediaRoots?: readonly string[];
-}): OneBotSendRequest {
+}): OneBotSendRequest | undefined {
   const { sessionId, content, replyToMessageId, selfId, forwardThresholdChars = 1500 } = params;
   const mediaRoots = params.mediaRoots ?? DEFAULT_MEDIA_ROOTS;
   const { isGroup, numericId } = targetOf(sessionId);
@@ -299,11 +299,13 @@ function singleSendRequest(params: {
       text.length >= forwardThresholdChars);
 
   const segments: MessageSegment[] = [];
+  const mediaSegments = buildMediaSegments(text, images, videos, rich, mediaRoots);
+  if (mediaSegments.length === 0) return undefined;
   const quoteId = quoteIdOf(content, replyToMessageId);
   if (!useForward && quoteId) {
     segments.push({ type: 'reply', data: { id: quoteId } });
   }
-  segments.push(...buildMediaSegments(text, images, videos, rich, mediaRoots));
+  segments.push(...mediaSegments);
 
   if (useForward) {
     const node = buildForwardNode({ name: 'Kenshio', uin: defaultUin, defaultUin, content: segments });
@@ -332,8 +334,8 @@ export function buildOneBotSendPlan(params: {
   const { isGroup, numericId } = targetOf(params.sessionId);
   const rawSegments = content.segments ?? [];
   const segments = rawSegments
-    .map((segment) => segment.trim())
-    .filter((segment) => segment.length > 0);
+    .map((segment, index) => ({ text: segment.trim(), delayMs: content.segmentDelaysMs?.[index] }))
+    .filter((segment) => segment.text.length > 0);
   const hasNonTextContent = Boolean(
     content.images?.length ||
       content.videos?.length ||
@@ -345,24 +347,25 @@ export function buildOneBotSendPlan(params: {
       content.forwardNodes?.length,
   );
   if (segments.length <= 1 || hasNonTextContent) {
-    return {
-      requests: [singleSendRequest({ ...params, content })],
-      delaysMs: [0],
-    };
+    const text = segments.length === 1
+      ? segments[0]!.text
+      : content.text || segments.map((segment) => segment.text).join('\n');
+    const request = singleSendRequest({ ...params, content: { ...content, text } });
+    return request ? { requests: [request], delaysMs: [0] } : { requests: [], delaysMs: [] };
   }
 
   const quoteId = quoteIdOf(content, params.replyToMessageId);
-  const delaysMs = segments.map((_, index) => {
+  const delaysMs = segments.map((segment, index) => {
     if (index === 0) return 0;
-    return clampSegmentDelay(content.segmentDelaysMs?.[index]);
+    return clampSegmentDelay(segment.delayMs);
   });
   const requests = segments.map((segment, index) => {
     const message = index === 0
-      ? buildMediaSegments(segment, undefined, undefined, {
+      ? buildMediaSegments(segment.text, undefined, undefined, {
           ...(content.ats?.length ? { ats: [...content.ats] } : {}),
           ...(content.faces?.length ? { faces: [...content.faces] } : {}),
         }, mediaRoots)
-      : buildMediaSegments(segment, undefined, undefined, {}, mediaRoots);
+      : buildMediaSegments(segment.text, undefined, undefined, {}, mediaRoots);
     if (index === 0 && quoteId) {
       message.unshift({ type: 'reply', data: { id: quoteId } });
     }
@@ -385,7 +388,9 @@ export function buildOneBotSendRequest(params: {
   /** 允许 base64 内联的受控媒体根目录；缺省为 data/{media,plugin-data,cache}。 */
   mediaRoots?: readonly string[];
 }): OneBotSendRequest {
-  return buildOneBotSendPlan(params).requests[0]!;
+  const request = buildOneBotSendPlan(params).requests[0];
+  if (!request) throw new Error('Empty OneBot message');
+  return request;
 }
 
 

@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — Kenshio v2 现行架构总览（`CONTRACT_VERSION = 2`）
 
-> 本文件是 Kenshio v2 唯一现行架构总览与分册索引；工程红线与交付门禁见 [`AGENTS.md`](./AGENTS.md)，历史演进与调研方案已归档至 `docs/archive/`。
+> 本文件是 Kenshio v2 唯一现行架构总览与分册索引；工程红线与交付门禁见 [`AGENTS.md`](./AGENTS.md)。
 
 **运行约束**：Node.js ≥ 22.18 纯 ESM 原生类型剥离；单文件 `data/memory.db`（SQLite WAL + FTS5 + `sqlite-vec`）；零外部数据库；禁止写 `/tmp`。
 
@@ -9,18 +9,18 @@
 | 层 | 名称 | 目录 | 职责 |
 | :--- | :--- | :--- | :--- |
 | **Layer 0** | 引导层（Boot） | `boot.mjs` / `boot-state-machine.mjs` | PID 1 守护、退出码 `0/42`、崩溃计数与安全模式（无进程内 A/B 槽位） |
-| **Layer 1** | 运行时层（Runtime） | `src/runtime/**`、`src/plugins/{lifecycle,logging,approval,auth,storage-sqlite,llm-router,embed-builtin,jobs,governance,adapter-onebot}` | `PlatformManager`（双轨寻址与能力矩阵）、`MediaVault`（内容寻址多模态库）、SQLite 底座、多协议模型路由、权限与审批 |
+| **Layer 1** | 运行时层（Runtime） | `src/runtime/**`、`src/plugins/**`、`src/runtime-profile.ts` | `PlatformManager`（双轨寻址与能力矩阵）、`MediaVault`（内容寻址多模态库）、SQLite 底座、多协议模型路由、权限与审批 |
 | **Layer 2** | 认知账本（Ledger） | `src/ledger/**` | 只读内核：`atoms`/`links`/`core_blocks`/`personas` DAG、隐私墙、确定性 `SUPERSEDES`、FTS5/vec 索引、4 段工作记忆、5 路 RRF 召回、单一云端 `Distiller` |
 | **Layer 3** | 状态图引擎（Engine） | `src/engine/**` | 只读内核：8 节点显式状态图、`ActorScheduler`、`EffectDispatcher`、4 个常驻工具、0-token 斜杠旁路、原生主动调度与反馈闭环、零模型 `Replay / Fork`、`pipeline` |
 | **Layer 4** | 体验层（Studio） | `src/studio/**`、`src/plugins/webui/**`、`web/src/**` | `/api/cognitive/*` + `/api/media/*`（`check-api-wiring` 强制 `zombie === 0`）、主控制台 7+1 导航骨架（`web/src/navigation.ts`）、认知中心与媒体库、受限沙箱扩展页 |
 
 横切支撑：`src/contracts.ts`（插件契约）、`src/eval/**` + `eval/**`（80 场景离线评估与影子评估）。
 
-## 2. 内核显式装配顺序（`src/kernel.ts`）
+## 2. 内核与 Profile 装配（`src/kernel.ts`）
 
-顺序即依赖，后者可 `inject` 前者，严禁反向依赖：
+Kernel 依次挂载 Foundation、Memory 和 Runtime Profile。三个 Profile 共用装配器，检查插件激活状态、服务归属及必需服务。启动失败后释放已挂载的 fiber。Foundation Profile 负责生命周期、日志、审批、认证、SQLite、模型路由、Pipeline、可选的内置 Embedding 和本地沙箱。Runtime Profile 的 `user-plugin-loader` 在必需服务通过检查后加载本地扩展。具体依赖与验证入口见 [Profile 装配卡片](./docs/subsystems/profiles.md)。
 
-1. `lifecycle` → 2. `logging` → 3. `approval` → 4. `auth` → 5. `storage-sqlite` → 6. `llm-router` → 7. `embed-builtin` → 8. `jobs` → 9. `CognitiveLedger`（`ctx.cognitive`）→ 10. `PlatformManager`（`ctx.platform`）→ 11. `MediaVault`（`ctx.media`）→ 12. `WorkingMemoryAssembler`（`ctx.workingMemory`）→ 13. `RecallService`（`ctx.recall`）→ 14. `Distiller`（`ctx.distiller`）→ 15. `ExplicitStateGraph`（`ctx.graph`）→ 16. `ActorScheduler`（`ctx.actor`）→ 17. `EffectDispatcher` + `BuiltinToolRegistry` → 18. `ProactiveFeedback` + `ProactiveScheduler`（`ctx.proactive`）→ 19. `pipeline`（工具/守卫/回合规则）→ 20. `governance` → 21. `adapter-onebot`（`network='qq'`）→ 22. `webui`（含 `src/studio/http.ts`）→ 23. `pluginManager.loadAllUserPlugins()` 加载外部业务插件。
+插件持有各自的注册和后台任务。回合插件负责平台入站订阅和 Actor 生命周期。Recall 缺席时，回合继续编译其余上下文，Recent 策略可替换。蒸馏写入事实、关系和证据，核心块由显式管理操作写入。默认 Runtime Profile 先挂载独立的插件管理器，再由可选的 WebUI 提供 HTTP 和 Studio 注册。功能页面与路由随所属插件注册和注销。`ext-cron` 由插件管理器装配，持有定时任务和运行记录。参见 [回合编排](./docs/subsystems/runtime-turns.md) 和 [定时任务](./docs/subsystems/cron.md)。
 
 ## 3. 核心数据模型与运行时机制
 
@@ -34,10 +34,42 @@
 
 | 章节 | 内容 | 文件 |
 | :--- | :--- | :--- |
-| §2–§3 | 目录与权限边界、23 步装配、v2 契约总览 | [`docs/architecture/foundation.md`](./docs/architecture/foundation.md) |
+| §2–§3 | 目录与权限边界、装配、v2 契约总览 | [`docs/architecture/foundation.md`](./docs/architecture/foundation.md) |
 | §4–§7 | 8 节点状态图、Actor、`PlatformManager`、隐私墙、端点选模、4 段工作记忆 | [`docs/architecture/runtime.md`](./docs/architecture/runtime.md) |
 | §8–§11 | `CognitiveLedger`、`MediaVault`、Embedding、信任模型与沙箱、高可用 | [`docs/architecture/memory-ops.md`](./docs/architecture/memory-ops.md) |
 | §12–§14 | Studio 一级控制台、扩展页沙箱、`ctx.approval`、测试 | [`docs/architecture/webui.md`](./docs/architecture/webui.md) |
 | 评估体系 | v2 headless 跑器、80 场景语料与基线、影子评估 | [`docs/architecture/EVAL-SYSTEM.md`](./docs/architecture/EVAL-SYSTEM.md) |
 | 多租户接缝 | 当前单租户，新增代码需遵守的不变量 | [`docs/architecture/TENANT-SEAMS.md`](./docs/architecture/TENANT-SEAMS.md) |
+| 核心子系统卡片 | 调用路径、状态来源、主要约束与定向验证 | [`docs/subsystems/README.md`](./docs/subsystems/README.md) |
 | 插件契约速查 | 从 `src/contracts.ts` 自动生成的接口速查 | [`docs/PLUGIN-CONTRACT.md`](./docs/PLUGIN-CONTRACT.md) |
+
+## 5. 主链路维护地图
+
+消息上下文路径：
+
+```mermaid
+flowchart LR
+  Adapter[平台适配器] --> Ingress[ingress / 平台归一化]
+  Ingress --> Actor[ActorScheduler · 按 scopeKey 串行]
+  Actor --> Gates[ingest 与唤醒 / 治理 / 安全门]
+  Gates --> Privacy[PrivacyWall + RecallService]
+  Privacy --> Memory[WorkingMemoryAssembler · S1–S4]
+  Memory --> Reason[reason-loop / LlmService]
+  Reason --> Tools[内置与插件工具]
+  Tools -->|结果回到推理循环| Reason
+  Tools -->|记忆读写| Ledger[atoms 与 links]
+  Reason --> Decorate[decorate-effects]
+  Decorate --> Commit[atomic_commit / EffectDispatcher]
+  Commit -->|投递回复| Adapter
+  Commit -->|投递成功后写入助手 utterance| Ledger
+```
+
+主题样式路径：
+
+```mermaid
+flowchart LR
+  Palette[AppearancePanel / App] --> Apply[palettes.ts]
+  Apply --> Tokens[document 上的 --coss-* CSS 变量]
+  Tokens --> Styles[styles.css 与 ui/primitives.tsx]
+  Styles --> Views[业务视图]
+```

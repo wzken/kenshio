@@ -444,6 +444,7 @@ async function consumeSseStream(
 
   const decoder = new TextDecoder();
   let buffer = '';
+  let sawDone = false;
   let text = '';
   let reasoning = '';
   let sawEffectiveFrame = false;
@@ -453,7 +454,11 @@ async function consumeSseStream(
 
   const handleDataLine = (payload: string) => {
     const trimmed = payload.trim();
-    if (!trimmed || trimmed === '[DONE]') return;
+    if (trimmed === '[DONE]') {
+      sawDone = true;
+      return;
+    }
+    if (!trimmed) return;
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(trimmed) as Record<string, unknown>;
@@ -542,7 +547,7 @@ async function consumeSseStream(
 
   let completed = false;
   try {
-    while (true) {
+    while (!sawDone) {
       const { done, value } = await readNext();
       if (done) {
         completed = true;
@@ -550,7 +555,7 @@ async function consumeSseStream(
       }
       buffer += decoder.decode(value, { stream: true });
       let nlIdx: number;
-      while ((nlIdx = buffer.indexOf('\n')) !== -1) {
+      while (!sawDone && (nlIdx = buffer.indexOf('\n')) !== -1) {
         const line = buffer.slice(0, nlIdx).trim();
         buffer = buffer.slice(nlIdx + 1);
         idle.pulse();
@@ -559,7 +564,7 @@ async function consumeSseStream(
         }
       }
     }
-    if (buffer.trim().startsWith('data:')) {
+    if (!sawDone && buffer.trim().startsWith('data:')) {
       idle.pulse();
       handleDataLine(buffer.trim().slice(5));
     }

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,13 +29,16 @@ describe('ext-webchat incremental session persistence', () => {
 
   /** 伪 SSE 响应：记录 write 出来的帧，模拟 webui 扩展路由(res.writeHead/write/end)。 */
   function fakeSseRes() {
+    const events = new EventEmitter();
     const state = {
       status: 0, headers: {} as Record<string, unknown>, frames: [] as string[],
       writableEnded: false, destroyed: false, ended: false,
       writeHead(status: number, headers?: Record<string, unknown>) { state.status = status; state.headers = headers ?? {}; },
       write(chunk: string) { state.frames.push(String(chunk)); },
-      end() { state.ended = true; state.writableEnded = true; },
-      once() { /* error listener：测试里不触发 */ },
+      end() { state.ended = true; state.writableEnded = true; events.emit('close'); },
+      once: events.once.bind(events),
+      off: events.off.bind(events),
+      close() { state.destroyed = true; events.emit('close'); },
     };
     return state;
   }
@@ -45,7 +49,7 @@ describe('ext-webchat incremental session persistence', () => {
    * —— webui 扩展路由会在 handler 返回后兜底 sendJson（对已写头响应直接 res.end()），
    * 提前 resolve 会让 SSE 在 ready 后被立刻关闭（本次修复的根因）。
    * opts 用于模拟"断开早于挂监听"的窄窗口：连接在 handler 启动前就已 destroyed/writableEnded，
-   * 或 close 在 on('close') 注册的同一栈内派发。
+   * 或 close 在 once('close') 注册的同一栈内派发。
    */
   function openSse(
     routes: Map<string, (req: any, res?: any) => any>,
@@ -57,20 +61,19 @@ describe('ext-webchat incremental session persistence', () => {
     const res = fakeSseRes();
     if (opts.resDestroyed) res.destroyed = true;
     if (opts.resEnded) res.writableEnded = true;
-    let fireClose: (() => void) | undefined;
-    const req = {
-      params: { sessionId: sid },
-      destroyed: Boolean(opts.reqDestroyed),
-      on(event: string, fn: () => void) {
-        if (event !== 'close') return;
-        fireClose = fn;
-        if (opts.closeOnAttach) fn();
-      },
-    };
+    if (opts.closeOnAttach) {
+      const once = res.once;
+      res.once = (event, listener) => {
+        const result = once(event, listener);
+        if (event === 'close') res.close();
+        return result;
+      };
+    }
+    const req = { params: { sessionId: sid }, destroyed: Boolean(opts.reqDestroyed) };
     const pending = Promise.resolve(handler(req, res));
     const settled = { done: false, error: undefined as unknown };
     pending.then(() => { settled.done = true; }, (err) => { settled.done = true; settled.error = err; });
-    return { res, pending, settled, close: () => { fireClose?.(); } };
+    return { res, pending, settled, close: res.close };
   }
 
   const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -405,6 +408,25 @@ describe('ext-webchat incremental session persistence', () => {
     broken.close(); healthy.close(); // close 延迟派发时收尾仍幂等
     await Promise.all([broken.pending, healthy.pending]);
     await expect(h.send('private:sse-bad', '空 Set 清理后仍可安全推送')).resolves.toBeUndefined();
+  });
+
+  it('keeps a replacement stream registered when an earlier connection closes late', async () => {
+    const h = await setup();
+    const sid = 'private:sse-replacement';
+    const old = openSse(h.routes, sid);
+    old.res.destroyed = true;
+    await h.send(sid, 'prune ended connection');
+
+    const replacement = openSse(h.routes, sid);
+    old.close();
+    await old.pending;
+    try {
+      await h.send(sid, 'send to replacement');
+      expect(replacement.res.frames.join('')).toContain('send to replacement');
+    } finally {
+      replacement.close();
+      await replacement.pending;
+    }
   });
 
   it('aborts the current turn and broadcasts one terminal event to every session client', async () => {

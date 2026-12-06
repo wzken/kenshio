@@ -6,6 +6,7 @@ exports[`Segment 1 golden prefix > locks the stable anchor and sorted real built
 ## 人格
 你是栞汐，回答应简明且尊重隐私。
 ## 常驻工具
+- memory_evidence: 核对一条召回事实的原始对话证据。atomId 使用 memory_recall 返回的原子 ID。仅返回当前可见的有效事实及其直接来源原文，来源不存在时可能为空。
 - memory_recall: 检索长期记忆：跨会话保存的用户事实、偏好、称呼、长期目标与过往约定，也可以查群里的重要信息。当用户问「你还记得……」、需要用到当前上下文之外的信息，或要核对过去说过的事实/偏好时调用。query 用自然语言写清关键实体与主题（例：「小明的猫叫什么」「上次约定的截止时间」），不要只给一个泛词；limit 是返回条数，默认 8，命中太多时先收窄 query，命中太少再适当调大。
 - memory_save: 把值得长期记住的稳定事实或偏好写进记忆（例：称呼、口味、作息、长期目标、双方约定）。subjectKey 是这条事实的主题键（例：「称呼」「喜欢的饮料」「时区」）：同一 subjectKey 后续可以用 memory_supersede 更新；省略 subjectKey 时按普通对话原文保存。只存稳定信息，不要存一次性闲聊、抱怨或临时状态。target 默认 conversation。persona_self 只记角色自身的经历、成长、偏好和设定，内容会跨会话使用。禁止写入任何用户姓名、QQ 号、身份标识、私聊秘密或其他用户隐私。私聊中请使用 conversation。
 - memory_supersede: 当旧事实被新事实取代时使用：写入新事实并让旧事实失效（例：用户换了工作、常去的店搬了、改了称呼）。必须同时给出 subjectKey（与旧事实相同的主题键）和 targetAtomId（被取代原子的 id，可先用 memory_recall 查到）；只在确认旧信息已经过期时使用，不要用它做普通保存。该工具管理员限定，执行会触发审批。
@@ -14,6 +15,22 @@ exports[`Segment 1 golden prefix > locks the stable anchor and sorted real built
 ## 核心块
 (none)",
   "toolSchemas": [
+    {
+      "description": "核对一条召回事实的原始对话证据。atomId 使用 memory_recall 返回的原子 ID。仅返回当前可见的有效事实及其直接来源原文，来源不存在时可能为空。",
+      "name": "memory_evidence",
+      "parameters": {
+        "properties": {
+          "atomId": {
+            "description": "召回结果中的原子 ID",
+            "type": "string",
+          },
+        },
+        "required": [
+          "atomId",
+        ],
+        "type": "object",
+      },
+    },
     {
       "description": "检索长期记忆：跨会话保存的用户事实、偏好、称呼、长期目标与过往约定，也可以查群里的重要信息。当用户问「你还记得……」、需要用到当前上下文之外的信息，或要核对过去说过的事实/偏好时调用。query 用自然语言写清关键实体与主题（例：「小明的猫叫什么」「上次约定的截止时间」），不要只给一个泛词；limit 是返回条数，默认 8，命中太多时先收窄 query，命中太少再适当调大。",
       "name": "memory_recall",

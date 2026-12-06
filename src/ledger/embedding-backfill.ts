@@ -1,5 +1,6 @@
 import type { Database } from 'better-sqlite3';
-import { ensureVectorIndex, readVectorIndexMarker, VEC_INDEX_TABLE } from './indexes.ts';
+import { ensureVectorIndex, readVectorIndexMarker, VEC_INDEX_TABLE, VEC_INDEX_COLD_TABLE } from './indexes.ts';
+import { raceWithSignal } from '../engine/timeout.ts';
 
 /**
  * 原子向量回填：把还没有向量的 `atoms` 批量写进 `vec_atoms_hot`。
@@ -20,7 +21,8 @@ import { ensureVectorIndex, readVectorIndexMarker, VEC_INDEX_TABLE } from './ind
 
 export interface EmbeddingBackfillOptions {
   db: Database;
-  embed: (texts: string[], kind?: 'text') => Promise<Float32Array[]>;
+  embed: (texts: string[], kind?: 'text', signal?: AbortSignal) => Promise<Float32Array[]>;
+  signal?: AbortSignal;
   /** 当前文本向量模型标识；自动重建索引时写入 marker，换模型可触发失配恢复。 */
   modelId?: string;
   batch?: number;
@@ -42,7 +44,7 @@ export interface EmbeddingBackfill {
   runOnce(): Promise<number>;
   /** 清除连续失败计数与退避窗口（重建索引或人工恢复后立即重试）。 */
   resetBackoff(): void;
-  stop(): void;
+  stop(): Promise<void>;
   readonly running: boolean;
 }
 
@@ -69,10 +71,14 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
   const retryDelays = (options.retryDelaysMs?.length ? options.retryDelaysMs : DEFAULT_RETRY_DELAYS_MS)
     .map((delay) => Math.max(0, Math.floor(delay)));
   const now = options.now ?? (() => Date.now());
-  const warn = (message: string, error?: unknown): void =>
-    options.log?.warn(message, error) ?? console.warn(`[embed-backfill] ${message}`, error ?? '');
-  const info = (message: string): void =>
-    options.log?.info?.(message) ?? console.log(`[embed-backfill] ${message}`);
+  const warn = (message: string, error?: unknown): void => {
+    if (options.log) options.log.warn(message, error);
+    else console.warn(`[embed-backfill] ${message}`, error ?? '');
+  };
+  const info = (message: string): void => {
+    if (options.log?.info) options.log.info(message);
+    else console.log(`[embed-backfill] ${message}`);
+  };
 
   let running = false;
   let stopped = false;
@@ -82,6 +88,9 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
   let nextRetryAt = 0;
   /** 已确认补齐的连续水位（仅用于减少全表反查；空批时归零重扫缺口）。 */
   let watermark = 0;
+  const controller = new AbortController();
+  const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+  let inFlight: Promise<number> | undefined;
 
   /** 记录一次失败并进入退避；只在第 1/3 次打日志，避免不可用模型每 5s 刷屏。 */
   function recordFailure(err: unknown, message = '回填批次失败'): void {
@@ -101,8 +110,8 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
     nextRetryAt = 0;
   }
 
-  async function runOnce(): Promise<number> {
-    if (running || stopped) return 0;
+  async function runBatch(): Promise<number> {
+    if (running || stopped || signal.aborted) return 0;
     // 退避窗口内静默跳过：tick 与 kick() 都不会再触发模型加载/embedding 调用。
     if (now() < nextRetryAt) return 0;
     if (!tableExists(db, table)) {
@@ -114,23 +123,29 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
     }
     running = true;
     try {
+      const otherTable = table === VEC_INDEX_TABLE ? VEC_INDEX_COLD_TABLE : VEC_INDEX_TABLE;
+      const missingOther = tableExists(db, otherTable)
+        ? `AND NOT EXISTS (SELECT 1 FROM ${otherTable} v WHERE v.rowid = a.seq)` : '';
       const selectMissing = db.prepare(
         `SELECT a.seq AS seq, a.content AS content FROM atoms a
          WHERE a.seq > ?
            AND a.kind = 'claim'
            AND a.is_active = 1
+           AND (a.expires_at IS NULL OR a.expires_at > ?)
            AND length(trim(a.content)) > 0
            AND NOT EXISTS (SELECT 1 FROM ${table} v WHERE v.rowid = a.seq)
+           ${missingOther}
          ORDER BY a.seq ASC LIMIT ?`,
       );
-      let rows = selectMissing.all(watermark, batch) as Array<{ seq: number; content: string }>;
+      let rows = selectMissing.all(watermark, now(), batch) as Array<{ seq: number; content: string }>;
       if (rows.length === 0 && watermark > 0) {
         // 水位以上已无缺口：归零并**立即**回扫一次，补齐此前的空向量/临时失败。
         watermark = 0;
-        rows = selectMissing.all(watermark, batch) as Array<{ seq: number; content: string }>;
+        rows = selectMissing.all(watermark, now(), batch) as Array<{ seq: number; content: string }>;
       }
       if (rows.length === 0) return 0;
-      const vectors = await options.embed(rows.map((row) => row.content), 'text');
+      const vectors = await raceWithSignal(options.embed(rows.map((row) => row.content), 'text', signal), signal);
+      if (stopped || signal.aborted) return 0;
       if (!Array.isArray(vectors) || vectors.length !== rows.length) {
         recordFailure(
           new Error(`embedding 返回数量不匹配：${vectors?.length ?? 0}/${rows.length}`),
@@ -139,7 +154,7 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
         return 0;
       }
       const allValid = vectors.every(
-        (vector) => vector instanceof Float32Array && vector.length > 0,
+        (vector) => vector instanceof Float32Array && vector.length > 0 && vector.every(Number.isFinite),
       );
       const actualDims = allValid
         ? [...new Set(vectors.map((vector) => vector.length))]
@@ -182,11 +197,16 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
       let dimensionMismatch = 0;
       const mismatchedDims = new Set<number>();
       const gapSeqs: number[] = [];
+      const active = db.prepare(`SELECT 1 FROM atoms a WHERE a.seq = ? AND a.kind = 'claim' AND a.is_active = 1
+        AND (a.expires_at IS NULL OR a.expires_at > ?)
+        AND NOT EXISTS (SELECT 1 FROM ${table} v WHERE v.rowid = a.seq) ${missingOther}`);
       db.transaction(() => {
+        if (stopped || signal.aborted) return;
         for (let i = 0; i < rows.length; i += 1) {
+          if (!active.get(rows[i]!.seq, now())) continue;
           const vector = vectors[i];
-          // 空向量不得静默跳过后推进水位：保留为缺口，下一轮 NOT EXISTS 会重新选中。
-          if (!vector || vector.length === 0) {
+          // 无效向量保留为缺口，下一轮 NOT EXISTS 会重新选中。
+          if (!(vector instanceof Float32Array) || vector.length === 0 || !vector.every(Number.isFinite)) {
             empty += 1;
             if (gapSeqs.length < 5) gapSeqs.push(rows[i]!.seq);
             continue;
@@ -204,7 +224,7 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
       // 只推进到本批最后一条；空批时归零重扫 → 「连续成功边界 + 回扫缺口」。
       watermark = rows[rows.length - 1]!.seq;
       if (empty > 0) {
-        warn(`本批有 ${empty} 条原子返回空向量，已保留为待回填缺口（水位不越过）`, {
+        warn(`本批有 ${empty} 条原子返回空向量或无效向量，已保留为待回填缺口`, {
           batchSize: rows.length,
           seqs: gapSeqs,
         });
@@ -229,11 +249,17 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
       }
       return written;
     } catch (err) {
-      recordFailure(err);
+      if (!stopped && !signal.aborted) recordFailure(err);
       return 0;
     } finally {
       running = false;
     }
+  }
+
+  function runOnce(): Promise<number> {
+    if (inFlight || stopped || signal.aborted) return Promise.resolve(0);
+    inFlight = runBatch().finally(() => { inFlight = undefined; });
+    return inFlight;
   }
 
   timer = setInterval(() => {
@@ -248,10 +274,12 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
     },
     runOnce,
     resetBackoff,
-    stop(): void {
+    async stop(): Promise<void> {
       stopped = true;
+      controller.abort();
       if (timer) clearInterval(timer);
       timer = undefined;
+      await inFlight;
     },
     get running(): boolean {
       return running;

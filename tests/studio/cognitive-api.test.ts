@@ -1,12 +1,13 @@
+import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { describe, expect, it } from 'vitest';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 import { COGNITIVE_ROUTES, createCognitiveApi } from '../../src/studio/cognitive-api.ts';
-import { handleStudioRequest } from '../../src/studio/http.ts';
+import { apply as applyMediaStudio } from '../../src/studio/media-registration.ts';
 import type {} from '../../src/studio/types.ts';
 
 describe('STUDIO-01 统一认知 API 路由规范与边界', () => {
-  it('STUDIO-01: Studio HTTP 适配器已导出并挂载', () => {
-    expect(typeof handleStudioRequest).toBe('function');
+  it('STUDIO-01: 媒体 Studio 插件导出生命周期入口', () => {
+    expect(typeof applyMediaStudio).toBe('function');
   });
   it('STUDIO-01: /api/cognitive/* 路由无重复且全部挂主鉴权/CSRF', () => {
     expect(COGNITIVE_ROUTES.length).toBeGreaterThan(0);
@@ -49,7 +50,7 @@ describe('STUDIO-01 统一认知 API 路由规范与边界', () => {
   it('STUDIO-01: 未知路由与非法方法返回 JSON 错误而非抛栈', async () => {
     const db = openLedgerDb();
     try {
-      const api = createCognitiveApi({ db });
+      const api = createCognitiveApi({ db, cognitive: createCognitiveLedger(db) });
       const unknown = await api.handle({ method: 'GET', path: '/api/cognitive/nope' });
       expect(unknown.status).toBe(404);
       expect(unknown.body).toMatchObject({ error: expect.any(String) });
@@ -63,7 +64,7 @@ describe('STUDIO-01 统一认知 API 路由规范与边界', () => {
   it('STUDIO-01: 非法 URL 编码返回 400 而不是 500', async () => {
     const db = openLedgerDb();
     try {
-      const api = createCognitiveApi({ db });
+      const api = createCognitiveApi({ db, cognitive: createCognitiveLedger(db) });
       const response = await api.handle({
         method: 'GET',
         path: '/api/cognitive/atoms/%E0%A4%A/evidence',
@@ -78,7 +79,7 @@ describe('STUDIO-01 统一认知 API 路由规范与边界', () => {
   it('STUDIO-01: metrics 仅投影统计列并限制 20000 条', async () => {
     const db = openLedgerDb();
     try {
-      const api = createCognitiveApi({ db });
+      const api = createCognitiveApi({ db, cognitive: createCognitiveLedger(db) });
       const insert = db.prepare(
         `INSERT INTO turn_traces (
           id, impulse_id, scope_key, route, segment_tokens, prompt_tokens,
@@ -131,7 +132,7 @@ describe('STUDIO-01 统一认知 API 路由规范与边界', () => {
   it('STUDIO-01: claims 拒绝与作用域不自洽的 visibility', async () => {
     const db = openLedgerDb();
     try {
-      const api = createCognitiveApi({ db });
+      const api = createCognitiveApi({ db, cognitive: createCognitiveLedger(db) });
       const groupLeak = await api.handle({
         method: 'POST',
         path: '/api/cognitive/claims',
@@ -160,7 +161,7 @@ describe('STUDIO-01 统一认知 API 路由规范与边界', () => {
   it('STUDIO-01: followups/proactive 按隐私墙剔除不可见 directive', async () => {
     const db = openLedgerDb();
     try {
-      const api = createCognitiveApi({ db });
+      const api = createCognitiveApi({ db, cognitive: createCognitiveLedger(db) });
       seedAtom(db, {
         id: 'visible-followup',
         kind: 'directive',

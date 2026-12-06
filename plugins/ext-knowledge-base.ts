@@ -4,8 +4,9 @@ import path from 'node:path';
 import {
   buildFtsMatchQuery,
   Context,
-  isIpLiteral,
-  isPrivateAddress,
+  assertPublicHttpUrl,
+  assertPublicUrl,
+  createReranker,
   pluginLogger,
   resolveHostAddresses,
   rrfFuse,
@@ -73,8 +74,6 @@ const EMBED_BATCH_SIZE = 32;
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
 const AUTO_SLOT_TIMEOUT_MS = 3000;
 const RERANK_TIMEOUT_MS = 10_000;
-const MAX_RERANK_BYTES = 512 * 1024;
-const RERANK_BREAKER_DELAYS_MS = [300_000, 600_000, 1_200_000, 1_800_000] as const;
 const CHUNK_SEPARATORS = ['\n\n', '\n', '。', '！', '？', '，', '. ', ', ', ' ', ''] as const;
 
 interface KbBaseRow {
@@ -126,12 +125,6 @@ interface ScoreCandidate {
   score: number;
 }
 
-interface RerankConfig {
-  baseUrl: string;
-  apiKey: string;
-  model: string;
-}
-
 interface RerankRuntime {
   hits: KbHit[];
   applied: boolean;
@@ -158,66 +151,6 @@ class KbNotFoundError extends KbInputError {
 // ---------------------------------------------------------------------------
 // URL / SSRF 防护（共享 net-guard 地址判定 + DNS 解析 + 逐跳重定向复核）
 // ---------------------------------------------------------------------------
-
-/**
- * 校验 URL 只能是「无凭证的 http/https 公网地址」。
- * 直接拿字面量主机做判定；域名留给 `assertPublicUrl` 做 DNS 复核。
- */
-export function assertPublicHttpUrl(rawUrl: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(String(rawUrl ?? '').trim());
-  } catch {
-    throw new Error('无效的 URL 地址');
-  }
-
-  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
-    throw new Error('仅允许无凭证的 http/https 公网 URL');
-  }
-
-  const host = parsed.hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (!host || /[\s%\x00-\x1f]/.test(host) || host === 'localhost' || /\.(localhost|local|internal)$/.test(host)) {
-    throw new Error(`拦截内网/本地地址: ${host}`);
-  }
-
-  if (isIpLiteral(host) && isPrivateAddress(host)) throw new Error(`拦截内网/保留 IP: ${host}`);
-
-  return parsed.href;
-}
-
-/**
- * 域名先做 DNS 解析，再对每个返回地址做同一套公网判定（防 `nip.io` 类解析绕过），
- * 并给 DNS 查询本身加 3s 上限与整体抓取 deadline。
- */
-export async function assertPublicUrl(
-  lookupFn: (host: string, opts: { all: true }) => Promise<Array<{ address: string }>>,
-  rawUrl: string,
-  deadline: number,
-): Promise<string> {
-  const href = assertPublicHttpUrl(rawUrl);
-  const host = new URL(href).hostname.replace(/^\[|\]$/g, '');
-  if (isIpLiteral(host)) return href;
-
-  const timeoutMs = Math.min(3000, deadline - Date.now());
-  if (timeoutMs <= 0) throw new Error('抓取超时');
-
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const addresses = await Promise.race([
-      lookupFn(host, { all: true }),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('DNS 查询超时')), timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-    for (const address of addresses) {
-      assertPublicHttpUrl(`http://${address.address.includes(':') ? `[${address.address}]` : address.address}/`);
-    }
-    return href;
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
 
 // ---------------------------------------------------------------------------
 // 文本清洗与分块
@@ -578,6 +511,15 @@ function toVectorBytes(vector: Float32Array, dimension: number): Uint8Array {
   return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
 }
 
+function vectorProfileKey(profile: EmbedProfile): string {
+  return JSON.stringify([profile.id, profile.modelUid, profile.hotDim || profile.dim, profile.docPrefix, profile.queryPrefix]);
+}
+
+interface VectorIndex {
+  signature: string;
+  dimension: number;
+}
+
 /**
  * BM25 每库量纲不同：先在每个 base 内 min-max，再跨库比较。
  * 单条或完全同分时统一记 1，避免把“只有一条命中”的库误判为低相关。
@@ -642,88 +584,6 @@ export function dedupeByContent<T extends { content: string }>(hits: T[]): T[] {
   return deduped;
 }
 
-/** 只保留协议、主机与路径；query/fragment 与 userinfo 永不进日志。 */
-export function redactUrlForLog(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
-  } catch {
-    return '[invalid-url]';
-  }
-}
-
-/** 防止第三方错误文本把 API Key 或完整 query 带回日志。 */
-export function redactRerankError(error: unknown, apiKey: string): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  const withoutQuery = raw.replace(/https?:\/\/[^\s]+/gi, (url) => redactUrlForLog(url));
-  return apiKey ? withoutQuery.split(apiKey).join('[redacted]') : withoutQuery;
-}
-
-export class RerankCircuitBreaker {
-  private fingerprint = '';
-  private failures = 0;
-  private openUntil = 0;
-
-  private syncFingerprint(fingerprint: string): void {
-    if (this.fingerprint === fingerprint) return;
-    this.fingerprint = fingerprint;
-    this.failures = 0;
-    this.openUntil = 0;
-  }
-
-  isOpen(fingerprint: string, now = Date.now()): boolean {
-    this.syncFingerprint(fingerprint);
-    return now < this.openUntil;
-  }
-
-  recordSuccess(fingerprint: string): void {
-    this.syncFingerprint(fingerprint);
-    this.failures = 0;
-    this.openUntil = 0;
-  }
-
-  recordFailure(fingerprint: string, now = Date.now()): number {
-    this.syncFingerprint(fingerprint);
-    this.failures += 1;
-    const delay = RERANK_BREAKER_DELAYS_MS[Math.min(this.failures - 1, RERANK_BREAKER_DELAYS_MS.length - 1)]!;
-    this.openUntil = now + delay;
-    return this.openUntil;
-  }
-
-  snapshot(fingerprint: string, now = Date.now()): { open: boolean; failures: number; retryAt: number } {
-    this.syncFingerprint(fingerprint);
-    return { open: now < this.openUntil, failures: this.failures, retryAt: this.openUntil };
-  }
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-/** 兼容 `results[]`（Jina/Cohere）与 `data[]`（OpenAI-compatible）两种 rerank 返回。 */
-export function parseRerankScores(payload: unknown, count: number): Map<number, number> {
-  const root = asRecord(payload);
-  if (!root) return new Map();
-  const rawEntries = Array.isArray(root.results) ? root.results : Array.isArray(root.data) ? root.data : [];
-  const scores = new Map<number, number>();
-  for (const rawEntry of rawEntries) {
-    const entry = asRecord(rawEntry);
-    if (!entry) continue;
-    const index = Number(entry.index);
-    const score = Number(entry.relevance_score ?? entry.score);
-    if (!Number.isInteger(index) || index < 0 || index >= count || !Number.isFinite(score)) continue;
-    scores.set(index, score);
-  }
-  return scores;
-}
-
-function rerankFingerprint(config: RerankConfig): string {
-  const keyHash = crypto.createHash('sha256').update(config.apiKey).digest('hex');
-  return crypto.createHash('sha256').update(`${config.baseUrl}\n${keyHash}`).digest('hex');
-}
-
 // ---------------------------------------------------------------------------
 // 插件入口
 // ---------------------------------------------------------------------------
@@ -777,14 +637,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const chunkOverlap = Math.max(0, Number(config.chunkOverlap ?? 80));
   const defaultTopK = Math.max(1, Number(config.topK) || 4);
   const injectMode = config.injectMode === 'auto_slot' ? 'auto_slot' : 'tool_only';
-  const rerankConfig: RerankConfig = {
+  const rerankConfig = {
     baseUrl: String(config.rerankBaseUrl ?? '').trim(),
     apiKey: String(config.rerankApiKey ?? '').trim(),
     model: String(config.rerankModel ?? '').trim(),
   };
-  const rerankEnabled = Boolean(rerankConfig.baseUrl && rerankConfig.apiKey);
-  const rerankCircuit = new RerankCircuitBreaker();
-  const rerankNow = typeof config.rerankNowImpl === 'function' ? (config.rerankNowImpl as () => number) : Date.now;
+  const rerank = createReranker(rerankConfig, { timeoutMs: RERANK_TIMEOUT_MS, log, lookup: lookupImpl, label: '知识库',
+    now: typeof config.rerankNowImpl === 'function' ? (config.rerankNowImpl as () => number) : Date.now });
 
   ctx.storage.migrate(name, 1, [
     `CREATE TABLE IF NOT EXISTS kb_bases (
@@ -855,8 +714,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   };
 
   let disposed = false;
-  let rebuilding = false;
-  let activeVectorSignature = '';
+  let backfill: AbortController | undefined;
+  let activeVectorIndex: VectorIndex | undefined;
   const activeControllers = new Set<AbortController>();
   const disposers: Array<() => void> = [];
 
@@ -892,78 +751,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
   };
 
-  const rerankEndpoint = (): string => {
-    const url = new URL(rerankConfig.baseUrl);
-    if (url.pathname === '/' || !url.pathname) url.pathname = '/rerank';
-    return url.href;
-  };
-
-  const rerankHits = async (
-    query: string,
-    hits: KbHit[],
-    signal?: AbortSignal,
-  ): Promise<RerankRuntime> => {
-    if (!rerankEnabled || hits.length < 2) return { hits, applied: false, circuitOpen: false };
-    if (signal?.aborted) return { hits, applied: false, circuitOpen: false };
-    const fingerprint = rerankFingerprint(rerankConfig);
-    if (rerankCircuit.isOpen(fingerprint, rerankNow())) return { hits, applied: false, circuitOpen: true };
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error('Rerank 超时')), RERANK_TIMEOUT_MS);
-    timer.unref?.();
-    const forwardAbort = (): void => controller.abort(signal?.reason);
-    signal?.addEventListener('abort', forwardAbort, { once: true });
-
-    try {
-      const deadline = rerankNow() + RERANK_TIMEOUT_MS;
-      const endpoint = await assertPublicUrl(lookupImpl, rerankEndpoint(), deadline);
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        redirect: 'error',
-        signal: controller.signal,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${rerankConfig.apiKey}`,
-        },
-        body: JSON.stringify({
-          ...(rerankConfig.model ? { model: rerankConfig.model } : {}),
-          query,
-          documents: hits.map((hit) => String(hit.content ?? '')),
-        }),
-      });
-
-      if (response.status === 401 || response.status === 402 || response.status === 403) {
-        if (response.body) await response.body.cancel().catch(() => {});
-        const retryAt = rerankCircuit.recordFailure(fingerprint, rerankNow());
-        log.warn(
-          `知识库 Rerank 熔断：HTTP ${response.status} @ ${redactUrlForLog(endpoint)}，${Math.ceil(
-            (retryAt - rerankNow()) / 1000,
-          )}s 后重试`,
-        );
-        return { hits, applied: false, circuitOpen: true };
-      }
-      if (!response.ok) {
-        if (response.body) await response.body.cancel().catch(() => {});
-        log.warn(`知识库 Rerank 暂时失败：HTTP ${response.status} @ ${redactUrlForLog(endpoint)}，已降级为 RRF`);
-        return { hits, applied: false, circuitOpen: false };
-      }
-
-      const text = await readResponseTextCapped(response, MAX_RERANK_BYTES);
-      let payload: unknown;
-      try {
-        payload = JSON.parse(text);
-      } catch {
-        log.warn(`知识库 Rerank 返回非 JSON @ ${redactUrlForLog(endpoint)}，已降级为 RRF`);
-        return { hits, applied: false, circuitOpen: false };
-      }
-      const scores = parseRerankScores(payload, hits.length);
-      if (!scores.size) {
-        log.warn(`知识库 Rerank 返回无有效分数 @ ${redactUrlForLog(endpoint)}，已降级为 RRF`);
-        return { hits, applied: false, circuitOpen: false };
-      }
-
-      rerankCircuit.recordSuccess(fingerprint);
-      const reranked = hits
+  const rerankHits = async (query: string, hits: KbHit[], signal?: AbortSignal): Promise<RerankRuntime> => {
+    const { scores, circuitOpen } = await rerank(query, hits.map((hit) => String(hit.content ?? '')), signal);
+    if (!scores) return { hits, applied: false, circuitOpen };
+    const reranked = hits
         .map((hit, index) => ({
           ...hit,
           rrfScore: hit.rrfScore ?? hit.score,
@@ -980,45 +771,45 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
             a.contentHash.localeCompare(b.contentHash),
         )
         .map(({ contentHash: _contentHash, ...hit }) => hit);
-      return { hits: reranked, applied: true, circuitOpen: false };
-    } catch (error) {
-      if (signal?.aborted) return { hits, applied: false, circuitOpen: false };
-      log.warn(`知识库 Rerank 调用失败，已降级为 RRF：${redactRerankError(error, rerankConfig.apiKey)}`);
-      return { hits, applied: false, circuitOpen: false };
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', forwardAbort);
-    }
+    return { hits: reranked, applied: true, circuitOpen: false };
   };
 
-  const embedItems = async (items: EmbedItem[], dimension: number, signal?: AbortSignal): Promise<number> => {
+  const isCurrentIndex = (index: VectorIndex, profile: EmbedProfile): boolean => {
+    if (disposed || activeVectorIndex !== index || vectorProfileKey(profile) !== index.signature) return false;
+    const currentProfile = ctx.llm.embedProfile('text');
+    return currentProfile !== undefined && vectorProfileKey(currentProfile) === index.signature;
+  };
+
+  const embedItems = async (items: EmbedItem[], vectorIndex: VectorIndex, signal?: AbortSignal): Promise<number> => {
     let embedded = 0;
     for (let offset = 0; offset < items.length && !disposed && !signal?.aborted; offset += EMBED_BATCH_SIZE) {
       const batch = items.slice(offset, offset + EMBED_BATCH_SIZE);
-      const { vectors } = await ctx.llm.embed({
+      const { vectors, profile } = await ctx.llm.embed({
         texts: batch.map((item) => item.content),
         kind: 'document',
         modality: 'text',
         signal,
       });
-      if (disposed || signal?.aborted) break;
-      for (let index = 0; index < batch.length; index++) {
-        const vector = vectors[index];
-        if (!vector?.length) continue;
-        const id = batch[index]!.id;
-        db.prepare('DELETE FROM vec_kb WHERE rowid = CAST(? AS INTEGER)').run(id);
-        db.prepare('INSERT INTO vec_kb(rowid, embedding) VALUES (CAST(? AS INTEGER), ?)').run(
-          id,
-          toVectorBytes(vector, dimension),
-        );
-        db.prepare("UPDATE kb_chunks SET vec_status='done' WHERE id=?").run(id);
-        embedded++;
-      }
+      if (signal?.aborted || !isCurrentIndex(vectorIndex, profile)) break;
+      embedded += db.transaction(() => {
+        const markEmbedded = db.prepare("UPDATE kb_chunks SET vec_status='done' WHERE id=? AND vec_status='pending'");
+        const remove = db.prepare('DELETE FROM vec_kb WHERE rowid = CAST(? AS INTEGER)');
+        const insert = db.prepare('INSERT INTO vec_kb(rowid, embedding) VALUES (CAST(? AS INTEGER), ?)');
+        let written = 0;
+        for (const [index, item] of batch.entries()) {
+          const vector = vectors[index];
+          if (!vector?.length || markEmbedded.run(item.id).changes === 0) continue;
+          remove.run(item.id);
+          insert.run(item.id, toVectorBytes(vector, vectorIndex.dimension));
+          written++;
+        }
+        return written;
+      })();
     }
     return embedded;
   };
 
-  const backfillPending = async (dimension: number, signal: AbortSignal): Promise<void> => {
+  const backfillPending = async (vectorIndex: VectorIndex, signal: AbortSignal): Promise<void> => {
     let guard = 0;
     while (!disposed && !signal.aborted && guard < 2000) {
       guard += 1;
@@ -1026,21 +817,23 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         .prepare("SELECT id, content FROM kb_chunks WHERE vec_status='pending' LIMIT 100")
         .all() as EmbedItem[];
       if (!pending.length) break;
-      const embedded = await embedItems(pending, dimension, signal);
+      const embedded = await embedItems(pending, vectorIndex, signal);
       if (embedded === 0) break;
     }
   };
 
-  const startBackfill = (dimension: number): void => {
-    if (rebuilding || disposed) return;
-    rebuilding = true;
+  const startBackfill = (vectorIndex: VectorIndex): void => {
+    if (backfill || disposed || !db.prepare("SELECT 1 FROM kb_chunks WHERE vec_status='pending' LIMIT 1").get()) return;
     const controller = new AbortController();
+    backfill = controller;
     activeControllers.add(controller);
-    void backfillPending(dimension, controller.signal)
-      .catch((error) => log.warn('知识库向量回填中断，保留 FTS5 召回', error))
+    void backfillPending(vectorIndex, controller.signal)
+      .catch((error) => {
+        if (!controller.signal.aborted) log.warn('知识库向量回填中断，保留 FTS5 召回', error);
+      })
       .finally(() => {
         activeControllers.delete(controller);
-        rebuilding = false;
+        if (backfill === controller) backfill = undefined;
       });
   };
 
@@ -1048,37 +841,40 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
    * 确保 `vec_kb` 与当前 embedding profile 的维度一致。
    * 维度切换时重建向量表，并在后台线程式地（异步）回填历史分块；失败降级为纯 FTS。
    */
-  const ensureVectorIndex = (): { profile: EmbedProfile; dimension: number } | null => {
+  const ensureVectorIndex = (): VectorIndex | null => {
     const profile = ctx.llm.embedProfile('text');
     if (!profile || vectorState.vecAvailable === false) return null;
 
     const dimension = Math.max(1, Math.floor(profile.hotDim || profile.dim));
-    const signature = `${profile.id}:${dimension}`;
+    const signature = vectorProfileKey(profile);
     const ddl = tableSql('vec_kb');
-    const previousSignature = getMeta('kb_vec_profile') || activeVectorSignature;
+    const previousSignature = activeVectorIndex?.signature ?? getMeta('kb_vec_profile');
+    const index = { signature, dimension };
     if (ddl && previousSignature === signature && ddl.includes(`float[${dimension}]`)) {
-      return { profile, dimension };
+      return activeVectorIndex ??= index;
     }
 
-    const switched = Boolean(ddl || (previousSignature && previousSignature !== signature));
+    backfill?.abort();
+    backfill = undefined;
+    activeVectorIndex = undefined;
     try {
-      if (ddl) db.exec('DROP TABLE IF EXISTS vec_kb');
-      ctx.storage.createVectorTable('vec_kb', dimension, 'float');
-      activeVectorSignature = signature;
-      setMeta('kb_vec_profile', signature);
-
-      if (switched) {
+      db.transaction(() => {
+        if (ddl) db.exec('DROP TABLE IF EXISTS vec_kb');
+        ctx.storage.createVectorTable('vec_kb', dimension, 'float');
         db.prepare("UPDATE kb_chunks SET vec_status='pending'").run();
-        startBackfill(dimension);
-      }
-      return { profile, dimension };
+        setMeta('kb_vec_profile', signature);
+      })();
+      activeVectorIndex = index;
+      startBackfill(index);
+      return index;
     } catch (error) {
       log.warn('知识库向量索引初始化失败，降级为 FTS5', error);
       return null;
     }
   };
 
-  ensureVectorIndex();
+  const initialVectorIndex = ensureVectorIndex();
+  if (initialVectorIndex) startBackfill(initialVectorIndex);
 
   const ingestDocument = async (baseId: number, title: string, source: string, text: string) => {
     const base =
@@ -1125,9 +921,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
     let embeddedCount = 0;
     const vector = ensureVectorIndex();
-    if (vector && !rebuilding) {
+    if (vector && !backfill) {
       try {
-        embeddedCount = await embedItems(items, vector.dimension);
+        embeddedCount = await embedItems(items, vector);
       } catch (error) {
         log.warn(`知识库文档 #${docId} 向量化失败，保留 pending 待回填`, error);
       }
@@ -1220,10 +1016,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
 
     const vector = ensureVectorIndex();
-    if (vector && !rebuilding && tableSql('vec_kb')) {
+    if (vector && !backfill) {
       try {
         const result = await ctx.llm.embed({ texts: [trimmed], kind: 'query', modality: 'text', signal });
-        if (result.vectors[0]?.length) {
+        if (result.vectors[0]?.length && !signal?.aborted && !backfill && isCurrentIndex(vector, result.profile)) {
           const raw = db
             .prepare(
               'SELECT rowid, distance FROM vec_kb WHERE embedding MATCH ? AND k = CAST(? AS INTEGER) ORDER BY distance ASC',
@@ -1446,7 +1242,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     },
     embedProfile: ctx.llm.embedProfile('text') ?? null,
     vecAvailable: vectorState.vecAvailable !== false,
-    rebuilding,
+    rebuilding: Boolean(backfill),
     config: { chunkSize, chunkOverlap, topK: defaultTopK, injectMode },
   }));
 
@@ -1744,8 +1540,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const updated = db.prepare("UPDATE kb_chunks SET vec_status='pending' WHERE doc_id=?").run(id).changes;
     const vector = ensureVectorIndex();
     if (!vector) throw new KbInputError('当前没有可用的语义索引，已标记 pending，可稍后重试');
-    startBackfill(vector.dimension);
-    return { ok: true, id, pending: updated, rebuilding };
+    startBackfill(vector);
+    return { ok: true, id, pending: updated, rebuilding: Boolean(backfill) };
   });
 
   route('GET', '/docs/:id/chunks', (req) => {

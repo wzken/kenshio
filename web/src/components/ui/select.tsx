@@ -227,7 +227,7 @@ export const Select = React.forwardRef<HTMLButtonElement, SelectProps>(
               fieldBaseClass,
               'group inline-flex items-center justify-between gap-2 text-left cursor-pointer active:scale-[0.99] motion-reduce:active:scale-100',
               'hover:border-black/[0.16] dark:hover:border-white/[0.18]',
-              'data-[popup-open]:border-[#0f766e] data-[popup-open]:ring-2 data-[popup-open]:ring-[#0f766e]/15 dark:data-[popup-open]:border-[#38b2ac] dark:data-[popup-open]:ring-[#38b2ac]/20',
+              'data-[popup-open]:border-[var(--coss-brand)] data-[popup-open]:ring-2 data-[popup-open]:ring-[var(--coss-ring)]',
               selectSize === 'sm' ? 'h-9 px-2.5 text-[13px]' : 'h-[38px] px-3.5 text-sm',
               className,
             )}

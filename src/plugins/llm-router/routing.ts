@@ -42,7 +42,6 @@ export function resolveCallerId(
   if (req.task === 'coding' || req.sessionId.startsWith('research:') || req.sessionId.startsWith('ext-research:')) {
     return 'ext-research';
   }
-  if (req.sessionId.startsWith('cron:') || req.sessionId.includes(':cron:')) return 'ext-cron';
   return 'chat';
 }
 
@@ -209,7 +208,8 @@ export function resolveRoleCandidates(
 
   if (explicitUid?.trim()) pushUnique(explicitUid);
   pushUnique(directRole?.primary);
-  // 角色自身配了 primary 时只走自己的链接；只有在完全没配时才借 chat 的整条链。
+  pushUnique(directRole?.fallback);
+  // 角色自身配置了模型时使用自己的候选链；完全没配时才借用默认链。
   let roleConfig: RoleRouteConfig | undefined = directRole;
 
   if (uids.length === 0) {
@@ -217,7 +217,7 @@ export function resolveRoleCandidates(
       pushUnique(roles.distill?.primary);
       pushUnique(roles.chat?.primary);
     } else if (task === 'vision' || task === 'distill' || task === 'coding') {
-      // 次要任务未单独配置时，借用 chat 的 primary + fallback + params（含网络重试/降级语义）。
+      // 次要任务未单独配置模型时，借用 chat 的 primary + fallback + params。
       // 注意 judge 保持原有独立链，不并入此分支。
       const chatRole = roles.chat;
       if (chatRole) {
@@ -230,7 +230,6 @@ export function resolveRoleCandidates(
     }
   }
 
-  pushUnique(directRole?.fallback);
   if (task === 'judge') pushUnique(roles.distill?.fallback);
   return { uids, roleConfig };
 }

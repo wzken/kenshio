@@ -34,6 +34,7 @@ export interface CommandPaletteProps {
   onOpenChange: (open: boolean) => void;
   theme: 'light' | 'dark';
   pages: ExtPageMeta[];
+  isWorkspaceRouteAvailable: (nav: PrimaryNavId, subTab?: string) => boolean;
   pendingApprovals: number;
   onNavigate: (nav: PrimaryNavId, subTab?: string) => void;
   onOpenExt: (pg: ExtPageMeta) => void;
@@ -85,6 +86,7 @@ export function CommandPalette({
   onOpenChange,
   theme,
   pages,
+  isWorkspaceRouteAvailable,
   pendingApprovals,
   onNavigate,
   onOpenExt,
@@ -151,7 +153,7 @@ export function CommandPalette({
           </Command.Empty>
 
           <Command.Group heading="工作台导航">
-            {NAV_COMMANDS.map((item) => {
+            {NAV_COMMANDS.filter((item) => isWorkspaceRouteAvailable(item.nav, item.subTab)).map((item) => {
               const Icon = item.icon;
               return (
                 <Command.Item
@@ -197,7 +199,7 @@ export function CommandPalette({
 
           {pages.length > 0 && (
             <Command.Group heading="扩展工作台">
-              {pages.map((pg) => {
+              {pages.filter((pg) => pg.group !== 'cognitive').map((pg) => {
                 const Icon = resolveExtensionIcon({
                   pluginName: pg.pluginName,
                   title: pg.title,

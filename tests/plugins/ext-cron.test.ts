@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   Context,
   type MessageTarget,
@@ -237,12 +237,15 @@ describe('ext-cron cron semantics and Framing', () => {
     expect(extCron.isValidCron('1 2 3 4')).toBe(false);
     expect(extCron.isValidCron('99 * * * *')).toBe(false);
     expect(extCron.isValidCron('*/0 * * * *')).toBe(false);
+    expect(extCron.isValidCron('*/5/2 * * * *')).toBe(false);
 
     const ts = Date.UTC(2026, 2, 16, 1, 30, 0);
     expect(extCron.matchCron('30 9 * * 1-5', ts, 'Asia/Shanghai')).toBe(true);
     expect(extCron.matchCron('30 1 * * 1-5', ts, 'UTC')).toBe(true);
     expect(extCron.matchCron('0 9 23 * 1', Date.UTC(2026, 3, 23, 9, 0, 0), 'UTC')).toBe(true);
     expect(extCron.matchCron('0 9 23 * 1', Date.UTC(2026, 3, 22, 9, 0, 0), 'UTC')).toBe(false);
+    expect(extCron.matchCron('0 9 * * 0-7/2', Date.UTC(2026, 2, 15, 9, 0, 0), 'UTC')).toBe(true);
+    expect(extCron.matchCron('0 9 * * 1-7/2', Date.UTC(2026, 2, 15, 9, 0, 0), 'UTC')).toBe(true);
     expect(extCron.nextCronRunAt('*/30 * * * *', Date.UTC(2026, 0, 1, 0, 1), 'UTC'))
       .toBe(Date.UTC(2026, 0, 1, 0, 30));
   });
@@ -339,6 +342,7 @@ describe('ext-cron SQLite persistence', () => {
     expect(h.ingressEvents).toHaveLength(1);
     expect(h.ingressEvents[0]?.synthetic).toBe(true);
     expect(h.ingressEvents[0]?.skipMemory).toBe(true);
+    expect(h.ingressEvents[0]?.callerId).toBe('ext-cron');
     expect(h.sentMessages[2]?.content).toBe('agent-reply');
 
     const tables = h.ctx.storage.db
@@ -538,6 +542,9 @@ describe('ext-cron atomic scheduling', () => {
   });
 
   it('after restart runs a missed periodic schedule only once and advances next_run_at past now', async () => {
+    const now = Date.UTC(2026, 0, 1, 0, 0, 30);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    cleanups.push(() => clock.mockRestore());
     const h = await createCronEnv({ tickIntervalMs: 40 });
     h.routes.get('POST /jobs')!({
       body: {
@@ -554,7 +561,7 @@ describe('ext-cron atomic scheduling', () => {
       .run(Date.now() - 5 * 60_000, 'restart-latest');
 
     await h.reload();
-    await waitFor(() => h.sentMessages.length === 1);
+    await vi.waitFor(() => expect(h.sentMessages).toHaveLength(1));
     const row = h.ctx.storage.db
       .prepare('SELECT next_run_at FROM ext_cron_jobs WHERE id=?')
       .get('restart-latest') as { next_run_at: number };
@@ -712,6 +719,23 @@ describe('ext-cron atomic scheduling', () => {
     });
   });
 
+  it('delivers same-tick reminders to their own adapter, even when adapters share a memory scope', async () => {
+    const h = await createCronEnv({ tickIntervalMs: 50 });
+    for (const platform of ['onebot', 'milky']) {
+      expect(h.routes.get('POST /jobs')!({
+        body: {
+          id: platform, name: platform, action: 'message', payload: `reminder for ${platform}`, runAt: Date.now() - 1_000,
+          target: { platform, sessionId: `${platform}:group:500` },
+        },
+      }, {})).toMatchObject({ ok: true });
+    }
+    await waitFor(() => h.sentMessages.length >= 2);
+    expect(h.sentMessages).toEqual(expect.arrayContaining(['onebot', 'milky'].map((platform) => ({
+      target: { platform, sessionId: `${platform}:group:500` }, content: `reminder for ${platform}`,
+    }))));
+    expect(h.actorSubmissions.map(({ scopeKey }) => scopeKey)).toEqual(['qq:group:500', 'qq:group:500']);
+  });
+
   it('passes targeted cancellation to a scheduled agent turn on delete', async () => {
     let executionSignal: AbortSignal | undefined;
     const h = await createCronEnv({ onAgent: async (_event, signal) => {
@@ -789,6 +813,7 @@ describe('ext-cron atomic scheduling', () => {
       await Promise.all([first, scheduled]);
     }
     expect(neighborReply).toContain('拒绝操作');
+    expect(llm.calls.filter((call) => call.task === 'chat').at(-1)?.callerId).toBe('ext-cron');
     expect(cron.list()).toMatchObject({ jobs: [expect.objectContaining({ id: 'neighbor' })], logs: [] });
   });
 

@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { writeJsonAtomic } from '../../plugin-kit.ts';
+
+export { writeJsonAtomic };
 
 export interface AuthRateLimitConfig {
   maxAttempts: number;
@@ -82,13 +85,6 @@ export function verifyPasswordHash(password: string, stored: string): boolean {
   const expectedBuf = Buffer.from(expectedHex, 'hex');
   if (actualBuf.length !== expectedBuf.length) return false;
   return crypto.timingSafeEqual(actualBuf, expectedBuf);
-}
-
-export function writeJsonAtomic(filePath: string, data: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmpPath, filePath);
 }
 
 export function readSystemSettings(dataDir: string): SystemSettings {

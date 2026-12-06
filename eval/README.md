@@ -113,6 +113,10 @@ npm run eval -- --tier=memory
 npm run eval -- --update-baseline
 ```
 
+`npm test -- tests/eval/final-prompt-golden.test.ts` 检查私聊和群聊实际序列化的 OpenAI `messages` 快照，覆盖记忆工具往返、引用和定时记录。
+
+`npm run eval:opencode` 使用合成数据和临时账本，在线验证 DeepSeek V4.1 Flash 的记忆保存、更新和会话隔离。直连时从环境变量 `KENSHIO_OPENCODE_GO_KEY` 读取 OpenCode Go 密钥。如果使用已有的 OpenAI 兼容网关，设置 `KENSHIO_OPENCODE_BASE_URL` 和网关对应的 `KENSHIO_OPENCODE_MODEL`。在线验证由该命令单独触发。
+
 ## 6. 常见坑
 
 - **忘了写 `llmScript`**：跑器会得到空回复，`shouldReply` 直接失败；静默类场景也要写脚本，用非空脚本反证「即使模型想回也被 gate 拦住」。

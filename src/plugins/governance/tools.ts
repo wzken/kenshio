@@ -1,5 +1,5 @@
 import type { Context, UnifiedMessageEvent } from '../../contracts.ts';
-import type { GovernanceService } from '../../contracts.ts';
+import type { GovernanceRule, GovernanceService } from '../../contracts.ts';
 
 const KEY_RE = /^[a-zA-Z0-9_.-]{1,64}$/;
 
@@ -9,12 +9,13 @@ function rawOf(args: Record<string, unknown>): string {
 
 /** /name、/set、/unset：会话级元数据，规则本身仍由核心 governance 持久化。 */
 export function installSessionTools(ctx: Context, gov: GovernanceService): void {
-  const ruleFor = (ev: UnifiedMessageEvent) => gov.getRule(ev.sessionId, ev.chatType) ?? ({
+  const ruleFor = (ev: UnifiedMessageEvent): GovernanceRule => gov.listRules().find((rule) => rule.sessionId === ev.sessionId) ?? {
     sessionId: ev.sessionId,
     enabled: true,
-    mode: 'allow' as const,
-    wakeMode: 'inherit' as const,
-  });
+    mode: 'allow',
+    wakeMode: 'inherit',
+    inheritPolicy: true,
+  };
 
   ctx.pipeline.registerTool({
     name: 'session_name',
@@ -29,7 +30,7 @@ export function installSessionTools(ctx: Context, gov: GovernanceService): void 
       const alias = rawOf(args).slice(0, 64);
       if (!alias) return '用法：/name <会话别名>';
       const next = { ...ruleFor(event), name: alias };
-      gov.upsertRule(next as unknown as Record<string, unknown>);
+      gov.upsertRule(next);
       return `已将会话 ${event.sessionId} 命名为「${alias}」。`;
     },
   });
@@ -55,11 +56,11 @@ export function installSessionTools(ctx: Context, gov: GovernanceService): void 
       if (value.length > 500) return '变量值过长（上限 500 字符）。';
       const rule = ruleFor(event);
       const variables = { ...(rule.variables ?? {}) };
-      if (!(key in variables) && Object.keys(variables).length >= 32) {
+      if (!Object.hasOwn(variables, key) && Object.keys(variables).length >= 32) {
         return '当前会话变量已达上限（32 个），请先 /unset 一些。';
       }
       variables[key] = value;
-      gov.upsertRule({ ...rule, variables } as unknown as Record<string, unknown>);
+      gov.upsertRule({ ...rule, variables });
       return `已设置会话变量 ${key}（${event.sessionId}）。`;
     },
   });
@@ -77,9 +78,9 @@ export function installSessionTools(ctx: Context, gov: GovernanceService): void 
       const uid = rawOf(args).split(/\s+/)[0] ?? '';
       const rule = ruleFor(event);
       if (!uid) {
-        return `当前会话模型：${rule.modelOverride?.uid || '继承全局默认'}`;
+        return `当前会话模型：${gov.getRule(event.sessionId, event.chatType)?.modelOverride?.uid || '继承全局默认'}`;
       }
-      gov.upsertRule({ ...rule, modelOverride: { uid } } as unknown as Record<string, unknown>);
+      gov.upsertRule({ ...rule, modelOverride: { uid } });
       return `已将会话 ${event.sessionId} 切到模型 ${uid}。`;
     },
   });
@@ -97,10 +98,10 @@ export function installSessionTools(ctx: Context, gov: GovernanceService): void 
       const key = rawOf(args);
       if (!KEY_RE.test(key)) return '变量名不合法。';
       const rule = ruleFor(event);
-      if (!rule.variables || !(key in rule.variables)) return `会话变量 ${key} 不存在。`;
+      if (!rule.variables || !Object.hasOwn(rule.variables, key)) return `会话变量 ${key} 不存在。`;
       const variables = { ...rule.variables };
       delete variables[key];
-      gov.upsertRule({ ...rule, variables } as unknown as Record<string, unknown>);
+      gov.upsertRule({ ...rule, variables });
       return `已删除会话变量 ${key}（${event.sessionId}）。`;
     },
   });

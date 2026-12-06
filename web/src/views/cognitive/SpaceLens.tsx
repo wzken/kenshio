@@ -59,7 +59,7 @@ import { formatRelativeTime, formatScopeKey, formatVisibility } from '../../lib/
 import { friendlyError } from '../../lib/ui-errors';
 import { authHeaders, cn } from '../../lib/utils';
 import type { ScopeSelection } from '../../lib/use-scope-selection';
-import { useToast } from '../../lib/use-toast';
+import { emitToast as showToast } from '../../lib/use-toast';
 import { ScopeField } from '../../components/ScopeField';
 import { Button, Modal } from '../../components/ui/coss';
 import './space-lens.css';
@@ -79,6 +79,8 @@ interface StarNode extends NodeObject {
   entityAnchor: boolean;
   degree: number;
   createdAt: number;
+  expiresAt?: number;
+  accessCount?: number;
   visibility: string;
   subjectName?: string;
   authorRole?: 'user' | 'bot';
@@ -248,11 +250,13 @@ export function SpaceLens({
   scope,
   focusAtomId,
   onFocusApplied,
+  distillAvailable,
 }: {
   theme: 'light' | 'dark';
   scope: ScopeSelection;
   focusAtomId?: string;
   onFocusApplied?: () => void;
+  distillAvailable: boolean;
 }): React.JSX.Element {
   const [graph, setGraph] = React.useState<StudioGraph | null>(null);
   const [health, setHealth] = React.useState<StudioHealth | null>(null);
@@ -317,7 +321,6 @@ export function SpaceLens({
   });
   const [imageCacheTick, setImageCacheTick] = React.useState(0);
 
-  const { showToast } = useToast();
 
   const wrapRef = React.useRef<HTMLDivElement | null>(null);
   const stageRef = React.useRef<HTMLDivElement | null>(null);
@@ -562,6 +565,8 @@ export function SpaceLens({
         entityAnchor: Boolean(raw.entityAnchor),
         degree: raw.degree ?? 0,
         createdAt: raw.createdAt,
+        expiresAt: raw.expiresAt,
+        accessCount: raw.accessCount,
         visibility: raw.visibility,
         ...(raw.subjectName ? { subjectName: raw.subjectName } : {}),
         ...(raw.authorRole ? { authorRole: raw.authorRole } : {}),
@@ -1500,10 +1505,10 @@ export function SpaceLens({
               )}
 
               <div className="flex items-center gap-1.5 border-t border-white/10 pt-2.5">
-                <Button variant="outline" size="xs" className="flex-1" loading={distilling} onClick={() => void handleDistill()}>
+                {distillAvailable && <Button variant="outline" size="xs" className="flex-1" loading={distilling} onClick={() => void handleDistill()}>
                   <Wand2 className="size-3" />
                   整理记忆
-                </Button>
+                </Button>}
                 <Button variant="outline" size="xs" className="flex-1" onClick={() => setMembersOpen(true)}>
                   <Users className="size-3" />
                   群成员
@@ -1691,6 +1696,8 @@ export function SpaceLens({
                       </>
                     )}
                     <span>{formatRelativeTime(selectedNode.createdAt)}</span>
+                    {selectedNode.expiresAt !== undefined && <span>· {selectedNode.expiresAt <= Date.now() ? "已过期" : "有效至"} {formatTime(selectedNode.expiresAt)}</span>}
+                    {selectedNode.kind === "claim" && selectedNode.accessCount !== undefined && <span>· 显式访问 {selectedNode.accessCount}</span>}
                     <span>·</span>
                     <span>{formatVisibility(selectedNode.visibility)}</span>
                     {selectedNode.subjectName && (

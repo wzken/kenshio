@@ -20,6 +20,7 @@ import {
 import { createPersonaStore } from '../../src/ledger/personas.ts';
 import { createPrivacyWall } from '../../src/ledger/privacy.ts';
 import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
+import { createRecentHistoryService } from '../../src/ledger/recent-history.ts';
 import { ToolRegistry } from '../../src/engine/tool-registry.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
@@ -93,6 +94,7 @@ describe('ENGINE-04 内核常驻工具', () => {
   it('ENGINE-04: 所有内置工具常驻，入站文件读取在工具选择时可达', () => {
     const { registry } = open();
     expect(BUILTIN_TOOL_NAMES).toEqual([
+      'memory_evidence',
       'memory_recall',
       'memory_save',
       'memory_supersede',
@@ -114,7 +116,7 @@ describe('ENGINE-04 内核常驻工具', () => {
     const { db, registry } = open();
     createPersonaStore(db).create({ id: 'persona-1', name: '栞汐', body: '你是栞汐' });
     seedAtom(db, { id: 'current', content: '当前', createdAt: NOW });
-    const assembler = createWorkingMemoryAssembler(db);
+    const assembler = createWorkingMemoryAssembler(db, { recentHistory: createRecentHistoryService(db) });
     const frame = assembler.assemble({
       personaId: 'persona-1',
       tools: registry.tools,
@@ -126,6 +128,20 @@ describe('ENGINE-04 内核常驻工具', () => {
     const positions = BUILTIN_TOOL_NAMES.map((name) => segment1.indexOf(name));
     expect(positions.every((position) => position >= 0)).toBe(true);
     expect(positions).toEqual([...positions].sort((a, b) => a - b));
+  });
+
+  it('passes an encoded query into explicit memory recall and limits registration to its owner', async () => {
+    const recall = fakeRecall('semantic-result');
+    const embedding = new Float32Array([1, 0, 0, 0]);
+    recall.queryEmbedding = vi.fn(async () => embedding);
+    const { db, privacy } = open();
+    const registry = createBuiltinToolRegistry({ db, privacy, recall, toolNames: ['memory_recall'] });
+    const call = callContext();
+    expect(registry.tools.map((tool) => tool.name)).toEqual(['memory_recall']);
+    const result = await registry.execute('memory_recall', { query: 'semantic query' }, call);
+    expect(result).toMatchObject({ ok: true, content: 'semantic-result' });
+    expect(recall.queryEmbedding).toHaveBeenCalledWith('semantic query', call.signal);
+    expect(recall.recall).toHaveBeenCalledWith(expect.objectContaining({ text: 'semantic query', embedding }));
   });
 
   it('ENGINE-04: pre-execute deny/ask 与 approval 仅 allowed-once 放行', async () => {
@@ -426,6 +442,7 @@ describe('ENGINE-04 send_meme 检索与节流', () => {
   it('ENGINE-04: 常驻工具都有可读的中文 description', () => {
     const { registry } = setup();
     const keywords: Record<string, string[]> = {
+      memory_evidence: ['atomId', '证据'],
       memory_recall: ['记忆', 'query', 'limit'],
       memory_save: ['记忆', 'subjectKey', '偏好'],
       memory_supersede: ['subjectKey', 'targetAtomId', '取代'],

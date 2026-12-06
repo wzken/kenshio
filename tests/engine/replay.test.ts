@@ -10,6 +10,8 @@ import { createReplayService, recordTurnTrace } from '../../src/engine/replay.ts
 import { indexAtomFts } from '../../src/ledger/indexes.ts';
 import { createPersonaStore } from '../../src/ledger/personas.ts';
 import { createRecallService } from '../../src/ledger/recall.ts';
+import { createRecentHistoryService } from '../../src/ledger/recent-history.ts';
+import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
 const NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
@@ -165,7 +167,7 @@ describe('ENGINE-06 step_trace 与零模型 Replay/Fork', () => {
     recordTurnTrace(db, trace({ id: 'trace-old', startedAt: NOW - 100 }));
     recordTurnTrace(db, trace({ id: 'trace-new', startedAt: NOW }));
     const before = counts(db);
-    const service = createReplayService({ db, recall: createRecallService(db) });
+    const service = createReplayService({ db, recall: createRecallService(db), workingMemory: createWorkingMemoryAssembler(db, { recentHistory: createRecentHistoryService(db) }) });
 
     const result = await service.replay({ traceId: 'trace-old', overrides: { text: '原始刺激里的咖啡记忆' } });
     expect(result.dryRun).toBe(true);
@@ -197,7 +199,7 @@ describe('ENGINE-06 step_trace 与零模型 Replay/Fork', () => {
     const { db } = setup();
     recordTurnTrace(db, trace());
     const before = counts(db);
-    const service = createReplayService({ db });
+    const service = createReplayService({ db, recall: createRecallService(db), workingMemory: createWorkingMemoryAssembler(db, { recentHistory: createRecentHistoryService(db) }) });
 
     const result = await service.replay({
       traceId: 'trace-1',
@@ -220,7 +222,7 @@ describe('ENGINE-06 step_trace 与零模型 Replay/Fork', () => {
     indexAtomFts(db, { seq, content });
     recordTurnTrace(db, trace({ id: 'original-persona' }));
     recordTurnTrace(db, trace({ id: 'missing-persona', personaId: undefined }));
-    const service = createReplayService({ db });
+    const service = createReplayService({ db, recall: createRecallService(db), workingMemory: createWorkingMemoryAssembler(db, { recentHistory: createRecentHistoryService(db) }) });
 
     const original = await service.replay({ traceId: 'original-persona', overrides: { text: content } });
     expect(original.recallHits).toEqual([]);
@@ -231,7 +233,7 @@ describe('ENGINE-06 step_trace 与零模型 Replay/Fork', () => {
   it('ENGINE-06: 未知 traceId 直接报错，不会回退到最新轨迹', async () => {
     const { db } = setup();
     recordTurnTrace(db, trace());
-    const service = createReplayService({ db });
+    const service = createReplayService({ db, recall: createRecallService(db), workingMemory: createWorkingMemoryAssembler(db, { recentHistory: createRecentHistoryService(db) }) });
     await expect(service.replay({ traceId: 'trace-missing' })).rejects.toThrow(/trace not found/);
     await expect(service.replay({ traceId: '' })).rejects.toThrow('traceId is required');
   });
@@ -240,7 +242,7 @@ describe('ENGINE-06 step_trace 与零模型 Replay/Fork', () => {
     const { db } = setup();
     recordTurnTrace(db, trace({ id: 'trace-1', impulseId: 'impulse-1' }));
     recordTurnTrace(db, trace({ id: 'trace-2', impulseId: 'impulse-2', scopeKey: SCOPE }));
-    const service = createReplayService({ db });
+    const service = createReplayService({ db, recall: createRecallService(db), workingMemory: createWorkingMemoryAssembler(db, { recentHistory: createRecentHistoryService(db) }) });
 
     const traces = service.listTraces(SCOPE, 10);
     expect(traces.map((item) => item.impulseId)).toEqual(

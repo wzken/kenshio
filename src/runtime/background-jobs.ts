@@ -2,44 +2,31 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Database } from 'better-sqlite3';
 import { pruneTransportOutbox } from '../engine/effects.ts';
-import { pruneDistilledUtterances } from '../ledger/distiller.ts';
 import type {
-  Distiller,
   MediaVault,
-  ProactiveFeedback,
-  ProactiveScheduler,
-  ScopeKey,
 } from '../contracts.ts';
 
 /**
- * 后台定时四件套（P0-4）：主动跟进 + 接话率扫描、记忆蒸馏、媒体 GC。
+ * 运行时后台任务：通用 GC。
  *
  * 运行约束（2GB 容器 + 只读根 FS）：
  * - 每个任务独立 in-flight 互斥：上一轮没跑完就跳过本轮，绝不并发堆叠；
  * - 全部 `.catch()`，任何异常只记日志，不影响主链；
  * - 定时器 `unref()`，并在 `stop()` / `ctx.effect` / `before-shutdown` 中 `clearInterval`；
- * - 主动跟进仅在 v2 主链开启时运行（`enableProactive=false` 时只保留蒸馏与 GC）。
+
  */
 
 export interface BackgroundJobsOptions {
   db: Database;
-  proactive?: ProactiveScheduler;
-  feedback?: ProactiveFeedback;
-  distiller?: Distiller;
   media?: MediaVault;
-  enableProactive?: boolean;
   now?: () => number;
   intervals?: {
-    proactiveMs?: number;
-    distillMs?: number;
     pruneMs?: number;
   };
   /** 冷媒体保留时长（默认 14 天，与 MediaVault 默认一致）。 */
   ephemeralMaxAgeMs?: number;
   /** 幂等记录保留时长（默认 30 天）。活跃传输和回复路径的 sending 记录受保护。 */
   outboxRetentionMs?: number;
-  /** 每轮蒸馏最多处理的 scope 数。 */
-  distillScopesPerRound?: number;
   /** 测试/运维覆盖项；缺省使用 P5.2 生产上限。 */
   turnTraceRetentionMs?: number;
   turnTraceMaxRows?: number;
@@ -53,10 +40,8 @@ export interface BackgroundJobsOptions {
 }
 
 export interface BackgroundJobs {
-  stop(): void;
-  readonly running: { proactive: boolean; distill: boolean; prune: boolean };
-  runProactive(): Promise<void>;
-  runDistill(): Promise<void>;
+  stop(): Promise<void>;
+  readonly running: boolean;
   runPrune(): Promise<void>;
 }
 
@@ -118,8 +103,6 @@ export function pruneCacheDirectory(dir: string, maxBytes: number): { removed: n
 }
 
 export const DEFAULT_INTERVALS = {
-  proactiveMs: 60_000,
-  distillMs: 5 * 60_000,
   pruneMs: 6 * 60 * 60_000,
 } as const;
 
@@ -127,7 +110,6 @@ export function startBackgroundJobs(options: BackgroundJobsOptions): BackgroundJ
   const db = options.db;
   const now = options.now ?? (() => Date.now());
   const intervals = { ...DEFAULT_INTERVALS, ...(options.intervals ?? {}) };
-  const distillScopes = Math.max(1, Math.floor(options.distillScopesPerRound ?? 20));
   const turnTraceRetentionMs = Math.max(0, Math.floor(
     options.turnTraceRetentionMs ?? TURN_TRACE_RETENTION_MS,
   ));
@@ -142,10 +124,6 @@ export function startBackgroundJobs(options: BackgroundJobsOptions): BackgroundJ
     info: (message: string) => console.log(`[jobs] ${message}`),
     warn: (message: string, error?: unknown) => console.warn(`[jobs] ${message}`, error ?? ''),
   };
-  const running = { proactive: false, distill: false, prune: false };
-  const timers: Array<ReturnType<typeof setInterval>> = [];
-  let stopped = false;
-
   const tableExists = (name: string): boolean => {
     const row = db
       .prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?")
@@ -153,58 +131,7 @@ export function startBackgroundJobs(options: BackgroundJobsOptions): BackgroundJ
     return Boolean(row);
   };
 
-  async function runProactive(): Promise<void> {
-    if (stopped || running.proactive) return;
-    if (!options.enableProactive || !options.proactive) return;
-    running.proactive = true;
-    try {
-      const at = now();
-      const result = await options.proactive.tick(at);
-      // 接话率扫描：把 30 分钟窗口内没人接的主动消息标成 ignored，喂给价值模型。
-      options.feedback?.sweep(at);
-      if (result.enqueued > 0) {
-        log.info(`主动跟进：due=${result.due} enqueued=${result.enqueued} deferred=${result.deferred ?? 0}`);
-      }
-    } catch (err) {
-      log.warn('主动跟进 tick 失败', err);
-    } finally {
-      running.proactive = false;
-    }
-  }
-
-  async function runDistill(): Promise<void> {
-    if (stopped || running.distill) return;
-    if (!options.distiller) return;
-    running.distill = true;
-    try {
-      // 只挑最近有写入的 scope，避免每轮遍历全库；蒸馏器自身按游标跳过无新增的 scope。
-      const scopes = db
-        .prepare(
-          `SELECT scope_key, MAX(seq) AS lastSeq FROM atoms
-           WHERE is_active = 1
-           GROUP BY scope_key
-           ORDER BY lastSeq DESC
-           LIMIT ?`,
-        )
-        .all(distillScopes) as Array<{ scope_key: string; lastSeq: number }>;
-      for (const row of scopes) {
-        if (stopped) return;
-        try {
-          await options.distiller.distill(row.scope_key as ScopeKey);
-        } catch (err) {
-          log.warn(`蒸馏失败（${row.scope_key}，下一轮重试）`, err);
-        }
-      }
-    } catch (err) {
-      log.warn('蒸馏扫描失败', err);
-    } finally {
-      running.distill = false;
-    }
-  }
-
   async function runPrune(): Promise<void> {
-    if (stopped || running.prune) return;
-    running.prune = true;
     try {
       const at = now();
       // 1) effect_outbox GC：清理过期的已送达记录和遗留的后台投递认领。
@@ -244,11 +171,6 @@ export function startBackgroundJobs(options: BackgroundJobsOptions): BackgroundJ
           .run(at - inboundDedupeRetentionMs).changes;
         if (expiredInbound > 0) log.info(`inbound_dedupe GC：清理 ${expiredInbound} 条去重记录`);
       }
-      const prunedUtterances = pruneDistilledUtterances(db, { now: at });
-      if (prunedUtterances > 0) {
-        log.info(`utterance GC：软清理 ${prunedUtterances} 条已蒸馏旧流水（claim/core_blocks 保留）`);
-      }
-
       // 3) cache/ 容量 GC：按 mtime 从旧到新清理，确保系统设置里的 cacheMaxMb 真正生效。
       const configuredCacheMaxMb =
         typeof options.cacheMaxMb === 'function' ? options.cacheMaxMb() : options.cacheMaxMb;
@@ -270,32 +192,33 @@ export function startBackgroundJobs(options: BackgroundJobsOptions): BackgroundJ
       }
     } catch (err) {
       log.warn('GC 失败（下一轮重试）', err);
-    } finally {
-      running.prune = false;
     }
   }
 
-  function schedule(run: () => Promise<void>, intervalMs: number, name: string): void {
-    const timer = setInterval(() => {
-      void run().catch((err: unknown) => log.warn(`${name} 定时任务异常`, err));
-    }, Math.max(10, intervalMs));
-    (timer as { unref?: () => void }).unref?.();
-    timers.push(timer);
+  const job = startPeriodicJob(runPrune, intervals.pruneMs);
+  return { stop: job.stop, get running() { return job.running; }, runPrune: job.run };
+}
+
+/** Periodic work has at most one active invocation and disposal drains that invocation. */
+export function startPeriodicJob(task: () => Promise<void>, intervalMs?: number) {
+  let stopped = false;
+  let active: Promise<void> | undefined;
+  function run(): Promise<void> {
+    if (stopped || active) return Promise.resolve();
+    active = Promise.resolve().then(task).finally(() => { active = undefined; });
+    return active;
   }
-
-  schedule(runProactive, intervals.proactiveMs, 'proactive');
-  schedule(runDistill, intervals.distillMs, 'distill');
-  schedule(runPrune, intervals.pruneMs, 'prune');
-
+  const timer = intervalMs === undefined ? undefined : setInterval(() => {
+    void run().catch((error: unknown) => console.warn('[jobs] 定时任务异常', error));
+  }, Math.max(10, intervalMs));
+  timer?.unref();
   return {
-    stop(): void {
+    run,
+    get running() { return active !== undefined; },
+    async stop(): Promise<void> {
       stopped = true;
-      for (const timer of timers) clearInterval(timer);
-      timers.length = 0;
+      if (timer) clearInterval(timer);
+      await Promise.allSettled(active ? [active] : []);
     },
-    running,
-    runProactive,
-    runDistill,
-    runPrune,
   };
 }

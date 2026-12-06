@@ -1,0 +1,72 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Context, type ChatRequest, type ChatResult, type LlmService, type ScopeKey } from '../../src/contracts.ts';
+import * as memoryDistill from '../../src/plugins/memory-distill.ts';
+import { openLedgerDb, seedAtom, insertFtsContent, ftsContentOf } from '../ledger/ledger-test-utils.ts';
+
+const scope = 'qq:group:100' as ScopeKey;
+
+function createHost(chat: (request: ChatRequest) => Promise<ChatResult>) {
+  const db = openLedgerDb();
+  const ctx = new Context();
+  ctx.provide('storage', { db });
+  ctx.provide('cognitive', {});
+  ctx.provide('pipeline', {});
+  ctx.provide('llm', { chat } as LlmService);
+  return { db, ctx };
+}
+
+function response(): ChatResult {
+  return { text: JSON.stringify({ claims: [{ ref: 'new:1', content: '用户喜欢拿铁', subjectKey: 'u1:drink', category: 'preference', confidence: 0.9 }] }) };
+}
+
+describe('memory-distill lifecycle', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    while (cleanups.length) await cleanups.pop()!();
+    vi.useRealTimers();
+  });
+
+  it('owns scheduling and pruning, drains non-cooperative requests and prevents writes after disposal', async () => {
+    vi.useFakeTimers();
+    let finish!: (value: ChatResult) => void;
+    const chat = vi.fn((_request: ChatRequest) => new Promise<ChatResult>((resolve) => { finish = resolve; }));
+    const { db, ctx } = createHost(chat);
+    cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
+    seedAtom(db, { id: 'source', scopeKey: scope, kind: 'utterance', authorId: 'u1', content: '用户长期喜欢喝拿铁' });
+    const fiber = await ctx.plugin(memoryDistill, { distillIntervalMs: 10, pruneIntervalMs: 10 });
+    const service = ctx.get('distiller')!;
+    await vi.advanceTimersByTimeAsync(10);
+    expect(chat).toHaveBeenCalledTimes(1);
+    const signal = chat.mock.calls[0]![0].signal!;
+    await fiber.dispose();
+    expect(signal.aborted).toBe(true);
+    expect(ctx.get('distiller')).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
+    const before = JSON.stringify(db.serialize());
+    finish(response());
+    await vi.advanceTimersByTimeAsync(100);
+    expect(JSON.stringify(db.serialize())).toBe(before);
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(() => service.distill(scope)).toThrow('memory-distill unloaded');
+  });
+
+  it('registers fresh schedules once on every reload and only its prune timer removes distilled source indexes', async () => {
+    vi.useFakeTimers();
+    const chat = vi.fn(async () => ({ text: '{}' }));
+    const { db, ctx } = createHost(chat);
+    cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
+    const now = Date.now();
+    const oldSeq = seedAtom(db, { id: 'old', scopeKey: scope, kind: 'utterance', content: '已经蒸馏过的旧原话', createdAt: now - 8 * 24 * 60 * 60_000 });
+    insertFtsContent(db, oldSeq, '旧 原话');
+    db.prepare('INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)').run(scope, oldSeq, now);
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      const fiber = await ctx.plugin(memoryDistill, { now: () => now, pruneIntervalMs: 10, distillIntervalMs: 1_000 });
+      expect(vi.getTimerCount()).toBe(2);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(ftsContentOf(db, oldSeq)).toBeUndefined();
+      await fiber.dispose();
+      expect(vi.getTimerCount()).toBe(0);
+    }
+    expect(db.prepare('SELECT content FROM atoms WHERE seq = ?').get(oldSeq)).toEqual({ content: '已经蒸馏过的旧原话' });
+  });
+});

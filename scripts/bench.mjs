@@ -12,7 +12,7 @@
  */
 import { parseSegments } from '../src/plugins/adapter-onebot/normalize.ts';
 import { buildFtsMatchQuery, rrfFuse, segmentText } from '../src/plugins/storage-sqlite/segmenter.ts';
-import { formatContextSlots, mergeUsage } from '../src/plugins/pipeline/reply-format.ts';
+import { nextCronRunAt } from '../plugins/ext-cron/scheduling.ts';
 
 // 注意用 slice(2)：argv[0] 是 node 自身路径，会被误当成过滤词导致静默不跑任何用例
 const filter = process.argv.slice(2).find((a) => !a.startsWith('-'));
@@ -33,6 +33,21 @@ function makeSegmentSets() {
 }
 
 const cases = [
+  {
+    name: 'nextCronRunAt/hourly-utc',
+    iterations: 3_000,
+    run: () => nextCronRunAt('0 * * * *', Date.UTC(2026, 0, 1, 0, 1), 'UTC'),
+  },
+  {
+    name: 'nextCronRunAt/hourly-shanghai',
+    iterations: 3_000,
+    run: () => nextCronRunAt('0 * * * *', Date.UTC(2026, 0, 1, 0, 1), 'Asia/Shanghai'),
+  },
+  {
+    name: 'nextCronRunAt/annual-new-york',
+    iterations: 100,
+    run: () => nextCronRunAt('30 9 31 12 *', Date.UTC(2026, 0, 1, 0, 1), 'America/New_York'),
+  },
   {
     name: 'parseSegments/plain',
     iterations: 200_000,
@@ -67,26 +82,6 @@ const cases = [
         { weight: 1, items: Array.from({ length: 20 }, (_, i) => ({ id: i + 10 })) },
         { weight: 1, items: Array.from({ length: 20 }, (_, i) => ({ id: i + 20 })) },
       ]),
-  },
-  {
-    name: 'formatContextSlots/4slots',
-    iterations: 100_000,
-    run: () =>
-      formatContextSlots({
-        'memory-iris': '<iris><item>用户喜欢喝美式</item></iris>',
-        'ext-media': '- img_0123abc456de (3 分钟前, 120KB)',
-        'ext-meme': '- happy（12 张）',
-        'heuristic': '当前时间 09:30，周三',
-      }),
-  },
-  {
-    name: 'mergeUsage/x5',
-    iterations: 200_000,
-    run: () => {
-      let acc;
-      for (let i = 0; i < 5; i++) acc = mergeUsage(acc, { promptTokens: 100, completionTokens: 20, totalTokens: 120 });
-      return acc;
-    },
   },
 ];
 

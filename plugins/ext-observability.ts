@@ -39,13 +39,14 @@ export interface RecordedTrace extends TraceRecord {
   mountedTools: string[];
 }
 
+const HOUR_MS = 3_600_000;
 const RANGE_MS: Record<string, number> = {
+  '1h': HOUR_MS,
   '24h': 86_400_000,
   '7d': 604_800_000,
   '30d': 2_592_000_000,
 };
 
-const HOUR_MS = 3_600_000;
 const MAX_TRACES = 100;
 const MAX_PENDING = 200;
 const PENDING_TTL_MS = 5 * 60_000;
@@ -110,17 +111,16 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const dataDir = typeof config.__dataDir === 'string' ? config.__dataDir : storageDataDir;
   const stateFile = dataDir ? path.join(dataDir, 'plugin-data', name, 'state.json') : '';
 
-  const usageMetricsDdl = `CREATE TABLE IF NOT EXISTS usage_metrics (
-      hour_bucket INTEGER NOT NULL, model_uid TEXT NOT NULL, session_id TEXT NOT NULL,
+  const usageFields = `model_uid TEXT NOT NULL, session_id TEXT NOT NULL,
       caller_id TEXT NOT NULL DEFAULT 'unknown',
       prompt_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0,
       completion_tokens INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0,
-      ttft_ms INTEGER NOT NULL DEFAULT 0, ttft_calls INTEGER NOT NULL DEFAULT 0,
-      calls INTEGER NOT NULL DEFAULT 0,
+      ttft_ms INTEGER NOT NULL DEFAULT 0, ttft_calls INTEGER NOT NULL DEFAULT 0`;
+  ctx.storage.migrate(name, 6, [
+    `CREATE TABLE IF NOT EXISTS usage_metrics (
+      hour_bucket INTEGER NOT NULL, ${usageFields}, calls INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (hour_bucket, model_uid, session_id, caller_id)
-    )`;
-  ctx.storage.migrate(name, 5, [
-    usageMetricsDdl,
+    )`,
     `CREATE TABLE IF NOT EXISTS obs_trace_metrics (
       hour_bucket INTEGER PRIMARY KEY, intercepted INTEGER NOT NULL DEFAULT 0, llm_traces INTEGER NOT NULL DEFAULT 0
     )`,
@@ -131,6 +131,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     `CREATE TABLE IF NOT EXISTS obs_error_metrics (
       hour_bucket INTEGER PRIMARY KEY, errors INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0
     )`,
+    `CREATE TABLE IF NOT EXISTS obs_recent_usage (ts INTEGER NOT NULL, ${usageFields})`,
+    'CREATE INDEX IF NOT EXISTS idx_obs_recent_usage_ts ON obs_recent_usage(ts)',
+    `CREATE TABLE IF NOT EXISTS obs_recent_requests (
+      ts INTEGER NOT NULL, intercepted INTEGER NOT NULL, degraded INTEGER NOT NULL
+    )`,
+    'CREATE INDEX IF NOT EXISTS idx_obs_recent_requests_ts ON obs_recent_requests(ts)',
   ]);
 
   let traceEnabled = Boolean(config.enableTrace);
@@ -238,6 +244,40 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
        total = total + 1`,
   );
   const pruneErrorStmt = ctx.storage.db.prepare('DELETE FROM obs_error_metrics WHERE hour_bucket < ?');
+  const insertRecentUsage = ctx.storage.db.prepare(
+    `INSERT INTO obs_recent_usage (
+       ts, model_uid, session_id, caller_id, prompt_tokens, cached_tokens, completion_tokens,
+       latency_ms, ttft_ms, ttft_calls
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const insertRecentRequest = ctx.storage.db.prepare(
+    'INSERT INTO obs_recent_requests (ts, intercepted, degraded) VALUES (?, ?, ?)',
+  );
+  const pruneRecentUsage = ctx.storage.db.prepare('DELETE FROM obs_recent_usage WHERE ts < ?');
+  const pruneRecentRequests = ctx.storage.db.prepare('DELETE FROM obs_recent_requests WHERE ts < ?');
+
+  const recordUsage = ctx.storage.db.transaction((now: number, usage: LlmUsage) => {
+    const rawTtft = usage.ttftMs;
+    const hasTtft = typeof rawTtft === 'number' && Number.isFinite(rawTtft);
+    const values = [
+      usage.modelUid || 'unknown', usage.sessionId || 'sys', usage.callerId || 'unknown',
+      usage.promptTokens || 0, usage.cachedTokens || 0, usage.completionTokens || 0,
+      usage.latencyMs || 0, hasTtft ? Math.max(0, Math.floor(rawTtft)) : 0, hasTtft ? 1 : 0,
+    ];
+    upsertUsageStmt.run(Math.floor(now / HOUR_MS) * HOUR_MS, ...values);
+    insertRecentUsage.run(now, ...values);
+    pruneUsageStmt.run(now - retentionMs);
+    pruneRecentUsage.run(now - HOUR_MS);
+  });
+  const recordRequest = ctx.storage.db.transaction((now: number, zeroToken: boolean, degraded: boolean) => {
+    const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
+    upsertTraceMetricsStmt.run(bucket, zeroToken ? 1 : 0, zeroToken ? 0 : 1);
+    upsertErrorStmt.run(bucket, degraded ? 1 : 0);
+    insertRecentRequest.run(now, zeroToken ? 1 : 0, degraded ? 1 : 0);
+    pruneTraceMetricsStmt.run(now - retentionMs);
+    pruneErrorStmt.run(now - retentionMs);
+    pruneRecentRequests.run(now - HOUR_MS);
+  });
 
   const insertTraceStmt = ctx.storage.db.prepare(
     'INSERT OR REPLACE INTO obs_traces (seq, ts, payload) VALUES (?, ?, ?)',
@@ -342,11 +382,16 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
     log.warn(`链路详情数据库仍超过 ${traceDbMaxBytes} bytes（用量统计保留，无法继续压缩）`);
   };
+  const pruneRecentMetrics = (now: number): void => {
+    pruneRecentUsage.run(now - HOUR_MS);
+    pruneRecentRequests.run(now - HOUR_MS);
+  };
   const pruneExpiredMetrics = (now = Date.now()): void => {
     const cutoff = now - retentionMs;
     pruneUsageStmt.run(cutoff);
     pruneTraceMetricsStmt.run(cutoff);
     pruneErrorStmt.run(cutoff);
+    pruneRecentMetrics(now);
   };
   const upsertToolStatStmt = ctx.storage.db.prepare(
     `INSERT INTO obs_tool_stats (tool_name, mount_count, uncached_tokens) VALUES (?, 1, ?)
@@ -381,25 +426,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   ctx.on('llm/usage', (usage: LlmUsage) => {
     const now = Date.now();
-    const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
-    const rawTtft = usage.ttftMs;
-    const hasTtft = typeof rawTtft === 'number' && Number.isFinite(rawTtft);
-    const ttftMs = hasTtft ? Math.max(0, Math.floor(rawTtft)) : 0;
-    const ttftCalls = hasTtft ? 1 : 0;
     try {
-      upsertUsageStmt.run(
-        bucket,
-        usage.modelUid || 'unknown',
-        usage.sessionId || 'sys',
-        usage.callerId || 'unknown',
-        usage.promptTokens || 0,
-        usage.cachedTokens || 0,
-        usage.completionTokens || 0,
-        usage.latencyMs || 0,
-        ttftMs,
-        ttftCalls,
-      );
-      pruneUsageStmt.run(now - retentionMs);
+      recordUsage(now, usage);
     } catch (error) {
       log.error('写入用量统计失败', error);
     }
@@ -416,14 +444,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const usage = trace.usage ?? lastUsage.get(trace.sessionId)?.usage;
     const zeroToken = !trace.stages.some((stage) => stage.name === 'llm');
     const now = Date.now();
-    const bucket = Math.floor(now / HOUR_MS) * HOUR_MS;
 
     const degraded = !zeroToken && trace.stages.some((stage) => /error|fail|timeout|降级|异常/i.test(stage.note ?? ''));
     try {
-      upsertTraceMetricsStmt.run(bucket, zeroToken ? 1 : 0, zeroToken ? 0 : 1);
-      pruneTraceMetricsStmt.run(now - retentionMs);
-      upsertErrorStmt.run(bucket, degraded ? 1 : 0);
-      pruneErrorStmt.run(now - retentionMs);
+      recordRequest(now, zeroToken, degraded);
     } catch (error) {
       log.error('写入拦截率统计失败', error);
     }
@@ -473,7 +497,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   });
 
   ctx.effect(() => {
-    const timer = setInterval(() => pruneSessionCaches(), 60_000);
+    const timer = setInterval(() => {
+      pruneSessionCaches();
+      try {
+        pruneRecentMetrics(Date.now());
+      } catch (error) {
+        log.warn('清理最近一小时统计失败', error);
+      }
+    }, 60_000);
     timer.unref?.();
     return () => {
       clearInterval(timer);
@@ -493,11 +524,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       .sort((a, b) => b.mountCount - a.mountCount);
 
   const getSummary = (rangeKey = '24h') => {
-    const range = rangeKey in RANGE_MS ? rangeKey : '24h';
-    const cutoff = Math.floor((Date.now() - RANGE_MS[range]!) / HOUR_MS) * HOUR_MS;
-    const rows = ctx.storage.db
-      .prepare('SELECT * FROM usage_metrics WHERE hour_bucket >= ?')
-      .all(cutoff) as UsageRow[];
+    const range = Object.hasOwn(RANGE_MS, rangeKey) ? rangeKey : '24h';
+    const now = Date.now();
+    const cutoff = now - RANGE_MS[range]!;
+    const hourCutoff = Math.floor(cutoff / HOUR_MS) * HOUR_MS;
+    const rows = (range === '1h'
+      ? ctx.storage.db.prepare('SELECT *, 1 AS calls FROM obs_recent_usage WHERE ts BETWEEN ? AND ?').all(cutoff, now)
+      : ctx.storage.db.prepare('SELECT * FROM usage_metrics WHERE hour_bucket >= ?').all(hourCutoff)) as UsageRow[];
 
     let promptTokens = 0;
     let cachedTokens = 0;
@@ -560,25 +593,31 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         }))
         .sort((a, b) => b.totalTokens - a.totalTokens);
 
-    const traceAgg = ctx.storage.db
-      .prepare(
-        'SELECT COALESCE(SUM(intercepted), 0) AS i, COALESCE(SUM(llm_traces), 0) AS l FROM obs_trace_metrics WHERE hour_bucket >= ?',
-      )
-      .get(cutoff) as { i: number; l: number };
-    const intercepted = Number(traceAgg.i);
-    const totalRequests = intercepted + Math.max(Number(traceAgg.l), totalCalls);
+    const requestCounts = (range === '1h'
+      ? ctx.storage.db.prepare(`SELECT COALESCE(SUM(intercepted), 0) AS intercepted,
+          COUNT(*) - COALESCE(SUM(intercepted), 0) AS llm_traces,
+          COALESCE(SUM(degraded), 0) AS errors, COUNT(*) AS total
+        FROM obs_recent_requests WHERE ts BETWEEN ? AND ?`).get(cutoff, now)
+      : ctx.storage.db.prepare(`SELECT intercepted, llm_traces, errors, total FROM (
+          SELECT COALESCE(SUM(intercepted), 0) AS intercepted, COALESCE(SUM(llm_traces), 0) AS llm_traces
+          FROM obs_trace_metrics WHERE hour_bucket >= ?
+        ) CROSS JOIN (
+          SELECT COALESCE(SUM(errors), 0) AS errors, COALESCE(SUM(total), 0) AS total
+          FROM obs_error_metrics WHERE hour_bucket >= ?
+        )`).get(hourCutoff, hourCutoff)) as {
+        intercepted: number; llm_traces: number; errors: number; total: number;
+      };
+    const intercepted = Number(requestCounts.intercepted);
+    const totalRequests = intercepted + Math.max(Number(requestCounts.llm_traces), totalCalls);
     const zeroTokenRate = totalRequests > 0 ? Number((intercepted / totalRequests).toFixed(4)) : 0;
     const cacheHitRate = promptTokens > 0 ? Number((cachedTokens / promptTokens).toFixed(4)) : 0;
 
-    const errorAgg = ctx.storage.db
-      .prepare('SELECT COALESCE(SUM(errors), 0) AS errors, COALESCE(SUM(total), 0) AS total FROM obs_error_metrics WHERE hour_bucket >= ?')
-      .get(cutoff) as { errors: number; total: number };
-    const degradedRate = Number(errorAgg.total) > 0
-      ? Number((Number(errorAgg.errors) / Number(errorAgg.total)).toFixed(4))
+    const degradedRate = Number(requestCounts.total) > 0
+      ? Number((Number(requestCounts.errors) / Number(requestCounts.total)).toFixed(4))
       : 0;
 
     // 24h 按小时序列：固定 24 个桶（空桶补 0），避免前端 x 轴随数据量晃动。
-    const hourStart = Math.floor((Date.now() - 23 * HOUR_MS) / HOUR_MS) * HOUR_MS;
+    const hourStart = Math.floor((now - 23 * HOUR_MS) / HOUR_MS) * HOUR_MS;
     const hourlyUsage = ctx.storage.db
       .prepare(
         `SELECT hour_bucket, SUM(calls) AS calls, SUM(prompt_tokens) AS prompt_tokens,
@@ -619,7 +658,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       cacheHitRate,
       avgLatencyMs: totalCalls > 0 ? Math.round(latencyMs / totalCalls) : 0,
       avgTtftMs: ttftCalls > 0 ? Math.round(ttftMs / ttftCalls) : 0,
-      degradedRequests: Number(errorAgg.errors),
+      degradedRequests: Number(requestCounts.errors),
       degradedRate,
       hourly,
       byModel: finalize(Array.from(modelMap.values())),
@@ -663,7 +702,7 @@ ${top3}`;
       return getSummary(req.query?.range);
     } catch (error) {
       log.error('读取统计摘要失败', error);
-      return { ok: false, error: '统计数据读取失败，请查看服务端日志。' };
+      throw new Error('统计数据读取失败，请查看服务端日志。');
     }
   });
 

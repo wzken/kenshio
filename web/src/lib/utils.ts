@@ -41,6 +41,34 @@ export interface ApiError extends Error {
   data?: Record<string, any>;
 }
 
+export interface ConfigSaveResult {
+  requiresRestart?: boolean;
+  activationFailed?: boolean;
+  restored?: boolean;
+}
+
+export async function savePluginConfig<T extends ConfigSaveResult>(
+  method: 'PUT' | 'POST',
+  url: string,
+  body: unknown,
+): Promise<T> {
+  try {
+    return await api<T>(method, url, body);
+  } catch (error) {
+    const response = error as ApiError | undefined;
+    if (response?.status === 409 && response.data?.saved === true && response.data.activationFailed === true) {
+      return response.data as T;
+    }
+    throw error;
+  }
+}
+
+export function configActivationFailure(result: ConfigSaveResult): string {
+  return result.restored
+    ? '配置已保存，但热重载失败，已恢复原运行配置。请检查日志后重新应用。'
+    : '配置已保存，但热重载失败。请检查日志并确认插件运行状态。';
+}
+
 export async function api<T = any>(
   method: string,
   url: string,

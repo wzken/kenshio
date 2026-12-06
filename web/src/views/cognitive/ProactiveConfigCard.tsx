@@ -17,7 +17,7 @@ import {
 } from '../../lib/studio-api';
 import { formatScopeKey } from '../../lib/humanize';
 import { friendlyError } from '../../lib/ui-errors';
-import { useToast, InlineToast } from '../../lib/use-toast';
+import { emitToast as showToast } from '../../lib/use-toast';
 import { Button, Select, Switch } from '../../components/ui/coss';
 import { cn } from '../../lib/utils';
 
@@ -503,7 +503,6 @@ export function ProactiveConfigCard({
     hush: false,
     judge: false,
   });
-  const { toast, showToast } = useToast();
 
   React.useEffect(() => {
     setConfig(normalize(proactive?.config ?? null, scopeKey));
@@ -1618,7 +1617,6 @@ export function ProactiveConfigCard({
         </div>
       )}
 
-      <InlineToast toast={toast} />
     </section>
   );
 }

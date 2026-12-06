@@ -52,6 +52,7 @@ export interface StatusData {
   nodeVersion: string;
   uptimeSec?: number;
   pages: ExtPageMeta[];
+  routeOwners: string[];
 }
 
 interface SchemaFieldCommon {

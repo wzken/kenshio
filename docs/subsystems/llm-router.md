@@ -1,0 +1,26 @@
+# 模型路由与协议驱动
+
+## 职责与边界
+
+`llm-router` 实现 `LlmService`，解析模型目录与端点配置，按任务角色选择候选并调用相应协议 driver。模型路由不负责编译 Kenshio 工作记忆；回合上下文由 Turn Runner 提供。上游错误分类、重试和候选回退在路由层协调。
+
+## 主运行路径
+
+`src/engine/reason-loop.ts` 通过 `LlmService.chat()` 发起对话；`src/plugins/llm-router/index.ts` 解析配置、角色和候选；`src/plugins/llm-router/routing.ts` 整理请求、驱动重试和候选执行；`dispatchChatByProtocol()` 将请求交给 OpenAI、Anthropic、Gemini 或 Ollama driver。driver 解析文本、工具调用、流和供应商返回的 Token 用量。
+
+## 状态与契约
+
+- 端点与模型目录是路由配置的来源。模型 UID 标识 endpoint 与模型，usage 记录实际执行的 model UID。
+- `LlmUsage.promptTokens` 是输入 Token，`cachedTokens` 是输入中的缓存子集，`completionTokens` 是输出 Token。不同供应商字段先归一到此结构。
+- 工具调用参数、缓存消息块、协议消息角色和流事件必须按各协议的 wire contract 序列化。
+- 重试只能在尚未向调用方发出不可撤回的流式内容时进行；错误分类决定 retry、fallback 或 stop。
+
+## 失败行为
+
+无有效候选时返回明确的无模型配置错误。上游错误根据状态、错误码、取消信号及是否已输出流内容分类；已输出内容后不得静默切换候选导致重复内容。协议错误不应泄露端点凭据。
+
+## 源码与验证
+
+- 实现：[index.ts](../../src/plugins/llm-router/index.ts)、[routing.ts](../../src/plugins/llm-router/routing.ts)、[openai-driver.ts](../../src/plugins/llm-router/openai-driver.ts)、[anthropic-driver.ts](../../src/plugins/llm-router/anthropic-driver.ts)、[gemini-driver.ts](../../src/plugins/llm-router/gemini-driver.ts)、[ollama-driver.ts](../../src/plugins/llm-router/ollama-driver.ts)
+- 测试：[llm-router.test.ts](../../tests/llm-router.test.ts)、[llm-router-security.test.ts](../../tests/llm-router-security.test.ts)
+- 命令：`npx vitest run tests/llm-router.test.ts tests/llm-router-security.test.ts`

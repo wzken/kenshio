@@ -118,6 +118,61 @@ describe('WM-03 本地四路同源召回', () => {
     expect(result.debug.paths.find((funnel) => funnel.path === 'graph')?.added).toBeGreaterThan(0);
   });
 
+  it('P3: weighted RELATES expansion traverses two hops and never crosses invisible or expired intermediates', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'root', '登山装备', { createdAt: NOW });
+    for (const id of ['strong', 'weak', 'second', 'third', 'blocked', 'hidden-target', 'expired-target', 'edge-target']) {
+      seedAtom(db, { id, content: id, createdAt: NOW });
+    }
+    seedAtom(db, { id: 'hidden', scopeKey: 'qq:group:200', createdAt: NOW });
+    db.prepare(`INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, created_at, expires_at)
+      VALUES ('expired', 'claim', ?, 'group_shared', 'expired', 'test', ?, ?)`)
+      .run(SCOPE, NOW - 100, NOW);
+    const link = db.prepare(`INSERT INTO links (src_id, dst_id, relation, scope_key, visibility, weight, created_at)
+      VALUES (?, ?, 'RELATES', ?, 'group_shared', ?, ?)`);
+    for (const [src, dst, weight] of [
+      ['root', 'weak', 0.1], ['root', 'strong', 0.9], ['strong', 'second', 0.9], ['second', 'third', 1],
+      ['root', 'hidden', 1], ['hidden', 'hidden-target', 1], ['root', 'expired', 1], ['expired', 'expired-target', 1],
+      ['strong', 'root', 1],
+    ] as const) link.run(src, dst, SCOPE, weight, NOW);
+    link.run('root', 'blocked', 'qq:group:200', 1, NOW);
+    link.run('blocked', 'edge-target', SCOPE, 1, NOW);
+    const query = { scopeKey: SCOPE as PrivacyViewer['scopeKey'], viewer: groupViewer(), text: '登山' };
+    const result = recall.recall(query);
+    const ids = result.hits.map((hit) => hit.atomId);
+    expect(ids).toEqual(['root', 'strong', 'second', 'weak']);
+    expect(result.hits.find((hit) => hit.atomId === 'second')?.paths).toEqual(['graph']);
+    expect(recall.recall(query).hits).toEqual(result.hits);
+  });
+
+  it('P3: temporal eligibility precedes FTS, vector and alias candidate counting', () => {
+    const { db, recall } = setup();
+    const insert = db.prepare(`INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, created_at, expires_at, author_id)
+      VALUES (?, 'claim', ?, 'group_shared', '咖啡', 'drink', ?, ?, 'u1')`);
+    const expired = Number(insert.run('expired', SCOPE, NOW - 200, NOW).lastInsertRowid);
+    const live = Number(insert.run('live', SCOPE, NOW - 200, NOW + 1).lastInsertRowid);
+    for (const seq of [expired, live]) {
+      indexAtomFts(db, { seq, content: '咖啡' });
+      insertVector(db, 'vec_atoms_hot', seq, [1, 0, 0, 0]);
+      insertVector(db, 'vec_atoms_cold', seq, [1, 0, 0, 0]);
+    }
+    createPrivacyWall(db).grantMembership({ uid: 'u1', scopeKey: SCOPE as PrivacyViewer['scopeKey'], alias: '小明', lastSeen: NOW });
+    const query = { scopeKey: SCOPE as PrivacyViewer['scopeKey'], viewer: groupViewer(), text: '咖啡 小明', embedding: new Float32Array([1, 0, 0, 0]), candidateLimit: 1 };
+    expect(recall.recall(query).hits.map((hit) => hit.atomId)).toEqual(['live']);
+    expect(recall.recall(query).hits[0]?.paths).toEqual(expect.arrayContaining(['fts', 'hot', 'cold', 'alias']));
+    expect(recall.recall({ ...query, viewer: { ...query.viewer, now: NOW + 1 } }).hits).toEqual([]);
+  });
+
+  it('P3: MMR promotes independent facts over redundant text without dropping complementary evidence', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'first', '咖啡 产地云南 风味巧克力', { createdAt: NOW });
+    seedIndexed(db, 'duplicate', '咖啡 产地云南 风味巧克力', { createdAt: NOW });
+    seedIndexed(db, 'different', '咖啡 冲泡水温九十度', { createdAt: NOW });
+    const query = { scopeKey: SCOPE as PrivacyViewer['scopeKey'], viewer: groupViewer(), text: '咖啡', limit: 2 };
+    expect(recall.recall(query).hits.map((hit) => hit.atomId)).toEqual(['first', 'different']);
+    expect(recall.recall({ ...query, limit: 3 }).hits.map((hit) => hit.atomId)).toEqual(['first', 'different', 'duplicate']);
+  });
+
   it('WM-03: member_aliases 别名扩展可召回作者记忆', () => {
     const { db, recall } = setup();
     seedAtom(db, { id: 'u1-said', content: '今天很开心', authorId: 'u1' });

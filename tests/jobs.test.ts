@@ -1,13 +1,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { Context, type DeliveryRequest, type DeliveryTarget, type ReplyContent, type StorageService } from '../src/contracts.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Context, type DeliveryRequest, type DeliveryTarget, type JobEvent, type ReplyContent, type StorageService } from '../src/contracts.ts';
 import * as jobsPlugin from '../src/plugins/jobs/index.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import { createPlatformManager } from '../src/runtime/platform-manager.ts';
 import { createEffectDispatcher } from '../src/engine/effects.ts';
+import { forallAsync } from './helpers/property.ts';
 import { openLedgerDb } from './ledger/ledger-test-utils.ts';
 
 /**
@@ -60,7 +61,8 @@ describe('ctx.jobs (long-running task seam)', () => {
       },
     });
     const effects = createEffectDispatcher({ db, platform });
-    await ctx.plugin(jobsPlugin, { ...config, effects });
+    ctx.provide('effects', effects);
+    await ctx.plugin(jobsPlugin, config);
     cleanups.push(() => ctx.root.fiber.dispose());
     return { ctx, db, platform, sent };
   }
@@ -283,12 +285,57 @@ describe('ctx.jobs (long-running task seam)', () => {
     await ctx.events.serial('bot/before-shutdown');
     await waitFor(() => aborted);
     expect(ctx.jobs.list({ status: 'killed' }).length).toBe(1);
+    expect(() => ctx.jobs.start({ kind: 'crawl', label: 'late', run: async () => {} })).toThrow(/关闭/);
   });
 
   it('validates kind and required run()', async () => {
     const { ctx } = await setup();
     expect(() => ctx.jobs.start({ kind: 'Bad Kind', label: 'x', run: async () => {} })).toThrow(/kind/);
     expect(() => ctx.jobs.start({ kind: 'ok', label: 'x' } as never)).toThrow(/run/);
+    const run = vi.fn(async () => {});
+    const registered = vi.fn();
+    const unsubscribe = ctx.jobs.subscribe(registered);
+    try {
+      for (const maxDurationMs of [NaN, Infinity, -Infinity]) {
+        expect(() => ctx.jobs.start({ kind: 'ok', label: 'x', maxDurationMs, run })).toThrow(/maxDurationMs/);
+      }
+      expect(run).not.toHaveBeenCalled();
+      expect(registered).not.toHaveBeenCalled();
+      expect(ctx.jobs.list()).toEqual([]);
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('settles registered jobs once and skips execution on cancellation during registration', async () => {
+    const { ctx } = await setup();
+    await forallAsync('job-registration-reentrancy', (rng) => ({
+      label: rng.string('中英文abc', 1, 30),
+      kind: `test_${rng.string('abcdef012345', 2, 12)}`,
+      duration: rng.int(1, 10_000),
+    }), async ({ label, kind, duration }) => {
+      for (const cancelOnRegister of [false, true]) {
+        const events: JobEvent[] = [];
+        const run = vi.fn(async () => label);
+        const unsubscribe = ctx.jobs.subscribe((event) => {
+          events.push(event);
+          if (cancelOnRegister && event.type === 'registered') ctx.jobs.cancel(event.job.id);
+        });
+        try {
+          const id = ctx.jobs.start({ kind, label, maxDurationMs: duration, run });
+          const status = cancelOnRegister ? 'killed' : 'completed';
+          await waitFor(() => ctx.jobs.get(id)?.status === status);
+          expect(run).toHaveBeenCalledTimes(cancelOnRegister ? 0 : 1);
+          expect(ctx.jobs.cancel(id)).toBe(false);
+          expect(events.map((event) => [event.type, event.job.id, event.job.status])).toEqual([
+            ['registered', id, 'running'],
+            ['settled', id, status],
+          ]);
+        } finally {
+          unsubscribe();
+        }
+      }
+    }, { runs: 16 });
   });
 
   it('P5.2: emits a single registered/output/settled event stream', async () => {

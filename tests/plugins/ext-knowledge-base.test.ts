@@ -1,3 +1,4 @@
+import * as rerank from '../../src/runtime/rerank.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -19,6 +20,7 @@ import { runReasonLoop } from '../../src/engine/reason-loop.ts';
 import * as storageSqlitePlugin from '../../src/plugins/storage-sqlite/index.ts';
 import type { StorageSqliteService } from '../../src/plugins/storage-sqlite/index.ts';
 import * as extKb from '../../plugins/ext-knowledge-base.ts';
+import { forallAsync } from '../helpers/property.ts';
 
 function toyEmbed(text: string, dim: number): Float32Array {
   const vec = new Float32Array(dim);
@@ -93,6 +95,7 @@ describe('ext-knowledge-base plugin', () => {
     embedDelayMs?: number;
     disableVec?: boolean;
     onChat?: (req: ChatRequest) => Promise<ChatResult>;
+    onEmbed?: (req: EmbedRequest, profile: EmbedProfile) => Promise<void | EmbedProfile>;
     localSandbox?: LocalSandboxService;
   } = {}) {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-kb-'));
@@ -150,7 +153,8 @@ describe('ext-knowledge-base plugin', () => {
         embedCalls.push(req);
         if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
         if (shouldFailEmbed || !activeProfile) throw new Error('mock embed failure');
-        const p = activeProfile;
+        const configured = activeProfile;
+        const p = await opts.onEmbed?.(req, configured) ?? configured;
         return {
           vectors: req.texts.map((t) => toyEmbed(t, p.hotDim)),
           profile: p,
@@ -763,6 +767,128 @@ describe('ext-knowledge-base plugin', () => {
       expect(vecDdl).toContain('float[8]');
     }
   });
+  it('discards embeddings returned after their document was deleted', async () => {
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const env = await setupEnv({ onEmbed: () => pending });
+    if (!env.storage.vecAvailable) return;
+    const base = await env.routes.get('POST /bases')!({ body: { name: 'Test', visibility: 'public' } }, {});
+    const upload = env.routes.get('POST /upload')!({ body: { baseId: base.id, content: 'Document to remove' } }, {});
+    try {
+      await expect.poll(() => env.embedCalls.length).toBe(1);
+      const doc = env.storage.db.prepare('SELECT id FROM kb_docs WHERE base_id=?').get(base.id) as { id: number };
+      expect(await env.routes.get('DELETE /docs/:id')!({ params: { id: String(doc.id) } }, {}))
+        .toMatchObject({ ok: true, deletedChunks: 1 });
+    } finally {
+      release();
+    }
+    expect(await upload).toMatchObject({ embeddedCount: 0 });
+    expect(env.storage.db.prepare('SELECT COUNT(*) AS count FROM vec_kb').get()).toEqual({ count: 0 });
+  });
+
+  it('only indexes surviving documents when concurrent uploads finish after deletion', async () => {
+    await forallAsync('late embeddings never recreate deleted chunks', (rng) => {
+      const count = rng.int(2, 6);
+      const firstDeleted = rng.int(0, count - 2);
+      return Array.from({ length: count }, (_, index) => ({
+        title: `Document ${index}`,
+        deleted: index === firstDeleted || (index !== count - 1 && rng.bool()),
+        releaseOrder: rng.nextU32(),
+      }));
+    }, async (documents) => {
+      const gates = documents.map(() => Promise.withResolvers<void>());
+      let nextGate = 0;
+      const env = await setupEnv({ onEmbed: () => gates[nextGate++]!.promise });
+      if (!env.storage.vecAvailable) return;
+      const base = await env.routes.get('POST /bases')!({ body: { name: 'Test', visibility: 'public' } }, {});
+      const uploads = [];
+      try {
+        for (const { title } of documents) {
+          uploads.push(env.routes.get('POST /upload')!({ body: { baseId: base.id, title, content: `Indexed text for ${title}` } }, {}));
+        }
+        expect(nextGate).toBe(documents.length);
+        for (const { title, deleted } of documents) {
+          if (!deleted) continue;
+          const doc = env.storage.db.prepare('SELECT id FROM kb_docs WHERE base_id=? AND title=?').get(base.id, title) as { id: number };
+          expect(await env.routes.get('DELETE /docs/:id')!({ params: { id: String(doc.id) } }, {}))
+            .toMatchObject({ ok: true, deletedChunks: 1 });
+        }
+        const order = documents.map((_, index) => index).sort((a, b) => documents[a]!.releaseOrder - documents[b]!.releaseOrder);
+        for (const index of order) {
+          gates[index]!.resolve();
+          expect(await uploads[index]).toMatchObject({ embeddedCount: documents[index]!.deleted ? 0 : 1 });
+        }
+        const rows = env.storage.db.prepare(`
+          SELECT d.title FROM vec_kb v
+          LEFT JOIN kb_chunks c ON c.id=v.rowid
+          LEFT JOIN kb_docs d ON d.id=c.doc_id
+          ORDER BY v.rowid
+        `).all();
+        expect(rows).toEqual(documents.filter(({ deleted }) => !deleted).map(({ title }) => ({ title })));
+      } finally {
+        for (const gate of gates) gate.resolve();
+        await Promise.allSettled(uploads);
+      }
+    }, { runs: 10 });
+  });
+
+  it('restarts an in-progress backfill when the embedding model changes again', async () => {
+    const baseProfile = makeProfile('same-profile', 16);
+    const profile = (modelUid: string) => ({ ...baseProfile, modelUid });
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const env = await setupEnv({
+      profile: profile('test/first'),
+      async onEmbed(req, active) {
+        if (req.kind === 'document' && active.modelUid === 'test/second') await pending;
+      },
+    });
+    if (!env.storage.vecAvailable) return;
+    const base = await env.routes.get('POST /bases')!({ body: { name: 'Test', visibility: 'public' } }, {});
+    await env.routes.get('POST /upload')!({ body: { baseId: base.id, content: 'An indexed document survives the switch' } }, {});
+    const search = () => env.routes.get('POST /test-search')!({ body: { query: 'indexed document', scopeKey: 'qq:group:1' } }, {});
+    try {
+      env.setProfile(profile('test/second'));
+      expect(await search()).toMatchObject({ usedVector: false });
+      const stale = env.embedCalls.at(-1);
+      expect(stale?.kind).toBe('document');
+      env.setProfile(profile('test/third'));
+      await search();
+      expect(stale?.signal?.aborted).toBe(true);
+      expect(env.embedCalls.filter((call) => call.kind === 'document')).toHaveLength(3);
+      await expect.poll(async () => (await search()).usedVector).toBe(true);
+    } finally {
+      release();
+    }
+  });
+
+  it('keeps fallback model vectors out of the configured model index and queries', async () => {
+    const profile = { ...makeProfile('test', 16), modelUid: 'first/test' };
+    let useFallback = true;
+    const env = await setupEnv({
+      profile,
+      async onEmbed() {
+        if (useFallback) return { ...profile, modelUid: 'second/test' };
+      },
+    });
+    if (!env.storage.vecAvailable) return;
+    const base = await env.routes.get('POST /bases')!({ body: { name: 'Test', visibility: 'public' } }, {});
+    const upload = (content: string) => env.routes.get('POST /upload')!({ body: { baseId: base.id, content } }, {});
+    const search = () => env.routes.get('POST /test-search')!({ body: { query: 'indexed document', scopeKey: 'qq:group:1' } }, {});
+
+    expect(await upload('An indexed document using the fallback model')).toMatchObject({ embeddedCount: 0 });
+    expect(env.storage.db.prepare('SELECT COUNT(*) AS count FROM vec_kb').get()).toEqual({ count: 0 });
+
+    useFallback = false;
+    expect(await upload('An indexed document using the primary model')).toMatchObject({ embeddedCount: 1 });
+    expect(await search()).toMatchObject({ usedVector: true });
+
+    useFallback = true;
+    const result = await search();
+    expect(result.usedVector).toBe(false);
+    expect(result.hits).toHaveLength(2);
+  });
+
   it('POST /search enforces scope privacy and GET /docs/:id/chunks returns 404 for cross-scope access', async () => {
     const { routes } = await setupEnv({ pluginConfig: { chunkSize: 80, chunkOverlap: 10, topK: 4 } });
     const createBase = routes.get('POST /bases')!;
@@ -976,16 +1102,16 @@ describe('ext-knowledge-base plugin', () => {
         { id: 3, content: '不同内容' },
       ]).map((item) => item.id),
     ).toEqual([1, 3]);
-    expect(extKb.parseRerankScores({ results: [{ index: 0, relevance_score: 0.9 }, { index: 2, score: 0.3 }] }, 3)).toEqual(
+    expect(rerank.parseRerankScores({ results: [{ index: 0, relevance_score: 0.9 }, { index: 2, score: 0.3 }] }, 3)).toEqual(
       new Map([[0, 0.9], [2, 0.3]]),
     );
-    expect(extKb.parseRerankScores({ data: [{ index: 1, score: 0.5 }, { index: 9, score: 1 }] }, 2)).toEqual(
+    expect(rerank.parseRerankScores({ data: [{ index: 1, score: 0.5 }, { index: 9, score: 1 }] }, 2)).toEqual(
       new Map([[1, 0.5]]),
     );
-    expect(extKb.redactUrlForLog('https://user:pass@rerank.example.com/v1/rerank?token=secret#frag')).toBe(
+    expect(rerank.redactUrlForLog('https://user:pass@rerank.example.com/v1/rerank?token=secret#frag')).toBe(
       'https://rerank.example.com/v1/rerank',
     );
-    const redacted = extKb.redactRerankError(
+    const redacted = rerank.redactRerankError(
       new Error('failed https://rerank.example.com/v1?token=secret key-sk-123'),
       'key-sk-123',
     );
@@ -994,7 +1120,7 @@ describe('ext-knowledge-base plugin', () => {
   });
 
   it('Rerank 熔断按指纹隔离并在 Key/端点变化后立即重置', () => {
-    const breaker = new extKb.RerankCircuitBreaker();
+    const breaker = new rerank.RerankCircuitBreaker();
 
     breaker.recordFailure('fingerprint-a', 1_000);
     expect(breaker.isOpen('fingerprint-a', 1_000 + 299_999)).toBe(true);

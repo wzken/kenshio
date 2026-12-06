@@ -47,7 +47,7 @@ async function connectOneBot(port: number) {
   ws.on('message', (raw) => {
     const action = JSON.parse(raw.toString()) as { action: string; params: unknown; echo: string };
     if (action.action === 'send_private_msg') messages.push(action.params);
-    ws.send(JSON.stringify({ echo: action.echo, retcode: 0, data: { message_id: 8 } }));
+    ws.send(JSON.stringify({ echo: action.echo, status: 'ok', retcode: 0, data: { message_id: 8 } }));
   });
   await once(ws, 'open');
   return { ws, messages };

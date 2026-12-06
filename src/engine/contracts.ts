@@ -271,6 +271,10 @@ export interface ActorScheduler {
   running(scopeKey?: ScopeKey): string | undefined;
 }
 
+export interface StoppableActorScheduler extends ActorScheduler {
+  shutdown(): Promise<void>;
+}
+
 export interface BuiltinToolResult {
   ok: boolean;
   content?: string | ReplyContent;

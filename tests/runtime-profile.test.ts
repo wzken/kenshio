@@ -1,0 +1,386 @@
+import { once } from 'node:events';
+import fs from 'node:fs';
+import { createServer } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Context, PluginConfigSchema } from '../src/contracts.ts';
+import { createKernel, type KernelOptions } from '../src/kernel.ts';
+import type { WebuiPluginConfig } from '../src/plugins/webui/index.ts';
+import { PluginManagerServiceImpl } from '../src/plugins/webui/plugin-manager.ts';
+import { defaultRuntimeProfile, type RuntimeProfileEntry } from '../src/runtime-profile.ts';
+import * as maintenanceRuntime from '../src/plugins/maintenance-runtime.ts';
+import * as proactiveRuntime from '../src/plugins/proactive-runtime.ts';
+import * as userPluginLoader from '../src/plugins/user-plugin-loader.ts';
+import { createFakeLlm, groupEvent } from './engine/live-harness.ts';
+
+const cleanups: (() => void | Promise<void>)[] = [];
+
+function createRoot(): string {
+  const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'kenshio-runtime-profile-'));
+  cleanups.push(() => {
+    expect(fs.realpathSync(root)).toBe(root);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  return root;
+}
+
+async function boot(rootDir: string, options: KernelOptions = {}): Promise<Context> {
+  const ctx = await createKernel({ rootDir, safeMode: true, registerSignalHandlers: false, webuiListen: false, ...options });
+  cleanups.push(() => ctx.root.fiber.dispose());
+  return ctx;
+}
+
+function profileFor(rootDir: string, webuiConfig: WebuiPluginConfig = {}): readonly RuntimeProfileEntry[] {
+  const dataDir = path.join(rootDir, 'data');
+  return defaultRuntimeProfile({
+    dataDir,
+    timezone: 'UTC',
+    enableProactive: false,
+    cacheMaxMb: () => 512,
+    webuiConfig: { rootDir, dataDir, listen: false, ...webuiConfig },
+  });
+}
+
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  while (cleanups.length) await cleanups.pop()!();
+});
+
+describe('runtime capability profiles', () => {
+  it.each([
+    { safeMode: false, loadUserPlugins: undefined, selected: true, loads: true },
+    { safeMode: true, loadUserPlugins: undefined, selected: true, loads: false },
+    { safeMode: false, loadUserPlugins: false, selected: true, loads: false },
+    { safeMode: true, loadUserPlugins: true, selected: true, loads: true },
+    { safeMode: false, loadUserPlugins: true, selected: false, loads: false },
+  ])('loads user extensions according to Profile and startup options %#', async ({ safeMode, loadUserPlugins, selected, loads }) => {
+    const root = createRoot();
+    const pluginsDir = path.join(root, 'plugins');
+    fs.mkdirSync(pluginsDir);
+    fs.writeFileSync(path.join(pluginsDir, 'ext-profile-fixture.ts'), 'export const name = "ext-profile-fixture"; export function apply() {}\n');
+
+    const ctx = await boot(root, {
+      safeMode,
+      loadUserPlugins,
+      runtimeProfile: selected ? undefined : profileFor(root).filter(({ plugin }) => plugin !== userPluginLoader),
+    });
+
+    expect(ctx.registry.has(userPluginLoader)).toBe(loads);
+    expect(ctx.pluginManager.list().find(({ file }) => file === 'ext-profile-fixture.ts')?.status === 'running').toBe(loads);
+  });
+
+  it('declares maintenance and proactive runtimes as independent profile plugins', () => {
+    const rootDir = createRoot();
+    const profile = profileFor(rootDir);
+    expect(profile.map(({ plugin }) => plugin)).toContain(maintenanceRuntime);
+    expect(profile.map(({ plugin }) => plugin)).toContain(proactiveRuntime);
+  });
+
+  it('starts default runtime services and registers the media Studio routes', async () => {
+    const listening = Promise.withResolvers<number>();
+    const ctx = await boot(createRoot(), {
+      webuiListen: true, webuiPort: 0, webuiAuthDisabled: true, onWebuiListening: listening.resolve,
+    });
+    for (const service of ['webui', 'pluginManager', 'platform', 'media', 'governance', 'graph', 'actor', 'effects', 'ingress', 'jobs', 'feedback', 'proactive', 'adapterLifecycle'] as const) {
+      expect(ctx.get(service), service).toBeDefined();
+    }
+    expect((ctx.pluginManager as PluginManagerServiceImpl).listDetailed().find(({ id }) => id === 'chat-config')).toMatchObject({
+      enabled: true,
+      status: 'running',
+    });
+    const baseUrl = `http://127.0.0.1:${await listening.promise}`;
+    const response = await fetch(`${baseUrl}/api/media/assets`);
+    expect(response.status, await response.text()).toBe(200);
+    const status = await fetch(`${baseUrl}/api/status`);
+    expect(await status.json()).toMatchObject({
+      pages: expect.arrayContaining([expect.objectContaining({ pluginName: 'media-studio', view: 'media' })]),
+      routeOwners: expect.arrayContaining(['media-studio']),
+    });
+  });
+
+  it('uses a custom runtime plugin’s schema and hot reload callback in Studio', async () => {
+    const root = createRoot();
+    const name = 'custom-runtime-config';
+    const schema: PluginConfigSchema = {
+      title: 'Custom runtime configuration',
+      fields: { threshold: { type: 'number', label: 'Threshold' } },
+    };
+    const apply = vi.fn();
+    const hotReload = vi.fn<(ctx: Context, config: Record<string, unknown>) => void>();
+    const listening = Promise.withResolvers<number>();
+    const runtimeProfile: readonly RuntimeProfileEntry[] = [
+      ...profileFor(root, {
+        listen: true, host: '127.0.0.1', port: 0, authDisabled: true, onListening: listening.resolve,
+      }),
+      { plugin: { name, schema, apply }, config: { threshold: 1 }, services: [], hotReload },
+    ];
+    const ctx = await boot(root, { runtimeProfile });
+    const response = await fetch(`http://127.0.0.1:${await listening.promise}/api/plugins`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      plugins: expect.arrayContaining([expect.objectContaining({ id: name, isCore: true, schema })]),
+    });
+
+    const manager = ctx.pluginManager as PluginManagerServiceImpl;
+    await expect(manager.savePluginConfig(name, { threshold: 2, unknownField: true })).resolves.toMatchObject({
+      reloaded: true, requiresRestart: false,
+    });
+    expect(hotReload).toHaveBeenCalledExactlyOnceWith(ctx, { threshold: 2 });
+    expect(apply).toHaveBeenCalledOnce();
+    expect(manager.getConfigFields(name, ['threshold'])).toEqual({ threshold: 2 });
+  });
+
+  it.each(['storage-sqlite', 'memory-ledger', 'jobs'])('rejects a duplicate core plugin name %s before starting Runtime', async (name) => {
+    const root = createRoot();
+    const apply = vi.fn();
+    const runtimeProfile: readonly RuntimeProfileEntry[] = [
+      { plugin: { name, apply }, services: [] },
+      ...profileFor(root),
+    ];
+    await expect(boot(root, { runtimeProfile })).rejects.toThrow(new RegExp(`duplicate core plugin name.*${name}`, 'i'));
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('reports an unloaded Profile plugin as disabled and persists config without hot-reloading it', async () => {
+    const root = createRoot();
+    const plugin = {
+      name: 'unloadable-runtime',
+      schema: {
+        title: 'Unloadable runtime',
+        fields: { threshold: { type: 'number', label: 'Threshold' } },
+      } satisfies PluginConfigSchema,
+      apply: vi.fn(),
+    };
+    const hotReload = vi.fn();
+    const ctx = await boot(root, {
+      runtimeProfile: [...profileFor(root), { plugin, services: [], hotReload }],
+    });
+    const manager = ctx.pluginManager as PluginManagerServiceImpl;
+    const item = () => manager.listDetailed().find(({ id }) => id === plugin.name);
+    expect(item()).toMatchObject({ enabled: true, status: 'running' });
+    const [fiber] = ctx.registry.get(plugin)!.fibers;
+    await fiber!.dispose();
+
+    expect(item()).toMatchObject({ enabled: false, status: 'disabled' });
+    await expect(manager.savePluginConfig(plugin.name, { threshold: 3 })).resolves.toMatchObject({
+      reloaded: false, requiresRestart: true,
+    });
+    expect(hotReload).not.toHaveBeenCalled();
+    expect(manager.getConfigFields(plugin.name, ['threshold'])).toEqual({ threshold: 3 });
+  });
+
+  it('does not report successful hot reload if the Profile plugin unloads during the callback', async () => {
+    const root = createRoot();
+    const plugin = {
+      name: 'runtime-unload-during-config-save',
+      schema: {
+        title: 'Runtime config',
+        fields: { threshold: { type: 'number', label: 'Threshold' } },
+      } satisfies PluginConfigSchema,
+      apply() {},
+    };
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const hotReload = async () => {
+      entered.resolve();
+      await finish.promise;
+    };
+    const ctx = await boot(root, {
+      runtimeProfile: [...profileFor(root), { plugin, services: [], hotReload }],
+    });
+    const manager = ctx.pluginManager as PluginManagerServiceImpl;
+    const saving = manager.savePluginConfig(plugin.name, { threshold: 3 });
+    try {
+      await Promise.race([entered.promise, saving.then(() => { throw new Error('Hot reload did not start'); })]);
+      const [fiber] = ctx.registry.get(plugin)!.fibers;
+      await fiber!.dispose();
+    } finally {
+      finish.resolve();
+    }
+    await expect(saving).resolves.toMatchObject({ reloaded: false, requiresRestart: true });
+    expect(manager.getConfigFields(plugin.name, ['threshold'])).toEqual({ threshold: 3 });
+  });
+
+  it('reports platform adapters as disabled when their lifecycle plugin is omitted', async () => {
+    const root = createRoot();
+    const runtimeProfile = profileFor(root).filter(({ services }) => !services.includes('adapterLifecycle'));
+    const ctx = await boot(root, { runtimeProfile });
+    const plugins = (ctx.pluginManager as PluginManagerServiceImpl).listDetailed();
+    expect(plugins.find(({ id }) => id === 'adapter-onebot')).toMatchObject({ enabled: false, status: 'disabled' });
+    expect(plugins.find(({ id }) => id === 'adapter-telegram')).toMatchObject({ enabled: false, status: 'disabled' });
+  });
+
+  it('processes and delivers a turn with optional runtime plugins omitted', async () => {
+    const root = createRoot();
+    const omitted = ['proactive-runtime', 'maintenance-runtime', 'adapter-lifecycle', 'media-studio'];
+    const runtimeProfile = profileFor(root).filter(({ plugin }) => !omitted.includes(plugin.name));
+    const ctx = await boot(root, { runtimeProfile });
+    expect([...ctx.registry.values()].map(({ name }) => name).filter((name) => name && omitted.includes(name))).toEqual([]);
+    for (const service of ['feedback', 'proactive', 'adapterLifecycle', 'onebotAdapter', 'telegramAdapter'] as const) {
+      expect(ctx.get(service), service).toBeUndefined();
+    }
+    const llm = createFakeLlm();
+    llm.controller.reply = 'runtime profile fixture reply';
+    vi.spyOn(ctx.llm, 'chat').mockImplementation(llm.service.chat);
+    vi.spyOn(ctx.llm, 'resolveModelInfo').mockImplementation(llm.service.resolveModelInfo);
+    vi.spyOn(ctx.llm, 'embedProfile').mockReturnValue(undefined);
+    const send = vi.fn(async () => {});
+    const unregister = ctx.platform.registerAdapter({
+      id: 'profile-test', network: 'qq', send,
+      capabilities: { streaming: false, quote: false, forward: false, segmentedReply: false, richSegments: false, actions: [] },
+    });
+    try {
+      const result = await ctx.ingress.submit(groupEvent({ platform: 'profile-test', scopeKey: 'qq:group:100', text: 'runtime profile fixture input' }));
+      expect(llm.calls).toHaveLength(1);
+      expect(send, JSON.stringify(result)).toHaveBeenCalledOnce();
+    } finally {
+      unregister();
+    }
+  });
+
+  it('omits chat configuration tools when its optional Profile plugin is removed', async () => {
+    const root = createRoot();
+    const runtimeProfile = profileFor(root).filter(({ plugin }) => plugin.name !== 'chat-config');
+    const ctx = await boot(root, { runtimeProfile });
+    expect(ctx.pipeline.listTools().map(({ name }) => name)).not.toContain('config_inspect');
+    expect(ctx.pipeline.listTools().map(({ name }) => name)).not.toContain('config_propose_change');
+    expect((ctx.pluginManager as PluginManagerServiceImpl).listDetailed().find(({ id }) => id === 'chat-config')).toMatchObject({
+      enabled: false,
+      status: 'disabled',
+    });
+  });
+
+  it('rejects a profile that omits required runtime services', async () => {
+    const root = createRoot();
+    const load = vi.spyOn(PluginManagerServiceImpl.prototype, 'loadAllUserPlugins');
+    const runtimeProfile = profileFor(root).filter(({ plugin, services }) => services.includes('pluginManager') || plugin === userPluginLoader);
+    await expect(boot(root, { runtimeProfile, loadUserPlugins: true })).rejects.toThrow(/missing required service: platform/);
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it('loads extensions and delivers a turn with WebUI omitted from the Profile', async () => {
+    const root = createRoot();
+    const pluginsDir = path.join(root, 'plugins');
+    fs.mkdirSync(pluginsDir);
+    fs.writeFileSync(path.join(pluginsDir, 'ext-headless.ts'), `
+      export const name = 'ext-headless';
+      export const inject = ['pipeline'];
+      export function apply(ctx) {
+        ctx.pipeline.registerTool({
+          name: 'headless_fixture', description: 'Headless test',
+          parameters: { type: 'object', properties: {} },
+          async execute() { return 'headless'; },
+        });
+      }
+    `);
+    const omitted = new Set(['webui', 'media-studio', 'adapter-lifecycle']);
+    const runtimeProfile = profileFor(root).filter(({ plugin }) => !omitted.has(plugin.name));
+    const ctx = await boot(root, { runtimeProfile, loadUserPlugins: true });
+    expect(ctx.get('webui')).toBeUndefined();
+    expect(ctx.pluginManager.list()).toContainEqual({ file: 'ext-headless.ts', enabled: true, status: 'running' });
+    await expect(ctx.pipeline.invokeTool('headless_fixture', {})).resolves.toBe('headless');
+
+    const llm = createFakeLlm();
+    llm.controller.reply = 'headless reply';
+    vi.spyOn(ctx.llm, 'chat').mockImplementation(llm.service.chat);
+    vi.spyOn(ctx.llm, 'resolveModelInfo').mockImplementation(llm.service.resolveModelInfo);
+    vi.spyOn(ctx.llm, 'embedProfile').mockReturnValue(undefined);
+    const send = vi.fn(async () => {});
+    const unregister = ctx.platform.registerAdapter({
+      id: 'headless', network: 'qq', send,
+      capabilities: { streaming: false, quote: false, forward: false, segmentedReply: false, richSegments: false, actions: [] },
+    });
+    try {
+      const result = await ctx.ingress.submit(groupEvent({ platform: 'headless', scopeKey: 'qq:group:100', text: 'headless input' }));
+      expect(llm.calls).toHaveLength(1);
+      expect(result).toMatchObject({ kind: 'turn', result: { outcome: 'committed' } });
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      unregister();
+    }
+  });
+
+  it('keeps running extensions and the plugin manager when the WebUI fiber is disposed', async () => {
+    const root = createRoot();
+    const pluginsDir = path.join(root, 'plugins');
+    fs.mkdirSync(pluginsDir);
+    const file = 'ext-webui-detach.ts';
+    fs.writeFileSync(path.join(pluginsDir, file), 'export const name = "ext-webui-detach"; export function apply() {}\n');
+    const dependent = 'ext-webui-dependent.ts';
+    fs.writeFileSync(path.join(pluginsDir, dependent), `
+      export const name = 'ext-webui-dependent';
+      export const inject = ['webui'];
+      export function apply() {}
+    `);
+
+    const runtimeProfile = profileFor(root);
+    const ctx = await boot(root, { runtimeProfile, loadUserPlugins: true });
+    expect(ctx.pluginManager.list()).toContainEqual({ file: dependent, enabled: true, status: 'running' });
+    const webui = runtimeProfile.find(({ services }) => services.includes('webui'))!.plugin;
+    const [fiber] = ctx.registry.get(webui)!.fibers;
+    await fiber!.dispose();
+
+    expect(ctx.get('webui')).toBeUndefined();
+    expect(ctx.pluginManager.list()).toContainEqual({ file, enabled: true, status: 'running' });
+    expect(ctx.pluginManager.list()).toContainEqual({ file: dependent, enabled: true, status: 'disabled' });
+    await ctx.pluginManager.reload(file);
+    expect(ctx.pluginManager.list()).toContainEqual({ file, enabled: true, status: 'running' });
+  });
+
+  it('rejects startup when the configured WebUI port is already bound', async () => {
+    const root = createRoot();
+    const host = '127.0.0.1';
+    vi.stubEnv('KENSHIO_WEBUI_HOST', host);
+    const server = createServer();
+    await once(server.listen(0, host), 'listening');
+    cleanups.push(() => new Promise<void>((resolve, reject) => {
+      server.close((error) => error ? reject(error) : resolve());
+    }));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Expected an allocated TCP port');
+    const listening = vi.fn();
+    await expect(boot(root, { webuiListen: true, webuiPort: address.port, onWebuiListening: listening }))
+      .rejects.toMatchObject({ code: 'EADDRINUSE' });
+    expect(listening).not.toHaveBeenCalled();
+  });
+
+  it('disposes mounted plugins and closes WebUI and storage after a provider fails to register a service', async () => {
+    const root = createRoot();
+    vi.stubEnv('KENSHIO_WEBUI_HOST', '127.0.0.1');
+    let boundPort: number | undefined;
+    let capturedDb: Context['storage']['db'] | undefined;
+    const disposed: string[] = [];
+    const probe = (name: string): RuntimeProfileEntry => ({
+      plugin: {
+        name,
+        inject: ['storage'],
+        apply(ctx: Context) {
+          capturedDb = ctx.storage.db;
+          ctx.effect(() => async () => {
+            await Promise.resolve();
+            disposed.push(name);
+          });
+        },
+      },
+      config: {},
+      services: [],
+    });
+    const webuiEntries = profileFor(root, { listen: true, port: 0, onListening: (port) => { boundPort = port; } })
+      .filter(({ services }) => services.includes('pluginManager') || services.includes('webui'));
+    const runtimeProfile = [
+      ...webuiEntries,
+      probe('first'),
+      { ...probe('incomplete'), services: ['platform'] },
+    ];
+    await expect(boot(root, { runtimeProfile })).rejects.toThrow(/incomplete.*platform/);
+    expect(disposed).toEqual(['incomplete', 'first']);
+    expect(capturedDb?.open).toBe(false);
+    expect(boundPort).toBeGreaterThan(0);
+    await expect(fetch(`http://127.0.0.1:${boundPort}/api/status`, { signal: AbortSignal.timeout(1000) }))
+      .rejects.toMatchObject({ cause: { code: 'ECONNREFUSED' } });
+    const ctx = await boot(root);
+    expect(ctx.get('ingress')).toBeDefined();
+  });
+});

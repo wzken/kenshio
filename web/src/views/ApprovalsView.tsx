@@ -8,6 +8,7 @@ import {
 import {
   Badge,
   Button,
+  EmptyState,
 } from '../components/ui/coss';
 import { cn } from '../lib/utils';
 import type { PendingApproval } from '../types';
@@ -108,36 +109,35 @@ export function ApprovalsView({
 }: ApprovalsViewProps) {
   const pendingCount = approvals.length;
   return (
-    <div className="space-y-4">
-      <div className="space-y-3 border-b border-black/[0.08] pb-3 dark:border-white/[0.08]">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h1 className="flex items-center gap-2 text-[17px] font-semibold tracking-[-0.01em] text-zinc-950 dark:text-zinc-50">
-              待审批
-              {pendingCount > 0 && (
-                <span className="font-mono text-[12px] font-normal text-amber-600 dark:text-amber-400">
-                  {pendingCount} 项
-                </span>
-              )}
-            </h1>
-            <p className="mt-1 text-[12.5px] text-zinc-500 dark:text-zinc-400">
-              高危操作与对话配置提案会先停在这里，也支持在聊天内直接发 /approve 或 /reject 处理。
-            </p>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            loading={loading}
-            onClick={onRefresh}
-            title="立即刷新待审批列表"
-          >
-            <RefreshCw className="size-3.5" />
-            刷新
-          </Button>
+    <div className="mx-auto max-w-5xl space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="flex items-center gap-2 text-[20px] font-semibold tracking-[-0.02em] text-[var(--coss-text)]">
+            待审批
+            {pendingCount > 0 && (
+              <Badge variant="warning" size="xs" className="font-mono">
+                {pendingCount} 项
+              </Badge>
+            )}
+          </h1>
+          <p className="mt-1 text-[13px] text-[var(--coss-muted)]">
+            高危操作与对话配置提案会先停在这里，也支持在聊天内直接发 /approve 或 /reject 处理。
+          </p>
         </div>
-        <div className="space-y-3">
+        <Button
+          variant="outline"
+          size="sm"
+          loading={loading}
+          onClick={onRefresh}
+          title="立即刷新待审批列表"
+        >
+          <RefreshCw className="size-3.5" />
+          刷新
+        </Button>
+      </div>
+      <div className="space-y-3">
           {error && (
-            <div className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2.5 text-[13px] text-red-700 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-300">
+            <div className="flex flex-wrap items-start justify-between gap-2 rounded-[14px] border border-red-200 bg-red-50 px-3.5 py-2.5 text-[13px] text-red-700 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-300">
               <span className="flex min-w-0 items-start gap-2">
                 <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
                 <span className="leading-relaxed">{error}</span>
@@ -149,12 +149,11 @@ export function ApprovalsView({
           )}
 
           {pendingCount === 0 && !error && (
-            <div className="py-8">
-              <p className="text-[13px] text-zinc-600 dark:text-zinc-300">当前没有待审批事项</p>
-              <p className="mt-1 text-[12.5px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                人格修订、群管动作与管理员在聊天中发起的配置变更提案都会在这里等待确认；没有待办说明一切正常。
-              </p>
-            </div>
+            <EmptyState
+              icon={<CheckCircle2 className="size-5" />}
+              title="当前没有待审批事项"
+              description="人格修订、群管动作与管理员在聊天中发起的配置变更提案都会在这里等待确认；没有待办说明一切正常。"
+            />
           )}
 
           {approvals.map((item) => {
@@ -165,7 +164,7 @@ export function ApprovalsView({
               <div
                 key={item.requestId}
                 className={cn(
-                  'flex flex-col gap-3 rounded-xl border border-zinc-200/90 bg-white px-3.5 py-3 shadow-[0_1px_2px_rgba(9,9,11,0.03)] dark:border-zinc-800/90 dark:bg-zinc-900/70',
+                  'flex flex-col gap-3 rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] px-4 py-3.5 shadow-[var(--coss-shadow-xs)]',
                   deciding && 'opacity-70',
                 )}
               >
@@ -249,11 +248,10 @@ export function ApprovalsView({
           })}
 
           {pendingCount > 0 && (
-            <p className="text-[12px] leading-relaxed text-zinc-400">
+            <p className="text-[12px] leading-relaxed text-[var(--coss-muted)]">
               审批只对本次操作生效（批准一次），超时未处理会按拒绝结算；陌生的操作请先拒绝。
             </p>
           )}
-        </div>
       </div>
     </div>
   );

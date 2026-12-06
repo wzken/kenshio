@@ -8,13 +8,14 @@ import type {
   RecallHit,
   RecallPath,
   ScopeKey,
+  UnifiedMessageEvent,
 } from '../contracts.ts';
 import { segmentForFts } from '../ledger/indexes.ts';
 import { scopeKeyOf, viewerOf, visibilityOfChat } from './scope.ts';
 import { createPersonaResolver, personaContextOf } from './persona-resolve.ts';
 
 /**
- * 内核 `/记忆` 斜杠指令（0-token 控制面）。
+ * Ledger 插件拥有的 `/记忆` 斜杠指令（0-token 控制面）。
  *
  * - 与 `/人格` 一样注册为 slash tool，由 `pipeline.handleControl` 在 SafetyGate 之后直通；
  * - 不写 `atoms`（斜杠在 `ingestAndEnrich` 之前被消费）；
@@ -30,14 +31,53 @@ const PATH_LABELS: Record<RecallPath, string> = {
   alias: '别名',
 };
 
-const USAGE = [
-  '用法：',
-  '/记忆 — 当前作用域记忆概览',
-  '/记忆 查 <关键词> — 多路召回 Top 5',
-  '/记忆 记 <内容> — 手工写入一条 claim',
-  '/记忆 忘 <atomId|关键词> — 归档为 SUPERSEDES（可回滚）',
-  '/记忆 蒸馏 — 手动触发蒸馏（仅 Bot 管理员）',
-].join('\n');
+interface CommandInvocation {
+  ctx: Context;
+  event: UnifiedMessageEvent;
+  signal: AbortSignal;
+  scopeKey: ScopeKey;
+  viewer: PrivacyViewer;
+  personaContext: PersonaContext;
+  rest: string;
+}
+
+interface CommandContribution {
+  aliases: readonly string[];
+  usage: string;
+  execute(invocation: CommandInvocation): Promise<string>;
+}
+
+const contributions = new WeakMap<Context, Set<CommandContribution>>();
+
+function commandContributions(ctx: Context): Set<CommandContribution> {
+  let entries = contributions.get(ctx.root);
+  if (!entries) {
+    entries = new Set();
+    contributions.set(ctx.root, entries);
+  }
+  return entries;
+}
+
+function registerContribution(ctx: Context, contribution: CommandContribution): void {
+  ctx.effect(() => {
+    const entries = commandContributions(ctx);
+    if ([...entries].some((entry) => entry.aliases.some((alias) => contribution.aliases.includes(alias)))) {
+      throw new Error(`Duplicate memory subcommand: ${contribution.aliases[0]}`);
+    }
+    entries.add(contribution);
+    return () => { entries.delete(contribution); };
+  });
+}
+
+function usage(ctx: Context): string {
+  return [
+    '用法：',
+    '/记忆 — 当前作用域记忆概览',
+    '/记忆 记 <内容> — 手工写入一条 claim',
+    '/记忆 忘 <atomId|关键词> — 归档为 SUPERSEDES（可回滚）',
+    ...[...commandContributions(ctx)].map((entry) => entry.usage),
+  ].join('\n');
+}
 
 interface BackfillLike {
   kick(seq?: number): void;
@@ -105,6 +145,7 @@ export function registerMemoryCommand(ctx: Context): void {
       properties: { input: { type: 'string', description: '子命令与参数' } },
     },
     async execute(input, call) {
+      call.signal.throwIfAborted();
       const event = call.event;
       const cognitive = ctx.get('cognitive');
       if (!event || !cognitive) return '记忆账本尚未就绪。';
@@ -125,32 +166,9 @@ export function registerMemoryCommand(ctx: Context): void {
 
       if (!command) return formatOverview(cognitive.scopeOverview(scopeKey, personaContext));
 
-      if (command === '查' || command === '查询' || command === 'search') {
-        if (!rest) return '请提供要检索的关键词。';
-        const recall = ctx.get('recall');
-        if (!recall) return '召回服务尚未就绪。';
-        let embedding: Float32Array | undefined;
-        try {
-          const vector = await ctx.get('llm')?.embed({ texts: [rest], kind: 'query' });
-          embedding = vector?.vectors[0];
-        } catch {
-          // 向量不可用时仍保留全文/图谱/别名三路。
-        }
-        try {
-          const result = recall.recall({
-            scopeKey,
-            viewer,
-            personaContext,
-            text: rest,
-            limit: 5,
-            ...(embedding ? { embedding } : {}),
-          });
-          if (result.hits.length === 0) return `记忆中没有找到与「${rest}」相关的内容。`;
-          return [`🔎 记忆检索「${truncate(rest, 40)}」（${scopeKey}）`, ...result.hits.map(hitLine)].join('\n');
-        } catch (error) {
-          log.warn('记忆检索失败', error);
-          return '记忆检索失败，请稍后重试。';
-        }
+      const contribution = [...commandContributions(ctx)].find((entry) => entry.aliases.includes(command));
+      if (contribution) {
+        return contribution.execute({ ctx, event, signal: call.signal, scopeKey, viewer, personaContext, rest });
       }
 
       if (command === '记' || command === '记住' || command === 'save') {
@@ -183,6 +201,7 @@ export function registerMemoryCommand(ctx: Context): void {
           viewer,
           personaContext,
           query: rest,
+          signal: call.signal,
         });
         if (candidates.length === 0) return `没有找到当前作用域内可忘记的事实：「${truncate(rest, 40)}」。`;
         if (candidates.length > 1) {
@@ -191,6 +210,7 @@ export function registerMemoryCommand(ctx: Context): void {
             ...candidates.slice(0, 5).map((atom, index) => `${index + 1}. ${atom.id} · ${truncate(atom.content)}`),
           ].join('\n');
         }
+        call.signal.throwIfAborted();
         const target = candidates[0]!;
         try {
           const result = cognitive.forgetClaim({
@@ -209,34 +229,7 @@ export function registerMemoryCommand(ctx: Context): void {
         }
       }
 
-      if (command === '蒸馏' || command === 'distill') {
-        const auth = ctx.get('auth');
-        if (!auth?.isAdmin(event)) return '拒绝执行：/记忆 蒸馏 仅限 Bot 管理员。';
-        const distiller = ctx.get('distiller') as DistillerLike | undefined;
-        if (!distiller) return '蒸馏服务未就绪：请先配置可用的记忆蒸馏模型。';
-        try {
-          const result = await distiller.distill(scopeKey, personaContext);
-          if (!result.ok) {
-            if (result.skipped === 'empty') return `蒸馏完成：${scopeKey} 没有待处理的新消息。`;
-            if (result.skipped === 'budget') return '蒸馏预算已用尽（UTC 日预算），请明日再试或调高预算。';
-            if (result.skipped === 'backoff') {
-              return `蒸馏处于退避窗口${result.retryAt ? `，预计 ${new Date(result.retryAt).toLocaleString('zh-CN', { hour12: false })} 后重试` : ''}。`;
-            }
-            return `蒸馏失败：${truncate(result.error ?? '未知错误')}`;
-          }
-          if (result.claims + result.supersedes > 0) backfill?.kick();
-          return [
-            `🧪 蒸馏完成（${scopeKey}）`,
-            `处理 ${result.processed} 条 · 新增 ${result.claims} · 更替 ${result.supersedes} · 关系 ${result.relations} · 核心块 ${result.coreBlocks}`,
-            `Token：${result.tokensUsed}`,
-          ].join('\n');
-        } catch (error) {
-          log.warn('手动蒸馏失败', error);
-          return '蒸馏失败，请稍后重试。';
-        }
-      }
-
-      return USAGE;
+      return usage(ctx);
     },
   });
 }
@@ -247,8 +240,9 @@ async function findForgetCandidates(params: {
   viewer: PrivacyViewer;
   personaContext: PersonaContext;
   query: string;
+  signal: AbortSignal;
 }): Promise<Array<{ id: string; content: string; seq: number }>> {
-  const { ctx, scopeKey, viewer, personaContext, query } = params;
+  const { ctx, scopeKey, viewer, personaContext, query, signal } = params;
   const cognitive = ctx.get('cognitive');
   if (!cognitive) return [];
 
@@ -260,13 +254,8 @@ async function findForgetCandidates(params: {
 
   const recall = ctx.get('recall');
   if (!recall) return [];
-  let embedding: Float32Array | undefined;
-  try {
-    const vector = await ctx.get('llm')?.embed({ texts: [query], kind: 'query' });
-    embedding = vector?.vectors[0];
-  } catch {
-    // 无向量仍可关键词匹配。
-  }
+  const embedding = await recall.queryEmbedding?.(query, signal);
+  signal.throwIfAborted();
   const result = recall.recall({
     scopeKey,
     viewer,
@@ -286,4 +275,76 @@ async function findForgetCandidates(params: {
     candidates.push({ id: atom.id, content: atom.content, seq: atom.seq });
   }
   return candidates;
+}
+
+/** Recall 插件拥有查询子命令；注册随调用方 fiber 撤销。 */
+export function registerMemoryRecallCommand(ctx: Context): void {
+  registerContribution(ctx, {
+    aliases: ['查', '查询', 'search'],
+    usage: '/记忆 查 <关键词> — 多路召回 Top 5',
+    execute: executeRecall,
+  });
+}
+
+async function executeRecall({ ctx, signal, scopeKey, viewer, personaContext, rest }: CommandInvocation): Promise<string> {
+  if (!rest) return '请提供要检索的关键词。';
+  const recall = ctx.get('recall');
+  if (!recall) return '召回服务尚未就绪。';
+  const embedding = await recall.queryEmbedding?.(rest, signal);
+  signal.throwIfAborted();
+  try {
+    const result = recall.recall({
+      scopeKey,
+      viewer,
+      personaContext,
+      text: rest,
+      limit: 5,
+      ...(embedding ? { embedding } : {}),
+    });
+    if (result.hits.length === 0) return `记忆中没有找到与「${rest}」相关的内容。`;
+    return [`🔎 记忆检索「${truncate(rest, 40)}」（${scopeKey}）`, ...result.hits.map(hitLine)].join('\n');
+  } catch (error) {
+    if (signal.aborted) throw error;
+    pluginLogger(ctx, 'memory-command').warn('记忆检索失败', error);
+    return '记忆检索失败，请稍后重试。';
+  }
+}
+
+/** Distill 插件拥有蒸馏子命令；权限每次调用时复核。 */
+export function registerMemoryDistillCommand(ctx: Context): void {
+  registerContribution(ctx, {
+    aliases: ['蒸馏', 'distill'],
+    usage: '/记忆 蒸馏 — 手动触发蒸馏（仅 Bot 管理员）',
+    execute: executeDistill,
+  });
+}
+
+async function executeDistill({ ctx, signal, event, scopeKey, personaContext }: CommandInvocation): Promise<string> {
+  const backfill = ctx.get('embeddingBackfill') as BackfillLike | undefined;
+  const auth = ctx.get('auth');
+  if (!auth?.isAdmin(event)) return '拒绝执行：/记忆 蒸馏 仅限 Bot 管理员。';
+  const distiller = ctx.get('distiller') as DistillerLike | undefined;
+  if (!distiller) return '蒸馏服务未就绪：请先配置可用的记忆蒸馏模型。';
+  try {
+    const result = await distiller.distill(scopeKey, personaContext);
+    signal.throwIfAborted();
+    if (!result.ok) {
+      if (result.skipped === 'empty') return `蒸馏完成：${scopeKey} 没有待处理的新消息。`;
+      if (result.skipped === 'budget') return '蒸馏预算已用尽（UTC 日预算），请明日再试或调高预算。';
+      if (result.skipped === 'backoff') {
+        return `蒸馏处于退避窗口${result.retryAt ? `，预计 ${new Date(result.retryAt).toLocaleString('zh-CN', { hour12: false })} 后重试` : ''}。`;
+      }
+      return `蒸馏失败：${truncate(result.error ?? '未知错误')}`;
+    }
+    if (result.claims + result.supersedes > 0) backfill?.kick();
+    return [
+      `🧪 蒸馏完成（${scopeKey}）`,
+      `处理 ${result.processed} 条 · 新增 ${result.claims} · 更替 ${result.supersedes} · 关系 ${result.relations}`,
+      `Token：${result.tokensUsed}`,
+    ].join('\n');
+  } catch (error) {
+    if (signal.aborted) throw error;
+    pluginLogger(ctx, 'memory-command').warn('手动蒸馏失败', error);
+    return '蒸馏失败，请稍后重试。';
+  }
 }

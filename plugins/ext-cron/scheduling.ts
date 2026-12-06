@@ -34,165 +34,188 @@ const FIELD_SPECS: ReadonlyArray<readonly [number, number]> = [
   [0, 7],
 ];
 
-function isValidCronItem(item: string, min: number, max: number): boolean {
-  const [range, stepText] = item.split('/');
-  if (stepText !== undefined && !/^\d+$/.test(stepText)) return false;
+const MINUTE = 60_000;
+const DAY = 24 * 60 * MINUTE;
+const DATE_LIMIT = 8.64e15;
+const GREGORIAN_CYCLE = 146_097 * DAY;
+// Feb 29 can be eight years apart across a non-leap century.
+const SEARCH_WINDOW = 8 * 366 * DAY;
 
-  const step = stepText === undefined ? 1 : Number(stepText);
-  if (!Number.isInteger(step) || step <= 0 || !range) return false;
-  if (range === '*') return true;
+type Cron = { matchesDay: (date: Date) => boolean; minutesUntilCandidate: (date: Date) => number };
+const parsedCron = new Map<string, Cron | undefined>();
 
-  const match = range.match(/^(\d+)(?:-(\d+))?$/);
-  const start = match ? Number(match[1]) : Number.NaN;
-  const end = match && match[2] !== undefined ? Number(match[2]) : start;
-  return Boolean(match) && start >= min && end <= max && start <= end;
+function remember<K, V>(cache: Map<K, V>, key: K, value: V, capacity: number): V {
+  const oldest = cache.keys().next();
+  if (cache.size >= capacity && !oldest.done) cache.delete(oldest.value);
+  cache.set(key, value);
+  return value;
+}
+
+/** Compile field membership once. A single number with a step still selects only that number. */
+function parseCron(expression: string): Cron | undefined {
+  const parts = expression.split(/\s+/);
+  if (parts.length !== 5) return undefined;
+  const fields: Set<number>[] = [];
+  for (const [index, segment] of parts.entries()) {
+    const [min, max] = FIELD_SPECS[index]!;
+    const selected = new Set<number>();
+    for (const item of segment.split(',')) {
+      const match = /^(\*|\d+)(?:-(\d+))?(?:\/(\d+))?$/.exec(item);
+      if (!match) return undefined;
+      const [, first, last, stepText] = match;
+      const wildcard = first === '*';
+      const start = wildcard ? min : Number(first);
+      const end = wildcard ? max : Number(last ?? first);
+      const step = Number(stepText ?? '1');
+      if ((wildcard && last !== undefined) || start < min || end > max || start > end ||
+          !Number.isInteger(step) || step <= 0) return undefined;
+      for (let value = start; value <= end; value += step) {
+        selected.add(index === 4 && value === 7 ? 0 : value);
+      }
+    }
+    fields.push(selected);
+  }
+  const [minutes, hours, dates, months, weekdays] = fields as [Set<number>, Set<number>, Set<number>, Set<number>, Set<number>];
+  const bothDayFieldsRestricted = parts[2] !== '*' && parts[4] !== '*';
+
+  const matchesDay = (date: Date) => {
+    if (!months.has(date.getUTCMonth() + 1)) return false;
+    const dayOfMonthMatches = dates.has(date.getUTCDate());
+    const dayOfWeekMatches = weekdays.has(date.getUTCDay());
+    return bothDayFieldsRestricted
+      ? dayOfMonthMatches || dayOfWeekMatches
+      : dayOfMonthMatches && dayOfWeekMatches;
+  };
+  // Return the distance to the earliest candidate in a continuous wall clock, or 0 on a match.
+  const minutesUntilCandidate = (date: Date) => {
+    const hour = date.getUTCHours();
+    const minute = date.getUTCMinutes();
+    if (!matchesDay(date)) return 24 * 60 - hour * 60 - minute;
+    if (!hours.has(hour)) return 60 - minute;
+    let nextMinute = minute;
+    while (nextMinute < 60 && !minutes.has(nextMinute)) nextMinute++;
+    return nextMinute - minute;
+  };
+  return { matchesDay, minutesUntilCandidate };
+}
+
+function compileCron(expression: string): Cron | undefined {
+  const raw = String(expression ?? '').trim();
+  if (parsedCron.has(raw)) return parsedCron.get(raw);
+  return remember(parsedCron, raw, parseCron(raw), 128);
 }
 
 export function isValidCron(expression: string): boolean {
-  const parts = String(expression ?? '').trim().split(/\s+/);
-  return (
-    parts.length === 5 &&
-    parts.every((segment, index) =>
-      segment
-        .split(',')
-        .every((item) => isValidCronItem(item, FIELD_SPECS[index]![0], FIELD_SPECS[index]![1])),
-    )
-  );
+  return compileCron(expression) !== undefined;
 }
 
-function normalizeDayOfWeekItem(item: string): string {
-  const [range, stepText] = item.split('/');
-  if (range !== '7' && range !== '7-7') return item;
-  return stepText === undefined ? '0' : `0/${stepText}`;
-}
-
-/**
- * 归一化 POSIX 周字段：0 与 7 都表示周日，持久化统一写 0。
- *
- * 范围（如 `0-7`）保留原样，因为其语义是整周而不是单个周日；只把精确的
- * `7` / `7-7`（含 step）折叠为 `0`。重复项去重但保持原顺序。
- */
+/** Normalize exact Sunday aliases, keeping ranges and the order of distinct list items. */
 export function normalizeCron(expression: string): string {
   const raw = String(expression ?? '').trim();
   if (!isValidCron(raw)) return raw;
   const parts = raw.split(/\s+/);
-  const dayOfWeek = parts[4]!.split(',');
-  const normalized = [...new Set(dayOfWeek.map(normalizeDayOfWeekItem))];
-  return [...parts.slice(0, 4), normalized.join(',')].join(' ');
+  parts[4] = [...new Set(parts[4]!.split(',').map((item) => item.replace(/^7(?:-7)?(?=\/|$)/, '0')))].join(',');
+  return parts.join(' ');
 }
 
-/** 取某个时间戳在指定时区下的 [分, 时, 日, 月, 周]。时区非法时回退进程本地时间。 */
-function getZonedParts(ts: number, timeZone: string): [number, number, number, number, number] {
-  const date = new Date(ts);
+type ZoneDay = { before: number; after: number; until: number };
+type Zone = { offsetAt: (ts: number) => number; days: Map<number, ZoneDay> };
+const zones = new Map<string, Zone>();
+
+function resolveZone(timeZone: string): Zone {
+  const cached = zones.get(timeZone);
+  if (cached) return cached;
+  const options = { timeZoneName: 'longOffset' } as const;
+  let formatter: Intl.DateTimeFormat;
   try {
-    const parts = Object.fromEntries(
-      new Intl.DateTimeFormat('en-US', {
-        timeZone,
-        hour12: false,
-        month: 'numeric',
-        day: 'numeric',
-        hour: 'numeric',
-        minute: 'numeric',
-        weekday: 'short',
-      })
-        .formatToParts(date)
-        .map((part) => [part.type, part.value]),
-    );
-    const weekday = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(parts.weekday);
-    return [
-      Number(parts.minute),
-      Number(parts.hour) % 24,
-      Number(parts.day),
-      Number(parts.month),
-      weekday >= 0 ? weekday : date.getDay(),
-    ];
-  } catch {
-    return [date.getMinutes(), date.getHours(), date.getDate(), date.getMonth() + 1, date.getDay()];
+    formatter = new Intl.DateTimeFormat('en-US', { ...options, timeZone });
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    formatter = new Intl.DateTimeFormat('en-US', options);
+    // Keep the process-local fallback responsive to changes in the default time zone.
+    return resolveZone(formatter.resolvedOptions().timeZone);
   }
+  const offsetAt = formatter.resolvedOptions().timeZone === 'UTC'
+    ? () => 0
+    : (ts: number) => {
+      const name = formatter.formatToParts(ts).find((part) => part.type === 'timeZoneName')!.value;
+      if (name === 'GMT') return 0;
+      const [hour, minute, second = 0] = name.slice(4).split(':').map(Number);
+      // IANA historical offsets can have seconds as well as minutes.
+      return (name[3] === '-' ? -1 : 1) * ((hour! * 60 + minute!) * MINUTE + second * 1000);
+    };
+  return remember(zones, timeZone, { offsetAt, days: new Map() }, 16);
 }
 
-function matchCronField(segment: string, value: number, index: number): boolean {
-  const min = FIELD_SPECS[index]![0];
-  const isDayOfWeek = index === 4;
-
-  return segment.split(',').some((item) => {
-    const [range, stepText] = item.split('/');
-    const step = stepText ? Number(stepText) : 1;
-    const numeric = Number(range);
-
-    if (range === '*') return (value - min) % step === 0;
-    if (range!.includes('-')) {
-      const [start, end] = range!.split('-').map(Number) as [number, number];
-      // 周字段 0 与 7 都是周日：范围写到 0-7 时把 0 当 7 比较
-      const candidate = isDayOfWeek && value === 0 && end === 7 ? 7 : value;
-      return candidate >= start && candidate <= end && (candidate - start) % step === 0;
+function getZoneDay({ offsetAt, days }: Zone, start: number, end: number): ZoneDay {
+  const cached = days.get(start);
+  if (cached) return cached;
+  const before = offsetAt(start);
+  const after = offsetAt(end);
+  let until = end + MINUTE;
+  // Within a UTC day tzdb has at most one transition per zone (checked in
+  // IANA 2026b and 2026f). Find the first affected UTC minute to cap jumps.
+  if (before !== after) {
+    let low = start / MINUTE;
+    let high = end / MINUTE;
+    while (high - low > 1) {
+      const mid = Math.floor((low + high) / 2);
+      if (offsetAt(mid * MINUTE) === before) low = mid;
+      else high = mid;
     }
-    return numeric === value || (isDayOfWeek && value === 0 && numeric === 7);
-  });
+    until = high * MINUTE;
+  }
+  return remember(days, start, { before, after, until }, 512);
 }
 
-/**
- * 标准 5 段 Cron 匹配：日/周同时被限定时按 POSIX/Vixie 语义取 **OR**（符合任一即触发），
- * 只有其中一个为 `*` 时才按 AND。
- *
- * 旧实现用 `.every()` 对 5 段一律 AND，`0 9 23 * 1` 变成"既 23 号又周一"才触发，
- * 漏掉绝大多数预期时间。
- */
+/** Local wall-clock fields on the UTC axis, including offsets at the edges of Date's range. */
+function wallDate(ts: number, offset: number): Date {
+  const wall = ts + offset;
+  if (wall > DATE_LIMIT) return new Date(wall - GREGORIAN_CYCLE);
+  if (wall < -DATE_LIMIT) return new Date(wall + GREGORIAN_CYCLE);
+  return new Date(wall);
+}
+
 export function matchCron(expression: string, ts: number, timeZone = 'Asia/Shanghai'): boolean {
-  if (!isValidCron(expression)) return false;
-
-  const parts = expression.trim().split(/\s+/);
-  const values = getZonedParts(ts, timeZone);
-  const dayMatches =
-    parts[2] === '*' || parts[4] === '*'
-      ? matchCronField(parts[2]!, values[2], 2) && matchCronField(parts[4]!, values[4], 4)
-      : matchCronField(parts[2]!, values[2], 2) || matchCronField(parts[4]!, values[4], 4);
-
-  return (
-    matchCronField(parts[0]!, values[0], 0) &&
-    matchCronField(parts[1]!, values[1], 1) &&
-    matchCronField(parts[3]!, values[3], 3) &&
-    dayMatches
-  );
+  const cron = compileCron(expression);
+  return cron !== undefined && Math.abs(ts) <= DATE_LIMIT &&
+    cron.minutesUntilCandidate(wallDate(ts, resolveZone(timeZone).offsetAt(ts))) === 0;
 }
 
-/**
- * 从 from 之后寻找下一次 5 段 Cron 命中时间；最多 366 天。
- *
- * 先按本地日/小时跳步，再在匹配的小时内逐分钟检查，避免旧实现无条件遍历
- * 527,040 个分钟。时区/夏令时导致跳步偏差时，用 matchCron 兜底并前进一分钟。
- */
+/** Return the first matching UTC minute strictly after from, within 8 × 366 days. */
 export function nextCronRunAt(
   expression: string,
   from = Date.now(),
   timeZone = 'Asia/Shanghai',
 ): number | undefined {
-  if (!isValidCron(expression)) return undefined;
-  const parts = expression.trim().split(/\s+/);
-  const base = Math.floor(from / 60_000) * 60_000;
-  const maxTs = base + 366 * 24 * 60 * 60_000;
-  let ts = base + 60_000;
-  let guard = 0;
-  while (ts <= maxTs && guard < 600_000) {
-    guard += 1;
-    const values = getZonedParts(ts, timeZone);
-    const dayMatches = parts[2] === '*' || parts[4] === '*'
-      ? matchCronField(parts[2]!, values[2], 2) && matchCronField(parts[4]!, values[4], 4)
-      : matchCronField(parts[2]!, values[2], 2) || matchCronField(parts[4]!, values[4], 4);
-    if (!matchCronField(parts[3]!, values[3], 3)) {
-      ts += (24 * 60 - (values[1] * 60 + values[0])) * 60_000;
-      continue;
+  const cron = compileCron(expression);
+  if (!cron || !(Math.abs(from) <= DATE_LIMIT)) return undefined;
+  const zone = resolveZone(timeZone);
+  const base = Math.floor(from / MINUTE) * MINUTE;
+  const limit = Math.min(base + SEARCH_WINDOW, DATE_LIMIT);
+  let ts = base + MINUTE;
+  while (ts <= limit) {
+    const dayStart = Math.floor(ts / DAY) * DAY;
+    const dayEnd = Math.min(dayStart + DAY - MINUTE, DATE_LIMIT);
+    let zoneDay = zone.days.get(dayStart);
+    if (!zoneDay) {
+      // IANA and fixed offsets have magnitude below a day. One of these
+      // three dates must match before this UTC day needs any offset lookups.
+      if (!cron.matchesDay(wallDate(dayStart, 0)) &&
+          !cron.matchesDay(wallDate(dayStart - DAY, 0)) &&
+          !cron.matchesDay(wallDate(dayStart + DAY, 0))) {
+        ts = dayEnd + MINUTE;
+        continue;
+      }
+      zoneDay = getZoneDay(zone, dayStart, dayEnd);
     }
-    if (!dayMatches) {
-      ts += (24 * 60 - (values[1] * 60 + values[0])) * 60_000;
-      continue;
+    const { before, after, until } = zoneDay;
+    while (ts <= dayEnd && ts <= limit) {
+      const beforeTransition = ts < until;
+      const distance = cron.minutesUntilCandidate(wallDate(ts, beforeTransition ? before : after));
+      if (distance === 0) return ts;
+      ts = Math.min(ts + distance * MINUTE, beforeTransition ? until : dayEnd + MINUTE);
     }
-    if (!matchCronField(parts[1]!, values[1], 1)) {
-      ts += (60 - values[0]) * 60_000;
-      continue;
-    }
-    if (matchCron(expression, ts, timeZone)) return ts;
-    ts += 60_000;
   }
   return undefined;
 }

@@ -105,7 +105,8 @@
 - **调度不变量**：每轮先在事务内抢占（`claiming=1` 并推进 `next_run_at`，one-shot 直接置停用）再执行，崩溃/重启不会重发 one-shot；同 tick 同 `scopeKey` 的消息/工具任务合并为一个 Actor pulse，agent 任务合并为一个 ingress pulse；离线重启只补跑最新一次。`agent` 正文固定为单行 `JSON.stringify({ schedule_id_json, reminder_prompt_json, occurrence_at })`，其中动态字段再次 JSON 转义，`occurrence_at` 为 RFC3339 UTC。
 - **删除排空**：手工试跑与 tick 共用 `claiming` 单飞；删除先进入 `_deleting`、取消在途 controller 并等待执行收尾，再事务删除任务与运行记录，迟到工具结果不会投递。
 - **路由/前端**：`GET /preview`（返回归一化 Cron 与摘要）、`GET /jobs`、`POST /jobs`、`PUT /jobs/:id`、`DELETE /jobs/:id`、`POST /jobs/:id/toggle`、`POST /jobs/:id/run`；页面支持编辑、toolArgs JSON、runAt、日志筛选、300ms Cron 预览防抖、时区一致格式化。
-- **验收**：SQLite 迁移/重启恢复、同秒到期批处理、one-shot 不重发、群聊创建者/管理员 ACL、撤权唤醒拒绝、单行 Framing、删除排空与 runs 双裁剪均有单测；`nextCronRunAt` 按日/小时跳步；卸载后清理 tickTimer 与在途 controller。
+- **验收**：SQLite 迁移/重启恢复、同秒到期批处理、one-shot 不重发、群聊创建者/管理员 ACL、撤权唤醒拒绝、单行 Framing、删除排空与 runs 双裁剪均有单测。卸载后清理 tickTimer 与在途 controller。
+- **排期不变量**。`nextCronRunAt` 从起点之后第一个 UTC 整分钟开始，向前搜索最多 `8 × 366` 天，以覆盖跨非闰世纪的 2 月 29 日排期。令 `t` 为当前候选分钟。每轮开始时，起点与 `t` 之间的候选均已排除。日期、小时或分钟不匹配时，跳步只排除 UTC 日内同一偏移区间中不可能命中的分钟。偏移改变时重新计算，时钟回拨产生的两个有效 UTC 分钟均能命中。每轮严格前进，所以首次返回的匹配是搜索范围内最早的一次。该推理依赖单个时区在一个 UTC 日内至多变更一次偏移。[排期测试](./tests/plugins/cron-scheduling.test.ts) 用逐分钟搜索对照生成的表达式及多个实际时区切换。
 
 ### 5. 轻量知识库 RAG 工作台（`ext-knowledge-base`）
 

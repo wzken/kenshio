@@ -22,7 +22,7 @@
  *   release.json                  # convenience copy of the latest manifest
  */
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -195,8 +195,7 @@ function writeFileAtomic(targetPath, data) {
 }
 
 function runUiBuild(rootDir) {
-  const npm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  execFileSync(npm, ['run', 'build:ui'], { cwd: rootDir, stdio: 'inherit' });
+  execSync('npm run build:ui', { cwd: rootDir, stdio: 'inherit' });
 }
 
 /**

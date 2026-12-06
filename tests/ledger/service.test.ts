@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { openLedgerDb } from './ledger-test-utils.ts';
 
@@ -20,6 +20,35 @@ describe('CognitiveLedger service', () => {
     expect(ledger.getAtom(claim.id)?.kind).toBe('claim');
     expect(ledger.getAtom(directive.id)?.directive?.reason).toBe('跟进');
     expect(ledger.recentAtoms('qq:group:1' as never, { limit: 10 }).length).toBe(3);
+  });
+
+  it('expires facts at the exact deadline, preserves history and prevents cross-lifetime supersedes', () => {
+    const db = openLedgerDb();
+    cleanups.push(() => db.close());
+    const ledger = createCognitiveLedger(db);
+    const scopeKey = 'qq:group:1';
+    const base = { scopeKey, visibility: 'group_shared', subjectKey: 'drink', anchors: ['coffee'] } as const;
+    const now = Date.now();
+    const expiresAt = now + 1000;
+    const durable = ledger.appendClaim({ ...base, content: 'daily coffee', createdAt: now });
+    const temporary = ledger.appendClaim({ ...base, content: 'coffee today', createdAt: now, expiresAt });
+    expect(() => ledger.supersede({ ...base, content: 'short term', expiresAt, targetAtomId: durable.id, createdAt: now })).toThrow(/expiry/);
+    expect(() => ledger.supersede({ ...base, content: 'lasting', targetAtomId: temporary.id, createdAt: now })).toThrow(/expiry/);
+    const replacement = ledger.supersede({ ...base, content: 'coffee this afternoon', expiresAt, targetAtomId: temporary.id, createdAt: now });
+    expect(replacement.superseded.map((atom) => atom.id)).toEqual([temporary.id]);
+    expect(() => db.prepare('UPDATE atoms SET expires_at = ? WHERE id = ?').run(expiresAt + 1, temporary.id)).toThrow(/append-only/);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(expiresAt - 1);
+    try {
+      expect(ledger.recentAtoms(scopeKey).map((atom) => atom.id)).toEqual([replacement.claim.id, durable.id]);
+      clock.mockReturnValue(expiresAt);
+      expect(ledger.recentAtoms(scopeKey).map((atom) => atom.id)).toEqual([durable.id]);
+      expect(ledger.getAtom(replacement.claim.id)).toMatchObject({ isActive: true, expiresAt });
+      const rollback = ledger.rollbackSupersede(replacement.edges[0]!.seq);
+      expect(rollback).toMatchObject({ restored: true, ftsRestored: false, vecRestored: false });
+      expect(ledger.getAtom(temporary.id)).toMatchObject({ isActive: true, expiresAt, content: 'coffee today' });
+      expect(ledger.recentAtoms(scopeKey).map((atom) => atom.id)).toEqual([durable.id]);
+      expect(ledger.recentAtoms(scopeKey, { includeInactive: true })).toHaveLength(3);
+    } finally { clock.mockRestore(); }
   });
 
   it('keeps writes, provenance, supersedes and core block revisions in their persona partition', () => {

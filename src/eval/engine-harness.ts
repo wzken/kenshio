@@ -7,6 +7,7 @@ import { Context, type ChatRequest, type ChatResult, type LlmService, type Platf
 import { createCognitiveLedger } from '../ledger/service.ts';
 import { initLedgerSchema } from '../ledger/schema.ts';
 import { createWorkingMemoryAssembler } from '../ledger/working-memory.ts';
+import { createRecentHistoryService } from '../ledger/recent-history.ts';
 import { createRecallService } from '../ledger/recall.ts';
 import { createPlatformManager } from '../runtime/platform-manager.ts';
 import { createExplicitStateGraph } from '../engine/graph.ts';
@@ -319,7 +320,9 @@ export async function createEvalEngine(
 
   const cognitive = createCognitiveLedger(db);
   ctx.provide('cognitive', cognitive);
-  const workingMemory = createWorkingMemoryAssembler(db);
+  const recentHistory = createRecentHistoryService(db);
+  ctx.provide('recentHistory', recentHistory);
+  const workingMemory = createWorkingMemoryAssembler(db, { recentHistory });
   const recall = createRecallService(db, { log: { warn: (message, detail) => console.warn(`[eval][recall] ${message}`, detail ?? '') } });
   ctx.provide('workingMemory', workingMemory);
   ctx.provide('recall', recall);
@@ -427,10 +430,6 @@ export async function createEvalEngine(
     effects,
     platform,
     pipeline: ctx.pipeline,
-    workingMemory,
-    recall,
-    personas: cognitive.personas,
-    privacy: cognitive.privacy,
     feedback: createProactiveFeedback({ db }),
     llm: llm.service,
     config,
@@ -593,7 +592,7 @@ export async function createEvalEngine(
         effects,
         config,
         privacy: cognitive.privacy,
-        recall,
+        getRecall: () => recall,
         now: () => at,
         generateReply: () => ({ text: setup?.replyText ?? '主动问候' }),
       });

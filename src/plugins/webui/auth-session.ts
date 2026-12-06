@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import type http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
+import { TotpStateStore } from './totp-state.ts';
 import {
   applySystemSettingsPatch,
   DEFAULT_SYSTEM_SETTINGS,
@@ -110,6 +111,7 @@ export class WebuiAuthManager {
   private readonly authDisabled: boolean;
   private readonly sessionTtlMs: number;
   private readonly sessionsPath: string;
+  private readonly totp: TotpStateStore;
   private readonly onSettingsChanged?: (settings: SystemSettings) => void;
   /** key = token 的 SHA-256 哈希；明文 token 只出现在请求/响应里，不长期驻留内存。 */
   private readonly sessions = new Map<string, SessionRecord>();
@@ -133,6 +135,7 @@ export class WebuiAuthManager {
     this.sessionTtlMs = opts.sessionTtlMs ?? 24 * 60 * 60_000;
     this.onSettingsChanged = opts.onSettingsChanged;
     this.sessionsPath = path.join(opts.dataDir, SESSION_STORE_FILE);
+    this.totp = new TotpStateStore(path.join(opts.dataDir, 'plugin-data', 'ext-maintenance', 'security-totp.json'));
     this.settings = readSystemSettings(this.dataDir);
     this.loadSessions();
 
@@ -221,10 +224,18 @@ export class WebuiAuthManager {
    */
   private persistSessions(): void {
     if (this.persistenceBlocked) return;
+    try {
+      this.writeSessionStore(this.sessions.values());
+    } catch (err) {
+      console.error(`[webui] Failed to persist WebUI sessions to ${this.sessionsPath}: ${errorMessage(err)}`);
+    }
+  }
+
+  private writeSessionStore(records: Iterable<SessionRecord>): void {
     const tmpPath = `${this.sessionsPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
     try {
       fs.mkdirSync(path.dirname(this.sessionsPath), { recursive: true, mode: 0o700 });
-      const sessions = [...this.sessions.values()].map(({ tokenHash, expiresAt }) => ({
+      const sessions = Array.from(records, ({ tokenHash, expiresAt }) => ({
         tokenHash,
         expiresAt,
       }));
@@ -238,7 +249,7 @@ export class WebuiAuthManager {
       } catch {
         // ignore: 清理失败不影响登录
       }
-      console.error(`[webui] Failed to persist WebUI sessions to ${this.sessionsPath}: ${errorMessage(err)}`);
+      throw err;
     }
   }
 
@@ -259,16 +270,11 @@ export class WebuiAuthManager {
 
   updateSettings(patch: Record<string, unknown>): SystemSettings {
     const { next, passwordChanged } = applySystemSettingsPatch(this.settings, patch);
+    if (passwordChanged) this.clearAll({ persist: true });
     saveSystemSettings(this.dataDir, next);
     this.settings = next;
+    if (passwordChanged) this.generatedPassword = undefined;
     this.onSettingsChanged?.(this.getSettings());
-    if (passwordChanged) {
-      this.generatedPassword = undefined;
-      this.sessions.clear();
-      this.extTokens.clear();
-      // 改密必须让旧会话全部失效（含磁盘上的持久化会话，否则重启后又"复活"）。
-      this.persistSessions();
-    }
     return this.getSettings();
   }
 
@@ -278,6 +284,10 @@ export class WebuiAuthManager {
       const idx = this.authHooks.indexOf(fn);
       if (idx >= 0) this.authHooks.splice(idx, 1);
     };
+  }
+
+  get totpState(): TotpStateStore {
+    return this.totp;
   }
 
   /**
@@ -447,6 +457,17 @@ export class WebuiAuthManager {
       return { ok: false, status: 401, error: '密码错误' };
     }
 
+    if (this.totp.enabled) {
+      const raw = (req as http.IncomingMessage & { body?: Record<string, unknown> }).body;
+      const code = raw?.totpCode ?? raw?.code ?? req.headers['x-totp'];
+      const recovery = raw?.recoveryCode ?? raw?.recovery_code ?? raw?.backupCode ??
+        (typeof code === 'string' && !/^\d{6}$/.test(code.trim()) ? code : undefined);
+      if (!this.totp.verifyCodeOrConsumeRecovery(code, recovery)) {
+        this.recordFailure(ip, Date.now());
+        return { ok: false, status: 401, error: '附加安全校验未通过（如 2FA）' };
+      }
+    }
+
     // Run extra auth hooks (e.g. TOTP 2FA from ext-maintenance)
     for (const hook of [...this.authHooks]) {
       try {
@@ -461,6 +482,9 @@ export class WebuiAuthManager {
       }
     }
 
+    if (hash !== this.settings.webuiPasswordHash) {
+      return { ok: false, status: 401, error: '登录期间密码已更改，请重新登录' };
+    }
     this.failures.delete(ip);
     const session = this.createSession();
     return { ok: true, token: session.token, expiresAt: session.expiresAt };
@@ -540,9 +564,13 @@ export class WebuiAuthManager {
    * 安全语义（如改密，见 `updateSettings`）请传 `{ persist: true }`。
    */
   clearAll(options: { persist?: boolean } = {}): void {
+    // 持久化吊销先于内存清理和新密码写入，失败时调用方不能报告操作成功。
+    if (options.persist && fs.lstatSync(this.sessionsPath, { throwIfNoEntry: false })) {
+      if (this.persistenceBlocked) throw new Error('WebUI session store is unavailable');
+      this.writeSessionStore([]);
+    }
     this.sessions.clear();
     this.extTokens.clear();
     this.failures.clear();
-    if (options.persist) this.persistSessions();
   }
 }

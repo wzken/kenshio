@@ -1,6 +1,22 @@
 {
   "version": 2,
   "contractVersion": 2,
+  "tier0Features": [
+    "PRIV-01",
+    "PRIV-02",
+    "ACCESS-01",
+    "ACCESS-02",
+    "WM-01",
+    "WM-02",
+    "WM-03",
+    "ENGINE-02",
+    "ENGINE-03",
+    "ENGINE-04",
+    "ENGINE-05",
+    "PLUGIN-01",
+    "STUDIO-06",
+    "CLEAN-01"
+  ],
   "milestones": [
     "M1",
     "M2",
@@ -17,6 +33,7 @@
       "desc": "单文件 SQLite 认知 DAG 核心表 atoms、links、core_blocks 初始化：全局单调 seq、Append-Only 不原地修改 Utterance/Claim 内容、彻底移除混用 tier 列",
       "ownerFile": "src/ledger/schema.ts",
       "testFile": "tests/ledger/schema.test.ts",
+      "fastTestNames": ["core schema and append-only triggers"],
       "status": "verified"
     },
     {
@@ -62,6 +79,12 @@
       "desc": "全库检索强制隐私墙（visibility + scope_key 双条件）：群聊仅见 public 与本群 group_shared；私聊见 public、本人 private 及 30 天 TTL 内 member_aliases 授权群共享记忆",
       "ownerFile": "src/ledger/privacy.ts",
       "testFile": "tests/ledger/privacy.test.ts",
+      "fastTestNames": [
+        "群聊视角仅见 public 与本群 group_shared，绝不泄漏私聊/他群",
+        "私聊视角见 public/本人 private 及 30 天 TTL 内授权群的 group_shared",
+        "canRead 与 SQL 片段语义一致（群聊/私聊各一组正反例）",
+        "非法/注入格式 scopeKey 直接 fail-closed，返回 1 = 0 与空结果"
+      ],
       "status": "verified"
     },
     {
@@ -71,6 +94,10 @@
       "desc": "退群即时收权：收到 group_decrease 通知后立即删除对应 member_aliases 记录，私聊瞬间失去该群跨群召回权限；SQL 表别名参数严格白名单防注入",
       "ownerFile": "src/ledger/privacy.ts",
       "testFile": "tests/ledger/privacy.test.ts",
+      "fastTestNames": [
+        "group_decrease 立即删除对应 member_aliases，私聊瞬间失去该群召回",
+        "重复退群通知幂等，revokeMembership 返回删除行数且值全部参数化"
+      ],
       "status": "verified"
     },
     {
@@ -89,6 +116,7 @@
       "desc": "PlatformManager 双轨寻址解耦：传输 endpoint 与认知 scopeKey（<network>:group/private:<id>）分离，OneBot v11 与 Milky 共享 qq: 记忆域，换协议不丢历史记忆",
       "ownerFile": "src/runtime/platform-manager.ts",
       "testFile": "tests/runtime/platform-manager.test.ts",
+      "fastTestNames": ["ACCESS-01: scopeKey 双轨寻址与网络前缀隔离"],
       "status": "verified"
     },
     {
@@ -98,6 +126,7 @@
       "desc": "平台能力协商与自动降级：适配器声明 capabilities（streaming/quote/forward/segmentedReply/richSegments/actions），投递按能力自动降级并统一返回 DeliveryReceipt",
       "ownerFile": "src/runtime/platform-manager.ts",
       "testFile": "tests/runtime/platform-manager.test.ts",
+      "fastTestNames": ["ACCESS-02: DeliveryReceipt 根据能力协商降级"],
       "status": "verified"
     },
     {
@@ -116,6 +145,11 @@
       "desc": "4 段式 WorkingMemoryAssembler：稳态锚点（人格+beginDialogs+常驻工具+低频 core_blocks）→ 近期现场窗（直查 atoms，无头删双轨与短句折叠）→ 尾部自动工作记忆 → 当前刺激，自然保持 70%-80% 前缀缓存",
       "ownerFile": "src/ledger/working-memory.ts",
       "testFile": "tests/ledger/working-memory.test.ts",
+      "fastTestNames": [
+        "段序固定为 1→2→3→4，Segment 3 绝不插入前序前缀",
+        "Segment 2 直查 atoms 活跃交互，排除当前刺激且不修改数据库",
+        "只把 reply.send 的近期语句标为助手，claim 和 directive 不混进现场窗"
+      ],
       "status": "verified"
     },
     {
@@ -125,6 +159,7 @@
       "desc": "群聊现场感与预算边界：近期现场窗按条数与字符预算直取活跃交互 + 唤醒前最近 5-10 条（可配）未唤醒旁听原文（含多模态富化文本）",
       "ownerFile": "src/ledger/working-memory.ts",
       "testFile": "tests/ledger/working-memory.test.ts",
+      "fastTestNames": ["Segment 2 包含旁听原文并遵循条数和字符预算"],
       "status": "verified"
     },
     {
@@ -134,6 +169,11 @@
       "desc": "尾部极速自动四路召回（<30ms 本地 SQLite）：FTS5 + 热/冷 vec0 + DAG 1 跳图谱 RRF 融合 + 别名扩展，强制过隐私墙（私聊 0 额外轮次带出授权群记忆）、自动剔除被 SUPERSEDES 节点并受字符预算封顶",
       "ownerFile": "src/ledger/recall.ts",
       "testFile": "tests/ledger/recall.test.ts",
+      "fastTestNames": [
+        "私聊一次召回授权群共享记忆并严格隔离无关群",
+        "SUPERSEDES 更替后不再召回旧事实",
+        "Recall 每条路径应用统一 PrivacyWall 可见性"
+      ],
       "status": "verified"
     },
     {
@@ -197,6 +237,10 @@
       "desc": "按 scopeKey 串行化的 Actor 调度器：防抖合并（带图立 flush）、生成取消（/stop）、多源 Impulse（消息/群事件/主动脉冲/定时提醒）统一排队互斥执行",
       "ownerFile": "src/engine/actor.ts",
       "testFile": "tests/engine/actor.test.ts",
+      "fastTestNames": [
+        "ENGINE-02: 同 scope 的真人消息与主动脉冲严格串行不撞车",
+        "ENGINE-02: 同 scopeKey:actorUid 防抖合并为一次执行"
+      ],
       "status": "verified"
     },
     {
@@ -206,6 +250,10 @@
       "desc": "统一输出 EffectDispatcher：reply.send、memory.upsert/supersede、graph.upsert、persona.bind、followup.schedule 统一声明式执行；经 PlatformManager.deliver 路由并在 DeliveryReceipt.ok 后原子回写 atoms",
       "ownerFile": "src/engine/effects.ts",
       "testFile": "tests/engine/effects.test.ts",
+      "fastTestNames": [
+        "ENGINE-03: reply.send 成功才原子回写 atoms 并 ack 跟进",
+        "ENGINE-03: DeliveryReceipt.ok=false 不写回复原子且不 ack 跟进"
+      ],
       "status": "verified"
     },
     {
@@ -215,6 +263,10 @@
       "desc": "内核常驻记忆与媒体工具开箱挂载：memory_recall（多跳/跨群深挖）、memory_save、memory_supersede、send_meme 设为 resident=true 直接纳入稳态工具表，并受隐私墙与权限拦截链保护",
       "ownerFile": "src/engine/builtin-tools.ts",
       "testFile": "tests/engine/builtin-tools.test.ts",
+      "fastTestNames": [
+        "ENGINE-04: 常驻记忆与媒体工具按预期定义并遵循权限",
+        "ENGINE-04: 非管理员无法执行受保护的 memory_supersede"
+      ],
       "status": "verified"
     },
     {
@@ -222,8 +274,9 @@
       "milestone": "M3",
       "domain": "engine",
       "desc": "0-token 斜杠指令旁路：斜杠命令直通执行且 skipMemory=true，不写入聊天 atoms、不消耗 LLM Token，保留参数绑定与统一错误脱敏",
-      "ownerFile": "src/engine/slash.ts",
-      "testFile": "tests/engine/slash.test.ts",
+      "ownerFile": "src/engine/turn-runner.ts",
+      "testFile": "tests/engine/live-turn.test.ts",
+      "fastTestNames": ["ENGINE-05: prepare-context 槽位进入 user 消息而非 systemPrompt；斜杠 0-token 直通不写 atoms"],
       "status": "verified"
     },
     {
@@ -305,6 +358,9 @@
       "desc": "平台适配器升级：adapter-onebot（保留三模式/心跳4000/递归引用/方言识别）与 ext-webchat（原生流式）全面接入 PlatformManager 契约，为 adapter-milky 预留同 qq: 域无缝接入",
       "ownerFile": "src/plugins/adapter-onebot/index.ts",
       "testFile": "tests/adapters/adapters-v2.test.ts",
+      "fastTestNames": [
+        "WebChat PlatformAdapter delivers replies and the real-time stream keeps them in session history"
+      ],
       "status": "verified"
     },
     {
@@ -395,6 +451,9 @@
       "desc": "前后端零脱节门禁：scripts/check-api-wiring.mjs 校验每条 /api/cognitive/* 与 /api/media/* 路由在 web/src/ 中均有真实调用；web/ 构建保持单 vendor chunk 零 TDZ 报错",
       "ownerFile": "scripts/check-api-wiring.mjs",
       "testFile": "tests/studio/api-wiring.test.ts",
+      "fastTestNames": [
+        "STUDIO-06: 真实 src/studio 路由每条都被 web/src 调用且零僵尸路由"
+      ],
       "status": "verified"
     },
     {

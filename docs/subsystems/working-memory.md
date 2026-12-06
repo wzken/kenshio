@@ -1,0 +1,26 @@
+# 四段式工作记忆
+
+## 职责与边界
+
+将稳态设定、近期对话、按需召回和当前刺激编译成模型上下文。`WorkingMemoryAssembler` 负责四段编译，`RecentHistoryService` 独立负责近期窗口策略与预算，Turn Runner 负责收集召回结果并将段交给推理循环。隐私筛选由 Ledger 的 PrivacyWall 和 RecallService 承担。
+
+## 主运行路径
+
+`src/engine/turn-runner.ts` 为回合解析 persona、常驻工具和记忆召回，调用 `src/ledger/working-memory.ts` 生成 Segment 1–4，再将 Segment 1 作为 system 前缀、Segment 2 作为历史窗、Segment 3–4 合并到当前 user 内容并传给 `src/engine/reason-loop.ts`。
+
+## 状态与契约
+
+- 段顺序为 `stable_anchor`、`recent_window`、`auto_memory`、`current_impulse`。
+- Segment 1 和常驻工具 schema 在同一 `scopeKey` 下应保持稳定，以保留前缀缓存；动态信息放在后续段。
+- Segment 2 默认私聊 24 条正常消息、8 条旁听、8000 字符，群聊 16 条正常消息、10 条旁听、6000 字符。只读取近期 `utterance`，原文退出长期搜索索引后仍可进入近期窗口。`reply.send` 产出的记录显示为 `助手:`，整段带说话者标签的历史以一条 `user` 消息发给模型。
+- 每段与总上下文须经过预算裁剪，召回内容仍必须受 viewer 的隐私策略限制。
+
+## 失败行为
+
+记忆召回或可选媒体摘要失败时，应按既定降级路径减少上下文，而不扩大可见范围或阻断普通对话。组装结果超预算时按段预算裁剪，不能静默打乱段序或将被裁剪内容搬入稳态前缀。
+
+## 源码与验证
+
+- 实现：[working-memory.ts](../../src/ledger/working-memory.ts)、[turn-runner.ts](../../src/engine/turn-runner.ts)、[reason-loop.ts](../../src/engine/reason-loop.ts)
+- 测试：[working-memory.test.ts](../../tests/ledger/working-memory.test.ts)、[final-prompt-golden.test.ts](../../tests/eval/final-prompt-golden.test.ts)、[live-turn.test.ts](../../tests/engine/live-turn.test.ts)
+- 命令：`npx vitest run tests/ledger/working-memory.test.ts tests/eval/final-prompt-golden.test.ts tests/engine/live-turn.test.ts`

@@ -19,7 +19,7 @@ import {
 } from '../../contracts.ts';
 
 export const name = 'jobs';
-export const inject: string[] = ['platform', 'storage'];
+export const inject: string[] = ['platform', 'storage', 'effects'];
 
 export const schema: PluginConfigSchema = {
   title: '后台任务（长任务）',
@@ -56,7 +56,7 @@ export interface JobsPluginConfig {
   terminalRetentionMs?: number;
 }
 
-type JobsPluginOptions = JobsPluginConfig & { effects: EffectDispatcher };
+type JobsPluginOptions = JobsPluginConfig;
 
 const HARD_MAX_DURATION_MS = 30 * 60_000;
 const DELIVER_RETRY_MS = 300;
@@ -95,12 +95,13 @@ class JobsServiceImpl extends Service implements JobService {
   private readonly records = new Map<string, JobRecord>();
   private readonly listeners = new Set<(event: JobEvent) => void>();
   private readonly effects: EffectDispatcher;
+  private stopping = false;
   private disposed = false;
 
   constructor(ctx: Context, config: JobsPluginOptions) {
     super(ctx, 'jobs');
     this.ownerCtx = ctx;
-    this.effects = config.effects;
+    this.effects = ctx.effects as EffectDispatcher;
     const logs = ctx.get('logs') as { forPlugin(name: string): unknown } | undefined;
     this.log = logs?.forPlugin('jobs') as typeof this.log;
     this.updateConfig(config as unknown as Record<string, unknown>);
@@ -108,11 +109,13 @@ class JobsServiceImpl extends Service implements JobService {
 
     // 关机/卸载：先发 stop 信号，再统一清理（不等待业务方，避免拖死退出流程）
     ctx.on('bot/before-shutdown', async () => {
+      this.stopping = true;
       for (const record of this.records.values()) {
         if (!record.settled) this.settle(record, 'killed', { detail: '关机中止', termination: 'shutdown' });
       }
     });
     ctx.effect(() => () => {
+      this.stopping = true;
       for (const record of this.records.values()) {
         if (!record.settled) this.settle(record, 'killed', { detail: '核心卸载', termination: 'shutdown' });
       }
@@ -136,6 +139,7 @@ class JobsServiceImpl extends Service implements JobService {
   }
 
   start(spec: JobSpec): string {
+    if (this.stopping) throw new Error('后台任务服务正在关闭');
     if (jobScope.getStore()) {
       throw new Error('禁止在后台任务内再启动后台任务（会导致任务树无限放大）');
     }
@@ -158,6 +162,8 @@ class JobsServiceImpl extends Service implements JobService {
 
     const id = `${kind}-${randomUUID()}`;
     const controller = new AbortController();
+    const maxDurationMs = spec.maxDurationMs ?? this.defaultMaxDurationMs;
+    if (!Number.isFinite(maxDurationMs)) throw new Error('maxDurationMs 必须是有限数值');
     const record: JobRecord = {
       info: {
         id,
@@ -170,7 +176,7 @@ class JobsServiceImpl extends Service implements JobService {
       },
       controller,
       output: '',
-      maxDurationMs: Math.min(HARD_MAX_DURATION_MS, Math.max(1000, Math.floor(spec.maxDurationMs ?? this.defaultMaxDurationMs))),
+      maxDurationMs: Math.min(HARD_MAX_DURATION_MS, Math.max(1000, Math.floor(maxDurationMs))),
       deliver: spec.deliver,
       ...(spec.ownerScopeKey ? { ownerScopeKey: spec.ownerScopeKey } : {}),
       ...(spec.ownerAdapterId ? { ownerAdapterId: spec.ownerAdapterId } : {}),
@@ -180,6 +186,7 @@ class JobsServiceImpl extends Service implements JobService {
     };
     this.records.set(id, record);
     this.emit({ type: 'registered', at: Date.now(), job: this.snapshot(record) });
+    if (record.settled) return id;
 
     const handle: JobHandle = {
       id,
@@ -385,6 +392,6 @@ class JobsServiceImpl extends Service implements JobService {
   }
 }
 
-export function apply(ctx: Context, config: JobsPluginOptions): void {
+export function apply(ctx: Context, config: JobsPluginOptions = {}): void {
   new JobsServiceImpl(ctx, config);
 }

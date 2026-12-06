@@ -136,13 +136,13 @@ export function TaskRoutingPanel({
   };
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-col gap-2.5 border-b border-black/[0.07] pb-3 sm:flex-row sm:items-center sm:justify-between dark:border-white/[0.07]">
-        <p className="text-[12.5px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+    <div className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-5 shadow-[var(--coss-shadow-xs)] space-y-4">
+      <div className="flex flex-col gap-2.5 border-b border-[var(--coss-border)] pb-3.5 sm:flex-row sm:items-center sm:justify-between">
+        <p className="text-[12.5px] leading-relaxed text-[var(--coss-muted)]">
           优先级：插件指定 &gt; 角色主模型 &gt; 默认回退 &gt; 备用模型
         </p>
         <div className="flex flex-wrap items-center gap-2">
-          <label className="mr-1 flex cursor-pointer items-center gap-2 text-[12px] text-zinc-500 dark:text-zinc-400">
+          <label className="mr-1 flex cursor-pointer items-center gap-2 text-[12px] text-[var(--coss-muted)]">
             <Switch
               size="sm"
               checked={showAllModels}
@@ -176,7 +176,7 @@ export function TaskRoutingPanel({
         </div>
       </div>
 
-      <div>
+      <div className="divide-y divide-[var(--coss-border)]">
         {TASK_ROLE_METAS.map((meta) => {
           const config = rolesDraft[meta.role] ?? {};
           const primaryUid = config.primary ?? '';
@@ -191,24 +191,24 @@ export function TaskRoutingPanel({
           return (
             <div
               key={meta.role}
-              className="grid grid-cols-1 gap-3 border-b border-black/[0.06] py-4 lg:grid-cols-[minmax(0,250px)_minmax(0,1fr)] lg:gap-6 dark:border-white/[0.06]"
+              className="grid grid-cols-1 gap-3 py-4 first:pt-1 last:pb-0 lg:grid-cols-[minmax(0,250px)_minmax(0,1fr)] lg:gap-6"
             >
               <div className="min-w-0">
                 <div className="flex items-center gap-2">
                   <span
                     className={cn(
-                      'size-1.5 shrink-0 rounded-full',
-                      primaryUid ? 'bg-[#0f766e] dark:bg-[#38b2ac]' : 'bg-zinc-300 dark:bg-zinc-600',
+                      'size-2 shrink-0 rounded-full',
+                      primaryUid ? 'bg-[var(--coss-brand)]' : 'bg-[var(--coss-border-strong)]',
                     )}
                   />
-                  <h3 className="text-[13.5px] font-semibold text-zinc-900 dark:text-zinc-50">
+                  <h3 className="text-[13.5px] font-semibold text-[var(--coss-text)]">
                     {meta.title}
                   </h3>
                   {!primaryUid && isOptional && (
-                    <span className="text-[12px] text-zinc-400">可选</span>
+                    <span className="rounded bg-[var(--coss-surface-subtle)] px-1.5 py-0.5 text-[12px] text-[var(--coss-muted)]">可选</span>
                   )}
                 </div>
-                <p className="mt-1 text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                <p className="mt-1 text-[12px] leading-relaxed text-[var(--coss-muted)]">
                   {meta.description}
                 </p>
                 {roleWarnings.length > 0 && (

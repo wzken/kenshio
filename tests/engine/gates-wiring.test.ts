@@ -126,8 +126,12 @@ describe('configured chat and command prefixes through ingress', () => {
     ]);
     expect(h.llm.calls).toHaveLength(1);
     expect(JSON.stringify(h.llm.calls[0]?.messages)).not.toContain('不会注入');
-    await h.send(privateEvent({ text: '受信定时任务', synthetic: true, senderId: 'ext-cron', raw: { __cronJobId: 'test' }, skipMemory: true }));
+    await h.send(privateEvent({
+      text: '受信定时任务', synthetic: true, skipMemory: true,
+      senderRole: 'owner', senderId: 'scheduler', callerId: 'ext-reminders',
+    }));
     expect(h.llm.calls).toHaveLength(2);
+    expect(h.llm.calls[1]?.callerId).toBe('ext-reminders');
   });
 });
 

@@ -1,0 +1,39 @@
+# 启动与 Profile 装配
+
+## 职责与边界
+
+Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运行时能力。Profile 条目声明实现插件、配置、服务断言和可选的热更新回调。插件 fiber 持有自身注册项和异步资源。
+
+## 主运行路径
+
+`createKernel()` 依次装配 Foundation、Memory 和 Runtime Profile。默认 Runtime Profile 首先挂载 `plugin-manager`，随后挂载消费该服务的 WebUI。运行时必需服务通过检查后，`user-plugin-loader` 调用插件管理服务加载本地扩展。插件管理器持有扩展的 fiber，负责扩展热重载与卸载。
+
+默认 Foundation Profile 装配 `lifecycle`、`logging`、`approval`、`auth`、`storage-sqlite`、`llm-router`、`embed-builtin` 和 `pipeline`。Linux 上设置 `KENSHIO_LOCAL_SANDBOX=1` 时还会装配 `local-sandbox`。`KernelOptions.foundationProfile` 可选择提供同一服务的实现。内置 Embedding 和本地沙箱均为可选项。
+
+默认 Memory Profile 包括 `memory-ledger`、`memory-recent` 和可选的 `memory-recall`、`memory-distill`。账本、近期历史和工作记忆是必需服务。默认 Runtime Profile 包括插件管理器、WebUI、平台、媒体、治理、回合入口、Jobs、主动运行时、维护、适配器生命周期、媒体 Studio 与聊天配置工具。
+
+自定义 Runtime Profile 可省略 `webui` 和 `media-studio`，形成无控制台的运行环境。`pluginManager` 仍是必需服务，支持加载和热重载可独立运行的扩展。依赖 WebUI 的扩展由 Cordis 等待依赖，等待中的扩展显示为已停用。默认 Profile 的 `webuiListen: false` 只关闭 HTTP 监听，WebUI 服务仍可供其他插件注入。
+
+## 状态与契约
+
+- Profile 的顺序表达插件装配顺序，Cordis `inject` 声明运行期服务依赖。
+- 装配器检查所选插件已经激活、声明的服务由该插件提供并且在根上下文可用。各 Profile 另行检查其必需服务。
+- 默认 Profile 根据插件名称和 Schema 读取已保存的启动配置。Studio 从三个 Profile 的所选条目读取 Schema 和热更新回调。OneBot 与 Telegram 的配置回调在调用时解析当前适配器生命周期服务。
+- Studio 根据 Profile 实际挂载的 Cordis fiber 显示运行状态。插件卸载后显示为已停用。此时保存配置会写入配置文件并提示需要重启，跳过热更新回调。
+- 卸载 WebUI 时，Cordis 暂停依赖它的扩展并撤销页面与路由注册。插件管理器继续运行，依赖已满足的扩展可继续运行和热重载。
+- Runtime Profile 可省略主动调度、维护、适配器生命周期、媒体 Studio 和聊天配置工具。省略聊天配置插件时，启动跳过工具注册，核心插件面板显示 disabled。
+- 默认 Runtime Profile 在普通模式下选用 `user-plugin-loader`，在安全模式下省略。`KernelOptions.loadUserPlugins` 可覆盖模式默认值。自定义 Runtime Profile 可省略该条目以跳过自动加载。`loadUserPlugins: false` 会从所选清单移除内置加载器。
+
+## 失败行为
+
+插件启动异常、依赖未满足、服务断言失败和必需服务缺失都使启动失败。装配器按倒序释放本阶段已挂载的 fiber，Kernel 随后释放根 fiber。各插件的 cleanup 负责异步资源的停止和排空。三个 Profile 间的内置插件名称必须唯一。重名会在 Runtime Profile 挂载前拒绝启动，并清理已挂载的基础和记忆插件。
+
+WebUI 等待端口绑定后完成挂载，绑定失败进入启动回滚。卸载时关闭 HTTP 连接并等待监听器释放。本地沙箱卸载时停止接收调用，通过 runner 的中止信号取消执行并等待在途调用结束。已经启动的可用性探测受原有超时约束。
+
+插件管理器关停时拒绝新的变更请求和尚未获得文件锁的请求。卸载会等待已开始的操作结算，扩展子 fiber 由 Cordis 一并释放。热重载在卸载旧实例、导入模块和启动替代实例等异步步骤后检查管理器状态，停止后续装配。
+
+## 源码与验证
+
+- 实现见 [kernel.ts](../../src/kernel.ts)、[foundation-profile.ts](../../src/foundation-profile.ts)、[plugin-profile.ts](../../src/plugin-profile.ts)、[memory-profile.ts](../../src/memory-profile.ts) 和 [runtime-profile.ts](../../src/runtime-profile.ts)。
+- 回归测试覆盖默认启动、认证替换、可选能力省略、Studio 配置热更新和启动失败后的资源释放。运行 `npx vitest run tests/foundation-profile.test.ts tests/memory-profile.test.ts tests/runtime-profile.test.ts tests/architecture-v2.test.ts`。
+- 管理器关停时的配置写入与扩展热重载由 `npx vitest run tests/plugin-manager-lifecycle.test.ts tests/plugin-directory.test.ts` 验证。

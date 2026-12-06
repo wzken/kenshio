@@ -1,6 +1,7 @@
 import {
   Context,
   pluginLogger,
+  type AdapterSendResult,
   type OutboundMessage,
   type PlatformAdapter,
   type PluginConfigSchema,
@@ -32,6 +33,9 @@ import { OneBotWsTransport } from './transport.ts';
 
 export const name = 'adapter-onebot';
 export const inject: string[] = ['pipeline'];
+
+/** An explicit rejection from the bridge, distinct from an unknown delivery outcome. */
+class OneBotActionRejected extends Error {}
 
 export const schema: PluginConfigSchema = {
   title: 'OneBot v11 协议适配器',
@@ -328,7 +332,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     content: ReplyContent | OutboundMessage,
     replyToMessageId?: string,
     signal: AbortSignal = sendAbort.signal,
-  ): Promise<string | undefined> => {
+  ): Promise<AdapterSendResult> => {
     const { actionTimeoutMs, pathMapping, forwardThresholdChars } = strategy;
     const mappedContent = mapDeliveryContentPaths(content, pathMapping);
     const plan = buildOneBotSendPlan({
@@ -338,6 +342,11 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       selfId,
       forwardThresholdChars,
     });
+    const files = typeof mappedContent === 'string' ? [] : (mappedContent.files ?? []);
+    const uploads = buildOneBotFileUploadRequests({ sessionId, files });
+    if (plan.requests.length === 0 && uploads.length === 0) {
+      return { notSent: files.length ? 'OneBot file was rejected' : 'Empty OneBot message' };
+    }
     let firstMessageId: string | undefined;
     for (let index = 0; index < plan.requests.length; index += 1) {
       if (index > 0) {
@@ -347,20 +356,17 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       if (signal.aborted) throw new Error('OneBot segmented send cancelled');
       const req = plan.requests[index]!;
       const result = await callAction(req.action, req.params, actionTimeoutMs, signal);
-      if (index === 0 && result && typeof result === 'object') {
+      if (result && typeof result === 'object') {
         const messageId = (result as { message_id?: unknown }).message_id;
         if (messageId !== undefined && messageId !== null && String(messageId).trim()) {
-          firstMessageId = String(messageId).trim();
-          rememberSentMessage(firstMessageId);
+          firstMessageId ??= String(messageId).trim();
+          rememberSentMessage(messageId);
         }
       }
     }
 
     // 文件：OneBot 用独立的 upload_group_file / upload_private_file 动作，
     // 不能塞进消息段（部分协议端会静默丢弃）。逐个投递，单个失败降级为 file 段。
-    const files = typeof mappedContent === 'string' ? [] : (mappedContent.files ?? []);
-    if (files.length === 0) return firstMessageId;
-    const uploads = buildOneBotFileUploadRequests({ sessionId, files });
     const isGroup = sessionId.startsWith('group:');
     const targetIdRaw = sessionId.replace(/^(group|private):/, '');
     const numericId = /^\d+$/.test(targetIdRaw) ? Number(targetIdRaw) : targetIdRaw;
@@ -370,6 +376,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
         await callAction(upload.action, upload.params, actionTimeoutMs, signal);
       } catch (err) {
         signal.throwIfAborted();
+        if (!(err instanceof OneBotActionRejected)) throw err;
         log.warn(`文件上传失败（尝试 file 段降级）: ${upload.params.name}`, err);
         const fallbackFile = String(upload.params.file ?? '');
         if (!fallbackFile) continue;
@@ -383,11 +390,12 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
           }, actionTimeoutMs, signal);
         } catch (fallbackErr) {
           signal.throwIfAborted();
-          log.warn(`文件降级发送也失败: ${upload.params.name}`, fallbackErr);
+          throw new Error('OneBot file upload and fallback failed', { cause: fallbackErr });
         }
       }
     }
-    return firstMessageId;
+    if (uploads.length < files.length) throw new Error('OneBot file was rejected');
+    return firstMessageId ? { messageId: firstMessageId } : {};
   };
 
   /** 仅按需路径调用：单次 3s 上限，由 PlatformManager/TurnRunner 再套整体预算。 */
@@ -484,11 +492,14 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       const pending = pendingActions.get(payload.echo)!;
       pendingActions.delete(payload.echo);
       clearTimeout(pending.timer);
-      if (payload.status === 'ok' || payload.retcode === 0) {
+      if (payload.status === 'ok' && payload.retcode === 0) {
         pending.resolve(payload.data);
+      } else if (payload.status === 'failed' && typeof payload.retcode === 'number'
+        && payload.retcode !== 0 && payload.retcode !== 1) {
+        const msg = String(payload.wording ?? payload.message ?? `retcode=${payload.retcode}`);
+        pending.reject(new OneBotActionRejected(`OneBot action failed: ${msg}`));
       } else {
-        const msg = String(payload.wording ?? payload.message ?? `retcode=${payload.retcode ?? 'unknown'}`);
-        pending.reject(new Error(`OneBot action failed: ${msg}`));
+        pending.reject(new Error('Unconfirmed OneBot action result'));
       }
       return;
     }
@@ -565,7 +576,8 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
         getRecord: getRecordForAsr,
         replyFn: async (content) => {
           const normalized = applyReplyQuotePolicy(content, strategy.replyWithQuote);
-          await sendReply(targetSessionId, normalized, msgId);
+          const result = await sendReply(targetSessionId, normalized, msgId);
+          if ('notSent' in result) throw new Error(result.notSent);
         },
       });
       if (unloading) return;
@@ -661,13 +673,12 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
         const signal = target.signal ? AbortSignal.any([sendAbort.signal, target.signal]) : sendAbort.signal;
         if (signal.aborted) return { notSent: 'delivery_cancelled' };
         if (!transport.isOpen) return { notSent: 'OneBot WebSocket is not connected' };
-        const messageId = await sendReply(
+        return sendReply(
           `${target.chatType}:${target.targetId}`,
           { ...content, quote: content.quote ?? strategy.replyWithQuote },
           target.replyToMessageId,
           signal,
         );
-        return messageId ? { messageId } : undefined;
       },
       callRawAction: (action, params) => callAction(action, params ?? {}),
       resolveReplyMessage: (messageId) => resolveReplyMessageById(messageId),

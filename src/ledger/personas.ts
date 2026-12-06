@@ -300,11 +300,11 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
       const rows = db.prepare(`
         SELECT id FROM atoms AS a
         WHERE scope_key = ? AND persona_id = ? AND kind = 'claim' AND visibility = 'public'
-          AND is_active = 1 AND NOT EXISTS (
+          AND is_active = 1 AND (expires_at IS NULL OR expires_at > ?) AND NOT EXISTS (
             SELECT 1 FROM links WHERE relation = 'SUPERSEDES' AND dst_id = a.id
           )
         ORDER BY seq DESC LIMIT ?
-      `).all(scope, id, count) as Array<{ id: string }>;
+      `).all(scope, id, Date.now(), count) as Array<{ id: string }>;
       return rows.map((row) => ledger().getAtom(row.id)).filter((atom): atom is AtomRecord => atom !== undefined);
     },
 

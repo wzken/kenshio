@@ -28,8 +28,13 @@ export const SAFE_SCOPE_KEY_RE = /^[A-Za-z0-9_-]+:(?:group|private):[A-Za-z0-9_.
 
 function validViewer(viewer: PrivacyViewer): boolean {
   if (!SAFE_SCOPE_KEY_RE.test(viewer.scopeKey)) return false;
-  const [network, chatType] = viewer.scopeKey.split(':', 2);
-  return viewer.network === network && viewer.chatType === chatType;
+  const first = viewer.scopeKey.indexOf(':');
+  const second = viewer.scopeKey.indexOf(':', first + 1);
+  const network = viewer.scopeKey.slice(0, first);
+  const chatType = viewer.scopeKey.slice(first + 1, second);
+  if (viewer.network !== network || viewer.chatType !== chatType) return false;
+  if (viewer.uid !== undefined && !viewer.uid.trim()) return false;
+  return true;
 }
 
 function aliasPrefix(alias?: string): string {
@@ -163,6 +168,7 @@ export function createPrivacyWall(
       if (atom.visibility === 'private') {
         return viewer.chatType === 'private' && atom.scopeKey === viewer.scopeKey;
       }
+      if (atom.visibility !== 'group_shared') return false;
       if (viewer.chatType === 'group') return atom.scopeKey === viewer.scopeKey;
       return authorizedGroupScopes(viewer, defaultTtl).includes(atom.scopeKey);
     },

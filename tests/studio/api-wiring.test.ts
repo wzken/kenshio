@@ -2,10 +2,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { hasInvalidPathEncoding, matchPath } from '../../src/studio/routes.ts';
 import {
   checkApiWiring,
   REPO_ROOT,
 } from '../../scripts/check-api-wiring.mjs';
+
+it('decodes route identifiers while preserving path segment boundaries', () => {
+  const route = '/api/resource/:id';
+  for (const id of ['例子', 'group:42', 'name with space']) {
+    const url = `/api/resource/${encodeURIComponent(id)}`;
+    expect(hasInvalidPathEncoding(url)).toBe(false);
+    expect(matchPath(route, url)).toEqual({ id });
+  }
+  expect(matchPath(route, '/api/resources/42')).toBeUndefined();
+});
 
 describe('STUDIO-06 API 接线门禁', () => {
   const cleanups: Array<() => void> = [];

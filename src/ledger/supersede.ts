@@ -29,7 +29,7 @@ import {
  * 1. 候选必须与新 Claim 同 `scope_key`、同 `visibility`、同 `subject_key` 且活跃；
  * 2. 剔除主体词、停用词与纯数字后，新旧锚点**交集非空**（`|新 ∩ 旧| >= 1`）即命中；
  *    真实更新必然引入新词，禁止使用子集判定；
- * 3. 显式 `targetAtomId` 表示调用方已完成判定，跳过锚点启发式直接更替；
+ * 3. 显式 `targetAtomId` 表示调用方已完成判定，跳过锚点启发式；目标不存在或已失效时拒绝写入；
  * 4. 命中后写入 `new -> old` 的 SUPERSEDES 边；触发器自动置 `old.is_active = 0`；
  * 5. 被更替 Claim 立即从活跃 FTS 索引删除，并从 `vec_atoms_hot` 与 `vec_atoms_cold`
  *    **双双删除**；原始向量字节归档到 `atom_embeddings`（回滚零 embedding 成本）；
@@ -67,6 +67,9 @@ interface AtomRow {
   directive_json: string | null;
   meta: string;
   is_active: number;
+  expires_at: number | null;
+  access_count: number;
+  last_access_at: number | null;
   superseded_at: number | null;
   created_at: number;
 }
@@ -131,6 +134,9 @@ function toAtomRecord(row: AtomRow): AtomRecord {
     meta: parseObject(row.meta),
     isActive: row.is_active === 1,
     ...(row.superseded_at !== null ? { supersededAt: row.superseded_at } : {}),
+    ...(row.expires_at !== null ? { expiresAt: row.expires_at } : {}),
+    accessCount: row.access_count,
+    ...(row.last_access_at !== null ? { lastAccessAt: row.last_access_at } : {}),
     createdAt: row.created_at,
   };
 }
@@ -207,8 +213,9 @@ function findSupersedeTarget(
   db: Database,
   input: SupersedeInput,
   anchors: readonly string[],
+  now: number,
 ): AtomRow | undefined {
-  if (input.targetAtomId) {
+  if (input.targetAtomId !== undefined) {
     const row = getAtomRow(db, input.targetAtomId);
     if (!row) throw new Error(`SUPERSEDES target not found: ${input.targetAtomId}`);
     if (row.kind !== 'claim') throw new Error(`SUPERSEDES target must be a claim: ${input.targetAtomId}`);
@@ -221,23 +228,32 @@ function findSupersedeTarget(
     if (row.subject_key !== input.subjectKey) {
       throw new Error(`SUPERSEDES target subject mismatch: ${input.targetAtomId}`);
     }
-    return row.is_active === 1 ? row : undefined;
+    if (row.is_active !== 1) throw new Error(`SUPERSEDES target is inactive: ${input.targetAtomId}`);
+    if (row.expires_at !== null && row.expires_at <= now) throw new Error(`SUPERSEDES target is expired: ${input.targetAtomId}`);
+    if (row.expires_at !== (input.expiresAt ?? null)) throw new Error('SUPERSEDES target expiry mismatch');
+    return row;
   }
 
+  const subjects = subjectTokens(input.subjectKey);
   const wanted = meaningfulAnchors(anchors, input.subjectKey);
   if (wanted.length === 0) return undefined;
   const wantedSet = new Set(wanted);
   const rows = db
     .prepare(
-      `SELECT * FROM atoms
+      `SELECT seq, id, anchors FROM atoms
        WHERE kind = 'claim' AND is_active = 1
+         AND (expires_at IS NULL OR expires_at > ?) AND expires_at IS ?
          AND scope_key = ? AND visibility = ? AND subject_key = ? AND persona_id IS ?
        ORDER BY seq DESC`,
     )
-    .all(input.scopeKey, input.visibility, input.subjectKey, input.personaId ?? null) as AtomRow[];
+    .all(now, input.expiresAt ?? null, input.scopeKey, input.visibility, input.subjectKey, input.personaId ?? null) as Array<{ seq: number; id: string; anchors: string }>;
   for (const row of rows) {
-    const existing = meaningfulAnchors(row.anchors.split(/\s+/).filter(Boolean), input.subjectKey);
-    if (existing.some((token) => wantedSet.has(token))) return row;
+    if (!row.anchors) continue;
+    for (const raw of row.anchors.split(/\s+/)) {
+      const token = normalizeToken(raw);
+      if (!token || /^\d+$/.test(token) || ANCHOR_STOPWORDS.has(token) || subjects.has(token)) continue;
+      if (wantedSet.has(token)) return getAtomRow(db, row.id);
+    }
   }
   return undefined;
 }
@@ -294,11 +310,16 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
     const anchors = normalizeAnchors(input);
     const createdAt = input.createdAt ?? Date.now();
     const claimId = input.newClaimId ?? `claim-${randomUUID()}`;
-    const target = findSupersedeTarget(db, input, anchors);
+    if (input.targetAtomIds !== undefined && (input.targetAtomId !== undefined || input.targetAtomIds.length === 0 || new Set(input.targetAtomIds).size !== input.targetAtomIds.length)) {
+      throw new Error('SUPERSEDES requires distinct explicit target IDs');
+    }
+    const targets = input.targetAtomIds === undefined
+      ? [findSupersedeTarget(db, input, anchors, createdAt)].filter((target): target is AtomRow => target !== undefined)
+      : input.targetAtomIds.map((targetAtomId) => findSupersedeTarget(db, { ...input, targetAtomId }, anchors, createdAt)!);
 
     db.prepare(
-      `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id)
-       VALUES (?, 'claim', ?, ?, ?, ?, ?, '{}', ?, ?)`,
+      `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id, expires_at)
+       VALUES (?, 'claim', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       claimId,
       input.scopeKey,
@@ -306,13 +327,15 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
       input.content,
       input.subjectKey,
       anchors.join(' '),
+      JSON.stringify(input.meta ?? {}),
       createdAt,
       input.personaId ?? null,
+      input.expiresAt ?? null,
     );
 
     const edges: LinkRecord[] = [];
-    let superseded: AtomRecord[] = [];
-    if (target) {
+    const superseded: AtomRecord[] = [];
+    for (const target of targets) {
       removeAtomFts(db, target.seq);
       archiveAtomVector(db, target.seq);
       edges.push(
@@ -327,7 +350,7 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
         }),
       );
       const refreshed = getAtomRow(db, target.id);
-      superseded = refreshed ? [toAtomRecord(refreshed)] : [];
+      if (refreshed) superseded.push(toAtomRecord(refreshed));
     }
 
     for (const sourceId of input.sourceAtomIds ?? []) {
@@ -370,7 +393,7 @@ export function rollbackSupersede(db: Database, edgeSeq: number): SupersedeRollb
     }
 
     const refreshed = getAtomRow(db, target.id);
-    if (refreshed?.is_active !== 1) {
+    if (refreshed?.is_active !== 1 || (refreshed.expires_at !== null && refreshed.expires_at <= Date.now())) {
       return {
         edgeSeq,
         restored: true,

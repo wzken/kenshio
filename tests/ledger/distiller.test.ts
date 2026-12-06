@@ -25,7 +25,7 @@ import {
  * WM-04：单一云端 Distiller。
  *
  * - 绑定 `distill` 角色与持久化 UTC 日预算；超预算 fail-closed；
- * - 一次产出 Claim + RELATES + SUPERSEDES（DERIVED_FROM 证据链）并低频刷新 core_blocks；
+ * - 一次产出 Claim + RELATES + SUPERSEDES（DERIVED_FROM 证据链），核心块由显式操作管理；
  * - 非合法 JSON 绝不推进游标，写指数退避。
  */
 const NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
@@ -100,7 +100,6 @@ describe('WM-04 单一云端 Distiller', () => {
       batchSize: 10,
       model: { uid: 'cloud-distill' },
       backoffBaseMs: 1000,
-      coreBlockRefreshMs: 60_000,
       ...overrides,
     });
     return {
@@ -144,7 +143,7 @@ describe('WM-04 单一云端 Distiller', () => {
     llm.response = JSON.stringify({
       claims: [
         {
-          content: '用户喜欢拿铁',
+          ref: 'new:1', content: '用户喜欢拿铁',
           subjectKey: 'user:u1:drink',
           category: 'preference',
           confidence: 0.95,
@@ -215,7 +214,7 @@ describe('WM-04 单一云端 Distiller', () => {
     seedUtterance(db, 'u-test', '1');
     llm.response = JSON.stringify({
       claims: [{
-        content: '用户长期偏好无糖拿铁',
+        ref: 'new:2', content: '用户长期偏好无糖拿铁',
         subjectKey: 'user:u1:drink',
         category: 'preference',
         confidence: 0.92,
@@ -268,31 +267,53 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(prompt).toContain(`[${botSeq}] 2026-01-03 [Bot] 好的，我会继续跟进这个项目`);
   });
 
+  it('anchors Chinese relative time in the message timezone and keeps only unexpired temporary facts', async () => {
+    const { db, llm, distiller, setNow } = setup({ timezone: 'Asia/Shanghai', dailyTokenBudget: 10_000 });
+    const timestamp = Date.UTC(2026, 0, 4, 17, 0);
+    const expiresAt = Date.UTC(2026, 0, 6, 16, 0);
+    setNow(timestamp);
+    const source = seedUtterance(db, 'u-local', '明天在上海出差，下周回来', timestamp);
+    const draft = { ref: 'new:1', content: '明天在上海出差', subjectKey: 'trip', category: 'temporary', confidence: 0.9, sourceSeqs: [source], expiresAt };
+    llm.response = JSON.stringify({ claims: [draft, { ...draft, ref: 'new:2', subjectKey: 'expired', expiresAt: timestamp }, { ...draft, ref: 'new:3', subjectKey: 'no-expiry', expiresAt: undefined }] });
+    const result = await distiller.distill(SCOPE as ScopeKey);
+    expect(result.claims).toBe(1);
+    const prompt = String(llm.calls[0]!.messages[1]!.content);
+    expect(prompt).toContain('2026-01-05 [用户]');
+    expect(prompt).toContain('2026-01-06在上海出差，2026-01-12至2026-01-18回来');
+    expect(db.prepare("SELECT content, expires_at, is_active FROM atoms WHERE kind = 'claim'").all()).toEqual([{ content: '2026-01-06在上海出差', expires_at: expiresAt, is_active: 1 }]);
+    setNow(expiresAt);
+    const later = seedUtterance(db, 'u-later', '在上海出差安排', expiresAt);
+    llm.response = JSON.stringify({ claims: [{ ...draft, sourceSeqs: [later], expiresAt: expiresAt + DAY, content: '明天在上海出差' }] });
+    expect((await distiller.distill(SCOPE as ScopeKey)).claims).toBe(1);
+    expect(String(llm.calls[1]!.messages[1]!.content)).not.toContain('已有相关活跃事实');
+    expect(db.prepare("SELECT content FROM atoms WHERE kind = 'claim' ORDER BY seq").all()).toEqual([{ content: '2026-01-06在上海出差' }, { content: '2026-01-08在上海出差' }]);
+  });
+
   it('WM-04: 低置信与规范化重复 claim 跳过写入，高价值事实正常落库', async () => {
     const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
     seedUtterance(db, 'u-fact', '用户长期偏好喝无糖拿铁');
     llm.response = JSON.stringify({
       claims: [
         {
-          content: '用户长期偏好无糖拿铁',
+          ref: 'new:3', content: '用户长期偏好无糖拿铁',
           subjectKey: 'user:u1:drink',
           category: 'preference',
           confidence: 0.95,
         },
         {
-          content: '  用户长期偏好无糖拿铁  ',
+          ref: 'new:4', content: '  用户长期偏好无糖拿铁  ',
           subjectKey: 'user:u1:drink',
           category: 'preference',
           confidence: 0.99,
         },
         {
-          content: '这条只是临时情绪',
+          ref: 'new:5', content: '这条只是临时情绪',
           subjectKey: 'mood',
           category: 'preference',
           confidence: 0.4,
         },
         {
-          content: '你好',
+          ref: 'new:6', content: '你好',
           subjectKey: 'greeting',
           category: 'preference',
           confidence: 0.99,
@@ -311,22 +332,26 @@ describe('WM-04 单一云端 Distiller', () => {
     }]);
   });
 
-  it('WM-04: 产出 RELATES 图谱与 core_blocks 低频刷新', async () => {
+  it('WM-04: 产出 RELATES 图谱并忽略模型提供的 core_blocks', async () => {
     const { db, llm, distiller } = setup();
     seedUtterance(db, 'u-a', '群里在聊咖啡');
     seedUtterance(db, 'u-b', '群里又聊到拿铁');
     llm.response = JSON.stringify({
-      relations: [{ srcAtomId: 'u-a', dstAtomId: 'u-b', evidence: '同群话题' }],
+      claims: [
+        { ref: 'new:1', content: '用户长期喝咖啡', subjectKey: 'coffee', category: 'preference', confidence: 0.9 },
+        { ref: 'new:2', content: '用户长期喝拿铁', subjectKey: 'latte', category: 'preference', confidence: 0.9 },
+      ],
+      relations: [{ srcRef: 'new:1', dstRef: 'new:2', evidence: '同群话题' }],
       coreBlocks: [{ key: 'group:100:summary', label: '群概况', content: '最近在聊咖啡' }],
     });
 
     const result = await distiller.distill(SCOPE as ScopeKey);
     expect(result.ok).toBe(true);
     expect(result.relations).toBe(1);
-    expect(result.coreBlocks).toBe(1);
+    expect(result).not.toHaveProperty('coreBlocks');
     expect(
       db
-        .prepare("SELECT 1 AS hit FROM links WHERE relation = 'RELATES' AND src_id = 'u-a' AND dst_id = 'u-b'")
+        .prepare("SELECT 1 AS hit FROM links l JOIN atoms a ON a.id = l.src_id JOIN atoms b ON b.id = l.dst_id WHERE l.relation = 'RELATES' AND a.subject_key = 'coffee' AND b.subject_key = 'latte'")
         .get(),
     ).toBeTruthy();
     expect(
@@ -334,7 +359,7 @@ describe('WM-04 单一云端 Distiller', () => {
         SCOPE,
         'group:100:summary',
       ),
-    ).toMatchObject({ content: '最近在聊咖啡' });
+    ).toBeUndefined();
   });
 
   it('WM-04: SUPERSEDES 产出复用确定性更替并保留证据链', async () => {
@@ -346,17 +371,12 @@ describe('WM-04 单一云端 Distiller', () => {
       subjectKey: 'drink',
       anchors: ['拿铁'],
     });
-    const source = seedUtterance(db, 'u-evidence', '用户说改喝美式了');
+    indexAtomFts(db, { seq: 1, content: '用户喜欢拿铁' });
+    const source = seedUtterance(db, 'u-evidence', '用户说不喜欢拿铁了，现在改喝美式了');
     llm.response = JSON.stringify({
-      supersedes: [
-        {
-          content: '用户现在喜欢美式',
-          subjectKey: 'drink',
-          anchors: ['拿铁', '美式'],
-          targetAtomId: 'old-claim',
-          sourceSeqs: [source],
-        },
-      ],
+      claims: [{ ref: 'new:1', content: '用户现在喜欢美式', subjectKey: 'drink', category: 'correction', confidence: 0.95,
+        anchors: ['拿铁', '美式'], sourceSeqs: [source] }],
+      supersedes: [{ srcRef: 'new:1', targetAtomId: 'old-claim' }],
     });
 
     const result = await distiller.distill(SCOPE as ScopeKey);
@@ -477,48 +497,51 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(llm.calls).toHaveLength(0);
   });
 
-  it('WM-04: core_blocks 低频刷新，未到期不覆盖', async () => {
-    const { db, llm, distiller, advance } = setup({ dailyTokenBudget: 10_000 });
+  it.each(['valid', 'invalid', 'failure'])('cancels a non-cooperative LLM and discards late %s results without any ledger write', async (outcome) => {
+    const controller = new AbortController();
+    const { db, llm, distiller } = setup({ signal: controller.signal });
+    seedUtterance(db, 'cancel-source', '用户长期喜欢喝拿铁');
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    llm.gate = new Promise<void>((done, fail) => { resolve = done; reject = fail; });
+    llm.response = outcome === 'invalid' ? 'broken JSON' : JSON.stringify({
+      claims: [{ ref: 'new:8', content: '喜欢拿铁', subjectKey: 'drink', category: 'preference', confidence: 0.9 }],
+    });
+    const pending = distiller.distill(SCOPE as ScopeKey);
+    expect(llm.calls[0]?.signal).toBe(controller.signal);
+    controller.abort(new Error('plugin unloaded'));
+    await expect(pending).rejects.toThrow('plugin unloaded');
+    const snapshot = () => JSON.stringify({
+      atoms: db.prepare('SELECT * FROM atoms').all(),
+      cursor: db.prepare('SELECT * FROM distill_cursor').all(),
+      budget: db.prepare('SELECT * FROM distill_budget').all(),
+      backoff: db.prepare('SELECT * FROM distill_backoff').all(),
+    });
+    const before = snapshot();
+    if (outcome === 'failure') reject(new Error('late upstream failure'));
+    else resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(snapshot()).toBe(before);
+    await expect(distiller.distill(SCOPE as ScopeKey)).rejects.toThrow('plugin unloaded');
+  });
+
+  it('WM-04: 蒸馏保留显式管理的核心块和 revision', async () => {
+    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
+    insertCoreBlock(db, { scopeKey: SCOPE, key: 'summary', label: '概况', content: '手动设定' });
     seedUtterance(db, 'u-1', '第一轮长期项目记录');
-    llm.response = JSON.stringify({
-      coreBlocks: [{ key: 'group:100:summary', label: '群概况', content: '第一版概况' }],
-    });
+    llm.response = JSON.stringify({ coreBlocks: [{ key: 'summary', label: '概况', content: '自动覆盖' }] });
     await distiller.distill(SCOPE as ScopeKey);
-    expect(
-      (db.prepare('SELECT content FROM core_blocks WHERE key = ?').get('group:100:summary') as {
-        content: string;
-      }).content,
-    ).toBe('第一版概况');
-
-    seedUtterance(db, 'u-2', '第二轮长期项目记录');
-    llm.response = JSON.stringify({
-      coreBlocks: [{ key: 'group:100:summary', label: '群概况', content: '第二版概况' }],
-    });
-    await distiller.distill(SCOPE as ScopeKey);
-    expect(
-      (db.prepare('SELECT content FROM core_blocks WHERE key = ?').get('group:100:summary') as {
-        content: string;
-      }).content,
-    ).toBe('第一版概况');
-
-    advance(60_000);
-    seedUtterance(db, 'u-3', '第三轮长期项目记录');
-    llm.response = JSON.stringify({
-      coreBlocks: [{ key: 'group:100:summary', label: '群概况', content: '第三版概况' }],
-    });
-    await distiller.distill(SCOPE as ScopeKey);
-    expect(
-      (db.prepare('SELECT content FROM core_blocks WHERE key = ?').get('group:100:summary') as {
-        content: string;
-      }).content,
-    ).toBe('第三版概况');
+    expect(db.prepare('SELECT content, revision FROM core_blocks WHERE key = ?').get('summary'))
+      .toMatchObject({ content: '手动设定', revision: 1 });
+    expect(db.prepare("SELECT key FROM ledger_meta WHERE key LIKE 'distill:core-refresh:%'").all()).toEqual([]);
   });
 
   it('WM-04: 非法 scopeKey fail-closed（拒绝写入，绝不落成 public）', async () => {
     const { db, llm, distiller } = setup();
     seedUtterance(db, 'u-bad-scope', '用户说喜欢拿铁');
     llm.response = JSON.stringify({
-      claims: [{ content: '用户喜欢拿铁', subjectKey: 'drink' }],
+      claims: [{ ref: 'new:9', content: '用户喜欢拿铁', subjectKey: 'drink' }],
       relations: [],
       supersedes: [],
       coreBlocks: [],
@@ -539,7 +562,7 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(publicRows).toBe(0);
   });
 
-  it('WM-04: LLM 注入的 coreBlocks.visibility 被忽略，强制使用 scope 可见性', async () => {
+  it('WM-04: LLM 注入的 coreBlocks 不产生持久写入', async () => {
     const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
     seedUtterance(db, 'u-private', '私聊秘密', NOW, PRIVATE_SCOPE, 'private');
     llm.response = JSON.stringify({
@@ -559,91 +582,120 @@ describe('WM-04 单一云端 Distiller', () => {
       db
         .prepare('SELECT visibility FROM core_blocks WHERE scope_key = ? AND key = ?')
         .get(PRIVATE_SCOPE, 'private-profile'),
-    ).toMatchObject({ visibility: 'private' });
+    ).toBeUndefined();
   });
 
-  it('WM-04: 跨 scope 证据与关系被过滤，坏 SUPERSEDES 目标只跳过该条', async () => {
-    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
-    const ownSource = seedUtterance(db, 'u-own', '本群事实');
-    const foreignSource = seedUtterance(db, 'u-foreign', '别的群事实', NOW, OTHER_SCOPE);
-    seedAtom(db, {
-      id: 'old-own',
-      kind: 'claim',
-      scopeKey: SCOPE,
-      visibility: 'group_shared',
-      content: '用户喜欢拿铁',
-      subjectKey: 'drink',
-      anchors: ['拿铁'],
-    });
-    seedAtom(db, {
-      id: 'old-foreign',
-      kind: 'claim',
-      scopeKey: OTHER_SCOPE,
-      visibility: 'group_shared',
-      content: '别的群用户喜欢拿铁',
-      subjectKey: 'drink',
-      anchors: ['拿铁'],
-    });
+  it('accepts only prompt-visible active claims and batch evidence in exact write partition', async () => {
+    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000, batchSize: 1 });
+    const ownSource = seedUtterance(db, 'u-own', '用户咖啡喜好改喝美式');
+    const later = seedUtterance(db, 'u-later', '咖啡话题后续');
+    const foreignSource = seedUtterance(db, 'u-foreign', '咖啡', NOW, OTHER_SCOPE);
+    for (const [id, scopeKey, visibility, personaId, content] of [
+      ['old-own', SCOPE, 'group_shared', undefined, '咖啡喜好拿铁'],
+      ['other-own', SCOPE, 'group_shared', undefined, '咖啡饮用习惯'],
+      ['unseen-own', SCOPE, 'group_shared', undefined, '编程语言'],
+      ['old-foreign', OTHER_SCOPE, 'group_shared', undefined, '咖啡喜好拿铁'],
+      ['private', SCOPE, 'private', undefined, '咖啡机型号'],
+      ['public', SCOPE, 'public', undefined, '咖啡机型号'],
+      ['persona', SCOPE, 'group_shared', 'b', '咖啡机型号'],
+    ] as const) {
+      const seq = seedAtom(db, { id, scopeKey, visibility, ...(personaId ? { personaId } : {}), kind: 'claim', content, subjectKey: 'drink' });
+      indexAtomFts(db, { seq, content });
+    }
+    const foreignVisibility = seedUtterance(db, 'u-secret', '咖啡隐私内容', NOW, SCOPE, 'private');
     llm.response = JSON.stringify({
       claims: [
-        {
-          content: '用户喜欢美式',
-          subjectKey: 'drink',
-          category: 'preference',
-          confidence: 0.9,
-          sourceSeqs: [foreignSource, ownSource],
-        },
+        { ref: 'new:1', content: '用户现在喜欢美式', subjectKey: 'drink', category: 'correction', confidence: 0.9,
+          sourceSeqs: [ownSource, later, foreignSource, foreignVisibility] },
+        { ref: 'new:2', content: '错误更替', subjectKey: 'drink', category: 'correction', confidence: 0.9 },
       ],
       relations: [
-        { srcAtomId: 'old-foreign', dstAtomId: 'old-own', evidence: 'cross-scope' },
-        { srcAtomId: 'old-own', dstAtomId: 'u-own', evidence: 'same-scope' },
+        { srcRef: 'new:1', dstRef: 'other-own' },
+        { srcRef: 'new:1', dstRef: 'old-foreign' },
+        { srcRef: 'new:1', dstRef: 'unseen-own' },
+        { srcRef: 'new:1', dstRef: 'old-own' },
+        { srcRef: 'new:2', dstRef: 'other-own' },
       ],
       supersedes: [
-        {
-          content: '跨群更替',
-          subjectKey: 'drink',
-          targetAtomId: 'old-foreign',
-          anchors: ['拿铁'],
-        },
-        {
-          content: '用户现在喜欢美式',
-          subjectKey: 'drink',
-          targetAtomId: 'old-own',
-          anchors: ['拿铁'],
-          sourceSeqs: [ownSource, foreignSource],
-        },
+        { srcRef: 'new:1', targetAtomId: 'old-own' },
+        { srcRef: 'new:2', targetAtomId: 'unseen-own' },
       ],
     });
-
     const result = await distiller.distill(SCOPE as ScopeKey);
-    expect(result.ok).toBe(true);
-    expect(result.cursor).toBe(ownSource);
-    expect(result.claims).toBe(1);
-    expect(result.relations).toBe(1);
-    expect(result.supersedes).toBe(1);
+    expect(result).toMatchObject({ ok: true, cursor: ownSource, claims: 1, relations: 1, supersedes: 1 });
+    const prompt = String(llm.calls[0]?.messages[1]?.content);
+    expect(prompt).toContain('old-own');
+    expect(prompt).toContain('other-own');
+    for (const id of ['unseen-own', 'old-foreign', 'private', 'public', 'persona', '咖啡隐私内容']) expect(prompt).not.toContain(id);
+    const claim = db.prepare("SELECT id, meta FROM atoms WHERE content = '用户现在喜欢美式'").get() as { id: string; meta: string };
+    expect(JSON.parse(claim.meta)).toMatchObject({ distilled: true, category: 'correction', confidence: 0.9 });
+    expect(db.prepare("SELECT dst_id FROM links WHERE src_id = ? AND relation = 'DERIVED_FROM'").all(claim.id)).toEqual([{ dst_id: 'u-own' }]);
+    expect(db.prepare("SELECT dst_id FROM links WHERE src_id = ? AND relation = 'RELATES'").all(claim.id)).toEqual([{ dst_id: 'other-own' }]);
+    expect(db.prepare("SELECT is_active FROM atoms WHERE id = 'old-own'").get()).toEqual({ is_active: 0 });
+    expect(db.prepare("SELECT is_active FROM atoms WHERE id = 'unseen-own'").get()).toEqual({ is_active: 1 });
+    expect(db.prepare("SELECT id FROM atoms WHERE content = '错误更替'").get()).toBeUndefined();
+  });
 
-    const claim = db
-      .prepare("SELECT id FROM atoms WHERE scope_key = ? AND kind = 'claim' AND content = '用户喜欢美式'")
-      .get(SCOPE) as { id: string };
-    const evidence = db
-      .prepare("SELECT dst_id FROM links WHERE src_id = ? AND relation = 'DERIVED_FROM'")
-      .all(claim.id) as Array<{ dst_id: string }>;
-    expect(evidence.map((row) => row.dst_id)).toEqual(['u-own']);
-    expect(
-      db
-        .prepare("SELECT 1 AS hit FROM links WHERE src_id = 'old-foreign' OR dst_id = 'old-foreign'")
-        .get(),
-    ).toBeUndefined();
-    expect(
-      (db.prepare('SELECT is_active FROM atoms WHERE id = ?').get('old-foreign') as {
-        is_active: number;
-      }).is_active,
-    ).toBe(1);
-    expect(
-      (db.prepare('SELECT is_active FROM atoms WHERE id = ?').get('old-own') as {
-        is_active: number;
-      }).is_active,
-    ).toBe(0);
+  it('allows a historical fact to become active again via a new superseding claim', async () => {
+    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
+    const first = seedAtom(db, { id: 'historical', kind: 'claim', content: '咖啡喜好拿铁', subjectKey: 'drink' });
+    indexAtomFts(db, { seq: first, content: '咖啡喜好拿铁' });
+    const source = seedUtterance(db, 'u-change', '咖啡喜好从拿铁改成美式');
+    llm.response = JSON.stringify({
+      claims: [{ ref: 'new:1', content: '咖啡喜好美式', subjectKey: 'drink', category: 'correction', confidence: 0.9, sourceSeqs: [source] }],
+      supersedes: [{ srcRef: 'new:1', targetAtomId: 'historical' }],
+    });
+    expect(await distiller.distill(SCOPE)).toMatchObject({ ok: true, claims: 1, supersedes: 1 });
+    const current = db.prepare("SELECT id FROM atoms WHERE content = '咖啡喜好美式'").get() as { id: string };
+    const later = seedUtterance(db, 'u-revert', '咖啡喜好从美式改回拿铁');
+    llm.response = JSON.stringify({
+      claims: [{ ref: 'new:1', content: '咖啡喜好拿铁', subjectKey: 'drink', category: 'correction', confidence: 0.9, sourceSeqs: [later] }],
+      supersedes: [{ srcRef: 'new:1', targetAtomId: current.id }],
+    });
+    expect(await distiller.distill(SCOPE)).toMatchObject({ ok: true, claims: 1, supersedes: 1 });
+    expect(db.prepare("SELECT content, is_active FROM atoms WHERE kind = 'claim' ORDER BY seq").all()).toEqual([
+      { content: '咖啡喜好拿铁', is_active: 0 },
+      { content: '咖啡喜好美式', is_active: 0 },
+      { content: '咖啡喜好拿铁', is_active: 1 },
+    ]);
+  });
+
+  it('discards a stale replacement after the model was given an active target', async () => {
+    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
+    const seq = seedAtom(db, { id: 'stale', kind: 'claim', content: '咖啡喜好拿铁', subjectKey: 'drink' });
+    indexAtomFts(db, { seq, content: '咖啡喜好拿铁' });
+    seedUtterance(db, 'u-new', '咖啡喜好改成美式');
+    let release!: () => void;
+    llm.gate = new Promise<void>((resolve) => { release = resolve; });
+    llm.response = JSON.stringify({
+      claims: [{ ref: 'new:1', content: '咖啡喜好美式', subjectKey: 'drink', category: 'correction', confidence: 0.9 }],
+      supersedes: [{ srcRef: 'new:1', targetAtomId: 'stale' }],
+    });
+    const pending = distiller.distill(SCOPE);
+    expect(llm.calls[0]?.messages[1]?.content).toContain('stale');
+    db.prepare('UPDATE atoms SET is_active = 0 WHERE id = ?').run('stale');
+    release();
+    expect(await pending).toMatchObject({ ok: true, claims: 0, supersedes: 0 });
+    expect(db.prepare("SELECT id FROM atoms WHERE kind = 'claim'").all()).toEqual([{ id: 'stale' }]);
+  });
+
+  it('limits prompt candidates and rejects ids outside the retrieved set', async () => {
+    const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
+    for (let i = 0; i < 25; i += 1) {
+      const id = `candidate-${i}`;
+      const content = 'coffee preference';
+      const seq = seedAtom(db, { id, content, kind: 'claim', subjectKey: 'drink' });
+      indexAtomFts(db, { seq, content });
+    }
+    seedUtterance(db, 'u-coffee', 'coffee preference changed');
+    llm.response = JSON.stringify({
+      claims: [{ ref: 'new:1', content: 'coffee changed', subjectKey: 'drink', category: 'correction', confidence: 0.9 }],
+      supersedes: [{ srcRef: 'new:1', targetAtomId: 'candidate-0' }],
+    });
+    expect(await distiller.distill(SCOPE)).toMatchObject({ ok: true, claims: 0, supersedes: 0 });
+    const prompt = String(llm.calls[0]?.messages[1]?.content);
+    expect(prompt.match(/"id":"candidate-/g)).toHaveLength(20);
+    expect(prompt).not.toContain('candidate-0');
   });
 
   it('WM-04: 同 scope 并发蒸馏只允许一个在途任务', async () => {
@@ -692,8 +744,8 @@ describe('WM-04 单一云端 Distiller', () => {
     llm.completionTokens = Number.POSITIVE_INFINITY;
     llm.response = JSON.stringify({
       claims: [
-        { content: '低置信', subjectKey: 'confidence-low', category: 'preference', confidence: -2 },
-        { content: '高置信', subjectKey: 'confidence-high', category: 'preference', confidence: 7 },
+        { ref: 'new:13', content: '低置信', subjectKey: 'confidence-low', category: 'preference', confidence: -2 },
+        { ref: 'new:14', content: '高置信', subjectKey: 'confidence-high', category: 'preference', confidence: 7 },
       ],
     });
 
@@ -709,7 +761,7 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(JSON.parse(rows[0]!.meta)).toMatchObject({ category: 'preference', confidence: 1 });
   });
 
-  it('distills every brain separately and isolates cursors, core refresh, links and supersede targets', async () => {
+  it('distills every brain separately and isolates cursors, links and supersede targets', async () => {
     const { db, llm, distiller } = setup({ dailyTokenBudget: 10_000 });
     const shared = seedAtom(db, {
       id: 'shared-source',
@@ -734,18 +786,17 @@ describe('WM-04 单一云端 Distiller', () => {
     seedAtom(db, { id: 'b-claim', kind: 'claim', subjectKey: 'drink', anchors: ['咖啡'], personaId: 'b' });
     llm.response = JSON.stringify({
       claims: [{
-        content: '蒸馏结果',
+        ref: 'new:15', content: '蒸馏结果',
         subjectKey: 'summary',
         category: 'project_fact',
         confidence: 0.9,
         sourceSeqs: [shared, own, foreign],
       }],
       coreBlocks: [{ key: 'summary', label: '概况', content: '当前角色概况' }],
-      relations: [{ srcAtomId: 'a-source', dstAtomId: 'b-source' }],
-      supersedes: [{ content: '禁止跨角色更替', subjectKey: 'drink', targetAtomId: 'b-claim' }],
+      relations: [{ srcRef: 'a-source', dstRef: 'b-source' }],
     });
     const result = await distiller.distill(SCOPE);
-    expect(result).toMatchObject({ ok: true, processed: 3, claims: 3, coreBlocks: 3, relations: 0, supersedes: 1 });
+    expect(result).toMatchObject({ ok: true, processed: 3, claims: 3, relations: 0, supersedes: 0 });
     expect(llm.calls.map((call) => call.messages[1]?.content)).toEqual([
       `[${shared}] 2026-01-01 [用户] 共享发言`,
       `[${own}] 2026-01-01 [用户] 角色甲发言`,
@@ -759,7 +810,7 @@ describe('WM-04 单一云端 Distiller', () => {
         .toEqual([{ dst_id: source }]);
     }
     expect(db.prepare('SELECT persona_id, revision FROM core_blocks ORDER BY persona_id').all())
-      .toEqual([{ persona_id: null, revision: 1 }, { persona_id: 'a', revision: 1 }, { persona_id: 'b', revision: 1 }]);
+      .toEqual([]);
     expect(db.prepare('SELECT COUNT(*) AS n FROM distill_cursor').get()).toEqual({ n: 3 });
     expect((await distiller.distill(SCOPE)).skipped).toBe('empty');
     expect(llm.calls).toHaveLength(3);

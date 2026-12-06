@@ -1,6 +1,6 @@
 import type { Database } from 'better-sqlite3';
 import type {
-  PersonaContext,
+  PrivacyClause,
   PrivacyViewer,
   RecallDebug,
   RecallFunnel,
@@ -18,7 +18,7 @@ import { readVectorIndexMarker } from './indexes.ts';
 import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
 
 /**
- * 本地四路同源召回：FTS5 + 热/冷 vec0 + DAG 1 跳 RELATES + 别名扩展，RRF 融合。
+ * 本地召回：FTS5 + 热/冷 vec0 + 加权双跳 RELATES + 别名扩展，RRF 融合与 MMR 去冗余。
  * 所有路径统一过 PrivacyWall、剔除失效 Claim、按字符预算封顶，并产出 Studio 漏斗。
  */
 
@@ -47,6 +47,44 @@ interface PathResult {
 interface AliasExpansion {
   uids: Set<string>;
   aliases: string[];
+}
+
+interface ScoredAtom {
+  score: number;
+  paths: Set<RecallPath>;
+  row: AtomRow;
+}
+
+function diversify(ordered: Array<[number, ScoredAtom]>, limit: number): Array<[number, ScoredAtom]> {
+  if (ordered.length < 2) return ordered;
+  const maxScore = Math.max(Number.EPSILON, ordered[0]![1].score);
+  const remaining = ordered.map((entry) => ({
+    entry,
+    tokens: topicTokens(`${entry[1].row.content}\n${entry[1].row.enriched_text ?? ''}`, false),
+    redundancy: 0,
+  }));
+  const selected: Array<[number, ScoredAtom]> = [];
+  while (remaining.length > 0 && selected.length < limit) {
+    let best = 0;
+    let bestScore = -Infinity;
+    for (let i = 0; i < remaining.length; i += 1) {
+      const item = remaining[i]!;
+      const score = 0.75 * item.entry[1].score / maxScore - 0.25 * item.redundancy;
+      if (score > bestScore) {
+        best = i;
+        bestScore = score;
+      }
+    }
+    const chosen = remaining.splice(best, 1)[0]!;
+    selected.push(chosen.entry);
+    for (const item of remaining) {
+      let intersection = 0;
+      for (const token of chosen.tokens) if (item.tokens.has(token)) intersection += 1;
+      const union = chosen.tokens.size + item.tokens.size - intersection;
+      if (union > 0) item.redundancy = Math.max(item.redundancy, intersection / union);
+    }
+  }
+  return selected;
 }
 
 function tableExists(db: Database, name: string): boolean {
@@ -103,9 +141,9 @@ function stripAuthorPrefix(text: string): string {
   return match && match[2] ? match[2] : value;
 }
 
-function topicTokens(text: string): Set<string> {
+function topicTokens(text: string, stripAuthor = true): Set<string> {
   const tokens = new Set<string>();
-  const stripped = stripAuthorPrefix(text).toLowerCase();
+  const stripped = (stripAuthor ? stripAuthorPrefix(text) : text).toLowerCase();
   for (const word of stripped.split(/[^0-9a-zA-Z\u4e00-\u9fa5]+/)) {
     if (word) tokens.add(word);
   }
@@ -166,60 +204,63 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     ...options.weights,
   };
 
-  function hydrate(
-    viewer: PrivacyViewer,
+  interface HydrateCache {
+    checked: Set<number>;
+    allowedBySeq: Map<number, AtomRow>;
+    supersededIds: Set<string>;
+  }
+
+  function prefetchHydrate(
+    clause: PrivacyClause,
     seqs: readonly number[],
-    personaContext?: PersonaContext,
-  ): { rows: AtomRow[]; candidates: number; allowed: number; supersededDropped: number } {
-    const ids = uniqueNumbers(seqs);
-    if (ids.length === 0) return { rows: [], candidates: 0, allowed: 0, supersededDropped: 0 };
-    const clause = privacy.clause(viewer, 'a', { personaContext });
+    cache: HydrateCache,
+  ): void {
+    const missing = uniqueNumbers(seqs).filter((seq) => !cache.checked.has(seq));
+    if (missing.length === 0) return;
+    for (const seq of missing) cache.checked.add(seq);
+
     const rows = db
       .prepare(
         `SELECT a.seq, a.id, a.scope_key, a.visibility, a.content, a.enriched_text, a.is_active,
                 a.author_id, a.created_at
-         FROM atoms a WHERE a.seq IN (${placeholders(ids.length)}) AND ${clause.sql}`,
+         FROM atoms a WHERE a.seq IN (${placeholders(missing.length)}) AND ${clause.sql}`,
       )
-      .all(...ids, ...clause.params) as AtomRow[];
-    const bySeq = new Map(rows.map((row) => [row.seq, row]));
-    const allowedRows = ids.map((seq) => bySeq.get(seq)).filter((row): row is AtomRow => Boolean(row));
+      .all(...missing, ...clause.params) as AtomRow[];
 
-    const atomIds = allowedRows.map((row) => row.id);
-    const superseded = new Set<string>();
+    const atomIds: string[] = [];
+    for (const row of rows) {
+      cache.allowedBySeq.set(row.seq, row);
+      atomIds.push(row.id);
+    }
     if (atomIds.length > 0) {
       const edges = db
         .prepare(
           `SELECT dst_id FROM links WHERE relation = 'SUPERSEDES' AND dst_id IN (${placeholders(atomIds.length)})`,
         )
         .all(...atomIds) as Array<{ dst_id: string }>;
-      for (const edge of edges) superseded.add(edge.dst_id);
+      for (const edge of edges) cache.supersededIds.add(edge.dst_id);
     }
+  }
 
-    const kept = allowedRows.filter((row) => row.is_active === 1 && !superseded.has(row.id));
+  function pathResultFromCache(
+    path: RecallPath,
+    seqs: readonly number[],
+    cache: HydrateCache,
+    elapsedMs: number,
+  ): PathResult {
+    const ids = uniqueNumbers(seqs);
+    const allowedRows = ids
+      .map((seq) => cache.allowedBySeq.get(seq))
+      .filter((row): row is AtomRow => Boolean(row));
+    const kept = allowedRows.filter((row) => row.is_active === 1 && !cache.supersededIds.has(row.id));
     return {
+      path,
+      ids: kept.map((row) => row.seq),
       rows: kept,
       candidates: ids.length,
       allowed: allowedRows.length,
       supersededDropped: allowedRows.length - kept.length,
-    };
-  }
-
-  function pathResult(
-    path: RecallPath,
-    viewer: PrivacyViewer,
-    seqs: readonly number[],
-    startedAt: number,
-    personaContext?: PersonaContext,
-  ): PathResult {
-    const hydrated = hydrate(viewer, seqs, personaContext);
-    return {
-      path,
-      ids: hydrated.rows.map((row) => row.seq),
-      rows: hydrated.rows,
-      candidates: hydrated.candidates,
-      allowed: hydrated.allowed,
-      supersededDropped: hydrated.supersededDropped,
-      ms: Math.max(0, Number((performance.now() - startedAt).toFixed(3))),
+      ms: Math.max(0, Number(elapsedMs.toFixed(3))),
     };
   }
 
@@ -261,15 +302,14 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     return { uids: matchedUids, aliases };
   }
 
-  function ftsSeqs(query: RecallQuery, text: string, limit: number): number[] {
+  function ftsSeqs(clause: PrivacyClause, text: string, limit: number): number[] {
     const match = buildFtsQuery(text);
     if (!match || !tableExists(db, 'fts_atoms')) return [];
-    const clause = privacy.clause(query.viewer, 'a', { personaContext: query.personaContext });
     const rows = db.prepare(
       `SELECT f.rowid AS seq FROM fts_atoms f
        JOIN atoms a ON a.seq = f.rowid
        WHERE fts_atoms MATCH ? AND ${clause.sql}
-       ORDER BY bm25(fts_atoms) LIMIT ?`,
+       ORDER BY bm25(fts_atoms), a.seq LIMIT ?`,
     ).all(match, ...clause.params, Math.max(1, Math.min(200, limit))) as Array<{ seq: number }>;
     return rows.map((row) => row.seq);
   }
@@ -278,7 +318,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     table: 'vec_atoms_hot' | 'vec_atoms_cold',
     embedding: Float32Array,
     limit: number,
-    query: RecallQuery,
+    clause: PrivacyClause,
   ): number[] {
     if (!tableExists(db, table) || embedding.length === 0) return [];
     // 维度/编码口径必须与建表、回填完全一致；不一致时宁可这一路 0 命中并告警，
@@ -301,7 +341,6 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       return [];
     }
     const bytes = Buffer.from(embedding.buffer, embedding.byteOffset, embedding.byteLength);
-    const clause = privacy.clause(query.viewer, 'a', { personaContext: query.personaContext });
     try {
       const rows = db
         .prepare(
@@ -327,36 +366,48 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     }
   }
 
-  function graphSeqs(seedRows: readonly AtomRow[], limit: number): number[] {
-    if (seedRows.length === 0) return [];
-    const seedIds = seedRows.slice(0, 5).map((row) => row.id);
-    const seedSet = new Set(seedIds);
-    const links = db
-      .prepare(
-        `SELECT src_id, dst_id FROM links
-         WHERE relation = 'RELATES'
-           AND (src_id IN (${placeholders(seedIds.length)}) OR dst_id IN (${placeholders(seedIds.length)}))
-         LIMIT 200`,
-      )
-      .all(...seedIds, ...seedIds) as Array<{ src_id: string; dst_id: string }>;
-    const neighborIds = new Set<string>();
-    for (const link of links) {
-      if (seedSet.has(link.src_id) && !seedSet.has(link.dst_id)) neighborIds.add(link.dst_id);
-      if (seedSet.has(link.dst_id) && !seedSet.has(link.src_id)) neighborIds.add(link.src_id);
+  function graphSeqs(
+    seedRows: readonly AtomRow[],
+    clause: PrivacyClause,
+    edgeClause: PrivacyClause,
+    limit: number,
+  ): Map<number, number> {
+    const seedIds = [...new Set(seedRows.map((row) => row.id))].slice(0, 5);
+    let frontier = new Map(seedIds.map((id) => [id, 1]));
+    const visited = new Set(seedIds);
+    const candidates = new Map<number, number>();
+    for (let hop = 0; hop < 2 && frontier.size > 0; hop += 1) {
+      const ids = [...frontier.keys()];
+      const rows = db.prepare(
+        `SELECT l.src_id, l.dst_id, l.weight, a.id, a.seq FROM links l
+         JOIN atoms a ON a.id = CASE WHEN l.src_id IN (${placeholders(ids.length)}) THEN l.dst_id ELSE l.src_id END
+         WHERE l.relation = 'RELATES' AND l.weight > 0
+           AND (l.src_id IN (${placeholders(ids.length)}) OR l.dst_id IN (${placeholders(ids.length)}))
+           AND a.id NOT IN (${placeholders(visited.size)})
+           AND ${edgeClause.sql} AND ${clause.sql} AND a.is_active = 1
+         ORDER BY l.weight DESC, l.seq ASC LIMIT 200`,
+      ).all(...ids, ...ids, ...ids, ...visited, ...edgeClause.params, ...clause.params) as Array<{
+        src_id: string; dst_id: string; weight: number; id: string; seq: number;
+      }>;
+      const next = new Map<string, { seq: number; strength: number }>();
+      for (const row of rows) {
+        const parent = frontier.get(row.src_id) ?? frontier.get(row.dst_id) ?? 0;
+        const strength = parent * Math.min(1, row.weight) * (hop === 0 ? 1 : 0.5);
+        if (strength > (next.get(row.id)?.strength ?? 0)) next.set(row.id, { seq: row.seq, strength });
+      }
+      const ranked = [...next.entries()].sort((a, b) => b[1].strength - a[1].strength || a[1].seq - b[1].seq);
+      frontier = new Map(ranked.slice(0, Math.min(limit, 30)).map(([id, item]) => [id, item.strength]));
+      for (const [id, item] of ranked) {
+        visited.add(id);
+        candidates.set(item.seq, item.strength);
+      }
     }
-    if (neighborIds.size === 0) return [];
-    const ids = [...neighborIds].slice(0, limit);
-    const rows = db
-      .prepare(`SELECT id, seq FROM atoms WHERE id IN (${placeholders(ids.length)})`)
-      .all(...ids) as Array<{ id: string; seq: number }>;
-    const seqById = new Map(rows.map((row) => [row.id, row.seq]));
-    return ids.map((id) => seqById.get(id)).filter((seq): seq is number => typeof seq === 'number');
+    return new Map([...candidates].sort((a, b) => b[1] - a[1] || a[0] - b[0]).slice(0, limit));
   }
 
-  function aliasAuthorSeqs(expansion: AliasExpansion, viewer: PrivacyViewer, limit: number, personaContext?: PersonaContext): number[] {
+  function aliasAuthorSeqs(expansion: AliasExpansion, clause: PrivacyClause, limit: number): number[] {
     if (expansion.uids.size === 0) return [];
     const uids = [...expansion.uids];
-    const clause = privacy.clause(viewer, 'a', { personaContext });
     const rows = db
       .prepare(
         `SELECT a.seq FROM atoms a
@@ -371,47 +422,79 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     recall(query: RecallQuery): RecallResult {
       const startedAt = performance.now();
       const candidateLimit = Math.max(1, Math.floor(query.candidateLimit ?? defaultCandidateLimit));
-      const scopes = privacy.recallScopes(query.viewer);
-      const expansion = loadAliasExpansion(query.viewer, scopes, query.text);
+      const viewer = { ...query.viewer, now: query.viewer.now ?? Date.now() };
+      const scopes = privacy.recallScopes(viewer);
+      const privacyClause = privacy.clause(viewer, 'a', { personaContext: query.personaContext });
+      const clause: PrivacyClause = {
+        sql: `(${privacyClause.sql}) AND (a.expires_at IS NULL OR a.expires_at > ?)`,
+        params: [...privacyClause.params, viewer.now],
+      };
+      const edgeClause = privacy.clause(viewer, 'l', { visibilityOnly: true });
+      const expansion = loadAliasExpansion(viewer, scopes, query.text);
+      const cache: HydrateCache = {
+        checked: new Set(),
+        allowedBySeq: new Map(),
+        supersededIds: new Set(),
+      };
       const paths: PathResult[] = [];
 
       const ftsText = [query.text, ...expansion.aliases].filter((part) => part.trim()).join(' ');
       const ftsStarted = performance.now();
-      const ftsSeq = ftsSeqs(query, ftsText, candidateLimit);
-      paths.push(pathResult('fts', query.viewer, ftsSeq, ftsStarted, query.personaContext));
+      const ftsSeq = ftsSeqs(clause, ftsText, candidateLimit);
+      const ftsMs = performance.now() - ftsStarted;
 
       const hotStarted = performance.now();
       const hotSeq = query.embedding
-        ? vectorSeqs('vec_atoms_hot', query.embedding, candidateLimit, query)
+        ? vectorSeqs('vec_atoms_hot', query.embedding, candidateLimit, clause)
         : [];
-      paths.push(pathResult('hot', query.viewer, hotSeq, hotStarted, query.personaContext));
+      const hotMs = performance.now() - hotStarted;
 
       const coldStarted = performance.now();
       const coldSeq = query.embedding
-        ? vectorSeqs('vec_atoms_cold', query.embedding, candidateLimit, query)
+        ? vectorSeqs('vec_atoms_cold', query.embedding, candidateLimit, clause)
         : [];
-      paths.push(pathResult('cold', query.viewer, coldSeq, coldStarted, query.personaContext));
+      const coldMs = performance.now() - coldStarted;
+
+      // Batch-hydrate primary paths (fts/hot/cold) in one round-trip before graph expansion.
+      const hydrate1Started = performance.now();
+      prefetchHydrate(clause, [...ftsSeq, ...hotSeq, ...coldSeq], cache);
+      const hydrate1Ms = performance.now() - hydrate1Started;
+
+      paths.push(pathResultFromCache('fts', ftsSeq, cache, ftsMs + hydrate1Ms));
+      paths.push(pathResultFromCache('hot', hotSeq, cache, hotMs));
+      paths.push(pathResultFromCache('cold', coldSeq, cache, coldMs));
 
       const seedRows = [...paths[0]!.rows, ...paths[1]!.rows, ...paths[2]!.rows];
       const graphStarted = performance.now();
-      paths.push(pathResult('graph', query.viewer, graphSeqs(seedRows, candidateLimit), graphStarted, query.personaContext));
+      const graphStrengths = graphSeqs(seedRows, clause, edgeClause, candidateLimit);
+      const graphSeq = [...graphStrengths.keys()];
+      const graphMs = performance.now() - graphStarted;
 
       const aliasStarted = performance.now();
       const aliasSeq = [
         ...(expansion.aliases.length > 0
-          ? ftsSeqs(query, expansion.aliases.join(' '), candidateLimit)
+          ? ftsSeqs(clause, expansion.aliases.join(' '), candidateLimit)
           : []),
-        ...aliasAuthorSeqs(expansion, query.viewer, candidateLimit, query.personaContext),
+        ...aliasAuthorSeqs(expansion, clause, candidateLimit),
       ];
-      paths.push(pathResult('alias', query.viewer, aliasSeq, aliasStarted, query.personaContext));
+      const aliasMs = performance.now() - aliasStarted;
 
-      const scores = new Map<number, { score: number; paths: Set<RecallPath>; row: AtomRow }>();
+      // Batch-hydrate only unseen seqs from graph & alias paths.
+      const hydrate2Started = performance.now();
+      prefetchHydrate(clause, [...graphSeq, ...aliasSeq], cache);
+      const hydrate2Ms = performance.now() - hydrate2Started;
+
+      paths.push(pathResultFromCache('graph', graphSeq, cache, graphMs + hydrate2Ms));
+      paths.push(pathResultFromCache('alias', aliasSeq, cache, aliasMs));
+
+      const scores = new Map<number, ScoredAtom>();
       const addedByPath = new Map<RecallPath, number>();
       for (const result of paths) {
         const weight = weights[result.path];
         let added = 0;
         result.rows.forEach((row, rank) => {
-          const increment = weight / (rrfK + rank + 1);
+          const strength = result.path === 'graph' ? graphStrengths.get(row.seq) ?? 0 : 1;
+          const increment = weight * strength / (rrfK + rank + 1);
           const existing = scores.get(row.seq);
           if (existing) {
             existing.score += increment;
@@ -467,11 +550,12 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
         if (dropped.size > 0) ordered = ordered.filter(([seq]) => !dropped.has(seq));
       }
       const limit = Math.max(1, Math.floor(query.limit ?? 10));
+      const diversified = diversify(ordered, limit);
       const charBudget = Math.max(0, Math.floor(query.charBudget ?? 2000));
       const hits: RecallHit[] = [];
       let text = '';
       let truncated = false;
-      for (const [seq, entry] of ordered.slice(0, limit)) {
+      for (const [seq, entry] of diversified) {
         const line = `[${seq}] ${entry.row.content}${entry.row.enriched_text ? `\n  ${entry.row.enriched_text}` : ''}`;
         const next = text ? `${text}\n${line}` : line;
         if (next.length > charBudget) {

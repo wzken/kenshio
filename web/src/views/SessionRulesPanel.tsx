@@ -10,6 +10,7 @@ interface Rule {
   enabled: boolean;
   mode: 'allow' | 'deny';
   wakeMode: string;
+  inheritPolicy?: boolean;
   rateLimitPerMin?: number;
   personaId?: string;
   modelOverride?: { uid?: string };
@@ -207,6 +208,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
       ...form,
       sessionId: scopeMode === 'all' ? GLOBAL_SESSION_ID : form.sessionId,
       enabled: true,
+      inheritPolicy: false,
       mode: preset.mode,
       wakeMode: preset.wakeMode,
       rateLimitPerMin: preset.rateLimitPerMin,
@@ -362,7 +364,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200/80 bg-zinc-50/70 px-2.5 py-2 dark:border-zinc-800 dark:bg-zinc-900/50">
           <div className="min-w-0 text-[12px] text-zinc-600 dark:text-zinc-300">
             <span className="font-medium text-zinc-800 dark:text-zinc-200">生效预览：</span>
-            {previewTarget} · {form.mode === 'deny' ? '暂停自动回复' : `${previewWake} · 限流 ${previewRate} 次/分`}
+            {previewTarget} · {form.inheritPolicy ? '继承治理策略' : form.mode === 'deny' ? '暂停自动回复' : `${previewWake} · 限流 ${previewRate} 次/分`}
             {activePreset ? <span className="ml-1 text-zinc-400">（基于「{activePreset.label}」）</span> : null}
           </div>
           {activePreset ? (
@@ -392,7 +394,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
                 <button key={rule.sessionId} type="button" onClick={() => startEdit(rule)} className={cn('flex w-full items-center gap-2 rounded-xl border px-3 py-2 text-left text-[12px] transition-colors', editing === rule.sessionId ? 'border-teal-400/70 bg-teal-50/50 dark:border-teal-700 dark:bg-teal-950/30' : 'border-zinc-200/80 hover:bg-zinc-50 dark:border-zinc-800 dark:hover:bg-zinc-900/60')}>
                   <span className="min-w-0 flex-1">
                     <span className="block truncate font-medium text-zinc-800 dark:text-zinc-200" title={rule.sessionId}>{scopeLabel(rule.sessionId)}</span>
-                    <span className="mt-0.5 block truncate text-[12px] text-zinc-400">{rule.mode === 'deny' ? '拦截' : '放行'} · {WAKE_MODES.find((item) => item.id === rule.wakeMode)?.label ?? rule.wakeMode} · 限流 {rule.rateLimitPerMin ?? data.defaultRateLimitPerMin} 次/分</span>
+                    <span className="mt-0.5 block truncate text-[12px] text-zinc-400">{rule.inheritPolicy ? '继承治理策略' : `${rule.mode === 'deny' ? '拦截' : '放行'} · ${WAKE_MODES.find((item) => item.id === rule.wakeMode)?.label ?? rule.wakeMode} · 限流 ${rule.rateLimitPerMin ?? data.defaultRateLimitPerMin} 次/分`}</span>
                   </span>
                   <span className={cn('size-1.5 rounded-full', rule.enabled ? 'bg-teal-500' : 'bg-zinc-300')} />
                   <span
@@ -423,14 +425,17 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
               ) : (
                 <label className="space-y-1 sm:col-span-2"><span className="text-[12px] text-zinc-500">目标对话标识（群号或私聊 ID）</span><input className={inputClass} value={form.sessionId} onChange={(event) => setForm({ ...form, sessionId: event.target.value })} placeholder="例如 group:123456 或 private:u01" /></label>
               )}
+              {scopeMode === 'single' && <label className="flex items-center gap-2 text-[12px] text-zinc-600 sm:col-span-2 dark:text-zinc-300"><input type="checkbox" checked={form.inheritPolicy === true} onChange={(event) => setForm({ ...form, inheritPolicy: event.target.checked })} />继承治理策略（放行、唤醒、限流、插件限制）</label>}
+              {!form.inheritPolicy && <>
               <div className="space-y-1"><span className="text-[12px] text-zinc-500">模式</span><Select selectSize="sm" aria-label="规则模式" value={form.mode} onValueChange={(next) => setForm({ ...form, mode: next as 'allow' | 'deny' })}><option value="allow">放行</option><option value="deny">拒绝</option></Select></div>
               <div className="space-y-1"><span className="text-[12px] text-zinc-500">唤醒模式</span><Select selectSize="sm" aria-label="唤醒模式" value={form.wakeMode} onValueChange={(next) => setForm({ ...form, wakeMode: next })}>{WAKE_MODES.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}</Select></div>
               <label className="space-y-1"><span className="text-[12px] text-zinc-500">每分钟限流</span><input type="number" min={0} className={inputClass} value={form.rateLimitPerMin ?? ''} onChange={(event) => setForm({ ...form, rateLimitPerMin: event.target.value ? Number(event.target.value) : undefined })} placeholder={String(data.defaultRateLimitPerMin)} /></label>
+              </>}
               <div className="space-y-1"><span className="text-[12px] text-zinc-500">人格覆盖</span><Select selectSize="sm" searchable searchPlaceholder="搜索人格…" aria-label="人格覆盖" value={form.personaId ?? ''} onValueChange={(next) => setForm({ ...form, personaId: next || undefined })}><option value="">跟随默认</option>{data.personas.map((id) => <option key={id} value={id}>{data.personaLabels[id] ?? id}</option>)}</Select></div>
               <div className="space-y-1"><span className="text-[12px] text-zinc-500">模型覆盖</span><Select selectSize="sm" searchable searchPlaceholder="搜索模型…" aria-label="模型覆盖" value={form.modelOverride?.uid ?? ''} onValueChange={(next) => setForm({ ...form, modelOverride: next ? { uid: next } : undefined })}><option value="">跟随任务路由</option>{data.models.map((uid) => <option key={uid} value={uid}>{uid}</option>)}</Select></div>
               <label className="flex items-center gap-2 text-[12px] text-zinc-600 dark:text-zinc-300"><input type="checkbox" checked={form.enabled} onChange={(event) => setForm({ ...form, enabled: event.target.checked })} />启用此规则</label>
             </div>
-            <div className="mt-2 space-y-1">
+            {!form.inheritPolicy && <div className="mt-2 space-y-1">
               <span className="text-[12px] text-zinc-500">禁用插件</span>
               <div className="flex flex-wrap gap-1">
                 {data.plugins.map((plugin) => {
@@ -440,7 +445,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
                   );
                 })}
               </div>
-            </div>
+            </div>}
             <div className="mt-3 flex justify-end gap-2">
               {scopeMode === 'single' && form.sessionId.trim() ? (
                 <button

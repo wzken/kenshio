@@ -1,0 +1,76 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it, expect, vi } from 'vitest';
+import { Context } from '../src/contracts.ts';
+import * as pipelinePlugin from '../src/engine/pipeline.ts';
+import * as approvalPlugin from '../src/plugins/approval/index.ts';
+import * as authPlugin from '../src/plugins/auth.ts';
+import * as governancePlugin from '../src/plugins/governance/index.ts';
+import * as storagePlugin from '../src/plugins/storage-sqlite/index.ts';
+import * as ledgerPlugin from '../src/plugins/memory-ledger.ts';
+import * as platformPlugin from '../src/plugins/platform-runtime.ts';
+import * as mediaPlugin from '../src/plugins/media-runtime.ts';
+import * as turnPlugin from '../src/plugins/turn-runtime.ts';
+import { createFakeLlm, groupEvent } from './engine/live-harness.ts';
+
+describe('turn-runtime plugin', () => {
+  it('owns ingress registration and drains queued turns on disposal', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-turn-runtime-'));
+    const ctx = new Context();
+    try {
+      await ctx.plugin(approvalPlugin, {});
+      await ctx.plugin(authPlugin, { adminsPath: path.join(dataDir, 'admins.json') });
+      await ctx.plugin(storagePlugin, { dataDir });
+      ctx.provide('llm', createFakeLlm().service);
+      await ctx.plugin(pipelinePlugin, { debounceMs: 30_000 });
+      await ctx.plugin(ledgerPlugin);
+      await ctx.plugin(governancePlugin, { dataDir });
+      await ctx.plugin(platformPlugin);
+      await ctx.plugin(mediaPlugin, { dataDir });
+      const platform = ctx.platform;
+      const onInbound = platform.onInbound.bind(platform);
+      const detachments: ReturnType<typeof vi.fn>[] = [];
+      const observed = vi.spyOn(platform, 'onInbound').mockImplementation((handler) => {
+        const detach = vi.fn(onInbound(handler));
+        detachments.push(detach);
+        return detach;
+      });
+      const fiber = await ctx.plugin(turnPlugin);
+      expect(detachments).toHaveLength(1);
+      expect(ctx.get('graph')).toBeDefined();
+      expect(ctx.get('effects')).toBeDefined();
+      expect(ctx.get('ingress')).toBeDefined();
+      const actor = ctx.actor!;
+      const unregister = platform.registerAdapter({
+        id: 'onebot', network: 'qq',
+        capabilities: { streaming: false, quote: false, forward: false, segmentedReply: false, richSegments: false, actions: [] },
+        async send() {},
+      });
+      try {
+        const ingress = ctx.ingress;
+        const pending = ingress.submit(groupEvent({ text: 'queued message' }));
+        await vi.waitFor(() => expect(actor.pending()).toBeGreaterThan(0));
+        await fiber.dispose();
+        await pending;
+        expect(detachments[0]).toHaveBeenCalledTimes(1);
+        expect(actor.pending()).toBe(0);
+        expect(actor.running()).toBeUndefined();
+        expect(ctx.get('actor')).toBeUndefined();
+        expect(ctx.get('ingress')).toBeUndefined();
+        expect(ctx.get('effects')).toBeUndefined();
+        expect(ctx.get('graph')).toBeUndefined();
+        const next = await ctx.plugin(turnPlugin);
+        expect(ctx.get('actor')).not.toBe(actor);
+        expect(observed).toHaveBeenCalledTimes(2);
+        await next.dispose();
+        expect(detachments[1]).toHaveBeenCalledTimes(1);
+      } finally {
+        unregister();
+      }
+    } finally {
+      await ctx.root.fiber.dispose();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});

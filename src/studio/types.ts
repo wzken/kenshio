@@ -61,7 +61,7 @@ export interface CognitiveApiOptions {
   embedQuery?: (text: string) => Promise<Float32Array | undefined>;
   /** Fork & Replay 预演的门控配置；缺省空配置（不伪造运行时屏蔽词/冷却）。 */
   replayGate?: ReplayGateConfig;
-  /** Fork & Replay 预演的 WorkingMemory 编译器；缺省按 db 新建。 */
+  /** Fork & Replay 预演的 WorkingMemory 编译器；缺省时报告编译服务不可用。 */
   workingMemory?: WorkingMemoryAssembler;
 }
 

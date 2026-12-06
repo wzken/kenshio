@@ -14,6 +14,7 @@ export type CognitiveLensId = (typeof LENSES)[number]['id'];
 
 export interface CognitiveViewProps {
   theme: 'light' | 'dark';
+  registeredViews?: readonly string[];
   /** 外部跨页跳转：目标透镜。 */
   initialLens?: CognitiveLensId;
   /** 外部跨页跳转：预填作用域（仍走 PrivacyWall 校验）。 */
@@ -29,6 +30,7 @@ export interface CognitiveViewProps {
 
 export function CognitiveView({
   theme,
+  registeredViews = [],
   initialLens,
   initialScopeKey,
   focusAtomId,
@@ -99,12 +101,13 @@ export function CognitiveView({
       {lens === 'space' && (
         <SpaceLens
           theme={theme}
+          distillAvailable={registeredViews.includes('memory-distill')}
           scope={scope}
           {...(focus ? { focusAtomId: focus } : {})}
           onFocusApplied={() => setFocus(undefined)}
         />
       )}
-      {lens === 'wm' && <WorkingMemoryLens scope={scope} onOpenAtomInSpace={openAtomInSpace} />}
+      {lens === 'wm' && <WorkingMemoryLens recallAvailable={registeredViews.includes('memory-recall')} scope={scope} onOpenAtomInSpace={openAtomInSpace} />}
       {lens === 'flow' && <FlowLens theme={theme} scope={scope} />}
     </section>
   );

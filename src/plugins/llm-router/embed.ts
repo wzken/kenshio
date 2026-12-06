@@ -263,10 +263,21 @@ export function resolveEmbedProfile(
 ): EmbedProfile | undefined {
   if (shouldUseBuiltin(endpointsConfig, modality, builtin)) return { ...builtin!.profile };
   const entry = endpointsConfig.embedProfiles?.[modality];
-  if (entry) return { ...entry, modality };
-  const roleUid = endpointsConfig.roles?.[modality === 'vision' ? 'embed_vision' : 'embed_text']?.primary;
-  const parts = roleUid ? splitModelUid(roleUid) : undefined;
-  return parts ? buildDefaultProfile(parts.modelId, modality) : undefined;
+  const [modelUid] = embeddingCandidates(endpointsConfig, modality);
+  if (entry) return { ...entry, modality, modelUid };
+  const parts = modelUid ? splitModelUid(modelUid) : undefined;
+  return parts ? { ...buildDefaultProfile(parts.modelId, modality), modelUid } : undefined;
+}
+
+function embeddingCandidates(endpointsConfig: EndpointsFileConfig, modality: EmbedProfile['modality']): string[] {
+  const role = endpointsConfig.roles?.[modality === 'vision' ? 'embed_vision' : 'embed_text'];
+  const configured = endpointsConfig.embedProfiles?.[modality]?.modelUid;
+  const candidates = new Set<string>();
+  for (const candidate of [configured, role?.primary, role?.fallback]) {
+    const uid = candidate?.trim();
+    if (uid) candidates.add(uid);
+  }
+  return [...candidates];
 }
 
 type VisionCandidate =
@@ -479,14 +490,8 @@ export async function runEmbedRequest(params: {
     };
   }
 
-  const profileEntry = endpointsConfig.embedProfiles?.[modality];
   const roleTask: ModelTaskRole = modality === 'vision' ? 'embed_vision' : 'embed_text';
-  const roleCfg = endpointsConfig.roles?.[roleTask];
-  const candidateUids: string[] = [];
-  for (const cand of [profileEntry?.modelUid, roleCfg?.primary, roleCfg?.fallback]) {
-    const t = cand?.trim();
-    if (t && !candidateUids.includes(t)) candidateUids.push(t);
-  }
+  const candidateUids = embeddingCandidates(endpointsConfig, modality);
   if (candidateUids.length === 0) {
     throw new Error(
       modality === 'vision'
@@ -495,15 +500,7 @@ export async function runEmbedRequest(params: {
     );
   }
 
-  const firstParts = splitModelUid(candidateUids[0]);
-  const profile: EmbedProfile = profileEntry
-    ? {
-        id: profileEntry.id, modality, dim: profileEntry.dim, mrl: profileEntry.mrl,
-        hotDim: profileEntry.hotDim, coldDim: profileEntry.coldDim, coldType: profileEntry.coldType,
-        queryPrefix: profileEntry.queryPrefix, docPrefix: profileEntry.docPrefix, maxTokens: profileEntry.maxTokens,
-        ...(profileEntry.modelUid ? { modelUid: profileEntry.modelUid } : {}),
-      }
-    : buildDefaultProfile(firstParts?.modelId ?? roleTask, modality);
+  const profile = resolveEmbedProfile(endpointsConfig, modality) ?? buildDefaultProfile(roleTask, modality);
 
   const prefix = req.kind === 'query' ? profile.queryPrefix : profile.docPrefix;
   const items: PreparedEmbedItem[] =
@@ -552,7 +549,7 @@ export async function runEmbedRequest(params: {
             }),
             profile,
           ),
-          profile,
+          profile: { ...profile, modelUid: uid },
         };
       } catch (err) {
         lastErr = err;

@@ -356,6 +356,7 @@ export function createPlatformManager(
   const inboundHandlers = new Set<(message: InboundMessage) => void | Promise<void>>();
   const noticeHandlers = new Set<(notice: PlatformNotice) => void | Promise<void>>();
   const dedupe = new Map<string, true>();
+  const validatingMessages = new Set<string>();
   const pendingActions = new Set<PendingAction>();
 
   /** 启动时把 7 天内仍在 TTL 内的幂等键预热进 LRU，避免重启后重复消费同一条消息。 */
@@ -585,22 +586,27 @@ export function createPlatformManager(
         rememberMessage(dedupeKey);
         return { accepted: false, reason: 'duplicate' };
       }
+      if (validatingMessages.has(dedupeKey)) return { accepted: false, reason: 'duplicate' };
       if (adapter.selfId && input.senderId === adapter.selfId) {
         return { accepted: false, reason: 'self-loop' };
       }
 
       const media: InboundMedia[] = [];
-      for (const item of input.media ?? []) {
-        const reason = await this.validateMedia(item);
-        if (reason) {
-          const name = (item as InboundMediaLike).name?.trim() || item.url || item.ext || '附件';
-          warn(`入站附件已跳过（${reason}）: ${name}`);
-          continue;
+      validatingMessages.add(dedupeKey);
+      try {
+        for (const item of input.media ?? []) {
+          const reason = await this.validateMedia(item);
+          if (reason) {
+            const name = (item as InboundMediaLike).name?.trim() || item.url || item.ext || '附件';
+            warn(`入站附件已跳过（${reason}）: ${name}`);
+            continue;
+          }
+          media.push(item);
         }
-        media.push(item);
+        rememberMessage(dedupeKey, input.adapterId, chatMessageId);
+      } finally {
+        validatingMessages.delete(dedupeKey);
       }
-
-      rememberMessage(dedupeKey, input.adapterId, chatMessageId);
       const message: InboundMessage = {
         adapterId: input.adapterId,
         endpoint: `${input.adapterId}:${input.chatType}:${input.targetId}` as Endpoint,

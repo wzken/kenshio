@@ -177,6 +177,9 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
   /** 自动探测模型删除后进入的忽略清单；恢复后重新探测会再次出现。 */
   const [ignoredUids, setIgnoredUids] = React.useState<string[]>([]);
   const [restoringUid, setRestoringUid] = React.useState<string | null>(null);
+  const editorRevisionRef = React.useRef(0);
+  const dataRequestRef = React.useRef(0);
+  const candidateRequestRef = React.useRef(0);
 
   const selectedIdRef = React.useRef(selectedSourceId);
   selectedIdRef.current = selectedSourceId;
@@ -191,18 +194,21 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
     [providers, selectedSourceId],
   );
 
-  const applySources = React.useCallback((next: ProviderSourceView[], preferredId?: string) => {
+  const applySources = React.useCallback((next: ProviderSourceView[], preferredId?: string, preserveDraft?: boolean) => {
+    setSources(next);
+    if (preserveDraft) return;
     const wanted = preferredId ?? selectedIdRef.current;
     const id = wanted && next.some((source) => source.id === wanted) ? wanted : (next[0]?.id ?? '');
     const target = next.find((source) => source.id === id);
-    setSources(next);
     setSelectedSourceId(id);
     setSourceDraft(target ? draftFromSource(target) : null);
     setSourceDirty(false);
   }, []);
 
   const loadData = React.useCallback(
-    async (preferredId?: string, options: { quiet?: boolean } = {}) => {
+    async (preferredId?: string, options: { quiet?: boolean; editorRevision?: number; preserveDraft?: boolean } = {}) => {
+      const request = ++dataRequestRef.current;
+      const revision = options.editorRevision ?? editorRevisionRef.current;
       if (!options.quiet) setLoading(true);
       setLoadError('');
       const [sourcesResult, providersResult, rolesResult, ignoredResult] = await Promise.allSettled([
@@ -211,10 +217,13 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
         modelsApi.fetchRoles(),
         modelsApi.fetchIgnoredModels(),
       ]);
+      if (request !== dataRequestRef.current) return;
       let failed = '';
       // 忽略清单是辅助信息：接口不可用时按空处理，不阻塞主视图。
       if (ignoredResult.status === 'fulfilled') setIgnoredUids(ignoredResult.value);
-      if (sourcesResult.status === 'fulfilled') applySources(sourcesResult.value, preferredId);
+      if (sourcesResult.status === 'fulfilled') {
+        applySources(sourcesResult.value, preferredId, options.preserveDraft || revision !== editorRevisionRef.current);
+      }
       else failed = backendErrorCopy('加载提供商列表失败', '请刷新页面或稍后重试', sourcesResult.reason);
       if (providersResult.status === 'fulfilled') setProviders(providersResult.value);
       else failed = failed || backendErrorCopy('加载模型列表失败', '请刷新页面或稍后重试', providersResult.reason);
@@ -224,13 +233,17 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
         failed = failed || backendErrorCopy('加载任务路由失败', '请刷新页面或稍后重试', rolesResult.reason);
       }
       if (failed) setLoadError(failed);
-      if (!options.quiet) setLoading(false);
+      setLoading(false);
     },
     [applySources],
   );
 
   React.useEffect(() => {
     void loadData();
+    return () => {
+      dataRequestRef.current += 1;
+      candidateRequestRef.current += 1;
+    };
   }, [loadData]);
 
   const safeReload = React.useCallback(async () => {
@@ -243,24 +256,33 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
 
   /* ------------------------------ source CRUD ------------------------------ */
 
+  const clearCandidates = () => {
+    candidateRequestRef.current += 1;
+    setCandidates(null);
+    setCandidateError('');
+    setCandidatesLoading(false);
+  };
+
   const selectSource = (id: string) => {
+    editorRevisionRef.current += 1;
     const source = sources.find((item) => item.id === id);
     setSelectedSourceId(id);
     setSourceDraft(source ? draftFromSource(source) : null);
     setSourceDirty(false);
-    setCandidates(null);
-    setCandidateError('');
+    clearCandidates();
   };
 
   const startNewSource = (template: ProviderTemplate) => {
+    editorRevisionRef.current += 1;
     setSelectedSourceId('');
     setSourceDraft(draftFromTemplate(template, sources));
     setSourceDirty(true);
-    setCandidates(null);
-    setCandidateError('');
+    clearCandidates();
   };
 
   const updateSourceDraft = (patch: Partial<SourceDraft>) => {
+    editorRevisionRef.current += 1;
+    clearCandidates();
     setSourceDraft((prev) => {
       if (!prev) return prev;
       const next = { ...prev, ...patch };
@@ -273,6 +295,8 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
   };
 
   const discardDraft = () => {
+    editorRevisionRef.current += 1;
+    clearCandidates();
     const source = sources.find((item) => item.id === selectedSourceId);
     setSourceDraft(source ? draftFromSource(source) : null);
     setSourceDirty(false);
@@ -283,6 +307,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
   ): Promise<ProviderSourceView | null> => {
     const draft = sourceDraft;
     if (!draft) return null;
+    const editorRevision = editorRevisionRef.current;
     const validated = validateDraft(draft, sources);
     if ('error' in validated) {
       showToast(validated.error, 'error');
@@ -293,7 +318,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
       if (draft.isNew) {
         const saved = await modelsApi.createSource(validated.input);
         await safeReload();
-        await loadData(saved.id, { quiet: true });
+        await loadData(saved.id, { quiet: true, editorRevision });
         if (!options.silent) {
           showToast(`已新增提供商源 ${saved.id}，可以继续获取模型列表`, 'success');
         }
@@ -301,7 +326,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
       }
       const result = await modelsApi.updateSource(draft.originId, validated.input);
       await safeReload();
-      await loadData(result.source.id, { quiet: true });
+      await loadData(result.source.id, { quiet: true, editorRevision });
       if (!options.silent) {
         if (result.renamed) {
           const migrated = result.renamed.migrated;
@@ -325,6 +350,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
   const saveSource = async (): Promise<boolean> => (await persistSourceDraft()) !== null;
 
   const deleteSourceNow = async (sourceId: string, cascade: boolean) => {
+    const editorRevision = editorRevisionRef.current;
     setDeletingSourceId(sourceId);
     try {
       const result = await modelsApi.removeSource(sourceId, cascade);
@@ -338,9 +364,9 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
         showToast(`已删除提供商源 ${sourceId}`, 'success');
       }
       setPendingDelete(null);
-      setCandidates(null);
+      if (editorRevision === editorRevisionRef.current) clearCandidates();
       await safeReload();
-      await loadData(undefined, { quiet: true });
+      await loadData(undefined, { quiet: true, editorRevision });
     } catch (err) {
       const conflict = modelsApi.deleteConflictOf(err);
       if (!cascade && modelsApi.httpStatusOf(err) === 409 && conflict) {
@@ -368,28 +394,28 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
 
   const loadCandidates = async () => {
     if (!selectedSource && !sourceDraft?.isNew) return;
+    const request = ++candidateRequestRef.current;
     setCandidatesLoading(true);
     setCandidateError('');
     try {
       let sourceId = selectedSourceId;
       if (sourceDraft?.isNew || sourceDirty) {
         const saved = await persistSourceDraft({ silent: true });
-        if (!saved) {
-          setCandidatesLoading(false);
-          return;
-        }
+        if (!saved || request !== candidateRequestRef.current) return;
         sourceId = saved.id;
       }
       const result = await modelsApi.fetchSourceModels(sourceId, true);
+      if (request !== candidateRequestRef.current) return;
       setCandidates(result.models);
       const fresh = result.models.filter((model) => !model.configured).length;
       showToast(`已从上游获取 ${result.models.length} 个模型，其中 ${fresh} 个可添加`, 'success');
     } catch (err) {
+      if (request !== candidateRequestRef.current) return;
       const message = backendErrorCopy('获取模型列表失败', '请检查接口地址与密钥后重试', err);
       setCandidateError(message);
       showToast(message, 'error');
     } finally {
-      setCandidatesLoading(false);
+      if (request === candidateRequestRef.current) setCandidatesLoading(false);
     }
   };
 
@@ -426,7 +452,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
       );
       showToast(`已添加并启用模型 ${candidate.uid}`, 'success');
       await safeReload();
-      await loadData(candidate.sourceId, { quiet: true });
+      await loadData(undefined, { quiet: true, preserveDraft: true });
     } catch (err) {
       showToast(backendErrorCopy('添加模型失败', '请重新探测上游列表后重试', err), 'error');
     } finally {
@@ -482,7 +508,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
           : prev,
       );
       await safeReload();
-      await loadData(sourceId, { quiet: true });
+      await loadData(undefined, { quiet: true, preserveDraft: true });
       return true;
     } catch (err) {
       showToast(backendErrorCopy('保存模型能力失败', '请检查模型标识与参数后重试', err), 'error');
@@ -523,7 +549,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
       }
       setPendingDeleteModel(null);
       await safeReload();
-      await loadData(selectedSourceId, { quiet: true });
+      await loadData(undefined, { quiet: true, preserveDraft: true });
     } catch (err) {
       showToast(
         backendErrorCopy(
@@ -543,7 +569,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
     try {
       await modelsApi.restoreIgnoredModel(uid);
       showToast(`已恢复 ${uid}：点「探测模型」后会再次出现在候选列表`, 'success');
-      await loadData(undefined, { quiet: true });
+      await loadData(undefined, { quiet: true, preserveDraft: true });
     } catch (err) {
       showToast(backendErrorCopy('恢复忽略模型失败', '请刷新页面后重试', err), 'error');
     } finally {
@@ -612,8 +638,9 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
     selectedSource,
     sourceProviders,
     refresh: async () => {
+      const editorRevision = editorRevisionRef.current;
       await safeReload();
-      await loadData(undefined, { quiet: true });
+      await loadData(undefined, { quiet: true, editorRevision, preserveDraft: sourceDirty });
     },
     // source 表单
     sourceDraft,
@@ -634,10 +661,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
     candidatesLoading,
     candidateError,
     loadCandidates,
-    clearCandidates: () => {
-      setCandidates(null);
-      setCandidateError('');
-    },
+    clearCandidates,
     addCandidate,
     addingCandidateUid,
     saveModelEntry,

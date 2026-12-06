@@ -151,7 +151,7 @@ async function testService(deps: RouteDeps, req: WebuiRequest) {
 
 /** 注册「搜索与研究」扩展页 + 页面 API。webui 服务缺失时安静跳过（纯工具模式）。 */
 export function registerResearchWebui(ctx: Context, deps: WebuiDeps): void {
-  const webui = ctx.webui;
+  const webui = ctx.get('webui');
   if (!webui) return;
   webui.registerPage({
     pluginName: deps.pluginName,
@@ -166,7 +166,7 @@ export function registerResearchWebui(ctx: Context, deps: WebuiDeps): void {
 
 /** 注册扩展页面 API（全部挂在 `/api/ext/<plugin>/`）。 */
 export function registerResearchRoutes(ctx: Context, deps: RouteDeps): void {
-  const webui = ctx.webui;
+  const webui = ctx.get('webui');
   if (!webui) return;
   const { pluginName } = deps;
   webui.registerRoute(pluginName, 'GET', '/overview', () => overview(deps));

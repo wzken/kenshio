@@ -600,6 +600,7 @@ describe('STUDIO-05 Media Vault API 契约', () => {
       rawBody: png(15),
     });
     expect(badScope.status).toBe(400);
+
     const badRole = await api.handle({
       method: 'POST',
       path: '/api/media/upload',
@@ -1017,6 +1018,15 @@ describe('STUDIO-05 Media Vault API 契约', () => {
     });
     expect(unscoped.status).toBe(400);
 
+    for (const sha256 of ['', 'invalid', `${asset.sha256},invalid`]) {
+      const badFilter = await api.handle({
+        method: 'GET',
+        path: '/api/media/export',
+        query: { sha256, scopeKey: SCOPE },
+      });
+      expect(badFilter).toMatchObject({ status: 400, body: { error: 'invalid sha256 filter' } });
+    }
+
     const badScope = await api.handle({
       method: 'GET',
       path: '/api/media/export',
@@ -1027,7 +1037,7 @@ describe('STUDIO-05 Media Vault API 契约', () => {
     const exported = await api.handle({
       method: 'GET',
       path: '/api/media/export',
-      query: { sha256: asset.sha256, scopeKey: SCOPE },
+      query: { sha256: asset.sha256.toUpperCase(), scopeKey: SCOPE },
     });
     expect(exported.status).toBe(200);
     expect(exported.headers?.['Content-Type']).toContain('application/zip');

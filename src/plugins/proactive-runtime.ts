@@ -1,0 +1,91 @@
+import type { Context } from '../contracts.ts';
+import { createProactiveScheduler } from '../engine/proactive/scheduler.ts';
+import { createProactiveFeedback } from '../engine/proactive/feedback.ts';
+import { createProactiveReplyGenerator } from '../engine/proactive/reply.ts';
+import { startPeriodicJob } from '../runtime/background-jobs.ts';
+import { pluginLogger } from '../plugin-kit.ts';
+
+export const name = 'proactive-runtime';
+export const inject = ['storage', 'cognitive', 'actor', 'effects', 'media', 'platform', 'pipeline', 'llm'];
+
+export interface Config {
+  timezone: string;
+  enableProactive: boolean;
+  intervalMs?: number;
+}
+
+export function apply(ctx: Context, config: Config): void {
+  const log = pluginLogger(ctx, name);
+  const { actor, effects, cognitive, platform, media, llm } = ctx;
+  if (!actor || !effects) throw new Error('proactive-runtime requires actor and effects');
+  const db = ctx.storage.db;
+  const feedback = createProactiveFeedback({ db });
+  const scheduler = createProactiveScheduler({
+    db, actor, effects, feedback,
+    personas: cognitive.personas,
+    privacy: cognitive.privacy,
+    getRecall: () => ctx.get('recall'),
+    media,
+    platform,
+    getOutboundSafety: () => {
+      const policy = ctx.pipeline.getConfig?.();
+      if (!policy) return undefined;
+      return {
+        blockedWords: policy.blockedWords,
+        replyText: policy.safetyReplyText,
+        alsoUseInResponse: policy.alsoUseInResponse,
+      };
+    },
+    config: { enabled: false, allowedScopes: [], timezone: config.timezone },
+    llm,
+    generateReply: createProactiveReplyGenerator({
+      personas: cognitive.personas,
+      getWorkingMemory: () => ctx.get('workingMemory'),
+      getRecall: () => ctx.get('recall'),
+      llm,
+      residentTools: () => ctx.pipeline.listTools()
+        .filter((tool) =>
+          tool.spec.slashOnly !== true &&
+          tool.policy?.enabled !== false &&
+          (tool.policy?.resident ?? tool.spec.resident ?? false) === true)
+        .map((tool) => ({ ...tool.spec, name: tool.name, resident: true })),
+    }),
+  });
+  let stopped = false;
+  const active = new Set<ReturnType<typeof scheduler.tick>>();
+  const proactive: typeof scheduler = {
+    scheduleFollowup(input) {
+      if (stopped) throw new Error('proactive-runtime stopped');
+      return scheduler.scheduleFollowup(input);
+    },
+    tick(at) {
+      if (stopped) return Promise.reject(new Error('proactive-runtime stopped'));
+      const pending = scheduler.tick(at);
+      active.add(pending);
+      void pending.then(() => active.delete(pending), () => active.delete(pending));
+      return pending;
+    },
+  };
+  ctx.provide('feedback', feedback);
+  ctx.provide('proactive', proactive);
+  const job = startPeriodicJob(async () => {
+    if (stopped) return;
+    try {
+      const at = Date.now();
+      const result = await proactive.tick(at);
+      if (stopped) return;
+      feedback.sweep(at);
+      if (result.enqueued > 0) {
+        log.info(`主动跟进：due=${result.due} enqueued=${result.enqueued} deferred=${result.deferred ?? 0}`);
+      }
+    } catch (error) {
+      log.warn('主动跟进 tick 失败', error);
+    }
+  }, config.enableProactive ? config.intervalMs ?? 60_000 : undefined);
+  async function stop(): Promise<void> {
+    stopped = true;
+    await Promise.allSettled([job.stop(), ...active]);
+  }
+  ctx.on('bot/before-shutdown', stop);
+  ctx.effect(() => stop);
+}

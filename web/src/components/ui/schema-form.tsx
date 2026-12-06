@@ -196,7 +196,7 @@ function ScopeFieldPicker({
           {selected.map((key) => (
             <span
               key={key}
-              className="inline-flex items-center gap-1 rounded-md border border-teal-300/70 bg-teal-50 px-2 py-0.5 font-mono text-[12px] text-teal-800 dark:border-teal-800/70 dark:bg-teal-950/50 dark:text-teal-300"
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)] px-2 py-0.5 font-mono text-[12px] text-[var(--coss-brand-fg)]"
             >
               {key}
               <button
@@ -212,7 +212,7 @@ function ScopeFieldPicker({
         </div>
       )}
       {scopes.length > 0 && (
-        <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-black/[0.08] p-2 dark:border-white/[0.08]">
+        <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-[var(--coss-border)] p-2">
           {scopes.map((item) => {
             const checked = selected.includes(item.scopeKey);
             return (
@@ -223,8 +223,8 @@ function ScopeFieldPicker({
                 className={cn(
                   'cursor-pointer rounded-md border px-2 py-0.5 font-mono text-[12px] transition-colors',
                   checked
-                    ? 'border-teal-500 bg-teal-50 text-teal-800 dark:border-teal-400 dark:bg-teal-950/60 dark:text-teal-200'
-                    : 'border-black/[0.08] text-zinc-600 hover:bg-zinc-100 dark:border-white/[0.1] dark:text-zinc-300 dark:hover:bg-zinc-800',
+                    ? 'border-[var(--coss-brand)] bg-[var(--coss-brand-soft)] text-[var(--coss-brand-fg)]'
+                    : 'border-[var(--coss-border)] text-[var(--coss-muted)] hover:bg-[var(--coss-surface-subtle)] hover:text-[var(--coss-text)]',
                 )}
               >
                 {item.scopeKey}
@@ -312,6 +312,14 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
     onChange({ ...value, [key]: nextVal });
   };
 
+  const isCompactField = (key: string, field: SchemaField): boolean => {
+    if (field.type === 'number' && !field.slider) return true;
+    if (field.type === 'string' && !field.secret) {
+      return /(prefix|port|host|emoji|level|mode|format|lang|timezone|version|id)$/i.test(key);
+    }
+    return false;
+  };
+
   const renderField = (key: string, field: SchemaField) => {
     const val = value[key] !== undefined ? value[key] : field.default;
 
@@ -323,41 +331,43 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
             'group flex items-start justify-between gap-4 transition-colors',
             columns === 1
               ? 'py-3 first:pt-0 last:pb-0'
-              : 'rounded-[10px] border border-black/[0.07] bg-black/[0.015] px-3.5 py-2.5 dark:border-white/[0.08] dark:bg-white/[0.02]',
+              : 'rounded-[10px] border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)]/55 px-3.5 py-2.5',
           )}
         >
           <div className="space-y-0.5 min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
+            <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-[var(--coss-text)]">
               <span>{highlight(String(field.label ?? ''))}</span>
               {restartBadge(field)}
               <span
                 className={cn(
-                  'rounded bg-black/[0.04] px-1 py-0.5 font-mono text-[11px] text-zinc-400 transition-opacity dark:bg-white/[0.06] dark:text-zinc-500',
+                  'rounded bg-[var(--coss-surface-subtle)] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--coss-muted)] transition-opacity',
                   term ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
                 )}
               >
                 {highlight(key)}
               </span>
             </div>
-            {field.help && <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">{highlight(String(field.help))}</p>}
+            {field.help && <p className="text-[12px] leading-relaxed text-[var(--coss-muted)]">{highlight(String(field.help))}</p>}
           </div>
           <Switch checked={Boolean(val)} onCheckedChange={(checked) => updateField(key, checked)} />
         </div>
       );
     }
 
+    const compact = columns === 1 && isCompactField(key, field);
+
     return (
       <div
         key={key}
-        className={cn('group space-y-1.5', columns === 1 && 'py-3 first:pt-0 last:pb-0')}
+        className={cn('group space-y-1.5', columns === 1 && 'py-3.5 first:pt-0 last:pb-0')}
       >
         <div className="flex items-center justify-between gap-2">
-          <label className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-slate-800 dark:text-slate-200">
+          <label className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-[var(--coss-text)]">
             <span>{highlight(String(field.label ?? ''))}</span>
             {restartBadge(field)}
             <span
               className={cn(
-                'rounded bg-slate-100 px-1 py-0.5 font-mono text-[11px] font-normal text-slate-400 transition-opacity dark:bg-slate-800/80 dark:text-slate-500',
+                'rounded bg-[var(--coss-surface-subtle)] px-1.5 py-0.5 font-mono text-[11.5px] font-normal text-[var(--coss-muted)] transition-opacity',
                 term ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
               )}
             >
@@ -365,7 +375,7 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
             </span>
           </label>
         </div>
-        {field.help && <p className="text-[12px] leading-relaxed text-slate-500 dark:text-slate-400">{highlight(String(field.help))}</p>}
+        {field.help && <p className="text-[12px] leading-relaxed text-[var(--coss-muted)]">{highlight(String(field.help))}</p>}
 
         {field.type === 'textarea' ? (
           <Textarea
@@ -385,6 +395,7 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
         ) : field.type === 'select' ? (
           <Select
             selectSize="sm"
+            wrapperClassName={columns === 1 ? 'max-w-sm' : undefined}
             value={typeof val === 'string' ? val : field.options[0] ?? ''}
             onChange={(e) => updateField(key, e.target.value)}
             options={field.options.map((opt, idx) => ({
@@ -393,7 +404,7 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
             }))}
           />
         ) : field.type === 'number' ? (
-          <div className="flex items-center gap-3">
+          <div className={cn('flex items-center gap-3', !field.slider && compact && 'max-w-xs')}>
             {field.slider && (
               <Slider
                 min={field.slider.min}
@@ -459,6 +470,7 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
             aria-label={field.label}
             value={typeof val === 'string' ? val : ''}
             onChange={(e) => updateField(key, e.target.value)}
+            className={compact ? 'max-w-xs' : undefined}
           />
         )}
       </div>
@@ -468,27 +480,27 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
   const fieldsClassName = cn(
     columns === 2
       ? 'grid grid-cols-1 gap-4 md:grid-cols-2'
-      : 'flex flex-col divide-y divide-black/[0.06] dark:divide-white/[0.06]',
+      : 'flex flex-col divide-y divide-[var(--coss-border)]',
   );
 
   return (
     <div className="space-y-5">
       {entries.length === 0 ? (
-        <p className="rounded-xl border border-dashed border-zinc-200 px-4 py-6 text-center text-[13px] text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+        <p className="rounded-xl border border-dashed border-[var(--coss-border-strong)] px-4 py-6 text-center text-[13px] text-[var(--coss-muted)]">
           没有匹配「{filterTerm}」的配置项，换个关键词试试。
         </p>
       ) : (
         [...groupedEntries.entries()].map(([group, items]) => (
           <section key={group || '__default'} className="space-y-1">
             {group && (
-              <div className="flex items-center gap-2 pb-1">
-                <h3 className="text-[12px] font-semibold tracking-wide text-zinc-500 dark:text-zinc-400">
+              <div className="flex items-center gap-2 pb-1.5">
+                <h3 className="text-[12px] font-semibold tracking-wide text-[var(--coss-muted)]">
                   {highlight(group)}
                 </h3>
-                <span className="rounded bg-black/[0.04] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-400 dark:bg-white/[0.06] dark:text-zinc-500">
+                <span className="rounded bg-[var(--coss-surface-subtle)] px-1.5 py-0.5 font-mono text-[11.5px] text-[var(--coss-muted)]">
                   {items.length}
                 </span>
-                <span className="h-px flex-1 bg-black/[0.06] dark:bg-white/[0.07]" />
+                <span className="h-px flex-1 bg-[var(--coss-border)]" />
               </div>
             )}
             {(() => {
@@ -505,13 +517,13 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
                     <details
                       open={term ? true : undefined}
                       data-schema-advanced="true"
-                      className="mt-2 rounded-xl border border-black/[0.07] px-3 py-2 dark:border-white/[0.08]"
+                      className="mt-2.5 rounded-xl border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)]/55 px-3.5 py-2.5"
                     >
-                      <summary className="cursor-pointer select-none text-[12px] font-medium text-zinc-500 dark:text-zinc-400">
+                      <summary className="cursor-pointer select-none text-[12.5px] font-medium text-[var(--coss-muted)] hover:text-[var(--coss-text)]">
                         高级设置（{advanced.length}）
-                        {term && <span className="ml-1.5 text-[11px] font-normal text-amber-600 dark:text-amber-400">搜索匹配已展开</span>}
+                        {term && <span className="ml-1.5 text-[11.5px] font-normal text-amber-600 dark:text-amber-400">搜索匹配已展开</span>}
                       </summary>
-                      <div className={cn('mt-2', fieldsClassName)}>
+                      <div className={cn('mt-2.5', fieldsClassName)}>
                         {advanced.map(([key, field]) => renderField(key, field))}
                       </div>
                     </details>

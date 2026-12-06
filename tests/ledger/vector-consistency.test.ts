@@ -128,6 +128,46 @@ describe('VEC-CONSISTENCY: 编码/维度/降级', () => {
     expect(warnings.join(' ')).toContain('维度');
   });
 
+  it('stops and drains a non-cooperative embedding, discarding its late vectors', async () => {
+    const db = setup();
+    seedAtom(db, { id: 'late-vector', kind: 'claim', subjectKey: 'late', content: '延迟回填', scopeKey: SCOPE });
+    let resolveEmbedding!: (vectors: Float32Array[]) => void;
+    let receivedSignal: AbortSignal | undefined;
+    const backfill = startEmbeddingBackfill({
+      db,
+      intervalMs: 60_000,
+      embed: (_texts, _kind, signal) => {
+        receivedSignal = signal;
+        return new Promise((resolve) => { resolveEmbedding = resolve; });
+      },
+    });
+    const pending = backfill.runOnce();
+    await backfill.stop();
+    expect(receivedSignal?.aborted).toBe(true);
+    expect(await pending).toBe(0);
+    resolveEmbedding([vector([1, 0, 0, 0])]);
+    await Promise.resolve();
+    expect(db.prepare('SELECT COUNT(*) FROM vec_atoms_hot').pluck().get()).toBe(0);
+    expect(await backfill.runOnce()).toBe(0);
+  });
+
+  it('does not index a claim superseded while its embedding was pending', async () => {
+    const db = setup();
+    const seq = seedAtom(db, { id: 'inactive-vector', kind: 'claim', subjectKey: 'inactive', content: '旧事实', scopeKey: SCOPE });
+    let resolveEmbedding!: (vectors: Float32Array[]) => void;
+    const backfill = startEmbeddingBackfill({
+      db,
+      intervalMs: 60_000,
+      embed: () => new Promise((resolve) => { resolveEmbedding = resolve; }),
+    });
+    const pending = backfill.runOnce();
+    db.prepare('UPDATE atoms SET is_active = 0 WHERE seq = ?').run(seq);
+    resolveEmbedding([vector([1, 0, 0, 0])]);
+    expect(await pending).toBe(0);
+    expect(db.prepare('SELECT COUNT(*) FROM vec_atoms_hot').pluck().get()).toBe(0);
+    await backfill.stop();
+  });
+
   it('VEC-CONSISTENCY: 热/冷两表 float32 查询都能命中候选', () => {
     const db = setup();
     const hotSeq = seedAtom(db, { id: 'both-hot', content: '热表候选', scopeKey: SCOPE });

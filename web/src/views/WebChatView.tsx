@@ -283,8 +283,12 @@ export function WebChatView({
   const pinnedToBottomRef = React.useRef(true);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
   const activeIdRef = React.useRef('');
+  const autoSelectSessionRef = React.useRef(true);
+  const choseNewChatModeRef = React.useRef(false);
+  const sessionLoadRef = React.useRef(0);
   const sseAbortRef = React.useRef<AbortController | null>(null);
   const sseSessionRef = React.useRef('');
+  const sseReadyRef = React.useRef<Promise<boolean> | null>(null);
   const artifactCountRef = React.useRef(0);
   const sendInFlightRef = React.useRef(new Set<string>());
   const streamSeqRef = React.useRef(0);
@@ -297,14 +301,17 @@ export function WebChatView({
   const mountedRef = React.useRef(true);
 
   const activate = React.useCallback((sessionId: string) => {
+    autoSelectSessionRef.current = false;
     activeIdRef.current = sessionId;
     setActiveId(sessionId);
   }, []);
 
   const loadSessions = React.useCallback(async (selectId?: string) => {
+    const request = ++sessionLoadRef.current;
     if (authDisabled) {
       setSessions([]);
       activate('');
+      autoSelectSessionRef.current = true;
       setMessages([]);
       setLoading(false);
       return;
@@ -315,17 +322,18 @@ export function WebChatView({
         'GET',
         `/api/ext/${WEBCHAT}/sessions?limit=100`,
       );
+      if (request !== sessionLoadRef.current) return;
       const next = Array.isArray(data.sessions) ? data.sessions : [];
       setSessions(next);
       if (data.defaults) {
         setChatDefaults(data.defaults);
-        if (data.defaults.defaultMode === 'group' || data.defaults.defaultMode === 'private') {
+        if (!choseNewChatModeRef.current && (data.defaults.defaultMode === 'group' || data.defaults.defaultMode === 'private')) {
           setNewChatMode(data.defaults.defaultMode);
         }
       }
       if (selectId && activeIdRef.current !== selectId) return;
       const currentId = activeIdRef.current;
-      const target = currentId || next[0]?.id || '';
+      const target = currentId || (autoSelectSessionRef.current ? next[0]?.id : undefined);
       if (target) {
         const found = next.find((item) => item.id === target);
         activate(target);
@@ -333,13 +341,14 @@ export function WebChatView({
           ? mergeSavedMessages(current, found?.messages ?? [])
           : found?.messages ?? []);
       } else {
-        activate('');
         setMessages([]);
       }
     } catch (err) {
-      showToast(errorCopy('读取 WebChat 会话失败', '请刷新页面后重试', err), 'error');
+      if (request === sessionLoadRef.current) {
+        showToast(errorCopy('读取 WebChat 会话失败', '请刷新页面后重试', err), 'error');
+      }
     } finally {
-      setLoading(false);
+      if (request === sessionLoadRef.current) setLoading(false);
     }
   }, [activate, authDisabled, showToast]);
 
@@ -347,6 +356,7 @@ export function WebChatView({
     sseAbortRef.current?.abort();
     sseAbortRef.current = null;
     sseSessionRef.current = '';
+    sseReadyRef.current = null;
   }, []);
 
   /**
@@ -356,8 +366,9 @@ export function WebChatView({
   const connectSse = React.useCallback(
     async (sessionId: string): Promise<boolean> => {
       if (!sessionId) return false;
-      if (sseSessionRef.current === sessionId && sseAbortRef.current && !sseAbortRef.current.signal.aborted) {
-        return true;
+      const existing = sseAbortRef.current;
+      if (sseSessionRef.current === sessionId && existing && !existing.signal.aborted && sseReadyRef.current) {
+        return waitForReadyOrAbort(sseReadyRef.current, existing.signal, 2500);
       }
       closeSse();
       const ac = new AbortController();
@@ -365,20 +376,23 @@ export function WebChatView({
       sseSessionRef.current = sessionId;
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       let resolveReady: (ready: boolean) => void = () => {};
-      let readySettled = false;
-      const ready = new Promise<boolean>((resolve) => {
-        resolveReady = (value) => {
-          if (readySettled) return;
-          readySettled = true;
-          resolve(value);
-        };
-      });
+      let isReady = false;
+      const resetReady = () => {
+        isReady = false;
+        const ready = new Promise<boolean>((resolve) => {
+          resolveReady = resolve;
+        });
+        sseReadyRef.current = ready;
+        return ready;
+      };
+      const ready = resetReady();
       let reconnectAttempt = 0;
 
       const handleEvent = (event: string, data: unknown) => {
         if (sseAbortRef.current !== ac || activeIdRef.current !== sessionId) return;
         if (event === 'ready') {
           reconnectAttempt = 0;
+          isReady = true;
           resolveReady(true);
           // The turn may finish between the last history read and this connection becoming ready.
           void loadSessions(sessionId);
@@ -522,7 +536,7 @@ export function WebChatView({
             if (res.status === 401) {
               window.dispatchEvent(new CustomEvent('kenshio:unauthorized'));
               ac.abort();
-              return;
+              break;
             }
             if (!res.ok || !res.body) throw new Error(`SSE HTTP ${res.status}`);
             reader = res.body.getReader();
@@ -561,6 +575,7 @@ export function WebChatView({
           } catch {
             if (ac.signal.aborted) break;
           } finally {
+            if (isReady && !ac.signal.aborted && sseAbortRef.current === ac) resetReady();
             if (reader) {
               try {
                 await reader.cancel();
@@ -585,6 +600,7 @@ export function WebChatView({
         if (sseAbortRef.current === ac) {
           sseAbortRef.current = null;
           sseSessionRef.current = '';
+          sseReadyRef.current = null;
         }
         resolveReady(false);
       };
@@ -596,15 +612,16 @@ export function WebChatView({
   );
 
   React.useEffect(() => {
-    if (activeId) void connectSse(activeId);
+    if (activeId && !authDisabled) void connectSse(activeId);
     else closeSse();
-  }, [activeId, closeSse, connectSse]);
+  }, [activeId, authDisabled, closeSse, connectSse]);
 
   React.useEffect(() => () => closeSse(), [closeSse]);
 
   React.useEffect(() => {
     void loadSessions();
-  }, []);
+    return () => { sessionLoadRef.current += 1; };
+  }, [loadSessions]);
 
   React.useEffect(() => {
     if (!sending) return;
@@ -692,6 +709,11 @@ export function WebChatView({
     textareaRef.current?.focus();
   };
 
+  const chooseNewChatMode = (mode: 'private' | 'group') => {
+    choseNewChatModeRef.current = true;
+    setNewChatMode(mode);
+  };
+
   const abortActiveTurn = async () => {
     const sid = activeIdRef.current;
     const turnId = streamTurnRef.current;
@@ -727,7 +749,7 @@ export function WebChatView({
     setDeleting(true);
     try {
       await api('DELETE', `/api/ext/${WEBCHAT}/sessions/${encodeURIComponent(pendingDelete.id)}`);
-      if (pendingDelete.id === activeId) newChat();
+      if (pendingDelete.id === activeIdRef.current) newChat();
       setPendingDelete(null);
       await loadSessions();
       showToast('会话已删除', 'success');
@@ -1055,7 +1077,8 @@ export function WebChatView({
         ? `group:${chatDefaults.mockGroupId || 'webchat-test-group'}`
         : `private:${chatDefaults.senderId || 'web-guest'}`);
     if (
-      (!text && pendingFiles.length === 0)
+      authDisabled
+      || (!text && pendingFiles.length === 0)
       || sending
       || recording
       || transcribing
@@ -1074,13 +1097,14 @@ export function WebChatView({
     streamTurnRef.current = '';
     setStreaming(EMPTY_STREAM);
     const filesToSend = pendingFiles;
-    setDraft('');
-    setPendingFiles([]);
-    setQuotedMessage(null);
     if (!activeId) activate(targetSessionId);
     try {
       const connected = await connectSse(targetSessionId);
+      if (activeIdRef.current !== targetSessionId) return;
       if (!connected) throw new Error('实时连接未就绪，请刷新页面后重试');
+      setDraft((current) => current === draft ? '' : current);
+      setPendingFiles((current) => current.filter((file) => !filesToSend.includes(file)));
+      setQuotedMessage((current) => current === quotedMessage ? null : current);
       const data = await api<{
         ok: boolean;
         sessionId?: string;
@@ -1183,20 +1207,20 @@ export function WebChatView({
   const draftLooksSandbox = SANDBOX_HINTS.some((hint) => draft.toLowerCase().includes(hint.toLowerCase()));
 
   return (
-    <div className="flex h-[calc(100vh-5.5rem)] min-h-[580px] flex-col gap-3.5 lg:flex-row">
+    <div className="flex h-[calc(100dvh-5rem)] min-h-[540px] flex-col gap-3.5 lg:h-[calc(100dvh-2rem)] lg:flex-row">
       {/* 左侧会话列表 */}
-      <aside className="kenshio-surface flex min-h-0 max-h-[240px] w-full shrink-0 flex-col p-3 lg:max-h-none lg:w-[276px]">
+      <aside className="kenshio-surface flex min-h-0 max-h-[220px] w-full shrink-0 flex-col rounded-[14px] p-3 lg:h-full lg:max-h-none lg:w-[276px]">
         <div className="flex items-center justify-between gap-2 pb-2.5">
           <div className="flex items-center gap-2">
-            <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">对话列表</span>
-            <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 font-mono text-[12px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+            <span className="text-[13px] font-semibold text-[var(--coss-text)]">对话列表</span>
+            <span className="rounded-full bg-[var(--coss-surface-subtle)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--coss-muted)]">
               {sessions.length}
             </span>
           </div>
           <div className="flex items-center gap-1">
             <button
               type="button"
-              className="rounded-lg p-1.5 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              className="rounded-lg p-1.5 text-[var(--coss-muted)] transition-colors hover:bg-[var(--coss-surface-subtle)] hover:text-[var(--coss-text)] cursor-pointer"
               title="刷新会话"
               onClick={() => void loadSessions()}
             >
@@ -1204,7 +1228,7 @@ export function WebChatView({
             </button>
             <button
               type="button"
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[#0f766e] px-2.5 py-1 text-[12px] font-medium text-white transition-colors hover:bg-[#115e59] dark:bg-[#38b2ac] dark:text-[#051d1c] dark:hover:bg-[#4fd1c5]"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--coss-brand)] px-2.5 py-1 text-[12px] font-medium text-[var(--coss-brand-btn-fg)] transition-[background-color,transform] duration-150 hover:bg-[var(--coss-brand-hover)] active:scale-[0.98]"
               title="开启新对话"
               onClick={newChat}
             >
@@ -1222,7 +1246,7 @@ export function WebChatView({
             value={sessionFilter}
             onChange={(e) => setSessionFilter(e.target.value)}
             placeholder="搜索历史对话…"
-            className="h-8 w-full rounded-[10px] border border-black/[0.08] bg-black/[0.025] pl-8 pr-3 text-[13px] text-zinc-800 outline-none transition-colors placeholder:text-zinc-400 focus:border-[#0f766e] focus:bg-white dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-100 dark:focus:border-[#38b2ac] dark:focus:bg-[#14161a]"
+            className="h-8 w-full rounded-[10px] border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] pl-8 pr-3 text-[13px] text-[var(--coss-text)] outline-none transition-[border-color,background-color,box-shadow] duration-150 placeholder:text-[var(--coss-muted)]/70 focus:border-[var(--coss-brand)] focus:bg-[var(--coss-input-bg)] focus:ring-2 focus:ring-[var(--coss-ring)]"
           />
         </div>
 
@@ -1248,8 +1272,8 @@ export function WebChatView({
                   className={cn(
                     'group relative flex items-center gap-2 rounded-[10px] px-2.5 py-2 text-[13px] transition-colors',
                     active
-                      ? 'bg-black/[0.06] text-zinc-950 dark:bg-white/[0.09] dark:text-zinc-50'
-                      : 'text-zinc-600 hover:bg-black/[0.035] dark:text-zinc-300 dark:hover:bg-white/[0.05]',
+                      ? 'bg-[var(--coss-brand-soft)] text-[var(--coss-text)]'
+                      : 'text-[var(--coss-muted)] hover:bg-[var(--coss-surface-subtle)] hover:text-[var(--coss-text)]',
                   )}
                 >
                   {renamingId === session.id ? (
@@ -1332,18 +1356,18 @@ export function WebChatView({
       </aside>
 
       {/* 右侧沉浸式聊天画布 */}
-      <section className="kenshio-surface flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex items-center justify-between gap-3 border-b border-zinc-200/70 px-5 py-3 dark:border-zinc-800/80">
+      <section className="kenshio-surface flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] lg:h-full">
+        <header className="flex items-center justify-between gap-3 border-b border-[var(--coss-border)] px-5 py-3">
           <div className="flex min-w-0 items-center gap-2.5">
             <span className="kenshio-brand-mark flex size-8 shrink-0 items-center justify-center rounded-xl text-[13px] font-bold text-white">
               汐
             </span>
             <div className="min-w-0">
-              <div className="truncate text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              <div className="truncate text-sm font-semibold text-[var(--coss-text)]">
                 {activeSession?.title || (activeId ? '当前对话' : '开启一段新对话')}
               </div>
-              <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-zinc-400">
-                <span className="size-1.5 rounded-full bg-teal-500" />
+              <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-[var(--coss-muted)]">
+                <span className="size-1.5 rounded-full bg-[var(--coss-brand)]" />
                 <span className="truncate">
                   {activeSession
                     ? `${activeSession.chatType === 'group' ? '群聊模拟空间' : '私聊空间'} · 支持隔离沙箱绘图与文件导出`
@@ -1358,42 +1382,42 @@ export function WebChatView({
             <button
               type="button"
               onClick={() => setActivePanel((value) => (value === 'artifacts' ? null : 'artifacts'))}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200/90 bg-white px-2.5 py-1.5 text-[12px] font-medium text-zinc-600 shadow-2xs hover:border-teal-400/60 hover:text-teal-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:border-teal-500/40 dark:hover:text-teal-300"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-[var(--coss-border)] bg-[var(--coss-surface)] px-2.5 py-1.5 text-[12px] font-medium text-[var(--coss-text)] shadow-2xs transition-colors hover:border-[var(--coss-brand-border)] hover:text-[var(--coss-brand-fg)]"
             >
               <PanelRightOpen className="size-3.5" />
               产物 {artifacts.length}
             </button>
           )}
           {!activeId ? (
-            <div className="inline-flex shrink-0 items-center rounded-xl border border-zinc-200/90 bg-zinc-100/80 p-0.5 text-[12px] dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="inline-flex shrink-0 items-center rounded-xl border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] p-0.5 text-[12px]">
               <button
                 type="button"
-                onClick={() => setNewChatMode('private')}
+                onClick={() => chooseNewChatMode('private')}
                 className={cn(
-                  'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-[background-color,border-color,color,box-shadow,opacity,transform]',
+                  'inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-colors',
                   newChatMode === 'private'
-                    ? 'bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100'
-                    : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400',
+                    ? 'bg-[var(--coss-surface)] text-[var(--coss-brand-fg)] shadow-2xs'
+                    : 'text-[var(--coss-muted)] hover:text-[var(--coss-text)]',
                 )}
               >
                 <User className="size-3" /> 私聊
               </button>
               <button
                 type="button"
-                onClick={() => setNewChatMode('group')}
+                onClick={() => chooseNewChatMode('group')}
                 className={cn(
-                  'inline-flex items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-[background-color,border-color,color,box-shadow,opacity,transform]',
+                  'inline-flex cursor-pointer items-center gap-1 rounded-lg px-2.5 py-1 font-medium transition-colors',
                   newChatMode === 'group'
-                    ? 'bg-white text-zinc-900 shadow-2xs dark:bg-zinc-800 dark:text-zinc-100'
-                    : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400',
+                    ? 'bg-[var(--coss-surface)] text-[var(--coss-brand-fg)] shadow-2xs'
+                    : 'text-[var(--coss-muted)] hover:text-[var(--coss-text)]',
                 )}
               >
                 <Users className="size-3" /> 模拟群聊
               </button>
             </div>
           ) : (
-            <span className="hidden shrink-0 items-center gap-1.5 rounded-full border border-zinc-200/80 bg-zinc-50 px-2.5 py-1 text-[12px] font-medium text-zinc-500 sm:inline-flex dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400">
-              <Bot className="size-3 text-teal-500" />
+            <span className="hidden shrink-0 items-center gap-1.5 rounded-full border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] px-2.5 py-1 text-[12px] font-medium text-[var(--coss-muted)] sm:inline-flex">
+              <Bot className="size-3 text-[var(--coss-brand-fg)]" />
               网页工作台
             </span>
           )}
@@ -1439,15 +1463,15 @@ export function WebChatView({
                           void send(item.prompt);
                         }
                       }}
-                      className="group cursor-pointer rounded-2xl border border-zinc-200/85 bg-zinc-50/60 p-3.5 text-left transition-[background-color,border-color,color,box-shadow,opacity,transform] hover:border-teal-400/60 hover:bg-teal-50/40 hover:shadow-xs disabled:cursor-not-allowed disabled:opacity-55 dark:border-zinc-800 dark:bg-zinc-900/50 dark:hover:border-teal-500/40 dark:hover:bg-teal-950/25"
+                      className="group cursor-pointer rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)]/75 p-3.5 text-left transition-colors hover:border-[var(--coss-brand-border)] hover:bg-[var(--coss-brand-soft)] disabled:cursor-not-allowed disabled:opacity-55"
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">{item.title}</span>
-                        <span className="text-[12px] font-medium text-teal-700 dark:text-teal-400">
+                        <span className="text-[13px] font-semibold text-[var(--coss-text)]">{item.title}</span>
+                        <span className="text-[12px] font-medium text-[var(--coss-brand-fg)]">
                           {item.tag}
                         </span>
                       </div>
-                      <p className="mt-1 line-clamp-2 text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                      <p className="mt-1 line-clamp-2 text-[12px] leading-relaxed text-[var(--coss-muted)]">
                         {item.prompt}
                       </p>
                     </button>
@@ -1456,7 +1480,7 @@ export function WebChatView({
               </div>
             ) : (
               messages.map((message, index) => (
-                <div key={`${message.ts}-${index}`} className={cn('group flex gap-3', message.role === 'user' ? 'justify-end' : 'justify-start')}>
+                <div key={`${message.ts}-${index}`} className={cn('kenshio-msg-in group flex gap-3', message.role === 'user' ? 'justify-end' : 'justify-start')}>
                   {message.role === 'assistant' && (
                     <span className="kenshio-brand-mark mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-xl text-[12px] font-bold text-white">
                       汐
@@ -1472,8 +1496,8 @@ export function WebChatView({
                       className={cn(
                         'inline-block max-w-full break-words rounded-[14px] px-4 py-2.5 text-left',
                         message.role === 'user'
-                          ? 'rounded-br-[5px] bg-[#0f766e] text-[13px] leading-relaxed whitespace-pre-wrap text-white dark:bg-[#1e4d4a] dark:text-zinc-50'
-                          : 'rounded-bl-[5px] border border-black/[0.07] bg-zinc-50/90 text-zinc-800 dark:border-white/[0.08] dark:bg-[#1a1d23] dark:text-zinc-100',
+                          ? 'rounded-br-[5px] bg-[var(--coss-chat-user-bg)] text-[13px] leading-relaxed whitespace-pre-wrap text-[var(--coss-chat-user-fg)] shadow-[var(--coss-shadow-xs)]'
+                          : 'rounded-bl-[5px] border border-[var(--coss-chat-ai-border)] bg-[var(--coss-chat-ai-bg)] text-[var(--coss-text)] shadow-[var(--coss-shadow-xs)]',
                       )}
                     >
                       {message.role === 'assistant' ? (
@@ -1631,7 +1655,7 @@ export function WebChatView({
                             {((message.telemetry.totalMs ?? 0) / 1000).toFixed(2)}s
                           </span>
                           {typeof message.telemetry.cacheHitRate === 'number' && (
-                            <span className="rounded-md bg-teal-50 px-1.5 py-0.5 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300">
+                            <span className="rounded-md bg-[var(--coss-brand-soft)] px-1.5 py-0.5 text-[var(--coss-brand-fg)]">
                               缓存 {(message.telemetry.cacheHitRate * 100).toFixed(0)}%
                             </span>
                           )}
@@ -1736,17 +1760,17 @@ export function WebChatView({
         </div>
 
         {/* 底部输入坞 */}
-        <footer className="border-t border-black/[0.07] bg-zinc-50/60 px-4 py-3 sm:px-6 dark:border-white/[0.07] dark:bg-[#101216]/70">
+        <footer className="border-t border-[var(--coss-border)] bg-[var(--coss-surface-subtle)]/50 px-4 py-3 sm:px-6">
           <div className="mx-auto max-w-3xl">
             {quotedMessage && (
-              <div className="mb-2 flex items-start gap-2 rounded-xl border border-teal-200/70 bg-teal-50/60 px-3 py-2 text-[12px] text-teal-800 dark:border-teal-900/60 dark:bg-teal-950/30 dark:text-teal-200">
+              <div className="mb-2 flex items-start gap-2 rounded-xl border border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)] px-3 py-2 text-[12px] text-[var(--coss-brand-fg)]">
                 <Quote className="mt-0.5 size-3 shrink-0" />
                 <div className="min-w-0 flex-1">
                   <p className="font-medium">
                     引用{quotedMessage.role === 'user' ? '我的消息' : '栞汐的回复'}
                     {quotedMessage.atomId ? ` · ${quotedMessage.atomId.slice(0, 8)}` : ''}
                   </p>
-                  <p className="mt-0.5 line-clamp-2 text-teal-700/80 dark:text-teal-300/80">
+                  <p className="mt-0.5 line-clamp-2 opacity-85">
                     {quotedMessage.text || '（媒体消息）'}
                   </p>
                 </div>
@@ -1754,7 +1778,7 @@ export function WebChatView({
                   type="button"
                   aria-label="取消引用"
                   onClick={() => setQuotedMessage(null)}
-                  className="rounded p-0.5 text-teal-600 hover:bg-teal-600/10 dark:text-teal-300"
+                  className="cursor-pointer rounded p-0.5 text-[var(--coss-brand-fg)] hover:bg-[var(--coss-surface)]/50"
                 >
                   <X className="size-3.5" />
                 </button>
@@ -1765,7 +1789,7 @@ export function WebChatView({
                 <button
                   type="button"
                   onClick={() => scrollToBottom('smooth')}
-                  className="pointer-events-auto inline-flex cursor-pointer items-center gap-1 rounded-full border border-black/[0.1] bg-white px-3 py-1.5 text-[12px] font-medium text-zinc-700 shadow-sm transition-colors hover:border-[#0f766e]/40 hover:text-[#0f766e] dark:border-white/[0.12] dark:bg-[#181a1f] dark:text-zinc-200 dark:hover:text-[#38b2ac]"
+                  className="pointer-events-auto inline-flex cursor-pointer items-center gap-1 rounded-full border border-[var(--coss-border-strong)] bg-[var(--coss-surface)] px-3 py-1.5 text-[12px] font-medium text-[var(--coss-text)] shadow-sm transition-[border-color,color,background-color] duration-150 hover:border-[var(--coss-brand-border)] hover:text-[var(--coss-brand-fg)]"
                 >
                   <ArrowDown className="size-3.5" />
                   回到底部
@@ -1786,10 +1810,10 @@ export function WebChatView({
                 if (event.dataTransfer.files?.length) void addPendingFiles(event.dataTransfer.files);
               }}
               className={cn(
-                'flex items-end gap-2 rounded-[14px] border bg-white p-2 transition-colors focus-within:border-[#0f766e] focus-within:ring-2 focus-within:ring-[#0f766e]/15 dark:bg-[#14161a] dark:focus-within:border-[#38b2ac] dark:focus-within:ring-[#38b2ac]/20',
+                'flex items-end gap-2 rounded-[14px] border bg-[var(--coss-input-bg)] p-2 transition-[border-color,box-shadow,background-color] duration-150 focus-within:border-[var(--coss-brand)] focus-within:ring-2 focus-within:ring-[var(--coss-ring)]',
                 dragActive
-                  ? 'border-[#0f766e] ring-2 ring-[#0f766e]/20 dark:border-[#38b2ac]'
-                  : 'border-black/[0.09] dark:border-white/[0.1]',
+                  ? 'border-[var(--coss-brand)] ring-2 ring-[var(--coss-ring)]'
+                  : 'border-[var(--coss-border-strong)]',
               )}
             >
               <input
@@ -1919,7 +1943,7 @@ export function WebChatView({
                   type="button"
                   onClick={() => void send()}
                   disabled={authDisabled || (!draft.trim() && pendingFiles.length === 0) || sending || recording || transcribing}
-                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[10px] bg-[#0f766e] px-4 text-[13px] font-medium text-white transition-colors hover:bg-[#115e59] disabled:cursor-not-allowed disabled:opacity-40 dark:bg-[#38b2ac] dark:text-[#051d1c] dark:hover:bg-[#4fd1c5]"
+                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[10px] bg-[var(--coss-brand)] px-4 text-[13px] font-medium text-[var(--coss-brand-btn-fg)] transition-[background-color,transform] duration-150 hover:bg-[var(--coss-brand-hover)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {sending ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
                   <span>发送</span>

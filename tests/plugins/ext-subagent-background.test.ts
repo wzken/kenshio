@@ -84,7 +84,8 @@ async function setup(options: {
       }));
     },
   };
-  if (!options.withoutJobs) await ctx.plugin(jobs, { maxJobsPerOwner: 10, effects: dispatcher });
+  ctx.provide('effects', dispatcher);
+  if (!options.withoutJobs) await ctx.plugin(jobs, { maxJobsPerOwner: 10 });
   const calls: ChatRequest[] = [];
   const fake = createFakeLlm();
   fake.service.chat = async (req) => {

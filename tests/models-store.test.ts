@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { writeStoreFiles } from '../src/plugins/webui/models/store.ts';
 import {
   MODEL_STORE_SCHEMA_VERSION,
   MASKED_API_KEY,
@@ -28,6 +29,7 @@ import {
   updateSource,
   writeRoles,
 } from '../src/plugins/webui/models-store.ts';
+import { forall } from './helpers/property.ts';
 
 /**
  * 双文件模型存储：endpoints.json + model-catalog.json。
@@ -59,6 +61,70 @@ describe('models-store (two-file model storage)', () => {
   function readText(dataDir: string, name: string): string {
     return fs.readFileSync(path.join(dataDir, name), 'utf8');
   }
+
+  it.each([false, true])('restores both model files after a partial write (existing endpoints: %s)', (exists) => {
+    const dataDir = makeDataDir();
+    const endpoints = path.join(dataDir, 'endpoints.json');
+    const catalog = path.join(dataDir, 'model-catalog.json');
+    const oldEndpoints = '{"endpoints": []}\n';
+    const oldCatalog = '{}\n';
+    if (exists) fs.writeFileSync(endpoints, oldEndpoints);
+    fs.writeFileSync(catalog, oldCatalog);
+    const rename = fs.renameSync;
+    const failingRename = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      if (to === catalog) throw new Error('test catalog write failure');
+      rename(from, to);
+    });
+    try {
+      expect(() => writeStoreFiles(dataDir, [
+        { name: 'endpoints.json', value: { generation: 'new' } },
+        { name: 'model-catalog.json', value: { generation: 'new' } },
+      ])).toThrow('test catalog write failure');
+      expect(fs.existsSync(endpoints)).toBe(exists);
+      if (exists) expect(fs.readFileSync(endpoints, 'utf8')).toBe(oldEndpoints);
+      expect(fs.readFileSync(catalog, 'utf8')).toBe(oldCatalog);
+    } finally {
+      failingRename.mockRestore();
+    }
+  });
+
+  it('restores the original bytes and file presence regardless of write order and failure point', () => {
+    forall('model store writes are atomic across both files', (rng) => ({
+      reverse: rng.bool(),
+      failureIndex: rng.pick([0, 1, undefined]),
+      previous: [0, 1].map(() => rng.bool() ? `${rng.pick([' ', '\n', '\t'])}${JSON.stringify({
+        generation: rng.string('abcdef012345', 1, 16),
+      })}\n` : undefined),
+      generation: rng.int(1, 10_000),
+    }), ({ reverse, failureIndex, previous, generation }) => {
+      const dataDir = makeDataDir();
+      const names = ['endpoints.json', 'model-catalog.json'] as const;
+      const order = reverse ? [...names].reverse() : [...names];
+      const files = names.map((name) => path.join(dataDir, name));
+      files.forEach((file, index) => {
+        const content = previous[index];
+        if (content !== undefined) fs.writeFileSync(file, content);
+      });
+      const writes = order.map((name) => ({ name, value: { generation, name } }));
+      const failureTarget = failureIndex === undefined ? undefined : path.join(dataDir, order[failureIndex]!);
+      const rename = fs.renameSync;
+      const failingRename = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        if (to === failureTarget) throw new Error('test model store rename failure');
+        rename(from, to);
+      });
+      try {
+        if (failureTarget === undefined) {
+          writeStoreFiles(dataDir, writes);
+          expect(names.map((name) => readJson(dataDir, name))).toEqual(names.map((name) => ({ generation, name })));
+        } else {
+          expect(() => writeStoreFiles(dataDir, writes)).toThrow('test model store rename failure');
+          expect(files.map((file) => fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : undefined)).toEqual(previous);
+        }
+      } finally {
+        failingRename.mockRestore();
+      }
+    }, { runs: 32 });
+  });
 
   const CAPS = { vision: false, tools: true, jsonMode: true, reasoning: false, embedding: false, decision: false };
 

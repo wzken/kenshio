@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context, type PluginConfigSchema } from '../src/contracts.ts';
+import * as pluginManagerPlugin from '../src/plugins/webui/plugin-manager.ts';
 import { PluginManagerServiceImpl, type CorePluginMeta } from '../src/plugins/webui/plugin-manager.ts';
 
 const schema: PluginConfigSchema = {
@@ -132,5 +134,90 @@ describe('plugin manager async configuration lifecycle', () => {
     fs.writeFileSync(configsPath, JSON.stringify({ strategy: { config: { port: 8080, value: 3 } } }));
     await expect(manager.reloadSavedConfigs()).resolves.toEqual({ requiresRestart: false });
     expect(hotReload).toHaveBeenCalledTimes(3);
+  });
+
+  it('drains an active configuration save and rejects queued saves on manager disposal', async () => {
+    const rootDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'kenshio-manager-shutdown-'));
+    const dataDir = path.join(rootDir, 'data');
+    const ctx = new Context();
+    cleanups.push(() => {
+      expect(fs.realpathSync(rootDir)).toBe(rootDir);
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    });
+    cleanups.push(() => ctx.root.fiber.dispose());
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const hotReload = vi.fn(async () => {
+      entered.resolve();
+      await finish.promise;
+    });
+    const fiber = await ctx.plugin(pluginManagerPlugin, {
+      rootDir, dataDir, corePlugins: [{ name: 'strategy', schema, hotReload }],
+    });
+    const manager = ctx.pluginManager;
+    const active = manager.savePluginConfig('strategy', { value: 1 });
+    await entered.promise;
+    const queued = manager.savePluginConfig('strategy', { value: 2 }).catch((error: unknown) => error);
+    const stopped = vi.fn();
+    const stopping = fiber.dispose().then(stopped);
+    try {
+      await setImmediate();
+      expect(stopped).not.toHaveBeenCalled();
+      await expect(manager.savePluginConfig('strategy', { value: 3 })).rejects.toThrow(/stopping/i);
+    } finally {
+      finish.resolve();
+      await Promise.allSettled([active, queued, stopping]);
+    }
+    expect(await queued).toEqual(expect.objectContaining({ message: expect.stringMatching(/stopping/i) }));
+    expect(hotReload).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fs.readFileSync(path.join(dataDir, 'plugin-configs.json'), 'utf8'))).toMatchObject({
+      strategy: { config: { value: 1 } },
+    });
+    expect(ctx.get('pluginManager')).toBeUndefined();
+  });
+
+  it('waits for extension cleanup and stops a concurrent reload before loading the replacement', async () => {
+    const rootDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'kenshio-manager-reload-shutdown-'));
+    const pluginsDir = path.join(rootDir, 'plugins');
+    const ctx = new Context();
+    cleanups.push(() => {
+      expect(fs.realpathSync(rootDir)).toBe(rootDir);
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    });
+    cleanups.push(() => ctx.root.fiber.dispose());
+    fs.mkdirSync(pluginsDir);
+    const file = path.join(pluginsDir, 'ext-shutdown-fixture.ts');
+    fs.writeFileSync(file, 'export const name = "ext-shutdown-fixture"; export function apply() {}\n');
+
+    const managerFiber = await ctx.plugin(pluginManagerPlugin, { rootDir, dataDir: path.join(rootDir, 'data') });
+    const manager = ctx.pluginManager;
+    await manager.loadAllUserPlugins();
+    const [extension] = [...ctx.registry.values()].find(({ name }) => name === 'ext-shutdown-fixture')!.fibers;
+    const cleanupEntered = Promise.withResolvers<void>();
+    const finishCleanup = Promise.withResolvers<void>();
+    extension!.ctx.effect(() => async () => {
+      cleanupEntered.resolve();
+      await finishCleanup.promise;
+    });
+    const replacement = vi.fn();
+    ctx.on('internal/plugin', (fiber) => {
+      if (fiber.name === 'ext-shutdown-fixture' && fiber.uid !== null) replacement();
+    });
+
+    const reloading = expect(manager.reload('ext-shutdown-fixture')).rejects.toThrow(/stopping/i);
+    await cleanupEntered.promise;
+    const stopped = vi.fn();
+    const stopping = managerFiber.dispose().then(stopped);
+    try {
+      await setImmediate();
+      expect(stopped).not.toHaveBeenCalled();
+    } finally {
+      finishCleanup.resolve();
+      await stopping;
+    }
+    await reloading;
+    expect(replacement).not.toHaveBeenCalled();
+    expect([...ctx.registry.values()].map(({ name }) => name)).not.toContain('ext-shutdown-fixture');
+    expect(fs.readdirSync(pluginsDir)).toEqual(['ext-shutdown-fixture.ts']);
   });
 });

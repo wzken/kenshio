@@ -1,4 +1,6 @@
 {
-  "updatedAt": "2026-11-22T19:40:32.866Z",
-  "counts": {}
+  "updatedAt": "2026-12-06T15:59:21.795Z",
+  "counts": {
+    "@typescript-eslint/no-unused-vars": 3
+  }
 }

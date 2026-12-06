@@ -3,6 +3,7 @@ import type { Database } from 'better-sqlite3';
 import type {
   ActorJob,
   ActorScheduler,
+  StoppableActorScheduler,
   Context,
   Decision,
   EffectDispatcher,
@@ -16,20 +17,16 @@ import type {
   MediaVault,
   OutboundMessage,
   PersonaContext,
-  PersonaStore,
   PipelineRequest,
   PipelineService,
   PlatformManager,
-  PrivacyWall,
   ProactiveFeedback,
-  RecallService,
   ReplyContent,
   ScopeKey,
   TurnMeta,
   TurnTraceRecord,
   UnifiedImpulse,
   UnifiedMessageEvent,
-  WorkingMemoryAssembler,
 } from '../contracts.ts';
 import { normalizeProactiveConfig } from '../contracts.ts';
 import { mergeActorJobs, type ControlledSteerScheduler, type MergedActorBatch } from './actor.ts';
@@ -52,7 +49,7 @@ import { recordTurnTrace } from './replay.ts';
 import { impulseFromEvent, scopeKeyOf, sessionIdOfScope, viewerOf, visibilityOfChat } from './scope.ts';
 import { estimateTextTokens } from './token-estimate.ts';
 import type { InboundEnricher } from '../runtime/media-ingest.ts';
-import { createDeadline, raceWithSignal, timeoutOf } from './timeout.ts';
+import { createDeadline, raceWithSignal } from './timeout.ts';
 import type { TurnJobResult } from './contracts.ts';
 import type { PipelineRuntimeConfig } from './reply-format.ts';
 
@@ -84,14 +81,10 @@ export interface TurnRunnerOptions {
   ctx: Context;
   db: Database;
   graph: ExplicitStateGraph;
-  actor: ActorScheduler & ControlledSteerScheduler;
+  actor: StoppableActorScheduler & ControlledSteerScheduler;
   effects: EffectDispatcher;
   platform: PlatformManager;
   pipeline: PipelineService;
-  workingMemory: WorkingMemoryAssembler;
-  recall: RecallService;
-  personas: PersonaStore;
-  privacy: PrivacyWall;
   governance?: GovernanceService;
   feedback?: ProactiveFeedback;
   llm?: LlmService;
@@ -156,12 +149,6 @@ function canSteer(event: UnifiedMessageEvent, inbound: InboundMessage | undefine
   return true;
 }
 
-function callerIdOf(impulse: UnifiedImpulse): string {
-  if (impulse.senderId === 'ext-cron') return 'ext-cron';
-  if (impulse.kind === 'proactive') return 'proactive';
-  return 'chat';
-}
-
 /** 只覆盖 chat 调用归因；其余能力原样委托，避免把路由器实例拆散。 */
 function llmWithCaller(llm: LlmService, callerId: string): LlmService {
   return {
@@ -187,7 +174,7 @@ function slotCharLimit(contextWindow?: number): number {
 }
 
 export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
-  const { ctx, db, actor, effects, platform, pipeline, workingMemory, recall, personas, privacy } = options;
+  const { ctx, db, actor, effects, platform, pipeline } = options;
   const now = options.now ?? (() => Date.now());
   const config = options.config ?? {};
   const log = options.log ?? {
@@ -231,13 +218,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
        SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
     ).run(scopeKey, JSON.stringify({ ...config, suppressedUntil: until }), at);
   }
-  const personaResolver = createPersonaResolver({
-    personas,
-    ...(config.defaultPersonaId ? { defaultPersonaId: config.defaultPersonaId } : {}),
-    ...(config.defaultPersonaName ? { defaultPersonaName: config.defaultPersonaName } : {}),
-    ...(config.defaultPersonaBody ? { defaultPersonaBody: config.defaultPersonaBody } : {}),
-    log: { info: (message: string) => log.info(message) },
-  });
   const pending = new Map<string, TurnBatchEntry>();
   const activePersonas = new Map<ScopeKey, PersonaContext>();
   const wakeStates = new Map<ScopeKey, WakeGateState>();
@@ -575,63 +555,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     };
   }
 
-  /**
-   * 主链查询向量：有嵌入服务时真实生成（带短超时），失败/超时降级纯 FTS。
-   * 返回 undefined 表示本轮不走向量两路，绝不影响回复。
-   */
-  async function queryEmbeddingForRecall(
-    text: string,
-    signal: AbortSignal,
-  ): Promise<Float32Array | undefined> {
-    const llm = options.llm;
-    const trimmed = text.trim();
-    if (!llm || !trimmed || typeof llm.embed !== 'function') return undefined;
-    let profile;
-    try {
-      profile = llm.embedProfile?.('text');
-    } catch (err) {
-      log.warn('读取嵌入档位失败（本轮降级纯 FTS）', err);
-      return undefined;
-    }
-    // 未配置嵌入模型是正常部署形态：不告警、也不产生 embedding 开销。
-    if (!profile) return undefined;
-    const timeoutMs = Math.max(0, Math.floor(config.recallEmbedTimeoutMs ?? 1200));
-    // 超时必须是**真 deadline**：仅把 signal 传给上游只对配合的实现有效，
-    // 非协作的 embed 仍会永久挂起并拖死整轮回复。这里对 Promise 直接限时，
-    // 同时把 signal 透传下去以便上游取消底层请求。
-    const deadline = createDeadline(signal, timeoutMs, 'RECALL_EMBED');
-    try {
-      signal.throwIfAborted();
-      const pending = llm.embed({ texts: [trimmed], kind: 'query', signal: deadline.signal });
-      const out = await raceWithSignal(pending, deadline.signal);
-      const vector = out?.vectors?.[0];
-      if (!vector || vector.length === 0) {
-        log.warn('查询向量为空（本轮降级纯 FTS）', { scopeKey: undefined, size: 0 });
-        return undefined;
-      }
-      const expected = Math.max(1, Math.floor(profile.hotDim ?? profile.dim));
-      if (vector.length < expected) {
-        log.warn('查询向量维度低于索引维度（本轮降级纯 FTS）', {
-          actualDim: vector.length,
-          expectedDim: expected,
-          modelId: profile.modelUid ?? profile.id,
-        });
-        return undefined;
-      }
-      return vector.length === expected ? vector : vector.slice(0, expected);
-    } catch (err) {
-      if (signal.aborted) throw err;
-      log.warn('查询向量生成失败（本轮降级纯 FTS）', {
-        timeoutMs,
-        timedOut: Boolean(timeoutOf(deadline.signal, 'RECALL_EMBED')),
-        message: errorMessage(err),
-      });
-      return undefined;
-    } finally {
-      deadline.dispose();
-    }
-  }
-
   function knownUser(uid: string, network: string): boolean {
     if (!/^[A-Za-z0-9_-]+$/.test(network)) return false;
     try {
@@ -706,6 +629,18 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     turnConfig: TurnRunnerConfig,
     wakeConfig: WakeGateConfig,
   ): Promise<void> {
+    const cognitive = ctx.get('cognitive');
+    const workingMemory = ctx.get('workingMemory');
+    if (!cognitive || !workingMemory) throw new Error('Required memory services unavailable');
+    const { personas, privacy } = cognitive;
+    const recall = ctx.get('recall');
+    const personaResolver = createPersonaResolver({
+      personas,
+      ...(config.defaultPersonaId ? { defaultPersonaId: config.defaultPersonaId } : {}),
+      ...(config.defaultPersonaName ? { defaultPersonaName: config.defaultPersonaName } : {}),
+      ...(config.defaultPersonaBody ? { defaultPersonaBody: config.defaultPersonaBody } : {}),
+      log: { info: (message: string) => log.info(message) },
+    });
     const leadEntry = entries.find((entry) => entry.impulse.id === batch.lead.id) ?? entries[0]!;
     const platformScopeKey = leadEntry.platformScopeKey;
     const scopeKey = batch.lead.impulse.scopeKey;
@@ -730,6 +665,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     else delete impulse.mentionsAll;
     if (entries.every((entry) => entry.impulse.skipMemory === true)) impulse.skipMemory = true;
     else delete impulse.skipMemory;
+    const scheduled = event.synthetic === true && event.skipMemory === true
+      && event.senderRole === 'owner' && !event.humanInput;
+    const callerId = (scheduled ? event.callerId?.trim() : undefined)
+      || (impulse.kind === 'proactive' ? 'proactive' : 'chat');
     const startedAt = now();
     const traceId = `trace-${randomUUID()}`;
     try {
@@ -776,7 +715,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       parameters: {
         chatType: impulse.chatType,
         network: impulse.network,
-        callerId: usage?.callerId ?? callerIdOf(impulse),
+        callerId: usage?.callerId ?? callerId,
         mergedImpulseIds: batch.impulses.map((item) => item.id),
         ...(cachePrefixHash ? { cachePrefixHash } : {}),
         ...(usage?.ttftMs !== undefined ? { ttftMs: usage.ttftMs } : {}),
@@ -918,9 +857,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       enterNode('wake_or_pulse_gate');
       const platformEvent: UnifiedMessageEvent = { ...event, scopeKey: platformScopeKey };
       const platformImpulse: UnifiedImpulse = { ...impulse, scopeKey: platformScopeKey };
-      // Cron agent jobs arrive through ingress as trusted synthetic messages, unlike WebChat input.
-      const scheduled = platformEvent.synthetic === true && platformEvent.senderId === 'ext-cron'
-        && typeof (platformEvent.raw as { __cronJobId?: unknown } | undefined)?.__cronJobId === 'string';
       let wake = evaluateWakeGate({
         impulse: scheduled ? { ...platformImpulse, kind: 'scheduled' } : platformImpulse,
         config: wakeConfig,
@@ -1207,17 +1143,19 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       // 上下文钩子需要看到本轮真实工具清单，才能只在搜索工具实际入选时注入分工提示。
       await dispatchParallel('bot/prepare-context', req, signal);
       if (abortTurn()) return;
-      const queryEmbedding = await queryEmbeddingForRecall(impulse.text, signal);
+      const queryEmbedding = await recall?.queryEmbedding?.(impulse.text, signal, config.recallEmbedTimeoutMs);
       if (abortTurn()) return;
-      const recalled = recall.recall({
+      const recallQuery = {
         scopeKey,
         viewer,
         personaContext,
         text: impulse.text,
         limit: 8,
         ...(queryEmbedding ? { embedding: queryEmbedding } : {}),
-      });
-      recallDebug = recalled.debug;
+      };
+      const recalled = recall ? await (recall.recallAsync?.(recallQuery, signal) ?? recall.recall(recallQuery)) : undefined;
+      if (abortTurn()) return;
+      recallDebug = recalled?.debug;
       let modelContextWindow: number | undefined;
       let nativeTools = true;
       if (options.llm) {
@@ -1238,7 +1176,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         })
         .join('\n\n');
       if (slotText.length > slotLimit) slotText = `${slotText.slice(0, slotLimit)}…`;
-      const autoMemory = [recalled.text, slotText].filter((part) => part.trim()).join('\n\n');
+      const autoMemory = [recalled?.text ?? '', slotText].filter((part) => part.trim()).join('\n\n');
       // 表情包摘要：只给计数与 Top 标签，让模型知道"现在有没有图可发"，不下发明细。
       let memeDigest: ReturnType<NonNullable<TurnRunnerOptions['media']>['memeDigest']> | undefined;
       if (options.media) {
@@ -1336,7 +1274,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         : event;
       const reasonStartedAt = now();
       const reason = await runReasonLoop({
-        llm: llmWithCaller(options.llm, callerIdOf(impulse)),
+        llm: llmWithCaller(options.llm, callerId),
         pipeline,
         event: reasonEvent,
         sessionId: sessionIdFor(scopeKey, event, turnConfig),

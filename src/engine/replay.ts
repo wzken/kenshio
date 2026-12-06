@@ -18,9 +18,7 @@ import type {
   UnifiedImpulse,
   WorkingMemoryAssembler,
 } from '../contracts.ts';
-import { createRecallService } from '../ledger/recall.ts';
 import { createPersonaStore } from '../ledger/personas.ts';
-import { createWorkingMemoryAssembler } from '../ledger/working-memory.ts';
 import { evaluateGovernanceGate, type GovernanceGateConfig } from './nodes/governance-gate.ts';
 import { evaluateSafetyGate } from './nodes/safety-gate.ts';
 import { evaluateWakeGate, type WakeGateConfig } from './nodes/wake-gate.ts';
@@ -345,14 +343,14 @@ export function createReplayService(options: ReplayServiceOptions): ReplayServic
         );
         const persona = personaId ? createPersonaStore(options.db).get(personaId) : undefined;
         const personaContext = persona ? personaContextOf(persona) : undefined;
-        const recalled = (options.recall ?? createRecallService(options.db)).recall({
+        const recalled = options.recall?.recall({
           scopeKey,
           viewer,
           personaContext,
           text,
           limit: 8,
         });
-        recallHits = recalled.hits.map((hit) => ({
+        recallHits = (recalled?.hits ?? []).map((hit) => ({
           atomId: hit.atomId,
           seq: hit.seq,
           scopeKey: hit.scopeKey,
@@ -362,9 +360,11 @@ export function createReplayService(options: ReplayServiceOptions): ReplayServic
         }));
         if (!personaId) {
           compileError = 'no persona available for working memory preview';
+        } else if (!options.workingMemory) {
+          compileError = 'working memory service unavailable';
         } else {
           try {
-            const frame = (options.workingMemory ?? createWorkingMemoryAssembler(options.db)).assemble({
+            const frame = options.workingMemory.assemble({
               personaId,
               personaContext,
               tools: [],
@@ -380,7 +380,7 @@ export function createReplayService(options: ReplayServiceOptions): ReplayServic
                 ...(impulse.enrichedText ? { enrichedText: impulse.enrichedText } : {}),
                 ...(impulse.quoted ? { quoted: impulse.quoted } : {}),
               },
-              autoMemory: recalled.text,
+              autoMemory: recalled?.text,
             });
             segments = frame.segments.map((segment) => ({
               index: segment.index,

@@ -212,7 +212,7 @@ describe('L3 config center', () => {
     expect(pluginsView).toContain('configLoading || Boolean(configLoadError) || configHidden');
     expect(pluginsView).toContain('validatePluginConfigDraft(configSchema, configDraft)');
     expect(pluginsView).toMatch(
-      /const request = configRequest\.current;[\s\S]*?await api<[^>]+>\('POST',[\s\S]*?if \(request !== configRequest\.current\) return;[\s\S]*?await onReload\(\);[\s\S]*?if \(request !== configRequest\.current\) return;[\s\S]*?setConfigPlugin\(null\);/,
+      /const request = configRequest\.current;[\s\S]*?await savePluginConfig\('POST',[\s\S]*?if \(request !== configRequest\.current\) return;[\s\S]*?await onReload\(\);[\s\S]*?if \(request !== configRequest\.current\) return;[\s\S]*?setConfigPlugin\(null\);/,
     );
     expect(pluginsView).toContain('if (request === configRequest.current) setSavingConfig(false)');
 
@@ -232,7 +232,7 @@ describe('L3 config center', () => {
     const saveEnd = configs.indexOf('const handleVisualChange', saveStart);
     const saveBlock = configs.slice(saveStart, saveEnd);
     expect(saveBlock.indexOf('if (configShapeError)')).toBeLessThan(
-      saveBlock.indexOf('await api<PluginConfigResponse>'),
+      saveBlock.indexOf('await savePluginConfig<PluginConfigResponse>'),
     );
     expect(saveBlock.indexOf('if (!isCurrent(submittedText)) return')).toBeLessThan(
       saveBlock.indexOf('setEditorText(nextText)'),

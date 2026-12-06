@@ -34,7 +34,7 @@ import {
   Modal,
   Switch,
 } from '../components/ui/coss';
-import { api, authHeaders, cn, formatTimeShort } from '../lib/utils';
+import { api, authHeaders, cn, configActivationFailure, formatTimeShort, savePluginConfig, type ConfigSaveResult } from '../lib/utils';
 import { validateConfigShape } from '../lib/config-validation';
 import type { ConfigFileMeta, LogEntry, ModelsPayload, PluginConfigSchema, PluginItem } from '../types';
 import { ConfigVisualEditor } from './ConfigVisualEditors';
@@ -117,7 +117,7 @@ type RawConfigListEntry = ConfigFileMeta & {
 };
 
 /** `/api/configs/plugin:<id>` 的读/写响应（含可视化表单所需的 schema 与运行状态）。 */
-interface PluginConfigResponse {
+interface PluginConfigResponse extends ConfigSaveResult {
   name: string;
   readonly: boolean;
   data: unknown;
@@ -446,7 +446,7 @@ function ConfigsCenter({
     );
     setSaving(true);
     try {
-      const res = await api<PluginConfigResponse>(
+      const res = await savePluginConfig<PluginConfigResponse>(
         'PUT',
         `/api/configs/${encodeURIComponent(name)}`,
         { data: payload },
@@ -470,7 +470,9 @@ function ConfigsCenter({
         refreshFailed = true;
       }
       if (!isCurrent(nextText)) return;
-      if (pluginItem) {
+      if (res.activationFailed) {
+        showToast(configActivationFailure(res), 'error');
+      } else if (pluginItem) {
         const effect = res.requiresRestart
           ? '核心插件参数已保存，整机重启后生效'
           : res.reloaded === false

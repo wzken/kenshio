@@ -7,6 +7,7 @@ import { Context, type WebuiService } from '../src/contracts.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import * as webuiPlugin from '../src/plugins/webui/index.ts';
+import * as pluginManagerPlugin from '../src/plugins/webui/plugin-manager.ts';
 import * as extTts from '../plugins/ext-tts.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -84,21 +85,18 @@ describe('AUTH-V2110 authDisabled 集中式 fail-closed', () => {
     await ctx.plugin(pipelinePlugin, {});
 
     let port = 0;
-    const ready = new Promise<void>((resolve) => {
-      void ctx.plugin(webuiPlugin, {
-        rootDir: tempRoot,
-        dataDir,
-        host: '127.0.0.1',
-        port: 0,
-        ...(opts.authDisabled ? { authDisabled: true } : { password: 'test-pass-123' }),
-        onListening: (value) => {
-          port = value;
-          resolve();
-        },
-      });
-    });
     cleanups.push(() => ctx.root.fiber.dispose());
-    await ready;
+    await ctx.plugin(pluginManagerPlugin, { rootDir: tempRoot, dataDir });
+    await ctx.plugin(webuiPlugin, {
+      rootDir: tempRoot,
+      dataDir,
+      host: '127.0.0.1',
+      port: 0,
+      ...(opts.authDisabled ? { authDisabled: true } : { password: 'test-pass-123' }),
+      onListening: (value) => {
+        port = value;
+      },
+    });
     const baseUrl = `http://127.0.0.1:${port}`;
 
     // 直接向 webui 服务登记代表各插件套件的路由（根上下文无法归属，按保守放行）。

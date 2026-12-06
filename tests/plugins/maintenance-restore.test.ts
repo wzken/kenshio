@@ -13,6 +13,7 @@ import type { ApiContext } from '../../src/plugins/webui/api-routes.ts';
 import { handleConsoleRoutes } from '../../src/plugins/webui/console-routes.ts';
 import { compileRoute } from '../../src/plugins/webui/http-utils.ts';
 import * as webuiPlugin from '../../src/plugins/webui/index.ts';
+import * as pluginManagerPlugin from '../../src/plugins/webui/plugin-manager.ts';
 import * as maintenance from '../../plugins/ext-maintenance.ts';
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -209,21 +210,18 @@ async function startWebui(root: string, authDisabled: boolean, mountMaintenance 
     registerSignalHandlers: false,
   });
   let port = 0;
-  const ready = new Promise<void>((resolve) => {
-    void ctx.plugin(webuiPlugin, {
-      rootDir: root,
-      dataDir,
-      host: '127.0.0.1',
-      port: 0,
-      ...(authDisabled ? { authDisabled: true } : { password: 'test-pass-123' }),
-      onListening: (value) => {
-        port = value;
-        resolve();
-      },
-    });
-  });
   cleanups.push(async () => { await ctx.root.fiber.dispose(); });
-  await ready;
+  await ctx.plugin(pluginManagerPlugin, { rootDir: root, dataDir });
+  await ctx.plugin(webuiPlugin, {
+    rootDir: root,
+    dataDir,
+    host: '127.0.0.1',
+    port: 0,
+    ...(authDisabled ? { authDisabled: true } : { password: 'test-pass-123' }),
+    onListening: (value) => {
+      port = value;
+    },
+  });
   if (mountMaintenance) {
     vi.spyOn(ctx.lifecycle, 'restartBot').mockImplementation(() => new Promise<never>(() => {}));
     await ctx.plugin(storagePlugin, { dataDir, dbPath: path.join(dataDir, 'memory.db') });

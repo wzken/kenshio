@@ -26,6 +26,7 @@ import {
   type EndpointsFileConfig,
   type ModelCatalogEntry,
 } from '../src/plugins/llm-router.ts';
+import { forallAsync } from './helpers/property.ts';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -282,6 +283,132 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     expect(sentBodies[0].max_tokens).toBe(1000);  // role overrides catalog
   });
 
+  it.each(['missing-source', 'disabled-source', 'disabled-model', 'builtin-source'])(
+    'routes chat and resolves model metadata through the fallback when the primary is %s',
+    async (primary) => {
+      const calledModels: string[] = [];
+      const ctx = new Context();
+      cleanups.push(() => ctx.root.fiber.dispose());
+      const router = new LlmRouterService(ctx, {
+        endpointsConfig: {
+          endpoints: [
+            { id: 'ep', protocol: 'openai', baseUrl: 'https://example.com/v1' },
+            { id: 'disabled-source', protocol: 'openai', baseUrl: 'https://example.com/v1', enabled: false },
+            { id: 'builtin-source', protocol: 'builtin', baseUrl: '' },
+          ],
+          roles: {
+            chat: {
+              primary: primary === 'disabled-model' ? 'ep/disabled-model' : `${primary}/model`,
+              fallback: 'ep/backup',
+            },
+          },
+          overrides: { 'ep/disabled-model': { enabled: false } },
+        },
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(String(init?.body)) as { model: string };
+          calledModels.push(body.model);
+          return jsonResponse({ choices: [{ message: { content: 'from-backup' } }] });
+        },
+      });
+      expect(router.resolveModelInfo('chat').uid).toBe('ep/backup');
+      const result = await router.chat({ task: 'chat', sessionId: 'session', messages: [{ role: 'user', content: 'Hi' }] });
+      expect(result.text).toBe('from-backup');
+      expect(calledModels).toEqual(['backup']);
+    },
+  );
+
+  it('uses a fallback-only task route before borrowing chat defaults', () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    const router = new LlmRouterService(ctx, {
+      endpointsConfig: {
+        endpoints: [{ id: 'ep', protocol: 'openai', baseUrl: 'https://example.com/v1' }],
+        roles: { chat: { primary: 'ep/chat' }, vision: { fallback: 'ep/vision' } },
+      },
+    });
+    expect(router.resolveModelInfo('vision').uid).toBe('ep/vision');
+  });
+
+  it('finishes an OpenAI stream at [DONE] even if the body stays open', async () => {
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(
+          'data: {"choices":[{"delta":{"content":"complete"},"finish_reason":"stop"}]}\n\n'
+          + 'data: [DONE]\n\n',
+        ));
+      },
+      cancel() { cancelled = true; },
+    });
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    const router = new LlmRouterService(ctx, {
+      endpointsConfig: {
+        endpoints: [{ id: 'ep', protocol: 'openai', baseUrl: 'https://example.com/v1' }],
+        roles: { chat: { primary: 'ep/model' } },
+      },
+      fetchImpl: async () => new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }),
+    });
+    const result = await router.chat({
+      task: 'chat', sessionId: 'session', messages: [{ role: 'user', content: 'Hi' }],
+      onDelta: () => {},
+      signal: AbortSignal.timeout(1000),
+    });
+    expect(result).toMatchObject({ text: 'complete', finishReason: 'stop' });
+    expect(cancelled).toBe(true);
+  });
+
+  it('streams the same deltas and stops at [DONE] across byte and event boundaries', async () => {
+    await forallAsync('SSE completion under arbitrary chunking', (rng) => ({
+      fragments: Array.from({ length: rng.int(1, 5) }, () => `你好${rng.string('abc xyz', 1, 16)}`),
+      lineEnding: rng.pick(['\n', '\r\n']),
+      chunkSizes: Array.from({ length: rng.int(1, 12) }, () => rng.int(1, 30)),
+    }), async ({ fragments, lineEnding, chunkSizes }) => {
+      const event = (content: string, finishReason?: string) =>
+        `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: finishReason }] })}`;
+      const wire = [
+        ...fragments.map((fragment) => event(fragment)),
+        event('', 'stop'),
+        'data: [DONE]',
+        event('ignored'),
+        '',
+      ].join(lineEnding.repeat(2));
+      const bytes = new TextEncoder().encode(wire);
+      let cancelled = 0;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (let offset = 0, index = 0; offset < bytes.length; index += 1) {
+            const end = offset + chunkSizes[index % chunkSizes.length]!;
+            controller.enqueue(bytes.subarray(offset, end));
+            offset = end;
+          }
+        },
+        cancel() { cancelled += 1; },
+      });
+      const ctx = new Context();
+      try {
+        const router = new LlmRouterService(ctx, {
+          endpointsConfig: {
+            endpoints: [{ id: 'ep', protocol: 'openai', baseUrl: 'https://example.com/v1' }],
+            roles: { chat: { primary: 'ep/model' } },
+          },
+          fetchImpl: async () => new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }),
+        });
+        const deltas: string[] = [];
+        const result = await router.chat({
+          task: 'chat', sessionId: 'session', messages: [{ role: 'user', content: 'Hi' }],
+          onDelta: ({ text }) => { if (text) deltas.push(text); },
+          signal: AbortSignal.timeout(1000),
+        });
+        expect(result).toMatchObject({ text: fragments.join(''), finishReason: 'stop' });
+        expect(deltas).toEqual(fragments);
+        expect(cancelled).toBe(1);
+      } finally {
+        await ctx.root.fiber.dispose();
+      }
+    }, { runs: 32 });
+  });
+
   it('retries 429/5xx up to retryCount and seamlessly switches to fallbackModel', async () => {
     const calls: string[] = [];
     const mockFetch: typeof fetch = async (_url, init) => {
@@ -530,7 +657,8 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     expect(resolveCallerId({ task: 'distill', sessionId: 'distill:qq:group:1' })).toBe('distill');
     expect(resolveCallerId({ task: 'judge', sessionId: 'sys:judge' })).toBe('proactive');
     expect(resolveCallerId({ task: 'coding', sessionId: 'private:u1' })).toBe('ext-research');
-    expect(resolveCallerId({ task: 'chat', sessionId: 'cron:qq:group:1' })).toBe('ext-cron');
+    expect(resolveCallerId({ task: 'chat', sessionId: 'cron:qq:group:1' })).toBe('chat');
+    expect(resolveCallerId({ task: 'chat', sessionId: 'private:cron:qq' })).toBe('chat');
     expect(resolveCallerId({ task: 'chat', sessionId: 'private:u1', callerId: 'ext-cron' })).toBe('ext-cron');
 
     const mockFetch: typeof fetch = async () =>
@@ -552,10 +680,10 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     await ctx.llm.chat({
       task: 'chat',
       sessionId: 'private:u1',
-      callerId: 'ext-research',
+      callerId: 'ext-cron',
       messages: [{ role: 'user', content: 'hi' }],
     });
-    expect(usages[0]?.callerId).toBe('ext-research');
+    expect(usages[0]?.callerId).toBe('ext-cron');
   });
 
   it('P0-3: enforces allowedImageDirs realpath whitelist, size cap, and magic bytes in sanitize.ts', async () => {

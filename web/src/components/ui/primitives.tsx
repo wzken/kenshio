@@ -13,20 +13,20 @@ import { cn } from '../../lib/utils';
 /* -------------------------------------------------------------------------- */
 
 export const buttonVariants = cva(
-  'inline-flex shrink-0 cursor-pointer select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] font-medium transition-[background-color,border-color,color,box-shadow,transform] duration-[140ms] ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600/25 active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none motion-reduce:active:scale-100 dark:focus-visible:ring-teal-400/25',
+  'inline-flex shrink-0 cursor-pointer select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-[10px] font-medium transition-[background-color,border-color,color,box-shadow,transform] duration-[140ms] ease-[var(--ease-out)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--coss-ring)] active:scale-[0.98] disabled:pointer-events-none disabled:opacity-50 motion-reduce:transition-none motion-reduce:active:scale-100',
   {
     variants: {
       variant: {
         default:
-          'bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-white',
+          'bg-[var(--coss-brand)] text-[var(--coss-brand-btn-fg)] hover:bg-[var(--coss-brand-hover)] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)]',
         brand:
-          'bg-[#0f766e] text-white hover:bg-[#115e59] shadow-[inset_0_1px_0_rgba(255,255,255,0.14)] dark:bg-[#38b2ac] dark:text-[#051d1c] dark:hover:bg-[#4fd1c5]',
+          'bg-[var(--coss-brand)] text-[var(--coss-brand-btn-fg)] hover:bg-[var(--coss-brand-hover)] shadow-[inset_0_1px_0_rgba(255,255,255,0.16)]',
         secondary:
-          'bg-zinc-200/70 text-zinc-800 hover:bg-zinc-200 dark:bg-white/[0.07] dark:text-zinc-100 dark:hover:bg-white/[0.11]',
+          'bg-[var(--coss-surface-subtle)] text-[var(--coss-text)] hover:bg-[var(--coss-brand-soft)] hover:text-[var(--coss-brand-fg)]',
         outline:
-          'border border-black/[0.09] bg-white text-zinc-700 hover:bg-zinc-50 hover:border-black/[0.15] hover:text-zinc-950 dark:border-white/[0.1] dark:bg-[#181a1f] dark:text-zinc-200 dark:hover:bg-white/[0.06] dark:hover:border-white/[0.18]',
+          'border border-[var(--coss-border-strong)] bg-[var(--coss-surface)] text-[var(--coss-text)] hover:bg-[var(--coss-surface-subtle)] hover:border-[var(--coss-brand-border)]',
         ghost:
-          'text-zinc-600 hover:bg-black/[0.045] hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/[0.06] dark:hover:text-zinc-50',
+          'text-[var(--coss-muted)] hover:bg-[var(--coss-brand-soft)] hover:text-[var(--coss-text)]',
         destructive:
           'bg-red-600 text-white hover:bg-red-700 dark:bg-red-600 dark:hover:bg-red-500',
         success:
@@ -78,11 +78,11 @@ export const badgeVariants = cva(
     variants: {
       variant: {
         default:
-          'border-zinc-900 bg-zinc-900 text-zinc-50 dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-950',
+          'border-transparent bg-[var(--coss-brand)] text-[var(--coss-brand-btn-fg)]',
         secondary:
-          'border-zinc-200/80 bg-zinc-100/90 text-zinc-700 dark:border-zinc-800 dark:bg-zinc-800/80 dark:text-zinc-300',
+          'border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)] text-[var(--coss-brand-fg)]',
         outline:
-          'border-zinc-200 bg-transparent text-zinc-600 dark:border-zinc-800 dark:text-zinc-400',
+          'border-[var(--coss-border-strong)] bg-transparent text-[var(--coss-muted)]',
         success:
           'border-emerald-200/90 bg-emerald-50 text-emerald-700 dark:border-emerald-900/70 dark:bg-emerald-950/50 dark:text-emerald-300',
         warning:
@@ -124,7 +124,7 @@ export const Card = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDi
     <div
       ref={ref}
       className={cn(
-        'rounded-[14px] border border-black/[0.08] bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:border-white/[0.08] dark:bg-[#14161a] dark:text-zinc-100 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.03)]',
+        'rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] text-[var(--coss-text)] shadow-[var(--coss-shadow-xs)]',
         className,
       )}
       {...props}
@@ -142,7 +142,7 @@ CardHeader.displayName = 'CardHeader';
 
 export const CardTitle = React.forwardRef<HTMLHeadingElement, React.HTMLAttributes<HTMLHeadingElement>>(
   ({ className, ...props }, ref) => (
-    <h3 ref={ref} className={cn('text-sm font-semibold tracking-tight text-zinc-950 dark:text-zinc-50', className)} {...props} />
+    <h3 ref={ref} className={cn('text-sm font-semibold tracking-tight text-[var(--coss-text)]', className)} {...props} />
   ),
 );
 CardTitle.displayName = 'CardTitle';
@@ -151,7 +151,7 @@ export const CardDescription = React.forwardRef<
   HTMLParagraphElement,
   React.HTMLAttributes<HTMLParagraphElement>
 >(({ className, ...props }, ref) => (
-  <p ref={ref} className={cn('text-[13px] text-zinc-500 dark:text-zinc-400 leading-relaxed', className)} {...props} />
+  <p ref={ref} className={cn('text-[13px] text-[var(--coss-muted)] leading-relaxed', className)} {...props} />
 ));
 CardDescription.displayName = 'CardDescription';
 
@@ -167,7 +167,7 @@ export const CardFooter = React.forwardRef<HTMLDivElement, React.HTMLAttributes<
     <div
       ref={ref}
       className={cn(
-        'flex items-center justify-between gap-2 border-t border-zinc-100 px-5 py-3 dark:border-zinc-800/80',
+        'flex items-center justify-between gap-2 border-t border-[var(--coss-border)] px-5 py-3',
         className,
       )}
       {...props}
@@ -181,7 +181,7 @@ CardFooter.displayName = 'CardFooter';
 /* -------------------------------------------------------------------------- */
 
 export const fieldBaseClass =
-  'w-full rounded-[10px] border border-black/[0.1] bg-white text-zinc-900 placeholder:text-zinc-400 transition-colors duration-150 focus:outline-none focus:border-[#0f766e] focus:ring-2 focus:ring-[#0f766e]/15 disabled:cursor-not-allowed disabled:opacity-50 dark:border-white/[0.1] dark:bg-[#101216] dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-[#38b2ac] dark:focus:ring-[#38b2ac]/20';
+  'w-full rounded-[10px] border border-[var(--coss-border-strong)] bg-[var(--coss-input-bg)] text-[var(--coss-text)] placeholder:text-[var(--coss-muted)]/70 transition-[border-color,box-shadow,background-color,color] duration-150 focus:outline-none focus:border-[var(--coss-brand)] focus:ring-2 focus:ring-[var(--coss-ring)] disabled:cursor-not-allowed disabled:opacity-50';
 
 export interface InputProps extends React.InputHTMLAttributes<HTMLInputElement> {
   inputSize?: 'sm' | 'md';
@@ -223,7 +223,7 @@ export const PasswordInput = React.forwardRef<HTMLInputElement, PasswordInputPro
           tabIndex={-1}
           onClick={() => setVisible((v) => !v)}
           aria-label={visible ? '隐藏内容' : '显示内容'}
-          className="absolute right-2 inline-flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200 transition-colors cursor-pointer"
+          className="absolute right-1.5 inline-flex size-7 items-center justify-center rounded-md text-[var(--coss-muted)] hover:bg-[var(--coss-surface-subtle)] hover:text-[var(--coss-text)] transition-colors cursor-pointer"
         >
           {visible ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
         </button>
@@ -287,15 +287,15 @@ export function Switch({
         onChange?.(next);
       }}
       className={cn(
-        'relative inline-flex shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500/30 dark:focus-visible:ring-teal-400/30 disabled:cursor-not-allowed disabled:opacity-50',
-        'bg-slate-200 data-[checked]:bg-teal-600 dark:bg-slate-700/80 dark:data-[checked]:bg-teal-400',
+        'relative inline-flex shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--coss-ring)] disabled:cursor-not-allowed disabled:opacity-50',
+        'bg-[var(--coss-border-strong)] data-[checked]:bg-[var(--coss-brand)]',
         isSm ? 'h-4.5 w-8 p-0.5' : 'h-5.5 w-9.5 p-0.5',
         className,
       )}
     >
       <BaseSwitch.Thumb
         className={cn(
-          'pointer-events-none block rounded-full bg-white shadow-xs transition-transform duration-150 dark:bg-slate-950 dark:data-[unchecked]:bg-slate-200',
+          'pointer-events-none block rounded-full bg-white shadow-xs transition-transform duration-150 dark:data-[checked]:bg-[var(--coss-brand-btn-fg)] dark:data-[unchecked]:bg-[var(--coss-text)]',
           isSm
             ? 'size-3.5 translate-x-0 data-[checked]:translate-x-3.5'
             : 'size-4.5 translate-x-0 data-[checked]:translate-x-4',
@@ -349,12 +349,12 @@ export function Slider({
       }}
       className={cn('relative flex w-full touch-none select-none items-center py-2', className)}
     >
-      <BaseSlider.Control className="flex w-full cursor-pointer items-center data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50">
-        <BaseSlider.Track className="relative h-1.5 w-full grow overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
-          <BaseSlider.Indicator className="h-full rounded-full bg-teal-600 dark:bg-teal-400" />
+      <BaseSlider.Control className="flex w-full cursor-pointer items-center py-1 data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50">
+        <BaseSlider.Track className="relative h-1.5 w-full grow rounded-full bg-[var(--coss-surface-subtle)] ring-1 ring-inset ring-[var(--coss-border)]">
+          <BaseSlider.Indicator className="h-full rounded-full bg-[var(--coss-brand)]" />
           <BaseSlider.Thumb
             aria-label={ariaLabel}
-            className="size-4 rounded-full border border-teal-700/25 bg-white shadow-sm ring-offset-white transition-transform hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500/35 dark:border-teal-300/40 dark:bg-slate-50 dark:focus-visible:ring-teal-400/40"
+            className="size-4 rounded-full border-2 border-[var(--coss-brand)] bg-[var(--coss-surface)] shadow-sm transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--coss-ring)]"
           />
         </BaseSlider.Track>
       </BaseSlider.Control>
@@ -415,21 +415,21 @@ export function Modal({
         <Dialog.Viewport className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
           <Dialog.Popup
             className={cn(
-              'coss-popup-transition coss-modal-popup relative flex w-full max-h-[88vh] flex-col rounded-2xl border border-black/[0.08] bg-white text-zinc-950 shadow-[0_24px_64px_-12px_rgba(9,9,11,0.22)] outline-none dark:border-white/[0.1] dark:bg-zinc-900 dark:text-zinc-50 dark:shadow-[0_24px_64px_-12px_rgba(0,0,0,0.75)]',
+              'coss-popup-transition coss-modal-popup relative flex w-full max-h-[88vh] flex-col rounded-2xl border border-[var(--coss-border-strong)] bg-[var(--coss-surface)] text-[var(--coss-text)] shadow-[var(--coss-shadow-md)] outline-none',
               modalSizeMap[size],
               className,
             )}
           >
             {(title !== undefined || description !== undefined) && (
-              <div className="flex items-start justify-between gap-3 border-b border-zinc-100 px-5 py-4 dark:border-zinc-800/80 shrink-0">
+              <div className="flex items-start justify-between gap-3 border-b border-[var(--coss-border)] px-5 py-4 shrink-0">
                 <div className="min-w-0 space-y-0.5">
                   {title !== undefined && (
-                    <Dialog.Title className="text-base font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+                    <Dialog.Title className="text-base font-semibold tracking-tight text-[var(--coss-text)]">
                       {title}
                     </Dialog.Title>
                   )}
                   {description !== undefined && (
-                    <Dialog.Description className="text-[13px] text-zinc-500 dark:text-zinc-400">
+                    <Dialog.Description className="text-[13px] text-[var(--coss-muted)]">
                       {description}
                     </Dialog.Description>
                   )}
@@ -437,7 +437,7 @@ export function Modal({
                 {!preventClose && (
                   <Dialog.Close
                     aria-label="关闭弹窗"
-                    className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200 transition-colors cursor-pointer"
+                    className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-[var(--coss-muted)] hover:bg-[var(--coss-surface-subtle)] hover:text-[var(--coss-text)] transition-colors cursor-pointer"
                   >
                     <X className="size-4" />
                   </Dialog.Close>
@@ -448,7 +448,7 @@ export function Modal({
             <div className={cn('flex-1 overflow-y-auto px-5 py-4', bodyClassName)}>{children}</div>
 
             {footer !== undefined && (
-              <div className="flex items-center justify-end gap-2 border-t border-zinc-100 bg-zinc-50/60 px-5 py-3.5 rounded-b-2xl dark:border-zinc-800/80 dark:bg-zinc-950/40 shrink-0">
+              <div className="flex items-center justify-end gap-2 border-t border-[var(--coss-border)] bg-[var(--coss-surface-subtle)]/65 px-5 py-3.5 rounded-b-2xl shrink-0">
                 {footer}
               </div>
             )}
@@ -492,7 +492,7 @@ export function TabsList({ className, ...props }: React.HTMLAttributes<HTMLDivEl
   return (
     <BaseTabs.List
       className={cn(
-        'inline-flex flex-wrap items-center gap-1 rounded-xl border border-zinc-200/80 bg-zinc-100/80 p-1 dark:border-zinc-800/90 dark:bg-zinc-900/90',
+        'inline-flex flex-wrap items-center gap-1 rounded-xl border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] p-1',
         className,
       )}
       {...props}
@@ -513,10 +513,10 @@ export function TabsTrigger({ value, disabled, className, children }: TabsTrigge
       value={value}
       disabled={disabled}
       className={cn(
-        'inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium text-zinc-600 transition-[color,background-color,box-shadow] duration-150 ease-[var(--ease-out)] cursor-pointer select-none',
-        'hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100',
-        'data-[active]:bg-white data-[active]:text-zinc-950 data-[active]:shadow-[0_1px_2px_rgba(9,9,11,0.06)] dark:data-[active]:bg-zinc-800 dark:data-[active]:text-zinc-50',
-        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900/20 disabled:pointer-events-none disabled:opacity-50',
+        'inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-medium text-[var(--coss-muted)] transition-[color,background-color,box-shadow] duration-150 ease-[var(--ease-out)] cursor-pointer select-none',
+        'hover:text-[var(--coss-text)]',
+        'data-[active]:bg-[var(--coss-surface)] data-[active]:text-[var(--coss-brand-fg)] data-[active]:shadow-[var(--coss-shadow-xs)]',
+        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--coss-ring)] disabled:pointer-events-none disabled:opacity-50',
         className,
       )}
     >
@@ -597,7 +597,7 @@ export function DropdownMenu({
         <Menu.Positioner align={align} side={side} sideOffset={sideOffset} className="z-[60]">
           <Menu.Popup
             className={cn(
-              'coss-popup-transition min-w-44 rounded-xl border border-black/[0.08] bg-white p-1 text-zinc-900 shadow-[0_12px_32px_-4px_rgba(9,9,11,0.14)] outline-none dark:border-white/[0.1] dark:bg-zinc-900 dark:text-zinc-100 dark:shadow-[0_12px_32px_-4px_rgba(0,0,0,0.65)]',
+              'coss-popup-transition min-w-44 rounded-xl border border-[var(--coss-border-strong)] bg-[var(--coss-surface)] p-1 text-[var(--coss-text)] shadow-[var(--coss-shadow-md)] outline-none',
               contentClassName,
             )}
           >
@@ -606,7 +606,7 @@ export function DropdownMenu({
                 return (
                   <Menu.Separator
                     key={item.id ?? `sep-${idx}`}
-                    className="my-1 h-px bg-zinc-100 dark:bg-zinc-800"
+                    className="my-1 h-px bg-[var(--coss-border)]"
                   />
                 );
               }
@@ -619,7 +619,7 @@ export function DropdownMenu({
                     'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[13px] font-medium outline-none transition-colors cursor-pointer select-none',
                     item.destructive
                       ? 'text-red-600 data-[highlighted]:bg-red-50 dark:text-red-400 dark:data-[highlighted]:bg-red-950/50'
-                      : 'text-zinc-700 data-[highlighted]:bg-zinc-100 data-[highlighted]:text-zinc-950 dark:text-zinc-300 dark:data-[highlighted]:bg-zinc-800 dark:data-[highlighted]:text-zinc-50',
+                      : 'text-[var(--coss-text)] data-[highlighted]:bg-[var(--coss-surface-subtle)]',
                     item.disabled && 'pointer-events-none opacity-45',
                   )}
                 >
@@ -628,7 +628,7 @@ export function DropdownMenu({
                     <span className="truncate">{item.label}</span>
                   </span>
                   {item.badge && (
-                    <span className="shrink-0 rounded bg-zinc-100 px-1.5 py-0.5 text-[12px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                    <span className="shrink-0 rounded bg-[var(--coss-surface-subtle)] px-1.5 py-0.5 text-[12px] text-[var(--coss-muted)]">
                       {item.badge}
                     </span>
                   )}
@@ -658,18 +658,18 @@ export function EmptyState({ icon, title, description, action, className }: Empt
   return (
     <div
       className={cn(
-        'flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200/90 bg-slate-50/55 px-6 py-11 text-center dark:border-slate-800 dark:bg-[#0c111b]/60',
+        'flex flex-col items-center justify-center rounded-[14px] border border-dashed border-[var(--coss-border-strong)] bg-[var(--coss-surface)]/80 px-6 py-11 text-center',
         className,
       )}
     >
       {icon && (
-        <div className="mb-3.5 flex size-11 items-center justify-center rounded-2xl border border-teal-200/70 bg-teal-50/70 text-teal-700 shadow-2xs dark:border-teal-500/20 dark:bg-teal-500/10 dark:text-teal-300">
+        <div className="mb-3.5 flex size-11 items-center justify-center rounded-2xl border border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)] text-[var(--coss-brand-fg)] shadow-2xs">
           {icon}
         </div>
       )}
-      <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">{title}</div>
+      <div className="text-sm font-semibold text-[var(--coss-text)]">{title}</div>
       {description && (
-        <p className="mt-1.5 max-w-md text-[13px] text-slate-500 dark:text-slate-400 leading-relaxed">
+        <p className="mt-1.5 max-w-md text-[13px] text-[var(--coss-muted)] leading-relaxed">
           {description}
         </p>
       )}
@@ -703,7 +703,7 @@ export function TooltipHint({ content, children, side = 'top', className }: Tool
                 role="button"
                 tabIndex={0}
                 className={cn(
-                  'inline-flex items-center justify-center text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-300 cursor-help',
+                  'inline-flex items-center justify-center text-[var(--coss-muted)] hover:text-[var(--coss-text)] cursor-help',
                   className,
                 )}
               />

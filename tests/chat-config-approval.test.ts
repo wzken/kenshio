@@ -137,7 +137,7 @@ describe('Chat-to-Config approval', () => {
   it('deep-merges and approves proactive config using the same validation and storage as Studio', async () => {
     const scopeKey = 'qq:group:700';
     const store = createProactiveConfigStore(ctx.storage.db);
-    const api = createCognitiveApi({ db: ctx.storage.db });
+    const api = createCognitiveApi({ db: ctx.storage.db, cognitive: ctx.cognitive });
     const response = await api.handle({
       method: 'PUT', path: '/api/cognitive/proactive', body: { scopeKey, config: { judge: { token: 'never-show-me' } } },
     });

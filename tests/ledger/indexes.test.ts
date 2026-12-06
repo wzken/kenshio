@@ -65,6 +65,16 @@ describe('LEDGER-02 索引层（FTS5 + vec0）', () => {
     expect(searchAtomsFts(db, '拿铁" OR 1=1 --')).toEqual([]);
   });
 
+  it('preserves independent compound terms when searching ledger FTS', () => {
+    db = openLedgerDb();
+    const seq = seedAtom(db, { id: 'u-compound', content: '中文 foo_bar' });
+    const partial = seedAtom(db, { id: 'u-partial', content: 'foo' });
+    indexAtomFts(db, { seq, content: '中文 foo_bar' });
+    indexAtomFts(db, { seq: partial, content: 'foo' });
+    expect(searchAtomsFts(db, 'foo_bar').map((hit) => hit.seq)).toEqual(expect.arrayContaining([seq, partial]));
+    expect(searchAtomsFts(db, 'bar').map((hit) => hit.seq)).toEqual([seq]);
+  });
+
   it('LEDGER-02: vec0 热/冷表在事务外创建，事务内调用明确拒绝且不破坏旧表', () => {
     db = openLedgerDb();
 
