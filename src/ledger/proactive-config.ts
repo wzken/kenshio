@@ -10,11 +10,11 @@ export function createProactiveConfigStore(db: Database, defaults?: Partial<Proa
       .get(scopeKey) as ProactiveConfigRow | undefined;
   }
 
-  function set(scopeKey: ScopeKey, config: ProactiveConfig): void {
+  function set(scopeKey: ScopeKey, config: ProactiveConfig, at = Date.now()): void {
     db.prepare(
       `INSERT INTO proactive_config (scope_key, config_json, updated_at) VALUES (?, ?, ?)
        ON CONFLICT(scope_key) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
-    ).run(scopeKey, JSON.stringify(config), Date.now());
+    ).run(scopeKey, JSON.stringify(config), at);
   }
 
   const replace = db.transaction((scopeKey: ScopeKey, config: ProactiveConfig, expected: ProactiveConfigRow | undefined) => {

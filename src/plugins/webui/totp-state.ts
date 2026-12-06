@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { writeJsonAtomic } from './system-settings.ts';
+import { writeJsonAtomic } from '../../runtime/system-settings.ts';
 
 export interface TotpState {
   secret: string;

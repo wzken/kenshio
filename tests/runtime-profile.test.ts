@@ -11,6 +11,9 @@ import { PluginManagerServiceImpl } from '../src/plugins/webui/plugin-manager.ts
 import { defaultRuntimeProfile, type RuntimeProfileEntry } from '../src/runtime-profile.ts';
 import * as maintenanceRuntime from '../src/plugins/maintenance-runtime.ts';
 import * as proactiveRuntime from '../src/plugins/proactive-runtime.ts';
+import * as turnRuntime from '../src/plugins/turn-runtime.ts';
+import * as jobsRuntime from '../src/plugins/jobs/index.ts';
+import * as approvalRuntime from '../src/plugins/approval/index.ts';
 import * as userPluginLoader from '../src/plugins/user-plugin-loader.ts';
 import { createFakeLlm, groupEvent } from './engine/live-harness.ts';
 
@@ -98,6 +101,63 @@ describe('runtime capability profiles', () => {
       pages: expect.arrayContaining([expect.objectContaining({ pluginName: 'media-studio', view: 'media' })]),
       routeOwners: expect.arrayContaining(['media-studio']),
     });
+  });
+
+  it('serves Studio APIs only for live runtime owners and applies the carrier permission checks', async () => {
+    const listening = Promise.withResolvers<number>();
+    const ctx = await boot(createRoot(), {
+      webuiListen: true, webuiPort: 0, webuiPassword: 'runtime-profile-test', onWebuiListening: listening.resolve,
+    });
+    const base = `http://127.0.0.1:${await listening.promise}`;
+    const request = (route: string, init?: RequestInit) => fetch(`${base}/api/cognitive/${route}`, init);
+    expect((await request('topology')).status).toBe(401);
+    const login = await fetch(`${base}/api/auth/login`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'runtime-profile-test' }),
+    });
+    expect(login.status).toBe(200);
+    const { token } = await login.json() as { token: string };
+    const headers = { 'X-Kenshio-Token': token };
+    const jobId = ctx.jobs.start({
+      kind: 'fixture', label: 'WebUI lifecycle test', owner: 'profile-test',
+      async run({ signal }) {
+        if (!signal.aborted) await once(signal, 'abort');
+      },
+    });
+    const jobs = `${base}/api/jobs`;
+    const approvals = `${base}/api/approvals`;
+    const jobsResponse = await fetch(`${jobs}?owner=profile-test&status=running`, { headers });
+    expect(await jobsResponse.json()).toMatchObject({ jobs: [{ id: jobId, status: 'running' }] });
+    const cancelResponse = await fetch(`${jobs}/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', headers });
+    expect(await cancelResponse.json()).toEqual({ ok: true });
+    expect((await fetch(approvals, { headers })).status).toBe(200);
+    const [jobsFiber] = ctx.registry.get(jobsRuntime)!.fibers;
+    await jobsFiber!.dispose();
+    expect((await fetch(jobs, { headers })).status).toBe(404);
+
+    const scope = 'scopeKey=qq%3Agroup%3A100';
+    const proactivePaths = [`proactive?${scope}`, `followups?${scope}`];
+    const flowPaths = ['topology', 'traces'];
+    for (const route of [...flowPaths, ...proactivePaths]) {
+      expect((await request(route, { headers })).status, route).toBe(200);
+    }
+    expect((await request('proactive', {
+      method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json', Origin: 'https://example.invalid' },
+      body: JSON.stringify({ scopeKey: 'qq:group:100', config: { enabled: true } }),
+    })).status).toBe(403);
+    expect((await request('topology', { headers: { ...headers, 'X-Kenshio-Ext-Plugin': 'ext-test' } })).status).toBe(403);
+
+    const [proactive] = ctx.registry.get(proactiveRuntime)!.fibers;
+    await proactive!.dispose();
+    for (const route of proactivePaths) expect((await request(route, { headers })).status, route).toBe(404);
+    expect((await request('topology', { headers })).status).toBe(200);
+
+    const [turn] = ctx.registry.get(turnRuntime)!.fibers;
+    await turn!.dispose();
+    for (const route of flowPaths) expect((await request(route, { headers })).status, route).toBe(404);
+    expect((await request('scopes', { headers })).status).toBe(200);
+    const [approvalFiber] = ctx.registry.get(approvalRuntime)!.fibers;
+    await approvalFiber!.dispose();
+    expect((await fetch(approvals, { headers })).status).toBe(404);
   });
 
   it('uses a custom runtime plugin’s schema and hot reload callback in Studio', async () => {
@@ -215,12 +275,20 @@ describe('runtime capability profiles', () => {
   it('processes and delivers a turn with optional runtime plugins omitted', async () => {
     const root = createRoot();
     const omitted = ['proactive-runtime', 'maintenance-runtime', 'adapter-lifecycle', 'media-studio'];
-    const runtimeProfile = profileFor(root).filter(({ plugin }) => !omitted.includes(plugin.name));
+    const listening = Promise.withResolvers<number>();
+    const runtimeProfile = profileFor(root, {
+      listen: true, host: '127.0.0.1', port: 0, authDisabled: true, onListening: listening.resolve,
+    }).filter(({ plugin }) => !omitted.includes(plugin.name));
     const ctx = await boot(root, { runtimeProfile });
     expect([...ctx.registry.values()].map(({ name }) => name).filter((name) => name && omitted.includes(name))).toEqual([]);
     for (const service of ['feedback', 'proactive', 'adapterLifecycle', 'onebotAdapter', 'telegramAdapter'] as const) {
       expect(ctx.get(service), service).toBeUndefined();
     }
+    const base = `http://127.0.0.1:${await listening.promise}`;
+    for (const route of ['cognitive/proactive', 'cognitive/followups', 'media/assets']) {
+      expect((await fetch(`${base}/api/${route}?scopeKey=qq%3Agroup%3A100`)).status, route).toBe(404);
+    }
+    expect((await fetch(`${base}/api/cognitive/topology`)).status).toBe(200);
     const llm = createFakeLlm();
     llm.controller.reply = 'runtime profile fixture reply';
     vi.spyOn(ctx.llm, 'chat').mockImplementation(llm.service.chat);

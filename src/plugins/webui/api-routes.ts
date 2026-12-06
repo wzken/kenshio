@@ -1,22 +1,15 @@
 import type http from 'node:http';
 import path from 'node:path';
 import type { Context, ExtPage, PluginManagerService } from '../../contracts.ts';
-import { disabledTelegramStatus, testTelegramConnection } from '../adapter-telegram/index.ts';
 import { getPublicSystemSettings, writeJsonAtomic, type WebuiAuthManager } from './auth-session.ts';
 import { handleConsoleRoutes } from './console-routes.ts';
-import { handleExtRoute, sendBodyError } from './ext-routes.ts';
+import { handleExtRoute, handleRegisteredRoute, sendBodyError } from './ext-routes.ts';
 import {
-  readJsonBody, readJsonFile, safeDecodeURIComponent, sendJson, matchRoute, normalizeRouteSegments,
+  findRegisteredRoute, readJsonBody, readJsonFile, safeDecodeURIComponent, sendJson,
   type LogEntry, type RegisteredAction, type RegisteredRoute,
 } from './http-utils.ts';
-import { readModelsView } from './models-store.ts';
-import { assertSafePluginFile } from './plugin-targets.ts';
+import { assertSafePluginFile } from '../../runtime/plugin-targets.ts';
 import { SnapshotNotFoundError } from './plugin-utils.ts';
-import { handleApprovalRoutes } from './approval-routes.ts';
-import { handleJobRoutes } from './job-routes.ts';
-import { COGNITIVE_ROUTES } from '../../studio/cognitive-api.ts';
-import { memoryStudioRouteOwner } from '../../studio/memory-registration.ts';
-import { hasInvalidPathEncoding, matchPath } from '../../studio/routes.ts';
 
 export { compileRoute, sendJson, type LogEntry, type RegisteredAction, type RegisteredRoute } from './http-utils.ts';
 
@@ -76,45 +69,6 @@ export async function handleApiRequest(
     if (token) api.auth.revokeSession(token);
     res.setHeader('Set-Cookie', api.auth.buildLogoutCookie(req));
     sendJson(res, 200, { ok: true });
-    return;
-  }
-
-  // --- Studio Cognitive / Media APIs (already authenticated + same-origin checked above) ---
-  if (pathname.startsWith('/api/cognitive/') || pathname.startsWith('/api/media/')) {
-    if (hasInvalidPathEncoding(pathname)) {
-      sendJson(res, 400, { error: 'invalid path encoding' });
-      return;
-    }
-    const segments = normalizeRouteSegments(pathname);
-    const route = api.routes.find((item) => (item.subPath.startsWith('/api/cognitive/') || item.subPath.startsWith('/api/media/')) && item.method === method && matchRoute(item.segments, segments));
-    if (!route) {
-      const known = COGNITIVE_ROUTES.find((item) => item.method === method && matchPath(item.path, pathname));
-      if (known && memoryStudioRouteOwner(known.path) === 'memory-ledger' && !api.ownerCtx.get('cognitive')) {
-        sendJson(res, 503, { error: 'cognitive service unavailable' });
-      } else {
-        sendJson(res, 404, { error: 'route not found' });
-      }
-      return;
-    }
-    await handleExtRoute(api.routes, req, res, urlObj, method, route.plugin, pathname, api.dataDir);
-    return;
-  }
-
-  if (pathname === '/api/adapters/telegram/status' && method === 'GET') {
-    sendJson(res, 200, api.ownerCtx.get('telegramAdapter')?.status() ?? disabledTelegramStatus);
-    return;
-  }
-  if (pathname === '/api/adapters/telegram/test' && method === 'POST') {
-    let body: Record<string, unknown>;
-    try {
-      body = await readJsonBody(req);
-    } catch (error) {
-      const { status } = error as { status?: number };
-      sendJson(res, status === 413 || status === 415 ? status : 400, { ok: false, error: '无效的 JSON 请求体' });
-      return;
-    }
-    const saved = readJsonFile<Record<string, { config?: Record<string, unknown> }> | null>(path.join(api.dataDir, 'plugin-configs.json'), null);
-    sendJson(res, 200, await testTelegramConnection(saved?.['adapter-telegram']?.config ?? {}, body));
     return;
   }
 
@@ -271,22 +225,6 @@ export async function handleApiRequest(
     return;
   }
 
-  // --- Models & Endpoints ---
-  if (pathname === '/api/models' && method === 'GET') {
-    try {
-      sendJson(res, 200, readModelsView(api.dataDir));
-    } catch (err) {
-      const failure = err as { status?: unknown; details?: unknown };
-      sendJson(res, typeof failure.status === 'number' ? failure.status : 500, {
-        error: err instanceof Error ? err.message : String(err),
-        ...(failure.details && typeof failure.details === 'object'
-          ? { details: failure.details }
-          : {}),
-      });
-    }
-    return;
-  }
-
   // --- Admins Whitelist ---
   if (pathname === '/api/admins' && method === 'GET') {
     sendJson(res, 200, {
@@ -379,8 +317,6 @@ export async function handleApiRequest(
     return;
   }
 
-  if (await handleJobRoutes(api, req, res, pathname, method, urlObj)) return;
-  if (await handleApprovalRoutes(api, req, res, pathname, method)) return;
 
   // --- Console System Routes (Model Overrides, Configs, Logs) ---
   if (await handleConsoleRoutes(api, req, res, pathname, method)) {
@@ -420,5 +356,10 @@ export async function handleApiRequest(
     return;
   }
 
+  const matched = findRegisteredRoute(api.routes, method, pathname);
+  if (matched) {
+    await handleRegisteredRoute(api.routes, req, res, urlObj, matched.route, matched.params, api.dataDir);
+    return;
+  }
   sendJson(res, 404, { error: `Unknown API route: ${method} ${pathname}` });
 }

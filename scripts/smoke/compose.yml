@@ -1,0 +1,48 @@
+services:
+  bot:
+    build:
+      context: ../..
+      target: slim
+      args:
+        INSTALL_SANDBOX_PY: "false"
+    init: true
+    read_only: true
+    user: "1000:1000"
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    environment:
+      KENSHIO_WEBUI_PASSWORD: ${WEBCHAT_SMOKE_PASSWORD:?Run webchat-memory.mjs}
+      KENSHIO_WEBUI_HOST: 0.0.0.0
+      KENSHIO_WEBUI_PORT: "5340"
+      KENSHIO_BOOT_STATE_PATH: /app/core/.boot-state.json
+      KENSHIO_LOCAL_SANDBOX: "0"
+    volumes:
+      - data:/app/data
+      - plugins:/app/plugins
+      - core:/app/core
+      - .:/smoke:ro
+    ports:
+      - "127.0.0.1::5340"
+    depends_on:
+      fake-model:
+        condition: service_healthy
+  fake-model:
+    image: node:22-bookworm-slim
+    init: true
+    read_only: true
+    user: "1000:1000"
+    command: [node, /smoke/fake-openai.mjs]
+    volumes:
+      - .:/smoke:ro
+    ports:
+      - "127.0.0.1::8080"
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8080/requests').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 1s
+      timeout: 2s
+      retries: 10
+
+volumes:
+  data:
+  plugins:
+  core:

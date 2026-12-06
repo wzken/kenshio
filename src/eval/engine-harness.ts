@@ -14,8 +14,9 @@ import { createExplicitStateGraph } from '../engine/graph.ts';
 import { createActorScheduler } from '../engine/actor.ts';
 import { createEffectDispatcher } from '../engine/effects.ts';
 import { createProactiveScheduler } from '../engine/proactive/scheduler.ts';
-import { createProactiveFeedback } from '../engine/proactive/feedback.ts';
-import { normalizeProactiveConfig } from '../engine/contracts.ts';
+import { createProactiveFeedback, createProactiveInputObserver } from '../engine/proactive/feedback.ts';
+import { normalizeProactiveConfig, turnInputObserved } from '../engine/contracts.ts';
+import { createProactiveConfigStore } from '../ledger/proactive-config.ts';
 import { createTurnRunner, type TurnRunner, type TurnRunnerConfig } from '../engine/turn-runner.ts';
 import * as pipelinePlugin from '../engine/pipeline.ts';
 import { createBuiltinToolRegistry } from '../engine/builtin-tools.ts';
@@ -135,7 +136,6 @@ export function turnConfigFromScenario(scenario: EvalScenario, timeoutMs: number
   const wakeCfg = (configs['wake-gate'] ?? {}) as Record<string, unknown>;
   const chatGate = (configs['chat-gate'] ?? {}) as Record<string, unknown>;
   const pipelineCfg = (configs['pipeline'] ?? {}) as Record<string, unknown>;
-  const governanceCfg = (configs['governance'] ?? {}) as Record<string, unknown>;
   const pickList = (value: unknown): string[] | undefined =>
     Array.isArray(value) ? value.map(String).filter(Boolean) : undefined;
   const pickNumber = (value: unknown): number | undefined =>
@@ -145,8 +145,6 @@ export function turnConfigFromScenario(scenario: EvalScenario, timeoutMs: number
   const groupWhitelist = pickList(chatGate.groupWhitelist) ?? pickList(wakeCfg.groupWhitelist);
   const cooldownMs = pickNumber(chatGate.cooldownMs) ?? pickNumber(wakeCfg.cooldownMs);
   const sameSenderWindowMs = pickNumber(chatGate.sameSenderWindowMs) ?? pickNumber(wakeCfg.sameSenderWindowMs);
-  const strangerLimit = pickNumber(governanceCfg.strangerPrivateDailyLimit)
-    ?? pickNumber(governanceCfg.strangerMaxRepliesPerDay);
 
   return {
     // SafetyGate 词表来自真实 pipeline 插件配置（与斜杠控制面同源）。
@@ -161,7 +159,6 @@ export function turnConfigFromScenario(scenario: EvalScenario, timeoutMs: number
       ...(cooldownMs !== undefined ? { cooldownMs } : {}),
       ...(sameSenderWindowMs !== undefined ? { sameSenderWindowMs } : {}),
     },
-    ...(strangerLimit !== undefined ? { strangerPrivateDailyLimit: strangerLimit } : {}),
     maxToolTurns: 4,
     llmTimeoutMs: Math.max(1, timeoutMs),
     recallEmbedTimeoutMs: 800,
@@ -347,19 +344,21 @@ export async function createEvalEngine(
     ...(config.safetyReplyText ? { safetyReplyText: config.safetyReplyText } : {}),
   });
 
-  const dataDir = plugins.has('governance')
-    ? fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-eval-governance-'))
-    : undefined;
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-eval-governance-'));
   try {
-    for (const plugin of plugins) {
-      const pluginConfig = scenario.setup?.pluginConfigs?.[plugin] ?? {};
-      if (plugin === 'approval') await ctx.plugin(approvalPlugin, pluginConfig);
-      if (plugin === 'governance') await ctx.plugin(governancePlugin, { ...pluginConfig, dataDir });
-    }
+    if (plugins.has('approval')) await ctx.plugin(approvalPlugin, scenario.setup?.pluginConfigs?.approval ?? {});
+    const governanceEnabled = plugins.has('governance');
+    await ctx.plugin(governancePlugin, {
+      defaultRateLimitPerMin: governanceEnabled ? 12 : 0,
+      strangerMaxRepliesPerDay: governanceEnabled ? 5 : 0,
+      strangerNotifyAdmins: false,
+      ...scenario.setup?.pluginConfigs?.governance,
+      dataDir,
+    });
   } catch (error) {
     await ctx.root.fiber.dispose();
     db.close();
-    if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(dataDir, { recursive: true, force: true });
     throw error;
   }
   const toolRuns: EvalEngine['toolRuns'] = [];
@@ -422,6 +421,7 @@ export async function createEvalEngine(
     });
   }
 
+  ctx.on(turnInputObserved, createProactiveInputObserver(db, createProactiveConfigStore(db), createProactiveFeedback({ db })));
   const runner = createTurnRunner({
     ctx,
     db,
@@ -430,7 +430,7 @@ export async function createEvalEngine(
     effects,
     platform,
     pipeline: ctx.pipeline,
-    feedback: createProactiveFeedback({ db }),
+    governance: ctx.governance,
     llm: llm.service,
     config,
     now: () => Date.now(),
@@ -617,7 +617,7 @@ export async function createEvalEngine(
       }
       try { await ctx.root.fiber.dispose(); } catch { /* 已释放 */ }
       try { db.close(); } catch { /* 已关闭 */ }
-      if (dataDir) fs.rmSync(dataDir, { recursive: true, force: true });
+      fs.rmSync(dataDir, { recursive: true, force: true });
     },
   };
 }

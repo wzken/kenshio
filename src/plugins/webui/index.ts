@@ -1,10 +1,6 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { MEDIA_ROUTES } from '../../studio/media-api.ts';
-import { name as mediaStudioOwner } from '../../studio/media-registration.ts';
-import { COGNITIVE_ROUTES } from '../../studio/cognitive-api.ts';
-import { memoryStudioRouteOwner } from '../../studio/memory-registration.ts';
 import { Context, Service, type ExtPage, type LoggerService, type PluginConfigSchema, type PluginManagerService, type WebuiRequest, type WebuiService } from '../../contracts.ts';
 import {
   compileRoute, handleApiRequest, sendJson,
@@ -13,7 +9,6 @@ import {
 import { WebuiAuthManager } from './auth-session.ts';
 import { EXT_BRIDGE_SCRIPT, EXT_IFRAME_SECURITY_HEADERS, injectBridgeIntoHtml } from './ext-bridge.ts';
 import { enforceExtPluginScopeHeader } from './ext-routes.ts';
-import { handleModelsRoutes } from './models-routes.ts';
 import { failRequest, transportWarning } from './transport.ts';
 import { readCurrentVersion } from './version.ts';
 import { configureSystemProxy } from '../../runtime/proxy.ts';
@@ -21,10 +16,11 @@ import type { RecentLogEntry } from '../logging/index.ts';
 import {
   canonicalizeApiPath,
   evaluateApiRequestTrust,
+  findRegisteredRoute,
   isUploadContentType,
-  matchRoute,
-  normalizeRouteSegments,
+  requestMimeType,
   safeDecodeURIComponent,
+  type ReservedApiRoute,
   type RouteHandler,
 } from './http-utils.ts';
 
@@ -56,6 +52,7 @@ export interface WebuiPluginConfig {
   trustedHosts?: string[];
   version?: string;
   onListening?: (port: number) => void;
+  reservedApiRoutes?: readonly ReservedApiRoute[];
 }
 
 const MAX_LOG_ENTRIES = 300;
@@ -120,21 +117,14 @@ function allowsNonJsonBody(
   pathname: string,
   routes: readonly RegisteredRoute[],
 ): boolean {
-  if (!isUploadContentType(req)) return false;
-  if (routes.some((route) => route.plugin === mediaStudioOwner && route.streamUpload && route.method === method && route.subPath === pathname)) {
-    return true;
-  }
   const extMatch = pathname.match(/^\/api\/ext\/([^/]+)(\/.*)?$/);
-  if (!extMatch) return false;
-  const plugin = extMatch[1];
-  const actualSegments = normalizeRouteSegments(extMatch[2] ?? '/');
-  const route = routes.find(
-    (route) =>
-      route.plugin === plugin &&
-      route.method === method &&
-      matchRoute(route.segments, actualSegments) !== undefined,
-  );
-  return route?.streamUpload === true;
+  if (extMatch) {
+    const match = findRegisteredRoute(routes, method, extMatch[2] ?? '/', safeDecodeURIComponent(extMatch[1]) ?? '');
+    return match?.route.streamUpload === true && isUploadContentType(req);
+  }
+  const uploadTypes = findRegisteredRoute(routes, method, pathname)?.route.rootApi?.uploadContentTypes;
+  const mime = requestMimeType(req);
+  return mime !== undefined && uploadTypes?.includes(mime) === true;
 }
 
 function sendText(res: http.ServerResponse, status: number, body: string): void {
@@ -149,6 +139,7 @@ class WebuiServiceImpl extends Service implements WebuiService {
   private readonly auth: WebuiAuthManager;
   private readonly pluginManager: PluginManagerService;
   private readonly trustedHosts: readonly string[];
+  private readonly reservedApiRoutes: readonly ReservedApiRoute[];
   private readonly pages = new Map<string, ExtPage>();
   private readonly routes: RegisteredRoute[] = [];
   private readonly actions: RegisteredAction[] = [];
@@ -166,6 +157,7 @@ class WebuiServiceImpl extends Service implements WebuiService {
       auth: WebuiAuthManager;
       pluginManager: PluginManagerService;
       trustedHosts: readonly string[];
+      reservedApiRoutes: readonly ReservedApiRoute[];
       version: string;
     },
   ) {
@@ -176,6 +168,7 @@ class WebuiServiceImpl extends Service implements WebuiService {
     this.auth = opts.auth;
     this.pluginManager = opts.pluginManager;
     this.trustedHosts = opts.trustedHosts;
+    this.reservedApiRoutes = opts.reservedApiRoutes;
     this.version = opts.version;
 
     ctx.on('bot/trace', (trace) => {
@@ -286,10 +279,23 @@ class WebuiServiceImpl extends Service implements WebuiService {
   registerRoute(plugin: string, method: string, subPath: string, handler: RouteHandler, options?: { maxBodyBytes?: number; streamUpload?: boolean }): () => void {
     this.ctx.fiber.assertActive();
     this.assertCallerOwnsPluginName('路由', plugin);
-    if (subPath.startsWith('/api/') && !COGNITIVE_ROUTES.some((route) => route.path === subPath && route.method === method.toUpperCase() && memoryStudioRouteOwner(route.path) === plugin) && !(plugin === mediaStudioOwner && MEDIA_ROUTES.some((route) => route.path === subPath && route.method === method.toUpperCase()))) {
-      throw new Error('Only Studio providers may register Studio API routes');
+    const verb = method.toUpperCase();
+    let rootApi: ReservedApiRoute | undefined;
+    if (subPath.startsWith('/api/')) {
+      rootApi = this.reservedApiRoutes.find((route) => route.path === subPath && route.method === verb && route.owner.name === plugin);
+      // Optional service injection adds an unnamed child fiber. Authorization binds
+      // to the composed owner's callback at the root, including when it is mounted later.
+      let fiber = this.ctx.fiber;
+      while (!fiber.runtime?.name && fiber !== fiber.parent.fiber) fiber = fiber.parent.fiber;
+      if (!rootApi || fiber === fiber.parent.fiber || fiber.parent.fiber !== this.ownerCtx.root.fiber || fiber.runtime?.callback !== rootApi.owner.apply) {
+        throw new Error('Only the reserved owner may register this root API route');
+      }
+      if (this.routes.some((route) => route.rootApi && route.method === verb && route.subPath === subPath)) {
+        throw new Error(`Root API route already registered: ${verb} ${subPath}`);
+      }
+      options = { maxBodyBytes: rootApi.maxBodyBytes, streamUpload: Boolean(rootApi.uploadContentTypes) };
     }
-    const route = compileRoute(this.nextId++, plugin, method, subPath, handler, options);
+    const route = { ...compileRoute(this.nextId++, plugin, verb, subPath, handler, options), rootApi };
     this.routes.push(route);
     return this.bindCallerEffect(() => {
       const idx = this.routes.findIndex((r) => r.id === route.id);
@@ -534,7 +540,6 @@ class WebuiServiceImpl extends Service implements WebuiService {
 
       // 所有 `/api/*` 已通过同一 Carrier 门禁；子模块只负责自己的路由分发。
       urlObj.pathname = pathname;
-      if (await handleModelsRoutes(apiCtx, req, res, urlObj, pathname)) return;
       await handleApiRequest(apiCtx, req, res, urlObj, pathname);
       return;
     }
@@ -679,6 +684,7 @@ export async function apply(ctx: Context, config: WebuiPluginConfig = {}): Promi
     auth,
     pluginManager: ctx.pluginManager,
     trustedHosts,
+    reservedApiRoutes: config.reservedApiRoutes ?? [],
     version,
   });
 

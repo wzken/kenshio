@@ -15,7 +15,7 @@ import {
   writeJsonAtomic,
   type AuthRateLimitConfig,
   type SystemSettings,
-} from './system-settings.ts';
+} from '../../runtime/system-settings.ts';
 
 export {
   DEFAULT_SYSTEM_SETTINGS,

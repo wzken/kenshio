@@ -2,13 +2,10 @@ import type { Database } from 'better-sqlite3';
 import type {
   CognitiveLedger,
   DistillResult,
-  ExplicitStateGraph,
   MediaVault,
   RecallService,
   ScopeKey,
-  WorkingMemoryAssembler,
 } from '../contracts.ts';
-import type { ReplayGateConfig } from '../engine/replay.ts';
 
 export type StudioMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 
@@ -49,7 +46,6 @@ export interface StudioApi {
 export interface CognitiveApiOptions {
   db: Database;
   cognitive?: CognitiveLedger;
-  graph?: ExplicitStateGraph;
   recall?: RecallService;
   distiller?: { distill(scopeKey: ScopeKey): Promise<DistillResult> };
   /** 运行时向量回填状态；健康接口展示 running，写入接口成功后 kick。 */
@@ -59,10 +55,6 @@ export interface CognitiveApiOptions {
    * 缺省（无嵌入模型/降级）时沙盒跳过 hot/cold 两路，并在响应里标注 `embeddingAvailable: false`。
    */
   embedQuery?: (text: string) => Promise<Float32Array | undefined>;
-  /** Fork & Replay 预演的门控配置；缺省空配置（不伪造运行时屏蔽词/冷却）。 */
-  replayGate?: ReplayGateConfig;
-  /** Fork & Replay 预演的 WorkingMemory 编译器；缺省时报告编译服务不可用。 */
-  workingMemory?: WorkingMemoryAssembler;
 }
 
 export interface MediaApiOptions {

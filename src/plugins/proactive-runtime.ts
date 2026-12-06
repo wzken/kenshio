@@ -1,9 +1,12 @@
 import type { Context } from '../contracts.ts';
+import { turnInputObserved } from '../engine/contracts.ts';
 import { createProactiveScheduler } from '../engine/proactive/scheduler.ts';
-import { createProactiveFeedback } from '../engine/proactive/feedback.ts';
+import { createProactiveFeedback, createProactiveInputObserver } from '../engine/proactive/feedback.ts';
 import { createProactiveReplyGenerator } from '../engine/proactive/reply.ts';
+import { createProactiveConfigStore } from '../ledger/proactive-config.ts';
 import { startPeriodicJob } from '../runtime/background-jobs.ts';
 import { pluginLogger } from '../plugin-kit.ts';
+import { registerProactiveStudio } from '../studio/proactive-api.ts';
 
 export const name = 'proactive-runtime';
 export const inject = ['storage', 'cognitive', 'actor', 'effects', 'media', 'platform', 'pipeline', 'llm'];
@@ -19,6 +22,8 @@ export function apply(ctx: Context, config: Config): void {
   const { actor, effects, cognitive, platform, media, llm } = ctx;
   if (!actor || !effects) throw new Error('proactive-runtime requires actor and effects');
   const db = ctx.storage.db;
+  const defaults = { enabled: false, allowedScopes: [], timezone: config.timezone };
+  const configStore = createProactiveConfigStore(db, defaults);
   const feedback = createProactiveFeedback({ db });
   const scheduler = createProactiveScheduler({
     db, actor, effects, feedback,
@@ -36,7 +41,7 @@ export function apply(ctx: Context, config: Config): void {
         alsoUseInResponse: policy.alsoUseInResponse,
       };
     },
-    config: { enabled: false, allowedScopes: [], timezone: config.timezone },
+    config: defaults,
     llm,
     generateReply: createProactiveReplyGenerator({
       personas: cognitive.personas,
@@ -68,6 +73,11 @@ export function apply(ctx: Context, config: Config): void {
   };
   ctx.provide('feedback', feedback);
   ctx.provide('proactive', proactive);
+  const observeInput = createProactiveInputObserver(db, configStore, feedback);
+  ctx.on(turnInputObserved, (input, synthetic) => {
+    if (!stopped) observeInput(input, synthetic);
+  });
+  void ctx.inject(['webui'], (child) => registerProactiveStudio(child, configStore));
   const job = startPeriodicJob(async () => {
     if (stopped) return;
     try {

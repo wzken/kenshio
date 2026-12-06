@@ -26,6 +26,13 @@ describe('memory-distill lifecycle', () => {
     vi.useRealTimers();
   });
 
+  it('accepts a bounded saved scan interval and uses five minutes for invalid values', () => {
+    expect(memoryDistill.readDistillInterval({ distillIntervalMs: 4000 })).toBe(4000);
+    for (const value of [undefined, '4000', NaN, 999, 1000.5, 3_600_001]) {
+      expect(memoryDistill.readDistillInterval({ distillIntervalMs: value })).toBe(300_000);
+    }
+  });
+
   it('owns scheduling and pruning, drains non-cooperative requests and prevents writes after disposal', async () => {
     vi.useFakeTimers();
     let finish!: (value: ChatResult) => void;

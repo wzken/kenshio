@@ -28,6 +28,6 @@ export function apply(ctx: Context): void {
         response.writeHead?.(result.status, { 'Content-Type': 'application/json', ...result.headers });
         response.end?.(JSON.stringify(result.body));
       }
-    }, { maxBodyBytes: route.bodyLimit, streamUpload: route.streamUpload });
+    });
   }
 }

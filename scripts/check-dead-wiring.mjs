@@ -43,7 +43,7 @@ function rel(abs) {
 // ---------------------------------------------------------------------------
 // 1. SystemSettings fields
 // ---------------------------------------------------------------------------
-const settingsFile = path.join(ROOT, 'src/plugins/webui/system-settings.ts');
+const settingsFile = path.join(ROOT, 'src/runtime/system-settings.ts');
 const settingsSource = fs.readFileSync(settingsFile, 'utf8');
 const settingsBlock = /export interface SystemSettings \{([\s\S]*?)\n\}/.exec(settingsSource)?.[1] ?? '';
 const settingsFields = [...settingsBlock.matchAll(/^\s*([A-Za-z_]\w*)\??:/gm)].map((match) => match[1]);
@@ -51,7 +51,7 @@ const settingsConsumers = walk(path.join(ROOT, 'src'), ['.ts'])
   .concat(walk(path.join(ROOT, 'plugins'), ['.ts']))
   .filter((file) => {
     const relative = rel(file);
-    return relative !== 'src/plugins/webui/system-settings.ts'
+    return relative !== 'src/runtime/system-settings.ts'
       && relative !== 'src/plugins/webui/console-routes.ts';
   });
 const settingsText = settingsConsumers.map((file) => stripComments(fs.readFileSync(file, 'utf8'))).join('\n');

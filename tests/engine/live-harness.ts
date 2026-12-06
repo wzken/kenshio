@@ -211,7 +211,7 @@ export interface LiveHarnessOptions {
   fetchImpl?: typeof fetch;
   /** 建立 vec0 表并启动回填（场景 5）。 */
   vector?: boolean;
-  /** 加载真实治理插件（限流/陌生私聊日限/规则），并把服务注入 TurnRunner。 */
+  /** 覆盖真实治理插件配置（未指定时不限制无关测试的流量）。 */
   governance?: { strangerMaxRepliesPerDay?: number; defaultRateLimitPerMin?: number };
   /** 覆盖 TurnRunner 配置（如 recallEmbedTimeoutMs / scope 级限流）。 */
   runnerConfig?: TurnRunnerConfig;
@@ -386,17 +386,13 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   registerPersonaSlash(ctx, cognitive.personas);
   registerMemoryCommand(ctx);
 
-  if (options.governance) {
-    await ctx.plugin(governancePlugin, {
-      dataDir,
-      ...(options.governance.strangerMaxRepliesPerDay !== undefined
-        ? { strangerMaxRepliesPerDay: options.governance.strangerMaxRepliesPerDay }
-        : {}),
-      ...(options.governance.defaultRateLimitPerMin !== undefined
-        ? { defaultRateLimitPerMin: options.governance.defaultRateLimitPerMin }
-        : {}),
-    });
-  }
+  await ctx.plugin(governancePlugin, {
+    dataDir,
+    defaultRateLimitPerMin: options.governance ? 12 : 0,
+    strangerMaxRepliesPerDay: options.governance ? 5 : 0,
+    strangerNotifyAdmins: false,
+    ...options.governance,
+  });
 
   const fetchImpl = options.fetchImpl ?? ((async (input: RequestInfo | URL) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : String(input.url ?? '');
@@ -421,7 +417,7 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   const runner = createTurnRunner({
     ctx, db, graph, actor, effects, platform,
     pipeline: ctx.pipeline,
-    ...(ctx.get('governance') ? { governance: ctx.get('governance') } : {}),
+    governance: ctx.governance,
     llm: llm.service,
     enricher: createInboundEnricher({ media, fetchImpl, timeoutMs: 2000 }),
     ...(options.runnerConfig ? { config: options.runnerConfig } : {}),

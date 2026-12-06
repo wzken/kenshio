@@ -1,20 +1,14 @@
-import { error, hasInvalidPathEncoding, matchPath } from './routes.ts';
+import { error, hasInvalidPathEncoding, matchPath, SCOPE_RE, text, viewerFor } from './routes.ts';
 import crypto from 'node:crypto';
 import type {
   AtomRecord,
-  ChatType,
   CoreBlock,
-  GraphTopology,
   PrivacyViewer,
-  ReplayOptions,
   ScopeKey,
   TurnTraceRecord,
   Visibility,
 } from '../contracts.ts';
-import { createProactiveConfigStore } from '../ledger/proactive-config.ts';
 import { rollbackSupersede } from '../ledger/supersede.ts';
-import { sanitizeProactiveConfig } from '../engine/proactive/config.ts';
-import { createReplayService } from '../engine/replay.ts';
 import type { CognitiveApiOptions, StudioApi, StudioApiRequest, StudioApiResponse, StudioRouteSpec } from './types.ts';
 
 /** `/api/cognitive/*` 路由表（全部挂主会话鉴权与同源 CSRF，由 check-api-wiring 保证 zombie === 0）。 */
@@ -28,13 +22,6 @@ export const COGNITIVE_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
   { method: 'DELETE', path: '/api/cognitive/core-blocks', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/metrics', auth: 'session', csrf: 'none' },
   { method: 'POST', path: '/api/cognitive/recall-sandbox', auth: 'session', csrf: 'same-origin' },
-  { method: 'GET', path: '/api/cognitive/proactive', auth: 'session', csrf: 'none' },
-  { method: 'PUT', path: '/api/cognitive/proactive', auth: 'session', csrf: 'same-origin' },
-  { method: 'GET', path: '/api/cognitive/followups', auth: 'session', csrf: 'none' },
-  { method: 'GET', path: '/api/cognitive/topology', auth: 'session', csrf: 'none' },
-  { method: 'GET', path: '/api/cognitive/traces', auth: 'session', csrf: 'none' },
-  { method: 'GET', path: '/api/cognitive/traces/:id', auth: 'session', csrf: 'none' },
-  { method: 'POST', path: '/api/cognitive/traces/:id/fork', auth: 'session', csrf: 'same-origin' },
   { method: 'POST', path: '/api/cognitive/claims', auth: 'session', csrf: 'same-origin' },
   { method: 'POST', path: '/api/cognitive/claims/:atomId/forget', auth: 'session', csrf: 'same-origin' },
   { method: 'POST', path: '/api/cognitive/distill', auth: 'session', csrf: 'same-origin' },
@@ -43,13 +30,11 @@ export const COGNITIVE_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
   { method: 'GET', path: '/api/cognitive/health', auth: 'session', csrf: 'none' },
 ] satisfies StudioRouteSpec[]);
 
-const SCOPE_RE = /^[A-Za-z0-9_-]+:(?:group|private):[A-Za-z0-9_.:@-]+$/;
 const CORE_BLOCK_KEY_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const CLAMP = (value: unknown, min: number, max: number, fallback: number): number => {
   const n = Number(value);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : fallback;
 };
-const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 
 /** 核心块可见性必须与作用域自洽：群作用域写 private、私聊作用域写 group_shared 都读不回来。 */
 function visibilityReadableInScope(scopeKey: string, visibility: Visibility): boolean {
@@ -69,64 +54,6 @@ function coreBlockMeta(value: unknown): Record<string, unknown> | undefined {
   if (value === undefined || value === null) return {};
   if (typeof value !== 'object' || Array.isArray(value)) return undefined;
   return value as Record<string, unknown>;
-}
-
-function likePattern(value: string): string {
-  return `%${value.replace(/[\\%_]/g, (char) => `\\${char}`)}%`;
-}
-
-const TRACE_OUTCOME_ALIASES: Record<string, readonly string[]> = {
-  ok: ['committed'],
-  error: ['failed'],
-  observe: ['observed'],
-  blocked: ['blocked'],
-  committed: ['committed'],
-  observed: ['observed'],
-  failed: ['failed'],
-  replayed: ['replayed'],
-};
-const TRACE_ROUTES = new Set(['chat', 'observe', 'pulse', 'slash', 'replay']);
-
-/** 预演覆写只接受可解释的模拟条件；非法字段直接 400，不静默忽略。 */
-function sanitizeReplayOverrides(raw: unknown): { overrides: NonNullable<ReplayOptions['overrides']> } | { error: string } {
-  if (raw === undefined || raw === null) return { overrides: {} };
-  if (typeof raw !== 'object' || Array.isArray(raw)) return { error: 'overrides must be an object' };
-  const input = raw as Record<string, unknown>;
-  const overrides: NonNullable<ReplayOptions['overrides']> = {};
-  if (input.text !== undefined) {
-    if (typeof input.text !== 'string') return { error: 'overrides.text must be a string' };
-    if (input.text.length > 4000) return { error: 'overrides.text is too long (max 4000)' };
-    overrides.text = input.text;
-  }
-  for (const key of ['isAtBot', 'isReplyToBot'] as const) {
-    if (input[key] === undefined) continue;
-    if (typeof input[key] !== 'boolean') return { error: `overrides.${key} must be boolean` };
-    overrides[key] = input[key] as boolean;
-  }
-  if (input.scopeKey !== undefined) {
-    if (typeof input.scopeKey !== 'string' || !SCOPE_RE.test(input.scopeKey)) {
-      return { error: 'overrides.scopeKey is invalid' };
-    }
-    overrides.scopeKey = input.scopeKey as ScopeKey;
-  }
-  if (input.personaId !== undefined) {
-    if (typeof input.personaId !== 'string' || !input.personaId.trim() || input.personaId.length > 128) {
-      return { error: 'overrides.personaId is invalid' };
-    }
-    overrides.personaId = input.personaId.trim();
-  }
-  if (input.parameters !== undefined) {
-    if (!input.parameters || typeof input.parameters !== 'object' || Array.isArray(input.parameters)) {
-      return { error: 'overrides.parameters must be an object' };
-    }
-    overrides.parameters = input.parameters as Record<string, unknown>;
-  }
-  return { overrides };
-}
-
-function viewerFor(scopeKey: ScopeKey): PrivacyViewer {
-  const [network, chatType] = scopeKey.split(':');
-  return { scopeKey, network: network ?? 'unknown', chatType: (chatType as ChatType) ?? 'group' };
 }
 
 /**
@@ -186,31 +113,6 @@ function coreBlockFromRow(row: Record<string, unknown>): CoreBlock {
   };
 }
 
-function traceFromRow(row: Record<string, unknown>): TurnTraceRecord {
-  return {
-    id: String(row.id),
-    impulseId: String(row.impulse_id),
-    scopeKey: String(row.scope_key) as ScopeKey,
-    route: String(row.route) as TurnTraceRecord['route'],
-    nodePath: JSON.parse(String(row.node_path)) as TurnTraceRecord['nodePath'],
-    segmentTokens: JSON.parse(String(row.segment_tokens)) as TurnTraceRecord['segmentTokens'],
-    promptTokens: Number(row.prompt_tokens),
-    completionTokens: Number(row.completion_tokens),
-    cachedTokens: Number(row.cached_tokens),
-    ...(row.recall_debug ? { recallDebug: JSON.parse(String(row.recall_debug)) as TurnTraceRecord['recallDebug'] } : {}),
-    gateDecisions: JSON.parse(String(row.gate_decisions)) as TurnTraceRecord['gateDecisions'],
-    effects: JSON.parse(String(row.effects)) as TurnTraceRecord['effects'],
-    impulse: JSON.parse(String(row.impulse_json)) as TurnTraceRecord['impulse'],
-    ...(row.persona_id ? { personaId: String(row.persona_id) } : {}),
-    parameters: JSON.parse(String(row.parameters_json)) as Record<string, unknown>,
-    outcome: String(row.outcome) as TurnTraceRecord['outcome'],
-    ...(row.error ? { error: String(row.error) } : {}),
-    startedAt: Number(row.started_at),
-    finishedAt: Number(row.finished_at),
-  };
-}
-
-
 export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
   const { db } = options;
   if (!options.cognitive) return { routes: [], handle: async () => error(503, 'cognitive service unavailable') };
@@ -220,8 +122,6 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
   const routes = COGNITIVE_ROUTES.filter((route) =>
     (route.path !== '/api/cognitive/recall-sandbox' || Boolean(recall)) &&
     (route.path !== '/api/cognitive/distill' || Boolean(options.distiller)));
-  const graph = options.graph;
-  const proactive = createProactiveConfigStore(db);
 
   function graphPayload(request: StudioApiRequest): StudioApiResponse {
     const scopeKey = text(request.query?.scopeKey);
@@ -788,217 +688,6 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
           };
           const result = await (recall.recallAsync?.(recallQuery, new AbortController().signal) ?? recall.recall(recallQuery));
           return { status: 200, body: { ...result, embeddingAvailable } };
-        }
-        case 'GET /api/cognitive/proactive': {
-          const scopeKey = text(request.query?.scopeKey);
-          if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
-          const viewer = viewerFor(scopeKey as ScopeKey);
-          const clause = privacy.clause(viewer, 'a');
-          const { stored: config, effective } = proactive.get(scopeKey as ScopeKey);
-          const feedbackRows = db.prepare(
-            "SELECT status, COUNT(*) AS count FROM proactive_feedback WHERE scope_key = ? GROUP BY status",
-          ).all(scopeKey) as Array<{ status: string; count: number }>;
-          const latest = db.prepare(
-            `SELECT value_multiplier FROM proactive_feedback
-             WHERE scope_key = ? AND action_tier != 'react'
-             ORDER BY delivered_at DESC, id DESC LIMIT 1`,
-          ).get(scopeKey) as { value_multiplier: number } | undefined;
-          const lastAction = db.prepare(
-            `SELECT action_tier FROM proactive_feedback
-             WHERE scope_key = ? ORDER BY delivered_at DESC, id DESC LIMIT 1`,
-          ).get(scopeKey) as { action_tier: string } | undefined;
-          const now = Date.now();
-          const lastHuman = db.prepare(
-            `SELECT a.created_at FROM atoms a
-             WHERE a.scope_key = ? AND a.kind = 'utterance' AND a.author_id IS NOT NULL AND ${clause.sql}
-             ORDER BY a.seq DESC LIMIT 1`,
-          ).get(scopeKey, ...clause.params) as { created_at: number } | undefined;
-          const lastBot = db.prepare(
-            `SELECT a.created_at FROM atoms a
-             WHERE a.scope_key = ? AND a.kind = 'utterance' AND json_valid(a.meta)
-               AND json_extract(a.meta, '$.source') = 'reply.send' AND ${clause.sql}
-             ORDER BY a.seq DESC LIMIT 1`,
-          ).get(scopeKey, ...clause.params) as { created_at: number } | undefined;
-          const quota = db.prepare(
-            `SELECT
-               SUM(CASE WHEN action_tier != 'react' AND delivered_at >= ? THEN 1 ELSE 0 END) AS lastHour,
-               SUM(CASE WHEN action_tier != 'react' AND delivered_at >= ? THEN 1 ELSE 0 END) AS lastDay,
-               SUM(CASE WHEN action_tier != 'react' AND status = 'sent' AND delivered_at >= ? THEN 1 ELSE 0 END) AS unanswered,
-               SUM(CASE WHEN action_tier = 'react' AND delivered_at >= ? THEN 1 ELSE 0 END) AS reactDay,
-               SUM(CASE WHEN status = 'hushed' AND delivered_at >= ? THEN 1 ELSE 0 END) AS hushedDay
-             FROM proactive_feedback WHERE scope_key = ?`,
-          ).get(
-            now - 3_600_000,
-            now - 86_400_000,
-            now - 86_400_000,
-            now - 86_400_000,
-            now - 86_400_000,
-            scopeKey,
-          ) as {
-            lastHour: number | null;
-            lastDay: number | null;
-            unanswered: number | null;
-            reactDay: number | null;
-            hushedDay: number | null;
-          } | undefined;
-          const cooldown = Math.max(0, effective.cooldownMinutes ?? 30);
-          const minSilence = Math.max(0, effective.followUp?.minSilenceMinutes ?? 20);
-          const nextAllowedAt = Math.max(
-            now,
-            (lastBot?.created_at ?? 0) + cooldown * 60_000,
-            (lastHuman?.created_at ?? 0) + minSilence * 60_000,
-          );
-          const directiveRows = db.prepare(
-            `SELECT a.id, a.directive_json FROM atoms a
-             WHERE a.scope_key = ? AND a.kind = 'directive' AND a.is_active = 1 AND ${clause.sql}
-             ORDER BY a.seq DESC LIMIT 10`,
-          ).all(scopeKey, ...clause.params) as Array<{ id: string; directive_json: string | null }>;
-          const pendingDirectives = directiveRows.map((row) => {
-            let directive: Record<string, unknown> = {};
-            try { directive = row.directive_json ? JSON.parse(row.directive_json) as Record<string, unknown> : {}; } catch { directive = {}; }
-            return {
-              atomId: row.id,
-              dueAt: Number(directive.dueAt ?? 0),
-              reason: String(directive.reason ?? '跟进'),
-              status: String(directive.status ?? 'pending'),
-            };
-          }).filter((item) => item.status === 'pending' || item.status === 'sending');
-          return {
-            status: 200,
-            body: {
-              config,
-              feedback: {
-                sent: feedbackRows.find((row) => row.status === 'sent')?.count ?? 0,
-                replied: feedbackRows.find((row) => row.status === 'replied')?.count ?? 0,
-                ignored: feedbackRows.find((row) => row.status === 'ignored')?.count ?? 0,
-                hushed: feedbackRows.find((row) => row.status === 'hushed')?.count ?? 0,
-                valueMultiplier: latest?.value_multiplier ?? 1,
-              },
-              telemetry: {
-                valueMultiplier: latest?.value_multiplier ?? 1,
-                lastHumanAt: lastHuman?.created_at ?? null,
-                lastBotAt: lastBot?.created_at ?? null,
-                unansweredCount: Number(quota?.unanswered ?? 0),
-                sentLastHour: Number(quota?.lastHour ?? 0),
-                sentLast24h: Number(quota?.lastDay ?? 0),
-                hourlyQuota: Math.max(0, effective.hourlyQuota ?? 3),
-                dailyQuota: Math.max(0, effective.dailyQuota ?? 12),
-                nextAllowedAt,
-                pendingDirectives,
-                hushedCount24h: Number(quota?.hushedDay ?? 0),
-                reactSentLast24h: Number(quota?.reactDay ?? 0),
-                reactDailyQuota: Math.max(0, effective.actions?.reactDailyQuota ?? 15),
-                suppressedUntil: config?.suppressedUntil ?? null,
-                lastActionTier: lastAction?.action_tier ?? null,
-              },
-            },
-          };
-        }
-        case 'PUT /api/cognitive/proactive': {
-          const body = request.body ?? {};
-          const scopeKey = text(body.scopeKey);
-          if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
-          let config = body.config;
-          if (config !== null && typeof config === 'object' && !Array.isArray(config)) {
-            // Studio has always discarded these retired top-level controls on save.
-            const { mode: _mode, motivations: _motivations, minSilenceMinutes: _minSilenceMinutes, ...current } = config as Record<string, unknown>;
-            config = current;
-          }
-          const sanitized = sanitizeProactiveConfig(config);
-          if ('error' in sanitized) return error(400, sanitized.error);
-          proactive.set(scopeKey as ScopeKey, sanitized.config);
-          return { status: 200, body: { config: sanitized.config } };
-        }
-        case 'GET /api/cognitive/followups': {
-          const scopeKey = text(request.query?.scopeKey);
-          if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
-          const viewer = viewerFor(scopeKey as ScopeKey);
-          const clause = privacy.clause(viewer, 'a');
-          const rows = db.prepare(
-            `SELECT * FROM atoms a
-             WHERE a.kind = 'directive' AND a.scope_key = ? AND ${clause.sql}
-             ORDER BY a.created_at DESC`,
-          ).all(scopeKey, ...clause.params) as Array<Record<string, unknown>>;
-          const items = rows.flatMap((row) => {
-            try {
-              const directive = JSON.parse(String(row.directive_json)) as Record<string, unknown>;
-              if (directive.kind !== 'followup') return [];
-              return [{
-                atomId: String(row.id),
-                dueAt: Number(directive.dueAt ?? 0),
-                reason: String(directive.reason ?? ''),
-                status: String(directive.status ?? 'pending'),
-                visibility: row.visibility,
-                createdAt: Number(row.created_at),
-              }];
-            } catch { return []; }
-          });
-          return { status: 200, body: { items } };
-        }
-        case 'GET /api/cognitive/topology':
-          return graph ? { status: 200, body: { topology: graph.topology as GraphTopology } } : error(503, 'graph service unavailable');
-        case 'GET /api/cognitive/traces': {
-          const scopeKey = text(request.query?.scopeKey);
-          if (scopeKey && !SCOPE_RE.test(scopeKey)) return error(400, 'invalid scopeKey');
-          const route = text(request.query?.route).trim();
-          if (route && !TRACE_ROUTES.has(route)) return error(400, 'invalid route');
-          const outcomeFilter = text(request.query?.outcome).trim();
-          const outcomes = outcomeFilter ? TRACE_OUTCOME_ALIASES[outcomeFilter] : undefined;
-          if (outcomeFilter && !outcomes) return error(400, 'invalid outcome');
-          const q = text(request.query?.q).trim().slice(0, 200);
-          const limit = CLAMP(request.query?.limit, 1, 200, 50);
-          const offset = CLAMP(request.query?.offset, 0, 100_000, 0);
-          const conditions: string[] = [];
-          const values: unknown[] = [];
-          if (scopeKey) {
-            conditions.push('scope_key = ?');
-            values.push(scopeKey);
-          }
-          if (route) {
-            conditions.push('route = ?');
-            values.push(route);
-          }
-          if (outcomes && outcomes.length > 0) {
-            conditions.push(`outcome IN (${outcomes.map(() => '?').join(',')})`);
-            values.push(...outcomes);
-          }
-          if (q) {
-            const pattern = likePattern(q);
-            conditions.push(`(impulse_json LIKE ? ESCAPE '\\' OR COALESCE(error, '') LIKE ? ESCAPE '\\' OR route LIKE ? ESCAPE '\\')`);
-            values.push(pattern, pattern, pattern);
-          }
-          const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-          const rows = db
-            .prepare(`SELECT * FROM turn_traces ${where} ORDER BY started_at DESC LIMIT ? OFFSET ?`)
-            .all(...values, limit, offset) as Array<Record<string, unknown>>;
-          const total = Number(
-            (db.prepare(`SELECT COUNT(*) AS c FROM turn_traces ${where}`).get(...values) as { c: number }).c,
-          );
-          const items = rows.map(traceFromRow);
-          return { status: 200, body: { items, total, limit, offset } };
-        }
-        case 'GET /api/cognitive/traces/:id': {
-          const row = db.prepare('SELECT * FROM turn_traces WHERE id = ?').get(params.id) as Record<string, unknown> | undefined;
-          return row ? { status: 200, body: { trace: traceFromRow(row) } } : error(404, 'trace not found');
-        }
-        case 'POST /api/cognitive/traces/:id/fork': {
-          const row = db.prepare('SELECT * FROM turn_traces WHERE id = ?').get(params.id) as Record<string, unknown> | undefined;
-          if (!row) return error(404, 'trace not found');
-          const body = request.body ?? {};
-          const sanitized = sanitizeReplayOverrides(body.overrides);
-          if ('error' in sanitized) return error(400, sanitized.error);
-          // 精确 traceId 定位源轨迹：同一 impulse 的分叉链不会因为"最新一条"而自我漂移。
-          const result = await createReplayService({
-            db,
-            ...(options.recall ? { recall: options.recall } : {}),
-            ...(options.workingMemory ? { workingMemory: options.workingMemory } : {}),
-            ...(options.replayGate ? { gate: options.replayGate } : {}),
-          }).replay({
-            traceId: String(row.id),
-            fork: true,
-            overrides: sanitized.overrides,
-          });
-          return { status: 200, body: result };
         }
         case 'POST /api/cognitive/claims':
           return claimPayload(request);

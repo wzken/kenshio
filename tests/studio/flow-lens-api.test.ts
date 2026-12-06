@@ -1,9 +1,8 @@
-import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ScopeKey, TurnTraceRecord, UnifiedImpulse } from '../../src/contracts.ts';
 import { recordTurnTrace } from '../../src/engine/replay.ts';
 import { createExplicitStateGraph } from '../../src/engine/graph.ts';
-import { createCognitiveApi } from '../../src/studio/cognitive-api.ts';
+import { createFlowApi } from '../../src/studio/flow-api.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
 const NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
@@ -61,7 +60,7 @@ describe('STUDIO-04 Flow Lens 数据契约', () => {
     cleanups.push(() => {
       db.close();
     });
-    return { db, api: createCognitiveApi({ db, cognitive: createCognitiveLedger(db), graph: createExplicitStateGraph() }) };
+    return { db, api: createFlowApi({ db, graph: createExplicitStateGraph() }) };
   }
 
   it('STUDIO-04: topology 直出 8 节点真实拓扑与终端', async () => {

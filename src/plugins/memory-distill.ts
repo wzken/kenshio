@@ -1,4 +1,4 @@
-import type { Context, Distiller, DistillerOptions, ScopeKey } from '../contracts.ts';
+import type { Context, Distiller, DistillerOptions, PluginConfigSchema, ScopeKey } from '../contracts.ts';
 import { createDistiller, pruneDistilledUtterances } from '../ledger/distiller.ts';
 import { createReconciliation } from '../ledger/reconciliation.ts';
 import { registerMemoryDistillCommand } from '../engine/memory-command.ts';
@@ -7,6 +7,24 @@ import { registerMemoryStudio } from '../studio/memory-registration.ts';
 
 export const name = 'memory-distill';
 export const inject = ['storage', 'cognitive', 'llm', 'pipeline'];
+
+const DEFAULT_DISTILL_INTERVAL_MS = 5 * 60_000;
+
+export const schema: PluginConfigSchema = {
+  title: '记忆蒸馏',
+  fields: {
+    distillIntervalMs: {
+      type: 'number', label: '扫描间隔（毫秒）', default: DEFAULT_DISTILL_INTERVAL_MS, requiresRestart: true,
+      slider: { min: 1000, max: 60 * 60_000, step: 1000 },
+    },
+  },
+};
+
+export function readDistillInterval(config: Record<string, unknown>): number {
+  const interval = config.distillIntervalMs;
+  return typeof interval === 'number' && Number.isInteger(interval) && interval >= 1000 && interval <= 60 * 60_000
+    ? interval : DEFAULT_DISTILL_INTERVAL_MS;
+}
 
 export interface MemoryDistillConfig extends Omit<DistillerOptions, 'db' | 'llm' | 'signal'> {
   distillIntervalMs?: number;
@@ -75,7 +93,7 @@ export function apply(ctx: Context, config: MemoryDistillConfig = {}): void {
     timers.push(timer);
   }
 
-  schedule(scan, config.distillIntervalMs ?? 5 * 60_000);
+  schedule(scan, config.distillIntervalMs ?? DEFAULT_DISTILL_INTERVAL_MS);
   schedule(async () => {
     signal.throwIfAborted();
     const count = pruneDistilledUtterances(db, { now: now(), signal });

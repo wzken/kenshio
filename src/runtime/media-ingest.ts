@@ -253,10 +253,9 @@ export interface InboundEnricherOptions {
   /** 附件并发度；默认 2。 */
   concurrency?: number;
   /**
-   * QQ 语音在 ASR 未配置/编码不支持时的 OneBot `fetch_ptt_text` 兜底。
-   * 实现方必须自行保证超时；这里还会再套 3s + 剩余预算的竞速。
+   * 语音编码不受支持或 ASR 不可用时，从当前适配器获取转写。
    */
-  fetchPttText?: (input: {
+  fetchVoiceTranscript?: (input: {
     media: InboundMedia;
     impulse: UnifiedImpulse;
     signal: AbortSignal;
@@ -425,13 +424,13 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
         }
 
         const pttFallback = async (): Promise<string | undefined> => {
-          if (!options.fetchPttText || input.impulse.network !== 'qq') return undefined;
+          if (!options.fetchVoiceTranscript) return undefined;
           if (kind !== 'asr') return undefined;
           const deadline = createDeadline(signal, Math.min(DEFAULT_PTT_TIMEOUT_MS, budgetMs), 'PTT_TEXT_FETCH');
           try {
             deadline.signal.throwIfAborted();
             const text = await raceWithSignal(
-              options.fetchPttText({ media, impulse: input.impulse, signal: deadline.signal }),
+              options.fetchVoiceTranscript({ media, impulse: input.impulse, signal: deadline.signal }),
               deadline.signal,
             );
             return typeof text === 'string' && text.trim() ? text.trim() : undefined;

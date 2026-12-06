@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { writeJsonAtomic } from '../../plugin-kit.ts';
+import { writeJsonAtomic } from '../plugin-kit.ts';
 
 export { writeJsonAtomic };
 

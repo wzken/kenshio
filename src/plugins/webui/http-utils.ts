@@ -1,9 +1,20 @@
 import fs from 'node:fs';
 import type http from 'node:http';
-import type { WebuiRequest, WebuiResponse } from '../../contracts.ts';
+import type { Context, WebuiRequest, WebuiResponse } from '../../contracts.ts';
 
 /** 扩展页路由处理器（真实对象是 http.IncomingMessage/ServerResponse，在 webui 边界处转换）。 */
 export type RouteHandler = (req: WebuiRequest, res: WebuiResponse) => unknown;
+
+/** An exact root API registration reserved by trusted application composition. */
+export interface ReservedApiRoute {
+  readonly owner: { name: string; apply: NonNullable<Context['fiber']['runtime']>['callback'] };
+  readonly method: string;
+  readonly path: string;
+  readonly uploadContentTypes?: readonly string[];
+  readonly maxBodyBytes?: number;
+  readonly ignoreBody?: boolean;
+  readonly bodyError?: (error: unknown) => Record<string, unknown>;
+}
 
 export interface RegisteredRoute {
   readonly id: number;
@@ -14,6 +25,7 @@ export interface RegisteredRoute {
   readonly handler: RouteHandler;
   readonly maxBodyBytes?: number;
   readonly streamUpload?: boolean;
+  readonly rootApi?: ReservedApiRoute;
 }
 
 export interface RegisteredAction {
@@ -115,9 +127,7 @@ export function requestHasBody(req: http.IncomingMessage): boolean {
 
 /** 二进制上传 MIME，供统一 Carrier 区分上传与普通 JSON 写请求。 */
 export function isUploadContentType(req: http.IncomingMessage): boolean {
-  const raw = headerValue(req.headers['content-type']);
-  if (!raw) return false;
-  const mime = raw.split(';')[0]?.trim().toLowerCase() ?? '';
+  const mime = requestMimeType(req) ?? '';
   return (
     mime === 'application/octet-stream' ||
     mime === 'application/zip' ||
@@ -126,6 +136,10 @@ export function isUploadContentType(req: http.IncomingMessage): boolean {
     mime.startsWith('audio/') ||
     mime.startsWith('video/')
   );
+}
+
+export function requestMimeType(req: http.IncomingMessage): string | undefined {
+  return headerValue(req.headers['content-type'])?.split(';')[0]?.trim().toLowerCase();
 }
 
 export interface ApiRequestTrustOptions {
@@ -348,11 +362,11 @@ export function safeDecodeURIComponent(value: string): string | undefined {
  * 会抛 `ERR_HTTP_HEADERS_SENT`；该异常发生在 createServer 的 `.catch` 回调里，
  * 属于**未捕获异常 → 整个 bot 进程退出**（2026-11-21 实测：打开扩展页后服务直接挂掉）。
  */
-export function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
+export function sendJson(res: WebuiResponse, status: number, payload: unknown): void {
   if (res.writableEnded || res.headersSent) {
     if (!res.writableEnded) {
       try {
-        res.end();
+        res.end?.();
       } catch {
         // 已经无法安全收尾，交给连接层处理
       }
@@ -366,8 +380,8 @@ export function sendJson(res: http.ServerResponse, status: number, payload: unkn
   if (status === 413) {
     headers.Connection = 'close';
   }
-  res.writeHead(status, headers);
-  res.end(JSON.stringify(payload));
+  res.writeHead?.(status, headers);
+  res.end?.(JSON.stringify(payload));
 }
 
 export function readRequestBuffer(
@@ -421,7 +435,7 @@ export async function readRequestBody(
   return buf.toString('utf8');
 }
 
-export async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+export async function readJsonBody(req: http.IncomingMessage, maxBytes?: number): Promise<Record<string, unknown>> {
   // JSON 端点强制 JSON Content-Type（F4）：否则跨站 `<form enctype="text/plain">`
   // 可以把合法 JSON 塞进 text/plain body 绕过 Origin 校验。
   // 例外：无 Content-Type 且无 body 的调用（如 `POST /api/plugins/:id/snapshot`）视为空对象，
@@ -430,7 +444,7 @@ export async function readJsonBody(req: http.IncomingMessage): Promise<Record<st
     if (!headerValue(req.headers['content-type']) && !requestHasBody(req)) return {};
     throw new UnsupportedMediaTypeError();
   }
-  const raw = await readRequestBody(req);
+  const raw = await readRequestBody(req, maxBytes);
   if (!raw.trim()) return {};
   const parsed = JSON.parse(raw);
   return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
@@ -482,6 +496,16 @@ export function matchRoute(
     }
   }
   return params;
+}
+
+export function findRegisteredRoute(routes: readonly RegisteredRoute[], method: string, pathname: string, plugin?: string) {
+  const segments = normalizeRouteSegments(pathname);
+  for (const route of routes) {
+    if (route.method !== method || (plugin === undefined ? !route.rootApi : route.rootApi || route.plugin !== plugin)) continue;
+    const params = matchRoute(route.segments, segments);
+    if (params) return { route, params };
+  }
+  return undefined;
 }
 
 export function readJsonFile<T>(filePath: string, fallback: T): T {

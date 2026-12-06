@@ -473,13 +473,13 @@ describe('P3.4 媒体预算、并发与通用文件', () => {
       },
     });
     const { log } = createLog();
-    const fetchPttText = async () => '兜底转写文本';
+    const fetchVoiceTranscript = async () => '兜底转写文本';
     const result = await createInboundEnricher({
       media: vault,
       fetchImpl: fakeFetch({
         [`${PUBLIC_BASE}/voice.wav`]: { bytes: wav(7), mime: 'audio/wav' },
       }),
-      fetchPttText,
+      fetchVoiceTranscript,
       log,
     }).ingest({
       audios: [{ url: `${PUBLIC_BASE}/voice.wav` }],

@@ -4,12 +4,13 @@ import type http from 'node:http';
 import path from 'node:path';
 import {
   HttpStatusError,
-  matchRoute,
+  findRegisteredRoute,
   normalizeRouteSegments,
   PayloadTooLargeError,
   readJsonBody,
   readRequestBody,
   readRequestBuffer,
+  requestMimeType,
   safeDecodeURIComponent,
   sendJson,
   STREAM_UPLOAD_DEFAULT_MAX_BYTES,
@@ -106,14 +107,14 @@ export function streamRequestToFile(
   });
 }
 
-export function sendBodyError(res: http.ServerResponse, err: unknown): void {
+export function sendBodyError(res: http.ServerResponse, err: unknown, bodyError?: (error: unknown) => Record<string, unknown>): void {
   const status =
     err instanceof PayloadTooLargeError
       ? 413
       : err instanceof HttpStatusError
         ? err.status
         : 400;
-  sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+  sendJson(res, status, bodyError?.(err) ?? { error: err instanceof Error ? err.message : String(err) });
 }
 
 export function enforceExtPluginScopeHeader(
@@ -164,89 +165,9 @@ export async function handleExtRoute(
     }
   }
 
-  for (const route of routes) {
-    if (route.plugin !== pluginName || route.method !== method) continue;
-    const params = matchRoute(route.segments, actualSegs);
-    if (!params) continue;
-
-    const query: Record<string, string> = {};
-    for (const [k, v] of urlObj.searchParams.entries()) query[k] = v;
-
-    let body: unknown = undefined;
-    let uploadPath: string | undefined;
-    if (method !== 'GET' && method !== 'HEAD') {
-      try {
-        if (route.streamUpload && dataDir) {
-          if (route.subPath.startsWith('/api/media/')) {
-            const mime = String(req.headers['content-type'] ?? '').split(';')[0]?.trim().toLowerCase();
-            if (mime !== 'application/zip' && mime !== 'application/octet-stream') {
-              throw new HttpStatusError(415, 'Content-Type must be application/zip or application/octet-stream');
-            }
-          }
-          const limit = route.maxBodyBytes ?? STREAM_UPLOAD_DEFAULT_MAX_BYTES;
-          // 先看声明的 Content-Length：明显超限就不必收流、建文件
-          const declaredHeader = req.headers['content-length'];
-          const declared = typeof declaredHeader === 'string' ? Number(declaredHeader) : Number.NaN;
-          if (Number.isFinite(declared) && declared > limit) {
-            req.pause();
-            throw new PayloadTooLargeError(`上传内容超过上限 ${formatByteLimit(limit)}`);
-          }
-          const dir = path.join(dataDir, 'cache', 'webui-uploads');
-          fs.mkdirSync(dir, { recursive: true });
-          uploadPath = path.join(dir, `upload-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`);
-          const bytes = await streamRequestToFile(req, uploadPath, limit);
-          if (bytes === 0) throw new HttpStatusError(400, '上传内容为空');
-          body = { uploadPath, uploadBytes: bytes };
-        } else if (route.subPath.startsWith('/api/media/')) {
-          body = await readJsonBody(req);
-        } else {
-          const ct = String(req.headers['content-type'] ?? '').toLowerCase();
-          const isBinary =
-            ct.includes('application/octet-stream') ||
-            ct.includes('multipart/form-data') ||
-            ct.startsWith('image/') ||
-            ct.startsWith('audio/') ||
-            ct.startsWith('video/');
-          if (isBinary) {
-            body = await readRequestBuffer(req, route.maxBodyBytes);
-          } else {
-            const raw = await readRequestBody(req, route.maxBodyBytes);
-            if (raw.trim()) {
-              if (ct.includes('application/json')) {
-                body = JSON.parse(raw);
-              } else if (!ct && (raw.trim().startsWith('{') || raw.trim().startsWith('['))) {
-                try { body = JSON.parse(raw); } catch { body = raw; }
-              } else {
-                body = raw;
-              }
-            }
-          }
-        }
-      } catch (err) {
-        if (uploadPath) { try { fs.rmSync(uploadPath, { force: true }); } catch {} }
-        sendBodyError(res, err);
-        if (err instanceof PayloadTooLargeError) {
-          // 413 响应已带上 Connection: close；等响应写完后主动断掉仍在发送的请求连接，
-          // 避免客户端继续灌数据把连接/磁盘额度耗光。
-          res.once('finish', () => { try { req.destroy(); } catch { /* 连接可能已断开 */ } });
-        }
-        return;
-      }
-    }
-
-    const extReq = Object.assign(req, { params, query, body: (body && typeof body === 'object' ? body : {}) as Record<string, unknown> });
-    try {
-      const result = await route.handler(extReq, res);
-      if (!res.writableEnded) {
-        sendJson(res, 200, result !== undefined ? result : { ok: true });
-      }
-    } catch (err) {
-      if (!res.writableEnded) {
-        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
-      }
-    } finally {
-      if (uploadPath) { try { fs.rmSync(uploadPath, { force: true }); } catch {} }
-    }
+  const match = findRegisteredRoute(routes, method, subPathRaw, pluginName);
+  if (match) {
+    await handleRegisteredRoute(routes, req, res, urlObj, match.route, match.params, dataDir);
     return;
   }
 
@@ -254,5 +175,100 @@ export async function handleExtRoute(
   // 再发一次会触发 ERR_HTTP_HEADERS_SENT，必须跳过。
   if (!res.writableEnded && !res.headersSent) {
     sendJson(res, 404, { error: `No route matched ${method} ${urlObj.pathname}` });
+  }
+}
+
+export async function handleRegisteredRoute(
+  routes: readonly RegisteredRoute[],
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  urlObj: URL,
+  route: RegisteredRoute,
+  params: Record<string, string>,
+  dataDir?: string,
+): Promise<void> {
+  const { method } = route;
+  const query: Record<string, string> = {};
+  for (const [k, v] of urlObj.searchParams.entries()) query[k] = v;
+
+  let body: unknown = undefined;
+  let uploadPath: string | undefined;
+  if (method !== 'GET' && method !== 'HEAD' && !route.rootApi?.ignoreBody) {
+    try {
+      if (route.streamUpload && dataDir) {
+        const uploadTypes = route.rootApi?.uploadContentTypes;
+        if (uploadTypes) {
+          const mime = requestMimeType(req);
+          if (!mime || !uploadTypes.includes(mime)) {
+            throw new HttpStatusError(415, `Content-Type must be ${uploadTypes.join(' or ')}`);
+          }
+        }
+        const limit = route.maxBodyBytes ?? STREAM_UPLOAD_DEFAULT_MAX_BYTES;
+        // 先看声明的 Content-Length：明显超限就不必收流、建文件
+        const declaredHeader = req.headers['content-length'];
+        const declared = typeof declaredHeader === 'string' ? Number(declaredHeader) : Number.NaN;
+        if (Number.isFinite(declared) && declared > limit) {
+          req.pause();
+          throw new PayloadTooLargeError(`上传内容超过上限 ${formatByteLimit(limit)}`);
+        }
+        const dir = path.join(dataDir, 'cache', 'webui-uploads');
+        fs.mkdirSync(dir, { recursive: true });
+        uploadPath = path.join(dir, `upload-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`);
+        const bytes = await streamRequestToFile(req, uploadPath, limit);
+        if (bytes === 0) throw new HttpStatusError(400, '上传内容为空');
+        body = { uploadPath, uploadBytes: bytes };
+      } else if (route.rootApi) {
+        body = await readJsonBody(req, route.maxBodyBytes);
+      } else {
+        const ct = String(req.headers['content-type'] ?? '').toLowerCase();
+        const isBinary =
+          ct.includes('application/octet-stream') ||
+          ct.includes('multipart/form-data') ||
+          ct.startsWith('image/') ||
+          ct.startsWith('audio/') ||
+          ct.startsWith('video/');
+        if (isBinary) {
+          body = await readRequestBuffer(req, route.maxBodyBytes);
+        } else {
+          const raw = await readRequestBody(req, route.maxBodyBytes);
+          if (raw.trim()) {
+            if (ct.includes('application/json')) {
+              body = JSON.parse(raw);
+            } else if (!ct && (raw.trim().startsWith('{') || raw.trim().startsWith('['))) {
+              try { body = JSON.parse(raw); } catch { body = raw; }
+            } else {
+              body = raw;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (uploadPath) { try { fs.rmSync(uploadPath, { force: true }); } catch {} }
+      sendBodyError(res, err, route.rootApi?.bodyError);
+      if (err instanceof PayloadTooLargeError) {
+        // 413 响应已带上 Connection: close；等响应写完后主动断掉仍在发送的请求连接，
+        // 避免客户端继续灌数据把连接/磁盘额度耗光。
+        res.once('finish', () => { try { req.destroy(); } catch { /* 连接可能已断开 */ } });
+      }
+      return;
+    }
+  }
+
+  const extReq = Object.assign(req, { params, query, body: (body && typeof body === 'object' ? body : {}) as Record<string, unknown> });
+  try {
+    if (!routes.includes(route)) {
+      sendJson(res, 404, { error: 'Route is no longer registered' });
+      return;
+    }
+    const result = await route.handler(extReq, res);
+    if (!res.writableEnded) {
+      sendJson(res, 200, result !== undefined ? result : { ok: true });
+    }
+  } catch (err) {
+    if (!res.writableEnded) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+  } finally {
+    if (uploadPath) { try { fs.rmSync(uploadPath, { force: true }); } catch {} }
   }
 }

@@ -265,21 +265,19 @@ describe('GATE-WIRING: GovernanceGate 接入真实计数', () => {
     expect(h.llm.calls).toHaveLength(2);
     expect(lastTrace(h).outcome).toBe('committed');
   });
-
-  it('GATE-WIRING: 治理服务缺失时用本地计数兜底（配置仍能生效）', async () => {
-    const h = await createLiveHarness({ runnerConfig: { strangerPrivateDailyLimit: 1 } });
+  it.each([NaN, -1, 0.5])('blocks model calls when governance returns an invalid counter (%s)', async (count) => {
+    const h = await createLiveHarness();
     cleanups.push(() => h.close());
-
-    const strangerEvent = (id: string, text: string) =>
-      privateEvent({ messageId: id, senderId: 'lonely-1', sessionId: 'private:lonely-1', text });
-
-    await h.runner.submit(strangerEvent('local-1', '你好'));
-    expect(h.llm.calls).toHaveLength(1);
-    await h.runner.submit(strangerEvent('local-2', '还在吗'));
-    expect(h.llm.calls).toHaveLength(1);
-    const gate = lastTrace(h).gates.find((item) => item.node === 'governance_gate' && item.allowed === false);
-    expect(gate?.reason).toBe('stranger_private_daily_limit');
+    const counters = vi.spyOn(h.ctx.governance, 'counters').mockReturnValue({
+      sentThisMinute: count,
+      privateMessagesToday: 0,
+    });
+    try {
+      await h.runner.submit(groupEvent());
+      expect(h.llm.calls).toHaveLength(0);
+      expect(lastTrace(h)).toMatchObject({ outcome: 'blocked', reason: 'governance_counters_unavailable' });
+    } finally {
+      counters.mockRestore();
+    }
   });
 });
-
-void vi;

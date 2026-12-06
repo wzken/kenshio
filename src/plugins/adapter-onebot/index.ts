@@ -236,6 +236,17 @@ export const ONEBOT_ACTIONS = [
 ] as const;
 
 /** 把 AstrBot `reply_with_quote` 策略应用到回复内容；显式 quote 永远优先。 */
+function pttTextOf(value: unknown): string | undefined {
+  if (typeof value === 'string') return value.trim() || undefined;
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as Record<string, unknown>;
+  for (const key of ['text', 'ptt_text'] as const) {
+    const text = record[key];
+    if (typeof text === 'string' && text.trim()) return text.trim();
+  }
+  return pttTextOf(record.data) ?? pttTextOf(record.result);
+}
+
 export function applyReplyQuotePolicy(
   content: ReplyContent,
   replyWithQuote: boolean,
@@ -681,6 +692,10 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
         );
       },
       callRawAction: (action, params) => callAction(action, params ?? {}),
+      async fetchVoiceTranscript(messageId, signal) {
+        const message_id = /^-?\d+$/.test(messageId) ? Number(messageId) : messageId;
+        return pttTextOf(await callAction('fetch_ptt_text', { message_id }, 3000, signal));
+      },
       resolveReplyMessage: (messageId) => resolveReplyMessageById(messageId),
       resolveForwardMessage: (forwardId) => resolveForwardMessageById(forwardId),
     };

@@ -15,6 +15,7 @@ import {
 } from '../../contracts.ts';
 import { approvalDiff, approvalText, approvalValue } from './display.ts';
 import { registerApprovalCommands } from './commands.ts';
+import { registerApprovalRoutes } from './http-routes.ts';
 
 export const name = 'approval';
 export const inject: string[] = [];
@@ -367,4 +368,5 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
 export function apply(ctx: Context, config: ApprovalPluginConfig = {}): void {
   const approval = new ApprovalServiceImpl(ctx, config);
   ctx.inject(['pipeline'], (commandCtx) => registerApprovalCommands(commandCtx, approval));
+  void ctx.inject(['webui'], (child) => registerApprovalRoutes(child, approval));
 }

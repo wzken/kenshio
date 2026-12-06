@@ -7,8 +7,10 @@ import path from 'node:path';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Context, Service } from '../src/contracts.ts';
+import { Context } from '../src/contracts.ts';
 import { createKernel } from '../src/kernel.ts';
+import { STUDIO_API_ROUTES } from '../src/runtime-profile.ts';
+import * as llmRouterPlugin from '../src/plugins/llm-router/index.ts';
 import * as approvalPlugin from '../src/plugins/approval/index.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
@@ -90,11 +92,13 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       password: opts.password ?? 'test-pass-123',
       authDisabled: opts.authDisabled,
       trustedHosts: opts.trustedHosts,
+      reservedApiRoutes: STUDIO_API_ROUTES,
       onListening: (p) => {
         port = p;
       },
     });
-    return { ctx, tempRoot, baseUrl: `http://127.0.0.1:${port}` };
+    const modelFiber = await ctx.plugin(llmRouterPlugin, { dataDir });
+    return { ctx, tempRoot, modelFiber, baseUrl: `http://127.0.0.1:${port}` };
   }
 
   async function loginAsAdmin(baseUrl: string, password: string): Promise<string> {
@@ -117,7 +121,16 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const headers = authHeaders(await loginAsAdmin(baseUrl, 'test-pass-123'));
     const endpoint = `${baseUrl}/api/cognitive/scopes`;
     expect((await fetch(endpoint)).status).toBe(401);
-    expect((await fetch(endpoint, { headers })).status).toBe(503);
+    expect((await fetch(endpoint, { headers })).status).toBe(404);
+    expect(() => ctx.webui.registerRoute('memory-ledger', 'GET', '/api/cognitive/scopes', () => ({}))).toThrow(/reserved owner/);
+    const impostor = {
+      name: 'memory-ledger',
+      inject: ['webui'],
+      apply(child: Context) {
+        expect(() => child.webui.registerRoute('memory-ledger', 'GET', '/api/cognitive/scopes', () => ({}))).toThrow(/reserved owner/);
+      },
+    };
+    await (await ctx.plugin(impostor)).dispose();
     await ctx.plugin(storagePlugin, { dataDir: path.join(tempRoot, 'data') });
     const ledger = await ctx.plugin(memoryLedgerPlugin);
     expect((await fetch(endpoint, { headers })).status).toBe(200);
@@ -130,7 +143,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       expect(response.status).toBe(404);
     }
     await ledger.dispose();
-    expect((await fetch(endpoint, { headers })).status).toBe(503);
+    expect((await fetch(endpoint, { headers })).status).toBe(404);
     expect(await readPages()).not.toEqual(expect.arrayContaining([expect.objectContaining({ pluginName: 'memory-ledger' })]));
   });
 
@@ -149,6 +162,23 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(assets.status, await assets.text()).toBe(200);
     expect((await readStatus()).pages).toContainEqual(expect.objectContaining({ pluginName: 'media-studio', view: 'media' }));
     expect((await readStatus()).routeOwners).toContain('media-studio');
+    const uploadUrl = `${baseUrl}/api/media/upload?scopeKey=global`;
+    const upload = (contentType: string, body: Buffer) => fetch(uploadUrl, {
+      method: 'POST', headers: { ...headers, 'Content-Type': contentType }, body: Uint8Array.from(body),
+    });
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/6X+q0sAAAAASUVORK5CYII=', 'base64');
+    expect((await upload('image/png', png)).status).toBe(415);
+    const oversizedStatus = await new Promise<number | undefined>((resolve, reject) => {
+      const req = http.request(uploadUrl, {
+        method: 'POST', headers: { ...headers, 'Content-Type': 'application/octet-stream', 'Content-Length': 20 * 1024 * 1024 + 1 },
+      }, (response) => { response.resume(); resolve(response.statusCode); });
+      req.on('error', reject);
+      req.end();
+    });
+    expect(oversizedStatus).toBe(413);
+    const uploaded = await upload('application/octet-stream', png);
+    expect(uploaded.status, await uploaded.text()).toBe(200);
+    expect(fs.readdirSync(path.join(tempRoot, 'data', 'cache', 'webui-uploads'))).toEqual([]);
     await studio.dispose();
     expect((await fetch(endpoint, { headers })).status).toBe(404);
     expect((await readStatus()).pages).not.toContainEqual(expect.objectContaining({ pluginName: 'media-studio' }));
@@ -503,22 +533,18 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect((await login('3.3.3.3, 10.9.9.10', 'correct-password')).status).toBe(200);
   });
 
-  it('exposes /api/jobs for long-running task inspection and cancellation', async () => {
-    const { ctx, baseUrl } = await setupWebui({ password: 'pw' });
-    const token = await loginAsAdmin(baseUrl, 'pw');
-
-    // 没有 jobs 服务时应明确返回 503，而不是 404/500（便于前端区分"能力缺失"与"路由缺失"）
-    const missing = await fetch(`${baseUrl}/api/jobs`, { headers: authHeaders(token) });
-    expect([200, 503]).toContain(missing.status);
-
-    if (missing.status === 200) {
-      const body = (await missing.json()) as { jobs: unknown[] };
-      expect(Array.isArray(body.jobs)).toBe(true);
+  it('serves model and job controls only while their providers are active', async () => {
+    const { baseUrl, modelFiber } = await setupWebui({ password: 'pw' });
+    const headers = authHeaders(await loginAsAdmin(baseUrl, 'pw'));
+    expect((await fetch(`${baseUrl}/api/jobs`)).status).toBe(401);
+    expect((await fetch(`${baseUrl}/api/jobs`, { headers })).status).toBe(404);
+    for (const route of ['models', 'models/sources']) {
+      expect((await fetch(`${baseUrl}/api/${route}`, { headers })).status).toBe(200);
     }
-    // 未鉴权时不得暴露任务列表（可能含会话 id 与进度文本）
-    const unauthed = await fetch(`${baseUrl}/api/jobs`);
-    expect(unauthed.status).toBe(401);
-    void ctx;
+    await modelFiber.dispose();
+    for (const route of ['models', 'models/sources']) {
+      expect((await fetch(`${baseUrl}/api/${route}`, { headers })).status).toBe(404);
+    }
   });
 
   it('never returns secret schema fields in plaintext and keeps them when saved unchanged', async () => {
@@ -882,9 +908,8 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const token = await loginAsAdmin(baseUrl, 'pw');
     const headers = { ...authHeaders(token), 'Content-Type': 'application/json' };
 
-    // 未注册 approval 服务：503 而不是 500，前端据此提示"去启用 approval 插件"
     const unavailable = await fetch(`${baseUrl}/api/approvals`, { headers: authHeaders(token) });
-    expect(unavailable.status).toBe(503);
+    expect(unavailable.status).toBe(404);
 
     await ctx.plugin(approvalPlugin, { defaultTimeoutMs: 5000 });
 
@@ -1447,18 +1472,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
   it('validates model source writes and calls llm.reloadConfig() so routing reloads immediately', async () => {
     const { ctx, tempRoot, baseUrl } = await setupWebui({ password: 'pw' });
 
-    let reloadCalls = 0;
-    class MockLlmService extends Service {
-      constructor(c: Context) {
-        super(c, 'llm');
-      }
-      reloadConfig() {
-        reloadCalls++;
-      }
-    }
-    ctx.plugin((c) => {
-      new MockLlmService(c);
-    });
+    const reload = vi.spyOn(ctx.llm as llmRouterPlugin.LlmRouterService, 'reloadConfig');
 
     const token = await loginAsAdmin(baseUrl, 'pw');
     const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
@@ -1482,7 +1496,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       });
       expect(res.status, JSON.stringify(bad)).toBe(400);
     }
-    expect(reloadCalls).toBe(0);
+    expect(reload).toHaveBeenCalledTimes(0);
 
     const createRes = await fetch(`${baseUrl}/api/models/sources`, {
       method: 'POST',
@@ -1492,7 +1506,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       }),
     });
     expect(createRes.status).toBe(200);
-    expect(reloadCalls).toBe(1);
+    expect(reload).toHaveBeenCalledTimes(1);
 
     for (const bad of [{ enabled: false }, { source: null }, { source: [] }, { source: { enabled: false }, enabled: true }]) {
       const res = await fetch(`${baseUrl}/api/models/sources/my-src`, {
@@ -1502,7 +1516,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       });
       expect(res.status, JSON.stringify(bad)).toBe(400);
     }
-    expect(reloadCalls).toBe(1);
+    expect(reload).toHaveBeenCalledTimes(1);
 
     const updateRes = await fetch(`${baseUrl}/api/models/sources/my-src`, {
       method: 'PUT',
@@ -1510,7 +1524,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       body: JSON.stringify({ source: { enabled: false } }),
     });
     expect(updateRes.status).toBe(200);
-    expect(reloadCalls).toBe(2);
+    expect(reload).toHaveBeenCalledTimes(2);
     const disk = JSON.parse(
       fs.readFileSync(path.join(tempRoot, 'data', 'endpoints.json'), 'utf8'),
     ) as { endpoints: Array<{ id: string; enabled?: boolean }> };
@@ -1520,38 +1534,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
   it('wires the AstrBot-shaped models API (sources/providers/roles) and masks legacy /api/models secrets', async () => {
     const { ctx, tempRoot, baseUrl } = await setupWebui({ password: 'pw' });
 
-    // 模型可用性测试走 llm 服务的 chat()/embed()（真实实现由 llm-router 提供，这里用桩）。
-    class MockLlmService extends Service {
-      constructor(c: Context) {
-        super(c, 'llm');
-      }
-      reloadConfig() {
-        /* noop */
-      }
-      async chat(req: { model?: { uid?: string } }) {
-        return { text: `pong:${req.model?.uid ?? ''}` };
-      }
-      async embed() {
-        return {
-          vectors: [new Float32Array([1])],
-          profile: {
-            id: 'mock-embed',
-            modality: 'text',
-            dim: 1,
-            mrl: false,
-            hotDim: 1,
-            coldDim: 1,
-            coldType: 'float',
-            queryPrefix: '',
-            docPrefix: '',
-            maxTokens: 1,
-          },
-        };
-      }
-    }
-    ctx.plugin((c) => {
-      new MockLlmService(c);
-    });
+    vi.spyOn(ctx.llm, 'chat').mockResolvedValue({ text: 'pong', finishReason: 'stop' });
 
     // 上游 /models 桩：探测与预览都打真实 HTTP（models-store 内部用全局 fetch）。
     const discoveryServer = http.createServer((_req, res) => {
@@ -2130,7 +2113,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(page).toContain('await editor.loadCandidates()');
     expect(page).not.toContain('editor.discoverModels');
 
-    const routes = read('src/plugins/webui/models-routes.ts');
+    const routes = read('src/plugins/llm-router/webui-routes.ts');
     expect(routes).toContain('const result = await previewSourceModels');
     expect(routes).not.toContain('discoverSourceModels');
   });
@@ -2925,18 +2908,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       password: 'pw',
       corePlugins: [{ name: 'webui', schema: webuiPlugin.schema }],
     });
-    let llmReloadCount = 0;
-    class MockLlmService extends Service {
-      constructor(c: Context) {
-        super(c, 'llm');
-      }
-      reloadConfig() {
-        llmReloadCount++;
-      }
-    }
-    ctx.plugin((c) => {
-      new MockLlmService(c);
-    });
+    const reload = vi.spyOn(ctx.llm as llmRouterPlugin.LlmRouterService, 'reloadConfig');
 
     // Unauthenticated requests to new console endpoints -> 401
     for (const [m, p] of [
@@ -3040,7 +3012,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
         body: JSON.stringify({ data: { endpoints: 'bad' } }),
       })).status,
     ).toBe(400);
-    const prevReloads = llmReloadCount;
+    const prevReloads = reload.mock.calls.length;
     expect(
       (await fetch(`${baseUrl}/api/configs/endpoints.json`, {
         method: 'PUT',
@@ -3048,7 +3020,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
         body: JSON.stringify({ data: { endpoints: [{ id: 'ep1', protocol: 'openai', baseUrl: 'https://api.example.com/v1' }], roles: {} } }),
       })).status,
     ).toBe(200);
-    expect(llmReloadCount).toBe(prevReloads + 1);
+    expect(reload).toHaveBeenCalledTimes(prevReloads + 1);
 
     // PUT plugin-configs.json validates object & writes disk
     expect(

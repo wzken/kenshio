@@ -17,6 +17,7 @@ import {
   type ScopeKey,
   type StorageService,
 } from '../../contracts.ts';
+import { registerJobRoutes } from './http-routes.ts';
 
 export const name = 'jobs';
 export const inject: string[] = ['platform', 'storage', 'effects'];
@@ -393,5 +394,6 @@ class JobsServiceImpl extends Service implements JobService {
 }
 
 export function apply(ctx: Context, config: JobsPluginOptions = {}): void {
-  new JobsServiceImpl(ctx, config);
+  const jobs = new JobsServiceImpl(ctx, config);
+  void ctx.inject(['webui'], (child) => registerJobRoutes(child, jobs));
 }

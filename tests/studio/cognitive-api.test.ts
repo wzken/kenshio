@@ -2,18 +2,23 @@ import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { describe, expect, it } from 'vitest';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 import { COGNITIVE_ROUTES, createCognitiveApi } from '../../src/studio/cognitive-api.ts';
+import { FLOW_ROUTES } from '../../src/studio/flow-api.ts';
+import { PROACTIVE_ROUTES, createProactiveApi } from '../../src/studio/proactive-api.ts';
+import { createProactiveConfigStore } from '../../src/ledger/proactive-config.ts';
 import { apply as applyMediaStudio } from '../../src/studio/media-registration.ts';
 import type {} from '../../src/studio/types.ts';
+
+const cognitiveRoutes = [...COGNITIVE_ROUTES, ...FLOW_ROUTES, ...PROACTIVE_ROUTES];
 
 describe('STUDIO-01 统一认知 API 路由规范与边界', () => {
   it('STUDIO-01: 媒体 Studio 插件导出生命周期入口', () => {
     expect(typeof applyMediaStudio).toBe('function');
   });
   it('STUDIO-01: /api/cognitive/* 路由无重复且全部挂主鉴权/CSRF', () => {
-    expect(COGNITIVE_ROUTES.length).toBeGreaterThan(0);
-    const keys = new Set(COGNITIVE_ROUTES.map((route) => `${route.method} ${route.path}`));
-    expect(keys.size).toBe(COGNITIVE_ROUTES.length);
-    for (const route of COGNITIVE_ROUTES) {
+    expect(cognitiveRoutes.length).toBeGreaterThan(0);
+    const keys = new Set(cognitiveRoutes.map((route) => `${route.method} ${route.path}`));
+    expect(keys.size).toBe(cognitiveRoutes.length);
+    for (const route of cognitiveRoutes) {
       expect(route.path.startsWith('/api/cognitive/')).toBe(true);
       expect(route.path.startsWith('/api/ext/')).toBe(false);
       expect(route.auth).toBe('session');
@@ -22,7 +27,7 @@ describe('STUDIO-01 统一认知 API 路由规范与边界', () => {
   });
 
   it('STUDIO-01: 路由白名单覆盖 Space/WM/Flow 三类端点', () => {
-    const paths = new Set<string>(COGNITIVE_ROUTES.map((route) => route.path));
+    const paths = new Set<string>(cognitiveRoutes.map((route) => route.path));
     for (const path of [
       '/api/cognitive/graph',
       '/api/cognitive/atoms/:id/evidence',
@@ -161,7 +166,7 @@ describe('STUDIO-01 统一认知 API 路由规范与边界', () => {
   it('STUDIO-01: followups/proactive 按隐私墙剔除不可见 directive', async () => {
     const db = openLedgerDb();
     try {
-      const api = createCognitiveApi({ db, cognitive: createCognitiveLedger(db) });
+      const api = createProactiveApi(db, createCognitiveLedger(db).privacy, createProactiveConfigStore(db));
       seedAtom(db, {
         id: 'visible-followup',
         kind: 'directive',

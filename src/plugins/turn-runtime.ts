@@ -6,7 +6,7 @@ import { createIngress } from '../engine/ingress.ts';
 import { DEFAULT_PIPELINE_RUNTIME_CONFIG } from '../engine/pipeline.ts';
 import { createTurnRunner } from '../engine/turn-runner.ts';
 import { createInboundEnricher } from '../runtime/media-ingest.ts';
-import { createPttTextFetcher } from './platform-runtime.ts';
+import { registerFlowStudio } from '../studio/flow-api.ts';
 
 export const name = 'turn-runtime';
 export const provide = ['graph', 'actor', 'effects', 'ingress'];
@@ -31,11 +31,13 @@ export function apply(ctx: Context, options: TurnRuntimeConfig = {}): void {
   const mediaIngestLog = pluginLogger(ctx, 'media-ingest');
   const runner = createTurnRunner({
     ctx, db, graph, actor, effects, platform, pipeline, governance, llm, media,
-    get feedback() { return ctx.get('feedback'); },
     enricher: createInboundEnricher({
       media,
       ...(options.maxInboundAudioBytes ? { maxAudioBytes: options.maxInboundAudioBytes } : {}),
-      fetchPttText: createPttTextFetcher(platform),
+      fetchVoiceTranscript: async ({ impulse, signal }) => {
+        if (!impulse.adapterId || !impulse.messageId) return undefined;
+        return platform.fetchVoiceTranscript(impulse.adapterId, impulse.messageId, signal);
+      },
       log: { warn: (message, error) => mediaIngestLog.warn(message, error) },
     }),
     log: { info: (message) => turnLog.info(message), warn: (message, error) => turnLog.warn(message, error) },
@@ -48,6 +50,7 @@ export function apply(ctx: Context, options: TurnRuntimeConfig = {}): void {
     log: { info: (message) => ingressLog.info(message), warn: (message, error) => ingressLog.warn(message, error) },
   });
   ctx.provide('ingress', ingress);
+  void ctx.inject(['webui'], (child) => registerFlowStudio(child, graph));
 
   const detach = platform.onInbound((message) => ingress.deliver(message));
   let shutdown: Promise<void> | undefined;

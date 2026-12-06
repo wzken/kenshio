@@ -5,6 +5,9 @@ import type {
   ProactiveFeedbackRecord,
   ScopeKey,
 } from '../../contracts.ts';
+import type { Database } from 'better-sqlite3';
+import type { createProactiveConfigStore } from '../../ledger/proactive-config.ts';
+import type { ObservedTurnInput } from '../contracts.ts';
 
 interface FeedbackRow {
   id: number;
@@ -111,5 +114,34 @@ export function createProactiveFeedback(options: ProactiveFeedbackOptions): Proa
             .all() as FeedbackRow[]);
       return rows.map(toRecord);
     },
+  };
+}
+
+export function createProactiveInputObserver(
+  db: Database,
+  configStore: ReturnType<typeof createProactiveConfigStore>,
+  feedback: ProactiveFeedback,
+) {
+  const applyFeedback = db.transaction((input: ObservedTurnInput, synthetic: boolean): void => {
+    const { scopeKey, receivedAt } = input;
+    if (!synthetic) {
+      const { effective } = configStore.get(scopeKey);
+      const hush = effective.hush;
+      const body = input.text.trim();
+      if (hush?.enabled && body.length > 0 && body.length <= (hush.maxMessageChars ?? 24)) {
+        const normalizedBody = body.toLowerCase();
+        const matches = hush.keywords?.some((keyword) => normalizedBody.includes(keyword.toLowerCase()));
+        if (matches && feedback.recordHush(scopeKey, receivedAt, Math.max(30, hush.windowSec ?? 180) * 1_000) > 0) {
+          const cooldownMs = Math.max(0, Math.floor(hush.cooldownMinutes ?? 180)) * 60_000;
+          const suppressedUntil = Math.max(effective.suppressedUntil ?? 0, receivedAt + cooldownMs);
+          configStore.set(scopeKey, { ...effective, suppressedUntil }, receivedAt);
+          return;
+        }
+      }
+    }
+    feedback.recordHumanReply(scopeKey, receivedAt);
+  }).immediate;
+  return (input: ObservedTurnInput, synthetic: boolean): void => {
+    if (input.kind === 'message' && input.skipMemory !== true) applyFeedback(input, synthetic);
   };
 }

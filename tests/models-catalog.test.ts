@@ -2,11 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Context, Service } from '../src/contracts.ts';
+import { Context } from '../src/contracts.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import * as webuiPlugin from '../src/plugins/webui/index.ts';
 import * as pluginManagerPlugin from '../src/plugins/webui/plugin-manager.ts';
+import * as llmRouterPlugin from '../src/plugins/llm-router/index.ts';
+import { STUDIO_API_ROUTES } from '../src/runtime-profile.ts';
 
 /**
  * 细粒度模型 API 的真实 WebUI 上下文测试（鉴权 + 同源 + 落盘）。
@@ -62,19 +64,6 @@ describe('webui fine-grained models API', () => {
     await ctx.plugin(lifecyclePlugin, { dataDir, safeMode: false, registerSignalHandlers: false });
     await ctx.plugin(pipelinePlugin, {});
 
-    let reloadCalls = 0;
-    class MockLlmService extends Service {
-      constructor(c: Context) {
-        super(c, 'llm');
-      }
-      reloadConfig(): void {
-        reloadCalls++;
-      }
-    }
-    ctx.plugin((c) => {
-      new MockLlmService(c);
-    });
-
     let port = 0;
     cleanups.push(() => ctx.root.fiber.dispose());
     await ctx.plugin(pluginManagerPlugin, { rootDir: tempRoot, dataDir });
@@ -84,11 +73,14 @@ describe('webui fine-grained models API', () => {
       host: '127.0.0.1',
       port: 0,
       password,
+      reservedApiRoutes: STUDIO_API_ROUTES,
       onListening: (p) => {
         port = p;
       },
     });
-    return { dataDir, baseUrl: `http://127.0.0.1:${port}`, reloadCalls: () => reloadCalls };
+    await ctx.plugin(llmRouterPlugin, { dataDir });
+    const reload = vi.spyOn(ctx.llm as llmRouterPlugin.LlmRouterService, 'reloadConfig');
+    return { dataDir, baseUrl: `http://127.0.0.1:${port}`, reloadCalls: () => reload.mock.calls.length };
   }
 
   async function loginAsAdmin(baseUrl: string, password: string): Promise<Record<string, string>> {

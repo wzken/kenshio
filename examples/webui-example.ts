@@ -3,10 +3,10 @@
  *
  * 页面文件见 `examples/ui/example-panel.html`（复制到 `plugins/ui/` 后生效），通过 `data-theme` 自动跟随主控制台明暗。
  */
-import { Context, type PluginConfigSchema, type WebuiRequest, type WebuiService } from '#kenshio/sdk';
+import { setTimeout as wait } from 'node:timers/promises';
+import { type Context, type PluginConfigSchema, type WebuiRequest } from '#kenshio/sdk';
 
 export const name = 'example-panel';
-export const inject: string[] = ['pipeline'];
 
 export const schema: PluginConfigSchema = {
   title: '示例：面板',
@@ -20,8 +20,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const state: CounterState = { clicks: 0 };
 
   ctx.inject(['webui'], (subCtx) => {
-    const webui = subCtx.webui as WebuiService;
-    webui.registerPage({
+    const controller = new AbortController();
+    const inFlight = new Set<Promise<{ ok: boolean; clicks: number }>>();
+    subCtx.effect(() => async () => {
+      controller.abort();
+      await Promise.allSettled(inFlight);
+    });
+
+    subCtx.webui.registerPage({
       pluginName: name,
       title,
       group: 'extension',
@@ -31,13 +37,24 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     });
 
     // 只读：不要在 GET 里改状态，避免刷新页面就产生副作用
-    webui.registerRoute(name, 'GET', '/state', () => ({ ok: true, clicks: state.clicks, title }));
+    subCtx.webui.registerRoute(name, 'GET', '/state', () => ({ ok: true, clicks: state.clicks, title }));
 
     // 写入：显式 POST，页面实现"点两次确认"再调用
-    webui.registerRoute(name, 'POST', '/click', (req: WebuiRequest) => {
+    subCtx.webui.registerRoute(name, 'POST', '/click', async (req: WebuiRequest) => {
       const delta = Number((req.body ?? {}).delta ?? 1);
-      state.clicks += Number.isFinite(delta) ? Math.trunc(delta) : 1;
-      return { ok: true, clicks: state.clicks };
+      const update = (async () => {
+        // Replace this delay with the awaited work owned by the plugin.
+        await wait(25, undefined, { signal: controller.signal });
+        controller.signal.throwIfAborted();
+        state.clicks += Number.isFinite(delta) ? Math.trunc(delta) : 1;
+        return { ok: true, clicks: state.clicks };
+      })();
+      inFlight.add(update);
+      try {
+        return await update;
+      } finally {
+        inFlight.delete(update);
+      }
     });
   });
 }

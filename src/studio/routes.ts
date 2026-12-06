@@ -1,4 +1,30 @@
-import type { StudioApiResponse } from './types.ts';
+import type { ChatType, Context, PrivacyViewer, ScopeKey } from '../contracts.ts';
+import type { StudioApi, StudioApiResponse, StudioRouteSpec } from './types.ts';
+
+export const SCOPE_RE = /^[A-Za-z0-9_-]+:(?:group|private):[A-Za-z0-9_.:@-]+$/;
+export const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+
+export function viewerFor(scopeKey: ScopeKey): PrivacyViewer {
+  const [network, chatType] = scopeKey.split(':');
+  return { scopeKey, network: network ?? 'unknown', chatType: (chatType as ChatType) ?? 'group' };
+}
+
+export function registerStudioRoutes(ctx: Context, owner: string, routes: readonly StudioRouteSpec[], getApi: () => StudioApi): void {
+  for (const route of routes) {
+    ctx.webui.registerRoute(owner, route.method, route.path, async (request, response) => {
+      const pathname = route.path.replace(/:([A-Za-z][A-Za-z0-9]*)/g, (_, key: string) => encodeURIComponent(request.params?.[key] ?? ''));
+      const result = await getApi().handle({
+        method: route.method,
+        path: pathname,
+        query: request.query,
+        body: request.body,
+        headers: request.headers,
+      });
+      response.writeHead?.(result.status, { 'Content-Type': 'application/json', ...result.headers });
+      response.end?.(JSON.stringify(result.body));
+    });
+  }
+}
 
 export function error(status: number, message: string): StudioApiResponse {
   return { status, body: { error: message } };

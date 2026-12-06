@@ -8,7 +8,7 @@ import {
   hashPassword,
   readSystemSettings,
   verifyPasswordHash,
-} from '../src/plugins/webui/system-settings.ts';
+} from '../src/runtime/system-settings.ts';
 
 /**
  * 口令哈希：格式升级为 `scrypt:<N>:<salt>:<hash>` 后必须同时满足

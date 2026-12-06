@@ -1,5 +1,5 @@
 import type { Context } from './contracts.ts';
-import { mountPluginProfile, type MountedProfilePlugins, type PluginProfileEntry } from './plugin-profile.ts';
+import { mountPluginProfile, type MountedProfilePlugins, type PluginProfileEntry, type ReadSavedPluginConfig } from './plugin-profile.ts';
 import * as memoryLedger from './plugins/memory-ledger.ts';
 import * as memoryRecent from './plugins/memory-recent.ts';
 import * as memoryRecall from './plugins/memory-recall.ts';
@@ -10,12 +10,19 @@ export interface MemoryProfileEntry extends PluginProfileEntry {
 }
 
 /** Default memory capabilities, in dependency order. */
-export function defaultMemoryProfile(timezone: () => string | undefined = () => undefined): readonly MemoryProfileEntry[] {
+export function defaultMemoryProfile(
+  timezone: () => string | undefined = () => undefined,
+  savedConfig?: ReadSavedPluginConfig,
+): readonly MemoryProfileEntry[] {
   return [
     { plugin: memoryLedger, services: ['cognitive'] },
     { plugin: memoryRecent, config: { timezone }, services: ['recentHistory', 'workingMemory'] },
     { plugin: memoryRecall, services: ['recall'] },
-    { plugin: memoryDistill, config: { timezone }, services: ['distiller'] },
+    {
+      plugin: memoryDistill,
+      config: { timezone, distillIntervalMs: memoryDistill.readDistillInterval(savedConfig?.(memoryDistill.name, memoryDistill.schema) ?? {}) },
+      services: ['distiller'],
+    },
   ];
 }
 

@@ -445,6 +445,9 @@ export function createPlatformManager(
         ...(adapter.callRawAction
           ? { callRawAction: (action: string, params?: Record<string, unknown>) => adapter.callRawAction!(action, params) }
           : {}),
+        ...(adapter.fetchVoiceTranscript
+          ? { fetchVoiceTranscript: (messageId: string, signal: AbortSignal) => adapter.fetchVoiceTranscript!(messageId, signal) }
+          : {}),
         ...(adapter.resolveReplyMessage
           ? { resolveReplyMessage: (messageId: string, options?: PlatformReferenceOptions) => adapter.resolveReplyMessage!(messageId, options) }
           : {}),
@@ -892,6 +895,12 @@ export function createPlatformManager(
           },
         );
       });
+    }
+
+    fetchVoiceTranscript(adapterId: string, messageId: string, signal: AbortSignal): Promise<string | undefined> {
+      const adapter = adapters.get(adapterId);
+      if (!adapter?.fetchVoiceTranscript || !messageId.trim() || signal.aborted) return Promise.resolve(undefined);
+      return adapter.fetchVoiceTranscript(messageId, signal);
     }
 
     resolveReplyMessage(

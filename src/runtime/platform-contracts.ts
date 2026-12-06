@@ -132,6 +132,7 @@ export interface PlatformAdapter {
     chunks: AsyncIterable<string>,
   ): Promise<AdapterSendResult | void>;
   callRawAction?(action: string, params?: Record<string, unknown>): Promise<unknown>;
+  fetchVoiceTranscript?(messageId: string, signal: AbortSignal): Promise<string | undefined>;
   /** 按需解析被引用消息；缺省表示适配器不支持，TurnRunner 会优雅降级。 */
   resolveReplyMessage?(
     messageId: string,
@@ -362,6 +363,7 @@ export interface PlatformManager {
     params?: Record<string, unknown>,
     options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<unknown>;
+  fetchVoiceTranscript(adapterId: string, messageId: string, signal: AbortSignal): Promise<string | undefined>;
   /** 可选的按需引用解析：未实现/不支持/超时统一返回 undefined，不抛异常。 */
   resolveReplyMessage(
     adapterId: string,

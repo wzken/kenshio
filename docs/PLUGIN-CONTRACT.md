@@ -52,8 +52,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | GovernanceService | deleteRule | deleteRule(id: string): boolean; |
 | GovernanceService | listActive | listActive(): GovernanceActiveSession[]; |
 | GovernanceService | defaultRateLimitPerMin | readonly defaultRateLimitPerMin: number; |
-| GovernanceService | strangerPrivateDailyLimit | readonly strangerPrivateDailyLimit?: number; |
-| GovernanceService | counters | counters?(input: { sessionId: string; scopeKey: ScopeKey; senderId?: string; now: number }): GovernanceCounters; |
+| GovernanceService | strangerPrivateDailyLimit | readonly strangerPrivateDailyLimit: number; |
+| GovernanceService | counters | counters(input: { sessionId: string; scopeKey: ScopeKey; senderId?: string; now: number }): GovernanceCounters; |
 | GovernanceService | updateConfig | updateConfig(config: Record<string, unknown>): void; |
 | JobService | start | start(spec: JobSpec): string; |
 | JobService | list | list(filter?: { owner?: string; status?: JobStatus }): JobInfo[]; |

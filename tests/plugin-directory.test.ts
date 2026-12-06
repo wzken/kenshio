@@ -13,7 +13,7 @@ import {
   listPluginSnapshots,
   restorePluginSnapshot,
 } from '../src/plugins/webui/plugin-utils.ts';
-import { assertSafePluginFile, pluginIdOfSafeFile } from '../src/plugins/webui/plugin-targets.ts';
+import { assertSafePluginFile, pluginIdOfSafeFile } from '../src/runtime/plugin-targets.ts';
 
 /**
  * 目录形态插件（`plugins/<id>/index.ts` + 同目录子模块）。

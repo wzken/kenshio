@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { Context, Service, type PluginConfigSchema, type PluginManagerService } from '../../contracts.ts';
 import { isSchemaFieldValueValid, writeJsonAtomic } from '../../plugin-kit.ts';
 import { redactLogText } from '../logging/index.ts';
-import { readSystemSettings } from './system-settings.ts';
+import { readSystemSettings } from '../../runtime/system-settings.ts';
 import { cleanupLegacyCopyDirs } from './plugin-cleanup.ts';
 import {
   createPluginSnapshot,
@@ -28,7 +28,7 @@ import {
   type ManagedUserPlugin,
   type SavedPluginConfig,
 } from './plugin-utils.ts';
-import { assertSafePluginFile, listPluginTargets, pluginIdOfSafeFile } from './plugin-targets.ts';
+import { assertSafePluginFile, listPluginTargets, pluginIdOfSafeFile } from '../../runtime/plugin-targets.ts';
 import { checkContractCompatibility, mergeManifest, readPluginManifest } from './plugin-manifest.ts';
 
 export {

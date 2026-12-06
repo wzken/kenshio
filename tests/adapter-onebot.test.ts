@@ -461,6 +461,8 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
               data: { app_name: 'NapCat.Onebot', app_version: '4.1.0', protocol_version: '11' },
             }),
           );
+        } else if (msg.action === 'fetch_ptt_text') {
+          clientWs.send(JSON.stringify({ status: 'ok', retcode: 0, echo: msg.echo, data: { result: { ptt_text: '  语音转写  ' } } }));
         } else if (msg.action === 'get_group_info') {
           actionsSeen.push('get_group_info');
           clientWs.send(
@@ -495,6 +497,8 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
     // Give version probe a tick to settle
     await new Promise((r) => setTimeout(r, 40));
     actionsSeen.push('get_version_info');
+    await expect(ctx.platform.fetchVoiceTranscript('onebot', '123', new AbortController().signal)).resolves.toBe('语音转写');
+    expect(receivedActions.find(({ action }) => action === 'fetch_ptt_text')?.params).toEqual({ message_id: 123 });
 
     // Send group @Bot message
     clientWs.send(

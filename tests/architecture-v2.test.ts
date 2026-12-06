@@ -12,7 +12,7 @@ import {
   EXIT_RESTART,
   HEALTHY_UPTIME_MS,
 } from '../boot-state-machine.mjs';
-import { listPluginTargets } from '../src/plugins/webui/plugin-targets.ts';
+import { listPluginTargets } from '../src/runtime/plugin-targets.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PLUGINS_ROOT = path.join(REPO_ROOT, 'plugins');

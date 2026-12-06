@@ -9,7 +9,7 @@ import { sanitizeProactiveConfig } from '../src/engine/proactive/config.ts';
 import { createKernel } from '../src/kernel.ts';
 import { createProactiveConfigStore } from '../src/ledger/proactive-config.ts';
 import { configDiff, mergePatch } from '../src/plugins/chat-config/diff.ts';
-import { createCognitiveApi } from '../src/studio/cognitive-api.ts';
+import { createProactiveApi } from '../src/studio/proactive-api.ts';
 
 it('uses the shared proactive validator to normalize a merged patch and reject unknown fields', () => {
   const base = sanitizeProactiveConfig({ quietHours: { start: 22, end: 8 }, suppressedUntil: 3600 });
@@ -137,7 +137,7 @@ describe('Chat-to-Config approval', () => {
   it('deep-merges and approves proactive config using the same validation and storage as Studio', async () => {
     const scopeKey = 'qq:group:700';
     const store = createProactiveConfigStore(ctx.storage.db);
-    const api = createCognitiveApi({ db: ctx.storage.db, cognitive: ctx.cognitive });
+    const api = createProactiveApi(ctx.storage.db, ctx.cognitive.privacy, store);
     const response = await api.handle({
       method: 'PUT', path: '/api/cognitive/proactive', body: { scopeKey, config: { judge: { token: 'never-show-me' } } },
     });

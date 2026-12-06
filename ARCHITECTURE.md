@@ -22,6 +22,8 @@ Kernel 依次挂载 Foundation、Memory 和 Runtime Profile。三个 Profile 共
 
 插件持有各自的注册和后台任务。回合插件负责平台入站订阅和 Actor 生命周期。Recall 缺席时，回合继续编译其余上下文，Recent 策略可替换。蒸馏写入事实、关系和证据，核心块由显式管理操作写入。默认 Runtime Profile 先挂载独立的插件管理器，再由可选的 WebUI 提供 HTTP 和 Studio 注册。功能页面与路由随所属插件注册和注销。`ext-cron` 由插件管理器装配，持有定时任务和运行记录。参见 [回合编排](./docs/subsystems/runtime-turns.md) 和 [定时任务](./docs/subsystems/cron.md)。
 
+Runtime Profile 为内置 Studio 端点声明路径、方法和插件所有者。WebUI 统一鉴权，再按当前注册表分发。Flow Lens 随 `turn-runtime` 装配，主动配置、跟进和反馈随 `proactive-runtime` 装配。页面、路由与在途任务的清理示例见 [WebUI 插件指南](./docs/guide/plugin-webui.md)。
+
 ## 3. 核心数据模型与运行时机制
 
 - **单文件 `data/memory.db`**：`atoms`（Append-Only 认知原子）、`links`（`RELATES` / `SUPERSEDES` / `DERIVED_FROM`）、`core_blocks`、`personas` / `persona_sessions` / `persona_evolutions`、`member_aliases`（30 天 TTL，退群即时收权）、`media_assets`、`turn_traces`、`proactive_config` / `proactive_feedback`、`fts_atoms` / `fts_media`、`vec_atoms_hot` / `vec_atoms_cold` / `vec_media`。

@@ -794,12 +794,12 @@ export interface GovernanceService {
   listActive(): GovernanceActiveSession[];
   readonly defaultRateLimitPerMin: number;
   /** 陌生私聊每日回复上限（0 = 不限）；与守卫内部计数器同源。 */
-  readonly strangerPrivateDailyLimit?: number;
+  readonly strangerPrivateDailyLimit: number;
   /**
    * 治理运行时计数（只读快照）：供 `GovernanceGate` 在**守卫之前**做状态门控。
    * 计数由治理守卫在放行时递增；门控只读不写，确保同一条消息只被计一次。
    */
-  counters?(input: { sessionId: string; scopeKey: ScopeKey; senderId?: string; now: number }): GovernanceCounters;
+  counters(input: { sessionId: string; scopeKey: ScopeKey; senderId?: string; now: number }): GovernanceCounters;
   updateConfig(config: Record<string, unknown>): void;
 }
 

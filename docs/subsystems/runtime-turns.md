@@ -17,6 +17,7 @@
 - 受信任定时事件由 runner 基于 `synthetic`、`skipMemory`、`owner` 与非 human-input 标记识别为 scheduled pulse。`callerId` 只用于模型用量归因，不参与授权。
 - Slash 路由可绕开模型推理；被治理或安全节点拒绝的输入不得继续到推理节点。
 - trace 用于观测和重演，不应成为回合状态真相源。
+- `turn-runtime` 注册 Flow Lens 的拓扑、轨迹和预演路由。`proactive-runtime` 注册主动配置和跟进路由，并在唤醒判断前处理静默请求，在同一事务中更新反馈和冷却期。停用主动插件时，回合继续收发消息。
 
 ## 失败行为
 

@@ -97,7 +97,7 @@ describe('P3.4 production wiring', () => {
       expect((captured.platformOptions as { db?: unknown }).db).toBe(storage.db);
 
       const platform = ctx.get('platform') as PlatformManager;
-      const calls: Array<{ action: string; params?: Record<string, unknown> }> = [];
+      const calls: string[] = [];
       const unregister = platform.registerAdapter({
         id: 'wire-test',
         network: 'qq',
@@ -107,18 +107,18 @@ describe('P3.4 production wiring', () => {
           forward: false,
           segmentedReply: false,
           richSegments: false,
-          actions: ['fetch_ptt_text'],
+          actions: [],
         },
         async send() {},
-        async callRawAction(action, params) {
-          calls.push({ action, params });
-          return { status: 'ok', retcode: 0, data: { text: '兜底转写文本' } };
+        async fetchVoiceTranscript(messageId) {
+          calls.push(messageId);
+          return '兜底转写文本';
         },
       });
 
       try {
-        const fetchPttText = (captured.enricherOptions as InboundEnricherOptions).fetchPttText;
-        expect(fetchPttText).toBeTypeOf('function');
+        const fetchVoiceTranscript = (captured.enricherOptions as InboundEnricherOptions).fetchVoiceTranscript;
+        expect(fetchVoiceTranscript).toBeTypeOf('function');
         const event: UnifiedMessageEvent = {
           platform: 'wire-test',
           scopeKey: 'qq:group:700',
@@ -133,13 +133,17 @@ describe('P3.4 production wiring', () => {
           text: '[语音]',
           reply: async () => {},
         };
-        const text = await fetchPttText!({
+        const text = await fetchVoiceTranscript!({
           media: { url: 'https://cdn.example.com/voice.amr' },
           impulse: impulseFromEvent(event),
           signal: new AbortController().signal,
         });
         expect(text).toBe('兜底转写文本');
-        expect(calls).toEqual([{ action: 'fetch_ptt_text', params: { message_id: 123 } }]);
+        expect(calls).toEqual(['123']);
+        const aborted = AbortSignal.abort();
+        await expect(platform.fetchVoiceTranscript('wire-test', '123', aborted)).resolves.toBeUndefined();
+        await expect(platform.fetchVoiceTranscript('unregistered', '123', new AbortController().signal)).resolves.toBeUndefined();
+        expect(calls).toEqual(['123']);
       } finally {
         unregister();
       }

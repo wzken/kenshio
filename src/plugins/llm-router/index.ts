@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { registerModelApi } from './webui-routes.ts';
 import {
   Context,
   Service,
@@ -844,5 +845,9 @@ export class LlmRouterService extends Service implements LlmService {
 }
 
 export function apply(ctx: Context, config: LlmRouterConfig = {}): void {
-  new LlmRouterService(ctx, config);
+  const router = new LlmRouterService(ctx, config);
+  if (config.dataDir) {
+    const dataDir = config.dataDir;
+    void ctx.inject(['webui'], (child) => registerModelApi(child, dataDir, router));
+  }
 }

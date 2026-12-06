@@ -10,8 +10,8 @@ import { isSchemaFieldValueValid } from './plugin-kit.ts';
 import { defaultMemoryProfile, mountMemoryProfile, type MemoryProfileEntry } from './memory-profile.ts';
 import { defaultRuntimeProfile, mountRuntimeProfile, type RuntimeProfileEntry } from './runtime-profile.ts';
 import { defaultFoundationProfile, mountFoundationProfile, type FoundationProfileEntry } from './foundation-profile.ts';
-import { readSystemSettings } from './plugins/webui/system-settings.ts';
-import { pluginIdOfSafeFile } from './plugins/webui/plugin-targets.ts';
+import { readSystemSettings } from './runtime/system-settings.ts';
+import { pluginIdOfSafeFile } from './runtime/plugin-targets.ts';
 import type { MountedProfilePlugins, ReadSavedPluginConfig } from './plugin-profile.ts';
 
 
@@ -64,25 +64,16 @@ function readPluginConfigs(dataDir: string): Record<string, SavedPluginConfigEnt
   } catch { return {}; }
 }
 
-/**
- * v2 回合链开关：v2.1.11 起 v1 `pipeline.dispatch` 已删除，入站恒走 v2 主链；
- * 显式 `KENSHIO_V2_TURN=0` 仍保留为「关闭主动任务」的运维开关（不再回滚执行器）。
- */
-export function v2TurnEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return String(env.KENSHIO_V2_TURN ?? '1').trim() !== '0';
-}
-
 export async function createKernel(options: KernelOptions = {}): Promise<Context> {
   const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const rootDir = options.rootDir ?? process.env.KENSHIO_ROOT_DIR ?? defaultRoot;
   const dataDir = path.join(rootDir, 'data');
   const safeMode = options.safeMode ?? process.env.KENSHIO_SAFE_MODE === '1';
   const loadUserPlugins = options.loadUserPlugins ?? !safeMode;
-  const v2Turn = v2TurnEnabled();
   const saved = readPluginConfigs(dataDir);
   const savedConfig: ReadSavedPluginConfig = (name, schema) => sanitizeSavedCoreConfig(saved[name]?.config, schema);
   const systemSettings = readSystemSettings(dataDir);
-  const memoryProfile = options.memoryProfile ?? defaultMemoryProfile(() => readSystemSettings(dataDir).timezone);
+  const memoryProfile = options.memoryProfile ?? defaultMemoryProfile(() => readSystemSettings(dataDir).timezone, savedConfig);
   const foundationProfile = options.foundationProfile ?? defaultFoundationProfile({
     dataDir,
     safeMode,
@@ -101,7 +92,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
       dataDir,
       ...(options.maxInboundAudioBytes ? { maxInboundAudioBytes: options.maxInboundAudioBytes } : {}),
       timezone: systemSettings.timezone,
-      enableProactive: v2Turn,
+      enableProactive: true,
       cacheMaxMb: () => readSystemSettings(dataDir).cacheMaxMb,
       webuiConfig: {
         rootDir, dataDir,
@@ -115,9 +106,6 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
     });
     await mountRuntimeProfile(ctx, runtimeProfile, [...foundationProfile, ...memoryProfile], mounted, loadUserPlugins);
     if (!loadUserPlugins) kernelLog.warn('Startup user plugin loading disabled');
-    if (!v2Turn) {
-      kernelLog.warn('KENSHIO_V2_TURN=0 ignored: v1 pipeline.dispatch was removed in 2.1.11; inbound always uses the v2 turn chain (proactive jobs stay disabled)');
-    }
     return ctx;
   } catch (error) {
     await ctx.root.fiber.dispose();

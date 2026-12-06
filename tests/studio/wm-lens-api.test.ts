@@ -4,6 +4,8 @@ import type { ScopeKey, TurnTraceRecord, UnifiedImpulse } from '../../src/contra
 import { indexAtomFts } from '../../src/ledger/indexes.ts';
 import { createRecallService } from '../../src/ledger/recall.ts';
 import { recordTurnTrace } from '../../src/engine/replay.ts';
+import { createProactiveApi } from '../../src/studio/proactive-api.ts';
+import { createProactiveConfigStore } from '../../src/ledger/proactive-config.ts';
 import { createCognitiveApi } from '../../src/studio/cognitive-api.ts';
 import {
   insertCoreBlock,
@@ -64,11 +66,13 @@ describe('STUDIO-03 Working Memory Lens 数据契约', () => {
     cleanups.push(() => {
       db.close();
     });
+    const cognitive = createCognitiveLedger(db);
     return {
       db,
+      proactive: createProactiveApi(db, cognitive.privacy, createProactiveConfigStore(db)),
       api: createCognitiveApi({
         db,
-        cognitive: createCognitiveLedger(db),
+        cognitive,
         recall: createRecallService(db),
         ...(options.embedQuery ? { embedQuery: options.embedQuery } : {}),
       }),
@@ -216,7 +220,7 @@ describe('STUDIO-03 Working Memory Lens 数据契约', () => {
   });
 
   it('STUDIO-03: proactive 配置/反馈与 followups 队列可读', async () => {
-    const { db, api } = setup();
+    const { db, proactive: api } = setup();
     db.prepare(
       `INSERT INTO proactive_config (scope_key, config_json, updated_at) VALUES (?, ?, ?)`,
     ).run(SCOPE, JSON.stringify({
@@ -304,7 +308,7 @@ describe('STUDIO-03 Working Memory Lens 数据契约', () => {
     );
   });
   it('STUDIO-03b: proactive PUT validates scope/quiet hours/quotas and persists sanitized config', async () => {
-    const { api } = setup();
+    const { proactive: api } = setup();
     const badScope = await api.handle({ method: 'PUT', path: '/api/cognitive/proactive', body: { scopeKey: 'bad', config: { enabled: true } } });
     expect(badScope.status).toBe(400);
     const badQuiet = await api.handle({

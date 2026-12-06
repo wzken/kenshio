@@ -4,7 +4,7 @@
 
 ## 1. 注册插件后端 API（`ctx.webui.registerRoute`）
 
-所有插件路由会自动挂载在 `/api/ext/<pluginName>/*` 下，由 WebUI 单一入口统一执行管理员会话鉴权、Host 白名单与同源 CSRF 校验，插件无需重复实现鉴权：
+扩展插件路由挂载在 `/api/ext/<pluginName>/*`。WebUI 统一执行管理员会话鉴权、Host 白名单与同源 CSRF 校验。
 
 ```ts
 import { Context, type WebuiRequest, type WebuiResponse } from '#kenshio/sdk';
@@ -52,7 +52,13 @@ ctx.webui.registerPage({
 - 复杂内置业务页建议作为 React 19 组件放在 `web/src/views/extensions/`，随主控制台一起编译、天然复用主题与组件库；
 - 独立静态 HTML 扩展页运行在**无 `allow-same-origin`** 的受限沙箱 iframe 中，通过主控制台桥接器调用自己的 `/api/ext/<pluginName>/*` 路由，服务端通过 `X-Kenshio-Ext-Plugin` 头严格禁止跨插件越权访问。
 
-## 3. 提交前自检
+## 3. 绑定插件生命周期
+
+必须在线的服务通过插件的 `inject` 声明。可以独立运行的插件在 `ctx.inject(['webui'], child => { ... })` 内注册界面和路由。WebUI 上线时 Cordis 激活这段注册，依赖消失时释放对应 fiber。`registerPage`、`registerRoute` 和 `registerAction` 都应由所有者的上下文调用。注册按 fiber 自动撤销，也可调用返回的清理函数提前撤销。
+
+异步操作使用同一个 fiber 持有的 `AbortController`，将信号传给底层 I/O，并在每次写入前检查 `signal.throwIfAborted()`。把未结算的 Promise 放进集合，释放时先中止并清除定时器，再用 `Promise.allSettled` 等待。完整示例见 [webui-example.ts](../../examples/webui-example.ts)，配套页面见 [example-panel.html](../../examples/ui/example-panel.html)。
+
+## 4. 提交前自检
 
 开发或修改插件完成后，在仓库根目录运行交付门禁确认全部通过：
 

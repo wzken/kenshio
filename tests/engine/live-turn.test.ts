@@ -5,7 +5,6 @@ import * as researchPlugin from '../../plugins/ext-research/index.ts';
 import type { TurnMeta } from '../../src/contracts.ts';
 import { createEffectDispatcher } from '../../src/engine/effects.ts';
 import type { TurnRunnerConfig } from '../../src/engine/turn-runner.ts';
-import { v2TurnEnabled } from '../../src/kernel.ts';
 import {
   atomRows,
   countRows,
@@ -373,13 +372,6 @@ describe('LIVE v2 主线闭环', () => {
     expect(String(userMessage?.content)).toContain('【搜索分工】');
   });
 
-  it('LIVE-07b: KENSHIO_V2_TURN 默认开启，仅显式 0 关闭', () => {
-    expect(v2TurnEnabled({} as NodeJS.ProcessEnv)).toBe(true);
-    expect(v2TurnEnabled({ KENSHIO_V2_TURN: '' } as NodeJS.ProcessEnv)).toBe(true);
-    expect(v2TurnEnabled({ KENSHIO_V2_TURN: '1' } as NodeJS.ProcessEnv)).toBe(true);
-    expect(v2TurnEnabled({ KENSHIO_V2_TURN: '0' } as NodeJS.ProcessEnv)).toBe(false);
-    expect(v2TurnEnabled({ KENSHIO_V2_TURN: ' 0 ' } as NodeJS.ProcessEnv)).toBe(false);
-  });
 
   it('LIVE-07: v1 执行链已删除，入站恒走 v2 且绝不写 v1 会话历史', async () => {
     const h = await harness();

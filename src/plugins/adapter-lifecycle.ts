@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { pluginLogger, type Context } from '../contracts.ts';
 import * as onebotAdapterPlugin from './adapter-onebot/index.ts';
 import * as telegramAdapterPlugin from './adapter-telegram/index.ts';
@@ -178,6 +180,20 @@ export interface AdapterLifecycleService {
 export const name = 'adapter-lifecycle';
 export const inject = ['platform', 'ingress', 'pipeline', 'storage', 'logs'];
 export const provide = 'adapterLifecycle';
+export const TELEGRAM_CONTROL_ROUTES = [
+  { method: 'GET', path: '/api/adapters/telegram/status' },
+  { method: 'POST', path: '/api/adapters/telegram/test' },
+] as const;
+
+function savedTelegramConfig(dataDir: string): Record<string, unknown> {
+  try {
+    const data = JSON.parse(fs.readFileSync(path.join(dataDir, 'plugin-configs.json'), 'utf8')) as
+      Record<string, { config?: Record<string, unknown> }> | null;
+    return data?.[telegramAdapterPlugin.name]?.config ?? {};
+  } catch {
+    return {};
+  }
+}
 
 export async function apply(ctx: Context, config: AdapterLifecycleConfig): Promise<void> {
   const onebot = createOneBotLifecycle(ctx);
@@ -195,6 +211,13 @@ export async function apply(ctx: Context, config: AdapterLifecycleConfig): Promi
     await telegram.start(config.telegram);
   };
   await start();
+  void ctx.inject(['webui'], (child) => {
+    const [status, test] = TELEGRAM_CONTROL_ROUTES;
+    child.webui.registerRoute(name, status.method, status.path, () =>
+      ctx.get('telegramAdapter')?.status() ?? telegramAdapterPlugin.disabledTelegramStatus);
+    child.webui.registerRoute(name, test.method, test.path, (request) =>
+      telegramAdapterPlugin.testTelegramConnection(savedTelegramConfig(config.dataDir), request.body ?? {}));
+  });
   ctx.on('bot/before-shutdown', async () => {
     await Promise.all([onebot.stop(), telegram.stop()]);
   });

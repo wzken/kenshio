@@ -129,6 +129,16 @@ export interface UnifiedImpulse {
   meta?: Record<string, unknown>;
 }
 
+/** Internal notification for each normalized input before the wake gate. */
+export const turnInputObserved = Symbol('turn/input-observed');
+export type ObservedTurnInput = Readonly<Pick<UnifiedImpulse, 'kind' | 'scopeKey' | 'receivedAt' | 'skipMemory' | 'text'>>;
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    [turnInputObserved](input: ObservedTurnInput, synthetic: boolean): void;
+  }
+}
+
 export type KernelEffect =
   | {
       type: 'reply.send';

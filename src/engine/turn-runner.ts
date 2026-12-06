@@ -9,6 +9,7 @@ import type {
   EffectDispatcher,
   ExplicitStateGraph,
   GateTraceEntry,
+  GovernanceCounters,
   GovernanceService,
   InboundMessage,
   KernelEffect,
@@ -20,7 +21,6 @@ import type {
   PipelineRequest,
   PipelineService,
   PlatformManager,
-  ProactiveFeedback,
   ReplyContent,
   ScopeKey,
   TurnMeta,
@@ -28,7 +28,6 @@ import type {
   UnifiedImpulse,
   UnifiedMessageEvent,
 } from '../contracts.ts';
-import { normalizeProactiveConfig } from '../contracts.ts';
 import { mergeActorJobs, type ControlledSteerScheduler, type MergedActorBatch } from './actor.ts';
 import { ingestAndEnrich } from './graph.ts';
 import { decorateReply } from './nodes/decorate-effects.ts';
@@ -50,7 +49,7 @@ import { impulseFromEvent, scopeKeyOf, sessionIdOfScope, viewerOf, visibilityOfC
 import { estimateTextTokens } from './token-estimate.ts';
 import type { InboundEnricher } from '../runtime/media-ingest.ts';
 import { createDeadline, raceWithSignal } from './timeout.ts';
-import type { TurnJobResult } from './contracts.ts';
+import { turnInputObserved, type TurnJobResult } from './contracts.ts';
 import type { PipelineRuntimeConfig } from './reply-format.ts';
 
 /**
@@ -61,7 +60,6 @@ import type { PipelineRuntimeConfig } from './reply-format.ts';
  */
 export type TurnRunnerConfig = Partial<PipelineRuntimeConfig> & {
   wake?: WakeGateConfig;
-  strangerPrivateDailyLimit?: number;
   /** 轮询/等待类工具，重复同参调用不触发防复读提醒。 */
   pollingTools?: readonly string[];
   contextTimeoutMs?: number;
@@ -85,8 +83,7 @@ export interface TurnRunnerOptions {
   effects: EffectDispatcher;
   platform: PlatformManager;
   pipeline: PipelineService;
-  governance?: GovernanceService;
-  feedback?: ProactiveFeedback;
+  governance: GovernanceService;
   llm?: LlmService;
   enricher?: InboundEnricher;
   media?: MediaVault;
@@ -174,7 +171,8 @@ function slotCharLimit(contextWindow?: number): number {
 }
 
 export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
-  const { ctx, db, actor, effects, platform, pipeline } = options;
+  const { ctx, db, actor, effects, platform, pipeline, governance } = options;
+  if (typeof governance?.counters !== 'function') throw new Error('TurnRunner requires governance counters');
   const now = options.now ?? (() => Date.now());
   const config = options.config ?? {};
   const log = options.log ?? {
@@ -190,45 +188,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       return config;
     }
   }
-  function proactiveConfigFor(scopeKey: ScopeKey): ReturnType<typeof normalizeProactiveConfig> {
-    const row = db
-      .prepare('SELECT config_json FROM proactive_config WHERE scope_key = ?')
-      .get(scopeKey) as { config_json: string } | undefined;
-    if (!row) return normalizeProactiveConfig({});
-    try {
-      return normalizeProactiveConfig(JSON.parse(row.config_json));
-    } catch {
-      return normalizeProactiveConfig({});
-    }
-  }
-  function suppressProactive(
-    scopeKey: ScopeKey,
-    at: number,
-    cooldownMinutes: number,
-  ): void {
-    const config = proactiveConfigFor(scopeKey);
-    const until = Math.max(
-      config.suppressedUntil ?? 0,
-      at + Math.max(0, Math.floor(cooldownMinutes)) * 60_000,
-    );
-    db.prepare(
-      `INSERT INTO proactive_config (scope_key, config_json, updated_at)
-       VALUES (?, ?, ?)
-       ON CONFLICT(scope_key) DO UPDATE
-       SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
-    ).run(scopeKey, JSON.stringify({ ...config, suppressedUntil: until }), at);
-  }
   const pending = new Map<string, TurnBatchEntry>();
   const activePersonas = new Map<ScopeKey, PersonaContext>();
   const wakeStates = new Map<ScopeKey, WakeGateState>();
   const emptyMentionWaits = new Map<string, EmptyMentionWait>();
   const stablePrefixes = new Map<ScopeKey, string>();
-  /**
-   * 无治理服务时的本地门控计数（测试台/精简装配）：
-   * 有 `governance.counters()` 时一律以治理服务为唯一信源，避免双倍计数。
-   */
-  const localRateWindows = new Map<string, number[]>();
-  const localPrivateDaily = new Map<string, { day: string; count: number }>();
   let closed = false;
 
   function isAdmin(event: UnifiedMessageEvent): boolean {
@@ -403,73 +367,32 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     scopeKey: ScopeKey,
     wake?: WakeGateConfig,
   ): GovernanceGateConfig {
-    const rule = options.governance?.getRule(event.sessionId || sessionIdOfScope(scopeKey), event.chatType);
+    const rule = governance.getRule(event.sessionId || sessionIdOfScope(scopeKey), event.chatType);
     const denied = rule && (!rule.enabled || rule.mode === 'deny') ? [scopeKey] : [];
-    const strangerLimit = options.governance?.strangerPrivateDailyLimit ?? config.strangerPrivateDailyLimit;
+    const strangerLimit = governance.strangerPrivateDailyLimit;
     return {
       wakePrefixes: wake?.wakePrefixes,
       ...(denied.length > 0 ? { deniedSessions: denied } : {}),
       ...(rule?.wakeMode ? { wakeMode: rule.wakeMode } : {}),
       ...(rule?.rateLimitPerMin !== undefined ? { rateLimitPerMin: rule.rateLimitPerMin } : {}),
-      ...(strangerLimit !== undefined && strangerLimit > 0 ? { strangerPrivateDailyLimit: strangerLimit } : {}),
+      ...(strangerLimit > 0 ? { strangerPrivateDailyLimit: strangerLimit } : {}),
     };
   }
 
-  function utcDayOf(at: number): string {
-    return new Date(at).toISOString().slice(0, 10);
-  }
-
-  /** 治理门控的真实运行时计数：优先读治理服务的只读快照，否则用本地计数。 */
-  function governanceStateFor(
-    event: UnifiedMessageEvent,
-    scopeKey: ScopeKey,
-    at: number,
-  ): { sentThisMinute: number; privateMessagesToday: number } | undefined {
+  /** 治理门控只读守卫使用的计数快照。 */
+  function governanceStateFor(event: UnifiedMessageEvent, scopeKey: ScopeKey, at: number): GovernanceCounters | undefined {
     const sessionId = event.sessionId || sessionIdOfScope(scopeKey);
-    const senderId = event.senderId;
-    if (options.governance?.counters) {
-      try {
-        const counters = options.governance.counters({ sessionId, scopeKey, ...(senderId ? { senderId } : {}), now: at });
-        if (!Number.isFinite(counters.sentThisMinute) || !Number.isFinite(counters.privateMessagesToday)) {
-          throw new Error('invalid governance counters');
-        }
-        return {
-          sentThisMinute: Math.max(0, Math.floor(counters.sentThisMinute)),
-          privateMessagesToday: Math.max(0, Math.floor(counters.privateMessagesToday)),
-        };
-      } catch (err) {
-        log.warn('读取治理计数失败，拦截本次请求', err);
-        return undefined;
+    try {
+      const counters = governance.counters({ sessionId, scopeKey, senderId: event.senderId, now: at });
+      if (!Number.isSafeInteger(counters.sentThisMinute) || counters.sentThisMinute < 0 ||
+          !Number.isSafeInteger(counters.privateMessagesToday) || counters.privateMessagesToday < 0) {
+        throw new Error('invalid governance counters');
       }
+      return counters;
+    } catch (err) {
+      log.warn('读取治理计数失败，拦截本次请求', err);
+      return undefined;
     }
-    const stamps = (localRateWindows.get(sessionId) ?? []).filter((stamp) => at - stamp < 60_000);
-    localRateWindows.set(sessionId, stamps);
-    const daily = senderId ? localPrivateDaily.get(`${scopeKey.split(':', 1)[0]}:private:${senderId}`) : undefined;
-    const privateMessagesToday =
-      daily && daily.day === utcDayOf(at) ? daily.count : 0;
-    return { sentThisMinute: stamps.length, privateMessagesToday };
-  }
-
-  /** 只在本轮真正越过治理节点后计数（不重复计被拦截的消息）。 */
-  function noteGovernanceTrigger(
-    event: UnifiedMessageEvent,
-    scopeKey: ScopeKey,
-    at: number,
-  ): void {
-    if (options.governance?.counters) return;
-    const sessionId = event.sessionId || sessionIdOfScope(scopeKey);
-    const stamps = (localRateWindows.get(sessionId) ?? []).filter((stamp) => at - stamp < 60_000);
-    stamps.push(at);
-    localRateWindows.set(sessionId, stamps);
-    const senderId = event.senderId;
-    if (!senderId || event.chatType !== 'private') return;
-    const day = utcDayOf(at);
-    const dailyKey = `${scopeKey.split(':', 1)[0]}:private:${senderId}`;
-    const current = localPrivateDaily.get(dailyKey);
-    localPrivateDaily.set(dailyKey, {
-      day,
-      count: current && current.day === day ? current.count + 1 : 1,
-    });
   }
 
   function scanSafety(impulse: SafetyScanImpulse): ReturnType<typeof evaluateSafetyGate> {
@@ -814,40 +737,13 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             log.warn('刷新成员别名失败（忽略）', err);
           }
         }
-        // 真人消息进入反馈窗：先识别“闭嘴”类 hush；命中后写冷静期且绝不奖励为 replied。
-        if (item.kind === 'message' && item.skipMemory !== true) {
-          let hushed = false;
-          try {
-            const proactiveConfig = proactiveConfigFor(platformScopeKey);
-            const hush = proactiveConfig.hush;
-            const body = String(item.text ?? '').trim();
-            if (
-              options.feedback &&
-              entry.event.synthetic !== true &&
-              hush?.enabled === true &&
-              body.length > 0 &&
-              body.length <= (hush.maxMessageChars ?? 24)
-            ) {
-              const normalized = body.toLowerCase();
-              const matched = (hush.keywords ?? []).some((keyword) =>
-                normalized.includes(keyword.toLowerCase()),
-              );
-              if (matched) {
-                const updated = options.feedback.recordHush(
-                  platformScopeKey,
-                  item.receivedAt,
-                  Math.max(30, hush.windowSec ?? 180) * 1_000,
-                );
-                if (updated > 0) {
-                  suppressProactive(platformScopeKey, item.receivedAt, hush.cooldownMinutes ?? 180);
-                  hushed = true;
-                }
-              }
-            }
-            if (!hushed) options.feedback?.recordHumanReply(platformScopeKey, item.receivedAt);
-          } catch (err) {
-            log.warn('处理主动回复反馈失败（忽略）', err);
-          }
+        try {
+          ctx.emit(turnInputObserved, {
+            kind: item.kind, scopeKey: platformScopeKey, receivedAt: item.receivedAt,
+            skipMemory: item.skipMemory, text: item.text,
+          }, entry.event.synthetic === true);
+        } catch (err) {
+          log.warn('回合输入监听器失败（忽略）', err);
         }
         await dispatchParallel('bot/message-observe', entry.event, signal);
       }
@@ -892,7 +788,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
               finish(trace(), 'blocked', `guard:${blockedByGuard}`);
               return;
             }
-            noteGovernanceTrigger(platformEvent, platformScopeKey, impulse.receivedAt);
             const needReply = turnConfig.emptyMentionWaitingNeedReply !== false;
             const reviewedPrompt = needReply ? reviewOutboundText(EMPTY_MENTION_WAIT_PROMPT) : undefined;
             if (reviewedPrompt?.blocked) {
@@ -972,7 +867,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
 
       // ---- Node 3: governance_gate ----
       enterNode('governance_gate');
-      // 门控读取真实运行时计数（治理服务快照 / 本地计数），只读不写：
+      // 门控只读治理服务的计数快照：
       // 计数由治理守卫在放行时递增，门控与守卫不会对同一条消息重复计数。
       const counters = governanceStateFor(platformEvent, platformScopeKey, now());
       const governanceText = wake.strippedText === undefined
@@ -1015,7 +910,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         finish(trace(), 'blocked', `guard:${blockedByGuard}`);
         return;
       }
-      noteGovernanceTrigger(platformEvent, platformScopeKey, impulse.receivedAt);
 
       // ---- Node 4: safety_gate ----
       enterNode('safety_gate');
@@ -1572,7 +1466,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             if (!owner) return;
             ingestAndEnrich(db, impulse, owner.memoryMode === 'persona' ? owner.personaId : undefined);
             inject(!sameSender);
-            noteGovernanceTrigger(event, platformScopeKey, now());
           },
           followup: () => followup().then(() => undefined),
         });

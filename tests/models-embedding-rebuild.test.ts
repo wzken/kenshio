@@ -1,13 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type http from 'node:http';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { EmbedProfile, EmbedResult } from '../src/contracts.ts';
+import type { Context, EmbedProfile, EmbedResult, WebuiService } from '../src/contracts.ts';
 import { openLedgerDb } from './ledger/ledger-test-utils.ts';
 import { readVectorIndexMarker } from '../src/ledger/indexes.ts';
-import type { ApiContext } from '../src/plugins/webui/api-routes.ts';
-import { handleModelsRoutes } from '../src/plugins/webui/models-routes.ts';
+import { registerModelApi } from '../src/plugins/llm-router/webui-routes.ts';
 
 interface CapturedResponse {
   status: number;
@@ -68,36 +66,24 @@ describe('POST /api/models/embedding/rebuild', () => {
     }));
     const resetBackoff = vi.fn();
     const kick = vi.fn();
-    const llm = {
-      embed,
-      embedProfile: () => profile,
-    };
-    const ownerCtx = {
+    const llm = { embed, embedProfile: () => profile, chat: vi.fn(), reloadConfig: vi.fn() };
+    const routes = new Map<string, Parameters<WebuiService['registerRoute']>[3]>();
+    const ctx = {
       get: (key: string) => {
-        if (key === 'llm') return llm;
         if (key === 'storage') return { db };
-        if (key === 'embeddingBackfill') {
-          return { resetBackoff, kick, running: true };
-        }
+        if (key === 'embeddingBackfill') return { resetBackoff, kick, running: true };
         return undefined;
       },
-    };
-    const api = {
-      ownerCtx,
-      dataDir,
-    } as unknown as ApiContext;
-    const req = { method: 'POST', headers: {} } as http.IncomingMessage;
+      webui: {
+        registerRoute(_owner: string, method: string, path: string, handler: Parameters<WebuiService['registerRoute']>[3]) {
+          routes.set(`${method} ${path}`, handler);
+        },
+      },
+    } as unknown as Context;
+    registerModelApi(ctx, dataDir, llm);
     const res = captureResponse();
+    await routes.get('POST /api/models/embedding/rebuild')!({}, res);
 
-    const handled = await handleModelsRoutes(
-      api,
-      req,
-      res as unknown as http.ServerResponse,
-      new URL('http://local/api/models/embedding/rebuild'),
-      '/api/models/embedding/rebuild',
-    );
-
-    expect(handled).toBe(true);
     expect(res.status).toBe(200);
     const body = JSON.parse(res.body) as {
       ok: boolean;

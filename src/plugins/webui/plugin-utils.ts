@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { pluginIdOfSafeFile } from './plugin-targets.ts';
+import { pluginIdOfSafeFile } from '../../runtime/plugin-targets.ts';
 import { pathToFileURL } from 'node:url';
 import type { Context, PluginConfigSchema, PluginManifest } from '../../contracts.ts';
 import { isSchemaFieldValueValid } from '../../plugin-kit.ts';

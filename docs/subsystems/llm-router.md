@@ -11,6 +11,7 @@
 ## 状态与契约
 
 - 端点与模型目录是路由配置的来源。模型 UID 标识 endpoint 与模型，usage 记录实际执行的 model UID。
+- `llm-router` 使用磁盘配置目录时，通过 WebUI 的保留路由注册 `/api/models` 下的模型控制接口。WebUI 在分发前执行会话鉴权和同源检查。卸载路由插件会撤销这些接口，后续请求返回 404。
 - `LlmUsage.promptTokens` 是输入 Token，`cachedTokens` 是输入中的缓存子集，`completionTokens` 是输出 Token。不同供应商字段先归一到此结构。
 - 工具调用参数、缓存消息块、协议消息角色和流事件必须按各协议的 wire contract 序列化。
 - 重试只能在尚未向调用方发出不可撤回的流式内容时进行；错误分类决定 retry、fallback 或 stop。
