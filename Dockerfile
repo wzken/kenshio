@@ -65,6 +65,7 @@ RUN --mount=type=cache,target=/root/.npm \
     NPM_CONFIG_REGISTRY="${NPM_REGISTRY}" \
     npm ci --ignore-scripts --legacy-peer-deps
 COPY web ./web
+COPY src/shared ./src/shared
 COPY src/engine/wake-prefix.ts ./src/engine/wake-prefix.ts
 COPY src/ledger/scope-key.ts ./src/ledger/scope-key.ts
 RUN npm run build:ui

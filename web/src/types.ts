@@ -1,23 +1,6 @@
-export type ModelTaskRole =
-  | 'chat'
-  | 'vision'
-  | 'asr'
-  | 'distill'
-  | 'judge'
-  | 'coding'
-  | 'embed_text'
-  | 'embed_vision';
-
-export const TASK_ROLES: readonly ModelTaskRole[] = [
-  'chat',
-  'vision',
-  'asr',
-  'distill',
-  'judge',
-  'coding',
-  'embed_text',
-  'embed_vision',
-] as const;
+import type { ModelTaskRole } from '../../src/shared/model-roles.ts';
+export type { ModelTaskRole } from '../../src/shared/model-roles.ts';
+export { MODEL_TASK_ROLES } from '../../src/shared/model-roles.ts';
 
 export interface ModelCallParams {
   temperature?: number;

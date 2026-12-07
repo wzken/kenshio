@@ -27,16 +27,7 @@ export const CAPABILITY_KEYS = MODEL_CAPABILITY_KEYS;
 export const PROTOCOLS = ['openai', 'gemini', 'anthropic', 'ollama', 'builtin'] as const;
 export const USER_PROTOCOLS = ['openai', 'gemini', 'anthropic', 'ollama'] as const;
 
-export const MODEL_TASK_ROLES = [
-  'chat',
-  'vision',
-  'asr',
-  'distill',
-  'judge',
-  'coding',
-  'embed_text',
-  'embed_vision',
-] as const satisfies readonly ModelTaskRole[];
+export { MODEL_TASK_ROLES } from '../../../shared/model-roles.ts';
 
 export const capabilities = normalizeModelCapabilities;
 export const quirks = normalizeModelQuirks;

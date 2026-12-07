@@ -322,7 +322,7 @@ ctx.pipeline.registerTool({
 | ModelInfo | interface | export interface ModelInfo { uid: string; contextWindow?: number; maxTokens?: number; capabilities: ModelInfoCapabilities; } |
 | ModelInfoCapabilities | interface | export interface ModelInfoCapabilities { vision: boolean; tools: boolean; jsonMode: boolean; reasoning: boolean; embedding: boolean; decision?: boolean; } |
 | ModelSlotValue | interface | export interface ModelSlotValue { uid: string; params?: ModelCallParams; } |
-| ModelTaskRole | type | export type ModelTaskRole = \| 'chat' \| 'vision' \| 'asr' \| 'distill' \| 'judge' \| 'coding' \| 'embed_text' \| 'embed_vision'; |
+| ModelTaskRole | type | export type ModelTaskRole = typeof MODEL_TASK_ROLES[number]; |
 | OutboundMessage | interface | export interface OutboundMessage { text?: string; /** 分段气泡；需要 `segmentedReply` 能力，否则合并为单条。 */ segments?: readonly string[]; /** 与 `segments` 对齐的泡间延迟（毫秒）；首元素不参与等 |
 | PendingApproval | interface | export interface PendingApproval { requestId: string; action: string; summary: string; details?: unknown; sessionId?: string; requesterId?: string; createdAt: n |
 | PersonaCreateInput | interface | export interface PersonaCreateInput { id: string; name: string; body: string; memoryMode?: PersonaMemoryMode; beginDialogs?: readonly ChatMessage[]; toolMode?: |

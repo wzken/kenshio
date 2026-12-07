@@ -1,4 +1,6 @@
 import type { Database } from 'better-sqlite3';
+import type { ModelTaskRole } from './shared/model-roles.ts';
+export type { ModelTaskRole } from './shared/model-roles.ts';
 import type {
   AtomRecord,
   CognitiveLedger,
@@ -429,15 +431,6 @@ export interface UnifiedMessageEvent {
 }
 
 // ===== 模型 =====
-export type ModelTaskRole =
-  | 'chat'
-  | 'vision'
-  | 'asr'
-  | 'distill'
-  | 'judge'
-  | 'coding'
-  | 'embed_text'
-  | 'embed_vision';
 export interface ModelCallParams {
   temperature?: number;
   maxTokens?: number;

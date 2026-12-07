@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { MODEL_TASK_ROLES } from '../src/shared/model-roles.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const failures = [];
@@ -63,9 +64,7 @@ for (const field of settingsFields) {
 // ---------------------------------------------------------------------------
 // 2. ModelTaskRole roles
 // ---------------------------------------------------------------------------
-const contracts = fs.readFileSync(path.join(ROOT, 'src/contracts.ts'), 'utf8');
-const roleBlock = /export type ModelTaskRole =([\s\S]*?);/.exec(contracts)?.[1] ?? '';
-const roles = [...roleBlock.matchAll(/'([a-z_]+)'/g)].map((match) => match[1]);
+const roles = MODEL_TASK_ROLES;
 const runtimeRoots = ['src/engine', 'src/runtime', 'src/ledger', 'src/plugins', 'plugins'];
 const runtimeFiles = [];
 for (const root of runtimeRoots) {

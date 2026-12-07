@@ -30,7 +30,7 @@ import { Button, DropdownMenu } from '../components/ui/coss';
 import { api, cn, formatUptime } from '../lib/utils';
 import { isStandaloneExtensionPage, resolveExtensionIcon, type PrimaryNavId } from '../navigation';
 import {
-  TASK_ROLES,
+  MODEL_TASK_ROLES,
   type ExtPageMeta,
   type ModelsPayload,
   type ModelTaskRole,
@@ -39,7 +39,7 @@ import {
 } from '../types';
 
 /** 任务路由矩阵只列对话类角色：向量绑定已归属「向量引擎」页，不在总览重复。 */
-const TASK_MATRIX_ROLES = TASK_ROLES.filter(
+const TASK_MATRIX_ROLES = MODEL_TASK_ROLES.filter(
   (role) => role !== 'embed_text' && role !== 'embed_vision',
 );
 
