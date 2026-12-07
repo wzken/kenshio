@@ -179,7 +179,7 @@ export interface AdapterLifecycleService {
 export const name = 'adapter-lifecycle';
 export const inject = ['platform', 'ingress', 'pipeline', 'storage', 'logs'];
 export const provide = 'adapterLifecycle';
-export const TELEGRAM_CONTROL_ROUTES = [
+export const studioRoutes = [
   { method: 'GET', path: '/api/adapters/telegram/status' },
   { method: 'POST', path: '/api/adapters/telegram/test' },
 ] as const;
@@ -204,7 +204,7 @@ export async function apply(ctx: Context, config: AdapterLifecycleConfig): Promi
   ctx.effect(() => stop);
   await Promise.all([onebot.start(config.onebot), telegram.start(config.telegram)]);
   void ctx.inject(['webui'], (child) => {
-    const [status, test] = TELEGRAM_CONTROL_ROUTES;
+    const [status, test] = studioRoutes;
     child.webui.registerRoute(name, status.method, status.path, () =>
       ctx.get('telegramAdapter')?.status() ?? telegramAdapterPlugin.disabledTelegramStatus);
     child.webui.registerRoute(name, test.method, test.path, (request) =>

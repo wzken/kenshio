@@ -1,6 +1,7 @@
 import type { Context, JobService, JobStatus, WebuiRequest } from '../../contracts.ts';
+import type { ReservedApiRoute } from '../webui/http-utils.ts';
 
-export const JOB_ROUTES = [
+const JOB_ROUTES = [
   {
     method: 'GET',
     path: '/api/jobs',
@@ -17,6 +18,10 @@ export const JOB_ROUTES = [
     handle: (jobs: JobService, request: WebuiRequest) => ({ ok: jobs.cancel(request.params!.id!, 'WebUI 取消') }),
   },
 ] as const;
+
+export const studioRoutes: readonly Omit<ReservedApiRoute, 'owner'>[] = JOB_ROUTES.map(
+  ({ handle: _handle, ...route }) => route,
+);
 
 export function registerJobRoutes(ctx: Context, jobs: JobService): void {
   for (const route of JOB_ROUTES) {

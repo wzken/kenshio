@@ -8,8 +8,10 @@ import { startEmbeddingBackfill } from '../ledger/embedding-backfill.ts';
 import { ensureVectorIndex, readVectorIndexMarker } from '../ledger/indexes.ts';
 import { createRecallService } from '../ledger/recall.ts';
 import { createReranker } from '../runtime/rerank.ts';
+import { RECALL_ROUTES } from '../studio/cognitive-api.ts';
 import { registerMemoryStudio } from '../studio/memory-registration.ts';
 
+export { RECALL_ROUTES as studioRoutes };
 export const name = 'memory-recall';
 export const inject = ['storage', 'cognitive', 'pipeline', 'llm'];
 
@@ -52,8 +54,6 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
   const log = pluginLogger(ctx, name);
   const controller = new AbortController();
   const local = createRecallService(db, { log });
-  const rerankConfig = {
-    baseUrl: (config.rerankBaseUrl ?? '').trim(),
   const embeddingGenerations = new WeakMap<Float32Array, string | undefined>();
   function recallCurrentIndex(query: Parameters<RecallService['recall']>[0]): RecallResult {
     const { embedding } = query;
@@ -63,6 +63,8 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
     }
     return local.recall(query);
   }
+  const rerankConfig = {
+    baseUrl: (config.rerankBaseUrl ?? '').trim(),
     apiKey: (config.rerankApiKey ?? '').trim(),
     model: (config.rerankModel ?? '').trim(),
   };
@@ -106,11 +108,11 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
         timeoutMs,
         log,
       });
-    },
-  };
       if (generation !== readVectorIndexMarker(db)?.generation) return undefined;
       if (vector) embeddingGenerations.set(vector, generation);
       return vector;
+    },
+  };
   ctx.provide('recall', recall);
   const llm = ctx.llm;
   function getTarget() {
@@ -126,8 +128,6 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
   } catch (error) {
     log.warn('初始化向量索引失败，召回使用本地文本和关系通道', error);
   }
-  const access = startAccessLifecycle({ db, log });
-  const tools = createBuiltinToolRegistry({
   const backfill = startEmbeddingBackfill({
     db,
     signal: controller.signal,
@@ -145,6 +145,8 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
     log,
   });
   ctx.provide('embeddingBackfill', backfill);
+  const access = startAccessLifecycle({ db, log });
+  const tools = createBuiltinToolRegistry({
     db,
     privacy: ctx.cognitive.privacy,
     personas: ctx.cognitive.personas,
@@ -168,7 +170,7 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
     });
   }
   registerMemoryRecallCommand(ctx);
-  void ctx.inject(['webui'], (scope) => registerMemoryStudio(scope, name));
+  void ctx.inject(['webui'], (scope) => registerMemoryStudio(scope, name, RECALL_ROUTES));
   ctx.effect(() => async () => {
     controller.abort(new Error('memory-recall unloaded'));
     access.stop();

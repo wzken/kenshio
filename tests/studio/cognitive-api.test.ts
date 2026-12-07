@@ -1,7 +1,9 @@
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import type { Context } from '../../src/contracts.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
-import { COGNITIVE_ROUTES, createCognitiveApi } from '../../src/studio/cognitive-api.ts';
+import { COGNITIVE_ROUTES, RECALL_ROUTES, createCognitiveApi } from '../../src/studio/cognitive-api.ts';
+import { registerMemoryStudio } from '../../src/studio/memory-registration.ts';
 import { FLOW_ROUTES } from '../../src/studio/flow-api.ts';
 import { PROACTIVE_ROUTES, createProactiveApi } from '../../src/studio/proactive-api.ts';
 import { createProactiveConfigStore } from '../../src/ledger/proactive-config.ts';
@@ -11,6 +13,20 @@ import type {} from '../../src/studio/types.ts';
 const cognitiveRoutes = [...COGNITIVE_ROUTES, ...FLOW_ROUTES, ...PROACTIVE_ROUTES];
 
 describe('STUDIO-01 统一认知 API 路由规范与边界', () => {
+  it('registers the requested memory page and only its declared endpoints', () => {
+    const registerPage = vi.fn();
+    const registerRoute = vi.fn();
+    const ctx = { webui: { registerPage, registerRoute } } as unknown as Context;
+    registerMemoryStudio(ctx, 'memory-recall', RECALL_ROUTES);
+
+    expect(registerPage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      pluginName: 'memory-recall', view: 'memory-recall',
+    }));
+    expect(registerRoute).toHaveBeenCalledExactlyOnceWith(
+      'memory-recall', 'POST', '/api/cognitive/recall-sandbox', expect.any(Function),
+    );
+  });
+
   it('STUDIO-01: 媒体 Studio 插件导出生命周期入口', () => {
     expect(typeof applyMediaStudio).toBe('function');
   });

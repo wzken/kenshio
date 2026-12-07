@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context, type PluginConfigSchema } from '../src/contracts.ts';
 import { defaultFoundationProfile } from '../src/foundation-profile.ts';
 import { createKernel, type KernelOptions } from '../src/kernel.ts';
+import { defaultMemoryProfile } from '../src/memory-profile.ts';
 import type { WebuiPluginConfig } from '../src/plugins/webui/index.ts';
 import { PluginManagerServiceImpl } from '../src/plugins/webui/plugin-manager.ts';
 import { defaultRuntimeProfile, type RuntimeProfileEntry } from '../src/runtime-profile.ts';
@@ -15,6 +16,8 @@ import * as proactiveRuntime from '../src/plugins/proactive-runtime.ts';
 import * as turnRuntime from '../src/plugins/turn-runtime.ts';
 import * as jobsRuntime from '../src/plugins/jobs/index.ts';
 import * as approvalRuntime from '../src/plugins/approval/index.ts';
+import * as memoryRecall from '../src/plugins/memory-recall.ts';
+import * as memoryDistill from '../src/plugins/memory-distill.ts';
 import * as userPluginLoader from '../src/plugins/user-plugin-loader.ts';
 import { createFakeLlm, groupEvent } from './engine/live-harness.ts';
 import { mountPluginProfile } from '../src/plugin-profile.ts';
@@ -63,9 +66,6 @@ afterEach(async () => {
 });
 
 describe('runtime capability profiles', () => {
-  it.each([
-    { safeMode: false, loadUserPlugins: undefined, selected: true, loads: true },
-    { safeMode: true, loadUserPlugins: undefined, selected: true, loads: false },
   it('rolls back core fibers when a final loader fails, even when cleanup fails', async () => {
     const ctx = new Context();
     cleanups.push(() => ctx.root.fiber.dispose());
@@ -84,6 +84,9 @@ describe('runtime capability profiles', () => {
     expect(mounted.size).toBe(0);
   });
 
+  it.each([
+    { safeMode: false, loadUserPlugins: undefined, selected: true, loads: true },
+    { safeMode: true, loadUserPlugins: undefined, selected: true, loads: false },
     { safeMode: false, loadUserPlugins: false, selected: true, loads: false },
     { safeMode: true, loadUserPlugins: true, selected: true, loads: true },
     { safeMode: false, loadUserPlugins: true, selected: false, loads: false },
@@ -242,6 +245,61 @@ describe('runtime capability profiles', () => {
     await expect(boot(root, { runtimeProfile })).rejects.toThrow(/Duplicate Studio API route: GET \/api\/models/);
     expect(onListening).not.toHaveBeenCalled();
     expect(plugin.apply).not.toHaveBeenCalled();
+  });
+
+  it('keeps Jobs routes unavailable when the provider is mounted outside the selected Profile', async () => {
+    const root = createRoot();
+    const listening = Promise.withResolvers<number>();
+    const runtimeProfile = profileFor(root, { listen: true, port: 0, onListening: listening.resolve })
+      .filter(({ plugin }) => plugin !== jobsRuntime);
+    const ctx = await boot(root, { runtimeProfile });
+    const base = `http://127.0.0.1:${await listening.promise}`;
+    const headers = await studioHeaders(base);
+    const endpoint = `${base}/api/jobs`;
+    expect((await fetch(endpoint, { headers })).status).toBe(404);
+
+    const errors: unknown[] = [];
+    const removeExporter = ctx.logger.exporter({ export(message) {
+      if (message.type === 'error') errors.push(...message.args);
+    } });
+    try {
+      await ctx.plugin(jobsRuntime, {});
+      await vi.waitFor(() => expect(errors.some((error) => String(error).includes('Only the reserved owner'))).toBe(true));
+      expect((await fetch(endpoint, { headers })).status).toBe(404);
+      const status = await fetch(`${base}/api/status`, { headers });
+      expect((await status.json()).routeOwners).not.toContain('jobs');
+    } finally {
+      removeExporter();
+    }
+  });
+
+  it.each(['omitted', 'disposed'] as const)('keeps ledger routes when optional memory providers are %s', async (mode) => {
+    const listening = Promise.withResolvers<number>();
+    const memoryProfile = defaultMemoryProfile().filter(({ plugin }) =>
+      mode === 'disposed' || (plugin !== memoryRecall && plugin !== memoryDistill));
+    const ctx = await boot(createRoot(), {
+      memoryProfile, webuiListen: true, webuiPort: 0, onWebuiListening: listening.resolve,
+    });
+    const base = `http://127.0.0.1:${await listening.promise}`;
+    const headers = await studioHeaders(base);
+    const ledger = () => fetch(`${base}/api/cognitive/scopes`, { headers });
+    const post = (route: string) => fetch(`${base}/api/cognitive/${route}`, {
+      method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}',
+    });
+    expect((await ledger()).status).toBe(200);
+    if (mode === 'disposed') {
+      expect((await post('recall-sandbox')).status).toBe(400);
+      expect((await post('distill')).status).toBe(400);
+      const [recallFiber] = ctx.registry.get(memoryRecall)!.fibers;
+      const [distillFiber] = ctx.registry.get(memoryDistill)!.fibers;
+      await recallFiber!.dispose();
+      expect((await post('recall-sandbox')).status).toBe(404);
+      expect((await post('distill')).status).toBe(400);
+      await distillFiber!.dispose();
+    }
+    expect((await post('recall-sandbox')).status).toBe(404);
+    expect((await post('distill')).status).toBe(404);
+    expect((await ledger()).status).toBe(200);
   });
 
   it('uses a custom runtime plugin’s schema and hot reload callback in Studio', async () => {

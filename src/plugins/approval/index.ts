@@ -17,6 +17,8 @@ import { approvalDiff, approvalText, approvalValue } from './display.ts';
 import { registerApprovalCommands } from './commands.ts';
 import { registerApprovalRoutes } from './http-routes.ts';
 
+export { studioRoutes } from './http-routes.ts';
+
 export const name = 'approval';
 export const inject: string[] = [];
 
@@ -79,16 +81,14 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
   private defaultTimeoutMs: number;
   private defaultPolicy: ApprovalPolicy;
   private nextId = 1;
+  private disposed = false;
 
   constructor(ctx: Context, config: ApprovalPluginConfig = {}) {
-  private disposed = false;
     super(ctx, 'approval');
     this.ownerCtx = ctx;
     this.defaultTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS;
     this.defaultPolicy = 'ask';
     this.updateConfig(config as unknown as Record<string, unknown>);
-  }
-
     ctx.effect(() => () => {
       this.disposed = true;
       for (const entry of this.pending.values()) entry.settle('cancelled', 'unloaded');
@@ -97,6 +97,8 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       this.proposals.clear();
       this.answerers.length = 0;
     });
+  }
+
   updateConfig(config: Record<string, unknown>): void {
     const timeout = Number(config.defaultTimeoutMs);
     this.defaultTimeoutMs = Number.isFinite(timeout)
@@ -208,9 +210,9 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
     let onAbort: (() => void) | undefined;
     const guards = new Promise<ApprovalOutcome>((resolve) => {
       timer = setTimeout(() => resolve('cancelled'), Math.max(0, item.expiresAt - Date.now()));
+      timer.unref?.();
       onAbort = () => resolve('cancelled');
       signal?.addEventListener('abort', onAbort, { once: true });
-      timer.unref?.();
     });
     try {
       if (expiredOrCancelled()) return settle('cancelled');
@@ -259,9 +261,9 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
   }
 
   registerProposal(input: ApprovalProposalInput): ApprovalProposalRegistration {
+    if (this.disposed) return { ok: false, error: '审批服务已关闭。' };
     const now = Date.now();
     this.clearExpiredProposals(now);
-    if (this.disposed) return { ok: false, error: '审批服务已关闭。' };
     if (this.proposals.size >= MAX_PENDING_PROPOSALS) {
       return { ok: false, error: '待审批提案已满，请先处理现有提案。' };
     }

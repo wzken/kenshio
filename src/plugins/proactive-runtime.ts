@@ -9,6 +9,8 @@ import { readSystemSettings } from '../runtime/system-settings.ts';
 import { pluginLogger } from '../plugin-kit.ts';
 import { registerProactiveStudio } from '../studio/proactive-api.ts';
 
+export { PROACTIVE_ROUTES as studioRoutes } from '../studio/proactive-api.ts';
+
 export const name = 'proactive-runtime';
 export const inject = ['storage', 'cognitive', 'actor', 'effects', 'media', 'platform', 'pipeline', 'llm'];
 

@@ -1,7 +1,7 @@
 import type { ApprovalService, Context, WebuiRequest, WebuiResponse } from '../../contracts.ts';
-import { sendJson } from '../webui/http-utils.ts';
+import { sendJson, type ReservedApiRoute } from '../webui/http-utils.ts';
 
-export const APPROVAL_ROUTES = [
+const APPROVAL_ROUTES = [
   {
     method: 'GET',
     path: '/api/approvals',
@@ -22,6 +22,10 @@ export const APPROVAL_ROUTES = [
     },
   },
 ] as const;
+
+export const studioRoutes: readonly Omit<ReservedApiRoute, 'owner'>[] = APPROVAL_ROUTES.map(
+  ({ handle: _handle, ...route }) => route,
+);
 
 export function registerApprovalRoutes(ctx: Context, approval: ApprovalService): void {
   for (const route of APPROVAL_ROUTES) {

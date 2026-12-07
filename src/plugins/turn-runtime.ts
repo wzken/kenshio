@@ -8,6 +8,8 @@ import { createTurnRunner } from '../engine/turn-runner.ts';
 import { createInboundEnricher } from '../runtime/media-ingest.ts';
 import { registerFlowStudio } from '../studio/flow-api.ts';
 
+export { FLOW_ROUTES as studioRoutes } from '../studio/flow-api.ts';
+
 export const name = 'turn-runtime';
 export const provide = ['graph', 'actor', 'effects', 'ingress'];
 export const inject = ['storage', 'platform', 'pipeline', 'cognitive', 'media', 'llm', 'governance'];

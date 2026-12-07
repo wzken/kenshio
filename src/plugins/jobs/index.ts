@@ -19,6 +19,8 @@ import {
 } from '../../contracts.ts';
 import { registerJobRoutes } from './http-routes.ts';
 
+export { studioRoutes } from './http-routes.ts';
+
 export const name = 'jobs';
 export const inject: string[] = ['platform', 'storage', 'effects'];
 
@@ -122,9 +124,9 @@ class JobsServiceImpl extends Service implements JobService {
       }
       this.disposed = true;
       this.records.clear();
+      this.listeners.clear();
     });
   }
-      this.listeners.clear();
 
   updateConfig(config: Record<string, unknown>): void {
     const integer = (value: unknown, fallback: number, min: number, max: number): number => {

@@ -12,8 +12,8 @@ import type {
 import { rollbackSupersede } from '../ledger/supersede.ts';
 import type { CognitiveApiOptions, StudioApi, StudioApiRequest, StudioApiResponse, StudioRouteSpec } from './types.ts';
 
-/** `/api/cognitive/*` 路由表（全部挂主会话鉴权与同源 CSRF，由 check-api-wiring 保证 zombie === 0）。 */
-export const COGNITIVE_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
+/** `/api/cognitive/*` 按插件声明，由 check-api-wiring 检查前端调用。 */
+export const LEDGER_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
   { method: 'GET', path: '/api/cognitive/graph', auth: 'session', csrf: 'none' },
   { method: 'GET', path: '/api/cognitive/atoms/:id/evidence', auth: 'session', csrf: 'none' },
   { method: 'POST', path: '/api/cognitive/supersede/:linkId/rollback', auth: 'session', csrf: 'same-origin' },
@@ -22,14 +22,24 @@ export const COGNITIVE_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
   { method: 'PUT', path: '/api/cognitive/core-blocks', auth: 'session', csrf: 'same-origin' },
   { method: 'DELETE', path: '/api/cognitive/core-blocks', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/metrics', auth: 'session', csrf: 'none' },
-  { method: 'POST', path: '/api/cognitive/recall-sandbox', auth: 'session', csrf: 'same-origin' },
   { method: 'POST', path: '/api/cognitive/claims', auth: 'session', csrf: 'same-origin' },
   { method: 'POST', path: '/api/cognitive/claims/:atomId/forget', auth: 'session', csrf: 'same-origin' },
-  { method: 'POST', path: '/api/cognitive/distill', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/members', auth: 'session', csrf: 'none' },
   { method: 'DELETE', path: '/api/cognitive/members', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/health', auth: 'session', csrf: 'none' },
 ] satisfies StudioRouteSpec[]);
+
+export const RECALL_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
+  { method: 'POST', path: '/api/cognitive/recall-sandbox', auth: 'session', csrf: 'same-origin' },
+] satisfies StudioRouteSpec[]);
+
+export const DISTILL_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
+  { method: 'POST', path: '/api/cognitive/distill', auth: 'session', csrf: 'same-origin' },
+] satisfies StudioRouteSpec[]);
+
+export const COGNITIVE_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
+  ...LEDGER_ROUTES, ...RECALL_ROUTES, ...DISTILL_ROUTES,
+]);
 
 const CORE_BLOCK_KEY_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const CLAMP = (value: unknown, min: number, max: number, fallback: number): number => {
@@ -115,15 +125,17 @@ function coreBlockFromRow(row: Record<string, unknown>): CoreBlock {
   };
 }
 
-export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
+export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes = COGNITIVE_ROUTES): StudioApi {
   const { db } = options;
   if (!options.cognitive) return { routes: [], handle: async () => error(503, 'cognitive service unavailable') };
   const cognitive = options.cognitive;
   const privacy = cognitive.privacy;
   const recall = options.recall;
-  const routes = COGNITIVE_ROUTES.filter((route) =>
-    (route.path !== '/api/cognitive/recall-sandbox' || Boolean(recall)) &&
-    (route.path !== '/api/cognitive/distill' || Boolean(options.distiller)));
+  const routes = [
+    ...LEDGER_ROUTES,
+    ...(recall ? RECALL_ROUTES : []),
+    ...(options.distiller ? DISTILL_ROUTES : []),
+  ].filter((route) => declaredRoutes.includes(route));
 
   function graphPayload(request: StudioApiRequest): StudioApiResponse {
     const scopeKey = text(request.query?.scopeKey);

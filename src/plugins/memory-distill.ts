@@ -3,8 +3,10 @@ import { createDistiller, pruneDistilledUtterances } from '../ledger/distiller.t
 import { createReconciliation } from '../ledger/reconciliation.ts';
 import { registerMemoryDistillCommand } from '../engine/memory-command.ts';
 import { pluginLogger } from '../plugin-kit.ts';
+import { DISTILL_ROUTES } from '../studio/cognitive-api.ts';
 import { registerMemoryStudio } from '../studio/memory-registration.ts';
 
+export { DISTILL_ROUTES as studioRoutes };
 export const name = 'memory-distill';
 export const inject = ['storage', 'cognitive', 'llm', 'pipeline'];
 
@@ -58,7 +60,7 @@ export function apply(ctx: Context, config: MemoryDistillConfig = {}): void {
   };
   ctx.provide('distiller', service);
   registerMemoryDistillCommand(ctx);
-  ctx.inject(['webui'], (child) => registerMemoryStudio(child, 'memory-distill'));
+  ctx.inject(['webui'], (child) => registerMemoryStudio(child, name, DISTILL_ROUTES));
 
   async function scan(): Promise<void> {
     if (scanning || signal.aborted) return;

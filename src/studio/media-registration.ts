@@ -1,9 +1,18 @@
 import fs from 'node:fs';
 import type { Context } from '../contracts.ts';
+import type { ReservedApiRoute } from '../plugins/webui/http-utils.ts';
 import { createMediaApi, MEDIA_ROUTES } from './media-api.ts';
 
 export const name = 'media-studio';
 export const inject = ['storage', 'media', 'webui'];
+export const studioRoutes: readonly Omit<ReservedApiRoute, 'owner'>[] = MEDIA_ROUTES.map(({
+  method, path, bodyLimit, streamUpload,
+}) => ({
+  method,
+  path,
+  maxBodyBytes: bodyLimit,
+  uploadContentTypes: streamUpload ? ['application/zip', 'application/octet-stream'] : undefined,
+}));
 
 export function apply(ctx: Context): void {
   ctx.webui.registerPage({ pluginName: name, title: '媒体与表情包', group: 'cognitive', view: 'media' });

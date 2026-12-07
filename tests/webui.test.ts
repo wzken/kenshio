@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context } from '../src/contracts.ts';
 import { createKernel } from '../src/kernel.ts';
-import { STUDIO_API_ROUTES } from '../src/runtime-profile.ts';
+import { composeStudioApiRoutes } from '../src/runtime-profile.ts';
 import * as llmRouterPlugin from '../src/plugins/llm-router/index.ts';
 import * as approvalPlugin from '../src/plugins/approval/index.ts';
 import * as lifecyclePlugin from '../src/plugins/lifecycle.ts';
@@ -92,10 +92,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       password: opts.password ?? 'test-pass-123',
       authDisabled: opts.authDisabled,
       trustedHosts: opts.trustedHosts,
-      reservedApiRoutes: [
-        ...STUDIO_API_ROUTES,
-        ...llmRouterPlugin.studioRoutes.map((route) => ({ ...route, owner: llmRouterPlugin })),
-      ],
+      reservedApiRoutes: composeStudioApiRoutes([approvalPlugin, llmRouterPlugin, memoryLedgerPlugin, mediaStudioPlugin]),
       onListening: (p) => {
         port = p;
       },
@@ -1236,6 +1233,9 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const afterDisable = await fetch(`${baseUrl}/api/ext/sample-ext/hello/world`, { headers });
     expect(afterDisable.status).toBe(404);
     const pageAfterDisable = await fetch(`${baseUrl}${extUrl}`);
+    expect(pageAfterDisable.status).toBe(404);
+  });
+
   it('preserves a masked proxy on saves from either settings endpoint and allows explicit replacement or deletion', async () => {
     const privateProxy = 'http://fixture-user:fixture-pass@proxy.example.test:8080';
     const { baseUrl, tempRoot } = await setupWebui({ password: 'pw', systemJson: { httpProxy: privateProxy } });
@@ -1262,9 +1262,6 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       expect((await response.json()).settings.httpProxy).toBe(proxy);
       expect(JSON.parse(fs.readFileSync(file, 'utf8')).httpProxy).toBe(proxy);
     }
-  });
-
-    expect(pageAfterDisable.status).toBe(404);
   });
 
   it('reads and updates admins.json and system.json through WebUI API', async () => {

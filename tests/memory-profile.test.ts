@@ -5,8 +5,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Context } from '../src/contracts.ts';
 import { createKernel } from '../src/kernel.ts';
 import { defaultMemoryProfile, type MemoryProfileEntry } from '../src/memory-profile.ts';
+import { studioRoutes as ledgerRoutes } from '../src/plugins/memory-ledger.ts';
+import { studioRoutes as recallRoutes } from '../src/plugins/memory-recall.ts';
+import { studioRoutes as distillRoutes } from '../src/plugins/memory-distill.ts';
 import * as memoryRecentPlugin from '../src/plugins/memory-recent.ts';
-import { memoryStudioRouteOwner } from '../src/studio/memory-registration.ts';
+import { COGNITIVE_ROUTES } from '../src/studio/cognitive-api.ts';
 import { createWorkingMemoryAssembler } from '../src/ledger/working-memory.ts';
 import { createRecentHistoryService } from '../src/ledger/recent-history.ts';
 import { createFakeLlm, groupEvent } from './engine/live-harness.ts';
@@ -50,6 +53,17 @@ afterEach(async () => {
 });
 
 describe('memory capability profiles', () => {
+  it('assigns each cognitive Studio route to exactly one memory plugin', () => {
+    const key = ({ method, path }: (typeof COGNITIVE_ROUTES)[number]) => `${method} ${path}`;
+    const declared = [...ledgerRoutes, ...recallRoutes, ...distillRoutes].map(key);
+    expect(new Set(declared).size).toBe(declared.length);
+    expect(declared.sort()).toEqual(COGNITIVE_ROUTES.map(key).sort());
+    expect(ledgerRoutes.map(key)).toContain('GET /api/cognitive/scopes');
+    expect(recallRoutes.map(key)).toEqual(['POST /api/cognitive/recall-sandbox']);
+    expect(distillRoutes.map(key)).toEqual(['POST /api/cognitive/distill']);
+    expect(memoryRecentPlugin).not.toHaveProperty('studioRoutes');
+  });
+
   it('starts the default kernel with all memory services and tools', async () => {
     const ctx = await start();
     for (const service of ['cognitive', 'recentHistory', 'workingMemory', 'recall', 'distiller'] as const) {
@@ -58,8 +72,6 @@ describe('memory capability profiles', () => {
     expect(ctx.pipeline.listTools().map((tool) => tool.name)).toEqual(expect.arrayContaining(['memory_save', 'memory_recall', 'memory_supersede']));
     expect(ctx.cognitive.personas.getDefault()).toBeDefined();
     expect(defaultMemoryProfile().some(({ plugin }) => plugin === memoryRecentPlugin)).toBe(true);
-    expect(memoryStudioRouteOwner('/api/cognitive/recall-sandbox')).toBe('memory-recall');
-    expect(memoryStudioRouteOwner('/api/cognitive/distill')).toBe('memory-distill');
     const { llm, send } = scriptChat(ctx);
     await send('我长期喜欢拿铁咖啡');
     llm.controller.reply = JSON.stringify({ claims: [{ ref: 'new:1', content: '用户长期喜欢拿铁咖啡', subjectKey: 'u1:drink', category: 'preference', confidence: 0.95 }] });

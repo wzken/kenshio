@@ -1,9 +1,6 @@
 import type { Context, PluginConfigSchema } from './contracts.ts';
 import { describeProfilePlugins, isProfilePluginActive, mountPluginProfile, type MountedProfilePlugins, type PluginProfileEntry, type ReadSavedPluginConfig } from './plugin-profile.ts';
 import * as webui from './plugins/webui/index.ts';
-import * as approval from './plugins/approval/index.ts';
-import { APPROVAL_ROUTES } from './plugins/approval/http-routes.ts';
-import { JOB_ROUTES } from './plugins/jobs/http-routes.ts';
 import type { WebuiPluginConfig } from './plugins/webui/index.ts';
 import type { ReservedApiRoute } from './plugins/webui/http-utils.ts';
 import * as pluginManager from './plugins/webui/plugin-manager.ts';
@@ -26,52 +23,25 @@ import * as proactiveRuntime from './plugins/proactive-runtime.ts';
 import * as maintenanceRuntime from './plugins/maintenance-runtime.ts';
 import * as adapterLifecycleRuntime from './plugins/adapter-lifecycle.ts';
 import * as mediaStudio from './studio/media-registration.ts';
-import { COGNITIVE_ROUTES } from './studio/cognitive-api.ts';
-import { FLOW_ROUTES } from './studio/flow-api.ts';
-import { MEDIA_ROUTES } from './studio/media-api.ts';
-import { memoryStudioRouteOwner } from './studio/memory-registration.ts';
-import { PROACTIVE_ROUTES } from './studio/proactive-api.ts';
-import * as memoryLedger from './plugins/memory-ledger.ts';
-import * as memoryRecall from './plugins/memory-recall.ts';
-import * as memoryDistill from './plugins/memory-distill.ts';
 import * as chatConfig from './plugins/chat-config/index.ts';
 import * as userPluginLoader from './plugins/user-plugin-loader.ts';
 
 export type RuntimeProfileEntry = PluginProfileEntry;
 
-const memoryStudioOwners = {
-  'memory-ledger': memoryLedger,
-  'memory-recall': memoryRecall,
-  'memory-distill': memoryDistill,
-};
-
-export const STUDIO_API_ROUTES = [
-  ...COGNITIVE_ROUTES.map(({ method, path }) => ({ method, path, owner: memoryStudioOwners[memoryStudioRouteOwner(path)] })),
-  ...FLOW_ROUTES.map(({ method, path }) => ({ method, path, owner: turnRuntime })),
-  ...PROACTIVE_ROUTES.map(({ method, path }) => ({ method, path, owner: proactiveRuntime })),
-  ...adapterLifecycleRuntime.TELEGRAM_CONTROL_ROUTES.map((route) => ({ ...route, owner: adapterLifecycleRuntime })),
-  ...APPROVAL_ROUTES.map((route) => ({ ...route, owner: approval })),
-  ...JOB_ROUTES.map((route) => ({ ...route, owner: jobsRuntime })),
-  ...MEDIA_ROUTES.map(({ method, path, streamUpload, bodyLimit }) => ({
-    method, path, owner: mediaStudio, maxBodyBytes: bodyLimit,
-    uploadContentTypes: streamUpload ? ['application/zip', 'application/octet-stream'] : undefined,
-  })),
-] satisfies NonNullable<WebuiPluginConfig['reservedApiRoutes']>;
-
-function composeStudioApiRoutes(entries: readonly PluginProfileEntry[]): readonly ReservedApiRoute[] {
-  const routes: ReservedApiRoute[] = [...STUDIO_API_ROUTES];
-  const keys = new Set(routes.map(({ method, path }) => `${method} ${path}`));
-  for (const { plugin } of entries) {
+export function composeStudioApiRoutes(plugins: readonly PluginProfileEntry['plugin'][]): readonly ReservedApiRoute[] {
+  const routes: ReservedApiRoute[] = [];
+  const keys = new Set<string>();
+  for (const plugin of plugins) {
     if (!plugin.studioRoutes?.length) continue;
     if (typeof plugin !== 'object' || typeof plugin.apply !== 'function') {
       throw new Error(`Studio routes require an object plugin with apply: ${plugin.name}`);
     }
-    for (const route of plugin.studioRoutes) {
-      const method = route.method.toUpperCase();
-      const key = `${method} ${route.path}`;
+    for (const { method: declaredMethod, path, maxBodyBytes, uploadContentTypes, ignoreBody, bodyError } of plugin.studioRoutes) {
+      const method = declaredMethod.toUpperCase();
+      const key = `${method} ${path}`;
       if (keys.has(key)) throw new Error(`Duplicate Studio API route: ${key}`);
       keys.add(key);
-      routes.push({ ...route, method, owner: plugin });
+      routes.push({ method, path, maxBodyBytes, uploadContentTypes, ignoreBody, bodyError, owner: plugin });
     }
   }
   return routes;
@@ -183,7 +153,7 @@ export async function mountRuntimeProfile(
       return { ...entry, config: { ...entry.config as PluginManagerConfig, corePlugins: metas } };
     }
     if (entry.plugin === webui) {
-      return { ...entry, config: { ...entry.config as WebuiPluginConfig, reservedApiRoutes: composeStudioApiRoutes(coreProfile) } };
+      return { ...entry, config: { ...entry.config as WebuiPluginConfig, reservedApiRoutes: composeStudioApiRoutes(coreProfile.map(({ plugin }) => plugin)) } };
     }
     return entry;
   });
