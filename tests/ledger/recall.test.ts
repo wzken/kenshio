@@ -69,6 +69,40 @@ describe('WM-03 本地四路同源召回', () => {
     return seq;
   }
 
+  it('abstains on a weak vector and the current indexed question only for automatic recall', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'current-question', '我的望远镜放到哪里了？');
+    seedIndexed(db, 'unrelated', '你知道电冰箱在哪里');
+    const seq = seedAtom(db, { id: 'orthogonal', content: '台风新闻' });
+    insertVector(db, 'vec_atoms_hot', seq, [0, 1, 0, 0]);
+    const query = { scopeKey: SCOPE, viewer: groupViewer(), text: '我的望远镜在哪里？', embedding: new Float32Array([1, 0, 0, 0]) } as const;
+    expect(recall.recall({ ...query, automatic: { inboundAtomIds: ['current-question'] } }).hits).toEqual([]);
+    expect(recall.recall(query).hits.map((hit) => hit.atomId)).toEqual(expect.arrayContaining(['current-question', 'orthogonal']));
+  });
+
+  it('seeds graph candidates from both vector tiers, dampens hubs and reserves a graph-only result', () => {
+    const { db, recall } = setup();
+    for (let i = 0; i < 8; i += 1) seedIndexed(db, `fts${i}`, `望远镜 fts${i}`);
+    const hot = seedAtom(db, { id: 'hot-seed' });
+    const cold = seedAtom(db, { id: 'cold-seed' });
+    insertVector(db, 'vec_atoms_hot', hot, [1, 0, 0, 0]);
+    insertVector(db, 'vec_atoms_cold', cold, [1, 0, 0, 0]);
+    for (const id of ['hub', 'hot-leaf', 'cold-leaf', 'leaf1', 'leaf2', 'leaf3', 'leaf4']) seedAtom(db, { id });
+    const relate = db.prepare("INSERT INTO links (src_id, dst_id, relation, scope_key, visibility, created_at) VALUES (?, ?, 'RELATES', ?, 'group_shared', ?)");
+    for (const leaf of ['leaf1', 'leaf2', 'leaf3', 'leaf4']) relate.run('hub', leaf, SCOPE, NOW);
+    relate.run('hot-seed', 'hub', SCOPE, NOW);
+    relate.run('hot-seed', 'hot-leaf', SCOPE, NOW);
+    relate.run('cold-seed', 'cold-leaf', SCOPE, NOW);
+    const query = { scopeKey: SCOPE, viewer: groupViewer(), text: '望远镜', embedding: new Float32Array([1, 0, 0, 0]) } as const;
+    const all = recall.recall({ ...query, limit: 20, charBudget: 8000 });
+    const find = (id: string) => all.hits.find((hit) => hit.atomId === id);
+    expect(find('hot-leaf')?.paths).toEqual(['graph']);
+    expect(find('cold-leaf')?.paths).toEqual(['graph']);
+    expect(find('hub')?.graphStrength).toBeLessThan(find('hot-leaf')!.graphStrength!);
+    expect(recall.recall({ ...query, limit: 6 }).hits.some((hit) => hit.paths.length === 1 && hit.paths[0] === 'graph')).toBe(true);
+    expect(recall.recall({ ...query, limit: 5 }).hits.some((hit) => hit.paths.length === 1 && hit.paths[0] === 'graph')).toBe(false);
+  });
+
   it('WM-03: FTS 路命中并返回完整五路 recallDebug 漏斗', () => {
     const { db, recall } = setup();
     seedIndexed(db, 'u-fts', '周末去登山看日出');

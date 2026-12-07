@@ -238,8 +238,12 @@ export function createWorkingMemoryAssembler(
       const tags = memeDigest.topTags.length > 0 ? memeDigest.topTags.join('、') : '暂无标签';
       lines.push(`表情包：当前可用 ${memeDigest.total} 张，常见标签：${tags}`);
     }
-    if (SAFE_SCOPE_KEY_RE.test(input.viewer.scopeKey) && PERSONA_SELF_SCOPE_RE.test(`persona:${input.personaId}`)) {
-      const memories = personas.listSelfMemories(input.personaId, 4);
+    if (!input.skipAutomaticRecall && SAFE_SCOPE_KEY_RE.test(input.viewer.scopeKey)
+      && PERSONA_SELF_SCOPE_RE.test(`persona:${input.personaId}`)) {
+      const recent = personas.listSelfMemories(input.personaId, 4);
+      const matches = input.matchingPersonaSelfMemories ?? [];
+      const memories = [...new Map([...recent.slice(0, 1), ...matches, ...recent]
+        .map((memory) => [memory.id, memory])).values()].slice(0, 4);
       const blocks = personas.listSelfCoreBlocks(input.personaId, 4);
       if (memories.length > 0 || blocks.length > 0) {
         const selfMemory = {

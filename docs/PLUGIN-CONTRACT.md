@@ -252,7 +252,7 @@ ctx.pipeline.registerTool({
 | AtomRecord | interface | export interface AtomRecord { /** 全局单调递增序号（SQLite AUTOINCREMENT），同时是 FTS/vec 的 rowid。 */ seq: number; id: string; kind: AtomKind; scopeKey: ScopeKey; visibility |
 | ChatFinishReason | type | export type ChatFinishReason = \| 'stop' \| 'length' \| 'tool_calls' \| 'content_filter' \| 'unknown'; |
 | ChatMessage | interface | export interface ChatMessage { role: 'system' \| 'user' \| 'assistant' \| 'tool'; content: string \| ContentPart[]; toolCallId?: string; toolCalls?: ToolCall[]; /** |
-| ChatRequest | interface | export interface ChatRequest { model?: ModelSlotValue; task: ModelTaskRole; sessionId: string; /** * 调用方归因（`chat` / `proactive` / `ext-cron` / `ext-research` / |
+| ChatRequest | interface | export interface ChatRequest { /** Defaults to interactive. Background work yields to active interactive requests. */ priority?: LlmPriority; model?: ModelSlotV |
 | ChatResult | interface | export interface ChatResult { text: string; reasoning?: string; toolCalls?: ToolCall[]; /** 各协议归一化后的停止原因；`length` 时 toolCalls 已被驱动剥离。 */ finishReason?: ChatFini |
 | ChatType | type | export type ChatType = 'group' \| 'private'; |
 | ClaimInput | interface | export interface ClaimInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; personaId?: string; content: string; /** 更替匹配的实体键（如 `user:u1:favorite-dri |
@@ -292,7 +292,7 @@ ctx.pipeline.registerTool({
 | JsonSchema | type | export type JsonSchema = Record<string, unknown>; |
 | JudgeAnswer | type | export type JudgeAnswer = \| { kind: 'choice'; choice: string; confidence: number; probabilities?: Record<string, number> } \| { kind: 'boolean'; probability: num |
 | JudgeQuestion | type | export type JudgeQuestion = \| { kind: 'choice'; instruction: string; criteria: Record<string, string> } \| { kind: 'boolean'; instruction: string } \| { kind: 'sc |
-| JudgeRequest | interface | export interface JudgeRequest { questions: Record<string, JudgeQuestion>; state: unknown; model?: ModelSlotValue; signal?: AbortSignal; } |
+| JudgeRequest | interface | export interface JudgeRequest { priority?: LlmPriority; questions: Record<string, JudgeQuestion>; state: unknown; model?: ModelSlotValue; signal?: AbortSignal; |
 | LedgerScopeHealth | interface | export interface LedgerScopeHealth extends LedgerScopeOverview { generatedAt: number; kinds: readonly LedgerKindStat[]; pendingVectors: number; members: number; |
 | LedgerScopeOverview | interface | export interface LedgerScopeOverview { scopeKey: ScopeKey; activeClaims: number; totalAtoms: number; activeAtoms: number; coreBlocks: number; vectorizedAtoms: n |
 | LinkInput | interface | export interface LinkInput { srcId: string; dstId: string; relation: LinkRelation; scopeKey: ScopeKey; visibility: Visibility; weight?: number; evidence?: strin |

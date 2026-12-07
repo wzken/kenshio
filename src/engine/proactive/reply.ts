@@ -128,6 +128,7 @@ export function createProactiveReplyGenerator(
     try {
       const result = await options.llm.chat({
         task: 'chat',
+        priority: 'background',
         sessionId: scopeKey,
         callerId: 'proactive',
         ...(input.signal ? { signal: input.signal } : {}),

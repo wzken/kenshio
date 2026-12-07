@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as webchatPlugin from '../../plugins/ext-webchat/index.ts';
 import * as researchPlugin from '../../plugins/ext-research/index.ts';
 import type { TurnMeta } from '../../src/contracts.ts';
@@ -139,6 +139,48 @@ describe('LIVE v2 主线闭环', () => {
     expect(JSON.stringify(privateCall.messages)).toContain('我开始练习写短诗');
     expect(JSON.stringify(privateCall.messages)).not.toContain('青柠暗号');
     expect(personas.listSelfMemories('alpha').map((atom) => atom.content)).toEqual(['我开始练习写短诗']);
+  });
+
+  it('skips automatic embedding for plain greetings while an explicit recall still runs', async () => {
+    const h = await harness();
+    const recall = h.ctx.get('recall')!;
+    const personas = h.ctx.cognitive.personas;
+    const persona = personas.create({ id: 'greeting', name: 'greeting', body: '普通人格' });
+    personas.bindSession('qq:private:u1', persona.id);
+    personas.addSelfMemory(persona.id, { content: '我收藏有一枚猫眼石' });
+    const embed = vi.spyOn(recall, 'queryEmbedding');
+    const lookup = vi.spyOn(recall, 'recall');
+    await h.send(privateEvent({ text: '你好！', isAtBot: false, messageId: 'plain-greeting' }));
+    expect(embed).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
+    expect(String(h.llm.calls.at(-1)?.messages.at(-1)?.content)).not.toContain('猫眼石');
+    h.llm.controller.toolCallsQueue.push([{ id: 'recall-explicit', name: 'memory_recall', args: { query: '拿铁' } }]);
+    await h.send(privateEvent({ text: '早安', isAtBot: false, messageId: 'explicit-greeting' }));
+    expect(embed).toHaveBeenCalledTimes(1);
+    expect(embed).toHaveBeenCalledWith('拿铁', expect.any(AbortSignal));
+    expect(lookup).toHaveBeenCalledWith(expect.objectContaining({ text: '拿铁' }));
+    await h.send(privateEvent({ text: '在吗？', isAtBot: false, messageId: 'question-greeting' }));
+    expect(embed).toHaveBeenCalledWith('在吗？', expect.any(AbortSignal), undefined);
+    expect(lookup).toHaveBeenCalledWith(expect.objectContaining({ text: '在吗？', automatic: expect.any(Object) }));
+  });
+
+  it('keeps the latest persona self memory and surfaces older relevant experiences in S3', async () => {
+    const h = await harness({ vector: true });
+    const personas = h.ctx.cognitive.personas;
+    const persona = personas.create({ id: 'photo', name: 'photo', body: '摄影师' });
+    personas.bindSession('qq:private:u1', persona.id);
+    personas.addSelfMemory(persona.id, { content: '我常去五台山练习天文摄影' });
+    for (const topic of ['编织', '纸牌', '架子鼓', '斑点陶器']) personas.addSelfMemory(persona.id, { content: `我的新爱好是${topic}` });
+    await h.send(privateEvent({ text: '聊聊天文摄影', messageId: 'persona-relevant' }));
+    const relevant = String(h.llm.calls.at(-1)?.messages.at(-1)?.content);
+    expect(relevant).toContain('我常去五台山练习天文摄影');
+    expect(relevant).toContain('我的新爱好是斑点陶器');
+    expect(relevant).not.toContain('我的新爱好是编织');
+    h.llm.controller.failEmbed = true;
+    await h.send(privateEvent({ text: '聊聊天文摄影', messageId: 'persona-fallback' }));
+    const fallback = String(h.llm.calls.at(-1)?.messages.at(-1)?.content);
+    expect(fallback).toContain('我的新爱好是编织');
+    expect(fallback).not.toContain('我常去五台山练习天文摄影');
   });
 
   it('LIVE-01d: 分段回复透传 segmentDelaysMs，标点保留且代码块不被拆散', async () => {

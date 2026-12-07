@@ -100,6 +100,17 @@ export interface TurnRunner {
   lastStablePrefix(scopeKey: ScopeKey): string | undefined;
 }
 
+const AUTOMATIC_RECALL_SMALL_TALK_RE = /^(?:你好(?:呀|啊)?|您好|早(?:安|上好)|晚上好|晚安|嗨|哈喽|在吗|谢谢(?:你)?|再见|拜拜|收到|好(?:的|呀|啊)?|嗯+|哦+|啊+|哈+|ok|hi|hey|hello|thanks|good (?:morning|evening|night)|lol|bye)[\s!。,.，~…]*$/iu;
+
+function suppressAutomaticRecall(impulse: UnifiedImpulse, event: UnifiedMessageEvent): boolean {
+  if (impulse.isAtBot || impulse.isReplyToBot || impulse.mentionsAll || event.mentionsAll || impulse.quoted || event.replyToId
+    || impulse.images?.length || impulse.enrichedText || event.forwardIds?.length || event.audios?.length
+    || event.files?.length || event.segments?.some((part) => ['at', 'mention', 'reply'].includes(part.type))) return false;
+  const text = impulse.text.normalize('NFKC').trim();
+  if (/[?@]/.test(text)) return false;
+  return !text || /^[\p{P}\p{S}\p{M}\s\u200D]+$/u.test(text) || AUTOMATIC_RECALL_SMALL_TALK_RE.test(text);
+}
+
 interface TurnBatchEntry {
   impulse: UnifiedImpulse;
   event: UnifiedMessageEvent;
@@ -1039,7 +1050,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       // 上下文钩子需要看到本轮真实工具清单，才能只在搜索工具实际入选时注入分工提示。
       await dispatchParallel('bot/prepare-context', req, signal);
       if (abortTurn()) return;
-      const queryEmbedding = await recall?.queryEmbedding?.(impulse.text, signal, config.recallEmbedTimeoutMs);
+      const skipAutomaticRecall = suppressAutomaticRecall(impulse, event);
+      const automaticRecall = skipAutomaticRecall ? undefined : recall;
+      const queryEmbedding = await automaticRecall?.queryEmbedding?.(impulse.text, signal, config.recallEmbedTimeoutMs);
       if (abortTurn()) return;
       const recallQuery = {
         scopeKey,
@@ -1047,9 +1060,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         personaContext,
         text: impulse.text,
         limit: 8,
+        automatic: { inboundAtomIds: [...seenEntries.map((entry) => entry.impulse.id), impulse.id] },
         ...(queryEmbedding ? { embedding: queryEmbedding } : {}),
       };
-      const recalled = recall ? await (recall.recallAsync?.(recallQuery, signal) ?? recall.recall(recallQuery)) : undefined;
+      const recalled = automaticRecall
+        ? await (automaticRecall.recallAsync?.(recallQuery, signal) ?? automaticRecall.recall(recallQuery))
+        : undefined;
       if (abortTurn()) return;
       recallDebug = recalled?.debug;
       let modelContextWindow: number | undefined;
@@ -1101,6 +1117,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           ...(event.groupName ? { groupName: event.groupName } : {}),
         },
         autoMemory,
+        skipAutomaticRecall,
+        matchingPersonaSelfMemories: automaticRecall?.recallPersonaSelf?.(personaId, recallQuery),
         nativeTools,
         ...(memeDigest ? { memeDigest } : {}),
         ...(turnConfig.segment4 ? { segment4: turnConfig.segment4 } : {}),

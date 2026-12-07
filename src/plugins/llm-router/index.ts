@@ -43,6 +43,7 @@ import {
   runEmbedRequest,
   type BuiltinEmbedderProvider,
 } from './embed.ts';
+import { createChatPriorityGate } from './priority-gate.ts';
 import { isDecisionModel, callDecisionModel } from './decisions-driver.ts';
 import { buildJudgePrompt, parseJudgeResponse } from './judge.ts';
 import { discoverFromSource } from './models/discovery.ts';
@@ -173,6 +174,7 @@ export interface LlmRouterConfig {
 
 export class LlmRouterService extends Service implements LlmService {
   private readonly ownerCtx: Context;
+  private readonly runWithPriority = createChatPriorityGate();
   private readonly log: PluginLogger;
   private readonly dataDir?: string;
   private retryCount = 2;
@@ -653,7 +655,7 @@ export class LlmRouterService extends Service implements LlmService {
   }
 
   chat(req: ChatRequest): Promise<ChatResult> {
-    return this.runChatWithFallback(req, {});
+    return this.runWithPriority(req, () => this.runChatWithFallback(req, {}));
   }
 
   resolveModelInfo(task: ChatRequest['task'], model?: string): ModelInfo {
@@ -679,7 +681,11 @@ export class LlmRouterService extends Service implements LlmService {
     };
   }
 
-  async judge(req: JudgeRequest): Promise<Record<string, JudgeAnswer>> {
+  judge(req: JudgeRequest): Promise<Record<string, JudgeAnswer>> {
+    return this.runWithPriority(req, () => this.runJudge(req));
+  }
+
+  private async runJudge(req: JudgeRequest): Promise<Record<string, JudgeAnswer>> {
     this.syncConfigFromDisk();
     const { uids, roleConfig } = this.resolveChatCandidates('judge', req.model?.uid);
     if (uids.length === 0) throw new NoModelConfiguredError('judge');

@@ -146,7 +146,7 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
           const pair: [Source[], Source[]] = [sources(current), sources(other)];
           if (pair.every((items) => items.length > 0)) {
             calls++;
-            const response = await raceWithSignal(llm.chat({ task: 'distill', sessionId: `reconciliation:${seed.scope_key}`,
+            const response = await raceWithSignal(llm.chat({ task: 'distill', priority: 'background', sessionId: `reconciliation:${seed.scope_key}`,
               callerId: 'distill', model: options.model, signal,
               messages: [{ role: 'system', content: SYSTEM_PROMPT }, { role: 'user', content: JSON.stringify([current, other].map((claim, i) => ({ id: claim.id, content: claim.content, createdAt: claim.created_at, sources: pair[i] }))) }] }), signal);
             signal?.throwIfAborted();

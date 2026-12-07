@@ -233,7 +233,7 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(system).toContain('连接确认');
     expect(system).toContain('claims 必须返回空数组 []');
     const userPrompt = String(llm.calls[0]!.messages[1]!.content);
-    expect(userPrompt).toContain(`[${valuable}] 2026-01-01 [用户] 用户长期偏好喝无糖拿铁`);
+    expect(userPrompt).toContain(`[${valuable}] [时间锚定：2026-01-01] [用户] 用户长期偏好喝无糖拿铁`);
     expect(userPrompt).not.toContain('你好');
     expect(userPrompt).not.toContain('[1] 1');
   });
@@ -263,8 +263,8 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(system).toContain('绝不从 [Bot] 自身的主动搭话、客套回复或自问自答中提取用户事实');
     expect(system).toContain('必须按该条消息的时间锚定成 YYYY-MM-DD 绝对日期');
     const prompt = String(llm.calls[0]!.messages[1]!.content);
-    expect(prompt).toContain(`[${userSeq}] 2026-01-02 [用户] 昨天开始跟进 Kenshio 记忆迁移`);
-    expect(prompt).toContain(`[${botSeq}] 2026-01-03 [Bot] 好的，我会继续跟进这个项目`);
+    expect(prompt).toContain(`[${userSeq}] [时间锚定：2026-01-02] [用户] 昨天开始跟进 Kenshio 记忆迁移`);
+    expect(prompt).toContain(`[${botSeq}] [时间锚定：2026-01-03] [Bot] 好的，我会继续跟进这个项目`);
   });
 
   it('anchors Chinese relative time in the message timezone and keeps only unexpired temporary facts', async () => {
@@ -278,7 +278,7 @@ describe('WM-04 单一云端 Distiller', () => {
     const result = await distiller.distill(SCOPE as ScopeKey);
     expect(result.claims).toBe(1);
     const prompt = String(llm.calls[0]!.messages[1]!.content);
-    expect(prompt).toContain('2026-01-05 [用户]');
+    expect(prompt).toContain('[时间锚定：2026-01-05] [用户]');
     expect(prompt).toContain('2026-01-06在上海出差，2026-01-12至2026-01-18回来');
     expect(db.prepare("SELECT content, expires_at, is_active FROM atoms WHERE kind = 'claim'").all()).toEqual([{ content: '2026-01-06在上海出差', expires_at: expiresAt, is_active: 1 }]);
     setNow(expiresAt);
@@ -287,6 +287,20 @@ describe('WM-04 单一云端 Distiller', () => {
     expect((await distiller.distill(SCOPE as ScopeKey)).claims).toBe(1);
     expect(String(llm.calls[1]!.messages[1]!.content)).not.toContain('已有相关活跃事实');
     expect(db.prepare("SELECT content FROM atoms WHERE kind = 'claim' ORDER BY seq").all()).toEqual([{ content: '2026-01-06在上海出差' }, { content: '2026-01-08在上海出差' }]);
+  });
+
+  it('uses the evidence day for numeric offsets and weekdays and rejects ambiguous relative drafts', async () => {
+    const { db, llm, distiller } = setup({ timezone: 'UTC', dailyTokenBudget: 10_000 });
+    const first = seedUtterance(db, 'u-offset', '3天前整理了资料，2天后提交报告，下周五开会', Date.UTC(2026, 0, 2));
+    const next = seedUtterance(db, 'u-next', '报告需要补一份附件', Date.UTC(2026, 0, 3));
+    const draft = { ref: 'new:1', content: '3天前整理了资料，2天后提交报告，下周五开会', subjectKey: 'report', category: 'project_fact', confidence: 0.95, sourceSeqs: [first] };
+    llm.response = JSON.stringify({ claims: [draft,
+      { ...draft, ref: 'new:2', content: '2天后提交附件', subjectKey: 'attachment', sourceSeqs: [first, next] },
+    ] });
+    expect((await distiller.distill(SCOPE)).claims).toBe(1);
+    expect(llm.calls[0]!.messages[1]!.content).toContain('[时间锚定：2026-01-03]');
+    expect(db.prepare("SELECT content FROM atoms WHERE kind = 'claim'").pluck().all())
+      .toEqual(['2025-12-30整理了资料，2026-01-04提交报告，2026-01-09开会']);
   });
 
   it('WM-04: 低置信与规范化重复 claim 跳过写入，高价值事实正常落库', async () => {
@@ -798,9 +812,9 @@ describe('WM-04 单一云端 Distiller', () => {
     const result = await distiller.distill(SCOPE);
     expect(result).toMatchObject({ ok: true, processed: 3, claims: 3, relations: 0, supersedes: 0 });
     expect(llm.calls.map((call) => call.messages[1]?.content)).toEqual([
-      `[${shared}] 2026-01-01 [用户] 共享发言`,
-      `[${own}] 2026-01-01 [用户] 角色甲发言`,
-      `[${foreign}] 2026-01-01 [用户] 角色乙发言`,
+      `[${shared}] [时间锚定：2026-01-01] [用户] 共享发言`,
+      `[${own}] [时间锚定：2026-01-01] [用户] 角色甲发言`,
+      `[${foreign}] [时间锚定：2026-01-01] [用户] 角色乙发言`,
     ]);
     const claims = db.prepare("SELECT id, persona_id FROM atoms WHERE content = '蒸馏结果' ORDER BY seq").all() as Array<{ id: string; persona_id: string | null }>;
     expect(claims.map((claim) => claim.persona_id)).toEqual([null, 'a', 'b']);

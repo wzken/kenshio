@@ -87,7 +87,7 @@ async function call(
 ): Promise<string> {
   const res = await llm.chat({
     model,
-    task: 'distill', sessionId: 'persona-evolve', systemPrompt: system,
+    task: 'distill', priority: 'background', sessionId: 'persona-evolve', systemPrompt: system,
     messages: [{ role: 'user', content: user }],
     ...(signal ? { signal } : {}),
   });

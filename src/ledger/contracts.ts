@@ -521,6 +521,10 @@ export interface WorkingMemoryInput {
   current: CurrentStimulus;
   /** Segment 3 的尾部自动工作记忆（由 RecallService 产出）。 */
   autoMemory?: string;
+  /** 寒暄轮跳过 S3 角色自我记忆。 */
+  skipAutomaticRecall?: boolean;
+  /** 本轮按相关性匹配的当前角色经历，装配时与最新经历合并。 */
+  matchingPersonaSelfMemories?: readonly Pick<AtomRecord, 'id' | 'content'>[];
   /** 最近活跃交互条数，默认私聊 24、群聊 16。 */
   activeLimit?: number;
   /** 唤醒前旁听原文条数，默认私聊 8、群聊 10，实现钳制在 5–10。 */
@@ -600,6 +604,8 @@ export interface RecallQuery {
   embedding?: Float32Array;
   limit?: number;
   charBudget?: number;
+  /** 自动回忆排除当前批次原话并对弱匹配弃权。 */
+  automatic?: { inboundAtomIds: readonly string[] };
   /** 每路初始候选数（默认 30）。 */
   candidateLimit?: number;
 }
@@ -613,6 +619,7 @@ export interface RecallHit {
   enrichedText?: string;
   score: number;
   paths: readonly RecallPath[];
+  graphStrength?: number;
 }
 
 /** 单路漏斗：候选 → 隐私墙放行 → 排除失效 → 新命中。 */
@@ -651,6 +658,7 @@ export interface RecallService {
   recordAutoAccess?(atomIds: readonly string[]): void;
   recall(query: RecallQuery): RecallResult;
   recallAsync?(query: RecallQuery, signal: AbortSignal): Promise<RecallResult>;
+  recallPersonaSelf?(personaId: string, query: Pick<RecallQuery, 'text' | 'embedding' | 'viewer'>): Pick<AtomRecord, 'id' | 'content'>[];
   queryEmbedding?(text: string, signal: AbortSignal, timeoutMs?: number): Promise<Float32Array | undefined>;
 }
 

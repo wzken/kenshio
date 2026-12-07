@@ -1,5 +1,7 @@
 import type { Database } from 'better-sqlite3';
+import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
 import type {
+  AtomKind,
   PrivacyClause,
   PrivacyViewer,
   RecallDebug,
@@ -13,9 +15,17 @@ import type {
   ScopeKey,
   Visibility,
 } from '../contracts.ts';
-import { buildFtsQuery } from './indexes.ts';
-import { readVectorIndexMarker } from './indexes.ts';
+import { quoteFtsTerms } from './fts-tokenizer.ts';
+import { buildFtsQuery, readVectorIndexMarker, segmentForFts } from './indexes.ts';
 import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
+
+const DAY_MS = 86_400_000;
+const MIN_AUTOMATIC_COSINE = 0.35;
+export const MIN_GRAPH_RESERVE_STRENGTH = 0.35;
+const QUESTION_WORDS = new Set(['请问', '什么', '怎么', '如何', '多少', '哪', '哪里', '哪儿', '哪些', '哪个', '是否',
+  '知道', '记得', '想起', '告诉', '一下', '一下子', '现在', '目前', '我的', '你的', '记忆',
+  'a', 'am', 'an', 'and', 'are', 'can', 'could', 'do', 'did', 'i', 'is', 'me', 'my', 'of', 'please', 'tell',
+  'the', 'to', 'was', 'what', 'when', 'where', 'which', 'who', 'will', 'would', 'you', 'your']);
 
 /**
  * 本地召回：FTS5 + 热/冷 vec0 + 加权双跳 RELATES + 别名扩展，RRF 融合与 MMR 去冗余。
@@ -25,6 +35,9 @@ import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
 interface AtomRow {
   seq: number;
   id: string;
+  kind: AtomKind;
+  access_count: number;
+  confidence: number | null;
   scope_key: string;
   visibility: Visibility;
   content: string;
@@ -36,7 +49,6 @@ interface AtomRow {
 
 interface PathResult {
   path: RecallPath;
-  ids: number[];
   rows: AtomRow[];
   candidates: number;
   allowed: number;
@@ -55,8 +67,24 @@ interface ScoredAtom {
   row: AtomRow;
 }
 
+function lexicalTokens(text: string): string[] {
+  return segmentForFts(text).split(' ').filter((token) => token && !QUESTION_WORDS.has(token));
+}
+
+function scoreMultiplier(entry: ScoredAtom, now: number): number {
+  const { row, paths } = entry;
+  const kind = { claim: 1.15, directive: 1.05, utterance: 0.85 }[row.kind];
+  const layer = paths.has('hot') ? 1.05 : paths.has('cold') ? 0.9 : 1;
+  const visibility = row.visibility === 'public' ? 0.85 : 1;
+  const ageDays = Math.max(0, (now - row.created_at) / DAY_MS);
+  const freshness = 0.95 + 0.1 * Math.exp(-ageDays / 45);
+  const access = 1 + 0.06 * Math.min(1, Math.log1p(row.access_count) / Math.log(21));
+  const confidence = row.confidence === null ? 1 : 0.95 + 0.1 * Math.max(0, Math.min(1, row.confidence));
+  return Math.max(0.75, Math.min(1.35, kind * layer * visibility * freshness * access * confidence));
+}
+
 function diversify(ordered: Array<[number, ScoredAtom]>, limit: number): Array<[number, ScoredAtom]> {
-  if (ordered.length < 2) return ordered;
+  if (ordered.length < 2) return ordered.slice(0, limit);
   const maxScore = Math.max(Number.EPSILON, ordered[0]![1].score);
   const remaining = ordered.map((entry) => ({
     entry,
@@ -108,7 +136,13 @@ function uniqueNumbers(values: readonly number[]): number[] {
   return out;
 }
 
-function toHit(row: AtomRow, score: number, paths: RecallPath[]): RecallHit {
+export function keepGraphRecallHit<T>(ranked: readonly T[], reserve: T | undefined, limit: number): T[] {
+  const hits = ranked.slice(0, limit);
+  if (limit >= 6 && reserve && !hits.includes(reserve)) hits.splice(limit - 1, 1, reserve);
+  return hits;
+}
+
+function toHit(row: AtomRow, score: number, paths: RecallPath[], graphStrength: number | undefined): RecallHit {
   return {
     seq: row.seq,
     atomId: row.id,
@@ -118,6 +152,7 @@ function toHit(row: AtomRow, score: number, paths: RecallPath[]): RecallHit {
     ...(row.enriched_text ? { enrichedText: row.enriched_text } : {}),
     score,
     paths,
+    ...(graphStrength !== undefined ? { graphStrength } : {}),
   };
 }
 
@@ -222,7 +257,11 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     const rows = db
       .prepare(
         `SELECT a.seq, a.id, a.scope_key, a.visibility, a.content, a.enriched_text, a.is_active,
-                a.author_id, a.created_at
+                a.author_id, a.created_at, a.kind, a.access_count,
+                CASE WHEN json_valid(a.meta) THEN
+                  CASE WHEN json_type(a.meta, '$.confidence') IN ('integer', 'real')
+                    THEN json_extract(a.meta, '$.confidence') END
+                END AS confidence
          FROM atoms a WHERE a.seq IN (${placeholders(missing.length)}) AND ${clause.sql}`,
       )
       .all(...missing, ...clause.params) as AtomRow[];
@@ -255,7 +294,6 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     const kept = allowedRows.filter((row) => row.is_active === 1 && !cache.supersededIds.has(row.id));
     return {
       path,
-      ids: kept.map((row) => row.seq),
       rows: kept,
       candidates: ids.length,
       allowed: allowedRows.length,
@@ -302,8 +340,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     return { uids: matchedUids, aliases };
   }
 
-  function ftsSeqs(clause: PrivacyClause, text: string, limit: number): number[] {
-    const match = buildFtsQuery(text);
+  function ftsSeqs(clause: PrivacyClause, match: string, limit: number): number[] {
     if (!match || !tableExists(db, 'fts_atoms')) return [];
     const rows = db.prepare(
       `SELECT f.rowid AS seq FROM fts_atoms f
@@ -319,6 +356,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     embedding: Float32Array,
     limit: number,
     clause: PrivacyClause,
+    minCosine?: number,
   ): number[] {
     if (!tableExists(db, table) || embedding.length === 0) return [];
     // 维度/编码口径必须与建表、回填完全一致；不一致时宁可这一路 0 命中并告警，
@@ -344,13 +382,16 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     try {
       const rows = db
         .prepare(
-          `SELECT rowid FROM ${table}
+          `SELECT rowid, distance FROM ${table}
            WHERE embedding MATCH ? AND k = CAST(? AS INTEGER)
              AND rowid IN (SELECT a.seq FROM atoms a WHERE ${clause.sql})
            ORDER BY distance ASC`,
         )
-        .all(bytes, Math.min(4096, Math.max(limit * 3, 30)), ...clause.params) as Array<{ rowid: number | bigint }>;
-      return rows.map((row) => Number(row.rowid));
+        .all(bytes, Math.min(4096, Math.max(limit * 3, 30)), ...clause.params) as Array<{
+        rowid: number | bigint; distance: number | null;
+      }>;
+      return rows.filter(({ distance }) => distance !== null && Number.isFinite(distance) && (minCosine === undefined || 1 - distance >= minCosine))
+        .map((row) => Number(row.rowid));
     } catch (err) {
       warnOnce(
         `vector:${table}:query-failed`,
@@ -372,7 +413,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     edgeClause: PrivacyClause,
     limit: number,
   ): Map<number, number> {
-    const seedIds = [...new Set(seedRows.map((row) => row.id))].slice(0, 5);
+    const seedIds = [...new Set(seedRows.map((row) => row.id))];
     let frontier = new Map(seedIds.map((id) => [id, 1]));
     const visited = new Set(seedIds);
     const candidates = new Map<number, number>();
@@ -389,10 +430,28 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       ).all(...ids, ...ids, ...ids, ...visited, ...edgeClause.params, ...clause.params) as Array<{
         src_id: string; dst_id: string; weight: number; id: string; seq: number;
       }>;
+      if (rows.length === 0) break;
+      const destinations = [...new Set(rows.map((row) => row.id))];
+      const degrees = db.prepare(`
+        WITH endpoints AS (
+          SELECT l.src_id AS id, l.dst_id AS neighbor FROM links l
+          WHERE l.relation = 'RELATES' AND l.weight > 0
+            AND l.src_id IN (${placeholders(destinations.length)}) AND ${edgeClause.sql}
+          UNION ALL
+          SELECT l.dst_id AS id, l.src_id AS neighbor FROM links l
+          WHERE l.relation = 'RELATES' AND l.weight > 0
+            AND l.dst_id IN (${placeholders(destinations.length)}) AND ${edgeClause.sql}
+        )
+        SELECT endpoints.id, COUNT(DISTINCT a.id) AS degree FROM endpoints
+        JOIN atoms a ON a.id = endpoints.neighbor
+        WHERE ${clause.sql} AND a.is_active = 1 GROUP BY endpoints.id
+      `).all(...destinations, ...edgeClause.params, ...destinations, ...edgeClause.params, ...clause.params) as Array<{ id: string; degree: number }>;
+      const degreeById = new Map(degrees.map(({ id, degree }) => [id, degree]));
       const next = new Map<string, { seq: number; strength: number }>();
       for (const row of rows) {
         const parent = frontier.get(row.src_id) ?? frontier.get(row.dst_id) ?? 0;
-        const strength = parent * Math.min(1, row.weight) * (hop === 0 ? 1 : 0.5);
+        const damping = 1 / (1 + Math.log1p(degreeById.get(row.id) ?? 0));
+        const strength = parent * Math.min(1, row.weight) * damping * (hop === 0 ? 1 : 0.5);
         if (strength > (next.get(row.id)?.strength ?? 0)) next.set(row.id, { seq: row.seq, strength });
       }
       const ranked = [...next.entries()].sort((a, b) => b[1].strength - a[1].strength || a[1].seq - b[1].seq);
@@ -419,15 +478,43 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
   }
 
   return {
+    recallPersonaSelf(personaId, { text, embedding, viewer }) {
+      const scopeKey = `persona:${personaId}`;
+      if (!embedding || !PERSONA_SELF_SCOPE_RE.test(scopeKey) || privacy.recallScopes(viewer).length === 0) return [];
+      const clause: PrivacyClause = {
+        sql: `a.scope_key = ? AND a.persona_id = ? AND a.kind = 'claim' AND a.visibility = 'public' AND a.is_active = 1
+              AND (a.expires_at IS NULL OR a.expires_at > ?) AND NOT EXISTS (
+                SELECT 1 FROM links WHERE relation = 'SUPERSEDES' AND dst_id = a.id
+              )`,
+        params: [scopeKey, personaId, viewer.now ?? Date.now()],
+      };
+      const scores = new Map<number, number>();
+      const vectorLists = [
+        vectorSeqs('vec_atoms_hot', embedding, 8, clause, MIN_AUTOMATIC_COSINE),
+        vectorSeqs('vec_atoms_cold', embedding, 8, clause, MIN_AUTOMATIC_COSINE),
+      ];
+      for (const seqs of [ftsSeqs(clause, buildFtsQuery(text), 8), ...vectorLists]) {
+        seqs.forEach((seq, index) => scores.set(seq, (scores.get(seq) ?? 0) + 1 / (rrfK + index + 1)));
+      }
+      const seqs = [...scores].sort((a, b) => b[1] - a[1] || b[0] - a[0]).slice(0, 4).map(([seq]) => seq);
+      if (seqs.length === 0) return [];
+      const rows = db.prepare(`SELECT a.seq, a.id, a.content FROM atoms a
+        WHERE a.seq IN (${placeholders(seqs.length)}) AND ${clause.sql}`).all(...seqs, ...clause.params) as
+        Array<Pick<AtomRow, 'seq' | 'id' | 'content'>>;
+      const bySeq = new Map(rows.map((row) => [row.seq, { id: row.id, content: row.content }]));
+      return seqs.flatMap((seq) => bySeq.get(seq) ?? []);
+    },
     recall(query: RecallQuery): RecallResult {
       const startedAt = performance.now();
       const candidateLimit = Math.max(1, Math.floor(query.candidateLimit ?? defaultCandidateLimit));
       const viewer = { ...query.viewer, now: query.viewer.now ?? Date.now() };
       const scopes = privacy.recallScopes(viewer);
       const privacyClause = privacy.clause(viewer, 'a', { personaContext: query.personaContext });
+      const excluded = [...new Set(query.automatic?.inboundAtomIds ?? [])];
       const clause: PrivacyClause = {
-        sql: `(${privacyClause.sql}) AND (a.expires_at IS NULL OR a.expires_at > ?)`,
-        params: [...privacyClause.params, viewer.now],
+        sql: `(${privacyClause.sql}) AND (a.expires_at IS NULL OR a.expires_at > ?)
+              ${excluded.length > 0 ? `AND a.id NOT IN (${placeholders(excluded.length)})` : ''}`,
+        params: [...privacyClause.params, viewer.now, ...excluded],
       };
       const edgeClause = privacy.clause(viewer, 'l', { visibilityOnly: true });
       const expansion = loadAliasExpansion(viewer, scopes, query.text);
@@ -438,20 +525,24 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       };
       const paths: PathResult[] = [];
 
-      const ftsText = [query.text, ...expansion.aliases].filter((part) => part.trim()).join(' ');
+      const searchText = query.automatic ? lexicalTokens(query.text).join(' ') : query.text;
+      const ftsMatch = query.automatic
+        ? quoteFtsTerms([searchText, ...expansion.aliases.map(segmentForFts)].join(' '))
+        : buildFtsQuery([query.text, ...expansion.aliases].join(' '));
+      const minCosine = query.automatic ? MIN_AUTOMATIC_COSINE : undefined;
       const ftsStarted = performance.now();
-      const ftsSeq = ftsSeqs(clause, ftsText, candidateLimit);
+      const ftsSeq = ftsSeqs(clause, ftsMatch, candidateLimit);
       const ftsMs = performance.now() - ftsStarted;
 
       const hotStarted = performance.now();
       const hotSeq = query.embedding
-        ? vectorSeqs('vec_atoms_hot', query.embedding, candidateLimit, clause)
+        ? vectorSeqs('vec_atoms_hot', query.embedding, candidateLimit, clause, minCosine)
         : [];
       const hotMs = performance.now() - hotStarted;
 
       const coldStarted = performance.now();
       const coldSeq = query.embedding
-        ? vectorSeqs('vec_atoms_cold', query.embedding, candidateLimit, clause)
+        ? vectorSeqs('vec_atoms_cold', query.embedding, candidateLimit, clause, minCosine)
         : [];
       const coldMs = performance.now() - coldStarted;
 
@@ -464,7 +555,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       paths.push(pathResultFromCache('hot', hotSeq, cache, hotMs));
       paths.push(pathResultFromCache('cold', coldSeq, cache, coldMs));
 
-      const seedRows = [...paths[0]!.rows, ...paths[1]!.rows, ...paths[2]!.rows];
+      const seedRows = paths.flatMap((path) => path.rows.slice(0, 2));
       const graphStarted = performance.now();
       const graphStrengths = graphSeqs(seedRows, clause, edgeClause, candidateLimit);
       const graphSeq = [...graphStrengths.keys()];
@@ -473,7 +564,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       const aliasStarted = performance.now();
       const aliasSeq = [
         ...(expansion.aliases.length > 0
-          ? ftsSeqs(clause, expansion.aliases.join(' '), candidateLimit)
+          ? ftsSeqs(clause, buildFtsQuery(expansion.aliases.join(' ')), candidateLimit)
           : []),
         ...aliasAuthorSeqs(expansion, clause, candidateLimit),
       ];
@@ -507,19 +598,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
         addedByPath.set(result.path, added);
       }
 
-      // 平滑时间新近度：仅做温和加成，不压制高相关长期核心事实。
-      if (scores.size > 1) {
-        const stamps = [...scores.values()].map((entry) => entry.row.created_at).filter((value) => value > 0);
-        if (stamps.length > 1) {
-          const newest = Math.max(...stamps);
-          const oldest = Math.min(...stamps);
-          const span = Math.max(1, newest - oldest);
-          for (const entry of scores.values()) {
-            const freshness = entry.row.created_at > 0 ? (entry.row.created_at - oldest) / span : 0.5;
-            entry.score *= 1 + 0.12 * freshness;
-          }
-        }
-      }
+      for (const entry of scores.values()) entry.score *= scoreMultiplier(entry, viewer.now);
 
       let ordered = [...scores.entries()].sort(
         (a, b) => b[1].score - a[1].score || a[0] - b[0],
@@ -550,7 +629,9 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
         if (dropped.size > 0) ordered = ordered.filter(([seq]) => !dropped.has(seq));
       }
       const limit = Math.max(1, Math.floor(query.limit ?? 10));
-      const diversified = diversify(ordered, limit);
+      const reserve = ordered.find(([seq, entry]) => entry.paths.size === 1
+        && (graphStrengths.get(seq) ?? 0) >= MIN_GRAPH_RESERVE_STRENGTH);
+      const diversified = keepGraphRecallHit(diversify(ordered, limit), reserve, limit);
       const charBudget = Math.max(0, Math.floor(query.charBudget ?? 2000));
       const hits: RecallHit[] = [];
       let text = '';
@@ -562,12 +643,12 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
           truncated = true;
           if (hits.length === 0 && charBudget > 0) {
             text = line.slice(0, charBudget);
-            hits.push(toHit(entry.row, Number(entry.score.toFixed(6)), [...entry.paths]));
+            hits.push(toHit(entry.row, Number(entry.score.toFixed(6)), [...entry.paths], graphStrengths.get(seq)));
           }
           continue;
         }
         text = next;
-        hits.push(toHit(entry.row, Number(entry.score.toFixed(6)), [...entry.paths]));
+        hits.push(toHit(entry.row, Number(entry.score.toFixed(6)), [...entry.paths], graphStrengths.get(seq)));
       }
       if (ordered.length > hits.length) truncated = true;
 

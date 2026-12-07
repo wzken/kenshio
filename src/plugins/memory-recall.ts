@@ -6,7 +6,7 @@ import { queryEmbeddingForRecall } from '../engine/recall-embedding.ts';
 import { startAccessLifecycle } from '../ledger/access-lifecycle.ts';
 import { startEmbeddingBackfill } from '../ledger/embedding-backfill.ts';
 import { ensureVectorIndex, readVectorIndexMarker } from '../ledger/indexes.ts';
-import { createRecallService } from '../ledger/recall.ts';
+import { createRecallService, keepGraphRecallHit, MIN_GRAPH_RESERVE_STRENGTH } from '../ledger/recall.ts';
 import { createReranker } from '../runtime/rerank.ts';
 import { RECALL_ROUTES } from '../studio/cognitive-api.ts';
 import { registerMemoryStudio } from '../studio/memory-registration.ts';
@@ -98,7 +98,16 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
       const scoreById = new Map(candidates.map((hit, index) => [hit.atomId, scores.get(index)!]));
       const ordered = fresh.hits.filter((hit) => scoreById.has(hit.atomId)).sort((a, b) =>
         (scoreById.get(b.atomId) ?? -Infinity) - (scoreById.get(a.atomId) ?? -Infinity));
-      return selectHits(fresh, ordered, limit, budget);
+      const reserve = fresh.hits.find((hit) => hit.paths.length === 1 && hit.paths[0] === 'graph'
+        && (hit.graphStrength ?? 0) >= MIN_GRAPH_RESERVE_STRENGTH && scoreById.has(hit.atomId));
+      return selectHits(fresh, keepGraphRecallHit(ordered, reserve, limit), limit, budget);
+    },
+    recallPersonaSelf(personaId, query) {
+      controller.signal.throwIfAborted();
+      const { embedding } = query;
+      if (embedding && embeddingGenerations.has(embedding)
+        && embeddingGenerations.get(embedding) !== readVectorIndexMarker(db)?.generation) return [];
+      return local.recallPersonaSelf?.(personaId, query) ?? [];
     },
     async queryEmbedding(text, signal, timeoutMs = config.embedTimeoutMs) {
       const generation = readVectorIndexMarker(db)?.generation;

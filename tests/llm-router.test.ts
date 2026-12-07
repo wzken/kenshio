@@ -1928,7 +1928,7 @@ describe('P2.4 LLM error classification, retry policy and append-only reasoning 
           messages: [{ role: 'user', content: 'hi' }],
         }),
       ).rejects.toThrow(/caller cancelled/i);
-      expect(abortedModels).toEqual(['primary']);
+      expect(abortedModels).toEqual([]);
     } finally {
       await ctx.root.fiber.dispose();
     }

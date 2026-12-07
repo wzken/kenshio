@@ -519,7 +519,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       now: new Date(context.now).toISOString(),
     };
     const answers = await Promise.race([
-      options.llm.judge({ state, questions, signal: controller.signal }).catch(() => undefined),
+      options.llm.judge({ state, questions, priority: 'background', signal: controller.signal }).catch(() => undefined),
       deadline,
     ]).finally(() => {
       if (timer) clearTimeout(timer);

@@ -204,20 +204,26 @@ function messageDate(timestamp: number, timezone: string): string {
   return `${part('year')}-${part('month')}-${part('day')}`;
 }
 
-const RELATIVE_DATE_RE = /前天|昨天|昨日|今天|今日|明天|后天|上周|本周|这周|下周/g;
-const RELATIVE_OFFSETS: Record<string, number> = { 前天: -2, 昨天: -1, 昨日: -1, 今天: 0, 今日: 0, 明天: 1, 后天: 2, 上周: -7, 本周: 0, 这周: 0, 下周: 7 };
+const RELATIVE_DATE_RE = /([0-9]{1,4})天(前|后)|(?:上|本|这|下)(?:周|星期)([一二三四五六日天])?|前天|昨天|昨日|今天|今日|明天|后天/g;
+const RELATIVE_OFFSETS: Record<string, number> = { 前天: -2, 昨天: -1, 昨日: -1, 今天: 0, 今日: 0, 明天: 1, 后天: 2 };
+const WEEKDAY_OFFSETS: Record<string, number> = { 一: 0, 二: 1, 三: 2, 四: 3, 五: 4, 六: 5, 日: 6, 天: 6 };
 
 function resolveRelativeDates(content: string, date: string): string {
-  return content.replace(RELATIVE_DATE_RE, (word) => {
+  return content.replace(RELATIVE_DATE_RE, (word, days: string | undefined, direction: string | undefined, weekday: string | undefined) => {
     const anchor = new Date(`${date}T00:00:00Z`);
-    const offset = RELATIVE_OFFSETS[word]!;
-    if (word.endsWith('周')) {
-      anchor.setUTCDate(anchor.getUTCDate() - (anchor.getUTCDay() + 6) % 7 + offset);
+    if (days !== undefined) {
+      anchor.setUTCDate(anchor.getUTCDate() + Number(days) * (direction === '前' ? -1 : 1));
+      return anchor.toISOString().slice(0, 10);
+    }
+    if (word.includes('周') || word.includes('星期')) {
+      const weekOffset = word.startsWith('下') ? 7 : word.startsWith('上') ? -7 : 0;
+      anchor.setUTCDate(anchor.getUTCDate() - (anchor.getUTCDay() + 6) % 7 + weekOffset + (WEEKDAY_OFFSETS[weekday ?? ''] ?? 0));
       const start = anchor.toISOString().slice(0, 10);
+      if (weekday !== undefined) return start;
       anchor.setUTCDate(anchor.getUTCDate() + 6);
       return `${start}至${anchor.toISOString().slice(0, 10)}`;
     }
-    anchor.setUTCDate(anchor.getUTCDate() + offset);
+    anchor.setUTCDate(anchor.getUTCDate() + RELATIVE_OFFSETS[word]!);
     return anchor.toISOString().slice(0, 10);
   });
 }
@@ -226,7 +232,7 @@ function utterancePromptLine(row: UtteranceRow, timezone: string): string {
   const role = row.author_id ? '[用户]' : '[Bot]';
   const date = messageDate(row.created_at, timezone);
   const anchored = resolveRelativeDates(row.content, date);
-  return `[${row.seq}] ${date} ${role} ${row.content}${anchored === row.content ? '' : ` [时间锚定：${anchored}]`}`;
+  return `[${row.seq}] [时间锚定：${date}] ${role} ${row.content}${anchored === row.content ? '' : ` [相对日期换算：${anchored}]`}`;
 }
 
 function isObviousNoiseText(content: string): boolean {
@@ -603,6 +609,7 @@ export function createDistiller(options: DistillerOptions): Distiller {
       const candidates = existingClaims(scopeKey, visibility, personaId, meaningful, now);
       const request: ChatRequest = {
         task: 'distill',
+        priority: 'background',
         sessionId: `distill:${partitionKey}`,
         messages: [
           {

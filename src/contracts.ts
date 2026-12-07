@@ -472,7 +472,11 @@ export interface ChatMessage {
   reasoning?: string;
   name?: string;
 }
+type LlmPriority = 'interactive' | 'background';
+
 export interface ChatRequest {
+  /** Defaults to interactive. Background work yields to active interactive requests. */
+  priority?: LlmPriority;
   model?: ModelSlotValue;
   task: ModelTaskRole;
   sessionId: string;
@@ -528,6 +532,7 @@ export type JudgeAnswer =
   | { kind: 'boolean'; probability: number }
   | { kind: 'score'; score: number; confidence: number };
 export interface JudgeRequest {
+  priority?: LlmPriority;
   questions: Record<string, JudgeQuestion>;
   state: unknown;
   model?: ModelSlotValue;

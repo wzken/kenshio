@@ -16,6 +16,7 @@
 - `POST /api/models/embedding/rebuild` 通过召回插件提交重建。探测向量须来自当前文本模型且长度等于 `hotDim`。缺少回填服务时返回 503，无当前档位或探测期间切换模型或 `hotDim` 时返回 409，探测失败或模型及维度失配时返回 502。参见[向量回填契约](./ledger-privacy-recall.md)。
 - `LlmUsage.promptTokens` 是输入 Token，`cachedTokens` 是输入中的缓存子集，`completionTokens` 是输出 Token。不同供应商字段先归一到此结构。
 - 工具调用参数、缓存消息块、协议消息角色和流事件必须按各协议的 wire contract 序列化。
+- 聊天和判定的 `priority` 缺省为 `interactive`。后台请求全局串行，收到活动交互请求时最多让路十秒，仍需等待后台槽位。等待接受请求的中止信号。蒸馏、离线整合、主动思考及主动回复和风格学习走后台优先级。
 - 重试只能在尚未向调用方发出不可撤回的流式内容时进行；错误分类决定 retry、fallback 或 stop。
 
 ## 失败行为
