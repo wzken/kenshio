@@ -180,7 +180,7 @@ docker compose -f "$COMPOSE_FILE" logs --tail=80 bot
 | 浏览器访问 WebUI 返回 `403` | 通过局域网 IP / 域名访问但未配信任 Host | 在 `.env` 配置 `KENSHIO_WEBUI_TRUSTED_HOSTS=<IP或域名>`，再 `up -d --force-recreate bot` |
 | `--local-probe` 返回 `ready: false` | 内核 < 5.13、内核未启用 Landlock 或 Docker < 23 拦截系统调用 | 升级宿主内核/Docker，或切换 **Full 双容器版**（`docker-compose.full.yml`），或在 `.env` 设 `KENSHIO_LOCAL_SANDBOX=0` |
 | `full`/`standard` 构建下载 `bge-m3` 或 `pip`/`npm` 极慢 | 海外源网络受限 | 在 `.env` 启用 `APT_MIRROR`、`NPM_REGISTRY`、`PIP_INDEX_URL`、`KENSHIO_MODEL_MIRROR=https://hf-mirror.com`，或先改用 `docker-compose.slim.yml` |
-| OneBot (NapCat) 无法连接 `6199` | 未放行宿主端口或反向 WS 地址填错 | 确认防火墙放行 `${KENSHIO_ONEBOT_PORT:-6199}`，NapCat 客户端填 `ws://<宿主机或网桥IP>:6199/ws` |
+| OneBot (NapCat) 无法连接 `6199` | 宿主绑定地址、防火墙或反向 WS 路径不匹配 | 跨机器连接时指定 `KENSHIO_ONEBOT_BIND_IP`，配置 OneBot 访问令牌，放行所需来源。默认反向 WS 路径为 `/onebot/v11/ws` |
 
 ---
 

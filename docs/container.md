@@ -33,7 +33,7 @@ docker build --target full -t kenshio/bot:full .
 | `docker-compose.full.yml` | `.env.full.example` | Full 完整版（双容器） | `bot` + 独立 Docker `sandbox` Sidecar 默认同时启动；含 `bge-m3-q8` + Python 图表/文档库与中文字体，需配置 `KENSHIO_SANDBOX_TOKEN` |
 | `docker-compose.standard.yml` | `.env.standard.example` | Standard 中位版（单容器全功能） | 仅启动 `bot` 单容器（无独立 Docker Sidecar）；保留 `bge-m3-q8` + Python 图表/文档库与中文字体 + 内置 Linux Landlock/seccomp 沙箱 |
 | `docker-compose.slim.yml` | `.env.slim.example` | Slim 轻量版（单容器精简） | 跳过 ~570 MB `bge-m3` 权重与重型 Python 库/字体（`mem_limit: 1g`），极速构建，适合低配机或外部 Embedding API |
-| `docker-compose.yml` | `.env.example` | 兼容默认入口 | 默认单容器 full 构建，可通过 `.env` 切换 `KENSHIO_BOT_TARGET`、`INSTALL_SANDBOX_PY` 或 `--profile sidecar` |
+| `docker-compose.yml` | `.env.example` | 默认入口 | 默认单容器 full 构建，可通过 `.env` 切换 `KENSHIO_BOT_TARGET` 和 `INSTALL_SANDBOX_PY`，也可叠加 `docker-compose.sidecar.yml` |
 
 > 需要让 AI 代理自动完成环境探测、国内镜像源加速、部署与验收时，请直接让其阅读并执行 [AI 自动化 Docker 部署手册](./deploy-ai.md)。
 
@@ -67,6 +67,8 @@ docker compose up -d --build
 
 在 `http://localhost:5340` 打开 WebUI。首次启动会生成随机密码，通过 `docker compose logs bot` 查看。复制 `.env.example` 为 `.env` 可配置密码、镜像类型和可选 Python 库。Compose 默认构建 `full`。设置 `KENSHIO_BOT_TARGET=slim` 可跳过内置模型权重构建。构建镜像地址可用 `APT_MIRROR`、`NPM_REGISTRY`、`PIP_INDEX_URL` 与 `KENSHIO_MODEL_MIRROR` 覆盖。
 
+WebUI 和 OneBot 的宿主端口默认绑定 `127.0.0.1`。需要从其他机器访问时，分别设置 `KENSHIO_WEBUI_BIND_IP` 或 `KENSHIO_ONEBOT_BIND_IP` 为宿主的指定地址。为远程 WebUI 配置可信 Host，并为 OneBot 反向 WebSocket 配置访问令牌。OneBot 默认路径为 `/onebot/v11/ws`。Bot 容器的 `/tmp` 使用 256 MiB 的 tmpfs，权限为 `1777`。
+
 镜像直接把 `src/`、`specs/` 与构建后的 `public/` 复制到 `/app`；`boot.mjs` 只拉起 `/app/src/kernel.ts`。核心升级通过重新构建镜像完成，不存在 `core/current` 软链或旧 release 覆盖风险。
 `plugins` 卷为空时，入口脚本会把镜像自带的 `plugins-seed/` 复制进去（不会覆盖已有文件）。
 
@@ -82,9 +84,9 @@ docker compose up -d --build
 
 ### 2.2 可选 Sidecar
 
-`docker-compose.yml` 的 `sandbox` 服务使用 `internal: true` 的 `sandbox_net`、只读根和 `mem_limit: 512m` / `cpus: "1.0"` / `pids_limit: 64`。Bot 将 `kenshio-workspaces` 挂到 `/app/data/workspaces`，Sidecar 只将同一卷挂到 `/workspaces`。卷由 Docker 的 Linux 文件系统提供 POSIX ACL，Windows/macOS 的宿主 bind mount 因此无需支持 ACL 或 `user.*` 扩展属性。已有宿主 `data/workspaces/` 仍在磁盘上。需要延续历史工作区时，停机备份，再将会话子目录导入命名卷并设置 `1000:1000` 所有权。
+`docker-compose.sidecar.yml` 的 `sandbox` 服务使用 `internal: true` 的 `sandbox_net`、只读根和 `mem_limit: 512m` / `cpus: "1.0"` / `pids_limit: 64`。Bot 将 `kenshio-workspaces` 挂到 `/app/data/workspaces`，Sidecar 只将同一卷挂到 `/workspaces`。卷由 Docker 的 Linux 文件系统提供 POSIX ACL，Windows/macOS 的宿主 bind mount 因此无需支持 ACL 或 `user.*` 扩展属性。已有宿主 `data/workspaces/` 仍在磁盘上。需要延续历史工作区时，停机备份，再将会话子目录导入命名卷并设置 `1000:1000` 所有权。
 
-将下列设置加入 `.env`，并将令牌值换成 `openssl rand -hex 32` 生成的随机值。Bot 通过内部 URL 调用 Sidecar，令牌由 Compose 同时注入两端。默认 `auto` 模式在 URL 和令牌均已配置时使用 Sidecar。
+将下列设置加入 `.env`，并将令牌值换成 `openssl rand -hex 32` 生成的随机值。Bot 通过内部 URL 调用 Sidecar，令牌由 Compose 同时注入两端。启用 Sidecar 时，Compose 在缺少令牌时拒绝启动。
 
 ```dotenv
 KENSHIO_SANDBOX_URL=http://sandbox:8080
@@ -92,7 +94,7 @@ KENSHIO_SANDBOX_TOKEN=<随机令牌>
 ```
 
 ```bash
-docker compose --profile sidecar up -d --build --wait
+docker compose -f docker-compose.yml -f docker-compose.sidecar.yml up -d --build --wait
 ```
 
 Sidecar 预装 `pandas` / `matplotlib` / `openpyxl` / `pypdf` / `reportlab` / `pillow` / `python-docx` / `ebooklib` 与 `fonts-noto-cjk`，可渲染中文图表并解析知识库文档。脚本运行环境与请求凭据隔离。Sidecar 不可达时，依赖它的执行请求会返回不可用提示。

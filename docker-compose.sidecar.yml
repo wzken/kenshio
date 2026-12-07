@@ -1,0 +1,21 @@
+# 与 docker-compose.yml 叠加，启用独立沙盒并要求令牌。
+services:
+  bot:
+    depends_on:
+      sandbox:
+        condition: service_healthy
+    environment:
+      KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-http://sandbox:8080}
+      KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:?请在 .env 中配置 KENSHIO_SANDBOX_TOKEN（可用 openssl rand -hex 32 生成）}
+    networks:
+      - default
+      - sandbox_net
+  sandbox:
+    extends:
+      file: docker-compose.full.yml
+      service: sandbox
+
+networks:
+  sandbox_net:
+    driver: bridge
+    internal: true

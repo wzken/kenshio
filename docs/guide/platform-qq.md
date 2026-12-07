@@ -23,9 +23,9 @@ Kenshio 通过标准 **OneBot v11** 协议接入 QQ（推荐搭配 **NapCat** �
 2. 进入 **「网络配置 → 新建 → WebSocket 客户端」**，填写：
    - **启用**：开启
    - **URL**：
-     - 同机裸跑：`ws://127.0.0.1:6199/ws`
-     - 同一个 Docker Compose 网络：`ws://bot:6199/ws`（`bot` 为 Kenshio 服务名）
-     - 局域网跨机器：`ws://<Kenshio宿主机IP>:6199/ws`
+     - 同机裸跑可用 `ws://127.0.0.1:6199/onebot/v11/ws`。
+     - 同一个 Docker Compose 网络可用 `ws://bot:6199/onebot/v11/ws`，其中 `bot` 为 Kenshio 服务名。
+     - 局域网跨机器可用 `ws://<Kenshio宿主机IP>:6199/onebot/v11/ws`。Compose 部署须设置 `KENSHIO_ONEBOT_BIND_IP` 并配置访问令牌。
    - **Token**：填入与 Kenshio 完全一致的访问令牌
    - **心跳间隔**：保持默认 `30000` 毫秒即可
 3. 保存配置，NapCat 会立即主动发起连接。

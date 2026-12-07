@@ -35,11 +35,8 @@ RUN set -eu; \
 COPY requirements.txt /opt/sandbox/requirements.txt
 RUN --mount=type=cache,target=/root/.cache/pip \
     set -eu; \
-    if [ -n "${PIP_INDEX_URL}" ]; then \
-      PIP_NO_CACHE_DIR=0 pip install -i "${PIP_INDEX_URL}" -r /opt/sandbox/requirements.txt; \
-    else \
-      PIP_NO_CACHE_DIR=0 pip install -r /opt/sandbox/requirements.txt; \
-    fi
+    PIP_NO_CACHE_DIR=0 PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.org/simple}" \
+      pip install --only-binary=:all: -r /opt/sandbox/requirements.txt
 
 RUN install -d -m 0711 -o 1000 -g 1000 /workspaces
 

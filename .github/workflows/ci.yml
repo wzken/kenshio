@@ -93,6 +93,9 @@ jobs:
       - name: Run sandbox Python unit tests
         run: python3 -B -m unittest discover -s docker/sandbox -p test_server.py -v
 
+      - name: Verify resolved Compose defaults
+        run: python3 scripts/smoke/compose-config.py
+
       - name: Start the default single-container deployment
         run: |
           test "$(docker compose config --services)" = bot
@@ -152,11 +155,11 @@ jobs:
           echo "KENSHIO_SANDBOX_TOKEN=$token" >> "$GITHUB_ENV"
 
       - name: Start the sandbox service and wait for health
-        run: docker compose --profile sidecar up -d --build --wait --wait-timeout 90 sandbox
+        run: docker compose -f docker-compose.yml -f docker-compose.sidecar.yml up -d --build --wait --wait-timeout 90 sandbox
 
       - name: Check authentication and workspace execution
         run: |
-          docker compose --profile sidecar exec -T sandbox python3 - <<'PY'
+          docker compose -f docker-compose.yml -f docker-compose.sidecar.yml exec -T sandbox python3 - <<'PY'
           import http.client
           import json
           import os
@@ -216,11 +219,21 @@ jobs:
 
       - name: Show sandbox logs on failure
         if: failure()
-        run: docker compose --profile sidecar logs --no-color
+        run: |
+          if [ -n "${KENSHIO_SANDBOX_TOKEN:-}" ]; then
+            docker compose -f docker-compose.yml -f docker-compose.sidecar.yml logs --no-color
+          else
+            docker compose logs --no-color
+          fi
 
       - name: Remove the smoke test project and its volumes
         if: always()
-        run: docker compose --profile sidecar down --volumes
+        run: |
+          if [ -n "${KENSHIO_SANDBOX_TOKEN:-}" ]; then
+            docker compose -f docker-compose.yml -f docker-compose.sidecar.yml down --volumes
+          else
+            docker compose down --volumes
+          fi
 
   docker-webchat-memory:
     name: Docker WebChat memory smoke test

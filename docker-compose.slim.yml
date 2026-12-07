@@ -31,7 +31,6 @@ services:
     restart: on-failure               # 退出码 0 视为正常关机，不再拉起
     stop_grace_period: 20s
     mem_limit: 1g
-    tmpfs: [/tmp]
     environment:
       KENSHIO_WEBUI_PASSWORD: ${KENSHIO_WEBUI_PASSWORD:-}
       KENSHIO_WEBUI_HOST: ${KENSHIO_WEBUI_HOST:-0.0.0.0}
@@ -44,14 +43,19 @@ services:
       KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-}
       KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}
     volumes:
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 268435456
+          mode: 01777
       - ./data:/app/data
       - kenshio-workspaces:/app/data/workspaces
       - ./plugins:/app/plugins
       - kenshio-core:/app/core
     ports:
-      - "${KENSHIO_HOST_PORT:-5340}:5340"   # WebUI / Studio
-      # adapter-onebot 默认 reverse 模式监听 6199；NapCat 以 ws client 连宿主 <宿主IP>:6199/ws
-      - "${KENSHIO_ONEBOT_PORT:-6199}:6199"
+      - "${KENSHIO_WEBUI_BIND_IP:-127.0.0.1}:${KENSHIO_HOST_PORT:-5340}:5340"
+      # OneBot 反向 WebSocket 默认路径 /onebot/v11/ws。
+      - "${KENSHIO_ONEBOT_BIND_IP:-127.0.0.1}:${KENSHIO_ONEBOT_PORT:-6199}:6199"
 
 volumes:
   kenshio-core:

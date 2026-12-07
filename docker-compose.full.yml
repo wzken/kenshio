@@ -37,7 +37,6 @@ services:
     restart: on-failure               # 退出码 0 视为正常关机，不再拉起
     stop_grace_period: 20s
     mem_limit: 2g
-    tmpfs: [/tmp]
     environment:
       KENSHIO_WEBUI_PASSWORD: ${KENSHIO_WEBUI_PASSWORD:-}
       KENSHIO_WEBUI_HOST: ${KENSHIO_WEBUI_HOST:-0.0.0.0}
@@ -50,14 +49,19 @@ services:
       KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-http://sandbox:8080}
       KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:?请在 .env 中配置 KENSHIO_SANDBOX_TOKEN（可用 openssl rand -hex 32 生成）}
     volumes:
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 268435456
+          mode: 01777
       - ./data:/app/data
       - kenshio-workspaces:/app/data/workspaces
       - ./plugins:/app/plugins
       - kenshio-core:/app/core
     ports:
-      - "${KENSHIO_HOST_PORT:-5340}:5340"   # WebUI / Studio
-      # adapter-onebot 默认 reverse 模式监听 6199；NapCat 以 ws client 连宿主 <宿主IP>:6199/ws
-      - "${KENSHIO_ONEBOT_PORT:-6199}:6199"
+      - "${KENSHIO_WEBUI_BIND_IP:-127.0.0.1}:${KENSHIO_HOST_PORT:-5340}:5340"
+      # OneBot 反向 WebSocket 默认路径 /onebot/v11/ws。
+      - "${KENSHIO_ONEBOT_BIND_IP:-127.0.0.1}:${KENSHIO_ONEBOT_PORT:-6199}:6199"
     networks:
       - default
       # 与 sandbox 共享的隔离内网：只用于 http://sandbox:8080，不提供公网出口。
@@ -89,13 +93,16 @@ services:
       - KILL
     security_opt:
       - no-new-privileges:true
-    tmpfs:
-      - /tmp:size=128m,mode=0755
     environment:
       SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:?请在 .env 中配置 KENSHIO_SANDBOX_TOKEN（可用 openssl rand -hex 32 生成）}
       WORKSPACES_ROOT: /workspaces
       SANDBOX_PORT: "8080"
     volumes:
+      - type: tmpfs
+        target: /tmp
+        tmpfs:
+          size: 134217728
+          mode: 0755
       - kenshio-workspaces:/workspaces:rw
     networks:
       - sandbox_net

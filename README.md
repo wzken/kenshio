@@ -167,7 +167,8 @@ kenshio/
 ├── Dockerfile                 # slim / full 多阶段生产镜像（lockHash、健康检查）
 ├── docker/entrypoint.sh       # 容器入口（可写卷校验、空 plugins 卷播种）
 ├── docker/sandbox/            # Sidecar 镜像 + 零依赖执行器（Python/Bash、断网、非 root）
-├── docker-compose.yml         # 默认 Compose 配置（兼容入口，默认 full 单容器）
+├── docker-compose.yml         # 默认 Compose 配置（full 镜像，单容器）
+├── docker-compose.sidecar.yml # 用于默认部署的可选独立沙盒
 ├── docker-compose.full.yml    # Full 完整版配置（bot + 独立 Docker sandbox 双容器）
 ├── docker-compose.standard.yml# Standard 中位版配置（单容器全功能：bge-m3 + 图表/文档库 + 内置沙箱）
 ├── docker-compose.slim.yml    # Slim 轻量版配置（单容器精简：跳过模型与重型 Python 库）

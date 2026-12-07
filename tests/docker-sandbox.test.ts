@@ -1,11 +1,14 @@
 import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
-const compose = fs.readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8');
-const bot = compose.slice(0, compose.indexOf('\n  sandbox:'));
-const sandbox = compose.slice(compose.indexOf('\n  sandbox:'), compose.indexOf('\nnetworks:'));
+const bot = fs.readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8');
+const fullCompose = fs.readFileSync(new URL('../docker-compose.full.yml', import.meta.url), 'utf8');
+const sidecarCompose = fs.readFileSync(new URL('../docker-compose.sidecar.yml', import.meta.url), 'utf8');
+const sandbox = fullCompose.slice(fullCompose.indexOf('\n  sandbox:'), fullCompose.indexOf('\nnetworks:'));
 const server = fs.readFileSync(new URL('../docker/sandbox/server.py', import.meta.url), 'utf8');
 const sidecarDockerfile = fs.readFileSync(new URL('../docker/sandbox/Dockerfile', import.meta.url), 'utf8');
+const builtinRequirements = fs.readFileSync(new URL('../docker/sandbox/requirements-builtin.txt', import.meta.url), 'utf8');
+const sidecarRequirements = fs.readFileSync(new URL('../docker/sandbox/requirements.txt', import.meta.url), 'utf8');
 const botDockerfile = fs.readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8');
 const runner = fs.readFileSync(new URL('../docker/sandbox/runner.py', import.meta.url), 'utf8');
 const example = fs.readFileSync(new URL('../.env.example', import.meta.url), 'utf8');
@@ -15,19 +18,20 @@ describe('Docker sandbox isolation configuration', () => {
     expect(bot).toMatch(/build:\s+context: \.\s+target: \$\{KENSHIO_BOT_TARGET:-full\}/);
     expect(bot).toContain('image: kenshio/bot:${KENSHIO_BOT_TARGET:-full}');
     expect(bot).toContain('KENSHIO_WEBUI_HOST: ${KENSHIO_WEBUI_HOST:-0.0.0.0}');
-    expect(bot).toContain('KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}');
+    expect(bot).not.toContain('KENSHIO_BGE_M3_DIR');
   });
 
   it('defaults to the local runner without a sidecar URL or token', () => {
-    expect(sandbox).toContain('profiles: [sidecar]');
+    expect(bot).not.toMatch(/^ {2}sandbox:/m);
     expect(bot).toContain('KENSHIO_LOCAL_SANDBOX: ${KENSHIO_LOCAL_SANDBOX:-1}');
     expect(bot).toContain('KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-}');
     expect(bot).toContain('KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}');
-    expect(sandbox).toContain('SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}');
+    expect(sidecarCompose).toMatch(/extends:\s+file: docker-compose.full.yml\s+service: sandbox/);
+    expect(sandbox).toMatch(/SANDBOX_TOKEN:\s*\$\{KENSHIO_SANDBOX_TOKEN:\?/);
     expect(server.indexOf('SANDBOX_TOKEN must be a non-empty ASCII bearer token without whitespace'))
       .toBeLessThan(server.indexOf('    server = SandboxServer('));
     expect(server).toContain('SANDBOX_TOKEN must be a non-empty ASCII bearer token without whitespace');
-    expect(example).not.toContain('KENSHIO_SANDBOX_TOKEN');
+    expect(example).not.toMatch(/^KENSHIO_SANDBOX_TOKEN=/m);
   });
 
   it('ships the local runner and its native requirements in an unprivileged Bot', () => {
@@ -45,12 +49,25 @@ describe('Docker sandbox isolation configuration', () => {
     expect(botDockerfile).toContain('ARG INSTALL_SANDBOX_PY=true');
     expect(botDockerfile).toContain('if [ "$INSTALL_SANDBOX_PY" = "true" ]; then');
     expect(botDockerfile).toContain('--target /usr/lib/python3/dist-packages');
-    expect(botDockerfile).toContain('matplotlib pandas openpyxl pypdf python-docx EbookLib');
+    expect(botDockerfile).toContain('source=docker/sandbox/requirements-builtin.txt,target=/tmp/kenshio-requirements.txt');
+    expect(botDockerfile).toContain('-r /tmp/kenshio-requirements.txt');
     expect(botDockerfile).toContain('fontconfig fonts-noto-cjk');
     expect(botDockerfile).toContain('fc-cache -f');
-    expect(botDockerfile).not.toContain('--only-binary=:all:');
     expect(botDockerfile).toContain('/usr/share/kenshio/matplotlibrc');
     expect(bot).toContain('INSTALL_SANDBOX_PY: ${INSTALL_SANDBOX_PY:-true}');
+  });
+
+  it('installs pinned dependencies from binary wheels in both Docker sandboxes', () => {
+    expect(botDockerfile).toContain('pip install --only-binary=:all:');
+    expect(sidecarDockerfile).toContain('pip install --only-binary=:all: -r /opt/sandbox/requirements.txt');
+    for (const requirements of [builtinRequirements, sidecarRequirements]) {
+      const pins = requirements.split(/\r?\n/).filter((line) => line && !line.startsWith('#'));
+      expect(pins).not.toHaveLength(0);
+      for (const pin of pins) expect(pin).toMatch(/^[\w-]+==\d+(?:\.\d+)+$/);
+      for (const name of ['matplotlib', 'pandas', 'openpyxl', 'pypdf', 'python-docx', 'ebooklib']) {
+        expect(pins.some((pin) => pin.startsWith(`${name}==`))).toBe(true);
+      }
+    }
   });
 
   it('uses the same Linux named workspace volume in both services', () => {
@@ -98,7 +115,7 @@ describe('Docker sandbox isolation configuration', () => {
     }
     expect(sandbox).toMatch(/networks:\s+- sandbox_net\s+restart:/);
     expect(sandbox).not.toMatch(/^ {4}(?:ports|privileged):/m);
-    expect(compose).toMatch(/^  sandbox_net:\s+driver: bridge\s+internal: true/m);
+    expect(sidecarCompose).toMatch(/^  sandbox_net:\s+driver: bridge\s+internal: true/m);
   });
 
   it('supports optional mirror build args and BuildKit caches without altering upstream defaults', () => {
@@ -116,7 +133,6 @@ describe('Docker sandbox isolation configuration', () => {
   });
 
   it('ships dedicated Full, Standard, and Slim Docker compose presets with env templates and AI deploy guide', () => {
-    const fullCompose = fs.readFileSync(new URL('../docker-compose.full.yml', import.meta.url), 'utf8');
     const standardCompose = fs.readFileSync(new URL('../docker-compose.standard.yml', import.meta.url), 'utf8');
     const slimCompose = fs.readFileSync(new URL('../docker-compose.slim.yml', import.meta.url), 'utf8');
     const fullEnv = fs.readFileSync(new URL('../.env.full.example', import.meta.url), 'utf8');
@@ -160,7 +176,7 @@ describe('Docker sandbox isolation configuration', () => {
     expect(slimCompose).not.toMatch(/^\s+sandbox:/m);
 
     // All three presets keep strict non-root read-only hardening and shared volumes for lossless switching
-    for (const botSection of [fullBot, standardCompose, slimCompose]) {
+    for (const botSection of [bot, fullBot, standardCompose, slimCompose]) {
       expect(botSection).toContain('user: "1000:1000"');
       expect(botSection).toContain('read_only: true');
       expect(botSection).toContain('no-new-privileges:true');
@@ -169,7 +185,8 @@ describe('Docker sandbox isolation configuration', () => {
       expect(botSection).toContain('./plugins:/app/plugins');
       expect(botSection).toContain('kenshio-core:/app/core');
       expect(botSection).toContain('kenshio-workspaces:/app/data/workspaces');
-      expect(botSection).toContain('"${KENSHIO_HOST_PORT:-5340}:5340"');
+      expect(botSection).toContain('"${KENSHIO_WEBUI_BIND_IP:-127.0.0.1}:${KENSHIO_HOST_PORT:-5340}:5340"');
+      expect(botSection).toContain('"${KENSHIO_ONEBOT_BIND_IP:-127.0.0.1}:${KENSHIO_ONEBOT_PORT:-6199}:6199"');
     }
 
     // Env templates & AI deploy runbook stay aligned

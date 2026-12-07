@@ -12,7 +12,8 @@ kenshio/
 ├── HANDOFF.md                    # 当前开发基线、环境踩坑与交接清单
 ├── boot.mjs                      # Layer 0 外层引导：拉起子进程、退出码 0/42、崩溃安全模式
 ├── boot-state-machine.mjs        # 纯函数状态机 decide(state, exit) → action（可单测）
-├── docker-compose.yml            # bot（read_only + tmpfs）+ sandbox Sidecar（internal 网络）
+├── docker-compose.yml            # bot（read_only + 有上限的 tmpfs）
+├── docker-compose.sidecar.yml    # 为默认部署启用 sandbox Sidecar（internal 网络）
 ├── Dockerfile                    # slim / full 多阶段镜像
 ├── docker/sandbox/               # Sidecar 协调器、非 root 执行进程与禁网策略
 ├── package.json / tsconfig.json / vitest.config.ts

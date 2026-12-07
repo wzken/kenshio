@@ -90,6 +90,7 @@ RUN mkdir -p /app/data/workspaces /app/plugins /app/core /app/models /app/script
 # Use Debian's system import path, which the isolated runner may read.
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=bind,source=docker/sandbox/matplotlibrc,target=/tmp/kenshio-matplotlibrc \
+    --mount=type=bind,source=docker/sandbox/requirements-builtin.txt,target=/tmp/kenshio-requirements.txt \
     set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends python3 libseccomp2; \
@@ -97,8 +98,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
       apt-get install -y --no-install-recommends python3-pip fontconfig fonts-noto-cjk; \
       fc-cache -f; \
       PIP_INDEX_URL="${PIP_INDEX_URL:-https://pypi.org/simple}" \
-        /usr/bin/python3 -m pip install --target /usr/lib/python3/dist-packages \
-        matplotlib pandas openpyxl pypdf python-docx EbookLib; \
+        /usr/bin/python3 -m pip install --only-binary=:all: --target /usr/lib/python3/dist-packages \
+        -r /tmp/kenshio-requirements.txt; \
       install -D -m 0644 /tmp/kenshio-matplotlibrc /usr/share/kenshio/matplotlibrc; \
     fi; \
     rm -rf /var/lib/apt/lists/*
