@@ -165,14 +165,6 @@ async function runSupervisor() {
       process.exit(0);
     }
 
-    // 进程内 A/B 更新已移除：旧客户端仍可能以 43 请求换链，这里只告警并优雅重启，不再进入崩溃计数。
-    if (exitCode === 43 && !signal) {
-      console.warn('[boot] exit 43 received, but in-process A/B update is removed; pull a new image to upgrade');
-      state = { ...state, crashCount: 0, safeMode: false, backoffMs: 0 };
-      saveState(state);
-      continue;
-    }
-
     // 健康后的显式 42 立即重启，启动窗口内的 42 仍计入崩溃。
     state = stateAfterChildFailure(state, exitCode, signal, uptimeMs, healthy);
     if (state.crashCount === 0) {

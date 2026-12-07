@@ -174,7 +174,6 @@ export interface AdapterLifecycleConfig {
 export interface AdapterLifecycleService {
   onebot: ReturnType<typeof createOneBotLifecycle>;
   telegram: ReturnType<typeof createTelegramLifecycle>;
-  updateConfig(config: { onebot: Record<string, unknown>; telegram: Record<string, unknown> }): void;
 }
 
 export const name = 'adapter-lifecycle';
@@ -198,30 +197,17 @@ function savedTelegramConfig(dataDir: string): Record<string, unknown> {
 export async function apply(ctx: Context, config: AdapterLifecycleConfig): Promise<void> {
   const onebot = createOneBotLifecycle(ctx);
   const telegram = createTelegramLifecycle(ctx, config.dataDir);
-  const service: AdapterLifecycleService = {
-    onebot,
-    telegram,
-    updateConfig(next) {
-      void Promise.all([onebot.hotReload(next.onebot), telegram.hotReload(next.telegram)]);
-    },
-  };
+  const service: AdapterLifecycleService = { onebot, telegram };
   ctx.provide('adapterLifecycle', service);
-  const start = async () => {
-    await onebot.start(config.onebot);
-    await telegram.start(config.telegram);
-  };
-  await start();
+  const stop = async () => { await Promise.all([onebot.stop(), telegram.stop()]); };
+  ctx.on('bot/before-shutdown', stop);
+  ctx.effect(() => stop);
+  await Promise.all([onebot.start(config.onebot), telegram.start(config.telegram)]);
   void ctx.inject(['webui'], (child) => {
     const [status, test] = TELEGRAM_CONTROL_ROUTES;
     child.webui.registerRoute(name, status.method, status.path, () =>
       ctx.get('telegramAdapter')?.status() ?? telegramAdapterPlugin.disabledTelegramStatus);
     child.webui.registerRoute(name, test.method, test.path, (request) =>
       telegramAdapterPlugin.testTelegramConnection(savedTelegramConfig(config.dataDir), request.body ?? {}));
-  });
-  ctx.on('bot/before-shutdown', async () => {
-    await Promise.all([onebot.stop(), telegram.stop()]);
-  });
-  ctx.effect(() => async () => {
-    await Promise.all([onebot.stop(), telegram.stop()]);
   });
 }

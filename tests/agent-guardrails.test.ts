@@ -46,7 +46,7 @@ describe('Executable Agent Guardrails (replaces prose rules from AGENTS.md)', ()
 
   it('GUARD-03: forbids raw SQL against core ledger/media tables inside plugins/', () => {
     const hits: string[] = [];
-    const coreSqlRe = /\b(?:FROM|INTO|UPDATE|DELETE\s+FROM)\s+(?:atoms|links|core_blocks|personas|media_assets)\b/i;
+    const coreSqlRe = /\b(?:FROM|JOIN|INTO|UPDATE)\s+["`\[]?(?:atoms|links|core_blocks|personas|media_assets|fts_(?!kb\b)\w+|vec_(?!kb\b)\w+|turn_traces|proactive_\w+)\b/i;
     for (const file of walkFiles('plugins', ['.ts', '.mjs'])) {
       const text = fs.readFileSync(file, 'utf8');
       if (coreSqlRe.test(text)) hits.push(rel(file));

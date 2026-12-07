@@ -338,6 +338,18 @@ describe('ctx.jobs (long-running task seam)', () => {
     }, { runs: 16 });
   });
 
+  it('removes the job listener when its consumer unloads', async () => {
+    const { ctx } = await setup();
+    const listener = vi.fn();
+    const fiber = await ctx.plugin({ name: 'job-consumer', inject: ['jobs'], apply(child: Context) {
+      child.jobs.subscribe(listener);
+    } });
+    await fiber.dispose();
+    const id = ctx.jobs.start({ kind: 'test', label: 'test', run: async () => {} });
+    await vi.waitFor(() => expect(ctx.jobs.get(id)?.status).toBe('completed'));
+    expect(listener).not.toHaveBeenCalled();
+  });
+
   it('P5.2: emits a single registered/output/settled event stream', async () => {
     const { ctx } = await setup();
     const events: string[] = [];

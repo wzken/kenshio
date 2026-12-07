@@ -4,7 +4,7 @@ import { createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Context, PluginConfigSchema } from '../src/contracts.ts';
+import { Context, type PluginConfigSchema } from '../src/contracts.ts';
 import { defaultFoundationProfile } from '../src/foundation-profile.ts';
 import { createKernel, type KernelOptions } from '../src/kernel.ts';
 import type { WebuiPluginConfig } from '../src/plugins/webui/index.ts';
@@ -17,6 +17,7 @@ import * as jobsRuntime from '../src/plugins/jobs/index.ts';
 import * as approvalRuntime from '../src/plugins/approval/index.ts';
 import * as userPluginLoader from '../src/plugins/user-plugin-loader.ts';
 import { createFakeLlm, groupEvent } from './engine/live-harness.ts';
+import { mountPluginProfile } from '../src/plugin-profile.ts';
 
 const cleanups: (() => void | Promise<void>)[] = [];
 const STUDIO_PASSWORD = 'runtime-profile-test';
@@ -65,6 +66,24 @@ describe('runtime capability profiles', () => {
   it.each([
     { safeMode: false, loadUserPlugins: undefined, selected: true, loads: true },
     { safeMode: true, loadUserPlugins: undefined, selected: true, loads: false },
+  it('rolls back core fibers when a final loader fails, even when cleanup fails', async () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    const disposed: string[] = [];
+    const mounted = new Map();
+    const first = { name: 'first', apply(child: Context) {
+      child.effect(() => () => { disposed.push('first'); });
+    } };
+    const second = { name: 'second', apply(child: Context) {
+      child.effect(() => () => { disposed.push('second'); throw new Error('cleanup failed'); });
+    } };
+    const loader = { name: 'loader', apply() { throw new Error('cannot load extensions'); } };
+    await expect(mountPluginProfile(ctx, 'Test', [first, second].map((plugin) => ({ plugin, services: [] })),
+      [], mounted, [{ plugin: loader, services: [] }])).rejects.toThrow(/loader.*did not activate|cannot load extensions/);
+    expect(disposed).toEqual(['second', 'first']);
+    expect(mounted.size).toBe(0);
+  });
+
     { safeMode: false, loadUserPlugins: false, selected: true, loads: false },
     { safeMode: true, loadUserPlugins: true, selected: true, loads: true },
     { safeMode: false, loadUserPlugins: true, selected: false, loads: false },

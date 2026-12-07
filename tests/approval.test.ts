@@ -30,12 +30,29 @@ describe('ctx.approval (closed, fail-closed approval seam)', () => {
         ...(res.reason ? { reason: res.reason } : {}),
       }),
     );
-    await ctx.plugin(approvalPlugin, config);
+    const fiber = await ctx.plugin(approvalPlugin, config);
     cleanups.push(() => ctx.root.fiber.dispose());
-    return { ctx, asked, decided };
+    return { ctx, asked, decided, fiber };
   }
 
   const req = { action: 'tool:qq_admin', summary: '禁言 10 分钟' };
+
+  it('removes a consumer answerer and cancels pending requests when the provider unloads', async () => {
+    const { ctx, fiber, decided } = await setup();
+    const answerer = vi.fn(() => 'allowed-once' as const);
+    const consumer = await ctx.plugin({ name: 'approval-consumer', inject: ['approval'], apply(child: Context) {
+      child.approval.registerAnswerer(answerer);
+    } });
+    await consumer.dispose();
+    await expect(ctx.approval.request(req)).resolves.toBe('unavailable');
+    expect(answerer).not.toHaveBeenCalled();
+
+    const pending = ctx.approval.request({ ...req, waitForHuman: true });
+    expect(ctx.approval.listPending()).toHaveLength(1);
+    await fiber.dispose();
+    await expect(pending).resolves.toBe('cancelled');
+    expect(decided.at(-1)).toMatchObject({ outcome: 'cancelled', reason: 'unloaded' });
+  });
 
   it('is unavailable (fail-closed) when no answerer is registered', async () => {
     const { ctx, asked, decided } = await setup();

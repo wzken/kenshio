@@ -124,6 +124,7 @@ class JobsServiceImpl extends Service implements JobService {
       this.records.clear();
     });
   }
+      this.listeners.clear();
 
   updateConfig(config: Record<string, unknown>): void {
     const integer = (value: unknown, fallback: number, min: number, max: number): number => {
@@ -260,10 +261,11 @@ class JobsServiceImpl extends Service implements JobService {
   }
 
   subscribe(listener: (event: JobEvent) => void): () => void {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
+    const subscription = (event: JobEvent) => listener(event);
+    return this.ctx.effect(() => {
+      this.listeners.add(subscription);
+      return () => { this.listeners.delete(subscription); };
+    });
   }
 
   private snapshot(record: JobRecord): JobInfo {

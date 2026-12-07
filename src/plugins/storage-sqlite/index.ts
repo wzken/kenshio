@@ -385,6 +385,18 @@ export class StorageSqliteService extends Service implements StorageService {
     return pruneExpiredPluginCache(this.db);
   }
 
+  pruneTurnTraces(cutoffMs: number, batchLimit: number): number {
+    if (!Number.isFinite(cutoffMs) || !Number.isSafeInteger(batchLimit) || batchLimit < 1 || batchLimit > 1000) {
+      throw new Error('Invalid turn trace pruning bounds');
+    }
+    return this.db.prepare(`
+      DELETE FROM turn_traces WHERE rowid IN (
+        SELECT rowid FROM turn_traces WHERE started_at < ? AND finished_at > 0 AND outcome != 'running'
+        ORDER BY started_at LIMIT ?
+      )
+    `).run(cutoffMs, batchLimit).changes;
+  }
+
   pruneCacheStorage(maxMb: number): number {
     return pruneDirectoriesByMaxMb(
       [path.join(this.dataDir, 'cache'), path.join(this.dataDir, 'media-cache')],

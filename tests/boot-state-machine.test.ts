@@ -22,6 +22,12 @@ import {
 } from '../boot-state-machine.mjs';
 
 describe('boot-state-machine', () => {
+  it('counts exit 43 as a supervisor failure and preserves safe mode', () => {
+    const state = { ...createInitialState(), safeMode: true, crashCount: CRASH_THRESHOLD };
+    expect(stateAfterChildFailure(state, EXIT_UPDATE, null, 100, false))
+      .toMatchObject({ safeMode: true, crashCount: CRASH_THRESHOLD + 1 });
+  });
+
   it.each([true, false])('keeps safe mode after a healthy crash whether the timer fired (%s)', (timerFired) => {
     const state = { ...createInitialState(), safeMode: true, crashCount: 7, backoffMs: 10_000 };
     const uptime = HEALTHY_UPTIME_MS + 1;

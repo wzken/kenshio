@@ -1083,6 +1083,8 @@ export interface StorageService {
   createVectorTable(name: string, dim: number, type: 'float' | 'int8'): void;
   /** 清理过期 plugin_cache 行，返回删除条数。 */
   pruneExpiredCache(): number;
+  /** 按批清理截止时间之前已完成的回合追踪。 */
+  pruneTurnTraces(cutoffMs: number, batchLimit: number): number;
   /** 按容量上限裁剪 cache/ 与 media-cache/，返回释放字节数。 */
   pruneCacheStorage(maxMb: number): number;
   /** 清理 data/workspaces 下超过 maxAgeMs 未修改/未访问的文件与空目录，返回删除文件数。 */

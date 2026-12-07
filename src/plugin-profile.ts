@@ -1,5 +1,5 @@
 import type { Plugin } from '@deepseek-ai/cordis';
-import type { Context, PluginConfigSchema } from './contracts.ts';
+import { pluginLogger, type Context, type PluginConfigSchema } from './contracts.ts';
 import type { ReservedApiRoute } from './plugins/webui/http-utils.ts';
 import type { CorePluginMeta } from './plugins/webui/plugin-utils.ts';
 
@@ -48,12 +48,13 @@ export async function mountPluginProfile(
   profile: readonly PluginProfileEntry[],
   requiredServices: readonly string[],
   mountedPlugins: MountedProfilePlugins,
+  finalEntries: readonly PluginProfileEntry[] = [],
 ): Promise<void> {
-  const mounted: Context['fiber'][] = [];
-  try {
-    for (const { plugin, config, services } of profile) {
+  const mounted: Array<[string, Context['fiber']]> = [];
+  async function mount(entries: readonly PluginProfileEntry[]): Promise<void> {
+    for (const { plugin, config, services } of entries) {
       const fiber = ctx.plugin(plugin, config);
-      mounted.push(fiber);
+      mounted.push([plugin.name, fiber]);
       mountedPlugins.set(plugin.name, fiber);
       await fiber;
       if (fiber.state !== ACTIVE_FIBER_STATE) {
@@ -65,11 +66,23 @@ export async function mountPluginProfile(
         }
       }
     }
+  }
+  try {
+    await mount(profile);
     for (const service of requiredServices) {
       if (!ctx.get(service)) throw new Error(`${label} profile missing required service: ${service}`);
     }
+    await mount(finalEntries);
   } catch (error) {
-    for (const fiber of mounted.reverse()) await fiber.dispose();
+    for (const [name, fiber] of mounted.reverse()) {
+      try {
+        await fiber.dispose();
+      } catch (cleanupError) {
+        pluginLogger(ctx, 'plugin-profile').error(`Failed to dispose ${name} during ${label} profile rollback`, cleanupError);
+      } finally {
+        if (mountedPlugins.get(name) === fiber) mountedPlugins.delete(name);
+      }
+    }
     throw error;
   }
 }

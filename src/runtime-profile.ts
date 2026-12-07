@@ -188,7 +188,6 @@ export async function mountRuntimeProfile(
     return entry;
   });
   const coreEntries = entries.filter(({ plugin }) => plugin !== userPluginLoader);
-  await mountPluginProfile(ctx, 'Runtime', coreEntries, REQUIRED_RUNTIME_SERVICES, mounted);
   const loader = entries.find(({ plugin }) => plugin === userPluginLoader);
-  if (loader) await mountPluginProfile(ctx, 'Runtime', [loader], [], mounted);
+  await mountPluginProfile(ctx, 'Runtime', coreEntries, REQUIRED_RUNTIME_SERVICES, mounted, loader ? [loader] : []);
 }

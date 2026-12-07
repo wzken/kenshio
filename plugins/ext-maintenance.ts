@@ -44,7 +44,7 @@ export const schema: PluginConfigSchema = {
 // 诊断脱敏
 // ---------------------------------------------------------------------------
 
-const SECRET_KEY_RE = /api[_-]?key|token|secret|password|passwd|hash|authorization|credential|private[_-]?key/i;
+const SECRET_KEY_RE = /api[_-]?key|token|secret|password|passwd|hash|authorization|credential|private[_-]?key|^httpProxy$/i;
 const SECRET_VALUE_RE = /^(sk-[a-zA-Z0-9_-]{8,}|gh[pousr]_[a-zA-Z0-9]{10,}|Bearer\s+\S+)/i;
 const REDACTED = '***REDACTED***';
 
@@ -834,7 +834,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       : path.join(rootDir, 'core', '.boot-state.json');
   };
   const webui = ctx.webui as typeof ctx.webui & { totpState?: TotpStateStore };
-  const totp = webui.totpState ?? new TotpStateStore(path.join(pluginDir, 'security-totp.json'), Boolean(config.enableTotp));
+  const totp = webui.totpState ?? new TotpStateStore(path.join(pluginDir, 'security-totp.json'));
   if (!webui.totpState) {
     const fallbackStore = totp;
     ctx.webui.registerAuthHook(async (req) => {
@@ -1252,10 +1252,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       if (target === 'cache' || target === 'all') cleanFiles('cache');
       if (target === 'logs' || target === 'all') cleanFiles('logs');
       if (target === 'traces' || target === 'all') {
-        const result = ctx.storage.db.prepare(
-          "DELETE FROM turn_traces WHERE rowid IN (SELECT rowid FROM turn_traces WHERE started_at < ? AND finished_at > 0 AND outcome != 'running' ORDER BY started_at LIMIT ?)",
-        ).run(now - details.traces.retentionDays * CLEANUP_DAY_MS, details.traces.batchLimit);
-        details.traces.removedRows = Number(result.changes);
+        details.traces.removedRows = ctx.storage.pruneTurnTraces(
+          now - details.traces.retentionDays * CLEANUP_DAY_MS, details.traces.batchLimit,
+        );
       }
       return { ok: true, reclaimedBytes: details.cache.reclaimedBytes + details.logs.reclaimedBytes, details };
     } catch (error) {

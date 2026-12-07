@@ -81,6 +81,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
   private nextId = 1;
 
   constructor(ctx: Context, config: ApprovalPluginConfig = {}) {
+  private disposed = false;
     super(ctx, 'approval');
     this.ownerCtx = ctx;
     this.defaultTimeoutMs = DEFAULT_APPROVAL_TIMEOUT_MS;
@@ -88,6 +89,14 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
     this.updateConfig(config as unknown as Record<string, unknown>);
   }
 
+    ctx.effect(() => () => {
+      this.disposed = true;
+      for (const entry of this.pending.values()) entry.settle('cancelled', 'unloaded');
+      this.pending.clear();
+      for (const entry of this.proposals.values()) this.emitProposalDecision(entry, 'cancelled', 'unloaded');
+      this.proposals.clear();
+      this.answerers.length = 0;
+    });
   updateConfig(config: Record<string, unknown>): void {
     const timeout = Number(config.defaultTimeoutMs);
     this.defaultTimeoutMs = Number.isFinite(timeout)
@@ -99,12 +108,14 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
   registerAnswerer(answerer: ApprovalAnswerer, priority = 0): () => void {
     if (typeof answerer !== 'function') throw new Error('ApprovalAnswerer 必须是函数');
     const entry: AnswererEntry = { id: this.nextId++, priority, fn: answerer };
-    this.answerers.push(entry);
-    this.answerers.sort((a, b) => b.priority - a.priority || a.id - b.id);
-    return () => {
-      const idx = this.answerers.findIndex((item) => item.id === entry.id);
-      if (idx >= 0) this.answerers.splice(idx, 1);
-    };
+    return this.ctx.effect(() => {
+      this.answerers.push(entry);
+      this.answerers.sort((a, b) => b.priority - a.priority || a.id - b.id);
+      return () => {
+        const idx = this.answerers.findIndex((item) => item.id === entry.id);
+        if (idx >= 0) this.answerers.splice(idx, 1);
+      };
+    });
   }
 
   effectivePolicy(sessionId?: string): ApprovalPolicy {
@@ -160,7 +171,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       return outcome;
     };
 
-    if (signal?.aborted) return settle('cancelled');
+    if (this.disposed || signal?.aborted) return settle('cancelled');
     // 无人值守策略：不打扰任何应答者，确定性拒绝
     if (this.effectivePolicy(normalized.sessionId) === 'never') return settle('rejected');
     // waitForHuman 仅对当前请求有效，其他请求必须看到实际的队列轮询。
@@ -177,7 +188,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
 
     let decisionReason: string | undefined;
     let finished = false;
-    const expiredOrCancelled = () => signal?.aborted || Date.now() >= item.expiresAt;
+    const expiredOrCancelled = () => this.disposed || signal?.aborted || Date.now() >= item.expiresAt;
     const humanDecision = new Promise<ApprovalOutcome>((resolve) => {
       this.pending.set(requestId, {
         item,
@@ -199,6 +210,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       timer = setTimeout(() => resolve('cancelled'), Math.max(0, item.expiresAt - Date.now()));
       onAbort = () => resolve('cancelled');
       signal?.addEventListener('abort', onAbort, { once: true });
+      timer.unref?.();
     });
     try {
       if (expiredOrCancelled()) return settle('cancelled');
@@ -249,6 +261,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
   registerProposal(input: ApprovalProposalInput): ApprovalProposalRegistration {
     const now = Date.now();
     this.clearExpiredProposals(now);
+    if (this.disposed) return { ok: false, error: '审批服务已关闭。' };
     if (this.proposals.size >= MAX_PENDING_PROPOSALS) {
       return { ok: false, error: '待审批提案已满，请先处理现有提案。' };
     }

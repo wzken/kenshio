@@ -118,6 +118,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | StorageService | privacyClause | privacyClause(event: UnifiedMessageEvent, alias?: string): { sql: string; params: unknown[] }; |
 | StorageService | createVectorTable | createVectorTable(name: string, dim: number, type: 'float' \| 'int8'): void; |
 | StorageService | pruneExpiredCache | pruneExpiredCache(): number; |
+| StorageService | pruneTurnTraces | pruneTurnTraces(cutoffMs: number, batchLimit: number): number; |
 | StorageService | pruneCacheStorage | pruneCacheStorage(maxMb: number): number; |
 | StorageService | pruneWorkspaces | pruneWorkspaces(maxAgeMs: number): number; |
 | WebuiService | registerPage | registerPage(page: ExtPage): () => void; |

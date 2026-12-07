@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as extMaintenance from '../../plugins/ext-maintenance.ts';
 import { TotpStateStore } from '../../src/plugins/webui/totp-state.ts';
+import { StorageSqliteService } from '../../src/plugins/storage-sqlite/index.ts';
 
 function parseUstarTar(tarBuf: Buffer): Map<string, Buffer> {
   const entries = new Map<string, Buffer>();
@@ -71,6 +72,7 @@ describe('ext-maintenance plugin', () => {
         if (typeof dispose === 'function') disposers.push(dispose);
       },
       storage: {
+        pruneTurnTraces: StorageSqliteService.prototype.pruneTurnTraces,
         db: {
           pragma(sql: string) {
             pragmaCalls.push(sql);
@@ -469,9 +471,9 @@ describe('ext-maintenance plugin', () => {
     expect(await authHook({ body: {}, headers: {} })).toBe(false);
     expect(await authHook({ body: { totpCode: 'invalid' }, headers: {} })).toBe(false);
 
-    // AuthHook accepts valid code via body.totpCode or headers['x-totp']
+    // The login check accepts the current step only once, regardless of the input field.
     expect(await authHook({ body: { totpCode: validCode }, headers: {} })).toBe(true);
-    expect(await authHook({ body: {}, headers: { 'x-totp': validCode } })).toBe(true);
+    expect(await authHook({ body: {}, headers: { 'x-totp': validCode } })).toBe(false);
 
     // Disable 2FA with valid code
     const disableRes = verifyRoute({ body: { code: validCode, action: 'disable' } }, {});
@@ -594,7 +596,8 @@ describe('ext-maintenance plugin', () => {
       fs.writeFileSync(path.join(dataDir, 'endpoints.json'), JSON.stringify({ endpoints: [{ apiKey: 'sk-LeakInBackup999999' }] }));
       const pluginDir = path.join(dataDir, 'plugin-data', 'ext-maintenance');
       fs.mkdirSync(pluginDir, { recursive: true });
-      fs.writeFileSync(path.join(pluginDir, 'security-totp.json'), JSON.stringify({ secret: 'JBSWY3DPEHPK3PXP', enabled: true }));
+      const secret = extMaintenance.base32Encode(Buffer.from('fixed test secret'));
+      fs.writeFileSync(path.join(pluginDir, 'security-totp.json'), JSON.stringify({ secret, enabled: true }));
       extMaintenance.apply(createMockCtx(), { enableTotp: false, maxBackupKeep: 2 });
   
       await routes.get('POST /backup')!({ body: {} }, {});
