@@ -8,6 +8,8 @@
 | H-1 Studio 移动任务 | 更新投递目标时未检查会话配额 | 目标会话已满时拒绝移动，原任务保留在原会话 |
 | H-2 定时唤醒和 QQ 权限 | 调度事件携带群主角色，模型用量归因也依赖该角色 | 调度事件省略群角色，QQ 权限解析忽略合成事件的群角色。模型用量使用合成事件的 `callerId` |
 | M-11 QQ 申请通知 | 按白名单中的用户 UID 发送 | 只发送给平台字段精确匹配来源适配器的 UID，同一 UID 仅通知一次 |
+| QQ 动作插件在审批等待期间卸载 | 审批续体仍可在卸载后向平台派发动作 | 卸载取消待审批操作，已经通过审批的动作在最终派发前也检查插件是否仍然启用 |
+| QQ 申请处理等待平台回执 | 写回请求发起时的列表，可能覆盖期间的新增、裁决和清理 | 收到回执后重读列表，仅更新同一条仍待处理的申请 |
 
 ## 接口与状态
 
@@ -22,6 +24,8 @@
 ## 验证证据
 
 定向 Vitest 通过 6 个文件共 60 个测试。覆盖聊天编辑范围、目标配额、调度事件角色、真实 Actor 回合的用量归因和单适配器收件人。使用本地测试适配器验证消息投递。
+
+QQ 生命周期和申请列表回归测试使用真实插件卸载、审批服务和模拟平台适配器。覆盖待审批时卸载、归属复查时卸载，以及等待平台处理期间新增、裁决和清理其他申请。
 
 ```sh
 npx vitest run tests/plugins/ext-cron.test.ts tests/plugins/cron-scheduling.test.ts tests/plugins/ext-qq-actions-p32.test.ts tests/plugins/ext-qq-notify.test.ts tests/plugins/ext-qq-social.test.ts tests/engine/gates-wiring.test.ts

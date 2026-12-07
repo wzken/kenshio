@@ -116,6 +116,93 @@ describe('W3-01 reply.send 幂等 outbox', () => {
     expect(directive.status).toBe('acked');
   });
 
+  it('recovers the first confirmed reply and its ledger metadata after dispatcher restart', async () => {
+    const { db, deliver } = setup();
+    const original = createEffectDispatcher({ db, platform: { deliver }, now: () => NOW });
+    const effect = { type: 'reply.send', scopeKey: SCOPE, deliveryScopeKey: 'qq:group:200',
+      adapterId: 'onebot', personaId: 'brain', impulseId: 'original-impulse', idempotencyKey: 'confirmed-reply',
+      content: { segments: ['original', ' reply'] }, followupAtomIds: ['original-followup'] } as const;
+    const addFollowup = db.prepare(`INSERT INTO atoms(id,kind,scope_key,visibility,content,directive_json,created_at)
+      VALUES (?, 'directive', ?, 'group_shared', '', '{"status":"pending"}', ?)`);
+    addFollowup.run('original-followup', SCOPE, NOW);
+    addFollowup.run('unrelated-followup', SCOPE, NOW);
+    failAtomInsertOnce(db, 'original reply');
+    expect((await original.dispatch([effect]))[0]?.ok).toBe(false);
+    db.exec('DROP TRIGGER trg_w3_boom');
+    const restart = createEffectDispatcher({ db, now: () => NOW + 5000 });
+    const changed = { ...effect, adapterId: 'other', impulseId: 'other', content: { text: 'changed reply' },
+      followupAtomIds: ['unrelated-followup'] };
+    expect((await restart.dispatch([{ ...changed, personaId: 'other' }]))[0]?.error).toBe('effect_reply_scope_mismatch');
+    const [first, second] = await Promise.all([restart.dispatch([changed]), restart.dispatch([changed])]);
+    expect(first[0]).toMatchObject({ ok: true, receipt: { adapterId: 'onebot', messageId: 'msg-1' } });
+    expect(second[0]?.atomIds).toEqual(first[0]?.atomIds);
+    expect(deliver).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ content: effect.content }));
+    expect(db.prepare(`SELECT content, scope_key, persona_id, created_at, json_extract(meta, '$.impulseId') AS impulse
+      FROM atoms WHERE kind = 'utterance'`).all()).toEqual([
+      { content: 'original reply', scope_key: SCOPE, persona_id: 'brain', created_at: NOW, impulse: 'original-impulse' },
+    ]);
+    expect(db.prepare(`SELECT id, json_extract(directive_json, '$.status') AS status
+      FROM atoms WHERE kind = 'directive' ORDER BY id`).all()).toEqual([
+      { id: 'original-followup', status: 'acked' }, { id: 'unrelated-followup', status: 'pending' },
+    ]);
+  });
+
+  it.each(['throw', 'unknown receipt', 'definite failure'] as const)('settles an ordinary reply after %s', async (kind) => {
+    let attempts = 0;
+    const { db, deliver } = setup(async ({ scopeKey }) => {
+      if (++attempts > 1) return receipt(scopeKey, 'success');
+      if (kind === 'throw') throw new Error('lost acknowledgment');
+      return { ...receipt(scopeKey, ''), ok: false, error: 'failed', ...(kind === 'unknown receipt' ? { deliveryUnknown: true } : {}) };
+    });
+    const original = createEffectDispatcher({ db, platform: { deliver }, now: () => NOW });
+    const retry = createEffectDispatcher({ db, platform: { deliver }, now: () => NOW + 300_000 });
+    const effect = { type: 'reply.send', scopeKey: SCOPE, idempotencyKey: 'ordinary', content: { text: 'Hi' } } as const;
+    expect((await original.dispatch([effect]))[0]?.error).toBe(kind === 'definite failure' ? 'failed' : 'effect_delivery_unknown');
+    const result = (await retry.dispatch([effect]))[0];
+    if (kind === 'definite failure') {
+      expect(result?.ok).toBe(true);
+      expect(deliver).toHaveBeenCalledTimes(2);
+    } else {
+      expect(result?.error).toBe('effect_delivery_unknown');
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(db.prepare('SELECT 1 FROM atoms').get()).toBeUndefined();
+    }
+  });
+
+  it('fails closed on a confirmed legacy row without a reply snapshot and an orphaned sending row', async () => {
+    const { db, deliver } = setup();
+    const insert = db.prepare(`INSERT INTO effect_outbox(scope_key,idempotency_key,status,created_at,updated_at)
+      VALUES (?, ?, ?, ?, ?)`);
+    insert.run(SCOPE, 'legacy', 'delivered', NOW, NOW);
+    insert.run(SCOPE, 'orphaned', 'sending', NOW, NOW);
+    const effects = createEffectDispatcher({ db, platform: { deliver }, now: () => NOW + 300_000 });
+    const probe = (idempotencyKey: string) => ({ type: 'reply.send', scopeKey: SCOPE, idempotencyKey, content: { text: 'Hi' } } as const);
+    const result = await effects.dispatch([probe('legacy'), probe('orphaned')]);
+    expect(result.map(({ error }) => error)).toEqual(['effect_reply_snapshot_unavailable', 'effect_delivery_unknown']);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(db.prepare('SELECT 1 FROM atoms').get()).toBeUndefined();
+  });
+
+  it('fences both new work and late adapter success after the dispatcher lifetime ends', async () => {
+    const gate = Promise.withResolvers<DeliveryReceipt>();
+    const { db, deliver } = setup(() => gate.promise);
+    const lifetime = new AbortController();
+    const effects = createEffectDispatcher({ db, platform: { deliver }, now: () => NOW, lifetime: lifetime.signal });
+    const effect = { type: 'reply.send', scopeKey: SCOPE, content: { text: 'hi' }, idempotencyKey: 'slow-reply' } as const;
+    const pending = effects.dispatch([effect]);
+    const concurrent = createEffectDispatcher({ db, platform: { deliver }, now: () => NOW + 300_000 });
+    expect((await concurrent.dispatch([effect]))[0]?.error).toBe('effect_in_flight');
+    lifetime.abort();
+    expect(db.prepare('SELECT status FROM effect_outbox').pluck().get()).toBe('delivery_unknown');
+    expect((await pending)[0]?.error).toBe('effect_delivery_unknown');
+    gate.resolve(receipt(SCOPE, 'late'));
+    await gate.promise;
+    expect((await effects.dispatch([{ ...effect, idempotencyKey: 'new-reply' }]))[0]?.error).toBe('delivery_cancelled');
+    expect((await concurrent.dispatch([effect]))[0]?.error).toBe('effect_delivery_unknown');
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(db.prepare('SELECT 1 FROM atoms').get()).toBeUndefined();
+  });
+
   it('W3-01: 并发同一条 effect 只投递一次，另一路返回 effect_in_flight', async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -207,7 +294,7 @@ describe('W3-01 reply.send 幂等 outbox', () => {
     const effect = {
       type: 'message.deliver', scopeKey: SCOPE, idempotencyKey: 'terminal-2', content: { text: 'result' },
     } as const;
-    expect((await effects.dispatch([effect]))[0]).toMatchObject({ ok: false, error: 'ack timeout' });
+    expect((await effects.dispatch([effect]))[0]).toMatchObject({ ok: false, error: 'effect_delivery_unknown' });
     const recreated = createEffectDispatcher({ db, platform: { deliver }, now: () => Date.now() + 300_000 });
     expect((await recreated.dispatch([effect]))[0]).toMatchObject({ ok: false, error: 'effect_delivery_unknown' });
     expect(deliver).toHaveBeenCalledTimes(1);
@@ -219,7 +306,7 @@ describe('W3-01 reply.send 幂等 outbox', () => {
       idempotencyKey: 'proactive:openloop:loop', content: { text: '答辩怎么样？' } } as const;
     db.exec(`CREATE TRIGGER simulate_crash BEFORE UPDATE ON effect_outbox WHEN NEW.status = 'delivered'
       BEGIN SELECT RAISE(ABORT, 'local acknowledgment interrupted'); END;`);
-    expect((await effects.dispatch([effect]))[0]?.ok).toBe(false);
+    expect((await effects.dispatch([effect]))[0]).toMatchObject({ ok: false, error: 'effect_delivery_unknown' });
     db.exec('DROP TRIGGER simulate_crash');
     expect(db.prepare('SELECT status FROM effect_outbox').pluck().get()).toBe('sending');
     const restarted = createEffectDispatcher({ db, platform: { deliver }, now: () => Date.now() + 300_000 });

@@ -94,7 +94,7 @@ export interface TurnRunnerOptions {
 }
 
 export interface TurnRunner {
-  submit(event: UnifiedMessageEvent, inbound?: InboundMessage, signal?: AbortSignal): Promise<TurnJobResult>;
+  submit(event: UnifiedMessageEvent, inbound?: InboundMessage, signal?: AbortSignal, onTurnStart?: () => void): Promise<TurnJobResult>;
   shutdown(): Promise<void>;
   /** 最近一次编译出的稳定前缀（测试/自检用）。 */
   lastStablePrefix(scopeKey: ScopeKey): string | undefined;
@@ -207,11 +207,13 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     }
   }
   const pending = new Map<string, TurnBatchEntry>();
+  const detachTraces = new Set<() => void>();
   const activePersonas = new Map<ScopeKey, PersonaContext>();
   const wakeStates = new Map<ScopeKey, WakeGateState>();
   const emptyMentionWaits = new Map<string, EmptyMentionWait>();
   const stablePrefixes = new Map<ScopeKey, string>();
   let closed = false;
+  let shutdown: Promise<void> | undefined;
 
   function isAdmin(event: UnifiedMessageEvent): boolean {
     const auth = ctx.get('auth');
@@ -513,9 +515,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
   }
 
   async function deliverText(scopeKey: ScopeKey, event: UnifiedMessageEvent, text: string, signal: AbortSignal): Promise<void> {
-    if (!text.trim()) return;
+    if (closed || signal.aborted || !text.trim()) return;
     const reviewed = reviewOutboundText(text);
     const receipt = await platform.deliver({ scopeKey, ...replyRoute(event), content: { text: reviewed.text }, signal });
+    if (closed) return;
     if (!receipt.ok) log.warn(`系统提示投递失败: ${receipt.error ?? 'unknown'}`);
     else wakeStateOf(scopeKey).lastBotMessageAt = now();
   }
@@ -703,9 +706,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       error?: string,
       committedContent?: ReplyContent,
     ): void => {
+      if (closed) return;
       persistInbound();
       for (const entry of entries) entry.outcome = result;
       recordFinish(base, result, error);
+      detachTraces.delete(recordDetached);
       if (!turnStarted) return;
       turnStarted = false;
       try {
@@ -729,10 +734,13 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     let reasonMs = 0;
     let lastUsage: TurnMeta['usage'];
     const abortTurn = (): boolean => {
+      if (closed) return true;
       if (!signal.aborted) return false;
       finish(trace(), 'aborted', 'aborted');
       return true;
     };
+    const recordDetached = () => recordFinish(trace(), 'aborted', 'shutdown_grace_exceeded');
+    detachTraces.add(recordDetached);
 
     try {
       if (abortTurn()) return;
@@ -953,7 +961,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       // 先宣告回合开始，保留富化和引用展开期间的 /stop 归属检查。
       turnStarted = true;
       try {
-        ctx.emit('turn/started', { event, scopeKey });
+        ctx.emit('turn/started', { event, scopeKey, platformScopeKey });
       } catch (err) {
         log.warn('turn/started 监听器失败（忽略）', err);
       }
@@ -1036,7 +1044,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       const decision: Decision = { decidedBy: {} };
       const req: PipelineRequest = { event, decision, contextSlots: {}, tools: [], history: [] };
       // 显式回合规则（模型/人格/工具白名单）：首个写入字段锁定，无优先级竞争。
-      const halted = await pipeline.runTurnRules(req);
+      const halted = await pipeline.runTurnRules(req, signal);
       if (abortTurn()) return;
       gates.push({ node: 'compile_working_memory', allowed: !halted, ...(halted ? { reason: `rule_halt:${halted}` } : {}) });
       if (halted) {
@@ -1330,8 +1338,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         ...(lastUsage ? { usage: lastUsage } : {}),
         timings: { compileMs, reasonMs, totalMs: now() - startedAt },
       }, signal);
+      if (abortTurn()) return;
       if (finalContent === null) {
-        if (abortTurn()) return;
         finish(trace(), 'blocked', 'after_llm_cancelled');
         return;
       }
@@ -1373,6 +1381,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       } else {
         outcomes = await effects.dispatch(effectsBatch, { impulse, signal });
       }
+      if (closed) return;
       const ok = outcomes.length > 0 && outcomes.every((item) => item.ok);
       if (!ok) {
         if (abortTurn()) return;
@@ -1387,6 +1396,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       log.warn(`turn 执行失败: ${errorMessage(err)}`);
       finish(trace(), 'failed', errorMessage(err));
     } finally {
+      detachTraces.delete(recordDetached);
       turnPersonaContexts.delete(event);
       turnToolCeilings.delete(event);
       if (personaContext && activePersonas.get(scopeKey) === personaContext) activePersonas.delete(scopeKey);
@@ -1411,6 +1421,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     job: ActorJob,
     event: UnifiedMessageEvent,
     inbound?: InboundMessage,
+    onTurnStart?: () => void,
   ): Promise<TurnJobResult> {
     if (closed) throw new Error('turn runner closed');
     const entry: TurnBatchEntry = {
@@ -1422,7 +1433,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     pending.set(job.id, entry);
     try {
       const result = await actor.submit(job, async (bucket) => {
-        if (bucket.signal.aborted) return;
+        if (closed || bucket.signal.aborted) return;
+        onTurnStart?.();
         const entries: TurnBatchEntry[] = [];
         const mergedJobs: ActorJob[] = [];
         for (const item of bucket.jobs) {
@@ -1459,10 +1471,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
   }
 
   return {
-    async submit(event, inbound, signal): Promise<TurnJobResult> {
-      const job = makeJob(event, signal);
+    async submit(event, inbound, signal, onTurnStart): Promise<TurnJobResult> {
+      const job = makeJob(event, signal ?? (onTurnStart ? new AbortController().signal : undefined));
       if (closed) throw new Error('turn runner closed');
-      if (signal) return enqueueJob(job, event, inbound);
+      if (signal || onTurnStart) return enqueueJob(job, event, inbound, onTurnStart);
       const activeKey = actor.running(job.scopeKey);
       const prefix = `${job.scopeKey}:`;
       const targetActorUid = activeKey?.startsWith(prefix)
@@ -1518,16 +1530,18 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       return enqueueJob(job, event, inbound);
     },
 
-    async shutdown(): Promise<void> {
-      closed = true;
-      pending.clear();
-      wakeStates.clear();
-      try {
-        await actor.flush();
-      } finally {
+    shutdown(): Promise<void> {
+      shutdown ??= actor.shutdown().finally(() => {
+        closed = true;
+        for (const recordDetached of detachTraces) recordDetached();
+        detachTraces.clear();
+        pending.clear();
+        activePersonas.clear();
+        wakeStates.clear();
         for (const wait of emptyMentionWaits.values()) clearTimeout(wait.timer);
         emptyMentionWaits.clear();
-      }
+      });
+      return shutdown;
     },
 
     lastStablePrefix(scopeKey: ScopeKey): string | undefined {

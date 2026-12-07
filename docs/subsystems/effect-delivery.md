@@ -6,7 +6,7 @@
 
 ## 主运行路径
 
-`src/engine/turn-runner.ts` 收集并装饰 effects，提交阶段调用 `src/engine/effects.ts`。发送前创建 outbox 幂等声明；平台确认成功后先标记已投递，再在事务中落 assistant utterance 并回填 atom id。后续重试可补齐账本写入，不应重复发送。
+`src/engine/turn-runner.ts` 收集并装饰 effects，提交阶段调用 `src/engine/effects.ts`。发送前创建 outbox 幂等声明，并持久化原回复的账本正文、作用域、人格、回合和跟进标识。平台确认成功后先标记已投递，再用原始快照在单事务中落 assistant utterance、回填 atom id 并确认跟进。重试和进程重启后都能用该快照补齐账本。
 
 ## 状态与契约
 
@@ -18,7 +18,7 @@
 
 ## 失败行为
 
-明确失败的回执会释放投递占位。`message.deliver` 收到不确定的回执或抛错时标记 `delivery_unknown`，后续同键请求会被拒绝。这一路径也有独立的 outbox 容量上限。`reply.send` 若投递抛错，仍处于 `sending`，超出等待窗口后可以重试。已有 `delivered` 记录时，`reply.send` 重试只补写账本。Open Loops 的固定提醒键遇到不确定回执、投递抛错或恢复时的滞留 `sending` 会转为 `delivery_unknown`。调度器收到该结果后立即结束提醒，即使 Actor 同时取消，下一轮也无需重新生成提醒。
+平台明确确认未发送时释放投递占位，允许重试。`reply.send` 和 `message.deliver` 遇到不确定回执、投递抛错或停机时仍在等待的回执，都标记为 `delivery_unknown`。重试遇到超过两分钟且无人持有的 `sending` 记录也转为 `delivery_unknown`。同键请求在预留期内返回 `effect_in_flight`，结果不确定后返回 `effect_delivery_unknown`。普通回复的不确定记录和已投递但尚未补写账本的记录继续保留。独立传输消息沿用专用的容量和过期限制。旧回复若已投递且既缺少可验证的账本原子，又没有有效快照，恢复请求会被拒绝。Open Loops 调度器收到不确定结果后结束提醒。
 
 ## 源码与验证
 

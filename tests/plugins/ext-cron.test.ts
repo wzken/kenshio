@@ -57,6 +57,8 @@ async function createCronEnv(options: {
   jobTimeoutMs?: number;
   maxJobsPerSession?: number;
   onAgent?: (event: UnifiedMessageEvent, signal: AbortSignal) => Promise<void>;
+  beforeActorRun?: () => Promise<void>;
+  duringDelivery?: () => Promise<void>;
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `kenshio-ext-cron-${++dirSeq}-`));
   const dataDir = path.join(root, 'data');
@@ -102,6 +104,7 @@ async function createCronEnv(options: {
     async deliverToSession(adapterId: string, sessionId: string, content: ReplyContent) {
       const text = typeof content === 'string' ? content : content.text ?? '';
       sentMessages.push({ target: { platform: adapterId, sessionId }, content });
+      await options.duringDelivery?.();
       return {
         ok: true,
         adapterId,
@@ -132,6 +135,7 @@ async function createCronEnv(options: {
         impulse: { kind: string; scopeKey: string; network: string; text: string };
       };
       actorSubmissions.push(submission);
+      await options.beforeActorRun?.();
       await run();
       return {
         ids: [submission.id],
@@ -153,7 +157,8 @@ async function createCronEnv(options: {
   } as never);
 
   ctx.provide('ingress', {
-    async submit(event: UnifiedMessageEvent, signal: AbortSignal) {
+    async submit(event: UnifiedMessageEvent, signal: AbortSignal, submitOptions?: { onTurnStart?: () => void }) {
+      submitOptions?.onTurnStart?.();
       ingressEvents.push(event);
       if (options.onAgent) await options.onAgent(event, signal);
       else await event.reply('agent-reply');
@@ -590,6 +595,62 @@ describe('ext-cron atomic scheduling', () => {
     expect(h.sentMessages).toHaveLength(1);
   });
 
+  it.each(['waiting for Actor', 'inside adapter'])('settles a one-shot correctly when reloading %s', async (phase) => {
+    const gate = Promise.withResolvers<void>();
+    let actorEntries = 0;
+    const h = await createCronEnv({
+      tickIntervalMs: 50,
+      beforeActorRun: async () => {
+        if (++actorEntries === 1 && phase === 'waiting for Actor') await gate.promise;
+      },
+      duringDelivery: async () => {
+        if (phase === 'inside adapter') await gate.promise;
+      },
+    });
+    const runAt = Date.now() - 1_000;
+    h.routes.get('POST /jobs')!({ body: { id: 'reload-once', name: 'reload-once', runAt, action: 'message',
+      payload: 'harmless reminder', target: { platform: 'onebot', sessionId: 'onebot:group:300' } } }, {});
+    const db = h.ctx.storage.db;
+    const state = () => db.prepare('SELECT enabled, next_run_at, claiming FROM ext_cron_jobs WHERE id=?').get('reload-once');
+    try {
+      await waitFor(() => phase === 'waiting for Actor' ? actorEntries === 1 : h.sentMessages.length === 1);
+      expect(state()).toEqual(phase === 'waiting for Actor'
+        ? { enabled: 1, next_run_at: runAt, claiming: 1 }
+        : { enabled: 0, next_run_at: null, claiming: 1 });
+
+      await h.reload();
+      gate.resolve();
+      await waitFor(() => h.sentMessages.length === 1);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      expect(h.sentMessages.map(({ content }) => content)).toEqual(['harmless reminder']);
+      expect(state()).toEqual({ enabled: 0, next_run_at: null, claiming: 0 });
+      expect(actorEntries).toBe(phase === 'waiting for Actor' ? 2 : 1);
+    } finally {
+      gate.resolve();
+    }
+  });
+
+  it('rejects an edit while a due reminder is claimed and accepts the edit after completion', async () => {
+    const gate = Promise.withResolvers<void>();
+    const h = await createCronEnv({ tickIntervalMs: 50, beforeActorRun: () => gate.promise });
+    const target = { platform: 'onebot', sessionId: 'onebot:group:300' };
+    h.routes.get('POST /jobs')!({ body: { id: 'edit-after-claim', name: 'reminder', runAt: Date.now() - 1_000,
+      action: 'message', payload: 'original reminder', target } }, {});
+    const edit = () => h.routes.get('PUT /jobs/:id')!({ params: { id: 'edit-after-claim' }, body: { payload: 'edited reminder' } }, {});
+    const db = h.ctx.storage.db;
+    const claiming = () => db.prepare("SELECT claiming FROM ext_cron_jobs WHERE id='edit-after-claim'").pluck().get();
+    try {
+      await waitFor(() => h.actorSubmissions.length === 1);
+      expect(claiming()).toBe(1);
+      expect(edit()).toMatchObject({ ok: false, error: '任务正在等待或执行，稍后再编辑' });
+    } finally {
+      gate.resolve();
+    }
+    await waitFor(() => claiming() === 0);
+    expect(h.sentMessages.map(({ content }) => content)).toEqual(['original reminder']);
+    expect(edit()).toMatchObject({ ok: true, job: { payload: 'edited reminder' } });
+  });
+
   it('uses the real PlatformManager network instead of inferring from adapter ids', async () => {
     const h = await createCronEnv();
     const post = h.routes.get('POST /jobs')!;
@@ -781,8 +842,8 @@ describe('ext-cron atomic scheduling', () => {
     expect(h.routes.get('GET /jobs')!({}, {})).toMatchObject({ jobs: [], logs: [] });
   });
 
-  async function createLiveCron(llm = createFakeLlm()) {
-    const h = await createLiveHarness({ llm });
+  async function createLiveCron(llm = createFakeLlm(), tickIntervalMs = 60_000, admins?: readonly string[]) {
+    const h = await createLiveHarness({ llm, admins });
     cleanups.push(() => h.close());
     type Route = (req: Pick<WebuiRequest, 'body' | 'params'>) => unknown;
     const routes = new Map<string, Route>();
@@ -793,12 +854,79 @@ describe('ext-cron atomic scheduling', () => {
         return () => {};
       },
     } as never);
-    await h.ctx.plugin({ name: extCron.name, inject: extCron.inject.required, apply: extCron.apply }, { tickIntervalMs: 60_000 });
-    const add = (id: string, payload: string, platform = 'onebot') => routes.get('POST /jobs')!({ body: {
-      id, name: id, delayMinutes: 10, action: 'agent', payload, target: { platform, sessionId: `${platform}:group:100` },
+    const attach = () => h.ctx.plugin({ name: extCron.name, inject: extCron.inject.required, apply: extCron.apply }, { tickIntervalMs });
+    let scope = await attach();
+    const reload = async () => {
+      await scope.dispose();
+      scope = await attach();
+    };
+    const add = (id: string, payload: string, platform = 'onebot', runAt?: number) => routes.get('POST /jobs')!({ body: {
+      id, name: id, ...(runAt === undefined ? { delayMinutes: 10 } : { runAt }),
+      action: 'agent', payload, target: { platform, sessionId: `${platform}:group:100` },
     } });
-    return { h, add, run: (id: string) => routes.get('POST /jobs/:id/run')!({ params: { id } }), list: () => routes.get('GET /jobs')!({}) };
+    return { h, add, reload, run: (id: string) => routes.get('POST /jobs/:id/run')!({ params: { id } }), list: () => routes.get('GET /jobs')!({}) };
   }
+
+  it('retries a scheduled agent after reloading while it waits in the real Actor queue', async () => {
+    const llm = createFakeLlm();
+    const { h, add, reload } = await createLiveCron(llm, 50);
+    const gate = Promise.withResolvers<void>();
+    const chat = llm.service.chat.bind(llm.service);
+    llm.service.chat = async (req) => {
+      if (req.task === 'chat' && req.callerId !== 'ext-cron') await gate.promise;
+      return chat(req);
+    };
+    const scopeKey = 'qq:group:100';
+    const first = h.send(groupEvent({ messageId: 'blocking-agent-reload', text: '先等一下' }));
+    const runAt = Date.now() - 1_000;
+    const state = () => h.db.prepare("SELECT enabled, next_run_at, claiming FROM ext_cron_jobs WHERE id='agent-reload'").get();
+    try {
+      await h.waitFor(() => Boolean(h.ctx.actor!.running(scopeKey)));
+      expect(add('agent-reload', '发送定时问候', 'onebot', runAt)).toMatchObject({ ok: true });
+      await h.waitFor(() => h.ctx.actor!.pending(scopeKey) === 1);
+      expect(state()).toEqual({ enabled: 1, next_run_at: runAt, claiming: 1 });
+
+      await reload();
+      expect(llm.calls.filter(({ callerId }) => callerId === 'ext-cron')).toHaveLength(0);
+      await h.waitFor(() => h.ctx.actor!.pending(scopeKey) === 1);
+    } finally {
+      gate.resolve();
+      await first;
+    }
+    await vi.waitFor(() => expect(state()).toEqual({ enabled: 0, next_run_at: null, claiming: 0 }));
+    expect(llm.calls.filter(({ task, callerId }) => task === 'chat' && callerId === 'ext-cron')).toHaveLength(1);
+  });
+
+  it('blocks a scheduled Agent when its creator loses admin rights in the real Actor queue', async () => {
+    const llm = createFakeLlm();
+    const { h, list } = await createLiveCron(llm, 50, ['cron-owner']);
+    const gate = Promise.withResolvers<void>();
+    const chat = llm.service.chat.bind(llm.service);
+    llm.service.chat = async (request) => {
+      if (request.task === 'chat' && request.callerId !== 'ext-cron') await gate.promise;
+      return chat(request);
+    };
+    const source = groupEvent({ senderId: 'cron-owner' });
+    const first = h.send(groupEvent({ messageId: 'blocking-agent-revocation', text: '先等一下' }));
+    try {
+      await h.waitFor(() => Boolean(h.ctx.actor!.running('qq:group:100')));
+      const created = await h.ctx.pipeline.invokeTool('schedule_task', {
+        id: 'revoke-queued-agent', name: '撤权检查', runAt: Date.now() - 1_000, action: 'agent', payload: '发送定时问候',
+      }, source);
+      expect(created).toContain('已创建定时任务');
+      await h.waitFor(() => h.ctx.actor!.pending('qq:group:100') === 1);
+      fs.writeFileSync(path.join(h.root, 'data', 'admins.json'), '[]');
+    } finally {
+      gate.resolve();
+      await first;
+    }
+
+    await vi.waitFor(() => expect(list()).toMatchObject({
+      jobs: [expect.objectContaining({ id: 'revoke-queued-agent', enabled: false })],
+      logs: [expect.objectContaining({ jobId: 'revoke-queued-agent', ok: false, detail: expect.stringContaining('管理员权限') })],
+    }));
+    expect(llm.calls.filter(({ callerId }) => callerId === 'ext-cron')).toHaveLength(0);
+  });
 
   it('retains own-run authorization through the live Actor queue and cloned turn event', async () => {
     const llm = createFakeLlm({ toolCallsQueue: [[], [{ id: 'check-cron', name: 'cron_fixture_cancel', args: {} }]] });

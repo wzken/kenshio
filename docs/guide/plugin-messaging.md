@@ -35,7 +35,7 @@ const reply: ReplyContent = {
 };
 ```
 
-适配器声明 `capabilities.forward: true` 时会发送原生合并转发；不支持该能力的平台会自动把各节点的发送者与正文展开为普通消息。
+适配器声明 `capabilities.forward: true` 时可以发送原生合并转发。缺少该能力时，平台枢纽会把各节点的发送者和正文追加到普通文本消息。
 
 ## 2. 零副作用交互卡片（`createActionCardBlock`）
 
@@ -58,7 +58,7 @@ return `排查已完成。\n\n${card}`;
 
 ## 3. 右侧工作台交稿产物（`createDeliverable`）
 
-生成报告、表格或代码文件时，通过 `createDeliverable` 声明交稿产物；WebChat 会在右侧单栏产物抽屉直接预览，IM 渠道自动降级为文件附件：
+生成报告、表格或代码文件后，通过 `createDeliverable` 声明 WebChat 可预览的交稿产物。给 IM 渠道发送本地报告时，同时在 `files` 中声明附件。以下示例假设报告已写入相应工作区：
 
 ```ts
 import { createDeliverable, type ReplyContent } from '#kenshio/sdk';
@@ -72,6 +72,7 @@ const deliverable = createDeliverable({
 const result: ReplyContent = {
   text: '周报已写好，可在右侧抽屉查看。',
   deliverables: [deliverable],
+  files: [{ name: 'weekly.md', file: '/path/to/workspace/reports/weekly.md' }],
 };
 ```
 
@@ -79,14 +80,20 @@ const result: ReplyContent = {
 
 ## 4. 主动推送消息（`ctx.platform`）
 
-在定时任务或异步回调中需要主动向指定会话发消息时，通过 `ctx.platform` 投递，无需耦合具体平台 SDK：
+定时任务和异步回调可以通过 `ctx.platform.deliver` 主动发送消息。`scopeKey` 使用 `<network>:<chatType>:<targetId>` 格式，QQ 网络为 `qq`。平台枢纽会为该网络选择适配器。需要指定 OneBot 时，可另传 `adapterId: 'onebot'`。
 
 ```ts
-const platform = ctx.get('platform');
-if (platform) {
-  await platform.deliver({
-    endpoint: 'onebot:group:123456789',
+import type { Context } from '#kenshio/sdk';
+
+export async function sendBriefing(ctx: Context, signal: AbortSignal): Promise<void> {
+  const platform = ctx.get('platform');
+  if (!platform) throw new Error('平台服务未就绪');
+
+  const receipt = await platform.deliver({
+    scopeKey: 'qq:group:123456789',
     content: { text: '早安！今日简报已就绪。' },
+    signal,
   });
+  if (!receipt.ok) throw new Error(receipt.error ?? '简报投递失败');
 }
 ```

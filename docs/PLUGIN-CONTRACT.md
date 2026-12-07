@@ -83,12 +83,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | PipelineService | invokeTool | invokeTool(name: string, args: unknown, event?: UnifiedMessageEvent, signal?: AbortSignal): Promise<string \| ReplyContent>; |
 | PipelineService | listTools | listTools(): ToolInfo[]; |
 | PipelineService | setToolPolicy | setToolPolicy(name: string, policy: ToolPolicy \| null): void; |
+| PipelineService | setToolPolicySourceAvailable | setToolPolicySourceAvailable(source: string, available: boolean \| null): boolean \| undefined; |
+| PipelineService | suspendToolPolicySource | suspendToolPolicySource(source: string): void; |
 | PipelineService | isSlashOnlyCommand | isSlashOnlyCommand(text: string, chatType?: ChatType, isAtBot?: boolean): boolean; |
 | PipelineService | handleControl | handleControl(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<boolean>; |
 | PipelineService | getSafetyPolicy | getSafetyPolicy?(): { blockedWords: readonly string[]; replyText: string }; |
 | PipelineService | getConfig | getConfig?(): PipelineRuntimeConfig; |
 | PipelineService | updateConfig | updateConfig?(raw: Record<string, unknown>): void; |
-| PipelineService | runTurnRules | runTurnRules(req: PipelineRequest, signal?: AbortSignal, options?: { failClosed?: boolean }): Promise<string \| undefined>; |
+| PipelineService | runTurnRules | runTurnRules(req: PipelineRequest, signal?: AbortSignal): Promise<string \| undefined>; |
 | PipelineService | selectTools | selectTools( event: UnifiedMessageEvent, decision: Decision, isAdmin: boolean, ): { tools: ToolSpec[]; droppedTools: number }; |
 | PipelineService | waitNextReply | waitNextReply(options: WaitNextReplyOptions): Promise<UnifiedMessageEvent \| null>; |
 | PipelineService | consumePendingWaiter | consumePendingWaiter?(event: UnifiedMessageEvent): boolean; |
@@ -370,7 +372,7 @@ ctx.pipeline.registerTool({
 | TurnMeta | interface | export interface TurnMeta { usage?: LlmUsage; timings: { compileMs: number; reasonMs: number; totalMs: number; }; } |
 | TurnRouting | interface | export interface TurnRouting { model?: ModelSlotValue; personaId?: string; allowedTools?: string[]; /** 非空即终止本轮（原因写入 step trace）。 */ halt?: string; } |
 | TurnRule | interface | export interface TurnRule { /** 规则所有者（插件名），写入 `decision.decidedBy` 做溯源。 */ readonly id: string; resolve( req: PipelineRequest, ): TurnRouting \| undefined \| void |
-| TurnStarted | interface | export interface TurnStarted { event: UnifiedMessageEvent; scopeKey: ScopeKey; } |
+| TurnStarted | interface | export interface TurnStarted { event: UnifiedMessageEvent; platformScopeKey: ScopeKey; scopeKey: ScopeKey; } |
 | UnifiedImpulse | interface | export interface UnifiedImpulse { id: string; kind: ImpulseKind; scopeKey: ScopeKey; chatType: ChatType; /** 逻辑记忆域：qq / web。 */ network: string; adapterId?: str |
 | UnifiedMessageEvent | interface | export interface UnifiedMessageEvent { platform: string; chatType: ChatType; /** 适配器视角的会话键（`group:<gid>` / `private:<uid>`）；仅供插件历史与 WebChat 使用。 */ sessionId: st |
 | UtteranceInput | interface | export interface UtteranceInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; personaId?: string; adapterId?: string; content: string; enrichedText |

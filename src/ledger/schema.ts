@@ -439,6 +439,7 @@ export const LEDGER_DDL: readonly string[] = [
     status TEXT NOT NULL DEFAULT 'sending',
     message_id TEXT,
     atom_id TEXT,
+    reply_snapshot TEXT,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (scope_key, idempotency_key)
@@ -510,6 +511,7 @@ const ADDITIVE_COLUMNS: readonly { table: string; column: string; ddl: string }[
   { table: 'atoms', column: 'access_count', ddl: 'INTEGER NOT NULL DEFAULT 0' },
   { table: 'atoms', column: 'last_access_at', ddl: 'INTEGER' },
   { table: 'core_blocks', column: 'persona_id', ddl: 'TEXT' },
+  { table: 'effect_outbox', column: 'reply_snapshot', ddl: 'TEXT' },
   {
     table: 'personas',
     column: 'tool_mode',

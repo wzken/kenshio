@@ -30,7 +30,7 @@ import { bindSlashArgs, ToolDeniedError, ToolRegistry } from './tool-registry.ts
 import { runToolPostHooks, runToolPreHooks } from './tool-interception.ts';
 import { installControlTools, trackTurns, TurnControl } from './pipeline-control.ts';
 import { evaluateSafetyGate } from './nodes/safety-gate.ts';
-import { raceWithSignal } from './timeout.ts';
+import { createDeadline, raceWithSignal } from './timeout.ts';
 import { matchCommandPrefix, normalizeWakePrefixes, stripLeadingBotMention } from './wake-prefix.ts';
 import { redactLogText } from '../plugins/logging/index.ts';
 
@@ -583,6 +583,14 @@ class PipelineServiceImpl extends Service implements PipelineService {
     this.registry.setPolicy(toolName, policy);
   }
 
+  setToolPolicySourceAvailable(source: string, available: boolean | null): boolean | undefined {
+    return this.registry.setPolicySourceAvailable(source, available);
+  }
+
+  suspendToolPolicySource(source: string): void {
+    this.registry.suspendPolicySource(source);
+  }
+
   /**
    * 斜杠执行错误转为用户提示。调用方取消时立即停止。
    */
@@ -705,13 +713,13 @@ class PipelineServiceImpl extends Service implements PipelineService {
     // 斜杠直通也受当前会话回合规则约束；否则 disabledPlugins 只裁 LLM schema，
     // 用户仍能通过 0-token 指令调用被禁用插件。
     const decision: Decision = { decidedBy: {} };
-    const halted = await raceWithSignal(this.runTurnRules({
+    const halted = await this.runTurnRules({
       event,
       decision,
       contextSlots: {},
       tools: [],
       history: [],
-    }, signal), signal);
+    }, signal);
     signal?.throwIfAborted();
     const allowedTools = Array.isArray(decision.allowedTools)
       ? new Set(decision.allowedTools)
@@ -758,22 +766,31 @@ class PipelineServiceImpl extends Service implements PipelineService {
 
   /**
    * 模型、人格和系统提示采用首个写入值，工具白名单取所有限制的交集。
-   * 规则异常或超时只跳过该规则。
+   * 规则异常或超时终止本轮，避免绕过会话策略。
    * 返回 halt 原因（无则 undefined）。
    */
-  async runTurnRules(req: PipelineRequest, signal?: AbortSignal, options?: { failClosed?: boolean }): Promise<string | undefined> {
+  async runTurnRules(req: PipelineRequest, signal?: AbortSignal): Promise<string | undefined> {
     const { decision } = req;
     const locked = new Set<string>();
     let halted: string | undefined;
     for (const { rule } of [...this.turnRules]) {
       signal?.throwIfAborted();
       let routing: TurnRouting | undefined | void;
+      const deadline = createDeadline(signal, this.config.hookTimeoutMs, 'TURN_RULE');
       try {
-        routing = await withTimeout(`turn-rule:${rule.id}`, this.config.hookTimeoutMs, () => rule.resolve(req));
+        routing = await raceWithSignal(Promise.resolve().then(() => {
+          deadline.signal.throwIfAborted();
+          return rule.resolve(req);
+        }), deadline.signal);
+        deadline.signal.throwIfAborted();
       } catch (err) {
+        signal?.throwIfAborted();
         console.error(`[pipeline] turn rule "${rule.id}" error:`, err);
-        if (options?.failClosed) return 'turn_rule_unavailable';
-        continue;
+        decision.abort = true;
+        decision.decidedBy.abort ??= rule.id;
+        return 'turn_rule_unavailable';
+      } finally {
+        deadline.dispose();
       }
       if (!routing) continue;
       if (routing.halt && !halted) {

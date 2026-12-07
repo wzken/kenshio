@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { Context, type ScopeKey } from '../src/contracts.ts';
+import { DEFAULT_STOP_GRACE_MS } from '../src/engine/actor.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import { createProactiveConfigStore } from '../src/ledger/proactive-config.ts';
 import { createProactiveFeedback } from '../src/engine/proactive/feedback.ts';
@@ -30,6 +31,43 @@ async function mountTurnDependencies(ctx: Context, dataDir: string, debounceMs: 
 }
 
 describe('turn-runtime plugin', () => {
+  it.each([true, false])('settles shutdown around a pending reply (adapter finishes in grace: %s)', async (inGrace) => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-turn-detach-'));
+    const ctx = new Context();
+    try {
+      await mountTurnDependencies(ctx, dataDir, 0);
+      const db = ctx.storage.db;
+      const fiber = await ctx.plugin(turnPlugin);
+      const started = Promise.withResolvers<void>();
+      const receipt = Promise.withResolvers<void>();
+      const send = vi.fn(async () => { started.resolve(); await receipt.promise; });
+      ctx.platform.registerAdapter({ id: 'onebot', network: 'qq', send,
+        capabilities: { streaming: false, quote: false, forward: false, segmentedReply: false, richSegments: false, actions: [] } });
+      vi.useFakeTimers();
+      const turn = ctx.ingress.submit(groupEvent({ text: '请检查退出处理' }));
+      await started.promise;
+      const done = fiber.dispose();
+      await vi.advanceTimersByTimeAsync(0);
+      if (inGrace) receipt.resolve();
+      else await vi.advanceTimersByTimeAsync(DEFAULT_STOP_GRACE_MS);
+      await done;
+      expect(await turn).toMatchObject({ kind: 'turn', result: { status: inGrace ? 'completed' : 'aborted' } });
+      expect(db.prepare('SELECT status FROM effect_outbox').pluck().get()).toBe(inGrace ? 'delivered' : 'delivery_unknown');
+      expect(db.prepare('SELECT outcome, error FROM turn_traces').get()).toEqual(inGrace
+        ? { outcome: 'committed', error: null }
+        : { outcome: 'aborted', error: 'shutdown_grace_exceeded' });
+      const snapshot = db.serialize();
+      receipt.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(db.serialize()).toEqual(snapshot);
+    } finally {
+      vi.useRealTimers();
+      await ctx.root.fiber.dispose();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it('owns ingress registration and drains queued turns on disposal', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-turn-runtime-'));
     const ctx = new Context();

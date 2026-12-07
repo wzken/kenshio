@@ -28,6 +28,7 @@ interface ActiveRun {
   settled: boolean;
   deadline: ReturnType<typeof createDeadline>;
   stopGrace?: ReturnType<typeof setTimeout>;
+  detach(): void;
   /** 同一回合内受控 steer 队列；只允许同 actorUid 或管理员进入。 */
   steers: SteerInjection[];
   unresolvedSteers: Set<SteerInjection>;
@@ -257,6 +258,10 @@ export function createActorScheduler(
 
     const active: ActiveRun = {
       bucket, controller, deadline, settled: false, steers: [], unresolvedSteers: new Set(), acceptedSteers: 0,
+      detach() {
+        settle('aborted');
+        release();
+      },
     };
     state.active = active;
     const abandonSteers = (): void => {
@@ -274,6 +279,15 @@ export function createActorScheduler(
     deadline.signal.addEventListener('abort', onAbort, { once: true });
     if (deadline.signal.aborted) onAbort();
 
+    const release = (): void => {
+      deadline.signal.removeEventListener('abort', onAbort);
+      clearTimers(active);
+      if (state.active !== active) return;
+      state.active = undefined;
+      resolveIdle(state);
+      if (!shuttingDown) pump(scopeKey);
+    };
+
     Promise.resolve()
       .then(() => {
         if (!deadline.signal.aborted) return bucket.runner({ signal: deadline.signal, jobs: bucket.jobs });
@@ -285,13 +299,7 @@ export function createActorScheduler(
           settle(deadline.signal.aborted ? 'aborted' : 'failed', deadline.signal.aborted ? undefined : message);
         },
       )
-      .finally(() => {
-        deadline.signal.removeEventListener('abort', onAbort);
-        clearTimers(active);
-        if (state.active === active) state.active = undefined;
-        resolveIdle(state);
-        pump(scopeKey);
-      });
+      .finally(release);
   }
 
   function readyBucket(bucket: Bucket): void {
@@ -413,7 +421,15 @@ export function createActorScheduler(
         }
         state.active?.controller.abort(new Error('actor scheduler shutting down'));
       }
-      await waitIdle();
+      const timer = setTimeout(() => {
+        for (const state of scopes.values()) state.active?.detach();
+      }, DEFAULT_STOP_GRACE_MS);
+      try {
+        await waitIdle();
+      } finally {
+        clearTimeout(timer);
+        scopes.clear();
+      }
     },
 
     stop(scopeKey?: ScopeKey): number {
@@ -447,6 +463,7 @@ export function createActorScheduler(
     },
 
     steer(request: SteerRequest): SteerReceipt {
+      if (shuttingDown) return { mode: 'followup', accepted: false, reason: 'stopped', consumed: Promise.resolve(false) };
       const state = stateOf(request.scopeKey);
       const active = state.active;
       const reject = (mode: SteerMode, reason: string): SteerReceipt => {
@@ -482,7 +499,7 @@ export function createActorScheduler(
         resolve(value) {
           if (!active.unresolvedSteers.delete(injection)) return;
           consumed.resolve(value);
-          if (!value) startFollowup(request.followup);
+          if (!value && !shuttingDown) startFollowup(request.followup);
         },
       };
       active.acceptedSteers += 1;

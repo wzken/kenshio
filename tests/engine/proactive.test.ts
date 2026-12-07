@@ -471,6 +471,41 @@ describe('PROACT-2.0 调度器', () => {
     ]);
   });
 
+  it('普通提醒收到分段投递的不确定回执后结束调度', async () => {
+    const generateReply = vi.fn(() => ({ text: '两段提醒' }));
+    const { scheduler, deliver, db } = setup(true, {}, { generateReply });
+    seedFollowup(db, 'reminder', NOW);
+    deliver.mockResolvedValueOnce({ ...receipt(false, SCOPE), deliveryUnknown: true });
+    await scheduler.tick(NOW);
+    await scheduler.tick(NOW + 5 * MINUTE);
+    expect(generateReply).toHaveBeenCalledTimes(1);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(db.prepare('SELECT status FROM effect_outbox').pluck().get()).toBe('delivery_unknown');
+    expect(db.prepare("SELECT count(*) FROM atoms WHERE kind='utterance'").pluck().get()).toBe(0);
+  });
+
+  it('补写提醒账本时沿用原批次，保留首次投递正文', async () => {
+    let now = NOW;
+    const generateReply = vi.fn().mockReturnValueOnce({ text: '首次正文 A' }).mockReturnValue({ text: '重新生成 B' });
+    const { scheduler, deliver, db } = setup(true, {}, { generateReply, now: () => now });
+    seedFollowup(db, 'original', NOW);
+    db.exec("CREATE TRIGGER simulate_write_failure BEFORE INSERT ON atoms WHEN NEW.kind='utterance' BEGIN SELECT RAISE(ABORT,'unavailable'); END");
+    await scheduler.tick(now);
+    expect(deliver.mock.calls[0]?.[0].content.text).toBe('首次正文 A');
+    expect(db.prepare('SELECT status FROM effect_outbox').pluck().get()).toBe('delivered');
+    db.exec('DROP TRIGGER simulate_write_failure');
+    now += MINUTE;
+    seedFollowup(db, 'new-reminder', now);
+    await scheduler.tick(now);
+    const ledgerTexts = db.prepare("SELECT content FROM atoms WHERE kind='utterance'").pluck().all();
+    const sentTexts = deliver.mock.calls.map(([request]) => request.content.text);
+    expect(sentTexts).toEqual(['首次正文 A', '重新生成 B']);
+    expect(ledgerTexts.sort()).toEqual([...sentTexts].sort());
+    expect(db.prepare(`SELECT content FROM atoms WHERE id=(SELECT atom_id FROM effect_outbox WHERE idempotency_key=
+      (SELECT json_extract(directive_json, '$.deliveryKey') FROM atoms WHERE id='original'))`).pluck().get()).toBe('首次正文 A');
+    expect(db.prepare("SELECT json_extract(directive_json, '$.status') FROM atoms WHERE id='original'").pluck().get()).toBe('acked');
+  });
+
   it('主动回复命中出站敏感词时发送脱敏文案，并记录 blocked pulse trace', async () => {
     const { db, deliver, scheduler } = setup(
       true,

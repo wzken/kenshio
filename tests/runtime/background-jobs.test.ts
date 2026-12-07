@@ -93,6 +93,8 @@ describe('W3-04 后台定时四件套', () => {
     );
     const day = 24 * 60 * 60_000;
     insert.run(SCOPE, 'old-delivered', 'delivered', 'm1', 'a1', nowMs - 40 * day, nowMs - 40 * day);
+    insert.run(SCOPE, 'old-unrecorded-reply', 'delivered', 'm3', null, nowMs - 40 * day, nowMs - 40 * day);
+    insert.run(SCOPE, 'old-uncertain-reply', 'delivery_unknown', null, null, nowMs - 40 * day, nowMs - 40 * day);
     insert.run(SCOPE, 'fresh-delivered', 'delivered', 'm2', 'a2', nowMs - day, nowMs - day);
     insert.run(SCOPE, 'old-sending', 'sending', null, null, nowMs - 40 * day, nowMs - 40 * day);
 
@@ -101,7 +103,7 @@ describe('W3-04 后台定时四件套', () => {
     const remaining = (
       db.prepare('SELECT idempotency_key FROM effect_outbox ORDER BY idempotency_key').all() as Array<{ idempotency_key: string }>
     ).map((row) => row.idempotency_key);
-    expect(remaining).toEqual(['fresh-delivered', 'old-sending']);
+    expect(remaining).toEqual(['fresh-delivered', 'old-sending', 'old-uncertain-reply', 'old-unrecorded-reply']);
     expect(deps.prune).toHaveBeenCalledTimes(1);
   });
 

@@ -61,60 +61,48 @@ function sendRouteError(res: WebuiResponse | undefined, status: number, error: s
   return { ok: false, status, error };
 }
 
-/**
- * 严格模式供 HTTP 写入使用：非法字段抛 400，不再静默丢弃。
- * 非严格模式只用于加载历史 policies.json（坏字段忽略，避免旧文件让插件起不来）。
- */
-const sanitizePolicy = (raw: Record<string, unknown>, strict = false): ToolPolicy => {
+function policyObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+const POLICY_KEYS = new Set(['enabled', 'scope', 'adminOnly', 'resident', 'slashAlias', 'triggers', 'timeoutMs']);
+
+function sanitizePolicy(raw: Record<string, unknown>, persisted = false): ToolPolicy {
   const out: ToolPolicy = {};
-  if (raw.enabled !== undefined) {
-    if (typeof raw.enabled !== 'boolean') {
-      if (strict) throw new PolicyValidationError('enabled 必须是布尔值');
-    } else out.enabled = raw.enabled;
+  for (const key of ['enabled', 'adminOnly', 'resident'] as const) {
+    const value = raw[key];
+    if (value === undefined) continue;
+    if (typeof value !== 'boolean') throw new PolicyValidationError(`${key} 必须是布尔值`);
+    out[key] = value;
   }
   if (raw.slashAlias !== undefined) {
-    if (typeof raw.slashAlias !== 'string') {
-      if (strict) throw new PolicyValidationError('slashAlias 必须是字符串');
-    } else {
-      const alias = raw.slashAlias.trim().replace(/^\/+/, '');
-      if (alias.length > 64) {
-        if (strict) throw new PolicyValidationError('slashAlias 过长（上限 64 字符）');
-      } else if (alias) out.slashAlias = alias;
-    }
+    if (typeof raw.slashAlias !== 'string') throw new PolicyValidationError('slashAlias 必须是字符串');
+    const alias = raw.slashAlias.trim().replace(/^\/+/, '');
+    if (alias.length > 64) throw new PolicyValidationError('slashAlias 过长（上限 64 字符）');
+    if (alias) out.slashAlias = alias;
   }
   if (raw.scope !== undefined) {
-    if (raw.scope === 'all' || raw.scope === 'group' || raw.scope === 'private') out.scope = raw.scope;
-    else if (strict) throw new PolicyValidationError('scope 必须是 all / group / private');
-  }
-  if (raw.adminOnly !== undefined) {
-    if (typeof raw.adminOnly !== 'boolean') {
-      if (strict) throw new PolicyValidationError('adminOnly 必须是布尔值');
-    } else out.adminOnly = raw.adminOnly;
-  }
-  if (raw.resident !== undefined) {
-    if (typeof raw.resident !== 'boolean') {
-      if (strict) throw new PolicyValidationError('resident 必须是布尔值');
-    } else out.resident = raw.resident;
+    if (raw.scope !== 'all' && raw.scope !== 'group' && raw.scope !== 'private') {
+      throw new PolicyValidationError('scope 必须是 all / group / private');
+    }
+    out.scope = raw.scope;
   }
   if (raw.triggers !== undefined) {
-    if (!Array.isArray(raw.triggers)) {
-      if (strict) throw new PolicyValidationError('triggers 必须是字符串数组');
-    } else {
-      out.triggers = raw.triggers
-        .map((item) => String(item).trim())
-        .filter(Boolean)
-        .slice(0, 32)
-        .map((item) => item.slice(0, 64));
+    if (!Array.isArray(raw.triggers) || raw.triggers.some((item) => typeof item !== 'string')) {
+      throw new PolicyValidationError('triggers 必须是字符串数组');
     }
+    out.triggers = raw.triggers.map((item: string) => item.trim()).filter(Boolean).slice(0, 32).map((item) => item.slice(0, 64));
   }
-  if (raw.timeoutMs !== undefined && raw.timeoutMs !== '' && raw.timeoutMs != null) {
-    const ms = Number(raw.timeoutMs);
+  if (raw.timeoutMs !== undefined && (persisted || (raw.timeoutMs !== '' && raw.timeoutMs != null))) {
+    const ms = typeof raw.timeoutMs === 'number' ? raw.timeoutMs : !persisted && typeof raw.timeoutMs === 'string' ? Number(raw.timeoutMs) : NaN;
     if (!Number.isInteger(ms) || ms < MIN_TIMEOUT_MS || ms > MAX_TIMEOUT_MS) {
-      if (strict) throw new PolicyValidationError(`timeoutMs 必须是 ${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS} 的整数`);
-    } else out.timeoutMs = ms;
+      throw new PolicyValidationError(`timeoutMs 必须是 ${MIN_TIMEOUT_MS}..${MAX_TIMEOUT_MS} 的整数`);
+    }
+    out.timeoutMs = ms;
   }
+  if (persisted && Object.keys(raw).some((key) => !POLICY_KEYS.has(key))) throw new PolicyValidationError('未知策略字段');
   return out;
-};
+}
 
 export function apply(ctx: Context, config: Record<string, unknown> = {}) {
   const storeDir = typeof config.__dataDir === 'string'
@@ -122,43 +110,55 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     : ctx.get('storage')?.pluginDataDir(name) ?? path.resolve('data', 'plugin-data', name);
   const storePath = path.join(storeDir, 'policies.json');
 
-  const loadPolicies = (): Record<string, ToolPolicy> => {
+  const knownSource = ctx.pipeline.setToolPolicySourceAvailable(name, false) !== undefined;
+  const loadPolicies = (initialize = false): Record<string, ToolPolicy> => {
     try {
-      if (!fs.existsSync(storePath)) return {};
-      const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8')) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, ToolPolicy>;
+      let text: string;
+      try {
+        text = fs.readFileSync(storePath, 'utf8');
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && initialize) {
+          writeJsonAtomic(storePath, {});
+          return Object.create(null) as Record<string, ToolPolicy>;
+        }
+        throw error;
       }
-    } catch {
-      // 坏文件按空策略处理，UI 会展示“未覆盖”
+      const parsed: unknown = JSON.parse(text);
+      if (!policyObject(parsed)) throw new TypeError('Expected policy records');
+      const policies = Object.create(null) as Record<string, ToolPolicy>;
+      for (const [toolName, policy] of Object.entries(parsed)) {
+        if (!toolName.trim() || toolName.trim() !== toolName || !policyObject(policy)) throw new TypeError('Invalid policy entry');
+        policies[toolName] = sanitizePolicy(policy, true);
+      }
+      return policies;
+    } catch (error) {
+      ctx.pipeline.setToolPolicySourceAvailable(name, false);
+      throw new Error('Cannot load tool policies.json', { cause: error });
     }
-    return {};
   };
   const savePolicies = (policies: Record<string, ToolPolicy>) => writeJsonAtomic(storePath, policies);
 
-  // 记录当前真正写进 registry 的策略键；重载时先清理“文件里已没有”的旧键。
   const appliedKeys = new Set<string>();
-  const applyAll = () => {
-    const loaded = loadPolicies();
-    for (const toolName of [...appliedKeys]) {
-      if (!(toolName in loaded)) {
-        try { ctx.pipeline.setToolPolicy(toolName, null); } catch { /* registry 已卸载 */ }
-        appliedKeys.delete(toolName);
-      }
+  const publish = (policies: Record<string, ToolPolicy>) => {
+    for (const key of appliedKeys) {
+      if (!Object.hasOwn(policies, key)) ctx.pipeline.setToolPolicy(key, null);
     }
-    for (const [toolName, policy] of Object.entries(loaded)) {
-      const sanitized = sanitizePolicy((policy ?? {}) as Record<string, unknown>, false);
-      ctx.pipeline.setToolPolicy(toolName, sanitized);
+    appliedKeys.clear();
+    for (const [toolName, policy] of Object.entries(policies)) {
+      ctx.pipeline.setToolPolicy(toolName, policy);
       appliedKeys.add(toolName);
     }
+    ctx.pipeline.setToolPolicySourceAvailable(name, true);
   };
 
-  applyAll();
-  ctx.on('plugin/reloaded', () => applyAll());
+  publish(loadPolicies(!knownSource));
+  ctx.on('plugin/reloaded', () => {
+    try { publish(loadPolicies()); }
+    catch (error) { console.error('[ext-command-mgr] Tool policies are unavailable', error); }
+  });
   ctx.effect(() => () => {
-    for (const toolName of [...appliedKeys]) {
-      try { ctx.pipeline.setToolPolicy(toolName, null); } catch { /* 插件已卸载 */ }
-    }
+    // The manager suspends this source before disposing it for replacement.
+    for (const key of appliedKeys) ctx.pipeline.setToolPolicy(key, null);
     appliedKeys.clear();
     toolStats.clear();
   });
@@ -285,18 +285,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
       if (b.patch && typeof b.patch === 'object' && !Array.isArray(b.patch)) {
         // 局部 patch：只合并本次提交的键，null 表示删除该覆盖字段。
         const merged: Record<string, unknown> = {
-          ...sanitizePolicy((policies[toolName] ?? owner.policy ?? {}) as Record<string, unknown>, false),
+          ...(policies[toolName] ?? owner.policy ?? {}),
         };
         for (const [key, value] of Object.entries(b.patch as Record<string, unknown>)) {
           if (value === null) delete merged[key];
           else merged[key] = value;
         }
-        next = sanitizePolicy(merged, true);
+        next = sanitizePolicy(merged);
       } else {
         const raw = b.policy && typeof b.policy === 'object' && !Array.isArray(b.policy)
           ? (b.policy as Record<string, unknown>)
           : b;
-        next = sanitizePolicy(raw, true);
+        next = sanitizePolicy(raw);
       }
 
       if (next.slashAlias && next.enabled !== false && b.confirmConflict !== true) {
@@ -314,16 +314,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
         }
       }
 
-      if (Object.keys(next).length === 0) {
-        delete policies[toolName];
-        ctx.pipeline.setToolPolicy(toolName, null);
-        appliedKeys.delete(toolName);
-      } else {
-        policies[toolName] = next;
-        ctx.pipeline.setToolPolicy(toolName, next);
-        appliedKeys.add(toolName);
-      }
+      if (Object.keys(next).length === 0) delete policies[toolName];
+      else policies[toolName] = next;
       savePolicies(policies);
+      publish(policies);
       return { ok: true, toolName, policy: policies[toolName] ?? null, tools: buildToolsView() };
     } catch (error) {
       if (error instanceof PolicyValidationError) return sendRouteError(res, error.status, error.message);
@@ -337,8 +331,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     const policies = loadPolicies();
     delete policies[toolName];
     savePolicies(policies);
-    ctx.pipeline.setToolPolicy(toolName, null);
-    appliedKeys.delete(toolName);
+    publish(policies);
     return { ok: true, toolName, tools: buildToolsView() };
   });
 
@@ -348,12 +341,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     const targets = ctx.pipeline.listTools().filter((tool) => tool.plugin === pluginName).map((tool) => tool.name);
     if (targets.length === 0) return sendRouteError(res, 404, `未找到来源插件：${pluginName}`);
     const policies = loadPolicies();
-    for (const toolName of targets) {
-      delete policies[toolName];
-      ctx.pipeline.setToolPolicy(toolName, null);
-      appliedKeys.delete(toolName);
-    }
+    for (const toolName of targets) delete policies[toolName];
     savePolicies(policies);
+    publish(policies);
     return { ok: true, pluginName, reset: targets, tools: buildToolsView() };
   });
 }

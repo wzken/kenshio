@@ -48,6 +48,29 @@ function tool(
 }
 
 describe('P1.4 ToolRegistry cancellation and timeout boundary', () => {
+  it.each(['policy source', 'disabled tool', 'changed scope', 'admin-only policy', 'disposed registration'])(
+    'rechecks %s after an asynchronous pre-execution guard', async (change) => {
+      const entered = Promise.withResolvers<void>();
+      const guard = Promise.withResolvers<void>();
+      const registry = new ToolRegistry({ pre: () => { entered.resolve(); return guard.promise; } });
+      const execute = vi.fn(async () => 'ran');
+      const registered = registry.register('demo', tool(execute));
+      const pending = registry.executeView(registry.resolveView(registered.entry), {}, event());
+      await entered.promise;
+      if (change === 'policy source') registry.setPolicySourceAvailable('policy-manager', false);
+      else if (change === 'disabled tool') registry.setPolicy('p14_tool', { enabled: false });
+      else if (change === 'changed scope') registry.setPolicy('p14_tool', { scope: 'private' });
+      else if (change === 'admin-only policy') registry.setPolicy('p14_tool', { adminOnly: true });
+      else {
+        registered.dispose();
+        registry.register('demo', tool(execute));
+      }
+      guard.resolve();
+      await expect(pending).rejects.toBeInstanceOf(ToolDeniedError);
+      expect(execute).not.toHaveBeenCalled();
+    },
+  );
+
   it('short-circuits a pre-cancelled call before pre or execute', async () => {
     const pre = vi.fn(async () => {});
     const execute = vi.fn(async () => 'ran');

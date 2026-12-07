@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ActorJob, ScopeKey, UnifiedImpulse } from '../../src/contracts.ts';
 import {
   DEFAULT_ACTOR_DEBOUNCE_MS,
+  DEFAULT_STOP_GRACE_MS,
   createActorScheduler,
   mergeActorJobs,
 } from '../../src/engine/actor.ts';
@@ -36,6 +37,45 @@ function job(id: string, actorUid: string, overrides: Partial<ActorJob> = {}): A
 }
 
 describe('ENGINE-02 按 scopeKey 串行化的 Actor 调度器', () => {
+  it('bounds shutdown, cancels queued jobs and steers, and ignores a detached runner rejection', async () => {
+    vi.useFakeTimers();
+    try {
+      const scheduler = createActorScheduler({ debounceMs: 0 });
+      const runner = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<AbortSignal>();
+      const running = scheduler.submit(job('running', 'u1'), ({ signal }) => {
+        started.resolve(signal);
+        return runner.promise;
+      });
+      const signal = await started.promise;
+      const nextRunner = vi.fn(async () => {});
+      const next = scheduler.submit(job('queued', 'u2'), nextRunner);
+      const followup = vi.fn();
+      const steer = scheduler.steer({ id: 'steer', scopeKey: SCOPE, targetActorUid: 'u1', senderId: 'u1',
+        text: 'follow up', commit() {}, followup });
+      expect(steer.accepted).toBe(true);
+      const idle = scheduler.flush();
+      const shutdown = scheduler.shutdown();
+      const concurrentShutdown = scheduler.shutdown();
+      expect(signal.aborted).toBe(true);
+      expect(await next).toMatchObject({ status: 'aborted', error: 'stopped' });
+      expect(await steer.consumed).toBe(false);
+      await vi.advanceTimersByTimeAsync(DEFAULT_STOP_GRACE_MS - 1);
+      expect(scheduler.running()).toBeDefined();
+      await vi.advanceTimersByTimeAsync(1);
+      await Promise.all([shutdown, concurrentShutdown, idle]);
+      expect(await running).toMatchObject({ status: 'aborted', error: 'stopped' });
+      expect(scheduler.running()).toBeUndefined();
+      expect(nextRunner).not.toHaveBeenCalled();
+      expect(followup).not.toHaveBeenCalled();
+      runner.reject(new Error('detached runner stopped late'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('watchdog waits for cooperative cleanup before running the next bucket', async () => {
     vi.useFakeTimers();
     try {

@@ -516,7 +516,7 @@ describe('PIPE-V2111 流水线服务（回合规则 / 控制面 / 归属校验�
       return String(result);
     };
 
-    ctx.emit('turn/started', { event: event({ senderId: 'u1' }), scopeKey: 'qq:group:1' });
+    ctx.emit('turn/started', { event: event({ senderId: 'u1' }), scopeKey: 'qq:group:1', platformScopeKey: 'qq:group:1' });
     expect(control.ownerOf('qq:group:1')).toBe('u1');
     expect(await stopAt(event({ senderId: 'u2' }))).toContain('只有触发本次回复的');
     expect(await stopAt(event({ senderId: 'u1' }))).toContain('已停止');

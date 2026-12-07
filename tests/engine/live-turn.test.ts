@@ -339,6 +339,60 @@ describe('LIVE v2 主线闭环', () => {
     expect(isolated.delivered[0]?.scopeKey).toBe('qq:group:100');
   });
 
+  it('routes /stop to the registered sender session after uniqueSession is toggled', async () => {
+    let uniqueSession = true;
+    const llm = createFakeLlm();
+    const signals = new Map<string, AbortSignal>();
+    llm.service.chat = async (request) => {
+      const signal = request.signal!;
+      signals.set(request.sessionId!, signal);
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+    };
+    const h = await harness({ llm, runnerGetConfig: () => ({ uniqueSession }) });
+    const turns = ['u1', 'u2'].map((senderId) => h.send(groupEvent({ senderId, text: '继续分析这个问题', messageId: `work-${senderId}` })));
+    try {
+      await h.waitFor(() => signals.size === 2);
+      uniqueSession = false;
+      await h.send(groupEvent({ senderId: 'u3', text: '/stop', messageId: 'stop-u3' }));
+      expect([...signals.values()].every((signal) => !signal.aborted)).toBe(true);
+      await h.send(groupEvent({ senderId: 'u1', text: '/stop', messageId: 'stop-u1' }));
+      expect(signals.get('onebot:group:100:u1')?.aborted).toBe(true);
+      expect(signals.get('onebot:group:100:u2')?.aborted).toBe(false);
+      await h.send(groupEvent({ senderId: 'u2', text: '/stop', messageId: 'stop-u2' }));
+      expect(signals.get('onebot:group:100:u2')?.aborted).toBe(true);
+    } finally {
+      await h.runner.shutdown();
+      await Promise.allSettled(turns);
+    }
+  });
+
+  it('retains shared turn ownership when uniqueSession is enabled during generation', async () => {
+    let uniqueSession = false;
+    const llm = createFakeLlm();
+    const started = Promise.withResolvers<AbortSignal>();
+    llm.service.chat = async ({ signal }) => {
+      started.resolve(signal!);
+      return new Promise((_resolve, reject) => {
+        signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+      });
+    };
+    const h = await harness({ llm, admins: ['admin'], runnerGetConfig: () => ({ uniqueSession }) });
+    const turn = h.send(groupEvent({ senderId: 'u1', text: '继续分析这个问题', messageId: 'work-shared' }));
+    try {
+      const signal = await started.promise;
+      uniqueSession = true;
+      await h.send(groupEvent({ senderId: 'u2', text: '/stop', messageId: 'shared-stop-u2' }));
+      expect(signal.aborted).toBe(false);
+      await h.send(groupEvent({ senderId: 'admin', text: '/stop', messageId: 'shared-stop-admin' }));
+      expect(signal.aborted).toBe(true);
+    } finally {
+      await h.runner.shutdown();
+      await turn;
+    }
+  });
+
   it('LIVE-01h: uniqueSession 隔离发送者的账本与近期上下文，后续仍能召回自己的内容', async () => {
     const h = await harness({ runnerConfig: { uniqueSession: true } });
 
@@ -449,6 +503,36 @@ describe('LIVE v2 主线闭环', () => {
     expect(atomRows(h.db).length).toBe(before);
     expect(replies.join(' ')).toMatch(/人格|栞汐/);
     expect(h.llm.calls).toHaveLength(1); // 斜杠没有触发模型调用
+  });
+
+  it.each(['throws', 'times out'] as const)('blocks chat and slash when a session rule %s and resumes after recovery', async (failure) => {
+    const h = await harness();
+    h.ctx.pipeline.updateConfig?.({ hookTimeoutMs: 20 });
+    const resolve = vi.fn(() => {
+      if (failure === 'throws') throw new Error('session policy unavailable');
+      return new Promise<void>(() => {});
+    });
+    const unregister = h.ctx.pipeline.registerTurnRule({ id: 'session-policy', resolve });
+    const execute = vi.fn(async () => '指令已执行');
+    h.ctx.pipeline.registerTool({ name: 'policy_probe', slashCommand: 'probe', description: 'test', parameters: {}, execute });
+    const reply = vi.fn(async () => {});
+
+    await h.send(groupEvent({ text: '请介绍这本书', messageId: 'policy-chat' }));
+    expect(h.llm.calls).toHaveLength(0);
+    expect(h.db.prepare('SELECT outcome, error FROM turn_traces').all()).toEqual([
+      { outcome: 'blocked', error: 'rule_halt:turn_rule_unavailable' },
+    ]);
+    await h.send(groupEvent({ text: '/probe', reply, messageId: 'policy-command' }));
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(execute).not.toHaveBeenCalled();
+    expect(reply).toHaveBeenCalledWith(expect.stringContaining('拒绝执行'));
+    expect(h.llm.calls).toHaveLength(0);
+
+    unregister();
+    await h.send(groupEvent({ text: '请介绍这本书', messageId: 'policy-chat-recovered' }));
+    await h.send(groupEvent({ text: '/probe', reply, messageId: 'policy-command-recovered' }));
+    expect(h.llm.calls).toHaveLength(1);
+    expect(execute).toHaveBeenCalledTimes(1);
   });
 
   it('LIVE-03a: prepare-context 能看到本轮真实工具，ext-research 分工提示进入工作记忆', async () => {

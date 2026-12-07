@@ -1,9 +1,9 @@
-import { type Context, type UnifiedMessageEvent, type TurnStarted, type TurnCompleted } from '../contracts.ts';
+import { type Context, type ScopeKey, type UnifiedMessageEvent, type TurnStarted, type TurnCompleted } from '../contracts.ts';
 import { scopeKeyOf } from './scope.ts';
 
 interface ActiveTurn {
   readonly senderId: string;
-  readonly startedAt: number;
+  readonly platformScopeKey: ScopeKey;
 }
 
 /**
@@ -14,18 +14,18 @@ interface ActiveTurn {
  * `scopeKey → 触发者` 的最小映射，停止动作统一落到 Actor 调度器。
  */
 export class TurnControl {
-  private readonly active = new Map<string, ActiveTurn>();
+  private readonly active = new Map<ScopeKey, ActiveTurn>();
 
-  begin(scopeKey: string, senderId: string): void {
-    this.active.set(scopeKey, { senderId, startedAt: Date.now() });
+  begin(scopeKey: ScopeKey, platformScopeKey: ScopeKey, senderId: string): void {
+    this.active.set(scopeKey, { senderId, platformScopeKey });
   }
 
-  finish(scopeKey: string, senderId: string): void {
+  finish(scopeKey: ScopeKey, senderId: string): void {
     const current = this.active.get(scopeKey);
     if (current?.senderId === senderId) this.active.delete(scopeKey);
   }
 
-  ownerOf(scopeKey: string): string | undefined {
+  ownerOf(scopeKey: ScopeKey): string | undefined {
     return this.active.get(scopeKey)?.senderId;
   }
 
@@ -33,11 +33,15 @@ export class TurnControl {
     this.active.clear();
   }
 
-  /** 停止前校验：触发者本人或 Bot 管理员；无人登记时允许（无可中止对象）。 */
-  canStop(event: UnifiedMessageEvent, isAdmin: boolean): boolean {
-    const owner = this.ownerOf(scopeKeyOf(event));
-    if (!owner) return true;
-    return owner === event.senderId || isAdmin;
+  /** 使用回合登记时的 Actor 键，配置热更新不会改变已经开始的队列归属。 */
+  targetOf(event: UnifiedMessageEvent): ScopeKey | undefined {
+    const platformScopeKey = scopeKeyOf(event);
+    for (const [scopeKey, turn] of this.active) {
+      if (turn.platformScopeKey === platformScopeKey && turn.senderId === event.senderId && scopeKey !== platformScopeKey) {
+        return scopeKey;
+      }
+    }
+    return this.active.get(platformScopeKey)?.platformScopeKey === platformScopeKey ? platformScopeKey : undefined;
   }
 }
 
@@ -56,11 +60,12 @@ export function installControlTools(
     parameters: { type: 'object', properties: {} },
     execute: async (_args, { event }) => {
       if (!event) return '当前没有会话上下文。';
-      const scopeKey = scopeKeyOf(event);
-      if (!control.canStop(event, isAdmin(event))) {
+      const scopeKey = control.targetOf(event);
+      if (!scopeKey) return '当前没有正在生成的回复。';
+      if (control.ownerOf(scopeKey) !== event.senderId && !isAdmin(event)) {
         return '只有触发本次回复的 Bot 用户或管理员可以停止。';
       }
-      const actor = ctx.get('actor') as { stop(scopeKey?: string): number } | undefined;
+      const actor = ctx.get('actor');
       const stopped = actor?.stop(scopeKey) ?? 0;
       return stopped > 0 || control.ownerOf(scopeKey)
         ? '已停止当前会话的生成。'
@@ -87,7 +92,7 @@ export function installControlTools(
 /** 把 `turn/started` / `turn/completed` 事件桥接进 `TurnControl`。 */
 export function trackTurns(ctx: Context, control: TurnControl): () => void {
   const offStart = ctx.on('turn/started', (turn: TurnStarted) => {
-    control.begin(turn.scopeKey, turn.event.senderId);
+    control.begin(turn.scopeKey, turn.platformScopeKey, turn.event.senderId);
   });
   const offDone = ctx.on('turn/completed', (turn: TurnCompleted) => {
     control.finish(turn.scopeKey, turn.event.senderId);

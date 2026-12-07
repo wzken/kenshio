@@ -215,7 +215,7 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
           signal.throwIfAborted();
           checkAccess();
           const decision: Decision = { decidedBy: {} };
-          const halted = await ctx.pipeline.runTurnRules({ event, decision, contextSlots: {}, tools: [], history: [] }, signal, { failClosed: true });
+          const halted = await ctx.pipeline.runTurnRules({ event, decision, contextSlots: {}, tools: [], history: [] }, signal);
           signal.throwIfAborted();
           if (halted || decision.abort) throw new Error('后台任务被当前会话策略拒绝');
           const { current, tools, disabledPlugins } = checkAccess();

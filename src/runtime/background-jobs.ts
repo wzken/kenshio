@@ -138,7 +138,8 @@ export function startBackgroundJobs(options: BackgroundJobsOptions): BackgroundJ
       const retention = Math.max(0, Math.floor(options.outboxRetentionMs ?? DEFAULT_OUTBOX_RETENTION_MS));
       const expiredTransport = pruneTransportOutbox(db, at - retention);
       const expiredOutbox = expiredTransport + db
-        .prepare("DELETE FROM effect_outbox WHERE status = 'delivered' AND updated_at < ?")
+        .prepare(`DELETE FROM effect_outbox WHERE status = 'delivered' AND atom_id IS NOT NULL
+          AND idempotency_key NOT GLOB 'message.deliver:*' AND updated_at < ?`)
         .run(at - retention).changes;
       if (expiredOutbox > 0) log.info(`幂等 outbox GC：清理 ${expiredOutbox} 条过期记录`);
 

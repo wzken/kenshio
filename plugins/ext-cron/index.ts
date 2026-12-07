@@ -71,6 +71,7 @@ type AddJobResult = { ok: true; job: CronJob } | { ok: false; error: string };
 interface ClaimedJob {
   job: CronJob;
   occurrenceAt: number;
+  scheduled?: true;
 }
 
 interface CronRepository {
@@ -81,8 +82,9 @@ interface CronRepository {
   update(job: CronJob): boolean;
   remove(id: string): boolean;
   toggle(id: string, enabled: boolean, nextRunAt: number | undefined): CronJob | undefined;
-  claimDue(now: number, timeZone: string, excluded: ReadonlySet<string>): ClaimedJob[];
+  claimDue(now: number, excluded: ReadonlySet<string>): ClaimedJob[];
   claim(id: string, excluded: ReadonlySet<string>): ClaimedJob | undefined;
+  consume(claims: readonly ClaimedJob[], now: number, timeZone: string): void;
   release(id: string): void;
   finish(jobId: string, log: CronLog): void;
   listRuns(): CronLog[];
@@ -124,6 +126,7 @@ interface ActiveRun {
   controller: AbortController;
   done: Promise<void>;
   deleted: Set<string>;
+  dispatched: Set<string>;
 }
 
 const MAX_NAME_CHARS = 100;
@@ -133,6 +136,7 @@ const MAX_TOOL_ARGS_CHARS = 4000;
 const RUNS_MAX = 200;
 const RUNS_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,160}$/;
+const WAKE_PERMISSION_DENIED = '拒绝执行：任务创建者已失去 Bot 管理员权限';
 
 const CRON_DDL = [
   `CREATE TABLE IF NOT EXISTS ext_cron_jobs (
@@ -310,7 +314,7 @@ class SqliteCronRepository implements CronRepository {
           name=?, cron=?, run_at=?, next_run_at=?, action=?, payload=?, tool_args_json=?,
           target_platform=?, target_session_id=?, chat_type=?, network=?, model_json=?,
           enabled=?, last_minute_key=?, updated_at=?
-        WHERE id=?`,
+        WHERE id=? AND claiming=0`,
       )
       .run(
         job.name,
@@ -348,7 +352,7 @@ class SqliteCronRepository implements CronRepository {
     return this.get(id);
   }
 
-  claimDue(now: number, timeZone: string, excluded: ReadonlySet<string>): ClaimedJob[] {
+  claimDue(now: number, excluded: ReadonlySet<string>): ClaimedJob[] {
     const claim = this.db.transaction((): ClaimedJob[] => {
       const rows = this.db
         .prepare(
@@ -362,32 +366,16 @@ class SqliteCronRepository implements CronRepository {
         if (excluded.has(row.id)) continue;
         const job = rowToJob(row);
         const occurrenceAt = Number(row.next_run_at);
-        const nextRunAt = job.cron ? nextCronRunAt(job.cron, now, timeZone) : undefined;
         if (!job.cron && job.runAt === undefined) continue;
-        if (job.cron && nextRunAt === undefined) continue;
         const result = this.db
           .prepare(
             `UPDATE ext_cron_jobs
-             SET claiming=1, enabled=?, next_run_at=?, last_minute_key=?, updated_at=?
+             SET claiming=1
              WHERE id=? AND enabled=1 AND claiming=0`,
           )
-          .run(
-            job.cron ? 1 : 0,
-            nextRunAt ?? null,
-            job.cron ? Math.floor(now / 60_000) : job.lastMinuteKey ?? null,
-            now,
-            job.id,
-          );
+          .run(job.id);
         if (result.changes !== 1) continue;
-        claimed.push({
-          job: {
-            ...job,
-            enabled: Boolean(job.cron),
-            nextRunAt,
-            lastMinuteKey: job.cron ? Math.floor(now / 60_000) : job.lastMinuteKey,
-          },
-          occurrenceAt,
-        });
+        claimed.push({ job, occurrenceAt, scheduled: true });
       }
       return claimed;
     });
@@ -406,6 +394,20 @@ class SqliteCronRepository implements CronRepository {
 
   release(id: string): void {
     this.db.prepare('UPDATE ext_cron_jobs SET claiming=0 WHERE id=?').run(id);
+  }
+
+  consume(claims: readonly ClaimedJob[], now: number, timeZone: string): void {
+    const update = this.db.prepare(`UPDATE ext_cron_jobs SET enabled=?, next_run_at=?, last_minute_key=?, updated_at=?
+      WHERE id=? AND claiming=1 AND enabled=1 AND next_run_at=?`);
+    this.db.transaction(() => {
+      for (const { job, occurrenceAt, scheduled } of claims) {
+        if (!scheduled) continue;
+        const nextRunAt = job.cron ? nextCronRunAt(job.cron, now, timeZone) : undefined;
+        const result = update.run(nextRunAt === undefined ? 0 : 1, nextRunAt ?? null,
+          job.cron ? Math.floor(now / 60_000) : job.lastMinuteKey ?? null, now, job.id, occurrenceAt);
+        if (result.changes !== 1) throw new Error(`定时任务已更新: ${job.id}`);
+      }
+    }).immediate();
   }
 
   finish(jobId: string, log: CronLog): void {
@@ -473,6 +475,7 @@ class MemoryCronRepository implements CronRepository {
   }
 
   update(job: CronJob): boolean {
+    if (this.claiming.has(job.id)) return false;
     const index = this.jobs.findIndex((item) => item.id === job.id);
     if (index < 0) return false;
     this.jobs[index] = job;
@@ -495,23 +498,14 @@ class MemoryCronRepository implements CronRepository {
     return job;
   }
 
-  claimDue(now: number, timeZone: string, excluded: ReadonlySet<string>): ClaimedJob[] {
+  claimDue(now: number, excluded: ReadonlySet<string>): ClaimedJob[] {
     const claimed: ClaimedJob[] = [];
     for (const job of this.jobs) {
       if (!job.enabled || this.claiming.has(job.id) || excluded.has(job.id)) continue;
       if (job.nextRunAt === undefined || job.nextRunAt > now) continue;
       const occurrenceAt = job.nextRunAt;
-      if (job.cron) {
-        const nextRunAt = nextCronRunAt(job.cron, now, timeZone);
-        if (nextRunAt === undefined) continue;
-        job.nextRunAt = nextRunAt;
-        job.lastMinuteKey = Math.floor(now / 60_000);
-      } else {
-        job.enabled = false;
-        job.nextRunAt = undefined;
-      }
       this.claiming.add(job.id);
-      claimed.push({ job: { ...job }, occurrenceAt });
+      claimed.push({ job: { ...job }, occurrenceAt, scheduled: true });
     }
     return claimed;
   }
@@ -526,6 +520,22 @@ class MemoryCronRepository implements CronRepository {
 
   release(id: string): void {
     this.claiming.delete(id);
+  }
+
+  consume(claims: readonly ClaimedJob[], now: number, timeZone: string): void {
+    const due = claims.filter(({ scheduled }) => scheduled);
+    const jobs = due.map(({ job, occurrenceAt }) => {
+      const current = this.get(job.id);
+      if (!current?.enabled || current.nextRunAt !== occurrenceAt || !this.claiming.has(job.id)) {
+        throw new Error(`定时任务已更新: ${job.id}`);
+      }
+      return current;
+    });
+    for (const job of jobs) {
+      job.nextRunAt = job.cron ? nextCronRunAt(job.cron, now, timeZone) : undefined;
+      job.enabled = job.nextRunAt !== undefined;
+      if (job.cron) job.lastMinuteKey = Math.floor(now / 60_000);
+    }
   }
 
   finish(jobId: string, log: CronLog): void {
@@ -683,15 +693,23 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
   };
 
-  const deliver = async (job: CronJob, content: ReplyContent): Promise<void> => {
+  const deliver = async (job: CronJob, content: ReplyContent, beforeDispatch?: () => void): Promise<void> => {
     const platform = ctx.get('platform') as PlatformManager | undefined;
     if (!platform) throw new Error('平台枢纽未装配，定时任务无法投递');
+    beforeDispatch?.();
     const receipt = await platform.deliverToSession(job.target.platform, job.target.sessionId, content);
     if (!receipt.ok) throw new Error(receipt.error ?? `投递失败: ${job.target.sessionId}`);
   };
 
   const assertActive = (controller: AbortController): void => {
     if (controller.signal.aborted) throw new Error('Aborted');
+  };
+
+  const dispatch = (claims: readonly ClaimedJob[], active: ActiveRun): void => {
+    assertActive(active.controller);
+    if (claims.some(({ job }) => !canWake(job))) throw new Error(WAKE_PERMISSION_DENIED);
+    repo.consume(claims, Date.now(), timeZone);
+    for (const { job } of claims) active.dispatched.add(job.id);
   };
 
   const runDirectGroup = async (
@@ -702,12 +720,15 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const primary = claims[0];
     if (!primary) return;
     const { controller } = active;
-    const finish = (job: CronJob, ok: boolean, detail: string): void => {
+    const finish = (claim: ClaimedJob, ok: boolean, detail: string): void => {
+      const { job } = claim;
       if (recorded.has(job.id) || active.deleted.has(job.id) || unloading) return;
       recorded.add(job.id);
       try {
+        if (!active.dispatched.has(job.id)) repo.consume([claim], Date.now(), timeZone);
         repo.finish(job.id, { jobId: job.id, jobName: job.name, ts: Date.now(), ok, detail });
       } catch (error) {
+        repo.release(job.id);
         log.error(`写入定时任务运行记录失败: ${job.id}`, error);
       }
     };
@@ -717,10 +738,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       const messageClaims = claims.filter(({ job }) => job.action === 'message');
       if (messageClaims.length) {
         const combined = messageClaims.map(({ job }) => job.payload).join('\n');
-        await deliver(messageClaims[0]!.job, combined);
-        for (const { job } of messageClaims) finish(job, true, 'Executed message');
+        await deliver(messageClaims[0]!.job, combined, () => dispatch(messageClaims, active));
+        for (const claim of messageClaims) finish(claim, true, 'Executed message');
       }
-      for (const { job, occurrenceAt } of claims) {
+      for (const claim of claims) {
+        const { job, occurrenceAt } = claim;
         if (job.action !== 'tool') continue;
         assertActive(controller);
         let replied = false;
@@ -731,16 +753,17 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
             await deliver(job, content);
           });
           bindRun(event, { run: active, jobIds: new Set([job.id]) });
+          dispatch([claim], active);
           const result = await ctx.pipeline.invokeTool(job.payload, job.toolArgs ?? {}, event, controller.signal);
           if (!replied && result !== undefined && result !== null) {
             assertActive(controller);
             await deliver(job, result);
           }
-          finish(job, true, 'Executed tool');
+          finish(claim, true, 'Executed tool');
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error);
           log.error(`定时任务 ${job.id} 执行失败: ${detail}`, error);
-          finish(job, false, detail);
+          finish(claim, false, detail);
         }
       }
       assertActive(controller);
@@ -775,7 +798,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       run: active,
       jobIds: new Set(claims.map(({ job }) => job.id)),
     });
-    const receipt = await ingress.submit(event, controller.signal);
+    const receipt = await ingress.submit(event, controller.signal, { onTurnStart: () => dispatch(claims, active) });
     assertActive(controller);
     if (receipt.kind === 'rejected') throw new Error(`定时入站被拒：${receipt.reason}`);
     if (receipt.kind === 'handled') throw new Error('定时入站在控制层结束');
@@ -820,14 +843,16 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           if (!recorded.has(claim.job.id) && !unloading) {
             recorded.add(claim.job.id);
             try {
+              repo.consume([claim], Date.now(), timeZone);
               repo.finish(claim.job.id, {
                 jobId: claim.job.id,
                 jobName: claim.job.name,
                 ts: Date.now(),
                 ok: false,
-                detail: '拒绝执行：任务创建者已失去 Bot 管理员权限',
+                detail: WAKE_PERMISSION_DENIED,
               });
             } catch (error) {
+              repo.release(claim.job.id);
               log.error(`写入定时任务失败记录失败: ${claim.job.id}`, error);
             }
           }
@@ -844,7 +869,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       const done = new Promise<void>((resolve) => {
         resolveDone = resolve;
       });
-      const active: ActiveRun = { controller, done, deleted: new Set() };
+      const active: ActiveRun = { controller, done, deleted: new Set(), dispatched: new Set() };
       for (const claim of eligible) activeRuns.set(claim.job.id, active);
 
       let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -868,11 +893,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       const settled = task
         .catch((error) => {
           const detail = error instanceof Error ? error.message : String(error);
-          for (const { job } of eligible) {
+          for (const claim of eligible) {
+            const { job } = claim;
             if (recorded.has(job.id) || active.deleted.has(job.id) || unloading) continue;
             recorded.add(job.id);
             log.error(`定时任务 ${job.id} 执行失败: ${detail}`, error);
             try {
+              if (!active.dispatched.has(job.id)) repo.consume([claim], Date.now(), timeZone);
               repo.finish(job.id, {
                 jobId: job.id,
                 jobName: job.name,
@@ -881,6 +908,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
                 detail,
               });
             } catch (persistError) {
+              repo.release(job.id);
               log.error(`写入定时任务失败记录失败: ${job.id}`, persistError);
             }
           }
@@ -899,10 +927,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         await Promise.race([settled, abortPromise, timeoutPromise]);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
-        for (const { job } of eligible) {
+        for (const claim of eligible) {
+          const { job } = claim;
           if (recorded.has(job.id) || active.deleted.has(job.id) || unloading) continue;
           recorded.add(job.id);
           try {
+            if (!active.dispatched.has(job.id)) repo.consume([claim], Date.now(), timeZone);
             repo.finish(job.id, {
               jobId: job.id,
               jobName: job.name,
@@ -911,6 +941,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
               detail,
             });
           } catch (persistError) {
+            repo.release(job.id);
             log.error(`写入定时任务失败记录失败: ${job.id}`, persistError);
           }
         }
@@ -1059,7 +1090,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       enabled: typeof input.enabled === 'boolean' ? input.enabled : job.enabled,
       lastMinuteKey: undefined,
     };
-    if (!repo.update(candidate)) return { ok: false, error: '未找到任务' };
+    if (!repo.update(candidate)) return { ok: false, error: '任务正在等待或执行，稍后再编辑' };
     return { ok: true, job: candidate };
   };
 
@@ -1292,7 +1323,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (ticking) return;
     ticking = true;
     try {
-      const claims = repo.claimDue(Date.now(), timeZone, new Set([...deleting, ...runningJobIds]));
+      const claims = repo.claimDue(Date.now(), new Set([...deleting, ...runningJobIds]));
       if (claims.length) await executeClaims(claims);
     } finally {
       ticking = false;

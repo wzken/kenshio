@@ -120,6 +120,7 @@ export class ToolRegistry {
   private nextId = 1;
   private readonly entries: RegisteredToolEntry[] = [];
   private readonly policies = new Map<string, ToolPolicy>();
+  private readonly policySources = new Map<string, boolean>();
 
   constructor(hooks: ToolInterceptionHooks = {}, options: ToolRegistryOptions = {}) {
     this.hooks = hooks;
@@ -204,7 +205,19 @@ export class ToolRegistry {
   }
 
   private getPolicy(entry: RegisteredToolEntry): ToolPolicy | undefined {
-    return this.policies.get(entry.exposedName) ?? this.policies.get(entry.spec.name);
+    const policy = this.policies.get(entry.exposedName) ?? this.policies.get(entry.spec.name);
+    return [...this.policySources.values()].includes(false) ? { ...policy, enabled: false } : policy;
+  }
+
+  setPolicySourceAvailable(source: string, available: boolean | null): boolean | undefined {
+    const previous = this.policySources.get(source);
+    if (available === null) this.policySources.delete(source);
+    else this.policySources.set(source, available);
+    return previous;
+  }
+
+  suspendPolicySource(source: string): void {
+    if (this.policySources.has(source)) this.policySources.set(source, false);
   }
 
   resolveView(entry: RegisteredToolEntry): EffectiveToolView {
@@ -389,6 +402,12 @@ export class ToolRegistry {
         throw deadline.signal.reason instanceof Error
           ? deadline.signal.reason
           : cancellationError();
+      }
+      const current = this.resolveView(view.entry);
+      if (!this.entries.includes(view.entry) || !current.enabled
+        || (current.scope !== 'all' && current.scope !== view.scope)
+        || (current.adminOnly && !view.adminOnly)) {
+        throw new ToolDeniedError(view.entry.exposedName, '工具或其权限在等待期间已变更');
       }
       return view.entry.spec.execute(args as Record<string, unknown>, { event, signal: deadline.signal });
     });

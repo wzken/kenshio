@@ -27,8 +27,10 @@ export function apply(ctx: Context, config: Config): void {
   const getTimezone = () => readSystemSettings(ctx.storage.dataDir).timezone;
   const configStore = createProactiveConfigStore(db, undefined, getTimezone);
   const feedback = createProactiveFeedback({ db });
+  const lifetime = new AbortController();
   const scheduler = createProactiveScheduler({
     db, actor, effects, feedback,
+    signal: lifetime.signal,
     personas: cognitive.personas,
     privacy: cognitive.privacy,
     getRecall: () => ctx.get('recall'),
@@ -91,11 +93,12 @@ export function apply(ctx: Context, config: Config): void {
         log.info(`主动跟进：due=${result.due} enqueued=${result.enqueued} deferred=${result.deferred ?? 0}`);
       }
     } catch (error) {
-      log.warn('主动跟进 tick 失败', error);
+      if (!stopped) log.warn('主动跟进 tick 失败', error);
     }
   }, config.enableProactive ? config.intervalMs ?? 60_000 : undefined);
   async function stop(): Promise<void> {
     stopped = true;
+    lifetime.abort(new Error('proactive-runtime stopped'));
     await Promise.allSettled([job.stop(), ...active]);
   }
   ctx.on('bot/before-shutdown', stop);

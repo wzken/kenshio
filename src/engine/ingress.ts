@@ -44,6 +44,7 @@ export type Ingress = TurnIngress;
 interface PendingIngress {
   event: UnifiedMessageEvent;
   signal?: AbortSignal;
+  onTurnStart?: () => void;
   receipt?: IngressResult;
 }
 
@@ -260,7 +261,7 @@ export function createIngress(options: IngressOptions): Ingress {
       const media = mediaFromEvent(event, maxMedia);
       const key = keyOf(base);
       if (inflight.has(key)) return { kind: 'rejected', reason: 'duplicate' };
-      const pending: PendingIngress = { event, signal };
+      const pending: PendingIngress = { event, signal, onTurnStart: submitOptions?.onTurnStart };
       inflight.set(key, pending);
       try {
         const outcome = await platform.ingest({ ...base, media });
@@ -285,9 +286,10 @@ export function createIngress(options: IngressOptions): Ingress {
           ctx.emit('bot/inbound-sanitize', event);
           if (await pipeline.handleControl(event)) return;
         }
-        const result = pending?.signal
-          ? await runner.submit(event, inbound, pending.signal)
-          : await runner.submit(event, inbound);
+        const args: [UnifiedMessageEvent, InboundMessage, AbortSignal?, (() => void)?] = [event, inbound];
+        if (pending?.signal || pending?.onTurnStart) args.push(pending.signal);
+        if (pending?.onTurnStart) args.push(pending.onTurnStart);
+        const result = await runner.submit(...args);
         if (pending) pending.receipt = { kind: 'turn', result };
       } catch (err) {
         // 单条消息失败不得让 ingest 拒绝（否则适配器会当作入站错误重试），但必须可观测：

@@ -939,6 +939,7 @@ export interface TurnRule {
  */
 export interface TurnStarted {
   event: UnifiedMessageEvent;
+  platformScopeKey: ScopeKey;
   scopeKey: ScopeKey;
 }
 /**
@@ -988,6 +989,8 @@ export interface PipelineService {
   invokeTool(name: string, args: unknown, event?: UnifiedMessageEvent, signal?: AbortSignal): Promise<string | ReplyContent>;
   listTools(): ToolInfo[];
   setToolPolicy(name: string, policy: ToolPolicy | null): void;
+  setToolPolicySourceAvailable(source: string, available: boolean | null): boolean | undefined;
+  suspendToolPolicySource(source: string): void;
 
   // ---- v2 主线复用的控制面（不跑 LLM 主流程）----
   /** Match a registered human-only slash command before an adapter's ordinary turn queue. */
@@ -1007,7 +1010,7 @@ export interface PipelineService {
   /** 配置中心保存后原子替换运行配置；非法字段回退到安全默认值。 */
   updateConfig?(raw: Record<string, unknown>): void;
   /** 按注册顺序执行回合规则；返回 halt 原因（无则 undefined）。 */
-  runTurnRules(req: PipelineRequest, signal?: AbortSignal, options?: { failClosed?: boolean }): Promise<string | undefined>;
+  runTurnRules(req: PipelineRequest, signal?: AbortSignal): Promise<string | undefined>;
   /** 按本轮 event/decision 选出可用工具（resident 工具恒在）。 */
   selectTools(
     event: UnifiedMessageEvent,

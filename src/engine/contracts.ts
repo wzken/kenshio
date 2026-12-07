@@ -94,7 +94,11 @@ export type IngressResult =
 
 export interface TurnIngress {
   /** `controlOnly` rejects the event if the control handler did not consume it. */
-  submit(event: UnifiedMessageEvent, signal?: AbortSignal, options?: { controlOnly?: boolean }): Promise<IngressResult>;
+  submit(event: UnifiedMessageEvent, signal?: AbortSignal, options?: {
+    controlOnly?: boolean;
+    /** Runs synchronously when the submitted turn starts on its Actor. */
+    onTurnStart?: () => void;
+  }): Promise<IngressResult>;
   /** 由 `platform.onInbound` 注册，仅供 PlatformManager 在通过校验后调用。 */
   deliver(inbound: InboundMessage): Promise<void>;
 }

@@ -24,7 +24,8 @@ export function apply(ctx: Context, options: TurnRuntimeConfig = {}): void {
   const getConfig = () => pipeline.getConfig?.() ?? DEFAULT_PIPELINE_RUNTIME_CONFIG;
   const graph = createExplicitStateGraph();
   const actor = createActorScheduler({ debounceMs: () => getConfig().debounceMs });
-  const effects = createEffectDispatcher({ db, platform, personas: cognitive.personas });
+  const lifetime = new AbortController();
+  const effects = createEffectDispatcher({ db, platform, personas: cognitive.personas, lifetime: lifetime.signal });
   ctx.provide('graph', graph);
   ctx.provide('actor', actor);
   ctx.provide('effects', effects);
@@ -59,10 +60,9 @@ export function apply(ctx: Context, options: TurnRuntimeConfig = {}): void {
   function stop(): Promise<void> {
     if (!shutdown) {
       detach();
-      shutdown = (async () => {
-        await actor.shutdown();
-        await runner.shutdown();
-      })();
+      shutdown = runner.shutdown().finally(() => {
+        lifetime.abort(new Error('turn-runtime stopped'));
+      });
     }
     return shutdown;
   }

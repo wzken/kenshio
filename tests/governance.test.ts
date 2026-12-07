@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { Context, type UnifiedImpulse, type UnifiedMessageEvent } from '../src/contracts.ts';
+import { createKernel } from '../src/kernel.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import * as governancePlugin from '../src/plugins/governance/index.ts';
 import { evaluateGovernanceGate } from '../src/engine/nodes/governance-gate.ts';
@@ -218,6 +219,20 @@ describe('core governance: 流水线接线', () => {
     store.dispose();
   });
 
+  it.each(['{', '[]', '{"version":1,"rules":{"*":{"sessionId":"*","enabled":true,"mode":"denny","wakeMode":"inherit"}},"counters":{}}'])(
+    'rejects an invalid governance snapshot during kernel startup (%j)', async (corrupt) => {
+      const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-governance-invalid-'));
+      cleanups.push(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+      const dataDir = path.join(rootDir, 'data');
+      fs.mkdirSync(dataDir);
+      const file = path.join(dataDir, 'governance.json');
+      fs.writeFileSync(file, corrupt);
+      const options = { rootDir, loadUserPlugins: false, registerSignalHandlers: false, webuiListen: false };
+      await expect(createKernel(options).then((ctx) => ctx.root.fiber.dispose())).rejects.toThrow(/governance\.json/);
+      expect(fs.readFileSync(file, 'utf8')).toBe(corrupt);
+    },
+  );
+
   it('publishes the new rule snapshot only after persistence succeeds', () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-governance-store-'));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
@@ -233,13 +248,16 @@ describe('core governance: 流水线接线', () => {
         } } as const;
         const next = replace ? { [scope]: { ...current[scope]!, rateLimitPerMin: rate + 1 } } : {};
         store.replaceRules(current);
+        const saved = fs.readFileSync(store.file, 'utf8');
         fs.unlinkSync(store.file);
+        expect(() => store.replaceRules(next)).toThrow(/governance\.json/);
         fs.mkdirSync(store.file);
         try {
           expect(() => store.replaceRules(next)).toThrow();
           expect(store.rules).toEqual(current);
         } finally {
           fs.rmdirSync(store.file);
+          fs.writeFileSync(store.file, saved);
         }
         store.replaceRules(next);
         expect(store.rules).toEqual(next);
@@ -284,8 +302,26 @@ describe('core governance: 流水线接线', () => {
     await ctx.plugin(pipelinePlugin, {});
     await ctx.plugin(governancePlugin, { dataDir, ...config });
     cleanups.push(() => ctx.root.fiber.dispose());
-    return { ctx };
+    return { ctx, dataDir };
   }
+
+  it('preserves active governance restrictions when configuration reload encounters an invalid snapshot', async () => {
+    const { ctx, dataDir } = await setup({ idBlacklist: ['888001'] });
+    ctx.governance.upsertRule({ sessionId: 'private:30003', mode: 'deny' });
+    const file = path.join(dataDir, 'governance.json');
+    const valid = fs.readFileSync(file, 'utf8');
+    const corrupt = '{"version":1,"rules":[],"counters":{}}';
+    fs.writeFileSync(file, corrupt);
+    expect(() => ctx.governance.updateConfig({ idBlacklist: [] })).toThrow(/governance\.json/);
+    expect(await ctx.pipeline.runGuards(makeEvent('friend', 'group'))).toBe('governance');
+    expect(await ctx.pipeline.runGuards(makeEvent('friend'))).toBe('governance');
+    expect(() => ctx.governance.upsertRule({ sessionId: 'private:30003', mode: 'allow' })).toThrow(/governance\.json/);
+    expect(fs.readFileSync(file, 'utf8')).toBe(corrupt);
+    fs.writeFileSync(file, valid);
+    expect(() => ctx.governance.updateConfig({ idBlacklist: [] })).not.toThrow();
+    expect(await ctx.pipeline.runGuards(makeEvent('friend', 'group'))).toBeUndefined();
+    expect(await ctx.pipeline.runGuards(makeEvent('friend'))).toBe('governance');
+  });
 
   /**
    * 是否被治理守卫放行。

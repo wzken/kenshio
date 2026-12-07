@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   Context,
   Service,
@@ -272,6 +272,64 @@ describe('ext-command-mgr plugin', () => {
     const lateTrigger = makeEvent({ chatType: 'private', sessionId: 'private:late', text: '不命中触发词' });
     expect(await lateSetup.ctx.pipeline.handleControl(lateTrigger.event)).toBe(false);
     expect(exposedToolNames(lateSetup.ctx, lateTrigger.event)).toContain('late_tool');
+  });
+
+  it.each([false, true])('keeps tools closed after a failed managed load (previous fiber: %s)', async (warm) => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-policy-load-'));
+    cleanups.push(() => fs.rmSync(rootDir, { recursive: true, force: true }));
+    const dataDir = path.join(rootDir, 'data');
+    const policies = path.join(dataDir, 'plugin-data', 'ext-command-mgr', 'policies.json');
+    fs.mkdirSync(path.dirname(policies), { recursive: true });
+    fs.mkdirSync(path.join(rootDir, 'plugins'));
+    const file = 'ext-policy-fixture.ts';
+    const fixtureUrl = new URL('../../plugins/ext-command-mgr.ts', import.meta.url).href;
+    fs.writeFileSync(path.join(rootDir, 'plugins', file), `export { name, inject, apply } from ${JSON.stringify(fixtureUrl)};`);
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, {});
+    ctx.provide('webui', { registerRoute() {} });
+    await ctx.plugin(pluginManagerPlugin, { rootDir, dataDir });
+    ctx.pipeline.registerTool({ name: 'sensitive_action', slashCommand: 'action', resident: true,
+      description: 'policy test', parameters: { type: 'object' }, async execute() { return 'executed'; } });
+    const locked = async () => {
+      const { event } = makeEvent({ text: '/action' });
+      expect(await ctx.pipeline.handleControl(event)).toBe(false);
+      expect(exposedToolNames(ctx, event)).not.toContain('sensitive_action');
+      await expect(ctx.pipeline.invokeTool('sensitive_action', {})).rejects.toThrow(/disabled/);
+    };
+    if (warm) {
+      fs.writeFileSync(policies, JSON.stringify({ sensitive_action: { enabled: false } }));
+      await ctx.pluginManager.reload(file);
+      await locked();
+    }
+    const corrupt = '{"sensitive_action":{"enabled":"false"}}';
+    fs.writeFileSync(policies, corrupt);
+    const exposedDuringDisposal: boolean[] = [];
+    const setToolPolicy = ctx.pipeline.setToolPolicy.bind(ctx.pipeline);
+    vi.spyOn(ctx.pipeline, 'setToolPolicy').mockImplementation((tool, policy) => {
+      setToolPolicy(tool, policy);
+      if (tool === 'sensitive_action' && policy === null) {
+        exposedDuringDisposal.push(exposedToolNames(ctx, makeEvent({ text: '/action' }).event).includes(tool));
+      }
+    });
+    await expect(ctx.pluginManager.reload(file)).rejects.toThrow(/policies\.json/);
+    expect(exposedDuringDisposal).toEqual(warm ? [false] : []);
+    await locked();
+    expect(fs.readFileSync(policies, 'utf8')).toBe(corrupt);
+    if (warm) {
+      fs.unlinkSync(policies);
+      await expect(ctx.pluginManager.reload(file)).rejects.toThrow(/policies\.json/);
+      await locked();
+      expect(fs.existsSync(policies)).toBe(false);
+      fs.writeFileSync(policies, '{}');
+      await ctx.pluginManager.reload(file);
+      await expect(ctx.pipeline.invokeTool('sensitive_action', {})).resolves.toBe('executed');
+    } else {
+      await ctx.pluginManager.setEnabled(file, false);
+      await ctx.pluginManager.reload(file);
+      expect(ctx.pluginManager.list()).toContainEqual({ file, enabled: false, status: 'disabled' });
+      await expect(ctx.pipeline.invokeTool('sensitive_action', {})).resolves.toBe('executed');
+    }
   });
 
   it('generates 0-Token /commands dynamically by chatType, Bot admin permission, and hideDisabledInHelp', async () => {

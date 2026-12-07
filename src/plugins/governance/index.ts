@@ -182,6 +182,7 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
   }
 
   updateConfig(config: Record<string, unknown>): void {
+    this.store.validateOnDisk();
     const integer = (value: unknown, fallback: number): number => {
       const parsed = Number(value);
       return Number.isFinite(parsed) ? Math.max(0, Math.floor(parsed)) : fallback;
@@ -299,7 +300,8 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     let mtimeMs = -1;
     try {
       mtimeMs = fs.statSync(configPath).mtimeMs;
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       this.legacyConfigCache = { mtimeMs: -1, whitelist: new Set(), blacklist: new Set() };
       return;
     }
@@ -307,7 +309,8 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     const whitelist = new Set<string>();
     const blacklist = new Set<string>();
     try {
-      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+      const parsed: unknown = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid plugin-configs.json');
       for (const [pluginName, entry] of Object.entries(parsed)) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
         const config = (entry as { config?: unknown }).config;
@@ -320,8 +323,8 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
           for (const id of normalizeIdList(values.ignoredGroups)) blacklist.add(id);
         }
       }
-    } catch {
-      // 损坏的插件配置不应让治理守卫整体失败。
+    } catch (error) {
+      throw new Error('Cannot read governance ID policies from plugin-configs.json', { cause: error });
     }
     this.legacyConfigCache = { mtimeMs, whitelist, blacklist };
   }
