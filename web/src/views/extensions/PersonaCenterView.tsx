@@ -2,7 +2,8 @@ import * as React from 'react';
 import { BadgeCheck, BookOpen, ChevronDown, ChevronRight, FlaskConical, MessagesSquare, Pencil, Plus, RefreshCw, Sparkles, Trash2, UserRound } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, Select, Tabs, TabsContent, TabsList, TabsTrigger, Textarea } from '../../components/ui/coss';
 import { extApi } from '../../lib/ext-api';
-import { api, errorCopy } from '../../lib/utils';
+import { errorCopy } from '../../lib/utils';
+import { fetchScopes, type StudioScope } from '../../lib/studio-api';
 import type { ApiError } from '../../lib/utils';
 import { ExtError, ExtLoading, ExtPageHeader, ExtSection, fmtTime } from './shared';
 
@@ -108,11 +109,6 @@ interface LearnSummary {
   features?: LearnedFeature[];
 }
 
-interface ScopeRow {
-  scopeKey: string;
-  atoms?: number;
-}
-
 const STATUS_LABEL: Record<string, string> = {
   pending: '待审批',
   approved: '已批准',
@@ -127,7 +123,7 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
     personas: [], defaultPersonaId: null, bindings: [], toolSources: [],
   });
   const [learn, setLearn] = React.useState<LearnSummary>({});
-  const [scopes, setScopes] = React.useState<ScopeRow[]>([]);
+  const [scopes, setScopes] = React.useState<StudioScope[]>([]);
   const [status, setStatus] = React.useState('pending');
   const [learnScope, setLearnScope] = React.useState('');
   const [bindScope, setBindScope] = React.useState('');
@@ -183,8 +179,8 @@ export function PersonaCenterView({ pluginName }: { pluginName: string }) {
 
   React.useEffect(() => {
     let active = true;
-    void api<{ scopes?: ScopeRow[] }>('GET', '/api/cognitive/scopes').then((data) => {
-      if (active) setScopes(data.scopes ?? []);
+    void fetchScopes().then((items) => {
+      if (active) setScopes(items);
     }).catch(() => {});
     return () => { active = false; };
   }, []);

@@ -34,6 +34,7 @@ import { useAuthSession } from './lib/use-auth-session';
 import { useExtBridgeSse } from './lib/use-ext-bridge-sse';
 import { useLogStream } from './lib/use-log-stream';
 import { emitToast } from './lib/use-toast';
+import { fetchScopes } from './lib/studio-api';
 import {
   Button,
   Card,
@@ -595,7 +596,7 @@ export default function App() {
 
       if (msg.type === 'scopes') {
         try {
-          const data = await api<{ scopes: Array<{ scopeKey: string; atoms: number }> }>('GET', '/api/cognitive/scopes');
+          const data = { scopes: await fetchScopes() };
           postToFrame({ type: 'response', id: msg.id, ok: true, data });
         } catch (e: unknown) {
           postToFrame({ type: 'response', id: msg.id, ok: false, error: errorMessage(e) });

@@ -1,4 +1,4 @@
-import { api, authHeaders, type ApiError } from './utils';
+import { api, authHeaders, type ApiError } from './utils.ts';
 
 export interface StudioScope { scopeKey: string; atoms: number; lastAt: number }
 export const GRAPH_SOURCE_TRUST_LABELS = {
@@ -478,8 +478,9 @@ function qs(params: Record<string, string | number | undefined>): string {
 }
 
 export async function fetchScopes(): Promise<StudioScope[]> {
-  const data = await api<{ scopes: StudioScope[] }>('GET', '/api/cognitive/scopes');
-  return data.scopes;
+  const data = await api<{ scopes?: StudioScope[] }>('GET', '/api/cognitive/scopes');
+  if (!Array.isArray(data?.scopes)) throw new Error('作用域列表响应格式无效');
+  return data.scopes.filter((item) => typeof item?.scopeKey === 'string' && item.scopeKey.trim().length > 0);
 }
 
 export function fetchGraph(scopeKey: string, options: StudioGraphFilters & { hops?: number; maxNodes?: number; atSeq?: number } = {}): Promise<StudioGraph> {

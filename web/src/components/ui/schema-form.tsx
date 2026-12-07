@@ -2,6 +2,7 @@ import * as React from 'react';
 import { RotateCw, X } from 'lucide-react';
 import { api, cn } from '../../lib/utils';
 import { SECRET_PLACEHOLDER } from '../../lib/secret-placeholder';
+import { fetchScopes, type StudioScope } from '../../lib/studio-api';
 import type { ModelsPayload, PluginConfigSchema, SchemaField } from '../../types';
 import { Button, Input, PasswordInput, Slider, Switch, Textarea, TooltipHint } from './primitives';
 import { Select } from './select';
@@ -128,19 +129,15 @@ function ScopeFieldPicker({
   multiple: boolean;
   onChange: (next: string | string[]) => void;
 }) {
-  const [scopes, setScopes] = React.useState<Array<{ scopeKey: string; atoms?: number }>>([]);
+  const [scopes, setScopes] = React.useState<StudioScope[]>([]);
   const [customInput, setCustomInput] = React.useState('');
 
   React.useEffect(() => {
     let active = true;
-    api<{ scopes?: Array<{ scopeKey?: string; atoms?: number }> }>('GET', '/api/cognitive/scopes')
-      .then((res) => {
+    fetchScopes()
+      .then((items) => {
         if (!active) return;
-        const list = Array.isArray(res?.scopes)
-          ? res.scopes
-              .filter((item): item is { scopeKey: string; atoms?: number } => typeof item?.scopeKey === 'string' && Boolean(item.scopeKey))
-          : [];
-        setScopes(list);
+        setScopes(items);
       })
       .catch(() => {
         if (active) setScopes([]);

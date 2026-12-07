@@ -2,7 +2,8 @@ import * as React from 'react';
 import { BookOpen, Database, FileText, Pencil, Plus, RefreshCw, Search, Trash2, Upload } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, Select, Textarea } from '../../components/ui/coss';
 import { extApi } from '../../lib/ext-api';
-import { api, errorCopy } from '../../lib/utils';
+import { errorCopy } from '../../lib/utils';
+import { fetchScopes, type StudioScope } from '../../lib/studio-api';
 import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection, fmtTime } from './shared';
 
 interface KbBase {
@@ -57,11 +58,6 @@ interface KbChunk {
   vecStatus: string;
 }
 
-interface ScopeRow {
-  scopeKey: string;
-  atoms?: number;
-}
-
 const TEXT_EXTS = new Set(['md', 'txt', 'json', 'csv', 'html', 'htm']);
 const BINARY_EXTS = new Set(['pdf', 'docx', 'xlsx', 'epub']);
 
@@ -86,7 +82,7 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
   const [bases, setBases] = React.useState<KbBase[]>([]);
   const [docs, setDocs] = React.useState<KbDoc[]>([]);
   const [stats, setStats] = React.useState<KbStats>({});
-  const [scopes, setScopes] = React.useState<ScopeRow[]>([]);
+  const [scopes, setScopes] = React.useState<StudioScope[]>([]);
   const [selectedBaseId, setSelectedBaseId] = React.useState(0);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState('');
@@ -114,15 +110,15 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [data, scopeData] = await Promise.all([
+      const [data, scopeItems] = await Promise.all([
         extApi<KbResponse>(pluginName, 'GET', 'bases'),
-        api<{ scopes?: ScopeRow[] }>('GET', '/api/cognitive/scopes').catch(() => ({ scopes: [] as ScopeRow[] })),
+        fetchScopes().catch(() => []),
       ]);
       const nextBases = Array.isArray(data.bases) ? data.bases : [];
       setBases(nextBases);
       setDocs(Array.isArray(data.docs) ? data.docs : []);
       setStats(data.stats ?? {});
-      setScopes(Array.isArray(scopeData.scopes) ? scopeData.scopes : []);
+      setScopes(scopeItems);
       setSelectedBaseId((current) => (nextBases.some((base) => base.id === current) ? current : nextBases[0]?.id ?? 0));
       setError('');
     } catch (err) {

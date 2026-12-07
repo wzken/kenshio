@@ -2,7 +2,8 @@ import * as React from 'react';
 import { Clock3, Pencil, Play, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, Select, Switch, Textarea } from '../../components/ui/coss';
 import { extApi } from '../../lib/ext-api';
-import { api, cn, errorCopy } from '../../lib/utils';
+import { cn, errorCopy } from '../../lib/utils';
+import { fetchScopes, type StudioScope } from '../../lib/studio-api';
 import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection, fmtTime } from './shared';
 
 interface CronTarget {
@@ -36,11 +37,6 @@ interface CronResponse {
   logs?: CronLog[];
   timezone?: string;
   maxJobsPerSession?: number;
-}
-
-interface ScopeRow {
-  scopeKey: string;
-  atoms?: number;
 }
 
 interface FormState {
@@ -125,7 +121,7 @@ export function CronView({ pluginName }: { pluginName: string }) {
   const [logs, setLogs] = React.useState<CronLog[]>([]);
   const [timezone, setTimezone] = React.useState('Asia/Shanghai');
   const [maxJobs, setMaxJobs] = React.useState(10);
-  const [scopes, setScopes] = React.useState<ScopeRow[]>([]);
+  const [scopes, setScopes] = React.useState<StudioScope[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState('');
   const [busyId, setBusyId] = React.useState('');
@@ -161,8 +157,8 @@ export function CronView({ pluginName }: { pluginName: string }) {
 
   React.useEffect(() => {
     void load();
-    void api<{ scopes?: ScopeRow[] }>('GET', '/api/cognitive/scopes')
-      .then((data) => setScopes(Array.isArray(data.scopes) ? data.scopes : []))
+    void fetchScopes()
+      .then(setScopes)
       .catch(() => setScopes([]));
   }, [load]);
 
