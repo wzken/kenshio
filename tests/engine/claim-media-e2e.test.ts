@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import type { ScopeKey } from '../../src/contracts.ts';
 import { createDistiller } from '../../src/ledger/distiller.ts';
+import { claimMediaForSources } from '../../src/ledger/claim-media.ts';
 import { createCognitiveApi } from '../../src/studio/cognitive-api.ts';
 import { createLiveHarness, groupEvent } from './live-harness.ts';
 
@@ -27,6 +28,7 @@ it('links real duplicate and multi-attachment inbound evidence to a claim and sc
     expect(shas).toEqual([first.media_sha256, expect.any(String)]);
     expect(new Set(shas).size).toBe(2);
     expect(h.media.get(first.media_sha256, scopeKey)?.sourceAtomId).toBe(first.id);
+    expect(claimMediaForSources(h.db, { scopeKey: otherScope, visibility: 'group_shared' }, [second.id])).toEqual({ relatedMediaShas: [] });
 
     await h.media.put({
       ...image(1), ext: 'png', role: 'ephemeral', scopeKey: otherScope, visibility: 'group_shared', caption: '别群专属图注',

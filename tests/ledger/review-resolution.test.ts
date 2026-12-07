@@ -4,6 +4,7 @@ import { createRecallService } from '../../src/ledger/recall.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
 import { writeUntrustedClaim } from '../../src/ledger/review-resolution.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
+import { persistedClaimTrustRank, sourceTrustRank } from '../../src/ledger/source-trust.ts';
 import { applySupersede } from '../../src/ledger/supersede.ts';
 import { createCognitiveApi } from '../../src/studio/cognitive-api.ts';
 import { indexAtomFts, VECTOR_INDEX_MARKER } from '../../src/ledger/indexes.ts';
@@ -26,6 +27,12 @@ function setup() {
 }
 
 describe('memory review and batch rollback', () => {
+  it('keeps source trust in five tiers and recognizes the historical Studio provenance', () => {
+    expect(['admin_explicit', 'inbound_private', 'inbound_group', 'model_or_third_party', 'external_tool'].map(sourceTrustRank))
+      .toEqual([4, 4, 3, 2, 1]);
+    expect(persistedClaimTrustRank({ manual: true, source: 'studio' })).toBe(4);
+    expect(persistedClaimTrustRank({ callerIsAdmin: true })).toBe(2);
+  });
   it('requires the exact pending cross-subject proposal and permits archived utterance evidence', async () => {
     const { db, ledger, api, resolve } = setup();
     try {
