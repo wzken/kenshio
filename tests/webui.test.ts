@@ -92,7 +92,10 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       password: opts.password ?? 'test-pass-123',
       authDisabled: opts.authDisabled,
       trustedHosts: opts.trustedHosts,
-      reservedApiRoutes: STUDIO_API_ROUTES,
+      reservedApiRoutes: [
+        ...STUDIO_API_ROUTES,
+        ...llmRouterPlugin.studioRoutes.map((route) => ({ ...route, owner: llmRouterPlugin })),
+      ],
       onListening: (p) => {
         port = p;
       },
@@ -2225,8 +2228,8 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       expect(fs.existsSync(path.join(dataDir, `${name}.bak`)), name).toBe(false);
     }
 
-    // 配置中心对 endpoints.json 的 GET/PUT 同样拒绝（不能把损坏读成默认空表后再保存）。
-    const configUrl = `${baseUrl}/api/configs/endpoints.json`;
+    // 模型配置接口对 endpoints.json 的 GET/PUT 同样拒绝（不能把损坏读成默认空表后再保存）。
+    const configUrl = `${baseUrl}/api/models/config`;
     const getConfig = await fetch(configUrl, { headers: authOnly });
     const putConfig = await fetch(configUrl, {
       method: 'PUT',
@@ -2237,7 +2240,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       expect(response.status).toBe(500);
       expect(await response.json()).toEqual({
         error: expect.stringContaining('Models store is corrupted'),
-        corruptFiles: ['endpoints.json'],
+        details: { corruptFiles: ['endpoints.json'] },
       });
     }
     expect(fs.readFileSync(path.join(dataDir, 'endpoints.json'), 'utf8')).toBe(corruptFiles['endpoints.json']);
@@ -2258,7 +2261,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(recoverCreate.status).toBe(200);
   });
 
-  it('masks secrets in config-center endpoints.json and restores them on wholesale save', async () => {
+  it('masks secrets in the model configuration editor and restores them on wholesale save', async () => {
     const { tempRoot, baseUrl } = await setupWebui({ password: 'pw' });
     const token = await loginAsAdmin(baseUrl, 'pw');
     const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
@@ -2287,7 +2290,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     );
 
     // JSON 源码模式 GET：与旧 /api/models 一致，只回哨兵（键保留）。
-    const getRes = await fetch(`${baseUrl}/api/configs/endpoints.json`, { headers: authOnly });
+    const getRes = await fetch(`${baseUrl}/api/models/config`, { headers: authOnly });
     expect(getRes.status).toBe(200);
     const getText = await getRes.text();
     expect(getText).not.toContain('sk-config-center-secret');
@@ -2303,7 +2306,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect((view.data.endpoints[0].headers as Record<string, string>)['X-Org']).toBe('kenshio');
 
     // 整份回传（只改 enabled）：哨兵必须还原磁盘真值，不能写哨兵字面量。
-    const putRes = await fetch(`${baseUrl}/api/configs/endpoints.json`, {
+    const putRes = await fetch(`${baseUrl}/api/models/config`, {
       method: 'PUT',
       headers,
       body: JSON.stringify({
@@ -2973,14 +2976,12 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const cfgNames = cfgList.configs.map((c) => c.name);
     expect(cfgNames.filter((name) => !name.startsWith('plugin:'))).toEqual([
       'system.json',
-      'endpoints.json',
       'plugin-configs.json',
       'admins.json',
       '.boot-state.json',
     ]);
-    expect(cfgNames.slice(0, 5)).toEqual([
+    expect(cfgNames.slice(0, 4)).toEqual([
       'system.json',
-      'endpoints.json',
       'plugin-configs.json',
       'admins.json',
       '.boot-state.json',
@@ -2988,6 +2989,9 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(cfgList.configs.find((c) => c.name === '.boot-state.json')?.readonly).toBe(true);
 
     // Non-whitelisted config -> 404
+    const removedConfig = `${baseUrl}/api/configs/endpoints.json`;
+    expect((await fetch(removedConfig, { headers: authOnly })).status).toBe(404);
+    expect((await fetch(removedConfig, { method: 'PUT', headers, body: JSON.stringify({ data: { endpoints: [] } }) })).status).toBe(404);
     expect((await fetch(`${baseUrl}/api/configs/unknown.json`, { headers: authOnly })).status).toBe(404);
     expect((await rawHttpRequest(baseUrl, 'GET', '/api/configs/..%2Fpackage.json', authOnly)).status).toBe(400);
 
@@ -3021,7 +3025,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
 
     // PUT endpoints.json validates endpoints array and calls reloadConfig
     expect(
-      (await fetch(`${baseUrl}/api/configs/endpoints.json`, {
+      (await fetch(`${baseUrl}/api/models/config`, {
         method: 'PUT',
         headers,
         body: JSON.stringify({ data: { endpoints: 'bad' } }),
@@ -3029,7 +3033,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     ).toBe(400);
     const prevReloads = reload.mock.calls.length;
     expect(
-      (await fetch(`${baseUrl}/api/configs/endpoints.json`, {
+      (await fetch(`${baseUrl}/api/models/config`, {
         method: 'PUT',
         headers,
         body: JSON.stringify({ data: { endpoints: [{ id: 'ep1', protocol: 'openai', baseUrl: 'https://api.example.com/v1' }], roles: {} } }),
@@ -3212,9 +3216,8 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       }>;
     };
     const names = list.configs.map((c) => c.name);
-    expect(names.slice(0, 5)).toEqual([
+    expect(names.slice(0, 4)).toEqual([
       'system.json',
-      'endpoints.json',
       'plugin-configs.json',
       'admins.json',
       '.boot-state.json',
@@ -3604,7 +3607,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const headers = { 'X-Kenshio-Token': token, 'Content-Type': 'application/json' };
 
     // 1. 原型污染键 (__proto__ / constructor) 必须返回 400
-    const protoCfg = await fetch(`${baseUrl}/api/configs/endpoints.json`, {
+    const protoCfg = await fetch(`${baseUrl}/api/models/config`, {
       method: 'PUT',
       headers,
       body: '{"data":{"__proto__":{"polluted":true}}}',

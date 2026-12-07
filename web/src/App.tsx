@@ -926,14 +926,13 @@ export default function App() {
   const handleConfigSaved = React.useCallback(
     async (name: string) => {
       if (name === 'system.json') await loadSystem().catch(() => {});
-      else if (name === 'endpoints.json') await reloadModelsAndStatus();
       else if (name === 'plugin-configs.json') await reloadPluginsAndStatus();
       // 配置中心改单个插件参数（plugin:<id>）后也必须刷新插件列表：
       // 否则插件弹窗若用保存前拿到的旧 config 整份提交，会把刚保存的新值覆盖回去。
       else if (name.startsWith('plugin:')) await reloadPluginsAndStatus();
       else if (name === 'admins.json') await loadAdmins().catch(() => {});
     },
-    [loadSystem, reloadModelsAndStatus, reloadPluginsAndStatus, loadAdmins],
+    [loadSystem, reloadPluginsAndStatus, loadAdmins],
   );
 
   // 外部扩展页描述符：完全由插件元数据（title/icon）驱动，不再按插件 ID 硬编码图标。

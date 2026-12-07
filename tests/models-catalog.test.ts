@@ -8,7 +8,6 @@ import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import * as webuiPlugin from '../src/plugins/webui/index.ts';
 import * as pluginManagerPlugin from '../src/plugins/webui/plugin-manager.ts';
 import * as llmRouterPlugin from '../src/plugins/llm-router/index.ts';
-import { STUDIO_API_ROUTES } from '../src/runtime-profile.ts';
 
 /**
  * 细粒度模型 API 的真实 WebUI 上下文测试（鉴权 + 同源 + 落盘）。
@@ -73,7 +72,7 @@ describe('webui fine-grained models API', () => {
       host: '127.0.0.1',
       port: 0,
       password,
-      reservedApiRoutes: STUDIO_API_ROUTES,
+      reservedApiRoutes: llmRouterPlugin.studioRoutes.map((route) => ({ ...route, owner: llmRouterPlugin })),
       onListening: (p) => {
         port = p;
       },

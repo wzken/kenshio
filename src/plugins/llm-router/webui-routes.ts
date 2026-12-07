@@ -17,12 +17,14 @@ import {
   normalizeModelsStore,
   previewSourceModels,
   readIgnoredModelUids,
+  readEndpointsConfigForView,
   readRoles,
   readModelsView,
   restoreIgnoredModel,
   setProviderEnabled,
   setProviderOverride,
   updateSource,
+  writeEndpointsConfig,
   writeRoles,
   type ModelsStoreLogger,
 } from './models-store.ts';
@@ -39,6 +41,8 @@ interface ModelsApi {
 
 export const MODEL_API_ROUTES = [
   { method: 'GET', path: '/api/models', operation: 'view' },
+  { method: 'GET', path: '/api/models/config', operation: 'config.get' },
+  { method: 'PUT', path: '/api/models/config', operation: 'config.put' },
   { method: 'POST', path: '/api/models/embedding/rebuild', operation: 'embedding.rebuild', ignoreBody: true },
   { method: 'GET', path: '/api/models/sources', operation: 'sources.list' },
   { method: 'POST', path: '/api/models/sources', operation: 'sources.create' },
@@ -413,6 +417,17 @@ export function registerModelApi(ctx: Context, dataDir: string, llm: ModelsLlmSe
       try {
         if (route.operation === 'view') {
           sendJson(res, 200, readModelsView(dataDir));
+          return;
+        }
+        if (route.operation === 'config.get') {
+          sendJson(res, 200, { data: readEndpointsConfigForView(dataDir) });
+          return;
+        }
+        if (route.operation === 'config.put') {
+          const body = readBodyObject(req);
+          const data = await writeEndpointsConfig(dataDir, body.data);
+          llm.reloadConfig();
+          sendJson(res, 200, { ok: true, data });
           return;
         }
         const logger = storeLogger(api);

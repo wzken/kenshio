@@ -11,7 +11,7 @@
 ## 状态与契约
 
 - 端点与模型目录是路由配置的来源。模型 UID 标识 endpoint 与模型，usage 记录实际执行的 model UID。
-- `llm-router` 持有 `endpoints.json` 和 `model-catalog.json` 的模型存储。控制台的 `/api/configs/endpoints.json` 通过模型存储整表读写端点配置，继续使用 WebUI 会话鉴权和同源检查。响应隐藏端点 API Key 和敏感请求头，保存时根据保留标记从磁盘恢复凭据。端点文件损坏时，整表读写均返回 500 并保留原文件。
+- `llm-router` 持有 `endpoints.json` 和 `model-catalog.json` 的模型存储。Studio 在「模型与路由 → 模型提供商 → 模型配置 JSON」通过 `/api/models/config` 读写整表配置。模型模块使用与细粒度接口共用的写队列，保存成功后重载模型路由。WebUI 执行会话鉴权和同源检查。响应隐藏端点 API Key 和敏感请求头，保存时根据保留标记从磁盘恢复凭据。端点文件损坏时，整表读写均返回 500 并保留原文件。
 - `llm-router` 使用磁盘配置目录时，通过 WebUI 的保留路由注册 `/api/models` 下的模型控制接口。WebUI 在分发前执行会话鉴权和同源检查。卸载路由插件会撤销这些接口，后续请求返回 404。
 - `LlmUsage.promptTokens` 是输入 Token，`cachedTokens` 是输入中的缓存子集，`completionTokens` 是输出 Token。不同供应商字段先归一到此结构。
 - 工具调用参数、缓存消息块、协议消息角色和流事件必须按各协议的 wire contract 序列化。

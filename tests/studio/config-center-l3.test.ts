@@ -7,6 +7,7 @@ import {
   validateConfigShape,
   validatePluginConfigDraft,
 } from '../../web/src/lib/config-validation.ts';
+import { validateModelsConfigDraft } from '../../web/src/views/models/config-validation.ts';
 import type { PluginConfigSchema } from '../../web/src/types.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -122,6 +123,20 @@ describe('L3 config center', () => {
     expect(configs).toContain('重试读取');
   });
 
+  it('validates the model JSON draft before save', () => {
+    expect(validateModelsConfigDraft({
+      endpoints: [{ id: 'main' }],
+      roles: { chat: { primary: 'main/model' } },
+      embedProfiles: {},
+      overrides: { 'main/model': { temperature: 0.2 } },
+      ignoredUids: ['main/old-model'],
+    })).toBeNull();
+    expect(validateModelsConfigDraft({ endpoints: [null] })).toContain('endpoints');
+    expect(validateModelsConfigDraft({ endpoints: [], roles: [] })).toContain('roles');
+    expect(validateModelsConfigDraft({ endpoints: [], overrides: { x: 1 } })).toContain('overrides');
+    expect(validateModelsConfigDraft({ endpoints: [], ignoredUids: [''] })).toContain('ignoredUids');
+  });
+
   it('validates every raw config shape and plugin schema field type before save', () => {
     expect(validateConfigShape('system.json', {})).toBeNull();
     expect(validateConfigShape('system.json', [])).toContain('system.json');
@@ -131,18 +146,6 @@ describe('L3 config center', () => {
     expect(validateConfigShape('admins.json', [])).toBeNull();
     expect(validateConfigShape('admins.json', [{ platform: 'qq', uid: '10001' }])).toBeNull();
     expect(validateConfigShape('admins.json', [{ platform: 'qq', uid: 10001 }])).toContain('platform');
-
-    expect(validateConfigShape('endpoints.json', {
-      endpoints: [{ id: 'main' }],
-      roles: { chat: { primary: 'main/model' } },
-      embedProfiles: {},
-      overrides: { 'main/model': { temperature: 0.2 } },
-      ignoredUids: ['main/old-model'],
-    })).toBeNull();
-    expect(validateConfigShape('endpoints.json', { endpoints: [null] })).toContain('endpoints');
-    expect(validateConfigShape('endpoints.json', { endpoints: [], roles: [] })).toContain('roles');
-    expect(validateConfigShape('endpoints.json', { endpoints: [], overrides: { x: 1 } })).toContain('overrides');
-    expect(validateConfigShape('endpoints.json', { endpoints: [], ignoredUids: [''] })).toContain('ignoredUids');
 
     const schema: PluginConfigSchema = {
       title: '测试插件',

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Context, PluginConfigSchema } from '../src/contracts.ts';
+import { defaultFoundationProfile } from '../src/foundation-profile.ts';
 import { createKernel, type KernelOptions } from '../src/kernel.ts';
 import type { WebuiPluginConfig } from '../src/plugins/webui/index.ts';
 import { PluginManagerServiceImpl } from '../src/plugins/webui/plugin-manager.ts';
@@ -158,6 +159,58 @@ describe('runtime capability profiles', () => {
     const [approvalFiber] = ctx.registry.get(approvalRuntime)!.fibers;
     await approvalFiber!.dispose();
     expect((await fetch(approvals, { headers })).status).toBe(404);
+  });
+
+  it.each([true, false])('uses the selected llm-router route declarations (%s)', async (declaresRoute) => {
+    const root = createRoot();
+    const route = { method: 'GET', path: '/api/models' };
+    const plugin = {
+      name: 'llm-router',
+      ...(declaresRoute ? { studioRoutes: [route] } : {}),
+      apply(ctx: Context) {
+        ctx.provide('llm', createFakeLlm().service);
+        if (declaresRoute) {
+          void ctx.inject(['webui'], (child) => {
+            child.webui.registerRoute(plugin.name, route.method, route.path, (_req, res) => {
+              res.writeHead?.(200, { 'Content-Type': 'application/json' });
+              res.end?.(JSON.stringify({ replacement: true }));
+            });
+          });
+        }
+      },
+    };
+    const foundationProfile = defaultFoundationProfile({
+      dataDir: path.join(root, 'data'), safeMode: true, registerSignalHandlers: false,
+    }).map((entry) => entry.plugin.name === plugin.name ? { plugin, services: ['llm'] } : entry);
+    const listening = Promise.withResolvers<number>();
+    const ctx = await boot(root, {
+      foundationProfile,
+      webuiListen: true, webuiPort: 0, webuiAuthDisabled: true, onWebuiListening: listening.resolve,
+    });
+    const endpoint = `http://127.0.0.1:${await listening.promise}${route.path}`;
+    const response = await fetch(endpoint);
+    expect(response.status).toBe(declaresRoute ? 200 : 404);
+    if (declaresRoute) expect(await response.json()).toEqual({ replacement: true });
+    const [fiber] = ctx.registry.get(plugin)!.fibers;
+    await fiber!.dispose();
+    expect((await fetch(endpoint)).status).toBe(404);
+  });
+
+  it('rejects duplicate Studio route declarations before Runtime starts', async () => {
+    const root = createRoot();
+    const onListening = vi.fn();
+    const plugin = {
+      name: 'second-model-route-owner',
+      studioRoutes: [{ method: 'get', path: '/api/models' }],
+      apply: vi.fn(),
+    };
+    const runtimeProfile = [
+      ...profileFor(root, { listen: true, port: 0, onListening }),
+      { plugin, services: [] },
+    ];
+    await expect(boot(root, { runtimeProfile })).rejects.toThrow(/Duplicate Studio API route: GET \/api\/models/);
+    expect(onListening).not.toHaveBeenCalled();
+    expect(plugin.apply).not.toHaveBeenCalled();
   });
 
   it('uses a custom runtime plugin’s schema and hot reload callback in Studio', async () => {

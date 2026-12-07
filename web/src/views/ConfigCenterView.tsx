@@ -1178,7 +1178,16 @@ export function ConfigCenterView({
 
   if (subTab === 'raw-json') {
     return (
-      <div className="mx-auto max-w-5xl">
+      <div className="mx-auto max-w-5xl space-y-4">
+        {onNavigate && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--coss-border)] bg-[var(--coss-surface)] px-4 py-3">
+            <p className="text-[13px] text-[var(--coss-muted)]">提供商、任务路由、向量引擎和模型 JSON 在「模型与路由」中配置。</p>
+            <Button variant="outline" size="xs" onClick={() => onNavigate('models', 'providers')}>
+              前往模型与路由
+              <ArrowRight className="size-3" />
+            </Button>
+          </div>
+        )}
         <div className="min-w-0 flex-1">
           <ConfigsAndLogsView
             mode="configs"

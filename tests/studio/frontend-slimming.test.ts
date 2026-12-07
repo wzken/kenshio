@@ -41,10 +41,9 @@ describe('P4.5 frontend slimming', () => {
   it('keeps ConfigVisualEditors lean and delegates shared fields to SchemaForm', () => {
     const source = fs.readFileSync(path.join(WEB_SRC, 'views', 'ConfigVisualEditors.tsx'), 'utf8');
     const lineCount = source.split('\n').length;
-    const schemaFormUses = source.match(/<SchemaForm/g) ?? [];
-
     expect(lineCount).toBeLessThan(700);
-    expect(schemaFormUses.length).toBeGreaterThanOrEqual(2);
+    expect(source).toMatch(/<SchemaForm\s+schema=\{SYSTEM_SCHEMA\}/);
+    expect(source).not.toContain('endpoints.json');
     expect(source).toContain("from './config-visual/PluginConfigsEditor'");
     expect(source).toContain("from './config-visual/BootStateViewer'");
     expect(source).not.toMatch(/\bTODO\b|NotImplemented|it\.skip|it\.todo/);

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AlertTriangle, Cpu, Layers, Plus, RefreshCw, RotateCcw, Route, Server, Trash2 } from 'lucide-react';
+import { AlertTriangle, Cpu, FileJson, Layers, Plus, RefreshCw, RotateCcw, Route, Server, Trash2 } from 'lucide-react';
 import {
   Badge,
   Button,
@@ -10,6 +10,7 @@ import { cn } from '../../lib/utils';
 import type { ModelsPayload } from '../../types';
 import { EmbeddingEnginePanel } from './EmbeddingEnginePanel';
 import { ModelCatalogPanel } from './ModelCatalogPanel';
+import { ModelsConfigDialog } from './ModelsConfigDialog';
 import { ProviderConfigPanel } from './ProviderConfigPanel';
 import { ProviderModelDialog } from './ProviderModelDialog';
 import { ProviderModelsPanel } from './ProviderModelsPanel';
@@ -79,6 +80,7 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
   const [refreshing, setRefreshing] = React.useState(false);
   const [ignoredOpen, setIgnoredOpen] = React.useState(false);
   const [probing, setProbing] = React.useState(false);
+  const [configOpen, setConfigOpen] = React.useState(false);
 
   const copy = TAB_COPY[tab];
 
@@ -167,6 +169,11 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
   const draft = editor.sourceDraft;
   const hasSources = editor.sources.length > 0;
   const showModelsPanel = Boolean(editor.selectedSource && draft && !draft.isNew);
+  const configUnavailable = Boolean(
+    editor.sourceDirty || editor.savingSource || editor.deletingSourceId
+    || editor.savingModel || editor.addingCandidateUid || editor.deletingModelUid
+    || editor.togglingUid || editor.restoringUid,
+  );
 
   const boundRoleCount = Object.keys(editor.rolesSnapshot.roles).filter(
     (role) => role !== 'embed_text' && role !== 'embed_vision',
@@ -213,6 +220,18 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
           <p className="text-[13px] text-[var(--coss-muted)]">{copy.description}</p>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
+          {tab === 'providers' && (
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={configUnavailable}
+              title={editor.sourceDirty ? '请先保存或放弃提供商草稿' : undefined}
+              onClick={() => setConfigOpen(true)}
+            >
+              <FileJson className="size-3.5" />
+              高级 JSON
+            </Button>
+          )}
           {editor.ignoredUids.length > 0 && (
             <Button variant="outline" size="sm" onClick={() => setIgnoredOpen(true)}>
               <RotateCcw className="size-3.5" />
@@ -228,6 +247,17 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
           </Button>
         </div>
       </div>
+
+      {configOpen && (
+        <ModelsConfigDialog
+          onClose={() => setConfigOpen(false)}
+          onSaved={async () => {
+            editor.clearCandidates();
+            await editor.refresh();
+          }}
+          showToast={showToast}
+        />
+      )}
 
       {editor.loadError && (
         <div className="flex flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-800 sm:flex-row sm:items-center sm:justify-between dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200">

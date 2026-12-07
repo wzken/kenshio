@@ -8,4 +8,6 @@ export const fact = {
 export const greeting = '你好';
 export const query = 'Which keyboard do I prefer for the Aurora project?';
 export const reply = 'Smoke reply.';
-export const models = { chat: 'smoke-chat', distill: 'smoke-distill', embed: 'smoke-embed' };
+export const updatedReply = 'Updated model reply.';
+export const fixtureApiKey = 'smoke-fixture-key';
+export const models = { chat: 'smoke-chat', updatedChat: 'smoke-updated-chat', distill: 'smoke-distill', embed: 'smoke-embed' };

@@ -1,12 +1,11 @@
 import type { Context, PluginConfigSchema } from './contracts.ts';
 import { describeProfilePlugins, isProfilePluginActive, mountPluginProfile, type MountedProfilePlugins, type PluginProfileEntry, type ReadSavedPluginConfig } from './plugin-profile.ts';
 import * as webui from './plugins/webui/index.ts';
-import * as llmRouter from './plugins/llm-router/index.ts';
-import { MODEL_API_ROUTES } from './plugins/llm-router/webui-routes.ts';
 import * as approval from './plugins/approval/index.ts';
 import { APPROVAL_ROUTES } from './plugins/approval/http-routes.ts';
 import { JOB_ROUTES } from './plugins/jobs/http-routes.ts';
 import type { WebuiPluginConfig } from './plugins/webui/index.ts';
+import type { ReservedApiRoute } from './plugins/webui/http-utils.ts';
 import * as pluginManager from './plugins/webui/plugin-manager.ts';
 import type { PluginManagerConfig } from './plugins/webui/plugin-manager.ts';
 import type { CorePluginMeta } from './plugins/webui/plugin-utils.ts';
@@ -52,7 +51,6 @@ export const STUDIO_API_ROUTES = [
   ...FLOW_ROUTES.map(({ method, path }) => ({ method, path, owner: turnRuntime })),
   ...PROACTIVE_ROUTES.map(({ method, path }) => ({ method, path, owner: proactiveRuntime })),
   ...adapterLifecycleRuntime.TELEGRAM_CONTROL_ROUTES.map((route) => ({ ...route, owner: adapterLifecycleRuntime })),
-  ...MODEL_API_ROUTES.map((route) => ({ ...route, owner: llmRouter })),
   ...APPROVAL_ROUTES.map((route) => ({ ...route, owner: approval })),
   ...JOB_ROUTES.map((route) => ({ ...route, owner: jobsRuntime })),
   ...MEDIA_ROUTES.map(({ method, path, streamUpload, bodyLimit }) => ({
@@ -60,6 +58,25 @@ export const STUDIO_API_ROUTES = [
     uploadContentTypes: streamUpload ? ['application/zip', 'application/octet-stream'] : undefined,
   })),
 ] satisfies NonNullable<WebuiPluginConfig['reservedApiRoutes']>;
+
+function composeStudioApiRoutes(entries: readonly PluginProfileEntry[]): readonly ReservedApiRoute[] {
+  const routes: ReservedApiRoute[] = [...STUDIO_API_ROUTES];
+  const keys = new Set(routes.map(({ method, path }) => `${method} ${path}`));
+  for (const { plugin } of entries) {
+    if (!plugin.studioRoutes?.length) continue;
+    if (typeof plugin !== 'object' || typeof plugin.apply !== 'function') {
+      throw new Error(`Studio routes require an object plugin with apply: ${plugin.name}`);
+    }
+    for (const route of plugin.studioRoutes) {
+      const method = route.method.toUpperCase();
+      const key = `${method} ${route.path}`;
+      if (keys.has(key)) throw new Error(`Duplicate Studio API route: ${key}`);
+      keys.add(key);
+      routes.push({ ...route, method, owner: plugin });
+    }
+  }
+  return routes;
+}
 
 export interface RuntimeProfileOptions {
   dataDir: string;
@@ -82,7 +99,7 @@ export function defaultRuntimeProfile(options: RuntimeProfileOptions): readonly 
     },
     {
       plugin: webui,
-      config: { ...saved(webui), rootDir, dataDir: options.dataDir, ...options.webuiConfig, reservedApiRoutes: STUDIO_API_ROUTES },
+      config: { ...saved(webui), rootDir, dataDir: options.dataDir, ...options.webuiConfig },
       services: ['webui'],
     },
     {
@@ -145,7 +162,8 @@ export async function mountRuntimeProfile(
   loadUserPlugins: boolean,
 ): Promise<void> {
   const selected = loadUserPlugins ? profile : profile.filter(({ plugin }) => plugin !== userPluginLoader);
-  const metas = describeProfilePlugins(ctx, [...precedingEntries, ...selected], mounted);
+  const coreProfile = [...precedingEntries, ...selected];
+  const metas = describeProfilePlugins(ctx, coreProfile, mounted);
   if (!metas.some(({ name }) => name === chatConfig.name)) metas.push({ name: chatConfig.name, enabled: false });
   const adaptersEnabled = selected.some(({ plugin }) => plugin === adapterLifecycleRuntime);
   for (const [plugin, key] of [[onebot, 'onebot'], [telegram, 'telegram']] as const) {
@@ -163,9 +181,15 @@ export async function mountRuntimeProfile(
     metas.push(meta);
   }
 
-  const entries = selected.map((entry) => entry.plugin === pluginManager
-    ? { ...entry, config: { ...entry.config as PluginManagerConfig, corePlugins: metas } }
-    : entry);
+  const entries = selected.map((entry) => {
+    if (entry.plugin === pluginManager) {
+      return { ...entry, config: { ...entry.config as PluginManagerConfig, corePlugins: metas } };
+    }
+    if (entry.plugin === webui) {
+      return { ...entry, config: { ...entry.config as WebuiPluginConfig, reservedApiRoutes: composeStudioApiRoutes(coreProfile) } };
+    }
+    return entry;
+  });
   const coreEntries = entries.filter(({ plugin }) => plugin !== userPluginLoader);
   await mountPluginProfile(ctx, 'Runtime', coreEntries, REQUIRED_RUNTIME_SERVICES, mounted);
   const loader = entries.find(({ plugin }) => plugin === userPluginLoader);

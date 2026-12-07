@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { fact, models, query, reply } from './memory-fixture.mjs';
+import { fact, fixtureApiKey, models, query, reply, updatedReply } from './memory-fixture.mjs';
 
 const requests = [];
 const usage = { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 };
@@ -34,6 +34,10 @@ async function handle(req, res) {
   let body = '';
   for await (const chunk of req) body += chunk;
   const data = JSON.parse(body || '{}');
+  if (req.headers.authorization !== `Bearer ${fixtureApiKey}`) {
+    res.writeHead(401).end(JSON.stringify({ error: 'Fixture authentication failed' }));
+    return;
+  }
   if (req.method === 'POST' && req.url === '/v1/embeddings' && data.model === models.embed) {
     const inputs = Array.isArray(data.input) ? data.input : [data.input];
     // The fixture needs a valid, deterministic vector. Claim matching is established by FTS.
@@ -45,9 +49,13 @@ async function handle(req, res) {
     return;
   }
   if (req.method === 'POST' && req.url === '/v1/chat/completions' &&
-      [models.chat, models.distill].includes(data.model)) {
+      [models.chat, models.updatedChat, models.distill].includes(data.model)) {
     const { model, messages } = data;
     requests.push({ model, messages });
+    if (model === models.updatedChat) {
+      complete(res, data, updatedReply);
+      return;
+    }
     if (model === models.chat) {
       const current = messages.at(-1)?.content ?? '';
       const isRecallQuestion = current.slice(current.lastIndexOf('### 当前刺激')).includes(query);

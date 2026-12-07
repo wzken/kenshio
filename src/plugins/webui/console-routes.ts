@@ -17,10 +17,8 @@ import {
   redactSchemaSecrets,
 } from './plugin-utils.ts';
 import type { DetailedPluginInfo } from './plugin-utils.ts';
-import { ModelsStoreError, readEndpointsConfigForView, writeEndpointsConfig } from '../llm-router/models-store.ts';
 import { getSandboxStatus } from './sandbox-status.ts';
 
-interface LlmRouterExt { reloadConfig?: () => void; }
 interface ConfigFileSpec { readonly name: string; readonly label: string; readonly description: string; readonly readonly: boolean; }
 
 const LOG_EXPORT_DAY_MS = 24 * 60 * 60_000;
@@ -131,7 +129,6 @@ function readHostStats(api: ApiContext): HostStats {
 
 const CONFIG_WHITELIST: readonly ConfigFileSpec[] = [
   { name: 'system.json', label: '系统设置', description: '全局时区、代理镜像、缓存上限、登录限流与受控 CLI 白名单', readonly: false },
-  { name: 'endpoints.json', label: '模型端点与路由', description: 'AI 提供商端点、7 角色任务路由与 Embedding 向量引擎配置', readonly: false },
   { name: 'plugin-configs.json', label: '插件配置与启停', description: '核心与业务插件的启用状态及 Schema 参数持久化', readonly: false },
   { name: 'admins.json', label: 'Bot 管理员白名单', description: '拥有 Bot 管理命令权限的平台与用户 UID 列表', readonly: false },
   { name: '.boot-state.json', label: '守护进程启动状态', description: 'boot.mjs 崩溃计数与健康状态记录（只读）', readonly: true },
@@ -174,14 +171,6 @@ function pluginStatusLabel(status: DetailedPluginInfo['status']): string {
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v && typeof v === 'object' && !Array.isArray(v));
-}
-
-function reloadLlm(api: ApiContext): void {
-  (api.ownerCtx.get('llm') as LlmRouterExt | undefined)?.reloadConfig?.();
-}
-
-function sendEndpointsConfigError(res: http.ServerResponse, err: ModelsStoreError): void {
-  sendJson(res, err.status, { error: err.message, ...err.details });
 }
 
 async function readRawJsonBody(req: http.IncomingMessage): Promise<unknown> {
@@ -489,11 +478,6 @@ async function handlePutConfig(
   try {
     const rawBody = await readRawJsonBody(req);
     const payload = isPlainObject(rawBody) && Object.prototype.hasOwnProperty.call(rawBody, 'data') ? rawBody.data : rawBody;
-    if (spec.name === 'endpoints.json') {
-      const data = await writeEndpointsConfig(api.dataDir, payload);
-      reloadLlm(api);
-      return sendJson(res, 200, { ok: true, name: spec.name, data });
-    }
     const badKey = findReservedKey(payload);
     if (badKey) return sendJson(res, 400, { error: `Invalid ${spec.name}: forbidden key "${badKey}"` });
     if (spec.name === 'system.json') {
@@ -532,7 +516,6 @@ async function handlePutConfig(
     writeJsonAtomic(path.join(api.dataDir, spec.name), sanitized);
     sendJson(res, 200, { ok: true, name: spec.name, data: sanitized });
   } catch (err) {
-    if (spec.name === 'endpoints.json' && err instanceof ModelsStoreError) return sendEndpointsConfigError(res, err);
     sendBodyError(res, err);
   }
 }
@@ -608,16 +591,6 @@ export async function handleConsoleRoutes(
     const spec = CONFIG_MAP.get(name);
     if (!spec) { sendJson(res, 404, { error: `Unknown config file: ${name}` }); return true; }
     if (method === 'GET') {
-      if (spec.name === 'endpoints.json') {
-        try {
-          const data = readEndpointsConfigForView(api.dataDir);
-          sendJson(res, 200, { name: spec.name, readonly: spec.readonly, data });
-        } catch (err) {
-          if (!(err instanceof ModelsStoreError)) throw err;
-          sendEndpointsConfigError(res, err);
-        }
-        return true;
-      }
       const data = spec.name === 'system.json'
         ? getPublicSystemSettings(api.auth.getSettings())
         : spec.name === 'plugin-configs.json'

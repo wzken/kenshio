@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { fact, greeting, models, query, reply } from './memory-fixture.mjs';
+import { fact, fixtureApiKey, greeting, models, query, reply, updatedReply } from './memory-fixture.mjs';
 
 const project = `kenshio-memory-smoke-${randomBytes(6).toString('hex')}`;
 const password = randomBytes(24).toString('hex');
@@ -168,11 +168,29 @@ try {
   await assertRecall('group:memory-other', claim, false);
   console.log('Automatic recall found the claim outside recent history and isolated it from other WebChat scopes.');
 
+  const modelConfigPath = '/api/models/config';
+  const { data: modelConfig } = await api(modelConfigPath);
+  assert.equal(modelConfig.endpoints[0].apiKey, '__KENSHIO_KEEP__');
+  assert.ok(!JSON.stringify(modelConfig).includes(fixtureApiKey));
+  await api('/api/configs/endpoints.json', 'GET', undefined, 404);
+  await api(modelConfigPath, 'PUT', { data: { endpoints: 'invalid' } }, 400);
+  assert.deepEqual((await api(modelConfigPath)).data, modelConfig);
+  modelConfig.roles.chat.primary = `smoke/${models.updatedChat}`;
+  const saved = await api(modelConfigPath, 'PUT', { data: modelConfig });
+  assert.equal(saved.ok, true);
+  assert.deepEqual(saved.data, { ...modelConfig, schemaVersion: 3, overrides: {}, ignoredUids: [] });
+  await send('private:model-config-check', 'Which model is serving this turn?', updatedReply, false);
+
   const firstContainer = compose(['ps', '-q', 'bot'], { capture: true });
   await startBot(true);
   const replacement = compose(['ps', '-q', 'bot'], { capture: true });
   assert.ok(firstContainer && replacement && firstContainer !== replacement, 'Restart must replace the bot container');
   assert.deepEqual(assertClaim(readLedger(), source, coreBlocks), claim, 'The existing claim must survive recreation');
+  assert.deepEqual((await api(modelConfigPath)).data, saved.data);
+  await send('private:model-config-check', 'Which model is serving after recreation?', updatedReply, false);
+  console.log('Model configuration preserved masked credentials, activated immediately, and survived container recreation.');
+  modelConfig.roles.chat.primary = `smoke/${models.chat}`;
+  await api(modelConfigPath, 'PUT', { data: modelConfig });
   await assertRecall(owner, claim, true);
   await assertRecall('group:memory-other', claim, false);
   console.log('WebChat memory smoke passed after bot recreation with the same named volumes.');

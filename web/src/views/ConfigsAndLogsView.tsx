@@ -64,10 +64,6 @@ const DEFAULT_CONFIG_HINTS: Record<string, { label: string; description: string;
     label: '系统设置',
     description: '时区、网络代理与镜像加速、缓存上限及登录防爆破策略',
   },
-  'endpoints.json': {
-    label: '模型端点与路由',
-    description: 'AI 服务商端点、任务角色路由与语义检索配置',
-  },
   'plugin-configs.json': {
     label: '插件配置与启停',
     description: '核心与业务插件的启用状态和持久化配置参数',

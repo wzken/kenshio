@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { registerModelApi } from './webui-routes.ts';
+export { MODEL_API_ROUTES as studioRoutes } from './webui-routes.ts';
 import {
   Context,
   Service,

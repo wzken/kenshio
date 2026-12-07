@@ -1,9 +1,14 @@
 import type { Plugin } from '@deepseek-ai/cordis';
 import type { Context, PluginConfigSchema } from './contracts.ts';
+import type { ReservedApiRoute } from './plugins/webui/http-utils.ts';
 import type { CorePluginMeta } from './plugins/webui/plugin-utils.ts';
 
 export interface PluginProfileEntry {
-  plugin: Plugin & { name: string; schema?: PluginConfigSchema };
+  plugin: Plugin & {
+    name: string;
+    schema?: PluginConfigSchema;
+    studioRoutes?: readonly Omit<ReservedApiRoute, 'owner'>[];
+  };
   config?: unknown;
   services: readonly string[];
   hotReload?: (ctx: Context, config: Record<string, unknown>) => void | Promise<void>;

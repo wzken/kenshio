@@ -20,6 +20,7 @@ Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运�
 - 装配器检查所选插件已经激活、声明的服务由该插件提供并且在根上下文可用。各 Profile 另行检查其必需服务。
 - 默认 Profile 根据插件名称和 Schema 读取已保存的启动配置。Studio 从三个 Profile 的所选条目读取 Schema 和热更新回调。OneBot 与 Telegram 的配置回调在调用时解析当前适配器生命周期服务。
 - Studio 根据 Profile 实际挂载的 Cordis fiber 显示运行状态。插件卸载后显示为已停用。此时保存配置会写入配置文件并提示需要重启，跳过热更新回调。
+- `llm-router` 导出 `studioRoutes` 声明。Runtime Profile 汇总所选内置插件的声明，为每条路由绑定插件的 `apply` 回调，并在启动 WebUI 前拒绝重复的 HTTP 方法与路径。普通扩展继续使用自己的路由命名空间。
 - 卸载 WebUI 时，Cordis 暂停依赖它的扩展并撤销页面与路由注册。插件管理器继续运行，依赖已满足的扩展可继续运行和热重载。
 - 默认 Profile 按 HTTP 方法、路径模板和插件身份为 Studio 保留 API 注册权限。账本、召回、蒸馏、回合、主动运行时、媒体 Studio、模型路由、审批、任务与适配器生命周期在各自的 Cordis fiber 上挂载端点。WebUI 完成会话鉴权与同源检查后分发。省略或卸载所有者后，已通过鉴权的请求收到 404。
 - Runtime Profile 可省略主动调度、维护、适配器生命周期、媒体 Studio 和聊天配置工具。省略聊天配置插件时，启动跳过工具注册，核心插件面板显示 disabled。

@@ -50,6 +50,16 @@ export function deleteConflictOf(err: unknown): DeleteSourceConflict | undefined
 const sourcePath = (id: string): string => `/api/models/sources/${encodeURIComponent(id)}`;
 const providerPath = (uid: string): string => `/api/models/providers/${encodeURIComponent(uid)}`;
 
+export async function fetchModelsConfig(): Promise<unknown> {
+  const response = await api<{ data: unknown }>('GET', '/api/models/config');
+  return response.data;
+}
+
+export async function saveModelsConfig(data: unknown): Promise<unknown> {
+  const response = await api<{ ok: true; data: unknown }>('PUT', '/api/models/config', { data });
+  return response.data;
+}
+
 export async function fetchSources(): Promise<ProviderSourceView[]> {
   const data = await api<{ sources?: ProviderSourceView[] }>('GET', '/api/models/sources');
   return Array.isArray(data.sources) ? data.sources : [];
