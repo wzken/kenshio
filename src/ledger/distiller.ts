@@ -17,7 +17,7 @@ import type {
   Visibility,
 } from '../contracts.ts';
 import { buildFtsQuery, removeAtomFts, segmentForFts } from './indexes.ts';
-import { createPrivacyWall, parseScopeKey, SAFE_SCOPE_KEY_RE } from './privacy.ts';
+import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { writeUntrustedClaim } from './review-resolution.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { memoryMeta, sourceTrustRank } from './source-trust.ts';
@@ -116,10 +116,15 @@ interface EpisodeWindow {
   continuation?: number;
 }
 
+interface DistillPartition {
+  scopeKey: ScopeKey;
+  personaId: string | null;
+}
+
 const UTTERANCE_ORIGIN = "json_extract(CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END, '$.origin')";
+const PARTITION_KEY_SQL = 'CASE WHEN a.persona_id IS NULL THEN a.scope_key ELSE json_array(a.scope_key, a.persona_id) END';
 const DISTILLED_UTTERANCE = `a.seq <= COALESCE((
-  SELECT dc.last_seq FROM distill_cursor dc
-  WHERE dc.scope_key = CASE WHEN a.persona_id IS NULL THEN a.scope_key ELSE json_array(a.scope_key, a.persona_id) END
+  SELECT dc.last_seq FROM distill_cursor dc WHERE dc.scope_key = (${PARTITION_KEY_SQL})
 ), -1)`;
 const EPISODE_TOO_LONG = "json_extract(CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END, '$.episodeTooLong')";
 const EPISODE_CONTINUED = "json_extract(CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END, '$.episodeContinued')";
@@ -211,13 +216,13 @@ function utcDay(now: number): string {
   return new Date(now).toISOString().slice(0, 10);
 }
 
-function scopeVisibility(scopeKey: string): Visibility {
-  // fail-closed：无法解析的 scopeKey 绝不能落成 `public`（那等于跨域广播）。
+function scopeVisibility(scopeKey: string): Visibility | undefined {
   const scope = parseScopeKey(scopeKey);
-  if (!scope) {
-    throw new Error(`Invalid scopeKey for distillation: ${String(scopeKey)}`);
-  }
-  return scope.chatType === 'private' ? 'private' : 'group_shared';
+  if (scope) return scope.chatType === 'private' ? 'private' : 'group_shared';
+}
+
+function distillPartitionKey(scopeKey: ScopeKey, personaId: string | null): string {
+  return personaId === null ? scopeKey : JSON.stringify([scopeKey, personaId]);
 }
 
 function normalizeClaimText(content: string): string {
@@ -497,6 +502,8 @@ function planEpisodePruning(
 }
 
 export function createDistiller(options: DistillerOptions): Distiller & {
+  pendingPartitions(limit: number): DistillPartition[];
+  distillPartition(scopeKey: ScopeKey, personaId: string | null): Promise<DistillResult>;
   pruneWithEpisodes(options?: DistilledUtterancePruneOptions): Promise<number>;
   recordUsage(at: number, usage: LlmUsage | undefined): number;
 } {
@@ -507,6 +514,28 @@ export function createDistiller(options: DistillerOptions): Distiller & {
   const backoffBase = Math.max(1, Math.floor(options.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS));
   const inFlightScopes = new Set<string>();
   const privacy = createPrivacyWall(db);
+
+  function pendingPartitions(limit: number): DistillPartition[] {
+    options.signal?.throwIfAborted();
+    const candidates = db.prepare<[number], { scope_key: ScopeKey; persona_id: string | null; visibility: Visibility }>(
+      `SELECT a.scope_key, a.persona_id, a.visibility FROM atoms a
+       LEFT JOIN distill_cursor dc ON dc.scope_key = (${PARTITION_KEY_SQL})
+       LEFT JOIN distill_backoff b ON b.scope_key = (${PARTITION_KEY_SQL})
+       WHERE a.kind = 'utterance' AND a.is_active = 1 AND a.seq > COALESCE(dc.last_seq, 0)
+         AND (b.next_at IS NULL OR b.next_at <= ?)
+       GROUP BY a.scope_key, a.persona_id, a.visibility
+       ORDER BY MIN(a.seq) ASC`,
+    ).iterate(nowFn());
+    const partitions: DistillPartition[] = [];
+    // Newly added utterances have higher seq values, so they cannot displace older pending work.
+    for (const { scope_key: scopeKey, persona_id: personaId, visibility } of candidates) {
+      if (scopeVisibility(scopeKey) !== visibility || personaId === '') continue;
+      if (inFlightScopes.has(distillPartitionKey(scopeKey, personaId))) continue;
+      partitions.push({ scopeKey, personaId });
+      if (partitions.length >= limit) break;
+    }
+    return partitions;
+  }
 
   function budgetSnapshot(now: number): DistillBudgetSnapshot {
     const day = utcDay(now);
@@ -690,7 +719,7 @@ export function createDistiller(options: DistillerOptions): Distiller & {
 
   async function distillPartition(scopeKey: ScopeKey, personaId: string | null): Promise<DistillResult> {
     options.signal?.throwIfAborted();
-    const partitionKey = personaId === null ? scopeKey : JSON.stringify([scopeKey, personaId]);
+    const partitionKey = distillPartitionKey(scopeKey, personaId);
     const now = nowFn();
     const emptyBudget = budgetSnapshot(now);
     const base = {
@@ -702,7 +731,8 @@ export function createDistiller(options: DistillerOptions): Distiller & {
       budget: emptyBudget,
     };
     // 入口先做 scope 合法性校验：非法 scope 一律拒绝写入并告警，绝不 fail-open 成 public。
-    if (!SAFE_SCOPE_KEY_RE.test(String(scopeKey ?? ''))) {
+    const visibility = scopeVisibility(scopeKey);
+    if (!visibility) {
       console.warn('[distiller] 非法 scopeKey，已拒绝蒸馏（fail-closed）', {
         scopeKey: String(scopeKey ?? ''),
       });
@@ -713,7 +743,6 @@ export function createDistiller(options: DistillerOptions): Distiller & {
     }
     inFlightScopes.add(partitionKey);
     try {
-      const visibility = scopeVisibility(scopeKey);
       const cursor = readCursor(partitionKey);
       const pending = db
         .prepare(
@@ -992,6 +1021,8 @@ export function createDistiller(options: DistillerOptions): Distiller & {
   }
 
   return {
+    pendingPartitions,
+    distillPartition,
     recordUsage,
     pruneWithEpisodes,
     budget(): DistillBudgetSnapshot {

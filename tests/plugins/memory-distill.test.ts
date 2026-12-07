@@ -35,6 +35,66 @@ describe('memory-distill lifecycle', () => {
     }
   });
 
+  it('drains older pending scopes across capped rounds while recent scopes keep receiving messages', async () => {
+    vi.useFakeTimers();
+    const chat = vi.fn(async (_request: ChatRequest) => ({ text: '{}' }));
+    const { db, ctx } = createHost(chat);
+    cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
+    const scopes = Array.from({ length: 22 }, (_, i) => `qq:group:${i}`);
+    for (const scopeKey of scopes) {
+      seedAtom(db, { id: `${scopeKey}:first`, scopeKey, content: '这是第一条需要蒸馏的原话' });
+    }
+    await ctx.plugin(memoryDistill, { distillIntervalMs: 1_000, batchSize: 1 });
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(chat.mock.calls.map(([request]) => request.sessionId)).toEqual(scopes.slice(0, 20).map((key) => `distill:${key}`));
+
+    for (const scopeKey of scopes.slice(2)) {
+      seedAtom(db, { id: `${scopeKey}:next`, scopeKey, content: '这是新收到的另一条原话' });
+    }
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(chat.mock.calls.slice(20).map(([request]) => request.sessionId)).toEqual([
+      ...scopes.slice(20), ...scopes.slice(2, 20),
+    ].map((key) => `distill:${key}`));
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(chat.mock.calls.slice(40).map(([request]) => request.sessionId)).toEqual(scopes.slice(20).map((key) => `distill:${key}`));
+  });
+
+  it('skips drained and backed-off partitions while keeping persona prompts and cursors separate', async () => {
+    vi.useFakeTimers();
+    const chat = vi.fn(async (_request: ChatRequest) => ({ text: '{}' }));
+    const { db, ctx } = createHost(chat);
+    cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
+    const blockedPersona = 'blocked';
+    const readyPersona = 'ready';
+    const blockedKey = JSON.stringify([scope, blockedPersona]);
+    const readyKey = JSON.stringify([scope, readyPersona]);
+    const blocked = seedAtom(db, { id: 'blocked', scopeKey: scope, personaId: blockedPersona, content: '退避的人格原话' });
+    const drained = seedAtom(db, { id: 'drained', scopeKey: scope, content: '已经蒸馏的共享原话' });
+    seedAtom(db, { id: 'wrong-visibility', scopeKey: scope, visibility: 'private', content: '可见性不匹配的原话' });
+    const ready = seedAtom(db, { id: 'ready', scopeKey: scope, personaId: readyPersona, content: '可蒸馏的人格原话' });
+    const nextAt = Date.now() + 3_000;
+    db.prepare('INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)').run(scope, drained, Date.now());
+    db.prepare('INSERT INTO distill_backoff (scope_key, attempts, next_at, updated_at) VALUES (?, 1, ?, ?)').run(blockedKey, nextAt, Date.now());
+    await ctx.plugin(memoryDistill, { distillIntervalMs: 1_000, scopesPerRound: 1 });
+    const cursor = db.prepare('SELECT last_seq FROM distill_cursor WHERE scope_key = ?').pluck();
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(chat).toHaveBeenCalledTimes(1);
+    const request = chat.mock.calls[0]![0];
+    expect(request.sessionId).toBe(`distill:${readyKey}`);
+    expect(request.messages[1]?.content).toContain('可蒸馏的人格原话');
+    expect(request.messages[1]?.content).not.toContain('退避的人格原话');
+    expect(cursor.get(readyKey)).toBe(ready);
+    expect(cursor.get(scope)).toBe(drained);
+    expect(cursor.get(blockedKey)).toBeUndefined();
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(chat.mock.calls.map(([call]) => call.sessionId)).toEqual([`distill:${readyKey}`, `distill:${blockedKey}`]);
+    expect(cursor.get(blockedKey)).toBe(blocked);
+  });
+
   it('owns scheduling and pruning, drains non-cooperative requests and prevents writes after disposal', async () => {
     vi.useFakeTimers();
     let finish!: (value: ChatResult) => void;

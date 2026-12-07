@@ -90,7 +90,7 @@ describe('P4 真实回合记忆验收', () => {
     });
     const review = enqueueMemoryReview(h.db, {
       kind: 'core_block_proposal', scopeKey, visibility: 'private', dedupeKey: key, expectedRevision: 0,
-      payload: { key, content, claimIds: [claim.id] }, evidence: [source.id],
+      payload: { key, content, claimIds: [claim.id], inputClaimIds: [claim.id] }, evidence: [source.id],
     });
     const turn = async (number: number) => {
       const nextIndex = h.llm.calls.length;

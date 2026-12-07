@@ -1,4 +1,4 @@
-import type { Context, Distiller, DistillerOptions, ScopeKey } from '../contracts.ts';
+import type { Context, Distiller, DistillerOptions } from '../contracts.ts';
 import { createDistiller } from '../ledger/distiller.ts';
 import { createProfileSynthesizer } from '../ledger/profile-synthesizer.ts';
 import { createReconciliation } from '../ledger/reconciliation.ts';
@@ -19,6 +19,8 @@ export function installMemoryDistill(ctx: Context, config: MemoryDistillConfig =
   const signal = controller.signal;
   const log = pluginLogger(ctx, 'memory-system');
   const now = config.now ?? Date.now;
+  const configuredLimit = config.scopesPerRound ?? 20;
+  const partitionsPerRound = Number.isFinite(configuredLimit) ? Math.max(1, Math.floor(configuredLimit)) : 20;
   const active = new Set<Promise<unknown>>();
   const timers: Array<ReturnType<typeof setInterval>> = [];
   const distiller = createDistiller({ ...config, db, llm: ctx.llm, signal });
@@ -47,17 +49,13 @@ export function installMemoryDistill(ctx: Context, config: MemoryDistillConfig =
     if (scanning || signal.aborted) return;
     scanning = true;
     try {
-      const scopes = db.prepare(
-        `SELECT scope_key FROM atoms WHERE kind = 'utterance' AND is_active = 1
-         GROUP BY scope_key ORDER BY MAX(seq) DESC LIMIT ?`,
-      ).all(Math.max(1, Math.floor(config.scopesPerRound ?? 20))) as Array<{ scope_key: string }>;
-      for (const row of scopes) {
+      for (const { scopeKey, personaId } of distiller.pendingPartitions(partitionsPerRound)) {
         signal.throwIfAborted();
         try {
-          await service.distill(row.scope_key as ScopeKey);
+          await distiller.distillPartition(scopeKey, personaId);
         } catch (error) {
           if (signal.aborted) return;
-          log.warn(`蒸馏失败（${row.scope_key}，下一轮重试）`, error);
+          log.warn(`蒸馏失败（${scopeKey}，下一轮重试）`, error);
         }
       }
     } finally {
