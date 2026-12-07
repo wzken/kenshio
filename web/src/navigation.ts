@@ -178,6 +178,10 @@ const WORKSPACE_PLUGIN_ROUTES: Record<string, ResolvedRoute> = {
 
 export const ABSORBED_BUILTIN_EXT_PLUGINS = new Set(Object.keys(WORKSPACE_PLUGIN_ROUTES));
 
+export function isStandaloneExtensionPage(page: { pluginName: string; group?: string; hiddenInSidebar?: boolean }): boolean {
+  return page.group !== 'cognitive' && !page.hiddenInSidebar && !ABSORBED_BUILTIN_EXT_PLUGINS.has(page.pluginName);
+}
+
 const COGNITIVE_ROUTE_OWNERS: Readonly<Record<string, string>> = {
   space: 'memory-system',
   wm: 'memory-system',
@@ -291,9 +295,7 @@ export function partitionSidebarExtensions(
   pinnedPluginNames: readonly string[],
 ): { pinned: ExtPageDescriptor[]; collapsible: ExtPageDescriptor[] } {
   const pinnedSet = new Set(pinnedPluginNames);
-  const visible = pages.filter(
-    (p) => !ABSORBED_BUILTIN_EXT_PLUGINS.has(p.pluginName) && !p.hiddenInSidebar,
-  );
+  const visible = pages.filter(isStandaloneExtensionPage);
   return {
     pinned: visible.filter((p) => pinnedSet.has(p.pluginName)),
     collapsible: visible.filter((p) => !pinnedSet.has(p.pluginName)),

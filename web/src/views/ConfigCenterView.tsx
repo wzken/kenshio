@@ -81,6 +81,13 @@ const CONFIG_MODULES: readonly ConfigModuleDef[] = [
     icon: Brain,
   },
   {
+    id: 'memory-system',
+    section: 'ai',
+    title: '记忆系统',
+    subtitle: '蒸馏扫描间隔',
+    icon: Brain,
+  },
+  {
     id: 'adapter-onebot',
     section: 'platforms',
     title: 'OneBot v11 协议连接',
@@ -676,6 +683,7 @@ export function ConfigCenterView({
   };
 
   const availableModules = React.useMemo(() => CONFIG_MODULES.filter((mod) => {
+    if (mod.id === 'memory-system') return routeOwners.includes('memory-system');
     if (mod.id === 'session-rules') return routeOwners.includes('ext-session-rules');
     if (mod.id === 'ext-observability') return routeOwners.includes('ext-observability');
     return true;

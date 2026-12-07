@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { cognitiveTabs, PRIMARY_NAV_ITEMS, resolveRoute } from '../../web/src/navigation.ts';
+import { cognitiveTabs, isStandaloneExtensionPage, partitionSidebarExtensions, PRIMARY_NAV_ITEMS, resolveRoute } from '../../web/src/navigation.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WEB_SRC = path.join(REPO_ROOT, 'web', 'src');
@@ -12,6 +12,19 @@ function read(relPath: string): string {
 }
 
 describe('P4.5 frontend slimming', () => {
+  it('shares the standalone page policy across extension entry points', () => {
+    const pages = [
+      { pluginName: 'media-studio', title: 'Media', group: 'cognitive', url: '' },
+      { pluginName: 'ext-webchat', title: 'Chat', url: '' },
+      { pluginName: 'ext-notebook', title: 'Notebook', url: '' },
+    ];
+    expect(pages.filter(isStandaloneExtensionPage)).toEqual([pages[2]]);
+    expect(partitionSidebarExtensions(pages, ['media-studio', 'ext-notebook'])).toEqual({ pinned: [pages[2]], collapsible: [] });
+    for (const file of ['views/OverviewView.tsx', 'views/PluginsView.tsx', 'components/CommandPalette.tsx']) {
+      expect(read(`web/src/${file}`)).toContain('.filter(isStandaloneExtensionPage)');
+    }
+  });
+
   it('shows cognition and media tabs only for their authenticated route owners', () => {
     const tabs = (...owners: string[]) => cognitiveTabs(owners).map(({ id }) => id);
     expect(PRIMARY_NAV_ITEMS).toContainEqual(expect.objectContaining({ id: 'cognitive', label: '认知与媒体' }));

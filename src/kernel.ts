@@ -6,8 +6,9 @@ import {
   pluginLogger,
   type SchemaField,
 } from './contracts.ts';
-import { isSchemaFieldValueValid } from './plugin-kit.ts';
+import { isSchemaFieldValueValid, writeJsonAtomic } from './plugin-kit.ts';
 import { defaultMemoryProfile, mountMemoryProfile, type MemoryProfileEntry } from './memory-profile.ts';
+import { name as memorySystemName, readMemorySystemConfig } from './plugins/memory-system.ts';
 import { defaultRuntimeProfile, mountRuntimeProfile, type RuntimeProfileEntry } from './runtime-profile.ts';
 import { defaultFoundationProfile, mountFoundationProfile, type FoundationProfileEntry } from './foundation-profile.ts';
 import { readSystemSettings } from './runtime/system-settings.ts';
@@ -54,14 +55,37 @@ function sanitizeSavedCoreConfig(raw: Record<string, unknown> | undefined, schem
 }
 
 function readPluginConfigs(dataDir: string): Record<string, SavedPluginConfigEntry> {
+  const file = path.join(dataDir, 'plugin-configs.json');
+  let parsed: unknown;
   try {
-    const file = path.join(dataDir, 'plugin-configs.json');
-    if (!fs.existsSync(file)) return {};
-    const raw = fs.readFileSync(file, 'utf8');
-    if (!raw.trim()) return {};
-    const parsed: unknown = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, SavedPluginConfigEntry>) : {};
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch { return {}; }
+  if (!isConfigObject(parsed)) return {};
+  const saved = parsed as Record<string, SavedPluginConfigEntry>;
+  if (!Object.hasOwn(saved, 'memory-distill')) return saved;
+  if (!Object.values(parsed).every(isSavedPluginConfig)) return saved;
+
+  const current = saved[memorySystemName];
+  const interval = saved['memory-distill']?.config?.distillIntervalMs;
+  const currentInterval = current?.config?.distillIntervalMs;
+  if ([interval, currentInterval].some((value) => value !== undefined
+    && readMemorySystemConfig({ distillIntervalMs: value }).distillIntervalMs !== value)) return saved;
+
+  if (interval !== undefined && !Object.hasOwn(current?.config ?? {}, 'distillIntervalMs')) {
+    saved[memorySystemName] = { ...current, config: { ...current?.config, distillIntervalMs: interval } };
+  }
+  delete saved['memory-distill'];
+  writeJsonAtomic(file, saved);
+  return saved;
+}
+
+function isConfigObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isSavedPluginConfig(value: unknown): value is SavedPluginConfigEntry {
+  return isConfigObject(value) && (!Object.hasOwn(value, 'enabled') || typeof value.enabled === 'boolean')
+    && (!Object.hasOwn(value, 'config') || isConfigObject(value.config));
 }
 
 export async function createKernel(options: KernelOptions = {}): Promise<Context> {

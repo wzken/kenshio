@@ -15,7 +15,6 @@ export const studioRoutes: readonly Omit<ReservedApiRoute, 'owner'>[] = MEDIA_RO
 }));
 
 export function apply(ctx: Context): void {
-  ctx.webui.registerPage({ pluginName: name, title: '媒体与表情包', group: 'cognitive', view: 'media' });
   for (const route of MEDIA_ROUTES) {
     ctx.webui.registerRoute(name, route.method, route.path, async (request, response) => {
       const pathname = route.path.replace(/:([A-Za-z][A-Za-z0-9]*)/g, (_, key: string) => encodeURIComponent(request.params?.[key] ?? ''));

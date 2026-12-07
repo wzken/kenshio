@@ -52,6 +52,7 @@ describe('L3 config center', () => {
       'pipeline',
       'llm-router',
       'embed-builtin',
+      'memory-system',
       'adapter-onebot',
       'adapter-telegram',
       'governance',
@@ -70,6 +71,7 @@ describe('L3 config center', () => {
     expect(configCenter).toContain('visibleModules.map(renderModuleCard)');
     expect(configCenter).toContain('detailModules.map((mod) => renderModuleSection(mod))');
     expect(configCenter).toContain('SystemSettingsModule');
+    expect(configCenter).toMatch(/id: 'memory-system',\s+section: 'ai',[\s\S]{0,120}subtitle: '蒸馏扫描间隔'/);
     expect(configCenter).toContain('SessionRulesPanel');
     expect(configCenter).toContain('保存后自动应用');
     expect(configCenter).toContain('自动重连');

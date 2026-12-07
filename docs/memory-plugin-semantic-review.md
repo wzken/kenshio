@@ -26,7 +26,7 @@ P0 + P1 将记忆能力迁入 Cordis 插件，由声明式 Profile 选择实现�
 
 - [记忆 Profile](../src/memory-profile.ts) 与 [Kernel](../src/kernel.ts)
 - [近期窗口](../src/ledger/recent-history.ts) 与 [回合引擎](../src/engine/turn-runner.ts)
-- [召回插件](../src/plugins/memory-recall.ts) 与 [蒸馏插件](../src/plugins/memory-distill.ts)
+- [记忆系统插件](../src/plugins/memory-system.ts)及其[召回组件](../src/plugins/memory-recall.ts)与[蒸馏组件](../src/plugins/memory-distill.ts)
 - [Studio 注册](../src/studio/memory-registration.ts)
 - [记忆子系统](subsystems/ledger-privacy-recall.md) 与 [工作记忆](subsystems/working-memory.md)
 

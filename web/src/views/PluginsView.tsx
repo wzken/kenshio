@@ -4,7 +4,7 @@ import { Badge, Button, DropdownMenu, EmptyState, Input, Modal, SchemaForm, Sele
 import { api, configActivationFailure, errorCopy, savePluginConfig } from '../lib/utils';
 import { validatePluginConfigDraft } from '../lib/config-validation';
 import { wakePrefixExamples } from '../lib/wake-prefix';
-import { resolveExtensionIcon } from '../navigation';
+import { isStandaloneExtensionPage, resolveExtensionIcon } from '../navigation';
 import { CommandToolsPanel } from './CommandToolsPanel';
 import { McpSkillsPanel } from './McpSkillsPanel';
 import type { ExtPageMeta, ModelsPayload, PluginConfigSchema, PluginItem } from '../types';
@@ -44,6 +44,8 @@ export function PluginSchemaFields({ schema, value, onChange, modelsData, change
 export function PluginsView({
   plugins, modelsData, extPages = [], onReload, onOpenExt, showToast, subTab,
 }: PluginsViewProps) {
+  const standalonePages = React.useMemo(() => extPages.filter(isStandaloneExtensionPage), [extPages]);
+  const standaloneOwners = React.useMemo(() => new Set(standalonePages.map((page) => page.pluginName)), [standalonePages]);
   const [filter, setFilter] = React.useState<'all' | 'failed' | 'hasPage'>('all');
   const [showSystemPlugins, setShowSystemPlugins] = React.useState(false);
   const [query, setQuery] = React.useState('');
@@ -159,16 +161,16 @@ export function PluginsView({
   const userPlugins = React.useMemo(() => plugins.filter((plugin) => {
     if (plugin.isCore) return false;
     if (filter === 'failed' && plugin.status !== 'failed') return false;
-    if (filter === 'hasPage' && !plugin.hasPage) return false;
+    if (filter === 'hasPage' && !standaloneOwners.has(plugin.name)) return false;
     return matchesQuery(plugin);
-  }), [plugins, filter, matchesQuery]);
+  }), [plugins, filter, matchesQuery, standaloneOwners]);
 
   const systemPlugins = React.useMemo(() => plugins.filter((plugin) => {
     if (!plugin.isCore) return false;
     if (filter === 'failed' && plugin.status !== 'failed') return false;
-    if (filter === 'hasPage' && !plugin.hasPage) return false;
+    if (filter === 'hasPage' && !standaloneOwners.has(plugin.name)) return false;
     return matchesQuery(plugin);
-  }), [plugins, filter, matchesQuery]);
+  }), [plugins, filter, matchesQuery, standaloneOwners]);
 
   const totalSystemCount = React.useMemo(() => plugins.filter((plugin) => plugin.isCore).length, [plugins]);
   const hasFailedSystem = React.useMemo(() => plugins.some((plugin) => plugin.isCore && plugin.status === 'failed'), [plugins]);
@@ -302,7 +304,7 @@ export function PluginsView({
             <p className="mt-1 truncate font-mono text-[12px] text-[var(--coss-muted)]">{plugin.file || plugin.id}</p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {plugin.hasPage && (
+            {standaloneOwners.has(plugin.name) && (
               <Button variant="secondary" size="xs" onClick={() => onOpenExt(plugin.name)}>
                 打开页面
                 <ChevronRight className="size-3" />
@@ -425,14 +427,14 @@ export function PluginsView({
           </div>
         </section>
       )}
-      {extPages.length > 0 && (
+      {standalonePages.length > 0 && (
         <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-4 shadow-[var(--coss-shadow-xs)]">
           <div className="mb-2.5 flex items-center justify-between">
             <h2 className="kenshio-section-title">独立扩展页快捷入口</h2>
-            <span className="text-[12px] text-[var(--coss-muted)]">{extPages.length} 个页面</span>
+            <span className="text-[12px] text-[var(--coss-muted)]">{standalonePages.length} 个页面</span>
           </div>
           <div className="flex flex-wrap gap-2">
-            {extPages.map((page) => {
+            {standalonePages.map((page) => {
               const Icon = resolveExtensionIcon({ ...page, url: '' });
               const owner = plugins.find((plugin) => plugin.name === page.pluginName || plugin.id === page.pluginName);
               const disabled = owner?.status !== 'running';

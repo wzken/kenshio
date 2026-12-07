@@ -505,6 +505,40 @@ export default function App() {
     decideApproval,
   } = useApprovalsPolling({ authenticated, showToast });
 
+  const extOpenSeqRef = React.useRef(0);
+  // --- Navigation & Extensions（7+1 导航：一级工作台 + 二级 Tab）---
+  const selectNav = React.useCallback(
+    (nav: PrimaryNavId, subTab?: string) => {
+      extOpenSeqRef.current += 1;
+      extBridgeNonceRef.current = '';
+      closeAllExtSse();
+      clearExtReadyTimer();
+      setExtFrameState('idle');
+      setPendingExt(null);
+      setActiveExtPlugin('');
+      setActiveExtUrl('');
+      setDrawerOpen(false);
+      let nextSubTab = subTab ?? WORKSPACE_SUB_TABS[nav][0]?.id ?? 'default';
+      // observability 记住上次停留的 Tab（无显式目的一律回到上次位置）。
+      if (nav === 'observability' && !subTab) {
+        try {
+          const remembered = localStorage.getItem('kenshio:last-obs-tab');
+          if (remembered && WORKSPACE_SUB_TABS.observability.some((item) => item.id === remembered)) {
+            nextSubTab = remembered;
+          }
+        } catch {
+          /* 隐私模式：忽略 */
+        }
+      }
+      setActiveRoute({ nav, subTab: nextSubTab });
+      if (nav === 'overview' && nextSubTab === 'approvals') void loadApprovals();
+      if ((nav === 'config' || nav === 'extensions') && plugins.length === 0 && !pluginsLoading) {
+        void loadPlugins().catch(() => {});
+      }
+    },
+    [clearExtReadyTimer, closeAllExtSse, loadApprovals, loadPlugins, plugins.length, pluginsLoading],
+  );
+
   // --- Sandboxed Extension Bridge Message Handler ---
 
   React.useEffect(() => {
@@ -540,9 +574,9 @@ export default function App() {
         const atomId = typeof target.atomId === 'string' && NAV_ATOM_RE.test(target.atomId)
           ? target.atomId
           : undefined;
+        const subTab = tab === 'cognitive' ? lens ?? 'space' : 'media';
+        if (!cognitiveTabs(status.routeOwners).some((item) => item.id === subTab)) return;
         const seq = ++navigationSeqRef.current;
-        closeAllExtSse();
-        setDrawerOpen(false);
         if (tab === 'cognitive') {
           setCognitiveTarget({
             ...(lens ? { lens } : {}),
@@ -550,11 +584,10 @@ export default function App() {
             ...(atomId ? { atomId } : {}),
             seq,
           });
-          setActiveRoute({ nav: 'cognitive', subTab: lens ?? 'space' });
         } else {
           setMediaTarget({ ...(scopeKey ? { scopeKey } : {}), seq });
-          setActiveRoute({ nav: 'cognitive', subTab: 'media' });
         }
+        selectNav('cognitive', subTab);
         return;
       }
 
@@ -713,43 +746,13 @@ export default function App() {
     return () => window.removeEventListener('message', handleBridgeMessage);
   }, [
     clearExtReadyTimer,
-    closeAllExtSse,
+    selectNav,
+    status.routeOwners,
     closeExtSse,
     openExtSse,
     postContextToFrame,
     postToFrame,
   ]);
-
-  // --- Navigation & Extensions（7+1 导航：一级工作台 + 二级 Tab）---
-  const selectNav = React.useCallback(
-    (nav: PrimaryNavId, subTab?: string) => {
-      closeAllExtSse();
-      clearExtReadyTimer();
-      setExtFrameState('idle');
-      setPendingExt(null);
-      setActiveExtPlugin('');
-      setActiveExtUrl('');
-      setDrawerOpen(false);
-      let nextSubTab = subTab ?? WORKSPACE_SUB_TABS[nav][0]?.id ?? 'default';
-      // observability 记住上次停留的 Tab（无显式目的一律回到上次位置）。
-      if (nav === 'observability' && !subTab) {
-        try {
-          const remembered = localStorage.getItem('kenshio:last-obs-tab');
-          if (remembered && WORKSPACE_SUB_TABS.observability.some((item) => item.id === remembered)) {
-            nextSubTab = remembered;
-          }
-        } catch {
-          /* 隐私模式：忽略 */
-        }
-      }
-      setActiveRoute({ nav, subTab: nextSubTab });
-      if (nav === 'overview' && nextSubTab === 'approvals') void loadApprovals();
-      if ((nav === 'config' || nav === 'extensions') && plugins.length === 0 && !pluginsLoading) {
-        void loadPlugins().catch(() => {});
-      }
-    },
-    [clearExtReadyTimer, closeAllExtSse, loadApprovals, loadPlugins, plugins.length, pluginsLoading],
-  );
 
   const selectSubTab = React.useCallback(
     (subTab: string) => selectNav(activeRoute.nav, subTab),
@@ -767,13 +770,10 @@ export default function App() {
     [selectNav],
   );
 
-  // 连点两个扩展页时只认最后一次点击：先发后到的旧 token 不得把页面切回去。
-  const extOpenSeqRef = React.useRef(0);
   const openExtension = React.useCallback(
     async (pg: ExtPageMeta) => {
       const route = resolveRoute(`ext:${pg.pluginName}`);
       if (!route.extPlugin) {
-        extOpenSeqRef.current += 1;
         selectNav(route.nav, route.subTab);
         return;
       }

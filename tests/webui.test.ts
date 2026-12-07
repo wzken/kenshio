@@ -160,7 +160,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const readStatus = async () => (await fetch(`${baseUrl}/api/status`, { headers })).json();
     const assets = await fetch(endpoint, { headers });
     expect(assets.status, await assets.text()).toBe(200);
-    expect((await readStatus()).pages).toContainEqual(expect.objectContaining({ pluginName: 'media-studio', view: 'media' }));
+    expect((await readStatus()).pages).not.toContainEqual(expect.objectContaining({ pluginName: 'media-studio' }));
     expect((await readStatus()).routeOwners).toContain('media-studio');
     const uploadUrl = `${baseUrl}/api/media/upload?scopeKey=global`;
     const upload = (contentType: string, body: Buffer) => fetch(uploadUrl, {

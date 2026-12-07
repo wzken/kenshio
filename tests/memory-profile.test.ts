@@ -71,6 +71,69 @@ describe('memory capability profiles', () => {
     expect(memorySystem.schema.fields.distillIntervalMs).toMatchObject({ requiresRestart: true });
   });
 
+  it('moves the old scan interval once before startup and Studio read it', async () => {
+    const root = rootDir();
+    const file = path.join(root, 'data', 'plugin-configs.json');
+    fs.mkdirSync(path.dirname(file));
+    const otherPlugin = { enabled: false, config: { retained: true } };
+    fs.writeFileSync(file, JSON.stringify({ 'memory-distill': { config: { distillIntervalMs: 12_345 } }, 'other-plugin': otherPlugin }));
+
+    const listener = Promise.withResolvers<number>();
+    const schedules = vi.spyOn(globalThis, 'setInterval');
+    const password = 'memory-profile-test-password';
+    const ctx = await createKernel({ rootDir: root, safeMode: true, registerSignalHandlers: false,
+      webuiListen: true, webuiPort: 0, webuiPassword: password, onWebuiListening: listener.resolve });
+    contexts.push(ctx);
+    expect(schedules.mock.calls.some(([, interval]) => interval === 12_345)).toBe(true);
+    const origin = `http://127.0.0.1:${await listener.promise}`;
+    const login = await fetch(`${origin}/api/auth/login`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }),
+    });
+    expect(login.status).toBe(200);
+    const { token } = await login.json() as { token: string };
+    const auth = { 'X-Kenshio-Token': token };
+    const url = `${origin}/api/configs/plugin:memory-system`;
+    const get = async () => {
+      const response = await fetch(url, { headers: auth });
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const migrated = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(migrated).toEqual({ 'memory-system': { config: { distillIntervalMs: 12_345 } }, 'other-plugin': otherPlugin });
+    expect(await get()).toMatchObject({ data: { distillIntervalMs: 12_345 } });
+    const put = await fetch(url, { method: 'PUT', headers: { ...auth, Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data: { distillIntervalMs: 23_456 } }) });
+    expect(put.status).toBe(200);
+    expect(await get()).toMatchObject({ data: { distillIntervalMs: 23_456 } });
+    const resaved = fs.readFileSync(file, 'utf8');
+    expect(JSON.parse(resaved)).toMatchObject({ 'memory-system': { config: { distillIntervalMs: 23_456 } }, 'other-plugin': otherPlugin });
+    expect(JSON.parse(resaved)).not.toHaveProperty('memory-distill');
+    await ctx.root.fiber.dispose();
+    contexts.pop();
+    contexts.push(await boot(undefined, root));
+    expect(schedules.mock.calls.some(([, interval]) => interval === 23_456)).toBe(true);
+    expect(fs.readFileSync(file, 'utf8')).toBe(resaved);
+  });
+
+  it('keeps an explicit unified interval and preserves other config fields during the move', async () => {
+    const root = rootDir();
+    const file = path.join(root, 'data', 'plugin-configs.json');
+    fs.mkdirSync(path.dirname(file));
+    const unified = { enabled: false, config: { distillIntervalMs: 23_456, retained: true } };
+    fs.writeFileSync(file, JSON.stringify({ 'memory-distill': { config: { distillIntervalMs: 12_345 } }, 'memory-system': unified }));
+    contexts.push(await boot(undefined, root));
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ 'memory-system': unified });
+  });
+
+  it.each(['{"memory-distill":', '{"memory-distill":{"config":[12345]}}'])('preserves malformed plugin config bytes (%s)', async (raw) => {
+    const root = rootDir();
+    const file = path.join(root, 'data', 'plugin-configs.json');
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, raw);
+    contexts.push(await boot(undefined, root));
+    expect(fs.readFileSync(file, 'utf8')).toBe(raw);
+  });
+
   it('starts the default kernel with all memory services and tools', async () => {
     const ctx = await start();
     for (const service of ['cognitive', 'recentHistory', 'workingMemory', 'recall', 'distiller', 'embeddingBackfill'] as const) {

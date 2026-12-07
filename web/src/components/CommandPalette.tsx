@@ -26,7 +26,7 @@ import {
   Sun,
   Workflow,
 } from 'lucide-react';
-import { resolveExtensionIcon, type PrimaryNavId } from '../navigation';
+import { isStandaloneExtensionPage, resolveExtensionIcon, type PrimaryNavId } from '../navigation';
 import type { ExtPageMeta } from '../types';
 
 export interface CommandPaletteProps {
@@ -119,6 +119,8 @@ export function CommandPalette({
     fn();
   };
 
+  const standalonePages = pages.filter(isStandaloneExtensionPage);
+
   return (
     <div
       className="fixed inset-0 z-[70] flex items-start justify-center bg-black/35 px-4 pt-[12vh] backdrop-blur-[2px]"
@@ -197,9 +199,9 @@ export function CommandPalette({
             })}
           </Command.Group>
 
-          {pages.length > 0 && (
+          {standalonePages.length > 0 && (
             <Command.Group heading="扩展工作台">
-              {pages.filter((pg) => pg.group !== 'cognitive').map((pg) => {
+              {standalonePages.map((pg) => {
                 const Icon = resolveExtensionIcon({
                   pluginName: pg.pluginName,
                   title: pg.title,

@@ -129,7 +129,7 @@ describe('runtime capability profiles', () => {
     expect(response.status, await response.text()).toBe(200);
     const status = await fetch(`${baseUrl}/api/status`, { headers });
     expect(await status.json()).toMatchObject({
-      pages: expect.arrayContaining([expect.objectContaining({ pluginName: 'media-studio', view: 'media' })]),
+      pages: expect.not.arrayContaining([expect.objectContaining({ pluginName: 'media-studio' })]),
       routeOwners: expect.arrayContaining(['media-studio']),
     });
   });

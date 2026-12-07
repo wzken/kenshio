@@ -28,7 +28,7 @@ import {
 import * as React from 'react';
 import { Button, DropdownMenu } from '../components/ui/coss';
 import { api, cn, formatUptime } from '../lib/utils';
-import { resolveExtensionIcon, type PrimaryNavId } from '../navigation';
+import { isStandaloneExtensionPage, resolveExtensionIcon, type PrimaryNavId } from '../navigation';
 import {
   TASK_ROLES,
   type ExtPageMeta,
@@ -105,6 +105,8 @@ export function OverviewView({
   onOpenExt: (pg: ExtPageMeta) => void;
   onRestart: () => Promise<void>;
 }) {
+  const memoryAvailable = status.routeOwners.includes('memory-system');
+  const extensionPages = status.pages.filter(isStandaloneExtensionPage);
   const userPlugins = plugins.filter((p) => !p.isCore);
   const corePlugins = plugins.filter((p) => p.isCore);
   const runningUserPlugins = userPlugins.filter((p) => p.enabled && p.status === 'running');
@@ -257,10 +259,10 @@ export function OverviewView({
               开始对话
             </Button>
           )}
-          <Button variant="outline" size="sm" onClick={() => onNavigate('cognitive', 'space')}>
+          {memoryAvailable && <Button variant="outline" size="sm" onClick={() => onNavigate('cognitive', 'space')}>
             <Sparkles className="size-3.5" />
             记忆星图
-          </Button>
+          </Button>}
           <DropdownMenu
             align="end"
             trigger={
@@ -363,7 +365,7 @@ export function OverviewView({
         </button>
 
         {/* Card 3：记忆与向量引擎 */}
-        <button
+        {memoryAvailable && <button
           type="button"
           onClick={() => onNavigate('cognitive', 'space')}
           className="kenshio-bento-card group flex cursor-pointer flex-col justify-between gap-3.5 rounded-[14px] p-4 text-left"
@@ -396,7 +398,7 @@ export function OverviewView({
               引擎：{textEmbed?.id || '内置 BGE'} · 点此打开星图
             </p>
           </div>
-        </button>
+        </button>}
 
         {/* Card 4：业务插件健康 */}
         <button
@@ -728,7 +730,7 @@ export function OverviewView({
                 扩展工作台
               </h2>
               <p className="mt-0.5 text-[12px] text-[var(--coss-muted)]">
-                {status.pages.length} 个快捷入口
+                {extensionPages.length} 个快捷入口
               </p>
             </div>
             <Button variant="ghost" size="xs" onClick={() => onNavigate('extensions')}>
@@ -737,13 +739,13 @@ export function OverviewView({
             </Button>
           </div>
 
-          {status.pages.length === 0 ? (
+          {extensionPages.length === 0 ? (
             <p className="my-auto py-8 text-center text-[13px] text-[var(--coss-muted)]">
               启用带独立页面的插件后，快捷入口会自动出现在这里。
             </p>
           ) : (
             <div className="flex flex-1 flex-col divide-y divide-[var(--coss-border)]">
-              {status.pages.map((pg) => {
+              {extensionPages.map((pg) => {
                 const Icon = resolveExtensionIcon({
                   pluginName: pg.pluginName,
                   title: pg.title,
