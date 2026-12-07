@@ -4,7 +4,7 @@ import { api, cn } from '../../lib/utils';
 import { SECRET_PLACEHOLDER } from '../../lib/secret-placeholder';
 import { fetchScopes, type StudioScope } from '../../lib/studio-api';
 import type { ModelsPayload, PluginConfigSchema, SchemaField } from '../../types';
-import { Button, Input, PasswordInput, Slider, Switch, Textarea, TooltipHint } from './primitives';
+import { Button, Input, PasswordInput, Slider, Switch, Textarea } from './primitives';
 import { Select } from './select';
 import { ModelPicker } from './model-picker';
 
@@ -254,8 +254,8 @@ function ScopeFieldPicker({
 
 export interface SchemaFormProps {
   schema: PluginConfigSchema;
-  value: Record<string, any>;
-  onChange: (next: Record<string, any>) => void;
+  value: Record<string, unknown>;
+  onChange: (next: Record<string, unknown>) => void;
   modelsData: ModelsPayload;
   columns?: 1 | 2;
   /** 配置中心实时搜索：只渲染命中的字段并高亮关键词。 */

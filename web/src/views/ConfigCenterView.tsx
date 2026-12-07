@@ -618,7 +618,7 @@ export function ConfigCenterView({
   onClearLogs,
   showToast,
 }: ConfigCenterViewProps) {
-  const [drafts, setDrafts] = React.useState<Record<string, Record<string, any>>>({});
+  const [drafts, setDrafts] = React.useState<Record<string, Record<string, unknown>>>({});
   const [dirtyMap, setDirtyMap] = React.useState<Record<string, boolean>>({});
   const [savingId, setSavingId] = React.useState<string | null>(null);
   const [savingAll, setSavingAll] = React.useState(false);
@@ -648,7 +648,7 @@ export function ConfigCenterView({
     setActiveModuleId(null);
   }, [subTab]);
 
-  const handleTestTelegram = async (draft: Record<string, any>) => {
+  const handleTestTelegram = async (draft: Record<string, unknown>) => {
     setTelegramTesting(true);
     setTelegramTestResult(null);
     try {
@@ -671,7 +671,7 @@ export function ConfigCenterView({
           'error',
         );
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
       setTelegramTestResult({ ok: false, error: msg });
       showToast(
@@ -802,7 +802,7 @@ export function ConfigCenterView({
           : `${plugin.schema?.title || plugin.name} 配置已保存并热生效`;
         showToast(hotAction, 'success');
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       showToast(errorCopy('保存配置失败', '请检查填写项后重试；若仍失败，刷新页面再试', e), 'error');
     } finally {
       setSavingId(null);
@@ -848,7 +848,7 @@ export function ConfigCenterView({
         `/api/plugins/${encodeURIComponent(plugin.name)}/actions/${encodeURIComponent(actionId)}`,
       );
       showToast(res.message || `${actionLabel} 执行完成`, 'success');
-    } catch (e: any) {
+    } catch (e: unknown) {
       showToast(
         errorCopy(`${actionLabel} 执行失败`, '请稍后重试；若持续失败，查看「实时日志」了解原因', e),
         'error',

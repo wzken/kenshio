@@ -38,7 +38,7 @@ export function authHeaders(extra: Record<string, string> = {}): Record<string, 
 
 export interface ApiError extends Error {
   status?: number;
-  data?: Record<string, any>;
+  data?: Record<string, unknown>;
 }
 
 export interface ConfigSaveResult {
@@ -69,7 +69,7 @@ export function configActivationFailure(result: ConfigSaveResult): string {
     : '配置已保存，但热重载失败。请检查日志并确认插件运行状态。';
 }
 
-export async function api<T = any>(
+export async function api<T = unknown>(
   method: string,
   url: string,
   body?: unknown,
@@ -90,11 +90,12 @@ export async function api<T = any>(
     err.status = 401;
     throw err;
   }
-  const data = (await res.json().catch(() => ({}))) as Record<string, any>;
+  const data: unknown = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const err: ApiError = new Error(data.error || `HTTP ${res.status}`);
+    const payload = data !== null && typeof data === 'object' && !Array.isArray(data) ? data as Record<string, unknown> : undefined;
+    const err: ApiError = new Error(typeof payload?.error === 'string' && payload.error ? payload.error : `HTTP ${res.status}`);
     err.status = res.status;
-    err.data = data;
+    err.data = payload;
     throw err;
   }
   return data as T;

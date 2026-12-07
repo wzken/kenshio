@@ -146,7 +146,7 @@ npm run dev                        # 不经 boot.mjs 守护直接启动 kernel�
 npm run typecheck                  # 后端 TypeScript 类型检查 (tsc --noEmit)
 npm run test                       # 运行全量 Vitest 单测
 npm run check:fast                 # 快速反馈：类型检查、关键护栏/隐私/上下文/主题回归
-npm run check                      # 交付门禁：typecheck + 单测 + eval 基线 + 覆盖/预算/契约/API 装配 + build:ui
+npm run check                      # 后端、WebUI 和文档站类型检查，单测与功能清单，eval、覆盖、lint、契约、接线检查及 WebUI 构建
 npx tsc -p web/tsconfig.json       # WebUI 前端类型检查
 npm run build:ui                   # 重新构建 web/ 前端产物至 public/
 npm run eval                       # 离线评估（80 场景语料 + baseline 回归）

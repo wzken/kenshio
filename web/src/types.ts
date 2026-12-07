@@ -110,7 +110,7 @@ export interface PluginItem {
   status: 'running' | 'failed' | 'disabled';
   error?: string;
   schema?: PluginConfigSchema;
-  config: Record<string, any>;
+  config: Record<string, unknown>;
   /** 插件未加载且没有可信的 schema 记录时为 true：`config` 已被服务端整体隐藏 */
   configHidden?: boolean;
   hasPage?: boolean;

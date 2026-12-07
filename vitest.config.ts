@@ -4,6 +4,9 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
+    // Large Windows hosts can lose a fork's IPC channel at the default parallelism.
+    minWorkers: 1,
+    maxWorkers: 4,
     // CI runners and containerized filesystems can be noticeably slower than a
     // local dev box; individual integration tests still assert their own logic.
     testTimeout: 15_000,

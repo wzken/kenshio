@@ -2,9 +2,7 @@
 /**
  * ESLint 预算门禁（ratchet）。
  *
- * 为什么不是"一次性清零"：项目里有 100+ 处 `any`，其中相当一部分是**模板允许**的写法
- * （插件四段式的 `config: Record<string, any>`、JSON-RPC 返回）。一次性全改风险大于收益，
- * 所以改成"锁死当前水位、只许下降"：
+ * 对后端、插件、测试和 WebUI 统一按规则计数。
  *
  *   node scripts/check-lint-budget.mjs            # 超基线即失败（CI/check 用）
  *   node scripts/check-lint-budget.mjs --update   # 清理完一批后下调基线
@@ -25,7 +23,7 @@ function runLint() {
   try {
     return execFileSync(
       process.execPath,
-      [ESLINT_CLI, 'src', 'plugins', 'tests', '-f', 'json', '--cache', '--cache-location', 'data/cache/eslint-budget'],
+      [ESLINT_CLI, 'src', 'plugins', 'tests', 'web/src', '-f', 'json', '--cache', '--cache-location', 'data/cache/eslint-budget'],
       { cwd: ROOT, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] },
     );
   } catch (err) {

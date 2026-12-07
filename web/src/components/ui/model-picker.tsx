@@ -3,14 +3,14 @@ import { Popover } from '@base-ui/react/popover';
 import { Check, ChevronDown, Cpu, RotateCcw, Search, SlidersHorizontal, X } from 'lucide-react';
 import { cn, formatContextWindow } from '../../lib/utils';
 import type { ModelCallParams, ModelsPayload } from '../../types';
-import { Badge, Button, fieldBaseClass, Input, Slider, Switch, TooltipHint } from './primitives';
+import { Badge, Button, fieldBaseClass, Input, Slider } from './primitives';
 /* -------------------------------------------------------------------------- */
 /* Particle: ModelPicker (AstrBot-style Friendly Model Selector + Params)     */
 /* -------------------------------------------------------------------------- */
 
 export interface ModelPickerProps {
-  value?: { uid?: string; params?: Record<string, any> };
-  onChange: (val: { uid: string; params?: Record<string, any> }) => void;
+  value?: { uid?: string; params?: ModelCallParams };
+  onChange: (val: { uid: string; params?: ModelCallParams }) => void;
   modelsData: ModelsPayload;
   filter?: { vision?: boolean; tools?: boolean; embedding?: boolean; decision?: boolean };
   placeholder?: string;
@@ -263,7 +263,7 @@ export function ModelPicker({
   const [paramsOpen, setParamsOpen] = React.useState(false);
 
   const currentUid = value?.uid ?? '';
-  const currentParams: ModelCallParams = (value?.params ?? {}) as ModelCallParams;
+  const currentParams = value?.params ?? {};
   const hasCustomParams =
     currentParams.temperature !== undefined ||
     currentParams.maxTokens !== undefined ||
@@ -294,7 +294,7 @@ export function ModelPicker({
   }, [groups, query]);
 
   const emitChange = (nextUid: string, nextParams?: ModelCallParams) => {
-    const cleaned: Record<string, any> = {};
+    const cleaned: ModelCallParams = {};
     if (nextParams) {
       if (typeof nextParams.temperature === 'number' && Number.isFinite(nextParams.temperature)) {
         cleaned.temperature = nextParams.temperature;

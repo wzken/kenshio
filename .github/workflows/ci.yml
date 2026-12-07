@@ -43,37 +43,8 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
         continue-on-error: true
 
-      - name: Typecheck backend
-        run: npm run typecheck
-
-      - name: Typecheck WebUI
-        run: npx tsc -p web/tsconfig.json
-
-      - name: Unit and security tests
-        run: mkdir -p data/cache && npx vitest run --reporter=json --outputFile=data/cache/vitest-report.json
-
-      - name: Feature manifest gate
-        run: node scripts/check-feature-manifest.mjs --all --vitest-report=data/cache/vitest-report.json
-
-      # 以下 4 步原先只存在于本地 `npm run check`，CI 漏跑会让契约漂移/eval 回归/覆盖缺口
-      # 在"CI 全绿"的情况下合入 main。
-      - name: Eval baseline gate
-        run: node scripts/eval-run.mjs
-
-      - name: Test coverage gate
-        run: node scripts/check-test-coverage.mjs --strict
-
-      - name: Lint budget gate
-        run: mkdir -p data/cache && node scripts/check-lint-budget.mjs
-
-      - name: Plugin contract doc gate
-        run: node scripts/gen-plugin-contract.mjs --check
-
-      - name: Build WebUI
-        run: npm run build:ui
-
-      - name: API wiring gate
-        run: node scripts/check-api-wiring.mjs
+      - name: Run shared project checks
+        run: npm run check
 
       - name: Core release smoke build
         run: npm run release:core -- --version 0.0.0-ci --out dist/ci --dry-run

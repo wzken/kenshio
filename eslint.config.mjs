@@ -13,7 +13,7 @@ export default tseslint.config(
   },
   ...tseslint.configs.recommended,
   {
-    files: ['src/**/*.ts', 'plugins/**/*.ts', 'tests/**/*.ts', 'boot*.mjs', 'scripts/**/*.mjs'],
+    files: ['src/**/*.ts', 'plugins/**/*.ts', 'tests/**/*.ts', 'web/src/**/*.{ts,tsx}', 'boot*.mjs', 'scripts/**/*.mjs'],
     rules: {
       // 类型逃逸：显式 any 视为错误（存量逐批清零）
       '@typescript-eslint/no-explicit-any': 'error',
