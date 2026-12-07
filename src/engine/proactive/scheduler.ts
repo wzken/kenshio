@@ -796,6 +796,9 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       { impulse: input.impulse, signal: input.signal },
     );
     const outcome = outcomes[0];
+    if (input.openLoopId && outcome?.error === 'effect_delivery_unknown') {
+      return { ok: false, error: 'effect_delivery_unknown' };
+    }
     if (!outcome?.ok && input.signal.aborted) return { ok: false, deferReason: 'actor_cancelled', error: 'actor_cancelled' };
     if (!outcome?.ok) return { ok: false, error: outcome?.error ?? 'dispatch_failed' };
     recordDelivery(input.impulse.id, input.scopeKey, input.plan.tier, now());

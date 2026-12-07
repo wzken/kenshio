@@ -20,6 +20,7 @@ const PATH_LABELS: Record<string, string> = {
   cold: '冷语义向量',
   graph: '星图关联扩散',
   alias: '成员别名匹配',
+  time: '时间区间匹配',
 };
 const PATH_COLORS: Record<string, { bar: string; badge: string }> = {
   fts: { bar: 'bg-[var(--coss-brand)]', badge: 'bg-[var(--coss-brand-soft)] text-[var(--coss-brand-fg)]' },
@@ -27,6 +28,7 @@ const PATH_COLORS: Record<string, { bar: string; badge: string }> = {
   cold: { bar: 'bg-[#5b8a86]', badge: 'bg-[#5b8a86]/12 text-[#3f6360] dark:bg-[#5b8a86]/20 dark:text-[#9fc4c0]' },
   graph: { bar: 'bg-[#8a8f98]', badge: 'bg-black/[0.06] text-zinc-600 dark:bg-white/[0.08] dark:text-zinc-300' },
   alias: { bar: 'bg-[#b45309]', badge: 'bg-[#b45309]/10 text-[#92400e] dark:bg-[#b45309]/20 dark:text-[#fbbf7a]' },
+  time: { bar: 'bg-[#736b9b]', badge: 'bg-[#736b9b]/12 text-[#534a79] dark:bg-[#736b9b]/20 dark:text-[#bdb3e4]' },
 };
 /** 四段上下文只用一套低饱和色：深青 → 灰青 → 赭石 → 中性灰。 */
 const SEGMENT_COLORS = [

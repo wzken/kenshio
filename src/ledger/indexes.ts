@@ -23,6 +23,7 @@ export const VEC_INDEX_COLD_TABLE = 'vec_atoms_cold';
 
 /** 幂等标记：`ledger_meta['vec_index']` 存 JSON `{ dimension, driver, type, modelId }`。 */
 export const VECTOR_INDEX_MARKER = 'vec_index';
+const VECTOR_LIFECYCLE_DIRTY = 'vec_lifecycle_dirty';
 
 export type LedgerDriver = 'better-sqlite3' | 'node:sqlite';
 
@@ -51,7 +52,7 @@ export interface VectorIndexStatus {
   dimension: number;
   /** 本次调用是否新建了向量表。 */
   created: boolean;
-  /** 本次调用是否重建（维度/驱动/模型变化，或从扩展不可用的降级态恢复）。 */
+  /** 本次调用是否替换向量表。 */
   rebuilt: boolean;
   /** 降级原因（扩展不可用/驱动禁用扩展时给出）。 */
   reason?: string;
@@ -119,6 +120,14 @@ function writeMarker(db: Database, marker: VectorIndexMarker): void {
   setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify(marker));
 }
 
+function missingVecModule(error: unknown): boolean {
+  return error instanceof Error && error.message === 'no such module: vec0';
+}
+
+function deferVectorLifecycle(db: Database): void {
+  setLedgerMetaValue(db, VECTOR_LIFECYCLE_DIRTY, '1');
+}
+
 /**
  * 在线向量表 DDL：热/冷两表**一律 float32**。
  *
@@ -169,25 +178,24 @@ export function ensureVectorIndex(options: VectorIndexOptions): VectorIndexStatu
 
   // 扩展加载必须在**每次启动**执行（连接级状态），不能因为 marker 命中就跳过：
   // 否则重启后新连接未加载 sqlite-vec，查询会静默失败成 0 命中。
+  const marker = readMarker(db);
   try {
     if (options.loadExtension) options.loadExtension(db);
     else sqliteVec.load(db);
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     try {
-      writeMarker(db, { dimension, driver, type, modelId, degraded: true, reason });
+      writeMarker(db, { ...(marker ?? { dimension, driver, type, modelId }), degraded: true, reason });
     } catch {
       // ledger_meta 不可写时仍返回降级状态；下一次调用会重新尝试。
     }
     return degradedStatus({ dimension, driver, type, modelId }, reason);
   }
 
-  const marker = readMarker(db);
   const hotExists = tableExists(db, VEC_INDEX_TABLE);
   const coldExists = tableExists(db, VEC_INDEX_COLD_TABLE);
   const matches =
     marker !== undefined &&
-    marker.degraded !== true &&
     marker.dimension === dimension &&
     marker.driver === driver &&
     marker.type === type &&
@@ -195,6 +203,22 @@ export function ensureVectorIndex(options: VectorIndexOptions): VectorIndexStatu
     hotExists &&
     coldExists;
   if (matches && !options.rebuild) {
+    try {
+      if (marker.degraded || getLedgerMeta(db, VECTOR_LIFECYCLE_DIRTY) === '1') {
+        db.transaction(() => {
+          reconcileVectorLifecycle(db, marker);
+          writeMarker(db, { dimension, driver, type, modelId, generation: marker.generation });
+        }).immediate();
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      try {
+        writeMarker(db, { ...marker, degraded: true, reason });
+      } catch {
+        // The open connection can still serve full-text queries.
+      }
+      return degradedStatus({ dimension, driver, type, modelId }, reason);
+    }
     return {
       available: true,
       driver,
@@ -207,6 +231,9 @@ export function ensureVectorIndex(options: VectorIndexOptions): VectorIndexStatu
   }
 
   try {
+    if (marker && hotExists && coldExists && getLedgerMeta(db, VECTOR_LIFECYCLE_DIRTY) === '1') {
+      db.transaction(() => reconcileVectorLifecycle(db, marker)).immediate();
+    }
     if (options.rebuild) {
       db.prepare('DELETE FROM atom_embeddings WHERE model_id = ? AND dim = ?').run(modelId, dimension);
     }
@@ -347,6 +374,17 @@ export function archiveAtomVector(
   db: Database,
   seq: number,
 ): { archived: boolean; removedHot: boolean; removedCold: boolean } {
+  try {
+    const marker = readMarker(db);
+    if (!marker?.degraded) return archiveVector(db, seq, marker?.modelId ?? '');
+  } catch (error) {
+    if (!missingVecModule(error)) throw error;
+  }
+  deferVectorLifecycle(db);
+  return { archived: false, removedHot: false, removedCold: false };
+}
+
+function archiveVector(db: Database, seq: number, modelId: string): ReturnType<typeof archiveAtomVector> {
   const hot = readVectorRow(db, VEC_INDEX_TABLE, seq);
   const cold = hot ? undefined : readVectorRow(db, VEC_INDEX_COLD_TABLE, seq);
   const found = hot ?? cold;
@@ -354,7 +392,6 @@ export function archiveAtomVector(
   let archived = false;
   if (found) {
     const embedding = Buffer.from(found.embedding);
-    const marker = readMarker(db);
     // 在线表恒为 float32：归档字节直接按 4 字节/维解释（不再按 marker.type 猜 int8）。
     const dim = Math.floor(embedding.byteLength / 4);
     if (dim > 0 && embedding.byteLength === dim * 4) {
@@ -366,7 +403,7 @@ export function archiveAtomVector(
            dim = excluded.dim,
            embedding = excluded.embedding,
            created_at = excluded.created_at`,
-      ).run(seq, marker?.modelId ?? '', dim, embedding, Date.now());
+      ).run(seq, modelId, dim, embedding, Date.now());
       archived = true;
     } else {
       console.warn('[vector] 归档向量字节长度不是 float32 的整数倍，已跳过归档', {
@@ -386,13 +423,27 @@ export function archiveAtomVector(
  * 仅在归档与当前热表的模型和向量格式兼容时恢复。
  */
 export function restoreAtomVector(db: Database, seq: number): boolean {
+  const marker = readMarker(db);
+  if (marker?.degraded) {
+    deferVectorLifecycle(db);
+    return false;
+  }
+  try {
+    return restoreVector(db, seq, marker);
+  } catch (error) {
+    if (!missingVecModule(error)) throw error;
+    deferVectorLifecycle(db);
+    return false;
+  }
+}
+
+function restoreVector(db: Database, seq: number, marker: VectorIndexMarker | undefined): boolean {
   if (!tableExists(db, VEC_INDEX_TABLE)) return false;
   const row = db
     .prepare('SELECT model_id, dim, embedding FROM atom_embeddings WHERE atom_seq = ?')
     .get(seq) as { model_id: string; dim: number; embedding: Uint8Array } | undefined;
   if (!row || row.embedding.byteLength === 0) return false;
-  const marker = readMarker(db);
-  if (!marker || marker.degraded === true || marker.type !== 'float'
+  if (!marker || marker.type !== 'float'
       || row.model_id !== marker.modelId || row.dim !== marker.dimension) {
     console.warn('[vector] 归档向量与当前热索引不兼容，已跳过恢复', {
       seq,
@@ -400,7 +451,6 @@ export function restoreAtomVector(db: Database, seq: number): boolean {
       currentModelId: marker?.modelId,
       archivedDim: row.dim,
       currentDim: marker?.dimension ?? null,
-      degraded: marker?.degraded === true,
     });
     return false;
   }
@@ -419,4 +469,20 @@ export function restoreAtomVector(db: Database, seq: number): boolean {
     `INSERT INTO ${VEC_INDEX_TABLE} (rowid, embedding) VALUES (CAST(? AS INTEGER), ?)`,
   ).run(seq, row.embedding);
   return true;
+}
+
+function reconcileVectorLifecycle(db: Database, marker: VectorIndexMarker): void {
+  // Mutations committed while vec0 was unavailable. Use the final ledger state so
+  // superseding and rolling back during the same outage does not drop a live vector.
+  const inactive = db.prepare<[], { seq: number }>(`SELECT a.seq FROM atoms a WHERE a.is_active = 0
+    AND (EXISTS (SELECT 1 FROM ${VEC_INDEX_TABLE} hot WHERE hot.rowid = a.seq)
+      OR EXISTS (SELECT 1 FROM ${VEC_INDEX_COLD_TABLE} cold WHERE cold.rowid = a.seq))`).all();
+  for (const { seq } of inactive) archiveVector(db, seq, marker.modelId);
+
+  const active = db.prepare<[number, string], { seq: number }>(`SELECT a.seq FROM atom_embeddings e JOIN atoms a ON a.seq = e.atom_seq
+    WHERE a.is_active = 1 AND (a.expires_at IS NULL OR a.expires_at > ?) AND e.model_id = ?
+      AND NOT EXISTS (SELECT 1 FROM ${VEC_INDEX_TABLE} hot WHERE hot.rowid = a.seq)
+      AND NOT EXISTS (SELECT 1 FROM ${VEC_INDEX_COLD_TABLE} cold WHERE cold.rowid = a.seq)`).all(Date.now(), marker.modelId);
+  for (const { seq } of active) restoreVector(db, seq, marker);
+  db.prepare('DELETE FROM ledger_meta WHERE key = ?').run(VECTOR_LIFECYCLE_DIRTY);
 }

@@ -65,6 +65,7 @@ export function createChatPriorityGate() {
         waiter.ready = true;
         admit();
       }, BACKGROUND_WAIT_MS);
+      timer.unref();
       signal?.addEventListener('abort', abort, { once: true });
       queued.add(waiter);
       admit();

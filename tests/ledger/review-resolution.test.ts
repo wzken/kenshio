@@ -156,10 +156,17 @@ describe('memory review and batch rollback', () => {
     const { db, ledger, api, resolve } = setup();
     try {
       const subjectKey = 'user:u1:coffee';
-      const fact = (id: string, content: string) => ledger.appendClaim({ id, scopeKey, visibility, subjectKey, content, meta: { sourceTrust: 'inbound_group' } });
-      const flavour = fact('flavour', 'Morning coffee with hazelnut');
+      const oldMedia = 'a'.repeat(64);
+      const newMedia = 'b'.repeat(64);
+      const oldSource = ledger.appendUtterance({ scopeKey, visibility, content: 'I take hazelnut in my coffee', mediaSha256: oldMedia });
+      const newSource = ledger.appendUtterance({ scopeKey, visibility, content: 'I take chocolate in my coffee', mediaSha256: newMedia });
+      const insertMedia = db.prepare(`INSERT INTO media_assets (sha256, ext, mime, bytes, role, scope_key, visibility, review_status, created_at)
+        VALUES (?, 'png', 'image/png', 64, 'pinned', ?, ?, 'approved', ?)`);
+      for (const sha of [oldMedia, newMedia]) insertMedia.run(sha, scopeKey, visibility, Date.now());
+      const fact = (id: string, content: string, sourceAtomIds?: string[]) => ledger.appendClaim({ id, scopeKey, visibility, subjectKey, content, sourceAtomIds, meta: { sourceTrust: 'inbound_group' } });
+      const flavour = fact('flavour', 'Morning coffee with hazelnut', [oldSource.id]);
       const time = fact('time', 'Coffee at six each morning');
-      const explicit = { scopeKey, visibility, subjectKey, content: 'Morning coffee with chocolate', targetAtomId: flavour.id };
+      const explicit = { scopeKey, visibility, subjectKey: ` ${subjectKey} `, content: 'Morning coffee with chocolate', targetAtomId: flavour.id, sourceAtomIds: [newSource.id] };
       expect(() => writeUntrustedClaim(db, { ...explicit, targetAtomId: 'missing' }, 'supersede')).toThrow('target not found');
       const proposed = writeUntrustedClaim(db, explicit, 'supersede');
       if (!proposed || !('reviewId' in proposed)) throw new Error('expected an explicit trust review');
@@ -170,6 +177,10 @@ describe('memory review and batch rollback', () => {
       expect((await resolve(proposed.reviewId, 'approve')).status).toBe(200);
       expect(ledger.getAtom(flavour.id)?.isActive).toBe(false);
       expect(ledger.getAtom(time.id)?.isActive).toBe(true);
+      expect(db.prepare("SELECT l.dst_id FROM links l JOIN atoms a ON a.id = l.src_id WHERE a.content = ? AND l.relation = 'DERIVED_FROM'")
+        .pluck().all(explicit.content)).toEqual([newSource.id]);
+      expect(db.prepare("SELECT media_sha256, json_extract(meta, '$.relatedMediaShas') AS related_media FROM atoms WHERE content = ?")
+        .get(explicit.content)).toEqual({ media_sha256: newMedia, related_media: JSON.stringify([newMedia]) });
 
       const ambiguous = writeUntrustedClaim(db, { scopeKey, visibility, subjectKey, content: 'Coffee mug is green' }, 'append');
       if (!ambiguous || !('reviewId' in ambiguous)) throw new Error('expected an ambiguous trust review');

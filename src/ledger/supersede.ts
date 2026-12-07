@@ -292,9 +292,14 @@ interface SupersedeOptions {
   reviewId?: string;
 }
 
-export function applySupersede(db: Database, input: SupersedeInput, options: SupersedeOptions = {}): SupersedeResult {
+export function applySupersede(db: Database, rawInput: SupersedeInput, options: SupersedeOptions = {}): SupersedeResult {
+  const input = { ...rawInput, subjectKey: rawInput.subjectKey.trim() };
   if (!input.content.trim()) throw new Error('SUPERSEDES content must not be empty');
-  if (!input.subjectKey.trim()) throw new Error('SUPERSEDES subjectKey must not be empty');
+  if (!input.subjectKey) throw new Error('SUPERSEDES subjectKey must not be empty');
+  const createdAt = input.createdAt ?? Date.now();
+  if (input.expiresAt !== undefined && (!Number.isSafeInteger(input.expiresAt) || input.expiresAt <= createdAt)) {
+    throw new Error('SUPERSEDES expiresAt must be a safe integer later than createdAt');
+  }
 
   if (String(input.scopeKey).startsWith('persona:')) {
     if (!PERSONA_SELF_SCOPE_RE.test(input.scopeKey) || !input.personaId || input.scopeKey !== `persona:${input.personaId}` || input.visibility !== 'public') {
@@ -308,7 +313,6 @@ export function applySupersede(db: Database, input: SupersedeInput, options: Sup
 
   const run = db.transaction((): SupersedeResult => {
     const anchors = extractClaimAnchors(input.content, input.anchors);
-    const createdAt = input.createdAt ?? Date.now();
     const claimId = input.newClaimId ?? `claim-${randomUUID()}`;
     if (input.targetAtomIds !== undefined && (input.targetAtomId !== undefined || input.targetAtomIds.length === 0 || new Set(input.targetAtomIds).size !== input.targetAtomIds.length)) {
       throw new Error('SUPERSEDES requires distinct explicit target IDs');

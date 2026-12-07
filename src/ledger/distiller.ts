@@ -317,8 +317,9 @@ function parseOutput(text: string): DistillOutput | undefined {
     if (!isRecord(item) || typeof item.content !== 'string' || typeof item.subjectKey !== 'string') {
       return undefined;
     }
-    if (!item.content.trim() || !item.subjectKey.trim()) return undefined;
-    if (item.subjectKey.trim().startsWith('episode:')) continue;
+    const subjectKey = item.subjectKey.trim();
+    if (!item.content.trim() || !subjectKey) return undefined;
+    if (subjectKey.startsWith('episode:')) continue;
     if (typeof item.ref !== 'string' || !/^new:[1-9]\d*$/.test(item.ref) || refs.has(item.ref)) return undefined;
     refs.add(item.ref);
     const category = typeof item.category === 'string' && DISTILL_CLAIM_CATEGORIES.has(item.category as DistillClaimCategory)
@@ -342,7 +343,7 @@ function parseOutput(text: string): DistillOutput | undefined {
     output.claims.push({
       ref: item.ref,
       content: item.content,
-      subjectKey: item.subjectKey,
+      subjectKey,
       category,
       ...(category === 'temporary' && typeof expiresAt === 'number' ? { expiresAt } : {}),
       ...(dueAt !== undefined ? { dueAt } : {}),

@@ -29,11 +29,18 @@ interface ProfileClaim {
 }
 
 const META = "CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END";
+const SOURCE_TRUST = `json_extract(${META}, '$.sourceTrust')`;
+const READABLE_SOURCE = `l.relation = 'DERIVED_FROM' AND l.scope_key = a.scope_key AND l.visibility = a.visibility
+  AND u.kind = 'utterance' AND length(trim(u.content)) > 0
+  AND u.scope_key = a.scope_key AND u.visibility = a.visibility AND u.persona_id IS a.persona_id`;
 const HIGH_TRUST = `a.kind = 'claim' AND a.is_active = 1 AND (a.expires_at IS NULL OR a.expires_at > ?)
-  AND json_extract(${META}, '$.sourceTrust') IN ('admin_explicit', 'inbound_private', 'inbound_group')
+  AND ${SOURCE_TRUST} IN ('admin_explicit', 'inbound_private', 'inbound_group')
   AND typeof(json_extract(${META}, '$.confidence')) IN ('real', 'integer')
   AND json_extract(${META}, '$.confidence') >= 0.8
-  AND ${eligibleReviewEvidenceSql('a')}`;
+  AND ${eligibleReviewEvidenceSql('a')}
+  AND (${SOURCE_TRUST} = 'admin_explicit' OR EXISTS (
+    SELECT 1 FROM links l JOIN atoms u ON u.id = l.dst_id WHERE l.src_id = a.id AND ${READABLE_SOURCE}
+  ))`;
 
 function blockKey(input: unknown): input is BlockKey {
   return typeof input === 'string' && Object.hasOwn(LABELS, input);
@@ -61,14 +68,11 @@ function profileDrafts(text: string, claimIds: ReadonlySet<string>) {
   return drafts;
 }
 
-interface ProfileSource { id: string; claimId: string }
-
-function profileSources(db: Database, claimIds: readonly string[]): ProfileSource[] {
-  return db.prepare<unknown[], ProfileSource>(
-    `SELECT DISTINCT u.id, l.src_id AS claimId FROM links l JOIN atoms u ON u.id = l.dst_id
-     WHERE l.relation = 'DERIVED_FROM' AND u.kind = 'utterance'
-       AND l.src_id IN (SELECT value FROM json_each(?)) ORDER BY u.id`,
-  ).all(JSON.stringify(claimIds));
+function profileSources(db: Database, claimIds: readonly string[]): string[] {
+  return db.prepare<unknown[], string>(
+    `SELECT DISTINCT u.id FROM links l JOIN atoms u ON u.id = l.dst_id JOIN atoms a ON a.id = l.src_id
+     WHERE ${READABLE_SOURCE} AND a.id IN (SELECT value FROM json_each(?)) ORDER BY u.id`,
+  ).pluck().all(JSON.stringify(claimIds));
 }
 
 export function approveCoreBlockReview(db: Database, review: MemoryReview, caller: PrivacyViewer, now: number): boolean {
@@ -77,12 +81,12 @@ export function approveCoreBlockReview(db: Database, review: MemoryReview, calle
     || !Array.isArray(claimIds) || claimIds.length === 0 || claimIds.length > CLAIM_LIMIT
     || !claimIds.every((id) => typeof id === 'string') || review.expectedRevision === null) return false;
   const referenced = new Set(claimIds);
-  const valid = db.prepare<unknown[], { id: string; trust: string }>(
-    `SELECT a.id, json_extract(${META}, '$.sourceTrust') AS trust FROM atoms a WHERE ${HIGH_TRUST}
+  const valid = db.prepare<unknown[], number>(
+    `SELECT count(*) FROM atoms a WHERE ${HIGH_TRUST}
       AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ?
       AND a.id IN (SELECT value FROM json_each(?))`,
-  ).all(now, review.scopeKey, review.visibility, review.personaId, JSON.stringify(claimIds));
-  if (valid.length !== referenced.size) return false;
+  ).pluck().get(now, review.scopeKey, review.visibility, review.personaId, JSON.stringify(claimIds));
+  if (valid !== referenced.size) return false;
   // Generated drafts also record uncited model inputs so later trust reviews invalidate tainted drafts.
   if (inputClaimIds !== undefined) {
     if (!Array.isArray(inputClaimIds) || inputClaimIds.length > CLAIM_LIMIT
@@ -93,10 +97,7 @@ export function approveCoreBlockReview(db: Database, review: MemoryReview, calle
     ).pluck().get(review.scopeKey, review.visibility, review.personaId, JSON.stringify(inputClaimIds));
     if (eligible !== inputClaimIds.length) return false;
   }
-  const evidence = profileSources(db, claimIds);
-  const supported = new Set(evidence.map(({ claimId }) => claimId));
-  if (valid.some(({ id, trust }) => trust !== 'admin_explicit' && !supported.has(id))) return false;
-  const sources = [...new Set(evidence.map(({ id }) => id))];
+  const sources = profileSources(db, claimIds);
   if (sources.length !== review.evidence.length || !sources.every((id) => review.evidence.includes(id))
     || !readReviewSources(db, review, caller, claimIds)) return false;
 
@@ -115,6 +116,7 @@ export function approveCoreBlockReview(db: Database, review: MemoryReview, calle
 interface ProfileOptions extends Pick<DistillerOptions, 'db' | 'llm' | 'model' | 'now' | 'signal'> {
   budget(): DistillBudgetSnapshot;
   recordUsage(at: number, usage: LlmUsage | undefined): number;
+  log?: { warn(message: string, error: unknown): void };
 }
 
 export function createProfileSynthesizer(options: ProfileOptions): () => Promise<number> {
@@ -184,7 +186,13 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
         ],
         ...(options.model ? { model: options.model } : {}),
         signal: deadline.signal,
-      })), deadline.signal).finally(deadline.dispose);
+      })), deadline.signal).catch((error: unknown) => {
+        signal?.throwIfAborted();
+        options.log?.warn(`核心块合成失败（${scopeKey}）`, error);
+        return undefined;
+      }).finally(deadline.dispose);
+      if (!response) continue;
+      signal?.throwIfAborted();
       options.recordUsage(now(), response.usage);
       const inputClaimIds = claims.map(({ id }) => id);
       const drafts = profileDrafts(response.text, new Set(inputClaimIds));
@@ -201,7 +209,7 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
           enqueueMemoryReview(db, {
             kind: 'core_block_proposal', scopeKey, personaId, visibility, dedupeKey: key,
             payload: { key, content, claimIds, inputClaimIds },
-            expectedRevision: previous?.revision ?? 0, evidence: profileSources(db, claimIds).map(({ id }) => id),
+            expectedRevision: previous?.revision ?? 0, evidence: profileSources(db, claimIds),
           }, at);
           count += 1;
         }

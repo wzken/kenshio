@@ -18,13 +18,15 @@ import type {
 import { quoteFtsTerms } from './fts-tokenizer.ts';
 import { buildFtsQuery, readVectorIndexMarker, segmentForFts } from './indexes.ts';
 import { calendarRecallClause, timeCandidateSeqs, withoutCalendarExpression } from './memory-time.ts';
+import { memoryMeta } from './source-trust.ts';
 import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
 import { claimMediaText } from './claim-media.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 
 const DAY_MS = 86_400_000;
 const MIN_AUTOMATIC_COSINE = 0.35;
-const MIN_GRAPH_RESERVE_STRENGTH = 0.35;
+// A unit-weight two-hop path through a degree-two intermediary reaches ~0.295.
+const MIN_GRAPH_RESERVE_STRENGTH = 0.25;
 const QUESTION_WORDS = new Set(['请问', '什么', '怎么', '如何', '多少', '哪', '哪里', '哪儿', '哪些', '哪个', '是否',
   '知道', '记得', '想起', '告诉', '一下', '一下子', '现在', '目前', '我的', '你的', '记忆',
   '为什么', '觉得', '这个', '那个', '情况', '样', '还', '我吗', '之前', '说的', '发生', '出', '出了', '事', '事情', '回事', '记录', '我们', '聊',
@@ -76,7 +78,7 @@ interface ScoredAtom {
 }
 
 function lexicalTokens(text: string): string[] {
-  return segmentForFts(text).split(' ').filter((token) => token && !QUESTION_WORDS.has(token));
+  return segmentForFts(withoutCalendarExpression(text)).split(' ').filter((token) => token && !QUESTION_WORDS.has(token));
 }
 
 function scoreMultiplier(entry: ScoredAtom, now: number): number {
@@ -170,9 +172,20 @@ function clipRecallLine(line: string, budget: number): string {
 }
 
 export function packRecallHits(ranked: readonly RecallHit[], limit: number, budget: number, reserve?: RecallHit) {
-  const reserved = limit >= 6 ? reserve : undefined;
+  const hasDirectPath = (hit: RecallHit) => hit.paths.some((path) => path !== 'graph');
+  const reserveCandidate = limit >= 6 ? reserve : undefined;
+  const direct = reserveCandidate && ranked.find((hit) => hasDirectPath(hit) && minimumRecallLineLength(hit) <= budget);
+  const graphMinimum = reserve ? minimumRecallLineLength(reserve) : Infinity;
+  const directMinimum = direct ? minimumRecallLineLength(direct) + 1 : 0;
+  const reserved = graphMinimum + directMinimum <= budget ? reserveCandidate : undefined;
+  const graphBudget = reserved ? Math.min(
+    recallLine(reserved).length,
+    Math.max(graphMinimum, Math.floor(budget / 6)),
+    budget - directMinimum,
+  ) : 0;
+  const slots = limit - (reserved ? 1 : 0);
   const selected = new Map<string, string>();
-  let remaining = budget;
+  let remaining = budget - graphBudget - (reserved ? 1 : 0);
   let truncated = false;
 
   function select(hit: RecallHit, maxLength: number): void {
@@ -184,33 +197,18 @@ export function packRecallHits(ranked: readonly RecallHit[], limit: number, budg
     truncated ||= line.length < fullLine.length;
   }
 
-  if (reserved) {
-    const direct = ranked.find((hit) => hit.paths.some((path) => path !== 'graph') && minimumRecallLineLength(hit) <= budget);
-    if (direct) {
-      const directMin = minimumRecallLineLength(direct);
-      const graphMin = minimumRecallLineLength(reserved);
-      const available = budget - 1;
-      if (directMin + graphMin <= available) {
-        // Share a tight budget between both lines. A shorter line leaves its share for the other.
-        const directShare = Math.max(directMin, Math.min(recallLine(direct).length, Math.ceil(available / 2)));
-        const graphLength = Math.min(recallLine(reserved).length, Math.max(graphMin, available - directShare));
-        select(direct, available - graphLength);
-        select(reserved, remaining - 1);
-      } else {
-        select(direct, remaining);
-      }
-    } else {
-      select(reserved, remaining);
-    }
-  }
-
+  if (direct) select(direct, remaining);
   const candidates = reserved && !ranked.some((hit) => hit.atomId === reserved.atomId) ? [...ranked, reserved] : ranked;
-  for (const hit of candidates) {
-    if (selected.size >= limit) break;
-    if (selected.has(hit.atomId)) continue;
+  const packingOrder = reserved
+    ? [...ranked.filter(hasDirectPath), ...ranked.filter((hit) => !hasDirectPath(hit))]
+    : ranked;
+  for (const hit of packingOrder) {
+    if (selected.size >= slots) break;
+    if (hit.atomId === reserved?.atomId || selected.has(hit.atomId)) continue;
     const available = remaining - (selected.size > 0 ? 1 : 0);
     if (selected.size === 0 || recallLine(hit).length <= available) select(hit, available);
   }
+  if (reserved) select(reserved, remaining + graphBudget + (selected.size === 0 ? 1 : 0));
 
   const hits: RecallHit[] = [];
   const lines: string[] = [];
@@ -533,7 +531,8 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       const next = new Map<string, { seq: number; strength: number }>();
       for (const row of rows) {
         const parent = frontier.get(row.src_id) ?? frontier.get(row.dst_id) ?? 0;
-        const damping = 1 / (1 + Math.log1p(degreeById.get(row.id) ?? 0));
+        const degree = Math.max(1, degreeById.get(row.id) ?? 0);
+        const damping = 1 / (1 + Math.log(degree));
         const strength = parent * Math.min(1, row.weight) * damping * (hop === 0 ? 1 : 0.5);
         if (strength > (next.get(row.id)?.strength ?? 0)) next.set(row.id, { seq: row.seq, strength });
       }
@@ -576,7 +575,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
         vectorSeqs('vec_atoms_hot', embedding, 8, clause, MIN_AUTOMATIC_COSINE),
         vectorSeqs('vec_atoms_cold', embedding, 8, clause, MIN_AUTOMATIC_COSINE),
       ];
-      for (const seqs of [ftsSeqs(clause, buildFtsQuery(text), 8), ...vectorLists]) {
+      for (const seqs of [ftsSeqs(clause, quoteFtsTerms(lexicalTokens(text).join(' ')), 8), ...vectorLists]) {
         seqs.forEach((seq, index) => scores.set(seq, (scores.get(seq) ?? 0) + 1 / (rrfK + index + 1)));
       }
       const seqs = [...scores].sort((a, b) => b[1] - a[1] || b[0] - a[0]).slice(0, 4).map(([seq]) => seq);
@@ -598,7 +597,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       const timezone = typeof options.timezone === 'function' ? options.timezone() : options.timezone;
       const timeStarted = performance.now();
       const calendar = calendarRecallClause(query.text, viewer.now, timezone);
-      const dateFilter = query.automatic ? calendar : undefined;
+      const dateFilter = query.automatic && calendar?.constrainRecall ? calendar : undefined;
       const calendarMs = performance.now() - timeStarted;
       const baseClause: PrivacyClause = {
         sql: `(${privacyClause.sql}) AND (a.expires_at IS NULL OR a.expires_at > ?)
@@ -618,7 +617,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       };
       const paths: PathResult[] = [];
 
-      const searchText = query.automatic ? lexicalTokens(withoutCalendarExpression(query.text)).join(' ') : query.text;
+      const searchText = query.automatic ? lexicalTokens(query.text).join(' ') : query.text;
       const ftsMatch = query.automatic
         ? quoteFtsTerms([searchText, ...expansion.aliases.map(segmentForFts)].join(' '))
         : buildFtsQuery([query.text, ...expansion.aliases].join(' '));
@@ -713,7 +712,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       // 同作者冲突/过时事实消解：较新的改口让旧事实退出本轮召回。
       const byAuthor = new Map<string, Array<{ seq: number; content: string }>>();
       for (const [seq, entry] of ordered) {
-        if (!entry.row.author_id) continue;
+        if (!entry.row.author_id || entry.row.kind !== 'utterance' || memoryMeta(entry.row.meta).origin !== 'inbound') continue;
         const authorKey = `${entry.row.scope_key}:${entry.row.author_id}`;
         const list = byAuthor.get(authorKey) ?? [];
         list.push({ seq, content: entry.row.content });

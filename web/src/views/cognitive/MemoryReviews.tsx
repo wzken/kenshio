@@ -58,7 +58,10 @@ export function MemoryReviews({ scopeKey, onApproved }: { scopeKey: string; onAp
         {!loading && !error && items.length === 0 && <p>当前分区暂无待审核记忆。</p>}
         {items.map((item) => (
           <article key={item.id} className="space-y-3 rounded-lg border border-current/15 p-3">
-            <h3 className="font-medium">{KIND_LABELS[item.kind]}</h3>
+            <h3 className="font-medium">
+              {KIND_LABELS[item.kind]}
+              {item.blockKey && <code className="ml-2 break-all text-xs">{item.blockKey}</code>}
+            </h3>
             {item.previous.length > 0 && (
               <div>
                 <p className="text-xs opacity-70">原有记忆</p>

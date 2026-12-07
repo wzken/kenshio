@@ -235,6 +235,19 @@ describe('ENGINE-04 内核常驻工具', () => {
     ).toMatchObject({ c: 1 });
   });
 
+  it('records tool provenance and search anchors when the chat sender is an administrator', async () => {
+    const { registry, db } = open({ auth: { isAdmin: () => true } });
+    for (const args of [{ content: '日常偏好乌龙茶', subjectKey: 'drink' }, { content: '周末准备出游' }]) {
+      expect((await registry.execute('memory_save', args, callContext())).ok).toBe(true);
+    }
+    const rows = db.prepare(`SELECT kind, anchors, json_extract(meta, '$.origin') AS origin,
+      json_extract(meta, '$.sourceTrust') AS trust FROM atoms ORDER BY seq`).all();
+    expect(rows).toEqual([
+      { kind: 'claim', anchors: expect.stringMatching(/\S/u), origin: 'tool_memory_save', trust: 'model_or_third_party' },
+      { kind: 'utterance', anchors: '', origin: 'tool_memory_save', trust: 'model_or_third_party' },
+    ]);
+  });
+
   it('ENGINE-04: PrivacyWall/scope/adminOnly 在 preExecute 之前执行且不可绕过', async () => {
     const preExecute = vi.fn(() => ({ kind: 'allow' as const }));
     const { registry } = open({

@@ -20,7 +20,7 @@ it('keeps a third-party conflict and its raw evidence out of the next submitted 
     const first = await sendAndRead('own-statement', firstText, 'u1', 'Alice');
     expect(JSON.parse(first.meta)).toMatchObject({ origin: 'inbound' });
     const draft = (content: string, seq: number) => JSON.stringify({ claims: [{
-      ref: 'new:1', content, subjectKey, confidence: 0.95, category: 'preference', sourceSeqs: [seq],
+      ref: 'new:1', content, subjectKey: ` ${subjectKey} `, confidence: 0.95, category: 'preference', sourceSeqs: [seq],
     }] });
     h.llm.controller.reply = draft(firstText, first.seq);
     expect(await distiller.distill(scopeKey)).toMatchObject({ claims: 1 });

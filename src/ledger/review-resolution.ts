@@ -34,9 +34,14 @@ function normalizedFact(content: string): string {
 }
 
 /** Weak claims with a divergent value under a trusted subject must remain outside the ledger until review. */
-export function writeUntrustedClaim(db: Database, input: SupersedeInput, mode: 'append' | 'supersede'): { atomId: string } | { reviewId: string } | undefined {
+export function writeUntrustedClaim(db: Database, rawInput: SupersedeInput, mode: 'append' | 'supersede'): { atomId: string } | { reviewId: string } | undefined {
+  const input = { ...rawInput, subjectKey: rawInput.subjectKey.trim() };
+  if (!input.subjectKey) throw new Error('Claim subjectKey must not be empty');
   return db.transaction(() => {
     const now = input.createdAt ?? Date.now();
+    if (input.expiresAt !== undefined && (!Number.isSafeInteger(input.expiresAt) || input.expiresAt <= now)) {
+      throw new Error('Claim expiresAt must be a safe integer later than createdAt');
+    }
     if (sourceTrustRank(input.meta?.sourceTrust) <= 2) {
       if (input.targetAtomIds) throw new Error('Untrusted claims require a single explicit replacement target');
       const target = input.targetAtomId === undefined ? undefined : explicitSupersedeTarget(db, input, input.targetAtomId, now);
@@ -83,6 +88,7 @@ export function memoryReviewCard(db: Database, review: MemoryReview, caller: Pri
     const { key, content, claimIds } = review.payload;
     const current = typeof key === 'string' ? coreBlockStore(db).get(review.scopeKey, key, review.personaId ?? undefined) : undefined;
     return { id: review.id, kind: review.kind, status: review.status, createdAt: review.createdAt, resolvedAt: review.resolvedAt,
+      blockKey: typeof key === 'string' ? key : undefined,
       content: typeof content === 'string' ? content : '',
       previous: current?.visibility === review.visibility ? [{ id: current.key, content: current.content, willReplace: true }] : [],
       evidence: readReviewSources(db, review, caller, stringArray(claimIds) ?? []) ?? [], proposedEvidence: [] };
@@ -105,7 +111,7 @@ export function memoryReviewCard(db: Database, review: MemoryReview, caller: Pri
 function approveClaimReview(db: Database, review: MemoryReview, caller: PrivacyViewer, now: number): boolean {
   const { content, subjectKey, expiresAt, reason, meta } = review.payload;
   if (typeof content !== 'string' || !content.trim() || typeof subjectKey !== 'string' || !subjectKey.trim()) return false;
-  if (expiresAt !== undefined && (typeof expiresAt !== 'number' || expiresAt <= now)) return false;
+  if (expiresAt !== undefined && (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt <= now)) return false;
   const targetIds = stringArray(review.payload.targetAtomIds);
   const targets = activeTargets(db, review, stringArray(review.payload.comparedAtomIds) ?? targetIds, now);
   if (!targetIds || new Set(targetIds).size !== targetIds.length) return false;
@@ -116,10 +122,15 @@ function approveClaimReview(db: Database, review: MemoryReview, caller: PrivacyV
   if (!sources) return false;
   const cross = review.kind === 'cross_subject_merge';
   const safeMeta = meta && typeof meta === 'object' && !Array.isArray(meta) ? meta as Record<string, unknown> : {};
-  const reconciled = safeMeta.reconciled === 'duplicate' || safeMeta.reconciled === 'contradiction';
+  const contradiction = safeMeta.reconciled === 'contradiction';
+  const duplicate = cross || safeMeta.reconciled === 'duplicate';
   const proposed = readScopedUtterances(db, review, caller, stringArray(review.payload.proposedSourceIds) ?? []);
   if (!proposed) return false;
-  if (cross || reconciled) {
+  let sourceAtomIds = proposed.map(({ id }) => id);
+  if (duplicate || contradiction) {
+    const linked = db.prepare(`SELECT 1 FROM links WHERE relation = 'DERIVED_FROM'
+      AND src_id = ? AND dst_id = ? AND scope_key = ? AND visibility = ?`);
+    const supports = (targetId: string, sourceId: string) => linked.get(targetId, sourceId, review.scopeKey, review.visibility);
     const checkedIds = [...new Set([...targetIds, ...[...sources, ...proposed].map(({ id }) => id)])];
     const quarantined = db.prepare(`SELECT 1 FROM atoms a WHERE a.id IN (SELECT value FROM json_each(?))
       AND NOT (${eligibleReviewEvidenceSql('a', '?')}) LIMIT 1`).get(JSON.stringify(checkedIds), review.id);
@@ -127,15 +138,23 @@ function approveClaimReview(db: Database, review: MemoryReview, caller: PrivacyV
         cross !== targets.some((target) => target.subject_key !== subjectKey) ||
         !targets.some((target) => target.subject_key === subjectKey && target.content === content) ||
         quarantined ||
-        targets.some((target) => !sources.some(({ id }) => db.prepare(`SELECT 1 FROM links
-          WHERE relation = 'DERIVED_FROM' AND src_id = ? AND dst_id = ? AND scope_key = ? AND visibility = ?`)
-          .get(target.id, id, review.scopeKey, review.visibility)))) return false;
+        targets.some((target) => !sources.some(({ id }) => supports(target.id, id)))) return false;
+    if (duplicate) {
+      sourceAtomIds = sources.map(({ id }) => id);
+    } else {
+      const winner = targets.find((target) => target.id === review.payload.winnerId
+        && target.subject_key === subjectKey && target.content === content);
+      const cited = stringArray(review.payload.citedSourceIds);
+      const evidenceIds = new Set(sources.map(({ id }) => id));
+      if (!winner || !cited?.length || cited.some((id) => !evidenceIds.has(id) || !supports(winner.id, id))) return false;
+      sourceAtomIds = cited;
+    }
   } else if (targetIds.length > 1 || targets.some((target) => target.subject_key !== subjectKey)) return false;
   applySupersede(db, {
     scopeKey: review.scopeKey, visibility: review.visibility, personaId: review.personaId ?? undefined,
     content, subjectKey, expiresAt, anchors: stringArray(review.payload.anchors), createdAt: now,
     targetAtomIds: targetIds.length > 0 ? targetIds : undefined,
-    sourceAtomIds: [...new Set((targetIds.length ? [...sources, ...proposed] : proposed).map(({ id }) => id))],
+    sourceAtomIds: [...new Set(sourceAtomIds)],
     evidence: typeof reason === 'string' ? reason : 'Approved in Studio',
     meta: { ...safeMeta, sourceTrust: 'admin_explicit', reviewId: review.id },
   }, { match: 'explicit', ...(cross ? { allowCrossSubject: true, reviewId: review.id } : {}) });

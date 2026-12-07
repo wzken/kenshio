@@ -656,9 +656,11 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
           if (link.relation !== 'SUPERSEDES') return error(400, 'only SUPERSEDES links can be rolled back');
           if (link.scope_key !== scopeKey) return error(403, 'link is not in this scope');
           const viewer = viewerFor(scopeKey as ScopeKey);
+          const personaId = text(request.body?.personaId ?? request.query?.personaId).trim();
+          const context = personaId ? { personaContext: { personaId, memoryMode: 'persona' as const } } : undefined;
           const source = cognitive.getAtom(link.src_id);
           const target = cognitive.getAtom(link.dst_id);
-          if (!source || !target || !privacy.canRead(viewer, source) || !privacy.canRead(viewer, target)) {
+          if (!source || !target || !privacy.canRead(viewer, source, context) || !privacy.canRead(viewer, target, context)) {
             return error(403, 'link is not visible in this scope');
           }
           try {

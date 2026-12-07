@@ -81,12 +81,38 @@ describe('offline reconciliation', () => {
     expect(automatic('source')).not.toContain('utter-second');
     expect(db.prepare("SELECT is_active FROM atoms WHERE id = 'second'").pluck().get()).toBe(1);
     expect(resolveMemoryReview(db, { id: review.id, caller, personaId: null, action, now })).toBe(action === 'approve' ? 'approved' : 'rejected');
+    if (action === 'approve') {
+      expect(db.prepare("SELECT dst_id FROM links WHERE relation = 'DERIVED_FROM' AND src_id NOT IN ('first', 'second')").pluck().all()).toEqual(['utter-second']);
+    }
     if (action === 'reject') {
       expect(automatic('usual tea')).not.toContain('second');
       expect(await reconcile()).toBe(0);
       expect(chat).toHaveBeenCalledTimes(1);
       expect(db.prepare('SELECT COUNT(*) FROM memory_review_queue').pluck().get()).toBe(1);
     }
+  });
+
+  it.each([false, true])('skips pending and rejected duplicate pairs across sweeps (cross-subject: %s)', async (cross) => {
+    db = cross ? openVectorLedgerDb() : openLedgerDb();
+    const scopeKey = 'qq:group:100';
+    const first = seed(db, 'first', { scopeKey, id: 'first', subjectKey: 'user:u1:drink' });
+    const second = seed(db, 'second', { scopeKey, id: 'second', subjectKey: cross ? 'user:u1:tea' : 'user:u1:drink' });
+    db.prepare("UPDATE atoms SET meta = ? WHERE id = 'first'").run(JSON.stringify({ sourceTrust: 'inbound_group' }));
+    if (cross) {
+      setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, type: 'float', modelId: 'embedding-model' }));
+      insertVector(db, 'vec_atoms_hot', first, [1, 0, 0, 0]);
+      insertVector(db, 'vec_atoms_cold', second, [1, 0, 0, 0]);
+    }
+    const chat = vi.fn(async () => answer());
+    const reconcile = writer(db, chat);
+    expect(await reconcile()).toBe(0);
+    expect(await reconcile()).toBe(0);
+    const row = db.prepare<[], { id: string }>('SELECT id FROM memory_review_queue').get()!;
+    expect(resolveMemoryReview(db, { id: row.id, caller: { scopeKey, network: 'qq', chatType: 'group' },
+      personaId: null, action: 'reject', now })).toBe('rejected');
+    expect(await reconcile()).toBe(0);
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(db.prepare('SELECT status FROM memory_review_queue').pluck().all()).toEqual(['rejected']);
   });
 
   it.each(['trust_conflict', 'cross_subject_merge'] as const)('stales a %s merge when its evidence is quarantined after enqueue', async (kind) => {
@@ -155,19 +181,56 @@ describe('offline reconciliation', () => {
     expect(db.prepare("SELECT COUNT(*) AS n FROM links WHERE relation='SUPERSEDES'").get()).toEqual({ n: 0 });
   });
 
+  it('continues after provider rejection and timeout, and retries both pairs on the next sweep', async () => {
+    db = openLedgerDb();
+    const scopeKeys = ['qq:group:100', 'qq:group:200', 'qq:group:300'] as const;
+    for (const [index, scopeKey] of scopeKeys.entries()) {
+      seed(db, `first-${index}`, { id: `first-${index}`, scopeKey });
+      seed(db, `second-${index}`, { id: `second-${index}`, scopeKey });
+    }
+    const succeeded = (index: number): ChatResult => ({ text: JSON.stringify({ decision: 'duplicate', winnerId: `second-${index}`,
+      sourceIds: [`utter-first-${index}`, `utter-second-${index}`], reason: 'The sources agree.' }) });
+    let timedOutSignal: AbortSignal | undefined;
+    const chat = vi.fn(async ({ sessionId }: ChatRequest) => succeeded(scopeKeys.findIndex((scopeKey) => sessionId?.endsWith(scopeKey))));
+    chat.mockRejectedValueOnce(new Error('provider unavailable'));
+    chat.mockImplementationOnce(({ signal }) => {
+      timedOutSignal = signal;
+      return new Promise(() => {});
+    });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.useFakeTimers();
+    try {
+      const reconcile = writer(db, chat);
+      const firstSweep = reconcile();
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(chat).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(firstSweep).resolves.toBe(1);
+      expect(timedOutSignal?.aborted).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(2);
+      expect(chat.mock.calls.map(([request]) => request.sessionId)).toEqual(scopeKeys.map((scopeKey) => `reconciliation:${scopeKey}`));
+      await expect(reconcile()).resolves.toBe(2);
+      expect(chat).toHaveBeenCalledTimes(5);
+    } finally {
+      vi.useRealTimers();
+      warn.mockRestore();
+    }
+  });
+
   it('uses same-model vectors only for candidate discovery and requires an explicit contradiction decision', async () => {
     db = openVectorLedgerDb();
     const first = seed(db, 'first', { id: 'first', content: 'prefers tea' });
     const second = seed(db, 'second', { id: 'second', content: 'prefers coffee' });
     insertVector(db, 'vec_atoms_hot', first, [1, 0, 0, 0]);
     insertVector(db, 'vec_atoms_cold', second, [1, 0, 0, 0]);
-    const chat = vi.fn(async () => answer('contradiction', ['utter-second']));
+    const chat = vi.fn(async () => answer('contradiction', ['utter-second', 'utter-first']));
     expect(await writer(db, chat)()).toBe(0);
     expect(chat).not.toHaveBeenCalled();
     setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, type: 'float', modelId: 'embedding-model' }));
     expect(await writer(db, chat)()).toBe(1);
     expect(chat).toHaveBeenCalledTimes(1);
     expect(db.prepare("SELECT content FROM atoms WHERE kind='claim' AND is_active=1").all()).toEqual([{ content: 'prefers coffee' }]);
+    expect(db.prepare("SELECT dst_id FROM links WHERE relation = 'DERIVED_FROM' AND src_id NOT IN ('first', 'second')").pluck().all()).toEqual(['utter-second']);
   });
 
   it.each(['duplicate', 'contradiction'] as const)('finds an older cross-key neighbor past 32 distractors and handles %s adjudication', async (decision) => {

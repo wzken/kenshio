@@ -160,6 +160,36 @@ describe('memory-recall lifecycle', () => {
     expect(tight.text.length).toBeLessThanOrEqual(9);
   });
 
+  it('reserves the graph neighbor preferred by the remote reranker', async () => {
+    const { ctx, db } = await setup();
+    for (let index = 0; index < 6; index += 1) {
+      const content = `望远镜 evidence-${index}`;
+      const seq = seedAtom(db, { id: `direct-${index}`, content });
+      indexAtomFts(db, { seq, content });
+    }
+    const link = db.prepare(`INSERT INTO links (src_id, dst_id, relation, scope_key, visibility, weight, created_at)
+      VALUES ('direct-0', ?, 'RELATES', 'qq:group:100', 'group_shared', ?, ?)`);
+    seedAtom(db, { id: 'local', content: 'local neighbor' });
+    seedAtom(db, { id: 'remote', content: 'remote neighbor' });
+    link.run('local', 1, Date.now());
+    link.run('remote', 0.8, Date.now());
+    vi.stubGlobal('fetch', vi.fn(async (_input: string, init: RequestInit) => {
+      const { documents } = JSON.parse(String(init.body)) as { documents: string[] };
+      return Response.json({ results: documents.map((text, index) => ({
+        index, relevance_score: text.includes('evidence') ? 1 : text.includes('remote') ? 0.9 : 0.1,
+      })) });
+    }));
+    await ctx.plugin(memoryRecall, { rerankEnabled: true, rerankBaseUrl: 'https://93.184.216.34/rerank', rerankApiKey: 'test-key' });
+    const query: RecallQuery = { scopeKey: 'qq:group:100', viewer: { scopeKey: 'qq:group:100', chatType: 'group', network: 'qq' },
+      text: '望远镜', limit: 6 };
+    const local = ctx.recall.recall(query).hits.filter(({ paths }) => paths.length === 1 && paths[0] === 'graph');
+    expect(local.map(({ atomId }) => atomId)).toEqual(['local']);
+    const result = await ctx.recall.recallAsync!(query, new AbortController().signal);
+    expect(result.hits).toHaveLength(6);
+    expect(result.hits.slice(0, 5).every(({ atomId }) => atomId.startsWith('direct-'))).toBe(true);
+    expect(result.hits.at(-1)?.atomId).toBe('remote');
+  });
+
   it('requires opt-in and sends only visible bounded candidates, reranking before the final limit', async () => {
     const { ctx, db } = await setup();
     for (const [id, text, scopeKey] of [

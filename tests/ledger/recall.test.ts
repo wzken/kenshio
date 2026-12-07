@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Database } from 'better-sqlite3';
 import type { PrivacyViewer, RecallPath } from '../../src/contracts.ts';
-import { createRecallService, packRecallHits } from '../../src/ledger/recall.ts';
+import { createRecallService, isGraphReserve, packRecallHits } from '../../src/ledger/recall.ts';
 import { createPrivacyWall } from '../../src/ledger/privacy.ts';
 import { indexAtomFts } from '../../src/ledger/indexes.ts';
 import { insertVector, openVectorLedgerDb, seedAtom } from './ledger-test-utils.ts';
@@ -52,6 +52,27 @@ it('ignores leading whitespace when packing recall lines and skips empty hits', 
   });
 });
 
+it('gives direct matches prompt space before expanding an oversized graph reserve', () => {
+  const direct = Array.from({ length: 5 }, (_, index) => ({
+    atomId: `direct-${index}`, seq: index + 1, content: `Evidence ${index} ${'x'.repeat(86)}`,
+    scopeKey: SCOPE, visibility: 'group_shared', paths: ['fts'], score: 1,
+  } as const));
+  const graph = { ...direct[0]!, atomId: 'graph', seq: 6, content: 'Graph', enrichedText: 'x'.repeat(1900), paths: ['graph'] } as const;
+  expect(packRecallHits([...direct, graph], 5, 2000, graph).hits).toEqual(direct);
+  const ranked = [graph, ...direct];
+  expect(packRecallHits(ranked, 5, 4000, graph).hits).toEqual(ranked.slice(0, 5));
+  const packed = packRecallHits(ranked, 6, 2000, graph);
+  expect(packed.hits).toEqual(ranked);
+  for (const hit of direct) expect(packed.text).toContain(`[${hit.seq}] ${hit.content}`);
+  expect(packed.text).toHaveLength(2000);
+  expect(packed.truncated).toBe(true);
+  for (let budget = 5; budget <= 2000; budget += 1) {
+    const result = packRecallHits(ranked, 6, budget, graph);
+    expect(result.hits).toContain(direct[0]);
+    expect(result.text.length).toBeLessThanOrEqual(budget);
+  }
+});
+
 describe('WM-03 本地四路同源召回', () => {
   const cleanups: Array<() => void> = [];
   afterEach(() => {
@@ -73,6 +94,7 @@ describe('WM-03 本地四路同源召回', () => {
       visibility?: 'public' | 'group_shared' | 'private';
       authorId?: string;
       createdAt?: number;
+      meta?: Record<string, unknown>;
     } = {},
   ): number {
     const seq = seedAtom(db, {
@@ -82,6 +104,7 @@ describe('WM-03 本地四路同源召回', () => {
       visibility: extra.visibility ?? 'group_shared',
       ...(extra.authorId ? { authorId: extra.authorId } : {}),
       ...(extra.createdAt ? { createdAt: extra.createdAt } : {}),
+      meta: extra.meta ?? { origin: 'inbound' },
     });
     indexAtomFts(db, { seq, content });
     return seq;
@@ -118,7 +141,9 @@ describe('WM-03 本地四路同源召回', () => {
     expect(find('cold-leaf')?.paths).toEqual(['graph']);
     expect(find('hub')?.graphStrength).toBeLessThan(find('hot-leaf')!.graphStrength!);
     expect(recall.recall({ ...query, limit: 6 }).hits.some((hit) => hit.paths.length === 1 && hit.paths[0] === 'graph')).toBe(true);
-    expect(recall.recall({ ...query, limit: 5 }).hits.some((hit) => hit.paths.length === 1 && hit.paths[0] === 'graph')).toBe(false);
+    const withoutReserve = recall.recall({ ...query, limit: 5 });
+    expect(withoutReserve.hits).toHaveLength(5);
+    expect(withoutReserve.hits[0]?.paths.some((path) => path !== 'graph')).toBe(true);
   });
 
   it('WM-03: FTS 路命中并返回完整五路 recallDebug 漏斗', () => {
@@ -195,6 +220,20 @@ describe('WM-03 本地四路同源召回', () => {
     expect(ids).toEqual(['root', 'strong', 'second', 'weak']);
     expect(result.hits.find((hit) => hit.atomId === 'second')?.paths).toEqual(['graph']);
     expect(recall.recall(query).hits).toEqual(result.hits);
+  });
+
+  it('lets a strong two-hop leaf through a degree-two intermediary qualify for the graph reserve', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'path-start', '登山装备', { createdAt: NOW });
+    seedAtom(db, { id: 'path-middle', createdAt: NOW });
+    seedAtom(db, { id: 'path-leaf', createdAt: NOW });
+    const link = db.prepare(`INSERT INTO links (src_id, dst_id, relation, scope_key, visibility, weight, created_at)
+      VALUES (?, ?, 'RELATES', ?, 'group_shared', 1, ?)`);
+    link.run('path-start', 'path-middle', SCOPE, NOW);
+    link.run('path-middle', 'path-leaf', SCOPE, NOW);
+    const leaf = recall.recall({ scopeKey: SCOPE, viewer: groupViewer(), text: '登山' }).hits.find(({ atomId }) => atomId === 'path-leaf');
+    expect(leaf?.graphStrength).toBeCloseTo(0.5 / (1 + Math.log(2)), 8);
+    expect(leaf && isGraphReserve(leaf)).toBe(true);
   });
 
   it('P3: temporal eligibility precedes FTS, vector and alias candidate counting', () => {
@@ -398,6 +437,30 @@ describe('WM-03 本地四路同源召回', () => {
     expect(ids).toContain('stale-new');
     expect(ids).toContain('keep-me');
     expect(ids).not.toContain('stale-old');
+  });
+
+  it('keeps inbound evidence when a tool utterance imitates a correction by the same author', () => {
+    const { db, recall } = setup();
+    seedIndexed(db, 'confirmed', '用户的通勤路线走东门。', { authorId: 'u1' });
+    seedIndexed(db, 'tool', '用户的通勤路线改成走西门。', { authorId: 'u1', meta: { origin: 'tool_memory_save' } });
+    const query = { scopeKey: SCOPE, viewer: groupViewer(), text: '通勤路线' } as const;
+    for (const automatic of [undefined, { inboundAtomIds: [] }]) {
+      expect(recall.recall({ ...query, automatic }).hits.map(({ atomId }) => atomId)).toContain('confirmed');
+    }
+  });
+
+  it('uses topical FTS terms for persona experience matches', () => {
+    const { db, recall } = setup();
+    const scopeKey = 'persona:photo';
+    const seed = (id: string, content: string) => {
+      const seq = seedAtom(db, { id, content, scopeKey, personaId: 'photo', kind: 'claim', subjectKey: id, visibility: 'public' });
+      indexAtomFts(db, { seq, content });
+    };
+    seed('unrelated', '记得今天看到很美的日出。');
+    seed('relevant', '望远镜很适合观测。');
+    const query = { scopeKey: SCOPE, viewer: groupViewer(), embedding: new Float32Array([1, 0, 0, 0]) } as const;
+    expect(recall.recallPersonaSelf?.('photo', { ...query, text: '今天记得什么？' })).toEqual([]);
+    expect(recall.recallPersonaSelf?.('photo', { ...query, text: '今天还记得望远镜吗？' })?.map(({ id }) => id)).toEqual(['relevant']);
   });
 
   it('WM-03: 跨作者的相似表述不触发冲突删除（隐私边界优先）', () => {

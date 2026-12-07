@@ -105,6 +105,9 @@ describe('P4 真实回合记忆验收', () => {
     expect(await turn(2)).toEqual(before);
 
     const api = createCognitiveApi({ db: h.db, cognitive: h.ctx.cognitive });
+    const pending = await api.handle({ method: 'GET', path: '/api/cognitive/reviews', query: { scopeKey } });
+    expect(pending.status).toBe(200);
+    expect(pending.body).toMatchObject({ reviews: [{ id: review.id, kind: 'core_block_proposal', blockKey: key }] });
     const approval = await api.handle({
       method: 'POST', path: `/api/cognitive/reviews/${review.id}/resolve`, body: { scopeKey, action: 'approve' },
     });

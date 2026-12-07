@@ -230,6 +230,25 @@ describe('STUDIO-02 Space Lens 图数据契约', () => {
     expect((db.prepare('SELECT is_active FROM atoms WHERE id = ?').get('claim-1') as { is_active: number }).is_active).toBe(1);
   });
 
+  it('requires the matching scope and persona for single-link rollback', async () => {
+    const { db, api } = setup();
+    const subjectKey = 'drink';
+    const personaId = 'alpha';
+    const old = seedAtom(db, { id: 'persona-old', kind: 'claim', scopeKey: SCOPE, personaId, subjectKey, content: '乌龙茶' });
+    const change = applySupersede(db, {
+      scopeKey: SCOPE, personaId, visibility: 'group_shared', subjectKey, content: '普洱茶', targetAtomId: 'persona-old',
+    });
+    const path = `/api/cognitive/supersede/${change.edges[0]!.seq}/rollback`;
+    for (const body of [{ scopeKey: SCOPE }, { scopeKey: SCOPE, personaId: 'beta' }, { scopeKey: 'qq:group:999', personaId }]) {
+      expect((await api.handle({ method: 'POST', path, body })).status).toBe(403);
+      expect(db.prepare('SELECT is_active FROM atoms WHERE seq = ?').pluck().get(old)).toBe(0);
+    }
+    const rollback = await api.handle({ method: 'POST', path, body: { scopeKey: SCOPE }, query: { personaId } });
+    expect(rollback.status).toBe(200);
+    expect(rollback.body).toMatchObject({ ok: true });
+    expect(db.prepare('SELECT is_active FROM atoms WHERE seq = ?').pluck().get(old)).toBe(1);
+  });
+
   it('STUDIO-02: evidence 返回原文证据链，rollback 恢复 SUPERSEDES 目标', async () => {
     const { db, api } = setup();
     seedAtom(db, { id: 'src', kind: 'utterance', scopeKey: SCOPE, content: '原始证据' });

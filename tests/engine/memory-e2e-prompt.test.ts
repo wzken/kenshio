@@ -26,6 +26,8 @@ it('sends the corrected claim in S3 and preserves the supersession evidence', as
   await h.send(privateEvent({ text: '我现在的饮品偏好是什么？' }));
   const request = llm.calls.at(-1)!;
   expect(request.systemPrompt).toBeTruthy();
+  const history = request.messages.find((message) => message.role === 'user' && String(message.content).includes('### 近期现场窗'));
+  expect(String(history?.content)).toContain('我的饮品偏好是美式咖啡');
   const memory = String(request.messages.at(-1)?.content).split('### 当前刺激')[0];
   expect(memory).toContain(`[${fresh.seq}] 饮品偏好为乌龙茶`);
   expect(memory).not.toContain(`[${old.seq}]`);

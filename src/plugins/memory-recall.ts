@@ -78,7 +78,7 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
       const scoreById = new Map(candidates.map((hit, index) => [hit.atomId, scores.get(index)!]));
       const ordered = fresh.hits.filter((hit) => scoreById.has(hit.atomId)).sort((a, b) =>
         (scoreById.get(b.atomId) ?? -Infinity) - (scoreById.get(a.atomId) ?? -Infinity));
-      const reserve = fresh.hits.find((hit) => scoreById.has(hit.atomId) && isGraphReserve(hit));
+      const reserve = ordered.find(isGraphReserve);
       const { hits, text, truncated } = packRecallHits(ordered, limit, budget, reserve);
       return { hits, text, debug: { ...fresh.debug, final: hits.length, charBudget: budget, chars: text.length,
         truncated: fresh.debug.truncated || truncated } };

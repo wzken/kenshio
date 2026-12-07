@@ -76,4 +76,32 @@ describe('memory-distill lifecycle', () => {
     }
     expect(db.prepare('SELECT content FROM atoms WHERE seq = ?').get(oldSeq)).toEqual({ content: '已经蒸馏过的旧原话' });
   });
+
+  it('runs profile synthesis after prune failure and cancels it on disposal', async () => {
+    vi.useFakeTimers();
+    const provider = Promise.withResolvers<ChatResult>();
+    const chat = vi.fn((_request: ChatRequest) => provider.promise);
+    const { db, ctx } = createHost(chat);
+    cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
+    const now = Date.now();
+    const old = seedAtom(db, { id: 'old', scopeKey: scope, content: '旧原话', createdAt: now - 8 * 86_400_000 });
+    db.prepare('INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)').run(scope, old, now);
+    db.exec(`CREATE TRIGGER test_prune_failure BEFORE UPDATE OF is_active ON atoms WHEN OLD.id = 'old'
+      BEGIN SELECT RAISE(ABORT, 'prune failure'); END;`);
+    for (let i = 0; i < 5; i += 1) {
+      seedAtom(db, { id: `claim-${i}`, kind: 'claim', subjectKey: `claim-${i}`, content: `可信记录 ${i}`,
+        scopeKey: scope, meta: { sourceTrust: 'admin_explicit', confidence: 0.9 } });
+    }
+    const fiber = await ctx.plugin(memoryDistill, { now: () => now, pruneIntervalMs: 10, distillIntervalMs: 1_000 });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(chat).toHaveBeenCalledTimes(1);
+    const request = chat.mock.calls[0]![0];
+    expect(request.sessionId).toContain('profile-synthesis:');
+    await fiber.dispose();
+    expect(request.signal?.aborted).toBe(true);
+    provider.resolve({ text: JSON.stringify({ 'profile:summary': { content: '可信摘要', claimIds: ['claim-0'] } }) });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(db.prepare('SELECT count(*) FROM memory_review_queue').pluck().get()).toBe(0);
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
 });

@@ -102,11 +102,19 @@ export interface TurnRunner {
 
 const AUTOMATIC_RECALL_SMALL_TALK_RE = /^(?:你好(?:呀|啊)?|您好|早(?:安|上好)|晚上好|晚安|嗨|哈喽|在吗|谢谢(?:你)?|再见|拜拜|收到|好(?:的|呀|啊)?|嗯+|哦+|啊+|哈+|ok|hi|hey|hello|thanks|good (?:morning|evening|night)|lol|bye)[\s!。,.，~…]*$/iu;
 
-function suppressAutomaticRecall(impulse: UnifiedImpulse, event: UnifiedMessageEvent): boolean {
-  if (impulse.isAtBot || impulse.isReplyToBot || impulse.mentionsAll || event.mentionsAll || impulse.quoted || event.replyToId
-    || impulse.images?.length || impulse.enrichedText || event.forwardIds?.length || event.audios?.length
-    || event.files?.length || event.segments?.some((part) => ['at', 'mention', 'reply'].includes(part.type))) return false;
-  const text = impulse.text.normalize('NFKC').trim();
+function suppressAutomaticRecall(impulse: UnifiedImpulse, entries: readonly TurnBatchEntry[], botUid?: string): boolean {
+  if (impulse.isReplyToBot || impulse.mentionsAll || impulse.images?.length || impulse.enrichedText) return false;
+  const hasContext = entries.some(({ event, inbound }) => {
+    if (event.mentionsAll || event.quoted || event.replyToId || event.forwardIds?.length || event.audios?.length
+      || event.files?.length || inbound?.media.length) return true;
+    const ownUid = event.botUid ?? botUid;
+    return event.segments?.some((part) => {
+      if (part.type === 'reply' || part.type === 'mention') return true;
+      return part.type === 'at' && (!ownUid || String(part.data.qq ?? '') !== ownUid);
+    });
+  });
+  if (hasContext) return false;
+  const text = wakeTextOf(impulse, botUid).normalize('NFKC').trim();
   if (/[?@]/.test(text)) return false;
   return !text || /^[\p{P}\p{S}\p{M}\s\u200D]+$/u.test(text) || AUTOMATIC_RECALL_SMALL_TALK_RE.test(text);
 }
@@ -1055,7 +1063,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       // 上下文钩子需要看到本轮真实工具清单，才能只在搜索工具实际入选时注入分工提示。
       await dispatchParallel('bot/prepare-context', req, signal);
       if (abortTurn()) return;
-      const skipAutomaticRecall = suppressAutomaticRecall(impulse, event);
+      const skipAutomaticRecall = suppressAutomaticRecall(impulse, entries, event.botUid ?? wakeConfig.botUid);
       const automaticRecall = skipAutomaticRecall ? undefined : recall;
       const queryEmbedding = await automaticRecall?.queryEmbedding?.(impulse.text, signal, config.recallEmbedTimeoutMs);
       if (abortTurn()) return;

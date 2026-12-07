@@ -5,6 +5,8 @@ import * as researchPlugin from '../../plugins/ext-research/index.ts';
 import type { TurnMeta } from '../../src/contracts.ts';
 import { createEffectDispatcher } from '../../src/engine/effects.ts';
 import type { TurnRunnerConfig } from '../../src/engine/turn-runner.ts';
+import { normalizeOneBotMessage } from '../../src/plugins/adapter-onebot/normalize.ts';
+import { normalizeTelegramMessage } from '../../src/plugins/adapter-telegram/normalize.ts';
 import {
   atomRows,
   countRows,
@@ -162,6 +164,49 @@ describe('LIVE v2 主线闭环', () => {
     await h.send(privateEvent({ text: '在吗？', isAtBot: false, messageId: 'question-greeting' }));
     expect(embed).toHaveBeenCalledWith('在吗？', expect.any(AbortSignal), undefined);
     expect(lookup).toHaveBeenCalledWith(expect.objectContaining({ text: '在吗？', automatic: expect.any(Object) }));
+  });
+
+  it('skips automatic recall for Telegram private greetings and keeps it for replies', async () => {
+    const h = await harness();
+    h.platform.registerAdapter({
+      id: 'telegram', network: 'telegram',
+      capabilities: { streaming: false, quote: true, forward: false, segmentedReply: false, richSegments: false, actions: [] },
+      async send() {},
+    });
+    const embed = vi.spyOn(h.ctx.get('recall')!, 'queryEmbedding');
+    const greeting = { text: '你好', chat: { type: 'private', id: 123 }, from: { id: 123 }, message_id: 1 };
+    const normalize = (raw: unknown) => normalizeTelegramMessage({ raw, botId: '456', botUsername: 'ExampleBot', async reply() {} })!.event;
+    const event = normalize(greeting);
+    expect(event.isAtBot).toBe(true);
+    await h.send(event);
+    expect(h.llm.calls.filter(({ task }) => task === 'chat')).toHaveLength(1);
+    expect(embed).not.toHaveBeenCalled();
+
+    await h.send(normalize({ ...greeting, message_id: 2, reply_to_message: { message_id: 9, text: '上次的约定', from: { id: 456 } } }));
+    expect(embed).toHaveBeenCalledWith('你好', expect.any(AbortSignal), undefined);
+  });
+
+  it('skips automatic recall for normalized OneBot greetings addressed only to the bot', async () => {
+    const h = await harness();
+    const embed = vi.spyOn(h.ctx.get('recall')!, 'queryEmbedding');
+    const send = async (messageId: number, others: number[], text: string) => {
+      const event = await normalizeOneBotMessage({
+        raw: { message_type: 'group', group_id: 100, user_id: 123, self_id: 456, message_id: messageId,
+          message: [...[456, ...others].map((qq) => ({ type: 'at', data: { qq } })), { type: 'text', data: { text } }] },
+        async replyFn() {},
+      });
+      expect(event.isAtBot).toBe(true);
+      await h.send(event);
+    };
+    await send(1, [], '你好');
+    expect(h.llm.calls.filter(({ task }) => task === 'chat')).toHaveLength(1);
+    expect(embed).not.toHaveBeenCalled();
+
+    await send(2, [789], '你好');
+    await send(3, [], '上次的望远镜放在哪里？');
+    expect(embed).toHaveBeenCalledTimes(2);
+    expect(embed).toHaveBeenCalledWith('你好 @789', expect.any(AbortSignal), undefined);
+    expect(embed).toHaveBeenCalledWith('上次的望远镜放在哪里？', expect.any(AbortSignal), undefined);
   });
 
   it('keeps the latest persona self memory and surfaces older relevant experiences in S3', async () => {
@@ -366,6 +411,14 @@ describe('LIVE v2 主线闭环', () => {
     expect(session!.messages.find((msg) => msg.role === 'assistant')).toEqual(result.replies[0]);
     // allowObserveMemory=true：入站与回复都落账本
     expect(atomRows(h.db, 'web:private:web-live').map((atom) => atom.content)).toEqual(['网页上问一句', '收到啦']);
+
+    const embed = vi.spyOn(h.ctx.get('recall')!, 'queryEmbedding');
+    const greeting = await send!({
+      body: { sessionId: 'private:web-live', chatType: 'private', text: '你好！' },
+    }, {}) as typeof result;
+    expect(greeting.ok).toBe(true);
+    expect(greeting.replies).toEqual([expect.objectContaining({ role: 'assistant', text: '收到啦' })]);
+    expect(embed).not.toHaveBeenCalled();
   });
 
   it('ENGINE-05: prepare-context 槽位进入 user 消息而非 systemPrompt；斜杠 0-token 直通不写 atoms', async () => {

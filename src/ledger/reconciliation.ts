@@ -1,6 +1,6 @@
 import type { Database } from 'better-sqlite3';
-import type { DistillerOptions, DistillBudgetSnapshot, ScopeKey, Visibility } from '../contracts.ts';
-import { raceWithSignal } from '../engine/timeout.ts';
+import type { ChatResult, DistillerOptions, DistillBudgetSnapshot, ScopeKey, Visibility } from '../contracts.ts';
+import { createDeadline, raceWithSignal } from '../engine/timeout.ts';
 import { readVectorIndexMarker } from './indexes.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { enqueueMemoryReview } from './review-queue.ts';
@@ -15,11 +15,16 @@ const CROSS_SUBJECT_PROMPT = `${SYSTEM_PROMPT}\nFor claims with different subjec
 const SEEDS = 32;
 const CANDIDATES = 32;
 const MAX_CALLS = 4;
+const CALL_TIMEOUT_MS = 30_000;
 const ACTIVE = `a.kind = 'claim' AND a.is_active = 1 AND a.expires_at IS NULL AND a.subject_key NOT GLOB 'episode:*'
   AND ${eligibleReviewEvidenceSql('a')}`;
 interface Claim { id: string; seq: number; scope_key: ScopeKey; visibility: Visibility; persona_id: string | null; subject_key: string; content: string; anchors: string; created_at: number; meta: string }
 interface Source { id: string; content: string; created_at: number }
 interface Decision { decision: 'duplicate' | 'contradiction'; winnerId: string; sourceIds: string[]; reason: string }
+
+function pairKey(first: Claim, second: Claim): string {
+  return JSON.stringify([first.id, second.id].sort());
+}
 
 function parseDecision(text: string): Decision | undefined {
   try {
@@ -61,6 +66,11 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
   const { db, llm, signal } = options;
   const now = options.now ?? Date.now;
   const privacy = createPrivacyWall(db);
+  const findReviewedPair = db.prepare(`SELECT 1 FROM memory_review_queue WHERE kind = ? AND scope_key = ?
+    AND persona_id IS ? AND visibility = ? AND dedupe_key = ? AND status IN ('pending', 'rejected') LIMIT 1`);
+  const hasReviewedPair = (first: Claim, second: Claim, cross: boolean) => Boolean(findReviewedPair.get(
+    cross ? 'cross_subject_merge' : 'trust_conflict', first.scope_key, first.persona_id, first.visibility, pairKey(first, second),
+  ));
   let running = false;
 
   function clause(claim: Claim, alias: string) {
@@ -146,6 +156,8 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
       const known = new Set(originals.flat().map((source) => source.id));
       if ([...cited].some((id) => !known.has(id)) || !originals[winnerIndex]!.some((source) => cited.has(source.id))) return false;
       if (result.decision === 'duplicate' && originals.some((list) => !list.some((source) => cited.has(source.id)))) return false;
+      const winnerSources = new Set(originals[winnerIndex]!.map(({ id }) => id));
+      const citedSourceIds = [...cited].filter((id) => result.decision === 'duplicate' || winnerSources.has(id));
       for (let i = 0; i < claims.length; i++) {
         const claim = claims[i]!;
         const fresh = db.prepare(`SELECT a.* FROM atoms a WHERE a.id = ? AND ${ACTIVE}`).get(claim.id) as Claim | undefined;
@@ -157,7 +169,9 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
         : winnerRank >= 3 ? 'admin_explicit' : 'model_or_third_party';
       const meta = { ...previousMeta, sourceTrust, reconciled: result.decision };
       const targetAtomIds = claims.map((claim) => claim.id);
+      const anchors = winner.anchors.split(/\s+/).filter(Boolean);
       const cross = first.subject_key !== second.subject_key;
+      if (hasReviewedPair(first, second, cross)) return false;
       if (cross && result.decision !== 'duplicate') return false;
       const weakConflict = winnerRank <= 2 && claims.some((claim) => persistedClaimTrustRank(memoryMeta(claim.meta)) >= 3);
       if (cross || weakConflict) {
@@ -172,18 +186,18 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
         enqueueMemoryReview(db, {
           kind: cross ? 'cross_subject_merge' : 'trust_conflict',
           scopeKey: winner.scope_key, visibility: winner.visibility, personaId: winner.persona_id,
-          dedupeKey: quarantine ? JSON.stringify(['contradiction', winner.id, ...targetAtomIds]) : JSON.stringify([...targetAtomIds].sort()),
+          dedupeKey: pairKey(first, second),
           evidence: [...new Set(originals.flat().map(({ id }) => id))],
           payload: { targetAtomIds, subjectKey: winner.subject_key, content: winner.content,
-            anchors: winner.anchors.split(/\s+/), reason: result.reason, meta,
+            anchors, reason: result.reason, meta, winnerId: winner.id, citedSourceIds,
             ...(quarantine ? { proposedAtomId: winner.id, proposedSourceIds } : {}) },
-        }, now());
+        }, now(), { reuseRejected: true });
         return false;
       }
       applySupersede(db, {
         scopeKey: winner.scope_key, visibility: winner.visibility, personaId: winner.persona_id ?? undefined,
-        subjectKey: winner.subject_key, content: winner.content, anchors: winner.anchors.split(/\s+/),
-        targetAtomIds, sourceAtomIds: [...cited], evidence: result.reason, createdAt: now(), meta,
+        subjectKey: winner.subject_key, content: winner.content, anchors,
+        targetAtomIds, sourceAtomIds: citedSourceIds, evidence: result.reason, createdAt: now(), meta,
       });
       return true;
     })();
@@ -210,13 +224,24 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
         for (const other of candidates) {
           if (!other) continue;
           const cross = current.subject_key !== other.subject_key;
+          if (hasReviewedPair(current, other, cross)) continue;
           if (calls >= MAX_CALLS || options.budget().remaining <= 0) return merged;
           const pair: [Source[], Source[]] = [sources(current), sources(other)];
           if (pair.every((items) => items.length > 0)) {
             calls++;
-            const response = await raceWithSignal(llm.chat({ task: 'distill', priority: 'background', sessionId: `reconciliation:${seed.scope_key}`,
-              callerId: 'distill', model: options.model, signal,
-              messages: [{ role: 'system', content: cross ? CROSS_SUBJECT_PROMPT : SYSTEM_PROMPT }, { role: 'user', content: JSON.stringify([current, other].map((claim, i) => ({ id: claim.id, subjectKey: claim.subject_key, content: claim.content, createdAt: claim.created_at, sources: pair[i] }))) }] }), signal);
+            const deadline = createDeadline(signal, CALL_TIMEOUT_MS, 'RECONCILIATION_DEADLINE');
+            let response: ChatResult;
+            try {
+              response = await raceWithSignal(llm.chat({ task: 'distill', priority: 'background', sessionId: `reconciliation:${seed.scope_key}`,
+                callerId: 'distill', model: options.model, signal: deadline.signal,
+                messages: [{ role: 'system', content: cross ? CROSS_SUBJECT_PROMPT : SYSTEM_PROMPT }, { role: 'user', content: JSON.stringify([current, other].map((claim, i) => ({ id: claim.id, subjectKey: claim.subject_key, content: claim.content, createdAt: claim.created_at, sources: pair[i] }))) }] }), deadline.signal);
+            } catch (error) {
+              signal?.throwIfAborted();
+              console.warn('[reconciliation] adjudication failed', error);
+              continue;
+            } finally {
+              deadline.dispose();
+            }
             signal?.throwIfAborted();
             const time = now();
             const tokens = [response.usage?.promptTokens, response.usage?.completionTokens].reduce<number>((total, count) => total + (typeof count === 'number' && Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0), 0);

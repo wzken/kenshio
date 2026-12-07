@@ -85,12 +85,16 @@ it('keeps calendar-day precision across DST transitions and year boundaries', ()
     const wednesday = seed('last-wednesday', '2026-12-30T12:00:00Z');
     const thursday = seed('last-thursday', '2026-12-31T12:00:00Z');
     const monday = seed('this-monday', '2027-01-04T12:00:00Z');
+    const earlyDecember = seed('early-december', '2026-12-05T12:00:00Z');
+    const nextDecember = seed('next-december', '2027-12-05T12:00:00Z');
+    expect(calendar('12月初发生了什么？')).toEqual([earlyDecember]);
+    expect(calendar('2027年12月初发生了什么？')).toEqual([nextDecember]);
     expect(calendar('上周三发生了什么？')).toEqual([wednesday]);
     expect(calendar('上星期三发生了什么？')).toEqual([wednesday]);
     expect(calendar('上周和本周发生了什么？')).toEqual([monday, thursday, wednesday, tuesday]);
     expect(calendar('从上周二到上周四发生了什么？')).toEqual([thursday, wednesday, tuesday]);
     expect(calendar('本周一和上周三发生了什么？')).toEqual([monday, wednesday]);
-    expect(calendar('上周出门了，本周发生了什么？')).toEqual([]);
+    expect(calendarRecallClause('上周出门了，本周发生了什么？', now, 'America/New_York')).toBeUndefined();
     expect(calendar('2026年2月30日发生了什么？')).toEqual([]);
   } finally {
     db.close();
@@ -138,6 +142,8 @@ it('requires topical evidence for dated automatic questions and preserves timeli
       content: '我觉得昨天这个雨下得很大。', createdAt: now - 86_400_000 });
     const telescope = ledger.appendClaim({ scopeKey, visibility: 'private', subjectKey: 'telescope',
       content: '望远镜收在蓝色箱子里。', createdAt: now - 86_400_000 });
+    const diet = ledger.appendClaim({ scopeKey, visibility: 'private', subjectKey: 'diet',
+      content: '忌口花生和牛奶。', createdAt: now - 400 * 86_400_000 });
     const recall = createRecallService(db, { timezone: () => 'Not/AZone' });
     const automatic = (text: string) => recall.recall({ scopeKey, text, viewer, automatic: { inboundAtomIds: [] } }).hits;
 
@@ -147,6 +153,10 @@ it('requires topical evidence for dated automatic questions and preserves timeli
     expect(automatic('昨天望远镜在哪儿？').map(({ atomId, paths }) => [atomId, paths])).toEqual([[telescope.id, ['fts', 'time']]]);
     expect(automatic('昨天发生了什么？').map(({ atomId }) => atomId)).toEqual(expect.arrayContaining([rain.id, telescope.id]));
     expect(automatic('昨天和今天发生了什么？').map(({ atomId }) => atomId)).toEqual(expect.arrayContaining([rain.id, telescope.id]));
+    for (const phrase of ['今天', '明天', '后天', '本周', '下周', '本月', '今天3月15日']) {
+      expect(automatic(`我${phrase}想点奶茶，你还记得我忌口什么吗？`).map(({ atomId }) => atomId)).toContain(diet.id);
+    }
+    expect(automatic('今天才想起来昨天说的望远镜放哪儿了？').map(({ atomId }) => atomId)).toContain(telescope.id);
     expect(recall.recall({ scopeKey, text: '昨天为什么蓝屏？', viewer }).hits.map(({ atomId }) => atomId)).toContain(rain.id);
   } finally {
     db.close();

@@ -270,6 +270,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
               });
             } catch (error) {
               if (transportOnly || openLoop) markUnknown();
+              if (openLoop) return { effect, ok: false, atomIds: [], error: 'effect_delivery_unknown' };
               throw error;
             } finally {
               if (transportOnly) activeTransport.delete(row.rowid);

@@ -54,7 +54,7 @@ describe('LEDGER-03 确定性硬更替', () => {
     const result = applySupersede(db, {
       scopeKey: 'qq:group:100',
       visibility: 'group_shared',
-      subjectKey: 'user:u1:drink',
+      subjectKey: '  user:u1:drink\t',
       content: '用户现在喜欢美式',
       anchors: ['咖啡'],
       targetAtomId: 'old-claim',

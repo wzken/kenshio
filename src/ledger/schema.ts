@@ -202,6 +202,7 @@ const TRIGGER_DDL: readonly string[] = [
         AND new_atom.persona_id IS old_atom.persona_id
         AND (new_atom.subject_key = old_atom.subject_key OR CASE WHEN json_valid(NEW.meta) THEN (
           json_extract(NEW.meta, '$.crossSubject') = 1
+          AND json_extract(NEW.meta, '$.mergeBatch') = 1
           AND json_extract(NEW.meta, '$.reviewId') IS NOT NULL
           AND EXISTS (
             SELECT 1 FROM memory_review_queue review
@@ -209,6 +210,8 @@ const TRIGGER_DDL: readonly string[] = [
               AND review.scope_key = NEW.scope_key AND review.visibility = NEW.visibility
               AND review.persona_id IS new_atom.persona_id AND review.kind = 'cross_subject_merge'
               AND review.status = 'pending'
+              AND json_extract(review.payload_json, '$.subjectKey') = new_atom.subject_key
+              AND json_extract(review.payload_json, '$.content') = new_atom.content
               AND EXISTS (SELECT 1 FROM json_each(review.payload_json, '$.targetAtomIds') WHERE value = old_atom.id)
           )
         ) ELSE 0 END)

@@ -54,6 +54,7 @@ export interface StudioEvidence {
 export interface StudioMemoryReview {
   id: string;
   kind: 'cross_subject_merge' | 'trust_conflict' | 'core_block_proposal';
+  blockKey?: string;
   content: string;
   previous: Array<{ id: string; content: string; willReplace: boolean }>;
   independentAddition?: boolean;
@@ -493,16 +494,16 @@ export function fetchEvidence(atomId: string, scopeKey: string): Promise<StudioE
   );
 }
 
-export function rollbackSupersede(linkId: string, scopeKey: string): Promise<{ ok: boolean }> {
+export function rollbackSupersede(linkId: string, scopeKey: string, personaId?: string): Promise<{ ok: boolean }> {
   return api<{ ok: boolean }>(
     'POST',
     `/api/cognitive/supersede/${encodeURIComponent(linkId)}/rollback`,
-    { scopeKey },
+    { scopeKey, personaId },
   );
 }
 
-export function rollbackSupersedeBatch(atomId: string, scopeKey: string): Promise<{ ok: boolean }> {
-  return api<{ ok: boolean }>('POST', `/api/cognitive/supersede/batch/${encodeURIComponent(atomId)}/rollback`, { scopeKey });
+export function rollbackSupersedeBatch(atomId: string, scopeKey: string, personaId?: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>('POST', `/api/cognitive/supersede/batch/${encodeURIComponent(atomId)}/rollback`, { scopeKey, personaId });
 }
 
 export async function fetchMemoryReviews(scopeKey: string, personaId?: string): Promise<StudioMemoryReview[]> {

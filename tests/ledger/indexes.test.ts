@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { Database } from 'better-sqlite3';
+import Database from 'better-sqlite3';
+import { mkdtempSync, rmdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import * as sqliteVec from 'sqlite-vec';
-import { getLedgerMeta } from '../../src/ledger/schema.ts';
+import { getLedgerMeta, initLedgerSchema } from '../../src/ledger/schema.ts';
+import { createCognitiveLedger } from '../../src/ledger/service.ts';
+import { createRecallService } from '../../src/ledger/recall.ts';
+import { applySupersede, rollbackSupersede, rollbackSupersedeBatch } from '../../src/ledger/supersede.ts';
 import {
   VECTOR_INDEX_MARKER,
   buildFtsQuery,
@@ -23,7 +29,7 @@ import {
  * 降级恢复；FTS5 集成 Intl.Segmenter 中文预分词。
  */
 describe('LEDGER-02 索引层（FTS5 + vec0）', () => {
-  let db: Database | undefined;
+  let db: Database.Database | undefined;
 
   afterEach(() => {
     db?.close();
@@ -154,5 +160,59 @@ describe('LEDGER-02 索引层（FTS5 + vec0）', () => {
     expect(recovered.rebuilt).toBe(true);
     expect(tableNames(db)).toContain('vec_atoms_hot');
     expect(searchAtomsFts(db, '降级').map((hit) => hit.seq)).toContain(seq);
+  });
+
+  it.each([false, true])('recovers deferred vector mutations after reconnecting (degraded marker: %s)', (degraded) => {
+    const directory = mkdtempSync(join(tmpdir(), 'kenshio-vector-lifecycle-'));
+    const path = join(directory, 'ledger.sqlite');
+    const scopeKey = 'qq:group:100';
+    const visibility = 'group_shared';
+    const modelId = 'test/vector';
+    const embedding = Float32Array.of(1, 0, 0, 0);
+    const bytes = Buffer.from(embedding.buffer);
+    try {
+      db = new Database(path);
+      initLedgerSchema(db);
+      ensureVectorIndex({ db, dimension: 4, modelId });
+      const ledger = createCognitiveLedger(db);
+      const forgotten = ledger.appendClaim({ scopeKey, visibility, subjectKey: 'tea', content: 'oolong' });
+      const restored = ledger.appendClaim({ scopeKey, visibility, subjectKey: 'coffee', content: 'espresso' });
+      db.prepare('INSERT INTO vec_atoms_cold(rowid, embedding) VALUES(CAST(? AS INTEGER), ?)').run(forgotten.seq, bytes);
+      db.prepare('INSERT INTO vec_atoms_hot(rowid, embedding) VALUES(CAST(? AS INTEGER), ?)').run(restored.seq, bytes);
+      const supersede = applySupersede(db, { scopeKey, visibility, subjectKey: 'coffee', content: 'latte', targetAtomId: restored.id });
+      const first = ledger.appendClaim({ scopeKey, visibility, subjectKey: 'snack', content: 'cookie' });
+      const second = ledger.appendClaim({ scopeKey, visibility, subjectKey: 'snack', content: 'muffin' });
+      const batch = applySupersede(db, { scopeKey, visibility, subjectKey: 'snack', content: 'cake', targetAtomIds: [first.id, second.id] });
+      db.prepare('INSERT INTO vec_atoms_hot(rowid, embedding) VALUES(CAST(? AS INTEGER), ?)').run(batch.claim.seq, bytes);
+      db.close();
+
+      db = new Database(path);
+      if (degraded) {
+        expect(ensureVectorIndex({ db, dimension: 4, modelId, loadExtension: () => { throw new Error('extension disabled'); } }).available)
+          .toBe(false);
+      }
+      expect(rollbackSupersede(db, supersede.edges[0]!.seq)?.vecRestored).toBe(false);
+      expect(rollbackSupersedeBatch(db, batch.claim.id).restoredAtomIds).toEqual([first.id, second.id]);
+      expect(createCognitiveLedger(db).forgetClaim({ scopeKey, atomId: forgotten.id }).claim.isActive).toBe(false);
+      expect(searchAtomsFts(db, 'espresso').map(({ seq }) => seq)).toContain(restored.seq);
+      db.close();
+
+      db = new Database(path);
+      const recovered = ensureVectorIndex({ db, dimension: 4, modelId });
+      expect(recovered.available, recovered.reason).toBe(true);
+      expect(recovered.rebuilt).toBe(false);
+      expect(db.prepare('SELECT rowid FROM vec_atoms_cold').pluck().all()).toEqual([]);
+      expect(db.prepare('SELECT rowid FROM vec_atoms_hot').pluck().all()).toEqual([restored.seq]);
+      expect(db.prepare('SELECT model_id, embedding FROM atom_embeddings WHERE atom_seq = ?').get(forgotten.seq))
+        .toEqual({ model_id: modelId, embedding: bytes });
+      expect(db.prepare('SELECT embedding FROM atom_embeddings WHERE atom_seq = ?').pluck().get(batch.claim.seq)).toEqual(bytes);
+      const result = createRecallService(db).recall({ scopeKey, viewer: { scopeKey, network: 'qq', chatType: 'group' }, text: '', embedding });
+      expect(result.hits.map(({ atomId }) => atomId)).toEqual([restored.id]);
+    } finally {
+      db?.close();
+      db = undefined;
+      rmSync(path, { force: true });
+      rmdirSync(directory);
+    }
   });
 });

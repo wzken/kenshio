@@ -5,7 +5,9 @@ import {
   LEDGER_SCHEMA_VERSION,
   LEDGER_TABLES,
   getLedgerMeta,
+  initLedgerSchema,
 } from '../../src/ledger/schema.ts';
+import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
 import {
   columnNames,
   openLedgerDb,
@@ -24,6 +26,33 @@ describe('LEDGER-01 认知 DAG 核心表结构', () => {
   afterEach(() => {
     db?.close();
     db = undefined;
+  });
+
+  it('reinstalls the strengthened cross-subject validation on an existing v9 ledger', () => {
+    db = openLedgerDb();
+    db.exec(`DROP TRIGGER trg_links_supersede_scope;
+      CREATE TRIGGER trg_links_supersede_scope BEFORE INSERT ON links BEGIN SELECT 1; END;`);
+    initLedgerSchema(db);
+    const scopeKey = 'qq:group:100';
+    const visibility = 'group_shared';
+    const targetAtomIds = ['old'];
+    const base = { kind: 'claim', scopeKey, visibility } as const;
+    seedAtom(db, { ...base, id: 'old', subjectKey: 'old-key', content: 'old content' });
+    seedAtom(db, { ...base, id: 'valid', subjectKey: 'winner', content: 'approved content' });
+    seedAtom(db, { ...base, id: 'wrong-key', subjectKey: 'different', content: 'approved content' });
+    seedAtom(db, { ...base, id: 'wrong-content', subjectKey: 'winner', content: 'different content' });
+    const review = enqueueMemoryReview(db, { kind: 'cross_subject_merge', scopeKey, visibility, dedupeKey: 'old',
+      payload: { targetAtomIds, subjectKey: 'winner', content: 'approved content' } });
+    const link = db.prepare(`INSERT INTO links (src_id, dst_id, relation, scope_key, visibility, created_at, meta)
+      VALUES (?, 'old', 'SUPERSEDES', ?, ?, ?, ?)`);
+    const insert = (id: string, mergeBatch: number) => link.run(id, scopeKey, visibility, Date.now(),
+      JSON.stringify({ reviewId: review.id, crossSubject: 1, mergeBatch }));
+    expect(() => insert('valid', 0)).toThrow(/same scope\/visibility\/subject/);
+    expect(() => insert('wrong-key', 1)).toThrow(/same scope\/visibility\/subject/);
+    expect(() => insert('wrong-content', 1)).toThrow(/same scope\/visibility\/subject/);
+    expect(insert('valid', 1).changes).toBe(1);
+    expect(db.prepare("SELECT is_active FROM atoms WHERE id = 'old'").pluck().get()).toBe(0);
+    expect(getLedgerMeta(db, 'schema_version')).toBe('9');
   });
 
   it('LEDGER-01: 初始化 atoms/links/core_blocks 等核心表，且全库不存在混用 tier 列', () => {

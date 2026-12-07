@@ -394,6 +394,8 @@ export interface UnifiedMessageEvent {
   senderName: string;
   senderRole?: 'owner' | 'admin' | 'member';
   isAtBot: boolean;
+  /** Adapter-confirmed bot identity for interpreting structured mentions. */
+  botUid?: string;
   isReplyToBot: boolean;
   /** 本条消息是否包含 `@全体成员`；WakeGate 用它执行群聊忽略策略。 */
   mentionsAll?: boolean;

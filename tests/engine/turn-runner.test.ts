@@ -430,7 +430,7 @@ describe('TurnRunner cancellation boundaries', () => {
         vi.spyOn(h.llm.service, 'chat').mockImplementation(async () => { stop(); return { text: 'must not deliver' }; });
       }
       if (stage === 'after_llm') h.ctx.on('bot/after-llm', () => { stop(); return { text: 'must not deliver' }; });
-      await h.send(groupEvent());
+      await h.send(groupEvent({ text: '我们的望远镜放在哪里？' }));
       expectAborted(h);
       if (stage !== 'after_llm' && stage !== 'llm_result') expect(h.llm.calls).toHaveLength(0);
     },

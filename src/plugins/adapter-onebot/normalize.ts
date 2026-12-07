@@ -541,6 +541,7 @@ export async function normalizeOneBotMessage(params: {
     senderName,
     senderRole: chatType === 'group' ? normalizeSenderRole(raw.sender?.role) : undefined,
     isAtBot,
+    ...(selfId ? { botUid: selfId } : {}),
     isReplyToBot,
     ...(mentionsAll ? { mentionsAll: true } : {}),
     text,

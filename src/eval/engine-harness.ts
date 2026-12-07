@@ -464,6 +464,7 @@ export async function createEvalEngine(
         authorName: memory.content.split(/\s/)[0] ?? scenario.session.senderName,
         createdAt: memory.createdAt ?? now0,
         meta: {
+          origin: 'inbound',
           eval_seed: true,
           ...(memory.tier ? { tier: memory.tier } : {}),
           ...(memory.confidence !== undefined ? { confidence: memory.confidence } : {}),

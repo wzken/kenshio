@@ -46,7 +46,7 @@ export function apply(ctx: Context, config: MemoryDistillConfig = {}): void {
   const distiller = createDistiller({ ...config, db, llm: ctx.llm, signal });
   const reconcile = createReconciliation({ ...config, db, llm: ctx.llm, signal, budget: () => distiller.budget() });
   const synthesize = createProfileSynthesizer({ ...config, db, llm: ctx.llm, signal,
-    budget: distiller.budget, recordUsage: distiller.recordUsage });
+    budget: distiller.budget, recordUsage: distiller.recordUsage, log });
   let scanning = false;
   let maintaining = false;
 
@@ -100,17 +100,26 @@ export function apply(ctx: Context, config: MemoryDistillConfig = {}): void {
   }
 
   schedule(scan, config.distillIntervalMs ?? DEFAULT_DISTILL_INTERVAL_MS);
+  async function maintenanceStage(name: string, task: () => Promise<number>, describe: (count: number) => string): Promise<void> {
+    signal.throwIfAborted();
+    try {
+      const count = await task();
+      signal.throwIfAborted();
+      if (count > 0) log.info(describe(count));
+    } catch (error) {
+      signal.throwIfAborted();
+      log.warn(`${name}失败`, error);
+    }
+  }
+
   schedule(async () => {
     if (maintaining) return;
     maintaining = true;
     try {
-      signal.throwIfAborted();
-      const count = await distiller.pruneWithEpisodes({ now: now(), signal });
-      if (count > 0) log.info(`已清理 ${count} 条蒸馏原话索引`);
-      const merged = await reconcile();
-      if (merged > 0) log.info(`已整合 ${merged} 条长期事实`);
-      const proposed = await synthesize();
-      if (proposed > 0) log.info(`已提交 ${proposed} 条核心块草稿等待审核`);
+      await maintenanceStage('情景摘要与索引清理', () => distiller.pruneWithEpisodes({ now: now(), signal }),
+        (count) => `已清理 ${count} 条蒸馏原话索引`);
+      await maintenanceStage('长期事实整合', reconcile, (count) => `已整合 ${count} 条长期事实`);
+      await maintenanceStage('核心块合成', synthesize, (count) => `已提交 ${count} 条核心块草稿等待审核`);
     } finally {
       maintaining = false;
     }

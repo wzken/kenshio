@@ -84,12 +84,12 @@ function seedFollowup(
   });
 }
 
-function immediateActor() {
+function immediateActor(signal = new AbortController().signal) {
   const submitted: ActorJob[] = [];
   const actor = {
     submit: vi.fn(async (job: ActorJob, run: ActorRunner) => {
       submitted.push(job);
-      await run({ signal: new AbortController().signal, jobs: [job] });
+      await run({ signal, jobs: [job] });
       return { ids: [job.id], status: 'completed' as const, startedAt: 0, finishedAt: 0 };
     }),
     flush: vi.fn(async () => {}),
@@ -346,6 +346,29 @@ describe('PROACT-2.0 调度器', () => {
       .toEqual([{ idempotency_key: 'proactive:openloop:exam', status: 'delivered' }]);
     expect(db.prepare("SELECT outcome FROM turn_traces WHERE route = 'pulse' ORDER BY rowid").pluck().all())
       .toEqual(['failed', 'committed']);
+  });
+
+  it.each([false, true])('settles an uncertain reminder on adapter throw (actor aborted: %s)', async (abort) => {
+    const controller = new AbortController();
+    const { actor } = immediateActor(controller.signal);
+    let now = NOW;
+    const generateReply = vi.fn(() => ({ text: '主动问候' }));
+    const { db, scheduler, deliver } = setup(true, {}, { actor, generateReply, now: () => now });
+    createCognitiveLedger(db).appendClaim({ id: 'exam', scopeKey: SCOPE, visibility: 'group_shared', subjectKey: 'exam',
+      content: '周五答辩', createdAt: NOW - 1000, expiresAt: NOW + 10 * MINUTE, meta: { openLoop: { status: 'open', dueAt: NOW } } });
+    enqueueOpenLoopFollowup(db, 'exam', NOW, NOW - 1000);
+    deliver.mockImplementationOnce(async () => {
+      if (abort) controller.abort();
+      throw new Error('adapter acknowledgment lost');
+    });
+    await scheduler.tick(now);
+    expect(db.prepare("SELECT json_extract(directive_json, '$.status') FROM atoms WHERE kind = 'directive'").pluck().get())
+      .toBe('acked');
+    expect(db.prepare('SELECT status FROM effect_outbox').pluck().get()).toBe('delivery_unknown');
+    now += 5 * MINUTE;
+    await scheduler.tick(now);
+    expect(generateReply).toHaveBeenCalledTimes(1);
+    expect(deliver).toHaveBeenCalledTimes(1);
   });
 
   it('defers inactive persona directives and tags generated replies with the active brain', async () => {
