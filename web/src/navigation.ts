@@ -167,17 +167,11 @@ const LEGACY_SUB_REDIRECTS: Record<string, ResolvedRoute> = {
 };
 
 /** 已被一级工作台吸收的内置扩展页（不再重复显示在侧边栏“扩展功能”折叠分组中） */
-export const ABSORBED_BUILTIN_EXT_PLUGINS = new Set<string>([
-  'ext-webchat',
-  'ext-session-rules',
-  'ext-command-mgr',
-  'ext-mcp-skills',
-  'ext-observability',
-  'ext-maintenance',
-]);
-
-/** 旧 `ext:<pluginName>` 链接 -> 新一级工作台重定向 */
-const LEGACY_EXT_REDIRECTS: Record<string, ResolvedRoute> = {
+const WORKSPACE_PLUGIN_ROUTES: Record<string, ResolvedRoute> = {
+  'memory-ledger': { nav: 'cognitive', subTab: 'space' },
+  'memory-distill': { nav: 'cognitive', subTab: 'space' },
+  'memory-recent': { nav: 'cognitive', subTab: 'wm' },
+  'memory-recall': { nav: 'cognitive', subTab: 'wm' },
   'ext-webchat': { nav: 'chat', subTab: 'webchat' },
   'ext-session-rules': { nav: 'config', subTab: 'access' },
   'ext-command-mgr': { nav: 'extensions', subTab: 'commands' },
@@ -186,6 +180,8 @@ const LEGACY_EXT_REDIRECTS: Record<string, ResolvedRoute> = {
   'ext-maintenance': { nav: 'system', subTab: 'maintenance' },
 };
 
+export const ABSORBED_BUILTIN_EXT_PLUGINS = new Set(Object.keys(WORKSPACE_PLUGIN_ROUTES));
+
 export function resolveRoute(rawTab: string, lens?: string): ResolvedRoute {
   if (lens) {
     const legacy = LEGACY_SUB_REDIRECTS[`${rawTab}/${lens}`];
@@ -193,7 +189,7 @@ export function resolveRoute(rawTab: string, lens?: string): ResolvedRoute {
   }
   if (rawTab.startsWith('ext:')) {
     const pluginName = rawTab.slice(4);
-    if (LEGACY_EXT_REDIRECTS[pluginName]) return LEGACY_EXT_REDIRECTS[pluginName];
+    if (Object.hasOwn(WORKSPACE_PLUGIN_ROUTES, pluginName)) return WORKSPACE_PLUGIN_ROUTES[pluginName]!;
     return { nav: 'extensions', subTab: 'installed', extPlugin: pluginName };
   }
   if (LEGACY_CORE_REDIRECTS[rawTab]) {

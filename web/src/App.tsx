@@ -770,6 +770,12 @@ export default function App() {
   const extOpenSeqRef = React.useRef(0);
   const openExtension = React.useCallback(
     async (pg: ExtPageMeta) => {
+      const route = resolveRoute(`ext:${pg.pluginName}`);
+      if (!route.extPlugin) {
+        extOpenSeqRef.current += 1;
+        selectNav(route.nav, route.subTab);
+        return;
+      }
       closeAllExtSse();
       clearExtReadyTimer();
       if (resolveBuiltinViewKey(pg)) {
@@ -778,7 +784,7 @@ export default function App() {
         setActiveExtPlugin(pg.pluginName);
         setActiveExtUrl('');
         setExtFrameState('ready');
-        setActiveRoute(resolveRoute(`ext:${pg.pluginName}`));
+        setActiveRoute(route);
         setDrawerOpen(false);
         setExtReloadSeq((seq) => seq + 1);
         return;
@@ -802,7 +808,7 @@ export default function App() {
           `${data.url}?theme=${encodeURIComponent(themeRef.current)}&_r=${seq}`,
         );
         setPendingExt(null);
-        setActiveRoute(resolveRoute(`ext:${pg.pluginName}`));
+        setActiveRoute(route);
         setDrawerOpen(false);
         armExtReadyTimer();
       } catch (e: unknown) {
@@ -812,7 +818,7 @@ export default function App() {
         showToast(errorCopy('打开扩展页失败', '请确认插件已启用，刷新后重试', e), 'error');
       }
     },
-    [armExtReadyTimer, clearExtReadyTimer, closeAllExtSse, showToast],
+    [armExtReadyTimer, clearExtReadyTimer, closeAllExtSse, selectNav, showToast],
   );
 
   /** 重新加载当前扩展页：重新签发一次性令牌，等价于"关掉重开"。 */
