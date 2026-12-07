@@ -32,7 +32,15 @@ export interface StudioEvidence {
     meta?: Record<string, unknown>; confidence?: number; mediaSha256?: string;
   };
   evidence: Array<{ atomId: string; content: string; relation: string; linkId: string }>;
-  supersedes: Array<{ linkId: string; src: string; dst: string; relation: string }>;
+  supersedes: Array<{ linkId: string; src: string; dst: string; relation: string; mergeBatch: boolean }>;
+}
+export interface StudioMemoryReview {
+  id: string;
+  kind: 'cross_subject_merge' | 'trust_conflict' | 'core_block_proposal';
+  content: string;
+  previous: Array<{ id: string; content: string }>;
+  evidence: Array<{ id: string; content: string }>;
+  proposedEvidence: Array<{ id: string; content: string }>;
 }
 export interface StudioCoreBlock {
   scopeKey: string; key: string; label: string; content: string; visibility: string; revision: number; updatedAt: number;
@@ -473,6 +481,19 @@ export function rollbackSupersede(linkId: string, scopeKey: string): Promise<{ o
     `/api/cognitive/supersede/${encodeURIComponent(linkId)}/rollback`,
     { scopeKey },
   );
+}
+
+export function rollbackSupersedeBatch(atomId: string, scopeKey: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>('POST', `/api/cognitive/supersede/batch/${encodeURIComponent(atomId)}/rollback`, { scopeKey });
+}
+
+export async function fetchMemoryReviews(scopeKey: string, personaId?: string): Promise<StudioMemoryReview[]> {
+  const data = await api<{ reviews: StudioMemoryReview[] }>('GET', `/api/cognitive/reviews${qs({ scopeKey, personaId, status: 'pending' })}`);
+  return data.reviews;
+}
+
+export function resolveMemoryReview(id: string, scopeKey: string, personaId: string, action: 'approve' | 'reject'): Promise<{ status: string }> {
+  return api<{ status: string }>('POST', `/api/cognitive/reviews/${encodeURIComponent(id)}/resolve`, { scopeKey, personaId, action });
 }
 
 export async function fetchCoreBlocks(scopeKey: string): Promise<StudioCoreBlock[]> {

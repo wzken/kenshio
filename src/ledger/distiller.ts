@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type {
   ChatRequest,
@@ -12,13 +11,15 @@ import type {
   Distiller,
   DistillerOptions,
   LlmUsage,
+  MemorySourceTrust,
   PersonaContext,
   ScopeKey,
   Visibility,
 } from '../contracts.ts';
-import { buildFtsQuery, indexAtomFts, removeAtomFts, segmentForFts } from './indexes.ts';
+import { buildFtsQuery, removeAtomFts } from './indexes.ts';
 import { createPrivacyWall, parseScopeKey, SAFE_SCOPE_KEY_RE } from './privacy.ts';
-import { applySupersede } from './supersede.ts';
+import { writeUntrustedClaim } from './review-resolution.ts';
+import { memoryMeta } from './source-trust.ts';
 import { raceWithSignal } from '../engine/timeout.ts';
 
 /**
@@ -57,6 +58,7 @@ const DISTILL_SYSTEM_PROMPT = [
   '- temporary：有明确结束时间且届时失效的有用事实，expiresAt 必须为绝对 Unix 毫秒时间戳；必须有本批原话证据。',
   '必须拒绝寒暄、测试词（如“1”“你好”“连接确认”）、一次性指令、临时情绪和无法长期复用的闲聊。',
   '输入每行都带有消息时间（YYYY-MM-DD）与 [用户] / [Bot] 角色标注；[Bot] 是机器人自身的发言。',
+  '群聊中 [uid:… 昵称:…] 来自入站说话人。个人事实的 subjectKey 使用 user:<uid>:<facet>，其他成员的转述不可归为本人直述。',
   '硬性规则：绝不从 [Bot] 自身的主动搭话、客套回复或自问自答中提取用户事实、偏好、身份或约定。',
   '硬性规则：遇到“昨天/明天/上周/下周”等相对时间，必须按该条消息的时间锚定成 YYYY-MM-DD 绝对日期后再写入事实。',
   '每条 claim 必须包含 content、subjectKey、category、confidence（0 到 1）；没有高价值信息时 claims 必须返回空数组 []。',
@@ -161,6 +163,7 @@ interface UtteranceRow {
   author_id: string | null;
   author_name: string | null;
   created_at: number;
+  meta: string;
 }
 
 interface ExistingClaim {
@@ -187,11 +190,6 @@ function scopeVisibility(scopeKey: string): Visibility {
     throw new Error(`Invalid scopeKey for distillation: ${String(scopeKey)}`);
   }
   return scope.chatType === 'private' ? 'private' : 'group_shared';
-}
-
-function normalizeAnchors(anchors: readonly string[] | undefined, content: string): string[] {
-  const raw = anchors && anchors.length > 0 ? anchors : segmentForFts(content).split(/\s+/);
-  return [...new Set(raw.map((anchor) => anchor.trim().toLowerCase()).filter(Boolean))];
 }
 
 function normalizeClaimText(content: string): string {
@@ -228,11 +226,23 @@ function resolveRelativeDates(content: string, date: string): string {
   });
 }
 
-function utterancePromptLine(row: UtteranceRow, timezone: string): string {
-  const role = row.author_id ? '[用户]' : '[Bot]';
+function utterancePromptLine(row: UtteranceRow, timezone: string, alias: string | undefined): string {
+  const origin = memoryMeta(row.meta).origin;
+  const role = origin === 'inbound' && row.author_id
+    ? row.visibility === 'group_shared' ? `[用户] [uid:${row.author_id} 昵称:${(alias ?? row.author_name ?? row.author_id).replace(/[\r\n\]]/g, ' ')}]` : '[用户]'
+    : row.author_id ? '[非入站证据]' : '[Bot]';
   const date = messageDate(row.created_at, timezone);
   const anchored = resolveRelativeDates(row.content, date);
   return `[${row.seq}] [时间锚定：${date}] ${role} ${row.content}${anchored === row.content ? '' : ` [相对日期换算：${anchored}]`}`;
+}
+
+function trustForDraft(visibility: Visibility, subjectKey: string, rows: readonly UtteranceRow[]): MemorySourceTrust {
+  const provenance = rows.map((row) => memoryMeta(row.meta));
+  if (provenance.some((meta) => meta.origin === 'external_tool' || meta.sourceTrust === 'external_tool')) return 'external_tool';
+  if (rows.length === 0 || rows.some((row, index) => !row.author_id || provenance[index]?.origin !== 'inbound')) return 'model_or_third_party';
+  if (visibility === 'private') return 'inbound_private';
+  if (visibility === 'group_shared' && rows.every((row) => subjectKey.startsWith(`user:${row.author_id}:`))) return 'inbound_group';
+  return 'model_or_third_party';
 }
 
 function isObviousNoiseText(content: string): boolean {
@@ -480,7 +490,7 @@ export function createDistiller(options: DistillerOptions): Distiller {
     visibility: Visibility,
     personaId: string | null,
     claim: DistillClaimDraft,
-    sourceIds: readonly string[],
+    evidenceRows: readonly UtteranceRow[],
     now: number,
     targetAtomId?: string,
   ): string | undefined {
@@ -496,49 +506,14 @@ export function createDistiller(options: DistillerOptions): Distiller {
       .all(now, claim.expiresAt ?? null, scopeKey, visibility, personaId, claim.subjectKey) as Array<{ content: string }>;
     if (existing.some((row) => normalizeClaimText(row.content) === normalized)) return undefined;
 
-    const meta = { distilled: true, category: claim.category, confidence: claim.confidence };
-    if (targetAtomId) {
-      return applySupersede(db, {
-        scopeKey: scopeKey as ScopeKey,
-        visibility,
-        ...(personaId === null ? {} : { personaId }),
-        content: claim.content,
-        subjectKey: claim.subjectKey,
-        anchors: normalizeAnchors(claim.anchors, claim.content),
-        sourceAtomIds: sourceIds,
-        targetAtomId,
-        createdAt: now,
-        ...(claim.expiresAt !== undefined ? { expiresAt: claim.expiresAt } : {}),
-        meta,
-      }).claim.id;
-    }
-    const id = `dclaim-${randomUUID()}`;
-    db.prepare(
-      `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id, expires_at)
-       VALUES (?, 'claim', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      id,
-      scopeKey,
-      visibility,
-      claim.content,
-      claim.subjectKey,
-      normalizeAnchors(claim.anchors, claim.content).join(' '),
-      JSON.stringify(meta),
-      now,
-      personaId,
-      claim.expiresAt ?? null,
-    );
-    const seq = Number(
-      (db.prepare('SELECT seq FROM atoms WHERE id = ?').get(id) as { seq: number }).seq,
-    );
-    indexAtomFts(db, { seq, content: claim.content });
-    for (const sourceId of sourceIds) {
-      db.prepare(
-        `INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, meta, created_at)
-         VALUES (?, ?, 'DERIVED_FROM', ?, ?, '{}', ?)`,
-      ).run(id, sourceId, scopeKey, visibility, now);
-    }
-    return id;
+    const sourceTrust = trustForDraft(visibility, claim.subjectKey, evidenceRows);
+    const saved = writeUntrustedClaim(db, {
+      scopeKey: scopeKey as ScopeKey, visibility, personaId: personaId ?? undefined,
+      content: claim.content, subjectKey: claim.subjectKey, anchors: claim.anchors,
+      sourceAtomIds: evidenceRows.map(({ id }) => id), targetAtomId, createdAt: now, expiresAt: claim.expiresAt,
+      meta: { distilled: true, category: claim.category, confidence: claim.confidence, sourceTrust },
+    }, 'append');
+    return saved && 'atomId' in saved ? saved.atomId : undefined;
   }
 
   async function distillPartition(scopeKey: ScopeKey, personaId: string | null): Promise<DistillResult> {
@@ -570,7 +545,7 @@ export function createDistiller(options: DistillerOptions): Distiller {
       const cursor = readCursor(partitionKey);
       const pending = db
         .prepare(
-          `SELECT seq, id, content, scope_key, visibility, author_id, author_name, created_at FROM atoms
+          `SELECT seq, id, content, scope_key, visibility, author_id, author_name, created_at, meta FROM atoms
            WHERE kind = 'utterance' AND is_active = 1
              AND scope_key = ? AND visibility = ? AND persona_id IS ? AND seq > ?
            ORDER BY seq ASC LIMIT ?`,
@@ -606,6 +581,7 @@ export function createDistiller(options: DistillerOptions): Distiller {
       }
 
       const timezone = (typeof options.timezone === 'function' ? options.timezone() : options.timezone)?.trim() || 'Asia/Shanghai';
+      const findAlias = db.prepare('SELECT alias FROM member_aliases WHERE scope_key = ? AND uid = ? ORDER BY last_seen DESC, alias LIMIT 1');
       const candidates = existingClaims(scopeKey, visibility, personaId, meaningful, now);
       const request: ChatRequest = {
         task: 'distill',
@@ -618,7 +594,11 @@ export function createDistiller(options: DistillerOptions): Distiller {
           },
           {
             role: 'user',
-            content: [meaningful.map((row) => utterancePromptLine(row, timezone)).join('\n'), ...(candidates.length > 0 ? [
+            content: [meaningful.map((row) => {
+              const alias = visibility === 'group_shared' && row.author_id
+                ? (findAlias.get(scopeKey, row.author_id) as { alias: string } | undefined)?.alias : undefined;
+              return utterancePromptLine(row, timezone, alias);
+            }).join('\n'), ...(candidates.length > 0 ? [
               '已有相关活跃事实：',
               ...candidates.map(({ id, content, subject_key, expires_at }) => JSON.stringify({ id, subjectKey: subject_key, content, expiresAt: expires_at })),
             ] : [])].join('\n'),
@@ -669,7 +649,6 @@ export function createDistiller(options: DistillerOptions): Distiller {
           const writeNow = nowFn();
           const candidateIds = new Set(candidates.map((candidate) => candidate.id));
           const newIds = new Map<string, string>();
-          const sourceIds = new Map(meaningful.map((row) => [row.seq, row.id]));
           const replacements = new Map((output.supersedes ?? []).map((item) => [item.srcRef, item.targetAtomId]));
           let claims = 0;
           let supersedes = 0;
@@ -679,16 +658,12 @@ export function createDistiller(options: DistillerOptions): Distiller {
             const content = dates.size === 1 ? resolveRelativeDates(draft.content, [...dates][0]!) : draft.content;
             if (content.match(RELATIVE_DATE_RE)) continue;
             const claim = { ...draft, content };
-            if (claim.expiresAt !== undefined && (claim.expiresAt <= writeNow || !evidenceRows.some((row) => row.author_id))) continue;
+            if (claim.expiresAt !== undefined && (claim.expiresAt <= writeNow || !evidenceRows.some((row) => row.author_id && memoryMeta(row.meta).origin === 'inbound'))) continue;
             if (candidateIds.has(claim.ref)) continue;
             const target = replacements.get(claim.ref);
             if (target && (!candidateIds.has(target) || !activeClaim(scopeKey, visibility, personaId, target, writeNow))) continue;
             if (target && !candidates.some((candidate) => candidate.id === target && candidate.subject_key === claim.subjectKey && candidate.expires_at === (claim.expiresAt ?? null))) continue;
-            const evidence = [...new Set(claim.sourceSeqs ?? [])].flatMap((seq) => {
-              const id = sourceIds.get(seq);
-              return id ? [id] : [];
-            });
-            const id = insertClaim(scopeKey, visibility, personaId, claim, evidence, writeNow, target);
+            const id = insertClaim(scopeKey, visibility, personaId, claim, evidenceRows, writeNow, target);
             if (!id) continue;
             newIds.set(claim.ref, id);
             claims += 1;

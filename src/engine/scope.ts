@@ -113,5 +113,6 @@ export function impulseFromEvent(event: UnifiedMessageEvent, now = Date.now()): 
     ...(event.quoted ? { quoted: event.quoted } : {}),
     receivedAt: now,
     ...(event.skipMemory === true ? { skipMemory: true } : {}),
+    meta: { origin: event.synthetic !== true || event.humanInput === true ? 'inbound' : 'synthetic' },
   };
 }

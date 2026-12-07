@@ -16,9 +16,12 @@ import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
 import { readMemoryEvidence } from '../ledger/evidence.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
 import { SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
-import { applySupersede, extractClaimAnchors } from '../ledger/supersede.ts';
+import { writeUntrustedClaim } from '../ledger/review-resolution.ts';
 import { turnPersonaContexts } from './persona-resolve.ts';
 import { scopeKeyOf, viewerOf as viewerOfEvent } from './scope.ts';
+
+/** Tool provenance is set by the reason loop for the event that received the output. */
+export const externalMemoryContext = new WeakSet<UnifiedMessageEvent>();
 
 /** 常驻工具（按 name 排序后进入 Segment 1 稳态前缀）。 */
 export const BUILTIN_TOOL_NAMES = [
@@ -384,53 +387,52 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
             return { ok: true, content: '角色自我记忆已保存', truncated: false };
           }
           const id = `tool-${randomUUID()}`;
-          // 原子落盘 + FTS：进程崩在两步之间会留下"有原子、搜不到"的幽灵记忆。
-          const save = options.db.transaction(() => {
-            if (subjectKey) {
+          const sourceTrust = externalMemoryContext.has(event) ? 'external_tool' : 'model_or_third_party';
+          const meta = { origin: 'tool_memory_save', sourceTrust };
+          if (subjectKey) {
+            const saved = writeUntrustedClaim(options.db, {
+              newClaimId: id, scopeKey: scopeKeyOf(event), visibility: visibilityOf(event), content, subjectKey, personaId, meta,
+            }, 'append');
+            result = saved && 'reviewId' in saved ? '记忆内容与高可信事实冲突，已提交人工审核' : '记忆已保存';
+          } else {
+            // 原子落盘 + FTS：进程崩在两步之间会留下"有原子、搜不到"的幽灵记忆。
+            const save = options.db.transaction(() => {
               const info = options.db
                 .prepare(
                   `INSERT INTO atoms
-                     (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id)
-                   VALUES (?, 'claim', ?, ?, ?, ?, ?, '{"origin":"tool_memory_save"}', ?, ?)`,
+                     (id, kind, scope_key, visibility, content, author_id, author_name, meta, created_at, persona_id)
+                   VALUES (?, 'utterance', ?, ?, ?, ?, ?, ?, ?, ?)`,
                 )
-                .run(id, scopeKeyOf(event), visibilityOf(event), content, subjectKey, extractClaimAnchors(content).join(' '), Date.now(), personaId ?? null);
+                .run(
+                  id,
+                  scopeKeyOf(event),
+                  visibilityOf(event),
+                  content,
+                  event.senderId,
+                  event.senderName ?? null,
+                  JSON.stringify(meta),
+                  Date.now(),
+                  personaId ?? null,
+                );
               indexAtomFts(options.db, { seq: Number(info.lastInsertRowid), content });
-              return;
-            }
-            const info = options.db
-              .prepare(
-                `INSERT INTO atoms
-                   (id, kind, scope_key, visibility, content, author_id, author_name, meta, created_at, persona_id)
-                 VALUES (?, 'utterance', ?, ?, ?, ?, ?, '{"origin":"tool_memory_save"}', ?, ?)`,
-              )
-              .run(
-                id,
-                scopeKeyOf(event),
-                visibilityOf(event),
-                content,
-                event.senderId,
-                event.senderName ?? null,
-                Date.now(),
-                personaId ?? null,
-              );
-            indexAtomFts(options.db, { seq: Number(info.lastInsertRowid), content });
-          });
-          save();
-          result = '记忆已保存';
+            });
+            save();
+            result = '记忆已保存';
+          }
         } else if (name === 'memory_supersede') {
           const content = str(args, 'content');
           const subjectKey = str(args, 'subjectKey');
           if (!content || !subjectKey) return { ok: false, reason: '缺少更替参数' };
-          // FTS 由 applySupersede 在自身事务内写入，这里不再手工补，避免双写/漏写分叉。
-          applySupersede(options.db, {
+          const saved = writeUntrustedClaim(options.db, {
             scopeKey: scopeKeyOf(event),
             visibility: visibilityOf(event),
             content,
             subjectKey,
             personaId,
+            meta: { origin: 'tool_memory_supersede', sourceTrust: externalMemoryContext.has(event) ? 'external_tool' : 'model_or_third_party' },
             ...(str(args, 'targetAtomId') ? { targetAtomId: str(args, 'targetAtomId')! } : {}),
-          });
-          result = '记忆已更替';
+          }, 'supersede');
+          result = saved && 'reviewId' in saved ? '记忆内容与高可信事实冲突，已提交人工审核' : '记忆已更替';
         } else if (name === 'read_inbound_file') {
           const reader = inboundFileReader(options.media);
           if (!reader) return { ok: false, reason: '缺少媒体库能力' };

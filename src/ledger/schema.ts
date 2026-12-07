@@ -21,7 +21,7 @@ import type { Database } from 'better-sqlite3';
  */
 
 /** 账本结构版本（写入 ledger_meta，用于未来的结构演进；与 CONTRACT_VERSION 独立）。 */
-export const LEDGER_SCHEMA_VERSION = 8;
+export const LEDGER_SCHEMA_VERSION = 9;
 
 /** 必须存在的普通表（不含 FTS5 虚表）。 */
 export const LEDGER_TABLES = [
@@ -32,6 +32,7 @@ export const LEDGER_TABLES = [
   'persona_sessions',
   'persona_evolutions',
   'member_aliases',
+  'memory_review_queue',
   'media_assets',
   'atom_embeddings',
   'distill_cursor',
@@ -199,8 +200,20 @@ const TRIGGER_DDL: readonly string[] = [
         AND new_atom.visibility = old_atom.visibility
         AND new_atom.visibility = NEW.visibility
         AND new_atom.persona_id IS old_atom.persona_id
-        AND new_atom.subject_key = old_atom.subject_key
+        AND (new_atom.subject_key = old_atom.subject_key OR CASE WHEN json_valid(NEW.meta) THEN (
+          json_extract(NEW.meta, '$.crossSubject') = 1
+          AND json_extract(NEW.meta, '$.reviewId') IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM memory_review_queue review
+            WHERE review.id = json_extract(NEW.meta, '$.reviewId')
+              AND review.scope_key = NEW.scope_key AND review.visibility = NEW.visibility
+              AND review.persona_id IS new_atom.persona_id AND review.kind = 'cross_subject_merge'
+              AND review.status = 'pending'
+              AND EXISTS (SELECT 1 FROM json_each(review.payload_json, '$.targetAtomIds') WHERE value = old_atom.id)
+          )
+        ) ELSE 0 END)
         AND new_atom.subject_key IS NOT NULL
+        AND old_atom.subject_key IS NOT NULL
         AND new_atom.seq > old_atom.seq
         AND new_atom.expires_at IS old_atom.expires_at
         AND (old_atom.expires_at IS NULL OR old_atom.expires_at > NEW.created_at)
@@ -262,6 +275,24 @@ const MEDIA_ASSETS_DDL = `
 
 /** 幂等建表语句；顺序有意义（表 → 索引 → 触发器 → FTS5）。 */
 export const LEDGER_DDL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS memory_review_queue (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('cross_subject_merge', 'trust_conflict', 'core_block_proposal')),
+    scope_key TEXT NOT NULL,
+    persona_id TEXT,
+    visibility TEXT NOT NULL CHECK (visibility IN ('public', 'group_shared', 'private')),
+    dedupe_key TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL DEFAULT '[]',
+    expected_revision INTEGER,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'stale')),
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER
+  );`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_memory_review_pending
+    ON memory_review_queue (scope_key, COALESCE(persona_id, ''), kind, dedupe_key) WHERE status = 'pending';`,
+  `CREATE INDEX IF NOT EXISTS idx_memory_review_scope
+    ON memory_review_queue (scope_key, persona_id, status, created_at DESC);`,
   ATOMS_DDL,
   LINKS_DDL,
   `
@@ -573,7 +604,7 @@ export function initLedgerSchema(db: Database, now: number = Date.now()): void {
     db.prepare(
       `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
        VALUES (?, ?, ?)`,
-    ).run(LEDGER_SCHEMA_VERSION, 'claim_lifecycle', now);
+    ).run(LEDGER_SCHEMA_VERSION, 'memory_review_queue', now);
     // storage-sqlite 在 ledger 初始化之前就要能拒绝高版本库，因此在它自己的 meta 表同步一份版本。
     try {
       db.prepare(

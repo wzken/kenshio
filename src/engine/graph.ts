@@ -234,7 +234,7 @@ export function shouldPersistImpulse(impulse: UnifiedImpulse): boolean {
 }
 
 /** Node 0：IngestAndEnrich。斜杠/skipMemory 不写 atoms；普通消息落 utterance 并建 FTS。 */
-export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId?: string): IngestResult {
+export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId?: string, mediaShas: readonly string[] = []): IngestResult {
   if (!shouldPersistImpulse(impulse)) {
     return { persisted: false, atomsAdded: 0, reason: 'skip_memory' };
   }
@@ -245,8 +245,8 @@ export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId
       .prepare(
         `INSERT OR IGNORE INTO atoms
            (id, kind, scope_key, visibility, adapter_id, content, author_id, author_name,
-            message_id, enriched_text, meta, created_at, persona_id)
-         VALUES (?, 'utterance', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            message_id, enriched_text, media_sha256, meta, created_at, persona_id)
+         VALUES (?, 'utterance', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         impulse.id,
@@ -258,7 +258,10 @@ export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId
         impulse.senderName ?? null,
         impulse.messageId ?? null,
         impulse.enrichedText ?? null,
-        JSON.stringify({ ...(impulse.meta ?? {}), impulseId: impulse.id }),
+        mediaShas[0] ?? null,
+        JSON.stringify({ ...(impulse.meta ?? {}), impulseId: impulse.id,
+          ...(mediaShas.length ? { inboundMediaShas: mediaShas } : {}),
+          origin: impulse.kind === 'message' && impulse.senderId && impulse.meta?.origin === 'inbound' ? 'inbound' : 'synthetic' }),
         impulse.receivedAt,
         personaId ?? null,
       );

@@ -19,7 +19,7 @@ describe('P5.2 storage hygiene (schema migrations, partial indexes, crash repair
     const migration = db
       .prepare('SELECT version, name FROM schema_migrations ORDER BY version DESC LIMIT 1')
       .get() as { version: number; name: string } | undefined;
-    expect(migration).toMatchObject({ version: LEDGER_SCHEMA_VERSION, name: 'claim_lifecycle' });
+    expect(migration).toMatchObject({ version: LEDGER_SCHEMA_VERSION, name: 'memory_review_queue' });
 
     db.prepare("UPDATE ledger_meta SET value = '999' WHERE key = 'schema_version'").run();
     expect(() => initLedgerSchema(db!)).toThrow(/newer than supported/);

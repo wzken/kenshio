@@ -273,6 +273,13 @@ export interface SupersedeRollbackResult {
   vecRestored: boolean;
 }
 
+export type MemorySourceTrust = 'admin_explicit' | 'inbound_private' | 'inbound_group' | 'model_or_third_party' | 'external_tool';
+
+export interface SupersedeBatchRollbackResult {
+  mergedAtomId: string;
+  restoredAtomIds: readonly string[];
+}
+
 /** 手工“忘记”一条 Claim：写入 tombstone + SUPERSEDES，返回 edge 供 Studio 回滚。 */
 export interface ForgetClaimInput {
   atomId: string;
@@ -469,6 +476,7 @@ export interface CognitiveLedger {
   /** 归档式忘记：tombstone + SUPERSEDES，绝不物理删除原子；返回的 edges 可回滚。 */
   forgetClaim(input: ForgetClaimInput): SupersedeResult;
   rollbackSupersede(edgeSeq: number): SupersedeRollbackResult;
+  rollbackSupersedeBatch(mergedAtomId: string): SupersedeBatchRollbackResult;
   getAtom(id: string): AtomRecord | undefined;
   recentAtoms(scopeKey: ScopeKey, options?: RecentAtomsOptions): AtomRecord[];
   scopeOverview(scopeKey: ScopeKey, personaContext?: PersonaContext): LedgerScopeOverview;

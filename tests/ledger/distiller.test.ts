@@ -133,6 +133,7 @@ describe('WM-04 单一云端 Distiller', () => {
       createdAt: at,
       authorId,
       authorName: authorId ? '测试用户' : null,
+      meta: authorId ? { origin: 'inbound' } : {},
     });
   }
 
@@ -233,7 +234,7 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(system).toContain('连接确认');
     expect(system).toContain('claims 必须返回空数组 []');
     const userPrompt = String(llm.calls[0]!.messages[1]!.content);
-    expect(userPrompt).toContain(`[${valuable}] [时间锚定：2026-01-01] [用户] 用户长期偏好喝无糖拿铁`);
+    expect(userPrompt).toContain(`[${valuable}] [时间锚定：2026-01-01] [用户] [uid:u-test 昵称:测试用户] 用户长期偏好喝无糖拿铁`);
     expect(userPrompt).not.toContain('你好');
     expect(userPrompt).not.toContain('[1] 1');
   });
@@ -263,7 +264,7 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(system).toContain('绝不从 [Bot] 自身的主动搭话、客套回复或自问自答中提取用户事实');
     expect(system).toContain('必须按该条消息的时间锚定成 YYYY-MM-DD 绝对日期');
     const prompt = String(llm.calls[0]!.messages[1]!.content);
-    expect(prompt).toContain(`[${userSeq}] [时间锚定：2026-01-02] [用户] 昨天开始跟进 Kenshio 记忆迁移`);
+    expect(prompt).toContain(`[${userSeq}] [时间锚定：2026-01-02] [用户] [uid:u-test 昵称:测试用户] 昨天开始跟进 Kenshio 记忆迁移`);
     expect(prompt).toContain(`[${botSeq}] [时间锚定：2026-01-03] [Bot] 好的，我会继续跟进这个项目`);
   });
 
@@ -342,7 +343,7 @@ describe('WM-04 单一云端 Distiller', () => {
       db.prepare("SELECT content, meta FROM atoms WHERE kind = 'claim'").all(),
     ).toEqual([{
       content: '用户长期偏好无糖拿铁',
-      meta: JSON.stringify({ distilled: true, category: 'preference', confidence: 0.95 }),
+      meta: JSON.stringify({ distilled: true, category: 'preference', confidence: 0.95, sourceTrust: 'model_or_third_party' }),
     }]);
   });
 
@@ -812,9 +813,9 @@ describe('WM-04 单一云端 Distiller', () => {
     const result = await distiller.distill(SCOPE);
     expect(result).toMatchObject({ ok: true, processed: 3, claims: 3, relations: 0, supersedes: 0 });
     expect(llm.calls.map((call) => call.messages[1]?.content)).toEqual([
-      `[${shared}] [时间锚定：2026-01-01] [用户] 共享发言`,
-      `[${own}] [时间锚定：2026-01-01] [用户] 角色甲发言`,
-      `[${foreign}] [时间锚定：2026-01-01] [用户] 角色乙发言`,
+      `[${shared}] [时间锚定：2026-01-01] [非入站证据] 共享发言`,
+      `[${own}] [时间锚定：2026-01-01] [非入站证据] 角色甲发言`,
+      `[${foreign}] [时间锚定：2026-01-01] [非入站证据] 角色乙发言`,
     ]);
     const claims = db.prepare("SELECT id, persona_id FROM atoms WHERE content = '蒸馏结果' ORDER BY seq").all() as Array<{ id: string; persona_id: string | null }>;
     expect(claims.map((claim) => claim.persona_id)).toEqual([null, 'a', 'b']);

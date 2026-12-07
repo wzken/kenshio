@@ -54,6 +54,8 @@ export type {
   SupersedeInput,
   SupersedeResult,
   SupersedeRollbackResult,
+  SupersedeBatchRollbackResult,
+  MemorySourceTrust,
   ForgetClaimInput,
   MemberAliasRecord,
   LedgerKindStat,

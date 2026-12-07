@@ -48,6 +48,7 @@ import {
   forgetClaim,
   revokeMember,
   rollbackSupersede,
+  rollbackSupersedeBatch,
   type StudioEvidence,
   type StudioGraph,
   type StudioGraphNode,
@@ -61,6 +62,7 @@ import { authHeaders, cn } from '../../lib/utils';
 import type { ScopeSelection } from '../../lib/use-scope-selection';
 import { emitToast as showToast } from '../../lib/use-toast';
 import { ScopeField } from '../../components/ScopeField';
+import { MemoryReviews } from './MemoryReviews';
 import { Button, Modal } from '../../components/ui/coss';
 import './space-lens.css';
 
@@ -70,6 +72,7 @@ type RelationFilter = 'RELATES' | 'SUPERSEDES' | 'DERIVED_FROM';
 interface StarNode extends NodeObject {
   id: string;
   atomId: string;
+  scopeKey: string;
   label: string;
   fullLabel: string;
   kind: KindFilter;
@@ -105,6 +108,10 @@ interface CachedBlobImage {
   status: 'loading' | 'ready' | 'error';
   img?: HTMLImageElement;
   objectUrl?: string;
+}
+
+function scopedMediaUrl(sha: string, scopeKey: string): string {
+  return `/api/media/blobs/${encodeURIComponent(sha)}?scopeKey=${encodeURIComponent(scopeKey)}`;
 }
 
 interface ConfirmState {
@@ -380,12 +387,12 @@ export function SpaceLens({
   }, []);
 
   // 带鉴权加载 `/api/media/blobs/:sha256` 并缓存为 HTMLImageElement（供星图微缩图与抽屉原图共用）。
-  const ensureBlobImage = React.useCallback((sha: string | undefined) => {
-    if (!sha) return;
+  const ensureBlobImage = React.useCallback((sha: string, scopeKey: string) => {
+    const url = scopedMediaUrl(sha, scopeKey);
     const cache = imageCacheRef.current;
-    if (cache.has(sha)) return;
-    cache.set(sha, { status: 'loading' });
-    fetch(`/api/media/blobs/${encodeURIComponent(sha)}`, {
+    if (cache.has(url)) return;
+    cache.set(url, { status: 'loading' });
+    fetch(url, {
       headers: authHeaders(),
       credentials: 'same-origin',
     })
@@ -398,17 +405,17 @@ export function SpaceLens({
         const img = new Image();
         img.decoding = 'async';
         img.onload = () => {
-          cache.set(sha, { status: 'ready', img, objectUrl });
+          cache.set(url, { status: 'ready', img, objectUrl });
           setImageCacheTick((n) => n + 1);
         };
         img.onerror = () => {
           URL.revokeObjectURL(objectUrl);
-          cache.set(sha, { status: 'error' });
+          cache.set(url, { status: 'error' });
         };
         img.src = objectUrl;
       })
       .catch(() => {
-        cache.set(sha, { status: 'error' });
+        cache.set(url, { status: 'error' });
       });
   }, []);
 
@@ -501,7 +508,7 @@ export function SpaceLens({
       .then((next) => {
         if (cancelled) return;
         setEvidence(next);
-        if (next.atom.mediaSha256) ensureBlobImage(next.atom.mediaSha256);
+        if (next.atom.mediaSha256) ensureBlobImage(next.atom.mediaSha256, scope.scopeKey);
       })
       .catch(() => {
         if (!cancelled) setEvidence(null);
@@ -518,7 +525,7 @@ export function SpaceLens({
   React.useEffect(() => {
     if (!graph) return;
     for (const node of graph.nodes) {
-      if (node.mediaSha256) ensureBlobImage(node.mediaSha256);
+      if (node.mediaSha256) ensureBlobImage(node.mediaSha256, node.scopeKey);
     }
   }, [graph, ensureBlobImage]);
 
@@ -556,6 +563,7 @@ export function SpaceLens({
       visibleNodes.push({
         id: raw.id,
         atomId: raw.atomId,
+        scopeKey: raw.scopeKey,
         label: compactNodeLabel(raw),
         fullLabel: raw.label || compactNodeLabel(raw),
         kind,
@@ -713,7 +721,7 @@ export function SpaceLens({
       const baseColor = isDarkCanvas ? meta.starmapColor : meta.classicColor;
       const baseR = baseRadiusOf(node);
       const hasMedia = Boolean(node.mediaSha256);
-      const cachedImg = node.mediaSha256 ? imageCacheRef.current.get(node.mediaSha256) : undefined;
+      const cachedImg = node.mediaSha256 ? imageCacheRef.current.get(scopedMediaUrl(node.mediaSha256, node.scopeKey)) : undefined;
       const imgReady = Boolean(
         cachedImg?.status === 'ready' && cachedImg.img && cachedImg.img.complete && cachedImg.img.naturalWidth > 0,
       );
@@ -953,15 +961,16 @@ export function SpaceLens({
     }
   };
 
-  const handleRollback = (linkId: string) => {
+  const handleRollback = (linkId: string, mergedAtomId?: string) => {
     setConfirmState({
-      title: '撤销这次记忆更新？',
-      message: '撤销后将恢复上一版本的记忆为当前生效状态，历史留痕仍完整保留。',
+      title: mergedAtomId ? '撤销整个合并批次？' : '撤销这次记忆更新？',
+      message: mergedAtomId ? '撤销合并后将恢复这一批次的旧记忆。' : '撤销后将恢复上一版本的记忆为当前生效状态，历史留痕仍完整保留。',
       confirmText: '确认撤销',
       danger: false,
       run: async () => {
         try {
-          await rollbackSupersede(linkId, scope.scopeKey);
+          if (mergedAtomId) await rollbackSupersedeBatch(mergedAtomId, scope.scopeKey);
+          else await rollbackSupersede(linkId, scope.scopeKey);
           showToast('已撤销该次记忆更新，星图已刷新', 'success');
           setLastForget(null);
           refresh();
@@ -1028,9 +1037,8 @@ export function SpaceLens({
 
   const selectedNode = selectedId ? nodeById.get(selectedId) : undefined;
   const selectedMediaSha = selectedNode?.mediaSha256 ?? evidence?.atom?.mediaSha256;
-  const selectedMediaEntry = selectedMediaSha ? imageCacheRef.current.get(selectedMediaSha) : undefined;
-  const selectedMediaSrc =
-    selectedMediaEntry?.objectUrl ?? (selectedMediaSha ? `/api/media/blobs/${encodeURIComponent(selectedMediaSha)}` : '');
+  const selectedMediaUrl = selectedMediaSha ? scopedMediaUrl(selectedMediaSha, selectedNode?.scopeKey ?? scope.scopeKey) : '';
+  const selectedMediaSrc = imageCacheRef.current.get(selectedMediaUrl)?.objectUrl ?? selectedMediaUrl;
   const selectedNeighbors = selectedId ? adjacencyMap.get(selectedId) ?? [] : [];
   const mediaNodeCount = graphData.nodes.filter((n) => Boolean(n.mediaSha256)).length;
 
@@ -1042,6 +1050,7 @@ export function SpaceLens({
         fullscreen ? 'h-screen bg-[#090c12] p-4' : '',
       )}
     >
+      {scope.scopeKey && !fullscreen && <MemoryReviews key={scope.scopeKey} scopeKey={scope.scopeKey} onApproved={refresh} />}
       {/* 顶部极简控制条（单行紧凑不折行） */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -1171,7 +1180,8 @@ export function SpaceLens({
           ) : (
             <div className="divide-y divide-black/[0.06] overflow-y-auto dark:divide-white/[0.06]" style={{ maxHeight: '64vh' }}>
               {graphData.nodes.map((node) => {
-                const mediaEntry = node.mediaSha256 ? imageCacheRef.current.get(node.mediaSha256) : undefined;
+                const mediaUrl = node.mediaSha256 ? scopedMediaUrl(node.mediaSha256, node.scopeKey) : '';
+                const mediaEntry = imageCacheRef.current.get(mediaUrl);
                 return (
                   <button
                     key={node.id}
@@ -1185,7 +1195,7 @@ export function SpaceLens({
                     {node.mediaSha256 ? (
                       <div className="size-10 shrink-0 overflow-hidden rounded-full border border-black/[0.1] bg-zinc-100 dark:border-white/[0.12] dark:bg-zinc-900">
                         <img
-                          src={mediaEntry?.objectUrl ?? `/api/media/blobs/${encodeURIComponent(node.mediaSha256)}`}
+                          src={mediaEntry?.objectUrl ?? mediaUrl}
                           alt=""
                           className="size-full object-cover"
                         />
@@ -1796,10 +1806,10 @@ export function SpaceLens({
                               <span className="truncate opacity-90">已被新版本更新替代</span>
                               <button
                                 type="button"
-                                onClick={() => handleRollback(sup.linkId)}
+                                onClick={() => handleRollback(sup.linkId, sup.mergeBatch ? sup.src : undefined)}
                                 className="shrink-0 cursor-pointer rounded-md bg-amber-500/20 px-2 py-0.5 text-[12px] font-medium text-amber-300 hover:bg-amber-500/30"
                               >
-                                回滚此版本
+                                {sup.mergeBatch ? '撤销整批合并' : '回滚此版本'}
                               </button>
                             </div>
                           ))}

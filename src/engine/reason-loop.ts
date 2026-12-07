@@ -23,6 +23,9 @@ import {
   spillToolOutput,
 } from './tool-spill.ts';
 import { redactLogText } from '../plugins/logging/index.ts';
+import { externalMemoryContext } from './builtin-tools.ts';
+
+const EXTERNAL_CONTEXT_TOOLS = new Set(['web_search', 'web_fetch', 'image_search', 'deep_research', 'search_knowledge_base', 'read_inbound_file']);
 
 /**
  * v2 主线推理循环。
@@ -365,6 +368,7 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
         reminder = repeatGuard.record(call.name, call.args).reminder;
         try {
           const raw = await pipeline.runTool(call.name, call.args, event, signal);
+          if (EXTERNAL_CONTEXT_TOOLS.has(call.name)) externalMemoryContext.add(event);
           if (typeof raw === 'string') {
             output = raw;
           } else {

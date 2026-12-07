@@ -665,6 +665,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     let turnStarted = false;
     let personaContext: PersonaContext | undefined;
     const seenEntries: TurnBatchEntry[] = [];
+    const mediaByAtom = new Map<UnifiedImpulse, readonly string[]>();
     let inboundPersisted = false;
     let inboundSuppressed = false;
     const persistInbound = () => {
@@ -676,7 +677,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }))!);
       const write = db.transaction(() => {
         for (const entry of seenEntries) {
-          ingestAndEnrich(db, entry.impulse, owner.memoryMode === 'persona' ? owner.personaId : undefined);
+          ingestAndEnrich(db, entry.impulse, owner.memoryMode === 'persona' ? owner.personaId : undefined, mediaByAtom.get(entry.impulse));
         }
       });
       write();
@@ -951,6 +952,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
 
       if (abortTurn()) return;
       const enrichedByAtom = new Map<UnifiedImpulse, string>();
+      const stagedMedia = new Map<UnifiedImpulse, readonly string[]>();
       for (const { impulse: item, inbound } of entries) {
         if (!options.enricher || !inbound?.media.length) continue;
         try {
@@ -958,6 +960,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             inbound, impulse: item, visibility: visibilityOfChat(item.chatType), signal,
           });
           if (enriched.enrichedText) enrichedByAtom.set(item, enriched.enrichedText);
+          const shas = enriched.results?.map(({ sha256 }) => sha256) ?? (enriched.sha256 ? [enriched.sha256] : []);
+          if (shas.length) stagedMedia.set(item, [...new Set(shas)]);
         } catch (err) {
           if (!signal.aborted) log.warn('媒体富化失败（已降级）', err);
         }
@@ -1004,6 +1008,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       for (const [item, enrichedText] of enrichedByAtom) {
         item.enrichedText = enrichedText;
       }
+      for (const [item, shas] of stagedMedia) mediaByAtom.set(item, shas);
       const enrichedText = [...entries.flatMap(({ impulse: item }) => [
         item.enrichedText,
         item !== batch.lead.impulse && item.quoted?.text ? `[引用] ${item.quoted.text}` : undefined,

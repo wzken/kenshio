@@ -8,12 +8,15 @@ import type {
   LinkRecord,
   LinkRelation,
   SenderRole,
+  SupersedeBatchRollbackResult,
   SupersedeInput,
   SupersedeResult,
   SupersedeRollbackResult,
   Visibility,
 } from '../contracts.ts';
 import { validatePersonaSelfMemoryContent } from './personas.ts';
+import { claimMediaForSources } from './claim-media.ts';
+import { memoryMeta, persistedClaimTrustRank, sourceTrustRank } from './source-trust.ts';
 import {
   archiveAtomVector,
   indexAtomFts,
@@ -212,6 +215,7 @@ function findSupersedeTarget(
   input: SupersedeInput,
   anchors: readonly string[],
   now: number,
+  allowCrossSubject = false,
 ): AtomRow | undefined {
   if (input.targetAtomId !== undefined) {
     const row = getAtomRow(db, input.targetAtomId);
@@ -223,7 +227,7 @@ function findSupersedeTarget(
     if (row.persona_id !== (input.personaId ?? null)) {
       throw new Error(`SUPERSEDES target persona mismatch: ${input.targetAtomId}`);
     }
-    if (row.subject_key !== input.subjectKey) {
+    if (row.subject_key !== input.subjectKey && !allowCrossSubject) {
       throw new Error(`SUPERSEDES target subject mismatch: ${input.targetAtomId}`);
     }
     if (row.is_active !== 1) throw new Error(`SUPERSEDES target is inactive: ${input.targetAtomId}`);
@@ -265,13 +269,14 @@ function insertLink(
     scopeKey: string;
     visibility: Visibility;
     evidence?: string;
+    meta?: Record<string, unknown>;
     createdAt: number;
   },
 ): LinkRecord {
   const info = db
     .prepare(
       `INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, evidence, meta, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, '{}', ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       input.srcId,
@@ -280,6 +285,7 @@ function insertLink(
       input.scopeKey,
       input.visibility,
       input.evidence ?? null,
+      JSON.stringify(input.meta ?? {}),
       input.createdAt,
     );
   const inserted = info.changes > 0 ? getLinkRow(db, Number(info.lastInsertRowid)) : undefined;
@@ -290,7 +296,13 @@ function insertLink(
   return toLinkRecord(existing);
 }
 
-export function applySupersede(db: Database, input: SupersedeInput): SupersedeResult {
+interface SupersedeOptions {
+  match?: 'explicit';
+  allowCrossSubject?: boolean;
+  reviewId?: string;
+}
+
+export function applySupersede(db: Database, input: SupersedeInput, options: SupersedeOptions = {}): SupersedeResult {
   if (!input.content.trim()) throw new Error('SUPERSEDES content must not be empty');
   if (!input.subjectKey.trim()) throw new Error('SUPERSEDES subjectKey must not be empty');
 
@@ -311,13 +323,33 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
     if (input.targetAtomIds !== undefined && (input.targetAtomId !== undefined || input.targetAtomIds.length === 0 || new Set(input.targetAtomIds).size !== input.targetAtomIds.length)) {
       throw new Error('SUPERSEDES requires distinct explicit target IDs');
     }
+    if (options.allowCrossSubject) {
+      const review = db.prepare(`SELECT payload_json FROM memory_review_queue WHERE id = ? AND scope_key = ?
+        AND visibility = ? AND persona_id IS ? AND kind = 'cross_subject_merge' AND status = 'pending'`)
+        .get(options.reviewId ?? null, input.scopeKey, input.visibility, input.personaId ?? null) as { payload_json: string } | undefined;
+      const payload = review && memoryMeta(review.payload_json);
+      if (!payload || !input.targetAtomIds || input.targetAtomIds.length < 2 ||
+          JSON.stringify(payload.targetAtomIds) !== JSON.stringify(input.targetAtomIds) ||
+          payload.subjectKey !== input.subjectKey || payload.content !== input.content) {
+        throw new Error('Cross-subject SUPERSEDES requires the matching pending review');
+      }
+    }
     const targets = input.targetAtomIds === undefined
-      ? [findSupersedeTarget(db, input, anchors, createdAt)].filter((target): target is AtomRow => target !== undefined)
-      : input.targetAtomIds.map((targetAtomId) => findSupersedeTarget(db, { ...input, targetAtomId }, anchors, createdAt)!);
+      ? options.match === 'explicit' && !input.targetAtomId
+        ? []
+        : [findSupersedeTarget(db, input, anchors, createdAt)].filter((target): target is AtomRow => target !== undefined)
+      : input.targetAtomIds.map((targetAtomId) => findSupersedeTarget(db, { ...input, targetAtomId }, anchors, createdAt, options.allowCrossSubject)!);
+    if (sourceTrustRank(input.meta?.sourceTrust) <= 2 && targets.some((target) => persistedClaimTrustRank(memoryMeta(target.meta)) >= 3)) {
+      throw new Error('Higher-trust claim requires memory review');
+    }
 
+    const media = claimMediaForSources(db, input, input.sourceAtomIds ?? []);
+    const meta = { ...input.meta };
+    delete meta.relatedMediaShas;
+    if (media.relatedMediaShas.length) meta.relatedMediaShas = media.relatedMediaShas;
     db.prepare(
-      `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id, expires_at)
-       VALUES (?, 'claim', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO atoms (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id, expires_at, media_sha256)
+       VALUES (?, 'claim', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       claimId,
       input.scopeKey,
@@ -325,10 +357,11 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
       input.content,
       input.subjectKey,
       anchors.join(' '),
-      JSON.stringify(input.meta ?? {}),
+      JSON.stringify(meta),
       createdAt,
       input.personaId ?? null,
       input.expiresAt ?? null,
+      media.mediaSha256 ?? null,
     );
 
     const edges: LinkRecord[] = [];
@@ -344,6 +377,9 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
           scopeKey: input.scopeKey,
           visibility: input.visibility,
           ...(input.evidence ? { evidence: input.evidence } : {}),
+          meta: options.allowCrossSubject
+            ? { crossSubject: 1, mergeBatch: 1, reviewId: options.reviewId }
+            : targets.length > 1 ? { mergeBatch: 1 } : {},
           createdAt,
         }),
       );
@@ -371,6 +407,11 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
     if (!claimRow) throw new Error('failed to write supersede claim');
     // 新 claim 必须在同一事务内进 FTS：否则 supersede 产生的事实会"存在但检索不到"。
     indexAtomFts(db, { seq: claimRow.seq, content: input.content });
+    if (options.allowCrossSubject) {
+      const update = db.prepare("UPDATE memory_review_queue SET status = 'approved', resolved_at = ? WHERE id = ? AND status = 'pending'")
+        .run(createdAt, options.reviewId ?? null);
+      if (update.changes !== 1) throw new Error('Cross-subject memory review changed during approval');
+    }
     return { claim: toAtomRecord(claimRow), superseded, edges };
   });
 
@@ -382,6 +423,9 @@ export function rollbackSupersede(db: Database, edgeSeq: number): SupersedeRollb
     const edge = getLinkRow(db, edgeSeq);
     if (!edge || edge.relation !== 'SUPERSEDES') {
       return { edgeSeq, restored: false, ftsRestored: false, vecRestored: false };
+    }
+    if (memoryMeta(edge.meta).mergeBatch === 1 || outgoingSupersedes(db, edge.src_id).length > 1) {
+      throw new SupersedeRollbackConflict('Merge batches must be rolled back together');
     }
 
     const target = getAtomRow(db, edge.dst_id);
@@ -416,4 +460,40 @@ export function rollbackSupersede(db: Database, edgeSeq: number): SupersedeRollb
   });
 
   return run();
+}
+
+export class SupersedeRollbackConflict extends Error {}
+
+function outgoingSupersedes(db: Database, atomId: string): Array<{ dst_id: string }> {
+  return db.prepare("SELECT dst_id FROM links WHERE src_id = ? AND relation = 'SUPERSEDES' ORDER BY seq")
+    .all(atomId) as Array<{ dst_id: string }>;
+}
+
+export function rollbackSupersedeBatch(db: Database, mergedAtomId: string): SupersedeBatchRollbackResult {
+  return db.transaction(() => {
+    const merged = getAtomRow(db, mergedAtomId);
+    const now = Date.now();
+    const edges = outgoingSupersedes(db, mergedAtomId);
+    if (!merged || merged.kind !== 'claim' || edges.length < 2) {
+      throw new SupersedeRollbackConflict('Atom is not a merge batch');
+    }
+    if (merged.is_active !== 1 || db.prepare("SELECT 1 FROM links WHERE dst_id = ? AND relation = 'SUPERSEDES'").get(mergedAtomId)) {
+      throw new SupersedeRollbackConflict('Merge batch is inactive or superseded');
+    }
+    db.prepare('UPDATE atoms SET is_active = 0, meta = ? WHERE id = ?')
+      .run(JSON.stringify({ ...memoryMeta(merged.meta), rolledBackAt: now }), mergedAtomId);
+    removeAtomFts(db, merged.seq);
+    archiveAtomVector(db, merged.seq);
+    db.prepare("DELETE FROM links WHERE src_id = ? AND relation = 'SUPERSEDES'").run(mergedAtomId);
+    const restoredAtomIds: string[] = [];
+    for (const { dst_id } of edges) {
+      const atom = getAtomRow(db, dst_id);
+      if (!atom || atom.is_active !== 1) continue;
+      restoredAtomIds.push(atom.id);
+      if (atom.expires_at !== null && atom.expires_at <= now) continue;
+      indexAtomFts(db, { seq: atom.seq, content: atom.content, enrichedText: atom.enriched_text ?? undefined });
+      restoreAtomVector(db, atom.seq);
+    }
+    return { mergedAtomId, restoredAtomIds };
+  }).immediate();
 }

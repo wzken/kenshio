@@ -25,7 +25,8 @@ import type {
 import { indexAtomFts, removeAtomFts } from './indexes.ts';
 import { createPersonaStore, validatePersonaSelfMemoryContent } from './personas.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
-import { applySupersede, rollbackSupersede } from './supersede.ts';
+import { applySupersede, rollbackSupersede, rollbackSupersedeBatch } from './supersede.ts';
+import { persistedClaimTrustRank } from './source-trust.ts';
 
 type Row = Record<string, unknown>;
 
@@ -273,6 +274,16 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       }))();
     },
     link(input: LinkInput): LinkRecord {
+      if (input.relation === 'SUPERSEDES' && input.meta?.crossSubject !== undefined) {
+        throw new Error('Cross-subject SUPERSEDES must be approved through memory review');
+      }
+      if (input.relation === 'SUPERSEDES') {
+        const replacement = this.getAtom(input.srcId);
+        const target = this.getAtom(input.dstId);
+        if (replacement && target && persistedClaimTrustRank(replacement.meta) <= 2 && persistedClaimTrustRank(target.meta) >= 3) {
+          throw new Error('Higher-trust claim requires memory review');
+        }
+      }
       const source = db.prepare('SELECT scope_key, visibility, persona_id FROM atoms WHERE id = ?').get(input.srcId) as Row | undefined;
       const target = db.prepare('SELECT scope_key, visibility, persona_id FROM atoms WHERE id = ?').get(input.dstId) as Row | undefined;
       if (!source || !target || source.scope_key !== input.scopeKey || target.scope_key !== input.scopeKey ||
@@ -290,6 +301,7 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
     },
     supersede(input) { return applySupersede(db, input); },
     rollbackSupersede(edgeSeq) { return rollbackSupersede(db, edgeSeq); },
+    rollbackSupersedeBatch(mergedAtomId) { return rollbackSupersedeBatch(db, mergedAtomId); },
     getAtom(id) {
       const row = db.prepare('SELECT * FROM atoms WHERE id = ?').get(id) as Row | undefined;
       return row ? atomFromRow(row) : undefined;
@@ -327,6 +339,7 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
           subjectKey: target.subjectKey,
           anchors: target.anchors,
           targetAtomId: target.id,
+          meta: { sourceTrust: 'admin_explicit' },
           ...(target.expiresAt !== undefined ? { expiresAt: target.expiresAt } : {}),
           evidence: input.reason ?? 'manual forget',
           ...(input.now !== undefined ? { createdAt: input.now } : {}),

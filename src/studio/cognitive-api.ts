@@ -1,5 +1,6 @@
 import { error, hasInvalidPathEncoding, matchPath, SCOPE_RE, text, viewerFor } from './routes.ts';
 import { parseScopeKey } from '../ledger/privacy.ts';
+import { visibleMediaImage } from '../ledger/claim-media.ts';
 import crypto from 'node:crypto';
 import type {
   AtomRecord,
@@ -9,7 +10,10 @@ import type {
   TurnTraceRecord,
   Visibility,
 } from '../contracts.ts';
-import { rollbackSupersede } from '../ledger/supersede.ts';
+import { listMemoryReviews } from '../ledger/review-queue.ts';
+import { memoryReviewCard, resolveMemoryReview } from '../ledger/review-resolution.ts';
+import { SupersedeRollbackConflict } from '../ledger/supersede.ts';
+import { memoryMeta } from '../ledger/source-trust.ts';
 import type { CognitiveApiOptions, StudioApi, StudioApiRequest, StudioApiResponse, StudioRouteSpec } from './types.ts';
 
 /** `/api/cognitive/*` 按插件声明，由 check-api-wiring 检查前端调用。 */
@@ -17,6 +21,9 @@ export const LEDGER_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
   { method: 'GET', path: '/api/cognitive/graph', auth: 'session', csrf: 'none' },
   { method: 'GET', path: '/api/cognitive/atoms/:id/evidence', auth: 'session', csrf: 'none' },
   { method: 'POST', path: '/api/cognitive/supersede/:linkId/rollback', auth: 'session', csrf: 'same-origin' },
+  { method: 'POST', path: '/api/cognitive/supersede/batch/:atomId/rollback', auth: 'session', csrf: 'same-origin' },
+  { method: 'GET', path: '/api/cognitive/reviews', auth: 'session', csrf: 'none' },
+  { method: 'POST', path: '/api/cognitive/reviews/:id/resolve', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/scopes', auth: 'session', csrf: 'none' },
   { method: 'GET', path: '/api/cognitive/core-blocks', auth: 'session', csrf: 'none' },
   { method: 'PUT', path: '/api/cognitive/core-blocks', auth: 'session', csrf: 'same-origin' },
@@ -249,6 +256,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
           const authorRole = authorId ? 'user' : 'bot';
           const authorName = resolveGraphName(row.author_name ?? authorId, aliasByUid)
             ?? (authorRole === 'user' ? authorId : 'Bot');
+          const mediaSha256 = visibleMediaImage(db, privacy, viewer, atomRecordOf(row), row.media_sha256);
           return {
             id,
             atomId: id,
@@ -272,7 +280,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
             hasEdge: Number(row.has_edge) === 1,
             degree: degreeByNode.get(id) ?? 0,
             createdAt: Number(row.created_at),
-            ...(row.media_sha256 ? { mediaSha256: String(row.media_sha256) } : {}),
+            ...(mediaSha256 ? { mediaSha256 } : {}),
           };
         }),
         edges: links.map((link) => ({
@@ -308,13 +316,16 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
     } catch {
       meta = {};
     }
+    const mediaSha256 = visibleMediaImage(db, privacy, viewer, self, row.media_sha256);
+    delete meta.inboundMediaShas;
+    delete meta.relatedMediaShas;
     const atom = {
       id: String(row.id), kind: row.kind, scopeKey: row.scope_key, visibility: row.visibility,
       content: String(row.content), seq: Number(row.seq), createdAt: Number(row.created_at), meta,
       ...(row.expires_at != null ? { expiresAt: Number(row.expires_at) } : {}),
       accessCount: Number(row.access_count ?? 0),
       ...(typeof meta.confidence === 'number' ? { confidence: meta.confidence } : {}),
-      ...(row.media_sha256 ? { mediaSha256: String(row.media_sha256) } : {}),
+      ...(mediaSha256 ? { mediaSha256 } : {}),
     };
     const links = db.prepare('SELECT * FROM links WHERE src_id = ? OR dst_id = ? ORDER BY seq').all(atomId, atomId) as Array<Record<string, unknown>>;
     const evidence = links
@@ -334,7 +345,9 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
       .filter((item): item is NonNullable<typeof item> => Boolean(item));
     const supersedes = links
       .filter((link) => link.dst_id === atomId && link.relation === 'SUPERSEDES')
-      .map((link) => ({ linkId: String(link.seq), src: link.src_id, dst: link.dst_id, relation: link.relation }));
+      .map((link) => ({ linkId: String(link.seq), src: link.src_id, dst: link.dst_id, relation: link.relation,
+        mergeBatch: memoryMeta(String(link.meta)).mergeBatch === 1 || Boolean(db.prepare(`SELECT 1 FROM links
+          WHERE src_id = ? AND relation = 'SUPERSEDES' AND seq <> ? LIMIT 1`).get(link.src_id, link.seq)) }));
     return { status: 200, body: { atom, evidence, supersedes } };
   }
 
@@ -389,6 +402,8 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
           ...(anchors.length > 0 ? { anchors } : {}),
           ...(sources.length > 0 ? { sourceAtomIds: sources } : {}),
           targetAtomId: target.id,
+          expiresAt: target.expiresAt,
+          meta: { manual: true, source: 'studio', sourceTrust: 'admin_explicit' },
           evidence: 'manual claim via Studio',
         });
         options.backfill?.kick(result.claim.seq);
@@ -416,7 +431,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
         subjectKey,
         ...(anchors.length > 0 ? { anchors } : {}),
         ...(sources.length > 0 ? { sourceAtomIds: sources } : {}),
-        meta: { manual: true, source: 'studio' },
+        meta: { manual: true, source: 'studio', sourceTrust: 'admin_explicit' },
       });
       options.backfill?.kick(atom.seq);
       return { status: 200, body: { atom, superseded: [], links: [] } };
@@ -543,6 +558,46 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
           return graphPayload(request);
         case 'GET /api/cognitive/atoms/:id/evidence':
           return evidencePayload(params.id ?? '', text(request.query?.scopeKey));
+        case 'GET /api/cognitive/reviews': {
+          const scopeKey = text(request.query?.scopeKey);
+          if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
+          const status = request.query?.status ?? 'pending';
+          if (status !== 'pending' && status !== 'approved' && status !== 'rejected' && status !== 'stale') return error(400, 'invalid review status');
+          const caller = viewerFor(scopeKey as ScopeKey);
+          const personaId = text(request.query?.personaId).trim() || null;
+          const reviews = listMemoryReviews(db, caller, personaId, status).map((review) => memoryReviewCard(db, review, caller));
+          return { status: 200, body: { reviews } };
+        }
+        case 'POST /api/cognitive/reviews/:id/resolve': {
+          const scopeKey = text(request.body?.scopeKey ?? request.query?.scopeKey);
+          if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
+          const action = request.body?.action;
+          if (action !== 'approve' && action !== 'reject') return error(400, 'action must be approve or reject');
+          const caller = viewerFor(scopeKey as ScopeKey);
+          const personaId = text(request.body?.personaId ?? request.query?.personaId).trim() || null;
+          const status = resolveMemoryReview(db, { id: params.id ?? '', caller, personaId, action });
+          if (status === 'missing') return error(404, 'review not found');
+          if (status === 'resolved' || status === 'stale') return error(409, status === 'stale' ? 'review is stale' : 'review already resolved');
+          if (status === 'approved') options.backfill?.kick();
+          return { status: 200, body: { status } };
+        }
+        case 'POST /api/cognitive/supersede/batch/:atomId/rollback': {
+          const scopeKey = text(request.body?.scopeKey ?? request.query?.scopeKey);
+          if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
+          const merged = cognitive.getAtom(params.atomId ?? '');
+          const personaId = text(request.body?.personaId ?? request.query?.personaId).trim();
+          const context = personaId ? { personaContext: { personaId, memoryMode: 'persona' as const } } : undefined;
+          if (!merged) return error(404, 'merge batch not found');
+          if (merged.scopeKey !== scopeKey || !privacy.canRead(viewerFor(scopeKey as ScopeKey), merged, context)) {
+            return error(403, 'merge batch is not visible in this scope');
+          }
+          try {
+            return { status: 200, body: { ok: true, result: cognitive.rollbackSupersedeBatch(merged.id) } };
+          } catch (err) {
+            if (err instanceof SupersedeRollbackConflict) return error(409, err.message);
+            throw err;
+          }
+        }
         case 'POST /api/cognitive/supersede/:linkId/rollback': {
           const seq = Number(params.linkId);
           if (!Number.isInteger(seq) || seq <= 0) return error(400, 'linkId must be a positive integer');
@@ -561,8 +616,13 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
           if (!source || !target || !privacy.canRead(viewer, source) || !privacy.canRead(viewer, target)) {
             return error(403, 'link is not visible in this scope');
           }
-          const result = rollbackSupersede(db, seq);
-          return { status: 200, body: { ok: result.restored, result } };
+          try {
+            const result = cognitive.rollbackSupersede(seq);
+            return { status: 200, body: { ok: result.restored, result } };
+          } catch (err) {
+            if (err instanceof SupersedeRollbackConflict) return error(409, err.message);
+            throw err;
+          }
         }
         case 'GET /api/cognitive/scopes': {
           // LIMIT 必须有：atoms 是 append-only，无界 GROUP BY 会在请求线程里同步阻塞事件循环。

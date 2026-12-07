@@ -18,6 +18,7 @@ import type {
 import { quoteFtsTerms } from './fts-tokenizer.ts';
 import { buildFtsQuery, readVectorIndexMarker, segmentForFts } from './indexes.ts';
 import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
+import { claimMediaText } from './claim-media.ts';
 
 const DAY_MS = 86_400_000;
 const MIN_AUTOMATIC_COSINE = 0.35;
@@ -42,6 +43,8 @@ interface AtomRow {
   visibility: Visibility;
   content: string;
   enriched_text: string | null;
+  media_sha256: string | null;
+  meta: string;
   is_active: number;
   author_id: string | null;
   created_at: number;
@@ -184,14 +187,14 @@ export function packRecallHits(ranked: readonly RecallHit[], limit: number, budg
   return { hits, text: lines.join('\n'), truncated: truncated || ranked.length > hits.length };
 }
 
-function toHit(row: AtomRow, score: number, paths: RecallPath[], graphStrength: number | undefined): RecallHit {
+function toHit(row: AtomRow, score: number, paths: RecallPath[], graphStrength: number | undefined, enrichedText: string): RecallHit {
   return {
     seq: row.seq,
     atomId: row.id,
     scopeKey: row.scope_key as ScopeKey,
     visibility: row.visibility,
     content: row.content,
-    ...(row.enriched_text ? { enrichedText: row.enriched_text } : {}),
+    ...(enrichedText ? { enrichedText } : {}),
     score,
     paths,
     ...(graphStrength !== undefined ? { graphStrength } : {}),
@@ -299,7 +302,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     const rows = db
       .prepare(
         `SELECT a.seq, a.id, a.scope_key, a.visibility, a.content, a.enriched_text, a.is_active,
-                a.author_id, a.created_at, a.kind, a.access_count,
+                a.author_id, a.created_at, a.kind, a.access_count, a.media_sha256, a.meta,
                 CASE WHEN json_valid(a.meta) THEN
                   CASE WHEN json_type(a.meta, '$.confidence') IN ('integer', 'real')
                     THEN json_extract(a.meta, '$.confidence') END
@@ -552,10 +555,15 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       const viewer = { ...query.viewer, now: query.viewer.now ?? Date.now() };
       const scopes = privacy.recallScopes(viewer);
       const privacyClause = privacy.clause(viewer, 'a', { personaContext: query.personaContext });
+      const reviewedEvidence = query.automatic ? `AND (a.kind <> 'utterance' OR NOT EXISTS (
+        SELECT 1 FROM memory_review_queue r, json_each(r.payload_json, '$.proposedSourceIds') source
+        WHERE r.scope_key = a.scope_key AND r.persona_id IS a.persona_id AND r.visibility = a.visibility
+          AND r.kind = 'trust_conflict' AND r.status IN ('pending', 'rejected', 'stale') AND source.value = a.id
+      ))` : '';
       const excluded = [...new Set(query.automatic?.inboundAtomIds ?? [])];
       const clause: PrivacyClause = {
         sql: `(${privacyClause.sql}) AND (a.expires_at IS NULL OR a.expires_at > ?)
-              ${excluded.length > 0 ? `AND a.id NOT IN (${placeholders(excluded.length)})` : ''}`,
+              ${excluded.length > 0 ? `AND a.id NOT IN (${placeholders(excluded.length)})` : ''} ${reviewedEvidence}`,
         params: [...privacyClause.params, viewer.now, ...excluded],
       };
       const edgeClause = privacy.clause(viewer, 'l', { visibilityOnly: true });
@@ -671,8 +679,14 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
         if (dropped.size > 0) ordered = ordered.filter(([seq]) => !dropped.has(seq));
       }
       const limit = Math.max(1, Math.floor(query.limit ?? 10));
-      const hitsBySeq = new Map(ordered.map(([seq, entry]) => [seq,
-        toHit(entry.row, Number(entry.score.toFixed(6)), [...entry.paths], graphStrengths.get(seq))]));
+      const hitsBySeq = new Map(ordered.map(([seq, entry]) => {
+        const row = entry.row;
+        const media = row.kind === 'claim' ? claimMediaText(db, privacy, viewer, {
+          scopeKey: row.scope_key as ScopeKey, visibility: row.visibility,
+        }, row.media_sha256, row.meta) : '';
+        const enrichedText = [row.enriched_text, media].filter(Boolean).join('\n  ');
+        return [seq, toHit(row, Number(entry.score.toFixed(6)), [...entry.paths], graphStrengths.get(seq), enrichedText)];
+      }));
       const reserve = [...hitsBySeq.values()].find(isGraphReserve);
       const diversified = diversify(ordered, limit).map(([seq]) => hitsBySeq.get(seq)!);
       const charBudget = Math.max(0, Math.floor(query.charBudget ?? 2000));
