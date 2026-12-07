@@ -1,7 +1,24 @@
 import { api, authHeaders, type ApiError } from './utils';
 
 export interface StudioScope { scopeKey: string; atoms: number; lastAt: number }
-export interface StudioGraphNode {
+export const GRAPH_SOURCE_TRUST_LABELS = {
+  admin_explicit: '人工确认',
+  inbound_private: '私聊直述',
+  inbound_group: '群聊本人直述',
+  model_or_third_party: '模型或第三方',
+  external_tool: '外部工具',
+} as const;
+export interface StudioGraphClaimMetadata {
+  episode?: { validFrom: number; validUntil: number };
+  openLoop?: { dueAt: number; status: 'open' | 'resolved'; resolvedAt?: number };
+  sourceTrust?: keyof typeof GRAPH_SOURCE_TRUST_LABELS;
+}
+export interface StudioGraphFilters {
+  category?: 'episode' | 'open' | 'resolved';
+  sourceTrust?: StudioGraphClaimMetadata['sourceTrust'];
+  access?: 'accessed' | 'unaccessed';
+}
+export interface StudioGraphNode extends StudioGraphClaimMetadata {
   id: string; atomId: string; label: string; kind: string; scopeKey: string;
   visibility: string; seq: number; isActive: boolean; createdAt: number;
   expiresAt?: number; accessCount?: number;
@@ -463,8 +480,8 @@ export async function fetchScopes(): Promise<StudioScope[]> {
   return data.scopes;
 }
 
-export function fetchGraph(scopeKey: string, options: { hops?: number; maxNodes?: number; atSeq?: number } = {}): Promise<StudioGraph> {
-  return api<StudioGraph>('GET', `/api/cognitive/graph${qs({ scopeKey, hops: options.hops, maxNodes: options.maxNodes, atSeq: options.atSeq })}`);
+export function fetchGraph(scopeKey: string, options: StudioGraphFilters & { hops?: number; maxNodes?: number; atSeq?: number } = {}): Promise<StudioGraph> {
+  return api<StudioGraph>('GET', `/api/cognitive/graph${qs({ scopeKey, ...options })}`);
 }
 
 export function fetchEvidence(atomId: string, scopeKey: string): Promise<StudioEvidence> {

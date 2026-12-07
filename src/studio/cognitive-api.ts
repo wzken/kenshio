@@ -13,7 +13,7 @@ import type {
 import { listMemoryReviews } from '../ledger/review-queue.ts';
 import { memoryReviewCard, resolveMemoryReview } from '../ledger/review-resolution.ts';
 import { SupersedeRollbackConflict } from '../ledger/supersede.ts';
-import { memoryMeta } from '../ledger/source-trust.ts';
+import { isMemorySourceTrust, memoryMeta } from '../ledger/source-trust.ts';
 import type { CognitiveApiOptions, StudioApi, StudioApiRequest, StudioApiResponse, StudioRouteSpec } from './types.ts';
 
 /** `/api/cognitive/*` 按插件声明，由 check-api-wiring 检查前端调用。 */
@@ -105,6 +105,22 @@ function cleanGraphText(raw: unknown): string {
   return String(raw ?? '').replace(/\s+/g, ' ').trim();
 }
 
+function graphClaimMetadata(row: Record<string, unknown>) {
+  if (row.kind !== 'claim') return {};
+  const { category, sourceTrust, validFrom, validUntil, openLoop: rawLoop } = memoryMeta(String(row.meta ?? '{}'));
+  const loop = coreBlockMeta(rawLoop);
+  const openLoop = typeof loop?.dueAt === 'number' && (loop.status === 'open' || loop.status === 'resolved')
+    ? { dueAt: loop.dueAt, status: loop.status, ...(typeof loop.resolvedAt === 'number' ? { resolvedAt: loop.resolvedAt } : {}) }
+    : undefined;
+  return {
+    ...(category === 'episode' && typeof validFrom === 'number' && typeof validUntil === 'number'
+      ? { episode: { validFrom, validUntil } }
+      : {}),
+    ...(openLoop ? { openLoop } : {}),
+    ...(isMemorySourceTrust(sourceTrust) ? { sourceTrust } : {}),
+  };
+}
+
 /**
  * 把 `content` / `subject_key` 解析成可读人名：
  * 命中本群 `member_aliases`（uid → 昵称）则用昵称，否则原样返回。
@@ -167,13 +183,40 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
       const alias = String(row.alias ?? '').trim();
       if (uid && alias && !aliasByUid.has(uid)) aliasByUid.set(uid, alias);
     }
-    const atFilter = Number.isFinite(atSeq) ? ' AND a.seq <= ?' : '';
+    const atFilter = atSeq !== undefined && Number.isFinite(atSeq) ? ' AND a.seq <= ?' : '';
+    const category = request.query?.category;
+    const sourceTrust = request.query?.sourceTrust;
+    const access = request.query?.access;
+    if (category !== undefined && category !== 'episode' && category !== 'open' && category !== 'resolved') return error(400, 'invalid category');
+    if (sourceTrust !== undefined && !isMemorySourceTrust(sourceTrust)) return error(400, 'invalid sourceTrust');
+    if (access !== undefined && access !== 'accessed' && access !== 'unaccessed') return error(400, 'invalid access');
+    const predicates: string[] = [];
+    const params: unknown[] = atFilter ? [atSeq] : [];
+    // 旧条目的 meta 可能不是合法 JSON，先在 SQL 层隔离再筛选。
+    const metadata = "CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END";
+    if (category === 'episode') {
+      predicates.push(`json_extract(${metadata}, '$.category') = 'episode'
+        AND json_type(${metadata}, '$.validFrom') IN ('integer', 'real')
+        AND json_type(${metadata}, '$.validUntil') IN ('integer', 'real')`);
+    } else if (category !== undefined) {
+      predicates.push(`json_extract(${metadata}, '$.openLoop.status') = ?
+        AND json_type(${metadata}, '$.openLoop.dueAt') IN ('integer', 'real')`);
+      params.push(category);
+    }
+    if (sourceTrust !== undefined) {
+      predicates.push(`json_extract(${metadata}, '$.sourceTrust') = ?`);
+      params.push(sourceTrust);
+    }
+    if (access) predicates.push(access === 'accessed' ? 'a.access_count > 0' : 'a.access_count = 0');
+    const semanticFilter = predicates.length ? ` AND a.kind = 'claim' AND ${predicates.join(' AND ')}` : '';
+    const graphFilter = `${atFilter}${semanticFilter} AND ${clause.sql}`;
+    params.push(...clause.params);
     // Space Lens 优先选“有边节点 + claim/实体锚点”，再用近期孤立节点填满额度。
     // 这样大群不会被最近的 utterance 占满导致图谱看不到关系。
     const totalNodes = Number(
       (db.prepare(
-        `SELECT COUNT(*) AS c FROM atoms a WHERE a.scope_key = ?${atFilter} AND ${clause.sql}`,
-      ).get(scopeKey, ...(Number.isFinite(atSeq) ? [atSeq] : []), ...clause.params) as { c: number }).c,
+        `SELECT COUNT(*) AS c FROM atoms a WHERE a.scope_key = ?${graphFilter}`,
+      ).get(scopeKey, ...params) as { c: number }).c,
     );
     // atSeq 滑块的合法上界：不受 maxNodes 截断影响。
     const maxSeq = Number(
@@ -185,7 +228,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
       `SELECT a.*,
         CASE WHEN EXISTS (SELECT 1 FROM links l WHERE l.src_id = a.id OR l.dst_id = a.id) THEN 1 ELSE 0 END AS has_edge
        FROM atoms a
-       WHERE a.scope_key = ?${atFilter} AND ${clause.sql}
+       WHERE a.scope_key = ?${graphFilter}
        ORDER BY has_edge DESC,
          CASE
            WHEN a.meta LIKE '%"entityAnchor":true%' THEN 0
@@ -194,7 +237,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
          END,
          a.seq DESC
        LIMIT ?`,
-    ).all(scopeKey, ...(Number.isFinite(atSeq) ? [atSeq] : []), ...clause.params, maxNodes + 1) as Array<Record<string, unknown>>;
+    ).all(scopeKey, ...params, maxNodes + 1) as Array<Record<string, unknown>>;
     let truncated = rows.length > maxNodes;
     const visibleRows = rows.slice(0, maxNodes);
     const ids = new Set(visibleRows.map((row) => String(row.id)));
@@ -220,8 +263,8 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
         const placeholders = [...neighborIds].map(() => '?').join(',');
         // 邻居是 2 跳扩展，同样受时间回溯约束：漏掉 atFilter 会把 atSeq 之后的未来节点混进历史视图。
         const neighbors = db.prepare(
-          `SELECT a.* FROM atoms a WHERE a.id IN (${placeholders})${atFilter} AND ${clause.sql} ORDER BY a.seq DESC LIMIT ?`,
-        ).all(...neighborIds, ...(Number.isFinite(atSeq) ? [atSeq] : []), ...clause.params, Math.max(0, maxNodes - visibleRows.length)) as Array<Record<string, unknown>>;
+          `SELECT a.* FROM atoms a WHERE a.id IN (${placeholders})${graphFilter}${semanticFilter ? ' AND a.scope_key = ?' : ''} ORDER BY a.seq DESC LIMIT ?`,
+        ).all(...neighborIds, ...params, ...(semanticFilter ? [scopeKey] : []), Math.max(0, maxNodes - visibleRows.length)) as Array<Record<string, unknown>>;
         for (const row of neighbors) {
           if (visibleRows.length >= maxNodes) { truncated = true; break; }
           visibleRows.push(row);
@@ -277,6 +320,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
             isActive: Number(row.is_active) === 1 && (row.expires_at == null || Number(row.expires_at) > Date.now()),
             ...(row.expires_at != null ? { expiresAt: Number(row.expires_at) } : {}),
             accessCount: Number(row.access_count ?? 0),
+            ...graphClaimMetadata(row),
             entityAnchor,
             hasEdge: Number(row.has_edge) === 1,
             degree: degreeByNode.get(id) ?? 0,

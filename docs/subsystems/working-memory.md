@@ -24,6 +24,8 @@
 
 ## 源码与验证
 
+真实回合验收通过模型替身捕获完整 `ChatRequest`。[`memory-v4-e2e.test.ts`](../../tests/engine/memory-v4-e2e.test.ts) 验证低信源冲突待审、批准的程序性规则进入模型前缀、非批准窗口的缓存哈希稳定、寒暄跳过嵌入及未知事实弃权。
+
 - 实现：[working-memory.ts](../../src/ledger/working-memory.ts)、[turn-runner.ts](../../src/engine/turn-runner.ts)、[reason-loop.ts](../../src/engine/reason-loop.ts)
 - 测试：[working-memory.test.ts](../../tests/ledger/working-memory.test.ts)、[final-prompt-golden.test.ts](../../tests/eval/final-prompt-golden.test.ts)、[live-turn.test.ts](../../tests/engine/live-turn.test.ts)
 - 命令：`npx vitest run tests/ledger/working-memory.test.ts tests/eval/final-prompt-golden.test.ts tests/engine/live-turn.test.ts`

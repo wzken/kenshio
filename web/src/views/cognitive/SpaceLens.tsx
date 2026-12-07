@@ -43,6 +43,7 @@ import {
   distillScope,
   fetchEvidence,
   fetchGraph,
+  GRAPH_SOURCE_TRUST_LABELS,
   fetchHealth,
   fetchMembers,
   forgetClaim,
@@ -51,6 +52,8 @@ import {
   rollbackSupersedeBatch,
   type StudioEvidence,
   type StudioGraph,
+  type StudioGraphClaimMetadata,
+  type StudioGraphFilters,
   type StudioGraphNode,
   type StudioHealth,
   type StudioMember,
@@ -69,7 +72,7 @@ import './space-lens.css';
 type KindFilter = 'entity' | 'claim' | 'directive' | 'utterance';
 type RelationFilter = 'RELATES' | 'SUPERSEDES' | 'DERIVED_FROM';
 
-interface StarNode extends NodeObject {
+interface StarNode extends NodeObject, StudioGraphClaimMetadata {
   id: string;
   atomId: string;
   scopeKey: string;
@@ -305,6 +308,8 @@ export function SpaceLens({
   });
   const [showOrphans, setShowOrphans] = React.useState(false);
   const [showUtterances, setShowUtterances] = React.useState(false);
+  const [memoryFilters, setMemoryFilters] = React.useState<StudioGraphFilters>({});
+  const { category, sourceTrust, access } = memoryFilters;
   const [hudOpen, setHudOpen] = React.useState(false);
   const [fullscreen, setFullscreen] = React.useState(false);
 
@@ -445,6 +450,9 @@ export function SpaceLens({
     fetchGraph(scope.scopeKey, {
       hops,
       maxNodes,
+      category,
+      sourceTrust,
+      access,
       ...(atSeq !== null ? { atSeq } : {}),
     })
       .then((next) => {
@@ -459,7 +467,7 @@ export function SpaceLens({
     return () => {
       cancelled = true;
     };
-  }, [scope.scopeKey, hops, maxNodes, atSeq, reload]);
+  }, [scope.scopeKey, hops, maxNodes, atSeq, reload, category, sourceTrust, access]);
 
   // 拉取记忆健康度
   React.useEffect(() => {
@@ -557,7 +565,7 @@ export function SpaceLens({
       const kind = kindOf(raw.kind, raw.entityAnchor);
       if (!kindFilters[kind]) continue;
       if (kind === 'utterance' && !showUtterances) continue;
-      if (!showOrphans && isOrphan(raw) && !raw.entityAnchor && !raw.mediaSha256) continue;
+      if (!showOrphans && !category && !sourceTrust && !access && isOrphan(raw) && !raw.entityAnchor && !raw.mediaSha256) continue;
       const cached = posCacheRef.current.get(raw.id);
       visibleIds.add(raw.id);
       visibleNodes.push({
@@ -575,6 +583,9 @@ export function SpaceLens({
         createdAt: raw.createdAt,
         expiresAt: raw.expiresAt,
         accessCount: raw.accessCount,
+        episode: raw.episode,
+        openLoop: raw.openLoop,
+        sourceTrust: raw.sourceTrust,
         visibility: raw.visibility,
         ...(raw.subjectName ? { subjectName: raw.subjectName } : {}),
         ...(raw.authorRole ? { authorRole: raw.authorRole } : {}),
@@ -604,7 +615,7 @@ export function SpaceLens({
     }
 
     return { nodes: visibleNodes, links: visibleLinks };
-  }, [graph, kindFilters, relationFilters, showOrphans, showUtterances]);
+  }, [graph, kindFilters, relationFilters, showOrphans, showUtterances, category, sourceTrust, access]);
 
   // 计算 1 跳邻接表（用于点亮星座邻域 & 抽屉里的一键飞跃）
   const adjacencyMap = React.useMemo(() => {
@@ -1164,6 +1175,48 @@ export function SpaceLens({
         </div>
       </div>
 
+      <div role="group" aria-label="长期记忆筛选" className="flex flex-wrap gap-1.5">
+        <select
+          aria-label="情景与承诺"
+          value={category ?? ''}
+          onChange={(event) => {
+            const value = event.target.value as NonNullable<StudioGraphFilters['category']> | '';
+            setMemoryFilters((prev) => ({ ...prev, category: value || undefined }));
+          }}
+          className="h-8 rounded-[10px] border border-[var(--coss-border-strong)] bg-[var(--coss-input-bg)] px-2 text-[13px] text-[var(--coss-text)]"
+        >
+          <option value="">不限情景与承诺</option>
+          <option value="episode">情景摘要</option>
+          <option value="open">待闭环承诺</option>
+          <option value="resolved">已结案承诺</option>
+        </select>
+        <select
+          aria-label="记忆信源"
+          value={sourceTrust ?? ''}
+          onChange={(event) => {
+            const value = event.target.value as NonNullable<StudioGraphFilters['sourceTrust']> | '';
+            setMemoryFilters((prev) => ({ ...prev, sourceTrust: value || undefined }));
+          }}
+          className="h-8 rounded-[10px] border border-[var(--coss-border-strong)] bg-[var(--coss-input-bg)] px-2 text-[13px] text-[var(--coss-text)]"
+        >
+          <option value="">不限信源</option>
+          {Object.entries(GRAPH_SOURCE_TRUST_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+        <select
+          aria-label="记忆访问"
+          value={access ?? ''}
+          onChange={(event) => {
+            const value = event.target.value as NonNullable<StudioGraphFilters['access']> | '';
+            setMemoryFilters((prev) => ({ ...prev, access: value || undefined }));
+          }}
+          className="h-8 rounded-[10px] border border-[var(--coss-border-strong)] bg-[var(--coss-input-bg)] px-2 text-[13px] text-[var(--coss-text)]"
+        >
+          <option value="">不限访问次数</option>
+          <option value="accessed">已访问</option>
+          <option value="unaccessed">未访问</option>
+        </select>
+      </div>
+
       {/* 主星图舞台 / 清单视图 */}
       {viewMode === 'list' ? (
         <div className="kenshio-surface flex-1 overflow-hidden rounded-[16px]">
@@ -1707,7 +1760,7 @@ export function SpaceLens({
                     )}
                     <span>{formatRelativeTime(selectedNode.createdAt)}</span>
                     {selectedNode.expiresAt !== undefined && <span>· {selectedNode.expiresAt <= Date.now() ? "已过期" : "有效至"} {formatTime(selectedNode.expiresAt)}</span>}
-                    {selectedNode.kind === "claim" && selectedNode.accessCount !== undefined && <span>· 显式访问 {selectedNode.accessCount}</span>}
+                    {selectedNode.rawKind === 'claim' && selectedNode.accessCount !== undefined && <span>· 访问 {selectedNode.accessCount} 次</span>}
                     <span>·</span>
                     <span>{formatVisibility(selectedNode.visibility)}</span>
                     {selectedNode.subjectName && (
@@ -1724,6 +1777,32 @@ export function SpaceLens({
                     )}
                   </div>
                 </div>
+
+                {(selectedNode.episode || selectedNode.openLoop || selectedNode.sourceTrust) && (
+                  <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-[12px]">
+                    {selectedNode.episode && (
+                      <>
+                        <dt className="opacity-65">情景区间</dt>
+                        <dd>{formatTime(selectedNode.episode.validFrom)} 至 {formatTime(selectedNode.episode.validUntil)}</dd>
+                      </>
+                    )}
+                    {selectedNode.openLoop && (
+                      <>
+                        <dt className="opacity-65">承诺</dt>
+                        <dd>
+                          {selectedNode.openLoop.status === 'resolved' ? '已结案' : '待闭环'} · 到期 {formatTime(selectedNode.openLoop.dueAt)}
+                          {selectedNode.openLoop.resolvedAt !== undefined && ` · 结案 ${formatTime(selectedNode.openLoop.resolvedAt)}`}
+                        </dd>
+                      </>
+                    )}
+                    {selectedNode.sourceTrust && (
+                      <>
+                        <dt className="opacity-65">信源</dt>
+                        <dd>{GRAPH_SOURCE_TRUST_LABELS[selectedNode.sourceTrust]}</dd>
+                      </>
+                    )}
+                  </dl>
+                )}
 
                 {/* 关联节点一键飞跃跳转 */}
                 {selectedNeighbors.length > 0 && (

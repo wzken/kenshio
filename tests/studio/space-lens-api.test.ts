@@ -91,6 +91,57 @@ describe('STUDIO-02 Space Lens 图数据契约', () => {
     });
   });
 
+  it('STUDIO-02: 语义筛选在节点截断前生效，遵守作用域、可见性、人格与时间边界', async () => {
+    const { db, api } = setup();
+    const episode = { category: 'episode', validFrom: 1_000, validUntil: 2_000, sourceTrust: 'inbound_group' };
+    const plainSeq = seedAtom(db, { id: 'plain', kind: 'claim', scopeKey: SCOPE, subjectKey: 'plain' });
+    const startSeq = seedAtom(db, { id: 'event', kind: 'claim', scopeKey: SCOPE, subjectKey: 'episode:2026-01-01', meta: episode });
+    seedAtom(db, { id: 'outside', kind: 'claim', scopeKey: 'qq:group:999', subjectKey: 'event', visibility: 'public', meta: episode });
+    seedAtom(db, { id: 'private', kind: 'claim', scopeKey: SCOPE, subjectKey: 'event', visibility: 'private', meta: episode });
+    seedAtom(db, { id: 'persona', kind: 'claim', scopeKey: SCOPE, subjectKey: 'event', personaId: 'alpha', meta: episode });
+    seedAtom(db, { id: 'utterance', scopeKey: SCOPE, meta: episode });
+    seedAtom(db, { id: 'invalid', kind: 'claim', scopeKey: SCOPE, subjectKey: 'invalid' });
+    db.prepare("UPDATE atoms SET meta = 'invalid JSON' WHERE id = 'invalid'").run();
+    seedAtom(db, {
+      id: 'pending', kind: 'claim', scopeKey: SCOPE, subjectKey: 'pending',
+      meta: { openLoop: { dueAt: 3_000, status: 'open' }, sourceTrust: 'inbound_group' },
+    });
+    seedAtom(db, {
+      id: 'resolved', kind: 'claim', scopeKey: SCOPE, subjectKey: 'resolved',
+      meta: { openLoop: { dueAt: 3_000, status: 'resolved', resolvedAt: 2_500 }, sourceTrust: 'admin_explicit' },
+    });
+    db.prepare("UPDATE atoms SET access_count = 2 WHERE id = 'event'").run();
+    db.prepare(
+      `INSERT INTO links (src_id, dst_id, relation, scope_key, visibility, created_at)
+       VALUES ('event', 'outside', 'RELATES', ?, 'group_shared', 1), ('resolved', 'plain', 'RELATES', ?, 'group_shared', 1)`,
+    ).run(SCOPE, SCOPE);
+
+    function request(query: Record<string, string>) {
+      return api.handle({ method: 'GET', path: '/api/cognitive/graph', query: { scopeKey: SCOPE, ...query } });
+    }
+
+    const unfiltered = await request({ maxNodes: '1' });
+    expect(unfiltered.body).toMatchObject({ nodes: [{ id: 'resolved' }], meta: { truncated: true, maxSeq: expect.any(Number) } });
+    const filtered = await request({ category: 'episode', sourceTrust: 'inbound_group', access: 'accessed', maxNodes: '1' });
+    expect(filtered.body).toMatchObject({
+      nodes: [{ id: 'event', episode: { validFrom: 1_000, validUntil: 2_000 }, sourceTrust: 'inbound_group', accessCount: 2 }],
+      edges: [],
+      meta: { totalNodes: 1, truncated: false },
+    });
+    expect((await request({ category: 'episode', hops: '2' })).body).toMatchObject({ nodes: [{ id: 'event' }], edges: [] });
+    expect((await request({ category: 'episode', atSeq: String(startSeq - 1) })).body).toMatchObject({ nodes: [] });
+    expect((await request({ atSeq: String(plainSeq) })).body).toMatchObject({ nodes: [{ id: 'plain' }] });
+    expect((await request({ category: 'open', access: 'unaccessed' })).body).toMatchObject({
+      nodes: [{ id: 'pending', openLoop: { dueAt: 3_000, status: 'open' } }],
+    });
+    expect((await request({ category: 'resolved' })).body).toMatchObject({
+      nodes: [{ id: 'resolved', openLoop: { status: 'resolved', resolvedAt: 2_500 } }],
+    });
+    expect((await request({ sourceTrust: 'made-up' })).status).toBe(400);
+    expect((await request({ category: '%invalid%' })).status).toBe(400);
+    expect((await request({ access: '42' })).status).toBe(400);
+  });
+
   it('STUDIO-02: forget 只写 tombstone + SUPERSEDES，跨 scope 拒绝且可回滚恢复', async () => {
     const { db, api } = setup();
     seedAtom(db, {

@@ -40,6 +40,10 @@ Ledger 持有认知原子、关系边、核心记忆块和检索索引。隐私�
 
 权限信息无效、授权状态不可判定或 scope 无效时，查询不返回受限结果。向量索引不可用时可使用设计规定的 FTS 降级路径，但不得绕过隐私墙。数据库 schema 版本高于当前版本时，启动写入前必须拒绝。
 
+## Studio 星图
+
+`GET /api/cognitive/graph` 在作用域、隐私墙与回溯约束之内应用情景、承诺状态、信源和访问计数筛选，再按节点上限返回结果。节点详情显示对应字段。真实审核候选的误报率口径与观察计划见 [P4 语义记录](../changes/memory-v4-p4.md)。
+
 ## 源码与验证
 
 - 实现：[privacy.ts](../../src/ledger/privacy.ts)、[recall.ts](../../src/ledger/recall.ts)、[service.ts](../../src/ledger/service.ts)、[supersede.ts](../../src/ledger/supersede.ts)、[schema.ts](../../src/ledger/schema.ts)
