@@ -21,7 +21,7 @@ import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
 
 const DAY_MS = 86_400_000;
 const MIN_AUTOMATIC_COSINE = 0.35;
-export const MIN_GRAPH_RESERVE_STRENGTH = 0.35;
+const MIN_GRAPH_RESERVE_STRENGTH = 0.35;
 const QUESTION_WORDS = new Set(['请问', '什么', '怎么', '如何', '多少', '哪', '哪里', '哪儿', '哪些', '哪个', '是否',
   '知道', '记得', '想起', '告诉', '一下', '一下子', '现在', '目前', '我的', '你的', '记忆',
   'a', 'am', 'an', 'and', 'are', 'can', 'could', 'do', 'did', 'i', 'is', 'me', 'my', 'of', 'please', 'tell',
@@ -136,10 +136,52 @@ function uniqueNumbers(values: readonly number[]): number[] {
   return out;
 }
 
-export function keepGraphRecallHit<T>(ranked: readonly T[], reserve: T | undefined, limit: number): T[] {
-  const hits = ranked.slice(0, limit);
-  if (limit >= 6 && reserve && !hits.includes(reserve)) hits.splice(limit - 1, 1, reserve);
-  return hits;
+function recallLine(hit: RecallHit): string {
+  return `[${hit.seq}] ${hit.content}${hit.enrichedText ? `\n  ${hit.enrichedText}` : ''}`;
+}
+
+export function isGraphReserve(hit: RecallHit): boolean {
+  return hit.paths.length === 1 && hit.paths[0] === 'graph'
+    && (hit.graphStrength ?? 0) >= MIN_GRAPH_RESERVE_STRENGTH;
+}
+
+export function packRecallHits(ranked: readonly RecallHit[], limit: number, budget: number, reserve?: RecallHit) {
+  const reserved = limit >= 6 && budget > 0 ? reserve : undefined;
+  const reservedLine = reserved ? recallLine(reserved).slice(0, budget) : '';
+  const slots = limit - (reserved ? 1 : 0);
+  const hits: RecallHit[] = [];
+  const lines: string[] = [];
+  let remaining = budget - reservedLine.length;
+  let ordinaryHits = 0;
+  let truncated = reserved !== undefined && reservedLine.length < recallLine(reserved).length;
+  for (const hit of ranked) {
+    if (hit === reserved) {
+      hits.push(hit);
+      lines.push(reservedLine);
+      continue;
+    }
+    if (ordinaryHits === slots) break;
+    const separator = lines.length > 0 || reserved ? 1 : 0;
+    const line = recallLine(hit);
+    if (line.length + separator > remaining) {
+      truncated = true;
+      if (hits.length === 0 && !reserved && remaining > 0) {
+        hits.push(hit);
+        lines.push(line.slice(0, remaining));
+        break;
+      }
+      continue;
+    }
+    remaining -= line.length + separator;
+    ordinaryHits += 1;
+    hits.push(hit);
+    lines.push(line);
+  }
+  if (reserved && !hits.includes(reserved)) {
+    hits.push(reserved);
+    lines.push(reservedLine);
+  }
+  return { hits, text: lines.join('\n'), truncated: truncated || ranked.length > hits.length };
 }
 
 function toHit(row: AtomRow, score: number, paths: RecallPath[], graphStrength: number | undefined): RecallHit {
@@ -629,28 +671,12 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
         if (dropped.size > 0) ordered = ordered.filter(([seq]) => !dropped.has(seq));
       }
       const limit = Math.max(1, Math.floor(query.limit ?? 10));
-      const reserve = ordered.find(([seq, entry]) => entry.paths.size === 1
-        && (graphStrengths.get(seq) ?? 0) >= MIN_GRAPH_RESERVE_STRENGTH);
-      const diversified = keepGraphRecallHit(diversify(ordered, limit), reserve, limit);
+      const hitsBySeq = new Map(ordered.map(([seq, entry]) => [seq,
+        toHit(entry.row, Number(entry.score.toFixed(6)), [...entry.paths], graphStrengths.get(seq))]));
+      const reserve = [...hitsBySeq.values()].find(isGraphReserve);
+      const diversified = diversify(ordered, limit).map(([seq]) => hitsBySeq.get(seq)!);
       const charBudget = Math.max(0, Math.floor(query.charBudget ?? 2000));
-      const hits: RecallHit[] = [];
-      let text = '';
-      let truncated = false;
-      for (const [seq, entry] of diversified) {
-        const line = `[${seq}] ${entry.row.content}${entry.row.enriched_text ? `\n  ${entry.row.enriched_text}` : ''}`;
-        const next = text ? `${text}\n${line}` : line;
-        if (next.length > charBudget) {
-          truncated = true;
-          if (hits.length === 0 && charBudget > 0) {
-            text = line.slice(0, charBudget);
-            hits.push(toHit(entry.row, Number(entry.score.toFixed(6)), [...entry.paths], graphStrengths.get(seq)));
-          }
-          continue;
-        }
-        text = next;
-        hits.push(toHit(entry.row, Number(entry.score.toFixed(6)), [...entry.paths], graphStrengths.get(seq)));
-      }
-      if (ordered.length > hits.length) truncated = true;
+      const { hits, text, truncated } = packRecallHits(diversified, limit, charBudget, reserve);
 
       const funnels: RecallFunnel[] = paths.map((result) => ({
         path: result.path,
@@ -670,7 +696,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
         deduped:
           paths.reduce((sum, result) => sum + result.rows.length, 0) - scores.size,
         final: hits.length,
-        truncated,
+        truncated: truncated || ordered.length > hits.length,
         charBudget,
         chars: text.length,
         ms: Math.max(0, Number((performance.now() - startedAt).toFixed(3))),

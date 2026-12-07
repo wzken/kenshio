@@ -1,4 +1,4 @@
-import { pluginLogger, type Context, type RecallService, type RecallHit, type RecallResult } from '../contracts.ts';
+import { pluginLogger, type Context, type RecallService, type RecallResult } from '../contracts.ts';
 import { createBuiltinToolRegistry } from '../engine/builtin-tools.ts';
 import { registerMemoryRecallCommand } from '../engine/memory-command.ts';
 import { createRecallBudgetRunner } from '../engine/recall-budget.ts';
@@ -6,7 +6,7 @@ import { queryEmbeddingForRecall } from '../engine/recall-embedding.ts';
 import { startAccessLifecycle } from '../ledger/access-lifecycle.ts';
 import { startEmbeddingBackfill } from '../ledger/embedding-backfill.ts';
 import { ensureVectorIndex, readVectorIndexMarker } from '../ledger/indexes.ts';
-import { createRecallService, keepGraphRecallHit, MIN_GRAPH_RESERVE_STRENGTH } from '../ledger/recall.ts';
+import { createRecallService, isGraphReserve, packRecallHits } from '../ledger/recall.ts';
 import { createReranker } from '../runtime/rerank.ts';
 import { RECALL_ROUTES } from '../studio/cognitive-api.ts';
 import { registerMemoryStudio } from '../studio/memory-registration.ts';
@@ -27,27 +27,6 @@ export interface MemoryRecallConfig {
 
 const MAX_RERANK_CANDIDATES = 20;
 const MAX_RERANK_TEXT = 800;
-
-function selectHits(result: RecallResult, ordered: readonly RecallHit[], limit: number, budget: number): RecallResult {
-  const hits: RecallHit[] = [];
-  let text = '';
-  for (const hit of ordered) {
-    if (hits.length >= limit) break;
-    const line = `[${hit.seq}] ${hit.content}${hit.enrichedText ? `\n  ${hit.enrichedText}` : ''}`;
-    const next = text ? `${text}\n${line}` : line;
-    if (next.length > budget) {
-      if (hits.length === 0 && budget > 0) {
-        text = line.slice(0, budget);
-        hits.push(hit);
-      }
-      continue;
-    }
-    text = next;
-    hits.push(hit);
-  }
-  return { hits, text, debug: { ...result.debug, final: hits.length, charBudget: budget, chars: text.length,
-    truncated: result.debug.truncated || ordered.length > hits.length } };
-}
 
 export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
   const db = ctx.storage.db;
@@ -98,9 +77,10 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
       const scoreById = new Map(candidates.map((hit, index) => [hit.atomId, scores.get(index)!]));
       const ordered = fresh.hits.filter((hit) => scoreById.has(hit.atomId)).sort((a, b) =>
         (scoreById.get(b.atomId) ?? -Infinity) - (scoreById.get(a.atomId) ?? -Infinity));
-      const reserve = fresh.hits.find((hit) => hit.paths.length === 1 && hit.paths[0] === 'graph'
-        && (hit.graphStrength ?? 0) >= MIN_GRAPH_RESERVE_STRENGTH && scoreById.has(hit.atomId));
-      return selectHits(fresh, keepGraphRecallHit(ordered, reserve, limit), limit, budget);
+      const reserve = fresh.hits.find((hit) => scoreById.has(hit.atomId) && isGraphReserve(hit));
+      const { hits, text, truncated } = packRecallHits(ordered, limit, budget, reserve);
+      return { hits, text, debug: { ...fresh.debug, final: hits.length, charBudget: budget, chars: text.length,
+        truncated: fresh.debug.truncated || truncated } };
     },
     recallPersonaSelf(personaId, query) {
       controller.signal.throwIfAborted();
