@@ -137,6 +137,7 @@ const KIND_META: Record<
     label: string;
     starTitle: string;
     starmapColor: string;
+    starmapGlowRgb: string;
     classicColor: string;
     dotClass: string;
     badgeStarmap: string;
@@ -146,37 +147,41 @@ const KIND_META: Record<
   entity: {
     label: '核心主题',
     starTitle: '恒星 · 核心主题',
-    starmapColor: '#7fb8b1',
+    starmapColor: '#38bdf8',
+    starmapGlowRgb: '56, 189, 248',
     classicColor: '#047857',
-    dotClass: 'bg-[var(--coss-brand)]',
-    badgeStarmap: 'bg-[#7fb8b1]/15 text-[#c8e4e0] border border-[#7fb8b1]/30',
+    dotClass: 'bg-sky-400',
+    badgeStarmap: 'bg-sky-400/15 text-sky-200 border border-sky-400/35',
     badgeClassic: 'bg-[var(--coss-brand-soft)] text-[var(--coss-brand-fg)]',
   },
   claim: {
     label: '长期事实',
     starTitle: '行星 · 长期事实',
-    starmapColor: '#93a7bd',
+    starmapColor: '#818cf8',
+    starmapGlowRgb: '129, 140, 248',
     classicColor: '#2563eb',
-    dotClass: 'bg-sky-400',
-    badgeStarmap: 'bg-[#93a7bd]/15 text-[#cfdae6] border border-[#93a7bd]/25',
+    dotClass: 'bg-indigo-400',
+    badgeStarmap: 'bg-indigo-400/15 text-indigo-200 border border-indigo-400/35',
     badgeClassic: 'bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300',
   },
   directive: {
     label: '约定指令',
     starTitle: '星标 · 约定指令',
-    starmapColor: '#c2a468',
+    starmapColor: '#fbbf24',
+    starmapGlowRgb: '251, 191, 36',
     classicColor: '#b45309',
     dotClass: 'bg-amber-400',
-    badgeStarmap: 'bg-[#c2a468]/15 text-[#e3d3b4] border border-[#c2a468]/25',
+    badgeStarmap: 'bg-amber-400/15 text-amber-200 border border-amber-400/35',
     badgeClassic: 'bg-amber-50 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300',
   },
   utterance: {
     label: '原始对话',
     starTitle: '星尘 · 原始对话',
-    starmapColor: '#8b93a1',
+    starmapColor: '#94a3b8',
+    starmapGlowRgb: '148, 163, 184',
     classicColor: '#64748b',
-    dotClass: 'bg-zinc-400',
-    badgeStarmap: 'bg-zinc-500/20 text-zinc-200 border border-zinc-400/25',
+    dotClass: 'bg-slate-400',
+    badgeStarmap: 'bg-slate-400/20 text-slate-200 border border-slate-400/30',
     badgeClassic: 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300',
   },
 };
@@ -253,6 +258,60 @@ function drawRoundedRect(
   ctx.arcTo(x, y + h, x, y, radius);
   ctx.arcTo(x, y, x + w, y, radius);
   ctx.closePath();
+}
+
+function drawStarSpikes(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  armLen: number,
+  thickness: number,
+  glowRgb: string,
+  intensity: number,
+  withDiagonal: boolean,
+): void {
+  const drawAxis = (dx: number, dy: number, len: number, width: number, alpha: number) => {
+    const grad = ctx.createLinearGradient(x - dx * len, y - dy * len, x + dx * len, y + dy * len);
+    grad.addColorStop(0, `rgba(${glowRgb}, 0)`);
+    grad.addColorStop(0.42, `rgba(${glowRgb}, ${(alpha * 0.65).toFixed(3)})`);
+    grad.addColorStop(0.5, `rgba(255, 255, 255, ${Math.min(1, alpha * 1.15).toFixed(3)})`);
+    grad.addColorStop(0.58, `rgba(${glowRgb}, ${(alpha * 0.65).toFixed(3)})`);
+    grad.addColorStop(1, `rgba(${glowRgb}, 0)`);
+    ctx.strokeStyle = grad;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(x - dx * len, y - dy * len);
+    ctx.lineTo(x + dx * len, y + dy * len);
+    ctx.stroke();
+  };
+  drawAxis(1, 0, armLen, thickness, intensity);
+  drawAxis(0, 1, armLen, thickness, intensity);
+  if (withDiagonal) {
+    const diag = armLen * 0.56;
+    const inv = Math.SQRT1_2;
+    drawAxis(inv, inv, diag, thickness * 0.72, intensity * 0.58);
+    drawAxis(inv, -inv, diag, thickness * 0.72, intensity * 0.58);
+  }
+}
+
+function drawOrbitalRing(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  radius: number,
+  glowRgb: string,
+  alpha: number,
+  lineWidth: number,
+): void {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(-0.34);
+  ctx.strokeStyle = `rgba(${glowRgb}, ${alpha.toFixed(3)})`;
+  ctx.lineWidth = lineWidth;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, radius * 1.85, radius * 0.64, 0, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
 }
 
 export function SpaceLens({
@@ -748,16 +807,50 @@ export function SpaceLens({
       ctx.save();
       ctx.globalAlpha = alpha;
 
-      // 1) 克制星晕（仅柔和衰减光环，零刺眼霓虹）
-      if (isStarmap && (node.kind === 'entity' || isSelected || isHovered || thumbMix > 0.2)) {
-        const haloR = radius * (isSelected ? 2.5 : 2.0);
-        const grad = ctx.createRadialGradient(x, y, radius * 0.45, x, y, haloR);
-        grad.addColorStop(0, isSelected ? 'rgba(127, 184, 177, 0.22)' : 'rgba(139, 147, 161, 0.13)');
+      const glowRgb = meta.starmapGlowRgb;
+      const isHubStar = node.kind === 'entity' || node.degree >= 4;
+
+      // 1) 深空多层恒星日冕光晕 + 枢纽星环 + 十字星芒（零 shadowBlur，纯渐变 60fps）
+      if (isStarmap) {
+        const haloScale = isSelected ? 4.4 : isHovered ? 3.8 : isHubStar ? 3.4 : node.kind === 'utterance' ? 2.1 : 2.7;
+        const haloR = radius * haloScale;
+        const outerAlpha = isSelected ? 0.42 : isHovered ? 0.34 : isHubStar ? 0.28 : node.kind === 'utterance' ? 0.14 : 0.21;
+        const grad = ctx.createRadialGradient(x, y, radius * 0.18, x, y, haloR);
+        grad.addColorStop(0, `rgba(255, 255, 255, ${(outerAlpha * 0.9).toFixed(3)})`);
+        grad.addColorStop(0.28, `rgba(${glowRgb}, ${outerAlpha.toFixed(3)})`);
+        grad.addColorStop(0.65, `rgba(${glowRgb}, ${(outerAlpha * 0.26).toFixed(3)})`);
         grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
         ctx.fillStyle = grad;
         ctx.beginPath();
         ctx.arc(x, y, haloR, 0, Math.PI * 2);
         ctx.fill();
+
+        if ((node.kind === 'entity' && node.degree >= 2) || isSelected) {
+          drawOrbitalRing(
+            ctx,
+            x,
+            y,
+            radius,
+            glowRgb,
+            isSelected ? 0.55 : 0.3,
+            (isSelected ? 1.15 : 0.8) / Math.max(0.75, globalScale * 0.6),
+          );
+        }
+
+        if (isSelected || isHovered || node.kind === 'entity' || node.kind === 'directive' || node.degree >= 4) {
+          const spikeLen = radius * (isSelected ? 3.9 : isHovered ? 3.2 : node.kind === 'entity' ? 2.9 : 2.3);
+          const spikeWidth = (isSelected ? 1.35 : 0.95) / Math.max(0.7, globalScale * 0.55);
+          drawStarSpikes(
+            ctx,
+            x,
+            y,
+            spikeLen,
+            spikeWidth,
+            glowRgb,
+            isSelected ? 0.92 : isHovered ? 0.8 : 0.62,
+            isSelected || node.kind === 'entity',
+          );
+        }
       }
 
       // 2) 星体核心 / 图文圆形微缩图
@@ -768,7 +861,7 @@ export function SpaceLens({
         const sy = (img.naturalHeight - side) / 2;
 
         // 底层圆盘兜底
-        ctx.fillStyle = isDarkCanvas ? '#181c24' : '#e4e7ec';
+        ctx.fillStyle = isDarkCanvas ? '#11172a' : '#e4e7ec';
         ctx.beginPath();
         ctx.arc(x, y, radius, 0, Math.PI * 2);
         ctx.fill();
@@ -782,46 +875,70 @@ export function SpaceLens({
         ctx.drawImage(img, sx, sy, side, side, x - radius, y - radius, radius * 2, radius * 2);
         ctx.restore();
 
-        // 柔和精致边框环
+        // 星光发光边框环
         ctx.strokeStyle = isSelected
-          ? '#5eead4'
+          ? '#7dd3fc'
           : isDarkCanvas
-            ? 'rgba(241, 245, 249, 0.72)'
-            : 'rgba(15, 118, 110, 0.55)';
-        ctx.lineWidth = (isSelected ? 2 : 1.2) / Math.max(0.8, globalScale * 0.6);
+            ? `rgba(${glowRgb}, 0.88)`
+            : 'rgba(37, 99, 235, 0.55)';
+        ctx.lineWidth = (isSelected ? 2.2 : 1.35) / Math.max(0.8, globalScale * 0.6);
         ctx.beginPath();
         ctx.arc(x, y, radius, 0, Math.PI * 2);
         ctx.stroke();
       } else {
-        // 远景星点或纯文本记忆星体
-        ctx.fillStyle = baseColor;
+        // 星体球面立体渐变内核（深空模式呈星辰辉光，清爽模式保持利落实色）
+        if (isStarmap) {
+          const sphere = ctx.createRadialGradient(
+            x - radius * 0.28,
+            y - radius * 0.28,
+            radius * 0.08,
+            x,
+            y,
+            radius,
+          );
+          sphere.addColorStop(0, '#ffffff');
+          sphere.addColorStop(0.38, baseColor);
+          sphere.addColorStop(1, `rgba(${glowRgb}, 0.72)`);
+          ctx.fillStyle = sphere;
+        } else {
+          ctx.fillStyle = baseColor;
+        }
         ctx.beginPath();
         ctx.arc(x, y, radius, 0, Math.PI * 2);
         ctx.fill();
 
-        // 恒星中心微亮内核
-        if (isStarmap && (node.kind === 'entity' || isSelected)) {
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.8)';
+        // 恒星与高亮节点的炽白核心
+        if (isStarmap && (node.kind === 'entity' || node.kind === 'directive' || isSelected)) {
+          ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
           ctx.beginPath();
-          ctx.arc(x, y, radius * 0.36, 0, Math.PI * 2);
+          ctx.arc(x, y, radius * 0.34, 0, Math.PI * 2);
           ctx.fill();
         }
 
         // 远景下的图文记忆双圈提示环，提示放大可看图
         if (hasMedia) {
-          ctx.strokeStyle = isDarkCanvas ? 'rgba(94, 234, 212, 0.65)' : 'rgba(15, 118, 110, 0.55)';
-          ctx.lineWidth = 0.9 / Math.max(0.7, globalScale * 0.5);
+          ctx.strokeStyle = isDarkCanvas ? 'rgba(56, 189, 248, 0.82)' : 'rgba(37, 99, 235, 0.55)';
+          ctx.lineWidth = 1.0 / Math.max(0.7, globalScale * 0.5);
           ctx.beginPath();
-          ctx.arc(x, y, radius + 2.4, 0, Math.PI * 2);
+          ctx.arc(x, y, radius + 2.6, 0, Math.PI * 2);
           ctx.stroke();
         }
 
         if (isSelected || isHovered) {
-          ctx.strokeStyle = isSelected ? '#5eead4' : isDarkCanvas ? 'rgba(255,255,255,0.65)' : 'rgba(15,23,42,0.5)';
-          ctx.lineWidth = 1.4 / Math.max(0.7, globalScale * 0.5);
+          ctx.strokeStyle = isSelected
+            ? isDarkCanvas ? '#7dd3fc' : '#2563eb'
+            : isDarkCanvas ? `rgba(${glowRgb}, 0.85)` : 'rgba(15,23,42,0.5)';
+          ctx.lineWidth = (isSelected ? 1.7 : 1.35) / Math.max(0.7, globalScale * 0.5);
           ctx.beginPath();
-          ctx.arc(x, y, radius + 2.2, 0, Math.PI * 2);
+          ctx.arc(x, y, radius + 2.6, 0, Math.PI * 2);
           ctx.stroke();
+          if (isSelected && isStarmap) {
+            ctx.strokeStyle = `rgba(${glowRgb}, 0.35)`;
+            ctx.lineWidth = 1.0 / Math.max(0.7, globalScale * 0.5);
+            ctx.beginPath();
+            ctx.arc(x, y, radius + 5.2, 0, Math.PI * 2);
+            ctx.stroke();
+          }
         }
       }
 
@@ -915,21 +1032,21 @@ export function SpaceLens({
       const highlighted = isEdgeHighlighted(link);
       const dimmed = Boolean(activeFocusId) && !highlighted;
       if (link.relation === 'SUPERSEDES') {
-        if (dimmed) return isDarkCanvas ? 'rgba(251, 146, 60, 0.08)' : 'rgba(217, 119, 6, 0.1)';
+        if (dimmed) return isDarkCanvas ? 'rgba(251, 191, 36, 0.08)' : 'rgba(217, 119, 6, 0.1)';
         return highlighted
-          ? isDarkCanvas ? 'rgba(251, 146, 60, 0.85)' : 'rgba(217, 119, 6, 0.85)'
-          : isDarkCanvas ? 'rgba(251, 146, 60, 0.34)' : 'rgba(217, 119, 6, 0.38)';
+          ? isDarkCanvas ? 'rgba(251, 191, 36, 0.92)' : 'rgba(217, 119, 6, 0.85)'
+          : isDarkCanvas ? 'rgba(251, 191, 36, 0.38)' : 'rgba(217, 119, 6, 0.38)';
       }
       if (link.relation === 'DERIVED_FROM') {
-        if (dimmed) return isDarkCanvas ? 'rgba(125, 211, 252, 0.07)' : 'rgba(2, 132, 199, 0.08)';
+        if (dimmed) return isDarkCanvas ? 'rgba(167, 139, 250, 0.07)' : 'rgba(79, 70, 229, 0.08)';
         return highlighted
-          ? isDarkCanvas ? 'rgba(125, 211, 252, 0.78)' : 'rgba(2, 132, 199, 0.75)'
-          : isDarkCanvas ? 'rgba(125, 211, 252, 0.24)' : 'rgba(2, 132, 199, 0.24)';
+          ? isDarkCanvas ? 'rgba(196, 181, 253, 0.86)' : 'rgba(79, 70, 229, 0.75)'
+          : isDarkCanvas ? 'rgba(167, 139, 250, 0.28)' : 'rgba(79, 70, 229, 0.24)';
       }
       if (dimmed) return isDarkCanvas ? 'rgba(148, 163, 184, 0.06)' : 'rgba(15, 23, 42, 0.06)';
       return highlighted
-        ? isDarkCanvas ? 'rgba(94, 234, 212, 0.78)' : 'rgba(15, 118, 110, 0.72)'
-        : isDarkCanvas ? 'rgba(148, 163, 184, 0.22)' : 'rgba(15, 23, 42, 0.16)';
+        ? isDarkCanvas ? 'rgba(56, 189, 248, 0.90)' : 'rgba(37, 99, 235, 0.75)'
+        : isDarkCanvas ? 'rgba(129, 140, 248, 0.30)' : 'rgba(15, 23, 42, 0.16)';
     },
     [activeFocusId, isEdgeHighlighted, isDarkCanvas],
   );
@@ -1302,11 +1419,13 @@ export function SpaceLens({
               : 'is-classic border-black/[0.08] dark:border-white/[0.08]',
           )}
         >
-          {/* 深空微星尘背景层（非交互，零霓虹） */}
+          {/* 浩瀚深空星云与双层闪烁星野背景层（非交互） */}
           {isStarmap && (
             <div className="starmap-atmosphere" aria-hidden="true">
               <div className="starmap-nebula" />
+              <div className="starmap-nebula-accent" />
               <div className="starmap-stars-far" />
+              <div className="starmap-stars-near" />
               <div className="starmap-vignette" />
             </div>
           )}
@@ -1323,18 +1442,25 @@ export function SpaceLens({
                 nodeCanvasObject={paintNode}
                 nodePointerAreaPaint={paintPointerArea}
                 linkColor={linkColor}
-                linkWidth={(link) => (isEdgeHighlighted(link) ? 1.75 : 0.75)}
+                linkWidth={(link) => (isEdgeHighlighted(link) ? 2.1 : isStarmap ? 0.95 : 0.75)}
                 linkLineDash={(link) => ((link as StarLink).relation === 'SUPERSEDES' ? [4, 3] : null)}
-                linkCurvature={(link) => ((link as StarLink).relation === 'SUPERSEDES' ? 0.16 : 0.04)}
-                linkDirectionalParticles={(link) => (isEdgeHighlighted(link) ? 2 : 0)}
-                linkDirectionalParticleSpeed={0.0045}
-                linkDirectionalParticleWidth={2.3}
+                linkCurvature={(link) => ((link as StarLink).relation === 'SUPERSEDES' ? 0.18 : 0.06)}
+                linkDirectionalParticles={(link) => {
+                  if (isEdgeHighlighted(link)) return isStarmap ? 3 : 2;
+                  if (isStarmap && !activeFocusId && graphData.links.length <= 160) {
+                    const rel = (link as StarLink).relation;
+                    return rel === 'RELATES' || rel === 'SUPERSEDES' ? 1 : 0;
+                  }
+                  return 0;
+                }}
+                linkDirectionalParticleSpeed={(link) => (isEdgeHighlighted(link) ? 0.0065 : 0.0022)}
+                linkDirectionalParticleWidth={(link) => (isEdgeHighlighted(link) ? 2.8 : 1.7)}
                 linkDirectionalParticleColor={(link) =>
                   (link as StarLink).relation === 'SUPERSEDES'
-                    ? '#c2a468'
+                    ? '#fbbf24'
                     : (link as StarLink).relation === 'DERIVED_FROM'
-                      ? '#93a7bd'
-                      : '#7fb8b1'
+                      ? '#c4b5fd'
+                      : '#38bdf8'
                 }
                 cooldownTicks={140}
                 warmupTicks={32}

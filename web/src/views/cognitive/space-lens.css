@@ -1,7 +1,7 @@
 /*
- * Space Lens 深空观测台与清爽画布样式（克制高级，零紫蓝赛博霓虹）
- * - 深空星图模式（.is-starmap）：静谧暗夜石墨蓝底 + 极微弱远景星尘 + 柔和暗角。
- * - 清爽模式：中性纸白 / 炭灰纯色画布 + 细微点阵。
+ * Space Lens 深空星图观测台与清爽画布样式
+ * - 深空星图模式（.is-starmap）：浩瀚宇宙星海、三层呼吸星云、双层闪烁星野与星光玻璃浮层。
+ * - 清爽模式（.is-classic）：中性纸白 / 炭灰纯色画布 + 细微点阵。
  */
 
 .space-lens-stage {
@@ -22,13 +22,14 @@
   background-image: radial-gradient(circle, rgba(255, 255, 255, 0.07) 1px, transparent 1.2px);
 }
 
-/* 静谧深空观测台底色（零紫蓝霓虹渐变，纯粹深空暗灰蓝） */
+/* 浩瀚深空观测台底色 */
 .space-lens-stage.is-starmap {
-  background: radial-gradient(ellipse 80% 70% at 50% 45%, #111622 0%, #0a0d14 62%, #07090e 100%);
-  border-color: rgba(255, 255, 255, 0.1);
+  background: radial-gradient(ellipse 88% 76% at 50% 42%, #0f1835 0%, #070b1a 56%, #03050d 100%);
+  border-color: rgba(148, 184, 255, 0.16);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 18px 48px -22px rgba(3, 7, 24, 0.85);
 }
 
-/* 独立深空微星尘背景层（在 ForceGraph2D canvas 之下，零交互拦截） */
+/* 独立深空星云与星野背景层（在 ForceGraph2D canvas 之下，零交互拦截） */
 .starmap-atmosphere {
   position: absolute;
   inset: 0;
@@ -37,27 +38,44 @@
   pointer-events: none;
 }
 
-/* 极克制的单色调微弱气辉（仅低饱和青灰，绝无高饱和紫蓝） */
+/* 主星云气辉：星海蓝紫 + 极光冰青 + 暖金星尘，纯 GPU 缓慢呼吸漂移 */
 .starmap-nebula {
   position: absolute;
-  inset: -8%;
+  inset: -14%;
   background:
-    radial-gradient(ellipse 46% 38% at 28% 34%, rgba(56, 178, 172, 0.065), transparent 72%),
-    radial-gradient(ellipse 42% 36% at 74% 66%, rgba(148, 163, 184, 0.055), transparent 72%);
-  filter: blur(22px);
+    radial-gradient(ellipse 46% 36% at 24% 28%, rgba(124, 92, 255, 0.22), transparent 70%),
+    radial-gradient(ellipse 48% 38% at 76% 68%, rgba(34, 211, 238, 0.17), transparent 72%),
+    radial-gradient(ellipse 36% 28% at 62% 22%, rgba(56, 189, 248, 0.13), transparent 68%),
+    radial-gradient(ellipse 30% 24% at 30% 76%, rgba(251, 191, 36, 0.085), transparent 68%);
+  filter: blur(28px);
+  will-change: transform, opacity;
+  animation: starmapNebulaDrift 26s ease-in-out infinite alternate;
 }
 
-/* 素数错位微星点（宁静夜空，无网格感） */
+/* 次层星河极光带：反向慢移叠加纵深层次 */
+.starmap-nebula-accent {
+  position: absolute;
+  inset: -16%;
+  background:
+    radial-gradient(ellipse 58% 22% at 50% 48%, rgba(99, 102, 241, 0.14), transparent 72%),
+    radial-gradient(ellipse 34% 30% at 82% 28%, rgba(168, 85, 247, 0.15), transparent 70%),
+    radial-gradient(ellipse 38% 26% at 16% 62%, rgba(14, 165, 233, 0.12), transparent 70%);
+  filter: blur(34px);
+  will-change: transform, opacity;
+  animation: starmapNebulaCounter 34s ease-in-out infinite alternate;
+}
+
+/* 远景深空微星点（素数错位平铺 + 轻柔闪烁） */
 .starmap-stars-far {
   position: absolute;
   inset: 0;
-  opacity: 0.55;
+  opacity: 0.7;
   background-image:
-    radial-gradient(1px 1px at 29px 43px, rgba(226, 232, 240, 0.55), transparent),
-    radial-gradient(1px 1px at 157px 97px, rgba(203, 213, 225, 0.45), transparent),
-    radial-gradient(1.1px 1.1px at 283px 199px, rgba(153, 246, 228, 0.35), transparent),
-    radial-gradient(1px 1px at 97px 241px, rgba(226, 232, 240, 0.42), transparent),
-    radial-gradient(1px 1px at 317px 61px, rgba(241, 245, 249, 0.38), transparent);
+    radial-gradient(1px 1px at 29px 43px, rgba(226, 232, 240, 0.72), transparent),
+    radial-gradient(1px 1px at 157px 97px, rgba(186, 230, 253, 0.65), transparent),
+    radial-gradient(1.2px 1.2px at 283px 199px, rgba(196, 181, 253, 0.58), transparent),
+    radial-gradient(1px 1px at 97px 241px, rgba(226, 232, 240, 0.58), transparent),
+    radial-gradient(1.1px 1.1px at 317px 61px, rgba(254, 243, 199, 0.52), transparent);
   background-size:
     347px 293px,
     401px 353px,
@@ -65,27 +83,89 @@
     307px 379px,
     467px 271px;
   background-repeat: repeat;
+  animation: starmapTwinkleFar 7.5s ease-in-out infinite alternate;
+}
+
+/* 近景亮星层（错相闪烁，拉出深空视差感） */
+.starmap-stars-near {
+  position: absolute;
+  inset: 0;
+  opacity: 0.65;
+  background-image:
+    radial-gradient(1.6px 1.6px at 73px 131px, rgba(255, 255, 255, 0.88), transparent),
+    radial-gradient(1.5px 1.5px at 241px 67px, rgba(125, 211, 252, 0.82), transparent),
+    radial-gradient(1.6px 1.6px at 389px 229px, rgba(253, 230, 138, 0.72), transparent),
+    radial-gradient(1.4px 1.4px at 163px 313px, rgba(199, 210, 254, 0.78), transparent);
+  background-size:
+    521px 431px,
+    577px 463px,
+    613px 499px,
+    487px 419px;
+  background-repeat: repeat;
+  animation: starmapTwinkleNear 5.8s ease-in-out 1.8s infinite alternate;
 }
 
 .starmap-vignette {
   position: absolute;
   inset: 0;
-  background: radial-gradient(ellipse 76% 74% at 50% 50%, transparent 58%, rgba(4, 6, 10, 0.55) 100%);
+  background: radial-gradient(ellipse 78% 76% at 50% 48%, transparent 54%, rgba(2, 4, 12, 0.66) 100%);
 }
 
-/* 磨砂浮层控件与详情抽屉 */
+@keyframes starmapNebulaDrift {
+  from {
+    transform: translate3d(-1.5%, -1%, 0) scale(1);
+    opacity: 0.88;
+  }
+  to {
+    transform: translate3d(1.8%, 1.4%, 0) scale(1.045);
+    opacity: 1;
+  }
+}
+
+@keyframes starmapNebulaCounter {
+  from {
+    transform: translate3d(1.4%, 1%, 0) scale(1.03);
+    opacity: 0.78;
+  }
+  to {
+    transform: translate3d(-1.6%, -1.2%, 0) scale(0.98);
+    opacity: 0.96;
+  }
+}
+
+@keyframes starmapTwinkleFar {
+  from {
+    opacity: 0.48;
+  }
+  to {
+    opacity: 0.82;
+  }
+}
+
+@keyframes starmapTwinkleNear {
+  from {
+    opacity: 0.34;
+  }
+  to {
+    opacity: 0.84;
+  }
+}
+
+/* 星光磨砂浮层控件与详情抽屉 */
 .starmap-hud {
   color-scheme: dark;
-  background: rgba(14, 17, 24, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.65);
-  backdrop-filter: blur(20px) saturate(1.2);
-  -webkit-backdrop-filter: blur(20px) saturate(1.2);
-  color: #e4e7ee;
+  background: rgba(10, 15, 32, 0.74);
+  border: 1px solid rgba(165, 195, 255, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.13),
+    0 14px 36px -14px rgba(2, 6, 23, 0.82);
+  backdrop-filter: blur(20px) saturate(1.3);
+  -webkit-backdrop-filter: blur(20px) saturate(1.3);
+  color: #e6ecf8;
 }
 
 .classic-hud {
-  background: rgba(255, 255, 255, 0.86);
+  background: rgba(255, 255, 255, 0.88);
   border: 1px solid rgba(15, 23, 42, 0.1);
   box-shadow: 0 8px 24px -10px rgba(15, 23, 42, 0.14);
   backdrop-filter: blur(18px) saturate(1.25);
@@ -101,12 +181,14 @@
 
 .starmap-drawer {
   color-scheme: dark;
-  background: rgba(14, 17, 24, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  box-shadow: -12px 0 36px -14px rgba(0, 0, 0, 0.72);
-  backdrop-filter: blur(24px) saturate(1.25);
-  -webkit-backdrop-filter: blur(24px) saturate(1.25);
-  color: #e4e7ee;
+  background: rgba(9, 14, 30, 0.86);
+  border: 1px solid rgba(165, 195, 255, 0.18);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    -14px 0 42px -14px rgba(2, 6, 23, 0.85);
+  backdrop-filter: blur(24px) saturate(1.35);
+  -webkit-backdrop-filter: blur(24px) saturate(1.35);
+  color: #e6ecf8;
   animation: starmapDrawerIn 190ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -143,32 +225,38 @@
   appearance: none;
   height: 4px;
   border-radius: 9999px;
-  background: rgba(148, 163, 184, 0.28);
+  background: linear-gradient(90deg, rgba(129, 140, 248, 0.36), rgba(56, 189, 248, 0.42));
   outline: none;
 }
 
 .starmap-slider::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 13px;
-  height: 13px;
+  width: 14px;
+  height: 14px;
   border-radius: 9999px;
-  background: var(--coss-brand, #60a5fa);
-  border: 2px solid #0c0f17;
+  background: #38bdf8;
+  border: 2px solid #090e1e;
+  box-shadow: 0 0 10px rgba(56, 189, 248, 0.72);
   cursor: pointer;
   transition: transform 120ms ease;
 }
 
 .starmap-slider::-webkit-slider-thumb:hover {
-  transform: scale(1.15);
+  transform: scale(1.18);
 }
 
 .classic-slider::-webkit-slider-thumb {
   background: var(--coss-brand, #18181b);
   border: 2px solid #ffffff;
+  box-shadow: none;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .starmap-nebula,
+  .starmap-nebula-accent,
+  .starmap-stars-far,
+  .starmap-stars-near,
   .starmap-drawer,
   .classic-drawer {
     animation: none !important;
