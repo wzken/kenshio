@@ -133,7 +133,7 @@ export type CallerRole = Exclude<ActionRole, 'unknown'>;
 export function resolveCallerRole(ctx: Context, event: UnifiedMessageEvent | undefined): CallerRole {
   if (!event) return 'none';
   if (ctx.get('auth')?.isAdmin(event)) return 'bot_admin';
-  if (event.chatType === 'group') {
+  if (event.chatType === 'group' && event.synthetic !== true) {
     if (event.senderRole === 'owner') return 'group_owner';
     if (event.senderRole === 'admin') return 'group_admin';
   }

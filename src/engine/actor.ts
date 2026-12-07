@@ -2,7 +2,6 @@ import type {
   ActorJob,
   ActorJobResult,
   ActorRunner,
-  ActorScheduler,
   ActorSchedulerOptions,
   StoppableActorScheduler,
   ImpulseImage,

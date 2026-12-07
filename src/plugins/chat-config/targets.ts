@@ -3,7 +3,6 @@ import type {
   ApprovalDiffEntry,
   ApprovalProposalApplication,
   Context,
-  ProactiveConfig,
   ScopeKey,
   UnifiedMessageEvent,
 } from '../../contracts.ts';
@@ -12,6 +11,7 @@ import { sanitizeProactiveConfig } from '../../engine/proactive/config.ts';
 import { scopeKeyOf } from '../../engine/scope.ts';
 import { SAFE_SCOPE_KEY_RE } from '../../ledger/privacy.ts';
 import { createProactiveConfigStore } from '../../ledger/proactive-config.ts';
+import { readSystemSettings } from '../../runtime/system-settings.ts';
 import { configDiff, mergePatch } from './diff.ts';
 
 export const TARGETS = ['proactive', 'persona_memory', 'pipeline', 'subagent'] as const;
@@ -124,8 +124,9 @@ function stale(): ApprovalProposalApplication {
   return { applied: false, error: '配置已变更，请重新查看后发起提案' };
 }
 
-export function createConfigTargets(ctx: Context, proactiveDefaults?: Partial<ProactiveConfig>) {
-  const proactive = createProactiveConfigStore(ctx.storage.db, proactiveDefaults);
+export function createConfigTargets(ctx: Context) {
+  const getTimezone = () => readSystemSettings(ctx.storage.dataDir).timezone;
+  const proactive = createProactiveConfigStore(ctx.storage.db, undefined, getTimezone);
   const personas = ctx.cognitive.personas;
   const manager = ctx.pluginManager;
 
@@ -166,17 +167,22 @@ export function createConfigTargets(ctx: Context, proactiveDefaults?: Partial<Pr
         const scope = input.scopeKey ?? scopeKeyOf(event);
         if (!SAFE_SCOPE_KEY_RE.test(scope) || scope.length > 256) throw new ConfigInputError('scopeKey 格式无效');
         const scopeKey = scope as ScopeKey;
-        const { effective, version } = proactive.get(scopeKey);
+        const { effective, stored, version } = proactive.get(scopeKey);
         const fields = { ...effective };
         const label = `主动回复 (${scopeKey})`;
         return {
           label,
           fields: { scopeKey, config: fields },
           propose(patch) {
-            const validated = sanitizeProactiveConfig(mergePatch(fields, patch));
+            const validated = sanitizeProactiveConfig(mergePatch({ ...fields, timezone: stored?.timezone }, patch));
             if ('error' in validated) throw new ConfigInputError(validated.error);
+            const after = { ...validated.config, timezone: validated.config.timezone ?? getTimezone() };
+            const diff = configDiff(fields, after);
+            if (diff.every(({ field }) => field !== 'timezone') && stored?.timezone !== validated.config.timezone) {
+              diff.push({ field: 'timezone', before: stored?.timezone ?? '系统时区', after: validated.config.timezone ?? '系统时区' });
+            }
             return {
-              diff: configDiff(fields, { ...validated.config }),
+              diff,
               apply: () => proactive.replace(scopeKey, validated.config, version) ? success(label) : stale(),
             };
           },

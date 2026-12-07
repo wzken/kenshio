@@ -260,7 +260,7 @@ ctx.pipeline.registerTool({
 | CoreBlock | interface | export interface CoreBlock { scopeKey: ScopeKey; personaId?: string; key: string; visibility: Visibility; label: string; content: string; revision: number; upda |
 | CoreBlockStore | interface | export interface CoreBlockStore { get(scopeKey: ScopeKey, key: string, personaId?: string): CoreBlock \| undefined; list(scopeKey: ScopeKey, personaId?: string): |
 | CoreBlockUpsert | interface | export interface CoreBlockUpsert { scopeKey: ScopeKey; personaId?: string; key: string; visibility: Visibility; label: string; content: string; meta?: Record<st |
-| Decision | interface | export interface Decision { model?: ModelSlotValue; personaId?: string; systemPrompt?: string; allowedTools?: string[]; /** 人格的 few-shot 起始对话（成对 user/assistant） |
+| Decision | interface | export interface Decision { model?: ModelSlotValue; personaId?: string; allowedTools?: string[]; /** 人格自定义报错文案（模型调用失败时优先于默认提示）。 */ customErrorMessage?: string; |
 | Deliverable | interface | export interface Deliverable { path: string; title?: string; mime?: string; kind: DeliverableKind; } |
 | DeliverableKind | type | export type DeliverableKind = 'markdown' \| 'code' \| 'image' \| 'table' \| 'file'; |
 | DeliveryReceipt | interface | export interface DeliveryReceipt { ok: boolean; adapterId: string; endpoint: Endpoint; scopeKey: ScopeKey; messageId?: string; /** 本次实际被降级的能力（空数组表示原样投递）。 */ deg |
@@ -367,7 +367,7 @@ ctx.pipeline.registerTool({
 | TraceRecord | interface | export interface TraceRecord { sessionId: string; stages: { name: string; ms: number; note?: string }[]; droppedTools: number; usage?: LlmUsage; } |
 | TurnCompleted | interface | export interface TurnCompleted { event: UnifiedMessageEvent; scopeKey: ScopeKey; /** `committed` 才会被治理/统计计入；blocked/failed 仅用于清理在途状态。 */ outcome: 'committed' \| |
 | TurnMeta | interface | export interface TurnMeta { usage?: LlmUsage; timings: { compileMs: number; reasonMs: number; totalMs: number; }; } |
-| TurnRouting | interface | export interface TurnRouting { model?: ModelSlotValue; personaId?: string; systemPrompt?: string; allowedTools?: string[]; /** 非空即终止本轮（原因写入 step trace）。 */ halt |
+| TurnRouting | interface | export interface TurnRouting { model?: ModelSlotValue; personaId?: string; allowedTools?: string[]; /** 非空即终止本轮（原因写入 step trace）。 */ halt?: string; } |
 | TurnRule | interface | export interface TurnRule { /** 规则所有者（插件名），写入 `decision.decidedBy` 做溯源。 */ readonly id: string; resolve( req: PipelineRequest, ): TurnRouting \| undefined \| void |
 | TurnStarted | interface | export interface TurnStarted { event: UnifiedMessageEvent; scopeKey: ScopeKey; } |
 | UnifiedImpulse | interface | export interface UnifiedImpulse { id: string; kind: ImpulseKind; scopeKey: ScopeKey; chatType: ChatType; /** 逻辑记忆域：qq / web。 */ network: string; adapterId?: str |

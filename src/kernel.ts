@@ -91,7 +91,6 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
     const runtimeProfile: readonly RuntimeProfileEntry[] = options.runtimeProfile ?? defaultRuntimeProfile({
       dataDir,
       ...(options.maxInboundAudioBytes ? { maxInboundAudioBytes: options.maxInboundAudioBytes } : {}),
-      timezone: systemSettings.timezone,
       enableProactive: true,
       cacheMaxMb: () => readSystemSettings(dataDir).cacheMaxMb,
       webuiConfig: {

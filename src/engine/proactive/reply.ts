@@ -2,9 +2,7 @@ import type {
   LlmService,
   OutboundMessage,
   PersonaStore,
-  PersonaContext,
   PrivacyViewer,
-  ProactiveActionTier,
   ProactiveMotive,
   RecallService,
   ScopeKey,
@@ -13,7 +11,7 @@ import type {
 } from '../../contracts.ts';
 import { createPersonaResolver, personaContextOf } from '../persona-resolve.ts';
 import { restrictPersonaTools } from '../persona-tool-policy.ts';
-import type { FollowupDirectiveRecord } from './scheduler.ts';
+import type { ProactiveReplyInput } from './scheduler.ts';
 
 export interface ProactiveReplyOptions {
   personas: PersonaStore;
@@ -23,17 +21,6 @@ export interface ProactiveReplyOptions {
   now?: () => number;
   defaultPersonaBody?: string;
   residentTools?: () => readonly ToolSpec[];
-}
-
-export interface ProactiveReplyInput {
-  personaContext?: PersonaContext;
-  scopeKey: ScopeKey;
-  motive: ProactiveMotive;
-  actionTier: Extract<ProactiveActionTier, 'short_text' | 'full_text'>;
-  maxChars: number;
-  antiAssistantTone?: boolean;
-  signalHint?: string;
-  directives: readonly FollowupDirectiveRecord[];
 }
 
 const MOTIVE_PROMPT: Readonly<Record<ProactiveMotive, string>> = {
@@ -73,6 +60,7 @@ export function createProactiveReplyGenerator(
   });
 
   return async (input) => {
+    if (input.signal?.aborted) return { text: '' };
     const at = now();
     const scopeKey = input.scopeKey;
     const viewer = viewerOf(scopeKey, at);
@@ -142,6 +130,7 @@ export function createProactiveReplyGenerator(
         task: 'chat',
         sessionId: scopeKey,
         callerId: 'proactive',
+        ...(input.signal ? { signal: input.signal } : {}),
         systemPrompt: frame.segment1.text,
         systemBlocks: [{ text: frame.segment1.text, cache: true }],
         messages: [

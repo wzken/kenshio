@@ -3,6 +3,7 @@ import type { ActorScheduler, PipelineService, ScopeKey, TurnTraceRecord, Unifie
 import type { ControlledSteerScheduler } from '../../src/engine/actor.ts';
 import type { TurnRunnerConfig } from '../../src/engine/turn-runner.ts';
 import { restrictPersonaTools } from '../../src/engine/persona-tool-policy.ts';
+import { snapshotToolEvent } from '../../src/engine/persona-resolve.ts';
 import {
   createFakeLlm,
   createLiveHarness,
@@ -24,6 +25,34 @@ afterEach(async () => {
 });
 
 describe('TurnRunner persona policy', () => {
+  it('keeps persona context and the tool ceiling when reviewing streamed output', async () => {
+    const name = 'inspect_turn_context';
+    const llm = createFakeLlm({ toolCallsQueue: [[{ id: 'inspect-context', name, args: {} }]] });
+    const h = await createLiveHarness({ llm, runnerConfig: { alsoUseInResponse: true } });
+    cleanups.push(() => h.close());
+    h.ctx.cognitive.personas.create({
+      id: 'isolated', name: 'Isolated', body: 'Isolated memory', memoryMode: 'persona',
+      toolMode: 'selected', selectedTools: [name],
+    });
+    h.ctx.cognitive.personas.bindSession(SCOPE, 'isolated');
+    const inspect = vi.fn(snapshotToolEvent);
+    h.ctx.pipeline.registerTool({
+      name, description: 'Inspect the current turn', resident: true, parameters: { type: 'object', properties: {} },
+      async execute(_input, call) {
+        if (call.event) inspect(call.event);
+        return 'done';
+      },
+    });
+    const onProgress = vi.fn();
+    await h.send(groupEvent({ onProgress }));
+
+    expect(inspect).toHaveBeenCalledOnce();
+    expect(inspect.mock.results[0]?.value).toMatchObject({
+      personaContext: { personaId: 'isolated', memoryMode: 'persona' }, allowedTools: [name],
+    });
+    expect(onProgress).toHaveBeenCalledWith(expect.objectContaining({ kind: 'tool_end', tool: name }));
+  });
+
   it('copies a selected whitelist and preserves an unrestricted prior whitelist', () => {
     const selectedTools = ['policy_first'];
     expect(restrictPersonaTools({ toolMode: 'selected', selectedTools })).toEqual(selectedTools);
@@ -88,7 +117,6 @@ describe('TurnRunner persona policy', () => {
     });
 
     await h.send(groupEvent());
-
     expect(h.delivered).toHaveLength(1);
     const content = h.delivered[0]!.content;
     expect(typeof content === 'string' ? content : content.text).toBe(expected);
@@ -424,6 +452,22 @@ describe('TurnRunner cancellation boundaries', () => {
     expectAborted(h);
   });
 
+  it('commits the turn when cancellation arrives with a successful delivery receipt', async () => {
+    const h = await createLiveHarness();
+    cleanups.push(() => h.close());
+    const deliver = h.platform.deliver.bind(h.platform);
+    vi.spyOn(h.platform, 'deliver').mockImplementation(async (request) => {
+      const receipt = await deliver(request);
+      h.ctx.actor!.stop(SCOPE);
+      return receipt;
+    });
+    await expect(h.runner.submit(groupEvent())).resolves.toMatchObject({ status: 'completed', outcome: 'committed' });
+
+    expect(h.delivered).toHaveLength(1);
+    expect(h.db.prepare('SELECT outcome FROM turn_traces ORDER BY rowid DESC LIMIT 1').get())
+      .toMatchObject({ outcome: 'committed' });
+  });
+
   it('does not report a false tool_end error when a tool is cancelled', async () => {
     const llm = createFakeLlm({ toolCallsQueue: [[{ id: 'cancel-call', name: 'cancel_tool', args: {} }]] });
     const h = await createLiveHarness({ llm });
@@ -695,6 +739,33 @@ describe('TurnRunner cancellation boundaries', () => {
     expect(h.llm.calls).toHaveLength(0);
     expect(h.db.prepare('SELECT outcome, error FROM turn_traces').all())
       .toEqual([{ outcome: 'blocked', error: 'sensitive_word' }]);
+  });
+
+  it('expands references attached to a later debounced message', async () => {
+    const h = await createLiveHarness({
+      actorDebounceMs: 50,
+      references: { forwards: { ref: [{ senderName: 'Carol', text: 'forward from second message' }] } },
+    });
+    cleanups.push(() => h.close());
+    await Promise.all([
+      h.runner.submit(groupEvent({ messageId: 'lead', text: 'first message' })),
+      h.runner.submit(groupEvent({ messageId: 'later', text: 'read this', forwardIds: ['ref'] })),
+    ]);
+    expect(h.referenceCalls.forward).toBe(1);
+    expect(h.llm.calls).toHaveLength(2);
+    expect(JSON.stringify(h.llm.calls[1]?.messages)).toContain('forward from second message');
+  });
+
+  it('includes a later inline quote in dynamic context when messages merge', async () => {
+    const h = await createLiveHarness({ actorDebounceMs: 50 });
+    cleanups.push(() => h.close());
+    await Promise.all([
+      h.runner.submit(groupEvent({ messageId: 'lead', text: 'first message' })),
+      h.runner.submit(groupEvent({ messageId: 'later', text: 'read this', quoted: { text: 'inline quote from second message' } })),
+    ]);
+    expect(h.llm.calls).toHaveLength(1);
+    expect(JSON.stringify(h.llm.calls[0]?.messages)).toContain('inline quote from second message');
+    expect(h.llm.calls[0]?.systemPrompt).not.toContain('inline quote from second message');
   });
 
   it.each([false, true])('delivers the reply prefix with attachment=%s', async (attachment) => {

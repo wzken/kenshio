@@ -644,7 +644,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       scopeKey: scopeOf(job).scopeKey,
       ...(chatType === 'group' && targetId ? { groupId: targetId } : {}),
       senderId: 'ext-cron',
-      senderRole: 'owner',
       senderName: 'CronScheduler',
       isAtBot: true,
       isReplyToBot: false,
@@ -1016,6 +1015,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         }
       : job.target;
     if (!target.platform || !target.sessionId) return { ok: false, error: '缺少目标会话 target' };
+    if (target.sessionId !== job.target.sessionId && repo.list(target.sessionId).length >= maxJobsPerSession) {
+      return { ok: false, error: `超过单会话任务上限 (${maxJobsPerSession})` };
+    }
 
     const cron = hasOwn(input, 'cron')
       ? (input.cron ? normalizeCron(String(input.cron)) : undefined)
@@ -1109,7 +1111,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     description: '列出当前会话的所有定时任务及其创建者',
     parameters: { type: 'object', properties: {} },
     async execute(_args, { event }) {
-      const list = repo.list(event?.sessionId);
+      const list = event?.sessionId
+        ? repo.list(event.sessionId).filter((job) => job.target.platform === event.platform)
+        : [];
       if (!list.length) return '当前会话暂无定时任务';
       return list
         .map((job) => {
@@ -1129,7 +1133,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
     async execute({ id }, { event }) {
       const job = repo.get(String(id ?? ''));
-      if (!job || job.target.sessionId !== event?.sessionId) {
+      if (!job || job.target.sessionId !== event?.sessionId || job.target.platform !== event.platform) {
         return '拒绝操作：任务不存在或不属于当前会话';
       }
       const source = runOf(event);
@@ -1162,17 +1166,21 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     },
     async execute(args, { event }) {
       const job = repo.get(String(args.id ?? ''));
-      if (!job || job.target.sessionId !== event?.sessionId) {
+      if (!job || job.target.sessionId !== event?.sessionId || job.target.platform !== event.platform) {
         return '拒绝操作：任务不存在或不属于当前会话';
       }
       if (!canManage(job, event)) {
         return '拒绝操作：仅任务创建者或 Bot 管理员可以编辑该任务';
       }
-      const nextAction = normalizeAction(args.action);
+      const nextAction = hasOwn(args, 'action') ? normalizeAction(args.action) : job.action;
       if (nextAction && nextAction !== 'message' && event && !isAdmin(event)) {
         return `权限不足：只有 Bot 管理员可以设置 ${nextAction} 类型任务。`;
       }
-      const result = buildEditedJob(job, args);
+      const input: Record<string, unknown> = {};
+      for (const field of ['name', 'cron', 'runAt', 'delayMinutes', 'payload', 'action']) {
+        if (hasOwn(args, field)) input[field] = args[field];
+      }
+      const result = buildEditedJob(job, input);
       return result.ok ? `已更新任务 [${result.job.id}] ${result.job.name}` : `编辑失败: ${result.error}`;
     },
   });

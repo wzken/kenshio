@@ -16,10 +16,16 @@ describe('ext-qq-notify: friend/group request notifications', () => {
   const cleanups: Array<() => void> = [];
   afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
-  it('notifies admins once per request and ignores unconfigured kinds', async () => {
+  it('notifies only admins on the source adapter, once per request, and ignores unconfigured kinds', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-qq-notify-'));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
-    fs.writeFileSync(path.join(dataDir, 'admins.json'), JSON.stringify([{ platform: 'onebot', uid: '9001' }]), 'utf8');
+    fs.writeFileSync(path.join(dataDir, 'admins.json'), JSON.stringify([
+      { platform: 'onebot', uid: '9001' },
+      { platform: 'onebot', uid: '9001' },
+      { platform: 'telegram', uid: '9002' },
+      { platform: 'milky', uid: '9003' },
+      { uid: '9004' },
+    ]), 'utf8');
     const ctx = new Context();
     await ctx.plugin(pipelinePlugin, {});
     // v2：出站统一走 ctx.platform（deliverToSession），不再有 pipeline.registerAdapter。

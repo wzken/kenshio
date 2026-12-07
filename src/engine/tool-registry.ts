@@ -305,9 +305,9 @@ export class ToolRegistry {
       }
 
       const exposedSpec: ToolSpec =
-        entry.exposedName === entry.spec.name
+        entry.exposedName === entry.spec.name && view.resident === entry.spec.resident
           ? entry.spec
-          : { ...entry.spec, name: entry.exposedName };
+          : { ...entry.spec, name: entry.exposedName, resident: view.resident };
       selected.push({ name: entry.exposedName, spec: exposedSpec });
     }
 

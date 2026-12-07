@@ -5,6 +5,7 @@ import { createProactiveFeedback, createProactiveInputObserver } from '../engine
 import { createProactiveReplyGenerator } from '../engine/proactive/reply.ts';
 import { createProactiveConfigStore } from '../ledger/proactive-config.ts';
 import { startPeriodicJob } from '../runtime/background-jobs.ts';
+import { readSystemSettings } from '../runtime/system-settings.ts';
 import { pluginLogger } from '../plugin-kit.ts';
 import { registerProactiveStudio } from '../studio/proactive-api.ts';
 
@@ -12,7 +13,6 @@ export const name = 'proactive-runtime';
 export const inject = ['storage', 'cognitive', 'actor', 'effects', 'media', 'platform', 'pipeline', 'llm'];
 
 export interface Config {
-  timezone: string;
   enableProactive: boolean;
   intervalMs?: number;
 }
@@ -22,8 +22,8 @@ export function apply(ctx: Context, config: Config): void {
   const { actor, effects, cognitive, platform, media, llm } = ctx;
   if (!actor || !effects) throw new Error('proactive-runtime requires actor and effects');
   const db = ctx.storage.db;
-  const defaults = { enabled: false, allowedScopes: [], timezone: config.timezone };
-  const configStore = createProactiveConfigStore(db, defaults);
+  const getTimezone = () => readSystemSettings(ctx.storage.dataDir).timezone;
+  const configStore = createProactiveConfigStore(db, undefined, getTimezone);
   const feedback = createProactiveFeedback({ db });
   const scheduler = createProactiveScheduler({
     db, actor, effects, feedback,
@@ -41,7 +41,7 @@ export function apply(ctx: Context, config: Config): void {
         alsoUseInResponse: policy.alsoUseInResponse,
       };
     },
-    config: defaults,
+    getTimezone,
     llm,
     generateReply: createProactiveReplyGenerator({
       personas: cognitive.personas,

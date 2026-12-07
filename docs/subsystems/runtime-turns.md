@@ -14,18 +14,20 @@
 
 - 拓扑定义以 `graph.ts` 的节点、边和 `validateGraphTopology()` 为准。
 - `scopeKey` 是回合串行化和认知隔离边界。Actor 不能让同作用域的回合并行提交。
-- 受信任定时事件由 runner 基于 `synthetic`、`skipMemory`、`owner` 与非 human-input 标记识别为 scheduled pulse。`callerId` 只用于模型用量归因，不参与授权。
+- Runner 使用合成、跳过记忆且非人类输入的事件携带的 `callerId` 归因模型用量。群角色与用量归因无关。
 - Slash 路由可绕开模型推理；被治理或安全节点拒绝的输入不得继续到推理节点。
 - trace 用于观测和重演，不应成为回合状态真相源。
 - `turn-runtime` 注册 Flow Lens 的拓扑、轨迹和预演路由。`proactive-runtime` 注册主动配置和跟进路由，并在唤醒判断前处理静默请求，在同一事务中更新反馈和冷却期。停用主动插件时，回合继续收发消息。
+- 主动调度器在获得 Actor 执行槽位后和投递前复查当前设置、硬门控与群聊节律。Actor 的中止信号贯穿正文生成、回复投递和表情操作。未开始或在生成期间被取消的随访指令回到 `pending`，保留原有重试次数。
+- 主动调度与聊天配置使用当前系统时区。显式设置的会话时区优先，免打扰时段的时区可进一步覆盖。
 
 ## 失败行为
 
 中止信号和回合 deadline 需要贯穿 runner、模型请求和工具调用。守卫拒绝、取消、无模型配置与上游失败应保留不同 outcome，不能把拒绝当作空闲成功。作用域队列必须在失败或超时后结算 waiter 并允许后续任务继续。
 
-`turn-runtime` 停止时先撤销平台入站订阅，然后等待 Actor 与 runner 关闭。`bot/before-shutdown` 和插件卸载共用同一个关闭任务。[回合插件](../../src/plugins/turn-runtime.ts)
-
 平台入站媒体校验使用最多 3 秒的 DNS 等待。媒体富化与 `/偷图` 下载使用共享公网 HTTP 守卫，拒绝含凭据的 URL、非公网目标和自动重定向。出站 socket 只能连接本次请求已验证的地址，URL 主机名仍用于 HTTP 和 TLS。详见 [公网 HTTP 出站语义记录](../changes/public-http-transport.md)。
+
+`turn-runtime` 停止时先撤销平台入站订阅，然后等待 Actor 与 runner 关闭。`bot/before-shutdown` 和插件卸载共用同一个关闭任务。[回合插件](../../src/plugins/turn-runtime.ts)
 
 ## 源码与验证
 

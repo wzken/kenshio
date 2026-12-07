@@ -21,7 +21,7 @@ import { emitToast as showToast } from '../../lib/use-toast';
 import { Button, Select, Switch } from '../../components/ui/coss';
 import { cn } from '../../lib/utils';
 
-const DEFAULT_TIMEZONE = 'Asia/Shanghai';
+const DEFAULT_TIMEZONE = 'system';
 const DEFAULT_HUSH_KEYWORDS = ['闭嘴', '别吵', '别插嘴', '别说话', '好吵', '安静点', '退下', '滚'];
 const DEFAULT_REACT_EMOJIS = ['76', '128077', '63'];
 
@@ -32,7 +32,7 @@ const TIMEZONES = [
   { value: 'Asia/Singapore', label: '新加坡时间' },
   { value: 'Europe/London', label: '英国时间（伦敦）' },
   { value: 'America/New_York', label: '美国东部时间（纽约）' },
-  { value: 'system', label: '跟随本机系统时区' },
+  { value: 'system', label: '跟随系统设置' },
 ] as const;
 
 const PRESETS = [
@@ -62,18 +62,6 @@ const DETAIL_TABS: ReadonlyArray<{ id: DetailTab; label: string }> = [
   { id: 'signals', label: '触发信号' },
   { id: 'rhythm', label: '节拍与止损' },
 ];
-
-function systemTimeZone(): string {
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || DEFAULT_TIMEZONE;
-  } catch {
-    return DEFAULT_TIMEZONE;
-  }
-}
-
-function resolveTimeZone(value: string): string {
-  return value === 'system' ? systemTimeZone() : value;
-}
 
 function clampNum(value: unknown, fallback: number, min: number, max: number, integer = false): number {
   const parsed = Number(value);
@@ -176,7 +164,7 @@ function normalize(input: StudioProactiveConfig | null, scopeKey: string): Norma
   return {
     enabled: input.enabled === true,
     allowedScopes: Array.isArray(input.allowedScopes) ? [...input.allowedScopes] : base.allowedScopes,
-    quietHours: input.quietHours ? { start: input.quietHours.start, end: input.quietHours.end } : base.quietHours,
+    quietHours: input.quietHours ?? base.quietHours,
     timezone: typeof input.timezone === 'string' && input.timezone.trim() ? input.timezone.trim() : base.timezone,
     suppressedUntil: typeof input.suppressedUntil === 'number' && input.suppressedUntil > 0 ? input.suppressedUntil : null,
     hourlyQuota: clampNum(input.hourlyQuota, base.hourlyQuota, 0, 1000, true),
@@ -541,8 +529,8 @@ export function ProactiveConfigCard({
       enabled: source.enabled === true,
       // 主动互动卡只服务当前空间；总开关即本空间白名单，不再维护全站多选列表。
       allowedScopes: source.enabled === true && scopeKey ? [scopeKey] : [],
-      quietHours: { start: hhmm(padHour(source.quietHours.start, 23)), end: hhmm(padHour(source.quietHours.end, 8)) },
-      timezone: resolveTimeZone(source.timezone),
+      quietHours: { ...source.quietHours, start: hhmm(padHour(source.quietHours.start, 23)), end: hhmm(padHour(source.quietHours.end, 8)) },
+      ...(source.timezone === 'system' ? {} : { timezone: source.timezone }),
       suppressedUntil: overrideSuppressed !== undefined ? overrideSuppressed : source.suppressedUntil,
       hourlyQuota: clampNum(source.hourlyQuota, 3, 0, 1000, true),
       dailyQuota: clampNum(source.dailyQuota, 12, 0, 10000, true),
@@ -824,7 +812,7 @@ export function ProactiveConfigCard({
               <div className="mb-1 flex items-center justify-between gap-2">
                 <span className="text-[12px] font-medium text-zinc-700 dark:text-zinc-300">免打扰时区</span>
                 <span className="font-mono text-[11px] text-zinc-400">
-                  {timezoneValue === 'system' ? systemTimeZone() : timezoneValue}
+                  {timezoneValue === 'system' ? '系统设置' : timezoneValue}
                 </span>
               </div>
               <Select
@@ -861,7 +849,7 @@ export function ProactiveConfigCard({
                   max={23}
                   className="h-7 w-14 rounded-lg border border-black/[0.1] bg-white px-2 font-mono text-[12px] dark:border-white/[0.1] dark:bg-[#101216]"
                   value={start}
-                  onChange={(e) => update('quietHours', { start: hhmm(clampNum(e.target.value, 23, 0, 23, true)), end: hhmm(end) })}
+                  onChange={(e) => update('quietHours', { ...config.quietHours, start: hhmm(clampNum(e.target.value, 23, 0, 23, true)) })}
                 />
                 <span>止</span>
                 <input
@@ -870,7 +858,7 @@ export function ProactiveConfigCard({
                   max={23}
                   className="h-7 w-14 rounded-lg border border-black/[0.1] bg-white px-2 font-mono text-[12px] dark:border-white/[0.1] dark:bg-[#101216]"
                   value={end}
-                  onChange={(e) => update('quietHours', { start: hhmm(start), end: hhmm(clampNum(e.target.value, 8, 0, 23, true)) })}
+                  onChange={(e) => update('quietHours', { ...config.quietHours, end: hhmm(clampNum(e.target.value, 8, 0, 23, true)) })}
                 />
                 <span className="text-[11px] text-zinc-400">支持跨午夜</span>
               </div>

@@ -102,7 +102,7 @@ describe('turn-runtime plugin', () => {
       feedback.recordDelivery({ impulseId: 'pending', scopeKey, actionTier: 'short_text' });
       const submit = (text: string) => ctx.ingress.submit(groupEvent({ text }));
       const status = () => feedback.list(scopeKey)[0]?.status;
-      const install = () => ctx.plugin(proactivePlugin, { timezone: 'UTC', enableProactive: false });
+      const install = () => ctx.plugin(proactivePlugin, { enableProactive: false });
 
       await submit('闭嘴');
       expect(send).toHaveBeenCalledTimes(1);

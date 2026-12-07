@@ -17,7 +17,6 @@ import type { TurnRuntimeConfig } from './plugins/turn-runtime.ts';
 import type { Config as ProactiveRuntimeConfig } from './plugins/proactive-runtime.ts';
 import type { Config as MaintenanceRuntimeConfig } from './plugins/maintenance-runtime.ts';
 import type { AdapterLifecycleConfig } from './plugins/adapter-lifecycle.ts';
-import type { ChatConfigPluginOptions } from './plugins/chat-config/index.ts';
 import * as platformRuntime from './plugins/platform-runtime.ts';
 import * as mediaRuntime from './plugins/media-runtime.ts';
 import * as governanceRuntime from './plugins/governance/index.ts';
@@ -81,7 +80,6 @@ function composeStudioApiRoutes(entries: readonly PluginProfileEntry[]): readonl
 export interface RuntimeProfileOptions {
   dataDir: string;
   maxInboundAudioBytes?: number;
-  timezone: string;
   enableProactive: boolean;
   cacheMaxMb: () => number;
   webuiConfig: WebuiPluginConfig;
@@ -129,7 +127,7 @@ export function defaultRuntimeProfile(options: RuntimeProfileOptions): readonly 
     },
     {
       plugin: proactiveRuntime,
-      config: { timezone: options.timezone, enableProactive: options.enableProactive } satisfies ProactiveRuntimeConfig,
+      config: { enableProactive: options.enableProactive } satisfies ProactiveRuntimeConfig,
       services: ['feedback', 'proactive'],
     },
     {
@@ -145,7 +143,6 @@ export function defaultRuntimeProfile(options: RuntimeProfileOptions): readonly 
     { plugin: mediaStudio, config: {}, services: [] },
     {
       plugin: chatConfig,
-      config: { proactiveDefaults: { timezone: options.timezone } } satisfies ChatConfigPluginOptions,
       services: [],
     },
     { plugin: userPluginLoader, services: [] },

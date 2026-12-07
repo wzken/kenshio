@@ -22,7 +22,6 @@ import type {
   PlatformNotice,
 } from './runtime/platform-contracts.ts';
 import type {
-  ActorScheduler,
   StoppableActorScheduler,
   ExplicitStateGraph,
   GraphStepRecord,
@@ -624,10 +623,7 @@ export interface ToolInfo {
 export interface Decision {
   model?: ModelSlotValue;
   personaId?: string;
-  systemPrompt?: string;
   allowedTools?: string[];
-  /** 人格的 few-shot 起始对话（成对 user/assistant），只进本轮消息、不进 systemPrompt。 */
-  beginDialogs?: ChatMessage[];
   /** 人格自定义报错文案（模型调用失败时优先于默认提示）。 */
   customErrorMessage?: string;
   abort?: boolean;
@@ -921,7 +917,6 @@ export interface MessageTarget {
 export interface TurnRouting {
   model?: ModelSlotValue;
   personaId?: string;
-  systemPrompt?: string;
   allowedTools?: string[];
   /** 非空即终止本轮（原因写入 step trace）。 */
   halt?: string;

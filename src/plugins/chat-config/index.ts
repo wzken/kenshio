@@ -1,4 +1,4 @@
-import type { Context, ProactiveConfig, ToolCallContext, UnifiedMessageEvent } from '../../contracts.ts';
+import type { Context, ToolCallContext, UnifiedMessageEvent } from '../../contracts.ts';
 import { createActionCardBlock } from '../../plugin-kit.ts';
 import { approvalDiff, approvalText, approvalValue } from '../approval/display.ts';
 import { isRecord, previewValue } from './diff.ts';
@@ -6,10 +6,6 @@ import { ConfigInputError, createConfigTargets, TARGETS, type TargetInput } from
 
 export const name = 'chat-config';
 export const inject = ['pipeline', 'approval', 'auth', 'cognitive', 'pluginManager', 'storage'];
-
-export interface ChatConfigPluginOptions {
-  proactiveDefaults?: Partial<ProactiveConfig>;
-}
 
 const targetProperties = {
   target: { type: 'string', enum: TARGETS },
@@ -37,8 +33,8 @@ function errorText(error: unknown): string {
   return error instanceof ConfigInputError ? `配置请求已拒绝：${error.message}` : '配置目标不可用，未创建提案或更改配置。';
 }
 
-export function apply(ctx: Context, options: ChatConfigPluginOptions = {}) {
-  const readTarget = createConfigTargets(ctx, options.proactiveDefaults);
+export function apply(ctx: Context) {
+  const readTarget = createConfigTargets(ctx);
 
   function requireAdmin(call: ToolCallContext): UnifiedMessageEvent {
     call.signal.throwIfAborted();

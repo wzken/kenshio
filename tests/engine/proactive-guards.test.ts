@@ -15,7 +15,8 @@ import { normalizeProactiveConfig } from '../../src/contracts.ts';
 import { createEffectDispatcher } from '../../src/engine/effects.ts';
 import { createPersonaResolver } from '../../src/engine/persona-resolve.ts';
 import { createProactiveFeedback } from '../../src/engine/proactive/feedback.ts';
-import { createProactiveScheduler } from '../../src/engine/proactive/scheduler.ts';
+import { createProactiveScheduler, type ProactiveSchedulerOptions } from '../../src/engine/proactive/scheduler.ts';
+import { createProactiveConfigStore } from '../../src/ledger/proactive-config.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
@@ -67,7 +68,7 @@ function directiveState(db: Database, id: string): {
   return JSON.parse(row.directive_json) as { status?: string; attempts?: number; lastError?: string };
 }
 
-function gatedActor() {
+function gatedActor(controller = new AbortController()) {
   const submitted: ActorJob[] = [];
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
@@ -77,8 +78,8 @@ function gatedActor() {
     submit: vi.fn(async (job: ActorJob, run: ActorRunner) => {
       submitted.push(job);
       await gate;
-      await run({ signal: new AbortController().signal, jobs: [job] });
-      return { ids: [job.id], status: 'completed' as const, startedAt: 0, finishedAt: 0 };
+      if (!controller.signal.aborted) await run({ signal: controller.signal, jobs: [job] });
+      return { ids: [job.id], status: controller.signal.aborted ? 'aborted' : 'completed', startedAt: 0, finishedAt: 0 };
     }),
     flush: vi.fn(async () => {}),
     stop: vi.fn(() => 0),
@@ -114,6 +115,8 @@ describe('主动回复 2.0 调度护栏', () => {
     actor?: ActorScheduler;
     deliverOk?: boolean;
     cfg?: ProactiveConfig;
+    getTimezone?: () => string;
+    generateReply?: ProactiveSchedulerOptions['generateReply'];
   } = {}) {
     const db = openLedgerDb();
     cleanups.push(() => db.close());
@@ -131,8 +134,9 @@ describe('主动回复 2.0 调度护栏', () => {
       effects,
       feedback,
       config: options.cfg ?? config(),
+      getTimezone: options.getTimezone,
       now: () => NOW,
-      generateReply: () => ({ text: '主动问候' }),
+      generateReply: options.generateReply ?? (() => ({ text: '主动问候' })),
       retryDelaysMs: [0],
     });
     return { db, deliver, feedback, scheduler };
@@ -150,6 +154,71 @@ describe('主动回复 2.0 调度护栏', () => {
     expect(submitted).toHaveLength(1);
     expect(a.enqueued + b.enqueued).toBe(1);
     expect(directiveState(db, 'fu-1').status).toBe('acked');
+  });
+
+  it('releases a cancelled queued follow-up without using a retry attempt', async () => {
+    const controller = new AbortController();
+    const { actor, submitted, release } = gatedActor(controller);
+    const { db, scheduler, deliver } = setup({ actor });
+    seedFollowup(db, 'queued', NOW);
+    const pending = scheduler.tick();
+    await vi.waitFor(() => expect(submitted).toHaveLength(1));
+    expect(directiveState(db, 'queued')).toMatchObject({ status: 'sending' });
+    controller.abort();
+    release();
+    await expect(pending).resolves.toMatchObject({ deferred: 1 });
+    expect(directiveState(db, 'queued')).toMatchObject({ status: 'pending', attempts: 0, lastDeferReason: 'actor_cancelled' });
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('rechecks settings when the Actor grants the slot', async () => {
+    const { actor, submitted, release } = gatedActor();
+    const generateReply = vi.fn(() => ({ text: '主动问候' }));
+    const { db, scheduler, deliver } = setup({ actor, generateReply });
+    seedFollowup(db, 'queued', NOW);
+    const pending = scheduler.tick();
+    await vi.waitFor(() => expect(submitted).toHaveLength(1));
+    createProactiveConfigStore(db).set(SCOPE, config({ enabled: false }), NOW);
+    release();
+    await expect(pending).resolves.toMatchObject({ deferred: 1 });
+    expect(directiveState(db, 'queued')).toMatchObject({ status: 'pending', attempts: 0, lastDeferReason: 'disabled' });
+    expect(generateReply).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('uses the updated system timezone for inherited quiet hours before delivery', async () => {
+    const { actor, submitted, release } = gatedActor();
+    let timezone = 'UTC';
+    const { db, scheduler, deliver } = setup({
+      actor,
+      cfg: config({ quietHours: { start: '21:00', end: '22:00' } }),
+      getTimezone: () => timezone,
+    });
+    seedFollowup(db, 'quiet', NOW);
+    const pending = scheduler.tick();
+    await vi.waitFor(() => expect(submitted).toHaveLength(1));
+    timezone = 'Asia/Tokyo';
+    release();
+    await expect(pending).resolves.toMatchObject({ deferred: 1 });
+    expect(directiveState(db, 'quiet')).toMatchObject({ status: 'pending', attempts: 0, lastDeferReason: 'quiet_hours' });
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('cancels generation and ignores content returned after cancellation', async () => {
+    const controller = new AbortController();
+    const { actor, release } = gatedActor(controller);
+    let finish!: (content: { text: string }) => void;
+    const generateReply = vi.fn<NonNullable<ProactiveSchedulerOptions['generateReply']>>(() => new Promise((resolve) => { finish = resolve; }));
+    const { db, scheduler, deliver } = setup({ actor, generateReply });
+    seedFollowup(db, 'running', NOW);
+    release();
+    const pending = scheduler.tick();
+    await vi.waitFor(() => expect(generateReply).toHaveBeenCalledWith(expect.objectContaining({ signal: controller.signal })));
+    controller.abort();
+    await expect(pending).resolves.toMatchObject({ deferred: 1 });
+    finish({ text: '主动问候' });
+    expect(directiveState(db, 'running')).toMatchObject({ status: 'pending', attempts: 0 });
+    expect(deliver).not.toHaveBeenCalled();
   });
 
   it('连续失败达到上限后终止，不再无限重试', async () => {

@@ -12,6 +12,7 @@
 
 - `reply.send` 幂等键在 `effect_outbox` 中以作用域隔离。
 - 只有成功投递的 assistant 回复才进入聊天账本。
+- 已成功投递并结算的回合按 `committed` 收尾，即使此时收到取消信号。回合入口同步返回 `completed`，WebChat 可读取已经发送的结果。
 - 普通回复通过 `meta.source = 'reply.send'` 标记来源，工作记忆据此生成 `助手:` 标签。
 - 单独的传输投递不会写入对话 utterance。
 

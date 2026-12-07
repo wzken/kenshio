@@ -38,6 +38,8 @@ export interface ReasonLoopOptions {
   llm: LlmService;
   pipeline: PipelineService;
   event: UnifiedMessageEvent;
+  /** Turn-owned presentation callback. Tool calls always retain the original event. */
+  onProgress?: UnifiedMessageEvent['onProgress'];
   /** 内部会话键；群聊 uniqueSession 开启时与投递 sessionId 分离。 */
   sessionId?: string;
   systemPrompt: string;
@@ -166,6 +168,7 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     dataDir,
     pollingTools,
     onToolProgress,
+    onProgress = event.onProgress,
   } = options;
 
   let messages: ChatMessage[] = [];
@@ -183,7 +186,7 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     parameters: tool.parameters,
   }));
   const emitProgress = onToolProgress ?? ((kind: 'tool_start' | 'tool_end', tool: string, text?: string) => {
-    event.onProgress?.({ kind, tool, ...(text ? { text } : {}) });
+    onProgress?.({ kind, tool, ...(text ? { text } : {}) });
   });
   const progress = showToolUseStatus ? emitProgress : () => {};
   const repeatGuard = new RepeatToolGuard(pollingTools?.length ? { pollingTools } : {});
@@ -288,12 +291,12 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
               }
             : {}),
           signal: deadline.signal,
-          ...(event.onProgress
+          ...(onProgress
             ? { onDelta: (chunk: { text?: string; reasoning?: string }) => {
                 if (chunk.reasoning && displayReasoningText) {
-                  event.onProgress?.({ kind: 'reasoning', text: chunk.reasoning });
+                  onProgress({ kind: 'reasoning', text: chunk.reasoning });
                 }
-                if (chunk.text) event.onProgress?.({ kind: 'delta', text: chunk.text });
+                if (chunk.text) onProgress({ kind: 'delta', text: chunk.text });
               } }
             : {}),
         }), deadline.signal);

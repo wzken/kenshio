@@ -51,7 +51,7 @@ export const DEFAULT_SEGMENT4_RUNTIME_CONFIG: Readonly<Segment4RuntimeConfig> = 
 };
 
 /** 由插件配置决定、参与本轮决策的受控字段。 */
-const TURN_ROUTING_FIELDS = ['model', 'personaId', 'systemPrompt'] as const;
+const TURN_ROUTING_FIELDS = ['model', 'personaId'] as const;
 
 export const DEFAULT_PIPELINE_RUNTIME_CONFIG: Readonly<PipelineRuntimeConfig> = {
   hookTimeoutMs: 3000,

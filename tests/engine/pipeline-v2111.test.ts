@@ -157,6 +157,19 @@ describe('PIPE-V2111 工具注册表（扶正后语义不变）', () => {
     expect(asAdmin.tools.map((tool) => tool.name)).toEqual(['load_skill', 'memory_supersede']);
   });
 
+  it('exposes residency from the active policy without mutating the registered tool', () => {
+    const registry = new ToolRegistry();
+    const tool = {
+      name: 'lookup', description: 'Lookup', parameters: { type: 'object' as const, properties: {} },
+      resident: true, async execute() { return ''; },
+    };
+    registry.register('p', tool);
+    registry.setPolicy('lookup', { resident: false, triggers: ['lookup'] });
+    expect(registry.selectForRequest(event({ text: 'lookup' }), { decidedBy: {} }, false).tools)
+      .toMatchObject([{ name: 'lookup', resident: false }]);
+    expect(tool.resident).toBe(true);
+  });
+
   it('PIPE-V2111: executeView 的前置 deny / 后置 block 与超时语义保持不变', async () => {
     const denied = new ToolRegistry({
       pre: async (): Promise<{ deny?: string }> => ({ deny: '策略拒绝' }),
@@ -379,9 +392,8 @@ describe('PIPE-V2111 流水线服务（回合规则 / 控制面 / 归属校验�
     expect(req.decision.model).toEqual({ uid: 'm1' });
     expect(req.decision.allowedTools).toEqual([]);
     expect(req.decision.decidedBy).toMatchObject({ personaId: 'first', allowedTools: 'first' });
-    // 后注册者只能写未被锁定的字段
-    expect(req.decision.systemPrompt).toBe('s2');
-    expect(req.decision.decidedBy.systemPrompt).toBe('second');
+    expect(req.decision).not.toHaveProperty('systemPrompt');
+    expect(req.decision.decidedBy).not.toHaveProperty('systemPrompt');
 
     ctx.pipeline.registerTurnRule({ id: 'halter', resolve: () => ({ halt: 'blocked_by_rule' }) });
     const halted = request();

@@ -49,7 +49,6 @@ function profileFor(rootDir: string, webuiConfig: WebuiPluginConfig = {}): reado
   const dataDir = path.join(rootDir, 'data');
   return defaultRuntimeProfile({
     dataDir,
-    timezone: 'UTC',
     enableProactive: false,
     cacheMaxMb: () => 512,
     webuiConfig: { rootDir, dataDir, listen: false, password: STUDIO_PASSWORD, ...webuiConfig },

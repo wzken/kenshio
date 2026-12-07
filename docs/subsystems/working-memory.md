@@ -12,6 +12,7 @@
 
 - 段顺序为 `stable_anchor`、`recent_window`、`auto_memory`、`current_impulse`。
 - Segment 1 和常驻工具 schema 在同一 `scopeKey` 下应保持稳定，以保留前缀缓存；动态信息放在后续段。
+- 人格中编辑的 `beginDialogs` 由工作记忆组装器编译进 Segment 1。
 - Segment 2 默认私聊 24 条正常消息、8 条旁听、8000 字符，群聊 16 条正常消息、10 条旁听、6000 字符。只读取近期 `utterance`，原文退出长期搜索索引后仍可进入近期窗口。`reply.send` 产出的记录显示为 `助手:`，整段带说话者标签的历史以一条 `user` 消息发给模型。
 - 每段与总上下文须经过预算裁剪，召回内容仍必须受 viewer 的隐私策略限制。
 

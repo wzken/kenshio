@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type {
   ActorJob,
-  ActorScheduler,
   StoppableActorScheduler,
   Context,
   Decision,
@@ -589,7 +588,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     if (entries.every((entry) => entry.impulse.skipMemory === true)) impulse.skipMemory = true;
     else delete impulse.skipMemory;
     const scheduled = event.synthetic === true && event.skipMemory === true
-      && event.senderRole === 'owner' && !event.humanInput;
+      && Boolean(event.callerId?.trim()) && !event.humanInput;
     const callerId = (scheduled ? event.callerId?.trim() : undefined)
       || (impulse.kind === 'proactive' ? 'proactive' : 'chat');
     const startedAt = now();
@@ -994,7 +993,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       for (const [item, enrichedText] of enrichedByAtom) {
         item.enrichedText = enrichedText;
       }
-      const enrichedText = [...entries.map(({ impulse: item }) => item.enrichedText), referenceText]
+      const enrichedText = [...entries.flatMap(({ impulse: item }) => [
+        item.enrichedText,
+        item !== batch.lead.impulse && item.quoted?.text ? `[引用] ${item.quoted.text}` : undefined,
+      ]), referenceText]
         .map((part) => part?.trim())
         .filter(Boolean)
         .join('\n\n');
@@ -1135,42 +1137,38 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         .filter((part) => part.trim().length > 0)
         .join('\n\n');
       let deferredReasoning = '';
-      const reasonEvent: UnifiedMessageEvent = turnConfig.alsoUseInResponse === true && event.onProgress
-        ? {
-            ...event,
-            onProgress: (progress) => {
-              // Text deltas are unreviewed model output. When outbound review is enabled,
-              // wait for the final after-LLM review and publish the safe result once.
-              if (progress.kind === 'delta') return;
-              // Reasoning arrives in fragments. Review the complete text so a blocked word
-              // split across chunks cannot pass one chunk at a time.
-              if (progress.kind === 'reasoning') {
-                if (progress.text) deferredReasoning += progress.text;
+      const onProgress: UnifiedMessageEvent['onProgress'] = turnConfig.alsoUseInResponse === true && event.onProgress
+        ? (progress) => {
+            // Wait for the final outbound review before showing model text.
+            if (progress.kind === 'delta') return;
+            // Review reasoning as a whole, including words that span multiple fragments.
+            if (progress.kind === 'reasoning') {
+              if (progress.text) deferredReasoning += progress.text;
+              return;
+            }
+            if (progress.text) {
+              const allowed = scanSafety({
+                text: progress.text,
+                chatType: 'private',
+                isAtBot: true,
+                isReplyToBot: false,
+              }).allowed;
+              if (!allowed) {
+                if (progress.kind === 'tool_end' && progress.tool) {
+                  event.onProgress?.({ kind: 'tool_end', tool: progress.tool });
+                }
                 return;
               }
-              if (progress.text) {
-                const allowed = scanSafety({
-                  text: progress.text,
-                  chatType: 'private',
-                  isAtBot: true,
-                  isReplyToBot: false,
-                }).allowed;
-                if (!allowed) {
-                  if (progress.kind === 'tool_end' && progress.tool) {
-                    event.onProgress?.({ kind: 'tool_end', tool: progress.tool });
-                  }
-                  return;
-                }
-              }
-              event.onProgress?.(progress);
-            },
+            }
+            event.onProgress?.(progress);
           }
-        : event;
+        : event.onProgress;
       const reasonStartedAt = now();
       const reason = await runReasonLoop({
         llm: llmWithCaller(options.llm, callerId),
         pipeline,
-        event: reasonEvent,
+        event,
+        onProgress,
         sessionId: sessionIdFor(scopeKey, event, turnConfig),
         scopeKey,
         systemPrompt: frame.segment1.text,
@@ -1340,9 +1338,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       } else {
         outcomes = await effects.dispatch(effectsBatch, { impulse, signal });
       }
-      if (abortTurn()) return;
-      const ok = outcomes.every((item) => item.ok);
+      const ok = outcomes.length > 0 && outcomes.every((item) => item.ok);
       if (!ok) {
+        if (abortTurn()) return;
         const failed = outcomes.find((item) => !item.ok);
         finish(trace(), 'failed', failed?.error ?? 'effect_failed');
         return;
@@ -1401,8 +1399,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         }
         const turnConfig = currentConfig();
         const wake = wakeConfigFor(turnConfig);
-        // Prefixed messages keep their own body and cannot wake unrelated messages in the batch.
-        if (entries.some(({ impulse: item }) => requiresChatWakePrefix(item.chatType, wake)
+        // Prefixes and references must be interpreted against their own message.
+        if (entries.some(({ event: itemEvent, impulse: item }) => itemEvent.replyToId
+          || itemEvent.forwardIds?.length || requiresChatWakePrefix(item.chatType, wake)
           || matchCommandPrefix(wakeTextOf(item, wake.botUid), wake.wakePrefixes))) {
           for (const [index, item] of mergedJobs.entries()) {
             if (bucket.signal.aborted) break;
@@ -1414,6 +1413,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           if (merged) await runTurn(merged, entries, bucket.signal, turnConfig, wake);
         }
       });
+      if (entry.outcome === 'committed' && result.status === 'aborted') {
+        const { error: _error, ...completed } = result;
+        return { ...completed, status: 'completed', outcome: 'committed' };
+      }
       return entry.outcome ? { ...result, outcome: entry.outcome } : result;
     } finally {
       pending.delete(job.id);

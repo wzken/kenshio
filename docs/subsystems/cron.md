@@ -15,6 +15,8 @@
 - 默认由插件专属 SQLite 表 `ext_cron_jobs` 与 `ext_cron_runs` 存储。运行记录同时受 30 天和 200 条上限约束。
 - 五段 Cron 支持数字、列表、范围和步长，周日支持 `0` 和 `7`。日期与星期同时受限时任一匹配即可。下次执行时间搜索晚于给定时间的第一个 UTC 分钟。夏令时跳时跳过不存在的本地分钟，回拨时同一本地时间可能对应两次执行。
 - 聊天创建的 `tool` 和 `agent` 任务在唤醒时重新检查创建者的 Bot 管理员权限。Studio 写操作由 WebUI 授权。
+- 聊天任务管理绑定当前适配器和会话。`edit_task` 仅允许修改名称、时间、正文和动作，修改后的 `tool` 或 `agent` 任务要求当前操作者具备 Bot 管理员权限。Studio 可修改投递目标，移动任务时检查目标会话的配额。
+- 定时唤醒创建的合成事件无群成员角色。
 
 ## 失败行为
 
@@ -24,4 +26,4 @@
 ## 源码与验证
 
 - 实现见 [index.ts](../../plugins/ext-cron/index.ts) 与 [scheduling.ts](../../plugins/ext-cron/scheduling.ts)。
-- 定向验证覆盖持久化、唤醒权限、合并边界、取消、回合结果、夏令时与闰年。运行 `npx vitest run tests/plugins/ext-cron.test.ts tests/plugins/cron-scheduling.test.ts`。
+- 定向验证覆盖持久化、聊天编辑范围、Studio 移动配额、唤醒权限、合并边界、取消、回合结果、夏令时与闰年。运行 `npx vitest run tests/plugins/ext-cron.test.ts tests/plugins/cron-scheduling.test.ts`。

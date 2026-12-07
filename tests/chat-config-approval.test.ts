@@ -155,6 +155,28 @@ describe('Chat-to-Config approval', () => {
     expect(await inspect('proactive')).toMatchObject({ config: { rhythm: { windowSec: 360 } } });
   });
 
+  it('inherits live system timezone for new and saved scopes and preserves explicit timezone overrides', async () => {
+    const systemPath = path.join(ctx.storage.dataDir, 'system.json');
+    const scopeKey = 'qq:group:799';
+    const store = createProactiveConfigStore(ctx.storage.db);
+    try {
+      fs.writeFileSync(systemPath, JSON.stringify({ timezone: 'UTC' }));
+      expect(await inspect('proactive', { scopeKey })).toMatchObject({ config: { timezone: 'UTC' } });
+      const inherited = await propose('proactive', { dailyQuota: 4 }, makeEvent(), { scopeKey });
+      expect(await control(`/approve ${inherited.id}`)).toContain('已批准并应用');
+      expect(store.get(scopeKey).stored?.timezone).toBeUndefined();
+      fs.writeFileSync(systemPath, JSON.stringify({ timezone: 'Asia/Tokyo' }));
+      expect(await inspect('proactive', { scopeKey })).toMatchObject({ config: { timezone: 'Asia/Tokyo', dailyQuota: 4 } });
+
+      const fixed = await propose('proactive', { timezone: 'Asia/Tokyo' }, makeEvent(), { scopeKey });
+      expect(await control(`/approve ${fixed.id}`)).toContain('已批准并应用');
+      fs.writeFileSync(systemPath, JSON.stringify({ timezone: 'UTC' }));
+      expect(await inspect('proactive', { scopeKey })).toMatchObject({ config: { timezone: 'Asia/Tokyo' } });
+    } finally {
+      fs.rmSync(systemPath, { force: true });
+    }
+  });
+
   it('uses the current turn persona and applies only the approved memory mode', async () => {
     const event = makeEvent();
     const store = ctx.cognitive.personas;

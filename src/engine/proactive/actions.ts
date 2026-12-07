@@ -173,6 +173,7 @@ export function createProactiveActionPlan(options: ProactiveActionOptions): Proa
 export async function sendProactiveReaction(input: {
   platform: Pick<PlatformManager, 'callRawAction'>;
   reaction: ProactiveReactionTarget;
+  signal?: AbortSignal;
 }): Promise<boolean> {
   try {
     await input.platform.callRawAction(
@@ -182,7 +183,7 @@ export async function sendProactiveReaction(input: {
         message_id: input.reaction.messageId,
         emoji_id: input.reaction.emojiId,
       },
-      { timeoutMs: 5_000 },
+      { timeoutMs: 5_000, ...(input.signal ? { signal: input.signal } : {}) },
     );
     return true;
   } catch {

@@ -125,7 +125,7 @@ export function createProactiveInputObserver(
   const applyFeedback = db.transaction((input: ObservedTurnInput, synthetic: boolean): void => {
     const { scopeKey, receivedAt } = input;
     if (!synthetic) {
-      const { effective } = configStore.get(scopeKey);
+      const { effective, stored } = configStore.get(scopeKey);
       const hush = effective.hush;
       const body = input.text.trim();
       if (hush?.enabled && body.length > 0 && body.length <= (hush.maxMessageChars ?? 24)) {
@@ -134,7 +134,7 @@ export function createProactiveInputObserver(
         if (matches && feedback.recordHush(scopeKey, receivedAt, Math.max(30, hush.windowSec ?? 180) * 1_000) > 0) {
           const cooldownMs = Math.max(0, Math.floor(hush.cooldownMinutes ?? 180)) * 60_000;
           const suppressedUntil = Math.max(effective.suppressedUntil ?? 0, receivedAt + cooldownMs);
-          configStore.set(scopeKey, { ...effective, suppressedUntil }, receivedAt);
+          configStore.set(scopeKey, { ...effective, timezone: stored?.timezone, suppressedUntil }, receivedAt);
           return;
         }
       }

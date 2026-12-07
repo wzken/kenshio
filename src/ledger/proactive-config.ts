@@ -3,7 +3,7 @@ import { normalizeProactiveConfig, type ProactiveConfig, type ScopeKey } from '.
 
 type ProactiveConfigRow = { config_json: string; updated_at: number };
 
-export function createProactiveConfigStore(db: Database, defaults?: Partial<ProactiveConfig>) {
+export function createProactiveConfigStore(db: Database, defaults?: Partial<ProactiveConfig>, getTimezone?: () => string) {
   const defaultConfig = normalizeProactiveConfig(defaults);
   function read(scopeKey: ScopeKey): ProactiveConfigRow | undefined {
     return db.prepare('SELECT config_json, updated_at FROM proactive_config WHERE scope_key = ?')
@@ -31,8 +31,11 @@ export function createProactiveConfigStore(db: Database, defaults?: Partial<Proa
       if (version) {
         try { parsed = JSON.parse(version.config_json); } catch { /* Invalid stored JSON uses the defaults. */ }
       }
-      const effective = parsed === undefined ? defaultConfig : normalizeProactiveConfig(parsed, defaultConfig);
-      return { stored: version ? effective : null, effective, version };
+      const stored = version ? normalizeProactiveConfig(parsed, defaultConfig) : null;
+      const config = stored ?? defaultConfig;
+      const timezone = config.timezone ?? getTimezone?.();
+      const effective = timezone ? { ...config, timezone } : config;
+      return { stored, effective, version };
     },
     defaultConfig,
     set,

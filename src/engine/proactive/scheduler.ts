@@ -35,6 +35,7 @@ import { createPrivacyWall } from '../../ledger/privacy.ts';
 import { createExplicitStateGraph } from '../graph.ts';
 import { reviewOutboundContent, type OutboundSafetyPolicy } from '../outbound-safety.ts';
 import { recordTurnTrace } from '../replay.ts';
+import { raceWithSignal } from '../timeout.ts';
 import {
   createProactiveActionPlan,
   sendProactiveReaction,
@@ -78,6 +79,7 @@ export interface ProactiveReplyInput {
   antiAssistantTone?: boolean;
   signalHint?: string;
   directives: readonly FollowupDirectiveRecord[];
+  signal?: AbortSignal;
 }
 
 export interface ProactiveSchedulerOptions {
@@ -93,6 +95,7 @@ export interface ProactiveSchedulerOptions {
   llm?: Pick<LlmService, 'judge' | 'embed' | 'embedProfile'>;
   /** 全局默认配置（无 `proactive_config` 行时使用）。 */
   config?: ProactiveConfig;
+  getTimezone?: () => string;
   /** 每轮读取的最新出站安全策略；pipeline 在 scheduler 之后装配，因此必须延迟读取。 */
   getOutboundSafety?: () => (OutboundSafetyPolicy & { alsoUseInResponse: boolean }) | undefined;
   now?: () => number;
@@ -136,6 +139,21 @@ interface ProactiveActionResult {
   ok: boolean;
   blocked?: boolean;
   error?: string;
+  deferReason?: string;
+}
+
+interface ProactiveExecution {
+  personaContext: PersonaContext;
+  scopeKey: ScopeKey;
+  at: number;
+  motive: ProactiveMotive;
+  plan: ProactiveActionPlan;
+  impulse: UnifiedImpulse;
+  directives: readonly FollowupDirectiveRecord[];
+  report: ProactiveSignalReport;
+  config: ProactiveConfig;
+  idempotencyKey: string;
+  signal: AbortSignal;
 }
 
 export function nextProactiveRetryDelay(
@@ -274,8 +292,9 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? DEFAULT_MAX_PROACTIVE_ATTEMPTS));
   const sendingTimeoutMs = Math.max(1_000, Math.floor(options.sendingTimeoutMs ?? DEFAULT_SENDING_TIMEOUT_MS));
   const maxDirectives = Math.max(1, Math.floor(options.maxDirectivesPerTick ?? 200));
-  const configStore = createProactiveConfigStore(db, options.config);
+  const configStore = createProactiveConfigStore(db, options.config, options.getTimezone);
   const { defaultConfig } = configStore;
+  const activeClaims = new Set<string>();
 
   const selectDue = db.prepare(
     `SELECT id, scope_key, persona_id, visibility, directive_json FROM atoms
@@ -289,13 +308,15 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     `UPDATE atoms
      SET directive_json = json_set(directive_json, '$.status', 'sending', '$.sendingAt', ?)
      WHERE id = ?
-       AND COALESCE(json_extract(directive_json, '$.status'), 'pending') = 'pending'`,
+       AND COALESCE(json_extract(directive_json, '$.status'), 'pending') = 'pending'
+       AND CAST(json_extract(directive_json, '$.dueAt') AS INTEGER) <= ?`,
   );
   const reclaimStmt = db.prepare(
     `UPDATE atoms
      SET directive_json = json_set(directive_json, '$.status', 'pending')
      WHERE kind = 'directive'
        AND json_extract(directive_json, '$.status') = 'sending'
+       AND id NOT IN (SELECT value FROM json_each(?))
        AND COALESCE(CAST(json_extract(directive_json, '$.sendingAt') AS INTEGER), 0) < ?`,
   );
 
@@ -347,7 +368,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     }
   }
 
-  function defer(records: readonly FollowupDirectiveRecord[], at: number, reason: string): void {
+  function defer(records: readonly FollowupDirectiveRecord[], at: number, reason: string, claimed = false): void {
     const delay = reason === 'disabled'
       || reason === 'whitelist_empty'
       || reason === 'scope_not_allowed'
@@ -356,11 +377,20 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       : DEFAULT_DEFER_MS;
     for (const record of records) {
       writeState(record.atomId, (state) => {
+        if ((state.status ?? 'pending') !== (claimed ? 'sending' : 'pending')) return;
         delete state.sendingAt;
         state.status = 'pending';
         state.dueAt = at + delay;
         state.lastDeferReason = reason;
       });
+    }
+  }
+
+  function releaseClaims(records: readonly FollowupDirectiveRecord[], reason: string): void {
+    try {
+      defer(records, now(), reason, true);
+    } finally {
+      for (const record of records) activeClaims.delete(record.atomId);
     }
   }
 
@@ -664,27 +694,44 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     }
   }
 
-  async function executeAction(input: {
-    personaContext: PersonaContext;
-    scopeKey: ScopeKey;
-    at: number;
-    motive: ProactiveMotive;
-    plan: ProactiveActionPlan;
-    impulse: UnifiedImpulse;
-    directives: readonly FollowupDirectiveRecord[];
-    report: ProactiveSignalReport;
-    config: ProactiveConfig;
-    idempotencyKey: string;
-  }): Promise<ProactiveActionResult> {
+  function checkCurrentGates(input: ProactiveExecution, config: ProactiveConfig): string | undefined {
+    if (input.signal.aborted) return 'actor_cancelled';
+    const at = Math.max(input.at, now());
+    const viewer = viewerOf(input.scopeKey, at);
+    const rhythm = evaluateProactiveRhythm({
+      db, privacy, config, scopeKey: input.scopeKey, viewer, personaContext: input.personaContext, now: at,
+    });
+    const context = contextFor(input.scopeKey, at, input.report, feedbackStats(input.scopeKey, at), rhythm, input.personaContext);
+    const gate = evaluateProactiveHardGates(config, { ...context, motive: input.motive });
+    if (!gate.allow) return gate.rejectedBy ?? 'policy_rejected';
+    if (rhythm.maxActionTier === 'silent' || (rhythm.maxActionTier === 'react' && input.plan.tier !== 'react')) {
+      return 'rhythm_busy';
+    }
+    if (JSON.stringify(config) !== JSON.stringify(input.config)) return 'config_changed';
+    const clause = privacy.clause(viewer, 'a', { personaContext: input.personaContext });
+    const latest = db.prepare(
+      `SELECT MAX(a.created_at) AS at FROM atoms a
+       WHERE a.kind = 'utterance' AND a.author_id IS NOT NULL AND a.is_active = 1
+         AND a.scope_key = ? AND ${clause.sql}`,
+    ).get(input.scopeKey, ...clause.params) as { at: number | null };
+    return (latest.at ?? undefined) !== input.report.lastHumanAt ? 'conversation_changed' : undefined;
+  }
+
+  async function executeAction(input: ProactiveExecution): Promise<ProactiveActionResult> {
     if (!samePersona(input.scopeKey, input.personaContext)) return { ok: false, error: 'persona_changed' };
+    const config = scopeConfig(input.scopeKey);
+    const deferReason = checkCurrentGates(input, config);
+    if (deferReason) return { ok: false, deferReason, error: deferReason };
     if (input.plan.tier === 'silent') return { ok: false, error: 'silent' };
     if (input.plan.tier === 'react') {
       if (!options.platform || !input.plan.reaction) return { ok: false, error: 'react_unavailable' };
       const ok = await sendProactiveReaction({
         platform: options.platform,
         reaction: input.plan.reaction,
+        signal: input.signal,
       });
       if (ok) recordDelivery(input.impulse.id, input.scopeKey, 'react', now());
+      if (!ok && input.signal.aborted) return { ok: false, deferReason: 'actor_cancelled', error: 'actor_cancelled' };
       return ok ? { ok } : { ok: false, error: 'react_failed' };
     }
     if (!options.effects) return { ok: false, error: 'effects_unavailable' };
@@ -698,25 +745,29 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     } else {
       if (!options.generateReply) return { ok: false, error: 'generator_unavailable' };
       const maxChars = input.plan.tier === 'short_text'
-        ? input.config.actions?.chimeMaxChars ?? 60
-        : input.config.actions?.followUpMaxChars ?? 300;
+        ? config.actions?.chimeMaxChars ?? 60
+        : config.actions?.followUpMaxChars ?? 300;
       try {
-        content = await options.generateReply({
+        content = await raceWithSignal(Promise.resolve(options.generateReply({
           scopeKey: input.scopeKey,
           personaContext: input.personaContext,
           motive: input.motive,
           actionTier: input.plan.tier,
           maxChars,
-          antiAssistantTone: input.config.actions?.antiAssistantTone ?? true,
+          antiAssistantTone: config.actions?.antiAssistantTone ?? true,
           ...(input.report.signalHint ? { signalHint: input.report.signalHint } : {}),
           directives: input.directives,
-        });
+          signal: input.signal,
+        })), input.signal);
       } catch (error) {
+        if (input.signal.aborted) return { ok: false, deferReason: 'actor_cancelled', error: 'actor_cancelled' };
         return { ok: false, error: error instanceof Error ? error.message : String(error) };
       }
       if (!hasSendableContent(content)) return { ok: false, error: 'empty_reply' };
     }
     if (!samePersona(input.scopeKey, input.personaContext)) return { ok: false, error: 'persona_changed' };
+    const deliveryDeferReason = checkCurrentGates(input, scopeConfig(input.scopeKey));
+    if (deliveryDeferReason) return { ok: false, deferReason: deliveryDeferReason, error: deliveryDeferReason };
     let blocked = false;
     try {
       const safety = options.getOutboundSafety?.();
@@ -737,26 +788,16 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         impulseId: input.impulse.id,
         idempotencyKey: input.idempotencyKey,
       }],
-      { impulse: input.impulse },
+      { impulse: input.impulse, signal: input.signal },
     );
     const outcome = outcomes[0];
+    if (!outcome?.ok && input.signal.aborted) return { ok: false, deferReason: 'actor_cancelled', error: 'actor_cancelled' };
     if (!outcome?.ok) return { ok: false, error: outcome?.error ?? 'dispatch_failed' };
     recordDelivery(input.impulse.id, input.scopeKey, input.plan.tier, now());
     return { ok: true, ...(blocked ? { blocked } : {}) };
   }
 
-  async function executeAndTrace(input: {
-    personaContext: PersonaContext;
-    scopeKey: ScopeKey;
-    at: number;
-    motive: ProactiveMotive;
-    plan: ProactiveActionPlan;
-    impulse: UnifiedImpulse;
-    directives: readonly FollowupDirectiveRecord[];
-    report: ProactiveSignalReport;
-    config: ProactiveConfig;
-    idempotencyKey: string;
-  }): Promise<ProactiveActionResult> {
+  async function executeAndTrace(input: ProactiveExecution): Promise<ProactiveActionResult> {
     const startedAt = now();
     const result = await executeAction(input);
     recordPulseTrace({
@@ -831,7 +872,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     };
     const job: ActorJob = { id: impulse.id, scopeKey, actorUid: 'proactive', impulse };
     let delivered = false;
-    const result = await options.actor.submit(job, async () => {
+    const result = await options.actor.submit(job, async ({ signal }) => {
       const outcome = await executeAndTrace({
         scopeKey,
         personaContext,
@@ -842,6 +883,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         directives: [],
         report,
         config,
+        signal,
         idempotencyKey: `proactive:${decision.motive}:${scopeKey}:${at}`,
       });
       delivered = outcome.ok;
@@ -860,7 +902,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
 
   return {
     async tick(at = now()): Promise<ProactiveTickResult> {
-      const reclaimed = reclaimStmt.run(at - sendingTimeoutMs).changes;
+      const reclaimed = reclaimStmt.run(JSON.stringify([...activeClaims]), at - sendingTimeoutMs).changes;
       const rows = selectDue.all(at, maxDirectives) as DirectiveRow[];
       const grouped = new Map<ScopeKey, Array<{ row: DirectiveRow; state: DirectiveState }>>();
       for (const row of rows) {
@@ -944,11 +986,11 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
           continue;
         }
 
-        const claimed: FollowupDirectiveRecord[] = [];
-        for (const record of records) {
-          if (claimStmt.run(at, record.atomId).changes === 1) claimed.push(record);
-        }
+        const claimAt = Math.max(at, now());
+        const claimed = records.filter((record) => claimStmt.run(claimAt, record.atomId, at).changes === 1);
         if (claimed.length === 0) continue;
+        const ids = claimed.map((record) => record.atomId);
+        for (const id of ids) activeClaims.add(id);
         const impulse: UnifiedImpulse = {
           id: `proactive-${scopeKey}-${at}`,
           kind: 'proactive',
@@ -957,27 +999,44 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
           network: networkOf(scopeKey),
           text: '',
           receivedAt: at,
-          directiveAtomIds: claimed.map((record) => record.atomId),
+          directiveAtomIds: ids,
           proactiveKind: 'follow_up',
         };
         const job: ActorJob = { id: impulse.id, scopeKey, actorUid: 'proactive', impulse };
         enqueued += 1;
-        await options.actor.submit(job, async () => {
-          const outcome = await executeAndTrace({
-            scopeKey,
-            personaContext,
-            at,
-            motive: 'follow_up',
-            plan: action,
-            impulse,
-            directives: claimed,
-            report,
-            config,
-            idempotencyKey: `proactive:${claimed.map((record) => record.atomId).sort().join('+')}`,
+        let started = false;
+        try {
+          await options.actor.submit(job, async ({ signal }) => {
+            started = true;
+            try {
+              const outcome = await executeAndTrace({
+                scopeKey,
+                personaContext,
+                at,
+                motive: 'follow_up',
+                plan: action,
+                impulse,
+                directives: claimed,
+                report,
+                config,
+                signal,
+                idempotencyKey: `proactive:${[...ids].sort().join('+')}`,
+              });
+              if (outcome.ok) ack(ids, now());
+              else if (outcome.deferReason) {
+                defer(claimed, now(), outcome.deferReason, true);
+                deferred += claimed.length;
+              } else reschedule(claimed, now(), outcome.error);
+            } finally {
+              releaseClaims(claimed, signal.aborted ? 'actor_cancelled' : 'actor_failed');
+            }
           });
-          if (outcome.ok) ack(claimed.map((record) => record.atomId), now());
-          else reschedule(claimed, now(), outcome.error);
-        });
+        } finally {
+          if (!started) {
+            releaseClaims(claimed, 'actor_cancelled');
+            deferred += claimed.length;
+          }
+        }
       }
 
       for (const scopeKey of await nativeScopes()) {

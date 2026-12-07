@@ -55,6 +55,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2500): Promise<void
 async function createCronEnv(options: {
   tickIntervalMs?: number;
   jobTimeoutMs?: number;
+  maxJobsPerSession?: number;
   onAgent?: (event: UnifiedMessageEvent, signal: AbortSignal) => Promise<void>;
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `kenshio-ext-cron-${++dirSeq}-`));
@@ -192,6 +193,7 @@ async function createCronEnv(options: {
     {
       tickIntervalMs: options.tickIntervalMs ?? 60_000,
       jobTimeoutMs: options.jobTimeoutMs ?? 2_000,
+      maxJobsPerSession: options.maxJobsPerSession,
     },
   );
   let cronScope = await attachCron();
@@ -343,6 +345,7 @@ describe('ext-cron SQLite persistence', () => {
     expect(h.ingressEvents[0]?.synthetic).toBe(true);
     expect(h.ingressEvents[0]?.skipMemory).toBe(true);
     expect(h.ingressEvents[0]?.callerId).toBe('ext-cron');
+    expect(h.ingressEvents[0]?.senderRole).toBeUndefined();
     expect(h.sentMessages[2]?.content).toBe('agent-reply');
 
     const tables = h.ctx.storage.db
@@ -447,14 +450,14 @@ describe('ext-cron ACL, wake recheck and editing', () => {
     expect(invalidEdit).toContain('编辑失败');
 
     const validEdit = String(await edit.execute(
-      { id: 'edit-me', cron: '0 9 * * 7', payload: 'new' },
+      { id: 'edit-me', cron: '0 9 * * 7', payload: 'new', enabled: false },
       toolCall(chatEvent({ senderId: 'member' })),
     ));
     expect(validEdit).toContain('已更新任务');
     const row = h.ctx.storage.db
-      .prepare('SELECT cron, payload FROM ext_cron_jobs WHERE id=?')
-      .get('edit-me') as { cron: string; payload: string };
-    expect(row).toEqual({ cron: '0 9 * * 0', payload: 'new' });
+      .prepare('SELECT cron, payload, enabled FROM ext_cron_jobs WHERE id=?')
+      .get('edit-me');
+    expect(row).toEqual({ cron: '0 9 * * 0', payload: 'new', enabled: 1 });
 
     const privilegeEdit = String(await edit.execute(
       { id: 'edit-me', action: 'tool' },
@@ -468,6 +471,23 @@ describe('ext-cron ACL, wake recheck and editing', () => {
     ));
     expect(adminCancelMember).toContain('已取消任务');
     expect(signal.aborted).toBe(false);
+  });
+
+  it('applies the destination quota when Studio moves a task', async () => {
+    const h = await createCronEnv({ maxJobsPerSession: 1 });
+    const add = h.routes.get('POST /jobs')!;
+    const edit = h.routes.get('PUT /jobs/:id')!;
+    const origin = { platform: 'onebot', sessionId: 'group:100' };
+    const destination = { platform: 'onebot', sessionId: 'group:200' };
+
+    expect(add({ body: { id: 'first', delayMinutes: 5, target: origin } }, {})).toMatchObject({ ok: true });
+    expect(add({ body: { id: 'second', delayMinutes: 5, target: destination } }, {})).toMatchObject({ ok: true });
+    expect(edit({ params: { id: 'first' }, body: { target: destination } }, {})).toMatchObject({
+      ok: false, error: expect.stringContaining('单会话任务上限'),
+    });
+    expect(edit({ params: { id: 'first' }, body: { name: 'renamed' } }, {})).toMatchObject({
+      ok: true, job: { name: 'renamed', target: origin },
+    });
   });
 
   it('rechecks Bot admin on wake and fails closed after the creator loses admin rights', async () => {

@@ -146,13 +146,20 @@ export function apply(ctx: Context, config: NotifyConfig = {}): void {
   }
   if (backfilledRequestIds) saveRequests(initialRequests);
 
-  const admins = (): string[] => {
+  const admins = (platformId: string): Set<string> => {
+    const uids = new Set<string>();
     try {
       const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'admins.json'), 'utf8')) as unknown;
-      if (!Array.isArray(raw)) return [];
-      return raw.filter((x): x is Record<string, unknown> => Boolean(x) && typeof x === 'object')
-        .map((x) => String(x.uid ?? '').trim()).filter(Boolean);
-    } catch { return []; }
+      if (!Array.isArray(raw)) return uids;
+      for (const item of raw as unknown[]) {
+        if (!item || typeof item !== 'object') continue;
+        const entry = item as Record<string, unknown>;
+        if (entry.platform === platformId && typeof entry.uid === 'string' && entry.uid.length > 0) {
+          uids.add(entry.uid);
+        }
+      }
+    } catch { /* 无法读取白名单时不通知 */ }
+    return uids;
   };
 
   ctx.on('bot/platform-event', (ev: PlatformNoticeEvent) => {
@@ -187,7 +194,7 @@ export function apply(ctx: Context, config: NotifyConfig = {}): void {
       .replace('{flag}', String(raw.flag ?? ''));
     const platform = ctx.get('platform') as PlatformManager | undefined;
     if (!platform) return;
-    for (const uid of admins()) {
+    for (const uid of admins(ev.platform)) {
       void platform.deliverToSession(ev.platform, `private:${uid}`, text).catch(() => {});
     }
   });
