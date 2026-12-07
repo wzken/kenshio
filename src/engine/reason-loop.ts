@@ -35,6 +35,7 @@ import { redactLogText } from '../plugins/logging/index.ts';
  */
 
 export interface ReasonLoopOptions {
+  onFirstChatRequest?: () => void;
   llm: LlmService;
   pipeline: PipelineService;
   event: UnifiedMessageEvent;
@@ -250,6 +251,7 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     });
   }
 
+  let onFirstChatRequest = options.onFirstChatRequest;
   for (let turn = 0; turn <= maxToolTurns; turn += 1) {
     if (signal?.aborted) return finish(buffered.join('\n'), true);
     const softLanding = softLandingReminder(maxToolTurns, turn);
@@ -277,6 +279,9 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
       }).messages;
       const deadline = createDeadline(signal, llmTimeoutMs, 'LLM_CALL');
       try {
+        deadline.signal.throwIfAborted();
+        onFirstChatRequest?.();
+        onFirstChatRequest = undefined;
         result = await raceWithSignal(llm.chat({
           task: 'chat',
           ...(options.model ? { model: options.model } : {}),

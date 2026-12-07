@@ -16,7 +16,7 @@ import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
 import { readMemoryEvidence } from '../ledger/evidence.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
 import { SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
-import { applySupersede } from '../ledger/supersede.ts';
+import { applySupersede, extractClaimAnchors } from '../ledger/supersede.ts';
 import { turnPersonaContexts } from './persona-resolve.ts';
 import { scopeKeyOf, viewerOf as viewerOfEvent } from './scope.ts';
 
@@ -378,6 +378,7 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
             }
             options.personas.addSelfMemory(personaContext.personaId, {
               content: args.content as string,
+              origin: 'tool_memory_save',
               ...(args.subjectKey !== undefined ? { subjectKey: args.subjectKey as string } : {}),
             });
             return { ok: true, content: '角色自我记忆已保存', truncated: false };
@@ -390,9 +391,9 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
                 .prepare(
                   `INSERT INTO atoms
                      (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id)
-                   VALUES (?, 'claim', ?, ?, ?, ?, '', '{}', ?, ?)`,
+                   VALUES (?, 'claim', ?, ?, ?, ?, ?, '{"origin":"tool_memory_save"}', ?, ?)`,
                 )
-                .run(id, scopeKeyOf(event), visibilityOf(event), content, subjectKey, Date.now(), personaId ?? null);
+                .run(id, scopeKeyOf(event), visibilityOf(event), content, subjectKey, extractClaimAnchors(content).join(' '), Date.now(), personaId ?? null);
               indexAtomFts(options.db, { seq: Number(info.lastInsertRowid), content });
               return;
             }
@@ -400,7 +401,7 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
               .prepare(
                 `INSERT INTO atoms
                    (id, kind, scope_key, visibility, content, author_id, author_name, meta, created_at, persona_id)
-                 VALUES (?, 'utterance', ?, ?, ?, ?, ?, '{}', ?, ?)`,
+                 VALUES (?, 'utterance', ?, ?, ?, ?, ?, '{"origin":"tool_memory_save"}', ?, ?)`,
               )
               .run(
                 id,

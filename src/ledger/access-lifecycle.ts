@@ -15,8 +15,52 @@ export interface AccessLifecycleOptions {
 export function startAccessLifecycle({ db, now = Date.now, intervalMs = INTERVAL_MS, log }: AccessLifecycleOptions) {
   const pending = new Map<string, { count: number; at: number }>();
   let stopped = false;
-  const hasVectors = () => db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)")
-    .get(VEC_INDEX_TABLE, VEC_INDEX_COLD_TABLE) as { n: number };
+
+  function hasUsableVectors(): boolean {
+    try {
+      const count = db.prepare<[string, string], number>(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)",
+      ).pluck().get(VEC_INDEX_TABLE, VEC_INDEX_COLD_TABLE);
+      if (count !== 2) return false;
+      // Both tables can exist even when this connection could not load vec0.
+      db.prepare(`SELECT rowid FROM ${VEC_INDEX_TABLE} UNION ALL SELECT rowid FROM ${VEC_INDEX_COLD_TABLE} LIMIT 0`).all();
+      return true;
+    } catch (error) {
+      log?.warn('记忆向量索引不可用', error);
+      return false;
+    }
+  }
+
+  function sweepExpired(
+    timestamp: number,
+    marker: 'expiredFtsCleaned' | 'expiredVecCleaned',
+    tables: readonly ('fts_atoms' | typeof VEC_INDEX_TABLE | typeof VEC_INDEX_COLD_TABLE)[],
+  ): void {
+    db.transaction(() => {
+      const path = `$.${marker}`;
+      const rows = db.prepare<[number, string, string, number], { seq: number; meta: string }>(`
+        SELECT seq, meta FROM atoms WHERE kind = 'claim' AND is_active = 1 AND expires_at <= ?
+          AND (CASE WHEN json_valid(meta) THEN json_type(meta, ?) IN ('integer', 'real')
+            AND json_extract(meta, ?) = 1 END) IS NOT 1
+        ORDER BY seq LIMIT ?
+      `).all(timestamp, path, path, BATCH);
+      if (!rows.length) return;
+
+      const deletes = tables.map((table) => db.prepare(`DELETE FROM ${table} WHERE rowid = CAST(? AS INTEGER)`));
+      const update = db.prepare('UPDATE atoms SET meta = ? WHERE seq = ?');
+      for (const { seq, meta } of rows) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(meta);
+        } catch {
+          parsed = undefined;
+        }
+        const metadata = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+        for (const remove of deletes) remove.run(seq);
+        update.run(JSON.stringify({ ...metadata, [marker]: 1 }), seq);
+      }
+    })();
+  }
 
   function moveVector(seq: number, from: string, to: string): boolean {
     const row = db.prepare(`SELECT embedding FROM ${from} WHERE rowid = CAST(? AS INTEGER)`)
@@ -29,19 +73,19 @@ export function startAccessLifecycle({ db, now = Date.now, intervalMs = INTERVAL
     return true;
   }
 
-  function flush(): boolean {
+  function flush(vectors?: boolean): boolean {
     const entries = [...pending.entries()].slice(0, BATCH);
     if (!entries.length) return true;
     try {
       const timestamp = now();
-      const vectors = hasVectors().n === 2;
+      const promote = vectors ?? hasUsableVectors();
       db.transaction(() => {
         const reinforce = db.prepare(`UPDATE atoms SET access_count = access_count + ?,
           last_access_at = MAX(COALESCE(last_access_at, 0), ?) WHERE id = ? AND kind = 'claim'
           AND is_active = 1 AND (expires_at IS NULL OR expires_at > ?) RETURNING seq`);
         for (const [id, access] of entries) {
           const row = reinforce.get(access.count, access.at, id, timestamp) as { seq: number } | undefined;
-          if (row && vectors) moveVector(row.seq, VEC_INDEX_COLD_TABLE, VEC_INDEX_TABLE);
+          if (row && promote) moveVector(row.seq, VEC_INDEX_COLD_TABLE, VEC_INDEX_TABLE);
         }
       })();
       for (const [id] of entries) pending.delete(id);
@@ -53,15 +97,30 @@ export function startAccessLifecycle({ db, now = Date.now, intervalMs = INTERVAL
   }
 
   function runOnce(): number {
-    if (stopped || !flush()) return 0;
+    if (stopped) return 0;
+    const timestamp = now();
     try {
-      if (hasVectors().n !== 2) return 0;
+      sweepExpired(timestamp, 'expiredFtsCleaned', ['fts_atoms']);
+    } catch (error) {
+      log?.warn('过期记忆全文索引清理失败', error);
+    }
+
+    const vectors = hasUsableVectors();
+    if (vectors) {
+      try {
+        sweepExpired(timestamp, 'expiredVecCleaned', [VEC_INDEX_TABLE, VEC_INDEX_COLD_TABLE]);
+      } catch (error) {
+        log?.warn('过期记忆向量索引清理失败', error);
+      }
+    }
+    if (!flush(vectors) || !vectors) return 0;
+    try {
       return db.transaction(() => {
         const rows = db.prepare(`SELECT a.seq FROM atoms a WHERE a.kind = 'claim' AND a.is_active = 1
           AND a.expires_at IS NULL AND COALESCE(a.last_access_at, a.created_at) <= ?
           AND EXISTS (SELECT 1 FROM ${VEC_INDEX_TABLE} v WHERE v.rowid = a.seq)
           ORDER BY COALESCE(a.last_access_at, a.created_at), a.seq LIMIT ?`)
-          .all(now() - DORMANT_MS, BATCH) as { seq: number }[];
+          .all(timestamp - DORMANT_MS, BATCH) as { seq: number }[];
         let moved = 0;
         for (const { seq } of rows) {
           if (moveVector(seq, VEC_INDEX_TABLE, VEC_INDEX_COLD_TABLE)) moved += 1;

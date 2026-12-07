@@ -431,7 +431,7 @@ export interface PersonaStore {
   setDefault(id: string): PersonaRecord;
   update(id: string, patch: PersonaPatch, options?: { expectedRevision?: number }): PersonaRecord;
   listSelfMemories(id: string, limit?: number): AtomRecord[];
-  addSelfMemory(id: string, input: { content: string; subjectKey?: string }): AtomRecord;
+  addSelfMemory(id: string, input: { content: string; subjectKey?: string; origin?: 'tool_memory_save' }): AtomRecord;
   deleteSelfMemory(id: string, atomId: string): boolean;
   listSelfCoreBlocks(id: string, limit?: number): CoreBlock[];
   bindSession(sessionId: string, personaId: string): void;
@@ -648,6 +648,7 @@ export interface RecallResult {
 }
 
 export interface RecallService {
+  recordAutoAccess?(atomIds: readonly string[]): void;
   recall(query: RecallQuery): RecallResult;
   recallAsync?(query: RecallQuery, signal: AbortSignal): Promise<RecallResult>;
   queryEmbedding?(text: string, signal: AbortSignal, timeoutMs?: number): Promise<Float32Array | undefined>;

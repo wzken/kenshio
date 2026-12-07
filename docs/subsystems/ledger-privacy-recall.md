@@ -40,3 +40,7 @@ Ledger 持有认知原子、关系边、核心记忆块和检索索引。隐私�
 - 实现：[privacy.ts](../../src/ledger/privacy.ts)、[recall.ts](../../src/ledger/recall.ts)、[service.ts](../../src/ledger/service.ts)、[supersede.ts](../../src/ledger/supersede.ts)、[schema.ts](../../src/ledger/schema.ts)
 - 测试：[privacy.test.ts](../../tests/ledger/privacy.test.ts)、[recall.test.ts](../../tests/ledger/recall.test.ts)、[supersede.test.ts](../../tests/ledger/supersede.test.ts)、[dag-invariant.test.ts](../../tests/ledger/dag-invariant.test.ts)
 - 命令：`npx vitest run tests/ledger/privacy.test.ts tests/ledger/recall.test.ts tests/ledger/supersede.test.ts tests/ledger/dag-invariant.test.ts`
+
+## 自动访问与过期清扫
+
+自动召回在本回合首次提交聊天请求时按最终命中计次。显式工具查询单独计次。访问计数在无向量扩展时也能提交。临时事实到期后立即从召回排除，后台分批清理 FTS 与冷热向量索引，分别记录完成状态。降级连接只清理可用索引，下次正常连接继续处理。`memory_save` 生成的事实和原话带有 `tool_memory_save` 来源标记。

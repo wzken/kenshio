@@ -17,6 +17,7 @@ import type {
   ScopeKey,
 } from '../contracts.ts';
 import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
+import { extractClaimAnchors } from './supersede.ts';
 import { createCognitiveLedger } from './service.ts';
 
 /**
@@ -308,7 +309,7 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
       return rows.map((row) => ledger().getAtom(row.id)).filter((atom): atom is AtomRecord => atom !== undefined);
     },
 
-    addSelfMemory(id: string, input: { content: string; subjectKey?: string }): AtomRecord {
+    addSelfMemory(id: string, input: { content: string; subjectKey?: string; origin?: 'tool_memory_save' }): AtomRecord {
       const scope = selfScope(id);
       const content = validatePersonaSelfMemoryContent(input.content);
       const subjectKey = input.subjectKey === undefined ? `self:${randomUUID()}` : input.subjectKey;
@@ -324,7 +325,8 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
           personaId: id,
           content,
           subjectKey: subjectKey.trim(),
-          meta: { personaSelfMemory: true },
+          anchors: extractClaimAnchors(content),
+          meta: { personaSelfMemory: true, ...(input.origin ? { origin: input.origin } : {}) },
         });
       })();
     },

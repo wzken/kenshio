@@ -29,6 +29,7 @@ import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { initLedgerSchema } from '../../src/ledger/schema.ts';
 import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
 import { createRecentHistoryService } from '../../src/ledger/recent-history.ts';
+import { startAccessLifecycle } from '../../src/ledger/access-lifecycle.ts';
 import { createRecallService } from '../../src/ledger/recall.ts';
 import { queryEmbeddingForRecall } from '../../src/engine/recall-embedding.ts';
 import { ensureVectorIndex } from '../../src/ledger/indexes.ts';
@@ -236,6 +237,7 @@ export interface LiveHarness {
   /** 真实 WebChat PlatformAdapter 的 SSE 输出（证明回包走 deliver 回到会话流）。 */
   webEvents: Array<{ sessionId: string; event: string; data: unknown }>;
   backfill?: EmbeddingBackfill;
+  access: ReturnType<typeof startAccessLifecycle>;
   referenceCalls: ReferenceCalls;
   root: string;
   send(event: UnifiedMessageEvent): Promise<void>;
@@ -355,7 +357,8 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   const recentHistory = createRecentHistoryService(db);
   ctx.provide('recentHistory', recentHistory);
   const workingMemory = createWorkingMemoryAssembler(db, { recentHistory });
-  const recall = { ...createRecallService(db), queryEmbedding: (text: string, signal: AbortSignal, timeoutMs?: number) => queryEmbeddingForRecall({ llm: llm.service, db, text, signal, timeoutMs, log: { warn: (message, detail) => console.warn(message, detail) } }) };
+  const access = startAccessLifecycle({ db });
+  const recall = { ...createRecallService(db), recordAutoAccess: access.record, queryEmbedding: (text: string, signal: AbortSignal, timeoutMs?: number) => queryEmbeddingForRecall({ llm: llm.service, db, text, signal, timeoutMs, log: { warn: (message, detail) => console.warn(message, detail) } }) };
   ctx.provide('workingMemory', workingMemory);
   ctx.provide('recall', recall);
   const graph = createExplicitStateGraph();
@@ -365,7 +368,7 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   const effects = createEffectDispatcher({ db, platform, personas: cognitive.personas });
   const tools = createBuiltinToolRegistry({
     personas: cognitive.personas,
-    db, privacy: cognitive.privacy, recall, media, platform,
+    db, privacy: cognitive.privacy, recall, media, platform, onMemoryAccess: access.record,
     auth: ctx.get('auth'), approval: ctx.get('approval'),
   });
 
@@ -442,7 +445,7 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   }
 
   return {
-    ctx, db, platform, media, runner, ingress, llm, delivered, webEvents, referenceCalls, root,
+    ctx, db, platform, media, runner, ingress, llm, delivered, webEvents, referenceCalls, root, access,
     ...(backfill ? { backfill } : {}),
     async send(event) {
       await ingress.submit(event);
@@ -458,6 +461,7 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
     async close() {
       backfill?.stop();
       await runner.shutdown();
+      access.stop();
       await ctx.root.fiber.dispose();
       fs.rmSync(root, { recursive: true, force: true });
     },

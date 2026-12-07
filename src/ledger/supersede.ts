@@ -194,10 +194,8 @@ function meaningfulAnchors(anchors: readonly string[], subjectKey: string): stri
   return out;
 }
 
-function normalizeAnchors(input: SupersedeInput): string[] {
-  const provided = input.anchors && input.anchors.length > 0
-    ? input.anchors
-    : segmentForFts(input.content).split(/\s+/);
+export function extractClaimAnchors(content: string, anchors?: readonly string[]): string[] {
+  const provided = anchors?.length ? anchors : segmentForFts(content).split(/\s+/);
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of provided) {
@@ -307,7 +305,7 @@ export function applySupersede(db: Database, input: SupersedeInput): SupersedeRe
   }
 
   const run = db.transaction((): SupersedeResult => {
-    const anchors = normalizeAnchors(input);
+    const anchors = extractClaimAnchors(input.content, input.anchors);
     const createdAt = input.createdAt ?? Date.now();
     const claimId = input.newClaimId ?? `claim-${randomUUID()}`;
     if (input.targetAtomIds !== undefined && (input.targetAtomId !== undefined || input.targetAtomIds.length === 0 || new Set(input.targetAtomIds).size !== input.targetAtomIds.length)) {

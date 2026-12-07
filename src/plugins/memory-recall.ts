@@ -71,7 +71,9 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
   const rerank = config.rerankEnabled === true && rerankConfig.baseUrl && rerankConfig.apiKey
     ? createReranker(rerankConfig, { timeoutMs: 2000, log, label: '记忆' })
     : undefined;
+  const access = startAccessLifecycle({ db, log });
   const recall: RecallService = {
+    recordAutoAccess: access.record,
     recall(query) {
       controller.signal.throwIfAborted();
       return recallCurrentIndex(query);
@@ -145,7 +147,6 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
     log,
   });
   ctx.provide('embeddingBackfill', backfill);
-  const access = startAccessLifecycle({ db, log });
   const tools = createBuiltinToolRegistry({
     db,
     privacy: ctx.cognitive.privacy,
