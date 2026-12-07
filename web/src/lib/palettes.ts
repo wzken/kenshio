@@ -1,37 +1,26 @@
 /**
- * web/src/lib/palettes.ts — 20 套日式自然氛围色谱（亮色 + 暗黑双模严校 + 程序化微纹理）。
+ * web/src/lib/palettes.ts — 8 套精调控制台主题（纯净中性底板 + 亮暗双模严校 + 可选轻玻璃光影）。
  *
  * 设计约束：
- * 1. 语义状态色（success / warning / danger / info）保持独立，不随主题污染。
- * 2. 亮模式画布极低饱和微染、卡片纯白；暗模式使用带色相深墨底 + 提亮高对比前景。
- * 3. 零运行时重绘开销：切换时只写 CSS 自定义属性与 `data-palette` / `data-texture`。
+ * 1. 90% 中性画布：亮色纯白卡面 + 极浅冷灰画布 + 石墨字；暗色纯炭黑/深海夜黑 + 雪白字，彻底告别全屏脏染色。
+ * 2. 语义状态色（success / warning / danger / info）保持独立，不随主题污染。
+ * 3. 所有主题在亮/暗双模下均通过 WCAG AA（>= 4.5:1）按钮与气泡文字对比度校验。
+ * 4. 零运行时重绘开销：切换时只写 CSS 自定义属性与 `data-palette` / `data-surface` / `data-texture`。
  */
 
-export type PaletteGroupId = 'tide' | 'forest' | 'mist' | 'ember';
+export type PaletteGroupId = 'studio' | 'glass' | 'natural';
+
+export type PaletteSurfaceStyle = 'solid' | 'glass';
 
 export type PaletteTextureId =
-  | 'hatching'
-  | 'flow-lines'
   | 'film-grain'
-  | 'digits'
-  | 'ring-halftone'
-  | 'engraving'
-  | 'triangle-dots'
-  | 'led-matrix'
-  | 'hex-dots'
   | 'fluted-glass'
-  | 'wave-lines'
+  | 'hex-dots'
+  | 'led-matrix'
   | 'contour-bands'
-  | 'ascii'
-  | 'braille'
-  | 'mezzotint'
-  | 'diamond-dots'
-  | 'bayer-dither'
-  | 'pixel-dither'
-  | 'crt-scanlines'
-  | 'halftone';
+  | 'wave-lines';
 
-export type TextureMode = 'subtle' | 'rich' | 'off';
+export type TextureMode = 'off' | 'subtle' | 'rich';
 
 export interface PaletteModeTokens {
   bg: string;
@@ -65,7 +54,9 @@ export interface PalettePreset {
   index: string;
   name: string;
   zhName: string;
+  summary: string;
   group: PaletteGroupId;
+  surfaceStyle: PaletteSurfaceStyle;
   texture: PaletteTextureId;
   textureLabel: string;
   stops: readonly [string, string, string, string, string];
@@ -74,16 +65,15 @@ export interface PalettePreset {
 }
 
 export const PALETTE_GROUPS: ReadonlyArray<{ id: PaletteGroupId; label: string }> = [
-  { id: 'tide', label: '海汐与夜蓝' },
-  { id: 'forest', label: '森苔与青野' },
-  { id: 'mist', label: '雾雪与暖暮' },
-  { id: 'ember', label: '秋枫与绯墨' },
+  { id: 'studio', label: '极简工作台' },
+  { id: 'glass', label: '光影轻玻璃' },
+  { id: 'natural', label: '克制自然色' },
 ];
 
 export const PALETTE_STORAGE_KEY = 'kenshio_palette';
 export const TEXTURE_STORAGE_KEY = 'kenshio_texture_mode';
-export const DEFAULT_PALETTE_ID = 'low-tide';
-export const DEFAULT_TEXTURE_MODE: TextureMode = 'subtle';
+export const DEFAULT_PALETTE_ID = 'graphite';
+export const DEFAULT_TEXTURE_MODE: TextureMode = 'off';
 
 function parseHexRgb(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
@@ -112,584 +102,366 @@ function relativeLuminance(hex: string): number {
   return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
 }
 
-function buttonForeground(background: string, hover: string): string {
-  const luminances = [relativeLuminance(background), relativeLuminance(hover)];
-  const blackContrast = (Math.min(...luminances) + 0.05) / 0.05;
-  const whiteContrast = 1.05 / (Math.max(...luminances) + 0.05);
-  return blackContrast >= whiteContrast ? '#000000' : '#ffffff';
+function contrastRatio(a: string, b: string): number {
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
 }
 
-function makeTokens(cfg: {
-  lightBg: string;
-  lightSubtle: string;
+function pickForeground(bg1: string, bg2: string): string {
+  const dark = '#090a0d';
+  const light = '#ffffff';
+  const darkMin = Math.min(contrastRatio(dark, bg1), contrastRatio(dark, bg2));
+  const lightMin = Math.min(contrastRatio(light, bg1), contrastRatio(light, bg2));
+  return darkMin >= lightMin ? dark : light;
+}
+
+interface CleanThemeSpec {
+  lightBg?: string;
+  lightSubtle?: string;
   lightBrand: string;
+  lightBrandHover?: string;
+  lightBrandFg?: string;
   lightBrandRgb: string;
   lightHero: string;
-  darkBg: string;
-  darkSurface: string;
-  darkSubtle: string;
+  lightWash?: string;
+  darkBg?: string;
+  darkSurface?: string;
+  darkSubtle?: string;
   darkBrand: string;
+  darkBrandHover?: string;
   darkBrandFg: string;
   darkBrandRgb: string;
+  darkChatUserBg?: string;
   darkHero: string;
-}): { light: PaletteModeTokens; dark: PaletteModeTokens } {
-  const lightText = mixHex('#111418', cfg.lightBrand, 0.22);
-  const lightMuted = mixHex('#57606a', cfg.lightBrand, 0.24);
-  const lightSurface = mixHex('#ffffff', cfg.lightBg, 0.26);
-  const lightHover = mixHex(cfg.lightSubtle, cfg.lightBrand, 0.07);
-  const lightBrandHover = mixHex(cfg.lightBrand, '#000000', 0.14);
-  const lightBtnFg = buttonForeground(cfg.lightBrand, lightBrandHover);
+  darkWash?: string;
+  glass?: boolean;
+}
 
-  const darkText = mixHex('#f2f4f7', cfg.darkBrandFg, 0.18);
-  const darkMuted = mixHex('#97a1ad', cfg.darkBrandFg, 0.22);
-  const darkInputBg = mixHex(cfg.darkBg, cfg.darkSurface, 0.45);
-  const darkHover = mixHex(cfg.darkSubtle, cfg.darkBrand, 0.14);
-  const darkBrandHover = mixHex(cfg.darkBrand, '#ffffff', 0.14);
-  const darkBtnFg = buttonForeground(cfg.darkBrand, darkBrandHover);
-  const darkChatUserBg = mixHex(cfg.darkSubtle, cfg.darkBrand, 0.44);
+function makeTokens(cfg: CleanThemeSpec): { light: PaletteModeTokens; dark: PaletteModeTokens } {
+  const lightBg = cfg.lightBg ?? '#f7f8fa';
+  const lightSubtle = cfg.lightSubtle ?? '#f0f2f5';
+  const lightBrandHover = cfg.lightBrandHover ?? mixHex(cfg.lightBrand, '#000000', 0.14);
+  const lightBtnFg = pickForeground(cfg.lightBrand, lightBrandHover);
+
+  const darkBg = cfg.darkBg ?? '#0a0b0e';
+  const darkSurface = cfg.darkSurface ?? '#12141a';
+  const darkSubtle = cfg.darkSubtle ?? '#1a1d25';
+  const darkBrandHover = cfg.darkBrandHover ?? mixHex(cfg.darkBrand, '#ffffff', 0.14);
+  const darkBtnFg = pickForeground(cfg.darkBrand, darkBrandHover);
+  const darkChatUserBg = cfg.darkChatUserBg ?? mixHex(darkSubtle, cfg.darkBrand, 0.28);
+  const darkChatUserFg = pickForeground(darkChatUserBg, darkChatUserBg);
 
   return {
     light: {
-      bg: cfg.lightBg,
-      surface: lightSurface,
-      surfaceSubtle: cfg.lightSubtle,
-      surfaceHover: lightHover,
+      bg: lightBg,
+      surface: '#ffffff',
+      surfaceSubtle: lightSubtle,
+      surfaceHover: mixHex(lightSubtle, '#0f172a', 0.03),
       inputBg: '#ffffff',
-      text: lightText,
-      muted: lightMuted,
-      border: `rgba(${cfg.lightBrandRgb}, 0.12)`,
-      borderStrong: `rgba(${cfg.lightBrandRgb}, 0.22)`,
+      text: '#111318',
+      muted: '#5c6470',
+      border: 'rgba(15, 23, 42, 0.08)',
+      borderStrong: 'rgba(15, 23, 42, 0.15)',
       brand: cfg.lightBrand,
       brandHover: lightBrandHover,
-      brandFg: cfg.lightBrand,
+      brandFg: cfg.lightBrandFg ?? cfg.lightBrand,
       brandBtnFg: lightBtnFg,
-      brandSoft: `rgba(${cfg.lightBrandRgb}, 0.10)`,
-      brandBorder: `rgba(${cfg.lightBrandRgb}, 0.28)`,
-      ring: `rgba(${cfg.lightBrandRgb}, 0.26)`,
+      brandSoft: `rgba(${cfg.lightBrandRgb}, 0.08)`,
+      brandBorder: `rgba(${cfg.lightBrandRgb}, 0.22)`,
+      ring: `rgba(${cfg.lightBrandRgb}, 0.24)`,
       chatUserBg: cfg.lightBrand,
       chatUserFg: lightBtnFg,
-      chatAiBg: lightSurface,
-      chatAiBorder: `rgba(${cfg.lightBrandRgb}, 0.14)`,
+      chatAiBg: '#ffffff',
+      chatAiBorder: 'rgba(15, 23, 42, 0.09)',
       heroBg: cfg.lightHero,
       bannerBg: cfg.lightHero,
-      bgWash: `radial-gradient(ellipse 68% 48% at 92% 0%, rgba(${cfg.lightBrandRgb}, 0.11) 0%, transparent 65%), radial-gradient(ellipse 55% 42% at 6% 100%, rgba(${cfg.lightBrandRgb}, 0.08) 0%, transparent 62%)`,
-      textureInk: `rgba(${cfg.lightBrandRgb}, 0.09)`,
+      bgWash: cfg.lightWash ?? 'none',
+      textureInk: 'rgba(15, 23, 42, 0.045)',
     },
     dark: {
-      bg: cfg.darkBg,
-      surface: cfg.darkSurface,
-      surfaceSubtle: cfg.darkSubtle,
-      surfaceHover: darkHover,
-      inputBg: darkInputBg,
-      text: darkText,
-      muted: darkMuted,
-      border: `rgba(${cfg.darkBrandRgb}, 0.14)`,
-      borderStrong: `rgba(${cfg.darkBrandRgb}, 0.26)`,
+      bg: darkBg,
+      surface: darkSurface,
+      surfaceSubtle: darkSubtle,
+      surfaceHover: mixHex(darkSubtle, '#ffffff', 0.05),
+      inputBg: mixHex(darkBg, darkSurface, 0.55),
+      text: '#f3f4f6',
+      muted: '#949ba8',
+      border: cfg.glass ? 'rgba(255, 255, 255, 0.11)' : 'rgba(255, 255, 255, 0.08)',
+      borderStrong: cfg.glass ? 'rgba(255, 255, 255, 0.20)' : 'rgba(255, 255, 255, 0.16)',
       brand: cfg.darkBrand,
       brandHover: darkBrandHover,
       brandFg: cfg.darkBrandFg,
       brandBtnFg: darkBtnFg,
-      brandSoft: `rgba(${cfg.darkBrandRgb}, 0.16)`,
-      brandBorder: `rgba(${cfg.darkBrandRgb}, 0.34)`,
-      ring: `rgba(${cfg.darkBrandRgb}, 0.32)`,
+      brandSoft: `rgba(${cfg.darkBrandRgb}, 0.14)`,
+      brandBorder: `rgba(${cfg.darkBrandRgb}, 0.30)`,
+      ring: `rgba(${cfg.darkBrandRgb}, 0.30)`,
       chatUserBg: darkChatUserBg,
-      chatUserFg: '#f8fafc',
-      chatAiBg: cfg.darkSurface,
-      chatAiBorder: `rgba(${cfg.darkBrandRgb}, 0.18)`,
+      chatUserFg: darkChatUserFg,
+      chatAiBg: darkSurface,
+      chatAiBorder: cfg.glass ? 'rgba(255, 255, 255, 0.11)' : 'rgba(255, 255, 255, 0.08)',
       heroBg: cfg.darkHero,
       bannerBg: cfg.darkHero,
-      bgWash: `radial-gradient(ellipse 68% 50% at 90% 0%, rgba(${cfg.darkBrandRgb}, 0.16) 0%, transparent 66%), radial-gradient(ellipse 56% 44% at 8% 100%, rgba(${cfg.darkBrandRgb}, 0.10) 0%, transparent 64%)`,
-      textureInk: `rgba(${cfg.darkBrandRgb}, 0.14)`,
+      bgWash: cfg.darkWash ?? 'none',
+      textureInk: 'rgba(255, 255, 255, 0.055)',
     },
   };
 }
 
 export const PALETTES: readonly PalettePreset[] = [
-  // ==================== 1. 海汐与夜蓝 ====================
+  // ==================== 1. 极简工作台 ====================
   {
-    id: 'low-tide',
-    index: '11/20',
-    name: 'Low tide',
-    zhName: '退潮 · 汐',
-    group: 'tide',
-    texture: 'wave-lines',
-    textureLabel: '潮汐波纹',
-    stops: ['#C8D5C7', '#86B1AC', '#3E787E', '#173C4A', '#0A1A24'],
+    id: 'graphite',
+    index: '01/08',
+    name: 'Graphite',
+    zhName: '极简石墨',
+    summary: '纯净黑白灰底板与高对比反色主按钮，零视觉噪音',
+    group: 'studio',
+    surfaceStyle: 'solid',
+    texture: 'film-grain',
+    textureLabel: '细微颗粒',
+    stops: ['#F7F8FA', '#D4D7DF', '#5C6470', '#1B1E26', '#0A0B0E'],
     ...makeTokens({
-      lightBg: '#f3f6f5',
-      lightSubtle: '#eaf0ee',
-      lightBrand: '#1e5c63',
-      lightBrandRgb: '30, 92, 99',
-      lightHero: 'linear-gradient(145deg, #0a1a24 0%, #173c4a 52%, #2c646a 100%)',
-      darkBg: '#091217',
-      darkSurface: '#101d24',
-      darkSubtle: '#172933',
-      darkBrand: '#4ea3a8',
-      darkBrandFg: '#86d1cc',
-      darkBrandRgb: '78, 163, 168',
-      darkHero: 'linear-gradient(145deg, #0c1f2b 0%, #173c4a 55%, #2b5f66 100%)',
+      lightBg: '#f7f8fa',
+      lightSubtle: '#eff1f5',
+      lightBrand: '#18181b',
+      lightBrandHover: '#27272a',
+      lightBrandFg: '#18181b',
+      lightBrandRgb: '24, 24, 27',
+      lightHero: 'linear-gradient(145deg, #111318 0%, #1d2028 58%, #2a2f3a 100%)',
+      darkBg: '#090a0d',
+      darkSurface: '#111318',
+      darkSubtle: '#191c24',
+      darkBrand: '#e4e4e7',
+      darkBrandHover: '#ffffff',
+      darkBrandFg: '#f4f4f5',
+      darkBrandRgb: '228, 228, 231',
+      darkChatUserBg: '#262934',
+      darkHero: 'linear-gradient(145deg, #11131a 0%, #191d27 58%, #242938 100%)',
     }),
   },
   {
-    id: 'kyoto-dusk',
-    index: '04/20',
-    name: 'Kyoto dusk',
-    zhName: '京都暮',
-    group: 'tide',
-    texture: 'digits',
-    textureLabel: '数字微阵',
-    stops: ['#0A1633', '#1E3D6E', '#8294A8', '#E8AE7E', '#E66C27'],
+    id: 'cobalt',
+    index: '02/08',
+    name: 'Cobalt',
+    zhName: '钴蓝澄空',
+    summary: '干净冷灰画布配澄澈钴蓝焦点，清爽耐看',
+    group: 'studio',
+    surfaceStyle: 'solid',
+    texture: 'led-matrix',
+    textureLabel: '微距点阵',
+    stops: ['#F6F8FC', '#DBEAFE', '#60A5FA', '#2563EB', '#0E1729'],
     ...makeTokens({
-      lightBg: '#f4f5f8',
-      lightSubtle: '#eaeef4',
-      lightBrand: '#1e3d6e',
-      lightBrandRgb: '30, 61, 110',
-      lightHero: 'linear-gradient(145deg, #0a1633 0%, #1e3d6e 58%, #35588c 100%)',
-      darkBg: '#080f1f',
-      darkSurface: '#101a30',
-      darkSubtle: '#172542',
-      darkBrand: '#5c88cc',
-      darkBrandFg: '#9bc0f5',
-      darkBrandRgb: '92, 136, 204',
-      darkHero: 'linear-gradient(145deg, #0b1838 0%, #1e3d6e 60%, #4d4563 100%)',
+      lightBg: '#f7f8fb',
+      lightSubtle: '#eff2f8',
+      lightBrand: '#2563eb',
+      lightBrandHover: '#1d4ed8',
+      lightBrandFg: '#1d4ed8',
+      lightBrandRgb: '37, 99, 235',
+      lightHero: 'linear-gradient(145deg, #0f172a 0%, #1e3a8a 58%, #2563eb 100%)',
+      darkBg: '#090b10',
+      darkSurface: '#11141c',
+      darkSubtle: '#181d29',
+      darkBrand: '#60a5fa',
+      darkBrandHover: '#93c5fd',
+      darkBrandFg: '#93c5fd',
+      darkBrandRgb: '96, 165, 250',
+      darkChatUserBg: '#1d4ed8',
+      darkHero: 'linear-gradient(145deg, #0c1222 0%, #172554 58%, #1d4ed8 100%)',
     }),
   },
   {
-    id: 'harbor-dawn',
-    index: '05/20',
-    name: 'Harbor dawn',
-    zhName: '港湾破晓',
-    group: 'tide',
-    texture: 'ring-halftone',
-    textureLabel: '环形网点',
-    stops: ['#0F1A30', '#263953', '#62687C', '#B28887', '#D9A89E'],
-    ...makeTokens({
-      lightBg: '#f5f4f6',
-      lightSubtle: '#eceaf0',
-      lightBrand: '#263953',
-      lightBrandRgb: '38, 57, 83',
-      lightHero: 'linear-gradient(145deg, #0f1a30 0%, #263953 58%, #4d556e 100%)',
-      darkBg: '#0b101c',
-      darkSurface: '#131b2b',
-      darkSubtle: '#1c263b',
-      darkBrand: '#7993b8',
-      darkBrandFg: '#b8cce6',
-      darkBrandRgb: '121, 147, 184',
-      darkHero: 'linear-gradient(145deg, #111e36 0%, #263953 58%, #635362 100%)',
-    }),
-  },
-  {
-    id: 'sage-horizon',
-    index: '09/20',
-    name: 'Sage horizon',
-    zhName: '鼠尾草地平线',
-    group: 'tide',
+    id: 'indigo',
+    index: '03/08',
+    name: 'Indigo',
+    zhName: '靛蓝星轨',
+    summary: '极简炭黑底配克制靛蓝强调，理性利落',
+    group: 'studio',
+    surfaceStyle: 'solid',
     texture: 'hex-dots',
-    textureLabel: '六角点阵',
-    stops: ['#0E1A31', '#2B4872', '#7C9FC4', '#9DB887', '#6F965B'],
+    textureLabel: '六角微点',
+    stops: ['#F7F7FC', '#E0E7FF', '#818CF8', '#4F46E5', '#111124'],
     ...makeTokens({
-      lightBg: '#f3f6f7',
-      lightSubtle: '#e8eff2',
-      lightBrand: '#2b4872',
-      lightBrandRgb: '43, 72, 114',
-      lightHero: 'linear-gradient(145deg, #0e1a31 0%, #2b4872 55%, #426f73 100%)',
-      darkBg: '#09101c',
-      darkSurface: '#111b2c',
-      darkSubtle: '#19273d',
-      darkBrand: '#6893c4',
-      darkBrandFg: '#a2c7eb',
-      darkBrandRgb: '104, 147, 196',
-      darkHero: 'linear-gradient(145deg, #101f3a 0%, #2b4872 56%, #3e695a 100%)',
-    }),
-  },
-  {
-    id: 'tottori-dunes',
-    index: '15/20',
-    name: 'Tottori dunes',
-    zhName: '鸟取沙丘',
-    group: 'tide',
-    texture: 'mezzotint',
-    textureLabel: '美柔汀颗粒',
-    stops: ['#1A2B4A', '#476285', '#B2B4AF', '#CCA371', '#A9733F'],
-    ...makeTokens({
-      lightBg: '#f6f5f2',
-      lightSubtle: '#eeece6',
-      lightBrand: '#2a466b',
-      lightBrandRgb: '42, 70, 107',
-      lightHero: 'linear-gradient(145deg, #14223b 0%, #2b4569 58%, #5e5a53 100%)',
-      darkBg: '#0c121e',
-      darkSurface: '#141d2d',
-      darkSubtle: '#1d293d',
-      darkBrand: '#7194bf',
-      darkBrandFg: '#d6b68b',
-      darkBrandRgb: '113, 148, 191',
-      darkHero: 'linear-gradient(145deg, #162642 0%, #344e70 60%, #735c43 100%)',
+      lightBg: '#f7f8fb',
+      lightSubtle: '#eff0f8',
+      lightBrand: '#4f46e5',
+      lightBrandHover: '#4338ca',
+      lightBrandFg: '#4338ca',
+      lightBrandRgb: '79, 70, 229',
+      lightHero: 'linear-gradient(145deg, #131129 0%, #312e81 58%, #4f46e5 100%)',
+      darkBg: '#090a10',
+      darkSurface: '#11131d',
+      darkSubtle: '#191c2b',
+      darkBrand: '#818cf8',
+      darkBrandHover: '#a5b4fc',
+      darkBrandFg: '#a5b4fc',
+      darkBrandRgb: '129, 140, 248',
+      darkChatUserBg: '#4338ca',
+      darkHero: 'linear-gradient(145deg, #0f1024 0%, #272466 58%, #4338ca 100%)',
     }),
   },
 
-  // ==================== 2. 森苔与青野 ====================
+  // ==================== 2. 光影轻玻璃 ====================
   {
-    id: 'kelp-forest',
-    index: '10/20',
-    name: 'Kelp forest',
-    zhName: '海藻林',
-    group: 'forest',
+    id: 'glass-night',
+    index: '04/08',
+    name: 'Glass night',
+    zhName: '夜光玻璃',
+    summary: '深空蓝黑底 + 顶部克制紫青柔光 + 1px 玻璃高光描边',
+    group: 'glass',
+    surfaceStyle: 'glass',
     texture: 'fluted-glass',
     textureLabel: '长虹玻璃',
-    stops: ['#0B130F', '#15332F', '#51604D', '#A5A36E', '#E3D7A4'],
+    stops: ['#080C1B', '#141D38', '#7C5CFF', '#22D3EE', '#E2E8F0'],
     ...makeTokens({
-      lightBg: '#f4f7f5',
-      lightSubtle: '#ebf1ed',
-      lightBrand: '#155046',
-      lightBrandRgb: '21, 80, 70',
-      lightHero: 'linear-gradient(145deg, #0b130f 0%, #15332f 55%, #2d5549 100%)',
-      darkBg: '#090f0c',
-      darkSurface: '#101a16',
-      darkSubtle: '#172620',
-      darkBrand: '#3ba38a',
-      darkBrandFg: '#8cd9be',
-      darkBrandRgb: '59, 163, 138',
-      darkHero: 'linear-gradient(145deg, #0d1c16 0%, #15332f 58%, #3c5443 100%)',
+      glass: true,
+      lightBg: '#f4f6fb',
+      lightSubtle: '#ebeef7',
+      lightBrand: '#4f46e5',
+      lightBrandHover: '#4338ca',
+      lightBrandFg: '#4338ca',
+      lightBrandRgb: '79, 70, 229',
+      lightHero: 'linear-gradient(135deg, #0b1026 0%, #241e5c 52%, #134e6f 100%)',
+      lightWash:
+        'radial-gradient(ellipse 62% 38% at 88% -6%, rgba(124, 92, 255, 0.10) 0%, transparent 65%), radial-gradient(ellipse 52% 34% at 10% 106%, rgba(34, 211, 238, 0.08) 0%, transparent 64%)',
+      darkBg: '#080c1b',
+      darkSurface: '#10172b',
+      darkSubtle: '#17213c',
+      darkBrand: '#a78bfa',
+      darkBrandHover: '#c4b5fd',
+      darkBrandFg: '#c4b5fd',
+      darkBrandRgb: '167, 139, 250',
+      darkChatUserBg: '#3b2f8c',
+      darkHero: 'linear-gradient(135deg, #0b1026 0%, #261e61 52%, #104968 100%)',
+      darkWash:
+        'radial-gradient(ellipse 58% 42% at 86% -8%, rgba(124, 92, 255, 0.22) 0%, transparent 66%), radial-gradient(ellipse 48% 36% at 8% 104%, rgba(34, 211, 238, 0.14) 0%, transparent 64%)',
     }),
   },
   {
-    id: 'moss-light',
-    index: '06/20',
-    name: 'Moss light',
-    zhName: '苔光',
-    group: 'forest',
-    texture: 'engraving',
-    textureLabel: '雕版斜线',
-    stops: ['#DFE3D3', '#A6B79C', '#5D765D', '#223225', '#090D0A'],
+    id: 'aurora-mist',
+    index: '05/08',
+    name: 'Aurora mist',
+    zhName: '极光冰蓝',
+    summary: '冰川青蓝微光与通透磨砂浮层，冷静通透',
+    group: 'glass',
+    surfaceStyle: 'glass',
+    texture: 'wave-lines',
+    textureLabel: '微光水纹',
+    stops: ['#071019', '#102235', '#0284C7', '#38BDF8', '#E0F2FE'],
     ...makeTokens({
-      lightBg: '#f4f6f2',
-      lightSubtle: '#ebefe7',
-      lightBrand: '#2f5937',
-      lightBrandRgb: '47, 89, 55',
-      lightHero: 'linear-gradient(145deg, #0f1a12 0%, #223225 52%, #3f5e44 100%)',
-      darkBg: '#090d0a',
-      darkSurface: '#111813',
-      darkSubtle: '#19241c',
-      darkBrand: '#5ca36c',
-      darkBrandFg: '#a6d4ac',
-      darkBrandRgb: '92, 163, 108',
-      darkHero: 'linear-gradient(145deg, #101d13 0%, #223225 55%, #446348 100%)',
-    }),
-  },
-  {
-    id: 'aurora-field',
-    index: '08/20',
-    name: 'Aurora field',
-    zhName: '极光原野',
-    group: 'forest',
-    texture: 'led-matrix',
-    textureLabel: 'LED 矩阵',
-    stops: ['#8AAEDB', '#9BC79F', '#487F4B', '#0F271A', '#050807'],
-    ...makeTokens({
-      lightBg: '#f3f7f4',
-      lightSubtle: '#e9f2ec',
-      lightBrand: '#1d6b41',
-      lightBrandRgb: '29, 107, 65',
-      lightHero: 'linear-gradient(145deg, #0a1f14 0%, #15452a 55%, #2f7348 100%)',
-      darkBg: '#070e0a',
-      darkSurface: '#0f1a14',
-      darkSubtle: '#16271d',
-      darkBrand: '#3cb371',
-      darkBrandFg: '#8fe0ad',
-      darkBrandRgb: '60, 179, 113',
-      darkHero: 'linear-gradient(145deg, #0c2116 0%, #1a4d30 55%, #37704c 100%)',
-    }),
-  },
-  {
-    id: 'yuzu-grove',
-    index: '07/20',
-    name: 'Yuzu grove',
-    zhName: '柚子林',
-    group: 'forest',
-    texture: 'triangle-dots',
-    textureLabel: '三角点纹',
-    stops: ['#F3EFD2', '#E9DEA1', '#CFC770', '#99A454', '#586E3B'],
-    ...makeTokens({
-      lightBg: '#f7f7f1',
-      lightSubtle: '#efefe3',
-      lightBrand: '#4c6330',
-      lightBrandRgb: '76, 99, 48',
-      lightHero: 'linear-gradient(145deg, #273318 0%, #44592b 55%, #697d3f 100%)',
-      darkBg: '#0e110a',
-      darkSurface: '#171c11',
-      darkSubtle: '#212918',
-      darkBrand: '#99ad53',
-      darkBrandFg: '#d6de8c',
-      darkBrandRgb: '153, 173, 83',
-      darkHero: 'linear-gradient(145deg, #212c14 0%, #3f5228 58%, #6e7d3c 100%)',
+      glass: true,
+      lightBg: '#f4f8fb',
+      lightSubtle: '#eaf1f7',
+      lightBrand: '#0369a1',
+      lightBrandHover: '#075985',
+      lightBrandFg: '#0369a1',
+      lightBrandRgb: '3, 105, 161',
+      lightHero: 'linear-gradient(135deg, #081829 0%, #0c3b5e 55%, #0284c7 100%)',
+      lightWash:
+        'radial-gradient(ellipse 60% 38% at 90% -6%, rgba(14, 165, 233, 0.10) 0%, transparent 64%), radial-gradient(ellipse 46% 32% at 8% 106%, rgba(56, 189, 248, 0.08) 0%, transparent 62%)',
+      darkBg: '#071019',
+      darkSurface: '#0f1b29',
+      darkSubtle: '#16273a',
+      darkBrand: '#38bdf8',
+      darkBrandHover: '#7dd3fc',
+      darkBrandFg: '#7dd3fc',
+      darkBrandRgb: '56, 189, 248',
+      darkChatUserBg: '#075985',
+      darkHero: 'linear-gradient(135deg, #071422 0%, #0d3352 55%, #0369a1 100%)',
+      darkWash:
+        'radial-gradient(ellipse 58% 40% at 88% -8%, rgba(56, 189, 248, 0.18) 0%, transparent 65%), radial-gradient(ellipse 46% 34% at 10% 105%, rgba(14, 165, 233, 0.11) 0%, transparent 62%)',
     }),
   },
 
-  // ==================== 3. 雾雪与暖暮 ====================
+  // ==================== 3. 克制自然色 ====================
   {
-    id: 'moon-haze',
-    index: '03/20',
-    name: 'Moon haze',
-    zhName: '月雾',
-    group: 'mist',
-    texture: 'film-grain',
-    textureLabel: '胶片颗粒',
-    stops: ['#3A484E', '#A19D98', '#E2DBC7', '#747883', '#232836'],
-    ...makeTokens({
-      lightBg: '#f4f5f6',
-      lightSubtle: '#ebedf0',
-      lightBrand: '#2f3a47',
-      lightBrandRgb: '47, 58, 71',
-      lightHero: 'linear-gradient(145deg, #1c212c 0%, #323d47 55%, #586069 100%)',
-      darkBg: '#0e1117',
-      darkSurface: '#161b23',
-      darkSubtle: '#1f2631',
-      darkBrand: '#9aa7b8',
-      darkBrandFg: '#e2dbc7',
-      darkBrandRgb: '154, 167, 184',
-      darkHero: 'linear-gradient(145deg, #1b202b 0%, #343f48 58%, #5e6163 100%)',
-    }),
-  },
-  {
-    id: 'snow-country',
-    index: '13/20',
-    name: 'Snow country',
-    zhName: '雪国',
-    group: 'mist',
-    texture: 'ascii',
-    textureLabel: '字符渐变',
-    stops: ['#D6DADF', '#C7CDD4', '#9BA2AC', '#596068', '#252A32'],
-    ...makeTokens({
-      lightBg: '#f4f5f7',
-      lightSubtle: '#eaedf1',
-      lightBrand: '#252a32',
-      lightBrandRgb: '37, 42, 50',
-      lightHero: 'linear-gradient(145deg, #1b1f26 0%, #323944 58%, #596068 100%)',
-      darkBg: '#0d0f13',
-      darkSurface: '#15181e',
-      darkSubtle: '#1e232b',
-      darkBrand: '#9ba6b5',
-      darkBrandFg: '#dde3eb',
-      darkBrandRgb: '155, 166, 181',
-      darkHero: 'linear-gradient(145deg, #1b2028 0%, #363d47 60%, #565e69 100%)',
-    }),
-  },
-  {
-    id: 'cedar-smoke',
-    index: '02/20',
-    name: 'Cedar smoke',
-    zhName: '雪松烟',
-    group: 'mist',
-    texture: 'flow-lines',
-    textureLabel: '流动等线',
-    stops: ['#1E1A17', '#3A312A', '#685850', '#A09487', '#CFC6BA'],
-    ...makeTokens({
-      lightBg: '#f6f5f3',
-      lightSubtle: '#eeebe7',
-      lightBrand: '#4a3d34',
-      lightBrandRgb: '74, 61, 52',
-      lightHero: 'linear-gradient(145deg, #1e1a17 0%, #3a312a 55%, #685850 100%)',
-      darkBg: '#100e0c',
-      darkSurface: '#1a1613',
-      darkSubtle: '#241f1b',
-      darkBrand: '#a89685',
-      darkBrandFg: '#dbd1c5',
-      darkBrandRgb: '168, 150, 133',
-      darkHero: 'linear-gradient(145deg, #211c18 0%, #3d332c 58%, #6b5a50 100%)',
-    }),
-  },
-  {
-    id: 'fuji-morning',
-    index: '12/20',
-    name: 'Fuji morning',
-    zhName: '富士晨曦',
-    group: 'mist',
+    id: 'jade',
+    index: '06/08',
+    name: 'Jade',
+    zhName: '青瓷翡翠',
+    summary: '纯净浅白底配清冽翡翠绿，明快不发闷',
+    group: 'natural',
+    surfaceStyle: 'solid',
     texture: 'contour-bands',
-    textureLabel: '等高线带',
-    stops: ['#F4EAE2', '#ECC8B8', '#C8B7BE', '#7989A7', '#3E5079'],
+    textureLabel: '等高细线',
+    stops: ['#F6F9F8', '#D1FAE5', '#34D399', '#047857', '#09110E'],
     ...makeTokens({
-      lightBg: '#f6f4f5',
-      lightSubtle: '#eeeaed',
-      lightBrand: '#3e5079',
-      lightBrandRgb: '62, 80, 121',
-      lightHero: 'linear-gradient(145deg, #253352 0%, #3e5079 58%, #6d7896 100%)',
-      darkBg: '#0d1019',
-      darkSurface: '#151a28',
-      darkSubtle: '#1e2538',
-      darkBrand: '#8095c2',
-      darkBrandFg: '#d6c2cc',
-      darkBrandRgb: '128, 149, 194',
-      darkHero: 'linear-gradient(145deg, #222e4a 0%, #3e5079 58%, #736570 100%)',
+      lightBg: '#f7f9f8',
+      lightSubtle: '#eef3f1',
+      lightBrand: '#047857',
+      lightBrandHover: '#065f46',
+      lightBrandFg: '#047857',
+      lightBrandRgb: '4, 120, 87',
+      lightHero: 'linear-gradient(145deg, #0a1814 0%, #0d3b2e 58%, #047857 100%)',
+      darkBg: '#090c0b',
+      darkSurface: '#111614',
+      darkSubtle: '#19211e',
+      darkBrand: '#34d399',
+      darkBrandHover: '#6ee7b7',
+      darkBrandFg: '#6ee7b7',
+      darkBrandRgb: '52, 211, 153',
+      darkChatUserBg: '#065f46',
+      darkHero: 'linear-gradient(145deg, #081410 0%, #0c3327 58%, #047857 100%)',
     }),
   },
   {
-    id: 'lantern-dusk',
-    index: '14/20',
-    name: 'Lantern dusk',
-    zhName: '灯影黄昏',
-    group: 'mist',
-    texture: 'braille',
-    textureLabel: '盲文点阵',
-    stops: ['#28344F', '#65637A', '#C1AC9A', '#BD46A3', '#8E939E'],
+    id: 'amber',
+    index: '07/08',
+    name: 'Amber',
+    zhName: '暖珀流金',
+    summary: '温润纸白与深暖炭底，适合长时间阅读与对话',
+    group: 'natural',
+    surfaceStyle: 'solid',
+    texture: 'film-grain',
+    textureLabel: '暖纸微粒',
+    stops: ['#FAF9F6', '#FEF3C7', '#F59E0B', '#B45309', '#120E0A'],
     ...makeTokens({
-      lightBg: '#f5f4f6',
-      lightSubtle: '#eceaf0',
-      lightBrand: '#3a4668',
-      lightBrandRgb: '58, 70, 104',
-      lightHero: 'linear-gradient(145deg, #1d273d 0%, #3b4466 55%, #65637a 100%)',
-      darkBg: '#0d1018',
-      darkSurface: '#161a26',
-      darkSubtle: '#202636',
-      darkBrand: '#8d92b8',
-      darkBrandFg: '#e0c9b4',
-      darkBrandRgb: '141, 146, 184',
-      darkHero: 'linear-gradient(145deg, #212c45 0%, #4e4d69 58%, #7a6b63 100%)',
+      lightBg: '#faf9f6',
+      lightSubtle: '#f2efe9',
+      lightBrand: '#b45309',
+      lightBrandHover: '#92400e',
+      lightBrandFg: '#b45309',
+      lightBrandRgb: '180, 83, 9',
+      lightHero: 'linear-gradient(145deg, #1c130b 0%, #5c2e0e 58%, #b45309 100%)',
+      darkBg: '#0c0b09',
+      darkSurface: '#151310',
+      darkSubtle: '#1f1c17',
+      darkBrand: '#f59e0b',
+      darkBrandHover: '#fbbf24',
+      darkBrandFg: '#fcd34d',
+      darkBrandRgb: '245, 158, 11',
+      darkChatUserBg: '#92400e',
+      darkHero: 'linear-gradient(145deg, #17110a 0%, #4d270c 58%, #92400e 100%)',
     }),
   },
   {
-    id: 'indigo-hour',
-    index: '01/20',
-    name: 'Indigo hour',
-    zhName: '靛蓝时刻',
-    group: 'mist',
-    texture: 'hatching',
-    textureLabel: '细密斜纹',
-    stops: ['#23284F', '#4B3D6E', '#826897', '#DBA29E', '#F4C99E'],
+    id: 'rose',
+    index: '08/08',
+    name: 'Rose',
+    zhName: '绯樱暗墨',
+    summary: '中性微冷灰底点缀高质感玫红，利落有锋芒',
+    group: 'natural',
+    surfaceStyle: 'solid',
+    texture: 'hex-dots',
+    textureLabel: '微网点阵',
+    stops: ['#F9F7F8', '#FFE4E6', '#FB7185', '#BE123C', '#120A0D'],
     ...makeTokens({
-      lightBg: '#f5f4f8',
-      lightSubtle: '#edeaf4',
-      lightBrand: '#43386b',
-      lightBrandRgb: '67, 56, 107',
-      lightHero: 'linear-gradient(145deg, #1c2042 0%, #4b3d6e 56%, #7d6291 100%)',
-      darkBg: '#0d0e1a',
-      darkSurface: '#161829',
-      darkSubtle: '#20223a',
-      darkBrand: '#9380c4',
-      darkBrandFg: '#e0b7b2',
-      darkBrandRgb: '147, 128, 196',
-      darkHero: 'linear-gradient(145deg, #23284f 0%, #4b3d6e 56%, #826280 100%)',
-    }),
-  },
-
-  // ==================== 4. 秋枫与绯墨 ====================
-  {
-    id: 'autumn-ridge',
-    index: '16/20',
-    name: 'Autumn ridge',
-    zhName: '秋岭',
-    group: 'ember',
-    texture: 'diamond-dots',
-    textureLabel: '菱形点纹',
-    stops: ['#24160F', '#5D2E1C', '#A45631', '#D38D5C', '#EAC89C'],
-    ...makeTokens({
-      lightBg: '#f7f4f1',
-      lightSubtle: '#f0e9e2',
-      lightBrand: '#7c3f22',
-      lightBrandRgb: '124, 63, 34',
-      lightHero: 'linear-gradient(145deg, #24160f 0%, #5d2e1c 55%, #994f2c 100%)',
-      darkBg: '#120c09',
-      darkSurface: '#1c1410',
-      darkSubtle: '#291d17',
-      darkBrand: '#cf7d4e',
-      darkBrandFg: '#ecc294',
-      darkBrandRgb: '207, 125, 78',
-      darkHero: 'linear-gradient(145deg, #291810 0%, #5d2e1c 56%, #964e2a 100%)',
-    }),
-  },
-  {
-    id: 'persimmon-haze',
-    index: '17/20',
-    name: 'Persimmon haze',
-    zhName: '柿染轻烟',
-    group: 'ember',
-    texture: 'bayer-dither',
-    textureLabel: '拜耳抖动',
-    stops: ['#C4CCD3', '#D3BEB8', '#E0A68F', '#E28058', '#D45530'],
-    ...makeTokens({
-      lightBg: '#f7f4f2',
-      lightSubtle: '#f0e9e5',
-      lightBrand: '#a64224',
-      lightBrandRgb: '166, 66, 36',
-      lightHero: 'linear-gradient(145deg, #422017 0%, #8a3a22 55%, #c45432 100%)',
-      darkBg: '#130e0c',
-      darkSurface: '#1d1613',
-      darkSubtle: '#2a201c',
-      darkBrand: '#de7854',
-      darkBrandFg: '#f2b89e',
-      darkBrandRgb: '222, 120, 84',
-      darkHero: 'linear-gradient(145deg, #3b1c14 0%, #7d3620 58%, #b84c2c 100%)',
-    }),
-  },
-  {
-    id: 'plum-ember',
-    index: '18/20',
-    name: 'Plum ember',
-    zhName: '梅烬',
-    group: 'ember',
-    texture: 'pixel-dither',
-    textureLabel: '像素抖动',
-    stops: ['#2A0E16', '#8F302B', '#B8806C', '#8CB8C4', '#DBD3DC'],
-    ...makeTokens({
-      lightBg: '#f6f4f5',
-      lightSubtle: '#efe9eb',
-      lightBrand: '#782a2c',
-      lightBrandRgb: '120, 42, 44',
-      lightHero: 'linear-gradient(145deg, #2a0e16 0%, #6e2629 55%, #8f3e3b 100%)',
-      darkBg: '#120a0d',
-      darkSurface: '#1c1115',
-      darkSubtle: '#28191e',
-      darkBrand: '#c46868',
-      darkBrandFg: '#8cb8c4',
-      darkBrandRgb: '196, 104, 104',
-      darkHero: 'linear-gradient(145deg, #2e1018 0%, #73292a 58%, #5b6973 100%)',
-    }),
-  },
-  {
-    id: 'shrine-gate',
-    index: '19/20',
-    name: 'Shrine gate',
-    zhName: '朱红鸟居',
-    group: 'ember',
-    texture: 'crt-scanlines',
-    textureLabel: 'CRT 扫描线',
-    stops: ['#10121E', '#2D1827', '#7C2D32', '#C57071', '#E2D3CE'],
-    ...makeTokens({
-      lightBg: '#f6f4f4',
-      lightSubtle: '#efeaea',
-      lightBrand: '#7c2d32',
-      lightBrandRgb: '124, 45, 50',
-      lightHero: 'linear-gradient(145deg, #14121f 0%, #3d1c2b 52%, #7c2d32 100%)',
-      darkBg: '#0d0c13',
-      darkSurface: '#17141e',
-      darkSubtle: '#231c2b',
-      darkBrand: '#c76166',
-      darkBrandFg: '#e8a2a0',
-      darkBrandRgb: '199, 97, 102',
-      darkHero: 'linear-gradient(145deg, #171324 0%, #471e2d 55%, #823036 100%)',
-    }),
-  },
-  {
-    id: 'red-horizon',
-    index: '20/20',
-    name: 'Red horizon',
-    zhName: '绯红地平线',
-    group: 'ember',
-    texture: 'halftone',
-    textureLabel: '半调网点',
-    stops: ['#0C080C', '#7A2621', '#D7585E', '#EEB0BD', '#C2C6CD'],
-    ...makeTokens({
-      lightBg: '#f7f4f5',
-      lightSubtle: '#f0eaec',
-      lightBrand: '#7a2621',
-      lightBrandRgb: '122, 38, 33',
-      lightHero: 'linear-gradient(145deg, #170d11 0%, #5c1e1d 55%, #993437 100%)',
-      darkBg: '#0f0a0c',
-      darkSurface: '#1a1114',
-      darkSubtle: '#26191d',
-      darkBrand: '#d4686d',
-      darkBrandFg: '#f0b6c2',
-      darkBrandRgb: '212, 104, 109',
-      darkHero: 'linear-gradient(145deg, #1a0e12 0%, #66201f 55%, #a83c40 100%)',
+      lightBg: '#f9f7f8',
+      lightSubtle: '#f2eef0',
+      lightBrand: '#be123c',
+      lightBrandHover: '#9f1239',
+      lightBrandFg: '#be123c',
+      lightBrandRgb: '190, 18, 60',
+      lightHero: 'linear-gradient(145deg, #1c0b11 0%, #6b132a 58%, #be123c 100%)',
+      darkBg: '#0c0a0c',
+      darkSurface: '#151115',
+      darkSubtle: '#20191f',
+      darkBrand: '#fb7185',
+      darkBrandHover: '#fda4af',
+      darkBrandFg: '#fda4af',
+      darkBrandRgb: '251, 113, 133',
+      darkChatUserBg: '#9f1239',
+      darkHero: 'linear-gradient(145deg, #19090e 0%, #5c1125 58%, #9f1239 100%)',
     }),
   },
 ];
@@ -753,6 +525,7 @@ export function applyPaletteToDocument(
     }, 240);
   }
   root.setAttribute('data-palette', preset.id);
+  root.setAttribute('data-surface', preset.surfaceStyle);
   root.setAttribute('data-texture', preset.texture);
   root.style.setProperty('--coss-bg', tokens.bg);
   root.style.setProperty('--coss-surface', tokens.surface);

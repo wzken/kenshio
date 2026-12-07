@@ -507,7 +507,7 @@ export function ModelCatalogPanel({
                                 effective
                                   ? 'bg-black/[0.055] text-zinc-800 hover:bg-black/[0.08] dark:bg-white/[0.08] dark:text-zinc-100 dark:hover:bg-white/[0.12]'
                                   : 'text-zinc-400 hover:bg-black/[0.03] hover:text-zinc-600 dark:text-zinc-500 dark:hover:bg-white/[0.05] dark:hover:text-zinc-300',
-                                isOverridden && 'underline decoration-[#0f766e]/60 decoration-2 underline-offset-4',
+                                isOverridden && 'underline decoration-[var(--coss-brand)]/60 decoration-2 underline-offset-4',
                               )}
                             >
                               {capability.label}

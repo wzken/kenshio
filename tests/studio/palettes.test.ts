@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PALETTES } from '../../web/src/lib/palettes.ts';
+import { DEFAULT_PALETTE_ID, DEFAULT_TEXTURE_MODE, PALETTES } from '../../web/src/lib/palettes.ts';
 
 function luminance(color: string): number {
   const channel = (offset: number) => {
@@ -16,8 +16,17 @@ function contrast(first: string, second: string): number {
 }
 
 describe('Studio palette contrast', () => {
-  it.each(PALETTES)('$id meets WCAG AA for button and user-message text in both modes', ({ light, dark }) => {
+  it('defaults to the clean neutral graphite theme with canvas texture disabled', () => {
+    expect(DEFAULT_PALETTE_ID).toBe('graphite');
+    expect(DEFAULT_TEXTURE_MODE).toBe('off');
+    expect(PALETTES).toHaveLength(8);
+    expect(PALETTES.some((p) => p.surfaceStyle === 'glass')).toBe(true);
+  });
+
+  it.each(PALETTES)('$id meets WCAG AA for text, buttons, and user-message bubbles in both modes', ({ light, dark }) => {
     for (const tokens of [light, dark]) {
+      expect(contrast(tokens.text, tokens.surface)).toBeGreaterThanOrEqual(7);
+      expect(contrast(tokens.muted, tokens.surface)).toBeGreaterThanOrEqual(4.5);
       expect(contrast(tokens.brandBtnFg, tokens.brand)).toBeGreaterThanOrEqual(4.5);
       expect(contrast(tokens.brandBtnFg, tokens.brandHover)).toBeGreaterThanOrEqual(4.5);
       expect(contrast(tokens.chatUserFg, tokens.chatUserBg)).toBeGreaterThanOrEqual(4.5);

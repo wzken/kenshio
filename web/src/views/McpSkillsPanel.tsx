@@ -546,7 +546,7 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
                           onChange={() => toggleSelectId(skill.id)}
                           onClick={(e) => e.stopPropagation()}
                           aria-label={`选择技能 ${skill.name}`}
-                          className="mt-1 size-4 shrink-0 accent-[#0f766e] dark:accent-[#38b2ac]"
+                          className="mt-1 size-4 shrink-0 accent-[var(--coss-brand)]"
                         />
                       )}
                       <div className="min-w-0 flex-1">
@@ -648,7 +648,7 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
                           onChange={() => toggleSelectId(server.id)}
                           onClick={(e) => e.stopPropagation()}
                           aria-label={`选择 MCP ${server.name}`}
-                          className="mt-1 size-4 shrink-0 accent-[#0f766e] dark:accent-[#38b2ac]"
+                          className="mt-1 size-4 shrink-0 accent-[var(--coss-brand)]"
                         />
                       )}
                       <div className="min-w-0 flex-1 space-y-1">

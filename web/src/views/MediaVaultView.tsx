@@ -39,7 +39,7 @@ const SCOPE_MODES: Array<{ value: ScopeMode; label: string; hint: string }> = [
 ];
 const ROLE_BADGES: Record<MediaRole, string> = {
   ephemeral: 'bg-zinc-950/65 text-zinc-100',
-  meme: 'bg-[#0f766e]/90 text-white',
+  meme: 'bg-[var(--coss-brand)] text-[var(--coss-brand-btn-fg)]',
   pinned: 'bg-amber-500/90 text-zinc-950',
 };
 const REVIEW_BADGES: Record<StudioAsset['reviewStatus'], string> = {
@@ -188,12 +188,12 @@ function AssetThumb({ asset }: { asset: StudioAsset }): React.JSX.Element {
     const excerpt = transcriptExcerpt(asset);
     return (
       <div className="relative flex size-full flex-col items-center justify-center gap-2 bg-zinc-100 px-3 pb-10 pt-4 text-center dark:bg-[#191c22]">
-        <span className="inline-flex size-9 items-center justify-center rounded-full border border-black/[0.07] bg-white text-[#0f766e] dark:border-white/[0.08] dark:bg-[#14161a] dark:text-[#38b2ac]">
+        <span className="inline-flex size-9 items-center justify-center rounded-full border border-[var(--coss-border)] bg-[var(--coss-surface)] text-[var(--coss-brand-fg)]">
           <AudioLines className="size-4" />
         </span>
         <div className="flex h-5 items-end gap-0.5" aria-hidden="true">
           {[3, 5, 8, 6, 10, 7, 4, 9, 6, 3, 7, 5].map((height, index) => (
-            <span key={index} className="w-0.5 rounded-full bg-[#0f766e]/55 dark:bg-[#38b2ac]/65" style={{ height: `${height * 2}px` }} />
+            <span key={index} className="w-0.5 rounded-full bg-[var(--coss-brand)]/60" style={{ height: `${height * 2}px` }} />
           ))}
         </div>
         <p className="line-clamp-3 text-[12px] leading-snug text-zinc-600 dark:text-zinc-300">{excerpt || '语音消息 · 暂无转写'}</p>
@@ -223,7 +223,7 @@ function AssetCard({ asset, active, checked, onOpen, onToggleCheck }: {
       className={cn(
         'group relative overflow-hidden rounded-[14px] border bg-white transition-colors dark:bg-[#14161a]',
         checked
-          ? 'border-[#0f766e] ring-2 ring-[#0f766e]/20 dark:border-[#38b2ac] dark:ring-[#38b2ac]/25'
+          ? 'border-[var(--coss-brand)] ring-2 ring-[var(--coss-ring)]'
           : active
             ? 'border-zinc-400 dark:border-zinc-500'
             : 'border-black/[0.08] hover:border-black/[0.16] dark:border-white/[0.08] dark:hover:border-white/[0.16]',
@@ -925,7 +925,7 @@ export function MediaVaultView(props: {
           }}
         />
         {scopeMode !== 'session' && (
-          <div className="flex flex-wrap items-center gap-2 rounded-lg bg-[#0f766e]/[0.06] px-3 py-2 text-[12px] text-zinc-600 dark:bg-[#38b2ac]/[0.08] dark:text-zinc-300">
+          <div className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--coss-brand-soft)] px-3 py-2 text-[12px] text-[var(--coss-muted)]">
             <HardDrive className="size-3.5" />
             {scopeMode === 'global'
               ? '当前查看公共表情库（global），上传将直接进入公共库；上方作用域仅用于「仅当前会话」模式。'

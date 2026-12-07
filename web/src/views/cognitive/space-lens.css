@@ -153,7 +153,7 @@
   width: 13px;
   height: 13px;
   border-radius: 9999px;
-  background: #38b2ac;
+  background: var(--coss-brand, #60a5fa);
   border: 2px solid #0c0f17;
   cursor: pointer;
   transition: transform 120ms ease;
@@ -164,7 +164,7 @@
 }
 
 .classic-slider::-webkit-slider-thumb {
-  background: #0f766e;
+  background: var(--coss-brand, #18181b);
   border: 2px solid #ffffff;
 }
 

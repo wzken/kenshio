@@ -256,7 +256,7 @@ export function TaskRoutingPanel({
                     <SlidersHorizontal className="size-3.5" />
                     参数
                     {hasParams && (
-                      <span className="font-mono text-[11.5px] text-[#0f766e] dark:text-[#38b2ac]">
+                      <span className="font-mono text-[11.5px] text-[var(--coss-brand-fg)]">
                         {paramSummary(params)}
                       </span>
                     )}

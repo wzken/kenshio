@@ -1382,7 +1382,7 @@ function LogsConsole({
                   >
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-zinc-500 shrink-0">{formatTimeShort(l.ts)}</span>
-                      <span className="rounded bg-[#38b2ac]/15 px-1.5 py-0.5 text-[12px] font-medium text-[#5eead4]">
+                      <span className="rounded bg-[var(--coss-brand-soft)] px-1.5 py-0.5 text-[12px] font-medium text-[var(--coss-brand-fg)]">
                         链路
                       </span>
                       <span className="text-zinc-300 font-semibold truncate">

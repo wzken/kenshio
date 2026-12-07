@@ -112,7 +112,7 @@ export function AppearancePanel({
             外观与主题
           </h1>
           <p className="text-[13px] text-[var(--coss-muted)]">
-            20 套自然氛围色谱同步联动背景微纹理、按钮、正文、表格、输入框与聊天消息区，悬停即可全站预览。
+            {PALETTES.length} 套精调工作台主题（极简中性、光影轻玻璃与克制自然色），悬停即可全站实时预览。
           </p>
         </div>
 
@@ -155,9 +155,9 @@ export function AppearancePanel({
             <legend className="sr-only">背景微纹理强度</legend>
             {(
               [
+                { id: 'off', label: '纯净底色' },
                 { id: 'subtle', label: '柔和纹理' },
                 { id: 'rich', label: '清晰纹理' },
-                { id: 'off', label: '纯色背景' },
               ] as const
             ).map((opt) => (
               <label key={opt.id}>
@@ -183,9 +183,9 @@ export function AppearancePanel({
         </div>
       </div>
 
-      {/* 主工作区：左侧 20 套色卡网格 + 右侧吸顶实时演示台 */}
+      {/* 主工作区：左侧精调色卡网格 + 右侧吸顶实时演示台 */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12 xl:items-start">
-        {/* 左栏：色系筛选 + 20 套色卡 */}
+        {/* 左栏：色系筛选 + 精调色卡 */}
         <div className="space-y-4 xl:col-span-7">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div
@@ -204,7 +204,7 @@ export function AppearancePanel({
                     : 'text-[var(--coss-muted)] hover:text-[var(--coss-text)]',
                 )}
               >
-                全部 20 套
+                全部 {PALETTES.length} 套
               </button>
               {PALETTE_GROUPS.map((group) => (
                 <button
@@ -285,11 +285,18 @@ export function AppearancePanel({
                   {/* 色卡信息：清晰排版 + 真实令牌色点 */}
                   <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
                     <div className="min-w-0">
-                      <div className="truncate text-[14px] font-semibold text-[var(--coss-text)]">
-                        {preset.zhName}
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[14px] font-semibold text-[var(--coss-text)]">
+                          {preset.zhName}
+                        </span>
+                        {preset.surfaceStyle === 'glass' && (
+                          <span className="shrink-0 rounded bg-[var(--coss-brand-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--coss-brand-fg)]">
+                            轻玻璃
+                          </span>
+                        )}
                       </div>
                       <div className="truncate text-[12px] text-[var(--coss-muted)]">
-                        {preset.name} · {preset.textureLabel}
+                        {preset.summary}
                       </div>
                     </div>
                     <div className="flex shrink-0 items-center gap-1" aria-hidden="true">
@@ -362,7 +369,7 @@ export function AppearancePanel({
               <div className="rounded-[12px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-3.5 space-y-2.5">
                 <div className="text-[13px] font-medium text-[var(--coss-text)]">正文与输入框</div>
                 <p className="text-[13px] leading-relaxed text-[var(--coss-muted)]">
-                  正文主墨色与次级说明文字会随所选色系同步微染，保证长文阅读舒适且层次分明。
+                  画布、卡片、边框与正文保持高对比中性灰阶，强调色只聚焦在按钮、激活态与关键焦点。
                 </p>
                 <Input
                   inputSize="sm"

@@ -137,10 +137,10 @@ const KIND_META: Record<
     label: '核心主题',
     starTitle: '恒星 · 核心主题',
     starmapColor: '#7fb8b1',
-    classicColor: '#0f766e',
-    dotClass: 'bg-[#38b2ac]',
+    classicColor: '#047857',
+    dotClass: 'bg-[var(--coss-brand)]',
     badgeStarmap: 'bg-[#7fb8b1]/15 text-[#c8e4e0] border border-[#7fb8b1]/30',
-    badgeClassic: 'bg-[#0f766e]/10 text-[#0f766e] dark:bg-[#38b2ac]/15 dark:text-[#5eead4]',
+    badgeClassic: 'bg-[var(--coss-brand-soft)] text-[var(--coss-brand-fg)]',
   },
   claim: {
     label: '长期事实',
@@ -1070,7 +1070,7 @@ export function SpaceLens({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="搜索记忆节点一键飞跃…"
               aria-label="搜索记忆节点"
-              className="h-8 w-full rounded-[10px] border border-black/[0.09] bg-white pl-8 pr-2.5 text-[13px] text-zinc-800 outline-none transition-colors placeholder:text-zinc-400 focus:border-[#0f766e] dark:border-white/[0.1] dark:bg-[#14161a] dark:text-zinc-100 dark:focus:border-[#38b2ac]"
+              className="h-8 w-full rounded-[10px] border border-[var(--coss-border-strong)] bg-[var(--coss-input-bg)] pl-8 pr-2.5 text-[13px] text-[var(--coss-text)] outline-none transition-colors placeholder:text-[var(--coss-muted)] focus:border-[var(--coss-brand)]"
             />
             {searchFocused && searchResults.length > 0 && (
               <div className="absolute left-0 right-0 top-9 z-40 overflow-hidden rounded-[12px] border border-black/[0.1] bg-white/96 p-1 shadow-lg backdrop-blur-xl dark:border-white/[0.12] dark:bg-[#161920]/96">
@@ -1094,7 +1094,7 @@ export function SpaceLens({
                         {speakerLabel(node)}
                       </span>
                     )}
-                    {node.mediaSha256 && <ImageIcon className="size-3 shrink-0 text-[#0f766e] dark:text-[#38b2ac]" />}
+                    {node.mediaSha256 && <ImageIcon className="size-3 shrink-0 text-[var(--coss-brand-fg)]" />}
                     <span className="shrink-0 font-mono text-[12px] text-zinc-400">#{node.seq}</span>
                   </button>
                 ))}
@@ -1319,7 +1319,7 @@ export function SpaceLens({
           {!loading && !error && graph && graphData.nodes.length === 0 && (
             <div className="absolute inset-0 z-10 flex items-center justify-center p-4">
               <div className={cn('max-w-sm space-y-2.5 rounded-2xl p-5 text-center text-[13px]', isStarmap ? 'starmap-hud' : 'classic-hud')}>
-                <Sparkles className="mx-auto size-5 text-[#38b2ac]" />
+                <Sparkles className="mx-auto size-5 text-[var(--coss-brand-fg)]" />
                 <p className="font-medium">当前视野暂无记忆星点</p>
                 <p className="opacity-75">
                   {graph.nodes.length > 0
@@ -1355,7 +1355,7 @@ export function SpaceLens({
               {mediaNodeCount > 0 && (
                 <>
                   <span className="opacity-35">·</span>
-                  <span className="inline-flex items-center gap-1 text-[#38b2ac]">
+                  <span className="inline-flex items-center gap-1 text-[var(--coss-brand-fg)]">
                     <ImageIcon className="size-3" />
                     {mediaNodeCount} 图文
                   </span>
@@ -1409,7 +1409,7 @@ export function SpaceLens({
                         className={cn(
                           'flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[12px] transition-colors',
                           active
-                            ? 'border-[#38b2ac]/45 bg-[#38b2ac]/12'
+                            ? 'border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)]'
                             : 'border-transparent opacity-45 hover:opacity-80',
                         )}
                       >
@@ -1425,7 +1425,7 @@ export function SpaceLens({
                     type="checkbox"
                     checked={showUtterances}
                     onChange={(e) => setShowUtterances(e.target.checked)}
-                    className="accent-[#38b2ac]"
+                    className="accent-[var(--coss-brand)]"
                   />
                 </label>
               </div>
@@ -1443,7 +1443,7 @@ export function SpaceLens({
                         className={cn(
                           'cursor-pointer rounded-lg border px-2 py-1 text-[12px] transition-colors',
                           active
-                            ? 'border-[#38b2ac]/45 bg-[#38b2ac]/12'
+                            ? 'border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)]'
                             : 'border-transparent opacity-45 hover:opacity-80',
                         )}
                       >
@@ -1487,7 +1487,7 @@ export function SpaceLens({
                   type="checkbox"
                   checked={showOrphans}
                   onChange={(e) => setShowOrphans(e.target.checked)}
-                  className="accent-[#38b2ac]"
+                  className="accent-[var(--coss-brand)]"
                 />
               </label>
 
@@ -1586,7 +1586,7 @@ export function SpaceLens({
                   }
                   setPlaying((v) => !v);
                 }}
-                className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#38b2ac]/20 text-[#38b2ac] transition-colors hover:bg-[#38b2ac]/30"
+                className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[var(--coss-brand-soft)] text-[var(--coss-brand-fg)] transition-colors hover:bg-[var(--coss-brand)]/25"
               >
                 {playing ? <Pause className="size-3" /> : <Play className="size-3 translate-x-[0.5px]" />}
               </button>
@@ -1613,7 +1613,7 @@ export function SpaceLens({
                     setPlaying(false);
                     setAtSeq(null);
                   }}
-                  className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-[12px] font-medium text-[#38b2ac] hover:bg-[#38b2ac]/15"
+                  className="shrink-0 cursor-pointer rounded-md px-1.5 py-0.5 text-[12px] font-medium text-[var(--coss-brand-fg)] hover:bg-[var(--coss-brand-soft)]"
                 >
                   最新
                 </button>
@@ -1731,7 +1731,7 @@ export function SpaceLens({
                             key={`${edge.linkId}-${edge.targetId}`}
                             type="button"
                             onClick={() => flyToNode(target.id, { select: true })}
-                            className="flex w-full cursor-pointer items-center gap-2 rounded-[10px] border border-current/10 bg-current/[0.04] px-2.5 py-2 text-left transition-colors hover:border-[#38b2ac]/45 hover:bg-[#38b2ac]/10"
+                            className="flex w-full cursor-pointer items-center gap-2 rounded-[10px] border border-current/10 bg-current/[0.04] px-2.5 py-2 text-left transition-colors hover:border-[var(--coss-brand-border)] hover:bg-[var(--coss-brand-soft)]"
                           >
                             <span className={cn('size-2 shrink-0 rounded-full', KIND_META[target.kind].dotClass)} />
                             <span className="min-w-0 flex-1 truncate text-[12px] font-medium">{target.label}</span>
@@ -1772,7 +1772,7 @@ export function SpaceLens({
                                   <button
                                     type="button"
                                     onClick={() => flyToNode(ev.atomId, { select: true })}
-                                    className="cursor-pointer text-[#38b2ac] hover:underline"
+                                    className="cursor-pointer text-[var(--coss-brand-fg)] hover:underline"
                                   >
                                     定位节点 →
                                   </button>
@@ -1888,7 +1888,7 @@ export function SpaceLens({
               value={claimDraft.content}
               onChange={(e) => setClaimDraft((d) => ({ ...d, content: e.target.value }))}
               placeholder="例如：阿明周末喜欢去海边拍日落，最常带胶片相机"
-              className="w-full rounded-[10px] border border-black/[0.1] bg-transparent p-2.5 text-[13px] outline-none focus:border-[#0f766e] dark:border-white/[0.12] dark:focus:border-[#38b2ac]"
+              className="w-full rounded-[10px] border border-[var(--coss-border-strong)] bg-transparent p-2.5 text-[13px] outline-none focus:border-[var(--coss-brand)]"
             />
           </div>
           <div className="grid grid-cols-2 gap-2.5">
@@ -1899,7 +1899,7 @@ export function SpaceLens({
                 value={claimDraft.subjectKey}
                 onChange={(e) => setClaimDraft((d) => ({ ...d, subjectKey: e.target.value }))}
                 placeholder="例如：阿明 / 摄影"
-                className="h-8 w-full rounded-[10px] border border-black/[0.1] bg-transparent px-2.5 text-[13px] outline-none focus:border-[#0f766e] dark:border-white/[0.12] dark:focus:border-[#38b2ac]"
+                className="h-8 w-full rounded-[10px] border border-[var(--coss-border-strong)] bg-transparent px-2.5 text-[13px] outline-none focus:border-[var(--coss-brand)]"
               />
             </div>
             <div className="space-y-1">

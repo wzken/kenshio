@@ -124,7 +124,7 @@ export const Card = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDi
     <div
       ref={ref}
       className={cn(
-        'rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] text-[var(--coss-text)] shadow-[var(--coss-shadow-xs)]',
+        'kenshio-card rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] text-[var(--coss-text)] shadow-[var(--coss-shadow-xs)]',
         className,
       )}
       {...props}
@@ -415,7 +415,7 @@ export function Modal({
         <Dialog.Viewport className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
           <Dialog.Popup
             className={cn(
-              'coss-popup-transition coss-modal-popup relative flex w-full max-h-[88vh] flex-col rounded-2xl border border-[var(--coss-border-strong)] bg-[var(--coss-surface)] text-[var(--coss-text)] shadow-[var(--coss-shadow-md)] outline-none',
+              'kenshio-floating-surface coss-popup-transition coss-modal-popup relative flex w-full max-h-[88vh] flex-col rounded-2xl border border-[var(--coss-border-strong)] bg-[var(--coss-surface)] text-[var(--coss-text)] shadow-[var(--coss-shadow-md)] outline-none',
               modalSizeMap[size],
               className,
             )}
@@ -597,7 +597,7 @@ export function DropdownMenu({
         <Menu.Positioner align={align} side={side} sideOffset={sideOffset} className="z-[60]">
           <Menu.Popup
             className={cn(
-              'coss-popup-transition min-w-44 rounded-xl border border-[var(--coss-border-strong)] bg-[var(--coss-surface)] p-1 text-[var(--coss-text)] shadow-[var(--coss-shadow-md)] outline-none',
+              'kenshio-floating-surface coss-popup-transition min-w-44 rounded-xl border border-[var(--coss-border-strong)] bg-[var(--coss-surface)] p-1 text-[var(--coss-text)] shadow-[var(--coss-shadow-md)] outline-none',
               contentClassName,
             )}
           >

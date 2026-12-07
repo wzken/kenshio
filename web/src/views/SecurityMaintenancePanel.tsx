@@ -333,7 +333,7 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
             />
             <label className="flex items-center gap-1 text-[12px] text-zinc-500"><input type="checkbox" checked={redact} onChange={(event) => setRedact(event.target.checked)} />脱敏密钥</label>
             <button type="button" disabled={busy === 'precheck:upload'} onClick={() => restoreInputRef.current?.click()} className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-[12px] text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-900"><RotateCcw className="size-3" />上传恢复</button>
-            <button type="button" disabled={busy === 'backup'} onClick={() => void createBackup()} className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[#0f766e] px-3 py-1.5 text-[12px] text-white disabled:opacity-50 dark:bg-[#38b2ac] dark:text-[#051d1c]"><Upload className="size-3" />立即备份</button>
+            <button type="button" disabled={busy === 'backup'} onClick={() => void createBackup()} className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--coss-brand)] px-3 py-1.5 text-[12px] text-[var(--coss-brand-btn-fg)] hover:bg-[var(--coss-brand-hover)] disabled:opacity-50"><Upload className="size-3" />立即备份</button>
             <button type="button" onClick={() => void loadBackups()} className="cursor-pointer rounded-lg border border-zinc-200 p-1.5 text-zinc-500 dark:border-zinc-800"><RefreshCw className="size-3.5" /></button>
           </div>
         </div>

@@ -368,7 +368,7 @@ function TagInput({
           }}
           placeholder={placeholder}
           maxLength={maxChars * 2}
-          className="h-8 min-w-0 flex-1 rounded-[10px] border border-black/[0.1] bg-white px-2.5 text-[12px] text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 focus:border-[#0f766e] focus:ring-2 focus:ring-[#0f766e]/15 dark:border-white/[0.1] dark:bg-[#101216] dark:text-zinc-100 dark:focus:border-[#38b2ac]"
+          className="h-8 min-w-0 flex-1 rounded-[10px] border border-[var(--coss-border-strong)] bg-[var(--coss-input-bg)] px-2.5 text-[12px] text-[var(--coss-text)] outline-none transition-colors placeholder:text-[var(--coss-muted)] focus:border-[var(--coss-brand)] focus:ring-2 focus:ring-[var(--coss-ring)]"
         />
         <Button variant="outline" size="xs" onClick={add} disabled={!draft.trim() || values.length >= maxItems}>
           <Plus className="size-3" />
@@ -478,7 +478,7 @@ function CollapsibleModule({
 }
 
 const NUM_INPUT_CLS =
-  'mt-1 h-8 w-full rounded-[10px] border border-black/[0.1] bg-white px-2.5 font-mono text-[13px] text-zinc-900 outline-none transition-colors focus:border-[#0f766e] focus:ring-2 focus:ring-[#0f766e]/15 dark:border-white/[0.1] dark:bg-[#101216] dark:text-zinc-100 dark:focus:border-[#38b2ac]';
+  'mt-1 h-8 w-full rounded-[10px] border border-[var(--coss-border-strong)] bg-[var(--coss-input-bg)] px-2.5 font-mono text-[13px] text-[var(--coss-text)] outline-none transition-colors focus:border-[var(--coss-brand)] focus:ring-2 focus:ring-[var(--coss-ring)]';
 
 export function ProactiveConfigCard({
   scopeKey,

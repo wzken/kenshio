@@ -23,25 +23,7 @@ function walkFiles(dir: string, exts: readonly string[]): string[] {
 
 const rel = (file: string): string => path.relative(REPO_ROOT, file).split(path.sep).join('/');
 
-const legacyBrandColorLimit: Record<string, number> = {
-  'web/src/components/ui/select.tsx': 0,
-  'web/src/views/cognitive/FlowLens.tsx': 5,
-  'web/src/views/cognitive/ProactiveConfigCard.tsx': 6,
-  'web/src/views/cognitive/space-lens.css': 2,
-  'web/src/views/cognitive/SpaceLens.tsx': 29,
-  'web/src/views/cognitive/WorkingMemoryLens.tsx': 7,
-  'web/src/views/CommandToolsPanel.tsx': 2,
-  'web/src/views/ConfigCenterView.tsx': 18,
-  'web/src/views/ConfigsAndLogsView.tsx': 1,
-  'web/src/views/McpSkillsPanel.tsx': 4,
-  'web/src/views/MediaVaultView.tsx': 11,
-  'web/src/views/models/EmbeddingEnginePanel.tsx': 6,
-  'web/src/views/models/ModelCatalogPanel.tsx': 1,
-  'web/src/views/models/ProviderModelsPanel.tsx': 6,
-  'web/src/views/models/TaskRoutingPanel.tsx': 4,
-  'web/src/views/ObservabilityView.tsx': 2,
-  'web/src/views/SecurityMaintenancePanel.tsx': 2,
-};
+const legacyBrandColorLimit: Record<string, number> = {};
 
 describe('Executable Agent Guardrails (replaces prose rules from AGENTS.md)', () => {
   it('GUARD-01: forbids TODO / NotImplemented placeholders in src/ and plugins/', () => {

@@ -558,7 +558,7 @@ export function CommandToolsPanel({ commandPrefix, showToast }: {
                 checked={effectiveShowSystem}
                 disabled={hasSystemCommandConflict}
                 onChange={(e) => setShowSystemCommands(e.target.checked)}
-                className="size-3.5 rounded accent-[#0f766e] dark:accent-[#38b2ac]"
+                className="size-3.5 rounded accent-[var(--coss-brand)]"
               />
               <span>显示系统内置指令</span>
               {hasSystemCommandConflict && (

@@ -399,7 +399,7 @@ export function EmbeddingEnginePanel({
                     className={cn(
                       'mt-0.5 flex size-4 shrink-0 items-center justify-center rounded-full border',
                       selected
-                        ? 'border-[#0f766e] bg-[#0f766e] text-white dark:border-[#38b2ac] dark:bg-[#38b2ac] dark:text-[#051d1c]'
+                        ? 'border-[var(--coss-brand)] bg-[var(--coss-brand)] text-[var(--coss-brand-btn-fg)]'
                         : 'border-zinc-300 dark:border-zinc-600',
                     )}
                   >
@@ -423,7 +423,7 @@ export function EmbeddingEnginePanel({
 
           {activeTextPreset === 'builtin' ? (
             <p className="flex items-start gap-2 border-t border-black/[0.06] pt-3 text-[12px] leading-relaxed text-zinc-500 dark:border-white/[0.06] dark:text-zinc-400">
-              <Check className="mt-0.5 size-3.5 shrink-0 text-[#0f766e] dark:text-[#38b2ac]" />
+              <Check className="mt-0.5 size-3.5 shrink-0 text-[var(--coss-brand-fg)]" />
               内置引擎在本地运行，无需外部接口。模型权重随镜像提供，首次向量化时自动加载；
               {builtinModels.length > 0
                 ? ` 目录中另有 ${builtinModels.length} 个同名端点模型可选。`

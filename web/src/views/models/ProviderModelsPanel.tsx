@@ -67,7 +67,7 @@ function EnableCheckbox({
       className={cn(
         'flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border transition-colors',
         checked
-          ? 'border-[#0f766e] bg-[#0f766e] text-white dark:border-[#38b2ac] dark:bg-[#38b2ac] dark:text-[#051d1c]'
+          ? 'border-[var(--coss-brand)] bg-[var(--coss-brand)] text-[var(--coss-brand-btn-fg)]'
           : 'border-zinc-300 bg-transparent text-transparent hover:border-zinc-400 dark:border-zinc-600 dark:hover:border-zinc-500',
         busy && 'opacity-60',
       )}
@@ -355,7 +355,7 @@ export function ProviderModelsPanel({
                           <Button
                             variant="outline"
                             size="icon"
-                            className="size-7 text-[#0f766e] dark:text-[#38b2ac]"
+                            className="size-7 text-[var(--coss-brand-fg)]"
                             aria-label={`添加模型 ${candidate.uid}`}
                             title={`添加模型 ${candidate.uid}`}
                             loading={addingCandidateUid === candidate.uid}

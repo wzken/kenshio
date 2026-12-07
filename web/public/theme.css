@@ -11,21 +11,21 @@
 
 :root,
 [data-theme="light"] {
-  --coss-bg: #f4f7f5;
+  --coss-bg: #f7f8fa;
   --coss-surface: #ffffff;
-  --coss-surface-subtle: #edf3ef;
-  --coss-border: rgba(15, 38, 28, 0.085);
-  --coss-border-strong: rgba(15, 38, 28, 0.16);
-  --coss-text: #101915;
-  --coss-muted: #5b6b63;
-  --coss-accent: #0f3d2c;
-  --coss-accent-fg: #f8faf9;
-  --coss-brand: #116b45;
-  --coss-brand-fg: #0e5c3b;
+  --coss-surface-subtle: #eff1f5;
+  --coss-border: rgba(15, 23, 42, 0.08);
+  --coss-border-strong: rgba(15, 23, 42, 0.15);
+  --coss-text: #111318;
+  --coss-muted: #5c6470;
+  --coss-accent: #18181b;
+  --coss-accent-fg: #ffffff;
+  --coss-brand: #18181b;
+  --coss-brand-fg: #18181b;
   --coss-brand-btn-fg: #ffffff;
-  --coss-brand-soft: rgba(17, 107, 69, 0.09);
-  --coss-brand-border: rgba(17, 107, 69, 0.22);
-  --coss-ring: rgba(17, 107, 69, 0.22);
+  --coss-brand-soft: rgba(24, 24, 27, 0.07);
+  --coss-brand-border: rgba(24, 24, 27, 0.20);
+  --coss-ring: rgba(24, 24, 27, 0.22);
   --coss-shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.035);
   --coss-shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.05), 0 1px 2px rgba(15, 23, 42, 0.03);
   --coss-shadow-md: 0 10px 28px -8px rgba(15, 23, 42, 0.12), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
@@ -60,21 +60,21 @@
 
 [data-theme="dark"],
 .dark {
-  --coss-bg: #0c110f;
-  --coss-surface: #131a17;
-  --coss-surface-subtle: #1a2420;
-  --coss-border: rgba(226, 245, 236, 0.08);
-  --coss-border-strong: rgba(226, 245, 236, 0.16);
-  --coss-text: #eff5f2;
-  --coss-muted: #93a69d;
-  --coss-accent: #eff5f2;
-  --coss-accent-fg: #0b1410;
-  --coss-brand: #22a06b;
-  --coss-brand-fg: #4ade80;
-  --coss-brand-btn-fg: #051a11;
-  --coss-brand-soft: rgba(34, 160, 107, 0.14);
-  --coss-brand-border: rgba(74, 222, 128, 0.26);
-  --coss-ring: rgba(34, 160, 107, 0.28);
+  --coss-bg: #090a0d;
+  --coss-surface: #111318;
+  --coss-surface-subtle: #191c24;
+  --coss-border: rgba(255, 255, 255, 0.08);
+  --coss-border-strong: rgba(255, 255, 255, 0.16);
+  --coss-text: #f3f4f6;
+  --coss-muted: #949ba8;
+  --coss-accent: #f4f4f5;
+  --coss-accent-fg: #090a0d;
+  --coss-brand: #e4e4e7;
+  --coss-brand-fg: #f4f4f5;
+  --coss-brand-btn-fg: #090a0d;
+  --coss-brand-soft: rgba(228, 228, 231, 0.12);
+  --coss-brand-border: rgba(228, 228, 231, 0.26);
+  --coss-ring: rgba(228, 228, 231, 0.28);
   --coss-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
   --coss-shadow-sm: 0 2px 6px rgba(0, 0, 0, 0.34);
   --coss-shadow-md: 0 14px 36px -10px rgba(0, 0, 0, 0.62);

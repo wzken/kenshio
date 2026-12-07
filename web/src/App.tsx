@@ -1283,7 +1283,7 @@ export default function App() {
             </Button>
           </div>
 
-          <Card className="w-full max-w-[388px] border-[var(--coss-border-strong)] bg-[var(--coss-surface)]/95 shadow-[var(--coss-shadow-md)] backdrop-blur-xl">
+          <Card className="kenshio-floating-surface w-full max-w-[388px] border-[var(--coss-border-strong)] shadow-[var(--coss-shadow-md)]">
             <CardHeader className="items-center text-center pb-2 pt-8">
               <div className="kenshio-brand-mark mb-3.5 flex size-13 items-center justify-center rounded-2xl text-xl font-bold text-white">
                 汐

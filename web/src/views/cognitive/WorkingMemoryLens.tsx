@@ -21,7 +21,7 @@ const PATH_LABELS: Record<string, string> = {
   alias: '成员别名匹配',
 };
 const PATH_COLORS: Record<string, { bar: string; badge: string }> = {
-  fts: { bar: 'bg-[#0f766e]', badge: 'bg-[#0f766e]/10 text-[#0f766e] dark:bg-[#38b2ac]/15 dark:text-[#5eead4]' },
+  fts: { bar: 'bg-[var(--coss-brand)]', badge: 'bg-[var(--coss-brand-soft)] text-[var(--coss-brand-fg)]' },
   hot: { bar: 'bg-[#a98452]', badge: 'bg-[#a98452]/12 text-[#7c5c33] dark:bg-[#a98452]/20 dark:text-[#d8b98d]' },
   cold: { bar: 'bg-[#5b8a86]', badge: 'bg-[#5b8a86]/12 text-[#3f6360] dark:bg-[#5b8a86]/20 dark:text-[#9fc4c0]' },
   graph: { bar: 'bg-[#8a8f98]', badge: 'bg-black/[0.06] text-zinc-600 dark:bg-white/[0.08] dark:text-zinc-300' },
@@ -29,7 +29,7 @@ const PATH_COLORS: Record<string, { bar: string; badge: string }> = {
 };
 /** 四段上下文只用一套低饱和色：深青 → 灰青 → 赭石 → 中性灰。 */
 const SEGMENT_COLORS = [
-  { bar: 'bg-[#0f766e]', hex: '#0f766e' },
+  { bar: 'bg-[var(--coss-brand)]', hex: 'var(--coss-brand)' },
   { bar: 'bg-[#5b8a86]', hex: '#5b8a86' },
   { bar: 'bg-[#a98452]', hex: '#a98452' },
   { bar: 'bg-[#8a8f98]', hex: '#8a8f98' },
@@ -739,7 +739,7 @@ export function WorkingMemoryLens({
                           <span className="shrink-0 font-mono text-[12px] text-zinc-500">相关度 {hit.score.toFixed(3)}</span>
                         </div>
                         <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-900">
-                          <div className="h-full rounded-full bg-[#0f766e]/80" style={{ width: `${Math.max(4, (hit.score / maxScore) * 100)}%` }} />
+                          <div className="h-full rounded-full bg-[var(--coss-brand)]/85" style={{ width: `${Math.max(4, (hit.score / maxScore) * 100)}%` }} />
                         </div>
                         <div className="mt-1.5 flex flex-wrap items-center gap-1">
                           {(hit.paths ?? []).map((path) => (

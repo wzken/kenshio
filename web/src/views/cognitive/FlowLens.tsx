@@ -73,7 +73,7 @@ interface TelemetryData extends Record<string, unknown> {
 type TelemetryNodeType = Node<TelemetryData, 'telemetry'>;
 
 const STATUS_META: Record<TelemetryStatus, { label: string; dot: string; ring: string; text: string; bar: string }> = {
-  pass: { label: '通过', dot: 'bg-[#0f766e]', ring: 'border-black/[0.09] dark:border-white/[0.1]', text: 'text-[#0f766e] dark:text-[#5eead4]', bar: 'bg-[#0f766e]' },
+  pass: { label: '通过', dot: 'bg-emerald-600 dark:bg-emerald-400', ring: 'border-[var(--coss-border)]', text: 'text-emerald-700 dark:text-emerald-300', bar: 'bg-emerald-600 dark:bg-emerald-400' },
   observe: { label: '旁听', dot: 'bg-[#5b8a86]', ring: 'border-black/[0.09] dark:border-white/[0.1]', text: 'text-[#3f6360] dark:text-[#9fc4c0]', bar: 'bg-[#5b8a86]' },
   block: { label: '拦截', dot: 'bg-[#b04a4a]', ring: 'border-black/[0.09] dark:border-white/[0.1]', text: 'text-[#8f3a3a] dark:text-[#e8a3a3]', bar: 'bg-[#b04a4a]' },
   fail: { label: '异常', dot: 'bg-[#b45309]', ring: 'border-black/[0.09] dark:border-white/[0.1]', text: 'text-[#92400e] dark:text-[#fbbf7a]', bar: 'bg-[#b45309]' },
@@ -525,7 +525,7 @@ export function FlowLens({ theme, scope }: { theme: 'light' | 'dark'; scope: Sco
                 type="button"
                 className={`block w-full border-b border-black/[0.06] px-1 py-2.5 text-left transition-colors dark:border-white/[0.06] ${
                   isActive
-                    ? 'bg-[#0f766e]/[0.06] dark:bg-[#38b2ac]/10'
+                    ? 'bg-[var(--coss-brand-soft)]'
                     : 'hover:bg-black/[0.02] dark:hover:bg-white/[0.03]'
                 }`}
                 onClick={() => selectTrace(trace)}

@@ -33,12 +33,12 @@
 
   /* 浏览器自带的选区 / 光标也属于设计系统：跟随当前主题品牌色。 */
   ::selection {
-    background-color: var(--coss-brand-soft, rgba(30, 92, 99, 0.18));
+    background-color: var(--coss-brand-soft, rgba(24, 24, 27, 0.14));
     color: inherit;
   }
 
   :root {
-    caret-color: var(--coss-brand, #1e5c63);
+    caret-color: var(--coss-brand, #18181b);
     /* 统一缓动：入场用强 ease-out，屏幕内移动才用 ease-in-out。 */
     --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
     --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
@@ -97,20 +97,20 @@
   }
 }
 
-/* 应用徽标：跟随当前 20 套氛围主题渐变 */
+/* 应用徽标：跟随当前主题渐变 */
 .kenshio-brand-mark {
-  background: var(--kenshio-hero-bg, linear-gradient(135deg, #0a1a24 0%, #173c4a 55%, #2c646a 100%));
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 6px rgba(10, 26, 36, 0.24);
+  background: var(--kenshio-hero-bg, linear-gradient(145deg, #111318 0%, #1d2028 58%, #2a2f3a 100%));
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 6px rgba(9, 10, 13, 0.22);
 }
 
 .dark .kenshio-brand-mark {
-  background: var(--kenshio-hero-bg, linear-gradient(135deg, #0c1f2b 0%, #173c4a 55%, #2b5f66 100%));
+  background: var(--kenshio-hero-bg, linear-gradient(145deg, #11131a 0%, #191d27 58%, #242938 100%));
   border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 8px rgba(0, 0, 0, 0.48);
 }
 
-/* 全站主画布氛围背景：柔和色相晕染 + 程序化微纹理（真正铺在应用背景上） */
+/* 全站主画布背景：默认极致纯净；仅轻玻璃主题叠加顶部克制柔光，纹理默认关闭 */
 .kenshio-shell-bg {
   position: relative;
   background-color: var(--coss-bg);
@@ -134,21 +134,25 @@
   inset: 0;
   z-index: -1;
   pointer-events: none;
-  opacity: 0.72;
+  opacity: 0;
   background-image: var(--kenshio-canvas-texture-bg, none);
   background-size: var(--kenshio-texture-size, 14px 14px);
   transition: opacity 220ms var(--ease-out);
 }
 
+:root[data-texture-mode='subtle'] .kenshio-shell-bg::after {
+  opacity: 0.48;
+}
+
 :root[data-texture-mode='rich'] .kenshio-shell-bg::after {
-  opacity: 1;
+  opacity: 0.9;
 }
 
 :root[data-texture-mode='off'] .kenshio-shell-bg::after {
   opacity: 0;
 }
 
-/* 设置页独立演示画布：1:1 复现当前背景微纹理与晕染 */
+/* 设置页独立演示画布：1:1 复现当前背景光晕与可选微纹理 */
 .kenshio-preview-canvas {
   position: relative;
   overflow: hidden;
@@ -164,14 +168,18 @@
   inset: 0;
   z-index: 0;
   pointer-events: none;
-  opacity: 0.78;
+  opacity: 0;
   background-image: var(--kenshio-canvas-texture-bg, none);
   background-size: var(--kenshio-texture-size, 14px 14px);
   transition: opacity 200ms var(--ease-out);
 }
 
+:root[data-texture-mode='subtle'] .kenshio-preview-canvas::after {
+  opacity: 0.55;
+}
+
 :root[data-texture-mode='rich'] .kenshio-preview-canvas::after {
-  opacity: 1;
+  opacity: 0.92;
 }
 
 :root[data-texture-mode='off'] .kenshio-preview-canvas::after {
@@ -183,14 +191,14 @@
   z-index: 1;
 }
 
-/* Bento 主视觉 KPI 卡 & 状态洞察横幅（跟随 20 套主题 + 极淡程序化微纹理） */
+/* Bento 主视觉 KPI 卡 & 状态洞察横幅（跟随 8 套精调主题） */
 .kenshio-hero-card,
 .kenshio-insight-banner {
   position: relative;
   overflow: hidden;
-  background: var(--kenshio-hero-bg, linear-gradient(145deg, #0a1a24 0%, #173c4a 55%, #2c646a 100%));
+  background: var(--kenshio-hero-bg, linear-gradient(145deg, #111318 0%, #1d2028 58%, #2a2f3a 100%));
   border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 10px 26px -12px rgba(10, 26, 36, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  box-shadow: 0 10px 26px -12px rgba(9, 10, 13, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 .kenshio-hero-card > *,
@@ -205,7 +213,7 @@
   position: absolute;
   inset: 0;
   pointer-events: none;
-  opacity: 0.12;
+  opacity: 0.06;
   background-image: var(--kenshio-texture-bg, repeating-linear-gradient(90deg, rgba(255,255,255,0.6) 0 1px, transparent 1px 12px));
   background-size: var(--kenshio-texture-size, 12px 12px);
 }
@@ -489,7 +497,7 @@ html.kenshio-theme-switching textarea {
   animation: kenshioBarGrow var(--motion-slow) var(--ease-out) both;
 }
 
-/* 3. 中性克制卡片表面（仅 1px 细边与极轻悬停反馈） */
+/* 3. 中性克制卡片表面（仅 1px 细边与极轻悬停反馈；轻玻璃主题自动启用 1px 顶高光与轻通透底） */
 .kenshio-surface {
   background-color: var(--coss-surface);
   border: 1px solid var(--coss-border);
@@ -501,15 +509,46 @@ html.kenshio-theme-switching textarea {
   border-color: var(--coss-border-strong);
 }
 
-.dark .kenshio-surface {
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+.dark .kenshio-surface,
+.dark .kenshio-bento-card,
+.dark .kenshio-card {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.045), var(--coss-shadow-xs);
 }
 
 .dark .kenshio-surface-interactive:hover {
-  border-color: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.18);
 }
 
-/* 4. 顶部吸顶条与桌面侧栏（跟随 20 套主题色相，吸顶条实底杜绝滚动穿字） */
+/* 轻玻璃主题（data-surface='glass'）：高不透明度实感磨砂 + 精致 1px 顶部白内高光，保证可读性与帧率 */
+:root[data-surface='glass'] .kenshio-bento-card,
+:root[data-surface='glass'] .kenshio-surface,
+:root[data-surface='glass'] .kenshio-card {
+  background-color: color-mix(in srgb, var(--coss-surface) 88%, transparent);
+  backdrop-filter: blur(12px) saturate(1.2);
+  -webkit-backdrop-filter: blur(12px) saturate(1.2);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65), var(--coss-shadow-xs);
+}
+
+:root[data-surface='glass'].dark .kenshio-bento-card,
+:root[data-surface='glass'].dark .kenshio-surface,
+:root[data-surface='glass'].dark .kenshio-card {
+  background-color: color-mix(in srgb, var(--coss-surface) 84%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 10px 28px -16px rgba(2, 6, 23, 0.72);
+}
+
+/* 瞬时浮层统一轻磨砂（Modal / DropdownMenu / 登录卡 / 悬浮操作条）：全主题共享克制层次感 */
+.kenshio-floating-surface {
+  background-color: color-mix(in srgb, var(--coss-surface) 92%, transparent);
+  backdrop-filter: blur(14px) saturate(1.2);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2);
+}
+
+.dark .kenshio-floating-surface {
+  background-color: color-mix(in srgb, var(--coss-surface) 88%, transparent);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), var(--coss-shadow-md);
+}
+
+/* 4. 顶部吸顶条与桌面侧栏（吸顶条实底杜绝滚动穿字，桌面侧栏轻磨砂） */
 .kenshio-sticky-bar {
   background-color: var(--coss-bg);
 }
@@ -520,9 +559,9 @@ html.kenshio-theme-switching textarea {
 
 @media (min-width: 1024px) {
   .kenshio-sidebar-bg {
-    background-color: color-mix(in srgb, var(--coss-surface) 92%, transparent);
-    backdrop-filter: blur(20px) saturate(1.2);
-    -webkit-backdrop-filter: blur(20px) saturate(1.2);
+    background-color: color-mix(in srgb, var(--coss-surface) 90%, transparent);
+    backdrop-filter: blur(14px) saturate(1.2);
+    -webkit-backdrop-filter: blur(14px) saturate(1.2);
   }
 }
 
