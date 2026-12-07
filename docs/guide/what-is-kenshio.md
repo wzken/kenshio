@@ -21,7 +21,7 @@ Kenshio 将每轮发送给大模型的上下文严格切分为四段，在保证
 
 ### 3. 严格隐私墙与隔离沙箱
 - **隐私墙（PrivacyWall）**：群聊仅可见公共与本群记忆；私聊仅可见公共、本人私聊及 30 天内授权成员的群聊记忆，退群即时收权。
-- **断网 Sidecar 沙箱**：Python 与 Bash 代码只在独立的断网、非 root、无密钥容器中运行，仅共享会话工作区；生成的图表、Excel、PDF 经 `present_artifact` 直接回传聊天窗口。
+- **隔离代码沙箱**：Python 与 Bash 代码默认在容器内置的受限 Linux 沙箱中运行，也可在 Full 档位切换为独立断网、非 root、无密钥的 Docker Sidecar 容器，仅共享会话工作区；生成的图表、Excel、PDF 经 `present_artifact` 直接回传聊天窗口。
 - **单调工具守卫**：所有工具执行前均经过 Cordis `ctx.bail('tools/guard')` 同步否决与权限链检查，高危 QQ 群管动作支持一次性确认码。
 
 ### 4. 纯本地微内核与现代 WebUI

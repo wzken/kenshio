@@ -18,7 +18,7 @@
    禁止在插件里拼 `path.resolve('data')` 之后自己 `fs.*` 写文件。未来 `pluginDataDir(owner)` 内部可变为 `data/<tenant>/plugin-data/<owner>`，调用方无需改动。
 
 3. **配置必须可叠加**
-   读配置统一走"schema 默认值 + 保存值 + 运行时覆盖"的合并路径（`fillSchemaDefaults` / `mergeSchemaSecrets` 已具备），插件安装账本走 `data/self-evolve/registry.json`（自演进补丁已随子系统下线）。
+   读配置统一走"schema 默认值 + 保存值 + 运行时覆盖"的合并路径（`fillSchemaDefaults` / `mergeSchemaSecrets` 已具备），本地扩展由 `plugins/` 目录发现与加载。
    新增配置读取不得绕过合并直接读文件；未来可插入 `tenant 级覆盖` 而不改插件。
 
 4. **权限判断必须集中**

@@ -9,7 +9,7 @@ Kenshio 坚持「单机单文件、低 Token、强隔离、可观测」的核心
 | **认知记忆与隐私** | 单文件 SQLite 认知 DAG（`atoms` / `links` / `core_blocks`）、FTS5 + `sqlite-vec` 768 维多路 RRF 融合、fail-closed `PrivacyWall`、确定性 `SUPERSEDES`、云端低价 `Distiller`、记忆星图与工作记忆三视图 |
 | **上下文与 KV-Cache** | 4 段式工作记忆（稳态锚点 / 近期现场窗 / 动态尾槽 / 当前刺激）+ 四级防爆管线（超大工具输出落盘 Spill、零 LLM 成本 Pruner、旧图路径降级、摘要压缩）与重复调用温和提醒 |
 | **多协议模型路由** | OpenAI 兼容 / Gemini / Anthropic / Ollama 接入，服务商与 8 种任务角色解耦（`chat` / `vision` / `distill` / `judge` / `coding` / `embed_text` / `embed_vision` / `asr`），端点能力探测与运行时 400 Quirks 自愈 |
-| **执行安全与沙箱** | Docker `internal: true` 断网无密钥 Python/Bash Sidecar（`ext-sandbox`）、会话工作区 `present_artifact` 显式交稿、`SafetyGate` 硬守卫与高危动作一次性确认码 |
+| **执行安全与沙箱** | 内置受限 Linux 单容器沙箱 + 可选 Docker `internal: true` 断网无密钥 Python/Bash Sidecar（`ext-sandbox`）、会话工作区 `present_artifact` 显式交稿、`SafetyGate` 硬守卫与高危动作一次性确认码 |
 | **WebUI 控制台** | React 19 + Vite 7 + Tailwind v4 单页控制台：独立 WebChat 聊天台（真 SSE 流式、中断生成、右侧产物预览抽屉）、人格中心（工具白名单/开场对话/删除解绑/演化审批）、知识库（切片编辑与删除）、MCP & 技能（`.md`/`.zip` 上传导出）、可观测性（Token/缓存/Trace/宿主机指标/脱敏日志 ZIP 导出）、TOTP 2FA 与恢复码登录 |
 | **插件体系与门禁** | 唯一公共入口 `#kenshio/sdk`、Cordis `ctx.bail('tools/guard')` 单调守卫、`npm run check` 全链路交付门禁（类型检查、全量单测、80 场景离线评估基线、契约同步与死接线检测） |
 
@@ -40,7 +40,7 @@ Kenshio 坚持「单机单文件、低 Token、强隔离、可观测」的核心
 
 - **中心化公有云 SaaS 托管**：Kenshio 面向自托管与隐私优先场景，所有记忆与媒体资产默认留在用户自己的单文件 SQLite 与本地卷中。
 - **重型桌面客户端 / 桌宠**：不额外维护 Electron/Tauri 桌面端，浏览器 WebUI（含移动端响应式适配）与即时通讯渠道已覆盖日常交互。
-- **跨进程插件运行时沙箱**：Kenshio 明确将 `plugins/` 定义为受信代码；需要强隔离的不可信代码执行统一交给断网无密钥的 Docker `ext-sandbox` Sidecar，避免引入复杂的跨进程 IPC 序列化与运维负担。
+- **跨进程插件运行时沙箱**：Kenshio 明确将 `plugins/` 定义为受信代码；需要强隔离的不可信代码执行统一交给 `ext-sandbox`（内置 Linux 沙箱或独立断网无密钥 Docker Sidecar），避免引入复杂的跨进程 IPC 序列化与运维负担。
 - **AI 运行时热改宿主代码**：保留开发/CI 期的 `npm run check` 与离线评估门禁，不在生产运行态允许模型自动修改并热重载宿主核心文件。
 
 > 如果你有新需求或发现了文档与实现不一致的地方，欢迎先查看 **[什么是 Kenshio](#what-is-kenshio)** 或 **[插件开发指南](#plugin-dev)**，也可以直接通过编写独立插件在本地扩展。

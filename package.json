@@ -1,8 +1,9 @@
 {
   "name": "kenshio",
   "version": "2.1.13",
+  "license": "MIT",
   "private": true,
-  "description": "Kenshio（栞汐）— 基于 @deepseek-ai/cordis 微内核的轻量、低 Token、可自演进 AI 聊天机器人框架",
+  "description": "Kenshio（栞汐）— 基于 @deepseek-ai/cordis 微内核的轻量、低 Token、具备长期认知记忆的 AI 聊天机器人框架",
   "keywords": [
     "chatbot",
     "qq",

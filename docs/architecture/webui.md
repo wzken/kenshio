@@ -13,7 +13,7 @@
 WebUI 启动时区分 `data/system.json` 缺失与读取或验证失败。缺失可以初始化默认设置和管理员密码，失败会锁定鉴权并保留原始文件，直到管理员修复后重启。启用的 TOTP 状态必须有有效密钥。登录验证在颁发会话前持久化已用时间步，即使重启也只接受更新的时间步。对应回归测试位于 `tests/system-settings.test.ts`、`tests/webui-auth-session.test.ts`、`tests/webui-authdisabled-v2110.test.ts` 和 `tests/plugins/webui-totp-state.test.ts`。
 
 - **v2 新增懒加载一级 Studio 工作台**：
-  1. **认知中心 `CognitiveView`（`/api/cognitive/*` 15 条路由，0 僵尸）**：
+  1. **认知中心 `CognitiveView`（`/api/cognitive/*`，`check-api-wiring` 强制 0 僵尸）**：
      - **`SpaceLens`**（`react-force-graph-2d`）：按 `scopeKey`（必传）1–2 跳懒加载实体关系 DAG、`hops` 钳制 1–2、`maxNodes ≤ 300`、优先展示有边节点与 `claim`/实体锚点并防御过滤悬空边；支持 `atSeq` 时间轴滑块回溯历史认知、点击边查看证据并一键回滚 `SUPERSEDES`；带媒体的记忆节点在近景显示圆形裁剪微缩图，保留缩放分层、镜头聚焦与克制的关联微光。
      - **`WorkingMemoryLens`**（纯 SVG + Tailwind）：可视化编辑 `core_blocks`、用四段堆叠面积图展示 4 段工作记忆 Token 与真实 `cached_tokens` 命中趋势（自动过滤 `outcome='replayed'`）、半环仪表显示最近一轮缓存命中率、5 路 Recall 隐私墙沙盒调试漏斗与原生主动配置/跟进队列；已移除 `echarts`，图表随容器自适应且无 0×0 初始化问题。
      - **`FlowLens`**（`@xyflow/react` + `dist/style.css`）：直连 `ExplicitStateGraph` 8 节点真实拓扑渲染有向执行图，点开历史 `turn_traces` 高亮路径并支持原地零污染 **Fork & Replay** 分叉干跑。
@@ -39,8 +39,8 @@ WebUI 启动时区分 `data/system.json` 缺失与读取或验证失败。缺失
    - `ctx.webui.registerPage({ pluginName, title, group: 'extension', icon, tooltip, view | html | htmlFile })`：声明 `view` 时由宿主 SPA 直接渲染内置 React 视图；其余页面仍以受限沙箱 `<iframe sandbox="allow-scripts allow-forms allow-downloads" src="/ext/{pluginName}/_t/{pathToken}/">` 加载（不授予 `allow-same-origin` 与 `allow-modals`，附 `X-Frame-Options: SAMEORIGIN`、`CSP: frame-ancestors 'self'; object-src 'none'; base-uri 'self'`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`）。
    - **自动注入 Bridge SDK（`window.KenshioBridge`）与亮暗主题**：`webui/ext-bridge.ts` 自动注入 `<html data-theme="light|dark">`、`/theme.css` 与 `/ext-bridge.js`，通过 `postMessage` 代发鉴权请求与 `subscribeSSE`/`unsubscribeSSE`。
    - **两条硬约束**：① 不能直接 `fetch('/api/ext/...')`，必须走 `window.KenshioBridge`；② `confirm()`/`alert()` 静默失效，危险操作用「再点一次确认」的页内交互。
-   - **内置业务视图键**：`ExtPage.view` 只接受 `web/src/views/extensions/view-keys.ts` 白名单中的 `cron` / `knowledge-base` / `persona-center` / `qq-social` / `research` / `subagent`。`/api/status` 返回 `view`，`App.tsx` 只按视图键装载 `BuiltinExtensionView`，不硬编码任何插件 ID；未声明 `view` 的第三方插件仍走第 3 档 iframe。
-   - **旧扩展页清场**：12 个免构建扩展页已全部下线，`plugins/ui/*.html` 与 `web/public/vendor/vue.global.prod.js` 不再存在。`webchat` / `session-rules` / `command-mgr` / `observability` / `mcp-skills` / `maintenance` 的吸收面分别位于一级聊天、配置中心、插件与能力、数据与日志、系统设置；`cron` / `knowledge-base` / `persona-center` / `qq-social` / `research` / `subagent` 由上述 6 个 React 视图承接。
+   - **内置业务视图键**：`ExtPage.view` 只接受 `web/src/views/extensions/view-keys.ts` 白名单中的 `cron` / `knowledge-base` / `persona-center` / `qq-social` / `research` / `subagent` / `tts`。`/api/status` 返回 `view`，`App.tsx` 只按视图键装载 `BuiltinExtensionView`，不硬编码任何插件 ID；未声明 `view` 的第三方插件仍走第 3 档 iframe。
+   - **旧扩展页清场**：12 个免构建扩展页已全部下线，`plugins/ui/*.html` 与 `web/public/vendor/vue.global.prod.js` 不再存在。`webchat` / `session-rules` / `command-mgr` / `observability` / `mcp-skills` / `maintenance` 的吸收面分别位于一级聊天、配置中心、插件与能力、数据与日志、系统设置；`cron` / `knowledge-base` / `persona-center` / `qq-social` / `research` / `subagent` / `tts` 由上述 7 个 React 视图承接。
 
 ### 12.3 高危操作审批（`ctx.approval`）
 
@@ -61,13 +61,13 @@ v2 仓库单测与 `specs/v2-manifest.json` 的 `verified` 验收条目绑定；
 | `tests/ledger/*.test.ts` | `atoms`/`links`/`core_blocks`、事务外 `vec0` DDL + 中文预分词、`SUPERSEDES` 交集更替与零损耗回滚、`PrivacyWall` 群/私聊/30 天 TTL/退群即时收权/非法 `scopeKey` fail-closed、`WorkingMemoryAssembler` 4 段帧、5 路 `RecallService`、`Distiller` 日预算与退避 | **必过** |
 | `tests/engine/*.test.ts` | `ExplicitStateGraph` 8 节点拓扑与不可绕过 `SafetyGate`、`ActorScheduler` scope 串行与 `/stop`、`EffectDispatcher` `DeliveryReceipt.ok` 原子落库、4 常驻内置工具与权限链、0-token 斜杠旁路与 `/人格`、`Wake/Governance/Safety` 守卫、`DecorateEffects` 分段/合并转发、原生主动脉冲与 30 分钟反馈窗、`Replay/Fork` 零污染 | **必过** |
 | `tests/runtime/*.test.ts` & `tests/adapters/*.test.ts` | `PlatformManager` 双轨解耦与 OneBot↔Milky 热切换、能力降级、入站去重/SSRF/魔数白名单、`MediaVault` 0-token 富化缓存与回填、`ephemeral` 隐私与 GC、ZIP 压缩炸弹防护、`auth`/`approval` fail-closed | **必过** |
-| `tests/studio/*.test.ts` | `/api/cognitive/*`（15 条）与 `/api/media/*`（11 条）路由契约、上限钳制、流式上传、作用域精确媒体写操作、`check-api-wiring.mjs` 0 僵尸校验 | **必过** |
+| `tests/studio/*.test.ts` | `/api/cognitive/*` 与 `/api/media/*` 路由契约、上限钳制、流式上传、作用域精确媒体写操作、`check-api-wiring.mjs` 0 僵尸校验 | **必过** |
 | `tests/architecture-v2.test.ts` | `ISOL-01` / `ISOL-02` 业务插件源码隔离扫描（Cordis 直引、核心深引、`vec0` 事务边界）、`CLEAN-01` 非安全冷启全插件 `running` | **必过** |
 | `tests/boot-state-machine.test.ts` | 退出码 `0/42`、15s 启动窗防循环、安全模式与崩溃计数 | **必过** |
 | `tests/eval/v2-parity.test.ts` & `tests/plugin-contract-doc.test.ts` | 80 场景 / 273 检查 v2 评测全绿、契约文档同步、`check-test-coverage --strict` 覆盖全部核心模块 | **必过** |
 
-**开发期交付门禁链（`npm run check` 及发布前核验）**：
-`npx tsc --noEmit && npx tsc -p web/tsconfig.json` → `npx vitest run` → `node scripts/check-feature-manifest.mjs --all` → `node scripts/eval-export.mjs --check && node scripts/eval-run.mjs` → `node scripts/check-test-coverage.mjs --strict` → `node scripts/check-lint-budget.mjs` → `node scripts/gen-plugin-contract.mjs --check` → `npm run build:ui && node scripts/check-api-wiring.mjs`。
+**开发期交付门禁链（`npm run check` / `scripts/check.mjs`，本地与 CI 共用）**：
+后端、WebUI 与 `docs-site` 三端类型检查 → 全量 Vitest 单测 → `check-feature-manifest.mjs --all` → `eval-run.mjs` → `check-test-coverage.mjs --strict` → `check-lint-budget.mjs`（覆盖 `src`/`plugins`/`tests`/`web/src`）→ `gen-plugin-contract.mjs --check` → `check-api-wiring.mjs` → `check-dead-wiring.mjs` → WebUI 构建。
 **插件源码门禁**：类型检查与隔离扫描由开发期 `npm run check` 完成；生产 WebUI 不提供在线安装或运行期源码沙箱。
 
 ---

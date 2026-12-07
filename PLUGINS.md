@@ -11,7 +11,7 @@
 | **服务提供商 (Providers)** | 多大模型与 Embedding 接入、参数管理 | **核心底座** | `src/plugins/llm-router`（L1–L3 自主发现、8 角色路由（含 ASR）、`judge`、Embedding Profile 切换） |
 | **本地插件管理** | 启停、重载、Schema 表单、本地目录发现 | **核心底座** | `src/plugins/webui` + `pluginManager`（卡片流、本地 `plugins/` 发现与快照回滚；不在线安装） |
 | **系统设置与版本信息** | 代理、安全模式与当前版本展示 | **核心底座** | `boot.mjs` + `lifecycle` + `webui`；核心升级通过替换镜像/容器完成 |
-| **聊天工作台 (ChatUI)** | 浏览器多模态测试对话、工具/思考态展示 | **`ext-webchat`** | 脱离 QQ 快速调试人格、工具、隐私墙与自演进产物 |
+| **聊天工作台 (ChatUI)** | 浏览器多模态测试对话、工具/思考态展示 | **`ext-webchat`** | 脱离 QQ 快速调试人格、工具、隐私墙与产物交稿 |
 | **人格设定 (Persona)** | 多人格 Prompt、工具白名单、按会话绑定 | **核心认知账本 + 主控制台** | 人格落 `personas` / `persona_sessions` 表，切换走内核 `/人格` 指令与 `CognitiveView`，不再外挂业务插件 |
 | **会话配置映射** | 按群/私聊覆盖模型、人格、唤醒策略与限流 | **`ext-session-rules`** | 群级差异化治理与 `/sid`、`/reset` |
 | **指令与行为管理 (Commands)** | 启停/重命名指令、权限与作用域覆盖 | **`ext-command-mgr`** | 可视化治理工具三合一入口，防误触发与 Token 膨胀 |
@@ -33,7 +33,7 @@
 
 ## 0.1 实现索引
 
-> 业务插件不设单文件行数硬上限。仍需插件私有多页交互的 6 个业务视图位于 `web/src/views/extensions/`，由插件元数据 `view` 键声明；旧 `plugins/ui/*.html` 与 Vue 运行时已下线。
+> 业务插件不设单文件行数硬上限。仍需插件私有多页交互的 7 个业务视图位于 `web/src/views/extensions/`，由插件元数据 `view` 键声明；旧 `plugins/ui/*.html` 与 Vue 运行时已下线。
 
 | 插件 | 文件 | 界面入口 | 依赖注入 |
 | :--- | :--- | :--- | :--- |
@@ -44,8 +44,8 @@
 | 知识库 | `plugins/ext-knowledge-base.ts` | `view: knowledge-base`（`KnowledgeBaseView`） | pipeline, webui, llm, storage |
 | 统计与链路追踪 | `plugins/ext-observability.ts` | 数据与日志 | pipeline, webui, storage |
 | MCP 与 Skills | `plugins/ext-mcp-skills.ts` | 插件与能力 | pipeline, webui（`storage` 运行期 get） |
-| 子代理编排 | `plugins/ext-subagent.ts` | `view: subagent`（`SubagentView`） | pipeline, llm, webui |
-| 出站语音合成 | `plugins/ext-tts.ts` | 系统设置 | webui（`bot/after-llm` 串行钩子） |
+| 子代理编排 | `plugins/ext-subagent/index.ts` | `view: subagent`（`SubagentView`） | pipeline, llm, webui |
+| 出站语音合成 | `plugins/ext-tts.ts` | `view: tts`（`TtsView`） | webui（`bot/after-llm` 串行钩子） |
 | 运维/备份 | `plugins/ext-maintenance.ts` | 系统设置 | webui, storage |
 | 联网研究 | `plugins/ext-research/` | `view: research`（`ResearchView`） | pipeline, storage, webui?, llm? |
 | QQ 拟人感知 | `plugins/ext-qq-sense/` | — | pipeline（`platform/storage/webui` 运行期 `ctx.get`） |
@@ -53,6 +53,8 @@
 | 申请通知与 QQ 社交台 | `plugins/ext-qq-notify.ts` | `view: qq-social`（`QqSocialView`） | pipeline（`platform/storage/webui` 运行期 `ctx.get`） |
 | 人格采样 | `plugins/ext-persona-learn/` | — | pipeline（`llm/webui` 运行期 `ctx.get`） |
 | 人格自迭代与学习中心（SQLite 受控区块） | `plugins/ext-persona-evolve/` | `view: persona-center`（`PersonaCenterView`） | pipeline（`cognitive/webui/approval` 运行期 `ctx.get`） |
+| 会话工作区 | `plugins/ext-workspace.ts` | — | pipeline, storage |
+| 隔离代码沙箱 | `plugins/ext-sandbox.ts` | — | pipeline（`sandbox` / `storage` 运行期 `ctx.get`） |
 | 帮助与能力目录 | `plugins/tool-help.ts` | — | pipeline |
 | 运维指令 | `plugins/tool-ops.ts` | — | pipeline, pluginManager?, lifecycle? |
 

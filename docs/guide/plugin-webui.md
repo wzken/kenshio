@@ -50,7 +50,7 @@ ctx.webui.registerPage({
 });
 ```
 
-- 静态页面也可通过 `htmlFile: 'plugins/ui/ext-demo.html'` 从文件加载。路径相对于应用根目录，实际文件需在 `plugins/` 目录下。
+- 静态页面也可通过 `htmlFile: 'plugins/ext-demo/panel.html'` 从文件加载。路径相对于应用根目录，实际文件需放在插件自身目录（`plugins/` 下，禁止新建已退役的 `plugins/ui/` 目录）。
 - 静态 HTML 运行在无 `allow-same-origin` 的沙箱 iframe 中。通过 `window.KenshioBridge.apiGet('summary')` 等桥接调用访问自己的扩展路由。宿主会附带 `X-Kenshio-Ext-Plugin`，服务端会校验该请求是否属于同一个插件。
 - 内置 React 页面通过 `view` 指定前端已注册的视图键。新增内置视图需要更新主控制台的视图注册表并重新构建前端。
 

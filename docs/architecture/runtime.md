@@ -145,7 +145,7 @@ v2 废弃了旧版独立插件 `ext-proactive`（及其 `ThreadBook` 与写死 `
 
 ### 6.3 八种任务分工、结构化判断、语音转写与插件选模
 
-- **全局任务角色 (`ModelTaskRole`)**：`chat`、`vision`（含图片时自动升级）、`asr`（语音转写，可选）、`distill`（后台低成本蒸馏/改写）、`judge`（低延迟结构化判断）、`coding`（自演进代码生成）、`embed_text`、`embed_vision`（可选）。
+- **全局任务角色 (`ModelTaskRole`)**：`chat`、`vision`（含图片时自动升级）、`asr`（语音转写，可选）、`distill`（后台低成本蒸馏/改写）、`judge`（低延迟结构化判断）、`coding`（代码生成与代码类子代理/研究任务）、`embed_text`、`embed_vision`（可选）。
 - **语音转写（`ctx.llm.transcribe()`）**：OpenAI 兼容 `POST {baseUrl}/audio/transcriptions`（multipart：`file` / `model` / 可选 `language`、`prompt`）。未绑定 `roles.asr` 时抛可区分的 `AsrNotConfiguredError`；上游 4xx/5xx、超时或 AMR/SILK 等不受支持编码只降级为“无转写”，不阻断入站落库与回复，也不写入空 `enriched_text`。
 - **低延迟结构化判断（`ctx.llm.judge()`）**：支持单选（`choice`）、布尔（`boolean`）与 2–10 级评分（`score`）；未单独配置 `judge` 端点时自动回退至 `distill` 角色。调用方须捕获异常并安全降级。
 - **插件声明式选模**：插件在 `schema.fields` 声明 `type: 'model'`（可带 `modelFilter`），值类型为 `ModelSlotValue`，调用时传入 `ctx.llm.chat({ model: config.xxx, task })`。

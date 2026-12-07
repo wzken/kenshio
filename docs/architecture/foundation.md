@@ -8,8 +8,7 @@
 kenshio/
 ├── AGENTS.md                     # 运行时红线、插件隔离与交付门禁
 ├── ARCHITECTURE.md               # 架构分册索引
-├── PLUGINS.md                    # 19 个现行扩展插件规格与索引
-├── HANDOFF.md                    # 当前开发基线、环境踩坑与交接清单
+├── PLUGINS.md                    # 20 个现行扩展插件规格与索引
 ├── boot.mjs                      # Layer 0 外层引导：拉起子进程、退出码 0/42、崩溃安全模式
 ├── boot-state-machine.mjs        # 纯函数状态机 decide(state, exit) → action（可单测）
 ├── docker-compose.yml            # bot（read_only + 有上限的 tmpfs）
