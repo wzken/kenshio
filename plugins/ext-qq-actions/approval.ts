@@ -71,12 +71,18 @@ export function createApprovalFlow(
 ) {
   const auditPath = path.join(opts.storeDir, 'audit.jsonl');
   const log = pluginLogger(ctx, 'ext-qq-actions');
-  const pending = new Map<string, PendingOp>();
+  type PendingApproval = PendingOp & { recheckRequester: (adapterId: string) => Promise<void> };
+  const pending = new Map<string, PendingApproval>();
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
 
   const prune = (now = Date.now()): void => {
     for (const [id, op] of pending) if (now > op.expiresAt) pending.delete(id);
   };
-  const clear = (): void => pending.clear();
+  const dispose = (): void => {
+    lifetime.abort(new Error('QQ 动作插件已卸载'));
+    pending.clear();
+  };
 
   const writeAudit = (op: PendingOp, actorId: string, status: AuditEntry['status'], error?: string): void => {
     try {
@@ -99,23 +105,25 @@ export function createApprovalFlow(
     }
   };
 
-  const execute = async (op: PendingOp, actorId: string): Promise<string> => {
+  type DecisionResult = { ok: boolean; message: string };
+  const execute = async (op: PendingApproval, actorId: string, authorized?: () => boolean): Promise<DecisionResult> => {
     try {
       const platform = ctx.get('platform') as PlatformManager | undefined;
       const network = op.adapterId ?? 'onebot';
       const adapterId = platform?.listAdapters().find((item) => item.id === network)?.id
         ?? platform?.listAdapters().find((item) => item.network === 'qq')?.id
         ?? network;
-      const callRaw = async (targetAction: string, params: Record<string, unknown>): Promise<unknown> => {
+      const callRaw = async (targetAction: string, params: Record<string, unknown>, readOnly = false): Promise<unknown> => {
+        signal.throwIfAborted();
         if (!platform) throw new Error('平台枢纽未装配，拒绝执行高危动作');
-        return platform.callRawAction(adapterId, targetAction, params);
+        return platform.callRawAction(adapterId, targetAction, params, readOnly ? { signal } : undefined);
       };
       // 审批通过 ≠ 归属仍然成立：真正执行前再反查一次 message_id（v2.1.10）。
       if (messageActionKind(op.action) === 'write') {
         const targetId = messageTargetId(op.action, op.params);
         if (!targetId) throw new Error('缺少 message_id');
         const ownership = ownershipOfMessageResult(
-          await callRaw('get_msg', { message_id: toNum(targetId) ?? targetId }),
+          await callRaw('get_msg', { message_id: toNum(targetId) ?? targetId }, true),
         );
         const deny = checkMessageOwnership({
           action: op.action,
@@ -126,30 +134,37 @@ export function createApprovalFlow(
         });
         if (deny) throw new Error(deny);
       }
+      await op.recheckRequester(adapterId);
+      if (authorized && !authorized()) throw new Error('操作者已失去 Bot 管理员权限');
       const res = await callRaw(op.action, op.params);
       writeAudit(op, actorId, 'executed');
-      return `已确认执行 ${op.action} (${op.id})：${fmtRes(res)}`;
+      return { ok: true, message: `已确认执行 ${op.action} (${op.id})：${fmtRes(res)}` };
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
+      if (signal.aborted) {
+        writeAudit(op, actorId, 'cancelled', error);
+        return { ok: false, message: `已取消 ${op.action} (${op.id})：QQ 动作插件已卸载。` };
+      }
       writeAudit(op, actorId, 'failed', error);
       // 内部异常原文只进日志/审计，不直接回给聊天用户
       log.error(`高危操作 ${op.action} 执行失败`, error);
-      return `执行失败 ${op.action} (${op.id})，详情已记录到审计日志。`;
+      return { ok: false, message: `执行失败 ${op.action} (${op.id})，详情已记录到审计日志。` };
     }
   };
 
   const request = (
     action: string,
     params: Record<string, unknown>,
-    event?: UnifiedMessageEvent,
-    options: { allowCrossSession?: boolean } = {},
+    event: UnifiedMessageEvent | undefined,
+    options: { allowCrossSession?: boolean; recheckRequester: (adapterId: string) => Promise<void> },
   ): string => {
+    if (signal.aborted) return `高危操作 [${action}] 未执行：QQ 动作插件已卸载。`;
     const approval = ctx.get('approval');
     if (!approval) {
       return `高危操作 [${action}] 未执行：当前没有可用的审批通道（ctx.approval 未加载）。`;
     }
     const now = Date.now();
-    const op: PendingOp = {
+    const op: PendingApproval = {
       id: 'pending',
       action,
       params,
@@ -159,6 +174,7 @@ export function createApprovalFlow(
         ? event?.platform
         : undefined,
       ...(options.allowCrossSession === true ? { allowCrossSession: true } : {}),
+      recheckRequester: options.recheckRequester,
       createdAt: now,
       expiresAt: now + opts.ttlMs,
     };
@@ -179,25 +195,25 @@ export function createApprovalFlow(
         op.id = id;
         pending.set(id, op);
       },
-    });
+    }, signal);
     // 后台续体：处理"在 WebUI 上批准"这条路径（/qq confirm 会先 settled，不会双执行）
     void promise
       .then(async (outcome) => {
         if (op.settled) return;
         op.settled = true;
         pending.delete(op.id);
-        if (outcome === 'allowed-once') {
-          const text = await execute(op, 'approval');
-          if (op.sessionId) {
+        if (outcome === 'allowed-once' && !signal.aborted) {
+          const { message } = await execute(op, 'approval');
+          if (op.sessionId && !signal.aborted) {
             const platform = ctx.get('platform');
             if (platform) {
               await platform
-                .deliverToSession(op.adapterId ?? 'onebot', op.sessionId, text)
+                .deliverToSession(op.adapterId ?? 'onebot', op.sessionId, message)
                 .catch(() => {});
             }
           }
         } else {
-          writeAudit(op, 'approval', 'cancelled', outcome);
+          writeAudit(op, 'approval', 'cancelled', signal.aborted ? 'QQ 动作插件已卸载' : outcome);
         }
       })
       .catch((error: unknown) => {
@@ -212,7 +228,7 @@ export function createApprovalFlow(
   };
 
   /** 取待确认操作（含过期清理）；非本会话且非管理员不可见。 */
-  const get = (id: string, actorIsAdmin: boolean, sessionId: string): PendingOp | undefined => {
+  const get = (id: string, actorIsAdmin: boolean, sessionId: string): PendingApproval | undefined => {
     prune();
     const op = pending.get(String(id ?? '').toUpperCase()) ?? pending.get(String(id ?? ''));
     if (!op) return undefined;
@@ -220,19 +236,25 @@ export function createApprovalFlow(
     return op;
   };
 
-  const confirm = async (op: PendingOp, actorId: string): Promise<string> => {
+  const settleLocally = (op: PendingOp, allow: boolean): boolean => {
+    if (signal.aborted || op.settled || pending.get(op.id) !== op) return false;
+    if (!ctx.get('approval')?.decide(op.id, allow, allow ? 'QQ 指令确认' : 'QQ 指令取消')) return false;
     op.settled = true;
     pending.delete(op.id);
-    ctx.get('approval')?.decide(op.id, true, 'QQ 指令确认');
-    return execute(op, actorId);
+    return true;
   };
 
-  const cancel = (op: PendingOp, actorId: string): string => {
-    op.settled = true;
-    pending.delete(op.id);
-    ctx.get('approval')?.decide(op.id, false, 'QQ 指令取消');
+  const staleDecision = (op: PendingOp): DecisionResult => ({ ok: false, message: `待审批操作 ${op.id} 已处理或已过期。` });
+
+  const confirm = async (op: PendingApproval, actorId: string, authorized?: () => boolean): Promise<DecisionResult> => {
+    if (!settleLocally(op, true)) return staleDecision(op);
+    return execute(op, actorId, authorized);
+  };
+
+  const cancel = (op: PendingOp, actorId: string): DecisionResult => {
+    if (!settleLocally(op, false)) return staleDecision(op);
     writeAudit(op, actorId, 'cancelled');
-    return `已取消待确认操作 ${op.action} (${op.id})。`;
+    return { ok: true, message: `已取消待确认操作 ${op.action} (${op.id})。` };
   };
 
   const list = (): PendingOp[] => {
@@ -272,5 +294,5 @@ export function createApprovalFlow(
     }
   };
 
-  return { auditPath, request, get, confirm, cancel, list, audit, prune, clear, writeAudit };
+  return { auditPath, request, get, confirm, cancel, list, audit, prune, dispose, writeAudit };
 }

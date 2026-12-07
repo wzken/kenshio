@@ -107,7 +107,9 @@ function makeOnebotAdapter(opts: {
         };
       }
       if (action === 'get_group_member_info') {
-        return { role: Number(params?.user_id) === 10001 ? 'admin' : 'member' };
+        // The default group-admin sender must also have that role in live membership lookups.
+        const userId = Number(params?.user_id);
+        return { role: userId === 10001 || userId === 20002 ? 'admin' : 'member' };
       }
       return { ok: true, action };
     },

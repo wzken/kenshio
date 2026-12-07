@@ -76,7 +76,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     t.unref?.();
     return () => {
       clearInterval(t);
-      flow.clear();
+      flow.dispose();
       for (const reset of resets) reset();
     };
   });
@@ -151,7 +151,27 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         }
         const params = await buildParams(action, args ?? {}, event);
         if (HIGH_RISK.has(action)) {
-          return flow.request(action, params, event, { allowCrossSession });
+          if (!event) return '拒绝执行：无法验证请求者身份。';
+          const requester = { ...event };
+          return flow.request(action, params, event, {
+            allowCrossSession,
+            async recheckRequester(executionAdapterId) {
+              let current = requester;
+              if (caller === 'bot_admin' && !ctx.get('auth')?.isAdmin(requester)) {
+                throw new Error('请求者已失去 Bot 管理员权限');
+              }
+              if (caller !== 'bot_admin' && requester.chatType === 'group' && requester.groupId) {
+                const membership = await memberRoleIn(requester.groupId, requester.senderId, executionAdapterId);
+                current = { ...requester, senderRole: membership === 'group_owner' ? 'owner' : membership === 'group_admin' ? 'admin' : undefined };
+              }
+              const verdict = await checkPermission({
+                ctx, action, event: current, config: perms, botRoleIn,
+                memberRoleIn: (group, user) => memberRoleIn(group, user, executionAdapterId), target, args,
+              });
+              if (!verdict.ok) throw new Error(verdict.reason ?? '请求者权限不足');
+              if (caller === 'bot_admin' && !ctx.get('auth')?.isAdmin(requester)) throw new Error('请求者已失去 Bot 管理员权限');
+            },
+          });
         }
         const result = await readRawAction(action, params);
         // get_msg / get_forward_msg 没有目标入参：按返回消息归属再复核一次（私聊同样复核）
@@ -189,12 +209,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       if (sub === 'confirm') {
         const op = flow.get(id, ctx.auth.isAdmin(event), event.sessionId);
         if (!op) return `待审批操作 ${id || '(空)'} 不存在或已过期。`;
-        return flow.confirm(op, event.senderId);
+        return (await flow.confirm(op, event.senderId, () => ctx.get('auth')?.isAdmin(event) === true)).message;
       }
       if (sub === 'cancel') {
         const op = flow.get(id, ctx.auth.isAdmin(event), event.sessionId);
         if (!op) return `未找到待审批操作：${id || '(空)'}`;
-        return flow.cancel(op, event.senderId);
+        return flow.cancel(op, event.senderId).message;
       }
       if (sub === 'pending') {
         const ops = flow.list();
@@ -275,11 +295,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         return;
       }
       if (req.approve === true) {
-        void flow.confirm(op, actorId).then((text) => reply({ ok: true, message: text })).catch((error: unknown) => {
+        void flow.confirm(op, actorId).then((result) => reply(result.ok ? result : { ok: false, error: result.message })).catch((error: unknown) => {
           reply({ ok: false, error: error instanceof Error ? error.message : String(error) });
         });
       } else {
-        reply({ ok: true, message: flow.cancel(op, actorId) });
+        const result = flow.cancel(op, actorId);
+        reply(result.ok ? result : { ok: false, error: result.message });
       }
       return;
     }

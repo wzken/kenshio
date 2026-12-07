@@ -7,6 +7,7 @@ import {
   type OutboundMessage,
   type PlatformAdapter,
   type PlatformNoticeEvent,
+  type WebuiRequest,
 } from '../../src/contracts.ts';
 import * as pipelinePlugin from '../../src/engine/pipeline.ts';
 import { createPlatformManager } from '../../src/runtime/platform-manager.ts';
@@ -15,6 +16,68 @@ import * as notifyPlugin from '../../plugins/ext-qq-notify.ts';
 describe('ext-qq-notify: friend/group request notifications', () => {
   const cleanups: Array<() => void> = [];
   afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
+
+  it('preserves concurrent arrivals, decisions and clears while a platform decision is pending', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-qq-notify-race-'));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const ctx = new Context();
+    cleanups.push(() => { void ctx.root.fiber.dispose(); });
+    await ctx.plugin(pipelinePlugin, {});
+    const platform = createPlatformManager();
+    ctx.provide('platform', platform);
+    const started = Promise.withResolvers<void>();
+    const complete = Promise.withResolvers<void>();
+    const slowDecisions: unknown[] = [];
+    cleanups.push(platform.registerAdapter({
+      id: 'onebot', network: 'qq',
+      capabilities: { streaming: false, quote: false, forward: false, segmentedReply: false, richSegments: false,
+        actions: ['set_friend_add_request'] },
+      async send() {},
+      async callRawAction(_action, params) {
+        if (params?.flag === 'slow') {
+          slowDecisions.push(params.approve);
+          started.resolve();
+          await complete.promise;
+        }
+        return { ok: true };
+      },
+    }));
+    const routes = new Map<string, (req: WebuiRequest) => unknown>();
+    ctx.provide('webui', {
+      registerPage() { return () => {}; },
+      registerRoute(_plugin: string, method: string, sub: string, handler: (req: WebuiRequest) => unknown) {
+        routes.set(`${method} ${sub}`, handler);
+        return () => {};
+      },
+    } as never);
+    await ctx.plugin(notifyPlugin, { __dataDir: dataDir });
+    const notice = (flag: string) => ctx.emit('bot/platform-event', {
+      platform: 'onebot', kind: 'friend_request', userId: '30003', raw: { flag },
+    });
+    const handle = (flag: string, action = 'approve') => routes.get('POST /requests/:id/handle')!({
+      params: { id: `friend_request:${flag}` }, body: { action },
+    });
+    notice('cleared');
+    expect(await handle('cleared')).toMatchObject({ ok: true });
+    notice('slow');
+    notice('concurrent');
+    const slow = handle('slow');
+    await started.promise;
+    expect(await handle('slow', 'reject')).toMatchObject({ ok: false, error: expect.stringContaining('正在处理中') });
+    expect(await routes.get('POST /requests/clear-handled')!({})).toMatchObject({ removed: 1 });
+    expect(await handle('concurrent', 'reject')).toMatchObject({ ok: true });
+    notice('new');
+    complete.resolve();
+    expect(await slow).toMatchObject({ ok: true });
+    expect(slowDecisions).toEqual([true]);
+    const result = routes.get('GET /requests')!({});
+    expect(await result).toMatchObject({ requests: expect.arrayContaining([
+      expect.objectContaining({ flag: 'slow', status: 'approved' }),
+      expect.objectContaining({ flag: 'concurrent', status: 'rejected' }),
+      expect.objectContaining({ flag: 'new', status: 'pending' }),
+    ]) });
+    expect(await result).toMatchObject({ requests: expect.not.arrayContaining([expect.objectContaining({ flag: 'cleared' })]) });
+  });
 
   it('notifies only admins on the source adapter, once per request, and ignores unconfigured kinds', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-qq-notify-'));

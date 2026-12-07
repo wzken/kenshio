@@ -212,13 +212,13 @@ export function createBotRoleResolver(ctx: Context) {
    * 目标成员身份：用于防止群管踢/禁言同级或群主。
    * 缺失 role 按普通成员处理；查询抛错返回 undefined，由调用方 fail-closed。
    */
-  const memberRoleIn = async (groupId: string, userId: string): Promise<ActionRole | undefined> => {
-    const key = `${groupId}:${userId}`;
+  const memberRoleIn = async (groupId: string, userId: string, freshAdapterId?: string): Promise<ActionRole | undefined> => {
+    const adapterId = freshAdapterId ?? adapterFor();
+    const key = `${adapterId}:${groupId}:${userId}`;
     const hit = memberCache.get(key);
-    if (hit && Date.now() - hit.at < MEMBER_TTL_MS) return hit.role;
+    if (!freshAdapterId && hit && Date.now() - hit.at < MEMBER_TTL_MS) return hit.role;
     try {
       const platform = ctx.get('platform');
-      const adapterId = adapterFor();
       if (!platform || !adapterId) return undefined;
       const info = (await platform.callRawAction(adapterId, 'get_group_member_info', {
         group_id: Number(groupId) || groupId,

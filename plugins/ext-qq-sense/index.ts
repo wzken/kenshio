@@ -3,6 +3,8 @@ import path from 'node:path';
 import {
   writeJsonAtomic,
   Context,
+  parseScopeKey,
+  scopeKeyOf,
   type MessageSegment,
   type OutboundMessage,
   type PlatformManager,
@@ -121,9 +123,20 @@ interface CachedMsg {
   text: string;
   senderId: string;
   senderName: string;
-  sessionId: string;
   at: number;
 }
+
+function recallScopeOf(event: PlatformNoticeEvent): ScopeKey | undefined {
+  const sessionId = event.sessionId ?? (event.groupId ? `group:${event.groupId}` : event.userId ? `private:${event.userId}` : undefined);
+  if (!sessionId || !/^(?:qq:)?(?:group|private):/.test(sessionId)) return undefined;
+  const scope = scopeFor(sessionId);
+  const parts = parseScopeKey(scope);
+  if (!parts || (event.groupId && (parts.chatType !== 'group' || parts.targetId !== event.groupId))) return undefined;
+  if (parts.chatType === 'private' && event.userId && parts.targetId !== event.userId) return undefined;
+  return scope;
+}
+
+const recallCacheKey = (platform: string, scope: ScopeKey, messageId: string): string => JSON.stringify([platform, scope, messageId]);
 
 const MAX_CACHE = 1000;
 const CACHE_TTL_MS = 180_000;
@@ -210,13 +223,15 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const text =
       event.text.trim() || parseComponents(event.segments).items.join(' ') || '[非文本消息]';
     const clipped = text.length > 2_000 ? `${text.slice(0, 2_000)}…` : text;
-    const cacheKey = `${event.platform}:${event.messageId}`;
+    // The platform has already been identified as QQ, including adapters whose IDs differ from the network.
+    const scope = event.scopeKey ?? scopeKeyOf({ ...event, platform: 'onebot' });
+    if (parseScopeKey(scope)?.chatType !== event.chatType || !scope.startsWith('qq:')) return;
+    const cacheKey = recallCacheKey(event.platform, scope, event.messageId);
     msgCache.delete(cacheKey);
     msgCache.set(cacheKey, {
       text: clipped,
       senderId: event.senderId,
       senderName: event.senderName,
-      sessionId: event.sessionId,
       at: Date.now(),
     });
     if (msgCache.size > MAX_CACHE) msgCache.delete(msgCache.keys().next().value!);
@@ -307,7 +322,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
     let mode: NoticeMode;
     let text: string;
-    let fallbackSessionId: string | undefined;
+    let recallScope: ScopeKey | undefined;
 
     if (event.kind === 'poke') {
       const isBot = Boolean(selfId && event.targetId && String(event.targetId) === selfId);
@@ -317,11 +332,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         : `[QQ事件:戳一戳] 用户 ${event.userId ?? '未知'} 戳了 ${event.targetId ?? '他人'}`;
     } else if (event.kind === 'recall' || event.kind === 'group_recall' || event.kind === 'friend_recall') {
       mode = modeOf('recallMode');
-      const cacheKey = event.messageId ? `${event.platform}:${event.messageId}` : undefined;
+      recallScope = recallScopeOf(event);
+      const cacheKey = recallScope && event.messageId ? recallCacheKey(event.platform, recallScope, event.messageId) : undefined;
       const cached = cacheKey ? msgCache.get(cacheKey) : undefined;
       const valid = cached && Date.now() - cached.at <= CACHE_TTL_MS ? cached : undefined;
       if (cached && !valid && cacheKey) msgCache.delete(cacheKey);
-      fallbackSessionId = valid?.sessionId;
       const operator = raw.operator_id !== undefined ? String(raw.operator_id) : (event.userId ?? '未知');
       text = valid
         ? `[QQ事件:撤回] ${operator} 撤回了 ${valid.senderName}(${valid.senderId}) 的消息(id=${event.messageId})，原内容：${valid.text}`
@@ -424,8 +439,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
 
     const sessionId =
-      event.sessionId ??
-      fallbackSessionId ??
+      recallScope?.slice('qq:'.length) ?? event.sessionId ??
       (event.groupId ? `group:${event.groupId}` : `private:${event.userId ?? 'system'}`);
     if (mode === 'respond') {
       const cooldownKey = event.groupId ? `group:${event.groupId}` : sessionId;
@@ -442,6 +456,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
     const syntheticEvent: UnifiedMessageEvent = {
       platform: event.platform,
+      ...(recallScope ? { scopeKey: recallScope } : {}),
       chatType: event.groupId || sessionId.startsWith('group:') ? 'group' : 'private',
       sessionId,
       groupId: event.groupId,

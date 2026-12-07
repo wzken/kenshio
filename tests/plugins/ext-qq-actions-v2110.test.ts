@@ -66,7 +66,7 @@ describe('QQ-V2110 message_id 归属与控制面裁决', () => {
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
-    while (cleanups.length) cleanups.pop()!();
+    while (cleanups.length) await cleanups.pop()!();
   });
 
   function groupEvent(overrides: Partial<UnifiedMessageEvent> = {}): UnifiedMessageEvent {
@@ -101,7 +101,7 @@ describe('QQ-V2110 message_id 归属与控制面裁决', () => {
     });
   }
 
-  async function setup() {
+  async function setup(options: { beforeAction?: (action: string) => Promise<void>; requesterRole?: () => string } = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-qq-v2110-'));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     const adminsPath = path.join(dir, 'admins.json');
@@ -119,6 +119,7 @@ describe('QQ-V2110 message_id 归属与控制面裁决', () => {
     const platform = createPlatformManager();
     ctx.provide('platform', platform);
     const actionCalls: Array<{ action: string; params?: Record<string, unknown> }> = [];
+    const delivered: string[] = [];
     const adapter: PlatformAdapter = {
       id: 'onebot',
       network: 'qq',
@@ -130,12 +131,14 @@ describe('QQ-V2110 message_id 归属与控制面裁决', () => {
         richSegments: true,
         actions: [...new Set(PACK_DEFS.flatMap((pack) => pack.actions))],
       },
-      async send() {},
+      async send(_target, content) { delivered.push(content.text ?? ''); },
       async callRawAction(action, params) {
         actionCalls.push({ action, params });
+        await options.beforeAction?.(action);
         if (action === 'get_login_info') return { user_id: 10001 };
         if (action === 'get_group_member_info') {
-          return { role: String(params?.user_id ?? '') === '10001' ? 'admin' : 'member' };
+          const uid = String(params?.user_id ?? '');
+          return { role: uid === '10001' ? 'admin' : uid === '20002' ? options.requesterRole?.() ?? 'admin' : 'member' };
         }
         if (action === 'get_msg') {
           const id = String(params?.message_id ?? '');
@@ -157,11 +160,11 @@ describe('QQ-V2110 message_id 归属与控制面裁决', () => {
     };
     cleanups.push(platform.registerAdapter(adapter));
 
-    await ctx.plugin(
+    const plugin = await ctx.plugin(
       { name: extQqActions.name, inject: extQqActions.inject.required, apply: extQqActions.apply },
       { __dataDir: dir, enabledPacks: ['message', 'group', 'interact'] },
     );
-    return { ctx, dir, actionCalls };
+    return { ctx, dir, actionCalls, plugin, delivered };
   }
 
   const mutatingCalls = (
@@ -290,6 +293,98 @@ describe('QQ-V2110 message_id 归属与控制面裁决', () => {
     );
     expect(own).toContain('已提交审批');
     expect(ctx.approval.listPending()).toHaveLength(1);
+    expect(mutatingCalls(actionCalls)).toHaveLength(0);
+  });
+
+  it('cancels a pending approval when the QQ actions plugin unloads', async () => {
+    const { ctx, plugin, actionCalls, delivered } = await setup();
+    await ctx.pipeline.invokeTool('qq_message', { action: 'delete_msg', message_id: '100' }, groupEvent());
+    const [approval] = ctx.approval.listPending();
+    expect(approval).toBeDefined();
+    await plugin.dispose();
+    expect(ctx.approval.decide(approval!.requestId, true, 'late WebUI approval')).toBe(false);
+    expect(ctx.approval.listPending()).toHaveLength(0);
+    expect(mutatingCalls(actionCalls)).toHaveLength(0);
+    expect(delivered).toHaveLength(0);
+  });
+
+  it('stops an approved action if the plugin unloads during its ownership check', async () => {
+    const started = Promise.withResolvers<void>();
+    const complete = Promise.withResolvers<void>();
+    let block = false;
+    const { ctx, plugin, actionCalls, delivered } = await setup({ async beforeAction(action) {
+      if (action !== 'get_msg' || !block) return;
+      started.resolve();
+      await complete.promise;
+    } });
+    await ctx.pipeline.invokeTool('qq_message', { action: 'delete_msg', message_id: '100' }, groupEvent());
+    const [approval] = ctx.approval.listPending();
+    expect(approval).toBeDefined();
+    block = true;
+    expect(ctx.approval.decide(approval!.requestId, true, 'WebUI approval')).toBe(true);
+    await started.promise;
+    await plugin.dispose();
+    complete.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(mutatingCalls(actionCalls)).toHaveLength(0);
+    expect(delivered).toHaveLength(0);
+  });
+
+  it.each([true, false])('honors a central decision (%s) when local confirm and cancel race', async (allow) => {
+    const { ctx, actionCalls } = await setup();
+    const operator = groupEvent({ senderId: '10001' });
+    await ctx.pipeline.invokeTool('qq_message', { action: 'delete_msg', message_id: '100' }, groupEvent());
+    const [approval] = ctx.approval.listPending();
+    const confirm = ctx.pipeline.invokeTool('qq_admin', { input: `confirm ${approval!.requestId}` }, operator);
+    const cancel = ctx.pipeline.invokeTool('qq_admin', { input: `cancel ${approval!.requestId}` }, operator);
+    expect(ctx.approval.decide(approval!.requestId, allow, 'WebUI decision')).toBe(true);
+    const results = await Promise.all([confirm, cancel]);
+    expect(results.map(String).join('\n')).not.toMatch(/已确认执行|已取消待确认操作/);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(mutatingCalls(actionCalls)).toHaveLength(Number(allow));
+  });
+
+  it('applies the first local confirmation exactly once', async () => {
+    const { ctx, actionCalls } = await setup();
+    const operator = groupEvent({ senderId: '10001' });
+    await ctx.pipeline.invokeTool('qq_message', { action: 'delete_msg', message_id: '100' }, groupEvent());
+    const [approval] = ctx.approval.listPending();
+    const confirm = () => ctx.pipeline.invokeTool('qq_admin', { input: `confirm ${approval!.requestId}` }, operator);
+    const results = await Promise.all([confirm(), confirm()]);
+    expect(results.map(String).filter((result) => result.includes('已确认执行'))).toHaveLength(1);
+    expect(ctx.approval.decide(approval!.requestId, false, 'later WebUI rejection')).toBe(false);
+    expect(mutatingCalls(actionCalls)).toHaveLength(1);
+  });
+
+  it('requires the requester to retain their group role while waiting for approval', async () => {
+    let role = 'admin';
+    const { ctx, actionCalls, delivered } = await setup({ requesterRole: () => role });
+    await ctx.pipeline.invokeTool('qq_message', { action: 'delete_msg', message_id: '100' }, groupEvent());
+    const [approval] = ctx.approval.listPending();
+    role = 'member';
+    expect(ctx.approval.decide(approval!.requestId, true, 'WebUI decision')).toBe(true);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(mutatingCalls(actionCalls)).toHaveLength(0);
+    expect(delivered[0]).toContain('执行失败');
+  });
+
+  it('rechecks the local operator after the platform ownership lookup', async () => {
+    const started = Promise.withResolvers<void>();
+    const complete = Promise.withResolvers<void>();
+    let block = false;
+    const { ctx, dir, actionCalls } = await setup({ async beforeAction(action) {
+      if (action !== 'get_msg' || !block) return;
+      started.resolve();
+      await complete.promise;
+    } });
+    await ctx.pipeline.invokeTool('qq_message', { action: 'delete_msg', message_id: '100' }, groupEvent());
+    const [approval] = ctx.approval.listPending();
+    block = true;
+    const confirm = ctx.pipeline.invokeTool('qq_admin', { input: `confirm ${approval!.requestId}` }, groupEvent({ senderId: '10001' }));
+    await started.promise;
+    fs.writeFileSync(path.join(dir, 'admins.json'), '[]', 'utf8');
+    complete.resolve();
+    expect(String(await confirm)).toContain('执行失败');
     expect(mutatingCalls(actionCalls)).toHaveLength(0);
   });
 

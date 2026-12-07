@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Context, type PlatformNoticeEvent, type UnifiedMessageEvent } from '../../src/contracts.ts';
 import * as extQqSense from '../../plugins/ext-qq-sense/index.ts';
+import { normalizeOneBotMessage, normalizeOneBotNotice } from '../../src/plugins/adapter-onebot/normalize.ts';
 
 /**
  * ext-qq-sense 平台事件 → 上下文/回复的分流。
@@ -198,6 +199,36 @@ describe('ext-qq-sense platform notices', () => {
     } as PlatformNoticeEvent);
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(dispatched.at(-1)!.text).toContain('onebot 原文');
+  });
+
+  it('uses the conversation from the normalized OneBot recall notice for cache lookup', async () => {
+    const { ctx, dispatched } = await setup();
+    try {
+      const message = (text: string, groupId?: number) => normalizeOneBotMessage({
+        raw: { message_type: groupId ? 'group' : 'private', group_id: groupId, user_id: 30001,
+          message_id: 42, message: [{ type: 'text', data: { text } }] },
+        async replyFn() {},
+      });
+      const recall = (groupId?: number) => normalizeOneBotNotice({
+        post_type: 'notice', notice_type: groupId ? 'group_recall' : 'friend_recall', group_id: groupId,
+        user_id: 30001, message_id: 42,
+      })!;
+      const observe = async (text: string, groupId?: number) => ctx.emit('bot/message-observe', await message(text, groupId));
+      const notice = async (event: PlatformNoticeEvent) => {
+        await ctx.parallel('bot/platform-event', event);
+        return dispatched.at(-1)!;
+      };
+      await observe('私聊原文');
+      await observe('群聊原文', 30002);
+      expect(await notice(recall())).toMatchObject({ scopeKey: 'qq:private:30001', text: expect.stringContaining('私聊原文') });
+      expect(await notice(recall(30002))).toMatchObject({ scopeKey: 'qq:group:30002', text: expect.stringContaining('群聊原文') });
+      expect(await notice(recall(30003))).toMatchObject({ scopeKey: 'qq:group:30003', text: expect.stringContaining('无原文缓存') });
+      expect(await notice({ platform: 'onebot', kind: 'recall', messageId: '42' })).toMatchObject({
+        sessionId: 'private:system', text: expect.stringContaining('无原文缓存'),
+      });
+    } finally {
+      await ctx.root.fiber.dispose();
+    }
   });
 
   it('sanitizes forged tags in quoted text and marks group @Bot questions', async () => {

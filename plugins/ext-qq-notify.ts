@@ -220,8 +220,7 @@ export function apply(ctx: Context, config: NotifyConfig = {}): void {
     if (handling.has(id)) return { ok: false, error: '该申请正在处理中，请稍后刷新重试。' };
     handling.add(id);
     try {
-      const list = loadRequests();
-      const item = list.find((request) => request.id === id);
+      const item = loadRequests().find((request) => request.id === id);
       if (!item) return { ok: false, error: '申请不存在或已被清理。' };
       if (item.status !== 'pending') return { ok: false, error: `该申请已处理（${item.status === 'approved' ? '已同意' : '已拒绝'}）。` };
       const action = item.kind === 'friend_request' ? 'set_friend_add_request' : 'set_group_add_request';
@@ -235,12 +234,18 @@ export function apply(ctx: Context, config: NotifyConfig = {}): void {
         const result = await platform.callRawAction(item.platform || 'onebot', action, params, { timeoutMs: 8000 });
         const failed = platformFailed(result);
         if (failed) return { ok: false, error: `${failed}；申请未标记已处理，请稍后重试。` };
-        item.status = approve ? 'approved' : 'rejected';
-        item.handledAt = Date.now();
-        item.handledBy = String(handledBy || 'webui').slice(0, 80);
-        if (!approve && remark) item.rejectReason = remark;
+        const list = loadRequests();
+        const current = list.find((request) => request.id === id && request.requestId === item.requestId
+          && request.platform === item.platform && request.kind === item.kind && request.flag === item.flag && request.at === item.at);
+        if (!current || current.status !== 'pending') {
+          return { ok: false, error: '平台已处理，但本地申请状态已变化，请刷新列表。' };
+        }
+        current.status = approve ? 'approved' : 'rejected';
+        current.handledAt = Date.now();
+        current.handledBy = String(handledBy || 'webui').slice(0, 80);
+        if (!approve && remark) current.rejectReason = remark;
         saveRequests(list);
-        return { ok: true, request: item };
+        return { ok: true, request: current };
       } catch (error) {
         console.error('[ext-qq-notify] handle failed', error);
         return { ok: false, error: '平台处理失败，请稍后重试；若持续失败请查看服务端日志。' };
