@@ -73,8 +73,8 @@ Kenshio v2 是「单文件 SQLite 认知 DAG + 8 节点显式状态图 + 统一�
 ### 安装与启动
 
 ```bash
-# 1. 安装依赖
-npm install
+# 1. 在仓库根目录按 package-lock.json 安装依赖，与 CI 使用相同的参数
+npm ci --legacy-peer-deps
 
 # 2. 构建 Studio 首页与静态资源至 public/
 npm run build:ui
@@ -140,6 +140,8 @@ npm run release:core -- --version 2.0.0 --repo <owner>/<repo> --build-ui
 v1 数据迁移脚本已移除；跨大版本升级请先冷备 `data/`，使用历史版本完成迁移后再全量重建镜像。完整说明见 [docs/container.md](./docs/container.md)。
 
 ### 开发与测试命令
+
+维护前先读[项目架构](./ARCHITECTURE.md)和[维护约定](./AGENTS.md)。修改具体模块时，[子系统索引](./docs/subsystems/README.md)列出了源码入口和定向测试。开发中可用 `npm run check:fast` 快速验证，提交前运行 `npm run check`，与 GitHub CI 使用同一套检查。
 
 ```bash
 npm run dev                        # 不经 boot.mjs 守护直接启动 kernel（开发调试）
