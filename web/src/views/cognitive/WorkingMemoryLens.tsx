@@ -245,9 +245,11 @@ export function WorkingMemoryLens({
   scope,
   onOpenAtomInSpace,
   recallAvailable,
+  proactiveAvailable,
 }: {
   scope: ScopeSelection;
   recallAvailable: boolean;
+  proactiveAvailable: boolean;
   onOpenAtomInSpace?: (atomId: string) => void;
 }): React.JSX.Element {
   const [blocks, setBlocks] = React.useState<StudioCoreBlock[]>([]);
@@ -275,8 +277,8 @@ export function WorkingMemoryLens({
     Promise.all([
       fetchCoreBlocks(requestScope),
       fetchMetrics(requestScope),
-      fetchProactive(requestScope),
-      fetchFollowups(requestScope),
+      proactiveAvailable ? fetchProactive(requestScope) : null,
+      proactiveAvailable ? fetchFollowups(requestScope) : [],
     ])
       .then(([items, nextMetrics, nextProactive, nextFollowups]) => {
         if (seq !== loadSeqRef.current) return;
@@ -305,7 +307,7 @@ export function WorkingMemoryLens({
       })
       .catch((err: unknown) => { if (seq === loadSeqRef.current) setError(friendlyError(err)); })
       .finally(() => { if (seq === loadSeqRef.current) setLoading(false); });
-  }, [scope.scopeKey]);
+  }, [scope.scopeKey, proactiveAvailable]);
 
   React.useEffect(() => { setSelectedKey(''); setRecall(null); load(); }, [load]);
 
@@ -758,7 +760,7 @@ export function WorkingMemoryLens({
               )}
             </div>}
 
-            <div className="space-y-4">
+            {proactiveAvailable && <div className="space-y-4">
               <ProactiveConfigCard scopeKey={scope.scopeKey} proactive={proactive} onSaved={load} />
               <div className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
                 <div className="mb-2 flex items-center justify-between gap-2">
@@ -785,7 +787,7 @@ export function WorkingMemoryLens({
                   )}
                 </div>
               </div>
-            </div>
+            </div>}
           </div>
         </>
       )}

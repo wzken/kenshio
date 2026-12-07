@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context, type ChatRequest, type ChatResult, type LlmService, type ScopeKey } from '../../src/contracts.ts';
-import * as memoryDistill from '../../src/plugins/memory-distill.ts';
+import { installMemoryDistill } from '../../src/plugins/memory-distill.ts';
+import { readMemorySystemConfig } from '../../src/plugins/memory-system.ts';
 import { openLedgerDb, seedAtom, insertFtsContent, ftsContentOf } from '../ledger/ledger-test-utils.ts';
 
 const scope = 'qq:group:100' as ScopeKey;
@@ -20,6 +21,7 @@ function response(): ChatResult {
 }
 
 describe('memory-distill lifecycle', () => {
+  const memoryDistill = { inject: ['storage', 'cognitive', 'llm', 'pipeline'], apply: installMemoryDistill };
   const cleanups: Array<() => Promise<void>> = [];
   afterEach(async () => {
     while (cleanups.length) await cleanups.pop()!();
@@ -27,9 +29,9 @@ describe('memory-distill lifecycle', () => {
   });
 
   it('accepts a bounded saved scan interval and uses five minutes for invalid values', () => {
-    expect(memoryDistill.readDistillInterval({ distillIntervalMs: 4000 })).toBe(4000);
+    expect(readMemorySystemConfig({ distillIntervalMs: 4000 }).distillIntervalMs).toBe(4000);
     for (const value of [undefined, '4000', NaN, 999, 1000.5, 3_600_001]) {
-      expect(memoryDistill.readDistillInterval({ distillIntervalMs: value })).toBe(300_000);
+      expect(readMemorySystemConfig({ distillIntervalMs: value }).distillIntervalMs).toBe(300_000);
     }
   });
 
@@ -54,7 +56,7 @@ describe('memory-distill lifecycle', () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(JSON.stringify(db.serialize())).toBe(before);
     expect(chat).toHaveBeenCalledTimes(1);
-    expect(() => service.distill(scope)).toThrow('memory-distill unloaded');
+    expect(() => service.distill(scope)).toThrow('memory-system unloaded');
   });
 
   it('registers fresh schedules once on every reload and only its prune timer removes distilled source indexes', async () => {

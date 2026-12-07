@@ -10,7 +10,7 @@ Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运�
 
 默认 Foundation Profile 装配 `lifecycle`、`logging`、`approval`、`auth`、`storage-sqlite`、`llm-router`、`embed-builtin` 和 `pipeline`。Linux 上设置 `KENSHIO_LOCAL_SANDBOX=1` 时还会装配 `local-sandbox`。`KernelOptions.foundationProfile` 可选择提供同一服务的实现。内置 Embedding 和本地沙箱均为可选项。
 
-默认 Memory Profile 包括 `memory-ledger`、`memory-recent` 和可选的 `memory-recall`、`memory-distill`。账本、近期历史和工作记忆是必需服务。默认 Runtime Profile 包括插件管理器、WebUI、平台、媒体、治理、回合入口、Jobs、主动运行时、维护、适配器生命周期、媒体 Studio 与聊天配置工具。
+默认 Memory Profile 通过 `memory-system` 统一提供账本、近期历史、工作记忆、召回和蒸馏服务。默认 Runtime Profile 包括插件管理器、WebUI、平台、媒体、治理、回合入口、Jobs、主动运行时、维护、适配器生命周期、媒体 Studio 与聊天配置工具。
 
 自定义 Runtime Profile 可省略 `webui` 和 `media-studio`，形成无控制台的运行环境。`pluginManager` 仍是必需服务，支持加载和热重载可独立运行的扩展。依赖 WebUI 的扩展由 Cordis 等待依赖，等待中的扩展显示为已停用。默认 Profile 的 `webuiListen: false` 只关闭 HTTP 监听，WebUI 服务仍可供其他插件注入。
 

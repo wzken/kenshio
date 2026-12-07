@@ -5,14 +5,7 @@ import { createBuiltinToolRegistry } from '../engine/builtin-tools.ts';
 import { registerMemoryCommand } from '../engine/memory-command.ts';
 import { registerPersonaSlash } from '../engine/persona-command.ts';
 import { DEFAULT_PERSONA_BODY, DEFAULT_PERSONA_ID, DEFAULT_PERSONA_NAME } from '../engine/persona-resolve.ts';
-import { LEDGER_ROUTES } from '../studio/cognitive-api.ts';
-import { registerMemoryStudio } from '../studio/memory-registration.ts';
-
-export { LEDGER_ROUTES as studioRoutes };
-export const name = 'memory-ledger';
-export const inject = ['storage'];
-
-export function apply(ctx: Context): void {
+export function installMemoryLedger(ctx: Context): void {
   const db = ctx.storage.db;
   initLedgerSchema(db);
   const cognitive = createCognitiveLedger(db);
@@ -33,5 +26,4 @@ export function apply(ctx: Context): void {
     registerPersonaSlash(child, cognitive.personas);
     registerMemoryCommand(child);
   });
-  void ctx.inject(['webui'], (child) => registerMemoryStudio(child, name, LEDGER_ROUTES));
 }

@@ -13,5 +13,5 @@ writeConfig('endpoints', {
 });
 writeConfig('plugin-configs', {
   'ext-webchat': { config: { allowObserveMemory: true } },
-  'memory-distill': { config: { distillIntervalMs: 1000 } },
+  'memory-system': { config: { distillIntervalMs: 1000 } },
 });

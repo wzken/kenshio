@@ -8,15 +8,9 @@ import { startEmbeddingBackfill } from '../ledger/embedding-backfill.ts';
 import { ensureVectorIndex, readVectorIndexMarker } from '../ledger/indexes.ts';
 import { createRecallService, isGraphReserve, packRecallHits } from '../ledger/recall.ts';
 import { createReranker } from '../runtime/rerank.ts';
-import { RECALL_ROUTES } from '../studio/cognitive-api.ts';
-import { registerMemoryStudio } from '../studio/memory-registration.ts';
-
-export { RECALL_ROUTES as studioRoutes };
-export const name = 'memory-recall';
-export const inject = ['storage', 'cognitive', 'pipeline', 'llm'];
 
 export interface MemoryRecallConfig {
-  timezone?: () => string | undefined;
+  timezone?: string | (() => string | undefined);
   embedTimeoutMs?: number;
   backfillIntervalMs?: number;
   /** Explicitly permits sending authorized memory text to the configured provider. */
@@ -29,9 +23,9 @@ export interface MemoryRecallConfig {
 const MAX_RERANK_CANDIDATES = 20;
 const MAX_RERANK_TEXT = 800;
 
-export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
+export function installMemoryRecall(ctx: Context, config: MemoryRecallConfig = {}): void {
   const db = ctx.storage.db;
-  const log = pluginLogger(ctx, name);
+  const log = pluginLogger(ctx, 'memory-system');
   const controller = new AbortController();
   const local = createRecallService(db, { log, timezone: config.timezone });
   const embeddingGenerations = new WeakMap<Float32Array, string | undefined>();
@@ -161,9 +155,8 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
     });
   }
   registerMemoryRecallCommand(ctx);
-  void ctx.inject(['webui'], (scope) => registerMemoryStudio(scope, name, RECALL_ROUTES));
   ctx.effect(() => async () => {
-    controller.abort(new Error('memory-recall unloaded'));
+    controller.abort(new Error('memory-system unloaded'));
     access.stop();
     await backfill.stop();
   });

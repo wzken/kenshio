@@ -110,6 +110,7 @@ const BuiltinExtensionView = React.lazy(() =>
 import { resolveBuiltinViewKey } from './views/extensions/view-keys';
 
 import {
+  cognitiveTabs,
   partitionSidebarExtensions,
   PRIMARY_NAV_ITEMS,
   resolveExtensionIcon,
@@ -1045,9 +1046,10 @@ export default function App() {
   };
 
   // 工作区内容路由：一级 nav + 二级 subTab 决定渲染哪一页。
-  const workspaceTabs = (nav: PrimaryNavId) => WORKSPACE_SUB_TABS[nav].filter((tab) => {
+  const memoryAvailable = status.routeOwners.includes('memory-system');
+  const proactiveAvailable = status.routeOwners.includes('proactive-runtime');
+  const workspaceTabs = (nav: PrimaryNavId) => nav === 'cognitive' ? cognitiveTabs(status.routeOwners) : WORKSPACE_SUB_TABS[nav].filter((tab) => {
     if (nav === 'chat') return status.routeOwners.includes('ext-webchat');
-    if (nav === 'cognitive') return status.pages.some((page) => page.group === 'cognitive' && page.view === (tab.id === 'media' ? 'media' : 'memory-ledger'));
     if (nav === 'observability' && tab.id !== 'logs') return status.routeOwners.includes('ext-observability');
     if (nav === 'system' && (tab.id === 'security' || tab.id === 'maintenance')) return status.routeOwners.includes('ext-maintenance');
     return true;
@@ -1140,6 +1142,7 @@ export default function App() {
         return (
           <MediaVaultView
             theme={theme}
+            memoryAvailable={memoryAvailable}
             initialScopeKey={mediaTarget?.scopeKey}
             navigationSeq={mediaTarget?.seq ?? 0}
           />
@@ -1149,7 +1152,8 @@ export default function App() {
       return (
         <CognitiveView
           theme={theme}
-          registeredViews={status.pages.flatMap((page) => page.group === 'cognitive' && page.view ? [page.view] : [])}
+          memoryAvailable={memoryAvailable}
+          proactiveAvailable={proactiveAvailable}
           activeLens={lens}
           onLensChange={(next) => selectSubTab(next)}
           initialLens={cognitiveTarget?.lens}

@@ -17,7 +17,7 @@ import * as pipelinePlugin from '../src/engine/pipeline.ts';
 import * as webuiPlugin from '../src/plugins/webui/index.ts';
 import * as pluginManagerPlugin from '../src/plugins/webui/plugin-manager.ts';
 import * as storagePlugin from '../src/plugins/storage-sqlite/index.ts';
-import * as memoryLedgerPlugin from '../src/plugins/memory-ledger.ts';
+import * as memorySystem from '../src/plugins/memory-system.ts';
 import * as mediaStudioPlugin from '../src/studio/media-registration.ts';
 import { createMediaVault } from '../src/runtime/media-vault.ts';
 import { createPrivacyWall } from '../src/ledger/privacy.ts';
@@ -92,7 +92,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       password: opts.password ?? 'test-pass-123',
       authDisabled: opts.authDisabled,
       trustedHosts: opts.trustedHosts,
-      reservedApiRoutes: composeStudioApiRoutes([approvalPlugin, llmRouterPlugin, memoryLedgerPlugin, mediaStudioPlugin]),
+      reservedApiRoutes: composeStudioApiRoutes([approvalPlugin, llmRouterPlugin, memorySystem, mediaStudioPlugin]),
       onListening: (p) => {
         port = p;
       },
@@ -116,35 +116,35 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     return { 'X-Kenshio-Token': token };
   }
 
-  it('mounts ledger pages and cognitive routes only for the provider fiber lifetime', async () => {
+  it('mounts cognitive routes only for the memory-system fiber lifetime', async () => {
     const { ctx, baseUrl, tempRoot } = await setupWebui();
     const headers = authHeaders(await loginAsAdmin(baseUrl, 'test-pass-123'));
     const endpoint = `${baseUrl}/api/cognitive/scopes`;
     expect((await fetch(endpoint)).status).toBe(401);
     expect((await fetch(endpoint, { headers })).status).toBe(404);
-    expect(() => ctx.webui.registerRoute('memory-ledger', 'GET', '/api/cognitive/scopes', () => ({}))).toThrow(/reserved owner/);
+    expect(() => ctx.webui.registerRoute('memory-system', 'GET', '/api/cognitive/scopes', () => ({}))).toThrow(/reserved owner/);
     const impostor = {
-      name: 'memory-ledger',
+      name: 'memory-system',
       inject: ['webui'],
       apply(child: Context) {
-        expect(() => child.webui.registerRoute('memory-ledger', 'GET', '/api/cognitive/scopes', () => ({}))).toThrow(/reserved owner/);
+        expect(() => child.webui.registerRoute('memory-system', 'GET', '/api/cognitive/scopes', () => ({}))).toThrow(/reserved owner/);
       },
     };
     await (await ctx.plugin(impostor)).dispose();
     await ctx.plugin(storagePlugin, { dataDir: path.join(tempRoot, 'data') });
-    const ledger = await ctx.plugin(memoryLedgerPlugin);
+    const memory = await ctx.plugin(memorySystem);
     expect((await fetch(endpoint, { headers })).status).toBe(200);
     const readPages = async () => (await (await fetch(`${baseUrl}/api/status`, { headers })).json()).pages;
-    expect(await readPages()).toEqual(expect.arrayContaining([expect.objectContaining({ pluginName: 'memory-ledger', group: 'cognitive' })]));
+    expect(await readPages()).not.toEqual(expect.arrayContaining([expect.objectContaining({ pluginName: 'memory-system' })]));
     for (const route of ['recall-sandbox', 'distill']) {
       const response = await fetch(`${baseUrl}/api/cognitive/${route}`, {
         method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}',
       });
-      expect(response.status).toBe(404);
+      expect(response.status).toBe(400);
     }
-    await ledger.dispose();
+    await memory.dispose();
     expect((await fetch(endpoint, { headers })).status).toBe(404);
-    expect(await readPages()).not.toEqual(expect.arrayContaining([expect.objectContaining({ pluginName: 'memory-ledger' })]));
+    expect(await readPages()).not.toEqual(expect.arrayContaining([expect.objectContaining({ pluginName: 'memory-system' })]));
   });
 
   it('mounts and removes media Studio routes and status metadata with the provider fiber', async () => {
@@ -153,7 +153,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const endpoint = `${baseUrl}/api/media/assets`;
     expect((await fetch(endpoint, { headers })).status).toBe(404);
     await ctx.plugin(storagePlugin, { dataDir: path.join(tempRoot, 'data') });
-    await ctx.plugin(memoryLedgerPlugin);
+    await ctx.plugin(memorySystem);
     const db = ctx.storage.db;
     ctx.provide('media', createMediaVault({ db, dataDir: path.join(tempRoot, 'data'), privacy: createPrivacyWall(db) }));
     const studio = await ctx.plugin(mediaStudioPlugin);

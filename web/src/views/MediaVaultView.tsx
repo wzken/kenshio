@@ -283,11 +283,12 @@ function AssetCard({ asset, active, checked, onOpen, onToggleCheck }: {
 
 export function MediaVaultView(props: {
   theme?: 'light' | 'dark';
+  memoryAvailable: boolean;
   /** 扩展页跨页跳转带入的作用域；切到「仅当前会话」并预填。 */
   initialScopeKey?: string;
   navigationSeq?: number;
 }): React.JSX.Element {
-  const scope = useScopeSelection();
+  const scope = useScopeSelection(props.memoryAvailable);
   const appliedNavigationRef = React.useRef(0);
   const [scopeMode, setScopeMode] = React.useState<ScopeMode>('session');
   React.useEffect(() => {

@@ -14,7 +14,8 @@ export type CognitiveLensId = (typeof LENSES)[number]['id'];
 
 export interface CognitiveViewProps {
   theme: 'light' | 'dark';
-  registeredViews?: readonly string[];
+  memoryAvailable: boolean;
+  proactiveAvailable: boolean;
   /** 外部跨页跳转：目标透镜。 */
   initialLens?: CognitiveLensId;
   /** 外部跨页跳转：预填作用域（仍走 PrivacyWall 校验）。 */
@@ -30,7 +31,8 @@ export interface CognitiveViewProps {
 
 export function CognitiveView({
   theme,
-  registeredViews = [],
+  memoryAvailable,
+  proactiveAvailable,
   initialLens,
   initialScopeKey,
   focusAtomId,
@@ -38,7 +40,8 @@ export function CognitiveView({
   activeLens,
   onLensChange,
 }: CognitiveViewProps): React.JSX.Element {
-  const [lens, setLens] = React.useState<CognitiveLensId>(activeLens ?? initialLens ?? 'space');
+  const [localLens, setLens] = React.useState<CognitiveLensId>(initialLens ?? 'space');
+  const lens = activeLens ?? localLens;
   const setLensWithNotify = React.useCallback(
     (next: CognitiveLensId) => {
       setLens(next);
@@ -47,21 +50,15 @@ export function CognitiveView({
     [onLensChange],
   );
 
-  React.useEffect(() => {
-    if (activeLens && activeLens !== lens) setLens(activeLens);
-    // 只跟随外壳受控值变化；内部点击由 setLensWithNotify 负责回传。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeLens]);
-
   // 作用域提升到三透镜顶层：切换透镜不再回到第一个会话。
-  const scope = useScopeSelection();
+  const scope = useScopeSelection(memoryAvailable);
+  const { setScopeKey } = scope;
   const [focus, setFocus] = React.useState<string | undefined>(focusAtomId);
   const appliedNavRef = React.useRef(0);
 
   React.useEffect(() => {
-    if (initialScopeKey) scope.setScopeKey(initialScopeKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    if (initialScopeKey) setScopeKey(initialScopeKey);
+  }, [initialScopeKey, setScopeKey]);
 
   React.useEffect(() => {
     if (navigationSeq <= 0 || navigationSeq === appliedNavRef.current) return;
@@ -101,13 +98,14 @@ export function CognitiveView({
       {lens === 'space' && (
         <SpaceLens
           theme={theme}
-          distillAvailable={registeredViews.includes('memory-distill')}
+          distillAvailable={memoryAvailable}
           scope={scope}
           {...(focus ? { focusAtomId: focus } : {})}
           onFocusApplied={() => setFocus(undefined)}
         />
       )}
-      {lens === 'wm' && <WorkingMemoryLens recallAvailable={registeredViews.includes('memory-recall')} scope={scope} onOpenAtomInSpace={openAtomInSpace} />}
+      {lens === 'wm' && <WorkingMemoryLens recallAvailable={memoryAvailable} proactiveAvailable={proactiveAvailable}
+        scope={scope} onOpenAtomInSpace={openAtomInSpace} />}
       {lens === 'flow' && <FlowLens theme={theme} scope={scope} />}
     </section>
   );

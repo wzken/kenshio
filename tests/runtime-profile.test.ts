@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context, type PluginConfigSchema } from '../src/contracts.ts';
 import { defaultFoundationProfile } from '../src/foundation-profile.ts';
 import { createKernel, type KernelOptions } from '../src/kernel.ts';
-import { defaultMemoryProfile } from '../src/memory-profile.ts';
 import type { WebuiPluginConfig } from '../src/plugins/webui/index.ts';
 import { PluginManagerServiceImpl } from '../src/plugins/webui/plugin-manager.ts';
 import { defaultRuntimeProfile, type RuntimeProfileEntry } from '../src/runtime-profile.ts';
@@ -16,8 +15,7 @@ import * as proactiveRuntime from '../src/plugins/proactive-runtime.ts';
 import * as turnRuntime from '../src/plugins/turn-runtime.ts';
 import * as jobsRuntime from '../src/plugins/jobs/index.ts';
 import * as approvalRuntime from '../src/plugins/approval/index.ts';
-import * as memoryRecall from '../src/plugins/memory-recall.ts';
-import * as memoryDistill from '../src/plugins/memory-distill.ts';
+import * as memorySystem from '../src/plugins/memory-system.ts';
 import * as userPluginLoader from '../src/plugins/user-plugin-loader.ts';
 import { createFakeLlm, groupEvent } from './engine/live-harness.ts';
 import { mountPluginProfile } from '../src/plugin-profile.ts';
@@ -273,33 +271,47 @@ describe('runtime capability profiles', () => {
     }
   });
 
-  it.each(['omitted', 'disposed'] as const)('keeps ledger routes when optional memory providers are %s', async (mode) => {
+  it('mounts and disposes the unified memory package through Runtime', async () => {
     const listening = Promise.withResolvers<number>();
-    const memoryProfile = defaultMemoryProfile().filter(({ plugin }) =>
-      mode === 'disposed' || (plugin !== memoryRecall && plugin !== memoryDistill));
-    const ctx = await boot(createRoot(), {
-      memoryProfile, webuiListen: true, webuiPort: 0, onWebuiListening: listening.resolve,
-    });
+    const root = createRoot();
+    fs.mkdirSync(path.join(root, 'data'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'data', 'plugin-configs.json'), JSON.stringify({
+      'memory-system': { config: { distillIntervalMs: 20_000 } },
+      'memory-distill': { config: { distillIntervalMs: 1000 } },
+    }));
+    const ctx = await boot(root, { webuiListen: true, webuiPort: 0, onWebuiListening: listening.resolve });
     const base = `http://127.0.0.1:${await listening.promise}`;
     const headers = await studioHeaders(base);
     const ledger = () => fetch(`${base}/api/cognitive/scopes`, { headers });
     const post = (route: string) => fetch(`${base}/api/cognitive/${route}`, {
       method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}',
     });
+    const status = async () => (await (await fetch(`${base}/api/status`, { headers })).json()) as {
+      routeOwners: string[];
+      pages: Array<{ pluginName: string }>;
+    };
+    const plugins = (await (await fetch(`${base}/api/plugins`, { headers })).json()) as {
+      plugins: Array<{ id: string; isCore: boolean }>;
+    };
+    expect(plugins.plugins.filter(({ id, isCore }) => isCore && id.startsWith('memory-'))).toMatchObject([
+      { id: 'memory-system', config: { distillIntervalMs: 20_000 }, schema: memorySystem.schema },
+    ]);
     expect((await ledger()).status).toBe(200);
-    if (mode === 'disposed') {
-      expect((await post('recall-sandbox')).status).toBe(400);
-      expect((await post('distill')).status).toBe(400);
-      const [recallFiber] = ctx.registry.get(memoryRecall)!.fibers;
-      const [distillFiber] = ctx.registry.get(memoryDistill)!.fibers;
-      await recallFiber!.dispose();
-      expect((await post('recall-sandbox')).status).toBe(404);
-      expect((await post('distill')).status).toBe(400);
-      await distillFiber!.dispose();
+    expect((await post('recall-sandbox')).status).toBe(400);
+    expect((await post('distill')).status).toBe(400);
+    const active = await status();
+    expect(active.routeOwners.filter((owner) => owner.startsWith('memory-'))).toEqual(['memory-system']);
+    expect(active.pages.some(({ pluginName }) => pluginName.startsWith('memory-'))).toBe(false);
+    const [fiber] = ctx.registry.get(memorySystem)!.fibers;
+    await fiber!.dispose();
+    for (const service of ['cognitive', 'recentHistory', 'workingMemory', 'recall', 'distiller', 'embeddingBackfill'] as const) {
+      expect(ctx.get(service)).toBeUndefined();
     }
+    expect(ctx.pipeline.listTools().some(({ plugin }) => plugin === 'memory-system')).toBe(false);
+    expect((await ledger()).status).toBe(404);
     expect((await post('recall-sandbox')).status).toBe(404);
     expect((await post('distill')).status).toBe(404);
-    expect((await ledger()).status).toBe(200);
+    expect((await status()).routeOwners).not.toContain('memory-system');
   });
 
   it('uses a custom runtime plugin’s schema and hot reload callback in Studio', async () => {
@@ -335,7 +347,7 @@ describe('runtime capability profiles', () => {
     expect(manager.getConfigFields(name, ['threshold'])).toEqual({ threshold: 2 });
   });
 
-  it.each(['storage-sqlite', 'memory-ledger', 'jobs'])('rejects a duplicate core plugin name %s before starting Runtime', async (name) => {
+  it.each(['storage-sqlite', 'memory-system', 'jobs'])('rejects a duplicate core plugin name %s before starting Runtime', async (name) => {
     const root = createRoot();
     const apply = vi.fn();
     const runtimeProfile: readonly RuntimeProfileEntry[] = [

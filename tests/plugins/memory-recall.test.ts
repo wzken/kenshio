@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context, type UnifiedMessageEvent, type RecallQuery } from '../../src/contracts.ts';
 import * as pipelinePlugin from '../../src/engine/pipeline.ts';
-import * as memoryRecall from '../../src/plugins/memory-recall.ts';
+import { installMemoryRecall } from '../../src/plugins/memory-recall.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { indexAtomFts, readVectorIndexMarker } from '../../src/ledger/indexes.ts';
 import { createFakeLlm } from '../engine/live-harness.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
 describe('memory-recall lifecycle', () => {
+  const memoryRecall = { inject: ['storage', 'cognitive', 'pipeline', 'llm'], apply: installMemoryRecall };
   const cleanups: Array<() => Promise<void>> = [];
   afterEach(async () => {
     vi.unstubAllGlobals();

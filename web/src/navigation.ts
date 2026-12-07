@@ -168,10 +168,6 @@ const LEGACY_SUB_REDIRECTS: Record<string, ResolvedRoute> = {
 
 /** 已被一级工作台吸收的内置扩展页（不再重复显示在侧边栏“扩展功能”折叠分组中） */
 const WORKSPACE_PLUGIN_ROUTES: Record<string, ResolvedRoute> = {
-  'memory-ledger': { nav: 'cognitive', subTab: 'space' },
-  'memory-distill': { nav: 'cognitive', subTab: 'space' },
-  'memory-recent': { nav: 'cognitive', subTab: 'wm' },
-  'memory-recall': { nav: 'cognitive', subTab: 'wm' },
   'ext-webchat': { nav: 'chat', subTab: 'webchat' },
   'ext-session-rules': { nav: 'config', subTab: 'access' },
   'ext-command-mgr': { nav: 'extensions', subTab: 'commands' },
@@ -181,6 +177,20 @@ const WORKSPACE_PLUGIN_ROUTES: Record<string, ResolvedRoute> = {
 };
 
 export const ABSORBED_BUILTIN_EXT_PLUGINS = new Set(Object.keys(WORKSPACE_PLUGIN_ROUTES));
+
+const COGNITIVE_ROUTE_OWNERS: Readonly<Record<string, string>> = {
+  space: 'memory-system',
+  wm: 'memory-system',
+  flow: 'turn-runtime',
+  media: 'media-studio',
+};
+
+export function cognitiveTabs(routeOwners: readonly string[]) {
+  return WORKSPACE_SUB_TABS.cognitive.filter(({ id }) => {
+    const owner = COGNITIVE_ROUTE_OWNERS[id];
+    return owner !== undefined && routeOwners.includes(owner);
+  });
+}
 
 export function resolveRoute(rawTab: string, lens?: string): ResolvedRoute {
   if (lens) {

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { cognitiveTabs, PRIMARY_NAV_ITEMS, resolveRoute } from '../../web/src/navigation.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WEB_SRC = path.join(REPO_ROOT, 'web', 'src');
@@ -11,6 +12,19 @@ function read(relPath: string): string {
 }
 
 describe('P4.5 frontend slimming', () => {
+  it('shows cognition and media tabs only for their authenticated route owners', () => {
+    const tabs = (...owners: string[]) => cognitiveTabs(owners).map(({ id }) => id);
+    expect(PRIMARY_NAV_ITEMS).toContainEqual(expect.objectContaining({ id: 'cognitive', label: '认知与媒体' }));
+    expect(tabs()).toEqual([]);
+    expect(tabs('memory-ledger', 'memory-recent', 'memory-distill', 'memory-recall')).toEqual([]);
+    expect(tabs('memory-system')).toEqual(['space', 'wm']);
+    expect(tabs('turn-runtime', 'media-studio')).toEqual(['flow', 'media']);
+    expect(tabs('memory-system', 'turn-runtime', 'media-studio')).toEqual(['space', 'wm', 'flow', 'media']);
+    for (const name of ['memory-ledger', 'memory-recent', 'memory-distill', 'memory-recall']) {
+      expect(resolveRoute(`ext:${name}`).nav).toBe('extensions');
+    }
+  });
+
   it('removes echarts from manifests and renders working-memory charts with SVG', () => {
     const pkg = JSON.parse(read('package.json')) as { dependencies?: Record<string, string> };
     const lock = read('package-lock.json');
