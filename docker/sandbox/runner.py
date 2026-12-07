@@ -191,7 +191,7 @@ def install_landlock(workspace_fd, scratch, script):
         for path in ("/usr/share/fonts", "/usr/share/fontconfig", "/usr/share/kenshio", "/usr/share/zoneinfo",
                      "/usr/share/locale", "/etc/fonts", "/var/cache/fontconfig"):
             add_path(path, read_file | read_dir, optional=True)
-        for path in ("/etc/ld.so.cache", "/etc/localtime", "/dev/urandom", "/dev/random"):
+        for path in ("/etc/ld.so.cache", "/etc/localtime", "/etc/mime.types", "/dev/urandom", "/dev/random"):
             add_path(path, read_file, optional=True)
         add_path("/dev/null", read_file | write_file | truncate)
         regular_files = read_file | read_dir | write_file | remove_dir | remove_file | make_dir | make_reg | refer | truncate
