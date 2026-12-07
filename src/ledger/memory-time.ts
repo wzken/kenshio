@@ -2,64 +2,147 @@ import type { Database } from 'better-sqlite3';
 import type { PrivacyClause } from '../contracts.ts';
 
 const DAY_MS = 86_400_000;
+const DEFAULT_TIMEZONE = 'Asia/Shanghai';
+const DEFAULT_DATE_FORMATTER = createDateFormatter(DEFAULT_TIMEZONE);
+let lastDateFormatter: { timezone: string; formatter: Intl.DateTimeFormat } | undefined;
+const WEEKDAYS = '一二三四五六日天';
+const CALENDAR_EXPRESSION = /(?<iso>(?<!\d)(?<isoYear>\d{4})-(?<isoMonth>\d{2})-(?<isoDay>\d{2})(?!\d))|(?<numbered>(?<!\d)(?:(?<year>\d{4})年)?(?<month>\d{1,2})月(?:(?<date>\d{1,2})(?:日|号)|(?<portion>初|上旬|中旬|下旬|末)|份)?)|(?<week>上(?:一|个)?|[本这下])(?:周|星期)(?<weekday>[一二三四五六日天])?|(?<monthWord>上(?:一|个)?月|本月|这个月)|(?<dayWord>前天|昨天|昨日|今天|今日|明天|后天)/gu;
+const DAY_OFFSETS: Readonly<Record<string, number>> = {
+  前天: -2, 昨天: -1, 昨日: -1, 今天: 0, 今日: 0, 明天: 1, 后天: 2,
+};
+const META = "CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END";
+const FROM = `json_extract(${META}, '$.validFrom')`;
+const UNTIL = `json_extract(${META}, '$.validUntil')`;
+const EVENT_START = `COALESCE(CASE WHEN typeof(${FROM}) IN ('integer', 'real') THEN ${FROM} END, a.created_at)`;
+const EVENT_END = `COALESCE(CASE WHEN typeof(${UNTIL}) IN ('integer', 'real') THEN ${UNTIL} END, ${EVENT_START})`;
+
+export function withoutCalendarExpression(text: string): string {
+  return text.normalize('NFKC').replace(CALENDAR_EXPRESSION, ' ');
+}
 
 export function memoryDate(at: number, timezone: string): string {
-  const parts = new Intl.DateTimeFormat('en-CA', {
+  return formatDate(dateFormatter(timezone), at);
+}
+
+export function memoryDayBounds(date: string, timezone: string): [number, number] {
+  const civil = Date.parse(`${date}T00:00:00Z`);
+  const formatter = dateFormatter(timezone);
+  return [localDayStart(civil, formatter), localDayStart(civil + DAY_MS, formatter)];
+}
+
+function createDateFormatter(timezone: string): Intl.DateTimeFormat {
+  return new Intl.DateTimeFormat('en-CA', {
     timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(at);
-  const value = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value;
-  return `${value('year')}-${value('month')}-${value('day')}`;
+  });
 }
 
-function localMidnight(civil: number, timezone: string): number {
-  const clock = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, timeZoneName: 'longOffset' });
-  const offsetAt = (at: number) => {
-    const zone = clock.formatToParts(at).find((part) => part.type === 'timeZoneName')?.value;
-    const match = /^GMT([+-])(\d\d):(\d\d)$/.exec(zone ?? '');
-    return match ? (match[1] === '-' ? -1 : 1) * (Number(match[2]) * 60 + Number(match[3])) * 60_000 : 0;
-  };
-  return civil - offsetAt(civil - offsetAt(civil));
-}
+function dateFormatter(timezone?: string): Intl.DateTimeFormat {
+  const normalized = timezone?.trim() || DEFAULT_TIMEZONE;
+  if (normalized === DEFAULT_TIMEZONE) return DEFAULT_DATE_FORMATTER;
+  if (lastDateFormatter?.timezone === normalized) return lastDateFormatter.formatter;
 
-function calendarRange(text: string, now: number, timezone: string): [number, number] | undefined {
-  const week = /上(?:一)?周|本周|这周|上(?:一)?星期|这星期/.exec(text)?.[0];
-  const month = /上(?:一|个)?月|本月|这个月/.exec(text)?.[0];
-  const numbered = /(?<!\d)(?:(\d{4})年)?(1[0-2]|0?[1-9])月(初|上旬|中旬|下旬|末)?/.exec(text);
-  const day = /昨天|昨日|今天|今日|前天/.exec(text)?.[0];
-  if (!week && !month && !numbered && !day) return undefined;
-  const today = new Date(`${memoryDate(now, timezone)}T00:00:00Z`);
-  if (week) {
-    const start = today.getTime() - ((today.getUTCDay() + 6) % 7 + (week.startsWith('上') ? 7 : 0)) * DAY_MS;
-    return [start, start + 7 * DAY_MS];
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = createDateFormatter(normalized);
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    formatter = DEFAULT_DATE_FORMATTER;
   }
-  if (month || numbered) {
-    const year = numbered?.[1] ? Number(numbered[1]) : today.getUTCFullYear();
-    const index = numbered ? Number(numbered[2]) - 1 : today.getUTCMonth() - (month?.startsWith('上') ? 1 : 0);
-    const portion = numbered?.[3];
+  lastDateFormatter = { timezone: normalized, formatter };
+  return formatter;
+}
+
+function formatDate(formatter: Intl.DateTimeFormat, at: number): string {
+  const parts = formatter.formatToParts(at);
+  const value = (type: Intl.DateTimeFormatPartTypes) => parts.find((part) => part.type === type)?.value;
+  return `${value('year')?.padStart(4, '0')}-${value('month')}-${value('day')}`;
+}
+
+function localDayStart(civil: number, formatter: Intl.DateTimeFormat): number {
+  const date = new Date(civil).toISOString().slice(0, 10);
+  let before = civil - DAY_MS;
+  let after = civil + DAY_MS;
+  // The calendar day can begin after 00:00 when the zone advances its clocks at midnight.
+  while (after - before > 1) {
+    const midpoint = before + Math.floor((after - before) / 2);
+    if (formatDate(formatter, midpoint) < date) before = midpoint;
+    else after = midpoint;
+  }
+  return after;
+}
+
+function calendarRange(parts: Record<string, string | undefined>, today: Date): [number, number] | undefined {
+  if (parts.week) {
+    const weekOffset = parts.week.startsWith('上') ? -7 : parts.week === '下' ? 7 : 0;
+    const weekdayOffset = parts.weekday ? Math.min(6, WEEKDAYS.indexOf(parts.weekday)) : 0;
+    const start = today.getTime() + (weekOffset - (today.getUTCDay() + 6) % 7 + weekdayOffset) * DAY_MS;
+    return [start, start + (parts.weekday ? 1 : 7) * DAY_MS];
+  }
+  if (parts.iso || parts.numbered || parts.monthWord) {
+    const year = Number(parts.isoYear ?? parts.year ?? today.getUTCFullYear());
+    const numberedMonth = parts.isoMonth ?? parts.month;
+    const index = numberedMonth ? Number(numberedMonth) - 1
+      : today.getUTCMonth() - (parts.monthWord?.startsWith('上') ? 1 : 0);
+    if (numberedMonth && (index < 0 || index > 11)) return undefined;
+    const date = parts.isoDay ?? parts.date;
+    if (date !== undefined) {
+      const start = Date.UTC(year, index, Number(date));
+      const civilDate = new Date(start);
+      if (civilDate.getUTCFullYear() !== year || civilDate.getUTCMonth() !== index) return undefined;
+      return [start, start + DAY_MS];
+    }
+    const { portion } = parts;
     const startDay = portion === '中旬' ? 11 : portion === '下旬' || portion === '末' ? 21 : 1;
     const end = portion === '初' || portion === '上旬' ? Date.UTC(year, index, 11)
       : portion === '中旬' ? Date.UTC(year, index, 21) : Date.UTC(year, index + 1, 1);
     return [Date.UTC(year, index, startDay), end];
   }
-  if (!day) return undefined;
-  const start = today.getTime() - (day === '前天' ? 2 : day === '昨天' || day === '昨日' ? 1 : 0) * DAY_MS;
+  if (!parts.dayWord) return undefined;
+  const start = today.getTime() + DAY_OFFSETS[parts.dayWord]! * DAY_MS;
   return [start, start + DAY_MS];
 }
 
+export function calendarRecallClause(text: string, now: number, timezone: string | undefined): PrivacyClause | undefined {
+  const normalized = text.normalize('NFKC');
+  const matches = [...normalized.matchAll(CALENDAR_EXPRESSION)];
+  if (matches.length === 0) return undefined;
+  const formatter = dateFormatter(timezone);
+  const date = formatDate(formatter, now);
+  const today = new Date(`${date}T00:00:00Z`);
+  const intervals: Array<[number, number]> = [];
+  for (const [index, match] of matches.entries()) {
+    const range = calendarRange(match.groups!, today);
+    if (!range) return { sql: '0 = 1', params: [] };
+    const previous = matches[index - 1];
+    const connector = previous && normalized.slice(previous.index + previous[0].length, match.index).replace(/\s/g, '');
+    if (connector && /^(?:到|至|[-~—])$/u.test(connector)) {
+      const interval = intervals.at(-1)!;
+      if (range[0] < interval[0]) return { sql: '0 = 1', params: [] };
+      interval[1] = Math.max(interval[1], range[1]);
+    } else {
+      if (previous && !/^(?:和|与|及|以及|或|、|,)$/u.test(connector ?? '')) return { sql: '0 = 1', params: [] };
+      intervals.push(range);
+    }
+  }
+  const bounds = intervals.map(([start, end]) => [localDayStart(start, formatter), localDayStart(end, formatter)]);
+  if (bounds.length === 1) {
+    const [start, end] = bounds[0]!;
+    return { sql: `${EVENT_START} < ? AND ${EVENT_END} >= ?`, params: [end, start] };
+  }
+  return {
+    sql: `EXISTS (SELECT 1 FROM json_each(?) period
+      WHERE ${EVENT_START} < json_extract(period.value, '$[1]') AND ${EVENT_END} >= json_extract(period.value, '$[0]'))`,
+    params: [JSON.stringify(bounds)],
+  };
+}
+
 export function timeCandidateSeqs(
-  db: Database, clause: PrivacyClause, text: string, now: number, timezone: string, limit: number,
-): number[] | undefined {
-  const range = calendarRange(text, now, timezone);
-  if (!range) return undefined;
-  const [start, end] = range.map((civil) => localMidnight(civil, timezone));
-  const meta = "CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END";
-  const from = `json_extract(${meta}, '$.validFrom')`;
-  const until = `json_extract(${meta}, '$.validUntil')`;
+  db: Database, clause: PrivacyClause, calendar: PrivacyClause, limit: number, topicalSeqs?: readonly number[],
+): number[] {
+  if (topicalSeqs?.length === 0) return [];
   return db.prepare<unknown[], { seq: number }>(
-    `SELECT a.seq FROM atoms a WHERE a.kind = 'claim' AND a.is_active = 1 AND ${clause.sql}
-     AND COALESCE(CASE WHEN typeof(${from}) IN ('integer', 'real') THEN ${from} END, a.created_at) < ?
-     AND COALESCE(CASE WHEN typeof(${until}) IN ('integer', 'real') THEN ${until} END,
-       CASE WHEN typeof(${from}) IN ('integer', 'real') THEN ${from} END, a.created_at) >= ?
-     ORDER BY json_extract(${meta}, '$.category') IS 'episode' DESC, COALESCE(${from}, a.created_at) DESC, a.seq DESC LIMIT ?`,
-  ).all(...clause.params, end, start, limit).map((row) => row.seq);
+    `SELECT a.seq FROM atoms a WHERE a.kind = 'claim' AND a.is_active = 1 AND (${clause.sql}) AND (${calendar.sql})
+     ${topicalSeqs ? 'AND a.seq IN (SELECT value FROM json_each(?))' : ''}
+     ORDER BY json_extract(${META}, '$.category') IS 'episode' DESC, ${EVENT_START} DESC, a.seq DESC LIMIT ?`,
+  ).all(...clause.params, ...calendar.params, ...(topicalSeqs ? [JSON.stringify(topicalSeqs)] : []), limit).map((row) => row.seq);
 }

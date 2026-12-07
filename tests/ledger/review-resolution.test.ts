@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ScopeKey } from '../../src/contracts.ts';
 import { createRecallService } from '../../src/ledger/recall.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
+import { eligibleReviewEvidenceSql } from '../../src/ledger/review-evidence.ts';
 import { writeUntrustedClaim } from '../../src/ledger/review-resolution.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { persistedClaimTrustRank, sourceTrustRank } from '../../src/ledger/source-trust.ts';
@@ -14,6 +15,30 @@ import { openVectorLedgerDb, insertVector } from '../ledger/ledger-test-utils.ts
 const scopeKey: ScopeKey = 'qq:group:100';
 const visibility = 'group_shared' as const;
 const viewer = { scopeKey, chatType: 'group', network: 'qq' } as const;
+
+it('releases episode evidence only after all same-partition disputes permit it', () => {
+  const { db } = setup();
+  try {
+    const ledger = createCognitiveLedger(db);
+    const source = ledger.appendUtterance({ scopeKey, visibility, content: '观测到了彗星' });
+    const episode = ledger.appendClaim({ scopeKey, visibility, subjectKey: 'episode:2026-12-07', content: '观星记录', sourceAtomIds: [source.id] });
+    const queue = (key: string, partition: ScopeKey = scopeKey) => enqueueMemoryReview(db, { scopeKey: partition, visibility,
+      dedupeKey: key, kind: 'trust_conflict', payload: { proposedSourceIds: [source.id] } });
+    const eligible = db.prepare(`SELECT a.id FROM atoms a WHERE a.id IN (?, ?) AND ${eligibleReviewEvidenceSql('a')} ORDER BY a.seq`).pluck();
+    const ids = () => eligible.all(source.id, episode.id);
+    queue('foreign', 'qq:group:200');
+    expect(ids()).toEqual([source.id, episode.id]);
+    const first = queue('first');
+    const second = queue('second');
+    const setStatus = db.prepare('UPDATE memory_review_queue SET status = ? WHERE id = ?');
+    setStatus.run('approved', first.id);
+    expect(ids()).toEqual([]);
+    setStatus.run('stale', second.id);
+    expect(ids()).toEqual([]);
+    setStatus.run('approved', second.id);
+    expect(ids()).toEqual([source.id, episode.id]);
+  } finally { db.close(); }
+});
 
 function setup() {
   const db = openVectorLedgerDb();
@@ -93,6 +118,108 @@ describe('memory review and batch rollback', () => {
       const forget = await api.handle({ method: 'POST', path: `/api/cognitive/claims/${edited.id}/forget`, body: { scopeKey } });
       expect(forget.status).toBe(200);
       expect(ledger.getAtom(edited.id)?.isActive).toBe(false);
+    } finally { db.close(); }
+  });
+
+  it('collects repeated conflict evidence and preserves rejection when equivalent text arrives again', async () => {
+    const { db, ledger, api, resolve } = setup();
+    try {
+      const subjectKey = 'user:u1:coffee';
+      ledger.appendClaim({ scopeKey, visibility, subjectKey, content: 'Alice drinks plain coffee', meta: { sourceTrust: 'inbound_group' } });
+      const propose = (id: string, content: string) => {
+        const source = ledger.appendUtterance({ id, scopeKey, visibility, content, authorId: 'u2', meta: { origin: 'inbound' } });
+        indexAtomFts(db, source);
+        return writeUntrustedClaim(db, { scopeKey, visibility, subjectKey, content, sourceAtomIds: [id] }, 'append');
+      };
+      const first = propose('first-report', 'Alice drinks tangerine coffee');
+      if (!first || !('reviewId' in first)) throw new Error('expected a trust review');
+      const { reviewId } = first;
+      expect(propose('second-report', 'alice drinks  tangerine coffee')).toEqual(first);
+      const list = (status: string) => api.handle({ method: 'GET', path: '/api/cognitive/reviews', query: { scopeKey, status } });
+      expect((await list('pending')).body).toMatchObject({ reviews: [{ id: reviewId, proposedEvidence: [{ id: 'first-report' }, { id: 'second-report' }] }] });
+      const recall = createRecallService(db);
+      const query = { scopeKey, viewer, text: 'tangerine coffee', automatic: { inboundAtomIds: [] } };
+      expect(recall.recall(query).hits.map(({ atomId }) => atomId)).not.toContain('second-report');
+
+      expect((await resolve(reviewId, 'reject')).status).toBe(200);
+      expect(propose('third-report', 'ALICE drinks tangerine coffee')).toBeUndefined();
+      expect((await list('pending')).body).toMatchObject({ reviews: [] });
+      expect((await list('rejected')).body).toMatchObject({ reviews: [{ id: reviewId,
+        proposedEvidence: [{ id: 'first-report' }, { id: 'second-report' }, { id: 'third-report' }],
+      }] });
+      expect(recall.recall(query).hits.map(({ atomId }) => atomId)).not.toContain('third-report');
+      expect(recall.recall({ scopeKey, viewer, text: query.text }).hits.map(({ atomId }) => atomId)).toContain('third-report');
+    } finally { db.close(); }
+  });
+
+  it('replaces only the explicit target and lets an approved ambiguous append preserve existing facts', async () => {
+    const { db, ledger, api, resolve } = setup();
+    try {
+      const subjectKey = 'user:u1:coffee';
+      const fact = (id: string, content: string) => ledger.appendClaim({ id, scopeKey, visibility, subjectKey, content, meta: { sourceTrust: 'inbound_group' } });
+      const flavour = fact('flavour', 'Morning coffee with hazelnut');
+      const time = fact('time', 'Coffee at six each morning');
+      const explicit = { scopeKey, visibility, subjectKey, content: 'Morning coffee with chocolate', targetAtomId: flavour.id };
+      expect(() => writeUntrustedClaim(db, { ...explicit, targetAtomId: 'missing' }, 'supersede')).toThrow('target not found');
+      const proposed = writeUntrustedClaim(db, explicit, 'supersede');
+      if (!proposed || !('reviewId' in proposed)) throw new Error('expected an explicit trust review');
+      const pending = await api.handle({ method: 'GET', path: '/api/cognitive/reviews', query: { scopeKey } });
+      expect(pending.body).toMatchObject({ reviews: [{
+        independentAddition: false, previous: [{ id: flavour.id, willReplace: true }],
+      }] });
+      expect((await resolve(proposed.reviewId, 'approve')).status).toBe(200);
+      expect(ledger.getAtom(flavour.id)?.isActive).toBe(false);
+      expect(ledger.getAtom(time.id)?.isActive).toBe(true);
+
+      const ambiguous = writeUntrustedClaim(db, { scopeKey, visibility, subjectKey, content: 'Coffee mug is green' }, 'append');
+      if (!ambiguous || !('reviewId' in ambiguous)) throw new Error('expected an ambiguous trust review');
+      expect((await api.handle({ method: 'GET', path: '/api/cognitive/reviews', query: { scopeKey } })).body).toMatchObject({
+        reviews: [{ id: ambiguous.reviewId, independentAddition: true, previous: [
+          { content: explicit.content, willReplace: false }, { id: time.id, willReplace: false },
+        ] }],
+      });
+      expect((await resolve(ambiguous.reviewId, 'approve')).status).toBe(200);
+      expect(db.prepare("SELECT dst_id FROM links WHERE relation = 'SUPERSEDES'").all()).toEqual([{ dst_id: flavour.id }]);
+      expect(db.prepare("SELECT content FROM atoms WHERE kind = 'claim' AND is_active = 1 ORDER BY seq").pluck().all())
+        .toEqual(['Coffee at six each morning', 'Morning coffee with chocolate', 'Coffee mug is green']);
+    } finally { db.close(); }
+  });
+
+  it('reviews conflicts across lifetimes and approves only exact-lifetime replacements', async () => {
+    const { db, ledger, api, resolve } = setup();
+    try {
+      const subjectKey = 'user:u1:coffee';
+      const expiresAt = Date.now() + 60_000;
+      const stable = ledger.appendClaim({ scopeKey, visibility, subjectKey, content: 'Usually drinks plain coffee', meta: { sourceTrust: 'inbound_group' } });
+      const temporary = { scopeKey, visibility, subjectKey, expiresAt };
+      const independent = writeUntrustedClaim(db, { ...temporary, content: 'Coffee machine is out today' }, 'append');
+      if (!independent || !('reviewId' in independent)) throw new Error('expected a conflict despite different lifetimes');
+      expect(db.prepare("SELECT id FROM atoms WHERE content = 'Coffee machine is out today'").get()).toBeUndefined();
+      expect((await resolve(independent.reviewId, 'approve')).status).toBe(200);
+      expect(ledger.getAtom(stable.id)?.isActive).toBe(true);
+      expect(db.prepare("SELECT expires_at FROM atoms WHERE content = 'Coffee machine is out today' AND is_active = 1").pluck().get()).toBe(expiresAt);
+      const shifted = writeUntrustedClaim(db, { ...temporary, expiresAt: expiresAt + 1, content: 'Coffee machine is working today' }, 'append');
+      if (!shifted || !('reviewId' in shifted)) throw new Error('changing lifetime by 1 ms must not bypass review');
+      expect(db.prepare("SELECT id FROM atoms WHERE content = 'Coffee machine is working today'").get()).toBeUndefined();
+      const sameLifetime = writeUntrustedClaim(db, { ...temporary, content: 'Coffee machine repair rescheduled' }, 'append');
+      if (!sameLifetime || !('reviewId' in sameLifetime)) throw new Error('expected a mixed trust review');
+      expect((await api.handle({ method: 'GET', path: '/api/cognitive/reviews', query: { scopeKey } })).body).toMatchObject({
+        reviews: expect.arrayContaining([expect.objectContaining({
+          id: sameLifetime.reviewId, independentAddition: false, previous: [
+            expect.objectContaining({ content: 'Coffee machine is out today', willReplace: true }),
+            { id: stable.id, content: stable.content, willReplace: false },
+          ],
+        })]),
+      });
+      const trusted = ledger.appendClaim({ ...temporary, content: 'Coffee machine will be fixed by noon', meta: { sourceTrust: 'inbound_group' } });
+      expect(() => writeUntrustedClaim(db, { ...temporary, content: 'Wrong lifetime', targetAtomId: stable.id }, 'supersede')).toThrow('expiry mismatch');
+      const proposed = writeUntrustedClaim(db, { ...temporary, content: 'Coffee machine will be fixed by five', targetAtomId: trusted.id }, 'supersede');
+      if (!proposed || !('reviewId' in proposed)) throw new Error('expected a temporary trust review');
+      expect((await resolve(proposed.reviewId, 'approve')).status).toBe(200);
+      expect(ledger.getAtom(stable.id)?.isActive).toBe(true);
+      expect(ledger.getAtom(trusted.id)?.isActive).toBe(false);
+      expect(db.prepare("SELECT is_active, expires_at FROM atoms WHERE content = 'Coffee machine will be fixed by five'").get())
+        .toEqual({ is_active: 1, expires_at: expiresAt });
     } finally { db.close(); }
   });
 

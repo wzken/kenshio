@@ -176,11 +176,21 @@ describe('LIVE v2 主线闭环', () => {
     expect(relevant).toContain('我常去五台山练习天文摄影');
     expect(relevant).toContain('我的新爱好是斑点陶器');
     expect(relevant).not.toContain('我的新爱好是编织');
+    h.access.runOnce();
+    const accessCounts = () => h.db.prepare<[string], { id: string; access_count: number }>(
+      "SELECT id, access_count FROM atoms WHERE scope_key = ? AND kind = 'claim'",
+    ).all(`persona:${persona.id}`);
+    expect(accessCounts()).toHaveLength(5);
+    for (const row of accessCounts()) expect(row.access_count).toBe(relevant.includes(row.id) ? 1 : 0);
     h.llm.controller.failEmbed = true;
     await h.send(privateEvent({ text: '聊聊天文摄影', messageId: 'persona-fallback' }));
     const fallback = String(h.llm.calls.at(-1)?.messages.at(-1)?.content);
     expect(fallback).toContain('我的新爱好是编织');
     expect(fallback).not.toContain('我常去五台山练习天文摄影');
+    h.access.runOnce();
+    for (const row of accessCounts()) {
+      expect(row.access_count).toBe(Number(relevant.includes(row.id)) + Number(fallback.includes(row.id)));
+    }
   });
 
   it('LIVE-01d: 分段回复透传 segmentDelaysMs，标点保留且代码块不被拆散', async () => {

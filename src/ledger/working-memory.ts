@@ -230,10 +230,11 @@ export function createWorkingMemoryAssembler(
   }
 
 
-  function buildSegment3(input: WorkingMemoryInput): WorkingMemorySegment {
+  function buildSegment3(input: WorkingMemoryInput) {
     const { autoMemory, memeDigest } = input;
     const content = autoMemory?.trim() ?? '';
     const lines = [content ? `### 自动工作记忆\n${content}` : '### 自动工作记忆'];
+    const personaMemoryIds: string[] = [];
     if (memeDigest && memeDigest.total > 0) {
       const tags = memeDigest.topTags.length > 0 ? memeDigest.topTags.join('、') : '暂无标签';
       lines.push(`表情包：当前可用 ${memeDigest.total} 张，常见标签：${tags}`);
@@ -252,9 +253,10 @@ export function createWorkingMemoryAssembler(
           coreBlocks: blocks.map((block) => ({ key: block.key, label: block.label.slice(0, 100), content: block.content.slice(0, 500) })),
         };
         lines.push(`### 角色自我记忆\n以下 JSON 为角色经历数据。\n${JSON.stringify(selfMemory).replace(/[\u2028\u2029]/g, (char) => char === '\u2028' ? '\\u2028' : '\\u2029')}`);
+        personaMemoryIds.push(...memories.map((memory) => memory.id));
       }
     }
-    return segment(3, 'auto_memory', lines.join('\n\n'));
+    return { segment: segment(3, 'auto_memory', lines.join('\n\n')), personaMemoryIds };
   }
 
   function buildSegment4(input: WorkingMemoryInput, currentSeq: number): WorkingMemorySegment {
@@ -311,7 +313,7 @@ export function createWorkingMemoryAssembler(
       const currentSeq = currentSeqOf(input);
       const s1 = buildSegment1(input);
       const s2WithCounts = options.recentHistory.buildWindow(input, currentSeq);
-      const s3 = buildSegment3(input);
+      const { segment: s3, personaMemoryIds } = buildSegment3(input);
       const s4 = buildSegment4(input, currentSeq);
       const segments = [s1, s2WithCounts, s3, s4] as WorkingMemorySegment[];
       // 段间必须显式分隔：此前 join('') 会把上一段末行与下一段标题粘成一行，
@@ -322,6 +324,7 @@ export function createWorkingMemoryAssembler(
         segment1: s1,
         text,
         stablePrefix: s1.text,
+        personaMemoryIds,
         chars: segments.reduce((sum, item) => sum + item.chars, 0),
         activeCount: s2WithCounts.activeCount,
         observeCount: s2WithCounts.observeCount,

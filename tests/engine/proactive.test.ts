@@ -330,6 +330,24 @@ describe('PROACT-2.0 调度器', () => {
     expect(deliver).toHaveBeenCalledTimes(1);
   });
 
+  it('records each reminder attempt when an explicitly failed delivery succeeds on retry', async () => {
+    let now = NOW;
+    const { db, scheduler, deliver } = setup(true, {}, { now: () => now });
+    createCognitiveLedger(db).appendClaim({ id: 'exam', scopeKey: SCOPE, visibility: 'group_shared', subjectKey: 'exam',
+      content: '周五答辩', createdAt: NOW - 1000, expiresAt: NOW + 10 * MINUTE, meta: { openLoop: { status: 'open', dueAt: NOW } } });
+    enqueueOpenLoopFollowup(db, 'exam', NOW, NOW - 1000);
+    deliver.mockResolvedValueOnce(receipt(false, SCOPE));
+    await scheduler.tick(now);
+    now += MINUTE;
+    await scheduler.tick(now);
+    await scheduler.tick(now);
+    expect(deliver).toHaveBeenCalledTimes(2);
+    expect(db.prepare('SELECT idempotency_key, status FROM effect_outbox').all())
+      .toEqual([{ idempotency_key: 'proactive:openloop:exam', status: 'delivered' }]);
+    expect(db.prepare("SELECT outcome FROM turn_traces WHERE route = 'pulse' ORDER BY rowid").pluck().all())
+      .toEqual(['failed', 'committed']);
+  });
+
   it('defers inactive persona directives and tags generated replies with the active brain', async () => {
     const { db, deliver, scheduler, submitted } = setup();
     const personas = createCognitiveLedger(db).personas;

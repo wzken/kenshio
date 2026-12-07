@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Database } from 'better-sqlite3';
 import type { PrivacyViewer, RecallPath } from '../../src/contracts.ts';
-import { createRecallService } from '../../src/ledger/recall.ts';
+import { createRecallService, packRecallHits } from '../../src/ledger/recall.ts';
 import { createPrivacyWall } from '../../src/ledger/privacy.ts';
 import { indexAtomFts } from '../../src/ledger/indexes.ts';
 import { insertVector, openVectorLedgerDb, seedAtom } from './ledger-test-utils.ts';
@@ -33,6 +33,24 @@ function privateViewer(uid = 'u1'): PrivacyViewer {
 function pathNames(): RecallPath[] {
   return ['fts', 'hot', 'cold', 'graph', 'alias'];
 }
+
+it('packs only complete atom references with visible text at the minimum budget', () => {
+  const direct = { atomId: 'direct', seq: 42, content: '🔭 telescope', scopeKey: SCOPE, visibility: 'group_shared', paths: ['fts'], score: 1 } as const;
+  const graph = { ...direct, atomId: 'graph', seq: 7, content: '镜头', paths: ['graph'], graphStrength: 1 } as const;
+  expect(packRecallHits([direct, graph], 6, 6, graph)).toMatchObject({ hits: [graph], text: '[7] 镜头' });
+  expect(packRecallHits([direct, graph], 6, 7, graph)).toMatchObject({ hits: [direct], text: '[42] 🔭' });
+  expect(packRecallHits([direct, graph], 6, 13, graph)).toMatchObject({ hits: [direct, graph], text: '[42] 🔭\n[7] 镜' });
+  expect(packRecallHits([direct], 6, 6)).toEqual({ hits: [], text: '', truncated: true });
+});
+
+it('ignores leading whitespace when packing recall lines and skips empty hits', () => {
+  const direct = { atomId: 'direct', seq: 1, content: '\n\n望远镜', scopeKey: SCOPE, visibility: 'group_shared', paths: ['fts'], score: 1 } as const;
+  const blank = { ...direct, seq: 2, atomId: 'blank', content: '\n \t', enrichedText: '\r\n' };
+  const graph = { ...direct, seq: 3, atomId: 'graph', content: '\n \t', enrichedText: '\n 备用镜头', paths: ['graph'], graphStrength: 1 } as const;
+  expect(packRecallHits([blank, direct, graph], 6, 11, graph)).toEqual({
+    hits: [direct, graph], text: '[1] 望\n[3] 备', truncated: true,
+  });
+});
 
 describe('WM-03 本地四路同源召回', () => {
   const cleanups: Array<() => void> = [];

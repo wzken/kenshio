@@ -55,7 +55,8 @@ export interface StudioMemoryReview {
   id: string;
   kind: 'cross_subject_merge' | 'trust_conflict' | 'core_block_proposal';
   content: string;
-  previous: Array<{ id: string; content: string }>;
+  previous: Array<{ id: string; content: string; willReplace: boolean }>;
+  independentAddition?: boolean;
   evidence: Array<{ id: string; content: string }>;
   proposedEvidence: Array<{ id: string; content: string }>;
 }

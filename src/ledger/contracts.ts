@@ -568,6 +568,8 @@ export interface Segment4PromptOptions {
  */
 export interface WorkingMemoryFrame {
   segments: readonly WorkingMemorySegment[];
+  /** Persona experience claims actually included in Segment 3. */
+  personaMemoryIds: readonly string[];
   /** Segment 1 的独立边界（M3 直接在此打缓存断点，不需要再解析整帧）。 */
   segment1: WorkingMemorySegment;
   text: string;

@@ -40,18 +40,32 @@ function reviewFromRow({ payloadJson, evidenceJson, ...row }: ReviewRow): Memory
   return { ...row, payload: memoryMeta(payloadJson), evidence };
 }
 
-export function enqueueMemoryReview(db: Database, input: ReviewInput, now = Date.now()): MemoryReview {
+export function enqueueMemoryReview(db: Database, input: ReviewInput, now = Date.now(), options?: { reuseRejected?: boolean }): MemoryReview {
   return db.transaction(() => {
-    db.prepare(`INSERT INTO memory_review_queue
+    const find = db.prepare<unknown[], ReviewRow>(`SELECT ${REVIEW_COLUMNS} FROM memory_review_queue
+      WHERE scope_key = ? AND persona_id IS ? AND kind = ? AND dedupe_key = ? AND status = ?
+      ORDER BY resolved_at DESC, created_at DESC LIMIT 1`);
+    const key = [input.scopeKey, input.personaId ?? null, input.kind, input.dedupeKey];
+    const existing = find.get(...key, 'pending') ?? (options?.reuseRejected ? find.get(...key, 'rejected') : undefined);
+    if (existing) {
+      const review = reviewFromRow(existing);
+      if (input.kind === 'trust_conflict' && Array.isArray(input.payload.proposedSourceIds)) {
+        const previousIds = Array.isArray(review.payload.proposedSourceIds) ? review.payload.proposedSourceIds : [];
+        const proposedSourceIds = [...new Set([...previousIds, ...input.payload.proposedSourceIds])];
+        if (proposedSourceIds.length > previousIds.length) {
+          review.payload.proposedSourceIds = proposedSourceIds;
+          db.prepare('UPDATE memory_review_queue SET payload_json = ? WHERE id = ?').run(JSON.stringify(review.payload), review.id);
+        }
+      }
+      return review;
+    }
+    const row = db.prepare<unknown[], ReviewRow>(`INSERT INTO memory_review_queue
       (id, kind, scope_key, persona_id, visibility, dedupe_key, payload_json, evidence_json, expected_revision, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`)
-      .run(randomUUID(), input.kind, input.scopeKey, input.personaId ?? null, input.visibility, input.dedupeKey,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${REVIEW_COLUMNS}`)
+      .get(randomUUID(), input.kind, input.scopeKey, input.personaId ?? null, input.visibility, input.dedupeKey,
         JSON.stringify(input.payload), JSON.stringify([...new Set(input.evidence ?? [])]), input.expectedRevision ?? null, now);
-    const row = db.prepare(`SELECT ${REVIEW_COLUMNS} FROM memory_review_queue
-      WHERE scope_key = ? AND persona_id IS ? AND kind = ? AND dedupe_key = ? AND status = 'pending'`)
-      .get(input.scopeKey, input.personaId ?? null, input.kind, input.dedupeKey) as ReviewRow;
-    return reviewFromRow(row);
-  })();
+    return reviewFromRow(row!);
+  }).immediate();
 }
 
 function readClause(db: Database, caller: PrivacyViewer, personaId: string | null, alias?: string) {

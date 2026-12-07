@@ -210,32 +210,22 @@ export function extractClaimAnchors(content: string, anchors?: readonly string[]
   return out;
 }
 
-function findSupersedeTarget(
-  db: Database,
-  input: SupersedeInput,
-  anchors: readonly string[],
-  now: number,
-  allowCrossSubject = false,
-): AtomRow | undefined {
-  if (input.targetAtomId !== undefined) {
-    const row = getAtomRow(db, input.targetAtomId);
-    if (!row) throw new Error(`SUPERSEDES target not found: ${input.targetAtomId}`);
-    if (row.kind !== 'claim') throw new Error(`SUPERSEDES target must be a claim: ${input.targetAtomId}`);
-    if (row.scope_key !== input.scopeKey || row.visibility !== input.visibility) {
-      throw new Error(`SUPERSEDES target scope/visibility mismatch: ${input.targetAtomId}`);
-    }
-    if (row.persona_id !== (input.personaId ?? null)) {
-      throw new Error(`SUPERSEDES target persona mismatch: ${input.targetAtomId}`);
-    }
-    if (row.subject_key !== input.subjectKey && !allowCrossSubject) {
-      throw new Error(`SUPERSEDES target subject mismatch: ${input.targetAtomId}`);
-    }
-    if (row.is_active !== 1) throw new Error(`SUPERSEDES target is inactive: ${input.targetAtomId}`);
-    if (row.expires_at !== null && row.expires_at <= now) throw new Error(`SUPERSEDES target is expired: ${input.targetAtomId}`);
-    if (row.expires_at !== (input.expiresAt ?? null)) throw new Error('SUPERSEDES target expiry mismatch');
-    return row;
+export function explicitSupersedeTarget(db: Database, input: SupersedeInput, id: string, now: number, allowCrossSubject = false): AtomRow {
+  const row = getAtomRow(db, id);
+  if (!row) throw new Error(`SUPERSEDES target not found: ${id}`);
+  if (row.kind !== 'claim') throw new Error(`SUPERSEDES target must be a claim: ${id}`);
+  if (row.scope_key !== input.scopeKey || row.visibility !== input.visibility) {
+    throw new Error(`SUPERSEDES target scope/visibility mismatch: ${id}`);
   }
+  if (row.persona_id !== (input.personaId ?? null)) throw new Error(`SUPERSEDES target persona mismatch: ${id}`);
+  if (row.subject_key !== input.subjectKey && !allowCrossSubject) throw new Error(`SUPERSEDES target subject mismatch: ${id}`);
+  if (row.is_active !== 1) throw new Error(`SUPERSEDES target is inactive: ${id}`);
+  if (row.expires_at !== null && row.expires_at <= now) throw new Error(`SUPERSEDES target is expired: ${id}`);
+  if (row.expires_at !== (input.expiresAt ?? null)) throw new Error('SUPERSEDES target expiry mismatch');
+  return row;
+}
 
+function findSupersedeTarget(db: Database, input: SupersedeInput, anchors: readonly string[], now: number): AtomRow | undefined {
   const subjects = subjectTokens(input.subjectKey);
   const wanted = meaningfulAnchors(anchors, input.subjectKey);
   if (wanted.length === 0) return undefined;
@@ -334,11 +324,10 @@ export function applySupersede(db: Database, input: SupersedeInput, options: Sup
         throw new Error('Cross-subject SUPERSEDES requires the matching pending review');
       }
     }
-    const targets = input.targetAtomIds === undefined
-      ? options.match === 'explicit' && !input.targetAtomId
-        ? []
-        : [findSupersedeTarget(db, input, anchors, createdAt)].filter((target): target is AtomRow => target !== undefined)
-      : input.targetAtomIds.map((targetAtomId) => findSupersedeTarget(db, { ...input, targetAtomId }, anchors, createdAt, options.allowCrossSubject)!);
+    const explicitIds = input.targetAtomIds ?? (input.targetAtomId === undefined ? undefined : [input.targetAtomId]);
+    const targets = explicitIds
+      ? explicitIds.map((id) => explicitSupersedeTarget(db, input, id, createdAt, options.allowCrossSubject))
+      : options.match === 'explicit' ? [] : [findSupersedeTarget(db, input, anchors, createdAt)].filter((target) => target !== undefined);
     if (sourceTrustRank(input.meta?.sourceTrust) <= 2 && targets.some((target) => persistedClaimTrustRank(memoryMeta(target.meta)) >= 3)) {
       throw new Error('Higher-trust claim requires memory review');
     }

@@ -125,19 +125,21 @@ describe('memory-recall lifecycle', () => {
     expect(hotCandidates(await ctx.recall.queryEmbedding!('query', signal))).toBe(1);
   });
 
-  it.each([false, true])('fits the graph reserve in the final character budget with reranking %s', async (rerankEnabled) => {
+  it.each([false, true])('keeps direct hits alongside the graph reserve within budget with reranking %s', async (rerankEnabled) => {
     const { ctx, db } = await setup();
     for (let i = 0; i < 6; i += 1) {
-      const content = `望远镜 ${String(i).repeat(76)}`;
+      const content = `望远镜 ${String(i).repeat(i === 5 ? 1000 : 76)}`;
       const seq = seedAtom(db, { id: `match-${i}`, content });
       indexAtomFts(db, { seq, content });
     }
-    seedAtom(db, { id: 'graph-only', content: '木箱里有备用三脚架' });
+    seedAtom(db, { id: 'graph-only', content: `木箱里有备用三脚架 ${'甲'.repeat(1000)}` });
     db.prepare(`INSERT INTO links (src_id, dst_id, relation, scope_key, visibility, created_at)
       VALUES ('match-0', 'graph-only', 'RELATES', 'qq:group:100', 'group_shared', ?)`).run(Date.now());
     const fetchRerank = vi.fn(async (_input: string, init: RequestInit) => {
       const { documents } = JSON.parse(String(init.body)) as { documents: string[] };
-      return Response.json({ results: documents.map((text, index) => ({ index, relevance_score: text.includes('三脚架') ? 0 : 1 })) });
+      return Response.json({ results: documents.map((text, index) => ({
+        index, relevance_score: text.includes('555') ? 2 : text.includes('三脚架') ? 0 : 1,
+      })) });
     });
     vi.stubGlobal('fetch', fetchRerank);
     await ctx.plugin(memoryRecall, { rerankEnabled, rerankBaseUrl: 'https://93.184.216.34/rerank', rerankApiKey: 'test-key' });
@@ -145,10 +147,17 @@ describe('memory-recall lifecycle', () => {
       text: '望远镜', limit: 6, charBudget: 91 };
     const result = await ctx.recall.recallAsync!(query, new AbortController().signal);
     expect(fetchRerank).toHaveBeenCalledTimes(rerankEnabled ? 1 : 0);
-    expect(result.hits.map((hit) => hit.atomId)).toContain('graph-only');
+    expect(result.hits.map((hit) => hit.atomId)).toEqual([rerankEnabled ? 'match-5' : expect.stringMatching(/^match-/), 'graph-only']);
+    expect(result.text.match(/^\[\d+\]/gm)).toEqual(result.hits.map(({ seq }) => `[${seq}]`));
     expect(result.text).toContain('木箱里有备用三脚架');
     expect(result.text.length).toBeLessThanOrEqual(query.charBudget!);
+    expect(result.debug.final).toBe(2);
     expect(result.debug.truncated).toBe(true);
+
+    const tight = await ctx.recall.recallAsync!({ ...query, charBudget: 9 }, new AbortController().signal);
+    expect(tight.hits.map((hit) => hit.atomId)).toEqual([rerankEnabled ? 'match-5' : expect.stringMatching(/^match-/)]);
+    expect(tight.text).toContain('望远镜');
+    expect(tight.text.length).toBeLessThanOrEqual(9);
   });
 
   it('requires opt-in and sends only visible bounded candidates, reranking before the final limit', async () => {

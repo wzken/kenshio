@@ -17,17 +17,21 @@ import type {
 } from '../contracts.ts';
 import { quoteFtsTerms } from './fts-tokenizer.ts';
 import { buildFtsQuery, readVectorIndexMarker, segmentForFts } from './indexes.ts';
-import { timeCandidateSeqs } from './memory-time.ts';
+import { calendarRecallClause, timeCandidateSeqs, withoutCalendarExpression } from './memory-time.ts';
 import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
 import { claimMediaText } from './claim-media.ts';
+import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 
 const DAY_MS = 86_400_000;
 const MIN_AUTOMATIC_COSINE = 0.35;
 const MIN_GRAPH_RESERVE_STRENGTH = 0.35;
 const QUESTION_WORDS = new Set(['请问', '什么', '怎么', '如何', '多少', '哪', '哪里', '哪儿', '哪些', '哪个', '是否',
   '知道', '记得', '想起', '告诉', '一下', '一下子', '现在', '目前', '我的', '你的', '记忆',
-  'a', 'am', 'an', 'and', 'are', 'can', 'could', 'do', 'did', 'i', 'is', 'me', 'my', 'of', 'please', 'tell',
-  'the', 'to', 'was', 'what', 'when', 'where', 'which', 'who', 'will', 'would', 'you', 'your']);
+  '为什么', '觉得', '这个', '那个', '情况', '样', '还', '我吗', '之前', '说的', '发生', '出', '出了', '事', '事情', '回事', '记录', '我们', '聊',
+  '从', '至', '及', '以及', '或', '期间',
+  'a', 'about', 'am', 'an', 'and', 'are', 'can', 'could', 'do', 'did', 'help', 'how', 'i', 'is', 'it', 'me', 'my',
+  'of', 'please', 'some', 'tell', 'that', 'the', 'them', 'these', 'this', 'those', 'to', 'us', 'was', 'we',
+  'what', 'when', 'where', 'which', 'who', 'why', 'will', 'would', 'you', 'your']);
 
 /**
  * 本地召回：FTS5 + 热/冷 vec0 + 加权双跳 RELATES + 别名扩展，RRF 融合与 MMR 去冗余。
@@ -140,8 +144,14 @@ function uniqueNumbers(values: readonly number[]): number[] {
   return out;
 }
 
+function recallBody(hit: RecallHit): string {
+  const content = hit.content.trimStart();
+  const enriched = hit.enrichedText?.trimStart() ?? '';
+  return content && enriched ? `${content}\n  ${enriched}` : content || enriched;
+}
+
 function recallLine(hit: RecallHit): string {
-  return `[${hit.seq}] ${hit.content}${hit.enrichedText ? `\n  ${hit.enrichedText}` : ''}`;
+  return `[${hit.seq}] ${recallBody(hit)}`;
 }
 
 export function isGraphReserve(hit: RecallHit): boolean {
@@ -149,43 +159,69 @@ export function isGraphReserve(hit: RecallHit): boolean {
     && (hit.graphStrength ?? 0) >= MIN_GRAPH_RESERVE_STRENGTH;
 }
 
+function minimumRecallLineLength(hit: RecallHit): number {
+  const prefixLength = `[${hit.seq}] `.length;
+  const firstCharacter = recallBody(hit)[Symbol.iterator]().next().value;
+  return firstCharacter ? prefixLength + firstCharacter.length : Infinity;
+}
+
+function clipRecallLine(line: string, budget: number): string {
+  return line.slice(0, budget).replace(/[\uD800-\uDBFF]$/u, '');
+}
+
 export function packRecallHits(ranked: readonly RecallHit[], limit: number, budget: number, reserve?: RecallHit) {
-  const reserved = limit >= 6 && budget > 0 ? reserve : undefined;
-  const reservedLine = reserved ? recallLine(reserved).slice(0, budget) : '';
-  const slots = limit - (reserved ? 1 : 0);
+  const reserved = limit >= 6 ? reserve : undefined;
+  const selected = new Map<string, string>();
+  let remaining = budget;
+  let truncated = false;
+
+  function select(hit: RecallHit, maxLength: number): void {
+    if (maxLength < minimumRecallLineLength(hit)) return;
+    const fullLine = recallLine(hit);
+    const line = clipRecallLine(fullLine, maxLength);
+    remaining -= line.length + (selected.size > 0 ? 1 : 0);
+    selected.set(hit.atomId, line);
+    truncated ||= line.length < fullLine.length;
+  }
+
+  if (reserved) {
+    const direct = ranked.find((hit) => hit.paths.some((path) => path !== 'graph') && minimumRecallLineLength(hit) <= budget);
+    if (direct) {
+      const directMin = minimumRecallLineLength(direct);
+      const graphMin = minimumRecallLineLength(reserved);
+      const available = budget - 1;
+      if (directMin + graphMin <= available) {
+        // Share a tight budget between both lines. A shorter line leaves its share for the other.
+        const directShare = Math.max(directMin, Math.min(recallLine(direct).length, Math.ceil(available / 2)));
+        const graphLength = Math.min(recallLine(reserved).length, Math.max(graphMin, available - directShare));
+        select(direct, available - graphLength);
+        select(reserved, remaining - 1);
+      } else {
+        select(direct, remaining);
+      }
+    } else {
+      select(reserved, remaining);
+    }
+  }
+
+  const candidates = reserved && !ranked.some((hit) => hit.atomId === reserved.atomId) ? [...ranked, reserved] : ranked;
+  for (const hit of candidates) {
+    if (selected.size >= limit) break;
+    if (selected.has(hit.atomId)) continue;
+    const available = remaining - (selected.size > 0 ? 1 : 0);
+    if (selected.size === 0 || recallLine(hit).length <= available) select(hit, available);
+  }
+
   const hits: RecallHit[] = [];
   const lines: string[] = [];
-  let remaining = budget - reservedLine.length;
-  let ordinaryHits = 0;
-  let truncated = reserved !== undefined && reservedLine.length < recallLine(reserved).length;
-  for (const hit of ranked) {
-    if (hit === reserved) {
-      hits.push(hit);
-      lines.push(reservedLine);
-      continue;
-    }
-    if (ordinaryHits === slots) break;
-    const separator = lines.length > 0 || reserved ? 1 : 0;
-    const line = recallLine(hit);
-    if (line.length + separator > remaining) {
-      truncated = true;
-      if (hits.length === 0 && !reserved && remaining > 0) {
-        hits.push(hit);
-        lines.push(line.slice(0, remaining));
-        break;
-      }
-      continue;
-    }
-    remaining -= line.length + separator;
-    ordinaryHits += 1;
+  for (const hit of candidates) {
+    const line = selected.get(hit.atomId);
+    if (line === undefined) continue;
     hits.push(hit);
     lines.push(line);
+    selected.delete(hit.atomId);
   }
-  if (reserved && !hits.includes(reserved)) {
-    hits.push(reserved);
-    lines.push(reservedLine);
-  }
-  return { hits, text: lines.join('\n'), truncated: truncated || ranked.length > hits.length };
+  return { hits, text: lines.join('\n'), truncated: truncated || candidates.length > hits.length };
 }
 
 function toHit(row: AtomRow, score: number, paths: RecallPath[], graphStrength: number | undefined, enrichedText: string): RecallHit {
@@ -557,17 +593,22 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       const viewer = { ...query.viewer, now: query.viewer.now ?? Date.now() };
       const scopes = privacy.recallScopes(viewer);
       const privacyClause = privacy.clause(viewer, 'a', { personaContext: query.personaContext });
-      const reviewedEvidence = query.automatic ? `AND (a.kind <> 'utterance' OR NOT EXISTS (
-        SELECT 1 FROM memory_review_queue r, json_each(r.payload_json, '$.proposedSourceIds') source
-        WHERE r.scope_key = a.scope_key AND r.persona_id IS a.persona_id AND r.visibility = a.visibility
-          AND r.kind = 'trust_conflict' AND r.status IN ('pending', 'rejected', 'stale') AND source.value = a.id
-      ))` : '';
+      const reviewedEvidence = query.automatic ? `AND ${eligibleReviewEvidenceSql('a')}` : '';
       const excluded = [...new Set(query.automatic?.inboundAtomIds ?? [])];
-      const clause: PrivacyClause = {
+      const timezone = typeof options.timezone === 'function' ? options.timezone() : options.timezone;
+      const timeStarted = performance.now();
+      const calendar = calendarRecallClause(query.text, viewer.now, timezone);
+      const dateFilter = query.automatic ? calendar : undefined;
+      const calendarMs = performance.now() - timeStarted;
+      const baseClause: PrivacyClause = {
         sql: `(${privacyClause.sql}) AND (a.expires_at IS NULL OR a.expires_at > ?)
               ${excluded.length > 0 ? `AND a.id NOT IN (${placeholders(excluded.length)})` : ''} ${reviewedEvidence}`,
         params: [...privacyClause.params, viewer.now, ...excluded],
       };
+      const clause: PrivacyClause = dateFilter ? {
+        sql: `${baseClause.sql} AND (${dateFilter.sql})`,
+        params: [...baseClause.params, ...dateFilter.params],
+      } : baseClause;
       const edgeClause = privacy.clause(viewer, 'l', { visibilityOnly: true });
       const expansion = loadAliasExpansion(viewer, scopes, query.text);
       const cache: HydrateCache = {
@@ -577,7 +618,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       };
       const paths: PathResult[] = [];
 
-      const searchText = query.automatic ? lexicalTokens(query.text).join(' ') : query.text;
+      const searchText = query.automatic ? lexicalTokens(withoutCalendarExpression(query.text)).join(' ') : query.text;
       const ftsMatch = query.automatic
         ? quoteFtsTerms([searchText, ...expansion.aliases.map(segmentForFts)].join(' '))
         : buildFtsQuery([query.text, ...expansion.aliases].join(' '));
@@ -630,12 +671,14 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       paths.push(pathResultFromCache('graph', graphSeq, cache, graphMs + hydrate2Ms));
       paths.push(pathResultFromCache('alias', aliasSeq, cache, aliasMs));
 
-      const timeStarted = performance.now();
-      const timezone = typeof options.timezone === 'function' ? options.timezone() : options.timezone;
-      const timeSeq = timeCandidateSeqs(db, clause, query.text, viewer.now, timezone || 'Asia/Shanghai', candidateLimit);
-      if (timeSeq) {
+      if (calendar) {
+        const timeStarted = performance.now();
+        // A question about the time period itself can recall by date alone.
+        const topicalSeqs = query.automatic && (searchText || expansion.aliases.length)
+          ? uniqueNumbers([...ftsSeq, ...hotSeq, ...coldSeq, ...aliasSeq]) : undefined;
+        const timeSeq = timeCandidateSeqs(db, baseClause, calendar, candidateLimit, topicalSeqs);
         prefetchHydrate(clause, timeSeq, cache);
-        paths.push(pathResultFromCache('time', timeSeq, cache, performance.now() - timeStarted));
+        paths.push(pathResultFromCache('time', timeSeq, cache, calendarMs + performance.now() - timeStarted));
       }
 
       const scores = new Map<number, ScoredAtom>();

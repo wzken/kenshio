@@ -2,11 +2,12 @@ import { createHash } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type { PrivacyViewer, SupersedeInput } from '../contracts.ts';
 import { approveCoreBlockReview } from './profile-synthesizer.ts';
+import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { enqueueMemoryReview, getMemoryReview, readReviewSources, readScopedUtterances } from './review-queue.ts';
 import type { MemoryReview } from './review-queue.ts';
 import { coreBlockStore } from './service.ts';
 import { memoryMeta, persistedClaimTrustRank, sourceTrustRank } from './source-trust.ts';
-import { applySupersede } from './supersede.ts';
+import { applySupersede, explicitSupersedeTarget } from './supersede.ts';
 
 interface Target {
   id: string;
@@ -37,35 +38,40 @@ export function writeUntrustedClaim(db: Database, input: SupersedeInput, mode: '
   return db.transaction(() => {
     const now = input.createdAt ?? Date.now();
     if (sourceTrustRank(input.meta?.sourceTrust) <= 2) {
+      if (input.targetAtomIds) throw new Error('Untrusted claims require a single explicit replacement target');
+      const target = input.targetAtomId === undefined ? undefined : explicitSupersedeTarget(db, input, input.targetAtomId, now);
       const active = db.prepare(`SELECT id, content, meta, subject_key, expires_at FROM atoms WHERE ${ACTIVE_CLAIMS}
         AND subject_key = ? ORDER BY seq DESC`)
         .all(now, input.scopeKey, input.visibility, input.personaId ?? null, input.subjectKey) as Target[];
       const high = active.filter((row) => persistedClaimTrustRank(memoryMeta(row.meta)) >= 3);
       const proposed = normalizedFact(input.content);
-      const equivalent = high.find((row) => normalizedFact(row.content) === proposed);
-      if (equivalent) return undefined;
+      const comparisons = target && persistedClaimTrustRank(memoryMeta(target.meta)) >= 3 ? [target] : high;
+      if (comparisons.some((row) => normalizedFact(row.content) === proposed)) return undefined;
       if (high.length > 0) {
-        const targetAtomIds = high.map(({ id }) => id);
-        const dedupeKey = createHash('sha256').update(JSON.stringify([input.visibility, input.subjectKey, proposed, targetAtomIds])).digest('hex');
+        const comparedAtomIds = [...new Set([...comparisons, ...(target ? [target] : [])].map(({ id }) => id))];
+        const sameLifetime = high.filter((row) => row.expires_at === (input.expiresAt ?? null));
+        const targetAtomIds = target ? [target.id] : sameLifetime.length === 1 ? [sameLifetime[0]!.id] : [];
+        const dedupeKey = createHash('sha256').update(JSON.stringify([
+          input.visibility, input.subjectKey, input.expiresAt ?? null, proposed, comparedAtomIds, targetAtomIds,
+        ])).digest('hex');
         const review = enqueueMemoryReview(db, {
           kind: 'trust_conflict', scopeKey: input.scopeKey, personaId: input.personaId, visibility: input.visibility, dedupeKey,
-          evidence: readClaimReviewEvidence(db, input, targetAtomIds),
-          payload: { targetAtomIds, content: input.content, subjectKey: input.subjectKey, anchors: input.anchors,
+          evidence: readClaimReviewEvidence(db, input, comparedAtomIds),
+          payload: { targetAtomIds, comparedAtomIds, content: input.content, subjectKey: input.subjectKey, anchors: input.anchors,
             proposedSourceIds: input.sourceAtomIds ?? [], expiresAt: input.expiresAt, meta: input.meta },
-        }, now);
-        return { reviewId: review.id };
+        }, now, { reuseRejected: true });
+        return review.status === 'rejected' ? undefined : { reviewId: review.id };
       }
     }
     return { atomId: applySupersede(db, input, mode === 'append' ? { match: 'explicit' } : undefined).claim.id };
-  })();
+  }).immediate();
 }
 
 function stringArray(value: unknown): string[] | undefined {
   return Array.isArray(value) && value.every((item) => typeof item === 'string') ? value : undefined;
 }
 
-function claimTargets(db: Database, review: MemoryReview, now: number): Target[] | undefined {
-  const ids = stringArray(review.payload.targetAtomIds);
+function activeTargets(db: Database, review: MemoryReview, ids: string[] | undefined, now: number): Target[] | undefined {
   if (!ids?.length || new Set(ids).size !== ids.length) return undefined;
   const find = db.prepare(`SELECT id, subject_key, content, expires_at, meta FROM atoms WHERE id = ? AND ${ACTIVE_CLAIMS}`);
   const targets = ids.map((id) => find.get(id, now, review.scopeKey, review.visibility, review.personaId) as Target | undefined);
@@ -78,49 +84,61 @@ export function memoryReviewCard(db: Database, review: MemoryReview, caller: Pri
     const current = typeof key === 'string' ? coreBlockStore(db).get(review.scopeKey, key, review.personaId ?? undefined) : undefined;
     return { id: review.id, kind: review.kind, status: review.status, createdAt: review.createdAt, resolvedAt: review.resolvedAt,
       content: typeof content === 'string' ? content : '',
-      previous: current?.visibility === review.visibility ? [{ id: current.key, content: current.content }] : [],
+      previous: current?.visibility === review.visibility ? [{ id: current.key, content: current.content, willReplace: true }] : [],
       evidence: readReviewSources(db, review, caller, stringArray(claimIds) ?? []) ?? [], proposedEvidence: [] };
   }
-  const ids = stringArray(review.payload.targetAtomIds) ?? [];
+  const targetIds = new Set(stringArray(review.payload.targetAtomIds) ?? []);
+  const ids = stringArray(review.payload.comparedAtomIds) ?? [...targetIds];
   const target = db.prepare(`SELECT id, content FROM atoms WHERE id = ? AND kind = 'claim'
     AND scope_key = ? AND visibility = ? AND persona_id IS ?`);
   const previous = ids.flatMap((id) => {
     const row = target.get(id, review.scopeKey, review.visibility, review.personaId) as Pick<Target, 'id' | 'content'> | undefined;
-    return row ? [row] : [];
+    return row ? [{ ...row, willReplace: targetIds.has(id) }] : [];
   });
   const evidence = readReviewSources(db, review, caller, ids) ?? [];
   const proposedEvidence = readScopedUtterances(db, review, caller, stringArray(review.payload.proposedSourceIds) ?? []) ?? [];
   return { id: review.id, kind: review.kind, status: review.status, createdAt: review.createdAt, resolvedAt: review.resolvedAt,
-    content: typeof review.payload.content === 'string' ? review.payload.content : '', previous, evidence, proposedEvidence };
+    content: typeof review.payload.content === 'string' ? review.payload.content : '', previous, evidence, proposedEvidence,
+    independentAddition: review.kind === 'trust_conflict' && targetIds.size === 0 };
 }
 
 function approveClaimReview(db: Database, review: MemoryReview, caller: PrivacyViewer, now: number): boolean {
   const { content, subjectKey, expiresAt, reason, meta } = review.payload;
   if (typeof content !== 'string' || !content.trim() || typeof subjectKey !== 'string' || !subjectKey.trim()) return false;
   if (expiresAt !== undefined && (typeof expiresAt !== 'number' || expiresAt <= now)) return false;
-  const targets = claimTargets(db, review, now);
-  if (!targets?.length || targets.some((target) => target.expires_at !== (expiresAt ?? null))) return false;
+  const targetIds = stringArray(review.payload.targetAtomIds);
+  const targets = activeTargets(db, review, stringArray(review.payload.comparedAtomIds) ?? targetIds, now);
+  if (!targetIds || new Set(targetIds).size !== targetIds.length) return false;
+  if (!targets?.length) return false;
   const ids = targets.map(({ id }) => id);
+  if (targetIds.some((id) => !targets.some((target) => target.id === id && target.expires_at === (expiresAt ?? null)))) return false;
   const sources = readReviewSources(db, review, caller, ids);
   if (!sources) return false;
   const cross = review.kind === 'cross_subject_merge';
-  if (cross) {
-    if (targets.length < 2 || !targets.some((target) => target.subject_key !== subjectKey) ||
+  const safeMeta = meta && typeof meta === 'object' && !Array.isArray(meta) ? meta as Record<string, unknown> : {};
+  const reconciled = safeMeta.reconciled === 'duplicate' || safeMeta.reconciled === 'contradiction';
+  const proposed = readScopedUtterances(db, review, caller, stringArray(review.payload.proposedSourceIds) ?? []);
+  if (!proposed) return false;
+  if (cross || reconciled) {
+    const checkedIds = [...new Set([...targetIds, ...[...sources, ...proposed].map(({ id }) => id)])];
+    const quarantined = db.prepare(`SELECT 1 FROM atoms a WHERE a.id IN (SELECT value FROM json_each(?))
+      AND NOT (${eligibleReviewEvidenceSql('a', '?')}) LIMIT 1`).get(JSON.stringify(checkedIds), review.id);
+    if (targets.length < 2 || targetIds.length !== targets.length ||
+        cross !== targets.some((target) => target.subject_key !== subjectKey) ||
         !targets.some((target) => target.subject_key === subjectKey && target.content === content) ||
+        quarantined ||
         targets.some((target) => !sources.some(({ id }) => db.prepare(`SELECT 1 FROM links
           WHERE relation = 'DERIVED_FROM' AND src_id = ? AND dst_id = ? AND scope_key = ? AND visibility = ?`)
           .get(target.id, id, review.scopeKey, review.visibility)))) return false;
-  } else if (targets.some((target) => target.subject_key !== subjectKey)) return false;
-  const proposed = readScopedUtterances(db, review, caller, stringArray(review.payload.proposedSourceIds) ?? []);
-  if (!proposed) return false;
-  const safeMeta = meta && typeof meta === 'object' && !Array.isArray(meta) ? meta as Record<string, unknown> : {};
+  } else if (targetIds.length > 1 || targets.some((target) => target.subject_key !== subjectKey)) return false;
   applySupersede(db, {
     scopeKey: review.scopeKey, visibility: review.visibility, personaId: review.personaId ?? undefined,
     content, subjectKey, expiresAt, anchors: stringArray(review.payload.anchors), createdAt: now,
-    targetAtomIds: ids, sourceAtomIds: [...new Set([...sources, ...proposed].map(({ id }) => id))],
+    targetAtomIds: targetIds.length > 0 ? targetIds : undefined,
+    sourceAtomIds: [...new Set((targetIds.length ? [...sources, ...proposed] : proposed).map(({ id }) => id))],
     evidence: typeof reason === 'string' ? reason : 'Approved in Studio',
     meta: { ...safeMeta, sourceTrust: 'admin_explicit', reviewId: review.id },
-  }, cross ? { allowCrossSubject: true, reviewId: review.id } : undefined);
+  }, { match: 'explicit', ...(cross ? { allowCrossSubject: true, reviewId: review.id } : {}) });
   return true;
 }
 

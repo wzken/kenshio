@@ -1016,7 +1016,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         const ids = claimed.map((record) => record.atomId);
         for (const id of ids) activeClaims.add(id);
         const impulse: UnifiedImpulse = {
-          id: openLoopId ? openLoopKey(openLoopId) : `proactive-${scopeKey}-${at}`,
+          id: `proactive-${scopeKey}-${randomUUID()}`,
           kind: 'proactive',
           scopeKey,
           chatType: chatTypeOf(scopeKey),

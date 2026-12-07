@@ -59,8 +59,23 @@ export function MemoryReviews({ scopeKey, onApproved }: { scopeKey: string; onAp
         {items.map((item) => (
           <article key={item.id} className="space-y-3 rounded-lg border border-current/15 p-3">
             <h3 className="font-medium">{KIND_LABELS[item.kind]}</h3>
-            {item.previous.length > 0 && <div><p className="text-xs opacity-70">原有记忆</p><ul className="list-disc pl-5">{item.previous.map((atom) => <li key={atom.id}>{atom.content}</li>)}</ul></div>}
-            <div><p className="text-xs opacity-70">拟写入</p><p className="whitespace-pre-wrap break-words">{item.content}</p></div>
+            {item.previous.length > 0 && (
+              <div>
+                <p className="text-xs opacity-70">原有记忆</p>
+                <ul className="list-disc pl-5">
+                  {item.previous.map((atom) => (
+                    <li key={atom.id} className="whitespace-pre-wrap break-words">
+                      <span className="mr-2 text-xs font-medium">{atom.willReplace ? '拟替换' : '拟保留'}</span>
+                      {atom.content}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <div>
+              <p className="text-xs opacity-70">{item.independentAddition ? '拟新增独立记忆' : '拟写入'}</p>
+              <p className="whitespace-pre-wrap break-words">{item.content}</p>
+            </div>
             {[{ label: '原有证据', sources: item.evidence }, { label: '提案证据', sources: item.proposedEvidence }].map(({ label, sources }) => sources.length > 0 && (
               <div key={label}>
                 <p className="text-xs opacity-70">{label}</p>

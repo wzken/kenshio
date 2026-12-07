@@ -14,6 +14,7 @@ import type {
 } from '../../src/contracts.ts';
 import { createDistiller } from '../../src/ledger/distiller.ts';
 import { indexAtomFts } from '../../src/ledger/indexes.ts';
+import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
 import {
   ftsContentOf,
   insertCoreBlock,
@@ -690,7 +691,7 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(llm.calls[0]?.messages[1]?.content).toContain('stale');
     db.prepare('UPDATE atoms SET is_active = 0 WHERE id = ?').run('stale');
     release();
-    expect(await pending).toMatchObject({ ok: true, claims: 0, supersedes: 0 });
+    expect(await pending).toMatchObject({ ok: false, error: 'distill evidence changed during generation', claims: 0, supersedes: 0 });
     expect(db.prepare("SELECT id FROM atoms WHERE kind = 'claim'").all()).toEqual([{ id: 'stale' }]);
   });
 
@@ -864,6 +865,236 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(await distiller.pruneWithEpisodes({ now: NOW, recentLimit: 2 })).toBe(1);
     expect(db.prepare('SELECT id FROM atoms WHERE is_active = 1 ORDER BY seq').pluck().all())
       .toEqual(['shared', 'quiet', 'busy-middle', 'busy-last']);
+  });
+
+  function seedEpisode(db: Database, count: number, at: number,
+    content: string | ((index: number) => string) = '旅行途中观察到了鸟群', interval = 60_000) {
+    const utterances = Array.from({ length: count }, (_, index) => ({
+      id: `episode-line-${index + 100}`,
+      content: `[evidence-${index + 100}] ${typeof content === 'function' ? content(index) : content}`,
+    }));
+    let lastSeq = 0;
+    for (const [index, utterance] of utterances.entries()) {
+      lastSeq = seedAtom(db, { ...utterance, scopeKey: SCOPE, authorId: 'u-test', createdAt: at + index * interval,
+        meta: { origin: 'inbound' } });
+    }
+    db.prepare('INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)').run(SCOPE, lastSeq, NOW);
+    return utterances;
+  }
+
+  function quarantineEpisodeLine(db: Database, id: string) {
+    enqueueMemoryReview(db, { kind: 'trust_conflict', scopeKey: SCOPE, visibility: 'group_shared',
+      dedupeKey: id, payload: { proposedSourceIds: [id] } }, NOW);
+  }
+
+  it('keeps an episode together across both the age cutoff and the prune batch limit', async () => {
+    const { db, distiller, llm } = setup();
+    seedEpisode(db, 4, NOW - 7 * DAY - 2.5 * 60_000);
+    llm.response = '旅行途中观察到了鸟群。';
+
+    expect(await distiller.pruneWithEpisodes({ limit: 2 })).toBe(0);
+    expect(llm.calls).toHaveLength(0);
+    expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'utterance' AND is_active = 1").pluck().get()).toBe(4);
+
+    expect(await distiller.pruneWithEpisodes({ now: NOW + 60_000, limit: 2 })).toBe(4);
+    expect(llm.calls).toHaveLength(1);
+    expect(db.prepare("SELECT COUNT(*) FROM links WHERE relation = 'DERIVED_FROM'").pluck().get()).toBe(4);
+  });
+
+  it('splits long episodes so every pruned source was included in its summary prompt', async () => {
+    const { db, distiller, llm } = setup({ dailyTokenBudget: 500 });
+    const utterances = seedEpisode(db, 4, NOW - 8 * DAY,
+      (index) => `${'旅行途中观察到了鸟群。'.repeat(380)}[unique-suffix-episode-line-${index + 100}]`);
+    llm.response = '旅行途中观察到了鸟群。';
+
+    expect(await distiller.pruneWithEpisodes()).toBe(4);
+    expect(llm.calls).toHaveLength(2);
+    const episodes = db.prepare(`SELECT id FROM atoms WHERE json_extract(meta, '$.category') = 'episode' ORDER BY seq`)
+      .pluck().all();
+    const promptIds = llm.calls.map((call) => {
+      const prompt = String(call.messages.at(-1)?.content);
+      expect(prompt.length).toBeLessThanOrEqual(12_000);
+      const ids = [...prompt.matchAll(/\[evidence-(\d+)\]/g)].map((marker) => `episode-line-${marker[1]}`);
+      for (const id of ids) expect(prompt).toContain(`[unique-suffix-${id}]`);
+      return ids;
+    });
+    expect(promptIds.flat()).toEqual(utterances.map(({ id }) => id));
+    expect(episodes).toHaveLength(2);
+    episodes.forEach((id, index) => {
+      expect(db.prepare('SELECT dst_id FROM links WHERE src_id = ? ORDER BY seq').pluck().all(id))
+        .toEqual(promptIds[index]);
+    });
+  });
+
+  it('keeps a failed episode and its later chunks intact until the retry succeeds', async () => {
+    const { db, distiller, llm, advance } = setup({ dailyTokenBudget: 500 });
+    seedEpisode(db, 35, NOW - 8 * DAY, '旅行途中观察到了鸟群。'.repeat(42));
+    llm.response = '';
+
+    expect(await distiller.pruneWithEpisodes()).toBe(0);
+    expect(await distiller.pruneWithEpisodes()).toBe(0);
+    expect(llm.calls).toHaveLength(1);
+    expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'utterance' AND is_active = 1").pluck().get()).toBe(35);
+
+    advance(1000);
+    llm.response = '旅行途中观察到了鸟群。';
+    expect(await distiller.pruneWithEpisodes()).toBe(35);
+    expect(llm.calls).toHaveLength(3);
+  });
+
+  it('keeps an individual oversized episode source active and indexed across maintenance rounds', async () => {
+    const { db, distiller, llm } = setup();
+    const content = '旅行途中观察到了鸟群。'.repeat(1300) + '独有超长证据后缀';
+    const utterances = seedEpisode(db, 4, NOW - 8 * DAY, (index) => index ? '旅行途中观察到了鸟群' : content);
+    const sourceId = utterances[0]!.id;
+    const seq = db.prepare('SELECT seq FROM atoms WHERE id = ?').pluck().get(sourceId) as number;
+    indexAtomFts(db, { seq, content });
+    llm.response = '旅行途中观察到了鸟群。';
+
+    expect(await distiller.pruneWithEpisodes()).toBe(3);
+    expect(await distiller.pruneWithEpisodes()).toBe(0);
+    expect(llm.calls[0]?.messages.at(-1)?.content).not.toContain('[evidence-100]');
+    expect(ftsContentOf(db, seq)).toBeDefined();
+    expect(db.prepare('SELECT is_active FROM atoms WHERE seq = ?').pluck().get(seq)).toBe(1);
+  });
+
+  it('excludes quarantined utterances from episode prompts and evidence links', async () => {
+    const { db, distiller, llm } = setup();
+    const utterances = seedEpisode(db, 5, NOW - 8 * DAY);
+    quarantineEpisodeLine(db, utterances[0]!.id);
+    llm.response = '旅行途中观察到了鸟群。';
+
+    expect(await distiller.pruneWithEpisodes()).toBe(5);
+    expect(llm.calls).toHaveLength(1);
+    expect(llm.calls[0]?.messages.at(-1)?.content).not.toContain('[evidence-100]');
+    expect(db.prepare('SELECT dst_id FROM links ORDER BY seq').pluck().all()).toEqual(utterances.slice(1).map(({ id }) => id));
+  });
+
+  it('excludes a previously saved episode from ordinary distillation once any source is quarantined', async () => {
+    const { db, distiller, llm } = setup({ dailyTokenBudget: 500 });
+    const utterances = seedEpisode(db, 4, NOW - 8 * DAY);
+    llm.response = '旅行途中观察到了剧毒暗号咖啡。';
+    expect(await distiller.pruneWithEpisodes()).toBe(4);
+    const episodeId = db.prepare("SELECT id FROM atoms WHERE kind = 'claim'").pluck().get();
+
+    llm.response = '{}';
+    seedUtterance(db, 'first-recall-query', '剧毒暗号咖啡');
+    expect((await distiller.distill(SCOPE)).ok).toBe(true);
+    expect(llm.calls.at(-1)?.messages.at(-1)?.content).toContain(`"id":"${episodeId}"`);
+
+    quarantineEpisodeLine(db, utterances[0]!.id);
+    seedUtterance(db, 'second-recall-query', '剧毒暗号咖啡');
+    expect((await distiller.distill(SCOPE)).ok).toBe(true);
+    expect(llm.calls.at(-1)?.messages.at(-1)?.content).not.toContain(`"id":"${episodeId}"`);
+  });
+
+  it.each(['episode candidate', 'raw source'])('retries ordinary distillation when a %s is quarantined in flight', async (kind) => {
+    const { db, distiller, llm, advance } = setup({ dailyTokenBudget: 500 });
+    const marker = '剧毒暗号咖啡';
+    const utterances = seedEpisode(db, 4, NOW - 8 * DAY);
+    llm.response = `有人声称偏好${marker}。`;
+    expect(await distiller.pruneWithEpisodes()).toBe(4);
+    const episodeId = db.prepare("SELECT id FROM atoms WHERE kind = 'claim'").pluck().get();
+    const originalCursor = db.prepare('SELECT last_seq FROM distill_cursor WHERE scope_key = ?').pluck().get(SCOPE);
+    const sourceId = 'new-distill-source';
+    const seq = seedUtterance(db, sourceId, `我们聊到了${marker}`);
+    llm.response = JSON.stringify({ claims: [{ ref: 'new:1', subjectKey: 'coffee', category: 'preference',
+      content: `我偏好${marker}`, confidence: 0.95, sourceSeqs: [seq] }] });
+    const provider = Promise.withResolvers<void>();
+    llm.gate = provider.promise;
+
+    const distilling = distiller.distill(SCOPE);
+    expect(llm.calls.at(-1)?.messages.at(-1)?.content).toContain(`"id":"${episodeId}"`);
+    quarantineEpisodeLine(db, kind === 'episode candidate' ? utterances[0]!.id : sourceId);
+    provider.resolve();
+    expect(await distilling).toMatchObject({ ok: false, error: 'distill evidence changed during generation', claims: 0 });
+    expect(db.prepare('SELECT last_seq FROM distill_cursor WHERE scope_key = ?').pluck().get(SCOPE)).toBe(originalCursor);
+    expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'claim'").pluck().get()).toBe(1);
+
+    advance(1000);
+    llm.response = '{}';
+    expect(await distiller.distill(SCOPE)).toMatchObject({ ok: true, cursor: seq });
+    expect(llm.calls).toHaveLength(kind === 'episode candidate' ? 3 : 2);
+    if (kind === 'episode candidate') expect(llm.calls.at(-1)?.messages.at(-1)?.content).not.toContain(`"id":"${episodeId}"`);
+  });
+
+  it('advances past a full backed-off pruning page so another scope can make progress', async () => {
+    const { db, distiller, llm, advance } = setup({ dailyTokenBudget: 500 });
+    seedEpisode(db, 1001, NOW - 8 * DAY, undefined, 1000);
+    let lastSeq = 0;
+    for (let index = 0; index < 4; index++) {
+      lastSeq = seedAtom(db, { id: `other-${index}`, scopeKey: OTHER_SCOPE, authorId: 'u-test',
+        createdAt: NOW - 8 * DAY + index, meta: { origin: 'inbound' }, content: '步道上看到野花' });
+    }
+    db.prepare('INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)').run(OTHER_SCOPE, lastSeq, NOW);
+    db.prepare('INSERT INTO distill_backoff (scope_key, attempts, next_at, last_error, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run('episode:episode-line-100', 10, NOW + DAY, 'provider unavailable', NOW);
+    llm.response = '步道上看到野花。';
+
+    expect(await distiller.pruneWithEpisodes()).toBe(0);
+    expect(llm.calls).toHaveLength(0);
+    advance(6 * 60 * 60_000);
+    expect(await distiller.pruneWithEpisodes()).toBe(4);
+    expect(llm.calls.map(({ sessionId }) => sessionId)).toEqual([`episode:${OTHER_SCOPE}`]);
+  });
+
+  it('reaches a separate same-day window beyond the bounded page of a backed-off window', async () => {
+    const { db, distiller, llm } = setup();
+    const morning = Date.UTC(2026, 0, 1, 1) - 8 * DAY;
+    seedEpisode(db, 140, morning, undefined, 1000);
+    let lastSeq = 0;
+    for (let index = 0; index < 4; index++) {
+      lastSeq = seedAtom(db, { id: `evening-${index}`, scopeKey: SCOPE, authorId: 'u-test',
+        createdAt: morning + 10 * 60 * 60_000 + index, meta: { origin: 'inbound' }, content: '傍晚沿河观察萤火虫' });
+    }
+    db.prepare('UPDATE distill_cursor SET last_seq = ? WHERE scope_key = ?').run(lastSeq, SCOPE);
+    db.prepare('INSERT INTO distill_backoff (scope_key, attempts, next_at, last_error, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run('episode:episode-line-100', 10, NOW + DAY, 'provider unavailable', NOW);
+    llm.response = '傍晚沿河观察萤火虫。';
+
+    expect(await distiller.pruneWithEpisodes()).toBe(4);
+    expect(llm.calls).toHaveLength(1);
+    expect(llm.calls[0]?.messages.at(-1)?.content).toContain('傍晚沿河观察萤火虫');
+    expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'utterance' AND is_active = 1").pluck().get()).toBe(140);
+  });
+
+  it('rotates to unsampled days when a short prune page starts with eight backed-off days', async () => {
+    const { db, distiller, llm } = setup();
+    const backoff = db.prepare('INSERT INTO distill_backoff (scope_key, attempts, next_at, last_error, updated_at) VALUES (?, ?, ?, ?, ?)');
+    let lastSeq = 0;
+    for (let day = 0; day < 9; day++) {
+      for (let index = 0; index < 4; index++) {
+        lastSeq = seedAtom(db, { id: `day-${day}-${index}`, scopeKey: SCOPE, authorId: 'u-test',
+          createdAt: NOW - (20 - day) * DAY + index, meta: { origin: 'inbound' }, content: `旅行记录，第${day + 1}日` });
+      }
+      if (day < 8) backoff.run(`episode:day-${day}-0`, 10, NOW + DAY, 'provider unavailable', NOW);
+    }
+    db.prepare('INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)').run(SCOPE, lastSeq, NOW);
+    llm.response = '旅行记录，第9日。';
+
+    expect(await distiller.pruneWithEpisodes()).toBe(0);
+    expect(llm.calls).toHaveLength(0);
+    expect(await distiller.pruneWithEpisodes()).toBe(4);
+    expect(llm.calls[0]?.messages.at(-1)?.content).toContain('第9日');
+  });
+
+  it('discards an episode response when a source is quarantined during generation', async () => {
+    const { db, distiller, llm } = setup({ dailyTokenBudget: 500 });
+    const utterances = seedEpisode(db, 5, NOW - 8 * DAY);
+    const provider = Promise.withResolvers<void>();
+    llm.gate = provider.promise;
+    llm.response = '旅行途中观察到了鸟群。';
+
+    const pruning = distiller.pruneWithEpisodes();
+    expect(llm.calls[0]?.messages.at(-1)?.content).toContain('[evidence-100]');
+    quarantineEpisodeLine(db, utterances[0]!.id);
+    provider.resolve();
+    expect(await pruning).toBe(0);
+    expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'claim'").pluck().get()).toBe(0);
+    expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'utterance' AND is_active = 1").pluck().get()).toBe(5);
+
+    expect(await distiller.pruneWithEpisodes()).toBe(5);
+    expect(llm.calls[1]?.messages.at(-1)?.content).not.toContain('[evidence-100]');
   });
 
   it('仅软清理已蒸馏且超过近期窗口的 utterance，claim 与 core_blocks 保留', async () => {

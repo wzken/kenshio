@@ -22,6 +22,10 @@ import { createPrivacyWall } from '../../src/ledger/privacy.ts';
 import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
 import { createRecentHistoryService } from '../../src/ledger/recent-history.ts';
 import { ToolRegistry } from '../../src/engine/tool-registry.ts';
+import { turnPersonaContexts } from '../../src/engine/persona-resolve.ts';
+import { createRecallBudgetRunner } from '../../src/engine/recall-budget.ts';
+import { createCognitiveLedger } from '../../src/ledger/service.ts';
+import { createCognitiveApi } from '../../src/studio/cognitive-api.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
 const NOW = Date.UTC(2026, 0, 1, 12, 0, 0);
@@ -144,6 +148,44 @@ describe('ENGINE-04 内核常驻工具', () => {
     expect(recall.recall).toHaveBeenCalledWith(expect.objectContaining({ text: 'semantic query', embedding }));
   });
 
+  it('counts only rendered regular and persona recall content under the shared result budget', async () => {
+    const { db, privacy } = open();
+    const personas = createPersonaStore(db);
+    personas.create({ id: 'current-persona', name: 'Current', body: 'Current persona' });
+    personas.create({ id: 'other-persona', name: 'Other', body: 'Other persona' });
+    const older = personas.addSelfMemory('current-persona', { content: '我观察到云层上有光晕' });
+    const latest = personas.addSelfMemory('current-persona', { content: '我学习了「写作」与 "摄影"' });
+    const hidden = personas.addSelfMemory('other-persona', { content: '我在练习辨认鸟鸣' });
+    const call = callContext();
+    turnPersonaContexts.set(call.event!, { personaId: 'current-persona', memoryMode: 'shared' });
+    const result = fakeRecall('').recall({ scopeKey: SCOPE, text: '', viewer: { scopeKey: SCOPE, chatType: 'group', network: 'qq' } });
+    const ordinary = { atomId: 'visible-id', seq: 1, scopeKey: SCOPE, visibility: 'group_shared', score: 1,
+      paths: ['fts'], content: '相关普通记忆' } as const;
+    const recall = { recall: () => ({ ...result, hits: [ordinary, ordinary] }) };
+    const accesses: string[][] = [];
+    const registry = createBuiltinToolRegistry({ db, privacy, recall, personas,
+      onMemoryAccess: (ids) => accesses.push([...ids]) });
+    const budget = createRecallBudgetRunner();
+    const firstLine = `[atomId=${ordinary.atomId}] ${ordinary.content}`;
+    const prefix = `${firstLine}\n${firstLine}\n\n### 角色自我记忆\n`;
+    const oneSelf = JSON.stringify([{ id: latest.id, content: latest.content }]);
+    const available = (prefix + oneSelf).length;
+    await budget(call.event, call.signal, async () => 'x'.repeat(8000 - available));
+    const output = await budget(call.event, call.signal, async (signal, chars) => {
+      const result = await registry.execute('memory_recall', { query: '记忆' }, { ...call, signal }, chars);
+      expect(result.truncated).toBe(true);
+      return String(result.content);
+    });
+    expect(output).toBe(prefix + oneSelf);
+    expect(output).not.toContain(older.id);
+    expect(output).not.toContain(hidden.id);
+    expect(accesses).toEqual([[ordinary.atomId, latest.id]]);
+
+    const headerLength = `[atomId=${ordinary.atomId}] `.length;
+    expect(await registry.execute('memory_recall', { query: '记忆' }, call, headerLength)).toEqual({ ok: true, content: '', truncated: true });
+    expect(accesses).toHaveLength(1);
+  });
+
   it('ENGINE-04: pre-execute deny/ask 与 approval 仅 allowed-once 放行', async () => {
     const denied = open({
       preExecute: () => ({ kind: 'deny', reason: 'blocked' }),
@@ -221,6 +263,36 @@ describe('ENGINE-04 内核常驻工具', () => {
     const privateMeme = await registry.execute('send_meme', {}, privateContext);
     expect(privateMeme.ok).toBe(false);
     expect(preExecute).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves the expiry of an explicitly targeted temporary memory in a trust review', async () => {
+    const { db, registry } = open({ auth: { isAdmin: () => true }, approval: {
+      request: async () => 'allowed-once',
+    } as unknown as ApprovalService });
+    const ledger = createCognitiveLedger(db);
+    const api = createCognitiveApi({ db, cognitive: ledger });
+    const input = { scopeKey: SCOPE, visibility: 'group_shared', subjectKey: 'user:u1:office',
+      content: 'Office closes at noon tomorrow', meta: { sourceTrust: 'inbound_group' }, expiresAt: Date.now() + 60_000 } as const;
+    const temporary = ledger.appendClaim(input);
+    const otherScope = ledger.appendClaim({ ...input, scopeKey: 'qq:group:200' });
+    const args = { subjectKey: temporary.subjectKey!, content: 'Office closes at five tomorrow' };
+    expect(await registry.execute('memory_supersede', args, callContext())).toMatchObject({ ok: false });
+    expect(await registry.execute('memory_supersede', { ...args, targetAtomId: otherScope.id }, callContext())).toMatchObject({ ok: false });
+    expect(await registry.execute('memory_supersede', { ...args, targetAtomId: temporary.id }, callContext()))
+      .toMatchObject({ ok: true, content: '记忆内容与高可信事实冲突，已提交人工审核' });
+    const resolve = (id: string, action: string) => api.handle({ method: 'POST', path: `/api/cognitive/reviews/${id}/resolve`,
+      body: { scopeKey: SCOPE, action } });
+    const pending = db.prepare<[], { id: string }>("SELECT id FROM memory_review_queue WHERE status = 'pending'");
+    expect(await resolve(pending.get()!.id, 'reject')).toMatchObject({ status: 200 });
+    expect(await registry.execute('memory_supersede', { ...args, targetAtomId: temporary.id }, callContext()))
+      .toMatchObject({ ok: true, content: '未更替记忆' });
+    expect(pending.all()).toEqual([]);
+    const approved = { ...args, content: 'Office closes at four tomorrow', targetAtomId: temporary.id };
+    expect(await registry.execute('memory_supersede', approved, callContext())).toMatchObject({ ok: true });
+    expect(await resolve(pending.get()!.id, 'approve')).toMatchObject({ status: 200 });
+    expect(ledger.getAtom(temporary.id)?.isActive).toBe(false);
+    expect(ledger.getAtom(otherScope.id)?.isActive).toBe(true);
+    expect(db.prepare('SELECT expires_at FROM atoms WHERE content = ?').pluck().get(approved.content)).toBe(input.expiresAt);
   });
 
   it('ENGINE-04: 工具结果按 maxResultChars 截断保护', async () => {

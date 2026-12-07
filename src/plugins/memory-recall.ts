@@ -152,8 +152,8 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
     ctx.pipeline.registerTool({
       ...spec,
       async execute(args, call) {
-        return runWithBudget(call.event, AbortSignal.any([call.signal, controller.signal]), async (signal) => {
-          const result = await tools.execute(spec.name, (args ?? {}) as Record<string, unknown>, { ...call, signal });
+        return runWithBudget(call.event, AbortSignal.any([call.signal, controller.signal]), async (signal, remainingChars) => {
+          const result = await tools.execute(spec.name, (args ?? {}) as Record<string, unknown>, { ...call, signal }, remainingChars);
           if (!result.ok) throw new Error(result.reason ?? '记忆检索失败');
           return typeof result.content === 'string' ? result.content : '';
         });

@@ -315,6 +315,7 @@ export interface BuiltinToolRegistry {
     name: string,
     args: Record<string, unknown>,
     call: ToolCallContext,
+    resultCharBudget?: number,
   ): Promise<BuiltinToolResult>;
 }
 

@@ -7,6 +7,7 @@ import type {
   MediaAsset,
   MediaVault,
   ReplyContent,
+  RecallResult,
   ToolCallContext,
   ToolSpec,
   UnifiedMessageEvent,
@@ -56,6 +57,48 @@ function truncate(
   if (typeof content !== 'string') return { content, truncated: false };
   if (content.length <= maxChars) return { content, truncated: false };
   return { content: content.slice(0, maxChars), truncated: true };
+}
+
+function formatExplicitRecall(
+  recalled: RecallResult,
+  self: readonly { id: string; content: string }[],
+  maxChars: number,
+): { content: string; truncated: boolean; atomIds: readonly string[] } {
+  const atomIds = new Set<string>();
+  let content = recalled.hits.length ? '' : recalled.text.slice(0, maxChars);
+  let truncated = !recalled.hits.length && recalled.text.length > content.length;
+  for (const hit of recalled.hits) {
+    const header = `${content ? '\n' : ''}[atomId=${hit.atomId}] `;
+    const available = maxChars - content.length - header.length;
+    const body = `${hit.content}${hit.enrichedText ? `\n  ${hit.enrichedText}` : ''}`;
+    const visible = body.slice(0, Math.max(0, available));
+    if (visible.trim()) {
+      content += header + visible;
+      atomIds.add(hit.atomId);
+    }
+    if (visible.length < body.length) {
+      truncated = true;
+      break;
+    }
+  }
+  if (self.length) {
+    const header = `${content ? '\n\n' : ''}### 角色自我记忆\n`;
+    const entries: string[] = [];
+    let remaining = maxChars - content.length - header.length - 2;
+    for (const { id, content: memory } of self) {
+      const encoded = JSON.stringify({ id, content: memory });
+      const length = encoded.length + (entries.length ? 1 : 0);
+      if (length > remaining) {
+        truncated = true;
+        break;
+      }
+      entries.push(encoded);
+      remaining -= length;
+      if (memory.trim()) atomIds.add(id);
+    }
+    if (entries.length) content += `${header}[${entries.join(',')}]`;
+  }
+  return { content, truncated, atomIds: [...atomIds] };
 }
 
 /**
@@ -260,7 +303,7 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
       return tools.find((tool) => tool.name === name);
     },
 
-    async execute(name: string, args: Args, call: ToolCallContext): Promise<BuiltinToolResult> {
+    async execute(name: string, args: Args, call: ToolCallContext, resultCharBudget = maxChars): Promise<BuiltinToolResult> {
       call.signal.throwIfAborted();
       const spec = tools.find((tool) => tool.name === name);
       if (!spec) return { ok: false, reason: '未知工具' };
@@ -344,21 +387,9 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
             && options.personas.get(personaContext.personaId)
             ? options.personas.listSelfMemories(personaContext.personaId, 4)
             : [];
-          const returnedIds: string[] = [];
-          let length = 0;
-          for (const hit of recalled.hits) {
-            const header = `[atomId=${hit.atomId}] `;
-            if (length + header.length >= maxChars) break;
-            returnedIds.push(hit.atomId);
-            length += header.length + hit.content.length + (hit.enrichedText ? 3 + hit.enrichedText.length : 0) + 1;
-          }
-          if (returnedIds.length) options.onMemoryAccess?.(returnedIds);
-          const recallText = recalled.hits.length
-            ? recalled.hits.map((hit) => `[atomId=${hit.atomId}] ${hit.content}${hit.enrichedText ? `\n  ${hit.enrichedText}` : ''}`).join('\n')
-            : recalled.text;
-          result = self.length
-            ? [recallText, `### 角色自我记忆\n${JSON.stringify(self.map(({ id, content }) => ({ id, content })))}`].filter(Boolean).join('\n\n')
-            : recallText;
+          const formatted = formatExplicitRecall(recalled, self, Math.min(maxChars, resultCharBudget));
+          if (formatted.atomIds.length) options.onMemoryAccess?.(formatted.atomIds);
+          return { ok: true, content: formatted.content, truncated: formatted.truncated };
         } else if (name === 'memory_evidence') {
           const atomId = str(args, 'atomId');
           result = atomId ? readMemoryEvidence(options.db, options.privacy, { atomId, viewer, personaContext }) : 'not_found';
@@ -393,7 +424,7 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
             const saved = writeUntrustedClaim(options.db, {
               newClaimId: id, scopeKey: scopeKeyOf(event), visibility: visibilityOf(event), content, subjectKey, personaId, meta,
             }, 'append');
-            result = saved && 'reviewId' in saved ? '记忆内容与高可信事实冲突，已提交人工审核' : '记忆已保存';
+            result = !saved ? '未新增记忆' : 'reviewId' in saved ? '记忆内容与高可信事实冲突，已提交人工审核' : '记忆已保存';
           } else {
             // 原子落盘 + FTS：进程崩在两步之间会留下"有原子、搜不到"的幽灵记忆。
             const save = options.db.transaction(() => {
@@ -422,7 +453,9 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
         } else if (name === 'memory_supersede') {
           const content = str(args, 'content');
           const subjectKey = str(args, 'subjectKey');
-          if (!content || !subjectKey) return { ok: false, reason: '缺少更替参数' };
+          const targetAtomId = str(args, 'targetAtomId');
+          if (!content || !subjectKey || !targetAtomId) return { ok: false, reason: '缺少更替参数' };
+          const target = options.db.prepare<[string], { expires_at: number | null }>('SELECT expires_at FROM atoms WHERE id = ?').get(targetAtomId);
           const saved = writeUntrustedClaim(options.db, {
             scopeKey: scopeKeyOf(event),
             visibility: visibilityOf(event),
@@ -430,9 +463,10 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
             subjectKey,
             personaId,
             meta: { origin: 'tool_memory_supersede', sourceTrust: externalMemoryContext.has(event) ? 'external_tool' : 'model_or_third_party' },
-            ...(str(args, 'targetAtomId') ? { targetAtomId: str(args, 'targetAtomId')! } : {}),
+            targetAtomId,
+            expiresAt: target?.expires_at ?? undefined,
           }, 'supersede');
-          result = saved && 'reviewId' in saved ? '记忆内容与高可信事实冲突，已提交人工审核' : '记忆已更替';
+          result = !saved ? '未更替记忆' : 'reviewId' in saved ? '记忆内容与高可信事实冲突，已提交人工审核' : '记忆已更替';
         } else if (name === 'read_inbound_file') {
           const reader = inboundFileReader(options.media);
           if (!reader) return { ok: false, reason: '缺少媒体库能力' };

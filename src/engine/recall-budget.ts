@@ -20,7 +20,7 @@ export function createRecallBudgetRunner() {
   return async function run(
     event: UnifiedMessageEvent | undefined,
     signal: AbortSignal,
-    execute: (signal: AbortSignal) => Promise<string>,
+    execute: (signal: AbortSignal, remainingChars: number) => Promise<string>,
   ): Promise<string> {
     signal.throwIfAborted();
     if (!event) return EXHAUSTED;
@@ -40,7 +40,7 @@ export function createRecallBudgetRunner() {
     const startedAt = performance.now();
     const deadline = createDeadline(signal, remainingMs, 'MEMORY_RECALL_BUDGET');
     try {
-      const result = await raceWithSignal(execute(deadline.signal), deadline.signal);
+      const result = await raceWithSignal(execute(deadline.signal, remainingChars), deadline.signal);
       const text = result.length <= remainingChars ? result : result.slice(0, remainingChars);
       budget.chars += text.length;
       return text;

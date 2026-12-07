@@ -4,6 +4,7 @@ import { raceWithSignal } from '../engine/timeout.ts';
 import { readVectorIndexMarker } from './indexes.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { enqueueMemoryReview } from './review-queue.ts';
+import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { isMemorySourceTrust, memoryMeta, persistedClaimTrustRank } from './source-trust.ts';
 import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
 import { applySupersede } from './supersede.ts';
@@ -14,7 +15,8 @@ const CROSS_SUBJECT_PROMPT = `${SYSTEM_PROMPT}\nFor claims with different subjec
 const SEEDS = 32;
 const CANDIDATES = 32;
 const MAX_CALLS = 4;
-const ACTIVE = `kind = 'claim' AND is_active = 1 AND expires_at IS NULL AND subject_key NOT GLOB 'episode:*'`;
+const ACTIVE = `a.kind = 'claim' AND a.is_active = 1 AND a.expires_at IS NULL AND a.subject_key NOT GLOB 'episode:*'
+  AND ${eligibleReviewEvidenceSql('a')}`;
 interface Claim { id: string; seq: number; scope_key: ScopeKey; visibility: Visibility; persona_id: string | null; subject_key: string; content: string; anchors: string; created_at: number; meta: string }
 interface Source { id: string; content: string; created_at: number }
 interface Decision { decision: 'duplicate' | 'contradiction'; winnerId: string; sourceIds: string[]; reason: string }
@@ -73,6 +75,7 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
     return db.prepare(`SELECT s.id, s.content, s.created_at FROM links l JOIN atoms s ON s.id = l.dst_id
       WHERE l.src_id = ? AND l.relation = 'DERIVED_FROM' AND l.scope_key = ? AND l.visibility = ?
       AND s.kind = 'utterance' AND s.scope_key = ? AND s.visibility = ? AND s.persona_id IS ? AND ${filter.sql}
+      AND ${eligibleReviewEvidenceSql('s')}
       AND length(s.content) BETWEEN 1 AND 1000 ORDER BY s.seq DESC LIMIT 5`)
       .all(claim.id, claim.scope_key, claim.visibility, claim.scope_key, claim.visibility, claim.persona_id, ...filter.params) as Source[];
   }
@@ -145,7 +148,7 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
       if (result.decision === 'duplicate' && originals.some((list) => !list.some((source) => cited.has(source.id)))) return false;
       for (let i = 0; i < claims.length; i++) {
         const claim = claims[i]!;
-        const fresh = db.prepare(`SELECT * FROM atoms WHERE id = ? AND ${ACTIVE}`).get(claim.id) as Claim | undefined;
+        const fresh = db.prepare(`SELECT a.* FROM atoms a WHERE a.id = ? AND ${ACTIVE}`).get(claim.id) as Claim | undefined;
         if (!fresh || JSON.stringify(fresh) !== JSON.stringify(claim) || JSON.stringify(sources(fresh)) !== JSON.stringify(originals[i])) return false;
       }
       const previousMeta = memoryMeta(winner.meta);
@@ -158,13 +161,22 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
       if (cross && result.decision !== 'duplicate') return false;
       const weakConflict = winnerRank <= 2 && claims.some((claim) => persistedClaimTrustRank(memoryMeta(claim.meta)) >= 3);
       if (cross || weakConflict) {
+        const quarantine = !cross && weakConflict && result.decision === 'contradiction';
+        const proposedSourceIds = quarantine ? db.prepare<unknown[], string>(`SELECT a.id FROM links l JOIN atoms a ON a.id = l.dst_id
+          WHERE l.src_id = ? AND l.relation = 'DERIVED_FROM' AND l.scope_key = ? AND l.visibility = ?
+            AND a.kind = 'utterance' AND length(trim(a.content)) > 0
+            AND a.scope_key = l.scope_key AND a.visibility = l.visibility AND a.persona_id IS ?
+            AND NOT EXISTS (SELECT 1 FROM links shared WHERE shared.src_id = ? AND shared.dst_id = a.id
+              AND shared.relation = 'DERIVED_FROM' AND shared.scope_key = l.scope_key AND shared.visibility = l.visibility)`)
+          .pluck().all(winner.id, winner.scope_key, winner.visibility, winner.persona_id, claims[1 - winnerIndex]!.id) : undefined;
         enqueueMemoryReview(db, {
           kind: cross ? 'cross_subject_merge' : 'trust_conflict',
           scopeKey: winner.scope_key, visibility: winner.visibility, personaId: winner.persona_id,
-          dedupeKey: JSON.stringify([...targetAtomIds].sort()),
+          dedupeKey: quarantine ? JSON.stringify(['contradiction', winner.id, ...targetAtomIds]) : JSON.stringify([...targetAtomIds].sort()),
           evidence: [...new Set(originals.flat().map(({ id }) => id))],
           payload: { targetAtomIds, subjectKey: winner.subject_key, content: winner.content,
-            anchors: winner.anchors.split(/\s+/), reason: result.reason, meta },
+            anchors: winner.anchors.split(/\s+/), reason: result.reason, meta,
+            ...(quarantine ? { proposedAtomId: winner.id, proposedSourceIds } : {}) },
         }, now());
         return false;
       }
@@ -182,14 +194,14 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
     running = true;
     try {
       const cursor = Number(getLedgerMeta(db, CURSOR) ?? 0);
-      const rows = db.prepare(`SELECT * FROM atoms WHERE ${ACTIVE} AND seq > ? AND length(content) BETWEEN 1 AND 800
-        ORDER BY seq LIMIT ?`).all(cursor, SEEDS) as Claim[];
+      const rows = db.prepare(`SELECT a.* FROM atoms a WHERE ${ACTIVE} AND a.seq > ? AND length(a.content) BETWEEN 1 AND 800
+        ORDER BY a.seq LIMIT ?`).all(cursor, SEEDS) as Claim[];
       let calls = 0;
       let merged = 0;
       for (const seed of rows) {
         signal?.throwIfAborted();
         if (calls >= MAX_CALLS || options.budget().remaining <= 0) return merged;
-        const current = db.prepare(`SELECT * FROM atoms WHERE id = ? AND ${ACTIVE}`).get(seed.id) as Claim | undefined;
+        const current = db.prepare(`SELECT a.* FROM atoms a WHERE a.id = ? AND ${ACTIVE}`).get(seed.id) as Claim | undefined;
         if (!current) {
           setLedgerMetaValue(db, CURSOR, String(seed.seq), now());
           continue;

@@ -18,7 +18,7 @@
 
 - Schema v9 添加 `memory_review_queue`，按作用域、人格、种类和防重键唯一约束待审项。队列维持 `pending`、`approved`、`rejected`、`stale` 状态。历史手工 Studio 声明沿用其存储的 `manual`/`source` 信源，无明确来源的记录按低信源处理。
 - `GET /api/cognitive/reviews` 读取指定 `scopeKey`、可选 `personaId` 和 `status`；Studio 星图提供当前作用域的审核卡。`POST /api/cognitive/reviews/:id/resolve` 使用相同分区以及批准、驳回操作。
-- 审批在单事务中核对活跃及有效期、分区、隐私墙与直接原话边。定期裁剪后的 inactive 原话仍有效。冲突规则将低信源在同分区同主题键的非等同内容送审，文本等同以 NFKC、空白和大小写规范化判断。不同有效期的弱声明也可阻止写入，批准时仍需匹配更替有效期。
+- 审批在单事务中核对活跃及有效期、分区、隐私墙与直接原话边。定期裁剪后的 inactive 原话仍有效。同分区、同主题的低信源冲突进入审核，即使提案指定了不同的有效期。文本等同按 NFKC、空白和大小写规范化判断。重复提议将新原话并入同一待审或驳回记录。显式更正只替换选定目标，临时事实沿用该目标的到期时间。没有同有效期替换目标或同键可信事实存在歧义时，批准可追加独立事实。
 - `POST /api/cognitive/supersede/batch/:atomId/rollback` 撤销整批。原文与 `DERIVED_FROM` 留存。向量恢复复用现有归档。
 - `core_block_proposal` 保留给 P3；核心块草案生成与发布在下一阶段接通。
 

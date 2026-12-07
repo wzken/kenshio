@@ -1190,7 +1190,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       const reason = await runReasonLoop({
         llm: llmWithCaller(options.llm, callerId),
         onFirstChatRequest: () => {
-          if (recalled?.hits.length) recall?.recordAutoAccess?.(recalled.hits.map((hit) => hit.atomId));
+          const ids = new Set([...(recalled?.hits.map((hit) => hit.atomId) ?? []), ...frame.personaMemoryIds]);
+          if (ids.size) recall?.recordAutoAccess?.([...ids]);
         },
         pipeline,
         event,

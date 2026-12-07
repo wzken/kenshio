@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDistiller } from '../../src/ledger/distiller.ts';
 import { openLoopExpiry } from '../../src/ledger/open-loops.ts';
+import { createProfileSynthesizer } from '../../src/ledger/profile-synthesizer.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
 import { resolveMemoryReview } from '../../src/ledger/review-resolution.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
@@ -10,6 +11,7 @@ import { openLedgerDb } from './ledger-test-utils.ts';
 const scopeKey = 'qq:private:u1';
 const visibility = 'private';
 const start = Date.UTC(2026, 11, 1, 1);
+const day = 86_400_000;
 const viewer = { scopeKey, network: 'qq', chatType: 'private', uid: 'u1' } as const;
 
 const cleanups: Array<() => void> = [];
@@ -22,6 +24,189 @@ function setup() {
 }
 
 describe('P3 durable memory', () => {
+  it.each(['approve', 'reject'] as const)('keeps newer facts queued while a multi-block draft awaits %s', async (action) => {
+    const { db, cognitive } = setup();
+    const llm = createFakeLlm();
+    let now = start;
+    let remaining = 0;
+    let usageCalls = 0;
+    const synthesize = createProfileSynthesizer({ db, llm: llm.service, now: () => now,
+      budget: () => ({ day: 'test', limit: 1, spent: 1 - remaining, remaining }),
+      recordUsage: () => { usageCalls += 1; return 1; } });
+    const addClaims = (offset: number, count: number) => Array.from({ length: count }, (_, index) => {
+      const i = offset + index;
+      return cognitive.appendClaim({ scopeKey, visibility, subjectKey: `profile:fact-${i}`, content: `确认偏好 ${i}`,
+        createdAt: now, meta: { sourceTrust: 'admin_explicit', confidence: 1 } });
+    });
+    const cursor = () => db.prepare('SELECT last_seq, updated_at FROM distill_cursor WHERE scope_key = ?')
+      .get(`profile-synthesis:${JSON.stringify([scopeKey, null])}`);
+    const pending = () => db.prepare<[], { id: string; dedupe_key: string; payload_json: string; expected_revision: number }>(
+      "SELECT id, dedupe_key, payload_json, expected_revision FROM memory_review_queue WHERE status = 'pending' ORDER BY dedupe_key",
+    ).all();
+    const key = 'procedural:rules';
+    const initial = addClaims(0, 5);
+    llm.controller.reply = JSON.stringify({
+      [key]: { content: '规则甲', claimIds: initial.map(({ id }) => id) },
+      'profile:boundaries': { content: '边界甲', claimIds: [initial[0]!.id] },
+    });
+    expect(await synthesize()).toBe(0);
+    expect(cursor()).toBeUndefined();
+    remaining = 1;
+    expect(await synthesize()).toBe(2);
+    const initialCursor = { last_seq: initial.at(-1)!.seq, updated_at: now };
+    const firstReviews = pending();
+    expect(cursor()).toEqual(initialCursor);
+    const later = addClaims(5, 36);
+    const revised = { content: '规则乙', claimIds: later.slice(0, 5).map(({ id }) => id) };
+    llm.controller.reply = JSON.stringify({ [key]: revised });
+    now += day;
+    expect(await synthesize()).toBe(0);
+    expect(usageCalls).toBe(1);
+    expect(cursor()).toEqual(initialCursor);
+    expect(pending()).toEqual(firstReviews);
+
+    const terminal = action === 'approve' ? 'approved' : 'rejected';
+    expect(resolveMemoryReview(db, { id: firstReviews[0]!.id, caller: viewer, personaId: null, action, now })).toBe(terminal);
+    expect(await synthesize()).toBe(0);
+    expect(usageCalls).toBe(1);
+    expect(pending()).toEqual(firstReviews.slice(1));
+    expect(resolveMemoryReview(db, { id: firstReviews[1]!.id, caller: viewer, personaId: null, action, now })).toBe(terminal);
+
+    expect(await synthesize()).toBe(1);
+    expect(usageCalls).toBe(2);
+    expect(pending()[0]).toMatchObject({ expected_revision: action === 'approve' ? 1 : 0 });
+    expect(JSON.parse(pending()[0]!.payload_json)).toEqual({ key, ...revised, inputClaimIds: later.slice(0, 31).map(({ id }) => id) });
+    expect(cursor()).toEqual({ last_seq: later[30]!.seq, updated_at: now });
+    expect(await synthesize()).toBe(0);
+    expect(llm.calls).toHaveLength(2);
+  });
+
+  it('throttles an unusable synthesis response without consuming facts', async () => {
+    const { db, cognitive } = setup();
+    const llm = createFakeLlm({ reply: '{"profile:summary":{"content":"引用不存在的事实","claimIds":["missing"]}}' });
+    let now = start;
+    const synthesize = createProfileSynthesizer({ db, llm: llm.service, now: () => now,
+      budget: () => ({ day: 'test', limit: 1, spent: 0, remaining: 1 }), recordUsage: () => 0 });
+    const claims = Array.from({ length: 5 }, (_, i) => cognitive.appendClaim({ scopeKey, visibility,
+      subjectKey: `profile:fact-${i}`, content: `确认偏好 ${i}`, meta: { sourceTrust: 'admin_explicit', confidence: 1 } }).id);
+    expect(await synthesize()).toBe(0);
+    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(0);
+    llm.controller.reply = JSON.stringify({ 'profile:summary': { content: '总结新偏好', claimIds: claims } });
+    now += day - 1;
+    expect(await synthesize()).toBe(0);
+    expect(llm.calls).toHaveLength(1);
+    now += 1;
+    expect(await synthesize()).toBe(1);
+    expect(llm.calls).toHaveLength(2);
+  });
+
+  it.each([33, 37])('advances past valid abstention and retains a qualifying tail from %s facts', async (count) => {
+    const { db, cognitive } = setup();
+    const llm = createFakeLlm({ reply: '{}' });
+    let now = start;
+    const synthesize = createProfileSynthesizer({ db, llm: llm.service, now: () => now,
+      budget: () => ({ day: 'test', limit: 1, spent: 0, remaining: 1 }), recordUsage: () => 0 });
+    const claims = Array.from({ length: count }, (_, i) => cognitive.appendClaim({ scopeKey, visibility,
+      subjectKey: `profile:fact-${i}`, content: `确认偏好 ${i}`, meta: { sourceTrust: 'admin_explicit', confidence: 1 } }));
+    const tail = claims.slice(-5).map(({ id }) => id);
+    const callClaims = () => {
+      const request = llm.calls.at(-1)!;
+      const payload = JSON.parse(String(request.messages.at(-1)?.content)) as { claims: Array<{ id: string }> };
+      return payload.claims.map(({ id }) => id);
+    };
+    expect(await synthesize()).toBe(0);
+    expect(callClaims()).toEqual(claims.slice(0, -5).map(({ id }) => id));
+    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(claims.at(-6)!.seq);
+    llm.controller.reply = JSON.stringify({ 'profile:summary': { content: '摘要包含尾部事实', claimIds: tail } });
+    now += day;
+    expect(await synthesize()).toBe(1);
+    expect(callClaims()).toEqual(tail);
+    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(claims.at(-1)!.seq);
+  });
+
+  it('spends the remaining model budget on eligible partitions even when a newer partition is blocked', async () => {
+    const { db, cognitive } = setup();
+    const llm = createFakeLlm();
+    const eligibleScope = 'qq:private:u2';
+    let remaining = 1;
+    const synthesize = createProfileSynthesizer({ db, llm: llm.service, now: () => start,
+      budget: () => ({ day: 'test', limit: 1, spent: 1 - remaining, remaining }),
+      recordUsage: () => { remaining = 0; return 1; } });
+    const claimIds = (partition: typeof scopeKey | typeof eligibleScope) => Array.from({ length: 5 }, (_, i) => cognitive.appendClaim({
+      scopeKey: partition, visibility, subjectKey: `profile:fact-${i}`, content: `确认偏好 ${i}`,
+      meta: { sourceTrust: 'admin_explicit', confidence: 1 },
+    }).id);
+    const eligible = claimIds(eligibleScope);
+    const blocked = claimIds(scopeKey);
+    const key = 'profile:summary';
+    enqueueMemoryReview(db, { kind: 'core_block_proposal', scopeKey, visibility, dedupeKey: key,
+      expectedRevision: 0, payload: { key, content: '等待审核的摘要', claimIds: blocked } }, start);
+    llm.controller.reply = JSON.stringify({ [key]: { content: '另一个会话摘要', claimIds: eligible } });
+    expect(await synthesize()).toBe(1);
+    expect(llm.calls.map(({ sessionId }) => sessionId)).toEqual([`profile-synthesis:${JSON.stringify([eligibleScope, null])}`]);
+    expect(remaining).toBe(0);
+    expect(db.prepare('SELECT scope_key FROM distill_cursor').pluck().all())
+      .toEqual([`profile-synthesis:${JSON.stringify([eligibleScope, null])}`]);
+  });
+
+  it('preserves a pending review inserted while the model is generating a draft', async () => {
+    const { db, cognitive } = setup();
+    const key = 'profile:summary';
+    const claimIds = Array.from({ length: 5 }, (_, i) => cognitive.appendClaim({ scopeKey, visibility,
+      subjectKey: `profile:fact-${i}`, content: `确认偏好 ${i}`, meta: { sourceTrust: 'admin_explicit', confidence: 1 } }).id);
+    const llm = createFakeLlm({ reply: JSON.stringify({ [key]: { content: '生成中的摘要', claimIds } }) });
+    const synthesize = createProfileSynthesizer({ db, now: () => start,
+      budget: () => ({ day: 'test', limit: 1, spent: 0, remaining: 1 }), recordUsage: () => 0,
+      llm: { ...llm.service, async chat(request) {
+        enqueueMemoryReview(db, { kind: 'core_block_proposal', scopeKey, visibility, dedupeKey: key, expectedRevision: 0,
+          payload: { key, content: '先入队的摘要', claimIds } }, start);
+        return llm.service.chat(request);
+      } },
+    });
+    expect(await synthesize()).toBe(0);
+    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(0);
+    expect(db.prepare("SELECT json_extract(payload_json, '$.content') FROM memory_review_queue").pluck().all()).toEqual(['先入队的摘要']);
+  });
+
+  it.each(['before synthesis', 'during synthesis', 'after synthesis', 'after manual draft'] as const)(
+    'excludes an episode with a source quarantined %s', async (when) => {
+      const { db, cognitive } = setup();
+      const key = 'profile:summary';
+      const originals = Array.from({ length: 4 }, (_, i) => cognitive.appendUtterance({ scopeKey, visibility, authorId: 'u1',
+        content: `既有事件记录 ${i}`, meta: { origin: 'inbound' }, createdAt: start }).id);
+      const episode = cognitive.appendClaim({ scopeKey, visibility, subjectKey: 'episode:2026-12-01', content: '既有情景记录',
+        sourceAtomIds: originals, meta: { sourceTrust: 'inbound_private', confidence: 0.85 } });
+      const clean = Array.from({ length: 4 }, (_, i) => cognitive.appendClaim({ scopeKey, visibility,
+        subjectKey: `profile:fact-${i}`, content: `确认偏好 ${i}`, meta: { sourceTrust: 'admin_explicit', confidence: 1 } }).id);
+      const quarantine = () => enqueueMemoryReview(db, { kind: 'trust_conflict', scopeKey, visibility, dedupeKey: 'source-conflict',
+        payload: { proposedSourceIds: [originals[0]!] } }, start);
+      const llm = createFakeLlm({ reply: JSON.stringify({ [key]: { content: '新核心块', claimIds: clean } }) });
+      const synthesize = createProfileSynthesizer({ db, now: () => start,
+        budget: () => ({ day: 'test', limit: 1, spent: 0, remaining: 1 }), recordUsage: () => 0,
+        llm: { ...llm.service, async chat(request) {
+          if (when === 'during synthesis') quarantine();
+          return llm.service.chat(request);
+        } },
+      });
+      if (when === 'before synthesis') quarantine();
+      if (when === 'after manual draft') {
+        enqueueMemoryReview(db, { kind: 'core_block_proposal', scopeKey, visibility, dedupeKey: key,
+          expectedRevision: 0, evidence: originals, payload: { key, content: '引述旧情景', claimIds: [episode.id] } }, start);
+      } else {
+        expect(await synthesize()).toBe(when === 'after synthesis' ? 1 : 0);
+      }
+      if (when === 'before synthesis' || when === 'during synthesis') {
+        expect(llm.calls).toHaveLength(when === 'before synthesis' ? 0 : 1);
+        expect(db.prepare("SELECT 1 FROM memory_review_queue WHERE kind = 'core_block_proposal'").get()).toBeUndefined();
+        expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(when === 'before synthesis' ? undefined : 0);
+        return;
+      }
+      quarantine();
+      const reviewId = db.prepare<[], string>("SELECT id FROM memory_review_queue WHERE kind = 'core_block_proposal'").pluck().get()!;
+      expect(resolveMemoryReview(db, { id: reviewId, caller: viewer, personaId: null, action: 'approve', now: start })).toBe('stale');
+      expect(cognitive.coreBlocks.get(scopeKey, key)).toBeUndefined();
+    });
+
   it.each([false, true])('writes a permanent resolution without superseding the loop (late: %s)', async (late) => {
     const { db, cognitive } = setup();
     let now = start;

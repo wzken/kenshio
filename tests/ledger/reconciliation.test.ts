@@ -2,8 +2,11 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatRequest, ChatResult, LlmService } from '../../src/contracts.ts';
 import { createReconciliation } from '../../src/ledger/reconciliation.ts';
-import { VECTOR_INDEX_MARKER } from '../../src/ledger/indexes.ts';
+import { indexAtomFts, VECTOR_INDEX_MARKER } from '../../src/ledger/indexes.ts';
+import { createRecallService } from '../../src/ledger/recall.ts';
 import { setLedgerMetaValue } from '../../src/ledger/schema.ts';
+import { resolveMemoryReview } from '../../src/ledger/review-resolution.ts';
+import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
 import { openLedgerDb, openVectorLedgerDb, insertVector, seedAtom, type TestDb } from './ledger-test-utils.ts';
 
 const now = 1_800_000_000_000;
@@ -40,6 +43,75 @@ describe('offline reconciliation', () => {
     expect(db.prepare("SELECT dst_id FROM links WHERE relation='DERIVED_FROM' AND src_id NOT IN ('first','second') ORDER BY dst_id").all()).toEqual([{ dst_id: 'utter-first' }, { dst_id: 'utter-second' }]);
   });
 
+  it('approves the two cited targets when reconciliation prefers a lower-trust duplicate', async () => {
+    db = openLedgerDb();
+    const scopeKey = 'qq:group:100';
+    seed(db, 'first', { scopeKey, id: 'first' });
+    seed(db, 'second', { scopeKey, id: 'second' });
+    db.prepare('UPDATE atoms SET meta = ? WHERE id = ?').run(JSON.stringify({ sourceTrust: 'inbound_group' }), 'first');
+    expect(await writer(db, async () => answer())()).toBe(0);
+    const review = db.prepare<[], { id: string }>("SELECT id FROM memory_review_queue WHERE kind = 'trust_conflict'").get()!;
+    expect(db.prepare("SELECT is_active FROM atoms WHERE id = 'second'").pluck().get()).toBe(1);
+    expect(resolveMemoryReview(db, { id: review.id, caller: { scopeKey, network: 'qq', chatType: 'group' },
+      personaId: null, action: 'approve', now })).toBe('approved');
+    expect(db.prepare("SELECT dst_id FROM links WHERE relation = 'SUPERSEDES' ORDER BY dst_id").pluck().all()).toEqual(['first', 'second']);
+  });
+
+  it.each(['approve', 'reject'] as const)('quarantines only the lower-trust contradiction and its distinct evidence until %s', async (action) => {
+    db = openLedgerDb();
+    const scopeKey = 'qq:group:100';
+    const caller = { scopeKey, network: 'qq', chatType: 'group' } as const;
+    seed(db, 'first', { scopeKey, id: 'first', content: 'usual tea is oolong', anchors: ['usual', 'tea'] });
+    seed(db, 'second', { scopeKey, id: 'second', content: 'usual tea is jasmine', anchors: ['usual', 'tea'] });
+    db.prepare("UPDATE atoms SET meta = ? WHERE id = 'first'").run(JSON.stringify({ sourceTrust: 'inbound_group' }));
+    db.prepare("INSERT INTO links (src_id, dst_id, relation, scope_key, visibility, created_at) VALUES ('second','utter-first','DERIVED_FROM',?,'group_shared',?)")
+      .run(scopeKey, now);
+    for (const row of db.prepare<[], { seq: number; content: string }>('SELECT seq, content FROM atoms').all()) indexAtomFts(db, row);
+    const recall = createRecallService(db);
+    const automatic = (text: string) => recall.recall({ scopeKey, viewer: caller, text, automatic: { inboundAtomIds: [] } }).hits.map(({ atomId }) => atomId);
+    expect(automatic('usual tea')).toEqual(expect.arrayContaining(['first', 'second']));
+    const chat = vi.fn(async () => answer('contradiction', ['utter-second']));
+    const reconcile = writer(db, chat);
+    expect(await reconcile()).toBe(0);
+    const review = db.prepare<[], { id: string; payload_json: string }>("SELECT id, payload_json FROM memory_review_queue WHERE kind = 'trust_conflict'").get()!;
+    expect(JSON.parse(review.payload_json)).toMatchObject({ proposedAtomId: 'second', proposedSourceIds: ['utter-second'] });
+    expect(automatic('usual tea')).toContain('first');
+    expect(automatic('usual tea')).not.toContain('second');
+    expect(automatic('source')).toContain('utter-first');
+    expect(automatic('source')).not.toContain('utter-second');
+    expect(db.prepare("SELECT is_active FROM atoms WHERE id = 'second'").pluck().get()).toBe(1);
+    expect(resolveMemoryReview(db, { id: review.id, caller, personaId: null, action, now })).toBe(action === 'approve' ? 'approved' : 'rejected');
+    if (action === 'reject') {
+      expect(automatic('usual tea')).not.toContain('second');
+      expect(await reconcile()).toBe(0);
+      expect(chat).toHaveBeenCalledTimes(1);
+      expect(db.prepare('SELECT COUNT(*) FROM memory_review_queue').pluck().get()).toBe(1);
+    }
+  });
+
+  it.each(['trust_conflict', 'cross_subject_merge'] as const)('stales a %s merge when its evidence is quarantined after enqueue', async (kind) => {
+    const scopeKey = 'qq:group:100';
+    const cross = kind === 'cross_subject_merge';
+    db = cross ? openVectorLedgerDb() : openLedgerDb();
+    const first = seed(db, 'first', { scopeKey, id: 'first', subjectKey: 'user:u1:drink' });
+    const second = seed(db, 'second', { scopeKey, id: 'second', subjectKey: cross ? 'user:u1:tea' : 'user:u1:drink' });
+    db.prepare('UPDATE atoms SET meta = ? WHERE id = ?').run(JSON.stringify({ sourceTrust: 'inbound_group' }), 'first');
+    if (cross) {
+      setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, type: 'float', modelId: 'embedding-model' }));
+      insertVector(db, 'vec_atoms_hot', first, [1, 0, 0, 0]);
+      insertVector(db, 'vec_atoms_cold', second, [1, 0, 0, 0]);
+    }
+
+    expect(await writer(db, async () => answer())()).toBe(0);
+    const review = db.prepare<[string], { id: string }>("SELECT id FROM memory_review_queue WHERE kind = ? AND status = 'pending'").get(kind)!;
+    enqueueMemoryReview(db, { scopeKey, visibility: 'group_shared', kind: 'trust_conflict', dedupeKey: 'later-dispute',
+      payload: { proposedSourceIds: ['utter-second'] } }, now + 1);
+    expect(resolveMemoryReview(db, { id: review.id, caller: { scopeKey, network: 'qq', chatType: 'group' },
+      personaId: null, action: 'approve', now: now + 2 })).toBe('stale');
+    expect(db.prepare("SELECT id FROM atoms WHERE kind = 'claim' AND is_active = 1 ORDER BY id").pluck().all()).toEqual(['first', 'second']);
+    expect(db.prepare("SELECT seq FROM links WHERE relation = 'SUPERSEDES'").all()).toEqual([]);
+  });
+
   it('keeps separate partitions and requires original citation IDs even when content is identical', async () => {
     db = openLedgerDb();
     seed(db, 'first');
@@ -51,6 +123,22 @@ describe('offline reconciliation', () => {
     expect(await writer(db, chat)()).toBe(0);
     expect(chat).toHaveBeenCalledTimes(1);
     expect(db.prepare("SELECT COUNT(*) AS n FROM atoms WHERE kind='claim' AND is_active=1").get()).toEqual({ n: 5 });
+  });
+
+  it.each(['before', 'during'])('honors an evidence review opened %s adjudication', async (timing) => {
+    db = openLedgerDb();
+    seed(db, 'first');
+    seed(db, 'second');
+    const quarantine = () => enqueueMemoryReview(db, { scopeKey: 'qq:group:100', visibility: 'group_shared',
+      kind: 'trust_conflict', dedupeKey: 'dispute', payload: { proposedSourceIds: ['utter-second'] } });
+    if (timing === 'before') quarantine();
+    const chat = vi.fn(async () => {
+      if (timing === 'during') quarantine();
+      return answer();
+    });
+    expect(await writer(db, chat)()).toBe(0);
+    expect(chat).toHaveBeenCalledTimes(timing === 'during' ? 1 : 0);
+    expect(db.prepare("SELECT seq FROM links WHERE relation='SUPERSEDES'").all()).toEqual([]);
   });
 
   it('requires adjudication and aborts cleanly during a pending call', async () => {

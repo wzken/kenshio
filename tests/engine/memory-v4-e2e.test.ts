@@ -29,6 +29,30 @@ describe('P4 真实回合记忆验收', () => {
     harness = undefined;
   });
 
+  it('removes an existing episode from later model requests when Studio rejects its source', async () => {
+    const h = harness = await createLiveHarness();
+    const evidence = h.ctx.cognitive.appendUtterance({ scopeKey, visibility: 'private', authorId: 'u1',
+      content: '蓝砂陶杯运到了', meta: { origin: 'inbound' } });
+    const episode = h.ctx.cognitive.appendClaim({ scopeKey, visibility: 'private', content: '蓝砂陶杯已签收',
+      subjectKey: 'episode:2026-12-01', meta: { category: 'episode' }, sourceAtomIds: [evidence.id] });
+    const turn = async (number: number) => {
+      const index = h.llm.calls.length;
+      await h.send(privateEvent({ text: '蓝砂陶杯怎么样了？', messageId: `cup-delivery-${number}` }));
+      return automaticMemory(h.llm.calls[index]!);
+    };
+    expect(await turn(1)).toContain(episode.content);
+    const review = enqueueMemoryReview(h.db, { kind: 'trust_conflict', scopeKey, visibility: 'private',
+      dedupeKey: 'cup-delivery', payload: { proposedSourceIds: [evidence.id] } });
+    expect(await turn(2)).not.toContain(episode.content);
+    const api = createCognitiveApi({ db: h.db, cognitive: h.ctx.cognitive });
+    const rejection = await api.handle({ method: 'POST', path: `/api/cognitive/reviews/${review.id}/resolve`,
+      body: { scopeKey, action: 'reject' } });
+    expect(rejection).toMatchObject({ status: 200 });
+    const s3 = await turn(3);
+    expect(s3).not.toContain(episode.content);
+    expect(s3).not.toContain(evidence.content);
+  });
+
   it('模型写入的冲突只进待审，真实下一轮 S3 仍只有可信事实', async () => {
     const h = harness = await createLiveHarness();
     const subjectKey = 'user:u1:饮品偏好';

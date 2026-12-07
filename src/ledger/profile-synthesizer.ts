@@ -2,6 +2,7 @@ import type { Database } from 'better-sqlite3';
 import type { DistillBudgetSnapshot, DistillerOptions, LlmUsage, PrivacyViewer, ScopeKey, Visibility } from '../contracts.ts';
 import { createDeadline, raceWithSignal } from '../engine/timeout.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
+import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { enqueueMemoryReview, readReviewSources, type MemoryReview } from './review-queue.ts';
 import { coreBlockStore } from './service.ts';
 
@@ -11,6 +12,7 @@ const LABELS = {
   'profile:boundaries': '偏好与边界',
 };
 const DAY_MS = 86_400_000;
+const MIN_NEW_CLAIMS = 5;
 const CLAIM_LIMIT = 32;
 type BlockKey = keyof typeof LABELS;
 
@@ -30,7 +32,8 @@ const META = "CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END";
 const HIGH_TRUST = `a.kind = 'claim' AND a.is_active = 1 AND (a.expires_at IS NULL OR a.expires_at > ?)
   AND json_extract(${META}, '$.sourceTrust') IN ('admin_explicit', 'inbound_private', 'inbound_group')
   AND typeof(json_extract(${META}, '$.confidence')) IN ('real', 'integer')
-  AND json_extract(${META}, '$.confidence') >= 0.8`;
+  AND json_extract(${META}, '$.confidence') >= 0.8
+  AND ${eligibleReviewEvidenceSql('a')}`;
 
 function blockKey(input: unknown): input is BlockKey {
   return typeof input === 'string' && Object.hasOwn(LABELS, input);
@@ -38,6 +41,24 @@ function blockKey(input: unknown): input is BlockKey {
 
 function object(input: unknown): input is Record<string, unknown> {
   return input !== null && typeof input === 'object' && !Array.isArray(input);
+}
+
+function profileDrafts(text: string, claimIds: ReadonlySet<string>) {
+  let output: unknown;
+  try {
+    output = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!object(output)) return undefined;
+  const drafts: Array<{ key: BlockKey; content: string; claimIds: string[] }> = [];
+  for (const [key, draft] of Object.entries(output)) {
+    if (!blockKey(key) || !object(draft) || typeof draft.content !== 'string' || !draft.content.trim()
+      || [...draft.content].length > 400 || !Array.isArray(draft.claimIds) || !draft.claimIds.length
+      || !draft.claimIds.every((id: unknown) => typeof id === 'string' && claimIds.has(id))) return undefined;
+    drafts.push({ key, content: draft.content.trim(), claimIds: [...new Set(draft.claimIds as string[])] });
+  }
+  return drafts;
 }
 
 interface ProfileSource { id: string; claimId: string }
@@ -51,7 +72,7 @@ function profileSources(db: Database, claimIds: readonly string[]): ProfileSourc
 }
 
 export function approveCoreBlockReview(db: Database, review: MemoryReview, caller: PrivacyViewer, now: number): boolean {
-  const { key, content, claimIds } = review.payload;
+  const { key, content, claimIds, inputClaimIds } = review.payload;
   if (!blockKey(key) || typeof content !== 'string' || !content.trim() || [...content].length > 400
     || !Array.isArray(claimIds) || claimIds.length === 0 || claimIds.length > CLAIM_LIMIT
     || !claimIds.every((id) => typeof id === 'string') || review.expectedRevision === null) return false;
@@ -62,6 +83,16 @@ export function approveCoreBlockReview(db: Database, review: MemoryReview, calle
       AND a.id IN (SELECT value FROM json_each(?))`,
   ).all(now, review.scopeKey, review.visibility, review.personaId, JSON.stringify(claimIds));
   if (valid.length !== referenced.size) return false;
+  // Generated drafts also record uncited model inputs so later trust reviews invalidate tainted drafts.
+  if (inputClaimIds !== undefined) {
+    if (!Array.isArray(inputClaimIds) || inputClaimIds.length > CLAIM_LIMIT
+      || !inputClaimIds.every((id) => typeof id === 'string') || !claimIds.every((id) => inputClaimIds.includes(id))) return false;
+    const eligible = db.prepare<unknown[], number>(`SELECT count(*) FROM atoms a
+      WHERE a.kind = 'claim' AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ?
+        AND a.id IN (SELECT value FROM json_each(?)) AND ${eligibleReviewEvidenceSql('a')}`,
+    ).pluck().get(review.scopeKey, review.visibility, review.personaId, JSON.stringify(inputClaimIds));
+    if (eligible !== inputClaimIds.length) return false;
+  }
   const evidence = profileSources(db, claimIds);
   const supported = new Set(evidence.map(({ claimId }) => claimId));
   if (valid.some(({ id, trust }) => trust !== 'admin_explicit' && !supported.has(id))) return false;
@@ -95,6 +126,10 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
     `INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)
      ON CONFLICT(scope_key) DO UPDATE SET last_seq = excluded.last_seq, updated_at = excluded.updated_at`,
   );
+  const pendingReview = db.prepare(`SELECT 1 FROM memory_review_queue
+    WHERE scope_key = ? AND persona_id IS ? AND kind = 'core_block_proposal' AND status = 'pending' LIMIT 1`);
+  const currentInputs = db.prepare<unknown[], number>(`SELECT count(*) FROM atoms a WHERE ${HIGH_TRUST}
+    AND a.id IN (SELECT value FROM json_each(?))`).pluck();
   return async () => {
     signal?.throwIfAborted();
     const at = now();
@@ -102,7 +137,7 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
       `SELECT a.scope_key, a.persona_id, a.visibility FROM atoms a WHERE ${HIGH_TRUST}
        AND ((a.scope_key GLOB '*:private:*' AND a.visibility = 'private')
             OR (a.scope_key GLOB '*:group:*' AND a.visibility = 'group_shared'))
-       GROUP BY a.scope_key, a.persona_id, a.visibility HAVING count(*) >= 5
+       GROUP BY a.scope_key, a.persona_id, a.visibility HAVING count(*) >= ${MIN_NEW_CLAIMS}
        ORDER BY MAX(a.seq) DESC`,
     ).all(at);
     let calls = 0;
@@ -116,16 +151,20 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
       const filter = privacy.clause({ scopeKey, network: scope.network, chatType: scope.chatType, now: at }, 'a',
         { personaContext: personaId ? { personaId, memoryMode: 'persona' } : undefined });
       const due = db.transaction(() => {
+        // A partition shares one cursor. Keep its facts available until the draft batch is reviewed.
+        if (pendingReview.get(scopeKey, persona)) return undefined;
         const cursor = db.prepare<unknown[], { last_seq: number; updated_at: number }>(
           'SELECT last_seq, updated_at FROM distill_cursor WHERE scope_key = ?',
         ).get(partition);
         if (cursor && at - cursor.updated_at < DAY_MS) return undefined;
-        const claims = db.prepare<unknown[], ProfileClaim>(
+        const eligible = db.prepare<unknown[], ProfileClaim>(
           `SELECT a.id, a.seq, a.content FROM atoms a WHERE ${HIGH_TRUST}
              AND a.scope_key = ? AND a.visibility = ? AND a.seq > ? AND ${filter.sql}
-           ORDER BY a.seq DESC LIMIT ?`,
-        ).all(at, scopeKey, visibility, cursor?.last_seq ?? 0, ...filter.params, CLAIM_LIMIT);
-        if (claims.length < 5) return undefined;
+           ORDER BY a.seq ASC LIMIT ?`,
+        ).all(at, scopeKey, visibility, cursor?.last_seq ?? 0, ...filter.params, CLAIM_LIMIT + MIN_NEW_CLAIMS);
+        if (eligible.length < MIN_NEW_CLAIMS) return undefined;
+        // When a backlog crosses the cap, leave a full qualifying batch for the next round.
+        const claims = eligible.length <= CLAIM_LIMIT ? eligible : eligible.slice(0, eligible.length - MIN_NEW_CLAIMS);
         const current = blocks.list(scopeKey, personaId);
         recordAttempt.run(partition, cursor?.last_seq ?? 0, at);
         return { claims, current };
@@ -147,32 +186,26 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
         signal: deadline.signal,
       })), deadline.signal).finally(deadline.dispose);
       options.recordUsage(now(), response.usage);
-      let output: unknown;
-      try {
-        output = JSON.parse(response.text);
-      } catch {
-        continue;
-      }
-      if (!object(output)) continue;
-      const claimIds = new Set(claims.map(({ id }) => id));
+      const inputClaimIds = claims.map(({ id }) => id);
+      const drafts = profileDrafts(response.text, new Set(inputClaimIds));
+      if (!drafts) continue;
       proposed += db.transaction(() => {
         signal?.throwIfAborted();
+        if (pendingReview.get(scopeKey, persona)) return 0;
+        // A draft can be influenced by any input it was shown, including uncited claims.
+        if (currentInputs.get(now(), JSON.stringify(inputClaimIds)) !== inputClaimIds.length) return 0;
         let count = 0;
-        for (const [key, draft] of Object.entries(output)) {
-          if (!blockKey(key) || !object(draft) || typeof draft.content !== 'string' || !draft.content.trim()
-            || [...draft.content].length > 400 || !Array.isArray(draft.claimIds) || !draft.claimIds.length
-            || !draft.claimIds.every((id: unknown) => typeof id === 'string' && claimIds.has(id))) continue;
+        for (const { key, content, claimIds } of drafts) {
           const previous = current.find((block) => block.key === key);
-          if (previous?.content === draft.content.trim() || (previous && previous.visibility !== visibility)) continue;
-          const ids = [...new Set(draft.claimIds as string[])];
+          if (previous?.content === content || (previous && previous.visibility !== visibility)) continue;
           enqueueMemoryReview(db, {
             kind: 'core_block_proposal', scopeKey, personaId, visibility, dedupeKey: key,
-            payload: { key, content: draft.content.trim(), claimIds: ids },
-            expectedRevision: previous?.revision ?? 0, evidence: profileSources(db, ids).map(({ id }) => id),
+            payload: { key, content, claimIds, inputClaimIds },
+            expectedRevision: previous?.revision ?? 0, evidence: profileSources(db, claimIds).map(({ id }) => id),
           }, at);
           count += 1;
         }
-        recordAttempt.run(partition, claims[0]!.seq, at);
+        recordAttempt.run(partition, claims.at(-1)!.seq, at);
         return count;
       }).immediate();
     }
