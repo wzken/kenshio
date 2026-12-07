@@ -12,7 +12,7 @@ import type {
   LlmService,
   ScopeKey,
 } from '../../src/contracts.ts';
-import { createDistiller, pruneDistilledUtterances } from '../../src/ledger/distiller.ts';
+import { createDistiller } from '../../src/ledger/distiller.ts';
 import { indexAtomFts } from '../../src/ledger/indexes.ts';
 import {
   ftsContentOf,
@@ -846,8 +846,8 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(llm.calls).toHaveLength(2);
   });
 
-  it('applies the transcript count limit independently to each persona and shared memory', () => {
-    const { db } = setup();
+  it('applies the transcript count limit independently to each persona and shared memory', async () => {
+    const { db, distiller } = setup();
     const seed = (id: string, personaId?: string) => seedAtom(db, {
       scopeKey: SCOPE, id, createdAt: NOW, ...(personaId ? { personaId } : {}),
     });
@@ -861,13 +861,13 @@ describe('WM-04 单一云端 Distiller', () => {
     cursor.run(JSON.stringify([SCOPE, 'quiet']), quiet, NOW);
     cursor.run(JSON.stringify([SCOPE, 'busy']), busyLast, NOW);
 
-    expect(pruneDistilledUtterances(db, { now: NOW, recentLimit: 2 })).toBe(1);
+    expect(await distiller.pruneWithEpisodes({ now: NOW, recentLimit: 2 })).toBe(1);
     expect(db.prepare('SELECT id FROM atoms WHERE is_active = 1 ORDER BY seq').pluck().all())
       .toEqual(['shared', 'quiet', 'busy-middle', 'busy-last']);
   });
 
-  it('仅软清理已蒸馏且超过近期窗口的 utterance，claim 与 core_blocks 保留', () => {
-    const { db } = setup();
+  it('仅软清理已蒸馏且超过近期窗口的 utterance，claim 与 core_blocks 保留', async () => {
+    const { db, distiller } = setup();
     const oldSeq = seedUtterance(
       db,
       'old-utterance',
@@ -903,7 +903,7 @@ describe('WM-04 单一云端 Distiller', () => {
     });
     const beforeCount = Number((db.prepare('SELECT COUNT(*) AS c FROM atoms').get() as { c: number }).c);
 
-    expect(pruneDistilledUtterances(db, { now: NOW })).toBe(1);
+    expect(await distiller.pruneWithEpisodes({ now: NOW })).toBe(1);
 
     const old = db.prepare(
       'SELECT is_active, enriched_text, media_sha256, meta FROM atoms WHERE seq = ?',

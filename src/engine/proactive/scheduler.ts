@@ -1,3 +1,4 @@
+import { openLoopKey, openLoopIsDue } from '../../ledger/open-loops.ts';
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type {
@@ -143,6 +144,7 @@ interface ProactiveActionResult {
 }
 
 interface ProactiveExecution {
+  openLoopId?: string;
   personaContext: PersonaContext;
   scopeKey: ScopeKey;
   at: number;
@@ -187,6 +189,7 @@ interface DirectiveState {
   lastError?: string;
   lastDeferReason?: string;
   sourceAtomId?: string;
+  openLoopId?: string;
 }
 
 interface FeedbackStats {
@@ -697,6 +700,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   function checkCurrentGates(input: ProactiveExecution, config: ProactiveConfig): string | undefined {
     if (input.signal.aborted) return 'actor_cancelled';
     const at = Math.max(input.at, now());
+    if (input.openLoopId && (!openLoopIsDue(db, input.openLoopId, at) || config.followUp?.enabled === false)) return 'open_loop_unavailable';
     const viewer = viewerOf(input.scopeKey, at);
     const rhythm = evaluateProactiveRhythm({
       db, privacy, config, scopeKey: input.scopeKey, viewer, personaContext: input.personaContext, now: at,
@@ -787,6 +791,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         content,
         impulseId: input.impulse.id,
         idempotencyKey: input.idempotencyKey,
+        ...(input.openLoopId ? { followupAtomIds: input.directives.map((item) => item.atomId) } : {}),
       }],
       { impulse: input.impulse, signal: input.signal },
     );
@@ -905,10 +910,19 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       const reclaimed = reclaimStmt.run(JSON.stringify([...activeClaims]), at - sendingTimeoutMs).changes;
       const rows = selectDue.all(at, maxDirectives) as DirectiveRow[];
       const grouped = new Map<ScopeKey, Array<{ row: DirectiveRow; state: DirectiveState }>>();
+      const loopBatches: Array<[ScopeKey, Array<{ row: DirectiveRow; state: DirectiveState }>]> = [];
       for (const row of rows) {
         const state = parseDirective(row.directive_json);
         if (!state || state.kind !== 'followup') continue;
         const scopeKey = row.scope_key as ScopeKey;
+        if (state.openLoopId) {
+          if (!openLoopIsDue(db, state.openLoopId, at)) {
+            ack([row.id], at);
+            continue;
+          }
+          loopBatches.push([scopeKey, [{ row, state }]]);
+          continue;
+        }
         const list = grouped.get(scopeKey) ?? [];
         list.push({ row, state });
         grouped.set(scopeKey, list);
@@ -919,7 +933,8 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       let deferred = 0;
       const plans: NativeProactivePlan[] = [];
 
-      for (const [scopeKey, items] of grouped) {
+      for (const [scopeKey, items] of [...grouped, ...loopBatches]) {
+        const openLoopId = items[0]?.state.openLoopId;
         due += items.length;
         const personaContext = activePersona(scopeKey);
         const brainId = personaContext.memoryMode === 'persona' ? personaContext.personaId : null;
@@ -937,6 +952,15 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         defer(inactive, at, 'persona_inactive');
         deferred += inactive.length;
         if (records.length === 0) continue;
+        if (openLoopId) {
+          const visible = privacy.clause(viewerOf(scopeKey, at), 'a', { personaContext });
+          if (!db.prepare(`SELECT 1 FROM atoms a WHERE a.id = ? AND a.scope_key = ? AND a.visibility = ? AND ${visible.sql}`)
+              .get(openLoopId, scopeKey, records[0]!.visibility, ...visible.params)) {
+            defer(records, at, 'source_unavailable');
+            deferred += records.length;
+            continue;
+          }
+        }
         const config = scopeConfig(scopeKey);
         const rhythm = evaluateProactiveRhythm({
           db,
@@ -980,7 +1004,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
           continue;
         }
         const action = await actionFor(scopeKey, config, at, report, decision, rhythm, personaContext);
-        if (action.tier === 'silent') {
+        if (action.tier === 'silent' || (openLoopId && (action.tier === 'react' || action.tier === 'meme'))) {
           defer(records, at, action.reasons[action.reasons.length - 1] ?? 'action_silent');
           deferred += records.length;
           continue;
@@ -992,7 +1016,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         const ids = claimed.map((record) => record.atomId);
         for (const id of ids) activeClaims.add(id);
         const impulse: UnifiedImpulse = {
-          id: `proactive-${scopeKey}-${at}`,
+          id: openLoopId ? openLoopKey(openLoopId) : `proactive-${scopeKey}-${at}`,
           kind: 'proactive',
           scopeKey,
           chatType: chatTypeOf(scopeKey),
@@ -1020,9 +1044,10 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
                 report,
                 config,
                 signal,
-                idempotencyKey: `proactive:${[...ids].sort().join('+')}`,
+                openLoopId,
+                idempotencyKey: openLoopId ? openLoopKey(openLoopId) : `proactive:${[...ids].sort().join('+')}`,
               });
-              if (outcome.ok) ack(ids, now());
+              if (outcome.ok || (openLoopId && outcome.error === 'effect_delivery_unknown')) ack(ids, now());
               else if (outcome.deferReason) {
                 defer(claimed, now(), outcome.deferReason, true);
                 deferred += claimed.length;
@@ -1044,7 +1069,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       }
       return {
         due,
-        scopes: grouped.size + new Set(plans.map((plan) => plan.scopeKey)).size,
+        scopes: new Set([...grouped.keys(), ...loopBatches.map(([scope]) => scope), ...plans.map((plan) => plan.scopeKey)]).size,
         enqueued,
         deferred,
         reclaimed,

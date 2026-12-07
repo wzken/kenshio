@@ -16,6 +16,7 @@ export const name = 'memory-recall';
 export const inject = ['storage', 'cognitive', 'pipeline', 'llm'];
 
 export interface MemoryRecallConfig {
+  timezone?: () => string | undefined;
   embedTimeoutMs?: number;
   backfillIntervalMs?: number;
   /** Explicitly permits sending authorized memory text to the configured provider. */
@@ -32,7 +33,7 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
   const db = ctx.storage.db;
   const log = pluginLogger(ctx, name);
   const controller = new AbortController();
-  const local = createRecallService(db, { log });
+  const local = createRecallService(db, { log, timezone: config.timezone });
   const embeddingGenerations = new WeakMap<Float32Array, string | undefined>();
   function recallCurrentIndex(query: Parameters<RecallService['recall']>[0]): RecallResult {
     const { embedding } = query;

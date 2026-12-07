@@ -213,6 +213,31 @@ describe('W3-01 reply.send 幂等 outbox', () => {
     expect(deliver).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps an open-loop send uncertain after external acceptance and crash before the local receipt', async () => {
+    const { db, deliver, effects } = setup();
+    const effect = { type: 'reply.send', scopeKey: SCOPE, impulseId: 'loop',
+      idempotencyKey: 'proactive:openloop:loop', content: { text: '答辩怎么样？' } } as const;
+    db.exec(`CREATE TRIGGER simulate_crash BEFORE UPDATE ON effect_outbox WHEN NEW.status = 'delivered'
+      BEGIN SELECT RAISE(ABORT, 'local acknowledgment interrupted'); END;`);
+    expect((await effects.dispatch([effect]))[0]?.ok).toBe(false);
+    db.exec('DROP TRIGGER simulate_crash');
+    expect(db.prepare('SELECT status FROM effect_outbox').pluck().get()).toBe('sending');
+    const restarted = createEffectDispatcher({ db, platform: { deliver }, now: () => Date.now() + 300_000 });
+    expect((await restarted.dispatch([effect]))[0]?.error).toBe('effect_delivery_unknown');
+    expect(db.prepare('SELECT status FROM effect_outbox').pluck().get()).toBe('delivery_unknown');
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains an ambiguous adapter receipt for a proactive reminder', async () => {
+    const { db, effects, deliver } = setup(async (req) => ({ ...receipt(req.scopeKey, ''), ok: false, deliveryUnknown: true }));
+    const effect = { type: 'reply.send', scopeKey: SCOPE, impulseId: 'loop',
+      idempotencyKey: 'proactive:openloop:loop', content: { text: '答辩怎么样？' } } as const;
+    await effects.dispatch([effect]);
+    expect((await effects.dispatch([effect]))[0]?.error).toBe('effect_delivery_unknown');
+    expect(db.prepare('SELECT status FROM effect_outbox').pluck().get()).toBe('delivery_unknown');
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
+
   it('bounds transport claims without evicting unexpired keys at capacity', async () => {
     const { db, deliver, effects } = setup();
     const effect = {

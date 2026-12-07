@@ -17,6 +17,7 @@ import type {
 } from '../contracts.ts';
 import { quoteFtsTerms } from './fts-tokenizer.ts';
 import { buildFtsQuery, readVectorIndexMarker, segmentForFts } from './indexes.ts';
+import { timeCandidateSeqs } from './memory-time.ts';
 import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
 import { claimMediaText } from './claim-media.ts';
 
@@ -281,6 +282,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     cold: 1,
     graph: 0.8,
     alias: 1.1,
+    time: 1,
     ...options.weights,
   };
 
@@ -628,6 +630,14 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       paths.push(pathResultFromCache('graph', graphSeq, cache, graphMs + hydrate2Ms));
       paths.push(pathResultFromCache('alias', aliasSeq, cache, aliasMs));
 
+      const timeStarted = performance.now();
+      const timezone = typeof options.timezone === 'function' ? options.timezone() : options.timezone;
+      const timeSeq = timeCandidateSeqs(db, clause, query.text, viewer.now, timezone || 'Asia/Shanghai', candidateLimit);
+      if (timeSeq) {
+        prefetchHydrate(clause, timeSeq, cache);
+        paths.push(pathResultFromCache('time', timeSeq, cache, performance.now() - timeStarted));
+      }
+
       const scores = new Map<number, ScoredAtom>();
       const addedByPath = new Map<RecallPath, number>();
       for (const result of paths) {
@@ -648,7 +658,10 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
         addedByPath.set(result.path, added);
       }
 
-      for (const entry of scores.values()) entry.score *= scoreMultiplier(entry, viewer.now);
+      for (const entry of scores.values()) {
+        entry.score *= scoreMultiplier(entry, viewer.now);
+        if (entry.paths.has('time')) entry.score *= 1.25;
+      }
 
       let ordered = [...scores.entries()].sort(
         (a, b) => b[1].score - a[1].score || a[0] - b[0],

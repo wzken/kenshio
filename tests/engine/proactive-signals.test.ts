@@ -199,6 +199,17 @@ describe('proactive signals 0-Token 信号引擎', () => {
     expect(deduped.signals.some((signal) => signal.motive === 'memory_surprise')).toBe(false);
   });
 
+  it.each(['open', 'resolved'])('keeps %s loops out of the native memory-surprise trigger', async (status) => {
+    const { db, privacy, recall } = setup();
+    const cognitive = createCognitiveLedger(db);
+    cognitive.appendClaim({ scopeKey: SCOPE, visibility: 'group_shared', content: '本周采购咖啡豆', subjectKey: 'coffee',
+      createdAt: NOW, meta: { confidence: 0.95, openLoop: { dueAt: NOW, status } }, expiresAt: NOW + 60_000 });
+    seedAtom(db, { id: 'recent-coffee', scopeKey: SCOPE, content: '最近想喝点咖啡', authorId: 'u1', createdAt: NOW - 1_000 });
+    const report = await evaluateProactiveSignals({ db, privacy, recall, scopeKey: SCOPE, viewer: viewer(SCOPE), now: NOW,
+      config: config({ followUp: { enabled: false }, memorySurprise: { enabled: true, minRecallScore: 0.5 } }) });
+    expect(report.signals.some((signal) => signal.motive === 'memory_surprise')).toBe(false);
+  });
+
   it('跨群记忆被 PrivacyWall 隔离，绝不产生其它群信号', async () => {
     const { db, privacy, recall } = setup();
     const cognitive = createCognitiveLedger(db);

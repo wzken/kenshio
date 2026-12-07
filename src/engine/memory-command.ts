@@ -24,6 +24,7 @@ import { createPersonaResolver, personaContextOf } from './persona-resolve.ts';
  */
 
 const PATH_LABELS: Record<RecallPath, string> = {
+  time: '时间区间',
   fts: '全文',
   hot: '热向量',
   cold: '冷向量',

@@ -1,5 +1,6 @@
 import type { Context, Distiller, DistillerOptions, PluginConfigSchema, ScopeKey } from '../contracts.ts';
-import { createDistiller, pruneDistilledUtterances } from '../ledger/distiller.ts';
+import { createDistiller } from '../ledger/distiller.ts';
+import { createProfileSynthesizer } from '../ledger/profile-synthesizer.ts';
 import { createReconciliation } from '../ledger/reconciliation.ts';
 import { registerMemoryDistillCommand } from '../engine/memory-command.ts';
 import { pluginLogger } from '../plugin-kit.ts';
@@ -44,7 +45,10 @@ export function apply(ctx: Context, config: MemoryDistillConfig = {}): void {
   const timers: Array<ReturnType<typeof setInterval>> = [];
   const distiller = createDistiller({ ...config, db, llm: ctx.llm, signal });
   const reconcile = createReconciliation({ ...config, db, llm: ctx.llm, signal, budget: () => distiller.budget() });
+  const synthesize = createProfileSynthesizer({ ...config, db, llm: ctx.llm, signal,
+    budget: distiller.budget, recordUsage: distiller.recordUsage });
   let scanning = false;
+  let maintaining = false;
 
   function track<T>(task: () => Promise<T>): Promise<T> {
     signal.throwIfAborted();
@@ -97,11 +101,19 @@ export function apply(ctx: Context, config: MemoryDistillConfig = {}): void {
 
   schedule(scan, config.distillIntervalMs ?? DEFAULT_DISTILL_INTERVAL_MS);
   schedule(async () => {
-    signal.throwIfAborted();
-    const count = pruneDistilledUtterances(db, { now: now(), signal });
-    if (count > 0) log.info(`已清理 ${count} 条蒸馏原话索引`);
-    const merged = await reconcile();
-    if (merged > 0) log.info(`已整合 ${merged} 条长期事实`);
+    if (maintaining) return;
+    maintaining = true;
+    try {
+      signal.throwIfAborted();
+      const count = await distiller.pruneWithEpisodes({ now: now(), signal });
+      if (count > 0) log.info(`已清理 ${count} 条蒸馏原话索引`);
+      const merged = await reconcile();
+      if (merged > 0) log.info(`已整合 ${merged} 条长期事实`);
+      const proposed = await synthesize();
+      if (proposed > 0) log.info(`已提交 ${proposed} 条核心块草稿等待审核`);
+    } finally {
+      maintaining = false;
+    }
   }, config.pruneIntervalMs ?? 6 * 60 * 60_000);
 
   ctx.effect(() => async () => {

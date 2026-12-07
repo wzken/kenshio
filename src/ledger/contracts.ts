@@ -601,7 +601,7 @@ export interface WorkingMemoryOptions {
 
 // ---------- 本地四路同源召回（M2） ----------
 
-export type RecallPath = 'fts' | 'hot' | 'cold' | 'graph' | 'alias';
+export type RecallPath = 'fts' | 'hot' | 'cold' | 'graph' | 'alias' | 'time';
 
 export interface RecallQuery {
   personaContext?: PersonaContext;
@@ -671,6 +671,7 @@ export interface RecallService {
 }
 
 export interface RecallOptions {
+  timezone?: string | (() => string | undefined);
   rrfK?: number;
   weights?: Partial<Record<RecallPath, number>>;
   memberAliasTtlMs?: number;
@@ -689,6 +690,8 @@ export interface DistillClaimDraft {
   subjectKey: string;
   category: DistillClaimCategory;
   expiresAt?: number;
+  dueAt?: number;
+  resolvesOpenLoopId?: string;
   confidence: number;
   anchors?: readonly string[];
   /** 证据来源 Utterance 的 seq；写入 DERIVED_FROM。 */

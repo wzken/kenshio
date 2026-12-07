@@ -17,7 +17,7 @@ export function defaultMemoryProfile(
   return [
     { plugin: memoryLedger, services: ['cognitive'] },
     { plugin: memoryRecent, config: { timezone }, services: ['recentHistory', 'workingMemory'] },
-    { plugin: memoryRecall, services: ['recall'] },
+    { plugin: memoryRecall, config: { timezone }, services: ['recall'] },
     {
       plugin: memoryDistill,
       config: { timezone, distillIntervalMs: memoryDistill.readDistillInterval(savedConfig?.(memoryDistill.name, memoryDistill.schema) ?? {}) },

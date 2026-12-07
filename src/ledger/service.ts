@@ -27,6 +27,7 @@ import { createPersonaStore, validatePersonaSelfMemoryContent } from './personas
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { applySupersede, rollbackSupersede, rollbackSupersedeBatch } from './supersede.ts';
 import { persistedClaimTrustRank } from './source-trust.ts';
+import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
 
 type Row = Record<string, unknown>;
 
@@ -83,7 +84,12 @@ function normalizeAnchors(anchors: readonly string[] | undefined): string {
   return (anchors ?? []).map((anchor) => anchor.trim().toLowerCase()).filter(Boolean).join(' ');
 }
 
-function coreBlockStore(db: Database): CoreBlockStore {
+export function coreBlockStore(db: Database): CoreBlockStore {
+  const retiredRevisionKey = (scopeKey: ScopeKey, key: string, personaId?: string) =>
+    `core-block-retired-revision:${JSON.stringify([scopeKey, personaId ?? null, key])}`;
+  const revisionAt = (scopeKey: ScopeKey, key: string, personaId?: string) =>
+    db.prepare<unknown[], { revision: number }>('SELECT revision FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?')
+      .get(scopeKey, key, personaId ?? null)?.revision;
   const list = (scopeKey: ScopeKey, personaId?: string): CoreBlock[] =>
     (db.prepare('SELECT * FROM core_blocks WHERE scope_key = ? AND persona_id IS ? ORDER BY key').all(scopeKey, personaId ?? null) as Row[]).map((row) => ({
       scopeKey: String(row.scope_key) as ScopeKey,
@@ -111,11 +117,12 @@ function coreBlockStore(db: Database): CoreBlockStore {
           validatePersonaSelfMemoryContent(input.content);
           validatePersonaSelfMemoryContent(input.label);
         }
-        const current = db.prepare('SELECT revision FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?').get(input.scopeKey, input.key, input.personaId ?? null) as { revision: number } | undefined;
-        if (input.expectedRevision !== undefined && (current?.revision ?? 0) !== input.expectedRevision) {
+        const current = revisionAt(input.scopeKey, input.key, input.personaId);
+        if (input.expectedRevision !== undefined && (current ?? 0) !== input.expectedRevision) {
           throw new Error(`core block revision conflict: expected ${input.expectedRevision}`);
         }
-        const revision = (current?.revision ?? 0) + 1;
+        const previous = current ?? Number(getLedgerMeta(db, retiredRevisionKey(input.scopeKey, input.key, input.personaId)) ?? 0);
+        const revision = previous + 1;
         db.prepare(
           `INSERT INTO core_blocks (scope_key, key, visibility, label, content, revision, updated_at, meta, persona_id)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -127,9 +134,20 @@ function coreBlockStore(db: Database): CoreBlockStore {
         if (!block) throw new Error('failed to read core block');
         return block;
       });
-      return run();
+      return run.immediate();
     },
-    remove(scopeKey, key, personaId) { return db.prepare('DELETE FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?').run(scopeKey, key, personaId ?? null).changes > 0; },
+    remove(scopeKey, key, personaId) {
+      return db.transaction(() => {
+        const revision = revisionAt(scopeKey, key, personaId);
+        if (revision === undefined) return false;
+        setLedgerMetaValue(db, retiredRevisionKey(scopeKey, key, personaId), String(revision));
+        db.prepare('DELETE FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?').run(scopeKey, key, personaId ?? null);
+        db.prepare(`UPDATE memory_review_queue SET status = 'stale', resolved_at = ?
+          WHERE scope_key = ? AND persona_id IS ? AND dedupe_key = ? AND kind = 'core_block_proposal' AND status = 'pending'`)
+          .run(Date.now(), scopeKey, personaId ?? null, key);
+        return true;
+      }).immediate();
+    },
   };
 }
 

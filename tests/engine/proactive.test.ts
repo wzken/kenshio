@@ -1,3 +1,4 @@
+import { enqueueOpenLoopFollowup } from '../../src/ledger/open-loop-followup.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Database } from 'better-sqlite3';
 import type {
@@ -314,6 +315,20 @@ describe('PROACT-2.0 调度器', () => {
     });
     return { db, deliver, feedback, scheduler, submitted };
   }
+
+  it('dispatches a due memory once using its claim key and skips a resolved sibling', async () => {
+    const { db, scheduler, deliver } = setup();
+    for (const [id, status] of [['exam', 'open'], ['trip', 'resolved']] as const) {
+      createCognitiveLedger(db).appendClaim({ id, scopeKey: SCOPE, visibility: 'group_shared', subjectKey: id,
+        content: '周五答辩', createdAt: NOW - 1000, expiresAt: NOW + MINUTE, meta: { openLoop: { status, dueAt: NOW } } });
+      enqueueOpenLoopFollowup(db, id, NOW, NOW - 1000);
+    }
+    await scheduler.tick(NOW);
+    await scheduler.tick(NOW);
+    expect(db.prepare("SELECT idempotency_key FROM effect_outbox WHERE status = 'delivered'").pluck().all())
+      .toEqual(['proactive:openloop:exam']);
+    expect(deliver).toHaveBeenCalledTimes(1);
+  });
 
   it('defers inactive persona directives and tags generated replies with the active brain', async () => {
     const { db, deliver, scheduler, submitted } = setup();

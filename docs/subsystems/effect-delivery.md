@@ -18,7 +18,7 @@
 
 ## 失败行为
 
-明确失败的回执会释放投递占位。`message.deliver` 收到不确定的回执或抛错时标记 `delivery_unknown`，后续同键请求会被拒绝。这一路径也有独立的 outbox 容量上限。`reply.send` 若投递抛错，仍处于 `sending`，超出等待窗口后可以重试。已有 `delivered` 记录时，`reply.send` 重试只补写账本。
+明确失败的回执会释放投递占位。`message.deliver` 收到不确定的回执或抛错时标记 `delivery_unknown`，后续同键请求会被拒绝。这一路径也有独立的 outbox 容量上限。`reply.send` 若投递抛错，仍处于 `sending`，超出等待窗口后可以重试。已有 `delivered` 记录时，`reply.send` 重试只补写账本。Open Loops 的固定提醒键遇到不确定回执、投递抛错或恢复时的滞留 `sending` 会转为 `delivery_unknown`，终止自动重发。
 
 ## 源码与验证
 

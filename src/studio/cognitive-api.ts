@@ -122,6 +122,7 @@ function resolveGraphName(raw: unknown, aliasByUid: ReadonlyMap<string, string>)
 function coreBlockFromRow(row: Record<string, unknown>): CoreBlock {
   return {
     scopeKey: String(row.scope_key) as ScopeKey,
+    ...(row.persona_id != null ? { personaId: String(row.persona_id) } : {}),
     key: String(row.key),
     visibility: row.visibility as CoreBlock['visibility'],
     label: String(row.label),
@@ -637,8 +638,12 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
           // 核心块是高敏画像（群概况/成员画像）：必须指明作用域，不能退化成全库读取。
           const scopeKey = text(request.query?.scopeKey);
           if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
+          const rawPersona = request.query?.personaId;
+          const personaId = text(rawPersona).trim() || undefined;
+          if (rawPersona != null && !personaId) return error(400, 'invalid personaId');
+          if (personaId && !db.prepare('SELECT 1 FROM personas WHERE id = ?').get(personaId)) return error(400, 'invalid personaId');
           const viewer = viewerFor(scopeKey as ScopeKey);
-          const clause = privacy.clause(viewer, 'b');
+          const clause = privacy.clause(viewer, 'b', { personaContext: personaId ? { personaId, memoryMode: 'persona' } : undefined });
           const rows = db
             .prepare(`SELECT b.* FROM core_blocks b WHERE b.scope_key = ? AND ${clause.sql} ORDER BY b.key`)
             .all(scopeKey, ...clause.params) as Array<Record<string, unknown>>;
@@ -649,6 +654,9 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
           const scopeKey = text(body.scopeKey);
           const key = text(body.key).trim();
           if (!SCOPE_RE.test(scopeKey) || !CORE_BLOCK_KEY_RE.test(key)) return error(400, 'scopeKey/key required');
+          const personaId = text(body.personaId).trim() || undefined;
+          if (personaId && !db.prepare('SELECT 1 FROM personas WHERE id = ?').get(personaId)) return error(400, 'invalid personaId');
+          if (body.personaId != null && !personaId) return error(400, 'invalid personaId');
           const meta = coreBlockMeta(body.meta);
           if (!meta) return error(400, 'meta must be a JSON object');
           if (JSON.stringify(meta).length > 16_384) return error(400, 'meta is too large (max 16KB)');
@@ -667,6 +675,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
           try {
             const block = cognitive.coreBlocks.upsert({
               scopeKey: scopeKey as ScopeKey,
+              personaId,
               key,
               visibility,
               label,
@@ -685,18 +694,22 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
           const scopeKey = text(body.scopeKey || request.query?.scopeKey);
           const key = text(body.key || request.query?.key).trim();
           if (!SCOPE_RE.test(scopeKey) || !CORE_BLOCK_KEY_RE.test(key)) return error(400, 'scopeKey/key required');
+          const rawPersona = body.personaId ?? request.query?.personaId;
+          const personaId = text(rawPersona).trim() || undefined;
+          if (rawPersona != null && !personaId) return error(400, 'invalid personaId');
+          if (personaId && !db.prepare('SELECT 1 FROM personas WHERE id = ?').get(personaId)) return error(400, 'invalid personaId');
           const viewer = viewerFor(scopeKey as ScopeKey);
-          const clause = privacy.clause(viewer, 'b');
+          const clause = privacy.clause(viewer, 'b', { personaContext: personaId ? { personaId, memoryMode: 'persona' } : undefined });
           const visible = db
             .prepare(`SELECT 1 AS hit FROM core_blocks b WHERE b.scope_key = ? AND b.key = ? AND ${clause.sql}`)
             .get(scopeKey, key, ...clause.params);
           if (!visible) {
             const exists = db
-              .prepare('SELECT 1 AS hit FROM core_blocks WHERE scope_key = ? AND key = ?')
-              .get(scopeKey, key);
+              .prepare('SELECT 1 AS hit FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?')
+              .get(scopeKey, key, personaId ?? null);
             return exists ? error(403, 'core block is not visible in this scope') : error(404, 'core block not found');
           }
-          const removed = cognitive.coreBlocks.remove(scopeKey as ScopeKey, key);
+          const removed = cognitive.coreBlocks.remove(scopeKey as ScopeKey, key, personaId);
           return { status: 200, body: { ok: removed, key } };
         }
         case 'GET /api/cognitive/metrics': {

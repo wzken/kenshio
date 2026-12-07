@@ -300,6 +300,7 @@ export async function evaluateProactiveSignals(
           if (row.kind !== 'claim' && row.kind !== 'core_block') continue;
           if (!options.privacy.canRead(options.viewer, atomRecordOf(row), { personaContext: options.personaContext })) continue;
           const meta = parseObject(row.meta);
+          if (meta.openLoop != null) continue;
           const score = clamp01(Number(meta.confidence ?? hit.score));
           if (score < (memory.minRecallScore ?? 0.55)) continue;
           const subject = String(row.subject_key ?? '').trim();

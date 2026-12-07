@@ -14,6 +14,7 @@ import type {
   Visibility,
 } from '../contracts.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
+import { isOpenLoopKey } from '../ledger/open-loops.ts';
 import { parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { applySupersede } from '../ledger/supersede.ts';
 import { canonicalJson } from './canonical-json.ts';
@@ -231,7 +232,8 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
             | { rowid: number; status: string; message_id: string | null; atom_id: string | null; updated_at: number }
             | undefined;
           if (!row) return { effect, ok: false, atomIds: [], error: transportOnly ? 'effect_outbox_full' : 'effect outbox unavailable' };
-          if (transportOnly && row.status === 'delivery_unknown') {
+          const openLoop = !transportOnly && isOpenLoopKey(key);
+          if ((transportOnly || openLoop) && row.status === 'delivery_unknown') {
             return { effect, ok: false, atomIds: [], error: 'effect_delivery_unknown' };
           }
 
@@ -240,6 +242,11 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
             // 另一个在途投递（未超 stale 窗口）→ 让调用方稍后重试，绝不并发重投。
             const stale = createdAt - Number(row.updated_at) >= OUTBOX_STALE_MS;
             // A previous transport-only send may have reached its target before the process stopped.
+            if (openLoop && claimed.changes === 0 && stale) {
+              outbox.prepare("UPDATE effect_outbox SET status = 'delivery_unknown', updated_at = ? WHERE rowid = ? AND status = 'sending'")
+                .run(now(), row.rowid);
+              return { effect, ok: false, atomIds: [], error: 'effect_delivery_unknown' };
+            }
             if (claimed.changes === 0 && (transportOnly || !stale)) {
               return { effect, ok: false, atomIds: [], error: 'effect_in_flight' };
             }
@@ -262,14 +269,15 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
                 ...(signal ? { signal } : {}),
               });
             } catch (error) {
-              if (transportOnly) markUnknown();
+              if (transportOnly || openLoop) markUnknown();
               throw error;
             } finally {
               if (transportOnly) activeTransport.delete(row.rowid);
             }
             if (!receipt.ok) {
-              if (transportOnly && receipt.deliveryUnknown) {
+              if ((transportOnly || openLoop) && receipt.deliveryUnknown) {
                 markUnknown();
+                if (openLoop) return { effect, ok: false, atomIds: [], receipt, error: 'effect_delivery_unknown' };
               } else {
                 outbox
                   .prepare('DELETE FROM effect_outbox WHERE scope_key = ? AND idempotency_key = ?')

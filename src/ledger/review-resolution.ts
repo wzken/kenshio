@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type { PrivacyViewer, SupersedeInput } from '../contracts.ts';
+import { approveCoreBlockReview } from './profile-synthesizer.ts';
 import { enqueueMemoryReview, getMemoryReview, readReviewSources, readScopedUtterances } from './review-queue.ts';
 import type { MemoryReview } from './review-queue.ts';
+import { coreBlockStore } from './service.ts';
 import { memoryMeta, persistedClaimTrustRank, sourceTrustRank } from './source-trust.ts';
 import { applySupersede } from './supersede.ts';
 
@@ -71,6 +73,14 @@ function claimTargets(db: Database, review: MemoryReview, now: number): Target[]
 }
 
 export function memoryReviewCard(db: Database, review: MemoryReview, caller: PrivacyViewer) {
+  if (review.kind === 'core_block_proposal') {
+    const { key, content, claimIds } = review.payload;
+    const current = typeof key === 'string' ? coreBlockStore(db).get(review.scopeKey, key, review.personaId ?? undefined) : undefined;
+    return { id: review.id, kind: review.kind, status: review.status, createdAt: review.createdAt, resolvedAt: review.resolvedAt,
+      content: typeof content === 'string' ? content : '',
+      previous: current?.visibility === review.visibility ? [{ id: current.key, content: current.content }] : [],
+      evidence: readReviewSources(db, review, caller, stringArray(claimIds) ?? []) ?? [], proposedEvidence: [] };
+  }
   const ids = stringArray(review.payload.targetAtomIds) ?? [];
   const target = db.prepare(`SELECT id, content FROM atoms WHERE id = ? AND kind = 'claim'
     AND scope_key = ? AND visibility = ? AND persona_id IS ?`);
@@ -126,8 +136,9 @@ export function resolveMemoryReview(db: Database, input: {
     const review = getMemoryReview(db, input.id, input.caller, input.personaId);
     if (!review) return 'missing';
     if (review.status !== 'pending') return 'resolved';
+    const apply = review.kind === 'core_block_proposal' ? approveCoreBlockReview : approveClaimReview;
     const status = input.action === 'reject' ? 'rejected'
-      : review.kind !== 'core_block_proposal' && approveClaimReview(db, review, input.caller, now) ? 'approved' : 'stale';
+      : apply(db, review, input.caller, now) ? 'approved' : 'stale';
     if (status === 'approved' && review.kind === 'cross_subject_merge') return status;
     const update = db.prepare("UPDATE memory_review_queue SET status = ?, resolved_at = ? WHERE id = ? AND status = 'pending'")
       .run(status, now, review.id);

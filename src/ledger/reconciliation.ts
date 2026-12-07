@@ -14,7 +14,7 @@ const CROSS_SUBJECT_PROMPT = `${SYSTEM_PROMPT}\nFor claims with different subjec
 const SEEDS = 32;
 const CANDIDATES = 32;
 const MAX_CALLS = 4;
-const ACTIVE = `kind = 'claim' AND is_active = 1 AND expires_at IS NULL`;
+const ACTIVE = `kind = 'claim' AND is_active = 1 AND expires_at IS NULL AND subject_key NOT GLOB 'episode:*'`;
 interface Claim { id: string; seq: number; scope_key: ScopeKey; visibility: Visibility; persona_id: string | null; subject_key: string; content: string; anchors: string; created_at: number; meta: string }
 interface Source { id: string; content: string; created_at: number }
 interface Decision { decision: 'duplicate' | 'contradiction'; winnerId: string; sourceIds: string[]; reason: string }
