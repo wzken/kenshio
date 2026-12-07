@@ -269,7 +269,6 @@ export default function App() {
   const [pendingExt, setPendingExt] = React.useState<ExtPageMeta | null>(null);
   // 扩展页安全跨页导航（kenshio:navigate）：只接受白名单 tab/lens + 合法 scopeKey/atomId。
   const [cognitiveTarget, setCognitiveTarget] = React.useState<{
-    lens?: 'space' | 'flow' | 'wm';
     scopeKey?: string;
     atomId?: string;
     seq: number;
@@ -580,7 +579,6 @@ export default function App() {
         const seq = ++navigationSeqRef.current;
         if (tab === 'cognitive') {
           setCognitiveTarget({
-            ...(lens ? { lens } : {}),
             ...(scopeKey ? { scopeKey } : {}),
             ...(atomId ? { atomId } : {}),
             seq,
@@ -1157,7 +1155,6 @@ export default function App() {
           proactiveAvailable={proactiveAvailable}
           activeLens={lens}
           onLensChange={(next) => selectSubTab(next)}
-          initialLens={cognitiveTarget?.lens}
           initialScopeKey={cognitiveTarget?.scopeKey}
           focusAtomId={cognitiveTarget?.atomId}
           navigationSeq={cognitiveTarget?.seq ?? 0}
@@ -1834,7 +1831,7 @@ export default function App() {
               </main>
             ) : (
               <main
-                key={`${activeRoute.nav}:${activeRoute.subTab}`}
+                key={activeRoute.nav === 'cognitive' ? 'cognitive' : `${activeRoute.nav}:${activeRoute.subTab}`}
                 className={cn(
                   'kenshio-view-enter flex-1 overflow-y-auto',
                   activeRoute.nav === 'chat'

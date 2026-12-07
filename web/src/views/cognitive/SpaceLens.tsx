@@ -327,7 +327,8 @@ export function SpaceLens({
   onFocusApplied?: () => void;
   distillAvailable: boolean;
 }): React.JSX.Element {
-  const [graph, setGraph] = React.useState<StudioGraph | null>(null);
+  const [loadedGraph, setLoadedGraph] = React.useState<{ scopeKey: string; data: StudioGraph } | null>(null);
+  const graph = loadedGraph?.scopeKey === scope.scopeKey ? loadedGraph.data : null;
   const [health, setHealth] = React.useState<StudioHealth | null>(null);
   const [members, setMembers] = React.useState<StudioMember[]>([]);
   const [membersOpen, setMembersOpen] = React.useState(false);
@@ -401,6 +402,7 @@ export function SpaceLens({
   const currentZoomRef = React.useRef(1);
   const lastZoomPctRef = React.useRef(100);
   const initialFitDoneRef = React.useRef(false);
+  const settledNodesRef = React.useRef<StarNode[] | null>(null);
 
   const isStarmap = visualMode === 'starmap';
   const isDarkCanvas = isStarmap || theme === 'dark';
@@ -499,7 +501,7 @@ export function SpaceLens({
   // 拉取图谱数据（支持 atSeq 历史切片）
   React.useEffect(() => {
     if (!scope.scopeKey) {
-      setGraph(null);
+      setLoadedGraph(null);
       setHealth(null);
       return;
     }
@@ -515,7 +517,7 @@ export function SpaceLens({
       ...(atSeq !== null ? { atSeq } : {}),
     })
       .then((next) => {
-        if (!cancelled) setGraph(next);
+        if (!cancelled) setLoadedGraph({ scopeKey: scope.scopeKey, data: next });
       })
       .catch((err: unknown) => {
         if (!cancelled) setError(friendlyError(err));
@@ -723,29 +725,52 @@ export function SpaceLens({
       const target = nodeById.get(nodeId);
       const willSelect = opts.select !== false;
       if (willSelect) setSelectedId(nodeId);
-      if (!target || !Number.isFinite(target.x) || !Number.isFinite(target.y)) return;
+      if (target?.x === undefined || target.y === undefined || !Number.isFinite(target.x) || !Number.isFinite(target.y)) return false;
       const fg = fgRef.current;
-      if (!fg) return;
+      if (!fg) return false;
       const nextZoom = clamp(Math.max(2.15, currentZoomRef.current), 1.8, 3.6);
       const drawerOffsetX = willSelect && stageSize.width >= 768 ? 110 / nextZoom : 0;
-      fg.centerAt((target.x as number) + drawerOffsetX, target.y as number, 420);
+      fg.centerAt(target.x + drawerOffsetX, target.y, 420);
       fg.zoom(nextZoom, 420);
       currentZoomRef.current = nextZoom;
       const pctNext = Math.round(nextZoom * 100);
       lastZoomPctRef.current = pctNext;
       setZoomPct(pctNext);
+      return true;
     },
     [nodeById, stageSize.width],
   );
 
-  // 响应外部跨页跳转聚焦指定记忆原子
+  // Let the layout settle before moving the camera, and suppress the default fit after focus.
+  const applyFocus = React.useCallback(() => {
+    if (!focusAtomId || loading || error || !nodeById.has(focusAtomId) || !flyToNode(focusAtomId)) return false;
+    initialFitDoneRef.current = true;
+    onFocusApplied?.();
+    return true;
+  }, [focusAtomId, loading, error, nodeById, flyToNode, onFocusApplied]);
+
   React.useEffect(() => {
-    if (!focusAtomId || graphData.nodes.length === 0) return;
-    if (nodeById.has(focusAtomId)) {
-      flyToNode(focusAtomId, { select: true });
+    if (!focusAtomId || !graph || loading || error) return;
+    if (!nodeById.has(focusAtomId)) {
+      const target = graph.nodes.find((node) => node.id === focusAtomId);
+      if (target) {
+        const kind = kindOf(target.kind, target.entityAnchor);
+        if (!kindFilters[kind]) setKindFilters((current) => ({ ...current, [kind]: true }));
+        if (kind === 'utterance') setShowUtterances(true);
+        if (isOrphan(target)) setShowOrphans(true);
+        return;
+      }
+      showToast('当前星图未包含这条记忆。可尝试清除筛选或提高节点上限。', 'info');
       onFocusApplied?.();
+      return;
     }
-  }, [focusAtomId, graphData.nodes.length, nodeById, flyToNode, onFocusApplied]);
+    if (viewMode === 'list') {
+      settledNodesRef.current = null;
+      setViewMode('graph');
+    } else if (settledNodesRef.current === graphData.nodes) {
+      applyFocus();
+    }
+  }, [focusAtomId, graph, loading, error, nodeById, kindFilters, showToast, onFocusApplied, viewMode, graphData.nodes, applyFocus]);
 
   // 搜索候选（支持按正文、主题名、序号快速飞跃）
   const searchResults = React.useMemo(() => {
@@ -762,16 +787,18 @@ export function SpaceLens({
 
   // 记录物理稳定后的星体坐标，保证拖动时间轴时不乱跳
   const handleEngineStop = React.useCallback(() => {
+    settledNodesRef.current = graphData.nodes;
     for (const node of graphData.nodes) {
       if (typeof node.x === 'number' && typeof node.y === 'number') {
         posCacheRef.current.set(node.id, { x: node.x, y: node.y });
       }
     }
+    if (applyFocus()) return;
     if (!initialFitDoneRef.current && graphData.nodes.length > 0 && fgRef.current) {
       initialFitDoneRef.current = true;
       fgRef.current.zoomToFit(420, 64);
     }
-  }, [graphData.nodes]);
+  }, [graphData.nodes, applyFocus]);
 
   // 自定义节点绘制：实现缩放分层 LOD + 圆形裁剪微缩图 + 柔和星晕
   const paintNode = React.useCallback(

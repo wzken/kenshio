@@ -4,109 +4,61 @@ import { SpaceLens } from './cognitive/SpaceLens';
 import { WorkingMemoryLens } from './cognitive/WorkingMemoryLens';
 import { useScopeSelection } from '../lib/use-scope-selection';
 
-const LENSES = [
-  { id: 'space', label: '记忆星图' },
-  { id: 'wm', label: '工作记忆' },
-  { id: 'flow', label: '决策链路' },
-] as const;
-
-export type CognitiveLensId = (typeof LENSES)[number]['id'];
+export type CognitiveLensId = 'space' | 'wm' | 'flow';
 
 export interface CognitiveViewProps {
   theme: 'light' | 'dark';
   memoryAvailable: boolean;
   proactiveAvailable: boolean;
-  /** 外部跨页跳转：目标透镜。 */
-  initialLens?: CognitiveLensId;
-  /** 外部跨页跳转：预填作用域（仍走 PrivacyWall 校验）。 */
   initialScopeKey?: string;
-  /** 外部跨页跳转：在 Space Lens 自动居中聚光的目标原子。 */
   focusAtomId?: string;
-  /** 每次外部跳转自增；相同 scopeKey 连续跳转也能重新生效。 */
   navigationSeq?: number;
-  /** 由外壳二级 Tab 驱动的受控透镜。 */
-  activeLens?: CognitiveLensId;
-  onLensChange?: (lens: CognitiveLensId) => void;
+  activeLens: CognitiveLensId;
+  onLensChange: (lens: CognitiveLensId) => void;
 }
 
 export function CognitiveView({
   theme,
   memoryAvailable,
   proactiveAvailable,
-  initialLens,
   initialScopeKey,
   focusAtomId,
   navigationSeq = 0,
   activeLens,
   onLensChange,
 }: CognitiveViewProps): React.JSX.Element {
-  const [localLens, setLens] = React.useState<CognitiveLensId>(initialLens ?? 'space');
-  const lens = activeLens ?? localLens;
-  const setLensWithNotify = React.useCallback(
-    (next: CognitiveLensId) => {
-      setLens(next);
-      onLensChange?.(next);
-    },
-    [onLensChange],
-  );
-
-  // 作用域提升到三透镜顶层：切换透镜不再回到第一个会话。
   const scope = useScopeSelection(memoryAvailable);
   const { setScopeKey } = scope;
-  const [focus, setFocus] = React.useState<string | undefined>(focusAtomId);
+  const [focus, setFocus] = React.useState<{ atomId: string; scopeKey: string }>();
   const appliedNavRef = React.useRef(0);
-
-  React.useEffect(() => {
-    if (initialScopeKey) setScopeKey(initialScopeKey);
-  }, [initialScopeKey, setScopeKey]);
 
   React.useEffect(() => {
     if (navigationSeq <= 0 || navigationSeq === appliedNavRef.current) return;
     appliedNavRef.current = navigationSeq;
-    if (initialLens) setLens(initialLens);
-    if (initialScopeKey) scope.setScopeKey(initialScopeKey);
-    setFocus(focusAtomId);
-  }, [navigationSeq, initialLens, initialScopeKey, focusAtomId, scope.setScopeKey]);
+    if (initialScopeKey) setScopeKey(initialScopeKey);
+    setFocus(focusAtomId ? { atomId: focusAtomId, scopeKey: initialScopeKey ?? scope.scopeKey } : undefined);
+  }, [navigationSeq, initialScopeKey, focusAtomId, scope.scopeKey, setScopeKey]);
 
   const openAtomInSpace = React.useCallback((atomId: string) => {
-    setLensWithNotify('space');
-    setFocus(atomId);
-  }, [setLensWithNotify]);
+    setFocus({ atomId, scopeKey: scope.scopeKey });
+    onLensChange('space');
+  }, [onLensChange, scope.scopeKey]);
+  const clearFocus = React.useCallback(() => setFocus(undefined), []);
 
   return (
-    <section className={lens === 'space' ? 'space-y-3' : 'space-y-4'}>
-      {/* 仅在独立渲染（未由外壳二级标签栏接管）时展示内联切换条，避免双层 Tab 重复 */}
-      {!onLensChange && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {LENSES.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className={`rounded-full px-3.5 py-1.5 text-[13px] font-medium transition-colors ${
-                lens === item.id
-                  ? 'bg-teal-600 text-white shadow-sm'
-                  : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200/70 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800'
-              }`}
-              onClick={() => setLensWithNotify(item.id)}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-      )}
-
-      {lens === 'space' && (
+    <section className={activeLens === 'space' ? 'space-y-3' : 'space-y-4'}>
+      {activeLens === 'space' && (
         <SpaceLens
           theme={theme}
           distillAvailable={memoryAvailable}
           scope={scope}
-          {...(focus ? { focusAtomId: focus } : {})}
-          onFocusApplied={() => setFocus(undefined)}
+          focusAtomId={focus && (!focus.scopeKey || focus.scopeKey === scope.scopeKey) ? focus.atomId : undefined}
+          onFocusApplied={clearFocus}
         />
       )}
-      {lens === 'wm' && <WorkingMemoryLens recallAvailable={memoryAvailable} proactiveAvailable={proactiveAvailable}
+      {activeLens === 'wm' && <WorkingMemoryLens recallAvailable={memoryAvailable} proactiveAvailable={proactiveAvailable}
         scope={scope} onOpenAtomInSpace={openAtomInSpace} />}
-      {lens === 'flow' && <FlowLens theme={theme} scope={scope} />}
+      {activeLens === 'flow' && <FlowLens theme={theme} scope={scope} />}
     </section>
   );
 }
