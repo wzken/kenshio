@@ -101,6 +101,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | PluginManagerService | listSnapshots | listSnapshots(file: string): string[]; |
 | PluginManagerService | savePluginConfig | savePluginConfig(idOrFile: string, config: Record<string, unknown>): Promise<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult>; |
 | PluginManagerService | reloadSavedConfigs | reloadSavedConfigs(): Promise<Omit<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult, 'reloaded'>>; |
+| PluginManagerService | readSavedConfigsForUpdate | readSavedConfigsForUpdate(): Record<string, import('./runtime/plugin-config-file.ts').SavedPluginConfig>; |
 | PluginManagerService | secretKeysForPlugin | secretKeysForPlugin(idOrName: string): string[] \| undefined; |
 | PluginManagerService | reload | reload(file: string): Promise<void>; |
 | PluginManagerService | setEnabled | setEnabled(file: string, on: boolean): Promise<void>; |

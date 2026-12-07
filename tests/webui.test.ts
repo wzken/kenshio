@@ -2495,6 +2495,35 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(hotReload).toHaveBeenCalledTimes(1);
   });
 
+  it('validates the memory distillation interval before every Studio config save', async () => {
+    const { baseUrl, tempRoot } = await setupWebui({ password: 'pw', corePlugins: [memorySystem] });
+    const token = await loginAsAdmin(baseUrl, 'pw');
+    const headers = { ...authHeaders(token), 'Content-Type': 'application/json' };
+    const configPath = path.join(tempRoot, 'data', 'plugin-configs.json');
+    const save = (method: string, route: string, data: unknown) => fetch(`${baseUrl}${route}`, {
+      method, headers, body: JSON.stringify(data),
+    });
+
+    for (const [method, route, payload] of [
+      ['POST', '/api/plugins/memory-system/config', (config: object) => ({ config })],
+      ['PUT', '/api/configs/plugin:memory-system', (config: object) => ({ data: config })],
+      ['PUT', '/api/configs/plugin-configs.json', (config: object) => ({ data: { 'memory-system': { config } } })],
+    ] as const) {
+      const valid = await save(method, route, payload({ distillIntervalMs: 12_345 }));
+      expect(valid.status).toBe(200);
+      expect(await valid.json()).toMatchObject({ saved: true });
+      const before = fs.readFileSync(configPath, 'utf8');
+      expect(JSON.parse(before)).toMatchObject({ 'memory-system': { config: { distillIntervalMs: 12_345 } } });
+
+      for (const distillIntervalMs of [999, 3_600_001, 12_345.5, '12345', null]) {
+        const invalid = await save(method, route, payload({ distillIntervalMs }));
+        expect(invalid.status).toBe(400);
+        expect(await invalid.json()).toMatchObject({ error: expect.stringMatching(/distillIntervalMs.*1000.*3600000/) });
+        expect(fs.readFileSync(configPath, 'utf8')).toBe(before);
+      }
+    }
+  });
+
   it('applies wake prefixes saved by a whole-file config PUT to running commands and chat', async () => {
     const dataDir = makeStandaloneDataDir('kenshio-wake-prefix-');
     let onWebuiListening!: (port: number) => void;
@@ -2588,8 +2617,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     );
     // Re-read via pluginManager reload after starting
     const pm = ctx.get('pluginManager') as PluginManagerServiceImpl;
-    // Inject legacy entry directly to simulate startup from pre-existing plugin-configs.json
-    (pm as any).savedConfigs = JSON.parse(fs.readFileSync(configsPath, 'utf8'));
+    await pm.reloadSavedConfigs();
 
     const token = await loginAsAdmin(baseUrl, 'pw');
     const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };

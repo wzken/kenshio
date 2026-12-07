@@ -68,6 +68,7 @@ COPY web ./web
 COPY src/shared ./src/shared
 COPY src/engine/wake-prefix.ts ./src/engine/wake-prefix.ts
 COPY src/ledger/scope-key.ts ./src/ledger/scope-key.ts
+COPY src/plugin-config-number.ts ./src/plugin-config-number.ts
 RUN npm run build:ui
 
 # ---------------------------------------------------------------------------

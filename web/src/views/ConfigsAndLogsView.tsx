@@ -253,11 +253,22 @@ function ConfigsCenter({
     return visualSchemaOf(item?.schema);
   }, [selectedConfigHidden, selectedSchema, selectedName, files, plugins]);
 
-  const configShapeError = React.useMemo(() => {
-    if (!selectedName || !jsonValidation.valid) return '';
-    const schema = selectedName.startsWith('plugin:') ? pluginSchema : undefined;
-    return validateConfigShape(selectedName, jsonValidation.parsed, schema) ?? '';
-  }, [selectedName, jsonValidation.valid, jsonValidation.parsed, pluginSchema]);
+  const configShapeError = !selectedName || !jsonValidation.valid
+    ? ''
+    : validateConfigShape(selectedName, jsonValidation.parsed) ?? '';
+
+  const configValidationError = React.useMemo(() => {
+    if (!selectedName || !jsonValidation.valid || configShapeError) return configShapeError;
+    const schemasById = new Map<string, PluginConfigSchema>();
+    if (selectedName === 'plugin-configs.json') {
+      for (const plugin of plugins) {
+        if (!plugin.schema) continue;
+        schemasById.set(plugin.id, plugin.schema);
+        schemasById.set(plugin.name, plugin.schema);
+      }
+    }
+    return validateConfigShape(selectedName, jsonValidation.parsed, pluginSchema, schemasById) ?? '';
+  }, [selectedName, jsonValidation.valid, jsonValidation.parsed, configShapeError, pluginSchema, plugins]);
 
   const canSaveConfig = Boolean(
     selectedName
@@ -267,7 +278,7 @@ function ConfigsCenter({
     && !configLoadError
     && !saving
     && jsonValidation.valid
-    && !configShapeError,
+    && !configValidationError,
   );
 
   /** 当前编辑中的配置对象（可视化表单 / 变更高亮共用）。 */
@@ -423,8 +434,8 @@ function ConfigsCenter({
       showToast(`配置未保存，请先修正 JSON 语法后重试：${jsonValidation.error}`, 'error');
       return;
     }
-    if (configShapeError) {
-      showToast(`配置未保存，请按红色提示修正配置结构后重试：${configShapeError}`, 'error');
+    if (configValidationError) {
+      showToast(`配置未保存，请按红色提示修正后重试：${configValidationError}`, 'error');
       return;
     }
     if (!canSaveConfig) return;
@@ -823,8 +834,8 @@ function ConfigsCenter({
                         {Object.keys(pluginSchema.fields).length} 项可视化参数
                       </Badge>
                     ) : (
-                      <Badge variant={jsonValidation.valid && !configShapeError ? 'success' : 'destructive'} size="xs">
-                        {jsonValidation.valid && !configShapeError ? (
+                      <Badge variant={jsonValidation.valid && !configValidationError ? 'success' : 'destructive'} size="xs">
+                        {jsonValidation.valid && !configValidationError ? (
                           <>
                             <CheckCircle2 className="size-3" />
                             JSON 语法有效
@@ -974,7 +985,7 @@ function ConfigsCenter({
                   className={cn(
                     'w-full min-h-[460px] rounded-xl border p-4 font-mono text-[13px] leading-relaxed focus:outline-none focus:ring-2 resize-y',
                     'bg-zinc-950 text-zinc-100 border-zinc-800 focus:ring-zinc-500/40',
-                    (!jsonValidation.valid || Boolean(configShapeError)) && 'border-red-500/80 focus:ring-red-500/30',
+                    (!jsonValidation.valid || Boolean(configValidationError)) && 'border-red-500/80 focus:ring-red-500/30',
                   )}
                 />
               )
@@ -999,16 +1010,16 @@ function ConfigsCenter({
                 className={cn(
                   'w-full min-h-[460px] rounded-xl border p-4 font-mono text-[13px] leading-relaxed focus:outline-none focus:ring-2 resize-y',
                   'bg-zinc-950 text-zinc-100 border-zinc-800 focus:ring-zinc-500/40',
-                  (!jsonValidation.valid || Boolean(configShapeError)) && 'border-red-500/80 focus:ring-red-500/30',
+                  (!jsonValidation.valid || Boolean(configValidationError)) && 'border-red-500/80 focus:ring-red-500/30',
                 )}
               />
             )}
 
-            {!contentLoading && !configLoadError && selectedName && (!jsonValidation.valid || configShapeError) && (
+            {!contentLoading && !configLoadError && selectedName && (!jsonValidation.valid || configValidationError) && (
               <div className="rounded-xl border border-red-200 bg-red-50/80 px-3.5 py-2.5 text-[13px] text-red-700 font-mono flex items-center gap-2 dark:border-red-900/70 dark:bg-red-950/40 dark:text-red-300">
                 <XCircle className="size-4 shrink-0" />
                 <span className="break-all">
-                  {jsonValidation.valid ? `配置结构无效：${configShapeError}` : `JSON 解析失败：${jsonValidation.error}`}
+                  {jsonValidation.valid ? `配置无效：${configValidationError}` : `JSON 解析失败：${jsonValidation.error}`}
                 </span>
               </div>
             )}

@@ -6,11 +6,7 @@ import { pluginIdOfSafeFile } from '../../runtime/plugin-targets.ts';
 import { pathToFileURL } from 'node:url';
 import type { Context, PluginConfigSchema, PluginManifest } from '../../contracts.ts';
 import { isSchemaFieldValueValid, SECRET_PLACEHOLDER } from '../../plugin-kit.ts';
-
-export interface SavedPluginConfig {
-  enabled?: boolean;
-  config?: Record<string, unknown>;
-}
+import { pluginConfigNumberError } from '../../plugin-config-number.ts';
 
 export interface CorePluginMeta {
   name: string;
@@ -281,6 +277,16 @@ export function filterConfigBySchema(
     out[key] = value;
   }
   return out;
+}
+
+export function assertPluginConfigNumberConstraints(schema: PluginConfigSchema | undefined, config: Record<string, unknown>): void {
+  if (!schema) return;
+  for (const [key, field] of Object.entries(schema.fields)) {
+    if (field.type !== 'number' || !Object.hasOwn(config, key)) continue;
+    if (field.min === undefined && field.max === undefined && !field.integer) continue;
+    const error = pluginConfigNumberError(field, config[key]);
+    if (error) throw new Error(`字段「${field.label}」(${key}) ${error}`);
+  }
 }
 
 /** 只比较标了 `requiresRestart` 的字段；缺失值先按 schema 默认值补齐。 */

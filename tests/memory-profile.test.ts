@@ -71,12 +71,12 @@ describe('memory capability profiles', () => {
     expect(memorySystem.schema.fields.distillIntervalMs).toMatchObject({ requiresRestart: true });
   });
 
-  it('moves the old scan interval once before startup and Studio read it', async () => {
+  it('uses the unified scan interval across Studio saves and restarts', async () => {
     const root = rootDir();
     const file = path.join(root, 'data', 'plugin-configs.json');
     fs.mkdirSync(path.dirname(file));
     const otherPlugin = { enabled: false, config: { retained: true } };
-    fs.writeFileSync(file, JSON.stringify({ 'memory-distill': { config: { distillIntervalMs: 12_345 } }, 'other-plugin': otherPlugin }));
+    fs.writeFileSync(file, JSON.stringify({ 'memory-system': { config: { distillIntervalMs: 12_345 } }, 'other-plugin': otherPlugin }));
 
     const listener = Promise.withResolvers<number>();
     const schedules = vi.spyOn(globalThis, 'setInterval');
@@ -98,8 +98,6 @@ describe('memory capability profiles', () => {
       expect(response.status).toBe(200);
       return response.json();
     };
-    const migrated = JSON.parse(fs.readFileSync(file, 'utf8'));
-    expect(migrated).toEqual({ 'memory-system': { config: { distillIntervalMs: 12_345 } }, 'other-plugin': otherPlugin });
     expect(await get()).toMatchObject({ data: { distillIntervalMs: 12_345 } });
     const put = await fetch(url, { method: 'PUT', headers: { ...auth, Origin: origin, 'Content-Type': 'application/json' },
       body: JSON.stringify({ data: { distillIntervalMs: 23_456 } }) });
@@ -107,7 +105,6 @@ describe('memory capability profiles', () => {
     expect(await get()).toMatchObject({ data: { distillIntervalMs: 23_456 } });
     const resaved = fs.readFileSync(file, 'utf8');
     expect(JSON.parse(resaved)).toMatchObject({ 'memory-system': { config: { distillIntervalMs: 23_456 } }, 'other-plugin': otherPlugin });
-    expect(JSON.parse(resaved)).not.toHaveProperty('memory-distill');
     await ctx.root.fiber.dispose();
     contexts.pop();
     contexts.push(await boot(undefined, root));
@@ -115,22 +112,25 @@ describe('memory capability profiles', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe(resaved);
   });
 
-  it('keeps an explicit unified interval and preserves other config fields during the move', async () => {
+  it('ignores obsolete plugin entries without rewriting operator configuration on startup', async () => {
     const root = rootDir();
     const file = path.join(root, 'data', 'plugin-configs.json');
     fs.mkdirSync(path.dirname(file));
-    const unified = { enabled: false, config: { distillIntervalMs: 23_456, retained: true } };
-    fs.writeFileSync(file, JSON.stringify({ 'memory-distill': { config: { distillIntervalMs: 12_345 } }, 'memory-system': unified }));
+    const raw = JSON.stringify({ 'memory-distill': { config: { distillIntervalMs: 12_345 } } }, null, 2);
+    fs.writeFileSync(file, raw);
+    const schedules = vi.spyOn(globalThis, 'setInterval');
     contexts.push(await boot(undefined, root));
-    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ 'memory-system': unified });
+    expect(schedules.mock.calls.some(([, interval]) => interval === 12_345)).toBe(false);
+    expect(fs.readFileSync(file, 'utf8')).toBe(raw);
   });
 
-  it.each(['{"memory-distill":', '{"memory-distill":{"config":[12345]}}'])('preserves malformed plugin config bytes (%s)', async (raw) => {
+  it('rejects malformed plugin configuration at boot and preserves the file', async () => {
     const root = rootDir();
     const file = path.join(root, 'data', 'plugin-configs.json');
     fs.mkdirSync(path.dirname(file));
+    const raw = '{"memory-system":{"config":[]}}';
     fs.writeFileSync(file, raw);
-    contexts.push(await boot(undefined, root));
+    await expect(boot(undefined, root).then(async (ctx) => { await ctx.root.fiber.dispose(); })).rejects.toThrow(/plugin-configs\.json/);
     expect(fs.readFileSync(file, 'utf8')).toBe(raw);
   });
 

@@ -7,7 +7,7 @@
 扩展插件路由挂载在 `/api/ext/<pluginName>/*`。WebUI 统一执行管理员会话鉴权、Host 白名单与同源 CSRF 校验。
 
 ```ts
-import { Context, type WebuiRequest, type WebuiResponse } from '#kenshio/sdk';
+import type { Context } from '#kenshio/sdk';
 
 export const name = 'ext-demo';
 export const inject = { required: ['webui'] };
@@ -19,13 +19,13 @@ export function apply(ctx: Context): void {
   });
 
   // 实际地址：POST /api/ext/ext-demo/items/:id
-  ctx.webui.registerRoute(name, 'POST', '/items/:id', (req: WebuiRequest, res?: WebuiResponse) => {
-    const id = String(req.params?.id ?? '').trim();
-    const title = String(req.body?.title ?? '').trim();
+  ctx.webui.registerRoute(name, 'POST', '/items/:id', (req, res) => {
+    const id = req.params?.id?.trim();
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
     if (!id || !title) {
-      res?.writeHead?.(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res?.end?.(JSON.stringify({ ok: false, error: 'id 与 title 不能为空' }));
-      return undefined;
+      res.writeHead?.(400, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end?.(JSON.stringify({ ok: false, error: 'id 与 title 必须是非空字符串' }));
+      return;
     }
     return { ok: true, id, title };
   });
@@ -38,7 +38,7 @@ export function apply(ctx: Context): void {
 
 ## 2. 注册独立扩展页（`ctx.webui.registerPage`）
 
-插件可以在侧边栏「扩展工作台」注册独立入口：
+在同一个 `apply` 中添加以下注册代码，即可在侧边栏「扩展工作台」提供独立入口。示例通过 `html` 提供页面正文。
 
 ```ts
 ctx.webui.registerPage({
@@ -46,11 +46,13 @@ ctx.webui.registerPage({
   title: '演示工作台',
   group: 'extension',
   icon: '🔧',
+  html: '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>演示工作台</title><main><h1>演示工作台</h1></main></html>',
 });
 ```
 
-- 复杂内置业务页建议作为 React 19 组件放在 `web/src/views/extensions/`，随主控制台一起编译、天然复用主题与组件库；
-- 独立静态 HTML 扩展页运行在**无 `allow-same-origin`** 的受限沙箱 iframe 中，通过主控制台桥接器调用自己的 `/api/ext/<pluginName>/*` 路由，服务端通过 `X-Kenshio-Ext-Plugin` 头严格禁止跨插件越权访问。
+- 静态页面也可通过 `htmlFile: 'plugins/ui/ext-demo.html'` 从文件加载。路径相对于应用根目录，实际文件需在 `plugins/` 目录下。
+- 静态 HTML 运行在无 `allow-same-origin` 的沙箱 iframe 中。通过 `window.KenshioBridge.apiGet('summary')` 等桥接调用访问自己的扩展路由。宿主会附带 `X-Kenshio-Ext-Plugin`，服务端会校验该请求是否属于同一个插件。
+- 内置 React 页面通过 `view` 指定前端已注册的视图键。新增内置视图需要更新主控制台的视图注册表并重新构建前端。
 
 ## 3. 绑定插件生命周期
 

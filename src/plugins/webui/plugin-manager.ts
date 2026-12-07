@@ -3,9 +3,11 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { Context, Service, type PluginConfigSchema, type PluginManagerService } from '../../contracts.ts';
 import { isSchemaFieldValueValid, writeJsonAtomic } from '../../plugin-kit.ts';
+import { readSavedPluginConfigs, type SavedPluginConfig } from '../../runtime/plugin-config-file.ts';
 import { redactLogText } from '../logging/index.ts';
 import { cleanupLegacyCopyDirs } from './plugin-cleanup.ts';
 import {
+  assertPluginConfigNumberConstraints,
   createPluginSnapshot,
   CoreConfigActivationError,
   configChangesRequireRestart,
@@ -25,7 +27,6 @@ import {
   type CorePluginMeta,
   type DetailedPluginInfo,
   type ManagedUserPlugin,
-  type SavedPluginConfig,
 } from './plugin-utils.ts';
 import { assertSafePluginFile, listPluginTargets, pluginIdOfSafeFile } from '../../runtime/plugin-targets.ts';
 import { checkContractCompatibility, mergeManifest, readPluginManifest } from './plugin-manifest.ts';
@@ -98,6 +99,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   private readonly runningCoreConfigs = new Map<string, Record<string, unknown>>();
   private readonly workingSnapshots = new Map<string, { revision: string; config: Record<string, unknown> }>();
   private savedConfigs: Record<string, SavedPluginConfig>;
+  private configFileExists: boolean;
   /** 插件名/id → schema 里 `secret: true` 的键名（持久化兜底，见 PLUGIN_SCHEMAS_VERSION 注释） */
   private savedSecretKeys: Record<string, string[]>;
   private importNonce = 1;
@@ -122,7 +124,9 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     } catch (err) {
       console.error('[pluginManager] cleanupLegacyCopyDirs failed:', err);
     }
-    this.savedConfigs = this.readSavedConfigs();
+    const savedConfigs = readSavedPluginConfigs(this.configsPath);
+    this.savedConfigs = savedConfigs ?? {};
+    this.configFileExists = savedConfigs !== undefined;
     this.savedSecretKeys = this.readSavedSecretKeys();
     // 核心插件由内核在启动时注入 schema，不会走 loadEntry：这里同步落一份键名记录，
     // 保证即便某个核心插件后续不可用，其 secret 配置也不会明文下发。
@@ -167,19 +171,11 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     }
   }
 
-  private readSavedConfigs(): Record<string, SavedPluginConfig> {
-    try {
-      if (!fs.existsSync(this.configsPath)) return {};
-      const raw = fs.readFileSync(this.configsPath, 'utf8');
-      if (!raw.trim()) return {};
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' ? (parsed as Record<string, SavedPluginConfig>) : {};
-    } catch {
-      return {};
-    }
-  }
-
   private persistSavedConfig(id: string, value: SavedPluginConfig, entry?: ManagedUserPlugin): void {
+    const disk = readSavedPluginConfigs(this.configsPath);
+    if ((disk !== undefined) !== this.configFileExists || !isDeepStrictEqual(disk ?? {}, this.savedConfigs)) {
+      throw new Error('plugin-configs.json 已变更，请重新加载配置后再保存');
+    }
     const next = { ...this.savedConfigs, [id]: value };
     if (entry && entry.name !== entry.id && !this.coreMetas.some((core) => core.name === entry.name)
       && ![...this.managed.values()].some((other) => other !== entry && other.id === entry.name)) {
@@ -187,6 +183,14 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     }
     writeJsonAtomic(this.configsPath, next);
     this.savedConfigs = next;
+    this.configFileExists = true;
+  }
+
+  readSavedConfigsForUpdate(): Record<string, SavedPluginConfig> {
+    this.assertRunning();
+    const disk = readSavedPluginConfigs(this.configsPath);
+    if (disk === undefined && this.configFileExists) throw new Error('plugin-configs.json 已丢失');
+    return disk ?? {};
   }
 
   /**
@@ -199,8 +203,11 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   async reloadSavedConfigs(): Promise<Omit<ConfigActivationResult, 'reloaded'>> {
     this.assertRunning();
     const previous = this.savedConfigs;
-    const next = this.readSavedConfigs();
+    const disk = readSavedPluginConfigs(this.configsPath);
+    if (disk === undefined && this.configFileExists) throw new Error('plugin-configs.json 已丢失');
+    const next = disk ?? {};
     this.savedConfigs = { ...next };
+    this.configFileExists = disk !== undefined;
     const results = await Promise.all([
       ...this.coreMetas.map((core) => this.withFileLock(core.name, () => this.applyCoreConfig(core, next[core.name]?.config ?? {}))),
       ...Array.from(this.managed.values(), (entry) => this.withFileLock(entry.file, () => this.reconcileUserConfig(entry, previous, next))),
@@ -535,6 +542,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     const requestedSnapshot = options.snapshot;
     if (!entry.enabled) {
       await this.unloadEntry(entry);
+      this.ownerCtx.get('pipeline')?.setToolPolicySourceAvailable(entry.name, null);
       this.assertRunning();
       if (requestedSnapshot !== undefined) {
         const staged = preparePluginSnapshotRestore(this.pluginsDir, this.historyDir, safeFile, requestedSnapshot);
@@ -563,6 +571,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         throw new Error(entry.error, { cause: error });
       }
 
+      this.ownerCtx.get('pipeline')?.suspendToolPolicySource(entry.name);
       await this.unloadEntry(entry);
       this.assertRunning();
       try {
@@ -692,6 +701,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
       await this.reloadUnlocked(entry.file);
     } else {
       await this.unloadEntry(entry);
+      this.ownerCtx.get('pipeline')?.setToolPolicySourceAvailable(entry.name, null);
       entry.enabled = false;
       entry.status = 'disabled';
       entry.error = undefined;
@@ -713,6 +723,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
             `核心插件「${core.name}」缺少配置 Schema 记录，已拒绝保存以免覆盖现有密钥；请重启 Bot 让内核重新注入 Schema 后再保存。`,
           );
         }
+        assertPluginConfigNumberConstraints(core.schema, newConfig);
         const merged = mergeSchemaSecrets(core.schema, newConfig, prevConfig, fallbackKeys);
         const filtered = core.schema ? filterConfigBySchema(core.schema, merged) : merged;
         this.persistSavedConfig(core.name, {
@@ -742,6 +753,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         __systemSettings: _s,
         ...cleanCfg
       } = newConfig;
+      assertPluginConfigNumberConstraints(entry.schema, cleanCfg);
       const merged = mergeSchemaSecrets(entry.schema, cleanCfg, prevCfg?.config, fallbackKeys);
       this.persistSavedConfig(entry.id, {
         ...(prevCfg ?? {}),
@@ -803,6 +815,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         || !isDeepStrictEqual(this.selectConfigFields(schema, saved?.config, fields), previous)) {
         throw new Error('配置已变更，请重新发起提案');
       }
+      assertPluginConfigNumberConstraints(schema, proposed);
       for (const field of fields) {
         if (!isSchemaFieldValueValid(schema.fields[field]!, proposed[field])) throw new Error('配置字段值无效');
       }

@@ -9,6 +9,7 @@ import {
 } from '../../web/src/lib/config-validation.ts';
 import { validateModelsConfigDraft } from '../../web/src/views/models/config-validation.ts';
 import type { PluginConfigSchema } from '../../web/src/types.ts';
+import { name as memorySystemId, schema as memorySystemSchema } from '../../src/plugins/memory-system.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WEB_SRC = path.join(REPO_ROOT, 'web', 'src');
@@ -151,6 +152,24 @@ describe('L3 config center', () => {
     expect(validateModelsConfigDraft({ endpoints: [], ignoredUids: [''] })).toContain('ignoredUids');
   });
 
+  it('enforces the memory distillation interval in all Studio drafts', () => {
+    const schemas = new Map([[memorySystemId, memorySystemSchema]]);
+    const validateDraft = (config: Record<string, unknown>) => [
+      validatePluginConfigDraft(memorySystemSchema, config),
+      validateConfigShape(`plugin:${memorySystemId}`, config, memorySystemSchema),
+      validateConfigShape('plugin-configs.json', { [memorySystemId]: { config } }, undefined, schemas),
+    ];
+    expect(validateDraft({})).toEqual([null, null, null]);
+    for (const distillIntervalMs of [1_000, 12_345, 3_600_000]) {
+      expect(validateDraft({ distillIntervalMs })).toEqual([null, null, null]);
+    }
+    for (const distillIntervalMs of [999, 3_600_001, 12_345.5, '12345', null, Infinity]) {
+      for (const error of validateDraft({ distillIntervalMs })) {
+        expect(error).toMatch(/distillIntervalMs.*1000.*3600000/);
+      }
+    }
+  });
+
   it('validates every raw config shape and plugin schema field type before save', () => {
     expect(validateConfigShape('system.json', {})).toBeNull();
     expect(validateConfigShape('system.json', [])).toContain('system.json');
@@ -234,8 +253,8 @@ describe('L3 config center', () => {
     expect(pluginsView).toContain('if (request === configRequest.current) setSavingConfig(false)');
 
     expect(configs).toContain('validateConfigShape');
-    expect(configs).toContain('const configShapeError = React.useMemo');
-    expect(configs).toContain('&& !configShapeError');
+    expect(configs).toContain('const configValidationError = React.useMemo');
+    expect(configs).toContain('&& !configValidationError');
     expect(configs).toContain('const saveSeqRef = React.useRef(0)');
     expect(configs).toContain("const editorTextRef = React.useRef('')");
     expect(configs).toContain('const request = ++saveSeqRef.current');
@@ -248,7 +267,7 @@ describe('L3 config center', () => {
     const saveStart = configs.indexOf('const saveConfig = async () => {');
     const saveEnd = configs.indexOf('const handleVisualChange', saveStart);
     const saveBlock = configs.slice(saveStart, saveEnd);
-    expect(saveBlock.indexOf('if (configShapeError)')).toBeLessThan(
+    expect(saveBlock.indexOf('if (configValidationError)')).toBeLessThan(
       saveBlock.indexOf('await savePluginConfig<PluginConfigResponse>'),
     );
     expect(saveBlock.indexOf('if (!isCurrent(submittedText)) return')).toBeLessThan(

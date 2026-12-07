@@ -413,10 +413,14 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
             <Input
               type="number"
               inputSize="sm"
-              value={val ?? ''}
+              aria-label={field.label}
+              min={field.min}
+              max={field.max}
+              step={field.integer ? 1 : 'any'}
+              value={typeof val === 'number' || typeof val === 'string' ? val : ''}
               onChange={(e) => {
-                const raw = e.target.value;
-                updateField(key, raw === '' ? undefined : Number(raw));
+                const { validity, value, valueAsNumber } = e.target;
+                updateField(key, validity.badInput ? null : value === '' ? undefined : valueAsNumber);
               }}
               className={cn('font-mono', field.slider ? 'w-28' : 'w-full')}
             />

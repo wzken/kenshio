@@ -1,3 +1,4 @@
+import { pluginConfigNumberError } from '../../../src/plugin-config-number.ts';
 import type { PluginConfigSchema, SchemaField } from '../types.ts';
 
 /** 与后端一致：secret 字段回传此值表示保留磁盘上的真实值。 */
@@ -36,7 +37,7 @@ function schemaFieldError(field: SchemaField, value: unknown): string | null {
         ? null
         : '必须为文本列表';
     case 'number':
-      return typeof value === 'number' && Number.isFinite(value) ? null : '必须为有限数字';
+      return pluginConfigNumberError(field, value);
     case 'boolean':
       return typeof value === 'boolean' ? null : '必须为布尔值';
     case 'model':
@@ -86,9 +87,20 @@ export function validateConfigShape(
   fileName: string,
   value: unknown,
   pluginSchema?: PluginConfigSchema,
+  schemasById?: ReadonlyMap<string, PluginConfigSchema>,
 ): string | null {
-  if (fileName === 'system.json' || fileName === 'plugin-configs.json') {
+  if (fileName === 'system.json') {
     return isPlainObject(value) ? null : `${fileName} 必须是 JSON 对象`;
+  }
+  if (fileName === 'plugin-configs.json') {
+    if (!isPlainObject(value)) return `${fileName} 必须是 JSON 对象`;
+    for (const [id, entry] of Object.entries(value)) {
+      if (!isPlainObject(entry)) return `插件「${id}」的配置项必须是 JSON 对象`;
+      if (!Object.hasOwn(entry, 'config')) continue;
+      const error = validatePluginConfigDraft(schemasById?.get(id), entry.config);
+      if (error) return `插件「${id}」${error}`;
+    }
+    return null;
   }
   if (fileName === 'admins.json') {
     if (!Array.isArray(value)) return 'admins.json 必须是管理员数组';

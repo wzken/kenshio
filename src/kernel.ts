@@ -6,12 +6,12 @@ import {
   pluginLogger,
   type SchemaField,
 } from './contracts.ts';
-import { isSchemaFieldValueValid, writeJsonAtomic } from './plugin-kit.ts';
+import { isSchemaFieldValueValid } from './plugin-kit.ts';
 import { defaultMemoryProfile, mountMemoryProfile, type MemoryProfileEntry } from './memory-profile.ts';
-import { name as memorySystemName, readMemorySystemConfig } from './plugins/memory-system.ts';
 import { defaultRuntimeProfile, mountRuntimeProfile, type RuntimeProfileEntry } from './runtime-profile.ts';
 import { defaultFoundationProfile, mountFoundationProfile, type FoundationProfileEntry } from './foundation-profile.ts';
 import { readSystemSettings } from './runtime/system-settings.ts';
+import { readSavedPluginConfigs } from './runtime/plugin-config-file.ts';
 import { pluginIdOfSafeFile } from './runtime/plugin-targets.ts';
 import type { MountedProfilePlugins, ReadSavedPluginConfig } from './plugin-profile.ts';
 
@@ -33,7 +33,6 @@ export interface KernelOptions {
   onWebuiListening?: (port: number) => void;
 }
 
-interface SavedPluginConfigEntry { enabled?: boolean; config?: Record<string, unknown> }
 const RESERVED_CORE_CONFIG_KEYS = new Set([
   'dataDir', 'rootDir', 'fetchImpl', 'exitFn', 'adminsPath', 'safeMode', 'registerSignalHandlers',
   'listen', 'password', 'authDisabled', 'corePlugins', 'onListening', 'imageResizer', 'workerPath',
@@ -54,47 +53,13 @@ function sanitizeSavedCoreConfig(raw: Record<string, unknown> | undefined, schem
   return out;
 }
 
-function readPluginConfigs(dataDir: string): Record<string, SavedPluginConfigEntry> {
-  const file = path.join(dataDir, 'plugin-configs.json');
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch { return {}; }
-  if (!isConfigObject(parsed)) return {};
-  const saved = parsed as Record<string, SavedPluginConfigEntry>;
-  if (!Object.hasOwn(saved, 'memory-distill')) return saved;
-  if (!Object.values(parsed).every(isSavedPluginConfig)) return saved;
-
-  const current = saved[memorySystemName];
-  const interval = saved['memory-distill']?.config?.distillIntervalMs;
-  const currentInterval = current?.config?.distillIntervalMs;
-  if ([interval, currentInterval].some((value) => value !== undefined
-    && readMemorySystemConfig({ distillIntervalMs: value }).distillIntervalMs !== value)) return saved;
-
-  if (interval !== undefined && !Object.hasOwn(current?.config ?? {}, 'distillIntervalMs')) {
-    saved[memorySystemName] = { ...current, config: { ...current?.config, distillIntervalMs: interval } };
-  }
-  delete saved['memory-distill'];
-  writeJsonAtomic(file, saved);
-  return saved;
-}
-
-function isConfigObject(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function isSavedPluginConfig(value: unknown): value is SavedPluginConfigEntry {
-  return isConfigObject(value) && (!Object.hasOwn(value, 'enabled') || typeof value.enabled === 'boolean')
-    && (!Object.hasOwn(value, 'config') || isConfigObject(value.config));
-}
-
 export async function createKernel(options: KernelOptions = {}): Promise<Context> {
   const defaultRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const rootDir = options.rootDir ?? process.env.KENSHIO_ROOT_DIR ?? defaultRoot;
   const dataDir = path.join(rootDir, 'data');
   const safeMode = options.safeMode ?? process.env.KENSHIO_SAFE_MODE === '1';
   const loadUserPlugins = options.loadUserPlugins ?? !safeMode;
-  const saved = readPluginConfigs(dataDir);
+  const saved = readSavedPluginConfigs(path.join(dataDir, 'plugin-configs.json')) ?? {};
   const savedConfig: ReadSavedPluginConfig = (name, schema) => sanitizeSavedCoreConfig(saved[name]?.config, schema);
   const systemSettings = readSystemSettings(dataDir);
   const memoryProfile = options.memoryProfile ?? defaultMemoryProfile(() => readSystemSettings(dataDir).timezone, savedConfig);

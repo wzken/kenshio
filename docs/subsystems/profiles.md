@@ -19,12 +19,14 @@ Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运�
 - Profile 的顺序表达插件装配顺序，Cordis `inject` 声明运行期服务依赖。
 - 装配器检查所选插件已经激活、声明的服务由该插件提供并且在根上下文可用。各 Profile 另行检查其必需服务。
 - 默认 Profile 根据插件名称和 Schema 读取已保存的启动配置。Studio 从三个 Profile 的所选条目读取 Schema 和热更新回调。OneBot 与 Telegram 的配置回调在调用时解析当前适配器生命周期服务。
+- 启动时只读取所选插件的配置。记忆扫描间隔取自 `memory-system.config.distillIntervalMs`。只有旧 `memory-distill` 条目的部署会使用默认的 5 分钟间隔，可在 Studio 的「记忆系统」中重新设置。配置文件保持原样。
 - Studio 根据 Profile 实际挂载的 Cordis fiber 显示运行状态。插件卸载后显示为已停用。此时保存配置会写入配置文件并提示需要重启，跳过热更新回调。
 - 拥有根 API 的内置插件导出 `studioRoutes`。Runtime Profile 只汇总 Foundation、Memory 和 Runtime 所选插件的声明，为每条路由绑定插件的 `apply` 回调，并在启动 WebUI 前拒绝重复的 HTTP 方法与路径。Profile 外手动挂载的插件没有根 API 注册权限。
 - 卸载 WebUI 时，Cordis 暂停依赖它的扩展并撤销页面与路由注册。插件管理器继续运行，依赖已满足的扩展可继续运行和热重载。
 - 默认 Profile 按 HTTP 方法、路径模板和插件身份为 Studio 保留 API 注册权限。账本、召回、蒸馏、回合、主动运行时、媒体 Studio、模型路由、审批、任务与适配器生命周期在各自的 Cordis fiber 上挂载端点。WebUI 完成会话鉴权与同源检查后分发。省略或卸载所有者后，已通过鉴权的请求收到 404。
 - Runtime Profile 可省略主动调度、维护、适配器生命周期、媒体 Studio 和聊天配置工具。省略聊天配置插件时，启动跳过工具注册，核心插件面板显示 disabled。
 - 默认 Runtime Profile 在普通模式下选用 `user-plugin-loader`，在安全模式下省略。`KernelOptions.loadUserPlugins` 可覆盖模式默认值。自定义 Runtime Profile 可省略该条目以跳过自动加载。`loadUserPlugins: false` 会从所选清单移除内置加载器。
+- 以 `KENSHIO_SAFE_MODE=1` 启动 `boot.mjs` 时，首次启动和重启后的子进程都启用安全模式。连续崩溃也会触发自动安全模式，健康运行后以退出码 `42` 请求重启会解除自动状态。环境变量设为 `0` 时，连续崩溃保护仍然生效。
 
 ## 失败行为
 
@@ -34,8 +36,12 @@ WebUI 等待端口绑定后完成挂载，绑定失败进入启动回滚。卸�
 
 插件管理器关停时拒绝新的变更请求和尚未获得文件锁的请求。卸载会等待已开始的操作结算，扩展子 fiber 由 Cordis 一并释放。热重载在卸载旧实例、导入模块和启动替代实例等异步步骤后检查管理器状态，停止后续装配。
 
+插件配置文件无法读取、JSON 损坏或结构无效时，插件管理器拒绝启动。运行期间重新加载失败会保留上一次有效配置和扩展启停状态。文件损坏或已读取的文件消失时，单插件保存与 Studio 整表保存都会拒绝写入。恢复有效文件并重新加载后可继续保存。首次启动缺少配置文件时，可通过保存创建文件。
+
 ## 源码与验证
 
 - 实现见 [kernel.ts](../../src/kernel.ts)、[foundation-profile.ts](../../src/foundation-profile.ts)、[plugin-profile.ts](../../src/plugin-profile.ts)、[memory-profile.ts](../../src/memory-profile.ts) 和 [runtime-profile.ts](../../src/runtime-profile.ts)。
 - 回归测试覆盖默认启动、认证替换、可选能力省略、Studio 配置热更新和启动失败后的资源释放。运行 `npx vitest run tests/foundation-profile.test.ts tests/memory-profile.test.ts tests/runtime-profile.test.ts tests/architecture-v2.test.ts`。
 - 管理器关停时的配置写入与扩展热重载由 `npx vitest run tests/plugin-manager-lifecycle.test.ts tests/plugin-directory.test.ts` 验证。
+- 配置损坏、文件丢失与恢复后的保存由 `npx vitest run tests/plugin-manager-config-integrity.test.ts` 验证。
+- `npx vitest run tests/boot-state-machine.test.ts` 使用独立临时目录中的子进程验证显式安全模式跨重启生效，以及连续崩溃触发自动安全模式。

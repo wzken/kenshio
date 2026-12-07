@@ -5,6 +5,7 @@ import path from 'node:path';
 import { strToU8, zipSync } from 'fflate';
 import type { LoggerService, PluginConfigSchema } from '../../contracts.ts';
 import { findReservedKey, isSchemaFieldValueValid } from '../../plugin-kit.ts';
+import { pluginConfigNumberError } from '../../plugin-config-number.ts';
 import type { ApiContext } from './api-routes.ts';
 import { redactLogText, type RecentLogEntry } from '../logging/index.ts';
 import { getPublicSystemSettings, writeJsonAtomic } from './auth-session.ts';
@@ -412,7 +413,11 @@ function mergePluginConfigsFile(
         case 'textarea': valid = typeof value === 'string'; break;
         case 'string[]': valid = Array.isArray(value) && value.every((item) => typeof item === 'string'); break;
         case 'boolean': valid = typeof value === 'boolean'; break;
-        case 'number': valid = typeof value === 'number' && Number.isFinite(value); break;
+        case 'number': {
+          const error = pluginConfigNumberError(field, value);
+          if (error) throw new Error(`Invalid plugin-configs.json field "${id}.config.${key}": ${error}`);
+          break;
+        }
         case 'select': valid = typeof value === 'string' && field.options.includes(value); break;
         case 'model': valid = isPlainObject(value) && typeof value.uid === 'string'
           && (!Object.hasOwn(value, 'params') || isPlainObject(value.params)); break;
@@ -490,10 +495,16 @@ async function handlePutConfig(
       // 前端拿到的是脱敏后的 config；PUT 回来的哨兵/缺失字段必须沿用磁盘上的真实密钥，
       // 否则一次"只改开关"的保存就会把 API Key 清空。
       const filePath = path.join(api.dataDir, spec.name);
+      let existing: ReturnType<ApiContext['pluginManager']['readSavedConfigsForUpdate']>;
+      try {
+        existing = api.pluginManager.readSavedConfigsForUpdate();
+      } catch (error) {
+        return sendJson(res, 409, { error: error instanceof Error ? error.message : String(error) });
+      }
       const merged = mergePluginConfigsFile(
         api,
         payload,
-        readJsonFile(filePath, {}),
+        existing,
       );
       writeJsonAtomic(filePath, merged);
       // 配置中心整表 PUT 绕过 pluginManager.savePluginConfig：必须让它从磁盘重载内存副本，

@@ -1177,6 +1177,7 @@ export interface PluginManagerService {
   listSnapshots(file: string): string[];
   savePluginConfig(idOrFile: string, config: Record<string, unknown>): Promise<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult>;
   reloadSavedConfigs(): Promise<Omit<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult, 'reloaded'>>;
+  readSavedConfigsForUpdate(): Record<string, import('./runtime/plugin-config-file.ts').SavedPluginConfig>;
   secretKeysForPlugin(idOrName: string): string[] | undefined;
   reload(file: string): Promise<void>;
   setEnabled(file: string, on: boolean): Promise<void>;
@@ -1407,6 +1408,9 @@ export type SchemaField = SchemaFieldCommon & (
   | {
       type: 'number';
       default?: number;
+      min?: number;
+      max?: number;
+      integer?: boolean;
       slider?: { min: number; max: number; step?: number };
     }
   | { type: 'boolean'; default?: boolean }

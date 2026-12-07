@@ -38,6 +38,7 @@ import {
   SchemaForm,
 } from '../components/ui/coss';
 import { api, cn, configActivationFailure, errorCopy, savePluginConfig } from '../lib/utils';
+import { validatePluginConfigDraft } from '../lib/config-validation';
 import { wakePrefixExamples } from '../lib/wake-prefix';
 import type { PrimaryNavId } from '../navigation';
 import type { LogEntry, ModelsPayload, PluginConfigSchema, PluginItem } from '../types';
@@ -766,10 +767,15 @@ export function ConfigCenterView({
   }, [plugins, dirtyMap, visibleModuleIds]);
 
   const handleSave = async (plugin: PluginItem, moduleId: string) => {
+    const cfg = drafts[moduleId] ?? plugin.config ?? {};
+    const validationError = validatePluginConfigDraft(plugin.schema, cfg);
+    if (validationError) {
+      showToast(`请检查配置字段并修正后重试。${validationError}`, 'error');
+      return;
+    }
     setSavingId(moduleId);
     try {
       const target = plugin.file || plugin.id;
-      const cfg = drafts[moduleId] ?? plugin.config ?? {};
       const res = await savePluginConfig(
         'POST',
         `/api/plugins/${encodeURIComponent(target)}/config`,
@@ -865,6 +871,7 @@ export function ConfigCenterView({
       : '';
     const draft = drafts[mod.id] ?? plugin?.config ?? {};
     const isDirty = Boolean(dirtyMap[mod.id]);
+    const validationError = isDirty ? validatePluginConfigDraft(plugin?.schema, draft) : null;
     const needsRestart = Boolean(needsRestartMap[mod.id]);
     const showBack = Boolean(activeModuleId && !searchTerm);
     const backButton = showBack ? (
@@ -1004,6 +1011,7 @@ export function ConfigCenterView({
                 variant="brand"
                 size="xs"
                 loading={savingId === mod.id}
+                disabled={Boolean(validationError)}
                 onClick={() => void handleSave(plugin, mod.id)}
               >
                 <Save className="size-3" />
@@ -1014,6 +1022,7 @@ export function ConfigCenterView({
         </div>
 
         <div className="space-y-4 pt-4">
+          {validationError && <p role="alert" className="text-[13px] text-red-700 dark:text-red-300">{validationError}</p>}
           {mod.section === 'platforms' && (
             <div className="flex items-start gap-2 rounded-[10px] border border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)] px-3.5 py-2 text-[12.5px] text-[var(--coss-brand-fg)]">
               <Network className="mt-0.5 size-3.5 shrink-0" />

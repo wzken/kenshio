@@ -55,6 +55,9 @@ export type SchemaField = SchemaFieldCommon & (
   | {
       type: 'number';
       default?: number;
+      min?: number;
+      max?: number;
+      integer?: boolean;
       slider?: { min: number; max: number; step?: number };
     }
   | {
