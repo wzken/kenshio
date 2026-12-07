@@ -4,8 +4,8 @@ import { registerMemoryRecallCommand } from '../engine/memory-command.ts';
 import { createRecallBudgetRunner } from '../engine/recall-budget.ts';
 import { queryEmbeddingForRecall } from '../engine/recall-embedding.ts';
 import { startAccessLifecycle } from '../ledger/access-lifecycle.ts';
-import { startEmbeddingBackfill, type EmbeddingBackfill } from '../ledger/embedding-backfill.ts';
-import { ensureVectorIndex } from '../ledger/indexes.ts';
+import { startEmbeddingBackfill } from '../ledger/embedding-backfill.ts';
+import { ensureVectorIndex, readVectorIndexMarker } from '../ledger/indexes.ts';
 import { createRecallService } from '../ledger/recall.ts';
 import { createReranker } from '../runtime/rerank.ts';
 import { registerMemoryStudio } from '../studio/memory-registration.ts';
@@ -54,6 +54,15 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
   const local = createRecallService(db, { log });
   const rerankConfig = {
     baseUrl: (config.rerankBaseUrl ?? '').trim(),
+  const embeddingGenerations = new WeakMap<Float32Array, string | undefined>();
+  function recallCurrentIndex(query: Parameters<RecallService['recall']>[0]): RecallResult {
+    const { embedding } = query;
+    if (embedding && embeddingGenerations.has(embedding)
+        && embeddingGenerations.get(embedding) !== readVectorIndexMarker(db)?.generation) {
+      return local.recall({ ...query, embedding: undefined });
+    }
+    return local.recall(query);
+  }
     apiKey: (config.rerankApiKey ?? '').trim(),
     model: (config.rerankModel ?? '').trim(),
   };
@@ -63,32 +72,33 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
   const recall: RecallService = {
     recall(query) {
       controller.signal.throwIfAborted();
-      return local.recall(query);
+      return recallCurrentIndex(query);
     },
     async recallAsync(query, signal) {
       const combined = AbortSignal.any([signal, controller.signal]);
       combined.throwIfAborted();
-      if (!rerank || !query.text.trim()) return local.recall(query);
+      if (!rerank || !query.text.trim()) return recallCurrentIndex(query);
       const limit = Math.max(1, Math.floor(query.limit ?? 10));
       const budget = Math.max(0, Math.floor(query.charBudget ?? 2000));
-      if (!Number.isFinite(budget) || !Number.isFinite(limit) || budget === 0 || limit > MAX_RERANK_CANDIDATES) return local.recall(query);
+      if (!Number.isFinite(budget) || !Number.isFinite(limit) || budget === 0 || limit > MAX_RERANK_CANDIDATES) return recallCurrentIndex(query);
       const expandedQuery = { ...query, limit: MAX_RERANK_CANDIDATES, charBudget: MAX_RERANK_CANDIDATES * MAX_RERANK_TEXT };
-      const initial = local.recall(expandedQuery);
+      const initial = recallCurrentIndex(expandedQuery);
       const candidates = initial.hits.slice(0, MAX_RERANK_CANDIDATES);
-      if (candidates.length < 2) return local.recall(query);
+      if (candidates.length < 2) return recallCurrentIndex(query);
       const { scores } = await rerank(query.text.slice(0, MAX_RERANK_TEXT),
         candidates.map((hit) => `${hit.content}\n${hit.enrichedText ?? ''}`.slice(0, MAX_RERANK_TEXT)), combined);
       combined.throwIfAborted();
-      if (!scores || scores.size !== candidates.length) return local.recall(query);
+      if (!scores || scores.size !== candidates.length) return recallCurrentIndex(query);
       // Permissions, expiration and supersession can change while the provider is running.
-      const fresh = local.recall({ ...expandedQuery, viewer: { ...query.viewer, now: Math.max(query.viewer.now ?? 0, Date.now()) } });
+      const fresh = recallCurrentIndex({ ...expandedQuery, viewer: { ...query.viewer, now: Math.max(query.viewer.now ?? 0, Date.now()) } });
       const scoreById = new Map(candidates.map((hit, index) => [hit.atomId, scores.get(index)!]));
       const ordered = fresh.hits.filter((hit) => scoreById.has(hit.atomId)).sort((a, b) =>
         (scoreById.get(b.atomId) ?? -Infinity) - (scoreById.get(a.atomId) ?? -Infinity));
       return selectHits(fresh, ordered, limit, budget);
     },
-    queryEmbedding(text, signal, timeoutMs = config.embedTimeoutMs) {
-      return queryEmbeddingForRecall({
+    async queryEmbedding(text, signal, timeoutMs = config.embedTimeoutMs) {
+      const generation = readVectorIndexMarker(db)?.generation;
+      const vector = await queryEmbeddingForRecall({
         llm: ctx.get('llm'),
         db,
         text,
@@ -98,41 +108,43 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
       });
     },
   };
+      if (generation !== readVectorIndexMarker(db)?.generation) return undefined;
+      if (vector) embeddingGenerations.set(vector, generation);
+      return vector;
   ctx.provide('recall', recall);
-  let backfill: EmbeddingBackfill | undefined;
+  const llm = ctx.llm;
+  function getTarget() {
+    const profile = llm.embedProfile('text');
+    return profile && { dimension: profile.hotDim, modelId: profile.modelUid ?? '' };
+  }
   try {
-    const llm = ctx.get('llm');
-    const profile = llm?.embedProfile?.('text');
-    if (profile && llm) {
-      const status = ensureVectorIndex({ db, dimension: profile.hotDim, type: 'float', modelId: profile.modelUid ?? '' });
-      if (status.available) {
-        backfill = startEmbeddingBackfill({
-          db,
-          signal: controller.signal,
-          embed: async (texts, _kind, signal) => {
-            const result = await llm.embed({ texts, kind: 'document', signal });
-            if ((result.profile.modelUid ?? '') !== (profile.modelUid ?? '') || result.profile.hotDim !== profile.hotDim) {
-              throw new Error('回填模型与当前索引模型不一致');
-            }
-            if (result.vectors.some((vector) => vector.length !== profile.hotDim)) {
-              throw new Error('回填向量与当前索引维度不一致');
-            }
-            return result.vectors;
-          },
-          modelId: profile.modelUid ?? '',
-          intervalMs: config.backfillIntervalMs,
-          log,
-        });
-        ctx.provide('embeddingBackfill', backfill);
-      } else {
-        log.warn('向量索引降级', { reason: status.reason });
-      }
+    const target = getTarget();
+    if (target) {
+      const status = ensureVectorIndex({ db, ...target });
+      if (!status.available) log.warn('向量索引降级', { reason: status.reason });
     }
   } catch (error) {
     log.warn('初始化向量索引失败，召回使用本地文本和关系通道', error);
   }
   const access = startAccessLifecycle({ db, log });
   const tools = createBuiltinToolRegistry({
+  const backfill = startEmbeddingBackfill({
+    db,
+    signal: controller.signal,
+    getTarget,
+    embed: async (texts, _kind, signal) => {
+      const target = getTarget();
+      if (!target) return [];
+      const result = await llm.embed({ texts, kind: 'document', signal });
+      if ((result.profile.modelUid ?? '') !== target.modelId || result.profile.hotDim !== target.dimension) {
+        throw new Error('回填模型与当前索引模型不一致');
+      }
+      return result.vectors;
+    },
+    intervalMs: config.backfillIntervalMs,
+    log,
+  });
+  ctx.provide('embeddingBackfill', backfill);
     db,
     privacy: ctx.cognitive.privacy,
     personas: ctx.cognitive.personas,
@@ -160,6 +172,6 @@ export function apply(ctx: Context, config: MemoryRecallConfig = {}): void {
   ctx.effect(() => async () => {
     controller.abort(new Error('memory-recall unloaded'));
     access.stop();
-    await backfill?.stop();
+    await backfill.stop();
   });
 }

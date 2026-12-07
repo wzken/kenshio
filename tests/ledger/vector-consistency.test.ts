@@ -87,25 +87,23 @@ describe('VEC-CONSISTENCY: 编码/维度/降级', () => {
     expect(await backfill.runOnce()).toBe(0);
   });
 
-  it('VEC-CONSISTENCY: 整批有效但维度与索引不一致时自动重建 vec0 后写入', async () => {
+  it('VEC-CONSISTENCY: 整批有效但维度与索引不一致时保留当前索引', async () => {
     const db = setup();
     seedAtom(db, { id: 'dim-1', kind: 'claim', subjectKey: 'dim-1', content: '维度不一致的原子', scopeKey: SCOPE, createdAt: 1 });
     const warns: string[] = [];
-    const infos: string[] = [];
     const backfill = startEmbeddingBackfill({
       db,
       intervalMs: 60_000,
       retryDelaysMs: [0],
-      log: { warn: (message) => warns.push(message), info: (message) => infos.push(message) },
+      log: { warn: (message) => warns.push(message) },
       embed: async (texts) => texts.map(() => vector([1, 0, 0])),
     });
     cleanups.push(() => backfill.stop());
 
-    expect(await backfill.runOnce()).toBe(1);
-    expect(Number((db.prepare('SELECT COUNT(*) AS c FROM vec_atoms_hot').get() as { c: number }).c)).toBe(1);
-    expect(readVectorIndexMarker(db)).toMatchObject({ dimension: 3, type: 'float' });
-    expect(infos.join(' ')).toContain('已自动重建为 3 维');
-    expect(warns).toEqual([]);
+    expect(await backfill.runOnce()).toBe(0);
+    expect(db.prepare('SELECT COUNT(*) FROM vec_atoms_hot').pluck().get()).toBe(0);
+    expect(readVectorIndexMarker(db)).toMatchObject({ dimension: DIM, type: 'float' });
+    expect(warns.join(' ')).toContain('维度与索引不一致');
   });
 
   it('VEC-CONSISTENCY: 查询向量维度不一致时该路安全降级并打结构化 warn', () => {

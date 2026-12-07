@@ -3,7 +3,7 @@ import { Context, type UnifiedMessageEvent, type RecallQuery } from '../../src/c
 import * as pipelinePlugin from '../../src/engine/pipeline.ts';
 import * as memoryRecall from '../../src/plugins/memory-recall.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
-import { indexAtomFts } from '../../src/ledger/indexes.ts';
+import { indexAtomFts, readVectorIndexMarker } from '../../src/ledger/indexes.ts';
 import { createFakeLlm } from '../engine/live-harness.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
@@ -60,6 +60,69 @@ describe('memory-recall lifecycle', () => {
       await expect(ctx.pipeline.invokeTool('memory_recall', { query: '拿铁' }, event)).rejects.toThrow();
       await expect(ctx.pipeline.invokeTool('memory_evidence', { atomId: 'claim' }, event)).rejects.toThrow();
     }
+  });
+
+  it('starts in standby and rebuilds for a new model while discarding an in-flight old batch', async () => {
+    const { ctx, db, llm } = await setup();
+    const initial = llm.embedProfile('text')!;
+    const profile = vi.spyOn(llm, 'embedProfile').mockReturnValue(undefined);
+    const embed = vi.spyOn(llm, 'embed');
+    await ctx.plugin(memoryRecall, { backfillIntervalMs: 60_000 });
+    const backfill = ctx.get('embeddingBackfill')!;
+    expect(await backfill.runOnce()).toBe(0);
+    expect(embed).not.toHaveBeenCalled();
+    expect(readVectorIndexMarker(db)).toBeUndefined();
+
+    profile.mockReturnValue(initial);
+    const oldTarget = { dimension: initial.hotDim, modelId: initial.modelUid ?? '' };
+    expect((await backfill.rebuild(async () => oldTarget)).index.available).toBe(true);
+    seedAtom(db, { id: 'old-batch', kind: 'claim', subjectKey: 'old-batch', scopeKey: 'qq:group:100', content: 'old batch claim' });
+    const oldResult = Promise.withResolvers<Awaited<ReturnType<typeof llm.embed>>>();
+    embed.mockReturnValueOnce(oldResult.promise);
+    const oldBatch = backfill.runOnce();
+    const oldSignal = embed.mock.calls.at(-1)![0].signal;
+
+    const next = { ...initial, modelUid: 'new/same-dimension' };
+    profile.mockReturnValue(next);
+    const nextVectors = Promise.withResolvers<Awaited<ReturnType<typeof llm.embed>>>();
+    embed.mockReturnValueOnce(nextVectors.promise);
+    const nextTarget = { dimension: next.hotDim, modelId: next.modelUid };
+    expect((await backfill.rebuild(async () => nextTarget)).index.rebuilt).toBe(true);
+    expect(oldSignal?.aborted).toBe(true);
+    expect(await oldBatch).toBe(0);
+    oldResult.resolve({ profile: initial, vectors: [new Float32Array([1, 0, 0, 0])] });
+    await Promise.resolve();
+    expect(db.prepare('SELECT COUNT(*) FROM vec_atoms_hot').pluck().get()).toBe(0);
+    nextVectors.resolve({ profile: next, vectors: [new Float32Array([0, 1, 0, 0])] });
+    await vi.waitFor(() => expect(db.prepare('SELECT COUNT(*) FROM vec_atoms_hot').pluck().get()).toBe(1));
+    expect(readVectorIndexMarker(db)).toMatchObject(nextTarget);
+  });
+
+  it('drops query vectors held across a same-model rebuild', async () => {
+    const { ctx, db, llm } = await setup();
+    await ctx.plugin(memoryRecall, { backfillIntervalMs: 60_000 });
+    const profile = llm.embedProfile('text')!;
+    const target = { dimension: profile.hotDim, modelId: profile.modelUid ?? '' };
+    const signal = new AbortController().signal;
+    const prepared = await ctx.recall.queryEmbedding!('query', signal);
+    expect(prepared).toBeInstanceOf(Float32Array);
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof llm.embed>>>();
+    vi.spyOn(llm, 'embed').mockReturnValueOnce(pending.promise);
+    const encoding = ctx.recall.queryEmbedding!('query', signal);
+    const backfill = ctx.get('embeddingBackfill')!;
+    expect((await backfill.rebuild(async () => target)).index.rebuilt).toBe(true);
+    pending.resolve({ profile, vectors: [new Float32Array([1, 0, 0, 0])] });
+    expect(await encoding).toBeUndefined();
+
+    const seq = seedAtom(db, { id: 'post-rebuild', kind: 'claim', subjectKey: 'fresh', scopeKey: 'qq:group:100', content: 'different content' });
+    db.prepare('INSERT INTO vec_atoms_hot (rowid, embedding) VALUES (CAST(? AS INTEGER), ?)')
+      .run(seq, Buffer.from(new Float32Array([1, 0, 0, 0]).buffer));
+    const query: RecallQuery = { text: 'query', scopeKey: 'qq:group:100',
+      viewer: { scopeKey: 'qq:group:100', chatType: 'group', network: 'qq' } };
+    const hotCandidates = (embedding?: Float32Array) => ctx.recall.recall({ ...query, embedding })
+      .debug.paths.find((path) => path.path === 'hot')?.candidates;
+    expect(hotCandidates(prepared)).toBe(0);
+    expect(hotCandidates(await ctx.recall.queryEmbedding!('query', signal))).toBe(1);
   });
 
   it('requires opt-in and sends only visible bounded candidates, reranking before the final limit', async () => {

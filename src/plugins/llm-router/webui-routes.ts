@@ -1,6 +1,6 @@
 /** Model configuration HTTP handlers registered by llm-router. */
 import type { Context, EmbedResult, LlmService, WebuiRequest, WebuiResponse } from '../../contracts.ts';
-import { ensureVectorIndex } from '../../ledger/indexes.ts';
+import type { EmbeddingBackfill } from '../../ledger/embedding-backfill.ts';
 import { sendJson } from '../webui/http-utils.ts';
 import {
   ModelsStoreError,
@@ -82,38 +82,41 @@ async function handleEmbeddingRebuild(
   res: WebuiResponse,
 ): Promise<void> {
   const { llm } = api;
-  const storage = api.ctx.get('storage');
-  if (!storage?.db) {
-    throw new ModelsStoreError(503, 'Ledger storage unavailable');
+  const backfill = api.ctx.get('embeddingBackfill') as EmbeddingBackfill | undefined;
+  if (!backfill) {
+    throw new ModelsStoreError(503, 'Embedding backfill unavailable');
   }
   const startedAt = Date.now();
-  let result: EmbedResult;
-  try {
-    result = await llm.embed({
-      texts: ['kenshio embedding dimension probe'],
-      kind: 'document',
-    });
-  } catch (err) {
-    throw new ModelsStoreError(502, `Embedding probe failed: ${errorMessage(err)}`);
-  }
-  const vector = result.vectors?.[0];
-  if (!(vector instanceof Float32Array) || vector.length === 0) {
-    throw new ModelsStoreError(502, 'Embedding probe returned no vector');
-  }
-  const dimension = vector.length;
-  const profile = result.profile ?? llm.embedProfile?.('text');
-  const modelId = profile?.modelUid ?? '';
-  const index = ensureVectorIndex({ db: storage.db, dimension, modelId });
-  const backfill = api.ctx.get('embeddingBackfill');
-  backfill?.resetBackoff();
-  backfill?.kick();
+  const { target, index } = await backfill.rebuild(async (signal) => {
+    const configured = llm.embedProfile('text');
+    if (!configured) throw new ModelsStoreError(409, 'No text embedding profile configured');
+    const { hotDim: dimension } = configured;
+    const modelId = configured.modelUid ?? '';
+    let result: EmbedResult;
+    try {
+      result = await llm.embed({ texts: ['kenshio embedding dimension probe'], kind: 'document', signal });
+    } catch (err) {
+      throw new ModelsStoreError(502, `Embedding probe failed: ${errorMessage(err)}`);
+    }
+    const current = llm.embedProfile('text');
+    if (!current || current.hotDim !== dimension || (current.modelUid ?? '') !== modelId) {
+      throw new ModelsStoreError(409, 'Text embedding profile changed during the probe');
+    }
+    if (result.profile.hotDim !== dimension || (result.profile.modelUid ?? '') !== modelId) {
+      throw new ModelsStoreError(502, 'Embedding probe did not use the configured model and index dimension');
+    }
+    const vector = result.vectors[0];
+    if (result.vectors.length !== 1 || !(vector instanceof Float32Array)
+        || dimension <= 0 || vector.length !== dimension || !vector.every(Number.isFinite)) {
+      throw new ModelsStoreError(502, 'Embedding probe returned a vector incompatible with the configured index dimension');
+    }
+    return { dimension, modelId, profile: result.profile };
+  });
   sendJson(res, 200, {
     ok: index.available,
-    dimension,
-    modelId,
-    profile,
+    ...target,
     index,
-    backfill: { running: backfill?.running ?? false },
+    backfill: { running: backfill.running },
     latencyMs: Date.now() - startedAt,
   });
 }

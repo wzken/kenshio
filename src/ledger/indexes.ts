@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
 import { quoteFtsTerms, segmentText } from './fts-tokenizer.ts';
@@ -36,6 +37,8 @@ export interface VectorIndexOptions {
   type?: 'float' | 'int8';
   /** 向量模型标识；换模型时标记失配并触发重建。 */
   modelId?: string;
+  /** 手动重建会替换兼容索引并清除目标模型和维度的向量归档。 */
+  rebuild?: boolean;
   /** 扩展加载器（测试注入；缺省用 sqlite-vec 的官方加载路径）。 */
   loadExtension?: (db: Database) => void;
 }
@@ -59,6 +62,7 @@ interface VectorIndexMarker {
   driver: LedgerDriver;
   type: 'float' | 'int8';
   modelId: string;
+  generation?: string;
   degraded?: boolean;
   reason?: string;
 }
@@ -84,6 +88,7 @@ function readMarker(db: Database): VectorIndexMarker | undefined {
       driver,
       type,
       modelId: typeof parsed.modelId === 'string' ? parsed.modelId : '',
+      ...(typeof parsed.generation === 'string' ? { generation: parsed.generation } : {}),
       ...(parsed.degraded === true ? { degraded: true } : {}),
       ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
     };
@@ -98,13 +103,14 @@ function readMarker(db: Database): VectorIndexMarker | undefined {
  */
 export function readVectorIndexMarker(
   db: Database,
-): { dimension: number; type: 'float' | 'int8'; modelId: string; degraded: boolean } | undefined {
+): { dimension: number; type: 'float' | 'int8'; modelId: string; generation?: string; degraded: boolean } | undefined {
   const marker = readMarker(db);
   if (!marker) return undefined;
   return {
     dimension: marker.dimension,
     type: marker.type,
     modelId: marker.modelId,
+    generation: marker.generation,
     degraded: marker.degraded === true,
   };
 }
@@ -188,7 +194,7 @@ export function ensureVectorIndex(options: VectorIndexOptions): VectorIndexStatu
     marker.modelId === modelId &&
     hotExists &&
     coldExists;
-  if (matches) {
+  if (matches && !options.rebuild) {
     return {
       available: true,
       driver,
@@ -201,12 +207,15 @@ export function ensureVectorIndex(options: VectorIndexOptions): VectorIndexStatu
   }
 
   try {
+    if (options.rebuild) {
+      db.prepare('DELETE FROM atom_embeddings WHERE model_id = ? AND dim = ?').run(modelId, dimension);
+    }
     // 破坏性 DDL 必须在事务之外；先删后建保证维度/类型切换不会残留旧列定义。
     db.exec(`DROP TABLE IF EXISTS ${VEC_INDEX_TABLE}`);
     db.exec(`DROP TABLE IF EXISTS ${VEC_INDEX_COLD_TABLE}`);
     db.exec(vectorTableDdl(VEC_INDEX_TABLE, dimension));
     db.exec(vectorTableDdl(VEC_INDEX_COLD_TABLE, dimension));
-    writeMarker(db, { dimension, driver, type, modelId });
+    writeMarker(db, { dimension, driver, type, modelId, generation: randomUUID() });
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     try {
@@ -374,18 +383,21 @@ export function archiveAtomVector(
 
 /**
  * 从 `atom_embeddings` 恢复向量到热表（回滚路径，零 embedding 成本）。
- * 没有归档或热表不存在时返回 false。
+ * 仅在归档与当前热表的模型和向量格式兼容时恢复。
  */
 export function restoreAtomVector(db: Database, seq: number): boolean {
   if (!tableExists(db, VEC_INDEX_TABLE)) return false;
   const row = db
-    .prepare('SELECT dim, embedding FROM atom_embeddings WHERE atom_seq = ?')
-    .get(seq) as { dim: number; embedding: Uint8Array } | undefined;
+    .prepare('SELECT model_id, dim, embedding FROM atom_embeddings WHERE atom_seq = ?')
+    .get(seq) as { model_id: string; dim: number; embedding: Uint8Array } | undefined;
   if (!row || row.embedding.byteLength === 0) return false;
   const marker = readMarker(db);
-  if (!marker || marker.degraded === true || row.dim !== marker.dimension) {
-    console.warn('[vector] 归档向量维度与当前热索引不一致，已跳过恢复', {
+  if (!marker || marker.degraded === true || marker.type !== 'float'
+      || row.model_id !== marker.modelId || row.dim !== marker.dimension) {
+    console.warn('[vector] 归档向量与当前热索引不兼容，已跳过恢复', {
       seq,
+      archivedModelId: row.model_id,
+      currentModelId: marker?.modelId,
       archivedDim: row.dim,
       currentDim: marker?.dimension ?? null,
       degraded: marker?.degraded === true,

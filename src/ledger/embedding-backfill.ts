@@ -1,5 +1,5 @@
 import type { Database } from 'better-sqlite3';
-import { ensureVectorIndex, readVectorIndexMarker, VEC_INDEX_TABLE, VEC_INDEX_COLD_TABLE } from './indexes.ts';
+import { ensureVectorIndex, readVectorIndexMarker, VEC_INDEX_TABLE, VEC_INDEX_COLD_TABLE, type VectorIndexStatus } from './indexes.ts';
 import { raceWithSignal } from '../engine/timeout.ts';
 
 /**
@@ -23,11 +23,10 @@ export interface EmbeddingBackfillOptions {
   db: Database;
   embed: (texts: string[], kind?: 'text', signal?: AbortSignal) => Promise<Float32Array[]>;
   signal?: AbortSignal;
-  /** 当前文本向量模型标识；自动重建索引时写入 marker，换模型可触发失配恢复。 */
-  modelId?: string;
+  /** 当前模型与已有索引不匹配时暂停写入，等待显式重建。 */
+  getTarget?: () => VectorTarget | undefined;
   batch?: number;
   intervalMs?: number;
-  table?: string;
   /** 连续失败退避阶梯（毫秒，按失败次数取，最后一档封顶）；默认 5s/30s/5min/30min。 */
   retryDelaysMs?: readonly number[];
   now?: () => number;
@@ -37,13 +36,17 @@ export interface EmbeddingBackfillOptions {
   };
 }
 
+interface VectorTarget {
+  dimension: number;
+  modelId: string;
+}
+
 export interface EmbeddingBackfill {
   /** 触发一次（可带刚写入的 seq 提示，仅用于尽快调度）。 */
   kick(seq?: number): void;
   /** 立即跑一批（测试/运维用）。 */
   runOnce(): Promise<number>;
-  /** 清除连续失败计数与退避窗口（重建索引或人工恢复后立即重试）。 */
-  resetBackoff(): void;
+  rebuild<T extends VectorTarget>(resolveTarget: (signal: AbortSignal) => Promise<T>): Promise<{ target: T; index: VectorIndexStatus }>;
   stop(): Promise<void>;
   readonly running: boolean;
 }
@@ -65,7 +68,7 @@ function toVectorBuffer(vector: Float32Array): Buffer {
 
 export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): EmbeddingBackfill {
   const db = options.db;
-  const table = options.table ?? 'vec_atoms_hot';
+  const table = VEC_INDEX_TABLE;
   const batch = Math.max(1, Math.min(256, Math.floor(options.batch ?? DEFAULT_BATCH)));
   const intervalMs = Math.max(100, Math.floor(options.intervalMs ?? DEFAULT_INTERVAL_MS));
   const retryDelays = (options.retryDelaysMs?.length ? options.retryDelaysMs : DEFAULT_RETRY_DELAYS_MS)
@@ -83,7 +86,6 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
   let running = false;
   let stopped = false;
   let timer: ReturnType<typeof setInterval> | undefined;
-  let warnedMissingTable = false;
   let consecutiveFailures = 0;
   let nextRetryAt = 0;
   /** 已确认补齐的连续水位（仅用于减少全表反查；空批时归零重扫缺口）。 */
@@ -91,6 +93,8 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
   const controller = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
   let inFlight: Promise<number> | undefined;
+  let batchController: AbortController | undefined;
+  let rebuildInFlight: Promise<unknown> | undefined;
 
   /** 记录一次失败并进入退避；只在第 1/3 次打日志，避免不可用模型每 5s 刷屏。 */
   function recordFailure(err: unknown, message = '回填批次失败'): void {
@@ -110,22 +114,21 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
     nextRetryAt = 0;
   }
 
-  async function runBatch(): Promise<number> {
-    if (running || stopped || signal.aborted) return 0;
+  function matchesTarget(marker: VectorTarget): boolean {
+    if (!options.getTarget) return true;
+    const target = options.getTarget();
+    return target?.dimension === marker.dimension && target.modelId === marker.modelId;
+  }
+
+  async function runBatch(batchSignal: AbortSignal): Promise<number> {
     // 退避窗口内静默跳过：tick 与 kick() 都不会再触发模型加载/embedding 调用。
     if (now() < nextRetryAt) return 0;
-    if (!tableExists(db, table)) {
-      if (!warnedMissingTable) {
-        warnedMissingTable = true;
-        warn(`向量表 ${table} 不存在：跳过回填（需先 ensureVectorIndex）`);
-      }
-      return 0;
-    }
     running = true;
     try {
-      const otherTable = table === VEC_INDEX_TABLE ? VEC_INDEX_COLD_TABLE : VEC_INDEX_TABLE;
-      const missingOther = tableExists(db, otherTable)
-        ? `AND NOT EXISTS (SELECT 1 FROM ${otherTable} v WHERE v.rowid = a.seq)` : '';
+      const marker = readVectorIndexMarker(db);
+      if (!marker || marker.degraded || marker.type !== 'float' || !matchesTarget(marker) || !tableExists(db, table)) return 0;
+      const missingOther = tableExists(db, VEC_INDEX_COLD_TABLE)
+        ? `AND NOT EXISTS (SELECT 1 FROM ${VEC_INDEX_COLD_TABLE} v WHERE v.rowid = a.seq)` : '';
       const selectMissing = db.prepare(
         `SELECT a.seq AS seq, a.content AS content FROM atoms a
          WHERE a.seq > ?
@@ -144,8 +147,12 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
         rows = selectMissing.all(watermark, now(), batch) as Array<{ seq: number; content: string }>;
       }
       if (rows.length === 0) return 0;
-      const vectors = await raceWithSignal(options.embed(rows.map((row) => row.content), 'text', signal), signal);
-      if (stopped || signal.aborted) return 0;
+      const vectors = await raceWithSignal(options.embed(rows.map((row) => row.content), 'text', batchSignal), batchSignal);
+      if (batchSignal.aborted || !matchesTarget(marker)) return 0;
+      const current = readVectorIndexMarker(db);
+      if (!current || current.degraded || current.type !== marker.type
+          || current.generation !== marker.generation
+          || current.modelId !== marker.modelId || current.dimension !== marker.dimension) return 0;
       if (!Array.isArray(vectors) || vectors.length !== rows.length) {
         recordFailure(
           new Error(`embedding 返回数量不匹配：${vectors?.length ?? 0}/${rows.length}`),
@@ -153,41 +160,7 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
         );
         return 0;
       }
-      const allValid = vectors.every(
-        (vector) => vector instanceof Float32Array && vector.length > 0 && vector.every(Number.isFinite),
-      );
-      const actualDims = allValid
-        ? [...new Set(vectors.map((vector) => vector.length))]
-        : [];
-      const marker = readVectorIndexMarker(db);
-      let expectedDim = marker?.dimension;
-      const configuredModelId = options.modelId;
-      const indexMismatch = allValid
-        && actualDims.length === 1
-        && table === VEC_INDEX_TABLE
-        && (
-          expectedDim !== actualDims[0]
-          || (configuredModelId !== undefined && marker?.modelId !== configuredModelId)
-        );
-      if (indexMismatch) {
-        const actualDim = actualDims[0]!;
-        const status = ensureVectorIndex({
-          db,
-          dimension: actualDim,
-          modelId: configuredModelId ?? marker?.modelId ?? '',
-        });
-        if (status.available) {
-          expectedDim = actualDim;
-          resetBackoff();
-          info(`向量索引维度失配，已自动重建为 ${actualDim} 维并重置回填退避`);
-        } else {
-          warn('向量索引维度失配，但自动重建失败，已保留待回填缺口', {
-            actualDim,
-            previousDim: marker?.dimension,
-            reason: status.reason,
-          });
-        }
-      }
+      const expectedDim = marker.dimension;
       // 维度口径与建表/查询一致：写错维度会让 vec0 插入失败或留下错位索引。
       const insert = db.prepare(
         `INSERT INTO ${table} (rowid, embedding) VALUES (CAST(? AS INTEGER), ?)`,
@@ -201,7 +174,6 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
         AND (a.expires_at IS NULL OR a.expires_at > ?)
         AND NOT EXISTS (SELECT 1 FROM ${table} v WHERE v.rowid = a.seq) ${missingOther}`);
       db.transaction(() => {
-        if (stopped || signal.aborted) return;
         for (let i = 0; i < rows.length; i += 1) {
           if (!active.get(rows[i]!.seq, now())) continue;
           const vector = vectors[i];
@@ -211,7 +183,7 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
             if (gapSeqs.length < 5) gapSeqs.push(rows[i]!.seq);
             continue;
           }
-          if (expectedDim !== undefined && vector.length !== expectedDim) {
+          if (vector.length !== expectedDim) {
             dimensionMismatch += 1;
             mismatchedDims.add(vector.length);
             if (gapSeqs.length < 5) gapSeqs.push(rows[i]!.seq);
@@ -249,7 +221,7 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
       }
       return written;
     } catch (err) {
-      if (!stopped && !signal.aborted) recordFailure(err);
+      if (!batchSignal.aborted) recordFailure(err);
       return 0;
     } finally {
       running = false;
@@ -257,9 +229,40 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
   }
 
   function runOnce(): Promise<number> {
-    if (inFlight || stopped || signal.aborted) return Promise.resolve(0);
-    inFlight = runBatch().finally(() => { inFlight = undefined; });
+    if (inFlight || rebuildInFlight || stopped || signal.aborted) return Promise.resolve(0);
+    batchController = new AbortController();
+    inFlight = runBatch(AbortSignal.any([signal, batchController.signal])).finally(() => {
+      inFlight = undefined;
+      batchController = undefined;
+    });
     return inFlight;
+  }
+
+  function kick(): void {
+    void runOnce().catch((err: unknown) => warn('回填失败', err));
+  }
+
+  function rebuild<T extends VectorTarget>(resolveTarget: (signal: AbortSignal) => Promise<T>): Promise<{ target: T; index: VectorIndexStatus }> {
+    batchController?.abort();
+    const pending = (rebuildInFlight ?? inFlight ?? Promise.resolve()).catch(() => {});
+    const result = pending.then(async () => {
+      signal.throwIfAborted();
+      const target = await raceWithSignal(resolveTarget(signal), signal);
+      signal.throwIfAborted();
+      if (!matchesTarget(target)) throw new Error('Embedding rebuild target is no longer active');
+      const index = ensureVectorIndex({ db, ...target, rebuild: true });
+      if (index.available) {
+        watermark = 0;
+        resetBackoff();
+      }
+      return { target, index };
+    }).finally(() => {
+      if (rebuildInFlight !== result) return;
+      rebuildInFlight = undefined;
+      kick();
+    });
+    rebuildInFlight = result;
+    return result;
   }
 
   timer = setInterval(() => {
@@ -269,17 +272,15 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
   (timer as { unref?: () => void }).unref?.();
 
   return {
-    kick(): void {
-      void runOnce().catch((err: unknown) => warn('回填失败', err));
-    },
+    kick,
     runOnce,
-    resetBackoff,
+    rebuild,
     async stop(): Promise<void> {
       stopped = true;
       controller.abort();
       if (timer) clearInterval(timer);
       timer = undefined;
-      await inFlight;
+      await Promise.allSettled([inFlight, rebuildInFlight]);
     },
     get running(): boolean {
       return running;

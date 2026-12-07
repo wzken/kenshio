@@ -4,7 +4,7 @@ import type { ScopeKey, SupersedeResult } from '../../src/contracts.ts';
 import { applySupersede, rollbackSupersede } from '../../src/ledger/supersede.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { createRecallService } from '../../src/ledger/recall.ts';
-import { VECTOR_INDEX_MARKER } from '../../src/ledger/indexes.ts';
+import { ensureVectorIndex, VECTOR_INDEX_MARKER } from '../../src/ledger/indexes.ts';
 import { setLedgerMetaValue } from '../../src/ledger/schema.ts';
 import {
   ftsContentOf,
@@ -464,6 +464,25 @@ describe('LEDGER-04 硬更替零损耗回滚', () => {
     expect(rollback.restored).toBe(true);
     expect(rollback.ftsRestored).toBe(true);
     expect(rollback.vecRestored).toBe(false);
+    expect(ftsContentOf(db, oldSeq)).toMatch(/拿铁/);
+    expect(vectorSeqs(db, 'vec_atoms_hot')).not.toContain(oldSeq);
+  });
+
+  it.each([false, true])('skips the old archived vector after rebuilding (same model: %s)', (sameModel) => {
+    db = openVectorLedgerDb(4);
+    ensureVectorIndex({ db, dimension: 4, modelId: 'old/embed' });
+    const oldSeq = seedOldClaim('old-claim', ['拿铁', '咖啡']);
+    const result = applySupersede(db, {
+      scopeKey: 'qq:group:100',
+      visibility: 'group_shared',
+      subjectKey: 'user:u1:drink',
+      content: '用户现在喜欢美式',
+      anchors: ['咖啡'],
+      targetAtomId: 'old-claim',
+    });
+    expect(ensureVectorIndex({ db, dimension: 4, modelId: sameModel ? 'old/embed' : 'new/embed', rebuild: sameModel }).rebuilt).toBe(true);
+
+    expect(rollbackSupersede(db, result.edges[0]!.seq)).toMatchObject({ restored: true, ftsRestored: true, vecRestored: false });
     expect(ftsContentOf(db, oldSeq)).toMatch(/拿铁/);
     expect(vectorSeqs(db, 'vec_atoms_hot')).not.toContain(oldSeq);
   });

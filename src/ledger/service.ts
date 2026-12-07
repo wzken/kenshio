@@ -138,7 +138,7 @@ function tableExists(db: Database, name: string): boolean {
   );
 }
 
-/** 活跃原子的向量回填覆盖率：只统计非空、活跃原子；热/冷表都算“已向量化”。 */
+/** 向量回填覆盖率只统计非空、活跃且未过期的 Claim，热/冷表都算“已向量化”。 */
 function vectorCoverage(
   db: Database,
   scopeKey: ScopeKey,
@@ -146,7 +146,7 @@ function vectorCoverage(
 ): { eligible: number; vectorized: number; pending: number; ratio: number } {
   const eligible = db
     .prepare(
-      "SELECT seq FROM atoms WHERE scope_key = ? AND persona_id IS ? AND is_active = 1 AND (expires_at IS NULL OR expires_at > ?) AND length(trim(content)) > 0",
+      "SELECT seq FROM atoms WHERE scope_key = ? AND persona_id IS ? AND kind = 'claim' AND is_active = 1 AND (expires_at IS NULL OR expires_at > ?) AND length(trim(content)) > 0",
     )
     .all(scopeKey, personaId, Date.now()) as Array<{ seq: number | bigint }>;
   if (eligible.length === 0) return { eligible: 0, vectorized: 0, pending: 0, ratio: 0 };

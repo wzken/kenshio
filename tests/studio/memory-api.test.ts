@@ -196,11 +196,10 @@ describe('v2.1 Studio memory management API', () => {
     expect(health.activeClaims).toBe(1);
     expect(health.activeAtoms).toBe(3);
     expect(health.totalAtoms).toBe(3);
-    // 空白内容不计入向量回填分母。
-    expect(health.vectorEligibleAtoms).toBe(2);
+    expect(health.vectorEligibleAtoms).toBe(1);
     expect(health.vectorizedAtoms).toBe(1);
-    expect(health.pendingVectors).toBe(1);
-    expect(health.vectorCoverage).toBe(0.5);
+    expect(health.pendingVectors).toBe(0);
+    expect(health.vectorCoverage).toBe(1);
     expect(health.kinds).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: 'claim', active: 1 }),
       expect.objectContaining({ kind: 'utterance', active: 2 }),
