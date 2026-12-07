@@ -284,7 +284,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (Array.isArray(raw)) {
       snapshots = raw.filter((item): item is EvolutionSnapshot => Boolean(item && typeof item === 'object'
         && typeof (item as EvolutionSnapshot).evolutionId === 'string'
-        && typeof (item as EvolutionSnapshot).personaId === 'string')).slice(-200);
+        && typeof (item as EvolutionSnapshot).personaId === 'string'
+        && typeof (item as EvolutionSnapshot).previousBody === 'string'
+        && typeof (item as EvolutionSnapshot).proposedBody === 'string'
+        && Number.isSafeInteger((item as EvolutionSnapshot).previousRevision)
+        && (item as EvolutionSnapshot).previousRevision >= 1)).slice(-200);
     }
   } catch { /* first run */ }
   const saveSnapshots = (): void => {
@@ -763,7 +767,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     return { ok: true, scopeKey };
   });
 
-  route('POST', '/proposals/:id/rollback', (req) => {
+  route('POST', '/proposals/:id/rollback', (req, res) => {
     const personaStore = store();
     if (!personaStore) return { ok: false, error: '人格仓库未就绪。' };
     const id = String(req.params?.id ?? '').trim();
@@ -771,8 +775,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (!snapshot) return { ok: false, error: '没有该提案的演化前快照，无法回滚。' };
     const persona = personaStore.get(snapshot.personaId);
     if (!persona) return { ok: false, error: `人格 ${snapshot.personaId} 不存在。` };
+    const appliedRevision = snapshot.previousRevision + 1;
+    if (persona.revision !== appliedRevision || persona.body !== snapshot.proposedBody) {
+      return rejectRequest(res, 409, '提案应用后人格已变更，无法回滚该版本。请刷新后检查当前正文。');
+    }
     try {
-      const updated = personaStore.update(persona.id, { body: snapshot.previousBody }, { expectedRevision: persona.revision });
+      const updated = personaStore.update(persona.id, { body: snapshot.previousBody }, { expectedRevision: appliedRevision });
       return { ok: true, persona: updated, rolledBackTo: snapshot.previousRevision, evolutionId: id };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : '回滚失败，请刷新后重试。' };

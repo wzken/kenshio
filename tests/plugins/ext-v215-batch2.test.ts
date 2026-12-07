@@ -344,6 +344,39 @@ describe('v2.1.5 persona learn/evolve 权限与闭环', () => {
     expect(normal).not.toContain('old');
   });
 
+  it.each(['人工编辑', '后续提案', '改回相同正文'])('旧提案回滚保留%s后的版本', async (change) => {
+    const dir = tempDir('kenshio-rollback-');
+    const db = openLedgerDb();
+    cleanups.push(() => { db.close(); });
+    const personas = createPersonaStore(db);
+    personas.create({ id: 'target', name: '测试', body: '最初正文' });
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, {});
+    ctx.provide('cognitive', { personas } as never);
+    const routes = webuiHarness(ctx);
+    await ctx.plugin(evolvePlugin, { __dataDir: dir });
+    const approve = async (block: string) => {
+      const result = await routes.get('POST /proposals')!({ body: { personaId: 'target', block } }, {});
+      const { id } = (result as { proposal: { id: string } }).proposal;
+      expect(await routes.get('POST /proposals/:id/decide')!({ params: { id }, body: { decision: 'approve' } }, {})).toMatchObject({ ok: true });
+      return id;
+    };
+    const id = await approve('首个提案');
+    const approvedBody = personas.get('target')!.body;
+    if (change === '后续提案') {
+      await approve('后续规则');
+    } else {
+      personas.update('target', { body: `${approvedBody}\n人工编辑` });
+      if (change === '改回相同正文') personas.update('target', { body: approvedBody });
+    }
+    const beforeRollback = personas.get('target');
+    const res = { writeHead: vi.fn(), end: vi.fn() };
+    await routes.get('POST /proposals/:id/rollback')!({ params: { id } }, res);
+    expect(res.writeHead).toHaveBeenCalledWith(409, expect.anything());
+    expect(personas.get('target')).toEqual(beforeRollback);
+  });
+
   it('人格 CRUD/绑定、提案分页、批准快照与一键回滚', async () => {
     const dir = tempDir('kenshio-v215-evolve-');
     const db = openLedgerDb();
