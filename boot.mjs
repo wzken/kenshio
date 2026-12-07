@@ -16,7 +16,8 @@ import {
  * Kenshio 外层守护进程（单进程、无 A/B 槽位）：
  * - 子进程只拉起 `src/kernel.ts`，退出码 0 = 正常关机，42 = 优雅重启；
  * - 其它退出码计入崩溃；连续崩溃进入 `KENSHIO_SAFE_MODE=1` 并按指数退避重启；
- * - 存活满 15s 视为健康，清零崩溃计数与退避；安全模式保持到显式运维重启。
+ * - 存活满 15s 视为健康，清零崩溃计数与退避，健康后的显式重启解除自动安全模式；
+ * - 守护进程显式设置 `KENSHIO_SAFE_MODE=1` 时，每次启动子进程都启用安全模式。
  *
  * 进程内 A/B 热更新已移除：核心升级通过替换镜像/容器完成，避免宿主 core/ 旧 release
  * 覆盖镜像内代码。状态文件放 core/（独立持久卷，Bot 子进程无写权限）。
@@ -96,6 +97,7 @@ export function stateAfterChildFailure(state, exitCode, signal, uptimeMs, health
 
 async function runSupervisor() {
   ensureRuntimeDirs();
+  const forceSafeMode = process.env.KENSHIO_SAFE_MODE === '1';
   let state = normalizeState(loadState());
   saveState(state);
 
@@ -122,13 +124,14 @@ async function runSupervisor() {
   process.on('SIGINT', () => forwardShutdown('SIGINT'));
 
   while (!shuttingDown) {
+    const safeMode = forceSafeMode || state.safeMode;
     const env = {
       ...process.env,
-      KENSHIO_SAFE_MODE: state.safeMode ? '1' : '0',
+      KENSHIO_SAFE_MODE: safeMode ? '1' : '0',
       KENSHIO_ROOT_DIR: ROOT_DIR,
     };
     const startedAt = Date.now();
-    console.log(`[boot] spawning kernel (safeMode=${state.safeMode}, crashCount=${state.crashCount})`);
+    console.log(`[boot] spawning kernel (safeMode=${safeMode}, crashCount=${state.crashCount})`);
 
     const child = spawn(process.execPath, buildChildArgs(ROOT_DIR), {
       cwd: ROOT_DIR,
@@ -142,7 +145,7 @@ async function runSupervisor() {
       healthy = true;
       state = markHealthy(state);
       saveState(state);
-      console.log(`[boot] child healthy (>15s), reset crash counter (safeMode=${state.safeMode})`);
+      console.log(`[boot] child healthy (>15s), reset crash counter (safeMode=${safeMode})`);
     }, HEALTHY_UPTIME_MS);
     healthyTimer.unref();
 

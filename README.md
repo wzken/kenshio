@@ -76,8 +76,11 @@ Kenshio v2 是「单文件 SQLite 认知 DAG + 8 节点显式状态图 + 统一�
 # 1. 安装依赖
 npm install
 
-# 2. 启动守护进程与 Bot（首次运行如未指定密码，将在终端自动打印随机初始管理员密码）
-KENSHIO_WEBUI_PASSWORD=your-admin-password npm start
+# 2. 构建 Studio 首页与静态资源至 public/
+npm run build:ui
+
+# 3. 启动守护进程与 Bot（首次运行如未指定密码，将在终端自动打印随机初始管理员密码）
+npm start
 ```
 
 启动后打开浏览器访问控制台：**`http://localhost:5340`**
@@ -96,7 +99,7 @@ KENSHIO_WEBUI_PASSWORD=your-admin-password npm start
 | `KENSHIO_WEBUI_HOST` | `127.0.0.1`（容器镜像内为 `0.0.0.0`） | WebUI 监听地址；非容器部署默认仅回环可达 |
 | `KENSHIO_WEBUI_PORT` | `5340` | WebUI 控制台监听端口 |
 | `KENSHIO_WEBUI_TRUSTED_HOSTS` | 未设置 | 逗号分隔的额外 Host 白名单；反代/自定义域名部署时必配，仍受 Origin/Fetch Metadata 校验 |
-| `KENSHIO_WEBUI_PASSWORD` | 自动随机生成 | 覆盖 WebUI 管理员登录密码（写入前经哈希处理） |
+| `KENSHIO_WEBUI_PASSWORD` | 未设置 | 非空值在每次启动时覆盖已保存的密码。首次启动且无已保存密码时生成随机密码。轮换步骤见 [WebUI 指南](./docs/guide/webui.md#轮换管理员密码)。 |
 | `KENSHIO_BOOT_STATE_PATH` | `core/.boot-state.json` | Boot 崩溃计数与安全模式状态；相对路径以项目根目录解析，容器内默认 `/app/core/.boot-state.json` |
 | `KENSHIO_SAFE_MODE` | `0` | 设为 `1` 时跳过本地扩展的自动加载，启动核心与控制台用于排障 |
 | `KENSHIO_SMOKE_EXIT` | 未设置 | 设为 `1` 时检查本地扩展状态，随后释放资源并退出。有扩展加载失败时退出码为 `1` |

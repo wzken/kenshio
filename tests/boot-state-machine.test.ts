@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { stateAfterChildFailure } from '../boot.mjs';
 import {
@@ -20,6 +22,42 @@ import {
   SAFE_MODE_BACKOFF_MAX_MS,
   saveBootState,
 } from '../boot-state-machine.mjs';
+
+const execFileAsync = promisify(execFile);
+
+describe('boot supervisor child safe mode', () => {
+  it.concurrent.each([
+    { name: 'explicit mode after a healthy restart', envMode: '1', crashCount: 0, restartDelay: HEALTHY_UPTIME_MS + 100, firstExit: EXIT_RESTART, modes: ['1', '1'], automatic: false },
+    { name: 'automatic mode after reaching the crash threshold', envMode: '0', crashCount: CRASH_THRESHOLD - 1, restartDelay: 0, firstExit: 1, modes: ['0', '1'], automatic: true },
+  ])('passes $name to real child processes', async ({ envMode, crashCount, restartDelay, firstExit, modes, automatic }) => {
+    const tempRoot = fs.realpathSync(os.tmpdir());
+    const root = fs.mkdtempSync(path.join(tempRoot, 'kenshio-boot-child-'));
+    const statePath = path.join(root, 'state.json');
+    const observed = path.join(root, 'data', 'observed.txt');
+    try {
+      for (const file of ['boot.mjs', 'boot-state-machine.mjs']) {
+        fs.copyFileSync(new URL(`../${file}`, import.meta.url), path.join(root, file));
+      }
+      fs.mkdirSync(path.join(root, 'src'));
+      fs.writeFileSync(path.join(root, 'src', 'kernel.ts'), `
+        const fs = require('node:fs');
+        const observed = ${JSON.stringify(observed)};
+        const first = !fs.existsSync(observed);
+        fs.appendFileSync(observed, process.env.KENSHIO_SAFE_MODE + '\\n');
+        if (first) setTimeout(() => process.exit(${firstExit}), ${restartDelay});
+      `);
+      saveBootState({ statePath }, { ...createInitialState(), crashCount });
+      await execFileAsync(process.execPath, [path.join(root, 'boot.mjs')], {
+        cwd: root, timeout: 25_000, env: { ...process.env, KENSHIO_SAFE_MODE: envMode, KENSHIO_BOOT_STATE_PATH: statePath },
+      });
+      expect(fs.readFileSync(observed, 'utf8').trim().split('\n')).toEqual(modes);
+      expect(loadBootState({ statePath }).state.safeMode).toBe(automatic);
+    } finally {
+      if (path.dirname(fs.realpathSync(root)) !== tempRoot) throw new Error('Unexpected boot fixture directory');
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
 
 describe('boot-state-machine', () => {
   it('counts exit 43 as a supervisor failure and preserves safe mode', () => {

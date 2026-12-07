@@ -49,7 +49,9 @@ ss -tlnp 2>/dev/null | grep -E ':(5340|6199)\b' || true
      - Slim：`APT_MIRROR`、`NPM_REGISTRY`
    - 若项目根目录已存在 `models/bge-m3-q8/onnx/model_quantized.onnx`，`Full` / `Standard` 构建会自动复用本地文件，不会重复联网下载。
 5. **非本机访问（局域网 / 公网 / 反代）**：
-   - 凡需通过非 `127.0.0.1` / `localhost` 访问 WebUI，必须在 `.env` 中配置 `KENSHIO_WEBUI_TRUSTED_HOSTS`（逗号分隔的 IP 或域名，不含 `http://` 与端口），否则 WebUI 的防 DNS Rebinding 校验会返回 `403`。
+   - WebUI 的宿主端口默认发布在 `127.0.0.1`。局域网直连时，在 `.env` 中把 `KENSHIO_WEBUI_BIND_IP` 设为宿主机的局域网地址（例如 `192.168.1.10`），并将浏览器使用的 IP 或域名加入 `KENSHIO_WEBUI_TRUSTED_HOSTS`。多个 Host 用逗号分隔，填写不带协议和端口的名称或地址。
+   - 保留容器内 `KENSHIO_WEBUI_HOST` 的默认值 `0.0.0.0`。通过宿主回环端口连接的同机反向代理可以保留 `127.0.0.1` 发布地址，并把浏览器使用的域名加入可信 Host。
+   - 用当前部署的 Compose 参数重建 `bot`，按需允许局域网来源通过宿主防火墙。然后从局域网客户端访问 `http://<宿主局域网地址>:<宿主端口>/api/auth/status`。
 
 ---
 
@@ -113,6 +115,37 @@ DOCKER_BUILDKIT=1 docker compose -f docker-compose.slim.yml up -d --build
 
 **严禁删除 `data/`、`plugins/` 或执行 `docker compose down -v`**（`-v` 会销毁 `kenshio-core` 与 `kenshio-workspaces` 卷）。
 
+### 同步随版本发布的插件
+
+Compose 将宿主插件目录挂载到 `/app/plugins`。新镜像的插件位于 `/app/plugins-seed`，入口脚本仅在挂载目录为空时复制这些文件。先检查实际挂载。下例使用 Standard。实际操作时使用原部署的全部 `-f`、`--env-file` 和项目名参数。
+
+```bash
+COMPOSE_FILE=docker-compose.standard.yml
+BOT_ID=$(docker compose -f "$COMPOSE_FILE" ps -aq bot)
+docker inspect "$BOT_ID" --format '{{range .Mounts}}{{if eq .Destination "/app/plugins"}}{{.Type}} {{.Source}}{{end}}{{end}}'
+```
+
+1. 停止 `bot` 后，将实际的宿主插件目录完整备份到构建目录之外的新位置，包括隐藏文件和未跟踪文件。对本机绑定目录可用 `cp -a "$PLUGIN_DIR" "$PLUGIN_BACKUP"`，将 `PLUGIN_DIR` 指向检查结果中的宿主目录，将 `PLUGIN_BACKUP` 指向尚不存在的备份路径。默认挂载在源码仓库的 `./plugins`。如果此目录属于部署用 Git 检出，先用 `git status --short --untracked-files=all -- plugins` 检查并保存本地改动，再合并目标版本。保留自定义文件，按目标版本的发布说明处理冲突或已下线的插件。
+   如果检查结果是 Docker 卷，或绑定目录位于远程 Docker 主机，可以通过当前部署的 Compose 服务导出备份。将示例路径替换为实际备份位置，并在 Bash 中运行。
+
+   ```bash
+   docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T --entrypoint tar bot \
+     -C /app/plugins -cf - . > /path/to/plugin-backup.tar
+   ```
+2. 如果 `/app/plugins` 挂载的是独立目录，从目标版本镜像将 `/app/plugins-seed` 提取到单独的暂存位置。下面的命令用来准备比对用的归档，请在 Bash 执行。构建镜像时使用目标版本源码。
+
+   ```bash
+   docker compose -f "$COMPOSE_FILE" build bot &&
+     STAGING_DIR=$(mktemp -d) &&
+     docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T --entrypoint tar bot \
+       -C /app/plugins-seed -cf - . > "$STAGING_DIR/plugins-seed.tar" &&
+     mkdir "$STAGING_DIR/plugins-seed" &&
+     tar -xf "$STAGING_DIR/plugins-seed.tar" -C "$STAGING_DIR/plugins-seed"
+   ```
+
+   对照上一个版本的发行文件检查改动。将新版文件复制到缺失的路径，更新确认没有本地改动的同名发行文件，对本地已修改或与自定义插件同名的文件逐一合并。找不到上个版本的文件时，保留现有同名文件，逐个比对后再合并。按实际挂载位置检查容器 UID 1000 的读写权限。
+3. 完成同步后，执行下方对应档位的重建命令，并在 Studio 的插件管理检查目标插件是否正常加载。
+
 ```bash
 # 同档位代码升级（示例：Standard）
 DOCKER_BUILDKIT=1 docker compose -f docker-compose.standard.yml up -d --build --force-recreate bot
@@ -132,13 +165,14 @@ DOCKER_BUILDKIT=1 docker compose -f docker-compose.full.yml up -d --build --forc
 
 ```bash
 COMPOSE_FILE=docker-compose.standard.yml   # 或 docker-compose.full.yml / docker-compose.slim.yml
-HOST_PORT="${KENSHIO_HOST_PORT:-5340}"
+HOST_PORT=5340                          # 使用 Compose 实际发布的宿主端口
+WEBUI_ADDRESS=127.0.0.1                 # 发布到指定局域网地址时改用该地址
 
 # 1. 检查容器运行与健康状态
 docker compose -f "$COMPOSE_FILE" ps
 
 # 2. 探测 WebUI API 存活（预期 HTTP 200 JSON）
-curl -fsS "http://127.0.0.1:${HOST_PORT}/api/auth/status"
+curl -fsS "http://${WEBUI_ADDRESS}:${HOST_PORT}/api/auth/status"
 
 # 3. 沙箱验收
 if [ "$COMPOSE_FILE" = "docker-compose.full.yml" ]; then
@@ -157,9 +191,11 @@ if [ "$COMPOSE_FILE" != "docker-compose.slim.yml" ]; then
     sh -c 'test -f /app/models/bge-m3-q8/onnx/model_quantized.onnx && test -f /usr/share/kenshio/matplotlibrc && echo FULL_ASSETS_OK'
 fi
 
-# 5. 查看启动日志（若未设置 KENSHIO_WEBUI_PASSWORD，在此提取首次随机管理员密码）
+# 5. 查看启动日志（输出可能包含首次生成的管理员密码，请勿把原始日志发到聊天或工单）
 docker compose -f "$COMPOSE_FILE" logs --tail=80 bot
 ```
+
+WebUI 每次启动优先使用非空的 `KENSHIO_WEBUI_PASSWORD`。如需使用 Studio 保存的密码，请清空该变量并重建 `bot`。变量为空且 `data/system.json` 已保存密码哈希时，继续使用已有密码。两者都没有时，首次启动会将随机密码打印到启动日志，并将哈希写入 `data/system.json`。首次登录后在 **系统设置 → 安全** 修改随机密码。交付报告只写查找位置，密码由操作者在宿主本地查看。
 
 向用户交付时，**必须明确汇报**：
 1. 实际使用的档位（Full 双容器 / Standard 单容器全功能 / Slim 单容器轻量）与镜像构建结果；
@@ -177,7 +213,8 @@ docker compose -f "$COMPOSE_FILE" logs --tail=80 bot
 | `permission denied` 访问 `/root/.docker` | 沙箱或受限环境禁止写默认 Docker 配置目录 | 执行 `export DOCKER_CONFIG="$PWD/.docker-config" && mkdir -p "$DOCKER_CONFIG"` 后重试 |
 | Full 启动报 `KENSHIO_SANDBOX_TOKEN` 缺失 | `.env` 未设置非空令牌 | 生成 `openssl rand -hex 32` 写入 `.env` 后重试，或改用 `docker-compose.standard.yml` |
 | 容器启动即退出：`data is not writable by uid 1000` | 宿主机 `data/` 或 `plugins/` 属主非 `1000:1000` | `sudo chown -R 1000:1000 data plugins` 后重启 |
-| 浏览器访问 WebUI 返回 `403` | 通过局域网 IP / 域名访问但未配信任 Host | 在 `.env` 配置 `KENSHIO_WEBUI_TRUSTED_HOSTS=<IP或域名>`，再 `up -d --force-recreate bot` |
+| 局域网客户端无法连接 WebUI | Compose 发布到了回环地址，或宿主防火墙未放行 | 检查 `docker compose ps` 显示的宿主地址与端口。按第 2 节设置 `KENSHIO_WEBUI_BIND_IP`、可信 Host 和防火墙，再 `up -d --force-recreate bot` |
+| 浏览器访问 WebUI 返回 `403` | 浏览器使用的 IP 或域名不在可信 Host 中 | 在 `.env` 配置 `KENSHIO_WEBUI_TRUSTED_HOSTS=<IP或域名>`，再 `up -d --force-recreate bot` |
 | `--local-probe` 返回 `ready: false` | 内核 < 5.13、内核未启用 Landlock 或 Docker < 23 拦截系统调用 | 升级宿主内核/Docker，或切换 **Full 双容器版**（`docker-compose.full.yml`），或在 `.env` 设 `KENSHIO_LOCAL_SANDBOX=0` |
 | `full`/`standard` 构建下载 `bge-m3` 或 `pip`/`npm` 极慢 | 海外源网络受限 | 在 `.env` 启用 `APT_MIRROR`、`NPM_REGISTRY`、`PIP_INDEX_URL`、`KENSHIO_MODEL_MIRROR=https://hf-mirror.com`，或先改用 `docker-compose.slim.yml` |
 | OneBot (NapCat) 无法连接 `6199` | 宿主绑定地址、防火墙或反向 WS 路径不匹配 | 跨机器连接时指定 `KENSHIO_ONEBOT_BIND_IP`，配置 OneBot 访问令牌，放行所需来源。默认反向 WS 路径为 `/onebot/v11/ws` |

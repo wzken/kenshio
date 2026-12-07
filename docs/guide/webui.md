@@ -8,11 +8,11 @@ Kenshio 内置开箱即用的 WebUI 控制台，覆盖聊天测试、配置热�
 # 安装依赖（需要 Node.js >= 22.18.0）
 npm install
 
+# 从源码首次启动前，生成控制台首页 public/index.html 及其静态资源
+npm run build:ui
+
 # 启动守护进程与控制台（首次启动不传密码会自动生成随机强密码）
 npm start
-
-# 或者在启动时直接指定管理员密码
-KENSHIO_WEBUI_PASSWORD=your-strong-password npm start
 ```
 
 - **默认地址**：`http://localhost:5340`
@@ -25,6 +25,14 @@ KENSHIO_WEBUI_PASSWORD=your-strong-password npm start
 如果未设置 `KENSHIO_WEBUI_PASSWORD`，首次启动时控制台会生成随机管理员密码并打印在终端启动日志中。登录后请立即前往 **「系统设置 → 安全」** 修改密码。
 
 若 `data/system.json` 无法读取或已损坏，WebUI 会锁定登录和已有会话。请修复文件或权限后重启。
+
+### 轮换管理员密码
+
+非空的 `KENSHIO_WEBUI_PASSWORD` 在**每次启动**时优先于 `data/system.json` 中保存的密码。如果部署配置仍提供旧值，在 Studio 改密后重启，旧密码会再次生效。
+
+1. 在 **「系统设置 → 安全」** 保存新密码。当前实例立即采用新密码，已有登录会话失效。
+2. 重启前检查实际启动服务的环境。如果通过 Compose `.env`、服务配置或密钥管理器提供 `KENSHIO_WEBUI_PASSWORD`，将其同步为新密码，或移除该变量以采用 Studio 保存的密码。
+3. 重新启动服务。使用 Compose 时，按实际部署文件重建 `bot` 容器，例如 `docker compose -f docker-compose.standard.yml up -d --force-recreate bot`，让新的环境配置生效。在新的浏览器会话中确认新密码能登录、旧密码被拒绝。
 
 ### 开启两步验证（2FA）与恢复码
 1. 进入 **「系统设置 → 安全」**，点击 **「生成 2FA 密钥」**，在验证器 App 添加密钥并输入 6 位动态码完成绑定。
