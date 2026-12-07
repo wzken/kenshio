@@ -1,5 +1,7 @@
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { isIP, type LookupFunction } from 'node:net';
+import { Agent } from 'undici';
+import { createDeadline, raceWithSignal } from '../engine/timeout.ts';
 
 /**
  * 出网目标地址判定（SSRF 基线）。
@@ -127,12 +129,82 @@ export function isPrivateAddress(address: string): boolean {
   const version = ipVersion(address);
   if (version === 4) return privateIPv4(address);
   if (version === 6) return privateIPv6(address);
-  return false;
+  return true;
 }
 
-/** 默认 DNS 解析器（测试可注入替身以避开真实网络）。 */
-export async function resolveHostAddresses(host: string): Promise<readonly string[]> {
-  return (await lookup(host, { all: true })).map((entry) => entry.address);
+export type HostAddressResolver = (host: string) => Promise<readonly string[]>;
+
+const lookupAll: HostAddressResolver = async (host) => (await lookup(host, { all: true })).map(({ address }) => address);
+
+/** Bound how long callers wait for the OS resolver, including hosts-file entries. */
+export async function resolveHostAddresses(host: string, signal?: AbortSignal, resolve: HostAddressResolver = lookupAll): Promise<readonly string[]> {
+  const deadline = createDeadline(signal, 3_000, 'DNS 查询超时');
+  try {
+    deadline.signal.throwIfAborted();
+    return await raceWithSignal(resolve(host), deadline.signal);
+  } finally {
+    deadline.dispose();
+  }
+}
+
+export class PublicHttpBlockedError extends Error {}
+
+export function assertPublicHttpUrl(rawUrl: string): string {
+  let url: URL;
+  try {
+    url = new URL(rawUrl.trim());
+  } catch {
+    throw new Error('无效的 URL 地址');
+  }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) {
+    throw new Error('仅允许无凭证的 http/https 公网 URL');
+  }
+  const host = url.hostname.replace(/\.$/, '');
+  if (!host || host === 'localhost' || /\.(localhost|local|internal)$/.test(host)
+    || (isIpLiteral(host) && isPrivateAddress(host))) {
+    throw new PublicHttpBlockedError(`拦截内网/本地地址: ${host}`);
+  }
+  return url.href;
+}
+
+/** Resolve once and give the socket only vetted addresses. Keep the URL host for HTTP and TLS. */
+export async function fetchPublicHttp(
+  target: string | URL,
+  init: RequestInit & { redirect?: 'error' | 'manual' },
+  options: { resolve?: HostAddressResolver; fetchImpl?: typeof fetch } = {},
+): Promise<Response> {
+  const url = new URL(assertPublicHttpUrl(String(target)));
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const signal = init.signal ?? undefined;
+  signal?.throwIfAborted();
+  const addresses = isIP(host) ? [host] : await resolveHostAddresses(host, signal, options.resolve);
+  if (!addresses.length) throw new Error('DNS 无有效地址');
+  const entries = addresses.map((address) => {
+    const family = isIP(address);
+    if (!family || address.includes('%') || isPrivateAddress(address)) {
+      throw new PublicHttpBlockedError('拦截内网/非法 DNS 地址');
+    }
+    return { address, family };
+  });
+  signal?.throwIfAborted();
+
+  const pinnedLookup: LookupFunction = (hostname, lookupOptions, callback) => {
+    const matches = hostname === host ? entries.filter(({ family }) => !lookupOptions.family || lookupOptions.family === family) : [];
+    if (!matches.length) {
+      callback(new PublicHttpBlockedError('没有可用的已验证 DNS 地址'), '');
+      return;
+    }
+    if (lookupOptions.all) callback(null, matches);
+    else callback(null, matches[0]!.address, matches[0]!.family);
+  };
+  const dispatcher = new Agent({ connect: { lookup: pinnedLookup }, autoSelectFamily: true });
+  const requestInit = { ...init, redirect: init.redirect === 'manual' ? 'manual' : 'error', dispatcher } satisfies RequestInit & { dispatcher: Agent };
+  try {
+    return await (options.fetchImpl ?? fetch)(typeof target === 'string' ? url.href : url, requestInit);
+  } finally {
+    // Graceful close allows the caller to consume or cancel the active response body.
+    void dispatcher.close().catch(() => {});
+  }
 }
 
 /** 流式读取响应体；超过上限立即取消 reader，避免 chunked/伪造长度绕过。 */

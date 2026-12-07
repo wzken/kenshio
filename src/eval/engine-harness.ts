@@ -9,6 +9,7 @@ import { initLedgerSchema } from '../ledger/schema.ts';
 import { createWorkingMemoryAssembler } from '../ledger/working-memory.ts';
 import { createRecentHistoryService } from '../ledger/recent-history.ts';
 import { createRecallService } from '../ledger/recall.ts';
+import { parseScopeKey } from '../ledger/privacy.ts';
 import { createPlatformManager } from '../runtime/platform-manager.ts';
 import { createExplicitStateGraph } from '../engine/graph.ts';
 import { createActorScheduler } from '../engine/actor.ts';
@@ -452,7 +453,9 @@ export async function createEvalEngine(
     };
     for (const memory of memories as EvalMemorySeed[]) {
       const scopeKey = normalizeScopeKey(memory.scopeKey ?? scenario.session.sessionId, chatType, network);
-      const visibility = memory.visibility ?? (scopeKey.includes(':private:') ? 'private' : 'group_shared');
+      const scope = parseScopeKey(scopeKey);
+      if (!scope) throw new Error('Invalid evaluation memory scope');
+      const visibility = memory.visibility ?? (scope.chatType === 'private' ? 'private' : 'group_shared');
       cognitive.appendUtterance({
         scopeKey: scopeKey as never,
         visibility,

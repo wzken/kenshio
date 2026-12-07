@@ -987,9 +987,10 @@ describe('ext-qq-actions: NapCat OneBot v11 动作覆盖（对齐 packages/napca
       ctx.pipeline.invokeTool('qq_message', { action: 'send_private_forward_msg', user_id: '30003', nodes: new Array(101).fill({ type: 'node' }) }, event),
     ).rejects.toThrow(/100/);
 
-    await ctx.pipeline.invokeTool('qq_message', { action: 'send_group_forward_msg', nodes: [{ type: 'node', data: { content: 'hi' } }] }, event);
+    const nodes = [{ type: 'node', data: { content: [{ type: 'text', data: { text: 'hi' } }] } }];
+    await ctx.pipeline.invokeTool('qq_message', { action: 'send_group_forward_msg', nodes }, event);
     await ctx.pipeline.invokeTool('qq_friend', { action: 'send_like', user_id: '30003', times: '99' }, event);
-    expect(actionCalls[0]).toEqual({ action: 'send_group_forward_msg', params: { group_id: 888001, messages: [{ type: 'node', data: { content: 'hi' } }] } });
+    expect(actionCalls[0]).toEqual({ action: 'send_group_forward_msg', params: { group_id: 888001, messages: nodes } });
     expect(actionCalls[1]).toEqual({ action: 'send_like', params: { user_id: 30003, times: 10 } });
   });
 });

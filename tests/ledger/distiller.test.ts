@@ -831,6 +831,26 @@ describe('WM-04 单一云端 Distiller', () => {
     expect(llm.calls).toHaveLength(2);
   });
 
+  it('applies the transcript count limit independently to each persona and shared memory', () => {
+    const { db } = setup();
+    const seed = (id: string, personaId?: string) => seedAtom(db, {
+      scopeKey: SCOPE, id, createdAt: NOW, ...(personaId ? { personaId } : {}),
+    });
+    const shared = seed('shared');
+    const quiet = seed('quiet', 'quiet');
+    seed('busy-oldest', 'busy');
+    seed('busy-middle', 'busy');
+    const busyLast = seed('busy-last', 'busy');
+    const cursor = db.prepare('INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)');
+    cursor.run(SCOPE, shared, NOW);
+    cursor.run(JSON.stringify([SCOPE, 'quiet']), quiet, NOW);
+    cursor.run(JSON.stringify([SCOPE, 'busy']), busyLast, NOW);
+
+    expect(pruneDistilledUtterances(db, { now: NOW, recentLimit: 2 })).toBe(1);
+    expect(db.prepare('SELECT id FROM atoms WHERE is_active = 1 ORDER BY seq').pluck().all())
+      .toEqual(['shared', 'quiet', 'busy-middle', 'busy-last']);
+  });
+
   it('仅软清理已蒸馏且超过近期窗口的 utterance，claim 与 core_blocks 保留', () => {
     const { db } = setup();
     const oldSeq = seedUtterance(

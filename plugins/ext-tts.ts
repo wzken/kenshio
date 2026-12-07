@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   Context,
-  isIpLiteral,
-  isPrivateAddress,
+  assertPublicHttpUrl,
+  fetchPublicHttp,
   pluginLogger,
-  resolveHostAddresses,
+  PublicHttpBlockedError,
   writeJsonAtomic,
   type PipelineRequest,
   type PluginConfigSchema,
@@ -559,13 +559,7 @@ export function cleanTtsText(raw: string, filterMarkdown = true): string {
   return text;
 }
 
-function isPrivateHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/\.$/, '');
-  return !host || host === 'localhost' || /\.(?:localhost|local|internal)$/.test(host);
-}
-
-/** 所有 TTS 出站都先过统一 net-guard；重定向在 fetch 层直接拒绝。 */
-export async function validateTtsEndpoint(rawUrl: string, allowPrivateEndpoint: boolean): Promise<URL> {
+function validateTtsEndpoint(rawUrl: string, allowPrivateEndpoint: boolean): URL {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -578,16 +572,12 @@ export async function validateTtsEndpoint(rawUrl: string, allowPrivateEndpoint: 
   // baseUrl 只承载服务根地址；查询串/片段不参与拼接，避免把密钥带进请求 URL 或截断路径。
   url.search = '';
   url.hash = '';
-  const host = url.hostname.toLowerCase().replace(/\.$/, '');
   if (!allowPrivateEndpoint) {
-    if (isPrivateHostname(host)) throw new Error('TTS 端点不能指向 localhost 或内网域名');
-    if (isIpLiteral(host)) {
-      if (isPrivateAddress(host)) throw new Error('TTS 端点不能指向私网/回环地址');
-    } else {
-      const addresses = await resolveHostAddresses(host);
-      if (!addresses.length || addresses.some((address) => !isIpLiteral(address) || isPrivateAddress(address))) {
-        throw new Error('TTS 端点 DNS 解析结果包含私网/回环地址');
-      }
+    try {
+      assertPublicHttpUrl(url.href);
+    } catch (error) {
+      if (error instanceof PublicHttpBlockedError) throw new Error('TTS 端点不能指向私网/回环地址');
+      throw error;
     }
   }
   return url;
@@ -814,14 +804,15 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   ): Promise<T> {
     if (!cfg.baseUrl) throw new VoiceStoreError(400, '请先保存语音服务地址');
     signal?.throwIfAborted();
-    const baseUrl = await validateTtsEndpoint(cfg.baseUrl, cfg.allowPrivateEndpoint);
+    const baseUrl = validateTtsEndpoint(cfg.baseUrl, cfg.allowPrivateEndpoint);
     signal?.throwIfAborted();
     const timeout = AbortSignal.timeout(cfg.timeoutMs);
     const headers = new Headers(init.headers);
     if (cfg.apiKey) headers.set('Authorization', `Bearer ${cfg.apiKey}`);
     let response: Response;
     try {
-      response = await fetch(endpoint(baseUrl), {
+      const fetchEndpoint = cfg.allowPrivateEndpoint ? fetch : fetchPublicHttp;
+      response = await fetchEndpoint(endpoint(baseUrl), {
         ...init,
         headers,
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
@@ -830,6 +821,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     } catch (error) {
       signal?.throwIfAborted();
       if (timeout.aborted) throw new Error(`TTS 服务请求超时（${cfg.timeoutMs}ms）`);
+      if (error instanceof PublicHttpBlockedError) throw new Error('TTS 端点不能指向私网/回环地址');
       const detail = redact(error);
       throw new Error(detail.includes('[REDACTED]') ? 'TTS 服务连接失败 [REDACTED]' : 'TTS 服务连接失败');
     }

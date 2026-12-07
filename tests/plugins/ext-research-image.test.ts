@@ -7,7 +7,8 @@ import type { BudgetGuard } from '../../plugins/ext-research/budget.ts';
 import { normalizeSettings } from '../../plugins/ext-research/config.ts';
 import type { CallLedger } from '../../plugins/ext-research/ledger.ts';
 import { SearchRouter } from '../../plugins/ext-research/router.ts';
-import { IMAGE_SEARCH_TRIGGERS, assertPublicImageUrl, runImageSearch } from '../../plugins/ext-research/tools.ts';
+import { IMAGE_SEARCH_TRIGGERS, runImageSearch } from '../../plugins/ext-research/tools.ts';
+import { assertPublicHttpUrl } from '#kenshio/sdk';
 import { registerResearchTools } from '../../plugins/ext-research/tools.ts';
 
 const tempDirs: string[] = [];
@@ -146,18 +147,16 @@ describe('ext-research image_search', () => {
     expect(fetchMock.mock.calls).toHaveLength(1);
   });
 
-  it('SDK 统一判定 IPv6 回环、链路本地、NAT64 与 zone 边界', async () => {
+  it('SDK 统一判定 IPv6 回环、链路本地、NAT64 与 zone 边界', () => {
     for (const url of [
       'http://[::1]/loopback.png',
       'http://[fe80::1]/link-local.png',
       'http://[64:ff9b::a00:1]/nat64.png',
     ]) {
-      await expect(assertPublicImageUrl(url), url).rejects.toThrow('已拦截私网/回环图片地址');
+      expect(() => assertPublicHttpUrl(url), url).toThrow(/内网/);
     }
-    await expect(assertPublicImageUrl('http://[fe80::1%25eth0]/zone.png'))
-      .rejects.toThrow(/图片地址不合法|已拦截私网/);
-    await expect(assertPublicImageUrl('https://93.184.216.34/public.png'))
-      .resolves.toBeInstanceOf(URL);
+    expect(() => assertPublicHttpUrl('http://[fe80::1%25eth0]/zone.png')).toThrow(/无效|内网/);
+    expect(assertPublicHttpUrl('https://93.184.216.34/public.png')).toBe('https://93.184.216.34/public.png');
   });
 
   it('非 image/* 响应与超过 10MB 的图片被跳过', async () => {

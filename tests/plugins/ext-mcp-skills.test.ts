@@ -97,7 +97,7 @@ async function createTestEnv(opts: {
 
   const pluginScope = await ctx.plugin(
     { name: extMcpSkills.name, inject: extMcpSkills.inject.required, apply: extMcpSkills.apply },
-    { mcpAllowPrivateHosts: ['127.0.0.1', 'localhost'], ...(opts.config ?? {}), __dataDir: dirs.dataDir, __skillsDir: dirs.skillsDir },
+    { mcpAllowPrivateHosts: ['127.0.0.1', 'localhost'], __dataDir: dirs.dataDir, __skillsDir: dirs.skillsDir, ...opts.config },
   );
 
   return { ctx, dirs, routes, routeOptions, pages, chatCalls, pluginScope };
@@ -310,7 +310,7 @@ describe('ext-mcp-skills package upload and export', () => {
   });
 
   it('handles raw and JSON uploads through the stream upload file', async () => {
-    const env = await createTestEnv();
+    const env = await createTestEnv({ config: { dataDir: 'separate-plugin-config-path' } });
     const uploadDir = path.join(env.dirs.dataDir, 'cache', 'webui-uploads');
     fs.mkdirSync(uploadDir, { recursive: true });
     const uploadPath = path.join(uploadDir, 'request');
@@ -454,7 +454,7 @@ describe('ext-mcp-skills package upload and export', () => {
 describe('ext-mcp-skills plugin', () => {
   it('satisfies plugin metadata and strict http/https URL validation (no line cap)', async () => {
     expect(extMcpSkills.name).toBe('ext-mcp-skills');
-    expect(extMcpSkills.inject).toEqual({ required: ['pipeline', 'webui'] });
+    expect(extMcpSkills.inject).toEqual({ required: ['pipeline', 'webui'], optional: ['storage'] });
     expect(extMcpSkills.schema.fields.mcpTimeoutMs.default).toBe(12000);
     expect(extMcpSkills.schema.fields.maxSkillChars.default).toBe(6000);
 

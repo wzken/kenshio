@@ -6,6 +6,7 @@ import {
   type StudioCoreBlock, type StudioFollowup, type StudioMetrics, type StudioProactive, type StudioRecallResult,
 } from '../../lib/studio-api';
 import { formatScopeKey, formatVisibility } from '../../lib/humanize';
+import { defaultClaimVisibility } from '../../lib/claim-visibility';
 import { friendlyError, isApiStatus } from '../../lib/ui-errors';
 import type { ScopeSelection } from '../../lib/use-scope-selection';
 import { emitToast as showToast } from '../../lib/use-toast';
@@ -321,7 +322,7 @@ export function WorkingMemoryLens({
       mode: 'create',
       key: '',
       label: '',
-      visibility: scope.scopeKey.includes(':private:') ? 'private' : 'group_shared',
+      visibility: defaultClaimVisibility(scope.scopeKey),
       content: '',
       metaText: '{}',
     });

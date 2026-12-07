@@ -17,7 +17,7 @@ import type {
   Visibility,
 } from '../contracts.ts';
 import { buildFtsQuery, indexAtomFts, removeAtomFts, segmentForFts } from './indexes.ts';
-import { createPrivacyWall, SAFE_SCOPE_KEY_RE } from './privacy.ts';
+import { createPrivacyWall, parseScopeKey, SAFE_SCOPE_KEY_RE } from './privacy.ts';
 import { applySupersede } from './supersede.ts';
 import { raceWithSignal } from '../engine/timeout.ts';
 
@@ -83,7 +83,7 @@ export interface DistilledUtterancePruneOptions {
 /**
  * 软清理已被蒸馏过的旧 utterance：
  * - 只处理 `distill_cursor` 已覆盖的原话，绝不触碰 claim / core_blocks；
- * - 保留单空间最近 200 条与最近 7 天，之外的原文置为 inactive 并移出 FTS；
+ * - 按会话与人格分区计算最近 200 条和 7 天边界，超限原文置为 inactive 并移出 FTS；
  * - atoms 是 append-only，正文行保留，仅清空可重建的富化/媒体列。
  */
 export function pruneDistilledUtterances(
@@ -115,7 +115,7 @@ export function pruneDistilledUtterances(
          OR a.seq NOT IN (
            SELECT seq FROM (
              SELECT seq, ROW_NUMBER() OVER (
-               PARTITION BY scope_key ORDER BY seq DESC
+               PARTITION BY scope_key, persona_id ORDER BY seq DESC
              ) AS rn
              FROM atoms
              WHERE kind = 'utterance' AND is_active = 1
@@ -182,11 +182,11 @@ function utcDay(now: number): string {
 
 function scopeVisibility(scopeKey: string): Visibility {
   // fail-closed：无法解析的 scopeKey 绝不能落成 `public`（那等于跨域广播）。
-  if (!SAFE_SCOPE_KEY_RE.test(String(scopeKey))) {
+  const scope = parseScopeKey(scopeKey);
+  if (!scope) {
     throw new Error(`Invalid scopeKey for distillation: ${String(scopeKey)}`);
   }
-  if (scopeKey.includes(':private:')) return 'private';
-  return 'group_shared';
+  return scope.chatType === 'private' ? 'private' : 'group_shared';
 }
 
 function normalizeAnchors(anchors: readonly string[] | undefined, content: string): string[] {
@@ -422,8 +422,9 @@ export function createDistiller(options: DistillerOptions): Distiller {
   function existingClaims(scopeKey: ScopeKey, visibility: Visibility, personaId: string | null, batch: readonly UtteranceRow[], now: number): ExistingClaim[] {
     const match = buildFtsQuery(batch.map((row) => row.content).join('\n'));
     if (!match) return [];
-    const network = scopeKey.slice(0, scopeKey.indexOf(':'));
-    const clause = privacy.clause({ scopeKey, network, chatType: visibility === 'private' ? 'private' : 'group' }, 'a',
+    const scope = parseScopeKey(scopeKey);
+    if (!scope) return [];
+    const clause = privacy.clause({ scopeKey, network: scope.network, chatType: scope.chatType }, 'a',
       personaId === null ? undefined : { personaContext: { personaId, memoryMode: 'persona' } });
     return db.prepare(
       `SELECT a.id, substr(a.content, 1, ?) AS content, a.subject_key, a.expires_at

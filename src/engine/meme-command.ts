@@ -2,12 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pluginLogger } from '../plugin-kit.ts';
 import type { Context, MediaAsset, MediaVault, ScopeKey, UnifiedMessageEvent } from '../contracts.ts';
-import {
-  isPrivateAddress,
-  isIpLiteral,
-  readResponseBytesBounded,
-  resolveHostAddresses,
-} from '../runtime/net-guard.ts';
+import { fetchPublicHttp, readResponseBytesBounded } from '../runtime/net-guard.ts';
 import { scopeKeyOf } from './scope.ts';
 
 /**
@@ -47,27 +42,18 @@ function imageType(data: Uint8Array): { ext: string; mime: string } | undefined 
 }
 
 async function downloadImage(url: string): Promise<{ data: Uint8Array; ext: string; mime: string } | undefined> {
-  let parsed: URL;
+  const signal = AbortSignal.timeout(10_000);
+  const resp = await fetchPublicHttp(url, { signal }).catch(() => undefined);
+  if (!resp) return undefined;
   try {
-    parsed = new URL(url);
-  } catch {
-    return undefined;
+    if (!resp.ok) return undefined;
+    const data = await readResponseBytesBounded(resp, MAX_IMAGE_BYTES, signal).catch(() => undefined);
+    if (!data || data.byteLength === 0) return undefined;
+    const type = imageType(data);
+    return type ? { data, ...type } : undefined;
+  } finally {
+    if (!resp.bodyUsed) void resp.body?.cancel().catch(() => {});
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  if (!host || host === 'localhost' || host.endsWith('.localhost')) return undefined;
-  if (isIpLiteral(host)) {
-    if (isPrivateAddress(host)) return undefined;
-  } else {
-    const addresses = await resolveHostAddresses(host).catch(() => [] as readonly string[]);
-    if (addresses.length === 0 || addresses.some((address) => isPrivateAddress(address))) return undefined;
-  }
-  const resp = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(10_000) });
-  if (!resp.ok) return undefined;
-  const data = await readResponseBytesBounded(resp, MAX_IMAGE_BYTES).catch(() => undefined);
-  if (!data || data.byteLength === 0) return undefined;
-  const type = imageType(data);
-  return type ? { data, ...type } : undefined;
 }
 
 function parseArgs(raw: string): { tags: string[]; publicScope: boolean } {

@@ -5,10 +5,9 @@ import {
   buildFtsMatchQuery,
   Context,
   assertPublicHttpUrl,
-  assertPublicUrl,
   createReranker,
+  fetchPublicHttp,
   pluginLogger,
-  resolveHostAddresses,
   rrfFuse,
   sandboxSidecarEndpoint,
   SAFE_SCOPE_KEY_RE,
@@ -627,10 +626,10 @@ function hasValidKbScope(base: { visibility: string; scope_key: string }): boole
 
 export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
   const log = pluginLogger(ctx, name);
-  const lookupImpl =
-    typeof config.lookupImpl === 'function'
-      ? (config.lookupImpl as (host: string, opts: { all: true }) => Promise<Array<{ address: string }>>)
-      : async (host: string) => (await resolveHostAddresses(host)).map((address) => ({ address }));
+  const lookup = typeof config.lookupImpl === 'function'
+    ? config.lookupImpl as (host: string, opts: { all: true }) => Promise<Array<{ address: string }>>
+    : undefined;
+  const resolve = lookup && (async (host: string) => (await lookup(host, { all: true })).map(({ address }) => address));
   const db = ctx.storage.db;
   const vectorState = ctx.storage as unknown as { vecAvailable?: boolean };
   const chunkSize = Math.max(10, Number(config.chunkSize) || 500);
@@ -642,7 +641,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     apiKey: String(config.rerankApiKey ?? '').trim(),
     model: String(config.rerankModel ?? '').trim(),
   };
-  const rerank = createReranker(rerankConfig, { timeoutMs: RERANK_TIMEOUT_MS, log, lookup: lookupImpl, label: '知识库',
+  const rerank = createReranker(rerankConfig, { timeoutMs: RERANK_TIMEOUT_MS, log, resolve, label: '知识库',
     now: typeof config.rerankNowImpl === 'function' ? (config.rerankNowImpl as () => number) : Date.now });
 
   ctx.storage.migrate(name, 1, [
@@ -1405,7 +1404,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
     let currentUrl: string;
     try {
-      currentUrl = await assertPublicUrl(lookupImpl, String(body.url ?? ''), deadline);
+      currentUrl = assertPublicHttpUrl(String(body.url ?? ''));
     } catch (error) {
       throw new KbInputError(error instanceof Error ? error.message : 'URL 无效');
     }
@@ -1423,35 +1422,41 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       for (let hop = 0; hop < MAX_REDIRECTS; hop++) {
         if (Date.now() >= deadline) throw new Error('抓取超时（15s 预算）');
 
-        const response = await fetch(currentUrl, {
+        const response = await fetchPublicHttp(currentUrl, {
           redirect: 'manual',
           signal: controller.signal,
           headers: { 'user-agent': 'KenshioKB/1.0' },
+        }, { resolve }).catch((error: unknown) => {
+          throw new KbInputError(error instanceof Error ? error.message : 'URL 无效');
         });
-        if (response.url) assertPublicHttpUrl(response.url);
+        try {
+          if (response.url) assertPublicHttpUrl(response.url);
 
-        if (response.status >= 300 && response.status < 400) {
-          const location = response.headers.get('location');
-          if (!location) throw new KbInputError('重定向缺少 Location');
-          try {
-            currentUrl = await assertPublicUrl(lookupImpl, new URL(location, currentUrl).href, deadline);
-          } catch (error) {
-            throw new KbInputError(error instanceof Error ? error.message : '重定向 URL 无效');
+          if (response.status >= 300 && response.status < 400) {
+            const location = response.headers.get('location');
+            if (!location) throw new KbInputError('重定向缺少 Location');
+            try {
+              currentUrl = assertPublicHttpUrl(new URL(location, currentUrl).href);
+            } catch (error) {
+              throw new KbInputError(error instanceof Error ? error.message : '重定向 URL 无效');
+            }
+            continue;
           }
-          continue;
+
+          if (!response.ok) throw new Error(`抓取失败: HTTP ${response.status}`);
+
+          const html = (await readResponseTextCapped(response, MAX_FETCH_BYTES)).slice(0, MAX_HTML_CHARS);
+          const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+          const title = String(body.title || (titleMatch ? stripHtml(titleMatch[1]) : '') || currentUrl)
+            .trim()
+            .slice(0, 120);
+          return {
+            ...(await ingestDocument(baseId, title, currentUrl, stripHtml(html))),
+            url: currentUrl,
+          };
+        } finally {
+          if (!response.bodyUsed) void response.body?.cancel().catch(() => {});
         }
-
-        if (!response.ok) throw new Error(`抓取失败: HTTP ${response.status}`);
-
-        const html = (await readResponseTextCapped(response, MAX_FETCH_BYTES)).slice(0, MAX_HTML_CHARS);
-        const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-        const title = String(body.title || (titleMatch ? stripHtml(titleMatch[1]) : '') || currentUrl)
-          .trim()
-          .slice(0, 120);
-        return {
-          ...(await ingestDocument(baseId, title, currentUrl, stripHtml(html))),
-          url: currentUrl,
-        };
       }
       throw new KbInputError('URL 重定向次数超过上限');
     } finally {

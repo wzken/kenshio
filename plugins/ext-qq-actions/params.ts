@@ -1,26 +1,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   isIpLiteral,
   isPrivateAddress,
+  parseScopeKey,
   resolveHostAddresses,
   type Context,
   type UnifiedMessageEvent,
 } from '#kenshio/sdk';
+import { scopeKeyOfEvent, workspaceDirOf } from '../ext-workspace.ts';
 import { pagedRequestCount, reqId, toInt32, toNum, type Dialect } from './defs.ts';
 
 // ---------------------------------------------------------------------------
 // 消息段构造（纯函数，供参数构造器复用）
 // ---------------------------------------------------------------------------
 
-/** 合并转发 nodes 结构交给协议端校验，这里只拦截空/超量。 */
-export function requireNodes(raw: unknown): unknown[] {
-  if (!Array.isArray(raw) || raw.length === 0) throw new Error('nodes 必须是非空的合并转发节点数组');
-  if (raw.length > 100) throw new Error('单次合并转发最多 100 个节点');
-  return raw as unknown[];
-}
-
-const MEDIA_ROOT_NAMES = ['media', 'workspaces', 'cache'] as const;
 const MEDIA_SEGMENT_TYPES = new Set(['image', 'record', 'video', 'file']);
 const LINK_SEGMENT_TYPES = new Set(['share', 'music', 'link']);
 /** 普通成员在当前会话可自主发送的安全结构化段。 */
@@ -34,23 +29,25 @@ function asRow(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function realpathOrResolved(target: string): string {
-  try {
-    return fs.realpathSync(target);
-  } catch {
-    return path.resolve(target);
-  }
-}
-
 function isInsideRoot(root: string, target: string): boolean {
   const relative = path.relative(root, target);
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  return Boolean(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
-/** 受控媒体根：`data/media`（MediaVault）、`data/workspaces`、`data/cache`。 */
-export function controlledMediaRoots(dataDir: string): string[] {
-  const root = path.resolve(dataDir);
-  return MEDIA_ROOT_NAMES.map((name) => path.resolve(root, name));
+function eventWorkspace(dataDir: string, event: UnifiedMessageEvent | undefined): string | undefined {
+  if (!event) return undefined;
+  const scopeKey = scopeKeyOfEvent(event);
+  const scope = parseScopeKey(scopeKey);
+  if (!scope || scope.targetId === 'unknown') return undefined;
+  return workspaceDirOf(dataDir, scopeKey);
+}
+
+function protocolFileId(value: unknown): string {
+  const id = String(reqId(value, 'file'));
+  if (!/^[A-Za-z0-9_-]{1,240}(?:\.[A-Za-z0-9]{1,12})?$/.test(id)) {
+    throw new Error('图片或语音查询必须使用协议文件 ID');
+  }
+  return id;
 }
 
 async function isPublicHttpUrl(raw: string, resolveHosts: HostAddressResolver): Promise<boolean> {
@@ -96,13 +93,11 @@ async function assertPublicUrl(raw: string, resolveHosts: HostAddressResolver): 
 }
 
 /**
- * 上传/头像/群头像/主动发图只允许两类来源：
- * 1. Kenshio 受控目录内的本地文件（realpath 防符号链接逃逸）；
- * 2. DNS 解析后所有 IPv4/IPv6 地址均为公网的 http(s) 地址。
+ * 本地媒体只接受当前会话工作区内的普通文件。也支持内联 base64 与公网 URL。
  */
 export async function assertControlledMedia(
   value: unknown,
-  roots: readonly string[],
+  workspace: string | undefined,
   resolveHosts: HostAddressResolver = resolveHostAddresses,
 ): Promise<string> {
   const raw = typeof value === 'string' ? value.trim() : '';
@@ -113,57 +108,99 @@ export async function assertControlledMedia(
   }
   if (/^https?:\/\//i.test(raw)) return assertPublicUrl(raw, resolveHosts);
 
-  const local = raw.startsWith('file://') ? raw.slice('file://'.length) : raw;
+  const local = /^file:\/\//i.test(raw) ? fileURLToPath(raw) : raw;
   if (!path.isAbsolute(local)) {
     throw new Error('本地媒体必须使用受控目录内的绝对路径');
   }
-  const target = realpathOrResolved(path.resolve(local));
-  const allowed = roots.some((root) => isInsideRoot(realpathOrResolved(root), target));
-  if (!allowed) throw new Error('媒体路径不在工作区/MediaVault/缓存目录内，已拒绝');
-  if (!fs.existsSync(target)) throw new Error('媒体文件不存在，已拒绝');
-  const stat = fs.statSync(target);
-  if (!stat.isFile()) throw new Error('媒体路径不是普通文件，已拒绝');
+  if (!workspace || !isInsideRoot(workspace, path.resolve(local))) {
+    throw new Error('媒体路径不在工作区内，已拒绝');
+  }
+  const parent = path.dirname(workspace);
+  let target: string;
+  try {
+    const expectedRoot = path.join(fs.realpathSync(path.dirname(parent)), path.basename(parent), path.basename(workspace));
+    const realRoot = fs.realpathSync(workspace);
+    target = fs.realpathSync(local);
+    if (path.relative(expectedRoot, realRoot) || !isInsideRoot(realRoot, target) || !fs.statSync(target).isFile()) {
+      throw new Error('Invalid workspace file');
+    }
+  } catch {
+    throw new Error('无法确认工作区媒体文件归属，已拒绝');
+  }
   return target;
 }
 
-async function validateSegmentMedia(
+async function normalizeSegmentMedia(
   segment: unknown,
-  roots: readonly string[],
+  workspace: string | undefined,
   resolveHosts: HostAddressResolver,
-): Promise<void> {
+): Promise<unknown> {
   const row = asRow(segment);
-  if (!row) return;
+  if (!row) return segment;
   const type = String(row.type ?? '');
   const data = asRow(row.data) ?? {};
   if (MEDIA_SEGMENT_TYPES.has(type)) {
-    const file = data.file ?? data.path;
-    if (file !== undefined && String(file).trim()) await assertControlledMedia(file, roots, resolveHosts);
-    const url = data.url;
-    if (url !== undefined && String(url).trim()) await assertPublicUrl(String(url), resolveHosts);
+    const normalized = { ...data };
+    for (const key of ['file', 'path'] as const) {
+      if (key in data) normalized[key] = await assertControlledMedia(data[key], workspace, resolveHosts);
+    }
+    if ('url' in data) normalized.url = await assertPublicUrl(String(data.url), resolveHosts);
+    return { ...row, data: normalized };
   }
   if (LINK_SEGMENT_TYPES.has(type)) {
     const url = data.url;
     if (url !== undefined && String(url).trim()) await assertPublicUrl(String(url), resolveHosts);
   }
+  return segment;
+}
+
+async function buildForwardNodes(
+  raw: unknown,
+  workspace: string | undefined,
+  resolveHosts: HostAddressResolver,
+): Promise<unknown[]> {
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error('nodes 必须是非空的合并转发节点数组');
+  if (raw.length > 100) throw new Error('单次合并转发最多 100 个节点');
+  const nodes: unknown[] = [];
+  for (const node of raw) {
+    const row = asRow(node);
+    const data = asRow(row?.data);
+    if (row?.type !== 'node' || !data) throw new Error('合并转发节点格式无效');
+    if (!('content' in data)) {
+      nodes.push(node);
+      continue;
+    }
+    if (!Array.isArray(data.content) || data.content.length === 0) {
+      throw new Error('合并转发节点的 content 必须是非空消息段数组');
+    }
+    const content = await buildMessage({ message: data.content }, workspace, resolveHosts);
+    nodes.push({ ...row, data: { ...data, content } });
+  }
+  return nodes;
 }
 
 /** 主动发送：文本 + 可选图片，拼成 OneBot 消息段数组。 */
 export async function buildMessage(
   args: Record<string, unknown>,
-  roots: readonly string[] = [],
+  workspace?: string,
   resolveHosts: HostAddressResolver = resolveHostAddresses,
 ): Promise<unknown[]> {
   if (Array.isArray(args.message) && args.message.length > 0) {
     if (args.message.length > 100) throw new Error('单次消息最多 100 个段');
-    for (const segment of args.message) await validateSegmentMedia(segment, roots, resolveHosts);
-    return args.message as unknown[];
+    const segments: unknown[] = [];
+    for (const segment of args.message) {
+      const row = asRow(segment);
+      if (!row || typeof row.type !== 'string' || row.type === 'node') throw new Error('消息段格式无效');
+      segments.push(await normalizeSegmentMedia(segment, workspace, resolveHosts));
+    }
+    return segments;
   }
 
   const segments: unknown[] = [];
   const text = typeof args.text === 'string' ? args.text : '';
   if (text) segments.push({ type: 'text', data: { text } });
   const image = typeof args.image === 'string' ? args.image.trim() : '';
-  if (image) segments.push({ type: 'image', data: { file: await assertControlledMedia(image, roots, resolveHosts) } });
+  if (image) segments.push({ type: 'image', data: { file: await assertControlledMedia(image, workspace, resolveHosts) } });
   if (segments.length === 0) throw new Error('至少需要 text 或 image');
   return segments;
 }
@@ -211,7 +248,7 @@ export function createParamBuilder(
   options: { dataDir?: string; resolveHosts?: HostAddressResolver } = {},
 ) {
   let cachedDialect: Dialect | undefined;
-  const roots = controlledMediaRoots(options.dataDir ?? 'data');
+  const dataDir = options.dataDir ?? 'data';
   const resolveHosts = options.resolveHosts ?? resolveHostAddresses;
 
   const detectDialect = async (): Promise<Dialect> => {
@@ -247,6 +284,8 @@ export function createParamBuilder(
     const groupId = () => reqId(args.group_id ?? event?.groupId, 'group_id');
     const userId = () => reqId(args.user_id, 'user_id');
     const messageId = () => reqId(args.message_id, 'message_id');
+    const workspace = eventWorkspace(dataDir, event);
+    const media = () => assertControlledMedia(reqId(args.file, 'file'), workspace, resolveHosts);
 
     if (action === 'get_group_msg_history') {
       const dialect = await detectDialect();
@@ -325,8 +364,8 @@ export function createParamBuilder(
       get_group_info_ex: () => ({ group_id: groupId() }),
 
       // --- message 包补充（合并转发发送 / 已读 / 公告读取）---
-      send_group_forward_msg: () => ({ group_id: groupId(), messages: requireNodes(args.nodes) }),
-      send_private_forward_msg: () => ({ user_id: userId(), messages: requireNodes(args.nodes) }),
+      send_group_forward_msg: async () => ({ group_id: groupId(), messages: await buildForwardNodes(args.nodes, workspace, resolveHosts) }),
+      send_private_forward_msg: async () => ({ user_id: userId(), messages: await buildForwardNodes(args.nodes, workspace, resolveHosts) }),
       mark_msg_as_read: () => ({ message_id: messageId() }),
       _get_group_notice: () => ({ group_id: groupId() }),
       get_group_system_msg: () => ({}),
@@ -345,7 +384,7 @@ export function createParamBuilder(
       }),
       upload_group_file: async () => ({
         group_id: groupId(),
-        file: await assertControlledMedia(reqId(args.file, 'file'), roots, resolveHosts),
+        file: await media(),
         name: String(args.name ?? ''),
         ...(args.folder ? { folder: String(args.folder) } : {}),
       }),
@@ -356,7 +395,7 @@ export function createParamBuilder(
       }),
       upload_private_file: async () => ({
         user_id: userId(),
-        file: await assertControlledMedia(reqId(args.file, 'file'), roots, resolveHosts),
+        file: await media(),
         name: String(args.name ?? ''),
       }),
       get_private_file_url: () => ({ user_id: userId(), file_id: String(reqId(args.file_id, 'file_id')) }),
@@ -389,15 +428,15 @@ export function createParamBuilder(
         ...(args.sex ? { sex: String(args.sex) } : {}),
       }),
       set_qq_avatar: async () => ({
-        file: await assertControlledMedia(reqId(args.file, 'file'), roots, resolveHosts),
+        file: await media(),
       }),
       set_online_status: () => ({
         status: onlineStatus(reqId(args.status, 'status')),
         ...(args.ext_status ? { ext_status: String(args.ext_status) } : {}),
         ...(args.battery_status !== undefined ? { battery_status: Math.max(0, Math.min(100, toNum(args.battery_status) ?? 100)) } : {}),
       }),
-      get_image: () => ({ file: String(reqId(args.file, 'file')) }),
-      get_record: () => ({ file: String(reqId(args.file, 'file')), out_format: String(args.out_format ?? 'mp3') }),
+      get_image: () => ({ file: protocolFileId(args.file) }),
+      get_record: () => ({ file: protocolFileId(args.file), out_format: String(args.out_format ?? 'mp3') }),
       send_like: () => ({ user_id: userId(), times: Math.min(10, Math.max(1, toNum(args.times) ?? 1)) }),
       set_friend_remark: () => ({ user_id: userId(), remark: String(args.remark ?? '') }),
 
@@ -410,7 +449,7 @@ export function createParamBuilder(
       }),
       set_group_portrait: async () => ({
         group_id: groupId(),
-        file: await assertControlledMedia(reqId(args.file, 'file'), roots, resolveHosts),
+        file: await media(),
       }),
       set_group_sign: () => ({ group_id: groupId() }),
       _del_group_notice: () => ({
@@ -421,14 +460,14 @@ export function createParamBuilder(
       // --- send 包（管理员主动发送）---
       send_group_msg: async () => ({
         group_id: groupId(),
-        message: await buildMessage(args, roots, resolveHosts),
+        message: await buildMessage(args, workspace, resolveHosts),
       }),
       send_private_msg: async () => ({
         user_id: String(reqId(
           args.user_id ?? (event?.chatType === 'private' ? event.senderId : undefined),
           'user_id',
         )),
-        message: await buildMessage(args, roots, resolveHosts),
+        message: await buildMessage(args, workspace, resolveHosts),
       }),
       friend_poke: () => ({
         user_id: userId(),

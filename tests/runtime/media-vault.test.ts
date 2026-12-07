@@ -1081,6 +1081,43 @@ describe('MEDIA-04 导出与导入', () => {
     ).toBe(2);
   });
 
+  it('checks file data and visibility before storing imported assets', async () => {
+    const first = setup();
+    const valid = await first.vault.put({
+      data: png(80), ext: 'png', mime: 'image/png', scopeKey: SCOPE, visibility: 'group_shared',
+    });
+    const badFormat = await first.vault.put({
+      data: strToU8('plain text'), ext: 'png', mime: 'image/png', scopeKey: SCOPE, visibility: 'group_shared',
+    });
+    const badVisibility = await first.vault.put({
+      data: png(81), ext: 'png', mime: 'image/png', scopeKey: 'qq:private:user', visibility: 'group_shared',
+    });
+    const second = setup();
+    const result = await second.vault.importBundle(await first.vault.exportBundle());
+    expect(result.imported).toBe(1);
+    expect(result.rejectedDetails?.map(({ reason }) => reason)).toEqual(expect.arrayContaining([
+      '文件内容与声明的格式不匹配', 'visibility 与 scopeKey 不匹配',
+    ]));
+    expect(second.vault.get(valid.sha256)).toBeDefined();
+    expect(second.vault.get(badFormat.sha256)).toBeUndefined();
+    expect(second.vault.get(badVisibility.sha256)).toBeUndefined();
+    expect(fs.existsSync(second.vault.blobPath(badFormat.sha256, 'png'))).toBe(false);
+  });
+
+  it('retains normal stored ZIP entries while enforcing the individual blob limit', async () => {
+    const first = setup();
+    const image = await first.vault.put({
+      data: png(82), ext: 'png', mime: 'image/png', scopeKey: SCOPE, visibility: 'group_shared',
+    });
+    const stored = zipSync(unzipSync(await first.vault.exportBundle()), { level: 0 });
+    const receiver = setup();
+    expect(await receiver.vault.importBundle(stored)).toMatchObject({ imported: 1, rejected: [] });
+    const limited = setup({ maxBlobBytes: image.bytes - 1 });
+    expect(await limited.vault.importBundle(stored)).toMatchObject({ imported: 0, rejectedDetails: [
+      { reason: expect.stringContaining('单个媒体超过') },
+    ] });
+  });
+
   it('MEDIA-04: import 拒绝路径穿越、非法扩展名、sha 校验失败与 host-sync/host-cloud', async () => {
     const { dataDir, vault } = setup();
     const validBytes = png(14);

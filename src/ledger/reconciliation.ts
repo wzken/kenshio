@@ -2,7 +2,7 @@ import type { Database } from 'better-sqlite3';
 import type { DistillerOptions, DistillBudgetSnapshot, ScopeKey, Visibility } from '../contracts.ts';
 import { raceWithSignal } from '../engine/timeout.ts';
 import { readVectorIndexMarker } from './indexes.ts';
-import { createPrivacyWall, SAFE_SCOPE_KEY_RE } from './privacy.ts';
+import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
 import { applySupersede } from './supersede.ts';
 
@@ -59,9 +59,9 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
   let running = false;
 
   function clause(claim: Claim, alias: string) {
-    const [network, chatType] = claim.scope_key.split(':');
-    if (!SAFE_SCOPE_KEY_RE.test(claim.scope_key) || (chatType !== 'private' && chatType !== 'group') || !network) return { sql: '1 = 0', params: [] };
-    return privacy.clause({ network, chatType, scopeKey: claim.scope_key }, alias,
+    const scope = parseScopeKey(claim.scope_key);
+    if (!scope) return { sql: '1 = 0', params: [] };
+    return privacy.clause({ network: scope.network, chatType: scope.chatType, scopeKey: claim.scope_key }, alias,
       claim.persona_id === null ? undefined : { personaContext: { personaId: claim.persona_id, memoryMode: 'persona' } });
   }
 

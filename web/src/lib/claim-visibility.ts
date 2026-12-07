@@ -1,3 +1,5 @@
+import { parseScopeKey } from '../../../src/ledger/scope-key.ts';
+
 export type ClaimVisibility = 'private' | 'group_shared' | 'public';
 
 /**
@@ -9,9 +11,5 @@ export type ClaimVisibility = 'private' | 'group_shared' | 'public';
  * 非法/空作用域一律回落 private（宁可少共享，不可误共享）。
  */
 export function defaultClaimVisibility(scopeKey: string): ClaimVisibility {
-  const key = String(scopeKey ?? '');
-  if (!key) return 'private';
-  if (key.includes(':private:')) return 'private';
-  if (key.includes(':group:')) return 'group_shared';
-  return 'private';
+  return parseScopeKey(scopeKey)?.chatType === 'group' ? 'group_shared' : 'private';
 }

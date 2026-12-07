@@ -9,12 +9,13 @@ export {
 } from './plugin-kit.ts';
 export type { PluginJsonStore, PluginJsonStoreOptions } from './plugin-kit.ts';
 export { buildFtsMatchQuery, rrfFuse } from './plugins/storage-sqlite/segmenter.ts';
-export { SAFE_SCOPE_KEY_RE } from './ledger/privacy.ts';
+export { parseScopeKey, SAFE_SCOPE_KEY_RE } from './ledger/scope-key.ts';
 export { scopeKeyOf } from './engine/scope.ts';
 export { snapshotToolEvent } from './engine/persona-resolve.ts';
 export type { RankedCandidate } from './plugins/storage-sqlite/segmenter.ts';
-export { assertPublicHttpUrl, assertPublicUrl, createReranker } from './runtime/rerank.ts';
-export { isIpLiteral, isPrivateAddress, resolveHostAddresses } from './runtime/net-guard.ts';
+export { createReranker } from './runtime/rerank.ts';
+export { assertPublicHttpUrl, fetchPublicHttp, isIpLiteral, isPrivateAddress, PublicHttpBlockedError, resolveHostAddresses } from './runtime/net-guard.ts';
+export type { HostAddressResolver } from './runtime/net-guard.ts';
 export {
   configureSystemProxy,
   normalizeNoProxy,

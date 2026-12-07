@@ -1,4 +1,5 @@
 import { error, hasInvalidPathEncoding, matchPath, SCOPE_RE, text, viewerFor } from './routes.ts';
+import { parseScopeKey } from '../ledger/privacy.ts';
 import crypto from 'node:crypto';
 import type {
   AtomRecord,
@@ -38,15 +39,16 @@ const CLAMP = (value: unknown, min: number, max: number, fallback: number): numb
 
 /** 核心块可见性必须与作用域自洽：群作用域写 private、私聊作用域写 group_shared 都读不回来。 */
 function visibilityReadableInScope(scopeKey: string, visibility: Visibility): boolean {
-  if (visibility === 'public') return true;
-  if (scopeKey.includes(':group:')) return visibility === 'group_shared';
-  return visibility === 'private';
+  const scope = parseScopeKey(scopeKey);
+  return scope !== undefined && (visibility === 'public' || visibility === (scope.chatType === 'group' ? 'group_shared' : 'private'));
 }
 
-function coreBlockVisibility(value: unknown, scopeKey: string): Visibility | undefined {
+function visibilityOf(value: unknown, scopeKey: string): Visibility | undefined {
   if (value === 'public' || value === 'group_shared' || value === 'private') return value;
   if (value !== undefined && value !== null && value !== '') return undefined;
-  return scopeKey.includes(':group:') ? 'group_shared' : 'private';
+  const scope = parseScopeKey(scopeKey);
+  if (!scope) return undefined;
+  return scope.chatType === 'group' ? 'group_shared' : 'private';
 }
 
 /** meta 只接受纯对象；数组 / 标量 / 非法 JSON 一律 400，避免把字符串硬塞进 JSON 列。 */
@@ -344,12 +346,6 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
     return ids;
   }
 
-  function visibilityOf(value: unknown, scopeKey: ScopeKey): Visibility | undefined {
-    if (value === 'public' || value === 'group_shared' || value === 'private') return value;
-    if (value !== undefined && value !== null && value !== '') return undefined;
-    return scopeKey.includes(':group:') ? 'group_shared' : 'private';
-  }
-
   function claimPayload(request: StudioApiRequest): StudioApiResponse {
     const body = request.body ?? {};
     const scopeKey = text(body.scopeKey) as ScopeKey;
@@ -490,14 +486,14 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
 
   function membersPayload(request: StudioApiRequest): StudioApiResponse {
     const scopeKey = text(request.query?.scopeKey) as ScopeKey;
-    if (!SCOPE_RE.test(scopeKey) || !scopeKey.includes(':group:')) return error(400, 'group scopeKey is required');
+    if (parseScopeKey(scopeKey)?.chatType !== 'group') return error(400, 'group scopeKey is required');
     return { status: 200, body: { members: cognitive.listGroupMembers(scopeKey) } };
   }
 
   function revokeMemberPayload(request: StudioApiRequest): StudioApiResponse {
     const body = request.body ?? {};
     const scopeKey = text(body.scopeKey || request.query?.scopeKey) as ScopeKey;
-    if (!SCOPE_RE.test(scopeKey) || !scopeKey.includes(':group:')) return error(400, 'group scopeKey is required');
+    if (parseScopeKey(scopeKey)?.chatType !== 'group') return error(400, 'group scopeKey is required');
     const uid = text(body.uid || request.query?.uid).trim();
     if (!uid) return error(400, 'uid is required');
     const removed = cognitive.withdrawGroupMembership(uid, scopeKey);
@@ -584,7 +580,7 @@ export function createCognitiveApi(options: CognitiveApiOptions): StudioApi {
           const meta = coreBlockMeta(body.meta);
           if (!meta) return error(400, 'meta must be a JSON object');
           if (JSON.stringify(meta).length > 16_384) return error(400, 'meta is too large (max 16KB)');
-          const visibility = coreBlockVisibility(body.visibility, scopeKey);
+          const visibility = visibilityOf(body.visibility, scopeKey);
           if (!visibility) return error(400, 'invalid visibility');
           if (!visibilityReadableInScope(scopeKey, visibility)) {
             return error(400, 'visibility is not readable in this scope');

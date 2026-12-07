@@ -24,7 +24,7 @@ import type {
 } from '../contracts.ts';
 import { indexAtomFts, removeAtomFts } from './indexes.ts';
 import { createPersonaStore, validatePersonaSelfMemoryContent } from './personas.ts';
-import { createPrivacyWall } from './privacy.ts';
+import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { applySupersede, rollbackSupersede } from './supersede.ts';
 
 type Row = Record<string, unknown>;
@@ -385,7 +385,7 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       };
     },
     listGroupMembers(scopeKey: ScopeKey): MemberAliasRecord[] {
-      if (!String(scopeKey).includes(':group:')) return [];
+      if (parseScopeKey(scopeKey)?.chatType !== 'group') return [];
       const rows = db
         .prepare(
           `SELECT uid, scope_key, alias, visibility, first_seen, last_seen

@@ -229,6 +229,7 @@ ctx.pipeline.registerTool({
 | PluginJsonStore | interface | export interface PluginJsonStore<T> { readonly filePath: string; load(): T; save(value: T): void; update(mutator: (current: T) => T): T; } |
 | PluginJsonStoreOptions | interface | export interface PluginJsonStoreOptions<T> { /** 文件不存在或内容不可用时返回的新值；每次都会重新调用并做深拷贝。 */ defaultValue: () => T; /** 可选的结构校验；失败时退回 `defaultValue()`。 */ validate?: (v |
 | RankedCandidate | interface | export interface RankedCandidate { id: number; score?: number; } |
+| HostAddressResolver | type | export type HostAddressResolver = (host: string) => Promise<readonly string[]>; |
 | SystemProxyConfig | interface | export interface SystemProxyConfig { httpProxy?: string; noProxy?: readonly string[]; } |
 | SandboxDriverMode | type | export type SandboxDriverMode = 'auto' \| 'local' \| 'sidecar'; |
 | LocalSandboxRequest | interface | export interface LocalSandboxRequest { scopeHash: string; language: 'python' \| 'bash'; code: string; timeoutSec: number; signal: AbortSignal; } |

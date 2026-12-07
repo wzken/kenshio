@@ -3,9 +3,11 @@ import path from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
 import {
   Context,
+  fetchPublicHttp,
   isIpLiteral,
   isPrivateAddress,
   pluginLogger,
+  PublicHttpBlockedError,
   resolveHostAddresses,
   writeJsonAtomic,
   type JsonSchema,
@@ -16,7 +18,7 @@ import {
 } from '#kenshio/sdk';
 
 export const name = 'ext-mcp-skills';
-export const inject = { required: ['pipeline', 'webui'] };
+export const inject = { required: ['pipeline', 'webui'], optional: ['storage'] };
 
 export const schema: PluginConfigSchema = {
   title: '远程 MCP 与 Agent Skills 扩展桥',
@@ -124,7 +126,7 @@ export function isPrivateMcpAddress(address: string): boolean {
     .toLowerCase()
     .replace(/^\[|\]$/g, '')
     .split('%')[0] ?? '';
-  return isIpLiteral(value) && isPrivateAddress(value);
+  return isPrivateAddress(value);
 }
 
 /** 逐跳校验 MCP 目标：字面量 IP 直接判定，域名先 DNS 解析并对每个地址判定；白名单主机显式放行。 */
@@ -143,7 +145,7 @@ export async function assertMcpHostAllowed(rawUrl: string, allow: Set<string>): 
     }
   }
 
-  if (addresses.some(isPrivateMcpAddress)) {
+  if (!addresses.length || addresses.some(isPrivateMcpAddress)) {
     throw new McpInputError(`拒绝访问私网/链路本地 MCP 主机: ${host}`);
   }
 }
@@ -385,19 +387,24 @@ async function mcpRpc(
     const initialOrigin = new URL(url).origin;
     let response: Response | undefined;
 
-    // 重定向必须逐跳校验：先验目标主机再发请求，禁止 302 把请求带进内网。
+    // 逐跳固定已验证地址，只有管理员显式允许的私网主机可直连。
     for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop++) {
-      await assertMcpHostAllowed(url, allowPrivateHosts);
-      response = await fetch(url, {
+      const host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      const fetchEndpoint = allowPrivateHosts.has(host) ? fetch : fetchPublicHttp;
+      response = await fetchEndpoint(url, {
         method: 'POST',
         signal: controller.signal,
         redirect: 'manual',
         headers: mcpRequestHeaders(server, initialOrigin, url),
         body: JSON.stringify({ jsonrpc: '2.0', id: requestId, method, params }),
+      }).catch((error: unknown) => {
+        if (error instanceof PublicHttpBlockedError) throw new McpInputError('拒绝访问私网/链路本地 MCP 主机');
+        throw error;
       });
 
       const location = response.headers.get('location');
       if (response.status >= 300 && response.status < 400 && location) {
+        void response.body?.cancel().catch(() => {});
         url = validateMcpUrl(new URL(location, url).toString());
         continue;
       }
@@ -406,6 +413,7 @@ async function mcpRpc(
 
     if (!response) throw new McpInputError('MCP 请求未发出');
     if (response.status >= 300 && response.status < 400) {
+      void response.body?.cancel().catch(() => {});
       throw new McpInputError('MCP 重定向次数过多');
     }
 
@@ -497,12 +505,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   );
 
   const configText = (key: string): string => (typeof config[key] === 'string' ? String(config[key]) : '');
+  const storage = ctx.get('storage');
+  const hostDataDir = configText('__dataDir') || storage?.dataDir || path.resolve('data');
   const dataDir =
-    configText('__dataDir') ||
     configText('dataDir') ||
-    ctx.get('storage')?.pluginDataDir(name) ||
-    path.resolve('data', 'plugin-data', name);
-  const diskSkillsDir = configText('__skillsDir') || configText('skillsDir') || path.resolve('data', 'skills');
+    configText('__dataDir') ||
+    storage?.pluginDataDir(name) ||
+    path.join(hostDataDir, 'plugin-data', name);
+  const diskSkillsDir = configText('__skillsDir') || configText('skillsDir') || path.join(hostDataDir, 'skills');
 
   const mcpFile = path.join(dataDir, 'mcp-servers.json');
   const skillsFile = path.join(dataDir, 'skills.json');
@@ -1000,7 +1010,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       let body = req.body ?? {};
       let bytes: Buffer | undefined;
       if (typeof body.uploadPath === 'string') {
-        const dataRoot = fs.realpathSync(dataDir);
+        const dataRoot = fs.realpathSync(hostDataDir);
         const uploads = fs.realpathSync(path.join(dataRoot, 'cache', 'webui-uploads'));
         if (uploads === dataRoot || !isPathWithin(dataRoot, uploads)) throw new McpInputError('无效的上传目录');
         const uploadStat = fs.lstatSync(body.uploadPath);

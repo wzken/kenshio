@@ -2,10 +2,9 @@ import crypto from 'node:crypto';
 import { mkdir, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  isIpLiteral,
-  isPrivateAddress,
-  resolveHostAddresses,
+  fetchPublicHttp,
   type Context,
+  type HostAddressResolver,
   type LlmService,
   type ModelSlotValue,
   type UnifiedMessageEvent,
@@ -254,46 +253,6 @@ interface Downloaded {
 
 const textOf = (value: unknown): string => String(value ?? '').trim();
 
-async function defaultResolveHost(hostname: string): Promise<string[]> {
-  return [...(await resolveHostAddresses(hostname))];
-}
-
-/** 只放行 http(s) 公网地址；DNS 解析到任一私网地址即拒绝（防 DNS rebinding 辅助）。 */
-export async function assertPublicImageUrl(
-  raw: string,
-  resolveHost: (hostname: string) => Promise<string[]> = defaultResolveHost,
-): Promise<URL> {
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    throw new Error('图片地址不合法');
-  }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('图片地址只支持 http/https');
-  if (url.username || url.password) throw new Error('图片地址不能包含账号密码');
-  const host = url.hostname.toLowerCase().replace(/\.$/, '');
-  if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
-    throw new Error('已拦截私网/回环图片地址');
-  }
-  if (isIpLiteral(host)) {
-    if (isPrivateAddress(host)) throw new Error('已拦截私网/回环图片地址');
-  } else {
-    let addresses: string[];
-    try {
-      addresses = await resolveHost(host);
-    } catch {
-      throw new Error('图片域名无法解析');
-    }
-    if (addresses.length === 0) throw new Error('图片域名无法解析');
-    for (const address of addresses) {
-      if (!isIpLiteral(address) || isPrivateAddress(address)) {
-        throw new Error('已拦截私网/回环图片地址');
-      }
-    }
-  }
-  return url;
-}
-
 function timeoutSignal(parent?: AbortSignal): AbortSignal {
   const timeout = AbortSignal.timeout(FETCH_TIMEOUT_MS);
   return parent ? AbortSignal.any([parent, timeout]) : timeout;
@@ -341,31 +300,35 @@ async function downloadImage(
   candidate: { url: string },
   cacheDir: string,
   fetchImpl: typeof fetch,
-  resolveHost: (hostname: string) => Promise<string[]>,
+  resolveHost: HostAddressResolver | undefined,
   signal?: AbortSignal,
 ): Promise<Downloaded> {
   if (signal?.aborted) throw new Error('已取消');
-  const url = await assertPublicImageUrl(candidate.url, resolveHost);
-  const res = await fetchImpl(url.toString(), {
+  const url = new URL(candidate.url);
+  const res = await fetchPublicHttp(url.href, {
     redirect: 'error',
     signal: timeoutSignal(signal),
     headers: { Accept: 'image/*', 'User-Agent': USER_AGENT },
-  });
-  if (!res.ok) throw new Error(`图片下载 HTTP ${res.status}`);
-  const mime = textOf(res.headers.get('content-type')).split(';')[0]?.trim().toLowerCase() ?? '';
-  if (!mime.startsWith('image/') || mime === 'image/svg+xml') throw new Error('响应不是受支持的位图');
-  const ext = MIME_EXT[mime];
-  if (!ext) throw new Error(`不支持图片类型 ${mime}`);
-  const body = await readCappedBody(res);
-  if (!magicMatches(mime, body)) throw new Error('图片 magic bytes 与类型不匹配');
-  const hash = crypto.createHash('sha256').update(body).digest('hex');
-  const file = path.join(cacheDir, `${hash}${ext}`);
+  }, { resolve: resolveHost, fetchImpl });
   try {
-    await writeFile(file, body, { flag: 'wx' });
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    if (!res.ok) throw new Error(`图片下载 HTTP ${res.status}`);
+    const mime = textOf(res.headers.get('content-type')).split(';')[0]?.trim().toLowerCase() ?? '';
+    if (!mime.startsWith('image/') || mime === 'image/svg+xml') throw new Error('响应不是受支持的位图');
+    const ext = MIME_EXT[mime];
+    if (!ext) throw new Error(`不支持图片类型 ${mime}`);
+    const body = await readCappedBody(res);
+    if (!magicMatches(mime, body)) throw new Error('图片 magic bytes 与类型不匹配');
+    const hash = crypto.createHash('sha256').update(body).digest('hex');
+    const file = path.join(cacheDir, `${hash}${ext}`);
+    try {
+      await writeFile(file, body, { flag: 'wx' });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    }
+    return { file, size: body.byteLength, host: url.hostname, mime };
+  } finally {
+    if (!res.bodyUsed) void res.body?.cancel().catch(() => {});
   }
-  return { file, size: body.byteLength, host: url.hostname, mime };
 }
 
 async function pruneCache(cacheDir: string, now: number): Promise<void> {
@@ -401,7 +364,6 @@ export async function runImageSearch(options: ImageSearchOptions): Promise<Image
   const query = textOf(options.query);
   const count = Math.max(1, Math.min(MAX_COUNT, Math.floor(Number(options.count) || 1)));
   const fetchImpl = options.fetchImpl ?? fetch;
-  const resolveHost = options.resolveHost ?? defaultResolveHost;
   const now = options.now ?? Date.now;
   const warn = (message: string): void => options.log?.warn(message);
 
@@ -420,7 +382,7 @@ export async function runImageSearch(options: ImageSearchOptions): Promise<Image
     if (images.length >= count) break;
     if (options.signal?.aborted) break;
     try {
-      const downloaded = await downloadImage(candidate, options.cacheDir, fetchImpl, resolveHost, options.signal);
+      const downloaded = await downloadImage(candidate, options.cacheDir, fetchImpl, options.resolveHost, options.signal);
       const payload = await payloadFor(downloaded, options.platform);
       if (!payload) continue;
       images.push(payload);

@@ -1,4 +1,5 @@
 import type { Database } from 'better-sqlite3';
+import { parseScopeKey } from '../../ledger/privacy.ts';
 import type {
   PersonaContext,
   PrivacyViewer,
@@ -35,7 +36,7 @@ export interface ProactiveRhythmOptions {
  */
 export function evaluateProactiveRhythm(options: ProactiveRhythmOptions): ProactiveRhythmReport {
   const config = options.config.rhythm;
-  if (!config?.enabled || !String(options.scopeKey).includes(':group:')) {
+  if (!config?.enabled || parseScopeKey(options.scopeKey)?.chatType !== 'group') {
     return { state: 'open', msgsPerMin: 0, pauseSec: null, boost: 0, reasons: [] };
   }
 

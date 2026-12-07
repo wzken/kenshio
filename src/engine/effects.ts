@@ -14,7 +14,7 @@ import type {
   Visibility,
 } from '../contracts.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
-import { SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
+import { parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { applySupersede } from '../ledger/supersede.ts';
 import { canonicalJson } from './canonical-json.ts';
 
@@ -27,7 +27,9 @@ export interface EffectDispatcherOptions {
 }
 
 function visibilityFor(scopeKey: ScopeKey): Visibility {
-  return scopeKey.includes(':group:') ? 'group_shared' : 'private';
+  const scope = parseScopeKey(scopeKey);
+  if (!scope) throw new Error('Invalid effect scopeKey');
+  return scope.chatType === 'group' ? 'group_shared' : 'private';
 }
 
 function textOf(content: OutboundMessage): string {

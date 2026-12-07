@@ -12,7 +12,7 @@ import type {
   ScopeKey,
   Visibility,
 } from '../contracts.ts';
-import { SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
+import { parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { detectMediaFormat } from '../runtime/media-ingest.ts';
 import type { ScopedMediaVault } from '../runtime/media-vault.ts';
 import type { MediaApiOptions, StudioApi, StudioApiRequest, StudioApiResponse, StudioRouteSpec } from './types.ts';
@@ -98,9 +98,9 @@ interface ScopeReadFilter {
  */
 function scopedReadFilter(scopeKey: string): ScopeReadFilter | undefined {
   if (!scopeKey || scopeKey === 'all') return undefined;
-  const allowedVisibility = scopeKey.includes(':private:')
-    ? ['private', 'public']
-    : ['group_shared', 'public'];
+  const scope = parseScopeKey(scopeKey);
+  if (!scope && scopeKey !== 'global') return { sql: '1 = 0', binds: [], matches: () => false };
+  const allowedVisibility = scope?.chatType === 'private' ? ['private', 'public'] : ['group_shared', 'public'];
   return {
     sql: `(scope_key = ? AND visibility IN (${allowedVisibility.map(() => '?').join(', ')}))`,
     binds: [scopeKey, ...allowedVisibility],
@@ -114,11 +114,13 @@ function scopedReadFilter(scopeKey: string): ScopeReadFilter | undefined {
  * （global / public / 本作用域），用于 `GET /api/media/blobs/:sha256?scopeKey=` 的校验。
  */
 function assetReadableInScope(asset: MediaAsset, scopeKey: string): boolean {
+  const scope = parseScopeKey(scopeKey);
+  if (!scope && scopeKey !== 'global') return false;
   const assetScope = String(asset.scopeKey);
   if (assetScope === 'global') return asset.visibility === 'public';
   if (asset.visibility === 'public') return true;
-  if (assetScope !== scopeKey) return false;
-  return scopeKey.includes(':private:')
+  if (!scope || assetScope !== scopeKey) return false;
+  return scope.chatType === 'private'
     ? asset.visibility === 'private'
     : asset.visibility === 'group_shared';
 }
@@ -262,15 +264,15 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
                       .all() as Array<{ scope_key: string }>
                   ).map((row) => row.scope_key);
               const embedding = searchScopes.length > 0 ? await media.embedQueryText(q) : null;
-              const batches = searchScopes.map((effectiveScope) => {
-                const network = effectiveScope.split(':', 1)[0]!;
-                const chatType = effectiveScope.includes(':private:') ? 'private' : 'group';
+              const batches = searchScopes.flatMap((effectiveScope) => {
+                const scope = parseScopeKey(effectiveScope);
+                if (!scope && effectiveScope !== 'global') return [];
                 return media.search({
                   text: q,
                   ...(embedding ? { embedding } : {}),
                   scopeKey: effectiveScope as ScopeKey,
-                  visibility: chatType === 'private' ? 'private' : 'group_shared',
-                  viewer: { scopeKey: effectiveScope as ScopeKey, network, chatType },
+                  visibility: scope?.chatType === 'private' ? 'private' : scope ? 'group_shared' : 'public',
+                  viewer: { scopeKey: effectiveScope as ScopeKey, network: scope?.network ?? 'global', chatType: scope?.chatType ?? 'group' },
                   limit: MAX_LIST_LIMIT,
                 });
               });
@@ -280,7 +282,6 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
               ranked = [
                 ...new Set(
                   batches
-                    .flat()
                     .filter((asset) => !scopeFilter || scopeFilter.matches(asset))
                     .map((asset) => asset.sha256),
                 ),
@@ -501,7 +502,8 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           if (!rawBody || rawBody.byteLength === 0) return error(400, '上传内容为空');
           const scopeKey = text(request.query?.scopeKey);
           if (!scopeKey) return error(400, 'scopeKey 必填');
-          if (scopeKey !== 'global' && !SAFE_SCOPE_KEY_RE.test(scopeKey)) return error(400, 'invalid scopeKey');
+          const scope = parseScopeKey(scopeKey);
+          if (scopeKey !== 'global' && !scope) return error(400, 'invalid scopeKey');
           const detected = detectMediaFormat(rawBody);
           if (!detected) return error(415, '无法识别的媒体编码');
           if (detected.kind === 'image' && rawBody.byteLength > MAX_IMAGE_BYTES) return error(413, '图片超过 10MB 上限');
@@ -514,7 +516,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           // 全局库只允许 public，避免"全局私有资产"这种既不共享又占用全局 scope 的歧义状态。
           const visibility: Visibility = scopeKey === 'global'
             ? 'public'
-            : ((visibilityRaw || (scopeKey.includes(':private:') ? 'private' : 'group_shared')) as Visibility);
+            : ((visibilityRaw || (scope?.chatType === 'private' ? 'private' : 'group_shared')) as Visibility);
           let asset = await media.put({
             data: rawBody,
             ext: detected.ext,

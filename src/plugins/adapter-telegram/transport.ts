@@ -1,6 +1,6 @@
 import { createDeadline, raceWithSignal } from '../../engine/timeout.ts';
 import { detectMediaFormat } from '../../runtime/media-ingest.ts';
-import { isIpLiteral, isPrivateAddress, readResponseBytesBounded, resolveHostAddresses } from '../../runtime/net-guard.ts';
+import { fetchPublicHttp, isIpLiteral, isPrivateAddress, PublicHttpBlockedError, readResponseBytesBounded, type HostAddressResolver } from '../../runtime/net-guard.ts';
 
 export const TELEGRAM_API_BASE_URL = 'https://api.telegram.org';
 export const TELEGRAM_MAX_PHOTO_BYTES = 10 * 1024 * 1024;
@@ -46,7 +46,7 @@ export interface TelegramTransportOptions {
   apiBaseUrl: string;
   pollTimeoutSec?: number;
   fetch?: typeof fetch;
-  resolveHostAddresses?: typeof resolveHostAddresses;
+  resolveHostAddresses?: HostAddressResolver;
   requestTimeoutMs?: number;
   retryBaseMs?: number;
   retryMaxMs?: number;
@@ -97,7 +97,7 @@ export function validateTelegramApiBaseUrl(raw: string): URL {
     const isHttps = url.protocol === 'https:';
     const isLocalHttp = /^http:\/\/(?:localhost|127\.0\.0\.1)(?=[:/]|$)/i.test(value);
     if ((isHttps || isLocalHttp) && authority && !authority.includes('@') && !/[\s\\?#]/.test(value)) {
-      if (isHttps && (localHostname(url.hostname) || isPrivateAddress(url.hostname))) {
+      if (isHttps && (localHostname(url.hostname) || (isIpLiteral(url.hostname) && isPrivateAddress(url.hostname)))) {
         throw new TelegramTransportError('blocked-host');
       }
       return url;
@@ -142,7 +142,7 @@ export class TelegramTransport {
   readonly #token: string;
   readonly #base: URL;
   readonly #fetch: typeof fetch;
-  readonly #resolveHostAddresses: typeof resolveHostAddresses;
+  readonly #resolveHostAddresses?: HostAddressResolver;
   readonly #timeoutMs: number;
   readonly #pollTimeoutSec: number;
   readonly #retryBaseMs: number;
@@ -157,7 +157,7 @@ export class TelegramTransport {
     this.#token = options.botToken.trim();
     if (!/^[A-Za-z0-9_:-]{1,256}$/.test(this.#token)) throw new TelegramTransportError('invalid-token');
     this.#fetch = options.fetch ?? fetch;
-    this.#resolveHostAddresses = options.resolveHostAddresses ?? resolveHostAddresses;
+    this.#resolveHostAddresses = options.resolveHostAddresses;
     const timing = telegramTransportTiming(options);
     this.#timeoutMs = timing.requestTimeoutMs;
     this.#pollTimeoutSec = timing.pollTimeoutSec;
@@ -321,16 +321,6 @@ export class TelegramTransport {
     }
   }
 
-  async #assertSafeHost(signal: AbortSignal): Promise<void> {
-    const host = this.#base.hostname;
-    if (this.#base.protocol === 'http:' || isIpLiteral(host)) return;
-    const addresses = await raceWithSignal(this.#resolveHostAddresses(host), signal);
-    if (!addresses.length) throw new TelegramTransportError('network');
-    if (addresses.some((address) => !isIpLiteral(address) || isPrivateAddress(address))) {
-      throw new TelegramTransportError('blocked-host');
-    }
-  }
-
   async #request<T>(endpoint: string, init: RequestInit, signal: AbortSignal | undefined, timeoutMs: number,
     read: (response: Response, requestSignal: AbortSignal) => Promise<T>): Promise<T> {
     const upstream = signal ? AbortSignal.any([this.signal, signal]) : this.signal;
@@ -338,17 +328,20 @@ export class TelegramTransport {
     let response: Response | undefined;
     try {
       deadline.signal.throwIfAborted();
-      await this.#assertSafeHost(deadline.signal);
-      deadline.signal.throwIfAborted();
       const url = new URL(this.#base);
       url.pathname = `${url.pathname.replace(/\/+$/, '')}/${endpoint}`;
-      response = await raceWithSignal(this.#fetch(url, { ...init, signal: deadline.signal, redirect: 'error' }), deadline.signal);
+      const requestInit = { ...init, signal: deadline.signal, redirect: 'error' as const };
+      const request = this.#base.protocol === 'http:'
+        ? this.#fetch(url, requestInit)
+        : fetchPublicHttp(url, requestInit, { fetchImpl: this.#fetch, resolve: this.#resolveHostAddresses });
+      response = await raceWithSignal(request, deadline.signal);
       if (!response.ok || response.redirected) throw apiError(response.status);
       return await read(response, deadline.signal);
     } catch (error) {
       if (upstream.aborted) throw new TelegramTransportError('aborted');
       if (deadline.signal.aborted) throw new TelegramTransportError('timeout');
       if (error instanceof TelegramTransportError) throw error;
+      if (error instanceof PublicHttpBlockedError) throw new TelegramTransportError('blocked-host');
       throw new TelegramTransportError('network');
     } finally {
       deadline.dispose();

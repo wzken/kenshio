@@ -1,12 +1,14 @@
-import type { ChatType, Context, PrivacyViewer, ScopeKey } from '../contracts.ts';
+import type { Context, PrivacyViewer, ScopeKey } from '../contracts.ts';
+import { parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import type { StudioApi, StudioApiResponse, StudioRouteSpec } from './types.ts';
 
-export const SCOPE_RE = /^[A-Za-z0-9_-]+:(?:group|private):[A-Za-z0-9_.:@-]+$/;
+export const SCOPE_RE = SAFE_SCOPE_KEY_RE;
 export const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 
 export function viewerFor(scopeKey: ScopeKey): PrivacyViewer {
-  const [network, chatType] = scopeKey.split(':');
-  return { scopeKey, network: network ?? 'unknown', chatType: (chatType as ChatType) ?? 'group' };
+  const scope = parseScopeKey(scopeKey);
+  if (!scope) throw new Error('Invalid Studio scopeKey');
+  return { scopeKey, network: scope.network, chatType: scope.chatType };
 }
 
 export function registerStudioRoutes(ctx: Context, owner: string, routes: readonly StudioRouteSpec[], getApi: () => StudioApi): void {

@@ -25,6 +25,8 @@
 
 `turn-runtime` 停止时先撤销平台入站订阅，然后等待 Actor 与 runner 关闭。`bot/before-shutdown` 和插件卸载共用同一个关闭任务。[回合插件](../../src/plugins/turn-runtime.ts)
 
+平台入站媒体校验使用最多 3 秒的 DNS 等待。媒体富化与 `/偷图` 下载使用共享公网 HTTP 守卫，拒绝含凭据的 URL、非公网目标和自动重定向。出站 socket 只能连接本次请求已验证的地址，URL 主机名仍用于 HTTP 和 TLS。详见 [公网 HTTP 出站语义记录](../changes/public-http-transport.md)。
+
 ## 源码与验证
 
 - 实现：[graph.ts](../../src/engine/graph.ts)、[actor.ts](../../src/engine/actor.ts)、[turn-runner.ts](../../src/engine/turn-runner.ts)、[reason-loop.ts](../../src/engine/reason-loop.ts)

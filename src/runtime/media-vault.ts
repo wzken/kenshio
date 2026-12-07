@@ -36,7 +36,8 @@ import {
 } from '../contracts.ts';
 import { buildFtsQuery, indexAtomFts, segmentForFts } from '../ledger/indexes.ts';
 import { getLedgerMeta, setLedgerMetaValue } from '../ledger/schema.ts';
-import { SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
+import { parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
+import { detectMediaFormat } from './media-ingest.ts';
 
 /**
  * MediaVault：内容寻址存储 + 单表元数据 + fts_media + vec_media。
@@ -168,6 +169,21 @@ function kindFor(ext: string, mime: string): MediaKind {
   if (['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(ext)) return 'image';
   if (['mp3', 'ogg', 'wav', 'silk', 'amr', 'm4a', 'flac'].includes(ext)) return 'audio';
   return 'file';
+}
+
+function matchesBundleFormat(bytes: Uint8Array, ext: string, mime: string, kind: MediaKind): boolean {
+  const detected = detectMediaFormat(bytes);
+  if (!detected) {
+    const knownMime = Object.hasOwn(MIME_BY_EXT, ext) ? MIME_BY_EXT[ext] : undefined;
+    return kind === 'file'
+      && (knownMime === undefined || knownMime.startsWith('text/') || knownMime === 'application/json')
+      && (mime === 'application/octet-stream' || mime.startsWith('text/') || mime === 'application/json');
+  }
+  // ISO BMFF is shared by MP4 video and M4A audio.
+  if (kind === 'video' && ext === 'mp4' && mime === 'video/mp4') return detected.ext === 'm4a';
+  return detected.kind === kind
+    && (detected.mime === mime || (detected.ext === 'wav' && mime === 'audio/x-wav'))
+    && (detected.ext === ext || (detected.ext === 'jpg' && ext === 'jpeg'));
 }
 
 function parseMood(raw: string): string[] {
@@ -459,10 +475,10 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
    * Vision 判定后的自动入包策略（默认全开，可由 `MediaVaultOptions` 关闭）：
    * - **入包**：`isMeme===true && conf>=0.6`，或入站已带表情包线索且 Vision 未明确否定；
    * - **审核**：高置信（`isMeme && conf>=0.75`）或动画表情线索 → `approved`，中置信 → `pending`；
-   * - **晋升**：**只有**群聊来源（`scope_key` 含 `:group:`）**且最终 approved** 才落入
+   * - **晋升**：**只有**有效群聊作用域来源**且最终 approved** 才落入
    *   `global` 公共库；`pending` 必须留在原群并固定 `visibility='group_shared'`，
    *   否则未审核的群图会提前变成"全群可见"的 public 资产（v2.1.10 修复）；
-   *   私聊来源（`:private:`）**永不**自动晋升，严守私聊不外泄。
+   *   私聊来源**永不**自动晋升，严守私聊不外泄。
    */
   function applyMemeIntake(row: MediaRow): void {
     if (row.kind !== 'image' || !autoIntakeMemes) return;
@@ -486,7 +502,9 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     const highConfidence =
       (verdict === true && confidence >= MEME_APPROVE_CONFIDENCE) || animatedHint;
     const reviewStatus: MediaReviewStatus = autoApproveMemes && highConfidence ? 'approved' : 'pending';
-    const fromGroupScope = row.scope_key !== 'global' && row.scope_key.includes(':group:');
+    const scope = parseScopeKey(row.scope_key);
+    if (!scope && row.scope_key !== 'global') return;
+    const fromGroupScope = scope?.chatType === 'group';
     // 晋升必须同时满足"群聊来源"+"已过审"：pending（中置信 / autoApproveMemes=false）
     // 绝不能改写 scope_key 或 visibility，否则它的 caption/OCR 会立刻进入其它群的
     // memeDigest / 混合检索，等于未审核内容提前公开。
@@ -629,19 +647,13 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
    * 放行集合：`scope_key='global'`（公共库）∪ `visibility='public'` ∪ 调用方自己的作用域。
    * 其余一律拒绝——`role='meme'` 不再是跨作用域的通行证。
    */
-  function visible(row: MediaRow, query: { scopeKey: string; visibility: MediaAsset['visibility'] }): boolean {
-    if (!isScopeReadable(row, query.scopeKey)) return false;
-    if (row.visibility === 'public') return true;
-    if (query.scopeKey.includes(':private:')) return row.visibility === 'private';
-    return row.visibility === 'group_shared';
-  }
-
-  /** `global` / `public` / 同作用域三者之一，且 visibility 必须与作用域类型自洽。 */
   function isScopeReadable(row: MediaRow, scopeKey: string): boolean {
+    const scope = parseScopeKey(scopeKey);
+    if (!scope && scopeKey !== 'global') return false;
     if (row.scope_key === 'global') return row.visibility === 'public';
     if (row.visibility === 'public') return true;
-    if (row.scope_key !== String(scopeKey)) return false;
-    return scopeKey.includes(':private:')
+    if (!scope || row.scope_key !== scopeKey) return false;
+    return scope.chatType === 'private'
       ? row.visibility === 'private'
       : row.visibility === 'group_shared';
   }
@@ -991,7 +1003,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
         embedding: query.embedding ?? null,
         limit: Math.max(limit * 4, 40),
       })
-        .filter((row) => visible(row, query))
+        .filter((row) => isScopeReadable(row, query.scopeKey))
         .slice(0, limit)
         .map(toAsset);
     },
@@ -1320,36 +1332,55 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
 
         let entryCount = 0;
         let uncompressedBytes = 0;
+        const expectedBytes = new Map<string, number>();
         // 超限不整包抛错：filter 返回 false 时 fflate 直接跳过该条目（不会解压它），
-        // 逐条记入 rejectedDetails。manifest 不计入条目数、也不受 options 的字节预算约束，
-        // 否则极小阈值（测试/自定义配置）下连拒收清单都读不出来，整包会直接失败；
-        // 它自身有独立的 1MB 上限，媒体 blob 的累计解压量仍严格 ≤ maxBundleBytes。
+        // 逐条记入 rejectedDetails。清单不计入条目数，自身另有 1MB 上限。
         const files = unzipSync(bundle, {
           filter: (info) => {
             const isManifest = info.name === MEDIA_BUNDLE_MANIFEST;
+            if (info.compression === 0 && info.size !== info.originalSize) {
+              reject(info.name, '未压缩条目的大小不一致');
+              return false;
+            }
+            if (expectedBytes.has(info.name)) {
+              reject(info.name, '条目重复');
+              return false;
+            }
+            const size = Math.max(info.size, info.originalSize);
             if (isManifest) {
-              if (info.originalSize > MAX_MANIFEST_BYTES) {
+              if (size > MAX_MANIFEST_BYTES) {
                 reject(info.name, `解压后总字节超过 ${formatByteLimit(MAX_MANIFEST_BYTES)} 上限`);
                 return false;
               }
-              uncompressedBytes += info.originalSize;
+              uncompressedBytes += size;
+              expectedBytes.set(info.name, info.originalSize);
               return true;
             }
             if (entryCount + 1 > maxBundleEntries) {
               reject(info.name, `条目数超过 ${maxBundleEntries} 上限`);
               return false;
             }
-            if (uncompressedBytes + info.originalSize > maxBundleBytes) {
+            if (uncompressedBytes + size > maxBundleBytes) {
               reject(info.name, `解压后总字节超过 ${formatByteLimit(maxBundleBytes)} 上限`);
               return false;
             }
+            if (size > maxBlobBytes) {
+              reject(info.name, `单个媒体超过 ${formatByteLimit(maxBlobBytes)} 上限`);
+              return false;
+            }
             entryCount += 1;
-            uncompressedBytes += info.originalSize;
+            uncompressedBytes += size;
+            expectedBytes.set(info.name, info.originalSize);
             return true;
           },
         });
 
-        const manifestBytes = files[MEDIA_BUNDLE_MANIFEST];
+        for (const [name, bytes] of Object.entries(files)) {
+          if (bytes.byteLength === 0 || bytes.byteLength !== expectedBytes.get(name)) {
+            reject(name, '解压后条目为空或大小不一致');
+          }
+        }
+        const manifestBytes = rejectedNames.has(MEDIA_BUNDLE_MANIFEST) ? undefined : files[MEDIA_BUNDLE_MANIFEST];
         if (!manifestBytes) throw new Error('bundle manifest missing');
         let manifest: MediaBundleManifest;
         try {
@@ -1390,11 +1421,17 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
           // 重复报成"不在清单内"（一条资产只对应一条拒收原因）。
           expected.add(filePath);
           // 清单里的 scopeKey 必须符合隐私墙格式（或显式 global），否则拒绝落库。
-          if (
-            typeof asset.scopeKey !== 'string'
-            || (String(asset.scopeKey) !== 'global' && !SAFE_SCOPE_KEY_RE.test(asset.scopeKey))
-          ) {
+          const scopeKey: unknown = asset.scopeKey;
+          const scope = parseScopeKey(scopeKey);
+          if (!scope && scopeKey !== 'global') {
             reject(rawSha, 'scopeKey 非法');
+            continue;
+          }
+          const importedVisibility = asset.visibility;
+          if (!(scopeKey === 'global' ? importedVisibility === 'public'
+            : scope?.chatType === 'group' ? importedVisibility === 'group_shared' || importedVisibility === 'public'
+              : importedVisibility === 'private')) {
+            reject(rawSha, 'visibility 与 scopeKey 不匹配');
             continue;
           }
           const declaredMime = typeof asset.mime === 'string' ? asset.mime.trim().toLowerCase() : '';
@@ -1409,6 +1446,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
           }
           seenScopes.add(identity);
           const bytes = files[filePath];
+          if (rejectedNames.has(filePath)) continue;
           if (!bytes) {
             reject(filePath, '缺少文件');
             continue;
@@ -1417,28 +1455,31 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
             reject(filePath, 'sha 不匹配');
             continue;
           }
+          const importedRoleRaw = String(asset.role);
+          const importedRole = importedRoleRaw === 'meme' || importedRoleRaw === 'pinned' || importedRoleRaw === 'file'
+            ? importedRoleRaw
+            : 'ephemeral';
+          const declaredKind = asset.kind === 'image' || asset.kind === 'audio' || asset.kind === 'video' || asset.kind === 'file'
+            ? asset.kind
+            : kindFor(ext, declaredMime);
+          const blobLimit = declaredKind === 'file' || importedRole === 'file'
+            ? Math.min(maxBlobBytes, MAX_INBOUND_FILE_BYTES)
+            : maxBlobBytes;
+          if (bytes.byteLength > blobLimit) {
+            reject(filePath, `单个媒体超过 ${formatByteLimit(blobLimit)} 上限`);
+            continue;
+          }
+          if (!matchesBundleFormat(bytes, ext, declaredMime, declaredKind)) {
+            reject(filePath, '文件内容与声明的格式不匹配');
+            continue;
+          }
           const existing = rowBySha(rawSha, String(asset.scopeKey));
           if (existing) {
             skipped += 1;
             continue;
           }
-          const declaredKind: MediaKind =
-            asset.kind === 'image' || asset.kind === 'audio' || asset.kind === 'video' || asset.kind === 'file'
-              ? asset.kind
-              : kindFor(ext, declaredMime);
           writeBlob(rawSha, ext, bytes);
-          // 审核态与可见性一律由服务端重算，导入清单不可信：
-          // - meme 必须重新审核（pending），否则构造一个 zip 就能绕过审核拿到全局表情包；
-          // - 其余角色按已审核处理，行为与 `put()` 一致；
-          // - visibility 只接受三值，非法值回落到最严格的 private。
-          const importedRoleRaw = String(asset.role);
-          const importedRole = (
-            importedRoleRaw === 'meme' || importedRoleRaw === 'pinned' || importedRoleRaw === 'file'
-              ? importedRoleRaw
-              : 'ephemeral'
-          ) as MediaRole;
-          const importedVisibility: MediaAsset['visibility'] =
-            asset.visibility === 'public' || asset.visibility === 'group_shared' ? asset.visibility : 'private';
+          // 导入的 meme 必须重新审核，其余角色按 put() 的默认状态写入。
           insertRow({
             sha: rawSha,
             ext,

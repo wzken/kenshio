@@ -1,5 +1,5 @@
 import type { Database } from 'better-sqlite3';
-import { isIpLiteral, isPrivateAddress, resolveHostAddresses as defaultResolveHostAddresses } from './net-guard.ts';
+import { assertPublicHttpUrl, isIpLiteral, isPrivateAddress, resolveHostAddresses } from './net-guard.ts';
 import type {
   AdapterCapabilities,
   AdapterInfo,
@@ -348,7 +348,6 @@ export function createPlatformManager(
   const maxAudioBytes = Math.max(1, Math.floor(options.maxInboundAudioBytes ?? DEFAULT_MAX_AUDIO_BYTES));
   const maxFileBytes = Math.max(1, Math.floor(options.maxInboundFileBytes ?? DEFAULT_MAX_FILE_BYTES));
   const actionTimeoutMs = Math.max(1, Math.floor(options.actionTimeoutMs ?? DEFAULT_ACTION_TIMEOUT_MS));
-  const resolveHostAddresses = options.resolveHostAddresses ?? defaultResolveHostAddresses;
   const warn = (message: string, error?: unknown): void =>
     options.log?.warn(message, error) ?? console.warn(`[platform] ${message}`, error ?? '');
 
@@ -551,28 +550,14 @@ export function createPlatformManager(
       }
 
       if (!media.url) return kindHint === 'audio' && typeof media.resolve === 'function' ? undefined : 'media-magic-mismatch';
-      let parsed: URL;
       try {
-        parsed = new URL(media.url);
+        const host = new URL(assertPublicHttpUrl(media.url)).hostname;
+        if (isIpLiteral(host)) return undefined;
+        const addresses = await resolveHostAddresses(host, undefined, options.resolveHostAddresses);
+        return !addresses.length || addresses.some(isPrivateAddress) ? 'ssrf-blocked' : undefined;
       } catch {
         return 'ssrf-blocked';
       }
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'ssrf-blocked';
-      if (parsed.username || parsed.password) return 'ssrf-blocked';
-
-      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-      if (!host) return 'ssrf-blocked';
-      if (host === 'localhost' || host.endsWith('.localhost')) return 'ssrf-blocked';
-      if (isIpLiteral(host)) return isPrivateAddress(host) ? 'ssrf-blocked' : undefined;
-
-      let addresses: readonly string[];
-      try {
-        addresses = await resolveHostAddresses(host);
-      } catch {
-        return 'ssrf-blocked';
-      }
-      if (addresses.length === 0) return 'ssrf-blocked';
-      return addresses.some((address) => isPrivateAddress(address)) ? 'ssrf-blocked' : undefined;
     }
 
     async ingest(input: InboundMessageInput): Promise<InboundOutcome> {

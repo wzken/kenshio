@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   Context,
+  parseScopeKey,
   pluginLogger,
   type PlatformManager,
   type ScopeKey,
@@ -407,6 +408,8 @@ async function writeCrossSessionOrigin(
   const originTarget = event.chatType === 'group' ? event.groupId : event.senderId;
   const originScope = event.scopeKey ?? `qq:${event.chatType}:${originTarget}`;
   if (!targetScope || targetScope === originScope) return;
+  const scope = parseScopeKey(targetScope);
+  if (!scope) return;
   const cognitive = ctx.get('cognitive');
   if (!cognitive) return;
   const payload = JSON.stringify({
@@ -419,7 +422,7 @@ async function writeCrossSessionOrigin(
   try {
     cognitive.appendUtterance({
       scopeKey: targetScope,
-      visibility: targetScope.includes(':group:') ? 'group_shared' : 'private',
+      visibility: scope.chatType === 'group' ? 'group_shared' : 'private',
       content: `<cross_session_origin>${payload}</cross_session_origin>`,
       authorId: 'kenshio',
       authorName: 'Kenshio',

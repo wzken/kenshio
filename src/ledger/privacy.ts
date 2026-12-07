@@ -8,8 +8,10 @@ import type {
   PrivacyViewer,
   PrivacyWall,
 } from '../contracts.ts';
+import { parseScopeKey, SAFE_SCOPE_KEY_RE } from './scope-key.ts';
 
 export { MEMBER_ALIAS_TTL_MS };
+export { parseScopeKey, SAFE_SCOPE_KEY_RE };
 
 /**
  * 隐私墙：全库检索的唯一过滤实现。
@@ -23,16 +25,10 @@ export { MEMBER_ALIAS_TTL_MS };
  */
 
 const SAFE_ALIAS_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-/** 只接受 `<network>:(group|private):<id>`；非法 scope 一律 fail-closed。 */
-export const SAFE_SCOPE_KEY_RE = /^[A-Za-z0-9_-]+:(?:group|private):[A-Za-z0-9_.:@-]+$/;
 
 function validViewer(viewer: PrivacyViewer): boolean {
-  if (!SAFE_SCOPE_KEY_RE.test(viewer.scopeKey)) return false;
-  const first = viewer.scopeKey.indexOf(':');
-  const second = viewer.scopeKey.indexOf(':', first + 1);
-  const network = viewer.scopeKey.slice(0, first);
-  const chatType = viewer.scopeKey.slice(first + 1, second);
-  if (viewer.network !== network || viewer.chatType !== chatType) return false;
+  const scope = parseScopeKey(viewer.scopeKey);
+  if (!scope || viewer.network !== scope.network || viewer.chatType !== scope.chatType) return false;
   if (viewer.uid !== undefined && !viewer.uid.trim()) return false;
   return true;
 }
@@ -211,7 +207,7 @@ export function createPrivacyWall(
 
     handleNotice(notice: PlatformNotice): { revoked: number } {
       if (notice.kind !== 'group_decrease') return { revoked: 0 };
-      if (!notice.scopeKey.includes(':group:')) return { revoked: 0 };
+      if (parseScopeKey(notice.scopeKey)?.chatType !== 'group') return { revoked: 0 };
       const uid = notice.actorId ?? notice.userId;
       if (!uid) return { revoked: 0 };
       return { revoked: service.revokeMembership(uid, notice.scopeKey) };

@@ -1,5 +1,17 @@
-import { describe, expect, it } from 'vitest';
-import { isIpLiteral, isPrivateAddress, privateIPv4, privateIPv6 } from '../../src/runtime/net-guard.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Agent } from 'undici';
+import { fetchPublicHttp, isIpLiteral, isPrivateAddress, privateIPv4, privateIPv6 } from '../../src/runtime/net-guard.ts';
+
+vi.mock('undici', () => ({
+  Agent: vi.fn(function Agent(this: object, opts: unknown) {
+    Object.assign(this, { opts, close: () => Promise.resolve() });
+  }),
+}));
+
+afterEach(() => {
+  vi.clearAllMocks();
+  vi.useRealTimers();
+});
 
 describe('出网地址判定（SSRF 基线，唯一实现）', () => {
   it('私网/回环/链路本地/组播一律拒绝', () => {
@@ -63,7 +75,61 @@ describe('出网地址判定（SSRF 基线，唯一实现）', () => {
     }
     for (const host of ['example.com', '[example.com]', '[127.0.0.1]']) {
       expect(isIpLiteral(host), host).toBe(false);
-      expect(isPrivateAddress(host), host).toBe(false);
+      expect(isPrivateAddress(host), host).toBe(true);
     }
+  });
+});
+
+describe('public HTTP transport', () => {
+  it('gives the connector exactly the vetted addresses and sends the original HTTPS hostname', async () => {
+    const resolve = vi.fn().mockResolvedValue(['8.8.8.8', '2606:4700:4700::1111']);
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ok: true }));
+    const url = 'https://api.example.test.:8443/media';
+    const response = await fetchPublicHttp(url, {}, { resolve, fetchImpl });
+    const dispatcher = vi.mocked(Agent).mock.instances[0]!;
+    const connect = vi.mocked(Agent).mock.calls[0]![0]?.connect;
+    if (typeof connect !== 'object' || !('lookup' in connect) || !connect.lookup) throw new Error('Missing connector lookup');
+
+    const all = vi.fn();
+    connect.lookup('api.example.test.', { all: true }, all);
+    expect(all).toHaveBeenCalledExactlyOnceWith(null, [
+      { address: '8.8.8.8', family: 4 }, { address: '2606:4700:4700::1111', family: 6 },
+    ]);
+    const ipv6 = vi.fn();
+    connect.lookup('api.example.test.', { family: 6 }, ipv6);
+    expect(ipv6).toHaveBeenCalledExactlyOnceWith(null, '2606:4700:4700::1111', 6);
+    expect(resolve).toHaveBeenCalledExactlyOnceWith('api.example.test.');
+    expect(fetchImpl).toHaveBeenCalledExactlyOnceWith(url, expect.objectContaining({ redirect: 'error', dispatcher }));
+    await expect(response.json()).resolves.toEqual({ ok: true });
+  });
+
+  it.each([[], ['malformed'], ['8.8.8.8', '10.0.0.1']].map((addresses) => ({ addresses })))(
+    'rejects unusable DNS answers $addresses before dispatch', async ({ addresses }) => {
+      const fetchImpl = vi.fn<typeof fetch>();
+      await expect(fetchPublicHttp('https://api.example.test/media', {}, { resolve: async () => addresses, fetchImpl })).rejects.toThrow();
+      expect(Agent).not.toHaveBeenCalled();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects credentials without a DNS query', async () => {
+    const resolve = vi.fn();
+    const fetchImpl = vi.fn<typeof fetch>();
+    await expect(fetchPublicHttp('https://user@api.example.test/media', {}, { resolve, fetchImpl })).rejects.toThrow(/无凭证/);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('times out a stalled resolver and never dispatches its later result', async () => {
+    vi.useFakeTimers();
+    const fetchImpl = vi.fn<typeof fetch>();
+    const pending = Promise.withResolvers<readonly string[]>();
+    const request = fetchPublicHttp('https://api.example.test/media', {}, { resolve: () => pending.promise, fetchImpl });
+    const rejected = expect(request).rejects.toThrow(/DNS 查询超时/);
+    await vi.advanceTimersByTimeAsync(3_000);
+    await rejected;
+    pending.resolve(['8.8.8.8']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });

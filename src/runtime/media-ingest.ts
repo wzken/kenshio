@@ -15,10 +15,8 @@ import type {
 } from '../contracts.ts';
 import { createDeadline, raceWithSignal, timeoutOf } from '../engine/timeout.ts';
 import {
-  isIpLiteral,
-  isPrivateAddress,
+  fetchPublicHttp,
   readResponseBytesBounded,
-  resolveHostAddresses,
 } from './net-guard.ts';
 
 /**
@@ -287,31 +285,17 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
 
   /** 入站 URL 可能来自外部；平台层已校验，这里二次校验并限制体积。 */
   async function download(url: string, signal: AbortSignal): Promise<{ data: Uint8Array; mime?: string } | undefined> {
-    let parsed: URL;
+    const res = await fetchPublicHttp(url, { signal }, { fetchImpl: options.fetchImpl }).catch(() => undefined);
+    if (!res) return undefined;
     try {
-      parsed = new URL(url);
-    } catch {
-      return undefined;
+      if (!res.ok) return undefined;
+      const buffer = await readResponseBytesBounded(res, downloadCap, signal).catch(() => undefined);
+      if (!buffer || buffer.byteLength === 0) return undefined;
+      const mime = res.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+      return { data: buffer, ...(mime ? { mime } : {}) };
+    } finally {
+      if (!res.bodyUsed) void res.body?.cancel().catch(() => {});
     }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
-    if (parsed.username || parsed.password) return undefined;
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-    if (!host) return undefined;
-    if (host === 'localhost' || host.endsWith('.localhost')) return undefined;
-    if (isIpLiteral(host)) {
-      if (isPrivateAddress(host)) return undefined;
-    } else {
-      const addresses = await resolveHostAddresses(host).catch(() => [] as readonly string[]);
-      if (addresses.length === 0 || addresses.some((address) => isPrivateAddress(address))) return undefined;
-    }
-    signal.throwIfAborted();
-    const fetchImpl = options.fetchImpl ?? fetch;
-    const res = await fetchImpl(url, { signal, redirect: 'error' });
-    if (!res.ok) return undefined;
-    const buffer = await readResponseBytesBounded(res, downloadCap).catch(() => undefined);
-    if (!buffer || buffer.byteLength === 0) return undefined;
-    const mime = res.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
-    return { data: buffer, ...(mime ? { mime } : {}) };
   }
 
   return {

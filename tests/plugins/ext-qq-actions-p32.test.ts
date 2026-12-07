@@ -20,15 +20,15 @@ import {
   PACK_DEFS,
   formatPagedResult,
 } from '../../plugins/ext-qq-actions/defs.ts';
-import { roleOf as permissionRoleOf } from '../../plugins/ext-qq-actions/permissions.ts';
+import { resolveCallerRole, roleOf as permissionRoleOf } from '../../plugins/ext-qq-actions/permissions.ts';
 import {
   assertControlledMedia,
   buildMessage,
-  controlledMediaRoots,
   createParamBuilder,
   isSafeStructuredMessage,
   type HostAddressResolver,
 } from '../../plugins/ext-qq-actions/params.ts';
+import { workspaceDirOf } from '../../plugins/ext-workspace.ts';
 import { verifyResultBinding } from '../../plugins/ext-qq-actions/target.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -167,6 +167,13 @@ async function setup(options: SetupOptions = {}) {
 }
 
 describe('P3.2 permissions & target hierarchy', () => {
+  it('derives QQ group roles only from non-synthetic events', () => {
+    const ctx = new Context();
+    const owner = makeEvent({ senderRole: 'owner' });
+    expect(resolveCallerRole(ctx, owner)).toBe('group_owner');
+    expect(resolveCallerRole(ctx, { ...owner, synthetic: true })).toBe('none');
+  });
+
   it('locks global list/stranger reads to Bot admins while allowing self lookup', async () => {
     const { ctx, actionCalls } = await setup({ enabledPacks: ['status'] });
     const member = makeEvent({ senderId: '20002' });
@@ -350,9 +357,10 @@ describe('P3.2 params, controlled media & protocol dialect', () => {
 
   it('rejects uncontrolled local media and private URLs while allowing public/controlled sources', async () => {
     const { dir, build } = await setup({ enabledPacks: ['file', 'account', 'send'] });
-    const roots = controlledMediaRoots(dir);
-    fs.mkdirSync(path.join(dir, 'media'), { recursive: true });
-    const local = path.join(dir, 'media', 'avatar.png');
+    const event = makeEvent();
+    const roots = workspaceDirOf(dir, 'qq:group:888001');
+    fs.mkdirSync(roots, { recursive: true });
+    const local = path.join(roots, 'avatar.png');
     fs.writeFileSync(local, 'png', 'utf8');
     const outside = path.join(dir, 'secret.txt');
     fs.writeFileSync(outside, 'secret', 'utf8');
@@ -372,7 +380,23 @@ describe('P3.2 params, controlled media & protocol dialect', () => {
       name: 'a.png',
     });
     await expect(build('upload_group_file', { group_id: '888001', file: outside, name: 'x' }, makeEvent())).rejects.toThrow(/不在工作区/);
+    await expect(build('upload_group_file', { group_id: '888001', file: local, name: 'a.png' })).rejects.toThrow(/不在工作区/);
     await expect(build('set_qq_avatar', { file: 'https://10.1.2.3/a.png' }, makeEvent())).rejects.toThrow(/公开地址/);
+
+    for (const folder of [workspaceDirOf(dir, 'qq:group:888002'), path.join(dir, 'media'), path.join(dir, 'cache')]) {
+      fs.mkdirSync(folder, { recursive: true });
+      const unowned = path.join(folder, 'fixture.png');
+      fs.writeFileSync(unowned, 'fixture');
+      await expect(build('upload_group_file', { file: unowned, name: 'fixture.png' }, event)).rejects.toThrow(/不在工作区/);
+    }
+    const content = [{ type: 'image', data: { file: local } }];
+    const forwarded = await build('send_group_forward_msg', {
+      nodes: [{ type: 'node', data: { name: 'Fixture', content } }],
+    }, event);
+    expect(forwarded.messages).toEqual([
+      { type: 'node', data: { name: 'Fixture', content: [{ type: 'image', data: { file: fs.realpathSync(local) } }] } },
+    ]);
+    await expect(build('get_image', { file: 'fixture.png' }, event)).resolves.toEqual({ file: 'fixture.png' });
 
     expect(isSafeStructuredMessage({ message: [{ type: 'dice', data: {} }, { type: 'share', data: { url: 'https://example.com' } }] })).toBe(true);
     expect(isSafeStructuredMessage({ message: [{ type: 'text', data: { text: 'hi' } }] })).toBe(false);
@@ -381,7 +405,7 @@ describe('P3.2 params, controlled media & protocol dialect', () => {
   });
 
   it('rejects DNS-resolved private media and link targets, including DNS failures', async () => {
-    const roots: string[] = [];
+    const roots = undefined;
     const { build } = await setup({ enabledPacks: ['account'], resolveHosts: resolveLoopbackHost });
 
     await expect(

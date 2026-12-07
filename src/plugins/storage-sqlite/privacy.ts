@@ -1,7 +1,7 @@
 import type { Database } from 'better-sqlite3';
 import type { UnifiedMessageEvent } from '../../contracts.ts';
 import { viewerOf } from '../../engine/scope.ts';
-import { createPrivacyWall } from '../../ledger/privacy.ts';
+import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from '../../ledger/privacy.ts';
 
 export interface PrivacyClauseOptions {
   memberAliasTtlMs?: number;
@@ -17,7 +17,7 @@ export function buildPrivacyClause(
   options: PrivacyClauseOptions = {},
 ): { sql: string; params: unknown[] } {
   return createPrivacyWall(db).clause(viewerOf(event), alias, {
-    memberAliasTtlMs: options.memberAliasTtlMs ?? 0,
+    memberAliasTtlMs: options.memberAliasTtlMs ?? MEMBER_ALIAS_TTL_MS,
     visibilityOnly: true,
   });
 }

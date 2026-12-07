@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import type { AtomRecord, PrivacyClause, PrivacyViewer, PrivacyWall } from '../contracts.ts';
-import { createPrivacyWall, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
+import { createPrivacyWall, parseScopeKey } from '../ledger/privacy.ts';
 
 /**
  * 影子评估取样（M4）。
@@ -217,16 +217,12 @@ function tableExists(db: Database.Database, name: string): boolean {
  */
 function viewerFor(scopeKey: string): PrivacyViewer | null {
   const raw = String(scopeKey ?? '').trim();
-  if (!SAFE_SCOPE_KEY_RE.test(raw)) return null;
-  const marker = ':group:';
-  const index = raw.indexOf(marker);
-  if (index <= 0) return null;
-  const network = raw.slice(0, index);
-  if (!/^[A-Za-z0-9_-]+$/.test(network)) return null;
+  const scope = parseScopeKey(raw);
+  if (scope?.chatType !== 'group') return null;
   return {
     scopeKey: raw as PrivacyViewer['scopeKey'],
-    network,
-    chatType: 'group',
+    network: scope.network,
+    chatType: scope.chatType,
   };
 }
 
