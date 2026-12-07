@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { writeJsonAtomic } from '../plugin-kit.ts';
+import { SECRET_PLACEHOLDER, writeJsonAtomic } from '../plugin-kit.ts';
 
 export { writeJsonAtomic };
 
@@ -63,7 +63,7 @@ export function hashPassword(password: string, salt?: string, cost?: number): st
   return `scrypt:${realCost}:${realSalt}:${derived}`;
 }
 
-export function verifyPasswordHash(password: string, stored: string): boolean {
+function parsePasswordHash(stored: string): { cost: number; salt: string; expectedHex: string } | undefined {
   const parts = stored.split(':');
   let cost: number;
   let salt: string;
@@ -72,35 +72,68 @@ export function verifyPasswordHash(password: string, stored: string): boolean {
     cost = Number(parts[1]);
     salt = parts[2];
     expectedHex = parts[3];
-    if (!Number.isFinite(cost) || cost < 1024 || cost > 1_048_576) return false;
   } else if (parts.length === 3 && parts[0] === 'scrypt') {
     // 兼容历史三段格式
     cost = 16_384;
     salt = parts[1];
     expectedHex = parts[2];
   } else {
-    return false;
+    return undefined;
   }
-  const actualBuf = derive(password, salt, cost);
-  const expectedBuf = Buffer.from(expectedHex, 'hex');
-  if (actualBuf.length !== expectedBuf.length) return false;
-  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+  if (!Number.isInteger(cost) || cost < 1024 || cost > 262_144 || (cost & (cost - 1)) ||
+    !salt || !/^[a-f\d]{64}$/i.test(expectedHex)) return undefined;
+  return { cost, salt, expectedHex };
 }
 
-export function readSystemSettings(dataDir: string): SystemSettings {
-  const filePath = path.join(dataDir, 'system.json');
-  const defaults = (): SystemSettings => ({
+export function verifyPasswordHash(password: string, stored: string): boolean {
+  const hash = parsePasswordHash(stored);
+  if (!hash) return false;
+  try {
+    return crypto.timingSafeEqual(derive(password, hash.salt, hash.cost), Buffer.from(hash.expectedHex, 'hex'));
+  } catch {
+    return false;
+  }
+}
+
+function defaultSettings(): SystemSettings {
+  return {
     ...DEFAULT_SYSTEM_SETTINGS,
     authRateLimit: { ...DEFAULT_SYSTEM_SETTINGS.authRateLimit },
     noProxy: [...DEFAULT_SYSTEM_SETTINGS.noProxy],
-  });
+  };
+}
+
+export function readSystemSettings(dataDir: string): SystemSettings {
+  const result = loadSystemSettings(dataDir);
+  return result.kind === 'loaded' ? result.settings : defaultSettings();
+}
+
+export function loadSystemSettings(dataDir: string):
+  | { kind: 'loaded'; settings: SystemSettings }
+  | { kind: 'missing' }
+  | { kind: 'unavailable'; error: unknown } {
+  let raw: string;
   try {
-    if (!fs.existsSync(filePath)) return defaults();
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<SystemSettings>;
+    raw = fs.readFileSync(path.join(dataDir, 'system.json'), 'utf8');
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? { kind: 'missing' }
+      : { kind: 'unavailable', error };
+  }
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('invalid system settings object');
+    }
+    const parsed = value as Partial<SystemSettings>;
+    if (parsed.webuiPasswordHash !== undefined &&
+      (typeof parsed.webuiPasswordHash !== 'string' || !parsePasswordHash(parsed.webuiPasswordHash))) {
+      throw new Error('invalid WebUI password verifier');
+    }
     const rawMaxAttempts = parsed.authRateLimit?.maxAttempts;
     const rawWindowMs = parsed.authRateLimit?.windowMs;
     const rawCacheMaxMb = parsed.cacheMaxMb;
-    return {
+    const settings: SystemSettings = {
       ...DEFAULT_SYSTEM_SETTINGS,
       ...(typeof parsed.timezone === 'string' ? { timezone: parsed.timezone } : {}),
       ...(typeof parsed.hfMirror === 'string' ? { hfMirror: parsed.hfMirror } : {}),
@@ -137,12 +170,15 @@ export function readSystemSettings(dataDir: string): SystemSettings {
             : DEFAULT_SYSTEM_SETTINGS.authRateLimit.windowMs,
       },
     };
-  } catch {
-    return defaults();
+    return { kind: 'loaded', settings };
+  } catch (error) {
+    return { kind: 'unavailable', error };
   }
 }
 
 export function saveSystemSettings(dataDir: string, next: SystemSettings): void {
+  const current = loadSystemSettings(dataDir);
+  if (current.kind === 'unavailable') throw new Error('Cannot replace unreadable or invalid system.json', { cause: current.error });
   writeJsonAtomic(path.join(dataDir, 'system.json'), next);
 }
 
@@ -152,9 +188,22 @@ export function getPublicSystemSettings(
   const { webuiPasswordHash, ...rest } = settings;
   return {
     ...rest,
+    httpProxy: publicHttpProxy(rest.httpProxy),
     noProxy: [...rest.noProxy],
     hasPassword: Boolean(webuiPasswordHash),
   };
+}
+
+function publicHttpProxy(value: string): string {
+  if (!value) return '';
+  try {
+    const url = new URL(value);
+    if (!url.username && !url.password && !url.search && !url.hash &&
+      (url.protocol === 'http:' || url.protocol === 'https:')) return value;
+  } catch {
+    // Preserve invalid configured values without returning raw text to the browser.
+  }
+  return SECRET_PLACEHOLDER;
 }
 
 export function applySystemSettingsPatch(
@@ -183,6 +232,7 @@ export function applySystemSettingsPatch(
       if (typeof patch[key] !== 'string') throw new Error(`Field "${key}" must be a string`);
       if (key === 'httpProxy') {
         const proxy = patch[key].trim();
+        if (proxy === SECRET_PLACEHOLDER) continue;
         if (proxy && !isHttpProxyUrl(proxy)) {
           throw new Error('Field "httpProxy" must be an http:// or https:// URL');
         }

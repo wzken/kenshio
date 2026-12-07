@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { writeJsonAtomic } from '../../../contracts.ts';
-import { findReservedKey } from '../../../plugin-kit.ts';
+import { findReservedKey, writeTextAtomic } from '../../../plugin-kit.ts';
 import {
   MODEL_STORE_SCHEMA_VERSION,
   splitModelUid,
@@ -146,7 +146,7 @@ export function writeStoreFiles(dataDir: string, writes: FileWrite[]): void {
     const previousText = previous.get(write.name);
     if (previousText === undefined) continue;
     try {
-      fs.writeFileSync(`${paths[write.name]}.bak`, previousText, 'utf8');
+      writeTextAtomic(`${paths[write.name]}.bak`, previousText);
     } catch (err) {
       fail(500, `Failed to back up ${write.name} before writing: ${errorMessage(err)}`);
     }
@@ -163,7 +163,7 @@ export function writeStoreFiles(dataDir: string, writes: FileWrite[]): void {
       const previousText = previous.get(name);
       try {
         if (previousText === undefined) fs.rmSync(paths[name], { force: true });
-        else fs.writeFileSync(paths[name], previousText, 'utf8');
+        else writeTextAtomic(paths[name], previousText);
       } catch {
         failedRestores.push(name);
       }

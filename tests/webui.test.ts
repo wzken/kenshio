@@ -1101,7 +1101,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
 
     const secure = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-forwarded-proto': 'https' },
+      headers: { 'Content-Type': 'application/json', 'x-forwarded-proto': 'http, https' },
       body: JSON.stringify({ password: 'correct-password' }),
     });
     expect(secure.status).toBe(200);
@@ -1236,6 +1236,34 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const afterDisable = await fetch(`${baseUrl}/api/ext/sample-ext/hello/world`, { headers });
     expect(afterDisable.status).toBe(404);
     const pageAfterDisable = await fetch(`${baseUrl}${extUrl}`);
+  it('preserves a masked proxy on saves from either settings endpoint and allows explicit replacement or deletion', async () => {
+    const privateProxy = 'http://fixture-user:fixture-pass@proxy.example.test:8080';
+    const { baseUrl, tempRoot } = await setupWebui({ password: 'pw', systemJson: { httpProxy: privateProxy } });
+    const token = await loginAsAdmin(baseUrl, 'pw');
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    const file = path.join(tempRoot, 'data', 'system.json');
+    for (const [route, key] of [['/api/system', 'settings'], ['/api/configs/system.json', 'data']]) {
+      const response = await fetch(`${baseUrl}${route}`, { headers });
+      expect(response.status).toBe(200);
+      const view = (await response.json())[key];
+      expect(view.httpProxy).toBe(SECRET_PLACEHOLDER);
+      const saved = await fetch(`${baseUrl}${route}`, {
+        method: 'PUT', headers, body: JSON.stringify({ ...view, timezone: 'UTC' }),
+      });
+      expect(saved.status).toBe(200);
+      expect((await saved.json())[key].httpProxy).toBe(SECRET_PLACEHOLDER);
+      expect(JSON.parse(fs.readFileSync(file, 'utf8')).httpProxy).toBe(privateProxy);
+    }
+    for (const proxy of ['https://proxy.example.test:8443', '']) {
+      const response = await fetch(`${baseUrl}/api/system`, {
+        method: 'PUT', headers, body: JSON.stringify({ httpProxy: proxy }),
+      });
+      expect(response.status).toBe(200);
+      expect((await response.json()).settings.httpProxy).toBe(proxy);
+      expect(JSON.parse(fs.readFileSync(file, 'utf8')).httpProxy).toBe(proxy);
+    }
+  });
+
     expect(pageAfterDisable.status).toBe(404);
   });
 
@@ -3844,7 +3872,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const diagnostics = vi.fn(() => ({ ok: true }));
     ctx.webui.registerRoute('ext-maintenance', 'GET', '/diagnostics', diagnostics);
     expect((await rawHttpRequest(baseUrl, 'GET', '/api/ext/ext-maintenance//%64iagnostics/')).status).toBe(403);
-    expect((await rawHttpRequest(baseUrl, 'GET', '/api/ext/ext-maintenance/diagnostics%20')).status).toBe(404);
+    expect((await rawHttpRequest(baseUrl, 'GET', '/api/ext/ext-maintenance/diagnostics%20')).status).toBe(403);
     expect(diagnostics).not.toHaveBeenCalled();
   });
 

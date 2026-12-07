@@ -19,6 +19,27 @@ describe('WebUI token scopes', () => {
     while (cleanups.length > 0) cleanups.pop()!();
   });
 
+  it('blocks password and session authentication when system settings are corrupt', async () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-auth-settings-'));
+    cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const existing = new WebuiAuthManager({ dataDir, password: 'existing-password' });
+    const session = await existing.login(request(), 'existing-password');
+    if (!session.ok) throw new Error('test login failed');
+    const settingsFile = path.join(dataDir, 'system.json');
+    fs.writeFileSync(settingsFile, '{broken');
+
+    const noPassword = new WebuiAuthManager({ dataDir, password: '' });
+    expect(noPassword.initialGeneratedPassword).toBeUndefined();
+    expect(fs.readFileSync(settingsFile, 'utf8')).toBe('{broken');
+
+    const blocked = new WebuiAuthManager({ dataDir, password: 'existing-password' });
+    expect(blocked.initialGeneratedPassword).toBeUndefined();
+    await expect(blocked.login(request(), 'existing-password')).resolves.toMatchObject({ ok: false, status: 503 });
+    await expect(blocked.isAuthenticated(request({ authorization: `Bearer ${session.token}` }))).resolves.toBe(false);
+    expect(() => blocked.updateSettings({ newPassword: 'replacement-password' })).toThrow('settings unavailable');
+    expect(fs.readFileSync(settingsFile, 'utf8')).toBe('{broken');
+  });
+
   it('requires a fresh login when the password changes during an auth hook', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-auth-change-'));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));

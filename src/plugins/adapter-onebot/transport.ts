@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import http from 'node:http';
 import { WebSocket, WebSocketServer } from 'ws';
 
@@ -37,14 +38,17 @@ export function reverseListenRetryDelay(baseMs: number, attempt: number, maxMs =
 
 function checkBearerAuth(req: http.IncomingMessage, expectedToken: string): boolean {
   if (!expectedToken) return true;
+  const expected = createHash('sha256').update(expectedToken).digest();
+  const matches = (candidate: string | null) => candidate !== null
+    && timingSafeEqual(expected, createHash('sha256').update(candidate).digest());
   const authHeader = req.headers.authorization;
   if (typeof authHeader === 'string') {
     const match = authHeader.match(/^Bearer\s+(.+)$/i);
-    if (match && match[1].trim() === expectedToken) return true;
+    if (match && matches(match[1].trim())) return true;
   }
   try {
     const parsed = new URL(req.url ?? '/', 'http://localhost');
-    if (parsed.searchParams.get('access_token') === expectedToken) return true;
+    if (matches(parsed.searchParams.get('access_token'))) return true;
   } catch {
     // ignore malformed URL
   }

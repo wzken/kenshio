@@ -39,6 +39,20 @@ describe('plugin-kit writeJsonAtomic (crash-safe plugin data writes)', () => {
     expect(tmpLeftovers(path.dirname(target))).toEqual([]);
   });
 
+  it('stages the new contents in a private, exclusively created file', () => {
+    const target = path.join(makeDir(), 'store.json');
+    const write = vi.spyOn(fs, 'writeFileSync');
+    try {
+      writeJsonAtomic(target, { v: 1 });
+      expect(write).toHaveBeenCalledWith(expect.any(String), '{\n  "v": 1\n}\n', {
+        encoding: 'utf8', mode: 0o600, flag: 'wx',
+      });
+      if (process.platform !== 'win32') expect(fs.statSync(target).mode & 0o777).toBe(0o600);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it('keeps the previous file intact and cleans the temp file when rename fails', () => {
     const target = path.join(makeDir(), 'store.json');
     writeJsonAtomic(target, { v: 'old' });

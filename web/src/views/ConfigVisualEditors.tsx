@@ -71,6 +71,7 @@ const SYSTEM_SCHEMA: PluginConfigSchema = {
     httpProxy: {
       type: 'string',
       label: 'HTTP 代理',
+      secret: true,
       help: '仅支持 http:// 或 https://（不支持 SOCKS）；模型请求与联网搜索共用，留空直连。',
     },
     noProxy: {
@@ -156,6 +157,9 @@ function SystemConfigVisualEditor({
         </CardHeader>
         <CardContent>
           <SchemaForm schema={SYSTEM_SCHEMA} value={value} onChange={update} modelsData={EMPTY_MODELS} columns={2} />
+          {Boolean(value.httpProxy) && (
+            <Button type="button" variant="ghost" size="sm" onClick={() => update({ ...value, httpProxy: '' })}>清除代理</Button>
+          )}
         </CardContent>
       </Card>
     </div>

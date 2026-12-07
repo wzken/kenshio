@@ -14,20 +14,8 @@ const GUIDE_TOOL_NAMES = new Set(['web_search', 'deep_research']);
 
 /** 联网研究：多引擎搜索 + 自动换家 + 用量/预算 + 扩展页面。 */
 export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
-  const injected = config.__systemSettings;
-  const systemSettings = injected && typeof injected === 'object' && !Array.isArray(injected)
-    ? injected as Record<string, unknown>
-    : {};
-  const settings = normalizeSettings({
-    ...config,
-    ...(config.httpProxy === undefined && typeof systemSettings.httpProxy === 'string'
-      ? { httpProxy: systemSettings.httpProxy }
-      : {}),
-    ...(config.noProxy === undefined && Array.isArray(systemSettings.noProxy)
-      ? { noProxy: systemSettings.noProxy }
-      : {}),
-  });
-  configureSystemProxy(settings);
+  const settings = normalizeSettings(config);
+  if (typeof config.httpProxy === 'string') configureSystemProxy(settings);
   const runtimeSettings: typeof settings = settings.fetchImpl
     ? settings
     : { ...settings, fetchImpl: systemProxyFetch };

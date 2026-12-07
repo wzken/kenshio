@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
 import { writeJsonAtomic } from '../../runtime/system-settings.ts';
 
 export interface TotpState {
@@ -8,10 +7,12 @@ export interface TotpState {
   pendingSecret?: string;
   enabled: boolean;
   recoveryHashes?: string[];
+  lastUsedStep?: number;
 }
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const RECOVERY_CODE_COUNT = 8;
+const TOTP_STEP_MS = 30_000;
 
 export function base32Encode(buffer: Uint8Array): string {
   let bits = 0;
@@ -55,11 +56,22 @@ export function generateTotp(secret: string, nowMs = Date.now(), stepSec = 30): 
 }
 
 export function verifyTotp(secret: string, code: string, nowMs = Date.now()): boolean {
-  const cleaned = String(code ?? '').trim();
-  if (!secret || !/^\d{6}$/.test(cleaned)) return false;
-  return [-1, 0, 1].some((window) => crypto.timingSafeEqual(
-    Buffer.from(generateTotp(secret, nowMs + window * 30_000)), Buffer.from(cleaned),
-  ));
+  return matchingTotpStep(secret, code, nowMs) !== undefined;
+}
+
+function matchingTotpStep(secret: string, code: unknown, nowMs: number): number | undefined {
+  if (typeof code !== 'string') return undefined;
+  const cleaned = code.trim();
+  if (!secret || !/^\d{6}$/.test(cleaned)) return undefined;
+  const candidate = Buffer.from(cleaned);
+  const currentStep = Math.floor(nowMs / TOTP_STEP_MS);
+  for (const offset of [1, 0, -1]) {
+    const step = currentStep + offset;
+    if (step >= 0 && crypto.timingSafeEqual(
+      Buffer.from(generateTotp(secret, step * TOTP_STEP_MS)), candidate,
+    )) return step;
+  }
+  return undefined;
 }
 
 export function normalizeRecoveryCode(raw: unknown): string {
@@ -91,11 +103,18 @@ export function recoveryHashMatches(stored: string, candidate: string): boolean 
   }
 }
 
+function validSecret(secret: unknown): secret is string {
+  return typeof secret === 'string' && /^[A-Z2-7]{2,}$/i.test(secret);
+}
+
 function validTotpState(value: unknown): value is TotpState {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const state = value as Record<string, unknown>;
-  return typeof state.secret === 'string' && typeof state.enabled === 'boolean' &&
-    (state.pendingSecret === undefined || typeof state.pendingSecret === 'string') &&
+  return typeof state.enabled === 'boolean' &&
+    (validSecret(state.secret) || (!state.enabled && state.secret === '')) &&
+    (state.pendingSecret === undefined || validSecret(state.pendingSecret)) &&
+    (state.lastUsedStep === undefined ||
+      (typeof state.lastUsedStep === 'number' && Number.isSafeInteger(state.lastUsedStep) && state.lastUsedStep >= 0)) &&
     (state.recoveryHashes === undefined ||
       (Array.isArray(state.recoveryHashes) && state.recoveryHashes.every((hash) => typeof hash === 'string' && /^[a-f\d]{64}$/i.test(hash))));
 }
@@ -106,21 +125,24 @@ export class TotpStateStore {
   private state: TotpState;
   private blocked: boolean;
 
-  constructor(filePath: string, initialEnabled = false) {
+  constructor(filePath: string) {
     this.filePath = filePath;
     this.state = { secret: '', enabled: true };
     this.blocked = false;
-    if (fs.existsSync(filePath)) {
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (!validTotpState(parsed)) throw new Error('invalid TOTP state');
+      this.state = parsed;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.blocked = true;
+        return;
+      }
       try {
-        const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-        if (!validTotpState(parsed)) throw new Error('invalid TOTP state');
-        this.state = { ...parsed };
+        this.persist({ secret: '', enabled: false });
       } catch {
         this.blocked = true;
       }
-    } else {
-      this.state = { secret: '', enabled: initialEnabled };
-      this.persist();
     }
   }
 
@@ -129,7 +151,7 @@ export class TotpStateStore {
   }
 
   get enabled(): boolean {
-    return this.blocked || Boolean(this.state.enabled && this.state.secret);
+    return this.blocked || this.state.enabled;
   }
 
   get usable(): boolean {
@@ -141,41 +163,35 @@ export class TotpStateStore {
   }
 
   verifyCodeOrConsumeRecovery(code: unknown, recoveryCode?: unknown): boolean {
-    if (this.blocked) return false;
-    const normalizedCode = String(code ?? '').trim();
-    if (this.enabled && this.verifyTotp(normalizedCode)) return true;
+    if (this.blocked || !this.state.enabled) return false;
+    const step = matchingTotpStep(this.state.secret, code, Date.now());
+    if (step !== undefined && step > (this.state.lastUsedStep ?? -1)) {
+      return this.save({ ...this.state, lastUsedStep: step });
+    }
     const recovery = normalizeRecoveryCode(recoveryCode);
     if (!/^[A-Z0-9]{8,16}$/.test(recovery)) return false;
     const candidate = hashRecoveryCode(recovery);
     const hashes = this.state.recoveryHashes ?? [];
     const index = hashes.findIndex((stored) => recoveryHashMatches(stored, candidate));
     if (index < 0) return false;
-    const previous = this.state;
-    this.state = { ...previous, recoveryHashes: hashes.filter((_, i) => i !== index) };
-    try {
-      this.persist();
-      return true;
-    } catch {
-      this.state = previous;
-      return false;
-    }
+    return this.save({ ...this.state, recoveryHashes: hashes.filter((_, i) => i !== index) });
   }
 
   save(next: TotpState): boolean {
     if (this.blocked || !validTotpState(next)) return false;
-    const previous = this.state;
-    this.state = { ...next };
+    const lastUsedStep = this.state.lastUsedStep;
+    const keepStep = next.secret === this.state.secret && lastUsedStep !== undefined &&
+      lastUsedStep > (next.lastUsedStep ?? -1);
     try {
-      this.persist();
+      this.persist(keepStep ? { ...next, lastUsedStep } : next);
       return true;
     } catch {
-      this.state = previous;
       return false;
     }
   }
 
-  private persist(): void {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    writeJsonAtomic(this.filePath, this.state);
+  private persist(next: TotpState): void {
+    writeJsonAtomic(this.filePath, next);
+    this.state = { ...next, ...(next.recoveryHashes ? { recoveryHashes: [...next.recoveryHashes] } : {}) };
   }
 }

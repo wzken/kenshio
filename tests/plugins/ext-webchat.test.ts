@@ -237,7 +237,7 @@ describe('ext-webchat incremental session persistence', () => {
     expect(s1.messages[99].text).toBe('msg-999');
   });
 
-  it('migrates legacy sessions.json with embedded messages once and deletes sessions without unlink', async () => {
+  it('migrates embedded messages and removes the JSONL file when deleting the session', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-webchat-legacy-'));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     const pluginDir = path.join(dir, 'plugin-data', 'ext-webchat');
@@ -262,7 +262,7 @@ describe('ext-webchat incremental session persistence', () => {
 
     h.routes.get('DELETE /sessions/:id')!({ params: { id: 'private:legacy' } }, {});
     expect(h.routes.get('GET /sessions')!({}, {}).sessions).toHaveLength(0);
-    expect(fs.readFileSync(jsonl, 'utf8')).toBe('');
+    expect(fs.existsSync(jsonl)).toBe(false);
   });
 
   it('dispose 时 flush 500ms 防抖的元数据：没等到定时器也不丢会话', async () => {

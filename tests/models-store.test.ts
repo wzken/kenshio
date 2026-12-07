@@ -20,6 +20,7 @@ import {
   listSourceModels,
   normalizeModelsStore,
   previewSourceModels,
+  readEndpointsConfigForView,
   readIgnoredModelUids,
   readModelsView,
   readRoles,
@@ -27,6 +28,7 @@ import {
   setProviderEnabled,
   setProviderOverride,
   updateSource,
+  writeEndpointsConfig,
   writeRoles,
 } from '../src/plugins/llm-router/models-store.ts';
 import { forall } from './helpers/property.ts';
@@ -230,6 +232,91 @@ describe('models-store (two-file model storage)', () => {
       updateSource(dataDir, 'src-a', { headers: { Authorization: MASKED_SECRET } }),
     );
     expect(sentinel.status).toBe(400);
+  });
+
+  it('keeps saved endpoint credentials through masked configuration and source edits', async () => {
+    const dataDir = makeDataDir();
+    const baseUrl = 'https://example-user:fake-fixture-password@api.example.com/v1';
+    const endpoint = {
+      id: 'src-a', protocol: 'openai', baseUrl, accessToken: 'example-access-token',
+      headers: {
+        'x-goog-api-key': 'example-google-key', 'api-key': 'example-provider-key',
+        apikey: 'example-compact-key', 'x-vendor-api-key': 'example-vendor-key',
+        'x-credential': 'example-credential', 'x-session': 'example-session', 'X-Org': 'kenshio',
+      },
+    };
+    await writeEndpointsConfig(dataDir, baseEndpoints({ endpoints: [endpoint] }));
+    await addManualModel(dataDir, { sourceId: 'src-a', modelId: 'test-model', entry: {} });
+
+    const view = readEndpointsConfigForView(dataDir) as { endpoints: Array<typeof endpoint> };
+    const masked = view.endpoints[0];
+    const source = getSource(dataDir, 'src-a')!;
+    const provider = getProvider(dataDir, 'src-a/test-model')!;
+    expect(source.baseUrl).toBe(masked.baseUrl);
+    expect(provider.baseUrl).toBe(masked.baseUrl);
+    expect(decodeURIComponent(new URL(masked.baseUrl).username)).toBe(MASKED_SECRET);
+    expect(new URL(masked.baseUrl).password).toBe('');
+    expect(masked.accessToken).toBe(MASKED_SECRET);
+    expect(Object.values(masked.headers)).toEqual([...Array(6).fill(MASKED_SECRET), 'kenshio']);
+
+    await writeEndpointsConfig(dataDir, view);
+    await updateSource(dataDir, 'src-a', { baseUrl: source.baseUrl, headers: source.headers });
+    expect(readJson(dataDir, 'endpoints.json').endpoints[0]).toEqual(endpoint);
+    const changed = new URL(source.baseUrl);
+    changed.hostname = 'other.example.com';
+    await expect(updateSource(dataDir, 'src-a', { baseUrl: changed.href })).rejects.toMatchObject({ status: 400 });
+    await expect(writeEndpointsConfig(dataDir, {
+      endpoints: [{ ...masked, id: 'src-b' }],
+    })).rejects.toMatchObject({ status: 400 });
+    expect(readJson(dataDir, 'endpoints.json').endpoints[0]).toEqual(endpoint);
+  });
+
+  it('writes model-store endpoint files and backups with owner-only POSIX modes', async () => {
+    const dataDir = makeDataDir();
+    const endpointPath = path.join(dataDir, 'endpoints.json');
+    const backupPath = `${endpointPath}.bak`;
+    await writeEndpointsConfig(dataDir, baseEndpoints());
+    if (process.platform !== 'win32') {
+      fs.chmodSync(endpointPath, 0o644);
+      fs.writeFileSync(backupPath, '{}', { mode: 0o644 });
+    }
+    await updateSource(dataDir, 'src-a', { label: 'Private endpoint' });
+    expect(readJson(dataDir, 'endpoints.json.bak')).toEqual(baseEndpoints());
+    if (process.platform !== 'win32') {
+      expect(fs.statSync(endpointPath).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(backupPath).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  it.each(['openai', 'anthropic', 'gemini', 'ollama'])('bounds %s discovery and disables redirects', async (protocol) => {
+    const dataDir = makeDataDir();
+    await createSource(dataDir, { id: 'src-a', protocol, baseUrl: 'https://api.example.com/v1' });
+    const cancel = vi.fn();
+    const oversized = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(4 * 1024 * 1024 + 1));
+      },
+      cancel,
+    });
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(oversized));
+    await expect(previewSourceModels(dataDir, 'src-a', { fetchImpl })).rejects.toMatchObject({ status: 502 });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(fetchImpl.mock.calls[0][1]).toMatchObject({ redirect: 'error' });
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('redacts configured authentication values from discovery errors', async () => {
+    const dataDir = makeDataDir();
+    const credentials = ['sampleaccessvalue', 'zbq53', 'samplepasswordvalue'];
+    await writeEndpointsConfig(dataDir, baseEndpoints({ endpoints: [{
+      id: 'src-a', protocol: 'gemini', baseUrl: `https://sampleuser:${credentials[2]}@api.example.com/v1`,
+      accessToken: credentials[0], headers: { 'x-goog-api-key': credentials[1] },
+    }] }));
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(new Error(`Transport failure ${credentials.join(', ')}`));
+    const error = await captureStoreError(previewSourceModels(dataDir, 'src-a', { fetchImpl }));
+    expect(error.status).toBe(502);
+    expect(error.message).toContain('Transport failure');
+    for (const credential of credentials) expect(error.message).not.toContain(credential);
   });
 
   it('renames a source atomically across catalog/overrides/roles/embedProfiles/ignoredUids', async () => {

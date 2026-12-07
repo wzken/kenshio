@@ -1,19 +1,42 @@
 import { SECRET_PLACEHOLDER } from '../../../plugin-kit.ts';
+import { isSensitiveHeaderName } from '../redaction.ts';
 import { fail, has, plain, type Obj } from './shared.ts';
 
 export const MASKED_API_KEY = SECRET_PLACEHOLDER;
 export const MASKED_SECRET = SECRET_PLACEHOLDER;
+export { isSensitiveHeaderName };
 
-export function isSensitiveHeaderName(name: string): boolean {
-  const lower = name.trim().toLowerCase();
-  return (
-    lower === 'authorization' ||
-    lower === 'cookie' ||
-    lower === 'proxy-authorization' ||
-    lower === 'x-api-key' ||
-    lower.includes('token') ||
-    lower.includes('secret')
-  );
+const URL_USERINFO_SENTINEL = encodeURIComponent(MASKED_SECRET);
+
+export function maskBaseUrlForView(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  if (URL.canParse(raw)) {
+    const url = new URL(raw);
+    if (!url.username && !url.password) return raw;
+    url.username = URL_USERINFO_SENTINEL;
+    url.password = '';
+    return url.href;
+  }
+  return '';
+}
+
+export function mergeBaseUrlSentinel(incoming: string, previous: unknown): string {
+  if (!URL.canParse(incoming)) return incoming;
+  const url = new URL(incoming);
+  if (url.username !== URL_USERINFO_SENTINEL && url.password !== URL_USERINFO_SENTINEL) return incoming;
+  // A round trip may preserve userinfo only on the exact saved URL.
+  if (typeof previous !== 'string' || !URL.canParse(previous)) {
+    fail(400, 'Invalid source: masked baseUrl credentials require the matching saved URL');
+  }
+  const savedUrl = new URL(previous);
+  if (
+    savedUrl.username === URL_USERINFO_SENTINEL ||
+    savedUrl.password === URL_USERINFO_SENTINEL ||
+    url.href !== maskBaseUrlForView(previous)
+  ) {
+    fail(400, 'Invalid source: masked baseUrl credentials require the matching saved URL');
+  }
+  return previous;
 }
 
 export function maskHeadersForView(headers: Record<string, string>): Record<string, string> {
@@ -73,7 +96,10 @@ export function maskEndpointsPayloadForView(payload: unknown): unknown {
     endpoints: payload.endpoints.map((endpoint) => {
       if (!plain(endpoint)) return endpoint;
       const next: Obj = { ...endpoint };
-      if (typeof next.apiKey === 'string' && next.apiKey) next.apiKey = MASKED_SECRET;
+      for (const field of ['apiKey', 'accessToken'] as const) {
+        if (typeof next[field] === 'string' && next[field]) next[field] = MASKED_SECRET;
+      }
+      if (has(next, 'baseUrl')) next.baseUrl = maskBaseUrlForView(next.baseUrl);
       if (plain(next.headers)) {
         const headers: Obj = {};
         for (const [name, value] of Object.entries(next.headers)) {
@@ -100,13 +126,13 @@ export function mergeEndpointSecretsForWrite(
   return incoming.map((raw) => {
     const previous = typeof raw.id === 'string' ? previousById.get(raw.id) : undefined;
     const next: Obj = { ...raw };
-    if (next.apiKey === MASKED_SECRET) {
-      if (previous && typeof previous.apiKey === 'string' && previous.apiKey) {
-        next.apiKey = previous.apiKey;
-      } else {
-        delete next.apiKey;
-      }
+    for (const field of ['apiKey', 'accessToken'] as const) {
+      if (next[field] !== MASKED_SECRET) continue;
+      const saved = previous?.[field];
+      if (typeof saved === 'string' && saved && saved !== MASKED_SECRET) next[field] = saved;
+      else delete next[field];
     }
+    if (typeof next.baseUrl === 'string') next.baseUrl = mergeBaseUrlSentinel(next.baseUrl, previous?.baseUrl);
     if (plain(next.headers)) {
       const previousHeaders = previous && plain(previous.headers) ? previous.headers : undefined;
       const headers: Obj = {};

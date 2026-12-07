@@ -14,6 +14,16 @@ describe('operational log export and host diagnostics', () => {
     while (cleanups.length) await cleanups.pop()!();
   });
 
+  async function loginForLogs(baseUrl: string): Promise<string> {
+    const login = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'export-pass' }),
+    });
+    expect(login.status).toBe(200);
+    return ((await login.json()) as { token: string }).token;
+  }
+
   async function start(config: { authDisabled?: boolean } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-log-export-'));
     const dataDir = path.join(root, 'data');
@@ -40,16 +50,7 @@ describe('operational log export and host diagnostics', () => {
       },
     });
     const baseUrl = `http://127.0.0.1:${port}`;
-    let token = '';
-    if (!config.authDisabled) {
-      const login = await fetch(`${baseUrl}/api/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ password: 'export-pass' }),
-      });
-      expect(login.status).toBe(200);
-      token = ((await login.json()) as { token: string }).token;
-    }
+    const token = config.authDisabled ? '' : await loginForLogs(baseUrl);
     return { ctx, root, dataDir, baseUrl, token };
   }
 
@@ -161,12 +162,14 @@ describe('operational log export and host diagnostics', () => {
       dataDir,
       host: '127.0.0.1',
       port: 0,
-      authDisabled: true,
+      password: 'export-pass',
       onListening: (value) => { port = value; },
     });
     const webui = second.get('webui') as WebuiService;
     expect(webui).toBeTruthy();
-    const res = await fetch(`http://127.0.0.1:${port}/api/logs`);
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const token = await loginForLogs(baseUrl);
+    const res = await fetch(`${baseUrl}/api/logs`, { headers: { 'X-Kenshio-Token': token } });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { logs: Array<{ message: string; plugin?: string }> };
     expect(body.logs).toContainEqual(expect.objectContaining({

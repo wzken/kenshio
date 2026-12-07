@@ -6,7 +6,9 @@ import {
   applySystemSettingsPatch,
   DEFAULT_SYSTEM_SETTINGS,
   hashPassword,
+  loadSystemSettings,
   readSystemSettings,
+  saveSystemSettings,
   verifyPasswordHash,
 } from '../src/runtime/system-settings.ts';
 
@@ -55,6 +57,22 @@ describe('system settings proxy configuration', () => {
   const dirs: string[] = [];
   afterEach(() => {
     for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('distinguishes missing settings from invalid or unreadable settings', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-settings-'));
+    dirs.push(dir);
+    const file = path.join(dir, 'system.json');
+    expect(loadSystemSettings(dir)).toEqual({ kind: 'missing' });
+    for (const contents of ['null', '[]', '{"webuiPasswordHash":3}', '{broken']) {
+      fs.writeFileSync(file, contents);
+      expect(loadSystemSettings(dir).kind).toBe('unavailable');
+      expect(() => saveSystemSettings(dir, DEFAULT_SYSTEM_SETTINGS)).toThrow('Cannot replace unreadable or invalid system.json');
+      expect(fs.readFileSync(file, 'utf8')).toBe(contents);
+    }
+    fs.unlinkSync(file);
+    fs.mkdirSync(file);
+    expect(loadSystemSettings(dir).kind).toBe('unavailable');
   });
 
   it('defaults proxy fields and ignores unrelated legacy system.json fields', () => {

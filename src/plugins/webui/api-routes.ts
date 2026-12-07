@@ -75,7 +75,7 @@ export async function handleApiRequest(
   // --- System Status ---
   if (pathname === '/api/status' && method === 'GET') {
     const lifecycle = api.ownerCtx.get('lifecycle');
-    const pages = [...api.pages.values()].map((p) => ({
+    const pages = api.auth.isAuthDisabled ? [] : [...api.pages.values()].map((p) => ({
       pluginName: p.pluginName,
       title: p.title,
       group: p.group ?? 'extension',
@@ -89,7 +89,7 @@ export async function handleApiRequest(
       nodeVersion: process.version,
       uptimeSec: Math.floor(process.uptime()),
       pages,
-      routeOwners: [...new Set(api.routes.map((route) => route.plugin))],
+      routeOwners: api.auth.isAuthDisabled ? [] : [...new Set(api.routes.map((route) => route.plugin))],
     });
     return;
   }

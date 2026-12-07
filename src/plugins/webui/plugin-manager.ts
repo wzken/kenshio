@@ -4,7 +4,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { Context, Service, type PluginConfigSchema, type PluginManagerService } from '../../contracts.ts';
 import { isSchemaFieldValueValid, writeJsonAtomic } from '../../plugin-kit.ts';
 import { redactLogText } from '../logging/index.ts';
-import { readSystemSettings } from '../../runtime/system-settings.ts';
 import { cleanupLegacyCopyDirs } from './plugin-cleanup.ts';
 import {
   createPluginSnapshot,
@@ -499,10 +498,6 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         ...structuredClone(resolvedConfig),
         __rootDir: this.rootDir,
         __dataDir: this.dataDir,
-        __systemSettings: (() => {
-          const settings = readSystemSettings(this.dataDir);
-          return { httpProxy: settings.httpProxy, noProxy: settings.noProxy };
-        })(),
       };
 
       const pending = this.ownerCtx.plugin(normalized, runtimeConfig);

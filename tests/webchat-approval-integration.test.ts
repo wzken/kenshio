@@ -49,7 +49,7 @@ it('authorizes a waiting WebChat turn through the authenticated route in the sam
     const [{ requestId }] = h.ctx.approval.listPending();
     expect((await send(`/approve ${requestId}`, false)).status).toBe(401);
 
-    fs.writeFileSync(adminsPath, '[]');
+    fs.writeFileSync(adminsPath, JSON.stringify([{ ...admin, platform: 'onebot' }]));
     const denied = await send(`/approve ${requestId}`);
     expect(await denied.json()).toMatchObject({ ok: true, replies: [{ text: expect.stringContaining('管理员') }] });
     expect(h.ctx.approval.listPending().map((item) => item.requestId)).toEqual([requestId]);

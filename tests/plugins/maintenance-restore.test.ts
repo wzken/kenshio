@@ -619,7 +619,7 @@ describe('P5.3 maintenance signed atomic restore', () => {
     });
     expect(disabledWrite.status).toBe(403);
     expect((await disabledWrite.json()) as { error: string }).toEqual({
-      error: '当前处于无鉴权模式，已禁止写操作',
+      error: '当前处于无鉴权模式，仅允许查询状态',
     });
   });
 });

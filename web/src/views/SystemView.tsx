@@ -29,6 +29,7 @@ import {
   Textarea,
 } from '../components/ui/coss';
 import { api, cn, errorCopy, formatUptime, setAuthToken } from '../lib/utils';
+import { SECRET_PLACEHOLDER } from '../lib/secret-placeholder';
 import { AppearancePanel } from './AppearancePanel';
 import { SecurityMaintenancePanel } from './SecurityMaintenancePanel';
 import type { TextureMode } from '../lib/palettes';
@@ -108,7 +109,7 @@ export function SystemView({
   onReload,
   showToast,
   subTab,
-  paletteId = 'low-tide',
+  paletteId = 'graphite',
   theme = 'light',
   textureMode = 'subtle',
   onSelectPalette,
@@ -175,7 +176,7 @@ export function SystemView({
       return;
     }
     const proxy = draft.httpProxy.trim();
-    if (proxy) {
+    if (proxy && proxy !== SECRET_PLACEHOLDER) {
       try {
         const url = new URL(proxy);
         if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('proxy protocol');
@@ -451,13 +452,17 @@ export function SystemView({
             <label className="text-[13px] font-medium text-[var(--coss-text)]" title="配置键：httpProxy">
               HTTP 代理
             </label>
-            <Input
+            <PasswordInput
               inputSize="sm"
-              value={draft.httpProxy}
+              aria-label="HTTP 代理"
+              value={draft.httpProxy === SECRET_PLACEHOLDER ? '' : draft.httpProxy}
               onChange={(e) => updateDraft('httpProxy', e.target.value)}
-              placeholder="例如 http://127.0.0.1:7890（留空直连）"
+              placeholder={draft.httpProxy === SECRET_PLACEHOLDER ? '已设置，输入新地址可替换' : '例如 http://127.0.0.1:7890'}
               className="font-mono"
             />
+            {draft.httpProxy && (
+              <Button type="button" variant="ghost" size="sm" onClick={() => updateDraft('httpProxy', '')}>清除代理</Button>
+            )}
             <p className="text-[12px] text-[var(--coss-muted)]">
               仅支持 http:// 或 https://（不支持 SOCKS）；模型请求与联网搜索共用，保存后立即应用
             </p>

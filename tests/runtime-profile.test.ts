@@ -19,6 +19,16 @@ import * as userPluginLoader from '../src/plugins/user-plugin-loader.ts';
 import { createFakeLlm, groupEvent } from './engine/live-harness.ts';
 
 const cleanups: (() => void | Promise<void>)[] = [];
+const STUDIO_PASSWORD = 'runtime-profile-test';
+
+async function studioHeaders(base: string): Promise<HeadersInit> {
+  const login = await fetch(`${base}/api/auth/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: STUDIO_PASSWORD }),
+  });
+  expect(login.status).toBe(200);
+  const { token } = await login.json() as { token: string };
+  return { 'X-Kenshio-Token': token };
+}
 
 function createRoot(): string {
   const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'kenshio-runtime-profile-'));
@@ -30,7 +40,7 @@ function createRoot(): string {
 }
 
 async function boot(rootDir: string, options: KernelOptions = {}): Promise<Context> {
-  const ctx = await createKernel({ rootDir, safeMode: true, registerSignalHandlers: false, webuiListen: false, ...options });
+  const ctx = await createKernel({ rootDir, safeMode: true, registerSignalHandlers: false, webuiListen: false, webuiPassword: STUDIO_PASSWORD, ...options });
   cleanups.push(() => ctx.root.fiber.dispose());
   return ctx;
 }
@@ -42,7 +52,7 @@ function profileFor(rootDir: string, webuiConfig: WebuiPluginConfig = {}): reado
     timezone: 'UTC',
     enableProactive: false,
     cacheMaxMb: () => 512,
-    webuiConfig: { rootDir, dataDir, listen: false, ...webuiConfig },
+    webuiConfig: { rootDir, dataDir, listen: false, password: STUDIO_PASSWORD, ...webuiConfig },
   });
 }
 
@@ -85,7 +95,7 @@ describe('runtime capability profiles', () => {
   it('starts default runtime services and registers the media Studio routes', async () => {
     const listening = Promise.withResolvers<number>();
     const ctx = await boot(createRoot(), {
-      webuiListen: true, webuiPort: 0, webuiAuthDisabled: true, onWebuiListening: listening.resolve,
+      webuiListen: true, webuiPort: 0, onWebuiListening: listening.resolve,
     });
     for (const service of ['webui', 'pluginManager', 'platform', 'media', 'governance', 'graph', 'actor', 'effects', 'ingress', 'jobs', 'feedback', 'proactive', 'adapterLifecycle'] as const) {
       expect(ctx.get(service), service).toBeDefined();
@@ -95,9 +105,10 @@ describe('runtime capability profiles', () => {
       status: 'running',
     });
     const baseUrl = `http://127.0.0.1:${await listening.promise}`;
-    const response = await fetch(`${baseUrl}/api/media/assets`);
+    const headers = await studioHeaders(baseUrl);
+    const response = await fetch(`${baseUrl}/api/media/assets`, { headers });
     expect(response.status, await response.text()).toBe(200);
-    const status = await fetch(`${baseUrl}/api/status`);
+    const status = await fetch(`${baseUrl}/api/status`, { headers });
     expect(await status.json()).toMatchObject({
       pages: expect.arrayContaining([expect.objectContaining({ pluginName: 'media-studio', view: 'media' })]),
       routeOwners: expect.arrayContaining(['media-studio']),
@@ -185,15 +196,17 @@ describe('runtime capability profiles', () => {
     const listening = Promise.withResolvers<number>();
     const ctx = await boot(root, {
       foundationProfile,
-      webuiListen: true, webuiPort: 0, webuiAuthDisabled: true, onWebuiListening: listening.resolve,
+      webuiListen: true, webuiPort: 0, onWebuiListening: listening.resolve,
     });
-    const endpoint = `http://127.0.0.1:${await listening.promise}${route.path}`;
-    const response = await fetch(endpoint);
+    const base = `http://127.0.0.1:${await listening.promise}`;
+    const endpoint = `${base}${route.path}`;
+    const headers = await studioHeaders(base);
+    const response = await fetch(endpoint, { headers });
     expect(response.status).toBe(declaresRoute ? 200 : 404);
     if (declaresRoute) expect(await response.json()).toEqual({ replacement: true });
     const [fiber] = ctx.registry.get(plugin)!.fibers;
     await fiber!.dispose();
-    expect((await fetch(endpoint)).status).toBe(404);
+    expect((await fetch(endpoint, { headers })).status).toBe(404);
   });
 
   it('rejects duplicate Studio route declarations before Runtime starts', async () => {
@@ -225,12 +238,13 @@ describe('runtime capability profiles', () => {
     const listening = Promise.withResolvers<number>();
     const runtimeProfile: readonly RuntimeProfileEntry[] = [
       ...profileFor(root, {
-        listen: true, host: '127.0.0.1', port: 0, authDisabled: true, onListening: listening.resolve,
+        listen: true, host: '127.0.0.1', port: 0, onListening: listening.resolve,
       }),
       { plugin: { name, schema, apply }, config: { threshold: 1 }, services: [], hotReload },
     ];
     const ctx = await boot(root, { runtimeProfile });
-    const response = await fetch(`http://127.0.0.1:${await listening.promise}/api/plugins`);
+    const base = `http://127.0.0.1:${await listening.promise}`;
+    const response = await fetch(`${base}/api/plugins`, { headers: await studioHeaders(base) });
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({
       plugins: expect.arrayContaining([expect.objectContaining({ id: name, isCore: true, schema })]),
@@ -330,7 +344,7 @@ describe('runtime capability profiles', () => {
     const omitted = ['proactive-runtime', 'maintenance-runtime', 'adapter-lifecycle', 'media-studio'];
     const listening = Promise.withResolvers<number>();
     const runtimeProfile = profileFor(root, {
-      listen: true, host: '127.0.0.1', port: 0, authDisabled: true, onListening: listening.resolve,
+      listen: true, host: '127.0.0.1', port: 0, onListening: listening.resolve,
     }).filter(({ plugin }) => !omitted.includes(plugin.name));
     const ctx = await boot(root, { runtimeProfile });
     expect([...ctx.registry.values()].map(({ name }) => name).filter((name) => name && omitted.includes(name))).toEqual([]);
@@ -338,10 +352,11 @@ describe('runtime capability profiles', () => {
       expect(ctx.get(service), service).toBeUndefined();
     }
     const base = `http://127.0.0.1:${await listening.promise}`;
+    const headers = await studioHeaders(base);
     for (const route of ['cognitive/proactive', 'cognitive/followups', 'media/assets']) {
-      expect((await fetch(`${base}/api/${route}?scopeKey=qq%3Agroup%3A100`)).status, route).toBe(404);
+      expect((await fetch(`${base}/api/${route}?scopeKey=qq%3Agroup%3A100`, { headers })).status, route).toBe(404);
     }
-    expect((await fetch(`${base}/api/cognitive/topology`)).status).toBe(200);
+    expect((await fetch(`${base}/api/cognitive/topology`, { headers })).status).toBe(200);
     const llm = createFakeLlm();
     llm.controller.reply = 'runtime profile fixture reply';
     vi.spyOn(ctx.llm, 'chat').mockImplementation(llm.service.chat);

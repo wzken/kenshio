@@ -15,6 +15,7 @@ import {
   type OpenAiChatCallOptions,
 } from './openai-driver.ts';
 import { endpointSecretValues } from './redaction.ts';
+import { fetchDiscoveryResponse, readDiscoveryJson } from './discovery-http.ts';
 import type { OpenAiWireMessage } from './sanitize.ts';
 
 type CacheControl = { type: 'ephemeral' };
@@ -456,9 +457,9 @@ export async function discoverAnthropicModels(
   endpoint: EndpointConfig, fetchImpl: typeof fetch, signal?: AbortSignal,
 ): Promise<ModelCatalogEntry[]> {
   const base = resolveAnthropicBase(endpoint.baseUrl);
-  const resp = await fetchImpl(`${base}/models`, { method: 'GET', headers: buildAnthropicHeaders(endpoint, false), signal });
+  const resp = await fetchDiscoveryResponse(fetchImpl, `${base}/models`, { method: 'GET', headers: buildAnthropicHeaders(endpoint, false), signal });
   if (!resp.ok) throw new Error(`Anthropic model discovery failed (${resp.status}) for endpoint "${endpoint.id}"`);
-  const json = (await resp.json()) as { data?: Array<Record<string, unknown>> };
+  const json = await readDiscoveryJson<{ data?: Array<Record<string, unknown>> }>(resp, signal);
   const entries: ModelCatalogEntry[] = [];
   for (const item of Array.isArray(json.data) ? json.data : []) {
     if (typeof item.id !== 'string' || !item.id.trim()) continue;

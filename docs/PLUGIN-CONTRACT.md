@@ -45,7 +45,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | ApprovalService | effectivePolicy | effectivePolicy(sessionId?: string): ApprovalPolicy; |
 | ApprovalService | setPolicy | setPolicy(sessionId: string, policy: ApprovalPolicy): void; |
 | ApprovalService | updateConfig | updateConfig(config: Record<string, unknown>): void; |
-| AuthService | isAdmin | isAdmin(event: UnifiedMessageEvent): boolean; |
+| AuthService | isAdmin | isAdmin(event: Pick<UnifiedMessageEvent, 'platform' \| 'senderId'>): boolean; |
 | GovernanceService | getRule | getRule(sessionId: string, chatType: ChatType): GovernanceRule \| undefined; |
 | GovernanceService | listRules | listRules(): GovernanceRule[]; |
 | GovernanceService | upsertRule | upsertRule(input: Record<string, unknown>): GovernanceRule; |

@@ -1,5 +1,12 @@
 import { splitModelUid, type EndpointProtocol } from '../catalog.ts';
-import { MASKED_SECRET, maskHeadersForView, mergeHeaderSentinels, stringRecord } from './secrets.ts';
+import {
+  MASKED_SECRET,
+  maskBaseUrlForView,
+  maskHeadersForView,
+  mergeBaseUrlSentinel,
+  mergeHeaderSentinels,
+  stringRecord,
+} from './secrets.ts';
 import {
   MAX_MODEL_UID_LENGTH,
   MAX_SOURCE_ID_LENGTH,
@@ -71,7 +78,7 @@ function validateBaseUrl(raw: unknown): string {
   try {
     parsed = new URL(baseUrl);
   } catch {
-    fail(400, `Invalid source: "baseUrl" is not a valid URL: ${baseUrl}`);
+    fail(400, 'Invalid source: "baseUrl" is not a valid URL');
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     fail(400, 'Invalid source: "baseUrl" must use http or https');
@@ -161,7 +168,7 @@ export function sourceView(raw: Obj, modelCount: number): ProviderSourceView {
   const view: ProviderSourceView = {
     id: typeof raw.id === 'string' ? raw.id : '',
     protocol: typeof raw.protocol === 'string' ? raw.protocol : '',
-    baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl : '',
+    baseUrl: maskBaseUrlForView(raw.baseUrl),
     apiKey: typeof raw.apiKey === 'string' && raw.apiKey ? MASKED_SECRET : '',
     enabled: raw.enabled !== false,
     modelCount,
@@ -200,6 +207,7 @@ export async function createSource(
     fail(400, `Invalid source: protocol "${input.protocol}" cannot be created by users`);
   }
   if (!input.baseUrl) fail(400, 'Invalid source: "baseUrl" is required');
+  const baseUrl = mergeBaseUrlSentinel(input.baseUrl, undefined);
   if (input.headers && Object.values(input.headers).includes(MASKED_SECRET)) {
     fail(
       400,
@@ -212,7 +220,7 @@ export async function createSource(
     const endpoint: Obj = {
       id: input.id!,
       protocol: input.protocol!,
-      baseUrl: input.baseUrl!,
+      baseUrl,
       enabled: input.enabled ?? true,
     };
     if (input.apiKey) endpoint.apiKey = input.apiKey;
@@ -345,7 +353,7 @@ export async function updateSource(
     const protocol = input.protocol ?? validateProtocol(existingProtocol);
     const nextId = input.id ?? sourceId;
     const nextSource: Obj = { ...existing, id: nextId, protocol };
-    if (input.baseUrl) nextSource.baseUrl = input.baseUrl;
+    if (input.baseUrl) nextSource.baseUrl = mergeBaseUrlSentinel(input.baseUrl, existing.baseUrl);
     if (!input.baseUrl && typeof existing.baseUrl !== 'string') {
       fail(400, 'Invalid source: "baseUrl" is required');
     }

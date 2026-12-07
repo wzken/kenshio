@@ -9,6 +9,7 @@ import {
   DEFAULT_SYSTEM_SETTINGS,
   getPublicSystemSettings,
   hashPassword,
+  loadSystemSettings,
   readSystemSettings,
   saveSystemSettings,
   verifyPasswordHash,
@@ -121,6 +122,7 @@ export class WebuiAuthManager {
   /** 会话文件损坏时置位：视为空会话并拒绝覆盖，避免把可恢复的坏文件清成空清单。 */
   private persistenceBlocked = false;
   private settings: SystemSettings;
+  private settingsBlocked = false;
   private generatedPassword?: string;
 
   constructor(opts: {
@@ -136,7 +138,12 @@ export class WebuiAuthManager {
     this.onSettingsChanged = opts.onSettingsChanged;
     this.sessionsPath = path.join(opts.dataDir, SESSION_STORE_FILE);
     this.totp = new TotpStateStore(path.join(opts.dataDir, 'plugin-data', 'ext-maintenance', 'security-totp.json'));
-    this.settings = readSystemSettings(this.dataDir);
+    const loaded = loadSystemSettings(this.dataDir);
+    this.settings = loaded.kind === 'loaded' ? loaded.settings : structuredClone(DEFAULT_SYSTEM_SETTINGS);
+    if (loaded.kind === 'unavailable') {
+      this.blockSettings();
+      return;
+    }
     this.loadSessions();
 
     const envPassword = opts.password ?? process.env.KENSHIO_WEBUI_PASSWORD;
@@ -144,17 +151,24 @@ export class WebuiAuthManager {
       this.settings.webuiPasswordHash = hashPassword(envPassword.trim());
     } else if (!this.authDisabled && !this.settings.webuiPasswordHash) {
       const generated = crypto.randomBytes(9).toString('base64url');
-      this.generatedPassword = generated;
-      this.settings.webuiPasswordHash = hashPassword(generated);
+      const settings = { ...this.settings, webuiPasswordHash: hashPassword(generated) };
       try {
-        saveSystemSettings(this.dataDir, this.settings);
+        saveSystemSettings(this.dataDir, settings);
       } catch {
-        // Non-fatal in read-only test scenarios
+        this.blockSettings();
+        return;
       }
+      this.settings = settings;
+      this.generatedPassword = generated;
       console.log(
         `[webui] Initial admin password generated (stored hashed in data/system.json): ${generated}`,
       );
     }
+  }
+
+  private blockSettings(): void {
+    this.settingsBlocked = true;
+    console.error('[webui] Unable to initialize authentication from data/system.json. Repair the settings file or its permissions and restart.');
   }
 
   /**
@@ -269,6 +283,7 @@ export class WebuiAuthManager {
   }
 
   updateSettings(patch: Record<string, unknown>): SystemSettings {
+    if (this.settingsBlocked) throw new Error('WebUI authentication settings unavailable');
     const { next, passwordChanged } = applySystemSettingsPatch(this.settings, patch);
     if (passwordChanged) this.clearAll({ persist: true });
     saveSystemSettings(this.dataDir, next);
@@ -295,16 +310,15 @@ export class WebuiAuthManager {
    * 反向代理后以 `x-forwarded-proto` 为准（需开启 trustProxyHeaders）；直连看 socket 加密。
    */
   isHttpsRequest(req: http.IncomingMessage): boolean {
+    if ((req.socket as { encrypted?: boolean } | undefined)?.encrypted) return true;
     if (this.settings.trustProxyHeaders) {
       const proto = req.headers['x-forwarded-proto'];
-      const raw = Array.isArray(proto) ? proto[0] : proto;
-      if (typeof raw === 'string') {
-        const first = raw.split(',')[0]?.trim().toLowerCase();
-        if (first === 'https') return true;
-        if (first === 'http') return false;
+      const raw = Array.isArray(proto) ? proto.at(-1) : proto;
+      if (typeof raw === 'string' && raw.length <= MAX_FORWARDED_HEADER_CHARS) {
+        return raw.slice(raw.lastIndexOf(',') + 1).trim().toLowerCase() === 'https';
       }
     }
-    return Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+    return false;
   }
 
   buildSessionCookie(req: http.IncomingMessage, token: string): string {
@@ -419,6 +433,7 @@ export class WebuiAuthManager {
 
   async isAuthenticated(req: http.IncomingMessage): Promise<boolean> {
     if (this.authDisabled) return true;
+    if (this.settingsBlocked) return false;
     const token = this.extractSessionToken(req);
     if (!token) return false;
     const tokenHash = hashToken(token);
@@ -436,10 +451,8 @@ export class WebuiAuthManager {
     req: http.IncomingMessage,
     password: string,
   ): Promise<{ ok: true; token: string; expiresAt: number } | { ok: false; status: number; error: string }> {
-    if (this.authDisabled) {
-      const token = this.createSession();
-      return { ok: true, token: token.token, expiresAt: token.expiresAt };
-    }
+    if (this.authDisabled) return { ok: false, status: 403, error: '当前处于无鉴权模式，仅允许查询状态' };
+    if (this.settingsBlocked) return { ok: false, status: 503, error: '登录设置不可用，请修复系统配置并重启' };
 
     const ip = this.getClientIp(req);
     const now = Date.now();

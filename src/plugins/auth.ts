@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AuthService, Context, UnifiedMessageEvent } from '../contracts.ts';
+import type { AuthService, Context } from '../contracts.ts';
 
 export interface AdminEntry {
   platform: string;
@@ -60,7 +60,7 @@ export function apply(ctx: Context, config: AuthPluginConfig = {}) {
   }
 
   const service: AuthService = {
-    isAdmin(event: UnifiedMessageEvent): boolean {
+    isAdmin(event): boolean {
       // Strictly check Bot admin whitelist (`data/admins.json`).
       // Group roles (`event.senderRole`: 'owner' | 'admin') NEVER grant Bot admin privilege.
       if (!event || typeof event.platform !== 'string' || typeof event.senderId !== 'string') {

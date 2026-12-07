@@ -8,7 +8,9 @@
 
 主控制台源码位于 `web/`（React 19 + Vite 7 + Tailwind v4 + **coss ui** `@base-ui/react`，经 `npm run build:ui` 构建输出至 `public/`，运行态纯静态托管零构建开销），`web/vite.config.ts` 保持将全部 `node_modules` 打入**单一 `vendor` chunk** 策略以防止 Rollup 循环依赖 TDZ 白屏。
 
-浏览器请求头使用 `X-Kenshio-Token`（后端 `auth-session.ts` 同时兼容 `X-Kenshio-Token`、`Authorization: Bearer` 与 `SameSite=Lax` `kenshio_session` Cookie）。所有 `/api/*` 先经 `webui/index.ts` 的单一 Carrier：规范化并解码路径 → Host 权威白名单（loopback / 绑定地址 / `KENSHIO_WEBUI_TRUSTED_HOSTS`）→ 拒绝 `Sec-Fetch-Site: cross-site` 与 `Origin: null` → 校验 Origin/Host → 会话鉴权 → `authDisabled` 全写只读门禁；非上传白名单写请求还必须是 `application/json`。
+浏览器请求头使用 `X-Kenshio-Token`（后端 `auth-session.ts` 同时兼容 `X-Kenshio-Token`、`Authorization: Bearer` 与 `SameSite=Lax` `kenshio_session` Cookie）。所有 `/api/*` 先经 `webui/index.ts` 的单一 Carrier。Carrier 依次规范化路径、校验 Host 与 Origin、拦截跨站请求，再根据运行模式应用会话鉴权或无鉴权白名单。无鉴权模式仅允许 `GET /api/auth/status` 和 `GET /api/status`，状态响应隐藏扩展页和路由归属。非上传白名单写请求必须是 `application/json`。
+
+WebUI 启动时区分 `data/system.json` 缺失与读取或验证失败。缺失可以初始化默认设置和管理员密码，失败会锁定鉴权并保留原始文件，直到管理员修复后重启。启用的 TOTP 状态必须有有效密钥。登录验证在颁发会话前持久化已用时间步，即使重启也只接受更新的时间步。对应回归测试位于 `tests/system-settings.test.ts`、`tests/webui-auth-session.test.ts`、`tests/webui-authdisabled-v2110.test.ts` 和 `tests/plugins/webui-totp-state.test.ts`。
 
 - **v2 新增懒加载一级 Studio 工作台**：
   1. **认知中心 `CognitiveView`（`/api/cognitive/*` 15 条路由，0 僵尸）**：
@@ -16,7 +18,7 @@
      - **`WorkingMemoryLens`**（纯 SVG + Tailwind）：可视化编辑 `core_blocks`、用四段堆叠面积图展示 4 段工作记忆 Token 与真实 `cached_tokens` 命中趋势（自动过滤 `outcome='replayed'`）、半环仪表显示最近一轮缓存命中率、5 路 Recall 隐私墙沙盒调试漏斗与原生主动配置/跟进队列；已移除 `echarts`，图表随容器自适应且无 0×0 初始化问题。
      - **`FlowLens`**（`@xyflow/react` + `dist/style.css`）：直连 `ExplicitStateGraph` 8 节点真实拓扑渲染有向执行图，点开历史 `turn_traces` 高亮路径并支持原地零污染 **Fork & Replay** 分叉干跑。
   2. **媒体与表情包面板 `MediaVaultView`（`/api/media/*` 11 条路由，0 僵尸）**：
-     - 按「全部媒体 / 表情包库 / 待审核」筛选与语义检索，鉴权 fetch Blob（校验 64 位 hex，带 `X-Content-Type-Options: nosniff` + `Content-Security-Policy: sandbox`）经 `URL.createObjectURL` 预览并在卸载时 `revokeObjectURL`；支持角色切换、审核通过/拒绝、冷 `ephemeral` 清理与 ZIP 导出/流式导入（64MB 上限、`try/finally` 清理临时文件、256MB/2000 条目压缩炸弹防护）。
+     - 按「全部媒体 / 表情包库 / 待审核」筛选与语义检索，鉴权 fetch Blob（校验 64 位 hex，带 `X-Content-Type-Options: nosniff` + `Content-Security-Policy: sandbox`）经 `URL.createObjectURL` 预览并在卸载时 `revokeObjectURL`。支持角色切换、审核、冷 `ephemeral` 清理及 ZIP 导出和流式导入。导入默认限制上传和解压预算各 64 MiB、清单 1 MiB、媒体条目 500 个以及单个媒体 32 MiB，通用文件上限为 20 MiB。写入前校验内容格式、哈希及作用域可见性。
      - 同一 `sha256` 可在不同 `(scope_key, visibility)` 下拥有独立 caption/OCR/审核/角色元数据；单条编辑、审核、角色切换、重新打标与批量操作必须携带目标 `scopeKey`，「全部范围」视图禁止批量写操作，避免误改其他群或私聊记录。
 - **7 + 1 一级导航（`web/src/navigation.ts`）**：总览（`overview`：运行总览 + 待审批）、聊天（`chat`，原 `ext-webchat` 提拔为一级入口）、配置中心（`config`：AI 与流水线 / 平台与消息 / 访问与限流 / 会话规则 / 源码配置）、模型与路由（`models`：提供商 / 任务路由 / 向量引擎 / 模型库）、认知与媒体（`cognitive`：Space / WM / Flow / 媒体）、插件与能力（`extensions`：已装插件 / 指令与工具 / MCP 与技能）、数据与日志（`observability`：统计与缓存 / 实时日志 / 链路追踪），以及固定左下角的系统设置（`system`：常规与网络 / 安全与 2FA / 备份与诊断 / 本地存储）。二级 Tab 由 `WORKSPACE_SUB_TABS` 驱动；声明了内置 `view` 的插件直接渲染 React 视图，其余插件才回退到受限沙箱 iframe。
 - **沉浸式聊天侧栏**：`activeRoute.nav === 'chat'` 时桌面端侧边栏收窄为 `lg:w-14` 图标细栏（文字淡出、保留「展开导航」按钮），把横向空间让给聊天与文件下载区；移动端仍是可滑出的完整抽屉。

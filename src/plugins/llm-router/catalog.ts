@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { EmbedProfile, ModelCallParams, ModelTaskRole } from '../../contracts.ts';
+import { fetchDiscoveryResponse, readDiscoveryJson } from './discovery-http.ts';
 
 export type EndpointProtocol = 'openai' | 'gemini' | 'anthropic' | 'ollama' | 'builtin';
 
@@ -595,15 +596,15 @@ export async function discoverOpenAiModels(
     headers.Authorization = `Bearer ${endpoint.apiKey}`;
   }
 
-  let resp = await fetchImpl(`${base}/models`, { method: 'GET', headers, signal });
+  let resp = await fetchDiscoveryResponse(fetchImpl, `${base}/models`, { method: 'GET', headers, signal });
   // 部分自建网关把 OpenAI 兼容接口挂在 /v1 下，而用户只填了根地址。
   if (resp.status === 404 && !/\/v1(?:\/|$)/i.test(base)) {
-    resp = await fetchImpl(`${base}/v1/models`, { method: 'GET', headers, signal });
+    resp = await fetchDiscoveryResponse(fetchImpl, `${base}/v1/models`, { method: 'GET', headers, signal });
   }
   if (!resp.ok) {
     throw new Error(`Model discovery failed (${resp.status}) for endpoint "${endpoint.id}"`);
   }
-  const json = (await resp.json().catch(() => undefined)) as unknown;
+  const json = await readDiscoveryJson<unknown>(resp, signal);
   const entries: ModelCatalogEntry[] = [];
   for (const item of extractModelItems(json)) {
     if (typeof item.id === 'string' && item.id.trim()) {

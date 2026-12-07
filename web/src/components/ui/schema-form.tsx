@@ -1,13 +1,11 @@
 import * as React from 'react';
 import { RotateCw, X } from 'lucide-react';
 import { api, cn } from '../../lib/utils';
+import { SECRET_PLACEHOLDER } from '../../lib/secret-placeholder';
 import type { ModelsPayload, PluginConfigSchema, SchemaField } from '../../types';
 import { Button, Input, PasswordInput, Slider, Switch, Textarea, TooltipHint } from './primitives';
 import { Select } from './select';
 import { ModelPicker } from './model-picker';
-
-// 后端 GET 用哨兵替代 secret 明文，前端展示为“已设置”空输入，回传哨兵即保持原值
-const SECRET_PLACEHOLDER = '__KENSHIO_KEEP__';
 
 function StringListField({ value, label, onChange }: {
   value: unknown;

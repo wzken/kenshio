@@ -72,35 +72,10 @@ const STATIC_MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
 };
 
-const AUTH_DISABLED_SENSITIVE_READS: readonly RegExp[] = [
-  /^\/api\/adapters\/telegram\/status$/,
-  /^\/api\/approvals$/,
-  /^\/api\/ext\/ext-maintenance\/backups\/[^/]+$/,
-  /^\/api\/ext\/ext-maintenance\/diagnostics$/,
-  /^\/api\/ext\/ext-knowledge-base\/(?:test-)?search$/,
-  /^\/api\/ext\/ext-persona-evolve\/personas$/,
-  /^\/api\/ext\/ext-subagent\/background$/,
-  /^\/api\/ext\/ext-tts\/voices(?:\/[^/]+\/sample)?$/,
-  /^\/api\/ext\/ext-webchat\/(?:file|sessions|stream\/[^/]+)$/,
-  /^\/api\/media\/export$/,
-  /^\/api\/logs\/export$/,
-];
-
-const AUTH_DISABLED_WRITE_ERROR = '当前处于无鉴权模式，已禁止写操作';
-const AUTH_DISABLED_READ_ERROR = '当前处于无鉴权模式，已禁止访问高敏感接口';
+const AUTH_DISABLED_READS = new Set(['/api/auth/status', '/api/status']);
 
 interface RecentLogReader {
   readRecentLogs(limit: number): RecentLogEntry[];
-}
-
-function authDisabledRejection(method: string, pathname: string): string | undefined {
-  // For the deny check only, also recognize sensitive paths with encoded separators.
-  const policyPath = pathname.replace(/%2f|%5c/gi, '/').replace(/\/{2,}/g, '/').replace(/\/$/, '');
-  if (AUTH_DISABLED_SENSITIVE_READS.some((pattern) => pattern.test(pathname) || pattern.test(policyPath))) {
-    return AUTH_DISABLED_READ_ERROR;
-  }
-  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return undefined;
-  return AUTH_DISABLED_WRITE_ERROR;
 }
 
 function isPublicApiRoute(method: string, pathname: string): boolean {
@@ -523,18 +498,16 @@ class WebuiServiceImpl extends Service implements WebuiService {
       }
       if (!enforceExtPluginScopeHeader(req, res, pathname)) return;
 
-      if (!isPublicApiRoute(method, pathname)) {
+      if (apiCtx.auth.isAuthDisabled) {
+        if (method !== 'GET' || !AUTH_DISABLED_READS.has(pathname)) {
+          sendJson(res, 403, { error: '当前处于无鉴权模式，仅允许查询状态' });
+          return;
+        }
+      } else if (!isPublicApiRoute(method, pathname)) {
         const authenticated = await apiCtx.auth.isAuthenticated(req);
         if (!authenticated) {
           sendJson(res, 401, { error: 'Unauthorized' });
           return;
-        }
-        if (apiCtx.auth.isAuthDisabled) {
-          const rejection = authDisabledRejection(method, pathname);
-          if (rejection) {
-            sendJson(res, 403, { error: rejection });
-            return;
-          }
         }
       }
 

@@ -7,6 +7,7 @@ import {
   type ModelOverrideEntry,
 } from '../catalog.ts';
 import { validateModelUid } from './sources.ts';
+import { maskBaseUrlForView } from './secrets.ts';
 import {
   CAPABILITY_KEYS,
   callParams,
@@ -65,7 +66,7 @@ export function buildProviderView(
     sourceId: typeof entry.endpointId === 'string' ? entry.endpointId : (parts?.endpointId ?? ''),
     model: typeof entry.modelId === 'string' ? entry.modelId : (parts?.modelId ?? ''),
     protocol: typeof source?.protocol === 'string' ? source.protocol : '',
-    baseUrl: typeof source?.baseUrl === 'string' ? source.baseUrl : '',
+    baseUrl: maskBaseUrlForView(source?.baseUrl),
     enable,
     sourceEnabled,
     effectiveEnabled: enable && sourceEnabled,

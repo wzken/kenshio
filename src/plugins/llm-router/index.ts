@@ -21,9 +21,7 @@ import {
   type PluginConfigSchema,
   type PluginLogger,
 } from '../../contracts.ts';
-import { discoverAnthropicModels } from './anthropic-driver.ts';
 import {
-  discoverOpenAiModels,
   inferModelCatalogEntry,
   mergeModelCallParams,
   normalizeCatalogMap,
@@ -46,9 +44,8 @@ import {
   type BuiltinEmbedderProvider,
 } from './embed.ts';
 import { isDecisionModel, callDecisionModel } from './decisions-driver.ts';
-import { discoverGeminiModels } from './gemini-driver.ts';
 import { buildJudgePrompt, parseJudgeResponse } from './judge.ts';
-import { discoverOllamaModels } from './ollama-driver.ts';
+import { discoverFromSource } from './models/discovery.ts';
 import { LLM_ERROR_CODES, LlmRequestError } from './openai-driver.ts';
 import { DEFAULT_ASR_TIMEOUT_MS, transcribeWithFallback } from './asr.ts';
 import {
@@ -341,18 +338,7 @@ export class LlmRouterService extends Service implements LlmService {
     this.syncConfigFromDisk();
     const endpoint = this.findEndpoint(endpointId);
     if (!endpoint) throw new Error(`Endpoint "${endpointId}" not found`);
-    let discovered: ModelCatalogEntry[];
-    if (endpoint.protocol === 'openai') {
-      discovered = await discoverOpenAiModels(endpoint, this.fetchImpl, signal);
-    } else if (endpoint.protocol === 'gemini') {
-      discovered = await discoverGeminiModels(endpoint, this.fetchImpl, signal);
-    } else if (endpoint.protocol === 'anthropic') {
-      discovered = await discoverAnthropicModels(endpoint, this.fetchImpl, signal);
-    } else if (endpoint.protocol === 'ollama') {
-      discovered = await discoverOllamaModels(endpoint, this.fetchImpl, signal);
-    } else {
-      throw new Error(`Protocol "${endpoint.protocol}" does not support model discovery`);
-    }
+    const discovered = await discoverFromSource(endpoint, { fetchImpl: this.fetchImpl, signal });
     const ignored = new Set(this.endpointsConfig.ignoredUids ?? []);
     const touched: ModelCatalogEntry[] = [];
     for (const entry of discovered) {

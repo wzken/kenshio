@@ -28,7 +28,7 @@ import {
 } from '#kenshio/sdk';
 
 export const name = 'ext-webchat';
-export const inject = { required: ['pipeline', 'webui'] };
+export const inject = { required: ['pipeline', 'webui'], optional: ['auth'] };
 
 export const schema: PluginConfigSchema = {
   title: '网页聊天测试台',
@@ -514,18 +514,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const messageDir = path.join(storeDir, 'messages');
   const ttsAudioRoot = path.join(path.resolve(dataRoot), 'cache', 'ext-tts');
   const mockUserId = String(config.mockUserId || 'web-admin');
-  let adminUids = new Set<string>();
-  try {
-    const admins = JSON.parse(fs.readFileSync(path.join(dataRoot, 'admins.json'), 'utf8')) as unknown;
-    if (Array.isArray(admins)) {
-      adminUids = new Set(admins
-        .filter((item): item is { uid: string } => Boolean(item && typeof item === 'object' && typeof (item as { uid?: unknown }).uid === 'string'))
-        .map((item) => item.uid));
-    }
-  } catch {
-    // 没有 admins.json 时 mockAsAdmin 一律降级为普通测试身份
-  }
-  const effectiveMockAdmin = Boolean(config.mockAsAdmin) && adminUids.has(mockUserId);
+  const isMockAdmin = () => Boolean(config.mockAsAdmin)
+    && ctx.get('auth')?.isAdmin({ platform: 'webchat', senderId: mockUserId }) === true;
 
   const resolveControlledTtsAudio = (rawPath: string): string | undefined => {
     const ext = path.extname(rawPath).toLowerCase();
@@ -774,7 +764,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     sessions.delete(sessionId);
     sessionIndex.delete(sessionId);
     try {
-      fs.writeFileSync(messageFile(sessionId), '');
+      fs.rmSync(messageFile(sessionId), { force: true });
     } catch {
       // 文件可能从未存在
     }
@@ -920,6 +910,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const offset = pageInt(req.query?.offset, 0, Number.MAX_SAFE_INTEGER);
     const query = String(req.query?.q ?? '');
     const page = listSessions(limit, offset, query);
+    const effectiveMockAdmin = isMockAdmin();
     const defaults = {
       defaultMode: config.defaultMode ?? 'private',
       mockGroupId: config.mockGroupId ?? 'webchat-test-group',
@@ -1214,6 +1205,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   ctx.webui.registerRoute(name, 'POST', '/send', async (req) => {
     const body = req.body ?? {};
     const chatType: 'private' | 'group' = body.chatType === 'group' ? 'group' : 'private';
+    const effectiveMockAdmin = isMockAdmin();
     const senderId = effectiveMockAdmin ? mockUserId : 'web-guest';
     const sessionId = String(body.sessionId || (chatType === 'group'
       ? `group:${body.groupId || config.mockGroupId || 'webchat-test-group'}`

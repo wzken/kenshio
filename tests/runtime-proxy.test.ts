@@ -231,13 +231,12 @@ describe('system proxy runtime wiring', () => {
         registerAction: () => () => {},
         registerAuthHook: () => () => {},
       } as never);
+      expect(configureSystemProxy({ httpProxy: `http://127.0.0.1:${proxy.port}`, noProxy: [] })).toBe(true);
       await ctx.plugin({
         name: researchPlugin.name,
         inject: ['pipeline', 'storage'],
         apply: researchPlugin.apply,
       } as never, {
-        httpProxy: `http://127.0.0.1:${proxy.port}`,
-        noProxy: [],
         deepseekEnabled: false,
         tavilyEnabled: true,
         tavilyApiKey: 'proxy-test-key',

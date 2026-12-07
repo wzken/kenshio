@@ -168,7 +168,7 @@ const SUB_TAB_COPY: Record<string, { title: string; description: string }> = {
   platforms: { title: '平台与接入', description: '保存连接策略后自动热更新；连接参数变化时平滑重连，无需整机重启' },
   access: { title: '访问与治理', description: '统一黑白名单、管理员豁免、审批策略与精细会话覆盖' },
   system: { title: '系统与存储', description: '运行设置、日志轮转、追踪容量、本地数据库与控制台监听' },
-  'raw-json': { title: '源码配置', description: '直接编辑系统、模型与全部插件的参数文件' },
+  'raw-json': { title: '源码配置', description: '直接编辑可用的系统和插件参数文件' },
 };
 
 /** 只在前端配置中心默认折叠的字段；后端 Schema 仍保持字段语义不变。 */

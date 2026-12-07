@@ -94,6 +94,18 @@ describe('L3 config center', () => {
     expect(visualEditors).toMatch(/maxAttempts:[\s\S]{0,160}advanced: true/);
   });
 
+  it('keeps the proxy placeholder in both settings editors and provides an explicit clear action', () => {
+    const systemView = readWeb('views/SystemView.tsx');
+    const visualEditors = readWeb('views/ConfigVisualEditors.tsx');
+    const schemaForm = readWeb('components/ui/schema-form.tsx');
+    expect(systemView).toContain("value={draft.httpProxy === SECRET_PLACEHOLDER ? '' : draft.httpProxy}");
+    expect(systemView).toContain('proxy !== SECRET_PLACEHOLDER');
+    expect(systemView).toContain("updateDraft('httpProxy', '')");
+    expect(visualEditors).toMatch(/label: 'HTTP 代理',\s+secret: true/);
+    expect(visualEditors).toContain("update({ ...value, httpProxy: '' })");
+    expect(schemaForm).toContain("val === SECRET_PLACEHOLDER ? ''");
+  });
+
   it('proves the plugin visual editor is synchronous and the parent owns all async guards', () => {
     const editor = readWeb('views/config-visual/PluginConfigsEditor.tsx');
     const configs = readWeb('views/ConfigsAndLogsView.tsx');

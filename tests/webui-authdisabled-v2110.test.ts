@@ -60,6 +60,7 @@ describe('AUTH-V2110 authDisabled 集中式 fail-closed', () => {
     ['ext-webchat', '/file'],
     ['ext-webchat', '/sessions'],
     ['ext-webchat', '/stream/private:session'],
+    ['future-extension', '/overview'],
   ];
 
   async function setup(opts: { authDisabled: boolean }) {
@@ -142,14 +143,25 @@ describe('AUTH-V2110 authDisabled 集中式 fail-closed', () => {
       const res = await fetch(`${baseUrl}/api/ext/${plugin}${subPath}`, { headers: headers() });
       expect(res.status, `GET ${plugin}${subPath}`).toBe(403);
     }
-    // 普通读接口保持开放（无鉴权模式本来就是只读）。
-    expect((await fetch(`${baseUrl}/api/status`)).status).toBe(200);
+    const status = await fetch(`${baseUrl}/api/status`);
+    expect(status.status).toBe(200);
+    expect(await status.json()).toMatchObject({ pages: [], routeOwners: [] });
+    const authStatus = await fetch(`${baseUrl}/api/auth/status`);
+    expect(authStatus.status).toBe(200);
+    expect(await authStatus.json()).toEqual({ authenticated: true, authDisabled: true });
   });
 
   it('V2110-AUTH-02: authDisabled=true 时 Studio 与主控制台写接口 403，敏感读同样拒绝', async () => {
     const { baseUrl, headers, dataDir } = await setup({ authDisabled: true });
     const adminBefore = fs.readFileSync(path.join(dataDir, 'admins.json'), 'utf8');
     const cases: Array<[string, string]> = [
+      ['POST', '/api/auth/login'],
+      ['POST', '/api/auth/logout'],
+      ['GET', '/api/logs'],
+      ['GET', '/api/logs/stream'],
+      ['GET', '/api/media/assets'],
+      ['GET', '/api/admins'],
+      ['GET', '/api/models/config'],
       ['PUT', '/api/admins'],
       ['PUT', '/api/system'],
       ['POST', '/api/system/restart'],

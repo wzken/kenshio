@@ -17,6 +17,7 @@ import {
   type OpenAiChatCallOptions,
 } from './openai-driver.ts';
 import { endpointSecretValues } from './redaction.ts';
+import { fetchDiscoveryResponse, readDiscoveryJson } from './discovery-http.ts';
 import type { OpenAiWireMessage } from './sanitize.ts';
 
 interface OllamaMessage {
@@ -350,9 +351,9 @@ export async function discoverOllamaModels(
   endpoint: EndpointConfig, fetchImpl: typeof fetch, signal?: AbortSignal,
 ): Promise<ModelCatalogEntry[]> {
   const base = resolveOllamaBase(endpoint.baseUrl);
-  const resp = await fetchImpl(`${base}/api/tags`, { method: 'GET', headers: buildOllamaHeaders(endpoint, false), signal });
+  const resp = await fetchDiscoveryResponse(fetchImpl, `${base}/api/tags`, { method: 'GET', headers: buildOllamaHeaders(endpoint, false), signal });
   if (!resp.ok) throw new Error(`Ollama model discovery failed (${resp.status}) for endpoint "${endpoint.id}"`);
-  const json = (await resp.json()) as { models?: Array<Record<string, unknown>> };
+  const json = await readDiscoveryJson<{ models?: Array<Record<string, unknown>> }>(resp, signal);
   const entries: ModelCatalogEntry[] = [];
 
   for (const item of Array.isArray(json.models) ? json.models : []) {
@@ -361,11 +362,14 @@ export async function discoverOllamaModels(
 
     let show: Record<string, unknown> | undefined;
     try {
-      const showResp = await fetchImpl(`${base}/api/show`, {
+      const showResp = await fetchDiscoveryResponse(fetchImpl, `${base}/api/show`, {
         method: 'POST', headers: buildOllamaHeaders(endpoint, true), body: JSON.stringify({ model: modelId }), signal,
       });
-      if (showResp.ok) show = (await showResp.json()) as Record<string, unknown>;
-    } catch { /* fallback to L2 inference */ }
+      if (showResp.ok) show = await readDiscoveryJson<Record<string, unknown>>(showResp, signal);
+    } catch {
+      signal?.throwIfAborted();
+      // Fall back to inferred metadata when the optional details are unavailable.
+    }
 
     const contextLength = show ? extractOllamaContextLength(show) : undefined;
     const maxOutputTokens = show ? extractOllamaMaxOutputTokens(show) : undefined;

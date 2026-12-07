@@ -22,6 +22,7 @@ import {
   type OpenAiChatCallOptions,
 } from './openai-driver.ts';
 import { endpointSecretValues } from './redaction.ts';
+import { fetchDiscoveryResponse, readDiscoveryJson } from './discovery-http.ts';
 import type { OpenAiWireMessage } from './sanitize.ts';
 
 export type GeminiPart =
@@ -442,9 +443,9 @@ export async function discoverGeminiModels(
 
   for (let page = 0; page < 5; page++) {
     const url = pageToken ? `${base}/models?pageToken=${encodeURIComponent(pageToken)}` : `${base}/models`;
-    const resp = await fetchImpl(url, { method: 'GET', headers, signal });
+    const resp = await fetchDiscoveryResponse(fetchImpl, url, { method: 'GET', headers, signal });
     if (!resp.ok) throw new Error(`Gemini model discovery failed (${resp.status}) for endpoint "${endpoint.id}"`);
-    const json = (await resp.json()) as { models?: Array<Record<string, unknown>>; nextPageToken?: string };
+    const json = await readDiscoveryJson<{ models?: Array<Record<string, unknown>>; nextPageToken?: string }>(resp, signal);
     for (const item of Array.isArray(json.models) ? json.models : []) {
       if (typeof item.name !== 'string' || !item.name.trim()) continue;
       const modelId = item.name.replace(/^models\//i, '').trim();

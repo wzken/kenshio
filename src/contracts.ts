@@ -1142,12 +1142,7 @@ export interface WebuiService {
   /**
    * WebUI 是否处于"鉴权已关闭"模式（`authDisabled=true`）。
    *
-   * 扩展插件用它在**写路由**入口做 fail-closed：无鉴权时任何人都能访问 `/api/ext/*`，
-   * 因此凡是会落盘/装代码/改配置的路由都必须直接 403。
-   *
-   * v2.1.10 起为**必需**成员：主分发器（`api-routes.ts`）在转发 `/api/ext/*`、
-   * `/api/cognitive/*`、`/api/media/*` 与主控制台写接口前统一按它拦截，
-   * 插件与 Studio 模块必须与内核同一口径，不允许再用"可选/缺失即放行"的模糊实现。
+   * 无鉴权时 Carrier 只开放状态 GET 路由，其他 API 请求统一返回 403。
    */
   isAuthDisabled(): boolean;
   registerRoute(
@@ -1191,7 +1186,7 @@ export interface PluginManagerService {
   patchConfigFields(idOrFile: string, patch: Record<string, unknown>, expected: Record<string, unknown>): Promise<{ reloaded: boolean; requiresRestart: boolean }>;
 }
 export interface AuthService {
-  isAdmin(event: UnifiedMessageEvent): boolean;
+  isAdmin(event: Pick<UnifiedMessageEvent, 'platform' | 'senderId'>): boolean;
 }
 
 export interface SandboxResponse {

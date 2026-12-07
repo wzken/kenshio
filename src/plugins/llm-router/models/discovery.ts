@@ -1,6 +1,5 @@
 import { discoverAnthropicModels } from '../anthropic-driver.ts';
 import {
-  ModelStoreError,
   discoverOpenAiModels,
   splitModelUid,
   type EndpointConfig,
@@ -8,7 +7,7 @@ import {
 } from '../catalog.ts';
 import { discoverGeminiModels } from '../gemini-driver.ts';
 import { discoverOllamaModels } from '../ollama-driver.ts';
-import { redactLogText } from '../../logging/index.ts';
+import { endpointSecretValues, redactUpstreamText } from '../redaction.ts';
 import { countSourceModels, sourceView } from './sources.ts';
 import {
   capabilities,
@@ -29,31 +28,31 @@ export interface DiscoveryOptions {
 }
 
 function discoverySignal(options: DiscoveryOptions): AbortSignal {
-  if (options.signal) return options.signal;
   const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 20_000, 1_000), 120_000);
-  return AbortSignal.timeout(timeoutMs);
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 }
 
-async function discoverFromSource(
-  source: Obj,
+export async function discoverFromSource(
+  endpoint: EndpointConfig,
   options: DiscoveryOptions,
 ): Promise<ModelCatalogEntry[]> {
-  const endpoint = source as unknown as EndpointConfig;
-  const protocol = typeof source.protocol === 'string' ? source.protocol : '';
+  const { id, protocol } = endpoint;
+  if (protocol !== 'openai' && protocol !== 'gemini' && protocol !== 'anthropic' && protocol !== 'ollama') {
+    fail(400, `Protocol "${String(protocol ?? '')}" does not support model discovery`);
+  }
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const signal = discoverySignal(options);
   try {
     if (protocol === 'openai') return await discoverOpenAiModels(endpoint, fetchImpl, signal);
     if (protocol === 'gemini') return await discoverGeminiModels(endpoint, fetchImpl, signal);
     if (protocol === 'anthropic') return await discoverAnthropicModels(endpoint, fetchImpl, signal);
-    if (protocol === 'ollama') return await discoverOllamaModels(endpoint, fetchImpl, signal);
-    fail(400, `Protocol "${protocol}" does not support model discovery`);
+    return await discoverOllamaModels(endpoint, fetchImpl, signal);
   } catch (err) {
-    if (err instanceof ModelStoreError) throw err;
-    const detail = redactLogText(err instanceof Error ? err.message : String(err));
+    const detail = redactUpstreamText(err instanceof Error ? err.message : err, endpointSecretValues(endpoint, 1));
     fail(
       502,
-      `Model discovery failed for source "${String(source.id ?? '')}": ${detail}`,
+      `Model discovery failed for source "${String(id ?? '')}": ${detail}`,
     );
   }
 }
@@ -175,7 +174,7 @@ export async function previewSourceModels(
   options: DiscoveryOptions = {},
 ): Promise<SourceModelsResult> {
   const { store, source } = sourceForDiscovery(dataDir, sourceId);
-  const discovered = await discoverFromSource(source, options);
+  const discovered = await discoverFromSource(source as unknown as EndpointConfig, options);
   return {
     source: sourceView(source, countSourceModels(store.catalog, sourceId)),
     models: previewViews(discovered, store.catalog, sourceId, new Set(store.ignoredUids)),

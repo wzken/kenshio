@@ -40,6 +40,10 @@ export function findReservedKey(root: unknown): string | undefined {
  * 而加载侧多为 `catch {}`，等于静默清空用户数据。原子写保证读到的文件要么是旧版、要么是新版。
  */
 export function writeJsonAtomic(filePath: string, data: unknown): void {
+  writeTextAtomic(filePath, `${JSON.stringify(data, null, 2)}\n`);
+}
+
+export function writeTextAtomic(filePath: string, text: string): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = path.join(
@@ -47,11 +51,11 @@ export function writeJsonAtomic(filePath: string, data: unknown): void {
     `.${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`,
   );
   try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+    fs.writeFileSync(tmpPath, text, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
-      fs.rmSync(tmpPath, { force: true });
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') fs.rmSync(tmpPath, { force: true });
     } catch {
       // 清理失败不掩盖原始错误
     }
