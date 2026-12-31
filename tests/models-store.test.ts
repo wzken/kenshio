@@ -2,35 +2,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { writeStoreFiles } from '../src/plugins/llm-router/models/store.ts';
+import { MODEL_STORE_SCHEMA_VERSION, ModelStoreError as ModelsStoreError } from '../src/plugins/llm-router/catalog.ts';
+import { MASKED_SECRET } from '../src/plugins/llm-router/models/secrets.ts';
 import {
-  MODEL_STORE_SCHEMA_VERSION,
-  MASKED_API_KEY,
-  MASKED_SECRET,
-  ModelsStoreError,
-  addManualModel,
-  createSource,
-  deleteModel,
-  deleteSource,
-  findCorruptModelStoreFiles,
-  getProvider,
-  getSource,
-  listProviders,
-  listSources,
-  listSourceModels,
-  normalizeModelsStore,
-  previewSourceModels,
-  readEndpointsConfigForView,
-  readIgnoredModelUids,
-  readModelsView,
-  readRoles,
-  restoreIgnoredModel,
-  setProviderEnabled,
-  setProviderOverride,
-  updateSource,
-  writeEndpointsConfig,
-  writeRoles,
-} from '../src/plugins/llm-router/models-store.ts';
+  readEndpointsConfigForView, readIgnoredModelUids, readModelsView, writeEndpointsConfig, writeStoreFiles,
+} from '../src/plugins/llm-router/models/store.ts';
+import { listSourceModels, previewSourceModels } from '../src/plugins/llm-router/models/discovery.ts';
+import { createSource, deleteSource, getSource, listSources, updateSource } from '../src/plugins/llm-router/models/sources.ts';
+import {
+  addManualModel, deleteModel, getProvider, listProviders, restoreIgnoredModel, setProviderEnabled, setProviderOverride,
+} from '../src/plugins/llm-router/models/providers.ts';
+import { patchChatPrimary, patchRoles, readRoles, writeRoles } from '../src/plugins/llm-router/models/roles.ts';
 import { forall } from './helpers/property.ts';
 
 /**
@@ -175,6 +157,34 @@ describe('models-store (two-file model storage)', () => {
     throw new Error('expected ModelsStoreError to be thrown');
   }
 
+  it('returns an unsaved empty current configuration on first read and round-trips it unchanged', async () => {
+    const dataDir = makeDataDir();
+    const view = readEndpointsConfigForView(dataDir);
+    expect(view).toEqual(baseEndpoints({ endpoints: [] }));
+    expect(fs.readdirSync(dataDir)).toEqual([]);
+    await writeEndpointsConfig(dataDir, view);
+    const before = readText(dataDir, 'endpoints.json');
+    expect(readModelsView(dataDir)).toEqual({ endpoints: view, catalog: {}, overrides: {} });
+    expect(readText(dataDir, 'endpoints.json')).toBe(before);
+    expect(fs.readdirSync(dataDir)).toEqual(['endpoints.json']);
+  });
+
+  it('rejects incomplete and obsolete full saves and source switches without changing the current store', async () => {
+    const dataDir = makeDataDir();
+    writeJson(dataDir, 'endpoints.json', baseEndpoints());
+    const before = readText(dataDir, 'endpoints.json');
+    for (const input of [
+      { endpoints: [] }, baseEndpoints({ schemaVersion: 2 }), baseEndpoints({ schemaVersion: 4 }),
+      baseEndpoints({ overrides: undefined }), baseEndpoints({ ignoredUids: undefined }),
+      baseEndpoints({ overrides: { 'src-a/m': { enable: false } } }),
+      baseEndpoints({ roles: { chat: { model: 'src-a/m' } } }),
+      baseEndpoints({ embedProfiles: { text: { modelUid: 'src-a/m' } } }),
+    ]) await expect(writeEndpointsConfig(dataDir, input)).rejects.toMatchObject({ status: 400 });
+    await expect(updateSource(dataDir, 'src-a', { enable: false })).rejects.toMatchObject({ status: 400 });
+    expect(readText(dataDir, 'endpoints.json')).toBe(before);
+    expect(fs.readdirSync(dataDir)).toEqual(['endpoints.json']);
+  });
+
   it('creates/updates sources with masked apiKey and header sentinel semantics', async () => {
     const dataDir = makeDataDir();
     const created = await createSource(dataDir, {
@@ -185,10 +195,10 @@ describe('models-store (two-file model storage)', () => {
       headers: { Authorization: 'Bearer header-secret', 'X-Org': 'kenshio' },
       label: '示例源',
     });
-    expect(created.apiKey).toBe(MASKED_API_KEY);
+    expect(created.apiKey).toBe(MASKED_SECRET);
     expect(created.headers).toEqual({ Authorization: MASKED_SECRET, 'X-Org': 'kenshio' });
     expect(created.modelCount).toBe(0);
-    expect(listSources(dataDir)[0].apiKey).toBe(MASKED_API_KEY);
+    expect(listSources(dataDir)[0].apiKey).toBe(MASKED_SECRET);
     expect(JSON.stringify(listSources(dataDir))).not.toContain('header-secret');
 
     const onDisk = readJson(dataDir, 'endpoints.json');
@@ -197,12 +207,12 @@ describe('models-store (two-file model storage)', () => {
     expect(onDisk.schemaVersion).toBe(MODEL_STORE_SCHEMA_VERSION);
 
     const updated = await updateSource(dataDir, 'src-a', {
-      apiKey: MASKED_API_KEY,
+      apiKey: MASKED_SECRET,
       baseUrl: 'https://api.example.com/v2',
       enabled: false,
       headers: { ...created.headers, 'X-Org': 'kenshio-2' },
     });
-    expect(updated.source.apiKey).toBe(MASKED_API_KEY);
+    expect(updated.source.apiKey).toBe(MASKED_SECRET);
     expect(updated.source.baseUrl).toBe('https://api.example.com/v2');
     expect(updated.source.enabled).toBe(false);
     const afterUpdate = readJson(dataDir, 'endpoints.json').endpoints[0];
@@ -266,7 +276,7 @@ describe('models-store (two-file model storage)', () => {
     changed.hostname = 'other.example.com';
     await expect(updateSource(dataDir, 'src-a', { baseUrl: changed.href })).rejects.toMatchObject({ status: 400 });
     await expect(writeEndpointsConfig(dataDir, {
-      endpoints: [{ ...masked, id: 'src-b' }],
+      ...view, endpoints: [{ ...masked, id: 'src-b' }],
     })).rejects.toMatchObject({ status: 400 });
     expect(readJson(dataDir, 'endpoints.json').endpoints[0]).toEqual(endpoint);
   });
@@ -362,7 +372,7 @@ describe('models-store (two-file model storage)', () => {
     expect(renamed.renamed).toEqual({
       from: 'src-a',
       to: 'src-c',
-      migrated: { catalog: 1, overrides: 1, roles: 1, embedProfiles: 1, ignored: 1 },
+      updated: { catalog: 1, overrides: 1, roles: 1, embedProfiles: 1, ignored: 1 },
     });
     const endpoints = readJson(dataDir, 'endpoints.json');
     expect(endpoints.endpoints.map((item: { id: string }) => item.id)).toEqual(['src-c']);
@@ -656,6 +666,177 @@ describe('models-store (two-file model storage)', () => {
     });
   });
 
+  it('serializes create-only inserts without overwriting a manual or discovered model', async () => {
+    const dir = makeDataDir();
+    writeJson(dir, 'endpoints.json', baseEndpoints());
+    writeJson(dir, 'model-catalog.json', { 'src-a/auto': autoEntry('src-a/auto') });
+    const input = { sourceId: 'src-a', modelId: 'new', createOnly: true };
+    const results = await Promise.allSettled([128, 256].map((contextWindow) =>
+      addManualModel(dir, { ...input, entry: { contextWindow } })));
+    expect(results).toMatchObject([
+      { status: 'fulfilled', value: { contextLength: 128 } },
+      { status: 'rejected', reason: { status: 409 } },
+    ]);
+    const before = readText(dir, 'model-catalog.json');
+    await expect(addManualModel(dir, { ...input, modelId: 'auto' })).rejects.toMatchObject({ status: 409 });
+    await expect(addManualModel(dir, { ...input, createOnly: 'true' })).rejects.toMatchObject({ status: 400 });
+    expect(readText(dir, 'model-catalog.json')).toBe(before);
+    expect(before).not.toContain('createOnly');
+    expect(getProvider(dir, 'src-a/new')?.contextLength).toBe(128);
+    await expect(addManualModel(dir, { sourceId: 'src-a', modelId: 'new', entry: { contextWindow: 512 } }))
+      .resolves.toMatchObject({ contextLength: 512 });
+  });
+
+  it('compares chat primary inside the queue, retaining other settings and dropping only a duplicate fallback', async () => {
+    const dir = makeDataDir();
+    const config = baseEndpoints({
+      endpoints: [{ id: 'src-a', protocol: 'openai', baseUrl: 'https://example.com', apiKey: 'private-key' }],
+      embedProfiles: { text: {
+        id: 'text', modality: 'text', modelUid: 'src-a/vector', dim: 128, hotDim: 128, coldDim: 64,
+        mrl: true, coldType: 'float', queryPrefix: '', docPrefix: '', maxTokens: 512,
+      } },
+      ignoredUids: ['src-a/ignored'],
+    });
+    writeJson(dir, 'endpoints.json', config);
+    const primary = 'src-a/one';
+    const fallback = 'src-a/two';
+    writeJson(dir, 'model-catalog.json', { [primary]: autoEntry(primary), [fallback]: autoEntry(fallback) });
+    const params = { temperature: 0.4 };
+    const judge = { primary: 'src-a/judge' };
+    const results = await Promise.allSettled([
+      writeRoles(dir, { roles: { chat: { params, fallback }, judge } }),
+      patchChatPrimary(dir, { primary, expectedPrimary: null }),
+      patchChatPrimary(dir, { primary: fallback, expectedPrimary: null }),
+    ]);
+    const roles = { chat: { params, fallback, primary }, judge };
+    expect(results).toMatchObject([
+      { status: 'fulfilled' },
+      { status: 'fulfilled', value: { ok: true, roles, embedProfiles: config.embedProfiles, warnings: [] } },
+      { status: 'rejected', reason: { status: 409 } },
+    ]);
+    expect(JSON.stringify(results)).not.toContain('private-key');
+    expect(readJson(dir, 'endpoints.json')).toEqual({ ...config, roles });
+    const saved = await patchChatPrimary(dir, { primary: fallback, expectedPrimary: primary });
+    expect(saved.roles).toEqual({ chat: { params, primary: fallback }, judge });
+  });
+
+  it('rejects malformed patches, missing or unsuitable chat models, and an earlier queued disable', async () => {
+    const dir = makeDataDir();
+    writeJson(dir, 'endpoints.json', baseEndpoints({
+      endpoints: [
+        { id: 'src-a', protocol: 'openai', baseUrl: 'https://example.com' },
+        { id: 'off', protocol: 'openai', baseUrl: 'https://example.com', enabled: false },
+        { id: 'local', protocol: 'builtin', baseUrl: '' },
+      ],
+      overrides: { 'src-a/judge': { capabilities: { decision: true } } },
+    }));
+    const primary = 'src-a/chat';
+    const invalid = ['off/chat', 'local/chat', 'orphan/chat', 'src-a/judge', 'src-a/vector'];
+    writeJson(dir, 'model-catalog.json', Object.fromEntries([primary, ...invalid].map((uid) =>
+      [uid, autoEntry(uid, { capabilities: { ...CAPS, embedding: uid === 'src-a/vector' } })])));
+    const before = readText(dir, 'endpoints.json');
+    for (const payload of [
+      { primary }, { primary, expectedPrimary: false }, { primary, expectedPrimary: null, roles: {} },
+      ...[null, 'invalid', ...invalid].map((uid) => ({ primary: uid, expectedPrimary: null })),
+    ]) {
+      await expect(patchChatPrimary(dir, payload)).rejects.toMatchObject({ status: 400 });
+    }
+    await expect(patchChatPrimary(dir, { primary: 'src-a/missing', expectedPrimary: null }))
+      .rejects.toMatchObject({ status: 404 });
+    expect(readText(dir, 'endpoints.json')).toBe(before);
+    expect(fs.existsSync(path.join(dir, 'endpoints.json.bak'))).toBe(false);
+    await Promise.all([
+      setProviderEnabled(dir, primary, false),
+      expect(patchChatPrimary(dir, { primary, expectedPrimary: null })).rejects.toMatchObject({ status: 400 }),
+    ]);
+    expect(readRoles(dir).roles).toEqual({});
+  });
+
+  it('merges disjoint queued patches, compares entire routes, and commits all changes or none', async () => {
+    const dir = makeDataDir();
+    const primary = 'src-a/one';
+    const fallback = 'src-a/two';
+    const chat = { primary, params: { temperature: 0.4 } };
+    const untouched = { embed_text: { primary: 'src-a/vector' }, judge: { fallback: 'ghost/lost', params: {} } };
+    const config = baseEndpoints({
+      endpoints: [{ id: 'src-a', protocol: 'openai', baseUrl: 'https://example.com', apiKey: 'private-key' }],
+      roles: { ...untouched, chat, asr: { primary: 'ghost/old' } },
+      embedProfiles: { text: {
+        id: 'text', modality: 'text', modelUid: 'src-a/vector', dim: 128, hotDim: 128, coldDim: 64,
+        mrl: true, coldType: 'float', queryPrefix: '', docPrefix: '', maxTokens: 512,
+      } },
+      ignoredUids: ['src-a/ignored'],
+    });
+    writeJson(dir, 'endpoints.json', config);
+    writeJson(dir, 'model-catalog.json', { [primary]: autoEntry(primary), [fallback]: autoEntry(fallback) });
+    const next = { ...chat, fallback };
+    const results = await Promise.allSettled([
+      patchRoles(dir, { changes: { chat: { expected: { params: chat.params, primary }, next } } }),
+      patchRoles(dir, { changes: {
+        coding: { expected: null, next: { fallback } }, asr: { expected: { primary: 'ghost/old' }, next: null },
+      } }),
+      patchRoles(dir, { changes: { judge: { expected: untouched.judge, next: null }, chat: { expected: chat, next: null } } }),
+      patchRoles(dir, { changes: { chat: { expected: { primary, fallback }, next: null } } }),
+    ]);
+    const roles = { ...untouched, chat: next, coding: { fallback } };
+    expect(results).toMatchObject([
+      { status: 'fulfilled' },
+      { status: 'fulfilled', value: { ok: true, roles, embedProfiles: config.embedProfiles, warnings: [{ role: 'judge' }] } },
+      { status: 'rejected', reason: { status: 409, details: { role: 'chat' } } },
+      { status: 'rejected', reason: { status: 409 } },
+    ]);
+    expect(JSON.stringify(results)).not.toContain('private-key');
+    expect(readJson(dir, 'endpoints.json')).toEqual({ ...config, roles });
+  });
+
+  it('checks patch shape, active sources and effective role capabilities before writing', async () => {
+    const dir = makeDataDir();
+    const primary = 'src-a/chat';
+    writeJson(dir, 'endpoints.json', baseEndpoints({
+      endpoints: [
+        { id: 'src-a', protocol: 'openai', baseUrl: 'https://example.com' },
+        { id: 'off', protocol: 'openai', baseUrl: 'https://example.com', enabled: false },
+        { id: 'local', protocol: 'builtin', baseUrl: '' },
+        { id: 'alt', protocol: 'anthropic', baseUrl: 'https://example.com' },
+      ],
+      overrides: {
+        'src-a/judge': { capabilities: { decision: true } }, 'alt/judge': { capabilities: { decision: true } },
+        'src-a/vision': { capabilities: { vision: true } }, 'src-a/vector': { capabilities: { embedding: true } },
+      },
+    }));
+    const invalid = ['off/chat', 'local/chat', 'ghost/chat', 'src-a/judge', 'src-a/vector'];
+    writeJson(dir, 'model-catalog.json', Object.fromEntries(
+      [primary, 'src-a/vision', 'alt/chat', 'alt/judge', ...invalid].map((uid) => [uid, autoEntry(uid)]),
+    ));
+    const before = readText(dir, 'endpoints.json');
+    const create = (fallback: string) => ({ expected: null, next: { fallback } });
+    for (const changes of [
+      {}, { embed_text: create(primary) }, { embed_vision: create(primary) }, { unknown: create(primary) },
+      { chat: { expected: null } }, { chat: { next: null } }, { chat: { ...create(primary), extra: true } },
+      { chat: { expected: [], next: null } }, { chat: { expected: null, next: { params: { temperature: 3 } } } },
+      { chat: { expected: null, next: { primary, fallback: ` ${primary} ` } } },
+      { distill: create(primary), vision: create(primary) }, { asr: create('alt/chat') }, { judge: create('alt/judge') },
+      ...invalid.map((uid) => ({ chat: create(uid) })),
+    ]) {
+      await expect(patchRoles(dir, { changes })).rejects.toMatchObject({ status: 400 });
+    }
+    await expect(patchRoles(dir, { changes: { chat: create(primary) }, roles: {} })).rejects.toMatchObject({ status: 400 });
+    await expect(patchRoles(dir, { changes: { coding: create('src-a/missing') } })).rejects.toMatchObject({ status: 404 });
+    expect(readText(dir, 'endpoints.json')).toBe(before);
+    expect(fs.existsSync(path.join(dir, 'endpoints.json.bak'))).toBe(false);
+    await Promise.all([
+      setProviderEnabled(dir, primary, false),
+      expect(patchRoles(dir, { changes: { chat: create(primary) } })).rejects.toMatchObject({ status: 400 }),
+    ]);
+    const saved = await patchRoles(dir, { changes: {
+      vision: create('src-a/vision'), judge: create('src-a/judge'), asr: create('src-a/vision'), distill: create('alt/chat'),
+    } });
+    expect(saved.roles).toEqual({
+      vision: { fallback: 'src-a/vision' }, judge: { fallback: 'src-a/judge' },
+      asr: { fallback: 'src-a/vision' }, distill: { fallback: 'alt/chat' },
+    });
+  });
+
   it('reads/writes task roles and embedProfiles without touching the endpoints array', async () => {
     const dataDir = makeDataDir();
     writeJson(dataDir, 'endpoints.json', baseEndpoints({ customTopLevel: 'keep-me' }));
@@ -720,7 +901,7 @@ describe('models-store (two-file model storage)', () => {
       'endpoints.json',
       baseEndpoints({
         roles: { chat: { primary: 'ghost/missing-model' } },
-        embedProfiles: { text: { modelUid: 'also-ghost/m' } },
+        embedProfiles: { text: { ...saved.embedProfiles.text, modelUid: 'also-ghost/m' } },
       }),
     );
     expect(readRoles(dataDir).warnings).toEqual([
@@ -744,7 +925,7 @@ describe('models-store (two-file model storage)', () => {
 
     const all = listProviders(dataDir);
     const auto = all.providers.find((provider) => provider.uid === 'src-a/auto-model');
-    expect(auto?.enable).toBe(false);
+    expect(auto?.enabled).toBe(false);
     expect(auto?.effectiveEnabled).toBe(false);
     expect(auto?.capabilitySource).toBe('override');
     expect(auto?.capabilities.vision).toBe(false);
@@ -756,10 +937,10 @@ describe('models-store (two-file model storage)', () => {
     expect(captureSyncStoreError(() => listProviders(dataDir, { capability: 'nope' })).status).toBe(400);
 
     const enabled = await setProviderEnabled(dataDir, 'src-a/auto-model', true);
-    expect(enabled.enable).toBe(true);
+    expect(enabled.enabled).toBe(true);
     expect(readJson(dataDir, 'endpoints.json').overrides['src-a/auto-model']).toEqual({ capabilities: { vision: true } });
     const disabled = await setProviderEnabled(dataDir, 'src-a/auto-model', false);
-    expect(disabled.enable).toBe(false);
+    expect(disabled.enabled).toBe(false);
     expect(readJson(dataDir, 'endpoints.json').overrides['src-a/auto-model']).toEqual({
       enabled: false,
       capabilities: { vision: true },
@@ -849,15 +1030,17 @@ describe('models-store (two-file model storage)', () => {
       ),
     ).toMatchObject({ configured: true, manual: true });
 
-    // ignoredUids 损坏时按空处理，之后写入会修复成合法数组。
+    // 损坏的忽略清单必须阻止两份文件的修改。
     writeJson(dataDir, 'model-catalog.json', {
       ...readJson(dataDir, 'model-catalog.json'),
       'src-a/m3': autoEntry('src-a/m3'),
     });
     writeJson(dataDir, 'endpoints.json', { ...baseEndpoints(), ignoredUids: 'broken' });
-    expect(readIgnoredModelUids(dataDir)).toEqual([]);
-    await deleteModel(dataDir, 'src-a/m3');
-    expect(readIgnoredModelUids(dataDir)).toEqual(['src-a/m3']);
+    const before = readText(dataDir, 'model-catalog.json');
+    expect(() => readIgnoredModelUids(dataDir)).toThrow(/endpoints.json/);
+    await expect(deleteModel(dataDir, 'src-a/m3')).rejects.toMatchObject({ status: 500 });
+    expect(readText(dataDir, 'model-catalog.json')).toBe(before);
+    expect(readJson(dataDir, 'endpoints.json').ignoredUids).toBe('broken');
   });
 
   it('accepts provider-specific reasoningEffort strings with length/format validation', async () => {
@@ -892,7 +1075,7 @@ describe('models-store (two-file model storage)', () => {
     writeJson(dataDir, 'model-catalog.json', {
       'src-a/legacy': { ...autoEntry('src-a/legacy'), defaultParams: { reasoningEffort: 'x'.repeat(64) } },
     });
-    expect(getProvider(dataDir, 'src-a/legacy')?.defaultParams).toBeUndefined();
+    expect(() => getProvider(dataDir, 'src-a/legacy')).toThrow(/model-catalog.json/);
   });
 
   it('reads only the two model-store files and masks secrets in the aggregate view', () => {
@@ -930,7 +1113,6 @@ describe('models-store (two-file model storage)', () => {
     writeJson(dataDir, 'endpoints.json', baseEndpoints());
     fs.mkdirSync(path.join(dataDir, 'model-catalog.json'));
 
-    expect(findCorruptModelStoreFiles(dataDir)).toEqual(['model-catalog.json']);
     expect(captureSyncStoreError(() => readModelsView(dataDir))).toMatchObject({
       status: 500,
       details: { corruptFiles: ['model-catalog.json'] },
@@ -941,15 +1123,27 @@ describe('models-store (two-file model storage)', () => {
     const cases: Array<{ name: 'endpoints.json' | 'model-catalog.json'; content: string }> = [
       { name: 'endpoints.json', content: '{ broken' },
       { name: 'model-catalog.json', content: '[]' },
+      { name: 'endpoints.json', content: JSON.stringify({ endpoints: [] }) },
+      { name: 'endpoints.json', content: JSON.stringify(baseEndpoints({ schemaVersion: 2 })) },
+      { name: 'endpoints.json', content: JSON.stringify(baseEndpoints({ roles: { chat: 'src-a/m' } })) },
+      { name: 'endpoints.json', content: JSON.stringify(baseEndpoints({ endpoints: [
+        { id: 'src-a', protocol: 'openai', baseUrl: 'https://example.test', enable: false },
+      ] })) },
+      ...[{ manual: 'true' }, { uid: undefined }, { endpointId: 'wrong' }, { modelId: 'wrong' }].map((fields) => ({
+        name: 'model-catalog.json' as const,
+        content: JSON.stringify({ 'src-a/m': autoEntry('src-a/m', fields) }),
+      })),
     ];
     for (const { name, content } of cases) {
       const dataDir = makeDataDir();
       writeJson(dataDir, 'endpoints.json', baseEndpoints());
       writeJson(dataDir, 'model-catalog.json', {});
       fs.writeFileSync(path.join(dataDir, name), content, 'utf8');
-      expect(findCorruptModelStoreFiles(dataDir)).toEqual([name]);
 
+      const other = name === 'endpoints.json' ? 'model-catalog.json' : 'endpoints.json';
+      const otherBefore = readText(dataDir, other);
       for (const read of [
+        () => readEndpointsConfigForView(dataDir),
         () => listSources(dataDir),
         () => listProviders(dataDir),
         () => readRoles(dataDir),
@@ -960,6 +1154,7 @@ describe('models-store (two-file model storage)', () => {
         expect(err.details?.corruptFiles).toEqual([name]);
       }
       for (const write of [
+        writeEndpointsConfig(dataDir, baseEndpoints()),
         createSource(dataDir, { id: 'new-src', protocol: 'openai', baseUrl: 'https://x.example.com/v1' }),
         setProviderEnabled(dataDir, 'src-a/m', false),
         addManualModel(dataDir, { sourceId: 'src-a', modelId: 'm' }),
@@ -971,8 +1166,8 @@ describe('models-store (two-file model storage)', () => {
       }
       expect(fs.readFileSync(path.join(dataDir, name), 'utf8')).toBe(content);
       expect(fs.existsSync(path.join(dataDir, `${name}.bak`))).toBe(false);
-      const other = name === 'endpoints.json' ? 'model-catalog.json' : 'endpoints.json';
-      expect(fs.readFileSync(path.join(dataDir, other), 'utf8').length).toBeGreaterThan(0);
+      expect(readText(dataDir, other)).toBe(otherBefore);
+      expect(fs.readdirSync(dataDir).sort()).toEqual(['endpoints.json', 'model-catalog.json']);
     }
   });
 });

@@ -21,6 +21,7 @@ export interface TelegramInboundPhoto {
 
 interface NormalizeTelegramOptions {
   raw: unknown;
+  adapterId?: string;
   botId: string;
   botUsername: string;
   wakePrefixes?: readonly string[];
@@ -140,12 +141,13 @@ export function normalizeTelegramMessage(options: NormalizeTelegramOptions): Nor
     };
   }
 
-  const sessionId = `telegram:${chatType}:${chatId}` as const;
+  const adapterId = options.adapterId ?? 'telegram';
+  const sessionId = `${adapterId}:${chatType}:${chatId}` as const;
   const groupName = chatType === 'group' ? stringOf(chat?.title).trim() : '';
   return {
     ...(photoFileId ? { photoFileId } : {}),
     event: {
-      platform: 'telegram',
+      platform: adapterId,
       chatType,
       sessionId,
       scopeKey: sessionId,

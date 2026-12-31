@@ -233,8 +233,8 @@ export function shouldPersistImpulse(impulse: UnifiedImpulse): boolean {
   return impulse.skipMemory !== true;
 }
 
-/** Node 0：IngestAndEnrich。斜杠/skipMemory 不写 atoms；普通消息落 utterance 并建 FTS。 */
-export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId?: string, mediaShas: readonly string[] = []): IngestResult {
+/** Node 0：IngestAndEnrich。斜杠/skipMemory 不写 atoms；普通消息落 utterance，仅允许学习的回合建 FTS。 */
+export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId?: string, mediaShas: readonly string[] = [], learning = true): IngestResult {
   if (!shouldPersistImpulse(impulse)) {
     return { persisted: false, atomsAdded: 0, reason: 'skip_memory' };
   }
@@ -245,8 +245,8 @@ export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId
       .prepare(
         `INSERT OR IGNORE INTO atoms
            (id, kind, scope_key, visibility, adapter_id, content, author_id, author_name,
-            message_id, enriched_text, media_sha256, meta, created_at, persona_id)
-         VALUES (?, 'utterance', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            sender_role, message_id, enriched_text, media_sha256, meta, created_at, persona_id)
+         VALUES (?, 'utterance', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         impulse.id,
@@ -256,16 +256,19 @@ export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId
         impulse.text,
         impulse.senderId ?? null,
         impulse.senderName ?? null,
+        impulse.senderRole ?? null,
         impulse.messageId ?? null,
         impulse.enrichedText ?? null,
         mediaShas[0] ?? null,
         JSON.stringify({ ...(impulse.meta ?? {}), impulseId: impulse.id,
+          ...(impulse.quoted?.messageId && !impulse.meta?.replyToMessageId ? { replyToMessageId: impulse.quoted.messageId } : {}),
+          ...(!learning ? { sessionOnly: true } : {}),
           ...(mediaShas.length ? { inboundMediaShas: mediaShas } : {}),
           origin: impulse.kind === 'message' && impulse.senderId && impulse.meta?.origin === 'inbound' ? 'inbound' : 'synthetic' }),
         impulse.receivedAt,
         personaId ?? null,
       );
-    if (info.changes > 0) {
+    if (learning && impulse.meta?.sessionOnly !== true && info.changes > 0) {
       indexAtomFts(db, {
         seq: Number(info.lastInsertRowid),
         content: impulse.text,

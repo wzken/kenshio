@@ -64,7 +64,11 @@ const TIMEZONE_PRESETS = [
 
 const CACHE_PRESETS = [128, 256, 512, 1024, 2048];
 
-const KNOWN_PLATFORMS = ['onebot', 'webchat'] as const;
+const DEFAULT_PLATFORMS = [
+  { value: 'onebot', label: 'QQ · 默认实例' },
+  { value: 'telegram', label: 'Telegram · 默认实例' },
+  { value: 'webchat', label: '网页测试台' },
+];
 
 interface SystemDraft {
   timezone: string;
@@ -116,6 +120,9 @@ export function SystemView({
   onToggleTheme,
   onChangeTextureMode,
 }: SystemViewProps) {
+  const adminPlatforms = [...DEFAULT_PLATFORMS, ...(status.connections ?? [])
+    .filter(c => !DEFAULT_PLATFORMS.some(item => item.value === c.adapter))
+    .map(c => ({ value: c.adapter, label: `${c.name} · ${c.adapter}` }))];
   const [draft, setDraft] = React.useState<SystemDraft>(() => buildSystemDraft(systemSettings));
   const [systemDirty, setSystemDirty] = React.useState(false);
   const [newPassword, setNewPassword] = React.useState('');
@@ -149,6 +156,10 @@ export function SystemView({
 
   const saveSystem = async () => {
     const trimmedPass = newPassword.trim();
+    if (trimmedPass && adminsDirty) {
+      showToast('修改密码会退出登录，请先保存管理员白名单', 'error');
+      return;
+    }
     if (trimmedPass) {
       if (trimmedPass.length < 4) {
         showToast('新管理员密码太短，请至少输入 4 位字符后再保存', 'error');
@@ -212,7 +223,6 @@ export function SystemView({
       }
 
       await api('PUT', '/api/system', payload);
-      setSystemDirty(false);
       setNewPassword('');
       setConfirmPassword('');
 
@@ -223,7 +233,13 @@ export function SystemView({
         return;
       }
 
-      await onReload();
+      try {
+        await onReload();
+      } catch {
+        showToast('系统设置已保存，但刷新失败，请刷新页面核对', 'error');
+        return;
+      }
+      setSystemDirty(false);
       showToast('系统设置已保存', 'success');
     } catch (err) {
       showToast(
@@ -261,8 +277,13 @@ export function SystemView({
         .map((a) => ({ platform: a.platform.trim(), uid: a.uid.trim() }))
         .filter((a) => a.platform && a.uid);
       await api('PUT', '/api/admins', { admins: cleaned });
+      try {
+        await onReload();
+      } catch {
+        showToast('管理员白名单已保存，但刷新失败，请刷新页面核对', 'error');
+        return;
+      }
       setAdminsDirty(false);
-      await onReload();
       showToast(`管理员白名单已保存（共 ${cleaned.length} 项）`, 'success');
     } catch (err) {
       showToast(errorCopy('保存管理员白名单失败', '请检查平台与用户 ID 后重试', err), 'error');
@@ -312,7 +333,7 @@ export function SystemView({
   }
 
   return (
-    <div className="mx-auto max-w-5xl space-y-5 pb-16">
+    <fieldset disabled={savingSystem || savingAdmins} data-config-dirty={systemDirty || adminsDirty || Boolean(newPassword || confirmPassword) || savingSystem || savingAdmins} className="mx-auto min-w-0 max-w-5xl space-y-5 pb-16">
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div className="space-y-1">
@@ -631,13 +652,13 @@ export function SystemView({
             <div>
               <CardTitle className="flex items-center gap-2">
                 <Users className="size-4 text-[var(--coss-brand-fg)]" />
-                Bot 管理员白名单（data/admins.json）
+                机器人管理员
                 <Badge variant="secondary" size="xs" className="font-mono">
                   {adminsDraft.length}
                 </Badge>
               </CardTitle>
               <CardDescription>
-                仅白名单内用户可执行高权限管理员指令（如配置与记忆维护）；QQ 群主或群管身份不会自动获得权限
+                管理员按机器人实例和用户 ID 授权。不同账号不共用授权，QQ 群主或群管不会自动获得权限。
               </CardDescription>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -673,11 +694,11 @@ export function SystemView({
             <EmptyState
               icon={<Users className="size-5" />}
               title="尚未配置 Bot 管理员"
-              description="添加 OneBot QQ 号或网页测试台 UID（如 web-admin）以启用管理员指令权限"
+              description="选择机器人，再填写对应用户 ID。网页测试台可填写 web-admin。"
               action={
                 <div className="flex items-center gap-2">
                   <Button variant="outline" size="xs" onClick={() => addAdminRow('onebot', '')}>
-                    + 添加 QQ 管理员
+                    + 添加管理员
                   </Button>
                   <Button
                     variant="secondary"
@@ -691,9 +712,7 @@ export function SystemView({
             />
           ) : (
             adminsDraft.map((item, idx) => {
-              const isKnown = KNOWN_PLATFORMS.includes(
-                item.platform as (typeof KNOWN_PLATFORMS)[number],
-              );
+              const isKnown = adminPlatforms.some(option => option.value === item.platform);
               const selectVal = isKnown ? item.platform : '__custom__';
 
               return (
@@ -714,8 +733,7 @@ export function SystemView({
                       }
                     }}
                     options={[
-                      { value: 'onebot', label: 'onebot（QQ 号）' },
-                      { value: 'webchat', label: 'webchat（网页测试台）' },
+                      ...adminPlatforms,
                       { value: '__custom__', label: '自定义平台...' },
                     ]}
                   />
@@ -856,6 +874,6 @@ export function SystemView({
           未保存的表单修改可能会在页面重连后丢失，建议先保存配置再执行重启。
         </p>
       </Modal>
-    </div>
+    </fieldset>
   );
 }

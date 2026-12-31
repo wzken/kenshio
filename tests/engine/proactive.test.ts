@@ -1,3 +1,5 @@
+import { validateProactiveConfig } from '../../src/engine/proactive/validation.ts';
+import { createProactiveConfigStore } from '../../src/ledger/proactive-config.ts';
 import { enqueueOpenLoopFollowup } from '../../src/ledger/open-loop-followup.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Database } from 'better-sqlite3';
@@ -121,21 +123,15 @@ function judgeLlm(judge: NonNullable<ProactiveSchedulerOptions['llm']>['judge'])
 }
 
 describe('PROACT-2.0 配置归一化与硬门控', () => {
-  it('丢弃 v1 字段并只接受显式布尔 enabled，未知配置不会开启', () => {
-    const normalized = normalizeProactiveConfig({
-      enabled: 'true',
-      allowedScopes: [SCOPE, 'bad', SCOPE],
-      mode: 'decision',
-      motivations: { chime_in: true },
-      minValueScore: 0.9,
-      minSilenceMinutes: 1,
-      followUp: { minSilenceMinutes: 7, askCooldownMinutes: 3 },
-    });
+  it('拒绝旧字段及非法类型，只给合法配置补全当前默认值', () => {
+    for (const input of [{ enabled: 'true' }, { mode: 'decision' }, { motivations: {} }, { minValueScore: 0.9 },
+      { minSilenceMinutes: 1 }, { followUp: { askCooldownMinutes: 3 } }, { allowedScopes: [SCOPE, 'bad'] }]) {
+      expect(validateProactiveConfig(input)).toHaveProperty('error');
+      expect(() => normalizeProactiveConfig(input)).toThrow();
+    }
+    const normalized = normalizeProactiveConfig({ allowedScopes: [SCOPE, SCOPE], followUp: { minSilenceMinutes: 7 } });
     expect(normalized.enabled).toBe(false);
     expect(normalized.allowedScopes).toEqual([SCOPE]);
-    expect(normalized).not.toHaveProperty('mode');
-    expect(normalized).not.toHaveProperty('motivations');
-    expect(normalized).not.toHaveProperty('minValueScore');
     expect(normalized.followUp).toMatchObject({ enabled: true, minSilenceMinutes: 7 });
   });
 
@@ -663,7 +659,7 @@ describe('PROACT-2.0 调度器', () => {
     expect(submitted).toHaveLength(0);
   });
 
-  it('低接话率与旧库 v1 JSON 合并时仍按 2.0 规则 fail-closed', async () => {
+  it('拒绝旧主动策略，不能读取或覆盖原值', () => {
     const db = openLedgerDb();
     cleanups.push(() => db.close());
     db.prepare(
@@ -675,6 +671,16 @@ describe('PROACT-2.0 调度器', () => {
       minValueScore: 0,
       motivations: { chime_in: true },
     }), NOW);
+    const store = createProactiveConfigStore(db);
+    const original = db.serialize();
+    expect(() => store.get(SCOPE)).toThrow(/unsupported/);
+    expect(() => store.set(SCOPE, config())).toThrow(/unsupported/);
+    expect(db.serialize().equals(original)).toBe(true);
+  });
+
+  it('低接话率仍按现行规则 fail-closed', async () => {
+    const db = openLedgerDb();
+    cleanups.push(() => db.close());
     const insert = db.prepare(
       `INSERT INTO proactive_feedback (impulse_id, scope_key, status, action_tier, value_multiplier, delivered_at)
        VALUES (?, ?, 'ignored', 'text', 1, ?)`,

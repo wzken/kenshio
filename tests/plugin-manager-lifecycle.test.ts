@@ -29,7 +29,7 @@ describe('plugin manager async configuration lifecycle', () => {
     fs.mkdirSync(dataDir);
     const ctx = new Context();
     const manager = new PluginManagerServiceImpl(ctx, {
-      rootDir, dataDir, corePlugins: [{ name: 'strategy', schema, hotReload }],
+      rootDir, dataDir, corePlugins: [{ name: 'strategy', schema, hotReload }, { name: 'boot', schema }],
     });
     cleanups.push(() => fs.rmSync(rootDir, { recursive: true, force: true }));
     cleanups.push(() => ctx.root.fiber.dispose());
@@ -40,15 +40,70 @@ describe('plugin manager async configuration lifecycle', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const hotReload = vi.fn(async () => { throw new Error('activation failed'); });
     const { manager, configsPath } = setup(hotReload);
-    await expect(manager.savePluginConfig('strategy', { value: 1 })).resolves.toEqual({
-      reloaded: false, requiresRestart: true,
-    });
-    await expect(manager.patchConfigFields('strategy', { value: 2 }, { value: 1 })).resolves.toEqual({
-      reloaded: false, requiresRestart: true,
-    });
-    fs.writeFileSync(configsPath, JSON.stringify({ strategy: { config: { value: 3 } } }));
-    await expect(manager.reloadSavedConfigs()).resolves.toEqual({ requiresRestart: true });
+    const failed = { activationFailed: true, restored: false, diskRestored: true, requiresRestart: false };
+    await expect(manager.savePluginConfig('strategy', { value: 1 })).resolves.toMatchObject(failed);
+    expect(JSON.parse(fs.readFileSync(configsPath, 'utf8'))).toEqual({});
+    await expect(manager.patchConfigFields('strategy', { value: 2 }, {})).rejects.toThrow('热重载失败');
+    expect(JSON.parse(fs.readFileSync(configsPath, 'utf8'))).toEqual({});
+    fs.writeFileSync(configsPath, JSON.stringify({ strategy: { config: { value: 3 } }, other: { enabled: true } }));
+    await expect(manager.reloadSavedConfigs()).resolves.toMatchObject(failed);
+    expect(JSON.parse(fs.readFileSync(configsPath, 'utf8'))).toEqual({ other: { enabled: true } });
     expect(hotReload).toHaveBeenCalledTimes(3);
+  });
+
+  it('refuses to overwrite an external change during activation or on a stale checked save', async () => {
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const { manager, configsPath } = setup(async () => {
+      entered.resolve();
+      await finish.promise;
+      throw new Error('activation failed');
+    });
+    await expect(manager.savePluginConfig('strategy', { value: 2 }, { value: 1 })).rejects.toThrow('配置已变更');
+    const saving = manager.savePluginConfig('strategy', { value: 2 }, {});
+    await entered.promise;
+    const external = JSON.stringify({ strategy: { config: { value: 4 } } });
+    fs.writeFileSync(configsPath, external);
+    finish.resolve();
+    await expect(saving).resolves.toMatchObject({ activationFailed: true, diskRestored: false });
+    expect(fs.readFileSync(configsPath, 'utf8')).toBe(external);
+    await expect(manager.savePluginConfig('strategy', { value: 3 })).rejects.toThrow('已变更');
+  });
+
+  it('reports a failed atomic rollback and keeps the last good baseline for recovery', async () => {
+    const { manager, configsPath } = setup(async () => {
+      vi.spyOn(fs, 'renameSync').mockImplementationOnce(() => { throw new Error('disk error'); });
+      throw new Error('activation failed');
+    });
+    await expect(manager.savePluginConfig('strategy', { value: 1 })).resolves.toMatchObject({
+      activationFailed: true, diskRestored: false, error: expect.stringContaining('重启前'),
+    });
+    expect(JSON.parse(fs.readFileSync(configsPath, 'utf8')).strategy.config.value).toBe(1);
+    expect(manager.getConfigFields('strategy', ['value'])).toEqual({});
+    await expect(manager.savePluginConfig('strategy', { value: 2 })).rejects.toThrow('已变更');
+  });
+
+  it('retains concurrent unrelated writes and checks the expected configuration under the same plugin lock', async () => {
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const { manager, configsPath } = setup(async config => {
+      if (config.value !== 2) return;
+      entered.resolve();
+      await finish.promise;
+      throw new Error('activation failed');
+    });
+    await manager.savePluginConfig('strategy', { value: 1 });
+    const failure = manager.savePluginConfig('strategy', { value: 2 });
+    await entered.promise;
+    const queued = manager.savePluginConfig('strategy', { value: 3 }, { value: 2 });
+    expect(() => manager.readSavedConfigsForUpdate()).toThrow('正在更新');
+    await manager.savePluginConfig('boot', { port: 9000 });
+    finish.resolve();
+    await expect(failure).resolves.toMatchObject({ activationFailed: true, diskRestored: true });
+    await expect(queued).rejects.toThrow('配置已变更');
+    expect(JSON.parse(fs.readFileSync(configsPath, 'utf8'))).toEqual({
+      strategy: { enabled: true, config: { value: 1 } }, boot: { enabled: true, config: { port: 9000 } },
+    });
   });
 
   it('serializes rapid saves and patches until each async activation completes', async () => {

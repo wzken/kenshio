@@ -69,6 +69,12 @@ interface EditDraft {
 }
 
 const SYSTEM_COMMAND_PLUGINS = new Set(['core', 'pipeline', 'builtin', 'ext-command-mgr', 'tool-help', 'tool-ops']);
+const sources = ['全部来源', '内置', '插件', 'MCP', '技能', '子代理'] as const;
+function sourceOf(tool: ToolRow): typeof sources[number] {
+  if (tool.plugin === 'ext-subagent') return '子代理';
+  if (tool.plugin === 'ext-mcp-skills') return tool.name.startsWith('mcp_') ? 'MCP' : '技能';
+  return tool.plugin.startsWith('ext-') || tool.plugin.startsWith('tool-') ? '插件' : '内置';
+}
 
 const SCOPE_LABELS: Record<string, string> = {
   all: '通用',
@@ -212,7 +218,8 @@ export function CommandToolsPanel({ commandPrefix, showToast }: {
   commandPrefix: string;
   showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
 }) {
-  const [viewMode, setViewMode] = React.useState<'commands' | 'tools'>('commands');
+  const [viewMode, setViewMode] = React.useState<'commands' | 'tools'>('tools');
+  const [source, setSource] = React.useState<typeof sources[number]>('全部来源');
   const [tools, setTools] = React.useState<ToolRow[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [busyTool, setBusyTool] = React.useState('');
@@ -291,6 +298,7 @@ export function CommandToolsPanel({ commandPrefix, showToast }: {
   const filteredTools = React.useMemo(() => {
     const keyword = query.trim().toLowerCase();
     return tools.filter((row) => {
+      if (source !== '全部来源' && sourceOf(row) !== source) return false;
       if (pluginFilter !== 'all' && row.plugin !== pluginFilter) return false;
       if (permissionFilter === 'everyone' && row.effective.adminOnly) return false;
       if (permissionFilter === 'admin' && !row.effective.adminOnly) return false;
@@ -304,7 +312,7 @@ export function CommandToolsPanel({ commandPrefix, showToast }: {
         .toLowerCase()
         .includes(keyword);
     });
-  }, [tools, pluginFilter, permissionFilter, residentFilter, statusFilter, query, commandPrefix]);
+  }, [tools, source, pluginFilter, permissionFilter, residentFilter, statusFilter, query, commandPrefix]);
 
   const activeRows = viewMode === 'commands' ? filteredCommands : filteredTools;
   const totalPages = Math.max(1, Math.ceil(activeRows.length / pageSize));
@@ -314,7 +322,7 @@ export function CommandToolsPanel({ commandPrefix, showToast }: {
 
   React.useEffect(() => {
     setPage(1);
-  }, [viewMode, query, pluginFilter, scopeFilter, permissionFilter, statusFilter, residentFilter, showSystemCommands, pageSize]);
+  }, [viewMode, source, query, pluginFilter, scopeFilter, permissionFilter, statusFilter, residentFilter, showSystemCommands, pageSize]);
 
   React.useEffect(() => {
     if (tableScrollRef.current) tableScrollRef.current.scrollLeft = 0;
@@ -429,9 +437,9 @@ export function CommandToolsPanel({ commandPrefix, showToast }: {
     <div className="space-y-4">
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
-          <h1 className="text-[19px] font-semibold text-zinc-950 dark:text-zinc-50">指令与工具</h1>
+          <h1 className="text-[19px] font-semibold text-zinc-950 dark:text-zinc-50">能力中心</h1>
           <p className="mt-1 text-[13px] text-zinc-500 dark:text-zinc-400">
-            管理指令与模型工具的权限、启停状态和别名。
+            管理指令与工具的权限和启停状态。统计仅包含实际注册的能力。
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -479,6 +487,16 @@ export function CommandToolsPanel({ commandPrefix, showToast }: {
         </button>
       </div>
 
+      {viewMode === 'tools' && <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="按能力来源筛选">
+        {sources.map(label => <button key={label} type="button" aria-pressed={source === label} onClick={() => {
+          setSource(label); setPluginFilter('all');
+        }} className={cn('cursor-pointer rounded-lg px-3 py-2 text-xs font-medium', source === label
+          ? 'bg-[var(--coss-brand-soft)] text-[var(--coss-brand-fg)]' : 'text-[var(--coss-muted)] hover:bg-[var(--coss-surface-subtle)]')}>
+          {label} · {label === '全部来源' ? tools.length : tools.filter(t => sourceOf(t) === label).length}</button>)}
+        {source === 'MCP' && <a href="#extensions/mcp" className="ml-auto text-xs text-[var(--coss-brand-fg)]">同步与审核 →</a>}
+        {source === '技能' && <a href="#extensions/skills" className="ml-auto text-xs text-[var(--coss-brand-fg)]">管理技能 →</a>}
+        {source === '子代理' && <a href="#ext:ext-subagent" className="ml-auto text-xs text-[var(--coss-brand-fg)]">子代理编排 →</a>}
+      </div>}
       {/* 4-column filter bar */}
       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
         <label className="space-y-1">

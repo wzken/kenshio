@@ -70,7 +70,9 @@ export class CallLedger {
       first_url TEXT,
       attempts TEXT
     )`);
-    try { this.db.exec('ALTER TABLE ext_research_calls ADD COLUMN attempts TEXT'); } catch { /* already migrated */ }
+    // 无版本标记：先只读校验当前日志列，结构不符时不得补列或创建索引。
+    this.db.prepare(`SELECT id, ts, tool, service, ok, status, query, ms, cost, results,
+      error, first_title, first_url, attempts FROM ext_research_calls LIMIT 0`).all();
     this.db.exec('CREATE INDEX IF NOT EXISTS idx_ext_research_calls_ts ON ext_research_calls(ts)');
   }
 

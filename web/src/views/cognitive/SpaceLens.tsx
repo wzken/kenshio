@@ -17,11 +17,14 @@ import ForceGraph2D, {
 } from 'react-force-graph-2d';
 import {
   ArrowUpRight,
+  BookOpen,
+  ClipboardCheck,
   Compass,
   Expand,
   Image as ImageIcon,
   Layers,
   List,
+  MessageCircle,
   Minimize2,
   Minus,
   Pause,
@@ -29,6 +32,7 @@ import {
   Plus,
   RotateCcw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Sun,
@@ -66,6 +70,8 @@ import type { ScopeSelection } from '../../lib/use-scope-selection';
 import { emitToast as showToast } from '../../lib/use-toast';
 import { ScopeField } from '../../components/ScopeField';
 import { MemoryReviews } from './MemoryReviews';
+import { MemoryWorkbench } from './MemoryWorkbench';
+import { parseScopeKey } from '../../../../src/ledger/scope-key';
 import { Button, Modal } from '../../components/ui/coss';
 import './space-lens.css';
 
@@ -314,30 +320,73 @@ function drawOrbitalRing(
   ctx.restore();
 }
 
-export function SpaceLens({
-  theme,
-  scope,
-  focusAtomId,
-  onFocusApplied,
-  distillAvailable,
-}: {
+interface SpaceProps {
   theme: 'light' | 'dark';
   scope: ScopeSelection;
   focusAtomId?: string;
   onFocusApplied?: () => void;
   distillAvailable: boolean;
-}): React.JSX.Element {
-  const [loadedGraph, setLoadedGraph] = React.useState<{ scopeKey: string; data: StudioGraph } | null>(null);
-  const graph = loadedGraph?.scopeKey === scope.scopeKey ? loadedGraph.data : null;
+  managementAvailable: boolean;
+}
+
+export function SpaceLens(props: SpaceProps): React.JSX.Element {
+  const { scope, managementAvailable, distillAvailable } = props;
+  const valid = parseScopeKey(scope.scopeKey);
+  const writable = managementAvailable && distillAvailable;
+  return <div className="memory-space">
+    <div className="memory-scope">
+      <h2><MessageCircle size={16} />对话空间</h2>
+      <ScopeField compact scopes={scope.scopes} value={scope.scopeKey} onChange={scope.setScopeKey}
+        loading={scope.loading} error={scope.error} manual={scope.manual} onManualChange={scope.setManual} onReload={scope.reload} />
+      {valid && <div className="memory-access">
+        <strong><ShieldCheck size={14} />共享分区 · {writable ? '允许学习' : managementAvailable ? '禁止新增与修正' : '仅浏览记忆'}</strong>
+        <p>{scope.scopeKey} · 不含独立人格记忆</p>
+      </div>}
+    </div>
+    {valid ? <ScopedSpace key={JSON.stringify([scope.scopeKey, managementAvailable, writable])} {...props} distillAvailable={writable} />
+      : scope.loading ? <p role="status" className="memory-empty">正在加载对话空间…</p>
+      : <section className="memory-start" aria-label="选择记忆范围">
+          <div>
+            <BookOpen size={24} />
+            <h3>{scope.scopeKey ? '请检查对话空间标识' : '选择要查看的对话空间'}</h3>
+            <p>{scope.manual ? '按「平台:类型:目标」输入完整标识。群聊使用 group，私聊使用 private，目标填写实际群号或会话 ID。'
+              : '可以从上方选择已有会话。还没有记录？先在「聊天」中发送消息，再刷新空间列表。'}</p>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="brand" onClick={() => scope.setManual(!scope.manual)}>{scope.manual ? '从列表选择' : '手填空间标识'}</Button>
+              <Button size="sm" variant="outline" onClick={scope.reload}>刷新空间列表</Button>
+            </div>
+          </div>
+          <ul>
+            <li><List size={17} /><div><strong>按内容查找</strong><p>用关键词、日期或信源筛选事实和原始对话。</p></div></li>
+            <li><Compass size={17} /><div><strong>在星图追溯</strong><p>沿连线核对记忆来源，回放不同时间的关系。</p></div></li>
+            <li><ShieldCheck size={17} /><div><strong>按空间隔离</strong><p>只显示所选会话的共享记忆，不含独立人格记忆。</p></div></li>
+          </ul>
+        </section>}
+  </div>;
+}
+
+// 作用域或权限变化时整体卸载，隔离草稿、确认回调、证据、媒体缓存与上次撤销。
+function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied: clearExternalFocus,
+  distillAvailable, managementAvailable }: SpaceProps): React.JSX.Element {
+  const [jump, setJump] = React.useState<string>();
+  const [graphAnchor, setGraphAnchor] = React.useState(externalFocus);
+  const focusAtomId = externalFocus ?? jump;
+  const onFocusApplied = React.useCallback(() => {
+    setJump(undefined);
+    if (externalFocus) clearExternalFocus?.();
+  }, [externalFocus, clearExternalFocus]);
+  const [loadedGraph, setLoadedGraph] = React.useState<{ anchor?: string; data: StudioGraph } | null>(null);
+  const graph = loadedGraph && loadedGraph.anchor === graphAnchor ? loadedGraph.data : null;
   const [health, setHealth] = React.useState<StudioHealth | null>(null);
   const [members, setMembers] = React.useState<StudioMember[]>([]);
   const [membersOpen, setMembersOpen] = React.useState(false);
   const [claimOpen, setClaimOpen] = React.useState(false);
+  const [correction, setCorrection] = React.useState<StudioEvidence['atom']>();
   const [claimDraft, setClaimDraft] = React.useState<{
     content: string;
     subjectKey: string;
     visibility: ClaimVisibility;
-  }>(() => ({ content: '', subjectKey: '', visibility: defaultClaimVisibility('') }));
+  }>(() => ({ content: '', subjectKey: '', visibility: defaultClaimVisibility(scope.scopeKey) }));
   const [claiming, setClaiming] = React.useState(false);
   const [distilling, setDistilling] = React.useState(false);
 
@@ -353,7 +402,7 @@ export function SpaceLens({
       return 'starmap';
     }
   });
-  const [viewMode, setViewMode] = React.useState<'graph' | 'list'>('graph');
+  const [viewMode, setViewMode] = React.useState<'graph' | 'list' | 'reviews'>(externalFocus ? 'graph' : 'list');
 
   const [kindFilters, setKindFilters] = React.useState<Record<KindFilter, boolean>>({
     entity: true,
@@ -378,11 +427,14 @@ export function SpaceLens({
   const [zoomPct, setZoomPct] = React.useState(100);
   const [selectedId, setSelectedId] = React.useState<string | undefined>();
   const [hoveredId, setHoveredId] = React.useState<string | undefined>();
-  const [evidence, setEvidence] = React.useState<StudioEvidence | null>(null);
+  const [detail, setEvidence] = React.useState<StudioEvidence | null>(null);
+  const evidence = detail?.atom.id === selectedId ? detail : null;
+  const [evidenceError, setEvidenceError] = React.useState('');
   const [evidenceLoading, setEvidenceLoading] = React.useState(false);
   const [lightboxUrl, setLightboxUrl] = React.useState<string | null>(null);
   const [lastForget, setLastForget] = React.useState<{ atomId: string; linkId: string } | null>(null);
   const [confirmState, setConfirmState] = React.useState<ConfirmState | null>(null);
+  const [confirming, setConfirming] = React.useState(false);
 
   const [loading, setLoading] = React.useState(false);
   const [reload, setReload] = React.useState(0);
@@ -467,10 +519,13 @@ export function SpaceLens({
         return res.blob();
       })
       .then((blob) => {
+        if (!cache.has(url)) return;
         const objectUrl = URL.createObjectURL(blob);
+        cache.set(url, { status: 'loading', objectUrl });
         const img = new Image();
         img.decoding = 'async';
         img.onload = () => {
+          if (!cache.has(url)) return;
           cache.set(url, { status: 'ready', img, objectUrl });
           setImageCacheTick((n) => n + 1);
         };
@@ -485,24 +540,17 @@ export function SpaceLens({
       });
   }, []);
 
-  // 切换作用域时重置状态
   React.useEffect(() => {
-    setClaimDraft((current) => ({ ...current, visibility: defaultClaimVisibility(scope.scopeKey) }));
-    setSelectedId(undefined);
-    setHoveredId(undefined);
-    setEvidence(null);
-    setSearchQuery('');
-    setAtSeq(null);
-    setPlaying(false);
-    posCacheRef.current.clear();
-    initialFitDoneRef.current = false;
-  }, [scope.scopeKey]);
+    if (externalFocus) {
+      setGraphAnchor(externalFocus);
+      setViewMode('graph');
+    }
+  }, [externalFocus]);
 
   // 拉取图谱数据（支持 atSeq 历史切片）
   React.useEffect(() => {
-    if (!scope.scopeKey) {
+    if (viewMode !== 'graph') {
       setLoadedGraph(null);
-      setHealth(null);
       return;
     }
     let cancelled = false;
@@ -511,16 +559,18 @@ export function SpaceLens({
     fetchGraph(scope.scopeKey, {
       hops,
       maxNodes,
+      focusAtomId: graphAnchor,
       category,
       sourceTrust,
       access,
       ...(atSeq !== null ? { atSeq } : {}),
     })
       .then((next) => {
-        if (!cancelled) setLoadedGraph({ scopeKey: scope.scopeKey, data: next });
+        if (next.nodes.some(node => node.scopeKey !== scope.scopeKey)) throw new Error('星图作用域不匹配');
+        if (!cancelled) setLoadedGraph({ anchor: graphAnchor, data: next });
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(friendlyError(err));
+        if (!cancelled) { setLoadedGraph(null); setError(friendlyError(err)); }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -528,7 +578,7 @@ export function SpaceLens({
     return () => {
       cancelled = true;
     };
-  }, [scope.scopeKey, hops, maxNodes, atSeq, reload, category, sourceTrust, access]);
+  }, [scope.scopeKey, hops, maxNodes, atSeq, reload, category, sourceTrust, access, viewMode, graphAnchor]);
 
   // 拉取记忆健康度
   React.useEffect(() => {
@@ -539,7 +589,7 @@ export function SpaceLens({
     let cancelled = false;
     fetchHealth(scope.scopeKey)
       .then((next) => {
-        if (!cancelled) setHealth(next);
+        if (!cancelled) setHealth(next.scopeKey === scope.scopeKey ? next : null);
       })
       .catch(() => {
         if (!cancelled) setHealth(null);
@@ -567,8 +617,10 @@ export function SpaceLens({
 
   // 选中节点时加载证据溯源与关联详情
   React.useEffect(() => {
+    setEvidenceError('');
+    setEvidence(null);
     if (!selectedId || !scope.scopeKey) {
-      setEvidence(null);
+      setEvidenceLoading(false);
       return;
     }
     let cancelled = false;
@@ -576,11 +628,14 @@ export function SpaceLens({
     fetchEvidence(selectedId, scope.scopeKey)
       .then((next) => {
         if (cancelled) return;
+        if (next.atom.id !== selectedId || !('scopeKey' in next.atom) || next.atom.scopeKey !== scope.scopeKey) {
+          throw new Error('记忆详情与当前选择不匹配');
+        }
         setEvidence(next);
         if (next.atom.mediaSha256) ensureBlobImage(next.atom.mediaSha256, scope.scopeKey);
       })
-      .catch(() => {
-        if (!cancelled) setEvidence(null);
+      .catch((err: unknown) => {
+        if (!cancelled) setEvidenceError(friendlyError(err));
       })
       .finally(() => {
         if (!cancelled) setEvidenceLoading(false);
@@ -741,7 +796,8 @@ export function SpaceLens({
     [nodeById, stageSize.width],
   );
 
-  // Let the layout settle before moving the camera, and suppress the default fit after focus.
+  // Show the matching record immediately. Cold or throttled canvases can take
+  // seconds to settle; the camera still gets the final physics coordinates.
   const applyFocus = React.useCallback(() => {
     if (!focusAtomId || loading || error || !nodeById.has(focusAtomId) || !flyToNode(focusAtomId)) return false;
     initialFitDoneRef.current = true;
@@ -750,7 +806,7 @@ export function SpaceLens({
   }, [focusAtomId, loading, error, nodeById, flyToNode, onFocusApplied]);
 
   React.useEffect(() => {
-    if (!focusAtomId || !graph || loading || error) return;
+    if (!focusAtomId || focusAtomId !== graphAnchor || !graph || loading || error) return;
     if (!nodeById.has(focusAtomId)) {
       const target = graph.nodes.find((node) => node.id === focusAtomId);
       if (target) {
@@ -767,10 +823,11 @@ export function SpaceLens({
     if (viewMode === 'list') {
       settledNodesRef.current = null;
       setViewMode('graph');
-    } else if (settledNodesRef.current === graphData.nodes) {
-      applyFocus();
+    } else {
+      setSelectedId(focusAtomId);
+      if (settledNodesRef.current === graphData.nodes) applyFocus();
     }
-  }, [focusAtomId, graph, loading, error, nodeById, kindFilters, showToast, onFocusApplied, viewMode, graphData.nodes, applyFocus]);
+  }, [focusAtomId, graphAnchor, graph, loading, error, nodeById, kindFilters, showToast, onFocusApplied, viewMode, graphData.nodes, applyFocus]);
 
   // 搜索候选（支持按正文、主题名、序号快速飞跃）
   const searchResults = React.useMemo(() => {
@@ -1079,22 +1136,30 @@ export function SpaceLens({
   );
 
   // 业务操作：手动录入记忆、触发整理、回滚版本、遗忘记忆、收权成员
-  const handleCreateClaim = async (event: React.FormEvent) => {
-    event.preventDefault();
-    if (!scope.scopeKey || !claimDraft.content.trim()) return;
+  const openEditor = (target?: StudioEvidence['atom']) => {
+    if (!distillAvailable || (target && target.kind !== 'claim')) return;
+    setCorrection(target);
+    setClaimDraft({ content: target?.content ?? '', subjectKey: '', visibility: defaultClaimVisibility(scope.scopeKey) });
+    setClaimOpen(true);
+  };
+  const handleCreateClaim = async () => {
+    if (!distillAvailable || claiming || !claimDraft.content.trim() || claimDraft.content.length > 4000
+      || correction?.content.trim() === claimDraft.content.trim()) return;
     setClaiming(true);
     try {
       const res = await createClaim({
         scopeKey: scope.scopeKey,
         content: claimDraft.content.trim(),
-        ...(claimDraft.subjectKey.trim() ? { subjectKey: claimDraft.subjectKey.trim() } : {}),
-        visibility: claimDraft.visibility,
+        ...(correction ? { supersedeAtomId: correction.id } : {
+          subjectKey: claimDraft.subjectKey.trim() || undefined, visibility: claimDraft.visibility,
+        }),
       });
       setClaimOpen(false);
       setClaimDraft({ content: '', subjectKey: '', visibility: defaultClaimVisibility(scope.scopeKey) });
-      showToast('已录入长期记忆并加入星图', 'success');
+      showToast(correction ? '已追加新版本，原记忆保留在历史中' : '已录入长期记忆', 'success');
       refresh();
-      if (res.atom?.id) setSelectedId(res.atom.id);
+      setSelectedId(viewMode === 'graph' ? res.atom.id : undefined);
+      if (viewMode === 'graph') setGraphAnchor(res.atom.id);
     } catch (err) {
       showToast(`${friendlyError(err)} 请检查内容后重试。`, 'error');
     } finally {
@@ -1103,11 +1168,11 @@ export function SpaceLens({
   };
 
   const handleDistill = async () => {
-    if (!scope.scopeKey || distilling) return;
+    if (!distillAvailable || distilling) return;
     setDistilling(true);
     try {
       const res = await distillScope(scope.scopeKey);
-      showToast(res.message || '记忆整理已完成', 'success');
+      showToast(res.message || (res.ok ? '记忆整理已完成' : '本次没有完成整理'), res.ok ? 'success' : 'info');
       refresh();
     } catch (err) {
       showToast(`${friendlyError(err)} 请稍后重试或检查模型路由。`, 'error');
@@ -1116,7 +1181,13 @@ export function SpaceLens({
     }
   };
 
+  const confirmDistill = () => setConfirmState({
+    title: '整理当前空间的记忆？', message: '将调用蒸馏模型处理待整理的消息，可能新增或更替长期事实，并消耗模型预算。',
+    confirmText: '开始整理', danger: false, run: handleDistill,
+  });
+
   const handleRollback = (linkId: string, mergedAtomId?: string) => {
+    if (!managementAvailable) return;
     setConfirmState({
       title: mergedAtomId ? '撤销整个合并批次？' : '撤销这次记忆更新？',
       message: mergedAtomId ? '撤销合并后将恢复这一批次的旧记忆。' : '撤销后将恢复上一版本的记忆为当前生效状态，历史留痕仍完整保留。',
@@ -1126,7 +1197,7 @@ export function SpaceLens({
         try {
           if (mergedAtomId) await rollbackSupersedeBatch(mergedAtomId, scope.scopeKey);
           else await rollbackSupersede(linkId, scope.scopeKey);
-          showToast('已撤销该次记忆更新，星图已刷新', 'success');
+          showToast('已撤销该次记忆更新', 'success');
           setLastForget(null);
           refresh();
         } catch (err) {
@@ -1136,16 +1207,18 @@ export function SpaceLens({
     });
   };
 
-  const handleForget = (atomId: string) => {
+  const handleForget = (atomId: string, seq: number) => {
+    if (!managementAvailable) return;
     setConfirmState({
-      title: '遗忘这条记忆？',
-      message: '遗忘后这条记忆将不再参与后续对话召回，你随时可以在当前会话内一键撤销。',
-      confirmText: '确认遗忘',
+      title: `归档记忆 #${seq}？`,
+      message: '归档会让这条记忆停止参与召回，保留原文和版本记录。可通过撤销遗忘恢复。',
+      confirmText: '确认归档',
       danger: true,
       run: async () => {
         try {
           const res = await forgetClaim(atomId, scope.scopeKey, '用户手动遗忘');
           setLastForget({ atomId, linkId: res.linkId });
+          setSelectedId(undefined);
           showToast('已遗忘该条记忆（可点击顶部撤销按钮恢复）', 'info');
           refresh();
         } catch (err) {
@@ -1190,12 +1263,29 @@ export function SpaceLens({
     return () => document.removeEventListener('fullscreenchange', onFs);
   }, []);
 
+  // 通用弹窗挂在 body，浏览器全屏时不属于可见子树。
+  React.useEffect(() => {
+    if ((claimOpen || confirmState || membersOpen) && document.fullscreenElement === wrapRef.current && wrapRef.current) {
+      void document.exitFullscreen();
+    }
+  }, [claimOpen, confirmState, membersOpen]);
+
   const selectedNode = selectedId ? nodeById.get(selectedId) : undefined;
   const selectedMediaSha = selectedNode?.mediaSha256 ?? evidence?.atom?.mediaSha256;
   const selectedMediaUrl = selectedMediaSha ? scopedMediaUrl(selectedMediaSha, selectedNode?.scopeKey ?? scope.scopeKey) : '';
   const selectedMediaSrc = imageCacheRef.current.get(selectedMediaUrl)?.objectUrl ?? selectedMediaUrl;
   const selectedNeighbors = selectedId ? adjacencyMap.get(selectedId) ?? [] : [];
   const mediaNodeCount = graphData.nodes.filter((n) => Boolean(n.mediaSha256)).length;
+  const switchView = (next: typeof viewMode) => {
+    if (next === viewMode) return;
+    setPlaying(false);
+    setSelectedId(undefined);
+    setHoveredId(undefined);
+    setHudOpen(false);
+    if (next === 'graph') setGraphAnchor(undefined);
+    else onFocusApplied();
+    setViewMode(next);
+  };
 
   return (
     <div
@@ -1205,34 +1295,25 @@ export function SpaceLens({
         fullscreen ? 'h-screen bg-[#090c12] p-4' : '',
       )}
     >
-      {scope.scopeKey && !fullscreen && <MemoryReviews key={scope.scopeKey} scopeKey={scope.scopeKey} onApproved={refresh} />}
-      {/* 顶部极简控制条（单行紧凑不折行） */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="memory-toolbar">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <div className="shrink-0">
-            <ScopeField
-              compact
-              scopes={scope.scopes}
-              value={scope.scopeKey}
-              onChange={scope.setScopeKey}
-              loading={scope.loading}
-              error={scope.error}
-              manual={scope.manual}
-              onManualChange={scope.setManual}
-              onReload={scope.reload}
-            />
-          </div>
-
+          {fullscreen && <span className="break-all text-xs text-white">共享分区 · {scope.scopeKey}</span>}
+          {!fullscreen && <div role="group" aria-label="记忆视图" className="memory-switch">
+            <button type="button" aria-pressed={viewMode === 'list'} onClick={() => switchView('list')}><List className="size-4" />记忆清单</button>
+            <button type="button" aria-pressed={viewMode === 'graph'} onClick={() => switchView('graph')}><Compass className="size-4" />星图</button>
+            {managementAvailable && <button type="button" aria-pressed={viewMode === 'reviews'} onClick={() => switchView('reviews')}><ClipboardCheck className="size-4" />记忆审核</button>}
+          </div>}
           {/* 星体搜索直达 */}
-          <div className="relative w-full sm:w-56">
+          {viewMode === 'graph' && <div className="relative w-full sm:w-56"
+            onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setSearchFocused(false); }}
+            onKeyDown={event => { if (event.key === 'Escape') setSearchFocused(false); }}>
             <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
             <input
               type="search"
               value={searchQuery}
               onFocus={() => setSearchFocused(true)}
-              onBlur={() => window.setTimeout(() => setSearchFocused(false), 160)}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索记忆节点一键飞跃…"
+              onChange={(e) => { setSearchFocused(true); setSearchQuery(e.target.value); }}
+              placeholder="搜索正文、主题或 #序号"
               aria-label="搜索记忆节点"
               className="h-8 w-full rounded-[10px] border border-[var(--coss-border-strong)] bg-[var(--coss-input-bg)] pl-8 pr-2.5 text-[13px] text-[var(--coss-text)] outline-none transition-colors placeholder:text-[var(--coss-muted)] focus:border-[var(--coss-brand)]"
             />
@@ -1242,9 +1323,9 @@ export function SpaceLens({
                   <button
                     key={node.id}
                     type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      setViewMode('graph');
+                    onMouseDown={event => event.preventDefault()}
+                    onClick={() => {
+                      setHudOpen(false);
                       flyToNode(node.id, { select: true });
                       setSearchQuery('');
                       setSearchFocused(false);
@@ -1264,11 +1345,11 @@ export function SpaceLens({
                 ))}
               </div>
             )}
-          </div>
+          </div>}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {lastForget && (
+          {lastForget && viewMode !== 'reviews' && (
             <Button
               variant="outline"
               size="xs"
@@ -1280,6 +1361,7 @@ export function SpaceLens({
           )}
 
           {/* 星图 / 清爽模式切换 */}
+          {viewMode === 'graph' && <>
           <Button
             variant="outline"
             size="xs"
@@ -1291,35 +1373,29 @@ export function SpaceLens({
             {isStarmap ? '清爽模式' : '星图模式'}
           </Button>
 
-          {/* 图谱 / 清单视图切换 */}
-          <Button
-            variant="outline"
-            size="xs"
-            onClick={() => setViewMode((m) => (m === 'graph' ? 'list' : 'graph'))}
-            title={viewMode === 'graph' ? '切换为清单浏览' : '切回星图画布'}
-          >
-            {viewMode === 'graph' ? <List className="size-3" /> : <Compass className="size-3" />}
-            {viewMode === 'graph' ? '清单' : '星图'}
-          </Button>
-
           {/* 筛选与健康浮层 */}
           <Button
             variant={hudOpen ? 'secondary' : 'outline'}
+            aria-expanded={hudOpen}
             size="xs"
             onClick={() => setHudOpen((v) => !v)}
           >
             <SlidersHorizontal className="size-3" />
             筛选
           </Button>
-
-          <Button variant="brand" size="xs" disabled={!scope.scopeKey} onClick={() => setClaimOpen(true)}>
+          </>}
+          {viewMode === 'list' && distillAvailable && <Button variant="outline" size="sm" loading={distilling} onClick={confirmDistill}>
+            <Wand2 className="size-3.5" />整理记忆
+          </Button>}
+          {viewMode !== 'reviews' && distillAvailable && <Button variant="brand" size="sm" onClick={() => openEditor()}>
             <Plus className="size-3" />
             录入记忆
-          </Button>
+          </Button>}
         </div>
       </div>
 
-      <div role="group" aria-label="长期记忆筛选" className="flex flex-wrap gap-1.5">
+      {managementAvailable && <MemoryReviews active={viewMode === 'reviews'} scopeKey={scope.scopeKey} onApproved={refresh} writable={distillAvailable} />}
+      {viewMode === 'graph' && <div role="group" aria-label="长期记忆筛选" className="memory-graph-filters">
         <select
           aria-label="情景与承诺"
           value={category ?? ''}
@@ -1359,88 +1435,33 @@ export function SpaceLens({
           <option value="accessed">已访问</option>
           <option value="unaccessed">未访问</option>
         </select>
-      </div>
+        {(category || sourceTrust || access) && <Button variant="ghost" size="sm" onClick={() => setMemoryFilters({})}>清除筛选</Button>}
+        <span className="ml-auto">选择节点查看来源 · 拖动画布或缩放探索</span>
+      </div>}
 
-      {/* 主星图舞台 / 清单视图 */}
-      {viewMode === 'list' ? (
-        <div className="kenshio-surface flex-1 overflow-hidden rounded-[16px]">
-          <div className="flex items-center justify-between border-b border-black/[0.07] px-4 py-3 text-[13px] dark:border-white/[0.07]">
-            <span className="font-medium text-zinc-700 dark:text-zinc-200">
-              共 {graphData.nodes.length} 条记忆节点（含 {mediaNodeCount} 条图文记忆）
-            </span>
-            <span className="text-[12px] text-zinc-400">点击条目可直接飞跃到星图对应位置</span>
-          </div>
-          {graphData.nodes.length === 0 ? (
-            <div className="py-16 text-center text-[13px] text-zinc-400">
-              当前筛选条件下暂无记忆节点
-            </div>
-          ) : (
-            <div className="divide-y divide-black/[0.06] overflow-y-auto dark:divide-white/[0.06]" style={{ maxHeight: '64vh' }}>
-              {graphData.nodes.map((node) => {
-                const mediaUrl = node.mediaSha256 ? scopedMediaUrl(node.mediaSha256, node.scopeKey) : '';
-                const mediaEntry = imageCacheRef.current.get(mediaUrl);
-                return (
-                  <button
-                    key={node.id}
-                    type="button"
-                    onClick={() => {
-                      setViewMode('graph');
-                      window.setTimeout(() => flyToNode(node.id, { select: true }), 80);
-                    }}
-                    className="flex w-full cursor-pointer items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-black/[0.025] dark:hover:bg-white/[0.03]"
-                  >
-                    {node.mediaSha256 ? (
-                      <div className="size-10 shrink-0 overflow-hidden rounded-full border border-black/[0.1] bg-zinc-100 dark:border-white/[0.12] dark:bg-zinc-900">
-                        <img
-                          src={mediaEntry?.objectUrl ?? mediaUrl}
-                          alt=""
-                          className="size-full object-cover"
-                        />
-                      </div>
-                    ) : (
-                      <span className={cn('size-2.5 shrink-0 rounded-full', KIND_META[node.kind].dotClass)} />
-                    )}
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
-                        {node.fullLabel}
-                      </div>
-                      <div className="mt-0.5 flex items-center gap-2 text-[12px] text-zinc-400">
-                        {node.kind === 'utterance' && (
-                          <>
-                            <span
-                              className={cn(
-                                'rounded px-1.5 py-0.5 font-medium',
-                                node.authorRole === 'bot'
-                                  ? 'bg-zinc-200/80 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300'
-                                  : 'bg-teal-50 text-teal-700 dark:bg-teal-950/50 dark:text-teal-300',
-                              )}
-                            >
-                              {speakerLabel(node)}
-                            </span>
-                            <span>·</span>
-                          </>
-                        )}
-                        <span>{KIND_META[node.kind].label}</span>
-                        <span>·</span>
-                        <span>{formatRelativeTime(node.createdAt)}</span>
-                        <span>·</span>
-                        <span>{node.degree} 条关联</span>
-                      </div>
-                    </div>
-                    <ArrowUpRight className="size-3.5 shrink-0 text-zinc-400" />
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      ) : (
+      <MemoryWorkbench active={viewMode === 'list'} scopeKey={scope.scopeKey} revision={reload}
+        health={health} selectedId={selectedId} evidence={evidence} error={evidenceError}
+        mediaSrc={imageCacheRef.current.get(selectedMediaUrl)?.objectUrl} onPreview={setLightboxUrl}
+        onSelect={setSelectedId} onRefresh={refresh}
+        onCreate={distillAvailable ? () => openEditor() : undefined}
+        onCorrect={distillAvailable ? openEditor : undefined}
+        onArchive={managementAvailable ? handleForget : undefined}
+        onRollback={managementAvailable ? handleRollback : undefined}
+        onJump={(id) => {
+          setSelectedId(undefined);
+          setGraphAnchor(id);
+          setJump(id);
+          setMemoryFilters({});
+          setAtSeq(null);
+          setViewMode('graph');
+        }} />
+      {viewMode === 'graph' && (
         <div
           ref={stageRef}
           data-testid="space-canvas"
           className={cn(
             'space-lens-stage relative overflow-hidden border',
-            fullscreen ? 'flex-1 min-h-0' : 'h-[calc(100vh-10.2rem)] min-h-[480px]',
+            fullscreen ? 'flex-1 min-h-0' : 'memory-graph-stage',
             isStarmap
               ? 'is-starmap border-white/[0.1]'
               : 'is-classic border-black/[0.08] dark:border-white/[0.08]',
@@ -1498,7 +1519,7 @@ export function SpaceLens({
                 onNodeClick={(node) => {
                   if (node?.id) flyToNode(String(node.id), { select: true });
                 }}
-                onBackgroundClick={() => setSelectedId(undefined)}
+                onBackgroundClick={() => { onFocusApplied(); setSelectedId(undefined); }}
                 onZoom={({ k }) => {
                   currentZoomRef.current = k;
                   const nextPct = Math.round(k * 100);
@@ -1534,24 +1555,29 @@ export function SpaceLens({
 
           {!loading && !error && graph && graphData.nodes.length === 0 && (
             <div className="absolute inset-0 z-10 flex items-center justify-center p-4">
-              <div className={cn('max-w-sm space-y-2.5 rounded-2xl p-5 text-center text-[13px]', isStarmap ? 'starmap-hud' : 'classic-hud')}>
-                <Sparkles className="mx-auto size-5 text-[var(--coss-brand-fg)]" />
-                <p className="font-medium">当前视野暂无记忆星点</p>
+              <div className={cn('max-w-sm space-y-2.5 p-4 text-center text-[13px]', isStarmap && 'text-slate-100')}>
+                <Compass className="mx-auto size-7" />
+                <p className="text-base font-semibold">当前视野没有可见节点</p>
                 <p className="opacity-75">
-                  {graph.nodes.length > 0
-                    ? '你可以打开「显示孤立记忆」或放宽类型筛选查看全部节点。'
-                    : '开始一段对话或点击右上角「录入记忆」，星图将随之生长。'}
+                  {graph.nodes.length > 0 ? '部分节点已隐藏，可显示原始对话和无连线的记忆。'
+                    : category || sourceTrust || access || atSeq !== null ? '试试清除筛选，回到最新的记忆。'
+                    : distillAvailable ? '先录入一条长期事实，或在当前空间开始对话。' : '可切换对话空间，或返回清单查看原始对话。'}
                 </p>
-                <div className="flex justify-center gap-2 pt-1">
+                <div className="flex flex-wrap justify-center gap-2 pt-1">
                   {graph.nodes.length > 0 ? (
-                    <Button variant="outline" size="xs" onClick={() => setShowOrphans(true)}>
-                      显示孤立记忆
+                    <Button variant="outline" size="sm" onClick={() => {
+                      setKindFilters({ entity: true, claim: true, directive: true, utterance: true });
+                      setShowOrphans(true); setShowUtterances(true);
+                    }}>
+                      显示全部已加载节点
                     </Button>
-                  ) : (
-                    <Button variant="brand" size="xs" onClick={() => setClaimOpen(true)}>
-                      录入首条记忆
+                  ) : category || sourceTrust || access || atSeq !== null ? (
+                    <Button size="sm" variant="outline" onClick={() => { setMemoryFilters({}); setPlaying(false); setAtSeq(null); }}>清除筛选并回到最新</Button>
+                  ) : distillAvailable ? (
+                    <Button variant="brand" size="sm" onClick={() => openEditor()}>
+                      录入记忆
                     </Button>
-                  )}
+                  ) : <Button size="sm" variant="outline" onClick={refresh}>刷新星图</Button>}
                 </div>
               </div>
             </div>
@@ -1596,7 +1622,7 @@ export function SpaceLens({
           {hudOpen && (
             <div
               className={cn(
-                'absolute left-3 top-14 z-20 w-72 space-y-3 rounded-2xl p-3.5 text-[13px]',
+                'absolute left-3 top-14 z-30 max-h-[calc(100%-4.25rem)] w-72 max-w-[calc(100%-1.5rem)] space-y-3 overflow-y-auto rounded-2xl p-3.5 text-[13px]',
                 isStarmap ? 'starmap-hud' : 'classic-hud text-zinc-800 dark:text-zinc-100',
               )}
             >
@@ -1721,7 +1747,7 @@ export function SpaceLens({
               )}
 
               <div className="flex items-center gap-1.5 border-t border-white/10 pt-2.5">
-                {distillAvailable && <Button variant="outline" size="xs" className="flex-1" loading={distilling} onClick={() => void handleDistill()}>
+                {distillAvailable && <Button variant="outline" size="xs" className="flex-1" loading={distilling} onClick={confirmDistill}>
                   <Wand2 className="size-3" />
                   整理记忆
                 </Button>}
@@ -1788,7 +1814,7 @@ export function SpaceLens({
           {maxSeq > 1 && (
             <div
               className={cn(
-                'absolute bottom-3 left-1/2 z-10 flex w-[min(25rem,calc(100%-10rem))] -translate-x-1/2 items-center gap-2.5 rounded-full px-3.5 py-2 text-[12px]',
+                'memory-timeline absolute bottom-3 left-1/2 z-10 flex w-[min(25rem,calc(100%-17rem))] -translate-x-1/2 items-center gap-2.5 rounded-full px-3.5 py-2 text-[12px]',
                 isStarmap ? 'starmap-hud' : 'classic-hud text-zinc-700 dark:text-zinc-200',
               )}
             >
@@ -1860,7 +1886,7 @@ export function SpaceLens({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setSelectedId(undefined)}
+                  onClick={() => { onFocusApplied(); setSelectedId(undefined); }}
                   aria-label="关闭详情抽屉"
                   className="cursor-pointer rounded-lg p-1 opacity-70 transition-opacity hover:bg-current/10 hover:opacity-100"
                 >
@@ -1994,7 +2020,7 @@ export function SpaceLens({
                     <Layers className="size-3.5" />
                     <span>证据溯源与版本演进</span>
                   </div>
-                  {evidenceLoading ? (
+                  {evidenceError ? <p role="alert">{evidenceError}</p> : evidenceLoading ? (
                     <div className="space-y-1.5">
                       <div className="h-8 animate-pulse rounded-lg bg-current/10" />
                       <div className="h-8 animate-pulse rounded-lg bg-current/10" />
@@ -2036,13 +2062,13 @@ export function SpaceLens({
                               className="flex items-center justify-between gap-2 rounded-[10px] border border-amber-400/30 bg-amber-500/10 px-2.5 py-2 text-[12px]"
                             >
                               <span className="truncate opacity-90">已被新版本更新替代</span>
-                              <button
+                              {managementAvailable && <button
                                 type="button"
                                 onClick={() => handleRollback(sup.linkId, sup.mergeBatch ? sup.src : undefined)}
                                 className="shrink-0 cursor-pointer rounded-md bg-amber-500/20 px-2 py-0.5 text-[12px] font-medium text-amber-300 hover:bg-amber-500/30"
                               >
                                 {sup.mergeBatch ? '撤销整批合并' : '回滚此版本'}
-                              </button>
+                              </button>}
                             </div>
                           ))}
                         </div>
@@ -2057,14 +2083,17 @@ export function SpaceLens({
                 <span className="truncate font-mono text-[12px] opacity-55" title={formatTime(selectedNode.createdAt)}>
                   {formatScopeKey(scope.scopeKey).label}
                 </span>
-                {selectedNode.isActive && selectedNode.kind !== 'utterance' && (
+                {distillAvailable && selectedNode.isActive && !selectedNode.entityAnchor && selectedNode.rawKind === 'claim' && evidence && (
+                  <button type="button" className="shrink-0 underline" onClick={() => openEditor(evidence.atom)}>修正</button>
+                )}
+                {managementAvailable && selectedNode.isActive && selectedNode.rawKind === 'claim' && (
                   <button
                     type="button"
-                    onClick={() => handleForget(selectedNode.id)}
+                    onClick={() => handleForget(selectedNode.id, selectedNode.seq)}
                     className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-red-400/30 px-2.5 py-1 text-[12px] text-red-400 transition-colors hover:bg-red-500/15"
                   >
                     <Trash2 className="size-3" />
-                    遗忘记忆
+                    归档
                   </button>
                 )}
               </div>
@@ -2102,8 +2131,9 @@ export function SpaceLens({
         onClose={() => !claiming && setClaimOpen(false)}
         preventClose={claiming}
         size="sm"
-        title="录入长期记忆"
-        description={`写入到「${formatScopeKey(scope.scopeKey).label}」并立即在星图中呈现`}
+        className="[overflow-wrap:anywhere]"
+        title={correction ? `修正记忆 #${correction.seq}` : '录入长期记忆'}
+        description={`共享分区 · ${scope.scopeKey}`}
         footer={
           <>
             <Button variant="outline" size="sm" disabled={claiming} onClick={() => setClaimOpen(false)}>
@@ -2113,19 +2143,25 @@ export function SpaceLens({
               variant="brand"
               size="sm"
               loading={claiming}
-              disabled={!claimDraft.content.trim()}
-              onClick={(e) => void handleCreateClaim(e as unknown as React.FormEvent)}
+              disabled={!claimDraft.content.trim() || claimDraft.content.length > 4000 || correction?.content.trim() === claimDraft.content.trim()}
+              onClick={() => void handleCreateClaim()}
             >
-              保存记忆
+              {correction ? '确认修正' : '确认录入'}
             </Button>
           </>
         }
       >
-        <form onSubmit={(e) => void handleCreateClaim(e)} className="space-y-3">
+        <div className="space-y-3">
+          {correction && <div className="text-xs">
+            <p>追加新版本，沿用原主题、可见范围和有效期。旧版停止生效，原文与来源保留在历史中。</p>
+            <blockquote className="mt-2 max-h-28 overflow-auto whitespace-pre-wrap break-words border-l-2 pl-2 opacity-75">{correction.content}</blockquote>
+          </div>}
           <div className="space-y-1">
             <label className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">记忆正文</label>
             <textarea
               rows={3}
+              aria-label="记忆正文"
+              maxLength={4000}
               required
               value={claimDraft.content}
               onChange={(e) => setClaimDraft((d) => ({ ...d, content: e.target.value }))}
@@ -2133,11 +2169,12 @@ export function SpaceLens({
               className="w-full rounded-[10px] border border-[var(--coss-border-strong)] bg-transparent p-2.5 text-[13px] outline-none focus:border-[var(--coss-brand)]"
             />
           </div>
-          <div className="grid grid-cols-2 gap-2.5">
+          {!correction && <div className="grid gap-2.5 sm:grid-cols-2">
             <div className="space-y-1">
               <label className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">关联主题（可选）</label>
               <input
                 type="text"
+                aria-label="关联主题"
                 value={claimDraft.subjectKey}
                 onChange={(e) => setClaimDraft((d) => ({ ...d, subjectKey: e.target.value }))}
                 placeholder="例如：阿明 / 摄影"
@@ -2147,17 +2184,20 @@ export function SpaceLens({
             <div className="space-y-1">
               <label className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">可见范围</label>
               <select
+                aria-label="可见范围"
                 value={claimDraft.visibility}
                 onChange={(e) => setClaimDraft((d) => ({ ...d, visibility: e.target.value as ClaimVisibility }))}
                 className="h-8 w-full rounded-[10px] border border-black/[0.1] bg-white px-2 text-[13px] outline-none dark:border-white/[0.12] dark:bg-[#14161a]"
               >
-                <option value="group_shared">仅当前群内共享</option>
-                <option value="private">仅当前私聊可见</option>
+                {defaultClaimVisibility(scope.scopeKey) === 'private'
+                  ? <option value="private">仅当前私聊可见</option>
+                  : <option value="group_shared">当前群共享</option>}
                 <option value="public">公开记忆</option>
               </select>
             </div>
-          </div>
-        </form>
+          </div>}
+          {!correction && claimDraft.visibility === 'public' && <p className="text-xs text-amber-600">公开记忆可能在其他对话空间被召回，请勿写入私密信息。</p>}
+        </div>
       </Modal>
 
       {/* 群成员别名管理弹窗 */}
@@ -2190,22 +2230,25 @@ export function SpaceLens({
       {/* 通用二次确认弹窗 */}
       <Modal
         open={Boolean(confirmState)}
-        onClose={() => setConfirmState(null)}
+        onClose={() => !confirming && setConfirmState(null)}
+        preventClose={confirming}
         size="sm"
         title={confirmState?.title}
         description={confirmState?.message}
         footer={
           <>
-            <Button variant="outline" size="sm" onClick={() => setConfirmState(null)}>
+            <Button variant="outline" size="sm" disabled={confirming} onClick={() => setConfirmState(null)}>
               取消
             </Button>
             <Button
               variant={confirmState?.danger ? 'destructive' : 'brand'}
+              loading={confirming}
               size="sm"
               onClick={async () => {
-                const task = confirmState;
-                setConfirmState(null);
-                if (task) await task.run();
+                if (!confirmState || confirming) return;
+                setConfirming(true);
+                try { await confirmState.run(); }
+                finally { setConfirming(false); setConfirmState(null); }
               }}
             >
               {confirmState?.confirmText ?? '确认'}
@@ -2213,7 +2256,7 @@ export function SpaceLens({
           </>
         }
       >
-        <p className="text-[13px] text-zinc-500 dark:text-zinc-400">确认后立即生效。</p>
+        <p className="break-all text-[13px] text-zinc-500 dark:text-zinc-400">对话空间：{scope.scopeKey}</p>
       </Modal>
     </div>
   );

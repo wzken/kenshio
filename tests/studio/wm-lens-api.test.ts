@@ -226,8 +226,7 @@ describe('STUDIO-03 Working Memory Lens 数据契约', () => {
     ).run(SCOPE, JSON.stringify({
       enabled: true,
       allowedScopes: [SCOPE],
-      mode: 'local',
-      minValueScore: 0.9,
+      minScore: 0.35,
       followUp: { minSilenceMinutes: 12 },
     }), NOW);
     db.prepare(

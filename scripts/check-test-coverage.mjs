@@ -44,7 +44,7 @@ function collectTargets() {
   // 核心插件：src/plugins/<name>.ts（barrel）与其子目录实现
   for (const file of listTs(path.join(ROOT, 'src', 'plugins'))) targets.push(file);
   // v2 核心目录（M6 CLEAN-03）：src/ledger src/engine src/runtime src/studio src/eval
-  for (const dir of ['ledger', 'engine', 'runtime', 'studio', 'eval']) {
+  for (const dir of ['host', 'ledger', 'engine', 'runtime', 'studio', 'eval']) {
     for (const file of listTs(path.join(ROOT, 'src', dir))) targets.push(file);
   }
   // 内核入口与基础模块

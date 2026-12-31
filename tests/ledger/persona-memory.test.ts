@@ -8,7 +8,7 @@ import { createRecallService } from '../../src/ledger/recall.ts';
 import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
 import { createRecentHistoryService } from '../../src/ledger/recent-history.ts';
 import { indexAtomFts } from '../../src/ledger/indexes.ts';
-import { insertVector, openVectorLedgerDb, seedAtom, selectVisibleIds } from './ledger-test-utils.ts';
+import { insertVector, openVectorLedgerDb, readOnlyContext, seedAtom, selectVisibleIds } from './ledger-test-utils.ts';
 
 const scopeKey = 'qq:group:100';
 const viewer: PrivacyViewer = { scopeKey, network: 'qq', chatType: 'group' };
@@ -107,7 +107,7 @@ describe('Persona Memory 2.0 retrieval boundaries', () => {
     indexed('shared');
     indexed('beta-old', 'beta');
     for (let i = 0; i < 10; i += 1) indexed(`alpha-${i}`, 'alpha');
-    const assembler = createWorkingMemoryAssembler(db, { activeLimit: 2, recentHistory: createRecentHistoryService(db, { activeLimit: 2 }) });
+    const assembler = createWorkingMemoryAssembler(db, { activeLimit: 2, getLongTerm: readOnlyContext(db), recentHistory: createRecentHistoryService(db, { activeLimit: 2 }) });
     const a = assembler.assemble(frameInput(alpha));
     const b = assembler.assemble(frameInput(beta));
     const shared = assembler.assemble(frameInput());
@@ -147,7 +147,7 @@ describe('Persona Memory 2.0 retrieval boundaries', () => {
 
   it('recalls bounded own self memory across chats only in the dynamic segment with JSON framing and stable S1', () => {
     const ledger = setup();
-    const assembler = createWorkingMemoryAssembler(db, { recentHistory: createRecentHistoryService(db) });
+    const assembler = createWorkingMemoryAssembler(db, { getLongTerm: readOnlyContext(db), recentHistory: createRecentHistoryService(db) });
     const before = assembler.assemble(frameInput(alpha));
     const own = ledger.personas.addSelfMemory('alpha', { content: 'I enjoy hiking' });
     ledger.personas.addSelfMemory('beta', { content: 'beta private autobiography' });
@@ -197,7 +197,7 @@ describe('Persona Memory 2.0 retrieval boundaries', () => {
     ledger.personas.create({ id: personaId, name: 'Existing', body: 'Existing persona', memoryMode: 'persona' });
     indexed('existing-persona', personaId);
     const context: PersonaContext = { personaId, memoryMode: 'persona' };
-    const frame = createWorkingMemoryAssembler(db, { recentHistory: createRecentHistoryService(db) }).assemble(frameInput(context));
+    const frame = createWorkingMemoryAssembler(db, { getLongTerm: readOnlyContext(db), recentHistory: createRecentHistoryService(db) }).assemble(frameInput(context));
     expect(frame.segments[1]!.text).toContain('existing-persona');
     expect(frame.segments[2]!.text).not.toContain('角色自我记忆');
     expect(selectVisibleIds(db, createPrivacyWall(db).clause(viewer, 'a', { personaContext: context }))).toEqual(['existing-persona']);

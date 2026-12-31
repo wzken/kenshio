@@ -23,6 +23,17 @@ interface McpTool {
   name: string;
   description?: string;
   enabled?: boolean;
+  pending?: 'added' | 'changed';
+  reviewId?: string;
+  signature?: string;
+  changedFields?: string[];
+  inputSchema?: unknown;
+  outputSchema?: unknown;
+  annotations?: unknown;
+  adminOnly?: boolean;
+  scope?: string;
+  triggers?: string[];
+  resident?: boolean;
 }
 
 interface McpServer {
@@ -30,10 +41,15 @@ interface McpServer {
   name: string;
   url: string;
   enabled: boolean;
-  transport?: string;
+  transport: McpDraft['transport'];
   headers?: Record<string, string>;
   tools?: McpTool[];
+  autoEnableFirstSync?: true;
   lastSyncAt?: number;
+  lastCheckedAt?: number;
+  lastOperation?: 'sync' | 'ping' | 'call';
+  protocolVersion?: string;
+  diff?: { added: string[]; changed: string[]; removed: string[]; truncated: boolean };
   lastPingAt?: number;
   lastLatencyMs?: number;
   lastError?: string;
@@ -50,6 +66,10 @@ interface Skill {
   source: 'webui' | 'disk';
   filePath?: string;
   updatedAt?: number;
+  revision?: number;
+  version?: string;
+  fingerprint?: string;
+  changes?: string[];
 }
 
 interface McpDraft {
@@ -58,9 +78,15 @@ interface McpDraft {
   url: string;
   transport: 'http' | 'sse' | 'streamable-http';
   headersText: string;
+  autoEnableFirstSync: boolean;
 }
 
-const EMPTY_MCP: McpDraft = { id: '', name: '', url: '', transport: 'streamable-http', headersText: '' };
+const fieldNames: Record<string, string> = {
+  inputSchema: '输入参数', outputSchema: '输出结构', annotations: '行为注解', connection: '连接设置',
+  name: '名称', description: '描述', content: '手册内容', enabled: '启停状态', created: '新建',
+};
+const fields = (keys: string[]) => keys.map(key => fieldNames[key] ?? key).join('、');
+const EMPTY_MCP: McpDraft = { id: '', name: '', url: '', transport: 'streamable-http', headersText: '', autoEnableFirstSync: true };
 
 function formatHeadersText(headers?: Record<string, string>): string {
   if (!headers) return '';
@@ -102,13 +128,18 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
   const [mcpDraft, setMcpDraft] = React.useState<McpDraft>(EMPTY_MCP);
   const [editingMcp, setEditingMcp] = React.useState(false);
   const [importJson, setImportJson] = React.useState('');
-  const [toolsModalServer, setToolsModalServer] = React.useState<McpServer | null>(null);
+  const [reviewServerId, setReviewServerId] = React.useState('');
+  const toolsModalServer = servers.find(server => server.id === reviewServerId);
   const [skillDraft, setSkillDraft] = React.useState<{ id?: string; name: string; description: string; content: string }>({ name: '', description: '', content: '' });
   const [editingSkill, setEditingSkill] = React.useState(false);
+  const readOnly = skills.some(skill => skill.id === skillDraft.id && skill.source === 'disk');
   const skillUploadRef = React.useRef<HTMLInputElement | null>(null);
 
   React.useEffect(() => {
     setQuery('');
+    setReviewServerId('');
+    setEditingSkill(false);
+    setEditingMcp(false);
     setSelecting(false);
     setSelectedIds([]);
   }, [section]);
@@ -140,20 +171,29 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
     try {
       const existing = servers.find((server) => server.id === mcpDraft.id);
       const headers = parseHeadersText(mcpDraft.headersText);
-      const data = await api<{ ok?: boolean; error?: string }>('POST', '/api/ext/ext-mcp-skills/mcp', {
-        ...(mcpDraft.id ? { id: mcpDraft.id } : {}),
+      const data = await api<{
+        ok: boolean; error?: string; server?: McpServer; initialSync?: { ok: boolean; error?: string };
+      }>('POST', '/api/ext/ext-mcp-skills/mcp', {
+        ...(mcpDraft.id ? { id: mcpDraft.id } : { autoEnableFirstSync: mcpDraft.autoEnableFirstSync }),
         name: mcpDraft.name.trim(),
         url: mcpDraft.url.trim(),
         transport: mcpDraft.transport,
-        ...(headers ? { headers } : {}),
+        headers: headers ?? {},
         enabled: existing?.enabled !== false,
       });
-      if (data.ok === false) throw new Error(data.error || '保存失败');
+      if (!data.ok || !data.server) throw new Error(data.error || '保存失败');
       setMcpDraft(EMPTY_MCP);
       setImportJson('');
       setEditingMcp(false);
       await load();
-      showToast('MCP 服务已保存', 'success');
+      if (data.initialSync?.ok === false) {
+        showToast(`服务已保存，首次同步失败：${data.initialSync.error || '请检查连接'}。点击「同步」重试。`, 'error');
+      } else if (data.initialSync?.ok) {
+        const count = data.server.tools?.length ?? 0;
+        showToast(`服务已保存，首次同步${count ? `已启用 ${count} 个工具` : '未发现工具'}${data.server.diff?.truncated ? '（仅保留前 64 个）' : ''}`, 'success');
+      } else {
+        showToast(mcpDraft.id ? 'MCP 服务已保存' : '服务已保存，点击「同步」后逐项确认工具', 'success');
+      }
     } catch (err) {
       showToast(errorCopy('保存 MCP 失败', '请检查填写项后重试', err), 'error');
     } finally {
@@ -196,7 +236,7 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
         id: server.id,
         name: server.name,
         url: server.url,
-        transport: server.transport ?? 'streamable-http',
+        transport: server.transport,
         enabled,
       });
       if (data.ok === false) throw new Error(data.error || '切换失败');
@@ -213,9 +253,9 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
     setBusy(`ping:${server.id}`);
     try {
       const data = await api<{ ok?: boolean; latencyMs?: number; error?: string }>('POST', `/api/ext/ext-mcp-skills/servers/${encodeURIComponent(server.id)}/ping`);
+      await load();
       if (data.ok === false) throw new Error(data.error || '连接失败');
       showToast(`连接成功${data.latencyMs !== undefined ? `（${data.latencyMs}ms）` : ''}`, 'success');
-      await load();
     } catch (err) {
       showToast(errorCopy('MCP 连接失败', '请检查服务地址和鉴权后重试', err), 'error');
     } finally {
@@ -231,18 +271,36 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
         server?: McpServer;
         toolsCount?: number;
         added?: number;
+        changed?: number;
         removed?: number;
         error?: string;
       }>('POST', `/api/ext/ext-mcp-skills/mcp/${encodeURIComponent(server.id)}/sync`);
-      if (data.ok === false) throw new Error(data.error || '同步失败');
       await load();
+      if (data.ok === false) throw new Error(data.error || '同步失败');
+      setReviewServerId(server.id);
       const toolsCount = data.toolsCount ?? data.server?.tools?.length ?? 0;
-      showToast(`工具已同步：现有 ${toolsCount} 个（新增 ${data.added ?? 0} / 移除 ${data.removed ?? 0}）`, 'success');
+      showToast(`工具已同步：现有 ${toolsCount} 个（新增 ${data.added ?? 0} / 变更 ${data.changed ?? 0} / 移除 ${data.removed ?? 0}）`, 'success');
     } catch (err) {
       showToast(errorCopy('同步 MCP 工具失败', '请稍后重试', err), 'error');
     } finally {
       setBusy('');
     }
+  };
+
+  const confirmTool = async (server: McpServer, tool: McpTool, enabled: boolean) => {
+    setBusy(`confirm:${tool.name}`);
+    try {
+      const data = await api<{ ok: boolean; error?: string; server?: McpServer }>('POST',
+        `/api/ext/ext-mcp-skills/mcp/${encodeURIComponent(server.id)}/confirm`,
+        { name: tool.name, reviewId: tool.reviewId, signature: tool.signature, enabled });
+      const updated = data.server;
+      if (!data.ok || !updated) throw new Error(data.error || '确认失败');
+      setServers(list => list.map(item => item.id === updated.id ? updated : item));
+      showToast(`${tool.name} 已确认${enabled ? '启用' : '停用'}`, 'success');
+    } catch (err) {
+      await load();
+      showToast(errorCopy('工具确认失败', '请核对最新变更后重试', err), 'error');
+    } finally { setBusy(''); }
   };
 
   const removeMcp = async (server: McpServer) => {
@@ -397,7 +455,7 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
   const keyword = query.trim().toLowerCase();
   const visibleServers = servers.filter((server) => !keyword || `${server.name} ${server.url} ${server.id}`.toLowerCase().includes(keyword));
   const visibleSkills = skills.filter((skill) => !keyword || `${skill.name} ${skill.description} ${skill.id} ${skill.filePath ?? ''}`.toLowerCase().includes(keyword));
-  const allVisibleIds = section === 'skills' ? visibleSkills.map((s) => s.id) : visibleServers.map((s) => s.id);
+  const allVisibleIds = section === 'skills' ? visibleSkills.filter(s => s.source === 'webui').map((s) => s.id) : visibleServers.map((s) => s.id);
   const allSelected = allVisibleIds.length > 0 && allVisibleIds.every((id) => selectedIds.includes(id));
 
   return (
@@ -523,7 +581,7 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
                 <div
                   key={skill.id}
                   onClick={() => {
-                    if (selecting) toggleSelectId(skill.id);
+                    if (selecting) { if (skill.source === 'webui') toggleSelectId(skill.id); }
                     else {
                       setEditingSkill(true);
                       setSkillDraft({ id: skill.id, name: skill.name, description: skill.description, content: skill.content });
@@ -539,7 +597,7 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex min-w-0 flex-1 items-start gap-2.5">
-                      {selecting && (
+                      {selecting && skill.source === 'webui' && (
                         <input
                           type="checkbox"
                           checked={selected}
@@ -553,12 +611,19 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="truncate text-[14px] font-semibold text-zinc-950 dark:text-zinc-50">{skill.name}</span>
                           <span className="rounded-md bg-zinc-100 px-1.5 py-0.5 text-[12px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                            {skill.source === 'disk' ? '本地技能' : 'WebUI'}
+                            {skill.source === 'disk' ? '本地只读' : 'WebUI'}
                           </span>
                         </div>
                         <p className="mt-1.5 line-clamp-2 text-[12.5px] leading-relaxed text-zinc-500 dark:text-zinc-400">
                           {skill.description || '（无描述）'}
                         </p>
+                        <div className="mt-2 flex flex-wrap gap-x-2 gap-y-1 text-xs text-zinc-500">
+                          {skill.version && <span>版本 {skill.version}</span>}
+                          {skill.revision && <span>修订 {skill.revision}</span>}
+                          {skill.fingerprint && <code title="手册内容指纹">#{skill.fingerprint}</code>}
+                          {skill.updatedAt && <span>{new Date(skill.updatedAt).toLocaleString()}</span>}
+                          {skill.changes?.length ? <span>最近变更：{fields(skill.changes)}</span> : null}
+                        </div>
                         {skill.filePath && (
                           <div className="mt-2 flex items-center gap-1.5 font-mono text-[12px] text-zinc-400">
                             <FileText className="size-3.5 shrink-0" />
@@ -581,7 +646,7 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
                       </button>
                       <button
                         type="button"
-                        disabled={busy === `del-skill:${skill.id}`}
+                        disabled={skill.source === 'disk' || busy === `del-skill:${skill.id}`}
                         onClick={() => void removeSkill(skill)}
                         title="删除技能"
                         aria-label={`删除技能 ${skill.name}`}
@@ -591,7 +656,7 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
                       </button>
                       <Switch
                         checked={skill.enabled}
-                        disabled={busy === `toggle-skill:${skill.id}`}
+                        disabled={skill.source === 'disk' || busy === `toggle-skill:${skill.id}`}
                         onCheckedChange={(enabled) => void toggleSkill(skill, enabled)}
                         aria-label={`启用技能 ${skill.name}`}
                       />
@@ -614,7 +679,9 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
             {visibleServers.map((server) => {
               const selected = selectedIds.includes(server.id);
               const toolCount = server.tools?.length ?? 0;
-              const isConnected = server.enabled && !server.lastError && Boolean(server.lastPingAt || server.lastSyncAt || toolCount > 0);
+              const isConnected = server.enabled && !server.lastError && Boolean(server.lastCheckedAt || server.lastPingAt || server.lastSyncAt);
+              const pending = server.tools?.filter(tool => tool.pending).length ?? 0;
+              const active = server.tools?.filter(tool => !tool.pending && tool.enabled !== false).length ?? 0;
               return (
                 <div
                   key={server.id}
@@ -627,8 +694,9 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
                         id: server.id,
                         name: server.name,
                         url: server.url,
-                        transport: (server.transport as McpDraft['transport']) ?? 'streamable-http',
+                        transport: server.transport,
                         headersText: formatHeadersText(server.headers),
+                        autoEnableFirstSync: false,
                       });
                     }
                   }}
@@ -664,7 +732,7 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
                                   : 'bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400',
                             )}
                           >
-                            {server.lastError ? '连接异常' : isConnected ? `已连接${server.lastLatencyMs !== undefined ? ` · ${server.lastLatencyMs}ms` : ''}` : '未连接'}
+                            {!server.enabled ? '已停用' : server.lastError ? '最近检查异常' : isConnected ? '最近检查正常' : '尚未检查'}
                           </span>
                           {server.headersMasked && (
                             <span className="text-[12px] text-teal-700 dark:text-teal-400">已配鉴权头</span>
@@ -674,25 +742,29 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12.5px] text-zinc-500 dark:text-zinc-400">
                           <span className="inline-flex items-center gap-1 font-mono">
                             <Globe className="size-3.5 text-zinc-400" />
-                            {server.transport ?? 'streamable-http'}
+                            {server.transport}
                           </span>
                           <span className="truncate font-mono text-[12px] text-zinc-400">{server.url}</span>
                         </div>
 
+                        <div className="flex flex-wrap gap-x-3 text-xs text-zinc-500">
+                          {server.protocolVersion && <span>协议 {server.protocolVersion}</span>}
+                          {server.lastCheckedAt && <span>最近{{ ping: '测试', sync: '同步', call: '调用' }[server.lastOperation ?? 'ping']} · {server.lastLatencyMs} ms · {new Date(server.lastCheckedAt).toLocaleString()}</span>}
+                        </div>
                         <div className="pt-0.5" onClick={(e) => e.stopPropagation()}>
-                          {toolCount > 0 ? (
+                          {toolCount > 0 || server.diff ? (
                             <button
                               type="button"
-                              onClick={() => setToolsModalServer(server)}
+                              onClick={() => setReviewServerId(server.id)}
                               className="inline-flex cursor-pointer items-center gap-1 text-[12.5px] font-medium text-teal-700 hover:underline dark:text-teal-400"
                             >
                               <Wrench className="size-3.5" />
-                              可用工具 ({toolCount})
+                              工具 {active}/{toolCount} 已启用 · {pending} 待确认 · 查看变更
                             </button>
                           ) : (
                             <span className="inline-flex items-center gap-1 text-[12.5px] text-amber-600 dark:text-amber-400">
                               <AlertTriangle className="size-3.5" />
-                              无可用工具（点击右侧同步拉取）
+                              {server.autoEnableFirstSync ? '首次同步未完成，点击「同步」重试并启用全部工具' : '尚未同步，点击「同步」后逐项确认工具'}
                             </span>
                           )}
                         </div>
@@ -745,14 +817,14 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
         onClose={() => busy !== 'save-mcp' && setEditingMcp(false)}
         preventClose={busy === 'save-mcp'}
         title={mcpDraft.id ? `编辑 MCP · ${mcpDraft.name}` : '新增 MCP 服务器'}
-        description="配置远程 HTTP / SSE / Streamable HTTP 服务地址与可选鉴权头。"
+        description="推荐 Streamable HTTP。旧版 SSE 使用事件端点；免握手的 POST 服务请选择 HTTP。修改地址将清除原鉴权头，连接变更后需重新确认工具。"
         size="lg"
         footer={
           <>
             <Button variant="outline" size="sm" disabled={busy === 'save-mcp'} onClick={() => setEditingMcp(false)}>取消</Button>
             <Button size="sm" loading={busy === 'save-mcp'} onClick={() => void saveMcp()}>
               <Save className="size-3.5" />
-              保存服务
+              {!mcpDraft.id && mcpDraft.autoEnableFirstSync ? (busy === 'save-mcp' ? '正在保存并同步…' : '保存并同步') : '保存服务'}
             </Button>
           </>
         }
@@ -786,6 +858,14 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
               />
             </label>
           </div>
+          {!mcpDraft.id && <div className="space-y-1">
+            <label className="flex items-center gap-2 font-medium">
+              <input type="checkbox" checked={mcpDraft.autoEnableFirstSync} disabled={busy === 'save-mcp'}
+                onChange={e => setMcpDraft({ ...mcpDraft, autoEnableFirstSync: e.target.checked })} />
+              首次同步后启用全部工具
+            </label>
+            <p className="text-xs text-zinc-500">仅对可信服务勾选。取消后需手动同步并逐项确认。后续新增或变更的工具仍需确认。</p>
+          </div>}
           <details className="border-t border-black/[0.06] pt-2.5 dark:border-white/[0.08]">
             <summary className="cursor-pointer text-[12px] font-medium text-teal-700 dark:text-teal-400">从 Claude / Cursor mcpServers JSON 快速导入</summary>
             <div className="mt-2 space-y-2">
@@ -807,31 +887,32 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
         open={editingSkill}
         onClose={() => busy !== 'save-skill' && setEditingSkill(false)}
         preventClose={busy === 'save-skill'}
-        title={skillDraft.id ? `编辑技能 · ${skillDraft.name}` : '新增技能'}
+        title={readOnly ? `查看技能 · ${skillDraft.name}` : skillDraft.id ? `编辑技能 · ${skillDraft.name}` : '新增技能'}
         description="支持标准 SKILL.md（含 YAML front matter 或纯 Markdown 正文）。"
         size="lg"
         footer={
           <>
             <Button variant="outline" size="sm" disabled={busy === 'save-skill'} onClick={() => setEditingSkill(false)}>取消</Button>
-            <Button size="sm" loading={busy === 'save-skill'} onClick={() => void saveSkill()}>
+            {!readOnly && <Button size="sm" loading={busy === 'save-skill'} onClick={() => void saveSkill()}>
               <Save className="size-3.5" />
               保存技能
-            </Button>
+            </Button>}
           </>
         }
       >
         <div className="space-y-3 text-[13px]">
           <label className="block space-y-1">
             <span className="text-[12px] font-medium text-zinc-600 dark:text-zinc-300">名称</span>
-            <Input inputSize="sm" value={skillDraft.name} onChange={(e) => setSkillDraft({ ...skillDraft, name: e.target.value })} placeholder="例如 pdf-workflow" />
+            <Input readOnly={readOnly} inputSize="sm" value={skillDraft.name} onChange={(e) => setSkillDraft({ ...skillDraft, name: e.target.value })} placeholder="例如 pdf-workflow" />
           </label>
           <label className="block space-y-1">
             <span className="text-[12px] font-medium text-zinc-600 dark:text-zinc-300">描述</span>
-            <Input inputSize="sm" value={skillDraft.description} onChange={(e) => setSkillDraft({ ...skillDraft, description: e.target.value })} placeholder="何时触发与适用场景" />
+            <Input readOnly={readOnly} inputSize="sm" value={skillDraft.description} onChange={(e) => setSkillDraft({ ...skillDraft, description: e.target.value })} placeholder="何时触发与适用场景" />
           </label>
           <label className="block space-y-1">
             <span className="text-[12px] font-medium text-zinc-600 dark:text-zinc-300">技能正文（Markdown）</span>
             <textarea
+              readOnly={readOnly}
               rows={12}
               value={skillDraft.content}
               onChange={(e) => setSkillDraft({ ...skillDraft, content: e.target.value })}
@@ -845,20 +926,44 @@ export function McpSkillsPanel({ section = 'mcp', showToast }: McpSkillsPanelPro
       {/* MCP Tools List Modal */}
       <Modal
         open={Boolean(toolsModalServer)}
-        onOpenChange={(open) => { if (!open) setToolsModalServer(null); }}
+        onOpenChange={(open) => { if (!open) setReviewServerId(''); }}
         title={`${toolsModalServer?.name ?? ''} · 工具列表（${toolsModalServer?.tools?.length ?? 0}）`}
-        description={toolsModalServer?.url}
+        description="首次同步可自动启用。后续新增或签名变更的工具需确认，请核对工具行为、参数及权限。"
         size="lg"
-        footer={<Button variant="outline" size="sm" onClick={() => setToolsModalServer(null)}>关闭</Button>}
+        footer={<Button variant="outline" size="sm" onClick={() => setReviewServerId('')}>关闭</Button>}
       >
         <div className="max-h-[60vh] divide-y divide-black/[0.06] overflow-y-auto dark:divide-white/[0.07]">
+          {toolsModalServer?.diff && <div className="space-y-1 break-words pb-3 text-xs text-zinc-500">
+            <div>上次同步 · {toolsModalServer.lastSyncAt && new Date(toolsModalServer.lastSyncAt).toLocaleString()}</div>
+            <div>新增：{toolsModalServer.diff.added.join('、') || '无'}</div>
+            <div>变更：{toolsModalServer.diff.changed.join('、') || '无'}</div>
+            <div>移除：{toolsModalServer.diff.removed.join('、') || '无'}</div>
+            {toolsModalServer.diff.truncated && <div className="text-amber-600">已达到上限，仅保留前 64 个工具。</div>}
+          </div>}
           {(toolsModalServer?.tools ?? []).map((tool) => (
             <div key={tool.name} className="py-2.5 first:pt-0 last:pb-0">
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono text-[13px] font-medium text-zinc-900 dark:text-zinc-100">{tool.name}</span>
-                {tool.enabled === false && <span className="text-[12px] text-amber-600 dark:text-amber-400">已禁用</span>}
+                <span className={cn('shrink-0 text-xs', tool.pending ? 'text-amber-600 dark:text-amber-400' : 'text-zinc-500')}>
+                  {tool.pending ? `${tool.pending === 'added' ? '新增' : '签名变更'} · 待确认` : tool.enabled === false ? '已禁用' : '已启用'}
+                </span>
               </div>
               <p className="mt-0.5 text-[12px] text-zinc-500 dark:text-zinc-400">{tool.description || '暂无描述'}</p>
+              <p className="mt-1 text-xs text-zinc-500">{tool.adminOnly ? '仅管理员' : '按工具策略'} · {tool.scope === 'private' ? '私聊' : tool.scope === 'group' ? '群聊' : '全部会话'} · {tool.resident ? '常驻' : `触发词：${tool.triggers?.join('、') || '未设置'}`}</p>
+              {tool.changedFields?.length ? <p className="mt-1 text-xs text-amber-600">变更项：{fields(tool.changedFields)}</p> : null}
+              <details className="mt-2 text-xs">
+                <summary className="cursor-pointer text-teal-700 dark:text-teal-400">查看工具签名</summary>
+                <pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify({ inputSchema: tool.inputSchema, outputSchema: tool.outputSchema, annotations: tool.annotations }, null, 2)}</pre>
+              </details>
+              {!tool.pending && tool.signature && toolsModalServer && <div className="mt-2">
+                <Button size="xs" variant="outline" disabled={!!busy} onClick={() => void confirmTool(toolsModalServer, tool, tool.enabled === false)}>
+                  {tool.enabled === false ? '启用工具' : '停用工具'}
+                </Button>
+              </div>}
+              {tool.pending && toolsModalServer && <div className="mt-2 flex flex-wrap gap-2">
+                <Button size="xs" disabled={!!busy} onClick={() => void confirmTool(toolsModalServer, tool, true)}>确认并启用</Button>
+                <Button size="xs" variant="outline" disabled={!!busy} onClick={() => void confirmTool(toolsModalServer, tool, false)}>确认并停用</Button>
+              </div>}
             </div>
           ))}
         </div>

@@ -26,6 +26,7 @@ import * as pipelinePlugin from '../../src/engine/pipeline.ts';
 import * as governancePlugin from '../../src/plugins/governance/index.ts';
 import type { TurnRunnerConfig } from '../../src/engine/turn-runner.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
+import { installLongTermProvider } from '../../src/plugins/memory-system.ts';
 import { initLedgerSchema } from '../../src/ledger/schema.ts';
 import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
 import { createRecentHistoryService } from '../../src/ledger/recent-history.ts';
@@ -340,8 +341,10 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
     }));
   }
 
-  const cognitive = createCognitiveLedger(db);
+  const cognitive = createCognitiveLedger(db, () => ctx.get('longTermMemory')?.mode ?? 'off');
   ctx.provide('cognitive', cognitive);
+  ctx.provide('sessionAccess', cognitive);
+  installLongTermProvider(ctx, db, 'full');
   const media = createMediaVault({ db, dataDir, privacy: cognitive.privacy });
   ctx.provide('media', media);
   if (options.visionEnricher) {
@@ -356,7 +359,7 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   }
   const recentHistory = createRecentHistoryService(db);
   ctx.provide('recentHistory', recentHistory);
-  const workingMemory = createWorkingMemoryAssembler(db, { recentHistory });
+  const workingMemory = createWorkingMemoryAssembler(db, { recentHistory, getLongTerm: () => ctx.get('longTermMemory') });
   const access = startAccessLifecycle({ db });
   const recall = { ...createRecallService(db), recordAutoAccess: access.record, queryEmbedding: (text: string, signal: AbortSignal, timeoutMs?: number) => queryEmbeddingForRecall({ llm: llm.service, db, text, signal, timeoutMs, log: { warn: (message, detail) => console.warn(message, detail) } }) };
   ctx.provide('workingMemory', workingMemory);

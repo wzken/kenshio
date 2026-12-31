@@ -2,7 +2,9 @@ import * as React from 'react';
 import { Clock3, Pencil, Play, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, Select, Switch, Textarea } from '../../components/ui/coss';
 import { extApi } from '../../lib/ext-api';
-import { cn, errorCopy } from '../../lib/utils';
+import { api, cn, errorCopy } from '../../lib/utils';
+import { triggerLabel, WorkflowEditor, type Workflow } from './CronWorkflow';
+import { destinations, targetForScope, type Adapter, type Destination, type FleetBot } from './cron-targets';
 import { fetchScopes, type StudioScope } from '../../lib/studio-api';
 import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection, fmtTime } from './shared';
 
@@ -20,6 +22,8 @@ interface CronLog {
 
 interface CronJob {
   id: string;
+  origin?: 'chat' | 'webui';
+  workflow?: Workflow;
   name: string;
   enabled: boolean;
   cron?: string;
@@ -33,6 +37,7 @@ interface CronJob {
 }
 
 interface CronResponse {
+  adapters?: Adapter[];
   jobs?: CronJob[];
   logs?: CronLog[];
   timezone?: string;
@@ -41,6 +46,7 @@ interface CronResponse {
 
 interface FormState {
   editId: string;
+  workflow?: Workflow;
   name: string;
   platform: string;
   sessionId: string;
@@ -63,7 +69,7 @@ const PRESETS = [
 const EMPTY_FORM: FormState = {
   editId: '',
   name: '',
-  platform: 'onebot',
+  platform: '',
   sessionId: '',
   cron: '',
   runAtLocal: '',
@@ -122,11 +128,15 @@ export function CronView({ pluginName }: { pluginName: string }) {
   const [timezone, setTimezone] = React.useState('Asia/Shanghai');
   const [maxJobs, setMaxJobs] = React.useState(10);
   const [scopes, setScopes] = React.useState<StudioScope[]>([]);
+  const [bots, setBots] = React.useState<Destination[]>([]);
+  const [confirmRun, setConfirmRun] = React.useState<CronJob | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState('');
   const [busyId, setBusyId] = React.useState('');
   const [showForm, setShowForm] = React.useState(false);
   const [form, setForm] = React.useState<FormState>(EMPTY_FORM);
+  const timed = !form.workflow || form.workflow.trigger === 'time';
+  const editableFlow = !form.editId || jobs.find(job => job.id === form.editId)?.origin === 'webui';
   const [builderMode, setBuilderMode] = React.useState<'custom' | 'interval' | 'daily' | 'weekly' | 'monthly'>('custom');
   const [builderEvery, setBuilderEvery] = React.useState('30');
   const [builderTime, setBuilderTime] = React.useState('09:00');
@@ -142,7 +152,13 @@ export function CronView({ pluginName }: { pluginName: string }) {
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      const data = await extApi<CronResponse>(pluginName, 'GET', 'jobs');
+      const [data, fleet, authorized] = await Promise.all([
+        extApi<CronResponse>(pluginName, 'GET', 'jobs'),
+        api<{ bots: FleetBot[] }>('GET', '/api/bots').catch(() => ({ bots: [] })),
+        fetchScopes().catch(() => []),
+      ]);
+      setBots(destinations(data.adapters ?? [], fleet.bots));
+      setScopes(authorized);
       setJobs(Array.isArray(data.jobs) ? data.jobs : []);
       setLogs(Array.isArray(data.logs) ? data.logs : []);
       if (data.timezone) setTimezone(data.timezone);
@@ -157,9 +173,6 @@ export function CronView({ pluginName }: { pluginName: string }) {
 
   React.useEffect(() => {
     void load();
-    void fetchScopes()
-      .then(setScopes)
-      .catch(() => setScopes([]));
   }, [load]);
 
   React.useEffect(() => {
@@ -239,7 +252,7 @@ export function CronView({ pluginName }: { pluginName: string }) {
     } else if (mode === 'daily') {
       nextCron = `${mm} ${hh} * * *`;
     } else if (mode === 'weekly') {
-      const wd = Math.min(6, Math.max(0, Number(weekday) || 1));
+      const wd = Math.min(6, Math.max(0, Number(weekday)));
       nextCron = `${mm} ${hh} * * ${wd}`;
     } else {
       const md = Math.min(31, Math.max(1, Number(monthday) || 1));
@@ -250,6 +263,7 @@ export function CronView({ pluginName }: { pluginName: string }) {
   };
 
   const openCreate = () => {
+    setError('');
     setForm(EMPTY_FORM);
     setBuilderMode('custom');
     setCronHint('');
@@ -257,10 +271,12 @@ export function CronView({ pluginName }: { pluginName: string }) {
   };
 
   const openEdit = (job: CronJob) => {
+    setError('');
     setForm({
       editId: job.id,
+      workflow: job.workflow,
       name: job.name,
-      platform: job.target?.platform ?? 'onebot',
+      platform: job.target?.platform ?? '',
       sessionId: job.target?.sessionId ?? '',
       cron: job.cron ?? '',
       runAtLocal: job.runAt ? toLocalDateTimeInput(job.runAt) : '',
@@ -276,7 +292,7 @@ export function CronView({ pluginName }: { pluginName: string }) {
 
   const save = async () => {
     let toolArgs: Record<string, unknown> | undefined;
-    if (form.action === 'tool' && form.toolArgsText.trim()) {
+    if (!form.workflow && form.action === 'tool' && form.toolArgsText.trim()) {
       try {
         const parsed: unknown = JSON.parse(form.toolArgsText);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -291,7 +307,7 @@ export function CronView({ pluginName }: { pluginName: string }) {
     }
     const runAt = form.runAtLocal ? new Date(form.runAtLocal).getTime() : undefined;
     const delayMinutes = form.delayMinutes ? Number(form.delayMinutes) : undefined;
-    if (!form.cron && !runAt && !delayMinutes) {
+    if (timed && !form.cron && !runAt && !delayMinutes) {
       setError('请填写 Cron、精确时间或延迟分钟数。');
       return;
     }
@@ -300,12 +316,13 @@ export function CronView({ pluginName }: { pluginName: string }) {
     try {
       const payload = {
         name: form.name.trim(),
-        ...(form.cron ? { cron: form.cron.trim() } : {}),
-        ...(!form.cron && runAt ? { runAt } : {}),
-        ...(!form.cron && !runAt && delayMinutes ? { delayMinutes } : {}),
-        action: form.action,
-        payload: form.payload,
-        ...(toolArgs ? { toolArgs } : {}),
+        cron: timed ? form.cron.trim() : '',
+        ...(timed && !form.cron && runAt ? { runAt } : {}),
+        ...(timed && !form.cron && !runAt && delayMinutes ? { delayMinutes } : {}),
+        action: form.workflow ? 'agent' : form.action,
+        payload: form.workflow?.prompt ?? form.payload,
+        workflow: form.workflow ?? null,
+        toolArgs: toolArgs ?? null,
         target: { platform: form.platform.trim(), sessionId: form.sessionId.trim() },
       };
       const result = form.editId
@@ -335,7 +352,7 @@ export function CronView({ pluginName }: { pluginName: string }) {
         { enabled: !job.enabled },
       );
       if (result.ok === false) setError(result.error || '切换失败');
-      await load();
+      else await load();
     } catch (err) {
       setError(errorCopy('切换失败', '请稍后重试', err));
     } finally {
@@ -344,16 +361,17 @@ export function CronView({ pluginName }: { pluginName: string }) {
   };
 
   const runNow = async (job: CronJob) => {
+    setConfirmRun(null);
     setBusyId(job.id);
     try {
-      const result = await extApi<{ ok?: boolean; error?: string }>(
+      const result = await extApi<{ ok?: boolean; error?: string; log?: CronLog }>(
         pluginName,
         'POST',
         `jobs/${encodeURIComponent(job.id)}/run`,
-        {},
+        { confirm: true },
       );
-      if (result.ok === false) setError(result.error || '试跑失败');
       await load();
+      if (result.ok === false || result.log?.ok === false) setError(result.error || result.log?.detail || '执行失败');
     } catch (err) {
       setError(errorCopy('试跑失败', '请稍后重试或查看实时日志', err));
     } finally {
@@ -365,9 +383,10 @@ export function CronView({ pluginName }: { pluginName: string }) {
     if (!deleting) return;
     setBusyId(deleting.id);
     try {
-      await extApi(pluginName, 'DELETE', `jobs/${encodeURIComponent(deleting.id)}`);
+      const result = await extApi<{ ok: boolean; error?: string }>(pluginName, 'DELETE', `jobs/${encodeURIComponent(deleting.id)}`);
       setDeleting(null);
-      await load();
+      if (!result.ok) setError(result.error || '删除失败');
+      else await load();
     } catch (err) {
       setError(errorCopy('删除失败', '请稍后重试', err));
     } finally {
@@ -377,13 +396,9 @@ export function CronView({ pluginName }: { pluginName: string }) {
 
   const applyScope = (scopeKey: string) => {
     if (!scopeKey) return;
-    const parts = scopeKey.split(':');
-    const network = parts.shift();
-    setForm((current) => ({
-      ...current,
-      platform: network === 'web' ? 'webchat' : 'onebot',
-      sessionId: parts.join(':'),
-    }));
+    const target = targetForScope(scopeKey, bots, form.platform);
+    setError(target ? '' : '当前网络没有唯一适配器，请先选择对应机器人或手填目标。');
+    setForm(current => ({ ...current, ...(target ?? { sessionId: '' }) }));
   };
 
   return (
@@ -391,7 +406,7 @@ export function CronView({ pluginName }: { pluginName: string }) {
       <ExtPageHeader
         icon={<Clock3 className="size-4.5" />}
         title="定时任务"
-        description={`时区 ${timezone} · 单会话上限 ${maxJobs} 个任务 · Cron 或一次性延迟二选一`}
+        description={`时区 ${timezone} · 每个机器人单会话上限 ${maxJobs} 个任务 · 定时、一次性或会话事件`}
         actions={
           <>
             <Button variant="outline" size="sm" loading={loading} onClick={() => void load()}>
@@ -416,7 +431,7 @@ export function CronView({ pluginName }: { pluginName: string }) {
 
       <ExtSection
         title="任务列表"
-        description="切换启停、立即试跑或编辑规则；删除后不再触发。"
+        description="编辑可预览工作流。立即执行会真实投递，不替代原计划。"
         actions={<Badge variant="outline">{jobs.length} 个</Badge>}
       >
         {loading && jobs.length === 0 ? (
@@ -454,14 +469,14 @@ export function CronView({ pluginName }: { pluginName: string }) {
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">{job.name || job.id}</span>
                         <Badge variant={job.enabled ? 'success' : 'outline'} size="xs">{job.enabled ? '已启用' : '已停用'}</Badge>
-                        <span className="text-[12px] text-zinc-500 dark:text-zinc-400">{ACTION_LABEL[job.action ?? 'message'] ?? job.action}</span>
+                        <span className="text-[12px] text-zinc-500 dark:text-zinc-400">{job.workflow ? `${job.workflow.search ? '搜索 → ' : ''}模型 → 消息` : ACTION_LABEL[job.action ?? 'message'] ?? job.action}</span>
                         {job.cron && <span className="text-[12px] font-medium text-teal-700 dark:text-teal-400">{describeCron(job.cron)}</span>}
                       </div>
                       {job.payload && (
                         <p className="line-clamp-1 text-[12px] text-zinc-600 dark:text-zinc-300">{job.payload}</p>
                       )}
                       <div className="font-mono text-[12px] text-zinc-500 dark:text-zinc-400">
-                        {job.cron || (job.runAt ? fmtTime(job.runAt) : '一次性')} · {job.target?.platform ?? '-'}:{job.target?.sessionId ?? '-'} · 下次 {job.nextRunAt ? fmtTime(job.nextRunAt) : '—'}
+                        {job.cron || (job.runAt ? fmtTime(job.runAt) : job.workflow ? triggerLabel(job.workflow) : '一次性')} · {job.target?.platform ?? '-'}:{job.target?.sessionId ?? '-'} · 下次 {job.enabled && job.nextRunAt ? fmtTime(job.nextRunAt) : '—'}
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -471,9 +486,9 @@ export function CronView({ pluginName }: { pluginName: string }) {
                         onCheckedChange={() => void toggle(job)}
                         aria-label={`${job.name} 启停`}
                       />
-                      <Button variant="outline" size="xs" loading={busyId === job.id} onClick={() => void runNow(job)}>
+                      <Button variant="outline" size="xs" disabled={!!job.workflow && !job.enabled} loading={busyId === job.id} onClick={() => setConfirmRun(job)}>
                         <Play className="size-3.5" />
-                        试跑
+                        立即执行
                       </Button>
                       <Button variant="ghost" size="xs" onClick={() => openEdit(job)}>
                         <Pencil className="size-3.5" />
@@ -527,7 +542,7 @@ export function CronView({ pluginName }: { pluginName: string }) {
         open={showForm}
         onOpenChange={setShowForm}
         title={form.editId ? '编辑定时任务' : '新建定时任务'}
-        description="Cron 或一次性时间至少填写其一；tool/agent 类型仅管理员可创建。"
+        description="选择机器人与会话，再设置触发条件和动作。离线不会切换到其他账号。"
         size="lg"
         footer={
           <>
@@ -537,13 +552,19 @@ export function CronView({ pluginName }: { pluginName: string }) {
         }
       >
         <div className="space-y-4">
+          {error && <p role="alert" className="text-xs text-red-500">{error}</p>}
+          <Select aria-label="选择机器人" value={bots.some(bot => bot.id === form.platform) ? form.platform : ''}
+            onChange={e => setForm({ ...form, platform: e.target.value, sessionId: '' })}>
+            <option value="">选择机器人或在下方手填</option>
+            {bots.map(bot => <option key={bot.id} value={bot.id}>{bot.label}</option>)}
+          </Select>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <label className="space-y-1.5 text-[12px] font-medium">
               <span>任务名称</span>
               <Input value={form.name} onChange={(event) => setForm({ ...form, name: event.target.value })} placeholder="早报提醒" />
             </label>
             <label className="space-y-1.5 text-[12px] font-medium">
-              <span>目标平台</span>
+              <span>适配器 ID</span>
               <Input className="font-mono" value={form.platform} onChange={(event) => setForm({ ...form, platform: event.target.value })} placeholder="onebot" />
             </label>
             <label className="space-y-1.5 text-[12px] font-medium">
@@ -564,7 +585,26 @@ export function CronView({ pluginName }: { pluginName: string }) {
               </Select>
             </label>
           )}
-          <div className="space-y-2">
+          {editableFlow && <Select aria-label="触发与执行方式" value={form.workflow?.trigger ?? 'simple'} onChange={event => {
+            const trigger = event.target.value;
+            const { search, prompt, prefix } = form.workflow ?? { search: undefined, prompt: form.action === 'tool' ? '' : form.payload, prefix: '' };
+            setForm({ ...form, workflow: trigger === 'simple' ? undefined : {
+              trigger: trigger as Workflow['trigger'], search, prompt, prefix, ...(trigger === 'keyword' ? { keyword: '' } : {}),
+            } });
+          }}>
+            <option value="simple">定时或一次性 · 单个动作</option>
+            <option value="time">定时或一次性 · 多步工作流</option>
+            <option value="keyword">会话关键词 · 多步工作流</option>
+            <option value="join">OneBot 成员入群 · 多步工作流</option>
+            <option value="external">已认证的外部事件 · 多步工作流</option>
+          </Select>}
+          {form.workflow?.trigger === 'external' && <div className="space-y-1 break-all text-xs leading-5 text-[var(--coss-muted)]">
+            <p>保存后由已登录的管理客户端发送事件编号。请求只触发预设流程，不能指定消息或收件人。</p>
+            <code>POST /api/ext/{pluginName}/jobs/{form.editId || '任务ID'}/event · {'{"eventId":"event-001"}'}</code>
+          </div>}
+          {form.workflow?.trigger === 'keyword' && <Input maxLength={64} aria-label="会话关键词" placeholder="Bot 管理员发言包含此词且回合已提交时触发" value={form.workflow.keyword ?? ''}
+            onChange={e => setForm({ ...form, workflow: { ...form.workflow!, keyword: e.target.value } })} />}
+          {timed && <><div className="space-y-2">
             <div className="flex flex-wrap items-center gap-1.5">
               {([
                 ['interval', '每隔 N 分钟'],
@@ -697,8 +737,10 @@ export function CronView({ pluginName }: { pluginName: string }) {
                 placeholder="例如 30"
               />
             </label>
-          </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          </div></>}
+          {form.workflow ? <WorkflowEditor value={form.workflow} change={workflow => setForm({ ...form, workflow })}
+            target={`${form.platform} / ${form.sessionId}`} when={form.cron ? cronHint || form.cron : form.runAtLocal || (form.delayMinutes ? `${form.delayMinutes} 分钟后` : '')} />
+          : <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="space-y-1.5 text-[12px] font-medium">
               <span>执行动作</span>
               <Select
@@ -714,8 +756,8 @@ export function CronView({ pluginName }: { pluginName: string }) {
               <span>消息 / 任务提示</span>
               <Textarea rows={2} value={form.payload} onChange={(event) => setForm({ ...form, payload: event.target.value })} />
             </label>
-          </div>
-          {form.action === 'tool' && (
+          </div>}
+          {!form.workflow && form.action === 'tool' && (
             <label className="space-y-1.5 text-[12px] font-medium">
               <span>工具参数（JSON 对象）</span>
               <Textarea
@@ -730,6 +772,11 @@ export function CronView({ pluginName }: { pluginName: string }) {
         </div>
       </Modal>
 
+      <Modal open={!!confirmRun} onOpenChange={open => { if (!open) setConfirmRun(null); }} title="立即执行一次？" size="sm"
+        footer={<><Button variant="outline" onClick={() => setConfirmRun(null)}>取消</Button>
+          <Button variant="brand" onClick={() => { if (confirmRun) void runNow(confirmRun); }}>确认执行</Button></>}>
+        <p className="break-words text-sm">「{confirmRun?.name}」将真实执行并向 {confirmRun?.target?.platform} / {confirmRun?.target?.sessionId} 投递。原计划不会取消，回执不确定时请勿重复执行。</p>
+      </Modal>
       <Modal
         open={Boolean(deleting)}
         onOpenChange={(open) => { if (!open) setDeleting(null); }}

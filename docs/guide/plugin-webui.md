@@ -56,7 +56,7 @@ ctx.webui.registerPage({
 
 ## 3. 绑定插件生命周期
 
-必须在线的服务通过插件的 `inject` 声明。可以独立运行的插件在 `ctx.inject(['webui'], child => { ... })` 内注册界面和路由。WebUI 上线时 Cordis 激活这段注册，依赖消失时释放对应 fiber。`registerPage`、`registerRoute` 和 `registerAction` 都应由所有者的上下文调用。注册按 fiber 自动撤销，也可调用返回的清理函数提前撤销。
+必须在线的服务通过插件的 `inject` 声明。可以独立运行的插件在 `ctx.inject(['webui'], child => { ... })` 内注册界面和路由。WebUI 上线时 宿主 激活这段注册，依赖消失时释放对应 fiber。`registerPage`、`registerRoute` 和 `registerAction` 都应由所有者的上下文调用。注册按 fiber 自动撤销，也可调用返回的清理函数提前撤销。
 
 异步操作使用同一个 fiber 持有的 `AbortController`，将信号传给底层 I/O，并在每次写入前检查 `signal.throwIfAborted()`。把未结算的 Promise 放进集合，释放时先中止并清除定时器，再用 `Promise.allSettled` 等待。完整示例见 [webui-example.ts](../../examples/webui-example.ts)，配套页面见 [example-panel.html](../../examples/ui/example-panel.html)。
 

@@ -29,6 +29,7 @@ export interface ProactiveActionPlan {
 }
 
 export interface ProactiveActionOptions {
+  memeTags?: readonly string[];
   personaContext?: PersonaContext;
   db: Database;
   privacy: PrivacyWall;
@@ -124,6 +125,7 @@ function findMeme(options: ProactiveActionOptions): MediaAsset | undefined {
       minScore: minConfidence,
     });
     return assets
+      .filter(asset => !options.memeTags || options.memeTags.some(tag => asset.moodTags.includes(tag)))
       .filter((asset) => (asset.memeConfidence ?? 0) >= minConfidence)
       .sort((left, right) => (right.memeConfidence ?? 0) - (left.memeConfidence ?? 0))[0];
   } catch {

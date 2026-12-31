@@ -40,6 +40,10 @@ export class GovernanceStore {
   }
 
   private load(): GovernanceSnapshot {
+    const retired = path.join(path.dirname(this.file), 'plugin-data', 'ext-session-rules', 'rules.json');
+    if (fs.lstatSync(retired, { throwIfNoEntry: false })) {
+      throw new Error('不支持旧版 ext-session-rules/rules.json；拒绝在可能缺失限制的情况下加载治理策略');
+    }
     let text: string;
     try {
       text = fs.readFileSync(this.file, 'utf8');
@@ -51,7 +55,8 @@ export class GovernanceStore {
     }
     try {
       const raw: unknown = JSON.parse(text);
-      if (!isObject(raw) || raw.version !== 1 || !isObject(raw.rules) || !isObject(raw.counters)
+      if (!isObject(raw) || Object.keys(raw).some(key => !['version', 'rules', 'counters'].includes(key))
+        || raw.version !== 1 || !isObject(raw.rules) || !isObject(raw.counters)
         || !Object.entries(raw.rules).every(([key, value]) => isRule(value, key))
         || !Object.values(raw.counters).every((value) => isObject(value) && typeof value.day === 'string'
           && /^\d{4}-\d{2}-\d{2}$/.test(value.day) && typeof value.count === 'number' && Number.isSafeInteger(value.count)

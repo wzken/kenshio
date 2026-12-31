@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { Context } from '@deepseek-ai/cordis';
+import { Context } from '../../src/contracts.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { LocalSandboxRequest, SandboxResponse } from '../../src/contracts.ts';
 import * as localSandbox from '../../src/plugins/local-sandbox.ts';

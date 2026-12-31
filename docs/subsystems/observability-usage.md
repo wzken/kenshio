@@ -1,32 +1,36 @@
-# Token 用量统计
+# Token 用量、输入缓存命中率与调用表现
 
 ## 职责与边界
 
-模型驱动把供应商用量统一为 `LlmUsage`，`ext-observability` 以小时和模型、会话、调用方聚合并提供摘要 API，ObservabilityView 展示总量、按模型和按会话用量。这里统计 Token，不计算费用。
+[模型路由](./llm-router.md)发出用量和尝试两种事件。[统计插件](../../plugins/ext-observability.ts)聚合后通过 `GET /api/ext/ext-observability/summary?range=...` 提供摘要。[统计与缓存](../../web/src/views/ObservabilityView.tsx)按机器人实例或模型查看明细，按总用量展示有上报记录的模型和会话各前 10 名，可复制完整标识或整榜。统计不依赖开启链路详情；[链路追踪](../../web/src/views/TraceView.tsx)继续使用 `/traces` 和 `/trace-toggle`。
 
-## 主运行路径
+## 数据来源与分母
 
-OpenAI、Anthropic、Gemini、Ollama drivers 解析供应商 usage → `src/plugins/llm-router/index.ts` 发出 `llm/usage` → `plugins/ext-observability.ts` upsert 到 `usage_metrics` → `GET /api/ext/ext-observability/summary?range=...` 返回 `byModel` → `web/src/views/ObservabilityView.tsx` 渲染。
+- 消息趋势、平台排行来自独立的 `GET /api/cognitive/message-stats?range=...`。只统计可见、已入账的真人入站消息；按适配器实例汇总，来源缺失归 `unknown`。不从调用尝试、用量或链路推算消息数。两份统计分别请求、分别报错，不用另一份数据补缺；统计插件不读取核心账本。
+- 输入缓存命中率 = 所选窗口、分组或桶的 `sum(cachedTokens) / sum(promptTokens)`，不平均各条百分比。无输入显示“—”，有输入无命中显示 0.0%。旧摘要和分组 `cacheHitRate` 仍保留四位小数且无输入返回 0；页面直接用分子、分母计算。尝试成功率为 `(attempts - failures) / attempts`，无尝试显示“—”。
 
-## 字段与聚合口径
+- `llm/usage`：由驱动提供的真实用量。`totalCalls`、分组的 `calls` 为用量上报条数，**不是**所有模型尝试数。`totalTokens = promptTokens + completionTokens`，`cachedTokens` 是输入子集。`avgLatencyMs`、`avgTtftMs` 为旧用量口径，后者只基于 `ttftCalls`，无样本时旧接口仍返回 0。
+- `llm/attempt`：[路由](../../src/plugins/llm-router/routing.ts)调用对话协议驱动时，每次候选尝试、重试分别记录成败，即使未返回用量也计次。不涵盖语音识别、向量化等非该路径调用。失败率 `failureRate = failures / attempts`，不是用户回合失败率。总耗时与首个增量延迟分别以有效样本 `timedAttempts`、`firstSamples` 为分母，返回 `avgAttemptLatencyMs`、`avgAttemptTtftMs`（毫秒）；接受实测 0，丢弃负值和非有限数。没有样本时相应指标为 `null`，页面显示“—”。不从用量条数、备注或链路耗时推断尝试、失败或首字时间。
+- `bot/trace`：旧 `degradedRate` 仍取链路备注命中的降级请求数除以链路总数，`zeroTokenRate` 沿用拦截请求数除以（拦截数 + 进入模型的链路数与用量条数两者较大值）。两者均不参与新失败率统计。
+- `byBot` 只认[事件契约](../../src/contracts.ts)的显式 `botId`（适配器实例标识）；正常聊天与子代理可传递。没有标识的事件和旧数据统一为 `botId: null`，不猜测会话前缀、当前机器人或默认账号。`byModel`、`bySession`、`byCaller` 分别按实际模型 UID、会话和调用方聚合，按总用量降序，持平时按尝试数降序。空模型标识归 `unknown`。定时任务使用显式 `callerId`，不解析会话名猜调用方。
 
-- 按模型分组键为 `model_uid`，每个模型累计 `calls`、`promptTokens`、`cachedTokens`、`completionTokens`、`totalTokens`、延迟和首 Token 延迟。
-- `totalTokens = promptTokens + completionTokens`。缓存 Token 是输入 Token 的子集，展示时不要把它再次加进总量。
-- 摘要 API 支持 `1h`、`24h`、`7d`、`30d`。`1h` 按事件入库时间统计最近 60 分钟，包含起点和当前时刻。插件在同一事务中写入对应的小时汇总和事件明细，明细过期后自动清理。升级后的首个小时只包含启用后采集的事件，旧小时汇总没有可用于回填的事件时间。
-- `24h`、`7d`、`30d` 按小时桶查询，起点向下取整。无效范围使用 `24h`。小时汇总默认保留 7 天，可通过插件配置调整。
-- `byModel` 按总 Token 降序，UI 的条形占比以当前摘要总 Token 为分母。
-- 定时 producer 通过入站事件的显式 `callerId` 归因。LLM 路由不从 sessionId 命名推断 cron producer，缺少显式归因时使用 `chat`。
-- 控制台摘要提供 `1h`、`24h`、`7d`。调用趋势始终展示最近 24 个小时桶。
-- 按模型明细使用与摘要相同的统计范围。Token 仅累计模型驱动上报的用量。
-- 「统计与缓存」读取 `/summary`。「链路追踪」通过 `/traces` 获取采样状态和明细，并通过 `/trace-toggle` 切换采样。
+## 兼容接口：模型价格（统计页面不展示）
 
-## 失败行为
+在「配置 → 系统与存储 → 用量统计与链路追踪 → 模型单价」填写 `modelPrices`，键与按模型明细中的完整 UID 相同。单位为人民币元 / 百万词元。例如（仅说明格式，不提供内置价格）：
 
-统计写入失败会记录错误日志。摘要读取失败时，接口返回 HTTP 500，控制台提示刷新统计。空模型 UID 归入 `unknown` 桶。
+```json
+{ "ep1/chat": { "input": 2, "cached": 0.5, "output": 8 } }
+```
 
-## 源码与验证
+估算费用为 `((输入 - 缓存命中) × input + 缓存命中 × cached + 输出 × output) / 1_000_000`。无缓存优惠时把 `cached` 设为 `input` 的值。三项必须都是有限非负数，显式 0 表示免费。缺失、非法或未知模型不计价。`pricedCalls`、`unpricedCalls` 分别为已计价、未计价的用量条数；`estimatedCost` 只合计已计价部分，无已计价用量则为 `null`。没有上报用量的尝试不进入任一费用计数。调整配置生效后按当前价重算所选时段，**不是历史账单**，不包含其他费用或供应商阶梯价。
 
-- 类型与写入：[contracts.ts](../../src/contracts.ts)、[llm-router/index.ts](../../src/plugins/llm-router/index.ts)、[ext-observability.ts](../../plugins/ext-observability.ts)
-- API 与界面：[ext-observability.ts](../../plugins/ext-observability.ts)、[ObservabilityView.tsx](../../web/src/views/ObservabilityView.tsx)、[TraceView.tsx](../../web/src/views/TraceView.tsx)
-- 测试：[ext-observability.test.ts](../../tests/plugins/ext-observability.test.ts)、[llm-router.test.ts](../../tests/llm-router.test.ts)
-- 命令：`npx vitest run tests/plugins/ext-observability.test.ts tests/llm-router.test.ts`；前端类型检查 `npx tsc -p web/tsconfig.json`
+## 存储与失败
+
+- 只在不存在时一次创建版本 7。版本错配、缺表、非法 Trace 状态文件均拒绝使用，不重建或回填。小时主键包含 `bot_id`。每个事件在同一事务内写入小时桶和最近明细；两类事件彼此独立，不假定一一对应。
+- `1h` 使用入库时间最近 60 分钟（含两端），不会拿小时桶回填。`24h`、`3d`、`7d`、`30d` 取含当前未完小时在内的最近 24、72、168、720 个小时桶，排除未来桶。非法范围回退 `24h`。保留期 `retentionDays` 默认 7 天，较长窗口只显示仍保留的记录。
+- 摘要 `trend` 与总量、排行共用查询结果，按上述五种范围依次每 5 分钟、1 小时、3 小时、6 小时、24 小时一桶。`start` 为起始毫秒，升序补空桶，计数补 0、无输入的 `cacheHitRate` 为 `null`。可切换总用量、缓存命中率、尝试与失败、用量上报。原 `hourly` 仍固定最近 24 个小时桶供其他页面使用。
+- 写入失败记录错误，不重试模型。摘要读取失败返回 HTTP 500，控制台提示刷新；旧记录不会以 0% 失败或 0 ms 首字显示为新样本。
+
+## 验证
+
+[插件测试](../../tests/plugins/ext-observability.test.ts)覆盖旧表拒绝与原库不变、重启、实例归因、用量和尝试分离、样本计数、定价与窗口；[页面测试](../../tests/studio/cache-stats.test.ts)覆盖缓存率、榜单与独立消息统计；[路由测试](../../tests/llm-router.test.ts)覆盖驱动路径。定向运行 `npx vitest run tests/plugins/ext-observability.test.ts tests/studio/cache-stats.test.ts tests/llm-router.test.ts tests/ui-copy-console.test.ts`。

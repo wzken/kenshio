@@ -16,6 +16,8 @@ Kenshio 的业务插件直接放在仓库根目录的 `plugins/` 目录下，使
 - **单文件插件**：适合中小型功能，直接放在 `plugins/tool-hello.ts`。
 - **目录插件**：需要拆分多个模块时，放在 `plugins/ext-demo/index.ts`（`index.ts` 为入口）。
 
+[受管目录包](../plugin-packages.md)支持静态配置、先预审后安装。随仓模块用 `definePlugin(name, inject, setup)` 生成同一入口，`mountPackage` 负责聚合装配。
+
 ## 最小可运行插件
 
 新建 `plugins/tool-hello.ts`：
@@ -61,7 +63,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
 ## 依赖注入（`inject`）与生命周期清理（`ctx.effect`）
 
-Kenshio 基于 `@deepseek-ai/cordis` 微内核，所有定时器和资源都应通过 `ctx.effect` 注册清理函数，这样在插件停用、热重载或退出时不会泄漏句柄：
+Kenshio 基于 栞汐原生 TypeScript 宿主，所有定时器和资源都应通过 `ctx.effect` 注册清理函数，这样在插件停用、热重载或退出时不会泄漏句柄：
 
 ```ts
 export const inject = {

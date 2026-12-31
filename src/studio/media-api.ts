@@ -36,7 +36,7 @@ const SHA_RE = /^[a-f0-9]{64}$/i;
 const ROLES = new Set<MediaRole>(['ephemeral', 'meme', 'pinned']);
 const REVIEW = new Set<Exclude<MediaReviewStatus, 'pending'>>(['approved', 'rejected']);
 const VISIBILITIES = new Set<Visibility>(['public', 'group_shared', 'private']);
-const BATCH_ACTIONS = new Set<MediaBatchAction>(['approve', 'reject', 'set_role', 'enrich']);
+const BATCH_ACTIONS = new Set<MediaBatchAction>(['approve', 'reject', 'set_role', 'enrich', 'add_tag', 'remove_tag']);
 const MAX_UPLOAD = 64 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 15 * 1024 * 1024;
@@ -61,6 +61,7 @@ const ASSET_COLUMNS = `sha256, ext, mime, kind, bytes, role, scope_key, visibili
 
 /** 未打标：既没有描述也没有情绪标签（Bento 概览与筛选共用同一表达式）。 */
 const UNTAGGED_SQL = `(caption IS NULL OR caption = '') AND (mood_tags IS NULL OR mood_tags = '[]' OR mood_tags = '')`;
+const UNCATEGORIZED_SQL = `kind = 'image' AND json_array_length(mood_tags) = 0`;
 
 const STATS_SQL = `SELECT
     COUNT(*) AS total,
@@ -69,6 +70,7 @@ const STATS_SQL = `SELECT
     COALESCE(SUM(role = 'ephemeral'), 0) AS ephemeral,
     COALESCE(SUM(role = 'pinned'), 0) AS pinned,
     COALESCE(SUM(CASE WHEN ${UNTAGGED_SQL} THEN 1 ELSE 0 END), 0) AS untagged,
+    COALESCE(SUM(CASE WHEN ${UNCATEGORIZED_SQL} THEN 1 ELSE 0 END), 0) AS uncategorized,
     COALESCE(SUM(review_status = 'pending'), 0) AS pendingReview
   FROM media_assets`;
 
@@ -126,6 +128,19 @@ function assetReadableInScope(asset: MediaAsset, scopeKey: string): boolean {
 }
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+const validTag = (tag: string) => tag.length > 0 && tag.length <= MAX_MOOD_TAG_CHARS && !/[\u0000-\u001f\u007f]/.test(tag);
+
+function changeTag(media: ScopedMediaVault, sha: string, scopeKey: string, tag: string, add: boolean): MediaAsset {
+  const asset = media.get(sha, scopeKey);
+  if (!asset || asset.kind !== 'image' || !scopedReadFilter(scopeKey)?.matches(asset)) {
+    throw new Error('当前范围没有该图片');
+  }
+  const tags = asset.moodTags;
+  if (tags.includes(tag) === add) return asset;
+  const moodTags = add ? [...tags, tag] : tags.filter(t => t !== tag);
+  if (moodTags.length > MAX_MOOD_TAGS) throw new RangeError(`每张图片最多 ${MAX_MOOD_TAGS} 个分类`);
+  return media.update(sha, { moodTags }, scopeKey);
+}
 
 function queryInt(raw: string | undefined, fallback: number, min: number, max: number): number {
   if (raw === undefined || raw.trim() === '') return fallback;
@@ -169,7 +184,22 @@ function assetFromRow(row: Record<string, unknown>): MediaAsset {
   };
 }
 
-function statsFromRow(row: Record<string, unknown>): MediaStats {
+function mediaStats(db: MediaApiOptions['db'], filter?: ScopeReadFilter): MediaStats {
+  const where = filter ? `WHERE ${filter.sql}` : '';
+  const binds = filter?.binds ?? [];
+  const row = db.prepare(`${STATS_SQL} ${where}`).get(...binds) as Record<string, number>;
+  // Count each scoped asset once per tag. Join the cover by its unique seq,
+  // not just by digest: the same bytes can have different owners and tags.
+  const groups = db.prepare<string[], MediaStats['tags'][number] & { total: number }>(`
+    WITH categories AS (
+      SELECT t.value AS tag, COUNT(DISTINCT m.seq) AS count, MAX(m.seq) AS cover
+      FROM media_assets m, json_each(m.mood_tags) t
+      WHERE m.kind='image' AND t.type='text' AND t.value<>'' ${filter ? `AND ${filter.sql}` : ''}
+      GROUP BY t.value
+    )
+    SELECT c.tag, c.count, m.sha256 AS coverSha, m.scope_key AS scopeKey, COUNT(*) OVER () AS total
+    FROM categories c JOIN media_assets m ON m.seq=c.cover
+    ORDER BY c.count DESC, c.tag LIMIT 200`).all(...binds);
   return {
     total: Number(row.total ?? 0),
     bytes: Number(row.bytes ?? 0),
@@ -178,6 +208,9 @@ function statsFromRow(row: Record<string, unknown>): MediaStats {
     pinned: Number(row.pinned ?? 0),
     untagged: Number(row.untagged ?? 0),
     pendingReview: Number(row.pendingReview ?? 0),
+    uncategorized: row.uncategorized,
+    tagCount: groups[0]?.total ?? 0,
+    tags: groups.map(({ tag, count, coverSha, scopeKey }) => ({ tag, count, coverSha, scopeKey })),
   };
 }
 
@@ -225,6 +258,15 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           if (reviewStatus === 'pending' || reviewStatus === 'approved' || reviewStatus === 'rejected') {
             conditions.push('review_status = ?'); binds.push(reviewStatus);
           }
+          const tag = request.query?.tag?.trim();
+          const uncategorized = request.query?.uncategorized;
+          if (uncategorized !== undefined && uncategorized !== '1' && uncategorized !== '0') return error(400, 'invalid uncategorized');
+          if (tag !== undefined) {
+            if (!validTag(tag) || uncategorized === '1') return error(400, 'invalid tag');
+            conditions.push("kind='image' AND EXISTS (SELECT 1 FROM json_each(mood_tags) t WHERE t.type='text' AND t.value=?)");
+            binds.push(tag);
+          }
+          if (uncategorized === '1') conditions.push(UNCATEGORIZED_SQL);
           const q = text(request.query?.q);
           /**
            * 关键词搜索走后端混合检索（FTS5 bm25 + vec_media KNN + RRF），
@@ -236,7 +278,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
             const like = `%${q}%`;
             // LIKE 兜底必须与混合检索吃同一段作用域条件，否则"库里有、只是没向量"的
             // 私聊资产会从这条旁路漏进群视图。
-            const likeScopeWhere = scopeFilter ? `AND ${scopeFilter.sql}` : '';
+            const likeScopeWhere = conditions.length ? `AND ${conditions.join(' AND ')}` : '';
             const likeHits = db
               .prepare(
                 `SELECT sha256 FROM media_assets
@@ -251,7 +293,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
                 like,
                 like,
                 like,
-                ...(scopeFilter?.binds ?? []),
+                ...binds,
                 MAX_LIST_LIMIT,
               ) as Array<{ sha256: string }>;
             let ranked: string[] = [];
@@ -292,11 +334,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
             }
             const union = [...new Set([...ranked, ...likeHits.map((row) => row.sha256)])];
             if (union.length === 0) {
-              const statsWhereEmpty = scopeConditions.length ? `WHERE ${scopeConditions.join(' AND ')}` : '';
-              const emptyStats = db
-                .prepare(`${STATS_SQL} ${statsWhereEmpty}`)
-                .get(...scopeBinds) as Record<string, unknown>;
-              return { status: 200, body: { assets: [], total: 0, stats: statsFromRow(emptyStats) } };
+              return { status: 200, body: { assets: [], total: 0, stats: mediaStats(db, scopeFilter) } };
             }
             searchRank = new Map(ranked.map((sha, index) => [sha, index]));
             conditions.push(`sha256 IN (${union.map(() => '?').join(',')})`);
@@ -332,9 +370,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
               )
               .all(...binds, limit, offset) as Array<Record<string, unknown>>;
           }
-          const statsWhere = scopeConditions.length ? `WHERE ${scopeConditions.join(' AND ')}` : '';
-          const statsRow = db.prepare(`${STATS_SQL} ${statsWhere}`).get(...scopeBinds) as Record<string, unknown>;
-          return { status: 200, body: { assets: rows.map(assetFromRow), total, stats: statsFromRow(statsRow) } };
+          return { status: 200, body: { assets: rows.map(assetFromRow), total, stats: mediaStats(db, scopeFilter) } };
         }
         case 'GET /api/media/blobs/:sha256': {
           const sha = (params.sha256 ?? '').toLowerCase();
@@ -510,6 +546,8 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           if (detected.kind === 'audio' && rawBody.byteLength > MAX_AUDIO_BYTES) return error(413, '音频超过 15MB 上限');
           const roleRaw = text(request.query?.role);
           if (roleRaw && !ROLES.has(roleRaw as MediaRole)) return error(400, 'invalid role');
+          const tag = request.query?.tag?.trim();
+          if (tag !== undefined && !validTag(tag)) return error(400, 'invalid tag');
           const visibilityRaw = text(request.query?.visibility);
           if (visibilityRaw && !VISIBILITIES.has(visibilityRaw as Visibility)) return error(400, 'invalid visibility');
           const role = (roleRaw || 'ephemeral') as MediaRole;
@@ -539,9 +577,16 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
               enrichError = err instanceof Error ? err.message : String(err);
             }
           }
+          // Explicit classification comes after optional automatic tagging. Never
+          // follow a promotion into a different scope, even for an identical blob.
+          let tagError: string | undefined;
+          if (tag && detected.kind === 'image') {
+            try { asset = changeTag(media, asset.sha256, scopeKey, tag, true); }
+            catch { tagError = '图片已入库，未添加分类，请检查范围和标签上限'; }
+          }
           return {
             status: 200,
-            body: { asset, enriched, ...(enrichError ? { enrichError } : {}) },
+            body: { asset, enriched, ...(enrichError ? { enrichError } : {}), ...(tagError ? { tagError } : {}) },
           };
         }
         case 'POST /api/media/batch': {
@@ -552,7 +597,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           }
           const actionRaw = text(request.body?.action);
           if (!BATCH_ACTIONS.has(actionRaw as MediaBatchAction)) {
-            return error(400, 'action 必须是 approve/reject/set_role/enrich');
+            return error(400, 'action 必须是 approve/reject/set_role/enrich/add_tag/remove_tag');
           }
           const action = actionRaw as MediaBatchAction;
           const rawShas = request.body?.sha256s;
@@ -573,7 +618,18 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           }
           const errors: MediaRejectDetail[] = [];
           let ok = 0;
-          if (action === 'set_role') {
+          if (action === 'add_tag' || action === 'remove_tag') {
+            const tag = text(request.body?.tag).trim();
+            if (!validTag(tag)) return error(400, '分类名称应为 1 至 32 个可见字符');
+            for (const sha of shaList) {
+              try {
+                changeTag(media, sha, scopeKey, tag, action === 'add_tag');
+                ok += 1;
+              } catch (err) {
+                errors.push({ name: sha, reason: err instanceof RangeError ? `每张图片最多 ${MAX_MOOD_TAGS} 个分类` : '当前范围没有该图片或分类更新失败' });
+              }
+            }
+          } else if (action === 'set_role') {
             const role = text(request.body?.role);
             if (!ROLES.has(role as MediaRole)) return error(400, 'invalid role');
             for (const sha of shaList) {

@@ -143,6 +143,17 @@ export function ProviderModelDialog({
     }
   }, [open, mode, provider, sourceId, defaultModelId, initialCapabilities, initialMetadata]);
 
+  const editing = mode === 'edit' ? provider : null;
+  const dirty = open && JSON.stringify([pickedSourceId, modelId, capabilities, contextWindow, params, quirks]) !== JSON.stringify([
+    editing?.sourceId ?? sourceId, editing?.model ?? defaultModelId,
+    editing?.effectiveCapabilities ?? initialCapabilities ?? MANUAL_MODEL_DEFAULT_CAPABILITIES,
+    editing?.manual && editing.contextLength ? String(editing.contextLength) : '',
+    paramsToDraft(editing?.defaultParams), editing?.quirks ?? {},
+  ]);
+  const requestClose = () => {
+    if (!saving && (!dirty || window.confirm('放弃未保存的模型修改？'))) onClose();
+  };
+
   const isAutoEdit = mode === 'edit' && Boolean(provider) && !provider?.manual;
   const trimmedModelId = modelId.trim();
   const uid = pickedSourceId && trimmedModelId ? `${pickedSourceId}/${trimmedModelId}` : '';
@@ -231,7 +242,7 @@ export function ProviderModelDialog({
     <Modal
       open={open}
       onOpenChange={(next) => {
-        if (!next) onClose();
+        if (!next) requestClose();
       }}
       title={mode === 'add' ? '添加模型' : '编辑模型能力'}
       description={
@@ -242,7 +253,7 @@ export function ProviderModelDialog({
       size="lg"
       footer={
         <>
-          <Button variant="ghost" size="sm" onClick={onClose} disabled={saving}>
+          <Button variant="ghost" size="sm" onClick={requestClose} disabled={saving}>
             取消
           </Button>
           <Button variant="default" size="sm" loading={saving} onClick={() => void handleSubmit()}>
@@ -251,7 +262,7 @@ export function ProviderModelDialog({
         </>
       }
     >
-      <div className="space-y-4">
+      <fieldset disabled={saving} data-config-dirty={dirty || saving} className="min-w-0 space-y-4">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {mode === 'add' && allowSourceChange ? (
             <div className="space-y-1">
@@ -503,7 +514,7 @@ export function ProviderModelDialog({
         </details>
 
         {formError && <p className="text-[12px] text-red-600 dark:text-red-400">{formError}</p>}
-      </div>
+      </fieldset>
     </Modal>
   );
 }

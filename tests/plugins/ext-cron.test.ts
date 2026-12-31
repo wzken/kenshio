@@ -292,6 +292,41 @@ describe('ext-cron cron semantics and Framing', () => {
 });
 
 describe('ext-cron SQLite persistence', () => {
+  it('rejects v1 before resetting claims, adding workflow fields or creating event storage', async () => {
+    const h = await createCronEnv();
+    const { storage } = h.ctx;
+    expect(storage.getMeta('schema_ver:ext-cron')).toBe('2');
+    expect(h.routes.get('POST /jobs')!({ body: { id: 'claimed', delayMinutes: 30,
+      target: { platform: 'onebot', sessionId: 'group:100' } } }, {})).toMatchObject({ ok: true });
+    storage.db.exec(`UPDATE ext_cron_jobs SET claiming=1; DROP TABLE ext_cron_events;
+      ALTER TABLE ext_cron_jobs DROP COLUMN workflow_json`);
+    storage.setMeta('schema_ver:ext-cron', '1');
+    const snapshot = () => ({
+      schema: storage.db.prepare("SELECT name, sql FROM sqlite_master WHERE tbl_name LIKE 'ext_cron_%' ORDER BY name").all(),
+      jobs: storage.db.prepare('SELECT * FROM ext_cron_jobs').all(),
+    });
+    const before = snapshot();
+    await expect(h.reload()).rejects.toThrow(/ext-cron/);
+    expect(storage.getMeta('schema_ver:ext-cron')).toBe('1');
+    expect(snapshot()).toEqual(before);
+  });
+
+  it('does not guess a stored network or use incomplete replacement targets', async () => {
+    const h = await createCronEnv();
+    const target = { platform: 'telegram-desk', sessionId: 'group:12' };
+    expect(h.routes.get('POST /jobs')!({ body: { id: 'desk', delayMinutes: 30, target } }, {})).toMatchObject({ ok: true });
+    for (const replacement of [null, {}, { platform: 'onebot' }, { sessionId: 'group:34' }]) {
+      expect(h.routes.get('PUT /jobs/:id')!({ params: { id: 'desk' }, body: { target: replacement } }, {})).toMatchObject({ ok: false });
+    }
+    h.ctx.storage.db.exec("UPDATE ext_cron_jobs SET network='qq' WHERE id='desk'");
+    expect(h.routes.get('GET /jobs')!({}, {})).toMatchObject({ jobs: [{ target, network: 'qq' }] });
+    expect(await h.routes.get('POST /jobs/:id/run')!({ params: { id: 'desk' } }, {})).toMatchObject({
+      ok: true, log: { ok: false, detail: expect.stringContaining('网络') },
+    });
+    expect(h.sentMessages).toHaveLength(0);
+    expect(h.actorSubmissions).toHaveLength(0);
+  });
+
   it('persists message/tool/agent jobs in plugin-private tables and survives a plugin reload', async () => {
     const h = await createCronEnv();
     let capturedToolEvent: UnifiedMessageEvent | undefined;

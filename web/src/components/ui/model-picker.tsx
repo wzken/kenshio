@@ -14,6 +14,10 @@ export interface ModelPickerProps {
   modelsData: ModelsPayload;
   filter?: { vision?: boolean; tools?: boolean; embedding?: boolean; decision?: boolean };
   placeholder?: string;
+  ariaLabel?: string;
+  /** 设置后仅能选择指定的目录项，手动输入和键盘确认也受同一限制。 */
+  allowedUids?: ReadonlySet<string>;
+  excludeUid?: string;
   showParams?: boolean;
   disabled?: boolean;
   className?: string;
@@ -40,9 +44,6 @@ function getEffectiveModelList(
   filter?: { vision?: boolean; tools?: boolean; embedding?: boolean; decision?: boolean },
 ): { groups: Array<{ endpointId: string; protocol?: string; models: EffectiveModelItem[] }>; byUid: Map<string, EffectiveModelItem> } {
   const endpoints = modelsData?.endpoints?.endpoints ?? [];
-  const disabledEndpointIds = new Set(
-    endpoints.filter((ep) => ep.enabled === false).map((ep) => ep.id),
-  );
   const endpointProto = new Map(endpoints.map((ep) => [ep.id, ep.protocol]));
   const catalog = modelsData?.catalog ?? {};
   const overrides = modelsData?.overrides ?? {};
@@ -57,12 +58,11 @@ function getEffectiveModelList(
   }
 
   for (const [key, entry] of Object.entries(catalog)) {
-    if (!entry) continue;
-    const uid = entry.uid || key;
+    if (!entry?.endpointId || !entry.modelId || entry.uid !== key || key !== `${entry.endpointId}/${entry.modelId}`) continue;
+    const { uid, endpointId, modelId } = entry;
     const ov = overrides[uid];
     if (ov?.enabled === false) continue;
-    const endpointId = entry.endpointId || uid.split('/')[0] || 'unknown';
-    if (disabledEndpointIds.has(endpointId)) continue;
+    if (!grouped.has(endpointId)) continue;
 
     const caps = {
       vision: Boolean(ov?.capabilities?.vision ?? entry.capabilities?.vision),
@@ -76,7 +76,7 @@ function getEffectiveModelList(
     const item: EffectiveModelItem = {
       uid,
       endpointId,
-      modelId: entry.modelId || uid.slice(endpointId.length + 1) || uid,
+      modelId,
       contextWindow: entry.contextWindow,
       // 目录默认参数 < 模型覆盖默认参数（与 llm-router 的参数优先级一致），仅用于展示/继承提示
       ...((entry.defaultParams || ov?.defaultParams)
@@ -253,6 +253,9 @@ export function ModelPicker({
   onChange,
   modelsData,
   filter,
+  ariaLabel,
+  allowedUids,
+  excludeUid,
   placeholder = '选择模型或手动输入 endpointId/modelId',
   showParams = true,
   disabled = false,
@@ -270,28 +273,26 @@ export function ModelPicker({
     currentParams.topP !== undefined ||
     currentParams.reasoningEffort !== undefined;
 
+  // 路由页同时展示十二个选择器，打开时再对候选进行分组和排序。
+  const needList = open || !allowedUids;
   const { groups, byUid } = React.useMemo(
-    () => getEffectiveModelList(modelsData, filter),
-    [modelsData, filter?.vision, filter?.tools, filter?.embedding],
+    () => needList ? getEffectiveModelList(modelsData, filter) : { groups: [], byUid: new Map<string, EffectiveModelItem>() },
+    [needList, modelsData, filter?.vision, filter?.tools, filter?.embedding, filter?.decision],
   );
 
   const selectedEntry = currentUid ? byUid.get(currentUid) : undefined;
 
   const filteredGroups = React.useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return groups;
+    if (!q && !allowedUids && !excludeUid) return groups;
     return groups
       .map((g) => ({
         ...g,
-        models: g.models.filter(
-          (m) =>
-            m.uid.toLowerCase().includes(q) ||
-            m.modelId.toLowerCase().includes(q) ||
-            m.endpointId.toLowerCase().includes(q),
-        ),
+        models: g.models.filter(({ uid }) => uid !== excludeUid &&
+          (!allowedUids || allowedUids.has(uid)) && uid.toLowerCase().includes(q)),
       }))
       .filter((g) => g.models.length > 0);
-  }, [groups, query]);
+  }, [groups, query, allowedUids, excludeUid]);
 
   const emitChange = (nextUid: string, nextParams?: ModelCallParams) => {
     const cleaned: ModelCallParams = {};
@@ -326,6 +327,7 @@ export function ModelPicker({
   };
 
   const selectModel = (uid: string) => {
+    if (disabled || (uid && (uid === excludeUid || (allowedUids && !allowedUids.has(uid))))) return;
     emitChange(uid, currentParams);
     setOpen(false);
     setQuery('');
@@ -337,9 +339,11 @@ export function ModelPicker({
         <Popover.Root open={open} onOpenChange={setOpen}>
           <Popover.Trigger
             disabled={disabled}
+            aria-label={ariaLabel}
+            title={currentUid || placeholder}
             className={cn(
               fieldBaseClass,
-              'flex h-9 flex-1 items-center justify-between gap-2 px-3 text-left text-[13px] cursor-pointer',
+              'flex h-9 min-w-0 flex-1 items-center justify-between gap-2 px-3 text-left text-[13px] cursor-pointer',
               !currentUid && 'text-zinc-400 dark:text-zinc-500',
             )}
           >
@@ -354,7 +358,7 @@ export function ModelPicker({
               )}
             </span>
             <span className="flex shrink-0 items-center gap-1">
-              {selectedEntry && (
+              {selectedEntry && !allowedUids && (
                 <span className="hidden sm:inline-flex">
                   <CapabilityBadges
                     caps={selectedEntry.capabilities}
@@ -375,19 +379,19 @@ export function ModelPicker({
                     value={query}
                     onChange={(e) => setQuery(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && query.trim()) {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing && query.trim()) {
                         e.preventDefault();
                         selectModel(query.trim());
                       }
                     }}
-                    placeholder="搜索已发现模型，或输入自定义 endpoint/model..."
+                    placeholder={allowedUids ? '搜索可选模型或提供商' : '搜索已发现模型，或输入自定义 endpoint/model...'}
                     autoFocus
                     className={cn(fieldBaseClass, 'h-8 pl-8 pr-2.5 text-[13px] font-mono')}
                   />
                 </div>
 
                 <div className="max-h-64 overflow-y-auto space-y-2 pr-0.5">
-                  {query.trim() && !byUid.has(query.trim()) && (
+                  {!allowedUids && query.trim() && !byUid.has(query.trim()) && (
                     <button
                       type="button"
                       onClick={() => selectModel(query.trim())}
@@ -407,9 +411,11 @@ export function ModelPicker({
 
                   {filteredGroups.length === 0 ? (
                     <div className="py-6 text-center text-[13px] text-zinc-400">
-                      {groups.length === 0
-                        ? '尚未发现模型。请先在「模型提供商」探测端点，或直接上方输入 endpointId/modelId 并回车。'
-                        : '无匹配模型，按回车可直接使用当前输入的自定义 UID'}
+                      {allowedUids
+                        ? (query.trim() ? '没有匹配的可选模型' : '没有其他可选模型，请检查提供商、启用状态和模型能力。')
+                        : groups.length === 0
+                          ? '尚未发现模型。请先在「模型提供商」探测端点，或直接上方输入 endpointId/modelId 并回车。'
+                          : '无匹配模型，按回车可直接使用当前输入的自定义 UID'}
                     </div>
                   ) : (
                     filteredGroups.map((group) => (
@@ -423,6 +429,7 @@ export function ModelPicker({
                           return (
                             <button
                               key={m.uid}
+                              data-model-uid={m.uid}
                               type="button"
                               onClick={() => selectModel(m.uid)}
                               className={cn(
@@ -479,8 +486,9 @@ export function ModelPicker({
             variant="ghost"
             size="icon"
             onClick={() => emitChange('', currentParams)}
-            title="清空模型"
-            className="h-9 w-8 text-zinc-400 hover:text-zinc-700"
+            title={ariaLabel ? `清除${ariaLabel}` : '清空模型'}
+            aria-label={ariaLabel ? `清除${ariaLabel}` : '清空模型'}
+            className="h-9 w-8 shrink-0 text-zinc-400 hover:text-zinc-700"
           >
             <X className="size-3.5" />
           </Button>

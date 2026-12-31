@@ -31,7 +31,7 @@
    - 匹配 `/cmd`（含内核内置 `/人格` 指令及插件注册的 `slashCommand`）且校验 `scope` 与 `adminOnly`（仅认 `ctx.auth.isAdmin`）通过后，**跳过 `compile_working_memory` 与 LLM**，`skipMemory=true`，直通工具执行并脱敏异常；核心 `/stop` 在队列前立即通过 `AbortSignal` 取消同 `scopeKey` 在途生成。
 6. **Node 5b — `compile_working_memory` → `slash_bypass_or_reason_loop`（4 段工作记忆 + 多轮推理循环）**：
    - 调用 `WorkingMemoryAssembler` 组装 4 段只读上下文帧（§7），记录各段字符/Token 与 `RecallDebug` 5 路漏斗明细；
-   - 多轮 Tool Calling 受 `maxToolTurns` 限制。工具在预取消和权限校验后进入 `tools/guard`。Cordis `ctx.bail` 在首个同步 veto 处停止，守卫和 `tools/pre-execute` 抛错或超时都会拒绝执行。`ask` 仅在 `ctx.approval` 返回 `allowed-once` 后继续。工具执行计时从 `execute` 开始，结束后通过 `tools/post-execute` 审核并截断结果。
+   - 多轮 Tool Calling 受 `maxToolTurns` 限制。工具在预取消和权限校验后进入 `tools/guard`。宿主 `ctx.bail` 在首个同步 veto 处停止，守卫和 `tools/pre-execute` 抛错或超时都会拒绝执行。`ask` 仅在 `ctx.approval` 返回 `allowed-once` 后继续。工具执行计时从 `execute` 开始，结束后通过 `tools/post-execute` 审核并截断结果。
    - Token 预算使用 IM 感知估算（CJK 0.6、Emoji 2、其它 0.3，图片 765、音频 500，并计入 `toolCalls`/`reasoning`）；每次调用前以 `floor((contextWindow - reserved) * 0.78)` 为阈值执行零成本 Pruner：先卸载非最新轮历史图片，再从旧到新压缩历史 `role:'tool'` 输出，始终保护最新一轮。捕获 `CONTEXT_OVERFLOW` 后强制裁剪并仅重试一次。
    - 单条工具输出超过 8000 字符时，完整输出按作用域、回合和调用 ID 的摘要落盘到 `data/cache/tool-spill/`。内联保留首 60% 与尾 40%。写盘失败时只显示无路径的截断提示。WebChat 只允许下载当前会话已随消息交付的产物。
    - 同名同参连续调用在第 3/5/8 次追加温和提醒（轮询工具豁免），接近工具轮次上限时追加软着陆提示；`finishReason='length'` 直接丢弃残缺 `toolCalls`，坏 JSON/非对象参数只回传结构化纠错、绝不执行工具，并保留同轮 assistant `reasoning`。

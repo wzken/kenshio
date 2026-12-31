@@ -6,16 +6,15 @@
 ## 0. 一分钟上手
 
 ```ts
-import { Context, type PluginConfigSchema, type ReplyContent } from '#kenshio/sdk';
+import { definePlugin, type Context, type PluginConfigSchema } from '#kenshio/sdk';
 
-export const name = 'ext-example';                 // 插件 id，必须与文件名/目录名一致
-export const inject: string[] = ['pipeline'];      // 用数组形式；对象形式只在 pluginManager 归一化后生效
+export const { name, inject, apply } = definePlugin('ext-example', ['pipeline'], setup);
 export const schema: PluginConfigSchema = {
   title: '示例插件',
   fields: { enabled: { type: 'boolean', label: '启用', default: true } },
 };
 
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   if (config.enabled === false) return;
   ctx.pipeline.registerTool({ /* 见 §3 */ });
 }
@@ -24,7 +23,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 **五条铁律**（违反会被 `npm run check` 拦下）：
 
 1. 业务插件**不设单文件行数硬上限**（按职责拆分即可；核心模块同样不设行数硬限）；
-2. 核心契约只能从 `#kenshio/sdk` 导入，**禁止**深引 `src/**` 或直接 `import '@deepseek-ai/cordis'`；
+2. 核心契约只能从 `#kenshio/sdk` 导入，**禁止**深引 `src/**` 或引入其他宿主容器；
 3. 所有副作用必须可逆（`ctx.on` / `ctx.effect` / `registerXxx` 返回的 disposer）；
 4. 禁止 `child_process` / `worker_threads` / `process.exit` / `createRequire` / `fs.rm*`；
 5. 不给插件加运行时依赖（devDependencies 可加）。
@@ -39,7 +38,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | ApprovalService | request | request(req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalOutcome>; |
 | ApprovalService | listPending | listPending(): PendingApproval[]; |
 | ApprovalService | registerProposal | registerProposal(input: ApprovalProposalInput): ApprovalProposalRegistration; |
-| ApprovalService | decide | decide(requestId: string, allow: boolean, reason?: string): boolean; |
+| ApprovalService | claimBlocking | claimBlocking(requestId: string, allow: boolean, reason?: string): boolean; |
 | ApprovalService | decideWithResult | decideWithResult(requestId: string, allow: boolean, reason?: string): Promise<ApprovalDecisionResult>; |
 | ApprovalService | registerAnswerer | registerAnswerer(answerer: ApprovalAnswerer, priority?: number): () => void; |
 | ApprovalService | effectivePolicy | effectivePolicy(sessionId?: string): ApprovalPolicy; |
@@ -95,11 +94,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | PipelineService | waitNextReply | waitNextReply(options: WaitNextReplyOptions): Promise<UnifiedMessageEvent \| null>; |
 | PipelineService | consumePendingWaiter | consumePendingWaiter?(event: UnifiedMessageEvent): boolean; |
 | PipelineService | runTool | runTool( name: string, args: unknown, event: UnifiedMessageEvent, signal?: AbortSignal, ): Promise<string \| ReplyContent>; |
+| PluginManagerService | inspectPackage | inspectPackage(request: Record<string, unknown>): Promise<import('./plugins/webui/plugin-install.ts').PackagePreview>; |
+| PluginManagerService | installPackage | installPackage(request: Record<string, unknown>): Promise<{ ok: true; id: string; enabled: boolean }>; |
 | PluginManagerService | loadAllUserPlugins | loadAllUserPlugins(): Promise<void>; |
 | PluginManagerService | list | list(): { file: string; enabled: boolean; status: 'running' \| 'failed' \| 'disabled' }[]; |
 | PluginManagerService | listDetailed | listDetailed(): import('./plugins/webui/plugin-utils.ts').DetailedPluginInfo[]; |
 | PluginManagerService | listSnapshots | listSnapshots(file: string): string[]; |
-| PluginManagerService | savePluginConfig | savePluginConfig(idOrFile: string, config: Record<string, unknown>): Promise<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult>; |
+| PluginManagerService | savePluginConfig | savePluginConfig(idOrFile: string, config: Record<string, unknown>, expectedConfig?: Record<string, unknown>): Promise<import('./plugins/webui/plugin-utils.ts') |
 | PluginManagerService | reloadSavedConfigs | reloadSavedConfigs(): Promise<Omit<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult, 'reloaded'>>; |
 | PluginManagerService | readSavedConfigsForUpdate | readSavedConfigsForUpdate(): Record<string, import('./runtime/plugin-config-file.ts').SavedPluginConfig>; |
 | PluginManagerService | secretKeysForPlugin | secretKeysForPlugin(idOrName: string): string[] \| undefined; |
@@ -112,7 +113,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | StorageService | db | db: Database; |
 | StorageService | dataDir | readonly dataDir: string; |
 | StorageService | vecAvailable | readonly vecAvailable: boolean; |
-| StorageService | migrate | migrate(owner: string, version: number, ddl: string[]): void; |
+| StorageService | ensureSchema | ensureSchema(owner: string, version: number, tables: readonly string[], ddl: readonly string[]): void; |
 | StorageService | getMeta | getMeta(key: string): string \| undefined; |
 | StorageService | setMeta | setMeta(key: string, value: string): void; |
 | StorageService | cache | cache(owner: string): PluginCache; |
@@ -124,6 +125,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | StorageService | pruneTurnTraces | pruneTurnTraces(cutoffMs: number, batchLimit: number): number; |
 | StorageService | pruneCacheStorage | pruneCacheStorage(maxMb: number): number; |
 | StorageService | pruneWorkspaces | pruneWorkspaces(maxAgeMs: number): number; |
+| WebuiService | totpState | readonly totpState?: import('./plugins/webui/totp-state.ts').TotpStateStore; |
 | WebuiService | registerPage | registerPage(page: ExtPage): () => void; |
 | WebuiService | isAuthDisabled | isAuthDisabled(): boolean; |
 | WebuiService | registerRoute | registerRoute( plugin: string, method: string, subPath: string, handler: (req: WebuiRequest, res: WebuiResponse) => unknown, options?: { maxBodyBytes?: number; |
@@ -134,6 +136,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
 | 事件 | 签名 |
 | :--- | :--- |
+| internal/plugin | 'internal/plugin'(instance: PluginScope): void; |
 | bot/inbound-sanitize | 'bot/inbound-sanitize'(event: UnifiedMessageEvent): void; |
 | bot/message-observe | 'bot/message-observe'(event: UnifiedMessageEvent): void; |
 | bot/platform-event | 'bot/platform-event'(event: PlatformNoticeEvent): void \| Promise<void>; |
@@ -150,6 +153,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 | bot/session-reset | 'bot/session-reset'(sessionId: string): void; |
 | bot/before-shutdown | 'bot/before-shutdown'(): Promise<void>; |
 | llm/usage | 'llm/usage'(usage: LlmUsage): void; |
+| llm/attempt | 'llm/attempt'(attempt: { modelUid: string; sessionId?: string; callerId?: string; botId?: string; success: boolean; latencyMs: number; ttftMs?: number }): void; |
 | plugin/reloaded | 'plugin/reloaded'(file: string): void; |
 | log/entry | 'log/entry'(entry: { level: LogLevel; plugin: string; message: string; ts: number }): void; |
 | approval/asked | 'approval/asked'(request: ApprovalRequest & { requestId: string }): void; |
@@ -203,7 +207,9 @@ ctx.pipeline.registerTool({
 
 ## 5. 高频方法语义（该用 / 不该用）
 
-> **v2 优先**：新代码先看 v2 核心服务 —— `ctx.cognitive`（认知账本）、`ctx.platform`（统一接入）、`ctx.media`（多模态资产库）、`ctx.actor`（按 `scopeKey` 串行调度）、`ctx.graph`（8 节点状态图）。`ctx.pipeline` 是正式流水线服务（`src/engine/pipeline.ts`）：工具注册/权限链、守卫与**显式回合规则**（`registerTurnRule`）在这里；v1 的 `filter` / `decide` 优先级链与 `bot/reply-committed` 已在 2.1.11 删除。`bot/prepare-context`、`bot/after-llm` 仍作为受控兼容面为存量上下文注入/观测插件保留。
+发行包的 minCoreVersion 必须等于当前 SDK 契约版本 3。存储仅支持 ensureSchema(owner, version, tables, ddl) 首次建表或校验；不要用默认值覆盖无法解析的私有状态。详见[当前格式边界](changes/strict-2.4.md)。
+
+> **v2 优先**：新代码先看 v2 核心服务 —— `ctx.cognitive`（认知账本）、`ctx.platform`（统一接入）、`ctx.media`（多模态资产库）、`ctx.actor`（按 `scopeKey` 串行调度）、`ctx.graph`（8 节点状态图）。`ctx.pipeline` 是正式流水线服务（`src/engine/pipeline.ts`）：工具注册/权限链、守卫与**显式回合规则**（`registerTurnRule`）在这里；v1 的 `filter` / `decide` 优先级链与 `bot/reply-committed` 已在 2.1.11 删除。`bot/prepare-context`、`bot/after-llm` 分别用于上下文注入和回复处理。
 
 | 方法 / 服务 | 该用 | 不该用 | 错误示例后果 |
 | :--- | :--- | :--- | :--- |
@@ -220,8 +226,8 @@ ctx.pipeline.registerTool({
 ### 生命周期
 
 - `bot/message-observe`：只读观察（记录活跃、统计），**不许**回复；
-- `bot/prepare-context`：**受控兼容面**，在 Node 5 的 `selectTools` 之后触发，可读取本轮真实 `req.tools`；只写 `req.contextSlots[<插件名>]`，不要改 `history`；
-- `bot/after-llm`：**受控兼容面**，返回 `null` 可取消发送/回写（慎用）；新插件由状态图 `decorate_effects` 统一处理；
+- `bot/prepare-context`：在 Node 5 的 `selectTools` 之后触发，可读取本轮真实 `req.tools`；只写 `req.contextSlots[<插件名>]`，不要改 `history`；
+- `bot/after-llm`：返回 `null` 可取消发送/回写（慎用）；新插件由状态图 `decorate_effects` 统一处理；
 - `ctx.effect(fn)`：注册卸载回调，定时器/监听器必须在这里清理。
 
 > 硬边界：`src/engine/pipeline.ts` 中 `SafetyGate` 先于所有 guard 执行，`registerGuard` 按注册顺序串行且不恢复优先级竞争，任何插件都**不能**绕过 `SafetyGate`；同步消息守卫（`registerGuard`）由 TurnRunner 在 8 节点内执行，`handleControl` 的 0-token 控制面同样先过 `SafetyGate`。
@@ -230,8 +236,9 @@ ctx.pipeline.registerTool({
 
 | 类型 | 种类 | 签名 |
 | :--- | :--- | :--- |
+| Context | interface | interface Context { onebotAdapter: OneBotAdapterService } |
 | PluginJsonStore | interface | export interface PluginJsonStore<T> { readonly filePath: string; load(): T; save(value: T): void; update(mutator: (current: T) => T): T; } |
-| PluginJsonStoreOptions | interface | export interface PluginJsonStoreOptions<T> { /** 文件不存在或内容不可用时返回的新值；每次都会重新调用并做深拷贝。 */ defaultValue: () => T; /** 可选的结构校验；失败时退回 `defaultValue()`。 */ validate?: (v |
+| PluginJsonStoreOptions | interface | export interface PluginJsonStoreOptions<T> { /** 仅文件不存在时返回的新值；每次都会重新调用并做深拷贝。 */ defaultValue: () => T; /** 可选的结构校验；失败时拒绝读写。 */ validate?: (value: unknown) => bo |
 | RankedCandidate | interface | export interface RankedCandidate { id: number; score?: number; } |
 | HostAddressResolver | type | export type HostAddressResolver = (host: string) => Promise<readonly string[]>; |
 | SystemProxyConfig | interface | export interface SystemProxyConfig { httpProxy?: string; noProxy?: readonly string[]; } |
@@ -241,7 +248,7 @@ ctx.pipeline.registerTool({
 | ActionCard | interface | export interface ActionCard { title: string; description?: string; actions: ActionCardAction[]; } |
 | ActionCardAction | type | export type ActionCardAction = \| { label: string; kind: 'prompt'; prompt: string } \| { label: string; kind: 'navigate'; route: string } \| { label: string; kind: |
 | ActorJobResult | interface | export interface ActorJobResult { ids: readonly string[]; status: ActorJobStatus; error?: string; startedAt: number; finishedAt: number; } |
-| AdapterCapabilities | interface | export interface AdapterCapabilities { streaming: boolean; quote: boolean; forward: boolean; segmentedReply: boolean; richSegments: boolean; /** 适配器支持的原始动作白名单（c |
+| AdapterCapabilities | interface | export interface AdapterCapabilities { streaming: boolean; quote: boolean; forward: boolean; segmentedReply: boolean; richSegments: boolean; nativeImages?: bool |
 | ApprovalAnswerer | type | export type ApprovalAnswerer = (request: ApprovalRequest) => Promise<ApprovalOutcome> \| ApprovalOutcome; |
 | ApprovalDecisionResult | type | export type ApprovalDecisionResult = { ok: boolean; allow: boolean; kind?: 'blocking' \| 'proposal'; applied?: boolean; summary?: string; requiresRestart?: boole |
 | ApprovalDiffEntry | interface | export interface ApprovalDiffEntry { readonly field: string; readonly before: unknown; readonly after: unknown; } |
@@ -255,11 +262,11 @@ ctx.pipeline.registerTool({
 | AtomRecord | interface | export interface AtomRecord { /** 全局单调递增序号（SQLite AUTOINCREMENT），同时是 FTS/vec 的 rowid。 */ seq: number; id: string; kind: AtomKind; scopeKey: ScopeKey; visibility |
 | ChatFinishReason | type | export type ChatFinishReason = \| 'stop' \| 'length' \| 'tool_calls' \| 'content_filter' \| 'unknown'; |
 | ChatMessage | interface | export interface ChatMessage { role: 'system' \| 'user' \| 'assistant' \| 'tool'; content: string \| ContentPart[]; toolCallId?: string; toolCalls?: ToolCall[]; /** |
-| ChatRequest | interface | export interface ChatRequest { /** Defaults to interactive. Background work yields to active interactive requests. */ priority?: LlmPriority; model?: ModelSlotV |
+| ChatRequest | interface | export interface ChatRequest { /** Actual transport adapter, when known. Never inferred from a chat id. */ botId?: string; /** Defaults to interactive. Backgrou |
 | ChatResult | interface | export interface ChatResult { text: string; reasoning?: string; toolCalls?: ToolCall[]; /** 各协议归一化后的停止原因；`length` 时 toolCalls 已被驱动剥离。 */ finishReason?: ChatFini |
 | ChatType | type | export type ChatType = 'group' \| 'private'; |
 | ClaimInput | interface | export interface ClaimInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; personaId?: string; content: string; /** 更替匹配的实体键（如 `user:u1:favorite-dri |
-| CognitiveLedger | interface | export interface CognitiveLedger { appendUtterance(input: UtteranceInput): AtomRecord; appendClaim(input: ClaimInput): AtomRecord; appendDirective(input: Direct |
+| CognitiveLedger | interface | export interface CognitiveLedger { /** 当前长期提供者授权；未提供服务时必须是 off。 */ readonly longTermMode: 'full' \| 'readonly' \| 'off'; appendUtterance(input: UtteranceInput): A |
 | ContentPart | type | export type ContentPart = \| { type: 'text'; text: string } \| { type: 'image'; path?: string; url?: string }; |
 | CoreBlock | interface | export interface CoreBlock { scopeKey: ScopeKey; personaId?: string; key: string; visibility: Visibility; label: string; content: string; revision: number; upda |
 | CoreBlockStore | interface | export interface CoreBlockStore { get(scopeKey: ScopeKey, key: string, personaId?: string): CoreBlock \| undefined; list(scopeKey: ScopeKey, personaId?: string): |
@@ -303,11 +310,11 @@ ctx.pipeline.registerTool({
 | LinkRelation | type | export type LinkRelation = 'RELATES' \| 'SUPERSEDES' \| 'DERIVED_FROM'; |
 | LlmTranscribeRequest | interface | export interface LlmTranscribeRequest { audio: Uint8Array \| Buffer; mimeType: string; filename?: string; language?: string; prompt?: string; /** 显式模型 uid（`endpo |
 | LlmTranscribeResult | interface | export interface LlmTranscribeResult { text: string; language?: string; durationSec?: number; /** 实际使用的模型 uid。 */ model: string; } |
-| LlmUsage | interface | export interface LlmUsage { modelUid: string; task: ModelTaskRole; sessionId: string; /** 调用方归因；缺省按 task/session 推导，用于观测聚合。 */ callerId?: string; promptTokens: |
+| LlmUsage | interface | export interface LlmUsage { botId?: string; modelUid: string; task: ModelTaskRole; sessionId: string; /** 调用方归因；缺省按 task/session 推导，用于观测聚合。 */ callerId?: string |
 | LogLevel | type | export type LogLevel = 'debug' \| 'info' \| 'warn' \| 'error'; |
 | MediaAsset | interface | export interface MediaAsset { sha256: string; ext: string; mime: string; kind: MediaKind; bytes: number; role: MediaRole; /** 首次入库时的作用域；`ephemeral` 媒体严格绑定它。 */ |
 | MediaAssetPatch | interface | export interface MediaAssetPatch { caption?: string; ocrText?: string; moodTags?: readonly string[]; /** 仅在管理员显式晋升公共库时使用；其余场景只允许 `'global'`。 */ scopeKey?: Scope |
-| MediaBatchAction | type | export type MediaBatchAction = 'approve' \| 'reject' \| 'set_role' \| 'enrich'; |
+| MediaBatchAction | type | export type MediaBatchAction = 'approve' \| 'reject' \| 'set_role' \| 'enrich' \| 'add_tag' \| 'remove_tag'; |
 | MediaBatchOutcome | interface | export interface MediaBatchOutcome { ok: number; failed: number; errors: readonly MediaRejectDetail[]; } |
 | MediaEnrichOptions | interface | export interface MediaEnrichOptions { sha256: string; kind: 'vision' \| 'asr'; scopeKey?: string; signal?: AbortSignal; /** Inbound callers defer atom writes unt |
 | MediaImportResult | interface | export interface MediaImportResult { imported: number; skipped: number; /** 路径穿越/非法扩展名/sha 不匹配/host-sync 等被拒绝的条目名。 */ rejected: readonly string[]; /** 与 `reject |
@@ -315,8 +322,8 @@ ctx.pipeline.registerTool({
 | MediaListResult | interface | export interface MediaListResult { assets: MediaAsset[]; total: number; /** 全量（同一筛选条件）聚合摘要；分页不影响它。 */ stats: MediaStats; } |
 | MediaRole | type | export type MediaRole = 'ephemeral' \| 'meme' \| 'pinned' \| 'file'; |
 | MediaSort | type | export type MediaSort = 'created_desc' \| 'last_access_desc' \| 'bytes_desc'; |
-| MediaStats | interface | export interface MediaStats { total: number; bytes: number; memes: number; ephemeral: number; pinned: number; untagged: number; pendingReview: number; } |
-| MediaVault | interface | export interface MediaVault { put(input: MediaPutInput): Promise<MediaAsset>; get(sha256: string): MediaAsset \| undefined; blobPath(sha256: string, ext: string) |
+| MediaStats | interface | export interface MediaStats { total: number; bytes: number; memes: number; ephemeral: number; pinned: number; untagged: number; pendingReview: number; /** 图片分类按 |
+| MediaVault | interface | export interface MediaVault { readonly proactiveMemeEnabled?: boolean; /** Whether a protocol hint may turn an incoming image into a collection candidate. */ re |
 | MemberAliasInput | interface | export interface MemberAliasInput { uid: string; /** 群作用域（`<network>:group:<gid>`）。 */ scopeKey: ScopeKey; alias: string; /** 最近一次出现时间；TTL 与收权判定都以它为准。 */ lastSe |
 | MemberAliasRecord | interface | export interface MemberAliasRecord { uid: string; alias: string; scopeKey: ScopeKey; visibility: 'group_shared'; firstSeen: number; lastSeen: number; } |
 | MessageSegment | interface | export interface MessageSegment { type: string; data: Record<string, unknown>; } |
@@ -324,20 +331,21 @@ ctx.pipeline.registerTool({
 | ModelCallParams | interface | export interface ModelCallParams { temperature?: number; maxTokens?: number; topP?: number; /** * 思考程度（provider-specific）。语义由各 provider/网关决定：OpenAI 支持 * minimal |
 | ModelInfo | interface | export interface ModelInfo { uid: string; contextWindow?: number; maxTokens?: number; capabilities: ModelInfoCapabilities; } |
 | ModelInfoCapabilities | interface | export interface ModelInfoCapabilities { vision: boolean; tools: boolean; jsonMode: boolean; reasoning: boolean; embedding: boolean; decision?: boolean; } |
-| ModelSlotValue | interface | export interface ModelSlotValue { uid: string; params?: ModelCallParams; } |
+| ModelSlotValue | interface | export interface ModelSlotValue { uid: string; fallbackUid?: string; params?: ModelCallParams; } |
 | ModelTaskRole | type | export type ModelTaskRole = typeof MODEL_TASK_ROLES[number]; |
-| OutboundMessage | interface | export interface OutboundMessage { text?: string; /** 分段气泡；需要 `segmentedReply` 能力，否则合并为单条。 */ segments?: readonly string[]; /** 与 `segments` 对齐的泡间延迟（毫秒）；首元素不参与等 |
+| OutboundMessage | interface | export interface OutboundMessage { text?: string; textAsVoiceFallback?: boolean; /** 分段气泡；需要 `segmentedReply` 能力，否则合并为单条。 */ segments?: readonly string[]; /** 与 |
 | PendingApproval | interface | export interface PendingApproval { requestId: string; action: string; summary: string; details?: unknown; sessionId?: string; requesterId?: string; createdAt: n |
-| PersonaCreateInput | interface | export interface PersonaCreateInput { id: string; name: string; body: string; memoryMode?: PersonaMemoryMode; beginDialogs?: readonly ChatMessage[]; toolMode?: |
+| PersonaCreateInput | interface | export interface PersonaCreateInput { preferences?: PersonaPreferences; id: string; name: string; body: string; memoryMode?: PersonaMemoryMode; beginDialogs?: r |
 | PersonaEvolutionInput | interface | export interface PersonaEvolutionInput { personaId: string; proposedBody: string; rationale?: string; baseRevision?: number; } |
 | PersonaEvolutionRecord | interface | export interface PersonaEvolutionRecord { id: string; personaId: string; /** 受控演化区块：只允许 IRIS_EVOLUTION。 */ block: 'IRIS_EVOLUTION'; status: 'pending' \| 'approve |
-| PersonaPatch | interface | export interface PersonaPatch { memoryMode?: PersonaMemoryMode; name?: string; body?: string; beginDialogs?: readonly ChatMessage[]; toolMode?: PersonaToolMode; |
-| PersonaRecord | interface | export interface PersonaRecord { id: string; name: string; isDefault: boolean; /** 人格正文（对应 v1 systemPrompt）。 */ body: string; memoryMode: PersonaMemoryMode; beg |
+| PersonaPatch | interface | export interface PersonaPatch { preferences?: PersonaPreferences; memoryMode?: PersonaMemoryMode; name?: string; body?: string; beginDialogs?: readonly ChatMess |
+| PersonaRecord | interface | export interface PersonaRecord { preferences?: PersonaPreferences; id: string; name: string; isDefault: boolean; /** 人格正文（对应 v1 systemPrompt）。 */ body: string; |
+| PersonaPreferences | interface | export interface PersonaPreferences { modelUid?: string; fallbackUid?: string; knowledgeBaseIds?: number[]; voiceProfileId?: string; /** Missing means all permi |
 | PersonaMemoryMode | type | export type PersonaMemoryMode = 'shared' \| 'persona'; |
 | PersonaContext | interface | export interface PersonaContext { personaId: string; memoryMode: PersonaMemoryMode; } |
 | PersonaStore | interface | export interface PersonaStore { create(input: PersonaCreateInput): PersonaRecord; get(id: string): PersonaRecord \| undefined; list(): PersonaRecord[]; getDefaul |
 | PersonaToolMode | type | export type PersonaToolMode = 'all' \| 'selected' \| 'none'; |
-| PipelineRequest | interface | export interface PipelineRequest { event: UnifiedMessageEvent; decision: Decision; contextSlots: Record<string, string>; tools: ToolSpec[]; history: ChatMessage |
+| PipelineRequest | interface | export interface PipelineRequest { signal?: AbortSignal; platformScopeKey?: ScopeKey; event: UnifiedMessageEvent; decision: Decision; contextSlots: Record<strin |
 | PipelineRuntimeConfig | interface | export interface PipelineRuntimeConfig { /** 钩子/守卫/回合规则的统一超时（毫秒）。 */ hookTimeoutMs: number; /** 无权限指令是否回一句提示。 */ noPermissionReply: boolean; /** v2 SafetyGate 拦 |
 | PlatformAdapter | interface | export interface PlatformAdapter { readonly id: string; /** 逻辑记忆域，例如 `qq`、`web` 或 `telegram`，可与适配器 ID 不同。 */ readonly network: string; /** Bot 自身账号 ID：用于入站防自回环。 |
 | PlatformCapability | type | export type PlatformCapability = \| 'streaming' \| 'quote' \| 'forward' \| 'segmentedReply' \| 'richSegments' \| 'actions'; |
@@ -347,12 +355,12 @@ ctx.pipeline.registerTool({
 | PluginCache | interface | export interface PluginCache { get<T = unknown>(key: string): T \| undefined; set(key: string, value: unknown, ttlMs?: number): void; del(key: string): void; rea |
 | PluginConfigSchema | interface | export interface PluginConfigSchema { title: string; fields: Record<string, SchemaField>; } |
 | PluginLogger | interface | export interface PluginLogger { debug(message: string, ...rest: unknown[]): void; info(message: string, ...rest: unknown[]): void; warn(message: string, ...rest |
-| PluginManifest | interface | export interface PluginManifest { /** 插件自身版本（语义化版本字符串，自由格式） */ version?: string; /** 需要的最低契约版本（整数；缺省视为 0） */ minCoreVersion?: number; author?: string; /** 仓库地址， |
+| PluginManifest | interface | export interface PluginManifest { id?: string; permissions?: string[]; /** 插件自身版本（语义化版本字符串，自由格式） */ version?: string; /** 发行包必填，必须等于 CONTRACT_VERSION。 */ minCor |
 | PrivacyViewer | interface | export interface PrivacyViewer { scopeKey: ScopeKey; network: string; chatType: ChatType; /** 私聊视角的用户 uid；群聊视角可省略。 */ uid?: string; /** 回放/测试注入的当前时间（ms）；缺省用系统时间 |
 | ProgressEvent | type | export type ProgressEvent = { kind: 'delta' \| 'reasoning' \| 'tool_start' \| 'tool_end'; text?: string; tool?: string; }; |
 | QuotedMessage | interface | export interface QuotedMessage { messageId?: string; senderId?: string; senderName?: string; text?: string; images?: { url?: string; path?: string }[]; videos?: |
 | ReplyContent | type | export type ReplyContent = \| string \| (RichMessageParts & { text?: string; images?: string[]; /** * 显式交稿产物：由 `present_artifact` 等工具返回。 * WebChat 用它在右侧产物抽屉中打开预览； |
-| RichMessageParts | interface | export interface RichMessageParts { /** @ 目标 QQ（OneBot `at` 段）。 */ ats?: string[]; /** QQ 表情 ID（OneBot `face` 段）。 */ faces?: number[]; /** 语音文件/URL（OneBot `reco |
+| RichMessageParts | interface | export interface RichMessageParts { /** 仅在语音确定未发出时回退到已审核文本。 */ textAsVoiceFallback?: boolean; /** @ 目标 QQ（OneBot `at` 段）。 */ ats?: string[]; /** QQ 表情 ID（OneBot |
 | SchemaField | type | export type SchemaField = SchemaFieldCommon & ( \| { type: 'string' \| 'textarea' \| 'string[]'; default?: unknown; secret?: boolean; } \| { type: 'number'; default |
 | ScopeKey | type | export type ScopeKey = `${string}:${ChatType}:${string}` \| `persona:${string}`; |
 | SenderRole | type | export type SenderRole = 'owner' \| 'admin' \| 'member'; |

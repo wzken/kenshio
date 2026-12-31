@@ -11,10 +11,11 @@ import type {
   RolesSnapshot,
   SourceInput,
   SourceModelsResponse,
+  TaskRoleChanges,
 } from './types';
 
 /**
- * AstrBot 形状的新模型 API 薄封装（`src/plugins/llm-router/webui-routes.ts`）。
+ * 模型 API 薄封装（`src/plugins/llm-router/webui-routes.ts`）。
  *
  * 只做 URL/载荷拼装与类型化，错误一律抛给调用方，由页面用 `backendErrorCopy` 转成
  * 「发生了什么 + 下一步怎么办」的 toast。所有 uid / source id 都走 encodeURIComponent。
@@ -50,19 +51,12 @@ export function deleteConflictOf(err: unknown): DeleteSourceConflict | undefined
 const sourcePath = (id: string): string => `/api/models/sources/${encodeURIComponent(id)}`;
 const providerPath = (uid: string): string => `/api/models/providers/${encodeURIComponent(uid)}`;
 
-export async function fetchModelsConfig(): Promise<unknown> {
-  const response = await api<{ data: unknown }>('GET', '/api/models/config');
-  return response.data;
-}
-
-export async function saveModelsConfig(data: unknown): Promise<unknown> {
-  const response = await api<{ ok: true; data: unknown }>('PUT', '/api/models/config', { data });
-  return response.data;
-}
-
 export async function fetchSources(): Promise<ProviderSourceView[]> {
-  const data = await api<{ sources?: ProviderSourceView[] }>('GET', '/api/models/sources');
-  return Array.isArray(data.sources) ? data.sources : [];
+  const data = await api<{ sources: ProviderSourceView[] }>('GET', '/api/models/sources');
+  if (!Array.isArray(data.sources) || !data.sources.every(source => typeof source.enabled === 'boolean')) {
+    throw new Error('模型来源数据格式错误');
+  }
+  return data.sources;
 }
 
 export async function createSource(input: SourceInput): Promise<ProviderSourceView> {
@@ -73,7 +67,7 @@ export async function createSource(input: SourceInput): Promise<ProviderSourceVi
 export interface SourceRenameSummary {
   from: string;
   to: string;
-  migrated: { catalog: number; overrides: number; roles: number; embedProfiles: number; ignored: number };
+  updated: { catalog: number; overrides: number; roles: number; embedProfiles: number; ignored: number };
 }
 
 export interface EmbeddingRebuildResult {
@@ -119,8 +113,11 @@ export async function fetchSourceModels(id: string, refresh = false): Promise<So
 }
 
 export async function fetchProviders(): Promise<ProviderView[]> {
-  const data = await api<{ providers?: ProviderView[] }>('GET', '/api/models/providers');
-  return Array.isArray(data.providers) ? data.providers : [];
+  const data = await api<{ providers: ProviderView[] }>('GET', '/api/models/providers');
+  if (!Array.isArray(data.providers) || !data.providers.every(provider => typeof provider.enabled === 'boolean')) {
+    throw new Error('模型数据格式错误');
+  }
+  return data.providers;
 }
 
 export async function setProviderEnabled(uid: string, enabled: boolean): Promise<ProviderView> {
@@ -141,10 +138,12 @@ export async function addManualModel(
   sourceId: string,
   modelId: string,
   input: ModelEntryInput,
+  createOnly = false,
 ): Promise<ProviderView> {
   const data = await api<{ provider: ProviderView }>('POST', '/api/models/providers', {
     sourceId,
     modelId,
+    ...(createOnly ? { createOnly: true } : {}),
     entry: {
       capabilities: input.capabilities,
       quirks: input.quirks,
@@ -186,33 +185,31 @@ export async function restoreIgnoredModel(uid: string): Promise<void> {
   await api('DELETE', `/api/models/ignored/${encodeURIComponent(uid)}`);
 }
 
-export async function fetchRoles(): Promise<RolesSnapshot> {
-  const data = await api<{ roles?: Record<string, RoleRouteConfig>; embedProfiles?: RolesSnapshot['embedProfiles']; warnings?: RolesSnapshot['warnings'] }>(
-    'GET',
-    '/api/models/roles',
-  );
-  return {
-    roles: data.roles ?? {},
-    embedProfiles: data.embedProfiles ?? {},
-    warnings: Array.isArray(data.warnings) ? data.warnings : [],
-  };
+function rolesSnapshot({ roles, embedProfiles, warnings }: RolesSnapshot): RolesSnapshot {
+  if (!roles || typeof roles !== 'object' || Array.isArray(roles)
+      || !embedProfiles || typeof embedProfiles !== 'object' || Array.isArray(embedProfiles)
+      || !Array.isArray(warnings)) throw new Error('任务路由数据格式错误');
+  return { roles, embedProfiles, warnings };
 }
 
-/** 任务路由保存：只写 endpoints.json 的 roles / embedProfiles 两个字段。 */
+export async function fetchRoles(): Promise<RolesSnapshot> {
+  return rolesSnapshot(await api<RolesSnapshot>('GET', '/api/models/roles'));
+}
+
+export async function setChatPrimary(primary: string, expectedPrimary: string | null): Promise<RolesSnapshot> {
+  return rolesSnapshot(await api<RolesSnapshot>('PATCH', '/api/models/roles/chat', { primary, expectedPrimary }));
+}
+
+export async function patchTaskRoles(changes: TaskRoleChanges): Promise<RolesSnapshot> {
+  return rolesSnapshot(await api<RolesSnapshot>('PATCH', '/api/models/roles', { changes }));
+}
+
+/** 向量引擎同时保存角色绑定与向量档位。 */
 export async function saveRoles(
   roles: Record<string, RoleRouteConfig>,
   embedProfiles: RolesSnapshot['embedProfiles'],
 ): Promise<RolesSnapshot> {
-  const data = await api<{ roles?: Record<string, RoleRouteConfig>; embedProfiles?: RolesSnapshot['embedProfiles']; warnings?: RolesSnapshot['warnings'] }>(
-    'PUT',
-    '/api/models/roles',
-    { roles, embedProfiles },
-  );
-  return {
-    roles: data.roles ?? {},
-    embedProfiles: data.embedProfiles ?? {},
-    warnings: Array.isArray(data.warnings) ? data.warnings : [],
-  };
+  return rolesSnapshot(await api<RolesSnapshot>('PUT', '/api/models/roles', { roles, embedProfiles }));
 }
 
 /** 实测当前 embed_text 维度，重建热/冷向量表并立即触发回填。 */
@@ -221,12 +218,13 @@ export async function rebuildEmbeddingIndex(): Promise<EmbeddingRebuildResult> {
 }
 
 /**
- * 读取最新覆盖层快照（旧 `/api/models` 的 `overrides` 字段，磁盘权威值）。
+ * 读取最新覆盖层快照（`/api/models` 的 `overrides` 字段，磁盘权威值）。
  * 保存覆盖前必须重新 GET，避免用陈旧整表覆盖并发修改。
  */
 export async function fetchOverrides(): Promise<Record<string, ModelOverrideEntry>> {
-  const data = await api<{ overrides?: Record<string, ModelOverrideEntry> }>('GET', '/api/models');
-  return data.overrides ?? {};
+  const { overrides } = await api<{ overrides: Record<string, ModelOverrideEntry> }>('GET', '/api/models');
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) throw new Error('模型覆盖数据格式错误');
+  return overrides;
 }
 
 export interface OverridesSaveResult {

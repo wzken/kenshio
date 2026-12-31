@@ -1,5 +1,8 @@
 import { error, hasInvalidPathEncoding, matchPath, SCOPE_RE, text, viewerFor } from './routes.ts';
+import { memoryPage } from './memory-page.ts';
+import { messageStats } from './message-stats.ts';
 import { parseScopeKey } from '../ledger/privacy.ts';
+import { PERSONA_ROUTES, handlePersonaRequest } from './persona-api.ts';
 import { visibleMediaImage } from '../ledger/claim-media.ts';
 import crypto from 'node:crypto';
 import type {
@@ -17,24 +20,32 @@ import { isMemorySourceTrust, memoryMeta } from '../ledger/source-trust.ts';
 import type { CognitiveApiOptions, StudioApi, StudioApiRequest, StudioApiResponse, StudioRouteSpec } from './types.ts';
 
 /** `/api/cognitive/*` 按插件声明，由 check-api-wiring 检查前端调用。 */
-export const LEDGER_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
+export const CONVERSATION_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
+  ...PERSONA_ROUTES,
+  { method: 'GET', path: '/api/cognitive/message-stats', auth: 'session', csrf: 'none' },
+  { method: 'GET', path: '/api/cognitive/memories', auth: 'session', csrf: 'none' },
   { method: 'GET', path: '/api/cognitive/graph', auth: 'session', csrf: 'none' },
   { method: 'GET', path: '/api/cognitive/atoms/:id/evidence', auth: 'session', csrf: 'none' },
-  { method: 'POST', path: '/api/cognitive/supersede/:linkId/rollback', auth: 'session', csrf: 'same-origin' },
-  { method: 'POST', path: '/api/cognitive/supersede/batch/:atomId/rollback', auth: 'session', csrf: 'same-origin' },
-  { method: 'GET', path: '/api/cognitive/reviews', auth: 'session', csrf: 'none' },
-  { method: 'POST', path: '/api/cognitive/reviews/:id/resolve', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/scopes', auth: 'session', csrf: 'none' },
-  { method: 'GET', path: '/api/cognitive/core-blocks', auth: 'session', csrf: 'none' },
-  { method: 'PUT', path: '/api/cognitive/core-blocks', auth: 'session', csrf: 'same-origin' },
-  { method: 'DELETE', path: '/api/cognitive/core-blocks', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/metrics', auth: 'session', csrf: 'none' },
-  { method: 'POST', path: '/api/cognitive/claims', auth: 'session', csrf: 'same-origin' },
-  { method: 'POST', path: '/api/cognitive/claims/:atomId/forget', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/members', auth: 'session', csrf: 'none' },
   { method: 'DELETE', path: '/api/cognitive/members', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/health', auth: 'session', csrf: 'none' },
 ] satisfies StudioRouteSpec[]);
+
+const MANAGEMENT_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
+  { method: 'POST', path: '/api/cognitive/supersede/:linkId/rollback', auth: 'session', csrf: 'same-origin' },
+  { method: 'POST', path: '/api/cognitive/supersede/batch/:atomId/rollback', auth: 'session', csrf: 'same-origin' },
+  { method: 'GET', path: '/api/cognitive/reviews', auth: 'session', csrf: 'none' },
+  { method: 'POST', path: '/api/cognitive/reviews/:id/resolve', auth: 'session', csrf: 'same-origin' },
+  { method: 'GET', path: '/api/cognitive/core-blocks', auth: 'session', csrf: 'none' },
+  { method: 'PUT', path: '/api/cognitive/core-blocks', auth: 'session', csrf: 'same-origin' },
+  { method: 'DELETE', path: '/api/cognitive/core-blocks', auth: 'session', csrf: 'same-origin' },
+  { method: 'POST', path: '/api/cognitive/claims', auth: 'session', csrf: 'same-origin' },
+  { method: 'POST', path: '/api/cognitive/claims/:atomId/forget', auth: 'session', csrf: 'same-origin' },
+] satisfies StudioRouteSpec[]);
+
+export const LEDGER_ROUTES = Object.freeze([...CONVERSATION_ROUTES, ...MANAGEMENT_ROUTES]);
 
 export const RECALL_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
   { method: 'POST', path: '/api/cognitive/recall-sandbox', auth: 'session', csrf: 'same-origin' },
@@ -44,9 +55,8 @@ export const DISTILL_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
   { method: 'POST', path: '/api/cognitive/distill', auth: 'session', csrf: 'same-origin' },
 ] satisfies StudioRouteSpec[]);
 
-export const COGNITIVE_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
-  ...LEDGER_ROUTES, ...RECALL_ROUTES, ...DISTILL_ROUTES,
-]);
+export const MEMORY_ROUTES = Object.freeze([...MANAGEMENT_ROUTES, ...RECALL_ROUTES, ...DISTILL_ROUTES]);
+export const COGNITIVE_ROUTES = Object.freeze([...CONVERSATION_ROUTES, ...MEMORY_ROUTES]);
 
 const CORE_BLOCK_KEY_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const CLAMP = (value: unknown, min: number, max: number, fallback: number): number => {
@@ -154,21 +164,16 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
   if (!options.cognitive) return { routes: [], handle: async () => error(503, 'cognitive service unavailable') };
   const cognitive = options.cognitive;
   const privacy = cognitive.privacy;
-  const recall = options.recall;
+  const learning = cognitive.longTermMode === 'full';
+  const recall = learning || cognitive.longTermMode === 'readonly' ? options.recall : undefined;
   const routes = [
     ...LEDGER_ROUTES,
     ...(recall ? RECALL_ROUTES : []),
-    ...(options.distiller ? DISTILL_ROUTES : []),
+    ...(learning && options.distiller ? DISTILL_ROUTES : []),
   ].filter((route) => declaredRoutes.includes(route));
 
-  function graphPayload(request: StudioApiRequest): StudioApiResponse {
-    const scopeKey = text(request.query?.scopeKey);
-    if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
-    const hops = CLAMP(request.query?.hops, 1, 2, 1);
-    const maxNodes = CLAMP(request.query?.maxNodes, 1, 300, 100);
-    const atSeq = request.query?.atSeq === undefined ? undefined : Number(request.query.atSeq);
-    const viewer = viewerFor(scopeKey as ScopeKey);
-    const clause = privacy.clause(viewer, 'a');
+  function nodePresenter(viewer: PrivacyViewer, now: number, labelLimit: number) {
+    const scopeKey = viewer.scopeKey;
     // 本群别名映射：严格 `scope_key = ?`，绝不跨群读取成员昵称。
     // `ORDER BY last_seen DESC` + 首见即锁，保证同一 uid 取最近一次使用的昵称。
     const aliasByUid = new Map<string, string>();
@@ -183,6 +188,66 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
       const alias = String(row.alias ?? '').trim();
       if (uid && alias && !aliasByUid.has(uid)) aliasByUid.set(uid, alias);
     }
+    return (row: Record<string, unknown>, degree = 0) => {
+      const id = String(row.id);
+      const entityAnchor = memoryMeta(String(row.meta ?? '{}')).entityAnchor === true;
+      const subjectName = resolveGraphName(row.subject_key, aliasByUid);
+      // 实体锚点：`content` 本身即实体名，命中本群别名则换成群昵称，再退到 `subject_key`；
+      // 其余类型：展示清洗换行后的正文摘要。两者皆空时才留空，由前端兜底 `类型 #seq`。
+      const labelSource = entityAnchor
+        ? resolveGraphName(row.content, aliasByUid) ?? cleanGraphText(row.subject_key)
+        : cleanGraphText(row.content) || cleanGraphText(row.subject_key);
+      const authorId = row.author_id === null || row.author_id === undefined
+        ? undefined
+        : cleanGraphText(row.author_id);
+      const authorRole = authorId ? 'user' : 'bot';
+      const authorName = resolveGraphName(row.author_name ?? authorId, aliasByUid)
+        ?? (authorRole === 'user' ? authorId : 'Bot');
+      const mediaSha256 = visibleMediaImage(db, privacy, viewer, atomRecordOf(row), row.media_sha256);
+      return {
+        id,
+        atomId: id,
+        label: labelSource.slice(0, labelLimit),
+        ...(subjectName ? { subjectName } : {}),
+        ...(String(row.kind) === 'utterance'
+          ? {
+              authorRole,
+              ...(authorId ? { authorId } : {}),
+              ...(authorName ? { authorName } : {}),
+            }
+          : {}),
+        kind: row.kind,
+        scopeKey: row.scope_key,
+        visibility: row.visibility,
+        seq: Number(row.seq),
+        isActive: Number(row.is_active) === 1 && (row.expires_at == null || Number(row.expires_at) > now),
+        ...(row.expires_at != null ? { expiresAt: Number(row.expires_at) } : {}),
+        accessCount: Number(row.access_count ?? 0),
+        ...graphClaimMetadata(row),
+        entityAnchor,
+        hasEdge: Number(row.has_edge) === 1,
+        degree,
+        createdAt: Number(row.created_at),
+        ...(mediaSha256 ? { mediaSha256 } : {}),
+      };
+    };
+  }
+
+  // Graph and list share eligibility, but only the graph is capped at 300 nodes.
+  function graphPayload(request: StudioApiRequest, list = false): StudioApiResponse {
+    const scopeKey = text(request.query?.scopeKey);
+    if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
+    const hops = CLAMP(request.query?.hops, 1, 2, 1);
+    const maxNodes = CLAMP(request.query?.maxNodes, 1, 300, 100);
+    const atSeq = request.query?.atSeq === undefined ? undefined : Number(request.query.atSeq);
+    const viewer = viewerFor(scopeKey as ScopeKey);
+    const clause = privacy.clause(viewer, 'a');
+    const now = Date.now();
+    const graphNode = nodePresenter(viewer, now, list ? 320 : GRAPH_LABEL_MAX);
+    const focus = request.query?.focusAtomId;
+    if (focus !== undefined && (!focus.trim() || focus.length > 256)) return error(400, 'invalid focusAtomId');
+    if (request.query?.personaId !== undefined) return error(400, 'shared partition only');
+    if (atSeq !== undefined && (!Number.isSafeInteger(atSeq) || atSeq < 0)) return error(400, 'invalid atSeq');
     const atFilter = atSeq !== undefined && Number.isFinite(atSeq) ? ' AND a.seq <= ?' : '';
     const category = request.query?.category;
     const sourceTrust = request.query?.sourceTrust;
@@ -192,7 +257,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
     if (access !== undefined && access !== 'accessed' && access !== 'unaccessed') return error(400, 'invalid access');
     const predicates: string[] = [];
     const params: unknown[] = atFilter ? [atSeq] : [];
-    // 旧条目的 meta 可能不是合法 JSON，先在 SQL 层隔离再筛选。
+    // 筛选条件不能因损坏的非结构化元数据而破坏整页。
     const metadata = "CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END";
     if (category === 'episode') {
       predicates.push(`json_extract(${metadata}, '$.category') = 'episode'
@@ -211,6 +276,20 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
     const semanticFilter = predicates.length ? ` AND a.kind = 'claim' AND ${predicates.join(' AND ')}` : '';
     const graphFilter = `${atFilter}${semanticFilter} AND ${clause.sql}`;
     params.push(...clause.params);
+    const edgeVisibility = privacy.clause(viewer, 'l', { visibilityOnly: true });
+    const otherVisibility = privacy.clause(viewer, 'o');
+    // Keep the two endpoint probes separate. A correlated OR otherwise scans
+    // the entire scope's link index once per atom in a large graph.
+    const directions = ['src', 'dst'] as const;
+    const hasEdge = `EXISTS (${directions.map(side => `SELECT 1 FROM links l INDEXED BY idx_links_${side}_relation
+      JOIN atoms o ON o.id = l.${side === 'src' ? 'dst' : 'src'}_id
+      WHERE l.${side}_id=a.id AND l.scope_key=a.scope_key AND o.scope_key=a.scope_key
+      AND ${edgeVisibility.sql} AND ${otherVisibility.sql}${atFilter ? ' AND o.seq <= ?' : ''}`).join(' UNION ALL ')})`;
+    const edgeParams = directions.flatMap(() => [...edgeVisibility.params, ...otherVisibility.params, ...(atFilter ? [atSeq] : [])]);
+    if (list) {
+      return memoryPage(db, request.query ?? {}, now, { sql: `a.scope_key = ?${graphFilter}`, params: [scopeKey, ...params] },
+        { sql: hasEdge, params: edgeParams }, row => graphNode(row));
+    }
     // Space Lens 优先选“有边节点 + claim/实体锚点”，再用近期孤立节点填满额度。
     // 这样大群不会被最近的 utterance 占满导致图谱看不到关系。
     const totalNodes = Number(
@@ -226,10 +305,10 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
     );
     const rows = db.prepare(
       `SELECT a.*,
-        CASE WHEN EXISTS (SELECT 1 FROM links l WHERE l.src_id = a.id OR l.dst_id = a.id) THEN 1 ELSE 0 END AS has_edge
+        ${hasEdge} AS has_edge
        FROM atoms a
        WHERE a.scope_key = ?${graphFilter}
-       ORDER BY has_edge DESC,
+       ORDER BY ${focus ? '(a.id = ?) DESC,' : ''} has_edge DESC,
          CASE
            WHEN a.meta LIKE '%"entityAnchor":true%' THEN 0
            WHEN a.kind = 'claim' THEN 1
@@ -237,7 +316,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
          END,
          a.seq DESC
        LIMIT ?`,
-    ).all(scopeKey, ...params, maxNodes + 1) as Array<Record<string, unknown>>;
+    ).all(...edgeParams, scopeKey, ...params, ...(focus ? [focus] : []), maxNodes + 1) as Array<Record<string, unknown>>;
     let truncated = rows.length > maxNodes;
     const visibleRows = rows.slice(0, maxNodes);
     const ids = new Set(visibleRows.map((row) => String(row.id)));
@@ -249,10 +328,12 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
          JOIN atoms s ON s.id = l.src_id
          JOIN atoms d ON d.id = l.dst_id
          WHERE (l.src_id IN (${placeholders}) OR l.dst_id IN (${placeholders}))
+           AND l.scope_key=? AND s.scope_key=l.scope_key AND d.scope_key=l.scope_key
+           AND s.persona_id IS NULL AND d.persona_id IS NULL AND ${edgeVisibility.sql}
          ORDER BY l.seq`,
-      ).all(...ids, ...ids) as Array<Record<string, unknown>>;
+      ).all(...ids, ...ids, scopeKey, ...edgeVisibility.params) as Array<Record<string, unknown>>;
     }
-    if (hops === 2) {
+    if (hops === 2 && visibleRows.length < maxNodes) {
       const neighborIds = new Set<string>();
       for (const link of links) {
         const src = String(link.src_id), dst = String(link.dst_id);
@@ -263,8 +344,8 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
         const placeholders = [...neighborIds].map(() => '?').join(',');
         // 邻居是 2 跳扩展，同样受时间回溯约束：漏掉 atFilter 会把 atSeq 之后的未来节点混进历史视图。
         const neighbors = db.prepare(
-          `SELECT a.* FROM atoms a WHERE a.id IN (${placeholders})${graphFilter}${semanticFilter ? ' AND a.scope_key = ?' : ''} ORDER BY a.seq DESC LIMIT ?`,
-        ).all(...neighborIds, ...params, ...(semanticFilter ? [scopeKey] : []), Math.max(0, maxNodes - visibleRows.length)) as Array<Record<string, unknown>>;
+          `SELECT a.* FROM atoms a WHERE a.id IN (${placeholders})${graphFilter} AND a.scope_key = ? ORDER BY a.seq DESC LIMIT ?`,
+        ).all(...neighborIds, ...params, scopeKey, Math.max(0, maxNodes - visibleRows.length)) as Array<Record<string, unknown>>;
         for (const row of neighbors) {
           if (visibleRows.length >= maxNodes) { truncated = true; break; }
           visibleRows.push(row);
@@ -286,47 +367,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
       status: 200,
       body: {
         nodes: visibleRows.map((row) => {
-          const id = String(row.id);
-          const entityAnchor = String(row.meta ?? '').includes('"entityAnchor":true');
-          const subjectName = resolveGraphName(row.subject_key, aliasByUid);
-          // 实体锚点：`content` 本身即实体名，命中本群别名则换成群昵称，再退到 `subject_key`；
-          // 其余类型：展示清洗换行后的正文摘要。两者皆空时才留空，由前端兜底 `类型 #seq`。
-          const labelSource = entityAnchor
-            ? resolveGraphName(row.content, aliasByUid) ?? cleanGraphText(row.subject_key)
-            : cleanGraphText(row.content) || cleanGraphText(row.subject_key);
-          const authorId = row.author_id === null || row.author_id === undefined
-            ? undefined
-            : cleanGraphText(row.author_id);
-          const authorRole = authorId ? 'user' : 'bot';
-          const authorName = resolveGraphName(row.author_name ?? authorId, aliasByUid)
-            ?? (authorRole === 'user' ? authorId : 'Bot');
-          const mediaSha256 = visibleMediaImage(db, privacy, viewer, atomRecordOf(row), row.media_sha256);
-          return {
-            id,
-            atomId: id,
-            label: labelSource.slice(0, GRAPH_LABEL_MAX),
-            ...(subjectName ? { subjectName } : {}),
-            ...(String(row.kind) === 'utterance'
-              ? {
-                  authorRole,
-                  ...(authorId ? { authorId } : {}),
-                  ...(authorName ? { authorName } : {}),
-                }
-              : {}),
-            kind: row.kind,
-            scopeKey: row.scope_key,
-            visibility: row.visibility,
-            seq: Number(row.seq),
-            isActive: Number(row.is_active) === 1 && (row.expires_at == null || Number(row.expires_at) > Date.now()),
-            ...(row.expires_at != null ? { expiresAt: Number(row.expires_at) } : {}),
-            accessCount: Number(row.access_count ?? 0),
-            ...graphClaimMetadata(row),
-            entityAnchor,
-            hasEdge: Number(row.has_edge) === 1,
-            degree: degreeByNode.get(id) ?? 0,
-            createdAt: Number(row.created_at),
-            ...(mediaSha256 ? { mediaSha256 } : {}),
-          };
+          return graphNode(row, degreeByNode.get(String(row.id)) ?? 0);
         }),
         edges: links.map((link) => ({
           id: String(link.seq),
@@ -372,14 +413,20 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
       ...(typeof meta.confidence === 'number' ? { confidence: meta.confidence } : {}),
       ...(mediaSha256 ? { mediaSha256 } : {}),
     };
-    const links = db.prepare('SELECT * FROM links WHERE src_id = ? OR dst_id = ? ORDER BY seq').all(atomId, atomId) as Array<Record<string, unknown>>;
+    const visibleLink = privacy.clause(viewer, 'l', { visibilityOnly: true });
+    const visiblePeer = privacy.clause(viewer, 'peer');
+    const links = db.prepare(`SELECT l.* FROM links l
+      JOIN atoms peer ON peer.id=CASE WHEN l.src_id=? THEN l.dst_id ELSE l.src_id END
+      WHERE (l.src_id=? OR l.dst_id=?) AND l.scope_key=? AND peer.scope_key=l.scope_key
+      AND ${visibleLink.sql} AND ${visiblePeer.sql} ORDER BY l.seq`)
+      .all(atomId, atomId, atomId, scopeKey, ...visibleLink.params, ...visiblePeer.params) as Array<Record<string, unknown>>;
     const evidence = links
       .filter((link) => link.src_id === atomId && link.relation === 'DERIVED_FROM')
       .map((link) => {
         const source = db.prepare('SELECT * FROM atoms WHERE id = ?').get(String(link.dst_id)) as Record<string, unknown> | undefined;
         if (!source) return undefined;
         // 证据原文再校验一次：跨作用域的 DERIVED_FROM 内容一律不返回。
-        if (!privacy.canRead(viewer, atomRecordOf(source))) return undefined;
+        if (source.scope_key !== scopeKey || !privacy.canRead(viewer, atomRecordOf(source))) return undefined;
         return {
           atomId: String(source.id),
           content: String(source.content),
@@ -597,10 +644,26 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
         const methodMismatch = routes.some((item) => matchPath(item.path, request.path));
         return error(methodMismatch ? 405 : 404, methodMismatch ? 'method not allowed' : 'route not found');
       }
+      // 管理员仍可核对历史、撤销授权、遗忘和回滚；禁止新增或批准长期事实。
+      if (!learning && (
+        route.path === '/api/cognitive/claims'
+        || (route.method === 'PUT' && route.path === '/api/cognitive/core-blocks')
+        || (route.path === '/api/cognitive/reviews/:id/resolve' && request.body?.action === 'approve')
+      )) return error(403, '长期记忆写入已关闭');
       const params = matchPath(route.path, request.path) ?? {};
+      if (route.path.startsWith('/api/cognitive/personas')) {
+        try {
+          return handlePersonaRequest(cognitive, route, { ...request, params }, options.personaTools);
+        } catch {
+          return { status: 500, body: { ok: false, error: '人格操作失败，请检查仓库状态后重试。' } };
+        }
+      }
       switch (`${route.method} ${route.path}`) {
+        case 'GET /api/cognitive/message-stats':
+          return messageStats(db, privacy, request.query?.range ?? '24h');
+        case 'GET /api/cognitive/memories':
         case 'GET /api/cognitive/graph':
-          return graphPayload(request);
+          return db.transaction(() => graphPayload(request, route.path === '/api/cognitive/memories'))();
         case 'GET /api/cognitive/atoms/:id/evidence':
           return evidencePayload(params.id ?? '', text(request.query?.scopeKey));
         case 'GET /api/cognitive/reviews': {

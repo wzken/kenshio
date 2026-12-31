@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Check, Moon, Send, Sparkles, Sun } from 'lucide-react';
 import {
   PALETTES,
+  DEFAULT_PALETTE_ID,
   PALETTE_GROUPS,
   applyPaletteToDocument,
   getPaletteById,
@@ -71,18 +72,12 @@ export function AppearancePanel({
     [groupFilter],
   );
 
-  // 悬停预览：实时把目标色谱应用到整站，移开即恢复已保存主题
-  const handleHover = (id: string | null) => {
-    setHoverId(id);
-    applyPaletteToDocument(id ?? paletteId, theme, false, true);
-  };
-
-  React.useEffect(() => {
-    setHoverId(null);
-    return () => {
-      applyPaletteToDocument(paletteId, theme, false, false);
-    };
-  }, [paletteId, theme]);
+  // 页面在静止指针下挂载时不抢走已选主题。预览文案和 DOM 色板使用同一份状态。
+  React.useLayoutEffect(() => {
+    if (!hoverId || hoverId === paletteId) return;
+    applyPaletteToDocument(hoverId, theme, false, true);
+    return () => { applyPaletteToDocument(paletteId, theme, false, false); };
+  }, [hoverId, paletteId, theme]);
 
   const sendDemoMessage = (e: React.FormEvent) => {
     e.preventDefault();
@@ -112,7 +107,7 @@ export function AppearancePanel({
             外观与主题
           </h1>
           <p className="text-[13px] text-[var(--coss-muted)]">
-            {PALETTES.length} 套精调工作台主题（极简中性、光影轻玻璃与克制自然色），悬停即可全站实时预览。
+            {PALETTES.length} 套主题，默认使用极简石墨。悬停预览，点击后保存在当前浏览器。
           </p>
         </div>
 
@@ -225,33 +220,28 @@ export function AppearancePanel({
             </div>
 
             <span className="text-[13px] text-[var(--coss-muted)]">
-              当前：{activePalette.zhName} · {activePalette.textureLabel}
+              {hoverId && hoverId !== paletteId ? '预览' : '当前'}：{activePalette.zhName} · {textureMode === 'off' ? '纯净底色' : activePalette.textureLabel}
             </span>
           </div>
 
-          <div
-            className="kenshio-stagger grid grid-cols-1 gap-3 sm:grid-cols-2"
-            onMouseLeave={() => {
-              if (hoverId) handleHover(null);
-            }}
-          >
+          <div className="kenshio-stagger grid grid-cols-1 gap-3 sm:grid-cols-2">
             {visiblePalettes.map((preset) => {
               const selected = preset.id === paletteId;
               const previewTokens = theme === 'dark' ? preset.dark : preset.light;
+              const colors = preset.stops ?? [previewTokens.bg, previewTokens.brandSoft, previewTokens.brandBorder, previewTokens.brand, previewTokens.brandFg];
               return (
                 <button
                   key={preset.id}
+                  data-swatch={preset.id}
                   type="button"
-                  onMouseEnter={() => handleHover(preset.id)}
-                  onMouseLeave={() => {
-                    if (hoverId === preset.id) handleHover(null);
+                  onPointerMove={event => {
+                    if (event.pointerType === 'mouse' && !event.buttons && hoverId !== preset.id) setHoverId(preset.id);
                   }}
-                  onFocus={() => handleHover(preset.id)}
-                  onBlur={() => {
-                    if (hoverId === preset.id) handleHover(null);
-                  }}
+                  onPointerLeave={() => setHoverId(current => current === preset.id ? null : current)}
+                  onFocus={event => { if (event.currentTarget.matches(':focus-visible')) setHoverId(preset.id); }}
+                  onBlur={() => setHoverId(current => current === preset.id ? null : current)}
                   onClick={() => {
-                    handleHover(null);
+                    setHoverId(null);
                     onSelectPalette(preset.id);
                   }}
                   aria-pressed={selected}
@@ -262,11 +252,13 @@ export function AppearancePanel({
                       : 'border-[var(--coss-border)] bg-[var(--coss-surface)] hover:border-[var(--coss-brand-border)]',
                   )}
                 >
-                  {/* 5 色阶渐变带 */}
+                  {/* 彩色卡跟随当前明暗模式，依次展示画布、选区、描边、按钮和强调文字。 */}
                   <div
                     className="relative h-12 w-full shrink-0"
                     style={{
-                      background: `linear-gradient(105deg, ${preset.stops[0]} 0%, ${preset.stops[1]} 28%, ${preset.stops[2]} 55%, ${preset.stops[3]} 80%, ${preset.stops[4]} 100%)`,
+                      background: preset.stops
+                        ? `linear-gradient(105deg, ${colors[0]} 0%, ${colors[1]} 28%, ${colors[2]} 55%, ${colors[3]} 80%, ${colors[4]} 100%)`
+                        : `linear-gradient(110deg, ${colors[0]} 0 18%, ${colors[1]} 18% 38%, ${colors[2]} 38% 56%, ${colors[3]} 56% 82%, ${colors[4]} 82%)`,
                     }}
                   >
                     {selected && (
@@ -275,6 +267,7 @@ export function AppearancePanel({
                         style={{
                           backgroundColor: previewTokens.brand,
                           color: previewTokens.brandBtnFg,
+                          boxShadow: preset.id === DEFAULT_PALETTE_ID ? undefined : `0 0 0 2px ${previewTokens.surface}`,
                         }}
                       >
                         <Check className="size-3" strokeWidth={2.6} />
@@ -331,12 +324,12 @@ export function AppearancePanel({
                     实时组件预览
                   </h2>
                   <p className="text-[12px] text-[var(--coss-muted)]">
-                    {activePalette.zhName}（{theme === 'dark' ? '暗黑' : '亮色'} · {activePalette.textureLabel}）
+                    {activePalette.zhName}（{theme === 'dark' ? '暗黑' : '亮色'} · {textureMode === 'off' ? '纯净底色' : activePalette.textureLabel}）
                   </p>
                 </div>
                 <Badge variant="secondary" size="sm">
                   <Sparkles className="size-3" />
-                  {hoverId ? '悬停预览中' : '已生效'}
+                  {hoverId && hoverId !== paletteId ? '预览中' : '已生效'}
                 </Badge>
               </div>
 
@@ -369,7 +362,7 @@ export function AppearancePanel({
               <div className="rounded-[12px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-3.5 space-y-2.5">
                 <div className="text-[13px] font-medium text-[var(--coss-text)]">正文与输入框</div>
                 <p className="text-[13px] leading-relaxed text-[var(--coss-muted)]">
-                  画布、卡片、边框与正文保持高对比中性灰阶，强调色只聚焦在按钮、激活态与关键焦点。
+                  查看正文与背景的对比，点击输入框试试当前主题的焦点颜色。
                 </p>
                 <Input
                   inputSize="sm"

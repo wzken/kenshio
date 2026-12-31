@@ -1,3 +1,4 @@
+import { validateProactiveConfig } from './proactive/validation.ts';
 import type { Database } from 'better-sqlite3';
 import type { ApprovalService, AuthService, ChatType, ForwardNode, QuotedMessage, ReplyContent, ToolCallContext, ToolDecision, ToolExecution, ToolSpec, UnifiedMessageEvent } from '../contracts.ts';
 import type { DeliveryReceipt, InboundMessage, OutboundMessage, PlatformManager } from '../runtime/platform-contracts.ts';
@@ -135,11 +136,18 @@ export interface UnifiedImpulse {
 
 /** Internal notification for each normalized input before the wake gate. */
 export const turnInputObserved = Symbol('turn/input-observed');
+/** Synchronous, local, post-selection contributions to the dynamic prompt only. */
+export const turnContextHint = Symbol('turn/context-hint');
 export type ObservedTurnInput = Readonly<Pick<UnifiedImpulse, 'kind' | 'scopeKey' | 'receivedAt' | 'skipMemory' | 'text'>>;
 
-declare module '@deepseek-ai/cordis' {
+declare module '../host/context.ts' {
   interface Events {
     [turnInputObserved](input: ObservedTurnInput, synthetic: boolean): void;
+    [turnContextHint](input: {
+      scopeKey: ScopeKey;
+      viewer: import('../ledger/contracts.ts').PrivacyViewer;
+      selectedTools: ReadonlySet<string>;
+    }): string | undefined;
   }
 }
 
@@ -207,7 +215,7 @@ export type KernelEffect =
       evidence?: string;
       weight?: number;
     }
-  | { type: 'persona.bind'; sessionId: string; personaId: string }
+  | { type: 'persona.bind'; scopeKey: string; personaId: string }
   | {
       type: 'followup.schedule';
       scopeKey: ScopeKey;
@@ -683,7 +691,9 @@ function normalizeProactiveConfigSection(
   raw: unknown,
   base: ProactiveConfig,
 ): ProactiveConfig {
-  const input = recordOf(raw) ?? {};
+  const result = validateProactiveConfig(raw === undefined ? {} : raw);
+  if ('error' in result) throw new TypeError(result.error);
+  const input = result.input;
   const quietHours = input.quietHours === undefined
     ? base.quietHours ? { ...base.quietHours } : undefined
     : quietHoursOf(input.quietHours, base.quietHours);
@@ -867,7 +877,7 @@ function normalizeProactiveConfigSection(
 }
 
 /**
- * v1 配置一律经此清洗：只保留 2.0 已知字段，缺省回落安全默认值。
+ * 只接受当前字段和类型；合法的部分配置才允许补全缺省值。
  * `enabled` 仅在显式布尔 `true` 时开启，避免字符串 "true" 之类的意外唤醒。
  */
 export function normalizeProactiveConfig(

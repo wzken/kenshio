@@ -5,6 +5,7 @@ import * as onebotAdapterPlugin from './adapter-onebot/index.ts';
 import * as telegramAdapterPlugin from './adapter-telegram/index.ts';
 import { redactLogText } from './logging/index.ts';
 import { CoreConfigActivationError, disposePluginFiber } from './webui/plugin-utils.ts';
+import { createBotFleet, BOT_ROUTES } from './bots/fleet.ts';
 
 
 function createAdapterLifecycle<Config extends Record<string, unknown>>(options: {
@@ -35,11 +36,7 @@ function createAdapterLifecycle<Config extends Record<string, unknown>>(options:
 
   const dispose = async (fiber: Context['fiber'], config: Config) => {
     try {
-      if (fiber.parent?.fiber?.state === 2) {
-        await disposePluginFiber(fiber);
-      } else {
-        await fiber.dispose();
-      }
+      await disposePluginFiber(fiber);
     } catch (error) {
       failure = `${options.name} 卸载失败，无法确认连接是否已关闭: ${errorText(error, [config])}`;
       disposalFailure = new CoreConfigActivationError(failure);
@@ -93,7 +90,11 @@ function createAdapterLifecycle<Config extends Record<string, unknown>>(options:
         if (disposalFailure) throw disposalFailure;
         const previous = active;
         if (previous?.fingerprint === options.fingerprint(config) && options.canUpdateConfig?.() !== false) {
-          options.updateConfig(config);
+          try { options.updateConfig(config); }
+          catch (error) {
+            // Strategy parsers build a complete replacement before assigning it.
+            throw new CoreConfigActivationError(errorText(error, [config, previous.config]), true);
+          }
           previous.config = config;
           return;
         }
@@ -136,31 +137,43 @@ function createAdapterLifecycle<Config extends Record<string, unknown>>(options:
   };
 }
 
-export function createOneBotLifecycle(ctx: Context) {
+export function createOneBotLifecycle(ctx: Context, instanceId?: string) {
+  let instance: onebotAdapterPlugin.OneBotAdapterService | undefined;
+  const current = () => instanceId ? instance : ctx.get('onebotAdapter');
   const lifecycle = createAdapterLifecycle({
     name: onebotAdapterPlugin.name,
-    mount: (config, requireConnection) => ctx.plugin(onebotAdapterPlugin, { ...config, requireConnection }),
+    mount: (config, requireConnection) => {
+      instance = undefined;
+      return ctx.plugin(onebotAdapterPlugin, { ...config, requireConnection, instanceId,
+        onInstanceReady: (service: onebotAdapterPlugin.OneBotAdapterService) => { instance = service; } });
+    },
     fingerprint: onebotAdapterPlugin.connectionFingerprint,
-    updateConfig: (config) => ctx.get('onebotAdapter')?.updateConfig(config),
+    updateConfig: (config) => current()?.updateConfig(config),
     log: pluginLogger(ctx, onebotAdapterPlugin.name),
   });
-  return lifecycle;
+  return { ...lifecycle, connection: () => current()?.status() };
 }
 
-export function createTelegramLifecycle(ctx: Context, dataDir: string) {
+export function createTelegramLifecycle(ctx: Context, dataDir: string, instanceId?: string) {
+  let instance: telegramAdapterPlugin.TelegramAdapterService | undefined;
+  const current = () => instanceId ? instance : ctx.get('telegramAdapter');
   const lifecycle = createAdapterLifecycle({
     name: telegramAdapterPlugin.name,
-    mount: (config, requireConnection) => ctx.plugin(telegramAdapterPlugin, { ...config, dataDir, requireConnection }),
+    mount: (config, requireConnection) => {
+      instance = undefined;
+      return ctx.plugin(telegramAdapterPlugin, { ...config, dataDir, requireConnection, instanceId,
+        onInstanceReady: (service: telegramAdapterPlugin.TelegramAdapterService) => { instance = service; } });
+    },
     fingerprint: telegramAdapterPlugin.connectionFingerprint,
-    updateConfig: (config) => ctx.get('telegramAdapter')?.updateConfig(config),
-    canUpdateConfig: () => ctx.get('telegramAdapter')?.status().state !== 'error',
+    updateConfig: (config) => current()?.updateConfig(config),
+    canUpdateConfig: () => current()?.status().state !== 'error',
     runtimeError: () => {
-      const status = ctx.get('telegramAdapter')?.status();
+      const status = current()?.status();
       return status?.state === 'error' ? status.lastError ?? 'Telegram connection failed' : undefined;
     },
     log: pluginLogger(ctx, telegramAdapterPlugin.name),
   });
-  return lifecycle;
+  return { ...lifecycle, connection: () => current()?.status() };
 }
 
 
@@ -174,6 +187,7 @@ export interface AdapterLifecycleConfig {
 export interface AdapterLifecycleService {
   onebot: ReturnType<typeof createOneBotLifecycle>;
   telegram: ReturnType<typeof createTelegramLifecycle>;
+  connections?: () => { adapter: string; name: string; state: string }[];
 }
 
 export const name = 'adapter-lifecycle';
@@ -182,6 +196,8 @@ export const provide = 'adapterLifecycle';
 export const studioRoutes = [
   { method: 'GET', path: '/api/adapters/telegram/status' },
   { method: 'POST', path: '/api/adapters/telegram/test' },
+  { method: 'GET', path: '/api/adapters/onebot/status' },
+  ...BOT_ROUTES,
 ] as const;
 
 function savedTelegramConfig(dataDir: string): Record<string, unknown> {
@@ -199,12 +215,22 @@ export async function apply(ctx: Context, config: AdapterLifecycleConfig): Promi
   const telegram = createTelegramLifecycle(ctx, config.dataDir);
   const service: AdapterLifecycleService = { onebot, telegram };
   ctx.provide('adapterLifecycle', service);
-  const stop = async () => { await Promise.all([onebot.stop(), telegram.stop()]); };
+  const fleet = createBotFleet(ctx, config.dataDir, service, (platform, id) => platform === 'onebot'
+    ? createOneBotLifecycle(ctx, id) : createTelegramLifecycle(ctx, config.dataDir, id));
+  service.connections = fleet.connections;
+  const stop = async () => {
+    try { await fleet.stop(); }
+    finally { await Promise.all([onebot.stop(), telegram.stop()]); }
+  };
   ctx.on('bot/before-shutdown', stop);
   ctx.effect(() => stop);
   await Promise.all([onebot.start(config.onebot), telegram.start(config.telegram)]);
+  await fleet.start();
   void ctx.inject(['webui'], (child) => {
-    const [status, test] = studioRoutes;
+    fleet.register(child.webui, name);
+    const [status, test, qqStatus] = studioRoutes;
+    child.webui.registerRoute(name, qqStatus.method, qqStatus.path, () =>
+      ctx.get('onebotAdapter')?.status() ?? { state: 'unavailable', mode: 'disabled' });
     child.webui.registerRoute(name, status.method, status.path, () =>
       ctx.get('telegramAdapter')?.status() ?? telegramAdapterPlugin.disabledTelegramStatus);
     child.webui.registerRoute(name, test.method, test.path, (request) =>

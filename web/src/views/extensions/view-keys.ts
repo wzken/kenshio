@@ -6,6 +6,7 @@ export const BUILTIN_VIEW_KEYS = [
   'research',
   'subagent',
   'tts',
+  'workspace',
 ] as const;
 
 export type BuiltinViewKey = (typeof BUILTIN_VIEW_KEYS)[number];

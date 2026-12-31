@@ -61,7 +61,8 @@ interface TelegramPollCallbacks {
   onUpdateError?: (error: TelegramTransportError) => void;
 }
 
-type TelegramSendMethod = 'sendMessage' | 'sendPhoto' | 'setMessageReaction';
+export type TelegramMessageMethod = 'sendMessage' | 'sendPhoto' | 'sendVoice' | 'sendAudio' | 'sendDocument';
+type TelegramSendMethod = TelegramMessageMethod | 'setMessageReaction';
 type TelegramMethod = 'getMe' | 'getUpdates' | 'getFile' | TelegramSendMethod;
 type TelegramPayload = Record<string, unknown> | FormData;
 

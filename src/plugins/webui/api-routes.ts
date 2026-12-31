@@ -10,6 +10,8 @@ import {
 } from './http-utils.ts';
 import { assertSafePluginFile } from '../../runtime/plugin-targets.ts';
 import { SnapshotNotFoundError } from './plugin-utils.ts';
+import { readConversations } from '../../studio/conversations.ts';
+import { workspaceChatType } from '../../shared/workspace-access.ts';
 
 export { compileRoute, sendJson, type LogEntry, type RegisteredAction, type RegisteredRoute } from './http-utils.ts';
 
@@ -26,6 +28,7 @@ export interface ApiContext {
   routes: RegisteredRoute[];
   actions: RegisteredAction[];
   logs: LogEntry[];
+  activity?: { replied: boolean };
   sseLogClients: Set<http.ServerResponse>;
   version: string;
 }
@@ -72,8 +75,28 @@ export async function handleApiRequest(
     return;
   }
 
+  // Private Studio route: the WebUI carrier has already checked trust and authentication.
+  if (pathname === '/api/conversations') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (method !== 'GET') {
+      sendJson(res, 405, { error: '仅支持读取对话' });
+      return;
+    }
+    try {
+      const storage = api.ownerCtx.get('storage');
+      const cognitive = api.ownerCtx.get('cognitive');
+      if (!storage || !cognitive) throw new Error('Ledger unavailable');
+      const result = readConversations(storage.db, cognitive.privacy, urlObj.searchParams);
+      sendJson(res, result.status, result.body);
+    } catch {
+      sendJson(res, 503, { error: '暂时无法读取对话，请稍后重试' });
+    }
+    return;
+  }
+
   // --- System Status ---
   if (pathname === '/api/status' && method === 'GET') {
+    res.setHeader('Cache-Control', 'private, no-store');
     const lifecycle = api.ownerCtx.get('lifecycle');
     const pages = api.auth.isAuthDisabled ? [] : [...api.pages.values()].map((p) => ({
       pluginName: p.pluginName,
@@ -88,6 +111,11 @@ export async function handleApiRequest(
       safeMode: lifecycle?.safeMode ?? false,
       nodeVersion: process.version,
       uptimeSec: Math.floor(process.uptime()),
+      ...(!api.auth.isAuthDisabled ? {
+        memoryMode: api.ownerCtx.get('longTermMemory')?.mode ?? 'off',
+        connections: api.ownerCtx.get('adapterLifecycle')?.connections?.() ?? [],
+        replied: api.activity?.replied === true,
+      } : {}),
       pages,
       routeOwners: api.auth.isAuthDisabled ? [] : [...new Set(api.routes.map((route) => route.plugin))],
     });
@@ -104,6 +132,65 @@ export async function handleApiRequest(
       return { ...item, hasPage: Boolean(page), pageTitle: page?.title, actions };
     });
     sendJson(res, 200, { plugins: detailed });
+    return;
+  }
+
+  if (method === 'POST' && (pathname === '/api/plugins/inspect' || pathname === '/api/plugins/install')) {
+    try {
+      const inspect = pathname === '/api/plugins/inspect';
+      const body = await readJsonBody(req, inspect ? 12 * 1024 * 1024 : 16 * 1024);
+      const result = inspect
+        ? await api.pluginManager.inspectPackage(body)
+        : await api.pluginManager.installPackage(body);
+      sendJson(res, 200, result);
+    } catch (error) {
+      sendBodyError(res, error);
+    }
+    return;
+  }
+
+  // A Studio-only action, not an extension route: reloading the configuration
+  // may dispose the workspace and its whole distribution package.
+  const workspaceMatch = pathname.match(/^\/api\/plugins\/([\w.-]+)\/workspace-access$/);
+  if (workspaceMatch && method === 'PATCH') {
+    res.setHeader('Cache-Control', 'no-store');
+    const id = workspaceMatch[1];
+    let body: Record<string, unknown>;
+    try { body = await readJsonBody(req, 4096); }
+    catch (error) { sendBodyError(res, error); return; }
+    const { action, scope } = body;
+    const type = workspaceChatType(scope);
+    if (Object.keys(body).length !== 2 || typeof scope !== 'string' || !type || (action !== 'grant' && action !== 'revoke')) {
+      sendJson(res, 400, { error: '请指定一个完整会话键和授权操作' });
+      return;
+    }
+    if (api.pages.get(id)?.view !== 'workspace') {
+      sendJson(res, 404, { error: '工作区插件未运行' });
+      return;
+    }
+    try {
+      const field = type === 'group' ? 'allowAdminGroup' : 'allowAdminPrivate';
+      const config = api.pluginManager.getConfigFields(id, ['studioScopes', 'enabled', field]);
+      const { studioScopes: saved } = config;
+      if (action === 'grant' && [config.enabled, config[field]].some(v => v !== undefined && v !== true)) {
+        sendJson(res, 403, { error: '请先在插件配置中启用工作区和对应类型的管理员访问' });
+        return;
+      }
+      const scopes = saved === undefined ? [] : saved;
+      if (!Array.isArray(scopes) || !scopes.every(v => typeof v === 'string') || scopes.includes(scope) === (action === 'grant')) {
+        sendJson(res, 409, { error: '授权配置不一致，请刷新后重试' });
+        return;
+      }
+      const next = action === 'grant' ? [...scopes, scope] : scopes.filter(v => v !== scope);
+      const result = await api.pluginManager.patchConfigFields(id, { studioScopes: next }, saved === undefined ? {} : { studioScopes: saved });
+      if (!result.reloaded || result.requiresRestart) {
+        sendJson(res, 409, { error: '配置已保存但未生效，请检查插件状态' });
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+    } catch {
+      sendJson(res, 409, { error: '配置已变化或重载失败，请刷新并核对插件配置' });
+    }
     return;
   }
 
@@ -153,7 +240,7 @@ export async function handleApiRequest(
             ? (body.config as Record<string, unknown>)
             : body;
         const result = await api.pluginManager.savePluginConfig(target, cfg);
-        sendJson(res, result.error ? 409 : 200, { ok: !result.error, saved: true, ...result });
+        sendJson(res, result.error ? 409 : 200, { ok: !result.error, saved: !result.activationFailed, ...result });
       } else if (op === 'snapshot') {
         const ts = await api.pluginManager.snapshot(target);
         sendJson(res, 200, { ok: true, ts, snapshots: api.pluginManager.listSnapshots(target) });

@@ -5,16 +5,17 @@ import type {
   ModelCapabilities,
   ModelOverrideEntry,
   ModelQuirks,
+  ModelsPayload,
   RoleRouteConfig,
-} from '../../types';
+} from '../../types.ts';
 import type {
   ProviderSourceView,
   ProviderView,
-  RoleReferenceWarning,
   SourceBrand,
   SourceBrandFilter,
   SourceKind,
-} from './types';
+  TaskRoleChanges,
+} from './types.ts';
 
 /* -------------------------------------------------------------------------- */
 /* 展示元数据                                                                  */
@@ -50,8 +51,6 @@ export interface RoleMeta {
   description: string;
   fallbackHint: string;
   icon: 'chat' | 'vision' | 'asr' | 'distill' | 'judge' | 'coding' | 'embedText' | 'embedVision';
-  /** ModelPicker 的能力过滤；用户可切换为「显示全部」。 */
-  defaultFilter?: { vision?: boolean; embedding?: boolean };
 }
 
 export const ROLE_METAS: RoleMeta[] = [
@@ -59,48 +58,43 @@ export const ROLE_METAS: RoleMeta[] = [
     role: 'chat',
     title: '主力对话模型',
     description: '日常群聊与私聊回复，支撑主推理与工具调用',
-    fallbackHint: '核心必配角色',
+    fallbackHint: '未配置对话模型',
     icon: 'chat',
-    defaultFilter: { embedding: false },
   },
   {
     role: 'vision',
     title: '视觉多模态模型',
-    description: '含图片消息或按需识图时自动升级调用',
-    fallbackHint: '未配时回退对话模型',
+    description: '图片理解与自动描述。未识别视觉能力时，请在模型库中修正。',
+    fallbackHint: '沿用对话路由',
     icon: 'vision',
-    defaultFilter: { vision: true },
   },
   {
     role: 'asr',
     title: '语音转写',
-    description: '语音消息自动转写为文字，需要支持语音转写的模型',
-    fallbackHint: '可选能力，未配置时语音仅保留原文',
+    description: '需支持 OpenAI 兼容的语音转写接口',
+    fallbackHint: '未启用转写',
     icon: 'asr',
   },
   {
     role: 'distill',
     title: '记忆整理',
     description: '把对话整理成长期事实、关系与记忆',
-    fallbackHint: '未配时回退对话模型',
+    fallbackHint: '沿用对话路由',
     icon: 'distill',
-    defaultFilter: { embedding: false },
   },
   {
     role: 'judge',
     title: '意图判断',
-    description: '判断是否回复与走哪条路径，支持决策模型或通用模型',
-    fallbackHint: '未配时回退蒸馏模型',
+    description: '支持决策或通用模型，最后还会尝试记忆整理的备用模型',
+    fallbackHint: '先尝试记忆整理、对话的主模型',
     icon: 'judge',
-    defaultFilter: { embedding: false },
   },
   {
     role: 'coding',
     title: '代码与分析',
     description: '深度研究分析与沙箱代码子代理',
-    fallbackHint: '未配时回退对话模型',
+    fallbackHint: '沿用对话路由',
     icon: 'coding',
-    defaultFilter: { embedding: false },
   },
   {
     role: 'embed_text',
@@ -108,7 +102,6 @@ export const ROLE_METAS: RoleMeta[] = [
     description: '配合自定义向量端点使用，留空则用内置向量模型',
     fallbackHint: '留空使用内置向量模型',
     icon: 'embedText',
-    defaultFilter: { embedding: true },
   },
   {
     role: 'embed_vision',
@@ -116,9 +109,44 @@ export const ROLE_METAS: RoleMeta[] = [
     description: '可选多模态图片向量检索，支持文搜图与图搜图',
     fallbackHint: '可选配置',
     icon: 'embedVision',
-    defaultFilter: { embedding: true },
   },
 ];
+
+export const TASK_ROLE_METAS = ROLE_METAS.filter(({ role }) => role !== 'embed_text' && role !== 'embed_vision');
+
+/** 与写入端一致：覆盖后的能力决定能否绑定，不能靠手输 UID 绕过。 */
+export function taskModelOptions(data: ModelsPayload): Record<string, Set<string>> {
+  const options = Object.fromEntries(TASK_ROLE_METAS.map(({ role }) => [role, new Set<string>()]));
+  const sources = new Map(data.endpoints.endpoints.map(source => [source.id, source]));
+  for (const [uid, model] of Object.entries(data.catalog)) {
+    const source = sources.get(model.endpointId);
+    const override = data.overrides[uid];
+    if (!source || source.enabled === false || source.protocol === 'builtin' || override?.enabled === false ||
+        !model.modelId || model.uid !== uid || uid !== `${model.endpointId}/${model.modelId}`) continue;
+    const caps = { ...model.capabilities, ...override?.capabilities };
+    if (caps.embedding) continue;
+    for (const { role } of TASK_ROLE_METAS) {
+      if (caps.decision && (role !== 'judge' || !['openai', 'gemini'].includes(source.protocol))) continue;
+      if (role === 'vision' && !caps.vision) continue;
+      if (role === 'asr' && source.protocol !== 'openai') continue;
+      options[role].add(uid);
+    }
+  }
+  return options;
+}
+
+/** 每个角色第一次编辑时固定基线，刷新不改变已编辑角色的冲突检查条件。 */
+export function editTaskRole(changes: TaskRoleChanges, roles: Record<string, RoleRouteConfig>,
+  role: string, patch: Partial<RoleRouteConfig> | null): TaskRoleChanges {
+  const previous = changes[role];
+  const expected = previous ? previous.expected : roles[role] ?? null;
+  const current = previous ? previous.next : expected;
+  const next = patch ? sanitizeRolesForSave({ [role]: { ...current, ...patch } }, {}).roles[role] ?? null : null;
+  const updated = { ...changes };
+  if (stableStringify(expected) === stableStringify(next)) delete updated[role];
+  else updated[role] = { expected, next };
+  return updated;
+}
 
 export const PROTOCOL_OPTIONS: Array<{ value: EndpointProtocol; label: string }> = [
   { value: 'openai', label: 'openai（OpenAI / 兼容网关）' },
@@ -662,22 +690,6 @@ export function providerOriginVariant(provider: ProviderView): 'secondary' | 'su
   if (provider.manual) return 'success';
   if (provider.capabilitySource === 'override') return 'info';
   return 'secondary';
-}
-
-export function roleWarningText(warning: RoleReferenceWarning): string {
-  const target =
-    warning.scope === 'role'
-      ? `${warning.role ?? '角色'}.${warning.field}`
-      : `${warning.profile ?? 'text'} 向量配置`;
-  const reason = warning.reason === 'invalid-uid' ? '模型标识格式不正确' : '引用的提供商已不存在';
-  return `${target} 的 ${warning.uid}：${reason}`;
-}
-
-export function warningForRole(
-  warnings: RoleReferenceWarning[],
-  role: string,
-): RoleReferenceWarning[] {
-  return warnings.filter((warning) => warning.scope === 'role' && warning.role === role);
 }
 
 export function uniqueSourceId(baseId: string, existing: string[]): string {

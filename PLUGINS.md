@@ -1,15 +1,19 @@
 # PLUGINS.md — Kenshio v2 业务插件规格与索引
 
-> 本文件是 **Kenshio v2（`CONTRACT_VERSION = 2`）** 的业务插件清单与规格入口。开发插件时参阅 `AGENTS.md`、`src/sdk.ts`、`docs/PLUGIN-CONTRACT.md` 与本文件对应单节。
+> 本文件是 **Kenshio v2（`CONTRACT_VERSION = 3`）** 的业务插件清单与规格入口。开发插件时参阅 `AGENTS.md`、`src/sdk.ts`、`docs/PLUGIN-CONTRACT.md` 与本文件对应单节。
 > 业务插件**不设单文件行数硬上限**；单文件插件放 `plugins/ext-<name>.ts` / `plugins/tool-<name>.ts`，复杂插件用 `plugins/ext-<name>/index.ts` 目录形态，按职责拆分文件即可。
 > 原 `memory-iris` / `ext-media` / `ext-meme` / `ext-asr` / `ext-proactive` / `ext-persona` / `ext-learning` / `ext-web-read` / `ext-memory-wiki` 已在 M6 清场；记忆、媒体与表情包能力分别由 `src/ledger/**`、`src/runtime/media-vault.ts` 与主控制台 `CognitiveView` / `MediaVaultView` 承接。
+
+安装插件、构建聚合 ZIP 与配置说明见[原生插件包](docs/plugin-packages.md)；内部模块保持自己的身份和资源生命周期，不必单独发布。
+
+**会话与记忆**：`conversation-core` 持有会话历史、权限、人格与工作记忆；`memory-system` 单独提供长期读写、召回和后台学习。默认装配中，表达习惯采样和人格演化仅在可写的 `longTermMemory` 服务存在时注册；卸载会撤销对应的工具、页面、路由和采样监听。详见[装配说明](docs/subsystems/profiles.md)。
 
 ## 0. AstrBot WebUI 功能盘点与取舍矩阵
 
 | AstrBot WebUI 模块 | 核心能力 | 本项目归属 | 决策与理由 |
 | :--- | :--- | :--- | :--- |
 | **服务提供商 (Providers)** | 多大模型与 Embedding 接入、参数管理 | **核心底座** | `src/plugins/llm-router`（L1–L3 自主发现、8 角色路由（含 ASR）、`judge`、Embedding Profile 切换） |
-| **本地插件管理** | 启停、重载、Schema 表单、本地目录发现 | **核心底座** | `src/plugins/webui` + `pluginManager`（卡片流、本地 `plugins/` 发现与快照回滚；不在线安装） |
+| **本地插件管理** | 启停、重载、Schema 表单、本地目录发现 | **核心底座** | `src/plugins/webui` + `pluginManager`（一项扩展一张卡；独立开关、数据位置、ZIP / 固定 GitHub 提交预审安装、快照回滚） |
 | **系统设置与版本信息** | 代理、安全模式与当前版本展示 | **核心底座** | `boot.mjs` + `lifecycle` + `webui`；核心升级通过替换镜像/容器完成 |
 | **聊天工作台 (ChatUI)** | 浏览器多模态测试对话、工具/思考态展示 | **`ext-webchat`** | 脱离 QQ 快速调试人格、工具、隐私墙与产物交稿 |
 | **人格设定 (Persona)** | 多人格 Prompt、工具白名单、按会话绑定 | **核心认知账本 + 主控制台** | 人格落 `personas` / `persona_sessions` 表，切换走内核 `/人格` 指令与 `CognitiveView`，不再外挂业务插件 |
@@ -53,7 +57,7 @@
 | 申请通知与 QQ 社交台 | `plugins/ext-qq-notify.ts` | `view: qq-social`（`QqSocialView`） | pipeline（`platform/storage/webui` 运行期 `ctx.get`） |
 | 人格采样 | `plugins/ext-persona-learn/` | — | pipeline（`llm/webui` 运行期 `ctx.get`） |
 | 人格自迭代与学习中心（SQLite 受控区块） | `plugins/ext-persona-evolve/` | `view: persona-center`（`PersonaCenterView`） | pipeline（`cognitive/webui/approval` 运行期 `ctx.get`） |
-| 会话工作区 | `plugins/ext-workspace.ts` | — | pipeline, storage |
+| 会话工作区 | `plugins/ext-workspace.ts` | `view: workspace`（`WorkspaceView`） | pipeline, storage |
 | 隔离代码沙箱 | `plugins/ext-sandbox.ts` | — | pipeline（`sandbox` / `storage` 运行期 `ctx.get`） |
 | 帮助与能力目录 | `plugins/tool-help.ts` | — | pipeline |
 | 运维指令 | `plugins/tool-ops.ts` | — | pipeline, pluginManager?, lifecycle? |
@@ -65,7 +69,7 @@
 - **可逆托管**：所有监听、路由、页面、定时器、会话等待器必须经由 `ctx.on` / `ctx.effect` / `ctx.pipeline` / `ctx.webui` 注册，卡片关闭开关即毫秒级卸载干净。
 - **编码禁令**（门禁 lint，非安全隔离）：禁止 `child_process`、`worker_threads`、`process.exit`、`process.dlopen`、`createRequire`、`fs.rm*` / `fs.unlink*`；清理缓存走 `ctx.storage.cache(插件名)`，网络访问统一用 Node 原生 `fetch()`。进程与容器边界见 `docs/architecture/memory-ops.md` §9–§10。
 - **双轨存储与缓存**：短期小数据放插件内存（配 `ctx.effect` 清理定时器）；可丢弃 KV/TTL 与文件缓存统一走 `ctx.storage.cache(插件名)`（落 SQLite `plugin_cache` 与 `data/cache/<插件名>/`，由核心代删、不入备份）；持久化业务文件统一归入 `data/plugin-data/<插件名>/`（纳入热备；调 `ctx.storage.pluginDataDir(插件名)`）；严禁写 `/tmp` 或把临时缓存散落到 `data/` 根目录。
-- 回合守卫通过 `ctx.pipeline.registerGuard(name, fn)` 注册，返回 `false` 即终止回合。工具守卫通过 `ctx.on('tools/guard', fn)` 同步返回 `{ deny: reason }` 或 `undefined`，Cordis 在首个拒绝处停止。需要人工审批时使用 `tools/pre-execute` 的 `ask` 决策。
+- 回合守卫通过 `ctx.pipeline.registerGuard(name, fn)` 注册，返回 `false` 即终止回合。工具守卫通过 `ctx.on('tools/guard', fn)` 同步返回 `{ deny: reason }` 或 `undefined`，宿主 在首个拒绝处停止。需要人工审批时使用 `tools/pre-execute` 的 `ask` 决策。
 - 会话模型、人格和提示词由 `ctx.pipeline.registerTurnRule({ id, resolve })` 按首个写入值确定。所有规则的工具白名单取交集。`bot/prepare-context` 在工具选择后收到本轮实际工具清单。`bot/after-llm` 提供回合观测。结构化判断通过 `ctx.llm.judge()` 发起。
 - **超时、敏感配置与权限**：耗时超过 15 秒的工具必须声明 `timeoutMs`（上限 120s）；下游超时必须 `≤ 工具超时` 并在取消时传播 `signal`；API Key/Token 等字段须在 `schema` 标 `secret: true`（界面遮罩、诊断包自动脱敏，插件不得日志回显）；任何可检索表必须带 `visibility` + `scope_key` 并使用 `ctx.storage.privacyClause(event)`；`adminOnly` 只认 `ctx.auth.isAdmin(event)`。
 - 服务与事件签名见 [插件契约](docs/PLUGIN-CONTRACT.md)。
@@ -100,21 +104,21 @@
 ### 4. 未来任务与定时调度器（`ext-cron`）
 
 - **文件落点**：`plugins/ext-cron/index.ts`（SQLite 存储/调度循环/ACL/路由）+ `plugins/ext-cron/scheduling.ts`（Cron 解析、真实 network、Actor pulse 与 JSON Framing）+ `web/src/views/extensions/CronView.tsx`；`inject = { required: ['pipeline', 'webui'], optional: ['llm', 'storage', 'platform'] }`。
-- **数据**：通过 `ctx.storage.migrate('ext-cron', 1, ...)` 建插件私有表 `ext_cron_jobs` / `ext_cron_runs`，不触碰内核表；旧 `jobs.json` 首次启动幂等导入后改名 `jobs.json.migrated.bak`，解析失败时保留原文件并告警，绝不静默清空。`ext_cron_runs` 每次写入同步按 **30 天 AND 200 条** 双上限裁剪。
+- **数据**：通过 `ctx.storage.ensureSchema` 一次创建版本 2 的 `ext_cron_jobs`、`ext_cron_runs` 和 `ext_cron_events`。已有表只接受当前结构，不导入 JSON，不改写网络。记录最多保留 30 天且不超过 200 条。
 - **能力**：Cron / 一次性任务，动作支持直发消息、工具调用与唤醒 Actor；自然语言设提醒由模型工具触发。`config.model` 经 synthetic 事件 `__cronModel` 在 `prepare-context` 中写入 `decision.model`。network 从 `ctx.platform.listAdapters()` 的真实适配器元数据读取，不按 `webchat ? web : qq` 硬编码。
 - **工具**：`schedule_task`、`list_tasks`、`cancel_task`、`edit_task`；列表展示创建者、管理员标记与 `chat/webui` 来源。
 - **权限/边界**：`schedule_task` 非 Bot 管理员只允许 `action:'message'`；群聊中 `cancel_task` / `edit_task` 仅允许 `senderId === creator_id` 或 `ctx.auth.isAdmin(event)`，`origin:'webui'` 任务禁止普通成员删除；`tool/agent` 唤醒前重新复核创建者当前仍是 Bot 管理员，撤权后 fail-closed。全局最多 200 任务；`name ≤100`、`payload ≤4000`、`toolArgs` 序列化 ≤4000。
 - **调度不变量**：每轮先在事务内抢占（`claiming=1` 并推进 `next_run_at`，one-shot 直接置停用）再执行，崩溃/重启不会重发 one-shot；同 tick 同 `scopeKey` 的消息/工具任务合并为一个 Actor pulse，agent 任务合并为一个 ingress pulse；离线重启只补跑最新一次。`agent` 正文固定为单行 `JSON.stringify({ schedule_id_json, reminder_prompt_json, occurrence_at })`，其中动态字段再次 JSON 转义，`occurrence_at` 为 RFC3339 UTC。
 - **删除排空**：手工试跑与 tick 共用 `claiming` 单飞；删除先进入 `_deleting`、取消在途 controller 并等待执行收尾，再事务删除任务与运行记录，迟到工具结果不会投递。
 - **路由/前端**：`GET /preview`（返回归一化 Cron 与摘要）、`GET /jobs`、`POST /jobs`、`PUT /jobs/:id`、`DELETE /jobs/:id`、`POST /jobs/:id/toggle`、`POST /jobs/:id/run`；页面支持编辑、toolArgs JSON、runAt、日志筛选、300ms Cron 预览防抖、时区一致格式化。
-- **验收**：SQLite 迁移/重启恢复、同秒到期批处理、one-shot 不重发、群聊创建者/管理员 ACL、撤权唤醒拒绝、单行 Framing、删除排空与 runs 双裁剪均有单测。卸载后清理 tickTimer 与在途 controller。
+- **验收**：SQLite 旧结构拒绝/重启恢复、同秒到期批处理、one-shot 不重发、群聊创建者/管理员 ACL、撤权唤醒拒绝、单行 Framing、删除排空与 runs 双裁剪均有单测。卸载后清理 tickTimer 与在途 controller。
 - **排期不变量**。`nextCronRunAt` 从起点之后第一个 UTC 整分钟开始，向前搜索最多 `8 × 366` 天，以覆盖跨非闰世纪的 2 月 29 日排期。令 `t` 为当前候选分钟。每轮开始时，起点与 `t` 之间的候选均已排除。日期、小时或分钟不匹配时，跳步只排除 UTC 日内同一偏移区间中不可能命中的分钟。偏移改变时重新计算，时钟回拨产生的两个有效 UTC 分钟均能命中。每轮严格前进，所以首次返回的匹配是搜索范围内最早的一次。该推理依赖单个时区在一个 UTC 日内至多变更一次偏移。[排期测试](./tests/plugins/cron-scheduling.test.ts) 用逐分钟搜索对照生成的表达式及多个实际时区切换。
 
 ### 5. 轻量知识库 RAG 工作台（`ext-knowledge-base`）
 
 - **文件落点**：`plugins/ext-knowledge-base.ts`（单文件；SSRF/分块/路由均按职责分区收敛于此）+ `web/src/views/extensions/KnowledgeBaseView.tsx`；`inject = { required: ['pipeline', 'webui', 'llm', 'storage'] }`。
 - **能力**：文档/URL 入库、中文优先递归分块、FTS5 + `vec0` 混合召回、多库 BM25 校准 + RRF 去重、可选 Rerank 与命中测试；复用当前 Embedding Profile，不引入额外向量库进程。
-- **数据**：复用 `data/memory.db`，经 `ctx.storage.migrate('ext-knowledge-base', ver, ddl)` 建独立表（`kb_bases` / `kb_docs` / `kb_chunks` / `fts_kb` / `vec_kb`），与认知账本物理隔离。
+- **数据**：复用 `data/memory.db`，经 `ctx.storage.ensureSchema('ext-knowledge-base', 4, tables, ddl)` 建独立表（`kb_bases` / `kb_docs` / `kb_chunks` / `fts_kb` / `vec_kb`），与认知账本物理隔离。
 - **工具**：`search_knowledge_base`；路由包含 bases CRUD、`GET /docs`、`DELETE /docs/:id`、`POST /docs/:id/reindex`、上传/URL/检索测试/分块。
 - **排序**：FTS5 BM25 按知识库 min-max 校准，稠密分全局 min-max，两路以 `k=60` RRF 融合；正文 SHA-256 去重。可选 Rerank 走共享 `net-guard` 校验，`401/402/403` 按 `300s → 600s → 1200s → 1800s` 熔断并降级 RRF；熔断指纹绑定 `baseUrl + sha256(apiKey)`，日志脱敏 Key 与 URL query。
 - **边界**：单文档 ≤2MB；同库完全相同内容 SHA-256 去重；URL 抓取流式读取硬上限 1MB；PDF/DOCX/XLSX/EPUB 仅在断网 Sidecar 解析，主容器零解析库；`pending` 向量回填每批 100 条；`auto_slot` 检索 3 秒 AbortSignal；`GET /docs/:id/chunks` 必须带 `scopeKey`，`global` 仅允许 public 文档；group/private scope 统一归一化为 `group:*`/`private:*`，不再双重拼前缀。
@@ -123,9 +127,9 @@
 ### 6. 用量统计与链路追踪（`ext-observability`）
 
 - **文件落点**：`plugins/ext-observability.ts`；交互面吸收进「数据与日志」；`inject = { required: ['pipeline', 'webui', 'storage'] }`。
-- **能力**：Token 用量、KV-Cache 命中率、常驻工具建议、请求级瀑布流 Trace 与状态图节点耗时；`usage_metrics`（v5）按 `hour_bucket + model_uid + session_id + caller_id` 聚合，并记录平均首字延迟 `avgTtftMs` 与按调用方拆分的 `byCaller`。数据经 `storage` 聚合；`traceEnabled` 原子持久化到 `data/plugin-data/ext-observability/state.json`，重启保持。
+- **能力**：Token 用量、KV-Cache 命中率、常驻工具建议、请求级瀑布流 Trace 与状态图节点耗时；`usage_metrics`（v7）按 `hour_bucket + model_uid + session_id + caller_id + bot_id` 聚合，并记录平均首字延迟 `avgTtftMs` 与按调用方拆分的 `byCaller`。数据经 `storage` 聚合；`traceEnabled` 原子持久化到 `data/plugin-data/ext-observability/state.json`，重启保持。
 - **工具**：`obs_stats`（`/stats`，`adminOnly`）。
-- **边界**：`pendingRequests`/`lastUsage` 各 200 条 LRU + 5 分钟 TTL；Trace 关闭时只保留轻量工具触发信息、不采集 `contextSlots`；写入/返回前敏感键脱敏、单槽正文截断 300 字；多工具请求的 uncached token 按工具数均摊；`GET /traces` 支持 `sessionId/model/q/limit` 过滤。旧版 `usage_metrics` 缺少 `caller_id` / `ttft_ms` / `ttft_calls` 时自动重建迁移，历史行统一归因 `unknown`，不丢失既有 Token 汇总。
+- **边界**：`pendingRequests`/`lastUsage` 各 200 条 LRU + 5 分钟 TTL；Trace 关闭时只保留轻量工具触发信息、不采集 `contextSlots`；写入/返回前敏感键脱敏、单槽正文截断 300 字；多工具请求的 uncached token 按工具数均摊；`GET /traces` 支持 `sessionId/model/q/limit` 过滤。不完整或错版的表直接拒绝，不删除、不回填。
 - **验收**：统计与 `turn_traces` 对齐主要口径；页面可按会话/模型点击下钻、搜索与导出 JSONL；不把明文密钥/原文写进 Trace。
 
 ### 7. 远程 MCP 与 Agent Skills 扩展桥（`ext-mcp-skills`）
@@ -138,14 +142,16 @@
 
 ### 8. 子代理编排器（`ext-subagent`）
 
-- **文件落点**：`plugins/ext-subagent.ts` + `web/src/views/extensions/SubagentView.tsx`；`inject = { required: ['pipeline', 'llm', 'webui'] }`。
+v2.3 新增[并行协作工具](docs/subsystems/subagents.md)。它们在开启后台委托并有 Jobs 服务时注册。专属角色允许工具为空表示不提供任何工具；工具调用次数与超时可进一步收紧。任务执行和平台送达分开记录。子代理通过 Kenshio 自己的模型路由运行，不依赖外部 CLI。
+
+- **文件落点**：`plugins/ext-subagent/index.ts` + `web/src/views/extensions/SubagentView.tsx`；`inject = { required: ['pipeline', 'llm', 'webui'] }`。
 - **能力**：为每个启用的子代理注册 `delegate_<id>` 工具，使用专用模型与受限工具白名单，独立上下文；内置防递归保护，结果汇回主对话。
 - **配置**：子代理列表（`id` / `name` / `description` / `triggers` / `resident` / `scope` / `adminOnly` / 模型与工具白名单）。
 - **验收**：子代理不能再次委派自身；卸载时中断进行中的子会话；超时向工具透传 `signal`。
 
 ### 8.1 出站语音合成（`ext-tts`）
 
-- `tts_speak` 可按名称或记录 ID 选择音色。自动模式按配置概率合成，失败时继续发送原文本。控制台可用已保存的服务设置试听，试听无需启用出站语音。
+- `tts_speak` 可按名称或记录 ID 选择音色。默认按需调用，只有显式选择 `mode: auto` 才按配置概率合成，失败时继续发送原文本。控制台可用已保存的服务设置试听，试听无需启用出站语音。
 - OpenAI 兼容、自定义克隆网关和 Edge 支持登记已有音色 ID。SiliconFlow 使用 `https://api.siliconflow.cn/v1`、API 密钥和支持克隆的模型，例如 `FunAudioLLM/CosyVoice2-0.5B`，支持上传、同步和删除云端音色。
 - GPT-SoVITS 使用 `api_v2.py` 的服务根地址，上传参考音频和台词并选择参考及目标语种。跨容器部署时，在 GPT-SoVITS 容器中挂载同一份 `data/tts-voices`，再填写服务侧看到的绝对目录。输出为 WAV。
 - Fish Audio 使用 `https://api.fish.audio`、API 密钥和已有 `reference_id`，模型可选，例如 `s3-pro`。自建 Fish Speech 可接收 JSON Base64 参考音频和台词。
@@ -155,10 +161,10 @@
 
 - **文件落点**：`plugins/ext-maintenance.ts`；交互面吸收进「系统设置」；`inject = { required: ['webui', 'storage'] }`。
 - **能力**：SQLite 一致性热备（可脱敏）、备份列表与下载、诊断包导出、RFC 6238 TOTP 2FA 设置与校验；路由 `POST /backup`、`GET /backups`、`GET /backups/:file`、`GET /diagnostics`、`POST /totp/setup`、`POST /totp/verify`。
-- **验签清单**：每份备份归档内含 `manifest.json`，格式固定为 `{ formatVersion: 1, kenshioVersion, createdAt, checksums: Record<string, string> }`；`checksums` 对除清单自身外的所有归档文件逐项记录 SHA-256，长路径使用 ustar `prefix` 字段无损保存。
-- **恢复链路**：`preCheckRestore` 只读执行 Tar Slip/绝对路径/符号链接拒绝、semver 兼容检查、解包到 `data/.restore-staging-<ts>/`、逐文件 SHA-256 与 SQLite 只读 `PRAGMA integrity_check`；`applyRestore` 先写 `data/.pre-restore-rollback-<ts>/`，再切换 `memory.db`、根级配置与 `plugin-data/`，失败自动回滚，成功后经 `ctx.lifecycle.restartBot()` 优雅重启。
+- **验签清单**：每份备份归档内含 `manifest.json`，格式固定为 `{ formatVersion: 1, kenshioVersion, createdAt, redacted: boolean, checksums: Record<string, string> }`；`checksums` 对除清单自身外的所有归档文件逐项记录 SHA-256，长路径使用 ustar `prefix` 字段无损保存。
+- **恢复链路**：`preCheckRestore` 只读执行 Tar Slip/绝对路径/符号链接拒绝、部署版本精确匹配、解包到 `data/.restore-staging-<ts>/`、逐文件 SHA-256 与 SQLite 只读 `PRAGMA integrity_check`；`applyRestore` 先写 `data/.pre-restore-rollback-<ts>/`，再切换 `memory.db`、根级配置与 `plugin-data/`，失败自动回滚，成功后经 `ctx.lifecycle.restartBot()` 优雅重启。
 - **凭证边界**：`webui-sessions.json`、信任设备等登录凭证既不写入新备份，也不从备份恢复；恢复成功时显式移入回滚目录。当前 TOTP、备份轮转状态与历史备份目录保留，避免恢复数据时丢失运维安全状态。
-- **规范路由**：`POST /api/maintenance/restore/precheck`（JSON `{ file: "backup-slot-N.tar.gz" }`）与 `POST /api/maintenance/restore/apply`（JSON `{ stagingDir }`）由 P1.1 单一 Carrier 的 WebUI 管理员会话保护；底层 `POST /restore/precheck` 同时支持原始归档上传。
+- **规范路由**：`POST /api/maintenance/restore/precheck`（JSON `{ file: "backup-slot-N.tar.gz" }`）与 `POST /api/maintenance/restore/apply`（JSON `{ stagingDir, scope }`）由 P1.1 单一 Carrier 的 WebUI 管理员会话保护；底层 `POST /restore/precheck` 同时支持原始归档上传。
 - **验收**：热备单飞且原子落盘；诊断包自动抹除密钥；归档清单与恢复 staging 均逐文件验签；主版本不一致、路径逃逸或 SQLite 损坏必须阻断；切换中任一步失败必须恢复原数据；TOTP 在登录时作为第二因素强制校验（开启后失败即拒绝登录），轮换密钥必须先验证当前动态码或有效恢复码。
 
 ### 10. 联网搜索与深度研究（`ext-research`）
@@ -226,9 +232,9 @@
 
 ### 17. 会话工作区（`ext-workspace`）
 
-- **文件落点**：`plugins/ext-workspace.ts`；`inject = { required: ['pipeline'], optional: ['storage', 'webui'] }`；不注册扩展页（零侵入，纯工具）。
+- **文件落点**：`plugins/ext-workspace.ts`；`inject = { required: ['pipeline'], optional: ['storage', 'webui'] }`。有 WebUI 时注册[会话工作区](docs/changes/workspace-access.md)。聊天工具默认启用。有 WebChat 时，登录后可选网页会话下载已交付文件。完整目录仍单独授权，不改变聊天工具权限。
 - **隔离**：每个 `scopeKey` 独立目录 `data/workspaces/<sha256(scopeKey).slice(0,16)>/`，群/私聊/网络之间物理隔离；路径先归一化为 posix 相对路径，拒绝绝对路径、`..`、NUL、反斜杠与隐藏段，写入/读取前逐段 `lstat` 拒绝符号链接并做 realpath 包含性校验。
-- **配额**：`maxFileKb`（默认 2048）/ `maxTotalMb`（64）/ `maxFiles`（200）/ `maxDepth`（6），全部可配置且非法值回退默认。
+- **配额**：`maxFileKb`（默认 2048）/ `maxTotalMb`（100）/ `maxFiles`（200）/ `maxDepth`（6），全部可配置且非法值回退默认。
 - **工具**：`workspace_write`、`workspace_read`、`workspace_list`、`workspace_send_file`、`present_artifact`；全部 `resident=false`（不进 System Prompt 稳态前缀，保住 KV-Cache），仅按 `triggers` 在相关话术下暴露。
 - **显式交稿**：`present_artifact({ path, title?, summary? })` 用 `realpath` 锁死当前会话工作区或本轮 `data/cache/tool-spill/`，拒绝符号链接/目录逃逸/超 20MB；按后缀 + magic bytes 推断 `kind`/`mime`，返回结构化 `deliverables` 与 IM 降级 `files`。`images` 仍是盲发队列，生成图视觉自检走独立的 `reviewImages`（至多 1 张，仅 vision 模型续轮）。
 - **文件投递**：`workspace_send_file` / `present_artifact` 返回 `ReplyContent.files`，经 `reason-loop.outboundFiles` → `turn-runner` → `OutboundMessage.files`；OneBot 走 `upload_group_file` / `upload_private_file`（本地路径或 `base64://`），WebChat 经 `GET /api/ext/ext-webchat/file` 下载。`deliverables` 由 P4.2 的 WebChat 右侧产物抽屉消费，IM 通道自动忽略并继续走附件。

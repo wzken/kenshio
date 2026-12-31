@@ -9,6 +9,8 @@ import type {
   UnifiedMessageEvent,
 } from '../contracts.ts';
 import type { TurnRunner } from './turn-runner.ts';
+import { scopeKeyOf } from './scope.ts';
+import { parseScopeKey } from '../ledger/scope-key.ts';
 import type { IngressResult, TurnIngress } from './contracts.ts';
 import {
   replaceOutboundContent,
@@ -49,11 +51,6 @@ interface PendingIngress {
 }
 
 const DEFAULT_MAX_MEDIA = 4;
-
-function tailAfterColon(sessionId: string): string | undefined {
-  const idx = sessionId.lastIndexOf(':');
-  return idx >= 0 && idx < sessionId.length - 1 ? sessionId.slice(idx + 1) : undefined;
-}
 
 function toOutbound(content: ReplyContent): { text?: string; images?: string[]; records?: string[] } {
   if (typeof content === 'string') return { text: content };
@@ -128,7 +125,8 @@ function eventFromInbound(inbound: InboundMessage, platform: PlatformManager): U
   const parts = String(inbound.scopeKey).split(':');
   const chatType = inbound.chatType;
   const targetId = parts.slice(2).join(':') || inbound.targetId;
-  const sessionId = chatType === 'group' ? `group:${targetId}` : `private:${inbound.senderId}`;
+  const sessionId = /^(?:onebot|telegram)-[a-z][a-z0-9_]{0,23}$/.test(inbound.adapterId)
+    ? inbound.scopeKey : chatType === 'group' ? `group:${targetId}` : `private:${inbound.senderId}`;
   const media = inbound.media as InboundMediaLike[];
   const isAudio = (item: InboundMediaLike): boolean => {
     const mime = item.mime?.toLowerCase() ?? '';
@@ -154,6 +152,7 @@ function eventFromInbound(inbound: InboundMessage, platform: PlatformManager): U
     platform: inbound.adapterId,
     chatType,
     sessionId,
+    scopeKey: inbound.scopeKey,
     ...(chatType === 'group' ? { groupId: targetId } : {}),
     messageId: inbound.messageId,
     senderId: inbound.senderId,
@@ -169,7 +168,7 @@ function eventFromInbound(inbound: InboundMessage, platform: PlatformManager): U
     ...(files.length > 0 ? { files } : {}),
     ...(inbound.raw !== undefined ? { raw: inbound.raw } : {}),
     reply: async (content) => {
-      await platform.deliver({ scopeKey: inbound.scopeKey, content: toOutbound(content) });
+      await platform.deliver({ adapterId: inbound.adapterId, scopeKey: inbound.scopeKey, content: toOutbound(content) });
     },
   };
 }
@@ -241,10 +240,9 @@ export function createIngress(options: IngressOptions): Ingress {
       if (submitOptions?.controlOnly) return { kind: 'rejected', reason: 'unhandled-control' };
 
       const messageId = event.messageId ?? `syn-${randomUUID().slice(0, 12)}`;
-      // 与 scopeKeyOf 保持同一规则：私聊回包目标以 sessionId 为准（WebChat 会话可自定义）。
-      const targetId = event.chatType === 'group'
-        ? event.groupId ?? tailAfterColon(event.sessionId) ?? 'unknown'
-        : tailAfterColon(event.sessionId) || event.senderId;
+      const scope = parseScopeKey(scopeKeyOf(event));
+      if (!scope || scope.chatType !== event.chatType) return { kind: 'rejected', reason: 'invalid-endpoint' };
+      const targetId = scope.targetId;
       const base = {
         adapterId: event.platform,
         chatType: event.chatType,

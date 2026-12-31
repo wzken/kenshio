@@ -1,3 +1,4 @@
+import { definePlugin } from '#kenshio/sdk';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -5,8 +6,12 @@ import {
   Context,
   assertPublicHttpUrl,
   fetchPublicHttp,
+  parseScopeKey,
   pluginLogger,
   PublicHttpBlockedError,
+  scopeHashOf,
+  scopeKeyOf,
+  snapshotToolEvent,
   writeJsonAtomic,
   type PipelineRequest,
   type PluginConfigSchema,
@@ -410,8 +415,7 @@ export function createVoiceStore(dataDir: string) {
   };
 }
 
-export const name = 'ext-tts';
-export const inject: string[] = ['webui', 'pipeline'];
+export const { name, inject, apply, packageId } = definePlugin('ext-tts', ['webui', 'pipeline'], setup);
 
 export const schema: PluginConfigSchema = {
   title: '出站语音合成',
@@ -423,7 +427,6 @@ export const schema: PluginConfigSchema = {
       options: ['tool', 'auto'],
       labels: ['按需语音（工具）', '自动语音（概率）'],
       default: 'tool',
-      legacyDefault: 'auto',
     },
     provider: {
       type: 'select',
@@ -438,6 +441,8 @@ export const schema: PluginConfigSchema = {
     model: { type: 'string', label: '模型', default: 'tts-1' },
     voice: { type: 'string', label: '音色 / 语音克隆参考音色 ID', default: 'alloy' },
     voiceProfileId: { type: 'string', label: '当前音色库记录 ID', default: '' },
+    sessionVoices: { type: 'json', label: '会话默认音色', default: {},
+      help: '完整平台会话键到音色库记录 ID 的映射。优先级：工具指定、会话、人格、全局。' },
     promptLang: { type: 'string', label: '参考语种', default: 'zh' },
     textLang: { type: 'string', label: '目标语种', default: 'zh' },
     remoteAudioRoot: { type: 'string', label: 'GPT-SoVITS 服务侧参考音频目录', default: '' },
@@ -482,6 +487,7 @@ export interface TtsConfig {
   model: string;
   voice: string;
   voiceProfileId: string;
+  sessionVoices: Record<string, string>;
   promptLang: string;
   textLang: string;
   remoteAudioRoot: string;
@@ -513,12 +519,22 @@ function textField(raw: unknown, limit: number): string {
   return typeof raw === 'string' ? raw.trim().slice(0, limit) : '';
 }
 
+function sessionVoices(value: unknown): Record<string, string> {
+  if (value === undefined) return {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('会话音色需要按会话键设置');
+  const entries = Object.entries(value);
+  if (entries.some(([key, id]) => !parseScopeKey(key) || typeof id !== 'string' || !UUID.test(id))) {
+    throw new Error('请使用完整会话键和有效的音色库记录 ID');
+  }
+  return Object.fromEntries(entries);
+}
+
 export function normalizeTtsConfig(raw: Record<string, unknown> = {}): TtsConfig {
   const provider = isTtsProvider(raw.provider) ? raw.provider : 'openai_compatible';
   const format: TtsFormat = raw.format === 'wav' || raw.format === 'opus' ? raw.format : 'mp3';
   return {
     enabled: raw.enabled === true,
-    mode: raw.mode === 'tool' ? 'tool' : 'auto',
+    mode: raw.mode === 'auto' ? 'auto' : 'tool',
     provider,
     baseUrl: typeof raw.baseUrl === 'string' ? raw.baseUrl.trim() : '',
     allowPrivateEndpoint: raw.allowPrivateEndpoint === true,
@@ -526,6 +542,7 @@ export function normalizeTtsConfig(raw: Record<string, unknown> = {}): TtsConfig
     model: textField(raw.model, 160) || 'tts-1',
     voice: textField(raw.voice, MAX_VOICE_ID) || (['openai_compatible', 'edge_http'].includes(provider) ? 'alloy' : ''),
     voiceProfileId: textField(raw.voiceProfileId, 80),
+    sessionVoices: sessionVoices(raw.sessionVoices),
     promptLang: textField(raw.promptLang, 32) || 'zh',
     textLang: textField(raw.textLang, 32) || 'zh',
     remoteAudioRoot: textField(raw.remoteAudioRoot, 512),
@@ -724,15 +741,16 @@ function synthesisRequest(
 }
 
 function ensureCacheDir(dataDir: string): string {
-  const root = path.join(path.resolve(dataDir), 'cache', 'ext-tts');
+  let root = path.resolve(dataDir);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-  const realData = fs.realpathSync(path.resolve(dataDir));
-  const realRoot = fs.realpathSync(root);
-  const relative = path.relative(realData, realRoot);
-  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('TTS 缓存目录越出 dataDir');
-  const stat = fs.lstatSync(realRoot);
-  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('TTS 缓存路径不是安全目录');
-  return realRoot;
+  if (!fs.lstatSync(root).isDirectory()) throw storeUnavailable();
+  root = fs.realpathSync(root);
+  for (const child of ['cache', 'ext-tts']) {
+    root = path.join(root, child);
+    if (!lstatOrMissing(root)) fs.mkdirSync(root, { mode: 0o700 });
+    if (!fs.lstatSync(root).isDirectory() || path.relative(root, fs.realpathSync(root))) throw storeUnavailable();
+  }
+  return root;
 }
 
 function cleanupCache(dataDir: string): void {
@@ -740,10 +758,11 @@ function cleanupCache(dataDir: string): void {
     const root = ensureCacheDir(dataDir);
     const cutoff = Date.now() - MAX_CACHE_AGE_MS;
     for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
-      if (!entry.isFile()) continue;
+      if (!entry.isFile() || !/^(?:[a-f0-9]{16}-)?[a-f0-9-]{36}\.(mp3|wav|opus)$/.test(entry.name)
+        || !UUID.test(entry.name.split('.')[0].slice(-36))) continue;
       const full = path.join(root, entry.name);
       const stat = fs.lstatSync(full);
-      if (stat.isSymbolicLink() || !stat.isFile() || stat.mtimeMs >= cutoff) continue;
+      if (stat.nlink !== 1 || !stat.isFile() || stat.mtimeMs >= cutoff) continue;
       fs.unlinkSync(full);
     }
   } catch {
@@ -751,11 +770,14 @@ function cleanupCache(dataDir: string): void {
   }
 }
 
-function writeAudioCache(dataDir: string, bytes: Uint8Array, format: TtsFormat): string {
-  const root = ensureCacheDir(dataDir);
-  const filePath = path.join(root, `${crypto.randomUUID()}.${format}`);
-  fs.writeFileSync(filePath, bytes, { mode: 0o600, flag: 'wx' });
-  return filePath;
+function writeAudioCache(dataDir: string, bytes: Uint8Array, format: TtsFormat, telegramScope?: string): string {
+  return withStoreErrors(() => {
+    const root = ensureCacheDir(dataDir);
+    const prefix = telegramScope ? `${scopeHashOf(telegramScope)}-` : '';
+    const filePath = path.join(root, `${prefix}${crypto.randomUUID()}.${format}`);
+    fs.writeFileSync(filePath, bytes, { mode: 0o600, flag: 'wx' });
+    return filePath;
+  });
 }
 
 function replyBase(reply: ReplyContent): Exclude<ReplyContent, string> {
@@ -781,7 +803,7 @@ function sendJson(res: WebuiResponse | undefined, status: number, payload: unkno
   return { ...((payload && typeof payload === 'object') ? payload : {}), status };
 }
 
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const cfg = normalizeTtsConfig(config);
   const log = pluginLogger(ctx, name);
   const dataDir = typeof config.__dataDir === 'string'
@@ -790,11 +812,29 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const configured = cfg.enabled && Boolean(cfg.baseUrl);
   const voices = createVoiceStore(dataDir);
   const redact = (value: unknown) => redactTtsError(value, cfg.apiKey, cfg.baseUrl);
+  const lifecycle = new AbortController();
+  const turnScopes = new WeakMap<UnifiedMessageEvent, string>();
+  const telegramFallbacks = new WeakMap<UnifiedMessageEvent, { path: string; text: string }>();
+  ctx.on('turn/started', ({ event, platformScopeKey }) => { turnScopes.set(event, platformScopeKey); });
+
+  function selection(event?: UnifiedMessageEvent, explicit?: string, req?: PipelineRequest) {
+    if (!event) return { overrides: { voice: explicit }, telegramScope: undefined };
+    const snapshot = snapshotToolEvent(event);
+    if (event.synthetic || [snapshot.allowedTools, req?.decision.allowedTools].some((tools) => tools && !tools.includes('tts_speak'))) {
+      throw new VoiceStoreError(403, '当前回合不允许语音合成');
+    }
+    const scope = req?.platformScopeKey ?? turnScopes.get(event) ?? scopeKeyOf(event);
+    const telegramScope = /^telegram(?:-[a-z][a-z0-9_]{0,23})?:/.test(scope) ? scope : undefined;
+    const personaId = snapshot.personaContext?.personaId ?? req?.decision.personaId;
+    const profileId = explicit ? undefined : cfg.sessionVoices[scope]
+      ?? (personaId ? ctx.get('cognitive')?.personas.get(personaId)?.preferences?.voiceProfileId : undefined);
+    return { overrides: { voice: explicit, voiceProfileId: profileId }, telegramScope };
+  }
 
   cleanupCache(dataDir);
   const sweepTimer = setInterval(() => cleanupCache(dataDir), CACHE_SWEEP_MS);
   sweepTimer.unref?.();
-  ctx.effect(() => () => clearInterval(sweepTimer));
+  ctx.effect(() => () => { lifecycle.abort(); clearInterval(sweepTimer); });
 
   async function requestTts<T>(
     endpoint: (base: URL) => string,
@@ -803,7 +843,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     signal?: AbortSignal,
   ): Promise<T> {
     if (!cfg.baseUrl) throw new VoiceStoreError(400, '请先保存语音服务地址');
-    signal?.throwIfAborted();
+    signal = signal ? AbortSignal.any([signal, lifecycle.signal]) : lifecycle.signal;
+    signal.throwIfAborted();
     const baseUrl = validateTtsEndpoint(cfg.baseUrl, cfg.allowPrivateEndpoint);
     signal?.throwIfAborted();
     const timeout = AbortSignal.timeout(cfg.timeoutMs);
@@ -815,7 +856,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       response = await fetchEndpoint(endpoint(baseUrl), {
         ...init,
         headers,
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        signal: AbortSignal.any([signal, timeout]),
         redirect: 'error',
       });
     } catch (error) {
@@ -829,7 +870,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       await response.body?.cancel().catch(() => {});
       throw new Error(`TTS 服务返回 HTTP ${response.status}`);
     }
-    return read(response);
+    const result = await read(response);
+    signal.throwIfAborted();
+    timeout.throwIfAborted();
+    return result;
   }
 
   async function synthesize(text: string, overrides?: SynthesisOverrides, signal?: AbortSignal) {
@@ -898,20 +942,30 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         required: ['text'],
         additionalProperties: false,
       },
-      async execute(args, { signal }) {
+      async execute(args, { signal, event }) {
+        signal.throwIfAborted();
         const text = cleanTtsText(typeof args?.text === 'string' ? args.text : '', cfg.filterMarkdown);
         if (!text) throw new Error('text 不能为空或仅包含代码块/Markdown');
         if (text.length > cfg.maxChars) throw new Error(`text 超过 maxChars（${cfg.maxChars}）`);
         const voice = textField(args.voice, MAX_VOICE_ID);
+        const { overrides, telegramScope } = selection(event, voice);
         try {
-          const audio = await synthesize(text, { voice }, signal);
+          const audio = await synthesize(text, overrides, signal);
           signal.throwIfAborted();
+          lifecycle.signal.throwIfAborted();
+          const record = writeAudioCache(dataDir, audio.bytes, audio.format, telegramScope);
+          if (!cfg.dualOutput && telegramScope && event && !telegramFallbacks.has(event)) {
+            telegramFallbacks.set(event, { path: record, text });
+          }
           return {
             ...(cfg.dualOutput ? { text } : {}),
-            records: [writeAudioCache(dataDir, audio.bytes, audio.format)],
+            records: [record],
           };
         } catch (error) {
-          throw new Error(`TTS 合成失败：${redact(error)}`);
+          signal.throwIfAborted();
+          lifecycle.signal.throwIfAborted();
+          log.warn(`TTS 合成失败，已回退文本：${redact(error)}`);
+          return { text };
         }
       },
     });
@@ -919,20 +973,33 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   }
 
   ctx.on('bot/after-llm', async (req: PipelineRequest, reply: ReplyContent) => {
-    if (!configured || cfg.mode !== 'auto' || shouldSkipReply(reply, req.event)) return undefined;
+    if (!configured || req.signal?.aborted || lifecycle.signal.aborted) return undefined;
+    if (cfg.mode === 'tool') {
+      const fallback = telegramFallbacks.get(req.event);
+      if (fallback && typeof reply !== 'string' && !reply.text && reply.records?.length === 1 && reply.records[0] === fallback.path) {
+        return { ...reply, text: fallback.text, textAsVoiceFallback: true };
+      }
+      return undefined;
+    }
+    if (shouldSkipReply(reply, req.event)) return undefined;
     if (cfg.triggerProbability <= 0 || Math.random() >= cfg.triggerProbability) return undefined;
     const text = cleanTtsText(textOfReply(reply), cfg.filterMarkdown);
     if (!text || text.length > cfg.maxChars) return undefined;
     try {
-      const audio = await synthesize(text);
-      const filePath = writeAudioCache(dataDir, audio.bytes, audio.format);
+      const { overrides, telegramScope } = selection(req.event, undefined, req);
+      const audio = await synthesize(text, overrides, req.signal);
+      req.signal?.throwIfAborted();
+      lifecycle.signal.throwIfAborted();
+      const filePath = writeAudioCache(dataDir, audio.bytes, audio.format, telegramScope);
       const base = replyBase(reply);
       return {
         ...base,
-        ...(!cfg.dualOutput ? { text: '', segments: undefined, segmentDelaysMs: undefined } : {}),
+        ...(cfg.dualOutput ? {} : telegramScope ? { textAsVoiceFallback: true }
+          : { text: '', segments: undefined, segmentDelaysMs: undefined }),
         records: [filePath],
       };
     } catch (error) {
+      if (req.signal?.aborted || lifecycle.signal.aborted) return undefined;
       log.warn(`TTS 合成失败，已原样放行文本：${redact(error)}`);
       return undefined;
     }

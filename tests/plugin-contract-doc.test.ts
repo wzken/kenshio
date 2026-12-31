@@ -63,9 +63,9 @@ describe('CLEAN-03 v2 覆盖门禁与架构文档', () => {
     expect(result.stdout).not.toContain('缺少测试引用');
   });
 
-  it('CLEAN-03: PLUGIN-CONTRACT 与 CONTRACT_VERSION=2 同步，v2 架构总览存在且路径一致', () => {
+  it('CLEAN-03: PLUGIN-CONTRACT 与 CONTRACT_VERSION=3 同步，v2 架构总览存在且路径一致', () => {
     const contracts = fs.readFileSync(path.join(REPO_ROOT, 'src', 'contracts.ts'), 'utf8');
-    expect(contracts).toContain('export const CONTRACT_VERSION = 2');
+    expect(contracts).toContain('export const CONTRACT_VERSION = 3');
     expect(fs.existsSync(DOC), '缺少 docs/PLUGIN-CONTRACT.md').toBe(true);
     const arch = path.join(REPO_ROOT, 'ARCHITECTURE.md');
     expect(fs.existsSync(arch), '缺少 ARCHITECTURE.md').toBe(true);

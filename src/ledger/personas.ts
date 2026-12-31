@@ -10,6 +10,7 @@ import type {
   PersonaEvolutionInput,
   PersonaEvolutionRecord,
   PersonaPatch,
+  PersonaPreferences,
   PersonaRecord,
   PersonaStore,
   PersonaToolMode,
@@ -19,6 +20,12 @@ import type {
 import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
 import { extractClaimAnchors } from './supersede.ts';
 import { createCognitiveLedger } from './service.ts';
+import { SAFE_SCOPE_KEY_RE } from './scope-key.ts';
+
+const BOT_BINDING = /^bot:(?:web|(?:qq|telegram)(?:-[a-z][a-z0-9_]{0,23})?)$/;
+export function isPersonaBindingKey(value: unknown): value is string {
+  return typeof value === 'string' && (SAFE_SCOPE_KEY_RE.test(value) || BOT_BINDING.test(value));
+}
 
 /**
  * 人格仓库：正文、会话绑定与 IRIS_EVOLUTION 受控演化统一落 SQLite。
@@ -39,6 +46,7 @@ interface PersonaRow {
   tool_mode: PersonaToolMode;
   selected_tools: string;
   error_reply: string;
+  preferences_json: string;
   revision: number;
   created_at: number;
   updated_at: number;
@@ -137,8 +145,30 @@ function parseSelectedTools(raw: string): string[] {
   }
 }
 
+export function normalizePersonaPreferences(value: unknown): PersonaPreferences {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('人格偏好必须为对象');
+  const out: PersonaPreferences = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (key === 'modelUid' || key === 'fallbackUid' || key === 'voiceProfileId') {
+      if (typeof item !== 'string' || !item.trim() || item.length > 512 || /[\p{Cc}]/u.test(item)) throw new TypeError('模型或音色标识无效');
+      out[key] = item.trim();
+    } else if (key === 'knowledgeBaseIds') {
+      if (!Array.isArray(item) || item.length > 256 || !item.every(id => Number.isSafeInteger(id) && id > 0)) throw new TypeError('知识库选择无效');
+      out.knowledgeBaseIds = [...new Set<number>(item)];
+    } else if (key === 'memeTags') {
+      if (!Array.isArray(item) || item.length > 32 || !item.every(tag => typeof tag === 'string' && tag.trim() && tag.length <= 64)) throw new TypeError('表情标签无效');
+      out.memeTags = [...new Set(item.map((tag: string) => tag.trim()))];
+    } else if (key === 'proactive' && (item === 'off' || item === 'inherit')) out.proactive = item;
+    else throw new TypeError('未知的人格偏好或非法取值');
+  }
+  if (out.fallbackUid && (!out.modelUid || out.fallbackUid === out.modelUid)) throw new TypeError('请选择不同的主力模型和备用模型');
+  return out;
+}
+
 function toPersonaRecord(row: PersonaRow): PersonaRecord {
+  const preferences = normalizePersonaPreferences(JSON.parse(row.preferences_json));
   return {
+    ...(Object.keys(preferences).length ? { preferences } : {}),
     id: row.id,
     name: row.name,
     isDefault: row.is_default === 1,
@@ -172,15 +202,19 @@ function toEvolutionRecord(row: EvolutionRow): PersonaEvolutionRecord {
 
 export type PersonaDeleteResult =
   | { ok: true; id: string; affectedSessions: number; deletedEvolutions: number }
-  | { ok: false; code: 'invalid_id' | 'not_found' | 'default_persona' | 'last_persona' | 'bound_sessions'; error: string; affectedSessions: number };
+  | { ok: false; code: 'invalid_id' | 'not_found' | 'default_persona' | 'last_persona' | 'bound_sessions' | 'memory_locked'; error: string; affectedSessions: number };
 
 export interface DeletablePersonaStore extends PersonaStore {
   delete(id: string, options?: { force?: boolean }): PersonaDeleteResult;
 }
 
-export function createPersonaStore(db: Database): DeletablePersonaStore {
+export function createPersonaStore(db: Database, mode: import('./service.ts').LearningPolicy = () => 'full'): DeletablePersonaStore {
+  const writable = () => mode() === 'full';
+  function requireWritable() {
+    if (!writable()) throw new Error('长期记忆写入已关闭');
+  }
   let memoryLedger: CognitiveLedger | undefined;
-  const ledger = (): CognitiveLedger => memoryLedger ??= createCognitiveLedger(db);
+  const ledger = (): CognitiveLedger => memoryLedger ??= createCognitiveLedger(db, mode);
   function getRow(id: string): PersonaRow | undefined {
     return db.prepare('SELECT * FROM personas WHERE id = ?').get(id) as PersonaRow | undefined;
   }
@@ -210,8 +244,8 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
       const now = Date.now();
       db.prepare(
         `INSERT INTO personas
-           (id, name, body, begin_dialogs, tool_mode, selected_tools, error_reply, memory_mode, revision, created_at, updated_at, is_default)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NOT EXISTS (SELECT 1 FROM personas WHERE is_default = 1))`,
+           (id, name, body, begin_dialogs, tool_mode, selected_tools, error_reply, memory_mode, preferences_json, revision, created_at, updated_at, is_default)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, NOT EXISTS (SELECT 1 FROM personas WHERE is_default = 1))`,
       ).run(
         id,
         name,
@@ -221,6 +255,7 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
         JSON.stringify(selectedTools),
         errorReply,
         memoryMode,
+        JSON.stringify(normalizePersonaPreferences(input.preferences ?? {})),
         now,
         now,
       );
@@ -286,9 +321,11 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
         db.prepare(
           `UPDATE personas
            SET name = ?, body = ?, begin_dialogs = ?, tool_mode = ?, selected_tools = ?, error_reply = ?, memory_mode = ?,
-               revision = ?, updated_at = ?
-           WHERE id = ?`,
-        ).run(name, body, beginDialogs, toolMode, selectedTools, errorReply, memoryMode, current.revision + 1, now, id);
+               preferences_json = ?, revision = ?, updated_at = ?
+            WHERE id = ?`,
+        ).run(name, body, beginDialogs, toolMode, selectedTools, errorReply, memoryMode,
+          patch.preferences === undefined ? current.preferences_json : JSON.stringify(normalizePersonaPreferences(patch.preferences)),
+          current.revision + 1, now, id);
         return toPersonaRecord(requirePersona(id));
       });
       return run();
@@ -310,6 +347,7 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
     },
 
     addSelfMemory(id: string, input: { content: string; subjectKey?: string; origin?: 'tool_memory_save' }): AtomRecord {
+      requireWritable();
       const scope = selfScope(id);
       const content = validatePersonaSelfMemoryContent(input.content);
       const subjectKey = input.subjectKey === undefined ? `self:${randomUUID()}` : input.subjectKey;
@@ -332,6 +370,7 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
     },
 
     deleteSelfMemory(id: string, atomId: string): boolean {
+      requireWritable();
       const scope = selfScope(id);
       return db.transaction(() => {
         requirePersona(id);
@@ -377,20 +416,27 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
           SELECT id FROM atoms
           WHERE scope_key = ? AND persona_id = ? AND kind = 'claim' AND is_active = 1
         `).all(`persona:${personaId}`, personaId) as Array<{ id: string }>;
-        for (const memory of selfMemories) {
-          ledger().forgetClaim({ atomId: memory.id, scopeKey: `persona:${personaId}`, personaId, reason: 'persona deleted' });
+        let deletedEvolutions = 0;
+        if (!writable()) {
+          if (selfMemories.length || db.prepare('SELECT 1 FROM core_blocks WHERE scope_key = ? LIMIT 1').get(`persona:${personaId}`)
+            || db.prepare('SELECT 1 FROM persona_evolutions WHERE persona_id = ? LIMIT 1').get(personaId)) {
+            return { ok: false, code: 'memory_locked', error: '此人格有关联记忆或演化记录，请在长期记忆可写时删除。', affectedSessions };
+          }
+        } else {
+          for (const memory of selfMemories) {
+            ledger().forgetClaim({ atomId: memory.id, scopeKey: `persona:${personaId}`, personaId, reason: 'persona deleted' });
+          }
+          db.prepare('DELETE FROM core_blocks WHERE scope_key = ?').run(`persona:${personaId}`);
+          deletedEvolutions = db.prepare('DELETE FROM persona_evolutions WHERE persona_id = ?').run(personaId).changes;
         }
-        db.prepare('DELETE FROM core_blocks WHERE scope_key = ?').run(`persona:${personaId}`);
         db.prepare('DELETE FROM persona_sessions WHERE persona_id = ?').run(personaId);
-        const deletedEvolutions = db.prepare('DELETE FROM persona_evolutions WHERE persona_id = ?').run(personaId).changes;
         db.prepare('DELETE FROM personas WHERE id = ?').run(personaId);
         return { ok: true, id: personaId, affectedSessions, deletedEvolutions };
       }).immediate();
     },
 
-    bindSession(sessionId: string, personaId: string): void {
-      const session = String(sessionId ?? '').trim();
-      if (!session) throw new Error('sessionId must not be empty');
+    bindSession(scopeKey: string, personaId: string): void {
+      if (!isPersonaBindingKey(scopeKey)) throw new TypeError('invalid persona binding scopeKey');
       const run = db.transaction(() => {
         requirePersona(personaId);
         db.prepare(
@@ -398,35 +444,38 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
            ON CONFLICT(session_id) DO UPDATE SET
              persona_id = excluded.persona_id,
              bound_at = excluded.bound_at`,
-        ).run(session, personaId, Date.now());
+        ).run(scopeKey, personaId, Date.now());
       });
       run();
     },
 
-    unbindSession(sessionId: string, expectedPersonaId: string): boolean {
+    unbindSession(scopeKey: string, expectedPersonaId: string): boolean {
+      if (!isPersonaBindingKey(scopeKey)) return false;
       return db.prepare('DELETE FROM persona_sessions WHERE session_id = ? AND persona_id = ?')
-        .run(sessionId, expectedPersonaId).changes === 1;
+        .run(scopeKey, expectedPersonaId).changes === 1;
     },
 
     listBindings(): Array<{ scopeKey: string; personaId: string; boundAt: number }> {
       return db.prepare<[], { scopeKey: string; personaId: string; boundAt: number }>(`
         SELECT session_id AS scopeKey, persona_id AS personaId, bound_at AS boundAt
         FROM persona_sessions ORDER BY bound_at DESC, session_id ASC
-      `).all();
+      `).all().filter(binding => isPersonaBindingKey(binding.scopeKey));
     },
 
-    personaForSession(sessionId: string): PersonaRecord | undefined {
+    personaForSession(scopeKey: string): PersonaRecord | undefined {
+      if (!isPersonaBindingKey(scopeKey)) return undefined;
       const row = db
         .prepare(
           `SELECT personas.* FROM persona_sessions
            JOIN personas ON personas.id = persona_sessions.persona_id
            WHERE persona_sessions.session_id = ?`,
         )
-        .get(sessionId) as PersonaRow | undefined;
+        .get(scopeKey) as PersonaRow | undefined;
       return row ? toPersonaRecord(row) : undefined;
     },
 
     proposeEvolution(input: PersonaEvolutionInput): PersonaEvolutionRecord {
+      requireWritable();
       const run = db.transaction((): PersonaEvolutionRecord => {
         const persona = requirePersona(input.personaId);
         const proposedBody = String(input.proposedBody ?? '');
@@ -467,6 +516,7 @@ export function createPersonaStore(db: Database): DeletablePersonaStore {
     },
 
     decideEvolution(evolutionId: string, outcome: ApprovalOutcome, note?: string): PersonaEvolutionRecord {
+      requireWritable();
       const run = db.transaction((): PersonaEvolutionRecord => {
         const evolution = getEvolutionRow(evolutionId);
         if (!evolution) throw new Error(`persona evolution not found: ${evolutionId}`);

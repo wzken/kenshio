@@ -108,7 +108,7 @@ describe('LEDGER-02 索引层（FTS5 + vec0）', () => {
     expect(ddlAfter).toContain('float[4]');
   });
 
-  it('LEDGER-02: 幂等标记避免重复建表，维度变化才重建', () => {
+  it('LEDGER-02: 幂等标记避免重复建表，维度变化等待显式重建', () => {
     db = openLedgerDb();
     const first = ensureVectorIndex({ db, dimension: 4 });
     expect(first.created).toBe(true);
@@ -120,10 +120,31 @@ describe('LEDGER-02 索引层（FTS5 + vec0）', () => {
     expect(second.rebuilt).toBe(false);
     expect(getLedgerMeta(db, VECTOR_INDEX_MARKER)).toContain('"dimension":4');
 
-    const resized = ensureVectorIndex({ db, dimension: 8 });
+    const before = db.serialize();
+    expect(ensureVectorIndex({ db, dimension: 8 })).toMatchObject({ available: false, rebuilt: false });
+    expect(ensureVectorIndex({ db, dimension: 4, modelId: 'new' })).toMatchObject({ available: false, rebuilt: false });
+    expect(db.serialize().equals(before)).toBe(true);
+    const resized = ensureVectorIndex({ db, dimension: 8, rebuild: true });
     expect(resized.available).toBe(true);
     expect(resized.rebuilt).toBe(true);
     expect(getLedgerMeta(db, VECTOR_INDEX_MARKER)).toContain('"dimension":8');
+  });
+
+  it.each([
+    `DELETE FROM ledger_meta WHERE key = 'vec_index'`,
+    `UPDATE ledger_meta SET value = '{' WHERE key = 'vec_index'`,
+    `UPDATE ledger_meta SET value = json_set(value, '$.type', 'int8') WHERE key = 'vec_index'`,
+    `UPDATE ledger_meta SET value = json_remove(value, '$.generation') WHERE key = 'vec_index'`,
+    `DROP TABLE vec_atoms_cold`,
+    `DROP TABLE vec_atoms_hot; CREATE VIRTUAL TABLE vec_atoms_hot USING vec0(embedding int8[4] distance_metric=cosine)`,
+  ])('rejects incompatible vector layouts without conversion: %s', (sql) => {
+    db = openLedgerDb();
+    ensureVectorIndex({ db, dimension: 4 });
+    db.exec(sql);
+    const before = db.serialize();
+    expect(() => initLedgerSchema(db!)).toThrow(/vector index/);
+    expect(() => ensureVectorIndex({ db: db!, dimension: 4 })).toThrow(/vector index/);
+    expect(db.serialize().equals(before)).toBe(true);
   });
 
   it('LEDGER-02: 扩展不可用时降级纯 FTS，恢复后重建向量表', () => {

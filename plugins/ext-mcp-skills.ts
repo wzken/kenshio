@@ -1,3 +1,5 @@
+import { definePlugin } from '#kenshio/sdk';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { unzipSync, zipSync } from 'fflate';
@@ -17,8 +19,7 @@ import {
   type WebuiResponse,
 } from '#kenshio/sdk';
 
-export const name = 'ext-mcp-skills';
-export const inject = { required: ['pipeline', 'webui'], optional: ['storage'] };
+export const { name, inject, apply, packageId } = definePlugin('ext-mcp-skills', { required: ['pipeline', 'webui'], optional: ['storage'] }, setup);
 
 export const schema: PluginConfigSchema = {
   title: '远程 MCP 与 Agent Skills 扩展桥',
@@ -42,6 +43,13 @@ export interface McpToolConfig {
   resident?: boolean;
   scope?: 'all' | 'group' | 'private';
   adminOnly?: boolean;
+  pending?: 'added' | 'changed';
+  reviewId?: string;
+  previousSignature?: string;
+  signature?: string;
+  changedFields?: string[];
+  outputSchema?: JsonSchema;
+  annotations?: JsonSchema;
 }
 
 export interface McpServerConfig {
@@ -51,11 +59,16 @@ export interface McpServerConfig {
   enabled: boolean;
   headers?: Record<string, string>;
   tools: McpToolConfig[];
+  autoEnableFirstSync?: true;
   lastSyncAt?: number;
+  lastCheckedAt?: number;
+  lastOperation?: 'sync' | 'ping' | 'call';
+  protocolVersion?: string;
+  diff?: { added: string[]; changed: string[]; removed: string[]; truncated: boolean };
   lastError?: string;
   lastPingAt?: number;
   lastLatencyMs?: number;
-  transport?: 'http' | 'sse' | 'streamable-http';
+  transport: 'http' | 'sse' | 'streamable-http';
 }
 
 export interface SkillEntry {
@@ -68,6 +81,10 @@ export interface SkillEntry {
   source: 'webui' | 'disk';
   filePath?: string;
   updatedAt?: number;
+  revision?: number;
+  version?: string;
+  fingerprint?: string;
+  changes?: string[];
 }
 
 /** 路由/工具层可以安全回传给用户/模型的校验错误；其余异常统一脱敏。 */
@@ -80,7 +97,7 @@ class McpInputError extends Error {
 
 const ALLOWED_TRANSPORTS = new Set(['http', 'sse', 'streamable-http']);
 const MAX_MCP_RESPONSE_BYTES = 1024 * 1024;
-const MAX_ERROR_BODY_BYTES = 2048;
+const MAX_LIST_PAGES = 64;
 const MAX_REDIRECT_HOPS = 4;
 const MAX_SKILL_CONTENT_CHARS = 1_000_000;
 const MAX_SKILL_FILE_BYTES = 64 * 1024;
@@ -191,27 +208,59 @@ interface McpToolPayload {
   [key: string]: unknown;
 }
 
+function eventData(block: string) {
+  const lines = block.split(/\r?\n/);
+  return {
+    event: lines.find(line => line.startsWith('event:'))?.slice(6).trim(),
+    data: lines.filter(line => line.startsWith('data:')).map(line => line.replace(/^data: ?/, '')).join('\n'),
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function matchingReply(raw: string, id?: number): JsonRpcReply | undefined {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return; }
+  return (Array.isArray(parsed) ? parsed : [parsed]).find((item: unknown) => isRecord(item)
+    && (id === undefined || item.id === id) && (('result' in item) !== ('error' in item))) as JsonRpcReply | undefined;
+}
+
 export function parseSseJsonRpc(raw: string, requestId?: number): JsonRpcReply | null {
-  let fallback: JsonRpcReply | null = null;
   for (const block of raw.split(/\r?\n\r?\n/)) {
-    const data = block
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith('data:'))
-      .map((line) => line.replace(/^data: ?/, ''))
-      .join('\n');
-    if (!data) continue;
-    try {
-      const parsed = JSON.parse(data) as JsonRpcReply;
-      if (parsed && typeof parsed === 'object' && ('result' in parsed || 'error' in parsed)) {
-        if (requestId !== undefined && parsed.id === requestId) return parsed;
-        fallback = parsed;
-      }
-    } catch {
-      // 单条 data 不是合法 JSON：继续看后续事件
-    }
+    const reply = matchingReply(eventData(block).data, requestId);
+    if (reply) return reply;
   }
-  if (!fallback) throw new McpInputError('SSE 响应中未找到有效 JSON-RPC 结果');
-  return fallback;
+  throw new McpInputError('SSE 响应中未找到匹配的 JSON-RPC 结果');
+}
+
+// Each awaited reply (including unrelated events and comments) has its own byte budget.
+async function* events(response: Response): AsyncGenerator<ReturnType<typeof eventData>, void, boolean> {
+  const reader = response.body?.getReader();
+  if (!reader) throw new McpInputError('MCP 事件流为空');
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let bytes = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) throw new Disconnected('MCP 事件流已断开');
+      bytes += value.byteLength;
+      if (bytes > MAX_MCP_RESPONSE_BYTES) throw new McpInputError('MCP 响应超过大小上限');
+      buffer += decoder.decode(value, { stream: true });
+      for (;;) {
+        const separator = /\r?\n\r?\n/.exec(buffer);
+        if (!separator) break;
+        const event = eventData(buffer.slice(0, separator.index));
+        buffer = buffer.slice(separator.index + separator[0].length);
+        if (event.data && (yield event)) bytes = Buffer.byteLength(buffer);
+      }
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 function sanitizeSkillLabel(value: unknown, fallback: string, maxChars: number): string {
@@ -346,114 +395,230 @@ function normalizeToolConfig(tool: McpToolConfig): McpToolConfig {
   };
 }
 
-let rpcSequence = 1;
-
-function mcpRequestHeaders(
-  server: McpServerConfig,
-  initialOrigin: string,
-  requestUrl: string,
-): Record<string, string> {
-  const keepSensitive = new URL(requestUrl).origin === initialOrigin;
-  const headers: Record<string, string> = {
-    'content-type': 'application/json',
-    accept: 'application/json, text/event-stream',
-  };
-  for (const [key, value] of Object.entries(server.headers ?? {})) {
-    if (!keepSensitive && SENSITIVE_HEADER_RE.test(key)) continue;
-    headers[key] = value;
-  }
-  return headers;
+function digest(value: unknown) {
+  return createHash('sha256').update(JSON.stringify(value, (_key, item: unknown) => isRecord(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item) ?? 'undefined').digest('hex');
 }
 
-async function mcpRpc(
-  server: McpServerConfig,
-  method: string,
-  params: Record<string, unknown>,
-  timeoutMs: number,
-  allowPrivateHosts: Set<string>,
-  signal?: AbortSignal,
-  log?: ReturnType<typeof pluginLogger>,
-): Promise<JsonRpcReply | null> {
-  const requestId = rpcSequence++;
-  const controller = new AbortController();
-  const onAbort = () => controller.abort(signal?.reason ?? new Error('MCP request aborted'));
-  if (signal?.aborted) onAbort();
-  else signal?.addEventListener('abort', onAbort, { once: true });
+const signatureFields = ['description', 'inputSchema', 'outputSchema', 'annotations'] as const;
+function signature(tool: McpToolConfig) {
+  return digest(signatureFields.map(key => key === 'description' ? tool.description ?? '' : tool[key]));
+}
 
-  const timer = setTimeout(() => controller.abort(new Error(`MCP timeout after ${timeoutMs}ms`)), timeoutMs);
+function compareTools(previous: McpToolConfig[], remote: Record<string, unknown>[], truncated: boolean, enableFirst: boolean) {
+  const old = new Map(previous.map(tool => [tool.name, tool]));
+  const names = new Set<string>();
+  const added: string[] = [];
+  const changed: string[] = [];
+  const tools = remote.map(item => {
+    const name = String(item.name).trim();
+    if (names.has(safeId(name))) throw new McpInputError('MCP 工具名称重复或冲突');
+    names.add(safeId(name));
+    const prior = old.get(name);
+    old.delete(name);
+    const tool: McpToolConfig = {
+      name, description: String(item.description ?? '').trim().slice(0, MAX_TOOL_DESCRIPTION_CHARS),
+      inputSchema: item.inputSchema as JsonSchema | undefined,
+      outputSchema: isRecord(item.outputSchema) ? item.outputSchema : undefined,
+      annotations: isRecord(item.annotations) ? item.annotations : undefined,
+      resident: prior?.resident === true, adminOnly: prior?.adminOnly, scope: prior?.scope,
+      triggers: normalizeTriggers(prior?.triggers, [name, name.replace(/_/g, ' ')]),
+    };
+    tool.signature = signature(tool);
+    if (prior && signature(prior) === tool.signature) return { ...prior, ...tool };
+    (prior ? changed : added).push(name);
+    if (enableFirst && !prior) return { ...tool, enabled: true };
+    tool.enabled = false;
+    tool.pending = prior ? 'changed' : 'added';
+    tool.reviewId = randomUUID();
+    if (prior) {
+      tool.previousSignature = signature(prior);
+      tool.changedFields = signatureFields.filter(key => digest(prior[key]) !== digest(tool[key]));
+    }
+    return tool;
+  });
+  return { tools, diff: { added, changed, removed: [...old.keys()], truncated } };
+}
 
-  try {
-    let url = validateMcpUrl(server.url);
-    const initialOrigin = new URL(url).origin;
-    let response: Response | undefined;
+let rpcSequence = 1;
 
-    // 逐跳固定已验证地址，只有管理员显式允许的私网主机可直连。
+const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
+class Disconnected extends McpInputError {}
+
+/** One serialized channel per server. The legacy SSE stream outlives individual POST requests. */
+class McpChannel {
+  server: McpServerConfig;
+  allow: Set<string>;
+  version?: string;
+  session?: string;
+  endpoint: string;
+  stream?: ReturnType<typeof events>;
+  lifetime = new AbortController();
+  tail = Promise.resolve();
+
+  constructor(server: McpServerConfig, allow: Set<string>) {
+    this.server = server;
+    this.allow = allow;
+    this.endpoint = server.url;
+  }
+
+  async request(method: 'POST' | 'GET' | 'DELETE', signal: AbortSignal, payload?: Record<string, unknown>) {
+    let url = validateMcpUrl(this.endpoint);
+    const origin = new URL(this.server.url).origin;
     for (let hop = 0; hop < MAX_REDIRECT_HOPS; hop++) {
-      const host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, '');
-      const fetchEndpoint = allowPrivateHosts.has(host) ? fetch : fetchPublicHttp;
-      response = await fetchEndpoint(url, {
-        method: 'POST',
-        signal: controller.signal,
-        redirect: 'manual',
-        headers: mcpRequestHeaders(server, initialOrigin, url),
-        body: JSON.stringify({ jsonrpc: '2.0', id: requestId, method, params }),
+      signal.throwIfAborted();
+      const target = new URL(url);
+      const sameOrigin = target.origin === origin;
+      const headers: Record<string, string> = {};
+      for (const [key, value] of Object.entries(this.server.headers ?? {})) {
+        if (/^(?:mcp-session-id|mcp-protocol-version|host|content-length|transfer-encoding|accept|content-type)$/i.test(key)) continue;
+        if (sameOrigin || !SENSITIVE_HEADER_RE.test(key)) headers[key] = value;
+      }
+      headers.accept = method === 'GET' ? 'text/event-stream' : 'application/json, text/event-stream';
+      if (payload) headers['content-type'] = 'application/json';
+      if (this.session && sameOrigin) headers['mcp-session-id'] = this.session;
+      if (this.version) headers['mcp-protocol-version'] = this.version;
+      const host = target.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      const send = this.allow.has(host) ? fetch : fetchPublicHttp;
+      const response = await send(url, {
+        method, signal, redirect: 'manual', headers, body: payload ? JSON.stringify(payload) : undefined,
       }).catch((error: unknown) => {
         if (error instanceof PublicHttpBlockedError) throw new McpInputError('拒绝访问私网/链路本地 MCP 主机');
+        if (error instanceof TypeError) throw new Disconnected('MCP 网络连接失败');
         throw error;
       });
-
+      if (response.ok) return { response, url };
+      void response.body?.cancel().catch(() => {});
       const location = response.headers.get('location');
       if (response.status >= 300 && response.status < 400 && location) {
-        void response.body?.cancel().catch(() => {});
-        url = validateMcpUrl(new URL(location, url).toString());
+        // Reposting a call can repeat a side effect. Session traffic must also stay on origin.
+        if (payload?.method === 'tools/call' || method === 'DELETE') throw new McpInputError('拒绝重定向 MCP 调用');
+        url = validateMcpUrl(new URL(location, url).href);
+        if (this.server.transport !== 'http' && new URL(url).origin !== origin) {
+          throw new McpInputError('拒绝跨源重定向 MCP 会话');
+        }
         continue;
       }
-      break;
-    }
-
-    if (!response) throw new McpInputError('MCP 请求未发出');
-    if (response.status >= 300 && response.status < 400) {
-      void response.body?.cancel().catch(() => {});
-      throw new McpInputError('MCP 重定向次数过多');
-    }
-
-    if (!response.ok) {
-      const body = await readCappedBody(response, MAX_ERROR_BODY_BYTES).catch(() => '');
-      log?.warn(`MCP 服务 ${server.id} 返回 HTTP ${response.status}: ${truncate(body, 200)}`);
+      if (this.version && (response.status === 404 || response.status === 410)) {
+        throw new Disconnected(`MCP 会话失效（HTTP ${response.status}）`);
+      }
       throw new McpInputError(`MCP 服务返回 HTTP ${response.status}`);
     }
+    throw new McpInputError('MCP 重定向次数过多');
+  }
 
-    const contentType = (response.headers.get('content-type') || '').toLowerCase();
-    const raw = await readCappedBody(response, MAX_MCP_RESPONSE_BYTES);
-    let parsed: JsonRpcReply | JsonRpcReply[];
-    try {
-      parsed = contentType.includes('text/event-stream')
-        ? (parseSseJsonRpc(raw, requestId) as JsonRpcReply)
-        : (JSON.parse(raw || '{}') as JsonRpcReply | JsonRpcReply[]);
-    } catch (error) {
-      if (error instanceof McpInputError) throw error;
-      throw new McpInputError('无效的 MCP JSON 响应');
+  async rpc(method: string, params: Record<string, unknown>, signal: AbortSignal) {
+    const id = rpcSequence++;
+    const notification = method === 'notifications/initialized';
+    const { response, url } = await this.request('POST', signal, {
+      jsonrpc: '2.0', id: notification ? undefined : id, method, params,
+    });
+    if (notification) {
+      void response.body?.cancel().catch(() => {});
+      if (response.status !== 202 && response.status !== 204) throw new McpInputError('MCP 初始化通知未被接受');
+      return {};
     }
+    if (method === 'initialize' && !this.stream) {
+      this.endpoint = url;
+      const session = response.headers.get('mcp-session-id');
+      if (session !== null && !/^[!-~]{1,1024}$/.test(session)) {
+        void response.body?.cancel().catch(() => {});
+        throw new McpInputError('无效的 MCP 会话标识');
+      }
+      this.session = session ?? undefined;
+    }
+    let reply: JsonRpcReply | undefined;
+    if (this.stream || response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
+      if (this.stream) void response.body?.cancel().catch(() => {});
+      const stream = this.stream ?? events(response);
+      try {
+        let reset = true;
+        while (!reply) {
+          const event = await stream.next(reset);
+          reset = false;
+          if (event.done) throw new Disconnected('MCP 事件流已关闭');
+          reply = matchingReply(event.value.data, id);
+        }
+      } finally {
+        if (!this.stream) await stream.return();
+      }
+    } else {
+      reply = matchingReply(await readCappedBody(response, MAX_MCP_RESPONSE_BYTES), id);
+    }
+    if (!reply || (reply.jsonrpc !== '2.0' && this.server.transport !== 'http')) {
+      throw new McpInputError('无效或不匹配的 MCP JSON-RPC 响应');
+    }
+    if ('error' in reply) {
+      const code = isRecord(reply.error) ? reply.error.code : undefined;
+      throw new McpInputError(`MCP 调用失败${Number.isInteger(code) ? `（${code}）` : ''}`);
+    }
+    return reply.result;
+  }
 
-    const message = Array.isArray(parsed)
-      ? (parsed.find((reply) => reply?.id === requestId) ?? parsed[0])
-      : parsed;
-    if (!message || typeof message !== 'object') throw new McpInputError('无效的 MCP JSON-RPC 响应');
-    if (message.error) {
-      const detail =
-        typeof message.error === 'object' && message.error && 'message' in message.error
-          ? String((message.error as { message?: unknown }).message ?? '')
-          : JSON.stringify(message.error);
-      throw new McpInputError(`MCP 调用失败: ${truncate(detail, 300)}`);
+  async initialize(signal: AbortSignal) {
+    if (this.version || this.server.transport === 'http') return;
+    if (this.server.transport === 'sse') {
+      const { response, url } = await this.request('GET', this.lifetime.signal);
+      if (!response.headers.get('content-type')?.toLowerCase().includes('text/event-stream')) {
+        void response.body?.cancel().catch(() => {});
+        throw new McpInputError('需要旧版 SSE 事件流；直接 POST 请选 HTTP');
+      }
+      this.stream = events(response);
+      const first = await this.stream.next();
+      if (first.done || first.value.event !== 'endpoint') throw new McpInputError('SSE 未提供消息端点');
+      this.endpoint = validateMcpUrl(new URL(first.value.data, url).href);
+      if (new URL(this.endpoint).origin !== new URL(url).origin) throw new McpInputError('拒绝跨源 SSE 消息端点');
     }
-    return message.result as JsonRpcReply | null;
-  } catch (error) {
-    if (error instanceof McpInputError) throw error;
-    if (controller.signal.aborted) throw new McpInputError(`MCP 调用超时或已取消（${timeoutMs}ms）`);
-    throw error;
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener('abort', onAbort);
+    const init = await this.rpc('initialize', {
+      protocolVersion: this.stream ? '2024-11-05' : PROTOCOLS[0], capabilities: {},
+      clientInfo: { name: 'kenshio', version: '2.3' },
+    }, signal);
+    if (!isRecord(init) || typeof init.protocolVersion !== 'string' || !PROTOCOLS.includes(init.protocolVersion)) {
+      throw new McpInputError('MCP 协议版本不兼容');
+    }
+    if (!isRecord(init.capabilities) || !isRecord(init.capabilities.tools)) throw new McpInputError('服务未声明 MCP 工具能力');
+    this.version = init.protocolVersion;
+    await this.rpc('notifications/initialized', {}, signal);
+  }
+
+  async list(signal: AbortSignal) {
+    const tools: Record<string, unknown>[] = [];
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    let bytes = 0;
+    for (let page = 0; page < MAX_LIST_PAGES; page++) {
+      const result = await this.rpc('tools/list', cursor ? { cursor } : {}, signal);
+      if (!isRecord(result) || !Array.isArray(result.tools)) throw new McpInputError('无效的 MCP 工具列表');
+      bytes += Buffer.byteLength(JSON.stringify(result));
+      if (bytes > MAX_MCP_RESPONSE_BYTES) throw new McpInputError('工具列表超过大小上限');
+      for (const tool of result.tools) {
+        if (tools.length === MAX_TOOLS_PER_SERVER) return { tools, truncated: true };
+        if (!isRecord(tool) || typeof tool.name !== 'string' || !tool.name.trim()
+          || (tool.inputSchema !== undefined && !isRecord(tool.inputSchema))
+          || (this.version && !isRecord(tool.inputSchema))) throw new McpInputError('无效的 MCP 工具声明');
+        tools.push(tool);
+      }
+      if (result.nextCursor === undefined || result.nextCursor === null) return { tools, truncated: false };
+      if (typeof result.nextCursor !== 'string' || !result.nextCursor || cursors.has(result.nextCursor)) {
+        throw new McpInputError('MCP 分页游标无效或重复');
+      }
+      if (tools.length === MAX_TOOLS_PER_SERVER) return { tools, truncated: true };
+      cursor = result.nextCursor;
+      cursors.add(cursor);
+    }
+    throw new McpInputError('MCP 分页次数超过上限');
+  }
+
+  async reset() {
+    this.lifetime.abort();
+    this.lifetime = new AbortController();
+    void this.stream?.return().catch(() => {});
+    this.stream = undefined;
+    const closing = this.session ? this.request('DELETE', AbortSignal.timeout(1500)) : undefined;
+    this.session = undefined;
+    this.version = undefined;
+    this.endpoint = this.server.url;
+    if (closing) await closing.then(({ response }) => response.body?.cancel()).catch(() => {});
   }
 }
 
@@ -473,11 +638,11 @@ function formatMcpResult(result: McpToolPayload | string | null | undefined): st
 
 function maskHeaderValue(value: string): string {
   const text = String(value ?? '');
-  return text ? `***${text.slice(-4)}` : '';
+  return text ? `***${text.length > 4 ? text.slice(-4) : ''}` : '';
 }
 
 function publicServer(server: McpServerConfig): McpServerConfig & { headersMasked?: boolean } {
-  if (!server.headers) return server;
+  if (!server.headers || !Object.keys(server.headers).length) return server;
   const headers: Record<string, string> = {};
   for (const [key, value] of Object.entries(server.headers)) {
     headers[key] = maskHeaderValue(value);
@@ -494,7 +659,7 @@ function isPathWithin(root: string, candidate: string): boolean {
 // 插件入口
 // ---------------------------------------------------------------------------
 
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const log = pluginLogger(ctx, name);
   const mcpTimeoutMs = Math.min(120_000, Math.max(500, Number(config.mcpTimeoutMs) || 12_000));
   const maxSkillChars = Math.max(100, Number(config.maxSkillChars) || 6000);
@@ -517,28 +682,120 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const mcpFile = path.join(dataDir, 'mcp-servers.json');
   const skillsFile = path.join(dataDir, 'skills.json');
 
-  const readArray = <T>(file: string): T[] => {
-    try {
-      if (!fs.existsSync(file)) return [];
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as unknown;
-      return Array.isArray(parsed) ? (parsed as T[]) : [];
-    } catch (error) {
-      log.warn(`读取 ${path.basename(file)} 失败，按空列表启动`, error);
-      return [];
+  const persisted = new Map<string, string | undefined>();
+  function readFile(file: string) {
+    try { return fs.readFileSync(file, 'utf8'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
     }
+  }
+  function readArray<T extends { id: string }>(file: string, max: number, valid: (item: T) => boolean): T[] {
+    const raw = readFile(file);
+    persisted.set(file, raw);
+    if (raw === undefined) return [];
+    try {
+      const items: unknown = JSON.parse(raw);
+      if (Array.isArray(items) && items.length <= max && items.every(item => isRecord(item)
+        && typeof item.id === 'string' && item.id && valid(item as T))
+        && new Set(items.map(item => item.id)).size === items.length) return items;
+    } catch { /* never echo raw credentials */ }
+    throw new Error(`${path.basename(file)} 格式无效，已拒绝加载`);
+  }
+  const writeJson = (file: string, value: unknown): void => {
+    if (readFile(file) !== persisted.get(file)) throw new Error(`${path.basename(file)} 已变化，拒绝覆盖`);
+    writeJsonAtomic(file, value);
+    persisted.set(file, readFile(file));
   };
 
-  const writeJson = (file: string, value: unknown): void => writeJsonAtomic(file, value);
-
-  // 持久化文件可能被手改/损坏：只接受最小结构合法的条目，避免后续 toLowerCase/push 崩溃。
-  const servers: McpServerConfig[] = readArray<McpServerConfig>(mcpFile).filter(
-    (server) => server && typeof server.id === 'string' && typeof server.url === 'string',
-  ).slice(0, MAX_SERVERS);
-  const managedSkills: SkillEntry[] = readArray<SkillEntry>(skillsFile).filter(
-    (skill) => skill && typeof skill.name === 'string' && typeof skill.id === 'string',
-  ).slice(0, MAX_MANAGED_SKILLS);
+  const servers = readArray<McpServerConfig>(mcpFile, MAX_SERVERS, server =>
+    typeof server.name === 'string' && typeof server.url === 'string' && typeof server.enabled === 'boolean'
+    && ALLOWED_TRANSPORTS.has(server.transport) && Array.isArray(server.tools) && server.tools.length <= MAX_TOOLS_PER_SERVER
+    && (server.autoEnableFirstSync === undefined || (server.enabled && server.autoEnableFirstSync === true
+      && !server.tools.length && server.lastSyncAt === undefined && server.diff === undefined))
+    && (server.headers === undefined || (isRecord(server.headers) && Object.values(server.headers).every(v => typeof v === 'string')))
+    && server.tools.every(tool => typeof tool?.name === 'string' && tool.name && typeof tool.enabled === 'boolean'
+      && tool.signature === signature(tool) && typeof tool.resident === 'boolean' && Array.isArray(tool.triggers)
+      && tool.triggers.every(t => typeof t === 'string') && (tool.adminOnly === undefined || typeof tool.adminOnly === 'boolean')
+      && (tool.scope === undefined || ['all', 'group', 'private'].includes(tool.scope))
+      && (tool.pending === undefined ? tool.reviewId === undefined : (tool.pending === 'added' || tool.pending === 'changed')
+        && !tool.enabled && typeof tool.reviewId === 'string' && tool.reviewId.length > 0)));
+  const managedSkills = readArray<SkillEntry & { revision: number }>(skillsFile, MAX_MANAGED_SKILLS, skill =>
+    skill.source === 'webui' && typeof skill.name === 'string' && typeof skill.description === 'string'
+    && typeof skill.content === 'string' && typeof skill.body === 'string' && typeof skill.enabled === 'boolean'
+    && Number.isSafeInteger(skill.updatedAt) && Number.isSafeInteger(skill.revision) && skill.revision > 0
+    && Array.isArray(skill.changes) && skill.changes.every(key => typeof key === 'string'));
   const mcpDisposers: Array<() => void> = [];
-  const activeSyncs = new Set<AbortController>();
+  const registered = new WeakMap<McpToolConfig, ToolSpec>();
+  const channels = new Map<McpServerConfig, McpChannel>();
+  const stopping = new Set<Promise<void>>();
+  let disposed = false;
+
+  function retire(server: McpServerConfig) {
+    const channel = channels.get(server);
+    if (!channel) return;
+    channels.delete(server);
+    channel.lifetime.abort();
+    const closed = channel.tail.then(() => channel.reset());
+    stopping.add(closed);
+    void closed.finally(() => stopping.delete(closed));
+  }
+
+  async function run<T>(server: McpServerConfig, operation: 'call' | 'sync' | 'ping',
+    task: (channel: McpChannel, signal: AbortSignal) => Promise<T>, caller?: AbortSignal) {
+    if (disposed || !servers.includes(server)) throw new McpInputError('服务已更新或移除');
+    const channel = channels.get(server) ?? new McpChannel(server, privateAllow);
+    channels.set(server, channel);
+    const started = Date.now();
+    const timeout = AbortSignal.timeout(Math.floor(mcpTimeoutMs));
+    const signal = caller ? AbortSignal.any([timeout, caller]) : timeout;
+    const work = channel.tail.then(async () => {
+      if (channels.get(server) !== channel || signal.aborted) throw new McpInputError('MCP 请求已取消或排队超时');
+      server.lastOperation = operation;
+      try {
+        for (let attempt = 0; ; attempt++) {
+          const lifetime = channel.lifetime;
+          const abort = () => lifetime.abort();
+          signal.addEventListener('abort', abort, { once: true });
+          try {
+            await channel.initialize(lifetime.signal);
+            const result = await task(channel, lifetime.signal);
+            lifetime.signal.throwIfAborted();
+            server.protocolVersion = channel.version;
+            server.lastError = undefined;
+            return result;
+          } catch (error) {
+            const retry = !lifetime.signal.aborted && operation !== 'call' && attempt === 0
+              && server.transport !== 'http' && (error instanceof Disconnected || error instanceof TypeError);
+            await channel.reset();
+            if (signal.aborted || channels.get(server) !== channel) throw new McpInputError('MCP 调用超时或已取消');
+            if (!retry) throw error;
+          } finally {
+            signal.removeEventListener('abort', abort);
+          }
+        }
+      } catch (error) {
+        server.lastError = error instanceof McpInputError ? error.message : 'MCP 通信失败，请检查服务地址和鉴权';
+        throw new McpInputError(server.lastError);
+      } finally {
+        server.lastCheckedAt = Date.now();
+        server.lastLatencyMs = server.lastCheckedAt - started;
+        if (operation === 'ping') server.lastPingAt = server.lastCheckedAt;
+      }
+    });
+    channel.tail = work.then(() => {}, () => {});
+    return work;
+  }
+
+  function call(server: McpServerConfig, tool: McpToolConfig, args: Record<string, unknown>, caller?: AbortSignal) {
+    return run(server, 'call', async (channel, signal) => {
+      if (!server.enabled || !server.tools.includes(tool) || tool.pending || tool.enabled === false) {
+        throw new McpInputError('工具已更新或尚未确认');
+      }
+      const result = await channel.rpc('tools/call', { name: tool.name, arguments: args }, signal);
+      return formatMcpResult(result as McpToolPayload | string | null);
+    }, caller);
+  }
 
   const disposeMcpTools = (): void => {
     while (mcpDisposers.length) mcpDisposers.pop()?.();
@@ -549,10 +806,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     for (const server of servers) {
       if (!server.enabled) continue;
       const configuredTools = (Array.isArray(server.tools) ? server.tools : [])
-        .slice(0, MAX_TOOLS_PER_SERVER)
-        .map((tool) => normalizeToolConfig(tool));
+        .slice(0, MAX_TOOLS_PER_SERVER);
       for (const tool of configuredTools) {
-        if (tool.enabled === false || !tool.name) continue;
+        if (!tool || tool.pending || tool.enabled === false || !tool.name) continue;
         const spec: ToolSpec = {
           name: `mcp_${safeId(server.id)}_${safeId(tool.name)}`,
           description: truncate(tool.description || `MCP(${server.name}): ${tool.name}`, MAX_TOOL_DESCRIPTION_CHARS),
@@ -565,23 +821,19 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           scope: tool.scope ?? 'all',
           adminOnly: Boolean(tool.adminOnly),
           timeoutMs: mcpTimeoutMs,
-          execute: async (args, { signal }) =>
-            formatMcpResult(
-              await mcpRpc(
-                server,
-                'tools/call',
-                { name: tool.name, arguments: args ?? {} },
-                mcpTimeoutMs,
-                privateAllow,
-                signal,
-                log,
-              ),
-            ),
+          execute: (args, { signal }) => call(server, tool, args ?? {}, signal),
         };
         mcpDisposers.push(ctx.pipeline.registerTool(spec));
+        registered.set(tool, spec);
       }
     }
   };
+
+  function skillMetadata(content: string) {
+    const front = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1];
+    const version = front?.match(/^\s*version:[ \t]*([^\r\n]+)/m)?.[1]?.trim().replace(/^(['"])(.*)\1$/, '$2');
+    return { version: sanitizeSkillLabel(version, '', 64), fingerprint: digest(content).slice(0, 12) };
+  }
 
   let skillsCache: { at: number; items: SkillEntry[] } | undefined;
   const invalidateSkillsCache = (): void => { skillsCache = undefined; };
@@ -634,6 +886,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
             body: parsed.body,
             enabled: true,
             source: 'disk',
+            updatedAt: stat.mtimeMs,
+            ...skillMetadata(content),
             filePath: `data/skills/${entry.name}/SKILL.md`,
           });
         } catch (error) {
@@ -652,6 +906,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         enabled: skill.enabled !== false,
         source: 'webui',
         updatedAt: skill.updatedAt,
+        revision: skill.revision,
+        changes: skill.changes,
+        ...skillMetadata(String(skill.content ?? '')),
       });
     }
     const items = [...byName.values()];
@@ -690,11 +947,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     },
   });
 
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
+    disposed = true;
     disposeMcpTools();
     disposeLoadSkill();
-    for (const controller of activeSyncs) controller.abort();
-    activeSyncs.clear();
+    for (const server of servers) retire(server);
+    await Promise.allSettled([...stopping]);
   });
 
   ctx.on('bot/prepare-context', (req) => {
@@ -712,13 +970,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     return fallback;
   };
 
-  const readMcpId = (req: WebuiRequest): string =>
-    String(req.params?.id || req.query?.id || req.body?.id || '');
-
   const deleteMcp = (req: WebuiRequest) => {
-    const id = readMcpId(req);
+    const id = req.params?.id;
     const index = servers.findIndex((server) => server.id === id);
     if (index < 0) return { ok: false, error: '未找到 MCP 服务' };
+    retire(servers[index]!);
     servers.splice(index, 1);
     writeJson(mcpFile, servers);
     rebuildMcpTools();
@@ -726,15 +982,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   };
 
   const deleteSkill = (req: WebuiRequest) => {
-    const id = String(
-      req.params?.id ||
-        req.query?.id ||
-        req.query?.name ||
-        req.body?.id ||
-        req.body?.name ||
-        '',
-    ).trim();
-    const index = managedSkills.findIndex((skill) => skill.id === id || skill.name === id);
+    const index = managedSkills.findIndex(skill => skill.id === req.params?.id);
     if (index < 0) return { ok: false, error: '未找到可删除的托管技能（磁盘只读技能不可删除）' };
     managedSkills.splice(index, 1);
     writeJson(skillsFile, managedSkills);
@@ -751,7 +999,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   ctx.webui.registerRoute(name, 'POST', '/mcp', async (req) => {
     const body = req.body ?? {};
-    if (body.transport && !ALLOWED_TRANSPORTS.has(String(body.transport).toLowerCase())) {
+    if (body.autoEnableFirstSync !== undefined && typeof body.autoEnableFirstSync !== 'boolean') {
+      return { ok: false, error: '首次同步后启用全部工具必须为布尔值' };
+    }
+    if (body.enabled !== undefined && typeof body.enabled !== 'boolean') {
+      return { ok: false, error: '服务启用状态必须为布尔值' };
+    }
+    if (typeof body.transport !== 'string' || !ALLOWED_TRANSPORTS.has(body.transport)) {
       return { ok: false, error: '仅支持远程 HTTP/SSE/Streamable HTTP 协议' };
     }
 
@@ -763,13 +1017,20 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       return { ok: false, error: publicError(error, 'MCP 服务地址校验失败。') };
     }
 
-    const id = safeId(String(body.id || body.name || `mcp_${Date.now()}`));
+    const label = String(body.name || '').trim();
+    // Distinct non-Latin names must not all map to the same "item" tool prefix.
+    const generated = /[^a-zA-Z0-9_-]/.test(label) ? `${safeId(label).slice(0, 24)}_${digest(label).slice(0, 10)}` : label;
+    const id = safeId(String(body.id || generated || `mcp_${Date.now()}`));
     const previous = servers.find((server) => server.id === id);
+    if (previous && !body.id) return { ok: false, error: '服务标识已存在，请更换名称或编辑原服务' };
     const index = servers.findIndex((server) => server.id === id);
     if (index < 0 && servers.length >= MAX_SERVERS) {
       return { ok: false, error: `MCP 服务数量已达上限 (${MAX_SERVERS})` };
     }
 
+    if (disposed) return { ok: false, error: '插件已停止' };
+    const sameTarget = previous?.url === url;
+    const transport = body.transport as McpServerConfig['transport'];
     // 入参边界：headers 只接受字符串键值；tools 只保留结构合法的条目。
     const incomingHeaders =
       body.headers && typeof body.headers === 'object'
@@ -778,153 +1039,130 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
               (entry): entry is [string, string] => typeof entry[1] === 'string',
             ),
           )
-        : previous?.headers;
+        : sameTarget ? previous?.headers : undefined;
     const headers = incomingHeaders
       ? Object.fromEntries(Object.entries(incomingHeaders).flatMap(([key, value]) => {
           if (String(value).startsWith('***')) {
-            const original = previous?.headers?.[key];
+            const original = sameTarget ? previous?.headers?.[key] : undefined;
             return original ? [[key, original]] : [];
           }
           return [[key, value]];
         }))
       : undefined;
-    const tools = Array.isArray(body.tools)
-      ? body.tools
-          .filter((tool): tool is Record<string, unknown> => Boolean(tool) && typeof tool === 'object')
-          .map((tool) => ({ ...tool, name: String(tool.name ?? '').trim() }))
-          .filter((tool) => Boolean(tool.name))
-          .slice(0, MAX_TOOLS_PER_SERVER)
-          .map((tool) => tool as unknown as McpToolConfig)
-          .map((tool) => normalizeToolConfig(tool))
-      : (previous?.tools ?? []).slice(0, MAX_TOOLS_PER_SERVER).map((tool) => normalizeToolConfig(tool));
+    const sameConnection = sameTarget && previous?.transport === transport
+      && digest(headers ?? {}) === digest(previous?.headers ?? {});
+    // A normal settings save cannot approve a discovery, reintroduce a removed tool or replace its schema.
+    const oldTools = previous?.tools ?? [];
+    const edits = new Map<string, Record<string, unknown>>((Array.isArray(body.tools) ? body.tools : []).filter(isRecord)
+      .map(item => [String(item.name ?? '').trim(), item] as const));
+    let tools: McpToolConfig[] = oldTools.map(tool => {
+      const edit = edits.get(tool.name);
+      if (!edit) return tool;
+      const updated = { ...tool };
+      // Only the signature-checked confirmation route can re-enable a disabled tool.
+      if (!tool.pending && edit.enabled === false) updated.enabled = false;
+      if (typeof edit.adminOnly === 'boolean') updated.adminOnly = edit.adminOnly;
+      if (typeof edit.resident === 'boolean') updated.resident = edit.resident;
+      if (edit.scope === 'group' || edit.scope === 'private' || edit.scope === 'all') updated.scope = edit.scope;
+      if (Array.isArray(edit.triggers)) updated.triggers = normalizeTriggers(edit.triggers);
+      return updated;
+    });
+    if (!previous && edits.size) {
+      // Explicit manual definitions are also reviewed before first use.
+      tools = [...edits].filter(([name]) => name).slice(0, MAX_TOOLS_PER_SERVER).map(([name, item]) => {
+        const tool = normalizeToolConfig({ ...item, name } as McpToolConfig);
+        return { ...tool, enabled: false, pending: 'added', reviewId: randomUUID(), signature: signature(tool) };
+      });
+    } else if (previous && !sameConnection) {
+      tools = tools.map(tool => ({ ...tool, enabled: false, pending: 'changed', changedFields: ['connection'], reviewId: randomUUID() }));
+    }
 
+    // Never infer trust from an empty list. Only a fresh connection without manual
+    // definitions can opt in; a failed attempt keeps that grant for an explicit retry.
+    const enableFirst = body.autoEnableFirstSync !== false && body.enabled !== false
+      && (body.tools === undefined || (Array.isArray(body.tools) && !body.tools.length))
+      && (!previous || (sameConnection && previous.autoEnableFirstSync === true));
     const server: McpServerConfig = {
       id,
       name: String(body.name || id).slice(0, 64),
       url,
-      enabled: body.enabled !== false,
+      enabled: typeof body.enabled === 'boolean' ? body.enabled : previous?.enabled ?? true,
       headers,
       tools,
-      lastSyncAt: previous?.lastSyncAt,
-      lastError: previous?.lastError,
-      transport: (String(body.transport || previous?.transport || 'http').toLowerCase() as McpServerConfig['transport']),
+      transport,
+      ...(enableFirst ? { autoEnableFirstSync: true } : {}),
+      ...(sameConnection && previous ? {
+        lastSyncAt: previous.lastSyncAt, lastPingAt: previous.lastPingAt, lastLatencyMs: previous.lastLatencyMs,
+        lastCheckedAt: previous.lastCheckedAt, lastOperation: previous.lastOperation, protocolVersion: previous.protocolVersion,
+        lastError: previous.lastError, diff: previous.diff,
+      } : {}),
     };
 
+    writeJson(mcpFile, previous ? servers.map(item => item === previous ? server : item) : [...servers, server]);
+    if (previous) retire(previous);
     if (index >= 0) servers[index] = server;
     else servers.push(server);
-    writeJson(mcpFile, servers);
+    if (!previous && enableFirst) {
+      const result = await inspect({ params: { id } }, 'sync');
+      if (disposed || !servers.includes(server)) return { ok: false, error: '服务已更新或移除' };
+      return { ok: true, server: publicServer(server), initialSync: { ok: result.ok, error: result.error } };
+    }
     rebuildMcpTools();
     return { ok: true, server: publicServer(server) };
   });
 
-  for (const route of ['/mcp', '/mcp/:id']) ctx.webui.registerRoute(name, 'DELETE', route, deleteMcp);
+  ctx.webui.registerRoute(name, 'DELETE', '/mcp/:id', deleteMcp);
 
-  ctx.webui.registerRoute(name, 'POST', '/mcp/:id/sync', async (req) => {
-    const server = servers.find((item) => item.id === req.params?.id);
+  const inspect = async (req: WebuiRequest, operation: 'sync' | 'ping') => {
+    const server = servers.find(item => item.id === req.params?.id);
     if (!server) return { ok: false, error: '未找到 MCP 服务' };
-
-    const controller = new AbortController();
-    activeSyncs.add(controller);
     try {
-      const result = (await mcpRpc(
-        server,
-        'tools/list',
-        {},
-        mcpTimeoutMs,
-        privateAllow,
-        controller.signal,
-        log,
-      )) as { tools?: unknown } | null;
-      const previousByName = new Map(
-        (Array.isArray(server.tools) ? server.tools : []).map((tool) => [tool.name, tool]),
-      );
-      const previousNames = new Set(previousByName.keys());
-
-      server.tools = (Array.isArray(result?.tools) ? result!.tools : [])
-        .filter((tool): tool is Record<string, unknown> => Boolean(tool) && typeof tool === 'object')
-        .map((remoteTool) => {
-          const toolName = String(remoteTool.name ?? '').trim();
-          const previousTool = previousByName.get(toolName);
-          return {
-            name: toolName,
-            description: String(remoteTool.description || '').slice(0, MAX_TOOL_DESCRIPTION_CHARS),
-            inputSchema: remoteTool.inputSchema as McpToolConfig['inputSchema'],
-            enabled: previousTool?.enabled ?? true,
-            triggers: normalizeTriggers(previousTool?.triggers, [toolName, toolName.replace(/_/g, ' ')]),
-            resident: previousTool?.resident ?? false,
-            scope: previousTool?.scope,
-            adminOnly: previousTool?.adminOnly,
-          };
-        })
-        .filter((tool) => Boolean(tool.name))
-        .slice(0, MAX_TOOLS_PER_SERVER);
-      const currentNames = new Set(server.tools.map((tool) => tool.name));
-      const added = [...currentNames].filter((toolName) => !previousNames.has(toolName)).length;
-      const removed = [...previousNames].filter((toolName) => !currentNames.has(toolName)).length;
-
-      server.lastSyncAt = Date.now();
-      server.lastError = undefined;
-      writeJson(mcpFile, servers);
-      rebuildMcpTools();
-      return {
-        ok: true,
-        server: publicServer(server),
-        toolsCount: server.tools.length,
-        added,
-        removed,
-      };
+      const { count, update } = await run(server, operation, async (channel, signal) => {
+        const page = await channel.list(signal);
+        signal.throwIfAborted();
+        return { count: page.tools.length, update: operation === 'sync'
+          ? compareTools(server.tools, page.tools, page.truncated, server.autoEnableFirstSync === true) : undefined };
+      });
+      if (disposed || !servers.includes(server)) throw new McpInputError('服务已更新或移除');
+      const next = update ? { ...server, ...update, autoEnableFirstSync: undefined, lastSyncAt: Date.now() } : server;
+      try {
+        writeJson(mcpFile, servers.map(item => item === server ? next : item));
+      } catch {
+        server.lastError = '无法保存 MCP 检查结果，请核对配置文件及写入权限后重试';
+        return { ok: false, error: server.lastError, server: publicServer(server) };
+      }
+      if (update) {
+        Object.assign(server, next);
+        rebuildMcpTools();
+      }
+      const diff = operation === 'sync' ? server.diff : undefined;
+      return { ok: true, server: publicServer(server), latencyMs: server.lastLatencyMs, toolCount: count, toolsCount: count,
+        added: diff?.added.length, changed: diff?.changed.length, removed: diff?.removed.length, diff };
     } catch (error) {
-      const message = publicError(error, 'MCP 服务同步失败，请查看服务端日志。');
-      server.lastError = message;
-      writeJson(mcpFile, servers);
-      return { ok: false, error: message, server: publicServer(server) };
-    } finally {
-      activeSyncs.delete(controller);
+      if (!disposed && servers.includes(server)) {
+        try { writeJson(mcpFile, servers); }
+        catch { return { ok: false, error: 'MCP 检查失败且无法保存状态，请核对配置文件', server: publicServer(server) }; }
+      }
+      return { ok: false, error: publicError(error, 'MCP 检查失败'), latencyMs: server.lastLatencyMs, server: publicServer(server) };
     }
-  });
-
-  ctx.webui.registerRoute(name, 'POST', '/servers/:id/ping', async (req) => {
-    const server = servers.find((item) => item.id === req.params?.id);
-    if (!server) return { ok: false, error: '未找到 MCP 服务' };
-    const started = Date.now();
-    const controller = new AbortController();
-    activeSyncs.add(controller);
-    try {
-      const result = (await mcpRpc(
-        server,
-        'tools/list',
-        {},
-        mcpTimeoutMs,
-        privateAllow,
-        controller.signal,
-        log,
-      )) as { tools?: unknown } | null;
-      const tools = Array.isArray(result?.tools) ? result.tools : [];
-      server.lastPingAt = Date.now();
-      server.lastLatencyMs = Date.now() - started;
-      server.lastError = undefined;
-      writeJson(mcpFile, servers);
-      return {
-        ok: true,
-        latencyMs: server.lastLatencyMs,
-        toolCount: tools.length,
-        server: publicServer(server),
-      };
-    } catch (error) {
-      const message = publicError(error, 'MCP 探活失败，请检查服务是否可达。');
-      server.lastPingAt = Date.now();
-      server.lastLatencyMs = Date.now() - started;
-      server.lastError = message;
-      writeJson(mcpFile, servers);
-      return {
-        ok: false,
-        error: message,
-        latencyMs: server.lastLatencyMs,
-        server: publicServer(server),
-      };
-    } finally {
-      activeSyncs.delete(controller);
+  };
+  ctx.webui.registerRoute(name, 'POST', '/mcp/:id/sync', req => inspect(req, 'sync'));
+  ctx.webui.registerRoute(name, 'POST', '/servers/:id/ping', req => inspect(req, 'ping'));
+  ctx.webui.registerRoute(name, 'POST', '/mcp/:id/confirm', req => {
+    const server = servers.find(item => item.id === req.params?.id);
+    const tool = server?.tools.find(item => item.name === req.body?.name);
+    if (disposed || !server || !tool || typeof req.body?.enabled !== 'boolean'
+      || (tool.pending ? !tool.reviewId || tool.reviewId !== req.body.reviewId
+        : !tool.signature || tool.signature !== req.body.signature || req.body.reviewId !== undefined)) {
+      return { ok: false, error: '工具已变更，请刷新后重新核对' };
     }
+    const tools = server.tools.map(item => item !== tool ? item : {
+      ...item, enabled: req.body?.enabled === true, pending: undefined, reviewId: undefined,
+    });
+    writeJson(mcpFile, servers.map(item => item !== server ? item : { ...server, tools }));
+    server.tools = tools;
+    rebuildMcpTools();
+    return { ok: true, server: publicServer(server) };
   });
 
   ctx.webui.registerRoute(name, 'POST', '/tools/test', async (req, res: WebuiResponse | undefined) => {
@@ -942,7 +1180,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (!server.enabled) return { ok: false, error: '该 MCP 服务已停用，请先启用再试调' };
     const toolName = String(body.toolName ?? '').trim();
     const tool = (Array.isArray(server.tools) ? server.tools : []).find((item) => item.name === toolName);
-    if (!tool || tool.enabled === false) return { ok: false, error: '未找到该服务下已挂载的工具' };
+    if (!tool || tool.pending || tool.enabled === false) return { ok: false, error: '未找到该服务下已挂载的工具' };
     let args: Record<string, unknown> = {};
     if (body.args !== undefined && body.args !== null && body.args !== '') {
       if (typeof body.args === 'string') {
@@ -962,23 +1200,15 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       }
     }
     const started = Date.now();
-    const controller = new AbortController();
-    activeSyncs.add(controller);
     try {
-      const result = await mcpRpc(
-        server,
-        'tools/call',
-        { name: tool.name, arguments: args },
-        mcpTimeoutMs,
-        privateAllow,
-        controller.signal,
-        log,
-      );
-      return { ok: true, latencyMs: Date.now() - started, result: formatMcpResult(result as McpToolPayload | null) };
+      // Use the registry's exposed name (including conflict aliases) and the same permission gates as a turn.
+      const spec = registered.get(tool);
+      const mounted = spec && ctx.pipeline.listTools().find(item => item.spec.execute === spec.execute);
+      if (!mounted) throw new McpInputError('工具已卸载，请刷新后重试');
+      const result = await ctx.pipeline.invokeTool(mounted.name, args);
+      return { ok: true, latencyMs: Date.now() - started, result };
     } catch (error) {
-      return { ok: false, error: publicError(error, 'MCP 工具试调失败，请检查参数或服务状态。'), latencyMs: Date.now() - started };
-    } finally {
-      activeSyncs.delete(controller);
+      return { ok: false, error: error instanceof McpInputError ? error.message : '试调失败，请检查工具权限、适用会话和服务状态', latencyMs: Date.now() - started };
     }
   });
 
@@ -1132,8 +1362,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const content = hasFrontMatter
       ? rawContent
       : `---\nname: ${skillName}\ndescription: ${description}\n---\n${rawContent}`;
-    const entry: SkillEntry = {
-      id,
+    const entry: SkillEntry & { revision: number } = {
+      revision: 1, id,
       name: skillName,
       description,
       content,
@@ -1149,12 +1379,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (index < 0 && managedSkills.length >= MAX_MANAGED_SKILLS) {
       return { ok: false, error: `托管技能数量已达上限 (${MAX_MANAGED_SKILLS})` };
     }
+    const previous = managedSkills[index];
+    const changes = (['name', 'description', 'content', 'enabled'] as const).filter(key => previous?.[key] !== entry[key]);
+    if (previous && !changes.length) return { ok: true, skill: { ...entry, ...skillMetadata(content),
+      updatedAt: previous.updatedAt, revision: previous.revision, changes: previous.changes } };
+    entry.revision = previous ? previous.revision + 1 : 1;
+    entry.changes = previous ? changes : ['created'];
     if (index >= 0) managedSkills[index] = entry;
     else managedSkills.push(entry);
     writeJson(skillsFile, managedSkills);
     invalidateSkillsCache();
-    return { ok: true, skill: entry };
+    return { ok: true, skill: { ...entry, ...skillMetadata(content) } };
   });
 
-  for (const route of ['/skills', '/skills/:id']) ctx.webui.registerRoute(name, 'DELETE', route, deleteSkill);
+  ctx.webui.registerRoute(name, 'DELETE', '/skills/:id', deleteSkill);
 }

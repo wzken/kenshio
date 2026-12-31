@@ -222,10 +222,15 @@ function scopeCounts(db: Database, scopeKey: ScopeKey, personaId: string | null)
   };
 }
 
-export function createCognitiveLedger(db: Database): CognitiveLedger {
+export type LearningPolicy = () => CognitiveLedger['longTermMode'];
+
+export function createCognitiveLedger(db: Database, mode: LearningPolicy = () => 'full'): CognitiveLedger {
   const privacy = createPrivacyWall(db);
-  const personas = createPersonaStore(db);
+  const personas = createPersonaStore(db, mode);
   const blocks = coreBlockStore(db);
+  function requireLearning(): void {
+    if (mode() !== 'full') throw new Error('长期记忆写入已关闭');
+  }
 
   function insertAtom(input: {
     id?: string; kind: AtomRecord['kind']; scopeKey: ScopeKey; visibility: AtomRecord['visibility'];
@@ -241,6 +246,8 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       if (!personas.get(input.personaId)) throw new Error(`persona not found: ${input.personaId}`);
       validatePersonaSelfMemoryContent(input.content);
     }
+    const sessionOnly = mode() !== 'full' || input.meta?.sessionOnly === true;
+    const meta = sessionOnly ? { ...input.meta, sessionOnly: true } : input.meta ?? {};
     const id = input.id ?? `${input.kind}-${randomUUID()}`;
     const info = db.prepare(
       `INSERT INTO atoms (id, kind, scope_key, visibility, adapter_id, content, subject_key, anchors,
@@ -250,15 +257,16 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       id, input.kind, input.scopeKey, input.visibility, input.adapterId ?? null, input.content,
       input.subjectKey ?? null, normalizeAnchors(input.anchors), input.authorId ?? null,
       input.authorName ?? null, input.messageId ?? null, input.enrichedText ?? null,
-      input.mediaSha256 ?? null, input.directiveJson ?? null, JSON.stringify(input.meta ?? {}),
+      input.mediaSha256 ?? null, input.directiveJson ?? null, JSON.stringify(meta),
       input.createdAt ?? Date.now(), input.personaId ?? null, input.expiresAt ?? null,
     );
     const row = db.prepare('SELECT * FROM atoms WHERE id = ?').get(id) as Row;
-    indexAtomFts(db, { seq: Number(info.lastInsertRowid), content: input.content, ...(input.enrichedText ? { enrichedText: input.enrichedText } : {}) });
+    if (!sessionOnly) indexAtomFts(db, { seq: Number(info.lastInsertRowid), content: input.content, ...(input.enrichedText ? { enrichedText: input.enrichedText } : {}) });
     return atomFromRow(row);
   }
 
   return {
+    get longTermMode() { return mode(); },
     appendUtterance(input: UtteranceInput): AtomRecord {
       return db.transaction(() => insertAtom({
         ...input,
@@ -266,6 +274,7 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       }))();
     },
     appendClaim(input: ClaimInput): AtomRecord {
+      requireLearning();
       return db.transaction(() => {
         const atom = insertAtom({ ...input, kind: 'claim' });
         for (const sourceId of input.sourceAtomIds ?? []) {
@@ -292,6 +301,7 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       }))();
     },
     link(input: LinkInput): LinkRecord {
+      requireLearning();
       if (input.relation === 'SUPERSEDES' && input.meta?.crossSubject !== undefined) {
         throw new Error('Cross-subject SUPERSEDES must be approved through memory review');
       }
@@ -317,7 +327,7 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
       ).get(input.srcId, input.dstId, input.relation) as Row;
       return linkFromRow(row);
     },
-    supersede(input) { return applySupersede(db, input); },
+    supersede(input) { requireLearning(); return applySupersede(db, input); },
     rollbackSupersede(edgeSeq) { return rollbackSupersede(db, edgeSeq); },
     rollbackSupersedeBatch(mergedAtomId) { return rollbackSupersedeBatch(db, mergedAtomId); },
     getAtom(id) {
@@ -434,7 +444,7 @@ export function createCognitiveLedger(db: Database): CognitiveLedger {
     },
     grantGroupMembership(input) { privacy.grantMembership(input); },
     withdrawGroupMembership(uid, groupScopeKey) { return privacy.revokeMembership(uid, groupScopeKey); },
-    coreBlocks: blocks,
+    coreBlocks: { ...blocks, upsert(input) { requireLearning(); return blocks.upsert(input); } },
     personas,
     privacy,
   };

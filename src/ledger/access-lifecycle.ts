@@ -9,10 +9,12 @@ export interface AccessLifecycleOptions {
   db: Database;
   now?: () => number;
   intervalMs?: number;
+  /** 停用或只读时仍清理过期索引，但不改访问热度和冷热分层。 */
+  expiryOnly?: boolean;
   log?: { warn(message: string, error?: unknown): void };
 }
 
-export function startAccessLifecycle({ db, now = Date.now, intervalMs = INTERVAL_MS, log }: AccessLifecycleOptions) {
+export function startAccessLifecycle({ db, now = Date.now, intervalMs = INTERVAL_MS, expiryOnly, log }: AccessLifecycleOptions) {
   const pending = new Map<string, { count: number; at: number }>();
   let stopped = false;
 
@@ -113,7 +115,7 @@ export function startAccessLifecycle({ db, now = Date.now, intervalMs = INTERVAL
         log?.warn('过期记忆向量索引清理失败', error);
       }
     }
-    if (!flush(vectors) || !vectors) return 0;
+    if (expiryOnly || !flush(vectors) || !vectors) return 0;
     try {
       return db.transaction(() => {
         const rows = db.prepare(`SELECT a.seq FROM atoms a WHERE a.kind = 'claim' AND a.is_active = 1
@@ -137,7 +139,7 @@ export function startAccessLifecycle({ db, now = Date.now, intervalMs = INTERVAL
   timer.unref();
   return {
     record(atomIds: readonly string[]): void {
-      if (stopped) return;
+      if (stopped || expiryOnly) return;
       const timestamp = now();
       for (const id of new Set(atomIds)) {
         if (pending.size >= BATCH && !pending.has(id) && !flush()) return;

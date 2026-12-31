@@ -19,7 +19,7 @@ import {
   resolveCallerId,
   sleepWithSignal,
 } from '../src/plugins/llm-router/routing.ts';
-import { addManualModel, deleteModel } from '../src/plugins/llm-router/models-store.ts';
+import { addManualModel, deleteModel } from '../src/plugins/llm-router/models/providers.ts';
 import {
   buildSanitizedOpenAiMessages,
   LlmRouterService,
@@ -60,6 +60,38 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
     return dir;
   }
+
+  it('refuses an unsupported endpoint store on startup without writing any files', async () => {
+    const dataDir = makeTempDataDir();
+    const file = path.join(dataDir, 'endpoints.json');
+    const text = '{"schemaVersion":2,"endpoints":[]}\n';
+    fs.writeFileSync(file, text);
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await expect(ctx.plugin(llmRouterPlugin, { dataDir })).rejects.toThrow(/endpoints.json/);
+    expect(fs.readFileSync(file, 'utf8')).toBe(text);
+    expect(fs.readdirSync(dataDir)).toEqual(['endpoints.json']);
+  });
+
+  it('rechecks the catalog before writing a discovery result and never replaces unsupported entries', async () => {
+    const dataDir = makeTempDataDir();
+    const file = path.join(dataDir, 'model-catalog.json');
+    const text = '{"ep/m":{"manual":"true"}}\n';
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(llmRouterPlugin, {
+      dataDir,
+      endpointsConfig: { endpoints: [{ id: 'ep', protocol: 'openai', baseUrl: 'https://mock.local/v1' }] },
+      fetchImpl: async () => {
+        fs.writeFileSync(file, text);
+        return jsonResponse({ data: [{ id: 'm' }] });
+      },
+    });
+    const router = ctx.get('llm') as LlmRouterService;
+    await expect(router.refreshEndpointCatalog('ep')).rejects.toThrow(/model-catalog.json/);
+    expect(fs.readFileSync(file, 'utf8')).toBe(text);
+    expect(fs.readdirSync(dataDir)).toEqual(['model-catalog.json']);
+  });
 
   it('self-heals HTTP 400 quirks (L3), persists to data/model-catalog.json, and retries cleanly', async () => {
     const dataDir = makeTempDataDir();
@@ -145,6 +177,7 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     fs.writeFileSync(
       path.join(dataDir, 'endpoints.json'),
       JSON.stringify({
+        schemaVersion: 3, embedProfiles: {}, ignoredUids: [], overrides: {},
         endpoints: [{ id: 'src', protocol: 'openai', baseUrl: 'https://mock.local/v1', apiKey: 'k' }],
         roles: { chat: { primary: 'src/m1' } },
       }),
@@ -252,6 +285,7 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
             params: { temperature: 0.4, maxTokens: 1000, topP: 0.9 },
           },
         },
+        overrides: { 'ep/gpt-4o': { defaultParams: { temperature: 0.3, topP: 0.8 } } },
       },
       catalog: {
         'ep/gpt-4o': {
@@ -261,11 +295,6 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
           capabilities: { vision: true, tools: true, jsonMode: true, reasoning: false, embedding: false },
           quirks: {},
           defaultParams: { temperature: 0.9, maxTokens: 4096 },
-        },
-      },
-      overrides: {
-        'ep/gpt-4o': {
-          defaultParams: { temperature: 0.3, topP: 0.8 },
         },
       },
     });
@@ -407,6 +436,23 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
         await ctx.root.fiber.dispose();
       }
     }, { runs: 32 });
+  });
+
+  it('uses the persona fallback before the system model and counts real attempts without inventing token usage', async () => {
+    const ctx = new Context();
+    const attempts: unknown[] = [];
+    const usage: LlmUsage[] = [];
+    ctx.on('llm/attempt', item => { attempts.push(item); });
+    ctx.on('llm/usage', item => { usage.push(item); });
+    await ctx.plugin(llmRouterPlugin, { retryCount: 0,
+      endpointsConfig: { endpoints: [{ id: 'ep', protocol: 'openai', baseUrl: 'https://mock.local/v1' }], roles: { chat: { primary: 'ep/global' } } },
+      fetchImpl: async (_url: unknown, init?: RequestInit) => JSON.parse(String(init?.body)).model === 'one'
+        ? jsonResponse({ error: { message: 'unavailable' } }, 503) : jsonResponse({ choices: [{ message: { content: 'ok' } }] }),
+    });
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.llm.chat({ task: 'chat', model: { uid: 'ep/one', fallbackUid: 'ep/two' }, botId: 'onebot-work', sessionId: 's1', messages: [{ role: 'user', content: 'ping' }] });
+    expect(attempts).toMatchObject([{ modelUid: 'ep/one', success: false, botId: 'onebot-work' }, { modelUid: 'ep/two', success: true, botId: 'onebot-work' }]);
+    expect(usage).toEqual([]);
   });
 
   it('retries 429/5xx up to retryCount and seamlessly switches to fallbackModel', async () => {
@@ -694,7 +740,10 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     fs.mkdirSync(siblingDir, { recursive: true });
 
     const secretPath = path.join(dataDir, 'endpoints.json');
-    fs.writeFileSync(secretPath, JSON.stringify({ secret: 'TOP_SECRET_API_KEY' }), 'utf8');
+    fs.writeFileSync(secretPath, JSON.stringify({
+      schemaVersion: 3, roles: {}, embedProfiles: {}, overrides: {}, ignoredUids: [],
+      endpoints: [{ id: 'secret', protocol: 'openai', baseUrl: 'https://example.test', apiKey: 'TOP_SECRET_API_KEY' }],
+    }), 'utf8');
 
     const symlinkPath = path.join(mediaCacheDir, 'symlink-leak.png');
     fs.symlinkSync(secretPath, symlinkPath);
@@ -811,13 +860,14 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     expect(JSON.stringify(capturedBodies[0])).not.toContain('TOP_SECRET_API_KEY');
   });
 
-  it('P1-5: hot-reloads endpoints.json (including embedded overrides) via mtime+ino and reloadConfig(), and tolerates malformed config', async () => {
+  it('P1-5: hot-reloads endpoints.json (including embedded overrides) via mtime+ino and reloadConfig(), and rejects malformed config', async () => {
     const dataDir = makeTempDataDir();
     const endpointsPath = path.join(dataDir, 'endpoints.json');
 
     fs.writeFileSync(
       endpointsPath,
       JSON.stringify({
+        schemaVersion: 3, embedProfiles: {}, ignoredUids: [], overrides: {},
         endpoints: [{ id: 'ep1', protocol: 'openai', baseUrl: 'https://ep1.local/v1' }],
         roles: { chat: { primary: 'ep1/m1' } },
       }),
@@ -853,6 +903,7 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     fs.writeFileSync(
       tmpEp,
       JSON.stringify({
+        schemaVersion: 3, embedProfiles: {}, ignoredUids: [], overrides: {},
         endpoints: [
           { id: 'ep1', protocol: 'openai', baseUrl: 'https://ep1.local/v1' },
           { id: 'ep2', protocol: 'openai', baseUrl: 'https://ep2.local/v1' },
@@ -870,6 +921,7 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     fs.writeFileSync(
       endpointsPath,
       JSON.stringify({
+        schemaVersion: 3, embedProfiles: {}, ignoredUids: [],
         endpoints: [
           { id: 'ep1', protocol: 'openai', baseUrl: 'https://ep1.local/v1' },
           { id: 'ep2', protocol: 'openai', baseUrl: 'https://ep2.local/v1' },
@@ -888,14 +940,15 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     expect(r2.text).toBe('ok:https://ep2.local/v1/chat/completions');
     expect(seenBodies[seenBodies.length - 1].temperature).toBe(0.12);
 
-    // Malformed endpoints.json (endpoints is not an array) must not throw TypeError
-    fs.writeFileSync(endpointsPath, JSON.stringify({ endpoints: 'corrupted' }), 'utf8');
-    router.reloadConfig();
-    await expect(router.refreshEndpointCatalog('ep2')).rejects.toThrow(/not found/i);
+    const invalid = JSON.stringify({ endpoints: 'corrupted' });
+    fs.writeFileSync(endpointsPath, invalid, 'utf8');
+    expect(() => router.reloadConfig()).toThrow(/endpoints.json/);
+    await expect(router.refreshEndpointCatalog('ep2')).rejects.toThrow(/endpoints.json/);
+    expect(fs.readFileSync(endpointsPath, 'utf8')).toBe(invalid);
     expect(seenUrls.some((u) => u.includes('ep2.local/v1/models'))).toBe(true);
   });
 
-  it('P1-8: serializes real msg.toolCalls arguments in sanitize.ts and falls back to "{}" only when absent', async () => {
+  it('P1-8: serializes real msg.toolCalls and refuses to invent a missing call', async () => {
     const wire = await buildSanitizedOpenAiMessages({
       capabilities: { vision: false, tools: true, jsonMode: true, reasoning: false, embedding: false },
       maxImageEdge: 1280,
@@ -907,8 +960,6 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
           toolCalls: [{ id: 'tc_real', name: 'get_weather', args: { city: 'Tokyo', days: 3 } }],
         },
         { role: 'tool', toolCallId: 'tc_real', name: 'get_weather', content: 'Sunny 22C' },
-        { role: 'assistant', content: 'checking legacy' },
-        { role: 'tool', toolCallId: 'tc_legacy', name: 'legacy_tool', content: 'legacy_ok' },
       ],
     });
 
@@ -926,14 +977,14 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
       name: 'get_weather',
       content: 'Sunny 22C',
     });
-    // Legacy turn without toolCalls still falls back to "{}"
-    expect(wire[3].tool_calls).toEqual([
-      {
-        id: 'tc_legacy',
-        type: 'function',
-        function: { name: 'legacy_tool', arguments: '{}' },
-      },
-    ]);
+    await expect(buildSanitizedOpenAiMessages({
+      capabilities: { vision: false, tools: true, jsonMode: true, reasoning: false, embedding: false },
+      maxImageEdge: 1280,
+      messages: [
+        { role: 'assistant', content: 'checking' },
+        { role: 'tool', toolCallId: 'tc_legacy', name: 'legacy_tool', content: 'legacy_ok' },
+      ],
+    })).rejects.toThrow(/不匹配/);
   });
 
   it('P1-9: stops retrying/fallback after first SSE delta is emitted and self-heals dropStreamOptions on 400', async () => {

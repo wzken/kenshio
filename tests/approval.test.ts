@@ -167,7 +167,7 @@ describe('ctx.approval (closed, fail-closed approval seam)', () => {
             const expected = { answer: 'allowed-once', abort: 'cancelled', timeout: 'cancelled', human: 'rejected' }[ending];
             if (ending === 'answer') first.resolve('unavailable');
             if (ending === 'abort') controller.abort();
-            if (ending === 'human') expect(ctx.approval.decide(id, false)).toBe(true);
+            if (ending === 'human') expect(ctx.approval.claimBlocking(id, false)).toBe(true);
             if (ending === 'timeout') await vi.advanceTimersByTimeAsync(timeoutMs);
             await expect(result).resolves.toBe(expected);
 
@@ -209,7 +209,7 @@ describe('ctx.approval (closed, fail-closed approval seam)', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
 
     const [item] = ctx.approval.listPending();
-    expect(ctx.approval.decide(item!.requestId, true)).toBe(true);
+    expect(ctx.approval.claimBlocking(item!.requestId, true)).toBe(true);
     await expect(pending).resolves.toBe('allowed-once');
   });
 
@@ -239,7 +239,7 @@ describe('ctx.approval (closed, fail-closed approval seam)', () => {
     await expect(ctx.approval.request({ ...req, waitForHuman: true, onPending: otherOnPending }, controller.signal))
       .resolves.toBe('cancelled');
     expect(otherOnPending).not.toHaveBeenCalled();
-    expect(ctx.approval.decide(onPending.mock.calls[0]![0] as string, true)).toBe(true);
+    expect(ctx.approval.claimBlocking(onPending.mock.calls[0]![0] as string, true)).toBe(true);
     await expect(first).resolves.toBe('allowed-once');
   });
 });
@@ -266,7 +266,7 @@ describe('approval over the pending queue (WebUI / command answerer)', () => {
     expect(list).toHaveLength(1);
     expect(list[0]?.action).toBe('tool:qq_admin');
 
-    expect(ctx.approval.decide(list[0]!.requestId, true)).toBe(true);
+    expect(ctx.approval.claimBlocking(list[0]!.requestId, true)).toBe(true);
     await expect(pending).resolves.toBe('allowed-once');
     expect(ctx.approval.listPending()).toHaveLength(0);
   });
@@ -276,10 +276,10 @@ describe('approval over the pending queue (WebUI / command answerer)', () => {
     ctx.approval.listPending();
     const pending = ctx.approval.request({ action: 'tool:qq_admin', summary: '踢人确认' });
     const id = ctx.approval.listPending()[0]!.requestId;
-    expect(ctx.approval.decide(id, false)).toBe(true);
+    expect(ctx.approval.claimBlocking(id, false)).toBe(true);
     await expect(pending).resolves.toBe('rejected');
     // 重复裁决无效
-    expect(ctx.approval.decide(id, true)).toBe(false);
+    expect(ctx.approval.claimBlocking(id, true)).toBe(false);
   });
 
   it('preserves the human decision reason in the audit event', async () => {
@@ -289,7 +289,7 @@ describe('approval over the pending queue (WebUI / command answerer)', () => {
     ctx.approval.listPending();
     const pending = ctx.approval.request({ action: 'tool:qq_kick', summary: '踢人确认' });
     const id = ctx.approval.listPending()[0]!.requestId;
-    expect(ctx.approval.decide(id, false, '群主确认误踢')).toBe(true);
+    expect(ctx.approval.claimBlocking(id, false, '群主确认误踢')).toBe(true);
     await expect(pending).resolves.toBe('rejected');
     expect(decided.at(-1)).toMatchObject({
       outcome: 'rejected',
@@ -342,7 +342,7 @@ describe('deferred approval proposals', () => {
     const first = approval.decideWithResult(requestId, true, 'change verified');
     const second = approval.decideWithResult(requestId, true);
     expect(approval.listPending()).toHaveLength(0);
-    expect(approval.decide(requestId, true)).toBe(false);
+    expect(approval.claimBlocking(requestId, true)).toBe(false);
     await expect(second).resolves.toMatchObject({ ok: false, allow: true, error: expect.any(String) });
     application.resolve({ applied: true, summary: 'Saved', requiresRestart: true });
     await expect(first).resolves.toEqual({ ok: true, allow: true, kind: 'proposal', applied: true, summary: 'Saved', requiresRestart: true });
@@ -350,7 +350,7 @@ describe('deferred approval proposals', () => {
     expect(decided).toHaveBeenCalledExactlyOnceWith({ requestId, action: input.action, outcome: 'allowed-once', reason: 'change verified' });
   });
 
-  it('rejects with no callback and atomically claims through the synchronous decide path', async () => {
+  it('rejects with no callback and atomically claims through the proposal decision path', async () => {
     const { approval, decided } = await setup();
     const onApprove = vi.fn(input.onApprove);
     const result = approval.registerProposal({ ...input, onApprove });
@@ -362,8 +362,10 @@ describe('deferred approval proposals', () => {
     expect(decided).toHaveBeenCalledExactlyOnceWith({ requestId: result.requestId, action: input.action, outcome: 'rejected', reason: 'denied' });
     const next = approval.registerProposal({ ...input, onApprove });
     if (!next.ok) throw new Error(next.error);
-    expect(approval.decide(next.requestId, true)).toBe(true);
-    expect(approval.decide(next.requestId, true)).toBe(false);
+    expect(approval.claimBlocking(next.requestId, true)).toBe(false);
+    expect(onApprove).not.toHaveBeenCalled();
+    await expect(approval.decideWithResult(next.requestId, true)).resolves.toMatchObject({ ok: true, kind: 'proposal' });
+    await expect(approval.decideWithResult(next.requestId, true)).resolves.toMatchObject({ ok: false });
     expect(onApprove).toHaveBeenCalledOnce();
   });
 

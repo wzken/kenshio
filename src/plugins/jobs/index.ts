@@ -15,7 +15,6 @@ import {
   type PluginConfigSchema,
   type ReplyContent,
   type ScopeKey,
-  type StorageService,
 } from '../../contracts.ts';
 import { registerJobRoutes } from './http-routes.ts';
 
@@ -72,6 +71,8 @@ interface JobRecord {
   output: string;
   maxDurationMs: number;
   deliver?: JobSpec['deliver'];
+  onDelivery?: JobSpec['onDelivery'];
+  canDeliver?: JobSpec['canDeliver'];
   /** 结果投递目标：v2 scopeKey 优先，其次 owner + ownerAdapterId。 */
   ownerScopeKey?: ScopeKey;
   ownerAdapterId?: string;
@@ -88,7 +89,7 @@ const jobScope = new AsyncLocalStorage<string>();
 
 class JobsServiceImpl extends Service implements JobService {
   private readonly ownerCtx: Context;
-  private readonly log: ReturnType<NonNullable<ReturnType<Context['get']>>['forPlugin']> | undefined;
+  private readonly log: ReturnType<Context['logs']['forPlugin']> | undefined;
   private maxJobs = 32;
   private maxJobsPerOwner = 2;
   private defaultMaxDurationMs = 600_000;
@@ -108,7 +109,6 @@ class JobsServiceImpl extends Service implements JobService {
     const logs = ctx.get('logs') as { forPlugin(name: string): unknown } | undefined;
     this.log = logs?.forPlugin('jobs') as typeof this.log;
     this.updateConfig(config as unknown as Record<string, unknown>);
-    this.scheduleDeliveryHistoryPrune();
 
     // 关机/卸载：先发 stop 信号，再统一清理（不等待业务方，避免拖死退出流程）
     ctx.on('bot/before-shutdown', async () => {
@@ -182,6 +182,8 @@ class JobsServiceImpl extends Service implements JobService {
       output: '',
       maxDurationMs: Math.min(HARD_MAX_DURATION_MS, Math.max(1000, Math.floor(maxDurationMs))),
       deliver: spec.deliver,
+      onDelivery: spec.onDelivery,
+      canDeliver: spec.canDeliver,
       ...(spec.ownerScopeKey ? { ownerScopeKey: spec.ownerScopeKey } : {}),
       ...(spec.ownerAdapterId ? { ownerAdapterId: spec.ownerAdapterId } : {}),
       ...(spec.ownerThreadId ? { ownerThreadId: spec.ownerThreadId } : {}),
@@ -298,34 +300,6 @@ class JobsServiceImpl extends Service implements JobService {
     }
   }
 
-  private scheduleDeliveryHistoryPrune(): void {
-    const storage = this.ownerCtx.get('storage') as StorageService | undefined;
-    const db = storage?.db;
-    if (!db?.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'job_deliveries'").get()) return;
-
-    const prune = () => db.prepare(
-      `DELETE FROM job_deliveries
-       WHERE updated_at <= ? OR idempotency_key IN (
-         SELECT idempotency_key FROM job_deliveries
-         ORDER BY updated_at DESC, idempotency_key DESC LIMIT -1 OFFSET ?
-       )`,
-    ).run(Date.now() - this.terminalRetentionMs, this.maxTerminalRecords);
-
-    prune();
-    if (!db.prepare('SELECT 1 FROM job_deliveries LIMIT 1').get()) return;
-    // Only databases with historical rows need scheduled pruning. New deliveries use the shared outbox.
-    const timer = setInterval(() => {
-      try {
-        prune();
-        if (!db.prepare('SELECT 1 FROM job_deliveries LIMIT 1').get()) clearInterval(timer);
-      } catch (error) {
-        this.log?.warn('清理后台任务投递历史失败', error);
-      }
-    }, Math.max(1, Math.min(this.terminalRetentionMs, 60 * 60_000)));
-    timer.unref?.();
-    this.ownerCtx.effect(() => () => clearInterval(timer));
-  }
-
   private settle(
     record: JobRecord,
     status: Exclude<JobStatus, 'running' | 'stopping'>,
@@ -344,33 +318,37 @@ class JobsServiceImpl extends Service implements JobService {
     }
     this.emit({ type: 'settled', at: Date.now(), job: this.snapshot(record) });
     this.pruneSettled(Date.now());
-    void this.deliverResult(record, status, extra).catch((error: unknown) => {
+    void this.deliverResult(record, status, extra).then(state => {
+      record.onDelivery?.(state);
+    }, (error: unknown) => {
       this.log?.error('结果投递最终失败', error);
-    });
+      record.onDelivery?.('unknown');
+    }).catch(() => this.log?.error('记录回推状态失败'));
   }
 
   private async deliverResult(
     record: JobRecord,
     status: JobStatus,
     extra: JobSettlement,
-  ): Promise<void> {
+  ): Promise<'skipped' | 'delivered' | 'failed' | 'unknown'> {
     const owner = record.info.owner;
     // 投递目标：owner（+ ownerAdapterId）或显式 ownerScopeKey，二者有一个即可。
-    if ((!owner && !record.ownerScopeKey) || !record.deliver) return;
+    if ((!owner && !record.ownerScopeKey) || !record.deliver) return 'skipped';
     let payload: ReplyContent | undefined;
     try {
       payload = record.deliver({ status, value: extra.value, error: extra.detail, termination: extra.termination });
     } catch (err) {
       this.log?.error('deliver() 抛出异常', err);
-      return;
+      return 'failed';
     }
-    if (payload === undefined || this.disposed) return;
+    const allowed = () => !this.disposed && (!record.canDeliver || record.canDeliver() === true);
+    if (payload === undefined || !allowed()) return 'skipped';
     const platform = this.ownerCtx.get('platform');
     if (!platform) throw new Error('平台枢纽未装配，后台任务结果无法投递');
     let scopeKey = record.ownerScopeKey;
     const adapterId = record.ownerAdapterId;
     if (!scopeKey) {
-      if (!owner) return;
+      if (!owner) return 'skipped';
       if (adapterId) {
         scopeKey = platform.scopeKeyForSession(adapterId, owner);
       } else {
@@ -386,14 +364,16 @@ class JobsServiceImpl extends Service implements JobService {
       idempotencyKey: `${record.deliveryKey}:${status}`,
     };
     const [first] = await this.effects.dispatch([effect]);
-    if (first?.ok) return;
+    if (first?.ok) return 'delivered';
     // Only retry a receipt that confirms transport never started.
     if (!first?.receipt || first.receipt.deliveryUnknown) throw new Error(first?.error ?? '结果投递失败');
     this.log?.warn('结果投递失败，重试一次', first.error);
     await delay(DELIVER_RETRY_MS, undefined, { ref: false });
-    if (this.disposed) return;
+    if (!allowed()) return 'skipped';
     const [second] = await this.effects.dispatch([effect]);
-    if (!second?.ok) throw new Error(second?.error ?? '结果投递失败');
+    if (second?.ok) return 'delivered';
+    this.log?.error('结果投递最终失败', second?.error);
+    return !second?.receipt || second.receipt.deliveryUnknown ? 'unknown' : 'failed';
   }
 }
 

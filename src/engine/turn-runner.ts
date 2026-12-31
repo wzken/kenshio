@@ -20,6 +20,7 @@ import type {
   PipelineRequest,
   PipelineService,
   PlatformManager,
+  RecallResult,
   ReplyContent,
   ScopeKey,
   TurnMeta,
@@ -48,7 +49,7 @@ import { impulseFromEvent, scopeKeyOf, sessionIdOfScope, viewerOf, visibilityOfC
 import { estimateTextTokens } from './token-estimate.ts';
 import type { InboundEnricher } from '../runtime/media-ingest.ts';
 import { createDeadline, raceWithSignal } from './timeout.ts';
-import { turnInputObserved, type TurnJobResult } from './contracts.ts';
+import { turnContextHint, turnInputObserved, type TurnJobResult } from './contracts.ts';
 import type { PipelineRuntimeConfig } from './reply-format.ts';
 
 /**
@@ -165,9 +166,9 @@ function canSteer(event: UnifiedMessageEvent, inbound: InboundMessage | undefine
 }
 
 /** 只覆盖 chat 调用归因；其余能力原样委托，避免把路由器实例拆散。 */
-function llmWithCaller(llm: LlmService, callerId: string): LlmService {
+function llmWithCaller(llm: LlmService, callerId: string, botId: string): LlmService {
   return {
-    chat: (req) => llm.chat({ ...req, callerId: req.callerId ?? callerId }),
+    chat: (req) => llm.chat({ ...req, botId, callerId: req.callerId ?? callerId }),
     resolveModelInfo: (task, model) => llm.resolveModelInfo(task, model),
     judge: (req) => llm.judge(req),
     embed: (req) => llm.embed(req),
@@ -577,7 +578,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     const workingMemory = ctx.get('workingMemory');
     if (!cognitive || !workingMemory) throw new Error('Required memory services unavailable');
     const { personas, privacy } = cognitive;
-    const recall = ctx.get('recall');
+    const getRecall = () => ['full', 'readonly'].includes(cognitive.longTermMode) ? ctx.get('recall') : undefined;
     const personaResolver = createPersonaResolver({
       personas,
       ...(config.defaultPersonaId ? { defaultPersonaId: config.defaultPersonaId } : {}),
@@ -682,13 +683,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     const persistInbound = () => {
       if (inboundPersisted || inboundSuppressed || seenEntries.length === 0) return;
       // Before a turn rule selects a persona, the current binding owns the observed input.
-      const owner = personaContext ?? personaContextOf(personas.get(personaResolver.resolve({
-        scopeKey,
-        sessionId: sessionIdFor(scopeKey, event, turnConfig),
-      }))!);
+      const owner = personaContext ?? personaContextOf(personas.get(personaResolver.resolve({ scopeKey }))!);
       const write = db.transaction(() => {
         for (const entry of seenEntries) {
-          ingestAndEnrich(db, entry.impulse, owner.memoryMode === 'persona' ? owner.personaId : undefined, mediaByAtom.get(entry.impulse));
+          ingestAndEnrich(db, entry.impulse, owner.memoryMode === 'persona' ? owner.personaId : undefined,
+            mediaByAtom.get(entry.impulse), cognitive.longTermMode === 'full');
         }
       });
       write();
@@ -976,7 +975,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             inbound, impulse: item, visibility: visibilityOfChat(item.chatType), signal,
           });
           if (enriched.enrichedText) enrichedByAtom.set(item, enriched.enrichedText);
-          const shas = enriched.results?.map(({ sha256 }) => sha256) ?? (enriched.sha256 ? [enriched.sha256] : []);
+          const shas = enriched.results.map(({ sha256 }) => sha256);
           if (shas.length) stagedMedia.set(item, [...new Set(shas)]);
         } catch (err) {
           if (!signal.aborted) log.warn('媒体富化失败（已降级）', err);
@@ -1042,7 +1041,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       enterNode('compile_working_memory');
       const compileStartedAt = now();
       const decision: Decision = { decidedBy: {} };
-      const req: PipelineRequest = { event, decision, contextSlots: {}, tools: [], history: [] };
+      const req: PipelineRequest = { event, decision, signal, platformScopeKey, contextSlots: {}, tools: [], history: [] };
       // 显式回合规则（模型/人格/工具白名单）：首个写入字段锁定，无优先级竞争。
       const halted = await pipeline.runTurnRules(req, signal);
       if (abortTurn()) return;
@@ -1055,40 +1054,64 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       // decider（ext-session-rules 等）显式指定的人格优先；否则走会话绑定/默认人格。
       personaId = personaResolver.resolve({
         scopeKey,
-        sessionId: sessionIdFor(scopeKey, event, turnConfig),
         ...(req.decision.personaId ? { preferredId: req.decision.personaId } : {}),
       });
       const persona = personas.get(personaId);
       if (!persona) throw new Error('turn persona unavailable');
       personaContext = personaContextOf(persona);
+      if (!decision.model?.uid && persona.preferences?.modelUid) {
+        decision.model = { uid: persona.preferences.modelUid, fallbackUid: persona.preferences.fallbackUid };
+        decision.decidedBy.model = 'persona';
+      }
       turnPersonaContexts.set(event, personaContext);
       activePersonas.set(scopeKey, personaContext);
       persistInbound();
       req.decision.allowedTools = restrictPersonaTools(persona, req.decision.allowedTools);
       if (req.decision.allowedTools) turnToolCeilings.set(event, Object.freeze([...req.decision.allowedTools]));
+      const selectedRecall = getRecall();
       const selected = pipeline.selectTools(event, req.decision, isAdmin(event));
       req.tools = selected.tools;
       // 上下文钩子需要看到本轮真实工具清单，才能只在搜索工具实际入选时注入分工提示。
       await dispatchParallel('bot/prepare-context', req, signal);
       if (abortTurn()) return;
+      if (scheduled && callerId === 'ext-cron' && event.onScheduledContext) {
+        const scheduledRequest = { ...req, decision: structuredClone(req.decision), tools: [...req.tools] };
+        await raceWithSignal(event.onScheduledContext(scheduledRequest, signal), signal);
+        if (abortTurn()) return;
+        req.tools = req.tools.filter(tool => scheduledRequest.tools.includes(tool));
+      }
       const skipAutomaticRecall = suppressAutomaticRecall(impulse, entries, event.botUid ?? wakeConfig.botUid);
-      const automaticRecall = skipAutomaticRecall ? undefined : recall;
-      const queryEmbedding = await automaticRecall?.queryEmbedding?.(impulse.text, signal, config.recallEmbedTimeoutMs);
-      if (abortTurn()) return;
-      const recallQuery = {
-        scopeKey,
-        viewer,
-        personaContext,
-        text: impulse.text,
-        limit: 8,
-        automatic: { inboundAtomIds: [...seenEntries.map((entry) => entry.impulse.id), impulse.id] },
-        ...(queryEmbedding ? { embedding: queryEmbedding } : {}),
-      };
-      const recalled = automaticRecall
-        ? await (automaticRecall.recallAsync?.(recallQuery, signal) ?? automaticRecall.recall(recallQuery))
-        : undefined;
+      const recall = getRecall();
+      let recalled: RecallResult | undefined;
+      let matchingPersonaSelfMemories: import('../ledger/contracts.ts').WorkingMemoryInput['matchingPersonaSelfMemories'];
+      if (!skipAutomaticRecall && recall) {
+        try {
+          const embedding = await recall.queryEmbedding?.(impulse.text, signal, config.recallEmbedTimeoutMs);
+          if (abortTurn()) return;
+          if (getRecall() === recall) {
+            const query = {
+              scopeKey, viewer, personaContext, text: impulse.text, limit: 8,
+              automatic: { inboundAtomIds: [...seenEntries.map((entry) => entry.impulse.id), impulse.id] },
+              ...(embedding ? { embedding } : {}),
+            };
+            const result = await (recall.recallAsync?.(query, signal) ?? recall.recall(query));
+            if (getRecall() === recall) {
+              matchingPersonaSelfMemories = recall.recallPersonaSelf?.(personaId, query);
+              recalled = result;
+            }
+          }
+        } catch (error) {
+          if (!signal.aborted) log.warn('长期召回不可用，仅保留当前会话上下文', error);
+        }
+      }
       if (abortTurn()) return;
       recallDebug = recalled?.debug;
+      if (selectedRecall !== getRecall()) {
+        // A provider was removed while preparing this turn. Only narrow the
+        // preselected set; never grant extra tools after the context hooks.
+        const available = new Set(pipeline.listTools().map(tool => tool.name));
+        req.tools = req.tools.filter(tool => available.has(tool.name));
+      }
       let modelContextWindow: number | undefined;
       let nativeTools = true;
       if (options.llm) {
@@ -1110,14 +1133,14 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         .join('\n\n');
       if (slotText.length > slotLimit) slotText = `${slotText.slice(0, slotLimit)}…`;
       const autoMemory = [recalled?.text ?? '', slotText].filter((part) => part.trim()).join('\n\n');
-      // 表情包摘要：只给计数与 Top 标签，让模型知道"现在有没有图可发"，不下发明细。
-      let memeDigest: ReturnType<NonNullable<TurnRunnerOptions['media']>['memeDigest']> | undefined;
-      if (options.media) {
+      const hints: string[] = [];
+      const selectedTools = new Set(req.tools.map(tool => tool.name));
+      for (const contribute of ctx.events.dispatch('serial', [turnContextHint])) {
         try {
-          const digest = options.media.memeDigest({ scopeKey, viewer });
-          if (digest.total > 0) memeDigest = digest;
+          const hint = contribute({ scopeKey, viewer, selectedTools });
+          if (typeof hint === 'string' && hint.trim()) hints.push(hint.slice(0, 512));
         } catch {
-          // 摘要失败不影响主链：少一行提示而已。
+          // An optional capability cannot block a normal turn.
         }
       }
       const frame = workingMemory.assemble({
@@ -1139,9 +1162,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         },
         autoMemory,
         skipAutomaticRecall,
-        matchingPersonaSelfMemories: automaticRecall?.recallPersonaSelf?.(personaId, recallQuery),
+        matchingPersonaSelfMemories,
         nativeTools,
-        ...(memeDigest ? { memeDigest } : {}),
+        ...(hints.length ? { capabilityHints: hints } : {}),
         ...(turnConfig.segment4 ? { segment4: turnConfig.segment4 } : {}),
       });
       compileMs = now() - compileStartedAt;
@@ -1204,10 +1227,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         : event.onProgress;
       const reasonStartedAt = now();
       const reason = await runReasonLoop({
-        llm: llmWithCaller(options.llm, callerId),
+        llm: llmWithCaller(options.llm, callerId, event.platform),
         onFirstChatRequest: () => {
           const ids = new Set([...(recalled?.hits.map((hit) => hit.atomId) ?? []), ...frame.personaMemoryIds]);
-          if (ids.size) recall?.recordAutoAccess?.([...ids]);
+          if (ids.size && getRecall() === recall) recall?.recordAutoAccess?.([...ids]);
         },
         pipeline,
         event,
@@ -1405,6 +1428,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
 
   function makeJob(event: UnifiedMessageEvent, signal?: AbortSignal): ActorJob {
     const impulse = impulseFromEvent(event);
+    // Preserve the stricter policy across debounce, steering and provider changes.
+    if (ctx.get('cognitive')?.longTermMode !== 'full') impulse.meta = { ...impulse.meta, sessionOnly: true };
     const internalScope = internalScopeFor(scopeKeyOf(event), event, currentConfig());
     impulse.scopeKey = internalScope;
     if (event.mentionsAll === true) impulse.mentionsAll = true;
@@ -1513,8 +1538,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             };
             if (!canInject() || await pipeline.runGuards(event) || !canInject()) return;
             const owner = activePersonas.get(scopeKey);
-            if (!owner) return;
-            ingestAndEnrich(db, impulse, owner.memoryMode === 'persona' ? owner.personaId : undefined);
+            const ledger = ctx.get('cognitive');
+            if (!owner || !ledger) return;
+            ingestAndEnrich(db, impulse, owner.memoryMode === 'persona' ? owner.personaId : undefined,
+              [], ledger.longTermMode === 'full');
             inject(!sameSender);
           },
           followup: () => followup().then(() => undefined),

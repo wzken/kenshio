@@ -1,0 +1,96 @@
+.memory-settings {
+  container-type: inline-size;
+  min-width: 0;
+  padding-bottom: 2rem;
+  color: var(--coss-text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.memory-settings[data-config-dirty='true'] { padding-bottom: 12rem; }
+.memory-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(12rem, 22%) auto;
+  align-items: center;
+  gap: 16px 10px;
+}
+.memory-layout > :not(.contents, .memory-search) { grid-column: 1 / -1; min-width: 0; }
+.memory-layout > .contents > button { grid-area: 1 / 3; }
+.memory-search { grid-area: 1 / 2; }
+.memory-status, .memory-status > span, .memory-notices, .memory-section-head, .memory-related-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.memory-status { gap: 6px 20px; color: var(--coss-muted); }
+.memory-status strong { font-weight: 600; }
+.memory-status > span:first-child strong { color: var(--coss-text); font-size: 15px; }
+.memory-notices:empty { display: none; }
+.memory-notices { color: var(--coss-warning-fg); }
+.memory-notices > [role] { flex: 1 1 auto; }
+.memory-section { min-width: 0; padding: 20px 22px 0; }
+.memory-section-head { justify-content: space-between; }
+.memory-choices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--coss-border-strong);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.memory-choice {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-content: start;
+  align-items: center;
+  padding: 16px;
+  cursor: pointer;
+  text-align: left;
+}
+.memory-choice + .memory-choice { border-inline-start: 1px solid var(--coss-border-strong); }
+.memory-choice > span { grid-column: 1 / -1; }
+.memory-choice:hover { background: var(--coss-surface-subtle); }
+.memory-choice[aria-pressed='true'] {
+  color: var(--coss-brand-fg);
+  background: var(--coss-brand-soft);
+  box-shadow: inset 0 3px var(--coss-brand-fg);
+}
+.memory-choice:disabled { cursor: not-allowed; opacity: .7; }
+.memory-choice:focus-visible, .memory-settings summary:focus-visible {
+  outline: 2px solid var(--coss-brand-fg);
+  outline-offset: -3px;
+}
+.memory-related, .memory-interval { border-block-start: 1px solid var(--coss-border); }
+.memory-related > summary, .memory-interval > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  list-style: none;
+  cursor: pointer;
+  padding: 16px 22px;
+  font-size: 13px;
+}
+.memory-related > summary::-webkit-details-marker, .memory-interval > summary::-webkit-details-marker { display: none; }
+.memory-related > summary:hover { background: var(--coss-surface-subtle); }
+.memory-interval > summary { padding: 14px 0; font-weight: 500; }
+.memory-interval > summary:hover { color: var(--coss-brand-fg); }
+.memory-related-status { margin-inline-start: auto; flex-shrink: 0; color: var(--coss-muted); font-size: 12px; }
+.memory-related > .memory-section { padding-block: 0 20px; }
+.memory-related .memory-section-head { justify-content: flex-end; margin-top: 14px; }
+.memory-settings summary > svg { flex-shrink: 0; }
+.memory-settings summary > svg:last-child { color: var(--coss-muted); }
+.memory-settings details[open] > summary > svg:last-child { transform: rotate(180deg); }
+@container (max-width: 680px) {
+  .memory-layout { grid-template-columns: minmax(0, 1fr) auto; gap: 12px 8px; }
+  .memory-status { grid-column: 1 / -1; }
+  .memory-layout > .contents > button { grid-area: 2 / 2; }
+  .memory-search { grid-area: 2 / 1; }
+  .memory-section { padding: 16px 14px 0; }
+  .memory-choices { grid-template-columns: 1fr; }
+  .memory-choice { padding: 12px 14px; }
+  .memory-choice + .memory-choice { border-inline-start: 0; border-block-start: 1px solid var(--coss-border-strong); }
+  .memory-choice[aria-pressed='true'] { box-shadow: inset 3px 0 var(--coss-brand-fg); }
+  .memory-related > summary { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 8px; padding: 14px; }
+  .memory-related-status { grid-column: 2; margin: 0; }
+  .memory-related > summary > svg:last-child { grid-area: 1 / 3 / 3; }
+}

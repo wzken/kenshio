@@ -50,35 +50,32 @@ describe('storage-sqlite (Chinese segmenter, FTS5, RRF, dual-track cache & path 
     expect(classifySqliteFailure(new Error('file is not a database'))).toBe('notadb');
   });
 
-  it('quarantines an unreadable database file and recreates a fresh store', async () => {
+  it('rejects an unreadable database without moving it or creating a fresh store', async () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-storage-corrupt-'));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     const dbPath = path.join(dataDir, 'memory.db');
     fs.writeFileSync(dbPath, 'this is definitely not a sqlite database');
     const ctx = new Context();
-    await ctx.plugin(storageSqlitePlugin, { dataDir, dbPath });
     cleanups.push(() => ctx.root.fiber.dispose());
-    const storage = ctx.storage as StorageSqliteService;
-
-    expect(storage.recoveredFrom).toBeDefined();
-    expect(path.basename(storage.recoveredFrom!)).toContain('.unreadable-');
-    expect(fs.existsSync(storage.recoveredFrom!)).toBe(true);
-    storage.setMeta('smoke', 'ok');
-    expect(storage.getMeta('smoke')).toBe('ok');
+    await expect(ctx.plugin(storageSqlitePlugin, { dataDir, dbPath })).rejects.toThrow(/not a database/);
+    expect(fs.readdirSync(dataDir)).toEqual(['memory.db']);
+    expect(fs.readFileSync(dbPath, 'utf8')).toBe('this is definitely not a sqlite database');
   });
 
-  it('refuses a newer ledger schema without quarantining or overwriting it', async () => {
+  it.each([8, 999])('refuses ledger schema %i before changing journaling or creating tables', async version => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-storage-newer-'));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     const dbPath = path.join(dataDir, 'memory.db');
     const db = new Database(dbPath);
-    db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-    db.prepare("INSERT INTO meta (key, value) VALUES ('ledger_schema_version', '999')").run();
+    db.exec("CREATE TABLE ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+    db.prepare("INSERT INTO ledger_meta (key, value, updated_at) VALUES ('schema_version', ?, 1)").run(String(version));
     db.close();
+    const before = fs.readFileSync(dbPath);
 
     const ctx = new Context();
     cleanups.push(() => ctx.root.fiber.dispose());
-    await expect(ctx.plugin(storageSqlitePlugin, { dataDir, dbPath })).rejects.toThrow(/newer than supported/);
+    await expect(ctx.plugin(storageSqlitePlugin, { dataDir, dbPath })).rejects.toThrow(/Unsupported ledger schema version/);
+    expect(fs.readFileSync(dbPath)).toEqual(before);
     expect(fs.readdirSync(dataDir).some((name) => name.includes('.unreadable-'))).toBe(false);
     expect(fs.existsSync(dbPath)).toBe(true);
   });
@@ -166,7 +163,7 @@ describe('storage-sqlite (Chinese segmenter, FTS5, RRF, dual-track cache & path 
     expect(cache.readFile('a.bin')).toBeUndefined();
   });
 
-  it('creates float and int8 vec0 virtual tables via sqlite-vec and runs idempotent migrations', async () => {
+  it('creates float and int8 vec0 virtual tables and initializes only absent plugin layouts', async () => {
     const { storage } = await setupStorage();
     expect(storage.vecAvailable).toBe(true);
 
@@ -177,10 +174,27 @@ describe('storage-sqlite (Chinese segmenter, FTS5, RRF, dual-track cache & path 
       /Invalid vector table name/,
     );
 
-    // Idempotent migrate: version 1 executes once
-    storage.migrate('demo-mod', 1, ['CREATE TABLE demo_tbl (id INTEGER PRIMARY KEY, val TEXT)']);
-    storage.migrate('demo-mod', 1, ['INVALID SQL SHOULD NOT RUN']);
+    storage.ensureSchema('demo-mod', 1, ['demo_tbl'], ['CREATE TABLE demo_tbl (id INTEGER PRIMARY KEY, val TEXT)']);
+    storage.ensureSchema('demo-mod', 1, ['demo_tbl'], ['INVALID SQL SHOULD NOT RUN']);
+    for (const [owner, version, tables] of [
+      ['demo-mod', 2, ['demo_tbl']], ['demo-mod', 1, ['demo_tbl', 'missing']], ['other', 1, ['demo_tbl']],
+    ] as const) expect(() => storage.ensureSchema(owner, version, tables, ['CREATE TABLE missing (id INTEGER)'])).toThrow(/schema/);
     expect(storage.getMeta('schema_ver:demo-mod')).toBe('1');
+    expect(() => storage.ensureSchema('other', 1, ['missing'], ['CREATE TABLE missing (id INTEGER)', 'DROP TABLE demo_tbl'])).toThrow(/CREATE/);
+    expect(storage.getMeta('schema_ver:other')).toBeUndefined();
+    expect(storage.db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('demo_tbl','missing')").all()).toEqual([{ name: 'demo_tbl' }]);
+  });
+
+  it('refuses incomplete or unversioned bundled storage before startup writes', async () => {
+    const { storage, dataDir } = await setupStorage();
+    const dbPath = path.join(dataDir, 'memory.db');
+    storage.db.exec('CREATE TABLE kb_bases(id TEXT)');
+    storage.close();
+    const before = fs.readFileSync(dbPath);
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await expect(ctx.plugin(storageSqlitePlugin, { dataDir, dbPath })).rejects.toThrow(/ext-knowledge-base/);
+    expect(fs.readFileSync(dbPath)).toEqual(before);
   });
 
   it('supports transaction.immediate/deferred/exclusive, nested savepoint rollback, backup overwrite, and fallback reason', async () => {

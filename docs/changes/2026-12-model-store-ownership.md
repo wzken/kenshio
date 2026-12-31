@@ -16,11 +16,11 @@
 
 - WebUI 继续负责 HTTP 请求处理、会话鉴权和同源检查。
 - 保存沿用 `endpoints.json` 和 `model-catalog.json` 的现有格式及 schema 版本。整表端点保存加入模型存储的写队列。
-- 源码调用方直接使用 `llm-router` 下的模型存储门面。
+- 源码调用方直接使用 `llm-router` 下的模型存储模块。
 
 ## 实现依据
 
-配置中心经 [console-routes.ts](../../src/plugins/webui/console-routes.ts) 调用模型存储门面的 `readEndpointsConfigForView` / `writeEndpointsConfig`。模型控制接口从同一门面调用模型存储。参见 [models-store.ts](../../src/plugins/llm-router/models-store.ts) 和 [webui-routes.ts](../../src/plugins/llm-router/webui-routes.ts)。
+配置中心经 [console-routes.ts](../../src/plugins/webui/console-routes.ts) 调用模型存储模块的 `readEndpointsConfigForView` / `writeEndpointsConfig`。模型控制接口从同一模块调用模型存储。参见 [models/store.ts](../../src/plugins/llm-router/models/store.ts) 和 [webui-routes.ts](../../src/plugins/llm-router/webui-routes.ts)。
 
 ## 验证证据
 

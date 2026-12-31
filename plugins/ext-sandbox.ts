@@ -1,3 +1,4 @@
+import { definePlugin } from '#kenshio/sdk';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -26,8 +27,7 @@ import {
  * `sandbox_exec` 按需执行，产物经当前工作区的路径校验后投递。
  */
 
-export const name = 'ext-sandbox';
-export const inject = { required: ['pipeline'], optional: ['webui', 'localSandbox'] };
+export const { name, inject, apply, packageId } = definePlugin('ext-sandbox', { required: ['pipeline'], optional: ['webui', 'localSandbox'] }, setup);
 
 export const schema: PluginConfigSchema = {
   title: '隔离沙箱（Python/Bash）',
@@ -236,7 +236,7 @@ function isAdminEvent(ctx: Context, event: UnifiedMessageEvent): boolean {
   }
 }
 
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const log = pluginLogger(ctx, name);
   const dataDir = typeof config.__dataDir === 'string' ? path.resolve(config.__dataDir) : (ctx.get('storage')?.dataDir ?? path.resolve('data'));
   const permissions = resolveSandboxPermissions(config);

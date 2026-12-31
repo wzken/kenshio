@@ -1,18 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Context, type ChatRequest, type ChatResult, type LlmService, type ScopeKey } from '../../src/contracts.ts';
+import { Context, type ChatRequest, type ChatResult, type ScopeKey } from '../../src/contracts.ts';
+import * as pipeline from '../../src/engine/pipeline.ts';
+import * as conversation from '../../src/plugins/conversation-core.ts';
+import { createFakeLlm } from '../engine/live-harness.ts';
 import { installMemoryDistill } from '../../src/plugins/memory-distill.ts';
-import { readMemorySystemConfig } from '../../src/plugins/memory-system.ts';
+import { installLongTermProvider, readMemorySystemConfig } from '../../src/plugins/memory-system.ts';
 import { openLedgerDb, seedAtom, insertFtsContent, ftsContentOf } from '../ledger/ledger-test-utils.ts';
 
 const scope = 'qq:group:100' as ScopeKey;
 
-function createHost(chat: (request: ChatRequest) => Promise<ChatResult>) {
+async function createHost(chat: (request: ChatRequest) => Promise<ChatResult>) {
   const db = openLedgerDb();
   const ctx = new Context();
   ctx.provide('storage', { db });
-  ctx.provide('cognitive', {});
-  ctx.provide('pipeline', {});
-  ctx.provide('llm', { chat } as LlmService);
+  ctx.provide('llm', { ...createFakeLlm().service, chat });
+  await ctx.plugin(pipeline);
+  await ctx.plugin(conversation);
+  installLongTermProvider(ctx, db, 'full');
   return { db, ctx };
 }
 
@@ -28,17 +32,22 @@ describe('memory-distill lifecycle', () => {
     vi.useRealTimers();
   });
 
-  it('accepts a bounded saved scan interval and uses five minutes for invalid values', () => {
+  it('defaults only absent settings and rejects invalid intervals or learning flags', () => {
     expect(readMemorySystemConfig({ distillIntervalMs: 4000 }).distillIntervalMs).toBe(4000);
-    for (const value of [undefined, '4000', NaN, 999, 1000.5, 3_600_001]) {
-      expect(readMemorySystemConfig({ distillIntervalMs: value }).distillIntervalMs).toBe(300_000);
+    expect(readMemorySystemConfig({})).toEqual({ distillIntervalMs: 300_000, learningEnabled: true, longTermEnabled: true });
+    for (const value of ['4000', NaN, 999, 1000.5, 3_600_001, null]) {
+      expect(() => readMemorySystemConfig({ distillIntervalMs: value })).toThrow(/distillIntervalMs/);
+    }
+    for (const value of ['false', 1, null]) {
+      expect(() => readMemorySystemConfig({ learningEnabled: value })).toThrow(/布尔/);
+      expect(() => readMemorySystemConfig({ longTermEnabled: value })).toThrow(/布尔/);
     }
   });
 
   it('drains older pending scopes across capped rounds while recent scopes keep receiving messages', async () => {
     vi.useFakeTimers();
     const chat = vi.fn(async (_request: ChatRequest) => ({ text: '{}' }));
-    const { db, ctx } = createHost(chat);
+    const { db, ctx } = await createHost(chat);
     cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
     const scopes = Array.from({ length: 22 }, (_, i) => `qq:group:${i}`);
     for (const scopeKey of scopes) {
@@ -64,7 +73,7 @@ describe('memory-distill lifecycle', () => {
   it('skips drained and backed-off partitions while keeping persona prompts and cursors separate', async () => {
     vi.useFakeTimers();
     const chat = vi.fn(async (_request: ChatRequest) => ({ text: '{}' }));
-    const { db, ctx } = createHost(chat);
+    const { db, ctx } = await createHost(chat);
     cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
     const blockedPersona = 'blocked';
     const readyPersona = 'ready';
@@ -99,7 +108,7 @@ describe('memory-distill lifecycle', () => {
     vi.useFakeTimers();
     let finish!: (value: ChatResult) => void;
     const chat = vi.fn((_request: ChatRequest) => new Promise<ChatResult>((resolve) => { finish = resolve; }));
-    const { db, ctx } = createHost(chat);
+    const { db, ctx } = await createHost(chat);
     cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
     seedAtom(db, { id: 'source', scopeKey: scope, kind: 'utterance', authorId: 'u1', content: '用户长期喜欢喝拿铁' });
     const fiber = await ctx.plugin(memoryDistill, { distillIntervalMs: 10, pruneIntervalMs: 10 });
@@ -122,7 +131,7 @@ describe('memory-distill lifecycle', () => {
   it('registers fresh schedules once on every reload and only its prune timer removes distilled source indexes', async () => {
     vi.useFakeTimers();
     const chat = vi.fn(async () => ({ text: '{}' }));
-    const { db, ctx } = createHost(chat);
+    const { db, ctx } = await createHost(chat);
     cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
     const now = Date.now();
     const oldSeq = seedAtom(db, { id: 'old', scopeKey: scope, kind: 'utterance', content: '已经蒸馏过的旧原话', createdAt: now - 8 * 24 * 60 * 60_000 });
@@ -143,7 +152,7 @@ describe('memory-distill lifecycle', () => {
     vi.useFakeTimers();
     const provider = Promise.withResolvers<ChatResult>();
     const chat = vi.fn((_request: ChatRequest) => provider.promise);
-    const { db, ctx } = createHost(chat);
+    const { db, ctx } = await createHost(chat);
     cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
     const now = Date.now();
     const old = seedAtom(db, { id: 'old', scopeKey: scope, content: '旧原话', createdAt: now - 8 * 86_400_000 });

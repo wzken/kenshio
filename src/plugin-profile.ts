@@ -1,4 +1,4 @@
-import type { Plugin } from '@deepseek-ai/cordis';
+import { PluginState, type Plugin } from './host/context.ts';
 import { pluginLogger, type Context, type PluginConfigSchema } from './contracts.ts';
 import type { ReservedApiRoute } from './plugins/webui/http-utils.ts';
 import type { CorePluginMeta } from './plugins/webui/plugin-utils.ts';
@@ -35,11 +35,8 @@ export function describeProfilePlugins(
   });
 }
 
-// Cordis declares FiberState as a const enum and does not export a runtime value.
-const ACTIVE_FIBER_STATE: Context['fiber']['state'] = 2;
-
 export function isProfilePluginActive(mounted: MountedProfilePlugins, name: string): boolean {
-  return mounted.get(name)?.state === ACTIVE_FIBER_STATE;
+  return mounted.get(name)?.state === PluginState.active;
 }
 
 export async function mountPluginProfile(
@@ -57,8 +54,8 @@ export async function mountPluginProfile(
       mounted.push([plugin.name, fiber]);
       mountedPlugins.set(plugin.name, fiber);
       await fiber;
-      if (fiber.state !== ACTIVE_FIBER_STATE) {
-        throw new Error(`${label} profile plugin ${plugin.name} did not activate. Check its Cordis dependencies and Profile order.`);
+      if (fiber.state !== PluginState.active) {
+        throw new Error(`${label} profile plugin ${plugin.name} did not activate. Check its required services and Profile order.`);
       }
       for (const service of services) {
         if (!ctx.get(service) || ![...fiber.provisions].some((impl) => impl.name === service)) {

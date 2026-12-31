@@ -45,6 +45,7 @@ export interface ConfigSaveResult {
   requiresRestart?: boolean;
   activationFailed?: boolean;
   restored?: boolean;
+  diskRestored?: boolean;
 }
 
 export async function savePluginConfig<T extends ConfigSaveResult>(
@@ -56,7 +57,8 @@ export async function savePluginConfig<T extends ConfigSaveResult>(
     return await api<T>(method, url, body);
   } catch (error) {
     const response = error as ApiError | undefined;
-    if (response?.status === 409 && response.data?.saved === true && response.data.activationFailed === true) {
+    if (response?.status === 409 && response.data?.activationFailed === true
+      && response.data.saved === false && typeof response.data.diskRestored === 'boolean') {
       return response.data as T;
     }
     throw error;
@@ -64,9 +66,9 @@ export async function savePluginConfig<T extends ConfigSaveResult>(
 }
 
 export function configActivationFailure(result: ConfigSaveResult): string {
-  return result.restored
-    ? '配置已保存，但热重载失败，已恢复原运行配置。请检查日志后重新应用。'
-    : '配置已保存，但热重载失败。请检查日志并确认插件运行状态。';
+  const disk = result.diskRestored === true
+    ? '失败插件的磁盘配置已恢复。' : '无法确认磁盘配置已恢复，请在重启前核对配置文件。';
+  return `热重载失败。${disk}${result.restored ? '已恢复原运行配置。' : '请检查日志并确认插件运行状态。'}`;
 }
 
 export async function api<T = unknown>(

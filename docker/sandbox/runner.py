@@ -163,6 +163,8 @@ def install_landlock(workspace_fd, scratch, script):
         raise OSError(ctypes.get_errno(), "cannot create sandbox filesystem rules")
 
     class PathRule(ctypes.Structure):
+        # Preserve the packed 12-byte ABI without Python 3.14+ writing a warning to the job's stderr.
+        _layout_ = 'ms'
         _pack_ = 1
         _fields_ = [("access", ctypes.c_uint64), ("fd", ctypes.c_int)]
 

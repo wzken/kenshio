@@ -148,11 +148,20 @@ describe('Telegram scope isolation', () => {
     }
   });
 
-  it('persists the same platform message ID in distinct chats after replacing the old index', () => {
+  it('refuses a conflicting unique index without replacing it', () => {
     const db = openLedgerDb();
     try {
       db.exec(`CREATE UNIQUE INDEX uq_atoms_adapter_message ON atoms (adapter_id, message_id)
         WHERE adapter_id IS NOT NULL AND message_id IS NOT NULL`);
+      const before = db.serialize();
+      expect(() => initLedgerSchema(db)).toThrow(/uq_atoms_adapter_message/);
+      expect(db.serialize().equals(before)).toBe(true);
+    } finally { db.close(); }
+  });
+
+  it('persists the same platform message ID in distinct chats on the current schema', () => {
+    const db = openLedgerDb();
+    try {
       const capture = (chatId: string) => ingestAndEnrich(db, impulseFromEvent({ ...groupEvent('telegram', chatId), messageId: '7' }));
       expect(capture(CHAT_ID).persisted).toBe(true);
 

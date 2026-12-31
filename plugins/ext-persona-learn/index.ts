@@ -1,7 +1,9 @@
+import { definePlugin } from '#kenshio/sdk';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  scopeKeyOf,
   writeJsonAtomic,
   type Context,
   type ModelSlotValue,
@@ -14,11 +16,10 @@ import {
 import { isUsableSample, sanitizeSample, stratifiedSample, type PersonaSample } from './sampler.ts';
 import { analyzeStyle, generateCandidate, reviewCandidate, type StyleProfile } from './learn.ts';
 
-export const name = 'ext-persona-learn';
-export const inject: string[] = ['pipeline'];
+export const { name, inject, apply, packageId } = definePlugin('ext-persona-learn', ['pipeline'], setup);
 
 export const schema: PluginConfigSchema = {
-  title: '人格自学习采样（对标 iris_memory）',
+  title: '表达习惯采样',
   fields: {
     enabled: { type: 'boolean', label: '启用群聊语料采集', default: true },
     minSamples: { type: 'number', label: '最少样本数（不足不生成）', default: 8, slider: { min: 4, max: 50, step: 1 } },
@@ -60,19 +61,11 @@ interface LearnedFeature {
   generatedAt: number;
 }
 
-function scopeOfEvent(event: UnifiedMessageEvent): string {
-  if (event.scopeKey) return event.scopeKey;
-  const network = event.platform === 'webchat' || event.platform === 'web' ? 'web' : 'qq';
-  return `${network}:group:${event.groupId ?? 'unknown'}`;
-}
-
 function scopeTarget(scopeKey: string): { platform: string; groupId: string } | undefined {
   const match = /^([A-Za-z0-9_-]+):group:([A-Za-z0-9_.:@-]+)$/.exec(scopeKey);
   if (!match) return undefined;
   return { platform: match[1] === 'web' ? 'web' : match[1]!, groupId: match[2]! };
 }
-
-const scopeOfSample = (sample: PersonaSample): string => sample.scopeKey ?? `qq:group:${sample.groupId}`;
 
 function publicFeature(feature: LearnedFeature): Record<string, unknown> {
   return {
@@ -99,8 +92,18 @@ function publicFeature(feature: LearnedFeature): Record<string, unknown> {
   };
 }
 
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   if (config.enabled === false) return;
+  void ctx.inject(['sessionAccess', 'longTermMemory'], child => {
+    if (child.longTermMemory.mode === 'full' && child.longTermMemory.writer) installLearning(child, config);
+  });
+}
+
+function installLearning(ctx: Context, config: Record<string, unknown>): void {
+  const provider = ctx.longTermMemory;
+  let active = true;
+  ctx.effect(() => () => { active = false; });
+  const writable = () => active && ctx.get('longTermMemory') === provider && provider.mode === 'full' && Boolean(provider.writer);
   const minSamples = Math.max(4, Number(config.minSamples) || 8);
   const maxSamples = Math.min(200, Math.max(8, Number(config.maxSamples) || 40));
   const minConfidence = Math.min(0.95, Math.max(0.1, Number(config.minConfidence) || 0.6));
@@ -120,16 +123,15 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const raw = JSON.parse(fs.readFileSync(samplesFile, 'utf8')) as { nextId?: number; samples?: PersonaSample[]; seenKeys?: unknown };
     if (Array.isArray(raw.samples)) {
       samples = raw.samples
-        .filter((s) => s && Number.isFinite(Number(s.id)) && typeof s.text === 'string')
+        .filter((s) => s && Number.isSafeInteger(s.id) && typeof s.text === 'string' && typeof s.scopeKey === 'string' && scopeTarget(s.scopeKey))
         .slice(-MAX_SAMPLES);
-      // 加载旧文件时也执行单群配额（保留每组最新 300 条）。
       const kept: PersonaSample[] = [];
       const perGroup = new Map<string, number>();
       for (let i = samples.length - 1; i >= 0; i--) {
         const sample = samples[i]!;
-        const count = perGroup.get(scopeOfSample(sample)) ?? 0;
+        const count = perGroup.get(sample.scopeKey) ?? 0;
         if (count >= MAX_SAMPLES_PER_GROUP) continue;
-        perGroup.set(scopeOfSample(sample), count + 1);
+        perGroup.set(sample.scopeKey, count + 1);
         kept.unshift(sample);
       }
       samples = kept;
@@ -145,7 +147,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   }
   try {
     const raw = JSON.parse(fs.readFileSync(featuresFile, 'utf8')) as unknown;
-    if (Array.isArray(raw)) features = raw.filter((item): item is LearnedFeature => Boolean(item && typeof item.id === 'string' && typeof item.scopeKey === 'string')).slice(-MAX_FEATURES);
+    if (Array.isArray(raw)) features = raw.filter((item): item is LearnedFeature => Boolean(item && typeof item.id === 'string' && typeof item.scopeKey === 'string' && scopeTarget(item.scopeKey))).slice(-MAX_FEATURES);
   } catch {
     // empty
   }
@@ -153,7 +155,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const saveSamples = (): void => {
     try {
       fs.mkdirSync(storeDir, { recursive: true });
-      const seenKeys = [...seen].filter((key) => !key.startsWith('persisted:')).slice(-MAX_SEEN_KEYS);
+      const seenKeys = [...seen].slice(-MAX_SEEN_KEYS);
       writeJsonAtomic(samplesFile, { version: 1, nextId, samples, seenKeys });
     } catch { /* 样本落盘失败不阻断聊天 */ }
   };
@@ -179,6 +181,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   // 仅采集通过门控的旁听消息和成功提交的回合。
   const sampleEvent = (event: UnifiedMessageEvent, scopeKey: string): void => {
+    if (!writable()) return;
     if (event.chatType !== 'group' || event.synthetic || event.skipMemory === true || !event.groupId || !event.senderId) return;
     if (!scopeTarget(scopeKey)) return;
     if (event.text.trim().startsWith('/')) return;
@@ -197,11 +200,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       id: nextId++, groupId: event.groupId, userId: event.senderId, text,
       createdAt: Date.now(), scopeKey,
     });
-    const groupCount = samples.filter((sample) => scopeOfSample(sample) === scopeKey).length;
+    const groupCount = samples.filter((sample) => sample.scopeKey === scopeKey).length;
     if (groupCount > MAX_SAMPLES_PER_GROUP) {
       let remaining = groupCount - MAX_SAMPLES_PER_GROUP;
       samples = samples.filter((sample) => {
-        if (remaining > 0 && scopeOfSample(sample) === scopeKey) { remaining--; return false; }
+        if (remaining > 0 && sample.scopeKey === scopeKey) { remaining--; return false; }
         return true;
       });
     }
@@ -214,13 +217,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   });
 
   function scopeSamples(scopeKey: string): PersonaSample[] {
-    return samples.filter((sample) => (sample.scopeKey ?? `qq:group:${sample.groupId}`) === scopeKey);
+    return samples.filter((sample) => sample.scopeKey === scopeKey);
   }
 
   function summaryPayload(scopeKey?: string): Record<string, unknown> {
     const scopes = new Map<string, number>();
     for (const sample of samples) {
-      const key = sample.scopeKey ?? `qq:group:${sample.groupId}`;
+      const key = sample.scopeKey;
       scopes.set(key, (scopes.get(key) ?? 0) + 1);
     }
     const filtered = scopeKey ? features.filter((feature) => feature.scopeKey === scopeKey) : features;
@@ -236,6 +239,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   }
 
   async function runLearning(scopeKey: string): Promise<Record<string, unknown>> {
+    if (!writable()) return { ok: false, message: '人格学习已停用。' };
     if (learning.has(scopeKey)) {
       return { ok: false, message: `群 ${scopeKey} 正在学习，请等待上一轮结束再试。` };
     }
@@ -263,16 +267,19 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     timer.unref?.();
     try {
       const profile = await analyzeStyle(llm, picked, goal, config.model as ModelSlotValue, controller.signal);
+      if (controller.signal.aborted || !writable()) return { ok: false, message: '本次学习已取消。' };
       if (!profile) return { ok: false, message: '风格归纳失败（模型输出不是合法 JSON），本次未保存特征。' };
       if (profile.confidence < minConfidence) {
         return { ok: false, message: `风格置信度 ${profile.confidence.toFixed(2)} 低于阈值 ${minConfidence}，本次未保存特征。` };
       }
       const candidate = await generateCandidate(llm, profile, goal, config.model as ModelSlotValue, controller.signal);
+      if (controller.signal.aborted || !writable()) return { ok: false, message: '本次学习已取消。' };
       if (!candidate) return { ok: false, message: '候选生成失败（模型输出不是合法 JSON），本次未保存特征。' };
       if (candidate.confidence < minConfidence) {
         return { ok: false, message: `候选置信度 ${candidate.confidence.toFixed(2)} 低于阈值 ${minConfidence}，本次未保存特征。` };
       }
       const review = await reviewCandidate(llm, profile, candidate, config.model as ModelSlotValue, controller.signal);
+      if (controller.signal.aborted || !writable()) return { ok: false, message: '本次学习已取消。' };
       if (!review || !review.approve) {
         return { ok: false, message: `独立审查未通过：${review?.reason ?? '审查输出不合法'}（fail-closed）。` };
       }
@@ -303,6 +310,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   }
 
   async function proposeFeature(featureId: string, personaId?: string): Promise<Record<string, unknown>> {
+    if (!writable()) return { ok: false, message: '人格学习已停用。' };
     const feature = features.find((item) => item.id === featureId);
     if (!feature) return { ok: false, message: '找不到该特征，可能已过期；请重新学习。' };
     try {
@@ -387,27 +395,29 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       const [sub = 'status'] = raw.split(/\s+/);
       if (sub === 'clear') {
         if (!event) return '人格学习清理需要在具体会话里执行。';
-        const scopeKey = scopeOfEvent(event);
+        const scopeKey = scopeKeyOf(event);
+        if (!scopeTarget(scopeKey)) return '请在群聊中执行。';
         const removed = clearSamples(scopeKey).removed ?? 0;
         return `已清空当前会话（${scopeKey}）的 ${removed} 条人格学习样本。`;
       }
       if (sub === 'status') {
-        const groups = new Set(samples.map((s) => s.groupId)).size;
+        const groups = new Set(samples.map((s) => s.scopeKey)).size;
         const users = new Set(samples.map((s) => s.userId)).size;
         return `人格学习样本：${samples.length} 条（${groups} 个群 / ${users} 个用户）。\n生成特征：/persona-learn run`;
       }
       if (sub !== 'run') return '用法：/persona-learn status|run|clear';
       if (!event) return '人格学习需要在具体会话里执行。';
       if (event.chatType !== 'group') return '人格学习仅采样群聊，请在群聊中执行。';
-      const result = await runLearning(scopeOfEvent(event));
+      const result = await runLearning(scopeKeyOf(event));
       return String(result.message ?? '学习完成。') + (result.ok ? `\n特征 ID：${(result.feature as { id?: string } | undefined)?.id ?? '-'}` : '');
     },
   });
 
   const clearSamples = (scopeKey?: string): Record<string, unknown> => {
+    if (!writable()) return { ok: false, message: '人格学习已停用。' };
     const before = samples.length;
     samples = scopeKey
-      ? samples.filter((sample) => (sample.scopeKey ?? `qq:group:${sample.groupId}`) !== scopeKey)
+      ? samples.filter((sample) => sample.scopeKey !== scopeKey)
       : [];
     if (scopeKey) {
       for (const key of [...seen]) {
@@ -421,6 +431,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   };
 
   const deleteFeature = (featureId: string): Record<string, unknown> => {
+    if (!writable()) return { ok: false, message: '人格学习已停用。' };
     const before = features.length;
     features = features.filter((feature) => feature.id !== featureId);
     if (features.length !== before) saveFeatures();

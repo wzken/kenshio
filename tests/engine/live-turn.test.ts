@@ -457,12 +457,11 @@ describe('LIVE v2 主线闭环', () => {
     })]);
 
     // 回复经 PlatformManager.deliver → webchat adapter → 插件会话存储
-    const sessions = await routes.get('GET /sessions')!({ query: {} }, {}) as {
-      sessions: Array<{ id: string; messages: Array<{ role: string; text: string }> }>;
+    const session = await routes.get('GET /sessions/:id/messages')!({ params: { id: 'private:web-live' } }, {}) as {
+      ok: boolean; messages: Array<{ role: string; text: string }>;
     };
-    const session = sessions.sessions.find((item) => item.id === 'private:web-live');
-    expect(session).toBeTruthy();
-    expect(session!.messages.find((msg) => msg.role === 'assistant')).toEqual(result.replies[0]);
+    expect(session.ok).toBe(true);
+    expect(session.messages.find((msg) => msg.role === 'assistant')).toEqual(result.replies[0]);
     // allowObserveMemory=true：入站与回复都落账本
     expect(atomRows(h.db, 'web:private:web-live').map((atom) => atom.content)).toEqual(['网页上问一句', '收到啦']);
 

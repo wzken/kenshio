@@ -16,10 +16,15 @@ import {
   type UnifiedMessageEvent,
 } from '../../src/contracts.ts';
 import * as pipelinePlugin from '../../src/engine/pipeline.ts';
+import { turnPersonaContexts } from '../../src/engine/persona-resolve.ts';
 import { runReasonLoop } from '../../src/engine/reason-loop.ts';
 import * as storageSqlitePlugin from '../../src/plugins/storage-sqlite/index.ts';
 import type { StorageSqliteService } from '../../src/plugins/storage-sqlite/index.ts';
 import * as extKb from '../../plugins/ext-knowledge-base.ts';
+import * as cron from '../../plugins/ext-cron/index.ts';
+import * as research from '../../plugins/ext-research/index.ts';
+import * as observability from '../../plugins/ext-observability.ts';
+import { mountPackage } from '../../src/sdk.ts';
 import { forallAsync } from '../helpers/property.ts';
 
 function toyEmbed(text: string, dim: number): Float32Array {
@@ -192,6 +197,196 @@ describe('ext-knowledge-base plugin', () => {
   }
 
 
+  it('pre-filters KNN by scope and requested base before top K; unrelated questions do not get citations', async () => {
+    const { routes, storage } = await setupEnv({ pluginConfig: { chunkSize: 20, chunkOverlap: 0 } });
+    if (!storage.vecAvailable) return;
+    const create = routes.get('POST /bases')!;
+    const upload = routes.get('POST /upload')!;
+    const search = routes.get('POST /search')!;
+    const big = await create({ body: { name: '其他实例', visibility: 'group_shared', scopeKey: 'qq:group:55' } }, {});
+    const largeDoc = await upload({ body: { baseId: big.id,
+      content: Array.from({ length: 128 }, (_, n) => `部署专用${String(n).padStart(4, '0')}版本记录资料。`).join('\n') } }, {});
+    expect(largeDoc.embeddedCount).toBeGreaterThan(64);
+    const small = await create({ body: { name: '小库', visibility: 'public' } }, {});
+    const manual = await upload({ body: { baseId: small.id, content: 'Nginx 审批' } }, {});
+    // 128 条更近的向量无论是无权访问，还是有权但在选择之外，都不能挤掉零词面交集的答案。
+    for (const filter of [{ scopeKey: 'qq-work:group:55' }, { scopeKey: 'qq:group:55', baseId: small.id }]) {
+      const result = await search({ body: { query: '端口', topK: 1, ...filter } }, {});
+      expect(result.usedVector).toBe(true);
+      expect(result.hits).toMatchObject([{ docId: manual.docId, chunkIndex: 1 }]);
+    }
+    expect((await search({ body: { query: '密码', scopeKey: 'global' } }, {})).hits).toEqual([]);
+  });
+
+  it('intersects bot, trusted turn persona, persona selection and privacy for both tool and auto slot', async () => {
+    const { ctx, routes, embedCalls } = await setupEnv({ pluginConfig: { injectMode: 'auto_slot' } });
+    let ids: number[] | undefined;
+    const persona = () => ({ id: 'ops', name: 'Ops', preferences: { knowledgeBaseIds: ids } });
+    ctx.provide('cognitive', { personas: { list: () => [persona()], get: (id: string) => id === 'ops' ? persona() : undefined } } as never);
+    const create = routes.get('POST /bases')!;
+    const scopeKey = 'qq-work:group:101';
+    const bound = await create({ body: { name: '工作', scopeKey, visibility: 'group_shared', botId: 'onebot-work', personaId: 'ops' } }, {});
+    const shared = await create({ body: { name: '公共', visibility: 'public' } }, {});
+    const other = await create({ body: { name: '不同机器人', visibility: 'public', botId: 'onebot' } }, {});
+    for (const base of [bound, shared, other]) {
+      await routes.get('POST /upload')!({ body: { baseId: base.id, content: `${base.base.name} 专属部署指南` } }, {});
+    }
+    const event: UnifiedMessageEvent = { ...makeEvent({ chatType: 'group', groupId: '101', senderId: 'bob', text: '部署指南' }),
+      platform: 'onebot-work', scopeKey, sessionId: scopeKey };
+    const run = () => ctx.pipeline.invokeTool('search_knowledge_base', { query: event.text, personaId: 'ops', botId: 'onebot' }, event);
+    expect(String(await run())).not.toContain('工作');
+    turnPersonaContexts.set(event, { personaId: 'ops', memoryMode: 'shared' });
+    expect(String(await run())).toContain('公共');
+    expect(String(await run())).not.toContain('不同机器人');
+    ids = [bound.id];
+    const list = await routes.get('GET /docs')!({ query: { baseId: String(bound.id) } }, {});
+    const preview = (personaId: string) => routes.get('GET /docs/:id/chunks')!({
+      params: { id: String(list.docs[0].id) }, query: { scopeKey, personaId },
+    }, {});
+    await expect(preview('')).rejects.toThrow(/无权/);
+    expect((await preview('ops')).chunks).toHaveLength(1);
+    const req: PipelineRequest = { event, decision: { decidedBy: {} }, contextSlots: {}, tools: [], history: [] };
+    const inject = async () => {
+      req.contextSlots = {};
+      await Promise.all(ctx.events.dispatch('parallel', ['bot/prepare-context', req]).map(fn => fn(req)));
+      return req.contextSlots['ext-knowledge-base'];
+    };
+    for (const result of [String(await run()), await inject()]) {
+      expect(result).toContain('工作 专属部署指南');
+      expect(result).not.toContain('公共');
+    }
+    event.scopeKey = 'qq-work:group:102';
+    expect(await inject()).toBeUndefined();
+    event.scopeKey = scopeKey;
+    ids = [];
+    embedCalls.length = 0;
+    await expect(preview('ops')).rejects.toThrow(/无权/);
+    expect(await inject()).toBeUndefined();
+    expect(String(await run())).toContain('未找到');
+    expect(embedCalls).toHaveLength(0);
+    await expect(create({ body: { name: '错误绑定', scopeKey, visibility: 'group_shared', botId: 'onebot' } }, {})).rejects.toThrow(/实例/);
+  });
+
+  it('does not return a result after revocation during remote reranking', async () => {
+    const { routes, storage } = await setupEnv({ pluginConfig: { rerankBaseUrl: 'https://rank.example.com/v1/rerank', rerankApiKey: 'test' } });
+    const base = await routes.get('POST /bases')!({ body: { name: '缩权测试' } }, {});
+    await routes.get('POST /upload')!({ body: { baseId: base.id, content: '部署规则' } }, {});
+    await routes.get('POST /upload')!({ body: { baseId: base.id, content: '部署规则 2' } }, {});
+    const fetch = vi.fn(async () => {
+      storage.db.prepare('UPDATE kb_bases SET bot_id=? WHERE id=?').run('telegram-work', base.id);
+      return Response.json({ results: [{ index: 0, relevance_score: 0.9 }, { index: 1, relevance_score: 0.7 }] });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const result = await routes.get('POST /search')!({ body: { query: '部署规则', scopeKey: 'qq:group:101' } }, {});
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(result.hits).toEqual([]);
+  });
+
+  it('reopens a shared database with current package schemas and keeps the indexed knowledge document', async () => {
+    const { ctx, fiber, routes, storage, embedCalls } = await setupEnv();
+    const { id: baseId } = await routes.get('POST /bases')!({ body: { name: '共享资料' } }, {});
+    const { docId } = await routes.get('POST /upload')!({ body: { baseId, content: '共享部署规则' } }, {});
+    const { dataDir } = storage;
+    await fiber.dispose();
+    embedCalls.length = 0;
+    for (const members of [[extKb], [cron, research], [observability]]) {
+      await ctx.plugin({ name: `suite-${members[0]!.packageId}`, apply: child => mountPackage(child, members, { __dataDir: dataDir }) });
+    }
+    expect(embedCalls).toHaveLength(0);
+    const snapshot = (db: typeof storage.db) => ({
+      tables: db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' ORDER BY name").all(),
+      chunks: db.prepare('SELECT * FROM kb_chunks WHERE doc_id=?').all(docId),
+      fts: db.prepare('SELECT rowid, content_seg FROM fts_kb').all(),
+    });
+    const before = snapshot(storage.db);
+    expect(before.chunks).toHaveLength(1);
+    expect(before.fts).toHaveLength(1);
+    await ctx.root.fiber.dispose();
+    const next = new Context();
+    cleanups.push(() => next.root.fiber.dispose());
+    await next.plugin(storageSqlitePlugin, { dataDir, dbPath: path.join(dataDir, 'memory.db') });
+    expect(snapshot(next.storage.db)).toEqual(before);
+    expect([extKb, cron, observability].map(mod => next.storage.getMeta(`schema_ver:${mod.name}`))).toEqual(['4', '2', '7']);
+  });
+
+  it('rejects a v3 database without changing its schema, chunk IDs, scope, content or embeddings', async () => {
+    const { ctx, fiber, routes, storage, embedCalls } = await setupEnv();
+    const scopeKey = 'telegram-work:group:101';
+    const { id: baseId } = await routes.get('POST /bases')!({ body: { name: '旧库', scopeKey, visibility: 'group_shared' } }, {});
+    const { docId } = await routes.get('POST /upload')!({ body: { baseId, content: '旧文档部署规则' } }, {});
+    const old = storage.db.prepare('SELECT id FROM kb_chunks WHERE doc_id=?').get(docId) as {id: number};
+    expect(storage.getMeta(`schema_ver:${extKb.name}`)).toBe('4');
+    const search = routes.get('POST /search')!;
+    const result = await search({ body: { scopeKey, query: '部署规则' } }, {});
+    expect(result.hits).toMatchObject([{ id: old.id, scopeKey, docId, revision: 1, chunkIndex: 1, page: undefined }]);
+    expect((await search({ body: { scopeKey: 'telegram:group:101', query: '部署规则' } }, {})).hits).toEqual([]);
+    await fiber.dispose();
+    storage.db.exec(`DROP INDEX idx_kb_chunks_doc; DROP INDEX idx_kb_chunks_base; DROP INDEX idx_kb_docs_hash;
+      ALTER TABLE kb_chunks DROP COLUMN chunk_index; ALTER TABLE kb_chunks DROP COLUMN page_number;
+      ALTER TABLE kb_docs DROP COLUMN revision; ALTER TABLE kb_docs DROP COLUMN updated_at;
+      ALTER TABLE kb_bases DROP COLUMN bot_id; ALTER TABLE kb_bases DROP COLUMN persona_id;`);
+    storage.setMeta(`schema_ver:${extKb.name}`, '3');
+    const snapshot = () => ({
+      schema: storage.db.prepare('SELECT name, sql FROM sqlite_master ORDER BY name').all(),
+      bases: storage.db.prepare('SELECT * FROM kb_bases').all(),
+      docs: storage.db.prepare('SELECT * FROM kb_docs').all(),
+      chunks: storage.db.prepare('SELECT * FROM kb_chunks').all(),
+      fts: storage.db.prepare('SELECT rowid, content_seg FROM fts_kb').all(),
+    });
+    const before = snapshot();
+    embedCalls.length = 0;
+    await expect(ctx.plugin({ name: extKb.name, inject: extKb.inject.required, apply: extKb.apply }, {})).rejects.toThrow(/ext-knowledge-base/);
+    expect(storage.getMeta(`schema_ver:${extKb.name}`)).toBe('3');
+    expect(snapshot()).toEqual(before);
+    expect(embedCalls).toHaveLength(0);
+  });
+
+  it('updates a specific revision atomically, reuses moved chunks, removes stale FTS/vector rows and rejects stale writers', async () => {
+    const { routes, embedCalls, storage } = await setupEnv({ pluginConfig: { chunkSize: 16, chunkOverlap: 0 } });
+    const base = await routes.get('POST /bases')!({ body: { name: '资料' } }, {});
+    const upload = routes.get('POST /upload')!;
+    const old = await upload({ body: { baseId: base.id, content: 'Alpha1234567\nBravo1234567\nCharlie12345' } }, {});
+    const read = async () => (await routes.get('GET /docs/:id/chunks')!({ params: { id: String(old.docId) }, query: { scopeKey: 'global' } }, {})).chunks as
+      Array<{ id: number; content: string }>;
+    const before = await read();
+    embedCalls.length = 0;
+    const body = { baseId: base.id, docId: old.docId, expectedRevision: old.revision, content: 'Charlie12345\nDelta1234567\nAlpha1234567' };
+    const updated = await upload({ body }, {});
+    expect(updated).toMatchObject({ docId: old.docId, revision: 2, reusedCount: 2, removedCount: 1, chunkCount: 3 });
+    const after = await read();
+    expect(after.map(chunk => chunk.id)).toEqual([before[2].id, expect.any(Number), before[0].id]);
+    if (storage.vecAvailable) {
+      expect(embedCalls.flatMap(call => call.texts)).toEqual(['Delta1234567']);
+      expect(storage.db.prepare('SELECT rowid FROM vec_kb WHERE rowid=CAST(? AS INTEGER)').get(before[1].id)).toBeUndefined();
+    }
+    expect(storage.db.prepare('SELECT rowid FROM fts_kb WHERE rowid=?').get(before[1].id)).toBeUndefined();
+    await expect(upload({ body }, {})).rejects.toThrow(/已变更/);
+    embedCalls.length = 0;
+    expect(await upload({ body: { ...body, expectedRevision: 2 } }, {})).toMatchObject({ revision: 2, reusedCount: 3 });
+    expect(embedCalls).toHaveLength(0);
+    await upload({ body: { baseId: base.id, content: 'duplicate' } }, {});
+    await expect(upload({ body: { ...body, content: 'duplicate', expectedRevision: 2 } }, {})).rejects.toThrow(/完全相同/);
+    expect(await read()).toEqual(after);
+    expect(storage.db.prepare('SELECT revision FROM kb_docs WHERE id=?').get(old.docId)).toEqual({ revision: 2 });
+  });
+
+  it('records real PDF pages including empty pages, keeps research provenance, and never trusts client page numbers', async () => {
+    vi.stubEnv('KENSHIO_SANDBOX_URL', undefined);
+    vi.stubEnv('KENSHIO_SANDBOX_TOKEN', undefined);
+    const execute = vi.fn<LocalSandboxService['execute']>().mockResolvedValue({ ok: true, exitCode: 0, timedOut: false,
+      stdout: 'KB_PAGES:["目录","","部署指南"]', stderr: '', changedFiles: [] });
+    const { routes } = await setupEnv({ disableVec: true, localSandbox: { available: async () => true, execute } });
+    const { id: baseId } = await routes.get('POST /bases')!({ body: { name: '参考资料' } }, {});
+    const upload = routes.get('POST /upload')!;
+    await upload({ body: { baseId, filename: '说明.pdf', dataBase64: Buffer.from('%PDF example').toString('base64') } }, {});
+    const sourceUrl = 'https://example.org/manual';
+    await upload({ body: { baseId, sourceUrl, filename: 'research.md', content: '部署指南：补充示例', page: 99 } }, {});
+    const { hits } = await routes.get('POST /search')!({ body: { scopeKey: 'global', query: '部署指南' } }, {});
+    expect(hits).toEqual(expect.arrayContaining([expect.objectContaining({ source: '说明.pdf', page: 3, chunkIndex: 2 }),
+      expect.objectContaining({ source: sourceUrl, page: undefined, chunkIndex: 1 })]));
+    await expect(upload({ body: { baseId, sourceUrl: 'file:///local', content: '错误来源' } }, {})).rejects.toThrow(/来源/);
+  });
+
   it('sanitizes internal route failures while keeping validation errors explicit', async () => {
     const { routes, storage } = await setupEnv();
     const originalPrepare = storage.db.prepare.bind(storage.db);
@@ -209,7 +404,7 @@ describe('ext-knowledge-base plugin', () => {
   });
   it('satisfies metadata and unloads with zero residuals (no line cap)', async () => {
     expect(extKb.name).toBe('ext-knowledge-base');
-    expect(extKb.inject).toEqual({ required: ['pipeline', 'webui', 'llm', 'storage'], optional: ['localSandbox'] });
+    expect(extKb.inject).toEqual({ required: ['pipeline', 'webui', 'llm', 'storage'], optional: ['localSandbox', 'cognitive'] });
     expect(Object.keys(extKb.schema.fields)).toEqual([
       'chunkSize',
       'chunkOverlap',

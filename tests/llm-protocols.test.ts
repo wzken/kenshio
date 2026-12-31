@@ -62,7 +62,10 @@ describe('llm-router multi-protocol drivers (gemini, anthropic, ollama, embed_vi
     const validPng = path.join(mediaDir, 'cat.png');
     fs.writeFileSync(validPng, PNG_BYTES);
     const secretFile = path.join(dataDir, 'endpoints.json');
-    fs.writeFileSync(secretFile, JSON.stringify({ apiKey: 'SUPER_SECRET_TOKEN' }), 'utf8');
+    fs.writeFileSync(secretFile, JSON.stringify({
+      schemaVersion: 3, roles: {}, embedProfiles: {}, overrides: {}, ignoredUids: [],
+      endpoints: [{ id: 'secret', protocol: 'openai', baseUrl: 'https://example.test', apiKey: 'SUPER_SECRET_TOKEN' }],
+    }), 'utf8');
     return { dataDir, mediaDir, validPng, secretFile };
   }
 
@@ -650,8 +653,8 @@ describe('llm-router multi-protocol drivers (gemini, anthropic, ollama, embed_vi
       endpointsConfig: {
         endpoints: [{ id: 'oai', protocol: 'openai', baseUrl: 'https://oai.local/v1', apiKey: 'k' }],
         roles: { chat: { primary: 'oai/no-tools-model' } },
+        overrides: { 'oai/no-tools-model': { capabilities: { tools: false } } },
       },
-      overrides: { 'oai/no-tools-model': { capabilities: { tools: false } } },
     });
     cleanups.push(() => ctx.root.fiber.dispose());
 

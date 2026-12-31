@@ -32,7 +32,6 @@ describe('ext-maintenance plugin', () => {
   let rootDir: string;
   let dataDir: string;
   let routes: Map<string, (req: any, res: any) => any>;
-  let authHooks: ((req: any) => Promise<boolean>)[];
   let pages: any[];
   let disposers: (() => void)[];
   let pragmaCalls: string[];
@@ -41,13 +40,13 @@ describe('ext-maintenance plugin', () => {
 
   beforeEach(() => {
     rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-maint-test-'));
+    fs.writeFileSync(path.join(rootDir, 'package.json'), JSON.stringify({ version: '2.4.0' }));
     dataDir = path.join(rootDir, 'data');
     fs.mkdirSync(path.join(dataDir, 'plugin-data'), { recursive: true });
     fs.mkdirSync(path.join(dataDir, 'cache'), { recursive: true });
     fs.mkdirSync(path.join(rootDir, 'core'), { recursive: true });
 
     routes = new Map();
-    authHooks = [];
     pages = [];
     disposers = [];
     pragmaCalls = [];
@@ -118,7 +117,9 @@ describe('ext-maintenance plugin', () => {
           };
         },
       },
+      get(key: string) { return ctx[key]; },
       webui: {
+        totpState: new TotpStateStore(path.join(pluginDir, 'security-totp.json')),
         registerPage(page: any) {
           pages.push(page);
           return () => {};
@@ -128,10 +129,6 @@ describe('ext-maintenance plugin', () => {
           return () => {};
         },
         registerAction: () => () => {},
-        registerAuthHook(fn: (req: any) => Promise<boolean>) {
-          authHooks.push(fn);
-          return () => {};
-        },
       },
       lifecycle: {
         safeMode: false,
@@ -194,21 +191,23 @@ describe('ext-maintenance plugin', () => {
       const tracesRemoved = target === 'traces' || target === 'all';
       expect(result).toMatchObject({
         ok: true,
-        reclaimedBytes: Number(cacheRemoved) * 5 + Number(logsRemoved) * 20,
+        reclaimedBytes: Number(cacheRemoved) * 5 + Number(logsRemoved) * 10,
         details: {
           cache: { removedFiles: Number(cacheRemoved) },
-          logs: { removedFiles: Number(logsRemoved) * 4, retentionDays: 14 },
+          logs: { removedFiles: Number(logsRemoved) * 2, retentionDays: 14 },
           traces: { removedRows: Number(tracesRemoved), retentionDays: 30, batchLimit: 1000 },
         },
       });
       expect(fs.existsSync(cacheFile)).toBe(!cacheRemoved);
-      for (const expired of [expiredLog, expiredJsonl, expiredRotatedJsonl, expiredRotatedLegacy]) {
+      for (const expired of [expiredJsonl, expiredRotatedJsonl]) {
         expect(fs.existsSync(expired)).toBe(!logsRemoved);
       }
       for (const preserved of [
         recentCache,
         uploads,
         backupScratch,
+        expiredLog,
+        expiredRotatedLegacy,
         recentLog,
         activeLog,
         activeJsonl,
@@ -429,24 +428,18 @@ describe('ext-maintenance plugin', () => {
     expect(fullJson).not.toContain('BootWebhookSecret555');
   });
 
-  it('sets up, verifies, enforces via registerAuthHook, and disables TOTP 2FA', async () => {
+  it('sets up, verifies, enforces via shared WebUI state, and disables TOTP 2FA', async () => {
     const ctx = createMockCtx();
     const config = { enableTotp: false, autoBackupCron: '', maxBackupKeep: 7 };
     extMaintenance.apply(ctx, config);
 
-    const authHook = async (req: any) => {
-      const raw = req?.body?.totpCode ?? req?.body?.code ?? req?.headers?.['x-totp'] ?? req?.headers?.['X-TOTP'];
-      const code = Array.isArray(raw) ? raw[0] : raw;
-      const recovery = req?.body?.recoveryCode ?? req?.body?.recovery_code ?? req?.body?.backupCode
-        ?? (typeof code === 'string' && !/^\d{6}$/.test(code.trim()) ? code : undefined);
-      const store = new TotpStateStore(path.join(dataDir, 'plugin-data', 'ext-maintenance', 'security-totp.json'));
-      return store.enabled ? store.verifyCodeOrConsumeRecovery(code, recovery) : true;
-    };
+    const store: TotpStateStore = ctx.webui.totpState;
+    const authenticate = (code?: string) => !store.enabled || store.verifyCodeOrConsumeRecovery(code);
     const setupRoute = routes.get('POST /totp/setup')!;
     const verifyRoute = routes.get('POST /totp/verify')!;
 
-    // Before enabling 2FA, authHook passes freely
-    expect(await authHook({ body: {}, headers: {} })).toBe(true);
+    // Before enabling 2FA, authentication passes freely
+    expect(authenticate()).toBe(true);
 
     // Setup TOTP
     const setupRes = setupRoute({ body: {} }, {});
@@ -467,18 +460,18 @@ describe('ext-maintenance plugin', () => {
     expect(okVerify).toMatchObject({ ok: true, enabled: true });
     expect(okVerify.recoveryCodes).toHaveLength(8);
 
-    // Now authHook blocks missing or invalid TOTP code
-    expect(await authHook({ body: {}, headers: {} })).toBe(false);
-    expect(await authHook({ body: { totpCode: 'invalid' }, headers: {} })).toBe(false);
+    // Now authentication blocks missing or invalid TOTP code
+    expect(authenticate()).toBe(false);
+    expect(authenticate('invalid')).toBe(false);
 
     // The login check accepts the current step only once, regardless of the input field.
-    expect(await authHook({ body: { totpCode: validCode }, headers: {} })).toBe(true);
-    expect(await authHook({ body: {}, headers: { 'x-totp': validCode } })).toBe(false);
+    expect(authenticate(validCode)).toBe(true);
+    expect(authenticate(validCode)).toBe(false);
 
     // Disable 2FA with valid code
     const disableRes = verifyRoute({ body: { code: validCode, action: 'disable' } }, {});
     expect(disableRes).toMatchObject({ ok: true, enabled: false });
-    expect(await authHook({ body: {}, headers: {} })).toBe(true);
+    expect(authenticate()).toBe(true);
   });
 
   it('keeps the process alive when the scheduled auto-backup rejects', async () => {
@@ -639,8 +632,23 @@ describe('ext-maintenance v2.1.4: single-flight / verify / delete / integrity / 
     release();
     const done = await first;
     expect(done.ok).toBe(true);
-    const files = fs.readdirSync(path.join(pluginDir, 'backups'));
+    const files = fs.readdirSync(path.join(pluginDir, 'backups', '2.4.0'));
     expect(files.filter((name) => name.includes('.tmp-'))).toEqual([]);
+  });
+
+  it('keeps old archives and their index untouched across slot rotation', async () => {
+    extMaintenance.apply(createMockCtx(), { maxBackupKeep: 1 });
+    const dir = path.join(dataDir, 'plugin-data', 'ext-maintenance', 'backups');
+    const old = ['manifest.json', 'backup-slot-0.tar.gz', 'backup-slot-99.tar.gz'];
+    for (const file of old) fs.writeFileSync(path.join(dir, file), 'untouched');
+    const backup = routes.get('POST /backup')!;
+    expect(await backup({ body: {} }, {})).toMatchObject({ ok: true });
+    expect(await backup({ body: {} }, {})).toMatchObject({ ok: true });
+    for (const file of old) expect(fs.readFileSync(path.join(dir, file), 'utf8')).toBe('untouched');
+    const index = path.join(dir, '2.4.0', 'manifest.json');
+    fs.writeFileSync(index, '{"items":[{}]}');
+    expect(await backup({ body: {} }, {})).toMatchObject({ ok: false });
+    expect(fs.readFileSync(index, 'utf8')).toBe('{"items":[{}]}');
   });
 
   it('MAINT-V214-02: verifies, deletes, and cleans stale slot files', async () => {
@@ -667,14 +675,14 @@ describe('ext-maintenance v2.1.4: single-flight / verify / delete / integrity / 
     // 调小 maxKeep 后，下一次备份应清掉不再被引用的 slot 文件。
     config.maxBackupKeep = 1;
     await postBackup({ body: {} }, {});
-    expect(fs.existsSync(path.join(dataDir, 'plugin-data', 'ext-maintenance', 'backups', 'backup-slot-1.tar.gz'))).toBe(false);
+    expect(fs.existsSync(path.join(dataDir, 'plugin-data', 'ext-maintenance', 'backups', '2.4.0', 'backup-slot-1.tar.gz'))).toBe(false);
     const list = getBackups({}, {});
     expect(list.backups).toHaveLength(1);
 
     const del = routes.get('DELETE /backups/:file')!;
     const removed = del({ params: { file: 'backup-slot-0.tar.gz' } }, {});
     expect(removed.ok).toBe(true);
-    expect(fs.existsSync(path.join(dataDir, 'plugin-data', 'ext-maintenance', 'backups', 'backup-slot-0.tar.gz'))).toBe(false);
+    expect(fs.existsSync(path.join(dataDir, 'plugin-data', 'ext-maintenance', 'backups', '2.4.0', 'backup-slot-0.tar.gz'))).toBe(false);
     expect(getBackups({}, {}).backups).toHaveLength(0);
   });
 

@@ -1,3 +1,4 @@
+import { definePlugin } from '#kenshio/sdk';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -12,8 +13,7 @@ import {
   type WebuiService,
 } from '#kenshio/sdk';
 
-export const name = 'ext-qq-notify';
-export const inject: string[] = ['pipeline'];
+export const { name, inject, apply, packageId } = definePlugin('ext-qq-notify', ['pipeline'], setup);
 
 export const schema: PluginConfigSchema = {
   title: 'QQ 申请 / 邀请管理员通知',
@@ -74,6 +74,89 @@ function requestActor(req: WebuiRequest): { id: string; source: 'webui'; authent
   return { id: `webui:session#${digest}`, source: 'webui', authenticated: true };
 }
 
+function requestKey(platform: string, kind: string, reference: string): string {
+  // Keep existing default-account WebUI links valid.
+  return `${platform === 'onebot' ? '' : `${platform}:`}${kind}:${reference}`;
+}
+
+function isQQSource(ctx: Context, platformId: string): boolean {
+  if (platformId === 'onebot' || platformId === 'milky' || platformId === 'qq') return true;
+  const instance = /^onebot-([a-z][a-z0-9_]{0,23})$/.exec(platformId)?.[1];
+  return Boolean(instance && ctx.get('platform')?.listAdapters().some((adapter) =>
+    adapter.id === platformId && adapter.network === `qq-${instance}`));
+}
+
+// Only these parameter-free reads may reach OneBot from the diagnostics page.
+const READS = ['get_version_info', 'get_login_info', 'get_status', 'can_send_image', 'can_send_record'] as const;
+type ReadAction = typeof READS[number];
+type ReadResult = { data: Record<string, unknown>; issue?: 'timeout' | 'disconnected' | 'failed' | 'unavailable' | 'disabled' | 'unsupported' };
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function reported(value: unknown) {
+  return typeof value === 'string' ? value.trim().slice(0, 80) || null : null;
+}
+
+async function inspectQQ(ctx: Context, signal: AbortSignal) {
+  const platform = ctx.get('platform');
+  const fleet = ctx.get('adapterLifecycle')?.connections?.() ?? [];
+  const isOneBot = (id: string) => /^onebot(?:-[a-z][a-z0-9_]{0,23})?$/.test(id);
+  const adapters = new Map(platform?.listAdapters().filter(({ id, network }) =>
+    isOneBot(id) && network === `qq${id.slice('onebot'.length)}`).map(adapter => [adapter.id, adapter]));
+  const connections = new Map(fleet.filter(item => isOneBot(item.adapter)).map(item => [item.adapter, item]));
+  const ids = new Set([...connections.keys(), ...adapters.keys()]);
+  const tools = ctx.pipeline.listTools().filter(tool => tool.plugin === 'ext-qq-actions');
+  const actions = new Set<string>();
+  for (const { spec } of tools) {
+    const values = record(record(spec.parameters.properties).action).enum;
+    if (Array.isArray(values)) for (const value of values) if (typeof value === 'string') actions.add(value);
+  }
+
+  const instances = await Promise.all([...ids].map(async id => {
+    const connection = connections.get(id);
+    const adapter = adapters.get(id);
+    const state = connection?.state ?? 'unknown';
+    const probe = async (action: ReadAction): Promise<ReadResult> => {
+      if (!platform || !adapter || (state !== 'connected' && state !== 'unknown') ||
+          !adapter.capabilities.actions.includes(action)) return { data: {}, issue: 'unavailable' };
+      try {
+        // The native adapter only resolves successful envelopes, returning their data field.
+        const data = record(await platform.callRawAction(id, action, {}, { timeoutMs: 2500, signal }));
+        if (data.status === 'failed' || data.ok === false || (data.retcode !== undefined && data.retcode !== 0)) {
+          return { data: {}, issue: 'failed' };
+        }
+        return { data };
+      } catch (err) {
+        const code = record(err).code;
+        if (code === 'ACTION_DISABLED') return { data: {}, issue: 'disabled' };
+        if (code === 'ACTION_UNSUPPORTED') return { data: {}, issue: 'unsupported' };
+        if (code === 'ACTION_TIMEOUT') return { data: {}, issue: 'timeout' };
+        if (code === 'ADAPTER_DISCONNECTED' || code === 'ADAPTER_UNKNOWN') return { data: {}, issue: 'disconnected' };
+        return { data: {}, issue: 'failed' };
+      }
+    };
+    const results = await Promise.all(READS.map(probe));
+    const [version, login, status, image, voice] = results.map(result => result.data);
+    const account = login.user_id;
+    const userId = (typeof account === 'string' || Number.isSafeInteger(account)) && /^[1-9]\d{0,19}$/.test(String(account))
+      ? String(account) : null;
+    const bool = (value: unknown) => typeof value === 'boolean' ? value : null;
+    const disconnected = results.some(result => result.issue === 'disconnected');
+    return {
+      id, name: connection?.name ?? id, state: disconnected ? 'disconnected' : state,
+      registered: Boolean(adapter), accessible: !disconnected && results.some(result => Object.keys(result.data).length > 0),
+      appName: reported(version.app_name), appVersion: reported(version.app_version),
+      protocol: reported(version.protocol_version), userId, online: bool(status.online), good: bool(status.good),
+      image: bool(image.yes), voice: bool(voice.yes),
+      issues: results.flatMap((result, i) => result.issue ? [{ action: READS[i], reason: result.issue }] : []),
+    };
+  }));
+  return { ok: true, platformAvailable: Boolean(platform), checkedAt: Date.now(), instances,
+    tools: tools.length, actions: actions.size };
+}
+
 interface RequestItem {
   id: string;
   /** 短数字 id：只用于模型可读列表，避免把长 flag 暴露给上下文。 */
@@ -95,7 +178,7 @@ interface RequestItem {
   rejectReason?: string;
 }
 
-export function apply(ctx: Context, config: NotifyConfig = {}): void {
+function setup(ctx: Context, config: NotifyConfig = {}): void {
   if (config.enabled === false) return;
   const kinds = new Set((Array.isArray(config.notifyKinds) ? config.notifyKinds : ['friend_request', 'group_request']).map(String));
   const template = typeof config.notifyMessage === 'string' && config.notifyMessage.trim()
@@ -123,7 +206,7 @@ export function apply(ctx: Context, config: NotifyConfig = {}): void {
     } catch { /* 通知不因落盘失败中断 */ }
   };
   const saveRequest = (item: RequestItem): void => {
-    const list = loadRequests().filter((r) => !(r.kind === item.kind && r.flag === item.flag));
+    const list = loadRequests().filter((r) => !(r.platform === item.platform && r.kind === item.kind && r.flag === item.flag));
     if (!Number.isInteger(item.requestId) || (item.requestId ?? 0) <= 0) item.requestId = requestSeq++;
     list.push(item);
     saveRequests(list);
@@ -136,7 +219,7 @@ export function apply(ctx: Context, config: NotifyConfig = {}): void {
       requestSeq = (item.requestId ?? 0) + 1;
     }
     if (item.status !== 'pending') continue;
-    seen.set(`${item.kind}:${item.messageId || item.flag || item.userId || ''}`, item.at || Date.now());
+    seen.set(requestKey(item.platform, item.kind, item.messageId || item.flag || item.userId || ''), item.at || Date.now());
   }
   let backfilledRequestIds = false;
   for (const item of initialRequests) {
@@ -151,21 +234,24 @@ export function apply(ctx: Context, config: NotifyConfig = {}): void {
     try {
       const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'admins.json'), 'utf8')) as unknown;
       if (!Array.isArray(raw)) return uids;
+      const auth = ctx.get('auth');
       for (const item of raw as unknown[]) {
         if (!item || typeof item !== 'object') continue;
         const entry = item as Record<string, unknown>;
         if (entry.platform === platformId && typeof entry.uid === 'string' && entry.uid.length > 0) {
-          uids.add(entry.uid);
+          if (auth ? auth.isAdmin({ platform: platformId, senderId: entry.uid }) : !platformId.startsWith('onebot-')) {
+            uids.add(entry.uid);
+          }
         }
       }
-    } catch { /* 无法读取白名单时不通知 */ }
+    } catch { uids.clear(); }
     return uids;
   };
 
   ctx.on('bot/platform-event', (ev: PlatformNoticeEvent) => {
-    if (!ev || !kinds.has(ev.kind)) return;
+    if (!ev || !kinds.has(ev.kind) || !isQQSource(ctx, ev.platform)) return;
     const raw = (ev.raw ?? {}) as Record<string, unknown>;
-    const key = `${ev.kind}:${ev.messageId ?? raw.flag ?? ev.userId ?? ''}`;
+    const key = requestKey(ev.platform, ev.kind, String(ev.messageId ?? raw.flag ?? ev.userId ?? ''));
     const now = Date.now();
     for (const [k, ts] of seen) if (now - ts > TTL) seen.delete(k);
     if (seen.has(key)) return;
@@ -231,7 +317,8 @@ export function apply(ctx: Context, config: NotifyConfig = {}): void {
       try {
         const platform = ctx.get('platform') as PlatformManager | undefined;
         if (!platform) return { ok: false, error: '平台枢纽未装配，无法处理申请。' };
-        const result = await platform.callRawAction(item.platform || 'onebot', action, params, { timeoutMs: 8000 });
+        if (!isQQSource(ctx, item.platform)) return { ok: false, error: '原 QQ 适配器不可用，申请未处理。' };
+        const result = await platform.callRawAction(item.platform, action, params, { timeoutMs: 8000 });
         const failed = platformFailed(result);
         if (failed) return { ok: false, error: `${failed}；申请未标记已处理，请稍后重试。` };
         const list = loadRequests();
@@ -260,9 +347,9 @@ export function apply(ctx: Context, config: NotifyConfig = {}): void {
     triggers: ['申请', '加群', '好友申请', '入群申请', '验证消息'],
     description: '查看最近好友/入群申请（只读；审批请到控制台「QQ 社交与感知」）',
     parameters: { type: 'object', properties: { input: { type: 'string' } } },
-    async execute(args: Record<string, unknown>) {
+    async execute(args: Record<string, unknown>, { event }) {
       const sub = String(args?.input ?? 'list').trim().split(/\s+/)[0] || 'list';
-      const list = loadRequests();
+      const list = loadRequests().filter((item) => item.platform === (event?.platform ?? 'onebot'));
       if (sub === 'clear') return '申请列表为只读；如需清理请到「QQ 社交与感知」控制台。';
       if (sub !== 'list') return '用法：/qq-requests list';
       if (list.length === 0) return '最近没有好友/入群申请。';
@@ -279,7 +366,7 @@ export function apply(ctx: Context, config: NotifyConfig = {}): void {
     title: 'QQ 社交与感知',
     group: 'extension',
     icon: '🤝',
-    tooltip: '好友/加群申请审批与 QQ 事件感知时间线',
+    tooltip: 'OneBot 能力检测、申请审批与 QQ 事件感知时间线',
     view: 'qq-social',
   });
   const route = (method: string, subPath: string, handler: (req: WebuiRequest) => unknown): void => {
@@ -297,6 +384,13 @@ export function apply(ctx: Context, config: NotifyConfig = {}): void {
       }
     });
   };
+  const lifetime = new AbortController();
+  ctx.effect(() => () => lifetime.abort());
+  let checking: ReturnType<typeof inspectQQ> | undefined;
+  route('GET', '/diagnostics', () => {
+    checking ??= inspectQQ(ctx, lifetime.signal).finally(() => { checking = undefined; });
+    return checking;
+  });
   route('GET', '/requests', () => {
     const list = loadRequests().sort((a, b) => b.at - a.at);
     return { ok: true, requests: list };

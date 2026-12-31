@@ -271,6 +271,75 @@ describe('ext-research tools + routing', () => {
   });
 });
 
+describe('ext-research Studio reports', () => {
+  const id = 'a'.repeat(32);
+  const body = { id, question: '公开问题' };
+
+  it('uses two successful engines within the cap, persists only console reports and masks chat logs', async () => {
+    const { tool, routes } = await boot({ config: { maxQueries: 2, maxPages: 1 } });
+    const event: UnifiedMessageEvent = { ...makeEvent(), chatType: 'private', sessionId: 'private:u1' };
+    await tool('deep_research')!.execute({ question: '私人问题' }, { event, signal: new AbortController().signal });
+    expect(routes.get('GET /reports')!({})).toEqual({ reports: [] });
+    const exported = routes.get('GET /calls/export')!({}) as { total: number; content: string };
+    expect(exported.total).toBe(3);
+    expect(exported.content).not.toMatch(/私人问题|example\.com|DeepSeek 结果/);
+    const result = await routes.get('POST /reports/run')!({ body });
+    expect(result).toMatchObject({ ok: true, reports: [{ question: '公开问题', sources: expect.arrayContaining([
+      expect.objectContaining({ engines: ['DeepSeek'], read: true }), expect.objectContaining({ engines: ['Bing'] }),
+    ]) }] });
+    expect(JSON.stringify(result)).not.toContain('私人问题');
+    expect(routes.get('GET /reports')!({})).toMatchObject({ reports: [{ id }] });
+    expect(await routes.get('POST /reports/run')!({ body })).toMatchObject({ ok: false });
+    expect(routes.get('GET /overview')!({})).toMatchObject({ month: { calls: 6 } });
+  });
+
+  it('does not bypass provider limits for extra searches, page reads or subsequent reports', async () => {
+    const { routes } = await boot({ config: { serviceCaps: 'deepseek=1', bingEnabled: false, duckduckgoEnabled: false } });
+    const run = routes.get('POST /reports/run')!;
+    expect(await run({ body })).toMatchObject({ ok: true, reports: [{ sources: [{ read: false }, { read: false }] }] });
+    expect(await run({ body: { ...body, id: 'b'.repeat(32) } })).toMatchObject({ ok: false });
+    expect(routes.get('GET /overview')!({})).toMatchObject({ month: { calls: 1 } });
+  });
+
+  it('redacts private searches and page addresses without losing usage records', async () => {
+    const { tool, routes } = await boot();
+    const event: UnifiedMessageEvent = { ...makeEvent(), chatType: 'private', sessionId: 'private:u2' };
+    const call = { event, signal: new AbortController().signal };
+    await tool('web_search')!.execute({ query: '私聊关键词' }, call);
+    await tool('web_fetch')!.execute({ url: 'https://private.example.com/secret' }, call);
+    const exported = routes.get('GET /calls/export')!({}) as { total: number; content: string };
+    expect(exported.total).toBe(2);
+    expect(exported.content).not.toMatch(/私聊关键词|example\.com|页面标题|DeepSeek 结果/);
+  });
+
+  it('bounds report retention and does not charge for replay or expired history', async () => {
+    const { routes } = await boot({ config: { maxQueries: 1, maxPages: 1 } });
+    for (let i = 0; i < 13; i++) {
+      const run = { id: i.toString(16).padStart(32, '0'), question: `公开问题-${i}` };
+      expect(await routes.get('POST /reports/run')!({ body: run })).toMatchObject({ ok: true });
+    }
+    const list = routes.get('GET /reports')!;
+    const reports = (list({}) as { reports: Array<{ question: string }> }).reports;
+    expect(reports).toHaveLength(12);
+    expect(reports[0]?.question).toBe('公开问题-12');
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 8 * 86_400_000);
+    try { expect(list({})).toEqual({ reports: [] }); } finally { now.mockRestore(); }
+    expect(routes.get('GET /overview')!({})).toMatchObject({ month: { calls: 26 } });
+  });
+
+  it('cancels an unresponsive request without switching services, caching a partial result or holding a slot', async () => {
+    const fetchImpl = vi.fn(() => new Promise<Response>(() => {}));
+    const { routes } = await boot({ config: { fetchImpl } });
+    const pending = routes.get('POST /reports/run')!({ body });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(routes.get('POST /reports/cancel')!({ body: { id } })).toEqual({ ok: true });
+    expect(await pending).toMatchObject({ ok: false, error: '研究已取消' });
+    expect(routes.get('GET /reports')!({})).toEqual({ reports: [] });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    expect(routes.get('POST /reports/cancel')!({ body: { id } })).toEqual({ ok: false });
+  });
+});
+
 describe('ext-research v2.1.4: /搜索, export, caps, circuits, attempts', () => {
   it('RS-V214-01: registers /搜索 and records failover attempts on success', async () => {
     const { tool, routes, ctx } = await boot({ config: { generalOrder: 'deepseek,bing', techOrder: 'deepseek,bing' } });

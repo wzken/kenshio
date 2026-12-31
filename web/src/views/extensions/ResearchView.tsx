@@ -4,6 +4,7 @@ import { Badge, Button, EmptyState, Input, Select } from '../../components/ui/co
 import { extApi } from '../../lib/ext-api';
 import { errorCopy } from '../../lib/utils';
 import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection, fmtTime } from './shared';
+import { ResearchReports } from './ResearchReports';
 
 interface ServiceRow {
   id: string;
@@ -232,7 +233,7 @@ export function ResearchView({ pluginName }: { pluginName: string }) {
       <ExtPageHeader
         icon={<FlaskConical className="size-4.5" />}
         title="搜索与研究"
-        description="搜索服务状态、分工顺序、用量花费与调用日志。"
+        description="跨站比对资料、保存研究报告，查看搜索服务与用量。"
         actions={
           <>
             <Button variant="outline" size="sm" loading={loading} onClick={() => void load()}>
@@ -259,6 +260,8 @@ export function ResearchView({ pluginName }: { pluginName: string }) {
         <ExtKpi label="本月花费" value={money(overview.month?.cost)} detail={`上限 ${money(overview.month?.limit)}`} />
         <ExtKpi label="今日花费" value={money(overview.month?.dailyCost)} detail={`上限 ${money(overview.month?.dailyLimit)}`} tone="warning" />
       </div>
+
+      <ResearchReports pluginName={pluginName} onFinish={load} />
 
       <ExtSection
         title="搜索服务"

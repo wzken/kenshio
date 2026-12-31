@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Context, WebuiRequest } from '../../src/contracts.ts';
+import type { Context } from '../../src/contracts.ts';
 import { WebuiAuthManager } from '../../src/plugins/webui/auth-session.ts';
 import { handleApiRequest, type ApiContext } from '../../src/plugins/webui/api-routes.ts';
 import * as maintenance from '../../plugins/ext-maintenance.ts';
@@ -42,11 +42,9 @@ describe('maintenance recovery login', () => {
         cache: () => ({ dir: path.join(dataDir, 'cache', maintenance.name) }),
       },
       webui: {
+        totpState: auth.totpState,
         registerPage: () => () => {},
         registerRoute: () => () => {},
-        registerAuthHook(hook: (req: WebuiRequest) => Promise<boolean>) {
-          return auth.registerAuthHook((req) => hook(req as unknown as WebuiRequest));
-        },
       },
     };
     maintenance.apply(ctx as unknown as Context);
@@ -69,7 +67,7 @@ describe('maintenance recovery login', () => {
     expect(JSON.parse(fs.readFileSync(securityPath, 'utf8')).recoveryHashes).toEqual([]);
   });
 
-  it('rejects malformed and wrong codes and rate-limits hook failures', async () => {
+  it('rejects malformed and wrong codes and rate-limits verification failures', async () => {
     const auth = manager();
     const malformed = ['bad', 'ABCDE12', 'ABCDE!12345', 'A'.repeat(17), '0000000000'];
     auth.updateSettings({ authRateLimit: { maxAttempts: malformed.length, windowMs: 60_000 } });
@@ -96,7 +94,7 @@ describe('maintenance recovery login', () => {
     expect(await auth.login(request({ recoveryCode: codes[0] }), 'password')).toMatchObject({ ok: true });
   });
 
-  it('passes the parsed HTTP login body to the recovery hook', async () => {
+  it('consumes a recovery code through the HTTP login route', async () => {
     const auth = manager();
     const req = Readable.from([Buffer.from(JSON.stringify({ password: 'password', recovery_code: 'abcde-12345' }))]);
     Object.assign(req, { method: 'POST', headers: { 'content-type': 'application/json' }, socket: { remoteAddress: '127.0.0.1' } });

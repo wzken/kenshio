@@ -28,13 +28,16 @@ export function apply(ctx: Context, config: Config): void {
   const configStore = createProactiveConfigStore(db, undefined, getTimezone);
   const feedback = createProactiveFeedback({ db });
   const lifetime = new AbortController();
+  const canReadMemory = () => cognitive.longTermMode === 'full' || cognitive.longTermMode === 'readonly';
+  const getRecall = () => canReadMemory() ? ctx.get('recall') : undefined;
   const scheduler = createProactiveScheduler({
     db, actor, effects, feedback,
     signal: lifetime.signal,
     personas: cognitive.personas,
     privacy: cognitive.privacy,
-    getRecall: () => ctx.get('recall'),
-    media,
+    getRecall,
+    get allowOpenLoops() { return canReadMemory(); },
+    media: media.proactiveMemeEnabled === true ? media : undefined,
     platform,
     getOutboundSafety: () => {
       const policy = ctx.pipeline.getConfig?.();
@@ -50,7 +53,7 @@ export function apply(ctx: Context, config: Config): void {
     generateReply: createProactiveReplyGenerator({
       personas: cognitive.personas,
       getWorkingMemory: () => ctx.get('workingMemory'),
-      getRecall: () => ctx.get('recall'),
+      getRecall,
       llm,
       residentTools: () => ctx.pipeline.listTools()
         .filter((tool) =>

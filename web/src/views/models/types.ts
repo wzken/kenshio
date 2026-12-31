@@ -5,7 +5,7 @@ import type {
   ModelCapabilities,
   ModelQuirks,
   RoleRouteConfig,
-} from '../../types';
+} from '../../types.ts';
 
 /** 上游发现的模型元数据；内部 contextWindow 在 API 视图统一映射为 contextLength。 */
 export interface ModelMetadataView {
@@ -39,7 +39,7 @@ export interface ProviderView extends ModelMetadataView {
   model: string;
   protocol: string;
   baseUrl: string;
-  enable: boolean;
+  enabled: boolean;
   sourceEnabled: boolean;
   effectiveEnabled: boolean;
   manual: boolean;
@@ -76,7 +76,13 @@ export interface RoleReferenceWarning {
   reason: string;
 }
 
-/** 任务路由快照（`GET/PUT /api/models/roles`）。 */
+/** 只提交改过的角色；null 分别表示原来不存在或本次删除。 */
+export type TaskRoleChanges = Record<string, {
+  expected: RoleRouteConfig | null;
+  next: RoleRouteConfig | null;
+}>;
+
+/** 任务路由快照（`GET/PATCH/PUT /api/models/roles`）。 */
 export interface RolesSnapshot {
   roles: Record<string, RoleRouteConfig>;
   embedProfiles: { text?: EmbedProfileEntry; vision?: EmbedProfileEntry };

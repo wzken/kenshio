@@ -88,16 +88,15 @@ const doc = `# 插件契约速查（面向大模型 / 新接手者）
 ## 0. 一分钟上手
 
 \`\`\`ts
-import { Context, type PluginConfigSchema, type ReplyContent } from '#kenshio/sdk';
+import { definePlugin, type Context, type PluginConfigSchema } from '#kenshio/sdk';
 
-export const name = 'ext-example';                 // 插件 id，必须与文件名/目录名一致
-export const inject: string[] = ['pipeline'];      // 用数组形式；对象形式只在 pluginManager 归一化后生效
+export const { name, inject, apply } = definePlugin('ext-example', ['pipeline'], setup);
 export const schema: PluginConfigSchema = {
   title: '示例插件',
   fields: { enabled: { type: 'boolean', label: '启用', default: true } },
 };
 
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   if (config.enabled === false) return;
   ctx.pipeline.registerTool({ /* 见 §3 */ });
 }
@@ -106,7 +105,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 **五条铁律**（违反会被 \`npm run check\` 拦下）：
 
 1. 业务插件**不设单文件行数硬上限**（按职责拆分即可；核心模块同样不设行数硬限）；
-2. 核心契约只能从 \`#kenshio/sdk\` 导入，**禁止**深引 \`src/**\` 或直接 \`import '@deepseek-ai/cordis'\`；
+2. 核心契约只能从 \`#kenshio/sdk\` 导入，**禁止**深引 \`src/**\` 或引入其他宿主容器；
 3. 所有副作用必须可逆（\`ctx.on\` / \`ctx.effect\` / \`registerXxx\` 返回的 disposer）；
 4. 禁止 \`child_process\` / \`worker_threads\` / \`process.exit\` / \`createRequire\` / \`fs.rm*\`；
 5. 不给插件加运行时依赖（devDependencies 可加）。
@@ -152,7 +151,9 @@ ctx.pipeline.registerTool({
 
 ## 5. 高频方法语义（该用 / 不该用）
 
-> **v2 优先**：新代码先看 v2 核心服务 —— \`ctx.cognitive\`（认知账本）、\`ctx.platform\`（统一接入）、\`ctx.media\`（多模态资产库）、\`ctx.actor\`（按 \`scopeKey\` 串行调度）、\`ctx.graph\`（8 节点状态图）。\`ctx.pipeline\` 是正式流水线服务（\`src/engine/pipeline.ts\`）：工具注册/权限链、守卫与**显式回合规则**（\`registerTurnRule\`）在这里；v1 的 \`filter\` / \`decide\` 优先级链与 \`bot/reply-committed\` 已在 2.1.11 删除。\`bot/prepare-context\`、\`bot/after-llm\` 仍作为受控兼容面为存量上下文注入/观测插件保留。
+发行包的 minCoreVersion 必须等于当前 SDK 契约版本 3。存储仅支持 ensureSchema(owner, version, tables, ddl) 首次建表或校验；不要用默认值覆盖无法解析的私有状态。详见[当前格式边界](changes/strict-2.4.md)。
+
+> **v2 优先**：新代码先看 v2 核心服务 —— \`ctx.cognitive\`（认知账本）、\`ctx.platform\`（统一接入）、\`ctx.media\`（多模态资产库）、\`ctx.actor\`（按 \`scopeKey\` 串行调度）、\`ctx.graph\`（8 节点状态图）。\`ctx.pipeline\` 是正式流水线服务（\`src/engine/pipeline.ts\`）：工具注册/权限链、守卫与**显式回合规则**（\`registerTurnRule\`）在这里；v1 的 \`filter\` / \`decide\` 优先级链与 \`bot/reply-committed\` 已在 2.1.11 删除。\`bot/prepare-context\`、\`bot/after-llm\` 分别用于上下文注入和回复处理。
 
 | 方法 / 服务 | 该用 | 不该用 | 错误示例后果 |
 | :--- | :--- | :--- | :--- |
@@ -169,8 +170,8 @@ ctx.pipeline.registerTool({
 ### 生命周期
 
 - \`bot/message-observe\`：只读观察（记录活跃、统计），**不许**回复；
-- \`bot/prepare-context\`：**受控兼容面**，在 Node 5 的 \`selectTools\` 之后触发，可读取本轮真实 \`req.tools\`；只写 \`req.contextSlots[<插件名>]\`，不要改 \`history\`；
-- \`bot/after-llm\`：**受控兼容面**，返回 \`null\` 可取消发送/回写（慎用）；新插件由状态图 \`decorate_effects\` 统一处理；
+- \`bot/prepare-context\`：在 Node 5 的 \`selectTools\` 之后触发，可读取本轮真实 \`req.tools\`；只写 \`req.contextSlots[<插件名>]\`，不要改 \`history\`；
+- \`bot/after-llm\`：返回 \`null\` 可取消发送/回写（慎用）；新插件由状态图 \`decorate_effects\` 统一处理；
 - \`ctx.effect(fn)\`：注册卸载回调，定时器/监听器必须在这里清理。
 
 > 硬边界：\`src/engine/pipeline.ts\` 中 \`SafetyGate\` 先于所有 guard 执行，\`registerGuard\` 按注册顺序串行且不恢复优先级竞争，任何插件都**不能**绕过 \`SafetyGate\`；同步消息守卫（\`registerGuard\`）由 TurnRunner 在 8 节点内执行，\`handleControl\` 的 0-token 控制面同样先过 \`SafetyGate\`。

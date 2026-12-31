@@ -1,28 +1,52 @@
-import type { Context } from '../contracts.ts';
+import type { Context, PluginConfigSchema } from '../contracts.ts';
 import { createMediaVault } from '../runtime/media-vault.ts';
 import { createAsrEnricher, createVisionEnricher } from '../runtime/media-ingest.ts';
 import { createBuiltinToolRegistry } from '../engine/builtin-tools.ts';
 import { registerMemeCommand } from '../engine/meme-command.ts';
+import { turnContextHint } from '../engine/contracts.ts';
 import { checkMultimodalEmbedCompatibility, formatMultimodalEmbedInput } from './llm-router.ts';
 
 export const name = 'media-runtime';
 export const provide = 'media';
-export const inject = ['storage', 'cognitive', 'platform', 'pipeline', 'auth', 'approval', 'llm'];
+export const inject = ['storage', 'sessionAccess', 'platform', 'pipeline', 'auth', 'approval', 'llm'];
+
+const toggle = { type: 'boolean', default: true, requiresRestart: true } as const;
+export const schema: PluginConfigSchema = {
+  title: '媒体与表情包',
+  fields: {
+    memeCollectionEnabled: { ...toggle, label: '允许收藏表情包', help: '控制收藏指令、手工与自动入库。关闭后仍可使用已审核的库存。' },
+    memeAutoPromoteEnabled: { ...toggle, label: '自动入包与群图晋升', help: '关闭后不自动入包；手工收藏默认仅当前会话，显式指定公开除外。' },
+    sendMemeEnabled: { ...toggle, label: '允许聊天工具 send_meme', help: '关闭后不提供发图工具和表情库摘要。' },
+    proactiveMemeEnabled: { ...toggle, label: '允许主动表情', help: '仍需在主动配置中为会话开启「允许表情包」。' },
+  },
+};
 
 export interface MediaRuntimeConfig {
+  memeCollectionEnabled?: boolean;
+  memeAutoPromoteEnabled?: boolean;
+  sendMemeEnabled?: boolean;
+  proactiveMemeEnabled?: boolean;
   dataDir: string;
   maxInboundAudioBytes?: number;
 }
 
 export function apply(ctx: Context, options: MediaRuntimeConfig): void {
   const db = ctx.storage.db;
-  const cognitive = ctx.cognitive;
+  const { privacy, personas } = ctx.sessionAccess;
   const platform = ctx.platform;
-  const { dataDir } = options;
+  const { dataDir, memeCollectionEnabled = true, memeAutoPromoteEnabled = true,
+    sendMemeEnabled = true, proactiveMemeEnabled = true } = options;
+  if ([memeCollectionEnabled, memeAutoPromoteEnabled, sendMemeEnabled, proactiveMemeEnabled]
+    .some((value) => typeof value !== 'boolean')) throw new TypeError('表情包开关必须为布尔值');
   const media = createMediaVault({
     db,
     dataDir,
-    privacy: cognitive.privacy,
+    memeCollectionEnabled,
+    autoIntakeMemes: memeAutoPromoteEnabled,
+    autoPromoteGroupMemesToGlobal: memeAutoPromoteEnabled,
+    proactiveMemeEnabled,
+    get indexConversation() { return ctx.sessionAccess.longTermMode === 'full'; },
+    privacy,
     // 查询侧：用 text 模态编码检索词（与同维图文向量处于同一向量空间）；未配置模型时返回 null 降级纯 FTS。
     embedder: async (text: string) => {
       const llmService = ctx.get('llm');
@@ -80,16 +104,21 @@ export function apply(ctx: Context, options: MediaRuntimeConfig): void {
   ));
   const tools = createBuiltinToolRegistry({
     db,
-    privacy: cognitive.privacy,
-    personas: cognitive.personas,
-    toolNames: ['read_inbound_file', 'send_meme'],
+    privacy,
+    personas,
+    toolNames: sendMemeEnabled ? ['read_inbound_file', 'send_meme'] : ['read_inbound_file'],
     media,
     platform,
     auth: ctx.get('auth'),
     approval: ctx.get('approval'),
   });
   registerBuiltinTools(ctx, tools);
-  registerMemeCommand(ctx, { dataDir });
+  if (sendMemeEnabled) ctx.on(turnContextHint, ({ scopeKey, viewer, selectedTools }) => {
+    if (!selectedTools.has('send_meme')) return;
+    const { total, topTags } = media.memeDigest({ scopeKey, viewer });
+    if (total > 0) return `表情包：当前可用 ${total} 张，常见标签：${topTags.join('、') || '暂无标签'}`;
+  });
+  if (memeCollectionEnabled) registerMemeCommand(ctx, { dataDir, memeAutoPromoteEnabled, sendMemeEnabled });
 }
 
 /** 把内置常驻工具桥接进插件工具表：统一走 registry 的权限/审批/超时链。 */
@@ -109,4 +138,3 @@ function registerBuiltinTools(ctx: Context, tools: ReturnType<typeof createBuilt
     });
   }
 }
-

@@ -116,17 +116,10 @@ describe('plugin-kit createPluginJsonStore', () => {
     expect(fallback.filePath).toBe(path.join(dataDir, 'plugin-data', 'demo', 'store.json'));
   });
 
-  it('returns a fresh default on missing or corrupt JSON and supports migrate + validate', () => {
+  it('defaults only on absence and refuses malformed or mismatched data without overwriting it', () => {
     const store = createPluginJsonStore(new Context(), 'demo', 'state.json', {
       dataDir: makeDir(),
-      defaultValue: () => ({ version: 1, names: [] as string[] }),
-      migrate: (raw) => {
-        const value = raw as { names?: unknown; version?: unknown };
-        return {
-          version: value.version === 1 ? 2 : typeof value.version === 'number' ? value.version : 2,
-          names: Array.isArray(value.names) ? value.names.filter((item): item is string => typeof item === 'string') : [],
-        };
-      },
+      defaultValue: () => ({ version: 2, names: [] as string[] }),
       validate: (value): value is { version: number; names: string[] } => {
         if (!value || typeof value !== 'object') return false;
         const item = value as { version?: unknown; names?: unknown };
@@ -135,19 +128,20 @@ describe('plugin-kit createPluginJsonStore', () => {
     });
     const first = store.load();
     const second = store.load();
-    expect(first).toEqual({ version: 1, names: [] });
+    expect(first).toEqual({ version: 2, names: [] });
     expect(first).not.toBe(second);
     first.names.push('mutated');
     expect(second.names).toEqual([]);
 
-    fs.writeFileSync(store.filePath, '{"names":["a",1],"version":1}', 'utf8');
-    expect(store.load()).toEqual({ version: 2, names: ['a'] });
-
-    fs.writeFileSync(store.filePath, '{broken', 'utf8');
-    expect(store.load()).toEqual({ version: 1, names: [] });
-
-    fs.writeFileSync(store.filePath, '{"version":9,"names":[]}', 'utf8');
-    expect(store.load()).toEqual({ version: 1, names: [] });
+    store.save(first);
+    expect(store.load()).toEqual(first);
+    expect(() => store.save({ version: 1, names: [] })).toThrow(/格式无效/);
+    for (const raw of ['{"names":["a",1],"version":1}', '{broken', '{"version":9,"names":[]}']) {
+      fs.writeFileSync(store.filePath, raw, 'utf8');
+      expect(() => store.load()).toThrow(/无效/);
+      expect(() => store.save(second)).toThrow(/无效/);
+      expect(fs.readFileSync(store.filePath, 'utf8')).toBe(raw);
+    }
   });
 
   it('saves atomically and update reads, mutates and persists', () => {

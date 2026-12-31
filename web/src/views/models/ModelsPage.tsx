@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AlertTriangle, Cpu, FileJson, Layers, Plus, RefreshCw, RotateCcw, Route, Server, Trash2 } from 'lucide-react';
+import { AlertTriangle, Cpu, Layers, Plus, RefreshCw, RotateCcw, Route, Server, Trash2 } from 'lucide-react';
 import {
   Badge,
   Button,
@@ -10,7 +10,6 @@ import { cn } from '../../lib/utils';
 import type { ModelsPayload } from '../../types';
 import { EmbeddingEnginePanel } from './EmbeddingEnginePanel';
 import { ModelCatalogPanel } from './ModelCatalogPanel';
-import { ModelsConfigDialog } from './ModelsConfigDialog';
 import { ProviderConfigPanel } from './ProviderConfigPanel';
 import { ProviderModelDialog } from './ProviderModelDialog';
 import { ProviderModelsPanel } from './ProviderModelsPanel';
@@ -26,7 +25,7 @@ import type {
 } from './types';
 import { useModelsEditor } from './useModelsEditor';
 
-/** 外层 7+1 二级 Tab 一一对应的页面（页面内不再有第二层 Tab）。 */
+/** 与上方工作台标签一一对应的页面。 */
 export type ModelsTab = 'providers' | 'routing' | 'embedding' | 'catalog';
 
 export interface ModelsPageProps {
@@ -79,8 +78,7 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
   const [modelDialog, setModelDialog] = React.useState<ModelDialogState | null>(null);
   const [refreshing, setRefreshing] = React.useState(false);
   const [ignoredOpen, setIgnoredOpen] = React.useState(false);
-  const [probing, setProbing] = React.useState(false);
-  const [configOpen, setConfigOpen] = React.useState(false);
+  const workflowBusy = Boolean(editor.joining || editor.settingPrimary);
 
   const copy = TAB_COPY[tab];
 
@@ -98,12 +96,7 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
 
   /** 探测上游：必要时先保存草稿，只拉取候选列表，不批量写入模型库。 */
   const handleProbe = async () => {
-    setProbing(true);
-    try {
-      await editor.loadCandidates();
-    } finally {
-      setProbing(false);
-    }
+    await editor.loadCandidates();
   };
 
   const handlePickTemplate = (template: ProviderTemplate) => {
@@ -169,15 +162,6 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
   const draft = editor.sourceDraft;
   const hasSources = editor.sources.length > 0;
   const showModelsPanel = Boolean(editor.selectedSource && draft && !draft.isNew);
-  const configUnavailable = Boolean(
-    editor.sourceDirty || editor.savingSource || editor.deletingSourceId
-    || editor.savingModel || editor.addingCandidateUid || editor.deletingModelUid
-    || editor.togglingUid || editor.restoringUid,
-  );
-
-  const boundRoleCount = Object.keys(editor.rolesSnapshot.roles).filter(
-    (role) => role !== 'embed_text' && role !== 'embed_vision',
-  ).length;
 
   const headerCounts = (() => {
     if (tab === 'providers') {
@@ -188,7 +172,11 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
       ) : null;
     }
     if (tab === 'routing') {
-      return <span className="text-[12px] text-[var(--coss-muted)]">{boundRoleCount}/6 已绑定</span>;
+      const saved = Object.entries(editor.rolesSnapshot.roles)
+        .filter(([role]) => role !== 'embed_text' && role !== 'embed_vision');
+      return editor.rolesReady && <span className="text-[12px] tabular-nums text-[var(--coss-muted)]">
+        已保存：主模型 {saved.filter(([, config]) => config.primary).length}/6 · 备用模型 {saved.filter(([, config]) => config.fallback).length}/6
+      </span>;
     }
     if (tab === 'embedding') {
       return (
@@ -203,10 +191,10 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
   })();
 
   return (
-    <div className="mx-auto max-w-6xl space-y-5">
+    <div data-config-dirty={editor.sourceDirty || editor.savingSource} className="mx-auto max-w-6xl space-y-5">
       {/* Header：标题随二级 Tab 变化，避免"提供商与任务路由"这种混合标题 */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h1 className="flex items-center gap-2 text-[20px] font-semibold tracking-[-0.02em] text-[var(--coss-text)]">
               {tab === 'providers' && <Server className="size-4.5 text-[var(--coss-brand-fg)]" />}
@@ -218,20 +206,11 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
             {headerCounts}
           </div>
           <p className="text-[13px] text-[var(--coss-muted)]">{copy.description}</p>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {tab === 'providers' && (
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={configUnavailable}
-              title={editor.sourceDirty ? '请先保存或放弃提供商草稿' : undefined}
-              onClick={() => setConfigOpen(true)}
-            >
-              <FileJson className="size-3.5" />
-              高级 JSON
-            </Button>
+          {tab === 'providers' && editor.rolesReady && (
+            <p className="break-all text-[13px]">主聊天模型：<strong>{editor.rolesSnapshot.roles.chat?.primary ?? '未设置'}</strong></p>
           )}
+        </div>
+        <fieldset disabled={workflowBusy || editor.savingSource} className="flex min-w-0 flex-wrap items-center gap-1.5">
           {editor.ignoredUids.length > 0 && (
             <Button variant="outline" size="sm" onClick={() => setIgnoredOpen(true)}>
               <RotateCcw className="size-3.5" />
@@ -245,19 +224,8 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
             <RefreshCw className="size-3.5" />
             刷新
           </Button>
-        </div>
+        </fieldset>
       </div>
-
-      {configOpen && (
-        <ModelsConfigDialog
-          onClose={() => setConfigOpen(false)}
-          onSaved={async () => {
-            editor.clearCandidates();
-            await editor.refresh();
-          }}
-          showToast={showToast}
-        />
-      )}
 
       {editor.loadError && (
         <div className="flex flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-800 sm:flex-row sm:items-center sm:justify-between dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200">
@@ -265,14 +233,14 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
             <AlertTriangle className="mt-0.5 size-4 shrink-0" />
             {editor.loadError}
           </span>
-          <Button variant="outline" size="xs" loading={refreshing} onClick={() => void handleRefresh()}>
+          <Button variant="outline" size="xs" disabled={workflowBusy || editor.savingSource} loading={refreshing} onClick={() => void handleRefresh()}>
             重新加载
           </Button>
         </div>
       )}
 
       {tab === 'providers' && (
-        <>
+        <fieldset disabled={workflowBusy || editor.savingSource || Boolean(editor.deletingSourceId)} className="min-w-0">
           {!hasSources && !draft ? (
             editor.loading || refreshing ? (
               <p role="status" className="py-16 text-center text-[13px] text-zinc-400">正在加载模型来源…</p>
@@ -315,7 +283,7 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
                       draft={draft}
                       dirty={editor.sourceDirty}
                       saving={editor.savingSource}
-                      probing={probing || editor.candidatesLoading}
+                      probing={editor.candidatesLoading}
                       deleting={editor.deletingSourceId === (draft.isNew ? '' : draft.originId)}
                       onChange={editor.updateSourceDraft}
                       onSave={() => void editor.saveSource()}
@@ -327,6 +295,7 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
                     />
                     {showModelsPanel && editor.selectedSource && (
                       <ProviderModelsPanel
+                        key={editor.selectedSource.id}
                         source={editor.selectedSource}
                         draftDirty={editor.sourceDirty}
                         providers={editor.sourceProviders}
@@ -335,11 +304,16 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
                         candidateError={editor.candidateError}
                         testingUid={editor.testingUid}
                         togglingUid={editor.togglingUid}
-                        addingCandidateUid={editor.addingCandidateUid}
+                        joining={editor.joining}
+                        joinResults={editor.joinResults}
+                        primaryUid={editor.rolesReady ? editor.rolesSnapshot.roles.chat?.primary ?? null : undefined}
+                        settingPrimary={editor.settingPrimary}
+                        onSetPrimary={editor.setChatPrimary}
                         deletingUid={editor.deletingModelUid}
                         onPreview={() => void editor.loadCandidates()}
                         onAddManual={openAddModelForSource}
-                        onQuickAddCandidate={(candidate) => void editor.addCandidate(candidate)}
+                        onQuickAddCandidate={(candidate) => void editor.addCandidates([candidate])}
+                        onAddCandidates={editor.addCandidates}
                         onOpenCandidate={openCandidate}
                         onEdit={openEditModel}
                         onDelete={(provider) => editor.requestDeleteModel(provider.uid, provider.manual)}
@@ -347,11 +321,6 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
                         onTest={(uid) => void editor.testModel(uid)}
                         onCloseCandidates={editor.clearCandidates}
                       />
-                    )}
-                    {draft.isNew && (
-                      <p className="border-t border-black/[0.07] pt-3 text-[12.5px] leading-relaxed text-zinc-500 dark:border-white/[0.07] dark:text-zinc-400">
-                        保存这份来源配置后，点「探测模型」获取上游列表，再点 + 按需添加到已启用模型。
-                      </p>
                     )}
                   </>
                 ) : (
@@ -364,23 +333,26 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
               </div>
             </div>
           )}
-        </>
+        </fieldset>
       )}
 
-      {tab === 'routing' && (
+      {(tab === 'routing' || tab === 'embedding') && !editor.rolesReady && editor.loading && (
+        <p role="status">正在加载模型绑定…</p>
+      )}
+      {tab === 'routing' && editor.rolesReady && (
         <TaskRoutingPanel
           modelsData={modelsData}
           snapshot={editor.rolesSnapshot}
-          onSaved={editor.refresh}
+          onSaved={editor.acceptRoles}
           showToast={showToast}
         />
       )}
 
-      {tab === 'embedding' && (
+      {tab === 'embedding' && editor.rolesReady && (
         <EmbeddingEnginePanel
           modelsData={modelsData}
           snapshot={editor.rolesSnapshot}
-          onSaved={editor.refresh}
+          onSaved={editor.acceptRoles}
           showToast={showToast}
         />
       )}
@@ -421,7 +393,7 @@ export function ModelsPage({ modelsData, onReload, showToast, tab }: ModelsPageP
         initialMetadata={modelDialog?.initialMetadata}
         saving={editor.savingModel}
         onClose={() => setModelDialog(null)}
-        onSubmit={(input) => editor.saveModelEntry(input)}
+        onSubmit={(input) => editor.saveModelEntry(input, modelDialog?.mode === 'add')}
       />
 
       {/* 删除模型二次确认：auto 条目会同时加入忽略清单，探测不再复活。 */}

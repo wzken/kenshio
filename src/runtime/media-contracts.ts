@@ -176,6 +176,10 @@ export interface MediaStats {
   pinned: number;
   untagged: number;
   pendingReview: number;
+  /** 图片分类按作用域统计，不受当前页、关键词或审核筛选影响。 */
+  uncategorized: number;
+  tagCount: number;
+  tags: Array<{ tag: string; count: number; coverSha: string; scopeKey: string }>;
 }
 
 export type MediaSort = 'created_desc' | 'last_access_desc' | 'bytes_desc';
@@ -187,6 +191,8 @@ export interface MediaListQuery {
   reviewStatus?: MediaReviewStatus;
   q?: string;
   untagged?: boolean;
+  tag?: string;
+  uncategorized?: boolean;
   sort?: MediaSort;
   limit?: number;
   offset?: number;
@@ -199,7 +205,7 @@ export interface MediaListResult {
   stats: MediaStats;
 }
 
-export type MediaBatchAction = 'approve' | 'reject' | 'set_role' | 'enrich';
+export type MediaBatchAction = 'approve' | 'reject' | 'set_role' | 'enrich' | 'add_tag' | 'remove_tag';
 
 export interface MediaBatchOutcome {
   ok: number;
@@ -285,6 +291,12 @@ export interface MediaVaultOptions {
   documentEmbedder?: (input: MediaEmbedDocumentInput) => Promise<Float32Array | null>;
   /** 嵌入维度；缺省与 `dimension` 一致。 */
   embedDim?: number;
+  /** 不允许收藏时，显式写入、导入、改角色和自动入库均不得新增表情。 */
+  memeCollectionEnabled?: boolean;
+  /** 全局主动表情许可；会话仍须单独允许。 */
+  proactiveMemeEnabled?: boolean;
+  /** 允许富化回写会话 FTS；与媒体库自身索引无关。 */
+  indexConversation?: boolean;
   /** 入站图片经 Vision 确认后自动转 `role='meme'`（默认 true）。 */
   autoIntakeMemes?: boolean;
   /** 高置信表情包自动审核通过（默认 true）；关闭后一律落 `pending`。 */
@@ -306,6 +318,9 @@ export interface MediaVaultOptions {
  * 普通聊天媒体（ephemeral）严禁跨群当表情包发出；meme/pinned 永久免 GC。
  */
 export interface MediaVault {
+  readonly proactiveMemeEnabled?: boolean;
+  /** Whether a protocol hint may turn an incoming image into a collection candidate. */
+  readonly autoIntakeMemes?: boolean;
   put(input: MediaPutInput): Promise<MediaAsset>;
   get(sha256: string): MediaAsset | undefined;
   blobPath(sha256: string, ext: string): string;

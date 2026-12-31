@@ -1,5 +1,5 @@
 import type { Database } from 'better-sqlite3';
-import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
+import type { LongTermMemoryService } from './contracts.ts';
 import type {
   ChatMessage,
   WorkingMemoryAssembler,
@@ -9,8 +9,7 @@ import type {
   WorkingMemorySegment,
   Segment4PromptOptions,
 } from '../contracts.ts';
-import { createPrivacyWall, SAFE_SCOPE_KEY_RE } from './privacy.ts';
-import { createPersonaStore } from './personas.ts';
+import { createPrivacyWall } from './privacy.ts';
 
 /**
  * 4 段式 WorkingMemoryAssembler。
@@ -39,11 +38,7 @@ interface PersonaRow {
   begin_dialogs: string;
 }
 
-interface CoreBlockRow {
-  key: string;
-  label: string;
-  content: string;
-}
+type MemoryContext = ReturnType<LongTermMemoryService['context']>;
 
 function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
   const raw = Number.isFinite(value) ? Math.floor(value as number) : fallback;
@@ -162,7 +157,7 @@ function formatElapsed(ms: number): string {
 
 export function createWorkingMemoryAssembler(
   db: Database,
-  options: WorkingMemoryOptions,
+  options: WorkingMemoryOptions & { getLongTerm?: () => LongTermMemoryService | undefined },
 ): WorkingMemoryAssembler {
   const defaultCoreLimit = options.coreBlockLimit ?? DEFAULT_CORE_BLOCK_LIMIT;
   const resolveTimezone = (override?: string): string | undefined => {
@@ -171,7 +166,6 @@ export function createWorkingMemoryAssembler(
     return configured?.trim() || undefined;
   };
   const privacy = createPrivacyWall(db);
-  const personas = createPersonaStore(db);
 
   function currentSeqOf(input: WorkingMemoryInput): number {
     if (typeof input.current.seq === 'number' && Number.isFinite(input.current.seq)) {
@@ -187,7 +181,7 @@ export function createWorkingMemoryAssembler(
     return max.seq + 1;
   }
 
-  function buildSegment1(input: WorkingMemoryInput): WorkingMemorySegment {
+  function buildSegment1(input: WorkingMemoryInput, memory?: MemoryContext): WorkingMemorySegment {
     const persona = db.prepare('SELECT id, body, begin_dialogs FROM personas WHERE id = ?').get(
       input.personaId,
     ) as PersonaRow | undefined;
@@ -213,15 +207,8 @@ export function createWorkingMemoryAssembler(
       if (!nativeTools) lines.push(`  parameters: ${JSON.stringify(tool.parameters)}`);
     }
 
-    const coreLimit = clampInt(input.coreBlockLimit, defaultCoreLimit, 0, 64);
-    const clause = privacy.clause(input.viewer, 'b', { personaContext: input.personaContext });
-    const blocks = db
-      .prepare(
-        `SELECT b.key, b.label, b.content FROM core_blocks b
-         WHERE b.scope_key = ? AND ${clause.sql}
-         ORDER BY b.key ASC LIMIT ?`,
-      )
-      .all(input.scopeKey, ...clause.params, coreLimit) as CoreBlockRow[];
+    if (!memory) return segment(1, 'stable_anchor', lines.join('\n'));
+    const { blocks } = memory;
     lines.push('## 核心块');
     if (blocks.length === 0) lines.push('(none)');
     for (const block of blocks) lines.push(`- [${block.key}] ${block.label}: ${block.content}`);
@@ -230,22 +217,14 @@ export function createWorkingMemoryAssembler(
   }
 
 
-  function buildSegment3(input: WorkingMemoryInput) {
-    const { autoMemory, memeDigest } = input;
+  function buildSegment3(input: WorkingMemoryInput, memory?: MemoryContext) {
+    const { autoMemory, capabilityHints } = input;
     const content = autoMemory?.trim() ?? '';
     const lines = [content ? `### 自动工作记忆\n${content}` : '### 自动工作记忆'];
     const personaMemoryIds: string[] = [];
-    if (memeDigest && memeDigest.total > 0) {
-      const tags = memeDigest.topTags.length > 0 ? memeDigest.topTags.join('、') : '暂无标签';
-      lines.push(`表情包：当前可用 ${memeDigest.total} 张，常见标签：${tags}`);
-    }
-    if (!input.skipAutomaticRecall && SAFE_SCOPE_KEY_RE.test(input.viewer.scopeKey)
-      && PERSONA_SELF_SCOPE_RE.test(`persona:${input.personaId}`)) {
-      const recent = personas.listSelfMemories(input.personaId, 4);
-      const matches = input.matchingPersonaSelfMemories ?? [];
-      const memories = [...new Map([...recent.slice(0, 1), ...matches, ...recent]
-        .map((memory) => [memory.id, memory])).values()].slice(0, 4);
-      const blocks = personas.listSelfCoreBlocks(input.personaId, 4);
+    if (capabilityHints?.length) lines.push(...capabilityHints);
+    if (memory && !input.skipAutomaticRecall) {
+      const { experiences: memories, selfBlocks: blocks } = memory;
       if (memories.length > 0 || blocks.length > 0) {
         const selfMemory = {
           personaId: input.personaId,
@@ -311,9 +290,13 @@ export function createWorkingMemoryAssembler(
         throw new Error('working memory persona context does not match personaId');
       }
       const currentSeq = currentSeqOf(input);
-      const s1 = buildSegment1(input);
+      const provider = options.getLongTerm?.();
+      const limit = clampInt(input.coreBlockLimit, defaultCoreLimit, 0, 64);
+      const memory = provider?.mode === 'readonly' || (provider?.mode === 'full' && provider.writer)
+        ? provider.context(input, limit) : undefined;
+      const s1 = buildSegment1(input, memory);
       const s2WithCounts = options.recentHistory.buildWindow(input, currentSeq);
-      const { segment: s3, personaMemoryIds } = buildSegment3(input);
+      const { segment: s3, personaMemoryIds } = buildSegment3(input, memory);
       const s4 = buildSegment4(input, currentSeq);
       const segments = [s1, s2WithCounts, s3, s4] as WorkingMemorySegment[];
       // 段间必须显式分隔：此前 join('') 会把上一段末行与下一段标题粘成一行，

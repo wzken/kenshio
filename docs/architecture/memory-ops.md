@@ -23,23 +23,23 @@ v2 彻底移除 v1 混用记忆层级与生命周期的 `tier` 列，以及旧 `
 
 | 表 / 虚表 | 核心列与约束 | 用途 |
 | :--- | :--- | :--- |
-| `atoms` | `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`)、`id` (`UNIQUE`)、`kind` (`utterance \| claim \| directive`)、`scope_key`、`visibility`、`author_id`、`author_name`、`subject_key`、`content`、`enriched_text`（可变）、`media_sha256`（可变）、`meta_json`、`created_at`、`expires_at`、`access_count`、`last_access_at` | Append-Only 认知原子真相源（DB 触发器保护正文不可原地篡改，仅放行 `enriched_text`/`media_sha256` 富化回填）；迁移实体锚点为 `kind='claim'`、`meta.entityAnchor=true` |
+| `atoms` | `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`)、`id` (`UNIQUE`)、`kind` (`utterance \| claim \| directive`)、`scope_key`、`visibility`、`author_id`、`author_name`、`subject_key`、`content`、`enriched_text`（可变）、`media_sha256`（可变）、`meta_json`、`created_at`、`expires_at`、`access_count`、`last_access_at` | Append-Only 认知原子真相源（DB 触发器保护正文不可原地篡改，仅放行 `enriched_text`/`media_sha256` 富化回填） |
 | `links` | `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`)、`src_id`、`dst_id`、`relation` (`RELATES \| SUPERSEDES \| DERIVED_FROM`)、`scope_key`、`visibility`、`weight`、`evidence`、`created_at` | 有向认知边；存在有效入向 `SUPERSEDES` 边的节点在活跃视图与召回中自动剔除 |
 | `core_blocks` | `scope_key`、`key`、`visibility`、`label`、`content`、`revision`、`updated_at`、`meta_json` | 低频稳态核心记忆块，纳入 Working Memory Segment 1 |
 | `personas` / `persona_sessions` / `persona_evolutions` | SQLite 事务表 + `revision` 乐观锁；受控演化区块仅允许 `IRIS_EVOLUTION` | 彻底取代 `personas.json` 并发读写；变更需 `ctx.approval` `allowed-once` |
 | `member_aliases` | `uid`、`scope_key`、`alias`、`last_seen` | 私聊跨群召回授权源与多称呼映射（30 天 TTL，`group_decrease` 即时删除收权） |
-| `media_assets` | `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`)、`sha256`、`ext`、`mime`、`kind` (`image \| audio \| video \| file`)、`bytes`、`role` (`ephemeral \| meme \| pinned \| file`)、`review_status` (`pending \| approved \| rejected`)、`scope_key`、`visibility`、`caption`、`mood_tags_json`、`ocr_text`、`transcript`、`enriched_text`、`last_access_at`、`UNIQUE (sha256, scope_key)` | 内容寻址媒体单库（合并原 `ext-media` / `ext-meme` / `ext-asr`）；同一 blob 只存一份，但每个作用域拥有独立 caption/OCR/ASR/审核/角色元数据；显式 `seq` 主键防 `VACUUM` 重排导致虚表错位。老库的 `role` CHECK 由 `ensureFileRole()` 自动重建以加入 `file` |
+| `media_assets` | `seq` (`INTEGER PRIMARY KEY AUTOINCREMENT`)、`sha256`、`ext`、`mime`、`kind` (`image \| audio \| video \| file`)、`bytes`、`role` (`ephemeral \| meme \| pinned \| file`)、`review_status` (`pending \| approved \| rejected`)、`scope_key`、`visibility`、`caption`、`mood_tags_json`、`ocr_text`、`transcript`、`enriched_text`、`last_access_at`、`UNIQUE (sha256, scope_key)` | 内容寻址媒体单库（合并原 `ext-media` / `ext-meme` / `ext-asr`）；同一 blob 只存一份，但每个作用域拥有独立 caption/OCR/ASR/审核/角色元数据；显式 `seq` 主键防 `VACUUM` 重排导致虚表错位。`role` 约束不符合当前结构时拒绝打开 |
 | `atom_embeddings` | `atom_seq`、`model_uid`、`dim`、`blob`、`archived_at` | 被 `SUPERSEDES` 移出活跃向量索引的原始向量字节归档，支持零损耗回滚时直接恢复 |
 | `distill_cursor` / `distill_budget` / `distill_backoff` | 游标 `last_seq`、UTC 自然日 `day` / `spent`、退避 `retry_at` | 云端 `Distiller` 断点续跑、预算保护与非法 JSON 退避状态 |
 | `turn_traces` | `id`、`impulse_id`、`scope_key`、`route`、`outcome`（含 `running \| interrupted`）、`node_path_json`、`segment_tokens_json`、`cached_tokens`、`recall_debug_json`、`effects_json`、`started_at`、`finished_at` | Flow Lens 与 Working Memory Lens 直接数据源；支持零模型 Replay/Fork；30 天 / 50,000 行双上限裁剪 |
 | `proactive_config` / `proactive_feedback` | 按 `scope_key` 的主动配置与 30 分钟反馈窗记录（`sent \| replied \| ignored`） | 原生主动引擎与接话率闭环账本；反馈历史保留 90 天，并作为重启后的冷却恢复源 |
-| `schema_migrations` | `version`（主键）、`name`、`applied_at` | 账本结构演进审计；高版本库在写入前直接拒绝，绝不覆盖 |
+| `ledger_meta` | `key`（主键）、`value`、`updated_at` | `schema_version` 固定为 9；启动核对列、索引、约束和触发器 |
 | `inbound_dedupe` | `(adapter_id, message_id)` 主键、`received_at` | 跨重启入站幂等记录；保留 7 天 |
 | `fts_atoms` / `fts_media` | FTS5 虚表，显式绑定 `rowid = atoms.seq` / `media_assets.seq` | `Intl.Segmenter('zh')` 预分词 + 连续单字汉字合并（防止人名/短词被拆散导致索引与查询失配） |
 | `vec_atoms_hot` / `vec_atoms_cold` / `vec_media` | `sqlite-vec` 虚表，显式绑定 `rowid = atoms.seq` / `media_assets.seq` | 热/冷向量与媒体向量索引；`SUPERSEDES` 时同步清理热表与冷表 |
 | `ledger_meta` / `plugin_cache` | 键值元数据表 / `(owner, key, value_json, expires_at)` | Schema/Profile 元数据 / 核心托管的插件可丢弃 TTL KV 缓存 |
 
-- **生产 PRAGMA 与损坏隔离**：`storage-sqlite` 固定 `busy_timeout=15000`、`cache_size=-8000`、`mmap_size=0`、`temp_store=MEMORY`；打开库时把 `SQLITE_BUSY/SQLITE_LOCKED` 与 `SQLITE_CORRUPT/SQLITE_NOTADB` 分流，后者只将不可读文件改名为 `.unreadable-<ts>` 后重建，前者绝不隔离。发现 `ledger_schema_version` 高于当前支持版本时直接报错退出，不做任何写入。
+- **生产 PRAGMA 与失败处理**：在切换 WAL 之前校验当前结构。存储忙、被锁、损坏或版本不匹配均明确报错，不改名隔离，不重建空库。
 - **部分索引与裁剪**：`idx_atoms_scope_observed` 只索引 `meta.observed=1` 的旁听原文，`idx_atoms_directive_pending` 只索引 `kind='directive'` 且状态为 `pending/sending` 的行；两条查询均由 `EXPLAIN QUERY PLAN` 单测锁定命中。`runPrune()` 同时裁剪 `turn_traces`、`proactive_feedback` 与 `inbound_dedupe`。
 
 - **插件 SQL 访问红线（`ISOL-01`）**：业务插件**严禁**对 `atoms`、`links`、`core_blocks`、`personas`、`persona_sessions`、`persona_evolutions`、`member_aliases`、`media_assets`、`turn_traces`、`proactive_config`、`proactive_feedback` 这 11 张核心表执行任何原生 SQL（含 `SELECT` / `INSERT` / `UPDATE` / `DELETE` / `REPLACE` / `DROP` / `ALTER`），读取认知或媒体数据必须经 `ctx.cognitive` / `ctx.media` 契约，防止绕过 `PrivacyWall`。
@@ -75,9 +75,9 @@ v2 彻底移除 v1 混用记忆层级与生命周期的 `tier` 列，以及旧 `
    - **可选 Rerank 与指数熔断**：Rerank 请求经共享 `net-guard` 公网/DNS 校验，只接受无重定向的 HTTP(S) 端点；HTTP `401/402/403` 按 `300s → 600s → 1200s → 1800s` 指数熔断并自动降级为 RRF。熔断状态绑定 `baseUrl + sha256(apiKey)`，换 Key 或端点后立即可重试；日志只保留协议/主机/路径，自动脱敏 Key、URL query 与 fragment。
    - **沙箱文档解析**：`.pdf` / `.docx` / `.xlsx` / `.epub` 只在断网 Sidecar 内通过 `pypdf` / `python-docx` / `openpyxl` / `ebooklib` 抽取，主容器不加载任何 Office/EPUB 解析库；上传文件先校验 PDF 或 ZIP/OOXML 签名。
 
-### 8.4 v1 → v2 迁移（工具已移除）
+### 8.4 存储版本
 
-v1 一次性迁移脚本已移除。需要迁移历史 v1 库时，先冷备 `data/`，使用支持迁移的历史版本离线完成迁移，再重建当前版本镜像（禁止走 A/B ZIP 热更新）。现行运行时不包含任何 v1 兼容读路径。
+仅支持[当前格式](../changes/strict-2.4.md)。已有账本只校验，不补列、补表、补索引或回填历史记录。
 
 ---
 
@@ -98,16 +98,16 @@ v1 一次性迁移脚本已移除。需要迁移历史 v1 库时，先冷备 `da
 3. **开发期代码检查层**：
    - `npm run check` 执行后端/前端 `tsc --noEmit`、Vitest、ESLint 预算与架构测试；
    - `ISOL-01` 门禁要求业务插件通过 `#kenshio/sdk` 导入内核契约，并通过服务访问核心认知与媒体数据。
-   - 这些检查只用于开发/CI，不是运行期沙箱；WebUI 不提供在线源码安装、AST 门禁或后台类型检查 worker。
+   - 这些检查只用于开发/CI，不是运行期沙箱；WebUI 的安装预审只验证归档结构、静态清单与表单，不能保证插件代码安全。
 4. **运行时隔舱层**。`ExplicitStateGraph` 对工具应用 `timeoutMs` 和 `AbortSignal`，钩子异常或超时时拒绝执行。工具报错与运行时诊断只写日志。默认的内置执行器使用非特权身份运行，在脚本启动前应用 Landlock、seccomp 和资源限额，加上独立进程组清理。可选 Sidecar 为每个工作区分配独立的非特权 runner UID/GID，以工作区 ACL 临时授权当前执行身份，结束后撤销。两种模式都以实际隔离条件约束执行。
 
 ### 9.3 本地插件目录管理现状（`src/plugins/webui/plugin-manager.ts`）
 
 > 自演进系统（`src/evolution/`、`src/plugins/evolver-pi/`、`quickjs-emscripten`）已于 v2.1.13 物理下线，`src/`、`web/`、`public/` **永远只读**，不存在任何自动或半自动的代码自我改写链路。
 
-- **唯一入口是本地目录**：插件由部署侧直接放入 `plugins/`（单文件或目录形态），WebUI 只负责本地发现、启停、配置编辑与热重载。
+- **插件入口**：兼容本地 `plugins/` 的单文件和目录形态，也可以经过 Studio 确认[安装目录包](../plugin-packages.md)。
 - **快照与回滚**：`pluginManager` 保留本地快照/回滚能力；不再维护在线安装 registry、GitHub 溯源或启动对账。
-- **准入**：开发/CI 期由 TypeScript、ESLint、架构测试与 `npm run check` 把关；运行期不执行第三方源码下载或 AST 假沙箱。
+- **准入**：开发/CI 期由 TypeScript、ESLint、架构测试与 `npm run check` 把关。管理员可指定固定 GitHub 提交下载归档，启用前必须自行确认信任代码来源。
 
 ---
 
@@ -147,7 +147,6 @@ services:
 | `0`（正常关机） | 自身以 `0` 退出；`on-failure` 策略下容器保持停止 |
 | `42`（整机优雅重启，运行 ≥15s） | 立即重新拉起，不计崩溃，退出安全模式 |
 | `42`（启动窗口内 <15s） | 视为崩溃：计入 `crashCount`，走安全模式 / 退避 / 更新后回滚（防重启死循环） |
-| `43`（旧客户端兼容） | 仅记录告警并优雅重启；进程内 A/B 已移除，请替换镜像升级 |
 | 其他退出码 / 信号 | 按 §10.3 计入崩溃，1 秒后拉起 |
 
 - 收到 `SIGTERM` 时，`boot.mjs` 转发给子进程并最多等待 15 秒（子进程在 `bot/before-shutdown` 执行 `PRAGMA wal_checkpoint(TRUNCATE)`），随后以 `0` 退出。
@@ -175,9 +174,9 @@ services:
 
 ### 11.1 业务插件（`plugins/`，本地部署后热重载）
 
-- 插件源码由部署侧放进 `plugins/`，本地/CI 先运行 `npm run check`；WebUI 只负责本地发现、启停、配置与热重载。
+- 本地源码由部署侧放进 `plugins/`，本地/CI 先运行 `npm run check`；受管包通过 WebUI 预审、安装或更新。
 - 更新时先保留本地快照，再替换插件文件并触发重载；失败可从插件页回滚到本地快照。
-- 不提供在线 GitHub 拉取、`data/plugin-sources.json` 溯源、AST 静态门禁或后台类型检查 worker。
+- 不提供自动跟随 GitHub 分支、`data/plugin-sources.json` 溯源、AST 静态门禁或后台类型检查 worker。
 
 ### 11.2 核心本体（镜像替换，无 A/B 槽位）
 

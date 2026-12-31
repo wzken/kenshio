@@ -8,6 +8,7 @@ import type {
   ResolvedReplyMessage,
   UnifiedMessageEvent,
 } from '../../contracts.ts';
+import { botInstanceRoute } from '../../engine/scope.ts';
 
 const MAX_IMAGES_PER_MESSAGE = 8;
 export const MAX_AUDIO_PER_MESSAGE = 2;
@@ -459,6 +460,7 @@ function normalizeSenderRole(role?: string): 'owner' | 'admin' | 'member' | unde
 
 export async function normalizeOneBotMessage(params: {
   raw: OneBotRawMessage;
+  route?: ReturnType<typeof botInstanceRoute>;
   selfId?: string;
   /** 仅本地缓存判定：回复的 message_id 是否是 Bot 自己发出的消息。严禁在此拉取 get_msg。 */
   isBotMessageId?: (messageId: string) => boolean;
@@ -473,7 +475,9 @@ export async function normalizeOneBotMessage(params: {
   const senderId = raw.user_id !== undefined ? String(raw.user_id) : 'unknown';
   const groupId =
     chatType === 'group' && raw.group_id !== undefined ? String(raw.group_id) : undefined;
-  const sessionId = chatType === 'group' ? `group:${groupId ?? 'unknown'}` : `private:${senderId}`;
+  const { adapterId, network } = params.route ?? botInstanceRoute('onebot');
+  const sessionId = `${chatType}:${chatType === 'group' ? groupId ?? 'unknown' : senderId}` as const;
+  const scopeKey = `${network}:${sessionId}` as const;
   const messageId = raw.message_id !== undefined ? String(raw.message_id) : undefined;
 
   const senderName =
@@ -531,9 +535,9 @@ export async function normalizeOneBotMessage(params: {
   }
 
   return {
-    platform: 'onebot',
+    platform: adapterId,
     chatType,
-    sessionId,
+    ...(adapterId === 'onebot' ? { sessionId } : { sessionId: scopeKey, scopeKey }),
     groupId,
     groupName,
     messageId,
@@ -660,7 +664,7 @@ export function resolveForwardFromRaw(raw: unknown): ResolvedForwardNode[] | und
   return nodes.length > 0 ? nodes : undefined;
 }
 
-export function normalizeOneBotNotice(raw: OneBotRawEvent): PlatformNoticeEvent | undefined {
+export function normalizeOneBotNotice(raw: OneBotRawEvent, route = botInstanceRoute('onebot')): PlatformNoticeEvent | undefined {
   if (raw.post_type !== 'notice' && raw.post_type !== 'request') return undefined;
 
   let kind: string;
@@ -704,9 +708,9 @@ export function normalizeOneBotNotice(raw: OneBotRawEvent): PlatformNoticeEvent 
       : undefined;
 
   return {
-    platform: 'onebot',
+    platform: route.adapterId,
     kind,
-    sessionId,
+    sessionId: sessionId && route.adapterId !== 'onebot' ? `${route.network}:${sessionId}` : sessionId,
     groupId,
     userId,
     targetId,

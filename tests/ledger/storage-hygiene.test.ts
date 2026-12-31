@@ -3,10 +3,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   LEDGER_SCHEMA_VERSION,
   initLedgerSchema,
+  recoverInterruptedTurns,
 } from '../../src/ledger/schema.ts';
 import { openLedgerDb } from './ledger-test-utils.ts';
 
-describe('P5.2 storage hygiene (schema migrations, partial indexes, crash repair)', () => {
+describe('P5.2 storage hygiene (current layout, partial indexes, crash recovery)', () => {
   let db: Database.Database | undefined;
 
   afterEach(() => {
@@ -14,15 +15,14 @@ describe('P5.2 storage hygiene (schema migrations, partial indexes, crash repair
     db = undefined;
   });
 
-  it('records schema_migrations and refuses to overwrite a newer ledger schema', () => {
+  it('records only the current version and refuses to overwrite a newer ledger schema', () => {
     db = openLedgerDb();
-    const migration = db
-      .prepare('SELECT version, name FROM schema_migrations ORDER BY version DESC LIMIT 1')
-      .get() as { version: number; name: string } | undefined;
-    expect(migration).toMatchObject({ version: LEDGER_SCHEMA_VERSION, name: 'memory_review_queue' });
+    expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'schema_migrations'").get()).toBeUndefined();
+    expect(db.prepare("SELECT value FROM ledger_meta WHERE key = 'schema_version'").pluck().get()).toBe(String(LEDGER_SCHEMA_VERSION));
 
     db.prepare("UPDATE ledger_meta SET value = '999' WHERE key = 'schema_version'").run();
-    expect(() => initLedgerSchema(db!)).toThrow(/newer than supported/);
+    expect(() => initLedgerSchema(db!)).toThrow(/Unsupported ledger schema version 999/);
+    expect(db.prepare("SELECT value FROM ledger_meta WHERE key = 'schema_version'").pluck().get()).toBe('999');
   });
 
   it('uses both atoms partial indexes in EXPLAIN QUERY PLAN', () => {
@@ -54,7 +54,7 @@ describe('P5.2 storage hygiene (schema migrations, partial indexes, crash repair
     expect(directivePlan).toContain('idx_atoms_directive_pending');
   });
 
-  it('repairs crashed running rows to interrupted', () => {
+  it('only settles running turns during explicit runtime recovery, not schema validation', () => {
     db = openLedgerDb();
     db.prepare(
       `INSERT INTO turn_traces (
@@ -62,6 +62,9 @@ describe('P5.2 storage hygiene (schema migrations, partial indexes, crash repair
        ) VALUES ('crashed', 'impulse-crashed', 'qq:group:1', 'chat', '{}', 'running', 3, 0)`,
     ).run();
     initLedgerSchema(db);
+    expect(db.prepare('SELECT outcome FROM turn_traces').pluck().get()).toBe('running');
+    recoverInterruptedTurns(db, 8);
+    recoverInterruptedTurns(db, 9);
 
     const rows = db
       .prepare('SELECT id, outcome, finished_at, error FROM turn_traces ORDER BY started_at')
@@ -70,7 +73,7 @@ describe('P5.2 storage hygiene (schema migrations, partial indexes, crash repair
     expect(rows[0]).toMatchObject({
       id: 'crashed',
       outcome: 'interrupted',
-      finished_at: 3,
+      finished_at: 8,
       error: 'process_interrupted',
     });
   });

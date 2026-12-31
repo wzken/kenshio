@@ -1,7 +1,6 @@
 import { discoverAnthropicModels } from '../anthropic-driver.ts';
 import {
   discoverOpenAiModels,
-  splitModelUid,
   type EndpointConfig,
   type ModelCatalogEntry,
 } from '../catalog.ts';
@@ -80,14 +79,13 @@ function discoveredModelView(
   configured: boolean,
   sourceId: string,
 ): ProviderModelView {
-  const uid = typeof entry.uid === 'string' ? entry.uid : '';
-  const parts = splitModelUid(uid);
+  const uid = entry.uid as string;
   const view: ProviderModelView = {
     ...modelMetadataView(entry),
     uid,
     id: uid,
     sourceId,
-    model: typeof entry.modelId === 'string' ? entry.modelId : (parts?.modelId ?? ''),
+    model: entry.modelId as string,
     manual: entry.manual === true,
     configured,
     capabilities: capabilities(entry.capabilities),

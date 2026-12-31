@@ -27,15 +27,36 @@ describe('P4.5 frontend slimming', () => {
 
   it('shows cognition and media tabs only for their authenticated route owners', () => {
     const tabs = (...owners: string[]) => cognitiveTabs(owners).map(({ id }) => id);
-    expect(PRIMARY_NAV_ITEMS).toContainEqual(expect.objectContaining({ id: 'cognitive', label: '认知与媒体' }));
+    expect(PRIMARY_NAV_ITEMS).toContainEqual(expect.objectContaining({ id: 'cognitive', label: '记忆与媒体' }));
     expect(tabs()).toEqual([]);
     expect(tabs('memory-ledger', 'memory-recent', 'memory-distill', 'memory-recall')).toEqual([]);
-    expect(tabs('memory-system')).toEqual(['space', 'wm']);
-    expect(tabs('turn-runtime', 'media-studio')).toEqual(['flow', 'media']);
-    expect(tabs('memory-system', 'turn-runtime', 'media-studio')).toEqual(['space', 'wm', 'flow', 'media']);
+    expect(tabs('conversation-core')).toEqual(['space', 'personas', 'wm']);
+    expect(tabs('memory-system')).toEqual(['memory']);
+    expect(tabs('turn-runtime', 'media-studio')).toEqual(['media', 'flow']);
+    expect(tabs('conversation-core', 'memory-system', 'turn-runtime', 'media-studio')).toEqual(['space', 'media', 'personas', 'wm', 'flow', 'memory']);
+    expect(resolveRoute('cognitive')).toEqual({ nav: 'cognitive', subTab: 'space' });
+    expect(resolveRoute('cognitive', 'personas')).toEqual({ nav: 'cognitive', subTab: 'personas' });
     for (const name of ['memory-ledger', 'memory-recent', 'memory-distill', 'memory-recall']) {
       expect(resolveRoute(`ext:${name}`).nav).toBe('extensions');
     }
+  });
+
+  it('routes platform setup and saved history directly and retires the raw configuration editor', () => {
+    for (const path of ['configs', 'approvals', 'rules', 'platforms', 'conversation', 'plugins', 'media', 'logs',
+      'config/platforms', 'config/raw-json', 'config/sessions', 'config/storage', 'system/storage', 'data/conversations',
+      'extensions/mcp-skills', 'config/', 'unknown/approvals', 'ext:', 'ext:ext-subagent/wm', 'ext:a?b', 'constructor']) {
+      const [nav, tab] = path.split('/');
+      expect(resolveRoute(nav!, tab), path).toEqual({ nav: 'overview', subTab: 'dashboard' });
+    }
+    expect(resolveRoute('config')).toEqual({ nav: 'config', subTab: 'ai' });
+    expect(resolveRoute('bots', 'platforms')).toEqual({nav: 'bots', subTab: 'platforms'});
+    expect(resolveRoute('observability', 'conversations')).toEqual({nav: 'observability', subTab: 'conversations'});
+    expect(resolveRoute('ext:ext-subagent')).toEqual({ nav: 'extensions', subTab: 'installed', extPlugin: 'ext-subagent' });
+    expect(resolveRoute('ext:ext-mcp-skills')).toEqual({ nav: 'extensions', subTab: 'mcp' });
+    expect(resolveRoute('extensions', 'skills')).toEqual({ nav: 'extensions', subTab: 'skills' });
+    expect(resolveRoute('cognitive', 'space')).toEqual({nav: 'cognitive', subTab: 'space'});
+    expect(resolveRoute('models', 'routing')).toEqual({nav: 'models', subTab: 'routing'});
+    expect(read('web/src/components/CommandPalette.tsx')).not.toMatch(/raw-json|源码配置/);
   });
 
   it('removes echarts from manifests and renders working-memory charts with SVG', () => {
@@ -71,8 +92,9 @@ describe('P4.5 frontend slimming', () => {
     expect(lineCount).toBeLessThan(700);
     expect(source).toMatch(/<SchemaForm\s+schema=\{SYSTEM_SCHEMA\}/);
     expect(source).not.toContain('endpoints.json');
-    expect(source).toContain("from './config-visual/PluginConfigsEditor'");
-    expect(source).toContain("from './config-visual/BootStateViewer'");
+    expect(source).not.toContain('config-visual/');
+    expect(source).not.toContain('JSON 源码');
+    expect(read('web/src/views/SystemView.tsx')).toContain('/api/admins');
     expect(source).not.toMatch(/\bTODO\b|NotImplemented|it\.skip|it\.todo/);
   });
 

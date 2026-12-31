@@ -3,6 +3,7 @@ import { Activity, Plus, RefreshCw, Save, Search, Trash2, Wand2, X } from 'lucid
 import { Modal, Select } from '../components/ui/coss';
 import { formatScopeKey } from '../lib/humanize';
 import { api, cn, errorCopy } from '../lib/utils';
+import type { DraftControls } from './config-drafts';
 
 interface Rule {
   id?: string;
@@ -99,11 +100,15 @@ function scopeLabel(sessionId: string): string {
     : formatScopeKey(sessionId).label;
 }
 
-export function SessionRulesPanel({ showToast }: { showToast: (text: string, type?: 'info' | 'error' | 'success') => void }) {
+export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef, saving: batchSaving }: DraftControls & {
+  showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
+}) {
   const [data, setData] = React.useState<RulePayload>({ rules: [], defaultRateLimitPerMin: 12, plugins: [], models: [], personas: [], personaLabels: {} });
   const [active, setActive] = React.useState<ActiveSession[]>([]);
   const [loading, setLoading] = React.useState(true);
-  const [saving, setSaving] = React.useState(false);
+  const [deleting, setSaving] = React.useState(false);
+  const saving = deleting || batchSaving;
+  const [baseline, setBaseline] = React.useState<Rule>(EMPTY_FORM);
   const [form, setForm] = React.useState<Rule>(EMPTY_FORM);
   const [editing, setEditing] = React.useState<string | null>(null);
   const [query, setQuery] = React.useState('');
@@ -116,7 +121,15 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
   const [selectedPresetId, setSelectedPresetId] = React.useState('');
   const [lastSingleSessionId, setLastSingleSessionId] = React.useState('');
 
-  const load = React.useCallback(async () => {
+  const dirty = JSON.stringify(form) !== JSON.stringify(baseline);
+  React.useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
+  const replaceForm = (next: Rule) => {
+    setBaseline(next);
+    setForm(next);
+  };
+  const allowReplace = () => !saving && (!dirty || window.confirm('放弃当前会话规则的未保存修改？'));
+
+  const load = React.useCallback(async (silent = false) => {
     setLoading(true);
     try {
       const [rulesData, activeData] = await Promise.all([
@@ -126,37 +139,41 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
       setData({ ...rulesData, rules: Array.isArray(rulesData.rules) ? rulesData.rules : [] });
       setActive(Array.isArray(activeData.sessions) ? activeData.sessions : []);
     } catch (err) {
+      if (silent) return false;
       showToast(errorCopy('读取会话规则失败', '请刷新页面后重试', err), 'error');
     } finally {
       setLoading(false);
     }
+    return true;
   }, [showToast]);
 
   React.useEffect(() => { void load(); }, [load]);
 
   const startEdit = (rule: Rule) => {
+    if (!allowReplace()) return;
     const nextScope: RuleScopeMode = rule.sessionId === GLOBAL_SESSION_ID ? 'all' : 'single';
     setScopeMode(nextScope);
     if (nextScope === 'single') setLastSingleSessionId(rule.sessionId);
     setSelectedPresetId('');
     setEditing(rule.sessionId);
-    setForm({ ...rule, disabledPlugins: [...(rule.disabledPlugins ?? [])], variables: { ...(rule.variables ?? {}) } });
+    replaceForm({ ...rule, disabledPlugins: [...(rule.disabledPlugins ?? [])], variables: { ...(rule.variables ?? {}) } });
   };
 
   const reset = () => {
+    if (!allowReplace()) return;
     setEditing(null);
     setSelectedPresetId('');
-    setForm(scopeMode === 'all' ? { ...EMPTY_FORM, sessionId: GLOBAL_SESSION_ID } : EMPTY_FORM);
+    replaceForm(scopeMode === 'all' ? { ...EMPTY_FORM, sessionId: GLOBAL_SESSION_ID } : EMPTY_FORM);
   };
 
   const switchScope = (next: RuleScopeMode) => {
-    if (next === scopeMode) return;
+    if (next === scopeMode || !allowReplace()) return;
     setSelectedPresetId('');
     if (next === 'all') {
       if (form.sessionId && form.sessionId !== GLOBAL_SESSION_ID) setLastSingleSessionId(form.sessionId);
       const globalRule = data.rules.find((rule) => rule.sessionId === GLOBAL_SESSION_ID);
       setEditing(globalRule ? GLOBAL_SESSION_ID : null);
-      setForm({
+      replaceForm({
         ...(globalRule ?? EMPTY_FORM),
         sessionId: GLOBAL_SESSION_ID,
         disabledPlugins: [...(globalRule?.disabledPlugins ?? [])],
@@ -166,7 +183,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
       const target = lastSingleSessionId || simSession.trim();
       const existing = data.rules.find((rule) => rule.sessionId === target);
       setEditing(existing?.sessionId ?? null);
-      setForm({
+      replaceForm({
         ...(existing ?? EMPTY_FORM),
         sessionId: target,
         disabledPlugins: [...(existing?.disabledPlugins ?? [])],
@@ -176,14 +193,16 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
     setScopeMode(next);
   };
 
-  const save = async (draft: Rule = form, successMessage = '会话规则已保存') => {
-    const sessionId = scopeMode === 'all' ? GLOBAL_SESSION_ID : draft.sessionId.trim();
-    if (!sessionId) {
-      showToast('请填写目标对话标识（如 group:123456 或 private:u01）后再保存', 'error');
-      return;
-    }
-    setSaving(true);
-    try {
+  React.useImperativeHandle(editorRef, () => ({
+    discard: () => {
+      setForm(baseline);
+      setSelectedPresetId('');
+    },
+    save: async () => {
+      if (deleting) throw new Error('正在删除规则，请稍后再试');
+      const draft = form;
+      const sessionId = scopeMode === 'all' ? GLOBAL_SESSION_ID : draft.sessionId.trim();
+      if (!sessionId) throw new Error('请填写目标对话标识（如 group:123456 或 private:u01）后再保存');
       await api('POST', '/api/ext/ext-session-rules/rules', {
         ...draft,
         sessionId,
@@ -191,17 +210,12 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
         ...(draft.personaId ? { personaId: draft.personaId } : {}),
         ...(draft.modelOverride?.uid ? { modelOverride: draft.modelOverride } : {}),
       });
-      await load();
       setEditing(sessionId);
-      setForm({ ...draft, sessionId, disabledPlugins: [...(draft.disabledPlugins ?? [])], variables: { ...(draft.variables ?? {}) } });
+      replaceForm({ ...draft, sessionId, disabledPlugins: [...(draft.disabledPlugins ?? [])], variables: { ...(draft.variables ?? {}) } });
       if (scopeMode === 'single') setLastSingleSessionId(sessionId);
-      showToast(successMessage, 'success');
-    } catch (err) {
-      showToast(errorCopy('保存会话规则失败', '请刷新页面后重试', err), 'error');
-    } finally {
-      setSaving(false);
-    }
-  };
+      return await load(true) ? {} : { warning: '会话规则已保存，但刷新失败，请重新加载。' };
+    },
+  }));
 
   const applyPreset = (preset: ScenarioPreset) => {
     const next: Rule = {
@@ -215,12 +229,10 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
     };
     setSelectedPresetId(preset.id);
     setForm(next);
-    if (scopeMode === 'all') {
-      setEditing(GLOBAL_SESSION_ID);
-    }
   };
 
   const restoreInherit = async () => {
+    if (!allowReplace()) return;
     const sessionId = form.sessionId.trim();
     if (!sessionId || sessionId === GLOBAL_SESSION_ID) {
       showToast('请先选择单个对话空间，再恢复继承全局', 'error');
@@ -232,7 +244,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
       await load();
       setEditing(null);
       setSelectedPresetId('');
-      setForm({ ...EMPTY_FORM, sessionId });
+      replaceForm({ ...EMPTY_FORM, sessionId });
       setLastSingleSessionId(sessionId);
       showToast(`已删除「${scopeLabel(sessionId)}」的独立规则，恢复继承全局`, 'success');
     } catch (err) {
@@ -243,17 +255,21 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
   };
 
   const remove = async (rule: Rule) => {
+    if (saving || (editing === rule.sessionId && !allowReplace())) return;
+    setSaving(true);
     try {
       await api('DELETE', `/api/ext/ext-session-rules/rules/${encodeURIComponent(rule.sessionId)}`);
       if (editing === rule.sessionId) {
         setEditing(null);
         setSelectedPresetId('');
-        setForm(scopeMode === 'all' ? { ...EMPTY_FORM, sessionId: GLOBAL_SESSION_ID } : EMPTY_FORM);
+        replaceForm(scopeMode === 'all' ? { ...EMPTY_FORM, sessionId: GLOBAL_SESSION_ID } : EMPTY_FORM);
       }
       await load();
       showToast(rule.sessionId === GLOBAL_SESSION_ID ? '全局默认规则已删除' : '独立会话规则已删除', 'success');
     } catch (err) {
       showToast(errorCopy('删除规则失败', '请刷新页面后重试', err), 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -277,6 +293,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
   };
 
   const selectActiveSession = (session: ActiveSession) => {
+    if (!allowReplace()) return;
     const existing = data.rules.find((rule) => rule.sessionId === session.sessionId);
     setSimSession(session.sessionId);
     setSimChatType(session.chatType);
@@ -284,7 +301,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
     setSelectedPresetId('');
     setLastSingleSessionId(session.sessionId);
     setEditing(existing?.sessionId ?? null);
-    setForm({
+    replaceForm({
       ...(existing ?? EMPTY_FORM),
       sessionId: session.sessionId,
       disabledPlugins: [...(existing?.disabledPlugins ?? [])],
@@ -300,7 +317,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
   const previewRate = form.rateLimitPerMin ?? data.defaultRateLimitPerMin;
 
   return (
-    <div className="space-y-4">
+    <fieldset disabled={saving} data-config-dirty={dirty || saving} className="min-w-0 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">对话专属规则</h2>
@@ -371,7 +388,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
             <button
               type="button"
               disabled={saving || (scopeMode === 'single' && !form.sessionId.trim())}
-              onClick={() => void save(form, `「${activePreset.label}」已应用并热生效`)}
+              onClick={onSave}
               className="inline-flex items-center gap-1 rounded-lg bg-teal-700 px-2.5 py-1.5 text-[12px] font-medium text-white disabled:opacity-40 dark:bg-teal-500 dark:text-teal-950"
             >
               <Wand2 className="size-3" />{saving ? '应用中…' : '一键应用并热生效'}
@@ -458,7 +475,7 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
                 </button>
               ) : null}
               {editing && <button type="button" className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-[12px] text-zinc-500 dark:border-zinc-800" onClick={reset}><X className="size-3" />取消</button>}
-              <button type="button" disabled={saving} onClick={() => void save()} className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1.5 text-[12px] text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950"><Save className="size-3" />{saving ? '保存中…' : '保存规则'}</button>
+              <button type="button" disabled={saving} onClick={onSave} className="inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1.5 text-[12px] text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950"><Save className="size-3" />{saving ? '保存中…' : '保存规则'}</button>
             </div>
           </div>
 
@@ -525,6 +542,6 @@ export function SessionRulesPanel({ showToast }: { showToast: (text: string, typ
           {pendingDeleteRule?.sessionId === GLOBAL_SESSION_ID ? '单独配置的对话仍会保留自己的规则。' : '可随时再次为该对话创建新的规则覆盖。'}
         </p>
       </Modal>
-    </div>
+    </fieldset>
   );
 }

@@ -149,7 +149,7 @@ describe('P3 durable memory', () => {
     expect(llm.calls).toHaveLength(2);
   });
 
-  it.each([false, true])('recovers eligible inputs after stale approval and restart (preexisting cursor: %s)', async (legacy) => {
+  it.each([false, true])('retries a stale batch but never rewinds a settled cursor after restart (preexisting cursor: %s)', async (legacy) => {
     const initialDb = openLedgerDb();
     cleanups.push(() => initialDb.close());
     const cognitive = createCognitiveLedger(initialDb);
@@ -186,6 +186,13 @@ describe('P3 durable memory', () => {
     const expected = [...ids.slice(1), extra.id];
     llm.controller.reply = JSON.stringify({ [key]: { content: '有效草稿', claimIds: expected } });
     const run = make(reopened);
+    if (legacy) {
+      expect(await run()).toBe(0);
+      expect(llm.calls).toHaveLength(0);
+      expect(reopened.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(initial.at(-1)!.seq);
+      expect(reopened.prepare("SELECT 1 FROM ledger_meta WHERE key LIKE 'profile-review-batch:%'").get()).toBeUndefined();
+      return;
+    }
     expect(await run()).toBe(1);
     const prompt = JSON.parse(String(llm.calls.at(-1)?.messages.at(-1)?.content)) as { claims: { id: string }[] };
     expect(prompt.claims.map(({ id }) => id)).toEqual(expected);

@@ -1,29 +1,13 @@
 import * as React from 'react';
-import {
-  Brain,
-  Check,
-  Download,
-  Eye,
-  Pencil,
-  Plus,
-  Search,
-  Trash2,
-  Wrench,
-  Zap,
-} from 'lucide-react';
-import {
-  Badge,
-  Button,
-  EmptyState,
-  Input,
-  TooltipHint,
-} from '../../components/ui/coss';
-import { cn, formatContextWindow } from '../../lib/utils';
+import { Check, Pencil, Plus, Search, Trash2, Zap } from 'lucide-react';
+import { Badge, Button, EmptyState, Input, Select, TooltipHint } from '../../components/ui/coss';
+import { formatContextWindow } from '../../lib/utils';
 import { isEmbeddingProvider, providerOriginLabel, providerOriginVariant } from './format';
+import { canSetChatPrimary, capabilityOptions, filterModels, selectCandidates, type JoinStatus } from './providerWorkflow';
 import type { ProviderModelView, ProviderSourceView, ProviderView } from './types';
 
 export interface ProviderModelsPanelProps {
-  source: ProviderSourceView | null;
+  source: ProviderSourceView;
   draftDirty: boolean;
   providers: ProviderView[];
   candidates: ProviderModelView[] | null;
@@ -31,11 +15,16 @@ export interface ProviderModelsPanelProps {
   candidateError: string;
   testingUid: string | null;
   togglingUid: string | null;
-  addingCandidateUid: string | null;
+  joining: { completed: number; total: number } | null;
+  joinResults: ReadonlyMap<string, JoinStatus>;
+  primaryUid: string | null | undefined;
+  settingPrimary: string | null;
   deletingUid: string | null;
+  onSetPrimary: (provider: ProviderView) => void;
   onPreview: () => void;
   onAddManual: () => void;
   onQuickAddCandidate: (candidate: ProviderModelView) => void;
+  onAddCandidates: (candidates: ProviderModelView[]) => void;
   onOpenCandidate: (candidate: ProviderModelView) => void;
   onEdit: (provider: ProviderView) => void;
   onDelete: (provider: ProviderView) => void;
@@ -44,337 +33,207 @@ export interface ProviderModelsPanelProps {
   onCloseCandidates: () => void;
 }
 
-function EnableCheckbox({
-  checked,
-  busy,
-  label,
-  onChange,
-}: {
-  checked: boolean;
-  busy: boolean;
+function ModelFilter({ label, query, capability, setQuery, setCapability }: {
   label: string;
-  onChange: (next: boolean) => void;
+  query: string;
+  capability: string;
+  setQuery: (value: string) => void;
+  setCapability: (value: string) => void;
 }) {
   return (
-    <button
-      type="button"
-      role="checkbox"
-      aria-checked={checked}
-      aria-label={label}
-      title={label}
-      disabled={busy}
-      onClick={() => onChange(!checked)}
-      className={cn(
-        'flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-[6px] border transition-colors',
-        checked
-          ? 'border-[var(--coss-brand)] bg-[var(--coss-brand)] text-[var(--coss-brand-btn-fg)]'
-          : 'border-zinc-300 bg-transparent text-transparent hover:border-zinc-400 dark:border-zinc-600 dark:hover:border-zinc-500',
-        busy && 'opacity-60',
-      )}
-    >
-      <Check className="size-3" />
-    </button>
+    <div className="grid grid-cols-[minmax(0,1fr)_7rem] gap-2">
+      <div className="relative">
+        <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
+        <Input inputSize="sm" value={query} onChange={event => setQuery(event.target.value)}
+          placeholder={label} className="pl-9" aria-label={label} />
+      </div>
+      <Select selectSize="sm" value={capability} onValueChange={setCapability}
+        aria-label={`${label}的能力`} options={capabilityOptions} />
+    </div>
   );
 }
 
-/**
- * 模型清单：已配置模型（勾选启用）+ 上游候选（点 + 按需添加）。
- * 用细线列表代替逐行卡片，只保留「路由在用」这一个有决策价值的徽章。
- */
-export function ProviderModelsPanel({
-  source,
-  draftDirty,
-  providers,
-  candidates,
-  candidatesLoading,
-  candidateError,
-  testingUid,
-  togglingUid,
-  addingCandidateUid,
-  deletingUid,
-  onPreview,
-  onAddManual,
-  onQuickAddCandidate,
-  onOpenCandidate,
-  onEdit,
-  onDelete,
-  onToggle,
-  onTest,
-  onCloseCandidates,
-}: ProviderModelsPanelProps) {
-  const [query, setQuery] = React.useState('');
-  const [candidateQuery, setCandidateQuery] = React.useState('');
-
-  const normalized = query.trim().toLowerCase();
-  const matches = (uid: string): boolean => !normalized || uid.toLowerCase().includes(normalized);
-  const visibleProviders = React.useMemo(
-    () => providers.filter((provider) => matches(provider.uid)),
-    [providers, normalized],
-  );
-  const normalizedCandidateQuery = candidateQuery.trim().toLowerCase();
-  const visibleCandidates = React.useMemo(
-    () =>
-      (candidates ?? []).filter((candidate) => {
-        if (!normalizedCandidateQuery) return true;
-        return (
-          candidate.uid.toLowerCase().includes(normalizedCandidateQuery) ||
-          candidate.model.toLowerCase().includes(normalizedCandidateQuery)
-        );
-      }),
-    [candidates, normalizedCandidateQuery],
-  );
-  const candidateCount = (candidates ?? []).filter((candidate) => !candidate.configured).length;
-  const enabledCount = providers.filter((provider) => provider.enable).length;
-
+function ModelName({ model }: { model: ProviderModelView | ProviderView }) {
+  const caps = 'effectiveCapabilities' in model ? model.effectiveCapabilities : model.capabilities;
+  const traits = capabilityOptions.filter(option => option.value !== 'all' && option.value !== 'chat'
+    && caps[option.value as keyof typeof caps]).map(option => option.label);
+  const ctx = formatContextWindow(model.contextLength);
+  const output = formatContextWindow(model.maxOutputTokens);
   return (
-    <section className="space-y-3 border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div>
-          <h3 className="flex flex-wrap items-center gap-2 text-[13.5px] font-semibold text-zinc-900 dark:text-zinc-50">
-            <Wrench className="size-3.5 text-zinc-400" />
-            模型
-            <span className="font-mono text-[12px] font-normal text-zinc-400">
-              {enabledCount}/{providers.length} 启用
-            </span>
-            {candidates !== null && candidateCount > 0 && (
-              <span className="text-[12px] font-normal text-zinc-400">{candidateCount} 个可添加</span>
-            )}
-          </h3>
-          <p className="mt-1 text-[12px] text-zinc-500 dark:text-zinc-400">
-            {draftDirty
-              ? '有未保存修改：探测模型时会先自动保存'
-              : '点「探测模型」获取上游列表，再点 + 按需添加到已启用模型'}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button variant="outline" size="xs" loading={candidatesLoading} onClick={onPreview}>
-            <Download className="size-3.5" />
-            预览上游
-          </Button>
-          <Button variant="ghost" size="xs" onClick={onAddManual}>
-            <Plus className="size-3.5" />
-            手动添加
-          </Button>
-        </div>
-      </div>
+    <span className="block min-w-0">
+      <span className="block break-all font-mono text-[13px] font-medium">{model.model || model.uid}</span>
+      <span className="block text-xs text-[var(--coss-muted)]">
+        {[ctx && `上下文 ${ctx}`, output && `输出 ${output}`, ...traits].filter(Boolean).join(' · ')}
+      </span>
+    </span>
+  );
+}
 
-      <div className="relative">
-        <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
-        <Input
-          inputSize="sm"
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="搜索模型"
-          className="pl-9"
-          aria-label="搜索模型"
-        />
+function CandidateList({ candidates, providers, joining, joinResults, onCloseCandidates,
+  onAddCandidates, onQuickAddCandidate, onOpenCandidate }: ProviderModelsPanelProps) {
+  const [query, setQuery] = React.useState('');
+  const [capability, setCapability] = React.useState('all');
+  const [selected, setSelected] = React.useState(new Set<string>());
+  const [limit, setLimit] = React.useState(60);
+  const models = React.useMemo(() => {
+    const configured = new Set(providers.map(provider => provider.uid));
+    return (candidates ?? []).map(model => configured.has(model.uid) ? { ...model, configured: true } : model);
+  }, [candidates, providers]);
+  React.useEffect(() => {
+    setSelected(previous => {
+      const removed = models.filter(model => model.configured && previous.has(model.uid));
+      return removed.length ? selectCandidates(previous, removed, false) : previous;
+    });
+  }, [models]);
+  const visible = filterModels(models, query, capability);
+  const available = visible.filter(model => !model.configured);
+  const allChecked = available.length > 0 && available.every(model => selected.has(model.uid));
+  const chosen = models.filter(model => !model.configured && selected.has(model.uid));
+  const hidden = chosen.length - available.filter(model => selected.has(model.uid)).length;
+  const failed = models.filter(model => !model.configured && joinResults.get(model.uid) === 'failed');
+  const configuredCount = models.filter(model => model.configured).length;
+  const busy = Boolean(joining);
+  return (
+    <div className="space-y-2 border-b border-[var(--coss-border)] pb-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="text-[13px] font-medium">探测到的模型（可添加）</h4>
+        <Button variant="ghost" size="xs" onClick={onCloseCandidates}>收起</Button>
       </div>
-
-      {visibleProviders.length === 0 ? (
-        <EmptyState
-          icon={<Wrench className="size-4" />}
-          title={providers.length === 0 ? '还没有模型' : '没有匹配的模型'}
-          description={
-            providers.length === 0
-              ? source
-                ? '点上方「探测模型」拉取上游模型，或手动添加'
-                : '先保存来源配置，再探测模型'
-              : '清空搜索词再试'
-          }
-          className="px-2 py-6"
-        />
+      <ModelFilter label="搜索候选模型" query={query} capability={capability} setQuery={setQuery} setCapability={setCapability} />
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className="text-[var(--coss-muted)]">匹配 {visible.length}/{models.length} · 共 {configuredCount} 个已存在</span>
+        <Button size="xs" variant="outline" disabled={busy || !available.length}
+          onClick={() => setSelected(selectCandidates(selected, available, !allChecked))}>
+          {allChecked ? '取消全选' : '全选筛选结果'} ({available.length})
+        </Button>
+        {chosen.length > 0 && <Button size="xs" variant="ghost" onClick={() => setSelected(new Set())}>清空选择</Button>}
+        <Button size="sm" variant="brand" disabled={!chosen.length || busy} onClick={() => onAddCandidates(chosen)}>
+          {joining ? `加入中 ${joining.completed}/${joining.total}` : `加入所选 (${chosen.length})`}
+        </Button>
+        {hidden > 0 && <span>含筛选外 {hidden} 个</span>}
+      </div>
+      {failed.length > 0 && (
+        <div role="status" className="flex flex-wrap items-center gap-2 text-xs text-rose-600 dark:text-rose-400">
+          {failed.length} 个加入失败，请检查模型信息和连接
+          <Button variant="outline" size="xs" disabled={busy} onClick={() => onAddCandidates(failed)}>重试全部失败项</Button>
+        </div>
+      )}
+      {!visible.length ? (
+        <p className="py-2 text-xs text-[var(--coss-muted)]">{models.length ? '没有匹配的候选模型' : '上游没有返回模型，可手动添加'}</p>
       ) : (
-        <div>
-          {visibleProviders.map((provider) => {
-            const ctx = formatContextWindow(provider.contextLength);
-            const maxOutput = formatContextWindow(provider.maxOutputTokens);
-            const roleRefs = provider.roleRefs ?? [];
+        <div className="max-h-80 divide-y divide-[var(--coss-border)] overflow-y-auto">
+          {visible.slice(0, limit).map(candidate => (
+            <div key={candidate.uid} className="flex items-center gap-1 py-2">
+              <label className="flex min-w-0 flex-1 items-center gap-2 py-1">
+                <input type="checkbox" className="size-4 shrink-0 accent-[var(--coss-brand)]"
+                  aria-label={`选择 ${candidate.uid}`} disabled={candidate.configured || busy}
+                  checked={!candidate.configured && selected.has(candidate.uid)}
+                  onChange={event => setSelected(selectCandidates(selected, [candidate], event.target.checked))} />
+                <ModelName model={candidate} />
+              </label>
+              {candidate.configured ? (
+                <span className="inline-flex items-center gap-1 text-xs text-[var(--coss-muted)]">
+                  <Check className="size-3.5" />{joinResults.get(candidate.uid) === 'added' ? '已添加' : '已存在'}
+                </span>
+              ) : (
+                <>
+                  <Button variant="outline" size="xs" disabled={busy} aria-label={`添加模型 ${candidate.uid}`}
+                    onClick={() => onQuickAddCandidate(candidate)}>
+                    {joinResults.get(candidate.uid) === 'failed' ? '失败 · 重试' : '加入'}
+                  </Button>
+                  <Button variant="ghost" size="xs" disabled={busy} onClick={() => onOpenCandidate(candidate)}>详细添加</Button>
+                </>
+              )}
+            </div>
+          ))}
+          {visible.length > limit && <Button variant="ghost" size="sm" onClick={() => setLimit(limit + 60)}>显示更多</Button>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ProviderModelsPanel(props: ProviderModelsPanelProps) {
+  const { source, draftDirty, providers, candidates, candidatesLoading, candidateError, testingUid,
+    togglingUid, primaryUid, settingPrimary, deletingUid, onPreview, onSetPrimary,
+    onAddManual, onEdit, onDelete, onToggle, onTest } = props;
+  const [query, setQuery] = React.useState('');
+  const [capability, setCapability] = React.useState('all');
+  const visibleProviders = filterModels(providers, query, capability);
+  const enabledCount = providers.filter(provider => provider.effectiveEnabled).length;
+  return (
+    <section className="space-y-3 border-t border-[var(--coss-border)] pt-4">
+      {candidatesLoading && <p role="status" className="text-xs">正在探测上游模型…</p>}
+      {candidateError && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 break-all text-xs text-rose-600 dark:text-rose-400">
+          {candidateError}
+          <Button variant="outline" size="xs" onClick={onPreview}>重试探测</Button>
+        </div>
+      )}
+      {candidates !== null && <CandidateList {...props} />}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-[13.5px] font-semibold">已添加模型 <span className="text-xs font-normal text-[var(--coss-muted)]">{enabledCount}/{providers.length} 生效</span></h3>
+        <Button variant="outline" size="xs" disabled={draftDirty} onClick={onAddManual}>
+          <Plus className="size-3.5" />手动添加
+        </Button>
+      </div>
+      {providers.length > 0 && <ModelFilter label="搜索已添加模型" query={query} capability={capability} setQuery={setQuery} setCapability={setCapability} />}
+      {visibleProviders.length === 0 ? (
+        <EmptyState title={providers.length ? '没有匹配的模型' : '还没有模型'}
+          description={providers.length ? '请调整筛选条件' : source.protocol === 'builtin' ? '内置来源不支持探测' : '从上方探测结果中选择，或手动添加'}
+          className="px-2 py-4" />
+      ) : (
+        <div className="divide-y divide-[var(--coss-border)]">
+          {visibleProviders.map(provider => {
             const embedding = isEmbeddingProvider(provider);
             return (
-              <div
-                key={provider.uid}
-                className={cn(
-                  'flex flex-wrap items-center gap-2.5 border-b border-black/[0.06] py-2.5 dark:border-white/[0.06]',
-                  !provider.effectiveEnabled && 'opacity-60',
-                )}
-              >
-                <EnableCheckbox
-                  checked={provider.enable}
-                  busy={togglingUid === provider.uid}
-                  label={provider.enable ? `停用模型 ${provider.uid}` : `启用模型 ${provider.uid}`}
-                  onChange={(next) => onToggle(provider.uid, next)}
-                />
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <span className="break-all font-mono text-[13px] font-medium text-zinc-900 dark:text-zinc-100">
-                      {provider.model || provider.uid}
-                    </span>
-                    {ctx && <span className="font-mono text-[12px] text-zinc-400">{ctx}</span>}
-                    {maxOutput && (
-                      <span className="font-mono text-[12px] text-zinc-400">输出 {maxOutput}</span>
-                    )}
-                    {!embedding && (
-                      <span className="inline-flex items-center gap-1.5 text-zinc-400">
-                        {provider.effectiveCapabilities.vision && (
-                          <TooltipHint content="支持图像视觉输入">
-                            <Eye className="size-3.5 text-teal-600 dark:text-teal-400" aria-label="支持视觉" />
-                          </TooltipHint>
-                        )}
-                        {provider.effectiveCapabilities.tools && (
-                          <TooltipHint content="支持工具调用 (Function Calling)">
-                            <Wrench className="size-3.5 text-zinc-500 dark:text-zinc-400" aria-label="支持工具" />
-                          </TooltipHint>
-                        )}
-                        {provider.effectiveCapabilities.reasoning && (
-                          <TooltipHint content="支持深度思考 / 推理链">
-                            <Brain className="size-3.5 text-amber-600 dark:text-amber-400" aria-label="支持思考" />
-                          </TooltipHint>
-                        )}
-                      </span>
-                    )}
-                    {provider.manual && (
-                      <Badge variant={providerOriginVariant(provider)} size="xs">
-                        {providerOriginLabel(provider)}
-                      </Badge>
-                    )}
-                    {!provider.sourceEnabled && <span className="text-[12px] text-amber-600 dark:text-amber-400">来源已停用</span>}
-                    {provider.orphan && <span className="text-[12px] text-amber-600 dark:text-amber-400">来源已删除</span>}
-                    {roleRefs.length > 0 && (
-                      <TooltipHint content={`正被任务路由使用：${roleRefs.join('、')}`}>
-                        <Badge variant="secondary" size="xs">
-                          路由在用
-                        </Badge>
+              <div key={provider.uid} className="flex flex-wrap items-center gap-2 py-2.5">
+                <div className="min-w-0 flex-[1_1_12rem] space-y-1">
+                  <ModelName model={provider} />
+                  <div className="flex flex-wrap items-center gap-1 text-xs">
+                    {provider.uid === primaryUid && <Badge variant="info" size="xs">主聊天模型</Badge>}
+                    {provider.manual && <Badge variant={providerOriginVariant(provider)} size="xs">{providerOriginLabel(provider)}</Badge>}
+                    {!provider.enabled && <span>模型已停用</span>}
+                    {!provider.sourceEnabled && <span>来源已停用</span>}
+                    {provider.orphan && <span>来源已删除</span>}
+                    {provider.roleRefs.length > 0 && (
+                      <TooltipHint content={`正被任务路由使用：${provider.roleRefs.join('、')}`}>
+                        <Badge variant="secondary" size="xs">路由在用</Badge>
                       </TooltipHint>
                     )}
                   </div>
                 </div>
-                <div className="flex shrink-0 items-center gap-0.5">
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+                <div className="flex flex-wrap items-center gap-1">
+                  {primaryUid !== undefined && provider.uid !== primaryUid && canSetChatPrimary(provider) && (
+                    <Button variant="outline" size="xs" loading={settingPrimary === provider.uid}
+                      disabled={draftDirty || Boolean(togglingUid)} onClick={() => onSetPrimary(provider)}>
+                      设为主聊天模型
+                    </Button>
+                  )}
+                  <Button variant="ghost" size="xs" disabled={embedding} loading={testingUid === provider.uid}
                     aria-label={embedding ? `向量模型 ${provider.uid} 不支持单模型测试` : `测试模型 ${provider.uid}`}
-                    title={
-                      embedding
-                        ? '向量模型不支持单模型测试：到「向量引擎」用实际检索验证'
-                        : '测试模型可用性'
-                    }
-                    disabled={embedding}
-                    loading={testingUid === provider.uid}
-                    onClick={() => onTest(provider.uid)}
-                  >
-                    <Zap className="size-3.5" />
+                    title={embedding ? '向量模型不支持单模型测试：到「向量引擎」用实际检索验证' : '测试模型可用性'}
+                    onClick={() => onTest(provider.uid)}>
+                    <Zap className="size-3.5" />测试
                   </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
-                    aria-label={`编辑模型 ${provider.uid}`}
-                    title={provider.manual ? '编辑手动模型' : '编辑能力覆盖'}
-                    onClick={() => onEdit(provider)}
-                  >
+                  <Button variant="ghost" size="xs" loading={togglingUid === provider.uid} disabled={Boolean(togglingUid)}
+                    aria-label={`${provider.enabled ? '停用' : '启用'}模型 ${provider.uid}`}
+                    onClick={() => onToggle(provider.uid, !provider.enabled)}>
+                    {provider.enabled ? '停用' : '启用'}
+                  </Button>
+                  <Button variant="ghost" size="icon" className="size-8" aria-label={`编辑模型 ${provider.uid}`}
+                    title={provider.manual ? '编辑手动模型' : '编辑能力覆盖'} onClick={() => onEdit(provider)}>
                     <Pencil className="size-3.5" />
                   </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="size-8 text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400"
-                    aria-label={`删除模型 ${provider.uid}`}
-                    title={provider.manual ? '删除手动模型' : '删除并加入忽略清单'}
-                    loading={deletingUid === provider.uid}
-                    onClick={() => onDelete(provider)}
-                  >
+                  <Button variant="ghost" size="icon" className="size-8 hover:text-rose-600" aria-label={`删除模型 ${provider.uid}`}
+                    title={provider.manual ? '删除手动模型' : '删除并加入忽略清单'} loading={deletingUid === provider.uid}
+                    onClick={() => onDelete(provider)}>
                     <Trash2 className="size-3.5" />
                   </Button>
                 </div>
               </div>
             );
           })}
-        </div>
-      )}
-
-      {candidates !== null && (
-        <div className="space-y-2 border-t border-black/[0.07] pt-3 dark:border-white/[0.07]">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="text-[12.5px] font-medium text-zinc-700 dark:text-zinc-300">
-              探测到的模型（可添加）
-              <span className="ml-2 font-normal text-zinc-400">
-                {candidateCount > 0 ? `${candidateCount} 个未添加` : '已全部添加'}
-              </span>
-            </h4>
-            <Button variant="ghost" size="xs" onClick={onCloseCandidates}>
-              收起
-            </Button>
-          </div>
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
-            <Input
-              inputSize="sm"
-              value={candidateQuery}
-              onChange={(event) => setCandidateQuery(event.target.value)}
-              placeholder="搜索候选模型"
-              className="pl-9"
-              aria-label="搜索候选模型"
-            />
-          </div>
-          {candidateError ? (
-            <div className="py-2 text-[12px] text-rose-600 dark:text-rose-400">{candidateError}</div>
-          ) : (candidates ?? []).length === 0 ? (
-            <p className="py-2 text-[12px] text-zinc-400">上游没有返回模型</p>
-          ) : visibleCandidates.length === 0 ? (
-            <p className="py-2 text-[12px] text-zinc-400">没有匹配的候选模型</p>
-          ) : (
-            <div className="max-h-72 overflow-y-auto">
-              {visibleCandidates.map((candidate) => {
-                const ctx = formatContextWindow(candidate.contextLength);
-                const maxOutput = formatContextWindow(candidate.maxOutputTokens);
-                return (
-                  <div
-                    key={candidate.uid}
-                    className="flex flex-wrap items-center gap-2.5 border-b border-black/[0.06] py-2 dark:border-white/[0.06]"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <span className="break-all font-mono text-[12.5px] text-zinc-800 dark:text-zinc-200">
-                        {candidate.model || candidate.uid}
-                      </span>
-                      {ctx && <span className="ml-2 font-mono text-[12px] text-zinc-400">{ctx}</span>}
-                      {maxOutput && (
-                        <span className="ml-2 font-mono text-[12px] text-zinc-400">
-                          输出 {maxOutput}
-                        </span>
-                      )}
-                    </div>
-                    {candidate.configured ? (
-                      <Button variant="ghost" size="xs" disabled>
-                        <Check className="size-3.5" />
-                        已添加
-                      </Button>
-                    ) : (
-                      <>
-                        <TooltipHint content="按上游元数据加入并启用">
-                          <Button
-                            variant="outline"
-                            size="icon"
-                            className="size-7 text-[var(--coss-brand-fg)]"
-                            aria-label={`添加模型 ${candidate.uid}`}
-                            title={`添加模型 ${candidate.uid}`}
-                            loading={addingCandidateUid === candidate.uid}
-                            disabled={addingCandidateUid !== null}
-                            onClick={() => onQuickAddCandidate(candidate)}
-                          >
-                            <Plus className="size-3.5" />
-                          </Button>
-                        </TooltipHint>
-                        <Button variant="ghost" size="xs" onClick={() => onOpenCandidate(candidate)}>
-                          详细添加
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
         </div>
       )}
     </section>

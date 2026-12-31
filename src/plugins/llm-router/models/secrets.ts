@@ -2,7 +2,6 @@ import { SECRET_PLACEHOLDER } from '../../../plugin-kit.ts';
 import { isSensitiveHeaderName } from '../redaction.ts';
 import { fail, has, plain, type Obj } from './shared.ts';
 
-export const MASKED_API_KEY = SECRET_PLACEHOLDER;
 export const MASKED_SECRET = SECRET_PLACEHOLDER;
 export { isSensitiveHeaderName };
 

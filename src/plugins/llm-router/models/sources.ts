@@ -8,7 +8,6 @@ import {
   stringRecord,
 } from './secrets.ts';
 import {
-  MAX_MODEL_UID_LENGTH,
   MAX_SOURCE_ID_LENGTH,
   PROTOCOLS,
   RESERVED_KEYS,
@@ -23,7 +22,6 @@ import {
 } from './shared.ts';
 import {
   loadStore,
-  withSchema,
   withStoreWrite,
   writeStoreFiles,
   type LoadedStore,
@@ -41,25 +39,6 @@ export function validateSourceId(raw: unknown): string {
     fail(400, 'Invalid source: "id" may only contain letters, digits, ".", "_" and "-" (no "/")');
   }
   return id;
-}
-
-export function validateModelUid(
-  raw: unknown,
-  label = 'model uid',
-): { uid: string; endpointId: string; modelId: string } {
-  if (typeof raw !== 'string' || !raw.trim()) {
-    fail(400, `Invalid ${label}: must be a non-empty string`);
-  }
-  const uid = raw.trim();
-  if (uid.length > MAX_MODEL_UID_LENGTH) {
-    fail(400, `Invalid ${label}: length must not exceed ${MAX_MODEL_UID_LENGTH}`);
-  }
-  if (/[\u0000-\u001f\u007f]/.test(uid)) {
-    fail(400, `Invalid ${label}: must not contain control characters`);
-  }
-  const parts = splitModelUid(uid);
-  if (!parts) fail(400, `Invalid ${label} "${uid}": expected "<endpointId>/<modelId>"`);
-  return { uid, ...parts };
 }
 
 function validateProtocol(raw: unknown): EndpointProtocol {
@@ -146,6 +125,7 @@ interface ParsedSourceInput {
 
 function parseSourceInput(raw: unknown): ParsedSourceInput {
   if (!plain(raw)) fail(400, 'Invalid source payload: expected a JSON object');
+  if ('enable' in raw || 'disabled' in raw) fail(400, 'Invalid source: use "enabled" only');
   const input: ParsedSourceInput = {};
   if (has(raw, 'id')) input.id = validateSourceId(raw.id);
   if (has(raw, 'protocol')) input.protocol = validateProtocol(raw.protocol);
@@ -230,14 +210,14 @@ export async function createSource(
     writeStoreFiles(dataDir, [
       {
         name: 'endpoints.json',
-        value: withSchema({ ...store.endpoints, endpoints: [...store.endpointsList, endpoint] }),
+        value: { ...store.endpoints, endpoints: [...store.endpointsList, endpoint] },
       },
     ]);
     return sourceView(endpoint, 0);
   });
 }
 
-function migrateSourceReferences(
+function renameSourceReferences(
   store: LoadedStore,
   fromId: string,
   toId: string,
@@ -247,10 +227,10 @@ function migrateSourceReferences(
   nextRoles: Obj;
   nextEmbedProfiles: Obj;
   nextIgnoredUids: string[];
-  migrated: Record<string, number>;
+  updated: Record<string, number>;
 } {
-  const migrated = { catalog: 0, overrides: 0, roles: 0, embedProfiles: 0, ignored: 0 };
-  const nextCatalog: Obj = { ...store.catalogRaw };
+  const updated = { catalog: 0, overrides: 0, roles: 0, embedProfiles: 0, ignored: 0 };
+  const nextCatalog: Obj = { ...store.catalog };
   const nextOverrides: Obj = { ...store.overrides };
   const catalogConflicts: string[] = [];
   const overrideConflicts: string[] = [];
@@ -272,7 +252,7 @@ function migrateSourceReferences(
       endpointId: toId,
       modelId: splitModelUid(nextUid)!.modelId,
     };
-    migrated.catalog += 1;
+    updated.catalog += 1;
   }
   for (const [uid, override] of Object.entries(store.overrides)) {
     const nextUid = moveUid(uid);
@@ -283,7 +263,7 @@ function migrateSourceReferences(
     }
     delete nextOverrides[uid];
     nextOverrides[nextUid] = override;
-    migrated.overrides += 1;
+    updated.overrides += 1;
   }
   if (catalogConflicts.length > 0 || overrideConflicts.length > 0) {
     fail(409, `Cannot rename source "${fromId}" to "${toId}": target model uids already exist`, {
@@ -303,7 +283,7 @@ function migrateSourceReferences(
       const nextUid = moveUid(nextConfig[field].trim());
       if (nextUid) {
         nextConfig[field] = nextUid;
-        migrated.roles += 1;
+        updated.roles += 1;
       }
     }
     nextRoles[role] = nextConfig;
@@ -319,7 +299,7 @@ function migrateSourceReferences(
       const nextUid = moveUid(nextProfile.modelUid.trim());
       if (nextUid) {
         nextProfile.modelUid = nextUid;
-        migrated.embedProfiles += 1;
+        updated.embedProfiles += 1;
       }
     }
     nextEmbedProfiles[modality] = nextProfile;
@@ -327,10 +307,10 @@ function migrateSourceReferences(
   const nextIgnoredUids = store.ignoredUids.map((uid) => {
     const nextUid = moveUid(uid);
     if (!nextUid) return uid;
-    migrated.ignored += 1;
+    updated.ignored += 1;
     return nextUid;
   });
-  return { nextCatalog, nextOverrides, nextRoles, nextEmbedProfiles, nextIgnoredUids, migrated };
+  return { nextCatalog, nextOverrides, nextRoles, nextEmbedProfiles, nextIgnoredUids: [...new Set(nextIgnoredUids)], updated };
 }
 
 export async function updateSource(
@@ -339,7 +319,7 @@ export async function updateSource(
   rawInput: unknown,
 ): Promise<{
   source: ProviderSourceView;
-  renamed?: { from: string; to: string; migrated: Record<string, number> };
+  renamed?: { from: string; to: string; updated: Record<string, number> };
 }> {
   const input = parseSourceInput(rawInput);
   return withStoreWrite(dataDir, () => {
@@ -370,39 +350,39 @@ export async function updateSource(
     else if (input.icon !== undefined) nextSource.icon = input.icon;
 
     const writes = [] as Array<{ name: 'endpoints.json' | 'model-catalog.json'; value: unknown }>;
-    let renamed: { from: string; to: string; migrated: Record<string, number> } | undefined;
+    let renamed: { from: string; to: string; updated: Record<string, number> } | undefined;
     let nextEndpoints: Obj;
     if (nextId !== sourceId) {
       if (store.sourceById.has(nextId)) {
         fail(409, `Cannot rename source "${sourceId}" to "${nextId}": target id already exists`);
       }
-      const migration = migrateSourceReferences(store, sourceId, nextId);
-      nextEndpoints = withSchema({
+      const references = renameSourceReferences(store, sourceId, nextId);
+      nextEndpoints = {
         ...store.endpoints,
         endpoints: store.endpointsList.map((source) =>
           source.id === sourceId ? nextSource : source,
         ),
-        roles: migration.nextRoles,
-        embedProfiles: migration.nextEmbedProfiles,
-        overrides: migration.nextOverrides,
-        ignoredUids: migration.nextIgnoredUids,
-      });
-      if (migration.migrated.catalog > 0) {
-        writes.push({ name: 'model-catalog.json', value: migration.nextCatalog });
+        roles: references.nextRoles,
+        embedProfiles: references.nextEmbedProfiles,
+        overrides: references.nextOverrides,
+        ignoredUids: references.nextIgnoredUids,
+      };
+      if (references.updated.catalog > 0) {
+        writes.push({ name: 'model-catalog.json', value: references.nextCatalog });
       }
-      renamed = { from: sourceId, to: nextId, migrated: migration.migrated };
+      renamed = { from: sourceId, to: nextId, updated: references.updated };
     } else {
-      nextEndpoints = withSchema({
+      nextEndpoints = {
         ...store.endpoints,
         endpoints: store.endpointsList.map((source) =>
           source.id === sourceId ? nextSource : source,
         ),
-      });
+      };
     }
     writes.unshift({ name: 'endpoints.json', value: nextEndpoints });
     writeStoreFiles(dataDir, writes);
     return {
-      source: sourceView(nextSource, countSourceModels(store.catalog, nextId)),
+      source: sourceView(nextSource, countSourceModels(store.catalog, sourceId)),
       ...(renamed ? { renamed } : {}),
     };
   });
@@ -472,7 +452,7 @@ export async function deleteSource(
         },
       );
     }
-    const nextCatalog: Obj = { ...store.catalogRaw };
+    const nextCatalog: Obj = { ...store.catalog };
     for (const uid of modelUids) delete nextCatalog[uid];
     const removedOverrides = new Set([
       ...modelUids,
@@ -515,7 +495,7 @@ export async function deleteSource(
       }
       nextEmbedProfiles[modality] = nextProfile;
     }
-    const nextEndpoints = withSchema({
+    const nextEndpoints = {
       ...store.endpoints,
       endpoints: store.endpointsList.filter((source) => source.id !== sourceId),
       roles: nextRoles,
@@ -524,7 +504,7 @@ export async function deleteSource(
       ignoredUids: store.ignoredUids.filter(
         (uid) => splitModelUid(uid)?.endpointId !== sourceId,
       ),
-    });
+    };
     const writes: Array<{ name: 'endpoints.json' | 'model-catalog.json'; value: unknown }> = [
       { name: 'endpoints.json', value: nextEndpoints },
     ];

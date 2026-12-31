@@ -11,7 +11,7 @@ import type { PluginManagerServiceImpl } from '../src/plugins/webui/plugin-manag
 
 const cleanups: Array<() => Promise<void> | void> = [];
 const hotReloaded = { reloaded: true, requiresRestart: false };
-const restoredAfterFailure = { reloaded: false, requiresRestart: false, activationFailed: true, restored: true, error: expect.any(String) };
+const restoredAfterFailure = { reloaded: false, requiresRestart: false, activationFailed: true, restored: true, diskRestored: true, error: expect.any(String) };
 
 afterEach(async () => {
   try {
@@ -26,7 +26,8 @@ async function startKernel() {
   cleanups.push(() => fs.rmSync(rootDir, { recursive: true, force: true }));
   const ctx = await createKernel({ rootDir, safeMode: true, webuiListen: false, registerSignalHandlers: false });
   cleanups.push(() => ctx.root.fiber.dispose());
-  return { ctx, pm: ctx.get('pluginManager') as PluginManagerServiceImpl };
+  const disk = () => JSON.parse(fs.readFileSync(path.join(rootDir, 'data', 'plugin-configs.json'), 'utf8'));
+  return { ctx, pm: ctx.get('pluginManager') as PluginManagerServiceImpl, rootDir, disk };
 }
 
 async function listenTestPort(port = 0) {
@@ -54,7 +55,7 @@ async function connectOneBot(port: number) {
 }
 
 it('hot-updates OneBot quotes on the same socket and releases the old port before reopening', async () => {
-  const { ctx, pm } = await startKernel();
+  const { ctx, pm, rootDir, disk } = await startKernel();
   const first = await listenTestPort();
   const second = await listenTestPort();
   const blocked = await listenTestPort();
@@ -62,12 +63,15 @@ it('hot-updates OneBot quotes on the same socket and releases the old port befor
   await Promise.all([first.close(), second.close()]);
 
   const config = { mode: 'reverse', reversePort: first.port };
+  expect(ctx.onebotAdapter.status()).toEqual({ mode: 'disabled', state: 'disabled' });
   expect(await pm.savePluginConfig('adapter-onebot', config)).toEqual(hotReloaded);
+  expect(ctx.onebotAdapter.status()).toEqual({ mode: 'reverse', state: 'listening' });
   const listenerCounts = () => ['turn/started', 'turn/completed'].map((event) =>
     ctx.events.dispatch('parallel', [event]).length,
   );
   const initialListenerCounts = listenerCounts();
   const { ws, messages } = await connectOneBot(first.port);
+  expect(ctx.onebotAdapter.status()).toEqual({ mode: 'reverse', state: 'connected' });
   const deliver = async () => {
     const receipt = await ctx.platform.deliver({
       adapterId: 'onebot', scopeKey: 'qq:private:42', replyToMessageId: '7', content: { text: 'hello' },
@@ -90,12 +94,20 @@ it('hot-updates OneBot quotes on the same socket and releases the old port befor
   await connectOneBot(second.port);
 
   expect(await pm.savePluginConfig('adapter-onebot', { ...config, reversePort: blocked.port })).toEqual(restoredAfterFailure);
+  expect(disk()['adapter-onebot'].config).toEqual({ ...config, reversePort: second.port });
   const restored = await connectOneBot(second.port);
   await deliver();
   expect(restored.messages).toHaveLength(1);
   expect(listenerCounts()).toEqual(initialListenerCounts);
   expect(ctx.platform.listAdapters().filter((adapter) => adapter.id === 'onebot')).toHaveLength(1);
   expect(pm.listDetailed().find((plugin) => plugin.id === 'adapter-onebot')).toMatchObject({ status: 'running' });
+
+  // The rejected port remains occupied: only the last good configuration can boot.
+  await ctx.root.fiber.dispose();
+  const restarted = await createKernel({ rootDir, safeMode: true, webuiListen: false, registerSignalHandlers: false });
+  cleanups.push(() => restarted.root.fiber.dispose());
+  await connectOneBot(second.port);
+  expect(restarted.onebotAdapter.status()).toEqual({ mode: 'reverse', state: 'connected' });
 });
 
 it('hot-updates Telegram quote policy without polling again and restores a working poller on failure', async () => {
@@ -127,7 +139,7 @@ it('hot-updates Telegram quote policy without polling again and restores a worki
   };
   vi.stubGlobal('fetch', fetchBot);
 
-  const { ctx, pm } = await startKernel();
+  const { ctx, pm, disk } = await startKernel();
   const config = { enabled: true, botToken: token, apiBaseUrl: 'http://127.0.0.1:31991' };
   expect(await pm.savePluginConfig('adapter-telegram', config)).toEqual(hotReloaded);
   await vi.waitFor(() => expect(polls).toHaveLength(1));
@@ -149,6 +161,7 @@ it('hot-updates Telegram quote policy without polling again and restores a worki
   ]);
 
   expect(await pm.savePluginConfig('adapter-telegram', { ...config, botToken: badToken })).toEqual(restoredAfterFailure);
+  expect(disk()['adapter-telegram'].config).toEqual({ ...config, replyWithQuote: true });
   await vi.waitFor(() => expect(polls).toHaveLength(2));
   expect(polls[0]?.aborted).toBe(true);
   expect(ctx.telegramAdapter.status().state).toBe('polling');
@@ -179,7 +192,7 @@ it('blocks replacement when Cordis skips later cleanup after a disposer throws',
     error: expect.stringContaining('adapter cleanup fault') });
   expect(laterCleanup).not.toHaveBeenCalled();
   expect(pm.listDetailed().find((plugin) => plugin.id === 'adapter-onebot')).toMatchObject({
-    status: 'failed', error: expect.stringContaining('adapter cleanup fault'), config: expect.objectContaining(candidate),
+    status: 'failed', error: expect.stringContaining('adapter cleanup fault'), config: expect.objectContaining(config),
   });
   expect(await pm.savePluginConfig('adapter-onebot', config)).toEqual(result);
   expect(ctx.registry.get(onebotPlugin)).toBeUndefined();
@@ -207,13 +220,14 @@ it('exposes a failed adapter when Telegram reconnection and restoration both fai
     }
     throw new Error('unexpected Bot API method');
   }) satisfies typeof fetch);
-  const { ctx, pm } = await startKernel();
+  const { ctx, pm, disk } = await startKernel();
   const config = { enabled: true, botToken: originalToken, apiBaseUrl: 'http://127.0.0.1:31991' };
   expect(await pm.savePluginConfig('adapter-telegram', config)).toEqual(hotReloaded);
   await vi.waitFor(() => expect(polls).toHaveLength(1));
   failPolling = true;
   const result = await pm.savePluginConfig('adapter-telegram', { ...config, botToken: candidateToken });
-  expect(result).toMatchObject({ reloaded: false, requiresRestart: false, error: expect.any(String) });
+  expect(result).toMatchObject({ reloaded: false, requiresRestart: false, restored: false, diskRestored: true, error: expect.any(String) });
+  expect(disk()['adapter-telegram'].config).toEqual(config);
   const listed = pm.listDetailed().find((plugin) => plugin.id === 'adapter-telegram');
   expect(listed).toMatchObject({ status: 'failed', error: expect.stringContaining('恢复上一连接配置失败') });
   expect(listed?.error).not.toContain(originalToken);

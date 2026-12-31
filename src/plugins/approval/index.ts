@@ -67,7 +67,6 @@ type BlockingEntry = {
   settle: (outcome: ApprovalOutcome, reason?: string) => void;
 };
 type DeferredEntry = { item: QueueEntry; onApprove: ApprovalProposalInput['onApprove'] };
-type Decision = ApprovalDecisionResult | Promise<ApprovalDecisionResult>;
 
 class ApprovalServiceImpl extends Service implements ApprovalService {
   private readonly ownerCtx: Context;
@@ -290,17 +289,16 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
     return { ok: true, requestId, expiresAt };
   }
 
-  decide(requestId: string, allow: boolean, reason?: string): boolean {
-    const decision = this.settleDecision(requestId, allow, reason);
-    // Legacy caller only needs to know whether the request was claimed.
-    return decision instanceof Promise || decision.ok;
+  claimBlocking(requestId: string, allow: boolean, reason?: string): boolean {
+    if (typeof allow !== 'boolean') return false;
+    const entry = this.pending.get(requestId);
+    if (!entry || entry.item.expiresAt <= Date.now() || entry.signal?.aborted) return false;
+    this.pending.delete(requestId);
+    entry.settle(allow ? 'allowed-once' : 'rejected', typeof reason === 'string' ? approvalText(reason.trim()) || undefined : undefined);
+    return true;
   }
 
   async decideWithResult(requestId: string, allow: boolean, reason?: string): Promise<ApprovalDecisionResult> {
-    return this.settleDecision(requestId, allow, reason);
-  }
-
-  private settleDecision(requestId: string, allow: boolean, reason?: string): Decision {
     if (typeof allow !== 'boolean') return { ok: false, allow: false, error: '审批决定必须是布尔值。' };
     const now = Date.now();
     const normalizedReason = typeof reason === 'string' ? approvalText(reason.trim()) || undefined : undefined;
@@ -316,13 +314,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       this.emitProposalDecision(entry, allow ? 'allowed-once' : 'rejected', normalizedReason);
       return allow ? this.applyProposal(entry) : { ok: true, allow, kind: 'proposal' };
     }
-    const entry = this.pending.get(requestId);
-    if (!entry || entry.item.expiresAt <= now || entry.signal?.aborted) {
-      return { ok: false, allow, kind: 'blocking' };
-    }
-    this.pending.delete(requestId);
-    entry.settle(allow ? 'allowed-once' : 'rejected', normalizedReason);
-    return { ok: true, allow, kind: 'blocking' };
+    return { ok: this.claimBlocking(requestId, allow, reason), allow, kind: 'blocking' };
   }
 
   private async applyProposal(entry: DeferredEntry): Promise<ApprovalDecisionResult> {

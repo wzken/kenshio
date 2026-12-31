@@ -304,7 +304,7 @@ function appendTextToWireContent(
  * Capability-aware message sanitization for OpenAI-compatible endpoints:
  * - Enforces realpath whitelist, byte limit, and magic-byte validation on local image paths.
  * - Downgrades image blocks to "[图片]" when target model does not support vision or file is invalid.
- * - Preserves real assistant.toolCalls arguments; synthesizes fallback "{}" only when absent.
+ * - Uses only actual assistant.toolCalls; never invents a call to match a result.
  * - Flattens tool messages to user text when target model does not support tools or when orphaned.
  * - Downgrades dangling assistant.toolCalls (no matching tool result right after) to text markers,
  *   mirroring the Anthropic/Gemini drivers so interrupted/trimmed history never triggers HTTP 400.
@@ -337,8 +337,6 @@ export async function buildSanitizedOpenAiMessages(params: {
     wire.push({ role: 'system', content: systemPrompt });
   }
 
-  let syntheticCallCounter = 1;
-
   for (let msgIdx = 0; msgIdx < messages.length; msgIdx++) {
     const msg = messages[msgIdx];
     if (msg.role === 'tool') {
@@ -362,22 +360,14 @@ export async function buildSanitizedOpenAiMessages(params: {
         continue;
       }
 
-      const callId = msg.toolCallId || `call_auto_${syntheticCallCounter++}`;
-      const toolName = msg.name || 'tool';
-      const assistantAnchor = wire[anchorIdx];
-      assistantAnchor.tool_calls ??= [];
-      if (!assistantAnchor.tool_calls.some((tc) => tc.id === callId)) {
-        assistantAnchor.tool_calls.push({
-          id: callId,
-          type: 'function',
-          function: { name: toolName, arguments: '{}' },
-        });
-      }
+      const callId = msg.toolCallId;
+      const call = wire[anchorIdx].tool_calls?.find(tc => tc.id === callId);
+      if (!callId || !call || (msg.name && msg.name !== call.function.name)) throw new Error('工具结果与助手调用不匹配');
 
       wire.push({
         role: 'tool',
         tool_call_id: callId,
-        name: toolName,
+        name: call.function.name,
         content: textBody,
       });
       continue;
@@ -411,7 +401,7 @@ export async function buildSanitizedOpenAiMessages(params: {
       msg.toolCalls.length > 0
     ) {
       const toWireCall = (tc: { id: string; name: string; args: unknown }): OpenAiToolCallWire => ({
-        id: tc.id || `call_auto_${syntheticCallCounter++}`,
+        id: tc.id,
         type: 'function',
         function: {
           name: tc.name || 'tool',

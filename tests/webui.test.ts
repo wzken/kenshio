@@ -18,6 +18,7 @@ import * as webuiPlugin from '../src/plugins/webui/index.ts';
 import * as pluginManagerPlugin from '../src/plugins/webui/plugin-manager.ts';
 import * as storagePlugin from '../src/plugins/storage-sqlite/index.ts';
 import * as memorySystem from '../src/plugins/memory-system.ts';
+import * as conversationCore from '../src/plugins/conversation-core.ts';
 import * as mediaStudioPlugin from '../src/studio/media-registration.ts';
 import { createMediaVault } from '../src/runtime/media-vault.ts';
 import { createPrivacyWall } from '../src/ledger/privacy.ts';
@@ -92,7 +93,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       password: opts.password ?? 'test-pass-123',
       authDisabled: opts.authDisabled,
       trustedHosts: opts.trustedHosts,
-      reservedApiRoutes: composeStudioApiRoutes([approvalPlugin, llmRouterPlugin, memorySystem, mediaStudioPlugin]),
+      reservedApiRoutes: composeStudioApiRoutes([approvalPlugin, llmRouterPlugin, conversationCore, memorySystem, mediaStudioPlugin]),
       onListening: (p) => {
         port = p;
       },
@@ -116,22 +117,23 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     return { 'X-Kenshio-Token': token };
   }
 
-  it('mounts cognitive routes only for the memory-system fiber lifetime', async () => {
+  it('keeps ledger routes until conversation-core unloads and withdraws long-term routes separately', async () => {
     const { ctx, baseUrl, tempRoot } = await setupWebui();
     const headers = authHeaders(await loginAsAdmin(baseUrl, 'test-pass-123'));
     const endpoint = `${baseUrl}/api/cognitive/scopes`;
     expect((await fetch(endpoint)).status).toBe(401);
     expect((await fetch(endpoint, { headers })).status).toBe(404);
-    expect(() => ctx.webui.registerRoute('memory-system', 'GET', '/api/cognitive/scopes', () => ({}))).toThrow(/reserved owner/);
+    expect(() => ctx.webui.registerRoute('conversation-core', 'GET', '/api/cognitive/scopes', () => ({}))).toThrow(/reserved owner/);
     const impostor = {
-      name: 'memory-system',
+      name: 'conversation-core',
       inject: ['webui'],
       apply(child: Context) {
-        expect(() => child.webui.registerRoute('memory-system', 'GET', '/api/cognitive/scopes', () => ({}))).toThrow(/reserved owner/);
+        expect(() => child.webui.registerRoute('conversation-core', 'GET', '/api/cognitive/scopes', () => ({}))).toThrow(/reserved owner/);
       },
     };
     await (await ctx.plugin(impostor)).dispose();
     await ctx.plugin(storagePlugin, { dataDir: path.join(tempRoot, 'data') });
+    const core = await ctx.plugin(conversationCore);
     const memory = await ctx.plugin(memorySystem);
     expect((await fetch(endpoint, { headers })).status).toBe(200);
     const readPages = async () => (await (await fetch(`${baseUrl}/api/status`, { headers })).json()).pages;
@@ -143,6 +145,9 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       expect(response.status).toBe(400);
     }
     await memory.dispose();
+    expect((await fetch(endpoint, { headers })).status).toBe(200);
+    expect((await fetch(`${baseUrl}/api/cognitive/reviews`, { headers })).status).toBe(404);
+    await core.dispose();
     expect((await fetch(endpoint, { headers })).status).toBe(404);
     expect(await readPages()).not.toEqual(expect.arrayContaining([expect.objectContaining({ pluginName: 'memory-system' })]));
   });
@@ -153,7 +158,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const endpoint = `${baseUrl}/api/media/assets`;
     expect((await fetch(endpoint, { headers })).status).toBe(404);
     await ctx.plugin(storagePlugin, { dataDir: path.join(tempRoot, 'data') });
-    await ctx.plugin(memorySystem);
+    await ctx.plugin(conversationCore);
     const db = ctx.storage.db;
     ctx.provide('media', createMediaVault({ db, dataDir: path.join(tempRoot, 'data'), privacy: createPrivacyWall(db) }));
     const studio = await ctx.plugin(mediaStudioPlugin);
@@ -185,7 +190,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect((await readStatus()).routeOwners).not.toContain('media-studio');
   });
 
-  it('reports a saved plugin config separately from failed runtime activation', async () => {
+  it('restores saved plugin config separately from failed runtime activation', async () => {
     const { ctx, tempRoot, baseUrl } = await setupWebui();
     const file = 'demo-activation.ts';
     fs.writeFileSync(path.join(tempRoot, 'plugins', file), `
@@ -208,7 +213,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     });
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({
-      ok: false, saved: true, reloaded: false, activationFailed: true, restored: true, data: { value: 'invalid' },
+      ok: false, saved: false, reloaded: false, activationFailed: true, restored: true, diskRestored: true,
     });
     const configsPath = path.join(tempRoot, 'data', 'plugin-configs.json');
     const rename = fs.renameSync;
@@ -221,8 +226,20 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     } finally {
       failPersistence.mockRestore();
     }
-    expect(manager.listDetailed()).toContainEqual(expect.objectContaining({ file, status: 'running', config: { value: 'invalid' } }));
-    expect(JSON.parse(fs.readFileSync(configsPath, 'utf8'))).toMatchObject({ 'demo-activation': { config: { value: 'invalid' } } });
+    expect(manager.listDetailed()).toContainEqual(expect.objectContaining({ file, status: 'running', config: { value: 'initial' } }));
+    expect(JSON.parse(fs.readFileSync(configsPath, 'utf8'))).not.toHaveProperty('demo-activation');
+    fs.writeFileSync(path.join(tempRoot, 'plugins', 'other.ts'), 'export function apply() {}');
+    await manager.reload('other.ts');
+    const whole = await fetch(`${baseUrl}/api/configs/plugin-configs.json`, {
+      method: 'PUT', headers, body: JSON.stringify({ data: {
+        'demo-activation': { config: { value: 'invalid' } }, other: { enabled: false },
+      } }),
+    });
+    expect(whole.status).toBe(409);
+    expect(await whole.json()).toMatchObject({ activationFailed: true, diskRestored: true, restored: true });
+    const disk = JSON.parse(fs.readFileSync(configsPath, 'utf8'));
+    expect(disk).not.toHaveProperty('demo-activation');
+    expect(disk.other).toEqual({ enabled: false });
   });
 
   /** 直连 WebuiAuthManager（不经 HTTP）时用的最小请求对象。 */
@@ -674,7 +691,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const token2 = await loginAsAdmin(second.baseUrl, 'pw');
     const headers2 = { ...authHeaders(token2), 'Content-Type': 'application/json' };
 
-    // GET /api/plugins：插件未加载（无 schema）也必须按持久化键名脱敏
+    // 历史键名记录不能替代已加载的当前 Schema。
     const listText = await (await fetch(`${second.baseUrl}/api/plugins`, { headers: authHeaders(token2) })).text();
     expect(listText).not.toContain('sk-user-live');
     const list = JSON.parse(listText) as any;
@@ -682,8 +699,8 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(item).toBeTruthy();
     expect(item.enabled).toBe(false);
     expect(item.schema).toBeUndefined();
-    expect(item.config.accessToken).toBe(SECRET_PLACEHOLDER);
-    expect(item.config.endpoint).toBe('ws://a');
+    expect(item.config).toEqual({});
+    expect(item.configHidden).toBe(true);
 
     // GET /api/configs/plugin-configs.json 同样不带明文
     const cfgText = await (
@@ -693,40 +710,19 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     ).text();
     expect(cfgText).not.toContain('sk-user-live');
     const cfg = JSON.parse(cfgText) as any;
-    expect(cfg.data['secret-user'].config.accessToken).toBe(SECRET_PLACEHOLDER);
-
-    // 回传哨兵 + 修改非 secret 字段：磁盘必须保留真密钥，且绝不能出现哨兵字面量
-    cfg.data['secret-user'].config.endpoint = 'ws://b';
-    expect(
-      (
-        await fetch(`${second.baseUrl}/api/configs/plugin-configs.json`, {
-          method: 'PUT',
-          headers: headers2,
-          body: JSON.stringify({ data: cfg.data }),
-        })
-      ).status,
-    ).toBe(200);
-    let onDisk = fs.readFileSync(pluginsPath, 'utf8');
-    expect(onDisk).not.toContain(SECRET_PLACEHOLDER);
-    expect(JSON.parse(onDisk)['secret-user'].config.accessToken).toBe('sk-user-live');
-    expect(JSON.parse(onDisk)['secret-user'].config.endpoint).toBe('ws://b');
-
-    // 插件配置接口（schema 缺失，靠持久化键名合并）回传哨兵同样保留磁盘真值
-    expect(
-      (
-        await fetch(`${second.baseUrl}/api/plugins/secret-user.ts/config`, {
-          method: 'POST',
-          headers: headers2,
-          body: JSON.stringify({
-            config: { endpoint: 'ws://c', accessToken: SECRET_PLACEHOLDER },
-          }),
-        })
-      ).status,
-    ).toBe(200);
-    onDisk = fs.readFileSync(pluginsPath, 'utf8');
-    expect(onDisk).not.toContain(SECRET_PLACEHOLDER);
-    expect(JSON.parse(onDisk)['secret-user'].config.accessToken).toBe('sk-user-live');
-    expect(JSON.parse(onDisk)['secret-user'].config.endpoint).toBe('ws://c');
+    expect(cfg.data['secret-user']).toEqual({ enabled: false, configHidden: true });
+    const before = fs.readFileSync(pluginsPath, 'utf8');
+    const config = { endpoint: 'ws://b', accessToken: SECRET_PLACEHOLDER };
+    const whole = await fetch(`${second.baseUrl}/api/configs/plugin-configs.json`, {
+      method: 'PUT', headers: headers2, body: JSON.stringify({ data: { 'secret-user': { config } } }),
+    });
+    const single = await fetch(`${second.baseUrl}/api/plugins/secret-user.ts/config`, {
+      method: 'POST', headers: headers2, body: JSON.stringify({ config }),
+    });
+    expect(whole.status).toBe(400);
+    expect(single.status).toBe(400);
+    expect(fs.readFileSync(pluginsPath, 'utf8')).toBe(before);
+    expect(JSON.parse(before)['secret-user'].config).toEqual({ endpoint: 'ws://a', accessToken: 'sk-user-live' });
   });
 
   it('hides config entirely and refuses writes for plugins that never loaded (no schema record)', async () => {
@@ -789,7 +785,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
           }),
         })
       ).status,
-    ).toBe(200);
+    ).toBe(400);
     const raw = fs.readFileSync(configsPath, 'utf8');
     expect(raw).not.toContain(SECRET_PLACEHOLDER);
     onDisk = JSON.parse(raw);
@@ -1134,6 +1130,44 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect((await login('wrong', 'garbage')).status).toBe(401);
     expect((await login('wrong', 'also-garbage')).status).toBe(401);
     expect((await login('correct-password')).status).toBe(429);
+  });
+
+  it('changes only exact workspace grants under Studio authentication and rechecks the live policy', async () => {
+    const { baseUrl, ctx, tempRoot } = await setupWebui({ password: 'pw' });
+    const id = 'ext-workspace';
+    fs.writeFileSync(path.join(tempRoot, 'plugins', `${id}.ts`),
+      `export * from ${JSON.stringify(path.join(REPO_ROOT, 'plugins', `${id}.ts`))};`);
+    await ctx.pluginManager.setEnabled(id, true);
+    const headers = { ...authHeaders(await loginAsAdmin(baseUrl, 'pw')), 'Content-Type': 'application/json' };
+    const patch = (payload: object, h: Record<string, string> = headers) => fetch(`${baseUrl}/api/plugins/${id}/workspace-access`, {
+      method: 'PATCH', headers: h, body: JSON.stringify(payload),
+    });
+    const list = (scope: string) => fetch(`${baseUrl}/api/ext/${id}/browse`, {
+      method: 'POST', headers, body: JSON.stringify({ action: 'list', scope }),
+    });
+    const scope = 'qq-work:group:123:456';
+    const grant = { scope, action: 'grant' };
+    expect((await list(scope)).status).toBe(403);
+    expect((await patch(grant, { 'Content-Type': 'application/json' })).status).toBe(401);
+    expect((await patch(grant, { ...headers, 'X-Kenshio-Ext-Plugin': id })).status).toBe(403);
+    expect((await patch({ ...grant, allowAdminPrivate: true })).status).toBe(400);
+    for (const key of ['*', 'qq:group:*', 'qq:group:1:', 'qq:private:1\n', 'web:private:', 'global', 'qq:group:' + '1'.repeat(504)]) {
+      expect((await patch({ ...grant, scope: key })).status).toBe(400);
+    }
+    expect((await patch(grant)).status).toBe(200);
+    expect((await patch(grant)).status).toBe(409);
+    expect((await list(scope)).status).toBe(200);
+    expect((await list('qq-work:group:123')).status).toBe(403);
+    const preserved = { retentionDays: 23, allowAdminPrivate: false, studioScopes: ['web:private:a'] };
+    await ctx.pluginManager.savePluginConfig(id, { ...preserved, studioScopes: [...preserved.studioScopes, scope] });
+    expect((await patch({ ...grant, scope: 'qq:private:123' })).status).toBe(403);
+    expect((await patch({ scope, action: 'revoke' })).status).toBe(200);
+    expect((await list(scope)).status).toBe(403);
+    expect(ctx.pluginManager.getConfigFields(id, Object.keys(preserved))).toEqual(preserved);
+    await ctx.pluginManager.savePluginConfig(id, { enabled: false });
+    expect((await patch(grant)).status).toBe(403);
+    await ctx.pluginManager.setEnabled(id, false);
+    expect((await patch(grant)).status).toBe(404);
   });
 
   it('hot-toggles plugins, serves sandboxed ext pages with security headers & bridge, and snapshots/rollbacks', async () => {
@@ -1559,12 +1593,12 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(disk.endpoints.find((source) => source.id === 'my-src')?.enabled).toBe(false);
   });
 
-  it('wires the AstrBot-shaped models API (sources/providers/roles) and masks legacy /api/models secrets', async () => {
+  it('wires the AstrBot-shaped models API (sources/providers/roles) and masks aggregate /api/models secrets', async () => {
     const { ctx, tempRoot, baseUrl } = await setupWebui({ password: 'pw' });
 
     vi.spyOn(ctx.llm, 'chat').mockResolvedValue({ text: 'pong', finishReason: 'stop' });
 
-    // 上游 /models 桩：探测与预览都打真实 HTTP（models-store 内部用全局 fetch）。
+    // 上游 /models 桩：探测与预览都打真实 HTTP（模型服务内部用全局 fetch）。
     const discoveryServer = http.createServer((_req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
@@ -1816,18 +1850,29 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     });
     expect((await addCandidate(m2Candidate)).status).toBe(200);
     expect((await addCandidate(m1Candidate)).status).toBe(200);
+    const duplicate = await fetch(`${baseUrl}/api/models/providers`, {
+      method: 'POST', headers, body: JSON.stringify({ sourceId: 'src-a', modelId: 'm1', createOnly: true }),
+    });
+    expect(duplicate.status).toBe(409);
+    const chatRoute = `${baseUrl}/api/models/roles/chat`;
+    const change = { method: 'PATCH', headers, body: JSON.stringify({ primary: 'src-a/m2', expectedPrimary: null }) };
+    expect((await fetch(chatRoute, { ...change, headers: { 'Content-Type': 'application/json' } })).status).toBe(401);
+    const changed = await fetch(chatRoute, change);
+    expect(changed.status).toBe(200);
+    expect(await changed.json()).toMatchObject({ ok: true, roles: { chat: { primary: 'src-a/m2' } } });
+    expect((await fetch(chatRoute, change)).status).toBe(409);
 
     const providersAfterAdd = (await (
       await fetch(`${baseUrl}/api/models/providers?source=src-a`, { headers: authOnly })
     ).json()) as {
-      providers: Array<{ uid: string; enable: boolean; protocol: string; manual: boolean }>;
+      providers: Array<{ uid: string; enabled: boolean; protocol: string; manual: boolean }>;
     };
     expect(providersAfterAdd.providers.map((provider) => provider.uid)).toEqual([
       'src-a/m1',
       'src-a/m2',
     ]);
     expect(providersAfterAdd.providers.every((provider) => provider.manual)).toBe(true);
-    expect(providersAfterAdd.providers[0]).toMatchObject({ enable: true, protocol: 'openai' });
+    expect(providersAfterAdd.providers[0]).toMatchObject({ enabled: true, protocol: 'openai' });
     expect(
       Object.keys(
         JSON.parse(
@@ -1853,7 +1898,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect((await addCandidate(m1Candidate)).status).toBe(200);
     const providersRes = await fetch(`${baseUrl}/api/models/providers?source=src-a`, { headers: authOnly });
     const providersPayload = (await providersRes.json()) as {
-      providers: Array<{ uid: string; enable: boolean; protocol: string }>;
+      providers: Array<{ uid: string; enabled: boolean; protocol: string }>;
     };
     expect(providersPayload.providers.map((provider) => provider.uid)).toEqual(['src-a/m1', 'src-a/m2']);
     expect(providersPayload.providers[0].protocol).toBe('openai');
@@ -1868,7 +1913,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       body: JSON.stringify({ enabled: false }),
     });
     expect(patchRes.status).toBe(200);
-    expect(((await patchRes.json()) as { enable: boolean }).enable).toBe(false);
+    expect(((await patchRes.json()) as { enabled: boolean }).enabled).toBe(false);
     const legacyOverrides = (await (await fetch(`${baseUrl}/api/models`, { headers: authOnly })).json()) as {
       overrides: Record<string, { enabled?: boolean }>;
     };
@@ -2017,6 +2062,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     fs.writeFileSync(
       path.join(tempRoot, 'data', 'endpoints.json'),
       JSON.stringify({
+        schemaVersion: 3, embedProfiles: {}, overrides: {}, ignoredUids: [],
         endpoints: [{ id: 'ep', protocol: 'openai', baseUrl: 'https://api.example.com/v1' }],
         roles: {},
       }),
@@ -2265,7 +2311,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       expect(response.status).toBe(500);
       expect(await response.json()).toEqual({
         error: expect.stringContaining('Models store is corrupted'),
-        details: { corruptFiles: ['endpoints.json'] },
+        details: { corruptFiles: ['endpoints.json', 'model-catalog.json'] },
       });
     }
     expect(fs.readFileSync(path.join(dataDir, 'endpoints.json'), 'utf8')).toBe(corruptFiles['endpoints.json']);
@@ -2273,7 +2319,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     // 人工修复（恢复合法 JSON）后接口恢复可用：证明拒绝写只是保护、不是永久锁死。
     fs.writeFileSync(
       path.join(dataDir, 'endpoints.json'),
-      JSON.stringify({ endpoints: [], roles: {}, embedProfiles: {}, schemaVersion: 3 }),
+      JSON.stringify({ endpoints: [], roles: {}, embedProfiles: {}, overrides: {}, ignoredUids: [], schemaVersion: 3 }),
       'utf8',
     );
     fs.writeFileSync(path.join(dataDir, 'model-catalog.json'), '{}', 'utf8');
@@ -2295,7 +2341,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     fs.writeFileSync(
       endpointsPath,
       JSON.stringify({
-        schemaVersion: 2,
+        schemaVersion: 3,
         endpoints: [
           {
             id: 'src-a',
@@ -2314,7 +2360,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       'utf8',
     );
 
-    // JSON 源码模式 GET：与旧 /api/models 一致，只回哨兵（键保留）。
+    // JSON 源码模式 GET：与聚合 /api/models 一致，只回哨兵（键保留）。
     const getRes = await fetch(`${baseUrl}/api/models/config`, { headers: authOnly });
     expect(getRes.status).toBe(200);
     const getText = await getRes.text();
@@ -2336,8 +2382,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       headers,
       body: JSON.stringify({
         data: {
-          roles: view.data.roles,
-          embedProfiles: {},
+          ...view.data,
           endpoints: view.data.endpoints.map((endpoint) => ({ ...endpoint, enabled: false })),
         },
       }),
@@ -2585,7 +2630,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(prompt).not.toContain('!请回答这条');
   });
 
-  it('serializes concurrent pluginManager operations, migrates legacy name keys to id, and filters core schemas', async () => {
+  it('serializes concurrent pluginManager operations, rejects name aliases and enforces core schemas', async () => {
     const { ctx, tempRoot, baseUrl } = await setupWebui({
       password: 'pw',
       corePlugins: [{ name: 'webui', schema: webuiPlugin.schema }],
@@ -2608,25 +2653,29 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       'utf8',
     );
 
-    // Seed legacy key using exported plugin name
+    const pm = ctx.get('pluginManager') as PluginManagerServiceImpl;
+    await pm.reload('alias-file.ts');
+    // An exported name is not a configuration ID.
     const configsPath = path.join(tempRoot, 'data', 'plugin-configs.json');
     fs.writeFileSync(
       configsPath,
       JSON.stringify({ 'custom-plugin-name': { enabled: true, config: { greeting: 'legacy-val' } } }),
       'utf8',
     );
-    // Re-read via pluginManager reload after starting
-    const pm = ctx.get('pluginManager') as PluginManagerServiceImpl;
+    const before = fs.readFileSync(configsPath, 'utf8');
+    await expect(pm.reloadSavedConfigs()).rejects.toThrow(/别名/);
+    expect(fs.readFileSync(configsPath, 'utf8')).toBe(before);
+    fs.writeFileSync(configsPath, JSON.stringify({ 'alias-file': { enabled: true, config: { greeting: 'current' } } }));
     await pm.reloadSavedConfigs();
 
     const token = await loginAsAdmin(baseUrl, 'pw');
     const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
 
     await pm.reload('alias-file.ts');
-    const legacyRes = await fetch(`${baseUrl}/api/ext/custom-plugin-name/hi`, { headers });
-    expect(await legacyRes.json()).toEqual({ g: 'legacy-val' });
+    const current = await fetch(`${baseUrl}/api/ext/custom-plugin-name/hi`, { headers });
+    expect(await current.json()).toEqual({ g: 'current' });
 
-    // Save config -> writes under entry.id ('alias-file'), deletes legacy 'custom-plugin-name', takes effect immediately
+    // Only the stable id is persisted.
     const saveRes = await fetch(`${baseUrl}/api/plugins/alias-file.ts/config`, {
       method: 'POST',
       headers,
@@ -2645,13 +2694,13 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     const afterConcurrent = await fetch(`${baseUrl}/api/ext/custom-plugin-name/hi`, { headers });
     expect(afterConcurrent.status).toBe(404);
 
-    // Core plugin config save strips internal fields not in core.schema.fields
-    await pm.savePluginConfig('webui', {
+    await expect(pm.savePluginConfig('webui', {
       host: '127.0.0.1',
       port: 6186,
       dataDir: '/evil/data',
       fetchImpl: 'evil',
-    });
+    })).rejects.toThrow(/Schema/);
+    await pm.savePluginConfig('webui', { host: '127.0.0.1', port: 6186 });
     const persistedCore = JSON.parse(fs.readFileSync(configsPath, 'utf8'));
     expect(persistedCore.webui?.config).toEqual({ host: '127.0.0.1', port: 6186 });
   });
@@ -2704,6 +2753,10 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       }),
       'utf8',
     );
+    await expect(createKernel({ rootDir: kernelRoot, safeMode: true, registerSignalHandlers: false, webuiListen: false })).rejects.toThrow(/dataDir/);
+    fs.writeFileSync(path.join(kernelRoot, 'data', 'plugin-configs.json'), JSON.stringify({
+      webui: { config: { host: '127.0.0.1', port: 0 } },
+    }));
     let boundPort = -1;
     const kCtx = await createKernel({
       rootDir: kernelRoot,
@@ -3089,7 +3142,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       (await fetch(`${baseUrl}/api/models/config`, {
         method: 'PUT',
         headers,
-        body: JSON.stringify({ data: { endpoints: [{ id: 'ep1', protocol: 'openai', baseUrl: 'https://api.example.com/v1' }], roles: {} } }),
+        body: JSON.stringify({ data: { schemaVersion: 3, embedProfiles: {}, overrides: {}, ignoredUids: [], endpoints: [{ id: 'ep1', protocol: 'openai', baseUrl: 'https://api.example.com/v1' }], roles: {} } }),
       })).status,
     ).toBe(200);
     expect(reload).toHaveBeenCalledTimes(prevReloads + 1);
@@ -3102,24 +3155,17 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
         body: JSON.stringify({ data: [] }),
       })).status,
     ).toBe(400);
-    expect(
-      (await fetch(`${baseUrl}/api/configs/plugin-configs.json`, {
-        method: 'PUT',
-        headers,
-        body: JSON.stringify({ data: { demo: { enabled: true, config: { a: 1 } } } }),
-      })).status,
-    ).toBe(200);
-    const cfgAfter = ((await (await fetch(`${baseUrl}/api/configs/plugin-configs.json`, { headers: authOnly })).json()) as {
-      data: { demo?: { config?: { a?: number }; configHidden?: boolean } };
-    }).data.demo;
-    // 未加载/从未成功加载的插件拿不到 secret 键名：GET 整体隐藏 config（防明文泄漏），
-    // 但 PUT 已把显式值写盘（下面的磁盘断言），不会丢数据。
-    expect(cfgAfter?.config).toBeUndefined();
-    expect(cfgAfter?.configHidden).toBe(true);
-    const diskCfg = JSON.parse(fs.readFileSync(path.join(tempRoot, 'data', 'plugin-configs.json'), 'utf8')) as {
-      demo?: { config?: { a?: number } };
-    };
-    expect(diskCfg.demo?.config?.a).toBe(1);
+    const putPlugin = (id: string, config: Record<string, unknown>) => fetch(`${baseUrl}/api/configs/plugin-configs.json`, {
+      method: 'PUT', headers, body: JSON.stringify({ data: { [id]: { config } } }),
+    });
+    expect((await putPlugin('demo', { a: 1 })).status).toBe(400);
+    expect((await putPlugin('webui', { port: 5340 })).status).toBe(200);
+    const cfgAfter = await (await fetch(`${baseUrl}/api/configs/plugin-configs.json`, { headers: authOnly })).json();
+    expect(cfgAfter.data).not.toHaveProperty('demo');
+    expect(cfgAfter.data.webui.config.port).toBe(5340);
+    const diskCfg = JSON.parse(fs.readFileSync(path.join(tempRoot, 'data', 'plugin-configs.json'), 'utf8'));
+    expect(diskCfg).not.toHaveProperty('demo');
+    expect(diskCfg.webui.config.port).toBe(5340);
 
     // PUT admins.json validates & sanitizes array
     expect(
@@ -3514,7 +3560,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       ].join('\n'),
       'utf8',
     );
-    // 无 schema 但磁盘已有保存配置：只能 JSON 编辑，仍必须出现在清单里
+    // 无 schema 但磁盘已有保存配置：不开放字段编辑，仍必须出现在清单里
     fs.writeFileSync(
       path.join(tempRoot, 'plugins', 'ext-saved-only.ts'),
       [`export const name = 'ext-saved-only';`, `export function apply() {}`].join('\n'),
@@ -3612,7 +3658,7 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect(disabledEntry).toMatchObject({ enabled: false, status: 'disabled', fields: 5 });
     expect(disabledEntry!.description).toContain('已停用');
 
-    // 无 schema 但有保存配置：清单保留（前端据此提示「仅支持 JSON 编辑」），详情不带 schema。
+    // 无 schema 但有保存配置：清单保留但不回显值，详情不带 schema。
     // 测试直接挂载 webui 插件、不经 kernel 启动加载，故该插件保持「未运行」状态。
     const savedOnlyEntry = disabledList.configs.find((c) => c.name === 'plugin:ext-saved-only');
     expect(savedOnlyEntry).toMatchObject({ enabled: true, status: 'disabled', fields: 1 });
@@ -3620,7 +3666,8 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
       await fetch(`${baseUrl}/api/configs/plugin:ext-saved-only`, { headers: authOnly })
     ).json()) as { schema?: unknown; data: Record<string, unknown>; status: string };
     expect(savedOnlyGet.schema).toBeUndefined();
-    expect(savedOnlyGet.data).toMatchObject({ mode: 'retry' });
+    expect(savedOnlyGet.data).toEqual({});
+    expect(savedOnlyGet).toMatchObject({ configHidden: true });
     expect(savedOnlyGet.status).toBe('disabled');
 
     // 核心插件（模块中心常驻）同样带 schema 与运行状态

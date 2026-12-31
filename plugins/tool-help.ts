@@ -1,7 +1,7 @@
+import { definePlugin } from '#kenshio/sdk';
 import { Context, type PluginConfigSchema, type ReplyContent, type UnifiedMessageEvent } from '#kenshio/sdk';
 
-export const name = 'tool-help';
-export const inject: string[] = ['pipeline'];
+export const { name, inject, apply, packageId } = definePlugin('tool-help', ['pipeline'], setup);
 
 /**
  * 插件 id → 用户看得懂的「能力名」。
@@ -61,7 +61,7 @@ export const schema: PluginConfigSchema = {
  * - 按插件分组，避免一次性刷屏；`/help 关键词` 支持检索；
  * - 管理员能额外看到 `adminOnly` 条目（普通成员看不到，也就不会被误导去用）。
  */
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const maxPerGroup = Math.max(3, Math.min(30, Math.floor(Number(config.maxPerGroup) || 12)));
   const showAdminOnly = config.showAdminOnly !== false;
 

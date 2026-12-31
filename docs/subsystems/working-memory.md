@@ -4,6 +4,8 @@
 
 将稳态设定、近期对话、按需召回和当前刺激编译成模型上下文。`WorkingMemoryAssembler` 负责四段编译，`RecentHistoryService` 独立负责近期窗口策略与预算，Turn Runner 负责收集召回结果并将段交给推理循环。隐私筛选由 Ledger 的 PrivacyWall 和 RecallService 承担。
 
+长期块与人格经历由显式的长期服务提供。缺少提供者时不从数据库另取，不影响近期会话。
+
 ## 主运行路径
 
 `src/engine/turn-runner.ts` 为回合解析 persona、常驻工具和记忆召回，调用 `src/ledger/working-memory.ts` 生成 Segment 1–4，再将 Segment 1 作为 system 前缀、Segment 2 作为历史窗、Segment 3–4 合并到当前 user 内容并传给 `src/engine/reason-loop.ts`。
@@ -17,6 +19,9 @@
 - 无信息量寒暄在查询向量生成前跳过 S3 自动召回及动态角色自我记忆，仅提及机器人也适用。问句、提及其他成员、引用及含内容实体的消息继续检索。显式记忆工具可独立使用。
 - 角色自我记忆在有查询向量时保留最新一条经历，再按向量及 FTS 相关性补至四条。无查询向量时使用最近四条。
 - 每段与总上下文须经过预算裁剪，召回内容仍必须受 viewer 的隐私策略限制。
+- 媒体在 `turnContextHint` 钩子中核对已选工具和可见素材后提供动态提示；工作记忆仅接受通用 `capabilityHints`。无 `send_meme` 时不查询库存，单条提示上限 512 字符，失败只省略该提示。
+- `conversation-core` 持有四段组装器；每帧按当前提供者调用一次 `longTermMemory.context`。[内置实现](../../src/ledger/long-term-context.ts)只向 Segment 1 提供按键排序的已发布核心块，动态角色经历与召回结果只进入 Segment 3。替代提供者无需修改或重装组装器。
+- [长期记忆关闭或提供者卸载](./ledger-privacy-recall.md)后仍编译四段；Segment 1 不再读取核心块，保留人格、示例对话和实际常驻工具；Segment 3 不召回事实或角色经历，仍可包含上下文钩子及已授权的[表情摘要](./runtime-turns.md)。只读模式可引用已有记忆，但不累积访问热度。配置开关重启生效；真实卸载或替换改变能力集合与前缀代际，同一代际内的稳态前缀和常驻工具逐字节稳定。验证见[卸载与重装测试](../../tests/optional-features.test.ts)。
 
 ## 失败行为
 

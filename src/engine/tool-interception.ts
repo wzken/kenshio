@@ -3,10 +3,10 @@ import { HookTimeoutError } from './reply-format.ts';
 import type { RegisteredToolEntry } from './tool-registry.ts';
 
 /**
- * 工具拦截链的事件桥。`tools/guard` 通过 Cordis bail 收集首个同步拒绝，
+ * 工具拦截链的事件桥。`tools/guard` 通过宿主 bail 收集首个同步拒绝，
  * 通过后才进入支持异步审批的 `tools/pre-execute`。
  *
- * 语义（与 DSH 的拦截 waterfall 对齐，但保持 Cordis `dispatch('serial')` 的既有写法）：
+ * 由宿主按注册顺序提供回调，执行器负责超时、取消和策略：
  * - 前置：任何 `deny` 都拒绝。`ask` 只有获得一次性审批才可继续；
  * - 后置：`block` 用纠错反馈替换结果，模型不会看到原始输出；
  * - 前置监听器抛错/超时：fail-closed；后置监听器抛错：保留原结果并记录日志；
@@ -73,7 +73,7 @@ export async function runToolPreHooks(
   const startedAt = performance.now();
   const veto = ctx.bail('tools/guard', exec);
   if (veto !== undefined && typeof veto.deny !== 'string') {
-    // Cordis bail is synchronous. A Promise from a JavaScript plugin must not
+    // The host veto hook is synchronous. A Promise from a JavaScript plugin must not
     // conceal subsequent guards, including when it eventually abstains.
     void Promise.resolve(veto).catch(() => {});
     throw new Error('tools/guard 必须同步返回拒绝或 undefined');

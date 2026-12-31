@@ -1,28 +1,18 @@
-/**
- * web/src/navigation.ts — Kenshio 新版主控制台导航骨架与路由映射表（参考 AstrBot 信息架构收敛）
- *
- * 设计目标：
- * 1. 将原有的 9 主菜单 + 1 系统设置 + 12 独立扩展页（22 入口）收敛为 7 + 1 一级导航 + 可置顶/折叠外部扩展区。
- * 2. 将聊天测试台（ext-webchat）提拔为一级主入口，支持 AstrBot 风格的“点击聊天时主导航收窄为左侧图标细栏”。
- * 3. 彻底消除 App.tsx 中对 9 个 ext-* 插件 ID 的硬编码，改为纯 iconToken + 元数据动态渲染。
- * 4. 完整兼容旧书签与扩展页发来的 `kenshio:navigate` 消息，自动重定向到新 `{ nav, subTab }`。
- */
-
+/** Studio 路由表。网页试聊与真实平台的只读历史是两个独立入口。 */
 import type React from 'react';
 import {
-  Activity,
   BarChart3,
   Blocks,
   Bot,
   BookOpen,
   Brain,
   Clock,
-  Cpu,
+  Box,
   Database,
   FileCode2,
   FlaskConical,
   FolderOpen,
-  LayoutDashboard,
+  House,
   Layers,
   MessageSquare,
   Network,
@@ -43,16 +33,9 @@ import {
 /* 1. 一级导航与二级工作台 Tab 定义                                             */
 /* -------------------------------------------------------------------------- */
 
-/** 新版 7 + 1 一级导航（system 固定在侧边栏左下角） */
 export type PrimaryNavId =
-  | 'overview'       // 总览（含待审批快捷入口与告警）
-  | 'chat'           // 聊天（原 ext-webchat 提拔；支持收窄主导航的沉浸模式）
-  | 'config'         // 配置中心（原 唤醒与核心策略 + 配置文件中心 + ext-session-rules）
-  | 'models'         // 模型与路由（提供商 + 嵌入 + 任务路由 + 模型库）
-  | 'cognitive'      // 认知与媒体（原 认知中心 + 媒体与表情包）
-  | 'extensions'     // 插件与能力（原 插件与模块 + 指令管理 + MCP/Skills）
-  | 'observability'  // 数据与日志（原 实时日志 + ext-observability 统计/Trace）
-  | 'system';        // 系统设置（固定左下角；含常规/外观/网络/安全2FA/维护备份）
+  | 'overview' | 'bots' | 'models' | 'extensions' | 'config' | 'observability'
+  | 'cognitive' | 'chat' | 'system';
 
 export interface NavItemSpec {
   id: Exclude<PrimaryNavId, 'system'>;
@@ -65,13 +48,14 @@ export interface NavItemSpec {
 }
 
 export const PRIMARY_NAV_ITEMS: readonly NavItemSpec[] = [
-  { id: 'overview', label: '总览', icon: LayoutDashboard, badgeKey: 'pendingApprovals' },
+  { id: 'overview', label: '总览', icon: House, badgeKey: 'pendingApprovals' },
+  { id: 'bots', label: '机器人', icon: Bot },
+  { id: 'models', label: '模型提供商', icon: Box },
+  { id: 'extensions', label: '插件', icon: Puzzle, badgeKey: 'failedPlugins' },
+  { id: 'config', label: '配置', icon: SlidersHorizontal },
+  { id: 'observability', label: '数据与日志', icon: Database },
+  { id: 'cognitive', label: '记忆与媒体', icon: Brain },
   { id: 'chat', label: '聊天', icon: MessageSquare, compactRail: true },
-  { id: 'config', label: '配置中心', icon: SlidersHorizontal },
-  { id: 'models', label: '模型与路由', icon: Cpu },
-  { id: 'cognitive', label: '认知与媒体', icon: Brain },
-  { id: 'extensions', label: '插件与能力', icon: Puzzle, badgeKey: 'failedPlugins' },
-  { id: 'observability', label: '数据与日志', icon: Activity },
 ] as const;
 
 export const SYSTEM_NAV_ITEM = {
@@ -96,12 +80,11 @@ export const WORKSPACE_SUB_TABS: Record<PrimaryNavId, readonly SubTabSpec[]> = {
   chat: [
     { id: 'webchat', label: '对话工作台' },
   ],
+  bots: [{ id: 'platforms', label: '平台与接入' }],
   config: [
     { id: 'ai', label: 'AI 与对话' },            // pipeline + llm-router + embed-builtin
-    { id: 'platforms', label: '平台与接入' },    // adapter-onebot + adapter-telegram
     { id: 'access', label: '访问与治理' },       // governance + approval + 会话覆盖
     { id: 'system', label: '系统与存储' },       // system-settings + logging + storage + webui
-    { id: 'raw-json', label: '源码配置' },       // 原 配置文件中心（可视化 <-> JSON）
   ],
   models: [
     { id: 'providers', label: '模型提供商' },
@@ -110,32 +93,35 @@ export const WORKSPACE_SUB_TABS: Record<PrimaryNavId, readonly SubTabSpec[]> = {
     { id: 'catalog', label: '模型库' },
   ],
   cognitive: [
-    { id: 'space', label: '记忆星图' },
+    { id: 'space', label: '记忆管理' },
+    { id: 'media', label: '媒体与表情包' },
+    { id: 'personas', label: '人格管理' },
     { id: 'wm', label: '工作记忆' },
     { id: 'flow', label: '决策链路' },
-    { id: 'media', label: '媒体与表情包' },
+    { id: 'memory', label: '记忆设置' },
   ],
   extensions: [
     { id: 'installed', label: '插件' },
     { id: 'skills', label: '技能' },
     { id: 'mcp', label: 'MCP' },
-    { id: 'commands', label: '指令与工具' },
+    { id: 'commands', label: '能力中心' },
   ],
   observability: [
-    { id: 'stats', label: '统计与缓存' },
-    { id: 'logs', label: '实时日志' },           // 滚到底自动跟随，上翻自动暂停
-    { id: 'trace', label: '链路追踪' },
+    { id: 'stats', label: '统计' },
+    { id: 'conversations', label: '对话' },
+    { id: 'logs', label: '日志' },           // 滚到底自动跟随，上翻自动暂停
+    { id: 'trace', label: '追踪' },
   ],
   system: [
     { id: 'general', label: '常规与网络' },      // 时区、代理、镜像、缓存上限
-    { id: 'appearance', label: '外观与主题' },   // 20 套氛围色谱、亮暗双模、背景微纹理与实时演示
+    { id: 'appearance', label: '外观与主题' },   // 亮暗双模、背景微纹理与实时演示
     { id: 'security', label: '安全与 2FA' },
     { id: 'maintenance', label: '备份与诊断' },
   ],
 };
 
 /* -------------------------------------------------------------------------- */
-/* 2. 旧路由与扩展页跨页导航兼容表（平滑迁移零断链）                              */
+/* 2. 工作台与独立扩展页路由                                                    */
 /* -------------------------------------------------------------------------- */
 
 export interface ResolvedRoute {
@@ -144,27 +130,6 @@ export interface ResolvedRoute {
   /** 若跳转到独立外部扩展页，则填写插件 ID */
   extPlugin?: string;
 }
-
-/** 旧 CoreNavId -> 新 { nav, subTab } 自动映射 */
-const LEGACY_CORE_REDIRECTS: Record<string, ResolvedRoute> = {
-  overview: { nav: 'overview', subTab: 'dashboard' },
-  approvals: { nav: 'overview', subTab: 'approvals' },
-  rules: { nav: 'config', subTab: 'access' },
-  configs: { nav: 'config', subTab: 'raw-json' },
-  models: { nav: 'models', subTab: 'providers' },
-  plugins: { nav: 'extensions', subTab: 'installed' },
-  cognitive: { nav: 'cognitive', subTab: 'space' },
-  media: { nav: 'cognitive', subTab: 'media' },
-  logs: { nav: 'observability', subTab: 'logs' },
-  system: { nav: 'system', subTab: 'general' },
-};
-
-/** 旧二级路由 -> 新二级路由。只保留已经存在的书签兼容，不新增额外别名。 */
-const LEGACY_SUB_REDIRECTS: Record<string, ResolvedRoute> = {
-  'config/sessions': { nav: 'config', subTab: 'access' },
-  'config/storage': { nav: 'config', subTab: 'system' },
-  'system/storage': { nav: 'config', subTab: 'system' },
-};
 
 /** 已被一级工作台吸收的内置扩展页（不再重复显示在侧边栏“扩展功能”折叠分组中） */
 const WORKSPACE_PLUGIN_ROUTES: Record<string, ResolvedRoute> = {
@@ -183,8 +148,10 @@ export function isStandaloneExtensionPage(page: { pluginName: string; group?: st
 }
 
 const COGNITIVE_ROUTE_OWNERS: Readonly<Record<string, string>> = {
-  space: 'memory-system',
-  wm: 'memory-system',
+  memory: 'memory-system',
+  personas: 'conversation-core',
+  space: 'conversation-core',
+  wm: 'conversation-core',
   flow: 'turn-runtime',
   media: 'media-studio',
 };
@@ -196,25 +163,17 @@ export function cognitiveTabs(routeOwners: readonly string[]) {
   });
 }
 
-export function resolveRoute(rawTab: string, lens?: string): ResolvedRoute {
-  if (lens) {
-    const legacy = LEGACY_SUB_REDIRECTS[`${rawTab}/${lens}`];
-    if (legacy) return legacy;
-  }
-  if (rawTab.startsWith('ext:')) {
+export function resolveRoute(rawTab: string, subTab?: string): ResolvedRoute {
+  if (subTab === undefined && /^ext:[a-zA-Z0-9_.-]+$/.test(rawTab)) {
     const pluginName = rawTab.slice(4);
     if (Object.hasOwn(WORKSPACE_PLUGIN_ROUTES, pluginName)) return WORKSPACE_PLUGIN_ROUTES[pluginName]!;
     return { nav: 'extensions', subTab: 'installed', extPlugin: pluginName };
   }
-  if (LEGACY_CORE_REDIRECTS[rawTab]) {
-    return LEGACY_CORE_REDIRECTS[rawTab];
-  }
-  if (rawTab in WORKSPACE_SUB_TABS) {
+  if (Object.hasOwn(WORKSPACE_SUB_TABS, rawTab)) {
     const nav = rawTab as PrimaryNavId;
-    if (lens && WORKSPACE_SUB_TABS[nav].some((item) => item.id === lens)) {
-      return { nav, subTab: lens };
-    }
-    return { nav, subTab: WORKSPACE_SUB_TABS[nav][0]?.id ?? 'default' };
+    const tabs = WORKSPACE_SUB_TABS[nav];
+    const tab = subTab === undefined ? tabs[0] : tabs.find(item => item.id === subTab);
+    if (tab) return { nav, subTab: tab.id };
   }
   return { nav: 'overview', subTab: 'dashboard' };
 }
@@ -229,7 +188,7 @@ export interface ExtPageDescriptor {
   url: string;
   /** 推荐插件在元数据里声明标准 iconToken（如 'clock' / 'book' / 'folder'），替代硬编码插件名 */
   iconToken?: string;
-  /** 兼容存量 emoji 图标字段 */
+  /** 扩展页元数据声明的 emoji 图标 */
   icon?: string;
   /** 是否默认隐藏（例如仅需从插件页内跳转、不进入侧边栏的页面） */
   hiddenInSidebar?: boolean;
@@ -301,25 +260,3 @@ export function partitionSidebarExtensions(
     collapsible: visible.filter((p) => !pinnedSet.has(p.pluginName)),
   };
 }
-
-/* -------------------------------------------------------------------------- */
-/* 4. App.tsx 拆解建议（把 2,587 行瘦身到 ~350 行外壳）                          */
-/* -------------------------------------------------------------------------- */
-/**
- * 推荐将原 web/src/App.tsx 拆为 4 个独立文件：
- *
- * 1. `web/src/navigation.ts`（本文件）
- *    - 7+1 导航定义、二级 Tab 表、旧路由重定向、零硬编码图标与置顶分组逻辑。
- *
- * 2. `web/src/views/OverviewView.tsx`（从原 App.tsx L259-L700 抽离）
- *    - 首页状态概览 + 内嵌 ApprovalsView 作为二级 Tab。
- *
- * 3. `web/src/views/ConfigCenterView.tsx`（合并原 CoreRulesView + ConfigsAndLogsView 配置区）
- *    - 左侧固定分区导航（AI / 平台 / 访问控制 / 会话规则 / 源码 JSON）+ 顶部搜索框 + 右侧独立滚动。
- *
- * 4. `web/src/App.tsx`（仅保留壳层：鉴权、全局状态轮询、双态侧边栏、Suspense 视图路由）
- *    - 当 `activeRoute.nav === 'chat'` 时自动切换 `isCompactRail = true`（宽度从 w-60 平滑收窄至 w-14，
- *      文字淡出仅留图标，左上角显示返回上一页按钮，给 ChatUI 与文件下载区最大横向空间）。
- *    - 移除右下角全局悬浮 `+`（AI 自演进工坊）菜单，改为放进 `extensions`（插件与能力）页右上角。
- *    - `observability` 页记住用户上次停留的 Tab（localStorage key: `kenshio:last-obs-tab`）。
- */

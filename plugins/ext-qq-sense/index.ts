@@ -1,3 +1,4 @@
+import { definePlugin } from '#kenshio/sdk';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -22,8 +23,7 @@ import { parseComponents } from './parser.ts';
 const escapeXml = (value: string): string =>
   value.replace(/[&"<>]/g, (char) => ({ '&': '&amp;', '"': '&quot;', '<': '&lt;', '>': '&gt;' })[char] ?? char);
 
-export const name = 'ext-qq-sense';
-export const inject = { required: ['pipeline'], optional: ['storage', 'webui'] };
+export const { name, inject, apply, packageId } = definePlugin('ext-qq-sense', { required: ['pipeline'], optional: ['storage', 'webui'] }, setup);
 
 const MODE_KEYS = ['pokeBotMode', 'pokeOtherMode', 'recallMode', 'memberChangeMode', 'requestMode', 'otherNoticeMode'] as const;
 type ModeKey = (typeof MODE_KEYS)[number];
@@ -62,9 +62,18 @@ interface QQAdapter {
   network: string;
 }
 
+function qqNetwork(id: string): string | undefined {
+  if (id === 'onebot' || id === 'milky' || id === 'qq') return 'qq';
+  const instance = /^onebot-([a-z][a-z0-9_]{0,23})$/.exec(id)?.[1];
+  return instance ? `qq-${instance}` : undefined;
+}
+
 function qqAdapter(ctx: Context, id?: string): QQAdapter | undefined {
   const platform = ctx.get('platform') as PlatformManager | undefined;
   const adapters = platform?.listAdapters() ?? [];
+  const network = qqNetwork(id ?? 'onebot');
+  if (!network) return undefined;
+  if (network !== 'qq') return adapters.find((adapter) => adapter.network === network && adapter.id === id);
   return (
     adapters.find((adapter) => adapter.network === 'qq' && (!id || adapter.id === id)) ??
     adapters.find((adapter) => adapter.network === 'qq')
@@ -75,14 +84,13 @@ function qqAdapter(ctx: Context, id?: string): QQAdapter | undefined {
 export function isQQPlatform(ctx: Context, platformId: string | undefined): boolean {
   if (!platformId) return false;
   if (platformId === 'onebot' || platformId === 'milky') return true;
-  const platform = ctx.get('platform') as PlatformManager | undefined;
-  return Boolean(platform?.listAdapters().some((adapter) => adapter.network === 'qq' && adapter.id === platformId));
+  return Boolean(qqNetwork(platformId) && qqAdapter(ctx, platformId)?.id === platformId);
 }
 
-function scopeFor(sessionId: string): ScopeKey {
-  if (sessionId.startsWith('qq:')) return sessionId as ScopeKey;
-  if (sessionId.startsWith('group:') || sessionId.startsWith('private:')) return `qq:${sessionId}` as ScopeKey;
-  return `qq:private:${sessionId}` as ScopeKey;
+function scopeFor(sessionId: string, network: string): ScopeKey | undefined {
+  const scope = !sessionId.includes(':') ? `${network}:private:${sessionId}`
+    : /^(group|private):/.test(sessionId) ? `${network}:${sessionId}` : sessionId;
+  return parseScopeKey(scope)?.network === network ? scope as ScopeKey : undefined;
 }
 
 function toOutbound(content: ReplyContent): OutboundMessage {
@@ -95,7 +103,7 @@ function toOutbound(content: ReplyContent): OutboundMessage {
   };
 }
 
-/** 优先投递到当前在线的 qq 平台适配器；无 platform 服务时回退 pipeline。 */
+/** 附加实例只允许投递到原适配器；旧的 qq 网络仍支持 OneBot/Milky 互通。 */
 export async function sendQQ(
   ctx: Context,
   sessionId: string,
@@ -107,8 +115,10 @@ export async function sendQQ(
   if (!platform || !adapter) {
     throw new Error(`QQ 平台适配器未注册，无法投递到 ${platformId ?? 'onebot'}`);
   }
+  const scopeKey = scopeFor(sessionId, adapter.network);
+  if (!scopeKey) throw new Error('QQ 会话与适配器不匹配');
   const receipt = await platform.deliver({
-    scopeKey: scopeFor(sessionId),
+    scopeKey,
     content: toOutbound(content),
     adapterId: adapter.id,
   });
@@ -126,10 +136,10 @@ interface CachedMsg {
   at: number;
 }
 
-function recallScopeOf(event: PlatformNoticeEvent): ScopeKey | undefined {
+function noticeScopeOf(event: PlatformNoticeEvent, network: string): ScopeKey | undefined {
   const sessionId = event.sessionId ?? (event.groupId ? `group:${event.groupId}` : event.userId ? `private:${event.userId}` : undefined);
-  if (!sessionId || !/^(?:qq:)?(?:group|private):/.test(sessionId)) return undefined;
-  const scope = scopeFor(sessionId);
+  if (!sessionId) return undefined;
+  const scope = scopeFor(sessionId, network);
   const parts = parseScopeKey(scope);
   if (!parts || (event.groupId && (parts.chatType !== 'group' || parts.targetId !== event.groupId))) return undefined;
   if (parts.chatType === 'private' && event.userId && parts.targetId !== event.userId) return undefined;
@@ -144,7 +154,7 @@ const FAKE_TAG_RE = /<\/?\s*(?:qq_verified_components|qq_message_id)\b[^>]*>/gi;
 const removedFakeTags = Symbol('qq-sense.removedFakeTags');
 type SanitizedEvent = UnifiedMessageEvent & { [removedFakeTags]?: true };
 
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const storeRoot = typeof config.__dataDir === 'string' ? config.__dataDir : ctx.get('storage')?.dataDir ?? 'data';
   const configFile = path.join(storeRoot, 'plugin-data', 'ext-qq-sense', 'config.json');
   const defaults: Record<ModeKey, NoticeMode> = {
@@ -186,18 +196,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     events.unshift({ ts: Date.now(), kind: event.kind, groupId: event.groupId, summary: redact(summary), mode, action, platform: event.platform });
     if (events.length > 200) events.length = 200;
   };
-  const statePayload = (): Record<string, unknown> => ({
+  const statePayload = (visible = events): Record<string, unknown> => ({
     ok: true,
-    events: [...events],
+    events: [...visible],
     config: { ...modes, ignoredGroups: [...ignoredGroups] },
     enabledCount: MODE_KEYS.filter((key) => modes[key] !== 'off').length,
-    total: events.length,
+    total: visible.length,
   });
   const modeOf = (key: ModeKey): NoticeMode => modes[key];
 
   const msgCache = new Map<string, CachedMsg>();
   const lastRespondAt = new Map<string, number>();
-  let knownSelfId = '';
+  const knownSelfIds = new Map<string, string>();
 
   const pruneCache = (now = Date.now()): void => {
     for (const [id, cached] of msgCache) {
@@ -217,15 +227,17 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   ctx.on('bot/message-observe', (event) => {
     if (!isQQPlatform(ctx, event.platform) || event.synthetic) return;
     const rawSelf = (event.raw as Record<string, unknown> | undefined)?.self_id;
-    if (rawSelf !== undefined) knownSelfId = String(rawSelf);
+    if (rawSelf !== undefined) knownSelfIds.set(event.platform, String(rawSelf));
     if (!event.messageId) return;
 
     const text =
       event.text.trim() || parseComponents(event.segments).items.join(' ') || '[非文本消息]';
     const clipped = text.length > 2_000 ? `${text.slice(0, 2_000)}…` : text;
     // The platform has already been identified as QQ, including adapters whose IDs differ from the network.
-    const scope = event.scopeKey ?? scopeKeyOf({ ...event, platform: 'onebot' });
-    if (parseScopeKey(scope)?.chatType !== event.chatType || !scope.startsWith('qq:')) return;
+    const network = qqNetwork(event.platform);
+    if (!network) return;
+    const scope = event.scopeKey ?? scopeKeyOf({ ...event, platform: network });
+    if (parseScopeKey(scope)?.chatType !== event.chatType || !scope.startsWith(`${network}:`)) return;
     const cacheKey = recallCacheKey(event.platform, scope, event.messageId);
     msgCache.delete(cacheKey);
     msgCache.set(cacheKey, {
@@ -314,15 +326,17 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   });
 
   ctx.on('bot/platform-event', async (event: PlatformNoticeEvent) => {
-    if (!isQQPlatform(ctx, event.platform)) return;
+    const network = qqNetwork(event.platform);
+    if (!network || !isQQPlatform(ctx, event.platform)) return;
+    const noticeScope = noticeScopeOf(event, network);
+    if (event.sessionId && !noticeScope) return;
 
     const raw = (event.raw && typeof event.raw === 'object' ? event.raw : {}) as Record<string, unknown>;
-    const selfId = raw.self_id !== undefined ? String(raw.self_id) : knownSelfId;
-    if (raw.self_id !== undefined && !knownSelfId) knownSelfId = String(raw.self_id);
+    const selfId = raw.self_id !== undefined ? String(raw.self_id) : knownSelfIds.get(event.platform);
+    if (selfId) knownSelfIds.set(event.platform, selfId);
 
     let mode: NoticeMode;
     let text: string;
-    let recallScope: ScopeKey | undefined;
 
     if (event.kind === 'poke') {
       const isBot = Boolean(selfId && event.targetId && String(event.targetId) === selfId);
@@ -332,8 +346,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         : `[QQ事件:戳一戳] 用户 ${event.userId ?? '未知'} 戳了 ${event.targetId ?? '他人'}`;
     } else if (event.kind === 'recall' || event.kind === 'group_recall' || event.kind === 'friend_recall') {
       mode = modeOf('recallMode');
-      recallScope = recallScopeOf(event);
-      const cacheKey = recallScope && event.messageId ? recallCacheKey(event.platform, recallScope, event.messageId) : undefined;
+      const cacheKey = noticeScope && event.messageId ? recallCacheKey(event.platform, noticeScope, event.messageId) : undefined;
       const cached = cacheKey ? msgCache.get(cacheKey) : undefined;
       const valid = cached && Date.now() - cached.at <= CACHE_TTL_MS ? cached : undefined;
       if (cached && !valid && cacheKey) msgCache.delete(cacheKey);
@@ -438,11 +451,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       return;
     }
 
-    const sessionId =
-      recallScope?.slice('qq:'.length) ?? event.sessionId ??
-      (event.groupId ? `group:${event.groupId}` : `private:${event.userId ?? 'system'}`);
+    const scopeKey: ScopeKey = noticeScope ?? `${network}:private:system`;
+    const sessionId = network === 'qq' ? scopeKey.slice('qq:'.length) : scopeKey;
     if (mode === 'respond') {
-      const cooldownKey = event.groupId ? `group:${event.groupId}` : sessionId;
+      const cooldownKey = `${event.platform}:${scopeKey}`;
       const last = lastRespondAt.get(cooldownKey) ?? 0;
       if (Date.now() - last < 10_000) {
         recordEvent(event, text, mode, 'cooldown');
@@ -456,8 +468,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
     const syntheticEvent: UnifiedMessageEvent = {
       platform: event.platform,
-      ...(recallScope ? { scopeKey: recallScope } : {}),
-      chatType: event.groupId || sessionId.startsWith('group:') ? 'group' : 'private',
+      scopeKey,
+      chatType: scopeKey.startsWith(`${network}:group:`) ? 'group' : 'private',
       sessionId,
       groupId: event.groupId,
       senderId: event.userId ?? 'system',
@@ -545,7 +557,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     adminOnly: true,
     description: '内部/控制台：读取 QQ 感知事件与配置',
     parameters: { type: 'object', properties: {} },
-    async execute() { return JSON.stringify(statePayload()); },
+    async execute(_input, { event }) {
+      const visible = events.filter((item) => item.platform === (event?.platform ?? 'onebot'));
+      if (event && qqNetwork(event.platform) !== 'qq') return JSON.stringify({ ok: true, events: visible, total: visible.length });
+      return JSON.stringify(statePayload(visible));
+    },
   });
   ctx.pipeline.registerTool({
     name: 'qq_sense_clear',
@@ -553,7 +569,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     adminOnly: true,
     description: '内部/控制台：清空 QQ 感知事件流',
     parameters: { type: 'object', properties: {} },
-    async execute() { events.length = 0; return JSON.stringify(statePayload()); },
+    async execute(_input, { event }) {
+      const id = event?.platform ?? 'onebot';
+      for (let i = events.length - 1; i >= 0; i--) if (events[i]?.platform === id) events.splice(i, 1);
+      return JSON.stringify({ ok: true, events: [], total: 0 });
+    },
   });
   ctx.pipeline.registerTool({
     name: 'qq_sense_configure',
@@ -561,11 +581,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     adminOnly: true,
     description: '内部/控制台：更新 QQ 感知事件模式（原子落盘）',
     parameters: { type: 'object', properties: { config: { type: 'object' } } },
-    async execute(input) {
+    async execute(input, { event }) {
+      if (event && (qqNetwork(event.platform) !== 'qq' || ctx.get('platform')?.listAdapters().some((item) => item.id.startsWith('onebot-')))) {
+        return JSON.stringify({ ok: false, error: '请在控制台修改全局感知配置' });
+      }
       const patch = (input?.config ?? {}) as Record<string, unknown>;
       const error = applyModePatch(patch);
       if (error) return JSON.stringify({ ok: false, error });
-      return JSON.stringify(statePayload());
+      return JSON.stringify(statePayload(events.filter((item) => item.platform === (event?.platform ?? 'onebot'))));
     },
   });
 

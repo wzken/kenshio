@@ -1,24 +1,22 @@
+import { compactMediaForStorage, decodeUploads, decodeTranscribeAudio, decodeFiles, decodeQuoted } from './uploads.ts';
+import { readPage, searchHistory, published, appendLine, branchSnapshot, verifyHistory, type ChatMsg, type ChatTelemetry } from './history.ts';
+import { definePlugin } from '#kenshio/sdk';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   Context,
-  isIpLiteral,
-  isPrivateAddress,
-  resolveHostAddresses,
   isToolSpillPath,
   resolveToolSpill,
+  workspaceDirOf,
   type AdapterCapabilities,
   type DeliveryTarget,
   type Deliverable,
   type OutboundMessage,
   type PlatformAdapter,
   type PluginConfigSchema,
-  type InboundFile,
-  type InboundMedia,
   type PipelineRequest,
   type ProgressEvent,
-  type QuotedMessage,
   type ReplyContent,
   type TurnMeta,
   type UnifiedMessageEvent,
@@ -27,8 +25,7 @@ import {
   writeJsonAtomic,
 } from '#kenshio/sdk';
 
-export const name = 'ext-webchat';
-export const inject = { required: ['pipeline', 'webui'], optional: ['auth'] };
+export const { name, inject, apply, packageId } = definePlugin('ext-webchat', { required: ['pipeline', 'webui'], optional: ['auth'] }, setup);
 
 export const schema: PluginConfigSchema = {
   title: '网页聊天测试台',
@@ -40,7 +37,6 @@ export const schema: PluginConfigSchema = {
       labels: ['模拟私聊', '模拟群聊'],
       default: 'private',
     },
-    mockGroupId: { type: 'string', label: '模拟群号', default: 'webchat-test-group' },
     mockUserId: { type: 'string', label: '模拟管理员测试 UID', default: 'web-admin' },
     allowObserveMemory: {
       type: 'boolean',
@@ -175,41 +171,6 @@ function registerWebChatPlatformAdapter(
 // 会话存储（元数据 + 每会话 JSONL，避免每条消息全量读写）
 // ---------------------------------------------------------------------------
 
-interface ChatTelemetry {
-  route: string;
-  compileMs: number;
-  reasonMs: number;
-  totalMs: number;
-  promptTokens: number;
-  cachedTokens: number;
-  completionTokens: number;
-  cacheHitRate: number;
-  tools: string[];
-}
-
-interface ChatMsg {
-  role: 'user' | 'assistant';
-  text: string;
-  /** 前端消息锚点：用户消息使用入站 messageId，助手消息在落盘时生成。 */
-  atomId?: string;
-  images?: string[];
-  audios?: string[];
-  /** 工作区产物投递（绝对路径只用于服务端校验，前端按文件名展示）。 */
-  files?: { name?: string; file?: string; url?: string }[];
-  /** P4.1 显式交稿；WebChat 右侧产物抽屉消费。 */
-  deliverables?: Deliverable[];
-  reasoning?: string;
-  telemetry?: ChatTelemetry;
-  ts: string;
-}
-
-interface ChatSession {
-  id: string;
-  chatType: 'private' | 'group';
-  title: string;
-  updatedAt: string;
-  messages: ChatMsg[];
-}
 interface SessionMeta {
   id: string;
   chatType: 'private' | 'group';
@@ -217,33 +178,31 @@ interface SessionMeta {
   updatedAt: string;
 }
 
-type LegacySession = Omit<ChatSession, 'messages'> & { messages?: ChatMsg[] };
+function isSessionMeta(value: unknown): value is SessionMeta {
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== 4) return false;
+  const { id, chatType, title, updatedAt } = value as Partial<SessionMeta>;
+  return (chatType === 'private' || chatType === 'group') && typeof id === 'string'
+    && id.startsWith(`${chatType}:`) && Boolean(id.slice(chatType.length + 1).trim())
+    && typeof title === 'string' && typeof updatedAt === 'string' && Number.isFinite(Date.parse(updatedAt));
+}
 
-const MAX_MESSAGES_IN_MEMORY = 200;
-const MAX_MESSAGES_PER_SESSION = 100;
-const MAX_ACTIVE_SESSIONS = 50;
 const MAX_SSE_PER_SESSION = 5;
-const MAX_IMAGE_BYTES = 3 * 1024 * 1024;
-const MAX_AUDIO_BYTES = 3.5 * 1024 * 1024;
-const MAX_UPLOAD_TOTAL_BYTES = 3.5 * 1024 * 1024;
-const MAX_IMAGE_UPLOADS = 4;
-const MAX_AUDIO_UPLOADS = 2;
-const MAX_TRANSCRIBE_BYTES = 5 * 1024 * 1024;
 const TRANSCRIBE_TIMEOUT_MS = 60_000;
-const MAX_FILE_BYTES = 20 * 1024 * 1024;
-const MAX_FILE_TOTAL_BYTES = 24 * 1024 * 1024;
-const MAX_FILE_UPLOADS = 6;
-const INBOX_FILE_MIME: Record<string, string> = {
-  '.csv': 'text/csv',
-  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.pdf': 'application/pdf',
-  '.txt': 'text/plain',
-  '.md': 'text/markdown',
-  '.json': 'application/json',
-  '.html': 'text/html',
-};
-const MAX_INLINE_MEDIA_CHARS = 300_000;
-const OMITTED_MEDIA_PREFIX = 'kenshio:omitted:';
+/** Project only assistant attachments already sent to WebChat. Never walk a
+ * directory, include user uploads, follow remote URLs, or return host paths. */
+function deliveredPaths(root: string, message: ChatMsg): Set<string> {
+  const paths = new Set<string>();
+  if (message.role !== 'assistant' || message.snapshot) return paths;
+  for (const raw of [...(message.deliverables ?? []).map(d => d.path), ...(message.files ?? []).map(f => f.file)]) {
+    if (typeof raw !== 'string' || !raw || /[\u0000-\u001f\u007f]/.test(raw) || raw.includes('://')) continue;
+    const relative = path.relative(root, path.resolve(root, raw)).split(path.sep).join('/');
+    if (!relative || relative.length > 200 || path.isAbsolute(relative) || relative.includes('\\')
+      || relative.split('/').some(part => part.startsWith('.'))) continue;
+    paths.add(relative);
+  }
+  return paths;
+}
+
 /** 工作区文件下载上限：与工作区配额同量级，避免一次下载把控制台内存打满。 */
 const MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024;
 const DOWNLOAD_MIME: Record<string, string> = {
@@ -266,248 +225,7 @@ const TTS_AUDIO_MIME: Record<string, string> = {
   '.opus': 'audio/ogg',
 };
 
-const IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
-const AUDIO_MIME = new Set([
-  'audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'audio/ogg', 'audio/flac',
-  'audio/mp4', 'audio/x-m4a', 'audio/amr', 'audio/silk', 'audio/x-silk',
-]);
-const TRANSCRIBE_MIME: Record<string, string> = {
-  'audio/webm': 'webm',
-  'audio/ogg': 'ogg',
-  'audio/mp4': 'm4a',
-  'audio/m4a': 'm4a',
-  'audio/x-m4a': 'm4a',
-  'audio/wav': 'wav',
-  'audio/x-wav': 'wav',
-  'audio/wave': 'wav',
-  'audio/mpeg': 'mp3',
-  'audio/mp3': 'mp3',
-};
-const EXT_BY_MIME: Record<string, string> = {
-  'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
-  'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/wav': 'wav', 'audio/x-wav': 'wav',
-  'audio/ogg': 'ogg', 'audio/flac': 'flac', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a',
-  'audio/amr': 'amr', 'audio/silk': 'silk', 'audio/x-silk': 'silk',
-};
-
-interface DecodedUpload {
-  display: string;
-  media: InboundMedia;
-  bytes: number;
-}
-
-async function assertPublicMediaUrl(raw: string): Promise<boolean> {
-  let parsed: URL;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    return false;
-  }
-  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) return false;
-  const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
-  if (!host || host === 'localhost' || /\.(localhost|local|internal)$/.test(host)) return false;
-  if (isIpLiteral(host)) return !isPrivateAddress(host);
-  try {
-    const addresses = await resolveHostAddresses(host);
-    if (!addresses.length) return false;
-    return addresses.every((address) => isIpLiteral(address) && !isPrivateAddress(address));
-  } catch {
-    return false;
-  }
-}
-
-function hasValidMagic(bytes: Buffer, mime: string): boolean {
-  const hex = bytes.subarray(0, 12).toString('hex');
-  if (mime === 'image/png') return hex.startsWith('89504e470d0a1a0a');
-  if (mime === 'image/jpeg') return hex.startsWith('ffd8ff');
-  if (mime === 'image/gif') return hex.startsWith('47494638');
-  if (mime === 'image/webp') return hex.startsWith('52494646') && hex.slice(16, 24) === '57454250';
-  if (mime === 'audio/wav' || mime === 'audio/x-wav') return hex.startsWith('52494646') && hex.slice(16, 24) === '57415645';
-  if (mime === 'audio/ogg') return hex.startsWith('4f676753');
-  if (mime === 'audio/flac') return hex.startsWith('664c6143');
-  if (mime === 'audio/amr') return hex.startsWith('2321414d52');
-  if (mime === 'audio/silk' || mime === 'audio/x-silk') return hex.startsWith('232153494c4b');
-  if (mime === 'audio/mp4' || mime === 'audio/x-m4a') return hex.slice(8, 16) === '66747970';
-  if (mime === 'audio/mpeg' || mime === 'audio/mp3') {
-    return hex.startsWith('494433') || /^ff(f|e|d)[0-9a-f]/.test(hex);
-  }
-  return true;
-}
-
-function hasValidTranscribeMagic(bytes: Buffer, mimeType: string): boolean {
-  if (mimeType === 'audio/webm') {
-    return bytes.length >= 4
-      && bytes[0] === 0x1a
-      && bytes[1] === 0x45
-      && bytes[2] === 0xdf
-      && bytes[3] === 0xa3;
-  }
-  if (mimeType === 'audio/ogg') return bytes.subarray(0, 4).toString('latin1') === 'OggS';
-  if (mimeType === 'audio/wav' || mimeType === 'audio/x-wav' || mimeType === 'audio/wave') {
-    return bytes.length >= 12
-      && bytes.subarray(0, 4).toString('latin1') === 'RIFF'
-      && bytes.subarray(8, 12).toString('latin1') === 'WAVE';
-  }
-  if (mimeType === 'audio/mp4' || mimeType === 'audio/m4a' || mimeType === 'audio/x-m4a') {
-    return bytes.length >= 8 && bytes.subarray(4, 8).toString('latin1') === 'ftyp';
-  }
-  if (mimeType === 'audio/mpeg' || mimeType === 'audio/mp3') {
-    return bytes.subarray(0, 3).toString('latin1') === 'ID3'
-      || (bytes.length >= 2 && bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0);
-  }
-  return false;
-}
-
-/** 前端上传只允许 data URL 或公网 http(s)；绝不接受本地路径/file://。 */
-async function decodeUpload(raw: unknown, kind: 'image' | 'audio'): Promise<DecodedUpload | string> {
-  const value = typeof raw === 'string' ? raw.trim() : '';
-  if (!value) return '空上传';
-  if (/^https?:\/\//i.test(value)) {
-    if (!(await assertPublicMediaUrl(value))) return '媒体地址必须是可公开访问的 http(s) 地址，不能指向本机/私网';
-    return { display: value, media: { url: value }, bytes: 0 };
-  }
-  const match = value.match(/^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
-  if (!match) return '只支持 data URL 或 http(s) 媒体地址（拒绝本地路径）';
-  const mime = match[1]!.toLowerCase();
-  const allowed = kind === 'image' ? IMAGE_MIME : AUDIO_MIME;
-  if (!allowed.has(mime)) return kind === 'image' ? '图片类型仅支持 png/jpeg/webp/gif' : '音频类型不受支持';
-  let bytes: Buffer;
-  try {
-    bytes = Buffer.from(match[2]!.replace(/\s+/g, ''), 'base64');
-  } catch {
-    return 'base64 解码失败';
-  }
-  if (bytes.byteLength === 0) return '媒体内容为空';
-  const max = kind === 'image' ? MAX_IMAGE_BYTES : MAX_AUDIO_BYTES;
-  if (bytes.byteLength > max) return kind === 'image' ? '单张图片不能超过 3MB' : '单个音频不能超过 3.5MB';
-  if (!hasValidMagic(bytes, mime)) return kind === 'image' ? '图片内容与 MIME 类型不匹配' : '音频内容与 MIME 类型不匹配';
-  return {
-    display: value,
-    bytes: bytes.byteLength,
-    media: {
-      data: new Uint8Array(bytes),
-      mime,
-      ...(EXT_BY_MIME[mime] ? { ext: EXT_BY_MIME[mime] } : {}),
-    },
-  };
-}
-
-async function decodeUploads(
-  value: unknown,
-  kind: 'image' | 'audio',
-  alreadyBytes = 0,
-): Promise<{ items: DecodedUpload[]; error?: string }> {
-  if (!Array.isArray(value)) return { items: [] };
-  const cap = kind === 'image' ? MAX_IMAGE_UPLOADS : MAX_AUDIO_UPLOADS;
-  const items: DecodedUpload[] = [];
-  let total = alreadyBytes;
-  for (const raw of value.slice(0, cap)) {
-    const decoded = await decodeUpload(raw, kind);
-    if (typeof decoded === 'string') return { items, error: decoded };
-    total += decoded.bytes;
-    if (total > MAX_UPLOAD_TOTAL_BYTES) return { items, error: '单次上传附件合计不能超过 3.5MB' };
-    items.push(decoded);
-  }
-  return { items };
-}
-
-/**
- * 录音转写只接受浏览器直接产生的音频 data URL。
- * MediaRecorder 常带 `;codecs=opus` 参数，且 WebM 不在普通音频附件白名单里，因此单独校验。
- */
-function decodeTranscribeAudio(
-  raw: unknown,
-  rawFilename: unknown,
-): { audio: Uint8Array; mimeType: string; filename: string } | { error: string } {
-  const value = typeof raw === 'string' ? raw.trim() : '';
-  if (!value) return { error: '录音内容为空，请重新录制。' };
-  const match = value.match(/^data:(audio\/[a-z0-9.+-]+(?:;[a-z0-9.+-]+=[^;,]*)*);base64,([\s\S]+)$/i);
-  if (!match) return { error: '录音格式不正确，请重新录制。' };
-  const mimeType = match[1]!.split(';', 1)[0]!.trim().toLowerCase();
-  const extension = TRANSCRIBE_MIME[mimeType];
-  if (!extension) return { error: '录音格式不受支持，请改用 WebM、Ogg、MP4、WAV 或 MP3 重新录制。' };
-  const base64 = match[2]!.replace(/\s+/g, '');
-  if (!base64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
-    return { error: '录音内容损坏，请重新录制。' };
-  }
-  const bytes = Buffer.from(base64, 'base64');
-  if (!bytes.byteLength) return { error: '录音内容为空，请重新录制。' };
-  if (bytes.byteLength > MAX_TRANSCRIBE_BYTES) {
-    return { error: '录音不能超过 5MB，请缩短录音后重试。' };
-  }
-  if (!hasValidTranscribeMagic(bytes, mimeType)) {
-    return { error: '录音格式不正确，请重新录制。' };
-  }
-  const requested = typeof rawFilename === 'string' ? path.basename(rawFilename.trim()) : '';
-  const safeName = requested.replace(/[^\w.-]+/g, '_').slice(0, 120);
-  return {
-    audio: new Uint8Array(bytes),
-    mimeType,
-    filename: safeName || `recording.${extension}`,
-  };
-}
-
-/** WebChat 数据文件上传：只收 data URL，按扩展名限定类型，单文件 ≤20MB / 单次 ≤24MB。 */
-function decodeFiles(value: unknown): { items: Array<InboundFile & { bytes: number }>; error?: string } {
-  if (!Array.isArray(value)) return { items: [] };
-  const items: Array<InboundFile & { bytes: number }> = [];
-  let total = 0;
-  for (const raw of value.slice(0, MAX_FILE_UPLOADS)) {
-    if (!raw || typeof raw !== 'object') return { items, error: '附件格式不正确' };
-    const item = raw as { name?: unknown; data?: unknown };
-    const name = path.basename(String(item.name ?? '').trim()).slice(0, 120);
-    const ext = path.extname(name).toLowerCase();
-    const mime = INBOX_FILE_MIME[ext];
-    if (!name || !mime) return { items, error: `仅支持 csv / xlsx / pdf / txt / md / json / html 文件（收到 ${name || '未命名'}）` };
-    const dataUrl = typeof item.data === 'string' ? item.data.trim() : '';
-    const match = dataUrl.match(/^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
-    if (!match) return { items, error: `${name}：只支持 data URL 上传` };
-    const bytes = Buffer.from(match[2]!.replace(/\s+/g, ''), 'base64');
-    if (bytes.byteLength === 0) return { items, error: `${name} 内容为空` };
-    if (bytes.byteLength > MAX_FILE_BYTES) return { items, error: `${name} 超过单文件 20MB 上限` };
-    total += bytes.byteLength;
-    if (total > MAX_FILE_TOTAL_BYTES) return { items, error: '单次上传附件合计不能超过 24MB' };
-    if (ext === '.pdf' && bytes.subarray(0, 4).toString('latin1') !== '%PDF') {
-      return { items, error: `${name} 不是有效的 PDF` };
-    }
-    if (ext === '.xlsx' && bytes.subarray(0, 2).toString('latin1') !== 'PK') {
-      return { items, error: `${name} 不是有效的 xlsx` };
-    }
-    items.push({ name, mime, data: new Uint8Array(bytes), bytes: bytes.byteLength });
-  }
-  return { items };
-}
-
-/** 引用只接受前端展示过的短文本锚点；绝不把任意对象透传给模型上下文。 */
-function decodeQuoted(value: unknown): QuotedMessage | undefined {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
-  const record = value as Record<string, unknown>;
-  const text = typeof record.text === 'string' ? record.text.trim().slice(0, 4000) : '';
-  const messageId = typeof record.messageId === 'string' ? record.messageId.trim().slice(0, 120) : '';
-  if (!text && !messageId) return undefined;
-  return {
-    ...(messageId ? { messageId } : {}),
-    ...(text ? { text } : {}),
-    ...(typeof record.senderName === 'string' && record.senderName.trim()
-      ? { senderName: record.senderName.trim().slice(0, 80) }
-      : {}),
-  };
-}
-
-/** JSONL 只保留小附件原文；大 base64 落盘时降级为可识别占位，避免单会话文件膨胀。 */
-function compactMediaForStorage(message: ChatMsg): ChatMsg {
-  const compact = (value: string, kind: 'image' | 'audio'): string => {
-    if (!value.startsWith('data:') || value.length <= MAX_INLINE_MEDIA_CHARS) return value;
-    return `${OMITTED_MEDIA_PREFIX}${kind}:${value.length}`;
-  };
-  return {
-    ...message,
-    ...(message.images ? { images: message.images.map((item) => compact(item, 'image')) } : {}),
-    ...(message.audios ? { audios: message.audios.map((item) => compact(item, 'audio')) } : {}),
-  };
-}
-
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const dataRoot = typeof config.__dataDir === 'string' ? config.__dataDir : path.resolve('data');
   const storeDir = path.join(dataRoot, 'plugin-data', name);
   const storePath = path.join(storeDir, 'sessions.json');
@@ -544,10 +262,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const activeTurns = new Map<string, AbortController>();
   const activeControls = new Map<string, AbortController>();
   const activeTurnStates = new Map<string, WebChatActiveTurn>();
-  const sessions = new Map<string, ChatSession>();
+  let disposed = false;
   const sessionIndex = new Map<string, SessionMeta>();
+  const verified = new WeakMap<SessionMeta, fs.Stats>();
   const turns = new WeakMap<NonNullable<UnifiedMessageEvent['onProgress']>, WebChatTurn>();
   let metaTimer: ReturnType<typeof setTimeout> | undefined;
+  let metaDirty = false;
 
   const pipelineConfig = () => {
     try {
@@ -576,18 +296,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   const messageFile = (sessionId: string): string => path.join(messageDir, `${fileKey(sessionId)}.jsonl`);
 
-  const readMessages = (sessionId: string): ChatMsg[] => {
-    try {
-      return fs
-        .readFileSync(messageFile(sessionId), 'utf8')
-        .split('\n')
-        .filter(Boolean)
-        .map((line) => JSON.parse(line) as ChatMsg);
-    } catch {
-      return [];
-    }
-  };
-
   const saveMeta = (): void => {
     metaTimer = undefined;
     const meta = [...sessionIndex.values()]
@@ -599,37 +307,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       }))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     writeJsonAtomic(storePath, meta);
+    metaDirty = false;
   };
-
-  const touchSession = (session: ChatSession): void => {
-    sessions.delete(session.id);
-    sessions.set(session.id, session);
-    while (sessions.size > MAX_ACTIVE_SESSIONS) {
-      const oldest = sessions.keys().next().value;
-      if (oldest === undefined) break;
-      sessions.delete(oldest);
-    }
-  };
-
-  const hydrateSession = (sessionId: string): ChatSession | undefined => {
-    const cached = sessions.get(sessionId);
-    if (cached) {
-      touchSession(cached);
-      return cached;
-    }
-    const meta = sessionIndex.get(sessionId);
-    if (!meta) return undefined;
-    const session: ChatSession = {
-      ...meta,
-      messages: readMessages(sessionId).slice(-MAX_MESSAGES_PER_SESSION),
-    };
-    sessions.set(sessionId, session);
-    touchSession(session);
-    return session;
-  };
-
 
   const scheduleMeta = (): void => {
+    metaDirty = true;
     if (metaTimer) return;
     metaTimer = setTimeout(() => {
       try {
@@ -641,25 +323,13 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     metaTimer.unref?.();
   };
 
-  // 旧格式（sessions.json 内嵌 messages）一次性迁移为每会话 JSONL；只保留元数据索引。
-  try {
-    const legacySessions = JSON.parse(fs.readFileSync(storePath, 'utf8')) as LegacySession[];
-    for (const legacy of legacySessions) {
-      if (Array.isArray(legacy.messages) && legacy.messages.length) {
-        fs.mkdirSync(messageDir, { recursive: true });
-        const tail = legacy.messages.slice(-MAX_MESSAGES_PER_SESSION);
-        fs.appendFileSync(messageFile(legacy.id), tail.map((message) => `${JSON.stringify(message)}\n`).join(''));
-      }
-      sessionIndex.set(legacy.id, {
-        id: legacy.id,
-        chatType: legacy.chatType,
-        title: legacy.title,
-        updatedAt: legacy.updatedAt,
-      });
+  if (fs.existsSync(storePath)) {
+    const sessions: unknown = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+    if (!Array.isArray(sessions)) throw new Error('网页聊天会话索引格式无效');
+    for (const meta of sessions) {
+      if (!isSessionMeta(meta) || sessionIndex.has(meta.id)) throw new Error('网页聊天会话元数据格式无效或重复');
+      sessionIndex.set(meta.id, meta);
     }
-    if (sessionIndex.size) saveMeta();
-  } catch {
-    // 首次启动/文件损坏：按空会话启动
   }
 
   const sseFrame = (event: string, data: unknown): string =>
@@ -704,35 +374,14 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   };
 
   const appendMessage = (sessionId: string, chatType: 'private' | 'group', message: ChatMsg): void => {
-    let session = hydrateSession(sessionId);
-    const persisted = compactMediaForStorage(message);
     fs.mkdirSync(messageDir, { recursive: true });
-    fs.appendFileSync(messageFile(sessionId), `${JSON.stringify(persisted)}\n`);
-    if (!session) {
-      session = { id: sessionId, chatType, title: sessionId, updatedAt: message.ts, messages: [] };
-      sessions.set(sessionId, session);
-      sessionIndex.set(sessionId, {
-        id: sessionId, chatType, title: sessionId, updatedAt: message.ts,
-      });
-      touchSession(session);
-    }
-    session.messages.push(message);
-    session.updatedAt = message.ts;
-    sessionIndex.set(sessionId, {
-      id: session.id, chatType: session.chatType, title: session.title, updatedAt: session.updatedAt,
-    });
-    if (session.messages.length > MAX_MESSAGES_IN_MEMORY) {
-      session.messages = session.messages.slice(-MAX_MESSAGES_PER_SESSION);
-      try {
-        fs.writeFileSync(
-          messageFile(sessionId),
-          session.messages.map((item) => `${JSON.stringify(compactMediaForStorage(item))}\n`).join(''),
-        );
-      } catch {
-        // 压缩失败留待下次
-      }
-    }
-    touchSession(session);
+    const meta = sessionIndex.get(sessionId);
+    const stat = appendLine(messageFile(sessionId), compactMediaForStorage(message), meta ? verified.get(meta) : 'new');
+    message.cursor = stat.size - 1;
+    const session = meta ?? { id: sessionId, chatType, title: sessionId, updatedAt: message.ts };
+    if (meta) meta.updatedAt = message.ts;
+    else sessionIndex.set(sessionId, session);
+    verified.set(session, stat);
     scheduleMeta();
   };
 
@@ -742,32 +391,16 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     return Number.isFinite(value) && value >= 0 ? Math.min(max, value) : fallback;
   };
 
-  const listSessions = (limit: number, offset: number, query = '') => {
-    const keyword = query.trim().toLowerCase();
-    return [...sessionIndex.values()]
-      .filter((meta) => !keyword || `${meta.id} ${meta.title}`.toLowerCase().includes(keyword))
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .slice(offset, offset + limit)
-      .map((meta) => {
-        const session = hydrateSession(meta.id);
-        return {
-          ...meta,
-          messages: visibleMessages((session?.messages ?? []).slice(-MAX_MESSAGES_PER_SESSION)),
-        };
-      });
-  };
-
   const deleteSession = (sessionId: string): void => {
+    const meta = sessionIndex.get(sessionId);
+    if (!meta) throw new Error('会话不存在');
+    const file = messageFile(sessionId);
+    verifyHistory(file, verified.get(meta));
+    fs.rmSync(file);
     abortTurn(sessionId);
     activeControls.get(sessionId)?.abort();
     activeControls.delete(sessionId);
-    sessions.delete(sessionId);
     sessionIndex.delete(sessionId);
-    try {
-      fs.rmSync(messageFile(sessionId), { force: true });
-    } catch {
-      // 文件可能从未存在
-    }
     scheduleMeta();
   };
 
@@ -776,12 +409,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (!meta) return false;
     meta.title = title;
     meta.updatedAt = new Date().toISOString();
-    const cached = sessions.get(sessionId);
-    if (cached) {
-      cached.title = title;
-      cached.updatedAt = meta.updatedAt;
-      touchSession(cached);
-    }
     scheduleMeta();
     return true;
   };
@@ -908,28 +535,105 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   ctx.webui.registerRoute(name, 'GET', '/sessions', (req) => {
     const limit = pageInt(req.query?.limit, 100, 100);
     const offset = pageInt(req.query?.offset, 0, Number.MAX_SAFE_INTEGER);
-    const query = String(req.query?.q ?? '');
-    const page = listSessions(limit, offset, query);
+    const keyword = String(req.query?.q ?? '').trim().toLowerCase();
+    const matches = [...sessionIndex.values()]
+      .filter((meta) => !keyword || `${meta.id} ${meta.title}`.toLowerCase().includes(keyword))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const page = matches.slice(offset, offset + limit).map((meta) => ({ ...meta }));
     const effectiveMockAdmin = isMockAdmin();
     const defaults = {
       defaultMode: config.defaultMode ?? 'private',
-      mockGroupId: config.mockGroupId ?? 'webchat-test-group',
       senderId: effectiveMockAdmin ? mockUserId : 'web-guest',
       mockAsAdmin: effectiveMockAdmin,
       allowObserveMemory: Boolean(config.allowObserveMemory),
     };
     return {
       sessions: page,
-      total: query
-        ? [...sessionIndex.values()].filter((meta) => `${meta.id} ${meta.title}`.toLowerCase().includes(query.trim().toLowerCase())).length
-        : sessionIndex.size,
+      total: matches.length,
       limit,
       offset,
-      truncated: offset + page.length < (query
-        ? [...sessionIndex.values()].filter((meta) => `${meta.id} ${meta.title}`.toLowerCase().includes(query.trim().toLowerCase())).length
-        : sessionIndex.size),
+      truncated: offset + page.length < matches.length,
       defaults,
     };
+  });
+
+  const unavailable = { ok: false, error: '无法读取这段历史，请刷新后重试。' };
+  const position = (raw: unknown) => {
+    if (raw === undefined) return undefined;
+    if ((typeof raw !== 'string' && typeof raw !== 'number') || !/^[1-9]\d{0,15}$/.test(String(raw))) throw new Error('无效位置');
+    return Number(raw);
+  };
+
+  ctx.webui.registerRoute(name, 'GET', '/sessions/:id/messages', (req) => {
+    const id = req.params?.id ?? '';
+    if (!sessionIndex.has(id)) return unavailable;
+    try {
+      const limit = Math.max(1, pageInt(req.query?.limit, 50, 100));
+      const page = readPage(messageFile(id), limit, position(req.query?.before));
+      return { ok: true, ...page, messages: visibleMessages(page.messages), showReasoning: pipelineConfig()?.displayReasoningText === true };
+    } catch {
+      return unavailable;
+    }
+  });
+
+  ctx.webui.registerRoute(name, 'GET', '/sessions/:id/deliveries', (req, res) => {
+    const id = req.params?.id ?? '';
+    if (ctx.webui.isAuthDisabled() !== false || !sessionIndex.has(id) || !/^(?:private|group):[A-Za-z0-9_.@-]{1,128}$/.test(id)) return unavailable;
+    try {
+      const root = workspaceDirOf(dataRoot, `web:${id}`);
+      const { messages, before } = readPage(messageFile(id), 50, position(req.query?.before));
+      const files = new Map<string, { path: string; cursor: number; ts: string }>();
+      for (const message of messages.reverse()) {
+        for (const relative of deliveredPaths(root, message)) {
+          if (!files.has(relative)) files.set(relative, { path: relative, cursor: message.cursor!, ts: message.ts });
+        }
+      }
+      const result = { ok: true, files: [...files.values()], before };
+      if (!res?.writeHead) return result;
+      res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' });
+      res.end?.(JSON.stringify(result));
+    } catch { return unavailable; }
+  });
+
+  ctx.webui.registerRoute(name, 'POST', '/sessions/:id/search', async (req) => {
+    const id = req.params?.id ?? '';
+    const meta = sessionIndex.get(id);
+    const query = typeof req.body?.q === 'string' ? req.body.q.trim() : '';
+    if (!meta || !query || query.length > 100) return unavailable;
+    try {
+      const current = () => !disposed && sessionIndex.get(id) === meta;
+      const result = await searchHistory(messageFile(id), query, position(req.body?.before), current);
+      return current() ? { ok: true, ...result } : unavailable;
+    } catch {
+      return unavailable;
+    }
+  });
+
+  ctx.webui.registerRoute(name, 'POST', '/sessions/:id/branch', (req) => {
+    const source = sessionIndex.get(req.params?.id ?? '');
+    if (!source || !['private', 'group'].includes(source.chatType)) return unavailable;
+    try {
+      const cursor = position(req.body?.cursor);
+      if (!cursor) return unavailable;
+      const snapshot = branchSnapshot(messageFile(source.id), cursor, req.body?.atomId);
+      const id = `${source.chatType}:${crypto.randomUUID()}`;
+      const session = { id, chatType: source.chatType, title: `分支 · ${source.title}`.slice(0, 80), updatedAt: new Date().toISOString() };
+      const file = messageFile(id);
+      fs.writeFileSync(file, snapshot.map((msg) => `${JSON.stringify(msg)}\n`).join(''), { flag: 'wx' });
+      sessionIndex.set(id, session);
+      try {
+        if (metaTimer) clearTimeout(metaTimer);
+        saveMeta();
+      } catch {
+        sessionIndex.delete(id);
+        fs.rmSync(file, { force: true });
+        scheduleMeta();
+        return unavailable;
+      }
+      return { ok: true, session };
+    } catch {
+      return unavailable;
+    }
   });
 
   const abortTurn = (sessionId: string, turnId?: string): boolean => {
@@ -956,7 +660,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   ctx.webui.registerRoute(name, 'DELETE', '/sessions/:id', (req) => {
     const sessionId = req.params?.id ?? '';
-    deleteSession(sessionId);
+    try {
+      deleteSession(sessionId);
+    } catch {
+      return { ok: false, error: '无法校验或删除会话历史。' };
+    }
     ctx.emit('bot/session-reset', sessionId);
     return { ok: true };
   });
@@ -992,15 +700,22 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const scopeKey = `web:${sessionId}`;
     const scopeHash = crypto.createHash('sha256').update(scopeKey).digest('hex').slice(0, 16);
     try {
+      if (req.query?.delivery !== undefined) {
+        const cursor = position(req.query.delivery);
+        if (!cursor || ctx.webui.isAuthDisabled() !== false || !sessionIndex.has(sessionId)
+          || !published(messageFile(sessionId), message => deliveredPaths(workspaceDirOf(dataRoot, scopeKey), message).has(rawPath), cursor)) {
+          return fail(404, '交付记录不可用');
+        }
+      }
       let realFile: string;
       if (isToolSpillPath(dataRoot, rawPath)) {
         const spill = resolveToolSpill(dataRoot, rawPath, scopeKey);
-        const published = spill && hydrateSession(sessionId)?.messages.some((message) =>
+        const allowed = spill && sessionIndex.has(sessionId) && published(messageFile(sessionId), (message) =>
           message.role === 'assistant' && message.deliverables?.some(({ path: deliveredPath }) =>
             deliveredPath === spill || deliveredPath === rawPath,
-          ),
+          ) === true,
         );
-        if (!spill || !published) return fail(404, '文件不存在');
+        if (!spill || !allowed) return fail(404, '文件不存在');
         realFile = spill;
       } else {
         const workspaceDir = path.join(fs.realpathSync(dataRoot), 'workspaces', scopeHash);
@@ -1012,7 +727,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         if (path.relative(candidate, realFile) || !fs.lstatSync(candidate).isFile()) return fail(404, '文件不存在');
       }
       const stat = fs.statSync(realFile);
-      if (!stat.isFile() || stat.size > MAX_DOWNLOAD_BYTES) return fail(404, '文件不存在或超出下载上限');
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_DOWNLOAD_BYTES) return fail(404, '文件不存在或超出下载上限');
       const requestedName = String(req.query?.name ?? '').replace(/[\r\n"\\/]/g, '').trim();
       const name = (requestedName || path.basename(realFile)).slice(0, 128) || 'download';
       const mime = DOWNLOAD_MIME[path.extname(realFile).toLowerCase()] ?? 'application/octet-stream';
@@ -1047,9 +762,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const file = resolveControlledTtsAudio(path.join(ttsAudioRoot, audioName));
     if (!file) return fail(404);
     const expectedUrl = `/api/ext/ext-webchat/audio?sessionId=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(audioName)}`;
-    const published = hydrateSession(sessionId)?.messages.some((message) => message.audios?.includes(expectedUrl));
-    if (!published) return fail(404);
     try {
+      const cursor = position(req.query?.cursor);
+      const allowed = cursor !== undefined && sessionIndex.has(sessionId) && published(messageFile(sessionId),
+        (message) => message.audios?.includes(expectedUrl) === true, cursor);
+      if (!allowed) return fail(404);
       const stat = fs.statSync(file);
       const mime = TTS_AUDIO_MIME[path.extname(file).toLowerCase()];
       if (!mime || stat.size > 5 * 1024 * 1024) return fail(404);
@@ -1207,10 +924,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const chatType: 'private' | 'group' = body.chatType === 'group' ? 'group' : 'private';
     const effectiveMockAdmin = isMockAdmin();
     const senderId = effectiveMockAdmin ? mockUserId : 'web-guest';
-    const sessionId = String(body.sessionId || (chatType === 'group'
-      ? `group:${body.groupId || config.mockGroupId || 'webchat-test-group'}`
-      : `private:${senderId}`));
-    if (!/^(?:private|group):[A-Za-z0-9_.@-]{1,128}$/.test(sessionId) || !sessionId.startsWith(`${chatType}:`)) {
+    const sessionId = body.sessionId;
+    if (typeof sessionId !== 'string' || !/^(?:private|group):[A-Za-z0-9_.@-]{1,128}$/.test(sessionId) || !sessionId.startsWith(`${chatType}:`)) {
       return { ok: false, error: '非法 sessionId' };
     }
     const groupId = chatType === 'group' ? sessionId.slice('group:'.length) : undefined;
@@ -1362,7 +1077,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           ...(activeState ? { turnId: activeState.turnId } : {}),
         });
       }
-      return { ok: false, sessionId, message: savedMessage, replies: turn.replies, error };
+      return { ok: false, sessionId, message: savedMessage, replies: visibleMessages(turn.replies), error };
     };
     try {
       appendMessage(sessionId, chatType, userMessage);
@@ -1388,7 +1103,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           turnId: activeState.turnId,
         });
       }
-      return { ok: true, sessionId, message: userMessage, replies: turn.replies };
+      return { ok: true, sessionId, message: userMessage, replies: visibleMessages(turn.replies) };
     } catch {
       if (controller.signal.aborted) return fail('本轮已中止。');
       return fail(savedMessage ? '本轮执行失败，请稍后重试。' : '消息保存失败，请稍后重试。');
@@ -1401,6 +1116,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   }, { maxBodyBytes: 32 * 1024 * 1024 });
 
   ctx.effect(() => () => {
+    disposed = true;
     for (const sessionId of activeTurns.keys()) abortTurn(sessionId);
     activeTurnStates.clear();
     for (const controller of activeControls.values()) controller.abort();
@@ -1416,6 +1132,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
     sseClients.clear();
     if (metaTimer) clearTimeout(metaTimer);
+    if (!metaDirty) return;
     try {
       saveMeta();
     } catch {

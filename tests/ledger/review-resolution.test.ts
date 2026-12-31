@@ -42,7 +42,7 @@ it('releases episode evidence only after all same-partition disputes permit it',
 
 function setup() {
   const db = openVectorLedgerDb();
-  setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, type: 'float', modelId: 'test/embed' }));
+  setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, driver: 'better-sqlite3', type: 'float', generation: 'test', modelId: 'test/embed' }));
   const ledger = createCognitiveLedger(db);
   const api = createCognitiveApi({ db, cognitive: ledger });
   const resolve = (id: string, action: 'approve' | 'reject', scope: ScopeKey = scopeKey) => api.handle({

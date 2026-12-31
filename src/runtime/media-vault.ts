@@ -35,6 +35,7 @@ import {
   type MediaVectorStatus,
 } from '../contracts.ts';
 import { buildFtsQuery, indexAtomFts, segmentForFts } from '../ledger/indexes.ts';
+import { LONG_TERM_SOURCE_SQL } from '../ledger/learning-policy.ts';
 import { getLedgerMeta, setLedgerMetaValue } from '../ledger/schema.ts';
 import { parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { detectMediaFormat } from './media-ingest.ts';
@@ -308,7 +309,8 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
   let embedDim = Math.max(1, Math.floor(options.embedDim ?? options.dimension ?? 1024));
   const embedder = options.embedder;
   const documentEmbedder = options.documentEmbedder;
-  const autoIntakeMemes = options.autoIntakeMemes !== false;
+  const collectMemes = options.memeCollectionEnabled !== false;
+  const autoIntakeMemes = collectMemes && options.autoIntakeMemes !== false;
   const autoApproveMemes = options.autoApproveMemes !== false;
   const autoPromoteGroupMemesToGlobal = options.autoPromoteGroupMemesToGlobal !== false;
   /** vec 表就绪标记：只做一次惰性建表（DDL 必须在事务外）。 */
@@ -565,9 +567,9 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
 
     for (const id of targets) {
       const atom = db
-        .prepare('SELECT seq, content, enriched_text FROM atoms WHERE id = ? AND scope_key = ?')
+        .prepare(`SELECT seq, content, enriched_text, (${LONG_TERM_SOURCE_SQL}) AS learnable FROM atoms a WHERE id = ? AND scope_key = ?`)
         .get(id, row.scope_key) as
-        | { seq: number; content: string; enriched_text: string | null }
+        | { seq: number; content: string; enriched_text: string | null; learnable: number }
         | undefined;
       if (!atom) continue;
       const next = atom.enriched_text
@@ -578,7 +580,9 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       // 富化文本与 FTS 同事务：否则 UPDATE 成功、索引失败会留下"有富化内容却搜不到"的原子。
       db.transaction(() => {
         db.prepare('UPDATE atoms SET enriched_text = ? WHERE id = ?').run(next, id);
-        indexAtomFts(db, { seq: atom.seq, content: atom.content, enrichedText: next });
+        if (atom.learnable && options.indexConversation !== false) {
+          indexAtomFts(db, { seq: atom.seq, content: atom.content, enrichedText: next });
+        }
       })();
     }
   }
@@ -772,6 +776,8 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
   }
 
   const vault: ScopedMediaVault = {
+    proactiveMemeEnabled: options.proactiveMemeEnabled !== false,
+    autoIntakeMemes,
     async put(input: MediaPutInput): Promise<MediaAsset> {
       if (input.data.byteLength === 0) throw new Error('media payload must not be empty');
       if (input.data.byteLength > maxBlobBytes) throw new Error('media payload exceeds maxBlobBytes');
@@ -779,6 +785,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       if (role !== 'ephemeral' && role !== 'meme' && role !== 'pinned' && role !== 'file') {
         throw new Error(`invalid media role: ${role}`);
       }
+      if (role === 'meme' && !collectMemes) throw new Error('表情收藏已关闭');
       if (role === 'file' && input.data.byteLength > MAX_INBOUND_FILE_BYTES) {
         throw new Error('入站文件超过 20MB 上限');
       }
@@ -1068,6 +1075,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       if (!row) throw new Error(`media not found: ${sha256}`);
       // 提升为 meme 必须重新审核：否则任意私聊 ephemeral（默认 approved）一步就能变成全局表情包。
       const needsReview = role === 'meme' && row.role !== 'meme';
+      if (needsReview && !collectMemes) throw new Error('表情收藏已关闭');
       if (needsReview) {
         db.prepare("UPDATE media_assets SET role = ?, review_status = 'pending' WHERE seq = ?").run(role, row.seq);
       } else {
@@ -1459,6 +1467,10 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
           const importedRole = importedRoleRaw === 'meme' || importedRoleRaw === 'pinned' || importedRoleRaw === 'file'
             ? importedRoleRaw
             : 'ephemeral';
+          if (importedRole === 'meme' && !collectMemes) {
+            reject(filePath, '表情收藏已关闭');
+            continue;
+          }
           const declaredKind = asset.kind === 'image' || asset.kind === 'audio' || asset.kind === 'video' || asset.kind === 'file'
             ? asset.kind
             : kindFor(ext, declaredMime);

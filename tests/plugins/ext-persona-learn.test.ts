@@ -1,3 +1,4 @@
+import { personaHarness } from './persona-harness.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +11,6 @@ import {
   type LlmService,
   type UnifiedMessageEvent,
 } from '../../src/contracts.ts';
-import * as pipelinePlugin from '../../src/engine/pipeline.ts';
 import * as personaLearnPlugin from '../../plugins/ext-persona-learn/index.ts';
 import { isUsableSample, sanitizeSample, stratifiedSample, type PersonaSample } from '../../plugins/ext-persona-learn/sampler.ts';
 
@@ -31,7 +31,7 @@ describe('ext-persona-learn sampler (iris stratified sampling port)', () => {
     for (let g = 0; g < 2; g++) {
       for (let u = 0; u < 4; u++) {
         for (let i = 0; i < 10; i++) {
-          samples.push({ id: id++, groupId: `g${g}`, userId: `u${u}`, text: `样本 ${g}-${u}-${i}`, createdAt: i });
+          samples.push({ id: id++, scopeKey: `qq:group:g${g}`, groupId: `g${g}`, userId: `u${u}`, text: `样本 ${g}-${u}-${i}`, createdAt: i });
         }
       }
     }
@@ -79,9 +79,9 @@ class MockLlm extends Service implements LlmService {
 describe('ext-persona-learn command', () => {
   // 每个用例独立 dataDir：插件默认把样本写到仓库 data/plugin-data/，
   // 用生产目录会让测试样本混进真实语料，也会被真实语料干扰（多群时抽样会按群上限裁剪）。
-  const cleanups: Array<() => void> = [];
-  afterEach(() => {
-    while (cleanups.length > 0) cleanups.pop()!();
+  const cleanups: Array<() => void | Promise<void>> = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!();
   });
   const tempDataDir = () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-persona-learn-'));
@@ -90,15 +90,14 @@ describe('ext-persona-learn command', () => {
   };
 
   it('samples observed group messages and hands a candidate to persona-evolve', async () => {
-    const ctx = new Context();
-    await ctx.plugin(pipelinePlugin, {});
-    new MockLlm(ctx);
+    const dir = tempDataDir();
+    const { ctx } = await personaHarness(dir, cleanups, { model: child => new MockLlm(child) });
     let proposed = '';
     ctx.on('persona/evolution-submit', (request) => {
       proposed = String(request.input.block ?? '');
       request.reply('候选已登记 rev_test');
     });
-    await ctx.plugin(personaLearnPlugin, { __dataDir: tempDataDir(), minSamples: 4, maxSamples: 8 });
+    await ctx.plugin(personaLearnPlugin, { __dataDir: dir, minSamples: 4, maxSamples: 8 });
 
     for (let i = 0; i < 8; i++) {
       const ev = {
@@ -125,13 +124,27 @@ describe('ext-persona-learn command', () => {
     expect(propose.ok).toBe(true);
     expect(propose.result).toContain('rev_test');
     expect(proposed).toContain('回复更简短');
-    await ctx.root.fiber.dispose();
+  });
+
+  it('does not infer a default QQ account for samples without a canonical scope', async () => {
+    const dir = tempDataDir();
+    const data = path.join(dir, 'plugin-data', 'ext-persona-learn');
+    fs.mkdirSync(data, { recursive: true });
+    const sample = { groupId: 'learn', userId: 'user', text: '这是需要隔离的历史样本', createdAt: 100 };
+    fs.writeFileSync(path.join(data, 'samples.json'), JSON.stringify({ version: 1, samples: [
+      { ...sample, id: 1 }, { ...sample, id: 2, scopeKey: 'group:learn' }, { ...sample, id: 3, scopeKey: 'qq-team:group:learn' },
+    ] }));
+    const { ctx } = await personaHarness(dir, cleanups);
+    await ctx.plugin(personaLearnPlugin, { __dataDir: dir });
+    const summary = ctx.pipeline.listTools().find(tool => tool.name === 'persona_learn_summary')!.spec;
+    const result = JSON.parse(String(await summary.execute({}, { signal: new AbortController().signal })));
+    expect(result.byScope).toEqual([{ scopeKey: 'qq-team:group:learn', samples: 1 }]);
   });
 
   it('deduplicates by canonical observed scope and excludes non-memory messages', async () => {
-    const ctx = new Context();
-    await ctx.plugin(pipelinePlugin, {});
-    await ctx.plugin(personaLearnPlugin, { __dataDir: tempDataDir() });
+    const dir = tempDataDir();
+    const { ctx } = await personaHarness(dir, cleanups);
+    await ctx.plugin(personaLearnPlugin, { __dataDir: dir });
     const event: UnifiedMessageEvent = {
       platform: 'onebot', chatType: 'group', sessionId: 'group:learn', groupId: 'learn',
       scopeKey: 'wrong:group:learn', messageId: 'same-id', senderId: 'user', senderName: 'User',
@@ -149,14 +162,12 @@ describe('ext-persona-learn command', () => {
       { scopeKey: 'qq:group:learn', samples: 1 },
       { scopeKey: 'web:group:learn', samples: 1 },
     ]);
-    await ctx.root.fiber.dispose();
   });
 
   it('fails closed when the independent reviewer rejects the candidate', async () => {
-    const ctx = new Context();
-    await ctx.plugin(pipelinePlugin, {});
-    new MockLlm(ctx, false);
-    await ctx.plugin(personaLearnPlugin, { __dataDir: tempDataDir(), minSamples: 4, maxSamples: 8 });
+    const dir = tempDataDir();
+    const { ctx } = await personaHarness(dir, cleanups, { model: child => new MockLlm(child, false) });
+    await ctx.plugin(personaLearnPlugin, { __dataDir: dir, minSamples: 4, maxSamples: 8 });
     for (let i = 0; i < 8; i++) {
       const ev = {
         platform: 'onebot', chatType: 'group', sessionId: 'group:learn', groupId: 'learn',
@@ -172,6 +183,5 @@ describe('ext-persona-learn command', () => {
     } as unknown as UnifiedMessageEvent;
     const out = String(await spec.execute({ input: 'run' }, { event, signal: new AbortController().signal }));
     expect(out).toContain('独立审查未通过');
-    await ctx.root.fiber.dispose();
   });
 });

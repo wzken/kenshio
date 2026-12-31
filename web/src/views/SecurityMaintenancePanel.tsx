@@ -3,18 +3,32 @@ import { AlertTriangle, CheckCircle2, DatabaseBackup, Download, HardDrive, KeyRo
 import { Button, Modal } from '../components/ui/coss';
 import { api, authHeaders, cn, errorCopy } from '../lib/utils';
 
+const scopes = { memory: '仅记忆库', config: '仅覆盖备份中的根配置（含机器人）', plugins: '替换整个插件数据目录', all: '全部替换（记忆库、根配置和插件数据）' };
+type Scope = keyof typeof scopes;
+const statuses = { added: '新增', changed: '覆盖', removed: '移除', same: '相同', unchecked: '未比对' };
+type Change = keyof typeof statuses;
 interface RestorePrecheck {
   stagingDir: string;
+  incremental: boolean;
+  diff: { totals: Record<Change, number>; items: Array<{ path: string; scope: Scope; status: Change }> };
   sourceLabel: string;
-  manifest?: { kenshioVersion?: string; createdAt?: string; redacted?: boolean };
-  files?: string[];
-  skippedFiles?: string[];
-  sqliteFiles?: string[];
-  warnings?: string[];
+  manifest: { formatVersion: 1; kenshioVersion: string; createdAt: string; redacted: boolean };
+  files: string[];
+  skippedFiles: string[];
+  sqliteFiles: string[];
+}
+
+function validatePreview(data: RestorePrecheck): void {
+  if (!data.stagingDir || !data.diff || data.manifest?.formatVersion !== 1 || !data.manifest.kenshioVersion ||
+    !data.manifest.createdAt || typeof data.manifest.redacted !== 'boolean' || !Array.isArray(data.files) || !Array.isArray(data.sqliteFiles)) {
+    throw new Error('预检结果缺少当前版本的完整清单或差异预览');
+  }
 }
 
 interface BackupEntry {
   slot: number;
+  sha256: string;
+  redacted: boolean;
   file: string;
   createdAt: string;
   size: number;
@@ -55,6 +69,7 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
   const [recoveryCodes, setRecoveryCodes] = React.useState<string[]>([]);
   const [busy, setBusy] = React.useState('');
   const [restorePreview, setRestorePreview] = React.useState<RestorePrecheck | null>(null);
+  const [scope, setScope] = React.useState<Scope | ''>('');
   const restoreInputRef = React.useRef<HTMLInputElement | null>(null);
   const [backups, setBackups] = React.useState<BackupEntry[]>([]);
   const [maxKeep, setMaxKeep] = React.useState(0);
@@ -146,9 +161,9 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
   const verifyBackup = async (entry: BackupEntry) => {
     setBusy(`verify:${entry.file}`);
     try {
-      const data = await api<{ ok?: boolean; entries?: number; bytes?: number; matchesManifest?: boolean | null; error?: string }>('POST', `/api/ext/ext-maintenance/backups/${encodeURIComponent(entry.file)}/verify`, {});
+      const data = await api<{ ok?: boolean; entries?: number; bytes?: number; error?: string }>('POST', `/api/ext/ext-maintenance/backups/${encodeURIComponent(entry.file)}/verify`, {});
       if (data.ok === false) throw new Error(data.error || '校验失败');
-      showToast(`校验通过：${data.entries ?? 0} 个文件 / ${fmtBytes(data.bytes ?? 0)}${data.matchesManifest === false ? '（清单数量不一致）' : ''}`, 'success');
+      showToast(`校验通过：${data.entries ?? 0} 个文件 / ${fmtBytes(data.bytes ?? 0)}`, 'success');
     } catch (err) {
       showToast(errorCopy('备份校验失败', '请刷新页面后重试', err), 'error');
     } finally {
@@ -156,21 +171,27 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
     }
   };
 
-  const downloadBackup = async (entry: BackupEntry) => {
+  const downloadBackup = async (entry: BackupEntry, incremental = false) => {
+    if (incremental && (!entry.sha256 || redact)) return;
+    setBusy('download');
     try {
-      const res = await fetch(`/api/ext/ext-maintenance/backups/${encodeURIComponent(entry.file)}`, { headers: authHeaders() });
-      if (!res.ok) throw new Error(`下载失败（HTTP ${res.status}）`);
+      const res = incremental ? await fetch('/api/ext/ext-maintenance/backup', {
+        method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ baseSha256: entry.sha256 }),
+      }) : await fetch(`/api/ext/ext-maintenance/backups/${encodeURIComponent(entry.file)}`, { headers: authHeaders() });
+      if (!res.ok || !res.headers.get('Content-Type')?.includes('application/gzip')) throw new Error(`下载失败（HTTP ${res.status}）`);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
-      anchor.download = entry.file;
+      anchor.download = incremental ? `incremental-${entry.sha256?.slice(0, 12)}-${Date.now()}.tar.gz` : entry.file;
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 2000);
     } catch (err) {
       showToast(errorCopy('下载备份失败', '请刷新页面后重试', err), 'error');
+    } finally {
+      setBusy('');
     }
   };
 
@@ -191,7 +212,8 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
     setBusy(`precheck:${entry.file}`);
     try {
       const res = await api<RestorePrecheck & { error?: string }>('POST', '/api/maintenance/restore/precheck', { file: entry.file });
-      if (!res.stagingDir) throw new Error(res.error || '备份预检未返回暂存目录');
+      validatePreview(res);
+      setScope('');
       setRestorePreview({ ...res, sourceLabel: entry.file });
     } catch (err) {
       showToast(errorCopy('恢复预检失败', '请先校验备份完整性后重试', err), 'error');
@@ -200,18 +222,25 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
     }
   };
 
-  const precheckUploadedRestore = async (file: File) => {
+  const precheckUploadedRestore = async (files: File[]) => {
     setBusy('precheck:upload');
     try {
-      const res = await fetch('/api/maintenance/restore/precheck', {
+      if (files.length > 2 || files.reduce((sum, f) => sum + f.size, 15) > 2 ** 31) throw new Error('请选择全量包或一对基准及增量包，合计不超过 2 GB');
+      const first = files[0]!;
+      const size = new DataView(new ArrayBuffer(4));
+      size.setUint32(0, first.size);
+      // Carrier 仅从已注册的流式插件路径识别二进制上传；JSON 槽位预检仍用控制台别名。
+      const res = await fetch('/api/ext/ext-maintenance/restore/precheck', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { ...authHeaders(), 'Content-Type': 'application/octet-stream' },
-        body: file,
+        body: files.length === 1 ? first : new Blob(['KSH-PAIR-1:', size.buffer, ...files]),
       });
       const data = (await res.json().catch(() => ({}))) as RestorePrecheck & { error?: string };
-      if (!res.ok || !data.stagingDir) throw new Error(data.error || `HTTP ${res.status}`);
-      setRestorePreview({ ...data, sourceLabel: file.name });
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      validatePreview(data);
+      setScope('');
+      setRestorePreview({ ...data, sourceLabel: files.map(file => file.name).join(' + ') });
     } catch (err) {
       showToast(errorCopy('上传备份预检失败', '请确认上传的是 Kenshio 生成的 .tar.gz 备份包', err), 'error');
     } finally {
@@ -220,10 +249,10 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
   };
 
   const applyRestoreNow = async () => {
-    if (!restorePreview) return;
+    if (!restorePreview || !scope || !restorePreview.diff) return;
     setBusy('restore:apply');
     try {
-      await api('POST', '/api/maintenance/restore/apply', { stagingDir: restorePreview.stagingDir });
+      await api('POST', '/api/maintenance/restore/apply', { stagingDir: restorePreview.stagingDir, scope });
       setRestorePreview(null);
       showToast('备份已应用，服务正在自动重启（稍后请重新登录）', 'success');
     } catch (err) {
@@ -317,18 +346,19 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100"><DatabaseBackup className="size-4 text-zinc-400" />备份与恢复</h2>
-            <p className="mt-1 text-[12px] text-zinc-500 dark:text-zinc-400">热备包含 memory.db 与 plugin-data，不含媒体大文件；保留最近 {maxKeep} 份。</p>
+            <p className="mt-1 text-[12px] text-zinc-500 dark:text-zinc-400">热备包含记忆库、根配置（含机器人）与插件数据，不含媒体和工作区；保留最近 {maxKeep} 份。</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <input
               ref={restoreInputRef}
               type="file"
+              multiple
               accept=".tar.gz,.tgz,.gz"
               className="hidden"
               onChange={(event) => {
-                const file = event.target.files?.[0];
+                const files = Array.from(event.target.files ?? []);
                 event.target.value = '';
-                if (file) void precheckUploadedRestore(file);
+                if (files.length) void precheckUploadedRestore(files);
               }}
             />
             <label className="flex items-center gap-1 text-[12px] text-zinc-500"><input type="checkbox" checked={redact} onChange={(event) => setRedact(event.target.checked)} />脱敏密钥</label>
@@ -337,6 +367,7 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
             <button type="button" onClick={() => void loadBackups()} className="cursor-pointer rounded-lg border border-zinc-200 p-1.5 text-zinc-500 dark:border-zinc-800"><RefreshCw className="size-3.5" /></button>
           </div>
         </div>
+        <p className="mt-3 text-xs leading-5 text-zinc-500">仅显示并轮换当前版本的备份。只可恢复版本完全一致的备份，请明确选择恢复范围。先下载并保存全量包，再选同一行「导出增量」下载相对该基准的变化。增量不占槽位，恢复时请同时选择两个文件。未脱敏包可能包含令牌；脱敏仅处理 JSON，恢复时只能选记忆库。</p>
         <div className="mt-3 space-y-1.5">
           {backups.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-200 py-8 text-center text-[13px] text-zinc-400 dark:border-zinc-800">还没有备份；点击「立即备份」生成第一份热备</div>
@@ -346,6 +377,7 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
               <span className="min-w-0 flex-1 truncate font-mono text-zinc-700 dark:text-zinc-300">{entry.file}</span>
               <span className="text-zinc-400">{new Date(entry.createdAt).toLocaleString()}</span>
               <span className="tabular-nums text-zinc-400">{fmtBytes(entry.size)} · {entry.filesCount} 文件</span>
+              {entry.redacted ? <span>已脱敏</span> : entry.sha256 && <button type="button" disabled={Boolean(busy) || redact} onClick={() => void downloadBackup(entry, true)} className="rounded border px-1.5 py-0.5 disabled:opacity-50">导出增量</button>}
               <button type="button" disabled={busy === `verify:${entry.file}`} onClick={() => void verifyBackup(entry)} className="cursor-pointer rounded border border-zinc-200 px-1.5 py-0.5 text-[12px] text-zinc-600 dark:border-zinc-800 dark:text-zinc-300"><CheckCircle2 className="inline size-3" /> 校验</button>
               <button type="button" disabled={busy === `precheck:${entry.file}`} onClick={() => void precheckSlotRestore(entry)} className="cursor-pointer rounded border border-amber-300/80 px-1.5 py-0.5 text-[12px] text-amber-700 dark:border-amber-800 dark:text-amber-300"><RotateCcw className="inline size-3" /> 恢复</button>
               <button type="button" onClick={() => void downloadBackup(entry)} className="cursor-pointer rounded border border-zinc-200 px-1.5 py-0.5 text-[12px] text-zinc-600 dark:border-zinc-800 dark:text-zinc-300"><Download className="inline size-3" /> 下载</button>
@@ -420,26 +452,31 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
         footer={
           <>
             <Button variant="outline" size="sm" disabled={busy === 'restore:apply'} onClick={() => setRestorePreview(null)}>取消</Button>
-            <Button variant="destructive" size="sm" loading={busy === 'restore:apply'} onClick={() => void applyRestoreNow()}>确认恢复并重启</Button>
+            <Button variant="destructive" size="sm" disabled={!scope || !restorePreview?.diff} loading={busy === 'restore:apply'} onClick={() => void applyRestoreNow()}>确认恢复并重启</Button>
           </>
         }
       >
         {restorePreview && (
           <div className="space-y-3 text-[13px]">
             <div className="grid grid-cols-2 gap-2 rounded-xl bg-zinc-50 p-3 text-[12px] dark:bg-white/[0.03]">
-              <div>备份版本：<span className="font-mono">{restorePreview.manifest?.kenshioVersion ?? '未知'}</span></div>
-              <div>包含文件：<span className="font-mono">{restorePreview.files?.length ?? 0} 个</span></div>
-              <div>数据库文件：<span className="font-mono">{restorePreview.sqliteFiles?.length ?? 0} 个</span></div>
-              <div>已脱敏密钥：<span className="font-mono">{restorePreview.manifest?.redacted ? '是' : '否'}</span></div>
+              <div>备份版本：<span className="font-mono">{restorePreview.manifest.kenshioVersion}</span></div>
+              <div>包含文件：<span className="font-mono">{restorePreview.files.length} 个</span></div>
+              <div>数据库文件：<span className="font-mono">{restorePreview.sqliteFiles.length} 个</span></div>
+              <div>已脱敏密钥：<span className="font-mono">{restorePreview.manifest.redacted ? '是' : '否'}</span></div>
             </div>
-            {(restorePreview.warnings?.length ?? 0) > 0 && (
-              <div className="space-y-1 rounded-xl border border-amber-200 bg-amber-50/80 p-3 text-[12px] text-amber-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
-                <div className="font-medium">预检提醒：</div>
-                {restorePreview.warnings!.map((warning, idx) => <p key={idx}>• {warning}</p>)}
-              </div>
-            )}
+            <label className="block">恢复范围{restorePreview.incremental && ' · 已合并增量'}
+              <select className="mt-1 w-full rounded-lg border bg-transparent p-2" disabled={busy === 'restore:apply'} value={scope} onChange={event => setScope(event.target.value as Scope | '')}>
+                <option value="">请选择范围</option>
+                {(Object.keys(scopes) as Scope[]).map(value => <option key={value} value={value} disabled={Boolean(restorePreview.manifest.redacted && value !== 'memory') || (value === 'plugins' && !restorePreview.files.some(f => f.startsWith('plugin-data/'))) || (value === 'config' && !restorePreview.files.some(f => !f.includes('/') && f.endsWith('.json')))}>{scopes[value]}</option>)}
+              </select>
+            </label>
+            <div className="space-y-2 text-xs">
+              <p>全量差异：{(Object.keys(statuses) as Change[]).map(key => `${statuses[key]} ${restorePreview.diff.totals[key]}`).join(' · ')}</p>
+              <p>以下从前 300 个非相同项按范围筛选。运行中数据库或超出比对预算的文件未比对，选中后仍会覆盖。</p>
+              <ul className="max-h-36 overflow-auto rounded-lg bg-zinc-100 p-2 dark:bg-zinc-900">{restorePreview.diff.items.filter(item => !scope || scope === 'all' || (item.scope === scope && !(scope === 'config' && item.status === 'removed'))).map(item => <li key={item.path} className="break-all">{statuses[item.status]} · {item.path}</li>)}</ul>
+            </div>
             <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-              恢复前后端会自动保留回滚目录；确认后会覆盖当前记忆库与插件配置并触发整机重启。
+              后端保留回滚目录。所有范围均会吊销登录与设备信任并重启；全量替换会移除备份中不存在的根配置和插件文件，替换插件目录也会移除多余的插件文件。
             </p>
           </div>
         )}

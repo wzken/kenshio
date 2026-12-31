@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { Database as SqliteDatabase } from 'better-sqlite3';
 import { Context, type ChatRequest, type ChatResult, type LlmService, type PlatformAdapter, type ReplyContent, type ScopeKey, type UnifiedMessageEvent } from '../contracts.ts';
 import { createCognitiveLedger } from '../ledger/service.ts';
+import { installLongTermProvider } from '../plugins/memory-system.ts';
 import { initLedgerSchema } from '../ledger/schema.ts';
 import { createWorkingMemoryAssembler } from '../ledger/working-memory.ts';
 import { createRecentHistoryService } from '../ledger/recent-history.ts';
@@ -316,11 +317,13 @@ export async function createEvalEngine(
   };
   platform.registerAdapter(adapter);
 
-  const cognitive = createCognitiveLedger(db);
+  const cognitive = createCognitiveLedger(db, () => ctx.get('longTermMemory')?.mode ?? 'off');
   ctx.provide('cognitive', cognitive);
+  ctx.provide('sessionAccess', cognitive);
+  installLongTermProvider(ctx, db, 'full');
   const recentHistory = createRecentHistoryService(db);
   ctx.provide('recentHistory', recentHistory);
-  const workingMemory = createWorkingMemoryAssembler(db, { recentHistory });
+  const workingMemory = createWorkingMemoryAssembler(db, { recentHistory, getLongTerm: () => ctx.get('longTermMemory') });
   const recall = createRecallService(db, { log: { warn: (message, detail) => console.warn(`[eval][recall] ${message}`, detail ?? '') } });
   ctx.provide('workingMemory', workingMemory);
   ctx.provide('recall', recall);

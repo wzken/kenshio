@@ -1,3 +1,4 @@
+import { definePlugin, snapshotToolEvent } from '#kenshio/sdk';
 import crypto from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs';
@@ -7,8 +8,7 @@ import { Context, scopeKeyOf, writeJsonAtomic, type ChatMessage, type ChatType, 
 import { setupBackground, backgroundSchema } from './background.ts';
 import { isPrivilegedTool, isRecursiveTool, sendRouteError } from './tool-policy.ts';
 
-export const name = 'ext-subagent';
-export const inject = { required: ['pipeline', 'llm', 'webui'], optional: ['jobs'] };
+export const { name, inject, apply, packageId } = definePlugin('ext-subagent', { required: ['pipeline', 'llm', 'webui'], optional: ['jobs'] }, setup);
 export const schema: PluginConfigSchema = {
   title: '子代理编排器',
   fields: {
@@ -28,7 +28,7 @@ export const schema: PluginConfigSchema = {
 
 export interface SubAgentConfig {
   id: string; name: string; description: string; prompt: string; model?: ModelSlotValue;
-  allowedTools: string[]; triggers: string[]; maxTurns?: number;
+  allowedTools: string[]; triggers: string[]; maxTurns?: number; timeoutMs?: number; maxToolCalls?: number;
   scope?: 'all' | 'group' | 'private'; adminOnly?: boolean; resident?: boolean; enabled: boolean; updatedAt?: number;
 }
 
@@ -66,6 +66,7 @@ export interface BackgroundRun {
   policy: (signal: AbortSignal) => Promise<Set<string> | undefined>;
   onTurn(turn: number): void;
   onTool(entry: SubAgentRunResult['toolLog'][number]): void;
+  takeInput?: (closing: boolean) => string[];
 }
 
 interface QueueJob {
@@ -110,6 +111,8 @@ function normalizeAgent(raw: unknown): SubAgentConfig | undefined {
     allowedTools: Array.isArray(item.allowedTools) ? [...new Set(item.allowedTools.map((x) => String(x)).filter((t) => t && !isRecursiveTool(t)))] : [],
     triggers: Array.isArray(item.triggers) ? item.triggers.map((x) => String(x).trim()).filter(Boolean).slice(0, 32) : [],
     ...(maxTurns ? { maxTurns } : {}),
+    ...(Number.isInteger(item.timeoutMs) ? { timeoutMs: Math.max(1000, Math.min(MAX_TIMEOUT_MS, Number(item.timeoutMs))) } : {}),
+    ...(Number.isInteger(item.maxToolCalls) ? { maxToolCalls: Math.max(0, Math.min(40, Number(item.maxToolCalls))) } : {}),
     scope: item.scope === 'group' || item.scope === 'private' ? item.scope : 'all',
     adminOnly: Boolean(item.adminOnly), resident: Boolean(item.resident),
     enabled: item.enabled !== false,
@@ -143,7 +146,7 @@ function normalizeHistoryEntry(raw: unknown): SubAgentHistoryEntry | undefined {
       : [],
   };
 }
-export function apply(ctx: Context, config: Record<string, unknown> = {}) {
+function setup(ctx: Context, config: Record<string, unknown> = {}) {
   const defaultMaxTurns = Math.max(1, Math.min(12, Number(config.maxTurns) || 4));
   const privilegedAllowed = config.allowPrivilegedTools === true;
   const dynamicAgentEnabled = config.enableDynamicAgent === true;
@@ -221,7 +224,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
   };
 
   const resolveSubTools = async (agent: SubAgentConfig, event?: UnifiedMessageEvent, background?: { run: BackgroundRun; signal: AbortSignal }): Promise<{ schemas: ToolSchema[]; visible: Set<string> }> => {
-    const allowed = new Set((agent.allowedTools ?? []).map(String).filter((t) => t && !isRecursiveTool(t)));
+    const ceiling = event && snapshotToolEvent(event).allowedTools;
+    const allowed = new Set((agent.allowedTools ?? []).map(String).filter(t => t && !isRecursiveTool(t) && (!ceiling || ceiling.includes(t))));
     let sessionAllowed: Set<string> | undefined;
     if (background) {
       sessionAllowed = await background.run.policy(background.signal);
@@ -281,18 +285,21 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     const images: string[] = [];
     const files: Array<{ file: string; name?: string }> = [];
     let finalText = '', turnsUsed = 0;
+    let callsLeft = agent.maxToolCalls ?? 40;
     const sessionId = `subagent:${agent.id}:${runId}`;
 
     for (let turn = 0; turn < maxTurns; turn++) {
       signal.throwIfAborted();
       if (background && turn > 0) await background.policy(signal);
-      const isLast = turn === maxTurns - 1;
+      const isLast = turn === maxTurns - 1 || callsLeft === 0;
+      for (const input of background?.takeInput?.(isLast) ?? []) messages.push({ role: 'user', content: input });
       const turnTools = schemas.length > 0 ? schemas : undefined;
       // 跨厂商协议兼容：收尾指令必须是 user，不能把 system 插到对话中段。
       if (isLast && turnsUsed > 0) messages.push({ role: 'user', content: '工具调用轮次已达上限，请直接汇总最终结论，不要再调用工具。' });
       const res = await ctx.llm.chat({
         model: agent.model?.uid ? agent.model : undefined,
-        task: codingTask ? 'coding' : 'chat', sessionId,
+        task: codingTask ? 'coding' : 'chat', sessionId, callerId: 'ext-subagent', botId: event?.platform,
+        ...(background ? { priority: 'background' as const } : {}),
         systemPrompt: agent.prompt, messages, tools: turnTools, signal,
         ...(isLast && turnTools ? { toolChoice: 'none' as const } : {}),
       });
@@ -301,13 +308,23 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
       signal.throwIfAborted();
       if (res.text?.trim()) finalText = res.text.trim();
       const calls = !isLast && turnTools && res.finishReason !== 'length' ? res.toolCalls ?? [] : [];
-      if (!calls.length) { finalText = res.text || finalText; break; }
+      if (!calls.length) {
+        finalText = res.text || finalText;
+        const more = background?.takeInput?.(true) ?? [];
+        if (!isLast && more.length) {
+          messages.push({ role: 'assistant', content: finalText });
+          for (const content of more) messages.push({ role: 'user', content });
+          continue;
+        }
+        break;
+      }
       messages.push({ role: 'assistant', content: res.text || '', toolCalls: calls });
       for (const tc of calls) {
         if (signal?.aborted) throw new Error('子代理执行已中止');
         let out: string, ok = true;
-        if (isRecursiveTool(tc.name)) { ok = false; out = `拒绝执行 "${tc.name}"：禁止子代理递归调用委派或动态子代理工具。`; }
-        else if (!visible.has(tc.name) || (background && !(await live()).visible.has(tc.name))) { ok = false; out = `拒绝执行 "${tc.name}"：工具未授权或当前会话无权调用。`; }
+        if (callsLeft === 0) { ok = false; out = '本次任务的工具预算已用完'; }
+        else if (isRecursiveTool(tc.name)) { ok = false; out = `拒绝执行 "${tc.name}"：禁止子代理递归调用委派或动态子代理工具。`; }
+        else if (!visible.has(tc.name) || !(await live()).visible.has(tc.name)) { ok = false; out = `拒绝执行 "${tc.name}"：工具未授权或当前会话无权调用。`; }
         else if (tc.parseError || !tc.args || typeof tc.args !== 'object' || Array.isArray(tc.args)) {
           ok = false;
           out = '工具参数必须是合法 JSON 对象，本次调用未执行。';
@@ -316,6 +333,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
           try {
             if (!event) throw new Error('缺少会话上下文，已拒绝执行工具');
             // 走完整权限链并把父 signal 透传下去，/stop 与超时能取消子工具。
+            callsLeft--;
             const raw = await ctx.pipeline.runTool(tc.name, tc.args, event, signal);
             if (typeof raw === 'string') {
               out = raw;
@@ -447,7 +465,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
         const value = await runSubAgent(agent, taskText, event, runController.signal, runId);
         if (runController.signal.aborted) throw runController.signal.reason;
         return value;
-      }, signal, timeoutMs);
+      }, signal, Math.min(agent.timeoutMs ?? timeoutMs, timeoutMs));
       recordHistory({
         runId, agentId: agent.id, agentName: agent.name, kind, startedAt,
         durationMs: Date.now() - startedAt, turnsUsed: result.turnsUsed, ok: true,
@@ -580,6 +598,20 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
   };
 
   ctx.webui.registerPage({ pluginName: name, title: '子代理编排', group: 'extension', icon: '🤖', view: 'subagent' });
+  ctx.webui.registerRoute(name, 'POST', '/collaboration', async (req, res) => {
+    const manager = ctx.get('pluginManager');
+    const enabled = req.body?.enabled;
+    if (!manager || !ctx.get('jobs')) return sendRouteError(res, 503, '请先启用后台任务服务');
+    if (typeof enabled !== 'boolean') return sendRouteError(res, 400, '请明确选择是否开启协作');
+    if (activeRuns.size || backgroundSettings().activeBackgroundCount || queuedCount()) return sendRouteError(res, 409, '请先等待当前任务结束');
+    try {
+      const key = 'ext-subagent/index.ts';
+      const saved = manager.getConfigFields(key, ['enableBackgroundDelegation']);
+      if ((saved.enableBackgroundDelegation === true) !== backgroundSettings().enableBackgroundDelegation) return sendRouteError(res, 409, '配置已改变，请先刷新');
+      await manager.patchConfigFields(key, { enableBackgroundDelegation: enabled }, saved);
+      return { ok: true };
+    } catch { return sendRouteError(res, 409, '未能切换后台委托，请刷新并检查插件运行状态'); }
+  });
   ctx.webui.registerRoute(name, 'GET', '/agents', () => ({
     agents, maxTurns: defaultMaxTurns, timeoutMs, running: activeRuns.size, queued: queuedCount(),
     enableDynamicAgent: dynamicAgentEnabled, maxConcurrentPerSession,
@@ -598,6 +630,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
     const prompt = String(b.prompt || '');
     if (prompt.length > MAX_PROMPT_CHARS) return sendRouteError(res, 400, `系统提示词过长（上限 ${MAX_PROMPT_CHARS} 字）`);
     const maxTurnsRaw = b.maxTurns !== undefined && b.maxTurns !== '' ? Number(b.maxTurns) : undefined;
+    const duration = b.timeoutMs === undefined ? undefined : Number(b.timeoutMs);
+    const calls = b.maxToolCalls === undefined ? undefined : Number(b.maxToolCalls);
+    if (duration !== undefined && (!Number.isInteger(duration) || duration < 1000 || duration > MAX_TIMEOUT_MS)) return sendRouteError(res, 400, '超时时间为 1–600 秒');
+    if (calls !== undefined && (!Number.isInteger(calls) || calls < 0 || calls > 40)) return sendRouteError(res, 400, '工具调用预算为 0–40 次');
     if (maxTurnsRaw !== undefined && (!Number.isInteger(maxTurnsRaw) || maxTurnsRaw < 1 || maxTurnsRaw > 12)) {
       return sendRouteError(res, 400, 'maxTurns 必须是 1..12 的整数');
     }
@@ -607,6 +643,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}) {
       allowedTools: Array.isArray(b.allowedTools) ? [...new Set<string>(b.allowedTools.map((x: unknown) => String(x)).filter((t: string) => t && !isRecursiveTool(t) && (privilegedAllowed || !isPrivilegedTool(t))))] : [],
       triggers: Array.isArray(b.triggers) ? b.triggers.map((x: unknown) => String(x).trim()).filter(Boolean).slice(0, 32) : [],
       maxTurns: maxTurnsRaw,
+      timeoutMs: duration, maxToolCalls: calls,
       scope: b.scope === 'group' || b.scope === 'private' ? b.scope : 'all',
       adminOnly: Boolean(b.adminOnly), resident: Boolean(b.resident), enabled: b.enabled !== false, updatedAt: Date.now(),
     };

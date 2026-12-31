@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { assertLedgerLayout } from '../ledger/schema.ts';
 import type { AtomRecord, PrivacyClause, PrivacyViewer, PrivacyWall } from '../contracts.ts';
 import { createPrivacyWall, parseScopeKey } from '../ledger/privacy.ts';
 
@@ -17,38 +18,21 @@ import { createPrivacyWall, parseScopeKey } from '../ledger/privacy.ts';
  * 角色判定（v2 没有 v1 的 role 列）：
  * - 原生 v2 真人消息：`author_id` 非空（`graph.ts` 的 ingest 写入）；
  * - 原生 v2 机器人回复：`author_id` 为空且 `meta.source = 'reply.send'`；
- * - 历史迁移数据：`meta.role = 'user' | 'assistant'`。
  * 目标句只取“真人”utterance；上下文按同一规则标成 user / assistant。
  */
-
-/**
- * `meta.role` 的安全读取：非法 JSON 归一成空串。
- * 不能用 `json_valid(meta) AND json_extract(...) = 'user'` 直接进 WHERE——
- * NULL 参与三值逻辑会把正常行（meta = '{}'）整条吞掉。
- */
-const META_ROLE_SQL = `COALESCE(CASE WHEN json_valid(meta) THEN json_extract(meta, '$.role') END, '')`;
 
 /** 目标句查询：`kind='utterance'` + `visibility='group_shared'` + 同 scope + 隐私墙，LIMIT 亦为占位符。 */
 export const TARGET_UTTERANCE_SQL = `
 SELECT
   seq, id, scope_key, visibility, author_id, content, created_at,
-  CASE
-    WHEN ${META_ROLE_SQL} = 'assistant' THEN 'assistant'
-    WHEN author_id IS NOT NULL THEN 'user'
-    WHEN ${META_ROLE_SQL} = 'user' THEN 'user'
-    ELSE 'assistant'
-  END AS role
+  CASE WHEN author_id IS NOT NULL THEN 'user' ELSE 'assistant' END AS role
 FROM atoms
 WHERE kind = 'utterance'
   AND is_active = 1
   AND visibility = 'group_shared'
   AND scope_key = ?
   AND created_at >= ?
-  AND (
-    author_id IS NOT NULL
-    OR ${META_ROLE_SQL} = 'user'
-  )
-  AND ${META_ROLE_SQL} <> 'assistant'
+  AND author_id IS NOT NULL
   AND length(trim(content)) >= 2
   AND content NOT LIKE '[QQ事件%'
   AND /*__privacy_wall__*/
@@ -59,18 +43,14 @@ LIMIT ?`;
 export const CONTEXT_UTTERANCE_SQL = `
 SELECT
   seq, id, scope_key, visibility, author_id, content, created_at,
-  CASE
-    WHEN ${META_ROLE_SQL} = 'assistant' THEN 'assistant'
-    WHEN author_id IS NOT NULL THEN 'user'
-    WHEN ${META_ROLE_SQL} = 'user' THEN 'user'
-    ELSE 'assistant'
-  END AS role
+  CASE WHEN author_id IS NOT NULL THEN 'user' ELSE 'assistant' END AS role
 FROM atoms
 WHERE kind = 'utterance'
   AND is_active = 1
   AND visibility = 'group_shared'
   AND scope_key = ?
   AND seq < ?
+  AND (author_id IS NOT NULL OR CASE WHEN json_valid(meta) THEN json_extract(meta, '$.source') = 'reply.send' END)
   AND length(trim(content)) >= 1
   AND /*__privacy_wall__*/
 ORDER BY seq DESC
@@ -84,11 +64,7 @@ WHERE kind = 'utterance'
   AND is_active = 1
   AND visibility = 'group_shared'
   AND created_at >= ?
-  AND (
-    author_id IS NOT NULL
-    OR ${META_ROLE_SQL} = 'user'
-  )
-  AND ${META_ROLE_SQL} <> 'assistant'
+  AND author_id IS NOT NULL
 GROUP BY scope_key
 ORDER BY MAX(seq) DESC
 LIMIT ?`;
@@ -108,11 +84,7 @@ const MAX_TEXT = 800;
 const MAX_CONTEXT_CHARS = 500;
 const MAX_DAYS = 365;
 
-export type ShadowSource = 'auto' | 'atoms';
-
 export interface ShadowSample {
-  /** 兼容旧报告字段名；v2 里等于 `scopeKey`。 */
-  sessionId: string;
   scopeKey: string;
   context: Array<{ role: string; content: string }>;
   userText: string;
@@ -129,8 +101,6 @@ export interface SampleResult {
 export interface SampleQuery {
   limit: number;
   days: number;
-  /** 保留旧 CLI 参数；v2 只有 `atoms` 一种取样源。 */
-  source?: ShadowSource;
   /** 请求的作用域（`<network>:group:<id>`）；缺省则按 `scope_key` 自动发现。 */
   scopeKey?: string;
 }
@@ -205,10 +175,6 @@ function clampInt(value: number, fallback: number, min: number, max: number): nu
   const numeric = Math.floor(Number(value));
   const base = Number.isFinite(numeric) && numeric > 0 ? numeric : fallback;
   return Math.max(min, Math.min(max, base));
-}
-
-function tableExists(db: Database.Database, name: string): boolean {
-  return Boolean(db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
 }
 
 /**
@@ -313,7 +279,6 @@ function collectScopedSamples(
       });
     }
     samples.push({
-      sessionId: scopeKey,
       scopeKey,
       context,
       userText,
@@ -328,16 +293,15 @@ function collectScopedSamples(
  *
  * fail-closed 约定：
  * - 非法 / 私聊 / 越权 scopeKey → 立即返回空集，绝不回退成“取全部 scope”；
- * - 缺 `atoms` 表 → 显式抛错（v1 库必须先迁移，绝不静默换源）。
+ * - 非当前账本 → 拒绝读取，绝不静默换源。
  */
 export function sampleFromDb(db: Database.Database, options: SampleQuery): SampleResult {
   const limit = clampInt(options.limit, 20, 1, MAX_SAMPLE_LIMIT);
   const days = clampInt(options.days, 30, 1, MAX_DAYS);
   const since = Date.now() - days * 86_400_000;
 
-  if (!tableExists(db, 'atoms')) {
-    throw new Error('eval sample 需要 v2 账本 atoms 表：v1 表不再读取，请先执行 v1→v2 迁移');
-  }
+  if (Object.hasOwn(options, 'source')) throw new Error('不接受 source 参数');
+  if (assertLedgerLayout(db) !== 'current') throw new Error('eval sample 需要当前完整账本');
 
   const requestedRaw = String(options.scopeKey ?? '').trim();
   const requested = requestedRaw ? viewerFor(requestedRaw) : null;

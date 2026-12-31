@@ -1,4 +1,5 @@
 import type { Database } from 'better-sqlite3';
+import { CONVERSATION_DDL } from './conversation-index.ts';
 
 /**
  * v2 认知账本建表 DDL（单文件 `data/memory.db`）。
@@ -17,7 +18,7 @@ import type { Database } from 'better-sqlite3';
  *   留在其中；回滚时从归档表取回，无需重复调用 embedding API。
  * - vec0 虚表**不在这里建**：`src/ledger/indexes.ts` 负责在事务外创建/重建（见 LEDGER-02）。
  *
- * 所有 DDL 均为幂等语句，可在已有库上重复执行。
+ * 只有空账本执行 DDL；现有账本只读校验。
  */
 
 /** 账本结构版本（写入 ledger_meta，用于未来的结构演进；与 CONTRACT_VERSION 独立）。 */
@@ -43,8 +44,8 @@ export const LEDGER_TABLES = [
   'proactive_feedback',
   'effect_outbox',
   'ledger_meta',
-  'schema_migrations',
   'inbound_dedupe',
+  'conversation_revisions',
 ] as const;
 
 /** 必须存在的 FTS5 虚表。 */
@@ -53,6 +54,39 @@ export const LEDGER_FTS_TABLES = ['fts_atoms', 'fts_media'] as const;
 /** 向量表名（由 indexes.ts 在事务外按维度创建）。 */
 export const VEC_HOT_TABLE = 'vec_atoms_hot';
 export const VEC_COLD_TABLE = 'vec_atoms_cold';
+
+export const VECTOR_INDEX_MARKER = 'vec_index';
+export interface VectorIndexMarker {
+  dimension: number;
+  driver: 'better-sqlite3' | 'node:sqlite';
+  type: 'float';
+  modelId: string;
+  generation?: string;
+  degraded?: boolean;
+  reason?: string;
+}
+
+export function readVectorMetadata(db: Database): VectorIndexMarker | undefined {
+  const raw = getLedgerMeta(db, VECTOR_INDEX_MARKER);
+  if (raw === undefined) return undefined;
+  let marker: VectorIndexMarker | null;
+  try {
+    marker = JSON.parse(raw) as VectorIndexMarker | null;
+  } catch {
+    throw new Error('Invalid ledger vector index marker');
+  }
+  if (!marker || !Number.isSafeInteger(marker.dimension) || marker.dimension <= 0 || marker.type !== 'float'
+    || (marker.driver !== 'better-sqlite3' && marker.driver !== 'node:sqlite') || typeof marker.modelId !== 'string'
+    || (marker.generation !== undefined && (typeof marker.generation !== 'string' || !marker.generation))
+    || (marker.degraded !== undefined && typeof marker.degraded !== 'boolean')) {
+    throw new Error('Incompatible ledger vector index marker');
+  }
+  return marker;
+}
+
+export function vectorTableDdl(table: typeof VEC_HOT_TABLE | typeof VEC_COLD_TABLE, dimension: number): string {
+  return `CREATE VIRTUAL TABLE ${table} USING vec0(embedding float[${dimension}] distance_metric=cosine)`;
+}
 
 const PROACTIVE_FEEDBACK_DDL = `
   CREATE TABLE IF NOT EXISTS proactive_feedback (
@@ -324,7 +358,8 @@ export const LEDGER_DDL: readonly string[] = [
     error_reply TEXT NOT NULL DEFAULT '',
     revision INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    preferences_json TEXT NOT NULL DEFAULT '{}'
   );
   `,
   `
@@ -414,7 +449,6 @@ export const LEDGER_DDL: readonly string[] = [
   'CREATE INDEX IF NOT EXISTS idx_atoms_active_subject ON atoms (scope_key, visibility, subject_key, is_active);',
   'CREATE INDEX IF NOT EXISTS idx_atoms_kind_time ON atoms (kind, created_at DESC);',
   'CREATE INDEX IF NOT EXISTS idx_atoms_media ON atoms (media_sha256);',
-  'DROP INDEX IF EXISTS uq_atoms_adapter_message;',
   `CREATE UNIQUE INDEX IF NOT EXISTS uq_atoms_adapter_scope_message
     ON atoms (adapter_id, scope_key, message_id)
     WHERE adapter_id IS NOT NULL AND message_id IS NOT NULL;`,
@@ -446,13 +480,6 @@ export const LEDGER_DDL: readonly string[] = [
   );
   `,
   `
-  CREATE TABLE IF NOT EXISTS schema_migrations (
-    version INTEGER PRIMARY KEY,
-    name TEXT NOT NULL,
-    applied_at INTEGER NOT NULL
-  );
-  `,
-  `
   CREATE TABLE IF NOT EXISTS inbound_dedupe (
     adapter_id TEXT NOT NULL,
     message_id TEXT NOT NULL,
@@ -472,155 +499,103 @@ export const LEDGER_DDL: readonly string[] = [
     ON atoms (kind, json_extract(directive_json, '$.dueAt'))
     WHERE kind = 'directive'
       AND COALESCE(json_extract(directive_json, '$.status'), 'pending') IN ('pending', 'sending');`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_personas_default ON personas (is_default) WHERE is_default = 1;`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_core_blocks_partition
+    ON core_blocks(scope_key, key, COALESCE(persona_id, ''));`,
+  `CREATE INDEX IF NOT EXISTS idx_atoms_scope_persona ON atoms(scope_key, persona_id, is_active, seq DESC);`,
+  ...CONVERSATION_DDL,
   ...TRIGGER_DDL,
   `CREATE VIRTUAL TABLE IF NOT EXISTS fts_atoms USING fts5(content_seg, tokenize = 'unicode61');`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS fts_media USING fts5(content_seg, tokenize = 'unicode61');`,
 ];
 
-function readLedgerSchemaVersion(db: Database): number | undefined {
-  try {
-    const row = db
-      .prepare("SELECT value FROM ledger_meta WHERE key = 'schema_version'")
-      .get() as { value: string } | undefined;
-    const parsed = Number(row?.value);
-    return Number.isFinite(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
+// SQLite removes IF NOT EXISTS and the final semicolon in sqlite_schema. Preserve
+// quoted text: even a change in whitespace within a CHECK literal can change its meaning.
+function normalizeDdl(sql: string): string {
+  const ddl = sql.trim().replace(/;$/, '').replace(/^(CREATE (?:VIRTUAL |UNIQUE )?(?:TABLE|INDEX|TRIGGER)) IF NOT EXISTS /, '$1 ')
+    .replace(/'(?:''|[^'])*'|\s*[,()]\s*|\s+/g, (token) => token.trim() || ' ');
+  // Ordinary tables use named columns. Compare whole declarations, never reorder
+  // components of a composite key, CHECK, expression index or trigger body.
+  if (!ddl.startsWith('CREATE TABLE ') || !ddl.endsWith(')')) return ddl;
+  const start = ddl.indexOf('(') + 1;
+  const body = ddl.slice(start, -1);
+  const declarations: string[] = [];
+  let depth = 0;
+  let offset = 0;
+  for (const token of body.matchAll(/'(?:''|[^'])*'|[(),]/g)) {
+    if (token[0] === '(') depth++;
+    if (token[0] === ')') depth--;
+    if (token[0] === ',' && depth === 0) {
+      declarations.push(body.slice(offset, token.index));
+      offset = token.index + 1;
+    }
   }
+  declarations.push(body.slice(offset));
+  return `${ddl.slice(0, start)}${declarations.sort().join(',')})`;
 }
 
-function setLedgerMeta(db: Database, key: string, value: string, now: number): void {
-  db.prepare(
-    `INSERT INTO ledger_meta (key, value, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
-  ).run(key, value, now);
-}
+const expectedLayout = new Map(LEDGER_DDL.map((ddl) => {
+  const sql = normalizeDdl(ddl);
+  const name = /^CREATE (?:VIRTUAL |UNIQUE )?(?:TABLE|INDEX|TRIGGER) (\w+)/.exec(sql)?.[1];
+  if (!name) throw new Error(`Unexpected ledger DDL: ${sql}`);
+  return [name, sql];
+}));
+const ledgerTables = new Set<string>([...LEDGER_TABLES, ...LEDGER_FTS_TABLES, VEC_HOT_TABLE, VEC_COLD_TABLE]);
 
-/**
- * `CREATE TABLE IF NOT EXISTS` 不会给已存在的人格表补列，因此显式添加能力配置列。
- * 只做**纯增列**（带默认值/nullable），幂等且可安全重复执行；不做任何数据回填。
- */
-const ADDITIVE_COLUMNS: readonly { table: string; column: string; ddl: string }[] = [
-  {
-    table: 'personas',
-    column: 'memory_mode',
-    ddl: "TEXT NOT NULL DEFAULT 'shared' CHECK (memory_mode IN ('shared', 'persona'))",
-  },
-  { table: 'atoms', column: 'persona_id', ddl: 'TEXT' },
-  { table: 'atoms', column: 'expires_at', ddl: "INTEGER CHECK (expires_at IS NULL OR (kind = 'claim' AND scope_key NOT LIKE 'persona:%' AND typeof(expires_at) = 'integer' AND expires_at > created_at))" },
-  { table: 'atoms', column: 'access_count', ddl: 'INTEGER NOT NULL DEFAULT 0' },
-  { table: 'atoms', column: 'last_access_at', ddl: 'INTEGER' },
-  { table: 'core_blocks', column: 'persona_id', ddl: 'TEXT' },
-  { table: 'effect_outbox', column: 'reply_snapshot', ddl: 'TEXT' },
-  {
-    table: 'personas',
-    column: 'tool_mode',
-    ddl: "TEXT NOT NULL DEFAULT 'all' CHECK (tool_mode IN ('all', 'selected', 'none'))",
-  },
-  { table: 'personas', column: 'selected_tools', ddl: "TEXT NOT NULL DEFAULT '[]'" },
-  { table: 'personas', column: 'error_reply', ddl: "TEXT NOT NULL DEFAULT ''" },
-  { table: 'personas', column: 'is_default', ddl: 'INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0, 1))' },
-];
-
-function applyAdditiveColumns(db: Database): void {
-  for (const item of ADDITIVE_COLUMNS) {
-    const columns = db.prepare(`PRAGMA table_info(${item.table})`).all() as Array<{ name: string }>;
-    if (columns.some((column) => column.name === item.column)) continue;
-    db.exec(`ALTER TABLE ${item.table} ADD COLUMN ${item.column} ${item.ddl}`);
+/** Storage calls this before its first write, even before loading sqlite-vec. */
+export function assertLedgerLayout(db: Database): 'empty' | 'current' {
+  const rows = db.prepare<[], { name: string; tbl_name: string; sql: string }>(
+    'SELECT name, tbl_name, sql FROM main.sqlite_schema WHERE sql IS NOT NULL',
+  ).all();
+  const actual = new Map(rows.map(({ name, sql }) => [name.toLowerCase(), sql]));
+  if (![...ledgerTables].some((name) => actual.has(name))) return 'empty';
+  if (!actual.has('ledger_meta')) throw new Error('Missing ledger schema version (ledger_meta)');
+  if (normalizeDdl(actual.get('ledger_meta')!) !== expectedLayout.get('ledger_meta')) {
+    throw new Error('Incompatible ledger schema object: ledger_meta');
   }
-}
-
-/**
- * 初始化/升级账本结构。幂等，可安全地对已有库重复调用。
- *
- * 注意：**不要**在这里创建 vec0 虚表——vec0 的 DROP/CREATE 必须留在 SQLite 事务之外，
- * 由 `ensureVectorIndex()` 负责（见 LEDGER-02）。
- */
-export function initLedgerSchema(db: Database, now: number = Date.now()): void {
-  const existingVersion = readLedgerSchemaVersion(db);
-  if (existingVersion !== undefined && existingVersion > LEDGER_SCHEMA_VERSION) {
-    throw new Error(
-      `ledger schema version ${existingVersion} is newer than supported version ${LEDGER_SCHEMA_VERSION}; refusing to overwrite`,
-    );
+  const version = getLedgerMeta(db, 'schema_version');
+  if (version !== String(LEDGER_SCHEMA_VERSION)) {
+    throw new Error(`Unsupported ledger schema version ${version ?? '(missing)'}; expected ${LEDGER_SCHEMA_VERSION}`);
   }
-  const apply = db.transaction(() => {
-    const normalizeDdl = (sql: string): string => sql.replace(/IF NOT EXISTS/gi, '').replace(/(CREATE TABLE\s+)"(\w+)"/i, '$1$2').replace(/\s+/g, ' ').trim().replace(/;$/, '');
-    for (const [table, ddl] of [['turn_traces', TURN_TRACES_DDL], ['proactive_feedback', PROACTIVE_FEEDBACK_DDL], ['media_assets', MEDIA_ASSETS_DDL]] as const) {
-      const existing = db.prepare<[string], { sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
-      const extraUnique = table === 'media_assets' && db.prepare("SELECT 1 FROM pragma_index_list(?) WHERE \"unique\" = 1 AND origin = 'c'").get(table);
-      if (existing && (normalizeDdl(existing.sql) !== normalizeDdl(ddl) || extraUnique)) {
-        db.exec(`DROP TABLE ${table}`);
-        if (table === 'media_assets') db.exec('DROP TABLE IF EXISTS fts_media');
+  for (const [name, sql] of expectedLayout) {
+    const existing = actual.get(name);
+    if (!existing || normalizeDdl(existing) !== sql) throw new Error(`Missing or incompatible ledger schema object: ${name}`);
+  }
+  for (const { name, tbl_name, sql } of rows) {
+    if (ledgerTables.has(tbl_name) && /^CREATE UNIQUE INDEX /i.test(sql) && !expectedLayout.has(name)) {
+      throw new Error(`Unexpected ledger unique index: ${name}`);
+    }
+  }
+  const marker = readVectorMetadata(db);
+  // An unavailable extension can leave a degraded marker before the first creation.
+  const hasVectors = actual.has(VEC_HOT_TABLE) || actual.has(VEC_COLD_TABLE);
+  if (hasVectors || marker?.generation || (marker && !marker.degraded)) {
+    for (const name of [VEC_HOT_TABLE, VEC_COLD_TABLE] as const) {
+      if (!marker?.generation || normalizeDdl(actual.get(name) ?? '') !== normalizeDdl(vectorTableDdl(name, marker.dimension))) {
+        throw new Error(`Missing or incompatible ledger vector index: ${name}`);
       }
     }
-    for (const statement of LEDGER_DDL) {
-      const trimmed = statement.trim();
-      if (trimmed) db.exec(trimmed);
-    }
-    applyAdditiveColumns(db);
-    db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS uq_personas_default ON personas (is_default) WHERE is_default = 1;
-      UPDATE personas SET is_default = 1
-      WHERE NOT EXISTS (SELECT 1 FROM personas WHERE is_default = 1)
-        AND id = (
-          SELECT id FROM personas ORDER BY (id = 'kenshio') DESC, created_at ASC, id ASC LIMIT 1
-        );
-    `);
-    const coreColumns = db.prepare('PRAGMA table_info(core_blocks)').all() as Array<{ name: string; pk: number }>;
-    if (coreColumns.some((column) => column.pk > 0)) {
-      db.exec(`
-        CREATE TABLE core_blocks_partitioned (
-          scope_key TEXT NOT NULL,
-          persona_id TEXT,
-          key TEXT NOT NULL,
-          visibility TEXT NOT NULL CHECK (visibility IN ('public', 'group_shared', 'private')),
-          label TEXT NOT NULL,
-          content TEXT NOT NULL,
-          revision INTEGER NOT NULL DEFAULT 1,
-          updated_at INTEGER NOT NULL,
-          meta TEXT NOT NULL DEFAULT '{}'
-        );
-        INSERT INTO core_blocks_partitioned
-          (scope_key, persona_id, key, visibility, label, content, revision, updated_at, meta)
-        SELECT scope_key, persona_id, key, visibility, label, content, revision, updated_at, meta
-        FROM core_blocks;
-        DROP TABLE core_blocks;
-        ALTER TABLE core_blocks_partitioned RENAME TO core_blocks;
-      `);
-    }
-    db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS uq_core_blocks_partition
-        ON core_blocks(scope_key, key, COALESCE(persona_id, ''));
-      CREATE INDEX IF NOT EXISTS idx_core_blocks_scope ON core_blocks(scope_key, updated_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_atoms_scope_persona ON atoms(scope_key, persona_id, is_active, seq DESC);
-      DROP TRIGGER IF EXISTS trg_atoms_append_only;
-      DROP TRIGGER IF EXISTS trg_links_supersede_scope;
-    `);
-    for (const statement of TRIGGER_DDL) db.exec(statement);
-    // 崩溃中断的回合必须从"隐身"变成可解释的终态；在启动建表阶段统一修复。
-    db.prepare(
-      `UPDATE turn_traces
-       SET outcome = 'interrupted',
-           finished_at = CASE WHEN finished_at > 0 THEN finished_at ELSE started_at END,
-           error = COALESCE(error, 'process_interrupted')
-       WHERE outcome = 'running'`,
-    ).run();
-    setLedgerMeta(db, 'schema_version', String(LEDGER_SCHEMA_VERSION), now);
-    db.prepare(
-      `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
-       VALUES (?, ?, ?)`,
-    ).run(LEDGER_SCHEMA_VERSION, 'memory_review_queue', now);
-    // storage-sqlite 在 ledger 初始化之前就要能拒绝高版本库，因此在它自己的 meta 表同步一份版本。
-    try {
-      db.prepare(
-        `INSERT INTO meta (key, value) VALUES ('ledger_schema_version', ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      ).run(String(LEDGER_SCHEMA_VERSION));
-    } catch {
-      // 纯 ledger 测试库可能没有 storage meta 表；不影响核心结构。
-    }
-  });
-  apply();
+  }
+  return 'current';
+}
+
+/** Create the entire current layout atomically, never repair existing data. */
+export function initLedgerSchema(db: Database, now: number = Date.now()): void {
+  db.transaction(() => {
+    if (assertLedgerLayout(db) === 'current') return;
+    for (const ddl of LEDGER_DDL) db.exec(ddl);
+    setLedgerMetaValue(db, 'schema_version', String(LEDGER_SCHEMA_VERSION), now);
+    assertLedgerLayout(db);
+  })();
+}
+
+/** Kernel startup only: settle interrupted work, not part of schema initialization. */
+export function recoverInterruptedTurns(db: Database, now: number): void {
+  db.prepare(`UPDATE turn_traces
+    SET outcome = 'interrupted',
+        finished_at = CASE WHEN finished_at > 0 THEN finished_at ELSE MAX(started_at, ?) END,
+        error = COALESCE(error, 'process_interrupted')
+    WHERE outcome = 'running'`).run(now);
 }
 
 /** 读取账本元数据（不存在的键返回 undefined）。 */
@@ -638,5 +613,8 @@ export function setLedgerMetaValue(
   value: string,
   now: number = Date.now(),
 ): void {
-  setLedgerMeta(db, key, value, now);
+  db.prepare(
+    `INSERT INTO ledger_meta (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+  ).run(key, value, now);
 }

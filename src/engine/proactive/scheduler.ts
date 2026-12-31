@@ -92,6 +92,8 @@ export interface ProactiveSchedulerOptions {
   feedback?: ProactiveFeedback;
   privacy?: PrivacyWall;
   getRecall?: () => Pick<RecallService, 'recall'> | undefined;
+  /** 由长期事实生成的提醒与普通会话提醒分开处理。 */
+  allowOpenLoops?: boolean;
   media?: MediaVault;
   platform?: PlatformManager;
   llm?: Pick<LlmService, 'judge' | 'embed' | 'embedProfile'>;
@@ -306,6 +308,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   const selectDue = db.prepare(
     `SELECT id, scope_key, persona_id, visibility, directive_json FROM atoms
      WHERE kind = 'directive'
+       ${options.allowOpenLoops === false ? "AND json_extract(directive_json, '$.openLoopId') IS NULL" : ''}
        AND COALESCE(json_extract(directive_json, '$.status'), 'pending') = 'pending'
        AND CAST(json_extract(directive_json, '$.dueAt') AS INTEGER) <= ?
      ORDER BY CAST(json_extract(directive_json, '$.dueAt') AS INTEGER) ASC
@@ -616,6 +619,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     personaContext: PersonaContext,
   ): Promise<ProactiveActionPlan> {
     return createProactiveActionPlan({
+      memeTags: personas.get(personaContext.personaId)?.preferences?.memeTags,
       db,
       privacy,
       config,
@@ -704,8 +708,11 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
 
   function checkCurrentGates(input: ProactiveExecution, config: ProactiveConfig): string | undefined {
     if (input.signal.aborted) return 'actor_cancelled';
+    const preferences = personas.get(input.personaContext.personaId)?.preferences;
+    if (preferences?.proactive === 'off') return 'persona_disabled';
+    if (input.plan.meme && preferences?.memeTags && !preferences.memeTags.some(tag => input.plan.meme?.moodTags.includes(tag))) return 'persona_meme_disabled';
     const at = Math.max(input.at, now());
-    if (input.openLoopId && (!openLoopIsDue(db, input.openLoopId, at) || config.followUp?.enabled === false)) return 'open_loop_unavailable';
+    if (input.openLoopId && (options.allowOpenLoops === false || !openLoopIsDue(db, input.openLoopId, at) || config.followUp?.enabled === false)) return 'open_loop_unavailable';
     const viewer = viewerOf(input.scopeKey, at);
     const rhythm = evaluateProactiveRhythm({
       db, privacy, config, scopeKey: input.scopeKey, viewer, personaContext: input.personaContext, now: at,
@@ -748,11 +755,18 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     if (!options.effects) return { ok: false, error: 'effects_unavailable' };
     let content: OutboundMessage;
     if (input.plan.tier === 'meme') {
-      if (!options.media || !input.plan.meme) return { ok: false, error: 'meme_unavailable' };
-      content = {
-        text: '',
-        images: [options.media.blobPath(input.plan.meme.sha256, input.plan.meme.ext)],
-      };
+      const { media } = options;
+      const { meme } = input.plan;
+      if (!media || !meme || config.actions?.allowMeme !== true) return { ok: false, error: 'meme_unavailable' };
+      // 等待 Actor 时素材可能已经撤审；发送前再按当前会话复核。
+      try {
+        if (media.canSendAsMeme(meme.sha256, viewerOf(input.scopeKey, now())) !== true) {
+          return { ok: false, error: 'meme_unavailable' };
+        }
+        content = { text: '', images: [media.blobPath(meme.sha256, meme.ext)] };
+      } catch {
+        return { ok: false, error: 'meme_unavailable' };
+      }
     } else {
       if (!options.generateReply) return { ok: false, error: 'generator_unavailable' };
       const maxChars = input.plan.tier === 'short_text'
@@ -855,6 +869,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     const config = scopeConfig(scopeKey);
     const personaContext = activePersona(scopeKey);
     if (!config.enabled || !config.allowedScopes.includes(scopeKey)) return 0;
+    if (personas.get(personaContext.personaId)?.preferences?.proactive === 'off') return 0;
     const rhythm = evaluateProactiveRhythm({
       db,
       privacy,
@@ -975,6 +990,11 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         defer(inactive, at, 'persona_inactive');
         deferred += inactive.length;
         if (records.length === 0) continue;
+        if (personas.get(personaContext.personaId)?.preferences?.proactive === 'off') {
+          defer(records, at, 'persona_disabled');
+          deferred += records.length;
+          continue;
+        }
         if (openLoopId) {
           const visible = privacy.clause(viewerOf(scopeKey, at), 'a', { personaContext });
           if (!db.prepare(`SELECT 1 FROM atoms a WHERE a.id = ? AND a.scope_key = ? AND a.visibility = ? AND ${visible.sql}`)

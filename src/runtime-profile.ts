@@ -77,7 +77,7 @@ export function defaultRuntimeProfile(options: RuntimeProfileOptions): readonly 
     },
     {
       plugin: mediaRuntime,
-      config: { dataDir: options.dataDir, maxInboundAudioBytes: options.maxInboundAudioBytes } satisfies MediaRuntimeConfig,
+      config: { ...saved(mediaRuntime), dataDir: options.dataDir, maxInboundAudioBytes: options.maxInboundAudioBytes } satisfies MediaRuntimeConfig,
       services: ['media'],
     },
     {

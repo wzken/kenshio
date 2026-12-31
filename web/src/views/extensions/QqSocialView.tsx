@@ -4,6 +4,7 @@ import { Badge, Button, EmptyState, Input, Modal, Select, Textarea } from '../..
 import { extApi } from '../../lib/ext-api';
 import { errorCopy } from '../../lib/utils';
 import { ExtError, ExtKpi, ExtPageHeader, ExtSection, fmtTime } from './shared';
+import { QqDiagnostics } from './QqDiagnostics';
 
 interface QqRequest {
   id: string;
@@ -114,7 +115,7 @@ const ACTION_LABEL: Record<string, string> = {
 };
 
 export function QqSocialView({ pluginName }: { pluginName: string }) {
-  const [tab, setTab] = React.useState<'requests' | 'sense' | 'actions'>('requests');
+  const [tab, setTab] = React.useState<'requests' | 'sense' | 'actions' | 'diagnostics'>('requests');
   const [requests, setRequests] = React.useState<QqRequest[]>([]);
   const [sense, setSense] = React.useState<SenseResponse>({ events: [], config: {}, enabledCount: 0 });
   const [actions, setActions] = React.useState<ActionSnapshot>({ enabledPacks: [], pending: [] });
@@ -304,8 +305,8 @@ export function QqSocialView({ pluginName }: { pluginName: string }) {
       <ExtPageHeader
         icon={<Handshake className="size-4.5" />}
         title="QQ 社交与感知"
-        description="好友/加群申请审批、QQ 事件感知时间线与高危动作确认。"
-        actions={
+        description="按实例检测 OneBot 能力，查看 QQ 事件并审批申请与高危动作。"
+        actions={tab !== 'diagnostics' &&
           <Button variant="outline" size="sm" loading={loading} onClick={() => void load()}>
             <RefreshCw className="size-3.5" />
             刷新
@@ -313,25 +314,28 @@ export function QqSocialView({ pluginName }: { pluginName: string }) {
         }
       />
 
-      <ExtError message={error || sense.error || actions.error || ''} onRetry={() => void load()} />
+      {tab !== 'diagnostics' && <ExtError message={error || sense.error || actions.error || ''} onRetry={() => void load()} />}
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+      {tab !== 'diagnostics' && <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <ExtKpi label="待审申请" value={pendingCount} detail={`好友 ${friendPending} · 加群 ${Math.max(0, pendingCount - friendPending)}`} tone="warning" />
         <ExtKpi label="近期感知事件" value={sense.events?.length ?? 0} detail={`${sense.enabledCount ?? 0}/6 类感知开启`} tone="info" />
         <ExtKpi label="待审高危动作" value={actions.pending?.length ?? 0} detail={actions.disabled ? 'ext-qq-actions 未启用' : `${actions.enabledPacks?.length ?? 0} 个能力包`} tone={(actions.pending?.length ?? 0) > 0 ? 'danger' : 'success'} />
-      </div>
+      </div>}
 
       <div className="flex flex-wrap gap-1.5">
         {[
           { id: 'requests' as const, label: '好友 / 入群申请' },
           { id: 'sense' as const, label: '感知时间线' },
           { id: 'actions' as const, label: '动作审计与待审' },
+          { id: 'diagnostics' as const, label: '能力检测' },
         ].map((item) => (
-          <Button key={item.id} variant={tab === item.id ? 'brand' : 'outline'} size="sm" onClick={() => setTab(item.id)}>
+          <Button key={item.id} aria-pressed={tab === item.id} variant={tab === item.id ? 'brand' : 'outline'} size="sm" onClick={() => setTab(item.id)}>
             {item.label}
           </Button>
         ))}
       </div>
+
+      {tab === 'diagnostics' && <QqDiagnostics pluginName={pluginName} />}
 
       {tab === 'requests' && (
         <ExtSection

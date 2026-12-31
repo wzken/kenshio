@@ -3,18 +3,18 @@ import type http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { strToU8, zipSync } from 'fflate';
-import type { LoggerService, PluginConfigSchema } from '../../contracts.ts';
-import { findReservedKey, isSchemaFieldValueValid } from '../../plugin-kit.ts';
-import { pluginConfigNumberError } from '../../plugin-config-number.ts';
+import type { LoggerService } from '../../contracts.ts';
+import { findReservedKey } from '../../plugin-kit.ts';
+import { assertSavedPluginConfigs } from '../../runtime/plugin-config-file.ts';
+import { assertCurrentConfig } from './plugin-package-schema.ts';
 import type { ApiContext } from './api-routes.ts';
 import { redactLogText, type RecentLogEntry } from '../logging/index.ts';
 import { getPublicSystemSettings, writeJsonAtomic } from './auth-session.ts';
 import { handleExtRoute, sendBodyError } from './ext-routes.ts';
 import { readJsonFile, readRequestBody, safeDecodeURIComponent, sendJson } from './http-utils.ts';
 import {
-  filterConfigBySchema,
+  assertPluginConfigNumberConstraints,
   mergeSchemaSecrets,
-  mergeUnknownSecrets,
   redactSchemaSecrets,
 } from './plugin-utils.ts';
 import type { DetailedPluginInfo } from './plugin-utils.ts';
@@ -179,20 +179,6 @@ async function readRawJsonBody(req: http.IncomingMessage): Promise<unknown> {
   return raw.trim() ? (JSON.parse(raw) as unknown) : undefined;
 }
 
-/** 收集 id/name → schema，供 plugin-configs.json 的脱敏与哨兵合并使用。 */
-function collectSchemaById(
-  detailed: Array<{ id: string; name?: string; schema?: unknown }>,
-): Map<string, PluginConfigSchema> {
-  const schemaById = new Map<string, PluginConfigSchema>();
-  for (const item of detailed) {
-    const schema = item.schema as PluginConfigSchema | undefined;
-    if (!schema) continue;
-    schemaById.set(item.id, schema);
-    if (item.name) schemaById.set(item.name, schema);
-  }
-  return schemaById;
-}
-
 /**
  * `/api/configs` 的动态「插件参数」清单：只列**真正有参数可配**的插件——
  * `schema.fields` 至少一个字段，或磁盘上已保存的 config 至少一个有效键。
@@ -204,33 +190,21 @@ function collectSchemaById(
 function listPluginConfigEntries(api: ApiContext): PluginConfigListEntry[] {
   const savedRaw = readJsonFile<Record<string, unknown>>(path.join(api.dataDir, 'plugin-configs.json'), {});
   const savedEntries = isPlainObject(savedRaw) ? savedRaw : {};
-  // id 与历史 name 都是合法的 plugin-configs.json 键名（与 savePluginConfig 的兼容逻辑一致）。
-  const lookupKeys = (item: { id: string; name?: string }): string[] =>
-    item.name && item.name !== item.id ? [item.id, item.name] : [item.id];
-  const hasSavedEntry = (item: { id: string; name?: string }): boolean =>
-    lookupKeys(item).some((key) => Object.prototype.hasOwnProperty.call(savedEntries, key));
-  // 「有效键」= 已保存条目里 config 对象的自有键数；无 config / 非对象一律按 0 处理。
-  const savedConfigKeyCount = (item: { id: string; name?: string }): number => {
-    for (const key of lookupKeys(item)) {
-      const entry = savedEntries[key];
-      if (isPlainObject(entry) && isPlainObject(entry.config)) return Object.keys(entry.config).length;
-    }
-    return 0;
-  };
   const entries: PluginConfigListEntry[] = [];
   const seen = new Set<string>();
   for (const item of api.pluginManager.listDetailed()) {
     // core 与同名业务插件文件可能并存：同一 id 只保留先出现（核心）的条目，避免清单重复键。
     if (seen.has(item.id)) continue;
     const schemaFieldCount = item.schema?.fields ? Object.keys(item.schema.fields).length : 0;
-    const savedKeyCount = savedConfigKeyCount(item);
+    const entry = savedEntries[item.id];
+    const savedKeyCount = isPlainObject(entry) && isPlainObject(entry.config) ? Object.keys(entry.config).length : 0;
     // 只保留有参数的插件：schema 有字段，或已保存 config 有有效键；其余（空 schema、
     // 未加载且无保存配置）一律不进配置中心。
     if (schemaFieldCount === 0 && savedKeyCount === 0) continue;
     seen.add(item.id);
     // 无 schema（插件未成功加载）时用磁盘上已保存的配置键数兜底。
     const fields = schemaFieldCount > 0 ? schemaFieldCount : savedKeyCount;
-    const saved = hasSavedEntry(item);
+    const saved = Object.hasOwn(savedEntries, item.id);
     const statusLabel = pluginStatusLabel(item.status);
     entries.push({
       name: `${PLUGIN_CONFIG_PREFIX}${item.id}`,
@@ -252,10 +226,10 @@ function listPluginConfigEntries(api: ApiContext): PluginConfigListEntry[] {
   return entries.sort((a, b) => a.pluginId.localeCompare(b.pluginId));
 }
 
-/** 按 id（或历史 name）定位插件；只接受 pluginManager 已知的插件，绝不用客户端字符串拼路径。 */
+/** 按稳定 id定位插件；只接受 pluginManager 已知的插件，绝不用客户端字符串拼路径。 */
 function findPluginConfigTarget(api: ApiContext, id: string) {
   const detailed = api.pluginManager.listDetailed();
-  return detailed.find((item) => item.id === id) ?? detailed.find((item) => item.name === id);
+  return detailed.find((item) => item.id === id);
 }
 
 function handleGetPluginConfig(api: ApiContext, res: http.ServerResponse, id: string): void {
@@ -264,7 +238,7 @@ function handleGetPluginConfig(api: ApiContext, res: http.ServerResponse, id: st
     sendJson(res, 404, { error: `Unknown plugin config: "${id}"` });
     return;
   }
-  // listDetailed 的 config 已按 schema/持久化键名脱敏（secret 只给哨兵值），这里直接下发即可。
+  // listDetailed 的 config 已按当前 schema 脱敏（secret 只给哨兵值），这里直接下发即可。
   // schema 一并下发：配置中心据此渲染「可视化参数」表单；没有 schema 的插件前端只能走 JSON。
   sendJson(res, 200, {
     name: `${PLUGIN_CONFIG_PREFIX}${detail.id}`,
@@ -308,7 +282,7 @@ async function handlePutPluginConfig(
     sendJson(res, 404, { error: `Unknown plugin config: "${id}"` });
     return;
   }
-  // 与 plugin-configs.json 的保守分支一致：拿不到可信 schema/键名记录时整体拒绝，
+  // 与 plugin-configs.json 的保守分支一致：拿不到当前 schema时整体拒绝，
   // 否则前端回传的哨兵字面量可能覆盖磁盘上的真密钥。
   if (detail.configHidden) {
     sendJson(res, 400, {
@@ -324,10 +298,10 @@ async function handlePutPluginConfig(
     sendJson(res, result.error ? 409 : 200, {
       ok: !result.error,
       name: `${PLUGIN_CONFIG_PREFIX}${detail.id}`,
-      saved: true,
+      saved: !result.activationFailed,
       reloaded: result.reloaded,
       requiresRestart: result.requiresRestart,
-      ...(result.activationFailed ? { activationFailed: true, restored: result.restored } : {}),
+      ...(result.activationFailed ? { activationFailed: true, restored: result.restored, diskRestored: result.diskRestored } : {}),
       ...(result.error ? { error: result.error } : {}),
       data: after?.config ?? {},
       ...(after?.configHidden ? { configHidden: true } : {}),
@@ -338,140 +312,61 @@ async function handlePutPluginConfig(
   }
 }
 
-/**
- * plugin-configs.json 的 GET 脱敏：按每个插件 schema 的 `secret: true` 字段把明文换成哨兵。
- *
- * 插件未加载（拿不到 schema）时按 `data/plugin-schemas.json` 里持久化的键名脱敏；
- * 连持久化记录都没有（从未成功加载过的插件）时**整体不返回该条目的 config**——
- * 不知道哪些是密钥就不能赌，宁可让管理员先启用插件。
- */
+/** The file may have changed outside the manager. Never echo unvalidated entries or fields. */
 function redactPluginConfigsFile(api: ApiContext, raw: unknown): unknown {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
-  const schemaById = collectSchemaById(api.pluginManager.listDetailed());
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!isPlainObject(value)) {
-      out[key] = value;
-      continue;
+  if (!isPlainObject(raw)) return {};
+  const plugins = new Map(api.pluginManager.listDetailed().map(item => [item.id, item]));
+  const out: Record<string, unknown> = Object.create(null);
+  for (const [id, value] of Object.entries(raw)) {
+    if (!isPlainObject(value)) continue;
+    const state = typeof value.enabled === 'boolean' ? { enabled: value.enabled } : {};
+    const { config } = value;
+    const schema = plugins.get(id)?.schema;
+    if (schema && isPlainObject(config)) {
+      try {
+        assertCurrentConfig(schema, config);
+        out[id] = { ...state, config: redactSchemaSecrets(schema, config, api.pluginManager.secretKeysForPlugin(id)) };
+        continue;
+      } catch { /* A stale or malformed field may contain a credential. */ }
     }
-    const config = value.config;
-    if (!isPlainObject(config)) {
-      out[key] = value;
-      continue;
-    }
-    const schema = schemaById.get(key);
-    if (schema) {
-      out[key] = { ...value, config: redactSchemaSecrets(schema, config) };
-      continue;
-    }
-    const fallbackKeys = api.pluginManager.secretKeysForPlugin(key);
-    if (fallbackKeys !== undefined) {
-      out[key] = {
-        ...value,
-        config: redactSchemaSecrets(undefined, config, fallbackKeys),
-      };
-      continue;
-    }
-    const { config: _hidden, ...rest } = value;
-    // 前端拿到 configHidden 后应提示"先启用/修复插件再编辑配置"；
-    // 即便它把整个条目回传，PUT 侧也会因缺 config 而保留磁盘旧配置。
-    out[key] = Object.keys(config).length > 0 ? { ...rest, configHidden: true } : rest;
+    out[id] = config === undefined ? state : { ...state, configHidden: true };
   }
   return out;
 }
 
-/** plugin-configs.json 的 PUT 合并：哨兵/缺失的 secret 字段沿用磁盘旧值。 */
+/** Validate the entire request before writing. Unavailable modules keep their opaque configuration. */
 function mergePluginConfigsFile(
   api: ApiContext,
   incoming: Record<string, unknown>,
-  existing: unknown,
-): Record<string, unknown> {
-  const plugins = api.pluginManager.listDetailed();
-  const schemaById = collectSchemaById(plugins);
+  existing: ReturnType<ApiContext['pluginManager']['readSavedConfigsForUpdate']>,
+) {
+  const detailed = api.pluginManager.listDetailed();
+  const plugins = new Map(detailed.map(item => [item.id, item]));
+  const out = { ...existing };
   for (const [id, entry] of Object.entries(incoming)) {
-    if (!isPlainObject(entry)) throw new Error(`Invalid plugin-configs.json entry "${id}": expected an object`);
-    for (const key of ['enabled', 'configHidden']) {
-      if (Object.hasOwn(entry, key) && typeof entry[key] !== 'boolean') {
-        throw new Error(`Invalid plugin-configs.json entry "${id}.${key}": expected a boolean`);
+    const plugin = plugins.get(id);
+    if (!plugin && (!Object.hasOwn(existing, id) || detailed.some(item => item.name === id))) {
+      throw new Error('Invalid plugin-configs.json: 请使用已安装插件的稳定 ID');
+    }
+    if (!isPlainObject(entry) || Object.keys(entry).some(key => !['enabled', 'config', 'configHidden'].includes(key))
+      || (Object.hasOwn(entry, 'enabled') && typeof entry.enabled !== 'boolean')
+      || (Object.hasOwn(entry, 'configHidden') && typeof entry.configHidden !== 'boolean')) {
+      throw new Error(`Invalid plugin-configs.json entry "${id}"`);
+    }
+    const next = { ...existing[id] };
+    if (typeof entry.enabled === 'boolean') next.enabled = entry.enabled;
+    if (Object.hasOwn(entry, 'config')) {
+      if (!plugin?.schema || !isPlainObject(entry.config)) throw new Error(`Invalid plugin-configs.json entry "${id}.config": 需要当前 Schema 和配置对象`);
+      try {
+        assertPluginConfigNumberConstraints(plugin.schema, entry.config);
+        const config = mergeSchemaSecrets(plugin.schema, entry.config, next.config);
+        assertCurrentConfig(plugin.schema, config);
+        next.config = config;
+      } catch (error) {
+        throw new Error(`Invalid plugin-configs.json entry "${id}.config": ${error instanceof Error ? error.message : '无效配置'}`);
       }
     }
-    for (const key of ['id', 'kind']) {
-      if (Object.hasOwn(entry, key) && typeof entry[key] !== 'string') {
-        throw new Error(`Invalid plugin-configs.json entry "${id}.${key}": expected a string`);
-      }
-    }
-    if (!Object.hasOwn(entry, 'config')) continue;
-    if (!isPlainObject(entry.config)) throw new Error(`Invalid plugin-configs.json entry "${id}.config": expected an object`);
-    const fields = schemaById.get(id)?.fields;
-    if (!fields) continue;
-    for (const [key, value] of Object.entries(entry.config)) {
-      const field = Object.hasOwn(fields, key) ? fields[key] : undefined;
-      if (!field) continue;
-      let valid = isSchemaFieldValueValid(field, value);
-      switch (field.type) {
-        case 'string':
-        case 'textarea': valid = typeof value === 'string'; break;
-        case 'string[]': valid = Array.isArray(value) && value.every((item) => typeof item === 'string'); break;
-        case 'boolean': valid = typeof value === 'boolean'; break;
-        case 'number': {
-          const error = pluginConfigNumberError(field, value);
-          if (error) throw new Error(`Invalid plugin-configs.json field "${id}.config.${key}": ${error}`);
-          break;
-        }
-        case 'select': valid = typeof value === 'string' && field.options.includes(value); break;
-        case 'model': valid = isPlainObject(value) && typeof value.uid === 'string'
-          && (!Object.hasOwn(value, 'params') || isPlainObject(value.params)); break;
-      }
-      if (!valid) throw new Error(`Invalid plugin-configs.json field "${id}.config.${key}"`);
-    }
-  }
-  const prevAll = isPlainObject(existing) ? existing : {};
-  const withPrevious = (
-    entry: Record<string, unknown>,
-    prevEntry: Record<string, unknown> | undefined,
-    prevConfig: Record<string, unknown> | undefined,
-  ): Record<string, unknown> => ({
-    ...(prevEntry ?? {}),
-    ...entry,
-    // 载荷里没带 config（例如无 schema 条目被 GET 隐藏后再整体回传）时保留磁盘旧配置
-    ...(prevConfig ? { config: prevConfig } : {}),
-  });
-  const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(incoming)) {
-    if (!isPlainObject(value)) continue;
-    const { configHidden: _uiMarker, ...entry } = value;
-    const prevEntry = isPlainObject(prevAll[key]) ? (prevAll[key] as Record<string, unknown>) : undefined;
-    const prevConfig =
-      prevEntry && isPlainObject(prevEntry.config) ? prevEntry.config : undefined;
-    const schema = schemaById.get(key);
-    if (schema) {
-      out[key] = isPlainObject(entry.config)
-        ? {
-            ...entry,
-            config: filterConfigBySchema(
-              schema,
-              mergeSchemaSecrets(schema, entry.config, prevConfig),
-            ),
-          }
-        : withPrevious(entry, prevEntry, prevConfig);
-      continue;
-    }
-    const fallbackKeys = api.pluginManager.secretKeysForPlugin(key);
-    if (fallbackKeys !== undefined) {
-      out[key] = isPlainObject(entry.config)
-        ? { ...entry, config: mergeSchemaSecrets(undefined, entry.config, prevConfig, fallbackKeys) }
-        : withPrevious(entry, prevEntry, prevConfig);
-      continue;
-    }
-    // 无 schema 且无持久化记录：整条目按"所有字段都可能是密钥"保守处理——
-    // 只接受显式输入的值，哨兵/缺失字段沿用旧值，且哨兵字面量绝不落盘。
-    out[key] = isPlainObject(entry.config)
-      ? { ...entry, config: mergeUnknownSecrets(entry.config, prevConfig) }
-      : withPrevious(entry, prevEntry, prevConfig);
-  }
-  // 磁盘上有、但本次载荷没带的插件条目原样保留（避免误删）
-  for (const [key, value] of Object.entries(prevAll)) {
-    if (!(key in out)) out[key] = value;
+    out[id] = next;
   }
   return out;
 }
@@ -506,6 +401,7 @@ async function handlePutConfig(
         payload,
         existing,
       );
+      assertSavedPluginConfigs(merged);
       writeJsonAtomic(filePath, merged);
       // 配置中心整表 PUT 绕过 pluginManager.savePluginConfig：必须让它从磁盘重载内存副本，
       // 否则下一次插件启停/保存会用内存旧值回写，把这次修改整体覆盖掉（双源 P1）。
@@ -513,9 +409,9 @@ async function handlePutConfig(
       return sendJson(res, activation.error ? 409 : 200, {
         ok: !activation.error,
         name: spec.name,
-        saved: true,
+        saved: !activation.activationFailed,
         ...activation,
-        data: redactPluginConfigsFile(api, merged),
+        ...(!activation.error ? { data: redactPluginConfigsFile(api, merged) } : {}),
       });
     }
     if (!Array.isArray(payload) || !payload.every((it) => isPlainObject(it) && typeof it.platform === 'string' && typeof it.uid === 'string')) {

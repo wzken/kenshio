@@ -19,6 +19,7 @@ import type {
 import { buildFtsQuery, removeAtomFts, segmentForFts } from './indexes.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { writeUntrustedClaim } from './review-resolution.ts';
+import { LONG_TERM_SOURCE_SQL } from './learning-policy.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { memoryMeta, sourceTrustRank } from './source-trust.ts';
 import { OPEN_LOOP_STATUS, openLoopExpiry, resolveOpenLoop } from './open-loops.ts';
@@ -146,7 +147,7 @@ function prunableUtterances(db: Database, { cutoff, recentLimit, limit }: Return
      FROM atoms a
      WHERE a.kind = 'utterance'
        AND a.is_active = 1
-       AND a.seq > ?
+       AND a.seq > ? AND ${LONG_TERM_SOURCE_SQL}
        AND ${EPISODE_TOO_LONG} IS NOT 1
        AND ${DISTILLED_UTTERANCE}
        AND (
@@ -412,7 +413,7 @@ function planEpisodePruning(
     CASE WHEN length(a.author_id) + 2 + length(a.content) <= ${EPISODE_PROMPT_CHARS} THEN a.content END AS content,
     a.created_at, ${UTTERANCE_ORIGIN} AS origin, ${EPISODE_CONTINUED} AS continued,
     (${DISTILLED_UTTERANCE} AND (a.created_at < ? OR a.seq < ?)) AS prunable
-    FROM atoms a WHERE a.kind = 'utterance' AND a.is_active = 1
+    FROM atoms a WHERE a.kind = 'utterance' AND a.is_active = 1 AND ${LONG_TERM_SOURCE_SQL}
       AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ? AND a.created_at >= ? AND a.created_at < ?
       AND ${EPISODE_TOO_LONG} IS NOT 1
       AND length(a.author_id) > 0 AND ${UTTERANCE_ORIGIN} = 'inbound' AND ${eligibleReviewEvidenceSql('a')}
@@ -446,7 +447,7 @@ function planEpisodePruning(
         const laterStart = row.created_at - EPISODE_GAP_MS;
         const later = neighbors.all(cutoff, minRecent, row.scope_key, row.visibility, row.persona_id,
           laterStart, bound[1], EPISODE_PLANNING_ROWS + 1);
-        const boundary = db.prepare(`SELECT 1 FROM atoms a WHERE a.kind = 'utterance' AND a.is_active = 1
+        const boundary = db.prepare(`SELECT 1 FROM atoms a WHERE a.kind = 'utterance' AND a.is_active = 1 AND ${LONG_TERM_SOURCE_SQL}
           AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ? AND a.created_at >= ? AND a.created_at < ?
           AND length(a.author_id) > 0 AND ${UTTERANCE_ORIGIN} = 'inbound' AND ${eligibleReviewEvidenceSql('a')} LIMIT 1`);
         if (later[0] && !boundary.get(row.scope_key, row.visibility, row.persona_id,
@@ -522,7 +523,7 @@ export function createDistiller(options: DistillerOptions): Distiller & {
        LEFT JOIN distill_cursor dc ON dc.scope_key = (${PARTITION_KEY_SQL})
        LEFT JOIN distill_backoff b ON b.scope_key = (${PARTITION_KEY_SQL})
        WHERE a.kind = 'utterance' AND a.is_active = 1 AND a.seq > COALESCE(dc.last_seq, 0)
-         AND (b.next_at IS NULL OR b.next_at <= ?)
+         AND ${LONG_TERM_SOURCE_SQL} AND (b.next_at IS NULL OR b.next_at <= ?)
        GROUP BY a.scope_key, a.persona_id, a.visibility
        ORDER BY MIN(a.seq) ASC`,
     ).iterate(nowFn());
@@ -748,7 +749,7 @@ export function createDistiller(options: DistillerOptions): Distiller & {
         .prepare(
           `SELECT ${DISTILL_SOURCE_COLUMNS}, ${eligibleReviewEvidenceSql('a')} AS eligible FROM atoms a
            WHERE a.kind = 'utterance' AND a.is_active = 1
-             AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ? AND a.seq > ?
+             AND ${LONG_TERM_SOURCE_SQL} AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ? AND a.seq > ?
            ORDER BY a.seq ASC LIMIT ?`,
         )
         .all(scopeKey, visibility, personaId, cursor, batchSize) as Array<UtteranceRow & { eligible: number }>;
@@ -758,7 +759,7 @@ export function createDistiller(options: DistillerOptions): Distiller & {
       const lastSeq = pending[pending.length - 1]!.seq;
       const findSource = db.prepare<unknown[], UtteranceRow>(`SELECT ${DISTILL_SOURCE_COLUMNS} FROM atoms a WHERE a.seq = ?
         AND a.kind = 'utterance' AND a.is_active = 1 AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ?
-        AND ${eligibleReviewEvidenceSql('a')}`);
+        AND ${LONG_TERM_SOURCE_SQL} AND ${eligibleReviewEvidenceSql('a')}`);
       const sourceAt = (seq: number) => findSource.get(seq, scopeKey, visibility, personaId);
       const meaningful = pending.flatMap(({ eligible, ...row }) => eligible && !isLowValueUtterance(row.content) ? [row] : []);
       if (meaningful.length === 0) {

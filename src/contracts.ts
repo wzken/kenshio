@@ -67,6 +67,7 @@ export type {
   CoreBlockUpsert,
   CoreBlockStore,
   PersonaRecord,
+  PersonaPreferences,
   PersonaMemoryMode,
   PersonaContext,
   PersonaCreateInput,
@@ -241,8 +242,8 @@ export type {
 export { GRAPH_TOPOLOGY_VERSION, normalizeProactiveConfig } from './engine/contracts.ts';
 export type { PipelineRuntimeConfig } from './engine/reply-format.ts';
 
-// ===== 内核 Cordis 类型（业务插件使用 #kenshio/sdk）=====
-export { Context, Service } from '@deepseek-ai/cordis';
+// ===== 宿主运行时类型（业务插件使用 #kenshio/sdk）=====
+export { Context, Service } from './host/context.ts';
 
 // ===== 日志 =====
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -267,20 +268,21 @@ export interface LoggerService {
 // ===== 契约版本 =====
 /**
  * 插件契约版本。破坏性改动（改签名/删字段/改语义）必须 +1；
- * 新增事件、新增可选服务、新增可选字段属于向后兼容，不递增。
- * 业务插件可用 `minCoreVersion` 声明所需最低契约版本，加载器会拒绝不满足的插件。
+ * 发行包的 minCoreVersion 必须精确等于宿主契约版本。
  *
  * v2：认知内核改为「单文件 SQLite 认知 DAG（CognitiveLedger）+ 8 节点显式状态图
  * （ExplicitStateGraph）+ 统一接入枢纽（PlatformManager）+ 多模态资产库（MediaVault）」。
  * 领域声明分别由 ledger、engine 与 runtime 维护，插件公共面由 sdk.ts 显式导出。
  */
-export const CONTRACT_VERSION = 2;
+export const CONTRACT_VERSION = 3;
 
-/** 插件可选声明的清单元信息（也可写在 `plugin.json` 里，两者取并集）。 */
+/** 原生源码可声明元信息；发行包只采用已审核的清单。 */
 export interface PluginManifest {
+  id?: string;
+  permissions?: string[];
   /** 插件自身版本（语义化版本字符串，自由格式） */
   version?: string;
-  /** 需要的最低契约版本（整数；缺省视为 0） */
+  /** 发行包必填，必须等于 CONTRACT_VERSION。 */
   minCoreVersion?: number;
   author?: string;
   /** 仓库地址，用于"检查更新"入口 */
@@ -303,6 +305,8 @@ export {
 // ===== 消息 =====
 export type ChatType = 'group' | 'private';
 export interface RichMessageParts {
+  /** 仅在语音确定未发出时回退到已审核文本。 */
+  textAsVoiceFallback?: boolean;
   /** @ 目标 QQ（OneBot `at` 段）。 */
   ats?: string[];
   /** QQ 表情 ID（OneBot `face` 段）。 */
@@ -427,6 +431,8 @@ export interface UnifiedMessageEvent {
   /** Model usage attribution supplied by the trusted scheduled producer. Grants no permissions. */
   callerId?: string;
   onProgress?: (ev: ProgressEvent) => void;
+  /** Trusted in-process Cron continuations only, after normal turn gates. */
+  onScheduledContext?(req: PipelineRequest, signal: AbortSignal): Promise<void>;
   reply(content: ReplyContent): Promise<void>;
 }
 
@@ -439,12 +445,13 @@ export interface ModelCallParams {
    * 思考程度（provider-specific）。语义由各 provider/网关决定：OpenAI 支持
    * minimal/low/medium/high，Anthropic 把 low/medium/high 映射为推理预算，
    * 自建网关可能有自定义档位（如 none/ultra）。因此这里是字符串而非固定白名单；
-   * 通用快捷值仍为 'low' | 'medium' | 'high'（兼容旧数据）。
+   * 通用快捷值为 'low' | 'medium' | 'high'。
    */
   reasoningEffort?: string;
 }
 export interface ModelSlotValue {
   uid: string;
+  fallbackUid?: string;
   params?: ModelCallParams;
 }
 export type ContentPart =
@@ -472,6 +479,8 @@ export interface ChatMessage {
 type LlmPriority = 'interactive' | 'background';
 
 export interface ChatRequest {
+  /** Actual transport adapter, when known. Never inferred from a chat id. */
+  botId?: string;
   /** Defaults to interactive. Background work yields to active interactive requests. */
   priority?: LlmPriority;
   model?: ModelSlotValue;
@@ -493,6 +502,7 @@ export interface ChatRequest {
   signal?: AbortSignal;
 }
 export interface LlmUsage {
+  botId?: string;
   modelUid: string;
   task: ModelTaskRole;
   sessionId: string;
@@ -632,6 +642,8 @@ export interface Decision {
   decidedBy: Record<string, string>;
 }
 export interface PipelineRequest {
+  signal?: AbortSignal;
+  platformScopeKey?: ScopeKey;
   event: UnifiedMessageEvent;
   decision: Decision;
   contextSlots: Record<string, string>;
@@ -743,8 +755,8 @@ export interface ApprovalService {
   listPending(): PendingApproval[];
   /** 注册非阻塞提案，仅在人工批准之后执行回调。 */
   registerProposal(input: ApprovalProposalInput): ApprovalProposalRegistration;
-  /** 由人工/外部通道裁决；返回是否认领请求。需要执行结果时使用 decideWithResult。 */
-  decide(requestId: string, allow: boolean, reason?: string): boolean;
+  /** 同步认领正在等待的阻塞请求。不能用于异步配置提案。 */
+  claimBlocking(requestId: string, allow: boolean, reason?: string): boolean;
   decideWithResult(requestId: string, allow: boolean, reason?: string): Promise<ApprovalDecisionResult>;
   /** 注册应答者（UI、QQ 确认码、自动化桥都可挂），返回注销函数 */
   registerAnswerer(answerer: ApprovalAnswerer, priority?: number): () => void;
@@ -874,6 +886,8 @@ export interface JobSpec {
   maxDurationMs?: number;
   /** 终态结果的投递内容；缺省时不主动投递（调用方自行处理）。 */
   deliver?: (result: { status: JobStatus; value?: unknown; error?: string; termination?: 'cancelled' | 'timeout' | 'shutdown' }) => ReplyContent | undefined;
+  onDelivery?: (state: 'delivered' | 'failed' | 'unknown' | 'skipped') => void;
+  canDeliver?: () => boolean;
   run(job: JobHandle): Promise<unknown>;
 }
 export interface JobInfo {
@@ -1077,8 +1091,9 @@ export interface StorageService {
   readonly dataDir: string;
   /** sqlite-vec 是否可用；不可用时插件应自动降级到 FTS/关键词。 */
   readonly vecAvailable: boolean;
-  migrate(owner: string, version: number, ddl: string[]): void;
-  /** 核心 schema 元数据（如 embedding profile 签名、迁移版本）。 */
+  /** 仅在标记和全部表均不存在时一次建齐；已有结构须为当前版本。 */
+  ensureSchema(owner: string, version: number, tables: readonly string[], ddl: readonly string[]): void;
+  /** 核心 schema 元数据（如 embedding profile 签名）。 */
   getMeta(key: string): string | undefined;
   setMeta(key: string, value: string): void;
   cache(owner: string): PluginCache;
@@ -1140,6 +1155,8 @@ export interface WebuiResponse {
 }
 
 export interface WebuiService {
+  /** WebUI 登录与维护共用的状态；未提供时不得启用维护插件。 */
+  readonly totpState?: import('./plugins/webui/totp-state.ts').TotpStateStore;
   registerPage(page: ExtPage): () => void;
   /**
    * WebUI 是否处于"鉴权已关闭"模式（`authDisabled=true`）。
@@ -1171,11 +1188,13 @@ export interface LifecycleService {
   }): Promise<never>;
 }
 export interface PluginManagerService {
+  inspectPackage(request: Record<string, unknown>): Promise<import('./plugins/webui/plugin-install.ts').PackagePreview>;
+  installPackage(request: Record<string, unknown>): Promise<{ ok: true; id: string; enabled: boolean }>;
   loadAllUserPlugins(): Promise<void>;
   list(): { file: string; enabled: boolean; status: 'running' | 'failed' | 'disabled' }[];
   listDetailed(): import('./plugins/webui/plugin-utils.ts').DetailedPluginInfo[];
   listSnapshots(file: string): string[];
-  savePluginConfig(idOrFile: string, config: Record<string, unknown>): Promise<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult>;
+  savePluginConfig(idOrFile: string, config: Record<string, unknown>, expectedConfig?: Record<string, unknown>): Promise<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult>;
   reloadSavedConfigs(): Promise<Omit<import('./plugins/webui/plugin-utils.ts').ConfigActivationResult, 'reloaded'>>;
   readSavedConfigsForUpdate(): Record<string, import('./runtime/plugin-config-file.ts').SavedPluginConfig>;
   secretKeysForPlugin(idOrName: string): string[] | undefined;
@@ -1215,7 +1234,7 @@ export interface LocalSandboxService {
   execute(request: LocalSandboxRequest): Promise<SandboxResponse>;
 }
 
-declare module '@deepseek-ai/cordis' {
+declare module './host/context.ts' {
   interface Context {
     pipeline: PipelineService;
     llm: LlmService;
@@ -1228,7 +1247,7 @@ declare module '@deepseek-ai/cordis' {
     approval: ApprovalService;
     readonly localSandbox: LocalSandboxService;
     governance: GovernanceService;
-    /** 插件日志服务（`ctx.logger` 已被 Cordis 占用，故命名 `ctx.logs`） */
+    /** 插件日志服务（`ctx.logger` 记录宿主诊断，故命名 `ctx.logs`） */
     logs: LoggerService;
   }
   interface Events {
@@ -1295,6 +1314,7 @@ declare module '@deepseek-ai/cordis' {
     'bot/session-reset'(sessionId: string): void;
     'bot/before-shutdown'(): Promise<void>;
     'llm/usage'(usage: LlmUsage): void;
+    'llm/attempt'(attempt: { modelUid: string; sessionId?: string; callerId?: string; botId?: string; success: boolean; latencyMs: number; ttftMs?: number }): void;
     'plugin/reloaded'(file: string): void;
     /** 统一日志出口：webui 订阅后推入日志流，插件日志因此可在网页按插件过滤 */
     'log/entry'(entry: { level: LogLevel; plugin: string; message: string; ts: number }): void;
@@ -1347,10 +1367,14 @@ declare module '@deepseek-ai/cordis' {
 
 
 
-declare module '@deepseek-ai/cordis' {
+declare module './host/context.ts' {
   interface Context {
     /** v2 认知 DAG 账本（M1 提供）。 */
     cognitive: CognitiveLedger;
+    /** 常驻会话能力。平台与多媒体只需要此边界，不消费事实库和检索器。 */
+    sessionAccess: Pick<CognitiveLedger, 'personas' | 'privacy' | 'longTermMode'>;
+    /** 由可选的长期记忆提供者独立装配。 */
+    longTermMemory: import('./ledger/contracts.ts').LongTermMemoryService;
     /** 入站统一入口，适配器只经此服务发起回合。 */
     ingress: TurnIngress;
     /** v2 统一接入枢纽（M1 提供）。 */
@@ -1360,6 +1384,7 @@ declare module '@deepseek-ai/cordis' {
     /** v2 4 段式工作记忆装配器（M2 提供）。 */
     workingMemory: WorkingMemoryAssembler;
     recentHistory: RecentHistoryService;
+    embeddingBackfill?: import('./ledger/embedding-backfill.ts').EmbeddingBackfill;
     /** v2 本地四路自动召回（M2 提供）。 */
     recall: RecallService;
     /** v2 单一云端 Distiller（M2 提供）。 */
@@ -1419,8 +1444,6 @@ export type SchemaField = SchemaFieldCommon & (
       options: string[];
       labels?: string[];
       default?: string;
-      /** Default for a missing field in an existing saved config. */
-      legacyDefault?: string;
     }
   | {
       type: 'model';

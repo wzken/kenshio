@@ -82,24 +82,19 @@ describe('persona/scope schema selectors', () => {
     expect(second.scopes).toEqual(['qq:group:1']);
   });
 
-  it('normalizes selector values on the server plugin-config save path', async () => {
+  it('rejects invalid selector values without replacing the saved plugin configuration', async () => {
     const manager = makeManager();
-    await manager.savePluginConfig('selector-demo', {
+    const valid = {
       personaId: 'p'.repeat(128),
       scopeKey: 'qq:group:100',
       scopes: ['qq:group:100', 'qq:private:u1'],
-    });
-    expect(manager.listDetailed().find((item) => item.id === 'selector-demo')?.config).toEqual({
-      personaId: 'p'.repeat(128),
-      scopeKey: 'qq:group:100',
-      scopes: ['qq:group:100', 'qq:private:u1'],
-    });
+    };
+    await manager.savePluginConfig('selector-demo', valid);
+    expect(manager.listDetailed().find((item) => item.id === 'selector-demo')?.config).toEqual(valid);
 
-    await manager.savePluginConfig('selector-demo', {
-      personaId: 'p'.repeat(129),
-      scopeKey: ['qq:group:100'],
-      scopes: ['qq:group:100', 1],
-    });
-    expect(manager.listDetailed().find((item) => item.id === 'selector-demo')?.config).toEqual({});
+    for (const invalid of [{ personaId: 'p'.repeat(129) }, { scopeKey: ['qq:group:100'] }, { scopes: ['qq:group:100', 1] }]) {
+      await expect(manager.savePluginConfig('selector-demo', invalid)).rejects.toThrow(/Schema/);
+      expect(manager.listDetailed().find((item) => item.id === 'selector-demo')?.config).toEqual(valid);
+    }
   });
 });

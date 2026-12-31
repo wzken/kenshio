@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  scopeKeyOfEvent,
+  workspaceDirOf,
   isIpLiteral,
   isPrivateAddress,
   parseScopeKey,
@@ -9,7 +11,6 @@ import {
   type Context,
   type UnifiedMessageEvent,
 } from '#kenshio/sdk';
-import { scopeKeyOfEvent, workspaceDirOf } from '../ext-workspace.ts';
 import { pagedRequestCount, reqId, toInt32, toNum, type Dialect } from './defs.ts';
 
 // ---------------------------------------------------------------------------
@@ -247,28 +248,25 @@ export function createParamBuilder(
   onDialectReset: (reset: () => void) => void,
   options: { dataDir?: string; resolveHosts?: HostAddressResolver } = {},
 ) {
-  let cachedDialect: Dialect | undefined;
+  const dialects = new Map<string, Dialect>();
   const dataDir = options.dataDir ?? 'data';
   const resolveHosts = options.resolveHosts ?? resolveHostAddresses;
 
-  const detectDialect = async (): Promise<Dialect> => {
+  const detectDialect = async (adapterId?: string): Promise<Dialect> => {
+    if (!adapterId) return 'unknown';
+    const cachedDialect = dialects.get(adapterId);
     if (cachedDialect) return cachedDialect;
     try {
       const platform = ctx.get('platform');
-      const adapterId = platform?.listAdapters().find((item) => item.network === 'qq')?.id;
-      if (!platform || !adapterId) throw new Error('QQ 平台适配器未注册，无法探测协议端方言');
+      if (!platform) return 'unknown';
       const info = (await platform.callRawAction(adapterId, 'get_version_info', {})) as
         | Record<string, unknown>
         | undefined;
       if (info && typeof info === 'object') {
         const appName = String(info.app_name ?? info.appName ?? '').toLowerCase();
-        if (appName.includes('napcat')) cachedDialect = 'napcat';
-        else if (appName.includes('snowluma') || appName.includes('llonebot') || appName.includes('lucky')) {
-          cachedDialect = 'snowluma';
-        } else {
-          cachedDialect = 'unknown';
-        }
-        return cachedDialect;
+        const dialect = appName.includes('napcat') ? 'napcat' : /snowluma|llonebot|lucky/.test(appName) ? 'snowluma' : 'unknown';
+        dialects.set(adapterId, dialect);
+        return dialect;
       }
     } catch {
       // 未连接/不支持的实现：保持 unknown，由字段形状决定
@@ -288,7 +286,7 @@ export function createParamBuilder(
     const media = () => assertControlledMedia(reqId(args.file, 'file'), workspace, resolveHosts);
 
     if (action === 'get_group_msg_history') {
-      const dialect = await detectDialect();
+      const dialect = await detectDialect(event?.platform);
       const params: Record<string, unknown> = {
         group_id: groupId(),
         count: pagedRequestCount(args),
@@ -310,7 +308,7 @@ export function createParamBuilder(
     }
 
     if (action === 'get_friend_msg_history') {
-      const dialect = await detectDialect();
+      const dialect = await detectDialect(event?.platform);
       const params: Record<string, unknown> = {
         user_id: reqId(
           args.user_id ?? (event?.chatType === 'private' ? event.senderId : undefined),
@@ -525,7 +523,7 @@ export function createParamBuilder(
   };
 
   onDialectReset(() => {
-    cachedDialect = undefined;
+    dialects.clear();
   });
   return buildParams;
 }

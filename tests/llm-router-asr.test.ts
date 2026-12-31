@@ -94,6 +94,20 @@ describe('llm-router ASR transcribe', () => {
     expect(file.size).toBe(WAV_BYTES.byteLength);
   });
 
+  it('skips disabled ASR candidates before sending the audio, including explicit choices', async () => {
+    const seen: FormDataEntryValue[] = [];
+    const ctx = await createRouter(asrEndpoints({
+      roles: { asr: { primary: 'local/primary', fallback: 'local/backup' } },
+      overrides: { 'local/primary': { enabled: false }, 'local/explicit': { enabled: false } },
+    }), { fetchImpl: async (_url, init) => {
+      seen.push((init?.body as FormData).get('model')!);
+      return jsonResponse({ text: '备用已转写' });
+    } });
+    const result = await ctx.llm.transcribe({ audio: WAV_BYTES, mimeType: 'audio/wav', model: 'local/explicit' });
+    expect(result.model).toBe('local/backup');
+    expect(seen).toEqual(['backup']);
+  });
+
   it('throws a distinguishable AsrNotConfiguredError when roles.asr is absent (no chat fallback)', async () => {
     const ctx = await createRouter(
       {

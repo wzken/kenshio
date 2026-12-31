@@ -5,7 +5,7 @@ import { createPersonaStore } from '../../src/ledger/personas.ts';
 import { createWorkingMemoryAssembler } from '../../src/ledger/working-memory.ts';
 import { createRecentHistoryService } from '../../src/ledger/recent-history.ts';
 import { forall } from '../helpers/property.ts';
-import { insertCoreBlock, openLedgerDb, seedAtom } from './ledger-test-utils.ts';
+import { insertCoreBlock, openLedgerDb, readOnlyContext, seedAtom } from './ledger-test-utils.ts';
 
 /**
  * WM-01 / WM-02：4 段式 WorkingMemoryAssembler 与群聊现场感/预算边界。
@@ -36,7 +36,7 @@ function makeTool(name: string, resident = true): ToolSpec {
 }
 
 function createAssembler(db: Database, options: Omit<WorkingMemoryOptions, 'recentHistory'> = {}) {
-  return createWorkingMemoryAssembler(db, { ...options, recentHistory: createRecentHistoryService(db, options) });
+  return createWorkingMemoryAssembler(db, { ...options, getLongTerm: readOnlyContext(db), recentHistory: createRecentHistoryService(db, options) });
 }
 
 function baseSetup(): { db: Database; assembler: ReturnType<typeof createWorkingMemoryAssembler> } {
@@ -85,6 +85,21 @@ describe('WM-01 4 段式工作记忆', () => {
     cleanups.push(() => created.db.close());
     return created;
   }
+
+  it('缺少长期提供者或完整模式缺失写接口时，不从会话库自行读取核心块或角色经历', () => {
+    const { db, assembler } = setup();
+    createPersonaStore(db).addSelfMemory('persona-1', { content: '我喜欢水彩画' });
+    const input = { personaId: 'persona-1', tools: [], scopeKey: viewer.scopeKey, viewer, current: currentInput(1) };
+    const visible = assembler.assemble(input);
+    expect(visible.stablePrefix).toContain('先排序的核心块');
+    expect(visible.segments[2]!.text).toContain('我喜欢水彩画');
+    for (const getLongTerm of [undefined, () => ({ mode: 'full' as const, context: readOnlyContext(db)().context })]) {
+      const frame = createWorkingMemoryAssembler(db, { recentHistory: createRecentHistoryService(db), getLongTerm }).assemble(input);
+      expect(frame.stablePrefix).toContain('栞汐');
+      expect(frame.stablePrefix).not.toContain('先排序的核心块');
+      expect(frame.segments[2]!.text).not.toContain('我喜欢水彩画');
+    }
+  });
 
   it('WM-01: 段序固定为 1→2→3→4，Segment 3 绝不插入前序前缀', () => {
     const { db, assembler } = setup();
@@ -245,6 +260,7 @@ describe('WM-01 4 段式工作记忆', () => {
     };
     const original = assembler.assemble(input);
     const custom = createWorkingMemoryAssembler(db, {
+      getLongTerm: readOnlyContext(db),
       recentHistory: {
         maxObserve: 10,
         buildWindow: () => ({
@@ -596,7 +612,7 @@ describe('WM-03 KV-Cache 稳定前缀与 S1/S2 分离', () => {
     expect(flatten.segment1.text).toContain('parameters:');
   });
 
-  it('WM-03: memeDigest 与 contextSlots 只进 S3，绝不进 S1', () => {
+  it('WM-03: 能力提示与 contextSlots 只进 S3，绝不进 S1', () => {
     const { db, assembler } = setup();
     const currentSeq = seedAtom(db, { id: 'current', content: 'CURRENT', createdAt: NOW });
     const frame = assembler.assemble({
@@ -606,7 +622,7 @@ describe('WM-03 KV-Cache 稳定前缀与 S1/S2 分离', () => {
       viewer,
       current: currentInput(currentSeq),
       autoMemory: '### knowledge_base\nKNOWLEDGE_SLOT',
-      memeDigest: { total: 12, topTags: ['猫猫', '无语'] },
+      capabilityHints: ['表情包：当前可用 12 张，常见标签：猫猫、无语'],
     });
 
     expect(frame.segment1.text).not.toContain('表情包');

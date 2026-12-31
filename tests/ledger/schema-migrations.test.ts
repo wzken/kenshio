@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { LEDGER_DDL, initLedgerSchema } from '../../src/ledger/schema.ts';
+import { assertLedgerLayout, LEDGER_DDL, initLedgerSchema } from '../../src/ledger/schema.ts';
 import { createPersonaStore } from '../../src/ledger/personas.ts';
 
 const mediaDdl = LEDGER_DDL.find((statement) => statement.includes('CREATE TABLE IF NOT EXISTS media_assets'))!;
@@ -12,23 +12,90 @@ describe('ledger schema initialization', () => {
 
   afterEach(() => db?.close());
 
+  function rejectWithoutChanges(reason: RegExp) {
+    const before = db.serialize();
+    expect(() => assertLedgerLayout(db)).toThrow(reason);
+    expect(() => initLedgerSchema(db)).toThrow(reason);
+    expect(db.serialize().equals(before)).toBe(true);
+  }
+
+  function createWithReplacement(current: string, replacement: string) {
+    db = new Database(':memory:');
+    for (const ddl of LEDGER_DDL) db.exec(ddl === current ? replacement : ddl);
+    db.exec("INSERT INTO ledger_meta VALUES ('schema_version', '9', 1)");
+  }
+
+  it('compares named columns independent of position and punctuation whitespace', () => {
+    const personas = LEDGER_DDL.find((ddl) => ddl.includes('CREATE TABLE IF NOT EXISTS personas'))!;
+    const alternate = personas.replace(",\n    preferences_json TEXT NOT NULL DEFAULT '{}'", '')
+      .replace('revision INTEGER', "preferences_json TEXT NOT NULL DEFAULT '{}' , revision INTEGER");
+    expect(alternate).not.toBe(personas);
+    createWithReplacement(personas, alternate);
+    expect(assertLedgerLayout(db)).toBe('current');
+  });
+
+  it('does not reorder composite keys or normalize whitespace inside literals', () => {
+    createWithReplacement(mediaDdl, mediaDdl.replace('UNIQUE (sha256, scope_key)', 'UNIQUE (scope_key, sha256)'));
+    rejectWithoutChanges(/media_assets/);
+    db.close();
+    createWithReplacement(mediaDdl, mediaDdl.replace("'image'", "'image '"));
+    rejectWithoutChanges(/media_assets/);
+  });
+
+  it('accepts storage tables before creation and unrelated objects on a read-only reopen', () => {
+    db = new Database(':memory:');
+    db.exec('CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE unrelated(id INTEGER)');
+    expect(assertLedgerLayout(db)).toBe('empty');
+    initLedgerSchema(db, 1);
+    db.exec('CREATE UNIQUE INDEX external_key ON unrelated(id)');
+    db.pragma('query_only = ON');
+    const before = db.serialize();
+    expect(assertLedgerLayout(db)).toBe('current');
+    initLedgerSchema(db, 2);
+    expect(db.serialize().equals(before)).toBe(true);
+    expect(db.prepare('SELECT * FROM meta').all()).toEqual([]);
+  });
+
+  it.each([
+    'DROP TABLE ledger_meta',
+    "DELETE FROM ledger_meta WHERE key = 'schema_version'",
+    "UPDATE ledger_meta SET value = '8'",
+    "UPDATE ledger_meta SET value = '10'",
+    "UPDATE ledger_meta SET value = '09'",
+    "UPDATE ledger_meta SET value = 'bad'",
+    'ALTER TABLE personas DROP COLUMN preferences_json',
+    'DROP TABLE fts_atoms',
+    'DROP INDEX idx_atoms_scope_persona',
+    'DROP INDEX uq_core_blocks_partition; CREATE INDEX uq_core_blocks_partition ON core_blocks(key)',
+    'DROP TRIGGER trg_atoms_append_only',
+    'CREATE UNIQUE INDEX uq_atoms_adapter_message ON atoms(adapter_id, message_id)',
+  ])('refuses a non-current ledger without repair: %s', (change) => {
+    db = new Database(':memory:');
+    initLedgerSchema(db);
+    db.exec(change);
+    rejectWithoutChanges(/ledger/i);
+  });
+
   it.each([
     mediaDdl.replace('UNIQUE (sha256, scope_key)', 'UNIQUE (sha256)'),
     mediaDdl.replace("'image', 'audio', 'video', 'file'", "'image', 'audio', 'video'"),
     mediaDdl.replace("'ephemeral', 'meme', 'pinned', 'file'", "'ephemeral', 'meme', 'pinned'"),
     mediaDdl.replace('    is_meme INTEGER,\n', ''),
-  ])('recreates incompatible media tables from the current DDL', (ddl) => {
-    db = new Database(':memory:');
-    db.exec(ddl);
+  ])('rejects incompatible media constraints and preserves FTS', (ddl) => {
+    createWithReplacement(mediaDdl, ddl);
     db.prepare(`INSERT INTO media_assets (
       seq, sha256, ext, mime, bytes, role, scope_key, visibility, review_status, created_at
     ) VALUES (41, 'old', 'png', 'image/png', 1, 'pinned', 'qq:group:1', 'group_shared', 'approved', 1)`).run();
-    db.exec("CREATE VIRTUAL TABLE fts_media USING fts5(content_seg, tokenize = 'unicode61')");
     db.prepare('INSERT INTO fts_media(rowid, content_seg) VALUES (41, ?)').run('old caption');
 
+    rejectWithoutChanges(/media_assets/);
+    expect(db.prepare('SELECT sha256 FROM media_assets').pluck().get()).toBe('old');
+    expect(db.prepare('SELECT content_seg FROM fts_media').pluck().get()).toBe('old caption');
+  });
+
+  it('creates current scoped media uniqueness and file roles', () => {
+    db = new Database(':memory:');
     initLedgerSchema(db);
-    expect(db.prepare('SELECT * FROM media_assets').all()).toEqual([]);
-    expect(db.prepare('SELECT * FROM fts_media').all()).toEqual([]);
     const insert = db.prepare(`INSERT INTO media_assets (
       sha256, ext, mime, kind, bytes, role, scope_key, visibility, review_status, created_at
     ) VALUES ('new', 'txt', 'text/plain', 'file', 1, 'file', ?, 'private', 'pending', 2)`);
@@ -40,51 +107,58 @@ describe('ledger schema initialization', () => {
     expect(db.pragma('integrity_check', { simple: true })).toBe('ok');
   });
 
-  it('recreates media with an incompatible additional uniqueness constraint', () => {
+  it('rejects media with an incompatible additional uniqueness constraint', () => {
     db = new Database(':memory:');
-    db.exec(mediaDdl);
-    db.exec('CREATE UNIQUE INDEX old_sha_unique ON media_assets(sha256)');
     initLedgerSchema(db);
-    expect(db.prepare("SELECT name FROM sqlite_master WHERE name = 'old_sha_unique'").get()).toBeUndefined();
+    db.exec('CREATE UNIQUE INDEX old_sha_unique ON media_assets(sha256)');
+    rejectWithoutChanges(/old_sha_unique/);
   });
 
   it.each(["'running', ", "'aborted', ", "'interrupted', "])(
-    'recreates incompatible trace constraints missing %s', (missing) => {
-      db = new Database(':memory:');
-      db.exec(traceDdl.replace(missing, ''));
+    'rejects incompatible trace constraints missing %s', (missing) => {
+      createWithReplacement(traceDdl, traceDdl.replace(missing, ''));
       db.prepare(`INSERT INTO turn_traces (
         id, impulse_id, scope_key, route, impulse_json, outcome, started_at, finished_at
       ) VALUES ('old', 'impulse', 'qq:group:1', 'chat', '{}', 'committed', 1, 2)`).run();
-      initLedgerSchema(db);
-      expect(db.prepare('SELECT * FROM turn_traces').all()).toEqual([]);
-      const insert = db.prepare(`INSERT INTO turn_traces (
-        id, impulse_id, scope_key, route, impulse_json, outcome, started_at, finished_at
-      ) VALUES (?, 'impulse', 'qq:group:1', 'chat', '{}', ?, 1, 2)`);
-      insert.run('aborted', 'aborted');
-      insert.run('interrupted', 'interrupted');
-      expect(() => insert.run('invalid', 'unknown')).toThrow(/CHECK/);
-      initLedgerSchema(db);
-      expect(db.prepare('SELECT COUNT(*) AS count FROM turn_traces').get()).toEqual({ count: 2 });
+      rejectWithoutChanges(/turn_traces/);
+      expect(db.prepare('SELECT id FROM turn_traces').pluck().get()).toBe('old');
     },
   );
+
+  it('creates the current trace outcomes and rejects unknown ones', () => {
+    db = new Database(':memory:');
+    initLedgerSchema(db);
+    const insert = db.prepare(`INSERT INTO turn_traces (
+      id, impulse_id, scope_key, route, impulse_json, outcome, started_at, finished_at
+    ) VALUES (?, 'impulse', 'qq:group:1', 'chat', '{}', ?, 1, 2)`);
+    insert.run('aborted', 'aborted');
+    insert.run('interrupted', 'interrupted');
+    expect(() => insert.run('invalid', 'unknown')).toThrow(/CHECK/);
+    initLedgerSchema(db);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM turn_traces').get()).toEqual({ count: 2 });
+  });
 
   it.each([
     feedbackDdl.replace("'ignored', 'hushed'", "'ignored'"),
     feedbackDdl.replace("    action_tier TEXT NOT NULL DEFAULT 'text'\n      CHECK (action_tier IN ('react', 'meme', 'short_text', 'full_text', 'text')),\n", ''),
-  ])('recreates incompatible feedback tables', (ddl) => {
-    db = new Database(':memory:');
-    db.exec(ddl);
+  ])('rejects incompatible feedback tables', (ddl) => {
+    createWithReplacement(feedbackDdl, ddl);
     db.prepare(`INSERT INTO proactive_feedback (impulse_id, scope_key, status, delivered_at)
       VALUES ('old', 'qq:group:1', 'replied', 1)`).run();
+    rejectWithoutChanges(/proactive_feedback/);
+    expect(db.prepare('SELECT impulse_id FROM proactive_feedback').pluck().get()).toBe('old');
+  });
+
+  it('creates the current feedback statuses and action tiers', () => {
+    db = new Database(':memory:');
     initLedgerSchema(db);
-    expect(db.prepare('SELECT * FROM proactive_feedback').all()).toEqual([]);
     db.prepare(`INSERT INTO proactive_feedback (impulse_id, scope_key, status, action_tier, delivered_at)
       VALUES ('new', 'qq:group:1', 'hushed', 'short_text', 2)`).run();
     initLedgerSchema(db);
     expect(db.prepare('SELECT impulse_id FROM proactive_feedback').all()).toEqual([{ impulse_id: 'new' }]);
   });
 
-  it('adds persona capability columns to an existing database without data loss and is idempotent', () => {
+  it('does not add missing capability columns to an unversioned persona database', () => {
     db = new Database(':memory:');
     db.exec(`
       CREATE TABLE personas (
@@ -102,9 +176,16 @@ describe('ledger schema initialization', () => {
        VALUES ('legacy', '旧人格', '保留正文', '[{"role":"user","content":"在吗"}]', 7, 1, 2)`,
     ).run();
 
-    initLedgerSchema(db);
-    initLedgerSchema(db);
+    rejectWithoutChanges(/ledger_meta/);
+    expect(db.prepare('SELECT body FROM personas').pluck().get()).toBe('保留正文');
+  });
 
+  it('creates the current persona capability defaults and constraints', () => {
+    db = new Database(':memory:');
+    initLedgerSchema(db);
+    db.exec(`INSERT INTO personas (id, name, body, begin_dialogs, revision, created_at, updated_at)
+      VALUES ('legacy', '旧人格', '保留正文', '[{"role":"user","content":"在吗"}]', 7, 1, 2)`);
+    initLedgerSchema(db);
     const columns = db.prepare('PRAGMA table_info(personas)').all() as Array<{
       name: string;
       dflt_value: string | null;
@@ -128,7 +209,7 @@ describe('ledger schema initialization', () => {
       selectedTools: [],
       errorReply: '',
       memoryMode: 'shared',
-      isDefault: true,
+      isDefault: false,
       revision: 7,
       createdAt: 1,
       updatedAt: 2,
@@ -137,16 +218,25 @@ describe('ledger schema initialization', () => {
       .toThrow(/CHECK/);
   });
 
-  it('backfills kenshio as the global default without overwriting later user selections', () => {
+  it('does not add or backfill a missing default persona flag', () => {
     db = new Database(':memory:');
     const personaDdl = LEDGER_DDL.find((statement) => statement.includes('CREATE TABLE IF NOT EXISTS personas'))!;
     db.exec(personaDdl.replace(/^    is_default.*\n/m, ''));
     db.exec(`INSERT INTO personas (id, name, body, created_at, updated_at) VALUES
       ('older', 'Older', 'older body', 1, 1), ('kenshio', 'Kenshio', 'kenshio body', 2, 2)`);
 
+    rejectWithoutChanges(/ledger_meta/);
+  });
+
+  it('does not select a default at initialization or overwrite user selections', () => {
+    db = new Database(':memory:');
     initLedgerSchema(db);
+    db.exec(`INSERT INTO personas (id, name, body, created_at, updated_at) VALUES
+      ('older', 'Older', 'older body', 1, 1), ('kenshio', 'Kenshio', 'kenshio body', 2, 2)`);
+    initLedgerSchema(db);
+    expect(db.prepare('SELECT sum(is_default) FROM personas').pluck().get()).toBe(0);
     const store = createPersonaStore(db);
-    expect(store.getDefault()?.id).toBe('kenshio');
+    store.setDefault('kenshio');
     expect(() => db.prepare("UPDATE personas SET is_default = 1 WHERE id = 'older'").run()).toThrow(/UNIQUE/);
     store.setDefault('older');
     initLedgerSchema(db);
@@ -154,7 +244,7 @@ describe('ledger schema initialization', () => {
     expect(store.get('kenshio')).toMatchObject({ body: 'kenshio body', isDefault: false });
   });
 
-  it('preserves existing atom and core-block rows while creating independent brain partitions', () => {
+  it('refuses unpartitioned atoms and core blocks without rebuilding them', () => {
     db = new Database(':memory:');
     const atomDdl = LEDGER_DDL.find((statement) => statement.includes('CREATE TABLE IF NOT EXISTS atoms'))!;
     const coreDdl = LEDGER_DDL.find((statement) => statement.includes('CREATE TABLE IF NOT EXISTS core_blocks'))!;
@@ -165,9 +255,17 @@ describe('ledger schema initialization', () => {
     db.prepare(`INSERT INTO core_blocks(scope_key, key, visibility, label, content, revision, updated_at)
       VALUES ('qq:group:1', 'profile', 'group_shared', 'original label', 'original block', 8, 9)`).run();
 
-    initLedgerSchema(db);
-    initLedgerSchema(db);
+    rejectWithoutChanges(/ledger_meta/);
+  });
 
+  it('creates independent brain partitions with immutable atom identity', () => {
+    db = new Database(':memory:');
+    initLedgerSchema(db);
+    db.prepare(`INSERT INTO atoms(id, kind, scope_key, visibility, content, created_at)
+      VALUES ('original', 'utterance', 'qq:group:1', 'group_shared', 'original content', 1)`).run();
+    db.prepare(`INSERT INTO core_blocks(scope_key, key, visibility, label, content, revision, updated_at)
+      VALUES ('qq:group:1', 'profile', 'group_shared', 'original label', 'original block', 8, 9)`).run();
+    initLedgerSchema(db);
     expect(db.prepare('SELECT id, content, persona_id FROM atoms').all()).toEqual([
       { id: 'original', content: 'original content', persona_id: null },
     ]);

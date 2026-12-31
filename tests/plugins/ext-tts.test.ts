@@ -110,6 +110,7 @@ async function createTtsEnv(config: Record<string, unknown> = {}) {
     { name: extTts.name, inject: extTts.inject, apply: extTts.apply },
     fillSchemaDefaults(extTts.schema, {
       enabled: true,
+      mode: 'auto',
       baseUrl: 'https://8.8.8.8',
       apiKey: 'sk-test-secret-12345',
       ...config,
@@ -123,8 +124,9 @@ async function runAfterLlm(
   ctx: Context,
   reply: ReplyContent,
   event = makeEvent(),
+  options: Partial<PipelineRequest> = {},
 ): Promise<ReplyContent | null | void> {
-  const req = makePipelineRequest(event);
+  const req = { ...makePipelineRequest(event), ...options };
   const callbacks = ctx.events.dispatch('serial', ['bot/after-llm', req, reply, undefined]);
   let current: ReplyContent | null | void = reply;
   for (const callback of callbacks) {
@@ -180,9 +182,79 @@ async function getReferenceSample(env: Awaited<ReturnType<typeof createTtsEnv>>,
 }
 
 describe('ext-tts outbound speech', () => {
-  it('sets on-demand mode for a fresh install and preserves the automatic mode for existing configs', () => {
+  it.each(['auto', 'tool'])('chooses explicit > platform session > active persona > global in %s mode', async (mode) => {
+    const h = await createLiveHarness();
+    mockWebui(h.ctx);
+    const dataDir = path.join(h.root, 'data');
+    const store = extTts.createVoiceStore(dataDir);
+    const add = (voiceId: string) => store.create({ name: voiceId, voiceId, provider: 'openai_compatible',
+      promptText: '', promptLang: 'zh', textLang: 'zh' });
+    const session = add('session');
+    const persona = add('persona');
+    const inputs: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      inputs.push(JSON.parse(String(init.body)).voice);
+      return fakeAudioResponse(Uint8Array.from([1, 2]));
+    }));
+    try {
+      h.ctx.cognitive.personas.create({ id: 'reader', name: 'reader', body: 'reader', preferences: { voiceProfileId: persona.id } });
+      h.ctx.cognitive.personas.create({ id: 'plain', name: 'plain', body: 'plain' });
+      h.ctx.pipeline.registerTurnRule({ id: 'choose-reader', resolve: ({ event }) => ({ personaId: event.senderId === 'u3' ? 'plain' : 'reader' }) });
+      await h.ctx.plugin(extTts, { enabled: true, mode, voice: 'global', baseUrl: 'https://8.8.8.8', __dataDir: dataDir,
+        sessionVoices: { 'qq:private:u1': session.id, 'telegram:private:u2': session.id } });
+      const speak = async (uid: string, voice?: string) => {
+        if (mode === 'tool') h.llm.controller.toolCallsQueue.push([{ id: `speech-${uid}`, name: 'tts_speak', args: { text: '朗读', voice } }]);
+        await h.send(privateEvent({ senderId: uid, sessionId: `private:${uid}`, text: '用语音回复' }));
+      };
+      for (const uid of ['u1', 'u2', 'u3']) await speak(uid);
+      if (mode === 'tool') await speak('u1', 'explicit');
+      expect(inputs).toEqual(mode === 'tool' ? ['session', 'persona', 'global', 'explicit'] : ['session', 'persona', 'global']);
+      store.delete(session.id);
+      await speak('u1');
+      const fallback = h.delivered.at(-1)?.content;
+      expect(fallback).not.toHaveProperty('records');
+      expect(typeof fallback === 'string' ? fallback : fallback?.text).toBeTruthy();
+      expect(inputs).toHaveLength(mode === 'tool' ? 4 : 3);
+    } finally { await h.close(); }
+  });
+
+  it('respects tool ceilings, cancellation and unload without writing delayed automatic audio', async () => {
+    const env = await createTtsEnv({ mode: 'auto', dualOutput: false });
+    const controller = new AbortController();
+    const fetchMock = vi.fn(async (_url: string, init: RequestInit) => {
+      if (!controller.signal.aborted) controller.abort();
+      else await env.pluginScope.dispose();
+      expect(init.signal?.aborted).toBe(true);
+      return fakeAudioResponse(Uint8Array.from([1, 2]));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const event = makeEvent();
+    expect(await runAfterLlm(env.ctx, '原文', event, { decision: { allowedTools: [], decidedBy: {} } })).toBe('原文');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await runAfterLlm(env.ctx, '原文', event, { signal: controller.signal })).toBe('原文');
+    expect(await runAfterLlm(env.ctx, '原文', event)).toBe('原文');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fs.readdirSync(path.join(env.dataDir, 'cache', 'ext-tts'))).toEqual([]);
+  });
+
+  it('refuses linked cache ancestors without creating files outside dataDir', async () => {
+    const dataDir = makeDataDir();
+    const outside = makeDataDir();
+    fs.symlinkSync(outside, path.join(dataDir, 'cache'), 'dir');
+    const ctx = new Context();
+    ctx.provide('pipeline', {} as never);
+    mockWebui(ctx);
+    const scope = await ctx.plugin(extTts, { __dataDir: dataDir, enabled: true, baseUrl: 'https://8.8.8.8', mode: 'auto' });
+    vi.stubGlobal('fetch', vi.fn(async () => fakeAudioResponse(Uint8Array.from([1, 2]))));
+    try {
+      expect(await runAfterLlm(ctx, '原文')).toBe('原文');
+      expect(fs.readdirSync(outside)).toEqual([]);
+    } finally { await scope.dispose(); }
+  });
+
+  it('requires explicit opt-in to automatic speech for every config', () => {
     expect(fillSchemaDefaults(extTts.schema, undefined).mode).toBe('tool');
-    expect(fillSchemaDefaults(extTts.schema, { enabled: true }).mode).toBe('auto');
+    expect(fillSchemaDefaults(extTts.schema, { enabled: true }).mode).toBe('tool');
     expect(fillSchemaDefaults(extTts.schema, { enabled: true, mode: 'tool' }).mode).toBe('tool');
     expect(fillSchemaDefaults(extTts.schema, { enabled: true, mode: 'auto' }).mode).toBe('auto');
   });
@@ -486,10 +558,13 @@ describe('ext-tts outbound speech', () => {
     fs.mkdirSync(cache, { recursive: true });
     const stale = path.join(cache, '11111111-1111-4111-8111-111111111111.mp3');
     const fresh = path.join(cache, '22222222-2222-4222-8222-222222222222.mp3');
+    const unrelated = path.join(cache, 'other.mp3');
+    fs.writeFileSync(unrelated, 'unrelated');
     fs.writeFileSync(stale, 'old');
     fs.writeFileSync(fresh, 'new');
     const old = new Date(Date.now() - 2 * 60 * 60_000);
     fs.utimesSync(stale, old, old);
+    fs.utimesSync(unrelated, old, old);
 
     const ctx = new Context();
     ctx.provide('pipeline', {} as never);
@@ -505,6 +580,7 @@ describe('ext-tts outbound speech', () => {
     );
     expect(fs.existsSync(stale)).toBe(false);
     expect(fs.existsSync(fresh)).toBe(true);
+    expect(fs.existsSync(unrelated)).toBe(true);
     await scope.dispose();
   });
 });
@@ -815,10 +891,11 @@ describe('ext-webchat ext-tts playback boundary', () => {
       targetId: 'u-1',
     }, { text: 'voice reply', records: [audioPath] });
 
-    const sessions = routes.get('GET /sessions')!({}) as {
-      sessions: Array<{ messages: Array<{ audios?: string[] }> }>;
+    const page = routes.get('GET /sessions/:id/messages')!({ params: { id: 'private:u-1' } }) as {
+      messages: Array<{ audios?: string[]; cursor: number }>;
     };
-    const audioUrl = sessions.sessions[0]!.messages[0]!.audios![0]!;
+    const audioUrl = page.messages[0]!.audios![0]!;
+    const cursor = String(page.messages[0]!.cursor);
     expect(audioUrl).toContain('/api/ext/ext-webchat/audio?');
     expect(audioUrl).not.toContain(dataDir);
 
@@ -830,7 +907,7 @@ describe('ext-webchat ext-tts playback boundary', () => {
       end(chunk?: Uint8Array) { if (chunk) this.chunks.push(chunk); },
     };
     routes.get('GET /audio')!({
-      query: { sessionId: 'private:u-1', name: audioName },
+      query: { sessionId: 'private:u-1', name: audioName, cursor },
     }, response);
     expect(response.status).toBe(200);
     expect(response.headers['Content-Type']).toBe('audio/mpeg');
@@ -838,7 +915,7 @@ describe('ext-webchat ext-tts playback boundary', () => {
 
     const denied = { ...response, status: 0, chunks: [] as Uint8Array[] };
     routes.get('GET /audio')!({
-      query: { sessionId: 'private:u-1', name: '../secret.mp3' },
+      query: { sessionId: 'private:u-1', name: '../secret.mp3', cursor },
     }, denied);
     expect(denied.status).toBe(404);
     await scope.dispose();

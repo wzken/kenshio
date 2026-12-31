@@ -1,19 +1,16 @@
+import { personaHarness } from './persona-harness.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  Context,
   type ApprovalRequest,
   type ToolCallContext,
   type ToolSpec,
   type UnifiedMessageEvent,
 } from '../../src/contracts.ts';
-import * as pipelinePlugin from '../../src/engine/pipeline.ts';
 import * as evolvePlugin from '../../plugins/ext-persona-evolve/index.ts';
 import { BLOCK_START, readBlock } from '../../plugins/ext-persona-evolve/block.ts';
-import { createPersonaStore } from '../../src/ledger/personas.ts';
-import { openLedgerDb } from '../ledger/ledger-test-utils.ts';
 
 function event(): UnifiedMessageEvent {
   return {
@@ -52,19 +49,9 @@ describe('PLUGIN-02 persona-evolve 接入 SQLite PersonaStore', () => {
   async function setup(approval: 'allowed-once' | 'rejected' = 'allowed-once') {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-m4-evolve-'));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
-    const db = openLedgerDb();
-    cleanups.push(() => {
-      db.close();
+    const { db, personas, ctx } = await personaHarness(dataDir, cleanups, {
+      initial: { id: 'kenshio', name: '栞汐', body: '你是栞汐。\n\n手写规则：不要卖萌。' },
     });
-    const personas = createPersonaStore(db);
-    personas.create({
-      id: 'kenshio',
-      name: '栞汐',
-      body: '你是栞汐。\n\n手写规则：不要卖萌。',
-    });
-    const ctx = new Context();
-    await ctx.plugin(pipelinePlugin, {});
-    ctx.provide('cognitive', { personas } as never);
     const asked: ApprovalRequest[] = [];
     ctx.provide('approval', {
       request: async (request: ApprovalRequest) => {
@@ -80,7 +67,6 @@ describe('PLUGIN-02 persona-evolve 接入 SQLite PersonaStore', () => {
       return original(spec);
     }) as typeof ctx.pipeline.registerTool;
     await ctx.plugin(evolvePlugin, { __dataDir: dataDir });
-    cleanups.push(() => ctx.root.fiber.dispose());
     return { ctx, dataDir, db, personas, tools, asked };
   }
 

@@ -1,6 +1,6 @@
 # 架构底座：目录、权限与契约
 
-> 章节编号沿用 `ARCHITECTURE.md`（§2–§3）。插件契约版本为 `CONTRACT_VERSION = 2`。
+> 章节编号沿用 `ARCHITECTURE.md`（§2–§3）。插件契约版本为 `CONTRACT_VERSION = 3`。
 
 ## 2. 仓库目录与权限边界
 
@@ -134,7 +134,7 @@ Compose 下，Bot 以 UID 1000 运行。Bot 和边车共用 `kenshio-workspaces`
 
 ---
 
-## 3. 插件契约（`#kenshio/sdk`，`CONTRACT_VERSION = 2`）
+## 3. 插件契约（`#kenshio/sdk`，`CONTRACT_VERSION = 3`）
 
 Node 22 通过 `package.json` 的 subpath imports 将 `#kenshio/sdk` 解析到 `src/sdk.ts`。业务插件通过这个入口取用 `Context`、服务与共享类型。`npm run docs:contract` 根据 SDK 导出和服务事件声明生成契约文档。[插件契约速查](../PLUGIN-CONTRACT.md)
 
@@ -169,7 +169,7 @@ Node 22 通过 `package.json` 的 subpath imports 将 `#kenshio/sdk` 解析到 `
 
 ### 3.3 运行期持久化与验证
 
-- `tools/guard` 通过 Cordis `ctx.bail` 收集首个否决。`tools/pre-execute` 的审批仅接受 `allowed-once`。前置链异常、超时和预取消均停止工具执行。`tools/settled` 提供完成、失败、拒绝、超时和取消的终态统计。
+- `tools/guard` 通过 宿主 `ctx.bail` 收集首个否决。`tools/pre-execute` 的审批仅接受 `allowed-once`。前置链异常、超时和预取消均停止工具执行。`tools/settled` 提供完成、失败、拒绝、超时和取消的终态统计。
 - 后台任务和普通回复共享 `effect_outbox`。任务投递独立去重，明确未发送可重试一次。无法确认送达时记录 `delivery_unknown`，在保留期内阻止重复发送。任务投递记录默认保留 30 天，上限为 50,000 条。旧 `job_deliveries` 停止写入，默认保留最近 100 条且最长 24 小时。
 - Cron 通过 `ctx.storage` 管理持久化任务。唤醒时重新校验权限，取消信号跟随所属工具或 Actor 回合。维护恢复切换成功后吊销 WebUI 内存与磁盘会话凭证。
 - 模型库同次读取 `endpoints.json` 和 `model-catalog.json` 生成规范化视图。前者管理来源、角色和手工覆写，后者保存目录探测与模型兼容性缓存。WebUI 视图负责凭证脱敏。

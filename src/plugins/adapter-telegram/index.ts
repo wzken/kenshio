@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -9,6 +8,8 @@ import {
   type TurnStarted,
   type UnifiedMessageEvent,
 } from '../../contracts.ts';
+import { botInstanceRoute } from '../../engine/scope.ts';
+import { scopeHashOf, workspaceDirOf } from '../../shared/workspace.ts';
 import type { ScopedMediaVault } from '../../runtime/media-vault.ts';
 import {
   mapDeliveryContentPaths,
@@ -26,6 +27,8 @@ export const name = 'adapter-telegram';
 export const inject = ['platform', 'ingress', 'pipeline'];
 
 const MAX_ORDINARY_UPDATES = 64;
+// Telegram's getUpdates cursor belongs to the token, not the local instance id.
+const pollingTokens = new WeakMap<Context, Set<string>>();
 
 export const schema: PluginConfigSchema = {
   title: 'Telegram Bot 适配器',
@@ -54,7 +57,9 @@ export const schema: PluginConfigSchema = {
   },
 };
 
-interface TelegramConfig extends Partial<TelegramTransportOptions> {
+export interface TelegramConfig extends Partial<TelegramTransportOptions> {
+  instanceId?: string;
+  onInstanceReady?: (service: TelegramAdapterService) => void;
   enabled?: boolean;
   replyWithQuote?: boolean;
   allowGroups?: boolean;
@@ -76,9 +81,14 @@ interface TelegramStatus {
   lastError: string | null;
 }
 
-declare module '@deepseek-ai/cordis' {
+export interface TelegramAdapterService {
+  status(): TelegramStatus;
+  updateConfig(config: TelegramConfig): void;
+}
+
+declare module '../../host/context.ts' {
   interface Context {
-    telegramAdapter: { status(): TelegramStatus; updateConfig(config: TelegramConfig): void };
+    telegramAdapter: TelegramAdapterService;
   }
 }
 
@@ -139,17 +149,20 @@ export async function testTelegramConnection(saved: Record<string, unknown>, tem
 }
 
 export async function apply(ctx: Context, config: TelegramConfig): Promise<void> {
+  const { adapterId, network } = botInstanceRoute('telegram', config.instanceId);
   const token = config.botToken?.trim() ?? '';
   const enabled = config.enabled === true;
   const status: TelegramStatus = { ...disabledTelegramStatus, enabled, configured: Boolean(token), state: enabled ? 'connecting' : 'disabled' };
   let strategy = strategyConfig({});
-  ctx.provide('telegramAdapter', {
+  const service: TelegramAdapterService = {
     status: () => ({ ...status }),
     updateConfig: (next) => { strategy = strategyConfig(next); },
-  });
+  };
+  if (config.instanceId === undefined) ctx.provide('telegramAdapter', service);
+  else config.onInstanceReady?.(service);
   if (!status.enabled) return;
 
-  const log = pluginLogger(ctx, name);
+  const log = pluginLogger(ctx, `adapter-${adapterId}`);
   const fail = (message: string) => {
     status.state = 'error';
     status.lastError = message;
@@ -163,6 +176,13 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
     return;
   }
 
+  const tokens = pollingTokens.get(ctx.root) ?? new Set<string>();
+  if (tokens.has(token)) {
+    const message = 'Telegram Bot Token 已由其他实例使用';
+    if (config.requireConnection) throw new Error(message);
+    fail(message);
+    return;
+  }
   let transport: TelegramTransport;
   try {
     transport = new TelegramTransport({ ...config, botToken: token, apiBaseUrl: config.apiBaseUrl ?? TELEGRAM_API_BASE_URL });
@@ -172,23 +192,32 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
     return;
   }
 
+  pollingTokens.set(ctx.root, tokens);
+  tokens.add(token);
+  const releaseToken = ctx.effect(() => () => { tokens.delete(token); });
   const { platform, ingress, pipeline } = ctx;
   const encodedToken = encodeURIComponent(token);
   const sanitize = (text: string) => text.replaceAll(token, '[redacted]').replaceAll(encodedToken, '[redacted]');
   const dataDir = path.resolve(config.dataDir ?? 'data');
   const mediaRoot = path.join(dataDir, 'media', 'blobs');
+  const speechRoot = path.join(dataDir, 'cache', 'ext-tts');
   const media = ctx.get('media') as ScopedMediaVault | undefined;
   const sender = createTelegramSender({
     signal: transport.signal,
     get replyWithQuote() { return strategy.replyWithQuote; },
     call: (method, payload, signal) => transport.call(method, payload, signal),
-    mediaRoots(scopeKey) {
-      const hash = createHash('sha256').update(scopeKey).digest('hex').slice(0, 16);
-      return [path.join(dataDir, 'workspaces', hash), mediaRoot].filter((root) => {
+    mediaRoots(scopeKey, kind) {
+      const roots = kind === 'audio' ? [speechRoot] : [workspaceDirOf(dataDir, scopeKey), mediaRoot];
+      return roots.filter((root) => {
         try { return path.relative(root, realpathSync(root)) === ''; } catch { return false; }
       });
     },
-    authorizeMedia(scopeKey, resolvedPath) {
+    authorizeMedia(scopeKey, resolvedPath, kind) {
+      if (kind === 'audio') {
+        const filename = path.relative(speechRoot, resolvedPath);
+        const prefix = `${scopeHashOf(scopeKey)}-`;
+        return filename.startsWith(prefix) && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\.(mp3|opus|wav)$/.test(filename.slice(prefix.length));
+      }
       const relative = path.relative(mediaRoot, resolvedPath);
       if (relative.startsWith('..') || path.isAbsolute(relative)) return true;
       const sha = /^([a-f0-9]{64})\.[a-z0-9]+$/.exec(path.basename(relative))?.[1];
@@ -204,12 +233,13 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
   const reactionKey = (event: UnifiedMessageEvent): string =>
     `${event.sessionId}:${event.messageId ?? ''}`;
   const telegramChatId = (event: UnifiedMessageEvent): number | undefined => {
-    const raw = event.groupId
-      ?? event.sessionId.replace(/^telegram:(?:group|private):/, '');
+    const prefix = `${network}:${event.chatType}:`;
+    const raw = event.groupId ?? (event.sessionId.startsWith(prefix) ? event.sessionId.slice(prefix.length) : '');
     if (!/^-?[1-9]\d*$/.test(raw)) return undefined;
     const id = Number(raw);
     return Number.isSafeInteger(id) ? id : undefined;
   };
+  let unregister: (() => void) | undefined;
   const preAckReactions = new Map<string, { chatId: number; messageId: number; keepOnComplete: boolean }>();
   const setReaction = async (
     chatId: number,
@@ -224,7 +254,7 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
   };
   ctx.on('turn/started', (turn: TurnStarted) => {
     const { event } = turn;
-    if (event.platform !== 'telegram' || !event.messageId) return;
+    if (!unregister || transport.signal.aborted || event.platform !== adapterId || !event.messageId) return;
     const messageId = Number(event.messageId);
     if (!/^[1-9]\d*$/.test(event.messageId) || !Number.isSafeInteger(messageId)) return;
     const chatId = telegramChatId(event);
@@ -239,7 +269,7 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
   });
   ctx.on('turn/completed', (turn: TurnCompleted) => {
     const { event } = turn;
-    if (event.platform !== 'telegram' || !event.messageId) return;
+    if (!unregister || transport.signal.aborted || event.platform !== adapterId || !event.messageId) return;
     const key = reactionKey(event);
     const pending = preAckReactions.get(key);
     if (!pending) return;
@@ -272,7 +302,7 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
               if (!transport.signal.aborted) log.warn('Telegram 入站图片下载失败');
             }
           }
-          await ingress.submit(next.event, transport.signal);
+          if (!transport.signal.aborted) await ingress.submit(next.event, transport.signal);
         } catch {
           onUpdateFailure();
         } finally {
@@ -296,7 +326,6 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
       ordinaryWorker = drainOrdinaryQueue().catch(onUpdateFailure);
     }
   };
-  let unregister: (() => void) | undefined;
   const stop = () => {
     transport.dispose();
     ordinaryQueue.length = 0;
@@ -308,8 +337,9 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
   const polling = transport.run({
     onReady(identity) {
       unregister = platform.registerAdapter({
-        id: 'telegram', network: 'telegram', selfId: identity.botId,
-        capabilities: { streaming: false, quote: true, forward: false, segmentedReply: true, richSegments: false, actions: [] },
+        id: adapterId, network, selfId: identity.botId,
+        capabilities: { streaming: false, quote: true, forward: false, segmentedReply: true, richSegments: false,
+          nativeImages: true, nativeRecords: true, actions: [] },
         send,
         close: () => transport.dispose(),
       });
@@ -327,12 +357,12 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
       if (!status.botId || !status.botUsername) return;
       const raw = (update as { message?: unknown }).message;
       const message = normalizeTelegramMessage({
-        raw, botId: status.botId, botUsername: status.botUsername, sanitize,
+        raw, adapterId, botId: status.botId, botUsername: status.botUsername, sanitize,
         wakePrefixes: pipeline.getConfig?.().wakePrefixes,
         allowGroups: strategy.allowGroups, allowedChatIds: strategy.allowedChatIds, isBotMessage: sender.isBotMessage,
         async reply(route, content) {
           const receipt = await platform.deliver({
-            adapterId: 'telegram', scopeKey: `telegram:${route.chatType}:${route.chatId}`,
+            adapterId, scopeKey: `${network}:${route.chatType}:${route.chatId}`,
             threadId: route.threadId, replyToMessageId: route.messageId, signal: transport.signal,
             content: typeof content === 'string' ? { text: content } : content,
           });
@@ -367,6 +397,7 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
     fail(safeError(error));
     stop();
   }).finally(() => {
+    void releaseToken();
     startup?.reject(new TelegramTransportError('aborted'));
   });
   const shutdown = async () => {

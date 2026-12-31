@@ -7,7 +7,6 @@ import {
   normalizeModelQuirks,
   parseModelCallParams,
   parseModelCapabilities,
-  parseModelOverride,
   parseModelQuirks,
   splitModelUid,
   type ModelCapabilities,
@@ -35,7 +34,6 @@ export const callParams = normalizeModelCallParams;
 export const parseCapabilities = parseModelCapabilities;
 export const parseQuirks = parseModelQuirks;
 export const parseParams = parseModelCallParams;
-export const parseOverride = parseModelOverride;
 
 export const plain = (value: unknown): value is Obj =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -91,32 +89,27 @@ export function fail(status: number, message: string, details?: Obj): never {
   throw new ModelStoreError(status, message, details);
 }
 
-export function objectMap(raw: unknown): Record<string, Obj> {
-  const out: Record<string, Obj> = {};
-  if (!plain(raw)) return out;
-  for (const [key, value] of Object.entries(raw)) {
-    if (!RESERVED_KEYS.has(key) && plain(value)) out[key] = value;
+export function validateModelUid(
+  raw: unknown,
+  label = 'model uid',
+): { uid: string; endpointId: string; modelId: string } {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    fail(400, `Invalid ${label}: must be a non-empty string`);
   }
-  return out;
-}
-
-export function uidList(raw: unknown): string[] {
-  const out: string[] = [];
-  if (!Array.isArray(raw)) return out;
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const uid = item.trim();
-    if (uid && !out.includes(uid)) out.push(uid);
+  const uid = raw.trim();
+  if (uid.length > MAX_MODEL_UID_LENGTH) {
+    fail(400, `Invalid ${label}: length must not exceed ${MAX_MODEL_UID_LENGTH}`);
   }
-  return out;
+  if (/[\u0000-\u001f\u007f]/.test(uid)) {
+    fail(400, `Invalid ${label}: must not contain control characters`);
+  }
+  const parts = splitModelUid(uid);
+  if (!parts) fail(400, `Invalid ${label} "${uid}": expected "<endpointId>/<modelId>"`);
+  return { uid, ...parts };
 }
 
 export function endpointOfUid(uid: string): string | undefined {
   return splitModelUid(uid)?.endpointId;
-}
-
-export interface ModelsStoreLogger {
-  warn(message: string): void;
 }
 
 export interface ProviderSourceView {
@@ -138,7 +131,7 @@ export interface ProviderView extends ModelMetadataView {
   model: string;
   protocol: string;
   baseUrl: string;
-  enable: boolean;
+  enabled: boolean;
   sourceEnabled: boolean;
   effectiveEnabled: boolean;
   manual: boolean;
@@ -178,11 +171,4 @@ export interface RolesSnapshot {
   roles: Record<string, RoleRouteConfig>;
   embedProfiles: Record<string, EmbedProfile>;
   warnings: RoleReferenceWarning[];
-}
-
-export interface NormalizeModelsResult {
-  changed: boolean;
-  changedFiles: StoreFile[];
-  orphanUids: string[];
-  warnings: string[];
 }

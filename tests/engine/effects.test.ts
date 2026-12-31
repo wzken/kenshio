@@ -173,7 +173,7 @@ describe('ENGINE-03 统一 EffectDispatcher', () => {
         relation: 'RELATES',
         evidence: '同群',
       },
-      { type: 'persona.bind', sessionId: SCOPE, personaId: 'persona-1' },
+      { type: 'persona.bind', scopeKey: SCOPE, personaId: 'persona-1' },
       {
         type: 'followup.schedule',
         scopeKey: SCOPE,

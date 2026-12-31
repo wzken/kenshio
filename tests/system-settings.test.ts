@@ -12,12 +12,6 @@ import {
   verifyPasswordHash,
 } from '../src/runtime/system-settings.ts';
 
-/**
- * 口令哈希：格式升级为 `scrypt:<N>:<salt>:<hash>` 后必须同时满足
- * 1. 新旧格式都能验证（旧的三段式按历史默认 N=16384 处理，不能静默失效）；
- * 2. 成本值被写进字符串，验证按串里的 N 还原（测试环境降成本不会污染生产）；
- * 3. 错误口令/畸形串一律拒绝。
- */
 describe('webui password hashing', () => {
   it('round-trips with an explicit cost and records it in the string', () => {
     const stored = hashPassword('correct horse', 'fixedsalt', 1024);
@@ -26,12 +20,12 @@ describe('webui password hashing', () => {
     expect(verifyPasswordHash('wrong horse', stored)).toBe(false);
   });
 
-  it('still verifies legacy 3-part hashes produced with the default cost', () => {
+  it('rejects legacy 3-part hashes produced with the default cost', () => {
     // 模拟旧版本写入的格式：scrypt:<salt>:<hash>（默认 N=16384）
     const legacy = hashPassword('legacy-pass', 'oldsalt', 16_384);
     const parts = legacy.split(':');
     const downgraded = `scrypt:${parts[2]}:${parts[3]}`;
-    expect(verifyPasswordHash('legacy-pass', downgraded)).toBe(true);
+    expect(verifyPasswordHash('legacy-pass', downgraded)).toBe(false);
     expect(verifyPasswordHash('nope', downgraded)).toBe(false);
   });
 
@@ -75,24 +69,25 @@ describe('system settings proxy configuration', () => {
     expect(loadSystemSettings(dir).kind).toBe('unavailable');
   });
 
-  it('defaults proxy fields and ignores unrelated legacy system.json fields', () => {
+  it.each([
+    { githubProxy: 'https://example.org' },
+    { allowedCliProfiles: ['pi'] },
+    { noProxy: 'localhost' },
+    { authRateLimit: { attempts: 1 } },
+    { webuiPasswordHash: `scrypt:old:${'a'.repeat(64)}` },
+  ])('rejects obsolete settings without replacing them: %j', fields => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-settings-'));
     dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'system.json'), JSON.stringify({
-      timezone: 'UTC',
-      noProxy: 'localhost',
-      githubProxy: 'https://ghfast.top',
-      allowedCliProfiles: ['pi', 'dsh'],
-      cacheMaxMb: 256,
-    }), 'utf8');
-
-    const settings = readSystemSettings(dir);
-    expect(settings.timezone).toBe('UTC');
-    expect(settings.cacheMaxMb).toBe(256);
-    expect(settings.httpProxy).toBe('');
-    expect(settings.noProxy).toEqual(DEFAULT_SYSTEM_SETTINGS.noProxy);
-    expect(settings).not.toHaveProperty('githubProxy');
-    expect(settings).not.toHaveProperty('allowedCliProfiles');
+    const file = path.join(dir, 'system.json');
+    const text = JSON.stringify({ timezone: 'UTC', ...fields });
+    expect(() => applySystemSettingsPatch(DEFAULT_SYSTEM_SETTINGS, fields)).toThrow();
+    expect(() => saveSystemSettings(dir, { ...DEFAULT_SYSTEM_SETTINGS, ...fields } as typeof DEFAULT_SYSTEM_SETTINGS)).toThrow();
+    expect(fs.existsSync(file)).toBe(false);
+    fs.writeFileSync(file, text);
+    expect(loadSystemSettings(dir).kind).toBe('unavailable');
+    expect(() => readSystemSettings(dir)).toThrow(/system.json/);
+    expect(() => saveSystemSettings(dir, DEFAULT_SYSTEM_SETTINGS)).toThrow(/Cannot replace/);
+    expect(fs.readFileSync(file, 'utf8')).toBe(text);
   });
 
   it('reads, validates and persists proxy settings', () => {

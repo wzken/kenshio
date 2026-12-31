@@ -1,14 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context, type UnifiedMessageEvent, type RecallQuery } from '../../src/contracts.ts';
 import * as pipelinePlugin from '../../src/engine/pipeline.ts';
+import * as memorySystem from '../../src/plugins/memory-system.ts';
 import { installMemoryRecall } from '../../src/plugins/memory-recall.ts';
-import { createCognitiveLedger } from '../../src/ledger/service.ts';
+import * as conversation from '../../src/plugins/conversation-core.ts';
 import { indexAtomFts, readVectorIndexMarker } from '../../src/ledger/indexes.ts';
 import { createFakeLlm } from '../engine/live-harness.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
 
 describe('memory-recall lifecycle', () => {
-  const memoryRecall = { inject: ['storage', 'cognitive', 'pipeline', 'llm'], apply: installMemoryRecall };
   const cleanups: Array<() => Promise<void>> = [];
   afterEach(async () => {
     vi.unstubAllGlobals();
@@ -20,12 +20,35 @@ describe('memory-recall lifecycle', () => {
     const db = openLedgerDb();
     const llm = createFakeLlm().service;
     ctx.provide('storage', { db });
-    ctx.provide('cognitive', createCognitiveLedger(db));
     ctx.provide('llm', llm);
     await ctx.plugin(pipelinePlugin, {});
+    await ctx.plugin(conversation);
     cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
     return { ctx, db, llm };
   }
+
+  it('installs read-only recall without creating an index, recording access or starting backfill', async () => {
+    const { ctx, db } = await setup();
+    const seq = seedAtom(db, { id: 'visible', kind: 'claim', subjectKey: 'drink', scopeKey: 'qq:group:100', content: '用户爱喝拿铁' });
+    indexAtomFts(db, { seq, content: '用户爱喝拿铁' });
+    const owner = await ctx.plugin({
+      name: 'read-only-recall', inject: ['storage', 'cognitive', 'sessionAccess', 'pipeline', 'llm'],
+      apply(child: Context) {
+        memorySystem.installLongTermProvider(child, db, 'readonly');
+        installMemoryRecall(child, {}, false);
+      },
+    });
+    expect(ctx.sessionAccess.longTermMode).toBe('readonly');
+    expect(ctx.get('embeddingBackfill')).toBeUndefined();
+    expect(ctx.recall.recordAutoAccess).toBeUndefined();
+    expect(readVectorIndexMarker(db)).toBeUndefined();
+    const query = { scopeKey: 'qq:group:100', viewer: { scopeKey: 'qq:group:100', chatType: 'group', network: 'qq' }, text: '拿铁' } as const;
+    const recall = ctx.recall;
+    expect(recall.recall(query).hits.map(hit => hit.atomId)).toEqual(['visible']);
+    await owner.dispose();
+    expect(ctx.sessionAccess.longTermMode).toBe('off');
+    expect(() => recall.recall(query)).toThrow('memory-system unloaded');
+  });
 
   it('owns the active recall tool and rejects mismatched model embeddings on backfill', async () => {
     const { ctx, db, llm } = await setup();
@@ -45,7 +68,7 @@ describe('memory-recall lifecycle', () => {
       reply: async () => {},
     };
     for (let cycle = 0; cycle < 2; cycle++) {
-      const owner = await ctx.plugin(memoryRecall, { backfillIntervalMs: 60_000 });
+      const owner = await ctx.plugin(memorySystem, { backfillIntervalMs: 60_000 });
       expect(ctx.get('recall')).toBeDefined();
       expect(ctx.get('embeddingBackfill')).toBeDefined();
       const recalled = await ctx.pipeline.invokeTool('memory_recall', { query: '拿铁' }, event);
@@ -68,7 +91,7 @@ describe('memory-recall lifecycle', () => {
     const initial = llm.embedProfile('text')!;
     const profile = vi.spyOn(llm, 'embedProfile').mockReturnValue(undefined);
     const embed = vi.spyOn(llm, 'embed');
-    await ctx.plugin(memoryRecall, { backfillIntervalMs: 60_000 });
+    await ctx.plugin(memorySystem, { backfillIntervalMs: 60_000 });
     const backfill = ctx.get('embeddingBackfill')!;
     expect(await backfill.runOnce()).toBe(0);
     expect(embed).not.toHaveBeenCalled();
@@ -101,7 +124,7 @@ describe('memory-recall lifecycle', () => {
 
   it('drops query vectors held across a same-model rebuild', async () => {
     const { ctx, db, llm } = await setup();
-    await ctx.plugin(memoryRecall, { backfillIntervalMs: 60_000 });
+    await ctx.plugin(memorySystem, { backfillIntervalMs: 60_000 });
     const profile = llm.embedProfile('text')!;
     const target = { dimension: profile.hotDim, modelId: profile.modelUid ?? '' };
     const signal = new AbortController().signal;
@@ -143,7 +166,7 @@ describe('memory-recall lifecycle', () => {
       })) });
     });
     vi.stubGlobal('fetch', fetchRerank);
-    await ctx.plugin(memoryRecall, { rerankEnabled, rerankBaseUrl: 'https://93.184.216.34/rerank', rerankApiKey: 'test-key' });
+    await ctx.plugin(memorySystem, { rerankEnabled, rerankBaseUrl: 'https://93.184.216.34/rerank', rerankApiKey: 'test-key' });
     const query: RecallQuery = { scopeKey: 'qq:group:100', viewer: { scopeKey: 'qq:group:100', chatType: 'group', network: 'qq' },
       text: '望远镜', limit: 6, charBudget: 91 };
     const result = await ctx.recall.recallAsync!(query, new AbortController().signal);
@@ -180,7 +203,7 @@ describe('memory-recall lifecycle', () => {
         index, relevance_score: text.includes('evidence') ? 1 : text.includes('remote') ? 0.9 : 0.1,
       })) });
     }));
-    await ctx.plugin(memoryRecall, { rerankEnabled: true, rerankBaseUrl: 'https://93.184.216.34/rerank', rerankApiKey: 'test-key' });
+    await ctx.plugin(memorySystem, { rerankEnabled: true, rerankBaseUrl: 'https://93.184.216.34/rerank', rerankApiKey: 'test-key' });
     const query: RecallQuery = { scopeKey: 'qq:group:100', viewer: { scopeKey: 'qq:group:100', chatType: 'group', network: 'qq' },
       text: '望远镜', limit: 6 };
     const local = ctx.recall.recall(query).hits.filter(({ paths }) => paths.length === 1 && paths[0] === 'graph');
@@ -212,11 +235,11 @@ describe('memory-recall lifecycle', () => {
     const query: RecallQuery = { scopeKey: 'qq:group:100', viewer: { scopeKey: 'qq:group:100', chatType: 'group', network: 'qq' },
       text: '咖啡', limit: 1, charBudget: 120 };
     const config = { rerankBaseUrl: 'https://93.184.216.34/rerank', rerankApiKey: 'test-key' };
-    const disabled = await ctx.plugin(memoryRecall, config);
+    const disabled = await ctx.plugin(memorySystem, config);
     await ctx.recall.recallAsync!(query, new AbortController().signal);
     expect(request).not.toHaveBeenCalled();
     await disabled.dispose();
-    await ctx.plugin(memoryRecall, { ...config, rerankEnabled: true });
+    await ctx.plugin(memorySystem, { ...config, rerankEnabled: true });
     const result = await ctx.recall.recallAsync!(query, new AbortController().signal);
     expect(request).toHaveBeenCalledTimes(1);
     expect(result.hits.map((hit) => hit.atomId)).toEqual(['second']);

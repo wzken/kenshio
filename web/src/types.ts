@@ -34,6 +34,9 @@ export interface StatusData {
   safeMode: boolean;
   nodeVersion: string;
   uptimeSec?: number;
+  memoryMode?: 'full' | 'readonly' | 'off';
+  connections?: { adapter: string; name: string; state: string }[];
+  replied?: boolean;
   pages: ExtPageMeta[];
   routeOwners: string[];
 }
@@ -69,7 +72,6 @@ export type SchemaField = SchemaFieldCommon & (
       options: string[];
       labels?: string[];
       default?: string;
-      legacyDefault?: string;
     }
   | {
       type: 'model';
@@ -283,4 +285,3 @@ export interface ToastItem {
   text: string;
   type: 'info' | 'error' | 'success';
 }
-

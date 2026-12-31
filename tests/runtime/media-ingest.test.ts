@@ -189,8 +189,8 @@ describe('MEDIA-INGEST 多附件富化', () => {
     expect(puts).toHaveLength(2);
     expect(puts.map((put) => put.ext)).toEqual(['png', 'png']);
     expect(enrichCalls).toHaveLength(2);
-    expect(result.sha256).toBe(putAssets[0]!.sha256);
-    expect(result.kind).toBe('vision');
+    expect(result.results[0]?.sha256).toBe(putAssets[0]!.sha256);
+    expect(result.results[0]?.kind).toBe('vision');
     expect(result.results).toHaveLength(2);
     expect(result.results?.map((item) => item.sha256)).toEqual(putAssets.map((asset) => asset.sha256));
     expect(result.enrichedText).toBe('第一张：一只橘猫\n第二张：一杯咖啡');
@@ -277,7 +277,7 @@ describe('MEDIA-INGEST 多附件富化', () => {
     });
 
     expect(puts).toHaveLength(0);
-    expect(result).toEqual({});
+    expect(result).toEqual({ results: [] });
     expect(calls.some((call) => call.message.includes('超过上限'))).toBe(true);
   });
 });
@@ -325,8 +325,8 @@ describe('MEDIA-INGEST ASR 降级', () => {
     expect(puts).toHaveLength(1);
     expect(puts[0]!.ext).toBe('amr');
     expect(enrichCalls).toHaveLength(0);
-    expect(result.sha256).toBeTruthy();
-    expect(result.kind).toBe('asr');
+    expect(result.results[0]?.sha256).toBeTruthy();
+    expect(result.results[0]?.kind).toBe('asr');
     expect(calls.some((call) => call.message.includes('不受上游 ASR 支持'))).toBe(true);
   });
 });
@@ -415,13 +415,27 @@ describe('MEDIA-INGEST Vision 超时', () => {
     });
 
     expect(puts).toHaveLength(1);
-    expect(result.sha256).toBeTruthy();
+    expect(result.results[0]?.sha256).toBeTruthy();
     expect(result.enrichedText).toBeUndefined();
     const failure = calls.find((call) => call.message.includes('富化失败'));
     expect(failure).toBeDefined();
     expect(String((failure!.error as Error | undefined)?.message)).toContain('视觉描述超时');
     // 不写空串：ASR/Vision 失败都不得产生 enriched_text。
     expect(calls.some((call) => call.message.includes('ASR'))).toBe(false);
+  });
+
+  it('关闭入包后，协议标记的表情仍作为普通图片交给 Vision', async () => {
+    const { vault, puts } = createFakeVault({ enrich: async () => '一只猫' });
+    const result = await ingester(
+      { ...vault, autoIntakeMemes: false },
+      fakeFetch({ [`${PUBLIC_BASE}/meme.png`]: { bytes: png(45), mime: 'image/png' } }),
+      createLog().log,
+    ).ingest({
+      images: [{ url: `${PUBLIC_BASE}/meme.png`, isAnimatedMeme: true, sourceKind: 'qq_meme' }],
+      impulse: impulse(), visibility: VISIBILITY,
+    });
+    expect(puts[0]?.role).toBe('ephemeral');
+    expect(result.enrichedText).toContain('一只猫');
   });
 
   it('MEDIA-INGEST-10: 动画表情线索先以 meme 入库，即使 Vision 未配置也保留', async () => {
@@ -442,7 +456,7 @@ describe('MEDIA-INGEST Vision 超时', () => {
     expect(puts).toHaveLength(1);
     expect(puts[0]!.role).toBe('meme');
     expect(puts[0]!.isAnimatedMeme).toBe(true);
-    expect(result.sha256).toBeTruthy();
+    expect(result.results[0]?.sha256).toBeTruthy();
     expect(result.enrichedText).toBeUndefined();
   });
 });
@@ -512,7 +526,7 @@ describe('P3.4 媒体预算、并发与通用文件', () => {
       });
       await vi.advanceTimersByTimeAsync(25);
       const result = await pending;
-      expect(result).toEqual({});
+      expect(result).toEqual({ results: [] });
       expect(calls.some((call) => call.message.includes('总预算'))).toBe(true);
     } finally {
       vi.useRealTimers();

@@ -137,11 +137,6 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
   );
   const batchStatuses = db.prepare<unknown[], MemoryReview['status']>(`SELECT status FROM memory_review_queue
     WHERE id IN (SELECT value FROM json_each(?))`).pluck();
-  const legacyStaleInput = db.prepare<unknown[], number | null>(`SELECT MIN(a.seq) FROM memory_review_queue r
-    JOIN json_each(COALESCE(json_extract(r.payload_json, '$.inputClaimIds'), json_extract(r.payload_json, '$.claimIds'))) input
-    JOIN atoms a ON a.id = input.value
-    WHERE r.scope_key = ? AND r.persona_id IS ? AND r.visibility = ? AND r.kind = 'core_block_proposal' AND r.status = 'stale'
-      AND a.scope_key = r.scope_key AND a.persona_id IS r.persona_id AND a.visibility = r.visibility`).pluck();
   const rejectedDrafts = db.prepare<unknown[], string>(`SELECT payload_json FROM memory_review_queue
     WHERE scope_key = ? AND persona_id IS ? AND visibility = ? AND kind = 'core_block_proposal'
       AND status = 'rejected' AND dedupe_key = ?`).pluck();
@@ -183,14 +178,6 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
             }
             setLedgerMetaValue(db, batchKey, 'null', at);
           }
-        } else {
-          // Earlier releases advanced the cursor at enqueue. Recover stale inputs once for that partition.
-          const earliest = cursor && legacyStaleInput.get(scopeKey, persona, visibility);
-          if (cursor && earliest != null && earliest <= cursor.last_seq) {
-            cursor.last_seq = earliest - 1;
-            recordAttempt.run(partition, cursor.last_seq, cursor.updated_at);
-          }
-          setLedgerMetaValue(db, batchKey, 'null', at);
         }
         if (cursor && at - cursor.updated_at < DAY_MS) return undefined;
         const eligible = db.prepare<unknown[], ProfileClaim>(

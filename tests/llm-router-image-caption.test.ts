@@ -37,7 +37,7 @@ describe('llm-router image caption fallback', () => {
     while (cleanups.length) await cleanups.pop()!();
   });
 
-  it('hot-enables captioning for non-vision targets and accepts an endpoint id as provider', async () => {
+  it('hot-enables captioning for non-vision targets and requires the caption model UID', async () => {
     const bodies: Array<Record<string, unknown>> = [];
     const mockFetch: typeof fetch = async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
@@ -72,9 +72,10 @@ describe('llm-router image caption fallback', () => {
     cleanups.push(() => ctx.root.fiber.dispose());
     const router = ctx.get('llm') as LlmService;
 
+    expect(() => router.updateConfig?.({ defaultImageCaptionProviderId: 'vision' })).toThrow(/model UID/);
     router.updateConfig?.({
       imageCaption: true,
-      defaultImageCaptionProviderId: 'vision',
+      defaultImageCaptionProviderId: 'vision/see',
       imageCaptionPrompt: '请用中文描述这张图片。',
     });
     const result: ChatResult = await router.chat({
@@ -111,6 +112,33 @@ describe('llm-router image caption fallback', () => {
     expect(bodies).toHaveLength(1);
     expect(bodies[0]?.model).toBe('plain');
     expect(JSON.stringify(bodies[0])).toContain('[图片]');
+  });
+
+  it.each(['failed', 'disabled', 'pinned'] as const)('honors vision fallback, disabled models and explicit image boundaries: %s', async scenario => {
+    const ctx = new Context();
+    const calls: string[] = [];
+    await ctx.plugin(llmRouterPlugin, {
+      imageCaption: true, retryCount: 0,
+      ...(scenario === 'pinned' ? { defaultImageCaptionProviderId: 'ep/see' } : {}),
+      endpointsConfig: {
+        endpoints: [{ id: 'ep', protocol: 'openai', baseUrl: 'https://fixture.invalid/v1' }],
+        roles: { chat: { primary: 'ep/plain' }, vision: { primary: 'ep/see', fallback: 'ep/spare' } },
+        overrides: { 'ep/see': { enabled: scenario !== 'disabled' } },
+      },
+      catalog: Object.fromEntries(['plain', 'see', 'spare'].map(id => [`ep/${id}`, entry(`ep/${id}`, 'ep', id, id !== 'plain')])),
+      fetchImpl: async (_url: unknown, init?: RequestInit) => {
+        const { model, messages } = JSON.parse(String(init?.body));
+        calls.push(model);
+        if (model === 'see') return jsonResponse({ error: { message: 'vision unavailable' } }, 503);
+        if (model === 'plain') expect(JSON.stringify(messages)).toContain(scenario === 'pinned' ? '[图片]' : '[图片描述] 备用图片描述');
+        return jsonResponse({ choices: [{ message: { role: 'assistant', content: '备用图片描述' } }] });
+      },
+    });
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.llm.chat({ task: 'chat', sessionId: 'private:user', messages: [
+      { role: 'user', content: [{ type: 'image', url: 'https://fixture.invalid/image.png' }] },
+    ] });
+    expect(calls).toEqual(scenario === 'failed' ? ['see', 'spare', 'plain'] : scenario === 'disabled' ? ['spare', 'plain'] : ['see', 'plain']);
   });
 
   it('falls back to a placeholder when the configured vision call fails', async () => {

@@ -171,6 +171,7 @@ describe('AUTH-V2110 authDisabled 集中式 fail-closed', () => {
       ['PUT', '/api/models/catalog'],
       ['POST', '/api/plugins/demo.ts/toggle'],
       ['POST', '/api/plugins/demo.ts/config'],
+      ['PATCH', '/api/plugins/ext-workspace/workspace-access'],
       ['POST', '/api/cognitive/claims'],
       ['PUT', '/api/cognitive/core-blocks'],
       ['DELETE', '/api/cognitive/members'],

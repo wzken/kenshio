@@ -1,5 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import type { EmbedProfile, ModelCallParams, ModelTaskRole } from '../../contracts.ts';
 import { fetchDiscoveryResponse, readDiscoveryJson } from './discovery-http.ts';
 
@@ -612,96 +610,6 @@ export async function discoverOpenAiModels(
     }
   }
   return entries;
-}
-
-export function readJsonSafe<T>(filePath: string, fallback: T): T {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    const raw = fs.readFileSync(filePath, 'utf8');
-    if (!raw.trim()) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-export function normalizeEndpointsFileConfig(raw: unknown): EndpointsFileConfig {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { endpoints: [] };
-  }
-  const obj = raw as Record<string, unknown>;
-  const rawEndpoints = Array.isArray(obj.endpoints) ? obj.endpoints : [];
-  const endpoints: EndpointConfig[] = [];
-  for (const item of rawEndpoints) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const ep = item as Record<string, unknown>;
-    if (
-      typeof ep.id !== 'string' ||
-      !ep.id.trim() ||
-      typeof ep.protocol !== 'string' ||
-      typeof ep.baseUrl !== 'string'
-    ) {
-      continue;
-    }
-    endpoints.push(item as EndpointConfig);
-  }
-  const roles =
-    obj.roles && typeof obj.roles === 'object' && !Array.isArray(obj.roles)
-      ? (obj.roles as EndpointsFileConfig['roles'])
-      : undefined;
-  const embedProfiles =
-    obj.embedProfiles && typeof obj.embedProfiles === 'object' && !Array.isArray(obj.embedProfiles)
-      ? (obj.embedProfiles as EndpointsFileConfig['embedProfiles'])
-      : undefined;
-  return {
-    endpoints,
-    roles,
-    embedProfiles,
-    overrides: normalizeOverridesMap(obj.overrides),
-    ignoredUids: normalizeIgnoredUids(obj.ignoredUids),
-    ...(typeof obj.schemaVersion === 'number' ? { schemaVersion: obj.schemaVersion } : {}),
-  };
-}
-
-export function normalizeIgnoredUids(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const uid = item.trim();
-    if (uid && !out.includes(uid)) out.push(uid);
-  }
-  return out;
-}
-
-export function normalizeOverridesMap(raw: unknown): Record<string, ModelOverrideEntry> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out: Record<string, ModelOverrideEntry> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (v && typeof v === 'object' && !Array.isArray(v)) {
-      out[k] = v as ModelOverrideEntry;
-    }
-  }
-  return out;
-}
-
-export function normalizeCatalogMap(raw: unknown): Record<string, ModelCatalogEntry> {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
-  const out: Record<string, ModelCatalogEntry> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (v && typeof v === 'object' && !Array.isArray(v)) {
-      out[k] = v as ModelCatalogEntry;
-    }
-  }
-  return out;
-}
-
-export function writeJsonAtomic(filePath: string, data: unknown): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  fs.renameSync(tmpPath, filePath);
 }
 
 // ===== 模型条目 schema（catalog / override 共用的写入校验） =====

@@ -17,6 +17,19 @@ describe('LIVE 人格与前缀缓存', () => {
     return created;
   }
 
+  it('carries the selected persona model and exact bot to the LLM without changing the persona prompt', async () => {
+    const h = await harness();
+    h.ctx.cognitive.personas.create({ id: 'primary', name: '默认', body: '默认人格' });
+    const persona = h.ctx.cognitive.personas.create({ id: 'per-bot', name: '账号角色', body: '仅用于当前机器人' });
+    h.ctx.cognitive.personas.bindSession('bot:qq', persona.id);
+    h.ctx.cognitive.personas.update(persona.id, { preferences: { modelUid: 'test/one', fallbackUid: 'test/two' } });
+    const input = groupEvent({ text: '请帮我规划今天的行程', messageId: 'pref-1' });
+    await h.send(input);
+    expect(h.llm.calls[0]).toMatchObject({ botId: input.platform, model: { uid: 'test/one', fallbackUid: 'test/two' } });
+    expect(h.llm.calls[0]?.systemPrompt).not.toContain('test/two');
+    expect(h.llm.calls[0]?.systemPrompt).toContain('仅用于当前机器人');
+  });
+
   it('LIVE-02: systemPrompt 只含稳定前缀（人格），动态 s3/s4 只走 user 消息', async () => {
     const h = await harness();
     await h.send(groupEvent({ text: '第一句', messageId: 'm-p1' }));

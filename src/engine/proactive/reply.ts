@@ -66,12 +66,15 @@ export function createProactiveReplyGenerator(
     const viewer = viewerOf(scopeKey, at);
     const maxChars = Math.max(20, Math.min(600, Math.floor(input.maxChars)));
     let personaId: string;
+    let model: { uid: string; fallbackUid?: string } | undefined;
     let frame;
     try {
       personaId = input.personaContext?.personaId ?? resolver.resolve({ scopeKey });
       const persona = options.personas.get(personaId);
       if (!persona || (input.personaContext && persona.memoryMode !== input.personaContext.memoryMode)) return { text: '' };
       const personaContext = personaContextOf(persona);
+      if (persona.preferences?.proactive === 'off') return { text: '' };
+      if (persona.preferences?.modelUid) model = { uid: persona.preferences.modelUid, fallbackUid: persona.preferences.fallbackUid };
       const directives = input.directives.filter((directive) => directive.scopeKey === scopeKey && directive.personaId === (persona.memoryMode === 'persona' ? persona.id : undefined));
       const safeDirectivePlan = directives.map((directive) => `- ${directive.reason}`).join('\n');
       const allowedTools = restrictPersonaTools(persona);
@@ -127,6 +130,7 @@ export function createProactiveReplyGenerator(
 
     try {
       const result = await options.llm.chat({
+        ...(model ? { model } : {}),
         task: 'chat',
         priority: 'background',
         sessionId: scopeKey,

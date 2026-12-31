@@ -49,14 +49,14 @@ export function ProviderConfigPanel({
   }, [draft.protocol]);
 
   const title = draft.label.trim() || draft.id.trim() || '新建来源';
-  const canProbe = !draft.isNew && !Boolean(draft.headersError);
+  const canProbe = !draft.headersError && draft.protocol !== 'builtin';
 
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-[16px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
+            <h2 className="break-all text-[16px] font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
               {title}
             </h2>
             <span className="font-mono text-[12px] text-zinc-400">{draft.protocol}</span>
@@ -65,7 +65,7 @@ export function ProviderConfigPanel({
                 未保存
               </Badge>
             )}
-            {dirty && (
+            {dirty && !draft.isNew && (
               <Badge variant="info" size="xs">
                 有改动
               </Badge>
@@ -74,12 +74,13 @@ export function ProviderConfigPanel({
           {(draft.isNew || dirty) && (
             <p className="text-[12.5px] text-zinc-500 dark:text-zinc-400">
               {draft.isNew
-                ? '地址与协议已按模板预填，填入密钥并保存后即可探测模型'
-                : '探测模型会先自动保存当前配置'}
+                ? '核对模板地址，按需填写密钥。探测只预览，不会自动加入模型。'
+                : '保存后新配置立即生效，探测失败也会保留。'}
             </p>
           )}
         </div>
         <div className="flex items-center gap-2">
+          <span className="text-xs text-zinc-500">{draft.enabled ? '来源已启用' : '来源已停用'}</span>
           <Switch
             checked={draft.enabled}
             onCheckedChange={(checked) => onChange({ enabled: checked })}
@@ -95,6 +96,7 @@ export function ProviderConfigPanel({
           </label>
           <Input
             inputSize="sm"
+            aria-label="显示名称（可选）"
             value={draft.label}
             onChange={(event) => onChange({ label: event.target.value })}
             placeholder="例如 OpenAI 官方"
@@ -106,6 +108,7 @@ export function ProviderConfigPanel({
           </label>
           <Input
             inputSize="sm"
+            aria-label="接口地址"
             value={draft.baseUrl}
             onChange={(event) => onChange({ baseUrl: event.target.value })}
             placeholder="https://api.openai.com/v1"
@@ -137,6 +140,7 @@ export function ProviderConfigPanel({
         </div>
         <PasswordInput
           inputSize="sm"
+          aria-label="接口密钥"
           value={draft.apiKey}
           onChange={(event) => onChange({ apiKey: event.target.value })}
           placeholder={
@@ -186,7 +190,7 @@ export function ProviderConfigPanel({
               />
               {!draft.isNew && draft.id.trim() !== draft.originId && (
                 <p className="text-[12px] leading-relaxed text-amber-600 dark:text-amber-400">
-                  改 ID 会同步迁移该来源下的模型与路由引用
+                  改 ID 会同步更新该来源下的模型与路由引用
                 </p>
               )}
             </div>
@@ -237,23 +241,23 @@ export function ProviderConfigPanel({
           <Button
             variant="outline"
             size="sm"
-            loading={saving}
+            loading={saving && !probing}
             disabled={!dirty || Boolean(draft.headersError)}
             onClick={onSave}
           >
             <Save className="size-3.5" />
-            {draft.isNew ? '保存并创建' : '保存'}
+            {dirty ? '仅保存' : '已保存'}
           </Button>
           <Button
             variant="brand"
             size="sm"
             loading={probing}
-            disabled={!canProbe && !draft.isNew}
+            disabled={!canProbe || saving}
             onClick={onProbe}
-            title={draft.isNew ? '保存后拉取上游模型候选' : '拉取上游模型候选，不会自动写入模型库'}
+            title={draft.protocol === 'builtin' ? '内置来源不支持探测' : '拉取上游模型候选，不会自动写入模型库'}
           >
             <Radar className="size-3.5" />
-            探测模型
+            {dirty || draft.isNew ? '保存并探测' : '探测模型'}
           </Button>
         </div>
       </div>

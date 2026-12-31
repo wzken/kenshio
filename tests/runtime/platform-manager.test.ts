@@ -243,6 +243,20 @@ describe('ACCESS-02 能力协商与自动降级', () => {
     expect(full.sent[0]?.content.quote).toBe(true);
   });
 
+  it('协商原生图片和语音时不放开其他富媒体，也不把本地文件路径当作文字', async () => {
+    const hub = makeManager();
+    const adapter = makeAdapter({ id: 'partial', capabilities: { richSegments: false, nativeImages: true, nativeRecords: true } });
+    hub.registerAdapter(adapter);
+    const media = { images: ['/cache/a.png'], records: ['/cache/a.opus'] };
+    const scopeKey = 'qq:group:1';
+    expect(await hub.deliver({ scopeKey, content: media })).toMatchObject({ ok: true, degraded: [] });
+    expect(adapter.sent[0]?.content).toEqual(media);
+    const mixed = { ...media, faces: [1], files: [{ file: '/private/path' }], videos: ['/private/movie'] };
+    expect(await hub.deliver({ scopeKey, content: mixed })).toMatchObject({ ok: true, degraded: ['richSegments'] });
+    expect(adapter.sent[1]?.content).toEqual({ ...media, text: '[视频]\n[文件]\n[表情:1]' });
+    await hub.close();
+  });
+
   it('ACCESS-02: 缺 quote/forward/richSegments/segmentedReply/streaming 时自动降级并如实记录', async () => {
     manager = makeManager();
     const limited = makeAdapter({

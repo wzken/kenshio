@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { assertPublicHttpUrl } from '#kenshio/sdk';
 import { SERVICE_LABELS, type ServiceId } from './budget.ts';
 
 export interface SearchHit { title: string; url: string; snippet: string; content?: string }
@@ -176,6 +177,7 @@ export class DeepSeekClient {
     const tried = new Set<string>();
     let lastError: Error | undefined;
     for (let attempt = 0; attempt < this.apiKeys.length; attempt++) {
+      signal?.throwIfAborted();
       const key = this.nextKey(tried);
       if (!key) break;
       const timeout = AbortSignal.timeout(this.timeoutMs);
@@ -184,6 +186,7 @@ export class DeepSeekClient {
       try {
         res = await this.fetchImpl(`${this.baseUrl}${path}`, {
           method: 'POST',
+          redirect: 'error',
           headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
           signal: merged,
@@ -316,7 +319,7 @@ function requester(opts: TransportOptions, service: ServiceId) {
   const label = SERVICE_LABELS[service], timeoutMs = timeoutOf(opts), fetchImpl = opts.fetchImpl ?? fetch;
   return async (url: string, init: RequestInit = {}): Promise<Response> => {
     const signal = opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
-    const res = await fetchImpl(url, { ...init, signal }).catch((err: unknown) => {
+    const res = await fetchImpl(url, { ...init, signal, redirect: 'error' }).catch((err: unknown) => {
       if (opts.signal?.aborted) throw err;
       const name = err instanceof Error ? err.name : '';
       if (name === 'AbortError' || name === 'TimeoutError') throw new Error(`${label} 请求超时（${timeoutMs} 毫秒）`);
@@ -407,6 +410,7 @@ export async function fetchWithService(opts: FetchWithServiceOptions): Promise<{
   assertConfigured(opts.service, opts);
   const url = str(opts.url);
   if (!/^https?:\/\//i.test(url) || url.length > MAX_URL_CHARS) throw new Error('需要一个 http(s) 网页地址');
+  assertPublicHttpUrl(url);
   if (opts.service === 'deepseek') return deepseekClient(opts).fetchPage(url, { signal: opts.signal });
   if (opts.service === 'tavily') return tavilyFetch(opts, url);
   throw new Error(`${SERVICE_LABELS[opts.service]} 只提供搜索，抓取网页请用 web_fetch 的 DeepSeek/Tavily`);

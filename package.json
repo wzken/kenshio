@@ -1,14 +1,14 @@
 {
   "name": "kenshio",
-  "version": "2.1.13",
+  "version": "2.6.0",
   "license": "MIT",
   "private": true,
-  "description": "Kenshio（栞汐）— 基于 @deepseek-ai/cordis 微内核的轻量、低 Token、具备长期认知记忆的 AI 聊天机器人框架",
+  "description": "Kenshio（栞汐）— 基于原生 TypeScript 宿主的轻量、低 Token、具备长期认知记忆的 AI 聊天机器人框架",
   "keywords": [
     "chatbot",
     "qq",
     "onebot",
-    "cordis",
+    "plugins",
     "llm",
     "typescript",
     "ai-agent",
@@ -33,6 +33,8 @@
     "docs:build": "vite build --config docs-site/vite.config.ts",
     "docs:preview": "vite preview --config docs-site/vite.config.ts --port 5341",
     "release:core": "node scripts/build-release.mjs",
+    "release:plugins": "node scripts/pack-plugins.mjs",
+    "check:plugins": "node scripts/smoke-packages.mjs",
     "pack:clean": "node scripts/pack-clean.mjs",
     "fetch:model": "node scripts/fetch-bge-m3.mjs",
     "check:coverage": "node scripts/check-test-coverage.mjs --strict",
@@ -52,7 +54,6 @@
     "check:wiring": "node scripts/check-dead-wiring.mjs"
   },
   "dependencies": {
-    "@deepseek-ai/cordis": "~4.1.0",
     "@xyflow/react": "^13.0.3",
     "better-sqlite3": "^13.2.0",
     "cmdk": "^1.1.1",

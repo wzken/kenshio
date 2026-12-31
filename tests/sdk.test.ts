@@ -23,7 +23,7 @@ function pluginFiles(folder: string): string[] {
 
 describe('public plugin SDK', () => {
   it('loads through the native ESM subpath and preserves shared type identity', () => {
-    expect(CONTRACT_VERSION).toBe(2);
+    expect(CONTRACT_VERSION).toBe(3);
     expect(typeof Context).toBe('function');
     expect(typeof pluginLogger).toBe('function');
     expect(typeof writeJsonAtomic).toBe('function');

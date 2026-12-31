@@ -1,7 +1,7 @@
 import * as React from 'react';
 import {
-  AudioLines, Check, Copy, Download, FileArchive, FileText, Film, HardDrive,
-  Image as ImageIcon, ImageOff, Loader2, Search, Sparkles, Tag, Trash2,
+  AudioLines, Bookmark, Check, Clock3, CloudUpload, Copy, Download, FileArchive, FileText, Film, HardDrive,
+  ImageOff, Images, LayoutGrid, Loader2, Search, SlidersHorizontal, Sparkles, SquareCheckBig, Tag, Tags, Trash2, Wrench,
   Upload, Volume2, X,
 } from 'lucide-react';
 import {
@@ -16,13 +16,15 @@ import { emitToast as showToast } from '../lib/use-toast';
 import { ScopeField } from '../components/ScopeField';
 import { Modal, Select, Switch } from '../components/ui/coss';
 import { cn } from '../lib/utils';
+import { CategoryShelf, type Category } from './media/CategoryShelf';
+import { mediaExportTarget, mediaScope, type ScopeMode } from './media/scope';
+import { prepareUploads, processUploads, type UploadQueue } from './media/uploads';
+import './media/vault.css';
 
 const PAGE_SIZE = 60;
 const MAX_BATCH = 100;
 const MAX_ENRICH_BATCH = 20;
 const DAY_MS = 86_400_000;
-
-type ScopeMode = 'session' | 'global' | 'all';
 
 const ROLE_LABELS: Record<MediaRole, string> = { ephemeral: '普通', meme: '表情包', pinned: '收藏' };
 const REVIEW_LABELS: Record<StudioAsset['reviewStatus'], string> = { pending: '待审核', approved: '已通过', rejected: '已拒绝' };
@@ -52,16 +54,20 @@ const BATCH_RESULT_LABELS: Record<MediaBatchAction, string> = {
   reject: '批量拒绝',
   set_role: '批量转表情包',
   enrich: '批量 AI 打标',
+  add_tag: '添加标签',
+  remove_tag: '移除标签',
 };
 const BATCH_BUSY_LABELS: Record<MediaBatchAction, string> = {
   approve: '正在批量通过…',
   reject: '正在批量拒绝…',
   set_role: '正在批量转表情包…',
   enrich: '正在批量 AI 打标…',
+  add_tag: '正在添加标签…',
+  remove_tag: '正在移除标签…',
 };
 
-const BTN = 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-zinc-300 px-2.5 py-1.5 text-[13px] text-zinc-600 transition-colors hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-900';
-const BTN_PRIMARY = 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-zinc-900 px-2.5 py-1.5 text-[13px] font-medium text-zinc-50 transition-colors hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200';
+const BTN = 'vault-btn';
+const BTN_PRIMARY = 'vault-btn vault-primary';
 const BTN_SUCCESS = 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-emerald-300 px-2.5 py-1.5 text-[13px] text-emerald-700 transition-colors hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950/40';
 const BTN_DANGER = 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-red-300 px-2.5 py-1.5 text-[13px] text-red-700 transition-colors hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-red-800 dark:text-red-300 dark:hover:bg-red-950/40';
 const BTN_AMBER = 'inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-amber-300 px-2.5 py-1.5 text-[13px] text-amber-700 transition-colors hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-amber-800 dark:text-amber-300 dark:hover:bg-amber-950/40';
@@ -116,21 +122,13 @@ function assetTitle(asset: StudioAsset): string {
   return `${KIND_LABELS[asset.kind] ?? '媒体'} ${shaShort(asset.sha256)}`;
 }
 
-function mergeAssets(current: StudioAsset[], incoming: StudioAsset[]): StudioAsset[] {
-  const known = new Set(current.map((asset) => asset.sha256));
-  return [...current, ...incoming.filter((asset) => !known.has(asset.sha256))];
+function assetKey(asset: Pick<StudioAsset, 'scopeKey' | 'sha256'>): string {
+  return `${asset.scopeKey}:${asset.sha256}`;
 }
 
-function KpiCard({ label, value, hint }: {
-  label: string; value: string; hint: string;
-}): React.JSX.Element {
-  return (
-    <div className="flex min-w-0 flex-col gap-1 py-3">
-      <p className="text-[12px] text-zinc-500 dark:text-zinc-400">{label}</p>
-      <p className="truncate font-mono text-[19px] font-semibold leading-none tracking-tight text-zinc-950 dark:text-zinc-50" title={value}>{value}</p>
-      <p className="truncate text-[12px] text-zinc-400 dark:text-zinc-500" title={hint}>{hint}</p>
-    </div>
-  );
+function mergeAssets(current: StudioAsset[], incoming: StudioAsset[]): StudioAsset[] {
+  const known = new Set(current.map(assetKey));
+  return [...current, ...incoming.filter((asset) => !known.has(assetKey(asset)))];
 }
 
 function MetaRow({ label, value, mono = false }: { label: string; value: React.ReactNode; mono?: boolean }): React.JSX.Element {
@@ -163,6 +161,7 @@ function MediaImage({ sha, scopeKey, alt, className, touch = false }: {
   }
   return (
     <img
+      draggable={false}
       src={mediaBlobUrl(sha, { scopeKey, touch })}
       alt={alt}
       loading="lazy"
@@ -187,7 +186,7 @@ function AssetThumb({ asset }: { asset: StudioAsset }): React.JSX.Element {
   if (asset.kind === 'audio') {
     const excerpt = transcriptExcerpt(asset);
     return (
-      <div className="relative flex size-full flex-col items-center justify-center gap-2 bg-zinc-100 px-3 pb-10 pt-4 text-center dark:bg-[#191c22]">
+      <div className="relative flex size-full flex-col items-center justify-center gap-2 bg-[var(--coss-surface-subtle)] px-3 text-center">
         <span className="inline-flex size-9 items-center justify-center rounded-full border border-[var(--coss-border)] bg-[var(--coss-surface)] text-[var(--coss-brand-fg)]">
           <AudioLines className="size-4" />
         </span>
@@ -209,31 +208,36 @@ function AssetThumb({ asset }: { asset: StudioAsset }): React.JSX.Element {
   );
 }
 
-function AssetCard({ asset, active, checked, onOpen, onToggleCheck }: {
+function AssetCard({ asset, active, checked, onOpen, onToggleCheck, selecting, onDrag }: {
   asset: StudioAsset;
   active: boolean;
   checked: boolean;
   onOpen: () => void;
   onToggleCheck: () => void;
+  selecting: boolean;
+  onDrag?: (start: boolean) => void;
 }): React.JSX.Element {
   const title = assetTitle(asset);
   const tagCount = asset.moodTags?.length ?? 0;
   return (
     <div
       className={cn(
-        'group relative overflow-hidden rounded-[14px] border bg-white transition-colors dark:bg-[#14161a]',
-        checked
-          ? 'border-[var(--coss-brand)] ring-2 ring-[var(--coss-ring)]'
-          : active
-            ? 'border-zinc-400 dark:border-zinc-500'
-            : 'border-black/[0.08] hover:border-black/[0.16] dark:border-white/[0.08] dark:hover:border-white/[0.16]',
+        'vault-card group', checked && 'is-checked', active && 'is-active',
       )}
     >
       <button
         type="button"
-        onClick={onOpen}
-        aria-label={`查看「${title}」详情`}
-        className="block w-full cursor-pointer text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-500/60"
+        draggable={Boolean(onDrag)}
+        onDragStart={event => {
+          event.dataTransfer.effectAllowed = 'copy';
+          event.dataTransfer.setData('application/x-kenshio-asset', 'image');
+          onDrag?.(true);
+        }}
+        onDragEnd={() => onDrag?.(false)}
+        onClick={selecting ? onToggleCheck : onOpen}
+        aria-pressed={selecting ? checked : undefined}
+        aria-label={selecting ? `切换选择「${title}」` : `查看「${title}」详情`}
+        className="block w-full cursor-pointer text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--coss-ring)]"
       >
         <div className="relative aspect-square w-full overflow-hidden bg-zinc-100 dark:bg-zinc-900">
           <AssetThumb asset={asset} />
@@ -247,15 +251,12 @@ function AssetCard({ asset, active, checked, onOpen, onToggleCheck }: {
               </span>
             )}
           </div>
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-zinc-950/85 via-zinc-950/30 to-transparent px-2 pb-1.5 pt-8">
-            <p className="truncate text-[12px] font-medium text-white">{title}</p>
-            <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-zinc-200">
-              <span>{KIND_LABELS[asset.kind] ?? '媒体'}</span>
-              <span aria-hidden="true">·</span>
-              <span>{formatBytes(asset.bytes)}</span>
-              <span aria-hidden="true">·</span>
-              <span className="inline-flex items-center gap-0.5"><Tag className="size-2.5" />{tagCount}</span>
-            </div>
+        </div>
+        <div className="vault-caption">
+          <p className="truncate text-[13px] font-medium">{title}</p>
+          <div className="mt-0.5 flex items-center justify-between gap-1 whitespace-nowrap text-[12px] text-[var(--coss-muted)]">
+            <span className="inline-flex min-w-0 items-center gap-1"><Tag className="size-3 shrink-0" /><span className="truncate">{asset.moodTags?.[0] || (asset.kind === 'image' ? '未分类' : KIND_LABELS[asset.kind] ?? '媒体')}</span>{tagCount > 1 && ` +${tagCount - 1}`}</span>
+            <span className="shrink-0">{formatBytes(asset.bytes)}</span>
           </div>
         </div>
       </button>
@@ -268,12 +269,7 @@ function AssetCard({ asset, active, checked, onOpen, onToggleCheck }: {
         }}
         aria-pressed={checked}
         aria-label={checked ? `取消选择「${title}」` : `选择「${title}」`}
-        className={cn(
-          'absolute left-1.5 top-1.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-md border backdrop-blur-sm transition-colors',
-          checked
-            ? 'border-teal-500 bg-teal-600 text-white'
-            : 'border-white/70 bg-white/80 text-transparent hover:text-zinc-400 dark:border-zinc-500/60 dark:bg-zinc-900/80 dark:hover:text-zinc-300',
-        )}
+        className={cn('vault-check', selecting && 'is-selecting')}
       >
         <Check className="size-3.5" />
       </button>
@@ -304,6 +300,16 @@ export function MediaVaultView(props: {
   const [query, setQuery] = React.useState('');
   const [debouncedQuery, setDebouncedQuery] = React.useState('');
   const [untaggedOnly, setUntaggedOnly] = React.useState(false);
+  const [category, setCategory] = React.useState<Category>(null);
+  const [batchTag, setBatchTag] = React.useState('');
+  const [filtersOpen, setFiltersOpen] = React.useState(false);
+  const [categoriesOpen, setCategoriesOpen] = React.useState(false);
+  const [toolsOpen, setToolsOpen] = React.useState(false);
+  const [uploadFiles, setUploadFiles] = React.useState<File[] | null>(null);
+  const [multiSelect, setMultiSelect] = React.useState(false);
+  const [dragged, setDragged] = React.useState<string[]>([]);
+  const [queue, setQueue] = React.useState<UploadQueue | null>(null);
+  const uploadEpoch = React.useRef(0);
   const [sort, setSort] = React.useState<MediaSort>('created_desc');
   const [assets, setAssets] = React.useState<StudioAsset[]>([]);
   const [total, setTotal] = React.useState(0);
@@ -311,8 +317,8 @@ export function MediaVaultView(props: {
   const [loading, setLoading] = React.useState(false);
   const [loadingMore, setLoadingMore] = React.useState(false);
   const [error, setError] = React.useState('');
-  const [selectedSha, setSelectedSha] = React.useState<string | null>(null);
-  const [lightboxSha, setLightboxSha] = React.useState<string | null>(null);
+  const [selectedKey, setSelectedKey] = React.useState<string | null>(null);
+  const [lightboxKey, setLightboxKey] = React.useState<string | null>(null);
   const [selection, setSelection] = React.useState<Set<string>>(() => new Set());
   const [captionDraft, setCaptionDraft] = React.useState('');
   const [ocrDraft, setOcrDraft] = React.useState('');
@@ -340,18 +346,23 @@ export function MediaVaultView(props: {
   const appliedKeyRef = React.useRef('');
   const uploadInputRef = React.useRef<HTMLInputElement | null>(null);
   const importInputRef = React.useRef<HTMLInputElement | null>(null);
+  const detailRef = React.useRef<HTMLElement | null>(null);
 
-  const activeScopeKey = scopeMode === 'session' ? scope.scopeKey : scopeMode;
-  const uploadScope = scopeMode === 'all' ? '' : activeScopeKey;
+  const activeScopeKey = mediaScope(scopeMode, scope.scopeKey);
+  const uploadScope = activeScopeKey === 'all' ? '' : activeScopeKey;
+  const exportTarget = mediaExportTarget(activeScopeKey, selection.size);
   const selected = React.useMemo(
-    () => (selectedSha ? assets.find((asset) => asset.sha256 === selectedSha) ?? null : null),
-    [assets, selectedSha],
+    () => (selectedKey ? assets.find((asset) => assetKey(asset) === selectedKey) ?? null : null),
+    [assets, selectedKey],
   );
   const lightboxAsset = React.useMemo(
-    () => (lightboxSha ? assets.find((asset) => asset.sha256 === lightboxSha) ?? null : null),
-    [assets, lightboxSha],
+    () => (lightboxKey ? assets.find((asset) => assetKey(asset) === lightboxKey) ?? null : null),
+    [assets, lightboxKey],
   );
-  const hasFilters = Boolean(role || reviewStatus || query.trim() || untaggedOnly || sort !== 'created_desc');
+  const hasFilters = Boolean(role || reviewStatus || query.trim() || category || untaggedOnly || sort !== 'created_desc');
+  const selecting = multiSelect || selection.size > 0;
+  const canBatch = Boolean(uploadScope) && !busy && !loading;
+  const imagesSelected = selection.size > 0 && assets.filter(a => selection.has(a.sha256) && a.kind === 'image').length === selection.size;
 
   const runBusy = React.useCallback(async (label: string, task: () => Promise<void>) => {
     if (busyRef.current) return;
@@ -367,7 +378,7 @@ export function MediaVaultView(props: {
 
   // 作用域/筛选切换竞态：只认最后一次请求，旧响应不得覆盖新列表。
   const load = React.useCallback((mode: 'replace' | 'append' = 'replace') => {
-    const targetScope = scopeMode === 'session' ? scope.scopeKey : scopeMode;
+    const targetScope = activeScopeKey;
     if (!targetScope) {
       loadSeqRef.current += 1;
       offsetRef.current = 0;
@@ -390,6 +401,7 @@ export function MediaVaultView(props: {
       ...(reviewStatus ? { reviewStatus } : {}),
       ...(debouncedQuery.trim() ? { q: debouncedQuery.trim() } : {}),
       ...(untaggedOnly ? { untagged: true } : {}),
+      ...category,
       sort,
       limit: PAGE_SIZE,
       offset: requestOffset,
@@ -397,6 +409,10 @@ export function MediaVaultView(props: {
       .then((data) => {
         if (seq !== loadSeqRef.current) return;
         setStats(data.stats);
+        if (mode === 'replace') {
+          const visible = new Set(data.assets.map(asset => asset.sha256));
+          setSelection(prev => new Set([...prev].filter(sha => visible.has(sha))));
+        }
         setTotal(data.total);
         setAssets((prev) => (mode === 'append' ? mergeAssets(prev, data.assets) : data.assets));
         offsetRef.current = requestOffset + data.assets.length;
@@ -407,38 +423,53 @@ export function MediaVaultView(props: {
       })
       .finally(() => {
         if (seq !== loadSeqRef.current) return;
-        if (mode === 'append') setLoadingMore(false);
-        else setLoading(false);
+        setLoadingMore(false);
+        setLoading(false);
       });
-  }, [scopeMode, scope.scopeKey, role, reviewStatus, debouncedQuery, untaggedOnly, sort]);
+  }, [activeScopeKey, role, reviewStatus, debouncedQuery, untaggedOnly, sort, category]);
+
+  const reload = React.useRef(load);
+  const editTarget = React.useRef(selectedKey);
+  React.useLayoutEffect(() => {
+    reload.current = load;
+    editTarget.current = selectedKey;
+  }, [load, selectedKey]);
+  React.useLayoutEffect(() => {
+    setQueue(null);
+    setUploadFiles(null);
+    setCategoriesOpen(false);
+    setStats(null);
+    setCategory(null);
+    setBatchTag('');
+    return () => { uploadEpoch.current += 1; };
+  }, [activeScopeKey]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedQuery(query), 260);
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  React.useEffect(() => {
-    const key = [activeScopeKey, role, reviewStatus, debouncedQuery, untaggedOnly ? '1' : '0', sort].join('|');
+  React.useLayoutEffect(() => {
+    const key = JSON.stringify([activeScopeKey, role, reviewStatus, debouncedQuery, untaggedOnly, sort, category]);
     if (appliedKeyRef.current !== key) {
       appliedKeyRef.current = key;
       offsetRef.current = 0;
       setAssets([]);
       setTotal(0);
       setSelection(new Set());
-      setSelectedSha(null);
-      setLightboxSha(null);
+      setMultiSelect(false);
+      setDragged([]);
+      setBatchTag(category && 'tag' in category ? category.tag : '');
+      setSelectedKey(null);
+      setLightboxKey(null);
       setError('');
     }
     load('replace');
-  }, [activeScopeKey, debouncedQuery, load, role, reviewStatus, sort, untaggedOnly]);
+  }, [activeScopeKey, debouncedQuery, load, role, reviewStatus, sort, untaggedOnly, category]);
 
-  React.useEffect(() => { setStats(null); }, [activeScopeKey]);
-
-  // 公共表情库视图：上传默认就是"表情包 + global"，省掉两步手动选择。
+  // 离开公共库后，不把直接审核通过的表情包角色带回会话。
   React.useEffect(() => {
-    if (scopeMode !== 'global') return;
-    setUploadRole('meme');
-    setAutoEnrich(true);
+    setUploadRole(scopeMode === 'global' ? 'meme' : 'ephemeral');
   }, [scopeMode]);
 
   // 以资产 sha 为界重置草稿：上传后资产晚一步进入列表时也能正确回填，
@@ -478,9 +509,9 @@ export function MediaVaultView(props: {
   }, [audioSha, audioScopeKey]);
 
   // 资产被清理/刷新出当前页时自动收起灯箱，避免遮罩消失但滚动锁没释放。
-  const lightboxMissing = Boolean(lightboxSha) && !lightboxAsset;
+  const lightboxMissing = Boolean(lightboxKey) && !lightboxAsset;
   React.useEffect(() => {
-    if (lightboxMissing) setLightboxSha(null);
+    if (lightboxMissing) setLightboxKey(null);
   }, [lightboxMissing]);
 
   React.useEffect(() => {
@@ -488,7 +519,7 @@ export function MediaVaultView(props: {
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setLightboxSha(null);
+      if (event.key === 'Escape') setLightboxKey(null);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => {
@@ -499,7 +530,7 @@ export function MediaVaultView(props: {
 
   const applyAsset = React.useCallback((next: StudioAsset) => {
     setAssets((prev) => {
-      const index = prev.findIndex((item) => item.sha256 === next.sha256);
+      const index = prev.findIndex((item) => assetKey(item) === assetKey(next));
       if (index === -1) return prev;
       const copy = prev.slice();
       copy[index] = next;
@@ -508,14 +539,17 @@ export function MediaVaultView(props: {
   }, []);
 
   const resetFilters = () => {
+    setCategory(null);
     setRole('');
     setReviewStatus('');
     setQuery('');
+    setDebouncedQuery('');
     setUntaggedOnly(false);
     setSort('created_desc');
   };
 
   const toggleSelect = (sha: string) => {
+    if (busy || loading) return;
     const checked = selection.has(sha);
     if (!checked && selection.size >= MAX_BATCH) {
       showToast(`批量操作单次上限 ${MAX_BATCH} 条，请先取消部分选择。`, 'info');
@@ -544,8 +578,8 @@ export function MediaVaultView(props: {
       setNewTag('');
       return;
     }
-    if (tagsDraft.length >= 24) {
-      showToast('情绪标签最多 24 个，请先删除一些。', 'info');
+    if (tagsDraft.length >= 12 || value.length > 32) {
+      showToast('情绪标签最多 12 个，每个不超过 32 个字符。', 'info');
       return;
     }
     setTagsDraft((prev) => [...prev, value]);
@@ -577,9 +611,9 @@ export function MediaVaultView(props: {
           moodTags: tagsDraft,
         }, targetScope);
         applyAsset(result.asset);
-        setTagsDraft(result.asset.moodTags ?? []);
+        if (editTarget.current === selectedKey) setTagsDraft(result.asset.moodTags ?? []);
         // 说明：改角色/审核态会影响顶部 KPI（未打标、待审），保存后顺带刷新一次统计。
-        load('replace');
+        reload.current();
         if (result.enrichError) showToast(`已保存，但 AI 打标失败，请稍后点「重新 AI 打标」重试（${result.enrichError}）`, 'error');
         else showToast('素材信息已保存。', 'success');
       } catch (err) {
@@ -596,6 +630,8 @@ export function MediaVaultView(props: {
       try {
         const result = await patchAsset(target, { reEnrich: true }, targetScope);
         applyAsset(result.asset);
+        reload.current();
+        if (editTarget.current !== selectedKey) return;
         setCaptionDraft(result.asset.caption ?? '');
         setOcrDraft(result.asset.ocrText ?? '');
         setTagsDraft(result.asset.moodTags ?? []);
@@ -615,7 +651,7 @@ export function MediaVaultView(props: {
       try {
         applyAsset(await reviewAsset(target, status, targetScope));
         // 顶部 KPI（待审/表情包计数）必须跟着单条操作走，不能等下一次整页加载。
-        load('replace');
+        reload.current();
         showToast(status === 'approved' ? '已通过审核。' : '已拒绝该素材。', 'success');
       } catch (err) {
         showToast(`${friendlyError(err)} 操作未完成，请稍后重试。`, 'error');
@@ -630,7 +666,7 @@ export function MediaVaultView(props: {
     void runBusy('正在更新角色…', async () => {
       try {
         applyAsset(await setAssetRole(target, nextRole, targetScope));
-        load('replace');
+        reload.current();
         showToast(nextRole === 'meme' ? '已转为表情包。' : nextRole === 'pinned' ? '已转为收藏。' : '已转为普通媒体。', 'success');
       } catch (err) {
         showToast(`${friendlyError(err)} 操作未完成，请稍后重试。`, 'error');
@@ -647,7 +683,7 @@ export function MediaVaultView(props: {
       try {
         const result = await patchAsset(target, { scopeKey: 'global' }, targetScope);
         applyAsset(result.asset);
-        load('replace');
+        reload.current();
         showToast('已晋升至全群公共库，所有群都可检索使用。', 'success');
       } catch (err) {
         showToast(`${friendlyError(err)} 晋升未完成，请稍后重试。`, 'error');
@@ -655,9 +691,9 @@ export function MediaVaultView(props: {
     });
   };
 
-  const runBatch = (action: MediaBatchAction, batchRole?: MediaRole) => {
-    if (busy || selection.size === 0) return;
-    if (scopeMode === 'all') {
+  const runBatch = (action: MediaBatchAction, batchRole?: MediaRole, tag?: string, shas = [...selection]) => {
+    if (busy || loading || shas.length === 0) return;
+    if (activeScopeKey.trim() === 'all') {
       showToast('「全部范围」下无法确定元数据归属，请切到具体会话或公共表情库后再批量操作。', 'info');
       return;
     }
@@ -665,24 +701,29 @@ export function MediaVaultView(props: {
       showToast('请先选择具体会话。', 'info');
       return;
     }
-    if (action === 'enrich' && selection.size > MAX_ENRICH_BATCH) {
+    if (action === 'enrich' && shas.length > MAX_ENRICH_BATCH) {
       showToast(`AI 打标单批上限 ${MAX_ENRICH_BATCH} 条，请先减少选择。`, 'info');
       return;
     }
-    const shas = [...selection];
+    if ((action === 'add_tag' || action === 'remove_tag') && (!tag?.trim() || !shas.every(sha =>
+      assets.some(asset => asset.sha256 === sha && asset.kind === 'image' && asset.scopeKey === activeScopeKey)))) return;
+    const key = appliedKeyRef.current;
     void runBusy(BATCH_BUSY_LABELS[action], async () => {
       try {
-        const result = await batchMedia(action, shas, activeScopeKey, batchRole);
-        setBatchResult({ action, ok: result.ok, failed: result.failed, errors: result.errors });
+        const result = await batchMedia(action, shas, activeScopeKey, batchRole, tag?.trim());
+        reload.current();
+        if (key !== appliedKeyRef.current) return;
+        if (result.failed) setBatchResult({ action, ok: result.ok, failed: result.failed, errors: result.errors });
+        if (selected && shas.includes(selected.sha256)) setSelectedKey(null);
         setBatchExpanded(false);
         setSelection(new Set());
+        setMultiSelect(false);
         showToast(
           result.failed > 0
             ? `${BATCH_RESULT_LABELS[action]}完成：成功 ${result.ok} 条，失败 ${result.failed} 条。`
             : `${BATCH_RESULT_LABELS[action]}完成：成功 ${result.ok} 条。`,
           result.failed > 0 ? 'info' : 'success',
         );
-        load('replace');
       } catch (err) {
         showToast(
           isApiStatus(err, 400)
@@ -694,43 +735,29 @@ export function MediaVaultView(props: {
     });
   };
 
-  const pickUpload = (file: File | undefined) => {
-    if (!file) return;
-    if (!uploadScope) {
-      showToast(
-        scopeMode === 'all'
-          ? '「全部作用域」模式不支持上传，请先切回具体会话或公共表情库。'
-          : '请先选择或输入作用域，再上传素材。',
-        'info',
-      );
-      return;
-    }
-    const mime = file.type.toLowerCase();
-    const lower = file.name.toLowerCase();
-    const isImage = mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|avif|heic|heif)$/.test(lower);
-    const isAudio = mime.startsWith('audio/') || /\.(mp3|wav|ogg|oga|m4a|aac|flac|opus|amr|silk)$/.test(lower);
-    if (!isImage && !isAudio) {
-      showToast('仅支持图片或音频文件，请重新选择。', 'error');
-      return;
-    }
-    const limitBytes = isAudio ? 15 * 1024 * 1024 : 10 * 1024 * 1024;
-    if (file.size > limitBytes) {
-      showToast('文件超过上限：图片 10MB / 音频 15MB，请压缩后重试。', 'error');
-      return;
-    }
+  const runUploads = (next: UploadQueue) => {
+    if (busy || !uploadScope || uploadScope !== next.options.scopeKey) return;
+    const epoch = uploadEpoch.current;
+    const current = () => epoch === uploadEpoch.current;
     void runBusy('正在上传…', async () => {
-      try {
-        const result = await uploadMedia(file, { scopeKey: uploadScope, role: uploadRole, autoEnrich });
-        setSelectedSha(result.asset.sha256);
-        load('replace');
-        if (result.enrichError) showToast(`已入库但 AI 打标失败，请稍后重试重新打标（${result.enrichError}）`, 'error');
-        else showToast(result.enriched ? `已上传「${assetTitle(result.asset)}」并完成 AI 打标。` : `已上传「${assetTitle(result.asset)}」。`, 'success');
-      } catch (err) {
-        if (isApiStatus(err, 413)) showToast('文件过大：图片上限 10MB、音频上限 15MB，请压缩后重试。', 'error');
-        else if (isApiStatus(err, 415)) showToast('编码无法识别，请选择常见格式后重试（PNG/JPEG/WebP/MP3/WAV/OGG）。', 'error');
-        else showToast(`${friendlyError(err)} 上传未完成，请稍后重试。`, 'error');
+      const saved = await processUploads(next, uploadMedia, setQueue, current);
+      if (current() && saved.length) {
+        if (next.items.length === 1 && saved[0]?.sha) setSelectedKey(assetKey({ scopeKey: uploadScope, sha256: saved[0].sha }));
+        reload.current();
       }
     });
+  };
+
+  const pickUploads = (files: File[]) => {
+    if (busy || !files.length) return;
+    try {
+      runUploads(prepareUploads(files, { scopeKey: uploadScope, role: uploadRole, autoEnrich,
+        ...(category && 'tag' in category ? { tag: category.tag } : {}),
+      }));
+      setUploadFiles(null);
+    } catch (err) {
+      showToast(`${friendlyError(err)} 请检查上传范围和文件数量后重试。`, 'error');
+    }
   };
 
   const pickImport = (file: File | undefined) => {
@@ -753,7 +780,7 @@ export function MediaVaultView(props: {
             `${result.autoEnrich ? `，自动打标 ${result.enriched ?? 0} 条` : ''}。`,
           result.rejected.length > 0 ? 'info' : 'success',
         );
-        load('replace');
+        reload.current();
       } catch (err) {
         showToast(isApiStatus(err, 409) ? '已有导入正在进行，请稍后再查看结果。' : `${friendlyError(err)} 导入未完成，请稍后重试。`, 'error');
       }
@@ -763,16 +790,13 @@ export function MediaVaultView(props: {
   const exportZip = () => {
     if (busy) return;
     const shas = [...selection];
-    const scopedExport = scopeMode === 'session' && Boolean(activeScopeKey);
-    if (shas.length === 0 && !scopedExport) {
+    if (!exportTarget) {
       showToast('请先勾选要导出的素材（公共库 / 全部作用域不支持整库导出）。', 'info');
       return;
     }
     void runBusy('正在导出 ZIP…', async () => {
       try {
-        const blob = shas.length
-          ? await exportMedia(shas, scopedExport ? { scopeKey: activeScopeKey } : { all: true })
-          : await exportMedia(undefined, { scopeKey: activeScopeKey });
+        const blob = await exportMedia(shas.length ? shas : undefined, exportTarget);
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
@@ -796,7 +820,7 @@ export function MediaVaultView(props: {
           return;
         }
         showToast(`已补建 ${result.embedded} 条图文向量，跳过 ${result.skipped} 条。`, 'success');
-        load('replace');
+        reload.current();
       } catch (err) {
         showToast(`${friendlyError(err)} 补建未完成，请稍后重试。`, 'error');
       }
@@ -828,12 +852,9 @@ export function MediaVaultView(props: {
         const result = await pruneMedia(preview.days * DAY_MS, false);
         setPrunePreview(null);
         setSelection(new Set());
-        if (selectedSha) {
-          const stillAlive = assets.some((asset) => asset.sha256 === selectedSha);
-          if (!stillAlive) setSelectedSha(null);
-        }
+        setSelectedKey(null);
         showToast(`已清理 ${result.deleted} 条长期未用素材，释放 ${formatBytes(result.bytes)}。`, 'success');
-        load('replace');
+        reload.current();
       } catch (err) {
         showToast(`${friendlyError(err)} 清理未完成，请稍后重试。`, 'error');
       } finally {
@@ -842,164 +863,44 @@ export function MediaVaultView(props: {
     });
   };
 
-  const kpis = [
-    {
-      label: '总资产',
-      value: stats ? String(stats.total) : '—',
-      hint: stats ? `普通 ${stats.ephemeral} · 收藏 ${stats.pinned}` : '等待统计',
-    },
-    {
-      label: '存储占用',
-      value: stats ? formatBytes(stats.bytes) : '—',
-      hint: '相同文件只存一份',
-    },
-    {
-      label: '表情包',
-      value: stats ? String(stats.memes) : '—',
-      hint: '跨会话可复用',
-    },
-    {
-      label: '待审核',
-      value: stats ? String(stats.pendingReview) : '—',
-      hint: stats?.pendingReview ? '需要人工确认' : '暂无待审核',
-    },
-    {
-      label: '未打标',
-      value: stats ? String(stats.untagged) : '—',
-      hint: '可批量 AI 打标',
-    },
-  ];
+  const showLibrary = Boolean(stats?.total || hasFilters);
+  const categoryName = category && ('tag' in category ? category.tag : '未分类');
+  const filters = [ROLE_LABELS[role as MediaRole], REVIEW_LABELS[reviewStatus as StudioAsset['reviewStatus']],
+    untaggedOnly && '未打标', categoryName, sort !== 'created_desc' && SORT_OPTIONS.find(item => item.value === sort)?.label].filter(Boolean);
+  const completed = queue?.items.filter(item => item.state !== 'waiting' && item.state !== 'uploading').length ?? 0;
+  const failed = queue?.items.filter(item => item.state === 'failed').length ?? 0;
 
   return (
-    <section className="space-y-4" data-view="media-vault" data-theme={props.theme}>
-      <header className="flex flex-wrap items-end justify-between gap-2">
-        <div>
-          <h1 className="text-[17px] font-semibold tracking-[-0.01em] text-zinc-900 dark:text-zinc-50">媒体与表情包</h1>
-          <p className="mt-0.5 text-[12px] text-zinc-500 dark:text-zinc-400">图片与表情包库：预览、审核、打标与长期未用清理</p>
+    <section className={cn('vault', selecting && 'pb-60')} data-view="media-vault"
+      onDragOver={event => {
+        if (!event.dataTransfer.types.includes('Files')) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = uploadScope && !busy ? 'copy' : 'none';
+      }}
+      onDrop={event => {
+        if (!event.dataTransfer.types.includes('Files')) return;
+        event.preventDefault();
+        if (uploadScope && !busy) setUploadFiles(Array.from(event.dataTransfer.files));
+        else if (!uploadScope) showToast('请先选择具体会话或公共表情库。', 'info');
+      }}>
+      <header className="vault-heading">
+        <div className="min-w-0">
+          <h1>媒体库</h1>
+          {stats && <p>{stats.total} 项素材 · {formatBytes(stats.bytes)}</p>}
         </div>
-        {busy && (
-          <span className="inline-flex items-center gap-1.5 text-[12px] text-blue-600 dark:text-blue-300" aria-live="polite">
-            <Loader2 className="size-3 animate-spin" />{busyLabel}
-          </span>
-        )}
-      </header>
-
-      <div role="group" aria-label="媒体概览" className="grid grid-cols-2 gap-x-6 border-y border-black/[0.08] sm:grid-cols-3 xl:grid-cols-5 dark:border-white/[0.08]">
-        {kpis.map((kpi) => <KpiCard key={kpi.label} {...kpi} />)}
-      </div>
-
-      <div className="space-y-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <div role="group" aria-label="数据范围" className="flex items-center gap-1 text-[12.5px]">
-            {SCOPE_MODES.map((mode) => (
-              <button
-                key={mode.value}
-                type="button"
-                onClick={() => setScopeMode(mode.value)}
-                aria-pressed={scopeMode === mode.value}
-                title={mode.hint}
-                className={cn(
-                  'cursor-pointer px-1.5 py-1 transition-colors',
-                  scopeMode === mode.value
-                    ? 'font-medium text-zinc-950 dark:text-zinc-50'
-                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100',
-                )}
-              >
-                {mode.label}
-              </button>
-            ))}
-          </div>
-        </div>
-        <ScopeField
-          compact
-          scopes={scope.scopes}
-          value={scope.scopeKey}
-          onChange={scope.setScopeKey}
-          loading={scope.loading}
-          error={scope.error}
-          manual={scope.manual}
-          onManualChange={scope.setManual}
-          reloadTitle="刷新对话范围与媒体列表"
-          onReload={() => {
-            scope.reload();
-            if (activeScopeKey) load('replace');
-          }}
-        />
-        {scopeMode !== 'session' && (
-          <div className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--coss-brand-soft)] px-3 py-2 text-[12px] text-[var(--coss-muted)]">
-            <HardDrive className="size-3.5" />
-            {scopeMode === 'global'
-              ? '当前查看公共表情库（global），上传将直接进入公共库；上方作用域仅用于「仅当前会话」模式。'
-              : '当前查看全部作用域的媒体；上传需先切回具体会话或公共表情库；上方作用域仅用于「仅当前会话」模式。'}
-          </div>
-        )}
-      </div>
-
-      <div className="space-y-2 border-b border-black/[0.08] pb-3 text-[13px] dark:border-white/[0.08]">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
-            <span className="shrink-0">角色</span>
-            <Select selectSize="sm" wrapperClassName="w-24" className="h-8 text-[12px]" value={role} onValueChange={setRole} aria-label="按角色筛选">
-              <option value="">全部</option>
-              {Object.entries(ROLE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </Select>
-          </div>
-          <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
-            <span className="shrink-0">审核</span>
-            <Select selectSize="sm" wrapperClassName="w-24" className="h-8 text-[12px]" value={reviewStatus} onValueChange={setReviewStatus} aria-label="按审核状态筛选">
-              <option value="">全部</option>
-              {Object.entries(REVIEW_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </Select>
-          </div>
-          <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
-            <span className="shrink-0">排序</span>
-            <Select selectSize="sm" wrapperClassName="w-28" className="h-8 text-[12px]" value={sort} onValueChange={(next) => setSort(next as MediaSort)} aria-label="排序方式">
-              {SORT_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
-            </Select>
-          </div>
-          <label className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
-            <Switch size="sm" checked={untaggedOnly} onCheckedChange={setUntaggedOnly} aria-label="仅显示未打标资产" />
-            仅未打标
-          </label>
-          <label className="relative min-w-40 flex-1 sm:max-w-64">
-            <Search className="pointer-events-none absolute left-2 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
-            <input
-              className={cn(INPUT, 'w-full pl-7')}
-              placeholder="搜索描述 / 文字 / 标签"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              aria-label="搜索媒体资产"
-            />
-          </label>
-          {hasFilters && (
-            <button type="button" className={BTN} onClick={resetFilters} aria-label="重置筛选条件">
-              重置筛选
-            </button>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 border-t border-zinc-100 pt-2 dark:border-zinc-800/80">
-          <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
-            <span className="shrink-0">上传角色</span>
-            <Select selectSize="sm" wrapperClassName="w-28" className="h-8 text-[12px]" value={uploadRole} onValueChange={(next) => setUploadRole(next as MediaRole)} aria-label="上传后的资产角色">
-              <option value="ephemeral">普通媒体</option>
-              <option value="meme">表情包</option>
-            </Select>
-          </div>
-          <label className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
-            <Switch size="sm" checked={autoEnrich} onCheckedChange={setAutoEnrich} aria-label="上传后自动进行 AI 打标" />
-            自动 AI 打标
-          </label>
-          <button
-            type="button"
-            className={BTN_PRIMARY}
-            onClick={() => uploadInputRef.current?.click()}
-            disabled={busy || !uploadScope}
-            aria-label="上传图片或音频素材"
-            title={uploadScope ? `上传至 ${uploadScope}` : '请先选定作用域'}
-          >
-            <Upload className="size-3.5" />直接上传
+        <div className="vault-actions">
+          {busy && <span className="inline-flex items-center gap-1.5" role="status"><Loader2 className="size-4 animate-spin" />{busyLabel}</span>}
+          <button type="button" className={BTN} aria-expanded={toolsOpen} aria-controls="vault-tools" onClick={() => setToolsOpen(!toolsOpen)}>
+            <Wrench className="size-4" />工具
           </button>
+          {scopeMode !== 'all' && <button type="button" className={BTN_PRIMARY} onClick={() => setUploadFiles([])}
+            disabled={busy || !uploadScope} aria-label="上传图片或音频素材" title={uploadScope ? `上传至 ${uploadScope}` : '请先选择会话'}>
+            <Upload className="size-4" />上传素材
+          </button>}
+        </div>
+      </header>
+      <div id="vault-tools" hidden={!toolsOpen}>
+        <div className="vault-actions vault-tools">
           <button type="button" className={BTN} onClick={() => setImportOpen(true)} disabled={busy} aria-label="导入 ZIP 媒体包">
             <FileArchive className="size-3.5" />导入 ZIP
           </button>
@@ -1007,13 +908,13 @@ export function MediaVaultView(props: {
             type="button"
             className={BTN}
             onClick={exportZip}
-            disabled={busy || (scopeMode !== 'session' && selection.size === 0)}
+            disabled={busy || !exportTarget}
             aria-label="导出素材 ZIP"
             title={selection.size ? `导出选中的 ${selection.size} 个素材` : '导出当前作用域的素材'}
           >
             <Download className="size-3.5" />导出 ZIP
           </button>
-          <span className="inline-flex items-center gap-1 text-zinc-500 dark:text-zinc-400">
+          <span className="inline-flex flex-wrap items-center gap-1 text-zinc-500 dark:text-zinc-400">
             <Trash2 className="size-3.5" />
             <Select
               selectSize="sm"
@@ -1026,7 +927,7 @@ export function MediaVaultView(props: {
               {[7, 30, 90].map((days) => <option key={days} value={days}>保留 {days} 天</option>)}
             </Select>
             <button type="button" className={BTN} onClick={startPrune} disabled={busy} aria-label={`预演清理超过 ${pruneDays} 天的长期未用素材`}>
-              清理长期未用
+              预演全库清理
             </button>
             <button
               type="button"
@@ -1040,20 +941,19 @@ export function MediaVaultView(props: {
               补建图文向量
             </button>
           </span>
-          <span className="ml-auto text-[12px] text-zinc-500 dark:text-zinc-400">
-            上传至 <code className="font-mono">{uploadScope || '未选定'}</code>
-            {scopeMode === 'all' && <span className="ml-1 text-amber-600 dark:text-amber-400">请先选定作用域</span>}
-          </span>
         </div>
+      </div>
+      <div hidden>
         <input
           ref={uploadInputRef}
           type="file"
+          multiple
           accept="image/*,audio/*"
           className="hidden"
           onChange={(event) => {
-            const file = event.target.files?.[0];
+            const files = Array.from(event.target.files ?? []);
             event.target.value = '';
-            pickUpload(file);
+            if (files.length && uploadFiles && uploadScope) setUploadFiles(files);
           }}
         />
         <input
@@ -1069,7 +969,21 @@ export function MediaVaultView(props: {
         />
       </div>
 
-      {busy && (
+      {queue && <section aria-label="上传队列" className="space-y-1 rounded-xl border border-[var(--coss-border)] p-3 text-[12px]">
+        <div className="flex flex-wrap items-center gap-2">
+          <span role="status">已处理 {completed} / {queue.items.length} · 入库 {queue.items.filter(item => item.state === 'saved').length}</span>
+          {failed > 0 && <button type="button" className={BTN} disabled={busy} onClick={() => runUploads(queue)}>重试失败项 ({failed})</button>}
+          {completed === queue.items.length && <button type="button" className={cn(ICON_BTN, 'ml-auto')} aria-label="关闭上传队列" onClick={() => setQueue(null)}><X className="size-4" /></button>}
+        </div>
+        <progress aria-label="文件处理进度" className="h-1 w-full" value={completed} max={queue.items.length} />
+        <ul className="max-h-36 overflow-y-auto">{queue.items.map((item, index) => (
+          <li className="flex justify-between gap-3 py-0.5" key={index}>
+            <span className="min-w-0 truncate" title={item.file.name}>{item.file.name}</span>
+            <span className={cn('max-w-[70%] break-words', (item.state === 'failed' || item.state === 'invalid') && 'text-red-500')}>{item.message || (item.state === 'waiting' ? '等待上传' : '上传中…')}</span>
+          </li>
+        ))}</ul>
+      </section>}
+      {busy && (!queue || completed === queue.items.length) && (
         <div className="h-0.5 w-full overflow-hidden rounded-full bg-blue-100 dark:bg-blue-950" role="progressbar" aria-label={busyLabel}>
           <div className="h-full w-1/3 animate-pulse rounded-full bg-blue-500" />
         </div>
@@ -1116,279 +1030,364 @@ export function MediaVaultView(props: {
         </div>
       )}
 
-      {!activeScopeKey ? (
-        <div className="py-10 text-center text-[13px] text-zinc-500 dark:text-zinc-400">
-          请选择一个对话范围，或在顶部切换到「公共表情库 / 全部范围」。
-        </div>
-      ) : (
-        <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_350px]">
-          <div className="min-w-0 space-y-3">
-            {error && (
-              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
-                <span>{error}</span>
-                <button type="button" className={BTN} onClick={() => load('replace')} disabled={loading}>重试</button>
-              </div>
-            )}
-
-            {loading && assets.length === 0 ? (
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-                {Array.from({ length: 8 }, (_, index) => (
-                  <div key={index} className="aspect-square animate-pulse rounded-2xl bg-zinc-100 dark:bg-zinc-900" />
-                ))}
-              </div>
-            ) : assets.length === 0 && !error ? (
-              <div className="flex flex-col items-center justify-center gap-1.5 px-6 py-10 text-center">
-                <p className="text-[13.5px] font-medium text-zinc-800 dark:text-zinc-100">
-                  {hasFilters ? '当前筛选没有素材' : '素材库还是空的'}
-                </p>
-                <p className="max-w-md text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                  {hasFilters
-                    ? '调整角色、审核或未打标筛选后再试。'
-                    : '用上方「直接上传」添加第一张图片或语音，聊天中的媒体也会自动进入这里。'}
-                </p>
-                {hasFilters && (
-                  <button type="button" className={cn(BTN, 'mt-1')} onClick={resetFilters}>
-                    清除筛选
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-                {assets.map((asset) => (
-                  <AssetCard
-                    key={asset.sha256}
-                    asset={asset}
-                    active={selectedSha === asset.sha256}
-                    checked={selection.has(asset.sha256)}
-                    onOpen={() => {
-                      setSelectedSha(asset.sha256);
-                      if (asset.kind === 'image') setLightboxSha(asset.sha256);
-                    }}
-                    onToggleCheck={() => toggleSelect(asset.sha256)}
-                  />
-                ))}
-              </div>
-            )}
-
-            {assets.length > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200/90 bg-white/70 px-3 py-2 text-[13px] dark:border-zinc-800 dark:bg-zinc-900/50">
-                <span className="text-zinc-500 dark:text-zinc-400">
-                  已显示 <b className="text-zinc-800 dark:text-zinc-100">{assets.length}</b> / 共 <b className="text-zinc-800 dark:text-zinc-100">{total}</b> 条
-                  {loadingMore && <span className="ml-2 text-blue-600 dark:text-blue-300">正在加载…</span>}
-                </span>
-                {assets.length < total ? (
-                  <button type="button" className={BTN} onClick={() => load('append')} disabled={loadingMore || loading}>
-                    加载更多（剩余 {Math.max(0, total - assets.length)} 条）
-                  </button>
-                ) : (
-                  <span className="text-[12px] text-zinc-400 dark:text-zinc-500">已全部加载</span>
-                )}
-              </div>
-            )}
+      <div className="vault-panel">
+        <div className="vault-scope">
+          <div role="group" aria-label="数据范围" className="vault-modes">
+            {SCOPE_MODES.map(mode => <button key={mode.value} type="button" title={mode.hint}
+              onClick={() => setScopeMode(mode.value)} aria-pressed={scopeMode === mode.value}>{mode.label}</button>)}
           </div>
-
-          <aside className={cn('min-w-0 space-y-3 self-start border-t border-black/[0.07] pt-4 text-[13px] dark:border-white/[0.07] xl:sticky xl:top-4 xl:max-h-[calc(100vh-2rem)] xl:overflow-y-auto xl:border-l xl:border-t-0 xl:pl-5 xl:pt-0', selection.size > 0 && 'pb-24')}>
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">资产详情</p>
-              {selected && (
-                <button type="button" className={ICON_BTN} onClick={() => setSelectedSha(null)} aria-label="关闭资产详情">
-                  <X className="size-3.5" />
-                </button>
-              )}
+          {scopeMode === 'session' && <ScopeField
+            compact
+            scopes={scope.scopes}
+            value={scope.scopeKey}
+            onChange={scope.setScopeKey}
+            loading={scope.loading}
+            error={scope.error}
+            manual={scope.manual}
+            onManualChange={scope.setManual}
+            reloadTitle="刷新对话范围与媒体列表"
+            onReload={() => {
+              scope.reload();
+              if (activeScopeKey) load('replace');
+            }}
+          />}
+          {scopeMode !== 'session' && (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--coss-brand-soft)] px-3 py-2 text-[12px] text-[var(--coss-muted)]">
+              <HardDrive className="size-3.5" />
+              {scopeMode === 'global'
+                ? '上传将直接进入跨会话共享的公共表情库。'
+                : '勾选导出包含相同文件的所有范围记录。上传和批量修改请切换到具体会话或公共表情库。'}
             </div>
+          )}
+        </div>
 
-            {!selected ? (
-              <div className="space-y-2 py-4 text-center">
-                <ImageIcon className="mx-auto size-6 text-zinc-300 dark:text-zinc-600" />
-                <p className="text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">点开任意素材查看预览、元信息与内联编辑。</p>
+        <div className="vault-workspace">
+          {activeScopeKey && showLibrary && stats && <aside className="vault-rail" data-open={categoriesOpen || dragged.length > 0}>
+            <div role="group" aria-label="媒体概览" className="vault-nav">
+              <button type="button" aria-pressed={!hasFilters} onClick={resetFilters}><LayoutGrid />全部素材<span>{stats.total}</span></button>
+              <button type="button" aria-pressed={role === 'meme'} onClick={() => { resetFilters(); setRole('meme'); }}><Images />表情包<span>{stats.memes}</span></button>
+              <button type="button" aria-pressed={role === 'ephemeral'} onClick={() => { resetFilters(); setRole('ephemeral'); }}><FileText />普通媒体<span>{stats.ephemeral}</span></button>
+              <button type="button" aria-pressed={role === 'pinned'} onClick={() => { resetFilters(); setRole('pinned'); }}><Bookmark />收藏<span>{stats.pinned}</span></button>
+              <button type="button" aria-pressed={reviewStatus === 'pending'} onClick={() => { resetFilters(); setReviewStatus('pending'); }}><Clock3 />待审核<span>{stats.pendingReview}</span></button>
+              <button type="button" aria-pressed={untaggedOnly} onClick={() => setUntaggedOnly(!untaggedOnly)}><Tag />未打标<span>{stats.untagged}</span></button>
+            </div>
+            <CategoryShelf key={activeScopeKey} stats={stats} category={category} select={setCategory} dragging={dragged.length}
+              preview={(sha, scopeKey) => <MediaImage sha={sha} scopeKey={scopeKey} alt="" className="pointer-events-none size-8 shrink-0 overflow-hidden rounded-md object-cover" />}
+              drop={canBatch ? tag => { runBatch('add_tag', undefined, tag, dragged); setDragged([]); } : undefined} />
+          </aside>}
+          <div className="vault-main">
+            {activeScopeKey && showLibrary && <div className="vault-toolbar">
+              <label className="vault-search">
+                <Search className="size-4 shrink-0" />
+                <input type="search" placeholder="搜索描述、文字或标签" value={query} onChange={event => setQuery(event.target.value)} aria-label="搜索媒体资产" />
+              </label>
+              {stats && <button type="button" className="vault-btn vault-category-toggle" aria-expanded={categoriesOpen} onClick={() => setCategoriesOpen(!categoriesOpen)}><Tags className="size-4" />分类</button>}
+              <button type="button" className={BTN} aria-expanded={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}><SlidersHorizontal className="size-4" />筛选</button>
+              <button type="button" className={BTN} aria-pressed={selecting} disabled={busy || !assets.length}
+                onClick={() => { setMultiSelect(!selecting); setSelection(new Set()); }}><SquareCheckBig className="size-4" />{selecting ? '退出多选' : '多选'}</button>
+            </div>}
+            {filtersOpen && activeScopeKey && showLibrary && <div className="vault-actions vault-filters">
+              <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+                <span className="shrink-0">角色</span>
+                <Select selectSize="sm" wrapperClassName="w-24" className="h-8 text-[12px]" value={role} onValueChange={setRole} aria-label="按角色筛选">
+                  <option value="">全部</option>
+                  {Object.entries(ROLE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </Select>
+              </div>
+              <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+                <span className="shrink-0">审核</span>
+                <Select selectSize="sm" wrapperClassName="w-24" className="h-8 text-[12px]" value={reviewStatus} onValueChange={setReviewStatus} aria-label="按审核状态筛选">
+                  <option value="">全部</option>
+                  {Object.entries(REVIEW_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                </Select>
+              </div>
+              <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+                <span className="shrink-0">排序</span>
+                <Select selectSize="sm" wrapperClassName="w-28" className="h-8 text-[12px]" value={sort} onValueChange={(next) => setSort(next as MediaSort)} aria-label="排序方式">
+                  {SORT_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                </Select>
+              </div>
+            </div>}
+            {activeScopeKey && hasFilters && <div className="vault-actions vault-summary">
+              <span>{loading ? '正在检索…' : `${total} 项`}{filters.length > 0 && ` · ${filters.join(' / ')}`}</span>
+              <button type="button" onClick={resetFilters} aria-label="重置筛选条件">重置筛选</button>
+            </div>}
+            {!activeScopeKey ? (
+              <div className="vault-empty">
+                <Images aria-hidden="true" />
+                <h2>{scope.loading ? '正在加载会话…' : '选择会话以查看媒体'}</h2>
+                {!scope.loading && <p>也可以切换到公共表情库，或浏览全部范围。</p>}
               </div>
             ) : (
-              <>
-                {selected.kind === 'image' && (
-                  <button
-                    type="button"
-                    onClick={() => setLightboxSha(selected.sha256)}
-                    className="group relative block w-full cursor-pointer overflow-hidden rounded-xl border border-zinc-200/80 bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-950"
-                    aria-label="打开大图灯箱"
-                  >
-                    <MediaImage
-                      sha={selected.sha256}
-                      scopeKey={selected.scopeKey}
-                      alt={selected.caption || '素材预览'}
-                      className="max-h-60 w-full object-contain"
-                    />
-                    <span className="pointer-events-none absolute bottom-1.5 right-1.5 rounded-md bg-zinc-950/65 px-1.5 py-0.5 text-[12px] text-white opacity-0 transition-opacity group-hover:opacity-100">查看大图</span>
-                  </button>
-                )}
-                {selected.kind === 'video' && (
-                  <video
-                    controls
-                    preload="metadata"
-                    src={mediaBlobUrl(selected.sha256, { scopeKey: selected.scopeKey })}
-                    className="max-h-52 w-full rounded-xl bg-black"
-                    aria-label="视频预览"
-                  />
-                )}
-                {selected.kind === 'audio' && (
-                  <div className="space-y-1.5 rounded-xl border border-violet-200/70 bg-violet-50/50 p-2.5 dark:border-violet-900/50 dark:bg-violet-950/20">
-                    <div className="flex items-center gap-1.5 text-[12px] font-medium text-violet-700 dark:text-violet-300">
-                      <Volume2 className="size-3.5" />语音资产
+              <div className={cn('vault-content', selected && 'has-detail')}>
+                <div className="min-w-0 space-y-3">
+                  {error && (
+                    <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+                      <span>{error}</span>
+                      <button type="button" className={BTN} onClick={() => load('replace')} disabled={loading}>重试</button>
                     </div>
-                    {audioError ? (
-                      <p className="text-[12px] text-red-600 dark:text-red-400">{audioError}</p>
-                    ) : audioUrl ? (
-                      <audio controls src={audioUrl} className="w-full" aria-label="资产音频播放" />
-                    ) : (
-                      <p className="text-[12px] text-zinc-500 dark:text-zinc-400">正在加载音频…</p>
-                    )}
-                  </div>
-                )}
-                {selected.kind !== 'image' && selected.kind !== 'audio' && selected.kind !== 'video' && (
-                  <div className="flex h-24 flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-zinc-200 bg-zinc-50 text-[12px] text-zinc-400 dark:border-zinc-800 dark:bg-zinc-950/40">
-                    <FileText className="size-5" />{KIND_LABELS[selected.kind] ?? '文件'}资产暂不支持内联预览
-                  </div>
-                )}
+                  )}
 
-                <div className="space-y-1 rounded-xl border border-zinc-200/80 p-2.5 dark:border-zinc-800">
-                  <MetaRow label="类型" value={`${KIND_LABELS[selected.kind] ?? selected.kind} · ${selected.mime || selected.ext}`} />
-                  <MetaRow label="体积" value={formatBytes(selected.bytes)} />
-                  <MetaRow label="角色" value={ROLE_LABELS[selected.role]} />
-                  <MetaRow label="审核" value={REVIEW_LABELS[selected.reviewStatus]} />
-                  <MetaRow label="创建" value={formatDateTime(selected.createdAt)} />
-                  <MetaRow label="最近访问" value={formatDateTime(selected.lastAccessAt)} />
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="shrink-0 text-zinc-500 dark:text-zinc-400">sha256</span>
-                    <button
-                      type="button"
-                      onClick={() => void copySha(selected.sha256)}
-                      className="inline-flex min-w-0 cursor-pointer items-center gap-1 font-mono text-[12px] text-zinc-600 hover:text-zinc-900 hover:underline dark:text-zinc-300 dark:hover:text-zinc-100"
-                      title={selected.sha256}
-                      aria-label="复制完整 sha256"
-                    >
-                      <span className="truncate">{shaShort(selected.sha256)}</span>
-                      <Copy className="size-3 shrink-0" />
-                    </button>
-                  </div>
-                  <MetaRow label="作用域" value={selected.scopeKey} mono />
-                </div>
+                  {loading && assets.length === 0 ? (
+                    <div className="vault-grid">
+                      {Array.from({ length: 8 }, (_, index) => (
+                        <div key={index} className="aspect-square animate-pulse rounded-2xl bg-zinc-100 dark:bg-zinc-900" />
+                      ))}
+                    </div>
+                  ) : assets.length === 0 && !error ? (
+                    <div className="vault-empty">
+                      {hasFilters ? <Search aria-hidden="true" /> : <Images aria-hidden="true" />}
+                      <h2>{hasFilters ? '没有匹配的素材' : '这里还没有素材'}</h2>
+                      {hasFilters ? <button type="button" className={BTN} onClick={resetFilters}>清除筛选</button>
+                        : uploadScope ? <>
+                          <p>拖入图片或音频，或从设备中选择文件。</p>
+                          <button type="button" className={BTN} disabled={busy} onClick={() => setUploadFiles([])}><CloudUpload className="size-4" />选择文件</button>
+                        </> : <p>切换到具体会话或公共表情库后即可上传。</p>}
+                    </div>
+                  ) : (
+                    <div className="vault-grid">
+                      {assets.map((asset) => (
+                        <AssetCard
+                          key={assetKey(asset)}
+                          asset={asset}
+                          active={selectedKey === assetKey(asset)}
+                          checked={selection.has(asset.sha256)}
+                          selecting={selecting}
+                          onDrag={canBatch && asset.kind === 'image' && (!selection.size || (imagesSelected && selection.has(asset.sha256)))
+                            ? start => setDragged(start ? selection.size ? [...selection] : [asset.sha256] : []) : undefined}
+                          onOpen={() => {
+                            setSelectedKey(assetKey(asset));
+                            if (asset.kind === 'image') setLightboxKey(assetKey(asset));
+                            else window.requestAnimationFrame(() => detailRef.current?.scrollIntoView({ block: 'nearest' }));
+                          }}
+                          onToggleCheck={() => toggleSelect(asset.sha256)}
+                        />
+                      ))}
+                    </div>
+                  )}
 
-                <div className="flex flex-wrap gap-1.5">
-                  <button type="button" className={BTN_SUCCESS} onClick={() => quickReview('approved')} disabled={busy || selected.reviewStatus === 'approved'}>通过</button>
-                  <button type="button" className={BTN_DANGER} onClick={() => quickReview('rejected')} disabled={busy || selected.reviewStatus === 'rejected'}>拒绝</button>
-                  <button type="button" className={BTN} onClick={() => quickRole('meme')} disabled={busy || selected.role === 'meme'}>转表情包</button>
-                  <button type="button" className={BTN} onClick={() => quickRole('pinned')} disabled={busy || selected.role === 'pinned'}>转收藏</button>
-                  {selected.role === 'meme' && selected.scopeKey !== 'global' && (
-                    <button
-                      type="button"
-                      className={BTN}
-                      onClick={promoteToGlobal}
-                      disabled={busy}
-                      title="把这个表情包放进全群公共库，所有群都能检索使用"
-                    >
-                      晋升至全群公共库
-                    </button>
+                  {assets.length > 0 && (
+                    <div className="vault-footer">
+                      <span className="text-zinc-500 dark:text-zinc-400">
+                        已显示 <b className="text-zinc-800 dark:text-zinc-100">{assets.length}</b> / 共 <b className="text-zinc-800 dark:text-zinc-100">{total}</b> 条
+                        {loadingMore && <span className="ml-2 text-blue-600 dark:text-blue-300">正在加载…</span>}
+                      </span>
+                      {assets.length < total ? (
+                        <button type="button" className={BTN} onClick={() => load('append')} disabled={loadingMore || loading}>
+                          加载更多（剩余 {Math.max(0, total - assets.length)} 条）
+                        </button>
+                      ) : (
+                        <span className="text-[12px] text-zinc-400 dark:text-zinc-500">已全部加载</span>
+                      )}
+                    </div>
                   )}
                 </div>
 
-                {(selected.caption || selected.ocrText || selected.transcript) && (
-                  <div className="space-y-1.5 rounded-xl border border-zinc-200/80 p-2.5 dark:border-zinc-800">
-                    <p className="text-[12px] font-medium text-zinc-700 dark:text-zinc-300">识别文本</p>
-                    {selected.caption && <p className="whitespace-pre-wrap leading-relaxed text-zinc-600 dark:text-zinc-300">{selected.caption}</p>}
-                    {selected.ocrText && (
-                      <p className="max-h-24 overflow-y-auto whitespace-pre-wrap text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">{selected.ocrText}</p>
-                    )}
-                    {selected.transcript && (
-                      <div className="space-y-1">
-                        <p className="text-[12px] text-zinc-500 dark:text-zinc-400">语音转写</p>
-                        <p className="max-h-28 overflow-y-auto whitespace-pre-wrap text-[12px] leading-relaxed text-zinc-600 dark:text-zinc-300">{selected.transcript}</p>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                <div className="space-y-2 rounded-xl border border-zinc-200/80 p-2.5 dark:border-zinc-800">
-                  <p className="text-[12px] font-medium text-zinc-700 dark:text-zinc-300">内联编辑</p>
-                  <label className="block text-[12px] text-zinc-500 dark:text-zinc-400">
-                    描述 caption
-                    <textarea
-                      className={TEXTAREA}
-                      rows={2}
-                      value={captionDraft}
-                      onChange={(event) => setCaptionDraft(event.target.value)}
-                      placeholder="为这个素材写一句描述"
-                    />
-                  </label>
-                  <label className="block text-[12px] text-zinc-500 dark:text-zinc-400">
-                    OCR 文本
-                    <textarea
-                      className={TEXTAREA}
-                      rows={2}
-                      value={ocrDraft}
-                      onChange={(event) => setOcrDraft(event.target.value)}
-                      placeholder="图片中的文字（可留空）"
-                    />
-                  </label>
-                  <div>
-                    <div className="flex items-center justify-between text-[12px] text-zinc-500 dark:text-zinc-400">
-                      <span>情绪标签</span>
-                      <span className="text-[12px] text-zinc-400">{tagsDraft.length}</span>
-                    </div>
-                    <div className="mt-1 flex flex-wrap gap-1">
-                      {tagsDraft.length === 0 && <span className="text-[12px] text-zinc-400">暂无标签，回车即可添加</span>}
-                      {tagsDraft.map((tag) => (
-                        <span key={tag} className="inline-flex items-center gap-1 rounded-full bg-zinc-100 px-2 py-0.5 text-[12px] text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
-                          {tag}
-                          <button type="button" onClick={() => removeTag(tag)} aria-label={`移除标签 ${tag}`} className="cursor-pointer text-zinc-400 transition-colors hover:text-red-500">
-                            <X className="size-2.5" />
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                    <div className="mt-1.5 flex gap-1">
-                      <input
-                        className={cn(INPUT, 'min-w-0 flex-1 py-1 text-[12px]')}
-                        value={newTag}
-                        onChange={(event) => setNewTag(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Enter') {
-                            event.preventDefault();
-                            addTag();
-                          }
-                        }}
-                        placeholder="输入标签后回车"
-                        aria-label="新增情绪标签"
-                      />
-                      <button type="button" className={BTN} onClick={addTag} disabled={!newTag.trim() || busy} aria-label="添加情绪标签">添加</button>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5 pt-0.5">
-                    <button type="button" className={BTN_PRIMARY} onClick={saveEdit} disabled={busy} aria-label="保存素材信息">保存</button>
-                    <button type="button" className={BTN} onClick={reEnrich} disabled={busy} aria-label="重新进行 AI 打标">
-                      <Sparkles className="size-3.5" />重新 AI 打标
+                {selected && <aside ref={detailRef} className={cn('vault-detail min-w-0 space-y-3 self-start', selection.size > 0 && 'pb-24')}>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">资产详情</p>
+                    <button type="button" className={ICON_BTN} onClick={() => setSelectedKey(null)} aria-label="关闭资产详情">
+                      <X className="size-3.5" />
                     </button>
                   </div>
-                </div>
-              </>
-            )}
-          </aside>
-        </div>
-      )}
 
-      {selection.size > 0 && (
+                      {selected.kind === 'image' && (
+                        <button
+                          type="button"
+                          onClick={() => setLightboxKey(assetKey(selected))}
+                          className="group relative block w-full cursor-pointer overflow-hidden rounded-xl border border-zinc-200/80 bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-950"
+                          aria-label="打开大图灯箱"
+                        >
+                          <MediaImage
+                            sha={selected.sha256}
+                            scopeKey={selected.scopeKey}
+                            alt={selected.caption || '素材预览'}
+                            className="max-h-60 w-full object-contain"
+                          />
+                          <span className="pointer-events-none absolute bottom-1.5 right-1.5 rounded-md bg-zinc-950/65 px-1.5 py-0.5 text-[12px] text-white opacity-0 transition-opacity group-hover:opacity-100">查看大图</span>
+                        </button>
+                      )}
+                      {selected.kind === 'video' && (
+                        <video
+                          controls
+                          preload="metadata"
+                          src={mediaBlobUrl(selected.sha256, { scopeKey: selected.scopeKey })}
+                          className="max-h-52 w-full rounded-xl bg-black"
+                          aria-label="视频预览"
+                        />
+                      )}
+                      {selected.kind === 'audio' && (
+                        <div className="space-y-1.5 rounded-xl border border-violet-200/70 bg-violet-50/50 p-2.5 dark:border-violet-900/50 dark:bg-violet-950/20">
+                          <div className="flex items-center gap-1.5 text-[12px] font-medium text-violet-700 dark:text-violet-300">
+                            <Volume2 className="size-3.5" />语音资产
+                          </div>
+                          {audioError ? (
+                            <p className="text-[12px] text-red-600 dark:text-red-400">{audioError}</p>
+                          ) : audioUrl ? (
+                            <audio controls src={audioUrl} className="w-full" aria-label="资产音频播放" />
+                          ) : (
+                            <p className="text-[12px] text-zinc-500 dark:text-zinc-400">正在加载音频…</p>
+                          )}
+                        </div>
+                      )}
+                      {selected.kind !== 'image' && selected.kind !== 'audio' && selected.kind !== 'video' && (
+                        <div className="flex h-24 flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-zinc-200 bg-zinc-50 text-[12px] text-zinc-400 dark:border-zinc-800 dark:bg-zinc-950/40">
+                          <FileText className="size-5" />{KIND_LABELS[selected.kind] ?? '文件'}资产暂不支持内联预览
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <MetaRow label="类型" value={`${KIND_LABELS[selected.kind] ?? selected.kind} · ${selected.mime || selected.ext}`} />
+                        <MetaRow label="体积" value={formatBytes(selected.bytes)} />
+                        <MetaRow label="角色" value={ROLE_LABELS[selected.role]} />
+                        <MetaRow label="审核" value={REVIEW_LABELS[selected.reviewStatus]} />
+                        <MetaRow label="创建" value={formatDateTime(selected.createdAt)} />
+                        <MetaRow label="最近访问" value={formatDateTime(selected.lastAccessAt)} />
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="shrink-0 text-zinc-500 dark:text-zinc-400">sha256</span>
+                          <button
+                            type="button"
+                            onClick={() => void copySha(selected.sha256)}
+                            className="inline-flex min-w-0 cursor-pointer items-center gap-1 font-mono text-[12px] text-zinc-600 hover:text-zinc-900 hover:underline dark:text-zinc-300 dark:hover:text-zinc-100"
+                            title={selected.sha256}
+                            aria-label="复制完整 sha256"
+                          >
+                            <span className="truncate">{shaShort(selected.sha256)}</span>
+                            <Copy className="size-3 shrink-0" />
+                          </button>
+                        </div>
+                        <MetaRow label="作用域" value={selected.scopeKey} mono />
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        <button type="button" className={BTN_SUCCESS} onClick={() => quickReview('approved')} disabled={busy || selected.reviewStatus === 'approved'}>通过</button>
+                        <button type="button" className={BTN_DANGER} onClick={() => quickReview('rejected')} disabled={busy || selected.reviewStatus === 'rejected'}>拒绝</button>
+                        <button type="button" className={BTN} onClick={() => quickRole('meme')} disabled={busy || selected.role === 'meme'}>转表情包</button>
+                        <button type="button" className={BTN} onClick={() => quickRole('pinned')} disabled={busy || selected.role === 'pinned'}>转收藏</button>
+                        {selected.role === 'meme' && selected.scopeKey !== 'global' && (
+                          <button
+                            type="button"
+                            className={BTN}
+                            onClick={promoteToGlobal}
+                            disabled={busy}
+                            title="把这个表情包放进全群公共库，所有群都能检索使用"
+                          >
+                            晋升至全群公共库
+                          </button>
+                        )}
+                      </div>
+
+                      {(selected.caption || selected.ocrText || selected.transcript) && (
+                        <div className="space-y-1.5 border-t border-[var(--coss-border)] pt-3">
+                          <p className="text-[12px] font-medium text-zinc-700 dark:text-zinc-300">识别文本</p>
+                          {selected.caption && <p className="whitespace-pre-wrap leading-relaxed text-zinc-600 dark:text-zinc-300">{selected.caption}</p>}
+                          {selected.ocrText && (
+                            <p className="max-h-24 overflow-y-auto whitespace-pre-wrap text-[12px] leading-relaxed text-zinc-500 dark:text-zinc-400">{selected.ocrText}</p>
+                          )}
+                          {selected.transcript && (
+                            <div className="space-y-1">
+                              <p className="text-[12px] text-zinc-500 dark:text-zinc-400">语音转写</p>
+                              <p className="max-h-28 overflow-y-auto whitespace-pre-wrap text-[12px] leading-relaxed text-zinc-600 dark:text-zinc-300">{selected.transcript}</p>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="space-y-2 border-t border-[var(--coss-border)] pt-3">
+                        <p className="font-medium">编辑素材</p>
+                        <label className="block text-[12px] text-zinc-500 dark:text-zinc-400">
+                          描述
+                          <textarea
+                            className={TEXTAREA}
+                            rows={2}
+                            value={captionDraft}
+                            onChange={(event) => setCaptionDraft(event.target.value)}
+                            placeholder="为这个素材写一句描述"
+                          />
+                        </label>
+                        <label className="block text-[12px] text-zinc-500 dark:text-zinc-400">
+                          OCR 文本
+                          <textarea
+                            className={TEXTAREA}
+                            rows={2}
+                            value={ocrDraft}
+                            onChange={(event) => setOcrDraft(event.target.value)}
+                            placeholder="图片中的文字（可留空）"
+                          />
+                        </label>
+                        <div>
+                          <div className="flex items-center justify-between text-[12px] text-zinc-500 dark:text-zinc-400">
+                            <span>情绪标签</span>
+                            <span className="text-[12px] text-zinc-400">{tagsDraft.length}</span>
+                          </div>
+                          <div className="mt-1 flex flex-wrap gap-1">
+                            {tagsDraft.length === 0 && <span className="text-[12px] text-zinc-400">暂无标签，回车即可添加</span>}
+                            {tagsDraft.map((tag) => (
+                              <span key={tag} className="inline-flex items-center gap-1 rounded-full bg-zinc-100 px-2 py-0.5 text-[12px] text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200">
+                                {tag}
+                                <button type="button" onClick={() => removeTag(tag)} aria-label={`移除标签 ${tag}`} className="cursor-pointer text-zinc-400 transition-colors hover:text-red-500">
+                                  <X className="size-2.5" />
+                                </button>
+                              </span>
+                            ))}
+                          </div>
+                          <div className="mt-1.5 flex gap-1">
+                            <input
+                              className={cn(INPUT, 'min-w-0 flex-1 py-1 text-[12px]')}
+                              value={newTag}
+                              onChange={(event) => setNewTag(event.target.value)}
+                              onKeyDown={(event) => {
+                                if (event.key === 'Enter') {
+                                  event.preventDefault();
+                                  addTag();
+                                }
+                              }}
+                              placeholder="输入标签后回车"
+                              aria-label="新增情绪标签"
+                            />
+                            <button type="button" className={BTN} onClick={addTag} disabled={!newTag.trim() || busy} aria-label="添加情绪标签">添加</button>
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5 pt-0.5">
+                          <button type="button" className={BTN_PRIMARY} onClick={saveEdit} disabled={busy} aria-label="保存素材信息">保存</button>
+                          <button type="button" className={BTN} onClick={reEnrich} disabled={busy} aria-label="重新进行 AI 打标">
+                            <Sparkles className="size-3.5" />重新 AI 打标
+                          </button>
+                        </div>
+                      </div>
+                </aside>}
+              </div>
+            )}
+
+          </div>
+        </div>
+      </div>
+
+      {selecting && (
         <div
           role="region"
           aria-label="批量操作"
-          className="fixed bottom-4 left-1/2 z-30 w-[min(94vw,900px)] -translate-x-1/2 rounded-2xl border border-zinc-200/90 bg-white/95 p-2.5 shadow-[0_18px_50px_-12px_rgba(9,9,11,0.35)] backdrop-blur dark:border-zinc-700/80 dark:bg-zinc-900/95"
+          className="vault-batch fixed left-1/2 z-30 max-h-[45dvh] w-[min(94vw,680px)] -translate-x-1/2 overflow-y-auto rounded-2xl border border-[var(--coss-border-strong)] bg-[var(--coss-surface)] p-3 shadow-[var(--coss-shadow-md)]"
         >
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 text-[13px] font-medium text-zinc-800 dark:text-zinc-100">已选 {selection.size} 项</span>
+            <span role="status" className="mr-1 font-medium text-[var(--coss-brand-fg)]">已选 {selection.size} 项</span>
             <button type="button" className={BTN} onClick={selectAllLoaded} disabled={busy} aria-label="全选已加载素材">全选已加载</button>
-            <button type="button" className={BTN_SUCCESS} onClick={() => runBatch('approve')} disabled={busy}>批量通过</button>
-            <button type="button" className={BTN_DANGER} onClick={() => runBatch('reject')} disabled={busy}>批量拒绝</button>
-            <button type="button" className={BTN} onClick={() => runBatch('set_role', 'meme')} disabled={busy}>批量转表情包</button>
-            <button type="button" className={BTN_AMBER} onClick={() => runBatch('enrich')} disabled={busy} title={`单批上限 ${MAX_ENRICH_BATCH} 条`}>批量 AI 打标</button>
-            <button type="button" className={cn(BTN, 'ml-auto')} onClick={() => setSelection(new Set())} disabled={busy} aria-label="取消选择">取消选择</button>
+            <button type="button" className={cn(BTN, 'ml-auto')} onClick={() => { setSelection(new Set()); setMultiSelect(false); }} disabled={busy} aria-label="取消选择">取消选择</button>
+            {selection.size > 0 && <button type="button" className={BTN} disabled={busy} onClick={exportZip}>导出选中项</button>}
           </div>
+          {selection.size > 0 && scopeMode !== 'all' && <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-[var(--coss-border)] pt-2">
+              <button type="button" className={BTN_SUCCESS} onClick={() => runBatch('approve')} disabled={!canBatch}>批量通过</button>
+              <button type="button" className={BTN_DANGER} onClick={() => runBatch('reject')} disabled={!canBatch}>批量拒绝</button>
+              <button type="button" className={BTN} onClick={() => runBatch('set_role', 'meme')} disabled={!canBatch}>批量转表情包</button>
+              <button type="button" className={BTN_AMBER} onClick={() => runBatch('enrich')} disabled={!canBatch} title={`单批上限 ${MAX_ENRICH_BATCH} 条`}>批量 AI 打标</button>
+          </div>}
+          {scopeMode !== 'all' && imagesSelected && <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            <input className={cn(INPUT, 'min-w-20 flex-1')} aria-label="批量情绪标签" placeholder="选择或输入标签" value={batchTag} maxLength={32}
+              list="media-batch-tags" onChange={event => setBatchTag(event.target.value)} />
+            <datalist id="media-batch-tags">{stats?.tags.map(({ tag }) => <option key={tag} value={tag} />)}</datalist>
+            <button type="button" className={BTN_PRIMARY} disabled={!canBatch || !batchTag.trim()} onClick={() => runBatch('add_tag', undefined, batchTag)}>添加标签</button>
+            <button type="button" className={BTN} disabled={!canBatch || !batchTag.trim()} onClick={() => runBatch('remove_tag', undefined, batchTag)}>移除标签</button>
+          </div>}
         </div>
       )}
 
@@ -1398,17 +1397,17 @@ export function MediaVaultView(props: {
           role="dialog"
           aria-modal="true"
           aria-label="媒体大图预览"
-          onClick={() => setLightboxSha(null)}
+          onClick={() => setLightboxKey(null)}
         >
           <div
-            className="relative flex max-h-[94vh] w-full max-w-5xl flex-col items-center gap-2.5"
+            className="relative flex max-h-[94dvh] w-full max-w-5xl flex-col items-center gap-2.5 overflow-y-auto"
             onClick={(event) => event.stopPropagation()}
           >
             <button
               type="button"
               autoFocus
-              onClick={() => setLightboxSha(null)}
-              className="absolute -top-1 right-0 z-10 inline-flex size-8 cursor-pointer items-center justify-center rounded-full bg-zinc-900/80 text-zinc-200 transition-colors hover:bg-zinc-800"
+              onClick={() => setLightboxKey(null)}
+              className="absolute right-0 top-0 z-10 inline-flex size-9 cursor-pointer items-center justify-center rounded-full bg-zinc-900/80 text-zinc-200 transition-colors hover:bg-zinc-800"
               aria-label="关闭大图"
             >
               <X className="size-4" />
@@ -1426,6 +1425,14 @@ export function MediaVaultView(props: {
               <span>{REVIEW_LABELS[lightboxAsset.reviewStatus]}</span>
               <span>{formatBytes(lightboxAsset.bytes)}</span>
               <span>{formatDateTime(lightboxAsset.createdAt)}</span>
+              <button type="button" className="rounded-lg bg-white/10 px-3 py-2 text-white" onClick={() => {
+                setLightboxKey(null);
+                window.requestAnimationFrame(() => detailRef.current?.scrollIntoView({ block: 'start' }));
+              }}>编辑详情</button>
+              {lightboxAsset.reviewStatus === 'pending' && selected === lightboxAsset && <>
+                <button type="button" className="rounded-lg bg-emerald-700 px-3 py-2 text-white" disabled={busy} onClick={() => { quickReview('approved'); setLightboxKey(null); }}>通过</button>
+                <button type="button" className="rounded-lg bg-red-700 px-3 py-2 text-white" disabled={busy} onClick={() => { quickReview('rejected'); setLightboxKey(null); }}>拒绝</button>
+              </>}
               {lightboxAsset.moodTags?.length > 0 && (
                 <span className="flex flex-wrap gap-1">
                   {lightboxAsset.moodTags.map((tag) => (
@@ -1437,6 +1444,38 @@ export function MediaVaultView(props: {
           </div>
         </div>
       )}
+
+      <Modal open={uploadFiles !== null} onOpenChange={open => { if (!open) setUploadFiles(null); }}
+        title="上传素材" description={scopeMode === 'global' ? '上传到公共表情库，所有会话都可使用。' : `上传至会话 ${uploadScope}`}
+        footer={<>
+          <button type="button" className={BTN} onClick={() => setUploadFiles(null)}>取消</button>
+          <button type="button" className={BTN_PRIMARY} disabled={!uploadScope || busy || !uploadFiles?.length}
+            onClick={() => uploadFiles && pickUploads(uploadFiles)}><Upload className="size-4" />{scopeMode === 'global' ? '确认公开上传' : '开始上传'}</button>
+        </>}>
+        <div className="space-y-4 text-[13px]">
+          <button type="button" className="vault-drop" onClick={() => uploadInputRef.current?.click()} disabled={busy || !uploadScope}>
+            <CloudUpload className="size-6" />
+            {uploadFiles?.length ? `已选择 ${uploadFiles.length} 个文件 · 重新选择` : '拖入或选择图片、音频'}
+            <span>一次最多 100 个 · 图片 10 MB / 音频 15 MB</span>
+          </button>
+          {uploadFiles && uploadFiles.length > 0 && <ul className="max-h-32 overflow-y-auto">{uploadFiles.map((file, i) => <li className="truncate" key={i}>{file.name}</li>)}</ul>}
+          <div className="vault-actions">
+            <div className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+              <span className="shrink-0">上传角色</span>
+              <Select selectSize="sm" wrapperClassName="w-28" className="h-8 text-[12px]" value={uploadRole} onValueChange={(next) => setUploadRole(next as MediaRole)} aria-label="上传后的资产角色">
+                <option value="ephemeral">普通媒体</option>
+                <option value="meme">表情包</option>
+              </Select>
+            </div>
+            <label className="inline-flex items-center gap-1.5 text-zinc-500 dark:text-zinc-400">
+              <Switch size="sm" checked={autoEnrich} onCheckedChange={setAutoEnrich} aria-label="上传后自动进行 AI 打标" />
+              自动 AI 打标
+            </label>
+          </div>
+          {uploadRole === 'meme' && <p>以表情包上传将直接通过审核。</p>}
+          {category && 'tag' in category && <p>图片将加入「{category.tag}」分类。</p>}
+        </div>
+      </Modal>
 
       <Modal
         open={importOpen}

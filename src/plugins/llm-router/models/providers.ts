@@ -6,10 +6,10 @@ import {
   type ModelCapabilities,
   type ModelOverrideEntry,
 } from '../catalog.ts';
-import { validateModelUid } from './sources.ts';
 import { maskBaseUrlForView } from './secrets.ts';
 import {
   CAPABILITY_KEYS,
+  validateModelUid,
   callParams,
   capabilities,
   fail,
@@ -24,7 +24,7 @@ import {
   type Obj,
   type ProviderView,
 } from './shared.ts';
-import { loadStore, withSchema, withStoreWrite, writeStoreFiles } from './store.ts';
+import { loadStore, withStoreWrite, writeStoreFiles } from './store.ts';
 
 export function buildRoleRefIndex(roles: Obj): Map<string, string[]> {
   const index = new Map<string, string[]>();
@@ -46,7 +46,6 @@ export function buildProviderView(
   override: Obj | undefined,
   roleRefIndex: Map<string, string[]>,
 ): ProviderView {
-  const parts = splitModelUid(uid);
   const modelCapabilities = capabilities(entry.capabilities);
   const overrideCapabilities = plain(override?.capabilities) ? override.capabilities : undefined;
   const effectiveCapabilities: ModelCapabilities = { ...modelCapabilities };
@@ -57,19 +56,19 @@ export function buildProviderView(
       }
     }
   }
-  const enable = override?.enabled !== false;
+  const enabled = override?.enabled !== false;
   const sourceEnabled = source ? source.enabled !== false : true;
   const view: ProviderView = {
     ...modelMetadataView(entry),
     uid,
     id: uid,
-    sourceId: typeof entry.endpointId === 'string' ? entry.endpointId : (parts?.endpointId ?? ''),
-    model: typeof entry.modelId === 'string' ? entry.modelId : (parts?.modelId ?? ''),
+    sourceId: entry.endpointId as string,
+    model: entry.modelId as string,
     protocol: typeof source?.protocol === 'string' ? source.protocol : '',
     baseUrl: maskBaseUrlForView(source?.baseUrl),
-    enable,
+    enabled,
     sourceEnabled,
-    effectiveEnabled: enable && sourceEnabled,
+    effectiveEnabled: enabled && sourceEnabled,
     manual: entry.manual === true,
     capabilities: modelCapabilities,
     effectiveCapabilities,
@@ -174,7 +173,7 @@ async function writeOverrides(
     else nextOverrides[normalized] = next;
     if (!isDeepStrictEqual(nextOverrides, store.overrides)) {
       writeStoreFiles(dataDir, [
-        { name: 'endpoints.json', value: withSchema({ ...store.endpoints, overrides: nextOverrides }) },
+        { name: 'endpoints.json', value: { ...store.endpoints, overrides: nextOverrides } },
       ]);
     }
     const parts = splitModelUid(normalized);
@@ -259,14 +258,20 @@ function parseManualModelInput(raw: unknown): {
   uid: string;
   endpointId: string;
   modelId: string;
+  createOnly: boolean;
   entry?: Obj;
 } {
   if (!plain(raw)) fail(400, 'Invalid model payload: expected a JSON object');
   const sourceId = typeof raw.sourceId === 'string' ? raw.sourceId.trim() : '';
   const modelId = typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
-  const rawUid =
-    raw.uid !== undefined ? raw.uid : sourceId && modelId ? `${sourceId}/${modelId}` : undefined;
-  const parsed = validateModelUid(rawUid);
+  if (!sourceId || sourceId.includes('/') || !modelId ||
+      Object.keys(raw).some((key) => !['sourceId', 'modelId', 'entry', 'createOnly'].includes(key))) {
+    fail(400, 'Invalid model payload: expected sourceId, modelId and optional entry, createOnly');
+  }
+  if (has(raw, 'createOnly') && typeof raw.createOnly !== 'boolean') {
+    fail(400, 'Invalid model payload: "createOnly" must be a boolean');
+  }
+  const parsed = validateModelUid(`${sourceId}/${modelId}`);
   let entry: Obj | undefined;
   if (has(raw, 'entry')) {
     if (!plain(raw.entry)) fail(400, 'Invalid model payload: "entry" must be a JSON object');
@@ -286,17 +291,18 @@ function parseManualModelInput(raw: unknown): {
     }
     entry = raw.entry;
   }
-  return { ...parsed, ...(entry ? { entry } : {}) };
+  return { ...parsed, createOnly: raw.createOnly === true, ...(entry ? { entry } : {}) };
 }
 
 export async function addManualModel(dataDir: string, rawInput: unknown): Promise<ProviderView> {
   const parsed = parseManualModelInput(rawInput);
   return withStoreWrite(dataDir, () => {
     const store = loadStore(dataDir);
+    const existing = store.catalog[parsed.uid];
+    if (existing && parsed.createOnly) fail(409, `Model "${parsed.uid}" already exists`);
     if (!store.endpointIds.has(parsed.endpointId)) {
       fail(400, `Unknown source "${parsed.endpointId}": create the provider source first`);
     }
-    const existing = store.catalog[parsed.uid];
     if (existing && existing.manual !== true) {
       fail(
         409,
@@ -371,15 +377,15 @@ export async function addManualModel(dataDir: string, rawInput: unknown): Promis
       else delete nextEntry[key];
     }
     const writes: Array<{ name: 'endpoints.json' | 'model-catalog.json'; value: unknown }> = [
-      { name: 'model-catalog.json', value: { ...store.catalogRaw, [parsed.uid]: nextEntry } },
+      { name: 'model-catalog.json', value: { ...store.catalog, [parsed.uid]: nextEntry } },
     ];
     if (store.ignoredUids.includes(parsed.uid)) {
       writes.unshift({
         name: 'endpoints.json',
-        value: withSchema({
+        value: {
           ...store.endpoints,
           ignoredUids: store.ignoredUids.filter((uid) => uid !== parsed.uid),
-        }),
+        },
       });
     }
     writeStoreFiles(dataDir, writes);
@@ -406,7 +412,7 @@ export async function deleteModel(dataDir: string, uid: string): Promise<DeleteM
     const entry = store.catalog[normalized];
     if (!entry) fail(404, `Model "${normalized}" not found`);
     const ignored = entry.manual !== true;
-    const nextCatalog: Obj = { ...store.catalogRaw };
+    const nextCatalog: Obj = { ...store.catalog };
     delete nextCatalog[normalized];
     const nextOverrides: Obj = { ...store.overrides };
     const hadOverride = has(nextOverrides, normalized);
@@ -420,11 +426,11 @@ export async function deleteModel(dataDir: string, uid: string): Promise<DeleteM
     if (hadOverride || !isDeepStrictEqual(nextIgnored, store.ignoredUids)) {
       writes.unshift({
         name: 'endpoints.json',
-        value: withSchema({
+        value: {
           ...store.endpoints,
           overrides: nextOverrides,
           ignoredUids: nextIgnored,
-        }),
+        },
       });
     }
     writeStoreFiles(dataDir, writes);
@@ -456,10 +462,10 @@ export async function restoreIgnoredModel(
     writeStoreFiles(dataDir, [
       {
         name: 'endpoints.json',
-        value: withSchema({
+        value: {
           ...store.endpoints,
           ignoredUids: store.ignoredUids.filter((item) => item !== normalized),
-        }),
+        },
       },
     ]);
     return { uid: normalized, restored: true } as const;

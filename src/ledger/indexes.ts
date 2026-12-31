@@ -2,7 +2,10 @@ import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
 import { quoteFtsTerms, segmentText } from './fts-tokenizer.ts';
-import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
+import {
+  assertLedgerLayout, getLedgerMeta, readVectorMetadata, setLedgerMetaValue, vectorTableDdl,
+  VEC_COLD_TABLE, VEC_HOT_TABLE, VECTOR_INDEX_MARKER, type VectorIndexMarker,
+} from './schema.ts';
 
 /**
  * 账本索引层：
@@ -17,26 +20,21 @@ import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
  */
 
 /** 活跃向量表名（rowid = atoms.seq）。 */
-export const VEC_INDEX_TABLE = 'vec_atoms_hot';
+export const VEC_INDEX_TABLE = VEC_HOT_TABLE;
 /** 活跃冷记忆向量表（仍参与检索，不是回收站）。 */
-export const VEC_INDEX_COLD_TABLE = 'vec_atoms_cold';
+export const VEC_INDEX_COLD_TABLE = VEC_COLD_TABLE;
 
 /** 幂等标记：`ledger_meta['vec_index']` 存 JSON `{ dimension, driver, type, modelId }`。 */
-export const VECTOR_INDEX_MARKER = 'vec_index';
+export { VECTOR_INDEX_MARKER };
 const VECTOR_LIFECYCLE_DIRTY = 'vec_lifecycle_dirty';
 
-export type LedgerDriver = 'better-sqlite3' | 'node:sqlite';
+export type LedgerDriver = VectorIndexMarker['driver'];
 
 export interface VectorIndexOptions {
   db: Database;
   dimension: number;
   driver?: LedgerDriver;
-  /**
-   * @deprecated 在线 vec0 表统一为 `float32`（与回填/查询/恢复的字节序一致）；
-   * 该字段仅为兼容旧调用点保留，不再影响列类型。压缩类型只用于离线归档。
-   */
-  type?: 'float' | 'int8';
-  /** 向量模型标识；换模型时标记失配并触发重建。 */
+  /** 向量模型标识；换模型时等待显式重建。 */
   modelId?: string;
   /** 手动重建会替换兼容索引并清除目标模型和维度的向量归档。 */
   rebuild?: boolean;
@@ -58,44 +56,10 @@ export interface VectorIndexStatus {
   reason?: string;
 }
 
-interface VectorIndexMarker {
-  dimension: number;
-  driver: LedgerDriver;
-  type: 'float' | 'int8';
-  modelId: string;
-  generation?: string;
-  degraded?: boolean;
-  reason?: string;
-}
-
-const SAFE_VECTOR_TABLES = new Set([VEC_INDEX_TABLE, VEC_INDEX_COLD_TABLE]);
-
 function tableExists(db: Database, name: string): boolean {
   return Boolean(
     db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
   );
-}
-
-function readMarker(db: Database): VectorIndexMarker | undefined {
-  const raw = getLedgerMeta(db, VECTOR_INDEX_MARKER);
-  if (!raw) return undefined;
-  try {
-    const parsed = JSON.parse(raw) as Partial<VectorIndexMarker>;
-    if (typeof parsed.dimension !== 'number' || !Number.isInteger(parsed.dimension)) return undefined;
-    const driver: LedgerDriver = parsed.driver === 'node:sqlite' ? 'node:sqlite' : 'better-sqlite3';
-    const type = parsed.type === 'int8' ? 'int8' : 'float';
-    return {
-      dimension: parsed.dimension,
-      driver,
-      type,
-      modelId: typeof parsed.modelId === 'string' ? parsed.modelId : '',
-      ...(typeof parsed.generation === 'string' ? { generation: parsed.generation } : {}),
-      ...(parsed.degraded === true ? { degraded: true } : {}),
-      ...(typeof parsed.reason === 'string' ? { reason: parsed.reason } : {}),
-    };
-  } catch {
-    return undefined;
-  }
 }
 
 /**
@@ -104,8 +68,8 @@ function readMarker(db: Database): VectorIndexMarker | undefined {
  */
 export function readVectorIndexMarker(
   db: Database,
-): { dimension: number; type: 'float' | 'int8'; modelId: string; generation?: string; degraded: boolean } | undefined {
-  const marker = readMarker(db);
+): { dimension: number; type: 'float'; modelId: string; generation?: string; degraded: boolean } | undefined {
+  const marker = readVectorMetadata(db);
   if (!marker) return undefined;
   return {
     dimension: marker.dimension,
@@ -128,21 +92,8 @@ function deferVectorLifecycle(db: Database): void {
   setLedgerMetaValue(db, VECTOR_LIFECYCLE_DIRTY, '1');
 }
 
-/**
- * 在线向量表 DDL：热/冷两表**一律 float32**。
- *
- * 统一编码是硬约束：回填写入的是 `Float32Array` 的裸字节，查询 MATCH 也传 float32
- * blob，恢复路径同样按 float32 解释。历史版本按 `coldType` 把热表建成 `int8[...]`，
- * 导致三条路径必有一条错、且错误被静默吞成 0 命中——这里彻底关掉那条分叉。
- */
-function vectorTableDdl(table: string, dimension: number): string {
-  if (!SAFE_VECTOR_TABLES.has(table)) throw new Error(`Invalid vector table name "${table}"`);
-  const column = `float[${dimension}]`;
-  return `CREATE VIRTUAL TABLE IF NOT EXISTS ${table} USING vec0(embedding ${column} distance_metric=cosine)`;
-}
-
 function degradedStatus(
-  options: Required<Pick<VectorIndexOptions, 'dimension' | 'driver' | 'type'>> & { modelId: string },
+  options: VectorIndexMarker,
   reason: string,
 ): VectorIndexStatus {
   return {
@@ -167,8 +118,7 @@ export function ensureVectorIndex(options: VectorIndexOptions): VectorIndexStatu
     throw new Error(`Invalid vector dimension: ${options.dimension}`);
   }
   const driver: LedgerDriver = options.driver ?? 'better-sqlite3';
-  // 在线表恒为 float32：忽略调用方传入的 type（历史 int8 档位会被判为失配并重建）。
-  const type: 'float' | 'int8' = 'float';
+  const type = 'float';
   const modelId = options.modelId ?? '';
   const { db } = options;
 
@@ -176,9 +126,10 @@ export function ensureVectorIndex(options: VectorIndexOptions): VectorIndexStatu
     throw new Error('vec0 建表/重建必须在 SQLite 事务之外执行，禁止事务内 vec0 DDL');
   }
 
+  if (assertLedgerLayout(db) !== 'current') throw new Error('Missing ledger schema');
   // 扩展加载必须在**每次启动**执行（连接级状态），不能因为 marker 命中就跳过：
   // 否则重启后新连接未加载 sqlite-vec，查询会静默失败成 0 命中。
-  const marker = readMarker(db);
+  const marker = readVectorMetadata(db);
   try {
     if (options.loadExtension) options.loadExtension(db);
     else sqliteVec.load(db);
@@ -202,6 +153,9 @@ export function ensureVectorIndex(options: VectorIndexOptions): VectorIndexStatu
     marker.modelId === modelId &&
     hotExists &&
     coldExists;
+  if (hotExists && !matches && !options.rebuild) {
+    return degradedStatus({ dimension, driver, type, modelId }, '向量配置已变更，请显式重建索引');
+  }
   if (matches && !options.rebuild) {
     try {
       if (marker.degraded || getLedgerMeta(db, VECTOR_LIFECYCLE_DIRTY) === '1') {
@@ -236,10 +190,9 @@ export function ensureVectorIndex(options: VectorIndexOptions): VectorIndexStatu
     }
     if (options.rebuild) {
       db.prepare('DELETE FROM atom_embeddings WHERE model_id = ? AND dim = ?').run(modelId, dimension);
+      db.exec(`DROP TABLE IF EXISTS ${VEC_INDEX_TABLE}`);
+      db.exec(`DROP TABLE IF EXISTS ${VEC_INDEX_COLD_TABLE}`);
     }
-    // 破坏性 DDL 必须在事务之外；先删后建保证维度/类型切换不会残留旧列定义。
-    db.exec(`DROP TABLE IF EXISTS ${VEC_INDEX_TABLE}`);
-    db.exec(`DROP TABLE IF EXISTS ${VEC_INDEX_COLD_TABLE}`);
     db.exec(vectorTableDdl(VEC_INDEX_TABLE, dimension));
     db.exec(vectorTableDdl(VEC_INDEX_COLD_TABLE, dimension));
     writeMarker(db, { dimension, driver, type, modelId, generation: randomUUID() });
@@ -375,7 +328,7 @@ export function archiveAtomVector(
   seq: number,
 ): { archived: boolean; removedHot: boolean; removedCold: boolean } {
   try {
-    const marker = readMarker(db);
+    const marker = readVectorMetadata(db);
     if (!marker?.degraded) return archiveVector(db, seq, marker?.modelId ?? '');
   } catch (error) {
     if (!missingVecModule(error)) throw error;
@@ -423,7 +376,7 @@ function archiveVector(db: Database, seq: number, modelId: string): ReturnType<t
  * 仅在归档与当前热表的模型和向量格式兼容时恢复。
  */
 export function restoreAtomVector(db: Database, seq: number): boolean {
-  const marker = readMarker(db);
+  const marker = readVectorMetadata(db);
   if (marker?.degraded) {
     deferVectorLifecycle(db);
     return false;

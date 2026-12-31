@@ -10,6 +10,7 @@ import {
   type UnifiedMessageEvent,
   type ReplyContent,
 } from '../../contracts.ts';
+import { botInstanceRoute } from '../../engine/scope.ts';
 import {
   mapDeliveryContentPaths,
   normalizePathMappings,
@@ -92,7 +93,7 @@ export const schema: PluginConfigSchema = {
     },
     replyWithQuote: {
       type: 'boolean',
-      label: '回复时引用原消息（对齐 AstrBot reply_with_quote）',
+      label: '回复时引用原消息',
       default: false,
       help: '默认关闭；开启后群聊/私聊回复都会带引用框。显式 quote 的回复不受此开关影响。',
     },
@@ -118,6 +119,8 @@ export const schema: PluginConfigSchema = {
 };
 
 export interface OneBotAdapterConfig {
+  instanceId?: string;
+  onInstanceReady?: (service: OneBotAdapterService) => void;
   mode?: 'disabled' | 'forward' | 'reverse';
   wsUrl?: string;
   reverseHost?: string;
@@ -139,13 +142,19 @@ export interface OneBotAdapterConfig {
   requireConnection?: boolean;
 }
 
-declare module '@deepseek-ai/cordis' {
-  interface Context { onebotAdapter: { updateConfig(config: OneBotAdapterConfig): void } }
+export interface OneBotAdapterService {
+  updateConfig(config: OneBotAdapterConfig): void;
+  status(): { state: OneBotWsTransport['state']; mode: 'forward' | 'reverse' | 'disabled' };
+}
+
+declare module '../../host/context.ts' {
+  interface Context { onebotAdapter: OneBotAdapterService }
 }
 
 function connectionConfig(config: OneBotAdapterConfig) {
+  if (config.mode === undefined && config.wsUrl) throw new Error('OneBot 连接需要明确指定 mode');
   return {
-    mode: config.mode ?? (config.wsUrl ? 'forward' : 'disabled'),
+    mode: config.mode ?? 'disabled',
     wsUrl: config.wsUrl ?? '',
     reverseHost: config.reverseHost ?? '127.0.0.1',
     reversePort: config.reversePort ?? 6199,
@@ -257,11 +266,14 @@ export function applyReplyQuotePolicy(
 }
 
 export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Promise<void> {
+  const route = botInstanceRoute('onebot', config.instanceId);
+  const { adapterId, network } = route;
   let strategy = strategyConfig(config);
-  ctx.provide('onebotAdapter', { updateConfig: (next) => { strategy = strategyConfig(next); } });
-  const log = pluginLogger(ctx, name);
+  const connection = connectionConfig(config);
+  const log = pluginLogger(ctx, `adapter-${adapterId}`);
 
   let echoSeq = 1;
+  const echoPrefix = config.instanceId === undefined ? 'ks' : `ks_${adapterId}`;
   let selfId = '';
   let versionInfo: OneBotVersionInfo | undefined;
 
@@ -287,7 +299,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
   const rejectAllPending = (reason: string) => {
     for (const [echo, item] of pendingActions.entries()) {
       clearTimeout(item.timer);
-      item.reject(new Error(reason));
+      item.reject(Object.assign(new Error(reason), { code: 'ADAPTER_DISCONNECTED' }));
       pendingActions.delete(echo);
     }
   };
@@ -305,10 +317,10 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     return new Promise((resolve, reject) => {
       signal?.throwIfAborted();
       if (!transport.isOpen) {
-        reject(new Error(`OneBot WebSocket is not connected (action=${action})`));
+        reject(Object.assign(new Error(`OneBot WebSocket is not connected (action=${action})`), { code: 'ADAPTER_DISCONNECTED' }));
         return;
       }
-      const echo = `ks_${Date.now()}_${echoSeq++}`;
+      const echo = `${echoPrefix}_${Date.now()}_${echoSeq++}`;
       const clear = () => {
         clearTimeout(timer);
         pendingActions.delete(echo);
@@ -320,7 +332,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       };
       const timer = setTimeout(() => {
         clear();
-        reject(new Error(`OneBot action "${action}" timed out after ${timeoutMs}ms`));
+        reject(Object.assign(new Error(`OneBot action "${action}" timed out after ${timeoutMs}ms`), { code: 'ACTION_TIMEOUT' }));
       }, timeoutMs);
 
       pendingActions.set(echo, {
@@ -465,7 +477,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
 
   let disconnectedAt = 0;
   let disconnectedReason = '';
-  let unloading = false;
+  const lifetime = new AbortController();
 
   /**
    * 接入提醒：连接建立（含 NapCat 自动重连）写入运行日志（WebUI 日志流可见）。
@@ -473,7 +485,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
    */
   const announceConnected = async (probed: Promise<void>): Promise<void> => {
     await probed;
-    if (unloading) return;
+    if (lifetime.signal.aborted) return;
     let login: Record<string, unknown> | undefined;
     try {
       const data = await callAction('get_login_info', {});
@@ -481,7 +493,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     } catch {
       // 拿不到登录信息不影响提醒，退回心跳学到的 selfId
     }
-    if (unloading) return;
+    if (lifetime.signal.aborted) return;
     const uin = String(login?.user_id ?? '') || selfId || '未知';
     const nickname = typeof login?.nickname === 'string' ? login.nickname.trim() : '';
     const app = versionInfo ? `${versionInfo.appName} ${versionInfo.appVersion}`.trim() : '未知协议端';
@@ -508,7 +520,12 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       } else if (payload.status === 'failed' && typeof payload.retcode === 'number'
         && payload.retcode !== 0 && payload.retcode !== 1) {
         const msg = String(payload.wording ?? payload.message ?? `retcode=${payload.retcode}`);
-        pending.reject(new OneBotActionRejected(`OneBot action failed: ${msg}`));
+        // Some bridges use the same retcode for a disabled action and one they
+        // do not implement. Classify only the documented, explicit responses.
+        const failure = new OneBotActionRejected(`OneBot action failed: ${msg}`);
+        if (payload.retcode === 1404 && msg === 'NERONET_ACTION_DISABLED') Object.assign(failure, { code: 'ACTION_DISABLED' });
+        if (payload.retcode === 1404 && msg === 'NERONET_ACTION_NOT_SUPPORTED') Object.assign(failure, { code: 'ACTION_UNSUPPORTED' });
+        pending.reject(failure);
       } else {
         pending.reject(new Error('Unconfirmed OneBot action result'));
       }
@@ -547,13 +564,13 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     }
 
     if (postType === 'notice' || postType === 'request') {
-      const notice = normalizeOneBotNotice(payload as OneBotRawEvent);
+      const notice = normalizeOneBotNotice(payload as OneBotRawEvent, route);
       if (notice) {
         // 退群收权走 PlatformManager → onNotice → PrivacyWall.handleNotice；
         // 失败不影响后续 bot/platform-event 派发（qq-sense / qq-notify 仍要收到）。
         try {
           const platform = ctx.get('platform') as { ingestNotice?: (input: { adapterId: string; raw: unknown }) => unknown } | undefined;
-          platform?.ingestNotice?.({ adapterId: 'onebot', raw: payload });
+          platform?.ingestNotice?.({ adapterId, raw: payload });
         } catch (err) {
           log.error('notice ingest failed', err);
         }
@@ -581,6 +598,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
 
       const event = await normalizeOneBotMessage({
         raw: rawMsg,
+        route,
         selfId,
         isBotMessageId,
         getGroupName: getGroupNameCached,
@@ -591,18 +609,18 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
           if ('notSent' in result) throw new Error(result.notSent);
         },
       });
-      if (unloading) return;
+      if (lifetime.signal.aborted) return;
 
       // v2 主线唯一入口：ingress 内部完成 handleControl → platform.ingest → TurnRunner。
       // v2.1.11 起没有 v1 dispatch 回滚路径：缺少 ingress 视为内核装配错误，直接拒绝。
-      const ingress = ctx.get('ingress') as { submit(ev: UnifiedMessageEvent): Promise<void> } | undefined;
+      const ingress = ctx.get('ingress');
       if (!ingress) throw new Error('ingress 未装配：入站主链缺失（v1 dispatch 已在 2.1.11 移除）');
-      await ingress.submit(event);
+      await ingress.submit(event, lifetime.signal);
     }
   };
 
   transport = new OneBotWsTransport({
-    ...connectionConfig(config),
+    ...connection,
     onReverseListening: config.onReverseListening,
     onServerError: config.onServerError,
     onFrame: (text) => {
@@ -616,20 +634,33 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     },
     onDisconnected: (reason) => {
       sendAbort.abort();
-      sendAbort = new AbortController();
+      if (!lifetime.signal.aborted) sendAbort = new AbortController();
       disconnectedAt = Date.now();
       disconnectedReason = reason;
-      if (!unloading) log.warn(`OneBot 连接断开：${reason}（协议端会自动重连）`);
+      if (!lifetime.signal.aborted) log.warn(`OneBot 连接断开：${reason}（协议端会自动重连）`);
       rejectAllPending(reason);
     },
   });
+
+  const shutdown = () => {
+    lifetime.abort();
+    sendAbort.abort();
+    return transport.dispose();
+  };
+  ctx.effect(() => shutdown);
+  const service: OneBotAdapterService = {
+    updateConfig: (next) => { strategy = strategyConfig(next); },
+    status: () => ({ mode: connection.mode, state: transport.state }),
+  };
+  if (config.instanceId === undefined) ctx.provide('onebotAdapter', service);
+  else config.onInstanceReady?.(service);
 
   const preAckReactions = new Map<string, { messageId: string; emoji: string; keepOnComplete: boolean }>();
   const preAckKey = (event: UnifiedMessageEvent): string =>
     `${event.sessionId}:${event.messageId ?? ''}`;
   ctx.on('turn/started', (turn: TurnStarted) => {
     const { event } = turn;
-    if (event.platform !== 'onebot' || !event.messageId) return;
+    if (lifetime.signal.aborted || event.platform !== adapterId || !event.messageId) return;
     const emoji = pickPreAckEmoji(strategy.preAckEmoji);
     if (!emoji) return;
     const key = preAckKey(event);
@@ -646,7 +677,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
   });
   ctx.on('turn/completed', (turn: TurnCompleted) => {
     const { event } = turn;
-    if (event.platform !== 'onebot' || !event.messageId) return;
+    if (lifetime.signal.aborted || event.platform !== adapterId || !event.messageId) return;
     const key = preAckKey(event);
     const pending = preAckReactions.get(key);
     if (!pending) return;
@@ -667,8 +698,9 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
   const platform = ctx.get('platform');
   if (platform) {
     const adapter: PlatformAdapter = {
-      id: 'onebot',
-      network: 'qq',
+      id: adapterId,
+      network,
+      close: shutdown,
       ...(selfId ? { selfId } : {}),
       capabilities: {
         streaming: false,
@@ -705,11 +737,6 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     });
   }
 
-  ctx.effect(() => async () => {
-    unloading = true;
-    sendAbort.abort();
-    await transport.dispose();
-  });
   if (config.requireConnection) return transport.startConnected();
   transport.start();
 }

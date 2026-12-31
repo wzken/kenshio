@@ -7,6 +7,8 @@ import {
   type SchemaField,
 } from './contracts.ts';
 import { isSchemaFieldValueValid } from './plugin-kit.ts';
+import { recoverInterruptedTurns } from './ledger/schema.ts';
+import * as conversationCore from './plugins/conversation-core.ts';
 import { defaultMemoryProfile, mountMemoryProfile, type MemoryProfileEntry } from './memory-profile.ts';
 import { defaultRuntimeProfile, mountRuntimeProfile, type RuntimeProfileEntry } from './runtime-profile.ts';
 import { defaultFoundationProfile, mountFoundationProfile, type FoundationProfileEntry } from './foundation-profile.ts';
@@ -44,10 +46,12 @@ function sanitizeSavedCoreConfig(raw: Record<string, unknown> | undefined, schem
   const allowed = schema?.fields ? new Set(Object.keys(schema.fields)) : undefined;
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (RESERVED_CORE_CONFIG_KEYS.has(key)) continue;
-    if (allowed && !allowed.has(key)) continue;
+    if (RESERVED_CORE_CONFIG_KEYS.has(key) || (allowed && !allowed.has(key))) throw new TypeError(`不支持的核心配置项 ${key}`);
     const field = schema?.fields[key];
-    if (field && !isSchemaFieldValueValid(field, value)) continue;
+    if (field?.type === 'boolean' && field.requiresRestart && typeof value !== 'boolean') {
+      throw new TypeError(`配置项 ${key} 必须是布尔值，拒绝按默认值启用`);
+    }
+    if (field && !isSchemaFieldValueValid(field, value)) throw new TypeError(`配置项 ${key} 格式无效`);
     out[key] = value;
   }
   return out;
@@ -77,6 +81,7 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
     await mountFoundationProfile(ctx, foundationProfile, mounted);
     const kernelLog = pluginLogger(ctx, 'kernel');
     await mountMemoryProfile(ctx, memoryProfile, mounted);
+    if (memoryProfile.some(({ plugin }) => plugin === conversationCore)) recoverInterruptedTurns(ctx.storage.db, Date.now());
     const runtimeProfile: readonly RuntimeProfileEntry[] = options.runtimeProfile ?? defaultRuntimeProfile({
       dataDir,
       ...(options.maxInboundAudioBytes ? { maxInboundAudioBytes: options.maxInboundAudioBytes } : {}),

@@ -2,32 +2,14 @@
 import type { Context, EmbedResult, LlmService, WebuiRequest, WebuiResponse } from '../../contracts.ts';
 import type { EmbeddingBackfill } from '../../ledger/embedding-backfill.ts';
 import { sendJson } from '../webui/http-utils.ts';
+import { ModelStoreError as ModelsStoreError } from './catalog.ts';
+import { listSourceModels, previewSourceModels } from './models/discovery.ts';
+import { createSource, deleteSource, getSource, listSources, updateSource } from './models/sources.ts';
 import {
-  ModelsStoreError,
-  addManualModel,
-  assertModelStoreReadable,
-  createSource,
-  deleteModel,
-  deleteSource,
-  getProvider,
-  getSource,
-  listProviders,
-  listSourceModels,
-  listSources,
-  normalizeModelsStore,
-  previewSourceModels,
-  readIgnoredModelUids,
-  readEndpointsConfigForView,
-  readRoles,
-  readModelsView,
-  restoreIgnoredModel,
-  setProviderEnabled,
-  setProviderOverride,
-  updateSource,
-  writeEndpointsConfig,
-  writeRoles,
-  type ModelsStoreLogger,
-} from './models-store.ts';
+  addManualModel, deleteModel, getProvider, listProviders, restoreIgnoredModel, setProviderEnabled, setProviderOverride,
+} from './models/providers.ts';
+import { patchChatPrimary, patchRoles, readRoles, writeRoles } from './models/roles.ts';
+import { readIgnoredModelUids, readEndpointsConfigForView, readModelsView, writeEndpointsConfig } from './models/store.ts';
 
 type PlainObject = Record<string, unknown>;
 
@@ -62,6 +44,8 @@ export const MODEL_API_ROUTES = [
   { method: 'DELETE', path: '/api/models/ignored/:uid', operation: 'ignored.restore', ignoreBody: true },
   { method: 'GET', path: '/api/models/roles', operation: 'roles.get' },
   { method: 'PUT', path: '/api/models/roles', operation: 'roles.put' },
+  { method: 'PATCH', path: '/api/models/roles', operation: 'roles.patch' },
+  { method: 'PATCH', path: '/api/models/roles/chat', operation: 'roles.chat' },
 ].map((route) => ({ ...route, bodyError: modelBodyError }));
 
 function modelBodyError(err: unknown): Record<string, unknown> {
@@ -145,10 +129,6 @@ function queryOptionalBoolean(urlObj: URL, key: string): boolean | undefined {
   if (raw === 'true' || raw === '1') return true;
   if (raw === 'false' || raw === '0') return false;
   throw new ModelsStoreError(400, `Invalid query "${key}": expected true or false`);
-}
-
-function storeLogger(api: ModelsApi): ModelsStoreLogger | undefined {
-  return api.ctx.get('logs')?.forPlugin?.('llm-router');
 }
 
 function errorMessage(err: unknown): string {
@@ -353,7 +333,6 @@ async function dispatchModelsRoute(
       return;
     }
     case 'ignored.list': {
-      assertModelStoreReadable(api.dataDir);
       sendJson(res, 200, { ok: true, uids: readIgnoredModelUids(api.dataDir) });
       return;
     }
@@ -368,12 +347,12 @@ async function dispatchModelsRoute(
     case 'providers.enabled': {
       const uid = params.uid ?? '';
       const body = readBodyObject(req);
-      if (typeof body.enabled !== 'boolean') {
+      if (Object.keys(body).length !== 1 || typeof body.enabled !== 'boolean') {
         throw new ModelsStoreError(400, 'Invalid enabled payload: "enabled" must be a boolean');
       }
       const provider = await setProviderEnabled(api.dataDir, uid, body.enabled);
       api.llm.reloadConfig();
-      sendJson(res, 200, { ok: true, uid: provider.uid, enable: provider.enable, provider });
+      sendJson(res, 200, { ok: true, uid: provider.uid, enabled: provider.enabled, provider });
       return;
     }
     case 'providers.test': {
@@ -397,9 +376,12 @@ async function dispatchModelsRoute(
       sendJson(res, 200, { ok: true, ...snapshot });
       return;
     }
+    case 'roles.chat':
+    case 'roles.patch':
     case 'roles.put': {
       const body = readBodyObject(req);
-      const result = await writeRoles(api.dataDir, body);
+      const save = { 'roles.chat': patchChatPrimary, 'roles.patch': patchRoles, 'roles.put': writeRoles }[operation];
+      const result = await save(api.dataDir, body);
       api.llm.reloadConfig();
       sendJson(res, 200, result);
       return;
@@ -433,10 +415,6 @@ export function registerModelApi(ctx: Context, dataDir: string, llm: ModelsLlmSe
           sendJson(res, 200, { ok: true, data });
           return;
         }
-        const logger = storeLogger(api);
-        const normalized = normalizeModelsStore(dataDir, { logger });
-        if (logger) normalized.warnings.forEach((message) => logger.warn(message));
-        if (normalized.changed) llm.reloadConfig();
         const url = new URL(req.url ?? route.path, 'http://localhost');
         await dispatchModelsRoute(api, req, res, url, route.operation);
       } catch (err) {

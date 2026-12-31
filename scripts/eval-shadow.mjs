@@ -17,6 +17,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
+import { readModelFiles } from '../src/plugins/llm-router/models/store.ts';
+import { assertLedgerLayout } from '../src/ledger/schema.ts';
 import { sampleConversations } from '../src/eval/sample.ts';
 import { checkShadowReply } from '../src/eval/shadow-rules.ts';
 
@@ -25,7 +27,7 @@ const DATA = path.join(ROOT, 'data');
 const OUT_DIR = path.join(DATA, 'cache', 'eval');
 
 function parseArgs(argv) {
-  const options = { limit: 5, days: 30, json: false, out: '', scope: '', temperature: 0.6, timeoutMs: 60_000, maxTotalTokens: 60_000, source: 'auto', judgeModel: '', judgeRuns: 1 };
+  const options = { limit: 5, days: 30, json: false, out: '', scope: '', temperature: 0.6, timeoutMs: 60_000, maxTotalTokens: 60_000, judgeModel: '', judgeRuns: 1 };
   for (const arg of argv) {
     if (arg === '--json') options.json = true;
     else if (arg.startsWith('--limit=')) options.limit = Number(arg.slice(8)) || options.limit;
@@ -35,7 +37,7 @@ function parseArgs(argv) {
     else if (arg.startsWith('--temperature=')) options.temperature = Number(arg.slice(14));
     else if (arg.startsWith('--timeout-ms=')) options.timeoutMs = Number(arg.slice(13)) || options.timeoutMs;
     else if (arg.startsWith('--max-total-tokens=')) options.maxTotalTokens = Number(arg.slice(19)) || options.maxTotalTokens;
-    else if (arg.startsWith('--source=')) options.source = arg.slice(9);
+    else if (arg === '--source' || arg.startsWith('--source=')) throw new Error('不接受 --source 参数');
     else if (arg.startsWith('--judge-model=')) options.judgeModel = arg.slice(14);
     else if (arg.startsWith('--judge-runs=')) options.judgeRuns = Math.max(1, Math.min(3, Number(arg.slice(13)) || 1));
     else if (arg === '--help' || arg === '-h') {
@@ -49,43 +51,19 @@ function parseArgs(argv) {
   return options;
 }
 
-/** 旧 `--source=archive|history` 已下线：v1 表不再读取，统一按 v2 atoms 取样；未知值显式报错。 */
-function normalizeSource(raw) {
-  const value = String(raw ?? 'auto');
-  if (value === 'auto' || value === 'atoms') return value;
-  if (value === 'archive' || value === 'history') {
-    console.error('[shadow] --source=archive|history 已下线（v1 表不再读取），按 v2 atoms 取样');
-    return 'atoms';
-  }
-  console.error(`[shadow] 未知 --source=${value}（可用：auto / atoms）`);
-  process.exit(2);
-}
-
-function readJson(file, fallback) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return fallback;
-  }
-}
-
 /** 从 endpoints.json 解析 chat 路由：baseUrl + model + apiKey（不打印任何密钥）。 */
 function resolveChatRoute() {
-  const endpoints = readJson(path.join(DATA, 'endpoints.json'), {});
-  const list = Array.isArray(endpoints.endpoints) ? endpoints.endpoints : [];
+  const { endpoints } = readModelFiles(DATA);
+  const list = endpoints.endpoints;
   const primary = String(endpoints.roles?.chat?.primary ?? '');
   const [provider, ...rest] = primary.split('/');
   const model = rest.join('/');
-  const endpoint = list.find((item) => item?.id === provider) ?? list[0];
+  const endpoint = list.find((item) => item.id === provider && item.enabled !== false);
   if (!endpoint || !model) throw new Error('endpoints.json 缺少可用的 chat 路由');
   const baseUrl = String(endpoint.baseUrl ?? '').replace(/\/+$/, '');
-  const apiKey = String(endpoint.apiKey ?? endpoint.accessToken ?? '');
+  const apiKey = String(endpoint.apiKey ?? '');
   if (!baseUrl || !apiKey) throw new Error('endpoints.json 缺少 baseUrl 或 apiKey');
-  return { baseUrl, apiKey, model, protocol: String(endpoint.protocol ?? 'openai') };
-}
-
-function hasTable(db, name) {
-  return Boolean(db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+  return { baseUrl, apiKey, model, protocol: endpoint.protocol };
 }
 
 /**
@@ -99,18 +77,16 @@ function resolveSystemPrompt() {
   if (!fs.existsSync(dbPath)) throw new Error(`找不到 ${path.relative(ROOT, dbPath)}：影子评估需要 v2 账本 personas 表`);
   const db = new Database(dbPath, { readonly: true, fileMustExist: true });
   try {
-    if (!hasTable(db, 'personas')) throw new Error('memory.db 缺少 personas 表：请先执行 v1→v2 迁移');
-    const bound = hasTable(db, 'persona_sessions')
-      ? db.prepare(
+    if (assertLedgerLayout(db) !== 'current') throw new Error('影子评估需要当前完整账本');
+    const bound = db.prepare(
         `SELECT p.body AS body FROM persona_sessions s
          JOIN personas p ON p.id = s.persona_id
          ORDER BY s.bound_at DESC, p.updated_at DESC
          LIMIT 1`,
-      ).get()
-      : undefined;
+      ).get();
     const row = bound ?? db.prepare('SELECT body FROM personas ORDER BY updated_at DESC, id ASC LIMIT 1').get();
     const prompt = String(row?.body ?? '').trim();
-    if (!prompt) throw new Error('personas 表没有可用的人格正文：请先完成 v1→v2 迁移');
+    if (!prompt) throw new Error('personas 表没有可用的人格正文');
     return prompt;
   } finally {
     db.close();
@@ -225,7 +201,6 @@ function percentile(values, pct) {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2));
-  options.source = normalizeSource(options.source);
   // 先校验 --out 再跑模型调用：非法路径要在产生任何费用/落盘之前失败。
   const outFile = resolveOutFile(options.out);
   const route = resolveChatRoute();
@@ -235,7 +210,6 @@ async function main() {
     dbPath: path.join(DATA, 'memory.db'),
     limit: options.limit,
     days: options.days,
-    source: options.source,
     ...(options.scope ? { scopeKey: options.scope } : {}),
   });
   const samples = sampled.samples;
@@ -248,7 +222,7 @@ async function main() {
   let totalTokens = 0;
   for (const sample of samples) {
     const started = Date.now();
-    const record = { session: sample.sessionId.replace(/:\d+$/, ':<id>'), at: new Date(sample.at).toISOString(), userText: sample.userText, reply: '', latencyMs: 0, usage: {}, judge: null, rules: null, error: '' };
+    const record = { session: sample.scopeKey.replace(/:\d+$/, ':<id>'), at: new Date(sample.at).toISOString(), userText: sample.userText, reply: '', latencyMs: 0, usage: {}, judge: null, rules: null, error: '' };
     try {
       const generated = await callChat(route, buildMessages(systemPrompt, sample), options);
       record.reply = generated.text;

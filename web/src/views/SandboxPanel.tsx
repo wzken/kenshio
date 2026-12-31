@@ -2,6 +2,7 @@ import * as React from 'react';
 import { Boxes, RefreshCw, Save, ShieldCheck, ShieldAlert } from 'lucide-react';
 import { Button, Input, Switch } from '../components/ui/coss';
 import { api, cn, configActivationFailure, errorCopy, savePluginConfig } from '../lib/utils';
+import type { DraftControls } from './config-drafts';
 
 type Toast = (text: string, type?: 'info' | 'error' | 'success') => void;
 
@@ -52,7 +53,7 @@ interface SandboxConfig {
   [key: string]: unknown;
 }
 
-interface SandboxPanelProps {
+interface SandboxPanelProps extends DraftControls {
   showToast: Toast;
 }
 
@@ -86,7 +87,7 @@ function sandboxIssue(status: SandboxStatus): string {
  * 状态来自只读 `/api/system/sandbox-status`，
  * 开关写 ext-sandbox 现有插件配置；不复制任何密钥，也不在前端推断在线状态。
  */
-export function SandboxPanel({ showToast }: SandboxPanelProps) {
+export function SandboxPanel({ showToast, onDirtyChange, editorRef, onSave, saving }: SandboxPanelProps) {
   const [status, setStatus] = React.useState<SandboxStatus | null>(null);
   const [sandboxPolicy, setSandboxPolicy] = React.useState<SandboxPolicyResponse | null>(null);
   const [workspacePolicy, setWorkspacePolicy] = React.useState<WorkspacePolicyResponse | null>(null);
@@ -96,7 +97,8 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
   const [timeoutInput, setTimeoutInput] = React.useState(String(DEFAULTS.defaultTimeoutSec));
   const [maxFileInput, setMaxFileInput] = React.useState(String(DEFAULTS.maxFileSizeMb));
   const [dirty, setDirty] = React.useState(false);
-  const [saving, setSaving] = React.useState(false);
+  const [loaded, setLoaded] = React.useState(false);
+  React.useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange]);
   const [probing, setProbing] = React.useState(false);
 
   const load = React.useCallback(async () => {
@@ -130,12 +132,10 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
       setTimeoutInput(String(nextTimeout));
       setMaxFileInput(String(nextMaxFile));
       setDirty(false);
+      setLoaded(true);
     } catch {
-      // 插件未加载/未启用时仍展示状态与排查提示，不把整块变成错误页。
-      setConfig({});
-      setDraft(DEFAULTS);
-      setTimeoutInput(String(DEFAULTS.defaultTimeoutSec));
-      setMaxFileInput(String(DEFAULTS.maxFileSizeMb));
+      setLoaded(false);
+      setStatusError('读取沙箱配置失败，请刷新页面后重试。');
     }
   }, []);
 
@@ -173,9 +173,15 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
     }
   };
 
-  const save = async () => {
-    setSaving(true);
-    try {
+  React.useImperativeHandle(editorRef, () => ({
+    discard: () => {
+      setDraft({ ...DEFAULTS, ...config });
+      setTimeoutInput(String(config.defaultTimeoutSec ?? DEFAULTS.defaultTimeoutSec));
+      setMaxFileInput(String(config.maxFileSizeMb ?? DEFAULTS.maxFileSizeMb));
+      setDirty(false);
+    },
+    save: async () => {
+      if (!loaded) throw new Error('沙箱配置尚未就绪');
       const nextTimeout = clampInt(timeoutInput, DEFAULTS.defaultTimeoutSec, 5, 60);
       const nextMaxFile = clampInt(maxFileInput, DEFAULTS.maxFileSizeMb, 1, 100);
       setTimeoutInput(String(nextTimeout));
@@ -190,16 +196,13 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
         maxFileSizeMb: nextMaxFile,
       };
       const res = await savePluginConfig('PUT', '/api/configs/plugin:ext-sandbox', { data: payload });
+      if (res.activationFailed) throw new Error(configActivationFailure(res));
+      setConfig(payload);
+      setDraft(payload);
       setDirty(false);
-      if (res.activationFailed) showToast(configActivationFailure(res), 'error');
-      else showToast(res.requiresRestart ? '沙箱设置已保存，重启后生效' : '沙箱设置已保存并生效', 'success');
-      await load();
-    } catch (err) {
-      showToast(errorCopy('保存沙箱设置失败', '请检查插件状态后重试', err), 'error');
-    } finally {
-      setSaving(false);
-    }
-  };
+      return { requiresRestart: res.requiresRestart };
+    },
+  }));
 
   const configured = status?.configured ?? false;
   const reachable = status?.reachable ?? false;
@@ -209,7 +212,7 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
   const isolation = status?.isolation;
 
   return (
-    <section className="border-y border-black/[0.08] py-4 dark:border-white/[0.08]">
+    <fieldset disabled={saving || !loaded} data-config-dirty={dirty} className="min-w-0 border-y border-black/[0.08] py-4 dark:border-white/[0.08]">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div className="flex items-start gap-2.5">
           <Boxes className="mt-0.5 size-4 shrink-0 text-zinc-400" />
@@ -246,7 +249,7 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
             检查状态
           </Button>
           {dirty && (
-            <Button variant="brand" size="xs" loading={saving} onClick={() => void save()}>
+            <Button variant="brand" size="xs" loading={saving} onClick={onSave}>
               <Save className="size-3" />
               保存
             </Button>
@@ -408,6 +411,6 @@ export function SandboxPanel({ showToast }: SandboxPanelProps) {
           </label>
         </div>
       </div>
-    </section>
+    </fieldset>
   );
 }

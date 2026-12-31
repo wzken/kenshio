@@ -109,6 +109,14 @@ describe('directory-form plugins (plugins/<id>/index.ts + submodules)', () => {
     expect(await ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).toBe('v2');
   });
 
+  it('rejects simultaneous file and directory owners of a single stable ID', async () => {
+    const { ctx, pluginsDir } = await setup();
+    writeDirPlugin(pluginsDir, 'ext-dir-demo', 'directory');
+    fs.writeFileSync(path.join(pluginsDir, 'ext-dir-demo.ts'), 'export function apply() {}');
+    await expect(ctx.pluginManager.loadAllUserPlugins()).rejects.toThrow(/ID 重复/);
+    await expect(ctx.pipeline.invokeTool('ext_dir_demo_marker', {})).rejects.toThrow(/not registered/i);
+  });
+
   it('ignores a stale single-file entry after the plugin moved to directory form', async () => {
     const { ctx, pluginsDir } = await setup();
     // 模拟旧的单文件插件加载失败后残留的 managed 条目
@@ -315,12 +323,14 @@ describe('directory-form plugins (plugins/<id>/index.ts + submodules)', () => {
   it('reads plugin.json, enforces minCoreVersion, and surfaces the manifest to the UI', async () => {
     const { ctx, pluginsDir } = await setup();
     writeDirPlugin(pluginsDir, 'ext-dir-demo', 'v1');
+    const manifest = { id: 'ext-dir-demo', permissions: [], description: 'demo', version: '1.2.3', minCoreVersion: CONTRACT_VERSION, author: 'tester', repo: 'https://example.com/r' };
     fs.writeFileSync(
       path.join(pluginsDir, 'ext-dir-demo', 'plugin.json'),
-      JSON.stringify({ version: '1.2.3', minCoreVersion: 0, author: 'tester', repo: 'https://example.com/r' }),
+      JSON.stringify(manifest),
       'utf8',
     );
     await (ctx.pluginManager as PluginManagerServiceImpl).loadAllUserPlugins();
+    await ctx.pluginManager.setEnabled('ext-dir-demo', true);
     const detailed = (ctx.pluginManager as PluginManagerServiceImpl).listDetailed();
     const demo = detailed.find((p) => p.id === 'ext-dir-demo');
     expect(demo?.manifest?.version).toBe('1.2.3');
@@ -330,7 +340,7 @@ describe('directory-form plugins (plugins/<id>/index.ts + submodules)', () => {
     // 声明高于当前契约版本时必须拒绝加载，并给出可读原因
     fs.writeFileSync(
       path.join(pluginsDir, 'ext-dir-demo', 'plugin.json'),
-      JSON.stringify({ version: '9.9.9', minCoreVersion: 999 }),
+      JSON.stringify({ ...manifest, version: '9.9.9', minCoreVersion: 999 }),
       'utf8',
     );
     await expect(ctx.pluginManager.reload('ext-dir-demo/index.ts')).rejects.toThrow(/契约版本/);
@@ -359,12 +369,50 @@ describe('directory-form plugins (plugins/<id>/index.ts + submodules)', () => {
     await manager.loadAllUserPlugins();
 
     await expect(manager.savePluginConfig(file, { value: 'invalid' })).resolves.toMatchObject({
-      reloaded: false, activationFailed: true, restored: true, error: expect.stringContaining('invalid demo config'),
+      reloaded: false, activationFailed: true, restored: true, diskRestored: true, error: expect.stringContaining('invalid demo config'),
     });
     expect(manager.listDetailed().find((plugin) => plugin.file === file)).toMatchObject({
-      status: 'running', error: expect.stringContaining('invalid demo config'), config: { value: 'invalid' },
+      status: 'running', error: expect.stringContaining('invalid demo config'), config: { value: 'working' },
     });
+    await expect(manager.patchConfigFields(file, { value: 'invalid' }, {})).rejects.toThrow('热重载失败');
+    expect(manager.readSavedConfigsForUpdate()).not.toHaveProperty('ext-config-demo');
     expect(await ctx.pipeline.invokeTool('ext_config_demo_marker', {})).toBe('working');
+  });
+
+  it('rejects display-name keys without migrating or disclosing credentials; rolls back only the stable ID', async () => {
+    const { ctx, pluginsDir, rootDir } = await setup();
+    const manager = ctx.pluginManager as PluginManagerServiceImpl;
+    const configsPath = path.join(rootDir, 'data', 'plugin-configs.json');
+    const legacy = { old: { enabled: true, config: { token: 'original-private-token', limit: 1 } } };
+    fs.writeFileSync(configsPath, JSON.stringify(legacy));
+    await manager.reloadSavedConfigs();
+    fs.writeFileSync(path.join(pluginsDir, 'ext-legacy.ts'), `
+      export const name = 'old';
+      export const schema = { title: 'Demo', fields: {
+        token: { type: 'string', label: 'Token', secret: true }, limit: { type: 'number', label: 'Limit' },
+      } };
+      export function apply(ctx, config) { if (config.limit === 2) throw new Error('invalid limit: ' + config.token); }
+    `);
+    await expect(manager.reload('ext-legacy.ts')).rejects.toThrow(/别名/);
+    await expect(manager.savePluginConfig('old', { limit: 3 })).rejects.toThrow(/别名/);
+    await expect(manager.savePluginConfig('ext-legacy', { limit: 3 })).rejects.toThrow();
+    expect(JSON.parse(fs.readFileSync(configsPath, 'utf8'))).toEqual(legacy);
+    expect(JSON.stringify(manager.listDetailed())).not.toContain('private-token');
+    const current = { 'ext-legacy': legacy.old };
+    fs.writeFileSync(configsPath, JSON.stringify(current));
+    await manager.reloadSavedConfigs();
+    expect(manager.secretKeysForPlugin('old')).toBeUndefined();
+    expect(manager.secretKeysForPlugin('ext-legacy')).toEqual(['token']);
+    await expect(manager.savePluginConfig('ext-legacy', { obsolete: 'not-allowed' })).rejects.toThrow(/Schema/);
+    const result = await manager.savePluginConfig('ext-legacy', { token: 'new-private-token', limit: 2 });
+    expect(result).toMatchObject({ activationFailed: true, diskRestored: true, restored: true });
+    expect(result.error).not.toContain('private-token');
+    expect(JSON.parse(fs.readFileSync(configsPath, 'utf8'))).toEqual(current);
+    expect(JSON.stringify(manager.listDetailed())).not.toContain('private-token');
+    await manager.savePluginConfig('ext-legacy', { limit: 3 });
+    expect(JSON.parse(fs.readFileSync(configsPath, 'utf8'))).toEqual({
+      'ext-legacy': { enabled: true, config: { token: 'original-private-token', limit: 3 } },
+    });
   });
 
   it('validates plugin identifiers for both shapes and rejects traversal', () => {

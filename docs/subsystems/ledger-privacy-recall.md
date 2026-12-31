@@ -8,11 +8,31 @@ Ledger 持有认知原子、关系边、核心记忆块和检索索引。隐私�
 
 `src/ledger/service.ts` 提供 append、查询和事实更替操作；`src/ledger/privacy.ts` 为查询生成范围条件并执行逐原子 `canRead` 判定；`src/ledger/recall.ts` 通过 FTS、向量、关系图和别名通道召回；`src/ledger/supersede.ts` 将新事实与旧事实关联。SQLite schema 与触发器由 `src/ledger/schema.ts` 和索引初始化负责。
 
-默认 Profile 通过 `src/memory-profile.ts` 装配「记忆系统」插件（`memory-system`）。插件包含账本、近期上下文、召回和蒸馏组件。插件页统一管理配置，星图与工作记忆从「认知与媒体」进入。召回组件管理工具与向量回填，蒸馏组件管理调度与原文索引清理。插件卸载时取消并结算在途任务。核心块由显式编辑及草稿审核批准发布。
+默认 [Memory Profile](../../src/memory-profile.ts) 由两个独立插件组成。常驻 [conversation-core](../../src/plugins/conversation-core.ts) 持有账本、隐私墙、会话授权、人格与绑定、近期上下文和 Studio 的图谱、证据、作用域、成员、指标与健康接口。可选 [memory-system](../../src/plugins/memory-system.ts) 持有长期上下文、学习授权、检索工具、审核、核心块、事实管理、向量回填、蒸馏与索引清理。星图与工作记忆从[记忆与媒体](../changes/memory-workspace.md)进入。已选会话只在当前工作台内共享，不能替代权限或让空范围自动查询全部记录。核心块只由显式编辑及草稿审核批准发布。
+
+## 长期记忆模式（重启生效）
+
+`memory-system.config` 下的 `longTermEnabled` 和 `learningEnabled` 缺省都为 `true`，不改配置即保留 v2 行为。两项都在 Studio「记忆系统」设置。配置在重启时读取，与宿主卸载插件是两种不同操作：
+
+| 启动配置 | `cognitive.longTermMode` | 提供的长期能力 |
+| --- | --- | --- |
+| 两项都开 | `full` | 召回、证据、记忆写入、蒸馏、回填、访问统计与后台整理 |
+| 仅关 `learningEnabled` | `readonly` | 已有事实、核心块、角色经历和检索工具可用；没有学习、向量回填和访问热度写入，`/记忆` 只读 |
+| `longTermEnabled: false` | `off` | 不注册 `/记忆`、记忆工具、召回、蒸馏或向量回填，不注入核心块和角色经历，不调度由旧事实生成的 Open Loop 提醒 |
+| Profile 省略或宿主卸载 `memory-system` | `off` | 在上一行基础上撤销长期管理路由、审核与过期维护；保留会话侧历史、图谱和成员授权 |
+
+- [装配器](../../src/memory-profile.ts)按选择断言服务，而不是用空实现替代未选服务。三种模式都必须提供 `sessionAccess`、`cognitive`、`recentHistory`、`workingMemory`，保留人格与 `/人格`、会话授权和收权、近期历史、投递与普通媒体。选择的服务缺失时启动失败，不静默降为关闭。表情开关另见[回合卡片](./runtime-turns.md)。
+- [会话入账](../../src/engine/graph.ts)和[回复投递](./effect-delivery.md)在只读和停用期间仍写原话，**不是无痕模式**。原话 `meta.sessionOnly: true`，不建会话 FTS；[富化回写](../../src/runtime/media-vault.ts)也遵守该标记。重新启用后，[来源条件](../../src/ledger/learning-policy.ts)继续排除这些原话，不经别名、时间或图扩展被召回，也不被蒸馏或合成情景。原有分区与待处理游标不重置；只接收[当前结构](../changes/strict-2.4.md)，不删历史或既有事实。
+- 配置只读或关闭时，已挂载的 `memory-system` 保留过期索引清理和管理员核验、遗忘、删除核心块与回滚。[Studio](../../src/studio/cognitive-api.ts) 不提供未启用的召回/蒸馏接口（404），新增 Claim、写核心块和批准学习提案返回 403。真实卸载后长期管理接口返回 404，历史查询与撤销成员授权仍由会话插件提供。
+- 过去所有能力在同一作用域，卸载会连带撤销会话。现在 `cognitive` 写接口、effects、媒体索引与主动提醒按调用读取当前提供者，停用即拒绝新增事实；旧写句柄不能因重装恢复。卸载取消在途嵌入、召回、蒸馏及后台维护，普通回合丢弃已撤销的结果和工具后继续投递。重新挂载无需重建会话服务，不修改旧数据或游标。
+- 验证：`npx vitest run tests/optional-features.test.ts tests/memory-profile.test.ts tests/runtime-profile.test.ts tests/webui.test.ts`，覆盖保存配置后的真实内核重启、选中服务缺失、纯会话启动、替代提供者、在途卸载与重装、三种模式、禁学原话和跨重启补账。模型和平台使用测试替身，不连接实际供应商。
 
 ## 状态与契约
 
+- [记忆清单](../changes/memory-workbench.md)与星图同属会话插件。`GET /api/cognitive/memories` 必传完整 `scopeKey`，只读共享分区；列表和统计先按隐私墙和精确作用域筛选。`page` 从 1 开始、`pageSize` 1–100，`q` 最多 200 字符，`from/to` 为左闭右开毫秒区间。`kind` 为 `claim/entity/utterance/directive`，分组计数忽略 `kind`；过期或已更替的事实归入 `inactive`。`focusAtomId` 只改变星图内已授权结果的排序。邻居、边及证据不得越出同范围，其他范围的公开记录也不混入。查询不增加访问热度；写入与归档仍通过现有更替和撤销路径。
+
 - `atoms`、`links` 是核心事实来源。Atom 正文只增不改，更正通过 `SUPERSEDES` 表达。
+- 入站原话记录平台提供的 `sender_role` 和明确引用的消息 ID（`meta.replyToMessageId`），不复制引用正文到元数据，不据群角色授予权限。出站回复从平台确认回执保存 `adapter_id`，跨重启补账复用快照，不以回放占位符补造来源。旧记录不回填。
 - 每次全库检索必须按 `visibility` 与 `scope_key` 施加隐私条件。无法验证的 viewer 或不合法 scope 失败关闭。
 - `parseScopeKey` 校验会话作用域的网络、类型和目标。类型只取第二段，完整保留目标中的冒号。账本、媒体可见性和 Studio 默认值共用此解析规则。自动公开仅适用于通过审核的有效群聊来源媒体。
 - 私聊跨群召回依赖 `member_aliases` 授权与 TTL。收到退群通知后即时撤销对应授权。

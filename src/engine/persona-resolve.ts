@@ -25,7 +25,7 @@ export function snapshotToolEvent(event: UnifiedMessageEvent): {
 /**
  * 人格解析（turn-runner 与主动回复共用）。
  *
- * 优先级：decider 显式指定 → 会话绑定 → 全局默认 → 栞汐 → 库内第一个人格。
+ * 优先级：decider 显式指定 → 会话绑定 → 机器人默认 → 全局默认 → 栞汐 → 库内第一个人格。
  * 任何分支都必须返回一个真实存在的 persona id：`WorkingMemoryAssembler` 的段 1 不接受缺失人格。
  */
 
@@ -47,8 +47,6 @@ export interface PersonaResolverOptions {
 
 export interface PersonaResolveInput {
   scopeKey: ScopeKey;
-  /** 兼容仍以 sessionId 绑定的历史数据（`group:<gid>`）。 */
-  sessionId?: string;
   /** decider（如 ext-session-rules）给出的显式人格。 */
   preferredId?: string;
 }
@@ -61,13 +59,14 @@ export function createPersonaResolver(options: PersonaResolverOptions): PersonaR
   const { personas } = options;
 
   return {
-    resolve({ scopeKey, sessionId, preferredId }): string {
+    resolve({ scopeKey, preferredId }): string {
       if (preferredId) {
         const preferred = personas.get(preferredId);
         if (preferred) return preferred.id;
       }
+      const network = scopeKey.split(':')[0];
       const bound = personas.personaForSession(String(scopeKey))
-        ?? (sessionId ? personas.personaForSession(sessionId) : undefined);
+        ?? personas.personaForSession(`bot:${network}`);
       if (bound) return bound.id;
       const fallback = personas.getDefault() ?? personas.get(DEFAULT_PERSONA_ID) ?? personas.list()[0];
       if (fallback) return fallback.id;

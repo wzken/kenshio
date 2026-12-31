@@ -9,7 +9,6 @@ import {
   Brain,
   Cpu,
   Database,
-  FileCode2,
   Image as ImageIcon,
   LayoutDashboard,
   MessageSquare,
@@ -53,13 +52,17 @@ const NAV_COMMANDS: Array<{
 }> = [
   { id: 'overview', label: '控制台总览', hint: '运行状态与核心指标', keywords: 'dashboard status 首页 概览', nav: 'overview', subTab: 'dashboard', icon: LayoutDashboard },
   { id: 'chat', label: '聊天测试台', hint: '直接对话与沙箱调试', keywords: 'webchat 对话 聊天 调试', nav: 'chat', icon: MessageSquare },
-  { id: 'starmap', label: '记忆星图', hint: '交互式图文记忆图谱', keywords: 'space graph 记忆 星图 图谱', nav: 'cognitive', subTab: 'space', icon: Sparkles },
+  { id: 'personas', label: '人格管理', hint: '管理角色、默认人格与会话绑定', keywords: 'persona 人格 角色 绑定', nav: 'cognitive', subTab: 'personas', icon: MessageSquare },
+  { id: 'memory', label: '记忆设置', hint: '长期记忆读写模式与学习设置', keywords: 'memory 记忆 学习 只读', nav: 'cognitive', subTab: 'memory', icon: Brain },
+  { id: 'starmap', label: '记忆管理', hint: '查找记忆、查看来源与星图', keywords: 'space graph 记忆 星图 图谱 清单 证据 审核', nav: 'cognitive', subTab: 'space', icon: Sparkles },
   { id: 'wm', label: '工作记忆', hint: '核心记忆块与召回沙盒', keywords: 'working memory core blocks 召回', nav: 'cognitive', subTab: 'wm', icon: Brain },
   { id: 'flow', label: '流转回放', hint: '决策链路与预演对比', keywords: 'trace flow replay 链路 回放', nav: 'cognitive', subTab: 'flow', icon: Activity },
-  { id: 'media', label: '媒体资产库', hint: '图片、表情包与语音素材', keywords: 'media meme vault 媒体 图片 表情包', nav: 'cognitive', subTab: 'media', icon: ImageIcon },
+  { id: 'media', label: '媒体与表情包', hint: '图片分类、批量整理与审核', keywords: 'media meme vault 媒体 图片 表情包 标签 分类 上传 语音', nav: 'cognitive', subTab: 'media', icon: ImageIcon },
   { id: 'models', label: '模型与提供商', hint: '管理接口端点与模型目录', keywords: 'models providers api 模型 提供商', nav: 'models', subTab: 'providers', icon: Cpu },
   { id: 'routing', label: '任务模型路由', hint: '分配对话、视觉与图文向量角色', keywords: 'routing embed embeddinggemma 路由 向量', nav: 'models', subTab: 'routing', icon: SlidersHorizontal },
-  { id: 'extensions', label: '插件与扩展', hint: '启停、重载与安装业务插件', keywords: 'plugins extensions 插件 扩展', nav: 'extensions', subTab: 'plugins', icon: Puzzle },
+  { id: 'extensions', label: '插件与扩展', hint: '启停、重载与安装业务插件', keywords: 'plugins extensions 插件 扩展', nav: 'extensions', subTab: 'installed', icon: Puzzle },
+  { id: 'capabilities', label: '能力中心', hint: '按来源查看指令、权限、耗时与失败次数', keywords: 'tools commands 工具 指令 技能 MCP 子代理 权限', nav: 'extensions', subTab: 'commands', icon: Blocks },
+  { id: 'conversations', label: '对话记录', hint: '查看群聊、私聊和已保存的回复', keywords: 'history 会话 对话 群消息 聊天 上下文', nav: 'observability', subTab: 'conversations', icon: MessageSquare },
   { id: 'logs', label: '实时日志', hint: '查看系统实时输出流', keywords: 'logs console 日志 排查', nav: 'observability', subTab: 'logs', icon: ScrollText },
   { id: 'approvals', label: '待审批队列', hint: '处理高危操作人工裁决', keywords: 'approvals 审批 授权', nav: 'overview', subTab: 'approvals', icon: ShieldAlert },
   { id: 'system', label: '系统设置', hint: '代理、镜像、安全与版本更新', keywords: 'system settings proxy 系统 代理 更新', nav: 'system', subTab: 'general', icon: Settings },
@@ -75,10 +78,9 @@ const CONFIG_COMMANDS: Array<{
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: 'cfg-ai', label: '配置：AI 与流水线', hint: '消息流水线、模型路由与向量参数', keywords: 'pipeline router 超时 重试 防抖 唤醒', nav: 'config', subTab: 'ai', icon: Workflow },
-  { id: 'cfg-platforms', label: '配置：平台与接入', hint: 'OneBot 与 Telegram 连接策略', keywords: 'onebot telegram qq ws 协议 重连 平台', nav: 'config', subTab: 'platforms', icon: Network },
+  { id: 'bots', label: '机器人', hint: '接入与管理 OneBot、Telegram', keywords: 'onebot telegram qq ws 协议 重连 平台 接入', nav: 'bots', subTab: 'platforms', icon: Network },
   { id: 'cfg-access', label: '配置：访问与治理', hint: '会话治理、审批与专属规则', keywords: 'governance approval sessions 限流 治理 审批 会话', nav: 'config', subTab: 'access', icon: ShieldAlert },
-  { id: 'cfg-storage', label: '配置：系统与存储', hint: '日志、数据库归档与端口策略', keywords: 'storage logging webui system disk 存储 归档 缓存', nav: 'config', subTab: 'system', icon: Database },
-  { id: 'cfg-raw', label: '配置：源码配置', hint: '查看与编辑模块及插件参数文件', keywords: 'json raw config 源码 参数文件', nav: 'config', subTab: 'raw-json', icon: FileCode2 },
+  { id: 'cfg-system', label: '配置：系统与存储', hint: '日志、数据库归档与端口策略', keywords: 'storage logging webui system disk 存储 归档 缓存', nav: 'config', subTab: 'system', icon: Database },
 ];
 
 export function CommandPalette({

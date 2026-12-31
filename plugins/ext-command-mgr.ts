@@ -1,3 +1,4 @@
+import { definePlugin } from '#kenshio/sdk';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -9,8 +10,7 @@ import {
   type WebuiResponse,
 } from '#kenshio/sdk';
 
-export const name = 'ext-command-mgr';
-export const inject = { required: ['pipeline', 'webui'] };
+export const { name, inject, apply, packageId } = definePlugin('ext-command-mgr', { required: ['pipeline', 'webui'] }, setup);
 
 export const schema: PluginConfigSchema = {
   title: '指令与工具治理中心',
@@ -104,7 +104,7 @@ function sanitizePolicy(raw: Record<string, unknown>, persisted = false): ToolPo
   return out;
 }
 
-export function apply(ctx: Context, config: Record<string, unknown> = {}) {
+function setup(ctx: Context, config: Record<string, unknown> = {}) {
   const storeDir = typeof config.__dataDir === 'string'
     ? path.join(config.__dataDir, 'plugin-data', name)
     : ctx.get('storage')?.pluginDataDir(name) ?? path.resolve('data', 'plugin-data', name);

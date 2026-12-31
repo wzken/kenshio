@@ -10,11 +10,16 @@
 
 ## 状态与契约
 
+- `persona.bind` 使用 `scopeKey`；Jobs 投递只使用当前 outbox，不查询或清理历史投递表。
+
 - `reply.send` 幂等键在 `effect_outbox` 中以作用域隔离。
+- [附加机器人](../changes/bot-transport.md)拥有独立的网络和适配器标识。指定适配器的投递不允许在断开后退回同平台其他账号；未指定时按网络匹配。相同群号和消息号在不同实例中不共用投递记录。
 - 只有成功投递的 assistant 回复才进入聊天账本。
+- [Telegram 语音与图片](../changes/voice-v23.md)通过适配器声明的独立能力传输；仅在语音确认未发送时使用已审核的文本回退。子代理的 Jobs 回推以 `onDelivery` 区分已送达、失败、结果未知或已跳过，重试前再核对 `canDeliver`，不把工作完成当作送达。
 - 已成功投递并结算的回合按 `committed` 收尾，即使此时收到取消信号。回合入口同步返回 `completed`，WebChat 可读取已经发送的结果。
 - 普通回复通过 `meta.source = 'reply.send'` 标记来源，工作记忆据此生成 `助手:` 标签。
 - 单独的传输投递不会写入对话 utterance。
+- [只读或关闭长期记忆](./ledger-privacy-recall.md)时，`reply.send` 的 outbox 快照附带 `sessionOnly: true`。重启后补账取快照与当前策略中更严格的一方；不对快照做版本转换。原有投递去重与确认顺序不变。`memory.upsert` 的 Claim 写入、`memory.supersede` 和 `graph.upsert` 返回 `memory_learning_disabled`，不影响会话原话与人格绑定。跨模式恢复见[开关集成测试](../../tests/optional-features.test.ts)。
 
 ## 失败行为
 

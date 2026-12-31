@@ -9,6 +9,8 @@ export type CognitiveLensId = 'space' | 'wm' | 'flow';
 export interface CognitiveViewProps {
   theme: 'light' | 'dark';
   memoryAvailable: boolean;
+  memoryManagement: boolean;
+  longTermMode: 'off' | 'readonly' | 'full';
   proactiveAvailable: boolean;
   initialScopeKey?: string;
   focusAtomId?: string;
@@ -20,6 +22,8 @@ export interface CognitiveViewProps {
 export function CognitiveView({
   theme,
   memoryAvailable,
+  memoryManagement,
+  longTermMode,
   proactiveAvailable,
   initialScopeKey,
   focusAtomId,
@@ -50,13 +54,15 @@ export function CognitiveView({
       {activeLens === 'space' && (
         <SpaceLens
           theme={theme}
-          distillAvailable={memoryAvailable}
+          distillAvailable={longTermMode === 'full'}
+          managementAvailable={memoryManagement}
           scope={scope}
           focusAtomId={focus && (!focus.scopeKey || focus.scopeKey === scope.scopeKey) ? focus.atomId : undefined}
           onFocusApplied={clearFocus}
         />
       )}
-      {activeLens === 'wm' && <WorkingMemoryLens recallAvailable={memoryAvailable} proactiveAvailable={proactiveAvailable}
+      {activeLens === 'wm' && <WorkingMemoryLens recallAvailable={longTermMode !== 'off'} proactiveAvailable={proactiveAvailable}
+        managementAvailable={memoryManagement} writable={longTermMode === 'full'}
         scope={scope} onOpenAtomInSpace={openAtomInSpace} />}
       {activeLens === 'flow' && <FlowLens theme={theme} scope={scope} />}
     </section>

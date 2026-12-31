@@ -1,4 +1,4 @@
-# ARCHITECTURE.md — Kenshio v2 现行架构总览（`CONTRACT_VERSION = 2`）
+# ARCHITECTURE.md — Kenshio v2 现行架构总览（`CONTRACT_VERSION = 3`）
 
 > 本文件是 Kenshio v2 唯一现行架构总览与分册索引；工程红线与交付门禁见 [`AGENTS.md`](./AGENTS.md)。
 

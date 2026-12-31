@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pluginLogger } from '../plugin-kit.ts';
-import type { Context, MediaAsset, MediaVault, ScopeKey, UnifiedMessageEvent } from '../contracts.ts';
+import type { Context, ScopeKey, UnifiedMessageEvent } from '../contracts.ts';
+import type { ScopedMediaVault } from '../runtime/media-vault.ts';
 import { fetchPublicHttp, readResponseBytesBounded } from '../runtime/net-guard.ts';
 import { scopeKeyOf } from './scope.ts';
 
@@ -9,7 +10,7 @@ import { scopeKeyOf } from './scope.ts';
  * 内核 `/偷图` / `/存表情` 斜杠指令（0-token 控制面）。
  *
  * - 只处理被引用消息里的图片；由 Bot 管理员显式保存为 `role='meme'` 并直接过审。
- * - 群聊图默认入公共库（`global` + `public`）；私聊图默认保持本私聊可见，
+ * - 允许自动晋升时，群聊图默认入公共库（`global` + `public`）；私聊图默认保持本私聊可见，
  *   只有显式带「公共/公开/global」参数才写入公共库。
  * - 远程图片下载走 net-guard 私网判定 + 体积/格式校验，绝不读取任意本地路径。
  */
@@ -19,7 +20,7 @@ const MAX_TAGS = 8;
 const MAX_TAG_CHARS = 24;
 const PUBLIC_HINTS = new Set(['公共', '公开', 'public', 'global', '全库']);
 
-type MemeVaultLike = Pick<MediaVault, 'put' | 'setRole' | 'review'>;
+type MemeVaultLike = Pick<ScopedMediaVault, 'put' | 'setRole' | 'review'>;
 
 function imageType(data: Uint8Array): { ext: string; mime: string } | undefined {
   if (data.length >= 8 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) {
@@ -67,16 +68,16 @@ function parseArgs(raw: string): { tags: string[]; publicScope: boolean } {
   return { tags, publicScope };
 }
 
-function replyText(asset: MediaAsset, tags: readonly string[], publicScope: boolean): string {
+function replyText(tags: readonly string[], publicScope: boolean, canSend: boolean): string {
   const where = publicScope ? '公共表情库' : '当前会话可见';
   return [
     `已收藏为表情包（${where}，已过审）。`,
     tags.length > 0 ? `情绪标签：${tags.join('、')}。` : '',
-    '之后可以用「发个表情」让它按语义挑图。',
+    canSend ? '之后可以用「发个表情」让它按语义挑图。' : '',
   ].filter(Boolean).join('\n');
 }
 
-export function registerMemeCommand(ctx: Context, options: { dataDir: string }): void {
+export function registerMemeCommand(ctx: Context, options: { dataDir: string; memeAutoPromoteEnabled?: boolean; sendMemeEnabled?: boolean }): void {
   if (typeof ctx.pipeline?.registerTool !== 'function') return;
   const log = pluginLogger(ctx, 'meme-command');
 
@@ -126,7 +127,7 @@ export function registerMemeCommand(ctx: Context, options: { dataDir: string }):
 
     const scopeKey = scopeKeyOf(event);
     const isGroup = event.chatType === 'group';
-    const publicScope = explicitPublic || isGroup;
+    const publicScope = explicitPublic || (isGroup && options.memeAutoPromoteEnabled !== false);
     const targetScope = publicScope ? ('global' as ScopeKey) : scopeKey;
     const visibility = publicScope ? 'public' : isGroup ? 'group_shared' : 'private';
     try {
@@ -142,10 +143,10 @@ export function registerMemeCommand(ctx: Context, options: { dataDir: string }):
         ...(event.quoted?.text ? { caption: event.quoted.text.slice(0, 200) } : {}),
       });
       // 已存在的 ephemeral 不会因 put 改角色：显式提升并重新过审。
-      if (asset.role !== 'meme') asset = media.setRole(asset.sha256, 'meme');
-      if (asset.reviewStatus !== 'approved') asset = media.review(asset.sha256, 'approved', event.senderId);
+      if (asset.role !== 'meme') asset = media.setRole(asset.sha256, 'meme', targetScope);
+      if (asset.reviewStatus !== 'approved') asset = media.review(asset.sha256, 'approved', event.senderId, targetScope);
       log.info(`/偷图 ${asset.sha256.slice(0, 12)} scope=${targetScope} tags=${tags.join(',') || '-'}`);
-      return replyText(asset, tags, publicScope);
+      return replyText(tags, publicScope, options.sendMemeEnabled !== false);
     } catch (err) {
       log.warn(`收藏表情失败：${err instanceof Error ? err.message : String(err)}`);
       return '收藏表情失败：图片可能超过 8MB 或存储暂不可用，请稍后重试。';

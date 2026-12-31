@@ -1,11 +1,17 @@
 import Database from 'better-sqlite3';
-import * as sqliteVec from 'sqlite-vec';
 import type { AtomKind, SenderRole, Visibility } from '../../src/contracts.ts';
 import { initLedgerSchema } from '../../src/ledger/schema.ts';
-import { VECTOR_INDEX_MARKER } from '../../src/ledger/indexes.ts';
-import { setLedgerMetaValue } from '../../src/ledger/schema.ts';
+import { createLongTermContext } from '../../src/ledger/long-term-context.ts';
+import { createPrivacyWall } from '../../src/ledger/privacy.ts';
+import { createPersonaStore } from '../../src/ledger/personas.ts';
+import { ensureVectorIndex } from '../../src/ledger/indexes.ts';
 
 export type TestDb = Database.Database;
+
+export function readOnlyContext(db: TestDb) {
+  const context = createLongTermContext(db, createPrivacyWall(db), createPersonaStore(db, () => 'readonly'));
+  return () => ({ mode: 'readonly' as const, context });
+}
 
 /** 打开一个已完成 v2 账本建表的内存库。 */
 export function openLedgerDb(): TestDb {
@@ -18,25 +24,13 @@ export function openLedgerDb(): TestDb {
 /** 额外加载 sqlite-vec，并建立热/冷向量表（rowid = atoms.seq）。 */
 export function openVectorLedgerDb(dimension = 4): TestDb {
   const db = openLedgerDb();
-  sqliteVec.load(db);
   createVectorTables(db, dimension);
   return db;
 }
 
 export function createVectorTables(db: TestDb, dimension: number): void {
-  db.exec(
-    `CREATE VIRTUAL TABLE IF NOT EXISTS vec_atoms_hot USING vec0(embedding float[${dimension}] distance_metric=cosine)`,
-  );
-  db.exec(
-    `CREATE VIRTUAL TABLE IF NOT EXISTS vec_atoms_cold USING vec0(embedding float[${dimension}] distance_metric=cosine)`,
-  );
-  // 与 `ensureVectorIndex` 同口径：在线表恒为 float32，并写入可校验的索引标记，
-  // 否则召回侧无法确认查询向量的维度/编码是否与表一致（会安全降级为纯 FTS）。
-  setLedgerMetaValue(
-    db,
-    VECTOR_INDEX_MARKER,
-    JSON.stringify({ dimension, driver: 'better-sqlite3', type: 'float', modelId: '' }),
-  );
+  const result = ensureVectorIndex({ db, dimension });
+  if (!result.available) throw new Error(result.reason);
 }
 
 export function tableExists(db: TestDb, name: string): boolean {

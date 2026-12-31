@@ -1,7 +1,8 @@
 import {
   createPluginJsonStore, pluginLogger, SAFE_SCOPE_KEY_RE, scopeKeyOf, snapshotToolEvent,
-  type Context, type Decision, type PluginConfigSchema, type ScopeKey, type ToolInfo, type UnifiedMessageEvent,
+  type Context, type Decision, type PluginConfigSchema, type ScopeKey, type ToolInfo, type UnifiedMessageEvent, type ToolCallContext, type ToolSpec,
 } from '#kenshio/sdk';
+import { registerCollaboration } from './collaboration.ts';
 import type { BackgroundRun, SubAgentConfig, SubAgentRunResult } from './index.ts';
 import { BACKGROUND_TOOL as TOOL, isPrivilegedTool, isRecursiveTool, sendRouteError } from './tool-policy.ts';
 
@@ -17,6 +18,13 @@ export const backgroundSchema = {
 } satisfies PluginConfigSchema['fields'];
 
 export interface BackgroundTaskRecord {
+  parentJobId?: string;
+  ownerThreadId?: string;
+  ownerPersona?: string;
+  ownerMode?: string;
+  dynamic?: boolean;
+  delivery?: 'pending' | 'delivered' | 'failed' | 'unknown' | 'skipped' | 'collect';
+  inputCount?: number;
   jobId: string;
   agentId: string;
   agentName: string;
@@ -74,11 +82,13 @@ function identity(ctx: Context, event?: UnifiedMessageEvent) {
   // WebChat ingress uses its stored user-message ID even though it marks events synthetic.
   if (event.synthetic && (adapterId !== 'webchat' || !event.messageId)) return undefined;
   if (event.chatType !== 'group' && event.chatType !== 'private') return undefined;
-  const scopeKey = scopeKeyOf(event);
-  if (!SAFE_SCOPE_KEY_RE.test(scopeKey) || scopeKey.split(':')[1] !== event.chatType || scopeKey.endsWith(':unknown')) return undefined;
+  let scopeKey: ScopeKey;
   try {
-    if (ctx.get('platform')?.scopeKeyForSession(adapterId, sessionId) !== scopeKey) return undefined;
+    scopeKey = ctx.platform.scopeKeyForSession(adapterId, sessionId);
+    const actor = scopeKeyOf(event);
+    if (actor !== scopeKey && !(event.chatType === 'group' && actor === `${scopeKey}:${senderId}`)) return undefined;
   } catch { return undefined; }
+  if (!SAFE_SCOPE_KEY_RE.test(scopeKey) || scopeKey.split(':')[1] !== event.chatType || scopeKey.endsWith(':unknown')) return undefined;
   return { sessionId, adapterId, senderId, scopeKey };
 }
 
@@ -99,22 +109,28 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
   const log = pluginLogger(ctx, name);
   const store = createPluginJsonStore<BackgroundTaskRecord[]>(ctx, name, 'background-tasks.json', {
     defaultValue: () => [],
-    migrate: (value) => Array.isArray(value) ? value.filter(asRecord) : [],
+    validate: (value) => Array.isArray(value) && value.every(asRecord),
     ...(typeof config.dataDir === 'string' ? { dataDir: config.dataDir } : {}),
   });
   let records = store.load().sort((a, b) => b.startedAt - a.startedAt).slice(0, MAX_RECORDS);
   let disposed = false;
+  const mail = new Map<string, string[]>();
+  const results = new Map<string, string>();
+  let notify = () => {};
   const save = () => {
     // Keep every active record in memory and prioritize it for crash recovery.
     const active = records.filter(isActive);
     const terminal = records.filter((row) => !isActive(row));
     records = [...active, ...terminal.slice(0, Math.max(0, MAX_RECORDS - active.length))]
       .sort((a, b) => b.startedAt - a.startedAt);
+    for (const id of results.keys()) if (!records.some(record => record.jobId === id)) results.delete(id);
     try { store.save(records.slice(0, MAX_RECORDS)); } catch (error) { log.warn('后台任务记录保存失败', error); }
   };
   const interrupted = records.filter(isActive);
-  for (const row of interrupted) finish(row, 'interrupted');
-  if (interrupted.length) save();
+  const unconfirmed = records.filter(row => row.delivery === 'pending');
+  for (const row of unconfirmed) row.delivery = 'unknown';
+  for (const row of interrupted) { finish(row, 'interrupted'); row.delivery = 'skipped'; }
+  if (interrupted.length || unconfirmed.length) save();
 
   const isAdmin = (event: UnifiedMessageEvent) => {
     try { return ctx.get('auth')?.isAdmin(event) === true; } catch { return false; }
@@ -130,8 +146,33 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
     return { ...row, ...(progress ? { progress } : {}) };
   };
 
+  const steer = (row: BackgroundTaskRecord, message: string) => {
+    const queue = mail.get(row.jobId);
+    if (!queue || !isActive(row) || disposed || (row.inputCount ?? 0) >= 6) return false;
+    queue.push(message);
+    row.inputCount = (row.inputCount ?? 0) + 1;
+    save();
+    return true;
+  };
+  const sameOwner = (row: BackgroundTaskRecord, event: UnifiedMessageEvent) => {
+    const owner = identity(ctx, event);
+    if (!owner) return false;
+    let persona = snapshotToolEvent(event).personaContext;
+    // Slash commands run before turn compilation. Resolve current bindings there
+    // instead of losing the owner or treating a missing persona as a wildcard.
+    if (!persona && row.ownerPersona) {
+      const store = ctx.get('cognitive')?.personas;
+      const preferred = ctx.get('governance')?.getRule(event.sessionId, event.chatType)?.personaId;
+      const current = (preferred ? store?.get(preferred) : undefined) ?? store?.personaForSession(owner.scopeKey)
+        ?? store?.personaForSession(`bot:${owner.scopeKey.split(':')[0]}`) ?? store?.getDefault();
+      if (current) persona = { personaId: current.id, memoryMode: current.memoryMode };
+    }
+    return owner && row.ownerScopeKey === owner.scopeKey && row.ownerAdapterId === owner.adapterId && row.requestedBy === owner.senderId
+      && row.ownerThreadId === event.threadId && row.ownerPersona === persona?.personaId && row.ownerMode === persona?.memoryMode;
+  };
+
   if (enabled && jobs) {
-    ctx.pipeline.registerTool({
+    const dispatch: ToolSpec = {
       name: TOOL, resident: false, scope: 'all', triggers: ['后台', '异步', '稍后', 'background'],
       description: '将耗时任务交给后台子代理并立即返回任务编号。完成后自动回推到当前会话。',
       parameters: {
@@ -144,7 +185,12 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
           maxTurns: { type: 'integer', minimum: 1, maximum: 12 },
         },
       },
-      async execute(args, call) {
+      async execute(args: Record<string, unknown>, call: ToolCallContext) {
+        const id = await start({ ...args, push: true }, call);
+        return `已交给后台执行「${find(id)?.label ?? '子代理'}」（${id}）。完成后自动回推。取消请发送 /bg-cancel ${id}`;
+      },
+    };
+    const start = async (args: Record<string, unknown>, call: ToolCallContext, previous?: BackgroundTaskRecord) => {
         call.signal.throwIfAborted();
         const owner = identity(ctx, call.event);
         if (disposed || !owner || !call.event) throw new Error('缺少可信的原会话身份，无法创建后台任务');
@@ -167,7 +213,7 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
         }
         const snapshot = snapshotToolEvent(call.event);
         const event = snapshot.event;
-        event.scopeKey = owner.scopeKey;
+        event.scopeKey = scopeKeyOf(call.event);
         const parentAdmin = isAdmin(event);
         const hadCognitive = Boolean(ctx.get('cognitive'));
         if (hadCognitive && !snapshot.personaContext) throw new Error('缺少原回合的人格上下文');
@@ -184,6 +230,7 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
         };
         const requestedSet = Array.isArray(requested) ? new Set(requested) : undefined;
         const inherited = snapshot.allowedTools ? new Set(snapshot.allowedTools) : undefined;
+        if (inherited && !inherited.has(TOOL)) throw new Error('当前人格未允许后台委托');
         const initialRule = ctx.get('governance')?.getRule(owner.sessionId, event.chatType);
         if (initialRule?.mode === 'deny' || initialRule?.enabled === false || initialRule?.disabledPlugins?.includes(name)) {
           throw new Error('当前会话已禁用后台委托');
@@ -199,14 +246,18 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
         };
         const active = records.filter((row) => isActive(row) && row.ownerScopeKey === owner.scopeKey);
         if (active.length >= maxBackgroundPerSession || activeCount() >= MAX_RECORDS) {
-          throw new Error(`后台任务额度已满。当前在途任务：${active.map((row) => `${row.jobId} ${row.label}`).join('、') || '无'}`);
+          throw new Error('后台任务额度已满。请等待当前任务结束后再试。');
         }
         const checkAccess = () => {
           const current = agentId ? dependencies.findAgent(agentId) : selected;
           const rule = ctx.get('governance')?.getRule(owner.sessionId, event.chatType);
           const tools = ctx.pipeline.listTools();
           const dispatch = tools.find((info) => info.name === TOOL);
+          const original = snapshot.personaContext;
+          const persona = original ? ctx.get('cognitive')?.personas.get(original.personaId) : undefined;
           if (disposed || !identity(ctx, event) || !current || !allowsAgent(current, event) || parentAdmin !== isAdmin(event)
+            || (hadCognitive && (!persona || persona.memoryMode !== original?.memoryMode || persona.toolMode === 'none'
+              || (persona.toolMode === 'selected' && !persona.selectedTools.includes(TOOL))))
             || !dispatch || !canInvoke(dispatch, event, parentAdmin)
             || rule?.enabled === false || rule?.mode === 'deny' || rule?.disabledPlugins?.includes(name)) throw new Error('后台任务的会话授权已失效');
           return { current, tools, disabledPlugins: new Set(rule?.disabledPlugins) };
@@ -231,32 +282,54 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
             && (!permitted || permitted.has(tool)) && persona?.toolMode !== 'none'
             && (persona?.toolMode !== 'selected' || persona.selectedTools.includes(tool))));
         };
+        checkAccess();
         let row: BackgroundTaskRecord | undefined;
         let output: SubAgentRunResult | undefined;
+        const push = args.push === true;
+        const inbox: string[] = [];
         const jobId = jobs.start({
           kind: 'subagent', label, owner: owner.sessionId, ownerScopeKey: owner.scopeKey, ownerAdapterId: owner.adapterId,
           ...(event.threadId ? { ownerThreadId: event.threadId } : {}),
-          maxDurationMs: backgroundTimeoutMs,
+          maxDurationMs: Math.min(selected.timeoutMs ?? backgroundTimeoutMs, backgroundTimeoutMs),
+          canDeliver() {
+            try { checkAccess(); return push; } catch { return false; }
+          },
+          onDelivery(state) {
+            if (!row || disposed || row.delivery !== 'pending') return;
+            row.delivery = state;
+            save();
+            notify();
+          },
           async run(job) {
             const record: BackgroundTaskRecord = row = {
               jobId: job.id, agentId: agent.id, agentName: agent.name, label, taskPreview: clip(oneLine(task), 240),
               ownerSessionId: owner.sessionId, ownerScopeKey: owner.scopeKey, ownerAdapterId: owner.adapterId,
               requestedBy: owner.senderId, status: 'queued', startedAt: Date.now(), turnsUsed: 0, deliverablesCount: 0, toolLog: [],
+              ownerThreadId: event.threadId, ownerPersona: snapshot.personaContext?.personaId, ownerMode: snapshot.personaContext?.memoryMode,
+              dynamic: !configured, parentJobId: previous?.jobId, delivery: push ? 'pending' : 'collect',
             };
+            mail.set(job.id, inbox);
             records.unshift(record);
             job.progress('等待执行');
             save();
             output = await dependencies.run(selected, task, event, {
               job, policy,
+              takeInput(closing) {
+                const queued = inbox.splice(0);
+                if (closing) mail.delete(job.id);
+                return queued;
+              },
               onTurn(turn) {
                 if (job.signal.aborted) return;
                 record.turnsUsed = turn;
+                save();
                 job.progress(`第 ${turn} 轮推理完成`);
                 job.append(`第 ${turn} 轮推理完成\n`);
               },
               onTool(entry) {
                 if (job.signal.aborted) return;
                 if (record.toolLog.length < 40) record.toolLog.push({ ...entry, output: entry.ok ? clip(entry.output, 200) : '工具调用未完成' });
+                save();
                 const line = `工具 ${clip(oneLine(entry.name), 80)} ${entry.ok ? '已完成' : '未完成'}`;
                 job.progress(line);
                 job.append(`${line}\n`);
@@ -276,13 +349,17 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
               : result.termination === 'cancelled' ? 'cancelled'
               : result.status === 'completed' && output ? 'completed' : 'failed';
             finish(row, status);
+            mail.delete(row.jobId);
+            if (status === 'cancelled' || status === 'interrupted') row.delivery = 'skipped';
             if (status === 'completed' && output) {
               row.resultPreview = clip(oneLine(output.text), 500);
+              results.set(row.jobId, clip(output.text, 6000));
               row.deliverablesCount = (output.images?.length ?? 0) + (output.files?.length ?? 0);
             }
             if (status === 'failed') row.error = result.termination === 'timeout' ? '任务超时' : '后台任务执行失败';
             save();
-            if (status === 'cancelled' || status === 'interrupted') return undefined;
+            notify();
+            if (!push || status === 'cancelled' || status === 'interrupted') return undefined;
             try { checkAccess(); } catch { return undefined; }
             if (status === 'completed' && output) {
               return { text: `【后台任务完成】${label}\n${clip(output.text, 2400)}`, images: output.images, files: output.files };
@@ -290,8 +367,23 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
             return { text: `【后台任务${result.termination === 'timeout' ? '超时' : '失败'}】${label}` };
           },
         });
-        return `已交给后台执行「${label}」（${jobId}）。完成后自动回推。取消请发送 /bg-cancel ${jobId}`;
+        return jobId;
+    };
+    ctx.pipeline.registerTool(dispatch);
+    notify = registerCollaboration(ctx, {
+      start, steer, stop: row => cancel(row), limit: maxBackgroundPerSession,
+      mine(event) {
+        if (disposed) return [];
+        const rule = ctx.get('governance')?.getRule(event.sessionId, event.chatType);
+        if (rule?.mode === 'deny' || rule?.disabledPlugins?.includes(name)) return [];
+        return records.filter(row => sameOwner(row, event) && (row.dynamic ? dynamic : allowsAgent(dependencies.findAgent(row.agentId), event)));
       },
+      available(event) {
+        const templates = ctx.pipeline.listTools().filter(t => t.plugin === name && t.name.startsWith('delegate_') && canInvoke(t, event, isAdmin(event)))
+          .map(t => t.name.slice('delegate_'.length)).filter(id => allowsAgent(dependencies.findAgent(id), event));
+        return dynamic ? [...templates, '(省略 agentId 使用临时代理)'] : templates;
+      },
+      describe(row) { return { progress: liveRecord(row).progress, result: results.get(row.jobId) ?? row.resultPreview }; },
     });
 
     ctx.pipeline.registerTool({
@@ -300,7 +392,7 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
       async execute(_args, { event }) {
         const owner = identity(ctx, event);
         if (!owner) return '缺少可信的会话身份。';
-        const scoped = records.filter((row) => row.ownerScopeKey === owner.scopeKey);
+        const scoped = records.filter(row => event && sameOwner(row, event));
         const items = [...scoped.filter(isActive), ...scoped.filter((row) => !isActive(row)).slice(0, 5)];
         return items.map((row) => `${row.jobId} [${row.status}] ${row.label}`).join('\n') || '本会话没有后台任务。';
       },
@@ -313,7 +405,8 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
         const owner = identity(ctx, event);
         const id = typeof args.jobId === 'string' ? args.jobId.trim() : typeof args._raw === 'string' ? args._raw.trim() : '';
         const row = find(id);
-        if (!owner || !event || !row || row.ownerScopeKey !== owner.scopeKey || (row.requestedBy !== owner.senderId && !isAdmin(event))) {
+        if (!owner || !event || !row || row.ownerScopeKey !== owner.scopeKey || row.ownerAdapterId !== owner.adapterId ||
+          row.ownerThreadId !== event.threadId || (!sameOwner(row, event) && !isAdmin(event))) {
           return '任务不存在或无权取消。';
         }
         return isActive(row) && cancel(row) ? `已取消 ${row.jobId}。` : '任务已结束。';
@@ -324,6 +417,15 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
   ctx.effect(() => () => {
     disposed = true;
     for (const row of records.filter(isActive)) cancel(row, 'plugin_unloaded');
+    mail.clear(); results.clear(); notify();
+  });
+  ctx.webui.registerRoute(name, 'POST', '/background/:jobId/input', (req, res) => {
+    const row = find(String(req.params?.jobId ?? ''));
+    if (!row) return sendRouteError(res, 404, '后台任务不存在');
+    const message = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
+    if (!message || message.length > 1600) return sendRouteError(res, 400, '补充要求须为 1–1600 字');
+    if (!steer(row, message)) return sendRouteError(res, 409, '任务正在收尾或输入已达上限，请在原会话续问');
+    return { ok: true };
   });
   ctx.webui.registerRoute(name, 'GET', '/background', (req, res) => {
     const { status, limit: rawLimit } = req.query ?? {};

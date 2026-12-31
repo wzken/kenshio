@@ -42,7 +42,7 @@ const EMBED_ROLES = ['embed_text', 'embed_vision'] as const;
 export interface EmbeddingEnginePanelProps {
   modelsData: ModelsPayload;
   snapshot: RolesSnapshot;
-  onSaved: () => Promise<void>;
+  onSaved: (snapshot: RolesSnapshot) => Promise<void>;
   showToast: Toast;
 }
 
@@ -124,6 +124,7 @@ export function EmbeddingEnginePanel({
   const visionProfile = embedDraft.vision;
 
   const selectTextPreset = (preset: TextProfilePresetKey) => {
+    if (preset === activeTextPreset || (dirty && !window.confirm('切换预设将替换当前文本向量配置，继续吗？'))) return;
     setEmbedDraft((prev) => {
       const prevModelUid = prev.text?.modelUid ?? embedRoles.embed_text?.primary ?? '';
       let next: EmbedProfileEntry;
@@ -151,6 +152,7 @@ export function EmbeddingEnginePanel({
   };
 
   const toggleVisionProfile = (enabled: boolean) => {
+    if (!enabled && dirty && !window.confirm('关闭视觉向量会移除当前配置，继续吗？')) return;
     setEmbedDraft((prev) => {
       if (enabled) {
         const useGemma = activeTextPreset === 'gemma';
@@ -191,6 +193,7 @@ export function EmbeddingEnginePanel({
   );
 
   const applyGemmaMultimodalGuide = () => {
+    if (dirty && !window.confirm('应用图文预设将覆盖当前向量修改，继续吗？')) return;
     const targetUid = effectiveTextUid || effectiveVisionUid || detectedGemmaUid;
     setEmbedDraft({
       text: { ...GEMMA_TEXT_PROFILE, modelUid: targetUid },
@@ -229,6 +232,7 @@ export function EmbeddingEnginePanel({
   };
 
   const resetDraft = () => {
+    if (!window.confirm('撤销此面板的未保存修改？')) return;
     setEmbedDraft(cloneEmbedDraft(snapshot.embedProfiles));
     setEmbedRoles({
       ...(snapshot.roles.embed_text ? { embed_text: { ...snapshot.roles.embed_text } } : {}),
@@ -252,10 +256,10 @@ export function EmbeddingEnginePanel({
         }
       }
       const payload = sanitizeRolesForSave(mergedRoles, embedDraft);
-      await modelsApi.saveRoles(payload.roles, payload.embedProfiles);
+      const saved = await modelsApi.saveRoles(payload.roles, payload.embedProfiles);
+      await onSaved(saved);
       setDirty(false);
       showToast('向量引擎配置已保存并生效，索引会按新维度自动重建', 'success');
-      await onSaved();
     } catch (err) {
       showToast(backendErrorCopy('保存向量引擎配置失败', '请检查模型引用后重试', err), 'error');
     } finally {
@@ -287,7 +291,7 @@ export function EmbeddingEnginePanel({
   );
 
   return (
-    <div className="space-y-4">
+    <fieldset disabled={saving} data-config-dirty={dirty || saving} className="min-w-0 space-y-4">
       <div className="flex flex-col gap-2 border-b border-black/[0.07] pb-3 sm:flex-row sm:items-center sm:justify-between dark:border-white/[0.07]">
         <div className="flex items-start gap-2 text-[13px] text-zinc-600 dark:text-zinc-400">
           <Database className="mt-0.5 size-4 shrink-0" />
@@ -734,6 +738,6 @@ export function EmbeddingEnginePanel({
           )}
         </div>
       </section>
-    </div>
+    </fieldset>
   );
 }

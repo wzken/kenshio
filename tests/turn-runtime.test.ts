@@ -12,6 +12,7 @@ import * as authPlugin from '../src/plugins/auth.ts';
 import * as governancePlugin from '../src/plugins/governance/index.ts';
 import * as storagePlugin from '../src/plugins/storage-sqlite/index.ts';
 import * as memorySystem from '../src/plugins/memory-system.ts';
+import * as conversationCore from '../src/plugins/conversation-core.ts';
 import * as platformPlugin from '../src/plugins/platform-runtime.ts';
 import * as mediaPlugin from '../src/plugins/media-runtime.ts';
 import * as proactivePlugin from '../src/plugins/proactive-runtime.ts';
@@ -24,6 +25,7 @@ async function mountTurnDependencies(ctx: Context, dataDir: string, debounceMs: 
   await ctx.plugin(storagePlugin, { dataDir });
   ctx.provide('llm', createFakeLlm().service);
   await ctx.plugin(pipelinePlugin, { debounceMs });
+  await ctx.plugin(conversationCore);
   await ctx.plugin(memorySystem);
   await ctx.plugin(governancePlugin, { dataDir });
   await ctx.plugin(platformPlugin);

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Database } from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
-import { LEDGER_SCHEMA_VERSION } from '../../ledger/schema.ts';
+import { assertLedgerLayout } from '../../ledger/schema.ts';
 import {
   Context,
   Service,
@@ -110,110 +110,76 @@ export function classifySqliteFailure(error: unknown): SqliteFailureKind {
   return 'other';
 }
 
-function readStoredSchemaVersion(db: Database): number | undefined {
-  const versions: number[] = [];
-  const tables = new Set(
-    (
-      db
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('meta', 'ledger_meta')")
-        .all() as Array<{ name: string }>
-    ).map((row) => row.name),
-  );
-  if (tables.has('meta')) {
-    const row = db
-      .prepare("SELECT value FROM meta WHERE key = 'ledger_schema_version'")
-      .get() as { value: string } | undefined;
-    const parsed = Number(row?.value);
-    if (Number.isFinite(parsed)) versions.push(parsed);
-  }
-  if (tables.has('ledger_meta')) {
-    const row = db
-      .prepare("SELECT value FROM ledger_meta WHERE key = 'schema_version'")
-      .get() as { value: string } | undefined;
-    const parsed = Number(row?.value);
-    if (Number.isFinite(parsed)) versions.push(parsed);
-  }
-  return versions.length > 0 ? Math.max(...versions) : undefined;
+function hasTable(db: Database, name: string): boolean {
+  return !!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?").get(name);
 }
 
-function inspectOpenedDatabase(db: Database): void {
-  db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
-  // 读取 sqlite_master 会真正触碰文件头：损坏/非数据库在此立刻暴露；
-  // 高版本结构则必须在任何写入 PRAGMA（尤其 WAL 切换）之前拒绝。
-  db.prepare('SELECT name FROM sqlite_master LIMIT 1').all();
-  const version = readStoredSchemaVersion(db);
-  if (version !== undefined && version > LEDGER_SCHEMA_VERSION) {
-    throw new Error(
-      `SQLite schema version ${version} is newer than supported version ${LEDGER_SCHEMA_VERSION}; refusing to open to avoid overwriting a newer database`,
-    );
+function schemaState(db: Database, owner: string, version: number, tables: readonly string[]): 'new' | 'current' {
+  const marker = db.prepare<[string], { value: string }>('SELECT value FROM meta WHERE key=?').get(`schema_ver:${owner}`);
+  const present = tables.filter(table => hasTable(db, table)).length;
+  if (!marker && !present) return 'new';
+  if (marker?.value !== String(version) || present !== tables.length) {
+    throw new Error(`Unsupported or incomplete schema for ${owner}; expected version ${version} and all ${tables.length} tables`);
   }
+  return 'current';
 }
 
-function quarantineUnreadableDatabase(dbPath: string): string {
-  const stamp = Date.now();
-  let target = `${dbPath}.unreadable-${stamp}`;
-  let counter = 0;
-  while (fs.existsSync(target)) {
-    counter += 1;
-    target = `${dbPath}.unreadable-${stamp}-${counter}`;
-  }
-  for (const suffix of ['', '-wal', '-shm']) {
-    const source = `${dbPath}${suffix}`;
-    if (!fs.existsSync(source)) continue;
-    fs.renameSync(source, `${target}${suffix}`);
-  }
-  return target;
+function assertColumns(db: Database, table: string, names: string): void {
+  const fields = new Set(db.prepare<[string], { name: string }>('SELECT name FROM pragma_table_info(?)').all(table).map(c => c.name));
+  const required = names.split(' ');
+  if (fields.size !== required.length || required.some(key => !fields.has(key))) throw new Error(`Invalid SQLite schema: ${table}`);
 }
 
-interface OpenedCompat {
-  opened: ReturnType<typeof openCompatDatabase>;
-  recoveredFrom?: string;
+// Validate existing bundled tables before WAL or any plugin writes. Optional
+// plugins with neither tables nor a schema marker need not be installed.
+const usageColumns = 'model_uid session_id caller_id prompt_tokens cached_tokens completion_tokens latency_ms ttft_ms ttft_calls bot_id calls attempts failures attempt_ms timed_attempts first_ms first_samples';
+const bundledLayouts: readonly [string, number, Record<string, string>][] = [
+  ['ext-knowledge-base', 4, {
+    kb_bases: 'id name scope_key visibility created_at description chunk_size chunk_overlap top_k bot_id persona_id',
+    kb_docs: 'id base_id title source created_at content_hash revision updated_at',
+    kb_chunks: 'id base_id doc_id scope_key visibility content vec_status created_at chunk_index page_number',
+    fts_kb: 'content_seg',
+  }],
+  ['ext-observability', 7, {
+    usage_metrics: `hour_bucket ${usageColumns}`, obs_recent_usage: `ts ${usageColumns}`,
+    obs_trace_metrics: 'hour_bucket intercepted llm_traces', obs_traces: 'seq ts payload',
+    obs_tool_stats: 'tool_name mount_count uncached_tokens', obs_error_metrics: 'hour_bucket errors total',
+    obs_recent_requests: 'ts intercepted degraded',
+  }],
+  ['ext-cron', 2, {
+    ext_cron_jobs: 'id name cron run_at next_run_at action payload tool_args_json target_platform target_session_id chat_type network model_json enabled created_at last_run_at last_minute_key creator_id creator_is_admin origin claiming updated_at workflow_json',
+    ext_cron_runs: 'id job_id job_name ts ok detail', ext_cron_events: 'job_id fingerprint ts',
+  }],
+];
+
+export function inspectOpenedDatabase(db: Database): 'new' | 'current' {
+  if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get()) return 'new';
+  assertLedgerLayout(db);
+  assertColumns(db, 'meta', 'key value');
+  assertColumns(db, 'plugin_cache', 'owner key value_json expires_at');
+  if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='index' AND tbl_name='plugin_cache' AND name='idx_plugin_cache_expires'").get()) {
+    throw new Error('Incomplete SQLite schema: plugin_cache');
+  }
+  for (const [owner, version, columns] of bundledLayouts) {
+    if (schemaState(db, owner, version, Object.keys(columns)) === 'current') {
+      for (const [table, names] of Object.entries(columns)) assertColumns(db, table, names);
+    }
+  }
+  if (hasTable(db, 'ext_research_calls')) assertColumns(db, 'ext_research_calls', 'id ts tool service ok status query ms cost results error first_title first_url attempts');
+  return 'current';
 }
 
-function openHealthyDatabase(dbPath: string): OpenedCompat {
-  if (dbPath === ':memory:') {
-    const opened = openCompatDatabase(dbPath);
-    inspectOpenedDatabase(opened.db);
-    return { opened };
-  }
-
+function openHealthyDatabase(dbPath: string) {
   let opened: ReturnType<typeof openCompatDatabase> | undefined;
   try {
     opened = openCompatDatabase(dbPath);
-    inspectOpenedDatabase(opened.db);
-    return { opened };
+    opened.db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
+    return { ...opened, layout: inspectOpenedDatabase(opened.db) };
   } catch (error) {
+    try { opened?.db.close(); } catch { /* preserve the original failure */ }
     const kind = classifySqliteFailure(error);
-    if (kind === 'busy' || kind === 'locked') {
-      try {
-        opened?.db.close();
-      } catch {
-        // 保留原始 busy/locked 错误，绝不隔离可恢复的锁占用。
-      }
-      throw new Error(
-        `SQLite database is ${kind === 'busy' ? 'busy' : 'locked'}; refusing to quarantine a healthy database: ${sqliteErrorMessage(error)}`,
-      );
-    }
-    if (kind !== 'corrupt' && kind !== 'notadb') {
-      try {
-        opened?.db.close();
-      } catch {
-        // 保留原始错误（例如高版本 schema），不要被 close 失败掩盖。
-      }
-      throw error;
-    }
-    try {
-      opened?.db.close();
-    } catch {
-      // 损坏库可能无法正常 close；后续 rename 前已无活跃句柄。
-    }
-    const recoveredFrom = quarantineUnreadableDatabase(dbPath);
-    console.warn(
-      `[storage-sqlite] ${kind === 'corrupt' ? '数据库损坏' : '文件不是 SQLite 数据库'}，已隔离到 ${path.basename(recoveredFrom)} 并重建空库`,
-    );
-    const fresh = openCompatDatabase(dbPath);
-    inspectOpenedDatabase(fresh.db);
-    return { opened: fresh, recoveredFrom };
+    if (kind === 'busy' || kind === 'locked') throw new Error(`SQLite database is ${kind}`, { cause: error });
+    throw error;
   }
 }
 
@@ -223,7 +189,6 @@ export class StorageSqliteService extends Service implements StorageService {
   readonly driverFallbackReason?: string;
   readonly dataDir: string;
   readonly vecAvailable: boolean;
-  readonly recoveredFrom?: string;
   private readonly caches = new Map<string, PluginCache>();
   private readonly memberAliasTtlMs: number;
   private closed = false;
@@ -239,12 +204,10 @@ export class StorageSqliteService extends Service implements StorageService {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
 
-    const healthy = openHealthyDatabase(dbPath);
-    const opened = healthy.opened;
+    const opened = openHealthyDatabase(dbPath);
     this.db = opened.db;
     this.driver = opened.driver;
     this.driverFallbackReason = opened.fallbackReason;
-    if (healthy.recoveredFrom) this.recoveredFrom = healthy.recoveredFrom;
     if (dbPath !== ':memory:') {
       this.db.pragma('journal_mode = WAL');
     }
@@ -272,7 +235,7 @@ export class StorageSqliteService extends Service implements StorageService {
     }
     this.vecAvailable = vecOk;
 
-    this.initCoreTables();
+    if (opened.layout === 'new') this.db.transaction(() => this.initCoreTables()).immediate();
 
     ctx.on('bot/before-shutdown', async () => {
       if (!this.closed) {
@@ -292,18 +255,18 @@ export class StorageSqliteService extends Service implements StorageService {
 
   private initCoreTables(): void {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS meta (
+      CREATE TABLE meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS plugin_cache (
+      CREATE TABLE plugin_cache (
         owner TEXT NOT NULL,
         key TEXT NOT NULL,
         value_json TEXT NOT NULL,
         expires_at INTEGER,
         PRIMARY KEY (owner, key)
       );
-      CREATE INDEX IF NOT EXISTS idx_plugin_cache_expires ON plugin_cache (expires_at);
+      CREATE INDEX idx_plugin_cache_expires ON plugin_cache (expires_at);
     `);
   }
 
@@ -322,21 +285,21 @@ export class StorageSqliteService extends Service implements StorageService {
       .run(key, value);
   }
 
-  migrate(owner: string, version: number, ddl: string[]): void {
+  ensureSchema(owner: string, version: number, tables: readonly string[], ddl: readonly string[]): void {
     assertValidOwner(owner);
-    const metaKey = `schema_ver:${owner}`;
-    const current = Number(this.getMeta(metaKey) ?? '0');
-    if (current >= version) return;
-
-    const runMigration = this.db.transaction(() => {
-      for (const stmt of ddl) {
-        if (stmt.trim()) {
-          this.db.exec(stmt);
+    if (!Number.isSafeInteger(version) || version < 1 || !tables.length || new Set(tables).size !== tables.length
+      || tables.some(table => !SAFE_TABLE_RE.test(table))) throw new Error(`Invalid schema declaration: ${owner}`);
+    this.db.transaction(() => {
+      if (schemaState(this.db, owner, version, tables) === 'current') return;
+      for (const statement of ddl) {
+        if (!/^\s*CREATE\s+(?:(?:VIRTUAL\s+)?TABLE|(?:UNIQUE\s+)?INDEX)\s+[^;]+;?\s*$/i.test(statement)) {
+          throw new Error(`Expected one CREATE statement for ${owner}`);
         }
+        this.db.exec(statement);
       }
-      this.setMeta(metaKey, String(version));
-    });
-    runMigration();
+      if (!tables.every(table => hasTable(this.db, table))) throw new Error(`Incomplete schema for ${owner}`);
+      this.setMeta(`schema_ver:${owner}`, String(version));
+    }).immediate();
   }
 
   cache(owner: string): PluginCache {

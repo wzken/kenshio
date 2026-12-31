@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { Context, type UnifiedImpulse, type UnifiedMessageEvent } from '../src/contracts.ts';
 import { createKernel } from '../src/kernel.ts';
 import * as pipelinePlugin from '../src/engine/pipeline.ts';
+import * as authPlugin from '../src/plugins/auth.ts';
 import * as governancePlugin from '../src/plugins/governance/index.ts';
 import { evaluateGovernanceGate } from '../src/engine/nodes/governance-gate.ts';
 import {
@@ -203,7 +204,7 @@ describe('core governance: 流水线接线', () => {
     while (cleanups.length) await cleanups.pop()!();
   });
 
-  it('loads rules exclusively from governance.json', () => {
+  it('refuses obsolete restrictions rather than ignoring, merging or replacing them', () => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-governance-store-'));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     const oldDir = path.join(dataDir, 'plugin-data', 'ext-session-rules');
@@ -212,14 +213,12 @@ describe('core governance: 流水线接线', () => {
     const oldRules = JSON.stringify([{ sessionId: 'onebot:group:100', mode: 'deny' }]);
     fs.writeFileSync(oldFile, oldRules, 'utf8');
 
-    const store = new GovernanceStore(dataDir);
-    expect(store.rules).toEqual({});
-    expect(fs.existsSync(store.file)).toBe(false);
+    expect(() => new GovernanceStore(dataDir)).toThrow(/ext-session-rules/);
+    expect(fs.existsSync(path.join(dataDir, 'governance.json'))).toBe(false);
     expect(fs.readFileSync(oldFile, 'utf8')).toBe(oldRules);
-    store.dispose();
   });
 
-  it.each(['{', '[]', '{"version":1,"rules":{"*":{"sessionId":"*","enabled":true,"mode":"denny","wakeMode":"inherit"}},"counters":{}}'])(
+  it.each(['{', '[]', '{"version":1,"rules":{},"counters":{},"idBlacklist":["888001"]}', '{"version":1,"rules":{"*":{"sessionId":"*","enabled":true,"mode":"denny","wakeMode":"inherit"}},"counters":{}}'])(
     'rejects an invalid governance snapshot during kernel startup (%j)', async (corrupt) => {
       const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-governance-invalid-'));
       cleanups.push(() => fs.rmSync(rootDir, { recursive: true, force: true }));
@@ -286,20 +285,21 @@ describe('core governance: 流水线接线', () => {
 
   async function setup(
     config: Record<string, unknown> = {},
-    legacyPluginConfigs?: Record<string, { config: Record<string, unknown> }>,
+    pluginConfigs?: Record<string, { config: Record<string, unknown> }>,
   ) {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-stranger-'));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     fs.writeFileSync(path.join(dataDir, 'admins.json'), JSON.stringify([{ platform: 'onebot', uid: '10001' }]), 'utf8');
-    if (legacyPluginConfigs) {
+    if (pluginConfigs) {
       fs.writeFileSync(
         path.join(dataDir, 'plugin-configs.json'),
-        JSON.stringify(legacyPluginConfigs),
+        JSON.stringify(pluginConfigs),
         'utf8',
       );
     }
     const ctx = new Context();
     await ctx.plugin(pipelinePlugin, {});
+    await ctx.plugin(authPlugin, { adminsPath: path.join(dataDir, 'admins.json') });
     await ctx.plugin(governancePlugin, { dataDir, ...config });
     cleanups.push(() => ctx.root.fiber.dispose());
     return { ctx, dataDir };
@@ -365,7 +365,6 @@ describe('core governance: 流水线接线', () => {
 
   it('updates the current session without modifying its inherited governance rule', async () => {
     const { ctx } = await setup();
-    ctx.provide('auth', { isAdmin: () => true });
     let group = 888_001;
     await forallAsync('governance-session-metadata-inheritance', (rng) => ({
       rate: rng.int(1, 200),
@@ -374,7 +373,7 @@ describe('core governance: 流水线接线', () => {
     }), async ({ rate, label, model }) => {
       for (const wildcard of ['*', 'group:*']) {
         const groupId = String(group++);
-        const event = groupEvent({ groupId, sessionId: `group:${groupId}` });
+        const event = groupEvent({ groupId, sessionId: `group:${groupId}`, senderId: '10001' });
         const sessionId = event.sessionId;
         const initial = { mode: 'allow', wakeMode: 'at_only', rateLimitPerMin: rate } as const;
         const inherited = ctx.governance.upsertRule({ sessionId: wildcard, ...initial });
@@ -495,47 +494,31 @@ describe('core governance: 流水线接线', () => {
     expect(await admitted(blacklisted.ctx, groupEvent({ senderId: '10001', senderName: 'Admin' }))).toBe(false);
   });
 
-  it('reads legacy Telegram allowedChatIds and qq-sense ignoredGroups into the central lists', async () => {
-    const { ctx } = await setup({}, {
+  it('keeps transport, plugin and bundle lists out of the central policy', async () => {
+    const { ctx, dataDir } = await setup({ idWhitelist: ['888001'] }, {
       'adapter-telegram': { config: { allowedChatIds: '-100200' } },
       'ext-qq-sense': { config: { ignoredGroups: ['888001'] } },
+      'bundle-telegram': { config: { allowedChatIds: '-100999' } },
+      'ext-qq-sense-extra': { config: { ignoredGroups: ['888001'] } },
     });
-
-    const telegram = (chatId: string): UnifiedMessageEvent => ({
-      platform: 'telegram',
-      chatType: 'group',
-      sessionId: `telegram:group:${chatId}`,
-      groupId: chatId,
-      senderId: '42',
-      senderName: 'Telegram user',
-      isAtBot: true,
-      isReplyToBot: false,
-      text: 'hello',
-      async reply() {},
-    }) as unknown as UnifiedMessageEvent;
-
-    expect(await admitted(ctx, telegram('-100200'))).toBe(true);
-    expect(await admitted(ctx, telegram('-100999'))).toBe(false);
-    expect(await admitted(ctx, groupEvent())).toBe(false);
+    const file = path.join(dataDir, 'plugin-configs.json');
+    const before = fs.readFileSync(file, 'utf8');
+    expect(await admitted(ctx, groupEvent())).toBe(true);
+    for (const groupId of ['-100200', '-100999']) {
+      expect(await admitted(ctx, groupEvent({ platform: 'telegram', groupId, sessionId: `telegram:group:${groupId}` }))).toBe(false);
+    }
+    expect(fs.readFileSync(file, 'utf8')).toEqual(before);
   });
 
-  it('keeps the qq-sense legacy blacklist scoped to OneBot groups', async () => {
-    const { ctx } = await setup({}, {
-      'ext-qq-sense': { config: { ignoredGroups: ['888001'] } },
-    });
-
+  it.each([
+    { idWhitelist: '888001' }, { idBlacklist: [888001] }, { idWhitelist: [''] },
+    { allowedChatIds: '-100200' }, { ignoredGroups: ['888001'] }, { enableIdWhitelist: 'true' },
+  ])('refuses invalid governance updates without weakening the active policy: %j', async invalid => {
+    const { ctx } = await setup({ idWhitelist: ['999999'], idBlacklist: ['888001'] });
+    expect(() => ctx.governance.updateConfig({ enableIdWhitelist: false, ...invalid })).toThrow(/治理配置/);
     expect(await admitted(ctx, groupEvent())).toBe(false);
-    expect(await admitted(ctx, {
-      ...groupEvent(),
-      platform: 'telegram',
-      sessionId: 'telegram:group:888001',
-      raw: undefined,
-    })).toBe(true);
-    expect(await admitted(ctx, {
-      ...groupEvent(),
-      platform: 'webchat',
-      sessionId: 'webchat:group:888001',
-    })).toBe(true);
+    expect(await admitted(ctx, groupEvent({ groupId: '777777' }))).toBe(false);
+    expect(await admitted(ctx, groupEvent({ groupId: '999999' }))).toBe(true);
   });
 
   it('lets WebChat bypass the global whitelist but still enforces the blacklist', async () => {

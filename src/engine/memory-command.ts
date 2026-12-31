@@ -74,8 +74,10 @@ function usage(ctx: Context): string {
   return [
     '用法：',
     '/记忆 — 当前作用域记忆概览',
-    '/记忆 记 <内容> — 手工写入一条 claim',
-    '/记忆 忘 <atomId|关键词> — 归档为 SUPERSEDES（可回滚）',
+    ...(ctx.get('cognitive')?.longTermMode === 'readonly' ? [] : [
+      '/记忆 记 <内容> — 手工写入一条 claim',
+      '/记忆 忘 <atomId|关键词> — 归档为 SUPERSEDES（可回滚）',
+    ]),
     ...[...commandContributions(ctx)].map((entry) => entry.usage),
   ].join('\n');
 }
@@ -132,7 +134,7 @@ function hitLine(hit: RecallHit, index: number): string {
   return `${index + 1}. [${hit.score.toFixed(4)}] ${truncate(hit.content)}（${formatPaths(hit.paths)}）`;
 }
 
-export function registerMemoryCommand(ctx: Context): void {
+export function registerMemoryCommand(ctx: Context, mode = ctx.get('cognitive')?.longTermMode): void {
   if (typeof ctx.pipeline?.registerTool !== 'function') return;
   const log = pluginLogger(ctx, 'memory-command');
 
@@ -140,7 +142,7 @@ export function registerMemoryCommand(ctx: Context): void {
     name: 'kernel_memory',
     slashCommand: '记忆',
     scope: 'all',
-    description: '查看/检索/记录/忘记记忆，或手动触发蒸馏',
+    description: mode === 'readonly' ? '查看和检索记忆（只读）' : '查看/检索/记录/忘记记忆，或手动触发蒸馏',
     parameters: {
       type: 'object',
       properties: { input: { type: 'string', description: '子命令与参数' } },
@@ -149,10 +151,10 @@ export function registerMemoryCommand(ctx: Context): void {
       call.signal.throwIfAborted();
       const event = call.event;
       const cognitive = ctx.get('cognitive');
-      if (!event || !cognitive) return '记忆账本尚未就绪。';
+      if (!event || !cognitive || !['full', 'readonly'].includes(cognitive.longTermMode)) return '记忆账本尚未就绪。';
       const scopeKey = scopeKeyOf(event);
       const viewer = viewerOf(event);
-      const personaId = createPersonaResolver({ personas: cognitive.personas }).resolve({ scopeKey, sessionId: event.sessionId });
+      const personaId = createPersonaResolver({ personas: cognitive.personas }).resolve({ scopeKey });
       const persona = cognitive.personas.get(personaId);
       if (!persona) return '当前人格尚未就绪。';
       const personaContext = personaContextOf(persona);
@@ -172,6 +174,7 @@ export function registerMemoryCommand(ctx: Context): void {
         return contribution.execute({ ctx, event, signal: call.signal, scopeKey, viewer, personaContext, rest });
       }
 
+      if (cognitive.longTermMode === 'readonly') return `长期记忆为只读模式。\n${usage(ctx)}`;
       if (command === '记' || command === '记住' || command === 'save') {
         if (!rest) return '请提供要记住的内容。';
         if (rest.length > 2000) return '内容过长（最多 2000 字），请压缩后再记。';
@@ -212,6 +215,7 @@ export function registerMemoryCommand(ctx: Context): void {
           ].join('\n');
         }
         call.signal.throwIfAborted();
+        ctx.fiber.assertActive();
         const target = candidates[0]!;
         try {
           const result = cognitive.forgetClaim({

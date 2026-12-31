@@ -152,12 +152,19 @@ describe('P3.4 production wiring', () => {
     }
   });
 
-  it('loads sanitized pipeline config into Actor/TurnRunner and hot-reloads saves', async () => {
+  it('rejects unknown pipeline fields, loads current configuration into Actor/TurnRunner and hot-reloads saves', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-pipeline-config-'));
     tempDirs.push(root);
     const dataDir = path.join(root, 'data');
     fs.mkdirSync(dataDir, { recursive: true });
-    fs.writeFileSync(path.join(dataDir, 'plugin-configs.json'), JSON.stringify({
+    const file = path.join(dataDir, 'plugin-configs.json');
+    for (const key of ['dataDir', 'unknownField']) {
+      const raw = JSON.stringify({ pipeline: { config: { [key]: '/must/not/leak' } } });
+      fs.writeFileSync(file, raw);
+      await expect(createKernel({ rootDir: root, registerSignalHandlers: false, webuiListen: false })).rejects.toThrow(key);
+      expect(fs.readFileSync(file, 'utf8')).toBe(raw);
+    }
+    fs.writeFileSync(file, JSON.stringify({
       pipeline: {
         enabled: true,
         config: {
@@ -178,8 +185,6 @@ describe('P3.4 production wiring', () => {
           displayReasoningText: true,
           showToolUseStatus: false,
           emptyReplyFallback: '兜底',
-          dataDir: '/must/not/leak',
-          unknownField: 'must/not/leak',
         },
       },
     }), 'utf8');

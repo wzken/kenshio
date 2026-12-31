@@ -1,3 +1,4 @@
+import { definePlugin } from '#kenshio/sdk';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -10,7 +11,6 @@ import {
   base32Encode,
   generateRecoveryCodes,
   hashRecoveryCode,
-  TotpStateStore,
   type PluginConfigSchema,
   type WebuiResponse,
 } from '#kenshio/sdk';
@@ -26,8 +26,7 @@ export {
   verifyTotp,
 } from '#kenshio/sdk';
 
-export const name = 'ext-maintenance';
-export const inject = { required: ['webui', 'storage'], optional: ['lifecycle', 'pluginManager'] };
+export const { name, inject, apply, packageId } = definePlugin('ext-maintenance', { required: ['webui', 'storage'], optional: ['lifecycle', 'pluginManager'] }, setup);
 
 export const schema: PluginConfigSchema = {
   title: '运维备份、脱敏诊断与安全增强',
@@ -148,10 +147,11 @@ interface TarEntry {
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_FILES = 100_000;
 
-function parseTarGzEntries(archive: Buffer): TarEntry[] {
+function parseTarGzEntries(archive: Buffer, budget = { bytes: MAX_ARCHIVE_UNCOMPRESSED_BYTES, files: MAX_ARCHIVE_FILES }): TarEntry[] {
   let tar: Buffer;
   try {
-    tar = zlib.gunzipSync(archive, { maxOutputLength: MAX_ARCHIVE_UNCOMPRESSED_BYTES });
+    tar = zlib.gunzipSync(archive, { maxOutputLength: budget.bytes });
+    budget.bytes -= tar.length;
   } catch {
     throw new Error('gzip 解压失败：归档可能已损坏或超过允许大小');
   }
@@ -203,7 +203,7 @@ function parseTarGzEntries(archive: Buffer): TarEntry[] {
     if (seen.has(name)) throw new Error(`tar 条目重复：${name}`);
     seen.add(name);
     entries.push({ name, data: Buffer.from(tar.subarray(dataStart, dataEnd)) });
-    if (entries.length > MAX_ARCHIVE_FILES) throw new Error('归档文件数量超过允许上限');
+    if (--budget.files < 0) throw new Error('归档文件数量超过允许上限');
     offset = dataStart + Math.ceil(size / 512) * 512;
   }
   if (!terminated) throw new Error('tar 归档缺少结束块');
@@ -226,6 +226,7 @@ export function inspectTarGz(archive: Buffer): TarInspection {
 
 export interface BackupArchiveManifest {
   readonly formatVersion: 1;
+  readonly redacted: boolean;
   readonly kenshioVersion: string;
   readonly createdAt: string;
   readonly checksums: Record<string, string>;
@@ -234,21 +235,22 @@ export interface BackupArchiveManifest {
 export interface RestorePrecheckOptions {
   readonly dataDir: string;
   readonly archivePath: string;
-  readonly currentVersion?: string;
 }
 
 export interface RestorePrecheckResult {
   readonly ok: true;
+  readonly diff: ReturnType<typeof previewChanges>;
+  readonly incremental: boolean;
   readonly stagingDir: string;
   readonly manifest: BackupArchiveManifest;
   readonly files: string[];
   readonly skippedFiles: string[];
   readonly sqliteFiles: string[];
-  readonly warnings: string[];
 }
 
 export interface RestoreApplyOptions {
   readonly dataDir: string;
+  readonly scope: RestoreScope;
   readonly stagingDir: string;
   readonly closeDatabase?: () => void;
   readonly scheduleRestart?: (reason: string) => void;
@@ -281,12 +283,6 @@ const RESTORE_MAINTENANCE_FILES = new Set([
   'plugin-data/ext-maintenance/backup-state.json',
 ]);
 
-interface ParsedSemver {
-  readonly major: number;
-  readonly minor: number;
-  readonly patch: number;
-}
-
 interface StagedRestore {
   readonly manifest: BackupArchiveManifest;
   readonly files: string[];
@@ -302,7 +298,7 @@ export function createBackupArchiveManifest(
   kenshioVersion: string,
   createdAt = new Date().toISOString(),
 ): BackupArchiveManifest {
-  if (!parseSemver(kenshioVersion)) throw new Error(`非法版本号：${kenshioVersion}`);
+  if (!isSemver(kenshioVersion)) throw new Error(`非法版本号：${kenshioVersion}`);
   const checksums: Record<string, string> = {};
   for (const file of files) {
     const relativePath = validateArchivePath(file.name);
@@ -315,6 +311,7 @@ export function createBackupArchiveManifest(
   return {
     formatVersion: RESTORE_FORMAT_VERSION,
     kenshioVersion,
+    redacted: false,
     createdAt,
     checksums,
   };
@@ -329,25 +326,21 @@ function errorText(error: unknown): string {
 }
 
 export function readKenshioVersion(rootDir: string): string {
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8')) as unknown;
-    if (isPlainRecord(raw) && typeof raw.version === 'string' && raw.version.trim()) {
-      return raw.version.trim();
-    }
-  } catch {
-    // 测试/裁剪运行目录可能没有 package.json；回落到显式版本号
+  const raw: unknown = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+  if (!isPlainRecord(raw) || typeof raw.version !== 'string' || !isSemver(raw.version)) {
+    throw new Error('无法确定当前 Kenshio 版本');
   }
-  return process.env.KENSHIO_VERSION?.trim() || '0.0.0';
+  return raw.version;
 }
 
-function parseSemver(raw: string): ParsedSemver | undefined {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/i.exec(raw.trim());
-  if (!match) return undefined;
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-  };
+function isSemver(raw: string): boolean {
+  return /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/.test(raw);
+}
+
+function requireCurrentVersion(manifest: BackupArchiveManifest, currentVersion: string): void {
+  if (manifest.kenshioVersion !== currentVersion) {
+    throw new Error(`备份版本 ${manifest.kenshioVersion} 与当前版本 ${currentVersion} 不一致，已拒绝恢复`);
+  }
 }
 
 function validateArchivePath(raw: string): string {
@@ -376,7 +369,7 @@ function isPreservedMaintenancePath(relativePath: string): boolean {
 }
 
 function shouldSkipRestorePath(relativePath: string): boolean {
-  return isRestoreCredentialPath(relativePath) || isPreservedMaintenancePath(relativePath);
+  return RESTORE_ROOT_PRESERVED_FILES.has(relativePath) || isRestoreCredentialPath(relativePath) || isPreservedMaintenancePath(relativePath);
 }
 
 function assertAllowedRestorePath(relativePath: string): void {
@@ -395,10 +388,12 @@ function parseBackupManifest(data: Buffer): BackupArchiveManifest {
     throw new Error('manifest.json 不是合法 JSON');
   }
   if (!isPlainRecord(raw)) throw new Error('manifest.json 必须是 JSON 对象');
+  if (Object.keys(raw).some(key => !['formatVersion', 'kenshioVersion', 'createdAt', 'checksums', 'redacted'].includes(key))) throw new Error('不支持的清单字段或部分备份');
+  if (typeof raw.redacted !== 'boolean') throw new Error('脱敏标识无效');
   if (raw.formatVersion !== RESTORE_FORMAT_VERSION) {
     throw new Error(`不支持的备份清单版本：${String(raw.formatVersion)}`);
   }
-  if (typeof raw.kenshioVersion !== 'string' || !parseSemver(raw.kenshioVersion)) {
+  if (typeof raw.kenshioVersion !== 'string' || !isSemver(raw.kenshioVersion)) {
     throw new Error('manifest.json 的 kenshioVersion 不是合法 semver');
   }
   if (typeof raw.createdAt !== 'string' || Number.isNaN(Date.parse(raw.createdAt))) {
@@ -412,14 +407,15 @@ function parseBackupManifest(data: Buffer): BackupArchiveManifest {
       throw new Error('manifest.json 不能把自身列入 checksums');
     }
     assertAllowedRestorePath(relativePath);
-    if (!/^[a-f0-9]{64}$/.test(String(rawHash))) {
+    if (typeof rawHash !== 'string' || !/^[a-f0-9]{64}$/.test(rawHash)) {
       throw new Error(`manifest.json 的文件校验值非法：${relativePath}`);
     }
-    checksums[relativePath] = String(rawHash);
+    checksums[relativePath] = rawHash;
   }
   return {
     formatVersion: RESTORE_FORMAT_VERSION,
     kenshioVersion: raw.kenshioVersion,
+    redacted: raw.redacted,
     createdAt: raw.createdAt,
     checksums,
   };
@@ -428,6 +424,7 @@ function parseBackupManifest(data: Buffer): BackupArchiveManifest {
 function verifySqliteIntegrity(filePath: string): void {
   let db: DatabaseSync | undefined;
   try {
+    if (fs.statSync(filePath).size === 0) throw new Error('数据库为空');
     db = new DatabaseSync(filePath, { readOnly: true, enableForeignKeyConstraints: false });
     const rows = db.prepare('PRAGMA integrity_check').all() as Array<Record<string, unknown>>;
     const values = rows.flatMap((row) => Object.values(row).map((value) => String(value)));
@@ -459,6 +456,94 @@ function assertNoSymlink(filePath: string, label: string): fs.Stats {
   return stat;
 }
 
+const RESTORE_SCOPES = ['all', 'memory', 'config', 'plugins'] as const;
+type RestoreScope = typeof RESTORE_SCOPES[number];
+
+function fileScope(file: string): Exclude<RestoreScope, 'all'> {
+  return file === 'memory.db' ? 'memory' : file.startsWith('plugin-data/') ? 'plugins' : 'config';
+}
+
+function previewChanges(dataDir: string, files: string[], manifest: BackupArchiveManifest) {
+  const totals = { added: 0, changed: 0, same: 0, removed: 0, unchecked: 0 };
+  const items: Array<{ path: string; status: keyof typeof totals; scope: RestoreScope }> = [];
+  const pending = new Set(files);
+  let budget = 64 * 1024 * 1024;
+  let visited = 0;
+  const record = (file: string, status: keyof typeof totals) => {
+    totals[status]++;
+    if (status !== 'same' && items.length < 300) items.push({ path: file, status, scope: fileScope(file) });
+  };
+  const visit = (prefix: string): void => {
+    for (const entry of fs.readdirSync(path.join(dataDir, prefix), { withFileTypes: true })) {
+      if (++visited > MAX_ARCHIVE_FILES * 2) throw new Error('当前数据文件过多，无法安全预览');
+      const file = prefix + entry.name;
+      if (!prefix && file !== 'memory.db' && file !== 'plugin-data' && !file.endsWith('.json')) continue;
+      if (shouldSkipRestorePath(file) || file === 'plugin-data/ext-maintenance/backups') continue;
+      const full = resolveWithin(dataDir, file);
+      const stat = assertNoSymlink(full, '当前数据');
+      if (stat.isDirectory() && (file === 'plugin-data' || prefix)) { visit(`${file}/`); continue; }
+      if (!stat.isFile() || stat.nlink !== 1) throw new Error('当前数据包含不支持的文件');
+      if (!pending.delete(file)) { record(file, 'removed'); continue; }
+      // 运行中的数据库可能另有 WAL；不以主文件哈希宣称相同。
+      if (file === 'memory.db' || stat.size > budget) { record(file, 'unchecked'); continue; }
+      budget -= stat.size;
+      record(file, sha256Hex(fs.readFileSync(full)) === manifest.checksums[file] ? 'same' : 'changed');
+    }
+  };
+  visit('');
+  for (const file of pending) record(file, 'added');
+  return { totals, items };
+}
+
+// 增量包故意没有 manifest.json，旧版恢复也不能将其误认成完整备份。
+const DELTA_INDEX = 'incremental-index';
+const PAIR_MAGIC = 'KSH-PAIR-1:';
+function checkedBase(entries: TarEntry[]) {
+  const index = entries.find(entry => entry.name === 'manifest.json');
+  if (!index) throw new Error('增量需要完整基准备份');
+  const manifest = parseBackupManifest(index.data);
+  if (manifest.redacted || !manifest.checksums['memory.db'] || Object.keys(manifest.checksums).length !== entries.length - 1) throw new Error('基准无效或已脱敏');
+  for (const entry of entries) {
+    if (entry !== index && manifest.checksums[entry.name] !== sha256Hex(entry.data)) throw new Error('基准 SHA-256 校验失败');
+  }
+  return manifest;
+}
+
+function unpackRestore(archive: Buffer) {
+  if (archive.subarray(0, PAIR_MAGIC.length).toString() !== PAIR_MAGIC) {
+    const entries = parseTarGzEntries(archive);
+    if (entries.some(e => e.name === DELTA_INDEX)) throw new Error('增量包必须与原始全量备份一起上传');
+    return { entries, incremental: false };
+  }
+  const offset = PAIR_MAGIC.length + 4;
+  const split = offset + archive.readUInt32BE(PAIR_MAGIC.length);
+  if (split <= offset || split >= archive.length) throw new Error('增量文件组合无效');
+  const parts = [archive.subarray(offset, split), archive.subarray(split)];
+  const budget = { bytes: MAX_ARCHIVE_UNCOMPRESSED_BYTES, files: MAX_ARCHIVE_FILES };
+  const first = parseTarGzEntries(parts[0]!, budget);
+  const second = parseTarGzEntries(parts[1]!, budget);
+  const deltaFirst = first.some(e => e.name === DELTA_INDEX);
+  const [base, delta] = deltaFirst ? [second, first] as const : [first, second] as const;
+  const index = delta.find(e => e.name === DELTA_INDEX);
+  if (!index) throw new Error('缺少增量索引');
+  const metadata: unknown = JSON.parse(index.data.toString('utf8'));
+  if (!isPlainRecord(metadata) || metadata.version !== 1 || metadata.base !== sha256Hex(parts[deltaFirst ? 1 : 0]!)) throw new Error('增量与基准备份不匹配');
+  const original = checkedBase(base);
+  if (!isPlainRecord(metadata.target)) throw new Error('增量缺少目标清单');
+  const manifestData = Buffer.from(JSON.stringify(metadata.target));
+  const manifest = parseBackupManifest(manifestData);
+  const removed = Object.keys(original.checksums).filter(file => !manifest.checksums[file]).sort();
+  if (JSON.stringify(metadata.removed) !== JSON.stringify(removed)) throw new Error('增量删除清单不一致');
+  if (original.kenshioVersion !== manifest.kenshioVersion || manifest.redacted) throw new Error('增量版本或脱敏状态不匹配');
+  const entries = delta.filter(e => e !== index);
+  if (entries.some(e => e.name === 'manifest.json' || original.checksums[e.name] === manifest.checksums[e.name])) throw new Error('增量条目无效');
+  for (const entry of base) {
+    if (entry.name !== 'manifest.json' && original.checksums[entry.name] === manifest.checksums[entry.name]) entries.push(entry);
+  }
+  entries.push({ name: 'manifest.json', data: manifestData });
+  return { entries, incremental: true };
+}
+
 export function preCheckRestore(options: RestorePrecheckOptions): RestorePrecheckResult {
   const dataDir = path.resolve(options.dataDir);
   if (!fs.existsSync(dataDir) || !fs.statSync(dataDir).isDirectory()) {
@@ -468,26 +553,14 @@ export function preCheckRestore(options: RestorePrecheckOptions): RestorePrechec
   const archiveStat = assertNoSymlink(archivePath, '上传的备份文件');
   if (!archiveStat.isFile()) throw new Error('上传的备份不是普通文件');
 
-  const entries = parseTarGzEntries(fs.readFileSync(archivePath));
+  if (archiveStat.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('归档过大');
+  const { entries, incremental } = unpackRestore(fs.readFileSync(archivePath));
   const manifestEntries = entries.filter((entry) => entry.name === 'manifest.json');
   if (manifestEntries.length !== 1) throw new Error('备份必须且只能包含一个 manifest.json');
   const manifest = parseBackupManifest(manifestEntries[0]!.data);
-
-  const currentVersion = options.currentVersion ?? readKenshioVersion(path.dirname(dataDir));
-  const current = parseSemver(currentVersion);
-  const backupVersion = parseSemver(manifest.kenshioVersion);
-  if (!current) throw new Error(`当前版本号不是合法 semver：${currentVersion}`);
-  if (!backupVersion) throw new Error(`备份版本号不是合法 semver：${manifest.kenshioVersion}`);
-  const warnings: string[] = [];
-  if (current.major !== backupVersion.major) {
-    throw new Error(
-      `备份主版本 ${manifest.kenshioVersion} 与当前版本 ${currentVersion} 不兼容，已拒绝恢复`,
-    );
-  }
-  if (current.minor !== backupVersion.minor) {
-    warnings.push(
-      `备份次版本 ${manifest.kenshioVersion} 与当前版本 ${currentVersion} 不同，将按兼容模式继续。`,
-    );
+  requireCurrentVersion(manifest, readKenshioVersion(path.dirname(dataDir)));
+  if (!manifest.redacted && entries.some(entry => entry.name.endsWith('.json') && entry.data.includes(REDACTED))) {
+    throw new Error('拒绝恢复未标记的脱敏占位符');
   }
 
   const entryByName = new Map<string, TarEntry>();
@@ -514,6 +587,7 @@ export function preCheckRestore(options: RestorePrecheckOptions): RestorePrechec
 
   fs.mkdirSync(dataDir, { recursive: true });
   const realDataDir = fs.realpathSync(dataDir);
+  const diff = previewChanges(realDataDir, [...entryByName.keys()].filter(file => !shouldSkipRestorePath(file)), manifest);
   const stagingDir = fs.mkdtempSync(path.join(realDataDir, `${RESTORE_STAGING_PREFIX}${Date.now()}-`));
   fs.chmodSync(stagingDir, 0o700);
 
@@ -532,7 +606,7 @@ export function preCheckRestore(options: RestorePrecheckOptions): RestorePrechec
   fs.mkdirSync(path.join(stagingDir, 'plugin-data'), { recursive: true, mode: 0o700 });
   fs.writeFileSync(
     path.join(stagingDir, 'manifest.json'),
-    manifestEntries[0]!.data,
+    Buffer.from(JSON.stringify(manifest)),
     { mode: 0o600, flag: 'wx' },
   );
 
@@ -544,10 +618,11 @@ export function preCheckRestore(options: RestorePrecheckOptions): RestorePrechec
     ok: true,
     stagingDir,
     manifest,
+    diff,
+    incremental,
     files,
     skippedFiles,
     sqliteFiles,
-    warnings,
   };
 }
 
@@ -571,11 +646,12 @@ function collectStagedFiles(stagingDir: string): string[] {
   return files;
 }
 
-function verifyStagedRestore(stagingDir: string): StagedRestore {
+function verifyStagedRestore(stagingDir: string, currentVersion: string): StagedRestore {
   const manifestPath = path.join(stagingDir, 'manifest.json');
   if (!fs.existsSync(manifestPath)) throw new Error('staging 缺少 manifest.json');
   assertNoSymlink(manifestPath, 'staging/manifest.json');
   const manifest = parseBackupManifest(fs.readFileSync(manifestPath));
+  requireCurrentVersion(manifest, currentVersion);
   const staged = collectStagedFiles(stagingDir).filter((name) => name !== 'manifest.json');
   const stagedSet = new Set(staged);
   const skippedFiles: string[] = [];
@@ -587,7 +663,9 @@ function verifyStagedRestore(stagingDir: string): StagedRestore {
     }
     const expected = manifest.checksums[relativePath];
     if (!expected) throw new Error(`staging 包含清单未登记的文件：${relativePath}`);
-    const actual = sha256Hex(fs.readFileSync(resolveWithin(stagingDir, relativePath)));
+    const data = fs.readFileSync(resolveWithin(stagingDir, relativePath));
+    if (!manifest.redacted && relativePath.endsWith('.json') && data.includes(REDACTED)) throw new Error('拒绝恢复脱敏占位符');
+    const actual = sha256Hex(data);
     if (actual !== expected) throw new Error(`staging SHA-256 校验失败：${relativePath}`);
   }
   for (const [relativePath, expected] of Object.entries(manifest.checksums)) {
@@ -640,7 +718,14 @@ export function applyRestore(options: RestoreApplyOptions): RestoreApplyResult {
   ) {
     throw new Error('staging 目录不在受控的 data/.restore-staging-* 范围内');
   }
-  const stagedRestore = verifyStagedRestore(stagingDir);
+  const { scope } = options;
+  if (!RESTORE_SCOPES.includes(scope)) throw new Error('恢复范围无效');
+  const stagedRestore = verifyStagedRestore(stagingDir, readKenshioVersion(path.dirname(dataDir)));
+  if (stagedRestore.manifest.redacted && scope !== 'memory') throw new Error('脱敏备份仅允许恢复记忆库');
+  const selected = new Set(stagedRestore.files.filter(file => scope === 'all' || fileScope(file) === scope));
+  if (!selected.size) throw new Error('备份未包含所选范围');
+  const installMemory = scope === 'all' || scope === 'memory';
+  const installPlugins = scope === 'all' || scope === 'plugins';
 
   const rollbackDir = fs.mkdtempSync(
     path.join(realDataDir, `${RESTORE_ROLLBACK_PREFIX}${Date.now()}-`),
@@ -679,6 +764,7 @@ export function applyRestore(options: RestoreApplyOptions): RestoreApplyResult {
       .sort();
     for (const name of liveRootJson) {
       if (RESTORE_ROOT_PRESERVED_FILES.has(name)) continue;
+      if (scope !== 'all' && !isRestoreCredentialPath(name) && !selected.has(name)) continue;
       const saved = path.join(rollbackRoot, name);
       if (moveIfExists(path.join(realDataDir, name), saved)) {
         movedLive.push({ original: path.join(realDataDir, name), saved });
@@ -686,7 +772,7 @@ export function applyRestore(options: RestoreApplyOptions): RestoreApplyResult {
       }
     }
 
-    for (const suffix of ['', '-wal', '-shm']) {
+    for (const suffix of installMemory ? ['', '-wal', '-shm'] : []) {
       const name = `memory.db${suffix}`;
       const saved = path.join(rollbackDatabase, name);
       if (moveIfExists(path.join(realDataDir, name), saved)) {
@@ -696,7 +782,7 @@ export function applyRestore(options: RestoreApplyOptions): RestoreApplyResult {
     }
 
     const livePluginData = path.join(realDataDir, 'plugin-data');
-    if (moveIfExists(livePluginData, rollbackPluginData)) {
+    if (installPlugins && moveIfExists(livePluginData, rollbackPluginData)) {
       movedLive.push({ original: livePluginData, saved: rollbackPluginData });
     }
 
@@ -707,29 +793,24 @@ export function applyRestore(options: RestoreApplyOptions): RestoreApplyResult {
       installed.push(destination);
     };
 
-    for (const relativePath of stagedRestore.files) {
+    for (const relativePath of selected) {
       if (relativePath === 'memory.db' || relativePath.startsWith('plugin-data/')) continue;
       install(relativePath);
     }
-    install('memory.db');
+    if (installMemory) install('memory.db');
 
-    const stagedPluginData = path.join(stagingDir, 'plugin-data');
-    if (!fs.existsSync(stagedPluginData)) throw new Error('staging 缺少 plugin-data');
-    const livePluginDataDir = path.join(realDataDir, 'plugin-data');
-    if (!moveIfExists(stagedPluginData, livePluginDataDir)) throw new Error('无法切换 plugin-data');
-    installed.push(livePluginDataDir);
+    if (installPlugins) {
+      const stagedPluginData = path.join(stagingDir, 'plugin-data');
+      if (!fs.existsSync(stagedPluginData)) throw new Error('staging 缺少 plugin-data');
+      if (!moveIfExists(stagedPluginData, livePluginData)) throw new Error('无法切换 plugin-data');
+      installed.push(livePluginData);
 
-    for (const relativePath of RESTORE_MAINTENANCE_FILES) {
-      const saved = path.join(rollbackPluginData, relativePath.slice('plugin-data/'.length));
-      if (!fs.existsSync(saved)) continue;
-      const destination = resolveWithin(livePluginDataDir, relativePath.slice('plugin-data/'.length));
-      copyRestoreTree(saved, destination);
-      preservedFiles.push(relativePath);
-    }
-    const savedBackups = path.join(rollbackPluginData, 'ext-maintenance', 'backups');
-    if (fs.existsSync(savedBackups)) {
-      copyRestoreTree(savedBackups, path.join(livePluginDataDir, 'ext-maintenance', 'backups'));
-      preservedFiles.push('plugin-data/ext-maintenance/backups');
+      for (const relativePath of [...RESTORE_MAINTENANCE_FILES, 'plugin-data/ext-maintenance/backups']) {
+        const saved = path.join(rollbackPluginData, relativePath.slice('plugin-data/'.length));
+        if (!fs.existsSync(saved)) continue;
+        copyRestoreTree(saved, resolveWithin(realDataDir, relativePath));
+        preservedFiles.push(relativePath);
+      }
     }
 
     options.scheduleRestart?.('restore-applied');
@@ -737,7 +818,7 @@ export function applyRestore(options: RestoreApplyOptions): RestoreApplyResult {
       ok: true,
       stagingDir,
       rollbackDir,
-      appliedFiles: stagedRestore.files.length,
+      appliedFiles: selected.size,
       clearedCredentials,
       preservedFiles,
     };
@@ -774,6 +855,8 @@ export function applyRestore(options: RestoreApplyOptions): RestoreApplyResult {
 
 interface BackupEntry {
   slot: number;
+  sha256: string;
+  redacted: boolean;
   file: string;
   createdAt: string;
   size: number;
@@ -793,7 +876,6 @@ const CLEANUP_LOG_RETENTION_DAYS = 14;
 const CLEANUP_TRACE_RETENTION_DAYS = 30;
 const CLEANUP_TRACE_BATCH = 1000;
 const CLEANUP_JSONL_LOG_RE = /^kenshio-(\d{4})-(\d{2})-(\d{2})(?:\.\d+)?\.jsonl$/;
-const CLEANUP_LEGACY_LOG_RE = /^kenshio-(\d{4})-(\d{2})-(\d{2})(?:\.\d+)?\.log(?:\.\d+)?(?:\.gz)?$/;
 
 function localDayKey(date: Date): string {
   const pad = (value: number): string => String(value).padStart(2, '0');
@@ -807,21 +889,7 @@ function localDayStart(year: number, month: number, day: number): number {
     : Number.NaN;
 }
 
-/** 可选服务读取：真实 Context 用 get()，测试桩/旧宿主允许回落到属性读取。 */
-function optionalService<T>(ctx: Context, name: string): T | undefined {
-  try {
-    if (typeof ctx.get === 'function') return ctx.get(name) as T | undefined;
-  } catch {
-    // 真实宿主在缺少 inject 时可能抛错；继续尝试属性回落
-  }
-  try {
-    return (ctx as unknown as Record<string, unknown>)[name] as T | undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const log = pluginLogger(ctx, name);
   const pluginDir = ctx.storage.pluginDataDir(name);
   const backupsDir = path.join(pluginDir, 'backups');
@@ -833,20 +901,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       ? path.resolve(rootDir, override)
       : path.join(rootDir, 'core', '.boot-state.json');
   };
-  const webui = ctx.webui as typeof ctx.webui & { totpState?: TotpStateStore };
-  const totp = webui.totpState ?? new TotpStateStore(path.join(pluginDir, 'security-totp.json'));
-  if (!webui.totpState) {
-    const fallbackStore = totp;
-    ctx.webui.registerAuthHook(async (req) => {
-      if (!fallbackStore.enabled) return true;
-      const raw = req?.body?.totpCode ?? req?.body?.code ?? req?.headers?.['x-totp'] ?? req?.headers?.['X-TOTP'];
-      const code = Array.isArray(raw) ? raw[0] : raw;
-      const recovery = req?.body?.recoveryCode ?? req?.body?.recovery_code ?? req?.body?.backupCode
-        ?? (typeof code === 'string' && !/^\d{6}$/.test(code.trim()) ? code : undefined);
-      return fallbackStore.verifyCodeOrConsumeRecovery(code, recovery);
-    });
-  }
-  const manifestPath = path.join(backupsDir, 'manifest.json');
+  const totp = ctx.webui.totpState;
+  if (!totp) throw new Error('WebUI 2FA 服务不可用');
+  // 轮换、清理和删除仅限本版本目录，其他版本的索引和归档保持原样。
+  let versionDir: string | undefined;
+  const slotsDir = () => versionDir ??= path.join(backupsDir, readKenshioVersion(rootDir));
+  const manifestPath = () => path.join(slotsDir(), 'manifest.json');
   const statePath = path.join(pluginDir, BACKUP_STATE_FILE);
 
   fs.mkdirSync(backupsDir, { recursive: true });
@@ -969,13 +1029,25 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   };
 
   const maxKeepOf = (): number => Math.max(1, Number(config.maxBackupKeep) || 7);
-  const loadManifest = (): BackupManifest =>
-    readJson<BackupManifest>(manifestPath, { nextSlot: 0, items: [] });
+  const loadManifest = (): BackupManifest => {
+    const file = manifestPath();
+    if (!fs.existsSync(file)) return { nextSlot: 0, items: [] };
+    const raw: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!isPlainRecord(raw) || !Number.isSafeInteger(raw.nextSlot) || Number(raw.nextSlot) < 0 ||
+      !Array.isArray(raw.items) || !raw.items.every(item => isPlainRecord(item) &&
+        Number.isSafeInteger(item.slot) && Number(item.slot) >= 0 && item.file === `backup-slot-${item.slot}.tar.gz` &&
+        typeof item.sha256 === 'string' && /^[a-f0-9]{64}$/.test(item.sha256) && typeof item.redacted === 'boolean' &&
+        typeof item.createdAt === 'string' && Number.isFinite(Date.parse(item.createdAt)) &&
+        Number.isSafeInteger(item.size) && Number.isSafeInteger(item.filesCount))) {
+      throw new Error('备份槽位清单无效，拒绝替换');
+    }
+    return { nextSlot: Number(raw.nextSlot), items: raw.items };
+  };
 
   /** 删除备份文件（先移到插件 cache，再由核心 removeFile 代删，避免直接 fs.rm*）。 */
   const removeBackupFile = (file: string): boolean => {
-    const target = path.resolve(backupsDir, file);
-    if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(backupsDir)) return false;
+    const target = path.resolve(slotsDir(), file);
+    if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(slotsDir())) return false;
     if (!fs.existsSync(target)) return false;
     discardPath(target);
     return true;
@@ -983,21 +1055,21 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   /** 清理不再被 manifest 引用、或 slot 已超出 maxKeep 的残留归档与半成品临时文件。 */
   const pruneStaleBackupFiles = (maxKeep: number, manifest: BackupManifest): number => {
-    if (!fs.existsSync(backupsDir)) return 0;
+    if (!fs.existsSync(slotsDir())) return 0;
     const kept = new Set(
       manifest.items
         .filter((item) => item && item.slot < maxKeep && typeof item.file === 'string' && BACKUP_FILE_RE.test(item.file))
         .map((item) => item.file),
     );
     let removed = 0;
-    for (const entry of fs.readdirSync(backupsDir, { withFileTypes: true })) {
+    for (const entry of fs.readdirSync(slotsDir(), { withFileTypes: true })) {
       if (!entry.isFile()) continue;
       const isFinal = BACKUP_FILE_RE.test(entry.name);
       const isTemp = entry.name.startsWith('backup-slot-') && !isFinal;
       if (!isFinal && !isTemp) continue;
       if (isTemp || !kept.has(entry.name)) {
         try {
-          discardPath(path.join(backupsDir, entry.name));
+          discardPath(path.join(slotsDir(), entry.name));
           removed++;
         } catch (error) {
           log.warn(`清理残留备份失败 ${entry.name}: ${error instanceof Error ? error.message : String(error)}`);
@@ -1007,7 +1079,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     return removed;
   };
 
-  const runBackup = async (redact = false) => {
+  const runBackup = async (redact = false, base?: BackupEntry) => {
     // 单飞：手动与自动备份共用一个锁；重复请求走 409，不共享半成品归档。
     if (backupRunning || restoreApplying) {
       return {
@@ -1034,6 +1106,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       await ctx.storage.db.backup(path.join(cache.dir, snapshotRel));
       const databaseBuffer = cache.readFile(snapshotRel) ?? Buffer.alloc(0);
       cache.removeFile(snapshotRel);
+      if (!databaseBuffer.length) throw new Error('未生成数据库快照');
 
       const files: Array<{ name: string; data: Buffer }> = [{ name: 'memory.db', data: databaseBuffer }];
 
@@ -1053,10 +1126,26 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
       walkDataDir(path.join(dataDir, 'plugin-data'), files, redact);
 
-      const archiveManifest = createBackupArchiveManifest(
-        files,
-        readKenshioVersion(rootDir),
-      );
+      const archiveManifest = { ...createBackupArchiveManifest(files, readKenshioVersion(rootDir)), redacted: redact };
+      if (path.basename(slotsDir()) !== archiveManifest.kenshioVersion) throw new Error('应用版本已变更，请重启后备份');
+      if (base) {
+        const source = path.join(slotsDir(), base.file);
+        const stat = assertNoSymlink(source, '基准备份');
+        if (!stat.isFile() || stat.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('基准备份不可用');
+        const raw = fs.readFileSync(source);
+        if (sha256Hex(raw) !== base.sha256) throw new Error('基准备份已变化');
+        const entries = parseTarGzEntries(raw);
+        const original = checkedBase(entries);
+        if (archiveManifest.kenshioVersion !== original.kenshioVersion) throw new Error('需要相同版本的基准');
+        const changed = files.filter(file => original.checksums[file.name] !== archiveManifest.checksums[file.name]);
+        const removed = Object.keys(original.checksums).filter(file => !archiveManifest.checksums[file]).sort();
+        changed.push({ name: DELTA_INDEX, data: Buffer.from(JSON.stringify({ version: 1, base: base.sha256, removed, target: archiveManifest })) });
+        const length = [...entries, ...changed].reduce((sum, item) => sum + 512 + Math.ceil(item.data.length / 512) * 512, 2048);
+        if (length > MAX_ARCHIVE_UNCOMPRESSED_BYTES || entries.length + changed.length > MAX_ARCHIVE_FILES) throw new Error('组合归档超限');
+        const delta = createTarGz(changed);
+        if (raw.length + delta.length + PAIR_MAGIC.length + 4 > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('组合归档超限');
+        return { ok: true, delta };
+      }
       files.push({
         name: 'manifest.json',
         data: Buffer.from(JSON.stringify(archiveManifest, null, 2)),
@@ -1064,10 +1153,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       const archive = createTarGz(files);
       const maxKeep = maxKeepOf();
       const manifest = loadManifest();
-      const slot = (Number(manifest.nextSlot) || 0) % maxKeep;
+      const slot = manifest.nextSlot % maxKeep;
       const file = `backup-slot-${slot}.tar.gz`;
       const entry: BackupEntry = {
         slot,
+        sha256: sha256Hex(archive),
+        redacted: redact,
         file,
         createdAt: new Date().toISOString(),
         size: archive.length,
@@ -1075,7 +1166,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       };
 
       // 先写同目录临时文件再 rename，下载端永远看不到半截归档。
-      const target = path.join(backupsDir, file);
+      const target = path.join(slotsDir(), file);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
       const temp = `${target}.tmp-${process.pid}-${Date.now()}`;
       try {
         fs.writeFileSync(temp, archive, { mode: 0o600 });
@@ -1090,7 +1182,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         maxKeep,
       );
       manifest.nextSlot = (slot + 1) % maxKeep;
-      writeJson(manifestPath, manifest);
+      writeJson(manifestPath(), manifest);
       pruneStaleBackupFiles(maxKeep, manifest);
       return { ok: true, backup: entry, backups: manifest.items };
     } catch (error) {
@@ -1233,7 +1325,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
             if (kind === 'cache') {
               if (stat.mtimeMs >= cacheCutoff) continue;
             } else {
-              const match = CLEANUP_JSONL_LOG_RE.exec(entry.name) ?? CLEANUP_LEGACY_LOG_RE.exec(entry.name);
+              const match = CLEANUP_JSONL_LOG_RE.exec(entry.name);
               if (!match) continue;
               const dayStart = localDayStart(Number(match[1]), Number(match[2]), Number(match[3]));
               const dayKey = `${match[1]}-${match[2]}-${match[3]}`;
@@ -1267,9 +1359,21 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     if (req?.body?.redact !== undefined && typeof req.body.redact !== 'boolean') {
       return sendRouteError(res, 400, 'redact 必须是布尔值');
     }
-    const result = await runBackup(Boolean(req?.body?.redact));
+    const baseHash = req?.body?.baseSha256;
+    let base: BackupEntry | undefined;
+    if (baseHash !== undefined) {
+      if (req.body?.redact || typeof baseHash !== 'string' || !/^[a-f0-9]{64}$/.test(baseHash)) return sendRouteError(res, 400, '增量基准无效，不支持脱敏增量');
+      base = loadManifest().items.find(item => item.sha256 === baseHash && !item.redacted && BACKUP_FILE_RE.test(item.file));
+      if (!base) return sendRouteError(res, 409, '基准已轮换或不可用，请刷新');
+    }
+    const result = await runBackup(Boolean(req?.body?.redact), base);
     if (!result.ok && result.code === 'busy') return sendRouteError(res, 409, result.error);
     if (!result.ok) return sendRouteError(res, 500, result.error ?? '备份失败，请查看服务端日志。');
+    if (result.delta) {
+      res.writeHead?.(200, { 'Content-Type': 'application/gzip', 'Cache-Control': 'no-store', 'Content-Disposition': 'attachment; filename="incremental.tar.gz"' });
+      res.end?.(result.delta);
+      return;
+    }
     return result;
   });
 
@@ -1280,7 +1384,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       ok: true,
       maxBackupKeep: maxKeep,
       backups: manifest.items.filter(
-        (item) => item.slot < maxKeep && fs.existsSync(path.join(backupsDir, item.file)),
+        (item) => item.slot < maxKeep && fs.existsSync(path.join(slotsDir(), item.file)),
       ),
       totpEnabled: isTotpOn(),
       recoveryCodesRemaining: (totpSnapshot().recoveryHashes ?? []).length,
@@ -1290,8 +1394,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   ctx.webui.registerRoute(name, 'GET', '/backups/:file', (req, res) => {
     const file = String(req?.params?.file ?? '');
-    const target = path.resolve(backupsDir, file);
-    const validName = BACKUP_FILE_RE.test(file) && path.dirname(target) === path.resolve(backupsDir);
+    const target = path.resolve(slotsDir(), file);
+    const validName = BACKUP_FILE_RE.test(file) && path.dirname(target) === path.resolve(slotsDir());
     if (!validName) return sendRouteError(res, 400, '无效的备份文件名');
     if (!fs.existsSync(target)) return sendRouteError(res, 400, '备份文件不存在');
 
@@ -1309,37 +1413,40 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   ctx.webui.registerRoute(name, 'DELETE', '/backups/:file', (req, res) => {
     const file = String(req?.params?.file ?? '');
-    const target = path.resolve(backupsDir, file);
-    if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(backupsDir)) {
+    const target = path.resolve(slotsDir(), file);
+    if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(slotsDir())) {
       return sendRouteError(res, 400, '无效的备份文件名');
     }
-    if (!removeBackupFile(file)) return sendRouteError(res, 404, '备份文件不存在');
     const maxKeep = maxKeepOf();
     const manifest = loadManifest();
+    if (!removeBackupFile(file)) return sendRouteError(res, 404, '备份文件不存在');
     manifest.items = manifest.items.filter((item) => item.file !== file);
-    writeJson(manifestPath, manifest);
+    writeJson(manifestPath(), manifest);
     pruneStaleBackupFiles(maxKeep, manifest);
     return { ok: true, file, backups: manifest.items };
   });
 
   ctx.webui.registerRoute(name, 'POST', '/backups/:file/verify', (req, res) => {
     const file = String(req?.params?.file ?? '');
-    const target = path.resolve(backupsDir, file);
-    if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(backupsDir)) {
+    const target = path.resolve(slotsDir(), file);
+    if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(slotsDir())) {
       return sendRouteError(res, 400, '无效的备份文件名');
     }
     if (!fs.existsSync(target)) return sendRouteError(res, 404, '备份文件不存在');
-    const record = loadManifest().items.find((item) => item.file === file);
     try {
-      const inspection = inspectTarGz(fs.readFileSync(target));
+      const record = loadManifest().items.find(item => item.file === file);
+      const archive = fs.readFileSync(target);
+      if (!record || sha256Hex(archive) !== record.sha256) throw new Error('归档与槽位清单不匹配');
+      const inspection = inspectTarGz(archive);
+      if (record.filesCount !== inspection.files.length) throw new Error('归档文件数量不匹配');
       return {
         ok: true,
         file,
         entries: inspection.files.length,
         bytes: inspection.bytes,
-        manifestFilesCount: record?.filesCount ?? null,
-        matchesManifest: record ? record.filesCount === inspection.files.length : null,
-        createdAt: record?.createdAt ?? null,
+        manifestFilesCount: record.filesCount,
+        matchesManifest: true,
+        createdAt: record.createdAt,
       };
     } catch (error) {
       return { ok: false, file, error: error instanceof Error ? error.message : '归档校验失败' };
@@ -1360,8 +1467,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
           const body = JSON.parse(fs.readFileSync(uploadPath, 'utf8')) as unknown;
           if (!isPlainRecord(body)) return sendRouteError(res, 400, '预检请求必须是 JSON 对象');
           const file = typeof body.file === 'string' ? body.file : '';
-          const target = path.resolve(backupsDir, file);
-          if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(backupsDir)) {
+          const target = path.resolve(slotsDir(), file);
+          if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(slotsDir())) {
             return sendRouteError(res, 400, 'file 必须是现有备份槽位文件名');
           }
           if (!fs.existsSync(target)) return sendRouteError(res, 404, '备份文件不存在');
@@ -1370,7 +1477,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         return preCheckRestore({
           dataDir,
           archivePath,
-          currentVersion: readKenshioVersion(rootDir),
         });
       } catch (error) {
         return sendRouteError(res, 400, errorText(error));
@@ -1386,9 +1492,9 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     }
     const stagingDir = String(req?.body?.stagingDir ?? '');
     if (!stagingDir) return sendRouteError(res, 400, '缺少 stagingDir');
-    const lifecycle = optionalService<{
-      restartBot(opt: { exitCode: 42; reason: string }): Promise<never>;
-    }>(ctx, 'lifecycle');
+    const scope = req.body?.scope;
+    if (!RESTORE_SCOPES.some(value => value === scope)) return sendRouteError(res, 400, '恢复范围无效');
+    const lifecycle = ctx.get('lifecycle');
     if (!lifecycle) return sendRouteError(res, 503, 'Lifecycle service unavailable');
 
     restoreApplying = true;
@@ -1397,6 +1503,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       const result = applyRestore({
         dataDir,
         stagingDir,
+        scope: scope as RestoreScope,
         closeDatabase: () => {
           try {
             ctx.storage.db.pragma?.('wal_checkpoint(TRUNCATE)');
@@ -1473,10 +1580,10 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         platform: process.platform,
         arch: process.arch,
         uptimeSec: Math.floor(process.uptime()),
-        safeMode: Boolean(optionalService<{ safeMode?: boolean }>(ctx, 'lifecycle')?.safeMode),
+        safeMode: Boolean(ctx.get('lifecycle')?.safeMode),
       },
       bootState: redactSecrets(readJson(bootStatePath(), null)),
-      plugins: optionalService<{ list?: () => unknown[] }>(ctx, 'pluginManager')?.list?.() ?? [],
+      plugins: ctx.get('pluginManager')?.list?.() ?? [],
       endpoints: redactSecrets(readJson(path.join(dataDir, 'endpoints.json'), {})),
       pluginConfigs,
       system: redactSecrets(readJson(path.join(dataDir, 'system.json'), {})),

@@ -95,6 +95,15 @@ export class OneBotWsTransport {
     return Boolean(this.activeSocket && this.activeSocket.readyState === WebSocket.OPEN);
   }
 
+  get state(): 'disabled' | 'connected' | 'listening' | 'connecting' | 'retrying' | 'unavailable' {
+    if (this.opts.mode === 'disabled' || this.disposed) return 'disabled';
+    if (this.isOpen) return 'connected';
+    if (this.httpServer?.listening) return 'listening';
+    if (this.reverseRetryTimer || this.reconnectTimer) return 'retrying';
+    if (this.connectingSocket || this.httpServer) return 'connecting';
+    return 'unavailable';
+  }
+
   sendJson(payload: unknown): void {
     if (!this.activeSocket || this.activeSocket.readyState !== WebSocket.OPEN) {
       throw new Error('OneBot WebSocket is not connected');

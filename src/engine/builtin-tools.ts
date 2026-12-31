@@ -503,8 +503,9 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
           }
           // 2) 候选：mood + 可选画面描述走混合语义检索，再剔除该作用域最近 3 次发过的。
           const recent = memeHistory.get(scopeKey) ?? [];
+          const tags = personaContext ? options.personas?.get(personaContext.personaId)?.preferences?.memeTags : undefined;
           const fresh = (list: readonly MediaAsset[]): MediaAsset[] =>
-            list.filter((meme) => !recent.includes(meme.sha256));
+            list.filter(meme => !recent.includes(meme.sha256) && (!tags || tags.some(tag => meme.moodTags.includes(tag))));
           const mood = str(args, 'mood');
           if (!mood) return { ok: false, reason: '缺少 mood：请给 1–3 个情绪/场景词' };
           const query = str(args, 'query');

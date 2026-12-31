@@ -253,15 +253,17 @@ function normalizeCapabilities(capabilities: AdapterCapabilities): AdapterCapabi
     forward: capabilities.forward === true,
     segmentedReply: capabilities.segmentedReply === true,
     richSegments: capabilities.richSegments === true,
+    ...(capabilities.nativeImages === true ? { nativeImages: true } : {}),
+    ...(capabilities.nativeRecords === true ? { nativeRecords: true } : {}),
     actions: [...(capabilities.actions ?? [])],
   };
 }
 
-function hasRichContent(content: OutboundMessage): boolean {
+function needsRichFallback(content: OutboundMessage, capabilities: AdapterCapabilities): boolean {
   return Boolean(
-    content.images?.length ||
+    (!capabilities.nativeImages && content.images?.length) ||
       content.videos?.length ||
-      content.records?.length ||
+      (!capabilities.nativeRecords && content.records?.length) ||
       content.files?.length ||
       content.faces?.length ||
       content.ats?.length ||
@@ -302,20 +304,27 @@ function degradeContent(
     degraded.push('segmentedReply');
   }
 
-  if (hasRichContent(content) && !capabilities.richSegments) {
-    for (const url of content.images ?? []) append(url);
-    for (const url of content.videos ?? []) append(url);
-    for (const source of content.records ?? []) {
-      append(/^https?:\/\//i.test(source) ? source : '[语音]');
+  if (!capabilities.richSegments && needsRichFallback(content, capabilities)) {
+    if (!capabilities.nativeImages) {
+      for (const url of content.images ?? []) append(url);
+      delete out.images;
     }
-    for (const file of content.files ?? []) append(file.url ?? file.file ?? file.name ?? '');
+    for (const url of content.videos ?? []) append(/^https?:\/\//i.test(url) ? url : '[视频]');
+    if (!capabilities.nativeRecords) {
+      for (const source of content.records ?? []) {
+        append(/^https?:\/\//i.test(source) ? source : '[语音]');
+      }
+      delete out.records;
+    }
+    for (const file of content.files ?? []) {
+      const url = file.url ?? file.file ?? '';
+      append(/^https?:\/\//i.test(url) ? url : '[文件]');
+    }
     for (const card of content.jsonCards ?? []) append(card);
     for (const share of content.shares ?? []) append(share.url);
     if (content.faces?.length) append(`[表情:${content.faces.join(',')}]`);
     if (content.ats?.length) append(content.ats.map((id) => `@${id}`).join(' '));
-    delete out.images;
     delete out.videos;
-    delete out.records;
     delete out.files;
     delete out.faces;
     delete out.ats;
@@ -457,7 +466,8 @@ export function createPlatformManager(
       };
       adapters.set(adapter.id, normalized);
       return () => {
-        void this.removeAdapter(adapter.id);
+        // A delayed cleanup must not remove a replacement registered under the same id.
+        if (adapters.get(normalized.id) === normalized) void this.removeAdapter(normalized.id);
       };
     }
 
@@ -591,6 +601,7 @@ export function createPlatformManager(
           }
           media.push(item);
         }
+        if (adapters.get(input.adapterId) !== adapter) return { accepted: false, reason: 'adapter-unknown' };
         rememberMessage(dedupeKey, input.adapterId, chatMessageId);
       } finally {
         validatingMessages.delete(dedupeKey);

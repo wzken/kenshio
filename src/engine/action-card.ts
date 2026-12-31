@@ -15,12 +15,13 @@ const MAX_ACTIONS = 8;
 const STUDIO_ROUTES: Readonly<Record<string, readonly string[]>> = {
   overview: ['dashboard', 'approvals'],
   chat: ['webchat'],
-  config: ['ai', 'platforms', 'access', 'sessions', 'raw-json'],
+  bots: ['platforms'],
+  config: ['ai', 'access', 'system'],
   models: ['providers', 'routing', 'embedding', 'catalog'],
-  cognitive: ['space', 'wm', 'flow', 'media'],
-  extensions: ['installed', 'commands', 'mcp-skills'],
-  observability: ['stats', 'logs', 'trace'],
-  system: ['general', 'security', 'maintenance', 'storage'],
+  cognitive: ['memory', 'personas', 'space', 'wm', 'flow', 'media'],
+  extensions: ['installed', 'skills', 'mcp', 'commands'],
+  observability: ['stats', 'conversations', 'logs', 'trace'],
+  system: ['general', 'security', 'maintenance'],
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,12 +40,13 @@ function boundedText(value: unknown, maxChars: number): string | undefined {
 export function normalizeActionCardRoute(raw: unknown): string | undefined {
   const value = boundedText(raw, 80);
   if (!value) return undefined;
-  const route = value.replace(/^#/, '').replace(/^\/+/, '');
+  const route = value.replace(/^#/, '');
   if (!route || /[\\?#%\s]/.test(route)) return undefined;
   const segments = route.split('/');
   if (segments.length > 2) return undefined;
   const nav = segments[0] ?? '';
   const subTab = segments[1];
+  if (!Object.hasOwn(STUDIO_ROUTES, nav)) return undefined;
   const allowedSubTabs = STUDIO_ROUTES[nav];
   if (!allowedSubTabs) return undefined;
   if (subTab !== undefined && !allowedSubTabs.includes(subTab)) return undefined;

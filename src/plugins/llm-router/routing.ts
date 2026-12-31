@@ -163,11 +163,6 @@ export function classifyLlmError(
   };
 }
 
-/** 上游错误是否值得同模重试（供旧调用点复用统一分类）。 */
-export function isRetryableUpstreamError(err: unknown): boolean {
-  return classifyLlmError(err).disposition === 'retry';
-}
-
 /** 指数退避 + Retry-After，最终封顶 10s，并加 ±10% jitter。 */
 export function computeRetryDelayMs(
   attempt: number,
@@ -279,6 +274,7 @@ export interface CandidateExecContext {
   };
   persistCatalog: (entries: ModelCatalogEntry[]) => void;
   onUsage: (usage: LlmUsage) => void;
+  onAttempt?: (attempt: Pick<LlmUsage, 'modelUid' | 'sessionId' | 'callerId' | 'botId' | 'latencyMs' | 'ttftMs'> & { success: boolean }) => void;
 }
 
 export async function executeCandidateWithHealing(ctx: CandidateExecContext): Promise<ChatResult> {
@@ -338,6 +334,13 @@ export async function executeCandidateWithHealing(ctx: CandidateExecContext): Pr
     for (let attempt = 0; attempt <= ctx.retryCount; attempt++) {
       firstDeltaAt = undefined;
       attemptStartedAt = Date.now();
+      const report = (success: boolean) => {
+        try {
+          ctx.onAttempt?.({ modelUid: uid, sessionId: req.sessionId, callerId: resolveCallerId(req),
+            ...(req.botId ? { botId: req.botId } : {}), success, latencyMs: Math.max(0, Date.now() - attemptStartedAt),
+            ...(firstDeltaAt !== undefined ? { ttftMs: Math.max(0, firstDeltaAt - attemptStartedAt) } : {}) });
+        } catch { /* Metrics must not change delivery or trigger a retry. */ }
+      };
       try {
         const result = await dispatchChatByProtocol({
           endpoint,
@@ -367,17 +370,20 @@ export async function executeCandidateWithHealing(ctx: CandidateExecContext): Pr
             streamState.emittedDelta,
           );
         }
+        report(true);
         if (!result.usage) return result;
         const usage: LlmUsage = {
           ...result.usage,
+          ...(req.botId ? { botId: req.botId } : {}),
           callerId: result.usage.callerId ?? resolveCallerId(req),
           ...(firstDeltaAt !== undefined
             ? { ttftMs: Math.max(0, firstDeltaAt - attemptStartedAt) }
             : {}),
         };
-        ctx.onUsage(usage);
+        try { ctx.onUsage(usage); } catch { /* Never retry a successful paid call on a telemetry error. */ }
         return { ...result, usage };
       } catch (err) {
+        report(false);
         lastErr = err;
         const classification = classifyLlmError(err, {
           emittedDelta: streamState.emittedDelta,

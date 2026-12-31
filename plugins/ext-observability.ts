@@ -1,3 +1,4 @@
+import { definePlugin } from '#kenshio/sdk';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -10,14 +11,17 @@ import {
   type TraceRecord,
 } from '#kenshio/sdk';
 
-export const name = 'ext-observability';
-export const inject = { required: ['pipeline', 'webui', 'storage'] };
+export const { name, inject, apply, packageId } = definePlugin('ext-observability', { required: ['pipeline', 'webui', 'storage'] }, setup);
 
 export const schema: PluginConfigSchema = {
   title: '用量统计与链路追踪',
   fields: {
     enableTrace: { type: 'boolean', label: '链路详情记录开关', default: false },
     retentionDays: { type: 'number', label: '统计数据保留天数', default: 7 },
+    modelPrices: {
+      type: 'json', label: '模型单价（元 / 百万词元）', default: {},
+      help: '按完整模型标识填写，例如 {"ep1/chat":{"input":2,"cached":0.5,"output":8}}。分别为未命中输入、缓存命中和输出；按当前价格重估，缺项不计价。',
+    },
     traceDbMaxMb: {
       type: 'number',
       label: '链路详情数据库上限（MB）',
@@ -40,12 +44,11 @@ export interface RecordedTrace extends TraceRecord {
 }
 
 const HOUR_MS = 3_600_000;
-const RANGE_MS: Record<string, number> = {
-  '1h': HOUR_MS,
-  '24h': 86_400_000,
-  '7d': 604_800_000,
-  '30d': 2_592_000_000,
-};
+const windows = new Map([
+  ['1h', { hours: 1, step: 300_000 }], ['24h', { hours: 24, step: HOUR_MS }],
+  ['3d', { hours: 72, step: 3 * HOUR_MS }], ['7d', { hours: 168, step: 6 * HOUR_MS }],
+  ['30d', { hours: 720, step: 24 * HOUR_MS }],
+]);
 
 const MAX_TRACES = 100;
 const MAX_PENDING = 200;
@@ -65,6 +68,13 @@ export function redactContextSlots(slots: Record<string, string> | undefined): R
 }
 
 interface UsageRow {
+  bot_id: string;
+  attempts: number;
+  failures: number;
+  attempt_ms: number;
+  timed_attempts: number;
+  first_ms: number;
+  first_samples: number;
   prompt_tokens: number;
   cached_tokens: number;
   completion_tokens: number;
@@ -74,21 +84,75 @@ interface UsageRow {
   calls: number;
   model_uid: string;
   session_id: string;
-  caller_id: string | null;
+  caller_id: string;
 }
 
-interface UsageAgg {
-  calls: number;
-  promptTokens: number;
-  cachedTokens: number;
-  completionTokens: number;
-  totalTokens: number;
-  latencyMs: number;
-  ttftMs: number;
-  ttftCalls: number;
-  modelUid?: string;
-  sessionId?: string;
-  callerId?: string;
+interface Price { input: number; cached: number; output: number }
+
+function readPrices(value: unknown) {
+  const prices = new Map<string, Price>();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return prices;
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === 'unknown' || !key.trim() || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const { input, cached, output } = entry as Partial<Price>;
+    const valid = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && n >= 0;
+    if (valid(input) && valid(cached) && valid(output)) prices.set(key, { input, cached, output });
+  }
+  return prices;
+}
+
+function emptyUsage() {
+  return {
+    calls: 0, promptTokens: 0, cachedTokens: 0, completionTokens: 0, totalTokens: 0,
+    latencyMs: 0, ttftMs: 0, ttftCalls: 0, pricedCalls: 0, cost: 0,
+    attempts: 0, failures: 0, attemptMs: 0, timedAttempts: 0, firstMs: 0, firstSamples: 0,
+  };
+}
+
+type UsageAgg = ReturnType<typeof emptyUsage>;
+
+function addUsage(item: UsageAgg, row: UsageRow, price?: Price) {
+  item.calls += row.calls;
+  item.promptTokens += row.prompt_tokens;
+  item.cachedTokens += row.cached_tokens;
+  item.completionTokens += row.completion_tokens;
+  item.totalTokens += row.prompt_tokens + row.completion_tokens;
+  item.latencyMs += row.latency_ms;
+  item.ttftMs += row.ttft_ms;
+  item.ttftCalls += row.ttft_calls;
+  item.attempts += row.attempts;
+  item.failures += row.failures;
+  item.attemptMs += row.attempt_ms;
+  item.timedAttempts += row.timed_attempts;
+  item.firstMs += row.first_ms;
+  item.firstSamples += row.first_samples;
+  if (!price || row.cached_tokens > row.prompt_tokens || Math.min(row.cached_tokens, row.completion_tokens) < 0) return;
+  const cost = ((row.prompt_tokens - row.cached_tokens) * price.input + row.cached_tokens * price.cached
+    + row.completion_tokens * price.output) / 1_000_000;
+  if (Number.isFinite(item.cost + cost)) {
+    item.cost += cost;
+    item.pricedCalls += row.calls;
+  }
+}
+
+function finishUsage({ cost, attemptMs, firstMs, ...item }: UsageAgg) {
+  return {
+    ...item,
+    estimatedCost: item.pricedCalls ? cost : null,
+    unpricedCalls: item.calls - item.pricedCalls,
+    failureRate: item.attempts ? item.failures / item.attempts : null,
+    avgAttemptLatencyMs: item.timedAttempts ? Math.round(attemptMs / item.timedAttempts) : null,
+    avgAttemptTtftMs: item.firstSamples ? Math.round(firstMs / item.firstSamples) : null,
+    // 用量上报和调用尝试分别统计。
+    cacheHitRate: item.promptTokens ? Number((item.cachedTokens / item.promptTokens).toFixed(4)) : 0,
+    avgLatencyMs: item.calls ? Math.round(item.latencyMs / item.calls) : 0,
+    avgTtftMs: item.ttftCalls ? Math.round(item.ttftMs / item.ttftCalls) : 0,
+  };
+}
+
+function groupUsage<K extends string>(groups: Map<string, UsageAgg>, field: K) {
+  return Array.from(groups, ([key, item]) => ({ ...finishUsage(item), ...({ [field]: key } as Record<K, string>) }))
+    .sort((a, b) => b.totalTokens - a.totalTokens || b.attempts - a.attempts);
 }
 
 interface TraceExtras {
@@ -105,49 +169,62 @@ interface PendingRequest {
   triggeredTools: string[];
 }
 
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const log = pluginLogger(ctx, name);
-  const storageDataDir = (ctx.storage as unknown as { dataDir?: string }).dataDir;
-  const dataDir = typeof config.__dataDir === 'string' ? config.__dataDir : storageDataDir;
+  const dataDir = typeof config.__dataDir === 'string' ? config.__dataDir : ctx.storage.dataDir;
   const stateFile = dataDir ? path.join(dataDir, 'plugin-data', name, 'state.json') : '';
-
-  const usageFields = `model_uid TEXT NOT NULL, session_id TEXT NOT NULL,
-      caller_id TEXT NOT NULL DEFAULT 'unknown',
-      prompt_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0,
-      completion_tokens INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0,
-      ttft_ms INTEGER NOT NULL DEFAULT 0, ttft_calls INTEGER NOT NULL DEFAULT 0`;
-  ctx.storage.migrate(name, 6, [
-    `CREATE TABLE IF NOT EXISTS usage_metrics (
-      hour_bucket INTEGER NOT NULL, ${usageFields}, calls INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (hour_bucket, model_uid, session_id, caller_id)
-    )`,
-    `CREATE TABLE IF NOT EXISTS obs_trace_metrics (
-      hour_bucket INTEGER PRIMARY KEY, intercepted INTEGER NOT NULL DEFAULT 0, llm_traces INTEGER NOT NULL DEFAULT 0
-    )`,
-    `CREATE TABLE IF NOT EXISTS obs_traces (seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, payload TEXT NOT NULL)`,
-    `CREATE TABLE IF NOT EXISTS obs_tool_stats (
-      tool_name TEXT PRIMARY KEY, mount_count INTEGER NOT NULL DEFAULT 0, uncached_tokens INTEGER NOT NULL DEFAULT 0
-    )`,
-    `CREATE TABLE IF NOT EXISTS obs_error_metrics (
-      hour_bucket INTEGER PRIMARY KEY, errors INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0
-    )`,
-    `CREATE TABLE IF NOT EXISTS obs_recent_usage (ts INTEGER NOT NULL, ${usageFields})`,
-    'CREATE INDEX IF NOT EXISTS idx_obs_recent_usage_ts ON obs_recent_usage(ts)',
-    `CREATE TABLE IF NOT EXISTS obs_recent_requests (
-      ts INTEGER NOT NULL, intercepted INTEGER NOT NULL, degraded INTEGER NOT NULL
-    )`,
-    'CREATE INDEX IF NOT EXISTS idx_obs_recent_requests_ts ON obs_recent_requests(ts)',
-  ]);
-
+  const prices = readPrices(config.modelPrices);
   let traceEnabled = Boolean(config.enableTrace);
   if (stateFile) {
     try {
-      const stored = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { enableTrace?: unknown };
-      if (typeof stored.enableTrace === 'boolean') traceEnabled = stored.enableTrace;
-    } catch {
-      // 首次启动或状态文件损坏：沿用插件配置
+      const stored: unknown = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      if (!stored || typeof stored !== 'object' || !('enableTrace' in stored)
+        || typeof stored.enableTrace !== 'boolean' || Object.keys(stored).length !== 1) {
+        throw new Error('需要布尔字段 enableTrace');
+      }
+      traceEnabled = stored.enableTrace;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new Error('无法读取 ext-observability/state.json，已拒绝启动', { cause: error });
+      }
     }
   }
+
+  const metrics = `model_uid TEXT NOT NULL, session_id TEXT NOT NULL,
+      caller_id TEXT NOT NULL DEFAULT 'unknown',
+      prompt_tokens INTEGER NOT NULL DEFAULT 0, cached_tokens INTEGER NOT NULL DEFAULT 0,
+      completion_tokens INTEGER NOT NULL DEFAULT 0, latency_ms INTEGER NOT NULL DEFAULT 0,
+      ttft_ms INTEGER NOT NULL DEFAULT 0, ttft_calls INTEGER NOT NULL DEFAULT 0,
+      bot_id TEXT NOT NULL DEFAULT '', calls INTEGER NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+      attempt_ms INTEGER NOT NULL DEFAULT 0, timed_attempts INTEGER NOT NULL DEFAULT 0,
+      first_ms INTEGER NOT NULL DEFAULT 0, first_samples INTEGER NOT NULL DEFAULT 0`;
+  ctx.storage.ensureSchema(name, 7, [
+    'usage_metrics', 'obs_trace_metrics', 'obs_traces', 'obs_tool_stats',
+    'obs_error_metrics', 'obs_recent_usage', 'obs_recent_requests',
+  ], [
+    `CREATE TABLE usage_metrics (
+      hour_bucket INTEGER NOT NULL, ${metrics},
+      PRIMARY KEY (hour_bucket, model_uid, session_id, caller_id, bot_id)
+    )`,
+    `CREATE TABLE obs_trace_metrics (
+      hour_bucket INTEGER PRIMARY KEY, intercepted INTEGER NOT NULL DEFAULT 0, llm_traces INTEGER NOT NULL DEFAULT 0
+    )`,
+    `CREATE TABLE obs_traces (seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, payload TEXT NOT NULL)`,
+    `CREATE TABLE obs_tool_stats (
+      tool_name TEXT PRIMARY KEY, mount_count INTEGER NOT NULL DEFAULT 0, uncached_tokens INTEGER NOT NULL DEFAULT 0
+    )`,
+    `CREATE TABLE obs_error_metrics (
+      hour_bucket INTEGER PRIMARY KEY, errors INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0
+    )`,
+    `CREATE TABLE obs_recent_usage (ts INTEGER NOT NULL, ${metrics})`,
+    'CREATE INDEX idx_obs_recent_usage_ts ON obs_recent_usage(ts)',
+    `CREATE TABLE obs_recent_requests (
+      ts INTEGER NOT NULL, intercepted INTEGER NOT NULL, degraded INTEGER NOT NULL
+    )`,
+    'CREATE INDEX idx_obs_recent_requests_ts ON obs_recent_requests(ts)',
+  ]);
+
   const persistTraceState = (): void => {
     if (!stateFile) return;
     try {
@@ -157,7 +234,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       log.warn('保存 Trace 开关状态失败', error);
     }
   };
-  let traceSequence = 0;
   const retentionMs = Math.max(1, Number(config.retentionDays) || 7) * 86_400_000;
   const traceDbMaxBytes = Math.max(1, Number(config.traceDbMaxMb) || 80) * 1024 * 1024;
 
@@ -184,48 +260,32 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   // toolStats 是累计口径（重启后不归零）：启动从 obs_tool_stats 回灌，每次 bot/trace 增量落盘。
   const toolStats = new Map<string, { mountCount: number; uncachedTokens: number }>();
 
-  try {
-    const storedTraces = ctx.storage.db
-      .prepare('SELECT payload FROM obs_traces ORDER BY seq DESC LIMIT ?')
-      .all(MAX_TRACES) as Array<{ payload: string }>;
-    for (const row of storedTraces.reverse()) {
-      try {
-        traces.push(JSON.parse(row.payload) as RecordedTrace);
-      } catch (error) {
-        log.warn('读取历史链路记录失败，已跳过该条', error);
-      }
+  const storedTraces = ctx.storage.db
+    .prepare('SELECT seq, payload FROM obs_traces ORDER BY seq DESC LIMIT ?')
+    .all(MAX_TRACES) as Array<{ seq: number; payload: string }>;
+  let traceSequence = storedTraces[0]?.seq ?? 0;
+  for (const row of storedTraces.reverse()) {
+    try {
+      traces.push(JSON.parse(row.payload) as RecordedTrace);
+    } catch (error) {
+      log.warn('读取历史链路记录失败，已跳过该条', error);
     }
-    traceSequence = Math.max(0, ...traces.map((trace) => trace.id));
-
-    const storedStats = ctx.storage.db
-      .prepare('SELECT tool_name, mount_count, uncached_tokens FROM obs_tool_stats')
-      .all() as Array<{ tool_name: string; mount_count: number; uncached_tokens: number }>;
-    for (const row of storedStats) {
-      toolStats.set(row.tool_name, {
-        mountCount: Number(row.mount_count) || 0,
-        uncachedTokens: Number(row.uncached_tokens) || 0,
-      });
-    }
-  } catch (error) {
-    // 旧库/损坏：按空轨迹与空统计启动
-    log.warn('读取统计持久化数据失败，按空数据启动', error);
+  }
+  const storedStats = ctx.storage.db
+    .prepare('SELECT tool_name, mount_count, uncached_tokens FROM obs_tool_stats')
+    .all() as Array<{ tool_name: string; mount_count: number; uncached_tokens: number }>;
+  for (const row of storedStats) {
+    toolStats.set(row.tool_name, { mountCount: row.mount_count, uncachedTokens: row.uncached_tokens });
   }
 
+  const dimensions = 'model_uid, session_id, caller_id, bot_id';
+  const counters = ['prompt_tokens', 'cached_tokens', 'completion_tokens', 'latency_ms', 'ttft_ms', 'ttft_calls', 'calls',
+    'attempts', 'failures', 'attempt_ms', 'timed_attempts', 'first_ms', 'first_samples'] as const;
+  const insertMetrics = `${dimensions}, ${counters.join(', ')}) VALUES (?, ?, ?, ?, ?, ${counters.map(() => '?').join(', ')})`;
   const upsertUsageStmt = ctx.storage.db.prepare(
-    `INSERT INTO usage_metrics (
-       hour_bucket, model_uid, session_id, caller_id,
-       prompt_tokens, cached_tokens, completion_tokens, latency_ms,
-       ttft_ms, ttft_calls, calls
-     )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-     ON CONFLICT(hour_bucket, model_uid, session_id, caller_id) DO UPDATE SET
-       prompt_tokens = prompt_tokens + excluded.prompt_tokens,
-       cached_tokens = cached_tokens + excluded.cached_tokens,
-       completion_tokens = completion_tokens + excluded.completion_tokens,
-       latency_ms = latency_ms + excluded.latency_ms,
-       ttft_ms = ttft_ms + excluded.ttft_ms,
-       ttft_calls = ttft_calls + excluded.ttft_calls,
-       calls = calls + 1`,
+    `INSERT INTO usage_metrics (hour_bucket, ${insertMetrics}
+     ON CONFLICT(hour_bucket, ${dimensions}) DO UPDATE SET
+       ${counters.map((field) => `${field} = ${field} + excluded.${field}`).join(', ')}`,
   );
   const pruneUsageStmt = ctx.storage.db.prepare('DELETE FROM usage_metrics WHERE hour_bucket < ?');
 
@@ -244,25 +304,18 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
        total = total + 1`,
   );
   const pruneErrorStmt = ctx.storage.db.prepare('DELETE FROM obs_error_metrics WHERE hour_bucket < ?');
-  const insertRecentUsage = ctx.storage.db.prepare(
-    `INSERT INTO obs_recent_usage (
-       ts, model_uid, session_id, caller_id, prompt_tokens, cached_tokens, completion_tokens,
-       latency_ms, ttft_ms, ttft_calls
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
+  const insertRecentUsage = ctx.storage.db.prepare(`INSERT INTO obs_recent_usage (ts, ${insertMetrics}`);
   const insertRecentRequest = ctx.storage.db.prepare(
     'INSERT INTO obs_recent_requests (ts, intercepted, degraded) VALUES (?, ?, ?)',
   );
   const pruneRecentUsage = ctx.storage.db.prepare('DELETE FROM obs_recent_usage WHERE ts < ?');
   const pruneRecentRequests = ctx.storage.db.prepare('DELETE FROM obs_recent_requests WHERE ts < ?');
 
-  const recordUsage = ctx.storage.db.transaction((now: number, usage: LlmUsage) => {
-    const rawTtft = usage.ttftMs;
-    const hasTtft = typeof rawTtft === 'number' && Number.isFinite(rawTtft);
+  type Source = { modelUid: string; sessionId?: string; callerId?: string; botId?: string };
+  const recordUsage = ctx.storage.db.transaction((now: number, source: Source, metrics: Partial<UsageRow>) => {
     const values = [
-      usage.modelUid || 'unknown', usage.sessionId || 'sys', usage.callerId || 'unknown',
-      usage.promptTokens || 0, usage.cachedTokens || 0, usage.completionTokens || 0,
-      usage.latencyMs || 0, hasTtft ? Math.max(0, Math.floor(rawTtft)) : 0, hasTtft ? 1 : 0,
+      source.modelUid || 'unknown', source.sessionId || 'sys', source.callerId || 'unknown', source.botId?.trim() || '',
+      ...counters.map((field) => metrics[field] ?? 0),
     ];
     upsertUsageStmt.run(Math.floor(now / HOUR_MS) * HOUR_MS, ...values);
     insertRecentUsage.run(now, ...values);
@@ -424,10 +477,30 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   ctx.on('bot/prepare-context', captureRequest);
   ctx.on('bot/after-llm', (req) => captureRequest(req));
 
+  const measured = (ms?: number): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0;
+  ctx.on('llm/attempt', (attempt) => {
+    if (typeof attempt.success !== 'boolean') return;
+    try {
+      recordUsage(Date.now(), attempt, {
+        attempts: 1, failures: attempt.success ? 0 : 1,
+        attempt_ms: measured(attempt.latencyMs) ? attempt.latencyMs : 0,
+        timed_attempts: measured(attempt.latencyMs) ? 1 : 0,
+        first_ms: measured(attempt.ttftMs) ? attempt.ttftMs : 0,
+        first_samples: measured(attempt.ttftMs) ? 1 : 0,
+      });
+    } catch (error) {
+      log.error('写入模型尝试统计失败', error);
+    }
+  });
+
   ctx.on('llm/usage', (usage: LlmUsage) => {
     const now = Date.now();
     try {
-      recordUsage(now, usage);
+      recordUsage(now, usage, {
+        calls: 1, prompt_tokens: usage.promptTokens, cached_tokens: usage.cachedTokens,
+        completion_tokens: usage.completionTokens, latency_ms: usage.latencyMs,
+        ttft_ms: measured(usage.ttftMs) ? usage.ttftMs : 0, ttft_calls: measured(usage.ttftMs) ? 1 : 0,
+      });
     } catch (error) {
       log.error('写入用量统计失败', error);
     }
@@ -524,74 +597,38 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       .sort((a, b) => b.mountCount - a.mountCount);
 
   const getSummary = (rangeKey = '24h') => {
-    const range = Object.hasOwn(RANGE_MS, rangeKey) ? rangeKey : '24h';
+    const range = windows.has(rangeKey) ? rangeKey : '24h';
     const now = Date.now();
-    const cutoff = now - RANGE_MS[range]!;
-    const hourCutoff = Math.floor(cutoff / HOUR_MS) * HOUR_MS;
+    const { hours, step } = windows.get(range)!;
+    // 长窗口只有小时级数据，含当前小时，不多计一个起始小时。
+    const cutoff = hours === 1 ? now - HOUR_MS : Math.floor(now / HOUR_MS) * HOUR_MS - (hours - 1) * HOUR_MS;
+    const buckets = Array.from({ length: hours * HOUR_MS / step }, emptyUsage);
     const rows = (range === '1h'
-      ? ctx.storage.db.prepare('SELECT *, 1 AS calls FROM obs_recent_usage WHERE ts BETWEEN ? AND ?').all(cutoff, now)
-      : ctx.storage.db.prepare('SELECT * FROM usage_metrics WHERE hour_bucket >= ?').all(hourCutoff)) as UsageRow[];
+      ? ctx.storage.db.prepare('SELECT * FROM obs_recent_usage WHERE ts BETWEEN ? AND ?').all(cutoff, now)
+      : ctx.storage.db.prepare('SELECT *, hour_bucket AS ts FROM usage_metrics WHERE hour_bucket BETWEEN ? AND ?').all(cutoff, now)) as (UsageRow & { ts: number })[];
 
-    let promptTokens = 0;
-    let cachedTokens = 0;
-    let completionTokens = 0;
-    let latencyMs = 0;
-    let ttftMs = 0;
-    let ttftCalls = 0;
-    let totalCalls = 0;
+    const total = emptyUsage();
+    const botMap = new Map<string, UsageAgg>();
     const modelMap = new Map<string, UsageAgg>();
     const sessionMap = new Map<string, UsageAgg>();
     const callerMap = new Map<string, UsageAgg>();
 
     for (const row of rows) {
-      promptTokens += row.prompt_tokens;
-      cachedTokens += row.cached_tokens;
-      completionTokens += row.completion_tokens;
-      latencyMs += row.latency_ms;
-      ttftMs += row.ttft_ms;
-      ttftCalls += row.ttft_calls;
-      totalCalls += row.calls;
-
-      const targets = [
-        { map: modelMap, key: row.model_uid, field: 'modelUid' as const },
-        { map: sessionMap, key: row.session_id, field: 'sessionId' as const },
-        { map: callerMap, key: row.caller_id ?? 'unknown', field: 'callerId' as const },
-      ];
-      for (const { map, key, field } of targets) {
-        const current: UsageAgg =
-          map.get(key) ??
-          ({
-            [field]: key,
-            calls: 0,
-            promptTokens: 0,
-            cachedTokens: 0,
-            completionTokens: 0,
-            totalTokens: 0,
-            latencyMs: 0,
-            ttftMs: 0,
-            ttftCalls: 0,
-          } as UsageAgg);
-        current.calls += row.calls;
-        current.promptTokens += row.prompt_tokens;
-        current.cachedTokens += row.cached_tokens;
-        current.completionTokens += row.completion_tokens;
-        current.totalTokens += row.prompt_tokens + row.completion_tokens;
-        current.latencyMs += row.latency_ms;
-        current.ttftMs += row.ttft_ms;
-        current.ttftCalls += row.ttft_calls;
+      const price = prices.get(row.model_uid);
+      addUsage(total, row, price);
+      // 滚动一小时右端点也属于最后一桶。
+      const index = Math.min(buckets.length - 1, Math.floor((row.ts - cutoff) / step));
+      addUsage(buckets[index]!, row);
+      for (const [map, key] of [
+        [modelMap, row.model_uid], [sessionMap, row.session_id],
+        [callerMap, row.caller_id], [botMap, row.bot_id],
+      ] as const) {
+        const current = map.get(key) ?? emptyUsage();
+        addUsage(current, row, price);
         map.set(key, current);
       }
     }
-
-    const finalize = (items: UsageAgg[]) =>
-      items
-        .map((item) => ({
-          ...item,
-          cacheHitRate: item.promptTokens > 0 ? Number((item.cachedTokens / item.promptTokens).toFixed(4)) : 0,
-          avgLatencyMs: item.calls > 0 ? Math.round(item.latencyMs / item.calls) : 0,
-          avgTtftMs: item.ttftCalls > 0 ? Math.round(item.ttftMs / item.ttftCalls) : 0,
-        }))
-        .sort((a, b) => b.totalTokens - a.totalTokens);
+    const totalCalls = total.calls;
 
     const requestCounts = (range === '1h'
       ? ctx.storage.db.prepare(`SELECT COALESCE(SUM(intercepted), 0) AS intercepted,
@@ -600,17 +637,16 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         FROM obs_recent_requests WHERE ts BETWEEN ? AND ?`).get(cutoff, now)
       : ctx.storage.db.prepare(`SELECT intercepted, llm_traces, errors, total FROM (
           SELECT COALESCE(SUM(intercepted), 0) AS intercepted, COALESCE(SUM(llm_traces), 0) AS llm_traces
-          FROM obs_trace_metrics WHERE hour_bucket >= ?
+          FROM obs_trace_metrics WHERE hour_bucket BETWEEN ? AND ?
         ) CROSS JOIN (
           SELECT COALESCE(SUM(errors), 0) AS errors, COALESCE(SUM(total), 0) AS total
-          FROM obs_error_metrics WHERE hour_bucket >= ?
-        )`).get(hourCutoff, hourCutoff)) as {
+          FROM obs_error_metrics WHERE hour_bucket BETWEEN ? AND ?
+        )`).get(cutoff, now, cutoff, now)) as {
         intercepted: number; llm_traces: number; errors: number; total: number;
       };
     const intercepted = Number(requestCounts.intercepted);
     const totalRequests = intercepted + Math.max(Number(requestCounts.llm_traces), totalCalls);
     const zeroTokenRate = totalRequests > 0 ? Number((intercepted / totalRequests).toFixed(4)) : 0;
-    const cacheHitRate = promptTokens > 0 ? Number((cachedTokens / promptTokens).toFixed(4)) : 0;
 
     const degradedRate = Number(requestCounts.total) > 0
       ? Number((Number(requestCounts.errors) / Number(requestCounts.total)).toFixed(4))
@@ -620,11 +656,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     const hourStart = Math.floor((now - 23 * HOUR_MS) / HOUR_MS) * HOUR_MS;
     const hourlyUsage = ctx.storage.db
       .prepare(
-        `SELECT hour_bucket, SUM(calls) AS calls, SUM(prompt_tokens) AS prompt_tokens,
+        `SELECT hour_bucket, SUM(calls) AS calls, SUM(attempts) AS attempts, SUM(failures) AS failures, SUM(prompt_tokens) AS prompt_tokens,
                 SUM(cached_tokens) AS cached_tokens, SUM(completion_tokens) AS completion_tokens
          FROM usage_metrics WHERE hour_bucket >= ? GROUP BY hour_bucket ORDER BY hour_bucket ASC`,
       )
-      .all(hourStart) as Array<{ hour_bucket: number; calls: number; prompt_tokens: number; cached_tokens: number; completion_tokens: number }>;
+      .all(hourStart) as Array<{ hour_bucket: number; calls: number; attempts: number; failures: number; prompt_tokens: number; cached_tokens: number; completion_tokens: number }>;
     const hourlyErrors = ctx.storage.db
       .prepare('SELECT hour_bucket, errors FROM obs_error_metrics WHERE hour_bucket >= ?')
       .all(hourStart) as Array<{ hour_bucket: number; errors: number }>;
@@ -636,6 +672,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       return {
         hour: bucket,
         calls: Number(row?.calls ?? 0),
+        attempts: row?.attempts ?? 0,
+        failures: row?.failures ?? 0,
         promptTokens: Number(row?.prompt_tokens ?? 0),
         cachedTokens: Number(row?.cached_tokens ?? 0),
         completionTokens: Number(row?.completion_tokens ?? 0),
@@ -651,19 +689,20 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       interceptedRequests: intercepted,
       zeroTokenRate,
       interceptRate: zeroTokenRate,
-      promptTokens,
-      cachedTokens,
-      completionTokens,
-      totalTokens: promptTokens + completionTokens,
-      cacheHitRate,
-      avgLatencyMs: totalCalls > 0 ? Math.round(latencyMs / totalCalls) : 0,
-      avgTtftMs: ttftCalls > 0 ? Math.round(ttftMs / ttftCalls) : 0,
+      ...finishUsage(total),
+      currency: 'CNY',
+      retentionDays: retentionMs / 86_400_000,
       degradedRequests: Number(requestCounts.errors),
       degradedRate,
       hourly,
-      byModel: finalize(Array.from(modelMap.values())),
-      bySession: finalize(Array.from(sessionMap.values())),
-      byCaller: finalize(Array.from(callerMap.values())),
+      trend: buckets.map(({ calls, attempts, failures, promptTokens, cachedTokens, totalTokens }, index) => ({
+        start: cutoff + index * step, calls, attempts, failures, promptTokens, cachedTokens, totalTokens,
+        cacheHitRate: promptTokens ? cachedTokens / promptTokens : null,
+      })),
+      byBot: groupUsage(botMap, 'botId').map((row) => ({ ...row, botId: row.botId || null })),
+      byModel: groupUsage(modelMap, 'modelUid').map((row) => ({ ...row, price: prices.get(row.modelUid) ?? null })),
+      bySession: groupUsage(sessionMap, 'sessionId'),
+      byCaller: groupUsage(callerMap, 'callerId'),
       toolSuggestions: getToolSuggestions(),
     };
   };
@@ -679,7 +718,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
       try {
         const summary = getSummary('24h');
         const top3 =
-          summary.bySession
+          summary.bySession.filter((item) => item.calls > 0)
             .slice(0, 3)
             .map((item, index) => `${index + 1}. ${item.sessionId} (${item.totalTokens} tokens)`)
             .join('\n') || '暂无';

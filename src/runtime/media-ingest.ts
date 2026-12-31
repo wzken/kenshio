@@ -203,13 +203,10 @@ export interface IngestMediaItem {
 }
 
 export interface IngestMediaResult {
-  /** 第一个成功附件的 sha256（兼容旧调用方，多附件明细见 `results`）。 */
-  sha256?: string;
-  kind?: 'vision' | 'asr' | 'file';
   /** 所有附件非空富化文本按 '\n' 去重拼接（上限 4000 字符）。 */
   enrichedText?: string;
   /** 逐附件结果；单条消息多图时由 turn-runner 一并写入 atoms.enriched_text。 */
-  results?: IngestMediaItem[];
+  results: IngestMediaItem[];
 }
 
 export interface InboundEnricher {
@@ -238,8 +235,6 @@ export interface InboundEnricher {
 
 export interface InboundEnricherOptions {
   media: MediaVault;
-  /** 兼容旧配置：同时作为图片/下载上限的兜底。 */
-  maxBytes?: number;
   maxImageBytes?: number;
   /** 语音体积上限，默认 15MB；可由内核配置覆盖。 */
   maxAudioBytes?: number;
@@ -265,15 +260,15 @@ export interface InboundEnricherOptions {
 export function createInboundEnricher(options: InboundEnricherOptions): InboundEnricher {
   const maxImageBytes = Math.max(
     1,
-    Math.floor(options.maxImageBytes ?? options.maxBytes ?? DEFAULT_MAX_IMAGE_BYTES),
+    Math.floor(options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES),
   );
   const maxAudioBytes = Math.max(
     1,
-    Math.floor(options.maxAudioBytes ?? options.maxBytes ?? DEFAULT_MAX_AUDIO_BYTES),
+    Math.floor(options.maxAudioBytes ?? DEFAULT_MAX_AUDIO_BYTES),
   );
   const maxFileBytes = Math.max(
     1,
-    Math.floor(options.maxFileBytes ?? options.maxBytes ?? DEFAULT_MAX_FILE_BYTES),
+    Math.floor(options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES),
   );
   const downloadCap = Math.max(maxImageBytes, maxAudioBytes, maxFileBytes);
   const budgetMs = Math.max(10, Math.floor(options.budgetMs ?? DEFAULT_MEDIA_BUDGET_MS));
@@ -381,10 +376,9 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
           return undefined;
         }
 
-        // 解耦收集与识图：协议端已明确是表情包（sub_type=1 / mface）时先以 pending meme 入库；
-        // 即使 Vision 未配置或随后失败，也不会被当成 ephemeral 冷媒体清掉。
+        // 关闭收藏或自动入包后，协议标记的表情仍作为普通图片供 Vision 识别。
         const memeHint =
-          kind === 'vision' &&
+          kind === 'vision' && options.media.autoIntakeMemes !== false &&
           (media.isAnimatedMeme === true || media.sourceKind === 'qq_meme' || media.sourceKind === 'qq_mface');
         const asset = await options.media.put({
           data,
@@ -513,11 +507,10 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
       } finally {
         budget.dispose();
       }
-      if (input.signal?.aborted) return {};
+      if (input.signal?.aborted) return { results: [] };
       const settled = results.filter((item): item is IngestMediaItem => Boolean(item));
 
-      const head = settled[0];
-      if (!head) return {};
+      if (!settled.length) return { results: [] };
       const seen = new Set<string>();
       const parts: string[] = [];
       for (const item of settled) {
@@ -528,8 +521,6 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
       }
       const enrichedText = parts.join('\n').slice(0, MAX_ENRICHED_TEXT_CHARS);
       return {
-        sha256: head.sha256,
-        kind: head.kind,
         ...(enrichedText ? { enrichedText } : {}),
         results: settled,
       };

@@ -11,7 +11,7 @@ Kenshio 坚持「单机单文件、低 Token、强隔离、可观测」的核心
 | **多协议模型路由** | OpenAI 兼容 / Gemini / Anthropic / Ollama 接入，服务商与 8 种任务角色解耦（`chat` / `vision` / `distill` / `judge` / `coding` / `embed_text` / `embed_vision` / `asr`），端点能力探测与运行时 400 Quirks 自愈 |
 | **执行安全与沙箱** | 内置受限 Linux 单容器沙箱 + 可选 Docker `internal: true` 断网无密钥 Python/Bash Sidecar（`ext-sandbox`）、会话工作区 `present_artifact` 显式交稿、`SafetyGate` 硬守卫与高危动作一次性确认码 |
 | **WebUI 控制台** | React 19 + Vite 7 + Tailwind v4 单页控制台：独立 WebChat 聊天台（真 SSE 流式、中断生成、右侧产物预览抽屉）、人格中心（工具白名单/开场对话/删除解绑/演化审批）、知识库（切片编辑与删除）、MCP & 技能（`.md`/`.zip` 上传导出）、可观测性（Token/缓存/Trace/宿主机指标/脱敏日志 ZIP 导出）、TOTP 2FA 与恢复码登录 |
-| **插件体系与门禁** | 唯一公共入口 `#kenshio/sdk`、Cordis `ctx.bail('tools/guard')` 单调守卫、`npm run check` 全链路交付门禁（类型检查、全量单测、80 场景离线评估基线、契约同步与死接线检测） |
+| **插件体系与门禁** | 唯一公共入口 `#kenshio/sdk`、宿主 `ctx.bail('tools/guard')` 单调守卫、`npm run check` 全链路交付门禁（类型检查、全量单测、80 场景离线评估基线、契约同步与死接线检测） |
 
 ## 下一阶段计划（Next Up）
 

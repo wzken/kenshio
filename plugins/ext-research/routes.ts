@@ -5,9 +5,11 @@ import type { ResearchSettings } from './config.ts';
 import type { CallLedger } from './ledger.ts';
 import { isConfigured, searchWithService } from './providers.ts';
 import { classifyLane, type Lane, type SearchRouter } from './router.ts';
+import type { ResearchResult, ResearchRunner } from './tools.ts';
 
 export interface RouteDeps {
   pluginName: string;
+  research: ResearchRunner;
   settings: ResearchSettings;
   router: SearchRouter;
   ledger: CallLedger;
@@ -169,6 +171,44 @@ export function registerResearchRoutes(ctx: Context, deps: RouteDeps): void {
   const webui = ctx.get('webui');
   if (!webui) return;
   const { pluginName } = deps;
+  // 只有控制台主动发起的研究才可进入这里。聊天工具没有报告缓存访问入口。
+  const cache = ctx.storage.cache(pluginName);
+  const cacheKey = 'studio-reports-v1';
+  const ttl = 7 * 86_400_000;
+  type Report = ResearchResult & { id: string; question: string; createdAt: number };
+  const list = () => (cache.get<Report[]>(cacheKey) ?? []).filter((row) => row.createdAt > Date.now() - ttl);
+  const active = new Map<string, AbortController>();
+  webui.registerRoute(pluginName, 'GET', '/reports', () => ({ reports: list() }));
+  webui.registerRoute(pluginName, 'POST', '/reports/cancel', (req) => {
+    const controller = active.get(String(req.body?.id));
+    controller?.abort();
+    return { ok: Boolean(controller) };
+  });
+  webui.registerRoute(pluginName, 'POST', '/reports/run', async (req, res) => {
+    const id = String(req.body?.id ?? '');
+    const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+    if (!question || question.length > 500) return { ok: false, error: '请输入 1–500 字的研究问题' };
+    if (!/^[\da-f]{32}$/i.test(id) || active.has(id) || list().some((r) => r.id === id)) return { ok: false, error: '请求编号无效或重复' };
+    if (active.size >= 2) return { ok: false, error: '已有两项研究正在进行，请稍后再试' };
+    const controller = new AbortController();
+    active.set(id, controller);
+    const cancel = () => controller.abort();
+    res?.once?.('close', cancel);
+    try {
+      const result = await deps.research(question, `sys:studio-research:${id}`, controller.signal);
+      controller.signal.throwIfAborted();
+      if (!result.sources.length) return { ok: false, error: '没有可用资料，请检查服务、预算或调整关键词' };
+      const report = { ...result, id, question, createdAt: Date.now() };
+      const reports = [report, ...list()].slice(0, 12);
+      cache.set(cacheKey, reports, ttl);
+      return { ok: true, reports };
+    } catch (err) {
+      return { ok: false, error: controller.signal.aborted || (err instanceof Error && err.name === 'AbortError') ? '研究已取消' : '研究未完成，请稍后再试' };
+    } finally {
+      res?.off?.('close', cancel);
+      active.delete(id);
+    }
+  });
   webui.registerRoute(pluginName, 'GET', '/overview', () => overview(deps));
   webui.registerRoute(pluginName, 'GET', '/usage', (req) => usage(deps, req));
   webui.registerRoute(pluginName, 'GET', '/calls', (req) => calls(deps, req));

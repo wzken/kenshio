@@ -44,8 +44,7 @@ function isHttpProxyUrl(value: string): boolean {
  * scrypt 成本参数。生产默认 N=16384（单次约 60–90ms，故意慢）；测试环境降到 N=1024
  * （约 5ms），否则 webui 套件里 20+ 次建服/登录会各付一次 80ms。
  *
- * 成本值写进哈希串（`scrypt:N:salt:hash`），校验时按串里的 N 还原，因此
- * **旧的三段格式仍能验证**（按历史默认 16384 处理），不存在静默失效。
+ * 只接受显式标记成本的 `scrypt:N:salt:hash`。
  */
 function scryptCost(): number {
   // VITEST 由 vitest 注入；只影响测试进程，生产进程永远拿默认值
@@ -65,21 +64,9 @@ export function hashPassword(password: string, salt?: string, cost?: number): st
 
 function parsePasswordHash(stored: string): { cost: number; salt: string; expectedHex: string } | undefined {
   const parts = stored.split(':');
-  let cost: number;
-  let salt: string;
-  let expectedHex: string;
-  if (parts.length === 4 && parts[0] === 'scrypt') {
-    cost = Number(parts[1]);
-    salt = parts[2];
-    expectedHex = parts[3];
-  } else if (parts.length === 3 && parts[0] === 'scrypt') {
-    // 兼容历史三段格式
-    cost = 16_384;
-    salt = parts[1];
-    expectedHex = parts[2];
-  } else {
-    return undefined;
-  }
+  if (parts.length !== 4 || parts[0] !== 'scrypt' || !/^[1-9]\d*$/.test(parts[1])) return undefined;
+  const [, costText, salt, expectedHex] = parts;
+  const cost = Number(costText);
   if (!Number.isInteger(cost) || cost < 1024 || cost > 262_144 || (cost & (cost - 1)) ||
     !salt || !/^[a-f\d]{64}$/i.test(expectedHex)) return undefined;
   return { cost, salt, expectedHex };
@@ -105,6 +92,7 @@ function defaultSettings(): SystemSettings {
 
 export function readSystemSettings(dataDir: string): SystemSettings {
   const result = loadSystemSettings(dataDir);
+  if (result.kind === 'unavailable') throw new Error('Cannot read invalid or unavailable system.json', { cause: result.error });
   return result.kind === 'loaded' ? result.settings : defaultSettings();
 }
 
@@ -125,61 +113,30 @@ export function loadSystemSettings(dataDir: string):
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
       throw new Error('invalid system settings object');
     }
-    const parsed = value as Partial<SystemSettings>;
-    if (parsed.webuiPasswordHash !== undefined &&
-      (typeof parsed.webuiPasswordHash !== 'string' || !parsePasswordHash(parsed.webuiPasswordHash))) {
-      throw new Error('invalid WebUI password verifier');
-    }
-    const rawMaxAttempts = parsed.authRateLimit?.maxAttempts;
-    const rawWindowMs = parsed.authRateLimit?.windowMs;
-    const rawCacheMaxMb = parsed.cacheMaxMb;
-    const settings: SystemSettings = {
-      ...DEFAULT_SYSTEM_SETTINGS,
-      ...(typeof parsed.timezone === 'string' ? { timezone: parsed.timezone } : {}),
-      ...(typeof parsed.hfMirror === 'string' ? { hfMirror: parsed.hfMirror } : {}),
-      ...(typeof parsed.httpProxy === 'string' ? { httpProxy: parsed.httpProxy.trim() } : {}),
-      noProxy: Array.isArray(parsed.noProxy)
-        ? [
-            ...new Set(
-              parsed.noProxy
-                .filter((item): item is string => typeof item === 'string')
-                .map((item) => item.trim())
-                .filter(Boolean),
-            ),
-          ]
-        : [...DEFAULT_SYSTEM_SETTINGS.noProxy],
-      cacheMaxMb:
-        typeof rawCacheMaxMb === 'number' && Number.isFinite(rawCacheMaxMb) && rawCacheMaxMb >= 16
-          ? rawCacheMaxMb
-          : DEFAULT_SYSTEM_SETTINGS.cacheMaxMb,
-      trustProxyHeaders:
-        typeof parsed.trustProxyHeaders === 'boolean'
-          ? parsed.trustProxyHeaders
-          : DEFAULT_SYSTEM_SETTINGS.trustProxyHeaders,
-      ...(typeof parsed.webuiPasswordHash === 'string'
-        ? { webuiPasswordHash: parsed.webuiPasswordHash }
-        : {}),
-      authRateLimit: {
-        maxAttempts:
-          typeof rawMaxAttempts === 'number' && Number.isFinite(rawMaxAttempts) && rawMaxAttempts >= 1
-            ? Math.floor(rawMaxAttempts)
-            : DEFAULT_SYSTEM_SETTINGS.authRateLimit.maxAttempts,
-        windowMs:
-          typeof rawWindowMs === 'number' && Number.isFinite(rawWindowMs) && rawWindowMs >= 1000
-            ? Math.floor(rawWindowMs)
-            : DEFAULT_SYSTEM_SETTINGS.authRateLimit.windowMs,
-      },
-    };
+    const settings = parseSystemSettings(value as Record<string, unknown>);
     return { kind: 'loaded', settings };
   } catch (error) {
     return { kind: 'unavailable', error };
   }
 }
 
+function parseSystemSettings(value: Record<string, unknown>): SystemSettings {
+  const { webuiPasswordHash, ...fields } = value;
+  if (Object.keys(fields).some(key => !Object.hasOwn(DEFAULT_SYSTEM_SETTINGS, key))) {
+    throw new Error('Unsupported system.json field');
+  }
+  if (webuiPasswordHash !== undefined && (typeof webuiPasswordHash !== 'string' || !parsePasswordHash(webuiPasswordHash))) {
+    throw new Error('Invalid WebUI password verifier');
+  }
+  const { next } = applySystemSettingsPatch(defaultSettings(), fields);
+  if (webuiPasswordHash !== undefined) next.webuiPasswordHash = webuiPasswordHash;
+  return next;
+}
+
 export function saveSystemSettings(dataDir: string, next: SystemSettings): void {
   const current = loadSystemSettings(dataDir);
   if (current.kind === 'unavailable') throw new Error('Cannot replace unreadable or invalid system.json', { cause: current.error });
-  writeJsonAtomic(path.join(dataDir, 'system.json'), next);
+  writeJsonAtomic(path.join(dataDir, 'system.json'), parseSystemSettings({ ...next }));
 }
 
 export function getPublicSystemSettings(
@@ -220,6 +177,7 @@ export function applySystemSettingsPatch(
     throw new Error('Field "webuiPasswordHash" cannot be overwritten directly');
   }
 
+  if ('githubProxy' in patch || 'allowedCliProfiles' in patch) throw new Error('Unsupported system settings field');
   const next: SystemSettings = {
     ...current,
     authRateLimit: { ...current.authRateLimit },
@@ -276,6 +234,9 @@ export function applySystemSettingsPatch(
       throw new Error('Field "authRateLimit" must be an object');
     }
     const rl = patch.authRateLimit as Record<string, unknown>;
+    if (Object.keys(rl).some(key => !Object.hasOwn(DEFAULT_SYSTEM_SETTINGS.authRateLimit, key))) {
+      throw new Error('Unsupported authRateLimit field');
+    }
     if (rl.maxAttempts !== undefined) {
       if (typeof rl.maxAttempts !== 'number' || !Number.isFinite(rl.maxAttempts) || rl.maxAttempts < 1) {
         throw new Error('Field "authRateLimit.maxAttempts" must be a number >= 1');

@@ -48,6 +48,7 @@ describe('webui fine-grained models API', () => {
     fs.writeFileSync(
       path.join(dataDir, 'endpoints.json'),
       JSON.stringify({
+        schemaVersion: 3, embedProfiles: {}, overrides: {}, ignoredUids: [],
         endpoints: [{ id: 'openai', protocol: 'openai', baseUrl: 'https://api.example.com/v1' }],
         roles: {},
       }),
@@ -170,7 +171,8 @@ describe('webui fine-grained models API', () => {
     });
     expect(put.status).toBe(200);
     const putBody = (await put.json()) as { provider: Record<string, any> };
-    expect(putBody.provider.enable).toBe(false);
+    expect(putBody.provider.enabled).toBe(false);
+    expect(putBody.provider).not.toHaveProperty('enable');
     expect(putBody.provider.effectiveCapabilities.reasoning).toBe(true);
     expect(putBody.provider.quirks).toEqual({ dropTopP: true });
     expect(reloadCalls()).toBeGreaterThan(before);
@@ -339,26 +341,31 @@ describe('webui fine-grained models API', () => {
   it('rejects invalid payloads with 400 and leaves the store untouched', async () => {
     const { dataDir, baseUrl } = await setupWebui();
     const auth = await loginAsAdmin(baseUrl, 'pw-123456');
-    // 首次模型请求会把存量文件规范化为 schemaVersion 3；之后才开始比较“未改动”。
-    expect((await fetch(`${baseUrl}/api/models`, { headers: auth })).status).toBe(200);
     const baselineEndpoints = fs.readFileSync(path.join(dataDir, 'endpoints.json'), 'utf8');
     const baselineCatalog = fs.readFileSync(path.join(dataDir, 'model-catalog.json'), 'utf8');
+    expect((await fetch(`${baseUrl}/api/models`, { headers: auth })).status).toBe(200);
+    for (const body of [{ enable: false }, { enabled: true, enable: false }]) {
+      const res = await fetch(`${baseUrl}/api/models/providers/${encodeURIComponent(AUTO_ENTRY.uid)}/enabled`, {
+        method: 'PATCH', headers: jsonHeaders(auth), body: JSON.stringify(body),
+      });
+      expect(res.status).toBe(400);
+    }
 
     const invalidAdds: Array<{ body: unknown; why: string }> = [
       { body: 'not-an-object', why: 'body 不是对象' },
-      { body: { uid: 'no-slash', entry: {} }, why: 'uid 缺少端点前缀' },
-      { body: { uid: '/only-model', entry: {} }, why: 'uid 端点为空' },
-      { body: { uid: 'openai/', entry: {} }, why: 'uid 模型为空' },
-      { body: { uid: 'openai/m', entry: 'nope' }, why: 'entry 不是对象' },
-      { body: { uid: 'openai/m', entry: { endpointId: 'other', modelId: 'm' } }, why: 'endpointId 与 uid 不一致' },
-      { body: { uid: 'openai/m', entry: { modelId: 'other' } }, why: 'modelId 与 uid 不一致' },
-      { body: { uid: 'openai/m', entry: { capabilities: { vision: 'yes' } } }, why: '能力不是布尔值' },
-      { body: { uid: 'openai/m', entry: { capabilities: { unknownCap: true } } }, why: '未知能力键' },
-      { body: { uid: 'openai/m', entry: { quirks: { dropTemperature: 'yes' } } }, why: '兼容参数不是布尔值' },
-      { body: { uid: 'openai/m', entry: { defaultParams: { reasoningEffort: '   ' } } }, why: '思考程度非法' },
-      { body: { uid: 'openai/m', entry: { defaultParams: { temperature: 9 } } }, why: '温度越界' },
-      { body: { uid: 'openai/m', entry: { secretField: 1 } }, why: '未知条目字段' },
-      { body: { uid: 'ghost-endpoint/m', entry: {} }, why: '端点不存在' },
+      { body: { uid: 'openai/m', entry: {} }, why: '不能只提供 uid' },
+      { body: { sourceId: '', modelId: 'm', entry: {} }, why: 'uid 端点为空' },
+      { body: { sourceId: 'openai', modelId: '', entry: {} }, why: 'uid 模型为空' },
+      { body: { sourceId: 'openai', modelId: 'm', entry: 'nope' }, why: 'entry 不是对象' },
+      { body: { sourceId: 'openai', modelId: 'm', entry: { endpointId: 'other', modelId: 'm' } }, why: 'endpointId 与 uid 不一致' },
+      { body: { sourceId: 'openai', modelId: 'm', entry: { modelId: 'other' } }, why: 'modelId 与 uid 不一致' },
+      { body: { sourceId: 'openai', modelId: 'm', entry: { capabilities: { vision: 'yes' } } }, why: '能力不是布尔值' },
+      { body: { sourceId: 'openai', modelId: 'm', entry: { capabilities: { unknownCap: true } } }, why: '未知能力键' },
+      { body: { sourceId: 'openai', modelId: 'm', entry: { quirks: { dropTemperature: 'yes' } } }, why: '兼容参数不是布尔值' },
+      { body: { sourceId: 'openai', modelId: 'm', entry: { defaultParams: { reasoningEffort: '   ' } } }, why: '思考程度非法' },
+      { body: { sourceId: 'openai', modelId: 'm', entry: { defaultParams: { temperature: 9 } } }, why: '温度越界' },
+      { body: { sourceId: 'openai', modelId: 'm', entry: { secretField: 1 } }, why: '未知条目字段' },
+      { body: { sourceId: 'ghost-endpoint', modelId: 'm', entry: {} }, why: '端点不存在' },
     ];
     for (const { body, why } of invalidAdds) {
       const res = await fetch(`${baseUrl}/api/models/providers`, {
@@ -414,7 +421,7 @@ describe('webui fine-grained models API', () => {
         await fetch(`${baseUrl}/api/models/providers`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ uid: 'openai/m', entry: {} }),
+          body: JSON.stringify({ sourceId: 'openai', modelId: 'm', entry: {} }),
         })
       ).status,
     ).toBe(401);
@@ -423,7 +430,7 @@ describe('webui fine-grained models API', () => {
     const res = await fetch(`${baseUrl}/api/models/providers`, {
       method: 'POST',
       headers: { ...auth, 'Content-Type': 'text/plain' },
-      body: JSON.stringify({ uid: 'openai/m', entry: {} }),
+      body: JSON.stringify({ sourceId: 'openai', modelId: 'm', entry: {} }),
     });
     expect(res.status).toBe(415);
   });

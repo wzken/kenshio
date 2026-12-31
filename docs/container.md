@@ -1,4 +1,4 @@
-# 生产容器、v1→v2 迁移升级与本体 Release 指南
+# 生产容器与本体 Release 指南
 
 ## 1. 镜像形态
 
@@ -136,27 +136,9 @@ dist/release/
 核心升级通过发布新镜像并重建容器完成：`docker compose build bot && docker compose up -d --force-recreate bot`。镜像内不再包含 `core-seed`/A/B 槽位，`boot.mjs` 仅做子进程守护、退出码 `0/42` 与连续崩溃安全模式。
 
 
-## 5. 从 v1 升级到 v2 切流与应急回滚规程
+## 5. 更换部署
 
-> [!IMPORTANT]
-> 由于 Kenshio v2 新增了 `@xyflow/react`、`echarts`、`cytoscape` 改变了 `package-lock.json` 与 `lockHash`，**v1 → v2 首次升级严禁走 A/B ZIP 热更新**，必须按以下步骤执行迁移与全量镜像重建：
-
-1. **停旧 v1 容器**（防止写入竞争导致迁移脏读）：`docker compose down`
-2. **冷备宿主机 `data/` 目录**（务必落在持久化卷，禁止写 `/tmp`）：`cp -a <生产data路径> <备份目录>/kenshio-v1-backup-$(date +%Y%m%d-%H%M%S)`
-3. **使用历史版本离线完成迁移**：当前仓库已移除 v1 一次性迁移工具。需要保留 v1 数据时，在支持迁移的历史版本上按其文档先预演、再迁移，确认输出 `warnings: 0` 且实体关系无悬空边后，再切换当前版本；当前版本不能直接加载 v1 数据库。
-4. **清理已淘汰的旧插件目录（如 `plugins/` 宿主机挂载内残留）**：确保移除了已于 M6 下线的 `memory-iris`、`ext-media`、`ext-meme`、`ext-asr`、`ext-proactive`、`ext-persona.ts`、`ext-learning`、`ext-web-read.ts`、`ext-memory-wiki.ts` 及对应旧页面。
-5. **重建镜像并启动**：
-   ```bash
-   docker compose build --no-cache && docker compose up -d
-   ```
-   检查启动日志确认 18 个业务插件全部 `running`、`0 failed`，打开主控制台验证 `CognitiveView`（Space/WM/Flow）与 `MediaVaultView`。
-6. **应急秒级回滚预案**：若发现线上异常，停机并恢复冷备目录后切回旧 v1 镜像 Tag 重启即可：
-   ```bash
-   docker compose down
-   mv <生产data路径> <生产data路径>.v2-aborted
-   cp -a <备份目录>/kenshio-v1-backup-<时间戳> <生产data路径>
-   # 切回旧 v1 镜像 Tag 后执行 docker compose up -d
-   ```
+只接受[当前格式](changes/strict-2.4.md)。切换前备份数据和配套镜像，用隔离副本启动验证。禁止两个实例同时挂载可写数据卷。校验不通过就停止发布，保留原卷和原运行版本，不做自动迁移、不重置。备份恢复仅限完全同版，见[维护约定](changes/strict-ops.md)。
 
 ## 6. 健康检查
 

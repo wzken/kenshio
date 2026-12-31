@@ -1,16 +1,18 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { EmbedProfile, ModelTaskRole } from '../../../contracts.ts';
 import { splitModelUid, type RoleRouteConfig } from '../catalog.ts';
-import { validateModelUid } from './sources.ts';
+import { buildProviderView, buildRoleRefIndex } from './providers.ts';
+import { parseRoleChanges, sanitizeRolesForWrite, sanitizeEmbedProfilesForWrite } from './role-schema.ts';
 import {
   MODEL_TASK_ROLES,
   fail,
-  parseParams,
   plain,
+  validateModelUid,
   type Obj,
   type RoleReferenceWarning,
   type RolesSnapshot,
 } from './shared.ts';
-import { loadStore, withSchema, withStoreWrite, writeStoreFiles } from './store.ts';
+import { loadStore, withStoreWrite, writeStoreFiles } from './store.ts';
 
 function collectRoleWarnings(
   roles: Obj,
@@ -77,120 +79,77 @@ export function readRoles(dataDir: string): RolesSnapshot {
   };
 }
 
-function sanitizeRoleUid(raw: unknown, ids: Set<string>, context: string): string {
-  const { uid, endpointId } = validateModelUid(raw, context);
-  if (!ids.has(endpointId)) fail(400, `Invalid ${context}: unknown endpoint "${endpointId}"`);
-  return uid;
-}
-
-export function sanitizeRolesForWrite(
-  raw: unknown,
-  ids: Set<string>,
-): Record<string, RoleRouteConfig> {
-  if (!plain(raw)) fail(400, 'Invalid roles payload: "roles" must be an object');
-  const out: Record<string, RoleRouteConfig> = {};
-  for (const [role, config] of Object.entries(raw)) {
-    if (!(MODEL_TASK_ROLES as readonly string[]).includes(role)) {
-      fail(400, `Invalid roles payload: unknown role "${role}"`);
-    }
-    if (config === undefined || config === null) continue;
-    if (!plain(config)) fail(400, `Invalid roles payload: role "${role}" must be an object`);
-    for (const key of Object.keys(config)) {
-      if (key !== 'primary' && key !== 'fallback' && key !== 'params') {
-        fail(400, `Invalid roles payload: unknown field "${key}" in role "${role}"`);
-      }
-    }
-    const entry: RoleRouteConfig = {};
-    for (const field of ['primary', 'fallback'] as const) {
-      const value = config[field];
-      if (value === undefined || value === null || value === '') continue;
-      if (typeof value !== 'string') {
-        fail(400, `Invalid roles payload: "${role}.${field}" must be a string`);
-      }
-      entry[field] = sanitizeRoleUid(value, ids, `${role}.${field}`);
-    }
-    if (config.params !== undefined) entry.params = parseParams(config.params, 'roles payload');
-    out[role] = entry;
-  }
-  return out;
-}
-
-function sanitizeEmbedProfile(
-  raw: unknown,
-  modality: 'text' | 'vision',
-  ids: Set<string>,
-): EmbedProfile {
-  if (!plain(raw)) {
-    fail(400, `Invalid embedProfiles payload: "${modality}" must be an object`);
-  }
-  const failProfile = (message: string): never =>
-    fail(400, `Invalid embedProfiles.${modality}: ${message}`);
-  const id = typeof raw.id === 'string' ? raw.id.trim() : '';
-  if (!id) failProfile('"id" must be a non-empty string');
-  if (raw.modality !== modality) failProfile(`"modality" must be "${modality}"`);
-  const integer = (key: string, min: number, max: number): number => {
-    const value = raw[key];
-    if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
-      failProfile(`"${key}" must be an integer within ${min}..${max}`);
-    }
-    return value as number;
-  };
-  const dim = integer('dim', 1, 65536);
-  const hotDim = integer('hotDim', 1, dim);
-  const coldDim = integer('coldDim', 1, dim);
-  if (typeof raw.mrl !== 'boolean') failProfile('"mrl" must be a boolean');
-  if (raw.coldType !== 'float' && raw.coldType !== 'int8') {
-    failProfile('"coldType" must be "float" or "int8"');
-  }
-  const queryPrefix = typeof raw.queryPrefix === 'string' ? raw.queryPrefix : '';
-  const docPrefix = typeof raw.docPrefix === 'string' ? raw.docPrefix : '';
-  if (typeof raw.queryPrefix !== 'string' || queryPrefix.length > 4096) {
-    failProfile('"queryPrefix" must be a string (max 4096)');
-  }
-  if (typeof raw.docPrefix !== 'string' || docPrefix.length > 4096) {
-    failProfile('"docPrefix" must be a string (max 4096)');
-  }
-  const maxTokens = integer('maxTokens', 1, 1_000_000);
-  const profile: Obj = {
-    ...raw,
-    id,
-    modality,
-    dim,
-    mrl: raw.mrl,
-    hotDim,
-    coldDim,
-    coldType: raw.coldType,
-    queryPrefix,
-    docPrefix,
-    maxTokens,
-  };
-  const modelUid = raw.modelUid;
-  if (modelUid !== undefined && modelUid !== null && modelUid !== '') {
-    if (typeof modelUid !== 'string') failProfile('"modelUid" must be a string');
-    profile.modelUid = sanitizeRoleUid(modelUid, ids, `embedProfiles.${modality}.modelUid`);
-  } else {
-    delete profile.modelUid;
-  }
-  return profile as unknown as EmbedProfile;
-}
-
-function sanitizeEmbedProfilesForWrite(
-  raw: unknown,
-  ids: Set<string>,
-): Record<string, EmbedProfile> {
-  if (!plain(raw)) fail(400, 'Invalid roles payload: "embedProfiles" must be an object');
-  const out: Record<string, EmbedProfile> = {};
-  for (const [modality, profile] of Object.entries(raw)) {
-    if (modality !== 'text' && modality !== 'vision') {
-      fail(400, `Invalid embedProfiles payload: unknown profile "${modality}"`);
-    }
-    out[modality] = sanitizeEmbedProfile(profile, modality, ids);
-  }
-  return out;
-}
-
 export interface WriteRolesResult extends RolesSnapshot {
   ok: true;
+}
+
+export async function patchChatPrimary(dataDir: string, payload: unknown): Promise<WriteRolesResult> {
+  if (!plain(payload) || Object.keys(payload).some((key) => key !== 'primary' && key !== 'expectedPrimary')) {
+    fail(400, 'Invalid chat route payload: expected primary and expectedPrimary');
+  }
+  const { uid: primary, endpointId } = validateModelUid(payload.primary, 'primary');
+  const expected = payload.expectedPrimary === null
+    ? null : validateModelUid(payload.expectedPrimary, 'expectedPrimary').uid;
+  return withStoreWrite(dataDir, () => {
+    const store = loadStore(dataDir);
+    const current = plain(store.roles.chat) ? store.roles.chat : {};
+    const previous = typeof current.primary === 'string' ? current.primary.trim() || null : null;
+    if (previous !== expected) fail(409, 'Chat primary changed; refresh before switching models');
+
+    const entry = store.catalog[primary];
+    if (!entry) fail(404, 'Chat model not found');
+    const provider = buildProviderView(
+      primary, entry, store.sourceById.get(endpointId), store.overrides[primary], buildRoleRefIndex(store.roles),
+    );
+    const { embedding, decision } = provider.effectiveCapabilities;
+    if (provider.orphan || !provider.effectiveEnabled || provider.protocol === 'builtin' || embedding || decision) {
+      fail(400, 'Expected an enabled chat model with an active source');
+    }
+
+    const chat: Obj = { ...current, primary };
+    if (typeof chat.fallback === 'string' && chat.fallback.trim() === primary) delete chat.fallback;
+    const roles = { ...store.roles, chat };
+    writeStoreFiles(dataDir, [{ name: 'endpoints.json', value: { ...store.endpoints, roles } }]);
+    return { ok: true, ...readRoles(dataDir) };
+  });
+}
+
+export async function patchRoles(dataDir: string, payload: unknown): Promise<WriteRolesResult> {
+  const changes = parseRoleChanges(payload);
+  return withStoreWrite(dataDir, () => {
+    const store = loadStore(dataDir);
+    for (const { role, expected } of changes) {
+      if (!isDeepStrictEqual(store.roles[role] ?? null, expected)) {
+        fail(409, `Route "${role}" changed; refresh before saving`, { role });
+      }
+    }
+    const roles = { ...store.roles };
+    const refs = buildRoleRefIndex(roles);
+    for (const { role, next } of changes) {
+      if (next === null) {
+        delete roles[role];
+        continue;
+      }
+      for (const field of ['primary', 'fallback'] as const) {
+        const uid = next[field];
+        if (!uid) continue;
+        const entry = store.catalog[uid];
+        if (!entry) fail(404, `Model not found for ${role}.${field}`);
+        const provider = buildProviderView(
+          uid, entry, store.sourceById.get(entry.endpointId as string), store.overrides[uid], refs,
+        );
+        const { protocol, effectiveCapabilities: caps } = provider;
+        if (provider.orphan || !provider.effectiveEnabled || protocol === 'builtin' || caps.embedding
+            || (caps.decision && (role !== 'judge' || (protocol !== 'openai' && protocol !== 'gemini')))
+            || (role === 'vision' && !caps.vision) || (role === 'asr' && protocol !== 'openai')) {
+          fail(400, `Expected an enabled, compatible model with an active source for ${role}.${field}`);
+        }
+      }
+      roles[role] = next;
+    }
+    writeStoreFiles(dataDir, [{ name: 'endpoints.json', value: { ...store.endpoints, roles } }]);
+    return { ok: true, ...readRoles(dataDir) };
+  });
 }
 
 export async function writeRoles(
@@ -216,7 +175,7 @@ export async function writeRoles(
     writeStoreFiles(dataDir, [
       {
         name: 'endpoints.json',
-        value: withSchema({ ...store.endpoints, roles, embedProfiles }),
+        value: { ...store.endpoints, roles, embedProfiles },
       },
     ]);
     return { ok: true, ...readRoles(dataDir) };

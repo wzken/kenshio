@@ -1,8 +1,10 @@
-import crypto from 'node:crypto';
+import { definePlugin } from '#kenshio/sdk';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   Context,
+  scopeKeyOfEvent,
+  workspaceDirOf,
   isToolSpillPath,
   resolveToolSpill,
   pluginLogger,
@@ -13,6 +15,7 @@ import {
   type ReplyContent,
   type UnifiedMessageEvent,
   type WebuiService,
+  type WebuiResponse,
 } from '#kenshio/sdk';
 
 /**
@@ -28,14 +31,14 @@ import {
  *   只在用户话术命中 `triggers` 时按需暴露给模型。
  */
 
-export const name = 'ext-workspace';
-
-export const inject = { required: ['pipeline'], optional: ['storage', 'webui'] };
+export const { name, inject, apply, packageId } = definePlugin('ext-workspace', { required: ['pipeline'], optional: ['storage', 'webui'] }, setup);
 
 export const schema: PluginConfigSchema = {
   title: '会话工作区（沙箱文件）',
   fields: {
     enabled: { type: 'boolean', label: '启用工作区工具', default: true },
+    studioScopes: { type: 'string[]', label: '允许控制台只读访问的完整会话键', default: [], help: '如 qq:group:1001，逐条精确授权，不支持通配符；空列表拒绝全部。' },
+    retentionDays: { type: 'number', label: '未访问或修改的文件保留天数（1–365）', default: 7 },
     maxFileKb: { type: 'number', label: '单文件上限（KB）', default: 2048 },
     maxTotalMb: { type: 'number', label: '每会话工作区上限（MB）', default: 100 },
     maxFiles: { type: 'number', label: '每会话文件数上限', default: 200 },
@@ -48,7 +51,6 @@ export const schema: PluginConfigSchema = {
 };
 
 const WORKSPACE_DIR = 'workspaces';
-const SCOPE_HASH_CHARS = 16;
 const MAX_REL_PATH_CHARS = 200;
 const MAX_SEGMENT_CHARS = 64;
 const MAX_NAME_CHARS = 128;
@@ -59,7 +61,7 @@ const INBOX_MAX_FILE_BYTES = 20 * 1024 * 1024;
 const INBOX_MAX_FILES_PER_MESSAGE = 8;
 const INBOX_ALLOWED_EXT = new Set(['.csv', '.xlsx', '.pdf', '.txt', '.md', '.json', '.html']);
 const WORKSPACE_GC_INTERVAL_MS = 6 * 60 * 60_000;
-const WORKSPACE_GC_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+const DAY_MS = 86_400_000;
 const ARTIFACT_MAX_BYTES = 20 * 1024 * 1024;
 const ARTIFACT_HEADER_BYTES = 32;
 
@@ -163,30 +165,7 @@ export function resolveLimits(config: Record<string, unknown> = {}): WorkspaceLi
   };
 }
 
-/** `scopeKey` → 工作区目录名（不可逆哈希，跨会话物理隔离）。 */
-export function scopeHashOf(scopeKey: string): string {
-  return crypto.createHash('sha256').update(String(scopeKey)).digest('hex').slice(0, SCOPE_HASH_CHARS);
-}
-
-export function workspaceDirOf(dataDir: string, scopeKey: string): string {
-  return path.join(path.resolve(dataDir), WORKSPACE_DIR, scopeHashOf(scopeKey));
-}
-
-/**
- * 与内核 `scopeKeyOf()` 对齐的插件侧推导（业务插件禁止深引 `src/engine/**`）。
- * 规则：显式 `event.scopeKey` > 三段式 `sessionId` > `<network>:<chatType>:<target>`。
- */
-export function scopeKeyOfEvent(event: UnifiedMessageEvent): string {
-  if (event.scopeKey) return String(event.scopeKey);
-  const parts = String(event.sessionId ?? '').split(':');
-  if (parts.length >= 3) return parts.join(':');
-  const network = event.platform === 'webchat' || event.platform === 'web' ? 'web' : 'qq';
-  const chatType = event.chatType === 'private' ? 'private' : 'group';
-  const sessionId = String(event.sessionId ?? '');
-  const tail = sessionId.slice(sessionId.lastIndexOf(':') + 1);
-  const target = chatType === 'group' ? (event.groupId ?? tail) : (tail || event.senderId);
-  return `${network}:${chatType}:${target || 'unknown'}`;
-}
+export { scopeHashOf, scopeKeyOfEvent, workspaceDirOf } from '#kenshio/sdk';
 
 /** 归一化工作区相对路径；非法（绝对路径/`..`/反斜杠/NUL/隐藏段/超深）返回 null。 */
 export function normalizeWorkspacePath(raw: unknown, maxDepth = 6): string | null {
@@ -237,7 +216,7 @@ export function resolveWorkspacePath(
     } catch {
       break; // 尚未创建：后续由 mkdir 创建，最终写前还会再做 realpath 校验
     }
-    if (stat.isSymbolicLink()) return { ok: false, error: '拒绝通过符号链接访问工作区路径' };
+    if (stat.isSymbolicLink() || (stat.isFile() && stat.nlink !== 1)) return { ok: false, error: '拒绝通过符号链接或硬链接访问工作区路径' };
     if (index < segments.length - 1 && !stat.isDirectory()) {
       return { ok: false, error: '路径中的父级不是目录' };
     }
@@ -556,7 +535,58 @@ function isAdminEvent(ctx: Context, event: UnifiedMessageEvent): boolean {
   }
 }
 
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function studioListing(root: string, limits: WorkspaceLimits) {
+  const usage = { files: 0, bytes: 0 };
+  const files: Array<{ path: string; bytes: number; modified: number; text: boolean }> = [];
+  let visited = 0;
+  const walk = (dir: string, prefix: string, depth: number): void => {
+    if (depth > 32 || fs.realpathSync(dir) !== dir) throw new Error('目录不可用');
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (++visited > 30_000) throw new Error('目录过大');
+      const full = path.join(dir, entry.name);
+      const relative = prefix + entry.name;
+      const stat = fs.lstatSync(full);
+      if (stat.isDirectory()) walk(full, `${relative}/`, depth + 1);
+      if (!stat.isFile()) continue;
+      usage.files++;
+      usage.bytes += stat.size;
+      if (stat.nlink !== 1 || normalizeWorkspacePath(relative, limits.maxDepth) !== relative || files.length >= 2000) continue;
+      const ext = path.extname(relative).toLowerCase();
+      files.push({ path: relative, bytes: stat.size, modified: stat.mtimeMs, text: CODE_EXT.has(ext) || TEXT_MIME_BY_EXT.has(ext) });
+    }
+  };
+  if (fs.existsSync(root)) walk(root, '', 1);
+  return { files, usage };
+}
+
+function studioFile(root: string, raw: unknown, limits: WorkspaceLimits, preview: boolean) {
+  const target = resolveWorkspacePath(root, raw, limits);
+  if (!target.ok || target.relPath !== raw) throw new Error('路径不可用');
+  const ext = path.extname(target.relPath).toLowerCase();
+  if (preview && !CODE_EXT.has(ext) && !TEXT_MIME_BY_EXT.has(ext)) throw new Error('不支持预览');
+  const before = fs.lstatSync(target.absPath);
+  if (!before.isFile() || before.nlink !== 1 || fs.realpathSync(target.absPath) !== target.absPath) throw new Error('文件不可用');
+  const fd = fs.openSync(target.absPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== before.dev || stat.ino !== before.ino ||
+        stat.size > limits.maxFileBytes || fs.realpathSync(target.absPath) !== target.absPath) throw new Error('文件不可用');
+    const data = Buffer.alloc(preview ? Math.min(65536, stat.size) : stat.size);
+    let offset = 0;
+    while (offset < data.length) {
+      const count = fs.readSync(fd, data, offset, data.length - offset, offset);
+      if (!count) throw new Error('文件已变化');
+      offset += count;
+    }
+    if (!preview) return data;
+    const truncated = data.length < stat.size;
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(data, { stream: truncated });
+    if (text.includes('\0')) throw new Error('非文本');
+    return { text, truncated };
+  } finally { fs.closeSync(fd); }
+}
+
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const log = pluginLogger(ctx, name);
   const dataDir =
     typeof config.__dataDir === 'string'
@@ -565,6 +595,8 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
   const limits = resolveLimits(config);
   const enabled = config.enabled !== false;
   const permissions = resolveWorkspacePermissions(config);
+  const days = config.retentionDays;
+  const retentionDays = typeof days === 'number' && Number.isInteger(days) && days >= 1 && days <= 365 ? days : 7;
 
   const dirFor = (event: UnifiedMessageEvent): string => workspaceDirOf(dataDir, scopeKeyOfEvent(event));
   const deniedFor = (event: UnifiedMessageEvent): string | undefined => {
@@ -576,10 +608,42 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
 
   const webui = ctx.get('webui') as WebuiService | undefined;
   if (webui) {
+    webui.registerPage?.({ pluginName: name, title: '会话工作区', view: 'workspace' });
+    const studioEnabled = config.enabled === undefined || config.enabled === true;
+    const scopes = new Set(studioEnabled && Array.isArray(config.studioScopes) ? config.studioScopes.filter((key): key is string => {
+      if (typeof key !== 'string' || key.length > 512 || /[\u0000-\u001f\u007f]/.test(key) || !/^[^\s:*]+:(group|private):[^\s:*]+(?::[^\s:*]+)*$/u.test(key)) return false;
+      const allowed = key.split(':')[1] === 'private' ? config.allowAdminPrivate : config.allowAdminGroup;
+      return allowed === undefined || allowed === true;
+    }) : []);
+    const json = (res: WebuiResponse, status: number, value: unknown) => {
+      if (!res.writeHead) return value;
+      res.writeHead(status, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' });
+      res.end?.(JSON.stringify(value));
+    };
+    webui.registerRoute(name, 'POST', '/browse', (req, res) => {
+      const { scope, action, path: relative } = req.body ?? {};
+      if (webui.isAuthDisabled() !== false) return json(res, 403, { error: '需要控制台登录' });
+      if (action === 'scopes') return json(res, 200, { scopes: [...scopes], limits, retentionDays, enabled: studioEnabled });
+      if (typeof scope !== 'string' || !scopes.has(scope)) return json(res, 403, { error: '会话未授权' });
+      try {
+        const root = workspaceDirOf(fs.realpathSync(dataDir), scope);
+        for (const dir of [path.dirname(root), root]) {
+          const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+          if (stat && (!stat.isDirectory() || fs.realpathSync(dir) !== dir)) throw new Error('目录不可用');
+        }
+        if (action === 'list') return json(res, 200, studioListing(root, limits));
+        if ((action !== 'preview' && action !== 'download') || typeof relative !== 'string') return json(res, 400, { error: '请求无效' });
+        const result = studioFile(root, relative, limits, action === 'preview');
+        if (!Buffer.isBuffer(result)) return json(res, 200, result);
+        res.writeHead?.(200, { 'Cache-Control': 'no-store', 'Content-Type': 'application/octet-stream', 'X-Content-Type-Options': 'nosniff', 'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(path.basename(relative))}` });
+        res.end?.(result);
+      } catch { return json(res, 404, { error: '文件不可用、格式不支持或超过上限' }); }
+    }, { maxBodyBytes: 4096 });
     webui.registerRoute(name, 'GET', '/policy', () => ({
       ok: true,
       enabled,
       isolation: 'scopeKey',
+      retentionDays,
       limits,
       policy: {
         admin: { group: permissions.admin.group, private: permissions.admin.private },
@@ -846,10 +910,12 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     event.text = `${event.text}${note}`.slice(0, 12_000);
   });
 
-  // 轻量 GC：每 6 小时清理 7 天未访问/修改的工作区文件与空目录；删除动作由 storage 核心服务执行。
+  // 清理仍由 storage 统一执行，不提供手动删除接口。
   const gcTimer = setInterval(() => {
     try {
-      const removed = ctx.get('storage')?.pruneWorkspaces(WORKSPACE_GC_MAX_AGE_MS) ?? 0;
+      const parent = path.join(dataDir, WORKSPACE_DIR);
+      if (fs.lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink()) return;
+      const removed = ctx.get('storage')?.pruneWorkspaces(retentionDays * DAY_MS) ?? 0;
       if (removed > 0) log.info?.(`工作区 GC 清理 ${removed} 个过期文件`);
     } catch (err) {
       log.warn?.(`工作区 GC 失败：${errorMessage(err)}`);

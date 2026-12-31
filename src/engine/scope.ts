@@ -24,12 +24,22 @@ export function networkOfPlatform(platform: string | undefined): string {
   const name = normalized.toLowerCase();
   if (name === 'webchat') return 'web';
   if (name === 'onebot') return 'qq';
+  if (/^onebot-[a-z][a-z0-9_]{0,23}$/.test(name)) return `qq-${name.slice('onebot-'.length)}`;
   if (name === 'tg') return 'telegram';
   return name;
 }
 
+/** 内置适配器只在挂载时确定路由；策略热更新不得改变已注册的身份。 */
+export function botInstanceRoute(protocol: 'onebot' | 'telegram', instanceId?: string) {
+  if (instanceId !== undefined && (typeof instanceId !== 'string' || !/^[a-z][a-z0-9_]{0,23}$/.test(instanceId))) {
+    throw new Error('Invalid bot instanceId');
+  }
+  const adapterId = instanceId === undefined ? protocol : `${protocol}-${instanceId}`;
+  return { adapterId, network: networkOfPlatform(adapterId) } as const;
+}
+
 function tailAfterColon(sessionId: string): string | undefined {
-  const idx = sessionId.lastIndexOf(':');
+  const idx = /^(?:group|private):/.test(sessionId) ? sessionId.indexOf(':') : sessionId.lastIndexOf(':');
   return idx >= 0 && idx < sessionId.length - 1 ? sessionId.slice(idx + 1) : undefined;
 }
 
@@ -55,7 +65,7 @@ function chatTypeOf(event: UnifiedMessageEvent): ChatType {
 
 export function scopeKeyOf(event: UnifiedMessageEvent): ScopeKey {
   if (event.scopeKey) return event.scopeKey;
-  const fromSession = scopeFromSessionId(event.sessionId, event.platform);
+  const fromSession = /^(?:group|private):/.test(event.sessionId) ? undefined : scopeFromSessionId(event.sessionId, event.platform);
   if (fromSession) return fromSession;
   const network = networkOfPlatform(event.platform);
   const chatType = chatTypeOf(event);
@@ -86,6 +96,7 @@ export function visibilityOfChat(chatType: ChatType): Visibility {
 
 /** 会话键（`group:<gid>`）——只给仍以 sessionId 为键的插件/历史使用。 */
 export function sessionIdOfScope(scopeKey: ScopeKey): string {
+  if (/^(?:qq|telegram)-[a-z][a-z0-9_]{0,23}:/.test(scopeKey)) return scopeKey;
   const parts = String(scopeKey).split(':');
   return parts.length >= 3 ? `${parts[1]}:${parts.slice(2).join(':')}` : String(scopeKey);
 }
@@ -113,6 +124,9 @@ export function impulseFromEvent(event: UnifiedMessageEvent, now = Date.now()): 
     ...(event.quoted ? { quoted: event.quoted } : {}),
     receivedAt: now,
     ...(event.skipMemory === true ? { skipMemory: true } : {}),
-    meta: { origin: event.synthetic !== true || event.humanInput === true ? 'inbound' : 'synthetic' },
+    meta: {
+      origin: event.synthetic !== true || event.humanInput === true ? 'inbound' : 'synthetic',
+      ...(event.replyToId ? { replyToMessageId: event.replyToId } : {}),
+    },
   };
 }

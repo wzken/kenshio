@@ -461,6 +461,9 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
               data: { app_name: 'NapCat.Onebot', app_version: '4.1.0', protocol_version: '11' },
             }),
           );
+        } else if (msg.action === 'can_send_image' || msg.action === 'can_send_record') {
+          const wording = msg.action === 'can_send_image' ? 'NERONET_ACTION_DISABLED' : 'NERONET_ACTION_NOT_SUPPORTED';
+          clientWs.send(JSON.stringify({ status: 'failed', retcode: 1404, wording, echo: msg.echo }));
         } else if (msg.action === 'fetch_ptt_text') {
           clientWs.send(JSON.stringify({ status: 'ok', retcode: 0, echo: msg.echo, data: { result: { ptt_text: '  语音转写  ' } } }));
         } else if (msg.action === 'get_group_info') {
@@ -529,6 +532,8 @@ describe('adapter-onebot normalization & reverse WS bridge', () => {
     // callRawAction bridges arbitrary OneBot API via echo correlation
     const banRes = await ctx.platform.callRawAction('onebot', 'get_friend_list', {});
     expect(banRes).toEqual({ ok: true, echoed: 'get_friend_list' });
+    await expect(ctx.platform.callRawAction('onebot', 'can_send_image', {})).rejects.toMatchObject({ code: 'ACTION_DISABLED' });
+    await expect(ctx.platform.callRawAction('onebot', 'can_send_record', {})).rejects.toMatchObject({ code: 'ACTION_UNSUPPORTED' });
 
     // Notice event propagates to bot/platform-event
     const noticePromise = new Promise<PlatformNoticeEvent>((resolve) => {

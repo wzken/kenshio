@@ -128,6 +128,18 @@ describe('architecture conformance (ARCHITECTURE.md §2.1 / AGENTS.md §1.2)', (
         if (ts.isVariableStatement(stmt)) {
           for (const decl of stmt.declarationList.declarations) {
             if (ts.isIdentifier(decl.name)) exported.add(decl.name.text);
+            if (ts.isObjectBindingPattern(decl.name)) {
+              for (const binding of decl.name.elements) {
+                if (ts.isIdentifier(binding.name)) exported.add(binding.name.text);
+              }
+              const call = decl.initializer;
+              if (call && ts.isCallExpression(call) && call.expression.getText(sf) === 'definePlugin') {
+                const [declaredId] = call.arguments;
+                if (!declaredId || !ts.isStringLiteral(declaredId) || declaredId.text !== id) {
+                  violations.push(`plugins/${file} 声明的模块 ID 必须与安装路径一致`);
+                }
+              }
+            }
           }
         }
       }

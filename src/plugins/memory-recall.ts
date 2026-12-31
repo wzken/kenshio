@@ -23,7 +23,7 @@ export interface MemoryRecallConfig {
 const MAX_RERANK_CANDIDATES = 20;
 const MAX_RERANK_TEXT = 800;
 
-export function installMemoryRecall(ctx: Context, config: MemoryRecallConfig = {}): void {
+export function installMemoryRecall(ctx: Context, config: MemoryRecallConfig, learning: boolean): void {
   const db = ctx.storage.db;
   const log = pluginLogger(ctx, 'memory-system');
   const controller = new AbortController();
@@ -45,9 +45,13 @@ export function installMemoryRecall(ctx: Context, config: MemoryRecallConfig = {
   const rerank = config.rerankEnabled === true && rerankConfig.baseUrl && rerankConfig.apiKey
     ? createReranker(rerankConfig, { timeoutMs: 2000, log, label: '记忆' })
     : undefined;
-  const access = startAccessLifecycle({ db, log });
+  const access = learning ? startAccessLifecycle({ db, log }) : undefined;
+  ctx.effect(() => () => {
+    controller.abort(new Error('memory-system unloaded'));
+    access?.stop();
+  });
   const recall: RecallService = {
-    recordAutoAccess: access.record,
+    ...(access ? { recordAutoAccess: access.record } : {}),
     recall(query) {
       controller.signal.throwIfAborted();
       return recallCurrentIndex(query);
@@ -106,7 +110,7 @@ export function installMemoryRecall(ctx: Context, config: MemoryRecallConfig = {
     return profile && { dimension: profile.hotDim, modelId: profile.modelUid ?? '' };
   }
   try {
-    const target = getTarget();
+    const target = learning ? getTarget() : undefined;
     if (target) {
       const status = ensureVectorIndex({ db, ...target });
       if (!status.available) log.warn('向量索引降级', { reason: status.reason });
@@ -114,7 +118,7 @@ export function installMemoryRecall(ctx: Context, config: MemoryRecallConfig = {
   } catch (error) {
     log.warn('初始化向量索引失败，召回使用本地文本和关系通道', error);
   }
-  const backfill = startEmbeddingBackfill({
+  const backfill = learning ? startEmbeddingBackfill({
     db,
     signal: controller.signal,
     getTarget,
@@ -129,15 +133,18 @@ export function installMemoryRecall(ctx: Context, config: MemoryRecallConfig = {
     },
     intervalMs: config.backfillIntervalMs,
     log,
-  });
-  ctx.provide('embeddingBackfill', backfill);
+  }) : undefined;
+  if (backfill) {
+    ctx.effect(() => () => backfill.stop());
+    ctx.provide('embeddingBackfill', backfill);
+  }
   const tools = createBuiltinToolRegistry({
     db,
     privacy: ctx.cognitive.privacy,
     personas: ctx.cognitive.personas,
     recall,
     toolNames: ['memory_recall', 'memory_evidence'],
-    onMemoryAccess: access.record,
+    onMemoryAccess: access?.record,
     auth: ctx.get('auth'),
     approval: ctx.get('approval'),
   });
@@ -155,9 +162,4 @@ export function installMemoryRecall(ctx: Context, config: MemoryRecallConfig = {
     });
   }
   registerMemoryRecallCommand(ctx);
-  ctx.effect(() => async () => {
-    controller.abort(new Error('memory-system unloaded'));
-    access.stop();
-    await backfill.stop();
-  });
 }

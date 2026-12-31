@@ -44,13 +44,11 @@ import type { ProviderSourceView, ProviderView } from './types';
 
 type Toast = (text: string, type?: 'info' | 'error' | 'success') => void;
 
-type CatalogEntryWithManual = ModelCatalogEntry & { manual?: boolean };
-
 interface CatalogRow {
   uid: string;
   endpointId: string;
   modelId: string;
-  entry: CatalogEntryWithManual;
+  entry: ModelCatalogEntry;
   provider?: ProviderView;
 }
 
@@ -126,14 +124,9 @@ export function ModelCatalogPanel({
   }, [providers]);
 
   const rows = React.useMemo<CatalogRow[]>(() => {
-    const catalog = modelsData.catalog ?? {};
-    return Object.entries(catalog)
-      .filter(([, entry]) => Boolean(entry))
-      .map(([key, raw]) => {
-        const entry = raw as CatalogEntryWithManual;
-        const uid = entry.uid || key;
-        const endpointId = entry.endpointId || uid.split('/')[0] || 'unknown';
-        const modelId = entry.modelId || uid.split('/').slice(1).join('/') || key;
+    return Object.values(modelsData.catalog)
+      .map((entry) => {
+        const { uid, endpointId, modelId } = entry;
         return { uid, endpointId, modelId, entry, provider: providerByUid.get(uid) };
       })
       .sort((left, right) => left.uid.localeCompare(right.uid));
@@ -227,6 +220,7 @@ export function ModelCatalogPanel({
   };
 
   const resetOverride = (uid: string) => {
+    if (dirtyUidsRef.current.has(uid) && !window.confirm('重置此模型的未保存修改？')) return;
     dirtyUidsRef.current.add(uid);
     setOverridesDraft((prev) => {
       const next = { ...prev };
@@ -280,7 +274,7 @@ export function ModelCatalogPanel({
   const providerOf = (row: CatalogRow): ProviderView | undefined => row.provider;
 
   return (
-    <div className="space-y-4">
+    <fieldset disabled={saving} data-config-dirty={dirty || saving} className="min-w-0 space-y-4">
       {conflictUids.length > 0 && (
         <div className="flex flex-col gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[13px] text-amber-800 sm:flex-row sm:items-center sm:justify-between dark:border-amber-900/70 dark:bg-amber-950/40 dark:text-amber-200">
           <span className="flex items-start gap-1.5 leading-relaxed">
@@ -332,6 +326,7 @@ export function ModelCatalogPanel({
                   variant="ghost"
                   size="xs"
                   onClick={() => {
+                    if (!window.confirm('撤销模型目录的全部未保存修改？')) return;
                     setOverridesDraft(cloneOverrides(modelsData.overrides));
                     setDirty(false);
                     dirtyUidsRef.current = new Set();
@@ -405,7 +400,7 @@ export function ModelCatalogPanel({
           {filteredRows.map((row) => {
             const override = overridesDraft[row.uid];
             const provider = providerOf(row);
-            const enabled = provider ? provider.enable : override?.enabled !== false;
+            const enabled = provider ? provider.enabled : override?.enabled !== false;
             const hasOverride = hasOverrideEntry(override);
             const mergedQuirks: ModelQuirks = { ...(row.entry.quirks ?? {}), ...(override?.quirks ?? {}) };
             const activeQuirks = QUIRK_METAS.filter((quirk) => Boolean(mergedQuirks[quirk.key]));
@@ -697,7 +692,7 @@ export function ModelCatalogPanel({
           })}
         </div>
       )}
-    </div>
+    </fieldset>
   );
 }
 

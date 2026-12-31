@@ -1,3 +1,4 @@
+import { personaHarness } from './persona-harness.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,13 +10,9 @@ import {
   type ChatResult,
   type LlmService,
   type WebuiRequest,
-  type WebuiResponse,
 } from '../../src/contracts.ts';
-import * as pipelinePlugin from '../../src/engine/pipeline.ts';
 import * as learnPlugin from '../../plugins/ext-persona-learn/index.ts';
 import * as evolvePlugin from '../../plugins/ext-persona-evolve/index.ts';
-import { createPersonaStore } from '../../src/ledger/personas.ts';
-import { openLedgerDb } from '../ledger/ledger-test-utils.ts';
 
 class StubLlm extends Service implements LlmService {
   calls = 0;
@@ -41,50 +38,36 @@ class StubLlm extends Service implements LlmService {
 }
 
 describe('v2.1.2 persona center integration', () => {
-  const cleanups: Array<() => void> = [];
-  afterEach(() => { vi.restoreAllMocks(); while (cleanups.length) cleanups.pop()!(); });
+  const cleanups: Array<() => void | Promise<void>> = [];
+  afterEach(async () => { vi.restoreAllMocks(); while (cleanups.length) await cleanups.pop()!(); });
 
   async function setupPersonaRoutes() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-persona-api-'));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const db = openLedgerDb();
-    cleanups.push(() => db.close());
-    const personas = createPersonaStore(db);
-    const ctx = new Context();
-    await ctx.plugin(pipelinePlugin, {});
-    ctx.provide('cognitive', { personas } as never);
-    const routes = new Map<string, (req: WebuiRequest, res?: WebuiResponse) => unknown>();
-    ctx.provide('webui', {
-      registerPage() { return () => {}; },
-      registerRoute(_plugin: string, method: string, sub: string, handler: (req: WebuiRequest, res?: WebuiResponse) => unknown) {
-        routes.set(`${method} ${sub}`, handler);
-        return () => {};
-      },
-    } as never);
-    await ctx.plugin(evolvePlugin, { __dataDir: dir });
-    cleanups.push(() => { void ctx.root.fiber.dispose(); });
-    return { ctx, personas, routes };
+    const { ctx, personas, request } = await personaHarness(dir, cleanups);
+    const save = async (req: WebuiRequest) => (await request('POST /api/cognitive/personas', req)).body;
+    const list = async () => (await request('GET /api/cognitive/personas')).body;
+    return { ctx, personas, save, list };
   }
 
   it('persists and returns persona settings, preserving omitted settings and revision conflicts', async () => {
-    const { personas, routes } = await setupPersonaRoutes();
-    const save = routes.get('POST /personas')!;
+    const { personas, save, list } = await setupPersonaRoutes();
     expect(await save({ body: {
       id: 'settings', name: '设置', body: '人格正文', toolMode: 'selected',
       selectedTools: [' memory_recall ', 'memory_recall', '', ' mcp_demo_search '],
       errorReply: ' 暂时无法回复 ',
       beginDialogs: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '欢迎' }],
-    } }, {})).toMatchObject({ ok: true });
+    } })).toMatchObject({ ok: true });
     const created = personas.get('settings')!;
     expect(created).toMatchObject({ toolMode: 'selected', selectedTools: ['memory_recall', 'mcp_demo_search'], errorReply: '暂时无法回复', beginDialogs: [{ role: 'user', content: '你好' }, { role: 'assistant', content: '欢迎' }] });
-    expect(await routes.get('GET /personas')!({ query: {} }, {})).toMatchObject({ ok: true, personas: [created], toolSources: expect.any(Array) });
-    expect(await save({ body: { id: created.id, name: '改名', body: '新正文', expectedRevision: created.revision } }, {})).toMatchObject({ ok: true });
+    expect(await list()).toMatchObject({ ok: true, personas: expect.arrayContaining([created, expect.objectContaining({ id: 'kenshio' })]), toolSources: expect.any(Array) });
+    expect(await save({ body: { id: created.id, name: '改名', body: '新正文', expectedRevision: created.revision } })).toMatchObject({ ok: true });
     expect(personas.get(created.id)).toMatchObject({ toolMode: created.toolMode, selectedTools: created.selectedTools, errorReply: created.errorReply, beginDialogs: created.beginDialogs });
-    expect(await save({ body: { id: created.id, name: '冲突', body: '冲突正文', toolMode: 'none', expectedRevision: created.revision } }, {})).toMatchObject({ ok: false });
+    expect(await save({ body: { id: created.id, name: '冲突', body: '冲突正文', toolMode: 'none', expectedRevision: created.revision } })).toMatchObject({ ok: false });
     expect(personas.get(created.id)?.toolMode).toBe('selected');
-    expect(await save({ body: { id: created.id, name: '清空', body: '新正文', toolMode: 'none', selectedTools: [], errorReply: ' ', beginDialogs: [] } }, {})).toMatchObject({ ok: true });
+    expect(await save({ body: { id: created.id, name: '清空', body: '新正文', toolMode: 'none', selectedTools: [], errorReply: ' ', beginDialogs: [] } })).toMatchObject({ ok: true });
     expect(personas.get(created.id)).toMatchObject({ toolMode: 'none', selectedTools: [], errorReply: '', beginDialogs: [] });
-    expect(await save({ body: { id: 'defaults', name: '默认', body: '正文' } }, {})).toMatchObject({ ok: true, persona: { toolMode: 'all', selectedTools: [], errorReply: '', beginDialogs: [] } });
+    expect(await save({ body: { id: 'defaults', name: '默认', body: '正文' } })).toMatchObject({ ok: true, persona: { toolMode: 'all', selectedTools: [], errorReply: '', beginDialogs: [] } });
   });
 
   it.each([
@@ -97,14 +80,14 @@ describe('v2.1.2 persona center integration', () => {
     { beginDialogs: [{ role: 'assistant', content: 1 }] },
     { beginDialogs: [{ content: '缺少角色' }] },
   ])('rejects invalid persona settings %j before changing storage', async (settings) => {
-    const { personas, routes } = await setupPersonaRoutes();
+    const { personas, save } = await setupPersonaRoutes();
     const original = personas.create({ id: 'invalid', name: '原始', body: '原始正文' });
-    expect(await routes.get('POST /personas')!({ body: { id: original.id, name: '修改', body: '新正文', ...settings } }, {})).toMatchObject({ ok: false, error: expect.any(String) });
+    expect(await save({ body: { id: original.id, name: '修改', body: '新正文', ...settings } })).toMatchObject({ ok: false, error: expect.any(String) });
     expect(personas.get(original.id)).toEqual(original);
   });
 
   it.each([false, true])('groups canonical tools and global availability with plugin metadata=%s', async (withMetadata) => {
-    const { ctx, routes } = await setupPersonaRoutes();
+    const { ctx, list } = await setupPersonaRoutes();
     if (withMetadata) {
       ctx.provide('pluginManager', {
         listDetailed: () => [
@@ -127,7 +110,7 @@ describe('v2.1.2 persona center integration', () => {
       name: tool.name, plugin: tool.plugin, policy: { enabled: tool.enabled },
       spec: { name: 'original', description: `说明 ${tool.name}`, parameters: { type: 'object', properties: {} }, execute: async () => '' },
     })));
-    const response = await routes.get('GET /personas')!({ query: {} }, {}) as {
+    const response = await list() as {
       ok: boolean;
       toolSources: Array<{ id: string; label: string; kind: string; enabled: boolean; tools: Array<{ name: string; description: string; enabled: boolean }> }>;
     };
@@ -146,26 +129,11 @@ describe('v2.1.2 persona center integration', () => {
   it('learn -> pending proposal -> approve updates PersonaStore; reject leaves body intact', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-persona-center-'));
     cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const db = openLedgerDb();
-    cleanups.push(() => db.close());
-    const personas = createPersonaStore(db);
-    personas.create({ id: 'kenshio', name: '栞汐', body: '你是栞汐。' });
-    const ctx = new Context();
-    await ctx.plugin(pipelinePlugin, {});
-    new StubLlm(ctx);
-    ctx.provide('cognitive', { personas } as never);
-    const routes = new Map<string, (req: WebuiRequest, res?: WebuiResponse) => unknown>();
-    const pages: Array<{ title: string; view: string }> = [];
-    ctx.provide('webui', {
-      registerPage(page: { title: string; view: string }) { pages.push(page); return () => {}; },
-      registerRoute(_plugin: string, method: string, sub: string, handler: (req: WebuiRequest, res?: WebuiResponse) => unknown) {
-        routes.set(`${method} ${sub}`, handler);
-        return () => {};
-      },
-    } as never);
+    const { ctx, personas, routes, pages } = await personaHarness(dir, cleanups, {
+      model: child => new StubLlm(child), initial: { id: 'kenshio', name: '栞汐', body: '你是栞汐。' },
+    });
     await ctx.plugin(learnPlugin, { __dataDir: dir, minSamples: 4, maxSamples: 8 });
     await ctx.plugin(evolvePlugin, { __dataDir: dir });
-    cleanups.push(() => { void ctx.root.fiber.dispose(); });
 
     for (let i = 0; i < 8; i += 1) {
       const event = {

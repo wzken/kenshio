@@ -64,12 +64,10 @@ export function writeTextAtomic(filePath: string, text: string): void {
 }
 
 export interface PluginJsonStoreOptions<T> {
-  /** 文件不存在或内容不可用时返回的新值；每次都会重新调用并做深拷贝。 */
+  /** 仅文件不存在时返回的新值；每次都会重新调用并做深拷贝。 */
   defaultValue: () => T;
-  /** 可选的结构校验；失败时退回 `defaultValue()`。 */
+  /** 可选的结构校验；失败时拒绝读写。 */
   validate?: (value: unknown) => boolean;
-  /** 可选迁移；在 JSON 解析后、`validate` 之前执行。 */
-  migrate?: (raw: unknown) => T;
   /** 单测隔离用数据根目录；仅在缺少 `storage` 服务时生效。 */
   dataDir?: string;
 }
@@ -136,7 +134,7 @@ function assertNotSymlink(filePath: string): void {
  *
  * 路径优先使用 `ctx.storage.pluginDataDir(pluginName)`；无 storage 时退回
  * `<dataDir|data>/plugin-data/<pluginName>`。文件名只允许单段安全名称，
- * 写入始终走 `writeJsonAtomic`，损坏文件与校验失败都回落到默认值。
+ * 写入始终走 `writeJsonAtomic`，损坏文件与不符合契约的数据均不覆盖。
  */
 export function createPluginJsonStore<T>(
   ctx: Context,
@@ -152,23 +150,28 @@ export function createPluginJsonStore<T>(
     : path.resolve(options.dataDir ?? 'data', 'plugin-data', safePluginName);
   fs.mkdirSync(baseDir, { recursive: true });
   const filePath = assertScopedPath(baseDir, safeFileName);
-  const cloneDefault = (): T => structuredClone(options.defaultValue());
+  const checked = (value: unknown): T => {
+    if (options.validate && !options.validate(value)) throw new Error(`插件数据格式无效：${safePluginName}/${safeFileName}`);
+    return value as T;
+  };
   const load = (): T => {
+    assertNotSymlink(filePath);
+    let raw: string;
     try {
-      assertNotSymlink(filePath);
-      const raw = fs.readFileSync(filePath, 'utf8');
-      let value: unknown = JSON.parse(raw) as unknown;
-      if (options.migrate) value = options.migrate(value);
-      if (options.validate && !options.validate(value)) return cloneDefault();
-      return value as T;
-    } catch {
-      return cloneDefault();
+      raw = fs.readFileSync(filePath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return checked(structuredClone(options.defaultValue()));
+      throw error;
     }
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { throw new Error(`插件数据 JSON 无效：${safePluginName}/${safeFileName}`); }
+    return checked(parsed);
   };
   const save = (value: T): void => {
     assertNotSymlink(filePath);
     assertScopedPath(baseDir, safeFileName);
-    writeJsonAtomic(filePath, value);
+    load(); // Refuse to overwrite a malformed or externally replaced file.
+    writeJsonAtomic(filePath, checked(value));
   };
 
   return {

@@ -33,21 +33,21 @@ function StringListField({ value, label, onChange }: {
   );
 }
 
-function JsonField({ value, label, onChange }: {
+function JsonField({ value, label, onChange, invalidText, onInvalidText }: {
   value: unknown;
   label: string;
   onChange: (next: unknown) => void;
+  invalidText?: string;
+  onInvalidText: (text?: string) => void;
 }) {
   const formatted = React.useMemo(() => JSON.stringify(value ?? null, null, 2), [value]);
   const [draft, setDraft] = React.useState(formatted);
-  const [error, setError] = React.useState('');
   const lastEmitted = React.useRef<unknown>(value);
 
   React.useEffect(() => {
     if (JSON.stringify(value) === JSON.stringify(lastEmitted.current)) return;
     lastEmitted.current = value;
     setDraft(formatted);
-    setError('');
   }, [formatted, value]);
 
   return (
@@ -56,26 +56,29 @@ function JsonField({ value, label, onChange }: {
         rows={6}
         aria-label={label}
         spellCheck={false}
-        value={draft}
+        aria-invalid={invalidText !== undefined}
+        value={invalidText ?? draft}
         onChange={(event) => {
           const text = event.target.value;
-          setDraft(text);
+          let parsed: unknown;
           try {
-            const parsed: unknown = JSON.parse(text);
-            lastEmitted.current = parsed;
-            setError('');
-            onChange(parsed);
-          } catch (err) {
-            setError(err instanceof Error ? err.message : 'JSON 格式无效');
+            parsed = JSON.parse(text);
+          } catch {
+            onInvalidText(text);
+            return;
           }
+          if (invalidText !== undefined) onInvalidText();
+          setDraft(text);
+          lastEmitted.current = parsed;
+          onChange(parsed);
         }}
         onBlur={() => {
-          if (!error) setDraft(JSON.stringify(lastEmitted.current ?? null, null, 2));
+          if (invalidText === undefined) setDraft(JSON.stringify(lastEmitted.current ?? null, null, 2));
         }}
         className="text-[13px] font-mono"
       />
-      {error
-        ? <p className="text-[12px] text-red-600 dark:text-red-400">JSON 格式无效：{error}</p>
+      {invalidText !== undefined
+        ? <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">JSON 格式无效，请检查引号、括号与逗号。</p>
         : <p className="text-[12px] text-zinc-400">支持对象、数组与标量；只有合法 JSON 才会写入配置。</p>}
     </div>
   );
@@ -87,7 +90,7 @@ function PersonaFieldPicker({ value, onChange }: { value: string; onChange: (nex
 
   React.useEffect(() => {
     let active = true;
-    api<{ personas?: Array<{ id?: string; name?: string }> }>('GET', '/api/ext/ext-persona-evolve/personas')
+    api<{ personas?: Array<{ id?: string; name?: string }> }>('GET', '/api/cognitive/personas')
       .then((res) => {
         if (!active) return;
         const list = Array.isArray(res?.personas)
@@ -260,9 +263,14 @@ export interface SchemaFormProps {
   columns?: 1 | 2;
   /** 配置中心实时搜索：只渲染命中的字段并高亮关键词。 */
   filterTerm?: string;
+  /** 非法文本不得进入可提交的 value；跨分类编辑时由父级保管。 */
+  invalidJsonDrafts?: Record<string, string>;
+  onInvalidJson?: (invalid: boolean, drafts: Record<string, string>) => void;
 }
 
-export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, filterTerm = '' }: SchemaFormProps) {
+export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, filterTerm = '', invalidJsonDrafts, onInvalidJson }: SchemaFormProps) {
+  const [localInvalid, setLocalInvalid] = React.useState<Record<string, string>>({});
+  const invalid = invalidJsonDrafts ?? localInvalid;
   const term = filterTerm.trim().toLowerCase();
   const allEntries = Object.entries(schema.fields || {});
   const entries = term
@@ -383,6 +391,13 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
           <JsonField
             value={val}
             label={field.label}
+            invalidText={Object.hasOwn(invalid, key) ? invalid[key] : undefined}
+            onInvalidText={(text) => {
+              const next = { ...invalid, [key]: text ?? '' };
+              if (text === undefined) delete next[key];
+              if (!invalidJsonDrafts) setLocalInvalid(next);
+              onInvalidJson?.(Object.keys(next).length > 0, next);
+            }}
             onChange={(next) => updateField(key, next)}
           />
         ) : field.type === 'string[]' ? (
@@ -483,7 +498,7 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
   );
 
   return (
-    <div className="space-y-5">
+    <div data-config-dirty={Object.keys(invalid).length > 0} className="space-y-5">
       {entries.length === 0 ? (
         <p className="rounded-xl border border-dashed border-[var(--coss-border-strong)] px-4 py-6 text-center text-[13px] text-[var(--coss-muted)]">
           没有匹配「{filterTerm}」的配置项，换个关键词试试。
@@ -536,4 +551,3 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
     </div>
   );
 }
-

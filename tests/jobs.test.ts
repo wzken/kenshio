@@ -446,7 +446,7 @@ describe('ctx.jobs (long-running task seam)', () => {
     expect(db.prepare('SELECT status FROM effect_outbox').get()).toEqual({ status: 'delivery_unknown' });
   });
 
-  it('bounds historical job delivery rows and expires them even with no new work', async () => {
+  it('does not manage or prune retired job delivery tables', async () => {
     const { db } = await setup({ maxTerminalRecords: 2, terminalRetentionMs: 250 }, (db) => {
       db.exec(`CREATE TABLE job_deliveries (idempotency_key TEXT PRIMARY KEY, status TEXT NOT NULL, updated_at INTEGER NOT NULL)`);
       const insert = db.prepare("INSERT INTO job_deliveries VALUES (?, 'delivered', ?)");
@@ -457,7 +457,8 @@ describe('ctx.jobs (long-running task seam)', () => {
       insert.run('c', now - 1);
     });
     const keys = db.prepare('SELECT idempotency_key FROM job_deliveries ORDER BY idempotency_key').pluck();
-    expect(keys.all()).toEqual(['b', 'c']);
-    await waitFor(() => keys.all().length === 0);
+    expect(keys.all()).toEqual(['a', 'b', 'c', 'old']);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(keys.all()).toEqual(['a', 'b', 'c', 'old']);
   });
 });

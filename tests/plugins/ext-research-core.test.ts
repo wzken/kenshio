@@ -28,6 +28,20 @@ async function makeStorage(): Promise<StorageSqliteService> {
 }
 
 describe('ext-research ledger', () => {
+  it('rejects a log without attempts before creating an index or changing existing rows', async () => {
+    const { db } = await makeStorage();
+    db.exec(`CREATE TABLE ext_research_calls (id INTEGER PRIMARY KEY, ts INTEGER, tool TEXT, service TEXT,
+      ok INTEGER, status TEXT, query TEXT, ms INTEGER, cost REAL, results INTEGER, error TEXT, first_title TEXT, first_url TEXT);
+      INSERT INTO ext_research_calls(id, ts, query) VALUES(7, 1, 'original')`);
+    const snapshot = () => ({
+      schema: db.prepare("SELECT sql FROM sqlite_master WHERE tbl_name='ext_research_calls'").all(),
+      calls: db.prepare('SELECT * FROM ext_research_calls').all(),
+    });
+    const before = snapshot();
+    expect(() => new CallLedger(db)).toThrow(/attempts/);
+    expect(snapshot()).toEqual(before);
+  });
+
   it('records calls, filters them and aggregates usage/costs', async () => {
     const storage = await makeStorage();
     const ledger = new CallLedger(storage.db, 14);
@@ -36,6 +50,7 @@ describe('ext-research ledger', () => {
     ledger.record({ tool: 'web_fetch', service: 'deepseek', status: 'error', query: 'https://x.example.com', ms: 300, cost: 0, error: 'HTTP 404' });
 
     expect(ledger.list({ limit: 10 }).total).toBe(3);
+    expect(new CallLedger(storage.db).list().total).toBe(3);
     expect(ledger.list({ service: 'tavily' }).items).toHaveLength(1);
     expect(ledger.list({ status: 'error' }).items[0]!.error).toContain('404');
     expect(ledger.list({ q: 'AI' }).total).toBe(1);

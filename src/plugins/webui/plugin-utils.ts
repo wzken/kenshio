@@ -22,7 +22,10 @@ export interface ConfigActivationResult {
   requiresRestart: boolean;
   error?: string;
   activationFailed?: boolean;
+  /** Only the runtime instance; independent of the persisted configuration. */
   restored?: boolean;
+  /** All failed entries were restored on disk. Other entries may have succeeded. */
+  diskRestored?: boolean;
 }
 
 export class CoreConfigActivationError extends Error {
@@ -35,30 +38,7 @@ export class CoreConfigActivationError extends Error {
 }
 
 export async function disposePluginFiber(fiber: Context['fiber']): Promise<void> {
-  let cleanupError: Error | undefined;
-  const target = fiber.ctx.fiber;
-  const removeExporter = target.ctx.root.logger.exporter({
-    export(message) {
-      if (message.type !== 'error' || cleanupError) return;
-      let owner = message.fiber?.deref();
-      while (owner) {
-        if (owner === target) {
-          const cause: unknown = message.args[0];
-          cleanupError = cause instanceof Error ? cause : new Error(String(cause));
-          break;
-        }
-        const parent = owner.parent.fiber;
-        if (parent === owner) break;
-        owner = parent;
-      }
-    },
-  });
-  try {
-    await fiber.dispose();
-    if (cleanupError) throw cleanupError;
-  } finally {
-    await removeExporter();
-  }
+  await fiber.dispose();
 }
 
 export interface DetailedPluginInfo {
@@ -72,7 +52,7 @@ export interface DetailedPluginInfo {
   schema?: PluginConfigSchema;
   config: Record<string, unknown>;
   /**
-   * 插件未加载且没有可信的 schema/键名记录：`config` 已被整体隐藏，
+   * 插件没有当前 schema：`config` 已被整体隐藏，
    * 前端应展示"先启用/修复插件"的提示，而不是把它当成空配置保存。
    */
   configHidden?: boolean;
@@ -85,7 +65,7 @@ export interface RawPluginModule {
   inject?: string[] | { required?: string[]; optional?: string[] } | Record<string, unknown>;
   schema?: PluginConfigSchema;
   apply?: (ctx: Context, config: Record<string, unknown>) => unknown;
-  /** 可选清单元信息（与 `plugin.json` 取并集，代码内声明优先） */
+  /** 原生源码的可选元信息。 */
   version?: string;
   minCoreVersion?: number;
   author?: string;
@@ -97,14 +77,16 @@ export interface ManagedUserPlugin {
   file: string;
   id: string;
   name: string;
-  /** 由 `plugin.json` 与代码导出合并得到的清单元信息 */
+  /** 发布包以已预审清单为准。 */
   manifest?: PluginManifest;
   enabled: boolean;
   status: 'running' | 'failed' | 'disabled';
   error?: string;
   schema?: PluginConfigSchema;
+  declarativeSchema?: boolean;
   fiber?: Context['fiber'];
   disposalError?: string;
+  releaseCopy?: () => void;
 }
 
 export function normalizePluginModule(mod: RawPluginModule, fallbackName: string) {
@@ -139,9 +121,7 @@ export function fillSchemaDefaults(
   const out: Record<string, unknown> = {};
   if (schema) {
     for (const [key, field] of Object.entries(schema.fields)) {
-      const defaultValue = saved && field.type === 'select'
-        ? field.legacyDefault ?? field.default
-        : field.default;
+      const defaultValue = field.default;
       if (defaultValue !== undefined) {
         out[key] = structuredClone(defaultValue);
       }
@@ -164,9 +144,7 @@ export function secretFieldKeys(schema: PluginConfigSchema | undefined): Set<str
 }
 
 /**
- * 持久化兜底：插件加载成功后会把 secret 键名写进 `data/plugin-schemas.json`，
- * 于是重启后插件未加载（被禁用 / 加载失败）时也能按同一份键名脱敏。
- * 这里把 schema 与历史记录里的键名取并集，任何一边认为是 secret 都按 secret 处理。
+ * 把 schema 与历史记录里的键名取并集，任何一边认为是 secret 都按 secret 处理。
  */
 export function mergeSecretKeys(
   schema: PluginConfigSchema | undefined,
@@ -185,7 +163,7 @@ export function mergeSecretKeys(
  * 输出用：把 secret 字段的非空值替换为哨兵，避免 API Key / Token 进入浏览器、
  * devtools、反向代理缓存或日志。
  *
- * `fallbackKeys` 是插件未加载（`schema === undefined`）时使用的持久化键名。
+ * 持久化键名只能扩大遮盖范围，不能代替当前 schema。
  */
 export function redactSchemaSecrets(
   schema: PluginConfigSchema | undefined,
@@ -206,19 +184,17 @@ export function redactSchemaSecrets(
 /**
  * 写入用：PUT 载荷里等于哨兵（或缺失）的 secret 字段保留磁盘上的原值，
  * 这样前端无需回传明文即可保存其它字段。
- *
- * `fallbackKeys` 是插件未加载（`schema === undefined`）时使用的持久化键名。
  */
 export function mergeSchemaSecrets(
-  schema: PluginConfigSchema | undefined,
+  schema: PluginConfigSchema,
   incoming: Record<string, unknown>,
   existing: Record<string, unknown> | undefined,
-  fallbackKeys?: Iterable<string>,
 ): Record<string, unknown> {
-  const secretKeys = mergeSecretKeys(schema, fallbackKeys);
-  if (secretKeys.size === 0) {
-    // 即便没有已知 secret 键，也绝不允许把哨兵字面量写进磁盘（可能是前端误回传）。
-    return stripSecretPlaceholder(incoming);
+  const secretKeys = secretFieldKeys(schema);
+  for (const [key, value] of Object.entries(incoming)) {
+    if (!Object.hasOwn(schema.fields, key) || (value === SECRET_PLACEHOLDER && !secretKeys.has(key))) {
+      throw new Error(`插件配置字段或密钥占位符与当前 Schema 不符：${key}`);
+    }
   }
   const out: Record<string, unknown> = { ...incoming };
   for (const key of secretKeys) {
@@ -229,38 +205,6 @@ export function mergeSchemaSecrets(
     else delete out[key];
   }
   return out;
-}
-
-/**
- * 磁盘防线：删掉顶层值恰好是哨兵字面量的字段。任何保存路径都必须在落盘前过这一步，
- * 否则"前端误回传哨兵 + 无 schema/无记录"就会把真密钥写成 `__KENSHIO_KEEP__`。
- */
-export function stripSecretPlaceholder(
-  config: Record<string, unknown>,
-): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...config };
-  for (const key of Object.keys(out)) {
-    if (out[key] === SECRET_PLACEHOLDER) delete out[key];
-  }
-  return out;
-}
-
-/**
- * 无 schema 且无持久化键名记录时的保守合并：我们不知道哪些字段是密钥，
- * 于是只接受用户显式输入的值；等于哨兵或缺失的字段沿用磁盘旧值（旧值也没有则删除），
- * 保证"哨兵字面量不落盘、真值不被覆盖"。
- */
-export function mergeUnknownSecrets(
-  incoming: Record<string, unknown>,
-  existing: Record<string, unknown> | undefined,
-): Record<string, unknown> {
-  const out: Record<string, unknown> = { ...incoming };
-  for (const [key, value] of Object.entries(out)) {
-    if (value !== SECRET_PLACEHOLDER && value !== undefined) continue;
-    if (existing && Object.prototype.hasOwnProperty.call(existing, key)) out[key] = existing[key];
-    else delete out[key];
-  }
-  return stripSecretPlaceholder(out);
 }
 
 export function filterConfigBySchema(
@@ -543,43 +487,29 @@ export async function importPluginDirectory(
   id: string,
   nonce: number,
   srcDir: string,
-): Promise<RawPluginModule> {
+): Promise<{ mod: RawPluginModule; release: () => void }> {
   if (!fs.existsSync(path.join(srcDir, 'index.ts'))) {
     throw new Error(`Plugin directory "${id}" has no index.ts`);
   }
   // 暂存副本留在当前包内，确保 #kenshio/sdk 使用根 package.json 的 imports 映射。
   // 以 `.` 开头命名，发现器会忽略它（listPluginTargets 跳过点开头的条目）。
-  const cacheRoot = pluginsDir;
-  const copyPrefix = `.copy-${id}-`;
-  const destDir = path.join(cacheRoot, `${copyPrefix}${Date.now()}_${nonce}`);
-  fs.mkdirSync(destDir, { recursive: true });
-  fs.cpSync(srcDir, destDir, {
-    recursive: true,
-    dereference: false,
-    filter: (src) => path.basename(src) !== SNAPSHOT_COMPLETE_MARKER && !src.includes(`${path.sep}node_modules${path.sep}`) && !src.endsWith(`${path.sep}node_modules`),
-  });
-  // 清理更早的副本（同插件的旧 nonce 目录 + 超过 5 分钟的历史遗留），避免无限增长
+  const destDir = fs.mkdtempSync(path.join(pluginsDir, `.copy-${id}-`));
+  const release = () => {
+    try { fs.rmSync(destDir, { recursive: true, force: true }); } catch { /* best effort */ }
+  };
   try {
-    const keep = path.basename(destDir);
-    const cutoff = Date.now() - 5 * 60_000;
-    for (const stale of fs.readdirSync(cacheRoot)) {
-      if (stale === keep || !stale.startsWith('.copy-')) continue;
-      const full = path.join(cacheRoot, stale);
-      if (stale.startsWith(copyPrefix)) {
-        fs.rmSync(full, { recursive: true, force: true });
-        continue;
-      }
-      try {
-        if (fs.statSync(full).mtimeMs < cutoff) fs.rmSync(full, { recursive: true, force: true });
-      } catch {
-        // 单个条目清理失败不影响加载
-      }
-    }
-  } catch {
-    // 清理失败不影响加载
+    fs.cpSync(srcDir, destDir, {
+      recursive: true,
+      dereference: false,
+      filter: (src) => path.basename(src) !== SNAPSHOT_COMPLETE_MARKER && path.basename(src) !== 'node_modules',
+    });
+    const entryPath = path.join(destDir, 'index.ts');
+    const mod = await import(`${pathToFileURL(entryPath).href}?v=${nonce}`) as RawPluginModule;
+    return { mod, release };
+  } catch (error) {
+    release();
+    throw error;
   }
-  const entryPath = path.join(destDir, 'index.ts');
-  return (await import(`${pathToFileURL(entryPath).href}?v=${Date.now()}_${nonce}`)) as RawPluginModule;
 }
 
 export async function importPluginModule(

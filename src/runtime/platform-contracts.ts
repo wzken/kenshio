@@ -17,6 +17,8 @@ export interface AdapterCapabilities {
   forward: boolean;
   segmentedReply: boolean;
   richSegments: boolean;
+  nativeImages?: boolean;
+  nativeRecords?: boolean;
   /** 适配器支持的原始动作白名单（callRawAction 只放行这里列出的动作）。 */
   actions: readonly string[];
 }
@@ -49,6 +51,7 @@ export interface ActionCard {
 /** 出站消息（v2 原语）；能力协商按字段映射到 AdapterCapabilities。 */
 export interface OutboundMessage {
   text?: string;
+  textAsVoiceFallback?: boolean;
   /** 分段气泡；需要 `segmentedReply` 能力，否则合并为单条。 */
   segments?: readonly string[];
   /** 与 `segments` 对齐的泡间延迟（毫秒）；首元素不参与等待，适配器可裁剪上限。 */

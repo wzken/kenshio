@@ -279,6 +279,10 @@ describe('runtime capability profiles', () => {
       'memory-system': { config: { distillIntervalMs: 20_000 } },
       'memory-distill': { config: { distillIntervalMs: 1000 } },
     }));
+    await expect(boot(root)).rejects.toThrow(/memory-distill/);
+    fs.writeFileSync(path.join(root, 'data', 'plugin-configs.json'), JSON.stringify({
+      'memory-system': { config: { distillIntervalMs: 20_000 } },
+    }));
     const ctx = await boot(root, { webuiListen: true, webuiPort: 0, onWebuiListening: listening.resolve });
     const base = `http://127.0.0.1:${await listening.promise}`;
     const headers = await studioHeaders(base);
@@ -304,11 +308,16 @@ describe('runtime capability profiles', () => {
     expect(active.pages.some(({ pluginName }) => pluginName.startsWith('memory-'))).toBe(false);
     const [fiber] = ctx.registry.get(memorySystem)!.fibers;
     await fiber!.dispose();
-    for (const service of ['cognitive', 'recentHistory', 'workingMemory', 'recall', 'distiller', 'embeddingBackfill'] as const) {
+    for (const service of ['longTermMemory', 'recall', 'distiller', 'embeddingBackfill'] as const) {
       expect(ctx.get(service)).toBeUndefined();
     }
+    for (const service of ['cognitive', 'sessionAccess', 'recentHistory', 'workingMemory', 'ingress', 'media'] as const) {
+      expect(ctx.get(service)).toBeDefined();
+    }
     expect(ctx.pipeline.listTools().some(({ plugin }) => plugin === 'memory-system')).toBe(false);
-    expect((await ledger()).status).toBe(404);
+    expect((await ledger()).status).toBe(200);
+    expect((await status()).routeOwners).toContain('conversation-core');
+    expect((await fetch(`${base}/api/cognitive/reviews`, { headers })).status).toBe(404);
     expect((await post('recall-sandbox')).status).toBe(404);
     expect((await post('distill')).status).toBe(404);
     expect((await status()).routeOwners).not.toContain('memory-system');
@@ -339,7 +348,9 @@ describe('runtime capability profiles', () => {
     });
 
     const manager = ctx.pluginManager as PluginManagerServiceImpl;
-    await expect(manager.savePluginConfig(name, { threshold: 2, unknownField: true })).resolves.toMatchObject({
+    await expect(manager.savePluginConfig(name, { threshold: 2, unknownField: true })).rejects.toThrow(/Schema/);
+    expect(hotReload).not.toHaveBeenCalled();
+    await expect(manager.savePluginConfig(name, { threshold: 2 })).resolves.toMatchObject({
       reloaded: true, requiresRestart: false,
     });
     expect(hotReload).toHaveBeenCalledExactlyOnceWith(ctx, { threshold: 2 });

@@ -12,16 +12,37 @@
 
 ## 状态与契约
 
+- [表情包整理](../changes/meme-workbench.md)是管理操作：情绪分类沿用 `mood_tags`，具体范围内可批量增减单个标签，不改变素材角色、审核或发送授权。图库选择不修改人格和会话规则。未分类只判断图片是否有情绪标签，未打标则同时检查描述与标签。
+
+- [当前格式](../changes/strict-2.4.md)：人格按显式选择、完整作用域、机器人绑定、默认人格依次解析，不用传输层 sessionId 查旧绑定。入站附件仅读 `results[]`。主动策略存储与 Studio 使用同一校验；未声明字段或损坏 JSON 不参与调度，也不能被保存覆盖。
+
 - 拓扑定义以 `graph.ts` 的节点、边和 `validateGraphTopology()` 为准。
 - `scopeKey` 是回合串行化和认知隔离边界。Actor 不能让同作用域的回合并行提交。
+- 同一平台的附加机器人使用独立的网络前缀与适配器标识，由[多实例传输](../changes/bot-transport.md)确定。账号管理权限仍以 `ctx.auth.isAdmin` 精确匹配平台和用户。默认实例沿用原来的作用域。
 - Runner 使用合成、跳过记忆且非人类输入的事件携带的 `callerId` 归因模型用量。群角色与用量归因无关。
 - Slash 路由可绕开模型推理；被治理或安全节点拒绝的输入不得继续到推理节点。
 - `/stop` 根据回合开始时登记的平台作用域和 Actor 作用域定位在途回合。群聊按发送者隔离时，指令优先停止发送者自己的回合。普通共享会话可由触发者或 Bot 管理员停止。会话配置热更新后，在途回合仍使用开始时的登记。
 - 回合规则异常或超时时终止聊天和斜杠指令。聊天记录 `rule_halt:turn_rule_unavailable`，斜杠指令返回拒绝。上游中止仍按取消处理。
 - trace 用于观测和重演，不应成为回合状态真相源。
+- v2.3 中 `PipelineRequest` 附带本轮取消信号和投递作用域；`event.scopeKey` 保留认知分区。例行规则未指定模型时优先使用人格主备配置。按[自动化](./cron.md)建立的调度回合可在全部入站门禁后提交受限资料，钩子只允许缩小模型工具集合，失败不继续。参见[子代理协作](./subagents.md)和[人格偏好](../changes/studio-2.3.md)。
 - `turn-runtime` 注册 Flow Lens 的拓扑、轨迹和预演路由。`proactive-runtime` 注册主动配置和跟进路由，并在唤醒判断前处理静默请求，在同一事务中更新反馈和冷却期。停用主动插件时，回合继续收发消息。
 - 主动调度器在获得 Actor 执行槽位后和投递前复查当前设置、硬门控与群聊节律。Actor 的中止信号贯穿正文生成、回复投递和表情操作。未开始或在生成期间被取消的随访指令回到 `pending`，保留原有重试次数。带 Open Loop 的跟进在投递前复查原承诺仍有效并且未结案。
 - 主动调度与聊天配置使用当前系统时区。显式设置的会话时区优先，免打扰时段的时区可进一步覆盖。
+
+## 表情包策略（重启生效）
+
+旧版 `media-runtime` 总是注册收藏和发图工具，并允许视觉入包及主动选图。现在同一插件提供四个配置字段，缺省均为 `true`；不保存新配置时仍沿用 v2 的审核阈值、群图晋升、私聊隔离、工具冷却和会话主动许可。
+
+| `media-runtime.config` 字段 | 关闭后的行为 |
+| --- | --- |
+| `memeCollectionEnabled` | 不注册 `/偷图`、`/存表情`；不自动入包，不允许手工直传、改角色或导入新增表情。旧素材不重新分类，已审库存仍可按许可使用。 |
+| `memeAutoPromoteEnabled` | 不因 Vision 或协议线索将图片自动转为表情；Bot 管理员手工收藏群图也只在本群可见，除非明确指定公开。 |
+| `sendMemeEnabled` | 不注册 `send_meme`，没有该工具的回合也不查询或提示库存。独立于主动发图。 |
+| `proactiveMemeEnabled` | 主动调度不检索或发送表情图；文本与平台原生反应仍按原门控。开启时仍要求会话 `actions.allowMeme`，发送前复核素材仍获准。 |
+
+全关以上四项即可禁用表情，不要卸载必需的 `media` 服务。图像描述、语音转写、受权限限制的 `read_inbound_file` 和普通图片投递不依赖表情或[长期记忆](./ledger-privacy-recall.md)。收藏仍只认 Bot 管理员，素材审核或授权不可判定时不发送。已有作用域和素材不迁移。
+
+实现：[插件装配](../../src/plugins/media-runtime.ts)、[资产库](../../src/runtime/media-vault.ts)、[收藏指令](../../src/engine/meme-command.ts)、[主动运行时](../../src/plugins/proactive-runtime.ts)。`npx vitest run tests/optional-features.test.ts tests/runtime/media-vault.test.ts tests/engine/live-meme-send.test.ts` 验证组合聊天、库存与新图、主动/交互发图隔离及普通视觉、语音、附件。使用模拟适配器和模型。
 
 ## 失败行为
 

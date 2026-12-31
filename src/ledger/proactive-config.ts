@@ -10,12 +10,21 @@ export function createProactiveConfigStore(db: Database, defaults?: Partial<Proa
       .get(scopeKey) as ProactiveConfigRow | undefined;
   }
 
-  function set(scopeKey: ScopeKey, config: ProactiveConfig, at = Date.now()): void {
+  function parse(row: ProactiveConfigRow): ProactiveConfig {
+    let value: unknown;
+    try { value = JSON.parse(row.config_json); } catch { throw new Error('主动策略 JSON 无效'); }
+    return normalizeProactiveConfig(value, defaultConfig);
+  }
+
+  const set = db.transaction((scopeKey: ScopeKey, config: ProactiveConfig, at = Date.now()): void => {
+    const existing = read(scopeKey);
+    if (existing) parse(existing);
+    normalizeProactiveConfig(config, defaultConfig);
     db.prepare(
       `INSERT INTO proactive_config (scope_key, config_json, updated_at) VALUES (?, ?, ?)
        ON CONFLICT(scope_key) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at`,
     ).run(scopeKey, JSON.stringify(config), at);
-  }
+  }).immediate;
 
   const replace = db.transaction((scopeKey: ScopeKey, config: ProactiveConfig, expected: ProactiveConfigRow | undefined) => {
     const current = read(scopeKey);
@@ -27,11 +36,7 @@ export function createProactiveConfigStore(db: Database, defaults?: Partial<Proa
   return {
     get(scopeKey: ScopeKey) {
       const version = read(scopeKey);
-      let parsed: unknown;
-      if (version) {
-        try { parsed = JSON.parse(version.config_json); } catch { /* Invalid stored JSON uses the defaults. */ }
-      }
-      const stored = version ? normalizeProactiveConfig(parsed, defaultConfig) : null;
+      const stored = version ? parse(version) : null;
       const config = stored ?? defaultConfig;
       const timezone = config.timezone ?? getTimezone?.();
       const effective = timezone ? { ...config, timezone } : config;

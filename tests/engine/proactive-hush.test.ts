@@ -113,7 +113,7 @@ describe('proactive hush 负反馈止损', () => {
     ).pluck().get()).toBe('replied');
   });
 
-  it('重建不兼容的 proactive_feedback 表，且重复初始化幂等', () => {
+  it('拒绝不兼容的 proactive_feedback 表，且原记录不变', () => {
     const db = new Database(':memory:');
     cleanups.push(() => db.close());
     db.exec(`
@@ -131,11 +131,16 @@ describe('proactive hush 负反馈止损', () => {
         (impulse_id, scope_key, status, value_multiplier, delivered_at)
       VALUES ('legacy', '${SCOPE}', 'replied', 1.2, 123);
     `);
-    initLedgerSchema(db, 456);
+    const before = db.serialize();
+    expect(() => initLedgerSchema(db, 456)).toThrow(/ledger_meta/);
+    expect(db.serialize().equals(before)).toBe(true);
+    expect(db.prepare("SELECT status FROM proactive_feedback WHERE impulse_id = 'legacy'").get()).toEqual({ status: 'replied' });
+  });
+
+  it('空库一次建齐现行反馈结构，重复初始化幂等', () => {
+    const db = openLedgerDb();
+    cleanups.push(() => db.close());
     initLedgerSchema(db, 789);
-    expect(db.prepare(
-      "SELECT action_tier, status FROM proactive_feedback WHERE impulse_id = 'legacy'",
-    ).get()).toBeUndefined();
     expect(() => db.prepare(
       `INSERT INTO proactive_feedback
          (impulse_id, scope_key, status, action_tier, value_multiplier, delivered_at)

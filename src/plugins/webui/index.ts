@@ -119,6 +119,7 @@ class WebuiServiceImpl extends Service implements WebuiService {
   private readonly routes: RegisteredRoute[] = [];
   private readonly actions: RegisteredAction[] = [];
   private readonly logs: LogEntry[] = [];
+  private readonly activity = { replied: false };
   private readonly sseLogClients = new Set<http.ServerResponse>();
   private readonly version: string;
   private server?: http.Server;
@@ -146,6 +147,9 @@ class WebuiServiceImpl extends Service implements WebuiService {
     this.reservedApiRoutes = opts.reservedApiRoutes;
     this.version = opts.version;
 
+    ctx.on('turn/completed', turn => {
+      if (turn.outcome === 'committed' && turn.content !== undefined && (!turn.event.synthetic || turn.event.humanInput)) this.activity.replied = true;
+    });
     ctx.on('bot/trace', (trace) => {
       const summary = trace.stages.map((s) => `${s.name}:${s.ms}ms${s.note ? `(${s.note})` : ''}`).join(' -> ');
       this.pushLog('info', `[trace] ${trace.sessionId} | ${summary}`);
@@ -201,7 +205,7 @@ class WebuiServiceImpl extends Service implements WebuiService {
   }
 
   /**
-   * 调用方插件名（F5）：cordis 服务方法调用时 `this.ctx` 是调用方 context
+   * 调用方插件名（F5）：宿主服务方法调用时 `this.ctx` 是调用方 context
    * （与 `bindCallerEffect` 依赖的语义一致），`ctx.fiber.name` 会继承最近的命名祖先，
    * 对 `ctx.inject([...], subCtx)` / `ctx.get('webui')` 同样解析到插件名。
    *
@@ -313,6 +317,7 @@ class WebuiServiceImpl extends Service implements WebuiService {
       routes: this.routes,
       actions: this.actions,
       logs: this.logs,
+      activity: this.activity,
       sseLogClients: this.sseLogClients,
       version: this.version,
     };

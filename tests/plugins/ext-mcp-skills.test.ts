@@ -103,6 +103,16 @@ async function createTestEnv(opts: {
   return { ctx, dirs, routes, routeOptions, pages, chatCalls, pluginScope };
 }
 
+async function confirmAll(routes: Awaited<ReturnType<typeof createTestEnv>>['routes'], id: string) {
+  const servers: extMcpSkills.McpServerConfig[] = routes.get('GET /mcp')!({}, {}).servers;
+  const server = servers.find(item => item.id === id)!;
+  for (const tool of server.tools.filter(item => item.pending)) {
+    expect(await routes.get('POST /mcp/:id/confirm')!({ params: { id }, body: {
+      name: tool.name, reviewId: tool.reviewId, enabled: true,
+    } }, {})).toMatchObject({ ok: true });
+  }
+}
+
 const activeServers: http.Server[] = [];
 async function startMockMcpServer(crossOriginTarget?: string) {
   let currentTools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }> = [
@@ -428,6 +438,19 @@ describe('ext-mcp-skills package upload and export', () => {
     await env.pluginScope.dispose();
   });
 
+  it.each([
+    ['mcp-servers.json', '[{"id":"x","name":"x","url":"https://example.com","enabled":true,"tools":[]}]'],
+    ['mcp-servers.json', '[{"id":"x","name":"x","url":"https://example.com","enabled":true,"transport":"http","tools":[],"lastSyncAt":1,"autoEnableFirstSync":true}]'],
+    ['mcp-servers.json', '{broken'], ['skills.json', '[{"id":"x","name":"x"}]'],
+  ])('rejects invalid persisted %s without rewriting it', async (filename, raw) => {
+    let file = '';
+    await expect(createTestEnv({ setup(dirs) {
+      file = path.join(dirs.dataDir, filename);
+      fs.writeFileSync(file, raw);
+    } })).rejects.toThrow(/格式无效/);
+    expect(fs.readFileSync(file, 'utf8')).toBe(raw);
+  });
+
   it('never exposes a persisted absolute filePath for managed skills', async () => {
     const env = await createTestEnv({
       setup(dirs) {
@@ -438,7 +461,7 @@ describe('ext-mcp-skills package upload and export', () => {
           content: manual('managed'),
           body: 'Use this skill.',
           enabled: true,
-          source: 'webui',
+          source: 'webui', revision: 1, updatedAt: 1, changes: ['created'],
           filePath: path.join(dirs.base, 'secret'),
         }]));
       },
@@ -473,7 +496,11 @@ describe('ext-mcp-skills plugin', () => {
     expect(routes.has('GET /skills')).toBe(true);
 
     const postMcp = routes.get('POST /mcp')!;
-    expect((await postMcp({ body: { id: 'bad1', url: 'file:///bin/sh' } }, {})).ok).toBe(false);
+    expect((await postMcp({ body: { id: 'no-transport', url: 'https://example.com' } }, {})).ok).toBe(false);
+    expect((await postMcp({ body: { transport: 'http', url: 'http://127.0.0.1', autoEnableFirstSync: 'false' } }, {})).ok).toBe(false);
+    expect(routes.has('DELETE /mcp')).toBe(false);
+    expect(routes.has('DELETE /skills')).toBe(false);
+    expect((await postMcp({ body: { id: 'bad1', transport: 'http', url: 'file:///bin/sh' } }, {})).ok).toBe(false);
     expect((await postMcp({ body: { id: 'bad2', url: 'http://127.0.0.1:8000', transport: 'stdio' } }, {})).ok).toBe(false);
   }, 60_000);
 
@@ -488,8 +515,8 @@ describe('ext-mcp-skills plugin', () => {
     const delMcp = routes.get('DELETE /mcp/:id')!;
 
     // 1. Add JSON MCP server with Authorization header + SSE MCP server
-    expect((await postMcp({ body: { id: 'jsonSrv', name: 'JSON MCP', url: `${mock.baseUrl}/json-mcp`, headers: { Authorization: 'Bearer mcp-secret-42' } } }, {})).ok).toBe(true);
-    expect((await postMcp({ body: { id: 'sseSrv', name: 'SSE MCP', url: `${mock.baseUrl}/sse-mcp` } }, {})).ok).toBe(true);
+    expect((await postMcp({ body: { autoEnableFirstSync: false, id: 'jsonSrv', name: 'JSON MCP', transport: 'http', url: `${mock.baseUrl}/json-mcp`, headers: { Authorization: 'Bearer mcp-secret-42' } } }, {})).ok).toBe(true);
+    expect((await postMcp({ body: { autoEnableFirstSync: false, id: 'sseSrv', name: 'SSE MCP', transport: 'http', url: `${mock.baseUrl}/sse-mcp` } }, {})).ok).toBe(true);
 
     // 2. Sync both servers
     const syncJson = await syncMcp({ params: { id: 'jsonSrv' } }, {});
@@ -501,6 +528,9 @@ describe('ext-mcp-skills plugin', () => {
     expect(syncSse.ok).toBe(true);
     expect(syncSse.toolsCount).toBe(2);
 
+    expect(ctx.pipeline.listTools().some(t => t.name.startsWith('mcp_'))).toBe(false);
+    await confirmAll(routes, 'jsonSrv');
+    await confirmAll(routes, 'sseSrv');
     // Verify timeoutMs clamped to 120000
     const jsonWeatherTool = ctx.pipeline.listTools().find((t) => t.name === 'mcp_jsonSrv_get_weather');
     expect(jsonWeatherTool).toBeDefined();
@@ -518,14 +548,14 @@ describe('ext-mcp-skills plugin', () => {
       body: {
         id: 'jsonSrv',
         name: 'JSON MCP',
-        url: `${mock.baseUrl}/json-mcp`,
+        transport: 'http', url: `${mock.baseUrl}/json-mcp`,
         tools: [
           { name: 'get_weather', description: '查询天气', enabled: true, triggers: ['天气', 'weather'] },
           { name: 'calc_math', description: '计算', enabled: false, triggers: ['计算'] },
         ],
       },
     }, {});
-    await postMcp({ body: { id: 'sseSrv', name: 'SSE MCP', url: `${mock.baseUrl}/sse-mcp`, enabled: false } }, {});
+    await postMcp({ body: { id: 'sseSrv', name: 'SSE MCP', transport: 'http', url: `${mock.baseUrl}/sse-mcp`, enabled: false } }, {});
 
     expect(ctx.pipeline.listTools().some((t) => t.name === 'mcp_jsonSrv_calc_math')).toBe(false);
     expect(ctx.pipeline.listTools().some((t) => t.name === 'mcp_sseSrv_get_weather')).toBe(false);
@@ -568,6 +598,8 @@ describe('ext-mcp-skills plugin', () => {
     const resync = await syncMcp({ params: { id: 'jsonSrv' } }, {});
     expect(resync.ok).toBe(true);
     expect(ctx.pipeline.listTools().some((t) => t.name === 'mcp_jsonSrv_get_weather')).toBe(false);
+    expect(ctx.pipeline.listTools().some((t) => t.name === 'mcp_jsonSrv_get_news')).toBe(false);
+    await confirmAll(routes, 'jsonSrv');
     expect(ctx.pipeline.listTools().some((t) => t.name === 'mcp_jsonSrv_get_news')).toBe(true);
 
     // 6. Test call.signal abort forwarding on slow MCP endpoint
@@ -575,10 +607,11 @@ describe('ext-mcp-skills plugin', () => {
       body: {
         id: 'slowSrv',
         name: 'Slow MCP',
-        url: `${mock.baseUrl}/slow-mcp`,
+        transport: 'http', url: `${mock.baseUrl}/slow-mcp`,
         tools: [{ name: 'hang', description: '慢工具', enabled: true, resident: true }],
       },
     }, {});
+    await confirmAll(routes, 'slowSrv');
     const slowSpec = ctx.pipeline.listTools().find((t) => t.name === 'mcp_slowSrv_hang')!.spec;
     expect(slowSpec.resident).toBe(true);
     const ac = new AbortController();
@@ -723,7 +756,7 @@ describe('ext-mcp-skills: P2-8 SSRF / redirect / response-cap regression', () =>
       'http://[::1]:9000/mcp',
       'http://[fd00::1]/mcp',
     ]) {
-      const res = await postMcp({ body: { id: 'blocked', url } }, {});
+      const res = await postMcp({ body: { id: 'blocked', transport: 'http', url } }, {});
       expect(res.ok, `应拒绝私网目标: ${url}`).toBe(false);
       expect(String(res.error)).toMatch(/私网|链路本地|拒绝/);
     }
@@ -734,7 +767,7 @@ describe('ext-mcp-skills: P2-8 SSRF / redirect / response-cap regression', () =>
     const mock = await startMockMcpServer();
     const env = await createTestEnv({ config: { mcpAllowPrivateHosts: ['127.0.0.1'] } });
     const postMcp = env.routes.get('POST /mcp')!, syncMcp = env.routes.get('POST /mcp/:id/sync')!;
-    expect((await postMcp({ body: { id: 'hop', url: `${mock.baseUrl}/redirect-internal` } }, {})).ok).toBe(true);
+    expect((await postMcp({ body: { id: 'hop', transport: 'http', url: `${mock.baseUrl}/redirect-internal` } }, {})).ok).toBe(true);
     const sync = await syncMcp({ params: { id: 'hop' } }, {});
     expect(sync.ok).toBe(false);
     expect(String(sync.error)).toMatch(/私网|链路本地|拒绝/);
@@ -745,7 +778,7 @@ describe('ext-mcp-skills: P2-8 SSRF / redirect / response-cap regression', () =>
     const mock = await startMockMcpServer();
     const env = await createTestEnv();
     const postMcp = env.routes.get('POST /mcp')!, syncMcp = env.routes.get('POST /mcp/:id/sync')!;
-    expect((await postMcp({ body: { id: 'big', url: `${mock.baseUrl}/big-mcp` } }, {})).ok).toBe(true);
+    expect((await postMcp({ body: { id: 'big', transport: 'http', url: `${mock.baseUrl}/big-mcp` } }, {})).ok).toBe(true);
     const sync = await syncMcp({ params: { id: 'big' } }, {});
     expect(sync.ok).toBe(false);
     expect(String(sync.error)).toContain('大小上限');
@@ -756,8 +789,9 @@ describe('ext-mcp-skills: P2-8 SSRF / redirect / response-cap regression', () =>
     const mock = await startMockMcpServer();
     const env = await createTestEnv();
     const postMcp = env.routes.get('POST /mcp')!, syncMcp = env.routes.get('POST /mcp/:id/sync')!;
-    await postMcp({ body: { id: 'trig', url: `${mock.baseUrl}/json-mcp` } }, {});
+    await postMcp({ body: { autoEnableFirstSync: false, id: 'trig', transport: 'http', url: `${mock.baseUrl}/json-mcp` } }, {});
     expect((await syncMcp({ params: { id: 'trig' } }, {})).ok).toBe(true);
+    await confirmAll(env.routes, 'trig');
     const spec = env.ctx.pipeline.listTools().find((t) => t.name === 'mcp_trig_get_weather')!.spec;
     expect(spec.triggers?.length).toBeGreaterThan(0);
     expect(spec.triggers).toContain('get_weather');
@@ -769,7 +803,7 @@ describe('ext-mcp-skills: P2-8 SSRF / redirect / response-cap regression', () =>
     const { routes } = await createTestEnv();
     const postMcp = routes.get('POST /mcp')!;
     const syncMcp = routes.get('POST /mcp/:id/sync')!;
-    expect((await postMcp({ body: { id: 'sandbox', name: 'Sandbox', url: `${mock.baseUrl}/json-mcp` } }, {})).ok).toBe(true);
+    expect((await postMcp({ body: { autoEnableFirstSync: false, id: 'sandbox', name: 'Sandbox', transport: 'http', url: `${mock.baseUrl}/json-mcp` } }, {})).ok).toBe(true);
     expect((await syncMcp({ params: { id: 'sandbox' } }, {})).ok).toBe(true);
 
     const ping = await routes.get('POST /servers/:id/ping')!({ params: { id: 'sandbox' } }, {});
@@ -777,6 +811,7 @@ describe('ext-mcp-skills: P2-8 SSRF / redirect / response-cap regression', () =>
     expect(ping.toolCount).toBe(2);
     expect(ping.latencyMs).toBeGreaterThanOrEqual(0);
 
+    await confirmAll(routes, 'sandbox');
     const good = await routes.get('POST /tools/test')!(
       { body: { serverId: 'sandbox', toolName: 'get_weather', args: '{"city":"Hangzhou"}' } },
       {},
@@ -822,7 +857,7 @@ describe('ext-mcp-skills v2.1.6 SSRF/脱敏/transport', () => {
     const get = env.routes.get('GET /mcp')!;
     const saved = await post({
       body: {
-        id: 'masked', name: 'Masked', url: `${mock.baseUrl}/json-mcp`, transport: 'sse',
+        autoEnableFirstSync: false, id: 'masked', name: 'Masked', url: `${mock.baseUrl}/json-mcp`, transport: 'sse',
         headers: { Authorization: 'Bearer abc1234', 'X-Trace': 'visible' },
       },
     }, {});
@@ -843,6 +878,7 @@ describe('ext-mcp-skills v2.1.6 SSRF/脱敏/transport', () => {
     expect(disk.find((item) => item.id === 'masked').headers.Authorization).toBe('Bearer abc1234');
     expect(disk.find((item) => item.id === 'masked').headers['X-Trace']).toBe('visible');
 
+    await post({ body: { ...server, transport: 'http' } }, {});
     const synced = await env.routes.get('POST /mcp/:id/sync')!({ params: { id: 'masked' } }, {});
     expect(synced.ok).toBe(true);
     expect(JSON.stringify(synced)).not.toContain('Bearer abc1234');
@@ -860,7 +896,7 @@ describe('ext-mcp-skills v2.1.6 SSRF/脱敏/transport', () => {
       body: {
         id: 'failed-mask',
         name: 'Failed Mask',
-        url: `${mock.baseUrl}/redirect-internal`,
+        transport: 'http', url: `${mock.baseUrl}/redirect-internal`,
         headers: { Authorization: 'Bearer failure-secret' },
       },
     }, {});
@@ -883,9 +919,9 @@ describe('ext-mcp-skills v2.1.6 SSRF/脱敏/transport', () => {
     const sync = env.routes.get('POST /mcp/:id/sync')!;
     const saved = await post({
       body: {
-        id: 'redirect-auth',
+        autoEnableFirstSync: false, id: 'redirect-auth',
         name: 'Redirect Auth',
-        url: `${mock.baseUrl}/redirect-cross-origin`,
+        transport: 'http', url: `${mock.baseUrl}/redirect-cross-origin`,
         headers: {
           Authorization: 'Bearer redirect-secret',
           Cookie: 'session=private',
@@ -914,7 +950,7 @@ describe('ext-mcp-skills v2.1.6 SSRF/脱敏/transport', () => {
       body: {
         id: 'bounded',
         name: 'Bounded',
-        url: `${mock.baseUrl}/json-mcp`,
+        transport: 'http', url: `${mock.baseUrl}/json-mcp`,
         tools: [{
           name: 'tool_0',
           description: 'seed',
@@ -933,6 +969,8 @@ describe('ext-mcp-skills v2.1.6 SSRF/脱敏/transport', () => {
 
     const result = await sync({ params: { id: 'bounded' } }, {});
     expect(result).toMatchObject({ ok: true, toolsCount: 64, added: 63, removed: 0 });
+    expect(result.diff.truncated).toBe(true);
+    await confirmAll(env.routes, 'bounded');
     const tools = env.ctx.pipeline.listTools().filter((tool) => tool.name.startsWith('mcp_bounded_'));
     expect(tools).toHaveLength(64);
     const first = tools.find((tool) => tool.name === 'mcp_bounded_tool_0')!.spec;
@@ -940,6 +978,274 @@ describe('ext-mcp-skills v2.1.6 SSRF/脱敏/transport', () => {
     expect(first.triggers).toEqual(['ok']);
     expect(first.resident).toBe(true);
     expect(tools.some((tool) => tool.name === 'mcp_bounded_tool_64')).toBe(false);
+    await env.pluginScope.dispose();
+  });
+});
+
+describe('MCP negotiated channels and review', () => {
+  async function fixture(transport: string, handler: http.RequestListener, options: Record<string, unknown> = { autoEnableFirstSync: false }) {
+    const server = http.createServer(handler);
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    activeServers.push(server);
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/mcp`;
+    const env = await createTestEnv({ config: { mcpTimeoutMs: 1800 } });
+    const request = (route: string, body = {}) => env.routes.get(route)!({ params: { id: 'local' }, body }, {});
+    const saved = await request('POST /mcp', { id: 'local', url, transport, ...options });
+    expect(saved).toMatchObject({ ok: true });
+    return { ...env, request, url, saved, sync: () => request('POST /mcp/:id/sync') };
+  }
+  async function message(req: http.IncomingMessage) {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    return JSON.parse(Buffer.concat(chunks).toString()) as { id?: number; method: string; params: Record<string, unknown> };
+  }
+  const init = { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'local', version: '1' } };
+  const tool = { name: 'weather', inputSchema: { type: 'object' }, description: 'original' };
+
+  it('uses independent tool prefixes for two Chinese names and rejects a duplicate without re-syncing', async () => {
+    let calls = 0;
+    const env = await fixture('http', async (req, res) => {
+      const { id } = await message(req);
+      calls++;
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [tool] } }));
+    });
+    const add = (name: string) => env.request('POST /mcp', { name, url: env.url, transport: 'http' });
+    const first = await add('天气查询');
+    const second = await add('城市服务');
+    expect(first.initialSync.ok && second.initialSync.ok).toBe(true);
+    expect(first.server.id).not.toBe(second.server.id);
+    expect(env.ctx.pipeline.listTools().filter(item => item.name.startsWith('mcp_'))).toHaveLength(2);
+    expect(await add('天气查询')).toMatchObject({ ok: false });
+    expect(calls).toBe(2);
+    await env.pluginScope.dispose();
+  });
+
+  it('enables all first-discovery pages on save and restart, but never reopens disabled or changed tools', async () => {
+    let changed = false;
+    let reads = 0;
+    const env = await fixture('http', async (req, res) => {
+      const { id, params } = await message(req);
+      reads++;
+      const result = params.cursor ? { tools: changed ? [{ ...tool, name: 'other', description: 'new' }, { ...tool, name: 'added' }]
+        : [{ ...tool, name: 'other' }] } : { tools: [tool], nextCursor: 'next' };
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    }, {});
+    expect(env.saved).toMatchObject({ initialSync: { ok: true }, server: { tools: [
+      { name: 'weather', enabled: true }, { name: 'other', enabled: true },
+    ] } });
+    const names = (ctx: Context) => ctx.pipeline.listTools().filter(t => t.name.startsWith('mcp_')).map(t => t.name).sort();
+    expect(names(env.ctx)).toEqual(['mcp_local_other', 'mcp_local_weather']);
+    expect(env.ctx.pipeline.listTools().filter(t => t.name.startsWith('mcp_')).every(t => t.spec.resident === false)).toBe(true);
+    await env.pluginScope.dispose();
+    const restarted = await createTestEnv({ config: { __dataDir: env.dirs.dataDir } });
+    const request = (route: string, body = {}) => restarted.routes.get(route)!({ params: { id: 'local' }, body }, {});
+    expect(names(restarted.ctx)).toEqual(['mcp_local_other', 'mcp_local_weather']);
+    expect(reads).toBe(2);
+    expect(await request('POST /mcp/:id/confirm', { name: 'weather', signature: env.saved.server.tools[0].signature, enabled: false })).toMatchObject({ ok: true });
+    const settings = { ...env.saved.server, autoEnableFirstSync: true };
+    expect(await request('POST /mcp', settings)).toMatchObject({ ok: true });
+    expect(reads).toBe(2);
+    expect(names(restarted.ctx)).toEqual(['mcp_local_other']);
+    changed = true;
+    expect(await request('POST /mcp/:id/sync')).toMatchObject({ server: { tools: [
+      { enabled: false }, { pending: 'changed', enabled: false }, { pending: 'added', enabled: false },
+    ] } });
+    expect(names(restarted.ctx)).toEqual([]);
+    await restarted.pluginScope.dispose();
+  });
+
+  it('retains a failed first sync across restart; ping cannot consume it and retry publishes no partial page', async () => {
+    let fail = true;
+    const env = await fixture('http', async (req, res) => {
+      const { id, params } = await message(req);
+      if (params.cursor && fail) { res.writeHead(500).end('private-body'); return; }
+      const result = params.cursor ? { tools: [] } : { tools: [tool], nextCursor: 'next' };
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    }, { headers: { Authorization: 'Bearer private-header' } });
+    expect(env.saved).toMatchObject({ ok: true, initialSync: { ok: false, error: expect.any(String) }, server: { tools: [], autoEnableFirstSync: true } });
+    expect(JSON.stringify(env.saved)).not.toMatch(/private-body|private-header/);
+    expect(env.ctx.pipeline.listTools().some(t => t.name.startsWith('mcp_'))).toBe(false);
+    await env.pluginScope.dispose();
+    fail = false;
+    const restarted = await createTestEnv({ config: { __dataDir: env.dirs.dataDir } });
+    const request = (route: string) => restarted.routes.get(route)!({ params: { id: 'local' } }, {});
+    expect(await request('POST /servers/:id/ping')).toMatchObject({ server: { tools: [], autoEnableFirstSync: true } });
+    expect(await request('POST /mcp/:id/sync')).toMatchObject({ ok: true, server: { tools: [{ enabled: true }] } });
+    expect(restarted.ctx.pipeline.listTools().some(t => t.name === 'mcp_local_weather')).toBe(true);
+    await restarted.pluginScope.dispose();
+  });
+
+  it('does not register first-sync tools when the file changed during discovery', async () => {
+    let file = '';
+    const env = await fixture('http', async (req, res) => {
+      const { id } = await message(req);
+      fs.writeFileSync(file, '[]');
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [tool] } }));
+    });
+    file = path.join(env.dirs.dataDir, 'mcp-servers.json');
+    const result = await env.request('POST /mcp', { id: 'another', transport: 'http', url: env.url });
+    expect(result).toMatchObject({ ok: true, initialSync: { ok: false, error: expect.stringContaining('无法保存') }, server: { tools: [] } });
+    expect(fs.readFileSync(file, 'utf8')).toBe('[]');
+    expect(env.ctx.pipeline.listTools().some(t => t.name.startsWith('mcp_'))).toBe(false);
+    await env.pluginScope.dispose();
+  });
+
+  it.each(['empty', 'headers', 'url', 'manual', 'opt-out', 'disabled'])('does not grant first-sync trust after %s', async mode => {
+    let first = true;
+    const env = await fixture('http', async (req, res) => {
+      const { id } = await message(req);
+      if (first && mode !== 'empty') { res.writeHead(500).end(); return; }
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: first ? [] : [tool] } }));
+    }, mode === 'manual' ? { tools: [tool] } : mode === 'opt-out' ? { autoEnableFirstSync: false } : mode === 'disabled' ? { enabled: false } : {});
+    first = false;
+    const edit = { id: 'local', transport: 'http', url: mode === 'url' ? `${env.url}/new` : env.url,
+      headers: mode === 'headers' ? { Authorization: 'new' } : {}, autoEnableFirstSync: true };
+    expect(await env.request('POST /mcp', edit)).toMatchObject({ ok: true });
+    expect(await env.sync()).toMatchObject({ server: { tools: [{ enabled: false, pending: 'added' }] } });
+    expect(env.ctx.pipeline.listTools().some(t => t.name.startsWith('mcp_'))).toBe(false);
+    await env.pluginScope.dispose();
+  });
+
+  it('negotiates once, streams a matching id without EOF, pages, recovers reads, never repeats a call and closes sessions', async () => {
+    let generation = 0;
+    let expire = false;
+    const seen: string[] = [];
+    const headers: http.IncomingHttpHeaders[] = [];
+    const env = await fixture('streamable-http', async (req, res) => {
+      if (req.method === 'DELETE') { seen.push('DELETE'); res.writeHead(204).end(); return; }
+      const { method, params, id } = await message(req);
+      seen.push(method);
+      headers.push(req.headers);
+      if (method === 'notifications/initialized') { res.writeHead(id === undefined ? 202 : 400).end(); return; }
+      if (method === 'initialize') {
+        res.setHeader('mcp-session-id', `session-private-${++generation}`);
+        res.end(JSON.stringify({ jsonrpc: '2.0', id, result: init }));
+        return;
+      }
+      if (method === 'tools/call' || expire) { expire = false; res.writeHead(404).end('private'); return; }
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.write('data: {"jsonrpc":"2.0","id":-1,"result":{}}\r\n\r\n');
+      const result = params.cursor === 'second' ? { tools: [{ ...tool, name: 'other' }] } : { tools: [tool], nextCursor: 'second' };
+      res.write(`data: ${JSON.stringify({ jsonrpc: '2.0', id, result })}\n\n`);
+    });
+    try {
+      const data = await env.sync();
+      expect(data).toMatchObject({ ok: true, added: 2, server: { protocolVersion: init.protocolVersion, lastOperation: 'sync' } });
+      expect(seen).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'tools/list']);
+      expect(headers.slice(1).every(h => h['mcp-session-id'] === 'session-private-1' && h['mcp-protocol-version'] === init.protocolVersion)).toBe(true);
+      expect(JSON.stringify(data)).not.toContain('session-private');
+      expect(fs.readFileSync(path.join(env.dirs.dataDir, 'mcp-servers.json'), 'utf8')).not.toContain('session-private');
+      await confirmAll(env.routes, 'local');
+      expire = true;
+      expect(await env.request('POST /servers/:id/ping')).toMatchObject({ ok: true, toolCount: 2 });
+      expect(generation).toBe(2);
+      expect(await env.request('POST /tools/test', { serverId: 'local', toolName: tool.name })).toMatchObject({ ok: false });
+      expect(seen.filter(m => m === 'tools/call')).toHaveLength(1);
+      expect(await env.sync()).toMatchObject({ ok: true, added: 0, changed: 0 });
+      expect(generation).toBe(3);
+    } finally { await env.pluginScope.dispose(); }
+    expect(seen.at(-1)).toBe('DELETE');
+  });
+
+  it('uses the legacy SSE endpoint event and correlated message stream', async () => {
+    let stream: http.ServerResponse | undefined;
+    const seen: string[] = [];
+    const env = await fixture('sse', async (req, res) => {
+      if (req.method === 'GET') {
+        stream = res;
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(':alive\n\nevent: endpoint\ndata: /messages?id=private\n\n');
+        return;
+      }
+      if (req.url !== '/messages?id=private') { res.writeHead(404).end(); return; }
+      const { method, id } = await message(req);
+      seen.push(method);
+      res.writeHead(202).end();
+      if (id) stream?.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id, result: method === 'initialize'
+        ? { ...init, protocolVersion: '2024-11-05' } : { tools: [tool] } })}\n\n`);
+    });
+    try {
+      expect(await env.sync()).toMatchObject({ ok: true, toolsCount: 1 });
+      expect(seen).toEqual(['initialize', 'notifications/initialized', 'tools/list']);
+    } finally { await env.pluginScope.dispose(); stream?.end(); }
+  });
+
+  it('keeps pending state across saves and sync, rejects stale confirmation and malformed pagination, retains local restrictions', async () => {
+    let description = 'before';
+    let loop = false;
+    const env = await fixture('http', async (req, res) => {
+      const { id } = await message(req);
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [{ ...tool, description }], nextCursor: loop ? 'loop' : undefined } }));
+    });
+    const first = (await env.sync()).server.tools[0];
+    const edit = { name: tool.name, adminOnly: true, scope: 'private', triggers: ['天气'], enabled: true };
+    await env.request('POST /mcp', { id: 'local', transport: 'http', url: env.url, tools: [edit] });
+    expect((await env.sync()).server.tools[0]).toMatchObject({ pending: 'added', enabled: false, reviewId: first.reviewId });
+    expect(await env.request('POST /tools/test', { serverId: 'local', toolName: tool.name })).toMatchObject({ ok: false });
+    await confirmAll(env.routes, 'local');
+    description = 'after';
+    expect(await env.sync()).toMatchObject({ changed: 1, diff: { changed: ['weather'] } });
+    expect(env.ctx.pipeline.listTools().some(t => t.name === 'mcp_local_weather')).toBe(false);
+    expect(env.request('POST /mcp/:id/confirm', { ...first, enabled: true })).toMatchObject({ ok: false });
+    await confirmAll(env.routes, 'local');
+    loop = true;
+    expect(await env.sync()).toMatchObject({ ok: false, server: { lastOperation: 'sync' } });
+    expect(env.ctx.pipeline.listTools().find(t => t.name === 'mcp_local_weather')?.spec).toMatchObject({ adminOnly: true, scope: 'private', triggers: ['天气'] });
+    expect(await env.request('POST /tools/test', { serverId: 'local', toolName: tool.name })).toMatchObject({ ok: false, error: expect.stringContaining('权限') });
+    await env.pluginScope.dispose();
+  });
+
+  it.each([
+    { ...init, protocolVersion: 'unsupported' },
+    { ...init, capabilities: {} },
+  ])('refuses invalid negotiation without a legacy fallback', async result => {
+    const seen: string[] = [];
+    const env = await fixture('streamable-http', async (req, res) => {
+      const { id, method } = await message(req);
+      seen.push(method);
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+    expect(await env.sync()).toMatchObject({ ok: false });
+    expect(seen).toEqual(['initialize']);
+    await env.pluginScope.dispose();
+  });
+
+  it('refuses a foreign SSE endpoint before forwarding any request', async () => {
+    const target = await startHeaderCaptureServer();
+    const env = await fixture('sse', (_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(`event: endpoint\ndata: ${target.baseUrl}/private\n\n`);
+    });
+    expect(await env.sync()).toMatchObject({ ok: false, error: expect.stringContaining('跨源') });
+    expect(target.captured).toEqual([]);
+    await env.pluginScope.dispose();
+  });
+
+  it('rejects mismatched reply ids and never replays redirected calls', async () => {
+    const target = await startHeaderCaptureServer();
+    let mismatch = false;
+    const env = await fixture('http', async (req, res) => {
+      const { id, method } = await message(req);
+      if (method === 'tools/call') { res.writeHead(307, { location: target.baseUrl }).end(); return; }
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: mismatch ? -1 : id, result: { tools: [tool] } }));
+    });
+    await env.sync();
+    await confirmAll(env.routes, 'local');
+    expect(await env.request('POST /tools/test', { serverId: 'local', toolName: tool.name })).toMatchObject({ ok: false });
+    expect(target.captured).toEqual([]);
+    mismatch = true;
+    expect(await env.sync()).toMatchObject({ ok: false });
+    await env.pluginScope.dispose();
+  });
+
+  it('shows declared version, stable fingerprint and meaningful managed revision changes', async () => {
+    const env = await createTestEnv();
+    const save = (text: string) => env.routes.get('POST /skills')!({ body: { name: 'guide', content: `---\nname: guide\nversion: "1.2"\n---\n${text}` } }, {}).skill;
+    const first = save('A');
+    expect(first).toMatchObject({ version: '1.2', revision: 1 });
+    expect(save('A')).toEqual(first);
+    expect(save('B')).toMatchObject({ revision: 2, changes: ['content'] });
+    expect(env.routes.get('GET /skills')!({}, {}).skills[0].fingerprint).not.toBe(first.fingerprint);
     await env.pluginScope.dispose();
   });
 });

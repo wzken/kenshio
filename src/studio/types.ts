@@ -45,6 +45,7 @@ export interface StudioApi {
 
 export interface CognitiveApiOptions {
   db: Database;
+  personaTools?: () => ReturnType<typeof import('./persona-api.ts').personaToolSources>;
   cognitive?: CognitiveLedger;
   recall?: RecallService;
   distiller?: { distill(scopeKey: ScopeKey): Promise<DistillResult> };

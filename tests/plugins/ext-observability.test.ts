@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { Context, type ToolPolicy, type ToolSpec } from '../../src/contracts.ts';
+import * as storageSqlite from '../../src/plugins/storage-sqlite/index.ts';
 import { openCompatDatabase } from '../../src/plugins/storage-sqlite/sqlite-driver.ts';
 import * as extObservability from '../../plugins/ext-observability.ts';
 
@@ -11,17 +12,11 @@ async function createTestEnv(
   dbPath?: string,
 ) {
   const ctx = new Context();
-  const { db } = openCompatDatabase(dbPath ?? ':memory:');
+  await ctx.plugin(storageSqlite, { dataDir: dbPath ? path.dirname(dbPath) : '', dbPath: dbPath ?? ':memory:' });
+  const { db } = ctx.storage;
   const tools = new Map<string, { spec: ToolSpec; policy?: ToolPolicy }>();
   const routes = new Map<string, (req: any, res: any) => any>();
   const pages: any[] = [];
-
-  ctx.provide('storage', {
-    db,
-    migrate(_owner: string, _ver: number, ddl: string[]) {
-      for (const sql of ddl) db.exec(sql);
-    },
-  } as any);
 
   ctx.provide('pipeline', {
     registerTool(spec: ToolSpec) {
@@ -53,19 +48,108 @@ async function createTestEnv(
     },
   } as any);
 
-  await ctx.plugin(
-    {
-      name: extObservability.name,
-      inject: extObservability.inject.required,
-      apply: extObservability.apply,
-    },
-    config,
-  );
+  try {
+    await ctx.plugin(
+      {
+        name: extObservability.name,
+        inject: extObservability.inject.required,
+        apply: extObservability.apply,
+      },
+      config,
+    );
+  } catch (error) {
+    await ctx.root.fiber.dispose();
+    throw error;
+  }
 
   return { ctx, db, tools, routes, pages };
 }
 
 describe('ext-observability plugin', () => {
+  it('uses the same bounded rows for rankings, weighted cache hits and the selected trend', async () => {
+    const { ctx, db, routes } = await createTestEnv();
+    const hour = 3_600_000;
+    const now = Date.parse('2026-12-06T11:20:00.000Z');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      const insert = db.prepare(`INSERT INTO usage_metrics (hour_bucket, model_uid, session_id, prompt_tokens, cached_tokens, calls)
+        VALUES (?, ?, ?, ?, ?, 1)`);
+      for (const [age, prompt, cached] of [[-1, 120, 0], [0, 90, 30], [1, 10, 10], [71, 100, 0], [72, 800, 0]] as const) {
+        insert.run((Math.floor(now / hour) - age) * hour, `model-${age}`, 'session', prompt, cached);
+      }
+      const summary = (range: string) => routes.get('GET /summary')!({ query: { range } }, {});
+      const data = summary('3d');
+      expect(data).toMatchObject({ range: '3d', totalTokens: 200, cacheHitRate: 0.2, bySession: [expect.objectContaining({ cacheHitRate: 0.2 })] });
+      expect(data.trend).toHaveLength(24);
+      expect(data.trend[0]).toMatchObject({ totalTokens: 100, cacheHitRate: 0 });
+      expect(data.trend[1]).toMatchObject({ totalTokens: 0, cacheHitRate: null });
+      expect(data.trend[23]).toMatchObject({ totalTokens: 100, cacheHitRate: 0.4 });
+      for (const [range, tokens, size] of [['24h', 100, 24], ['7d', 1000, 28], ['30d', 1000, 30]] as const) {
+        const result = summary(range);
+        expect(result.totalTokens).toBe(tokens);
+        expect(result.trend).toHaveLength(size);
+        expect(result.trend.reduce((sum: number, row: { totalTokens: number }) => sum + row.totalTokens, 0)).toBe(tokens);
+      }
+    } finally {
+      clock.mockRestore();
+      await ctx.root.fiber.dispose();
+    }
+  });
+
+  it('keeps real attempts separate from usage and does not infer a bot from the session', async () => {
+    const { ctx, routes } = await createTestEnv({
+      modelPrices: { 'ep:chat': { input: 2, cached: 0.5, output: 8 } },
+    });
+    const base = { modelUid: 'ep:chat', sessionId: 'onebot-a:group:1', callerId: 'chat' };
+    const usage = { ...base, task: 'chat' as const, promptTokens: 100, cachedTokens: 40, completionTokens: 10, latencyMs: 45 };
+    try {
+      ctx.emit('llm/attempt', { ...base, botId: 'onebot-a', success: false, latencyMs: 95 });
+      ctx.emit('llm/attempt', { ...base, botId: 'onebot-a', success: true, latencyMs: 45, ttftMs: 0 });
+      ctx.emit('llm/usage', { ...usage, botId: 'onebot-a' });
+      ctx.emit('llm/attempt', { ...base, botId: 'onebot-b', success: true, latencyMs: 10, ttftMs: 8 });
+      ctx.emit('llm/usage', { ...usage, botId: 'onebot-b', promptTokens: 50 });
+      ctx.emit('llm/usage', usage);
+      ctx.emit('llm/attempt', { modelUid: 'failed-only', success: false, latencyMs: 50 });
+      ctx.emit('bot/trace', { sessionId: base.sessionId, stages: [{ name: 'llm', note: 'timeout', ms: 12 }], droppedTools: 0 });
+      for (const range of ['1h', '24h', '7d', '30d']) {
+        const data = routes.get('GET /summary')!({ query: { range } }, {});
+        expect(data).toMatchObject({
+          totalCalls: 3, totalTokens: 280, attempts: 4, failures: 2, failureRate: 0.5, degradedRequests: 1,
+          avgAttemptLatencyMs: 50, avgAttemptTtftMs: 4, firstSamples: 2, timedAttempts: 4, pricedCalls: 3,
+        });
+        expect(data.estimatedCost).toBeCloseTo(0.00056, 10);
+        expect(data.byBot).toHaveLength(3);
+        expect(data.byBot).toEqual(expect.arrayContaining([
+          expect.objectContaining({ botId: 'onebot-a', calls: 1, attempts: 2, failures: 1, avgAttemptTtftMs: 0, avgAttemptLatencyMs: 70, estimatedCost: 0.00022 }),
+          expect.objectContaining({ botId: 'onebot-b', totalTokens: 60, attempts: 1, failureRate: 0 }),
+          expect.objectContaining({ botId: null, totalTokens: 110, attempts: 1, failureRate: 1, avgAttemptTtftMs: null }),
+        ]));
+        expect(data.byModel[1]).toMatchObject({ modelUid: 'failed-only', calls: 0, attempts: 1, estimatedCost: null });
+        expect(data.hourly.reduce((sum: number, row: { failures: number }) => sum + row.failures, 0)).toBe(2);
+      }
+    } finally {
+      await ctx.root.fiber.dispose();
+    }
+  });
+
+  it('distinguishes free, partially priced and unknown charges and excludes missing timing samples', async () => {
+    const { ctx, routes } = await createTestEnv({ modelPrices: {
+      free: { input: 0, cached: 0, output: 0 }, partial: { input: 1, output: 2 },
+      negative: { input: 2, cached: -1, output: 1 }, invalid: { input: '2', cached: 1, output: 1 },
+    } });
+    try {
+      for (const modelUid of ['free', 'partial', 'negative', 'invalid', 'missing']) {
+        ctx.emit('llm/usage', { modelUid, task: 'chat', sessionId: 's', promptTokens: 50, cachedTokens: 10, completionTokens: 5, latencyMs: 10 });
+      }
+      ctx.emit('llm/attempt', { modelUid: 'free', success: true, latencyMs: NaN, ttftMs: -1 });
+      const data = routes.get('GET /summary')!({}, {});
+      expect(data).toMatchObject({ estimatedCost: 0, pricedCalls: 1, unpricedCalls: 4, avgAttemptLatencyMs: null, avgAttemptTtftMs: null });
+      expect(data.byModel.slice(1)).toEqual(Array.from({ length: 4 }, () => expect.objectContaining({ estimatedCost: null, price: null, failureRate: null })));
+    } finally {
+      await ctx.root.fiber.dispose();
+    }
+  });
+
   it('supports 30d and safely falls back for invalid range keys', async () => {
     const { ctx, db, routes } = await createTestEnv({ retentionDays: 30 });
     try {
@@ -90,12 +174,11 @@ describe('ext-observability plugin', () => {
       }
     } finally {
       await ctx.root.fiber.dispose();
-      db.close();
     }
   });
 
   it('counts an exact rolling hour across an hour boundary without backfilling from hourly buckets', async () => {
-    const { ctx, db, routes } = await createTestEnv({ enableTrace: false });
+    const { ctx, routes } = await createTestEnv({ enableTrace: false });
     const now = Date.parse('2026-12-06T11:20:00.000Z');
     const cutoff = now - 3_600_000;
     const clock = vi.spyOn(Date, 'now');
@@ -135,13 +218,15 @@ describe('ext-observability plugin', () => {
         byCaller: [expect.objectContaining({ callerId: 'chat', totalTokens: 80 })],
       });
       expect(summary.hourly).toHaveLength(24);
+      expect(summary.trend).toHaveLength(12);
+      expect(summary.trend[0]).toMatchObject({ start: cutoff, promptTokens: 20, cacheHitRate: 0.25 });
+      expect(summary.trend[11]).toMatchObject({ promptTokens: 40, cacheHitRate: 0.125 });
       expect(getSummary({ query: { range: '24h' } }, {}).totalCalls).toBe(4);
       clock.mockReturnValue(now + 2);
       expect(getSummary({ query: { range: '1h' } }, {}).totalTokens).toBe(660);
     } finally {
       clock.mockRestore();
       await ctx.root.fiber.dispose();
-      db.close();
     }
   });
 
@@ -153,7 +238,6 @@ describe('ext-observability plugin', () => {
         .toThrow('统计数据读取失败，请查看服务端日志。');
     } finally {
       await ctx.root.fiber.dispose();
-      db.close();
     }
   });
 
@@ -168,16 +252,12 @@ describe('ext-observability plugin', () => {
     const now = Date.now();
     const tenDaysAgoBucket = Math.floor((now - 10 * 86_400_000) / 3_600_000) * 3_600_000;
     const threeDaysAgoBucket = Math.floor((now - 3 * 86_400_000) / 3_600_000) * 3_600_000;
-    db.prepare(
+    const insertUsage = db.prepare(
       `INSERT INTO usage_metrics (hour_bucket, model_uid, session_id, prompt_tokens, cached_tokens, completion_tokens, latency_ms, calls)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(tenDaysAgoBucket, 'old:model', 'old:sess', 9999, 0, 999, 100, 1);
-    db.prepare(
-      `INSERT INTO usage_metrics (hour_bucket, model_uid, session_id, prompt_tokens, cached_tokens, completionTokens_placeholder, latency_ms, calls)`.replace(
-        'completionTokens_placeholder',
-        'completion_tokens',
-      ) + ` VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(threeDaysAgoBucket, 'ep1:deepseek-chat', 'onebot:group:1001', 400, 200, 100, 150, 1);
+    );
+    insertUsage.run(tenDaysAgoBucket, 'old:model', 'old:sess', 9999, 0, 999, 100, 1);
+    insertUsage.run(threeDaysAgoBucket, 'ep1:deepseek-chat', 'onebot:group:1001', 400, 200, 100, 150, 1);
 
     ctx.emit('llm/usage', {
       modelUid: 'ep1:deepseek-chat',
@@ -375,6 +455,75 @@ describe('ext-observability plugin', () => {
 });
 
 describe('ext-observability persistence', () => {
+  it('rejects v6 without changing its version, hourly rows, recent rows or schema', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-obs-v6-'));
+    const dbPath = path.join(dir, 'obs.db');
+    try {
+      const ctx = new Context();
+      await ctx.plugin(storageSqlite, { dataDir: dir, dbPath });
+      const { db } = ctx.storage;
+      const old = `model_uid TEXT, session_id TEXT, caller_id TEXT, prompt_tokens INTEGER,
+        cached_tokens INTEGER, completion_tokens INTEGER, latency_ms INTEGER, ttft_ms INTEGER, ttft_calls INTEGER`;
+      db.exec(`CREATE TABLE usage_metrics (hour_bucket INTEGER, ${old}, calls INTEGER,
+        PRIMARY KEY(hour_bucket, model_uid, session_id, caller_id)); CREATE TABLE obs_recent_usage (ts INTEGER, ${old})`);
+      const values = "'m', 'onebot-a:group:1', 'chat', 100, 0, 0, 60, 0, 0";
+      db.prepare(`INSERT INTO usage_metrics VALUES (?, ${values}, 1)`).run(Math.floor(Date.now() / 3_600_000) * 3_600_000);
+      db.prepare(`INSERT INTO obs_recent_usage VALUES (?, ${values})`).run(Date.now());
+      ctx.storage.setMeta('schema_ver:ext-observability', '6');
+      const snapshot = (connection: typeof db) => ({
+        version: connection.prepare("SELECT value FROM meta WHERE key='schema_ver:ext-observability'").get(),
+        schema: connection.prepare('SELECT name, sql FROM sqlite_master ORDER BY name').all(),
+        hourly: connection.prepare('SELECT * FROM usage_metrics').all(),
+        recent: connection.prepare('SELECT * FROM obs_recent_usage').all(),
+      });
+      await ctx.root.fiber.dispose();
+      // 存储服务正常关闭时会 optimize；关闭造库连接之后才是待验证的旧库。
+      const original = openCompatDatabase(dbPath);
+      const before = snapshot(original.db);
+      original.db.close();
+      const bytes = fs.readFileSync(dbPath);
+      await expect(createTestEnv({}, dbPath)).rejects.toThrow(/ext-observability/);
+      expect(fs.readFileSync(dbPath).equals(bytes)).toBe(true);
+      const reopened = openCompatDatabase(dbPath);
+      try {
+        expect(snapshot(reopened.db)).toEqual(before);
+      } finally {
+        reopened.db.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reopens v7 without inventing past observations or freezing old prices', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-obs-v7-'));
+    const dbPath = path.join(dir, 'obs.db');
+    try {
+      const seed = await createTestEnv({}, dbPath);
+      try {
+        expect(seed.ctx.storage.getMeta('schema_ver:ext-observability')).toBe('7');
+        seed.ctx.emit('llm/usage', { task: 'chat', modelUid: 'm', sessionId: 'onebot-a:group:1', callerId: 'chat',
+          promptTokens: 100, cachedTokens: 0, completionTokens: 0, latencyMs: 60 });
+      } finally {
+        await seed.ctx.root.fiber.dispose();
+      }
+      for (const input of [1, 2]) {
+        const env = await createTestEnv({ modelPrices: { m: { input, cached: 0, output: 0 } } }, dbPath);
+        try {
+          for (const range of ['1h', '24h']) {
+            const data = env.routes.get('GET /summary')!({ query: { range } }, {});
+            expect(data).toMatchObject({ totalCalls: 1, totalTokens: 100, estimatedCost: input / 10000,
+              byBot: [{ botId: null, attempts: 0, failureRate: null, avgAttemptLatencyMs: null, avgAttemptTtftMs: null }] });
+          }
+        } finally {
+          await env.ctx.root.fiber.dispose();
+        }
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('reduces the actual SQLite DB + WAL footprint at startup, not just payload length', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-obs-footprint-'));
     const dbPath = path.join(dir, 'obs.db');
@@ -419,11 +568,9 @@ describe('ext-observability persistence', () => {
         expect(usage.count).toBe(1);
       } finally {
         await env.ctx.root.fiber.dispose();
-        env.db.close();
       }
     } finally {
       await seed.ctx.root.fiber.dispose();
-      seed.db.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -445,7 +592,6 @@ describe('ext-observability persistence', () => {
       insert.run(bucket(6), 'kept', 'kept', 100, 0, 10, 1, 1);
     } finally {
       await seed.ctx.root.fiber.dispose();
-      seed.db.close();
     }
     try {
       const env = await createTestEnv({ enableTrace: false }, dbPath);
@@ -456,7 +602,6 @@ describe('ext-observability persistence', () => {
         expect(models).not.toContain('expired');
       } finally {
         await env.ctx.root.fiber.dispose();
-        env.db.close();
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -482,7 +627,6 @@ describe('ext-observability persistence', () => {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(Math.floor(Date.now() / 3_600_000) * 3_600_000, 'model', 'session', 1, 0, 1, 1, 1);
       await seed.ctx.root.fiber.dispose();
-      seed.db.close();
 
       const env = await createTestEnv({ enableTrace: false, traceDbMaxMb: 1 }, dbPath);
       try {
@@ -495,7 +639,6 @@ describe('ext-observability persistence', () => {
         expect(usage.count).toBe(1);
       } finally {
         await env.ctx.root.fiber.dispose();
-        env.db.close();
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -507,11 +650,13 @@ describe('ext-observability persistence', () => {
     const columns = env.db.prepare('PRAGMA table_info(usage_metrics)').all();
     expect(columns).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: 'caller_id', pk: 4 }),
+      expect.objectContaining({ name: 'bot_id', pk: 5 }),
+      expect.objectContaining({ name: 'attempts', dflt_value: '0' }),
+      expect.objectContaining({ name: 'first_samples', dflt_value: '0' }),
       expect.objectContaining({ name: 'ttft_ms', dflt_value: '0' }),
       expect.objectContaining({ name: 'ttft_calls', dflt_value: '0' }),
     ]));
     await env.ctx.root.fiber.dispose();
-    env.db.close();
   });
 
   it('keeps interception counters and the trace ring across a restart (no rate cliff)', async () => {
@@ -541,7 +686,6 @@ describe('ext-observability persistence', () => {
       expect(sum1.zeroTokenRate).toBeCloseTo(0.75, 4);
       expect(env1.routes.get('GET /traces')!({}, {}).traces).toHaveLength(4);
       await env1.ctx.root.fiber.dispose();
-      env1.db.close();
 
       // 重启：新进程/新插件实例，共享同一 SQLite 文件
       const env2 = await createTestEnv({ enableTrace: true, retentionDays: 30 }, dbPath);
@@ -559,7 +703,6 @@ describe('ext-observability persistence', () => {
         expect(traces[3].sessionId).toBe('gated-0');
       } finally {
         await env2.ctx.root.fiber.dispose();
-        env2.db.close();
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -596,7 +739,6 @@ describe('ext-observability persistence', () => {
       const sug1 = env1.routes.get('GET /traces')!({}, {}).toolSuggestions.find((t: any) => t.name === 'weather_query');
       expect(sug1).toMatchObject({ mountCount: 1, uncachedTokens: 400 });
       await env1.ctx.root.fiber.dispose();
-      env1.db.close();
 
       // 重启：toolStats 从 obs_tool_stats 回灌，不能归零（否则"建议常驻"要重新攒 3 次）
       const env2 = await createTestEnv({ enableTrace: false, retentionDays: 30 }, dbPath);
@@ -606,7 +748,6 @@ describe('ext-observability persistence', () => {
         expect(env2.routes.get('GET /traces')!({}, {}).traces).toHaveLength(0); // trace 开关关闭时不回放轨迹
       } finally {
         await env2.ctx.root.fiber.dispose();
-        env2.db.close();
       }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
@@ -706,7 +847,30 @@ describe('ext-observability v2.1.6 脱敏、口径与筛选', () => {
   });
 });
 
-describe('ext-observability v2.1.6 状态持久化', () => {
+describe('ext-observability 状态持久化', () => {
+  it('rejects unreadable or malformed state without creating tables or replacing the file', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-obs-invalid-'));
+    const dbPath = path.join(dir, 'obs.db');
+    const state = path.join(dir, 'plugin-data', 'ext-observability', 'state.json');
+    try {
+      fs.mkdirSync(path.dirname(state), { recursive: true });
+      for (const raw of ['{', 'null', '{}', '{"enableTrace":"true"}', '{"enableTrace":true,"extra":1}']) {
+        fs.writeFileSync(state, raw);
+        await expect(createTestEnv({ enableTrace: true }, dbPath)).rejects.toThrow(/state\.json/);
+        expect(fs.readFileSync(state, 'utf8')).toBe(raw);
+      }
+      const { db } = openCompatDatabase(dbPath);
+      try {
+        expect(db.prepare("SELECT name FROM sqlite_master WHERE name='usage_metrics' OR name GLOB 'obs_*'").all()).toEqual([]);
+        expect(db.prepare("SELECT value FROM meta WHERE key='schema_ver:ext-observability'").get()).toBeUndefined();
+      } finally {
+        db.close();
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('traceEnabled 切换后写入 state.json，重启保持', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-obs-state-'));
     try {
@@ -714,13 +878,11 @@ describe('ext-observability v2.1.6 状态持久化', () => {
       first.routes.get('POST /trace-toggle')!({ body: { enabled: true } }, {});
       expect(fs.existsSync(path.join(dir, 'plugin-data', 'ext-observability', 'state.json'))).toBe(true);
       await first.ctx.root.fiber.dispose();
-      first.db.close();
 
       const second = await createTestEnv({ enableTrace: false, __dataDir: dir });
       const listed = second.routes.get('GET /traces')!({ query: {} }, {}) as any;
       expect(listed.enableTrace).toBe(true);
       await second.ctx.root.fiber.dispose();
-      second.db.close();
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

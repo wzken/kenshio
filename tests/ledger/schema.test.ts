@@ -28,10 +28,17 @@ describe('LEDGER-01 认知 DAG 核心表结构', () => {
     db = undefined;
   });
 
-  it('reinstalls the strengthened cross-subject validation on an existing v9 ledger', () => {
+  it('rejects a weakened cross-subject trigger without replacing it', () => {
     db = openLedgerDb();
     db.exec(`DROP TRIGGER trg_links_supersede_scope;
       CREATE TRIGGER trg_links_supersede_scope BEFORE INSERT ON links BEGIN SELECT 1; END;`);
+    const before = db.serialize();
+    expect(() => initLedgerSchema(db!)).toThrow(/trg_links_supersede_scope/);
+    expect(db.serialize().equals(before)).toBe(true);
+  });
+
+  it('enforces cross-subject validation on a current v9 ledger', () => {
+    db = openLedgerDb();
     initLedgerSchema(db);
     const scopeKey = 'qq:group:100';
     const visibility = 'group_shared';

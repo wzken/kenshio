@@ -109,10 +109,10 @@ export function createApprovalFlow(
   const execute = async (op: PendingApproval, actorId: string, authorized?: () => boolean): Promise<DecisionResult> => {
     try {
       const platform = ctx.get('platform') as PlatformManager | undefined;
-      const network = op.adapterId ?? 'onebot';
-      const adapterId = platform?.listAdapters().find((item) => item.id === network)?.id
-        ?? platform?.listAdapters().find((item) => item.network === 'qq')?.id
-        ?? network;
+      const adapterId = op.adapterId;
+      if (!adapterId || !platform?.listAdapters().some((item) => item.id === adapterId && item.network === 'qq')) {
+        throw new Error('原 QQ 适配器已离线，拒绝执行高危动作');
+      }
       const callRaw = async (targetAction: string, params: Record<string, unknown>, readOnly = false): Promise<unknown> => {
         signal.throwIfAborted();
         if (!platform) throw new Error('平台枢纽未装配，拒绝执行高危动作');
@@ -159,6 +159,7 @@ export function createApprovalFlow(
     options: { allowCrossSession?: boolean; recheckRequester: (adapterId: string) => Promise<void> },
   ): string => {
     if (signal.aborted) return `高危操作 [${action}] 未执行：QQ 动作插件已卸载。`;
+    if (!event || !['onebot', 'milky', 'qq'].includes(event.platform)) return '拒绝执行：当前 QQ 实例不支持审批。';
     const approval = ctx.get('approval');
     if (!approval) {
       return `高危操作 [${action}] 未执行：当前没有可用的审批通道（ctx.approval 未加载）。`;
@@ -170,9 +171,7 @@ export function createApprovalFlow(
       params,
       sessionId: event?.sessionId ?? '',
       requesterId: event?.senderId ?? '',
-      adapterId: event?.platform === 'onebot' || event?.platform === 'milky' || event?.platform === 'qq'
-        ? event?.platform
-        : undefined,
+      adapterId: event.platform,
       ...(options.allowCrossSession === true ? { allowCrossSession: true } : {}),
       recheckRequester: options.recheckRequester,
       createdAt: now,
@@ -204,11 +203,11 @@ export function createApprovalFlow(
         pending.delete(op.id);
         if (outcome === 'allowed-once' && !signal.aborted) {
           const { message } = await execute(op, 'approval');
-          if (op.sessionId && !signal.aborted) {
+          if (op.sessionId && op.adapterId && !signal.aborted) {
             const platform = ctx.get('platform');
             if (platform) {
               await platform
-                .deliverToSession(op.adapterId ?? 'onebot', op.sessionId, message)
+                .deliverToSession(op.adapterId, op.sessionId, message)
                 .catch(() => {});
             }
           }
@@ -238,7 +237,7 @@ export function createApprovalFlow(
 
   const settleLocally = (op: PendingOp, allow: boolean): boolean => {
     if (signal.aborted || op.settled || pending.get(op.id) !== op) return false;
-    if (!ctx.get('approval')?.decide(op.id, allow, allow ? 'QQ 指令确认' : 'QQ 指令取消')) return false;
+    if (!ctx.get('approval')?.claimBlocking(op.id, allow, allow ? 'QQ 指令确认' : 'QQ 指令取消')) return false;
     op.settled = true;
     pending.delete(op.id);
     return true;

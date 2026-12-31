@@ -6,7 +6,10 @@ import type { Context } from '../src/contracts.ts';
 import { createKernel } from '../src/kernel.ts';
 import { defaultMemoryProfile, type MemoryProfileEntry } from '../src/memory-profile.ts';
 import * as memorySystem from '../src/plugins/memory-system.ts';
-import { installMemoryLedger } from '../src/plugins/memory-ledger.ts';
+import * as conversationCore from '../src/plugins/conversation-core.ts';
+import { installConversationLedger } from '../src/plugins/memory-ledger.ts';
+import { createCognitiveLedger } from '../src/ledger/service.ts';
+import { initLedgerSchema } from '../src/ledger/schema.ts';
 import { installMemoryRecent } from '../src/plugins/memory-recent.ts';
 import { COGNITIVE_ROUTES } from '../src/studio/cognitive-api.ts';
 import { createWorkingMemoryAssembler } from '../src/ledger/working-memory.ts';
@@ -52,12 +55,14 @@ afterEach(async () => {
 });
 
 describe('memory capability profiles', () => {
-  it('declares one default memory package and one owner for all its Studio routes', () => {
+  it('declares separate conversation and long-term owners with disjoint Studio routes', () => {
     const profile = defaultMemoryProfile();
-    expect(profile.map(({ plugin }) => plugin.name)).toEqual(['memory-system']);
-    expect(profile[0]?.plugin).toBe(memorySystem);
-    expect(profile[0]?.services).toEqual(['cognitive', 'recentHistory', 'workingMemory', 'recall', 'distiller', 'embeddingBackfill']);
-    expect(memorySystem.studioRoutes).toEqual(COGNITIVE_ROUTES);
+    expect(profile.map(({ plugin }) => plugin.name)).toEqual(['conversation-core', 'memory-system']);
+    expect(profile[0]?.plugin).toBe(conversationCore);
+    expect(profile[1]?.plugin).toBe(memorySystem);
+    expect(profile[0]?.services).toEqual(['cognitive', 'recentHistory', 'workingMemory', 'sessionAccess']);
+    expect(profile[1]?.services).toEqual(['longTermMemory', 'recall', 'distiller', 'embeddingBackfill']);
+    expect([...conversationCore.studioRoutes, ...memorySystem.studioRoutes]).toEqual(COGNITIVE_ROUTES);
     const routeKeys = COGNITIVE_ROUTES.map(({ method, path }) => `${method} ${path}`);
     expect(new Set(routeKeys).size).toBe(routeKeys.length);
   });
@@ -65,7 +70,8 @@ describe('memory capability profiles', () => {
   it('loads the saved scan interval from the unified schema and preserves runtime timezone reads', () => {
     const savedConfig = vi.fn(() => ({ distillIntervalMs: 10_000 }));
     const timezone = () => 'Asia/Shanghai';
-    const [entry] = defaultMemoryProfile(timezone, savedConfig);
+    const [core, entry] = defaultMemoryProfile(timezone, savedConfig);
+    expect(core?.config).toEqual({ timezone });
     expect(savedConfig).toHaveBeenCalledExactlyOnceWith('memory-system', memorySystem.schema);
     expect(entry?.config).toMatchObject({ timezone, distillIntervalMs: 10_000 });
     expect(memorySystem.schema.fields.distillIntervalMs).toMatchObject({ requiresRestart: true });
@@ -112,14 +118,14 @@ describe('memory capability profiles', () => {
     expect(fs.readFileSync(file, 'utf8')).toBe(resaved);
   });
 
-  it('ignores obsolete plugin entries without rewriting operator configuration on startup', async () => {
+  it.each(['memory-distill', 'memory-recent', 'memory-ledger', 'memory-recall'])('rejects obsolete %s without rewriting operator configuration', async (id) => {
     const root = rootDir();
     const file = path.join(root, 'data', 'plugin-configs.json');
     fs.mkdirSync(path.dirname(file));
-    const raw = JSON.stringify({ 'memory-distill': { config: { distillIntervalMs: 12_345 } } }, null, 2);
+    const raw = JSON.stringify({ [id]: { config: { distillIntervalMs: 12_345 } } }, null, 2);
     fs.writeFileSync(file, raw);
     const schedules = vi.spyOn(globalThis, 'setInterval');
-    contexts.push(await boot(undefined, root));
+    await expect(boot(undefined, root).then(ctx => ctx.root.fiber.dispose())).rejects.toThrow(id);
     expect(schedules.mock.calls.some(([, interval]) => interval === 12_345)).toBe(false);
     expect(fs.readFileSync(file, 'utf8')).toBe(raw);
   });
@@ -159,7 +165,7 @@ describe('memory capability profiles', () => {
         name: 'alternative-memory',
         inject: ['storage'],
         apply(ctx: Context) {
-          installMemoryLedger(ctx);
+          installConversationLedger(ctx);
           const base = createRecentHistoryService(ctx.storage.db, { observeLimit: 5 });
           const recentHistory: Context['recentHistory'] = { ...base, buildWindow(input, seq) {
             const frame = base.buildWindow(input, seq);
@@ -172,7 +178,7 @@ describe('memory capability profiles', () => {
           ctx.provide('workingMemory', providedWorkingMemory);
         },
       },
-      services: ['cognitive', 'recentHistory', 'workingMemory'],
+      services: ['cognitive', 'recentHistory', 'workingMemory', 'sessionAccess'],
     };
     const ctx = await start([alternative]);
     expect(ctx.recentHistory).toBe(providedRecent);
@@ -184,20 +190,62 @@ describe('memory capability profiles', () => {
     expect(JSON.stringify(llm.calls.at(-1)?.messages)).toContain('替换窗口标记');
   });
 
-  it('runs a custom profile with just the three required memory services', async () => {
-    const ctx = await start([{
-      plugin: { name: 'minimal-memory', inject: ['storage'], apply(child: Context) {
-        installMemoryLedger(child);
-        installMemoryRecent(child, { observeLimit: 0 });
+  it('boots with only conversation-core and accepts a replacement long-term provider without restarting chat', async () => {
+    const [core] = defaultMemoryProfile();
+    const ctx = await start([core!]);
+    expect(ctx.registry.has(memorySystem)).toBe(false);
+    expect(ctx.cognitive.longTermMode).toBe('off');
+    const { llm, send } = scriptChat(ctx);
+    await send('替换提供者前的原话');
+    const ingress = ctx.ingress;
+    const alternative = await ctx.plugin({
+      name: 'alternative-long-term', inject: ['cognitive'],
+      apply(child: Context) {
+        child.provide('longTermMemory', {
+          mode: 'readonly',
+          context: () => ({ blocks: [], experiences: [{ id: 'example', content: '可替换长期经历' }], selfBlocks: [] }),
+        });
+      },
+    });
+    expect(ctx.cognitive.longTermMode).toBe('readonly');
+    await send('现在可以回想那些经历吗？');
+    const request = llm.calls.at(-1)!;
+    expect(request.systemPrompt).not.toContain('可替换长期经历');
+    expect(JSON.stringify(request.messages)).toContain('可替换长期经历');
+    expect(JSON.stringify(request.messages)).toContain('替换提供者前的原话');
+    await alternative.dispose();
+    expect(ctx.ingress).toBe(ingress);
+    expect(ctx.cognitive.longTermMode).toBe('off');
+    await send('再聊聊今天的天气');
+    expect(JSON.stringify(llm.calls.at(-1)?.messages)).not.toContain('可替换长期经历');
+  });
+
+  it('rejects a custom profile without sessionAccess instead of fabricating permissions', async () => {
+    await expect(boot([{
+      plugin: { name: 'incomplete-memory', inject: ['storage'], apply(child: Context) {
+        initLedgerSchema(child.storage.db);
+        child.provide('cognitive', createCognitiveLedger(child.storage.db));
+        installMemoryRecent(child);
       } },
       services: ['cognitive', 'recentHistory', 'workingMemory'],
+    }]).then(ctx => ctx.root.fiber.dispose())).rejects.toThrow(/sessionAccess/);
+  });
+
+  it('runs a custom conversation profile without long-term tools or writes', async () => {
+    const ctx = await start([{
+      plugin: { name: 'minimal-memory', inject: ['storage'], apply(child: Context) {
+        installConversationLedger(child);
+        installMemoryRecent(child, { observeLimit: 0 });
+      } },
+      services: ['cognitive', 'recentHistory', 'workingMemory', 'sessionAccess'],
     }]);
     expect(ctx.cognitive.personas.getDefault()).toBeDefined();
     expect(ctx.get('recall')).toBeUndefined();
     expect(ctx.get('embeddingBackfill')).toBeUndefined();
     expect(ctx.get('distiller')).toBeUndefined();
-    expect(ctx.pipeline.listTools().filter(({ name, plugin }) => plugin === 'minimal-memory' && name.startsWith('memory_')).map(({ name }) => name).sort())
-      .toEqual(['memory_save', 'memory_supersede']);
+    expect(ctx.sessionAccess.longTermMode).toBe('off');
+    expect(ctx.pipeline.listTools().filter(({ name }) => name.startsWith('memory_'))).toEqual([]);
+    expect(() => ctx.cognitive.personas.addSelfMemory('kenshio', { content: '拒绝写入' })).toThrow(/写入已关闭/);
     const { llm, send } = scriptChat(ctx);
     await send('第一轮测试帐本');
     await send('接着测试近期窗口');
@@ -211,8 +259,8 @@ describe('memory capability profiles', () => {
     ['recentHistory', /recentHistory/],
   ] as const)('rejects a profile missing %s and releases storage for the next boot', async (missing, message) => {
     const profile: readonly MemoryProfileEntry[] = missing === 'cognitive' ? [] : [{
-      plugin: { name: 'ledger-only', inject: ['storage'], apply: (ctx: Context) => installMemoryLedger(ctx) },
-      services: ['cognitive'],
+      plugin: { name: 'ledger-only', inject: ['storage'], apply(ctx: Context) { installConversationLedger(ctx); } },
+      services: ['cognitive', 'sessionAccess'],
     }];
     const root = rootDir();
     await expect(boot(profile, root)).rejects.toThrow(message);

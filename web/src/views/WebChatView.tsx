@@ -1,31 +1,29 @@
+import { SessionList } from './webchat/SessionList';
+import { MessageAttachments, fileNameOf } from './webchat/MessageAttachments';
+import { useRecording } from './webchat/useRecording';
+import { hasAnchor, mergeSavedMessages, useHistory, type ChatMessage, type ChatSession, type ChatFile } from './webchat/history';
+import { HistorySearch } from './webchat/HistorySearch';
 import * as React from 'react';
 import {
   ArrowDown,
-  ArrowDownToLine,
   Bot,
   Brain,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
-  FileCode2,
-  FileSpreadsheet,
+  GitBranch,
   FileText,
-  Image as ImageIcon,
   Loader2,
-  MessageSquarePlus,
   Mic,
   PanelRightOpen,
   Paperclip,
-  Pencil,
   Quote,
   RefreshCw,
-  Search,
   Send,
   Sparkles,
   Square,
   Terminal,
-  Trash2,
   User,
   Users,
   X,
@@ -33,21 +31,8 @@ import {
 import { Modal } from '../components/ui/coss';
 import { ArtifactDrawer, type ArtifactItem } from '../components/ArtifactDrawer';
 import { MarkdownText } from '../components/Markdown';
-import { api, authHeaders, cn, formatTimeShort, errorCopy } from '../lib/utils';
+import { api, authHeaders, cn, errorCopy } from '../lib/utils';
 import type { ApprovalDecisionResult, PendingApproval } from '../types';
-
-interface ChatFile {
-  name?: string;
-  file?: string;
-  url?: string;
-}
-
-interface Deliverable {
-  path: string;
-  title?: string;
-  mime?: string;
-  kind: 'markdown' | 'code' | 'image' | 'table' | 'file';
-}
 
 interface PendingUpload {
   name: string;
@@ -59,40 +44,8 @@ const DATA_FILE_ACCEPT = '.csv,.xlsx,.pdf,.txt,.md,.json';
 const DATA_FILE_EXTS = new Set(['.csv', '.xlsx', '.pdf', '.txt', '.md', '.json']);
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_PENDING_TOTAL_BYTES = 24 * 1024 * 1024;
-const MAX_TRANSCRIBE_BYTES = 5 * 1024 * 1024;
-
-interface ChatMessage {
-  role: 'user' | 'assistant';
-  text: string;
-  atomId?: string;
-  images?: string[];
-  audios?: string[];
-  files?: ChatFile[];
-  deliverables?: Deliverable[];
-  reasoning?: string;
-  telemetry?: {
-    route?: string;
-    totalMs?: number;
-    promptTokens?: number;
-    cachedTokens?: number;
-    completionTokens?: number;
-    cacheHitRate?: number;
-    tools?: string[];
-  };
-  ts: string;
-}
-
-interface ChatSession {
-  id: string;
-  chatType: 'private' | 'group';
-  title: string;
-  updatedAt: string;
-  messages?: ChatMessage[];
-}
-
 interface ChatDefaults {
   defaultMode?: string;
-  mockGroupId?: string;
   senderId?: string;
 }
 
@@ -190,27 +143,6 @@ const STARTER_PROMPTS = [
   },
 ];
 
-function fileNameOf(file: ChatFile): string {
-  if (file.name) return file.name;
-  const raw = file.file || file.url || 'download';
-  return raw.split('/').pop()?.split('?')[0] || 'download';
-}
-
-function fileExtOf(name: string): string {
-  const m = name.match(/\.([a-zA-Z0-9]{1,8})$/);
-  return m ? m[1].toUpperCase() : 'FILE';
-}
-
-function isImage(file: ChatFile): boolean {
-  return /\.(png|jpe?g|webp|gif)$/i.test(fileNameOf(file));
-}
-
-function mergeSavedMessages(current: ChatMessage[], saved: ChatMessage[]): ChatMessage[] {
-  const known = new Set(current.map((item) => item.atomId));
-  const added = saved.filter((item) => item.atomId && !known.has(item.atomId));
-  return added.length ? [...current, ...added].sort((a, b) => a.ts.localeCompare(b.ts)) : current;
-}
-
 function ReasoningAccordion({ reasoning }: { reasoning: string }) {
   const [open, setOpen] = React.useState(false);
   return (
@@ -250,9 +182,11 @@ export function WebChatView({
   const [sessions, setSessions] = React.useState<ChatSession[]>([]);
   const [sessionFilter, setSessionFilter] = React.useState('');
   const [activeId, setActiveId] = React.useState('');
-  const [chatDefaults, setChatDefaults] = React.useState<ChatDefaults>({});
+  const [total, setTotal] = React.useState(0);
+  const [branching, setBranching] = React.useState(false);
+  const filterRef = React.useRef('');
   const [newChatMode, setNewChatMode] = React.useState<'private' | 'group'>('private');
-  const [messages, setMessages] = React.useState<ChatMessage[]>([]);
+
   const [draft, setDraft] = React.useState('');
   const [pendingFiles, setPendingFiles] = React.useState<PendingUpload[]>([]);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
@@ -267,14 +201,9 @@ export function WebChatView({
   const [previewImage, setPreviewImage] = React.useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = React.useState<ChatSession | null>(null);
   const [deleting, setDeleting] = React.useState(false);
-  const [renamingId, setRenamingId] = React.useState('');
-  const [renameDraft, setRenameDraft] = React.useState('');
-  const [renaming, setRenaming] = React.useState(false);
   const [streaming, setStreaming] = React.useState<StreamingState>(EMPTY_STREAM);
   const [activePanel, setActivePanel] = React.useState<WebChatPanel>(null);
   const [drawerWidth, setDrawerWidth] = React.useState(420);
-  const [recording, setRecording] = React.useState(false);
-  const [transcribing, setTranscribing] = React.useState(false);
   const [quotedMessage, setQuotedMessage] = React.useState<ChatMessage | null>(null);
   const [showScrollBottom, setShowScrollBottom] = React.useState(false);
   const [dragActive, setDragActive] = React.useState(false);
@@ -293,55 +222,53 @@ export function WebChatView({
   const sendInFlightRef = React.useRef(new Set<string>());
   const streamSeqRef = React.useRef(0);
   const streamTurnRef = React.useRef('');
-  const mediaRecorderRef = React.useRef<MediaRecorder | null>(null);
-  const recordingStreamRef = React.useRef<MediaStream | null>(null);
-  const recordingChunksRef = React.useRef<Blob[]>([]);
-  const recordingCancelledRef = React.useRef(false);
-  const recordingStartRef = React.useRef(false);
-  const mountedRef = React.useRef(true);
+  const { recording, transcribing, startRecording, stopRecording, cancelRecording } =
+    useRecording(activeId, activeIdRef, textareaRef, setDraft, showToast, authDisabled, sending);
+  const { messages, setMessages, loadHistory, clearHistory, earlier, busy, error: historyError, focus, returnToLive } =
+    useHistory(listRef, pinnedToBottomRef, activeIdRef);
 
   const activate = React.useCallback((sessionId: string) => {
     autoSelectSessionRef.current = false;
+    if (activeIdRef.current !== sessionId) clearHistory();
     activeIdRef.current = sessionId;
     setActiveId(sessionId);
-  }, []);
+  }, [clearHistory]);
 
-  const loadSessions = React.useCallback(async (selectId?: string) => {
+  const loadSessions = React.useCallback(async (selectId?: string, offset = 0, filterOnly = false) => {
     const request = ++sessionLoadRef.current;
     if (authDisabled) {
       setSessions([]);
       activate('');
       autoSelectSessionRef.current = true;
-      setMessages([]);
+      clearHistory();
       setLoading(false);
       return;
     }
     setLoading(true);
     try {
-      const data = await api<{ sessions: ChatSession[]; defaults?: ChatDefaults }>(
+      const data = await api<{ sessions: ChatSession[]; total: number; defaults?: ChatDefaults }>(
         'GET',
-        `/api/ext/${WEBCHAT}/sessions?limit=100`,
+        `/api/ext/${WEBCHAT}/sessions?limit=100&offset=${offset}&q=${encodeURIComponent(filterRef.current)}`,
       );
       if (request !== sessionLoadRef.current) return;
-      const next = Array.isArray(data.sessions) ? data.sessions : [];
-      setSessions(next);
+      const next = data.sessions;
+      if (!Array.isArray(next) || next.some((item) => !item.id || 'messages' in item)) throw new Error('会话列表格式无效');
+      setTotal(data.total);
+      setSessions((old) => {
+        if (!offset && !selectId) return next;
+        const combined = offset ? [...old, ...next] : [...next, ...old.filter((item) => !next.some((row) => row.id === item.id))];
+        return [...new Map(combined.map((item) => [item.id, item])).values()].slice(0, data.total);
+      });
       if (data.defaults) {
-        setChatDefaults(data.defaults);
         if (!choseNewChatModeRef.current && (data.defaults.defaultMode === 'group' || data.defaults.defaultMode === 'private')) {
           setNewChatMode(data.defaults.defaultMode);
         }
       }
-      if (selectId && activeIdRef.current !== selectId) return;
-      const currentId = activeIdRef.current;
-      const target = currentId || (autoSelectSessionRef.current ? next[0]?.id : undefined);
+      if (filterOnly || offset || (selectId && activeIdRef.current !== selectId)) return;
+      const target = activeIdRef.current || (autoSelectSessionRef.current ? next[0]?.id : undefined);
       if (target) {
-        const found = next.find((item) => item.id === target);
         activate(target);
-        setMessages((current) => target === currentId && current.length
-          ? mergeSavedMessages(current, found?.messages ?? [])
-          : found?.messages ?? []);
-      } else {
-        setMessages([]);
+        if (!sendInFlightRef.current.has(target) || next.some((item) => item.id === target)) void loadHistory(target);
       }
     } catch (err) {
       if (request === sessionLoadRef.current) {
@@ -350,7 +277,16 @@ export function WebChatView({
     } finally {
       if (request === sessionLoadRef.current) setLoading(false);
     }
-  }, [activate, authDisabled, showToast]);
+  }, [activate, authDisabled, clearHistory, loadHistory, showToast]);
+
+  React.useEffect(() => {
+    if (sessionFilter === filterRef.current) return;
+    const timer = window.setTimeout(() => {
+      filterRef.current = sessionFilter;
+      void loadSessions(undefined, 0, true);
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [sessionFilter, loadSessions]);
 
   const closeSse = React.useCallback(() => {
     sseAbortRef.current?.abort();
@@ -502,7 +438,7 @@ export function WebChatView({
         if (event === 'message_saved') {
           const payload = data as { sessionId?: string; turnId?: string; message?: ChatMessage } | null;
           const saved = payload?.message;
-          if (payload?.sessionId !== sessionId || !saved?.atomId) return;
+          if (payload?.sessionId !== sessionId || !saved || !hasAnchor(saved)) return;
           setMessages((current) => mergeSavedMessages(current, [saved]));
           if (
             saved.role === 'assistant'
@@ -661,7 +597,10 @@ export function WebChatView({
   const selectSession = (session: ChatSession) => {
     if (session.id === activeIdRef.current) return;
     activate(session.id);
-    setMessages(session.messages ?? []);
+    setPendingFiles([]);
+    setDraft('');
+    setPreviewImage(null);
+    void loadHistory(session.id);
     streamSeqRef.current = 0;
     streamTurnRef.current = '';
     setSending(false);
@@ -674,29 +613,31 @@ export function WebChatView({
     void connectSse(session.id);
   };
 
-  const commitRenameSession = async (sessionId: string) => {
-    const title = renameDraft.trim();
-    if (!title) {
-      setRenamingId('');
-      return;
-    }
-    setRenaming(true);
+  const branch = async (message: ChatMessage) => {
+    if (!activeId || branching || recording || transcribing) return;
+    setBranching(true);
     try {
-      const res = await api<{ ok?: boolean; error?: string }>('PATCH', `/api/ext/${WEBCHAT}/sessions/${encodeURIComponent(sessionId)}`, { title });
-      if (res.ok === false) throw new Error(res.error || '重命名失败');
-      setSessions((current) => current.map((item) => (item.id === sessionId ? { ...item, title } : item)));
-      setRenamingId('');
-      showToast('会话标题已更新', 'success');
-    } catch (err) {
-      showToast(errorCopy('重命名会话失败', '请稍后重试', err), 'error');
+      const result = await api<{ ok: boolean; session: ChatSession }>('POST', `/api/ext/${WEBCHAT}/sessions/${encodeURIComponent(activeId)}/branch`, {
+        cursor: message.cursor, atomId: message.atomId,
+      });
+      if (!result.ok) throw new Error();
+      if (activeIdRef.current !== activeId) return;
+      setSessionFilter('');
+      filterRef.current = '';
+      selectSession(result.session);
+      void loadSessions(result.session.id);
+      showToast('分支已创建。历史文本仅供查看，引用后可继续追问。', 'success');
+    } catch {
+      showToast('未能创建分支，请刷新历史后重试。', 'error');
     } finally {
-      setRenaming(false);
+      setBranching(false);
     }
   };
 
   const newChat = () => {
     activate('');
-    setMessages([]);
+    setPendingFiles([]);
+    setPreviewImage(null);
     setDraft('');
     streamSeqRef.current = 0;
     streamTurnRef.current = '';
@@ -748,7 +689,8 @@ export function WebChatView({
     if (!pendingDelete) return;
     setDeleting(true);
     try {
-      await api('DELETE', `/api/ext/${WEBCHAT}/sessions/${encodeURIComponent(pendingDelete.id)}`);
+      const result = await api<{ ok: boolean; error?: string }>('DELETE', `/api/ext/${WEBCHAT}/sessions/${encodeURIComponent(pendingDelete.id)}`);
+      if (!result.ok) throw new Error(result.error || '删除会话失败');
       if (pendingDelete.id === activeIdRef.current) newChat();
       setPendingDelete(null);
       await loadSessions();
@@ -821,7 +763,7 @@ export function WebChatView({
         }
       }
     }
-    if (!source.text.trim()) {
+    if (source.snapshot || !source.text.trim()) {
       showToast('这条消息没有可重生成的文本内容', 'info');
       return;
     }
@@ -861,205 +803,10 @@ export function WebChatView({
         showToast(`${file.name} 读取失败，请重新选择或刷新页面后重试`, 'error');
       }
     }
-    if (incoming.length) setPendingFiles((current) => [...current, ...incoming].slice(0, 6));
+    if (activeIdRef.current === activeId && incoming.length) setPendingFiles((current) => [...current, ...incoming].slice(0, 6));
   };
 
-  const releaseRecordingStream = () => {
-    const stream = recordingStreamRef.current;
-    recordingStreamRef.current = null;
-    stream?.getTracks().forEach((track) => track.stop());
-  };
-
-  const transcribeRecording = async (blob: Blob): Promise<void> => {
-    if (!blob.size) {
-      showToast('没有录到声音，请靠近麦克风重试或直接输入文字', 'error');
-      return;
-    }
-    if (blob.size > MAX_TRANSCRIBE_BYTES) {
-      showToast('录音不能超过 5MB，请缩短录音后重试', 'error');
-      return;
-    }
-    setTranscribing(true);
-    try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? ''));
-        reader.onerror = () => reject(new Error('读取录音失败'));
-        reader.readAsDataURL(blob);
-      });
-      const mime = blob.type.split(';', 1)[0]?.toLowerCase() ?? '';
-      const extension = mime === 'audio/mp4' || mime === 'audio/x-m4a' || mime === 'audio/m4a'
-        ? 'm4a'
-        : mime === 'audio/ogg'
-          ? 'ogg'
-          : mime === 'audio/wav' || mime === 'audio/x-wav' || mime === 'audio/wave'
-            ? 'wav'
-            : mime === 'audio/mpeg' || mime === 'audio/mp3'
-              ? 'mp3'
-              : 'webm';
-      const result = await api<{ ok?: boolean; text?: string; error?: string }>(
-        'POST',
-        `/api/ext/${WEBCHAT}/transcribe`,
-        { audio: dataUrl, filename: `recording.${extension}` },
-      );
-      if (result.ok === false) {
-        showToast(String(result.error || '语音转写失败，请检查语音模型配置后重试'), 'error');
-        return;
-      }
-      const text = String(result.text ?? '').trim();
-      if (!text) {
-        showToast('没有识别到语音内容，请靠近麦克风重试或直接输入文字', 'error');
-        return;
-      }
-      setDraft((current) => (current.trim() ? `${current.trimEnd()}\n${text}` : text));
-      textareaRef.current?.focus();
-      showToast('语音已转写，请确认后发送', 'success');
-    } catch (err) {
-      showToast(errorCopy('语音转写失败', '请检查语音模型配置后重试', err), 'error');
-    } finally {
-      setTranscribing(false);
-    }
-  };
-
-  const beginRecording = async (): Promise<void> => {
-    if (recording || transcribing || sending) return;
-    if (authDisabled) {
-      showToast('无鉴权模式已禁止录音，请登录后再试', 'error');
-      return;
-    }
-    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      showToast('当前浏览器不支持录音，请切换到最新版 Chrome 或 Edge，或直接输入文字', 'error');
-      return;
-    }
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch (error) {
-      const name = error && typeof error === 'object' && 'name' in error
-        ? String((error as { name?: unknown }).name ?? '')
-        : '';
-      showToast(
-        name === 'NotAllowedError' || name === 'SecurityError'
-          ? '麦克风权限被拒绝，请在浏览器地址栏允许麦克风后重试'
-          : '无法启动麦克风，请检查系统录音权限后重试',
-        'error',
-      );
-      return;
-    }
-    if (!mountedRef.current) {
-      stream.getTracks().forEach((track) => track.stop());
-      return;
-    }
-
-    const preferredMime = [
-      'audio/webm;codecs=opus',
-      'audio/webm',
-      'audio/ogg;codecs=opus',
-      'audio/mp4',
-    ].find((mime) => MediaRecorder.isTypeSupported(mime));
-    let recorder: MediaRecorder;
-    try {
-      recorder = preferredMime
-        ? new MediaRecorder(stream, { mimeType: preferredMime })
-        : new MediaRecorder(stream);
-    } catch {
-      stream.getTracks().forEach((track) => track.stop());
-      showToast('无法启动录音，请检查麦克风设备后重试', 'error');
-      return;
-    }
-
-    recordingStreamRef.current = stream;
-    recordingChunksRef.current = [];
-    recordingCancelledRef.current = false;
-    mediaRecorderRef.current = recorder;
-    setRecording(true);
-
-    recorder.addEventListener('dataavailable', (event) => {
-      if (event.data.size > 0) recordingChunksRef.current.push(event.data);
-    });
-    recorder.addEventListener('error', () => {
-      recordingCancelledRef.current = true;
-      setRecording(false);
-      releaseRecordingStream();
-      showToast('录音过程中出现问题，请检查麦克风权限后重试', 'error');
-    });
-    recorder.addEventListener('stop', () => {
-      setRecording(false);
-      releaseRecordingStream();
-      const chunks = recordingChunksRef.current;
-      recordingChunksRef.current = [];
-      mediaRecorderRef.current = null;
-      if (recordingCancelledRef.current) {
-        recordingCancelledRef.current = false;
-        return;
-      }
-      if (!chunks.length) {
-        showToast('没有录到声音，请靠近麦克风重试或直接输入文字', 'error');
-        return;
-      }
-      const type = recorder.mimeType || preferredMime || 'audio/webm';
-      void transcribeRecording(new Blob(chunks, { type }));
-    });
-    try {
-      recorder.start(250);
-    } catch {
-      mediaRecorderRef.current = null;
-      recordingChunksRef.current = [];
-      setRecording(false);
-      releaseRecordingStream();
-      showToast('无法启动录音，请检查麦克风设备后重试', 'error');
-    }
-  };
-
-  const startRecording = async (): Promise<void> => {
-    if (recordingStartRef.current) return;
-    recordingStartRef.current = true;
-    try {
-      await beginRecording();
-    } finally {
-      recordingStartRef.current = false;
-    }
-  };
-
-  const stopRecording = (): void => {
-    const recorder = mediaRecorderRef.current;
-    if (!recorder || recorder.state === 'inactive') return;
-    recorder.stop();
-  };
-
-  const cancelRecording = (): void => {
-    const recorder = mediaRecorderRef.current;
-    recordingCancelledRef.current = true;
-    if (recorder && recorder.state !== 'inactive') {
-      recorder.stop();
-    } else {
-      releaseRecordingStream();
-      setRecording(false);
-      recordingChunksRef.current = [];
-    }
-    showToast('已取消本次录音', 'info');
-  };
-
-  React.useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      recordingCancelledRef.current = true;
-      const recorder = mediaRecorderRef.current;
-      if (recorder && recorder.state !== 'inactive') {
-        try {
-          recorder.stop();
-        } catch {
-          // Recorder may already be shutting down.
-        }
-      }
-      const stream = recordingStreamRef.current;
-      recordingStreamRef.current = null;
-      stream?.getTracks().forEach((track) => track.stop());
-      recordingChunksRef.current = [];
-    };
-  }, []);
-
+  const draftLooksSandbox = SANDBOX_HINTS.some((hint) => draft.toLowerCase().includes(hint));
   const activeChatType = activeId ? (activeId.startsWith('group:') ? 'group' : 'private') : newChatMode;
   const wakePrefixRequired = activeChatType === 'group' ? groupWakePrefixRequired : privateWakePrefixRequired;
   const composerPlaceholder = wakePrefixRequired
@@ -1071,11 +818,7 @@ export function WebChatView({
   const send = async (overrideText?: string, quotedOverride?: ChatMessage | null) => {
     const text = (overrideText ?? draft).trim();
     const chatType = activeChatType;
-    const targetSessionId =
-      activeId ||
-      (chatType === 'group'
-        ? `group:${chatDefaults.mockGroupId || 'webchat-test-group'}`
-        : `private:${chatDefaults.senderId || 'web-guest'}`);
+    const targetSessionId = activeId || `${chatType}:${Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')}`;
     if (
       authDisabled
       || (!text && pendingFiles.length === 0)
@@ -1084,6 +827,7 @@ export function WebChatView({
       || transcribing
       || sendInFlightRef.current.has(targetSessionId)
     ) return;
+    if (focus) returnToLive();
     const lowerText = text.toLowerCase();
     const likelySandbox = SANDBOX_HINTS.some((hint) => lowerText.includes(hint.toLowerCase()));
     const now = Date.now();
@@ -1122,7 +866,7 @@ export function WebChatView({
           ...(quoted
             ? {
                 quoted: {
-                  ...(quoted.atomId ? { messageId: quoted.atomId } : {}),
+                  ...(!quoted.snapshot ? { messageId: quoted.atomId } : {}),
                   text: quoted.text.slice(0, 4000),
                   senderName: quoted.role === 'user' ? '我' : '栞汐',
                 },
@@ -1135,6 +879,7 @@ export function WebChatView({
       );
       if (activeIdRef.current === targetSessionId) {
         const saved = [...(data.message ? [data.message] : []), ...(data.replies ?? [])];
+        if (!saved.every(hasAnchor)) throw new Error('消息回执格式无效');
         if (saved.length) setMessages((current) => mergeSavedMessages(current, saved));
         if (streamSeqRef.current === 0 && !streamTurnRef.current) setStreaming(EMPTY_STREAM);
       }
@@ -1160,17 +905,17 @@ export function WebChatView({
   const artifacts = React.useMemo<ArtifactItem[]>(() => {
     const items: ArtifactItem[] = [];
     const seen = new Set<string>();
-    messages.forEach((message, messageIndex) => {
+    messages.forEach((message) => {
       for (const [index, deliverable] of (message.deliverables ?? []).entries()) {
         if (!deliverable.path || seen.has(deliverable.path)) continue;
         seen.add(deliverable.path);
         items.push({
-          id: `${message.atomId ?? messageIndex}-deliverable-${index}`,
+          id: `${message.atomId}-deliverable-${index}`,
           title: deliverable.title || deliverable.path.split(/[\\/]/).pop() || '产物',
           path: deliverable.path,
           ...(deliverable.mime ? { mime: deliverable.mime } : {}),
           kind: deliverable.kind,
-          ...(message.atomId ? { atomId: message.atomId } : {}),
+          atomId: message.atomId,
         });
       }
       for (const [index, file] of (message.files ?? []).entries()) {
@@ -1180,12 +925,12 @@ export function WebChatView({
         const title = fileNameOf(file);
         const ext = `.${title.split('.').pop() ?? ''}`.toLowerCase();
         items.push({
-          id: `${message.atomId ?? messageIndex}-file-${index}`,
+          id: `${message.atomId}-file-${index}`,
           title,
           path: file.file ? path : undefined,
           ...(file.url ? { url: file.url } : {}),
           kind: /\.(png|jpe?g|webp|gif)$/i.test(title) ? 'image' : ext === '.csv' ? 'table' : /\.(py|ts|tsx|js|jsx|html|css|json)$/i.test(title) ? 'code' : 'file',
-          ...(message.atomId ? { atomId: message.atomId } : {}),
+          atomId: message.atomId,
         });
       }
     });
@@ -1199,162 +944,10 @@ export function WebChatView({
     artifactCountRef.current = artifacts.length;
   }, [artifacts.length, messages]);
 
-  const filteredSessions = React.useMemo(() => {
-    const q = sessionFilter.trim().toLowerCase();
-    if (!q) return sessions;
-    return sessions.filter((s) => `${s.title} ${s.id}`.toLowerCase().includes(q));
-  }, [sessions, sessionFilter]);
-  const draftLooksSandbox = SANDBOX_HINTS.some((hint) => draft.toLowerCase().includes(hint.toLowerCase()));
-
   return (
     <div className="flex h-[calc(100dvh-5rem)] min-h-[540px] flex-col gap-3.5 lg:h-[calc(100dvh-2rem)] lg:flex-row">
-      {/* 左侧会话列表 */}
-      <aside className="kenshio-surface flex min-h-0 max-h-[220px] w-full shrink-0 flex-col rounded-[14px] p-3 lg:h-full lg:max-h-none lg:w-[276px]">
-        <div className="flex items-center justify-between gap-2 pb-2.5">
-          <div className="flex items-center gap-2">
-            <span className="text-[13px] font-semibold text-[var(--coss-text)]">对话列表</span>
-            <span className="rounded-full bg-[var(--coss-surface-subtle)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--coss-muted)]">
-              {sessions.length}
-            </span>
-          </div>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              className="rounded-lg p-1.5 text-[var(--coss-muted)] transition-colors hover:bg-[var(--coss-surface-subtle)] hover:text-[var(--coss-text)] cursor-pointer"
-              title="刷新会话"
-              onClick={() => void loadSessions()}
-            >
-              <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />
-            </button>
-            <button
-              type="button"
-              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[var(--coss-brand)] px-2.5 py-1 text-[12px] font-medium text-[var(--coss-brand-btn-fg)] transition-[background-color,transform] duration-150 hover:bg-[var(--coss-brand-hover)] active:scale-[0.98]"
-              title="开启新对话"
-              onClick={newChat}
-            >
-              <MessageSquarePlus className="size-3.5" />
-              <span>新对话</span>
-            </button>
-          </div>
-        </div>
-
-        {/* 会话搜索框 */}
-        <div className="relative mb-2.5">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
-          <input
-            type="text"
-            value={sessionFilter}
-            onChange={(e) => setSessionFilter(e.target.value)}
-            placeholder="搜索历史对话…"
-            className="h-8 w-full rounded-[10px] border border-[var(--coss-border)] bg-[var(--coss-surface-subtle)] pl-8 pr-3 text-[13px] text-[var(--coss-text)] outline-none transition-[border-color,background-color,box-shadow] duration-150 placeholder:text-[var(--coss-muted)]/70 focus:border-[var(--coss-brand)] focus:bg-[var(--coss-input-bg)] focus:ring-2 focus:ring-[var(--coss-ring)]"
-          />
-        </div>
-
-        <div ref={listRef} className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-0.5">
-          {loading && sessions.length === 0 ? (
-            <div className="space-y-2 py-2">
-              {[0, 1, 2, 3].map((i) => (
-                <div key={i} className="h-12 animate-pulse rounded-[10px] bg-black/[0.04] dark:bg-white/[0.05]" />
-              ))}
-            </div>
-          ) : filteredSessions.length === 0 ? (
-            <div className="rounded-[12px] border border-dashed border-black/[0.1] p-5 text-center text-[12px] leading-relaxed text-zinc-500 dark:border-white/[0.1]">
-              {sessions.length === 0
-                ? '还没有对话记录，在右侧打声招呼即可开始，支持沙箱绘图与文件生成。'
-                : '没有匹配的对话记录。'}
-            </div>
-          ) : (
-            filteredSessions.map((session) => {
-              const active = session.id === activeId;
-              return (
-                <div
-                  key={session.id}
-                  className={cn(
-                    'group relative flex items-center gap-2 rounded-[10px] px-2.5 py-2 text-[13px] transition-colors',
-                    active
-                      ? 'bg-[var(--coss-brand-soft)] text-[var(--coss-text)]'
-                      : 'text-[var(--coss-muted)] hover:bg-[var(--coss-surface-subtle)] hover:text-[var(--coss-text)]',
-                  )}
-                >
-                  {renamingId === session.id ? (
-                    <form
-                      className="flex min-w-0 flex-1 items-center gap-1"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        void commitRenameSession(session.id);
-                      }}
-                    >
-                      <input
-                        autoFocus
-                        maxLength={80}
-                        value={renameDraft}
-                        disabled={renaming}
-                        onChange={(event) => setRenameDraft(event.target.value)}
-                        onKeyDown={(event) => {
-                          if (event.key === 'Escape') setRenamingId('');
-                        }}
-                        aria-label="编辑会话标题"
-                        className="min-w-0 flex-1 rounded border border-teal-500/50 bg-white px-1.5 py-0.5 text-[12px] text-zinc-900 outline-none dark:bg-zinc-900 dark:text-zinc-100"
-                      />
-                      <button
-                        type="submit"
-                        disabled={renaming}
-                        aria-label="保存标题"
-                        className="rounded p-1 text-teal-600 hover:bg-teal-50 dark:text-teal-400 dark:hover:bg-teal-950/40"
-                      >
-                        <Check className="size-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setRenamingId('')}
-                        aria-label="取消重命名"
-                        className="rounded p-1 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                      >
-                        <X className="size-3.5" />
-                      </button>
-                    </form>
-                  ) : (
-                    <>
-                      <button type="button" className="min-w-0 flex-1 cursor-pointer text-left" onClick={() => selectSession(session)}>
-                        <div className="truncate font-medium">{session.title || '未命名对话'}</div>
-                        <div className="mt-0.5 flex items-center gap-1.5 text-[12px] text-zinc-400">
-                          <span>{session.chatType === 'group' ? '模拟群聊' : '私聊'}</span>
-                          <span>·</span>
-                          <span>{formatTimeShort(session.updatedAt)}</span>
-                        </div>
-                      </button>
-                      <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-                        <button
-                          type="button"
-                          title="重命名对话"
-                          aria-label="重命名对话"
-                          className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-black/[0.05] hover:text-zinc-700 dark:hover:bg-white/[0.08] dark:hover:text-zinc-200"
-                          onClick={() => {
-                            setRenamingId(session.id);
-                            setRenameDraft(session.title || '');
-                          }}
-                        >
-                          <Pencil className="size-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          title="删除对话"
-                          aria-label="删除对话"
-                          className="rounded-md p-1 text-zinc-400 transition-colors hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
-                          onClick={() => setPendingDelete(session)}
-                        >
-                          <Trash2 className="size-3.5" />
-                        </button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              );
-            })
-          )}
-        </div>
-      </aside>
-
+      <SessionList {...{ sessions, setSessions, sessionFilter, setSessionFilter, activeId, total,
+        loading, loadSessions, showToast, newChat, selectSession, setPendingDelete }} />
       {/* 右侧沉浸式聊天画布 */}
       <section className="kenshio-surface flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[14px] lg:h-full">
         <header className="flex items-center justify-between gap-3 border-b border-[var(--coss-border)] px-5 py-3">
@@ -1378,6 +971,7 @@ export function WebChatView({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+          {activeId && <HistorySearch key={activeId} id={activeId} locate={(hit) => void loadHistory(activeId, hit.cursor, hit)} />}
           {artifacts.length > 0 && (
             <button
               type="button"
@@ -1424,6 +1018,10 @@ export function WebChatView({
           </div>
         </header>
 
+        {focus && <div className="flex justify-between bg-[var(--coss-brand-soft)] px-5 py-2 text-xs text-[var(--coss-brand-fg)]">
+          <span>正在查看命中消息及之前的记录</span>
+          <button type="button" onClick={returnToLive}>返回最新消息 ↓</button>
+        </div>}
         {/* 消息流 */}
         <div
           ref={listRef}
@@ -1431,7 +1029,10 @@ export function WebChatView({
           className="relative min-h-0 flex-1 overflow-y-auto px-4 py-5 sm:px-6"
         >
           <div className="mx-auto max-w-3xl space-y-5">
-            {messages.length === 0 && !sending ? (
+            {historyError && <p className="text-center text-xs text-rose-500">读取历史失败，请刷新会话后重试。</p>}
+            {earlier && <button type="button" disabled={busy} className="mx-auto block rounded-lg bg-[var(--coss-surface-subtle)] px-3 py-2 text-xs text-[var(--coss-brand-fg)]"
+              onClick={() => void loadHistory(activeId, earlier, undefined, Boolean(focus))}>{busy ? '加载中…' : '加载更早消息'}</button>}
+            {messages.length === 0 && !sending && !historyError ? (
               <div className="mx-auto max-w-xl py-10 text-center">
                 <div className="kenshio-brand-mark mx-auto mb-4 flex size-14 items-center justify-center rounded-2xl text-xl font-bold text-white">
                   汐
@@ -1480,7 +1081,8 @@ export function WebChatView({
               </div>
             ) : (
               messages.map((message, index) => (
-                <div key={`${message.ts}-${index}`} className={cn('kenshio-msg-in group flex gap-3', message.role === 'user' ? 'justify-end' : 'justify-start')}>
+                <div key={message.atomId} data-found={focus && focus.cursor === message.cursor ? true : undefined}
+                  className={cn('kenshio-msg-in group flex gap-3', focus && focus.cursor === message.cursor && 'rounded-xl ring-2 ring-[var(--coss-brand)] ring-offset-4', message.role === 'user' ? 'justify-end' : 'justify-start')}>
                   {message.role === 'assistant' && (
                     <span className="kenshio-brand-mark mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-xl text-[12px] font-bold text-white">
                       汐
@@ -1500,7 +1102,9 @@ export function WebChatView({
                           : 'rounded-bl-[5px] border border-[var(--coss-chat-ai-border)] bg-[var(--coss-chat-ai-bg)] text-[var(--coss-text)] shadow-[var(--coss-shadow-xs)]',
                       )}
                     >
-                      {message.role === 'assistant' ? (
+                      {message.snapshot ? (
+                        <div className="whitespace-pre-wrap text-[13px]"><span className="block text-[11px] opacity-70">分支快照 · 仅供查看或引用</span>{message.text || '（附件保留在原对话）'}</div>
+                      ) : message.role === 'assistant' ? (
                         <MarkdownText
                           text={
                             message.text
@@ -1526,126 +1130,7 @@ export function WebChatView({
                       )}
                     </div>
 
-                    {/* 语音消息（TTS 出站语音或用户语音附件） */}
-                    {message.audios && message.audios.length > 0 && (
-                      <div className={cn('flex flex-wrap gap-2', message.role === 'user' && 'justify-end')}>
-                        {message.audios.map((src, audioIndex) => (
-                          <audio
-                            key={`${src.slice(0, 36)}-${audioIndex}`}
-                            controls
-                            preload="metadata"
-                            src={src}
-                            className="h-9 max-w-[300px] rounded-lg"
-                          />
-                        ))}
-                      </div>
-                    )}
-
-                    {/* 图片产物（支持点击放大预览） */}
-                    {message.images && message.images.length > 0 && (
-                      <div className={cn('flex flex-wrap gap-2', message.role === 'user' && 'justify-end')}>
-                        {message.images.map((src, imageIndex) => (
-                          <button
-                            key={`${src.slice(0, 24)}-${imageIndex}`}
-                            type="button"
-                            onClick={() => setPreviewImage(src)}
-                            className="group/img relative overflow-hidden rounded-xl border border-zinc-200 bg-zinc-50 transition-[background-color,border-color,color,box-shadow,opacity,transform] hover:border-teal-400/70 hover:shadow-md dark:border-zinc-800 dark:bg-zinc-900"
-                            title="点击放大查看图片"
-                          >
-                            <img src={src} alt="聊天图片" className="max-h-64 max-w-full object-contain" />
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {/* 工作区产物文件下载卡 */}
-                    {message.files && message.files.length > 0 && (
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        {message.files.map((file, fileIndex) => {
-                          const name = fileNameOf(file);
-                          const ext = fileExtOf(name);
-                          const Icon = isImage(file)
-                            ? ImageIcon
-                            : /\.(xlsx?|csv)$/i.test(name)
-                              ? FileSpreadsheet
-                              : /\.(py|js|ts|json|html|css)$/i.test(name)
-                                ? FileCode2
-                                : FileText;
-                          const downloadable = Boolean(file.file || file.url);
-                          return (
-                            <button
-                              key={`${name}-${fileIndex}`}
-                              type="button"
-                              onClick={() => { if (downloadable) void downloadFile(file); }}
-                              className="flex items-center gap-3 rounded-xl border border-zinc-200/90 bg-white px-3 py-2.5 text-left text-[13px] text-zinc-700 shadow-2xs transition-[background-color,border-color,color,box-shadow,opacity,transform] hover:border-teal-400/70 hover:bg-teal-50/40 dark:border-zinc-800 dark:bg-zinc-950/90 dark:text-zinc-200 dark:hover:border-teal-500/50 dark:hover:bg-teal-950/25"
-                            >
-                              <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
-                                <Icon className="size-4" />
-                              </span>
-                              <span className="min-w-0 flex-1">
-                                <span className="block truncate font-medium text-zinc-900 dark:text-zinc-100">{name}</span>
-                                <span className="mt-0.5 flex items-center gap-1.5 text-[12px] text-zinc-400">
-                                  <span className="rounded bg-zinc-100 px-1 py-0.2 font-mono font-semibold text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                                    {ext}
-                                  </span>
-                                  <span>
-                                    {downloadable
-                                      ? downloading === name ? '正在准备下载…' : '点击下载产物'
-                                      : '已存入当前会话工作区'}
-                                  </span>
-                                </span>
-                              </span>
-                              {downloadable && downloading === name ? (
-                                <Loader2 className="size-4 shrink-0 animate-spin text-teal-600" />
-                              ) : downloadable ? (
-                                <ArrowDownToLine className="size-4 shrink-0 text-zinc-400" />
-                              ) : null}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {/* P4.1 显式交稿：点击打开右侧单栏产物抽屉 */}
-                    {message.deliverables && message.deliverables.length > 0 && (
-                      <div className="grid gap-2 sm:grid-cols-2">
-                        {message.deliverables.map((deliverable, deliverableIndex) => {
-                          const name =
-                            deliverable.title ||
-                            deliverable.path.split(/[\\/]/).pop() ||
-                            '未命名产物';
-                          const Icon =
-                            deliverable.kind === 'image'
-                              ? ImageIcon
-                              : deliverable.kind === 'table'
-                                ? FileSpreadsheet
-                                : deliverable.kind === 'code'
-                                  ? FileCode2
-                                  : FileText;
-                          return (
-                            <button
-                              key={`${deliverable.path}-${deliverableIndex}`}
-                              type="button"
-                              onClick={() => setActivePanel('artifacts')}
-                              className="flex items-center gap-3 rounded-xl border border-teal-200/70 bg-teal-50/40 px-3 py-2.5 text-left text-[13px] text-zinc-700 shadow-2xs transition-colors hover:border-teal-400/70 hover:bg-teal-50 dark:border-teal-900/60 dark:bg-teal-950/20 dark:text-zinc-200 dark:hover:border-teal-500/50 dark:hover:bg-teal-950/35"
-                            >
-                              <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-teal-600/10 text-teal-700 dark:bg-teal-400/10 dark:text-teal-300">
-                                <Icon className="size-4" />
-                              </span>
-                              <span className="min-w-0 flex-1">
-                                <span className="block truncate font-medium text-zinc-900 dark:text-zinc-100">
-                                  {name}
-                                </span>
-                                <span className="mt-0.5 block truncate text-[12px] text-zinc-400">
-                                  交稿产物 · {deliverable.kind}
-                                </span>
-                              </span>
-                              <PanelRightOpen className="size-4 shrink-0 text-teal-600 dark:text-teal-300" />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
+                    <MessageAttachments {...{ activeId, message, setPreviewImage, downloadFile, downloading, setActivePanel }} />
 
                     {/* 底部元信息 + 一键复制 */}
                     <div className={cn('flex flex-wrap items-center gap-1.5 text-[12px] text-zinc-400', message.role === 'user' && 'justify-end')}>
@@ -1686,15 +1171,20 @@ export function WebChatView({
                         <Quote className="size-3" />
                         <span>引用</span>
                       </button>
-                      <button
+                      {message.cursor && <button type="button" disabled={branching || recording || transcribing || !!draft || !!pendingFiles.length}
+                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:text-[var(--coss-brand-fg)] disabled:opacity-40"
+                        title="复制截至这里的最近 50 条正文，每条最多 8000 字，不含附件和思考。请先处理草稿。" onClick={() => void branch(message)}>
+                        <GitBranch className="size-3" />建分支
+                      </button>}
+                      {!message.snapshot && <button
                         type="button"
                         onClick={() => regenerateFrom(index)}
                         className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 opacity-0 transition-[background-color,border-color,color,box-shadow,opacity,transform] hover:bg-zinc-100 hover:text-zinc-700 group-hover:opacity-100 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
-                        title={`从此条重生成${message.atomId ? `（${message.atomId.slice(0, 8)}）` : ''}`}
+                        title={`从此条重生成（${message.atomId.slice(0, 8)}）`}
                       >
                         <RefreshCw className="size-3" />
                         <span>重生成</span>
-                      </button>
+                      </button>}
                     </div>
                   </div>
 
@@ -1708,7 +1198,7 @@ export function WebChatView({
             )}
 
             {/* 发送中状态（区分普通思考 vs 隔离沙箱步骤进度） */}
-            {sending && (
+            {sending && !focus && (
               <div className="flex gap-3">
                 <span className="kenshio-brand-mark mt-0.5 flex size-7 shrink-0 items-center justify-center rounded-xl text-[12px] font-bold text-white">
                   汐
@@ -1768,7 +1258,7 @@ export function WebChatView({
                 <div className="min-w-0 flex-1">
                   <p className="font-medium">
                     引用{quotedMessage.role === 'user' ? '我的消息' : '栞汐的回复'}
-                    {quotedMessage.atomId ? ` · ${quotedMessage.atomId.slice(0, 8)}` : ''}
+                    {` · ${quotedMessage.atomId.slice(0, 8)}`}
                   </p>
                   <p className="mt-0.5 line-clamp-2 opacity-85">
                     {quotedMessage.text || '（媒体消息）'}

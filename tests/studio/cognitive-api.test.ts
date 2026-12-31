@@ -2,8 +2,8 @@ import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { describe, expect, it, vi } from 'vitest';
 import type { Context } from '../../src/contracts.ts';
 import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
-import { COGNITIVE_ROUTES, createCognitiveApi } from '../../src/studio/cognitive-api.ts';
-import { registerMemoryStudio } from '../../src/studio/memory-registration.ts';
+import { COGNITIVE_ROUTES, CONVERSATION_ROUTES, createCognitiveApi } from '../../src/studio/cognitive-api.ts';
+import { registerConversationStudio, registerMemoryStudio } from '../../src/studio/memory-registration.ts';
 import { FLOW_ROUTES } from '../../src/studio/flow-api.ts';
 import { PROACTIVE_ROUTES, createProactiveApi } from '../../src/studio/proactive-api.ts';
 import { createProactiveConfigStore } from '../../src/ledger/proactive-config.ts';
@@ -13,16 +13,18 @@ import type {} from '../../src/studio/types.ts';
 const cognitiveRoutes = [...COGNITIVE_ROUTES, ...FLOW_ROUTES, ...PROACTIVE_ROUTES];
 
 describe('STUDIO-01 统一认知 API 路由规范与边界', () => {
-  it('registers every declared memory route under the unified owner with no plugin page', () => {
+  it('registers every declared memory route under its exclusive owner with no plugin page', () => {
     const registerPage = vi.fn();
     const registerRoute = vi.fn();
     const ctx = { webui: { registerPage, registerRoute } } as unknown as Context;
+    registerConversationStudio(ctx);
     registerMemoryStudio(ctx);
 
     expect(registerPage).not.toHaveBeenCalled();
     expect(registerRoute).toHaveBeenCalledTimes(COGNITIVE_ROUTES.length);
-    for (const { method, path } of COGNITIVE_ROUTES) {
-      expect(registerRoute).toHaveBeenCalledWith('memory-system', method, path, expect.any(Function));
+    for (const route of COGNITIVE_ROUTES) {
+      const owner = CONVERSATION_ROUTES.includes(route) ? 'conversation-core' : 'memory-system';
+      expect(registerRoute).toHaveBeenCalledWith(owner, route.method, route.path, expect.any(Function));
     }
   });
 

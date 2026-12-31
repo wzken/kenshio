@@ -1,3 +1,4 @@
+import { personaHarness } from './persona-harness.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -24,8 +25,6 @@ import { BLOCK_START, writeBlock } from '../../plugins/ext-persona-evolve/block.
 import { ADMIN_DIRECT, HIGH_RISK } from '../../plugins/ext-qq-actions/defs.ts';
 import { checkPermission, roleOf } from '../../plugins/ext-qq-actions/permissions.ts';
 import { createApprovalFlow, sanitizeAuditParams } from '../../plugins/ext-qq-actions/approval.ts';
-import { createPersonaStore } from '../../src/ledger/personas.ts';
-import { openLedgerDb } from '../ledger/ledger-test-utils.ts';
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -324,10 +323,8 @@ describe('v2.1.5 qq-sense 注入、冷却与 Milky 一致性', () => {
 describe('v2.1.5 persona learn/evolve 权限与闭环', () => {
   it('三个 learn Tool 显式 adminOnly，evolve/learn 控制事件已注册', async () => {
     const dir = tempDir('kenshio-v215-learn-');
-    const ctx = new Context();
-    await ctx.plugin(pipelinePlugin, {});
+    const { ctx } = await personaHarness(dir, cleanups);
     await ctx.plugin(learnPlugin, { __dataDir: dir });
-    cleanups.push(() => { void ctx.root.fiber.dispose(); });
     for (const name of ['persona_learn_summary', 'persona_learn_run', 'persona_learn_propose']) {
       const tool = ctx.pipeline.listTools().find((item) => item.name === name);
       expect(tool?.spec.adminOnly, name).toBe(true);
@@ -346,15 +343,8 @@ describe('v2.1.5 persona learn/evolve 权限与闭环', () => {
 
   it.each(['人工编辑', '后续提案', '改回相同正文'])('旧提案回滚保留%s后的版本', async (change) => {
     const dir = tempDir('kenshio-rollback-');
-    const db = openLedgerDb();
-    cleanups.push(() => { db.close(); });
-    const personas = createPersonaStore(db);
+    const { ctx, personas, routes } = await personaHarness(dir, cleanups);
     personas.create({ id: 'target', name: '测试', body: '最初正文' });
-    const ctx = new Context();
-    cleanups.push(() => ctx.root.fiber.dispose());
-    await ctx.plugin(pipelinePlugin, {});
-    ctx.provide('cognitive', { personas } as never);
-    const routes = webuiHarness(ctx);
     await ctx.plugin(evolvePlugin, { __dataDir: dir });
     const approve = async (block: string) => {
       const result = await routes.get('POST /proposals')!({ body: { personaId: 'target', block } }, {});
@@ -379,24 +369,18 @@ describe('v2.1.5 persona learn/evolve 权限与闭环', () => {
 
   it('人格 CRUD/绑定、提案分页、批准快照与一键回滚', async () => {
     const dir = tempDir('kenshio-v215-evolve-');
-    const db = openLedgerDb();
-    cleanups.push(() => { db.close(); });
-    const personas = createPersonaStore(db);
-    personas.create({ id: 'base', name: '基线', body: '原始人格正文。' });
-    const ctx = new Context();
-    await ctx.plugin(pipelinePlugin, {});
-    ctx.provide('cognitive', { personas } as never);
+    const { ctx, personas, routes, request } = await personaHarness(dir, cleanups, {
+      initial: { id: 'base', name: '基线', body: '原始人格正文。' },
+    });
     ctx.provide('approval', { request: async () => 'unavailable' } as never);
-    const routes = webuiHarness(ctx);
     await ctx.plugin(evolvePlugin, { __dataDir: dir });
-    cleanups.push(() => { void ctx.root.fiber.dispose(); });
 
-    const created = await routes.get('POST /personas')!({ body: { id: 'second', name: '第二人格', body: '第二正文' } }, {});
+    const created = (await request('POST /api/cognitive/personas', { body: { id: 'second', name: '第二人格', body: '第二正文' } })).body;
     expect((created as { ok: boolean }).ok).toBe(true);
-    const bind = await routes.get('POST /personas/bind')!({ body: { scopeKey: 'qq:group:777', personaId: 'second' } }, {});
+    const bind = (await request('POST /api/cognitive/personas/bind', { body: { scopeKey: 'qq:group:777', personaId: 'second' } })).body;
     expect((bind as { ok: boolean }).ok).toBe(true);
     expect(personas.personaForSession('qq:group:777')?.id).toBe('second');
-    const list = await routes.get('GET /personas')!({ query: { scopeKey: 'qq:group:777' } }, {});
+    const list = (await request('GET /api/cognitive/personas', { query: { scopeKey: 'qq:group:777' } })).body;
     expect((list as { personas: unknown[]; bindings: unknown[]; boundPersona: { id: string } }).personas).toHaveLength(2);
     expect((list as { bindings: Array<{ scopeKey: string }> }).bindings[0]!.scopeKey).toBe('qq:group:777');
     expect((list as { boundPersona: { id: string } }).boundPersona.id).toBe('second');
@@ -416,6 +400,11 @@ describe('v2.1.5 persona learn/evolve 权限与闭环', () => {
     const rolled = await routes.get('POST /proposals/:id/rollback')!({ params: { id: evolution.id } }, {});
     expect((rolled as { ok: boolean }).ok).toBe(true);
     expect(personas.get('second')!.body).toBe('第二正文');
+    const snapshots = path.join(dir, 'plugin-data', 'ext-persona-evolve', 'evolution-snapshots.json');
+    expect(JSON.parse(fs.readFileSync(snapshots, 'utf8'))).toMatchObject([{ personaId: 'second', evolutionId: evolution.id }]);
+    expect(await request('DELETE /api/cognitive/personas/:id', { params: { id: 'second' }, query: { force: '1' } }))
+      .toMatchObject({ status: 200, body: { ok: true, affectedSessions: 1, deletedEvolutions: 1 } });
+    expect(JSON.parse(fs.readFileSync(snapshots, 'utf8'))).toEqual([]);
 
     const pending = personas.proposeEvolution({ personaId: 'base', proposedBody: '不应应用' });
     const text = await evolvePlugin.decideCognitive(personas, pending.id, ctx, undefined, 'approve');

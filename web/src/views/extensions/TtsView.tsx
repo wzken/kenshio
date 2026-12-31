@@ -15,6 +15,7 @@ import { emitToast } from '../../lib/use-toast';
 import { api, cn, configActivationFailure, errorCopy, savePluginConfig } from '../../lib/utils';
 import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection } from './shared';
 import { TtsAudioPlayer, TtsLanguageSelect, TtsVoiceLibrary } from './TtsVoiceLibrary';
+import { TtsSessionVoices } from './TtsSessionVoices';
 import { TTS_PROVIDERS, type TtsProvider, type VoiceProfile } from './tts-options';
 
 interface TtsStatus {
@@ -43,6 +44,7 @@ interface TtsDraft {
   model: string;
   voice: string;
   voiceProfileId: string;
+  sessionVoices: Record<string, string>;
   promptLang: string;
   textLang: string;
   remoteAudioRoot: string;
@@ -64,6 +66,7 @@ const DEFAULT_DRAFT: TtsDraft = {
   model: 'tts-1',
   voice: 'alloy',
   voiceProfileId: '',
+  sessionVoices: {},
   promptLang: 'zh',
   textLang: 'zh',
   remoteAudioRoot: '',
@@ -133,6 +136,8 @@ function toDraft(raw: Record<string, unknown> | undefined, fallback?: TtsStatus 
     model: typeof raw?.model === 'string' ? raw.model : TTS_PROVIDERS[provider].defaultModel,
     voice: typeof raw?.voice === 'string' ? raw.voice : TTS_PROVIDERS[provider].defaultVoice,
     voiceProfileId: typeof raw?.voiceProfileId === 'string' ? raw.voiceProfileId : '',
+    sessionVoices: Object.fromEntries(Object.entries(raw?.sessionVoices ?? {})
+      .filter((entry): entry is [string, string] => typeof entry[1] === 'string')),
     promptLang: typeof raw?.promptLang === 'string' ? raw.promptLang : 'zh',
     textLang: typeof raw?.textLang === 'string' ? raw.textLang : 'zh',
     remoteAudioRoot: typeof raw?.remoteAudioRoot === 'string' ? raw.remoteAudioRoot : '',
@@ -151,6 +156,7 @@ export function TtsView({ pluginName }: { pluginName: string }) {
   const [draft, setDraft] = React.useState<TtsDraft>(DEFAULT_DRAFT);
   const [dirty, setDirty] = React.useState(false);
   const [loading, setLoading] = React.useState(true);
+  const [requiresRestart, setRequiresRestart] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState('');
   const [keyConfigured, setKeyConfigured] = React.useState(false);
@@ -213,6 +219,7 @@ export function TtsView({ pluginName }: { pluginName: string }) {
   };
 
   const updateProvider = (provider: TtsProvider) => {
+    if (draft.provider === provider || (dirty && !window.confirm('切换服务将重置地址、密钥、模型和音色，继续吗？'))) return;
     const next = TTS_PROVIDERS[provider];
     setDraft((prev) => provider === savedDraft.provider
       ? { ...prev, provider, baseUrl: savedDraft.baseUrl, model: savedDraft.model, voice: savedDraft.voice,
@@ -228,6 +235,7 @@ export function TtsView({ pluginName }: { pluginName: string }) {
   };
 
   const resetDraft = () => {
+    if (!window.confirm('撤销未保存的语音设置？')) return;
     setDraft(savedDraft);
     setDirty(false);
   };
@@ -260,8 +268,12 @@ export function TtsView({ pluginName }: { pluginName: string }) {
         timeoutMs: Math.round(Math.max(3000, Math.min(60000, draft.timeoutMs || 15000))),
       };
       const result = await savePluginConfig('PUT', configPath, { data: payload });
-      if (result.activationFailed) emitToast(configActivationFailure(result), 'error');
-      else emitToast('语音合成配置已保存并即时生效', 'success');
+      if (result.activationFailed) {
+        setError(configActivationFailure(result));
+        return;
+      }
+      setRequiresRestart(Boolean(result.requiresRestart));
+      emitToast(result.requiresRestart ? '语音合成配置已保存，重启后生效' : '语音合成配置已保存并即时生效', 'success');
       if (draft.provider !== savedDraft.provider) {
         setPreviewSelection('');
         setPreviewAudio(null);
@@ -277,6 +289,10 @@ export function TtsView({ pluginName }: { pluginName: string }) {
   };
 
   const saveCurrentVoice = async (voice?: VoiceProfile): Promise<boolean> => {
+    if (dirty || saving || loading) {
+      emitToast('请先保存或撤销语音设置，再切换音色', 'info');
+      return false;
+    }
     const changes: Partial<TtsDraft> = voice
       ? { voice: voice.voiceId || voice.id, voiceProfileId: voice.id }
       : { voice: TTS_PROVIDERS[savedDraft.provider].defaultVoice, voiceProfileId: '', enabled: false };
@@ -288,12 +304,12 @@ export function TtsView({ pluginName }: { pluginName: string }) {
       const result = await savePluginConfig('PUT', configPath, { data: { ...next, apiKey: undefined } });
       if (result.activationFailed) {
         emitToast(configActivationFailure(result), 'error');
-        await load();
         return false;
       }
+      setRequiresRestart(Boolean(result.requiresRestart));
       setSavedDraft(next);
       setDraft((prev) => prev.provider === savedDraft.provider ? { ...prev, ...changes } : prev);
-      if (voice) emitToast('已设为当前音色', 'success');
+      if (voice) emitToast(result.requiresRestart ? '音色设置已保存，重启后生效' : '已设为当前音色', 'success');
       try {
         setStatus(await extApi<TtsStatus>(pluginName, 'GET', 'status'));
       } catch (err) {
@@ -381,7 +397,7 @@ export function TtsView({ pluginName }: { pluginName: string }) {
   const draftVoice = voices.find((voice) => voice.id === draft.voiceProfileId);
 
   return (
-    <>
+    <fieldset disabled={saving || loading} data-config-dirty={dirty || saving} className="min-w-0 space-y-4">
       <ExtPageHeader
         icon={<Volume2 className="size-4.5" />}
         title="语音合成"
@@ -395,6 +411,7 @@ export function TtsView({ pluginName }: { pluginName: string }) {
               </Button>
             )}
             <Button variant="outline" size="sm" loading={loading} disabled={saving || voicesLoading} onClick={() => {
+              if (dirty && !window.confirm('放弃未保存的语音设置并刷新？')) return;
               void load();
               void loadVoices();
             }}>
@@ -409,7 +426,8 @@ export function TtsView({ pluginName }: { pluginName: string }) {
         }
       />
 
-      <ExtError message={error} onRetry={() => void load()} />
+      {requiresRestart && <p role="status">语音合成配置已保存，重启后生效。</p>}
+      <ExtError message={error} onRetry={() => { if (!dirty || window.confirm('放弃未保存的语音设置并刷新？')) void load(); }} />
 
       {loading && !status ? (
         <ExtLoading label="正在读取语音合成配置…" />
@@ -449,7 +467,7 @@ export function TtsView({ pluginName }: { pluginName: string }) {
               <div className="min-w-0 space-y-0.5">
                 <div className="text-[13px] font-medium text-zinc-900 dark:text-zinc-100">启用出站语音合成</div>
                 <div className="text-[12px] text-zinc-500 dark:text-zinc-400">
-                  将合成的语音发送到 QQ 或 WebChat。
+                  支持 QQ、WebChat 和 Telegram。Telegram 将 Opus 作为语音气泡、MP3 作为音频、WAV 作为附件发送。
                 </div>
               </div>
               <Switch
@@ -719,6 +737,9 @@ export function TtsView({ pluginName }: { pluginName: string }) {
             </div>
           </ExtSection>
 
+          <TtsSessionVoices value={draft.sessionVoices} onChange={(next) => update('sessionVoices', next)}
+            voices={voices.filter((item) => item.provider === draft.provider)} loading={voicesLoading} />
+
           <TtsVoiceLibrary
             pluginName={pluginName} provider={savedDraft.provider} providerEditing={providerEditing}
             configured={canPreview} connected={libraryConnected} activeVoiceId={savedDraft.voiceProfileId} activeEnabled={savedDraft.enabled}
@@ -798,6 +819,6 @@ export function TtsView({ pluginName }: { pluginName: string }) {
           </div>
         </>
       )}
-    </>
+    </fieldset>
   );
 }

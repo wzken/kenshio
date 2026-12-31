@@ -1,26 +1,30 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import { writeJsonAtomic } from '../../../contracts.ts';
 import { findReservedKey, writeTextAtomic } from '../../../plugin-kit.ts';
 import {
   MODEL_STORE_SCHEMA_VERSION,
   splitModelUid,
+  parseModelOverride,
+  parseModelCapabilities,
+  parseModelQuirks,
+  parseModelCallParams,
+  type EndpointConfig,
+  type EndpointsFileConfig,
+  type ModelCatalogEntry,
 } from '../catalog.ts';
 import {
-  RESERVED_KEYS,
-  endpointOfUid,
+  PROTOCOLS,
+  SOURCE_ID_PATTERN,
+  MAX_SOURCE_ID_LENGTH,
   errorMessage,
   fail,
-  objectMap,
   plain,
-  uidList,
   type FileWrite,
-  type ModelsStoreLogger,
-  type NormalizeModelsResult,
   type Obj,
   type StoreFile,
 } from './shared.ts';
+import { sanitizeRolesForWrite, sanitizeEmbedProfilesForWrite } from './role-schema.ts';
 import { maskEndpointsPayloadForView, mergeEndpointSecretsForWrite } from './secrets.ts';
 
 export const storePaths = (dataDir: string): Record<StoreFile, string> => ({
@@ -38,81 +42,131 @@ function readObject(filePath: string): Obj | undefined | null {
   }
 }
 
-export function findCorruptModelStoreFiles(dataDir: string): StoreFile[] {
-  const paths = storePaths(dataDir);
-  return (Object.keys(paths) as StoreFile[]).filter((name) => readObject(paths[name]) === null);
-}
+type StoredEndpoints = Obj & Required<Omit<EndpointsFileConfig, 'endpoints'>> & {
+  endpoints: (EndpointConfig & Obj)[];
+  overrides: Record<string, Obj>;
+};
+type StoredCatalog = Record<string, ModelCatalogEntry & Obj>;
 
-function readEndpointsConfig(filePath: string): Obj | undefined {
-  const raw = readObject(filePath);
-  if (raw === null) assertReadable(['endpoints.json']);
-  return raw ?? undefined;
-}
-
-export function readEndpointsConfigForView(dataDir: string): unknown {
-  const raw = readEndpointsConfig(storePaths(dataDir)['endpoints.json']);
-  return maskEndpointsPayloadForView(raw ?? { endpoints: [], roles: {} });
-}
-
-export async function writeEndpointsConfig(dataDir: string, payload: unknown): Promise<unknown> {
-  const badKey = findReservedKey(payload);
-  if (badKey) fail(400, `Invalid endpoints.json: forbidden key "${badKey}"`);
-  return withStoreWrite(dataDir, () => {
-    const filePath = storePaths(dataDir)['endpoints.json'];
-    const previous = readEndpointsConfig(filePath) ?? {};
-    if (!plain(payload) || !Array.isArray(payload.endpoints) || !payload.endpoints.every(plain)) {
-      fail(400, 'Invalid endpoints.json: "endpoints" must be an array of objects');
-    }
-    const { endpoints, roles, embedProfiles, overrides, ignoredUids } = payload;
-    if ((roles !== undefined && !plain(roles)) || (embedProfiles !== undefined && !plain(embedProfiles))) {
-      fail(400, 'Invalid endpoints.json: "roles" and "embedProfiles" must be objects');
-    }
-    if (overrides !== undefined && (!plain(overrides) || !Object.values(overrides).every(plain))) {
-      fail(400, 'Invalid endpoints.json: "overrides" must be an object of objects');
-    }
-    if (
-      ignoredUids !== undefined &&
-      (!Array.isArray(ignoredUids) || !ignoredUids.every((uid) => typeof uid === 'string' && uid.trim() !== ''))
-    ) {
-      fail(400, 'Invalid endpoints.json: "ignoredUids" must be an array of model uids');
-    }
-    const merged = withSchema({
-      ...payload,
-      // Wholesale saves can omit the overrides and ignored models managed by the model API.
-      overrides: overrides ?? (plain(previous.overrides) ? previous.overrides : {}),
-      ignoredUids: ignoredUids ?? (Array.isArray(previous.ignoredUids) ? previous.ignoredUids : []),
-      endpoints: mergeEndpointSecretsForWrite(endpoints, endpointList(previous)),
-    });
-    writeJsonAtomic(filePath, merged);
-    return maskEndpointsPayloadForView(merged);
-  });
-}
-
-export function defaultEndpoints(): Obj {
+function defaultEndpoints(): StoredEndpoints {
   return {
     schemaVersion: MODEL_STORE_SCHEMA_VERSION,
-    endpoints: [],
-    roles: {},
-    embedProfiles: {},
-    overrides: {},
-    ignoredUids: [],
+    endpoints: [], roles: {}, embedProfiles: {}, overrides: {}, ignoredUids: [],
   };
 }
 
-export const withSchema = (endpoints: Obj): Obj => ({
-  ...endpoints,
-  schemaVersion: MODEL_STORE_SCHEMA_VERSION,
-});
+function validUid(uid: unknown): uid is string {
+  return typeof uid === 'string' && uid.trim() === uid && Boolean(splitModelUid(uid));
+}
 
-export const endpointList = (endpoints: Obj): Obj[] =>
-  Array.isArray(endpoints.endpoints) ? endpoints.endpoints.filter(plain) : [];
+function validEndpoints(raw: unknown): raw is StoredEndpoints {
+  return plain(raw) && raw.schemaVersion === MODEL_STORE_SCHEMA_VERSION
+    && plain(raw.roles) && plain(raw.embedProfiles) && plain(raw.overrides) && Array.isArray(raw.ignoredUids)
+    && validRouterConfig(raw);
+}
 
-export function endpointIds(endpoints: Obj): Set<string> {
+// Programmatic callers may omit optional sections; a persisted snapshot must be complete.
+function validRouterConfig(raw: unknown): boolean {
+  if (!plain(raw) || findReservedKey(raw)) return false;
+  if (raw.schemaVersion !== undefined && raw.schemaVersion !== MODEL_STORE_SCHEMA_VERSION) return false;
+  const { endpoints, roles, embedProfiles, overrides, ignoredUids } = raw;
+  if (!Array.isArray(endpoints)) return false;
+  if (ignoredUids !== undefined && (!Array.isArray(ignoredUids) || !ignoredUids.every(validUid)
+      || new Set(ignoredUids).size !== ignoredUids.length)) return false;
   const ids = new Set<string>();
-  for (const endpoint of endpointList(endpoints)) {
-    if (typeof endpoint.id === 'string' && endpoint.id.trim()) ids.add(endpoint.id.trim());
+  for (const ep of endpoints) {
+    if (!plain(ep) || typeof ep.id !== 'string' || !SOURCE_ID_PATTERN.test(ep.id)
+        || ep.id.length > MAX_SOURCE_ID_LENGTH || ids.has(ep.id)
+        || typeof ep.protocol !== 'string' || !(PROTOCOLS as readonly string[]).includes(ep.protocol)
+        || typeof ep.baseUrl !== 'string' || (ep.protocol !== 'builtin' && !ep.baseUrl.trim())
+        || 'enable' in ep || 'disabled' in ep || ('enabled' in ep && typeof ep.enabled !== 'boolean')
+        || ('apiKey' in ep && typeof ep.apiKey !== 'string') || ('accessToken' in ep && typeof ep.accessToken !== 'string')
+        || ('headers' in ep && (!plain(ep.headers) || !Object.values(ep.headers).every((v) => typeof v === 'string')))) return false;
+    ids.add(ep.id);
   }
-  return ids;
+  if (overrides !== undefined) {
+    if (!plain(overrides)) return false;
+    for (const [uid, override] of Object.entries(overrides)) {
+      if (!validUid(uid) || !plain(override)) return false;
+      parseModelOverride(override);
+    }
+  }
+  if (roles !== undefined) {
+    if (!plain(roles) || !Object.values(roles).every(plain)) return false;
+    sanitizeRolesForWrite(roles);
+  }
+  if (embedProfiles !== undefined) sanitizeEmbedProfilesForWrite(embedProfiles);
+  return true;
+}
+
+export function checkRouterInputs(endpoints: unknown, catalog: unknown): void {
+  if (endpoints !== undefined && !validRouterConfig(endpoints)) fail(400, 'Invalid endpointsConfig');
+  if (catalog !== undefined && !validCatalog(catalog)) fail(400, 'Invalid model catalog');
+}
+
+export function validCatalog(raw: unknown): raw is StoredCatalog {
+  if (!plain(raw) || findReservedKey(raw)) return false;
+  for (const [uid, entry] of Object.entries(raw)) {
+    const parts = splitModelUid(uid);
+    if (!parts || !validUid(uid) || !plain(entry) || uid !== entry.uid
+        || parts.endpointId !== entry.endpointId || parts.modelId !== entry.modelId
+        || ('manual' in entry && typeof entry.manual !== 'boolean')
+        || 'enable' in entry || 'enabled' in entry || 'disabled' in entry
+        || !plain(entry.capabilities) || !plain(entry.quirks)) return false;
+    const caps = entry.capabilities;
+    if (!['vision', 'tools', 'jsonMode', 'reasoning', 'embedding'].every((key) => typeof caps[key] === 'boolean')) return false;
+    parseModelCapabilities(caps);
+    parseModelQuirks(entry.quirks);
+    parseModelCallParams(entry.defaultParams);
+  }
+  return true;
+}
+
+// Only absent files have defaults. No read path creates, repairs or backs up files.
+function readChecked<T>(file: string, valid: (raw: unknown) => raw is T, empty: T): T | null {
+  const raw = readObject(file);
+  if (raw === undefined) return empty;
+  try {
+    return valid(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readModelFiles(dataDir: string) {
+  const paths = storePaths(dataDir);
+  const endpoints = readChecked(paths['endpoints.json'], validEndpoints, defaultEndpoints());
+  const catalog = readChecked<StoredCatalog>(paths['model-catalog.json'], validCatalog, {});
+  if (!endpoints || !catalog) {
+    const corruptFiles: StoreFile[] = [];
+    if (!endpoints) corruptFiles.push('endpoints.json');
+    if (!catalog) corruptFiles.push('model-catalog.json');
+    fail(500, `Models store is corrupted or unsupported: ${corruptFiles.join(', ')}. ` +
+      `Expected endpoint schemaVersion ${MODEL_STORE_SCHEMA_VERSION} and current catalog entries. Files left untouched.`,
+      { corruptFiles });
+  }
+  return { endpoints, catalog };
+}
+
+export function readEndpointsConfigForView(dataDir: string): unknown {
+  return maskEndpointsPayloadForView(readModelFiles(dataDir).endpoints);
+}
+
+export async function writeEndpointsConfig(dataDir: string, payload: unknown): Promise<unknown> {
+  return withStoreWrite(dataDir, () => {
+    const previous = readModelFiles(dataDir).endpoints;
+    const badKey = findReservedKey(payload);
+    if (badKey) fail(400, `Invalid endpoints.json: forbidden key "${badKey}"`);
+    if (!validEndpoints(payload)) {
+      fail(400, `Invalid endpoints.json: expected schemaVersion ${MODEL_STORE_SCHEMA_VERSION}, endpoints, roles, embedProfiles, overrides and ignoredUids`);
+    }
+    const merged = {
+      ...payload,
+      endpoints: mergeEndpointSecretsForWrite(payload.endpoints, previous.endpoints),
+    };
+    writeJsonAtomic(storePaths(dataDir)['endpoints.json'], merged);
+    return maskEndpointsPayloadForView(merged);
+  });
 }
 
 const writeQueues = new Map<string, Promise<void>>();
@@ -173,150 +227,10 @@ export function writeStoreFiles(dataDir: string, writes: FileWrite[]): void {
   }
 }
 
-export function normalizeModelsStore(
-  dataDir: string,
-  _options: { logger?: ModelsStoreLogger } = {},
-): NormalizeModelsResult {
-  return normalizeStore(dataDir).result;
-}
-
-function normalizeStore(dataDir: string) {
-  const result: NormalizeModelsResult = {
-    changed: false,
-    changedFiles: [],
-    orphanUids: [],
-    warnings: [],
-  };
-  const markChanged = (name: StoreFile): void => {
-    result.changed = true;
-    if (!result.changedFiles.includes(name)) result.changedFiles.push(name);
-  };
-
-  const writes: FileWrite[] = [];
-  const corrupt: StoreFile[] = [];
-  const paths = storePaths(dataDir);
-  const rawEndpoints = readObject(paths['endpoints.json']);
-  let endpoints = defaultEndpoints();
-  if (rawEndpoints === null) {
-    corrupt.push('endpoints.json');
-    result.warnings.push('endpoints.json 不是合法 JSON 对象，已跳过迁移（原文件未改动）');
-  } else if (rawEndpoints) {
-    const next: Obj = { ...rawEndpoints };
-    let changed = false;
-    if (!Array.isArray(next.endpoints)) {
-      next.endpoints = [];
-      changed = true;
-    }
-    for (const key of ['roles', 'embedProfiles', 'overrides'] as const) {
-      if (!plain(next[key])) {
-        next[key] = {};
-        changed = true;
-      } else {
-        const map = objectMap(next[key]);
-        if (!isDeepStrictEqual(map, next[key])) {
-          next[key] = map;
-          changed = true;
-        }
-      }
-    }
-    const ignored = uidList(next.ignoredUids);
-    if (!Array.isArray(next.ignoredUids) || !isDeepStrictEqual(ignored, next.ignoredUids)) {
-      next.ignoredUids = ignored;
-      changed = true;
-    }
-    if (next.schemaVersion !== MODEL_STORE_SCHEMA_VERSION) {
-      next.schemaVersion = MODEL_STORE_SCHEMA_VERSION;
-      changed = true;
-    }
-    endpoints = next;
-    if (changed) {
-      writes.push({ name: 'endpoints.json', value: next });
-      markChanged('endpoints.json');
-    }
-  }
-
-  const rawCatalog = readObject(paths['model-catalog.json']);
-  let catalog: Obj = {};
-  if (rawCatalog === null) {
-    corrupt.push('model-catalog.json');
-    result.warnings.push('model-catalog.json 不是合法 JSON 对象，已跳过迁移（原文件未改动）');
-  } else if (rawCatalog) {
-    const next: Obj = {};
-    let changed = false;
-    for (const [uid, raw] of Object.entries(rawCatalog)) {
-      if (RESERVED_KEYS.has(uid)) {
-        changed = true;
-        result.warnings.push(`model-catalog.json 含保留键 "${uid}"，已忽略`);
-        continue;
-      }
-      if (!plain(raw)) {
-        next[uid] = raw;
-        result.warnings.push(`model-catalog.json 条目 "${uid}" 不是对象，已跳过迁移`);
-        continue;
-      }
-      const entry: Obj = { ...raw };
-      let entryChanged = false;
-      const parts = splitModelUid(uid);
-      if (!parts) {
-        result.warnings.push(`model-catalog.json 键 "${uid}" 不是 "<endpointId>/<modelId>" 形状，已跳过迁移`);
-      } else {
-        for (const [key, value] of [
-          ['uid', uid],
-          ['endpointId', parts.endpointId],
-          ['modelId', parts.modelId],
-        ] as const) {
-          if (entry[key] !== value) {
-            entry[key] = value;
-            entryChanged = true;
-          }
-        }
-      }
-      if (entry.manual === 'true') {
-        entry.manual = true;
-        entryChanged = true;
-      } else if (entry.manual !== undefined && entry.manual !== true) {
-        delete entry.manual;
-        entryChanged = true;
-      }
-      if (entryChanged) changed = true;
-      next[uid] = entry;
-    }
-    catalog = next;
-    if (changed) {
-      writes.push({ name: 'model-catalog.json', value: next });
-      markChanged('model-catalog.json');
-    }
-  }
-
-  if (writes.length > 0) writeStoreFiles(dataDir, writes);
-  const ids = endpointIds(endpoints);
-  for (const [uid, entry] of Object.entries(catalog)) {
-    if (!plain(entry)) continue;
-    const endpointId = typeof entry.endpointId === 'string' ? entry.endpointId : endpointOfUid(uid);
-    if (!endpointId || !ids.has(endpointId)) result.orphanUids.push(uid);
-  }
-  return { result, corrupt, endpoints, catalog, ids };
-}
-
-export function assertModelStoreReadable(dataDir: string): void {
-  assertReadable(normalizeStore(dataDir).corrupt);
-}
-
-function assertReadable(corrupt: StoreFile[]): void {
-  if (corrupt.length === 0) return;
-  fail(
-    500,
-    `Models store is corrupted and was left untouched: ${corrupt.join(', ')}. ` +
-      'Restore the .bak copy or fix the file on disk before retrying.',
-    { corruptFiles: corrupt },
-  );
-}
-
 export interface LoadedStore {
   endpoints: Obj;
   endpointsList: Obj[];
   sourceById: Map<string, Obj>;
-  catalogRaw: Obj;
   catalog: Record<string, Obj>;
   overrides: Record<string, Obj>;
   endpointIds: Set<string>;
@@ -326,26 +240,19 @@ export interface LoadedStore {
 }
 
 export function loadStore(dataDir: string): LoadedStore {
-  const { endpoints, catalog: catalogRaw, corrupt, ids } = normalizeStore(dataDir);
-  assertReadable(corrupt);
-  const endpointsList = endpointList(endpoints);
+  const { endpoints, catalog } = readModelFiles(dataDir);
   const sourceById = new Map<string, Obj>();
-  for (const source of endpointsList) {
-    if (typeof source.id === 'string' && source.id.trim() && !sourceById.has(source.id)) {
-      sourceById.set(source.id, source);
-    }
-  }
+  for (const source of endpoints.endpoints) sourceById.set(source.id, source);
   return {
     endpoints,
-    endpointsList,
+    endpointsList: endpoints.endpoints,
     sourceById,
-    catalogRaw,
-    catalog: objectMap(catalogRaw),
-    overrides: objectMap(endpoints.overrides),
-    endpointIds: ids,
-    roles: plain(endpoints.roles) ? endpoints.roles : {},
-    embedProfiles: plain(endpoints.embedProfiles) ? endpoints.embedProfiles : {},
-    ignoredUids: uidList(endpoints.ignoredUids),
+    catalog,
+    overrides: endpoints.overrides,
+    endpointIds: new Set(sourceById.keys()),
+    roles: endpoints.roles,
+    embedProfiles: endpoints.embedProfiles,
+    ignoredUids: endpoints.ignoredUids,
   };
 }
 
@@ -357,7 +264,7 @@ export function readModelsView(dataDir: string): {
   const store = loadStore(dataDir);
   return {
     endpoints: maskEndpointsPayloadForView(store.endpoints),
-    catalog: store.catalogRaw,
+    catalog: store.catalog,
     overrides: store.overrides,
   };
 }

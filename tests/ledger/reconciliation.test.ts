@@ -99,7 +99,7 @@ describe('offline reconciliation', () => {
     const second = seed(db, 'second', { scopeKey, id: 'second', subjectKey: cross ? 'user:u1:tea' : 'user:u1:drink' });
     db.prepare("UPDATE atoms SET meta = ? WHERE id = 'first'").run(JSON.stringify({ sourceTrust: 'inbound_group' }));
     if (cross) {
-      setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, type: 'float', modelId: 'embedding-model' }));
+      setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, driver: 'better-sqlite3', type: 'float', generation: 'test', modelId: 'embedding-model' }));
       insertVector(db, 'vec_atoms_hot', first, [1, 0, 0, 0]);
       insertVector(db, 'vec_atoms_cold', second, [1, 0, 0, 0]);
     }
@@ -123,7 +123,7 @@ describe('offline reconciliation', () => {
     const second = seed(db, 'second', { scopeKey, id: 'second', subjectKey: cross ? 'user:u1:tea' : 'user:u1:drink' });
     db.prepare('UPDATE atoms SET meta = ? WHERE id = ?').run(JSON.stringify({ sourceTrust: 'inbound_group' }), 'first');
     if (cross) {
-      setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, type: 'float', modelId: 'embedding-model' }));
+      setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, driver: 'better-sqlite3', type: 'float', generation: 'test', modelId: 'embedding-model' }));
       insertVector(db, 'vec_atoms_hot', first, [1, 0, 0, 0]);
       insertVector(db, 'vec_atoms_cold', second, [1, 0, 0, 0]);
     }
@@ -226,7 +226,7 @@ describe('offline reconciliation', () => {
     const chat = vi.fn(async () => answer('contradiction', ['utter-second', 'utter-first']));
     expect(await writer(db, chat)()).toBe(0);
     expect(chat).not.toHaveBeenCalled();
-    setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, type: 'float', modelId: 'embedding-model' }));
+    setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, driver: 'better-sqlite3', type: 'float', generation: 'test', modelId: 'embedding-model' }));
     expect(await writer(db, chat)()).toBe(1);
     expect(chat).toHaveBeenCalledTimes(1);
     expect(db.prepare("SELECT content FROM atoms WHERE kind='claim' AND is_active=1").all()).toEqual([{ content: 'prefers coffee' }]);
@@ -235,7 +235,7 @@ describe('offline reconciliation', () => {
 
   it.each(['duplicate', 'contradiction'] as const)('finds an older cross-key neighbor past 32 distractors and handles %s adjudication', async (decision) => {
     db = openVectorLedgerDb();
-    setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, type: 'float', modelId: 'embedding-model' }));
+    setLedgerMetaValue(db, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, driver: 'better-sqlite3', type: 'float', generation: 'test', modelId: 'embedding-model' }));
     const first = seed(db, 'first', { id: 'first', subjectKey: 'user:mei:drink', content: '梅喜欢乌龙茶' });
     insertVector(db, 'vec_atoms_cold', first, [0.95, 0.31, 0, 0]);
     for (let index = 0; index < 33; index++) {
@@ -277,7 +277,7 @@ describe('offline reconciliation', () => {
   it('skips cross-key vector discovery when a reopened connection has yet to load vec0', async () => {
     const source = openVectorLedgerDb();
     try {
-      setLedgerMetaValue(source, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, type: 'float', modelId: 'embedding-model' }));
+      setLedgerMetaValue(source, VECTOR_INDEX_MARKER, JSON.stringify({ dimension: 4, driver: 'better-sqlite3', type: 'float', generation: 'test', modelId: 'embedding-model' }));
       const first = seed(source, 'first', { id: 'first', subjectKey: 'user:mei:tea' });
       const second = seed(source, 'second', { id: 'second', subjectKey: 'user:mei:drink' });
       insertVector(source, 'vec_atoms_hot', first, [1, 0, 0, 0]);

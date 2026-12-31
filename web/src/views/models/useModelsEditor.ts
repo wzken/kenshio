@@ -1,6 +1,7 @@
 import * as React from 'react';
 import type { EndpointProtocol, ModelsPayload } from '../../types';
 import * as modelsApi from './api';
+import { canSetChatPrimary, joinCandidates, type JoinStatus } from './providerWorkflow';
 import {
   backendErrorCopy,
   cleanParams,
@@ -31,13 +32,12 @@ export interface UseModelsEditorOptions {
   showToast: Toast;
 }
 
-const LEGACY_PROTOCOLS: readonly EndpointProtocol[] = ['openai', 'gemini', 'anthropic', 'ollama', 'builtin'];
+const ENDPOINT_PROTOCOLS: readonly EndpointProtocol[] = ['openai', 'gemini', 'anthropic', 'ollama', 'builtin'];
 const SOURCE_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 function protocolOf(raw: string): EndpointProtocol {
-  return (LEGACY_PROTOCOLS as readonly string[]).includes(raw)
-    ? (raw as EndpointProtocol)
-    : 'openai';
+  if (!(ENDPOINT_PROTOCOLS as readonly string[]).includes(raw)) throw new Error('不支持的模型协议');
+  return raw as EndpointProtocol;
 }
 
 function draftFromSource(source: ProviderSourceView): SourceDraft {
@@ -130,10 +130,10 @@ function candidateInput(candidate: ProviderModelView): ModelEntryInput {
 }
 
 /**
- * 提供商工作台状态机：对齐 AstrBot `useProviderSources` 的核心语义。
+ * 提供商工作台状态机。
  *
  * - 数据来源：`/api/models/sources`、`/api/models/providers`、`/api/models/roles` 三个新接口；
- *   旧 `/api/models` 仍经 `onReload` 刷新，供 ModelPicker 读取。
+ *   聚合接口 `/api/models` 经 `onReload` 刷新，供 ModelPicker 读取。
  * - 保存顺序：探测前若草稿脏必先保存；写操作成功后先 `onReload()` 再重拉新视图。
  * - 删除：默认阻塞（409 带引用明细）→ 用户确认后才 `cascade=true` 级联清理。
  */
@@ -149,6 +149,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
     warnings: [],
   });
   const [loading, setLoading] = React.useState(true);
+  const [rolesReady, setRolesReady] = React.useState(false);
   const [loadError, setLoadError] = React.useState('');
 
   const [selectedSourceId, setSelectedSourceId] = React.useState('');
@@ -164,7 +165,10 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
   const [candidates, setCandidates] = React.useState<ProviderModelView[] | null>(null);
   const [candidatesLoading, setCandidatesLoading] = React.useState(false);
   const [candidateError, setCandidateError] = React.useState('');
-  const [addingCandidateUid, setAddingCandidateUid] = React.useState<string | null>(null);
+  const [joining, setJoining] = React.useState<{ completed: number; total: number } | null>(null);
+  const [joinResults, setJoinResults] = React.useState(new Map<string, JoinStatus>());
+  const [settingPrimary, setSettingPrimary] = React.useState<string | null>(null);
+  const workflowLock = React.useRef(false);
   const [savingModel, setSavingModel] = React.useState(false);
   const [deletingModelUid, setDeletingModelUid] = React.useState<string | null>(null);
   const [testingUid, setTestingUid] = React.useState<string | null>(null);
@@ -229,6 +233,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
       else failed = failed || backendErrorCopy('加载模型列表失败', '请刷新页面或稍后重试', providersResult.reason);
       if (rolesResult.status === 'fulfilled') {
         setRolesSnapshot(rolesResult.value);
+        setRolesReady(true);
       } else {
         failed = failed || backendErrorCopy('加载任务路由失败', '请刷新页面或稍后重试', rolesResult.reason);
       }
@@ -250,7 +255,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
     try {
       await onReload();
     } catch {
-      // 旧 /api/models 刷新失败不影响新接口视图；下一次操作会重试。
+      // 聚合视图刷新失败不影响细粒度接口视图；下一次操作会重试。
     }
   }, [onReload]);
 
@@ -258,12 +263,17 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
 
   const clearCandidates = () => {
     candidateRequestRef.current += 1;
+    setJoinResults(new Map());
     setCandidates(null);
     setCandidateError('');
     setCandidatesLoading(false);
   };
 
+  const allowReplace = () => !workflowLock.current && !savingSource && !deletingSourceId &&
+    (!sourceDirty || window.confirm('放弃当前提供商的未保存修改？'));
+
   const selectSource = (id: string) => {
+    if (id === selectedSourceId || !allowReplace()) return;
     editorRevisionRef.current += 1;
     const source = sources.find((item) => item.id === id);
     setSelectedSourceId(id);
@@ -273,6 +283,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
   };
 
   const startNewSource = (template: ProviderTemplate) => {
+    if (!allowReplace()) return;
     editorRevisionRef.current += 1;
     setSelectedSourceId('');
     setSourceDraft(draftFromTemplate(template, sources));
@@ -295,6 +306,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
   };
 
   const discardDraft = () => {
+    if (!allowReplace()) return;
     editorRevisionRef.current += 1;
     clearCandidates();
     const source = sources.find((item) => item.id === selectedSourceId);
@@ -314,9 +326,15 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
       return null;
     }
     setSavingSource(true);
+    const acceptSource = (saved: ProviderSourceView) => {
+      if (editorRevision !== editorRevisionRef.current) return;
+      const next = sources.filter(source => source.id !== draft.originId && source.id !== saved.id);
+      applySources([...next, saved], saved.id);
+    };
     try {
       if (draft.isNew) {
         const saved = await modelsApi.createSource(validated.input);
+        acceptSource(saved);
         await safeReload();
         await loadData(saved.id, { quiet: true, editorRevision });
         if (!options.silent) {
@@ -325,13 +343,14 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
         return saved;
       }
       const result = await modelsApi.updateSource(draft.originId, validated.input);
+      acceptSource(result.source);
       await safeReload();
       await loadData(result.source.id, { quiet: true, editorRevision });
       if (!options.silent) {
         if (result.renamed) {
-          const migrated = result.renamed.migrated;
+          const updated = result.renamed.updated;
           showToast(
-            `已保存并重命名 ${result.renamed.from} → ${result.renamed.to}，同步迁移 ${migrated.catalog} 个模型与 ${migrated.roles + migrated.embedProfiles} 处路由引用`,
+            `已保存并重命名 ${result.renamed.from} → ${result.renamed.to}，同步更新 ${updated.catalog} 个模型与 ${updated.roles + updated.embedProfiles} 处路由引用`,
             'success',
           );
         } else {
@@ -366,7 +385,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
       setPendingDelete(null);
       if (editorRevision === editorRevisionRef.current) clearCandidates();
       await safeReload();
-      await loadData(undefined, { quiet: true, editorRevision });
+      await loadData(undefined, { quiet: true, editorRevision, preserveDraft: sourceDirty && selectedSourceId !== sourceId });
     } catch (err) {
       const conflict = modelsApi.deleteConflictOf(err);
       if (!cascade && modelsApi.httpStatusOf(err) === 409 && conflict) {
@@ -380,6 +399,8 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
   };
 
   const requestDeleteSource = (sourceId: string) => {
+    if (savingSource || deletingSourceId) return;
+    if (sourceDirty && selectedSourceId === sourceId && !allowReplace()) return;
     void deleteSourceNow(sourceId, false);
   };
 
@@ -393,7 +414,8 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
   /* ----------------------------- 模型面板操作 ----------------------------- */
 
   const loadCandidates = async () => {
-    if (!selectedSource && !sourceDraft?.isNew) return;
+    if (workflowLock.current || candidatesLoading || savingSource || (!selectedSource && !sourceDraft?.isNew)) return;
+    clearCandidates();
     const request = ++candidateRequestRef.current;
     setCandidatesLoading(true);
     setCandidateError('');
@@ -411,7 +433,7 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
       showToast(`已从上游获取 ${result.models.length} 个模型，其中 ${fresh} 个可添加`, 'success');
     } catch (err) {
       if (request !== candidateRequestRef.current) return;
-      const message = backendErrorCopy('获取模型列表失败', '请检查接口地址与密钥后重试', err);
+      const message = backendErrorCopy('配置已保存，探测失败', '请检查接口地址与密钥后重试', err);
       setCandidateError(message);
       showToast(message, 'error');
     } finally {
@@ -419,55 +441,73 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
     }
   };
 
-  const addCandidate = async (candidate: ProviderModelView) => {
-    if (candidate.configured || providers.some((provider) => provider.uid === candidate.uid)) {
-      setCandidates((prev) =>
-        prev
-          ? prev.map((model) =>
-              model.uid === candidate.uid ? { ...model, configured: true } : model,
-            )
-          : prev,
-      );
-      showToast(`模型 ${candidate.uid} 已在已添加列表中`, 'info');
-      return;
-    }
-    if (sourceDirty || sourceDraft?.isNew) {
-      showToast('请先保存提供商配置，再添加模型', 'error');
-      return;
-    }
-    setAddingCandidateUid(candidate.uid);
-    setCandidateError('');
+  const addCandidates = async (items: ProviderModelView[]) => {
+    if (workflowLock.current || !items.length || !selectedSource || sourceDirty || candidatesLoading || !candidates) return;
+    workflowLock.current = true;
+    const request = candidateRequestRef.current;
+    const active = () => request === candidateRequestRef.current;
+    const total = items.length;
+    setJoining({ completed: 0, total });
     try {
-      await modelsApi.addManualModel(
-        candidate.sourceId,
-        candidate.model,
-        candidateInput(candidate),
+      const results = await joinCandidates(
+        items, selectedSource.id, new Set(providers.map(provider => provider.uid)),
+        async candidate => {
+          await modelsApi.addManualModel(candidate.sourceId, candidate.model, candidateInput(candidate), true);
+        }, active, completed => setJoining({ completed, total }),
       );
-      setCandidates((prev) =>
-        prev
-          ? prev.map((model) =>
-              model.uid === candidate.uid ? { ...model, configured: true, manual: true } : model,
-            )
-          : prev,
-      );
-      showToast(`已添加并启用模型 ${candidate.uid}`, 'success');
+      if (!active()) return;
+      setJoinResults(previous => new Map([...previous, ...results]));
+      setCandidates(previous => previous?.map(model => {
+        const status = results.get(model.uid);
+        return status === 'added' || status === 'existing' ? { ...model, configured: true } : model;
+      }) ?? null);
+      const statuses = [...results.values()];
+      const added = statuses.filter(status => status === 'added').length;
+      const existing = statuses.filter(status => status === 'existing').length;
+      const failed = statuses.length - added - existing;
+      showToast(`已加入 ${added} · 已存在 ${existing} · 失败 ${failed}${failed ? '，可重试失败项' : ''}`, failed ? 'error' : 'success');
       await safeReload();
-      await loadData(undefined, { quiet: true, preserveDraft: true });
-    } catch (err) {
-      showToast(backendErrorCopy('添加模型失败', '请重新探测上游列表后重试', err), 'error');
+      if (active()) await loadData(undefined, { quiet: true, preserveDraft: true });
     } finally {
-      setAddingCandidateUid(null);
+      workflowLock.current = false;
+      setJoining(null);
     }
   };
 
-  const saveModelEntry = async (input: ModelEntryInput): Promise<boolean> => {
+  const setChatPrimary = async (provider: ProviderView) => {
+    if (workflowLock.current || !rolesReady || sourceDirty || togglingUid || !canSetChatPrimary(provider)) return;
+    const current = rolesSnapshot.roles.chat?.primary?.trim() || null;
+    if (current === provider.uid || !window.confirm(
+      `将主聊天模型从「${current ?? '未设置'}」改为「${provider.uid}」？\n其他任务不变；若备用聊天模型与新主模型相同，将移除该重复备用。`,
+    )) return;
+    workflowLock.current = true;
+    setSettingPrimary(provider.uid);
+    try {
+      const saved = await modelsApi.setChatPrimary(provider.uid, current);
+      dataRequestRef.current += 1;
+      setRolesSnapshot(saved);
+      showToast(`已将 ${provider.uid} 设为主聊天模型`, 'success');
+      await safeReload();
+    } catch (err) {
+      const status = modelsApi.httpStatusOf(err);
+      showToast(status === 409 ? '主聊天模型已被其他页面修改，未覆盖。请核对后重新确认。'
+        : status === 400 || status === 404 ? '目标模型不可用，请确认模型和来源均已启用。'
+          : '无法确认主聊天模型是否已切换，请核对最新配置', 'error');
+    } finally {
+      await loadData(undefined, { quiet: true, preserveDraft: true });
+      workflowLock.current = false;
+      setSettingPrimary(null);
+    }
+  };
+
+  const saveModelEntry = async (input: ModelEntryInput, createOnly: boolean): Promise<boolean> => {
     const existing = providers.find((provider) => provider.uid === input.uid);
     const [sourceId, ...rest] = input.uid.split('/');
     const modelId = rest.join('/');
     setSavingModel(true);
     try {
-      if (!existing || existing.manual) {
-        await modelsApi.addManualModel(sourceId, modelId, input);
+      if (createOnly || !existing || existing.manual) {
+        await modelsApi.addManualModel(sourceId, modelId, input, createOnly);
         showToast(
           existing
             ? `已更新手动模型 ${input.uid} 的能力配置`
@@ -511,6 +551,10 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
       await loadData(undefined, { quiet: true, preserveDraft: true });
       return true;
     } catch (err) {
+      if (createOnly && modelsApi.httpStatusOf(err) === 409) {
+        showToast('该模型已存在，未覆盖原配置。请在已添加列表中编辑。', 'error');
+        return false;
+      }
       showToast(backendErrorCopy('保存模型能力失败', '请检查模型标识与参数后重试', err), 'error');
       return false;
     } finally {
@@ -632,6 +676,13 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
     sources,
     providers,
     rolesSnapshot,
+    rolesReady,
+    acceptRoles: async (snapshot: RolesSnapshot) => {
+      // The PUT response is already authoritative, including when a following GET fails.
+      dataRequestRef.current += 1;
+      setRolesSnapshot(snapshot);
+      await safeReload();
+    },
     loading,
     loadError,
     selectedSourceId,
@@ -662,8 +713,11 @@ export function useModelsEditor({ modelsData, onReload, showToast }: UseModelsEd
     candidateError,
     loadCandidates,
     clearCandidates,
-    addCandidate,
-    addingCandidateUid,
+    addCandidates,
+    joining,
+    joinResults,
+    setChatPrimary,
+    settingPrimary,
     saveModelEntry,
     savingModel,
     requestDeleteModel,

@@ -1,10 +1,10 @@
+import { definePlugin } from '#kenshio/sdk';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Context, pluginLogger, type PluginConfigSchema, type UnifiedMessageEvent } from '#kenshio/sdk';
 
-export const name = 'tool-ops';
-export const inject = { required: ['pipeline'], optional: ['pluginManager', 'lifecycle'] };
+export const { name, inject, apply, packageId } = definePlugin('tool-ops', { required: ['pipeline'], optional: ['pluginManager', 'lifecycle'] }, setup);
 
 export const schema: PluginConfigSchema = {
   title: '运维指令（/reload 与 /reboot）',
@@ -28,7 +28,7 @@ function trimAudit(file: string): void {
   }
 }
 
-export function apply(ctx: Context) {
+function setup(ctx: Context) {
   const log = pluginLogger(ctx, name);
   const dataDir = ctx.get('storage')?.dataDir ?? path.resolve('data');
   const auditDir = path.join(dataDir, 'plugin-data', 'tool-ops');

@@ -820,6 +820,66 @@ describe('STUDIO-05 Media Vault API 契约', () => {
     expect(degradedBody.enrichError).toContain('no vision enricher');
   });
 
+  it('上传图片可直接加入所选分类，保留自动标签，同图再次上传不会重复添加或改变审核', async () => {
+    const { api, db } = setup({ enrichers: { vision: async () => ({ caption: '猫', moodTags: ['猫'] }) } });
+    const send = (tag: string) => api.handle({ method: 'POST', path: '/api/media/upload', rawBody: png(12),
+      query: { scopeKey: SCOPE, role: 'meme', autoEnrich: '1', tag } });
+    expect((await send('  ')).status).toBe(400);
+    expect(db.prepare('SELECT count(*) FROM media_assets').pluck().get()).toBe(0);
+    for (let n = 0; n < 2; n++) {
+      expect((await send('开心')).body).toMatchObject({ asset: { moodTags: ['猫', '开心'], reviewStatus: 'approved', scopeKey: SCOPE } });
+    }
+    expect(db.prepare('SELECT count(*) FROM media_assets').pluck().get()).toBe(1);
+  });
+
+  it('分类汇总独立于分页和搜索，精确区分标签、未分类和未打标，限本范围的图片', async () => {
+    const { api, media } = setup();
+    const tagged = await putImage(media, png(1), { moodTags: ['开心', '猫'] });
+    const newer = await putImage(media, png(2), { moodTags: ['开心', '猫咪'] });
+    const unclassified = await putImage(media, png(3), { caption: '有描述但未分类' });
+    await putImage(media, png(1), { scopeKey: OTHER_SCOPE, moodTags: ['别处'] });
+    await putImage(media, png(4), { visibility: 'private', moodTags: ['错误可见性'] });
+    await media.put({ data: wav(6), mime: 'audio/wav', ext: 'wav', scopeKey: SCOPE, visibility: 'group_shared', moodTags: ['音频'] });
+    const list = (params: Record<string, string>) => api.handle({ method: 'GET', path: '/api/media/assets', query: { scopeKey: SCOPE, ...params } });
+    const stats = { uncategorized: 1, tagCount: 3, tags: [
+      { tag: '开心', count: 2, coverSha: newer.sha256, scopeKey: SCOPE },
+      { tag: '猫', count: 1, coverSha: tagged.sha256, scopeKey: SCOPE },
+      { tag: '猫咪', count: 1, coverSha: newer.sha256, scopeKey: SCOPE },
+    ] };
+    expect((await list({ tag: '猫', limit: '1' })).body).toMatchObject({ total: 1, assets: [{ sha256: tagged.sha256 }], stats });
+    expect((await list({ q: '完全不存在' })).body).toMatchObject({ total: 0, assets: [], stats });
+    expect((await list({ uncategorized: '1' })).body).toMatchObject({ total: 1, assets: [{ sha256: unclassified.sha256 }], stats });
+    expect((await list({ tag: '开心', uncategorized: '1' })).status).toBe(400);
+    expect((await list({ tag: '   ' })).status).toBe(400);
+  });
+
+  it('批量加减标签仅改同范围图片并保留其他标签、审核与全文索引，超限不挤掉已有标签', async () => {
+    const { api, db, media } = setup();
+    const original = await putImage(media, png(1), { moodTags: ['猫'], role: 'meme' });
+    const other = await putImage(media, png(1), { scopeKey: OTHER_SCOPE, moodTags: ['狗'] });
+    const full = await putImage(media, png(2), { moodTags: Array.from({ length: 12 }, (_, n) => `t${n}`) });
+    const hidden = await putImage(media, png(3), { visibility: 'private' });
+    const audio = await media.put({ data: wav(6), mime: 'audio/wav', ext: 'wav', scopeKey: SCOPE, visibility: 'group_shared' });
+    const batch = (action: string, tag: string, sha256s = [original.sha256], scopeKey: string = SCOPE) => api.handle({
+      method: 'POST', path: '/api/media/batch', body: { scopeKey, action, tag, sha256s },
+    });
+    const rows = () => db.prepare('SELECT scope_key, mood_tags, review_status FROM media_assets WHERE sha256=? ORDER BY scope_key').all(original.sha256);
+    expect((await batch('add_tag', '快乐', [original.sha256, original.sha256, full.sha256, hidden.sha256, audio.sha256])).body).toMatchObject({ ok: 1, failed: 3 });
+    expect((await batch('add_tag', '快乐')).body).toEqual({ ok: 1, failed: 0, errors: [] });
+    expect(rows()).toEqual([
+      { scope_key: SCOPE, mood_tags: '["猫","快乐"]', review_status: original.reviewStatus },
+      { scope_key: OTHER_SCOPE, mood_tags: '["狗"]', review_status: other.reviewStatus },
+    ]);
+    expect(media.get(full.sha256)?.moodTags).toHaveLength(12);
+    const indexed = () => db.prepare('SELECT content_seg FROM fts_media WHERE rowid=(SELECT seq FROM media_assets WHERE sha256=? AND scope_key=?)').get(original.sha256, SCOPE);
+    expect(indexed()).toMatchObject({ content_seg: expect.stringContaining('快乐') });
+    expect((await batch('remove_tag', '快乐')).body).toMatchObject({ ok: 1 });
+    expect(rows()[0]).toMatchObject({ mood_tags: '["猫"]' });
+    expect(indexed()).not.toMatchObject({ content_seg: expect.stringContaining('快乐') });
+    expect((await batch('add_tag', 'x'.repeat(33))).status).toBe(400);
+    expect((await batch('remove_tag', '猫', [original.sha256], 'all')).status).toBe(400);
+  });
+
   it('STUDIO-05: batch 四种 action、100 条上限、单条失败只进 errors', async () => {
     const vision = vi.fn(async () => ({ caption: '批量富化' }));
     const asr = vi.fn(async () => ({ transcript: '批量转写' }));

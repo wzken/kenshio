@@ -25,7 +25,10 @@ export function apply(ctx: Context, options: TurnRuntimeConfig = {}): void {
   const graph = createExplicitStateGraph();
   const actor = createActorScheduler({ debounceMs: () => getConfig().debounceMs });
   const lifetime = new AbortController();
-  const effects = createEffectDispatcher({ db, platform, personas: cognitive.personas, lifetime: lifetime.signal });
+  const effects = createEffectDispatcher({
+    db, platform, personas: cognitive.personas, lifetime: lifetime.signal, memory: cognitive,
+    get learning() { return cognitive.longTermMode === 'full'; },
+  });
   ctx.provide('graph', graph);
   ctx.provide('actor', actor);
   ctx.provide('effects', effects);

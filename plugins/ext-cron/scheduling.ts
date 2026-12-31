@@ -1,3 +1,4 @@
+import { parseScopeKey } from '#kenshio/sdk';
 import type {
   ActorJobResult,
   ChatType,
@@ -16,9 +17,45 @@ export interface ScheduledCronJob {
   payload: string;
   chatType?: ChatType;
   target: { platform: string; sessionId: string };
-  /** PlatformManager 适配器声明的逻辑记忆域；缺省时才使用目标平台回退。 */
-  network?: string;
+  /** 创建任务时确定的适配器逻辑记忆域。 */
+  network: string;
   model?: ModelSlotValue;
+}
+
+/** 仅 Studio 可配置。固定顺序，事件只作信号，绝不插值到搜索、模型或收件人。 */
+export interface Workflow {
+  trigger: 'time' | 'keyword' | 'join' | 'external';
+  keyword?: string;
+  search?: { query: string; retry: boolean };
+  prompt: string;
+  prefix: string;
+}
+
+function fields(value: unknown, names: string[]): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).every(key => names.includes(key));
+}
+
+export function parseWorkflow(value: unknown): Workflow | undefined {
+  if (!fields(value, ['trigger', 'keyword', 'search', 'prompt', 'prefix'])) return;
+  const { trigger, keyword, search, prompt, prefix } = value;
+  if (trigger !== 'time' && trigger !== 'keyword' && trigger !== 'join' && trigger !== 'external') return;
+  if (trigger === 'keyword' ? typeof keyword !== 'string' || !keyword.trim() || keyword.length > 64 : keyword !== undefined) return;
+  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 2000
+    || typeof prefix !== 'string' || prefix.length > 120) return;
+  const flow: Workflow = { trigger, prompt: prompt.trim(), prefix };
+  if (typeof keyword === 'string') flow.keyword = keyword.trim();
+  if (search !== undefined) {
+    if (!fields(search, ['query', 'retry']) || typeof search.retry !== 'boolean'
+      || typeof search.query !== 'string' || !search.query.trim() || search.query.length > 128
+      || /:\/\/|[\r\n]/.test(search.query)) return;
+    flow.search = { query: search.query.trim(), retry: search.retry };
+  }
+  return flow;
+}
+
+export function workflowSteps(flow: Workflow): string {
+  return `${flow.search ? '搜索 → ' : ''}模型 → 本会话消息`;
 }
 
 // ---------------------------------------------------------------------------
@@ -224,12 +261,27 @@ export function nextCronRunAt(
 // Actor 串行队列投递
 // ---------------------------------------------------------------------------
 
-/** 由任务目标推导认知作用域（与 PlatformManager 的 scopeKey 约定一致）。 */
-export function scopeOf(job: ScheduledCronJob): { scopeKey: ScopeKey; chatType: ChatType; network: string } {
-  const chatType = job.chatType ?? (job.target.sessionId.includes('group') ? 'group' : 'private');
-  const targetId = job.target.sessionId.split(':').filter(Boolean).at(-1) ?? 'unknown';
-  const network = job.network ?? (job.target.platform === 'webchat' ? 'web' : 'qq');
-  return { scopeKey: `${network}:${chatType}:${targetId}` as ScopeKey, chatType, network };
+/** 离线时只做确定的别名变换；未知平台保留原 ID，不借用默认机器人。 */
+export function offlineNetwork(platform: string): string {
+  if (platform === 'webchat') return 'web';
+  return platform.replace(/^onebot(?=$|-[a-z][a-z0-9_]{0,23}$)/, 'qq');
+}
+
+export function parseTarget(target: ScheduledCronJob['target'], network: string) {
+  const { platform, sessionId } = target;
+  if (typeof network !== 'string' || !network || typeof platform !== 'string' || !/^[\w-]{1,128}$/.test(platform)
+    || typeof sessionId !== 'string' || sessionId.length > 512) return;
+  const parts = parseScopeKey(/^(group|private):/.test(sessionId) ? `${network}:${sessionId}` : sessionId);
+  if (!parts || (parts.network !== network && parts.network !== platform)) return;
+  const { chatType, targetId } = parts;
+  const scopeKey: ScopeKey = `${network}:${chatType}:${targetId}`;
+  return { scopeKey, chatType, network, targetId };
+}
+
+export function scopeOf(job: ScheduledCronJob) {
+  const route = parseTarget(job.target, job.network);
+  if (!route) throw new Error('会话 ID 与目标适配器不匹配');
+  return route;
 }
 
 function toOutbound(content: ReplyContent): OutboundMessage {
@@ -250,7 +302,7 @@ async function deliverContent(
 ): Promise<void> {
   const platform = ctx.get('platform') as PlatformManager | undefined;
   if (!platform) throw new Error('平台枢纽未装配，定时任务无法投递');
-  const receipt = await platform.deliver({ scopeKey, content: toOutbound(content) });
+  const receipt = await platform.deliver({ adapterId: job.target.platform, scopeKey, content: toOutbound(content) });
   if (!receipt.ok) throw new Error(receipt.error ?? `平台投递失败: ${scopeKey}`);
 }
 

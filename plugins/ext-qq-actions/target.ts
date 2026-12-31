@@ -111,7 +111,7 @@ export function isForwardSourceTrusted(action: string, args: Record<string, unkn
 
 export function sessionRefOf(event?: UnifiedMessageEvent): SessionRef | undefined {
   if (!event) return undefined;
-  const sessionId = String(event.sessionId ?? '');
+  const sessionId = String(event.sessionId ?? '').replace(/^qq(?:-[a-z][a-z0-9_]{0,23})?:/, '');
   if (sessionId.startsWith('group:')) {
     const id = asId(event.groupId) ?? sessionId.slice('group:'.length);
     return id ? { chatType: 'group', id } : undefined;
@@ -279,8 +279,7 @@ export function checkTargetBinding(input: TargetBindingInput): TargetBindingResu
 }
 
 /**
- * 兼容旧调用点的结果复核入口：只处理 message_id 类**读**动作。
- * 私聊不再短路放行（旧实现的 `event?.chatType !== 'group'` 直接 return 已删除）。
+ * 对 message_id 类读动作复核消息归属，包括群聊、私聊及合并转发中的节点。
  */
 export function verifyResultBinding(
   action: string,

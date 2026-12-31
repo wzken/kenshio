@@ -144,7 +144,7 @@ export function resolveCallerRole(ctx: Context, event: UnifiedMessageEvent | und
  * 解析机器人自身在目标群的权限（缓存 5 分钟）。
  * 查询失败返回 `undefined`：无法判断时**不阻断**，但高危动作仍会走审批兜底。
  */
-export function createBotRoleResolver(ctx: Context) {
+export function createBotRoleResolver(ctx: Context, adapterId: string) {
   const cache = new Map<string, { role: ActionRole; at: number }>();
   const memberCache = new Map<string, { role: ActionRole; at: number }>();
   let selfId = '';
@@ -152,13 +152,9 @@ export function createBotRoleResolver(ctx: Context) {
   const MEMBER_TTL_MS = 60_000;
   const MAX_CACHE = 500;
 
-  const adapterFor = (): string | undefined =>
-    ctx.get('platform')?.listAdapters().find((item) => item.network === 'qq')?.id;
-
   const loadSelfId = async (): Promise<string> => {
     if (selfId) return selfId;
     const platform = ctx.get('platform');
-    const adapterId = adapterFor();
     if (!platform || !adapterId) return '';
     const login = (await platform.callRawAction(adapterId, 'get_login_info', {})) as
       | { user_id?: unknown }
@@ -185,7 +181,6 @@ export function createBotRoleResolver(ctx: Context) {
     }
     try {
       const platform = ctx.get('platform');
-      const adapterId = adapterFor();
       if (!platform || !adapterId) return undefined;
       await loadSelfId();
       if (!selfId) return undefined;
@@ -213,7 +208,7 @@ export function createBotRoleResolver(ctx: Context) {
    * 缺失 role 按普通成员处理；查询抛错返回 undefined，由调用方 fail-closed。
    */
   const memberRoleIn = async (groupId: string, userId: string, freshAdapterId?: string): Promise<ActionRole | undefined> => {
-    const adapterId = freshAdapterId ?? adapterFor();
+    if (freshAdapterId && freshAdapterId !== adapterId) return undefined;
     const key = `${adapterId}:${groupId}:${userId}`;
     const hit = memberCache.get(key);
     if (!freshAdapterId && hit && Date.now() - hit.at < MEMBER_TTL_MS) return hit.role;

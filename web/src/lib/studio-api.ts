@@ -344,6 +344,8 @@ export interface StudioAsset {
 export interface StudioMediaStats {
   total: number; bytes: number; memes: number; ephemeral: number;
   pinned: number; untagged: number; pendingReview: number;
+  uncategorized: number; tagCount: number;
+  tags: Array<{ tag: string; count: number; coverSha: string; scopeKey: string }>;
 }
 
 export interface MediaAssetQuery {
@@ -352,6 +354,8 @@ export interface MediaAssetQuery {
   reviewStatus?: string;
   q?: string;
   untagged?: boolean;
+  tag?: string;
+  uncategorized?: boolean;
   sort?: MediaSort;
   limit?: number;
   offset?: number;
@@ -365,6 +369,7 @@ export interface MediaAssetsResult {
 
 export interface MediaUploadOptions {
   scopeKey: string;
+  tag?: string;
   role?: MediaRole;
   autoEnrich?: boolean;
   visibility?: string;
@@ -372,6 +377,7 @@ export interface MediaUploadOptions {
 
 export interface MediaUploadResult {
   asset: StudioAsset;
+  tagError?: string;
   enriched: boolean;
   enrichError?: string;
 }
@@ -391,7 +397,7 @@ export interface MediaPatchResult {
   enrichError?: string;
 }
 
-export type MediaBatchAction = 'approve' | 'reject' | 'set_role' | 'enrich';
+export type MediaBatchAction = 'approve' | 'reject' | 'set_role' | 'enrich' | 'add_tag' | 'remove_tag';
 
 export interface MediaBatchError { name: string; reason: string }
 
@@ -420,32 +426,6 @@ export interface MediaImportResult {
 function finiteCount(value: unknown): number | undefined {
   const num = typeof value === 'number' ? value : Number(value);
   return Number.isFinite(num) && num >= 0 ? num : undefined;
-}
-
-/**
- * 统计口径由服务端给出；旧版本后端没有 stats 时退回按当前页资产估算，
- * 至少保证 KPI 卡不会因为字段缺失而整块白屏。
- */
-function normalizeStats(raw: unknown, assets: StudioAsset[], total: number): StudioMediaStats {
-  const source = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  const fallback: StudioMediaStats = {
-    total,
-    bytes: assets.reduce((sum, asset) => sum + (finiteCount(asset.bytes) ?? 0), 0),
-    memes: assets.filter((asset) => asset.role === 'meme').length,
-    ephemeral: assets.filter((asset) => asset.role === 'ephemeral').length,
-    pinned: assets.filter((asset) => asset.role === 'pinned').length,
-    untagged: assets.filter((asset) => !asset.moodTags?.length).length,
-    pendingReview: assets.filter((asset) => asset.reviewStatus === 'pending').length,
-  };
-  return {
-    total: finiteCount(source.total) ?? fallback.total,
-    bytes: finiteCount(source.bytes) ?? fallback.bytes,
-    memes: finiteCount(source.memes) ?? fallback.memes,
-    ephemeral: finiteCount(source.ephemeral) ?? fallback.ephemeral,
-    pinned: finiteCount(source.pinned) ?? fallback.pinned,
-    untagged: finiteCount(source.untagged) ?? fallback.untagged,
-    pendingReview: finiteCount(source.pendingReview) ?? fallback.pendingReview,
-  };
 }
 
 /** 二进制上传/导入：`api()` 只解析 JSON，这里保留原始 body 并补齐 status 供 friendlyError 使用。 */
@@ -483,8 +463,29 @@ export async function fetchScopes(): Promise<StudioScope[]> {
   return data.scopes.filter((item) => typeof item?.scopeKey === 'string' && item.scopeKey.trim().length > 0);
 }
 
-export function fetchGraph(scopeKey: string, options: StudioGraphFilters & { hops?: number; maxNodes?: number; atSeq?: number } = {}): Promise<StudioGraph> {
+export function fetchGraph(scopeKey: string, options: StudioGraphFilters & { hops?: number; maxNodes?: number; atSeq?: number; focusAtomId?: string } = {}): Promise<StudioGraph> {
   return api<StudioGraph>('GET', `/api/cognitive/graph${qs({ scopeKey, ...options })}`);
+}
+
+export type MemoryPageKind = 'claim' | 'directive' | 'utterance' | 'entity';
+export interface MemoryPageQuery extends StudioGraphFilters {
+  q?: string; from?: number; to?: number; sort?: 'newest' | 'oldest' | 'access';
+  status?: 'active' | 'inactive' | 'all'; kind?: MemoryPageKind; page: number; pageSize: number;
+}
+export interface StudioMemoryPage {
+  nodes: StudioGraphNode[];
+  total: number;
+  counts: Record<MemoryPageKind, number>;
+}
+
+export async function fetchMemoryPage(scopeKey: string, options: MemoryPageQuery): Promise<StudioMemoryPage> {
+  const result = await api<StudioMemoryPage>('GET', `/api/cognitive/memories${qs({ ...options, scopeKey })}`);
+  if (!result?.counts || ![result.total, result.counts.claim, result.counts.directive, result.counts.utterance, result.counts.entity]
+    .every(n => Number.isSafeInteger(n) && n >= 0) || !Array.isArray(result.nodes) || result.nodes.length > options.pageSize
+    || !result.nodes.every(node => node?.scopeKey === scopeKey && typeof node.id === 'string' && node.atomId === node.id)) {
+    throw new Error('记忆清单响应格式或作用域无效');
+  }
+  return result;
 }
 
 export function fetchEvidence(atomId: string, scopeKey: string): Promise<StudioEvidence> {
@@ -532,8 +533,13 @@ export function deleteCoreBlock(scopeKey: string, key: string): Promise<{ ok: bo
   return api<{ ok: boolean; key: string }>('DELETE', '/api/cognitive/core-blocks', { scopeKey, key });
 }
 
-export function fetchMetrics(scopeKey: string, days = 7): Promise<StudioMetrics> {
-  return api<StudioMetrics>('GET', `/api/cognitive/metrics${qs({ scopeKey, days })}`);
+export async function fetchMetrics(scopeKey: string, days = 7): Promise<StudioMetrics> {
+  const data = await api<StudioMetrics>('GET', `/api/cognitive/metrics${qs({ scopeKey, days })}`);
+  if (!Array.isArray(data?.samples) || !data.samples.every(sample => Array.isArray(sample?.segmentTokens))
+    || !data.totals || ![data.totals.cachedTokens, data.totals.promptTokens, data.totals.completionTokens].every(Number.isFinite)) {
+    throw new Error('工作记忆统计响应格式无效');
+  }
+  return data;
 }
 
 export function recallSandbox(input: { scopeKey: string; text: string; limit?: number }): Promise<StudioRecallResult> {
@@ -554,7 +560,13 @@ export async function fetchFollowups(scopeKey: string): Promise<StudioFollowup[]
 }
 
 export async function fetchTopology(): Promise<StudioTopology> {
-  return api<StudioTopology>('GET', '/api/cognitive/topology');
+  const data = await api<StudioTopology>('GET', '/api/cognitive/topology');
+  const topology = data?.topology;
+  if (!Array.isArray(topology?.nodes) || !Array.isArray(topology.edges) || !Array.isArray(topology.terminals)
+    || !topology.nodes.every(node => Array.isArray(node?.guards) && Number.isInteger(node.index))) {
+    throw new Error('决策链路拓扑响应格式无效');
+  }
+  return data;
 }
 
 export interface TraceQuery {
@@ -599,7 +611,7 @@ export function forkTrace(id: string, overrides: ReplayOverrides): Promise<Studi
 }
 
 export async function fetchAssets(params: MediaAssetQuery): Promise<MediaAssetsResult> {
-  const data = await api<{ assets?: StudioAsset[]; total?: number; stats?: unknown }>(
+  const data = await api<MediaAssetsResult>(
     'GET',
     `/api/media/assets${qs({
       scopeKey: params.scopeKey,
@@ -607,14 +619,23 @@ export async function fetchAssets(params: MediaAssetQuery): Promise<MediaAssetsR
       reviewStatus: params.reviewStatus,
       q: params.q,
       untagged: params.untagged ? 1 : undefined,
+      tag: params.tag,
+      uncategorized: params.uncategorized ? 1 : undefined,
       sort: params.sort,
       limit: params.limit,
       offset: params.offset,
     })}`,
   );
-  const assets = Array.isArray(data.assets) ? data.assets : [];
-  const total = finiteCount(data.total) ?? assets.length;
-  return { assets, total, stats: normalizeStats(data.stats, assets, total) };
+  const stats = data?.stats;
+  if (!Array.isArray(data?.assets) || !stats || ![data.total, stats.total, stats.bytes, stats.memes,
+    stats.ephemeral, stats.pinned, stats.untagged, stats.pendingReview, stats.uncategorized, stats.tagCount].every(n => Number.isSafeInteger(n) && n >= 0)
+    || !Array.isArray(stats.tags) || stats.tags.length !== Math.min(stats.tagCount, 200)
+    || !stats.tags.every(item => typeof item?.tag === 'string' && item.tag && Number.isSafeInteger(item.count) && item.count > 0
+      && typeof item.scopeKey === 'string' && (params.scopeKey === 'all' || params.scopeKey === item.scopeKey)
+      && /^[a-f0-9]{64}$/i.test(item.coverSha))) {
+    throw new Error('媒体资产列表或统计响应格式无效');
+  }
+  return data;
 }
 
 /** 缩略图/灯箱直接走 `<img src>`；音频等需要 Blob 播放的场景才用本函数。`touch` 会刷新最近访问时间。 */
@@ -642,6 +663,7 @@ export function uploadMedia(file: Blob, opts: MediaUploadOptions): Promise<Media
   return mediaBinaryRequest<MediaUploadResult>(
     `/api/media/upload${qs({
       scopeKey: opts.scopeKey,
+      tag: opts.tag,
       role: opts.role,
       visibility: opts.visibility,
       autoEnrich: opts.autoEnrich === undefined ? undefined : opts.autoEnrich ? 1 : 0,
@@ -694,11 +716,12 @@ export async function batchMedia(
   sha256s: readonly string[],
   scopeKey: string,
   role?: MediaRole,
+  tag?: string,
 ): Promise<MediaBatchResult> {
   const data = await api<{ ok?: number; failed?: number; errors?: MediaBatchError[] }>(
     'POST',
     '/api/media/batch',
-    { action, sha256s: [...sha256s], scopeKey, ...(role ? { role } : {}) },
+    { action, sha256s: [...sha256s], scopeKey, ...(role ? { role } : {}), ...(tag !== undefined ? { tag } : {}) },
   );
   const errors = Array.isArray(data.errors) ? data.errors : [];
   return {

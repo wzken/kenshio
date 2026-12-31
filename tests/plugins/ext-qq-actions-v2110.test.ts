@@ -302,7 +302,7 @@ describe('QQ-V2110 message_id 归属与控制面裁决', () => {
     const [approval] = ctx.approval.listPending();
     expect(approval).toBeDefined();
     await plugin.dispose();
-    expect(ctx.approval.decide(approval!.requestId, true, 'late WebUI approval')).toBe(false);
+    expect(ctx.approval.claimBlocking(approval!.requestId, true, 'late WebUI approval')).toBe(false);
     expect(ctx.approval.listPending()).toHaveLength(0);
     expect(mutatingCalls(actionCalls)).toHaveLength(0);
     expect(delivered).toHaveLength(0);
@@ -321,7 +321,7 @@ describe('QQ-V2110 message_id 归属与控制面裁决', () => {
     const [approval] = ctx.approval.listPending();
     expect(approval).toBeDefined();
     block = true;
-    expect(ctx.approval.decide(approval!.requestId, true, 'WebUI approval')).toBe(true);
+    expect(ctx.approval.claimBlocking(approval!.requestId, true, 'WebUI approval')).toBe(true);
     await started.promise;
     await plugin.dispose();
     complete.resolve();
@@ -337,7 +337,7 @@ describe('QQ-V2110 message_id 归属与控制面裁决', () => {
     const [approval] = ctx.approval.listPending();
     const confirm = ctx.pipeline.invokeTool('qq_admin', { input: `confirm ${approval!.requestId}` }, operator);
     const cancel = ctx.pipeline.invokeTool('qq_admin', { input: `cancel ${approval!.requestId}` }, operator);
-    expect(ctx.approval.decide(approval!.requestId, allow, 'WebUI decision')).toBe(true);
+    expect(ctx.approval.claimBlocking(approval!.requestId, allow, 'WebUI decision')).toBe(true);
     const results = await Promise.all([confirm, cancel]);
     expect(results.map(String).join('\n')).not.toMatch(/已确认执行|已取消待确认操作/);
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -352,7 +352,7 @@ describe('QQ-V2110 message_id 归属与控制面裁决', () => {
     const confirm = () => ctx.pipeline.invokeTool('qq_admin', { input: `confirm ${approval!.requestId}` }, operator);
     const results = await Promise.all([confirm(), confirm()]);
     expect(results.map(String).filter((result) => result.includes('已确认执行'))).toHaveLength(1);
-    expect(ctx.approval.decide(approval!.requestId, false, 'later WebUI rejection')).toBe(false);
+    expect(ctx.approval.claimBlocking(approval!.requestId, false, 'later WebUI rejection')).toBe(false);
     expect(mutatingCalls(actionCalls)).toHaveLength(1);
   });
 
@@ -362,7 +362,7 @@ describe('QQ-V2110 message_id 归属与控制面裁决', () => {
     await ctx.pipeline.invokeTool('qq_message', { action: 'delete_msg', message_id: '100' }, groupEvent());
     const [approval] = ctx.approval.listPending();
     role = 'member';
-    expect(ctx.approval.decide(approval!.requestId, true, 'WebUI decision')).toBe(true);
+    expect(ctx.approval.claimBlocking(approval!.requestId, true, 'WebUI decision')).toBe(true);
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(mutatingCalls(actionCalls)).toHaveLength(0);
     expect(delivered[0]).toContain('执行失败');

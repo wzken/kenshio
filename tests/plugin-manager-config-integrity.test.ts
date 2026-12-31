@@ -58,7 +58,8 @@ describe('plugin configuration integrity', () => {
       fs.writeFileSync(file, JSON.stringify(snapshot));
       const ctx = new Context();
       cleanups.push(() => ctx.root.fiber.dispose());
-      const manager = new PluginManagerServiceImpl(ctx, { rootDir, dataDir, corePlugins: [{ name: 'sample' }] });
+      const manager = new PluginManagerServiceImpl(ctx, { rootDir, dataDir, corePlugins: [{ name: 'sample',
+        schema: { title: 'Sample', fields: { saved: { type: 'number', label: 'Saved' } } } }] });
       await manager.loadAllUserPlugins();
       const disabled = expect.objectContaining({ id: 'ext-fixture', enabled: false, status: 'disabled' });
       expect(manager.listDetailed()).toEqual(expect.arrayContaining([disabled]));
@@ -96,9 +97,44 @@ describe('plugin configuration integrity', () => {
     ]));
   });
 
+  it('blocks removed fields on disk, masks them, and rejects edits without changing the original file', async () => {
+    const { rootDir, dataDir, file } = setup();
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    const original = JSON.stringify({ 'ext-fixture': { config: { retired: 'hidden-secret' } } });
+    fs.writeFileSync(file, original);
+    fs.writeFileSync(path.join(dataDir, 'plugin-schemas.json'), JSON.stringify({ version: 1, plugins: { 'ext-fixture': [] } }));
+    fs.writeFileSync(path.join(rootDir, 'plugins', 'ext-fixture.ts'), `
+      export const schema = { title: 'Fixture', fields: { limit: { type: 'number', label: 'Limit' } } };
+      export function apply(ctx) { ctx.provide('fixtureStarted', true); }
+    `);
+    const manager = new PluginManagerServiceImpl(ctx, { rootDir, dataDir });
+    await expect(manager.reload('ext-fixture')).rejects.toThrow(/Schema/);
+    expect(ctx.get('fixtureStarted')).toBeUndefined();
+    expect(manager.listDetailed()[0]).toMatchObject({ status: 'failed', configHidden: true, config: {} });
+    expect(JSON.stringify(manager.listDetailed())).not.toContain('hidden-secret');
+    await expect(manager.savePluginConfig('ext-fixture', { limit: 3 })).rejects.toThrow(/Schema/);
+    expect(fs.readFileSync(file, 'utf8')).toBe(original);
+  });
+
+  it('does not apply a source module with obsolete schema properties', async () => {
+    const { rootDir, dataDir } = setup();
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    fs.writeFileSync(path.join(rootDir, 'plugins', 'ext-fixture.ts'), `
+      export const schema = { title: 'Fixture', fields: {
+        mode: { type: 'select', label: 'Mode', options: ['a', 'b'], default: 'a', legacyDefault: 'b' },
+      } };
+      export function apply(ctx) { ctx.provide('fixtureStarted', true); }
+    `);
+    const manager = new PluginManagerServiceImpl(ctx, { rootDir, dataDir });
+    await expect(manager.reload('ext-fixture')).rejects.toThrow(/字段无效/);
+    expect(ctx.get('fixtureStarted')).toBeUndefined();
+  });
+
   it('rejects whole-file Studio saves after corruption or deletion and accepts a repaired file', async () => {
     const { rootDir, file } = setup();
-    const snapshot = { 'ext-fixture': { enabled: false } };
+    const snapshot = { 'ext-fixture': { enabled: false }, other: { enabled: true } };
     fs.writeFileSync(file, JSON.stringify(snapshot));
     const listening = Promise.withResolvers<number>();
     const password = 'local-config-fixture';

@@ -69,7 +69,11 @@ export function streamRequestToFile(
         reject(err);
         return;
       }
-      out.once('close', () => reject(err));
+      // A pending fs.write may complete with ERR_STREAM_DESTROYED after a
+      // chunked overrun. Keep handling stream errors until the handle closes;
+      // the original request error (e.g. 413) remains authoritative.
+      out.on('error', onOutError);
+      out.once('close', () => { out.off('error', onOutError); reject(err); });
       out.destroy();
     };
     const onData = (chunk: Buffer) => {
@@ -93,6 +97,7 @@ export function streamRequestToFile(
     const onOutError = (err: Error) => fail(err);
     const onClose = () => {
       if (writeFinished) succeed();
+      else fail(new Error('Upload stream closed before completion'));
     };
     const onDrain = () => {
       if (!settled) req.resume();

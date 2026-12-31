@@ -1,6 +1,5 @@
 import type { Database } from 'better-sqlite3';
 import type { ApprovalOutcome, ChatMessage, ChatType, LlmService, ModelSlotValue, QuotedMessage, ToolSpec } from '../contracts.ts';
-import type { MediaMemeDigest } from '../runtime/media-contracts.ts';
 import type { PlatformNotice } from '../runtime/platform-contracts.ts';
 
 // ---------- 作用域 / 可见性 / 隐私墙 ----------
@@ -94,7 +93,7 @@ export interface MemberAliasInput {
  * - 群聊：public 或**本群** group_shared；
  * - 私聊：public、本人 private、以及 30 天 TTL 内 `member_aliases` 授权的群 group_shared。
  * `clause()` 的 tableAlias 只接受 `[A-Za-z_][A-Za-z0-9_]*` 白名单（防 SQL 注入）；
- * `memberAliasTtlMs` 缺省 30 天，传 0 表示关闭 TTL（回放/迁移对账场景）。
+ * `memberAliasTtlMs` 缺省 30 天，传 0 表示关闭 TTL（离线回放场景）。
  */
 export interface PrivacyWall {
   clause(
@@ -362,7 +361,18 @@ export interface CoreBlockStore {
 
 export type PersonaToolMode = 'all' | 'selected' | 'none';
 
+export interface PersonaPreferences {
+  modelUid?: string;
+  fallbackUid?: string;
+  knowledgeBaseIds?: number[];
+  voiceProfileId?: string;
+  /** Missing means all permitted memes, empty means no memes. */
+  memeTags?: string[];
+  proactive?: 'inherit' | 'off';
+}
+
 export interface PersonaRecord {
+  preferences?: PersonaPreferences;
   id: string;
   name: string;
   isDefault: boolean;
@@ -382,6 +392,7 @@ export interface PersonaRecord {
 }
 
 export interface PersonaCreateInput {
+  preferences?: PersonaPreferences;
   id: string;
   name: string;
   body: string;
@@ -393,6 +404,7 @@ export interface PersonaCreateInput {
 }
 
 export interface PersonaPatch {
+  preferences?: PersonaPreferences;
   memoryMode?: PersonaMemoryMode;
   name?: string;
   body?: string;
@@ -441,10 +453,10 @@ export interface PersonaStore {
   addSelfMemory(id: string, input: { content: string; subjectKey?: string; origin?: 'tool_memory_save' }): AtomRecord;
   deleteSelfMemory(id: string, atomId: string): boolean;
   listSelfCoreBlocks(id: string, limit?: number): CoreBlock[];
-  bindSession(sessionId: string, personaId: string): void;
-  unbindSession(sessionId: string, expectedPersonaId: string): boolean;
+  bindSession(scopeKey: string, personaId: string): void;
+  unbindSession(scopeKey: string, expectedPersonaId: string): boolean;
   listBindings(): Array<{ scopeKey: string; personaId: string; boundAt: number }>;
-  personaForSession(sessionId: string): PersonaRecord | undefined;
+  personaForSession(scopeKey: string): PersonaRecord | undefined;
   proposeEvolution(input: PersonaEvolutionInput): PersonaEvolutionRecord;
   listEvolutions(
     personaId?: string,
@@ -466,8 +478,26 @@ export interface RecentAtomsOptions {
   includeInactive?: boolean;
 }
 
+/** 可选长期提供者：宿主不缓存其权限或提示内容；撤销后回落到纯会话。 */
+export interface LongTermMemoryService {
+  readonly mode: 'full' | 'readonly' | 'off';
+  /** 仅完整模式持有。会话账本的写权限每次调用都重新解析。 */
+  readonly writer?: Pick<CognitiveLedger, 'appendClaim' | 'link' | 'supersede'> & {
+    upsertBlock: CoreBlockStore['upsert'];
+    addSelfMemory: PersonaStore['addSelfMemory'];
+  };
+  /** 只返回已通过隐私墙的当前分区内容。动态经历不得进入稳定前缀。 */
+  context(input: WorkingMemoryInput, limit: number): {
+    blocks: readonly Pick<CoreBlock, 'key' | 'label' | 'content'>[];
+    experiences: readonly Pick<AtomRecord, 'id' | 'content'>[];
+    selfBlocks: readonly Pick<CoreBlock, 'key' | 'label' | 'content'>[];
+  };
+}
+
 /** 认知 DAG 账本：Append-Only 写入、确定性更替、可回滚，全部同库事务。 */
 export interface CognitiveLedger {
+  /** 当前长期提供者授权；未提供服务时必须是 off。 */
+  readonly longTermMode: 'full' | 'readonly' | 'off';
   appendUtterance(input: UtteranceInput): AtomRecord;
   appendClaim(input: ClaimInput): AtomRecord;
   appendDirective(input: DirectiveInput): AtomRecord;
@@ -543,11 +573,8 @@ export interface WorkingMemoryInput {
   coreBlockLimit?: number;
   /** 目标模型原生支持 tools 时，S1 不重复序列化工具 parameters（默认 true）。 */
   nativeTools?: boolean;
-  /**
-   * 当前作用域 + `global` 可见的已审核表情包摘要；存在且 `total > 0` 时
-   * 在 Segment 3 附一行极简提示，帮助模型判断"现在能不能发表情包"。
-   */
-  memeDigest?: MediaMemeDigest;
+  /** 按当前可用工具、作用域和权限选择的动态提示，仅进入 Segment 3。 */
+  capabilityHints?: readonly string[];
   /** 本轮覆盖的 IANA 时区（如 `Asia/Shanghai`）；缺省沿用 assembler 时区配置。 */
   timezone?: string;
   /** 只影响 Segment 4 当前刺激；不得改变 Segment 1 / stablePrefix。 */

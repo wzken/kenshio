@@ -7,6 +7,7 @@ import {
   type ReplyContent,
   type ScopeKey,
   type UnifiedMessageEvent,
+  type WebuiService,
 } from '../../src/contracts.ts';
 import * as pipelinePlugin from '../../src/engine/pipeline.ts';
 import * as extWorkspace from '../../plugins/ext-workspace.ts';
@@ -58,6 +59,57 @@ async function createEnv(config: Record<string, unknown> = {}) {
 }
 
 describe('ext-workspace 会话工作区沙箱', () => {
+  it('Studio 精确授权、限制预览与下载，拒绝跨会话、链接和超限读取', async () => {
+    const dataDir = makeDataDir();
+    const scope = 'qq:group:123:abc';
+    const root = workspaceDirOf(dataDir, scope);
+    const other = workspaceDirOf(dataDir, 'qq:group:123');
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(other);
+    fs.writeFileSync(path.join(other, 'secret.txt'), 'private');
+    fs.symlinkSync(other, path.join(root, 'outside'));
+    fs.linkSync(path.join(other, 'secret.txt'), path.join(root, 'secret.txt'));
+    fs.writeFileSync(path.join(root, 'page.html'), '<script>test</script>');
+    fs.writeFileSync(path.join(root, 'big.txt'), 'a'.repeat(66000));
+    fs.writeFileSync(path.join(root, 'huge.txt'), 'b'.repeat(80000));
+    const ctx = new Context();
+    let browse!: Parameters<WebuiService['registerRoute']>[3];
+    let disabled = false;
+    ctx.provide('webui', {
+      isAuthDisabled: () => disabled,
+      registerPage(page) { expect(page.view).toBe('workspace'); return () => {}; },
+      registerRoute(_owner, method, route, handler) {
+        if (method === 'POST' && route === '/browse') browse = handler;
+        return () => {};
+      },
+    } satisfies Partial<WebuiService> as WebuiService);
+    await ctx.plugin(pipelinePlugin, {});
+    await ctx.plugin(extWorkspace, { __dataDir: dataDir, studioScopes: [scope, 'qq:group:*', 'qq:private:1'], allowAdminPrivate: false, maxFileKb: 70, retentionDays: 14 });
+    try {
+      const call = (action: string, file?: string, key = scope) => {
+        let status = 0;
+        let data = '';
+        let type: unknown;
+        browse({ body: { action, scope: key, path: file } }, {
+          writeHead(code, headers) { status = code; type = headers?.['Content-Type']; expect(headers?.['Cache-Control']).toBe('no-store'); },
+          end(chunk) { data = String(chunk); },
+        });
+        return { status, data: type === 'application/octet-stream' ? data : JSON.parse(data) as unknown, type };
+      };
+      expect(call('scopes').data).toMatchObject({ scopes: [scope], retentionDays: 14 });
+      expect(call('list', '', 'qq:group:123').status).toBe(403);
+      const list = call('list');
+      expect(list.data).toMatchObject({ usage: { files: 4 } });
+      expect(JSON.stringify(list)).not.toContain('secret');
+      expect(call('preview', 'big.txt').data).toMatchObject({ truncated: true });
+      expect(call('preview', 'page.html').data).toMatchObject({ text: '<script>test</script>' });
+      expect(call('download', 'page.html')).toMatchObject({ status: 200, type: 'application/octet-stream', data: '<script>test</script>' });
+      for (const file of ['../secret.txt', 'outside/secret.txt', 'secret.txt', 'huge.txt', '.private']) expect(call('download', file).status).toBe(404);
+      disabled = true;
+      expect(call('scopes').status).toBe(403);
+    } finally { await ctx.root.fiber.dispose(); }
+  });
+
   it('WORKSPACE-01: 满足插件元数据，且 5 个工具默认非常驻（不进 System Prompt 稳态前缀）', async () => {
     expect(extWorkspace.name).toBe('ext-workspace');
     expect(extWorkspace.inject).toEqual({ required: ['pipeline'], optional: ['storage', 'webui'] });

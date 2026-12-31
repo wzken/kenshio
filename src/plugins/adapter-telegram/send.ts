@@ -4,20 +4,29 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { AdapterSendResult, DeliveryTarget, OutboundMessage, ReplyContent, ScopeKey } from '../../contracts.ts';
-import { detectTelegramImage, TELEGRAM_MAX_PHOTO_BYTES } from './transport.ts';
+import { detectMediaFormat } from '../../runtime/media-ingest.ts';
+import { detectTelegramImage, TELEGRAM_MAX_PHOTO_BYTES, TelegramTransportError, type TelegramMessageMethod } from './transport.ts';
 
 const MAX_TEXT_LENGTH = 4096;
 const MAX_SEGMENT_DELAY_MS = 5000;
 const SENT_MESSAGE_LIMIT = 1024;
+const MAX_SPEECH_BYTES = 5 * 1024 * 1024;
+type MediaKind = 'audio' | 'image';
+interface Upload {
+  method: Exclude<TelegramMessageMethod, 'sendMessage'>;
+  field: 'voice' | 'audio' | 'document' | 'photo';
+  blob: Blob;
+  filename: string;
+}
 
 interface TelegramSenderOptions {
   call: (
-    method: 'sendMessage' | 'sendPhoto',
+    method: TelegramMessageMethod,
     payload: Record<string, unknown> | FormData,
     signal?: AbortSignal,
   ) => Promise<unknown>;
-  mediaRoots: (scopeKey: ScopeKey) => readonly string[];
-  authorizeMedia?: (scopeKey: ScopeKey, resolvedPath: string) => boolean | Promise<boolean>;
+  mediaRoots: (scopeKey: ScopeKey, kind: MediaKind) => readonly string[];
+  authorizeMedia?: (scopeKey: ScopeKey, resolvedPath: string, kind: MediaKind) => boolean | Promise<boolean>;
   replyWithQuote?: boolean;
   signal?: AbortSignal;
 }
@@ -55,17 +64,36 @@ function sentId(result: unknown): string | undefined {
   return typeof id === 'number' && Number.isSafeInteger(id) && id > 0 ? String(id) : undefined;
 }
 
-async function localPhoto(
+function speechUpload(bytes: Uint8Array<ArrayBuffer>, file: string): Upload | undefined {
+  const format = detectMediaFormat(bytes);
+  if (format?.kind !== 'audio') return;
+  const blob = new Blob([bytes], { type: format.mime });
+  if (file.endsWith('.opus') && format.ext === 'ogg' && bytes[4] === 0 && bytes[26] > 0
+      && Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).toString('ascii', 27 + bytes[26], 35 + bytes[26]) === 'OpusHead') {
+    return { method: 'sendVoice', field: 'voice', filename: 'voice.ogg', blob };
+  }
+  if (file.endsWith('.mp3') && format.ext === 'mp3' && bytes.length >= 10) {
+    return { method: 'sendAudio', field: 'audio', filename: 'speech.mp3', blob };
+  }
+  // WAV isn't a Telegram voice or audio-player format. Only validated TTS WAV may use this method.
+  if (file.endsWith('.wav') && format.ext === 'wav' && bytes.length >= 44) {
+    return { method: 'sendDocument', field: 'document', filename: 'speech.wav', blob };
+  }
+}
+
+async function localUpload(
   source: string,
+  kind: MediaKind,
   scopeKey: ScopeKey,
   options: TelegramSenderOptions,
   signal?: AbortSignal,
-): Promise<{ blob: Blob; filename: string } | undefined> {
+): Promise<Upload | undefined> {
   try {
+    if (kind === 'audio' && !options.authorizeMedia) return undefined;
     const local = source.startsWith('file:') ? fileURLToPath(source) : source;
     if (!path.isAbsolute(local)) return undefined;
     if (local.split(/[\\/]/).includes('..')) return undefined;
-    for (const root of options.mediaRoots(scopeKey)) {
+    for (const root of options.mediaRoots(scopeKey, kind)) {
       const relative = path.relative(root, local);
       // Check the path before any lookup, including Windows UNC paths and NTFS streams.
       if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) || relative.includes(':')) continue;
@@ -77,14 +105,15 @@ async function localPhoto(
       }
       const resolved = await realpath(candidate);
       if (path.relative(candidate, resolved) !== '') return undefined;
-      if (options.authorizeMedia && !await options.authorizeMedia(scopeKey, resolved)) return undefined;
+      if (options.authorizeMedia && !await options.authorizeMedia(scopeKey, resolved, kind)) return undefined;
       signal?.throwIfAborted();
 
       const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
       const file = await open(resolved, flags);
       try {
         const stat = await file.stat();
-        if (!stat.isFile() || stat.nlink !== 1 || stat.size <= 0 || stat.size > TELEGRAM_MAX_PHOTO_BYTES) return undefined;
+        const limit = kind === 'audio' ? MAX_SPEECH_BYTES : TELEGRAM_MAX_PHOTO_BYTES;
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size <= 0 || stat.size > limit) return undefined;
         if (path.relative(resolved, await realpath(resolved)) !== '') return undefined;
         const current = await lstat(resolved);
         if (current.dev !== stat.dev || current.ino !== stat.ino) return undefined;
@@ -98,9 +127,10 @@ async function localPhoto(
         }
         if (used !== stat.size) return undefined;
         const bytes = buffer.subarray(0, used);
+        if (kind === 'audio') return speechUpload(bytes, resolved);
         const image = detectTelegramImage(bytes);
         if (!image) return undefined;
-        return { blob: new Blob([bytes], { type: image.mimeType }), filename: `photo.${image.extension}` };
+        return { method: 'sendPhoto', field: 'photo', blob: new Blob([bytes], { type: image.mimeType }), filename: `photo.${image.extension}` };
       } finally {
         await file.close();
       }
@@ -153,7 +183,7 @@ export function createTelegramSender(options: TelegramSenderOptions): {
         ...(threadId ? { message_thread_id: threadId } : {}),
         ...(!started && quoteId ? { reply_parameters: { message_id: quoteId } } : {}),
       });
-      const send = async (method: 'sendMessage' | 'sendPhoto', payload: Record<string, unknown> | FormData): Promise<void> => {
+      const send = async (method: TelegramMessageMethod, payload: Record<string, unknown> | FormData): Promise<void> => {
         signal?.throwIfAborted();
         started = true;
         const id = sentId(await options.call(method, payload, signal));
@@ -163,7 +193,15 @@ export function createTelegramSender(options: TelegramSenderOptions): {
         }
       };
 
-      try {
+      const upload = async (item: Upload) => {
+        const body = new FormData();
+        for (const [key, value] of Object.entries(destination())) {
+          body.set(key, typeof value === 'number' ? String(value) : JSON.stringify(value));
+        }
+        body.set(item.field, item.blob, item.filename);
+        await send(item.method, body);
+      };
+      const sendText = async () => {
         const segments = content.segments?.some((segment) => segment.trim()) ? content.segments : [content.text ?? ''];
         for (const [index, segment] of segments.entries()) {
           if (!segment.trim()) continue;
@@ -175,20 +213,37 @@ export function createTelegramSender(options: TelegramSenderOptions): {
             await send('sendMessage', { ...destination(), text });
           }
         }
+      };
+      try {
+        const fallback = content.textAsVoiceFallback === true && content.records?.length === 1;
+        if (!fallback) await sendText();
+        for (const source of content.records ?? []) {
+          signal?.throwIfAborted();
+          const audio = await localUpload(source, 'audio', target.scopeKey, options, signal);
+          signal?.throwIfAborted();
+          if (audio) {
+            const previous: boolean = started;
+            try {
+              await upload(audio);
+              continue;
+            } catch (error) {
+              // Only an explicit format rejection is safe to replace. Never retry uncertain sends.
+              if (!(error instanceof TelegramTransportError && error.code === 'api-error' && error.status === 400)) throw error;
+              started = previous;
+            }
+          }
+          if (fallback) await sendText();
+          if (!started) return { notSent: 'Telegram audio was rejected' };
+        }
         let rejectedPhoto = false;
         for (const source of content.images ?? []) {
           signal?.throwIfAborted();
-          const photo = await localPhoto(source, target.scopeKey, options, signal);
+          const photo = await localUpload(source, 'image', target.scopeKey, options, signal);
           if (!photo) {
             rejectedPhoto = true;
             continue;
           }
-          const body = new FormData();
-          for (const [key, value] of Object.entries(destination())) {
-            body.set(key, typeof value === 'number' ? String(value) : JSON.stringify(value));
-          }
-          body.set('photo', photo.blob, photo.filename);
-          await send('sendPhoto', body);
+          await upload(photo);
         }
         if (!started) return { notSent: rejectedPhoto ? 'Telegram image was rejected' : 'Empty Telegram message' };
         if (rejectedPhoto) throw new Error('Telegram image was rejected');

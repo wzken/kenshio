@@ -1,6 +1,6 @@
 # WebUI、Studio 工作台、测试与开发路线
 
-> 本文由 `ARCHITECTURE.md` 拆出，**章节号保持原样**（§12–§14），便于旧引用直接定位；内容已全面对齐 Kenshio v2（`v2.1.13` / 7+1 一级导航与 12 个扩展控制页）。
+> 本文由 `ARCHITECTURE.md` 拆出，**章节号保持原样**（§12–§14），便于旧引用直接定位。本文描述 Kenshio v2 的 Studio 控制台。
 
 ## 12. 现代 WebUI（coss ui）、Studio 工作台与扩展控制页
 
@@ -20,18 +20,18 @@ WebUI 启动时区分 `data/system.json` 缺失与读取或验证失败。缺失
   2. **媒体与表情包面板 `MediaVaultView`（`/api/media/*` 11 条路由，0 僵尸）**：
      - 按「全部媒体 / 表情包库 / 待审核」筛选与语义检索，鉴权 fetch Blob（校验 64 位 hex，带 `X-Content-Type-Options: nosniff` + `Content-Security-Policy: sandbox`）经 `URL.createObjectURL` 预览并在卸载时 `revokeObjectURL`。支持角色切换、审核、冷 `ephemeral` 清理及 ZIP 导出和流式导入。导入默认限制上传和解压预算各 64 MiB、清单 1 MiB、媒体条目 500 个以及单个媒体 32 MiB，通用文件上限为 20 MiB。写入前校验内容格式、哈希及作用域可见性。
      - 同一 `sha256` 可在不同 `(scope_key, visibility)` 下拥有独立 caption/OCR/审核/角色元数据；单条编辑、审核、角色切换、重新打标与批量操作必须携带目标 `scopeKey`，「全部范围」视图禁止批量写操作，避免误改其他群或私聊记录。
-- **7 + 1 一级导航（`web/src/navigation.ts`）**：总览（`overview`：运行总览 + 待审批）、聊天（`chat`，原 `ext-webchat` 提拔为一级入口）、配置中心（`config`：AI 与流水线 / 平台与消息 / 访问与限流 / 会话规则 / 源码配置）、模型与路由（`models`：提供商 / 任务路由 / 向量引擎 / 模型库）、认知与媒体（`cognitive`：Space / WM / Flow / 媒体）、插件与能力（`extensions`：已装插件 / 指令与工具 / MCP 与技能）、数据与日志（`observability`：统计与缓存 / 实时日志 / 链路追踪），以及固定左下角的系统设置（`system`：常规与网络 / 安全与 2FA / 备份与诊断 / 本地存储）。二级 Tab 由 `WORKSPACE_SUB_TABS` 驱动；声明了内置 `view` 的插件直接渲染 React 视图，其余插件才回退到受限沙箱 iframe。
-- **沉浸式聊天侧栏**：`activeRoute.nav === 'chat'` 时桌面端侧边栏收窄为 `lg:w-14` 图标细栏（文字淡出、保留「展开导航」按钮），把横向空间让给聊天与文件下载区；移动端仍是可滑出的完整抽屉。
+- **导航**：`StudioNavigation` 展示总览、机器人、模型提供商、插件、配置、数据与日志、记忆与媒体及系统设置。右上角独立打开聊天和选项；窄屏改为底栏与抽屉。`WORKSPACE_SUB_TABS` 提供页面分区。声明了内置 `view` 的插件直接渲染 React 视图，其余插件才回退到受限沙箱 iframe。
+- **编辑与查看**：`BotsView` 管理机器人接入（`#bots/platforms`）；`ConfigCenterView` 展示当前配置分类和记忆设置的结构化表单，不提供整份文件编辑入口。`ConversationView` 按需加载[已保存的对话](../subsystems/conversations.md)（`#observability/conversations`），与网页试聊分离。
 - **显式交稿与动作卡片**：`ext-workspace.present_artifact` 产出结构化 `deliverables`（`markdown`/`code`/`image`/`table`/`file`，路径经 `realpath` 锁定、≤20MB），WebChat 侧（P4.2）据此打开单栏右侧产物抽屉；模型可用 fenced `action-card` 声明 `prompt` / `navigate` 动作，服务端仅放行白名单 Studio 路由，非法 JSON 或未知动作整块降级为普通代码块，卡片在用户点击前零副作用。生成图视觉自检与 `images` 盲发队列分离：`reviewImages` 至多 1 张且仅在当前模型 `capabilities.vision=true` 时注入续轮。
 - **外部扩展区**：由插件元数据（`title` / `icon`）经 `resolveExtensionIcon` 渲染，**不再硬编码任何 `ext-*` 插件 ID**；支持「折叠分组 + 本地置顶（Pin，`localStorage: kenshio:pinned-ext-plugins`）」，已被一级工作台吸收的内置页（`ABSORBED_BUILTIN_EXT_PLUGINS`）不再重复出现。
-- **可记忆的工作台**：`observability` 记住上次停留的 Tab（`localStorage: kenshio:last-obs-tab`）；一级/二级路由同步到 URL hash，旧 `#overview` / `#ext:<plugin>` 书签由 `resolveRoute()` 自动重定向。
+- **工作台书签**：`observability` 记住上次停留的 Tab（`localStorage: kenshio:last-obs-tab`）。[路由表](../../web/src/navigation.ts)解析 `#<nav>`、`#<nav>/<subTab>` 和 `#ext:<plugin>`。只有省略二级路由时才取工作台首项；无效工作台、未知分区或多余路径段返回总览，不转换旧别名。独立插件如 `#ext:ext-subagent` 由登录后的页面注册信息打开，内置模块按当前所属工作台定位。动作卡仅接受白名单工作台路径，不接受独立插件书签。
 - **右下角 FAB 已移除**：插件管理入口收敛到「插件与能力」页，不再占用全局悬浮层。
 - **登录态持久化**：服务端会话存 `data/webui-sessions.json`（`{ version: 1, sessions: [{ tokenHash, expiresAt }] }`），**只存 token 的 SHA-256 哈希、绝无明文 token**；原子写、权限 0600、上限 1000 条；`kenshio_session` Cookie 带 `Max-Age`（默认 24h）；写盘 fail-open、文件损坏按空会话降级且保留原文件不覆盖。
 - **会话、日志、审批与扩展 SSE 分离**：`App.tsx` 只编排工作台路由与插件元数据；鉴权（`useAuthSession`）、实时日志（`useLogStream`）、审批轮询（`useApprovalsPolling`）与扩展页 SSE 代理（`useExtBridgeSse`）分别由 `web/src/lib/` 的 focused hook 承载。日志断线退避（1s→30s）、审批 5s 轮询/页面隐藏暂停、401 统一触发 `kenshio:unauthorized` 清空会话与连接的语义保持不变。
 
 ### 12.2 三档插件界面扩展机制（`ctx.webui`）
 
-插件管理页只负责本地 `plugins/` 目录的发现、启停、配置与热重载。新增或更新插件时，将源码直接放入该目录并在开发/CI 中运行 TypeScript 检查；WebUI 不提供在线安装、GitHub 同步、AST 门禁或后台类型检查 worker。
+插件管理页按能力归并模块，共用配置弹窗。保留本地目录发现、启停、配置和热重载，另支持[本地 ZIP 和 GitHub 固定提交安装](../plugin-packages.md)。新包预审不导入模块；首次安装默认停用。基础服务集中进诊断入口。
 
 1. **第 1 档（Schema 自动表单）**：仅导出 `schema`，支持 `string` / `textarea` / `string[]`（`secret: true` 仅遮罩界面且诊断包自动脱敏）、`number`（支持 `slider`）、`boolean`、`select`（支持 `labels`）、`model`（按端点分组下拉框 + 参数微调面板）。
 2. **第 2 档（卡片动作按钮）**：`registerAction` 注册单次触发按钮（如「清空缓存」调用 `ctx.storage.cache(name).clear()`）。
@@ -68,7 +68,7 @@ v2 仓库单测与 `specs/v2-manifest.json` 的 `verified` 验收条目绑定；
 
 **开发期交付门禁链（`npm run check` / `scripts/check.mjs`，本地与 CI 共用）**：
 后端、WebUI 与 `docs-site` 三端类型检查 → 全量 Vitest 单测 → `check-feature-manifest.mjs --all` → `eval-run.mjs` → `check-test-coverage.mjs --strict` → `check-lint-budget.mjs`（覆盖 `src`/`plugins`/`tests`/`web/src`）→ `gen-plugin-contract.mjs --check` → `check-api-wiring.mjs` → `check-dead-wiring.mjs` → WebUI 构建。
-**插件源码门禁**：类型检查与隔离扫描由开发期 `npm run check` 完成；生产 WebUI 不提供在线安装或运行期源码沙箱。
+**插件源码门禁**：类型检查与隔离扫描由开发期 `npm run check` 完成；生产 WebUI 安装的插件在宿主进程运行，预审不提供源码沙箱。
 
 ---
 

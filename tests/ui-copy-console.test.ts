@@ -510,16 +510,25 @@ describe('提供商与配置中心：错误原因、密钥哨兵与并发一致�
     // Tabs 原语的 keepMounted 能力保留给其它页面使用。
     expect(tabs!.src).toContain('keepMounted={keepMounted}');
 
-    // 配置中心保存单个插件参数（plugin:<id>）后必须刷新插件列表。
-    expect(app!.src).toMatch(/name\.startsWith\('plugin:'\)/);
-    expect(app!.src).toContain('reloadPluginsAndStatus');
+    // 结构化插件保存与系统设置分别刷新，不再分派整份配置文件名。
+    expect(app!.src).toContain('onReloadPlugins={refreshPluginManager}');
+    expect(app!.src).toContain('onConfigSaved={loadSystem}');
+    expect(app!.src).not.toContain('plugin-configs.json');
   });
 
-  it('routes config-center errors through the copy that keeps backend details', () => {
-    const configView = TSX_FILES.find((item) => item.rel === 'views/ConfigsAndLogsView.tsx');
-    expect(configView).toBeDefined();
-    expect(configView!.src).toContain('backendErrorCopy');
-    expect(configView!.src).not.toContain('errorCopy(');
+  it('keeps the visual editor validation and reports activation separately from save failure', () => {
+    const view = readWebSource('views/ConfigCenterView.tsx');
+    expect(view).toContain('validatePluginConfigDraft(plugin.schema, cfg)');
+    expect(view).toContain('if (res.activationFailed) throw new Error(configActivationFailure(res))');
+    expect(view).toContain("errorCopy('保存配置失败'");
+    expect(view).toContain('await onReloadPlugins()');
+    expect(view).toContain('配置已保存，但控制台刷新失败');
+    expect(view).toContain('const dirtyIds = dirtyModuleIds(dirtyMap)');
+    expect(view).toContain('save(dirtyIds, true)');
+    expect(view).not.toContain('dirtyVisibleIds');
+    expect(view).toContain('if (invalidJson[id]) throw');
+    expect(view).toContain('if (saveLock.current || !ids.length) return');
+    expect(view).toContain('disabled={anyDirty} onClick={() => void onRestart()}');
   });
 
   it('never prefills the saved API key into editable draft state', () => {
@@ -533,41 +542,27 @@ describe('提供商与配置中心：错误原因、密钥哨兵与并发一致�
     expect(editor).toContain('headersToText(originHeaders)');
   });
 
-  it('reuses plugin schema fields for config-center visual params with a JSON-only fallback', () => {
-    const configView = TSX_FILES.find((item) => item.rel === 'views/ConfigsAndLogsView.tsx');
-    const pluginsView = TSX_FILES.find((item) => item.rel === 'views/PluginsView.tsx');
-    expect(configView).toBeDefined();
-    expect(pluginsView).toBeDefined();
-
-    // 共享组件：PluginsView 导出字段表单，配置中心复用（不在两处各写一套 SchemaForm）
-    expect(pluginsView!.src).toContain('export function PluginSchemaFields');
-    expect(pluginsView!.src).toContain('已改动 {changedKeys.length} 项');
-    expect((pluginsView!.src.match(/<PluginSchemaFields/g) ?? []).length).toBeGreaterThanOrEqual(1);
-    expect(pluginsView!.src).not.toContain('/api/plugins/gate-check');
-    expect(pluginsView!.src).not.toContain('/api/updates/plugins');
-    expect(pluginsView!.src).not.toContain('GitHub 安装');
-    expect(configView!.src).toContain("import { PluginSchemaFields } from './PluginsView'");
-    expect((configView!.src.match(/<PluginSchemaFields/g) ?? []).length).toBeGreaterThanOrEqual(1);
-    expect(configView!.src).toContain('changedKeys={changedPluginKeys}');
-
-    // 默认可视化 + 双视图：有 Schema 字段默认 visual，缺 Schema 时退回 JSON
-    expect(configView!.src).toContain("React.useState<'visual' | 'json'>('visual')");
-    expect(configView!.src).toContain("setViewMode(isPlugin && !schema ? 'json' : 'visual')");
-    expect(configView!.src).toContain('visualSchemaOf');
-
-    // 没有 Schema 的插件只能 JSON，并给出下一步（旧的"暂不提供可视化表单"提示必须消失）
-    expect(configView!.src).toContain('该插件未提供 Schema，仅支持 JSON 编辑');
-    expect(configView!.src).not.toContain('插件参数暂不提供可视化表单');
-
-    // 保存仍走既有 PUT，成功后刷新插件配置状态
-    expect(configView!.src).toContain('const name = selectedName;');
-    expect(configView!.src).toContain('/api/configs/${encodeURIComponent(name)}');
-    expect(configView!.src).toContain('onConfigSaved?.(name)');
-
-    // 停用/加载失败的插件在清单与详情都要标注状态
-    expect(configView!.src).toContain("return '已停用'");
-    expect(configView!.src).toContain("return '加载失败'");
-    expect(configView!.src).toContain('pluginStatusLabel(selectedMeta?.status)');
+  it('keeps per-plugin structured forms and removes general file editing from the console', () => {
+    const config = readWebSource('views/ConfigCenterView.tsx');
+    const plugins = readWebSource('views/PluginsView.tsx');
+    expect(plugins).toContain('export function PluginSchemaFields');
+    expect(plugins).toContain('已改动 {changedKeys.length} 项');
+    expect(plugins).toContain('<PluginSchemaFields');
+    expect(plugins).toContain('configHidden');
+    expect(plugins).toContain('configLoadError');
+    expect(plugins).toContain('validatePluginConfigDraft');
+    expect(plugins).toContain('savePluginConfig');
+    expect(plugins).toContain('await onReload()');
+    expect(plugins).not.toContain('/api/plugins/gate-check');
+    expect(plugins).not.toContain('/api/updates/plugins');
+    expect(config).toContain('<SchemaForm');
+    expect(config).toContain('data-config-dirty');
+    expect(config).not.toMatch(/ConfigsAndLogsView|JSON 源码|源码配置|raw-json/);
+    expect(readWebSource('views/LogsView.tsx')).not.toContain('/api/configs');
+    const cards = readWebSource('views/plugin-packages/PackageList.tsx');
+    expect(cards).toContain("status === 'failed'");
+    expect(cards).toContain('已停用');
+    expect(cards).toContain('加载失败的插件');
   });
 
   it('groups pipeline schema fields and lets config-center search groups and restore drafts', () => {
@@ -612,7 +607,7 @@ describe('提供商与配置中心：错误原因、密钥哨兵与并发一致�
   it('saves overrides incrementally instead of replacing the whole table', () => {
     const api = readWebSource('views/models/api.ts');
     expect(api).toContain('mergeOverrideChanges');
-    expect(api).toContain("api<{ overrides?: Record<string, ModelOverrideEntry> }>('GET', '/api/models')");
+    expect(api).toContain("api<{ overrides: Record<string, ModelOverrideEntry> }>('GET', '/api/models')");
     expect(api).toContain('changes: Record<string, ModelOverrideEntry | null>');
 
     const catalog = TSX_FILES.find((item) => item.rel === 'views/models/ModelCatalogPanel.tsx');

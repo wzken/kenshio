@@ -193,7 +193,7 @@ export function createConfigTargets(ctx: Context) {
           ? personas.get(input.personaId)
           : personas.get(turnPersonaContexts.get(event)?.personaId ?? '')
             ?? personas.personaForSession(scopeKeyOf(event))
-            ?? personas.personaForSession(event.sessionId)
+            ?? personas.personaForSession(`bot:${scopeKeyOf(event).split(':')[0]}`)
             ?? personas.getDefault()
             ?? personas.get(DEFAULT_PERSONA_ID)
             ?? personas.list()[0];

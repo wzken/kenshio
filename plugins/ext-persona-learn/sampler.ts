@@ -5,8 +5,7 @@ export interface PersonaSample {
   userId: string;
   text: string;
   createdAt: number;
-  /** 学习作用域（qq:group:... / web:group:...）；旧样本缺省时按 qq 群推导。 */
-  scopeKey?: string;
+  scopeKey: string;
 }
 
 const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
@@ -60,14 +59,14 @@ export function stratifiedSample(
 ): PersonaSample[] {
   if (maxCount <= 0 || samples.length === 0) return [];
   if (samples.length <= maxCount) return [...samples].sort((a, b) => a.id - b.id);
-  const groups = new Set(samples.map((s) => s.groupId));
+  const groups = new Set(samples.map((s) => s.scopeKey));
   const users = new Set(samples.map((s) => s.userId));
   const groupCap = groups.size > 1 ? Math.max(1, Math.floor(maxCount * groupMaxRatio)) : maxCount;
   const userCap = users.size > 1 ? Math.max(1, Math.floor(maxCount * userMaxRatio)) : maxCount;
 
   const buckets = new Map<string, PersonaSample[]>();
   for (const sample of samples) {
-    const key = `${sample.groupId}\u0000${sample.userId}`;
+    const key = `${sample.scopeKey}\u0000${sample.userId}`;
     const list = buckets.get(key) ?? [];
     list.push(sample);
     buckets.set(key, list);

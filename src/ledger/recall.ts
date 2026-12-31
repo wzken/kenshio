@@ -21,6 +21,7 @@ import { calendarRecallClause, timeCandidateSeqs, withoutCalendarExpression } fr
 import { memoryMeta } from './source-trust.ts';
 import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
 import { claimMediaText } from './claim-media.ts';
+import { LONG_TERM_SOURCE_SQL } from './learning-policy.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 
 const DAY_MS = 86_400_000;
@@ -600,7 +601,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       const dateFilter = query.automatic && calendar?.constrainRecall ? calendar : undefined;
       const calendarMs = performance.now() - timeStarted;
       const baseClause: PrivacyClause = {
-        sql: `(${privacyClause.sql}) AND (a.expires_at IS NULL OR a.expires_at > ?)
+        sql: `(${privacyClause.sql}) AND ${LONG_TERM_SOURCE_SQL} AND (a.expires_at IS NULL OR a.expires_at > ?)
               ${excluded.length > 0 ? `AND a.id NOT IN (${placeholders(excluded.length)})` : ''} ${reviewedEvidence}`,
         params: [...privacyClause.params, viewer.now, ...excluded],
       };

@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type {
+  CognitiveLedger,
   DeliveryReceipt,
   EffectDispatcher,
   EffectOutcome,
@@ -15,7 +16,7 @@ import type {
 } from '../contracts.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
 import { parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
-import { applySupersede } from '../ledger/supersede.ts';
+import { createCognitiveLedger } from '../ledger/service.ts';
 import { canonicalJson } from './canonical-json.ts';
 import { raceWithSignal } from './timeout.ts';
 
@@ -26,6 +27,8 @@ export interface EffectDispatcherOptions {
   privacy?: PrivacyWall;
   now?: () => number;
   lifetime?: AbortSignal;
+  learning?: boolean;
+  memory?: Pick<CognitiveLedger, 'appendClaim' | 'supersede' | 'link'>;
 }
 
 function visibilityFor(scopeKey: ScopeKey): Visibility {
@@ -49,6 +52,8 @@ function insertUtterance(
     scopeKey: ScopeKey;
     content: string;
     meta: Record<string, unknown>;
+    sessionOnly?: boolean;
+    adapterId?: string;
     createdAt: number;
     id?: string;
     personaId?: string;
@@ -59,12 +64,13 @@ function insertUtterance(
   const info = db
     .prepare(
       `INSERT INTO atoms
-         (id, kind, scope_key, visibility, content, meta, created_at, persona_id)
-       VALUES (?, 'utterance', ?, ?, ?, ?, ?, ?)`,
+         (id, kind, scope_key, visibility, content, meta, created_at, persona_id, adapter_id)
+       VALUES (?, 'utterance', ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(id, input.scopeKey, visibility, input.content, JSON.stringify(input.meta), input.createdAt, input.personaId ?? null);
+    .run(id, input.scopeKey, visibility, input.content, JSON.stringify(input.sessionOnly
+      ? { ...input.meta, sessionOnly: true } : input.meta), input.createdAt, input.personaId ?? null, input.adapterId ?? null);
   const seq = Number(info.lastInsertRowid);
-  indexAtomFts(db, { seq, content: input.content });
+  if (!input.sessionOnly) indexAtomFts(db, { seq, content: input.content });
   return { id, seq };
 }
 
@@ -84,6 +90,7 @@ export function pruneTransportOutbox(db: Database, cutoff: number): number {
 }
 
 interface ReplySnapshot {
+  sessionOnly?: boolean;
   scopeKey: ScopeKey;
   text: string;
   adapterId?: string;
@@ -98,6 +105,7 @@ function readReplySnapshot(raw: string | null): ReplySnapshot | undefined {
     const value = JSON.parse(raw) as Partial<ReplySnapshot> | null;
     if (!value || typeof value.scopeKey !== 'string' || !SAFE_SCOPE_KEY_RE.test(value.scopeKey)
       || typeof value.text !== 'string'
+      || (value.sessionOnly !== undefined && typeof value.sessionOnly !== 'boolean')
       || [value.adapterId, value.personaId, value.impulseId].some((field) => field !== undefined && typeof field !== 'string')
       || (value.followupAtomIds !== undefined && (!Array.isArray(value.followupAtomIds)
         || !value.followupAtomIds.every((id) => typeof id === 'string')))) return undefined;
@@ -135,59 +143,6 @@ function receiptFromRow(
   };
 }
 
-function insertClaim(
-  db: Database,
-  effect: Extract<KernelEffect, { type: 'memory.upsert' }>,
-  createdAt: number,
-): { id: string; seq: number } {
-  const id = `effect-${randomUUID()}`;
-  const anchors = (effect.anchors ?? [])
-    .map((anchor) => anchor.trim().toLowerCase())
-    .filter(Boolean)
-    .join(' ');
-  const info = db
-    .prepare(
-      `INSERT INTO atoms
-         (id, kind, scope_key, visibility, content, subject_key, anchors, meta, created_at, persona_id)
-       VALUES (?, 'claim', ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      id,
-      effect.scopeKey,
-      effect.visibility,
-      effect.content,
-      effect.subjectKey!,
-      anchors,
-      JSON.stringify({ source: 'memory.upsert' }),
-      createdAt,
-      effect.personaId ?? null,
-    );
-  const seq = Number(info.lastInsertRowid);
-  indexAtomFts(db, { seq, content: effect.content });
-  return { id, seq };
-}
-
-function linkSources(
-  db: Database,
-  srcId: string,
-  sourceAtomIds: readonly string[] | undefined,
-  scopeKey: ScopeKey,
-  visibility: Visibility,
-  createdAt: number,
-  personaId?: string,
-): void {
-  for (const sourceId of sourceAtomIds ?? []) {
-    if (sourceId === srcId) continue;
-    const exists = db.prepare('SELECT 1 AS hit FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ? AND persona_id IS ?')
-      .get(sourceId, scopeKey, visibility, personaId ?? null);
-    if (!exists) continue;
-    db.prepare(
-      `INSERT OR IGNORE INTO links (src_id, dst_id, relation, scope_key, visibility, meta, created_at)
-       VALUES (?, ?, 'DERIVED_FROM', ?, ?, '{}', ?)`,
-    ).run(srcId, sourceId, scopeKey, visibility, createdAt);
-  }
-}
-
 function ackFollowups(db: Database, ids: readonly string[] | undefined, now: number): void {
   for (const id of ids ?? []) {
     const row = db.prepare('SELECT directive_json FROM atoms WHERE id = ?').get(id) as
@@ -210,6 +165,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
   const now = options.now ?? (() => Date.now());
   const lifetime = options.lifetime;
   const outbox = options.db;
+  const memory = options.memory ?? createCognitiveLedger(outbox);
   const activeRows = activeOutboxRows.get(outbox) ?? new Set<number>();
   activeOutboxRows.set(outbox, activeRows);
 
@@ -223,6 +179,10 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
       if (effect.type === 'reply.send' && effect.deliveryScopeKey && !SAFE_SCOPE_KEY_RE.test(effect.deliveryScopeKey)) {
         return { effect, ok: false, atomIds: [], error: 'invalid delivery scope' };
       }
+      if (options.learning === false && (
+        (effect.type === 'memory.upsert' && effect.atomKind !== 'utterance')
+        || effect.type === 'memory.supersede' || effect.type === 'graph.upsert'
+      )) return { effect, ok: false, atomIds: [], error: 'memory_learning_disabled' };
       switch (effect.type) {
         case 'reply.send':
         case 'message.deliver': {
@@ -237,6 +197,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
           });
           const content = effect.content;
           const replySnapshot = reply ? JSON.stringify({
+            ...(options.learning === false ? { sessionOnly: true } : {}),
             scopeKey: reply.scopeKey,
             text: textOf(content),
             adapterId,
@@ -312,9 +273,13 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
             }
             // A confirmed send survives subsequent failures in the ledger transaction.
             try {
-              const settlement = outbox.prepare(`UPDATE effect_outbox SET status = 'delivered', message_id = ?, updated_at = ?
+              // The platform may choose an adapter when the caller supplies only a scope.
+              // Persist its confirmed identity, never the synthetic replay receipt's fallback.
+              const settlement = outbox.prepare(`UPDATE effect_outbox SET status = 'delivered', message_id = ?, updated_at = ?,
+                reply_snapshot = CASE WHEN reply_snapshot IS NOT NULL AND ? IS NOT NULL
+                  THEN json_set(reply_snapshot, '$.adapterId', ?) ELSE reply_snapshot END
                 WHERE rowid = ? AND scope_key = ? AND idempotency_key = ? AND status = 'sending'`)
-                .run(receipt.messageId ?? null, now(), row.rowid, scopeKey, key);
+                .run(receipt.messageId ?? null, now(), receipt.adapterId || null, receipt.adapterId || null, row.rowid, scopeKey, key);
               if (settlement.changes !== 1) return failure('effect_delivery_unknown');
             } catch {
               return failure('effect_delivery_unknown');
@@ -341,7 +306,9 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
             const atom = insertUtterance(outbox, {
               scopeKey: snapshot.scopeKey,
               personaId: snapshot.personaId,
+              adapterId: snapshot.adapterId,
               content: snapshot.text,
+              sessionOnly: snapshot.sessionOnly || options.learning === false,
               meta: {
                 source: 'reply.send',
                 ...(snapshot.impulseId ? { impulseId: snapshot.impulseId } : {}),
@@ -357,50 +324,31 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
           return write.immediate();
         }
         case 'memory.upsert': {
-          const write = options.db.transaction(() => {
-            if (effect.atomKind === 'utterance') {
-              return insertUtterance(options.db, {
-                scopeKey: effect.scopeKey,
-                personaId: effect.personaId,
-                content: effect.content,
-                meta: { source: 'memory.upsert' },
-                createdAt,
-              });
-            }
-            if (!effect.subjectKey) throw new Error('memory.upsert claim requires subjectKey');
-            const atom = insertClaim(options.db, effect, createdAt);
-            linkSources(
-              options.db,
-              atom.id,
-              effect.sourceAtomIds,
-              effect.scopeKey,
-              effect.visibility,
+          if (effect.atomKind === 'utterance') {
+            const atom = options.db.transaction(() => insertUtterance(options.db, {
+              scopeKey: effect.scopeKey,
+              personaId: effect.personaId,
+              content: effect.content,
+              sessionOnly: options.learning === false,
+              meta: { source: 'memory.upsert' },
               createdAt,
-              effect.personaId,
-            );
-            return atom;
+            }))();
+            return { effect, ok: true, atomIds: [atom.id] };
+          }
+          if (!effect.subjectKey) throw new Error('memory.upsert claim requires subjectKey');
+          const atom = memory.appendClaim({
+            id: `effect-${randomUUID()}`, scopeKey: effect.scopeKey, visibility: effect.visibility,
+            content: effect.content, subjectKey: effect.subjectKey, personaId: effect.personaId,
+            anchors: effect.anchors, sourceAtomIds: effect.sourceAtomIds, meta: { source: 'memory.upsert' }, createdAt,
           });
-          const atom = write();
           return { effect, ok: true, atomIds: [atom.id] };
         }
         case 'memory.supersede': {
-          // 新 claim 的 FTS 已由 applySupersede 在自身事务内写入；
-          // DERIVED_FROM 边与更替在同一事务里落盘，避免"有 claim 无来源边"。
-          const write = options.db.transaction(() => {
-            const result = applySupersede(options.db, {
-              scopeKey: effect.scopeKey,
-              visibility: effect.visibility,
-              content: effect.content,
-              subjectKey: effect.subjectKey,
-              personaId: effect.personaId,
-              ...(effect.anchors ? { anchors: effect.anchors } : {}),
-              ...(effect.targetAtomId ? { targetAtomId: effect.targetAtomId } : {}),
-              ...(effect.sourceAtomIds ? { sourceAtomIds: effect.sourceAtomIds } : {}),
-              createdAt,
-            });
-            return result;
+          const result = memory.supersede({
+            scopeKey: effect.scopeKey, visibility: effect.visibility, content: effect.content,
+            subjectKey: effect.subjectKey, personaId: effect.personaId, anchors: effect.anchors,
+            targetAtomId: effect.targetAtomId, sourceAtomIds: effect.sourceAtomIds, createdAt,
           });
-          const result = write();
           return { effect, ok: true, atomIds: [result.claim.id] };
         }
         case 'graph.upsert': {
@@ -411,27 +359,15 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
           if (!belongs(effect.srcId) || !belongs(effect.dstId)) {
             throw new Error('link endpoints must share scope, visibility and persona');
           }
-          options.db
-            .prepare(
-              `INSERT OR IGNORE INTO links
-                 (src_id, dst_id, relation, scope_key, visibility, weight, evidence, meta, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, '{}', ?)`,
-            )
-            .run(
-              effect.srcId,
-              effect.dstId,
-              effect.relation,
-              effect.scopeKey,
-              effect.visibility,
-              effect.weight ?? 1,
-              effect.evidence ?? null,
-              createdAt,
-            );
+          memory.link({
+            srcId: effect.srcId, dstId: effect.dstId, relation: effect.relation, scopeKey: effect.scopeKey,
+            visibility: effect.visibility, weight: effect.weight, evidence: effect.evidence, createdAt,
+          });
           return { effect, ok: true, atomIds: [] };
         }
         case 'persona.bind': {
           if (!options.personas) return { effect, ok: false, atomIds: [], error: 'personas unavailable' };
-          options.personas.bindSession(effect.sessionId, effect.personaId);
+          options.personas.bindSession(effect.scopeKey, effect.personaId);
           return { effect, ok: true, atomIds: [] };
         }
         case 'followup.schedule': {

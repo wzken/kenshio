@@ -1,11 +1,12 @@
-import fs from 'node:fs';
 import path from 'node:path';
+import { checkRouterInputs, readModelFiles, storePaths, validCatalog } from './models/store.ts';
 import { registerModelApi } from './webui-routes.ts';
 export { MODEL_API_ROUTES as studioRoutes } from './webui-routes.ts';
 import {
   Context,
   Service,
   pluginLogger,
+  writeJsonAtomic,
   type ChatRequest,
   type ChatResult,
   type ContentPart,
@@ -23,12 +24,9 @@ import {
 } from '../../contracts.ts';
 import {
   inferModelCatalogEntry,
+  ModelStoreError,
   mergeModelCallParams,
-  normalizeCatalogMap,
-  normalizeEndpointsFileConfig,
-  readJsonSafe,
   splitModelUid,
-  writeJsonAtomic,
   type EndpointConfig,
   type EndpointsFileConfig,
   type ModelCapabilities,
@@ -118,7 +116,7 @@ export const schema: PluginConfigSchema = {
     },
     defaultImageCaptionProviderId: {
       type: 'string',
-      label: '识图回退模型（留空使用视觉角色路由）',
+      label: '识图回退模型 UID（留空使用视觉角色路由）',
       default: '',
       advanced: true,
     },
@@ -167,7 +165,6 @@ export interface LlmRouterConfig {
   noProxy?: string[];
   endpointsConfig?: EndpointsFileConfig;
   catalog?: Record<string, ModelCatalogEntry>;
-  overrides?: Record<string, ModelOverrideEntry>;
   fetchImpl?: typeof fetch;
   imageResizer?: ImageResizerFn;
 }
@@ -195,11 +192,9 @@ export class LlmRouterService extends Service implements LlmService {
   private endpointsConfig: EndpointsFileConfig;
   /**
    * 运行期目录视图：磁盘 catalog 的快照 + 本次运行期 L3 自愈/探测结果。
-   * 写回时必须与磁盘最新内容合并（见 `persistCatalog`），否则 WebUI 新接口
-   * （models-store 直接写 model-catalog.json）的条目会被旧的完整快照覆盖掉。
+   * 写回时必须与磁盘最新内容合并，避免覆盖 Studio 的并发编辑。
    */
   private catalog: Record<string, ModelCatalogEntry>;
-  private overrides: Record<string, ModelOverrideEntry>;
   private endpointsSig = 'missing';
   private catalogSig = 'missing';
   private readonly builtinEmbedders = new Map<'text' | 'vision', BuiltinEmbedderProvider>();
@@ -235,24 +230,20 @@ export class LlmRouterService extends Service implements LlmService {
     this.useDiskEndpoints = !config.endpointsConfig && Boolean(this.dataDir);
     this.useDiskCatalog = !config.catalog && Boolean(this.dataDir);
 
-    const endpointsPath = this.dataDir ? path.join(this.dataDir, 'endpoints.json') : undefined;
-    const catalogPath = this.dataDir ? path.join(this.dataDir, 'model-catalog.json') : undefined;
+    checkRouterInputs(config.endpointsConfig, config.catalog);
+    this.endpointsConfig = config.endpointsConfig ?? { endpoints: [] };
+    this.catalog = config.catalog ?? {};
+    this.reloadConfig();
 
-    this.endpointsConfig = normalizeEndpointsFileConfig(
-      config.endpointsConfig ??
-        (endpointsPath ? readJsonSafe<unknown>(endpointsPath, { endpoints: [] }) : { endpoints: [] }),
-    );
-    this.catalog = normalizeCatalogMap(
-      config.catalog ?? (catalogPath ? readJsonSafe<unknown>(catalogPath, {}) : {}),
-    );
-    this.overrides = config.overrides ?? this.endpointsConfig.overrides ?? {};
-
-    if (endpointsPath) this.endpointsSig = readFileSignature(endpointsPath);
-    if (catalogPath) this.catalogSig = readFileSignature(catalogPath);
     this.updateConfig(config as Record<string, unknown>);
   }
 
   updateConfig(config: Record<string, unknown>): void {
+    if ('overrides' in config) throw new Error('Model overrides belong in endpointsConfig.overrides');
+    const captionUid = config.defaultImageCaptionProviderId;
+    if (captionUid !== undefined && (typeof captionUid !== 'string' || (captionUid.trim() && !splitModelUid(captionUid.trim())))) {
+      throw new Error('defaultImageCaptionProviderId must be a model UID (endpointId/modelId)');
+    }
     const integer = (value: unknown, fallback: number, min: number, max: number): number => {
       const parsed = Number(value);
       return Number.isFinite(parsed) ? Math.max(min, Math.min(max, Math.floor(parsed))) : fallback;
@@ -294,46 +285,23 @@ export class LlmRouterService extends Service implements LlmService {
   }
 
   reloadConfig(): void {
-    if (!this.dataDir) return;
-    const endpointsPath = path.join(this.dataDir, 'endpoints.json');
-
-    if (this.useDiskEndpoints || fs.existsSync(endpointsPath)) {
-      this.endpointsConfig = normalizeEndpointsFileConfig(
-        readJsonSafe<unknown>(endpointsPath, { endpoints: [] }),
-      );
-      this.overrides = this.endpointsConfig.overrides ?? {};
-      this.endpointsSig = readFileSignature(endpointsPath);
-    }
-    this.reloadCatalogFromDisk(true);
+    this.syncConfigFromDisk(true);
   }
 
-  /**
-   * 从磁盘重载 model-catalog.json（WebUI 新模型接口的写入口在本进程之外直接落盘）。
-   * 只有「磁盘是目录来源」（构造时未注入 config.catalog）时才覆盖内存视图。
-   */
-  private reloadCatalogFromDisk(force = false): void {
-    if (!this.dataDir || !this.useDiskCatalog) return;
-    const catalogPath = path.join(this.dataDir, 'model-catalog.json');
-    const sig = readFileSignature(catalogPath);
-    if (!force && sig === this.catalogSig) return;
-    this.catalog = normalizeCatalogMap(readJsonSafe<unknown>(catalogPath, {}));
-    this.catalogSig = sig;
-  }
-
-  private syncConfigFromDisk(): void {
-    if (!this.dataDir) return;
-    if (this.useDiskEndpoints) {
-      const endpointsPath = path.join(this.dataDir, 'endpoints.json');
-      const sig = readFileSignature(endpointsPath);
-      if (sig !== this.endpointsSig) {
-        this.endpointsConfig = normalizeEndpointsFileConfig(
-          readJsonSafe<unknown>(endpointsPath, { endpoints: [] }),
-        );
-        this.overrides = this.endpointsConfig.overrides ?? {};
-        this.endpointsSig = sig;
-      }
+  private syncConfigFromDisk(force = false): void {
+    if (!this.dataDir || (!this.useDiskEndpoints && !this.useDiskCatalog)) return;
+    const paths = storePaths(this.dataDir);
+    const endpointsSig = readFileSignature(paths['endpoints.json']);
+    const catalogSig = readFileSignature(paths['model-catalog.json']);
+    if (!force && endpointsSig === this.endpointsSig && catalogSig === this.catalogSig) return;
+    // Publish neither half of a changed configuration until both files validate.
+    const { endpoints, catalog } = readModelFiles(this.dataDir);
+    if (this.useDiskEndpoints && (force || endpointsSig !== this.endpointsSig)) {
+      this.endpointsConfig = endpoints;
     }
-    this.reloadCatalogFromDisk();
+    if (this.useDiskCatalog && (force || catalogSig !== this.catalogSig)) this.catalog = catalog;
+    this.endpointsSig = endpointsSig;
+    this.catalogSig = catalogSig;
   }
 
   async refreshEndpointCatalog(endpointId: string, signal?: AbortSignal): Promise<ModelCatalogEntry[]> {
@@ -367,25 +335,18 @@ export class LlmRouterService extends Service implements LlmService {
   /**
    * 把本次运行期产生的目录变更合并写回 `model-catalog.json`。
    *
-   * 写入前必须先读磁盘最新内容：同一进程内的 WebUI 模型接口（`models-store`）会直接
-   * 写这份文件（新增 manual 条目、探测 prune、重命名/删除 source），而 llm-router 的
-   * 内存目录只是启动快照；直接整表写回会把人家刚写的条目/删除结果覆盖掉（P0）。
-   * 因此以磁盘内容为底，只把调用方显式传入的「本次变更条目」合并上去。
+   * 探测期间用户可能添加、删除或重命名模型。重新校验两份配置，以磁盘目录为底，
+   * 只合并本次变更，保留手动条目并排除用户已忽略的模型。
    */
   private persistCatalog(entries: ModelCatalogEntry[]): void {
     if (!this.dataDir) return;
     const catalogPath = path.join(this.dataDir, 'model-catalog.json');
     try {
-      const diskState = this.readCatalogForWrite(catalogPath);
-      if (!diskState.ok) {
-        // 损坏文件绝不能被"内存整表"覆盖：保留现场，等人工修复/恢复 .bak。
-        this.log.error('model-catalog.json is corrupted; skip persisting catalog to avoid clobbering it');
-        return;
-      }
-      const next: Record<string, ModelCatalogEntry> = { ...diskState.entries };
-      const ignored = new Set(this.endpointsConfig.ignoredUids ?? []);
+      const disk = readModelFiles(this.dataDir);
+      const next: Record<string, ModelCatalogEntry> = disk.catalog;
+      const ignored = new Set((this.useDiskEndpoints ? disk.endpoints : this.endpointsConfig).ignoredUids ?? []);
       for (const uid of ignored) {
-        const entry = next[uid] as (ModelCatalogEntry & { manual?: boolean }) | undefined;
+        const entry = next[uid];
         if (entry && entry.manual !== true) delete next[uid];
       }
       for (const entry of entries) {
@@ -402,25 +363,13 @@ export class LlmRouterService extends Service implements LlmService {
             }
           : entry;
       }
+      if (!validCatalog(next)) throw new ModelStoreError(500, 'Invalid model-catalog.json; refusing to write');
       writeJsonAtomic(catalogPath, next);
       this.catalog = next;
       this.catalogSig = readFileSignature(catalogPath);
     } catch (err) {
+      if (err instanceof ModelStoreError) throw err;
       this.log.error('failed to persist model-catalog.json', err);
-    }
-  }
-
-  /** 写前严格读取：区分「文件不存在」与「JSON 损坏」，损坏时拒绝覆盖。 */
-  private readCatalogForWrite(
-    catalogPath: string,
-  ): { ok: true; entries: Record<string, ModelCatalogEntry> } | { ok: false } {
-    if (!fs.existsSync(catalogPath)) return { ok: true, entries: {} };
-    try {
-      const raw = fs.readFileSync(catalogPath, 'utf8');
-      if (!raw.trim()) return { ok: true, entries: {} };
-      return { ok: true, entries: normalizeCatalogMap(JSON.parse(raw)) };
-    } catch {
-      return { ok: false };
     }
   }
 
@@ -436,7 +385,7 @@ export class LlmRouterService extends Service implements LlmService {
       uids: uids.filter((uid) => {
         const parts = splitModelUid(uid);
         const endpoint = parts && this.findEndpoint(parts.endpointId);
-        return endpoint && endpoint.protocol !== 'builtin' && this.overrides[uid]?.enabled !== false;
+        return endpoint && endpoint.protocol !== 'builtin' && this.endpointsConfig.overrides?.[uid]?.enabled !== false;
       }),
       roleConfig,
     };
@@ -459,7 +408,7 @@ export class LlmRouterService extends Service implements LlmService {
     quirks: ModelQuirks;
   } {
     const entry = this.ensureCatalogEntry(uid);
-    const override = this.overrides[uid];
+    const override = this.endpointsConfig.overrides?.[uid];
     return {
       entry,
       override,
@@ -474,6 +423,12 @@ export class LlmRouterService extends Service implements LlmService {
   ): Promise<ChatResult> {
     this.syncConfigFromDisk();
     const { uids, roleConfig } = this.resolveChatCandidates(req.task, req.model?.uid);
+    const fallback = req.model?.fallbackUid?.trim();
+    if (req.model?.uid && fallback && fallback !== uids[0] && this.resolveChatCandidates(req.task, fallback).uids[0] === fallback) {
+      const i = uids.indexOf(fallback);
+      if (i > 0) uids.splice(i, 1);
+      uids.splice(uids[0] === req.model.uid ? 1 : 0, 0, fallback);
+    }
     if (uids.length === 0) throw new NoModelConfiguredError(req.task);
 
     const streamState = { emittedDelta: false };
@@ -536,6 +491,7 @@ export class LlmRouterService extends Service implements LlmService {
       findEndpoint: (id) => this.findEndpoint(id),
       getEffectiveMeta: (modelUid) => this.getEffectiveMeta(modelUid),
       persistCatalog: (entries) => this.persistCatalog(entries),
+      onAttempt: attempt => this.ownerCtx.emit('llm/attempt', attempt),
       onUsage: (usage) => this.ownerCtx.emit('llm/usage', usage),
     });
   }
@@ -558,24 +514,11 @@ export class LlmRouterService extends Service implements LlmService {
     const target = this.getEffectiveMeta(targetUid);
     if (target.capabilities.vision) return req;
 
-    let providerUid = this.resolveImageCaptionProviderUid(this.defaultImageCaptionProviderId);
-    if (!providerUid) {
-      try {
-        providerUid = this.resolveChatCandidates('vision').uids.find(
-          (uid) => this.getEffectiveMeta(uid).capabilities.vision,
-        ) ?? '';
-      } catch {
-        providerUid = '';
-      }
-    }
-    if (!providerUid) return req;
-    let providerVision = false;
-    try {
-      providerVision = this.getEffectiveMeta(providerUid).capabilities.vision;
-    } catch {
-      providerVision = false;
-    }
-    if (!providerVision) return req;
+    // An explicitly pinned caption provider is not permission to send images
+    // elsewhere. Only the normal vision route can use its configured fallback.
+    const pinned = this.defaultImageCaptionProviderId;
+    const candidates = pinned ? [pinned] : this.resolveChatCandidates('vision').uids;
+    if (!candidates.length) return req;
 
     const messages: ChatRequest['messages'] = [];
     for (const message of req.messages) {
@@ -589,7 +532,7 @@ export class LlmRouterService extends Service implements LlmService {
           content.push(part);
           continue;
         }
-        const caption = await this.captionOneImage(providerUid, part, req.signal);
+        const caption = await this.captionOneImage(candidates, part, req.signal);
         content.push({
           type: 'text',
           text: caption ? `[图片描述] ${caption}` : '[图片]',
@@ -600,36 +543,20 @@ export class LlmRouterService extends Service implements LlmService {
     return { ...req, messages };
   }
 
-  /** 兼容 AstrBot 的 provider ID：既可填模型 UID，也可填端点 ID。 */
-  private resolveImageCaptionProviderUid(configured: string): string {
-    const value = configured.trim();
-    if (!value) return '';
-    if (!splitModelUid(value) && this.findEndpoint(value)) {
-      const candidates = Object.values(this.catalog)
-        .filter((entry) => entry.endpointId === value)
-        .sort((a, b) => Number(b.capabilities.vision) - Number(a.capabilities.vision));
-      for (const entry of candidates) {
-        try {
-          if (this.getEffectiveMeta(entry.uid).capabilities.vision) return entry.uid;
-        } catch {
-          // 跳过不可用目录项，继续找同端点下的视觉模型。
-        }
-      }
-      return '';
-    }
-    return value;
-  }
-
   private async captionOneImage(
-    providerUid: string,
+    candidates: readonly string[],
     image: Extract<ContentPart, { type: 'image' }>,
     signal?: AbortSignal,
   ): Promise<string> {
-    try {
+    for (const providerUid of candidates) {
       signal?.throwIfAborted();
-      const result = await this.chatCandidate(
-        providerUid,
-        {
+      const parts = splitModelUid(providerUid);
+      const endpoint = parts && this.findEndpoint(parts.endpointId);
+      if (!endpoint || endpoint.protocol === 'builtin' || this.endpointsConfig.overrides?.[providerUid]?.enabled === false) continue;
+      try {
+        const caps = this.getEffectiveMeta(providerUid).capabilities;
+        if (!caps.vision || caps.embedding || caps.decision) continue;
+        const result = await this.chatCandidate(providerUid, {
           model: { uid: providerUid },
           task: 'vision',
           sessionId: 'sys:image-caption',
@@ -641,17 +568,14 @@ export class LlmRouterService extends Service implements LlmService {
             ],
           }],
           ...(signal ? { signal } : {}),
-        },
-        undefined,
-        {},
-        { emittedDelta: false },
-        true,
-      );
-      return result.text.trim();
-    } catch {
-      signal?.throwIfAborted();
-      return '';
+        }, undefined, {}, { emittedDelta: false }, true);
+        if (result.text.trim()) return result.text.trim();
+      } catch (err) {
+        signal?.throwIfAborted();
+        if (classifyLlmError(err, { signal }).disposition === 'stop') break;
+      }
     }
+    return '';
   }
 
   chat(req: ChatRequest): Promise<ChatResult> {

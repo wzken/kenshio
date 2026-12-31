@@ -195,6 +195,8 @@ export async function transcribeWithFallback(options: AsrFallbackOptions): Promi
 
   let lastError: unknown = new AsrNotConfiguredError();
   for (const uid of uids) {
+    request.signal?.throwIfAborted();
+    if (endpointsConfig.overrides?.[uid]?.enabled === false) continue;
     const parts = splitModelUid(uid);
     if (!parts) {
       lastError = new Error(`ASR 模型 uid 非法：${uid}`);

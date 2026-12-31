@@ -4,7 +4,9 @@ import { Badge, Button, EmptyState, Input, Modal, Select, Switch, Textarea } fro
 import { extApi } from '../../lib/ext-api';
 import { formatScopeKey } from '../../lib/humanize';
 import { api, errorCopy } from '../../lib/utils';
-import { ExtError, ExtKpi, ExtLoading, ExtPageHeader, ExtSection, fmtTime } from './shared';
+import { ExtError, ExtLoading, ExtPageHeader, ExtSection, fmtTime } from './shared';
+import { AgentGuide, AgentInput, type TaskControl } from './AgentCollaboration';
+import type { ModelsPayload } from '../../types';
 
 interface SubAgent {
   id: string;
@@ -15,6 +17,8 @@ interface SubAgent {
   allowedTools: string[];
   triggers: string[];
   maxTurns?: number;
+  timeoutMs?: number;
+  maxToolCalls?: number;
   scope?: 'all' | 'group' | 'private';
   adminOnly?: boolean;
   resident?: boolean;
@@ -36,17 +40,14 @@ interface AgentsResponse {
   queued?: number;
   enableDynamicAgent?: boolean;
   maxConcurrentPerSession?: number;
-  enableBackgroundDelegation?: boolean;
   backgroundTimeoutMs?: number;
   maxBackgroundPerSession?: number;
-  jobsAvailable?: boolean;
-  activeBackgroundCount?: number;
   availableTools?: AvailableTool[];
 }
 
 type BackgroundStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
 
-interface BackgroundTaskItem {
+interface BackgroundTaskItem extends TaskControl {
   jobId: string;
   agentId: string;
   agentName: string;
@@ -69,11 +70,11 @@ interface BackgroundTaskItem {
 }
 
 interface BackgroundResponse {
-  ok?: boolean;
-  items?: BackgroundTaskItem[];
-  activeCount?: number;
-  enabled?: boolean;
-  jobsAvailable?: boolean;
+  ok: boolean;
+  items: BackgroundTaskItem[];
+  activeCount: number;
+  enabled: boolean;
+  jobsAvailable: boolean;
 }
 
 const BG_STATUS_META: Record<
@@ -122,6 +123,8 @@ interface AgentForm {
   triggersText: string;
   allowedTools: string[];
   maxTurns: string;
+  timeoutSeconds: string;
+  maxToolCalls: string;
   scope: 'all' | 'group' | 'private';
   adminOnly: boolean;
   resident: boolean;
@@ -138,6 +141,7 @@ const EMPTY_FORM: AgentForm = {
   triggersText: '',
   allowedTools: [],
   maxTurns: '',
+  timeoutSeconds: '', maxToolCalls: '',
   scope: 'all',
   adminOnly: false,
   resident: false,
@@ -155,7 +159,8 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
   const [maxConcurrentPerSession, setMaxConcurrentPerSession] = React.useState(3);
   const [timeoutMs, setTimeoutMs] = React.useState(45_000);
   const [bgEnabled, setBgEnabled] = React.useState(false);
-  const [bgJobsAvailable, setBgJobsAvailable] = React.useState(true);
+  const [bgJobsAvailable, setBgJobsAvailable] = React.useState(false);
+  const [bgError, setBgError] = React.useState('');
   const [bgTimeoutMs, setBgTimeoutMs] = React.useState(180_000);
   const [bgMaxPerSession, setBgMaxPerSession] = React.useState(2);
   const [bgActiveCount, setBgActiveCount] = React.useState(0);
@@ -166,6 +171,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
   const [busy, setBusy] = React.useState('');
   const [error, setError] = React.useState('');
   const [formOpen, setFormOpen] = React.useState(false);
+  const [confirmSwitch, setConfirmSwitch] = React.useState(false);
   const [form, setForm] = React.useState<AgentForm>(EMPTY_FORM);
   const [deleting, setDeleting] = React.useState<SubAgent | null>(null);
   const [testAgent, setTestAgent] = React.useState<SubAgent | null>(null);
@@ -177,50 +183,49 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
 
   const selected = agents.find((agent) => agent.id === selectedId) ?? agents[0];
 
-  const loadBackground = React.useCallback(async (statusFilter = bgStatusFilter) => {
+  const loadBackground = React.useCallback(async () => {
     try {
-      const qs = statusFilter ? `background?status=${encodeURIComponent(statusFilter)}&limit=50` : 'background?limit=50';
+      const qs = bgStatusFilter ? `background?status=${encodeURIComponent(bgStatusFilter)}&limit=50` : 'background?limit=50';
       const data = await extApi<BackgroundResponse>(pluginName, 'GET', qs);
-      setBgTasks(Array.isArray(data.items) ? data.items : []);
-      if (typeof data.activeCount === 'number') setBgActiveCount(data.activeCount);
-      if (typeof data.enabled === 'boolean') setBgEnabled(data.enabled);
-      if (typeof data.jobsAvailable === 'boolean') setBgJobsAvailable(data.jobsAvailable);
-    } catch {
-      /* 后台委托接口在旧版或受限时静默忽略 */
+      if (!data?.ok || !Array.isArray(data.items) || !Number.isInteger(data.activeCount)
+        || typeof data.enabled !== 'boolean' || typeof data.jobsAvailable !== 'boolean') {
+        throw new Error('后台委托响应格式无效');
+      }
+      setBgTasks(data.items);
+      setBgActiveCount(data.activeCount);
+      setBgEnabled(data.enabled);
+      setBgJobsAvailable(data.jobsAvailable);
+      setBgError('');
+    } catch (err) {
+      setBgError(errorCopy('后台委托加载失败', '请刷新状态后重试', err));
     }
   }, [bgStatusFilter, pluginName]);
 
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      const bgQs = bgStatusFilter ? `background?status=${encodeURIComponent(bgStatusFilter)}&limit=50` : 'background?limit=50';
-      const [agentData, historyData, bgData, modelsData] = await Promise.all([
+      const [agentData, historyData, modelsData] = await Promise.all([
         extApi<AgentsResponse>(pluginName, 'GET', 'agents'),
-        extApi<{ history?: HistoryEntry[] }>(pluginName, 'GET', 'history?limit=100').catch(() => ({ history: [] })),
-        extApi<BackgroundResponse>(pluginName, 'GET', bgQs).catch((): BackgroundResponse => ({ items: [] })),
-        api<{ providers?: Array<{ uid: string; effectiveEnabled?: boolean; enable?: boolean }> }>('GET', '/api/models').catch(() => ({ providers: [] })),
+        extApi<{ history: HistoryEntry[] }>(pluginName, 'GET', 'history?limit=100'),
+        api<ModelsPayload>('GET', '/api/models'),
+        loadBackground(),
       ]);
-      const nextAgents = Array.isArray(agentData.agents) ? agentData.agents : [];
+      if (!Array.isArray(agentData?.agents) || !Array.isArray(agentData.availableTools) || !Array.isArray(historyData?.history)) {
+        throw new Error('子代理列表或运行历史响应格式无效');
+      }
+      const nextAgents = agentData.agents;
       setAgents(nextAgents);
-      setTools(Array.isArray(agentData.availableTools) ? agentData.availableTools : []);
-      setModelUids(
-        Array.isArray(modelsData.providers)
-          ? modelsData.providers.filter((item) => item.effectiveEnabled !== false && item.enable !== false).map((item) => item.uid)
-          : [],
-      );
+      setTools(agentData.availableTools);
+      setModelUids(Object.keys(modelsData.catalog).filter(uid => modelsData.overrides?.[uid]?.enabled !== false &&
+        modelsData.endpoints.endpoints.some(e => e.id === modelsData.catalog[uid]?.endpointId && e.enabled !== false)));
       setRunning(Number(agentData.running) || 0);
       setQueued(Number(agentData.queued) || 0);
       setEnableDynamicAgent(agentData.enableDynamicAgent === true);
       if (typeof agentData.maxConcurrentPerSession === 'number') setMaxConcurrentPerSession(agentData.maxConcurrentPerSession);
       if (typeof agentData.timeoutMs === 'number') setTimeoutMs(agentData.timeoutMs);
-      if (typeof agentData.enableBackgroundDelegation === 'boolean') setBgEnabled(agentData.enableBackgroundDelegation);
-      if (typeof agentData.jobsAvailable === 'boolean') setBgJobsAvailable(agentData.jobsAvailable);
       if (typeof agentData.backgroundTimeoutMs === 'number') setBgTimeoutMs(agentData.backgroundTimeoutMs);
       if (typeof agentData.maxBackgroundPerSession === 'number') setBgMaxPerSession(agentData.maxBackgroundPerSession);
-      if (typeof agentData.activeBackgroundCount === 'number') setBgActiveCount(agentData.activeBackgroundCount);
-      setBgTasks(Array.isArray(bgData.items) ? bgData.items : []);
-      if (typeof bgData.activeCount === 'number') setBgActiveCount(bgData.activeCount);
-      setHistory(Array.isArray(historyData.history) ? historyData.history : []);
+      setHistory(historyData.history);
       setSelectedId((current) => (nextAgents.some((agent) => agent.id === current) ? current : nextAgents[0]?.id ?? ''));
       setError('');
     } catch (err) {
@@ -228,19 +233,19 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
     } finally {
       setLoading(false);
     }
-  }, [bgStatusFilter, pluginName]);
+  }, [loadBackground, pluginName]);
 
   React.useEffect(() => {
     void load();
   }, [load]);
 
   React.useEffect(() => {
-    if (bgActiveCount <= 0) return;
+    if (!bgEnabled && bgActiveCount <= 0) return;
     const timer = window.setInterval(() => {
-      void loadBackground();
-    }, 3000);
+      if (!document.hidden) void loadBackground();
+    }, bgActiveCount > 0 ? 2000 : 6000);
     return () => window.clearInterval(timer);
-  }, [bgActiveCount, loadBackground]);
+  }, [bgEnabled, bgActiveCount, loadBackground]);
 
   const cancelBackgroundTask = async (jobId: string) => {
     setBusy(`bg-cancel-${jobId}`);
@@ -278,6 +283,8 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
       triggersText: (agent.triggers ?? []).join(', '),
       allowedTools: Array.isArray(agent.allowedTools) ? [...agent.allowedTools] : [],
       maxTurns: agent.maxTurns ? String(agent.maxTurns) : '',
+      timeoutSeconds: agent.timeoutMs ? String(agent.timeoutMs / 1000) : '',
+      maxToolCalls: agent.maxToolCalls === undefined ? '' : String(agent.maxToolCalls),
       scope: agent.scope ?? 'all',
       adminOnly: Boolean(agent.adminOnly),
       resident: Boolean(agent.resident),
@@ -304,6 +311,8 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
         triggers: form.triggersText.split(/[,，\n]+/).map((item) => item.trim()).filter(Boolean),
         allowedTools: form.allowedTools,
         ...(form.maxTurns ? { maxTurns: Number(form.maxTurns) } : {}),
+        ...(form.timeoutSeconds ? { timeoutMs: Number(form.timeoutSeconds) * 1000 } : {}),
+        ...(form.maxToolCalls ? { maxToolCalls: Number(form.maxToolCalls) } : {}),
         scope: form.scope,
         adminOnly: form.adminOnly,
         resident: form.resident,
@@ -339,6 +348,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
         resident: Boolean(agent.resident),
         enabled: !agent.enabled,
         ...(agent.maxTurns ? { maxTurns: agent.maxTurns } : {}),
+        timeoutMs: agent.timeoutMs, maxToolCalls: agent.maxToolCalls,
         ...(agent.model?.uid ? { model: agent.model } : {}),
       });
       if (result.ok === false) setError(result.error || '切换失败');
@@ -411,12 +421,15 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
       <ExtPageHeader
         icon={<Bot className="size-4.5" />}
         title="子代理编排"
-        description={`delegate_* 按触发词路由 · 每会话并发上限 ${maxConcurrentPerSession} · 单次 ${Math.round(timeoutMs / 1000)}s 超时${enableDynamicAgent ? ' · 动态通用子代理 spawn_subagent 已启用' : ''}。`}
+        description={`按触发词委派给专职角色 · 每会话并发上限 ${maxConcurrentPerSession} · 单次超时 ${Math.round(timeoutMs / 1000)} 秒`}
         actions={
           <>
             <Button variant="outline" size="sm" loading={loading} onClick={() => void load()}>
               <RefreshCw className="size-3.5" />
               刷新
+            </Button>
+            <Button variant="outline" size="sm" disabled={loading || !!busy || !!bgError || !bgJobsAvailable || bgActiveCount > 0} onClick={() => setConfirmSwitch(true)}>
+              {bgEnabled ? '关闭后台委托' : '开启后台委托'}
             </Button>
             <Button variant="brand" size="sm" onClick={openCreate}>
               <Plus className="size-3.5" />
@@ -427,41 +440,29 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
       />
 
       <ExtError message={error} onRetry={() => void load()} />
+      <AgentGuide enabled={bgEnabled && bgJobsAvailable} ids={agents.map(a => a.id)} onPick={preset => {
+        setForm({ ...EMPTY_FORM, id: preset.id, name: preset.name, prompt: preset.prompt, description: preset.description,
+          triggersText: preset.triggersText, allowedTools: preset.tools.filter(id => tools.some(t => t.name === id && !t.adminOnly)) });
+        setFormOpen(true);
+      }} />
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <ExtKpi
-          label="子代理"
-          value={agents.length}
-          detail={`${agents.filter((agent) => agent.enabled).length} 个启用${enableDynamicAgent ? ' · 含动态子代理' : ''}`}
-          tone="info"
-        />
-        <ExtKpi
-          label="运行 / 排队"
-          value={queued > 0 ? `${running} / ${queued}` : running}
-          detail={`每会话并发上限 ${maxConcurrentPerSession}`}
-          tone={running || queued ? 'warning' : 'success'}
-        />
-        <ExtKpi
-          label="后台委托"
-          value={bgActiveCount}
-          detail={
-            bgEnabled && bgJobsAvailable
-              ? `已开启 · 每会话 ${bgMaxPerSession} 个 · ${Math.round(bgTimeoutMs / 1000)}s 超时`
-              : !bgJobsAvailable
-                ? '后台任务服务不可用'
-                : '默认关闭（可在插件设置启用）'
-          }
-          tone={bgActiveCount > 0 ? 'info' : bgEnabled ? 'success' : 'default'}
-        />
-        <ExtKpi label="历史成功率" value={`${historySuccess}%`} detail={`${history.length} 条历史 · ${tools.length} 个可用工具`} />
-      </div>
+      <dl className="grid grid-cols-2 gap-y-3 rounded-2xl border border-[var(--coss-border)] bg-[var(--coss-surface)] py-4 sm:grid-cols-4">
+        {[
+          ['已启用角色', `${agents.filter(agent => agent.enabled).length} / ${agents.length}`, enableDynamicAgent ? '允许临时角色' : '仅预设角色'],
+          ['前台运行 / 总排队', `${running} / ${queued}`, `每会话并发 ${maxConcurrentPerSession}`],
+          ['后台进行中', bgActiveCount, bgEnabled && bgJobsAvailable ? `每会话 ${bgMaxPerSession} 个 · ${Math.round(bgTimeoutMs / 1000)} 秒上限` : bgJobsAvailable ? '未启用' : '任务服务未运行'],
+          ['前台成功率', history.length ? `${historySuccess}%` : '—', `${history.length} 条记录 · ${tools.length} 个工具`],
+        ].map(([title, value, detail]) => <div key={title} className="min-w-0 px-4 text-xs text-[var(--coss-muted)] even:border-l sm:[&:not(:first-child)]:border-l border-[var(--coss-border)]">
+          <dt>{title}</dt><dd className="my-1 text-xl font-semibold tabular-nums text-[var(--coss-text)]">{value}</dd><dd>{detail}</dd>
+        </div>)}
+      </dl>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-[300px_minmax(0,1fr)]">
         <ExtSection title="代理列表" description="选择后可编辑、启停、试跑或删除。">
           {loading && agents.length === 0 ? (
             <ExtLoading />
           ) : agents.length === 0 ? (
-            <EmptyState icon={<Bot className="size-4.5" />} title="还没有子代理" description="创建后会注册 delegate_<id> 工具。" />
+            <EmptyState icon={<Bot className="size-4.5" />} title="还没有子代理" description="从上方模板开始，或新建一个专职角色。" />
           ) : (
             <div className="space-y-1.5">
               {agents.map((agent) => (
@@ -471,7 +472,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
                   onClick={() => setSelectedId(agent.id)}
                   className={`w-full rounded-xl border px-3 py-2.5 text-left transition-colors ${
                     selected?.id === agent.id
-                      ? 'border-teal-300/80 bg-teal-50/70 dark:border-teal-800/70 dark:bg-teal-950/30'
+                      ? 'border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)]'
                       : 'border-black/[0.06] hover:bg-black/[0.025] dark:border-white/[0.07] dark:hover:bg-white/[0.03]'
                   }`}
                 >
@@ -489,7 +490,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
           )}
         </ExtSection>
 
-        <div className="min-w-0 space-y-4">
+        <div className="flex min-w-0 flex-col gap-4">
           {selected ? (
             <ExtSection
               title={selected.name}
@@ -510,7 +511,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
               <div className="grid grid-cols-1 gap-2 text-[12px] sm:grid-cols-3">
                 <div className="rounded-lg border border-black/[0.06] px-3 py-2 dark:border-white/[0.07]">
                   <div className="text-zinc-500">作用域</div>
-                  <div className="font-mono">{selected.scope ?? 'all'}</div>
+                  <div>{{ all: '全部会话', group: '群聊', private: '私聊' }[selected.scope ?? 'all']}</div>
                 </div>
                 <div className="rounded-lg border border-black/[0.06] px-3 py-2 dark:border-white/[0.07]">
                   <div className="text-zinc-500">最大轮数</div>
@@ -524,7 +525,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
               <div>
                 <div className="mb-1 text-[12px] font-medium text-zinc-600 dark:text-zinc-300">允许工具</div>
                 <div className="flex flex-wrap gap-1">
-                  {(selected.allowedTools ?? []).length ? selected.allowedTools.map((tool) => <Badge key={tool} variant="outline" size="xs">{tool}</Badge>) : <span className="text-[12px] text-zinc-500">未限制</span>}
+                  {selected.maxToolCalls !== 0 && (selected.allowedTools ?? []).length ? selected.allowedTools.map((tool) => <Badge key={tool} variant="outline" size="xs">{tool}</Badge>) : <span className="text-[12px] text-zinc-500">不调用工具</span>}
                 </div>
               </div>
               <div>
@@ -556,11 +557,12 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
           )}
 
           <ExtSection
+            className={bgTasks.length ? 'order-first min-w-0' : 'min-w-0'}
             title="后台委托任务"
             description={
               bgEnabled && bgJobsAvailable
-                ? `异步执行后自动回推原会话 · 对话中可用 /bg-tasks 查看或 /bg-cancel 取消。`
-                : '在「插件管理 → 子代理编排器」开启“启用后台委托”后，主对话可异步派发长耗时任务并自动回推结果。'
+                ? `执行与送达状态分别显示 · 原会话可用 /bg-tasks 查看或 /bg-cancel 取消。`
+                : '开启后台委托后，可在此查看进度和送达状态。'
             }
             actions={
               <div className="flex items-center gap-2">
@@ -570,10 +572,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
                   className="h-8 text-[12px]"
                   aria-label="按后台任务状态筛选"
                   value={bgStatusFilter}
-                  onValueChange={(next) => {
-                    setBgStatusFilter(next);
-                    void loadBackground(next);
-                  }}
+                  onValueChange={setBgStatusFilter}
                 >
                   <option value="">全部状态</option>
                   <option value="running">执行中</option>
@@ -587,7 +586,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
               </div>
             }
           >
-            {bgTasks.length === 0 ? (
+            {bgError ? <ExtError message={bgError} onRetry={() => void loadBackground()} /> : bgTasks.length === 0 ? (
               <p className="py-6 text-center text-[13px] text-zinc-500 dark:text-zinc-400">
                 {bgStatusFilter ? '当前筛选状态下没有后台委托任务。' : '还没有后台委托任务记录。'}
               </p>
@@ -623,6 +622,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
                         </span>
                       </div>
 
+                      <AgentInput task={task} active={active} plugin={pluginName} reload={loadBackground} />
                       {task.progress && active && (
                         <p className="mt-1 text-[12px] text-teal-700 dark:text-teal-300">{task.progress}</p>
                       )}
@@ -698,11 +698,24 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
         </div>
       </div>
 
+      <Modal open={confirmSwitch} onOpenChange={setConfirmSwitch} preventClose={busy === 'switch'} size="sm"
+        title={bgEnabled ? '关闭后台委托？' : '开启后台委托？'}
+        footer={<><Button variant="outline" size="sm" disabled={!!busy} onClick={() => setConfirmSwitch(false)}>取消</Button>
+          <Button size="sm" loading={busy === 'switch'} onClick={async () => {
+            setBusy('switch');
+            try {
+              await extApi(pluginName, 'POST', 'collaboration', { enabled: !bgEnabled });
+              await load();
+            } catch (err) { setError(errorCopy('切换失败', '请刷新并检查插件', err)); }
+            finally { setBusy(''); setConfirmSwitch(false); }
+          }}>确认切换</Button></>}>
+        <p className="text-sm leading-relaxed">此设置对所有会话生效，保存时会重新加载所属插件包。开启后，允许使用这些工具的对话可并行调用已启用的角色，可能增加模型用量。临时代理和特权工具不会自动开启。</p>
+      </Modal>
       <Modal
         open={formOpen}
         onOpenChange={setFormOpen}
         title={form.editingId ? '编辑子代理' : '新建子代理'}
-        description="ID 会变成 delegate_<id> 工具名；保存后立即热注册。"
+        description="保存后，主模型就能按触发词委派任务。请只勾选角色确实需要的工具。"
         size="lg"
         footer={
           <>
@@ -711,7 +724,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
           </>
         }
       >
-        <div className="space-y-3">
+        <div className="space-y-3" data-config-dirty={formOpen}>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <label className="space-y-1 text-[12px] font-medium">
               <span>ID（新建可留空自动生成）</span>
@@ -742,8 +755,12 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
           </div>
           <label className="space-y-1 text-[12px] font-medium">
             <span>系统提示词</span>
-            <Textarea rows={7} className="font-mono text-[12px]" value={form.prompt} onChange={(event) => setForm({ ...form, prompt: event.target.value })} />
+            <Textarea rows={5} className="font-mono text-[12px]" value={form.prompt} onChange={(event) => setForm({ ...form, prompt: event.target.value })} />
           </label>
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <label>工具调用预算（次）<Input type="number" min={0} max={40} value={form.maxToolCalls} placeholder="默认 40，0 为禁用" onChange={e => setForm({ ...form, maxToolCalls: e.target.value })} /></label>
+            <label>任务超时（秒）<Input type="number" min={1} max={600} value={form.timeoutSeconds} placeholder="不超过全局上限" onChange={e => setForm({ ...form, timeoutSeconds: e.target.value })} /></label>
+          </div>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <label className="space-y-1 text-[12px] font-medium">
               <span>触发词（逗号分隔）</span>
@@ -768,7 +785,7 @@ export function SubagentView({ pluginName }: { pluginName: string }) {
             <label className="flex items-center gap-2"><Switch checked={form.resident} onCheckedChange={(checked) => setForm({ ...form, resident: checked })} aria-label="常驻" />常驻工具</label>
           </div>
           <div>
-            <div className="mb-1.5 text-[12px] font-medium text-zinc-600 dark:text-zinc-300">允许工具（不选表示不限制）</div>
+            <div className="mb-1.5 text-[12px] font-medium text-zinc-600 dark:text-zinc-300">允许工具（不选则只做文本分析）</div>
             <div className="grid max-h-52 grid-cols-1 gap-1 overflow-y-auto rounded-xl border border-black/[0.06] p-2 sm:grid-cols-2 dark:border-white/[0.07]">
               {tools.map((tool) => {
                 const checked = form.allowedTools.includes(tool.name);

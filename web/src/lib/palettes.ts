@@ -1,12 +1,4 @@
-/**
- * web/src/lib/palettes.ts — 8 套精调控制台主题（纯净中性底板 + 亮暗双模严校 + 可选轻玻璃光影）。
- *
- * 设计约束：
- * 1. 90% 中性画布：亮色纯白卡面 + 极浅冷灰画布 + 石墨字；暗色纯炭黑/深海夜黑 + 雪白字，彻底告别全屏脏染色。
- * 2. 语义状态色（success / warning / danger / info）保持独立，不随主题污染。
- * 3. 所有主题在亮/暗双模下均通过 WCAG AA（>= 4.5:1）按钮与气泡文字对比度校验。
- * 4. 零运行时重绘开销：切换时只写 CSS 自定义属性与 `data-palette` / `data-surface` / `data-texture`。
- */
+/** Studio 双模式色板。语义状态色独立于配色，预览不写入浏览器偏好。 */
 
 export type PaletteGroupId = 'studio' | 'glass' | 'natural';
 
@@ -59,7 +51,7 @@ export interface PalettePreset {
   surfaceStyle: PaletteSurfaceStyle;
   texture: PaletteTextureId;
   textureLabel: string;
-  stops: readonly [string, string, string, string, string];
+  stops?: readonly [string, string, string, string, string];
   light: PaletteModeTokens;
   dark: PaletteModeTokens;
 }
@@ -116,354 +108,154 @@ function pickForeground(bg1: string, bg2: string): string {
   return darkMin >= lightMin ? dark : light;
 }
 
-interface CleanThemeSpec {
-  lightBg?: string;
-  lightSubtle?: string;
-  lightBrand: string;
-  lightBrandHover?: string;
-  lightBrandFg?: string;
-  lightBrandRgb: string;
-  lightHero: string;
-  lightWash?: string;
-  darkBg?: string;
-  darkSurface?: string;
-  darkSubtle?: string;
-  darkBrand: string;
-  darkBrandHover?: string;
-  darkBrandFg: string;
-  darkBrandRgb: string;
-  darkChatUserBg?: string;
-  darkHero: string;
-  darkWash?: string;
-  glass?: boolean;
-}
+// 固定原有石墨色值，不让彩色主题的调色规则改变默认外观。
+const graphite: PalettePreset = {
+  id: 'graphite', index: '01/08', name: 'Graphite', zhName: '极简石墨',
+  summary: '纯净黑白灰底板与高对比反色主按钮，零视觉噪音',
+  group: 'studio', surfaceStyle: 'solid', texture: 'film-grain', textureLabel: '细微颗粒',
+  stops: ['#F7F8FA', '#D4D7DF', '#5C6470', '#1B1E26', '#0A0B0E'],
+  light: {
+    bg: '#f7f8fa', surface: '#ffffff', surfaceSubtle: '#eff1f5', surfaceHover: '#e8eaef', inputBg: '#ffffff',
+    text: '#111318', muted: '#5c6470', border: 'rgba(15, 23, 42, 0.08)', borderStrong: 'rgba(15, 23, 42, 0.15)',
+    brand: '#18181b', brandHover: '#27272a', brandFg: '#18181b', brandBtnFg: '#ffffff',
+    brandSoft: 'rgba(24, 24, 27, 0.08)', brandBorder: 'rgba(24, 24, 27, 0.22)', ring: 'rgba(24, 24, 27, 0.24)',
+    chatUserBg: '#18181b', chatUserFg: '#ffffff', chatAiBg: '#ffffff', chatAiBorder: 'rgba(15, 23, 42, 0.09)',
+    heroBg: 'linear-gradient(145deg, #111318 0%, #1d2028 58%, #2a2f3a 100%)',
+    bannerBg: 'linear-gradient(145deg, #111318 0%, #1d2028 58%, #2a2f3a 100%)',
+    bgWash: 'none', textureInk: 'rgba(15, 23, 42, 0.045)',
+  },
+  dark: {
+    bg: '#090a0d', surface: '#111318', surfaceSubtle: '#191c24', surfaceHover: '#25272f', inputBg: '#0d0f13',
+    text: '#f3f4f6', muted: '#949ba8', border: 'rgba(255, 255, 255, 0.08)', borderStrong: 'rgba(255, 255, 255, 0.16)',
+    brand: '#e4e4e7', brandHover: '#ffffff', brandFg: '#f4f4f5', brandBtnFg: '#090a0d',
+    brandSoft: 'rgba(228, 228, 231, 0.14)', brandBorder: 'rgba(228, 228, 231, 0.30)', ring: 'rgba(228, 228, 231, 0.30)',
+    chatUserBg: '#262934', chatUserFg: '#ffffff', chatAiBg: '#111318', chatAiBorder: 'rgba(255, 255, 255, 0.08)',
+    heroBg: 'linear-gradient(145deg, #11131a 0%, #191d27 58%, #242938 100%)',
+    bannerBg: 'linear-gradient(145deg, #11131a 0%, #191d27 58%, #242938 100%)',
+    bgWash: 'none', textureInk: 'rgba(255, 255, 255, 0.055)',
+  },
+};
 
-function makeTokens(cfg: CleanThemeSpec): { light: PaletteModeTokens; dark: PaletteModeTokens } {
-  const lightBg = cfg.lightBg ?? '#f7f8fa';
-  const lightSubtle = cfg.lightSubtle ?? '#f0f2f5';
-  const lightBrandHover = cfg.lightBrandHover ?? mixHex(cfg.lightBrand, '#000000', 0.14);
-  const lightBtnFg = pickForeground(cfg.lightBrand, lightBrandHover);
+// 每套分别确定纸张、墨色和强调色；交互反馈从同一模式的色阶得到。
+type Tone = Pick<PaletteModeTokens, 'bg' | 'surface' | 'surfaceSubtle' | 'text' | 'muted' | 'brand' | 'brandFg' | 'brandSoft' | 'chatUserBg'>;
+type ColorSpec = Omit<PalettePreset, 'light' | 'dark' | 'surfaceStyle' | 'stops'> & {
+  light: Tone;
+  dark: Tone;
+  glow?: [string, string];
+};
 
-  const darkBg = cfg.darkBg ?? '#0a0b0e';
-  const darkSurface = cfg.darkSurface ?? '#12141a';
-  const darkSubtle = cfg.darkSubtle ?? '#1a1d25';
-  const darkBrandHover = cfg.darkBrandHover ?? mixHex(cfg.darkBrand, '#ffffff', 0.14);
-  const darkBtnFg = pickForeground(cfg.darkBrand, darkBrandHover);
-  const darkChatUserBg = cfg.darkChatUserBg ?? mixHex(darkSubtle, cfg.darkBrand, 0.28);
-  const darkChatUserFg = pickForeground(darkChatUserBg, darkChatUserBg);
-
+function colorPreset({ light, dark, glow, ...meta }: ColorSpec): PalettePreset {
+  function mode(tone: Tone, night: boolean): PaletteModeTokens {
+    const { bg, surface, surfaceSubtle, text, brand, brandSoft, brandFg, chatUserBg } = tone;
+    const brandHover = mixHex(brand, text, night ? 0.21 : 0.17);
+    const border = mixHex(surface, text, night ? 0.13 : 0.12);
+    const heroBg = `linear-gradient(125deg, ${dark.bg}, ${dark.chatUserBg} 60%, ${light.brandFg})`;
+    const bgWash = glow ? [
+      `radial-gradient(ellipse 63% 53% at 84% 0%, ${glow[0]}${night ? '35' : '21'}, transparent 83%)`,
+      `radial-gradient(ellipse 49% 70% at 0% 96%, ${glow[1]}${night ? '2e' : '24'}, transparent 80%)`,
+    ].join(', ') : 'none';
+    return {
+      ...tone, surfaceHover: mixHex(surfaceSubtle, brand, night ? 0.09 : 0.06),
+      inputBg: night ? mixHex(bg, surface, 0.46) : mixHex(surface, '#ffffff', 0.62),
+      border, borderStrong: mixHex(surface, text, night ? 0.26 : 0.24),
+      brandHover, brandBtnFg: pickForeground(brand, brandHover),
+      brandBorder: mixHex(brandSoft, brand, 0.46), ring: mixHex(brandFg, brand, 0.8),
+      chatUserFg: pickForeground(chatUserBg, chatUserBg), chatAiBg: surfaceSubtle, chatAiBorder: border,
+      heroBg, bannerBg: heroBg, bgWash, textureInk: `${brandFg}${night ? '17' : '11'}`,
+    };
+  }
   return {
-    light: {
-      bg: lightBg,
-      surface: '#ffffff',
-      surfaceSubtle: lightSubtle,
-      surfaceHover: mixHex(lightSubtle, '#0f172a', 0.03),
-      inputBg: '#ffffff',
-      text: '#111318',
-      muted: '#5c6470',
-      border: 'rgba(15, 23, 42, 0.08)',
-      borderStrong: 'rgba(15, 23, 42, 0.15)',
-      brand: cfg.lightBrand,
-      brandHover: lightBrandHover,
-      brandFg: cfg.lightBrandFg ?? cfg.lightBrand,
-      brandBtnFg: lightBtnFg,
-      brandSoft: `rgba(${cfg.lightBrandRgb}, 0.08)`,
-      brandBorder: `rgba(${cfg.lightBrandRgb}, 0.22)`,
-      ring: `rgba(${cfg.lightBrandRgb}, 0.24)`,
-      chatUserBg: cfg.lightBrand,
-      chatUserFg: lightBtnFg,
-      chatAiBg: '#ffffff',
-      chatAiBorder: 'rgba(15, 23, 42, 0.09)',
-      heroBg: cfg.lightHero,
-      bannerBg: cfg.lightHero,
-      bgWash: cfg.lightWash ?? 'none',
-      textureInk: 'rgba(15, 23, 42, 0.045)',
-    },
-    dark: {
-      bg: darkBg,
-      surface: darkSurface,
-      surfaceSubtle: darkSubtle,
-      surfaceHover: mixHex(darkSubtle, '#ffffff', 0.05),
-      inputBg: mixHex(darkBg, darkSurface, 0.55),
-      text: '#f3f4f6',
-      muted: '#949ba8',
-      border: cfg.glass ? 'rgba(255, 255, 255, 0.11)' : 'rgba(255, 255, 255, 0.08)',
-      borderStrong: cfg.glass ? 'rgba(255, 255, 255, 0.20)' : 'rgba(255, 255, 255, 0.16)',
-      brand: cfg.darkBrand,
-      brandHover: darkBrandHover,
-      brandFg: cfg.darkBrandFg,
-      brandBtnFg: darkBtnFg,
-      brandSoft: `rgba(${cfg.darkBrandRgb}, 0.14)`,
-      brandBorder: `rgba(${cfg.darkBrandRgb}, 0.30)`,
-      ring: `rgba(${cfg.darkBrandRgb}, 0.30)`,
-      chatUserBg: darkChatUserBg,
-      chatUserFg: darkChatUserFg,
-      chatAiBg: darkSurface,
-      chatAiBorder: cfg.glass ? 'rgba(255, 255, 255, 0.11)' : 'rgba(255, 255, 255, 0.08)',
-      heroBg: cfg.darkHero,
-      bannerBg: cfg.darkHero,
-      bgWash: cfg.darkWash ?? 'none',
-      textureInk: 'rgba(255, 255, 255, 0.055)',
-    },
+    ...meta, surfaceStyle: glow ? 'glass' : 'solid',
+    light: mode(light, false), dark: mode(dark, true),
   };
 }
 
 export const PALETTES: readonly PalettePreset[] = [
-  // ==================== 1. 极简工作台 ====================
-  {
-    id: 'graphite',
-    index: '01/08',
-    name: 'Graphite',
-    zhName: '极简石墨',
-    summary: '纯净黑白灰底板与高对比反色主按钮，零视觉噪音',
-    group: 'studio',
-    surfaceStyle: 'solid',
-    texture: 'film-grain',
-    textureLabel: '细微颗粒',
-    stops: ['#F7F8FA', '#D4D7DF', '#5C6470', '#1B1E26', '#0A0B0E'],
-    ...makeTokens({
-      lightBg: '#f7f8fa',
-      lightSubtle: '#eff1f5',
-      lightBrand: '#18181b',
-      lightBrandHover: '#27272a',
-      lightBrandFg: '#18181b',
-      lightBrandRgb: '24, 24, 27',
-      lightHero: 'linear-gradient(145deg, #111318 0%, #1d2028 58%, #2a2f3a 100%)',
-      darkBg: '#090a0d',
-      darkSurface: '#111318',
-      darkSubtle: '#191c24',
-      darkBrand: '#e4e4e7',
-      darkBrandHover: '#ffffff',
-      darkBrandFg: '#f4f4f5',
-      darkBrandRgb: '228, 228, 231',
-      darkChatUserBg: '#262934',
-      darkHero: 'linear-gradient(145deg, #11131a 0%, #191d27 58%, #242938 100%)',
-    }),
-  },
-  {
-    id: 'cobalt',
-    index: '02/08',
-    name: 'Cobalt',
-    zhName: '钴蓝澄空',
-    summary: '干净冷灰画布配澄澈钴蓝焦点，清爽耐看',
-    group: 'studio',
-    surfaceStyle: 'solid',
-    texture: 'led-matrix',
-    textureLabel: '微距点阵',
-    stops: ['#F6F8FC', '#DBEAFE', '#60A5FA', '#2563EB', '#0E1729'],
-    ...makeTokens({
-      lightBg: '#f7f8fb',
-      lightSubtle: '#eff2f8',
-      lightBrand: '#2563eb',
-      lightBrandHover: '#1d4ed8',
-      lightBrandFg: '#1d4ed8',
-      lightBrandRgb: '37, 99, 235',
-      lightHero: 'linear-gradient(145deg, #0f172a 0%, #1e3a8a 58%, #2563eb 100%)',
-      darkBg: '#090b10',
-      darkSurface: '#11141c',
-      darkSubtle: '#181d29',
-      darkBrand: '#60a5fa',
-      darkBrandHover: '#93c5fd',
-      darkBrandFg: '#93c5fd',
-      darkBrandRgb: '96, 165, 250',
-      darkChatUserBg: '#1d4ed8',
-      darkHero: 'linear-gradient(145deg, #0c1222 0%, #172554 58%, #1d4ed8 100%)',
-    }),
-  },
-  {
-    id: 'indigo',
-    index: '03/08',
-    name: 'Indigo',
-    zhName: '靛蓝星轨',
-    summary: '极简炭黑底配克制靛蓝强调，理性利落',
-    group: 'studio',
-    surfaceStyle: 'solid',
-    texture: 'hex-dots',
-    textureLabel: '六角微点',
-    stops: ['#F7F7FC', '#E0E7FF', '#818CF8', '#4F46E5', '#111124'],
-    ...makeTokens({
-      lightBg: '#f7f8fb',
-      lightSubtle: '#eff0f8',
-      lightBrand: '#4f46e5',
-      lightBrandHover: '#4338ca',
-      lightBrandFg: '#4338ca',
-      lightBrandRgb: '79, 70, 229',
-      lightHero: 'linear-gradient(145deg, #131129 0%, #312e81 58%, #4f46e5 100%)',
-      darkBg: '#090a10',
-      darkSurface: '#11131d',
-      darkSubtle: '#191c2b',
-      darkBrand: '#818cf8',
-      darkBrandHover: '#a5b4fc',
-      darkBrandFg: '#a5b4fc',
-      darkBrandRgb: '129, 140, 248',
-      darkChatUserBg: '#4338ca',
-      darkHero: 'linear-gradient(145deg, #0f1024 0%, #272466 58%, #4338ca 100%)',
-    }),
-  },
-
-  // ==================== 2. 光影轻玻璃 ====================
-  {
-    id: 'glass-night',
-    index: '04/08',
-    name: 'Glass night',
-    zhName: '夜光玻璃',
-    summary: '深空蓝黑底 + 顶部克制紫青柔光 + 1px 玻璃高光描边',
-    group: 'glass',
-    surfaceStyle: 'glass',
-    texture: 'fluted-glass',
-    textureLabel: '长虹玻璃',
-    stops: ['#080C1B', '#141D38', '#7C5CFF', '#22D3EE', '#E2E8F0'],
-    ...makeTokens({
-      glass: true,
-      lightBg: '#f4f6fb',
-      lightSubtle: '#ebeef7',
-      lightBrand: '#4f46e5',
-      lightBrandHover: '#4338ca',
-      lightBrandFg: '#4338ca',
-      lightBrandRgb: '79, 70, 229',
-      lightHero: 'linear-gradient(135deg, #0b1026 0%, #241e5c 52%, #134e6f 100%)',
-      lightWash:
-        'radial-gradient(ellipse 62% 38% at 88% -6%, rgba(124, 92, 255, 0.10) 0%, transparent 65%), radial-gradient(ellipse 52% 34% at 10% 106%, rgba(34, 211, 238, 0.08) 0%, transparent 64%)',
-      darkBg: '#080c1b',
-      darkSurface: '#10172b',
-      darkSubtle: '#17213c',
-      darkBrand: '#a78bfa',
-      darkBrandHover: '#c4b5fd',
-      darkBrandFg: '#c4b5fd',
-      darkBrandRgb: '167, 139, 250',
-      darkChatUserBg: '#3b2f8c',
-      darkHero: 'linear-gradient(135deg, #0b1026 0%, #261e61 52%, #104968 100%)',
-      darkWash:
-        'radial-gradient(ellipse 58% 42% at 86% -8%, rgba(124, 92, 255, 0.22) 0%, transparent 66%), radial-gradient(ellipse 48% 36% at 8% 104%, rgba(34, 211, 238, 0.14) 0%, transparent 64%)',
-    }),
-  },
-  {
-    id: 'aurora-mist',
-    index: '05/08',
-    name: 'Aurora mist',
-    zhName: '极光冰蓝',
-    summary: '冰川青蓝微光与通透磨砂浮层，冷静通透',
-    group: 'glass',
-    surfaceStyle: 'glass',
-    texture: 'wave-lines',
-    textureLabel: '微光水纹',
-    stops: ['#071019', '#102235', '#0284C7', '#38BDF8', '#E0F2FE'],
-    ...makeTokens({
-      glass: true,
-      lightBg: '#f4f8fb',
-      lightSubtle: '#eaf1f7',
-      lightBrand: '#0369a1',
-      lightBrandHover: '#075985',
-      lightBrandFg: '#0369a1',
-      lightBrandRgb: '3, 105, 161',
-      lightHero: 'linear-gradient(135deg, #081829 0%, #0c3b5e 55%, #0284c7 100%)',
-      lightWash:
-        'radial-gradient(ellipse 60% 38% at 90% -6%, rgba(14, 165, 233, 0.10) 0%, transparent 64%), radial-gradient(ellipse 46% 32% at 8% 106%, rgba(56, 189, 248, 0.08) 0%, transparent 62%)',
-      darkBg: '#071019',
-      darkSurface: '#0f1b29',
-      darkSubtle: '#16273a',
-      darkBrand: '#38bdf8',
-      darkBrandHover: '#7dd3fc',
-      darkBrandFg: '#7dd3fc',
-      darkBrandRgb: '56, 189, 248',
-      darkChatUserBg: '#075985',
-      darkHero: 'linear-gradient(135deg, #071422 0%, #0d3352 55%, #0369a1 100%)',
-      darkWash:
-        'radial-gradient(ellipse 58% 40% at 88% -8%, rgba(56, 189, 248, 0.18) 0%, transparent 65%), radial-gradient(ellipse 46% 34% at 10% 105%, rgba(14, 165, 233, 0.11) 0%, transparent 62%)',
-    }),
-  },
-
-  // ==================== 3. 克制自然色 ====================
-  {
-    id: 'jade',
-    index: '06/08',
-    name: 'Jade',
-    zhName: '青瓷翡翠',
-    summary: '纯净浅白底配清冽翡翠绿，明快不发闷',
-    group: 'natural',
-    surfaceStyle: 'solid',
-    texture: 'contour-bands',
-    textureLabel: '等高细线',
-    stops: ['#F6F9F8', '#D1FAE5', '#34D399', '#047857', '#09110E'],
-    ...makeTokens({
-      lightBg: '#f7f9f8',
-      lightSubtle: '#eef3f1',
-      lightBrand: '#047857',
-      lightBrandHover: '#065f46',
-      lightBrandFg: '#047857',
-      lightBrandRgb: '4, 120, 87',
-      lightHero: 'linear-gradient(145deg, #0a1814 0%, #0d3b2e 58%, #047857 100%)',
-      darkBg: '#090c0b',
-      darkSurface: '#111614',
-      darkSubtle: '#19211e',
-      darkBrand: '#34d399',
-      darkBrandHover: '#6ee7b7',
-      darkBrandFg: '#6ee7b7',
-      darkBrandRgb: '52, 211, 153',
-      darkChatUserBg: '#065f46',
-      darkHero: 'linear-gradient(145deg, #081410 0%, #0c3327 58%, #047857 100%)',
-    }),
-  },
-  {
-    id: 'amber',
-    index: '07/08',
-    name: 'Amber',
-    zhName: '暖珀流金',
-    summary: '温润纸白与深暖炭底，适合长时间阅读与对话',
-    group: 'natural',
-    surfaceStyle: 'solid',
-    texture: 'film-grain',
-    textureLabel: '暖纸微粒',
-    stops: ['#FAF9F6', '#FEF3C7', '#F59E0B', '#B45309', '#120E0A'],
-    ...makeTokens({
-      lightBg: '#faf9f6',
-      lightSubtle: '#f2efe9',
-      lightBrand: '#b45309',
-      lightBrandHover: '#92400e',
-      lightBrandFg: '#b45309',
-      lightBrandRgb: '180, 83, 9',
-      lightHero: 'linear-gradient(145deg, #1c130b 0%, #5c2e0e 58%, #b45309 100%)',
-      darkBg: '#0c0b09',
-      darkSurface: '#151310',
-      darkSubtle: '#1f1c17',
-      darkBrand: '#f59e0b',
-      darkBrandHover: '#fbbf24',
-      darkBrandFg: '#fcd34d',
-      darkBrandRgb: '245, 158, 11',
-      darkChatUserBg: '#92400e',
-      darkHero: 'linear-gradient(145deg, #17110a 0%, #4d270c 58%, #92400e 100%)',
-    }),
-  },
-  {
-    id: 'rose',
-    index: '08/08',
-    name: 'Rose',
-    zhName: '绯樱暗墨',
-    summary: '中性微冷灰底点缀高质感玫红，利落有锋芒',
-    group: 'natural',
-    surfaceStyle: 'solid',
-    texture: 'hex-dots',
-    textureLabel: '微网点阵',
-    stops: ['#F9F7F8', '#FFE4E6', '#FB7185', '#BE123C', '#120A0D'],
-    ...makeTokens({
-      lightBg: '#f9f7f8',
-      lightSubtle: '#f2eef0',
-      lightBrand: '#be123c',
-      lightBrandHover: '#9f1239',
-      lightBrandFg: '#be123c',
-      lightBrandRgb: '190, 18, 60',
-      lightHero: 'linear-gradient(145deg, #1c0b11 0%, #6b132a 58%, #be123c 100%)',
-      darkBg: '#0c0a0c',
-      darkSurface: '#151115',
-      darkSubtle: '#20191f',
-      darkBrand: '#fb7185',
-      darkBrandHover: '#fda4af',
-      darkBrandFg: '#fda4af',
-      darkBrandRgb: '251, 113, 133',
-      darkChatUserBg: '#9f1239',
-      darkHero: 'linear-gradient(145deg, #19090e 0%, #5c1125 58%, #9f1239 100%)',
-    }),
-  },
+  graphite,
+  colorPreset({
+    id: 'cobalt', index: '02/08', name: 'Blueprint', zhName: '深海蓝图', group: 'studio',
+    summary: '雾蓝纸面，群青与深海军蓝', texture: 'led-matrix', textureLabel: '蓝图点阵',
+    light: {
+      bg: '#e6eef9', surface: '#fbfdff', surfaceSubtle: '#edf3fb', text: '#142640', muted: '#445a74',
+      brand: '#174fc4', brandFg: '#103f9c', brandSoft: '#d4e5ff', chatUserBg: '#214eb0',
+    },
+    dark: {
+      bg: '#091323', surface: '#111f34', surfaceSubtle: '#1b2c46', text: '#edf5ff', muted: '#b5c8e0',
+      brand: '#80afff', brandFg: '#a8caff', brandSoft: '#203e6e', chatUserBg: '#234e9f',
+    },
+  }),
+  colorPreset({
+    id: 'indigo', index: '03/08', name: 'Iris', zhName: '暮色鸢尾', group: 'studio',
+    summary: '藤紫薄雾，搭配深色葡萄墨', texture: 'hex-dots', textureLabel: '细密网点',
+    light: {
+      bg: '#eeeaf8', surface: '#fdfcff', surfaceSubtle: '#f3effa', text: '#2a2040', muted: '#5d5176',
+      brand: '#6741b2', brandFg: '#512d93', brandSoft: '#e6dcfc', chatUserBg: '#5d418f',
+    },
+    dark: {
+      bg: '#161124', surface: '#221c33', surfaceSubtle: '#302742', text: '#f7f2ff', muted: '#c6badc',
+      brand: '#c1a3ff', brandFg: '#d8c5ff', brandSoft: '#463564', chatUserBg: '#564181',
+    },
+  }),
+  colorPreset({
+    id: 'glass-night', index: '04/08', name: 'Afterglow', zhName: '霓虹夜航', group: 'glass',
+    summary: '莓紫与电蓝交叠的夜景玻璃', texture: 'fluted-glass', textureLabel: '长虹玻璃', glow: ['#e749b7', '#536bff'],
+    light: {
+      bg: '#f2e9f4', surface: '#fffaff', surfaceSubtle: '#f6edf8', text: '#301d36', muted: '#654e6e',
+      brand: '#a02279', brandFg: '#81195f', brandSoft: '#fad6ed', chatUserBg: '#793575',
+    },
+    dark: {
+      bg: '#120f22', surface: '#23192e', surfaceSubtle: '#322440', text: '#fff2fd', muted: '#d7bcdc',
+      brand: '#ff8dd2', brandFg: '#ffb6e5', brandSoft: '#57264c', chatUserBg: '#783263',
+    },
+  }),
+  colorPreset({
+    id: 'aurora-mist', index: '05/08', name: 'Lagoon', zhName: '冰湖极光', group: 'glass',
+    summary: '青碧湖水与薄荷绿的折光', texture: 'wave-lines', textureLabel: '微光水纹', glow: ['#2487ed', '#14d7b3'],
+    light: {
+      bg: '#e1f2f3', surface: '#f9fefe', surfaceSubtle: '#e8f6f6', text: '#102e38', muted: '#395c65',
+      brand: '#006e78', brandFg: '#00555f', brandSoft: '#c2edec', chatUserBg: '#096675',
+    },
+    dark: {
+      bg: '#071a22', surface: '#102930', surfaceSubtle: '#19393e', text: '#ebfffd', muted: '#acd2d5',
+      brand: '#59e1cf', brandFg: '#8af4e6', brandSoft: '#134b50', chatUserBg: '#125662',
+    },
+  }),
+  colorPreset({
+    id: 'jade', index: '06/08', name: 'Woodland', zhName: '苔庭松影', group: 'natural',
+    summary: '鼠尾草绿，衬以苔藓与松针色', texture: 'contour-bands', textureLabel: '山林等高线',
+    light: {
+      bg: '#e7efe2', surface: '#fbfdf8', surfaceSubtle: '#eff4ea', text: '#1c3023', muted: '#475f4b',
+      brand: '#35683e', brandFg: '#245531', brandSoft: '#d4e9cc', chatUserBg: '#385e3b',
+    },
+    dark: {
+      bg: '#101b14', surface: '#1a2a20', surfaceSubtle: '#27392b', text: '#f0f9ec', muted: '#bfd3bb',
+      brand: '#a4d893', brandFg: '#bcebab', brandSoft: '#354e32', chatUserBg: '#355c3c',
+    },
+  }),
+  colorPreset({
+    id: 'amber', index: '07/08', name: 'Letterpress', zhName: '琥珀手札', group: 'natural',
+    summary: '奶油纸与咖啡墨，点缀蜂蜜金', texture: 'film-grain', textureLabel: '暖纸微粒',
+    light: {
+      bg: '#f5ecda', surface: '#fffdf6', surfaceSubtle: '#f8f1e3', text: '#392915', muted: '#695337',
+      brand: '#94520f', brandFg: '#763e07', brandSoft: '#f9e3b5', chatUserBg: '#805022',
+    },
+    dark: {
+      bg: '#21180f', surface: '#2d2218', surfaceSubtle: '#3b2f21', text: '#fff5df', muted: '#dec8a5',
+      brand: '#f8c36f', brandFg: '#ffdb99', brandSoft: '#58401f', chatUserBg: '#764819',
+    },
+  }),
+  colorPreset({
+    id: 'rose', index: '08/08', name: 'Terracotta', zhName: '陶土玫瑰', group: 'natural',
+    summary: '杏粉陶面，柔和的珊瑚与砖红', texture: 'hex-dots', textureLabel: '陶釉微点',
+    light: {
+      bg: '#f7e9e3', surface: '#fffaf8', surfaceSubtle: '#fcefeb', text: '#3f2526', muted: '#705052',
+      brand: '#a23c36', brandFg: '#862b29', brandSoft: '#fcdad0', chatUserBg: '#96403a',
+    },
+    dark: {
+      bg: '#211417', surface: '#301f22', surfaceSubtle: '#402c2e', text: '#fff1ed', muted: '#debdb8',
+      brand: '#ff9d88', brandFg: '#ffc0ac', brandSoft: '#60332f', chatUserBg: '#803d37',
+    },
+  }),
 ];
 
 const PALETTE_BY_ID = new Map<string, PalettePreset>(PALETTES.map((p) => [p.id, p]));

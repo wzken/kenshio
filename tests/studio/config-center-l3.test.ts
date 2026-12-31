@@ -1,15 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
 import {
   SECRET_KEEP_SENTINEL,
   validateConfigShape,
   validatePluginConfigDraft,
 } from '../../web/src/lib/config-validation.ts';
-import { validateModelsConfigDraft } from '../../web/src/views/models/config-validation.ts';
-import type { PluginConfigSchema } from '../../web/src/types.ts';
+import type { PluginConfigSchema, PluginItem } from '../../web/src/types.ts';
 import { name as memorySystemId, schema as memorySystemSchema } from '../../src/plugins/memory-system.ts';
+import { name as mediaId, schema as mediaSchema } from '../../src/plugins/media-runtime.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WEB_SRC = path.join(REPO_ROOT, 'web', 'src');
@@ -19,34 +21,43 @@ function readWeb(relPath: string): string {
 }
 
 describe('L3 config center', () => {
-  it('uses five clear sections and redirects retired config routes', () => {
+  it('separates bots from configuration without aliases for retired routes', () => {
     const navigation = readWeb('navigation.ts');
     const app = readWeb('App.tsx');
     const palette = readWeb('components/CommandPalette.tsx');
-    const actionCards = readWeb('components/ActionCardBlock.tsx');
+    const actionCards = readWeb('lib/action-card.ts');
 
     expect(navigation).toContain("{ id: 'ai', label: 'AI 与对话' }");
     expect(navigation).toContain("{ id: 'platforms', label: '平台与接入' }");
     expect(navigation).toContain("{ id: 'access', label: '访问与治理' }");
     expect(navigation).toContain("{ id: 'system', label: '系统与存储' }");
-    expect(navigation).toContain("{ id: 'raw-json', label: '源码配置' }");
+    expect(navigation).not.toContain("{ id: 'raw-json'");
+    expect(navigation).not.toMatch(/LEGACY_\w+_REDIRECTS|configs:|config\/platforms|config\/raw-json/);
     expect(navigation).not.toContain("{ id: 'sessions', label: '会话规则' }");
-    expect(navigation).toContain("'config/sessions': { nav: 'config', subTab: 'access' }");
-    expect(navigation).toContain("'config/storage': { nav: 'config', subTab: 'system' }");
-    expect(navigation).toContain("'system/storage': { nav: 'config', subTab: 'system' }");
-    expect(navigation).toContain("rules: { nav: 'config', subTab: 'access' }");
-    expect(navigation).not.toContain("rules: { nav: 'config', subTab: 'platforms' }");
+    expect(navigation).not.toMatch(/config\/sessions|config\/storage|system\/storage|\brules:/);
     expect(navigation).toContain("'ext-session-rules': { nav: 'config', subTab: 'access' }");
 
     expect(app).not.toContain("activeRoute.subTab === 'storage'");
+    expect(palette).toContain("nav: 'bots', subTab: 'platforms'");
+    expect(palette).toContain("nav: 'config', subTab: 'system'");
     expect(palette).not.toContain("subTab: 'sessions'");
     expect(palette).not.toContain("nav: 'system', subTab: 'storage'");
-    expect(actionCards).toContain("config: ['ai', 'platforms', 'access', 'system', 'raw-json']");
+    expect(actionCards).toContain("bots: ['platforms']");
+    expect(actionCards).toContain("config: ['ai', 'access', 'system']");
     expect(actionCards).toContain("system: ['general', 'security', 'maintenance']");
     expect(actionCards).not.toContain("'storage']");
   });
 
-  it('keeps the first screen to section cards and opens one module at a time', () => {
+  async function renderConfig(subTab: string, plugins: PluginItem[], memoryMode?: 'full' | 'readonly' | 'off') {
+    const view = '../../web/src/views/ConfigCenterView.tsx';
+    const { ConfigCenterView } = await import(view);
+    return renderToStaticMarkup(createElement(ConfigCenterView, {
+      subTab, memoryMode, routeOwners: ['memory-system'], plugins, pluginsLoading: false, pluginsError: null,
+      modelsData: {}, onReloadPlugins: vi.fn(), onOpenExtByName: vi.fn(), onRestart: vi.fn(), showToast: vi.fn(),
+    }));
+  }
+
+  it('opens the pipeline form alongside the module list without an overview step', async () => {
     const configCenter = readWeb('views/ConfigCenterView.tsx');
 
     for (const moduleId of [
@@ -54,8 +65,6 @@ describe('L3 config center', () => {
       'llm-router',
       'embed-builtin',
       'memory-system',
-      'adapter-onebot',
-      'adapter-telegram',
       'governance',
       'approval',
       'session-rules',
@@ -67,15 +76,22 @@ describe('L3 config center', () => {
     ]) {
       expect(configCenter.split(`id: '${moduleId}'`).length - 1).toBe(1);
     }
-    expect(configCenter).toContain('const [activeModuleId, setActiveModuleId]');
-    expect(configCenter).toContain('setActiveModuleId(null)');
-    expect(configCenter).toContain('visibleModules.map(renderModuleCard)');
-    expect(configCenter).toContain('detailModules.map((mod) => renderModuleSection(mod))');
+    const html = await renderConfig('ai', [{
+      id: 'pipeline', name: 'pipeline', isCore: true, enabled: true, status: 'running',
+      schema: { title: '消息流水线', fields: { chatWakePrefix: { type: 'string', label: '唤醒词' } } },
+      config: { chatWakePrefix: 'hello' },
+    }]);
+    expect(html).toContain('aria-label="配置分类"');
+    expect(html).toContain('对话与识图路由');
+    expect(html).toContain('id="cfg-mod-pipeline"');
+    expect(html).toContain('value="hello"');
+    expect(html).not.toContain('返回');
+    expect(configCenter).not.toMatch(/raw-json|源码配置|renderModuleCard/);
     expect(configCenter).toContain('SystemSettingsModule');
-    expect(configCenter).toMatch(/id: 'memory-system',\s+section: 'ai',[\s\S]{0,120}subtitle: '蒸馏扫描间隔'/);
+    expect(configCenter).toMatch(/id: 'memory-system',\s+section: 'ai',[\s\S]{0,120}subtitle: '记忆读写、自动学习与整理间隔'/);
     expect(configCenter).toContain('SessionRulesPanel');
-    expect(configCenter).toContain('保存后自动应用');
-    expect(configCenter).toContain('自动重连');
+    expect(configCenter).not.toContain('adapter-onebot');
+    expect(configCenter).not.toContain('adapter-telegram');
   });
 
   it('searches collapsed advanced fields and marks restart-sensitive fields', () => {
@@ -109,47 +125,88 @@ describe('L3 config center', () => {
     expect(schemaForm).toContain("val === SECRET_PLACEHOLDER ? ''");
   });
 
-  it('proves the plugin visual editor is synchronous and the parent owns all async guards', () => {
-    const editor = readWeb('views/config-visual/PluginConfigsEditor.tsx');
-    const configs = readWeb('views/ConfigsAndLogsView.tsx');
-
-    // PluginConfigsEditor receives the complete file snapshot and emits controlled updates.
-    // It has no per-plugin fetch, save mutation, or internal selected-plugin request state,
-    // so a rapid plugin switch cannot leave a late response queued inside this component.
-    expect(editor).not.toContain('/api/');
-    expect(editor).not.toContain('async ');
-    expect(editor).not.toContain('configLoading');
-    expect(editor).toContain('data: Record<string, unknown>');
-    expect(editor).toContain('onChange: (next: Record<string, unknown>) => void');
-
-    // The async file loader that hosts this editor is generation-guarded, and save is
-    // impossible while that generation is loading, failed, or not valid JSON.
-    expect(configs).toContain('const contentSeqRef = React.useRef(0)');
-    expect(configs).toContain('const seq = ++contentSeqRef.current');
-    expect(configs).toContain('if (seq !== contentSeqRef.current) return');
-    expect(configs).toContain('const [configLoadError, setConfigLoadError]');
-    expect(configs).toContain('const canSaveConfig = Boolean(');
-    expect(configs).toContain('!contentLoading');
-    expect(configs).toContain('!configLoadError');
-    expect(configs).toContain('jsonValidation.valid');
-    expect(configs).toContain('disabled={!canSaveConfig}');
-    expect(configs).toContain('if (!canSaveConfig) return');
-    expect(configs).toContain('if (saving) return');
-    expect(configs).toContain('重试读取');
+  it('mounts the dedicated robot editor independently of configuration drafts', () => {
+    const app = readWeb('App.tsx');
+    expect(app).toMatch(/if \(nav === 'bots'\) \{\s*return <BotsView/);
+    expect(app).toContain('onReloadPlugins={refreshPluginManager}');
+    expect(app).toContain('data-config-dirty="true"');
+    expect(app).toContain("window.addEventListener('beforeunload'");
   });
 
-  it('validates the model JSON draft before save', () => {
-    expect(validateModelsConfigDraft({
-      endpoints: [{ id: 'main' }],
-      roles: { chat: { primary: 'main/model' } },
-      embedProfiles: {},
-      overrides: { 'main/model': { temperature: 0.2 } },
-      ignoredUids: ['main/old-model'],
-    })).toBeNull();
-    expect(validateModelsConfigDraft({ endpoints: [null] })).toContain('endpoints');
-    expect(validateModelsConfigDraft({ endpoints: [], roles: [] })).toContain('roles');
-    expect(validateModelsConfigDraft({ endpoints: [], overrides: { x: 1 } })).toContain('overrides');
-    expect(validateModelsConfigDraft({ endpoints: [], ignoredUids: [''] })).toContain('ignoredUids');
+  it('inlines memory settings and only includes extensions with an enabled, visible schema', async () => {
+    const memory: PluginItem = {
+      id: memorySystemId, name: memorySystemId, isCore: true, enabled: true, status: 'running',
+      schema: memorySystemSchema, config: {},
+    };
+    const html = await renderConfig('memory', [
+      memory,
+      { ...memory, id: 'ext-persona-learn', name: 'ext-persona-learn', isCore: false },
+      { ...memory, id: 'ext-persona-evolve', name: 'ext-persona-evolve', isCore: false, enabled: false },
+    ]);
+    expect(html).toContain('id="cfg-mod-memory-system"');
+    for (const label of ['读写与学习', '仅读取', '仅会话历史', '保存并重启后生效']) expect(html).toContain(label);
+    const off = await renderConfig('memory', [{ ...memory, config: { longTermEnabled: false } }]);
+    expect(off).not.toContain('蒸馏扫描间隔（毫秒）');
+    expect(off).toMatch(/aria-pressed="true"[^>]*><strong[^>]*>仅会话历史/);
+    expect(html).toContain('id="cfg-mod-ext-persona-learn"');
+    expect(html).not.toContain('cfg-mod-ext-persona-evolve');
+    expect(html).not.toContain('配置分类');
+  });
+
+  it('distinguishes running mode from a saved change and keeps media independent of learning', async () => {
+    const memory: PluginItem = {
+      id: memorySystemId, name: memorySystemId, isCore: true, enabled: true, status: 'running',
+      schema: memorySystemSchema, config: { distillIntervalMs: 120_000 },
+    };
+    const media = { ...memory, id: mediaId, name: mediaId, schema: mediaSchema, config: {} };
+    const html = await renderConfig('memory', [memory, media], 'readonly');
+    expect(html).toContain('当前生效 <strong>仅读取');
+    expect(html).toContain('待重启 <strong>读写与学习');
+    expect(html).toContain('立即重启');
+    expect(html).toContain('data-config-dirty="false"');
+    expect(html).toContain('每 2 分钟');
+    expect(html).toMatch(/<details id="cfg-mod-media-runtime"[^>]*class="memory-related">/);
+    expect(html).not.toContain('学习暂停');
+    for (const field of Object.values(mediaSchema.fields)) expect(html).toContain(field.label);
+
+    const synced = await renderConfig('memory', [memory, { ...media, configHidden: true }], 'full');
+    expect(synced).not.toMatch(/立即重启|待重启|cfg-mod-media-runtime/);
+    const unknown = await renderConfig('memory', [memory]);
+    expect(unknown).not.toMatch(/立即重启|待重启/);
+    expect(unknown).toContain('状态未知');
+    expect(await renderConfig('ai', [memory, media], 'readonly')).not.toMatch(/cfg-mod-media-runtime|待重启|memory-settings/);
+  });
+
+  it('keeps structured model editors without the full-file editor', () => {
+    const page = readWeb('views/models/ModelsPage.tsx');
+    expect(page).not.toMatch(/ModelsConfigDialog|高级 JSON/);
+    for (const component of ['ProviderConfigPanel', 'ProviderModelDialog', 'TaskRoutingPanel', 'ModelCatalogPanel']) {
+      expect(page).toContain(`<${component}`);
+    }
+    expect(readWeb('views/models/api.ts')).not.toContain('/api/models/config');
+  });
+
+  it('guards independent editors and never replaces an edited source or model silently', () => {
+    const page = readWeb('views/models/ModelsPage.tsx');
+    expect(page).toContain('data-config-dirty={editor.sourceDirty || editor.savingSource}');
+    expect(page).toContain("tab === 'routing' && editor.rolesReady");
+    const hook = readWeb('views/models/useModelsEditor.ts');
+    for (const action of ['selectSource', 'startNewSource', 'discardDraft']) {
+      expect(hook).toMatch(new RegExp(`const ${action} = [^\\n]+\\n[^\\n]+!allowReplace\\(\\)`));
+    }
+    expect(hook).toContain('preserveDraft: sourceDirty && selectedSourceId !== sourceId');
+    for (const panel of ['models/ProviderModelDialog', 'models/TaskRoutingPanel', 'models/EmbeddingEnginePanel',
+      'models/ModelCatalogPanel', 'extensions/TtsView', 'SessionRulesPanel', 'SandboxPanel', 'SystemView']) {
+      expect(readWeb(`views/${panel}.tsx`), panel).toContain('data-config-dirty=');
+    }
+    const modelDialog = readWeb('views/models/ProviderModelDialog.tsx');
+    expect(modelDialog).toContain('if (!next) requestClose()');
+    expect(modelDialog).toContain('onClick={requestClose}');
+    expect(modelDialog).toContain('if (ok) onClose()');
+    expect(readWeb('views/models/TaskRoutingPanel.tsx')).toMatch(/await modelsApi\.patchTaskRoles\([^)]+\);\s+await onSaved\(saved\);\s+setChanges\(\{\}\)/);
+    expect(readWeb('views/models/EmbeddingEnginePanel.tsx')).toMatch(/await modelsApi\.saveRoles\([^)]+\);\s+await onSaved\(saved\);\s+setDirty\(false\)/);
+    expect(readWeb('views/SessionRulesPanel.tsx')).toContain('if (next === scopeMode || !allowReplace()) return');
+    expect(readWeb('views/SandboxPanel.tsx')).toMatch(/if \(res.activationFailed\) throw[\s\S]*?setDirty\(false\)/);
   });
 
   it('enforces the memory distillation interval in all Studio drafts', () => {
@@ -234,9 +291,9 @@ describe('L3 config center', () => {
     expect(validatePluginConfigDraft(schema, { secret: 'new-secret' })).toBeNull();
   });
 
-  it('generation-guards plugin reads/saves and raw JSON saves', () => {
+  it('generation-guards plugin reads/saves and visual system settings reads', () => {
     const pluginsView = readWeb('views/PluginsView.tsx');
-    const configs = readWeb('views/ConfigsAndLogsView.tsx');
+    const configCenter = readWeb('views/ConfigCenterView.tsx');
 
     expect(pluginsView).toContain('const configRequest = React.useRef(0)');
     expect(pluginsView).toContain('const request = ++configRequest.current');
@@ -252,29 +309,13 @@ describe('L3 config center', () => {
     );
     expect(pluginsView).toContain('if (request === configRequest.current) setSavingConfig(false)');
 
-    expect(configs).toContain('validateConfigShape');
-    expect(configs).toContain('const configValidationError = React.useMemo');
-    expect(configs).toContain('&& !configValidationError');
-    expect(configs).toContain('const saveSeqRef = React.useRef(0)');
-    expect(configs).toContain("const editorTextRef = React.useRef('')");
-    expect(configs).toContain('const request = ++saveSeqRef.current');
-    expect(configs).toContain('contentSeqRef.current === contentSeq');
-    expect(configs).toContain('editorTextRef.current === expectedText');
-    expect(configs).toContain('if (!isCurrent(submittedText)) return');
-    expect(configs).toContain('if (!isCurrent(nextText)) return');
-    expect(configs).toContain('if (request === saveSeqRef.current) setSaving(false)');
-
-    const saveStart = configs.indexOf('const saveConfig = async () => {');
-    const saveEnd = configs.indexOf('const handleVisualChange', saveStart);
-    const saveBlock = configs.slice(saveStart, saveEnd);
-    expect(saveBlock.indexOf('if (configValidationError)')).toBeLessThan(
-      saveBlock.indexOf('await savePluginConfig<PluginConfigResponse>'),
-    );
-    expect(saveBlock.indexOf('if (!isCurrent(submittedText)) return')).toBeLessThan(
-      saveBlock.indexOf('setEditorText(nextText)'),
-    );
-    expect(saveBlock.indexOf('if (!isCurrent(nextText)) return')).toBeLessThan(
-      saveBlock.indexOf('showToast(`「${pluginItem.label}」${effect}`'),
-    );
+    expect(configCenter).toContain('const seq = ++loadSeqRef.current');
+    expect(configCenter).toContain('if (seq !== loadSeqRef.current) return');
+    expect(configCenter).toContain('!configLoading && !configLoadError && dirty && !saving');
+    expect(configCenter).toContain('if (configLoading || configLoadError || !dirty) throw');
+    expect(configCenter).toContain('disabled={!canSaveConfig}');
+    expect(configCenter).toContain('data-config-dirty={anyDirty}');
+    expect(configCenter).not.toContain('beforeunload');
+    expect(readWeb('App.tsx')).toMatch(/if \(!document\.querySelector\('\[data-config-dirty="true"\]'\)\) return;\s*e\.preventDefault\(\)/);
   });
 });

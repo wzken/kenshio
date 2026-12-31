@@ -1,3 +1,4 @@
+import { definePlugin } from '#kenshio/sdk';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -21,7 +22,7 @@ import {
   type AuditEntry,
 } from './defs.ts';
 import { createParamBuilder } from './params.ts';
-import { checkPermission, createBotRoleResolver, resolveCallerRole } from './permissions.ts';
+import { checkPermission, createBotRoleResolver, resolveCallerRole, roleOf } from './permissions.ts';
 import {
   checkMessageOwnership,
   isForwardSourceTrusted,
@@ -33,8 +34,7 @@ import {
   verifyResultBinding,
 } from './target.ts';
 
-export const name = 'ext-qq-actions';
-export const inject = { required: ['pipeline', 'auth'], optional: ['storage', 'approval'] };
+export const { name, inject, apply, packageId } = definePlugin('ext-qq-actions', { required: ['pipeline', 'auth'], optional: ['storage', 'approval'] }, setup);
 
 export const schema: PluginConfigSchema = {
   title: 'OneBot QQ 互动与群管动作',
@@ -52,7 +52,23 @@ export const schema: PluginConfigSchema = {
   },
 };
 
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+/** Never infer a QQ account from another protocol, a stale scope or the first online adapter. */
+function actionRoute(ctx: Context, event: UnifiedMessageEvent) {
+  const id = event.platform;
+  const instance = /^onebot-([a-z][a-z0-9_]{0,23})$/.exec(id)?.[1];
+  if (!instance && !['onebot', 'milky', 'qq'].includes(id)) return;
+  const network = instance ? `qq-${instance}` : 'qq';
+  const adapter = ctx.get('platform')?.listAdapters().find((item) => item.id === id && item.network === network);
+  if (!adapter || (event.scopeKey && parseScopeKey(event.scopeKey)?.network !== network)) return;
+  if (instance) {
+    const session = parseScopeKey(event.sessionId);
+    if (!session || session.network !== network || session.chatType !== event.chatType
+      || session.targetId !== (event.chatType === 'group' ? event.groupId : event.senderId)) return;
+  } else if (!/^(?:qq:)?(?:group|private):/.test(event.sessionId)) return;
+  return adapter;
+}
+
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const dataDir = typeof config.__dataDir === 'string' ? config.__dataDir : ctx.get('storage')?.dataDir ?? 'data';
   const storeDir = typeof config.__dataDir === 'string'
     ? path.join(config.__dataDir, 'plugin-data', name)
@@ -66,7 +82,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     // 缺失按 false（schema 默认也是 false）：跨群只在 Bot 管理员 + 显式开启时生效
     allowCrossGroup: config.allowCrossGroup === true,
   };
-  const { botRoleIn, memberRoleIn } = createBotRoleResolver(ctx);
+  const roles = new Map<string, ReturnType<typeof createBotRoleResolver>>();
   const resets: Array<() => void> = [];
   const buildParams = createParamBuilder(ctx, (reset) => resets.push(reset), { dataDir });
   const flow = createApprovalFlow(ctx, { storeDir, ttlMs });
@@ -96,6 +112,20 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         const action = String(args?.action ?? '');
         if (!allowed.has(action)) return `动作 ${action} 不属于 ${pack} 能力包。`;
         if (signal.aborted) throw new Error('操作已取消');
+        if (!event) return '拒绝执行：缺少当前群或私聊会话，无法确定 QQ 适配器。';
+        const adapter = actionRoute(ctx, event);
+        if (!adapter) return '拒绝执行：当前会话没有匹配的 QQ 适配器。';
+        const adapterId = adapter.id;
+        // Pending approvals and audits are legacy-account facilities, not shared authority.
+        if (adapter.network !== 'qq' && (HIGH_RISK.has(action) || roleOf(action) !== 'none')) {
+          return '拒绝执行：附加 QQ 实例暂不开放管理及审批动作。';
+        }
+        let resolver = roles.get(adapterId);
+        if (!resolver) {
+          resolver = createBotRoleResolver(ctx, adapterId);
+          roles.set(adapterId, resolver);
+        }
+        const { botRoleIn, memberRoleIn } = resolver;
         // 入参里的目标会话必须和当前会话绑定，权限校验不能只看 event.groupId
         const target = resolveTarget(args ?? {});
         const verdict = await checkPermission({
@@ -110,10 +140,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         });
         if (!verdict.ok) return verdict.reason ?? `权限不足：${action}`;
         const platform = ctx.get('platform');
-        const network = event?.sessionId.startsWith('qq:') ? 'qq' : event?.platform === 'webchat' ? 'web' : 'qq';
-        const adapterId = platform?.listAdapters().find((item) => item.id === event?.platform)?.id
-          ?? platform?.listAdapters().find((item) => item.network === network)?.id
-          ?? 'onebot';
         const caller = resolveCallerRole(ctx, event);
         // Bot 管理员 + allowCrossGroup 才允许触碰别的群的 message_id；其余一律要求本会话。
         const allowCrossSession = caller === 'bot_admin' && perms.allowCrossGroup === true;
@@ -151,7 +177,6 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         }
         const params = await buildParams(action, args ?? {}, event);
         if (HIGH_RISK.has(action)) {
-          if (!event) return '拒绝执行：无法验证请求者身份。';
           const requester = { ...event };
           return flow.request(action, params, event, {
             allowCrossSession,
@@ -185,7 +210,7 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
         if ((action === 'send_group_msg' || action === 'send_private_msg') && !platformResultFailed(result)) {
           const echoed = platform ? await readDiceRpsResult(platform, adapterId, result, args ?? {}) : undefined;
           if (echoed) text = `${text}\n${echoed}`;
-          await writeCrossSessionOrigin(ctx, { action, args: args ?? {}, event, adapterId });
+          await writeCrossSessionOrigin(ctx, { action, args: args ?? {}, event, adapterId, network: adapter.network });
         }
         return text;
       },
@@ -202,22 +227,23 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     parameters: { type: 'object', properties: { input: { type: 'string' } } },
     async execute(args: Record<string, unknown>, { event }: { event?: UnifiedMessageEvent }) {
       if (!event || event.synthetic || !ctx.auth.isAdmin(event)) return '拒绝执行：仅限真人 Bot 管理员通过聊天指令确认。';
+      if (actionRoute(ctx, event)?.network !== 'qq') return '拒绝执行：当前会话无权操作默认 QQ 实例的审批和审计。';
       const [rawSub = '', arg1 = ''] = String(args?.input ?? args?._raw ?? '').trim().split(/\s+/);
       const sub = rawSub.toLowerCase();
       const id = arg1.trim();
 
       if (sub === 'confirm') {
         const op = flow.get(id, ctx.auth.isAdmin(event), event.sessionId);
-        if (!op) return `待审批操作 ${id || '(空)'} 不存在或已过期。`;
+        if (!op || op.adapterId !== event.platform) return `待审批操作 ${id || '(空)'} 不存在或已过期。`;
         return (await flow.confirm(op, event.senderId, () => ctx.get('auth')?.isAdmin(event) === true)).message;
       }
       if (sub === 'cancel') {
         const op = flow.get(id, ctx.auth.isAdmin(event), event.sessionId);
-        if (!op) return `未找到待审批操作：${id || '(空)'}`;
+        if (!op || op.adapterId !== event.platform) return `未找到待审批操作：${id || '(空)'}`;
         return flow.cancel(op, event.senderId).message;
       }
       if (sub === 'pending') {
-        const ops = flow.list();
+        const ops = flow.list().filter((op) => op.adapterId === event.platform);
         if (ops.length === 0) return '当前无待审批的 QQ 高危操作。';
         return ops
           .map((o) => `${o.id} | ${o.action} | ${JSON.stringify(o.params)} | 剩余${Math.max(1, Math.ceil((o.expiresAt - Date.now()) / 1000))}s`)
@@ -398,6 +424,7 @@ function targetScopeOf(
   action: string,
   args: Record<string, unknown>,
   event: UnifiedMessageEvent | undefined,
+  network: string,
 ): ScopeKey | undefined {
   const explicitGroup = typeof args.group_id === 'string' || typeof args.group_id === 'number'
     ? String(args.group_id)
@@ -409,8 +436,8 @@ function targetScopeOf(
     : event?.chatType === 'private'
       ? event.senderId
       : undefined;
-  if (action === 'send_group_msg' && explicitGroup) return `qq:group:${explicitGroup}`;
-  if (action === 'send_private_msg' && explicitUser) return `qq:private:${explicitUser}`;
+  if (action === 'send_group_msg' && explicitGroup) return `${network}:group:${explicitGroup}`;
+  if (action === 'send_private_msg' && explicitUser) return `${network}:private:${explicitUser}`;
   return undefined;
 }
 
@@ -421,13 +448,14 @@ async function writeCrossSessionOrigin(
     args: Record<string, unknown>;
     event?: UnifiedMessageEvent;
     adapterId: string;
+    network: string;
   },
 ): Promise<void> {
   const { action, args, event, adapterId } = input;
   if (!event) return;
-  const targetScope = targetScopeOf(action, args, event);
+  const targetScope = targetScopeOf(action, args, event, input.network);
   const originTarget = event.chatType === 'group' ? event.groupId : event.senderId;
-  const originScope = event.scopeKey ?? `qq:${event.chatType}:${originTarget}`;
+  const originScope = event.scopeKey ?? `${input.network}:${event.chatType}:${originTarget}`;
   if (!targetScope || targetScope === originScope) return;
   const scope = parseScopeKey(targetScope);
   if (!scope) return;

@@ -1,0 +1,97 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+import { changeQuery, initialQuery, pageOptions } from '../../web/src/views/cognitive/MemoryQuery.ts';
+
+vi.mock('react-force-graph-2d', () => ({ default: () => null }));
+const spaceView = '../../web/src/views/cognitive/SpaceLens.tsx';
+const workbench = '../../web/src/views/cognitive/MemoryWorkbench.tsx';
+const reviews = '../../web/src/views/cognitive/MemoryReviews.tsx';
+const scopeKey = 'web:private:room:42';
+const node = { id: 'a', atomId: 'a', label: '截短', kind: 'claim', scopeKey, visibility: 'private', seq: 34, createdAt: 10, isActive: true };
+const evidence = { atom: { ...node, content: '完整记忆原文' }, evidence: [{ linkId: '1', content: '直接来源原话', atomId: 'b', relation: 'DERIVED_FROM' }], supersedes: [] };
+async function detail(patch: Record<string, unknown> = {}) {
+  const { MemoryDetail } = await import(workbench);
+  return renderToStaticMarkup(createElement(MemoryDetail, { node, scopeKey, selectedId: node.id, evidence, onJump: vi.fn(),
+    onArchive: vi.fn(), onCorrect: vi.fn(), ...patch }));
+}
+async function overview(managementAvailable: boolean, distillAvailable: boolean, key = scopeKey, focusAtomId?: string, manual = true) {
+  const { SpaceLens } = await import(spaceView);
+  return renderToStaticMarkup(createElement(SpaceLens, {
+    theme: 'light', managementAvailable, distillAvailable, focusAtomId,
+    scope: { scopeKey: key, manual, setScopeKey: vi.fn(), setManual: vi.fn(), loading: false, error: '', reload: vi.fn(), scopes: [] },
+  }));
+}
+
+describe('记忆工作台', () => {
+  it('只按浏览器本地日期查询，包含结束日而不包含次日', () => {
+    const query = { ...initialQuery, start: '2025-03-09', end: '2025-03-09', q: '  偏好  ' };
+    expect(pageOptions(query)).toEqual({ page: 1, pageSize: 20, sort: 'newest', status: 'active', kind: 'claim', q: '偏好',
+      from: new Date(2025, 2, 9).getTime(), to: new Date(2025, 2, 10).getTime() });
+    expect(pageOptions({ ...query, start: '2025-03-10' })).toBeNull();
+    expect(pageOptions({ ...query, start: 'invalid' })).toBeNull();
+  });
+
+  it('切换分类重置页码并清除仅事实可用的条件，翻页保留搜索、状态和排序', () => {
+    const filtered = changeQuery(initialQuery, { access: 'accessed', category: 'episode', sourceTrust: 'admin_explicit', q: '记忆', status: 'inactive', sort: 'oldest' });
+    const next = changeQuery(filtered, { page: 3 });
+    expect(next).toEqual({ ...filtered, page: 3 });
+    const messages = changeQuery(next, { kind: 'utterance' });
+    expect(messages).toEqual({ ...initialQuery, kind: 'utterance', q: '记忆', status: 'inactive', sort: 'oldest' });
+    expect(changeQuery(messages, { access: 'unaccessed' }).kind).toBe('claim');
+  });
+
+  it('默认展示可搜索的共享清单，外部聚焦直接进入星图', async () => {
+    const html = await overview(true, true);
+    for (const label of [scopeKey, '不含独立人格记忆', '记忆清单', '搜索记忆', '创建开始日期', '排序方式', '记忆审核', '录入记忆', '整理记忆']) expect(html).toContain(label);
+    expect(html).not.toContain('space-canvas');
+    expect(await overview(true, true, scopeKey, node.id)).toContain('space-canvas');
+  });
+
+  it('空或非法空间不挂载查询或审核；缺失管理或学习能力不显示新增入口', async () => {
+    for (const key of ['', 'unknown', 'persona:other']) expect(await overview(true, true, key)).not.toMatch(/搜索记忆|记忆审核|录入记忆/);
+    expect(await overview(false, true)).not.toMatch(/记忆审核|录入记忆|整理记忆/);
+    const readonly = await overview(true, false);
+    expect(readonly).toContain('记忆审核');
+    expect(readonly).not.toMatch(/录入记忆|整理记忆/);
+  });
+
+  it('无会话时可手填或刷新，不展示未授权统计；有效空间可按需展开筛选', async () => {
+    const empty = await overview(true, true, '', undefined, false);
+    expect(empty).toContain('手填空间标识');
+    expect(empty).toContain('刷新空间列表');
+    expect(empty).not.toMatch(/生效事实|待审队列|记忆视图/);
+    const list = await overview(true, true);
+    expect(list).toContain('共享分区概况');
+    expect(list).toContain('更多筛选');
+    expect(list).not.toContain('审核人格 ID');
+  });
+
+  it('仅进入审核后展示独立分区选择；初次读取不假定队列为空', async () => {
+    const { MemoryReviews } = await import(reviews);
+    const props = { scopeKey, writable: false, onApproved: vi.fn() };
+    expect(renderToStaticMarkup(createElement(MemoryReviews, { ...props, active: false }))).toBe('');
+    const queue = renderToStaticMarkup(createElement(MemoryReviews, { ...props, active: true }));
+    expect(queue).toContain('审核人格 ID');
+    expect(queue).toContain('正在读取审核队列');
+    expect(queue).not.toMatch(/暂无待审核|确认批准|确认驳回/);
+  });
+
+  it('详情只显示匹配当前选择的原文与证据，且可以飞跃星图', async () => {
+    expect(await detail()).toMatch(/完整记忆原文.*直接来源原话.*星图定位.*修正.*归档/s);
+    for (const patch of [{ scopeKey: 'qq:group:2' }, { selectedId: 'b' }, { evidence: { ...evidence, atom: { ...evidence.atom, id: 'b' } } },
+      { evidence: { ...evidence, atom: { ...evidence.atom, scopeKey: 'qq:group:2' } } },
+      { evidence: { ...evidence, atom: { ...evidence.atom, scopeKey: undefined } } }]) {
+      expect(await detail(patch)).not.toMatch(/完整记忆原文|直接来源原话|修正|归档/);
+    }
+  });
+
+  it('已失效、到期、原话、无管理权限均不得提供修正或归档', async () => {
+    for (const patch of [{ node: { ...node, expiresAt: 1 } }, { node: { ...node, isActive: false } }, { node: { ...node, kind: 'utterance' } }, { onCorrect: undefined, onArchive: undefined }]) {
+      expect(await detail(patch)).not.toMatch(/修正|归档/);
+    }
+    const readonly = await detail({ onCorrect: undefined });
+    expect(readonly).not.toContain('修正');
+    expect(readonly).toContain('归档');
+  });
+});

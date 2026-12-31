@@ -1,4 +1,5 @@
 import type { ToolResultDecision } from '#kenshio/sdk';
+import { guarded } from './abort.ts';
 import { SERVICE_LABELS, isServiceId, type ServiceId } from './budget.ts';
 import type { BudgetGuard, ServiceAvailability } from './budget.ts';
 import type { CallLedger } from './ledger.ts';
@@ -122,6 +123,7 @@ interface AttemptRequest {
   tool: string;
   query: string;
   signal?: AbortSignal;
+  privateCall?: boolean;
 }
 
 interface AttemptResult<T> {
@@ -223,10 +225,12 @@ export class SearchRouter {
   private async tryServices<T>(
     services: ServiceId[],
     request: AttemptRequest,
-    invoke: (service: ServiceId) => Promise<AttemptResult<T>>,
+    invoke: (service: ServiceId, signal: AbortSignal) => Promise<AttemptResult<T>>,
   ): Promise<AttemptOutcome<T>> {
     const { budget, ledger, log } = this.opts;
-    const { tool, query, signal } = request;
+    const { tool, signal } = request;
+    const sensitive = tool === 'deep_research' || request.privateCall;
+    const query = sensitive ? '（内容隐藏）' : request.query;
     const attempts: SearchAttempt[] = [];
     for (const service of services) {
       if (signal?.aborted) throw new RouterError('已取消', attempts, '');
@@ -238,22 +242,24 @@ export class SearchRouter {
       const started = Date.now();
       budget.hold(service);
       try {
-        const { value, results, firstTitle, firstUrl } = await invoke(service);
+        const timeout = AbortSignal.timeout(Math.floor(this.opts.timeoutMs));
+        const attemptSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+        const { value, results, firstTitle, firstUrl } = await guarded(attemptSignal, () => invoke(service, attemptSignal));
         const status = results > 0 ? 'ok' : 'empty';
         attempts.push({ service, status });
         ledger.record({
           tool, service, status, query, ms: Date.now() - started, results,
           cost: status === 'ok' ? budget.unitCost(service) : 0,
-          firstTitle, firstUrl, attempts,
+          ...(sensitive ? {} : { firstTitle, firstUrl }), attempts,
         });
         if (status === 'ok') {
           budget.recordSuccess(service);
           return { ok: true, value, via: service, attempts };
         }
       } catch (err) {
-        const aborted = signal?.aborted === true || (err instanceof Error && err.name === 'AbortError');
+        const aborted = signal?.aborted === true || (err instanceof Error && ['AbortError', 'TimeoutError'].includes(err.name));
         const status = aborted ? 'timeout' : 'error';
-        const error = err instanceof Error ? err.message : String(err);
+        const error = sensitive ? '请求未完成' : err instanceof Error ? err.message : String(err);
         attempts.push({ service, status, message: error });
         ledger.record({ tool, service, status, query, ms: Date.now() - started, cost: 0, error, attempts });
         if (!aborted) budget.recordFailure(service);
@@ -272,15 +278,21 @@ export class SearchRouter {
     count?: number;
     needContent?: boolean;
     oriQuestion?: string;
+    preferUnused?: ReadonlySet<ServiceId>;
+    unusedOnly?: boolean;
+    privateCall?: boolean;
     signal?: AbortSignal;
   }): Promise<SearchOutcome> {
     const query = String(input.query ?? '').trim();
     if (!query) throw new RouterError('搜索关键词为空', [], '给我一个关键词再试。');
     const lane = input.lane ?? classifyLane(query);
     const count = Math.max(1, Math.min(20, Number(input.count) || this.opts.count));
-    const outcome = await this.tryServices(this.order(lane), { tool: input.tool, query, signal: input.signal }, async (service) => {
+    const order = this.order(lane);
+    const services = order.filter((id) => !input.preferUnused?.has(id));
+    if (!input.unusedOnly) services.push(...order.filter((id) => input.preferUnused?.has(id)));
+    const outcome = await this.tryServices(services, { tool: input.tool, query, signal: input.signal, privateCall: input.privateCall }, async (service, signal) => {
       const hits = await searchWithService({
-        ...this.makeServiceOptions(service, input.signal),
+        ...this.makeServiceOptions(service, signal),
         query,
         count,
         needContent: input.needContent ?? this.opts.needContent,
@@ -306,9 +318,9 @@ export class SearchRouter {
     throw new RouterError(message, attempts, this.failoverAdvice(input.tool, attempts.map((item) => item.service)));
   }
 
-  async fetchPage(url: string, opts: { tool?: string; signal?: AbortSignal } = {}): Promise<{ title: string; content: string; via: ServiceId }> {
-    const outcome = await this.tryServices(this.order('fetch'), { tool: opts.tool ?? 'web_fetch', query: url, signal: opts.signal }, async (service) => {
-      const page = await fetchWithService({ ...this.makeServiceOptions(service, opts.signal), url });
+  async fetchPage(url: string, opts: { tool?: string; signal?: AbortSignal; privateCall?: boolean } = {}): Promise<{ title: string; content: string; via: ServiceId }> {
+    const outcome = await this.tryServices(this.order('fetch'), { tool: opts.tool ?? 'web_fetch', query: url, signal: opts.signal, privateCall: opts.privateCall }, async (service, signal) => {
+      const page = await fetchWithService({ ...this.makeServiceOptions(service, signal), url });
       return { value: page, results: 1, firstTitle: page.title, firstUrl: url };
     });
     if (outcome.ok) return { ...outcome.value, via: outcome.via };
@@ -317,13 +329,13 @@ export class SearchRouter {
     throw new RouterError(`网页抓取失败${reason ? `（${reason}）` : ''}`, attempts, this.failoverAdvice('web_fetch', attempts.map((item) => item.service)));
   }
 
-  async searchImages(input: { query: string; count?: number; signal?: AbortSignal }): Promise<ImageSearchOutcome> {
+  async searchImages(input: { query: string; count?: number; signal?: AbortSignal; privateCall?: boolean }): Promise<ImageSearchOutcome> {
     const query = String(input.query ?? '').trim();
     if (!query) throw new RouterError('搜图关键词为空', [], '给我一个关键词再试。');
     const count = Math.max(1, Math.min(3, Math.floor(Number(input.count) || 1)));
     const services = this.order('general').filter((id) => IMAGE_SERVICES.includes(id));
-    const outcome = await this.tryServices(services, { tool: 'image_search', query, signal: input.signal }, async (service) => {
-      const candidates = await searchImagesWithService({ ...this.makeServiceOptions(service, input.signal), query, count });
+    const outcome = await this.tryServices(services, { tool: 'image_search', query, signal: input.signal, privateCall: input.privateCall }, async (service, signal) => {
+      const candidates = await searchImagesWithService({ ...this.makeServiceOptions(service, signal), query, count });
       return { value: candidates, results: candidates.length, firstUrl: candidates[0]?.url };
     });
     const { attempts } = outcome;

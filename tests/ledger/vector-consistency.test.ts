@@ -31,10 +31,8 @@ describe('VEC-CONSISTENCY: 编码/维度/降级', () => {
     return db;
   }
 
-  it('VEC-CONSISTENCY: 即使传入 type=int8，在线热/冷表也建为 float32', () => {
-    const db = openLedgerDb();
-    cleanups.push(() => db.close());
-    ensureVectorIndex({ db, dimension: DIM, type: 'int8' });
+  it('VEC-CONSISTENCY: 在线热/冷表只建为 float32', () => {
+    const db = setup();
     for (const table of ['vec_atoms_hot', 'vec_atoms_cold']) {
       const ddl = db.prepare("SELECT sql FROM sqlite_master WHERE name = ?").pluck().get(table) as string;
       expect(ddl).toContain(`float[${DIM}]`);

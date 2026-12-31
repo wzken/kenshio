@@ -1,4 +1,4 @@
-import type { ApiError } from './utils';
+import type { ApiError } from './utils.ts';
 
 const STATUS_COPY: Record<number, string> = {
   400: '请求参数有误，请检查后重试。',

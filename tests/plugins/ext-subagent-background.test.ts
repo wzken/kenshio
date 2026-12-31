@@ -16,6 +16,7 @@ import { createFakeLlm } from '../engine/live-harness.ts';
 
 type Route = (req: WebuiRequest, res: WebuiResponse) => unknown;
 interface BackgroundRecord {
+  delivery?: string; parentJobId?: string;
   jobId: string; label: string; ownerSessionId: string; ownerScopeKey: string;
   status: string; progress?: string; turnsUsed: number; deliverablesCount: number;
   resultPreview?: string; error?: string;
@@ -128,6 +129,82 @@ async function setup(options: {
 }
 
 describe('ext-subagent background delegation', () => {
+  it('starts two workers in parallel, steers one and collects results without duplicating a chat reply', async () => {
+    const gate = deferred<ChatResult>();
+    const env = await setup({ chat: req => req.messages.length === 1 ? gate.promise : { text: '收到补充' } });
+    await env.addAgent();
+    const parent = event({ text: '并行启动子代理' });
+    const invoke = async (name: string, args: Record<string, unknown>, from = parent) =>
+      JSON.parse(String(await env.ctx.pipeline.invokeTool(name, args, from)));
+    const selected = env.ctx.pipeline.selectTools(parent, { decidedBy: {} }, false);
+    expect(selected.tools.map(t => t.name)).toEqual(expect.arrayContaining(['spawn_agent','list_agents','wait_agent','send_input','resume_agent','close_agent']));
+    expect(await invoke('list_agents', {})).toMatchObject({ agents: ['helper'], jobs: [] });
+    const { jobs } = await invoke('spawn_agent', { tasks: ['资料', '复核'].map(task => ({ task, agentId: 'helper' })) });
+    const jobIds = jobs.map((j: { jobId: string }) => j.jobId);
+    expect(new Set(jobIds).size).toBe(2);
+    await vi.waitFor(() => expect(env.calls).toHaveLength(2));
+    expect(await invoke('wait_agent', { jobIds, timeoutMs: 0 })).toMatchObject({ pending: true });
+    expect(await invoke('send_input', { jobId: jobIds[0], message: '侧重中文资料' })).toEqual({ accepted: true });
+    for (const wrong of [event({ senderId: 'bob' }), event({ threadId: 'other' }), event({ platform: 'other' })]) {
+      expect((await invoke('list_agents', {}, wrong)).jobs).toEqual([]);
+      await expect(invoke('wait_agent', { jobIds }, wrong)).rejects.toThrow();
+    }
+    const waiting = invoke('wait_agent', { jobIds, timeoutMs: 2000 });
+    gate.resolve({ text: '第一稿' });
+    expect(await waiting).toMatchObject({ pending: false, jobs: [
+      { status: 'completed', result: '收到补充', delivery: 'collect' }, { status: 'completed', result: '第一稿' },
+    ] });
+    expect(env.calls.at(-1)?.messages.at(-1)).toEqual({ role: 'user', content: '侧重中文资料' });
+    expect(env.effects).toHaveLength(0);
+    const resumed = await invoke('resume_agent', { jobId: jobIds[0], message: '继续总结', push: true });
+    expect(resumed.jobId).not.toBe(jobIds[0]);
+    await vi.waitFor(async () => expect((await env.records()).items.find(r => r.jobId === resumed.jobId))
+      .toMatchObject({ parentJobId: jobIds[0], delivery: 'delivered', status: 'completed' }));
+    expect(env.calls.at(-1)?.tools).toBeUndefined();
+    expect(JSON.stringify(env.calls.at(-1)?.messages)).toContain('收到补充');
+    expect(env.effects).toHaveLength(1);
+  });
+
+  it('continues only the initiator’s interrupted checkpoint without replaying side effects', async () => {
+    const prior = { jobId: 'prior', agentId: 'helper', agentName: '助手', label: '原任务', taskPreview: '操作已交接',
+      ownerSessionId: 'group:100', ownerScopeKey: 'qq:group:100', ownerAdapterId: 'onebot', requestedBy: 'alice',
+      startedAt: 1, status: 'running', turnsUsed: 1, toolLog: [{ name: 'send', ok: true, output: 'private tool output' }] };
+    const env = await setup({ seed: [prior] });
+    await env.addAgent({ allowedTools: ['send'] });
+    const args = { jobId: 'prior', message: '只解释当前状态' };
+    await expect(env.ctx.pipeline.invokeTool('resume_agent', args, event({ senderId: 'bob' }))).rejects.toThrow();
+    expect(env.calls).toHaveLength(0);
+    const next = JSON.parse(String(await env.ctx.pipeline.invokeTool('resume_agent', args, event())));
+    await vi.waitFor(() => expect(env.calls).toHaveLength(1));
+    expect(env.calls[0]?.tools).toBeUndefined();
+    const prompt = JSON.stringify(env.calls[0]?.messages);
+    expect(prompt).toContain('interrupted');
+    expect(prompt).not.toContain('private tool output');
+    expect((await env.records()).items.find(row => row.jobId === next.jobId)?.parentJobId).toBe('prior');
+    expect(env.effects).toHaveLength(0);
+  });
+
+  it('reports an uncertain receipt separately from successful work and never sends twice', async () => {
+    const env = await setup();
+    await env.addAgent();
+    const send = vi.spyOn(env.ctx.platform, 'deliver').mockImplementation(async req => ({ ok: false, deliveryUnknown: true,
+      adapterId: 'onebot', endpoint: 'onebot:group:100', scopeKey: req.scopeKey, degraded: [], latencyMs: 1 }));
+    await env.start();
+    await vi.waitFor(async () => expect((await env.records()).items[0]).toMatchObject({ status: 'completed', delivery: 'unknown' }));
+    expect(send).toHaveBeenCalledOnce();
+  });
+
+  it('prevents recursive workers and wakes a pending waiter on explicit cancellation', async () => {
+    const env = await setup({ chat: pendingChat });
+    await env.addAgent({ allowedTools: ['spawn_agent', 'send_input', 'wait_agent', 'resume_agent', 'close_agent', 'list_agents'] });
+    const id = await env.start();
+    await vi.waitFor(() => expect(env.calls).toHaveLength(1));
+    expect(env.calls[0]?.tools).toBeUndefined();
+    const waiting = env.ctx.pipeline.invokeTool('wait_agent', { jobIds: [id] }, event());
+    expect(String(await env.ctx.pipeline.invokeTool('close_agent', { jobId: id }, event()))).toContain('"cancelled":true');
+    expect(JSON.parse(String(await waiting))).toMatchObject({ pending: false, jobs: [{ status: 'cancelled' }] });
+    expect(env.effects).toHaveLength(0);
+  });
   it('loads through the native cache-busted entry URL used by the plugin manager', () => {
     const entry = new URL('../../plugins/ext-subagent/index.ts?test=cache-bust', import.meta.url);
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', 'await import(process.argv[1])', entry.href], { encoding: 'utf8' });

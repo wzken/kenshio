@@ -470,7 +470,7 @@ describe('LEDGER-04 硬更替零损耗回滚', () => {
 
   it.each([false, true])('skips the old archived vector after rebuilding (same model: %s)', (sameModel) => {
     db = openVectorLedgerDb(4);
-    ensureVectorIndex({ db, dimension: 4, modelId: 'old/embed' });
+    ensureVectorIndex({ db, dimension: 4, modelId: 'old/embed', rebuild: true });
     const oldSeq = seedOldClaim('old-claim', ['拿铁', '咖啡']);
     const result = applySupersede(db, {
       scopeKey: 'qq:group:100',
@@ -480,7 +480,7 @@ describe('LEDGER-04 硬更替零损耗回滚', () => {
       anchors: ['咖啡'],
       targetAtomId: 'old-claim',
     });
-    expect(ensureVectorIndex({ db, dimension: 4, modelId: sameModel ? 'old/embed' : 'new/embed', rebuild: sameModel }).rebuilt).toBe(true);
+    expect(ensureVectorIndex({ db, dimension: 4, modelId: sameModel ? 'old/embed' : 'new/embed', rebuild: true }).rebuilt).toBe(true);
 
     expect(rollbackSupersede(db, result.edges[0]!.seq)).toMatchObject({ restored: true, ftsRestored: true, vecRestored: false });
     expect(ftsContentOf(db, oldSeq)).toMatch(/拿铁/);

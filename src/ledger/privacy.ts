@@ -62,8 +62,7 @@ export function createPrivacyWall(
   options?: { memberAliasTtlMs?: number },
 ): PrivacyWall {
   const defaultTtl = normalizeTtl(options?.memberAliasTtlMs, MEMBER_ALIAS_TTL_MS);
-  // `member_aliases` 由 schema 迁移创建；缓存存在性后不再每次 clause 都查 sqlite_master。
-  // 若建墙时表尚未建立，保留一次惰性重试，避免测试/迁移顺序导致永久失效。
+  // 会话账本在存储服务之后装配；表尚未创建时不授予任何跨会话读取权限。
   let aliasesReady = tableExists(db, 'member_aliases');
   let ttlStatement: Statement | undefined;
   let noTtlStatement: Statement | undefined;

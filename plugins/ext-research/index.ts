@@ -1,19 +1,19 @@
+import { definePlugin } from '#kenshio/sdk';
 import { configureSystemProxy, pluginLogger, systemProxyFetch, type Context } from '#kenshio/sdk';
 import { BudgetGuard } from './budget.ts';
 import { normalizeSettings, schema } from './config.ts';
 import { CallLedger } from './ledger.ts';
 import { SearchRouter, buildFailoverFeedback } from './router.ts';
-import { registerResearchTools } from './tools.ts';
+import { createResearchRunner, registerResearchTools } from './tools.ts';
 import { registerResearchWebui } from './routes.ts';
 
-export const name = 'ext-research';
-export const inject = { required: ['pipeline', 'storage'], optional: ['webui', 'llm'] };
+export const { name, inject, apply, packageId } = definePlugin('ext-research', { required: ['pipeline', 'storage'], optional: ['webui', 'llm'] }, setup);
 export { schema };
 
 const GUIDE_TOOL_NAMES = new Set(['web_search', 'deep_research']);
 
 /** 联网研究：多引擎搜索 + 自动换家 + 用量/预算 + 扩展页面。 */
-export function apply(ctx: Context, config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const settings = normalizeSettings(config);
   if (typeof config.httpProxy === 'string') configureSystemProxy(settings);
   const runtimeSettings: typeof settings = settings.fetchImpl
@@ -56,9 +56,11 @@ export function apply(ctx: Context, config: Record<string, unknown> = {}): void 
     log: (message) => log.warn(message),
   });
 
-  registerResearchTools(ctx, { ctx, router, settings: runtimeSettings, dataDir: storage.dataDir, log });
+  const research = createResearchRunner(ctx, router, runtimeSettings);
+  registerResearchTools(ctx, { ctx, research, router, settings: runtimeSettings, dataDir: storage.dataDir, log });
   registerResearchWebui(ctx, {
     pluginName: name,
+    research,
     settings: runtimeSettings,
     router,
     ledger,

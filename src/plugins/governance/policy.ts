@@ -25,10 +25,15 @@ function today(now = Date.now()): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+/** Match a transport family only for platform policy, never for admin identity. */
+export function isBotPlatform(id: string, family: 'onebot' | 'telegram'): boolean {
+  return id === family || (id.startsWith(`${family}-`) && /^[a-z][a-z0-9_]{0,23}$/.test(id.slice(family.length + 1)));
+}
+
 /** Telegram Bot API 无好友关系；OneBot 私聊根据 `sub_type` 判断。 */
 export function isStrangerPrivate(ev: UnifiedMessageEvent): boolean {
   if (ev.chatType !== 'private') return false;
-  if (ev.platform === 'telegram') return true;
+  if (isBotPlatform(ev.platform, 'telegram')) return true;
   const raw = ev.raw as Record<string, unknown> | undefined;
   const sub = typeof raw?.sub_type === 'string' ? raw.sub_type : '';
   if (sub === 'friend') return false;

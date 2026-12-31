@@ -201,7 +201,7 @@ describe('Telegram delivery', () => {
       if (!(image instanceof Blob)) throw new Error('Expected image blob');
       expect(image.type).toBe('image/png');
       expect(Buffer.from(await image.arrayBuffer())).toEqual(PNG);
-      expect(authorizeMedia).toHaveBeenCalledWith(groupTarget.scopeKey, await realpath(file));
+      expect(authorizeMedia).toHaveBeenCalledWith(groupTarget.scopeKey, await realpath(file), 'image');
       await expect(sender.send({ ...target, scopeKey: 'telegram:group:-15' }, { images: [file] }))
         .resolves.toEqual({ notSent: 'Telegram image was rejected' });
       await expect(sender.send(target, { images: [`https://api.telegram.org/file/bot${TOKEN}/photos/x.png`] }))

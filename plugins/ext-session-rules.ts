@@ -1,3 +1,4 @@
+import { definePlugin } from '#kenshio/sdk';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -9,12 +10,11 @@ import {
   type UnifiedMessageEvent,
 } from '#kenshio/sdk';
 
-export const name = 'ext-session-rules';
 // 安全/限流/唤醒策略由核心 governance 执行；本插件只做规则管理与回合规则覆盖。
-export const inject = {
+export const { name, inject, apply, packageId } = definePlugin('ext-session-rules', {
   required: ['pipeline', 'webui', 'governance'],
   optional: ['storage', 'llm', 'cognitive'],
-};
+}, setup);
 
 export const schema: PluginConfigSchema = {
   title: '会话配置映射与权限治理',
@@ -124,7 +124,7 @@ function collectPersonas(ctx: Context): Array<{ id: string; name: string }> {
   }
 }
 
-export function apply(ctx: Context, _config: Record<string, unknown> = {}): void {
+function setup(ctx: Context, _config: Record<string, unknown> = {}): void {
   const gov = ctx.governance;
 
   // v2 显式回合规则：只提交受控字段，由 pipeline 按「首个写入者锁定」合并，

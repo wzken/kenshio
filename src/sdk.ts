@@ -1,4 +1,6 @@
-export { Context, Service } from '@deepseek-ai/cordis';
+export { definePlugin, mountPackage } from './host/modules.ts';
+export { scopeKeyOfEvent, scopeHashOf, workspaceDirOf } from './shared/workspace.ts';
+export { Context, Service } from './host/context.ts';
 export { CONTRACT_VERSION, PERSONA_SELF_SCOPE_RE } from './contracts.ts';
 export {
   createActionCardBlock,
@@ -10,6 +12,7 @@ export {
 export type { PluginJsonStore, PluginJsonStoreOptions } from './plugin-kit.ts';
 export { buildFtsMatchQuery, rrfFuse } from './plugins/storage-sqlite/segmenter.ts';
 export { parseScopeKey, SAFE_SCOPE_KEY_RE } from './ledger/scope-key.ts';
+export { registerPersonaSnapshotCleanup } from './studio/persona-api.ts';
 export { scopeKeyOf } from './engine/scope.ts';
 export { snapshotToolEvent } from './engine/persona-resolve.ts';
 export type { RankedCandidate } from './plugins/storage-sqlite/segmenter.ts';
@@ -143,6 +146,7 @@ export type {
   PersonaEvolutionRecord,
   PersonaPatch,
   PersonaRecord,
+  PersonaPreferences,
   PersonaMemoryMode,
   PersonaContext,
   PersonaStore,

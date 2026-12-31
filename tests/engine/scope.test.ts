@@ -22,6 +22,7 @@ describe('scopeKey 唯一派生点', () => {
   it('两段 sessionId 派生三段 scopeKey；三段 sessionId 原样透传', () => {
     expect(scopeKeyOf(event())).toBe('qq:group:100');
     expect(scopeKeyOf(event({ chatType: 'private', sessionId: 'private:u1' }))).toBe('qq:private:u1');
+    expect(scopeKeyOf(event({ platform: 'telegram-work', chatType: 'private', sessionId: 'private:tenant:42' }))).toBe('telegram-work:private:tenant:42');
     expect(scopeKeyOf(event({ sessionId: 'qq:group:100' }))).toBe('qq:group:100');
     expect(scopeKeyOf(event({
       platform: 'webchat', chatType: 'private', sessionId: 'private:web-guest', senderId: 'web-guest',
