@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { fetchPublicHttp, readResponseBytesBounded } from '../../runtime/net-guard.ts';
-import { assertSafePluginFile } from '../../runtime/plugin-targets.ts';
-import { MAX_ARCHIVE, readPluginArchive } from './plugin-archive.ts';
+import { assertSafePluginFile, SAFE_PLUGIN_ID_RE } from '../../runtime/plugin-targets.ts';
+import { INSTALL_SOURCE_FILE, MAX_ARCHIVE, readPluginArchive } from './plugin-archive.ts';
 import { parsePackageFiles } from './plugin-package-schema.ts';
 
 export interface PackagePreview {
@@ -22,15 +22,41 @@ export interface PackagePreview {
   hasConfig: boolean;
   update: boolean;
   enabled: boolean;
+  reuseConfig?: true;
 }
 
 export interface PackageTarget {
   revision?: string;
   enabled: boolean;
+  /** Private CAS snapshot for an uninstalled package. Never spread into the public preview. */
+  retainedConfig?: Record<string, unknown>;
 }
 
 const TTL = 5 * 60_000;
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+const githubRepo = /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,99}$/;
+
+/** A display/prefill hint only. The marker is inside the package and is not proof of ownership. */
+export function readInstallSource(dir: string, id: string): string | undefined {
+  try {
+    const file = path.resolve(dir, INSTALL_SOURCE_FILE);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.nlink !== 1 || stat.size > 1024 || fs.realpathSync(file) !== file) return;
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const opened = fs.fstatSync(fd);
+      if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size) return;
+      const bytes = Buffer.alloc(stat.size + 1);
+      if (fs.readSync(fd, bytes) !== stat.size) return;
+      const record = JSON.parse(bytes.toString('utf8', 0, stat.size));
+      if (record?.id !== id || Object.keys(record).length !== 3 || typeof record.sha256 !== 'string'
+        || !/^[a-f0-9]{64}$/.test(record.sha256) || typeof record.source !== 'string') return;
+      if (record.source === 'zip') return 'zip';
+      const match = /^github:([^@]+)@[a-f0-9]{40}$/.exec(record.source);
+      if (match && githubRepo.test(match[1])) return record.source;
+    } finally { fs.closeSync(fd); }
+  } catch { /* Missing, malformed or inaccessible metadata is not a source. */ }
+}
 
 async function receive(request: Record<string, unknown>, shutdown: AbortSignal) {
   if (request.source === 'zip') {
@@ -41,7 +67,7 @@ async function receive(request: Record<string, unknown>, shutdown: AbortSignal) 
     return { archive, source: 'zip' };
   }
   const { repo, commit } = request;
-  if (request.source !== 'github' || typeof repo !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}\/[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,99}$/.test(repo)
+  if (request.source !== 'github' || typeof repo !== 'string' || !githubRepo.test(repo)
     || typeof commit !== 'string' || !/^[0-9a-fA-F]{40}$/.test(commit)) throw new Error('需要 GitHub owner/repo 与完整的 40 位提交 SHA');
   const sha = commit.toLowerCase();
   const signal = AbortSignal.any([shutdown, AbortSignal.timeout(15_000)]);
@@ -68,17 +94,24 @@ export class PackageReviews {
   }
 
   async inspect(request: Record<string, unknown>, getTarget: (id: string) => PackageTarget): Promise<PackagePreview> {
+    const { targetId, operation } = request;
+    const targeted = Object.hasOwn(request, 'targetId') || Object.hasOwn(request, 'operation');
+    if (targeted && (typeof targetId !== 'string' || !SAFE_PLUGIN_ID_RE.test(targetId) || targetId.length > 80
+      || (operation !== 'reinstall' && operation !== 'change-source'))) throw new Error('请指定正确的目标插件和操作');
     const { archive, source } = await receive(request, this.shutdown.signal);
     this.shutdown.signal.throwIfAborted();
     const { entries, bytes } = readPluginArchive(archive);
     const { manifest, schema } = parsePackageFiles(entries);
     const { id, author, description, version, permissions } = manifest;
-    const target = getTarget(id);
+    if (targeted && targetId !== id) throw new Error('目标插件与预审包的 ID 不一致');
+    const target = structuredClone(getTarget(id));
+    if (targeted && !target.revision) throw new Error('目标插件未安装，请刷新列表');
     const token = randomBytes(24).toString('hex');
-    const preview = {
+    const preview: PackagePreview = {
       id, author, description, version, permissions, token, source, files: entries.size, bytes,
       sha256: digest(archive), expiresAt: Date.now() + TTL, hasConfig: !!schema,
       update: target.revision !== undefined, enabled: target.enabled,
+      ...(target.revision === undefined && target.retainedConfig !== undefined ? { reuseConfig: true } : {}),
     };
     if (this.pending.size >= 4) this.take(this.pending.keys().next().value!);
     const timer = setTimeout(() => this.pending.delete(token), TTL).unref();
@@ -100,8 +133,12 @@ export class PackageReviews {
       || digest(archive) !== preview.sha256 || !isDeepStrictEqual(request.permissions, preview.permissions)) {
       throw new Error('请重新预审并确认制品、权限及可信进程内运行风险');
     }
+    if (request.reuseConfig !== preview.reuseConfig) throw new Error('请重新预审并确认是否复用保留配置');
     const { entries } = readPluginArchive(archive);
-    return { entries, preview, target, ...parsePackageFiles(entries) };
+    const pkg = parsePackageFiles(entries);
+    const { id, source, sha256 } = preview;
+    entries.set(INSTALL_SOURCE_FILE, Buffer.from(JSON.stringify({ id, source, sha256 })));
+    return { entries, preview, target, ...pkg };
   }
 }
 

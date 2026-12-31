@@ -5,12 +5,14 @@ const MiB = 1024 * 1024;
 export const MAX_ARCHIVE = 8 * MiB;
 const MAX_EXPANDED = 24 * MiB;
 const MAX_ENTRIES = 512;
+export const INSTALL_SOURCE_FILE = '.kenshio-source.json';
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function checkPath(name: string): void {
   const parts = name.split('/');
   if (name.length > 300 || parts.length > 12 || parts.some((part) =>
     !/^[\p{L}\p{N}_.@+-][\p{L}\p{N}_.@+ -]{0,159}$/u.test(part) || Buffer.byteLength(part) > 255 || /[. ]$/.test(part)
+    || part.normalize('NFKC').toLowerCase() === INSTALL_SOURCE_FILE
     || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)
     || /^(?:\.git|\.kenshio-snapshot-complete|node_modules.*|package\.json)$/i.test(part))) {
     throw new Error('ZIP 含不支持的路径、依赖目录或包描述文件');

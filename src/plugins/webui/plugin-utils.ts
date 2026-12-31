@@ -44,6 +44,7 @@ export async function disposePluginFiber(fiber: Context['fiber']): Promise<void>
 export interface DetailedPluginInfo {
   id: string;
   file?: string;
+  lifecycle?: import('./plugin-removal.ts').PluginLifecycle;
   name: string;
   isCore: boolean;
   enabled: boolean;

@@ -2,12 +2,15 @@ import * as React from 'react';
 import {
   Activity, Archive, BellRing, Blocks, BookOpen, Bot, Brain, ChevronRight, CircleHelp, CircleAlert, Clock3,
   CodeXml, Database, Ellipsis, FolderOpen, History, Loader2, MessagesSquare, Monitor, Network, Pin, PinOff,
-  Plus, Radio, RefreshCw, Search, Server, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Terminal, Users, Volume2,
+  Download, GitBranch, Plus, Radio, RefreshCw, RotateCcw, Search, Server, Settings2, ShieldCheck, SlidersHorizontal, Sparkles, Terminal, Trash2, Users, Volume2,
 } from 'lucide-react';
-import { Badge, Button, DropdownMenu, EmptyState, Input, Modal, Switch } from '../../components/ui/coss';
+import { Badge, Button, DropdownMenu, EmptyState, Input, Modal, Switch, type DropdownMenuItem } from '../../components/ui/coss';
 import { ABSORBED_BUILTIN_EXT_PLUGINS } from '../../navigation';
 import type { ExtPageMeta } from '../../types';
-import { canUpdate, filterPlugins, moduleLabel, pluginInfo, type PackageFilter, type PluginModule } from './packages';
+import type { PluginsViewProps } from '../PluginsView';
+import { canUpdate, filterPlugins, moduleLabel, pluginInfo, removalAction, type PackageFilter, type PluginModule } from './packages';
+import type { PackageOperation } from './installation';
+import { RemovalDialog } from './RemovalDialog';
 import './plugin-cards.css';
 
 const icons = new Map([
@@ -27,13 +30,13 @@ function readPins(): string[] {
   return [];
 }
 
-interface PackageListProps {
+interface PackageListProps extends Pick<PluginsViewProps, 'showToast' | 'onRemoved'> {
   plugins: PluginModule[];
   version?: string;
   pages: ExtPageMeta[];
   onConfigure: (plugin: PluginModule) => void;
   onOpenExt: (name: string) => void;
-  onInstall: (target?: PluginModule) => void;
+  onInstall: (target?: PluginModule, operation?: PackageOperation) => void;
   onToggle: (plugin: PluginModule, enabled: boolean) => void;
   onReload: (plugin: PluginModule) => void;
   onHistory: (plugin: PluginModule) => void;
@@ -54,18 +57,20 @@ function StorageDetails({ plugin, onClose }: { plugin: PluginModule; onClose: ()
         {storage?.length === 0 && <dd>该扩展没有单独的业务数据文件。</dd>}
       </div>
       <div><dt className="font-semibold">插件源码</dt><dd><code>plugins/{plugin.file}</code></dd></div>
+      {plugin.lifecycle?.kind === 'package' && <div><dt className="font-semibold">安装来源</dt><dd>{plugin.lifecycle.source === 'zip' ? '本地 ZIP' : plugin.lifecycle.source || '未记录'}</dd></div>}
       <div className="text-[var(--coss-muted)]">源码快照不含运行数据。备份时请保存完整数据目录，运行中的数据库应使用一致性快照。不要公开配置文件或凭据。</div>
     </dl>
   </Modal>;
 }
 
-export function PackageList({ plugins, pages, version, onConfigure, onOpenExt, onInstall, onRefresh, onReload, onHistory, onToggle, locked, pendingId }: PackageListProps) {
+export function PackageList({ plugins, pages, version, onConfigure, onOpenExt, onInstall, onRefresh, onReload, onHistory, onToggle, onRemoved, showToast, locked, pendingId }: PackageListProps) {
   const [filter, setFilter] = React.useState<PackageFilter>('all');
   const [query, setQuery] = React.useState('');
   const [refreshing, setRefreshing] = React.useState(false);
   const [pins, setPins] = React.useState(readPins);
   const [storage, setStorage] = React.useState<PluginModule>();
-  const blocked = locked || refreshing;
+  const [removal, setRemoval] = React.useState<PluginModule>();
+  const blocked = locked || refreshing || Boolean(removal);
   const installed = plugins.filter(plugin => !plugin.isCore);
   const disabledCount = installed.filter(plugin => !plugin.enabled).length;
   const destinations = new Map<string, string>();
@@ -91,6 +96,26 @@ export function PackageList({ plugins, pages, version, onConfigure, onOpenExt, o
   if (plugins.some(plugin => plugin.isCore)) tabs.push(['core', '核心服务']);
   const toggle = (plugin: PluginModule) => <Switch checked={plugin.enabled} disabled={blocked} className="plugin-switch"
     aria-label={`启用 ${moduleLabel(plugin)}`} onCheckedChange={enabled => onToggle(plugin, enabled)} />;
+  const more = (plugin: PluginModule) => {
+    const action = removalAction(plugin);
+    const items: DropdownMenuItem[] = [
+      { id: 'storage', label: '数据位置', icon: <Database className="size-4" />, onClick: () => setStorage(plugin) },
+      { id: 'history', label: '历史快照与回滚', icon: <History className="size-4" />, onClick: () => onHistory(plugin) },
+      { id: 'settings', label: '日志级别与设置', icon: <Settings2 className="size-4" />, onClick: () => onConfigure(plugin) },
+    ];
+    if (action === 'uninstall') {
+      const stopFirst = plugin.enabled && plugin.status !== 'running';
+      const guard = { disabled: stopFirst, badge: stopFirst ? '请先停用' : undefined };
+      items.push({ separator: true },
+        { id: 'reinstall', label: '重新安装', icon: <Download className="size-4" />, ...guard, onClick: () => onInstall(plugin, 'reinstall') },
+        { id: 'change-source', label: '更换插件源', icon: <GitBranch className="size-4" />, ...guard, onClick: () => onInstall(plugin, 'change-source') });
+    }
+    if (action) items.push({ separator: true }, {
+      id: action, label: action === 'uninstall' ? '删除插件' : '重置与清理', destructive: true,
+      icon: action === 'uninstall' ? <Trash2 className="size-4" /> : <RotateCcw className="size-4" />, onClick: () => setRemoval(plugin),
+    });
+    return <DropdownMenu trigger={<button type="button" className="plugin-action" disabled={blocked} aria-label={`更多操作 ${moduleLabel(plugin)}`}><Ellipsis /></button>} items={items} />;
+  };
   return <div className="plugin-library mx-auto max-w-6xl space-y-4 tabular-nums">
     <header className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
@@ -117,12 +142,12 @@ export function PackageList({ plugins, pages, version, onConfigure, onOpenExt, o
     </div>
     {failures.length > 0 && <section aria-label="加载失败的插件" className="plugin-failures">
       <h2 className="mb-1 flex items-center gap-2 font-semibold"><CircleAlert className="size-5" />加载失败的插件（{failures.length}）</h2>
-      <p>检查配置和依赖后可尝试重载，或先关闭插件。停用不会删除数据。</p>
+      <p>检查配置和依赖后可重载。独立安装的插件也可先停用，再从「更多操作」重新安装。停用不会删除数据。</p>
       {failures.map(plugin => <div className="plugin-failure" key={plugin.id}>
         <strong>{moduleLabel(plugin)}</strong><span className="break-all">{plugin.error || '加载失败，请查看日志'}</span>
         <div className="flex items-center gap-3">
           <Button size="xs" variant="outline" disabled={blocked || !plugin.enabled} onClick={() => onReload(plugin)}>重载</Button>
-          <Button size="xs" variant="outline" disabled={blocked} onClick={() => onConfigure(plugin)}>配置</Button>{toggle(plugin)}
+          <Button size="xs" variant="outline" disabled={blocked} onClick={() => onConfigure(plugin)}>配置</Button>{toggle(plugin)}{more(plugin)}
         </div>
       </div>)}
     </section>}
@@ -166,17 +191,14 @@ export function PackageList({ plugins, pages, version, onConfigure, onOpenExt, o
                 {pending ? <Loader2 className="animate-spin" /> : <RefreshCw />}
               </button>
               <Button variant="secondary" size="xs" disabled={blocked} onClick={() => onConfigure(plugin)} aria-label={`配置 ${label}`}>配置</Button>
-              <DropdownMenu trigger={<button type="button" className="plugin-action" disabled={blocked} aria-label={`更多操作 ${label}`}><Ellipsis /></button>}
-                items={[
-                  { id: 'storage', label: '数据位置', icon: <Database className="size-4" />, onClick: () => setStorage(plugin) },
-                  { id: 'history', label: '历史快照与回滚', icon: <History className="size-4" />, onClick: () => onHistory(plugin) },
-                  { id: 'settings', label: '日志级别与设置', icon: <Settings2 className="size-4" />, onClick: () => onConfigure(plugin) },
-                ]} />
+              {more(plugin)}
             </div>
           </div>
         </li>;
       })}
     </ul>}
     {storage && <StorageDetails plugin={storage} onClose={() => setStorage(undefined)} />}
+    {removal && <RemovalDialog target={removal} showToast={showToast} onRefresh={onRefresh} onClose={() => setRemoval(undefined)}
+      onRemoved={id => { if (pins.includes(id)) pin(id); onRemoved?.(id); }} />}
   </div>;
 }

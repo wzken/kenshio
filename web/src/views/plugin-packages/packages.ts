@@ -2,6 +2,7 @@ import type { PluginConfigSchema, PluginItem } from '../../types.ts';
 
 export type PackageFilter = 'all' | 'disabled' | 'failed' | 'hasPage' | 'core';
 export type PluginModule = PluginItem & {
+  lifecycle?: { kind: 'package' | 'source'; source?: string; canClearData: boolean };
   manifest?: { id?: string; repo?: string; author?: string; version?: string; description?: string; permissions?: string[] };
 };
 
@@ -31,8 +32,16 @@ const catalog = new Map<string, [string, string, ...string[]]>([
 ]);
 
 export function canUpdate(plugin: PluginModule) {
-  return !plugin.isCore && plugin.file === `${plugin.id}/index.ts` && plugin.manifest?.id === plugin.id
-    && Array.isArray(plugin.manifest.permissions);
+  if (plugin.isCore || plugin.file !== `${plugin.id}/index.ts`) return false;
+  if (plugin.lifecycle) return plugin.lifecycle.kind === 'package';
+  return plugin.manifest?.id === plugin.id && Array.isArray(plugin.manifest.permissions);
+}
+
+/** Never infer removal rights from a directory name or untrusted manifest. */
+export function removalAction(plugin: PluginModule) {
+  if (plugin.isCore || !plugin.file || typeof plugin.lifecycle?.canClearData !== 'boolean') return;
+  if (plugin.lifecycle.kind === 'package' && canUpdate(plugin)) return 'uninstall';
+  if (plugin.lifecycle.kind === 'source') return 'reset';
 }
 
 function nativeInfo(plugin: PluginModule) {

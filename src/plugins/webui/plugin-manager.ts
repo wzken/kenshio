@@ -31,6 +31,8 @@ import {
 import { assertSafePluginFile, listPluginTargets, pluginIdOfSafeFile } from '../../runtime/plugin-targets.ts';
 import { moduleManifest } from './plugin-manifest.ts';
 import { PackageReviews, publishPackage, type PackageTarget } from './plugin-install.ts';
+import { lifecycleFor, RemovalReviews, type RemovalResult } from './plugin-removal.ts';
+import { stageRemoval } from './plugin-removal-files.ts';
 import { assertCurrentConfig, assertModuleSchema, assertPackageConfig, readPackageDirectory } from './plugin-package-schema.ts';
 
 export {
@@ -94,6 +96,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   private readonly coreMetas: CorePluginMeta[];
   private readonly managed = new Map<string, ManagedUserPlugin>();
   private readonly reviews = new PackageReviews();
+  private readonly removals = new RemovalReviews();
   private readonly fileLocks = new Map<string, Promise<void>>();
   private readonly runningCoreConfigs = new Map<string, Record<string, unknown>>();
   private readonly workingSnapshots = new Map<string, { revision: string; config: Record<string, unknown> }>();
@@ -133,6 +136,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     ctx.effect(() => async () => {
       this.disposed = true;
       this.reviews.dispose();
+      this.removals.invalidate();
       // Join file operations before releasing their shared state.
       await Promise.all(this.fileLocks.values());
       for (const entry of this.managed.values()) entry.releaseCopy?.();
@@ -196,9 +200,11 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     }
   }
 
-  private persistSavedConfig(id: string, value: SavedPluginConfig): void {
+  private persistSavedConfig(id: string, value: SavedPluginConfig | undefined): void {
     this.checkedDiskConfigs();
-    const next = { ...this.savedConfigs, [id]: value };
+    const next = { ...this.savedConfigs };
+    if (value === undefined) delete next[id];
+    else next[id] = value;
     this.validateSavedConfigs(next);
     writeJsonAtomic(this.configsPath, next);
     this.savedConfigs = next;
@@ -308,6 +314,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   }
 
   private async reconcileUserConfig(entry: ManagedUserPlugin, previous: Record<string, SavedPluginConfig>, next: Record<string, SavedPluginConfig>): Promise<ConfigActivationResult> {
+    if (this.managed.get(entry.file) !== entry) return { reloaded: false, requiresRestart: false };
     const before = previous[entry.id];
     const desired = next[entry.id];
     const enabled = desired?.enabled !== false;
@@ -455,8 +462,10 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   private refreshPackage(entry: ManagedUserPlugin): void {
     const pkg = readPackageDirectory(path.join(this.pluginsDir, entry.id), entry.id);
     if (!pkg) return;
-    this.validateSchema(entry.id, pkg.schema);
+    // An incompatible saved config must not hide an otherwise valid package
+    // from the removal UI. Only expose the schema after validation succeeds.
     entry.manifest = pkg.manifest;
+    this.validateSchema(entry.id, pkg.schema);
     entry.schema = pkg.schema;
     entry.declarativeSchema = !!pkg.schema;
     this.recordSchemaSecretKeys(entry);
@@ -516,8 +525,9 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
     const entry = this.managed.get(file);
     if (!stat) {
-      if (entry || Object.hasOwn(this.savedConfigs, id)) throw new Error('该插件仍有旧实例或配置，不能作为新包安装');
-      return { enabled: false };
+      const saved = this.savedConfigs[id];
+      if (entry || (saved && saved.enabled !== false)) throw new Error('该插件仍有旧实例或配置，不能作为新包安装');
+      return { enabled: false, ...(saved?.config ? { retainedConfig: saved.config } : {}) };
     }
     if (!stat.isDirectory() || !fs.lstatSync(path.join(dir, 'index.ts'), { throwIfNoEntry: false })?.isFile()
       || !readPackageDirectory(dir, id)?.manifest || entry?.disposalError) {
@@ -553,7 +563,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         }
         // Use exactly the reviewed metadata. No import or second disk parse is
         // necessary to display the form, even before the first activation.
-        if (!update) this.persistSavedConfig(id, { enabled: false });
+        if (!update) this.persistSavedConfig(id, { ...this.savedConfigs[id], enabled: false });
         const entry: ManagedUserPlugin = {
           file, id, name: id, enabled: false, status: 'disabled', manifest, schema, declarativeSchema: !!schema,
         };
@@ -565,11 +575,93 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     });
   }
 
+  private removalEntry(id: string) {
+    this.assertRunning();
+    const matches = this.scanPluginFiles().filter(file => pluginIdOfSafeFile(file).toLowerCase() === id.toLowerCase());
+    const file = matches[0];
+    if (matches.length !== 1 || !file || pluginIdOfSafeFile(file) !== id
+      || this.coreMetas.some(core => core.name.toLowerCase() === id.toLowerCase())
+      || [...this.managed.values()].some(item => item.file !== file && item.name.toLowerCase() === id.toLowerCase())) {
+      throw new Error('请指定已安装扩展的唯一 ID，核心服务和别名不可清理');
+    }
+    return this.ensureEntry(file);
+  }
+
+  async previewRemoval(id: string) {
+    const entry = this.removalEntry(id);
+    return this.withFileLock(entry.file, async () => {
+      if (entry !== this.removalEntry(id)) throw new Error('插件已被替换，请刷新列表');
+      return this.removals.inspect({ pluginsDir: this.pluginsDir, dataDir: this.dataDir }, entry, this.checkedDiskConfigs()[id]);
+    });
+  }
+
+  async removePlugin(id: string, request: Record<string, unknown>): Promise<RemovalResult> {
+    const entry = this.removalEntry(id);
+    const { file } = entry;
+    const roots = { pluginsDir: this.pluginsDir, dataDir: this.dataDir };
+    return this.withFileLock(file, async () => {
+      if (entry !== this.removalEntry(id)) throw new Error('插件已被替换，请刷新列表');
+      const previous = this.checkedDiskConfigs()[id];
+      const plan = this.removals.consume(roots, entry, request, previous);
+      const storage = plan.deleteData ? this.ownerCtx.get('storage') : undefined;
+      if (plan.deleteData && (storage ? path.resolve(storage.dataDir) !== path.resolve(this.dataDir)
+        : fs.existsSync(path.join(this.dataDir, 'memory.db')))) {
+        throw new Error('无法核对插件缓存的存储范围，已取消清理');
+      }
+      // Do not move files until disposal has joined all cleanups. In particular,
+      // a plugin can still flush its private store during disposal.
+      await this.unloadEntry(entry);
+      try {
+        this.assertRunning();
+        this.ownerCtx.get('pipeline')?.setToolPolicySourceAvailable(entry.name, null);
+        plan.verify();
+        if (entry !== this.removalEntry(id)) throw new Error('清理目标已变化');
+        const disabled = { ...previous, enabled: false };
+        // A subsequent I/O failure must not cause a half-removed plugin to boot.
+        if (previous?.enabled !== false) this.persistSavedConfig(id, disabled);
+        else this.checkedDiskConfigs();
+        entry.enabled = false;
+        entry.status = 'disabled';
+        entry.error = undefined;
+        const staged = stageRemoval(roots, plan.paths);
+        try {
+          const next = plan.deleteConfig ? { enabled: false } : disabled;
+          const saved = plan.action === 'uninstall' && !next.config ? undefined : next;
+          const db = storage?.db;
+          const persist = () => {
+            // Cache files have already been staged. PluginCache.clear() would
+            // remove a newly created directory, so clear only this owner's rows.
+            if (db) db.prepare('DELETE FROM plugin_cache WHERE owner = ?').run(id);
+            if (!isDeepStrictEqual(saved, disabled)) this.persistSavedConfig(id, saved);
+          };
+          if (db) db.transaction(persist).immediate();
+          else persist();
+        } catch (error) {
+          try {
+            if (!isDeepStrictEqual(this.savedConfigs[id], disabled)) this.persistSavedConfig(id, disabled);
+          } finally { staged.rollback(); }
+          throw error;
+        }
+        if (plan.action === 'uninstall') this.managed.delete(file);
+        if (plan.action === 'uninstall' || plan.deleteSnapshots || plan.deleteConfig) this.workingSnapshots.delete(file);
+        const warning = staged.commit();
+        return { ok: true, action: plan.action, id, ...(warning ? { warning } : {}) };
+      } catch (error) {
+        if (entry.enabled) {
+          entry.status = 'failed';
+          entry.error = '扩展已停止，但无法确认停用配置已保存，请检查磁盘配置';
+        }
+        throw error;
+      } finally { this.notifyReloaded(file); }
+    });
+  }
+
   async loadAllUserPlugins(): Promise<void> {
     this.pruneStaleEntries();
     const files = this.scanPluginFiles();
     for (const file of files) {
       await this.withFileLock(file, async () => {
+        if (!fs.existsSync(path.join(this.pluginsDir, file))) return;
         const entry = this.ensureEntry(file);
         if (!entry.enabled) {
           entry.status = 'disabled';
@@ -685,6 +777,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   }
 
   private notifyReloaded(file: string): void {
+    this.removals.invalidate(file);
     if (this.disposed || this.ownerCtx.fiber.state !== PluginState.active) return;
     // Observers do not own publication; an exception cannot undo a running module.
     try { this.ownerCtx.emit('plugin/reloaded', file); }
@@ -814,6 +907,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
           file: item.file,
           name: item.name,
           isCore: false,
+          lifecycle: lifecycleFor(this.pluginsDir, item),
           enabled: item.enabled,
           status,
           error: item.error ?? (status === 'failed' ? 'Plugin activation failed' : undefined),
@@ -829,7 +923,10 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
 
   async reload(file: string): Promise<void> {
     const safeFile = this.resolveSafePluginFile(file);
-    return this.withFileLock(safeFile, () => this.reloadUnlocked(safeFile));
+    return this.withFileLock(safeFile, async () => {
+      if (!fs.existsSync(path.join(this.pluginsDir, safeFile))) throw new Error('插件不存在');
+      await this.reloadUnlocked(safeFile);
+    });
   }
 
   async setEnabled(file: string, on: boolean): Promise<void> {
@@ -894,6 +991,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     const core = this.coreMetas.find((m) => m.name === idOrFile);
     const key = core?.name ?? this.resolveSafePluginFile(idOrFile);
     return this.withFileLock(key, async () => {
+      if (!core && !fs.existsSync(path.join(this.pluginsDir, key))) throw new Error('插件不存在');
       const target = core ?? this.ensureEntry(key);
       const id = 'file' in target ? target.id : target.name;
       const previous = this.savedConfigs[id]?.config;
@@ -987,6 +1085,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   async rollback(file: string, ts?: string): Promise<void> {
     const safeFile = this.resolveSafePluginFile(file);
     return this.withFileLock(safeFile, async () => {
+      if (!fs.existsSync(path.join(this.pluginsDir, safeFile))) throw new Error('插件不存在，不能从快照恢复已卸载插件');
       const { revision } = resolvePluginSnapshot(this.historyDir, safeFile, ts);
       await this.reloadUnlocked(safeFile, { snapshot: revision });
     });

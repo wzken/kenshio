@@ -149,6 +149,23 @@ export async function handleApiRequest(
     return;
   }
 
+  // Host management operations only. The server resolves exact, stable IDs;
+  // no client-supplied filename, plugin alias or storage location is accepted.
+  const removal = pathname.match(/^\/api\/plugins\/([\w.-]+)\/(removal-preview|uninstall)$/);
+  if (removal && method === 'POST') {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const body = await readJsonBody(req, 4096);
+      if (removal[2] === 'removal-preview') {
+        if (Array.isArray(body) || Object.keys(body).length) throw new Error('预览不接受额外参数');
+        sendJson(res, 200, await api.pluginManager.previewRemoval(removal[1]));
+      } else {
+        sendJson(res, 200, await api.pluginManager.removePlugin(removal[1], body));
+      }
+    } catch (error) { sendBodyError(res, error); }
+    return;
+  }
+
   // A Studio-only action, not an extension route: reloading the configuration
   // may dispose the workspace and its whole distribution package.
   const workspaceMatch = pathname.match(/^\/api\/plugins\/([\w.-]+)\/workspace-access$/);

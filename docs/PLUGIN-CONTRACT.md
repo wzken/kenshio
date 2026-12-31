@@ -96,6 +96,8 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 | PipelineService | runTool | runTool( name: string, args: unknown, event: UnifiedMessageEvent, signal?: AbortSignal, ): Promise<string \| ReplyContent>; |
 | PluginManagerService | inspectPackage | inspectPackage(request: Record<string, unknown>): Promise<import('./plugins/webui/plugin-install.ts').PackagePreview>; |
 | PluginManagerService | installPackage | installPackage(request: Record<string, unknown>): Promise<{ ok: true; id: string; enabled: boolean }>; |
+| PluginManagerService | previewRemoval | previewRemoval(id: string): Promise<import('./plugins/webui/plugin-removal.ts').RemovalPreview>; |
+| PluginManagerService | removePlugin | removePlugin(id: string, request: Record<string, unknown>): Promise<import('./plugins/webui/plugin-removal.ts').RemovalResult>; |
 | PluginManagerService | loadAllUserPlugins | loadAllUserPlugins(): Promise<void>; |
 | PluginManagerService | list | list(): { file: string; enabled: boolean; status: 'running' \| 'failed' \| 'disabled' }[]; |
 | PluginManagerService | listDetailed | listDetailed(): import('./plugins/webui/plugin-utils.ts').DetailedPluginInfo[]; |

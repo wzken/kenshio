@@ -1190,6 +1190,8 @@ export interface LifecycleService {
 export interface PluginManagerService {
   inspectPackage(request: Record<string, unknown>): Promise<import('./plugins/webui/plugin-install.ts').PackagePreview>;
   installPackage(request: Record<string, unknown>): Promise<{ ok: true; id: string; enabled: boolean }>;
+  previewRemoval(id: string): Promise<import('./plugins/webui/plugin-removal.ts').RemovalPreview>;
+  removePlugin(id: string, request: Record<string, unknown>): Promise<import('./plugins/webui/plugin-removal.ts').RemovalResult>;
   loadAllUserPlugins(): Promise<void>;
   list(): { file: string; enabled: boolean; status: 'running' | 'failed' | 'disabled' }[];
   listDetailed(): import('./plugins/webui/plugin-utils.ts').DetailedPluginInfo[];

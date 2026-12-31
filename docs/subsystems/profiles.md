@@ -39,6 +39,7 @@ v2.2 中[人格管理](../changes/persona-free.md)的基本操作由 `conversati
 - Runtime Profile 可省略主动调度、维护、适配器生命周期、媒体 Studio 和聊天配置工具。省略聊天配置插件时，启动跳过工具注册，核心插件面板显示 disabled。
 - 默认 Runtime Profile 在普通模式下选用 `user-plugin-loader`，在安全模式下省略。`KernelOptions.loadUserPlugins` 可覆盖模式默认值。自定义 Runtime Profile 可省略该条目以跳过自动加载。`loadUserPlugins: false` 会从所选清单移除内置加载器。
 - 「已安装」每个实际扩展一张卡，加载失败单列，核心服务另列且不可直接停用。`enabled` 为保存的启停意愿，不保证已运行；`status` 单独表示加载结果。卡片、弹窗和冷启动共用同一配置，只有置顶保存在浏览器。见[插件启停与定向更新](../changes/plugin-controls.md)。
+- [插件删除与重置](../changes/plugin-removal.md)沿用对应文件的操作队列。只允许有匹配清单的独立目录包删除代码，先确认实例安全停止再移出目录；源码只可按选项清理并停用，核心不可操作。保留配置以原 ID 停用保存，同 ID 新装必须明确确认复用，不会自动启动或恢复快照。
 - [工作区授权](../changes/workspace-access.md)从登录主控制台按完整会话键增减 `studioScopes`。插件管理器按实际安装单位加锁、比较旧字段并热重载；目录套件的字段使用模块前缀。只读文件接口不接受授权操作。WebChat 的交付清单只读取已选会话的助手附件记录，不授予目录权限。
 - [QQ 能力检测](../changes/qq-detection.md)由 `ext-qq-notify` 提供，仅在打开检测页面或刷新时调用固定的五项只读查询。生命周期提供连接状态，平台注册表提供对应实例的动作声明。未检测、离线和不支持分开呈现。
 - [控制台配色](../changes/studio-palettes.md)使用浏览器的本地偏好，不属于服务端插件配置；预览不改变已保存主题或运行服务。

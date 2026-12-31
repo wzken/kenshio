@@ -99,6 +99,12 @@ export function apply(_ctx: Context, config: { greeting: string }) {
 
 限制：普通单卷 ZIP（存储或 DEFLATE、UTF-8 文件名），归档和单文件各不超过 8 MiB，解压总量不超过 24 MiB，最多 512 项。拒绝路径越界、符号链接、特殊文件、重复路径、嵌套插件、`.git`、`node_modules`、`package.json` 等。清单和表单各不超过 128 KiB，表单最多 128 个字段。预审不能保证模块可成功导入或激活。
 
+## 重装、换源与删除
+
+在「…」中可为有完整清单的目录包选择「重新安装」或「更换插件源」，仍需重新预审和确认同 ID 制品。GitHub 仅接受公开仓库和固定提交，ZIP 要重新提供。更换来源会替换代码，并允许新版本使用当前配置；不是只改仓库链接。宿主在成功安装的目录里写入 `.kenshio-source.json`，不接受发行包自行提供该文件。来源仅作提示，不证明作者身份。
+
+「删除插件」会停用并**移除整个代码目录**，放在目录内的文件也会删除。默认保留目录外的配置、私有数据和快照。可按需勾选具体清理项，务必先备份。同 ID 重新安装时存在保留配置，需确认复用并通过 Schema 校验。无清单的源码只能「重置与清理」，操作结束保持停用。核心服务不能卸载。详细范围、权限和失败处理见[删除与重置](changes/plugin-removal.md)。
+
 ## 接口与语义变更记录
 
 受影响子系统：[启动与 Profile 装配](subsystems/profiles.md)。原来只能投放本地源码再加载；现在新增两个受 Studio 原有会话与同源检查保护的 JSON POST 接口。没有增加第二套加载器或配置库。
@@ -107,6 +113,10 @@ export function apply(_ctx: Context, config: { greeting: string }) {
 | --- | --- | --- |
 | `/api/plugins/inspect` | `{source:"zip",base64}`（不带 data URL 前缀）或 `{source:"github",repo,commit}` | `{token,expiresAt,sha256,id,version,author,description,permissions,source,files,bytes,hasConfig,update,enabled}`。`expiresAt` 为毫秒时间戳；`bytes` 为解压总字节；`source` 为 `zip` 或 `github:owner/repo@commit` |
 | `/api/plugins/install` | `{token,sha256,permissions,trustInProcess:true}`，权限数组与预审顺序一致 | `{ok:true,id,enabled}`，随后刷新原 `/api/plugins` 列表 |
+| `/api/plugins/:id/removal-preview` | `{}`，只接受已安装扩展的稳定 ID | `{id,action,token,expiresAt,enabled,canClearData,dataPaths}` |
+| `/api/plugins/:id/uninstall` | `{action,token,confirmId,deleteConfig,deleteData,deleteSnapshots}`，三个选项均须为布尔值 | `{ok:true,id,action,warning?}`，收到 `warning` 要检查暂存目录 |
+
+重装与换源在 `inspect` 额外传 `targetId` 和 `operation`（`reinstall` 或 `change-source`）。仅预审返回 `reuseConfig:true` 时，`install` 还必须携带 `reuseConfig:true`。该确认独立于进程内执行风险确认。
 
 失败返回非 2xx 和 `{error}`。确认失败也会消耗有效凭据。调用链：[路由](../src/plugins/webui/api-routes.ts) → [管理器](../src/plugins/webui/plugin-manager.ts) → [预审与暂存](../src/plugins/webui/plugin-install.ts)、[归档校验](../src/plugins/webui/plugin-archive.ts)、[静态表单](../src/plugins/webui/plugin-package-schema.ts) → 原有快照、重载与配置逻辑。
 

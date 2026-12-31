@@ -58,3 +58,5 @@ Thumbs.db
 # 目录形态插件的运行时副本（plugins/<id>/ 加载时复制到此）
 plugins/.cache/
 plugins/.copy-*/
+plugins/.install-*/
+plugins/.remove-*/

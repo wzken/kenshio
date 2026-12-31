@@ -4,6 +4,7 @@ import { Badge, Button, Modal, SchemaForm, Select, Switch } from '../components/
 import { changedFields, moduleLabel, type PluginModule } from './plugin-packages/packages';
 import { PackageList } from './plugin-packages/PackageList';
 import { InstallPluginDialog } from './plugin-packages/InstallPluginDialog';
+import type { PackageOperation } from './plugin-packages/installation';
 import { api, configActivationFailure, errorCopy, savePluginConfig } from '../lib/utils';
 import { validatePluginConfigDraft } from '../lib/config-validation';
 import { wakePrefixExamples } from '../lib/wake-prefix';
@@ -19,6 +20,7 @@ export interface PluginsViewProps {
   extPages?: ExtPageMeta[];
   onReload: () => Promise<void>;
   onOpenExt: (pluginName: string) => void;
+  onRemoved?: (id: string) => void;
   showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
   subTab?: string;
 }
@@ -47,11 +49,10 @@ export function PluginSchemaFields({ schema, value, onChange, onInvalidJson, mod
 }
 
 export function PluginsView({
-  plugins, version, modelsData, extPages = [], onReload, onOpenExt, showToast, subTab,
+  plugins, version, modelsData, extPages = [], onReload, onOpenExt, onRemoved, showToast, subTab,
 }: PluginsViewProps) {
   const standalonePages = React.useMemo(() => extPages.filter(isStandaloneExtensionPage), [extPages]);
-  const [installOpen, setInstallOpen] = React.useState(false);
-  const [updateTarget, setUpdateTarget] = React.useState<PluginModule>();
+  const [install, setInstall] = React.useState<{ target?: PluginModule; operation?: PackageOperation }>();
   const [pendingId, setPendingId] = React.useState<string>();
   const [busy, setBusy] = React.useState(false);
   // 只记录目标标识，刷新后开关、状态、错误与操作均取自最新清单。
@@ -295,9 +296,9 @@ export function PluginsView({
     <>
       <PackageList plugins={plugins} version={version} pages={standalonePages} onConfigure={openConfig} onOpenExt={onOpenExt}
         onHistory={plugin => void openSnapshots(plugin)} onReload={plugin => void operate(plugin, 'reload')}
-        locked={locked || dirty || installOpen} pendingId={pendingId} onToggle={(plugin, enabled) => void operate(plugin, 'toggle', enabled)}
-        onInstall={(target) => { setUpdateTarget(target); setInstallOpen(true); }} onRefresh={refresh} />
-      {installOpen && <InstallPluginDialog target={updateTarget} onClose={() => setInstallOpen(false)} onReload={onReload} showToast={showToast} />}
+        locked={locked || dirty || Boolean(install)} pendingId={pendingId} onToggle={(plugin, enabled) => void operate(plugin, 'toggle', enabled)}
+        onInstall={(target, operation) => setInstall({ target, operation })} onRefresh={refresh} onRemoved={onRemoved} showToast={showToast} />
+      {install && <InstallPluginDialog {...install} onClose={() => setInstall(undefined)} onReload={onReload} showToast={showToast} />}
       <Modal open={Boolean(configPlugin)} onClose={closeConfig} preventClose={locked || dirty} size="lg"
         title={configPlugin?.isCore ? '核心服务设置' : '插件配置'}
         description={configPlugin?.isCore ? '查看服务状态、配置与日志级别。' : '启停与日志级别立即生效，保存配置只影响当前插件。'}

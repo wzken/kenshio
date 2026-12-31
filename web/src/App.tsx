@@ -908,8 +908,9 @@ export default function App() {
   }, [authenticated, activeExtPlugin, activeRoute.extPlugin, status.pages, openExtension]);
 
   // 外部扩展区置顶列表持久化。
-  const togglePinExtension = React.useCallback((pluginName: string) => {
+  const togglePinExtension = React.useCallback((pluginName: string, removeOnly = false) => {
     setPinnedExt((prev) => {
+      if (removeOnly && !prev.includes(pluginName)) return prev;
       const next = prev.includes(pluginName)
         ? prev.filter((item) => item !== pluginName)
         : [...prev, pluginName];
@@ -1162,6 +1163,7 @@ export default function App() {
           modelsData={modelsData}
           extPages={status.pages}
           onReload={refreshPluginManager}
+          onRemoved={id => togglePinExtension(id, true)}
           onOpenExt={(id) => {
             const route = resolveRoute(`ext:${id}`);
             if (route.extPlugin) openExtensionByName(route.extPlugin);

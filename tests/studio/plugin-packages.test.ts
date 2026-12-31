@@ -2,8 +2,8 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PluginItem } from '../../web/src/types.ts';
-import { canUpdate, changedFields, filterPlugins, pluginInfo } from '../../web/src/views/plugin-packages/packages.ts';
-import { confirmPackage, inspectPackage, sourceError, suggestedRepo, type PackagePreview } from '../../web/src/views/plugin-packages/installation.ts';
+import { canUpdate, changedFields, filterPlugins, pluginInfo, removalAction, type PluginModule } from '../../web/src/views/plugin-packages/packages.ts';
+import { confirmPackage, confirmRemoval, inspectPackage, installedGitHub, previewRemoval, sourceError, suggestedRepo, type PackagePreview } from '../../web/src/views/plugin-packages/installation.ts';
 
 function plugin(id: string, isCore: boolean, status: PluginItem['status'] = 'running'): PluginItem {
   return { id, name: id, file: isCore ? undefined : `${id}/index.ts`, isCore, status, enabled: status !== 'disabled', config: {} };
@@ -27,6 +27,7 @@ describe('Studio 插件包', () => {
     expect(html).toContain('置顶 备份与维护');
     expect(html).toContain('加载失败的插件（1）');
     expect(html).toContain('QQ 消息感知');
+    expect(html).toContain('更多操作 QQ 消息感知');
     expect(html).toContain('安装插件');
     expect(html.match(/role="switch"/g)).toHaveLength(4);
     expect(html).toContain('启用 QQ 互动与群管');
@@ -107,6 +108,32 @@ function preview(): PackagePreview {
 describe('Studio 插件预审与确认', () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it.each(['reinstall', 'change-source'] as const)('pins %s to the selected installed package on the server and client', async operation => {
+    expect(installedGitHub(preview().source)).toEqual({ repo: github.repo, commit: github.commit.toLowerCase() });
+    expect(installedGitHub('github:owner/repo@main')).toBeUndefined();
+    expect(installedGitHub(`github:https://fake.org/a/b@${github.commit}`)).toBeUndefined();
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ ...preview(), update: true }))
+      .mockResolvedValueOnce(Response.json({ ...preview(), update: true, id: 'different' }));
+    vi.stubGlobal('fetch', fetch);
+    await expect(inspectPackage(github, undefined, operation)).rejects.toThrow('请选择');
+    await expect(inspectPackage(github, 'demo', operation)).resolves.toMatchObject({ update: true });
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ ...github, targetId: 'demo', operation });
+    await expect(inspectPackage(github, 'demo', operation)).rejects.toThrow('更新目标不符');
+  });
+
+  it('requires separate consent before the installed code may reuse previously saved settings', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json({ ...preview(), reuseConfig: true }))
+      .mockResolvedValueOnce(Response.json({ ok: true, id: 'demo', enabled: false }));
+    vi.stubGlobal('fetch', fetch);
+    const review = await inspectPackage(github);
+    await expect(confirmPackage(review, true)).rejects.toThrow('密钥');
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await confirmPackage(review, true, true);
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({
+      token: review.token, permissions: review.permissions, sha256: review.sha256, trustInProcess: true, reuseConfig: true,
+    });
+  });
+
   it('requires the selected installed id and never trusts a manifest URL as a download target', async () => {
     expect(suggestedRepo('https://github.com/author/repo.git')).toBe('author/repo');
     expect(suggestedRepo('https://github.com.fake/author/repo')).toBe('');
@@ -170,10 +197,66 @@ describe('Studio 插件预审与确认', () => {
   it('rejects incomplete or mismatched previews before offering confirmation', async () => {
     const fetch = vi.fn();
     vi.stubGlobal('fetch', fetch);
-    for (const override of [{ permissions: null }, { sha256: 'bad' }, { enabled: true }, { source: 'zip' }, { expiresAt: 0 }, { token: '' }]) {
+    for (const override of [{ permissions: null }, { sha256: 'bad' }, { enabled: true }, { source: 'zip' }, { expiresAt: 0 }, { token: '' }, { reuseConfig: 'yes' }, { reuseConfig: true, update: true }]) {
       fetch.mockResolvedValueOnce(Response.json({ ...preview(), ...override }));
       await expect(inspectPackage(github)).rejects.toThrow('预审结果');
     }
     expect(fetch.mock.calls.every(([path]) => path === '/api/plugins/inspect')).toBe(true);
+  });
+});
+
+describe('Studio 插件卸载与清理', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const managed: PluginModule = { ...plugin('demo', false, 'failed'), lifecycle: { kind: 'package', canClearData: true } };
+  const source: PluginModule = { ...plugin('native', false), lifecycle: { kind: 'source', canClearData: false } };
+  const options = { deleteConfig: false, deleteData: false, deleteSnapshots: false };
+  const planned = () => ({ id: managed.id, action: 'uninstall', token: 'single-use', expiresAt: Date.now() + 60_000,
+    enabled: true, canClearData: true, dataPaths: ['data/plugin-data/demo/'] });
+
+  it('allows failed managed packages to be repaired, not core, source, or unclassified extensions to be removed', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    expect(canUpdate(managed)).toBe(true);
+    expect(removalAction(managed)).toBe('uninstall');
+    expect(removalAction(source)).toBe('reset');
+    expect(canUpdate({ ...source, manifest: { id: source.id, permissions: [] } })).toBe(false);
+    for (const target of [{ ...managed, isCore: true }, { ...managed, file: 'demo.ts' }, { ...managed, lifecycle: undefined }]) {
+      expect(removalAction(target)).toBeUndefined();
+      await expect(previewRemoval(target)).rejects.toThrow('不支持');
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('checks the plan before submission, and keeps config, data and snapshots unless explicitly selected', async () => {
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json(planned()))
+      .mockResolvedValueOnce(Response.json({ ok: true, id: managed.id, action: 'uninstall' }));
+    vi.stubGlobal('fetch', fetch);
+    const plan = await previewRemoval(managed);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][0]).toBe('/api/plugins/demo/removal-preview');
+    expect(fetch.mock.calls[0][1]).toMatchObject({ method: 'POST', body: '{}' });
+    await expect(confirmRemoval({ ...plan, expiresAt: Date.now() }, options)).rejects.toThrow('过期');
+    await confirmRemoval(plan, options);
+    expect(fetch.mock.calls[1][0]).toBe('/api/plugins/demo/uninstall');
+    expect(JSON.parse(fetch.mock.calls[1][1].body)).toEqual({ action: 'uninstall', token: plan.token, confirmId: managed.id, ...options });
+  });
+
+  it('refuses stale targets and fails closed on protected data and empty resets', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
+    for (const patch of [{ id: 'other' }, { enabled: false }, { action: 'reset' }, { expiresAt: 0 }, { dataPaths: null }, { token: '' }]) {
+      fetch.mockResolvedValueOnce(Response.json({ ...planned(), ...patch }));
+      await expect(previewRemoval(managed)).rejects.toThrow('范围已变化');
+    }
+    const reset = { ...planned(), id: source.id, action: 'reset', dataPaths: [] };
+    fetch.mockResolvedValueOnce(Response.json(reset));
+    await expect(previewRemoval(source)).rejects.toThrow('范围已变化');
+    fetch.mockResolvedValueOnce(Response.json({ ...reset, canClearData: false }));
+    const plan = await previewRemoval(source);
+    await expect(confirmRemoval(plan, options)).rejects.toThrow('至少选择');
+    await expect(confirmRemoval(plan, { ...options, deleteData: true })).rejects.toThrow('受保护');
+    expect(fetch.mock.calls.every(([url]) => url.endsWith('/removal-preview'))).toBe(true);
+    fetch.mockResolvedValueOnce(Response.json({ ok: true, id: source.id, action: 'uninstall' }));
+    await expect(confirmRemoval(plan, { ...options, deleteConfig: true })).rejects.toThrow('核对');
   });
 });

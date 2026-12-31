@@ -13,7 +13,7 @@
 | AstrBot WebUI 模块 | 核心能力 | 本项目归属 | 决策与理由 |
 | :--- | :--- | :--- | :--- |
 | **服务提供商 (Providers)** | 多大模型与 Embedding 接入、参数管理 | **核心底座** | `src/plugins/llm-router`（L1–L3 自主发现、8 角色路由（含 ASR）、`judge`、Embedding Profile 切换） |
-| **本地插件管理** | 启停、重载、Schema 表单、本地目录发现 | **核心底座** | `src/plugins/webui` + `pluginManager`（一项扩展一张卡；独立开关、数据位置、ZIP / 固定 GitHub 提交预审安装、快照回滚） |
+| **本地插件管理** | 启停、重载、Schema 表单、本地目录发现 | **核心底座** | `src/plugins/webui` + `pluginManager`（一项扩展一张卡；独立开关、数据位置、ZIP / 固定 GitHub 提交预审安装、快照回滚、[重装与卸载](docs/changes/plugin-removal.md)） |
 | **系统设置与版本信息** | 代理、安全模式与当前版本展示 | **核心底座** | `boot.mjs` + `lifecycle` + `webui`；核心升级通过替换镜像/容器完成 |
 | **聊天工作台 (ChatUI)** | 浏览器多模态测试对话、工具/思考态展示 | **`ext-webchat`** | 脱离 QQ 快速调试人格、工具、隐私墙与产物交稿 |
 | **人格设定 (Persona)** | 多人格 Prompt、工具白名单、按会话绑定 | **核心认知账本 + 主控制台** | 人格落 `personas` / `persona_sessions` 表，切换走内核 `/人格` 指令与 `CognitiveView`，不再外挂业务插件 |
