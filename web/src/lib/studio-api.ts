@@ -9,6 +9,14 @@ export const GRAPH_SOURCE_TRUST_LABELS = {
   external_tool: '外部工具',
 } as const;
 export interface StudioGraphClaimMetadata {
+  temporal?: 'current' | 'plan' | 'past';
+  basis?: 'confirmed' | 'reported' | 'unknown';
+  memberField?: boolean;
+  temporalSourceAt?: number;
+  eventWindow?: { from: number; until: number };
+  category?: string;
+  confidence?: number;
+  lastAccessedAt?: number;
   episode?: { validFrom: number; validUntil: number };
   openLoop?: { dueAt: number; status: 'open' | 'resolved'; resolvedAt?: number };
   sourceTrust?: keyof typeof GRAPH_SOURCE_TRUST_LABELS;
@@ -44,22 +52,29 @@ export interface StudioGraph {
   meta: { hops: number; maxNodes: number; truncated: boolean; totalNodes?: number; maxSeq?: number; atSeq?: number };
 }
 export interface StudioEvidence {
-  atom: {
+  timeline?: Array<StudioGraphClaimMetadata & { id: string; seq: number; content: string; createdAt: number;
+    isActive: boolean; expiresAt: number | null; supersededAt: number | null }>;
+  atom: StudioGraphClaimMetadata & {
     id: string; content: string; kind: string; seq: number; createdAt: number;
+    scopeKey?: string; anchors?: string[]; subjectKey?: string;
     meta?: Record<string, unknown>; confidence?: number; mediaSha256?: string;
   };
-  evidence: Array<{ atomId: string; content: string; relation: string; linkId: string }>;
+  evidence: Array<{ atomId: string; content: string; relation: string; linkId: string; seq?: number;
+    createdAt?: number; kind?: string; authorId?: string; authorName?: string }>;
   supersedes: Array<{ linkId: string; src: string; dst: string; relation: string; mergeBatch: boolean }>;
 }
 export interface StudioMemoryReview {
   id: string;
+  status?: 'pending' | 'approved' | 'rejected' | 'stale';
+  createdAt?: number;
+  resolvedAt?: number | null;
   kind: 'cross_subject_merge' | 'trust_conflict' | 'core_block_proposal';
   blockKey?: string;
   content: string;
   previous: Array<{ id: string; content: string; willReplace: boolean }>;
   independentAddition?: boolean;
-  evidence: Array<{ id: string; content: string }>;
-  proposedEvidence: Array<{ id: string; content: string }>;
+  evidence: Array<{ id: string; content: string; createdAt?: number }>;
+  proposedEvidence: Array<{ id: string; content: string; createdAt?: number }>;
 }
 export interface StudioCoreBlock {
   scopeKey: string; key: string; label: string; content: string; visibility: string; revision: number; updatedAt: number;
@@ -74,19 +89,9 @@ export interface StudioMetrics {
   samples: StudioMetricSample[];
   totals: { cachedTokens: number; promptTokens: number; completionTokens: number };
 }
-export interface StudioRecallHit {
-  seq: number; atomId: string; scopeKey: string; visibility: string; content: string; score: number;
-  enrichedText?: string; paths?: string[];
-}
-export interface StudioRecallResult {
-  hits: StudioRecallHit[];
-  text: string;
-  /** 服务端本次是否真的带上了查询向量；false 表示热/冷两路被跳过（无嵌入模型或嵌入失败）。 */
-  embeddingAvailable?: boolean;
-  debug: {
-    paths: Array<{ path: string; candidates: number; allowed: number; added: number; ms: number; supersededDropped?: number }>;
-    candidates?: number; allowed?: number; final?: number; truncated?: boolean; ms?: number;
-  };
+export interface StudioRecallDebug {
+  paths: Array<{ path: string; candidates: number; allowed: number; added: number; ms: number; supersededDropped?: number }>;
+  candidates?: number; allowed?: number; final?: number; truncated?: boolean; ms?: number;
 }
 export interface StudioProactiveRhythmConfig {
   enabled: boolean;
@@ -223,7 +228,7 @@ export interface StudioTrace {
   };
   gateDecisions?: Array<{ node: string; allowed: boolean; reason?: string; deduction?: number; detail?: Record<string, unknown> }>;
   effects?: Array<{ type: string; ok: boolean }>;
-  recallDebug?: StudioRecallResult['debug'];
+  recallDebug?: StudioRecallDebug;
   parameters?: Record<string, unknown> & { timings?: Record<string, number> };
   error?: string;
   personaId?: string;
@@ -508,8 +513,9 @@ export function rollbackSupersedeBatch(atomId: string, scopeKey: string, persona
   return api<{ ok: boolean }>('POST', `/api/cognitive/supersede/batch/${encodeURIComponent(atomId)}/rollback`, { scopeKey, personaId });
 }
 
-export async function fetchMemoryReviews(scopeKey: string, personaId?: string): Promise<StudioMemoryReview[]> {
-  const data = await api<{ reviews: StudioMemoryReview[] }>('GET', `/api/cognitive/reviews${qs({ scopeKey, personaId, status: 'pending' })}`);
+export async function fetchMemoryReviews(scopeKey: string, personaId?: string,
+  status: NonNullable<StudioMemoryReview['status']> = 'pending'): Promise<StudioMemoryReview[]> {
+  const data = await api<{ reviews: StudioMemoryReview[] }>('GET', `/api/cognitive/reviews${qs({ scopeKey, personaId, status })}`);
   return data.reviews;
 }
 
@@ -540,10 +546,6 @@ export async function fetchMetrics(scopeKey: string, days = 7): Promise<StudioMe
     throw new Error('工作记忆统计响应格式无效');
   }
   return data;
-}
-
-export function recallSandbox(input: { scopeKey: string; text: string; limit?: number }): Promise<StudioRecallResult> {
-  return api<StudioRecallResult>('POST', '/api/cognitive/recall-sandbox', input);
 }
 
 export function fetchProactive(scopeKey: string): Promise<StudioProactive> {
@@ -811,6 +813,7 @@ export async function fetchHealth(scopeKey: string): Promise<StudioHealth> {
 export async function createClaim(input: {
   scopeKey: string;
   content: string;
+  temporal?: StudioGraphClaimMetadata['temporal'];
   subjectKey?: string;
   anchors?: string[];
   sourceAtomIds?: string[];

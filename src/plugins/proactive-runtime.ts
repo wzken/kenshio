@@ -1,6 +1,7 @@
 import type { Context } from '../contracts.ts';
 import { turnInputObserved } from '../engine/contracts.ts';
 import { createProactiveScheduler } from '../engine/proactive/scheduler.ts';
+import { careInspectors } from '../engine/proactive/care.ts';
 import { createProactiveFeedback, createProactiveInputObserver } from '../engine/proactive/feedback.ts';
 import { createProactiveReplyGenerator } from '../engine/proactive/reply.ts';
 import { createProactiveConfigStore } from '../ledger/proactive-config.ts';
@@ -37,6 +38,7 @@ export function apply(ctx: Context, config: Config): void {
     privacy: cognitive.privacy,
     getRecall,
     get allowOpenLoops() { return canReadMemory(); },
+    get allowCare() { return config.enableProactive && cognitive.longTermMode === 'full' && !lifetime.signal.aborted; },
     media: media.proactiveMemeEnabled === true ? media : undefined,
     platform,
     getOutboundSafety: () => {
@@ -66,6 +68,7 @@ export function apply(ctx: Context, config: Config): void {
   let stopped = false;
   const active = new Set<ReturnType<typeof scheduler.tick>>();
   const proactive: typeof scheduler = {
+    inspectCare: scheduler.inspectCare,
     scheduleFollowup(input) {
       if (stopped) throw new Error('proactive-runtime stopped');
       return scheduler.scheduleFollowup(input);
@@ -80,6 +83,7 @@ export function apply(ctx: Context, config: Config): void {
   };
   ctx.provide('feedback', feedback);
   ctx.provide('proactive', proactive);
+  careInspectors.set(db, scheduler.inspectCare);
   const observeInput = createProactiveInputObserver(db, configStore, feedback);
   ctx.on(turnInputObserved, (input, synthetic) => {
     if (!stopped) observeInput(input, synthetic);
@@ -101,6 +105,7 @@ export function apply(ctx: Context, config: Config): void {
   }, config.enableProactive ? config.intervalMs ?? 60_000 : undefined);
   async function stop(): Promise<void> {
     stopped = true;
+    if (careInspectors.get(db) === scheduler.inspectCare) careInspectors.delete(db);
     lifetime.abort(new Error('proactive-runtime stopped'));
     await Promise.allSettled([job.stop(), ...active]);
   }

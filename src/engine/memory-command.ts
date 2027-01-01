@@ -345,7 +345,7 @@ async function executeDistill({ ctx, signal, event, scopeKey, personaContext }: 
     return [
       `🧪 蒸馏完成（${scopeKey}）`,
       `处理 ${result.processed} 条 · 新增 ${result.claims} · 更替 ${result.supersedes} · 关系 ${result.relations}`,
-      `Token：${result.tokensUsed}`,
+      `用量：${result.tokensUsed} token`,
     ].join('\n');
   } catch (error) {
     if (signal.aborted) throw error;

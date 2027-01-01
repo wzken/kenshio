@@ -23,11 +23,14 @@ import { LONG_TERM_SOURCE_SQL } from './learning-policy.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { memoryMeta, sourceTrustRank } from './source-trust.ts';
 import { OPEN_LOOP_STATUS, openLoopExpiry, resolveOpenLoop } from './open-loops.ts';
-import { memoryDate, memoryDayBounds } from './memory-time.ts';
+import { evidencePeriod, memoryDate, memoryDayBounds } from './memory-time.ts';
+import { claimTimeHint, classifyTemporalClaim, reservedPortrait, type ClaimTime } from './temporal-claim.ts';
 import { enqueueOpenLoopFollowup } from './open-loop-followup.ts';
 import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
 import { createCognitiveLedger } from './service.ts';
 import { createDeadline, raceWithSignal } from '../engine/timeout.ts';
+import type { DreamProgress } from './dream-scheduler.ts';
+import { explicitState } from './connection.ts';
 
 /**
  * 单一云端 Distiller：
@@ -81,7 +84,8 @@ const DISTILL_SYSTEM_PROMPT = [
   '长期事实省略 expiresAt；临时事实与长期事实不得互相更替，同类临时事实仅能更替具有相同 expiresAt 的事实。',
   '每条新事实的 ref 必须唯一，格式为 new:1、new:2 等。关系端点只能是上述新事实 ref 或已有事实列表的 id。',
   '更替只能用新事实的 ref 指向已有事实列表中同 subjectKey 的活跃事实，每条新事实最多更替一条。重复事实无需再次提取。',
-  '输出结构：{"claims":[{"ref":string,"content":string,"subjectKey":string,"category":"preference|identity|project_fact|correction|temporary","expiresAt":number,"dueAt":number,"resolvesOpenLoopId":string,"confidence":number,"anchors":string[],"sourceSeqs":number[]}],',
+  '区分事实、计划与回忆：temporal=current 表示现状，plan 表示计划或意向，past 表示过去。不同时间状态请拆开，不要把计划当作已完成或覆盖现状。保留转述和不确定措辞，推断、转述用 reported=true，不能自行声明信源等级。',
+  '输出结构：{"claims":[{"ref":string,"content":string,"subjectKey":string,"category":"preference|identity|project_fact|correction|temporary","temporal":"current|plan|past","reported":boolean,"expiresAt":number,"dueAt":number,"resolvesOpenLoopId":string,"confidence":number,"anchors":string[],"sourceSeqs":number[]}],',
   '"relations":[{"srcRef":string,"dstRef":string,"evidence":string}],',
   '"supersedes":[{"srcRef":string,"targetAtomId":string}]}。',
 ].join('\n');
@@ -90,6 +94,8 @@ const NOISE_UTTERANCE_RE = /^(?:1|你好(?:呀|啊)?|您好|hi|hello|在吗|测�
 const ENTITY_OR_CONVENTION_RE = /\d{2,}|\d+(?:号|点|天|周|月|年|人|次|版|区|群|键)|[a-z]{2,}\d+|\d+[a-z]{2,}|[@#][^\s]+/iu;
 
 export interface DistilledUtterancePruneOptions {
+  /** Manual runs target only one conversation's shared partition. */
+  sharedScope?: ScopeKey;
   now?: number;
   maxAgeMs?: number;
   recentLimit?: number;
@@ -140,7 +146,10 @@ function pruneThresholds(options: DistilledUtterancePruneOptions, now: number) {
   return { cutoff, recentLimit, limit };
 }
 
-function prunableUtterances(db: Database, { cutoff, recentLimit, limit }: ReturnType<typeof pruneThresholds>, afterSeq: number): PrunableUtterance[] {
+function prunableUtterances(db: Database, { cutoff, recentLimit, limit }: ReturnType<typeof pruneThresholds>, afterSeq: number, scopeKey?: ScopeKey): PrunableUtterance[] {
+  const scope = parseScopeKey(scopeKey);
+  if (scopeKey !== undefined && (!scope || scope.network === 'persona')) throw new Error('Invalid episode scope');
+  const wall = scope && scopeKey && createPrivacyWall(db).clause({ scopeKey, network: scope.network, chatType: scope.chatType }, 'a');
   return db.prepare(
     `SELECT a.seq, a.id, a.scope_key, a.persona_id, a.visibility, a.author_id, a.created_at,
             ${UTTERANCE_ORIGIN} AS origin
@@ -148,6 +157,7 @@ function prunableUtterances(db: Database, { cutoff, recentLimit, limit }: Return
      WHERE a.kind = 'utterance'
        AND a.is_active = 1
        AND a.seq > ? AND ${LONG_TERM_SOURCE_SQL}
+       ${wall ? `AND a.scope_key=? AND a.persona_id IS NULL AND a.visibility=? AND ${wall.sql}` : ''}
        AND ${EPISODE_TOO_LONG} IS NOT 1
        AND ${DISTILLED_UTTERANCE}
        AND (
@@ -160,7 +170,8 @@ function prunableUtterances(db: Database, { cutoff, recentLimit, limit }: Return
        )
      ORDER BY a.seq ASC
      LIMIT ?`,
-   ).all(afterSeq, cutoff, recentLimit - 1, limit) as PrunableUtterance[];
+    ).all(afterSeq, ...(wall && scopeKey ? [scopeKey, scopeVisibility(scopeKey), ...wall.params] : []),
+      cutoff, recentLimit - 1, limit) as PrunableUtterance[];
 }
 
 function pruneUtteranceRows(db: Database, rows: readonly PrunableUtterance[], now: number): number {
@@ -205,7 +216,10 @@ interface ExistingClaim {
   content: string;
   subject_key: string;
   expires_at: number | null;
+  meta?: string;
 }
+
+type TimedDraft = DistillClaimDraft & { temporal?: ClaimTime; reported?: boolean };
 
 interface BackoffRow {
   attempts: number;
@@ -231,13 +245,17 @@ function normalizeClaimText(content: string): string {
 }
 
 
-const RELATIVE_DATE_RE = /([0-9]{1,4})天(前|后)|(?:上|本|这|下)(?:周|星期)([一二三四五六日天])?|前天|昨天|昨日|今天|今日|明天|后天/g;
+const RELATIVE_DATE_RE = /([0-9]{1,4})天(前|后)|(?:[上下](?:个|一)?|[本这])(?:周|星期)([一二三四五六日天])?|[上下](?:个|一)?月|前天|昨天|昨日|今天|今日|明天|后天/g;
 const RELATIVE_OFFSETS: Record<string, number> = { 前天: -2, 昨天: -1, 昨日: -1, 今天: 0, 今日: 0, 明天: 1, 后天: 2 };
 const WEEKDAY_OFFSETS: Record<string, number> = { 一: 0, 二: 1, 三: 2, 四: 3, 五: 4, 六: 5, 日: 6, 天: 6 };
 
 function resolveRelativeDates(content: string, date: string): string {
   return content.replace(RELATIVE_DATE_RE, (word, days: string | undefined, direction: string | undefined, weekday: string | undefined) => {
     const anchor = new Date(`${date}T00:00:00Z`);
+    if (word.endsWith('月')) {
+      anchor.setUTCMonth(anchor.getUTCMonth() + (word.startsWith('下') ? 1 : -1), 1);
+      return `${anchor.getUTCFullYear()}年${anchor.getUTCMonth() + 1}月`;
+    }
     if (days !== undefined) {
       anchor.setUTCDate(anchor.getUTCDate() + Number(days) * (direction === '前' ? -1 : 1));
       return anchor.toISOString().slice(0, 10);
@@ -291,7 +309,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function parseOutput(text: string): DistillOutput | undefined {
+function parseOutput(text: string): (DistillOutput & { claims: TimedDraft[] }) | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
@@ -301,7 +319,7 @@ function parseOutput(text: string): DistillOutput | undefined {
   if (!isRecord(parsed)) return undefined;
 
   const output: {
-    claims: DistillClaimDraft[];
+    claims: TimedDraft[];
     relations: DistillRelationDraft[];
     supersedes: DistillSupersedeDraft[];
   } = { claims: [], relations: [], supersedes: [] };
@@ -325,7 +343,9 @@ function parseOutput(text: string): DistillOutput | undefined {
     }
     const subjectKey = item.subjectKey.trim();
     if (!item.content.trim() || !subjectKey) return undefined;
-    if (subjectKey.startsWith('episode:')) continue;
+    if (subjectKey.startsWith('episode:') || reservedPortrait(subjectKey, {})) continue;
+    if (item.temporal !== undefined && !claimTimeHint(item.temporal)) continue;
+    if (item.reported !== undefined && typeof item.reported !== 'boolean') continue;
     if (typeof item.ref !== 'string' || !/^new:[1-9]\d*$/.test(item.ref) || refs.has(item.ref)) return undefined;
     refs.add(item.ref);
     const category = typeof item.category === 'string' && DISTILL_CLAIM_CATEGORIES.has(item.category as DistillClaimCategory)
@@ -351,6 +371,8 @@ function parseOutput(text: string): DistillOutput | undefined {
       content: item.content,
       subjectKey,
       category,
+      ...(item.temporal ? { temporal: item.temporal } : {}),
+      ...(item.reported ? { reported: true } : {}),
       ...(category === 'temporary' && typeof expiresAt === 'number' ? { expiresAt } : {}),
       ...(dueAt !== undefined ? { dueAt } : {}),
       ...(resolvesOpenLoopId ? { resolvesOpenLoopId } : {}),
@@ -461,6 +483,8 @@ function planEpisodePruning(
     }
     const groups: EpisodeUtterance[][] = [];
     for (const neighbor of partition) {
+      // An explicitly short-lived self report must never become a durable episode.
+      if (neighbor.content && explicitState(neighbor.content)) continue;
       const group = groups.at(-1);
       if (group && neighbor.created_at - group.at(-1)!.created_at <= EPISODE_GAP_MS) group.push(neighbor);
       else groups.push([neighbor]);
@@ -502,7 +526,7 @@ function planEpisodePruning(
   return { windows, deferred, oversized, resumeAfter };
 }
 
-export function createDistiller(options: DistillerOptions): Distiller & {
+export function createDistiller(options: DistillerOptions & { progress?: DreamProgress }): Distiller & {
   pendingPartitions(limit: number): DistillPartition[];
   distillPartition(scopeKey: ScopeKey, personaId: string | null): Promise<DistillResult>;
   pruneWithEpisodes(options?: DistilledUtterancePruneOptions): Promise<number>;
@@ -621,7 +645,7 @@ export function createDistiller(options: DistillerOptions): Distiller & {
     const clause = privacy.clause({ scopeKey, network: scope.network, chatType: scope.chatType }, 'a',
       personaId === null ? undefined : { personaContext: { personaId, memoryMode: 'persona' } });
     return db.prepare(
-      `SELECT a.id, substr(a.content, 1, ?) AS content, a.subject_key, a.expires_at
+      `SELECT a.id, substr(a.content, 1, ?) AS content, a.subject_key, a.expires_at, a.meta
        FROM fts_atoms JOIN atoms a ON a.seq = fts_atoms.rowid
        WHERE fts_atoms MATCH ? AND ${clause.sql}
          AND a.kind = 'claim' AND a.is_active = 1 AND (a.expires_at IS NULL OR a.expires_at > ?)
@@ -689,9 +713,12 @@ export function createDistiller(options: DistillerOptions): Distiller & {
     scopeKey: string,
     visibility: Visibility,
     personaId: string | null,
-    claim: DistillClaimDraft,
+    claim: TimedDraft,
     evidenceRows: readonly UtteranceRow[],
     now: number,
+    temporal: ClaimTime,
+    period: ReturnType<typeof evidencePeriod>,
+    sourceTrust: MemorySourceTrust,
     targetAtomId?: string,
   ): string | undefined {
     if (claim.confidence < MIN_CLAIM_CONFIDENCE) return undefined;
@@ -700,19 +727,21 @@ export function createDistiller(options: DistillerOptions): Distiller & {
     if (!normalized) return undefined;
     const existing = claim.resolvesOpenLoopId ? [] : db
       .prepare(
-        `SELECT content FROM atoms
+        `SELECT content, meta FROM atoms
          WHERE kind = 'claim' AND is_active = 1 AND (expires_at IS NULL OR expires_at > ?) AND expires_at IS ? AND scope_key = ? AND visibility = ? AND persona_id IS ? AND subject_key = ?`,
       )
-      .all(now, claim.expiresAt ?? null, scopeKey, visibility, personaId, claim.subjectKey) as Array<{ content: string }>;
-    if (existing.some((row) => normalizeClaimText(row.content) === normalized)) return undefined;
-
-    const sourceTrust = trustForDraft(visibility, claim.subjectKey, evidenceRows);
+      .all(now, claim.expiresAt ?? null, scopeKey, visibility, personaId, claim.subjectKey) as Array<{ content: string; meta: string }>;
+    if (existing.some((row) => normalizeClaimText(row.content) === normalized
+      && classifyTemporalClaim(row.content, memoryMeta(row.meta)).temporal === temporal)) return undefined;
     if ((claim.dueAt !== undefined || claim.resolvesOpenLoopId) && sourceTrustRank(sourceTrust) < 3) return undefined;
     const saved = writeUntrustedClaim(db, {
       scopeKey: scopeKey as ScopeKey, visibility, personaId: personaId ?? undefined,
       content: claim.content, subjectKey: claim.subjectKey, anchors: claim.anchors,
       sourceAtomIds: evidenceRows.map(({ id }) => id), targetAtomId, createdAt: now, expiresAt: claim.expiresAt,
       meta: { distilled: true, category: claim.category, confidence: claim.confidence, sourceTrust,
+        ...(temporal !== 'current' || claim.temporal ? { temporal } : {}),
+        ...(evidenceRows.length ? { temporalSourceAt: Math.max(...evidenceRows.map(row => row.created_at)) } : {}),
+        ...period,
         ...(claim.dueAt !== undefined ? { openLoop: { dueAt: claim.dueAt, status: 'open' } } : {}) },
     }, 'append');
     return saved && 'atomId' in saved ? saved.atomId : undefined;
@@ -753,6 +782,7 @@ export function createDistiller(options: DistillerOptions): Distiller & {
            ORDER BY a.seq ASC LIMIT ?`,
         )
         .all(scopeKey, visibility, personaId, cursor, batchSize) as Array<UtteranceRow & { eligible: number }>;
+      options.progress?.('scanned', pending.length);
       if (pending.length === 0) {
         return { ok: true, skipped: 'empty', ...base };
       }
@@ -761,7 +791,8 @@ export function createDistiller(options: DistillerOptions): Distiller & {
         AND a.kind = 'utterance' AND a.is_active = 1 AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ?
         AND ${LONG_TERM_SOURCE_SQL} AND ${eligibleReviewEvidenceSql('a')}`);
       const sourceAt = (seq: number) => findSource.get(seq, scopeKey, visibility, personaId);
-      const meaningful = pending.flatMap(({ eligible, ...row }) => eligible && !isLowValueUtterance(row.content) ? [row] : []);
+      const meaningful = pending.flatMap(({ eligible, ...row }) => eligible && !isLowValueUtterance(row.content)
+        && !(row.author_id && memoryMeta(row.meta).origin === 'inbound' && explicitState(row.content)) ? [row] : []);
       if (meaningful.length === 0) {
         writeCursor(partitionKey, lastSeq, now);
         return {
@@ -808,7 +839,8 @@ export function createDistiller(options: DistillerOptions): Distiller & {
               return utterancePromptLine(row, timezone, alias);
             }).join('\n'), ...(candidates.length > 0 ? [
               '已有相关活跃事实：',
-              ...candidates.map(({ id, content, subject_key, expires_at }) => JSON.stringify({ id, subjectKey: subject_key, content, expiresAt: expires_at })),
+              ...candidates.map(({ id, content, subject_key, expires_at, meta }) => JSON.stringify({ id, subjectKey: subject_key, content,
+                expiresAt: expires_at, ...classifyTemporalClaim(content, memoryMeta(meta ?? '{}')) })),
             ] : []), ...(loops.length > 0 ? ['待结案承诺（包括逾期项）：', ...loops.map((row) => JSON.stringify(row))] : [])].join('\n'),
           },
         ],
@@ -819,6 +851,7 @@ export function createDistiller(options: DistillerOptions): Distiller & {
       let responseText: string;
       let usage: LlmUsage | undefined;
       try {
+        options.progress?.('calls');
         const response = await raceWithSignal(llm.chat(request), options.signal);
         options.signal?.throwIfAborted();
         responseText = response.text;
@@ -837,6 +870,8 @@ export function createDistiller(options: DistillerOptions): Distiller & {
       }
 
       const tokensUsed = recordUsage(now, usage);
+      options.progress?.('tokens', tokensUsed);
+      if (usage) options.progress?.('reported');
       const budget = budgetSnapshot(now);
       const output = parseOutput(responseText);
       if (!output) {
@@ -866,7 +901,7 @@ export function createDistiller(options: DistillerOptions): Distiller & {
           const replacements = new Map((output.supersedes ?? []).map((item) => [item.srcRef, item.targetAtomId]));
           let claims = 0;
           let supersedes = 0;
-          for (const draft of output.claims ?? []) {
+          for (const draft of output.claims) {
             const evidenceRows = meaningful.filter((row) => draft.sourceSeqs?.includes(row.seq));
             const dates = new Set(evidenceRows.map((row) => memoryDate(row.created_at, timezone)));
             const content = dates.size === 1 ? resolveRelativeDates(draft.content, [...dates][0]!) : draft.content;
@@ -882,13 +917,32 @@ export function createDistiller(options: DistillerOptions): Distiller & {
               || !openLoops(scopeKey, visibility, personaId, authors).some((row) => row.id === loopId))) continue;
             if (target && (!candidateIds.has(target) || !activeClaim(scopeKey, visibility, personaId, target, writeNow))) continue;
             if (target && !candidates.some((candidate) => candidate.id === target && candidate.subject_key === claim.subjectKey && candidate.expires_at === (claim.expiresAt ?? null))) continue;
-            const id = insertClaim(scopeKey, visibility, personaId, claim, evidenceRows, writeNow, target);
+            // A model can downgrade certainty but cannot turn a future intention into a completed event.
+            const spoken = evidenceRows.filter(row => row.author_id && memoryMeta(row.meta).origin === 'inbound');
+            const periods = spoken.map(row => evidencePeriod(resolveRelativeDates(row.content, memoryDate(row.created_at, timezone)), row.created_at, timezone));
+            const period = periods.every(p => p && p.validFrom === periods[0]?.validFrom && p.validUntil === periods[0]?.validUntil)
+              ? periods[0] : undefined;
+            const hint = classifyTemporalClaim(draft.content, { temporal: draft.temporal });
+            const origins = spoken.map(row => classifyTemporalClaim(row.content, memoryMeta(row.meta)));
+            const plan = draft.dueAt !== undefined || hint.temporal === 'plan' || origins.some(o => o.temporal === 'plan')
+              || (period && period.validFrom > Math.max(...spoken.map(row => row.created_at)));
+            const past = hint.temporal === 'past' || origins.some(o => o.temporal === 'past')
+              || (period && period.validUntil < Math.min(...spoken.map(row => row.created_at)));
+            const temporal = plan ? 'plan' : past ? 'past' : 'current';
+            if (loopId && temporal === 'plan') continue;
+            const trust = trustForDraft(visibility, claim.subjectKey, evidenceRows);
+            const reported = claim.reported || hint.basis === 'reported' || origins.some(o => o.basis === 'reported');
+            const sourceTrust = reported && sourceTrustRank(trust) >= 3 ? 'model_or_third_party' : trust;
+            const previous = candidates.find(candidate => candidate.id === target);
+            const replace = previous && temporal === 'current'
+              && classifyTemporalClaim(previous.content, memoryMeta(previous.meta ?? '{}')).temporal === 'current' ? target : undefined;
+            const id = insertClaim(scopeKey, visibility, personaId, claim, evidenceRows, writeNow, temporal, period, sourceTrust, replace);
             if (!id) continue;
             if (claim.dueAt !== undefined) enqueueOpenLoopFollowup(db, id, claim.dueAt, writeNow);
             if (loopId) resolveOpenLoop(db, loopId, id, writeNow);
             newIds.set(claim.ref, id);
             claims += 1;
-            if (target) supersedes += 1;
+            if (replace) supersedes += 1;
           }
 
           const resolveRef = (ref: string): string | undefined => {
@@ -941,9 +995,12 @@ export function createDistiller(options: DistillerOptions): Distiller & {
     const at = pruneOptions.now ?? nowFn();
     const timezone = (typeof options.timezone === 'function' ? options.timezone() : options.timezone)?.trim() || 'Asia/Shanghai';
     const thresholds = pruneThresholds(pruneOptions, at);
-    const cursor = Number(getLedgerMeta(db, EPISODE_PRUNE_CURSOR) ?? 0);
-    let rows = prunableUtterances(db, thresholds, cursor);
-    if (rows.length === 0 && cursor > 0) rows = prunableUtterances(db, thresholds, 0);
+    const { sharedScope } = pruneOptions;
+    const cursorKey = sharedScope ? `${EPISODE_PRUNE_CURSOR}:shared:${sharedScope}` : EPISODE_PRUNE_CURSOR;
+    const cursor = Number(getLedgerMeta(db, cursorKey) ?? 0);
+    let rows = prunableUtterances(db, thresholds, cursor, sharedScope);
+    if (rows.length === 0 && cursor > 0) rows = prunableUtterances(db, thresholds, 0, sharedScope);
+    options.progress?.('scanned', rows.length);
     if (rows.length === 0) return 0;
     const { windows, deferred, oversized, resumeAfter } = planEpisodePruning(db, rows, timezone, at, thresholds);
     if (oversized.length) {
@@ -954,6 +1011,7 @@ export function createDistiller(options: DistillerOptions): Distiller & {
     }
     const cognitive = createCognitiveLedger(db);
     let pruned = pruneUtteranceRows(db, rows.filter((row) => !deferred.has(row.seq)), at);
+    options.progress?.('written', pruned);
     const eligible = db.prepare(`SELECT a.content FROM atoms a WHERE a.seq = ? AND a.kind = 'utterance'
       AND a.is_active = 1 AND ${eligibleReviewEvidenceSql('a')}`).pluck();
     const continueEpisode = db.prepare(`UPDATE atoms SET meta = json_set(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END,
@@ -964,19 +1022,21 @@ export function createDistiller(options: DistillerOptions): Distiller & {
     const signal = options.signal && pruneOptions.signal ? AbortSignal.any([options.signal, pruneOptions.signal]) : options.signal ?? pruneOptions.signal;
     for (const { groupId, rows: window, prompt, continuation } of windows) {
       if (calls >= 4) break;
-      if (!budgetSnapshot(nowFn()).remaining) break;
+      if (!budgetSnapshot(nowFn()).remaining) { options.progress?.('deferred'); break; }
       if (blockedGroups.has(groupId)) continue;
       const first = window[0]!;
       const last = window[window.length - 1]!;
       const windowKey = `episode:${first.id}`;
       const backoff = readBackoff(windowKey);
       if ((backoff && backoff.next_at > nowFn()) || !sourcesUnchanged(window)) {
+        options.progress?.('deferred');
         blockedGroups.add(groupId);
         continue;
       }
       calls += 1;
       const deadline = createDeadline(signal, 30_000, 'EPISODE_SUMMARY_DEADLINE');
       try {
+        options.progress?.('calls');
         const response = await raceWithSignal(llm.chat({
           task: 'distill', priority: 'background',
           sessionId: `episode:${first.scope_key}`,
@@ -988,7 +1048,9 @@ export function createDistiller(options: DistillerOptions): Distiller & {
           signal: deadline.signal,
         }), deadline.signal);
         signal?.throwIfAborted();
-        recordUsage(nowFn(), response.usage);
+        const tokens = recordUsage(nowFn(), response.usage);
+        options.progress?.('tokens', tokens);
+        if (response.usage) options.progress?.('reported');
         const content = response.text.trim();
         if (!content || [...content].length > 180) throw new Error('invalid episode summary length');
         const removed = db.transaction(() => {
@@ -1005,10 +1067,15 @@ export function createDistiller(options: DistillerOptions): Distiller & {
           return pruneUtteranceRows(db, window, at);
         }).immediate();
         pruned += removed;
+        if (removed) {
+          options.progress?.('written', removed);
+          options.progress?.('secondary');
+        }
         if (!removed) blockedGroups.add(groupId);
       } catch (error) {
         signal?.throwIfAborted();
         blockedGroups.add(groupId);
+        options.progress?.('errors');
         recordBackoff(windowKey, nowFn(), error instanceof Error ? error.message : String(error));
         console.warn('[distiller] episode summary could not be saved', error);
       } finally {
@@ -1017,7 +1084,7 @@ export function createDistiller(options: DistillerOptions): Distiller & {
     }
     // Rotate across candidate pages even when the oldest page is waiting on a cutoff or provider backoff.
     const nextCursor = resumeAfter ?? (rows.length < thresholds.limit ? 0 : rows.at(-1)!.seq);
-    setLedgerMetaValue(db, EPISODE_PRUNE_CURSOR, String(nextCursor), at);
+    setLedgerMetaValue(db, cursorKey, String(nextCursor), at);
     return pruned;
   }
 

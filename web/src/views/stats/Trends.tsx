@@ -93,7 +93,7 @@ export function UsageTrend({ summary: s }: { summary: Summary }) {
     const value = mode === 'cache' ? hitRate(row) : row[mode];
     const detail = mode === 'cache' ? `${pct(value)}（${count(row.cachedTokens)} / ${count(row.promptTokens)}）`
       : mode === 'attempts' ? `尝试 ${count(row.attempts)} 次，失败 ${count(row.failures)} 次`
-      : mode === 'calls' ? `${count(row.calls)} 条用量` : `${count(row.totalTokens)} 词元`;
+      : mode === 'calls' ? `${count(row.calls)} 条用量` : `${count(row.totalTokens)} token`;
     return { start: row.start, value, detail, failures: mode === 'attempts' ? row.failures : 0 };
   });
   return <div className={pair}>
@@ -107,8 +107,8 @@ export function UsageTrend({ summary: s }: { summary: Summary }) {
         </div>
       </div>
       <Chart key={mode} bars={bars} rate={mode === 'cache'} />
-      <p className={cn(muted, 'mt-4')}>{mode === 'cache' ? '缓存命中词元 ÷ 输入词元。圆点表示无输入，短线表示命中率为零。'
-        : mode === 'attempts' ? '橙色部分为失败尝试，重试单独计次。' : mode === 'calls' ? '仅统计驱动上报的用量条数。' : '输入与输出词元之和，缓存命中不重复计入。'}</p>
+      <p className={cn(muted, 'mt-4')}>{mode === 'cache' ? '缓存命中 token 数 ÷ 输入 token 数。圆点表示无输入，短线表示命中率为零。'
+        : mode === 'attempts' ? '橙色部分为失败尝试，重试单独计次。' : mode === 'calls' ? '仅统计驱动上报的用量条数。' : '输入与输出 token 数之和，缓存命中不重复计入。'}</p>
     </section>
     <section className={cn(panel, 'p-5')}>
       <h2 className="font-semibold">AI 用量统计</h2>

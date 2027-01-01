@@ -46,7 +46,7 @@ export function UsageTrend({ available, onDetails, onEnable }: {
 
   const series = hours && trendSeries(hours, metric);
   const focus = selected ?? series?.values.lastIndexOf(series.peak) ?? 0;
-  const unit = metric === 'calls' ? '次' : 'Token';
+  const unit = metric === 'calls' ? '次' : 'token';
   const loading = available && hours === undefined;
   return (
     <section aria-label="模型用量趋势" aria-busy={loading} className="flex min-w-0 flex-col">
@@ -56,7 +56,7 @@ export function UsageTrend({ available, onDetails, onEnable }: {
           {(['calls', 'tokens'] as const).map(key => (
             <button key={key} type="button" aria-pressed={key === metric} onClick={() => { setMetric(key); setSelected(undefined); }}
               className={cn('cursor-pointer rounded-full px-3 py-1.5', key === metric ? 'bg-[var(--coss-surface)] font-medium shadow-sm' : 'text-[var(--coss-muted)]')}>
-              {key === 'calls' ? '调用' : 'Token'}
+              {key === 'calls' ? '调用' : 'token'}
             </button>
           ))}
         </div>}

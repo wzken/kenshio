@@ -46,7 +46,7 @@ function Breakdown({ summary }: { summary: Summary }) {
             onClick={() => { setMode(key); select(undefined); }}
             className={cn('cursor-pointer rounded-full px-3 py-2 text-[13px] font-medium', mode === key
               ? 'bg-[var(--coss-brand-soft)] text-[var(--coss-brand-fg)]' : 'text-[var(--coss-muted)] hover:text-[var(--coss-text)]')}>
-            {key === 'byBot' ? '按机器人实例' : '按模型统计 Token'}
+            {key === 'byBot' ? '按机器人实例' : '按模型统计 token'}
           </button>)}
         </div>
         <span className={muted}>按总用量排序 · 选择条目查看详情</span>
@@ -102,8 +102,8 @@ export function Statistics({ summary: s, messages }: { summary?: Summary; messag
   return <>
     <section aria-label="核心指标" className={cn(panel, 'grid grid-cols-2 xl:grid-cols-4')}>
       <Metric name="已入账消息" value={msgCount == null ? '—' : count(msgCount)} hint="真人入站消息" values={messages?.trend.map((bar) => bar.count) ?? []} />
-      <Metric name="总用量（词元）" value={s ? count(s.totalTokens) : '—'} hint={s ? `输入 ${count(s.promptTokens)} · 输出 ${count(s.completionTokens)}` : '输入与输出之和'} values={s?.trend.map((bar) => bar.totalTokens) ?? []} />
-      <Metric name="输入缓存命中率" value={pct(s ? hitRate(s) : null)} hint={s ? `命中 ${count(s.cachedTokens)} / 输入 ${count(s.promptTokens)}` : '命中词元 ÷ 输入词元'} values={s?.trend.map(hitRate) ?? []} />
+      <Metric name="总用量（token）" value={s ? count(s.totalTokens) : '—'} hint={s ? `输入 ${count(s.promptTokens)} · 输出 ${count(s.completionTokens)}` : '输入与输出之和'} values={s?.trend.map((bar) => bar.totalTokens) ?? []} />
+      <Metric name="输入缓存命中率" value={pct(s ? hitRate(s) : null)} hint={s ? `命中 ${count(s.cachedTokens)} / 输入 ${count(s.promptTokens)}` : '命中 token 数 ÷ 输入 token 数'} values={s?.trend.map(hitRate) ?? []} />
       <Metric name="模型尝试" value={s ? count(s.attempts) : '—'} hint={s ? `失败 ${count(s.failures)} 次 · 失败率 ${pct(s.failureRate)}` : '重试单独计次'} values={s?.trend.map((bar) => bar.attempts) ?? []} />
       {s && <p className={cn(muted, 'col-span-full flex flex-wrap gap-x-5 gap-y-1 border-t border-[var(--coss-border)] px-5 py-3')}>
         <span>{s.range === '1h' ? '最近 60 分钟' : '含当前未结束的小时 · 最后一段仍在统计'}</span>

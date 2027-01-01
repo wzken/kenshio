@@ -17,7 +17,9 @@ import ForceGraph2D, {
 } from 'react-force-graph-2d';
 import {
   ArrowUpRight,
+  BookUser,
   BookOpen,
+  ChartColumn,
   ClipboardCheck,
   Compass,
   Expand,
@@ -71,6 +73,13 @@ import { emitToast as showToast } from '../../lib/use-toast';
 import { ScopeField } from '../../components/ScopeField';
 import { MemoryReviews } from './MemoryReviews';
 import { MemoryWorkbench } from './MemoryWorkbench';
+import { MemoryOverview } from './MemoryOverview';
+import { MemoryPortraits } from './MemoryPortraits';
+import { ProfileEditor } from './ProfileEditor';
+import { ProfilePicker } from './ProfilePicker';
+import { MemoryToolNav, MemoryToolView } from './MemoryToolView';
+import type { MemoryTool } from '../../navigation';
+import type { MemoryQuery } from './MemoryQuery';
 import { parseScopeKey } from '../../../../src/ledger/scope-key';
 import { Button, Modal } from '../../components/ui/coss';
 import './space-lens.css';
@@ -320,8 +329,17 @@ function drawOrbitalRing(
   ctx.restore();
 }
 
+type MemoryView = 'overview' | 'list' | 'portraits' | 'graph' | 'reviews';
+
 interface SpaceProps {
   theme: 'light' | 'dark';
+  tool?: MemoryTool;
+  onToolChange?: (tool?: MemoryTool) => void;
+  onProactive?: () => void;
+  onOpenAtom?: (id: string) => void;
+  proactiveAvailable?: boolean;
+  recallAvailable?: boolean;
+  initialView?: MemoryView;
   scope: ScopeSelection;
   focusAtomId?: string;
   onFocusApplied?: () => void;
@@ -331,32 +349,57 @@ interface SpaceProps {
 
 export function SpaceLens(props: SpaceProps): React.JSX.Element {
   const { scope, managementAvailable, distillAvailable } = props;
-  const valid = parseScopeKey(scope.scopeKey);
+  const [view, rememberView] = React.useState<MemoryView>(props.initialView ?? 'overview');
+  const [choosing, setChoosing] = React.useState(false);
+  const [openSeq, nextOpen] = React.useReducer(n => n + 1, 0);
+  const [retentionFocus, setRetentionFocus] = React.useState<{ key: string; seq: number }>();
+  const parsed = parseScopeKey(scope.scopeKey);
+  const valid = parsed && parsed.network !== 'persona';
   const writable = managementAvailable && distillAvailable;
+  const tool = managementAvailable ? props.tool : undefined;
+  const navigate = (next?: MemoryTool) => {
+    setRetentionFocus(undefined);
+    props.onToolChange?.(next);
+  };
   return <div className="memory-space">
+    {managementAvailable && <MemoryToolNav tool={tool} navigate={navigate} />}
     <div className="memory-scope">
       <h2><MessageCircle size={16} />对话空间</h2>
       <ScopeField compact scopes={scope.scopes} value={scope.scopeKey} onChange={scope.setScopeKey}
         loading={scope.loading} error={scope.error} manual={scope.manual} onManualChange={scope.setManual} onReload={scope.reload} />
+      {(tool || valid) && managementAvailable && <Button variant="outline" size="sm" onClick={() => setChoosing(true)}><BookUser size={14} />{tool ? '按账号选择' : '按账号找画像'}</Button>}
       {valid && <div className="memory-access">
         <strong><ShieldCheck size={14} />共享分区 · {writable ? '允许学习' : managementAvailable ? '禁止新增与修正' : '仅浏览记忆'}</strong>
         <p>{scope.scopeKey} · 不含独立人格记忆</p>
       </div>}
     </div>
-    {valid ? <ScopedSpace key={JSON.stringify([scope.scopeKey, managementAvailable, writable])} {...props} distillAvailable={writable} />
+    {managementAvailable && choosing && <ProfilePicker conversation={!!tool} close={() => setChoosing(false)} choose={key => {
+      props.onFocusApplied?.(); scope.setScopeKey(key); scope.setManual(false); if (!tool) rememberView('portraits'); nextOpen(); setChoosing(false);
+    }} />}
+    {tool ? <MemoryToolView key={JSON.stringify([tool, scope.scopeKey, writable, openSeq])}
+      tool={tool} scopeKey={valid ? scope.scopeKey : ''} writable={writable} recallAvailable={!!props.recallAvailable}
+      proactiveAvailable={!!props.proactiveAvailable} onProactive={() => props.onProactive?.()}
+      choose={() => setChoosing(true)} onJump={id => props.onOpenAtom?.(id)} navigate={navigate}
+      onReviews={() => { rememberView('reviews'); navigate(); }}
+      initialSeq={retentionFocus?.key === scope.scopeKey ? retentionFocus.seq : undefined}
+      onRetention={seq => { setRetentionFocus({ key: scope.scopeKey, seq }); props.onToolChange?.('retention'); }}
+      onRefresh={scope.reload} /> : valid ? <ScopedSpace key={JSON.stringify([scope.scopeKey, managementAvailable, writable, openSeq])} {...props} distillAvailable={writable}
+      initialView={!managementAvailable && (view === 'portraits' || view === 'reviews') ? 'overview' : view} rememberView={rememberView} />
       : scope.loading ? <p role="status" className="memory-empty">正在加载对话空间…</p>
       : <section className="memory-start" aria-label="选择记忆范围">
           <div>
             <BookOpen size={24} />
             <h3>{scope.scopeKey ? '请检查对话空间标识' : '选择要查看的对话空间'}</h3>
             <p>{scope.manual ? '按「平台:类型:目标」输入完整标识。群聊使用 group，私聊使用 private，目标填写实际群号或会话 ID。'
-              : '可以从上方选择已有会话。还没有记录？先在「聊天」中发送消息，再刷新空间列表。'}</p>
+              : '可以从上方选择已有会话。网页试聊默认不写记忆，需在「插件 → 网页聊天」开启允许写入记忆，确认学习模式后再发送消息。'}</p>
             <div className="flex flex-wrap gap-2">
               <Button size="sm" variant="brand" onClick={() => scope.setManual(!scope.manual)}>{scope.manual ? '从列表选择' : '手填空间标识'}</Button>
+              {managementAvailable && <Button size="sm" variant="outline" onClick={() => setChoosing(true)}><BookUser size={14} />画像管理</Button>}
               <Button size="sm" variant="outline" onClick={scope.reload}>刷新空间列表</Button>
             </div>
           </div>
           <ul>
+            {managementAvailable && <li><BookUser size={17} /><div><strong>管理画像</strong><p>查看私聊偏好、群内约定和成员的发言依据，不与机器人人格混用。</p></div></li>}
             <li><List size={17} /><div><strong>按内容查找</strong><p>用关键词、日期或信源筛选事实和原始对话。</p></div></li>
             <li><Compass size={17} /><div><strong>在星图追溯</strong><p>沿连线核对记忆来源，回放不同时间的关系。</p></div></li>
             <li><ShieldCheck size={17} /><div><strong>按空间隔离</strong><p>只显示所选会话的共享记忆，不含独立人格记忆。</p></div></li>
@@ -367,7 +410,7 @@ export function SpaceLens(props: SpaceProps): React.JSX.Element {
 
 // 作用域或权限变化时整体卸载，隔离草稿、确认回调、证据、媒体缓存与上次撤销。
 function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied: clearExternalFocus,
-  distillAvailable, managementAvailable }: SpaceProps): React.JSX.Element {
+  initialView, rememberView, distillAvailable, managementAvailable }: SpaceProps & { rememberView: (view: MemoryView) => void }): React.JSX.Element {
   const [jump, setJump] = React.useState<string>();
   const [graphAnchor, setGraphAnchor] = React.useState(externalFocus);
   const focusAtomId = externalFocus ?? jump;
@@ -386,6 +429,7 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
     content: string;
     subjectKey: string;
     visibility: ClaimVisibility;
+    temporal?: StudioGraphClaimMetadata['temporal'];
   }>(() => ({ content: '', subjectKey: '', visibility: defaultClaimVisibility(scope.scopeKey) }));
   const [claiming, setClaiming] = React.useState(false);
   const [distilling, setDistilling] = React.useState(false);
@@ -402,7 +446,11 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
       return 'starmap';
     }
   });
-  const [viewMode, setViewMode] = React.useState<'graph' | 'list' | 'reviews'>(externalFocus ? 'graph' : 'list');
+  const [viewMode, setViewMode] = React.useState<MemoryView>(externalFocus ? 'graph' : initialView ?? 'overview');
+  const [browse, setBrowse] = React.useState<{ filter?: Partial<MemoryQuery>; key: number }>({ key: 0 });
+  const [portraitUid, setPortraitUid] = React.useState<string>();
+  const [profileReview, setProfileReview] = React.useState(false);
+  const isGroup = parseScopeKey(scope.scopeKey)?.chatType === 'group';
 
   const [kindFilters, setKindFilters] = React.useState<Record<KindFilter, boolean>>({
     entity: true,
@@ -582,7 +630,7 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
 
   // 拉取记忆健康度
   React.useEffect(() => {
-    if (!scope.scopeKey) {
+    if (!scope.scopeKey || (viewMode !== 'list' && viewMode !== 'graph')) {
       setHealth(null);
       return;
     }
@@ -597,7 +645,7 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
     return () => {
       cancelled = true;
     };
-  }, [scope.scopeKey, reload]);
+  }, [scope.scopeKey, reload, viewMode]);
 
   // 拉取群成员别名（弹窗展开时）
   React.useEffect(() => {
@@ -1139,17 +1187,18 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
   const openEditor = (target?: StudioEvidence['atom']) => {
     if (!distillAvailable || (target && target.kind !== 'claim')) return;
     setCorrection(target);
-    setClaimDraft({ content: target?.content ?? '', subjectKey: '', visibility: defaultClaimVisibility(scope.scopeKey) });
+    setClaimDraft({ content: target?.content ?? '', subjectKey: '', visibility: defaultClaimVisibility(scope.scopeKey), temporal: target?.temporal });
     setClaimOpen(true);
   };
   const handleCreateClaim = async () => {
     if (!distillAvailable || claiming || !claimDraft.content.trim() || claimDraft.content.length > 4000
-      || correction?.content.trim() === claimDraft.content.trim()) return;
+      || (correction?.content.trim() === claimDraft.content.trim() && correction.temporal === claimDraft.temporal)) return;
     setClaiming(true);
     try {
       const res = await createClaim({
         scopeKey: scope.scopeKey,
         content: claimDraft.content.trim(),
+        temporal: claimDraft.temporal,
         ...(correction ? { supersedeAtomId: correction.id } : {
           subjectKey: claimDraft.subjectKey.trim() || undefined, visibility: claimDraft.visibility,
         }),
@@ -1231,7 +1280,7 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
   const handleRevokeMember = (member: StudioMember) => {
     setConfirmState({
       title: `移除成员「${member.alias || member.uid}」别名？`,
-      message: '移除后该成员在本群的别名记录将被收回，不再展示于星图标签中。',
+      message: '撤销此成员凭群成员记录从私聊召回本群共享信息的授权。不会删除画像或聊天原话，新的有效成员事件可重新建立授权。',
       confirmText: '确认移除',
       danger: true,
       run: async () => {
@@ -1271,6 +1320,7 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
   }, [claimOpen, confirmState, membersOpen]);
 
   const selectedNode = selectedId ? nodeById.get(selectedId) : undefined;
+  const memberTarget = evidence?.atom.meta?.portrait === true ? evidence.atom.subjectKey?.match(/^user:([A-Za-z0-9_.@-]{1,128}):portrait\./)?.[1] : undefined;
   const selectedMediaSha = selectedNode?.mediaSha256 ?? evidence?.atom?.mediaSha256;
   const selectedMediaUrl = selectedMediaSha ? scopedMediaUrl(selectedMediaSha, selectedNode?.scopeKey ?? scope.scopeKey) : '';
   const selectedMediaSrc = imageCacheRef.current.get(selectedMediaUrl)?.objectUrl ?? selectedMediaUrl;
@@ -1278,6 +1328,9 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
   const mediaNodeCount = graphData.nodes.filter((n) => Boolean(n.mediaSha256)).length;
   const switchView = (next: typeof viewMode) => {
     if (next === viewMode) return;
+    if (next === 'portraits') setPortraitUid(undefined);
+    if (next === 'reviews') setProfileReview(false);
+    rememberView(next);
     setPlaying(false);
     setSelectedId(undefined);
     setHoveredId(undefined);
@@ -1285,6 +1338,17 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
     if (next === 'graph') setGraphAnchor(undefined);
     else onFocusApplied();
     setViewMode(next);
+  };
+  const jumpToGraph = (id: string) => {
+    switchView('graph');
+    setGraphAnchor(id);
+    setJump(id);
+    setMemoryFilters({});
+    setAtSeq(null);
+  };
+  const openPortrait = (uid: string) => {
+    switchView('portraits');
+    setPortraitUid(isGroup ? uid : undefined);
   };
 
   return (
@@ -1299,7 +1363,9 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {fullscreen && <span className="break-all text-xs text-white">共享分区 · {scope.scopeKey}</span>}
           {!fullscreen && <div role="group" aria-label="记忆视图" className="memory-switch">
+            <button type="button" aria-pressed={viewMode === 'overview'} onClick={() => switchView('overview')}><ChartColumn className="size-4" />记忆概览</button>
             <button type="button" aria-pressed={viewMode === 'list'} onClick={() => switchView('list')}><List className="size-4" />记忆清单</button>
+            {managementAvailable && <button type="button" aria-pressed={viewMode === 'portraits'} onClick={() => switchView('portraits')}><BookUser className="size-4" />画像管理</button>}
             <button type="button" aria-pressed={viewMode === 'graph'} onClick={() => switchView('graph')}><Compass className="size-4" />星图</button>
             {managementAvailable && <button type="button" aria-pressed={viewMode === 'reviews'} onClick={() => switchView('reviews')}><ClipboardCheck className="size-4" />记忆审核</button>}
           </div>}
@@ -1384,17 +1450,27 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
             筛选
           </Button>
           </>}
-          {viewMode === 'list' && distillAvailable && <Button variant="outline" size="sm" loading={distilling} onClick={confirmDistill}>
+          {viewMode === 'portraits' && isGroup && <Button variant="outline" size="sm" onClick={() => setMembersOpen(true)}><Users size={14} />成员授权</Button>}
+          {(viewMode === 'overview' || viewMode === 'list') && distillAvailable && <Button variant="outline" size="sm" loading={distilling} onClick={confirmDistill}>
             <Wand2 className="size-3.5" />整理记忆
           </Button>}
-          {viewMode !== 'reviews' && distillAvailable && <Button variant="brand" size="sm" onClick={() => openEditor()}>
+          {viewMode !== 'reviews' && viewMode !== 'portraits' && distillAvailable && <Button variant="brand" size="sm" onClick={() => openEditor()}>
             <Plus className="size-3" />
             录入记忆
           </Button>}
         </div>
       </div>
 
-      {managementAvailable && <MemoryReviews active={viewMode === 'reviews'} scopeKey={scope.scopeKey} onApproved={refresh} writable={distillAvailable} />}
+      {viewMode === 'overview' && <MemoryOverview scopeKey={scope.scopeKey} revision={reload} health={health}
+        managementAvailable={managementAvailable} onJump={jumpToGraph} onRefresh={refresh} onOpen={switchView}
+        onBrowse={filter => { setBrowse(prev => ({ filter, key: prev.key + 1 })); switchView('list'); }} />}
+      {managementAvailable && viewMode === 'portraits' && <MemoryPortraits scopeKey={scope.scopeKey} revision={reload}
+        onRefresh={refresh} onJump={jumpToGraph} initialUid={portraitUid}
+        onReviews={() => { switchView('reviews'); setProfileReview(true); }}
+        renderEditor={target => <ProfileEditor {...target} scopeKey={scope.scopeKey} revision={reload}
+          writable={distillAvailable} onRefresh={() => { refresh(); scope.reload(); }} onJump={jumpToGraph} />} />}
+      {managementAvailable && <MemoryReviews active={viewMode === 'reviews'} scopeKey={scope.scopeKey} onApproved={refresh}
+        revision={reload} initialKind={profileReview ? 'core_block_proposal' : undefined} writable={distillAvailable} />}
       {viewMode === 'graph' && <div role="group" aria-label="长期记忆筛选" className="memory-graph-filters">
         <select
           aria-label="情景与承诺"
@@ -1439,7 +1515,8 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
         <span className="ml-auto">选择节点查看来源 · 拖动画布或缩放探索</span>
       </div>}
 
-      <MemoryWorkbench active={viewMode === 'list'} scopeKey={scope.scopeKey} revision={reload}
+      <MemoryWorkbench key={browse.key} initialFilter={browse.filter} active={viewMode === 'list'} scopeKey={scope.scopeKey} revision={reload}
+        onPortrait={managementAvailable ? openPortrait : undefined}
         health={health} selectedId={selectedId} evidence={evidence} error={evidenceError}
         mediaSrc={imageCacheRef.current.get(selectedMediaUrl)?.objectUrl} onPreview={setLightboxUrl}
         onSelect={setSelectedId} onRefresh={refresh}
@@ -1447,14 +1524,7 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
         onCorrect={distillAvailable ? openEditor : undefined}
         onArchive={managementAvailable ? handleForget : undefined}
         onRollback={managementAvailable ? handleRollback : undefined}
-        onJump={(id) => {
-          setSelectedId(undefined);
-          setGraphAnchor(id);
-          setJump(id);
-          setMemoryFilters({});
-          setAtSeq(null);
-          setViewMode('graph');
-        }} />
+        onJump={jumpToGraph} />
       {viewMode === 'graph' && (
         <div
           ref={stageRef}
@@ -1938,6 +2008,9 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
                       </>
                     )}
                     <span>{formatRelativeTime(selectedNode.createdAt)}</span>
+                    {evidence?.atom.temporal === 'plan' && <span>计划 · 未证实完成</span>}
+                    {evidence?.atom.temporal === 'past' && <span>过去的情况</span>}
+                    {evidence?.atom.basis === 'reported' && <span>转述或推断</span>}
                     {selectedNode.expiresAt !== undefined && <span>· {selectedNode.expiresAt <= Date.now() ? "已过期" : "有效至"} {formatTime(selectedNode.expiresAt)}</span>}
                     {selectedNode.rawKind === 'claim' && selectedNode.accessCount !== undefined && <span>· 访问 {selectedNode.accessCount} 次</span>}
                     <span>·</span>
@@ -2054,7 +2127,7 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
                         <p className="text-[12px] opacity-55">暂无衍生证据记录</p>
                       )}
 
-                      {evidence?.supersedes && evidence.supersedes.length > 0 && (
+                      {!evidence?.atom.memberField && evidence?.supersedes && evidence.supersedes.length > 0 && (
                         <div className="space-y-1.5 pt-1">
                           {evidence.supersedes.map((sup) => (
                             <div
@@ -2084,9 +2157,13 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
                   {formatScopeKey(scope.scopeKey).label}
                 </span>
                 {distillAvailable && selectedNode.isActive && !selectedNode.entityAnchor && selectedNode.rawKind === 'claim' && evidence && (
-                  <button type="button" className="shrink-0 underline" onClick={() => openEditor(evidence.atom)}>修正</button>
+                  <button type="button" className="shrink-0 underline" onClick={() => {
+                    if (!memberTarget) return openEditor(evidence.atom);
+                    if (fullscreen) void document.exitFullscreen().catch(() => {});
+                    openPortrait(memberTarget);
+                  }}>{memberTarget ? '编辑画像' : '修正'}</button>
                 )}
-                {managementAvailable && selectedNode.isActive && selectedNode.rawKind === 'claim' && (
+                {managementAvailable && selectedNode.isActive && selectedNode.rawKind === 'claim' && evidence && !evidence.atom.memberField && (
                   <button
                     type="button"
                     onClick={() => handleForget(selectedNode.id, selectedNode.seq)}
@@ -2143,7 +2220,7 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
               variant="brand"
               size="sm"
               loading={claiming}
-              disabled={!claimDraft.content.trim() || claimDraft.content.length > 4000 || correction?.content.trim() === claimDraft.content.trim()}
+              disabled={!claimDraft.content.trim() || claimDraft.content.length > 4000 || (correction?.content.trim() === claimDraft.content.trim() && correction.temporal === claimDraft.temporal)}
               onClick={() => void handleCreateClaim()}
             >
               {correction ? '确认修正' : '确认录入'}
@@ -2169,6 +2246,15 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
               className="w-full rounded-[10px] border border-[var(--coss-border-strong)] bg-transparent p-2.5 text-[13px] outline-none focus:border-[var(--coss-brand)]"
             />
           </div>
+          <label className="block space-y-1 text-[13px] font-medium">时间性质
+            <select aria-label="时间性质" className="block h-9 w-full rounded-lg border border-[var(--coss-border-strong)] bg-[var(--coss-surface)] px-2"
+              value={claimDraft.temporal ?? ''} onChange={event => setClaimDraft({ ...claimDraft, temporal: (event.target.value || undefined) as StudioGraphClaimMetadata['temporal'] })}>
+              <option value="">根据表述识别</option><option value="current">一般陈述</option>
+              <option value="plan" disabled={correction?.temporal === 'current'}>计划或意向</option>
+              <option value="past" disabled={correction?.temporal === 'current'}>过去的情况</option>
+            </select>
+          </label>
+          <p className="text-xs text-[var(--coss-muted)]">计划到期不代表已完成。{correction ? '要保留原来的现状并补充计划，请单独录入。' : '明确的计划、历史措辞优先于一般陈述。'}</p>
           {!correction && <div className="grid gap-2.5 sm:grid-cols-2">
             <div className="space-y-1">
               <label className="text-[13px] font-medium text-zinc-700 dark:text-zinc-300">关联主题（可选）</label>
@@ -2205,8 +2291,8 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
         open={membersOpen}
         onClose={() => setMembersOpen(false)}
         size="sm"
-        title="本群成员别名"
-        description="星图会自动将成员标识替换为群昵称；成员退群后可在此收回别名。"
+        title="本群成员授权与别名"
+        description="记录用于识别群内别名和私聊跨群召回授权，不是实时成员名单。移除不会清空画像或原话。"
       >
         {members.length === 0 ? (
           <p className="py-6 text-center text-[13px] text-zinc-400">暂无已记录的群成员别名</p>

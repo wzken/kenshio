@@ -2,8 +2,8 @@ import * as React from 'react';
 import { Activity, ChartNoAxesCombined, ChevronRight, Contact, MessagesSquare, Plus, Search, Trash2 } from 'lucide-react';
 import {
   deleteCoreBlock,
-  fetchCoreBlocks, fetchFollowups, fetchMetrics, fetchProactive, recallSandbox, saveCoreBlock,
-  type StudioCoreBlock, type StudioFollowup, type StudioMetrics, type StudioProactive, type StudioRecallResult,
+  fetchCoreBlocks, fetchFollowups, fetchMetrics, fetchProactive, saveCoreBlock,
+  type StudioCoreBlock, type StudioFollowup, type StudioMetrics, type StudioProactive,
 } from '../../lib/studio-api';
 import { formatScopeKey, formatVisibility } from '../../lib/humanize';
 import { defaultClaimVisibility } from '../../lib/claim-visibility';
@@ -15,14 +15,6 @@ import { Modal, Select } from '../../components/ui/coss';
 import './diagnostic-lenses.css';
 import { ProactiveConfigCard } from './ProactiveConfigCard';
 
-const PATH_LABELS: Record<string, string> = {
-  fts: '全文关键词',
-  hot: '热语义向量',
-  cold: '冷语义向量',
-  graph: '星图关联扩散',
-  alias: '成员别名匹配',
-  time: '时间区间匹配',
-};
 const SEGMENT_NAMES = ['稳定设定', '近期对话', '自动召回', '当前消息'];
 const SEGMENT_COLORS = ['var(--coss-info)', 'color-mix(in srgb, var(--coss-info) 54%, var(--coss-surface))',
   'var(--coss-muted)', 'color-mix(in srgb, var(--coss-muted) 44%, var(--coss-surface))'];
@@ -31,7 +23,6 @@ const FOLLOWUP_LABELS: Record<string, string> = {
 };
 const CORE_BLOCK_KEY_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
-function pathLabel(path: string): string { return PATH_LABELS[path] ?? path; }
 function followupLabel(status: string): string { return FOLLOWUP_LABELS[status] ?? status; }
 function fmtPct(value: number): string { return `${(value * 100).toFixed(1)}%`; }
 
@@ -146,7 +137,7 @@ function TrendChart({ samples, segments }: TrendSeries): React.JSX.Element {
           >
             <title>
               {new Date(sample.startedAt).toLocaleString('zh-CN', { hour12: false })}
-              {`\n四段估算 ${tokenTotals[index]} 词元`}
+              {`\n四段估算 ${tokenTotals[index]} token`}
               {`\n前缀缓存命中 ${sample.cachedTokens ?? 0} / ${sample.promptTokens ?? 0}`}
             </title>
           </rect>
@@ -242,7 +233,7 @@ export function WorkingMemoryLens(props: React.ComponentProps<typeof MemorySessi
 
 function MemorySession({
   scope,
-  onOpenAtomInSpace,
+  onOpenLab,
   recallAvailable,
   managementAvailable,
   writable,
@@ -253,7 +244,7 @@ function MemorySession({
   managementAvailable: boolean;
   writable: boolean;
   proactiveAvailable: boolean;
-  onOpenAtomInSpace?: (atomId: string) => void;
+  onOpenLab: () => void;
 }): React.JSX.Element {
   const [creating, setCreating] = React.useState(false);
   const [blocks, setBlocks] = React.useState<StudioCoreBlock[]>([]);
@@ -262,11 +253,8 @@ function MemorySession({
   const [metrics, setMetrics] = React.useState<StudioMetrics | null>(null);
   const [proactive, setProactive] = React.useState<StudioProactive | null>(null);
   const [followups, setFollowups] = React.useState<StudioFollowup[]>([]);
-  const [recallText, setRecallText] = React.useState('');
-  const [recall, setRecall] = React.useState<StudioRecallResult | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
-  const [recallLoading, setRecallLoading] = React.useState(false);
   const [confirmState, setConfirmState] = React.useState<ConfirmState | null>(null);
   const [error, setError] = React.useState('');
 
@@ -300,7 +288,7 @@ function MemorySession({
       .finally(() => { if (seq === loadSeqRef.current) setLoading(false); });
   }, [scope.scopeKey, proactiveAvailable, managementAvailable]);
 
-  React.useEffect(() => { setSelectedKey(''); setRecall(null); load(); }, [load]);
+  React.useEffect(() => { setSelectedKey(''); load(); }, [load]);
 
   const selected = React.useMemo(
     () => blocks.find((block) => block.key === selectedKey),
@@ -408,19 +396,6 @@ function MemorySession({
     });
   };
 
-  const runRecall = async () => {
-    if (!scope.scopeKey || !recallText.trim()) { showToast('请先输入想测试回忆的问题或关键词。', 'info'); return; }
-    if (recallLoading || !recallAvailable) return;
-    setRecall(null);
-    setRecallLoading(true);
-    try { setRecall(await recallSandbox({ scopeKey: scope.scopeKey, text: recallText.trim(), limit: 8 })); }
-    catch (err) { showToast(`${friendlyError(err)} 请稍后重试或刷新页面。`, 'error'); }
-    finally { setRecallLoading(false); }
-  };
-
-  const maxCandidates = Math.max(1, ...(recall?.debug?.paths ?? []).map((path) => path.candidates ?? 0));
-  const maxScore = Math.max(0.0001, ...(recall?.hits ?? []).map((hit) => hit.score ?? 0));
-
   return (
     <section className="dx" data-lens="wm">
       <header className="dx-head"><h2>工作记忆</h2>
@@ -470,7 +445,7 @@ function MemorySession({
               <div className="dx-row"><h3>{latest ? '最近一轮' : '上下文构成'}</h3>
                 {latest && <span>{new Date(latest.startedAt).toLocaleString('zh-CN', { hour12: false })}</span>}
               </div>
-              {latest && <div className="dx-usage"><strong>{estimatedTokens.toLocaleString()}</strong> 词元（估算）</div>}
+              {latest && <div className="dx-usage"><strong>{estimatedTokens.toLocaleString()}</strong> token（估算）</div>}
               <div className="dx-segments">
                 {segments.map((segment, i) => <div key={segment.index} title={latest ? `${segment.chars} 字` : undefined}>
                   <i style={{ background: segment.color }} />{segment.name}
@@ -481,110 +456,15 @@ function MemorySession({
               {latest && <div className="dx-cache">
                 {latest.promptTokens > 0 && <CacheGauge ratio={cacheRatio} />}
                 <div>输入 {latest.promptTokens.toLocaleString()} · 输出 {latest.completionTokens.toLocaleString()}<br />
-                  {latest.promptTokens > 0 ? `缓存命中 ${latest.cachedTokens.toLocaleString()} 词元` : '没有可计算命中率的输入'}</div>
+                  {latest.promptTokens > 0 ? `缓存命中 ${latest.cachedTokens.toLocaleString()} token` : '没有可计算命中率的输入'}</div>
               </div>}
             </div>
           </section>
           <div className="dx-panel dx-tools">
             {recallAvailable && <section className="dx-pad" data-testid="wm-recall">
-              <h3><Search size={16} />回忆测试台</h3>
-              <p className="dx-note">用一句话测试当前会话能检索到哪些记忆。选择命中项可在星图中定位。</p>
-              <div className="flex gap-2">
-                <div className="relative min-w-0 flex-1">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-zinc-400" />
-                  <input
-                    className="w-full rounded-xl border border-zinc-200 bg-white py-1.5 pl-8 pr-3 text-[13px] outline-none focus:border-teal-500 dark:border-zinc-700 dark:bg-zinc-900"
-                    aria-label="测试回忆的问题或关键词" placeholder="输入问题或关键词"
-                    value={recallText} disabled={recallLoading}
-                    onChange={(event) => { setRecallText(event.target.value); setRecall(null); }}
-                    onKeyDown={(event) => { if (!event.nativeEvent.isComposing && event.key === 'Enter') void runRecall(); }}
-                  />
-                </div>
-                <button
-                  type="button"
-                  className="dx-btn dx-primary"
-                  onClick={() => void runRecall()}
-                  disabled={recallLoading || !recallText.trim()}
-                >
-                  {recallLoading ? '检索中…' : '测试回忆'}
-                </button>
-              </div>
-
-              {recall && (
-                <div className="mt-3.5 space-y-2.5 text-[13px]">
-                  <div className="flex flex-wrap items-center gap-2.5 text-[12px] text-zinc-500">
-                    <span>命中 <b className="text-zinc-900 dark:text-zinc-100">{recall.hits.length}</b> 条</span>
-                    <span>候选 {recall.debug?.candidates ?? '—'}</span>
-                    <span>隐私放行 {recall.debug?.allowed ?? '—'}</span>
-                    <span>耗时 {recall.debug?.ms?.toFixed(1) ?? '—'} ms</span>
-                    {recall.debug?.truncated && <span className="text-amber-600 dark:text-amber-400">已按预算截断</span>}
-                  </div>
-                  {recall.embeddingAvailable === false && (
-                    <p className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
-                      本次未使用语义向量。请检查向量模型的绑定与可用性。
-                    </p>
-                  )}
-                  {(recall.debug?.paths ?? []).length === 0 ? (
-                    <p className="text-zinc-500">本次没有检索路径明细。</p>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {(recall.debug?.paths ?? []).map((path) => {
-                        const blocked = Math.max(0, path.candidates - path.allowed);
-                        const width = (path.candidates / maxCandidates) * 100;
-                        const allowedWidth = path.candidates > 0 ? (path.allowed / path.candidates) * 100 : 0;
-                        return (
-                          <div
-                            key={path.path}
-                            className="space-y-1"
-                            title={`${pathLabel(path.path)}：候选 ${path.candidates} · 放行 ${path.allowed} · 拦截 ${blocked}（${path.candidates > 0 ? fmtPct(blocked / path.candidates) : '0.0%'}）`}
-                          >
-                            <div className="flex items-center justify-between text-[12px]">
-                              <span className="font-medium text-zinc-700 dark:text-zinc-300">{pathLabel(path.path)}</span>
-                              <span className="font-mono text-[12px] text-zinc-500">
-                                放行 {path.allowed}/{path.candidates} · 拦截 {blocked} · {path.ms.toFixed(1)}ms
-                              </span>
-                            </div>
-                            <div className="h-2 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-900" style={{ width: `${width}%` }}>
-                              <div className="flex h-full">
-                                <div className="h-full bg-[var(--coss-info)]" style={{ width: `${allowedWidth}%` }} />
-                                <div className="h-full flex-1 bg-rose-300/75 dark:bg-rose-900/60" />
-                              </div>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  <div className="space-y-1.5 border-t border-zinc-200/80 pt-2.5 dark:border-zinc-800">
-                    {!recall.hits.length && <p className="dx-note">没有匹配的记忆，试试更具体的人名或事件。</p>}
-                    {recall.hits.map((hit, index) => (
-                      <button
-                        key={hit.atomId}
-                        type="button"
-                        className="dx-hit" disabled={!onOpenAtomInSpace}
-                        onClick={() => onOpenAtomInSpace?.(hit.atomId)}
-                        title="在记忆星图中聚光定位这条记忆"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <p className="line-clamp-2 min-w-0 text-[13px] text-zinc-800 dark:text-zinc-200">{index + 1}. {hit.content}</p>
-                          <span className="shrink-0 font-mono text-[12px] text-zinc-500">相关度 {hit.score.toFixed(3)}</span>
-                        </div>
-                        <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-900">
-                          <div className="h-full rounded-full bg-[var(--coss-brand)]/85" style={{ width: `${Math.max(4, (hit.score / maxScore) * 100)}%` }} />
-                        </div>
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                          {(hit.paths ?? []).map((path) => (
-                            <span key={path} className="dx-tag">
-                              {pathLabel(path)}
-                            </span>
-                          ))}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
+              <h3><Search size={16} />召回实验室</h3>
+              <p className="dx-note">使用当前会话，查看每条记忆为什么命中，排除指定记录或修改预算后重算对照。默认本地检索，不增加访问次数。</p>
+              <button type="button" className="dx-btn" onClick={onOpenLab}>打开召回实验室 <ChevronRight size={14} /></button>
             </section>}
             {managementAvailable && <section className="dx-pad">
               <div className="dx-row">

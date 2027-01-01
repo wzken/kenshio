@@ -1,4 +1,7 @@
 import { openLoopKey, openLoopIsDue } from '../../ledger/open-loops.ts';
+import { readCare, type CarePolicy } from '../../ledger/care.ts';
+import { connectionFollowupDone } from '../../ledger/connection.ts';
+import { assessCare, careKey, careSignal, careText, type CareInspector, type CareToken } from './care.ts';
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type {
@@ -94,6 +97,8 @@ export interface ProactiveSchedulerOptions {
   getRecall?: () => Pick<RecallService, 'recall'> | undefined;
   /** 由长期事实生成的提醒与普通会话提醒分开处理。 */
   allowOpenLoops?: boolean;
+  /** Live capability: only a writable memory provider and an enabled scheduler may deliver care. */
+  allowCare?: boolean;
   media?: MediaVault;
   platform?: PlatformManager;
   llm?: Pick<LlmService, 'judge' | 'embed' | 'embedProfile'>;
@@ -120,6 +125,7 @@ export interface ProactiveTickResult {
 }
 
 export interface ProactiveScheduler {
+  inspectCare: CareInspector;
   tick(now?: number): Promise<ProactiveTickResult>;
   scheduleFollowup(input: {
     scopeKey: ScopeKey;
@@ -147,6 +153,7 @@ interface ProactiveActionResult {
 }
 
 interface ProactiveExecution {
+  care?: CareToken;
   lifetime: AbortSignal;
   openLoopId?: string;
   personaContext: PersonaContext;
@@ -304,6 +311,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   const configStore = createProactiveConfigStore(db, options.config, options.getTimezone);
   const { defaultConfig } = configStore;
   const activeClaims = new Set<string>();
+  const careInFlight = new Set<ScopeKey>();
 
   const selectDue = db.prepare(
     `SELECT id, scope_key, persona_id, visibility, directive_json FROM atoms
@@ -590,6 +598,23 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     };
   }
 
+  function careProbe(scopeKey: ScopeKey, at: number, config: ProactiveConfig, draft?: CarePolicy) {
+    // A preview is read-only: unlike resolve(), it must never create a missing default persona.
+    const persona = personas.personaForSession(scopeKey) ?? personas.personaForSession(`bot:${networkOf(scopeKey)}`)
+      ?? personas.getDefault() ?? personas.get('kenshio') ?? personas.list()[0];
+    const viewer = viewerOf(scopeKey, at);
+    const wall = privacy.clause(viewer, 'a');
+    const lastHuman = db.prepare<unknown[], { at: number | null }>(`SELECT MAX(a.created_at) AS at FROM atoms a
+      WHERE a.scope_key=? AND a.kind='utterance' AND a.author_id IS NOT NULL AND a.is_active=1 AND ${wall.sql}`)
+      .get(scopeKey, ...wall.params)?.at;
+    const report = careSignal(at, lastHuman ?? undefined);
+    const personaContext = persona ? personaContextOf(persona) : { personaId: 'kenshio', memoryMode: 'shared' as const };
+    const rhythm = evaluateProactiveRhythm({ db, privacy, config, scopeKey, viewer, personaContext, now: at });
+    const context = contextFor(scopeKey, at, report, feedbackStats(scopeKey, at), rhythm, personaContext);
+    return { ...assessCare(db, privacy, scopeKey, config, context, options.allowCare === true && !planningSignal?.aborted,
+      personaContext.memoryMode === 'shared' && persona?.preferences?.proactive !== 'off', draft), report };
+  }
+
   async function signalsFor(
     scopeKey: ScopeKey,
     config: ProactiveConfig,
@@ -712,6 +737,16 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     if (preferences?.proactive === 'off') return 'persona_disabled';
     if (input.plan.meme && preferences?.memeTags && !preferences.memeTags.some(tag => input.plan.meme?.moodTags.includes(tag))) return 'persona_meme_disabled';
     const at = Math.max(input.at, now());
+    if (!input.directives.length && chatTypeOf(input.scopeKey) === 'private') {
+      const settings = readCare(db, input.scopeKey);
+      if (settings.managed !== Boolean(input.care)) return 'care_mode_changed';
+      if (input.care) {
+        const { token } = careProbe(input.scopeKey, at, config);
+        if (!token || token.revision !== input.care.revision || token.event.id !== input.care.event.id
+          || token.event.sourceId !== input.care.event.sourceId || token.event.content !== input.care.event.content
+          || token.event.dueAt !== input.care.event.dueAt || token.event.expiresAt !== input.care.event.expiresAt) return 'care_withdrawn';
+      }
+    }
     if (input.openLoopId && (options.allowOpenLoops === false || !openLoopIsDue(db, input.openLoopId, at) || config.followUp?.enabled === false)) return 'open_loop_unavailable';
     const viewer = viewerOf(input.scopeKey, at);
     const rhythm = evaluateProactiveRhythm({
@@ -754,7 +789,10 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     }
     if (!options.effects) return { ok: false, error: 'effects_unavailable' };
     let content: OutboundMessage;
-    if (input.plan.tier === 'meme') {
+    if (input.care) {
+      // No model, retrieval or raw event text: this is the exact sentence shown in the preview.
+      content = { text: careText(input.care.event) };
+    } else if (input.plan.tier === 'meme') {
       const { media } = options;
       const { meme } = input.plan;
       if (!media || !meme || config.actions?.allowMeme !== true) return { ok: false, error: 'meme_unavailable' };
@@ -799,6 +837,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       const safety = options.getOutboundSafety?.();
       if (safety?.alsoUseInResponse === true) {
         const reviewed = reviewOutboundContent(content, safety);
+        if (input.care && reviewed.blocked) return { ok: false, error: 'care_safety_blocked' };
         content = reviewed.content;
         blocked = reviewed.blocked;
       }
@@ -819,6 +858,9 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     );
     input.lifetime.throwIfAborted();
     const outcome = outcomes[0];
+    if (input.care && (outcome?.ok || outcome?.error === 'effect_delivery_unknown')) {
+      connectionFollowupDone(db, input.scopeKey, input.care.event.id, now(), outcome.ok ? 'sent' : 'unknown');
+    }
     if (outcome?.error === 'effect_delivery_unknown') {
       return { ok: false, error: 'effect_delivery_unknown' };
     }
@@ -867,8 +909,22 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   ): Promise<number> {
     planningSignal?.throwIfAborted();
     const config = scopeConfig(scopeKey);
-    const personaContext = activePersona(scopeKey);
     if (!config.enabled || !config.allowedScopes.includes(scopeKey)) return 0;
+    let probe: ReturnType<typeof careProbe> | undefined;
+    if (chatTypeOf(scopeKey) === 'private') {
+      try {
+        const settings = readCare(db, scopeKey);
+        if (settings.managed) {
+          if (!settings.policy.enabled || !options.allowCare) return 0;
+          probe = careProbe(scopeKey, at, config);
+          if (!probe.token) return 0;
+        }
+      } catch {
+        // Never downgrade an unreadable private policy to unrestricted automatic chatter.
+        return 0;
+      }
+    }
+    const personaContext = activePersona(scopeKey);
     if (personas.get(personaContext.personaId)?.preferences?.proactive === 'off') return 0;
     const rhythm = evaluateProactiveRhythm({
       db,
@@ -880,7 +936,8 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       now: at,
     });
     if (rhythm.rejectedBy) return 0;
-    const report = await signalsFor(scopeKey, config, at, personaContext);
+    const care = probe?.token;
+    const report = probe?.report ?? await signalsFor(scopeKey, config, at, personaContext);
     if (!report.hasSignal || !report.motive) return 0;
     const stats = feedbackStats(scopeKey, at);
     const context = contextFor(scopeKey, at, report, stats, rhythm, personaContext);
@@ -896,7 +953,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     planningSignal?.throwIfAborted();
     if (action.tier === 'silent') return 0;
     const impulse: UnifiedImpulse = {
-      id: `proactive-native-${scopeKey}-${at}`,
+      id: care ? careKey(care.event.id) : `proactive-native-${scopeKey}-${at}`,
       kind: 'proactive',
       scopeKey,
       chatType: chatTypeOf(scopeKey),
@@ -922,7 +979,8 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         config,
         signal,
         lifetime: lifetime.signal,
-        idempotencyKey: `proactive:${decision.motive}:${scopeKey}:${at}`,
+        care,
+        idempotencyKey: care ? careKey(care.event.id) : `proactive:${decision.motive}:${scopeKey}:${at}`,
       });
       delivered = outcome.ok;
     }).finally(() => lifetime.abort());
@@ -939,6 +997,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   }
 
   return {
+    inspectCare: (scopeKey, at, draft) => careProbe(scopeKey, at, scopeConfig(scopeKey), draft).view,
     async tick(at = now()): Promise<ProactiveTickResult> {
       planningSignal?.throwIfAborted();
       const reclaimed = reclaimStmt.run(JSON.stringify([...activeClaims]), at - sendingTimeoutMs).changes;
@@ -1127,7 +1186,15 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
 
       planningSignal?.throwIfAborted();
       for (const scopeKey of await nativeScopes()) {
-        enqueued += await runNativeScope(scopeKey, at, plans);
+        if (chatTypeOf(scopeKey) !== 'private') {
+          enqueued += await runNativeScope(scopeKey, at, plans);
+          continue;
+        }
+        if (careInFlight.has(scopeKey)) continue;
+        careInFlight.add(scopeKey);
+        try {
+          enqueued += await runNativeScope(scopeKey, at, plans);
+        } finally { careInFlight.delete(scopeKey); }
       }
       return {
         due,

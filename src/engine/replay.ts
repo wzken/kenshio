@@ -286,7 +286,7 @@ export function createReplayService(options: ReplayServiceOptions): ReplayServic
         '0-token 预演：不调用 LLM、不派发 effect、不写 turn_traces / atoms / links。',
         '门控为真实实现调用；未在 trace 中留痕的运行时配置（屏蔽词表、冷却起点）按空配置/冷状态处理。',
         'Working Memory 编译只注入人格、核心块、近期现场窗与真实 recall；常驻工具 Schema 未在 trace 中持久化，预演不注入。',
-        'Token 为按 chars/4 估算，不是真实 LLM 用量。',
+        'token 数按字符数除以 4 估算，不是模型实际用量。',
       ];
 
       const gates: GateTraceEntry[] = [];

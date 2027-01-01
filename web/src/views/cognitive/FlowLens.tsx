@@ -584,7 +584,7 @@ function TraceWorkspace({ theme, effectiveScope, revision }: {
             <span>{formatTime(activeTrace.startedAt)} · {Math.max(0, activeTrace.finishedAt - activeTrace.startedAt)} ms</span>
           </div>
           <p className="dx-message">{activeTrace.impulse?.text || shortId(activeTrace.impulseId)}</p>
-          <p className="dx-note">{formatScopeKey(activeTrace.scopeKey).label} · {activeTrace.personaId && activeTrace.personaId !== 'default' ? activeTrace.personaId : '默认人格'} · 缓存命中 {activeTrace.cachedTokens} 词元</p>
+          <p className="dx-note">{formatScopeKey(activeTrace.scopeKey).label} · {activeTrace.personaId && activeTrace.personaId !== 'default' ? activeTrace.personaId : '默认人格'} · 缓存命中 {activeTrace.cachedTokens} token</p>
             {activeTrace.error && (
               <p className={`rounded-xl border px-2.5 py-1.5 text-[12px] ${
                 isFailureOutcome(activeTrace.outcome)

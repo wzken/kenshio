@@ -19,7 +19,7 @@ export const schema: PluginConfigSchema = {
     enableTrace: { type: 'boolean', label: '链路详情记录开关', default: false },
     retentionDays: { type: 'number', label: '统计数据保留天数', default: 7 },
     modelPrices: {
-      type: 'json', label: '模型单价（元 / 百万词元）', default: {},
+      type: 'json', label: '模型单价（元 / 百万 token）', default: {},
       help: '按完整模型标识填写，例如 {"ep1/chat":{"input":2,"cached":0.5,"output":8}}。分别为未命中输入、缓存命中和输出；按当前价格重估，缺项不计价。',
     },
     traceDbMaxMb: {

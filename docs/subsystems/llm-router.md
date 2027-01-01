@@ -6,7 +6,7 @@
 
 ## 主运行路径
 
-`src/engine/reason-loop.ts` 通过 `LlmService.chat()` 发起对话；`src/plugins/llm-router/index.ts` 解析配置、角色和候选；`src/plugins/llm-router/routing.ts` 整理请求、驱动重试和候选执行；`dispatchChatByProtocol()` 将请求交给 OpenAI、Anthropic、Gemini 或 Ollama driver。driver 解析文本、工具调用、流和供应商返回的 Token 用量。
+`src/engine/reason-loop.ts` 通过 `LlmService.chat()` 发起对话；`src/plugins/llm-router/index.ts` 解析配置、角色和候选；`src/plugins/llm-router/routing.ts` 整理请求、驱动重试和候选执行；`dispatchChatByProtocol()` 将请求交给 OpenAI、Anthropic、Gemini 或 Ollama driver。driver 解析文本、工具调用、流和供应商返回的 token 用量。
 
 ## 状态与契约
 
@@ -20,7 +20,7 @@
 - `llm-router` 持有 `endpoints.json` 和 `model-catalog.json` 的模型存储。Studio 在「模型与路由 → 模型提供商 → 模型配置 JSON」通过 `/api/models/config` 读写整表配置。模型模块使用与细粒度接口共用的写队列，保存成功后重载模型路由。WebUI 执行会话鉴权和同源检查。响应隐藏端点 API Key、访问令牌、敏感请求头和 URL 中的用户名与密码。保存时根据保留标记从磁盘恢复凭据。URL 的保留标记仅适用于同一端点上原有的 URL。POSIX 上写入端点文件及备份时采用 `0o600` 权限。端点文件损坏时，整表读写均返回 500 并保留原文件。
 - `llm-router` 使用磁盘配置目录时，通过 WebUI 的保留路由注册 `/api/models` 下的模型控制接口。WebUI 在分发前执行会话鉴权和同源检查。卸载路由插件会撤销这些接口，后续请求返回 404。
 - `POST /api/models/embedding/rebuild` 通过召回插件提交重建。探测向量须来自当前文本模型且长度等于 `hotDim`。缺少回填服务时返回 503，无当前档位或探测期间切换模型或 `hotDim` 时返回 409，探测失败或模型及维度失配时返回 502。参见[向量回填契约](./ledger-privacy-recall.md)。
-- `LlmUsage.promptTokens` 是输入 Token，`cachedTokens` 是输入中的缓存子集，`completionTokens` 是输出 Token。不同供应商字段先归一到此结构。
+- `LlmUsage.promptTokens` 是输入 token，`cachedTokens` 是输入中的缓存子集，`completionTokens` 是输出 token。不同供应商字段先归一到此结构。
 - `model.fallbackUid` 在指定主模型之后、系统路由之前尝试，仍遵循禁用、已出首字不重试及错误分类。对话协议每次实际调用发出 `llm/attempt`，包括无用量和失败；`llm/usage` 只在上游返回用量时发出。`botId` 是明确传入的适配器 ID，不从会话猜测。见[统计口径](./observability-usage.md)。
 - 工具调用参数、缓存消息块、协议消息角色和流事件必须按各协议的 wire contract 序列化。
 - 聊天和判定的 `priority` 缺省为 `interactive`。后台请求全局串行，收到活动交互请求时最多让路十秒，仍需等待后台槽位。等待接受请求的中止信号。蒸馏、离线整合、主动思考及主动回复和风格学习走后台优先级。

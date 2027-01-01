@@ -32,8 +32,8 @@ describe('v2.1 Studio memory management API', () => {
     const missing = createCognitiveApi({ db });
     expect((await missing.handle({ method: 'GET', path: '/api/cognitive/scopes' })).status).toBe(503);
     const ledgerOnly = createCognitiveApi({ db, cognitive: createCognitiveLedger(db) });
-    expect((await ledgerOnly.handle({ method: 'POST', path: '/api/cognitive/recall-sandbox', body: { scopeKey: SCOPE, text: 'coffee' } })).status).toBe(404);
-    expect(ledgerOnly.routes.some((route) => route.path === '/api/cognitive/recall-sandbox')).toBe(false);
+    expect((await ledgerOnly.handle({ method: 'POST', path: '/api/cognitive/recall-lab', body: { scopeKey: SCOPE, text: 'coffee' } })).status).toBe(404);
+    expect(ledgerOnly.routes.some((route) => route.path === '/api/cognitive/recall-lab')).toBe(false);
   });
 
   it('POST /claims writes a claim with FTS + vector kick, and supersede keeps the old atom append-only', async () => {

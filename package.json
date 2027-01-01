@@ -46,6 +46,7 @@
     "docs:contract": "node scripts/gen-plugin-contract.mjs",
     "docs:contract:check": "node scripts/gen-plugin-contract.mjs --check",
     "eval": "node scripts/eval-run.mjs",
+    "eval:memory": "node scripts/eval-long-memory.mjs",
     "eval:opencode": "node tests/eval/opencode-live.ts",
     "eval:shadow": "node scripts/eval-shadow.mjs",
     "eval:shadow:trend": "node scripts/eval-shadow-trend.mjs",

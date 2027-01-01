@@ -62,9 +62,9 @@
    - **双重清理与归档**：写入 `SUPERSEDES` 时立刻从 `fts_atoms`、**`vec_atoms_hot` 与 `vec_atoms_cold`** 剔除旧节点（防止旧事实继续从冷表召回），同时将原向量字节归档到 `atom_embeddings`；
    - **零损耗回滚**：执行 `POST /api/cognitive/supersede/:linkId/rollback`（或调用 `rollbackSupersede`）删除指定 `SUPERSEDES` 边后，仅在旧 `Claim` 已无其它有效 `SUPERSEDES` 入边时恢复活跃态并重建 `fts_atoms`；仅当归档向量维度与当前热表一致时才恢复向量索引，否则保留归档并记录日志。
 3. **[增量蒸馏](../../src/ledger/distiller.ts)**：
-   - 读写模式下使用 `distill` 任务路由，按 `scope_key`、`visibility` 和 `persona_id` 收集允许学习的原话，受 `distill_budget` 的 UTC 自然日 Token 预算约束；
+   - 读写模式下使用 `distill` 任务路由，按 `scope_key`、`visibility` 和 `persona_id` 收集允许学习的原话，受 `distill_budget` 的 UTC 自然日 token 预算约束；
    - 同一会话与人格分区重复触发时跳过。可见性不由模型决定，写入前复查来源、关系和更替目标；低信源冲突可进入审核队列。
-   - 一次性产出 `Claim + RELATES + SUPERSEDES`（附 `DERIVED_FROM` 证据边），核心块由显式管理操作更新；单条幻觉/跨作用域 `targetAtomId` 只记 warn 并跳过，不回滚整批；`confidence` 钳制到 `[0,1]`，非有限 Token 用量按 0 清洗。若模型输出非合法 JSON 或解析失败，**绝不推进 `distill_cursor`**，记录 `distill_backoff` 并按指数退避重试，单次退避封顶 24 小时。
+   - 一次性产出 `Claim + RELATES + SUPERSEDES`（附 `DERIVED_FROM` 证据边），核心块由显式管理操作更新；单条幻觉/跨作用域 `targetAtomId` 只记 warn 并跳过，不回滚整批；`confidence` 钳制到 `[0,1]`，非有限 token 用量按 0 清洗。若模型输出非合法 JSON 或解析失败，**绝不推进 `distill_cursor`**，记录 `distill_backoff` 并按指数退避重试，单次退避封顶 24 小时。
 4. **`MediaVault` 内容寻址与多模态富化（`src/runtime/media-vault.ts`）**：
    - 二进制文件按内容寻址落盘至 `data/media/blobs/<2hex>/<sha256>.<ext>`，相同 `sha256` 的底层字节共享一份；数据库元数据按 `(sha256, scope_key)` 独立，私聊图片的 caption/OCR/ASR/审核/角色不会进入群聊或全局库；
    - **0-Token 缓存与新原子回填**：图片/表情包经 Vision 一次产出 `caption + moodTags + ocrText`，语音经 ASR 自动转写；同一 `scope_key` 内再次入库返回 `cached: true, tokens: 0` 跳过模型调用，若携带了新 `atomId`/`atomSeq`，**依然必须把该作用域缓存富化文本回填至新原子的 `atoms.enriched_text` 并刷新 `fts_atoms`**；

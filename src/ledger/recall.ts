@@ -4,6 +4,7 @@ import type {
   AtomKind,
   PrivacyClause,
   PrivacyViewer,
+  PrivacyWall,
   RecallDebug,
   RecallFunnel,
   RecallHit,
@@ -15,7 +16,7 @@ import type {
   ScopeKey,
   Visibility,
 } from '../contracts.ts';
-import { quoteFtsTerms } from './fts-tokenizer.ts';
+import { quoteFtsTerms, segmentText } from './fts-tokenizer.ts';
 import { buildFtsQuery, readVectorIndexMarker, segmentForFts } from './indexes.ts';
 import { calendarRecallClause, timeCandidateSeqs, withoutCalendarExpression } from './memory-time.ts';
 import { memoryMeta } from './source-trust.ts';
@@ -23,6 +24,9 @@ import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
 import { claimMediaText } from './claim-media.ts';
 import { LONG_TERM_SOURCE_SQL } from './learning-policy.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
+import { classifyTemporalClaim, temporalIntent, temporalPrefix } from './temporal-claim.ts';
+import { retentionFactors } from './retention.ts';
+import { explicitState } from './connection.ts';
 
 const DAY_MS = 86_400_000;
 const MIN_AUTOMATIC_COSINE = 0.35;
@@ -78,8 +82,61 @@ interface ScoredAtom {
   row: AtomRow;
 }
 
+function transientState(row: Pick<AtomRow, 'kind' | 'meta' | 'content'>): boolean {
+  return row.kind === 'utterance' && memoryMeta(row.meta).origin === 'inbound' && !!explicitState(row.content);
+}
+
+export interface RecallDecision {
+  atomId: string;
+  seq: number;
+  scopeKey: ScopeKey;
+  kind: AtomKind;
+  preview: string;
+  contributions: { path: RecallPath; rank: number; score: number }[];
+  factors: Record<'base' | 'retention' | 'intent' | 'source' | 'date', number>;
+  score: number;
+  outcome: 'selected' | 'clipped' | 'budget' | 'rank' | 'corrected' | 'temporal' | 'reserved' | 'weak';
+  ageDays: number;
+  accessCount: number;
+  confidence: number | null;
+  retentionEligible?: boolean;
+  injected?: string;
+  reserved?: boolean;
+  rank?: number;
+}
+
+interface Inspection {
+  privacy: PrivacyWall;
+  decisions: Map<number, RecallDecision>;
+  degraded: boolean;
+}
+
 function lexicalTokens(text: string): string[] {
   return segmentForFts(withoutCalendarExpression(text)).split(' ').filter((token) => token && !QUESTION_WORDS.has(token));
+}
+
+const QUALIFIERS = new Set(['临时', '近期', '长期', '相关', '其他', '最新', '原先', '目前', '以前', '本次', '当时', '最近']);
+
+/** FTS uses OR and includes bigrams. A shared character, modifier or project name alone
+ * is not evidence for an unknown attribute. Only abstain if *none* of the visible rows
+ * provides the requested clue; independent vector, alias, calendar and graph paths stand. */
+function weakLexicalOnly(text: string, scores: Map<number, ScoredAtom>): boolean {
+  if (!scores.size) return false;
+  for (const { paths } of scores.values()) if (paths.size !== 1 || !paths.has('fts')) return false;
+  const normalized = withoutCalendarExpression(text).trim();
+  const attribute = /的([\p{Script=Han}]{4,16})(?:是|为)(?:谁|什么|哪位|多少)[呢吗啊？?。.!！]*$/u.exec(normalized)?.[1];
+  const words = segmentText(attribute ?? normalized).split(' ').filter(word => word && !QUESTION_WORDS.has(word));
+  let terms = words.filter(word => word.length > 1 && !QUALIFIERS.has(word));
+  if (attribute && words.length >= 2) {
+    const last = words.at(-1)!;
+    terms = [last.length === 1 ? words.at(-2)! + last : last];
+  }
+  if (!terms.length || words.length < 2 || !/\p{Script=Han}/u.test(normalized)) return false;
+  for (const { row } of scores.values()) {
+    const body = `${row.content}\n${row.enriched_text ?? ''}`.toLowerCase();
+    if (terms.some(term => body.includes(term))) return false;
+  }
+  return true;
 }
 
 function scoreMultiplier(entry: ScoredAtom, now: number): number {
@@ -172,7 +229,8 @@ function clipRecallLine(line: string, budget: number): string {
   return line.slice(0, budget).replace(/[\uD800-\uDBFF]$/u, '');
 }
 
-export function packRecallHits(ranked: readonly RecallHit[], limit: number, budget: number, reserve?: RecallHit) {
+export function packRecallHits(ranked: readonly RecallHit[], limit: number, budget: number, reserve?: RecallHit,
+  onPacked?: (hit: RecallHit, line: string, clipped: boolean, reserved: boolean) => void) {
   const hasDirectPath = (hit: RecallHit) => hit.paths.some((path) => path !== 'graph');
   const reserveCandidate = limit >= 6 ? reserve : undefined;
   const direct = reserveCandidate && ranked.find((hit) => hasDirectPath(hit) && minimumRecallLineLength(hit) <= budget);
@@ -218,18 +276,21 @@ export function packRecallHits(ranked: readonly RecallHit[], limit: number, budg
     if (line === undefined) continue;
     hits.push(hit);
     lines.push(line);
+    onPacked?.(hit, line, line.length < recallLine(hit).length, reserved?.atomId === hit.atomId);
     selected.delete(hit.atomId);
   }
   return { hits, text: lines.join('\n'), truncated: truncated || candidates.length > hits.length };
 }
 
 function toHit(row: AtomRow, score: number, paths: RecallPath[], graphStrength: number | undefined, enrichedText: string): RecallHit {
+  const meta = memoryMeta(row.meta);
   return {
     seq: row.seq,
     atomId: row.id,
     scopeKey: row.scope_key as ScopeKey,
     visibility: row.visibility,
-    content: row.content,
+    // The same qualified text reaches prompt packing, explicit memory tools and optional reranking.
+    content: (row.kind === 'claim' || meta.origin === 'tool_memory_save' ? temporalPrefix(row.content, meta) : '') + row.content,
     ...(enrichedText ? { enrichedText } : {}),
     score,
     paths,
@@ -297,7 +358,27 @@ function newerSupersedesOlder(oldContent: string, newContent: string, query: str
 }
 
 export function createRecallService(db: Database, options: RecallOptions = {}): RecallService {
-  const privacy = createPrivacyWall(db, { memberAliasTtlMs: options.memberAliasTtlMs });
+  return createEngine(db, options);
+}
+
+/** A read-only, exact-scope simulation. The normal service never exposes candidate traces. */
+export function inspectScopedRecall(db: Database, privacy: PrivacyWall, query: RecallQuery, timezone?: RecallOptions['timezone']) {
+  if (query.scopeKey !== query.viewer.scopeKey || query.viewer.uid !== undefined || query.personaContext || !query.automatic) {
+    throw new Error('Shared conversation required');
+  }
+  const inspection: Inspection = { privacy, decisions: new Map(), degraded: false };
+  const engine = createEngine(db, { timezone, log: { warn() { inspection.degraded = true; } } }, inspection);
+  const { hits, debug, text } = engine.recall(query);
+  const decisions = Array.from(inspection.decisions.values());
+  if (decisions.some(row => row.scopeKey !== query.scopeKey) || hits.some(hit => hit.scopeKey !== query.scopeKey)) {
+    throw new Error('Scope mismatch');
+  }
+  const { paths, deduped, ms, chars, charBudget, truncated } = debug;
+  return { paths, deduped, ms, chars, charBudget, truncated, text, decisions, degraded: inspection.degraded };
+}
+
+function createEngine(db: Database, options: RecallOptions, inspection?: Inspection): RecallService {
+  const privacy = inspection?.privacy ?? createPrivacyWall(db, { memberAliasTtlMs: options.memberAliasTtlMs });
   const warn = options.log?.warn ?? ((message: string, detail?: unknown) => {
     console.warn(message, detail ?? '');
   });
@@ -350,6 +431,8 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
 
     const atomIds: string[] = [];
     for (const row of rows) {
+      // A momentary self-report belongs to the scoped, expiring state channel only.
+      if (transientState(row)) continue;
       cache.allowedBySeq.set(row.seq, row);
       atomIds.push(row.id);
     }
@@ -502,14 +585,16 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
     for (let hop = 0; hop < 2 && frontier.size > 0; hop += 1) {
       const ids = [...frontier.keys()];
       const rows = db.prepare(
-        `SELECT l.src_id, l.dst_id, l.weight, a.id, a.seq FROM links l
+        `SELECT l.src_id, l.dst_id, l.weight, a.id, a.seq, a.kind,
+            CASE WHEN a.kind='utterance' THEN a.meta ELSE '{}' END AS meta,
+            CASE WHEN a.kind='utterance' THEN a.content ELSE '' END AS content FROM links l
          JOIN atoms a ON a.id = CASE WHEN l.src_id IN (${placeholders(ids.length)}) THEN l.dst_id ELSE l.src_id END
          WHERE l.relation = 'RELATES' AND l.weight > 0
            AND (l.src_id IN (${placeholders(ids.length)}) OR l.dst_id IN (${placeholders(ids.length)}))
            AND a.id NOT IN (${placeholders(visited.size)})
            AND ${edgeClause.sql} AND ${clause.sql} AND a.is_active = 1
          ORDER BY l.weight DESC, l.seq ASC LIMIT 200`,
-      ).all(...ids, ...ids, ...ids, ...visited, ...edgeClause.params, ...clause.params) as Array<{
+      ).all(...ids, ...ids, ...ids, ...visited, ...edgeClause.params, ...clause.params) as Array<Pick<AtomRow, 'kind' | 'meta' | 'content'> & {
         src_id: string; dst_id: string; weight: number; id: string; seq: number;
       }>;
       if (rows.length === 0) break;
@@ -531,6 +616,7 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       const degreeById = new Map(degrees.map(({ id, degree }) => [id, degree]));
       const next = new Map<string, { seq: number; strength: number }>();
       for (const row of rows) {
+        if (transientState(row)) continue;
         const parent = frontier.get(row.src_id) ?? frontier.get(row.dst_id) ?? 0;
         const degree = Math.max(1, degreeById.get(row.id) ?? 0);
         const damping = 1 / (1 + Math.log(degree));
@@ -592,25 +678,36 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       const candidateLimit = Math.max(1, Math.floor(query.candidateLimit ?? defaultCandidateLimit));
       const viewer = { ...query.viewer, now: query.viewer.now ?? Date.now() };
       const scopes = privacy.recallScopes(viewer);
-      const privacyClause = privacy.clause(viewer, 'a', { personaContext: query.personaContext });
+      // Public records in other scopes are still outside this experiment. Constrain every
+      // path before scoring, including FTS limits, vector neighbors, time and graph seeds.
+      const wall = privacy.clause(viewer, 'a', { personaContext: query.personaContext });
+      const privacyClause = inspection ? {
+        sql: `a.scope_key = ? AND a.persona_id IS NULL AND (${wall.sql})`, params: [query.scopeKey, ...wall.params],
+      } : wall;
       const reviewedEvidence = query.automatic ? `AND ${eligibleReviewEvidenceSql('a')}` : '';
       const excluded = [...new Set(query.automatic?.inboundAtomIds ?? [])];
       const timezone = typeof options.timezone === 'function' ? options.timezone() : options.timezone;
       const timeStarted = performance.now();
       const calendar = calendarRecallClause(query.text, viewer.now, timezone);
+      const intent = temporalIntent(query.text);
       const dateFilter = query.automatic && calendar?.constrainRecall ? calendar : undefined;
       const calendarMs = performance.now() - timeStarted;
       const baseClause: PrivacyClause = {
         sql: `(${privacyClause.sql}) AND ${LONG_TERM_SOURCE_SQL} AND (a.expires_at IS NULL OR a.expires_at > ?)
-              ${excluded.length > 0 ? `AND a.id NOT IN (${placeholders(excluded.length)})` : ''} ${reviewedEvidence}`,
+              ${excluded.length > 0 ? `AND a.id NOT IN (${placeholders(excluded.length)})` : ''} ${reviewedEvidence}
+              ${intent === 'current' ? `AND (a.kind <> 'claim' OR (CASE WHEN json_valid(a.meta) THEN
+                COALESCE(json_extract(a.meta,'$.temporal'),'current')='current' AND json_extract(a.meta,'$.openLoop.status') IS NULL ELSE 0 END))` : ''}`,
         params: [...privacyClause.params, viewer.now, ...excluded],
       };
       const clause: PrivacyClause = dateFilter ? {
         sql: `${baseClause.sql} AND (${dateFilter.sql})`,
         params: [...baseClause.params, ...dateFilter.params],
       } : baseClause;
-      const edgeClause = privacy.clause(viewer, 'l', { visibilityOnly: true });
-      const expansion = loadAliasExpansion(viewer, scopes, query.text);
+      const edgeWall = privacy.clause(viewer, 'l', { visibilityOnly: true });
+      const edgeClause = inspection ? {
+        sql: `l.scope_key = ? AND (${edgeWall.sql})`, params: [query.scopeKey, ...edgeWall.params],
+      } : edgeWall;
+      const expansion = loadAliasExpansion(viewer, inspection ? [query.scopeKey] : scopes, query.text);
       const cache: HydrateCache = {
         checked: new Set(),
         allowedBySeq: new Map(),
@@ -689,6 +786,20 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
         result.rows.forEach((row, rank) => {
           const strength = result.path === 'graph' ? graphStrengths.get(row.seq) ?? 0 : 1;
           const increment = weight * strength / (rrfK + rank + 1);
+          if (inspection) {
+            let decision = inspection.decisions.get(row.seq);
+            if (!decision) {
+              decision = {
+                seq: row.seq, atomId: row.id, kind: row.kind, scopeKey: row.scope_key as ScopeKey,
+                preview: row.content.slice(0, 180), contributions: [], score: 0, outcome: 'temporal',
+                ageDays: Math.max(0, Math.floor((viewer.now - row.created_at) / DAY_MS)),
+                accessCount: row.access_count, confidence: row.confidence,
+                factors: { base: 1, retention: 1, intent: 1, source: 1, date: 1 },
+              };
+              inspection.decisions.set(row.seq, decision);
+            }
+            decision.contributions.push({ path: result.path, rank: rank + 1, score: increment });
+          }
           const existing = scores.get(row.seq);
           if (existing) {
             existing.score += increment;
@@ -701,19 +812,47 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
         addedByPath.set(result.path, added);
       }
 
-      for (const entry of scores.values()) {
-        entry.score *= scoreMultiplier(entry, viewer.now);
-        if (entry.paths.has('time')) entry.score *= 1.25;
+      const local = query.personaContext?.memoryMode === 'persona' ? [] : Array.from(scores.values())
+        .filter(({ row }) => row.kind === 'claim' && row.scope_key === query.scopeKey && row.scope_key === viewer.scopeKey)
+        .map(({ row }) => ({ id: row.id, seq: row.seq }));
+      const retention = local.length ? retentionFactors(db, query.scopeKey, local, viewer.now) : undefined;
+      const weak = query.automatic && weakLexicalOnly(query.text, scores);
+      const eligible = new Set<number>();
+      for (const [seq, entry] of scores) {
+        if (weak) {
+          if (inspection) inspection.decisions.get(seq)!.outcome = 'weak';
+          continue;
+        }
+        const { temporal, basis } = classifyTemporalClaim(entry.row.content, memoryMeta(entry.row.meta));
+        // A direct request for the current state cannot be answered by an old statement or a plan.
+        if (intent === 'current' && temporal !== 'current' && entry.row.kind !== 'directive') continue;
+        eligible.add(seq);
+        const factors = {
+          base: scoreMultiplier(entry, viewer.now),
+          retention: retention?.get(entry.row.id) ?? 1,
+          intent: intent && intent !== 'current' ? (temporal === intent ? 1.4 : 0.85) : 1,
+          source: basis === 'reported' && entry.row.kind === 'claim' ? 0.9 : 1,
+          date: entry.paths.has('time') ? 1.25 : 1,
+        };
+        entry.score = entry.score * factors.base * factors.retention * factors.intent * factors.source * factors.date;
+        const decision = inspection?.decisions.get(seq);
+        if (decision) {
+          decision.factors = factors;
+          decision.retentionEligible = retention?.has(entry.row.id) === true;
+          decision.score = entry.score;
+          decision.outcome = 'rank';
+        }
       }
 
-      let ordered = [...scores.entries()].sort(
+      let ordered = [...scores.entries()].filter(([seq]) => eligible.has(seq)).sort(
         (a, b) => b[1].score - a[1].score || a[0] - b[0],
       );
 
       // 同作者冲突/过时事实消解：较新的改口让旧事实退出本轮召回。
       const byAuthor = new Map<string, Array<{ seq: number; content: string }>>();
       for (const [seq, entry] of ordered) {
-        if (!entry.row.author_id || entry.row.kind !== 'utterance' || memoryMeta(entry.row.meta).origin !== 'inbound') continue;
+        if (!entry.row.author_id || entry.row.kind !== 'utterance' || memoryMeta(entry.row.meta).origin !== 'inbound'
+          || intent === 'past' || intent === 'plan') continue;
         const authorKey = `${entry.row.scope_key}:${entry.row.author_id}`;
         const list = byAuthor.get(authorKey) ?? [];
         list.push({ seq, content: entry.row.content });
@@ -725,6 +864,8 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
           if (list.length < 2) continue;
           list.sort((a, b) => b.seq - a.seq);
           for (let newer = 0; newer < list.length; newer += 1) {
+            const meaning = classifyTemporalClaim(list[newer]!.content, {});
+            if (meaning.temporal !== 'current' || meaning.basis === 'reported') continue;
             for (let older = newer + 1; older < list.length; older += 1) {
               if (newerSupersedesOlder(list[older]!.content, list[newer]!.content, query.text)) {
                 dropped.add(list[older]!.seq);
@@ -732,7 +873,10 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
             }
           }
         }
-        if (dropped.size > 0) ordered = ordered.filter(([seq]) => !dropped.has(seq));
+        if (dropped.size > 0) {
+          ordered = ordered.filter(([seq]) => !dropped.has(seq));
+          if (inspection) for (const seq of dropped) inspection.decisions.get(seq)!.outcome = 'corrected';
+        }
       }
       const limit = Math.max(1, Math.floor(query.limit ?? 10));
       const hitsBySeq = new Map(ordered.map(([seq, entry]) => {
@@ -746,7 +890,25 @@ export function createRecallService(db: Database, options: RecallOptions = {}): 
       const reserve = [...hitsBySeq.values()].find(isGraphReserve);
       const diversified = diversify(ordered, limit).map(([seq]) => hitsBySeq.get(seq)!);
       const charBudget = Math.max(0, Math.floor(query.charBudget ?? 2000));
-      const { hits, text, truncated } = packRecallHits(diversified, limit, charBudget, reserve);
+      if (inspection) {
+        for (const hit of diversified) inspection.decisions.get(hit.seq)!.outcome = 'budget';
+      }
+      const { hits, text, truncated } = packRecallHits(diversified, limit, charBudget, reserve, inspection ?
+        (hit, line, clipped, reserved) => {
+          const decision = inspection.decisions.get(hit.seq)!;
+          decision.outcome = clipped ? 'clipped' : 'selected';
+          decision.injected = line;
+          decision.reserved = reserved;
+        } : undefined);
+      if (inspection) {
+        hits.forEach((hit, index) => { inspection.decisions.get(hit.seq)!.rank = index + 1; });
+        if (hits.length === limit && reserve && inspection.decisions.get(reserve.seq)?.reserved) {
+          for (const hit of diversified) {
+            const decision = inspection.decisions.get(hit.seq)!;
+            if (decision.outcome === 'budget') decision.outcome = 'reserved';
+          }
+        }
+      }
 
       const funnels: RecallFunnel[] = paths.map((result) => ({
         path: result.path,

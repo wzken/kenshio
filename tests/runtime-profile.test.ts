@@ -301,7 +301,7 @@ describe('runtime capability profiles', () => {
       { id: 'memory-system', config: { distillIntervalMs: 20_000 }, schema: memorySystem.schema },
     ]);
     expect((await ledger()).status).toBe(200);
-    expect((await post('recall-sandbox')).status).toBe(400);
+    expect((await post('recall-lab')).status).toBe(400);
     expect((await post('distill')).status).toBe(400);
     const active = await status();
     expect(active.routeOwners.filter((owner) => owner.startsWith('memory-'))).toEqual(['memory-system']);
@@ -318,7 +318,10 @@ describe('runtime capability profiles', () => {
     expect((await ledger()).status).toBe(200);
     expect((await status()).routeOwners).toContain('conversation-core');
     expect((await fetch(`${base}/api/cognitive/reviews`, { headers })).status).toBe(404);
-    expect((await post('recall-sandbox')).status).toBe(404);
+    expect((await post('recall-lab')).status).toBe(404);
+    for (const name of ['memory-eval', 'memory-cost', 'connection', 'care', 'retention', 'dream-center']) {
+      expect((await fetch(`${base}/api/cognitive/${name}`, { headers })).status).toBe(404);
+    }
     expect((await post('distill')).status).toBe(404);
     expect((await status()).routeOwners).not.toContain('memory-system');
   });

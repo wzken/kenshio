@@ -331,7 +331,15 @@
   background: var(--coss-brand-soft);
   font-weight: 600;
 }
-.memory-switch button[aria-pressed=true] { background: var(--coss-surface); color: var(--coss-text); box-shadow: var(--coss-shadow-xs); }
+.memory-switch button[aria-pressed=true] { background: var(--coss-surface); color: var(--coss-brand-fg); box-shadow: var(--coss-shadow-xs); }
+.memory-switch button:hover { color: var(--coss-brand-fg); }
+@container memory (max-width: 555px) {
+  .memory-toolbar > div:first-child, .memory-switch { width: 100%; }
+  .memory-switch { flex-wrap: nowrap; align-items: stretch; }
+  .memory-switch button { flex: 1; padding: 7px 1px; font-size: 12px; white-space: nowrap; flex-direction: column; justify-content: center; }
+  .memory-toolbar .memory-switch button { padding-inline: 1px; }
+  .memory-toolbar > div:last-child { margin-left: auto; }
+}
 .memory-kinds button span { font-size: 12px; opacity: .85; }
 .memory-workbench, .memory-query-tools, .memory-metrics, .memory-detail {
   display: grid;

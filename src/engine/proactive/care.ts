@@ -1,0 +1,85 @@
+import type { Database } from 'better-sqlite3';
+import type { PrivacyWall, ProactiveConfig, ProactivePolicyContext, ScopeKey } from '../../contracts.ts';
+import { readCare, type CarePolicy } from '../../ledger/care.ts';
+import { connectionClause, connectionFollowups, connectionSources, connectionTopic, type ConnectionFollowup } from '../../ledger/connection.ts';
+import { memoryDate, memoryDayBounds } from '../../ledger/memory-time.ts';
+import { evaluateProactivePolicy, resolveProactiveTimeZone } from './policy.ts';
+import type { ProactiveSignalReport } from './signals.ts';
+
+const HOUR = 3_600_000;
+
+export interface CareToken {
+  revision: number;
+  event: ConnectionFollowup;
+}
+
+export const careKey = (id: string) => `care:${id}`;
+export function careText(event: ConnectionFollowup) {
+  if (connectionTopic(event.content) !== event.content) throw new Error('invalid care topic');
+  return `之前提到的${event.content}，还顺利吗？想聊的时候我在。`;
+}
+
+function allowedTime(at: number, timezone: string, policy: CarePolicy) {
+  const clock = new Intl.DateTimeFormat('en-GB', { timeZone: timezone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(at);
+  return policy.start < policy.end ? policy.start <= clock && clock < policy.end : clock >= policy.start || clock < policy.end;
+}
+
+// Explicit appointments and proactive directives must not both contact someone about the same source.
+function otherReminder(db: Database, privacy: PrivacyWall, scopeKey: ScopeKey, id: string) {
+  const viewer = { scopeKey, network: scopeKey.split(':')[0]!, chatType: 'private' as const };
+  const wall = privacy.clause(viewer, 'a');
+  return !!db.prepare(`SELECT 1 FROM atoms a WHERE a.scope_key=? AND a.visibility='private' AND a.kind='directive'
+    AND a.is_active=1 AND ${wall.sql} AND (json_extract(a.directive_json,'$.sourceAtomId')=? OR EXISTS (
+      SELECT 1 FROM links l WHERE l.scope_key=a.scope_key AND l.visibility=a.visibility AND l.relation='DERIVED_FROM'
+        AND l.src_id=json_extract(a.directive_json,'$.openLoopId') AND l.dst_id=?)) LIMIT 1`)
+    .get(scopeKey, ...wall.params, id, id);
+}
+
+export function careSignal(at: number, lastHumanAt?: number): ProactiveSignalReport {
+  return { signals: [{ motive: 'follow_up', score: 0.65 }], motive: 'follow_up', totalScore: 0.65,
+    // No event text or topic goes to the judge, trace or chat model.
+    signalHint: '已授权的私聊跟进已到期', hasSignal: true, lastHumanAt, latestHumanText: '', unansweredQuestion: false,
+    pauseSec: lastHumanAt === undefined ? null : Math.max(0, Math.floor((at - lastHumanAt) / 1000)) };
+}
+
+export function assessCare(db: Database, privacy: PrivacyWall, scopeKey: ScopeKey, config: ProactiveConfig,
+  context: ProactivePolicyContext, available: boolean, personaEnabled: boolean, draft?: CarePolicy) {
+  const { now } = context;
+  const settings = readCare(db, scopeKey);
+  const policy = draft ?? settings.policy;
+  const timezone = resolveProactiveTimeZone(config.quietHours, config);
+  const inWindow = allowedTime(now, timezone, policy);
+  const [start, end] = memoryDayBounds(memoryDate(now, timezone), timezone);
+  const today = db.prepare<unknown[], { n: number }>(`SELECT count(*) AS n FROM effect_outbox
+    WHERE scope_key=? AND idempotency_key GLOB 'care:*' AND created_at>=? AND created_at<?`).get(scopeKey, start, end)!.n;
+  const recent = db.prepare<unknown[], { at: number; status: string; repliedAt: number | null }>(`
+    SELECT delivered_at AS at, status, replied_at AS repliedAt FROM proactive_feedback WHERE scope_key=? AND action_tier!='react'
+    ORDER BY delivered_at DESC,id DESC LIMIT 8`).all(scopeKey);
+  const streak = context.streak ?? 0;
+  const backoff = streak > 0 && recent.length ? recent[0]!.at + Math.min(168, policy.backoffHours * 2 ** (streak - 1)) * HOUR : 0;
+  const waitUntil = Math.max(backoff, config.suppressedUntil ?? 0,
+    (context.lastBotAt ?? 0) + (config.cooldownMinutes ?? 0) * 60_000,
+    (context.lastHumanAt ?? 0) + (config.followUp?.minSilenceMinutes ?? 0) * 60_000);
+  const events = available && personaEnabled ? connectionFollowups(db, scopeKey, now) : [];
+  const source = connectionSources(db, connectionClause(privacy, scopeKey, now), events.map(e => e.sourceId));
+  const visible = events.filter(e => source.has(e.sourceId) && e.content === connectionTopic(e.content));
+  const attempted = db.prepare('SELECT status FROM effect_outbox WHERE scope_key=? AND idempotency_key=?');
+  const pending = visible.filter(e => !attempted.get(scopeKey, careKey(e.id)) && !otherReminder(db, privacy, scopeKey, e.sourceId));
+  const next = pending[0];
+  const decision = evaluateProactivePolicy(config, context);
+  const reason = !available ? 'unavailable' : !personaEnabled ? 'persona_disabled' : !draft && !settings.managed ? 'unmanaged'
+    : !policy.enabled ? 'paused' : !config.enabled ? 'disabled' : !config.allowedScopes.includes(scopeKey) ? 'scope_not_allowed'
+    : !config.followUp?.enabled ? 'follow_up_disabled' : !next ? (visible.length ? 'duplicate' : 'no_event')
+    : next.dueAt > now ? 'not_due' : !inWindow ? 'outside_window' : today >= policy.dailyLimit ? 'care_daily'
+    : backoff > now ? 'backoff' : waitUntil > now ? 'cooldown' : !decision.allow ? decision.rejectedBy ?? 'policy_rejected' : null;
+  return { token: next && !reason ? { revision: settings.revision, event: next } : undefined,
+    view: { ...settings, policy, now, timezone, reason, today, streak, recent, waitUntil: waitUntil > now ? waitUntil : null,
+      proactive: config.enabled, allowed: config.allowedScopes.includes(scopeKey), followUp: config.followUp?.enabled === true,
+      judge: config.judge?.enabled === true, quiet: config.quietHours ?? null,
+      skipped: visible.length - pending.length, pending: pending.length,
+      appointments: pending.slice(0, 8).map(item => ({ topic: item.content, dueAt: item.dueAt, expiresAt: item.expiresAt, message: careText(item) })),
+    } };
+}
+
+export type CareInspector = (scopeKey: ScopeKey, at: number, draft?: CarePolicy) => ReturnType<typeof assessCare>['view'];
+export const careInspectors = new WeakMap<Database, CareInspector>();

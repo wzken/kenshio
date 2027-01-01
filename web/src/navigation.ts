@@ -124,9 +124,17 @@ export const WORKSPACE_SUB_TABS: Record<PrimaryNavId, readonly SubTabSpec[]> = {
 /* 2. 工作台与独立扩展页路由                                                    */
 /* -------------------------------------------------------------------------- */
 
+export const MEMORY_TOOLS = ['connection', 'care', 'dream', 'retention', 'lab', 'eval', 'cost'] as const;
+export type MemoryTool = typeof MEMORY_TOOLS[number];
+
+export function memoryToolOf(subTab?: string): MemoryTool | undefined {
+  return MEMORY_TOOLS.find(tool => subTab === `space/${tool}`);
+}
+
 export interface ResolvedRoute {
   nav: PrimaryNavId;
   subTab: string;
+  memoryTool?: MemoryTool;
   /** 若跳转到独立外部扩展页，则填写插件 ID */
   extPlugin?: string;
 }
@@ -164,6 +172,8 @@ export function cognitiveTabs(routeOwners: readonly string[]) {
 }
 
 export function resolveRoute(rawTab: string, subTab?: string): ResolvedRoute {
+  const memoryTool = rawTab === 'cognitive' && memoryToolOf(subTab);
+  if (memoryTool) return { nav: 'cognitive', subTab: 'space', memoryTool };
   if (subTab === undefined && /^ext:[a-zA-Z0-9_.-]+$/.test(rawTab)) {
     const pluginName = rawTab.slice(4);
     if (Object.hasOwn(WORKSPACE_PLUGIN_ROUTES, pluginName)) return WORKSPACE_PLUGIN_ROUTES[pluginName]!;

@@ -138,7 +138,8 @@ describe('webui server, auth, sandboxed ext pages, and pluginManager hot lifecyc
     expect((await fetch(endpoint, { headers })).status).toBe(200);
     const readPages = async () => (await (await fetch(`${baseUrl}/api/status`, { headers })).json()).pages;
     expect(await readPages()).not.toEqual(expect.arrayContaining([expect.objectContaining({ pluginName: 'memory-system' })]));
-    for (const route of ['recall-sandbox', 'distill']) {
+    expect((await fetch(`${baseUrl}/api/cognitive/recall-sandbox`, { method: 'POST', headers })).status).toBe(404);
+    for (const route of ['recall-lab', 'distill']) {
       const response = await fetch(`${baseUrl}/api/cognitive/${route}`, {
         method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' }, body: '{}',
       });

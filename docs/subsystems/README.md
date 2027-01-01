@@ -13,7 +13,7 @@
 | 四段式工作记忆 | [working-memory.md](./working-memory.md) | `src/ledger/working-memory.ts`、`src/engine/turn-runner.ts` | `npx vitest run tests/ledger/working-memory.test.ts tests/eval/final-prompt-golden.test.ts` |
 | 回复投递与 outbox | [effect-delivery.md](./effect-delivery.md) | `src/engine/effects.ts`、`src/engine/turn-runner.ts` | `npx vitest run tests/engine/effects-idempotency.test.ts tests/engine/live-turn.test.ts` |
 | 模型路由与协议驱动 | [llm-router.md](./llm-router.md) | `src/plugins/llm-router/index.ts`、`routing.ts`、协议 drivers | `npx vitest run tests/llm-router.test.ts tests/llm-router-security.test.ts` |
-| Token 用量统计 | [observability-usage.md](./observability-usage.md) | `llm/usage`、`plugins/ext-observability.ts`、`ObservabilityView.tsx` | `npx vitest run tests/plugins/ext-observability.test.ts`；`npm run typecheck`；`npx tsc -p web/tsconfig.json` |
+| token 用量统计 | [observability-usage.md](./observability-usage.md) | `llm/usage`、`plugins/ext-observability.ts`、`ObservabilityView.tsx` | `npx vitest run tests/plugins/ext-observability.test.ts`；`npm run typecheck`；`npx tsc -p web/tsconfig.json` |
 
 ## 描述语义变更
 

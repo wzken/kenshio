@@ -29,7 +29,7 @@ function CopyButton({ value, name }: { value: string; name: string }) {
 export function Ranking({ title, rows }: { title: string; rows: UsageRow[] }) {
   // 摘要已按总用量、尝试数降序，排除只有尝试而无用量的条目。
   const top = rows.filter((row) => row.calls > 0).slice(0, 10);
-  const report = top.map((row, index) => `${index + 1}. ${label(row)} · ${row.totalTokens} 词元 · 缓存命中率 ${pct(hitRate(row))}`);
+  const report = top.map((row, index) => `${index + 1}. ${label(row)} · ${row.totalTokens} token · 缓存命中率 ${pct(hitRate(row))}`);
   return <section className={cn(panel, 'p-5')}>
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="font-semibold">{title} <span className={muted}>Top 10</span></h2>
@@ -40,7 +40,7 @@ export function Ranking({ title, rows }: { title: string; rows: UsageRow[] }) {
         <span className={cn('w-4 shrink-0 text-center font-semibold', i ? muted : 'text-[var(--coss-brand-fg)]')}>{i + 1}</span>
         <div className="min-w-0 flex-1">
           <div className="truncate font-medium" title={label(row)}>{label(row)}</div>
-          <p className={cn(muted, 'mt-1 break-words')}>{count(row.totalTokens)} 词元 · 缓存命中率 {pct(hitRate(row))}</p>
+          <p className={cn(muted, 'mt-1 break-words')}>{count(row.totalTokens)} token · 缓存命中率 {pct(hitRate(row))}</p>
         </div>
         <CopyButton value={label(row)} name={label(row)} />
       </li>)}

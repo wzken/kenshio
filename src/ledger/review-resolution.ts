@@ -8,6 +8,7 @@ import type { MemoryReview } from './review-queue.ts';
 import { coreBlockStore } from './service.ts';
 import { memoryMeta, persistedClaimTrustRank, sourceTrustRank } from './source-trust.ts';
 import { applySupersede, explicitSupersedeTarget } from './supersede.ts';
+import { classifyTemporalClaim, reservedPortrait } from './temporal-claim.ts';
 
 interface Target {
   id: string;
@@ -37,6 +38,7 @@ function normalizedFact(content: string): string {
 export function writeUntrustedClaim(db: Database, rawInput: SupersedeInput, mode: 'append' | 'supersede'): { atomId: string } | { reviewId: string } | undefined {
   const input = { ...rawInput, subjectKey: rawInput.subjectKey.trim() };
   if (!input.subjectKey) throw new Error('Claim subjectKey must not be empty');
+  if (reservedPortrait(input.subjectKey, input.meta ?? {})) throw new Error('Member portrait fields require the portrait editor');
   return db.transaction(() => {
     const now = input.createdAt ?? Date.now();
     if (input.expiresAt !== undefined && (!Number.isSafeInteger(input.expiresAt) || input.expiresAt <= now)) {
@@ -45,6 +47,10 @@ export function writeUntrustedClaim(db: Database, rawInput: SupersedeInput, mode
     if (sourceTrustRank(input.meta?.sourceTrust) <= 2) {
       if (input.targetAtomIds) throw new Error('Untrusted claims require a single explicit replacement target');
       const target = input.targetAtomId === undefined ? undefined : explicitSupersedeTarget(db, input, input.targetAtomId, now);
+      // Explicit corrections can reschedule a plan, but cannot make it stand in for a current fact.
+      const intent = classifyTemporalClaim(input.content, input.meta ?? {}).temporal;
+      if (target && (reservedPortrait(target.subject_key ?? '', memoryMeta(target.meta))
+        || classifyTemporalClaim(target.content, memoryMeta(target.meta)).temporal !== intent)) return undefined;
       const active = db.prepare(`SELECT id, content, meta, subject_key, expires_at FROM atoms WHERE ${ACTIVE_CLAIMS}
         AND subject_key = ? ORDER BY seq DESC`)
         .all(now, input.scopeKey, input.visibility, input.personaId ?? null, input.subjectKey) as Target[];
@@ -54,8 +60,9 @@ export function writeUntrustedClaim(db: Database, rawInput: SupersedeInput, mode
       if (comparisons.some((row) => normalizedFact(row.content) === proposed)) return undefined;
       if (high.length > 0) {
         const comparedAtomIds = [...new Set([...comparisons, ...(target ? [target] : [])].map(({ id }) => id))];
-        const sameLifetime = high.filter((row) => row.expires_at === (input.expiresAt ?? null));
-        const targetAtomIds = target ? [target.id] : sameLifetime.length === 1 ? [sameLifetime[0]!.id] : [];
+        const sameLifetime = high.filter((row) => row.expires_at === (input.expiresAt ?? null)
+          && classifyTemporalClaim(row.content, memoryMeta(row.meta)).temporal === 'current');
+        const targetAtomIds = target ? [target.id] : intent === 'current' && sameLifetime.length === 1 ? [sameLifetime[0]!.id] : [];
         const dedupeKey = createHash('sha256').update(JSON.stringify([
           input.visibility, input.subjectKey, input.expiresAt ?? null, proposed, comparedAtomIds, targetAtomIds,
         ])).digest('hex');
@@ -122,6 +129,10 @@ function approveClaimReview(db: Database, review: MemoryReview, caller: PrivacyV
   if (!sources) return false;
   const cross = review.kind === 'cross_subject_merge';
   const safeMeta = meta && typeof meta === 'object' && !Array.isArray(meta) ? meta as Record<string, unknown> : {};
+  if (reservedPortrait(subjectKey, safeMeta) || targets.some(t => reservedPortrait(t.subject_key, memoryMeta(t.meta)))) return false;
+  const intent = classifyTemporalClaim(content, safeMeta).temporal;
+  if (targetIds.length && ((review.kind !== 'trust_conflict' && intent !== 'current')
+    || targets.some(t => targetIds.includes(t.id) && classifyTemporalClaim(t.content, memoryMeta(t.meta)).temporal !== intent))) return false;
   const contradiction = safeMeta.reconciled === 'contradiction';
   const duplicate = cross || safeMeta.reconciled === 'duplicate';
   const proposed = readScopedUtterances(db, review, caller, stringArray(review.payload.proposedSourceIds) ?? []);

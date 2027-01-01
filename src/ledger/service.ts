@@ -28,6 +28,8 @@ import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { applySupersede, rollbackSupersede, rollbackSupersedeBatch } from './supersede.ts';
 import { persistedClaimTrustRank } from './source-trust.ts';
 import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
+import { journalCoreChange } from './portrait-journal.ts';
+import { assertMemberWrite } from './member-portrait.ts';
 
 type Row = Record<string, unknown>;
 
@@ -87,9 +89,10 @@ function normalizeAnchors(anchors: readonly string[] | undefined): string {
 export function coreBlockStore(db: Database): CoreBlockStore {
   const retiredRevisionKey = (scopeKey: ScopeKey, key: string, personaId?: string) =>
     `core-block-retired-revision:${JSON.stringify([scopeKey, personaId ?? null, key])}`;
-  const revisionAt = (scopeKey: ScopeKey, key: string, personaId?: string) =>
-    db.prepare<unknown[], { revision: number }>('SELECT revision FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?')
-      .get(scopeKey, key, personaId ?? null)?.revision;
+  const blockAt = (scopeKey: ScopeKey, key: string, personaId?: string) =>
+    db.prepare<unknown[], Pick<CoreBlock, 'revision' | 'content' | 'visibility'>>(
+      'SELECT revision, content, visibility FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?')
+      .get(scopeKey, key, personaId ?? null);
   const list = (scopeKey: ScopeKey, personaId?: string): CoreBlock[] =>
     (db.prepare('SELECT * FROM core_blocks WHERE scope_key = ? AND persona_id IS ? ORDER BY key').all(scopeKey, personaId ?? null) as Row[]).map((row) => ({
       scopeKey: String(row.scope_key) as ScopeKey,
@@ -117,10 +120,12 @@ export function coreBlockStore(db: Database): CoreBlockStore {
           validatePersonaSelfMemoryContent(input.content);
           validatePersonaSelfMemoryContent(input.label);
         }
-        const current = revisionAt(input.scopeKey, input.key, input.personaId);
+        const priorBlock = blockAt(input.scopeKey, input.key, input.personaId);
+        const current = priorBlock?.revision;
         if (input.expectedRevision !== undefined && (current ?? 0) !== input.expectedRevision) {
           throw new Error(`core block revision conflict: expected ${input.expectedRevision}`);
         }
+        journalCoreChange(db, input.scopeKey, input.key, input.personaId, priorBlock, input);
         const previous = current ?? Number(getLedgerMeta(db, retiredRevisionKey(input.scopeKey, input.key, input.personaId)) ?? 0);
         const revision = previous + 1;
         db.prepare(
@@ -138,9 +143,10 @@ export function coreBlockStore(db: Database): CoreBlockStore {
     },
     remove(scopeKey, key, personaId) {
       return db.transaction(() => {
-        const revision = revisionAt(scopeKey, key, personaId);
-        if (revision === undefined) return false;
-        setLedgerMetaValue(db, retiredRevisionKey(scopeKey, key, personaId), String(revision));
+        const priorBlock = blockAt(scopeKey, key, personaId);
+        if (!priorBlock) return false;
+        journalCoreChange(db, scopeKey, key, personaId, priorBlock);
+        setLedgerMetaValue(db, retiredRevisionKey(scopeKey, key, personaId), String(priorBlock.revision));
         db.prepare('DELETE FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?').run(scopeKey, key, personaId ?? null);
         db.prepare(`UPDATE memory_review_queue SET status = 'stale', resolved_at = ?
           WHERE scope_key = ? AND persona_id IS ? AND dedupe_key = ? AND kind = 'core_block_proposal' AND status = 'pending'`)
@@ -276,6 +282,7 @@ export function createCognitiveLedger(db: Database, mode: LearningPolicy = () =>
     appendClaim(input: ClaimInput): AtomRecord {
       requireLearning();
       return db.transaction(() => {
+        if (input.subjectKey) assertMemberWrite(db, input.scopeKey, input.subjectKey, input.personaId);
         const atom = insertAtom({ ...input, kind: 'claim' });
         for (const sourceId of input.sourceAtomIds ?? []) {
           if (!db.prepare('SELECT 1 FROM atoms WHERE id = ? AND scope_key = ? AND visibility = ? AND persona_id IS ?').get(sourceId, input.scopeKey, input.visibility, input.personaId ?? null)) continue;
@@ -308,6 +315,8 @@ export function createCognitiveLedger(db: Database, mode: LearningPolicy = () =>
       if (input.relation === 'SUPERSEDES') {
         const replacement = this.getAtom(input.srcId);
         const target = this.getAtom(input.dstId);
+        if (replacement?.subjectKey) assertMemberWrite(db, replacement.scopeKey, replacement.subjectKey, replacement.personaId);
+        if (target?.subjectKey) assertMemberWrite(db, target.scopeKey, target.subjectKey, target.personaId);
         if (replacement && target && persistedClaimTrustRank(replacement.meta) <= 2 && persistedClaimTrustRank(target.meta) >= 3) {
           throw new Error('Higher-trust claim requires memory review');
         }

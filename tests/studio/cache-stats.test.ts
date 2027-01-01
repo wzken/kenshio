@@ -28,6 +28,8 @@ describe('统计与缓存', () => {
     expect(renderToStaticMarkup(createElement(ObservabilityView))).toMatch(/1 小时.*1 天.*3 天.*1 周.*30 天/s);
     const data = { ...summary, estimatedCost: 2, pricedCalls: 2 };
     const html = renderToStaticMarkup(createElement(Statistics, { summary: data }));
+    expect(html).toContain('总用量（token）');
+    expect(html).toContain('按模型统计 token');
     expect(html).toMatch(/已入账消息.*?—.*?输入缓存命中率.*?40\.0%.*?模型尝试/s);
     expect(html).toMatch(/AI 用量趋势.*?每 3 小时.*?TTFT.*?0 ms.*?90 ms.*?尝试成功率.*?75\.0%/s);
     expect(html).toContain('缓存命中率 40.0%');
@@ -42,6 +44,7 @@ describe('统计与缓存', () => {
       byModel: rows.map((item, i) => ({ ...item, modelUid: `模型-${i}` })),
     } }));
     expect(html).toContain('aria-label="复制模型排行"');
+    expect(html).toContain('105 token');
     expect(html).toContain('aria-label="复制会话模型用量排行"');
     for (const kind of ['会话', '模型']) {
       expect(html).toContain(`aria-label="复制${kind}-10"`);

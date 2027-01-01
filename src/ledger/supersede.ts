@@ -16,6 +16,7 @@ import type {
 } from '../contracts.ts';
 import { validatePersonaSelfMemoryContent } from './personas.ts';
 import { claimMediaForSources } from './claim-media.ts';
+import { assertMemberWrite, reservedMemberKey } from './member-portrait.ts';
 import { memoryMeta, persistedClaimTrustRank, sourceTrustRank } from './source-trust.ts';
 import {
   archiveAtomVector,
@@ -312,6 +313,7 @@ export function applySupersede(db: Database, rawInput: SupersedeInput, options: 
   }
 
   const run = db.transaction((): SupersedeResult => {
+    assertMemberWrite(db, input.scopeKey, input.subjectKey, input.personaId);
     const anchors = extractClaimAnchors(input.content, input.anchors);
     const claimId = input.newClaimId ?? `claim-${randomUUID()}`;
     if (input.targetAtomIds !== undefined && (input.targetAtomId !== undefined || input.targetAtomIds.length === 0 || new Set(input.targetAtomIds).size !== input.targetAtomIds.length)) {
@@ -332,6 +334,9 @@ export function applySupersede(db: Database, rawInput: SupersedeInput, options: 
     const targets = explicitIds
       ? explicitIds.map((id) => explicitSupersedeTarget(db, input, id, createdAt, options.allowCrossSubject))
       : options.match === 'explicit' ? [] : [findSupersedeTarget(db, input, anchors, createdAt)].filter((target) => target !== undefined);
+    for (const target of targets) {
+      if (target.subject_key) assertMemberWrite(db, input.scopeKey, target.subject_key, input.personaId);
+    }
     if (sourceTrustRank(input.meta?.sourceTrust) <= 2 && targets.some((target) => persistedClaimTrustRank(memoryMeta(target.meta)) >= 3)) {
       throw new Error('Higher-trust claim requires memory review');
     }
@@ -422,6 +427,8 @@ export function rollbackSupersede(db: Database, edgeSeq: number): SupersedeRollb
     }
 
     const target = getAtomRow(db, edge.dst_id);
+    assertNotPortrait(target);
+    assertNotPortrait(getAtomRow(db, edge.src_id));
     db.prepare('DELETE FROM links WHERE seq = ?').run(edgeSeq);
     if (!target) {
       return { edgeSeq, restored: true, ftsRestored: false, vecRestored: false };
@@ -457,6 +464,12 @@ export function rollbackSupersede(db: Database, edgeSeq: number): SupersedeRollb
 
 export class SupersedeRollbackConflict extends Error {}
 
+function assertNotPortrait(atom?: AtomRow) {
+  if (atom && !atom.persona_id && reservedMemberKey(atom.subject_key ?? '')) {
+    throw new SupersedeRollbackConflict('请在画像管理的版本记录中恢复字段');
+  }
+}
+
 function outgoingSupersedes(db: Database, atomId: string): Array<{ dst_id: string }> {
   return db.prepare("SELECT dst_id FROM links WHERE src_id = ? AND relation = 'SUPERSEDES' ORDER BY seq")
     .all(atomId) as Array<{ dst_id: string }>;
@@ -470,6 +483,8 @@ export function rollbackSupersedeBatch(db: Database, mergedAtomId: string): Supe
     if (!merged || merged.kind !== 'claim' || edges.length < 2) {
       throw new SupersedeRollbackConflict('Atom is not a merge batch');
     }
+    assertNotPortrait(merged);
+    for (const edge of edges) assertNotPortrait(getAtomRow(db, edge.dst_id));
     if (merged.is_active !== 1 || db.prepare("SELECT 1 FROM links WHERE dst_id = ? AND relation = 'SUPERSEDES'").get(mergedAtomId)) {
       throw new SupersedeRollbackConflict('Merge batch is inactive or superseded');
     }

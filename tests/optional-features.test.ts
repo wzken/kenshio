@@ -230,7 +230,7 @@ describe('长期记忆与基础会话', () => {
     await expect(ctx.effects.dispatch([{ type: 'memory.upsert', ...scope, content: '禁止写入', subjectKey: 'x' }]))
       .resolves.toMatchObject([{ ok: false, error: 'memory_learning_disabled' }]);
     const studio = createCognitiveApi({ db: ctx.storage.db, cognitive: ctx.cognitive });
-    for (const route of ['recall-sandbox', 'distill']) {
+    for (const route of ['recall-lab', 'distill']) {
       expect((await studio.handle({ method: 'POST', path: `/api/cognitive/${route}` })).status).toBe(404);
     }
     expect((await studio.handle({ method: 'POST', path: '/api/cognitive/claims' })).status).toBe(403);

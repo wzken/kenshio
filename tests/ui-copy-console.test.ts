@@ -153,7 +153,13 @@ const JARGON_TERMS = [
   'TOTP',
   'persona_id',
   'Iris',
-  'Token',
+  // 模型用量单位写作 token。登录、访问等凭据仍应明确称为令牌。
+  '词元',
+  'Access Token',
+  'Refresh Token',
+  'Bearer Token',
+  '登录 token',
+  '认证 token',
 ] as const;
 
 /** 术语匹配：按标识符边界匹配，避免把 `endpoint-embeddinggemma` 这类模型 ID 误判。 */
@@ -176,12 +182,6 @@ interface CopyAllowEntry {
 }
 
 const ALLOWLIST: CopyAllowEntry[] = [
-  {
-    rule: 'jargon',
-    file: 'views/ObservabilityView.tsx',
-    match: '按模型统计 Token',
-    reason: '模型用量的单位与提供商控制台一致，便于核对统计',
-  },
   {
     rule: 'jargon',
     file: 'views/models/EmbeddingEnginePanel.tsx',
@@ -277,6 +277,14 @@ function firstArgument(callText: string): string {
 }
 
 describe('主控制台文案：人能看懂、出错有下一步', () => {
+  it('uses lowercase token for model usage, not credential labels or implementation names', () => {
+    const forbidden = (text: string) => JARGON_TERMS.some(term => jargonMatcher(term).test(text));
+    expect(forbidden('估算 120 token · 元 / 百万 token')).toBe(false);
+    for (const text of ['登录 token', '输入 Access Token', '内部 maxTokens', '0-Token', '估算词元']) {
+      expect(forbidden(text), text).toBe(true);
+    }
+  });
+
   it('keeps internal jargon out of user-visible copy', () => {
     const offenders: string[] = [];
     for (const { rel, src } of TSX_FILES) {

@@ -2,6 +2,8 @@
 
 离线跑器通过 [runner.ts](../../src/eval/runner.ts) 装配账本、隐私墙、召回、Actor、TurnRunner 和内置工具。模型和平台使用确定性夹具。[当前基线](../../eval/baseline.json)记录 80 个场景、273 项检查；这不代表对真实上游模型的质量评分。
 
+另有独立的[长期记忆评测](../changes/memory-p3.md)：`npm run eval:memory` 对合成账本运行本地自动召回，`node scripts/eval-long-memory.mjs --json` 输出机器可读报告。它检查预算裁剪后到达注入文本的证据，不覆盖真实模型答案，也不修改以上场景基线。
+
 ## 1. 非目标
 
 - 不做真实模型的质量排名（用 judge 做**回归信号**，不做模型评测报告）；

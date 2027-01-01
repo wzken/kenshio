@@ -1,4 +1,5 @@
 import type { Context } from '../contracts.ts';
+import { readSystemSettings } from '../runtime/system-settings.ts';
 import { CONVERSATION_ROUTES, MEMORY_ROUTES, createCognitiveApi } from './cognitive-api.ts';
 import { error, registerStudioRoutes } from './routes.ts';
 import { personaToolSources } from './persona-api.ts';
@@ -18,6 +19,7 @@ export function registerMemoryStudio(ctx: Context): void {
     const recall = ctx.get('recall');
     return createCognitiveApi({
       db: storage.db,
+      timezone: () => readSystemSettings(storage.dataDir).timezone,
       cognitive: ctx.get('cognitive'),
       recall,
       distiller: ctx.get('distiller'),

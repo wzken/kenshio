@@ -1,0 +1,36 @@
+.care-panel { font-size: 13px; color: var(--coss-text); line-height: 1.6; container: care / inline-size; overflow-wrap: anywhere; }
+.care-panel .care-line, .care-panel h3, .care-panel h4, .care-panel .care-flags, .care-panel .care-flags span {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 9px;
+}
+.care-panel .care-line { justify-content: space-between; }
+.care-panel h3 { font-size: 16px; font-weight: 600; }
+.care-panel h4 { font-size: 14px; font-weight: 600; }
+.care-panel :is(h3,h4) svg { color: var(--coss-brand-fg); }
+.care-panel > header { border-bottom: 1px solid var(--coss-border); padding: 14px 20px; }
+.care-state { color: var(--coss-brand-fg); background: var(--coss-brand-soft); padding: 2px 9px; border-radius: 8px; margin-left: auto; font-size: 12px; }
+.care-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); }
+.care-grid > div { min-width: 0; padding: 20px 24px; }
+.care-grid > div + div { border-left: 1px solid var(--coss-border); }
+.care-grid :is(p, small) { color: var(--coss-muted); font-size: 12px; margin: 6px 0 0; }
+.care-grid p[role=alert] { color: var(--coss-danger-fg); }
+.care-grid fieldset { min-width: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-block: 20px 12px; }
+.care-grid label { display: flex; flex-direction: column; justify-content: space-between; gap: 6px; min-width: 0; }
+.care-grid :is(input, select) { min-width: 0; max-width: 100%; background: var(--coss-input-bg); border-radius: 9px; padding: 7px 9px; border: 1px solid var(--coss-border-strong); }
+.care-grid :is(input, select):disabled { opacity: .65; }
+.care-grid .care-ops { justify-content: flex-start; margin-top: 12px; }
+.care-section { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--coss-border); }
+.care-result { margin-top: 12px; padding: 14px; border-radius: 10px; color: var(--coss-brand-fg); background: var(--coss-brand-soft); }
+.care-grid ol li { margin-top: 8px; }
+.care-grid ol li + li { border-top: 1px dashed var(--coss-border); padding-top: 8px; }
+.care-flags { margin-top: 10px; }
+.care-flags span { font-size: 12px; padding: 4px 7px; color: var(--coss-muted); background: var(--coss-surface-subtle); border-radius: 8px; }
+.care-flags span[data-ok=true] { color: var(--coss-brand-fg); }
+@container care (max-width: 790px) {
+  .care-grid { grid-template-columns: minmax(0, 1fr); }
+  .care-grid > div + div { border-left: none; border-top: 1px solid var(--coss-border); }
+  .care-grid > div { padding: 16px; }
+}
+@container care (max-width: 345px) {
+  .care-grid fieldset { gap: 8px; }
+  .care-grid :is(input, label) { font-size: 12px; }
+}

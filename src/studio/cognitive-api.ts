@@ -1,7 +1,19 @@
 import { error, hasInvalidPathEncoding, matchPath, SCOPE_RE, text, viewerFor } from './routes.ts';
 import { memoryPage } from './memory-page.ts';
+import { memoryOverview } from './memory-overview.ts';
+import { memoryPortraits } from './memory-portraits.ts';
+import { memoryEval } from './memory-eval.ts';
+import { memoryCost } from './memory-cost.ts';
+import { connection } from './connection.ts';
+import { care } from './care.ts';
+import { retention } from './retention.ts';
+import { dreamCenter } from './dream-center.ts';
+import { recallLab } from './recall-lab.ts';
+import { portraitFields, isPortraitClaim } from './portrait-fields.ts';
 import { messageStats } from './message-stats.ts';
 import { parseScopeKey } from '../ledger/privacy.ts';
+import { classifyTemporalClaim, claimTimeHint } from '../ledger/temporal-claim.ts';
+import { reservedMemberKey } from '../ledger/member-portrait.ts';
 import { PERSONA_ROUTES, handlePersonaRequest } from './persona-api.ts';
 import { visibleMediaImage } from '../ledger/claim-media.ts';
 import crypto from 'node:crypto';
@@ -24,6 +36,7 @@ export const CONVERSATION_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
   ...PERSONA_ROUTES,
   { method: 'GET', path: '/api/cognitive/message-stats', auth: 'session', csrf: 'none' },
   { method: 'GET', path: '/api/cognitive/memories', auth: 'session', csrf: 'none' },
+  { method: 'GET', path: '/api/cognitive/memory-overview', auth: 'session', csrf: 'none' },
   { method: 'GET', path: '/api/cognitive/graph', auth: 'session', csrf: 'none' },
   { method: 'GET', path: '/api/cognitive/atoms/:id/evidence', auth: 'session', csrf: 'none' },
   { method: 'GET', path: '/api/cognitive/scopes', auth: 'session', csrf: 'none' },
@@ -34,6 +47,20 @@ export const CONVERSATION_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
 ] satisfies StudioRouteSpec[]);
 
 const MANAGEMENT_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
+  { method: 'GET', path: '/api/cognitive/memory-eval', auth: 'session', csrf: 'none' },
+  { method: 'POST', path: '/api/cognitive/memory-eval', auth: 'session', csrf: 'same-origin' },
+  { method: 'GET', path: '/api/cognitive/memory-cost', auth: 'session', csrf: 'none' },
+  { method: 'GET', path: '/api/cognitive/connection', auth: 'session', csrf: 'none' },
+  { method: 'POST', path: '/api/cognitive/connection', auth: 'session', csrf: 'same-origin' },
+  { method: 'GET', path: '/api/cognitive/care', auth: 'session', csrf: 'none' },
+  { method: 'POST', path: '/api/cognitive/care', auth: 'session', csrf: 'same-origin' },
+  { method: 'GET', path: '/api/cognitive/retention', auth: 'session', csrf: 'none' },
+  { method: 'PUT', path: '/api/cognitive/retention', auth: 'session', csrf: 'same-origin' },
+  { method: 'GET', path: '/api/cognitive/dream-center', auth: 'session', csrf: 'none' },
+  { method: 'POST', path: '/api/cognitive/dream-center', auth: 'session', csrf: 'same-origin' },
+  { method: 'GET', path: '/api/cognitive/portraits', auth: 'session', csrf: 'none' },
+  { method: 'GET', path: '/api/cognitive/portrait-fields', auth: 'session', csrf: 'none' },
+  { method: 'PUT', path: '/api/cognitive/portrait-fields', auth: 'session', csrf: 'same-origin' },
   { method: 'POST', path: '/api/cognitive/supersede/:linkId/rollback', auth: 'session', csrf: 'same-origin' },
   { method: 'POST', path: '/api/cognitive/supersede/batch/:atomId/rollback', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/reviews', auth: 'session', csrf: 'none' },
@@ -48,7 +75,7 @@ const MANAGEMENT_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
 export const LEDGER_ROUTES = Object.freeze([...CONVERSATION_ROUTES, ...MANAGEMENT_ROUTES]);
 
 export const RECALL_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
-  { method: 'POST', path: '/api/cognitive/recall-sandbox', auth: 'session', csrf: 'same-origin' },
+  { method: 'POST', path: '/api/cognitive/recall-lab', auth: 'session', csrf: 'same-origin' },
 ] satisfies StudioRouteSpec[]);
 
 export const DISTILL_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
@@ -117,12 +144,21 @@ function cleanGraphText(raw: unknown): string {
 
 function graphClaimMetadata(row: Record<string, unknown>) {
   if (row.kind !== 'claim') return {};
-  const { category, sourceTrust, validFrom, validUntil, openLoop: rawLoop } = memoryMeta(String(row.meta ?? '{}'));
+  const meta = memoryMeta(String(row.meta ?? '{}'));
+  const { category, confidence, sourceTrust, validFrom, validUntil, openLoop: rawLoop } = meta;
   const loop = coreBlockMeta(rawLoop);
   const openLoop = typeof loop?.dueAt === 'number' && (loop.status === 'open' || loop.status === 'resolved')
     ? { dueAt: loop.dueAt, status: loop.status, ...(typeof loop.resolvedAt === 'number' ? { resolvedAt: loop.resolvedAt } : {}) }
     : undefined;
   return {
+    ...classifyTemporalClaim(String(row.content), meta),
+    ...(reservedMemberKey(String(row.subject_key)) ? { memberField: true } : {}),
+    ...(typeof meta.temporalSourceAt === 'number' ? { temporalSourceAt: meta.temporalSourceAt } : {}),
+    ...(category !== 'episode' && typeof validFrom === 'number' && typeof validUntil === 'number' && validFrom <= validUntil
+      ? { eventWindow: { from: validFrom, until: validUntil } } : {}),
+    ...(typeof category === 'string' && category.length <= 64 ? { category } : {}),
+    ...(typeof confidence === 'number' && confidence >= 0 && confidence <= 1 ? { confidence } : {}),
+    ...(row.last_access_at != null ? { lastAccessedAt: Number(row.last_access_at) } : {}),
     ...(category === 'episode' && typeof validFrom === 'number' && typeof validUntil === 'number'
       ? { episode: { validFrom, validUntil } }
       : {}),
@@ -171,6 +207,12 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
     ...(recall ? RECALL_ROUTES : []),
     ...(learning && options.distiller ? DISTILL_ROUTES : []),
   ].filter((route) => declaredRoutes.includes(route));
+
+  const tools = new Map<string, (opts: CognitiveApiOptions, req: StudioApiRequest) => StudioApiResponse | Promise<StudioApiResponse>>([
+    ['/api/cognitive/recall-lab', recallLab], ['/api/cognitive/dream-center', dreamCenter],
+    ['/api/cognitive/retention', retention], ['/api/cognitive/connection', connection], ['/api/cognitive/care', care],
+    ['/api/cognitive/memory-eval', memoryEval], ['/api/cognitive/memory-cost', memoryCost],
+  ]);
 
   function nodePresenter(viewer: PrivacyViewer, now: number, labelLimit: number) {
     const scopeKey = viewer.scopeKey;
@@ -407,7 +449,10 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
     delete meta.relatedMediaShas;
     const atom = {
       id: String(row.id), kind: row.kind, scopeKey: row.scope_key, visibility: row.visibility,
+      ...graphClaimMetadata(row),
       content: String(row.content), seq: Number(row.seq), createdAt: Number(row.created_at), meta,
+      anchors: self.anchors,
+      ...(row.subject_key ? { subjectKey: String(row.subject_key) } : {}),
       ...(row.expires_at != null ? { expiresAt: Number(row.expires_at) } : {}),
       accessCount: Number(row.access_count ?? 0),
       ...(typeof meta.confidence === 'number' ? { confidence: meta.confidence } : {}),
@@ -429,6 +474,9 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
         if (source.scope_key !== scopeKey || !privacy.canRead(viewer, atomRecordOf(source))) return undefined;
         return {
           atomId: String(source.id),
+          seq: Number(source.seq), createdAt: Number(source.created_at), kind: String(source.kind),
+          ...(source.kind === 'utterance' && source.author_id ? { authorId: String(source.author_id),
+            ...(source.author_name ? { authorName: String(source.author_name) } : {}) } : {}),
           content: String(source.content),
           relation: String(link.relation),
           linkId: String(link.seq),
@@ -440,7 +488,18 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
       .map((link) => ({ linkId: String(link.seq), src: link.src_id, dst: link.dst_id, relation: link.relation,
         mergeBatch: memoryMeta(String(link.meta)).mergeBatch === 1 || Boolean(db.prepare(`SELECT 1 FROM links
           WHERE src_id = ? AND relation = 'SUPERSEDES' AND seq <> ? LIMIT 1`).get(link.src_id, link.seq)) }));
-    return { status: 200, body: { atom, evidence, supersedes } };
+    // A time line is a history of statements about this exact topic, not proof of a transition.
+    const timeline = row.kind === 'claim' && row.subject_key ? db.prepare<unknown[], Record<string, unknown>>(`
+      SELECT peer.id, peer.seq, peer.content, peer.meta, peer.subject_key, peer.kind, peer.created_at,
+        peer.is_active, peer.expires_at, peer.superseded_at
+      FROM atoms peer WHERE peer.scope_key=? AND peer.visibility=? AND peer.subject_key=? AND peer.kind='claim'
+        AND ${visiblePeer.sql} ORDER BY peer.created_at DESC, peer.seq DESC LIMIT 30`)
+      .all(scopeKey, self.visibility, row.subject_key, ...visiblePeer.params).map(item => ({
+        id: item.id, seq: item.seq, content: String(item.content).slice(0, 320), createdAt: item.created_at,
+        isActive: atomRecordOf(item).isActive, expiresAt: item.expires_at, supersededAt: item.superseded_at,
+        ...graphClaimMetadata(item),
+      })) : [];
+    return { status: 200, headers: { 'Cache-Control': 'no-store' }, body: { atom, evidence, supersedes, timeline } };
   }
 
   function documentKeywords(value: unknown): string[] {
@@ -475,6 +534,9 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
     if (!Array.isArray(sources)) return sources;
     const anchors = documentKeywords(body.anchors);
     const supersedeAtomId = text(body.supersedeAtomId).trim();
+    if (body.temporal !== undefined && !claimTimeHint(body.temporal)) return error(400, '无效的时间性质');
+    const manualMeta = { manual: true, source: 'studio', sourceTrust: 'admin_explicit',
+      ...(body.temporal !== undefined ? { temporal: body.temporal } : {}) };
 
     if (supersedeAtomId) {
       const target = cognitive.getAtom(supersedeAtomId);
@@ -485,6 +547,11 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
       if (target.kind !== 'claim') return error(400, 'supersedeAtomId must reference a claim');
       if (!target.isActive) return error(409, 'supersedeAtomId is already inactive');
       if (!target.subjectKey) return error(400, 'target claim has no subjectKey');
+      if (isPortraitClaim(target.meta) || reservedMemberKey(target.subjectKey)) return error(409, '请在画像管理中修改成员画像字段');
+      if (classifyTemporalClaim(target.content, target.meta).temporal === 'current'
+        && classifyTemporalClaim(content, manualMeta).temporal !== 'current') {
+        return error(409, '计划或过去的情况不能直接替换当前记录，请单独录入');
+      }
       try {
         const result = cognitive.supersede({
           scopeKey,
@@ -495,7 +562,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
           ...(sources.length > 0 ? { sourceAtomIds: sources } : {}),
           targetAtomId: target.id,
           expiresAt: target.expiresAt,
-          meta: { manual: true, source: 'studio', sourceTrust: 'admin_explicit' },
+          meta: manualMeta,
           evidence: 'manual claim via Studio',
         });
         options.backfill?.kick(result.claim.seq);
@@ -523,7 +590,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
         subjectKey,
         ...(anchors.length > 0 ? { anchors } : {}),
         ...(sources.length > 0 ? { sourceAtomIds: sources } : {}),
-        meta: { manual: true, source: 'studio', sourceTrust: 'admin_explicit' },
+        meta: manualMeta,
       });
       options.backfill?.kick(atom.seq);
       return { status: 200, body: { atom, superseded: [], links: [] } };
@@ -548,6 +615,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
       return error(403, 'atom is not visible in this scope');
     }
     if (self.kind !== 'claim') return error(400, 'only claims can be forgotten');
+    if (reservedMemberKey(String(row.subject_key))) return error(409, '请在画像管理中清空该字段');
     const reason = text(body.reason).trim().slice(0, 200);
     try {
       const result = cognitive.forgetClaim({
@@ -647,10 +715,20 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
       // 管理员仍可核对历史、撤销授权、遗忘和回滚；禁止新增或批准长期事实。
       if (!learning && (
         route.path === '/api/cognitive/claims'
+        || (route.method === 'PUT' && route.path === '/api/cognitive/portrait-fields')
         || (route.method === 'PUT' && route.path === '/api/cognitive/core-blocks')
         || (route.path === '/api/cognitive/reviews/:id/resolve' && request.body?.action === 'approve')
       )) return error(403, '长期记忆写入已关闭');
       const params = matchPath(route.path, request.path) ?? {};
+      const tool = tools.get(route.path);
+      if (tool) {
+        try {
+          const response = await tool(options, request);
+          return { ...response, headers: { ...response.headers, 'Cache-Control': 'no-store' } };
+        } catch {
+          return error(500, '记忆服务未能完成请求，请检查当前设置与数据状态。');
+        }
+      }
       if (route.path.startsWith('/api/cognitive/personas')) {
         try {
           return handlePersonaRequest(cognitive, route, { ...request, params }, options.personaTools);
@@ -659,13 +737,20 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
         }
       }
       switch (`${route.method} ${route.path}`) {
+        case 'GET /api/cognitive/memory-overview':
+          return memoryOverview(db, privacy, request.query ?? {}, Date.now());
+        case 'GET /api/cognitive/portraits':
+          return memoryPortraits(db, privacy, request.query ?? {}, Date.now());
+        case 'GET /api/cognitive/portrait-fields':
+        case 'PUT /api/cognitive/portrait-fields':
+          return portraitFields(db, cognitive, request, options.backfill);
         case 'GET /api/cognitive/message-stats':
           return messageStats(db, privacy, request.query?.range ?? '24h');
         case 'GET /api/cognitive/memories':
         case 'GET /api/cognitive/graph':
           return db.transaction(() => graphPayload(request, route.path === '/api/cognitive/memories'))();
         case 'GET /api/cognitive/atoms/:id/evidence':
-          return evidencePayload(params.id ?? '', text(request.query?.scopeKey));
+          return db.transaction(() => evidencePayload(params.id ?? '', text(request.query?.scopeKey)))();
         case 'GET /api/cognitive/reviews': {
           const scopeKey = text(request.query?.scopeKey);
           if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
@@ -737,9 +822,16 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
         case 'GET /api/cognitive/scopes': {
           // LIMIT 必须有：atoms 是 append-only，无界 GROUP BY 会在请求线程里同步阻塞事件循环。
           const rows = db.prepare(
-            `SELECT scope_key, COUNT(*) AS atoms, MAX(created_at) AS lastAt FROM atoms
-             WHERE persona_id IS NULL AND scope_key NOT GLOB 'persona:*'
-             GROUP BY scope_key ORDER BY lastAt DESC LIMIT 200`,
+            `SELECT scope_key, SUM(n) AS atoms, MAX(last_seen) AS lastAt FROM (
+               SELECT scope_key, COUNT(*) AS n, MAX(created_at) AS last_seen FROM atoms
+               WHERE persona_id IS NULL AND scope_key NOT GLOB 'persona:*' GROUP BY scope_key
+               UNION ALL
+               SELECT scope_key, 0, MAX(updated_at) FROM core_blocks WHERE persona_id IS NULL
+                 AND ((scope_key GLOB '*:group:*' AND visibility='group_shared')
+                   OR (scope_key GLOB '*:private:*' AND visibility='private')) AND scope_key NOT GLOB 'persona:*'
+                 AND key IN ('profile:summary','profile:name','profile:interests','profile:boundaries','procedural:rules')
+               GROUP BY scope_key
+             ) GROUP BY scope_key ORDER BY lastAt DESC, scope_key LIMIT 200`,
           ).all() as Array<{ scope_key: string; atoms: number; lastAt: number }>;
           return { status: 200, body: { scopes: rows.map((row) => ({ scopeKey: row.scope_key, atoms: Number(row.atoms), lastAt: Number(row.lastAt) })) } };
         }
@@ -795,6 +887,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
             return { status: 200, body: { block } };
           } catch (err) {
             const message = err instanceof Error ? err.message : 'core block write failed';
+            if (message === 'portrait field locked') return error(409, '此字段已在画像管理中锁定，请先解锁');
             return /revision conflict/.test(message) ? error(409, 'revision conflict') : error(400, message);
           }
         }
@@ -818,8 +911,13 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
               .get(scopeKey, key, personaId ?? null);
             return exists ? error(403, 'core block is not visible in this scope') : error(404, 'core block not found');
           }
-          const removed = cognitive.coreBlocks.remove(scopeKey as ScopeKey, key, personaId);
-          return { status: 200, body: { ok: removed, key } };
+          try {
+            const removed = cognitive.coreBlocks.remove(scopeKey as ScopeKey, key, personaId);
+            return { status: 200, body: { ok: removed, key } };
+          } catch (cause) {
+            if (cause instanceof Error && cause.message === 'portrait field locked') return error(409, '此字段已在画像管理中锁定，请先解锁');
+            return error(500, '无法确认核心块状态，请刷新核对');
+          }
         }
         case 'GET /api/cognitive/metrics': {
           const scopeKey = text(request.query?.scopeKey);
@@ -850,34 +948,6 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
             { cachedTokens: 0, promptTokens: 0, completionTokens: 0 },
           );
           return { status: 200, body: { samples, totals } };
-        }
-        case 'POST /api/cognitive/recall-sandbox': {
-          if (!recall) return error(404, 'route not found');
-          const body = request.body ?? {};
-          const scopeKey = text(body.scopeKey);
-          if (!SCOPE_RE.test(scopeKey)) return error(400, 'scopeKey is required');
-          const queryText = text(body.text);
-          // 沙盒必须复刻真实召回：有嵌入模型就补上向量，否则热/冷两路恒空，用户会误判"向量召回坏了"。
-          let embedding: Float32Array | undefined;
-          if (options.embedQuery && queryText.trim()) {
-            try {
-              const vector = await options.embedQuery(queryText);
-              if (vector instanceof Float32Array && vector.length > 0) embedding = vector;
-            } catch {
-              // 嵌入侧失败不阻断沙盒：降级为 fts/graph/alias 三路，并在响应体里如实标注。
-              embedding = undefined;
-            }
-          }
-          const embeddingAvailable = embedding !== undefined;
-          const recallQuery = {
-            scopeKey: scopeKey as ScopeKey,
-            viewer: viewerFor(scopeKey as ScopeKey),
-            text: queryText,
-            limit: CLAMP(body.limit, 1, 50, 8),
-            ...(embedding ? { embedding } : {}),
-          };
-          const result = await (recall.recallAsync?.(recallQuery, new AbortController().signal) ?? recall.recall(recallQuery));
-          return { status: 200, body: { ...result, embeddingAvailable } };
         }
         case 'POST /api/cognitive/claims':
           return claimPayload(request);

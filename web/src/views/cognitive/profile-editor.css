@@ -1,0 +1,38 @@
+.profile-editor {
+  min-width: 0; padding: 0; color: var(--coss-text);
+  font-size: 13px; line-height: 1.65; overflow-wrap: anywhere;
+}
+.profile-editor :is(header, h4, header > div, footer, footer button), .profile-edit-form label > span {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+}
+.profile-editor :is(header, footer), .profile-edit-form label > span { justify-content: space-between; }
+.profile-editor h4 { font-size: 14px; font-weight: 600; }
+.profile-editor h4 svg { color: var(--coss-brand-fg); }
+.profile-editor :is(h4 span, small, footer, p), .profile-edit-form :is(small, p), .profile-change span:first-of-type {
+  color: var(--coss-muted); font-size: 12px; font-weight: 400;
+}
+.profile-editor h4 span { margin-left: 4px; font-variant-numeric: tabular-nums; }
+.profile-editor :is(p, dl, footer) { margin-top: 10px; }
+.profile-editor dl { display: grid; gap: 8px; }
+.profile-editor dl > div { display: grid; grid-template-columns: 7em minmax(0, 1fr); gap: 2px 12px; }
+.profile-editor dl dt { color: var(--coss-muted); }
+.profile-editor dl dd, .profile-change span { white-space: pre-wrap; }
+.profile-editor small { grid-column: 2; }
+.profile-editor :is(footer, small) button { cursor: pointer; padding-block: 3px; }
+.profile-editor small button { margin-left: 10px; color: var(--coss-brand-fg); }
+.profile-editor footer button:hover { color: var(--coss-brand-fg); }
+.profile-edit-form { display: grid; gap: 14px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.profile-edit-form label > span { font-weight: 600; margin-bottom: 5px; }
+.profile-edit-form textarea { display: block; width: 100%; resize: vertical; border: 1px solid var(--coss-border-strong); border-radius: 10px; padding: 8px 10px; background: var(--coss-input-bg); }
+.profile-edit-form textarea:focus-visible { outline: 2px solid var(--coss-brand-fg); }
+.profile-edit-form [role='alert'] { color: var(--coss-danger-fg); }
+.profile-excerpts { background: var(--coss-surface-subtle); border-radius: 10px; padding: 10px 12px; max-height: 16rem; overflow: auto; }
+.profile-excerpts summary { cursor: pointer; color: var(--coss-brand-fg); font-weight: 600; }
+.profile-excerpts select { padding: 4px; background: var(--coss-surface); border: 1px solid var(--coss-border); border-radius: 6px; }
+.profile-excerpts p { margin: 6px 0; }
+.profile-excerpts > div { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; border-top: 1px solid var(--coss-border); padding-top: 8px; }
+.profile-excerpts small { display: block; }
+.profile-change { display: grid; gap: 4px; padding: 10px 12px; border-radius: 10px; background: var(--coss-surface-subtle); }
+@container memory (max-width: 580px) {
+  .profile-editor dl > div { grid-template-columns: 5.5em minmax(0, 1fr); gap: 4px 8px; }
+}

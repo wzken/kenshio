@@ -47,6 +47,8 @@ import { expandMessageReferences, type ReferenceLimits } from './reference-conte
 import { recordTurnTrace } from './replay.ts';
 import { impulseFromEvent, scopeKeyOf, sessionIdOfScope, viewerOf, visibilityOfChat } from './scope.ts';
 import { estimateTextTokens } from './token-estimate.ts';
+import { readRecallPolicy } from '../ledger/recall-policy.ts';
+import { connectionContext } from '../ledger/connection.ts';
 import type { InboundEnricher } from '../runtime/media-ingest.ts';
 import { createDeadline, raceWithSignal } from './timeout.ts';
 import { turnContextHint, turnInputObserved, type TurnJobResult } from './contracts.ts';
@@ -1089,8 +1091,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           const embedding = await recall.queryEmbedding?.(impulse.text, signal, config.recallEmbedTimeoutMs);
           if (abortTurn()) return;
           if (getRecall() === recall) {
+            const { limit, charBudget } = personaContext.memoryMode === 'shared'
+              ? readRecallPolicy(db, scopeKey) : { limit: 8, charBudget: 2000 };
             const query = {
-              scopeKey, viewer, personaContext, text: impulse.text, limit: 8,
+              scopeKey, viewer, personaContext, text: impulse.text, limit, charBudget,
               automatic: { inboundAtomIds: [...seenEntries.map((entry) => entry.impulse.id), impulse.id] },
               ...(embedding ? { embedding } : {}),
             };
@@ -1134,6 +1138,19 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       if (slotText.length > slotLimit) slotText = `${slotText.slice(0, slotLimit)}…`;
       const autoMemory = [recalled?.text ?? '', slotText].filter((part) => part.trim()).join('\n\n');
       const hints: string[] = [];
+      if (recall && getRecall() === recall && !skipAutomaticRecall && !impulse.skipMemory && !scheduled
+        && viewer.chatType === 'private' && viewer.scopeKey === scopeKey && personaContext.memoryMode === 'shared'
+        && entries.every(({ impulse: item, event: source, platformScopeKey: origin }) => origin === scopeKey && !item.skipMemory
+          && (!source.synthetic || source.humanInput === true) && source.chatType !== 'group'
+          && (viewer.network === 'web' || `${viewer.network}:private:${source.senderId}` === scopeKey))) {
+        try {
+          const hint = connectionContext(db, scopeKey, now());
+          if (hint) hints.push(hint.slice(0, 512));
+        } catch {
+          // No optional relationship context if the recorded consent or evidence cannot be verified.
+          log.warn('本轮未能核实私聊经历授权，已跳过相关上下文');
+        }
+      }
       const selectedTools = new Set(req.tools.map(tool => tool.name));
       for (const contribute of ctx.events.dispatch('serial', [turnContextHint])) {
         try {

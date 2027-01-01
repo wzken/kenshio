@@ -6,7 +6,7 @@ const DEFAULT_TIMEZONE = 'Asia/Shanghai';
 const DEFAULT_DATE_FORMATTER = createDateFormatter(DEFAULT_TIMEZONE);
 let lastDateFormatter: { timezone: string; formatter: Intl.DateTimeFormat } | undefined;
 const WEEKDAYS = '一二三四五六日天';
-const CALENDAR_EXPRESSION = /(?<iso>(?<!\d)(?<isoYear>\d{4})-(?<isoMonth>\d{2})-(?<isoDay>\d{2})(?!\d))|(?<numbered>(?<!\d)(?:(?<year>\d{4})年)?(?<month>\d{1,2})月(?:(?<date>\d{1,2})(?:日|号)|(?<portion>初|上旬|中旬|下旬|末)|份)?)|(?<week>上(?:一|个)?|[本这下])(?:周|星期)(?<weekday>[一二三四五六日天])?|(?<monthWord>上(?:一|个)?月|本月|这个月)|(?<dayWord>前天|昨天|昨日|今天|今日|明天|后天)/gu;
+const CALENDAR_EXPRESSION = /(?<iso>(?<!\d)(?<isoYear>\d{4})-(?<isoMonth>\d{2})-(?<isoDay>\d{2})(?!\d))|(?<numbered>(?<!\d)(?:(?<year>\d{4})年)?(?<month>\d{1,2})月(?:(?<date>\d{1,2})(?:日|号)|(?<portion>初|上旬|中旬|下旬|末)|份)?)|(?<week>[上下](?:一|个)?|[本这])(?:周|星期)(?<weekday>[一二三四五六日天])?|(?<monthWord>[上下](?:一|个)?月|本月|这个月)|(?<dayWord>前天|昨天|昨日|今天|今日|明天|后天)/gu;
 const DAY_OFFSETS: Readonly<Record<string, number>> = {
   前天: -2, 昨天: -1, 昨日: -1, 今天: 0, 今日: 0, 明天: 1, 后天: 2,
 };
@@ -77,7 +77,7 @@ function localDayStart(civil: number, formatter: Intl.DateTimeFormat): number {
 
 function calendarRange(parts: Record<string, string | undefined>, today: Date): [number, number] | undefined {
   if (parts.week) {
-    const weekOffset = parts.week.startsWith('上') ? -7 : parts.week === '下' ? 7 : 0;
+    const weekOffset = parts.week.startsWith('上') ? -7 : parts.week.startsWith('下') ? 7 : 0;
     const weekdayOffset = parts.weekday ? Math.min(6, WEEKDAYS.indexOf(parts.weekday)) : 0;
     const start = today.getTime() + (weekOffset - (today.getUTCDay() + 6) % 7 + weekdayOffset) * DAY_MS;
     return [start, start + (parts.weekday ? 1 : 7) * DAY_MS];
@@ -85,9 +85,9 @@ function calendarRange(parts: Record<string, string | undefined>, today: Date): 
   if (parts.iso || parts.numbered || parts.monthWord) {
     const numberedMonth = parts.isoMonth ?? parts.month;
     const index = numberedMonth ? Number(numberedMonth) - 1
-      : today.getUTCMonth() - (parts.monthWord?.startsWith('上') ? 1 : 0);
+      : today.getUTCMonth() + (parts.monthWord?.startsWith('上') ? -1 : parts.monthWord?.startsWith('下') ? 1 : 0);
     if (numberedMonth && (index < 0 || index > 11)) return undefined;
-    const impliedYear = today.getUTCFullYear() - Number(index > today.getUTCMonth());
+    const impliedYear = today.getUTCFullYear() - Number(!!numberedMonth && index > today.getUTCMonth());
     const year = Number(parts.isoYear ?? parts.year ?? impliedYear);
     const date = parts.isoDay ?? parts.date;
     if (date !== undefined) {
@@ -105,6 +105,22 @@ function calendarRange(parts: Record<string, string | undefined>, today: Date): 
   if (!parts.dayWord) return undefined;
   const start = today.getTime() + DAY_OFFSETS[parts.dayWord]! * DAY_MS;
   return [start, start + DAY_MS];
+}
+
+/** Only a single grounded date/period can be projected onto a distilled event. Do not guess a missing year. */
+export function evidencePeriod(text: string, at: number, timezone: string) {
+  const matches = [...text.normalize('NFKC').matchAll(CALENDAR_EXPRESSION)];
+  if (matches.length !== 1) return;
+  const parts = matches[0]!.groups!;
+  if (parts.numbered && !parts.year) return;
+  const today = new Date(`${memoryDate(at, timezone)}T00:00:00Z`);
+  const bounds = calendarRange(parts, today);
+  if (!bounds) return;
+  const formatter = dateFormatter(timezone);
+  const validFrom = localDayStart(bounds[0], formatter);
+  const validUntil = localDayStart(bounds[1], formatter) - 1;
+  if (validFrom > validUntil) return;
+  return { validFrom, validUntil };
 }
 
 export function calendarRecallClause(text: string, now: number, timezone: string | undefined): CalendarRecallClause | undefined {

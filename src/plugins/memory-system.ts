@@ -5,6 +5,8 @@ import { startAccessLifecycle } from '../ledger/access-lifecycle.ts';
 import { pluginConfigNumberError } from '../plugin-config-number.ts';
 import { MEMORY_ROUTES } from '../studio/cognitive-api.ts';
 import { registerMemoryStudio } from '../studio/memory-registration.ts';
+import { installMemoryEval } from '../studio/memory-eval.ts';
+import { installMemoryCost } from '../studio/memory-cost.ts';
 import { DEFAULT_DISTILL_INTERVAL_MS, installMemoryDistill, type MemoryDistillConfig } from './memory-distill.ts';
 import { installMemoryCommands } from './memory-ledger.ts';
 import { installMemoryRecall, type MemoryRecallConfig } from './memory-recall.ts';
@@ -90,6 +92,8 @@ export function installLongTermProvider(ctx: Context, db: Context['storage']['db
 
 export function apply(ctx: Context, config: MemorySystemConfig = {}): void {
   const mode = longTermMode(config);
+  installMemoryEval(ctx);
+  if (mode === 'full') installMemoryCost(ctx);
   if (mode !== 'off') {
     installLongTermProvider(ctx, ctx.storage.db, mode);
     installMemoryCommands(ctx, mode);

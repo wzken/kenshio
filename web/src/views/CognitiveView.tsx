@@ -3,6 +3,7 @@ import { FlowLens } from './cognitive/FlowLens';
 import { SpaceLens } from './cognitive/SpaceLens';
 import { WorkingMemoryLens } from './cognitive/WorkingMemoryLens';
 import { useScopeSelection } from '../lib/use-scope-selection';
+import type { MemoryTool } from '../navigation';
 
 export type CognitiveLensId = 'space' | 'wm' | 'flow';
 
@@ -16,6 +17,8 @@ export interface CognitiveViewProps {
   focusAtomId?: string;
   navigationSeq?: number;
   activeLens: CognitiveLensId;
+  memoryTool?: MemoryTool;
+  onToolChange: (tool?: MemoryTool) => void;
   onLensChange: (lens: CognitiveLensId) => void;
 }
 
@@ -29,6 +32,8 @@ export function CognitiveView({
   focusAtomId,
   navigationSeq = 0,
   activeLens,
+  memoryTool,
+  onToolChange,
   onLensChange,
 }: CognitiveViewProps): React.JSX.Element {
   const scope = useScopeSelection(memoryAvailable);
@@ -37,11 +42,12 @@ export function CognitiveView({
   const appliedNavRef = React.useRef(0);
 
   React.useEffect(() => {
+    if (memoryTool) { setFocus(undefined); return; }
     if (navigationSeq <= 0 || navigationSeq === appliedNavRef.current) return;
     appliedNavRef.current = navigationSeq;
     if (initialScopeKey) setScopeKey(initialScopeKey);
     setFocus(focusAtomId ? { atomId: focusAtomId, scopeKey: initialScopeKey ?? scope.scopeKey } : undefined);
-  }, [navigationSeq, initialScopeKey, focusAtomId, scope.scopeKey, setScopeKey]);
+  }, [navigationSeq, initialScopeKey, focusAtomId, scope.scopeKey, setScopeKey, memoryTool]);
 
   const openAtomInSpace = React.useCallback((atomId: string) => {
     setFocus({ atomId, scopeKey: scope.scopeKey });
@@ -53,6 +59,12 @@ export function CognitiveView({
     <section className={activeLens === 'space' ? 'space-y-3' : 'space-y-4'}>
       {activeLens === 'space' && (
         <SpaceLens
+          tool={memoryTool}
+          onToolChange={onToolChange}
+          onProactive={() => onLensChange('wm')}
+          proactiveAvailable={proactiveAvailable}
+          recallAvailable={longTermMode !== 'off'}
+          onOpenAtom={openAtomInSpace}
           theme={theme}
           distillAvailable={longTermMode === 'full'}
           managementAvailable={memoryManagement}
@@ -63,7 +75,7 @@ export function CognitiveView({
       )}
       {activeLens === 'wm' && <WorkingMemoryLens recallAvailable={longTermMode !== 'off'} proactiveAvailable={proactiveAvailable}
         managementAvailable={memoryManagement} writable={longTermMode === 'full'}
-        scope={scope} onOpenAtomInSpace={openAtomInSpace} />}
+        scope={scope} onOpenLab={() => onToolChange('lab')} />}
       {activeLens === 'flow' && <FlowLens theme={theme} scope={scope} />}
     </section>
   );

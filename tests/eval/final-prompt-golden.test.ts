@@ -71,7 +71,8 @@ it.each([
     expect(recent).toContain('助手: 已核对样品编号。');
     expect(recent).not.toMatch(/蓝鲸七号|调度标记|回顾一下/);
     const dynamic = second.messages.find(({ content }) => content?.startsWith('### 自动工作记忆'))?.content;
-    expect(dynamic).toContain('样品编号是蓝鲸七号。');
+    // The user did not supply the number; the tool's assertion is not first-hand evidence.
+    expect(dynamic).toContain('〔转述或推断〕样品编号是蓝鲸七号。');
     expect(dynamic).toContain('富化：[引用消息] Bob：先核对样品编号。');
     expect(dynamic).toContain('距上条：45 秒');
     expect(requests.map(({ messages }) => messages)).toMatchSnapshot();

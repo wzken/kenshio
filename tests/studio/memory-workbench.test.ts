@@ -15,10 +15,10 @@ async function detail(patch: Record<string, unknown> = {}) {
   return renderToStaticMarkup(createElement(MemoryDetail, { node, scopeKey, selectedId: node.id, evidence, onJump: vi.fn(),
     onArchive: vi.fn(), onCorrect: vi.fn(), ...patch }));
 }
-async function overview(managementAvailable: boolean, distillAvailable: boolean, key = scopeKey, focusAtomId?: string, manual = true) {
+async function overview(managementAvailable: boolean, distillAvailable: boolean, key = scopeKey, focusAtomId?: string, manual = true, initialView?: string) {
   const { SpaceLens } = await import(spaceView);
   return renderToStaticMarkup(createElement(SpaceLens, {
-    theme: 'light', managementAvailable, distillAvailable, focusAtomId,
+    theme: 'light', managementAvailable, distillAvailable, focusAtomId, initialView,
     scope: { scopeKey: key, manual, setScopeKey: vi.fn(), setManual: vi.fn(), loading: false, error: '', reload: vi.fn(), scopes: [] },
   }));
 }
@@ -41,8 +41,11 @@ describe('记忆工作台', () => {
     expect(changeQuery(messages, { access: 'unaccessed' }).kind).toBe('claim');
   });
 
-  it('默认展示可搜索的共享清单，外部聚焦直接进入星图', async () => {
-    const html = await overview(true, true);
+  it('默认展示范围概览，可切换清单、画像和审核，外部聚焦直接进入星图', async () => {
+    const first = await overview(true, true);
+    for (const name of ['记忆概览', '画像管理', '记忆清单', '记忆审核', '星图', '正在汇总当前空间']) expect(first).toContain(name);
+    expect(await overview(false, false)).not.toContain('画像管理');
+    const html = await overview(true, true, scopeKey, undefined, true, 'list');
     for (const label of [scopeKey, '不含独立人格记忆', '记忆清单', '搜索记忆', '创建开始日期', '排序方式', '记忆审核', '录入记忆', '整理记忆']) expect(html).toContain(label);
     expect(html).not.toContain('space-canvas');
     expect(await overview(true, true, scopeKey, node.id)).toContain('space-canvas');
@@ -56,12 +59,24 @@ describe('记忆工作台', () => {
     expect(readonly).not.toMatch(/录入记忆|整理记忆/);
   });
 
+  it('空库可直接找画像，手动定位不混用群号、附加账号和私聊键', async () => {
+    const picker = '../../web/src/views/cognitive/ProfilePicker.tsx';
+    const { portraitTarget } = await import(picker);
+    expect(await overview(true, true, '', undefined, false)).toContain('画像管理');
+    expect(portraitTarget('private', '1024')).toBe('qq:private:1024');
+    expect(portraitTarget('group', '1024')).toBe('qq:group:1024');
+    expect(portraitTarget('key', 'qq-work:group:12:34')).toBe('qq-work:group:12:34');
+    expect(portraitTarget('web', 'private:room:42')).toBe('web:private:room:42');
+    for (const key of ['global', 'all', 'persona:private:1', 'qq:private:']) expect(portraitTarget('key', key)).toBe('');
+    for (const value of ['1:23', 'qq:group:1', '1 2', '0']) expect(portraitTarget('group', value)).toBe('');
+  });
+
   it('无会话时可手填或刷新，不展示未授权统计；有效空间可按需展开筛选', async () => {
     const empty = await overview(true, true, '', undefined, false);
     expect(empty).toContain('手填空间标识');
     expect(empty).toContain('刷新空间列表');
     expect(empty).not.toMatch(/生效事实|待审队列|记忆视图/);
-    const list = await overview(true, true);
+    const list = await overview(true, true, scopeKey, undefined, true, 'list');
     expect(list).toContain('共享分区概况');
     expect(list).toContain('更多筛选');
     expect(list).not.toContain('审核人格 ID');

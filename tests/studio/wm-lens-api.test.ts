@@ -194,7 +194,7 @@ describe('STUDIO-03 Working Memory Lens 数据契约', () => {
     expect(body.totals.cachedTokens).toBe(64);
   });
 
-  it('STUDIO-03: recall-sandbox 返回隐私过滤后的五路漏斗', async () => {
+  it('STUDIO-03: recall-lab 返回隐私过滤后的五路漏斗', async () => {
     const { db, api } = setup();
     const seq = seedAtom(db, { id: 'mem-1', scopeKey: SCOPE, content: '群里的拿铁记忆' });
     indexAtomFts(db, { seq, content: '群里的拿铁记忆' });
@@ -206,11 +206,11 @@ describe('STUDIO-03 Working Memory Lens 数据契约', () => {
     });
     const response = await api.handle({
       method: 'POST',
-      path: '/api/cognitive/recall-sandbox',
+      path: '/api/cognitive/recall-lab',
       body: { scopeKey: SCOPE, text: '拿铁', limit: 5 },
     });
     expect(response.status).toBe(200);
-    const body = response.body as {
+    const body = (response.body as { baseline: unknown }).baseline as {
       hits: Array<{ atomId: string; scopeKey: string }>;
       debug: { paths: Array<{ path: string; candidates: number; allowed: number }> };
     };
@@ -384,7 +384,7 @@ describe('STUDIO-03 Working Memory Lens 数据契约', () => {
       .toMatchObject({ hourlyQuota: 2, minScore: 0.4 });
   });
 
-  it('STUDIO-03: recall-sandbox 注入 embedQuery 后补齐热向量路，并标注 embeddingAvailable=true', async () => {
+  it('STUDIO-03: recall-lab 注入 embedQuery 后补齐热向量路，并标注 embeddingAvailable=true', async () => {
     const db = openVectorLedgerDb(4);
     const { api } = setup({ db, embedQuery: async () => new Float32Array([1, 0, 0, 0]) });
     const seq = seedAtom(db, { id: 'vec-1', scopeKey: SCOPE, content: '向量里的拿铁记忆' });
@@ -392,16 +392,15 @@ describe('STUDIO-03 Working Memory Lens 数据契约', () => {
 
     const response = await api.handle({
       method: 'POST',
-      path: '/api/cognitive/recall-sandbox',
-      body: { scopeKey: SCOPE, text: '拿铁', limit: 5 },
+      path: '/api/cognitive/recall-lab',
+      body: { scopeKey: SCOPE, text: '拿铁', limit: 5, useEmbedding: true },
     });
     expect(response.status).toBe(200);
-    const body = response.body as {
-      embeddingAvailable?: boolean;
+    const { baseline: body, embeddingAvailable } = response.body as { embeddingAvailable: boolean; baseline: {
       hits: Array<{ atomId: string; paths?: string[] }>;
       debug: { paths: Array<{ path: string; candidates: number; allowed: number }> };
-    };
-    expect(body.embeddingAvailable).toBe(true);
+    } };
+    expect(embeddingAvailable).toBe(true);
     expect(body.debug.paths.find((path) => path.path === 'hot')?.candidates ?? 0).toBeGreaterThan(0);
     expect(body.hits.find((hit) => hit.atomId === 'vec-1')?.paths).toContain('hot');
   });
@@ -410,15 +409,14 @@ describe('STUDIO-03 Working Memory Lens 数据契约', () => {
     const { api } = setup();
     const response = await api.handle({
       method: 'POST',
-      path: '/api/cognitive/recall-sandbox',
-      body: { scopeKey: SCOPE, text: '拿铁', limit: 5 },
+      path: '/api/cognitive/recall-lab',
+      body: { scopeKey: SCOPE, text: '拿铁', limit: 5, useEmbedding: true },
     });
     expect(response.status).toBe(200);
-    const body = response.body as {
-      embeddingAvailable?: boolean;
+    const { baseline: body, embeddingAvailable } = response.body as { embeddingAvailable: boolean; baseline: {
       debug: { paths: Array<{ path: string; candidates: number }> };
-    };
-    expect(body.embeddingAvailable).toBe(false);
+    } };
+    expect(embeddingAvailable).toBe(false);
     expect(body.debug.paths.find((path) => path.path === 'hot')?.candidates).toBe(0);
     expect(body.debug.paths.find((path) => path.path === 'cold')?.candidates).toBe(0);
   });
@@ -431,12 +429,12 @@ describe('STUDIO-03 Working Memory Lens 数据契约', () => {
     });
     const response = await api.handle({
       method: 'POST',
-      path: '/api/cognitive/recall-sandbox',
-      body: { scopeKey: SCOPE, text: '拿铁', limit: 5 },
+      path: '/api/cognitive/recall-lab',
+      body: { scopeKey: SCOPE, text: '拿铁', limit: 5, useEmbedding: true },
     });
     expect(response.status).toBe(200);
-    const body = response.body as { embeddingAvailable?: boolean; debug: { paths: unknown[] } };
-    expect(body.embeddingAvailable).toBe(false);
+    const { baseline: body, embeddingAvailable } = response.body as { embeddingAvailable: boolean; baseline: { debug: { paths: unknown[] } } };
+    expect(embeddingAvailable).toBe(false);
     expect(body.debug.paths).toHaveLength(5);
   });
 

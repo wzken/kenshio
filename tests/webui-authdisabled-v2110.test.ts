@@ -191,7 +191,12 @@ describe('AUTH-V2110 authDisabled 集中式 fail-closed', () => {
       ['GET', '/api/ext/ext-maintenance/%2Fdiagnostics'],
       ['GET', '/api/ext/ext-tts/voices?sync=1'],
       ['GET', '/api/ext/ext-tts/%76oices/11111111-1111-4111-8111-111111111111/%73ample/'],
-      ['POST', '/api/cognitive/recall-sandbox'],
+      ['POST', '/api/cognitive/recall-lab'],
+      ['GET', '/api/cognitive/connection'], ['POST', '/api/cognitive/connection'],
+      ['GET', '/api/cognitive/care'], ['POST', '/api/cognitive/care'],
+      ['GET', '/api/cognitive/retention'], ['PUT', '/api/cognitive/retention'],
+      ['GET', '/api/cognitive/dream-center'], ['POST', '/api/cognitive/dream-center'],
+      ['GET', '/api/cognitive/memory-cost'], ['GET', '/api/cognitive/memory-eval'], ['POST', '/api/cognitive/memory-eval'],
     ];
     for (const [method, url] of cases) {
       const res = await fetch(`${baseUrl}${url}`, {

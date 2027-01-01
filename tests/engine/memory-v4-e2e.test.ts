@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChatRequest, ScopeKey } from '../../src/contracts.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
+import { updateRecallPolicy } from '../../src/ledger/recall-policy.ts';
 import { createCognitiveApi } from '../../src/studio/cognitive-api.ts';
 import { createFakeLlm, createLiveHarness, privateEvent, type LiveHarness } from './live-harness.ts';
 
@@ -27,6 +28,39 @@ describe('P4 真实回合记忆验收', () => {
   afterEach(async () => {
     await harness?.close();
     harness = undefined;
+  });
+
+  it('uses the selected automatic budget and only projects authorized private state into dynamic context', async () => {
+    const h = harness = await createLiveHarness();
+    const cognitive = h.ctx.cognitive;
+    const api = createCognitiveApi({ db: h.db, cognitive });
+    const path = '/api/cognitive/connection';
+    const source = cognitive.appendUtterance({ scopeKey, visibility: 'private', authorId: 'u1',
+      content: '我今天有点累。', meta: { origin: 'inbound' } });
+    async function change(action: string) {
+      const { version } = (await api.handle({ method: 'GET', path, query: { scopeKey } })).body as { version: string };
+      const response = await api.handle({ method: 'POST', path, body: { scopeKey, version, action, sourceId: source.id,
+        confirm: true, ...(action === 'state' ? { hours: 6 } : {}) } });
+      expect(response.status).toBe(200);
+    }
+    const spy = vi.spyOn(h.ctx.recall, 'recall');
+    async function turn(id: number, skipMemory = false) {
+      const index = h.llm.calls.length;
+      await h.send(privateEvent({ text: `周末读书怎么安排？第${id}条`, messageId: `state-${id}`, skipMemory }));
+      return automaticMemory(h.llm.calls[index]!);
+    }
+    await change('state');
+    expect(await turn(1)).not.toContain('短期自述');
+    expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 8, charBudget: 2000 }));
+    const original = cachePrefixHash(h);
+    updateRecallPolicy(h.db, scopeKey, 0, 'compact', null);
+    await change('allow');
+    expect(await turn(2)).toContain('短期自述：疲惫');
+    expect(spy).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 4, charBudget: 800 }));
+    expect(cachePrefixHash(h)).toBe(original);
+    expect(await turn(3, true)).not.toContain('短期自述');
+    await change('deny');
+    expect(await turn(4)).not.toContain('短期自述');
   });
 
   it('removes an existing episode from later model requests when Studio rejects its source', async () => {

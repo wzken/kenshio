@@ -100,6 +100,7 @@ import { resolveBuiltinViewKey } from './views/extensions/view-keys';
 
 import {
   cognitiveTabs,
+  memoryToolOf,
   partitionSidebarExtensions,
   PRIMARY_NAV_ITEMS,
   resolveRoute,
@@ -195,8 +196,8 @@ function readPinnedExtensions(): string[] {
 function readInitialRoute(): ResolvedRoute {
   try {
     const raw = window.location.hash.replace(/^#/, '').trim();
-    const [rawTab = '', rawSub, extra] = raw.split('/');
-    if (extra === undefined) return resolveRoute(rawTab, rawSub);
+    const [rawTab = '', ...tail] = raw.split('/');
+    return resolveRoute(rawTab, tail.length ? tail.join('/') : undefined);
   } catch {
     /* 无 hash / 隐私模式：回退总览 */
   }
@@ -263,7 +264,7 @@ export default function App() {
     if (activeRoute.nav === 'cognitive' && mainRef.current) mainRef.current.scrollTop = 0;
     if (activeRoute.nav !== 'cognitive' || activeRoute.subTab !== 'media') setMediaTarget(null);
     if (activeRoute.nav !== 'cognitive' || !NAV_LENSES.has(activeRoute.subTab)) setCognitiveTarget(null);
-  }, [activeRoute.nav, activeRoute.subTab]);
+  }, [activeRoute.nav, activeRoute.subTab, activeRoute.memoryTool]);
   const navigationSeqRef = React.useRef(0);
 
   const [status, setStatus] = React.useState<StatusData>(DEFAULT_STATUS);
@@ -539,7 +540,7 @@ export default function App() {
           /* 隐私模式：忽略 */
         }
       }
-      setActiveRoute({ nav, subTab: nextSubTab });
+      setActiveRoute(nav === 'cognitive' ? resolveRoute(nav, nextSubTab) : { nav, subTab: nextSubTab });
       if (nav === 'overview' && nextSubTab === 'approvals') void loadApprovals();
       if ((nav === 'config' || nav === 'bots' || nav === 'extensions' || nav === 'cognitive') && plugins.length === 0 && !pluginsLoading) {
         void loadPlugins().catch(() => {});
@@ -869,7 +870,7 @@ export default function App() {
 
   // Keep standalone extension bookmarks stable after navigation and refresh.
   const activeHash = activeRoute.extPlugin && /^[a-zA-Z0-9_.-]+$/.test(activeRoute.extPlugin)
-    ? `#ext:${activeRoute.extPlugin}` : `#${activeRoute.nav}/${activeRoute.subTab}`;
+    ? `#ext:${activeRoute.extPlugin}` : `#${activeRoute.nav}/${activeRoute.subTab}${activeRoute.memoryTool ? `/${activeRoute.memoryTool}` : ''}`;
   React.useEffect(() => {
     try {
       window.history.replaceState(null, '', activeHash);
@@ -884,7 +885,7 @@ export default function App() {
       // Restore the current URL until the user accepts any discard prompt.
       window.history.replaceState(null, '', activeHash);
       if (next.extPlugin) openExtensionByName(next.extPlugin);
-      else selectNav(next.nav, next.subTab);
+      else selectNav(next.nav, next.memoryTool ? `space/${next.memoryTool}` : next.subTab);
     };
     window.addEventListener('hashchange', followBookmark);
     return () => window.removeEventListener('hashchange', followBookmark);
@@ -1148,6 +1149,8 @@ export default function App() {
           longTermMode={longTermMode}
           proactiveAvailable={proactiveAvailable}
           activeLens={lens}
+          memoryTool={activeRoute.memoryTool}
+          onToolChange={tool => selectSubTab(tool ? `space/${tool}` : 'space')}
           onLensChange={(next) => selectSubTab(next)}
           initialScopeKey={cognitiveTarget?.scopeKey}
           focusAtomId={cognitiveTarget?.atomId}
@@ -1255,7 +1258,9 @@ export default function App() {
           onOpenChange={setCmdkOpen}
           theme={theme}
           pages={status.pages}
-          isWorkspaceRouteAvailable={(nav, subTab) => subTab ? workspaceTabs(nav).some((tab) => tab.id === subTab) : workspaceTabs(nav).length > 0}
+          isWorkspaceRouteAvailable={(nav, subTab) => nav === 'cognitive' && memoryToolOf(subTab)
+            ? memoryAvailable && status.routeOwners.includes('memory-system') && (subTab !== 'space/lab' || longTermMode !== 'off')
+            : subTab ? workspaceTabs(nav).some((tab) => tab.id === subTab) : workspaceTabs(nav).length > 0}
           pendingApprovals={approvals.length}
           onNavigate={(nav, subTab) => selectNav(nav, subTab)}
           onOpenExt={(pg) => void openExtension(pg)}
@@ -1339,7 +1344,7 @@ export default function App() {
                 )}
               >
                 <ViewErrorBoundary
-                  resetKey={`${activeRoute.nav}:${activeRoute.subTab}`}
+                  resetKey={`${activeRoute.nav}:${activeRoute.subTab}:${activeRoute.memoryTool ?? ''}`}
                   onBackToOverview={() => selectNav('overview')}
                 >
                   <React.Suspense fallback={<ViewLoading />}>
