@@ -1,31 +1,39 @@
-# 文档索引
+# Kenshio 文档
 
-> 约定：工程护栏统一以 [`../AGENTS.md`](../AGENTS.md) 与可执行门禁脚本为单一数据源；其余文档只讲架构与用法，不再重复抄写死规则。
+[项目首页](../README.md) · [English](../README.en.md) · [本版变化](../CHANGELOG.md) · [常见问题](FAQ.md) · [安全报告](../SECURITY.md)
 
-## 入门与规范
+第一次使用？先在浏览器中完成一次对话，确认模型和网络可用，再接外部平台。只用 WebChat 不需要申请机器人账号。
 
-| 文档 | 内容 | 适合谁 |
-| :--- | :--- | :--- |
-| [`../README.md`](../README.md) | 项目简介、快速开始、部署与安全边界 | 第一次接触 |
-| [`../AGENTS.md`](../AGENTS.md) | 现行工程护栏、插件与沙箱边界、交付门禁 | 改代码前必读 |
-| [`../ARCHITECTURE.md`](../ARCHITECTURE.md) | **唯一现行架构总览**（五层内核、装配顺序、数据模型与分册索引） | 理解全局设计 |
-| [`../PLUGINS.md`](../PLUGINS.md) | 业务插件清单与规格 | 写插件 / 查配置项 |
-| [`PLUGIN-CONTRACT.md`](./PLUGIN-CONTRACT.md) | 契约速查（自动生成）：服务/事件/类型/骨架 | 写插件先看这个 |
+## 使用者
 
-## 架构分册与专项
+| 我想…… | 从这里开始 |
+| --- | --- |
+| 判断是否适合自己的场景 | [什么是栞汐](guide/what-is-kenshio.md) · [路线图](guide/roadmap.md) |
+| 安装、登录、修改密码 | [Docker 部署](container.md) · [源码与控制台](guide/webui.md) · [排障](FAQ.md) |
+| 接上第一个聊天模型 | [模型提供商](guide/providers.md) · [主备路由](changes/route-pickers.md) |
+| 接入机器人 | [QQ / OneBot v11](guide/platform-qq.md) · [Telegram](guide/platform-telegram.md) · [QQ 能力检测](changes/qq-detection.md) |
+| 理解或调整助手的记忆 | [记忆与媒体六个页面](changes/memory-workspace.md) · [来源与更替](changes/memory-workbench.md) |
+| 管理交付文件、工具和任务 | [工作区授权](changes/workspace-access.md) · [MCP](changes/mcp-first.md) · [子代理](subsystems/subagents.md) · [定时任务](subsystems/cron.md) |
+| 安装、更新或删除插件 | [随仓扩展目录](../PLUGINS.md) · [独立插件包](plugin-packages.md) · [卸载清理范围](changes/plugin-removal.md) |
+| 查看用量或调整外观 | [缓存与用量统计](changes/cache-stats.md) · [主题](changes/studio-palettes.md) |
 
-| 文档 | 内容 |
-| :--- | :--- |
-| [`architecture/foundation.md`](./architecture/foundation.md) | 目录与权限边界、23 步装配、v2 契约总览（§2–§3） |
-| [`architecture/runtime.md`](./architecture/runtime.md) | 8 节点状态图、Actor、主动引擎、`PlatformManager`、隐私墙、4 段工作记忆（§4–§7） |
-| [`architecture/memory-ops.md`](./architecture/memory-ops.md) | `CognitiveLedger`、`MediaVault`、Embedding、信任模型与高可用（§8–§11） |
-| [`architecture/webui.md`](./architecture/webui.md) | Studio 一级控制台、扩展页沙箱与 `ctx.approval`（§12–§14） |
-| [`architecture/EVAL-SYSTEM.md`](./architecture/EVAL-SYSTEM.md) | 评估体系：80 场景离线基线、影子评估与趋势追踪 |
-| [`architecture/TENANT-SEAMS.md`](./architecture/TENANT-SEAMS.md) | 多租户预留接缝不变量 |
-| [`subsystems/README.md`](./subsystems/README.md) | 核心子系统参考卡片、调用路径、定向验证与语义变更审查入口 |
-| [`templates/semantic-change-review.md`](./templates/semantic-change-review.md) | 记录语义变更的触发条件、前后行为、状态、失败方式和验证证据 |
-| [`changes/2026-12-console-observability-polish.md`](./changes/2026-12-console-observability-polish.md) | 控制台信息层级、模型用量与链路追踪拆分的实际变更及验证记录 |
-| [`ONEBOT_COVERAGE.md`](./ONEBOT_COVERAGE.md) | NapCat 动作覆盖表与 `PlatformManager` / `ext-qq-actions` 分发口径 |
-| [`container.md`](./container.md) | Docker 镜像构建与生产部署 |
-| [`../eval/README.md`](../eval/README.md) | 评估语料规范与基线操作 |
-| [`../models/README.md`](../models/README.md) | 本地向量模型说明 |
+## 插件作者
+
+从[第一个 TypeScript 插件](guide/plugin-dev.md)开始，按需要查阅：
+
+- [指令、工具与多轮等待](guide/plugin-tools.md) · [消息收发与文件交付](guide/plugin-messaging.md)
+- [配置、存储与日志](guide/plugin-config-storage.md) · [模型、记忆与后台任务](guide/plugin-ai-jobs.md)
+- [控制台路由与页面](guide/plugin-webui.md) · [示例源码](../examples/) · [SDK 契约速查](PLUGIN-CONTRACT.md)
+
+产品版本与 SDK 契约号是两套编号。发布插件前请检查[清单与安装限制](plugin-packages.md)。
+
+## 部署与维护
+
+- **升级或恢复**：[部署操作清单](deploy-ai.md) · [备份与更换部署](container.md#备份与更换部署) · [当前格式](changes/strict-2.4.md) · [同版本恢复](changes/strict-ops.md)。历史变更记录不作为当前迁移教程。
+- **理解系统**：[总览和流程图](../ARCHITECTURE.md) · [三阶段装配](subsystems/profiles.md) · [子系统卡片](subsystems/README.md) · [OneBot 能力表](ONEBOT_COVERAGE.md) · [向量权重](../models/README.md)。
+- **深入实现**：[基础设施](architecture/foundation.md) · [运行时](architecture/runtime.md) · [记忆与运维](architecture/memory-ops.md) · [控制台](architecture/webui.md) · [多租户边界](architecture/TENANT-SEAMS.md)。
+- **验证改动**：[贡献指南](../CONTRIBUTING.md) · [工程约束](../AGENTS.md) · [评估体系](architecture/EVAL-SYSTEM.md) · [语料与基线](../eval/README.md) · [语义变更模板](templates/semantic-change-review.md)。
+
+## 本地阅读
+
+在装好开发依赖的仓库根目录执行 `npm run docs:dev`，打开终端提示的地址（默认端口 `5341`）。文档站收录使用、部署、排障和插件指南，支持快捷键 `Ctrl+K` / `⌘K` 搜索。其他参考资料链接到 GitHub；离线时可直接阅读仓库内的 Markdown。`npm run docs:build` 生成独立静态站点，不会替换机器人控制台。

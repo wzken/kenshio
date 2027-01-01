@@ -2,6 +2,10 @@ import whatIsKenshioMd from '../../docs/guide/what-is-kenshio.md?raw';
 import webuiMd from '../../docs/guide/webui.md?raw';
 import providersMd from '../../docs/guide/providers.md?raw';
 import platformQqMd from '../../docs/guide/platform-qq.md?raw';
+import telegramMd from '../../docs/guide/platform-telegram.md?raw';
+import containerMd from '../../docs/container.md?raw';
+import packagesMd from '../../docs/plugin-packages.md?raw';
+import faqMd from '../../docs/FAQ.md?raw';
 import pluginDevMd from '../../docs/guide/plugin-dev.md?raw';
 import pluginToolsMd from '../../docs/guide/plugin-tools.md?raw';
 import pluginMessagingMd from '../../docs/guide/plugin-messaging.md?raw';
@@ -18,6 +22,7 @@ export interface DocHeading {
 
 export interface DocPage {
   slug: string;
+  source: string;
   title: string;
   group: string;
   summary: string;
@@ -100,9 +105,11 @@ function makeDoc(
   group: string,
   summary: string,
   markdown: string,
+  source = `docs/guide/${slug}.md`,
 ): DocPage {
   return {
     slug,
+    source,
     title,
     group,
     summary,
@@ -119,9 +126,10 @@ export const DOC_GROUPS: DocGroup[] = [
         'what-is-kenshio',
         '什么是 Kenshio',
         '入门与使用',
-        '单文件 SQLite 认知 DAG、低 Token KV-Cache 与整体架构速览',
+        '自托管助手、长期记忆、模型选择和数据边界',
         whatIsKenshioMd,
       ),
+      makeDoc('container', 'Docker 部署', '入门与使用', '从全新部署到备份、更新和排障', containerMd, 'docs/container.md'),
       makeDoc(
         'webui',
         'WebUI 控制台指南',
@@ -133,7 +141,7 @@ export const DOC_GROUPS: DocGroup[] = [
         'providers',
         '接入大模型服务商',
         '入门与使用',
-        'DeepSeek、OpenAI 兼容、Gemini、Anthropic 与 8 种任务角色绑定',
+        '设置主聊天模型、六项任务的主备路由与向量引擎',
         providersMd,
       ),
       makeDoc(
@@ -143,6 +151,9 @@ export const DOC_GROUPS: DocGroup[] = [
         'NapCat / Lagrange 正反向 WebSocket 对接、群聊唤醒与排障',
         platformQqMd,
       ),
+      makeDoc('platform-telegram', '接入 Telegram', '入门与使用', '创建机器人、配置令牌与检查连接', telegramMd),
+      makeDoc('plugin-packages', '安装与管理插件', '入门与使用', '安装、启停、换源、回滚与清理', packagesMd, 'docs/plugin-packages.md'),
+      makeDoc('faq', '常见问题', '入门与使用', '登录、模型、记忆、插件与工作区排障', faqMd, 'docs/FAQ.md'),
     ],
   },
   {
@@ -207,6 +218,18 @@ export const DOC_GROUPS: DocGroup[] = [
 ];
 
 export const ALL_DOCS: DocPage[] = DOC_GROUPS.flatMap((group) => group.items);
+
+// Markdown is shared with GitHub. Keep paths relative to the source, not the built site's URL.
+export function docHref(page: DocPage, href: string): string | undefined {
+  if (/^https?:\/\//i.test(href)) return href;
+  if (/^[a-z][\w+.-]*:|^[/\\]/i.test(href)) return;
+  const target = new URL(href, `https://docs.local/${page.source}`);
+  const path = target.pathname.slice(1);
+  const local = ALL_DOCS.find(doc => doc.source === path);
+  if (local) return `#${local.slug}${target.hash ? `/${target.hash.slice(1)}` : ''}`;
+  const view = path.endsWith('/') ? 'tree' : 'blob';
+  return `https://github.com/wzken/kenshio/${view}/main/${path}${target.hash}`;
+}
 
 export function getDocBySlug(slug: string): DocPage {
   return ALL_DOCS.find((doc) => doc.slug === slug) ?? ALL_DOCS[0];

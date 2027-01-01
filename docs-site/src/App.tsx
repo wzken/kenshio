@@ -18,14 +18,17 @@ import {
   type SearchHit,
 } from './docs';
 import { MarkdownDoc } from './MarkdownDoc';
+import mark from '../../docs/assets/kenshio.svg';
 
 function parseHash(): { slug: string; sectionId?: string } {
   const raw = window.location.hash.replace(/^#/, '').trim();
   if (!raw) return { slug: 'what-is-kenshio' };
   const [slugPart, sectionPart] = raw.split('/');
-  const slug = decodeURIComponent(slugPart || 'what-is-kenshio');
-  const sectionId = sectionPart ? decodeURIComponent(sectionPart) : undefined;
-  return { slug, sectionId };
+  try {
+    return { slug: decodeURIComponent(slugPart), sectionId: sectionPart ? decodeURIComponent(sectionPart) : undefined };
+  } catch {
+    return { slug: 'what-is-kenshio' };
+  }
 }
 
 export function App() {
@@ -228,9 +231,7 @@ export function App() {
               }}
               className="flex items-center gap-2.5 text-[var(--docs-text)] no-underline"
             >
-              <span className="docs-brand-mark inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[14px] font-semibold">
-                汐
-              </span>
+              <img src={mark} className="h-8 w-8 shrink-0" alt="" />
               <span className="text-[15px] font-semibold tracking-tight whitespace-nowrap">
                 Kenshio 文档
               </span>
@@ -345,7 +346,7 @@ export function App() {
               </div>
             )}
 
-            <MarkdownDoc markdown={currentDoc.markdown} onNavigate={navigate} />
+            <MarkdownDoc page={currentDoc} onNavigate={navigate} />
 
             {/* Prev / Next footer */}
             <footer className="mt-12 grid grid-cols-1 sm:grid-cols-2 gap-3 border-t border-[var(--docs-border)] pt-6">
@@ -441,9 +442,7 @@ export function App() {
           <div className="docs-drawer relative z-10 flex h-full w-[280px] max-w-[84vw] flex-col">
             <div className="flex h-14 items-center justify-between border-b border-[var(--docs-border)] px-4">
               <div className="flex items-center gap-2">
-                <span className="docs-brand-mark inline-flex h-7 w-7 items-center justify-center rounded-lg text-[14px] font-semibold">
-                  汐
-                </span>
+                <img src={mark} className="h-8 w-8 shrink-0" alt="" />
                 <span className="text-[15px] font-semibold">Kenshio 文档</span>
               </div>
               <button

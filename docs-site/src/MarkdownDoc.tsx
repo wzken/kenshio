@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
-import { createHeadingIdGenerator } from './docs';
+import { createHeadingIdGenerator, docHref, type DocPage } from './docs';
 
 interface MarkdownDocProps {
-  markdown: string;
+  page: DocPage;
   onNavigate: (slug: string, sectionId?: string) => void;
 }
 
@@ -121,15 +121,15 @@ function parseBlocks(markdown: string): Block[] {
     }
 
     // Unordered or ordered list
-    const ulMatch = /^[-*]\s+(.+)$/.exec(line);
-    const olMatch = /^(\d+)\.\s+(.+)$/.exec(line);
+    const ulMatch = /^[-*]\s+(.+)$/.exec(trimmed);
+    const olMatch = /^(\d+)\.\s+(.+)$/.exec(trimmed);
     if (ulMatch || olMatch) {
       const ordered = Boolean(olMatch);
       const start = olMatch ? Number(olMatch[1]) : 1;
       const items: ListItem[] = [];
       const itemPattern = ordered ? /^(\d+)\.\s+(.+)$/ : /^[-*]\s+(.+)$/;
       while (i < lines.length) {
-        const current = lines[i];
+        const current = items.length === 0 ? trimmed : lines[i];
         const m = itemPattern.exec(current);
         if (m) {
           items.push({ text: ordered ? m[2] : m[1], children: [] });
@@ -167,12 +167,12 @@ function parseBlocks(markdown: string): Block[] {
       const curTrim = cur.trim();
       if (
         !curTrim ||
-        /^```/.test(curTrim) ||
+        (paraLines.length > 0 && /^```/.test(curTrim)) ||
         /^#{1,4}\s+/.test(cur) ||
         /^---+$/.test(curTrim) ||
         curTrim.startsWith('>') ||
-        /^\s*[-*]\s+/.test(cur) ||
-        /^\s*\d+\.\s+/.test(cur)
+        /^[-*]\s+\S/.test(curTrim) ||
+        /^\d+\.\s+\S/.test(curTrim)
       ) {
         break;
       }
@@ -187,7 +187,7 @@ function parseBlocks(markdown: string): Block[] {
 
 function renderInline(
   text: string,
-  onNavigate: (slug: string, sectionId?: string) => void,
+  props: MarkdownDocProps,
   keyPrefix = 'in',
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
@@ -212,21 +212,21 @@ function renderInline(
       // **[label](href)**
       nodes.push(
         <strong key={key}>
-          {renderLink(match[2], match[3], onNavigate, `${key}-a`)}
+          {renderLink(match[2], match[3], props, `${key}-a`)}
         </strong>,
       );
     } else if (match[4] && match[5]) {
       // [label](href)
-      nodes.push(renderLink(match[4], match[5], onNavigate, key));
+      nodes.push(renderLink(match[4], match[5], props, key));
     } else if (match[6]) {
       nodes.push(
         <strong key={key}>
-          {renderInline(match[6], onNavigate, `${key}-b`)}
+          {renderInline(match[6], props, `${key}-b`)}
         </strong>,
       );
     } else if (match[7]) {
       nodes.push(
-        <em key={key}>{renderInline(match[7], onNavigate, `${key}-i`)}</em>,
+        <em key={key}>{renderInline(match[7], props, `${key}-i`)}</em>,
       );
     }
 
@@ -242,10 +242,12 @@ function renderInline(
 
 function renderLink(
   label: string,
-  href: string,
-  onNavigate: (slug: string, sectionId?: string) => void,
+  dest: string,
+  { page, onNavigate }: MarkdownDocProps,
   key: string,
 ): ReactNode {
+  const href = docHref(page, dest);
+  if (!href) return label;
   if (href.startsWith('#')) {
     const raw = href.slice(1);
     const [slug, sectionId] = raw.split('/');
@@ -254,8 +256,9 @@ function renderLink(
         key={key}
         href={href}
         onClick={(event) => {
+          if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
           event.preventDefault();
-          onNavigate(slug, sectionId);
+          onNavigate(slug, sectionId && decodeURIComponent(sectionId));
         }}
       >
         {label}
@@ -319,8 +322,9 @@ function CodeBlock({ lang, content }: { lang: string; content: string }) {
   );
 }
 
-export function MarkdownDoc({ markdown, onNavigate }: MarkdownDocProps) {
-  const blocks = parseBlocks(markdown);
+export function MarkdownDoc(props: MarkdownDocProps) {
+  const { page, onNavigate } = props;
+  const blocks = parseBlocks(page.markdown);
 
   return (
     <article className="docs-prose">
@@ -328,7 +332,7 @@ export function MarkdownDoc({ markdown, onNavigate }: MarkdownDocProps) {
         const key = `b-${index}`;
         switch (block.type) {
           case 'heading': {
-            const inner = renderInline(block.text, onNavigate, key);
+            const inner = renderInline(block.text, props, key);
             if (block.level === 1) return <h1 key={key}>{inner}</h1>;
             if (block.level === 2) {
               return (
@@ -336,12 +340,12 @@ export function MarkdownDoc({ markdown, onNavigate }: MarkdownDocProps) {
                   {inner}
                   {block.id && (
                     <a
-                      href={`#${block.id}`}
+                      href={`#${page.slug}/${block.id}`}
                       className="docs-heading-anchor"
                       aria-label="章节链接"
                       onClick={(e) => {
                         e.preventDefault();
-                        document.getElementById(block.id!)?.scrollIntoView({ behavior: 'smooth' });
+                        onNavigate(page.slug, block.id);
                       }}
                     >
                       #
@@ -356,12 +360,12 @@ export function MarkdownDoc({ markdown, onNavigate }: MarkdownDocProps) {
                   {inner}
                   {block.id && (
                     <a
-                      href={`#${block.id}`}
+                      href={`#${page.slug}/${block.id}`}
                       className="docs-heading-anchor"
                       aria-label="小节链接"
                       onClick={(e) => {
                         e.preventDefault();
-                        document.getElementById(block.id!)?.scrollIntoView({ behavior: 'smooth' });
+                        onNavigate(page.slug, block.id);
                       }}
                     >
                       #
@@ -373,7 +377,7 @@ export function MarkdownDoc({ markdown, onNavigate }: MarkdownDocProps) {
             return <h4 key={key}>{inner}</h4>;
           }
           case 'paragraph':
-            return <p key={key}>{renderInline(block.text, onNavigate, key)}</p>;
+            return <p key={key}>{renderInline(block.text, props, key)}</p>;
           case 'code':
             return <CodeBlock key={key} lang={block.lang} content={block.content} />;
           case 'blockquote':
@@ -381,7 +385,7 @@ export function MarkdownDoc({ markdown, onNavigate }: MarkdownDocProps) {
               <blockquote key={key} className="docs-callout">
                 {block.lines.map((line, lineIdx) => (
                   <p key={`${key}-q-${lineIdx}`}>
-                    {renderInline(line, onNavigate, `${key}-q-${lineIdx}`)}
+                    {renderInline(line, props, `${key}-q-${lineIdx}`)}
                   </p>
                 ))}
               </blockquote>
@@ -392,12 +396,12 @@ export function MarkdownDoc({ markdown, onNavigate }: MarkdownDocProps) {
                 <ol key={key} start={block.start > 1 ? block.start : undefined}>
                   {block.items.map((item, itemIdx) => (
                     <li key={`${key}-li-${itemIdx}`}>
-                      {renderInline(item.text, onNavigate, `${key}-li-${itemIdx}`)}
+                      {renderInline(item.text, props, `${key}-li-${itemIdx}`)}
                       {item.children.length > 0 && (
                         <ul>
                           {item.children.map((child, childIdx) => (
                             <li key={`${key}-li-${itemIdx}-c-${childIdx}`}>
-                              {renderInline(child, onNavigate, `${key}-li-${itemIdx}-c-${childIdx}`)}
+                              {renderInline(child, props, `${key}-li-${itemIdx}-c-${childIdx}`)}
                             </li>
                           ))}
                         </ul>
@@ -411,12 +415,12 @@ export function MarkdownDoc({ markdown, onNavigate }: MarkdownDocProps) {
               <ul key={key}>
                 {block.items.map((item, itemIdx) => (
                   <li key={`${key}-li-${itemIdx}`}>
-                    {renderInline(item.text, onNavigate, `${key}-li-${itemIdx}`)}
+                    {renderInline(item.text, props, `${key}-li-${itemIdx}`)}
                     {item.children.length > 0 && (
                       <ul>
                         {item.children.map((child, childIdx) => (
                           <li key={`${key}-li-${itemIdx}-c-${childIdx}`}>
-                            {renderInline(child, onNavigate, `${key}-li-${itemIdx}-c-${childIdx}`)}
+                            {renderInline(child, props, `${key}-li-${itemIdx}-c-${childIdx}`)}
                           </li>
                         ))}
                       </ul>
@@ -437,7 +441,7 @@ export function MarkdownDoc({ markdown, onNavigate }: MarkdownDocProps) {
                           key={`${key}-th-${colIdx}`}
                           style={{ textAlign: block.aligns[colIdx] ?? 'left' }}
                         >
-                          {renderInline(header, onNavigate, `${key}-th-${colIdx}`)}
+                          {renderInline(header, props, `${key}-th-${colIdx}`)}
                         </th>
                       ))}
                     </tr>
@@ -450,7 +454,7 @@ export function MarkdownDoc({ markdown, onNavigate }: MarkdownDocProps) {
                             key={`${key}-td-${rowIdx}-${colIdx}`}
                             style={{ textAlign: block.aligns[colIdx] ?? 'left' }}
                           >
-                            {renderInline(row[colIdx] ?? '', onNavigate, `${key}-td-${rowIdx}-${colIdx}`)}
+                            {renderInline(row[colIdx] ?? '', props, `${key}-td-${rowIdx}-${colIdx}`)}
                           </td>
                         ))}
                       </tr>

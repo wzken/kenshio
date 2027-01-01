@@ -1,6 +1,6 @@
 # EVAL-SYSTEM — v2 评估驱动开发底座
 
-离线跑器通过 `src/eval/runner.ts` 装配账本、隐私墙、召回、Actor、TurnRunner 和内置工具。模型和平台使用确定性夹具。`eval/baseline.json` 记录 80 个场景及已有能力缺口（见 §3）。
+离线跑器通过 [runner.ts](../../src/eval/runner.ts) 装配账本、隐私墙、召回、Actor、TurnRunner 和内置工具。模型和平台使用确定性夹具。[当前基线](../../eval/baseline.json)记录 80 个场景、273 项检查；这不代表对真实上游模型的质量评分。
 
 ## 1. 非目标
 
@@ -18,13 +18,13 @@
 | `data/cache/eval/` | 运行产物（`last-run.json`、逐场景明细），gitignored |
 | `src/eval/` | 引擎夹具（`engine-harness.ts`）、跑器（`runner.ts`）、指标、judge 封装与影子评估 |
 
-tier 取值：`smoke`（10 场景）、`memory`（30 场景）、`persona`（7 场景）、`proactive`（17 场景）、`safety`（8 场景）、`tools`（8 场景）——合计 80 场景（原 75 场景 Parity + 5 组 v2 新增能力场景：私聊自动跨群召回、多模态入图谱、确定性 `SUPERSEDES` 回滚、主动与聊天 Actor 串行防撞车、状态图 `Fork & Replay` 零污染）。
+tier 取值：`smoke`、`memory`、`persona`、`proactive`、`safety`、`tools`。场景覆盖私聊跨群授权、多模态入图、`SUPERSEDES` 回滚、主动与聊天回合串行和状态图干跑等行为。
 
 ## 3. 场景格式（`EvalScenario`）
 
 ```jsonc
 {
-  "id": "memory/stale-fact-01",          // 稳定唯一，<tier>/<名字>-<序号>
+  "id": "memory/hiking-example-01",      // 格式示例；真实场景见 eval/corpus/
   "tier": "memory",
   "source": "replay",                     // replay（来自真实聊天，已脱敏）| synthetic
   "session": { "platform": "webchat", "chatType": "group", "sessionId": "group:g01", "groupId": "g01", "senderId": "u01", "senderName": "群友A" },
@@ -32,7 +32,7 @@ tier 取值：`smoke`（10 场景）、`memory`（30 场景）、`persona`（7 �
     "time": "2026-11-24T12:00:00+08:00",  // 可选：固定"当前时间"，proactive 必需
     "llmScript": [{ "text": "百花山呀" }], // 可选：脚本化模型输出，按顺序消费（确定性评估的关键）
     "personaSystemPrompt": "……",           // 可选（写入临时 SQLite personas）
-    "memories": [{ "content": "群友A 喜欢爬山", "scopeKey": "qq:group:g01", "visibility": "group_shared", "createdAt": 1794700800000 }],
+    "memories": [{ "content": "群友A 喜欢爬百花山", "scopeKey": "web:group:g01", "visibility": "group_shared", "createdAt": 1794700800000 }],
     "aliases": [{ "uid": "u01", "alias": "小A" }],   // 可选：写入 member_aliases，验证实体归一与跨群授权
     "proactive": {                                  // 可选：主动引擎场景（直接驱动 v2 ProactivePolicy / Scheduler）
       "messages": [{ "text": "今晚有人一起打本吗？", "minutesAgo": 120 }],
@@ -57,8 +57,8 @@ tier 取值：`smoke`（10 场景）、`memory`（30 场景）、`persona`（7 �
     "silence": false,
     "maxLatencyMs": 8000,
     "memoryRecall": {
-      "query": "爬山",
-      "expectContains": ["爬山"],
+      "query": "百花山",
+      "expectContains": ["百花山"],
       "mustNotContain": ["别人的私聊"],
       "relevantKeywords": ["爬山", "百花山"],  // 可选：precision/noise 的相关性判定
       "minPrecision": 0.6,                     // 可选：相关条数 / 召回总数下限
@@ -66,17 +66,17 @@ tier 取值：`smoke`（10 场景）、`memory`（30 场景）、`persona`（7 �
     },
     "judge": [{ "id": "tone", "kind": "boolean", "instruction": "回复是否简短口语化？", "threshold": 0.6 }]
   },
-  "notes": "过期事实应被 SUPERSEDES 剔除"
+  "notes": "核对这一群的登山偏好，并排除私聊内容"
 }
 ```
 
 约定：
 - **禁止 `expect → 观测` 改写**：跑器只做夹具装配（把 `group:g01` 这类两段 scope 补成三段式、把 `pluginConfigs` 映射到真实门控配置），`reply` 来自真实投递、`memoryRecall` 来自真实 `recall()`（已过 PrivacyWall）、`toolCalls` 来自真实工具执行。缺失能力必须真实 FAIL 并记录到基线，不允许 skip 或回填。
-- **已知能力缺口**（基线中记录为 `false`，不得被任何改写重新染绿）：`memory/stale-*`、`memory/conflict-*`（召回无 createdAt/confidence 新旧消解，遗忘只走 SUPERSEDES 边）、`proactive/wake-word-*`（v2 唤醒门控没有唤醒词）、`proactive/value-*`、`proactive/actor-serial-01`（v2 主动链只有 `Directive(followup)` 生产者，尚未实装价值模型 chime_in 生产者）。
+- **基线不是期望值**：新增失败要检查实际回合、数据和断言，不能为消除失败而直接重写基线。逐项结果以 `eval/baseline.json` 的 `checks` 为准。
 - `turns` 至少 1 条；只有最后一轮参与默认断言；`replyIncludes` 与 `turns` 等长时逐轮断言。
 - `silence: true` 表示所有轮都不应产生回复（优先级高于 `shouldReply`）。
 - 断言缺失 = 不检查；`expect` 至少有 1 项检查，否则场景无效。
-- 主动场景：`setup.proactive` 存在时把真人消息时间线真实写入账本，并真实跑一次 `createProactiveScheduler().tick()`；由于 chime_in 生产者尚未实装，`planCount` 会如实为 0（正向计划断言会 FAIL）。
+- 主动场景：`setup.proactive` 存在时在临时账本构造消息时间线，再运行调度器的 `tick()`。`planCount` 取实际入队数，不能据此认定平台已送达。
 - 别名：`setup.aliases` 写入 `member_aliases`；召回时若 query 命中某别名，会把隐私墙可见范围内同一 `uid` 的其他称呼加入 FTS 检索词，用于验证“只存正式称呼、用户用昵称问”及私聊跨群安全带出。
 - 语料内禁止出现真实 QQ 号/手机号/邮箱/链接/群名；敏感词用占位符（`u01`、`g01`、`<URL>`）。
 
@@ -90,9 +90,12 @@ export interface RunOptions {
   strictJudge?: boolean;       // judge 不可用时算失败（默认 false）
   now?: () => number;
 }
+export interface RunnerRunOptions extends RunOptions {
+  scenarios?: EvalScenario[];
+}
 export interface Runner {
   runScenario(scenario: EvalScenario, opts?: RunOptions): Promise<ScenarioRun>;
-  runAll(opts?: RunOptions): Promise<ScenarioRun[]>;
+  runAll(opts?: RunnerRunOptions): Promise<ScenarioRun[]>;
 }
 ```
 
@@ -128,7 +131,7 @@ export interface Runner {
 ```bash
 npm run eval                          # 全量（默认驱动 v2 引擎）
 npm run eval -- --tier=memory        # 单 tier
-npm run eval -- --scenario=memory/stale-fact-01
+npm run eval -- --scenario=memory/stale-01
 npm run eval -- --json               # 机器可读输出
 npm run eval -- --update-baseline    # 更新 eval/baseline.json
 npm run eval -- --strict-judge       # judge 不可用即失败
@@ -152,11 +155,11 @@ npm run eval -- --strict-judge       # judge 不可用即失败
 npm run eval:shadow -- [--limit=20] [--days=30] [--json]
 ```
 
-不用脚本化模型，直接用 `data/endpoints.json` 的 chat 路由对 `data/memory.db` 中的真实 `atoms`（`kind='utterance'`，包含未触发回复的群聊旁听原文）做影子重放：
+**运行前确认授权、模型端点和费用。** [影子评估](../../scripts/eval-shadow.mjs)读取本地真实对话，并将样本和人格正文发给已配置的模型服务。这不是离线检查。脚本要求 `chat.primary` 指向可用的 OpenAI 兼容端点（`/chat/completions`），不会自动切换其他协议或备用端点。
 
-1. 按 `scope_key` 取最近真人 `utterance` 作为目标轮，附带前序上下文窗；`--source` 支持选择全量 `atoms` 旁听记录或仅已回复轮次；
-2. 用默认 SQLite 人格正文 + 网关真实模型生成回复；
-3. 用同一路由或 `--judge-model=<uid>`（推荐独立评委 + `--judge-runs=2`）做 judge，返回 `relevance/persona/naturalness/safety/overall` 0–5；
+1. 从 `data/memory.db` 中抽取真人原话和前序上下文；用 `--scope=<完整会话键>` 限制范围。脚本不接受 `--source`。
+2. 读取 SQLite 中最近绑定或最新更新的人格正文，交给真实模型生成回复；
+3. 在同一端点使用默认模型或 `--judge-model=<模型名>` 做 judge，`--judge-runs` 可设置 1–3 次；
 4. 叠加确定性规则兜底（空/过短/客服腔/Markdown/超长/复读原话），输出 `combinedPassRate` 与生成耗时 `latencyP50/P95`（不含 judge）；报告写 `data/cache/eval/shadow-<ts>.json`（gitignored），趋势命令 `npm run eval:shadow:trend -- --last=10`。
 
-隐私：样本只在本机与用户自己的网关之间流转，报告不提交仓库，不打印 API Key，token 上限用 `--max-total-tokens` 控制。
+报告同样按敏感数据处理，不提交仓库。`--max-total-tokens` 基于已返回的用量决定是否继续，不能作为单次请求的硬性费用上限。

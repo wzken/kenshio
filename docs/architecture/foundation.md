@@ -1,6 +1,6 @@
 # 架构底座：目录、权限与契约
 
-> 章节编号沿用 `ARCHITECTURE.md`（§2–§3）。插件契约版本为 `CONTRACT_VERSION = 3`。
+> [架构总览](../../ARCHITECTURE.md) · §2–§3。产品为 Kenshio v2，插件契约版本为 `CONTRACT_VERSION = 3`。
 
 ## 2. 仓库目录与权限边界
 
@@ -17,10 +17,10 @@ kenshio/
 ├── docker/sandbox/               # Sidecar 协调器、非 root 执行进程与禁网策略
 ├── package.json / tsconfig.json / vitest.config.ts
 ├── specs/
-│   └── v2-manifest.json          # 48 项机器可校验功能账本（M1–M6 全 verified）
+│   └── v2-manifest.json          # 由检查脚本核验的功能清单
 ├── core/
 │   └── .boot-state.json          # 崩溃计数/安全模式（Boot 独占；Docker 下为命名卷）
-├── data/                         # [唯一数据可写区]
+├── data/                         # 运行数据、配置和缓存
 │   ├── memory.db                 # SQLite 统一库（WAL + FTS5 + sqlite-vec：认知 DAG + MediaVault）
 │   ├── media/blobs/<2hex>/<sha256>.<ext> # MediaVault 内容寻址二进制媒体库
 │   ├── endpoints.json            # 多协议端点 + 角色路由 + 覆写/忽略清单（含密钥，标 secret）
@@ -28,16 +28,17 @@ kenshio/
 │   ├── admins.json               # Bot 管理员白名单（ctx.auth 唯一数据源）
 │   ├── system.json               # 全局设置（timezone/代理/限流/反代信任/CLI 白名单）
 │   ├── plugin-configs.json       # 所有插件配置与启停（secret 字段 GET 时脱敏）
-│   ├── plugin-history/           # 插件升级前快照（单文件；目录化插件见 §2.1）
+│   ├── plugin-history/           # 插件快照（单文件与目录，见 §2.1）
 │   ├── models/                   # slim 镜像按需下载的本地模型目录
-│   ├── plugin-data/<plugin>/     # 插件持久化数据（纳入热备）
+│   ├── plugin-data/<plugin>/     # 插件持久化数据；维护备份排除特定敏感文件
+│   ├── plugin-data/ext-webchat/  # WebChat 会话索引与逐会话 JSONL 消息文件
 │   ├── workspaces/<scopeHash>/   # 按 scopeKey 隔离的会话工作区（Compose 下单独命名卷）
 │   ├── cache/<plugin>/           # 可丢弃缓存（不入备份，核心代删）
-│   ├── .restore-staging-<ts>/    # 验签通过的待恢复 staging（0700；apply 后清理/保留供审计）
+│   ├── .restore-staging-<ts>/    # 维护恢复预检暂存区
 │   ├── .pre-restore-rollback-<ts>/ # 恢复前活数据快照与失败回滚副本（0700）
 │   ├── webui-sessions.json       # WebUI 会话 token SHA-256 哈希持久化（0600）
 │   └── reboot-ticket.json        # 整机重启回执
-├── plugins/                      # [业务插件可写区] 当前 18 个保留业务插件
+├── plugins/                      # 业务插件可写区：随仓扩展与独立安装包
 │   ├── ext-*.ts / tool-*.ts      # 单文件业务插件（不设行数硬上限）
 │   └── <id>/{index.ts,...}       # 目录形态业务插件（如 ext-webchat/、ext-cron/、ext-qq-actions/）
 ├── src/                          # [核心底座；生产态直接 COPY 到 /app/src]
@@ -53,11 +54,12 @@ kenshio/
 │   ├── eval/                     # 单一离线跑器、真实引擎夹具与影子评估
 │   └── plugins/                  # 核心插件：<name>/index.ts 为主，轻量服务可保留单文件入口（§2.1）
 │       ├── lifecycle.ts          ├── auth.ts              ├── embed-builtin.ts
-│       ├── llm-router.ts         ├── adapter-onebot/      ├── approval/
+│       ├── llm-router/           ├── adapter-onebot/      ├── approval/
+│       ├── adapter-telegram/     ├── conversation-core.ts ├── memory-system.ts
 │       ├── jobs/                 ├── logging/             ├── governance/
 │       ├── storage-sqlite/       └── webui/
 ├── web/                          # 主控制台源码（React 19 + Vite 7 + Tailwind v4 + coss ui）
-│   ├── src/{App.tsx,views/,components/,lib/} # 含一级页面 CognitiveView（3 Lens）与 MediaVaultView
+│   ├── src/{App.tsx,views/,components/,lib/} # 工作台路由、业务视图与主题
 │   └── public/theme.css          # 手写主题变量（构建时复制到 public/）
 ├── public/                       # 构建产物（vite 独占，emptyOutDir:true）
 │   ├── index.html | theme.css | assets/
@@ -66,9 +68,7 @@ kenshio/
 └── scripts/                      # check-feature-manifest / check-api-wiring / check-test-coverage / check-lint-budget / gen-plugin-contract / release-core
 ```
 
-> 注：v1 阶段的 `data/staging/`、`data/pending-update.json`、`data/media-cache/`、`src/plugins/{pipeline,chat-gate,content-safety,heuristic-context}.ts` 以及 `plugins/{memory-iris,ext-media,ext-meme,ext-asr,ext-proactive,ext-persona,ext-learning,ext-web-read,ext-memory-wiki}` 已在 M6 彻底移除。
-
-### 2.1 模块结构约定（代码组织唯一权威）
+### 2.1 模块结构约定
 
 **核心插件（`src/plugins/`）—— 目录入口优先**：
 
@@ -96,11 +96,11 @@ plugins/<id>/
 ```
 
 - **严禁「顶层 `.ts` + 同名子目录」混血形态**：目录形态必须删除顶层同名 `.ts`（如 `ext-webchat`、`ext-cron` 均已转为标准目录插件 `plugins/<id>/index.ts`）。否则单文件重载时 Node ESM 会永久缓存子目录模块，且快照/回滚会漏掉子模块。
-- **业务插件不设行数硬上限**：按职责拆分即可，门禁只校验契约导入、禁止 API、核心目录写入与核心表原生 SQL；原 `plugins/memory-iris/` 的 `kind: "service"` 服务型豁免概念已随其 M6 下线退出历史。
+- **业务插件不设行数硬上限**：按职责拆分。开发期门禁检查契约导入、禁止 API、核心目录写入与核心表原生 SQL。
 - **两种形态由 `listPluginTargets()` 统一发现**：`plugins/x.ts` 或 `plugins/x/index.ts`；
 - **目录插件热重载**使用 `plugins/.copy-<id>-<nonce>/` 快照更新各子模块的 ESM 路径。插件发现和构建忽略这些快照。业务插件继续按同一 `#kenshio/sdk` 别名解析契约。
 - **快照与回滚按形态区分**：由 `pluginManager` 的本地快照能力托管；单文件与目录均保留完整包内相对路径，目录插件不做路径拍平。
-- **命名约定**采用 `kebab-case`。业务插件使用 `ext-` 或 `tool-` 前缀并通过元数据注册扩展页。内置页面位于 `web/src/`。
+- **命名约定**采用 `kebab-case`。随仓扩展常用 `ext-` 或 `tool-` 前缀。独立安装包还需声明与目录名匹配的 `plugin.json`，详见[插件包规范](../plugin-packages.md)。
 
 ### 2.2 内核装配顺序（`src/kernel.ts`）
 
@@ -119,10 +119,10 @@ Runtime 的 `user-plugin-loader` 在必需服务通过检查后调用插件管�
 | 区域 | `boot.mjs`（外层进程） | Bot 子进程（`--permission`） | 说明 |
 | :--- | :--- | :--- | :--- |
 | 镜像根文件系统 | 只读 | 只读 | compose `read_only: true` |
-| `/tmp` | 读写 | 不授权 | `tmpfs` 挂载；系统禁止写 `/tmp` |
+| `/tmp` | 读写 | 默认不授权 | Compose 使用受限 `tmpfs`；独立沙箱执行进程另有临时目录 |
 | `data/`、`plugins/` | 读写 | 读写 | `--allow-fs-write` 白名单 |
-| `core/` | 读写 | **禁止** | Boot 独占；Bot 子进程的 Node Permission 白名单不包含该目录 |
-| 子进程 | 允许（仅受控 CLI） | **禁止** | 不授予 `--allow-child-process` |
+| `core/` | 读写 | 项目根内可读，未授权写入 | 守护进程负责写入启动状态 |
+| 子进程 | 可启动 Bot | 有条件授予 | 仅在 Linux 且 `KENSHIO_LOCAL_SANDBOX=1` 时，Boot 给 Bot 添加 `--allow-child-process` 和沙箱执行器读权限 |
 | 出网 | 允许 | 允许 | `--allow-net`；插件出网需靠容器网络策略限制 |
 | 附加访问 | — | `--allow-addons` / `--allow-worker` | 供 `better-sqlite3` 原生绑定与 `embedding`/`wasm` worker 使用 |
 
@@ -144,14 +144,14 @@ Node 22 通过 `package.json` 的 subpath imports 将 `#kenshio/sdk` 解析到 `
 | :--- | :--- | :--- |
 | `ctx.cognitive` | Ledger | `appendUtterance` / `appendClaim` / `appendDirective`、`supersede` / `rollbackSupersede`、`coreBlocks`、`personas`（SQLite 事务与 `IRIS_EVOLUTION`）、`memberAliases`、`privacy` |
 | `ctx.workingMemory` | Ledger | 4 段式上下文帧组装（`segment1` 稳态锚点 + 近期窗 + 尾部自动记忆 + 当前刺激） |
-| `ctx.recall` | Ledger | 本地 `<30ms` 5 路 RRF 召回（`fts` / `hot` / `cold` / `graph` / `alias`）+ `RecallDebug` 漏斗 |
-| `ctx.distiller` | Ledger | 云端低价增量蒸馏（`Claim` + `RELATES` + `SUPERSEDES`）与 UTC 日预算 |
+| `ctx.recall` | Ledger | 按需融合全文、热/冷向量、关系、别名和时间候选；`RecallDebug` 记录各路结果 |
+| `ctx.distiller` | Ledger | 读写模式下通过 `distill` 角色增量提取事实与关系，受 UTC 日预算约束 |
 | `ctx.platform` | Runtime | 适配器注册（`network` / `capabilities`）、双轨寻址、入站归一化/去重/SSRF、`deliver()` 与 `callRawAction()` |
 | `ctx.media` | Runtime | 内容寻址落盘、0-token Vision/ASR 缓存回填 `atoms.enriched_text`、meme 审核、`prune()`、ZIP 导入/导出 |
 | `ctx.graph` | Engine | 8 节点 `ExplicitStateGraph` 拓扑导出（供 Flow Lens）与状态执行 |
 | `ctx.actor` | Engine | 按 `scopeKey` 串行的多源 `UnifiedImpulse` 调度队列、防抖合桶与 `/stop` 取消 |
 | `ctx.proactive` | Engine | 原生主动跟进（`Directive(followup)`）、0-token 门控与 30 分钟反馈闭环 |
-| `ctx.pipeline` | Engine | `src/engine/pipeline.ts`：`registerTool` / `invokeTool` / `runTool` / `listTools` / `setToolPolicy` / `selectTools` / `registerGuard` / `runGuards` / `registerTurnRule` / `runTurnRules` / `handleControl`（v1 `dispatch` / `filter` / `decide` / `waitSession` 已删除；投递走 `ctx.platform`） |
+| `ctx.pipeline` | Engine | `src/engine/pipeline.ts`：注册和选择工具、调用工具、执行守卫与回合规则、处理控制指令。投递走 `ctx.platform` |
 | `ctx.llm` | Runtime | 多协议 `chat`（支持流式与推理）、结构化 `judge`、`embed` 与能力档案探测 |
 | `ctx.storage` | Runtime | `db`、`dataDir`、`vecAvailable`、`migrate`、`cache(owner)`、`pluginDataDir(owner)`、`segment`、`privacyClause`（委托 `src/ledger/privacy.ts`） |
 | `ctx.auth` / `ctx.approval` / `ctx.jobs` / `ctx.logs` / `ctx.governance` / `ctx.webui` / `ctx.lifecycle` / `ctx.pluginManager` | Runtime / Studio | 管理员判定、fail-closed 审批、长任务、隔离日志、会话治理、扩展页/路由托管、启停与热重载 |
@@ -160,7 +160,7 @@ Node 22 通过 `package.json` 的 subpath imports 将 `#kenshio/sdk` 解析到 `
 
 - **双轨地址原语**：
   - `ScopeKey = '${network}:${chatType}:${targetId}'`（记忆与状态隔离唯一逻辑域，如 `qq:group:123`、`qq:private:456`、`web:private:u1`）
-  - `Endpoint = '${adapterId}:${chatType}:${targetId}'`（物理传输地址，支持 `adapter-onebot` 与 `adapter-milky` 共用 `qq:` 域）
+  - `Endpoint = '${adapterId}:${chatType}:${targetId}'`（物理传输地址；同平台的附加账号使用独立适配器和网络前缀，见[多实例传输](../changes/bot-transport.md)）
   - `Visibility = 'public' | 'group_shared' | 'private'`
 - **认知 DAG 原语**：`AtomKind = 'utterance' | 'claim' | 'directive'`、`LinkRelation = 'RELATES' | 'SUPERSEDES' | 'DERIVED_FROM'`、`AtomRecord`、`LinkRecord`、`SupersedeResult`、`SupersedeRollbackResult`、`CoreBlock`、`PersonaRecord`、`PersonaEvolutionRecord`（仅允许 `IRIS_EVOLUTION` 区块）。
 - **状态图与脉冲原语**：`GraphNodeId`（8 节点）、`GraphTerminalId`（`observe_branch | halt | done`）、`GraphTopology`、`ImpulseKind`（`'message' | 'group_event' | 'proactive' | 'scheduled' | 'replay'`）、`UnifiedImpulse`、`KernelEffect`、`EffectOutcome`、`TurnTraceRecord`、`ReplayOptions` / `ReplayResult`。
@@ -170,7 +170,7 @@ Node 22 通过 `package.json` 的 subpath imports 将 `#kenshio/sdk` 解析到 `
 ### 3.3 运行期持久化与验证
 
 - `tools/guard` 通过 宿主 `ctx.bail` 收集首个否决。`tools/pre-execute` 的审批仅接受 `allowed-once`。前置链异常、超时和预取消均停止工具执行。`tools/settled` 提供完成、失败、拒绝、超时和取消的终态统计。
-- 后台任务和普通回复共享 `effect_outbox`。任务投递独立去重，明确未发送可重试一次。无法确认送达时记录 `delivery_unknown`，在保留期内阻止重复发送。任务投递记录默认保留 30 天，上限为 50,000 条。旧 `job_deliveries` 停止写入，默认保留最近 100 条且最长 24 小时。
+- 后台任务和普通回复共享 `effect_outbox`。任务投递独立去重，明确未发送可重试一次。无法确认送达时记录 `delivery_unknown`，在保留期内阻止重复发送。任务投递凭据与任务列表的保留策略不同，见[投递与 outbox](../subsystems/effect-delivery.md)。
 - Cron 通过 `ctx.storage` 管理持久化任务。唤醒时重新校验权限，取消信号跟随所属工具或 Actor 回合。维护恢复切换成功后吊销 WebUI 内存与磁盘会话凭证。
 - 模型库同次读取 `endpoints.json` 和 `model-catalog.json` 生成规范化视图。前者管理来源、角色和手工覆写，后者保存目录探测与模型兼容性缓存。WebUI 视图负责凭证脱敏。
 - Research 的文本搜索、网页抓取及图片搜索由 `SearchRouter` 统一编排。`BudgetGuard` 管理配额与熔断，`CallLedger` 在插件私有 SQLite 表记录每次尝试。

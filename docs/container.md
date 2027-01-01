@@ -1,152 +1,97 @@
-# 生产容器与本体 Release 指南
+# 用 Docker 部署 Kenshio
 
-## 1. 镜像形态
+如果只想在浏览器里开始聊天，使用默认配置即可。它会构建控制台、本地向量模型和常用 Python 库，启动一个 `bot` 容器。**向量模型用于检索，不会生成聊天回复**；还需自行接入聊天模型。
 
-| target | 内容 | 体积（约） | bge-m3 行为 |
-| :--- | :--- | :--- | :--- |
-| `slim`（直接构建默认） | Node 22 + 生产依赖 + WebUI + Python 3 / libseccomp2 | ~850–950 MB | 首次启用时下载到 `data/models/`（需可写 data 卷 + 出网） |
-| `full` | `slim` + `/app/models/bge-m3-q8/` | ~1.4–1.6 GB | 直接加载内置模型，`KENSHIO_BGE_M3_DIR=/app/models/bge-m3-q8` |
+已有实例请先看[备份与更换部署](#备份与更换部署)。自动化执行请用[部署操作清单](deploy-ai.md)。
 
-两种镜像都内置 `@huggingface/transformers`（`full` 另带 q8 ONNX 权重），因此 slim 也可以在运行期下载模型。
+## 首次启动
 
-```bash
-# 默认构建 slim
-docker build -t kenshio/bot:slim .
-
-# full：默认从 HuggingFace 下载 q8 权重；可使用镜像加速
-docker build --target full -t kenshio/bot:full \
-  --build-arg KENSHIO_MODEL_MIRROR=https://hf-mirror.com .
-
-# 或先下载到构建上下文，再构建（离线/可复现）
-node scripts/fetch-bge-m3.mjs --dest models/bge-m3-q8
-docker build --target full -t kenshio/bot:full .
-```
-
-`models/bge-m3-q8/` 只读取 `onnx/model_quantized.onnx`（约 570 MB），不要放 `model.onnx` / `model_fp16.onnx`。
-
-## 2. 运行前准备
-
-仓库提供三档专用 Compose 配置及默认兼容入口（均共用 `./data`、`./plugins`、`kenshio-core` 与 `kenshio-workspaces`，可随时无损互切）：
-
-| 文件 | 配套模板 | 形态 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `docker-compose.full.yml` | `.env.full.example` | Full 完整版（双容器） | `bot` + 独立 Docker `sandbox` Sidecar 默认同时启动；含 `bge-m3-q8` + Python 图表/文档库与中文字体，需配置 `KENSHIO_SANDBOX_TOKEN` |
-| `docker-compose.standard.yml` | `.env.standard.example` | Standard 中位版（单容器全功能） | 仅启动 `bot` 单容器（无独立 Docker Sidecar）；保留 `bge-m3-q8` + Python 图表/文档库与中文字体 + 内置 Linux Landlock/seccomp 沙箱 |
-| `docker-compose.slim.yml` | `.env.slim.example` | Slim 轻量版（单容器精简） | 跳过 ~570 MB `bge-m3` 权重与重型 Python 库/字体（`mem_limit: 1g`），极速构建，适合低配机或外部 Embedding API |
-| `docker-compose.yml` | `.env.example` | 默认入口 | 默认单容器 full 构建，可通过 `.env` 切换 `KENSHIO_BOT_TARGET` 和 `INSTALL_SANDBOX_PY`，也可叠加 `docker-compose.sidecar.yml` |
-
-> 需要让 AI 代理自动完成环境探测、国内镜像源加速、部署与验收时，请直接让其阅读并执行 [AI 自动化 Docker 部署手册](./deploy-ai.md)。
-
-根文件系统是只读的。Bot 挂载宿主 `data/`、`plugins/`，并单独挂载 `kenshio-core` 和 `kenshio-workspaces` 命名卷。Linux 宿主按所需档位执行：
+准备支持 Linux 容器的 Docker Engine、BuildKit 和支持 `up --wait` 的 Docker Compose v2。以下命令适用于 Linux 上的全新专用检出，默认不需要创建 `.env`。如果已有源码，直接在仓库根目录从 `mkdir` 开始。
 
 ```bash
+git clone https://github.com/wzken/kenshio.git
+cd kenshio
 mkdir -p data plugins
-sudo chown -R 1000:1000 data plugins
-
-# Full 完整版（bot + 独立 Docker sandbox 双容器；先在 .env 填入随机 KENSHIO_SANDBOX_TOKEN）
-cp .env.full.example .env
-DOCKER_BUILDKIT=1 docker compose -f docker-compose.full.yml up -d --build --wait
-
-# Standard 中位版（单容器全功能：bge-m3 + 图表/文档库 + 内置沙箱，无独立 Docker 沙盒）
-cp .env.standard.example .env
-DOCKER_BUILDKIT=1 docker compose -f docker-compose.standard.yml up -d --build
-
-# Slim 轻量版（单容器精简：无内置 bge-m3 与重型 Python 库）
-cp .env.slim.example .env
-DOCKER_BUILDKIT=1 docker compose -f docker-compose.slim.yml up -d --build
+sudo chown 1000:1000 data plugins
+docker compose up -d --build --wait
+docker compose ps
+docker compose logs bot
 ```
 
-`kenshio-core:/app/core` 由 compose 自动创建，只保存 `.boot-state.json`；如需改为宿主目录，可显式挂载 `./core:/app/core` 并确保 UID 1000 可写。不得把 `core/` 并入 Bot 的 Node 可写白名单。
+`bot` 以 `1000:1000` 运行。目录已对该身份可写时，跳过 `chown`。还需要能读取插件源码、能在所管理的插件目录写入临时文件。不要递归修改已有数据的所有权；使用 rootless Docker 或用户命名空间时，按实际 UID 映射授权。Windows Docker Desktop 选 Linux 容器，在仓库根目录执行 `New-Item -ItemType Directory -Force data, plugins | Out-Null`，再执行以上 `docker compose` 命令。
 
-Windows PowerShell 配合 Docker Desktop 的 Linux 容器可使用以下命令。
+1. 在部署主机访问 **[http://127.0.0.1:5340/](http://127.0.0.1:5340/)**。仅在本机私下查看日志中的 `Initial admin password generated`，不要上传整段日志。
+2. 登录后到「系统设置 → 常规与网络 → 控制台安全与登录保护」修改密码。另在「安全与 2FA」启用两步验证，离线保存恢复码。若设置了非空 `KENSHIO_WEBUI_PASSWORD`，每次启动优先使用它；留空时先用已保存的密码哈希，两者都没有才生成随机密码。如果用过该变量，改密后同步或移除它并重建容器。详见[登录与管理](guide/webui.md)。
+3. 在「模型提供商」添加端点、保存并探测、加入模型并设为主聊天模型。打开「聊天」发送一条不含隐私的测试消息。外部模型可能收费，详见[模型接入](guide/providers.md)。
 
-```powershell
-New-Item -ItemType Directory -Force data, plugins | Out-Null
-docker compose up -d --build
-```
+## 选择部署方式
 
-在 `http://localhost:5340` 打开 WebUI。首次启动会生成随机密码，通过 `docker compose logs bot` 查看。复制 `.env.example` 为 `.env` 可配置密码、镜像类型和可选 Python 库。Compose 默认构建 `full`。设置 `KENSHIO_BOT_TARGET=slim` 可跳过内置模型权重构建。构建镜像地址可用 `APT_MIRROR`、`NPM_REGISTRY`、`PIP_INDEX_URL` 与 `KENSHIO_MODEL_MIRROR` 覆盖。
+**镜像构建目标 `full` 不等于 Full 双容器方案。** 下表列的是未覆盖变量时的配置。内存上限是容器限制，不是宿主机最低配置，也不包含构建阶段开销。
 
-WebUI 和 OneBot 的宿主端口默认绑定 `127.0.0.1`。需要从其他机器访问时，分别设置 `KENSHIO_WEBUI_BIND_IP` 或 `KENSHIO_ONEBOT_BIND_IP` 为宿主的指定地址。为远程 WebUI 配置可信 Host，并为 OneBot 反向 WebSocket 配置访问令牌。OneBot 默认路径为 `/onebot/v11/ws`。Bot 容器的 `/tmp` 使用 256 MiB 的 tmpfs，权限为 `1777`。
+| 方案 | 运行服务与上限 | 初始内容 | 配置与可选模板 |
+| --- | --- | --- | --- |
+| 默认 | `bot` 2g | `full` 镜像，预置向量权重、Python 图表和文档库、中文字体。可调构建参数 | [Compose](../docker-compose.yml) · [环境模板](../.env.example) |
+| Slim | `bot` 1g | `slim` 镜像，保留基础 Python / Bash，不预装向量权重和大型 Python 库 | [Compose](../docker-compose.slim.yml) · [环境模板](../.env.slim.example) |
+| Standard | `bot` 2g | 固定 `full` 目标与扩展 Python 库，使用内置沙箱 | [Compose](../docker-compose.standard.yml) · [环境模板](../.env.standard.example) |
+| Full | `bot` 2g + `sandbox` 512m | Standard 的镜像，另启动无公网出口的独立沙箱，需要共享令牌 | [Compose](../docker-compose.full.yml) · [环境模板](../.env.full.example) |
 
-镜像直接把 `src/`、`specs/` 与构建后的 `public/` 复制到 `/app`；`boot.mjs` 只拉起 `/app/src/kernel.ts`。核心升级通过重新构建镜像完成，不存在 `core/current` 软链或旧 release 覆盖风险。
-`plugins` 卷为空时，入口脚本会把镜像自带的 `plugins-seed/` 复制进去（不会覆盖已有文件）。
-
-镜像内已写入 `/app/node_modules/.kenshio-lock-hash`，值等于 `sha256(package-lock.json)`；发布/验收时可与 `release.json.lockHash` 对照，确认清单与镜像一致。
-
-### 2.1 内置 Linux 沙箱
-
-单容器部署默认启用内置 Python/Bash 执行器。执行环境使用 Landlock 限制文件访问，使用 seccomp 禁止联网，并限制运行时间和资源。脚本使用隔离的环境变量和当前会话工作区。可用性可在配置中心查看。
-
-内置执行要求 Linux x86-64 或 arm64，内核启用 Landlock ABI 1 或更高版本（上游 Linux 5.13 起；5.19+ 自动启用 ABI 2，6.2+ 自动启用 ABI 3），并要求 Docker 的 seccomp 配置允许 `landlock_create_ruleset`、`landlock_add_rule` 与 `landlock_restrict_self`。Docker Engine 23 及更新版本的默认配置允许它们。Docker Desktop 由 Linux 虚拟机提供内核。隔离探测失败时，Bot 继续运行，内置执行保持禁用。可设置 `KENSHIO_LOCAL_SANDBOX=0` 显式禁用。
-
-默认安装 `matplotlib`、`pandas`、`openpyxl`、`pypdf`、`python-docx`、`EbookLib` 与中文字体。Matplotlib 使用无界面的 `Agg` 后端，字体缓存位于每次执行的临时目录。可在 `.env` 中设置 `INSTALL_SANDBOX_PY=false` 并重建 Bot，省去这些库与字体。
-
-### 2.2 可选 Sidecar
-
-`docker-compose.sidecar.yml` 的 `sandbox` 服务使用 `internal: true` 的 `sandbox_net`、只读根和 `mem_limit: 512m` / `cpus: "1.0"` / `pids_limit: 64`。Bot 将 `kenshio-workspaces` 挂到 `/app/data/workspaces`，Sidecar 只将同一卷挂到 `/workspaces`。卷由 Docker 的 Linux 文件系统提供 POSIX ACL，Windows/macOS 的宿主 bind mount 因此无需支持 ACL 或 `user.*` 扩展属性。已有宿主 `data/workspaces/` 仍在磁盘上。需要延续历史工作区时，停机备份，再将会话子目录导入命名卷并设置 `1000:1000` 所有权。
-
-将下列设置加入 `.env`，并将令牌值换成 `openssl rand -hex 32` 生成的随机值。Bot 通过内部 URL 调用 Sidecar，令牌由 Compose 同时注入两端。启用 Sidecar 时，Compose 在缺少令牌时拒绝启动。
-
-```dotenv
-KENSHIO_SANDBOX_URL=http://sandbox:8080
-KENSHIO_SANDBOX_TOKEN=<随机令牌>
-```
+要选专用方案，在首次启动时**只选一个**命令替代默认的 `up`，后续 `ps`、`logs`、`stop` 等都沿用相同的 `-f`、项目名和环境文件参数。
 
 ```bash
-docker compose -f docker-compose.yml -f docker-compose.sidecar.yml up -d --build --wait
+docker compose -f docker-compose.slim.yml up -d --build --wait
+docker compose -f docker-compose.standard.yml up -d --build --wait
+docker compose -f docker-compose.full.yml up -d --build --wait
 ```
 
-Sidecar 预装 `pandas` / `matplotlib` / `openpyxl` / `pypdf` / `reportlab` / `pillow` / `python-docx` / `ebooklib` 与 `fonts-noto-cjk`，可渲染中文图表并解析知识库文档。脚本运行环境与请求凭据隔离。Sidecar 不可达时，依赖它的执行请求会返回不可用提示。
+用 Full 前，在私有终端用 `openssl rand -hex 32` 生成独立令牌，按[模板](../.env.full.example)将 `KENSHIO_SANDBOX_TOKEN` 保存到权限为 `0600` 的 `.env` 或由密钥管理器注入。不要覆盖原有 `.env`，也不要提交任何真实密钥。若要保留默认 Compose 的构建参数并单独加沙箱，可在配置令牌后使用 `docker compose -f docker-compose.yml -f docker-compose.sidecar.yml up -d --build --wait`。
 
-HTTP 协调器使用 UID 0 和 Compose 中明确列出的最小权限。协调器为各工作区分配独立的非特权 UID/GID，范围为 20000–59999，通过 POSIX ACL 临时授权当前工作区。执行器清空补充组、继承和 ambient capabilities，设置 `no-new-privileges`，并通过 seccomp 禁止联网。协调器限制 `/proc` 窥探，并在执行结束后终止进程组、撤销 ACL。Sidecar 开放监听前检查卷的 ACL 并实际启动一次降权执行器。使用自定义 Docker 用户命名空间时，映射需要包含分配范围。探针失败时可查看 `docker compose logs sandbox`。
+### 向量权重与构建网络
 
-Boot 状态路径由 `KENSHIO_BOOT_STATE_PATH` 覆盖，容器默认 `/app/core/.boot-state.json`；健康存活只清零崩溃计数与退避，不会清除安全模式。
-
-## 3. 构建本体 Release
+- 默认、Standard、Full 在构建时把 `Xenova/bge-m3` 的 q8 权重（约 570 MB）和分词器装入 `/app/models/bge-m3-q8`。如要预下载，在有 Node.js 的主机执行下方命令。构建若发现 `onnx/model_quantized.onnx`，会使用本地目录并检查必要文件，不会补齐残缺的快照。
+- Slim 可在「模型提供商 → 向量引擎」配置外部向量服务。使用内置模型且没有预置目录时，首次调用需要联网并写入 `data/models/`；可通过 Slim 的 `KENSHIO_BGE_M3_DIR` 指定容器可读取的已挂载快照目录。切换向量模型时先核对维度与索引重建需求。
+- 依赖下载慢时，按需设置可信的 `APT_MIRROR`、`NPM_REGISTRY`、`PIP_INDEX_URL`；`KENSHIO_MODEL_MIRROR` 用于构建 `full` 镜像或预下载，不是运行时模型服务地址。仅预置权重不代表整个 Docker 构建可以离线完成。
 
 ```bash
-# 先确保 WebUI 产物是最新（或加 --build-ui）
-npm run build:ui
-
-npm run release:core -- \
-  --version 2.0.0 \
-  --repo <owner>/<repo> \
-  --build-ui
+node scripts/fetch-bge-m3.mjs --dest models/bge-m3-q8
+node scripts/fetch-bge-m3.mjs --dest models/bge-m3-q8 --check
 ```
 
-产物：
+### 沙箱与插件不是一回事
 
-```text
-dist/release/
-├── 2.0.0/
-│   ├── kenshio-core-2.0.0.zip
-│   ├── release.json
-│   └── SHA256SUMS
-└── release.json        # 最新清单副本
-```
+内置执行器用 Landlock、seccomp 和资源限制约束 Python / Bash。需要 Linux x86-64 或 arm64，内核支持 Landlock（上游 5.13 起）且容器策略允许相关系统调用。探测失败时不要放宽隔离；不需要执行代码可设 `KENSHIO_LOCAL_SANDBOX=0` 关闭内置执行器。探测方法见[操作清单](deploy-ai.md)。
 
-- ZIP 根目录只有 `src/` 与 `public/`，不包含 `node_modules`、`plugins/`、`data/`、`boot*.mjs`、`package-lock.json` 或符号链接；解压上限 256 MB / 10000 个文件，且必须为 store/deflate 压缩。
-- `release.json` 不放进 ZIP，需单独发布到 `raw.githubusercontent.com/<owner>/<repo>/main/release.json`。字段：`version`、`sha256`（ZIP 字节）、`lockHash`、`node`、可选 `zipUrl`。
-- 把 ZIP 上传到 GitHub Release 资产（`zipUrl` 指向该资产），再提交根目录 `release.json`。
-- 若本次改动涉及 `package.json` / 依赖 / 原生模块（如 v2 新增 `@xyflow/react`、`echarts`、`cytoscape`），**必须先构建并发布新镜像**；WebUI 只展示当前版本，不执行本体更新。
+Full 的 `sandbox` 服务只接入内部网络，挂载会话工作区，不挂载模型配置和主库。协调进程以受限的 UID 0 启动，任务按工作区降权执行。自动模式下配置了沙箱 URL 和令牌才优先使用独立服务；切换到单容器后，检查旧环境变量和插件驱动选择。**TypeScript 扩展在宿主进程内运行**，无论选哪档，都只能安装信任的代码。
 
-## 4. 核心升级
+## 端口与远程访问
 
-核心升级通过发布新镜像并重建容器完成：`docker compose build bot && docker compose up -d --force-recreate bot`。镜像内不再包含 `core-seed`/A/B 槽位，`boot.mjs` 仅做子进程守护、退出码 `0/42` 与连续崩溃安全模式。
+| 入口 | 默认宿主地址 | 调整宿主端口 | 限制宿主监听地址 |
+| --- | --- | --- | --- |
+| 控制台 | `127.0.0.1:5340` | `KENSHIO_HOST_PORT` | `KENSHIO_WEBUI_BIND_IP` |
+| OneBot 反向 WebSocket | `127.0.0.1:6199` | `KENSHIO_ONEBOT_PORT` | `KENSHIO_ONEBOT_BIND_IP` |
 
+宿主端口冲突只改上表变量。容器内控制台保持 `0.0.0.0:5340`，不要把 `KENSHIO_WEBUI_PORT` 改成宿主端口。修改变量后重新运行对应的 `up -d --force-recreate --wait`，单纯 `restart` 不会重新注入环境变量。
 
-## 5. 更换部署
+- **只供本人远程使用**：保留回环绑定，在客户端运行 `ssh -N -L 5340:127.0.0.1:5340 user@server`，再打开本地地址。
+- **局域网**：将 `KENSHIO_WEBUI_BIND_IP` 设为宿主指定网卡 IP，显式设置 `KENSHIO_WEBUI_TRUSTED_HOSTS`，如 `192.168.1.10,bot.example.com`；仅放行需要的来源。可信 Host 校验的是浏览器访问的主机名，不是客户端 IP 白名单。
+- **公网域名**：控制台本身是明文 HTTP。用 HTTPS 反向代理、保留原始 Host、启用 2FA，不直接公开 `5340`。只有可信代理能访问后端且会设置正确的转发头时，才打开「信任反向代理来源 IP 头」。
+- **QQ**：端口映射不等于开启机器人。使用反向连接时，在「机器人」里将容器内监听地址设为 `0.0.0.0`、端口设为 `6199`，核对路径 `/onebot/v11/ws` 及双方令牌。不要公开无保护的反向 WS。见 [QQ 接入](guide/platform-qq.md)。
 
-只接受[当前格式](changes/strict-2.4.md)。切换前备份数据和配套镜像，用隔离副本启动验证。禁止两个实例同时挂载可写数据卷。校验不通过就停止发布，保留原卷和原运行版本，不做自动迁移、不重置。备份恢复仅限完全同版，见[维护约定](changes/strict-ops.md)。
+## 备份与更换部署
 
-## 6. 健康检查
+**先盘点四个挂载点。** 挂载路径相同不代表对应的数据相同：改变工作目录、项目名或 Docker 上下文都可能连到不同的目录或卷。
 
-镜像自带：
+| 持久位置 | 容器路径 | 应保留的内容 |
+| --- | --- | --- |
+| 宿主 `./data` | `/app/data` | SQLite、配置、插件数据、媒体原件等 |
+| 宿主 `./plugins` | `/app/plugins` | 随仓扩展、另装插件及本地修改 |
+| 命名卷 `kenshio-workspaces` | `/app/data/workspaces` | 工作区文件，独立于宿主 `./data`；Full 也将它挂载到 `/workspaces` |
+| 命名卷 `kenshio-core` | `/app/core` | 启动守护状态，不存放核心源码 |
 
-```text
-GET http://127.0.0.1:5340/api/auth/status
-GET http://127.0.0.1:8080/health        # 仅 sandbox_net 内可达（docker compose exec / 容器内 curl）
-```
+1. **记录并备份。** 记录实际项目名、镜像 ID、挂载和启动参数，保护好 `.env` 与密钥。运行中用「系统设置 → 备份与诊断」创建一致性数据库快照，不要直接复制正在写入的单个数据库文件。热备不含媒体原件、工作区卷、插件源码和全部凭据。完整回退需安排停机，将挂载内容和原部署另外备份到构建目录之外，保留权限与 ACL。
+2. **验证副本。** 宿主、控制台与随仓扩展使用同一发布版本。用隔离副本验证，阻止副本接入真实平台、发送消息或运行生产任务。空库可初始化，已有数据只接受[当前格式](changes/strict-2.4.md)，不提供旧版迁移。拒绝时停止切换，保留原件。维护备份包只能在**完整版本号相同**的实例恢复，包括补丁号；脱敏包只允许恢复记忆库，增量包还需要原基准。见[恢复约定](changes/strict-ops.md)。
+3. **核对插件。** [入口脚本](../docker/entrypoint.sh)只向完全空的挂载目录复制镜像内的 `plugins-seed/`。更新镜像不会覆盖已有插件。使用部署检出时先保存本地改动，逐项合并新版随仓文件；独立安装的 ZIP 不要和同名源码重复装配。
+4. **切换并验收。** 确认旧实例不再写入后，使用原项目名和确认过的挂载执行 `docker compose up -d --build --force-recreate --wait`（专用方案加上对应 `-f`）。检查 `docker compose ps`、`curl -fsS http://127.0.0.1:5340/api/auth/status`、登录、插件状态和工作区。健康接口成功不代表模型、扩展或平台已经连通。失败时停下新实例，恢复原镜像与配套数据副本。不要并行挂载同一份可写数据，也不要使用 `down -v`。
 
-compose 未覆盖 healthcheck；如需编排依赖，可用该端点或 `depends_on: condition: service_healthy`。
+## 发行物怎么选
+
+首次部署请使用完整的版本源码。维护者可在干净的同版检出中安装依赖后运行 `npm run release:core -- --repo wzken/kenshio --build-ui`。该命令按项目版本在 `dist/release/<版本>/` 生成核心 ZIP、`release.json` 和 `SHA256SUMS`，**不会自动发布或升级运行中的服务**。核心 ZIP 只有 `src/` 和 `public/`，不是可独立启动的项目，也不是维护备份或[插件安装包](plugin-packages.md)。容器部署更新核心时需要重新构建并替换镜像。

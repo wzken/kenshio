@@ -1,13 +1,12 @@
-# TENANT-SEAMS — 多租户预留接口（只定契约，不实现）
+# 多账号接入与租户边界
 
-> 决策：当前产品形态是**单实例、单主人、单机器人**。多租户（多 bot / 多群管理员 / 托管）**暂不实现**，但代码与数据结构必须预留接缝，避免将来"重写"。
-> 本文件是新增代码的审查依据；违反以下不变量视为架构缺陷。
+> 一个 Kenshio 部署可以接入多个机器人账号，仍共用一套控制台、配置和数据根目录。[账号隔离](../changes/bot-transport.md)用于区分会话、权限与投递目标，不提供独立租户管理员或进程隔离。互不信任的用户应使用独立部署、凭据与存储。
 
 ## 1. 五条不变量
 
 1. **身份不假设全局唯一**
    新增代码不得把"当前 bot / 当前主人 / 当前 data 目录"写成全局单例常量；需要时从上下文或参数取。
-   预留概念：`TenantId`（部署/主人）、`BotId`（平台账号）。当前一律取默认值 `default`。
+   平台账号、适配器与记忆作用域是不同标识。附加账号有独立的网络前缀和适配器标识，不能全部当作默认账号。
 
 2. **数据路径与认知访问必须可分区**
    业务插件数据只能经以下合法通道落盘或读写：
@@ -27,14 +26,14 @@
 5. **计量事件必须可归属**
    用量/调用/主动行为等计量事件（`llm/usage`、`turn_traces`、`proactive_feedback`、插件私有统计）必须带 `scopeKey` / `sessionId` / `plugin` 等可归属字段；不得只累加全局计数器。未来加 `tenant` 字段即可按租户出账。
 
-## 2. 当前实现状态（事实，不要假装已支持）
+## 2. 当前实现与可扩展点
 
 | 层 | 现状 | 预留在哪 |
 | :--- | :--- | :--- |
 | 数据目录 | 单 `data/` | `storage.pluginDataDir/cache` 与 `MediaVault` 唯一入口 |
-| 作用域标识 | `<network>:group:<gid>` / `<network>:private:<uid>` | 已带逻辑 `network` 与 kind 前缀，可前置 `tenant` |
-| 配置 | 全局 `data/plugin-configs.json` | schema 默认值合并链路与 `patches.json` |
-| 权限 | 单管理员白名单（`data/admins.json`） | `ctx.auth` / `ctx.approval` |
+| 作用域标识 | `<network>:group:<gid>` / `<network>:private:<uid>` | 由[统一解析器](../../src/ledger/scope-key.ts)校验，不能自行拼租户前缀 |
+| 配置 | 全局 `data/plugin-configs.json` | 由插件管理器按稳定 ID 读取与写入 |
+| 权限 | `data/admins.json` 按平台标识和用户 ID 精确匹配 | `ctx.auth` / `ctx.approval` |
 | 适配器与传输 | `PlatformManager` 双轨寻址（`endpoint` 与 `scopeKey` 分离） | 已支持按 `adapterId` 注册多个同/跨网络适配器实例 |
 | 计量 | 单租户 usage/trace 统计 | 事件与 `turn_traces` 均带 `scopeKey`/`sessionId`/`plugin` 标签 |
 
@@ -47,12 +46,6 @@
 - [ ] 统计事件带 `scopeKey` / `sessionId` / `plugin`；
 - [ ] 新模块的目录/表名可加前缀而不破坏语义。
 
-## 4. 未来迁移草图（仅记录，不承诺时间）
+## 4. 不属于当前权限边界的操作
 
-1. `storage` 增加 tenant 维度（`pluginDataDir(owner, tenant?)`、`cache(owner, tenant?)`）；
-2. 核心表（`atoms`/`links`/`core_blocks`/`media_assets` 等）加 `tenant_id` 列并默认 `'default'`，索引前置该列；
-3. 认证/权限引入 tenant/bot 维度；
-4. `PlatformManager` 与适配器实例化按 tenant/bot 路由；
-5. Studio 面板与配置页按 tenant 切换。
-
-> 第 1 步之前的任何功能迭代，只要守住本文件的不变量，都不需要返工。
+在同一实例增加机器人、切换人格或分配群管理角色，均不能隔离宿主文件、插件进程和控制台凭据。不要按设想的租户字段自行改表；已有数据库只接受[当前格式](../changes/strict-2.4.md)。

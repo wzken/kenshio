@@ -1,85 +1,73 @@
-# WebUI、Studio 工作台、测试与开发路线
+# Studio 控制台、扩展与验证
 
-> 本文由 `ARCHITECTURE.md` 拆出，**章节号保持原样**（§12–§14），便于旧引用直接定位。本文描述 Kenshio v2 的 Studio 控制台。
+> [架构总览](../../ARCHITECTURE.md) · §12–§14。首次登录、接入平台和配置模型见[控制台指南](../guide/webui.md)。
 
-## 12. 现代 WebUI（coss ui）、Studio 工作台与扩展控制页
+## 12. Studio 工作台与扩展控制页
 
-### 12.1 移动端优先的响应式控制台布局
+### 12.1 请求、登录与导航
 
-主控制台源码位于 `web/`（React 19 + Vite 7 + Tailwind v4 + **coss ui** `@base-ui/react`，经 `npm run build:ui` 构建输出至 `public/`，运行态纯静态托管零构建开销），`web/vite.config.ts` 保持将全部 `node_modules` 打入**单一 `vendor` chunk** 策略以防止 Rollup 循环依赖 TDZ 白屏。
+控制台位于 [web/](../../web/)，使用 React、Vite、Tailwind 与基于 Base UI 的组件。`npm run build:ui` 输出静态资源至 `public/`。[Vite 配置](../../web/vite.config.ts)把第三方模块合入单个 `vendor` chunk，避免循环导入的初始化顺序问题。
 
-浏览器请求头使用 `X-Kenshio-Token`（后端 `auth-session.ts` 同时兼容 `X-Kenshio-Token`、`Authorization: Bearer` 与 `SameSite=Lax` `kenshio_session` Cookie）。所有 `/api/*` 先经 `webui/index.ts` 的单一 Carrier。Carrier 依次规范化路径、校验 Host 与 Origin、拦截跨站请求，再根据运行模式应用会话鉴权或无鉴权白名单。无鉴权模式仅允许 `GET /api/auth/status` 和 `GET /api/status`，状态响应隐藏扩展页和路由归属。非上传白名单写请求必须是 `application/json`。
+1. **请求进入宿主**。[HTTP 入口](../../src/plugins/webui/index.ts)统一接收 `/api/*`，规范化路径，校验 Host、Origin 和跨站请求标记，再鉴权并按路由分发。非上传白名单写请求须使用 `application/json`。关闭鉴权不等于开放控制台，无鉴权白名单只允许 `GET /api/auth/status` 和 `GET /api/status`，状态响应隐藏扩展页面与路由归属。
+2. **登录与持久化**。[会话管理器](../../src/plugins/webui/auth-session.ts)接受 `X-Kenshio-Token`、`Authorization: Bearer` 或 `HttpOnly; SameSite=Lax` 的 `kenshio_session` Cookie。默认会话时长 24 小时，最多 1000 条。`data/webui-sessions.json` 只保存令牌 SHA-256 摘要和过期时间，以权限 `0600` 写入临时文件再替换。文件损坏时禁用本次进程的会话持久化，不覆盖原文件。登录会话不是 Bot 管理员凭证。
+3. **配置与二次验证**。缺少 `data/system.json` 可执行首次初始化；已有配置损坏时不能将其当成首次登录。启用 TOTP 须有有效密钥，颁发会话前持久化已用时间步，重启后同一步不能复用。验证见 `tests/system-settings.test.ts`、`tests/webui-auth-session.test.ts`、`tests/webui-authdisabled-v2110.test.ts` 和 `tests/plugins/webui-totp-state.test.ts`。
+4. **页面与路由归属**。内置插件通过 `studioRoutes` 声明端点；Profile 装配时检查方法、路径和所有者。插件停用后撤销其注册，已登录请求访问缺席接口会收到 404。外部扩展请求使用自己的命名空间，不获取主控制台令牌。
 
-WebUI 启动时区分 `data/system.json` 缺失与读取或验证失败。缺失可以初始化默认设置和管理员密码，失败会锁定鉴权并保留原始文件，直到管理员修复后重启。启用的 TOTP 状态必须有有效密钥。登录验证在颁发会话前持久化已用时间步，即使重启也只接受更新的时间步。对应回归测试位于 `tests/system-settings.test.ts`、`tests/webui-auth-session.test.ts`、`tests/webui-authdisabled-v2110.test.ts` 和 `tests/plugins/webui-totp-state.test.ts`。
+[路由表](../../web/src/navigation.ts)解析 `#<nav>`、`#<nav>/<subTab>` 和 `#ext:<plugin>`。工作台省略二级路由时使用默认分区；未知分区和多余路径段回到总览。导航根据实际注册的服务显示入口。窄屏提供底栏与抽屉，聊天有独立入口。`#bots/platforms` 管理连接；`#observability/conversations` 查询[已保存的对话](../subsystems/conversations.md)，与网页聊天历史分离。
 
-- **v2 新增懒加载一级 Studio 工作台**：
-  1. **认知中心 `CognitiveView`（`/api/cognitive/*`，`check-api-wiring` 强制 0 僵尸）**：
-     - **`SpaceLens`**（`react-force-graph-2d`）：按 `scopeKey`（必传）1–2 跳懒加载实体关系 DAG、`hops` 钳制 1–2、`maxNodes ≤ 300`、优先展示有边节点与 `claim`/实体锚点并防御过滤悬空边；支持 `atSeq` 时间轴滑块回溯历史认知、点击边查看证据并一键回滚 `SUPERSEDES`；带媒体的记忆节点在近景显示圆形裁剪微缩图，保留缩放分层、镜头聚焦与克制的关联微光。
-     - **`WorkingMemoryLens`**（纯 SVG + Tailwind）：可视化编辑 `core_blocks`、用四段堆叠面积图展示 4 段工作记忆 Token 与真实 `cached_tokens` 命中趋势（自动过滤 `outcome='replayed'`）、半环仪表显示最近一轮缓存命中率、5 路 Recall 隐私墙沙盒调试漏斗与原生主动配置/跟进队列；已移除 `echarts`，图表随容器自适应且无 0×0 初始化问题。
-     - **`FlowLens`**（`@xyflow/react` + `dist/style.css`）：直连 `ExplicitStateGraph` 8 节点真实拓扑渲染有向执行图，点开历史 `turn_traces` 高亮路径并支持原地零污染 **Fork & Replay** 分叉干跑。
-  2. **媒体与表情包面板 `MediaVaultView`（`/api/media/*` 11 条路由，0 僵尸）**：
-     - 按「全部媒体 / 表情包库 / 待审核」筛选与语义检索，鉴权 fetch Blob（校验 64 位 hex，带 `X-Content-Type-Options: nosniff` + `Content-Security-Policy: sandbox`）经 `URL.createObjectURL` 预览并在卸载时 `revokeObjectURL`。支持角色切换、审核、冷 `ephemeral` 清理及 ZIP 导出和流式导入。导入默认限制上传和解压预算各 64 MiB、清单 1 MiB、媒体条目 500 个以及单个媒体 32 MiB，通用文件上限为 20 MiB。写入前校验内容格式、哈希及作用域可见性。
-     - 同一 `sha256` 可在不同 `(scope_key, visibility)` 下拥有独立 caption/OCR/审核/角色元数据；单条编辑、审核、角色切换、重新打标与批量操作必须携带目标 `scopeKey`，「全部范围」视图禁止批量写操作，避免误改其他群或私聊记录。
-- **导航**：`StudioNavigation` 展示总览、机器人、模型提供商、插件、配置、数据与日志、记忆与媒体及系统设置。右上角独立打开聊天和选项；窄屏改为底栏与抽屉。`WORKSPACE_SUB_TABS` 提供页面分区。声明了内置 `view` 的插件直接渲染 React 视图，其余插件才回退到受限沙箱 iframe。
-- **编辑与查看**：`BotsView` 管理机器人接入（`#bots/platforms`）；`ConfigCenterView` 展示当前配置分类和记忆设置的结构化表单，不提供整份文件编辑入口。`ConversationView` 按需加载[已保存的对话](../subsystems/conversations.md)（`#observability/conversations`），与网页试聊分离。
-- **显式交稿与动作卡片**：`ext-workspace.present_artifact` 产出结构化 `deliverables`（`markdown`/`code`/`image`/`table`/`file`，路径经 `realpath` 锁定、≤20MB），WebChat 侧（P4.2）据此打开单栏右侧产物抽屉；模型可用 fenced `action-card` 声明 `prompt` / `navigate` 动作，服务端仅放行白名单 Studio 路由，非法 JSON 或未知动作整块降级为普通代码块，卡片在用户点击前零副作用。生成图视觉自检与 `images` 盲发队列分离：`reviewImages` 至多 1 张且仅在当前模型 `capabilities.vision=true` 时注入续轮。
-- **外部扩展区**：由插件元数据（`title` / `icon`）经 `resolveExtensionIcon` 渲染，**不再硬编码任何 `ext-*` 插件 ID**；支持「折叠分组 + 本地置顶（Pin，`localStorage: kenshio:pinned-ext-plugins`）」，已被一级工作台吸收的内置页（`ABSORBED_BUILTIN_EXT_PLUGINS`）不再重复出现。
-- **工作台书签**：`observability` 记住上次停留的 Tab（`localStorage: kenshio:last-obs-tab`）。[路由表](../../web/src/navigation.ts)解析 `#<nav>`、`#<nav>/<subTab>` 和 `#ext:<plugin>`。只有省略二级路由时才取工作台首项；无效工作台、未知分区或多余路径段返回总览，不转换旧别名。独立插件如 `#ext:ext-subagent` 由登录后的页面注册信息打开，内置模块按当前所属工作台定位。动作卡仅接受白名单工作台路径，不接受独立插件书签。
-- **右下角 FAB 已移除**：插件管理入口收敛到「插件与能力」页，不再占用全局悬浮层。
-- **登录态持久化**：服务端会话存 `data/webui-sessions.json`（`{ version: 1, sessions: [{ tokenHash, expiresAt }] }`），**只存 token 的 SHA-256 哈希、绝无明文 token**；原子写、权限 0600、上限 1000 条；`kenshio_session` Cookie 带 `Max-Age`（默认 24h）；写盘 fail-open、文件损坏按空会话降级且保留原文件不覆盖。
-- **会话、日志、审批与扩展 SSE 分离**：`App.tsx` 只编排工作台路由与插件元数据；鉴权（`useAuthSession`）、实时日志（`useLogStream`）、审批轮询（`useApprovalsPolling`）与扩展页 SSE 代理（`useExtBridgeSse`）分别由 `web/src/lib/` 的 focused hook 承载。日志断线退避（1s→30s）、审批 5s 轮询/页面隐藏暂停、401 统一触发 `kenshio:unauthorized` 清空会话与连接的语义保持不变。
+[记忆与媒体工作台](../changes/memory-workspace.md)的记忆、媒体、工作记忆与决策页共享已确认的会话键，离开后释放，不把会话键写入 URL 或本地存储。公共库和全部范围不会随会话选择传播。
 
-### 12.2 三档插件界面扩展机制（`ctx.webui`）
+| 路由 | 实现与边界 |
+| --- | --- |
+| `#cognitive/space` | `SpaceLens` 在清单、星图和审核间切换。按完整 `scopeKey` 查看记录、来源与 `SUPERSEDES` 关系。共享清单不混入独立人格记忆。 |
+| `#cognitive/media` | `MediaVaultView` 区分当前会话、公共表情库和全部范围。相同摘要按 `(sha256, scope_key)` 分开保存描述、审核和角色。编辑须指定作用域，全部范围禁止直接上传和批量写入。 |
+| `#cognitive/personas` | 查看人格指令、工具权限与绑定；编辑检查版本，绑定目标单独选择。 |
+| `#cognitive/wm` | `WorkingMemoryLens` 展示最近七天最多 36 个已组装样本，区分零值与无样本。可按权限测试回忆、编辑核心块和查看跟进。 |
+| `#cognitive/flow` | `FlowLens` 读取 `ExplicitStateGraph` 拓扑和 `turn_traces`，展示时间线、流程图与假设推演。未选会话不自动查询全部范围，推演不向平台发送消息。 |
+| `#cognitive/memory` | 区分当前生效、待重启和未保存的设置。参见[长期记忆模式](../subsystems/ledger-privacy-recall.md)。 |
 
-插件管理页按能力归并模块，共用配置弹窗。保留本地目录发现、启停、配置和热重载，另支持[本地 ZIP 和 GitHub 固定提交安装](../plugin-packages.md)。新包预审不导入模块；首次安装默认停用。基础服务集中进诊断入口。
+媒体预览通过鉴权请求取得 Blob。响应使用 `nosniff` 和限制性 CSP，浏览器生成对象 URL 后应及时撤销。ZIP 导入默认限制上传及解压预算各 64 MiB、清单 1 MiB、媒体条目 500 个、单个媒体 32 MiB，通用文件另有 20 MiB 上限；写入前核对格式、哈希和范围。
 
-1. **第 1 档（Schema 自动表单）**：仅导出 `schema`，支持 `string` / `textarea` / `string[]`（`secret: true` 仅遮罩界面且诊断包自动脱敏）、`number`（支持 `slider`）、`boolean`、`select`（支持 `labels`）、`model`（按端点分组下拉框 + 参数微调面板）。
-2. **第 2 档（卡片动作按钮）**：`registerAction` 注册单次触发按钮（如「清空缓存」调用 `ctx.storage.cache(name).clear()`）。
-3. **第 3 档（受限沙箱扩展页 + `KenshioBridge` + 命名空间 API）**：
-   - `ctx.webui.registerPage({ pluginName, title, group: 'extension', icon, tooltip, view | html | htmlFile })`：声明 `view` 时由宿主 SPA 直接渲染内置 React 视图；其余页面仍以受限沙箱 `<iframe sandbox="allow-scripts allow-forms allow-downloads" src="/ext/{pluginName}/_t/{pathToken}/">` 加载（不授予 `allow-same-origin` 与 `allow-modals`，附 `X-Frame-Options: SAMEORIGIN`、`CSP: frame-ancestors 'self'; object-src 'none'; base-uri 'self'`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`）。
-   - **自动注入 Bridge SDK（`window.KenshioBridge`）与亮暗主题**：`webui/ext-bridge.ts` 自动注入 `<html data-theme="light|dark">`、`/theme.css` 与 `/ext-bridge.js`，通过 `postMessage` 代发鉴权请求与 `subscribeSSE`/`unsubscribeSSE`。
-   - **两条硬约束**：① 不能直接 `fetch('/api/ext/...')`，必须走 `window.KenshioBridge`；② `confirm()`/`alert()` 静默失效，危险操作用「再点一次确认」的页内交互。
-   - **内置业务视图键**：`ExtPage.view` 只接受 `web/src/views/extensions/view-keys.ts` 白名单中的 `cron` / `knowledge-base` / `persona-center` / `qq-social` / `research` / `subagent` / `tts`。`/api/status` 返回 `view`，`App.tsx` 只按视图键装载 `BuiltinExtensionView`，不硬编码任何插件 ID；未声明 `view` 的第三方插件仍走第 3 档 iframe。
-   - **旧扩展页清场**：12 个免构建扩展页已全部下线，`plugins/ui/*.html` 与 `web/public/vendor/vue.global.prod.js` 不再存在。`webchat` / `session-rules` / `command-mgr` / `observability` / `mcp-skills` / `maintenance` 的吸收面分别位于一级聊天、配置中心、插件与能力、数据与日志、系统设置；`cron` / `knowledge-base` / `persona-center` / `qq-social` / `research` / `subagent` / `tts` 由上述 7 个 React 视图承接。
+WebChat 根据 `present_artifact` 的结构化 `deliverables` 展示产物。路径须核实真实位置，交稿上限 20 MiB；下载已交付附件不代表[整个工作区已授权](../changes/workspace-access.md)。`action-card` 的 `prompt` 和 `navigate` 必须经用户点击，导航只接受白名单工作台路径，不接受独立插件书签；非法卡片按普通代码块展示。
+
+[App.tsx](../../web/src/App.tsx)编排页面和扩展元数据；鉴权、实时日志、审批轮询和扩展 SSE 代理由独立的 Hook 管理。`401` 触发 `kenshio:unauthorized` 并清理会话和连接。扩展置顶和[主题偏好](../changes/studio-palettes.md)保存在当前浏览器，不改变服务端插件配置。主题入口为 `#system/appearance`，明暗色值由[配色定义](../../web/src/lib/palettes.ts)提供。
+
+### 12.2 插件界面扩展机制（`ctx.webui`）
+
+「插件 → 已安装」按实际扩展展示卡片，异常项与核心服务单列。[ZIP 和 GitHub 固定提交安装](../plugin-packages.md)先预审清单和静态表单，此时不导入模块，新安装默认停用。独立目录包可重装、换源和卸载，随仓源码仅可停用并按选项清理，核心服务不可卸载。见[清理范围](../changes/plugin-removal.md)。
+
+1. **Schema 表单**：插件导出 `schema`，可声明文本、数组、数值、布尔、选项和模型等字段。`secret: true` 用于脱敏，不表示凭据已加密存储。
+2. **卡片动作**：`registerAction` 注册单次动作，如清空插件自己的缓存。操作仍须在服务端核实权限。
+3. **独立页面**：`registerPage` 注册 `view`、`html` 或 `htmlFile`。内置 `view` 由宿主按[白名单](../../web/src/views/extensions/view-keys.ts)选择 React 视图，包括 `cron`、`knowledge-base`、`persona-center`、`qq-social`、`research`、`subagent`、`tts`、`workspace`。
+
+第三方 HTML 页通过 `/ext/{pluginName}/_t/{pathToken}/` 载入 iframe，仅授予 `allow-scripts allow-forms allow-downloads`，不授予 `allow-same-origin` 或 `allow-modals`。页面响应限制嵌套来源、对象加载与缓存。宿主注入主题和 `window.KenshioBridge`，通过 `postMessage` 代理鉴权请求及 SSE 订阅。扩展页不要直接调用 `/api/ext/...` 或依赖原生模态框；危险操作须在页内显式确认。详见[扩展页开发](../guide/plugin-webui.md)。iframe 隔离的是浏览器页面，不是服务器上的插件代码。
 
 ### 12.3 高危操作审批（`ctx.approval`）
 
-`ExplicitStateGraph` Node 5b 工具拦截链返回 `{ kind: 'ask' }` 或人格演化/高危演进操作请求审批时，统一调用 `ctx.approval.request()`：
+工具拦截链返回 `{ kind: 'ask' }` 或人格演化请求审批时，调用 [approval 服务](../../src/plugins/approval/index.ts)。
 
-- **结果闭合**：`allowed-once`（只授权这一次）| `rejected` | `cancelled` | `unavailable`；调用方仅对 `allowed-once` 放行，其余全部拦截（**fail-closed**）。
-- **三条通道**：① 应答者链 `registerAnswerer`；② 人工队列 `GET /api/approvals` + `POST /api/approvals/:id/decide`（仅在订阅过时等待人工）；③ 策略 `effectivePolicy(sessionId) === 'never'` 时确定性拒绝。
-- **审计与超时**：`approval/asked` 与 `approval/decided` 成对发出共用 `requestId`，拒绝原因随审计事件透传；超时默认 **60s**（上限 10 分钟）按 `cancelled` 结算，绝不放行。人工队列只在页面 15s 内有轮询或订阅时参与等待，看门狗过期后立即 fail-closed。
+- **结论**：只有 `allowed-once` 授权本次操作；`rejected`、`cancelled`、`unavailable` 均不得继续。
+- **响应者**：策略为 `never` 时拒绝。可使用 `registerAnswerer` 应答链，或由有活跃订阅的人工队列通过 `GET /api/approvals` 与 `POST /api/approvals/:id/decide` 处理。没有应答渠道时不默认放行。
+- **审计**：`approval/asked` 与 `approval/decided` 以 `requestId` 关联。超时或调用方取消不会获得授权。
 
----
+## 13. 开发验证
 
-## 13. 测试策略（vitest）与全量门禁
+本地与 CI 共用 [npm run check](../../scripts/check.mjs)：依次检查后端、WebUI 和文档站类型，运行 Vitest、功能清单、离线评估基线、结构覆盖、Lint、契约文档、API 接线和死接线校验，最后构建 WebUI。运行时安装的插件不由这些开发期检查提供安全保证。
 
-v2 仓库单测与 `specs/v2-manifest.json` 的 `verified` 验收条目绑定；具体文件与用例数由 `vitest` 报告实时统计：
+| 定向用例 | 覆盖要点 |
+| --- | --- |
+| `tests/ledger/` | 证据、更替与回滚，隐私墙和人格分区，四段工作记忆，召回与蒸馏 |
+| `tests/engine/` | 状态图、串行与取消、工具权限、投递与补账、主动调度、重演 |
+| `tests/runtime/`、`tests/adapters/` | 平台寻址、能力降级、附件与网络安全、媒体富化和清理 |
+| `tests/studio/` | 控制台路由、视图、筛选范围和批量操作 |
+| `tests/architecture-v2.test.ts`、`tests/boot-state-machine.test.ts` | 插件边界、普通模式冷启动、崩溃保护与安全模式 |
+| `tests/eval/v2-parity.test.ts`、`tests/plugin-contract-doc.test.ts` | 评估基线和 SDK 文档同步 |
 
-| 测试组 / 文件 | 覆盖要点 | 门禁级别 |
-| :--- | :--- | :--- |
-| `tests/ledger/*.test.ts` | `atoms`/`links`/`core_blocks`、事务外 `vec0` DDL + 中文预分词、`SUPERSEDES` 交集更替与零损耗回滚、`PrivacyWall` 群/私聊/30 天 TTL/退群即时收权/非法 `scopeKey` fail-closed、`WorkingMemoryAssembler` 4 段帧、5 路 `RecallService`、`Distiller` 日预算与退避 | **必过** |
-| `tests/engine/*.test.ts` | `ExplicitStateGraph` 8 节点拓扑与不可绕过 `SafetyGate`、`ActorScheduler` scope 串行与 `/stop`、`EffectDispatcher` `DeliveryReceipt.ok` 原子落库、4 常驻内置工具与权限链、0-token 斜杠旁路与 `/人格`、`Wake/Governance/Safety` 守卫、`DecorateEffects` 分段/合并转发、原生主动脉冲与 30 分钟反馈窗、`Replay/Fork` 零污染 | **必过** |
-| `tests/runtime/*.test.ts` & `tests/adapters/*.test.ts` | `PlatformManager` 双轨解耦与 OneBot↔Milky 热切换、能力降级、入站去重/SSRF/魔数白名单、`MediaVault` 0-token 富化缓存与回填、`ephemeral` 隐私与 GC、ZIP 压缩炸弹防护、`auth`/`approval` fail-closed | **必过** |
-| `tests/studio/*.test.ts` | `/api/cognitive/*` 与 `/api/media/*` 路由契约、上限钳制、流式上传、作用域精确媒体写操作、`check-api-wiring.mjs` 0 僵尸校验 | **必过** |
-| `tests/architecture-v2.test.ts` | `ISOL-01` / `ISOL-02` 业务插件源码隔离扫描（Cordis 直引、核心深引、`vec0` 事务边界）、`CLEAN-01` 非安全冷启全插件 `running` | **必过** |
-| `tests/boot-state-machine.test.ts` | 退出码 `0/42`、15s 启动窗防循环、安全模式与崩溃计数 | **必过** |
-| `tests/eval/v2-parity.test.ts` & `tests/plugin-contract-doc.test.ts` | 80 场景 / 273 检查 v2 评测全绿、契约文档同步、`check-test-coverage --strict` 覆盖全部核心模块 | **必过** |
+## 14. 集成验证
 
-**开发期交付门禁链（`npm run check` / `scripts/check.mjs`，本地与 CI 共用）**：
-后端、WebUI 与 `docs-site` 三端类型检查 → 全量 Vitest 单测 → `check-feature-manifest.mjs --all` → `eval-run.mjs` → `check-test-coverage.mjs --strict` → `check-lint-budget.mjs`（覆盖 `src`/`plugins`/`tests`/`web/src`）→ `gen-plugin-contract.mjs --check` → `check-api-wiring.mjs` → `check-dead-wiring.mjs` → WebUI 构建。
-**插件源码门禁**：类型检查与隔离扫描由开发期 `npm run check` 完成；生产 WebUI 安装的插件在宿主进程运行，预审不提供源码沙箱。
+[CI 工作流](../../.github/workflows/ci.yml)还包含两项独立的容器测试，不属于 `npm run check`：
 
----
+- **沙箱**：验证默认单容器执行器、独立边车鉴权，以及不同会话工作区之间的隔离。
+- **WebChat 记忆**：运行 [webchat-memory.mjs](../../scripts/smoke/webchat-memory.mjs)，用模拟端点、临时命名卷和真实应用验证蒸馏、证据、会话间隔离、配置脱敏及容器重建后的持久化。测试配置也须符合[模型存储格式](../subsystems/llm-router.md)。
 
-## 14. 开发路线：v2 交付基线（M1–M6 已完成）与后续演进
-
-| 阶段 | 交付内容 | 验收状态 |
-| :--- | :--- | :--- |
-| **M1 认知账本与双轨接入** | `CONTRACT_VERSION = 2`、`src/ledger/`（DAG、隐私墙、确定性 `SUPERSEDES`、SQLite `personas`）、`PlatformManager` | ✅ 12/12 `verified` |
-| **M2 4 段工作记忆与 MediaVault** | `WorkingMemoryAssembler`、5 路 `<30ms` 召回、云端 `Distiller`、`MediaVault`（合并原媒体/表情包/ASR + 0-token 富化回填 + ZIP 导入导出） | ✅ 8/8 `verified` |
-| **M3 显式状态图与原生主动** | `ExplicitStateGraph`（8 节点）、`ActorScheduler`、`EffectDispatcher`、4 常驻内置工具、0-token 斜杠旁路、3 道守卫、输出装饰、原生主动与 30m 反馈窗、`Replay/Fork` | ✅ 13/13 `verified` |
-| **M4 适配器、插件与硬隔离** | `adapter-onebot` / `ext-webchat` 接入 `PlatformManager`（含 OneBot↔Milky 同域热切换）、`ext-persona-evolve` 迁 SQLite、`ext-cron`/`ext-qq-actions` 正交适配、`ISOL-01`/`ISOL-02` 硬隔离 | ✅ 5/5 `verified` |
-| **M5 Studio 后端与前端工作台** | `/api/cognitive/*`（15 条）与 `/api/media/*`（11 条）、`CognitiveView`（Space/WorkingMemory/Flow 三视图）+ `MediaVaultView`、单 `vendor` chunk、`check-api-wiring.mjs`（0 僵尸） | ✅ 6/6 `verified` |
-| **M6 切换、清场与发版收口** | `src/kernel.ts` 24 步真切 v2、`pipeline-compat.ts`、`/人格` 迁入内核、清场 232 个 v1 源码/页面文件与 36 个旧测试、`src/eval/v2-runner.ts` 80 场景锁定基线、覆盖率扩至 147/147、真实数据沙盒验证 `300 nodes / 208 edges` 0 悬空边 | ✅ 3/3 `verified`（总计 **47/47**，封板 `v2.0.0`） |
-| **v2.1 后续演进** | 1. 基于生产 `WorkingMemoryLens` 一周真实 `cached_tokens` 与接话率统计微调预算与主动阈值；<br>2. 补齐真实 `adapter-milky`（`network='qq'` 无缝切换）；<br>3. 业务插件与扩展页视觉友好性打磨（`pipeline-compat` 兼容层已于 v2.1.11 物理删除，消费者全部迁至 `src/engine/pipeline.ts` 与 `ctx.platform`） | ⏳ 规划中 |
+产品计划单独维护在[路线图](../guide/roadmap.md)，不作为已支持能力的依据。
