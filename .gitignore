@@ -15,10 +15,10 @@ core-seed/
 dist/
 .env
 .env.*
-!.env.example
-!.env.full.example
-!.env.standard.example
-!.env.slim.example
+!/.env.example
+!/docker/env/.env.full.example
+!/docker/env/.env.standard.example
+!/docker/env/.env.slim.example
 *.pem
 *.key
 *.p12

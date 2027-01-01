@@ -1,5 +1,11 @@
 # Kenshio 更新日志
 
+## 未发布 · 仓库目录整理
+
+默认 `docker compose up -d --build --wait` 命令不变。仓库根目录仅保留默认部署文件，可选方案移到 `docker/compose/`，可选环境模板移到 `docker/env/`。使用 Slim、Standard 或 Full 的部署脚本请按[新路径](docs/container.md#选择部署方式)更新并指定 `--project-directory .`，不要移动已有数据或更换项目名。已发布的 v2.6.0 包继续使用包内说明。
+
+架构和扩展索引移入 `docs/`，贡献与安全说明移入 `.github/`。详见[目录与验证说明](docs/changes/repository-layout.md)。
+
 ## [2.6.0](https://github.com/wzken/kenshio/releases/tag/v2.6.0)
 
 ### 使用变化

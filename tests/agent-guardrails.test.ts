@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -101,5 +102,25 @@ describe('Executable Agent Guardrails (replaces prose rules from AGENTS.md)', ()
       if (count > allowed) regressions.push(`${filePath}: ${count} > existing limit ${allowed}`);
     }
     expect(regressions).toEqual([]);
+  });
+
+  it('GUARD-09: keeps optional deployments, reference docs and artifacts out of the root', () => {
+    const files = [
+      '.dockerignore', '.env.example', '.gitattributes', '.gitignore',
+      'AGENTS.md', 'CHANGELOG.md', 'LICENSE', 'README.md', 'README.en.md',
+      'Dockerfile', 'docker-compose.yml', 'boot.mjs', 'boot-state-machine.mjs',
+      'eslint.config.mjs', 'package.json', 'package-lock.json', 'tsconfig.json', 'vitest.config.ts',
+    ];
+    const dirs = new Set([
+      '.github', 'docker', 'docs', 'docs-site', 'eval', 'examples', 'models', 'plugins',
+      'scripts', 'specs', 'src', 'tests', 'web',
+    ]);
+    for (const file of files) expect(fs.lstatSync(path.join(REPO_ROOT, file)).isFile(), file).toBe(true);
+    // Source ZIPs have no index. In a checkout, let Git exclude private and generated files.
+    if (!fs.existsSync(path.join(REPO_ROOT, '.git'))) return;
+    const paths = execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard', '--directory', '--no-empty-directory'],
+      { cwd: REPO_ROOT, encoding: 'utf8' }).split('\0').filter(Boolean);
+    const unexpected = paths.filter(p => p.includes('/') ? !dirs.has(p.split('/')[0]) : !files.includes(p));
+    expect(unexpected, '请按 AGENTS.md 的目录约定收纳顶层文件').toEqual([]);
   });
 });

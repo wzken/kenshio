@@ -1,6 +1,6 @@
 # 记忆、多模态资产、沙箱与运维
 
-> [架构总览](../../ARCHITECTURE.md) · §8–§11。账本和检索策略见[隐私与召回](../subsystems/ledger-privacy-recall.md)，部署命令见[容器指南](../container.md)。
+> [架构总览](../ARCHITECTURE.md) · §8–§11。账本和检索策略见[隐私与召回](../subsystems/ledger-privacy-recall.md)，部署命令见[容器指南](../container.md)。
 
 ## 8. `CognitiveLedger`、`MediaVault` 与本地 Embedding
 

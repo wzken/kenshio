@@ -16,3 +16,9 @@
 - 修改核心调用链或用户可见契约前，先读对应 [`docs/subsystems/README.md`](./docs/subsystems/README.md) 卡片并沿源码核实；语义变更按 [`docs/templates/semantic-change-review.md`](./docs/templates/semantic-change-review.md) 记录前后行为、状态与验证证据。
 - 调用外部库或内部契约/SQL 表前，**先读真实 `.d.ts` 与 `src/ledger/schema.ts`**，禁止凭记忆猜签名或列名。
 - 每次交付必须跑通 `npm run check`。
+
+## 4. 目录约定
+
+- 根目录只放项目入口、默认部署与工程配置。新增顶层文件或目录需说明原因，并同步[目录检查](tests/agent-guardrails.test.ts)。不要为临时文件放宽检查。
+- 使用指南、架构和插件目录放 `docs/`，演示图片放 `docs/assets/`，贡献与安全说明放 `.github/`。可选部署方案放 `docker/compose/`，无密钥模板放 `docker/env/`。
+- 可复用工具放 `scripts/`，发布到 `dist/`，验证用临时文件放隔离目录，结束后清理。不要将下载包、测试记录、个人配置和数据备份放在源码根目录或提交到 Git。

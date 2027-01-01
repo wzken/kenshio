@@ -25,9 +25,11 @@
 
 确认实际挂载的 `data/`、`plugins/` 及需要写入的子目录，对容器内 `1000:1000` 可写。用户命名空间、SELinux 或 rootless 模式还需核实映射和访问策略。不要给整个项目开放写权限，也不要改用特权容器。见[部署检查](deploy-ai.md)。
 
-### Full 配置报 `missing networks: default`？
+### 可选 Compose 方案找不到文件，或者启动后数据目录对不上？
 
-先执行 `docker compose version` 核对实际实现。某些系统的 `docker` 命令会转给 Podman；`podman-compose` 1.6.0 解析 Full 方案时可能提示缺少隐式默认网络。请改用 Docker Engine 与 Docker Compose v2 验证配置，不要为绕开报错把沙箱接到公网。
+当前源码的可选方案放在 `docker/compose/`。从仓库根目录执行，例如 `docker compose --project-directory . -f docker/compose/docker-compose.standard.yml config --services`。不要切进子目录启动。默认单容器命令不变。使用旧发行包时请按包内的目录布局操作。
+
+如果原数据看起来消失了，先停止切换，核对之前的项目名、环境文件、绑定路径和命名卷；不要删除卷或重新初始化。用 `docker compose version` 确认是 Docker Compose v2。其他实现的路径和网络解析可能不同，不要为绕开错误把沙箱接到公网。见[选择部署方式](container.md#选择部署方式)。
 
 ## 模型与机器人
 

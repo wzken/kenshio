@@ -1,4 +1,5 @@
 # 与 docker-compose.yml 叠加，启用独立沙盒并要求令牌。
+# docker compose -f docker-compose.yml -f docker/compose/docker-compose.sidecar.yml up -d --build --wait
 services:
   bot:
     depends_on:
@@ -12,10 +13,15 @@ services:
       - sandbox_net
   sandbox:
     extends:
-      file: docker-compose.full.yml
+      file: docker/compose/docker-compose.full.yml
       service: sandbox
+    # Compose rebases inherited paths against the extended file's directory.
+    # Resolve the build context from the first -f (the project root) instead.
+    build:
+      context: ./docker/sandbox
 
 networks:
+  default: {}
   sandbox_net:
     driver: bridge
     internal: true

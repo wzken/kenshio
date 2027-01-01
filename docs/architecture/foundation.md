@@ -1,19 +1,25 @@
 # 架构底座：目录、权限与契约
 
-> [架构总览](../../ARCHITECTURE.md) · §2–§3。产品为 Kenshio v2，插件契约版本为 `CONTRACT_VERSION = 3`。
+> [架构总览](../ARCHITECTURE.md) · §2–§3。产品为 Kenshio v2，插件契约版本为 `CONTRACT_VERSION = 3`。
 
 ## 2. 仓库目录与权限边界
 
 ```text
 kenshio/
 ├── AGENTS.md                     # 运行时红线、插件隔离与交付门禁
-├── ARCHITECTURE.md               # 架构分册索引
-├── PLUGINS.md                    # 20 个现行扩展插件规格与索引
+├── .github/                      # CI 与社区协作
+│   ├── CONTRIBUTING.md           # 参与开发与验证
+│   └── SECURITY.md               # 安全报告与部署边界
+├── docs/                         # 用户指南、插件开发与架构文档
+│   ├── ARCHITECTURE.md           # 架构分册索引
+│   └── PLUGINS.md                # 20 个现行扩展插件规格与索引
 ├── boot.mjs                      # Layer 0 外层引导：拉起子进程、退出码 0/42、崩溃安全模式
 ├── boot-state-machine.mjs        # 纯函数状态机 decide(state, exit) → action（可单测）
 ├── docker-compose.yml            # bot（read_only + 有上限的 tmpfs）
-├── docker-compose.sidecar.yml    # 为默认部署启用 sandbox Sidecar（internal 网络）
 ├── Dockerfile                    # slim / full 多阶段镜像
+├── docker/compose/               # 可选部署方案和叠加配置
+│   └── docker-compose.sidecar.yml # 为默认部署启用 sandbox Sidecar（internal 网络）
+├── docker/env/                   # 可选部署方案的环境变量模板
 ├── docker/sandbox/               # Sidecar 协调器、非 root 执行进程与禁网策略
 ├── package.json / tsconfig.json / vitest.config.ts
 ├── specs/

@@ -34,12 +34,12 @@ Alternatively, run `npm ci --legacy-peer-deps`, `npm run build:ui`, then `npm st
 - **Memory:** Inspect a [memory graph](docs/assets/space-lens.png), check the source of a claim, correct it, or pause learning. WebChat does not write long-term memories by default. Enable **允许写入记忆** in the WebChat plugin and check that **读写与学习** is active under **记忆与媒体 → 记忆设置**. Memory mode changes take effect after a restart.
 - **Models:** Choose [primary and fallback models](docs/assets/models.png) for six tasks, configure embeddings separately, and review token usage, cache hits and traces.
 - **Tools:** Connect MCP services, schedule jobs, delegate tasks and retrieve files delivered in chat. Browsing a full workspace requires an explicit grant.
-- **Plugins:** The source tree ships with [20 extensions](PLUGINS.md). Do not install overlapping bundles. Separately installed packages support review, rollback, reinstall and removal. Plugins run in the host process; install trusted code only.
+- **Plugins:** The source tree ships with [20 extensions](docs/PLUGINS.md). Do not install overlapping bundles. Separately installed packages support review, rollback, reinstall and removal. Plugins run in the host process; install trusted code only.
 
 ## Before you deploy or upgrade
 
-The console serves plain HTTP. Use an SSH tunnel or an HTTPS reverse proxy for remote access. Self-hosting does not prevent configured models and tools from receiving data. See the [security policy](SECURITY.md).
+The console serves plain HTTP. Use an SSH tunnel or an HTTPS reverse proxy for remote access. Self-hosting does not prevent configured models and tools from receiving data. See the [security policy](.github/SECURITY.md).
 
 Back up more than the SQLite database: configuration, WebChat history, media, plugins and workspace files are separate. Default Compose uses a named volume for workspaces. **No legacy migration is provided.** Verify a copy before replacing an installation. Maintenance restores require an exact version match. The SDK contract number `3` is independent of the product version `2.6.0`.
 
-[Architecture](ARCHITECTURE.md) · [Plugin development](docs/guide/plugin-dev.md) · [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)
+[Architecture](docs/ARCHITECTURE.md) · [Plugin development](docs/guide/plugin-dev.md) · [Contributing](.github/CONTRIBUTING.md) · [MIT license](LICENSE)

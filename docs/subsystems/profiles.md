@@ -4,6 +4,8 @@
 
 Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运行时能力。Profile 条目声明实现插件、配置、服务断言和可选的热更新回调。插件 fiber 持有自身注册项和异步资源。
 
+[可选 Compose 方案改放子目录](../changes/repository-layout.md)只调整部署命令；宿主入口、装配顺序和容器内的配置、插件、工作区及守护状态路径不变。
+
 [原生宿主](../../src/host/context.ts)以一个应用级服务表和事件总线管理基础能力。`Context` 为调用者作用域，`Service` 的注册操作绑定调用者而非服务提供者。`ctx.fiber` 是本地 `PluginScope`；`PluginState` 为命名状态，不再读取外部运行时的数字枚举。依赖消失时先清理消费者，提供者恢复后重新激活等待中的实例；显式销毁的实例不会恢复。内部模块和发行包通过[原生 SDK](../../src/host/modules.ts)共用该机制。安装和回退见[目录插件包](../plugin-packages.md)。
 
 ## 主运行路径

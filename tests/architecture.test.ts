@@ -5,11 +5,8 @@ import { describe, expect, it } from 'vitest';
 import ts from 'typescript';
 
 /**
- * 架构一致性测试（ARCHITECTURE.md §2.1 / AGENTS.md §1.2 的机器化版本）。
- *
- * 这些约定此前只写在文档里，靠人工自觉维护，已经出现过偏离（例如 webui/index.ts
- * 超过软上限、PLUGINS.md 索引与代码不同步）。这里把可判定的部分固化为测试，
- * 让"结构漂移"在 CI 阶段就暴露。
+ * 检查 docs/architecture/foundation.md §2.1 的模块结构约定，
+ * 并核对 docs/PLUGINS.md 中的索引与实际扩展入口。
  */
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC_PLUGINS = path.join(REPO_ROOT, 'src', 'plugins');
@@ -17,7 +14,6 @@ const BUSINESS_PLUGINS = path.join(REPO_ROOT, 'plugins');
 
 /**
  * 服务型插件白名单：仅用于"声明 kind=service 必须显式登记"这一控制面约定。
- * 业务插件已无行数硬上限（历史归档里的 ≤180 行表述已作废）。
  */
 const SERVICE_PLUGIN_IDS = new Set<string>();
 
@@ -49,7 +45,7 @@ function listFiles(dir: string, ext: string): string[] {
 
 const rel = (file: string) => path.relative(REPO_ROOT, file).split(path.sep).join('/');
 
-describe('architecture conformance (ARCHITECTURE.md §2.1 / AGENTS.md §1.2)', () => {
+describe('architecture conformance (docs/architecture/foundation.md §2.1)', () => {
   it('keeps every core plugin barrel free of logic (re-export only)', () => {
     const violations: string[] = [];
     for (const file of fs.readdirSync(SRC_PLUGINS).filter((f) => f.endsWith('.ts'))) {
@@ -150,10 +146,10 @@ describe('architecture conformance (ARCHITECTURE.md §2.1 / AGENTS.md §1.2)', (
     expect(violations, violations.join('; ')).toEqual([]);
   });
 
-  it('keeps PLUGINS.md §0.1 implementation index in sync with plugins/ (both shapes)', () => {
+  it('keeps docs/PLUGINS.md in sync with plugins/ (both shapes)', () => {
     const documentedIds =
       fs
-        .readFileSync(path.join(REPO_ROOT, 'PLUGINS.md'), 'utf8')
+        .readFileSync(path.join(REPO_ROOT, 'docs', 'PLUGINS.md'), 'utf8')
         .match(/`plugins\/[a-z0-9-]+(?:\.ts|\/index\.ts|\/)`/g)
         ?.map((m) =>
           m
@@ -176,7 +172,7 @@ describe('architecture conformance (ARCHITECTURE.md §2.1 / AGENTS.md §1.2)', (
       .filter((v): v is string => v !== null);
     const missing = actual.filter((f) => !documentedSet.has(f));
     const phantom = [...documentedSet].filter((f) => !actual.includes(f));
-    expect(missing, `PLUGINS.md 索引缺少：${missing.join(', ')}`).toEqual([]);
-    expect(phantom, `PLUGINS.md 索引存在已不存在的插件：${phantom.join(', ')}`).toEqual([]);
+    expect(missing, `docs/PLUGINS.md 索引缺少：${missing.join(', ')}`).toEqual([]);
+    expect(phantom, `docs/PLUGINS.md 索引存在已不存在的插件：${phantom.join(', ')}`).toEqual([]);
   });
 });

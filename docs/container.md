@@ -31,19 +31,21 @@ docker compose logs bot
 | 方案 | 运行服务与上限 | 初始内容 | 配置与可选模板 |
 | --- | --- | --- | --- |
 | 默认 | `bot` 2g | `full` 镜像，预置向量权重、Python 图表和文档库、中文字体。可调构建参数 | [Compose](../docker-compose.yml) · [环境模板](../.env.example) |
-| Slim | `bot` 1g | `slim` 镜像，保留基础 Python / Bash，不预装向量权重和大型 Python 库 | [Compose](../docker-compose.slim.yml) · [环境模板](../.env.slim.example) |
-| Standard | `bot` 2g | 固定 `full` 目标与扩展 Python 库，使用内置沙箱 | [Compose](../docker-compose.standard.yml) · [环境模板](../.env.standard.example) |
-| Full | `bot` 2g + `sandbox` 512m | Standard 的镜像，另启动无公网出口的独立沙箱，需要共享令牌 | [Compose](../docker-compose.full.yml) · [环境模板](../.env.full.example) |
+| Slim | `bot` 1g | `slim` 镜像，保留基础 Python / Bash，不预装向量权重和大型 Python 库 | [Compose](../docker/compose/docker-compose.slim.yml) · [环境模板](../docker/env/.env.slim.example) |
+| Standard | `bot` 2g | 固定 `full` 目标与扩展 Python 库，使用内置沙箱 | [Compose](../docker/compose/docker-compose.standard.yml) · [环境模板](../docker/env/.env.standard.example) |
+| Full | `bot` 2g + `sandbox` 512m | Standard 的镜像，另启动无公网出口的独立沙箱，需要共享令牌 | [Compose](../docker/compose/docker-compose.full.yml) · [环境模板](../docker/env/.env.full.example) |
 
-要选专用方案，在首次启动时**只选一个**命令替代默认的 `up`，后续 `ps`、`logs`、`stop` 等都沿用相同的 `-f`、项目名和环境文件参数。
+在仓库根目录**只选一个**命令替代默认的 `up`。专用方案需使用 `--project-directory .`，使构建上下文、`.env`、绑定目录和默认项目名仍以仓库根目录为准。后续 `ps`、`logs`、`stop` 等沿用相同参数。若原部署指定了 `-p`、`--env-file`，保留原值。
 
 ```bash
-docker compose -f docker-compose.slim.yml up -d --build --wait
-docker compose -f docker-compose.standard.yml up -d --build --wait
-docker compose -f docker-compose.full.yml up -d --build --wait
+docker compose --project-directory . -f docker/compose/docker-compose.slim.yml up -d --build --wait
+docker compose --project-directory . -f docker/compose/docker-compose.standard.yml up -d --build --wait
+docker compose --project-directory . -f docker/compose/docker-compose.full.yml up -d --build --wait
 ```
 
-用 Full 前，在私有终端用 `openssl rand -hex 32` 生成独立令牌，按[模板](../.env.full.example)将 `KENSHIO_SANDBOX_TOKEN` 保存到权限为 `0600` 的 `.env` 或由密钥管理器注入。不要覆盖原有 `.env`，也不要提交任何真实密钥。若要保留默认 Compose 的构建参数并单独加沙箱，可在配置令牌后使用 `docker compose -f docker-compose.yml -f docker-compose.sidecar.yml up -d --build --wait`。
+用 Full 前，在私有终端用 `openssl rand -hex 32` 生成独立令牌，按[模板](../docker/env/.env.full.example)将 `KENSHIO_SANDBOX_TOKEN` 保存到仓库根目录权限为 `0600` 的 `.env` 或由密钥管理器注入。不要覆盖原有 `.env`，也不要提交任何真实密钥。若要保留默认 Compose 的构建参数并单独加沙箱，可在配置令牌后使用 `docker compose -f docker-compose.yml -f docker/compose/docker-compose.sidecar.yml up -d --build --wait`。默认文件必须排在第一位。
+
+**从原布局切换**：已发布的 v2.6.0 ZIP 仍使用原目录布局，请按包内说明操作。使用新检出时只更新启动脚本或服务单元中的文件路径和项目目录参数，先核对 `config --services`、项目名和各卷来源，再决定是否重建。不要把已有数据或插件移进 `docker/`。
 
 ### 向量权重与构建网络
 

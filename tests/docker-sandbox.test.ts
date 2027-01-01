@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 const bot = fs.readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8');
-const fullCompose = fs.readFileSync(new URL('../docker-compose.full.yml', import.meta.url), 'utf8');
-const sidecarCompose = fs.readFileSync(new URL('../docker-compose.sidecar.yml', import.meta.url), 'utf8');
+const fullCompose = fs.readFileSync(new URL('../docker/compose/docker-compose.full.yml', import.meta.url), 'utf8');
+const sidecarCompose = fs.readFileSync(new URL('../docker/compose/docker-compose.sidecar.yml', import.meta.url), 'utf8');
 const sandbox = fullCompose.slice(fullCompose.indexOf('\n  sandbox:'), fullCompose.indexOf('\nnetworks:'));
 const server = fs.readFileSync(new URL('../docker/sandbox/server.py', import.meta.url), 'utf8');
 const sidecarDockerfile = fs.readFileSync(new URL('../docker/sandbox/Dockerfile', import.meta.url), 'utf8');
@@ -26,7 +26,8 @@ describe('Docker sandbox isolation configuration', () => {
     expect(bot).toContain('KENSHIO_LOCAL_SANDBOX: ${KENSHIO_LOCAL_SANDBOX:-1}');
     expect(bot).toContain('KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-}');
     expect(bot).toContain('KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:-}');
-    expect(sidecarCompose).toMatch(/extends:\s+file: docker-compose.full.yml\s+service: sandbox/);
+    expect(sidecarCompose).toMatch(/extends:\s+file: docker\/compose\/docker-compose\.full\.yml\s+service: sandbox/);
+    expect(sidecarCompose).toContain('context: ./docker/sandbox');
     expect(sandbox).toMatch(/SANDBOX_TOKEN:\s*\$\{KENSHIO_SANDBOX_TOKEN:\?/);
     expect(server.indexOf('SANDBOX_TOKEN must be a non-empty ASCII bearer token without whitespace'))
       .toBeLessThan(server.indexOf('    server = SandboxServer('));
@@ -133,11 +134,11 @@ describe('Docker sandbox isolation configuration', () => {
   });
 
   it('ships dedicated Full, Standard, and Slim Docker compose presets with env templates and AI deploy guide', () => {
-    const standardCompose = fs.readFileSync(new URL('../docker-compose.standard.yml', import.meta.url), 'utf8');
-    const slimCompose = fs.readFileSync(new URL('../docker-compose.slim.yml', import.meta.url), 'utf8');
-    const fullEnv = fs.readFileSync(new URL('../.env.full.example', import.meta.url), 'utf8');
-    const standardEnv = fs.readFileSync(new URL('../.env.standard.example', import.meta.url), 'utf8');
-    const slimEnv = fs.readFileSync(new URL('../.env.slim.example', import.meta.url), 'utf8');
+    const standardCompose = fs.readFileSync(new URL('../docker/compose/docker-compose.standard.yml', import.meta.url), 'utf8');
+    const slimCompose = fs.readFileSync(new URL('../docker/compose/docker-compose.slim.yml', import.meta.url), 'utf8');
+    const fullEnv = fs.readFileSync(new URL('../docker/env/.env.full.example', import.meta.url), 'utf8');
+    const standardEnv = fs.readFileSync(new URL('../docker/env/.env.standard.example', import.meta.url), 'utf8');
+    const slimEnv = fs.readFileSync(new URL('../docker/env/.env.slim.example', import.meta.url), 'utf8');
     const deployAiDoc = fs.readFileSync(new URL('../docs/deploy-ai.md', import.meta.url), 'utf8');
 
     const fullBot = fullCompose.slice(0, fullCompose.indexOf('\n  sandbox:'));
@@ -151,7 +152,8 @@ describe('Docker sandbox isolation configuration', () => {
     expect(fullBot).toContain('KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-http://sandbox:8080}');
     expect(fullBot).toMatch(/KENSHIO_SANDBOX_TOKEN:\s*\$\{KENSHIO_SANDBOX_TOKEN:\?/);
     expect(fullBot).toMatch(/depends_on:\s+sandbox:\s+condition:\s*service_healthy/);
-    expect(fullBot).toContain('mem_limit: 2g');
+    expect(bot).toContain('mem_limit: 2g');
+    expect(fullBot).not.toContain('mem_limit:');
     expect(fullSandbox).not.toContain('profiles:');
     expect(fullSandbox).toMatch(/SANDBOX_TOKEN:\s*\$\{KENSHIO_SANDBOX_TOKEN:\?/);
     expect(fullCompose).toMatch(/^  sandbox_net:\s+driver: bridge\s+internal: true/m);
@@ -161,8 +163,7 @@ describe('Docker sandbox isolation configuration', () => {
     expect(standardCompose).toContain('INSTALL_SANDBOX_PY: "true"');
     expect(standardCompose).toContain('image: kenshio/bot:full');
     expect(standardCompose).toContain('KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}');
-    expect(standardCompose).toContain('KENSHIO_LOCAL_SANDBOX: ${KENSHIO_LOCAL_SANDBOX:-1}');
-    expect(standardCompose).toContain('mem_limit: 2g');
+    expect(standardCompose).not.toMatch(/KENSHIO_LOCAL_SANDBOX:|mem_limit:/);
     expect(standardCompose).not.toMatch(/^\s+sandbox:/m);
     expect(standardCompose).not.toContain('sandbox_net');
 
@@ -175,18 +176,16 @@ describe('Docker sandbox isolation configuration', () => {
     expect(slimCompose).not.toContain('/app/models/bge-m3-q8');
     expect(slimCompose).not.toMatch(/^\s+sandbox:/m);
 
-    // All three presets keep strict non-root read-only hardening and shared volumes for lossless switching
-    for (const botSection of [bot, fullBot, standardCompose, slimCompose]) {
-      expect(botSection).toContain('user: "1000:1000"');
-      expect(botSection).toContain('read_only: true');
-      expect(botSection).toContain('no-new-privileges:true');
-      expect(botSection).not.toMatch(/privileged:\s*true|cap_add:|seccomp[=:]/);
-      expect(botSection).toContain('./data:/app/data');
-      expect(botSection).toContain('./plugins:/app/plugins');
-      expect(botSection).toContain('kenshio-core:/app/core');
-      expect(botSection).toContain('kenshio-workspaces:/app/data/workspaces');
-      expect(botSection).toContain('"${KENSHIO_WEBUI_BIND_IP:-127.0.0.1}:${KENSHIO_HOST_PORT:-5340}:5340"');
-      expect(botSection).toContain('"${KENSHIO_ONEBOT_BIND_IP:-127.0.0.1}:${KENSHIO_ONEBOT_PORT:-6199}:6199"');
+    // Shared settings must be inherited. CI also checks the fully rendered Compose model.
+    expect(bot).toContain('"${KENSHIO_WEBUI_BIND_IP:-127.0.0.1}:${KENSHIO_HOST_PORT:-5340}:5340"');
+    expect(bot).toContain('"${KENSHIO_ONEBOT_BIND_IP:-127.0.0.1}:${KENSHIO_ONEBOT_PORT:-6199}:6199"');
+    for (const botSection of [fullBot, standardCompose, slimCompose]) {
+      expect(botSection).toMatch(/extends:\s+file: docker-compose\.yml\s+service: bot/);
+      expect(botSection).not.toMatch(/^    (?:user|read_only|security_opt|privileged|cap_add|volumes|ports):/m);
+    }
+    for (const [name, template] of [['full', fullEnv], ['standard', standardEnv], ['slim', slimEnv]]) {
+      expect(template).toContain(`cp docker/env/.env.${name}.example .env`);
+      expect(template).toContain(`docker compose --project-directory . -f docker/compose/docker-compose.${name}.yml`);
     }
 
     // Env templates & AI deploy runbook stay aligned

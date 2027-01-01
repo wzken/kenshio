@@ -27,14 +27,16 @@ df -h .
 | 需求 | 配置文件 | 注意事项 |
 | --- | --- | --- |
 | 默认单容器，允许调整构建选项 | `docker-compose.yml` | 默认包含向量权重，首次部署无需 `.env` |
-| 轻量单容器 | `docker-compose.slim.yml` | 需要向量时配置外部服务，或允许首次使用时下载本地模型 |
-| 固定预装权重和图表库 | `docker-compose.standard.yml` | 单容器，验证内置执行器 |
-| 独立沙箱 | `docker-compose.full.yml` | 配置非空 `KENSHIO_SANDBOX_TOKEN`，等待两个服务健康 |
+| 轻量单容器 | `docker/compose/docker-compose.slim.yml` | 需要向量时配置外部服务，或允许首次使用时下载本地模型 |
+| 固定预装权重和图表库 | `docker/compose/docker-compose.standard.yml` | 单容器，验证内置执行器 |
+| 独立沙箱 | `docker/compose/docker-compose.full.yml` | 配置非空 `KENSHIO_SANDBOX_TOKEN`，等待两个服务健康 |
 
 以下默认选单容器；执行前按实际情况修改数组，后续命令都使用同一数组。授权管理员在私有环境中提供需要的变量，避免 shell 的导出值意外覆盖 `.env`。Full 首装可由管理员私下用 `openssl rand -hex 32` 生成令牌。不要把生成值带进命令参数、工单或版本库。
 
 ```bash
 dc=(docker compose -f docker-compose.yml)
+# 专用方案改用下面这类写法，从仓库根目录运行，保留原有项目名与环境文件参数：
+# dc=(docker compose --project-directory . -f docker/compose/docker-compose.standard.yml)
 "${dc[@]}" config --quiet
 "${dc[@]}" config --services
 "${dc[@]}" ps -a

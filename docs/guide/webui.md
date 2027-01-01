@@ -16,7 +16,7 @@ npm start
 
 ## 首次登录
 
-1. 若没有配置启动密码，也没有已保存的密码，在首次启动日志中找 `Initial admin password generated`。使用 Standard 部署时可执行 `docker compose -f docker-compose.standard.yml logs bot`。不要公开这段日志。
+1. 若没有配置启动密码，也没有已保存的密码，在首次启动日志中找 `Initial admin password generated`。使用 Standard 部署时可在仓库根目录执行 `docker compose --project-directory . -f docker/compose/docker-compose.standard.yml logs bot`。不要公开这段日志。
 2. 登录后在「系统设置 → 常规与网络」修改控制台管理员密码。它用于登录网页，不授予 QQ 或 Telegram 用户管理权限。
 3. 在「模型提供商」[添加并测试聊天模型](./providers.md)。打开「聊天」，发一条不含敏感内容的测试消息。模型测试和实际对话都可能消耗额度。
 4. 需要接入外部账号时，打开「机器人」，选择 [QQ · OneBot v11](./platform-qq.md) 或 [Telegram](./platform-telegram.md)。以页面显示的实际连接状态为准。
@@ -27,7 +27,7 @@ npm start
 
 1. 先保存其他编辑中的内容。在「系统设置 → 常规与网络」找到「修改控制台管理员密码」，填两遍新密码并保存。已有登录会话将失效。
 2. 如果 Compose、服务配置或密钥管理器提供了 `KENSHIO_WEBUI_PASSWORD`，同步改成新密码，或移除该变量以采用网页保存的密码。
-3. 若改过启动环境，重启服务。使用 Compose 时需按实际配置重建容器，例如 `docker compose -f docker-compose.standard.yml up -d --force-recreate bot`。在新浏览器会话中验证新密码可用、旧密码已失效。
+3. 若改过启动环境，重启服务。使用 Compose 时需按实际配置重建容器，例如 `docker compose --project-directory . -f docker/compose/docker-compose.standard.yml up -d --force-recreate bot`。在新浏览器会话中验证新密码可用、旧密码已失效。
 
 ### 两步验证与恢复码
 

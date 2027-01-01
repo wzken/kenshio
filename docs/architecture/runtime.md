@@ -1,6 +1,6 @@
 # 运行时：显式状态图、隐私墙、端点与工作记忆
 
-> [架构总览](../../ARCHITECTURE.md) · §4–§7。回合行为与定向测试入口见[回合编排](../subsystems/runtime-turns.md)。
+> [架构总览](../ARCHITECTURE.md) · §4–§7。回合行为与定向测试入口见[回合编排](../subsystems/runtime-turns.md)。
 
 ## 4. 显式状态图引擎与插件执行（`src/engine/`）
 

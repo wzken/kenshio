@@ -1,0 +1,31 @@
+# Kenshio Standard 中位版 Docker 部署配置（单容器全功能，无独立 Docker Sidecar 沙盒）
+#
+# 包含能力：
+#   - 镜像内置 Xenova/bge-m3 q8 本地向量模型（/app/models/bge-m3-q8，约 570 MB）
+#   - 预装内置沙箱 Python 数据/图表/文档解析库（matplotlib/pandas/openpyxl/pypdf/python-docx/EbookLib）与中文字体
+#   - 默认启用内置 Linux Landlock + seccomp 单容器沙箱（要求 Linux 内核 >= 5.13 与 Docker >= 23）
+#   - 不包含独立 Docker Sidecar 沙盒容器（仅启动单个 bot 容器，无需配置 KENSHIO_SANDBOX_TOKEN）
+#
+# 首次部署（Linux，仓库根目录，保留 --project-directory . 以复用根目录挂载和项目名）：
+#   test -e .env || cp docker/env/.env.standard.example .env
+#   mkdir -p data plugins && sudo chown 1000:1000 data plugins
+#   docker compose --project-directory . -f docker/compose/docker-compose.standard.yml up -d --build --wait
+#
+# 完整 AI 自动化部署指引见 docs/deploy-ai.md
+
+services:
+  bot:
+    extends:
+      file: docker-compose.yml
+      service: bot
+    build:
+      target: full
+      args:
+        INSTALL_SANDBOX_PY: "true"
+    image: kenshio/bot:full
+    environment:
+      KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}
+
+volumes:
+  kenshio-core:
+  kenshio-workspaces:

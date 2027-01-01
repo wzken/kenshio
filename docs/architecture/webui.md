@@ -1,6 +1,6 @@
 # Studio 控制台、扩展与验证
 
-> [架构总览](../../ARCHITECTURE.md) · §12–§14。首次登录、接入平台和配置模型见[控制台指南](../guide/webui.md)。
+> [架构总览](../ARCHITECTURE.md) · §12–§14。首次登录、接入平台和配置模型见[控制台指南](../guide/webui.md)。
 
 ## 12. Studio 工作台与扩展控制页
 

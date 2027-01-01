@@ -67,8 +67,8 @@ describe('CLEAN-03 v2 覆盖门禁与架构文档', () => {
     const contracts = fs.readFileSync(path.join(REPO_ROOT, 'src', 'contracts.ts'), 'utf8');
     expect(contracts).toContain('export const CONTRACT_VERSION = 3');
     expect(fs.existsSync(DOC), '缺少 docs/PLUGIN-CONTRACT.md').toBe(true);
-    const arch = path.join(REPO_ROOT, 'ARCHITECTURE.md');
-    expect(fs.existsSync(arch), '缺少 ARCHITECTURE.md').toBe(true);
+    const arch = path.join(REPO_ROOT, 'docs', 'ARCHITECTURE.md');
+    expect(fs.existsSync(arch), '缺少 docs/ARCHITECTURE.md').toBe(true);
     const archDoc = fs.readFileSync(arch, 'utf8');
     for (const token of ['src/ledger', 'src/engine', 'src/runtime', 'src/studio', 'src/eval']) {
       expect(archDoc, `架构总览未描述 ${token}`).toContain(token);

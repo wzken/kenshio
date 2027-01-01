@@ -4,64 +4,33 @@
 #   - 镜像内置 Xenova/bge-m3 q8 本地向量模型（/app/models/bge-m3-q8，约 570 MB）
 #   - 预装 Python 数据/图表/文档解析库与中文字体
 #   - 默认同时拉起独立无公网 Sidecar 沙盒容器（sandbox），跨容器 UID/ACL + seccomp 强隔离
-#   - 如只需单容器全功能（保留 bge-m3 与内置单容器沙盒、不要独立 Docker 沙盒），请改用 docker-compose.standard.yml
+#   - 单容器全功能请改用 docker/compose/docker-compose.standard.yml
 #
-# 快速启动（Linux）：
-#   cp .env.full.example .env
+# 首次部署（Linux，仓库根目录，保留 --project-directory . 以复用根目录挂载和项目名）：
+#   test -e .env || cp docker/env/.env.full.example .env
 #   # 在 .env 中填入随机 KENSHIO_SANDBOX_TOKEN（可用 openssl rand -hex 32 生成）
-#   mkdir -p data plugins && sudo chown -R 1000:1000 data plugins
-#   DOCKER_BUILDKIT=1 docker compose -f docker-compose.full.yml up -d --build
+#   mkdir -p data plugins && sudo chown 1000:1000 data plugins
+#   docker compose --project-directory . -f docker/compose/docker-compose.full.yml up -d --build --wait
 #
 # 完整 AI 自动化部署指引见 docs/deploy-ai.md
 
 services:
   bot:
+    extends:
+      file: docker-compose.yml
+      service: bot
     build:
-      context: .
       target: full
       args:
-        APT_MIRROR: ${APT_MIRROR:-}
-        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
-        KENSHIO_MODEL_MIRROR: ${KENSHIO_MODEL_MIRROR:-https://huggingface.co}
         INSTALL_SANDBOX_PY: "true"
-        PIP_INDEX_URL: ${PIP_INDEX_URL:-}
     image: kenshio/bot:full
-    init: true
-    read_only: true
-    user: "1000:1000"
-    security_opt:
-      - no-new-privileges:true
     depends_on:
       sandbox:
         condition: service_healthy
-    restart: on-failure               # 退出码 0 视为正常关机，不再拉起
-    stop_grace_period: 20s
-    mem_limit: 2g
     environment:
-      KENSHIO_WEBUI_PASSWORD: ${KENSHIO_WEBUI_PASSWORD:-}
-      KENSHIO_WEBUI_HOST: ${KENSHIO_WEBUI_HOST:-0.0.0.0}
-      KENSHIO_WEBUI_PORT: ${KENSHIO_WEBUI_PORT:-}
-      KENSHIO_WEBUI_TRUSTED_HOSTS: ${KENSHIO_WEBUI_TRUSTED_HOSTS:-}
-      KENSHIO_BOOT_STATE_PATH: ${KENSHIO_BOOT_STATE_PATH:-/app/core/.boot-state.json}
-      KENSHIO_SAFE_MODE: ${KENSHIO_SAFE_MODE:-}
       KENSHIO_BGE_M3_DIR: ${KENSHIO_BGE_M3_DIR:-/app/models/bge-m3-q8}
-      KENSHIO_LOCAL_SANDBOX: ${KENSHIO_LOCAL_SANDBOX:-1}
       KENSHIO_SANDBOX_URL: ${KENSHIO_SANDBOX_URL:-http://sandbox:8080}
       KENSHIO_SANDBOX_TOKEN: ${KENSHIO_SANDBOX_TOKEN:?请在 .env 中配置 KENSHIO_SANDBOX_TOKEN（可用 openssl rand -hex 32 生成）}
-    volumes:
-      - type: tmpfs
-        target: /tmp
-        tmpfs:
-          size: 268435456
-          mode: 01777
-      - ./data:/app/data
-      - kenshio-workspaces:/app/data/workspaces
-      - ./plugins:/app/plugins
-      - kenshio-core:/app/core
-    ports:
-      - "${KENSHIO_WEBUI_BIND_IP:-127.0.0.1}:${KENSHIO_HOST_PORT:-5340}:5340"
-      # OneBot 反向 WebSocket 默认路径 /onebot/v11/ws。
-      - "${KENSHIO_ONEBOT_BIND_IP:-127.0.0.1}:${KENSHIO_ONEBOT_PORT:-6199}:6199"
     networks:
       - default
       # 与 sandbox 共享的隔离内网：只用于 http://sandbox:8080，不提供公网出口。
@@ -110,6 +79,7 @@ services:
     stop_grace_period: 10s
 
 networks:
+  default: {}
   # internal: true = 无公网出口；sandbox 容器无法访问宿主/公网/NapCat。
   sandbox_net:
     driver: bridge

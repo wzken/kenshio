@@ -103,4 +103,4 @@ export function apply(ctx: Context): void {
 - [配置表单、存储与日志](./plugin-config-storage.md)
 - [调用 AI、认知账本与任务](./plugin-ai-jobs.md)
 - [WebUI 路由与扩展页](./plugin-webui.md)
-- [插件契约速查](../PLUGIN-CONTRACT.md) · [随仓扩展源码索引](../../PLUGINS.md)
+- [插件契约速查](../PLUGIN-CONTRACT.md) · [随仓扩展源码索引](../PLUGINS.md)

@@ -8,6 +8,8 @@ docs
 tests
 .git
 .gitignore
+**/.env
+**/.env.*
 *.log
 npm-debug.log*
 .npm-cache

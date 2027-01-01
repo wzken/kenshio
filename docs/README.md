@@ -1,6 +1,6 @@
 # Kenshio 文档
 
-[项目首页](../README.md) · [English](../README.en.md) · [本版变化](../CHANGELOG.md) · [常见问题](FAQ.md) · [安全报告](../SECURITY.md)
+[项目首页](../README.md) · [English](../README.en.md) · [本版变化](../CHANGELOG.md) · [常见问题](FAQ.md) · [安全报告](../.github/SECURITY.md)
 
 第一次使用？先在浏览器中完成一次对话，确认模型和网络可用，再接外部平台。只用 WebChat 不需要申请机器人账号。
 
@@ -14,7 +14,7 @@
 | 接入机器人 | [QQ / OneBot v11](guide/platform-qq.md) · [Telegram](guide/platform-telegram.md) · [QQ 能力检测](changes/qq-detection.md) |
 | 理解或调整助手的记忆 | [记忆与媒体六个页面](changes/memory-workspace.md) · [来源与更替](changes/memory-workbench.md) |
 | 管理交付文件、工具和任务 | [工作区授权](changes/workspace-access.md) · [MCP](changes/mcp-first.md) · [子代理](subsystems/subagents.md) · [定时任务](subsystems/cron.md) |
-| 安装、更新或删除插件 | [随仓扩展目录](../PLUGINS.md) · [独立插件包](plugin-packages.md) · [卸载清理范围](changes/plugin-removal.md) |
+| 安装、更新或删除插件 | [随仓扩展目录](PLUGINS.md) · [独立插件包](plugin-packages.md) · [卸载清理范围](changes/plugin-removal.md) |
 | 查看用量或调整外观 | [缓存与用量统计](changes/cache-stats.md) · [主题](changes/studio-palettes.md) |
 
 ## 插件作者
@@ -30,9 +30,9 @@
 ## 部署与维护
 
 - **升级或恢复**：[部署操作清单](deploy-ai.md) · [备份与更换部署](container.md#备份与更换部署) · [当前格式](changes/strict-2.4.md) · [同版本恢复](changes/strict-ops.md)。历史变更记录不作为当前迁移教程。
-- **理解系统**：[总览和流程图](../ARCHITECTURE.md) · [三阶段装配](subsystems/profiles.md) · [子系统卡片](subsystems/README.md) · [OneBot 能力表](ONEBOT_COVERAGE.md) · [向量权重](../models/README.md)。
+- **理解系统**：[总览和流程图](ARCHITECTURE.md) · [三阶段装配](subsystems/profiles.md) · [子系统卡片](subsystems/README.md) · [OneBot 能力表](ONEBOT_COVERAGE.md) · [向量权重](../models/README.md)。
 - **深入实现**：[基础设施](architecture/foundation.md) · [运行时](architecture/runtime.md) · [记忆与运维](architecture/memory-ops.md) · [控制台](architecture/webui.md) · [多租户边界](architecture/TENANT-SEAMS.md)。
-- **验证改动**：[贡献指南](../CONTRIBUTING.md) · [工程约束](../AGENTS.md) · [评估体系](architecture/EVAL-SYSTEM.md) · [语料与基线](../eval/README.md) · [语义变更模板](templates/semantic-change-review.md)。
+- **验证改动**：[贡献指南](../.github/CONTRIBUTING.md) · [工程约束](../AGENTS.md) · [评估体系](architecture/EVAL-SYSTEM.md) · [语料与基线](../eval/README.md) · [语义变更模板](templates/semantic-change-review.md)。
 
 ## 本地阅读
 
