@@ -55,6 +55,12 @@ export interface PersonaResolver {
   resolve(input: PersonaResolveInput): string;
 }
 
+/** Same binding order for the read-only wake check and the actual turn. */
+export function boundOrDefaultPersona(personas: PersonaStore, scopeKey: ScopeKey): PersonaRecord | undefined {
+  return personas.personaForSession(scopeKey) ?? personas.personaForSession(`bot:${scopeKey.split(':')[0]}`)
+    ?? personas.getDefault() ?? personas.get(DEFAULT_PERSONA_ID) ?? personas.list()[0];
+}
+
 export function createPersonaResolver(options: PersonaResolverOptions): PersonaResolver {
   const { personas } = options;
 
@@ -64,11 +70,7 @@ export function createPersonaResolver(options: PersonaResolverOptions): PersonaR
         const preferred = personas.get(preferredId);
         if (preferred) return preferred.id;
       }
-      const network = scopeKey.split(':')[0];
-      const bound = personas.personaForSession(String(scopeKey))
-        ?? personas.personaForSession(`bot:${network}`);
-      if (bound) return bound.id;
-      const fallback = personas.getDefault() ?? personas.get(DEFAULT_PERSONA_ID) ?? personas.list()[0];
+      const fallback = boundOrDefaultPersona(personas, scopeKey);
       if (fallback) return fallback.id;
       const created = personas.create({
         id: options.defaultPersonaId ?? DEFAULT_PERSONA_ID,

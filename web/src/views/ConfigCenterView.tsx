@@ -866,6 +866,7 @@ export function ConfigCenterView({
     const fieldsForm = uiSchema && !plugin.configHidden && Object.keys(uiSchema.fields).length > 0 && (
       <SchemaForm
         schema={uiSchema}
+        moduleId={mod.id}
         value={draft}
         invalidJsonDrafts={invalidJson[mod.id] ?? {}}
         onInvalidJson={(invalid, fields) => {

@@ -16,6 +16,7 @@ import {
   BUILTIN_TOOL_NAMES,
   createBuiltinToolRegistry,
   pickWeighted,
+  turnMemePermitted,
 } from '../../src/engine/builtin-tools.ts';
 import { createPersonaStore } from '../../src/ledger/personas.ts';
 import { createPrivacyWall } from '../../src/ledger/privacy.ts';
@@ -400,8 +401,9 @@ function fakeMediaVault(find: (query: MediaMemeQuery) => MediaAsset[]) {
     // `send_meme` 现在优先走混合语义检索；测试桩复用同一份命中逻辑即可。
     async searchMemesHybrid(query: MediaMemeQuery): Promise<MediaAsset[]> {
       queries.push(query);
-      return find(query);
+      return find(query).map(row => ({ ...row, scopeKey: query.scopeKey }));
     },
+    canSendAsMeme: vi.fn(() => true),
     touch(sha256: string): void {
       touched.push(sha256);
     },
@@ -511,6 +513,23 @@ describe('ENGINE-04 send_meme 检索与节流', () => {
     const result = await registry.execute('send_meme', { mood: '开心' }, memeCall('qq:group:904'));
     expect(result.ok).toBe(false);
     expect(result.reason).toContain('文字');
+  });
+
+  it('rechecks the selected asset only in its original scope after hybrid lookup and before delivery', async () => {
+    const candidate = memeAsset('b');
+    const { media, registry, touched } = openWithMedias(() => [candidate]);
+    const allow = vi.mocked(media.canSendAsMeme);
+    allow.mockReturnValueOnce(false);
+    const context = memeCall('qq:group:915');
+    expect((await registry.execute('send_meme', { mood: '开心' }, context)).ok).toBe(false);
+    expect(touched).toHaveLength(0);
+    expect((await registry.execute('send_meme', { mood: '开心' }, context)).ok).toBe(true);
+    expect(turnMemePermitted(context.event!, media)).toBe(true);
+    expect(allow).toHaveBeenLastCalledWith(candidate.sha256, expect.objectContaining({ scopeKey: 'qq:group:915' }), 'qq:group:915');
+    expect(turnMemePermitted(context.event!, undefined)).toBe(false);
+    allow.mockImplementation(() => { throw new Error('policy unavailable'); });
+    expect(turnMemePermitted(context.event!, media)).toBe(false);
+    expect(turnMemePermitted(event(), media)).toBe(true);
   });
 
   it('ENGINE-04: pickWeighted 按 1/(rank+1) 权重确定性取样', () => {

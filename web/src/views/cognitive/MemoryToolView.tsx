@@ -61,7 +61,7 @@ export function MemoryToolView(props: ToolProps) {
   if (tool === 'connection') return <ConnectionPanel {...shared} onCare={() => navigate('care')} />;
   if (tool === 'care') return <CarePanel scopeKey={scopeKey} writable={writable} proactiveAvailable={props.proactiveAvailable}
     onConnection={() => navigate('connection')} onProactive={() => navigate('proactive')} />;
-  if (tool === 'proactive') return <ProactiveSettings scopeKey={scopeKey} />;
+  if (tool === 'proactive') return <ProactiveSettings scopeKey={scopeKey} learningEnabled={writable} />;
   if (tool === 'quality') return <MemoryQuality scopeKey={scopeKey} writable={writable} />;
   if (tool === 'retention') return <RetentionPanel {...shared} onRefresh={props.onRefresh} initialSeq={props.initialSeq} />;
   return <RecallLab {...shared} onRetention={props.onRetention} />;

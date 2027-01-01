@@ -37,6 +37,7 @@ import { ensureVectorIndex } from '../../src/ledger/indexes.ts';
 import { startEmbeddingBackfill, type EmbeddingBackfill } from '../../src/ledger/embedding-backfill.ts';
 import { createPlatformManager } from '../../src/runtime/platform-manager.ts';
 import { createMediaVault } from '../../src/runtime/media-vault.ts';
+import { installMemeSharing } from '../../src/runtime/meme-sharing.ts';
 import { createAsrEnricher, createInboundEnricher } from '../../src/runtime/media-ingest.ts';
 import { createExplicitStateGraph } from '../../src/engine/graph.ts';
 import { createActorScheduler } from '../../src/engine/actor.ts';
@@ -346,6 +347,7 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   ctx.provide('cognitive', cognitive);
   ctx.provide('sessionAccess', cognitive);
   installLongTermProvider(ctx, db, 'full');
+  installMemeSharing(ctx.storage);
   const media = createMediaVault({ db, dataDir, privacy: cognitive.privacy });
   ctx.provide('media', media);
   if (options.visionEnricher) {
@@ -422,7 +424,7 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   }) as unknown as typeof fetch);
 
   const runner = createTurnRunner({
-    ctx, db, graph, actor, effects, platform,
+    ctx, db, graph, actor, effects, platform, media,
     pipeline: ctx.pipeline,
     governance: ctx.governance,
     llm: llm.service,

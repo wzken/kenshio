@@ -542,6 +542,8 @@ export interface CurrentStimulus {
   messageId?: string;
   senderId?: string;
   senderName?: string;
+  /** Platform group id, never the internal scope or a per-sender suffix. */
+  groupId?: string;
   groupName?: string;
   atomId?: string;
   seq?: number;
@@ -569,6 +571,14 @@ export interface WorkingMemoryInput {
   observeLimit?: number;
   /** Segment 2 字符预算（含标题/格式），默认私聊 8000、群聊 6000。 */
   recentCharBudget?: number;
+  /** 仅在当前群的已授权近期窗内收窄。消息号不是授权，也不据此扩大检索。 */
+  recentFocus?: {
+    threadId?: string;
+    requester?: string;
+    replyTo?: string;
+    relatedIds?: readonly string[];
+    groupReview?: boolean;
+  };
   /** 低频 core_blocks 条数上限，默认 4。 */
   coreBlockLimit?: number;
   /** 目标模型原生支持 tools 时，S1 不重复序列化工具 parameters（默认 true）。 */

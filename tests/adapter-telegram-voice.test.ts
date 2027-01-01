@@ -67,6 +67,25 @@ it('uses reviewed text only after an explicit audio rejection and leaves uncerta
   expect(unknown.sends.map((item) => item.method)).toEqual(['sendVoice']);
 });
 
+it('checks the live group grant rather than just a global blob path before sending a Telegram photo', async () => {
+  const { h, sends } = await setup('mp3', 'auto');
+  const origin = 'qq:group:100';
+  const target = 'telegram:group:-500';
+  const { sha256 } = await h.media.put({ scopeKey: origin, visibility: 'group_shared', ext: 'png', mime: 'image/png',
+    data: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/6X+q0sAAAAASUVORK5CYII=', 'base64') });
+  h.media.registerEnricher('vision', async () => ({ caption: '猫咪笑哭', isMeme: true, memeConfidence: 0.99 }));
+  await h.media.enrich({ sha256, scopeKey: origin, kind: 'vision' });
+  const content = { images: [h.media.blobPath(sha256, 'png')] };
+  const send = (destination: ScopeKey) => h.platform.deliver({ scopeKey: destination, content });
+  expect((await send(target)).ok).toBe(false);
+  h.media.changeSharing(sha256, origin, 'publish', h.media.sharing(sha256, origin)!.version);
+  expect((await send(scopeKey)).ok).toBe(false);
+  expect((await send(target)).ok).toBe(true);
+  h.media.changeSharing(sha256, origin, 'withdraw', h.media.sharing(sha256, origin)!.version);
+  expect((await send(target)).ok).toBe(false);
+  expect(sends.map(item => item.method)).toEqual(['sendAudio', 'sendPhoto']);
+});
+
 it('blocks cross-chat, unscoped, linked, oversized, mislabeled and workspace audio but still sends scoped images', async () => {
   const { h, sends, dataDir, file } = await setup('mp3', 'auto');
   const workspace = workspaceDirOf(dataDir, scopeKey);

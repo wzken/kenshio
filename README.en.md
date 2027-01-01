@@ -8,6 +8,8 @@
 
 **Kenshio** works in a browser on its own, or with multiple QQ (OneBot v11) and Telegram accounts. Bring a chat model and run the assistant on one machine. It stores memories in SQLite and does not need a separate database or vector service. The interface and detailed guides are primarily in Chinese.
 
+[Preview a persona in a simulated group conversation](docs/changes/social-p15.md) before choosing an interaction style for a specific group. Preview runs locally in the browser, without sending messages, calling a model or granting permissions.
+
 ![WebChat with fictional demo data](docs/assets/webchat.png)
 
 ## Start with Docker Compose

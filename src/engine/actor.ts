@@ -18,6 +18,7 @@ interface Bucket {
   runner: ActorRunner;
   waiters: Array<(result: ActorJobResult) => void>;
   timer?: ReturnType<typeof setTimeout>;
+  openedAt?: number;
   detachQueuedAbort?: () => void;
 }
 
@@ -315,12 +316,17 @@ export function createActorScheduler(
 
   function schedule(bucket: Bucket): void {
     const debounceMs = readDebounceMs();
-    if (debounceMs === 0 || bucket.jobs.some((job) => job.urgent || (job.impulse.images?.length ?? 0) > 0)) {
+    // A continuous series of fragments must not postpone the first one forever.
+    // Bound the trailing debounce to three windows, measured at submission.
+    const at = now();
+    bucket.openedAt ??= at;
+    const waitMs = Math.min(debounceMs, 3 * debounceMs - Math.max(0, at - bucket.openedAt));
+    if (waitMs <= 0 || bucket.jobs.some((job) => job.urgent || (job.impulse.images?.length ?? 0) > 0)) {
       readyBucket(bucket);
       return;
     }
     if (bucket.timer) clearTimeout(bucket.timer);
-    bucket.timer = setTimeout(() => readyBucket(bucket), debounceMs);
+    bucket.timer = setTimeout(() => readyBucket(bucket), waitMs);
   }
 
   function waitIdle(scopeKey?: ScopeKey): Promise<void> {

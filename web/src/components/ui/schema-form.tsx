@@ -7,6 +7,7 @@ import type { ModelsPayload, PluginConfigSchema, SchemaField } from '../../types
 import { Button, Input, PasswordInput, Slider, Switch, Textarea } from './primitives';
 import { Select } from './select';
 import { ModelPicker } from './model-picker';
+import { segment4Settings } from '../../../../src/shared/turn-identity';
 
 function StringListField({ value, label, onChange }: {
   value: unknown;
@@ -33,13 +34,15 @@ function StringListField({ value, label, onChange }: {
   );
 }
 
-function JsonField({ value, label, onChange, invalidText, onInvalidText }: {
+interface JsonFieldProps {
   value: unknown;
   label: string;
   onChange: (next: unknown) => void;
   invalidText?: string;
   onInvalidText: (text?: string) => void;
-}) {
+}
+
+function JsonField({ value, label, onChange, invalidText, onInvalidText }: JsonFieldProps) {
   const formatted = React.useMemo(() => JSON.stringify(value ?? null, null, 2), [value]);
   const [draft, setDraft] = React.useState(formatted);
   const lastEmitted = React.useRef<unknown>(value);
@@ -82,6 +85,28 @@ function JsonField({ value, label, onChange, invalidText, onInvalidText }: {
         : <p className="text-[12px] text-zinc-400">支持对象、数组与标量；只有合法 JSON 才会写入配置。</p>}
     </div>
   );
+}
+
+function TurnContextField(props: JsonFieldProps) {
+  const { value, invalidText, onChange } = props;
+  const source = value && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+  const settings = segment4Settings(value);
+  // Reveal an invalid draft on remount, but don't collapse as soon as a keystroke repairs it.
+  const [open, setOpen] = React.useState(invalidText !== undefined || !source);
+  return <div className="space-y-2">
+    <div className="divide-y divide-[var(--coss-border)] rounded-xl border border-[var(--coss-border)] px-3">
+      {([['identifier', '发言者昵称与 UID'], ['groupNameDisplay', '群名与群号'], ['datetimeSystemPrompt', '当前时间']] as const)
+        .map(([key, label]) => <label key={key} className="flex items-center justify-between gap-3 py-2.5 text-[13px]">
+          {label}<Switch aria-label={label} checked={settings[key]} disabled={!source || invalidText !== undefined}
+            onCheckedChange={checked => onChange({ ...source, [key]: checked })} />
+        </label>)}
+    </div>
+    <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer text-[12px] text-[var(--coss-muted)]">消息前缀与完整设置</summary>
+      {!source && <p role="alert" className="text-[12px] text-[var(--coss-warning-fg)]">请将完整设置改为 JSON 对象后再调整开关。</p>}
+      <JsonField {...props} />
+    </details>
+  </div>;
 }
 
 function PersonaFieldPicker({ value, onChange }: { value: string; onChange: (next: string) => void }) {
@@ -257,6 +282,7 @@ function ScopeFieldPicker({
 
 export interface SchemaFormProps {
   schema: PluginConfigSchema;
+  moduleId?: string;
   value: Record<string, unknown>;
   onChange: (next: Record<string, unknown>) => void;
   modelsData: ModelsPayload;
@@ -268,7 +294,7 @@ export interface SchemaFormProps {
   onInvalidJson?: (invalid: boolean, drafts: Record<string, string>) => void;
 }
 
-export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, filterTerm = '', invalidJsonDrafts, onInvalidJson }: SchemaFormProps) {
+export function SchemaForm({ schema, moduleId, value, onChange, modelsData, columns = 1, filterTerm = '', invalidJsonDrafts, onInvalidJson }: SchemaFormProps) {
   const [localInvalid, setLocalInvalid] = React.useState<Record<string, string>>({});
   const invalid = invalidJsonDrafts ?? localInvalid;
   const term = filterTerm.trim().toLowerCase();
@@ -325,6 +351,7 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
 
   const renderField = (key: string, field: SchemaField) => {
     const val = value[key] !== undefined ? value[key] : field.default;
+    const JsonEditor = moduleId === 'pipeline' && key === 'segment4' ? TurnContextField : JsonField;
 
     if (field.type === 'boolean') {
       return (
@@ -388,7 +415,7 @@ export function SchemaForm({ schema, value, onChange, modelsData, columns = 1, f
             className="text-[13px]"
           />
         ) : field.type === 'json' ? (
-          <JsonField
+          <JsonEditor
             value={val}
             label={field.label}
             invalidText={Object.hasOwn(invalid, key) ? invalid[key] : undefined}

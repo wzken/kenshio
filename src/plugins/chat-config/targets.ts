@@ -7,7 +7,7 @@ import type {
   UnifiedMessageEvent,
 } from '../../contracts.ts';
 import { DEFAULT_PERSONA_ID, turnPersonaContexts } from '../../engine/persona-resolve.ts';
-import { sanitizeProactiveConfig } from '../../engine/proactive/config.ts';
+import { changesParticipation, sanitizeProactiveConfig } from '../../engine/proactive/config.ts';
 import { scopeKeyOf } from '../../engine/scope.ts';
 import { SAFE_SCOPE_KEY_RE } from '../../ledger/privacy.ts';
 import { createProactiveConfigStore } from '../../ledger/proactive-config.ts';
@@ -176,6 +176,9 @@ export function createConfigTargets(ctx: Context) {
           propose(patch) {
             const validated = sanitizeProactiveConfig(mergePatch({ ...fields, timezone: stored?.timezone }, patch));
             if ('error' in validated) throw new ConfigInputError(validated.error);
+            if (changesParticipation(scopeKey, effective, validated.config)) {
+              throw new ConfigInputError('请在本群或控制台单独确认群聊相处方式及启用范围');
+            }
             const after = { ...validated.config, timezone: validated.config.timezone ?? getTimezone() };
             const diff = configDiff(fields, after);
             if (diff.every(({ field }) => field !== 'timezone') && stored?.timezone !== validated.config.timezone) {

@@ -1,4 +1,6 @@
 import { api, authHeaders, type ApiError } from './utils.ts';
+import { parseScopeKey } from '../../../src/ledger/scope-key.ts';
+import type { Participation } from '../../../src/shared/social.ts';
 
 export interface StudioScope { scopeKey: string; atoms: number; lastAt: number }
 export const GRAPH_SOURCE_TRUST_LABELS = {
@@ -162,6 +164,7 @@ export interface StudioProactiveHushConfig {
 }
 
 export interface StudioProactiveConfig {
+  participation?: Participation;
   enabled?: boolean;
   allowedScopes?: string[];
   quietHours?: { start: string; end: string; timezone?: string };
@@ -202,6 +205,8 @@ export interface StudioProactiveTelemetry {
 }
 
 export interface StudioProactive {
+  version: string;
+  runtimeEnabled: boolean;
   config: StudioProactiveConfig | null;
   feedback: { sent: number; replied: number; ignored: number; hushed?: number; valueMultiplier: number };
   telemetry?: StudioProactiveTelemetry;
@@ -332,6 +337,16 @@ export type MediaRole = 'ephemeral' | 'meme' | 'pinned';
 export type MediaReviewStatus = 'pending' | 'approved' | 'rejected';
 export type MediaSort = 'created_desc' | 'last_access_desc' | 'bytes_desc';
 
+export interface StudioMediaSharing {
+  state: 'local' | 'candidate' | 'shared' | 'public';
+  reason: string;
+  version: string;
+  canPublish: boolean;
+  canWithdraw: boolean;
+}
+
+export type MediaSharingAction = 'publish' | 'withdraw';
+
 export interface StudioAsset {
   sha256: string; ext: string; mime: string; kind: string; bytes: number;
   role: MediaRole; scopeKey: string; visibility: string;
@@ -343,6 +358,7 @@ export interface StudioAsset {
   /** Vision 判定的表情包结果（undefined = 尚未判定）。 */
   isMeme?: boolean;
   memeConfidence?: number;
+  sharing?: StudioMediaSharing;
 }
 
 /** `/api/media/assets` 的聚合统计；只随 scopeKey 变化，不受 role/review/q/untagged 影响。 */
@@ -374,6 +390,7 @@ export interface MediaAssetsResult {
 
 export interface MediaUploadOptions {
   scopeKey: string;
+  confirmPublic?: boolean;
   tag?: string;
   role?: MediaRole;
   autoEnrich?: boolean;
@@ -392,8 +409,6 @@ export interface MediaAssetPatch {
   ocrText?: string;
   moodTags?: string[];
   reEnrich?: boolean;
-  /** 仅支持 `'global'`：把资产晋升到全群公共库。 */
-  scopeKey?: string;
 }
 
 export interface MediaPatchResult {
@@ -548,12 +563,23 @@ export async function fetchMetrics(scopeKey: string, days = 7): Promise<StudioMe
   return data;
 }
 
-export function fetchProactive(scopeKey: string): Promise<StudioProactive> {
-  return api<StudioProactive>('GET', `/api/cognitive/proactive${qs({ scopeKey })}`);
+export async function fetchProactive(scopeKey: string): Promise<StudioProactive> {
+  const data = await api<StudioProactive>('GET', `/api/cognitive/proactive${qs({ scopeKey })}`);
+  if (!data || !data.version || typeof data.version !== 'string' || typeof data.runtimeEnabled !== 'boolean'
+    || (data.config !== null && (!data.config || typeof data.config !== 'object' || Array.isArray(data.config)))
+    || (data.config?.participation !== undefined && !['called', 'natural', 'lively'].includes(data.config.participation))) {
+    throw new Error('无法核对主动策略版本，请刷新。');
+  }
+  return data;
 }
 
-export function saveProactive(scopeKey: string, config: StudioProactiveConfig): Promise<{ config: StudioProactiveConfig }> {
-  return api<{ config: Record<string, unknown> }>('PUT', '/api/cognitive/proactive', { scopeKey, config });
+export async function saveProactive(scopeKey: string, config: StudioProactiveConfig, version: string, confirmParticipation: boolean, resetTimezone = false) {
+  if (!version) throw new Error('请先重新读取主动策略。');
+  const saved = await api<{ config: StudioProactiveConfig; version: string }>('PUT', '/api/cognitive/proactive', {
+    scopeKey, config, version, ...(confirmParticipation ? { confirmParticipation: true } : {}), ...(resetTimezone ? { resetTimezone: true } : {}),
+  });
+  if (!saved?.config || !saved.version || typeof saved.version !== 'string') throw new Error('未收到有效的保存结果，请刷新核对。');
+  return saved;
 }
 
 export async function fetchFollowups(scopeKey: string): Promise<StudioFollowup[]> {
@@ -662,9 +688,13 @@ export async function fetchBlob(
 
 /** 直接上传原始字节（非 FormData），服务端按 `Content-Type: application/octet-stream` 解析。 */
 export function uploadMedia(file: Blob, opts: MediaUploadOptions): Promise<MediaUploadResult> {
+  if (opts.scopeKey === 'global' && opts.confirmPublic !== true) {
+    return Promise.reject(new Error('请先核对素材并确认公开上传。'));
+  }
   return mediaBinaryRequest<MediaUploadResult>(
     `/api/media/upload${qs({
       scopeKey: opts.scopeKey,
+      confirmPublic: opts.scopeKey === 'global' && opts.confirmPublic === true ? 1 : undefined,
       tag: opts.tag,
       role: opts.role,
       visibility: opts.visibility,
@@ -711,6 +741,30 @@ export function patchAsset(
     `/api/media/assets/${encodeURIComponent(sha256)}${qs({ scopeKey })}`,
     patch,
   );
+}
+
+export function mediaSharingAction(asset: StudioAsset): MediaSharingAction | undefined {
+  const { sharing, sha256, scopeKey } = asset;
+  if (!sharing || typeof sharing.version !== 'string' || !/^[a-f0-9]{64}$/.test(sharing.version) || !/^[a-f0-9]{64}$/.test(sha256)) return;
+  const group = parseScopeKey(scopeKey)?.chatType === 'group' && asset.visibility === 'group_shared';
+  if (sharing.state === 'shared' && sharing.canWithdraw === true && (group || scopeKey === 'global')) return 'withdraw';
+  if (sharing.state === 'candidate' && sharing.canPublish === true && group
+    && asset.kind === 'image' && asset.role === 'meme' && asset.reviewStatus === 'approved') return 'publish';
+}
+
+/** Publishing and withdrawal are distinct from editing metadata or approving an image. */
+export async function setMediaSharing(asset: StudioAsset, action: MediaSharingAction, confirm: boolean): Promise<void> {
+  const { sharing, sha256, scopeKey } = asset;
+  if (confirm !== true || !sharing || !action || mediaSharingAction(asset) !== action) {
+    throw new Error('无法核对共享许可，请刷新后重新确认。');
+  }
+  const result = await api<{ asset?: StudioAsset; withdrawn?: boolean }>('PATCH', `/api/media/assets/${encodeURIComponent(sha256)}${qs({ scopeKey })}`,
+    { sharing: action, shareVersion: sharing.version, confirm: true });
+  if (scopeKey === 'global' ? result?.withdrawn !== true
+    : result?.asset?.sha256 !== sha256 || result.asset.scopeKey !== scopeKey
+      || !result.asset.sharing || (result.asset.sharing.state === 'shared') !== (action === 'publish')) {
+    throw new Error('未收到有效的共享结果，请刷新核对。');
+  }
 }
 
 export async function batchMedia(
@@ -775,13 +829,13 @@ export async function exportMedia(
 
 export async function importMedia(
   file: Blob,
-  options: { autoEnrich?: boolean } = {},
+  options: { autoEnrich?: boolean; confirmPublic?: boolean } = {},
 ): Promise<MediaImportResult> {
   const data = await mediaBinaryRequest<{
     imported?: number; skipped?: number; rejected?: unknown; rejectedDetails?: unknown;
     autoEnrich?: unknown; enriched?: unknown; enrichErrors?: unknown;
   }>(
-    `/api/media/import${qs({ autoEnrich: options.autoEnrich ? 1 : undefined })}`,
+    `/api/media/import${qs({ autoEnrich: options.autoEnrich ? 1 : undefined, confirmPublic: options.confirmPublic === true ? 1 : undefined })}`,
     file,
     'application/zip',
   );

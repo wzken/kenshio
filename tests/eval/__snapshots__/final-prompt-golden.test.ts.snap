@@ -157,6 +157,7 @@ exports[`保存 '群聊' 多轮 OpenAI 请求中的完整 messages 1`] = `
 
 ### 当前刺激
 群名：样品测试群
+群号：100
 发送者：Alice（UID u1）
 请记住这个样品编号。
 消息ID：fixture-first",
@@ -190,6 +191,7 @@ exports[`保存 '群聊' 多轮 OpenAI 请求中的完整 messages 1`] = `
 
 ### 当前刺激
 群名：样品测试群
+群号：100
 发送者：Alice（UID u1）
 请记住这个样品编号。
 消息ID：fixture-first",
@@ -248,6 +250,7 @@ exports[`保存 '群聊' 多轮 OpenAI 请求中的完整 messages 1`] = `
 
 ### 当前刺激
 群名：样品测试群
+群号：100
 发送者：Alice（UID u1）
 回顾一下样品编号。
 富化：[引用消息] Bob：先核对样品编号。

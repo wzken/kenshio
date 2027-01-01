@@ -30,6 +30,7 @@ import { PARTITION_KEY_SQL, pruneEpisodes, scopeVisibility, type DistilledUttera
 import { raceWithSignal } from '../engine/timeout.ts';
 import type { DreamProgress } from './dream-scheduler.ts';
 import { explicitState } from './connection.ts';
+import { socialJoke } from './social-history.ts';
 
 /**
  * 单一云端 Distiller：
@@ -569,6 +570,7 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
         AND ${learnableAtomSql('a')} AND ${eligibleReviewEvidenceSql('a')} AND ${wall.sql}`);
       const sourceAt = (seq: number) => findSource.get(seq, scopeKey, visibility, personaId, ...wall.params);
       const meaningful = pending.flatMap(({ eligible, ...row }) => eligible && !consent.restricted(row.content) && !isLowValueUtterance(row.content)
+        && !(visibility === 'group_shared' && socialJoke(row.content))
         && !(row.author_id && memoryMeta(row.meta).origin === 'inbound' && explicitState(row.content)) ? [row] : []);
       if (meaningful.length === 0) {
         writeCursor(partitionKey, lastSeq, now);

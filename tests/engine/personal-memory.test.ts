@@ -11,7 +11,7 @@ import { changeQualityPolicy, qualityConsent } from '../../src/ledger/quality.ts
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
 import { searchAtomsFts } from '../../src/ledger/indexes.ts';
 import { privateEvent, webchatEvent } from './live-harness.ts';
-import { openLedgerDb, tableExists } from '../ledger/ledger-test-utils.ts';
+import { openLedgerDb, seedAtom, tableExists } from '../ledger/ledger-test-utils.ts';
 
 const scopeKey = 'qq:private:u1';
 const partition = { scopeKey, visibility: 'private' } as const;
@@ -50,6 +50,27 @@ describe('Participant-controlled memory', () => {
     expect(personalMemoryIntent('please stop making jokes')).toBeUndefined();
     expect(personalMemoryIntent('Remember that I like tea.')).toEqual({ kind: 'save', content: 'I like tea' });
     expect(personalMemoryIntent('以后不要记我的工作情况。')).toEqual({ kind: 'restrict', target: '工作情况' });
+  });
+
+  it.each([
+    ['claim', { anchors: ['ＷＯＲＫ'] }], ['claim', { enrichedText: 'ＷＯＲＫ' }],
+    ['source', { anchors: ['ＷＯＲＫ'] }], ['source', { enrichedText: '明天的ＷＯＲＫ安排' }],
+    ['source', { subjectKey: 'ＷＯＲＫ' }],
+  ] as const)('checks normalized %s metadata %j without echoing restricted facts on forget', async (kind, extra) => {
+    const { db, state, ask } = setup();
+    const base = { ...partition, createdAt: state.now, content: '我喜欢红茶' };
+    seedAtom(db, { ...base, id: 'q', authorId: 'u1', meta: { origin: 'inbound' }, ...(kind === 'source' ? extra : {}) });
+    const seq = seedAtom(db, { ...base, id: 'f', kind: 'claim', subjectKey: 'user:u1:drink',
+      meta: { sourceTrust: 'inbound_private', category: 'preference' }, ...(kind === 'claim' ? extra : {}) });
+    db.prepare(`INSERT INTO links(src_id,dst_id,relation,scope_key,visibility,created_at)
+      VALUES('f','q','DERIVED_FROM',?,'private',?)`).run(scopeKey, state.now);
+    expect(await ask(`为什么知道 #${seq}`)).toContain('红茶');
+    expect(await ask('以后不要记我的工作情况')).toContain('已限制');
+    expect(await ask('你还记得我什么？')).not.toContain('红茶');
+    expect(await ask(`为什么知道 #${seq}`)).not.toContain('红茶');
+    const preview = await ask(`忘记 #${seq}`);
+    expect(preview).not.toContain('红茶');
+    expect(await ask(confirm(preview))).toContain('已归档');
   });
 
   it('requires the exact sender, transport, scope, persona and trusted WebChat human flag', async () => {

@@ -4,7 +4,8 @@ import type { TurnRunnerConfig } from './turn-runner.ts';
 import { decorateReply } from './nodes/decorate-effects.ts';
 
 /** Compose the model result without invoking hooks, delivering or writing any ledger rows. */
-export function composeTurnReply(reason: ReasonLoopResult, impulse: UnifiedImpulse, turnConfig: TurnRunnerConfig): OutboundMessage | undefined {
+export function composeTurnReply(reason: ReasonLoopResult, impulse: UnifiedImpulse, turnConfig: TurnRunnerConfig,
+  focus?: { task: boolean; quote: boolean }): OutboundMessage | undefined {
   const outboundImages = reason.outboundImages ?? [];
   const outboundFiles = reason.outboundFiles ?? [];
   const voiceReply = reason.voiceReply;
@@ -34,7 +35,9 @@ export function composeTurnReply(reason: ReasonLoopResult, impulse: UnifiedImpul
   const decorated = decorateReply(
     text,
     {
-      segmentedReply: turnConfig.segmentedReply ?? true,
+      // Keep structured answers in one readable message rather than emitting
+      // one notification per list item. Normal conversation can still split.
+      segmentedReply: turnConfig.segmentedReply !== false && !(focus?.task && /```|(?:^|\n)\s*(?:[-*] |\d+[.)、] )/u.test(text)),
       ...(text && turnConfig.replyPrefix ? { replyPrefix: turnConfig.replyPrefix } : {}),
       ...(turnConfig.forwardThreshold !== undefined ? { forwardThreshold: turnConfig.forwardThreshold } : {}),
     },
@@ -66,6 +69,8 @@ export function composeTurnReply(reason: ReasonLoopResult, impulse: UnifiedImpul
           text: decorated.segments[0] ?? '',
           ...(decorated.ats ? { ats: decorated.ats } : {}),
         };
+  if ((focus?.task || focus?.quote) && impulse.chatType === 'group' && impulse.meta?.origin === 'inbound'
+    && impulse.messageId && !content.ats?.length && !content.forward) content.quote = true;
   if (outboundImages.length > 0) {
     content.images = outboundImages;
   }

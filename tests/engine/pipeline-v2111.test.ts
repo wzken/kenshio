@@ -444,6 +444,24 @@ describe('PIPE-V2111 流水线服务（回合规则 / 控制面 / 归属校验�
     expect(bindSlashArgs({ name: 'echo_cmd' } as never, 'raw')).toEqual({ input: 'raw', _raw: 'raw' });
   });
 
+  it('ignores broadcast commands before chat wake unless explicitly allowed', async () => {
+    const ctx = new Context();
+    cleanups.push(() => ctx.root.fiber.dispose());
+    await ctx.plugin(pipelinePlugin, { blockedWords: ['禁词'] });
+    const execute = vi.fn(async () => '已执行');
+    const reply = vi.fn();
+    ctx.pipeline.registerTool({ name: 'announce_cmd', slashCommand: '公告', scope: 'group', description: '公告', parameters: {}, execute });
+    const broadcast = event({ text: '/公告', mentionsAll: true, reply });
+    expect(await ctx.pipeline.handleControl(broadcast)).toBe(true);
+    expect(await ctx.pipeline.handleControl({ ...broadcast, text: '/公告 禁词' })).toBe(true);
+    expect(execute).not.toHaveBeenCalled();
+    expect(reply).not.toHaveBeenCalled();
+    ctx.pipeline.updateConfig!({ ignoreAtAll: false });
+    expect(await ctx.pipeline.handleControl(broadcast)).toBe(true);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(reply).toHaveBeenCalledExactlyOnceWith('已执行');
+  });
+
   it('applies live command prefixes and prioritizes registered commands over chat wake', async () => {
     const ctx = new Context();
     cleanups.push(() => ctx.root.fiber.dispose());

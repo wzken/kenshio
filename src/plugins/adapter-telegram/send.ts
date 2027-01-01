@@ -130,6 +130,7 @@ async function localUpload(
         if (kind === 'audio') return speechUpload(bytes, resolved);
         const image = detectTelegramImage(bytes);
         if (!image) return undefined;
+        if (options.authorizeMedia && !await options.authorizeMedia(scopeKey, resolved, kind)) return undefined;
         return { method: 'sendPhoto', field: 'photo', blob: new Blob([bytes], { type: image.mimeType }), filename: `photo.${image.extension}` };
       } finally {
         await file.close();

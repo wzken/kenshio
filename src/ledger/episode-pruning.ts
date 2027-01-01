@@ -2,6 +2,7 @@ import type { Database } from 'better-sqlite3';
 import type { DistillBudgetSnapshot, DistillerOptions, LlmUsage, ScopeKey, Visibility } from '../contracts.ts';
 import { createDeadline, raceWithSignal } from '../engine/timeout.ts';
 import { explicitState } from './connection.ts';
+import { socialJoke } from './social-history.ts';
 import type { DreamProgress } from './dream-scheduler.ts';
 import { removeAtomFts, segmentForFts } from './indexes.ts';
 import { learnableAtomSql } from './learning-policy.ts';
@@ -210,7 +211,7 @@ function planEpisodePruning(
     const groups: EpisodeUtterance[][] = [];
     for (const neighbor of partition) {
       // An explicitly short-lived self report must never become a durable episode.
-      if (neighbor.content && explicitState(neighbor.content)) continue;
+      if (neighbor.content && (explicitState(neighbor.content) || (neighbor.visibility === 'group_shared' && socialJoke(neighbor.content)))) continue;
       const group = groups.at(-1);
       if (group && neighbor.created_at - group.at(-1)!.created_at <= EPISODE_GAP_MS) group.push(neighbor);
       else groups.push([neighbor]);

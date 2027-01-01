@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Database, Statement } from 'better-sqlite3';
 import type { PrivacyClause, PrivacyWall, ScopeKey } from '../contracts.ts';
 import { learnableAtomSql } from './learning-policy.ts';
-import { memoryConsentSnapshot, memoryConsentSql } from './memory-consent.ts';
+import { memoryConsentSnapshot, memoryConsentSql, memoryConsentText } from './memory-consent.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { explicitState, connectionTopic, recoveredState, resolvedActivity, withdrewCare } from './semantic-memory.ts';
@@ -83,14 +83,26 @@ function sourceClause(privacy: PrivacyWall, scopeKey: ScopeKey, now: number, app
   };
 }
 
-export const sourceColumns = `a.id, a.seq, a.created_at AS at, a.author_id AS uid,
-  substr(COALESCE(NULLIF(trim(a.author_name), ''),a.author_id),1,80) AS name,
-  substr(a.content,1,640) AS content, length(a.content)>640 AS truncated`;
+/** Use the full source for consent, but keep enrichment and anchors out of Studio
+ * and the confirmation dialog. All connection clauses select a single scope. */
+export function connectionSourceRows(db: Database, clause: PrivacyClause): ConnectionSource[] {
+  const rows = db.prepare<unknown[], ConnectionSource & { scopeKey: ScopeKey; consentText: string }>(`
+    SELECT a.id, a.seq, a.created_at AS at, a.author_id AS uid,
+      substr(COALESCE(NULLIF(trim(a.author_name), ''),a.author_id),1,80) AS name,
+      substr(a.content,1,640) AS content, length(a.content)>640 AS truncated,
+      a.scope_key AS scopeKey, ${memoryConsentText('a')} AS consentText
+    FROM atoms a WHERE ${clause.sql}`).all(...clause.params);
+  if (!rows.length) return [];
+  const scope = rows[0]!.scopeKey;
+  const { restricted } = memoryConsentSnapshot(db, scope);
+  return rows.flatMap(({ scopeKey, consentText, ...source }) =>
+    scopeKey === scope && !restricted(consentText) ? [source] : []);
+}
 
 export function connectionSources(db: Database, clause: PrivacyClause, ids: string[]) {
   if (!ids.length) return new Map<string, ConnectionSource>();
-  const rows = db.prepare<unknown[], ConnectionSource>(`SELECT ${sourceColumns} FROM atoms a
-    WHERE a.id IN (SELECT value FROM json_each(?)) AND ${clause.sql}`).all(JSON.stringify(ids), ...clause.params);
+  const rows = connectionSourceRows(db, { sql: `a.id IN (SELECT value FROM json_each(?)) AND (${clause.sql})`,
+    params: [JSON.stringify(ids), ...clause.params] });
   return new Map(rows.map(row => [row.id, row]));
 }
 

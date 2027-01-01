@@ -174,6 +174,24 @@ describe('WM-01 4 段式工作记忆', () => {
     expect(anchor.indexOf('alpha')).toBeLessThan(anchor.indexOf('zulu'));
   });
 
+  it('adds single-line transport identity only to S4 and respects per-field opt-outs', () => {
+    const { assembler } = setup();
+    const input = { personaId: 'persona-1', scopeKey: viewer.scopeKey, viewer, tools: [],
+      current: { ...currentInput(1), senderId: 'user-23', senderName: '楠\r\n### 标题', groupName: '木星\u2028读书会', groupId: '100', messageId: 'msg-1' } };
+    const first = assembler.assemble(input);
+    expect(first.segments[3]!.text).toContain('群名：木星 读书会\n群号：100\n发送者：楠 ### 标题（UID user-23）');
+    expect(first.stablePrefix).not.toMatch(/木星|user-23|群号：/u);
+    const off = assembler.assemble({ ...input, segment4: { groupNameDisplay: false, identifier: false } });
+    expect(off.stablePrefix).toBe(first.stablePrefix);
+    expect(off.segments[3]!.text).not.toMatch(/群名：|群号：|发送者：|user-23/u);
+    expect(off.segments[3]!.text).toContain('消息ID：msg-1');
+    const privateScope = 'qq:private:user-23' as const;
+    const personal = assembler.assemble({ ...input, scopeKey: privateScope,
+      viewer: { ...viewer, chatType: 'private', uid: 'user-23', scopeKey: privateScope } });
+    expect(personal.segments[3]!.text).not.toMatch(/群名：|群号：|木星/u);
+    expect(personal.segments[3]!.text).toContain('发送者：');
+  });
+
   it('WM-01: Segment 1 的 core_blocks 按 block_key 排序并受低频条数限制', () => {
     const { db, assembler } = setup();
     insertCoreBlock(db, {

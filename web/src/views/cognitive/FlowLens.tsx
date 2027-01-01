@@ -27,6 +27,7 @@ import { emitToast as showToast } from '../../lib/use-toast';
 import { Select } from '../../components/ui/coss';
 import { Activity, GitBranch, History, ListOrdered, Play, RefreshCw, Search } from 'lucide-react';
 import { ScopeField } from '../../components/ScopeField';
+import { actionNames } from '../extensions/persona-preview';
 import './diagnostic-lenses.css';
 
 const OUTCOME_LABELS: Record<string, string> = {
@@ -114,6 +115,17 @@ function TelemetryNode({ data }: NodeProps<TelemetryNodeType>): React.JSX.Elemen
 const NODE_TYPES = { telemetry: TelemetryNode };
 
 const EDGE_LABELS: Record<string, string> = {
+  ...Object.fromEntries(Object.entries(actionNames).map(([key, label]) => [`social:${key}`, label])),
+  'social_route:casual': '轻量闲聊', 'social_route:normal': '普通对话', 'social_route:task': '认真办事',
+  addressed_elsewhere: '正在和其他群友说话', social_delivery_failed: '未确认投递成功',
+  not_eligible: '本群当前不满足临场参与条件', persona_quiet: '人格要求不主动发言',
+  invalid_timezone: '请核对时区设置', transport_changed: '连接或账号已变化', source_unavailable: '无法核实现场或成员许可',
+  policy_or_window: '不符合当前策略或已错过时机', guard_or_window: '守卫未放行或时机已过',
+  turn_rule: '回合规则或现场有变化', judge_or_window: '未通过发言评估或已错过时机',
+  no_generator: '没有可用的生成方式', model_silent: '模型选择不发言或未给出有效短句',
+  outbound_review: '候选回复未通过发送检查', decision_changed: '发送前规则或许可已变化',
+  scene_changed: '现场已变化', reaction_changed: '贴表情条件已变化', meme_changed: '素材或审核状态有变化',
+  final_check: '最终发送检查未通过', opportunity_unavailable: '机会已取消或无法继续核实',
   always: '接收', wake: '唤醒', pass: '通过', blocked: '拦截', decorated: '准备提交',
   ok: '通过',
   woken: '已唤醒',
@@ -585,7 +597,10 @@ function TraceWorkspace({ theme, effectiveScope, revision }: {
           </div>
           <p className="dx-message">{activeTrace.impulse?.text || shortId(activeTrace.impulseId)}</p>
           <p className="dx-note">{formatScopeKey(activeTrace.scopeKey).label} · {activeTrace.personaId && activeTrace.personaId !== 'default' ? activeTrace.personaId : '默认人格'} · 缓存命中 {activeTrace.cachedTokens} token</p>
-            {activeTrace.error && (
+            {activeTrace.gateDecisions?.filter(gate => gate.reason?.startsWith('social:')).map(gate => (
+              <p className="dx-note" key={gate.reason}>临场判断：{edgeLabel(gate.reason!)} · {edgeLabel(String(gate.detail?.reason ?? ''))}</p>
+            ))}
+            {activeTrace.error && !activeTrace.gateDecisions?.some(gate => gate.reason?.startsWith('social:') && activeTrace.outcome === 'observed') && (
               <p className={`rounded-xl border px-2.5 py-1.5 text-[12px] ${
                 isFailureOutcome(activeTrace.outcome)
                   ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300'

@@ -33,6 +33,7 @@ import { evaluateSafetyGate } from './nodes/safety-gate.ts';
 import { createDeadline, raceWithSignal } from './timeout.ts';
 import { matchCommandPrefix, normalizeWakePrefixes, stripLeadingBotMention } from './wake-prefix.ts';
 import { redactLogText } from '../plugins/logging/index.ts';
+import { DEFAULT_SEGMENT4, segment4Settings } from '../shared/turn-identity.ts';
 
 export const name = 'pipeline';
 export const inject: string[] = [];
@@ -43,12 +44,7 @@ export type PipelinePluginConfig =
     segment4?: Partial<Segment4RuntimeConfig>;
   };
 
-export const DEFAULT_SEGMENT4_RUNTIME_CONFIG: Readonly<Segment4RuntimeConfig> = {
-  datetimeSystemPrompt: true,
-  identifier: false,
-  groupNameDisplay: false,
-  promptPrefix: '{{prompt}}',
-};
+export const DEFAULT_SEGMENT4_RUNTIME_CONFIG: Readonly<Segment4RuntimeConfig> = DEFAULT_SEGMENT4;
 
 /** 由插件配置决定、参与本轮决策的受控字段。 */
 const TURN_ROUTING_FIELDS = ['model', 'personaId'] as const;
@@ -58,7 +54,7 @@ export const DEFAULT_PIPELINE_RUNTIME_CONFIG: Readonly<PipelineRuntimeConfig> = 
   noPermissionReply: true,
   blockedWords: [],
   safetyReplyText: '内容不合规，已拦截',
-  alsoUseInResponse: false,
+  alsoUseInResponse: true,
   debounceMs: 800,
   maxToolTurns: 8,
   llmTimeoutMs: 120_000,
@@ -75,10 +71,10 @@ export const DEFAULT_PIPELINE_RUNTIME_CONFIG: Readonly<PipelineRuntimeConfig> = 
   displayReasoningText: false,
   showToolUseStatus: true,
   showToolCallResult: false,
-  ignoreAtAll: false,
+  ignoreAtAll: true,
   uniqueSession: false,
   emptyMentionWaiting: true,
-  emptyMentionWaitingNeedReply: true,
+  emptyMentionWaitingNeedReply: false,
   reference: DEFAULT_REFERENCE_LIMITS,
   segment4: DEFAULT_SEGMENT4_RUNTIME_CONFIG,
   emptyReplyFallback: '嗯……我这边没组织好语言，你再说一遍？',
@@ -119,7 +115,7 @@ export const schema: PluginConfigSchema = {
     alsoUseInResponse: {
       type: 'boolean',
       label: '出站回复敏感词审查',
-      default: false,
+      default: DEFAULT_PIPELINE_RUNTIME_CONFIG.alsoUseInResponse,
       help: '开启后复用同一份拦截词检查最终回复；命中时整条替换为上方安全文案，不向平台投递命中内容。',
       group: '基础与安全',
     },
@@ -180,7 +176,7 @@ export const schema: PluginConfigSchema = {
       type: 'string[]',
       label: '群聊唤醒词',
       default: [],
-      help: '群聊中命中这些词即可免 @ 唤醒；留空时自动使用当前默认人格名。',
+      help: '显式填写的唤醒词优先；留空时在句首呼叫当前人格名即可，依次采用本群绑定、机器人绑定或默认人格。',
       group: '唤醒与指令',
     },
     cooldownMs: {
@@ -217,7 +213,7 @@ export const schema: PluginConfigSchema = {
       type: 'boolean',
       label: '群聊回复自动 @ 发送者',
       default: false,
-      help: '开启后群聊回复会附带对当前发送者的 mention；私聊不生效。',
+      help: '开启后群聊回复会 @ 当前发送者。关闭时不强制提醒，任务等需要明确对象时可引用原消息。私聊不受影响。',
       group: '回复形态与展示',
     },
     displayReasoningText: {
@@ -231,7 +227,7 @@ export const schema: PluginConfigSchema = {
       type: 'boolean',
       label: '展示工具调用状态',
       default: true,
-      help: '工具执行期间是否推送开始/完成状态；关闭后不显示工具进度气泡。',
+      help: '在支持进度展示的界面（如网页聊天）显示工具开始和完成状态，不会额外向普通群聊发进度通知。',
       group: '回复形态与展示',
     },
     showToolCallResult: {
@@ -244,8 +240,8 @@ export const schema: PluginConfigSchema = {
     ignoreAtAll: {
       type: 'boolean',
       label: '忽略 @全体成员',
-      default: false,
-      help: '开启后包含 @全体成员 的消息不触发回复，仅按群聊旁听处理。',
+      default: DEFAULT_PIPELINE_RUNTIME_CONFIG.ignoreAtAll,
+      help: '开启后，平台标记为 @全体成员 的消息不触发聊天回复。',
       group: '群聊与会话',
     },
     uniqueSession: {
@@ -265,8 +261,8 @@ export const schema: PluginConfigSchema = {
     emptyMentionWaitingNeedReply: {
       type: 'boolean',
       label: '空 @Bot 发送等待提示',
-      default: true,
-      help: '等待窗口建立时回复一条短提示，提醒用户继续说；关闭后只静默等待。',
+      default: DEFAULT_PIPELINE_RUNTIME_CONFIG.emptyMentionWaitingNeedReply,
+      help: '默认静默等待同一人接着说。开启后会先回复一条短提示。',
       group: '群聊与会话',
     },
     reference: {
@@ -279,11 +275,10 @@ export const schema: PluginConfigSchema = {
     },
     segment4: {
       type: 'json',
-      label: '当前刺激裁剪（仅 Segment 4）',
+      label: '发给聊天模型的信息',
       default: DEFAULT_SEGMENT4_RUNTIME_CONFIG,
-      advanced: true,
       group: '记忆与上下文',
-      help: 'datetimeSystemPrompt、identifier、groupNameDisplay、promptPrefix；identifier 控制当前发送者昵称/UID，消息ID 始终注入；不会影响 Segment 1 或稳定前缀。',
+      help: '默认将当前发言者昵称与 UID、群名与群号、时间提供给聊天模型。使用远程服务时，这些信息也会发给上游。关闭仅影响当前消息的附加信息，不会改写聊天正文、引用或历史。',
     },
     emptyReplyFallback: {
       type: 'string',
@@ -313,25 +308,6 @@ export function buildRuntimeConfig(raw: PipelinePluginConfig = {}): PipelineRunt
   const trimmed = (value: unknown, fallback: string): string => {
     const text = typeof value === 'string' ? value.trim() : '';
     return text || fallback;
-  };
-  const record = (value: unknown): Record<string, unknown> =>
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? value as Record<string, unknown>
-      : {};
-  const segment4Raw = record(raw.segment4);
-  const segment4: Segment4RuntimeConfig = {
-    datetimeSystemPrompt: bool(
-      segment4Raw.datetimeSystemPrompt,
-      DEFAULT_SEGMENT4_RUNTIME_CONFIG.datetimeSystemPrompt,
-    ),
-    identifier: bool(segment4Raw.identifier, DEFAULT_SEGMENT4_RUNTIME_CONFIG.identifier),
-    groupNameDisplay: bool(
-      segment4Raw.groupNameDisplay,
-      DEFAULT_SEGMENT4_RUNTIME_CONFIG.groupNameDisplay,
-    ),
-    promptPrefix: typeof segment4Raw.promptPrefix === 'string' && segment4Raw.promptPrefix.trim()
-      ? segment4Raw.promptPrefix
-      : DEFAULT_SEGMENT4_RUNTIME_CONFIG.promptPrefix,
   };
 
   return {
@@ -364,7 +340,7 @@ export function buildRuntimeConfig(raw: PipelinePluginConfig = {}): PipelineRunt
       DEFAULT_PIPELINE_RUNTIME_CONFIG.emptyMentionWaitingNeedReply,
     ),
     reference: normalizeReferenceLimits(raw.reference),
-    segment4,
+    segment4: segment4Settings(raw.segment4),
     emptyReplyFallback: trimmed(raw.emptyReplyFallback, DEFAULT_PIPELINE_RUNTIME_CONFIG.emptyReplyFallback),
   };
 }
@@ -679,6 +655,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
    */
   async handleControl(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<boolean> {
     signal?.throwIfAborted();
+    const ignoredBroadcast = this.config.ignoreAtAll && event.chatType === 'group' && event.mentionsAll;
     const enrichedText =
       typeof (event as UnifiedMessageEvent & { enrichedText?: unknown }).enrichedText === 'string'
         ? (event as UnifiedMessageEvent & { enrichedText: string }).enrichedText
@@ -695,7 +672,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
       config: { blockedWords: this.config.blockedWords, replyText: this.config.safetyReplyText },
     });
     if (!safety.allowed) {
-      if (safety.reply && !safety.silent) {
+      if (safety.reply && !safety.silent && !ignoredBroadcast) {
         try { await event.reply(safety.reply); } catch { /* reply failure must not unblock */ }
       }
       return true;
@@ -705,6 +682,9 @@ class PipelineServiceImpl extends Service implements PipelineService {
     if (!parsed) return false;
     const view = this.registry.findBySlash(parsed.cmd);
     if (!view) return false;
+    // A forwarded or ignored broadcast command is not a direct request. Consume
+    // without running a tool or leaking its arguments into an ordinary model turn.
+    if (event.forwarded === true || ignoredBroadcast) return true;
     if (view.scope !== 'all' && view.scope !== event.chatType) {
       if (!parsed.prefixed) return false;
       try { await event.reply('这个指令不能在当前会话中使用。'); } catch { /* 回复失败不影响拒绝 */ }

@@ -4,9 +4,10 @@ import type { PrivacyClause, PrivacyWall, ScopeKey } from '../contracts.ts';
 import {
   CONNECTION_LIMIT, MEMBER_ID, appointmentClause, connectionCareUsed, connectionClause, connectionHours, connectionScope, connectionSources,
   connectionStop, connectionTopic, connectionVersion, explicitState, readConnectionBook, saveConnectionBook,
-  releaseConnectionItem, revokeConnectionCare, sourceColumns, type ConnectionBook, type ConnectionItem, type ConnectionSource,
+  releaseConnectionItem, revokeConnectionCare, connectionSourceRows, type ConnectionBook, type ConnectionItem, type ConnectionSource,
 } from '../ledger/connection.ts';
 import { LONG_TERM_SOURCE_SQL } from '../ledger/learning-policy.ts';
+import { memoryConsentSnapshot, memoryConsentText } from '../ledger/memory-consent.ts';
 import { companionPaused, hasCompanionConsent } from '../ledger/companion-consent.ts';
 import { eligibleReviewEvidenceSql } from '../ledger/review-evidence.ts';
 import { error, viewerFor } from './routes.ts';
@@ -51,15 +52,36 @@ interface Selection {
   page: number; q: string; visible: PrivacyClause; book: ConnectionBook;
 }
 
+// Apply the same Unicode veto before counting and paginating, not just to the
+// final page. Read only bounded batches of wall-approved rows in this transaction.
+function timelineClause(db: Database, scopeKey: ScopeKey, visible: PrivacyClause): PrivacyClause {
+  const { topics, restricted } = memoryConsentSnapshot(db, scopeKey);
+  if (!topics.length) return visible;
+  const denied: number[] = [];
+  const batch = db.prepare<unknown[], { seq: number; text: string }>(`SELECT a.seq, ${memoryConsentText('a')} AS text
+    FROM atoms a WHERE ${visible.sql} AND a.seq>? ORDER BY a.seq LIMIT 256`);
+  let cursor = 0;
+  for (;;) {
+    const rows = batch.all(...visible.params, cursor);
+    for (const { seq, text } of rows) if (restricted(text)) denied.push(seq);
+    if (rows.length < 256) break;
+    cursor = rows.at(-1)!.seq;
+  }
+  return denied.length ? { sql: `(${visible.sql}) AND a.seq NOT IN (SELECT value FROM json_each(?))`,
+    params: [...visible.params, JSON.stringify(denied)] } : visible;
+}
+
 function project({ db, scopeKey, personal, uid, now, page, q, privacy, visible, book }: Selection) {
+  if (personal) visible = timelineClause(db, scopeKey, visible);
   const info = summary(db, visible, now);
   if (uid && !info.messages) return fail(404, '暂无该成员可核实的发言');
   const matching = `${visible.sql}${q ? ' AND (instr(lower(a.content),lower(?)) OR instr(lower(a.author_name),lower(?)) OR instr(lower(a.author_id),lower(?)))' : ''}`;
   const params = q ? [...visible.params, q, q, q] : visible.params;
   const total = q ? db.prepare<unknown[], { n: number }>(`SELECT count(*) AS n FROM atoms a WHERE ${matching}`).get(...params)!.n : info.messages;
   const offset = (page - 1) * PER_PAGE;
-  const rows = offset >= total ? [] : db.prepare<unknown[], ConnectionSource>(`SELECT ${sourceColumns} FROM atoms a
-    WHERE ${matching} ORDER BY a.created_at DESC, a.seq DESC LIMIT ? OFFSET ?`).all(...params, PER_PAGE, offset);
+  const rows = offset >= total ? [] : connectionSourceRows(db, {
+    sql: `${matching} ORDER BY a.created_at DESC, a.seq DESC LIMIT ? OFFSET ?`, params: [...params, PER_PAGE, offset],
+  });
   const saved = connectionSources(db, visible, book.items.map(item => item.sourceId));
   const replyMap = replies(db, privacy, scopeKey, [...rows, ...saved.values()], now);
   const bySource = new Map(book.items.map(item => [item.sourceId, item]));

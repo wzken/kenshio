@@ -22,6 +22,8 @@ export interface ProactiveRhythmReport {
 
 export interface ProactiveRhythmOptions {
   personaContext?: PersonaContext;
+  /** Only live social candidates have a separate, short opportunity deadline. */
+  trigger?: 'live';
   db: Database;
   privacy: PrivacyWall;
   config: ProactiveConfig;
@@ -87,6 +89,12 @@ export function evaluateProactiveRhythm(options: ProactiveRhythmOptions): Proact
       boost: 0,
       reasons: ['rhythm_busy_react_only', minuteText, pauseText, '热聊节拍：最多贴表情'],
     };
+  }
+
+  // A live candidate necessarily just recorded the latest message. Testing it
+  // against a scheduled pause would reject every opportunity before expiry.
+  if (options.trigger === 'live') {
+    return { state: 'open', msgsPerMin, pauseSec, boost: 0, reasons: ['rhythm_live', minuteText, pauseText] };
   }
 
   if (pauseSec === null) {

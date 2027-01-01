@@ -189,6 +189,11 @@ async function runActiveFollowupCase(testCase: ActiveFollowupCase) {
 
 const activeFollowupCases: ActiveFollowupCase[] = [
   {
+    name: 'another-thread',
+    overrides: { text: '补充：这是另一个话题', threadId: 'thread-b' },
+    context: '补充：这是另一个话题',
+  },
+  {
     name: 'audios',
     overrides: {
       text: '听这段语音',

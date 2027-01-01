@@ -49,8 +49,9 @@ describe('L2 empty @ waiting state machine', () => {
     return harness;
   }
 
-  it('continues the same sender without a second @ and sends one waiting prompt', async () => {
+  it('continues the same sender without a second @ and sends one waiting prompt if enabled', async () => {
     const h = await setup();
+    h.ctx.pipeline.updateConfig!({ emptyMentionWaitingNeedReply: true });
 
     await h.send(groupEvent({ messageId: 'empty-1', senderId: 'u1', text: '', isAtBot: true }));
     expect(h.llm.calls).toHaveLength(0);
@@ -122,6 +123,7 @@ describe('L2 empty @ waiting state machine', () => {
 
   it('refreshes the window when the same sender sends another empty @', async () => {
     const h = await setup();
+    h.ctx.pipeline.updateConfig!({ emptyMentionWaitingNeedReply: true });
     const baseline = vi.getTimerCount();
 
     await h.send(groupEvent({ messageId: 'empty-1', senderId: 'u1', text: '', isAtBot: true }));
@@ -154,7 +156,7 @@ describe('L2 empty @ waiting state machine', () => {
     h.ctx.pipeline.updateConfig?.({ wakePrefixes: ['/'], chatWakePrefix: 'chat' });
 
     await h.send(groupEvent({ messageId: 'empty-1', senderId: 'u1', text: '', isAtBot: true }));
-    expect(h.delivered).toHaveLength(1);
+    expect(h.delivered).toHaveLength(0);
     await h.send(groupEvent({ messageId: 'continue-1', senderId: 'u1', text: '没有前缀的接续', isAtBot: false }));
 
     expect(h.llm.calls).toHaveLength(1);
@@ -178,9 +180,8 @@ describe('L2 empty @ waiting state machine', () => {
     expect(lastTrace(h).outcome).toBe('observed');
   });
 
-  it('can arm the window without sending a waiting prompt', async () => {
+  it('arms the window without sending a waiting prompt by default', async () => {
     const h = await setup();
-    h.ctx.pipeline.updateConfig?.({ emptyMentionWaitingNeedReply: false });
     const baseline = vi.getTimerCount();
 
     await h.send(groupEvent({ messageId: 'empty-1', senderId: 'u1', text: '', isAtBot: true }));
@@ -320,6 +321,7 @@ describe('L2 empty @ waiting state machine', () => {
       h.ctx.pipeline.updateConfig!({
         blockedWords: [blockedWord],
         safetyReplyText: '已拦截出站内容',
+        emptyMentionWaitingNeedReply: true,
         alsoUseInResponse: true,
       });
       const baseline = vi.getTimerCount();
@@ -390,7 +392,7 @@ describe('L2 empty @ waiting state machine', () => {
     const h = await createLiveHarness({
       actorDebounceMs: 50,
       governance: { defaultRateLimitPerMin: 0 },
-      runnerConfig: { uniqueSession: true },
+      runnerConfig: { uniqueSession: true, emptyMentionWaitingNeedReply: true },
     });
     cleanups.push(h);
 
@@ -428,8 +430,7 @@ describe('L2 empty @ waiting state machine', () => {
     ]);
 
     expect(h.llm.calls).toHaveLength(0);
-    expect(h.delivered).toHaveLength(1);
-    expect(deliveredText(h, 0)).toContain('请接着说');
+    expect(h.delivered).toHaveLength(0);
     const outcomes = (h.db.prepare('SELECT outcome FROM turn_traces ORDER BY rowid').all() as Array<{ outcome: string }>)
       .map((row) => row.outcome);
     expect(outcomes).toEqual(expect.arrayContaining(['blocked', 'observed']));
@@ -478,13 +479,20 @@ describe('L2 outbound blocked-word review', () => {
     return harness;
   }
 
-  it('leaves final replies untouched by default', async () => {
+  it('filters final replies by default and allows an explicit opt-out', async () => {
     const h = await setup();
     h.llm.controller.reply = '答案是内部口令';
 
     await h.send(groupEvent({ text: '请回答', isAtBot: true }));
 
     expect(h.llm.calls).toHaveLength(1);
+    expect(JSON.stringify(h.delivered.at(-1)?.content)).not.toContain('内部口令');
+    expect(lastTrace(h).gates).toContainEqual(
+      expect.objectContaining({ node: 'safety_gate', allowed: false, reason: 'sensitive_word_outbound' }),
+    );
+    h.ctx.pipeline.updateConfig!({ blockedWords: ['内部口令'], alsoUseInResponse: false });
+    await h.send(groupEvent({ text: '请回答', isAtBot: true }));
+    expect(h.llm.calls).toHaveLength(2);
     expect(JSON.stringify(h.delivered.at(-1)?.content)).toContain('内部口令');
     expect(lastTrace(h).gates).not.toContainEqual(
       expect.objectContaining({ node: 'safety_gate', allowed: false, reason: 'sensitive_word_outbound' }),
@@ -585,6 +593,7 @@ describe('L2 outbound blocked-word review', () => {
 
   it('keeps raw streaming and final text when outbound review is off', async () => {
     const h = await setup();
+    h.ctx.pipeline.updateConfig!({ blockedWords: ['内部口令'], alsoUseInResponse: false });
     h.llm.controller.reply = '原样回复内部口令';
     const progress: ProgressEvent[] = [];
     const original = h.llm.service.chat.bind(h.llm.service);

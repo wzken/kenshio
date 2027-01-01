@@ -79,19 +79,19 @@ describe('GUARD-01 唤醒守卫', () => {
     expect(cooldown.waitMs).toBe(30_000);
   });
 
-  it('GUARD-01: @全体成员默认放行，仅显式开启 ignoreAtAll 时忽略', () => {
+  it('GUARD-01: @全体成员默认忽略，显式关闭 ignoreAtAll 时放行', () => {
     expect(
       evaluateWakeGate({
         impulse: impulse({ text: '@全体成员 开会', mentionsAll: true, isAtBot: true }),
         config: {},
       }).route,
-    ).toBe('chat');
+    ).toBe('ignore');
     expect(
       evaluateWakeGate({
         impulse: impulse({ text: '@全体成员 开会', mentionsAll: true, isAtBot: true }),
-        config: { ignoreAtAll: true },
+        config: { ignoreAtAll: false },
       }).route,
-    ).toBe('ignore');
+    ).toBe('chat');
   });
 
   it('GUARD-01: 群聊上一轮已唤醒时，普通后续消息仍走旁听', () => {

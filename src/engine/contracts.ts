@@ -4,6 +4,7 @@ import type { ApprovalService, AuthService, ChatType, ForwardNode, QuotedMessage
 import type { DeliveryReceipt, InboundMessage, OutboundMessage, PlatformManager } from '../runtime/platform-contracts.ts';
 import type { LinkRelation, PrivacyWall, RecallDebug, RecallPath, RecallService, ScopeKey, SenderRole, Visibility } from '../ledger/contracts.ts';
 import type { MediaAsset, MediaVault } from '../runtime/media-contracts.ts';
+import type { Participation } from '../shared/social.ts';
 
 // ---------- 8 节点显式状态图（M3 实现，M1 定契约） ----------
 
@@ -134,11 +135,12 @@ export interface UnifiedImpulse {
   meta?: Record<string, unknown>;
 }
 
-/** Ordinary normalized inputs before the wake gate. Excludes memory dialog candidates. */
+/** Ordinary inputs before wake, or once an ambiguous reply falls back to chat. Never confirmed controls. */
 export const turnInputObserved = Symbol('turn/input-observed');
 /** Synchronous, local, post-selection contributions to the dynamic prompt only. */
 export const turnContextHint = Symbol('turn/context-hint');
-export type ObservedTurnInput = Readonly<Pick<UnifiedImpulse, 'kind' | 'scopeKey' | 'receivedAt' | 'skipMemory' | 'text'>>;
+export type ObservedTurnInput = Readonly<Pick<UnifiedImpulse, 'kind' | 'scopeKey' | 'receivedAt' | 'skipMemory' | 'text'>
+  & { directed?: boolean }>;
 
 declare module '../host/context.ts' {
   interface Events {
@@ -549,6 +551,8 @@ export interface ProactiveHushConfig {
 
 export interface ProactiveConfig {
   enabled: boolean;
+  /** Group interaction style. Does not grant a scope, media or network permission. */
+  participation?: Participation;
   /** 白名单为空即全关；非空时只允许列出的 scope。 */
   allowedScopes: readonly ScopeKey[];
   quietHours?: ProactiveQuietHours;
@@ -701,6 +705,8 @@ function normalizeProactiveConfigSection(
     ? base.quietHours ? { ...base.quietHours } : undefined
     : quietHoursOf(input.quietHours, base.quietHours);
   const timezoneRaw = typeof input.timezone === 'string' ? input.timezone.trim() : base.timezone;
+  const participation = input.participation === 'called' || input.participation === 'natural' || input.participation === 'lively'
+    ? input.participation : base.participation;
   const allowedScopesRaw = Array.isArray(input.allowedScopes) ? input.allowedScopes : base.allowedScopes;
   const allowedScopes: ScopeKey[] = [];
   for (const scope of allowedScopesRaw.slice(0, 100)) {
@@ -858,6 +864,7 @@ function normalizeProactiveConfigSection(
 
   return {
     enabled: typeof input.enabled === 'boolean' ? input.enabled : base.enabled,
+    ...(participation ? { participation } : {}),
     allowedScopes,
     ...(quietHours ? { quietHours } : {}),
     ...(timezoneRaw && timezoneRaw.length <= 64 ? { timezone: timezoneRaw } : {}),

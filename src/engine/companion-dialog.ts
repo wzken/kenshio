@@ -3,7 +3,7 @@ import type { Database } from 'better-sqlite3';
 import type { ScopeKey } from '../contracts.ts';
 import { cancelCompanionFollowups, companionPaused, hasCompanionConsent } from '../ledger/companion-consent.ts';
 import { CONNECTION_LIMIT, appointmentClause, connectionCareUsed, connectionClause, connectionSources, connectionStop,
-  readConnectionBook, revokeConnectionCare, saveConnectionBook, sourceColumns, type ConnectionSource } from '../ledger/connection.ts';
+  readConnectionBook, revokeConnectionCare, saveConnectionBook, connectionSourceRows, type ConnectionSource } from '../ledger/connection.ts';
 import { memoryConsentSnapshot } from '../ledger/memory-consent.ts';
 import { companionRequest, connectionTopic, explicitState } from '../ledger/semantic-memory.ts';
 import { memoryDate } from '../ledger/memory-time.ts';
@@ -167,8 +167,8 @@ function proposal(input: PersonalMemoryInput, owner: string, line: string, zone:
   if (!request) return instructions;
   let source: ConnectionSource | undefined;
   if (request.needsSource) {
-    const rows = db.prepare<unknown[], ConnectionSource>(`SELECT ${sourceColumns} FROM atoms a WHERE ${clause.sql}
-      AND a.author_id=? AND a.created_at>=? ORDER BY a.seq DESC LIMIT 4`).all(...clause.params, owner, now - 1800_000);
+    const rows = connectionSourceRows(db, { sql: `${clause.sql} AND a.author_id=? AND a.created_at>=? ORDER BY a.seq DESC LIMIT 4`,
+      params: [...clause.params, owner, now - 1800_000] });
     const usable = rows.filter(row => availableSource(input, owner, row));
     if (!usable.length && request.indirect) return;
     if (usable.length !== 1 || (request.indirect && (usable[0] !== rows[0] || !explicitState(usable[0]!.content)))) {

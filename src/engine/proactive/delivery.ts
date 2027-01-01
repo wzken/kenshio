@@ -217,7 +217,7 @@ export function createProactiveDelivery({ options, privacy, personas, planner, n
       if (!media || !meme || config.actions?.allowMeme !== true) return { ok: false, error: 'meme_unavailable' };
       // 等待 Actor 时素材可能已经撤审；发送前再按当前会话复核。
       try {
-        if (media.canSendAsMeme(meme.sha256, viewerOf(input.scopeKey, now())) !== true) {
+        if (media.canSendAsMeme(meme.sha256, viewerOf(input.scopeKey, now()), String(meme.scopeKey)) !== true) {
           return { ok: false, error: 'meme_unavailable' };
         }
         content = { text: '', images: [media.blobPath(meme.sha256, meme.ext)] };

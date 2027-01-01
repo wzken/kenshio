@@ -23,6 +23,41 @@ interface WindowRow extends AtomWindowRow {
   observed: boolean;
 }
 
+interface FocusRow {
+  id: string;
+  messageId: string | null;
+  threadId: string | null;
+  origin: string | null;
+  impulseId: string | null;
+  platformMessageId: string | null;
+  socialTarget: string | null;
+}
+
+/** Only intersect an already visible window. No secondary lookup by a platform
+ * id, which can collide across groups or adapters. Assistant replies inherit
+ * their topic from the actual in-window impulse, never from message adjacency. */
+function focusedRows(rows: (WindowRow & FocusRow)[], focus: NonNullable<WorkingMemoryInput['recentFocus']>) {
+  const related = new Set(focus.relatedIds?.slice(-32));
+  const sources = new Map<string, WindowRow & FocusRow>();
+  for (const row of rows) {
+    if (row.origin === 'inbound' && row.author_id && !row.source && row.threadId === (focus.threadId ?? null)) {
+      sources.set(row.id, row);
+    }
+  }
+  const mentioned = (id: string | null) => !!id && related.has(id);
+  return rows.filter(row => {
+    const reply = row.source === 'reply.send' && row.author_id === null;
+    const source = sources.get(reply ? row.impulseId ?? '' : row.id);
+    if (!source) return false;
+    if (focus.groupReview) return true;
+    if (focus.replyTo && (focus.replyTo === source.messageId || (reply && focus.replyTo === row.platformMessageId))) return true;
+    if (focus.requester !== undefined && source.author_id !== focus.requester) return false;
+    if (source.socialTarget === null ? /[@＠]/u.test(source.content)
+      : source.socialTarget !== 'bot' && source.socialTarget !== 'open') return false;
+    return (!related.size && !focus.replyTo) || mentioned(source.messageId) || (reply && mentioned(row.platformMessageId));
+  });
+}
+
 function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
   const raw = Number.isFinite(value) ? Math.floor(value as number) : fallback;
   return Math.max(min, Math.min(max, raw));
@@ -55,11 +90,17 @@ export function createRecentHistoryService(
     const consent = memoryConsentSnapshot(db, input.scopeKey);
     const windowKey = JSON.stringify([input.scopeKey, input.personaContext?.memoryMode === 'persona'
       ? input.personaContext.personaId : null]);
+    const focus = input.viewer.chatType === 'group' ? input.recentFocus : undefined;
+    // A compact or topic-specific turn must not evict context for a later full turn.
     const cachedFloor = windowFloors.get(windowKey);
     // Replay/Fork 可能回溯历史 currentSeq：仅当 floor < currentSeq 时生效，避免静默清空窗口。
     const floor = cachedFloor !== undefined && cachedFloor < currentSeq ? cachedFloor : undefined;
     const floorSql = floor === undefined ? '' : ' AND a.seq > ?';
-    const baseSql = `SELECT a.seq, a.content, a.author_id, a.author_name, a.enriched_text,
+    const focusColumns = focus ? `a.id, a.message_id AS messageId,
+        json_extract(a.meta, '$.socialTarget') AS socialTarget,
+        json_extract(a.meta, '$.threadId') AS threadId, json_extract(a.meta, '$.origin') AS origin,
+        json_extract(a.meta, '$.impulseId') AS impulseId, json_extract(a.meta, '$.platformMessageId') AS platformMessageId,` : '';
+    const baseSql = `SELECT ${focusColumns} a.seq, a.content, a.author_id, a.author_name, a.enriched_text,
         CASE WHEN json_valid(a.meta) THEN json_extract(a.meta, '$.source') END AS source
       FROM atoms a
        WHERE a.seq < ? AND a.scope_key = ? AND a.kind = 'utterance'
@@ -88,6 +129,7 @@ export function createRecentHistoryService(
       ...activeRows.map((row) => ({ ...row, observed: false })),
       ...observedRows.map((row) => ({ ...row, observed: true })),
     ].filter(row => !consent.restricted(`${row.content}\n${row.enriched_text ?? ''}`)).sort((a, b) => a.seq - b.seq);
+    if (focus) rows = focusedRows(rows as (WindowRow & FocusRow)[], focus);
     const linesOf = (inputRows: readonly WindowRow[]): string[] => inputRows.map((row) => {
       const author = row.source === 'reply.send' ? '助手' : row.author_name ?? row.author_id ?? '群友';
       const enriched = row.enriched_text ? `\n  富化：${row.enriched_text}` : '';
@@ -113,7 +155,7 @@ export function createRecentHistoryService(
       let evictCount = Math.max(1, Math.ceil(rows.length * WINDOW_EVICT_RATIO));
       while (evictCount < rows.length && !fitsFrom(evictCount)) evictCount += 1;
       if (evictCount >= rows.length) evictCount = rows.length - 1;
-      if (cachedFloor === undefined || rows[evictCount - 1]!.seq > cachedFloor) {
+      if (!focus && (cachedFloor === undefined || rows[evictCount - 1]!.seq > cachedFloor)) {
         if (windowFloors.size >= 512 && !windowFloors.has(windowKey)) {
           const oldest = windowFloors.keys().next().value;
           if (oldest !== undefined) windowFloors.delete(oldest);

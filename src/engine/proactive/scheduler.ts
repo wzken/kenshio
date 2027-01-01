@@ -334,6 +334,9 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     planningSignal?.throwIfAborted();
     const config = scopeConfig(scopeKey);
     if (!config?.enabled || !config.allowedScopes.includes(scopeKey)) return 0;
+    // A managed group participates on fresh inbound opportunities, never by
+    // reinterpreting old traffic on a later tick. Explicit reminders are separate.
+    if (config.participation && chatTypeOf(scopeKey) === 'group') return 0;
     const consentRevision = permission(scopeKey);
     if (consentRevision === undefined) return 0;
     let probe: ReturnType<typeof careProbe> | undefined;

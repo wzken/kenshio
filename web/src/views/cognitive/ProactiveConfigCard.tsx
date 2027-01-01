@@ -16,10 +16,14 @@ import {
   type StudioProactiveConfig,
 } from '../../lib/studio-api';
 import { formatScopeKey } from '../../lib/humanize';
-import { friendlyError } from '../../lib/ui-errors';
+import { isApiStatus } from '../../lib/ui-errors';
 import { emitToast as showToast } from '../../lib/use-toast';
-import { Button, Select, Switch } from '../../components/ui/coss';
-import { cn } from '../../lib/utils';
+import { Button, Modal, Select, Switch } from '../../components/ui/coss';
+import { cn, errorCopy } from '../../lib/utils';
+import { parseScopeKey } from '../../../../src/ledger/scope-key';
+import { groupLimitSummary, newGroupDefaults } from '../../../../src/shared/group-defaults';
+import { modeNames } from '../extensions/persona-preview';
+import { ParticipationPicker } from './ParticipationPicker';
 
 const DEFAULT_TIMEZONE = 'system';
 const DEFAULT_HUSH_KEYWORDS = ['闭嘴', '别吵', '别插嘴', '别说话', '好吵', '安静点', '退下', '滚'];
@@ -80,7 +84,8 @@ function hhmm(hour: number): string {
   return `${String(hour).padStart(2, '0')}:00`;
 }
 
-function defaults(scopeKey: string): Required<Omit<StudioProactiveConfig, 'suppressedUntil'>> & {
+function defaults(scopeKey: string): Required<Omit<StudioProactiveConfig, 'suppressedUntil' | 'participation'>> & {
+  participation?: StudioProactiveConfig['participation'];
   suppressedUntil: number | null;
 } {
   return {
@@ -162,7 +167,8 @@ function normalize(input: StudioProactiveConfig | null, scopeKey: string): Norma
   const base = defaults(scopeKey);
   if (!input) return base;
   return {
-    enabled: input.enabled === true,
+    participation: input.participation,
+    enabled: input.enabled === true && input.allowedScopes?.includes(scopeKey) === true,
     allowedScopes: Array.isArray(input.allowedScopes) ? [...input.allowedScopes] : base.allowedScopes,
     quietHours: input.quietHours ?? base.quietHours,
     timezone: typeof input.timezone === 'string' && input.timezone.trim() ? input.timezone.trim() : base.timezone,
@@ -470,16 +476,26 @@ const NUM_INPUT_CLS =
 
 export function ProactiveConfigCard({
   scopeKey,
+  learningEnabled,
   proactive,
   onSaved,
 }: {
   scopeKey: string;
+  learningEnabled: boolean;
   proactive: StudioProactive | null;
   onSaved: () => void;
 }): React.JSX.Element {
   const [config, setConfig] = React.useState<NormalizedProactive>(() => normalize(proactive?.config ?? null, scopeKey));
   const [saving, setSaving] = React.useState(false);
-  const [clearingHush, setClearingHush] = React.useState(false);
+  const [review, setReview] = React.useState<StudioProactiveConfig>();
+  const [conflict, setConflict] = React.useState(false);
+  const scope = parseScopeKey(scopeKey);
+  const group = scope?.chatType === 'group';
+  const supportsLive = /^(?:qq|telegram)(?:-[a-z][a-z0-9_]{0,23})?$/.test(scope?.network ?? '');
+  const saved = React.useMemo(() => normalize(proactive?.config ?? null, scopeKey), [proactive, scopeKey]);
+  const dirty = JSON.stringify(config) !== JSON.stringify(saved);
+  const touched = React.useRef(new Set<keyof NormalizedProactive>());
+  const live = group && (config.participation === 'natural' || config.participation === 'lively');
   const [activePreset, setActivePreset] = React.useState<PresetId | null>(null);
   const [detailOpen, setDetailOpen] = React.useState(false);
   const [detailTab, setDetailTab] = React.useState<DetailTab>('base');
@@ -493,9 +509,12 @@ export function ProactiveConfigCard({
   });
 
   React.useEffect(() => {
-    setConfig(normalize(proactive?.config ?? null, scopeKey));
+    touched.current.clear();
+    setConfig(saved);
     setActivePreset(null);
-  }, [proactive, scopeKey]);
+    setReview(undefined);
+    setConflict(false);
+  }, [saved]);
 
   const toggleSection = (key: SectionKey) => {
     setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -518,20 +537,39 @@ export function ProactiveConfigCard({
   );
 
   const update = <K extends keyof NormalizedProactive>(key: K, value: NormalizedProactive[K]): void => {
+    touched.current.add(key);
     setActivePreset(null);
     setConfig((current) => ({ ...current, [key]: value }));
   };
 
-  const buildPayload = (source: NormalizedProactive, overrideSuppressed?: number | null): StudioProactiveConfig => {
+  const selectParticipation = (participation: NormalizedProactive['participation']) => {
+    setActivePreset(null);
+    const next = { ...config, participation };
+    if (proactive?.config === null) {
+      // Only untouched initial draft fields follow the style card. Changes in
+      // the advanced editor win, even if they equal an earlier preset value.
+      const limits = newGroupDefaults(participation) ?? saved;
+      for (const key of ['hourlyQuota', 'dailyQuota', 'cooldownMinutes'] as const) {
+        if (!touched.current.has(key)) next[key] = limits[key];
+      }
+      if (!touched.current.has('quietHours')) next.quietHours = limits.quietHours;
+      if (!touched.current.has('rhythm')) next.rhythm = { ...config.rhythm, enabled: limits.rhythm.enabled };
+      if (!touched.current.has('hush')) next.hush = { ...config.hush, enabled: limits.hush.enabled };
+    }
+    setConfig(next);
+  };
+
+  const buildPayload = (source: NormalizedProactive): StudioProactiveConfig => {
     const minPause = clampNum(source.rhythm.minPauseSec, 60, 0, 3600, true);
     const maxPause = Math.max(minPause, clampNum(source.rhythm.maxPauseSec, 600, 60, 86400, true));
     return {
+      ...(group && source.participation ? { participation: source.participation } : {}),
       enabled: source.enabled === true,
       // 主动互动卡只服务当前空间；总开关即本空间白名单，不再维护全站多选列表。
       allowedScopes: source.enabled === true && scopeKey ? [scopeKey] : [],
       quietHours: { ...source.quietHours, start: hhmm(padHour(source.quietHours.start, 23)), end: hhmm(padHour(source.quietHours.end, 8)) },
       ...(source.timezone === 'system' ? {} : { timezone: source.timezone }),
-      suppressedUntil: overrideSuppressed !== undefined ? overrideSuppressed : source.suppressedUntil,
+      suppressedUntil: source.suppressedUntil,
       hourlyQuota: clampNum(source.hourlyQuota, 3, 0, 1000, true),
       dailyQuota: clampNum(source.dailyQuota, 12, 0, 10000, true),
       cooldownMinutes: clampNum(source.cooldownMinutes, 30, 0, 10080, true),
@@ -599,71 +637,51 @@ export function ProactiveConfigCard({
     };
   };
 
+  const reviewChanges = () => {
+    if (!scopeKey || saving || !proactive || conflict) return;
+    const payload = buildPayload(config);
+    if (proactive.config) {
+      // A mode-only change must not implicitly enable the scope, rewrite its
+      // allowlist, or install defaults for unrelated advanced settings.
+      const before = buildPayload(saved);
+      const changes = Object.entries(payload).filter(([key, value]) =>
+        JSON.stringify(value) !== JSON.stringify(before[key as keyof StudioProactiveConfig]));
+      const next = { ...proactive.config, ...Object.fromEntries(changes) };
+      if (!payload.participation) delete next.participation;
+      if (!payload.timezone) delete next.timezone;
+      setReview(next);
+    } else setReview(payload);
+  };
+
   const save = async (): Promise<void> => {
-    if (!scopeKey) {
-      showToast('请先选择对话空间后再保存。', 'error');
-      return;
-    }
+    if (!scopeKey || !review || saving || !proactive || conflict) return;
     setSaving(true);
     try {
-      const payload = buildPayload(config);
-      await saveProactive(scopeKey, payload);
-      setConfig(normalize(payload, scopeKey));
-      showToast('主动互动 2.0 策略已保存，下一轮调度立即生效。', 'success');
+      await saveProactive(scopeKey, review, proactive.version, group, !!proactive.config?.timezone && !review.timezone);
+      showToast('当前对话空间的互动设置已保存。', 'success');
       onSaved();
     } catch (err) {
-      showToast(`${friendlyError(err)} 请检查各模块参数范围与对话空间设置后重试。`, 'error');
+      if (isApiStatus(err, 409)) setConflict(true);
+      showToast(errorCopy('未能确认保存结果', '请刷新后核对策略', err), 'error');
     } finally {
       setSaving(false);
+      setReview(undefined);
     }
   };
 
-  const applyPresetNow = async (preset: PresetId): Promise<void> => {
-    const next = applyPreset(config, preset);
-    setConfig(next);
+  const applyPresetToDraft = (preset: PresetId) => {
+    for (const key of ['hourlyQuota', 'dailyQuota', 'cooldownMinutes', 'rhythm', 'hush'] as const) touched.current.add(key);
+    setConfig({ ...applyPreset(config, preset), enabled: config.enabled });
     setActivePreset(preset);
-    const presetLabel = PRESETS.find((item) => item.id === preset)?.label ?? preset;
-    if (!scopeKey) {
-      showToast(`已填入「${presetLabel}」参数，请先选择对话空间再保存。`, 'info');
-      return;
-    }
-    setSaving(true);
-    try {
-      const payload = buildPayload(next);
-      await saveProactive(scopeKey, payload);
-      setConfig(normalize(payload, scopeKey));
-      showToast(`已一键应用「${presetLabel}」并热生效，可在详细参数中继续微调。`, 'success');
-      onSaved();
-    } catch (err) {
-      showToast(`${friendlyError(err)} 预设参数已保留在草稿中，可稍后重试保存。`, 'error');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const clearSuppressed = async (): Promise<void> => {
-    if (!scopeKey) return;
-    setClearingHush(true);
-    try {
-      const payload = buildPayload(config, null);
-      await saveProactive(scopeKey, payload);
-      setConfig(normalize(payload, scopeKey));
-      showToast('已解除本空间的冷静期，可重新参与调度。', 'success');
-      onSaved();
-    } catch (err) {
-      showToast(`${friendlyError(err)} 请稍后重试解除冷静期。`, 'error');
-    } finally {
-      setClearingHush(false);
-    }
+    showToast('已一键应用到草稿；不改变本空间总开关。请核对后再保存。', 'info');
   };
 
   const quotaUsed = telemetry?.sentLast24h ?? 0;
-  const quotaMax = Math.max(1, telemetry?.dailyQuota ?? config.dailyQuota);
-  const quotaPct = Math.min(100, (quotaUsed / quotaMax) * 100);
+  const quotaMax = Math.max(0, dirty ? config.dailyQuota : telemetry?.dailyQuota ?? config.dailyQuota);
   const reactUsed = telemetry?.reactSentLast24h ?? 0;
   const reactMax = Math.max(0, telemetry?.reactDailyQuota ?? config.actions.reactDailyQuota ?? 15);
   const nextIn = telemetry?.nextAllowedAt ? Math.max(0, telemetry.nextAllowedAt - Date.now()) : 0;
-  const suppressedUntil = telemetry?.suppressedUntil ?? config.suppressedUntil ?? null;
+  const suppressedUntil = saved.suppressedUntil;
   const inCooldown = typeof suppressedUntil === 'number' && suppressedUntil > Date.now();
   const suppressedMinutesLeft = inCooldown ? Math.ceil((suppressedUntil - Date.now()) / 60_000) : 0;
 
@@ -676,46 +694,58 @@ export function ProactiveConfigCard({
   ].filter(Boolean).length;
 
   return (
-    <section className="min-w-0 border-t border-black/[0.07] pt-4 dark:border-white/[0.07]" data-testid="proactive-config-card">
-      <div className="space-y-2.5 rounded-2xl border border-black/[0.07] bg-white/75 p-3 dark:border-white/[0.07] dark:bg-white/[0.025]">
+    <section className="min-w-0" data-testid="proactive-config-card" data-config-dirty={dirty || saving}>
+      <fieldset className="min-w-0 space-y-3" disabled={saving || !proactive}>
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">主动互动策略</h3>
-            <p className="mt-0.5 text-[12px] text-zinc-500">仅对当前对话空间生效，开关关闭即暂停本空间自动回复</p>
+            <h3 className="text-sm font-semibold">{group ? '本群相处方式' : '主动互动策略'}</h3>
+            <p className="mt-1 text-[12px] text-[var(--coss-muted)]">{formatScopeKey(scopeKey).label} · {saved.enabled ? '本空间已允许' : '本空间未开启'}{group && ` · ${saved.participation ? modeNames[saved.participation] : '定时策略'}`}{dirty && ' · 有未保存的修改'}</p>
           </div>
-          <label className="inline-flex cursor-pointer items-center gap-2 text-[13px] font-medium text-zinc-700 dark:text-zinc-300">
+          <label className="inline-flex cursor-pointer items-center gap-2 text-[13px] font-medium">
             <span>本空间总开关</span>
-            <Switch checked={config.enabled === true} onCheckedChange={(checked) => update('enabled', checked)} />
+            <Switch aria-label="本空间总开关" checked={config.enabled} onCheckedChange={(checked) => update('enabled', checked)} />
           </label>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5" role="group" aria-label="主动互动场景预设">
+        {group && <ParticipationPicker mode={config.participation} enabled={config.enabled} runtimeEnabled={proactive?.runtimeEnabled === true}
+          supportsLive={supportsLive} learningEnabled={learningEnabled}
+          onChange={selectParticipation} />}
+        {live && <div className="group-policy-summary" role="status">
+          <p>{groupLimitSummary(config)}</p>
+          <p>{config.rhythm.enabled ? '热聊时退让' : '热聊保护关闭'} · {config.hush.enabled ? '收到明确制止会暂停' : '负反馈暂停关闭'} · {proactive?.config && !proactive.config.quietHours && !touched.current.has('quietHours')
+            ? '未设免打扰' : `${config.quietHours.start}–${config.quietHours.end} 免打扰`}</p>
+          {proactive?.config && config.participation !== saved.participation && <p>切换相处方式不会改动已保存的频率限制，可在「详细参数」另行调整。</p>}
+        </div>}
+        {!config.participation && <details open={!group}>
+          <summary className="cursor-pointer text-[12px] font-medium text-[var(--coss-muted)]">定时互动预设 · 只填入草稿</summary>
+        <div className="mt-2 grid grid-cols-3 gap-1.5" role="group" aria-label="主动互动场景预设">
           {PRESETS.map((preset) => {
             const active = activePreset === preset.id;
             return (
               <button
                 key={preset.id}
                 type="button"
-                title={`${preset.desc}；点击一键应用并热生效`}
+                title={`${preset.desc}；点击一键应用到草稿`}
+                aria-pressed={active}
                 disabled={saving}
-                onClick={() => void applyPresetNow(preset.id)}
+                onClick={() => applyPresetToDraft(preset.id)}
                 className={cn(
                   'cursor-pointer rounded-full border px-2.5 py-1.5 text-[12px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-60',
                   active
-                    ? 'border-teal-600 bg-teal-600 text-white'
-                    : 'border-zinc-200 bg-white text-zinc-600 hover:border-teal-300 hover:text-teal-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:text-teal-300',
+                    ? 'border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)] text-[var(--coss-brand-fg)]'
+                    : 'border-[var(--coss-border)] text-[var(--coss-muted)] hover:text-[var(--coss-brand-fg)]',
                 )}
               >
                 {preset.label}
               </button>
             );
           })}
-        </div>
+        </div></details>}
 
-        <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-zinc-500">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--coss-border)] pt-3 text-[12px] text-[var(--coss-muted)]">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
             <span>
-              今日 <b className="font-mono text-zinc-700 dark:text-zinc-200">{quotaUsed}/{quotaMax}</b>
+              近 24 小时 <b className="font-mono text-zinc-700 dark:text-zinc-200">{quotaUsed}/{quotaMax}</b>
               {config.actions.allowReact && (
                 <span className="ml-2">贴表情 <b className="font-mono text-zinc-700 dark:text-zinc-200">{reactUsed}/{reactMax}</b></span>
               )}
@@ -723,29 +753,55 @@ export function ProactiveConfigCard({
             <span className={cn(inCooldown && 'text-amber-700 dark:text-amber-300')}>
               {inCooldown
                 ? `冷静期约 ${suppressedMinutesLeft} 分钟`
-                : quotaPct >= 100
-                  ? '今日配额已满'
+                : quotaUsed >= quotaMax
+                  ? '配额已满'
+                  : !saved.enabled || !proactive?.runtimeEnabled || group
+                    ? ''
                   : nextIn > 0
                     ? `约 ${Math.ceil(nextIn / 60_000)} 分钟后可再触发`
-                    : '当前可触发'}
+                    : ''}
             </span>
             {inCooldown && (
               <button
                 type="button"
                 className="cursor-pointer text-amber-700 underline-offset-2 hover:underline disabled:opacity-60 dark:text-amber-300"
-                disabled={clearingHush}
-                onClick={() => void clearSuppressed()}
+                disabled={dirty || conflict}
+                onClick={() => { if (proactive?.config) setReview({ ...proactive.config, suppressedUntil: null }); }}
               >
                 解除冷静期
               </button>
             )}
           </div>
-          <Button variant="outline" size="xs" disabled={!scopeKey} onClick={() => setDetailOpen(true)}>
+          <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" disabled={!scopeKey} onClick={() => setDetailOpen(true)}>
             <SlidersHorizontal className="size-3" />
             详细参数
           </Button>
+          {dirty && <Button variant="ghost" size="sm" onClick={() => { touched.current.clear(); setConfig(saved); setActivePreset(null); }}>还原草稿</Button>}
+          <Button variant="brand" size="sm" onClick={reviewChanges} disabled={!dirty || conflict}>{group ? '保存相处方式' : '保存设置'}</Button>
+          </div>
         </div>
-      </div>
+        {conflict && <p role="alert" className="text-sm text-[var(--coss-warning-fg)]">策略已更新，草稿未覆盖其他人的修改。<Button variant="outline" size="xs" onClick={onSaved}>放弃草稿并刷新</Button></p>}
+      </fieldset>
+
+      <Modal open={Boolean(review)} title="确认互动设置" size="sm" preventClose={saving}
+        onOpenChange={open => { if (!open) setReview(undefined); }}
+        footer={<><Button variant="outline" size="sm" disabled={saving} onClick={() => setReview(undefined)}>取消</Button>
+          <Button variant="brand" size="sm" loading={saving} onClick={() => void save()}>确认保存</Button></>}>
+        {review && <div className="space-y-2.5 text-[13px] leading-relaxed wrap-anywhere">
+          <p>仅修改 <strong>{formatScopeKey(scopeKey).label}</strong>{group ? ` · ${review.participation ? modeNames[review.participation] : '定时策略'}` : ''}</p>
+          {review.enabled && review.allowedScopes?.includes(scopeKey)
+            ? <p>{saved.enabled ? '保留' : '开启'}本空间主动互动并{saved.enabled ? '保留' : '加入'}当前空间白名单。{proactive?.runtimeEnabled ? '实际发送仍受人格、权限与频率限制。' : '整机功能尚未开启，设置将保留。'}</p>
+            : <p>本空间主动互动将保持关闭或暂停，不主动发言。</p>}
+          {group && <p>{review.participation ? '停止本群定时自动搭话。' : '按定时策略判断是否主动搭话。'}明确安排的跟进仍受总开关和跟进策略约束，不更改私聊、联网或记忆许可。</p>}
+          {group && review.participation && review.participation !== 'called' && (!supportsLive || !learningEnabled)
+            && <p>实时接话只适用于已开启「读写与学习」的 OneBot 或 Telegram 真实群聊；当前仅保留相处设置。</p>}
+          {live && <p>{groupLimitSummary(config)}热聊保护：{review.rhythm?.enabled ? '开启' : '关闭'} · 负反馈暂停：{review.hush?.enabled ? '开启' : '关闭'}。</p>}
+          {review.quietHours && <p>免打扰 {review.quietHours.start} – {review.quietHours.end}（{review.quietHours.timezone ?? review.timezone ?? '系统时区'}）</p>}
+          {inCooldown && review.suppressedUntil === null && <p>本次将解除冷静期。</p>}
+          <p className="text-[var(--coss-muted)]">贴表情：{review.actions?.allowReact ? '允许' : '关闭'} · 表情包：{review.actions?.allowMeme ? '允许' : '关闭'} · 跟进：{review.followUp?.enabled ? '开启' : '关闭'}</p>
+        </div>}
+      </Modal>
 
       {detailOpen && (
         <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true" aria-label="主动互动详细参数">
@@ -760,7 +816,7 @@ export function ProactiveConfigCard({
               <div>
                 <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">主动互动 · 详细参数</h3>
                 <p className="mt-0.5 text-[12px] text-zinc-500">
-                  {scopeKey ? formatScopeKey(scopeKey).label : '未选择对话空间'} · 保存后立即热生效
+                  {scopeKey ? formatScopeKey(scopeKey).label : '未选择对话空间'} · {config.participation ? '已选相处方式时，定时搭话信号不会触发。' : '保存前可核对修改'}
                 </p>
               </div>
               <button
@@ -804,7 +860,8 @@ export function ProactiveConfigCard({
         >
           <div className="rounded-lg border border-black/[0.06] bg-zinc-50/70 px-3 py-2 text-[12px] text-zinc-500 dark:border-white/[0.06] dark:bg-white/[0.02]">
             当前空间：<b className="font-medium text-zinc-800 dark:text-zinc-100">{scopeKey ? formatScopeKey(scopeKey).label : '未选择'}</b>
-            <span className="ml-2">总开关开启时自动写入白名单，关闭时清空。</span>
+                <span className="ml-2">总开关开启时自动写入白名单，关闭时清空。</span>
+                {live && <p>正常对话不占用临场发言间隔。贴表情另有额度和冷却。</p>}
           </div>
 
           <div className="grid gap-3 sm:grid-cols-2">
@@ -906,16 +963,16 @@ export function ProactiveConfigCard({
         {/* 2. 触发信号（5 项独立开关） */}
         <details className={cn('rounded-xl border border-black/[0.08] bg-white dark:border-white/[0.08] dark:bg-[#14161a]', detailTab !== 'signals' && 'hidden')}>
           <summary className="cursor-pointer px-3.5 py-3 text-[12.5px] font-semibold text-zinc-800 dark:text-zinc-100">
-            触发信号与权重 / 阈值（高级，默认折叠）
+            {config.participation ? '已安排的定时跟进' : '触发信号与权重 / 阈值（高级，默认折叠）'}
           </summary>
           <div className="border-t border-black/[0.06] p-2 dark:border-white/[0.07]">
         <CollapsibleModule
           title="触发信号"
-          desc="决定什么情况下值得主动搭话：未竟跟进、未答提问、记忆增量、兴趣雷达与破冰"
+          desc={config.participation ? '仅影响已约定的跟进，不决定临场接话。' : '决定什么情况下值得主动搭话：未竟跟进、未答提问、记忆增量、兴趣雷达与破冰'}
           icon={<Sparkles className="size-3.5" />}
           open={openSections.signals}
           onToggleOpen={() => toggleSection('signals')}
-          statusText={`已开 ${activeSignalsCount}/5 项`}
+          statusText={config.participation ? (config.followUp.enabled ? '已开启' : '已关闭') : `已开 ${activeSignalsCount}/5 项`}
           className={detailTab !== 'signals' ? 'hidden' : undefined}
         >
           <div className="space-y-2.5">
@@ -954,6 +1011,7 @@ export function ProactiveConfigCard({
               )}
             </div>
 
+            {!config.participation && <>
             {/* 未答提问补位 */}
             <div className="rounded-lg border border-black/[0.06] bg-zinc-50/50 p-3 dark:border-white/[0.06] dark:bg-white/[0.02]">
               <div className="flex items-center justify-between gap-2">
@@ -1208,6 +1266,7 @@ export function ProactiveConfigCard({
                 </div>
               )}
             </div>
+            </>}
           </div>
         </CollapsibleModule>
           </div>
@@ -1216,7 +1275,7 @@ export function ProactiveConfigCard({
         {/* 3. 群聊节拍门控 */}
         <CollapsibleModule
           title="群聊节拍门控"
-          desc="热聊高峰期自动退让不抢麦，瞄准话题自然停顿的换气窗再接话（仅群聊生效）"
+          desc={live ? '临场接话只看热聊保护，不等换气窗。换气窗只用于定时策略和跟进。' : '热聊高峰期自动退让不抢麦，瞄准话题自然停顿的换气窗再接话（仅群聊生效）'}
           icon={<Activity className="size-3.5" />}
           open={openSections.rhythm}
           onToggleOpen={() => toggleSection('rhythm')}
@@ -1466,7 +1525,7 @@ export function ProactiveConfigCard({
         {/* 5. 负反馈即刻止损 */}
         <CollapsibleModule
           title="负反馈即刻止损"
-          desc="主动发言后若收到“闭嘴/别吵”等短负反馈，立刻静音冷静、不顶嘴也不误判为好评"
+          desc={live ? '针对机器人的明确制止才会暂停主动发言，不把群友互相说话当成制止。' : '主动发言后若收到“闭嘴/别吵”等短负反馈，立刻静音冷静、不顶嘴也不误判为好评'}
           icon={<VolumeX className="size-3.5" />}
           open={openSections.hush}
           onToggleOpen={() => toggleSection('hush')}
@@ -1532,7 +1591,7 @@ export function ProactiveConfigCard({
         {/* 6. 智能复核闸门 */}
         <CollapsibleModule
           title="智能复核闸门"
-          desc="发消息前由判定模型二次把关开口时机与打扰风险，超时自动保持静默"
+          desc="开启后，候选发言可能额外调用模型，发送会话标识和近期文字并产生费用。无法判断时不发言。"
           icon={<ShieldAlert className="size-3.5" />}
           open={openSections.judge}
           onToggleOpen={() => toggleSection('judge')}
@@ -1595,10 +1654,10 @@ export function ProactiveConfigCard({
                 variant="brand"
                 size="sm"
                 loading={saving}
-                disabled={!scopeKey}
-                onClick={() => void save()}
+                disabled={!scopeKey || !dirty || conflict}
+                onClick={() => { setDetailOpen(false); reviewChanges(); }}
               >
-                {saving ? '保存中…' : '保存并热生效'}
+                {saving ? '保存中…' : '核对并保存'}
               </Button>
             </div>
           </aside>

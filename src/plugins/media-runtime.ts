@@ -1,5 +1,6 @@
 import type { Context, PluginConfigSchema } from '../contracts.ts';
 import { createMediaVault } from '../runtime/media-vault.ts';
+import { installMemeSharing } from '../runtime/meme-sharing.ts';
 import { createAsrEnricher, createVisionEnricher } from '../runtime/media-ingest.ts';
 import { createBuiltinToolRegistry } from '../engine/builtin-tools.ts';
 import { registerMemeCommand } from '../engine/meme-command.ts';
@@ -15,7 +16,7 @@ export const schema: PluginConfigSchema = {
   title: '媒体与表情包',
   fields: {
     memeCollectionEnabled: { ...toggle, label: '允许收藏表情包', help: '控制收藏指令、手工与自动入库。关闭后仍可使用已审核的库存。' },
-    memeAutoPromoteEnabled: { ...toggle, label: '自动入包与群图晋升', help: '关闭后不自动入包；手工收藏默认仅当前会话，显式指定公开除外。' },
+    memeAutoPromoteEnabled: { ...toggle, label: '自动收藏到原会话', help: '识别出的表情包只留在原会话。跨群共享须在媒体详情中逐张确认，私聊图片不可共享。' },
     sendMemeEnabled: { ...toggle, label: '允许聊天工具 send_meme', help: '关闭后不提供发图工具和表情库摘要。' },
     proactiveMemeEnabled: { ...toggle, label: '允许主动表情', help: '仍需在主动配置中为会话开启「允许表情包」。' },
   },
@@ -38,12 +39,12 @@ export function apply(ctx: Context, options: MediaRuntimeConfig): void {
     sendMemeEnabled = true, proactiveMemeEnabled = true } = options;
   if ([memeCollectionEnabled, memeAutoPromoteEnabled, sendMemeEnabled, proactiveMemeEnabled]
     .some((value) => typeof value !== 'boolean')) throw new TypeError('表情包开关必须为布尔值');
+  installMemeSharing(ctx.storage);
   const media = createMediaVault({
     db,
     dataDir,
     memeCollectionEnabled,
     autoIntakeMemes: memeAutoPromoteEnabled,
-    autoPromoteGroupMemesToGlobal: memeAutoPromoteEnabled,
     proactiveMemeEnabled,
     get indexConversation() { return ctx.sessionAccess.longTermMode === 'full'; },
     privacy,
@@ -118,7 +119,7 @@ export function apply(ctx: Context, options: MediaRuntimeConfig): void {
     const { total, topTags } = media.memeDigest({ scopeKey, viewer });
     if (total > 0) return `表情包：当前可用 ${total} 张，常见标签：${topTags.join('、') || '暂无标签'}`;
   });
-  if (memeCollectionEnabled) registerMemeCommand(ctx, { dataDir, memeAutoPromoteEnabled, sendMemeEnabled });
+  if (memeCollectionEnabled) registerMemeCommand(ctx, { dataDir, sendMemeEnabled });
 }
 
 /** 把内置常驻工具桥接进插件工具表：统一走 registry 的权限/审批/超时链。 */

@@ -7,9 +7,9 @@ import type {
   WorkingMemoryInput,
   WorkingMemoryOptions,
   WorkingMemorySegment,
-  Segment4PromptOptions,
 } from '../contracts.ts';
 import { createPrivacyWall } from './privacy.ts';
+import { identityLines, segment4Settings } from '../shared/turn-identity.ts';
 
 /**
  * 4 段式 WorkingMemoryAssembler。
@@ -25,12 +25,6 @@ import { createPrivacyWall } from './privacy.ts';
 const DEFAULT_CORE_BLOCK_LIMIT = 4;
 /** 4 段拼接的稳定分隔符：两行空行，避免段边界与段内换行混淆。 */
 const SEGMENT_SEPARATOR = '\n\n';
-const DEFAULT_SEGMENT4_OPTIONS: Readonly<Segment4PromptOptions> = {
-  datetimeSystemPrompt: true,
-  identifier: false,
-  groupNameDisplay: false,
-  promptPrefix: '{{prompt}}',
-};
 
 interface PersonaRow {
   id: string;
@@ -241,25 +235,11 @@ export function createWorkingMemoryAssembler(
   function buildSegment4(input: WorkingMemoryInput, currentSeq: number): WorkingMemorySegment {
     const current = input.current;
     const receivedAt = current.receivedAt ?? Date.now();
-    const options: Segment4PromptOptions = {
-      datetimeSystemPrompt: input.segment4?.datetimeSystemPrompt ?? DEFAULT_SEGMENT4_OPTIONS.datetimeSystemPrompt,
-      identifier: input.segment4?.identifier ?? DEFAULT_SEGMENT4_OPTIONS.identifier,
-      groupNameDisplay: input.segment4?.groupNameDisplay ?? DEFAULT_SEGMENT4_OPTIONS.groupNameDisplay,
-      promptPrefix: typeof input.segment4?.promptPrefix === 'string' && input.segment4.promptPrefix.trim()
-        ? input.segment4.promptPrefix
-        : DEFAULT_SEGMENT4_OPTIONS.promptPrefix,
-    };
+    const options = segment4Settings(input.segment4);
     const prompt = options.promptPrefix.includes('{{prompt}}')
       ? options.promptPrefix.replaceAll('{{prompt}}', current.text)
       : `${options.promptPrefix}${current.text}`;
-    const lines = ['### 当前刺激'];
-    if (options.groupNameDisplay && current.groupName) lines.push(`群名：${current.groupName}`);
-    if (options.identifier) {
-      const name = current.senderName?.trim();
-      const id = current.senderId?.trim();
-      const sender = name && id && name !== id ? `${name}（UID ${id}）` : name ?? id;
-      if (sender) lines.push(`发送者：${sender}`);
-    }
+    const lines = ['### 当前刺激', ...identityLines({ ...current, chatType: input.viewer.chatType }, options)];
     lines.push(prompt);
     if (current.enrichedText) lines.push(`富化：${current.enrichedText}`);
     if (current.quoted) {

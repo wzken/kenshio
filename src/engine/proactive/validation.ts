@@ -78,7 +78,7 @@ const PROACTIVE_NUMERIC_FIELDS: Readonly<Record<string, readonly NumericFieldRul
 };
 
 const PROACTIVE_EXTRA_FIELDS: Readonly<Record<string, readonly string[]>> = {
-  '': ['allowedScopes', 'timezone', 'suppressedUntil'],
+  '': ['allowedScopes', 'timezone', 'suppressedUntil', 'participation'],
   rhythm: ['busyAction'],
   interest: ['matcher', 'topics'],
   judge: ['mode'],
@@ -172,6 +172,10 @@ export function validateProactiveConfig(raw: unknown): { input: Record<string, u
   }
   const errors: string[] = [];
 
+  if (input.participation !== undefined && input.participation !== 'called'
+    && input.participation !== 'natural' && input.participation !== 'lively') {
+    errors.push('participation must be called, natural or lively');
+  }
   if (input.allowedScopes !== undefined) {
     if (!Array.isArray(input.allowedScopes)) {
       errors.push('allowedScopes must be an array');

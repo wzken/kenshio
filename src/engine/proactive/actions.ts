@@ -64,7 +64,7 @@ function emojiFor(config: ProactiveConfig, atomId: string): string | undefined {
   return emojis[hash % emojis.length];
 }
 
-function reactionQuotaAllows(options: ProactiveActionOptions): boolean {
+export function reactionQuotaAllows(options: Pick<ProactiveActionOptions, 'db' | 'scopeKey' | 'now' | 'config'>): boolean {
   const count = options.db
     .prepare(
       `SELECT COUNT(*) AS count FROM proactive_feedback
@@ -187,6 +187,7 @@ export async function sendProactiveReaction(input: {
       {
         message_id: input.reaction.messageId,
         emoji_id: input.reaction.emojiId,
+        set: true,
       },
       { timeoutMs: 5_000, ...(input.signal ? { signal: input.signal } : {}) },
     );

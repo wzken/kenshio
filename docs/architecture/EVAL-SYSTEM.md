@@ -4,6 +4,8 @@
 
 另有独立的[长期记忆评测](../changes/memory-p3.md)：`npm run eval:memory` 对合成账本运行本地自动召回，`node scripts/eval-long-memory.mjs --json` 输出机器可读报告。它检查预算裁剪后到达注入文本的证据，不覆盖真实模型答案，也不修改以上场景基线。
 
+[社交行为评测](../../src/eval/social.ts)由 `npm run eval:social` 独立执行，`node scripts/eval-social.mjs --json` 输出明细。64 组手标合成现场共用实际本地人格理解和决策函数，检查插话、错接、串线、过时、遗漏应答与任务分流。各指标适用集可能重叠；候选素材、熟悉度和部分历史信号是模拟输入，不代表真实生成效果。权限、并发撤销和实际发出路径另见[隔离联测](../../tests/engine/social-live.test.ts)。
+
 ## 1. 非目标
 
 `tools/save-memory-01` 验证普通活动备忘的工具调用，不再用本人陈述触发自动保存。原句“记住我周六有空”在[真实回合回归](../../tests/engine/memory-dialog-live.test.ts)中单独验证：先向本人请求确认，拒绝模拟身份，取消后没有写入。工具断言与基线阈值未放宽。实际使用的[质量观察](../changes/memory-p7.md#质量观察)不向合成评测导入聊天样本。

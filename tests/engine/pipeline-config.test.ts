@@ -35,11 +35,11 @@ describe('pipeline runtime config', () => {
       privateWakePrefixRequired: false,
       wakeWords: [],
       showToolCallResult: false,
-      ignoreAtAll: false,
+      ignoreAtAll: true,
       uniqueSession: false,
       emptyMentionWaiting: true,
-      emptyMentionWaitingNeedReply: true,
-      alsoUseInResponse: false,
+      emptyMentionWaitingNeedReply: false,
+      alsoUseInResponse: true,
       reference: {
         maxChainDepth: 4,
         maxForwardDepth: 6,
@@ -49,19 +49,21 @@ describe('pipeline runtime config', () => {
       },
       segment4: {
         datetimeSystemPrompt: true,
-        identifier: false,
-        groupNameDisplay: false,
+        identifier: true,
+        groupNameDisplay: true,
         promptPrefix: '{{prompt}}',
       },
     });
     expect(pipelinePlugin.schema.fields.wakePrefixes).toMatchObject({ type: 'string[]', default: ['/'] });
     expect(pipelinePlugin.schema.fields.chatWakePrefix).toMatchObject({ type: 'string', default: '' });
     expect(pipelinePlugin.schema.fields.privateWakePrefixRequired).toMatchObject({ type: 'boolean', default: false });
-    expect(pipelinePlugin.schema.fields.alsoUseInResponse).toMatchObject({ type: 'boolean', default: false });
+    expect(pipelinePlugin.schema.fields.alsoUseInResponse).toMatchObject({ type: 'boolean', default: true });
+    expect(pipelinePlugin.schema.fields.ignoreAtAll).toMatchObject({ type: 'boolean', default: true });
     expect(pipelinePlugin.schema.fields.emptyMentionWaiting).toMatchObject({ type: 'boolean', default: true });
-    expect(pipelinePlugin.schema.fields.emptyMentionWaitingNeedReply).toMatchObject({ type: 'boolean', default: true });
-    expect(pipelinePlugin.schema.fields.segment4.help).toContain('identifier 控制当前发送者昵称/UID');
-    expect(pipelinePlugin.schema.fields.segment4.help).toContain('消息ID 始终注入');
+    expect(pipelinePlugin.schema.fields.emptyMentionWaitingNeedReply).toMatchObject({ type: 'boolean', default: false });
+    expect(pipelinePlugin.schema.fields.segment4.help).toContain('昵称与 UID、群名与群号');
+    expect(pipelinePlugin.schema.fields.segment4.help).toContain('上游');
+    expect(pipelinePlugin.schema.fields.segment4.default).toEqual(pipelinePlugin.buildRuntimeConfig().segment4);
     const malformed = {
       hookTimeoutMs: 0,
       noPermissionReply: 'no',
@@ -115,6 +117,16 @@ describe('pipeline runtime config', () => {
       wakePrefixes: ['/'],
       chatWakePrefix: '',
     });
+  });
+
+  it('respects explicit privacy choices and ignores malformed opt-ins', () => {
+    const controls = { ignoreAtAll: false, alsoUseInResponse: false, emptyMentionWaitingNeedReply: true,
+      segment4: { identifier: false, groupNameDisplay: false, datetimeSystemPrompt: false, promptPrefix: '文本：{{prompt}}' } };
+    expect(pipelinePlugin.buildRuntimeConfig(controls)).toMatchObject(controls);
+    expect(pipelinePlugin.buildRuntimeConfig({ segment4: { identifier: false } }).segment4)
+      .toMatchObject({ identifier: false, groupNameDisplay: true });
+    expect(pipelinePlugin.buildRuntimeConfig({ segment4: { identifier: 'false', groupNameDisplay: 1 } } as unknown as pipelinePlugin.PipelinePluginConfig).segment4)
+      .toMatchObject({ identifier: false, groupNameDisplay: false });
   });
 
   it('updates the live policy atomically without restarting the pipeline service', async () => {

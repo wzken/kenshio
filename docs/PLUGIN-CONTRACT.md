@@ -46,6 +46,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 | ApprovalService | updateConfig | updateConfig(config: Record<string, unknown>): void; |
 | AuthService | isAdmin | isAdmin(event: Pick<UnifiedMessageEvent, 'platform' \| 'senderId'>): boolean; |
 | GovernanceService | getRule | getRule(sessionId: string, chatType: ChatType): GovernanceRule \| undefined; |
+| GovernanceService | permitsGroupInteraction | permitsGroupInteraction?(event: UnifiedMessageEvent): boolean; |
 | GovernanceService | listRules | listRules(): GovernanceRule[]; |
 | GovernanceService | upsertRule | upsertRule(input: Record<string, unknown>): GovernanceRule; |
 | GovernanceService | deleteRule | deleteRule(id: string): boolean; |
@@ -315,7 +316,7 @@ ctx.pipeline.registerTool({
 | LlmUsage | interface | export interface LlmUsage { botId?: string; modelUid: string; task: ModelTaskRole; sessionId: string; /** 调用方归因；缺省按 task/session 推导，用于观测聚合。 */ callerId?: string |
 | LogLevel | type | export type LogLevel = 'debug' \| 'info' \| 'warn' \| 'error'; |
 | MediaAsset | interface | export interface MediaAsset { sha256: string; ext: string; mime: string; kind: MediaKind; bytes: number; role: MediaRole; /** 首次入库时的作用域；`ephemeral` 媒体严格绑定它。 */ |
-| MediaAssetPatch | interface | export interface MediaAssetPatch { caption?: string; ocrText?: string; moodTags?: readonly string[]; /** 仅在管理员显式晋升公共库时使用；其余场景只允许 `'global'`。 */ scopeKey?: Scope |
+| MediaAssetPatch | interface | export interface MediaAssetPatch { caption?: string; ocrText?: string; moodTags?: readonly string[]; } |
 | MediaBatchAction | type | export type MediaBatchAction = 'approve' \| 'reject' \| 'set_role' \| 'enrich' \| 'add_tag' \| 'remove_tag'; |
 | MediaBatchOutcome | interface | export interface MediaBatchOutcome { ok: number; failed: number; errors: readonly MediaRejectDetail[]; } |
 | MediaEnrichOptions | interface | export interface MediaEnrichOptions { sha256: string; kind: 'vision' \| 'asr'; scopeKey?: string; signal?: AbortSignal; /** Inbound callers defer atom writes unt |

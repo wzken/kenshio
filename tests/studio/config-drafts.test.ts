@@ -43,4 +43,28 @@ describe('Studio configuration drafts', () => {
     expect(render('', {})).not.toContain('data-config-dirty="true"');
     expect(onChange).not.toHaveBeenCalled();
   });
+
+  it('shows identity switches only for pipeline and protects the raw draft while it is invalid', async () => {
+    const path = '../../web/src/components/ui/schema-form.tsx';
+    const { SchemaForm } = await import(path);
+    const render = (segment4?: unknown, invalidJsonDrafts = {}, moduleId = 'pipeline') => renderToStaticMarkup(createElement(SchemaForm, {
+      moduleId, schema: { title: '模块', fields: { segment4: { type: 'json', label: '发给聊天模型的信息', default: {} } } },
+      value: { segment4 }, invalidJsonDrafts, onChange: vi.fn(), modelsData: {},
+    }));
+    const defaults = render();
+    expect(defaults.match(/aria-checked="true"/g)).toHaveLength(3);
+    expect(defaults).toContain('aria-label="发言者昵称与 UID"');
+    expect(defaults).toContain('aria-label="群名与群号"');
+    const stored = { identifier: false, groupNameDisplay: false, promptPrefix: '原前缀：{{prompt}}' };
+    const customized = render(stored);
+    expect(customized.match(/aria-checked="false"/g)).toHaveLength(2);
+    expect(customized).toContain(stored.promptPrefix);
+    const draft = render(stored, { segment4: '{bad' });
+    expect(draft).toContain('<details open');
+    expect(draft).toContain('{bad</textarea>');
+    const switches = draft.match(/<[^>]*role="switch"[^>]*>/g) ?? [];
+    expect(switches).toHaveLength(3);
+    for (const tag of switches) expect(tag).toMatch(/\s(?:disabled=""|aria-disabled="true"|data-disabled="")/);
+    expect(render(stored, {}, 'ext-sample')).not.toContain('role="switch"');
+  });
 });

@@ -26,6 +26,7 @@ interface FeedbackStats {
   reactSentLast24h: number;
   streak: number;
   lastDeliveredAt?: number;
+  lastProactiveMessageAt?: number;
 }
 
 interface JudgeGateResult {
@@ -142,7 +143,8 @@ export function createProactivePlanner(options: ProactiveSchedulerOptions, priva
            SUM(CASE WHEN action_tier != 'react' AND delivered_at >= ? THEN 1 ELSE 0 END) AS lastDay,
            SUM(CASE WHEN action_tier != 'react' AND status = 'sent' AND delivered_at >= ? THEN 1 ELSE 0 END) AS unanswered,
            SUM(CASE WHEN action_tier = 'react' AND delivered_at >= ? THEN 1 ELSE 0 END) AS reactDay,
-           MAX(delivered_at) AS lastDelivered
+           MAX(delivered_at) AS lastDelivered,
+           MAX(CASE WHEN action_tier != 'react' THEN delivered_at END) AS lastProactiveMessage
          FROM proactive_feedback WHERE scope_key = ?`,
       )
       .get(
@@ -157,6 +159,7 @@ export function createProactivePlanner(options: ProactiveSchedulerOptions, priva
         unanswered: number | null;
         reactDay: number | null;
         lastDelivered: number | null;
+        lastProactiveMessage: number | null;
       } | undefined;
     const recent = db
       .prepare(
@@ -178,6 +181,7 @@ export function createProactivePlanner(options: ProactiveSchedulerOptions, priva
       unanswered: Number(counts?.unanswered ?? 0),
       reactSentLast24h: Number(counts?.reactDay ?? 0),
       streak,
+      ...(counts?.lastProactiveMessage != null ? { lastProactiveMessageAt: Number(counts.lastProactiveMessage) } : {}),
       ...(counts?.lastDelivered !== null && counts?.lastDelivered !== undefined
         ? { lastDeliveredAt: Number(counts.lastDelivered) }
         : {}),
@@ -188,6 +192,7 @@ export function createProactivePlanner(options: ProactiveSchedulerOptions, priva
     config: ProactiveConfig,
     context: ProactivePolicyContext,
     report: ProactiveSignalReport,
+    hideGroupId = false,
   ): Promise<JudgeGateResult> {
     if (config.judge?.enabled !== true) return { skip: false, judge: {} };
     if (!options.llm?.judge) return { skip: true };
@@ -219,7 +224,7 @@ export function createProactivePlanner(options: ProactiveSchedulerOptions, priva
           },
         };
     const state = {
-      scope: context.scopeKey,
+      scope: hideGroupId ? 'group' : context.scopeKey,
       motive: context.motive,
       signalScore: context.signalScore ?? 0,
       signalHint: context.signalHint ?? '',
@@ -269,9 +274,15 @@ export function createProactivePlanner(options: ProactiveSchedulerOptions, priva
     stats: FeedbackStats,
     rhythm: ReturnType<typeof evaluateProactiveRhythm>,
     personaContext: PersonaContext,
+    trigger?: 'live',
   ): ProactivePolicyContext {
     const motive = report.motive ?? 'icebreak';
-    const lastBotAt = Math.max(lastBotAtomAt(scopeKey, personaContext) ?? 0, stats.lastDeliveredAt ?? 0);
+    // Only proactive messages (including explicit reminders) start the live
+    // cooldown. Reactions retain their independent, persisted additional limits.
+    // Scheduled work and private care keep the original all-bot activity clock.
+    const lastBotAt = trigger === 'live' && chatTypeOf(scopeKey) === 'group'
+      ? stats.lastProactiveMessageAt ?? 0
+      : Math.max(lastBotAtomAt(scopeKey, personaContext) ?? 0, stats.lastDeliveredAt ?? 0);
     return {
       scopeKey,
       now: at,

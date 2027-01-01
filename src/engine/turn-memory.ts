@@ -4,6 +4,7 @@ import type { Context, LlmService, PersonaContext, PipelineRequest, PipelineServ
   RecallService, ScopeKey, UnifiedImpulse, WorkingMemoryAssembler } from '../contracts.ts';
 import { connectionContext } from '../ledger/connection.ts';
 import { readRecallPolicy } from '../ledger/recall-policy.ts';
+import { LONG_MEMORY_PRESETS } from '../shared/long-memory.ts';
 import { memoryConsentRevision, memoryConsentSnapshot } from '../ledger/memory-consent.ts';
 import { companionPaused } from '../ledger/companion-consent.ts';
 import { careInspectors } from './proactive/care.ts';
@@ -12,7 +13,10 @@ import { personalAddressHint } from './personal-memory.ts';
 import { turnContextHint } from './contracts.ts';
 import { estimateTextTokens } from './token-estimate.ts';
 import { wakeTextOf } from './nodes/wake-gate.ts';
+import { socialMemoryPlan, socialRouteHint, type SocialTurn } from './social-routing.ts';
 import type { TurnBatchEntry, TurnRunnerConfig, TurnRunnerOptions } from './turn-runner.ts';
+
+const COMPACT_RECALL = LONG_MEMORY_PRESETS.find(preset => preset.id === 'compact')!;
 
 const AUTOMATIC_RECALL_SMALL_TALK_RE = /^(?:你好(?:呀|啊)?|您好|早(?:安|上好)|晚上好|晚安|嗨|哈喽|在吗|谢谢(?:你)?|再见|拜拜|收到|好(?:的|呀|啊)?|嗯+|哦+|啊+|哈+|ok|hi|hey|hello|thanks|good (?:morning|evening|night)|lol|bye)[\s!。,.，~…]*$/iu;
 
@@ -45,6 +49,7 @@ interface CompileInput {
   scopeKey: ScopeKey; personaContext: PersonaContext; getRecall: () => RecallService | undefined;
   selectedRecall?: RecallService; signal: AbortSignal; log: NonNullable<TurnRunnerOptions['log']>;
   now: () => number; scheduled: boolean; botUid?: string; turnConfig: TurnRunnerConfig;
+  social?: SocialTurn;
 }
 
 /** Called only after the turn's persona, controls and permitted tool set have been resolved. */
@@ -56,7 +61,10 @@ export async function compileTurnMemory(input: CompileInput) {
   const { personaId } = personaContext;
   const consent = memoryConsentSnapshot(db, scopeKey);
   const restricted = consent.restricted(`${impulse.text}\n${impulse.enrichedText ?? ''}`);
-  const skipAutomaticRecall = restricted || suppressAutomaticRecall(impulse, entries, input.botUid);
+  const social = viewer.chatType === 'group' && viewer.scopeKey === scopeKey && event.chatType === 'group'
+    && !scheduled && (!event.synthetic || event.humanInput) ? input.social : undefined;
+  const plan = social && socialMemoryPlan(event, social, !!(impulse.enrichedText || impulse.quoted));
+  const skipAutomaticRecall = restricted || plan?.skipRecall === true || suppressAutomaticRecall(impulse, entries, input.botUid);
   const recall = getRecall();
   let recalled: RecallResult | undefined;
   let matchingPersonaSelfMemories: import('../ledger/contracts.ts').WorkingMemoryInput['matchingPersonaSelfMemories'];
@@ -65,8 +73,9 @@ export async function compileTurnMemory(input: CompileInput) {
       const embedding = await recall.queryEmbedding?.(impulse.text, signal, turnConfig.recallEmbedTimeoutMs);
       if (signal.aborted) return;
       if (getRecall() === recall) {
-        const { limit, charBudget } = personaContext.memoryMode === 'shared'
-          ? readRecallPolicy(db, scopeKey) : { limit: 8, charBudget: 2000 };
+        const saved = personaContext.memoryMode === 'shared' ? readRecallPolicy(db, scopeKey) : undefined;
+        const { limit, charBudget } = saved?.revision === 0 && plan?.compactRecall
+          ? COMPACT_RECALL : saved ?? LONG_MEMORY_PRESETS[0];
         const query = {
           scopeKey, viewer, personaContext, text: impulse.text, limit, charBudget,
           automatic: { inboundAtomIds: [...entries.map((entry) => entry.impulse.id), impulse.id] },
@@ -113,6 +122,11 @@ export async function compileTurnMemory(input: CompileInput) {
   if (slotText.length > slotLimit) slotText = `${slotText.slice(0, slotLimit)}…`;
   const autoMemory = [recalled?.text ?? '', slotText].filter(part => part.trim() && !consent.restricted(part)).join('\n\n');
   const hints: string[] = [];
+  if (plan) {
+    hints.push(socialRouteHint(plan.route));
+    const hint = plan.route !== 'task' && !impulse.skipMemory && social?.hint?.trim();
+    if (hint && !restricted && !consent.restricted(hint)) hints.push(hint.slice(0, 512));
+  }
   if (recall && getRecall() === recall && !skipAutomaticRecall && !impulse.skipMemory && !scheduled
     && viewer.chatType === 'private' && viewer.scopeKey === scopeKey && personaContext.memoryMode === 'shared'
     && entries.every(({ impulse: item, event: source, platformScopeKey: origin }) => origin === scopeKey && !item.skipMemory
@@ -159,10 +173,11 @@ export async function compileTurnMemory(input: CompileInput) {
       atomId: impulse.id,
       ...(impulse.enrichedText ? { enrichedText: impulse.enrichedText } : {}),
       ...(impulse.quoted ? { quoted: impulse.quoted } : {}),
-      ...(event.groupName ? { groupName: event.groupName } : {}),
+      ...(event.chatType === 'group' ? { groupId: event.groupId, groupName: event.groupName } : {}),
     },
     autoMemory,
     skipAutomaticRecall,
+    ...plan?.window,
     matchingPersonaSelfMemories,
     nativeTools,
     ...(hints.length ? { capabilityHints: hints } : {}),

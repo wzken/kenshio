@@ -1,5 +1,7 @@
 import type { Context } from '../contracts.ts';
 import { turnInputObserved } from '../engine/contracts.ts';
+import { installSocialControl } from '../engine/social-control.ts';
+import { installGroupParticipation } from '../engine/social-room.ts';
 import { createProactiveScheduler } from '../engine/proactive/scheduler.ts';
 import { careInspectors } from '../engine/proactive/care.ts';
 import { createProactiveFeedback, createProactiveInputObserver } from '../engine/proactive/feedback.ts';
@@ -29,6 +31,8 @@ export function apply(ctx: Context, config: Config): void {
   const configStore = createProactiveConfigStore(db, undefined, getTimezone);
   const feedback = createProactiveFeedback({ db });
   const lifetime = new AbortController();
+  installSocialControl(ctx, config.enableProactive);
+  installGroupParticipation(ctx, lifetime.signal);
   const canReadMemory = () => cognitive.longTermMode === 'full' || cognitive.longTermMode === 'readonly';
   const getRecall = () => canReadMemory() ? ctx.get('recall') : undefined;
   const scheduler = createProactiveScheduler({

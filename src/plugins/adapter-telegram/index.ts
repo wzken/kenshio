@@ -9,6 +9,7 @@ import {
   type UnifiedMessageEvent,
 } from '../../contracts.ts';
 import { botInstanceRoute } from '../../engine/scope.ts';
+import { noteGroupArrival } from '../../engine/social-arrival.ts';
 import { scopeHashOf, workspaceDirOf } from '../../shared/workspace.ts';
 import type { ScopedMediaVault } from '../../runtime/media-vault.ts';
 import {
@@ -222,8 +223,9 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
       if (relative.startsWith('..') || path.isAbsolute(relative)) return true;
       const sha = /^([a-f0-9]{64})\.[a-z0-9]+$/.exec(path.basename(relative))?.[1];
       if (!sha || !media) return false;
+      // A public row may be a group-only copy or have lost its source grant.
       return [media.get(sha, scopeKey), media.get(sha, 'global')].some((asset) => asset?.kind === 'image'
-        && (asset.scopeKey === scopeKey || (String(asset.scopeKey) === 'global' && asset.visibility === 'public'))
+        && asset.reviewStatus === 'approved' && media.readable(sha, asset.scopeKey, scopeKey)
         && path.relative(media.blobPath(asset.sha256, asset.ext), resolvedPath) === '');
     },
   });
@@ -370,6 +372,7 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
         },
       });
       if (!message) return;
+      noteGroupArrival(platform, message.event, (raw as { date?: unknown })?.date);
       if (pipeline.isSlashOnlyCommand(message.event.text, message.event.chatType, message.event.isAtBot)) {
         await ingress.submit(message.event, transport.signal, { controlOnly: true });
       } else {

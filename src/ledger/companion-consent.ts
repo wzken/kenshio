@@ -1,7 +1,7 @@
 import type { Database } from 'better-sqlite3';
 import type { ScopeKey } from '../contracts.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
-import { isMemoryRestricted } from './memory-consent.ts';
+import { memoryConsentSnapshot, memoryConsentText } from './memory-consent.ts';
 import { appointmentClause } from './connection.ts';
 import { connectionTopic } from './semantic-memory.ts';
 
@@ -37,7 +37,8 @@ export function hasCompanionConsent(db: Database, scopeKey: ScopeKey, sourceId: 
     || !Number.isSafeInteger(dueAt) || dueAt + 86_400_000 <= now || companionPaused(db, scopeKey)) return false;
   try {
     const sources = appointmentClause(createPrivacyWall(db), scopeKey, now);
-    const row = db.prepare<unknown[], { attendee: string; content: string }>(`SELECT c.attendee, a.content FROM companion_consents c
+    const row = db.prepare<unknown[], { attendee: string; content: string; consentText: string }>(`
+      SELECT c.attendee, a.content, ${memoryConsentText('a')} AS consentText FROM companion_consents c
       JOIN atoms a ON a.id=c.source_id AND a.scope_key=c.scope_key AND a.author_id=c.attendee
       JOIN care_appointments appointment ON appointment.scope_key=c.scope_key AND appointment.source_id=c.source_id
         AND appointment.id=c.appointment_id AND appointment.status='scheduled' AND appointment.due_at=c.due_at
@@ -46,7 +47,8 @@ export function hasCompanionConsent(db: Database, scopeKey: ScopeKey, sourceId: 
         AND (${sources.sql})`)
       .get(scopeKey, sourceId, id, dueAt, now, ...sources.params);
     const topic = row && connectionTopic(row.content);
-    return !!row && !!topic && (scope.network === 'web' ? row.attendee === 'web-guest' : row.attendee === scope.targetId)
-      && !isMemoryRestricted(db, scopeKey, `${row.content} ${topic}`);
+    if (!row || !topic || row.attendee !== (scope.network === 'web' ? 'web-guest' : scope.targetId)) return false;
+    const { restricted } = memoryConsentSnapshot(db, scopeKey);
+    return !restricted(row.consentText) && !restricted(`${row.content} ${topic}`);
   } catch { return false; }
 }

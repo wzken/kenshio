@@ -97,6 +97,7 @@
   .pc-settings button { gap: 6px; padding-inline: 0; }
 }
 @media (max-width: 500px) {
-  .pc-panes button { padding: 10px 5px; font-size: 12px; }
+  .pc-panes { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 0; }
+  .pc-panes button { padding: 10px 0; font-size: 12px; justify-content: center; }
   .pc-panes svg { display: none; }
 }

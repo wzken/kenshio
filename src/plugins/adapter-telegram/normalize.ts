@@ -144,6 +144,12 @@ export function normalizeTelegramMessage(options: NormalizeTelegramOptions): Nor
   const adapterId = options.adapterId ?? 'telegram';
   const sessionId = `${adapterId}:${chatType}:${chatId}` as const;
   const groupName = chatType === 'group' ? stringOf(chat?.title).trim() : '';
+  // Keep only the non-authorship bit: a Telegram forward has no OneBot forward
+  // node to resolve. Do not propagate identities or text of the original sender.
+  const forwarded = message.is_automatic_forward === true || [
+    'forward_origin', 'forward_date', 'forward_from', 'forward_from_chat', 'forward_from_message_id',
+    'forward_sender_name', 'forward_signature', 'sender_chat', 'via_bot', 'sender_business_bot',
+  ].some(field => Object.hasOwn(message, field));
   return {
     ...(photoFileId ? { photoFileId } : {}),
     event: {
@@ -154,6 +160,7 @@ export function normalizeTelegramMessage(options: NormalizeTelegramOptions): Nor
       ...(chatType === 'group' ? { groupId: chatId } : {}),
       ...(groupName ? { groupName: sanitize(groupName) } : {}),
       ...(threadId ? { threadId } : {}),
+      ...(forwarded ? { forwarded: true } : {}),
       messageId,
       senderId,
       senderName: sanitize(displayName(from) || senderId),

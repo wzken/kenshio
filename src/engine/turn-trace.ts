@@ -7,7 +7,8 @@ import { recordTurnTrace } from './replay.ts';
 export function traceImpulse(impulse: UnifiedImpulse, control: boolean): UnifiedImpulse {
   if (!control) return impulse;
   return { id: impulse.id, kind: impulse.kind, scopeKey: impulse.scopeKey, chatType: impulse.chatType,
-    network: impulse.network, receivedAt: impulse.receivedAt, skipMemory: true, text: '（私聊记忆操作）' };
+    network: impulse.network, receivedAt: impulse.receivedAt, skipMemory: true,
+    text: impulse.chatType === 'group' ? '（群聊控制消息）' : '（私聊记忆操作）' };
 }
 
 export function recordFinish(

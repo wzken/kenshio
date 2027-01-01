@@ -25,6 +25,19 @@ function impulse(text: string, overrides: Partial<UnifiedImpulse> = {}): Unified
 }
 
 describe('PROACT-04 群聊唤醒词', () => {
+  it('only infers a persona name from a direct call; explicit keywords retain substring matching', () => {
+    const wake = (personaName: string, text: string) => evaluateWakeGate({ impulse: impulse(text), config: { personaName } }).route;
+    for (const text of ['小舟', '小舟，看看这个', '小舟在吗', '小舟今天好安静']) expect(wake('小舟', text)).toBe('chat');
+    for (const text of ['看到小舟了', '小舟漂流记', '小舟上的人']) expect(wake('小舟', text)).toBe('observe');
+    for (const [name, text] of [['天气', '天气怎么样'], ['今天', '今天，吃什么'], ['我', '我，来吧'],
+      ['123', '123'], ['Rust', 'RustVision'], ['哈哈', '哈哈！']] as const) expect(wake(name, text)).toBe('observe');
+    expect(wake('舟', '舟，在吗')).toBe('chat');
+    expect(wake('Nova', 'NOVA, hello')).toBe('chat');
+    const config = { personaName: '小舟', wakeWords: ['舟舟'] };
+    expect(evaluateWakeGate({ impulse: impulse('小舟在吗'), config }).route).toBe('observe');
+    expect(evaluateWakeGate({ impulse: impulse('可以问舟舟吗'), config }).reason).toBe('wake_word');
+  });
+
   it('只在消息开头匹配唤醒词，并返回去掉唤醒词的正文', () => {
     const config = { wakePrefixes: ['栞汐', 'Kenshio'] };
     expect(evaluateWakeGate({ impulse: impulse('栞汐今天好安静'), config, state: {} })).toMatchObject({

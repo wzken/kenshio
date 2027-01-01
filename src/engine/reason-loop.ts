@@ -23,7 +23,7 @@ import {
   spillToolOutput,
 } from './tool-spill.ts';
 import { redactLogText } from '../plugins/logging/index.ts';
-import { externalMemoryContext } from './builtin-tools.ts';
+import { externalMemoryContext, recheckTurnImages } from './builtin-tools.ts';
 
 const EXTERNAL_CONTEXT_TOOLS = new Set(['web_search', 'web_fetch', 'image_search', 'deep_research', 'search_knowledge_base', 'read_inbound_file']);
 
@@ -219,7 +219,9 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     toolTurns,
     aborted,
     ...(error ? { error } : {}),
-    outboundImages: [...outboundImages],
+    // A tool call can be followed by another model request before the final
+    // reply. Do not expose a withdrawn image even to reply decoration hooks.
+    outboundImages: recheckTurnImages(event, outboundImages),
     ...(voiceReply ? { voiceReply } : {}),
     outboundFiles: [...outboundFiles],
     deliverables: [...deliverables],

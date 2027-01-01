@@ -218,6 +218,12 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     return resolveRule(this.store.rules, sessionId, chatType);
   }
 
+  permitsGroupInteraction(event: UnifiedMessageEvent): boolean {
+    if (event.chatType !== 'group' || event.synthetic || !this.filterIdLists(event, false)) return false;
+    const rule = this.getRule(event.sessionId, 'group');
+    return !rule || (rule.enabled && rule.mode !== 'deny' && rule.wakeMode !== 'at_only' && rule.wakeMode !== 'command_only');
+  }
+
   /**
    * `GovernanceGate` 的状态源：与守卫共用同一份内存计数（限流窗口 + 陌生私聊
    * 当日计数），只读快照、绝不递增，避免同一条消息被门控与守卫双倍计数。
@@ -317,7 +323,7 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     ].filter((item): item is string => typeof item === 'string' && item.trim() !== ''))];
   }
 
-  private filterIdLists(ev: UnifiedMessageEvent): boolean {
+  private filterIdLists(ev: UnifiedMessageEvent, notify = true): boolean {
     const candidates = this.idCandidates(ev);
     if (candidates.some(id => this.idBlacklist.has(id))) return false;
 
@@ -330,7 +336,7 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     const adminExempt = admin
       && (ev.chatType === 'group' ? this.wlIgnoreAdminOnGroup : this.wlIgnoreAdminOnFriend);
     if (adminExempt) return true;
-    if (this.idWhitelistLog) {
+    if (notify && this.idWhitelistLog) {
       const now = this.now();
       const target = ev.groupId ?? ev.sessionId.replace(/^(?:[^:]+:)?(?:group|private):/, '');
       const key = `${ev.platform}:${ev.chatType}:${target}`;

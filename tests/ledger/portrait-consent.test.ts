@@ -78,6 +78,47 @@ it('excludes restricted inputs from both the synthesis request and the review wi
   expect(resolveMemoryReview(db, { id: pending!.id, caller, personaId: null, action: 'approve', now })).toBe('approved');
 });
 
+it('does not count a mixed-source group fact toward the minimum synthesis batch', async () => {
+  const { db, synthesize } = setup();
+  const group = { scopeKey: 'qq:group:100', visibility: 'group_shared', createdAt: now } as const;
+  const link = db.prepare(`INSERT INTO links(src_id,dst_id,relation,scope_key,visibility,created_at)
+    VALUES(?,?,'DERIVED_FROM',?,'group_shared',?)`);
+  for (let i = 0; i < 5; i++) {
+    seedAtom(db, { ...group, id: `q${i}`, content: `我喜欢绿茶 ${i}`, authorId: '1024', meta: { origin: 'inbound' } });
+    seedAtom(db, { ...group, id: `f${i}`, kind: 'claim', subjectKey: `drink:${i}`, content: `喜欢绿茶 ${i}`,
+      meta: { sourceTrust: 'inbound_group', confidence: 1, category: 'preference' } });
+    link.run(`f${i}`, `q${i}`, group.scopeKey, now);
+  }
+  seedAtom(db, { ...group, id: 'private-note', content: '仅供会话', authorId: '1024', meta: { origin: 'inbound', sessionOnly: true } });
+  link.run('f1', 'private-note', group.scopeKey, now);
+  const { run, llm } = synthesize('f0');
+  expect(await run()).toBe(0);
+  expect(llm.calls).toHaveLength(0);
+});
+
+it.each(['before synthesis', 'before approval'])('rejects mixed session-only sources at revision zero %s', async step => {
+  const { db, add, synthesize } = setup();
+  for (let i = 0; i < 6; i++) add(`safe${i}`, `我喜欢绿茶 ${i}`);
+  const mix = () => {
+    seedAtom(db, { ...partition, id: 'session', content: '仅供会话', authorId: caller.uid, meta: { origin: 'inbound', sessionOnly: true } });
+    db.prepare(`INSERT INTO links(src_id,dst_id,relation,scope_key,visibility,created_at)
+      VALUES('safe1','session','DERIVED_FROM',?,'private',?)`).run(scopeKey, now);
+  };
+  if (step === 'before synthesis') mix();
+  const { run, llm } = synthesize('safe0');
+  expect(await run()).toBe(1);
+  const [review] = listMemoryReviews(db, caller, null, 'pending');
+  if (step === 'before approval') {
+    expect(review!.payload.inputClaimIds).toContain('safe1');
+    mix();
+  } else {
+    expect(JSON.stringify(llm.calls)).not.toContain('safe1');
+    expect(review!.payload.inputClaimIds).not.toContain('safe1');
+  }
+  expect(resolveMemoryReview(db, { id: review!.id, caller, personaId: null, action: 'approve', now }))
+    .toBe(step === 'before approval' ? 'stale' : 'approved');
+});
+
 it('rechecks newly enriched uncited originals before queueing, even when consent revision did not change', async () => {
   const { db, add, restrict } = setup();
   for (let i = 0; i < 5; i++) add(`safe${i}`, `我喜欢绿茶 ${i}`);

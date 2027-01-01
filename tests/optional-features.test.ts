@@ -378,10 +378,15 @@ describe('独立表情策略', () => {
     expect(image.role).toBe('ephemeral');
     const file = path.join(dataDir, 'example.png');
     fs.writeFileSync(file, png);
-    const event = groupEvent({ scopeKey, senderRole: 'owner', quoted: { images: [{ path: file }] } });
-    await expect(ctx.pipeline.invokeTool('kernel_meme_save', {}, event)).rejects.toThrow();
+    const reply = vi.fn(async () => {});
+    const event = groupEvent({ platform: 'optional', scopeKey, senderRole: 'owner', text: '/偷图', quoted: { images: [{ path: file }] }, reply });
+    expect(await ctx.pipeline.handleControl(event)).toBe(true);
+    expect(reply).toHaveBeenCalledWith(expect.stringContaining('管理员'));
+    expect(ctx.media.canSendAsMeme(image.sha256, viewer)).toBe(false);
     fs.writeFileSync(path.join(dataDir, 'admins.json'), JSON.stringify([{ platform: event.platform, uid: event.senderId }]));
-    expect(await ctx.pipeline.invokeTool('kernel_meme_save', {}, event)).toContain('当前会话可见');
+    await expect(ctx.pipeline.invokeTool('kernel_meme_save', {}, event)).rejects.toThrow(/slash/);
+    expect(await ctx.pipeline.handleControl(event)).toBe(true);
+    expect(reply).toHaveBeenLastCalledWith(expect.stringContaining('当前会话可见'));
     expect(ctx.media.canSendAsMeme(image.sha256, viewer)).toBe(true);
     expect(ctx.media.canSendAsMeme(image.sha256, { ...viewer, scopeKey: 'optional:group:200' })).toBe(false);
   });
@@ -389,7 +394,7 @@ describe('独立表情策略', () => {
   it.each([true, false])('聊天发图和主动发图可独立开关：主动=%s', async (proactiveMemeEnabled) => {
     const first = await boot({ longTermEnabled: false });
     const image = await enrichImage(first.ctx);
-    expect(image).toMatchObject({ role: 'meme', scopeKey: 'global', reviewStatus: 'approved' });
+    expect(image).toMatchObject({ role: 'meme', scopeKey, visibility: 'group_shared', reviewStatus: 'approved' });
     const { ctx, tools, chat, llm, send } = await boot({ longTermEnabled: false }, {
       memeCollectionEnabled: false, sendMemeEnabled: !proactiveMemeEnabled, proactiveMemeEnabled,
     });

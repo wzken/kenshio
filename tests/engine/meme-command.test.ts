@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import type { MediaAsset, MediaPutInput, UnifiedMessageEvent } from '../../src/contracts.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { MediaAsset, MediaPutInput, ToolCallContext, UnifiedMessageEvent } from '../../src/contracts.ts';
 import { registerMemeCommand } from '../../src/engine/meme-command.ts';
 
 const dirs: string[] = [];
@@ -19,7 +19,7 @@ function setup() {
   dirs.push(dataDir);
   const imagePath = path.join(dataDir, 'quoted.png');
   fs.writeFileSync(imagePath, png());
-  const tools: Array<Record<string, unknown> & { execute: (args: Record<string, unknown>, call: { event?: UnifiedMessageEvent }) => unknown }> = [];
+  const tools: Array<Record<string, unknown> & { execute: (args: Record<string, unknown>, call: ToolCallContext) => unknown }> = [];
   const puts: MediaPutInput[] = [];
   const asset: MediaAsset = {
     sha256: 'a'.repeat(64),
@@ -28,22 +28,26 @@ function setup() {
     kind: 'image',
     bytes: png().byteLength,
     role: 'meme',
-    scopeKey: 'global' as never,
-    visibility: 'public',
+    scopeKey: 'qq:group:100',
+    visibility: 'group_shared',
     reviewStatus: 'approved',
     moodTags: [],
     createdAt: Date.now(),
   };
+  let stored = asset;
   const media = {
     async put(input: MediaPutInput) {
       puts.push(input);
-      return { ...asset, scopeKey: input.scopeKey, visibility: input.visibility, role: input.role ?? 'meme' };
+      stored = { ...asset, scopeKey: input.scopeKey, visibility: input.visibility, role: input.role ?? 'meme', moodTags: [...(input.moodTags ?? [])] };
+      return stored;
     },
-    setRole: () => asset,
-    review: () => asset,
+    get: vi.fn(() => stored),
+    setRole: vi.fn(() => stored),
+    review: vi.fn(() => stored),
   };
+  const isAdmin = vi.fn(({ senderId }: { senderId: string }) => senderId === 'admin');
   const ctx = {
-    get: (name: string) => (name === 'media' ? media : undefined),
+    get: (name: string) => (name === 'media' ? media : name === 'auth' ? { isAdmin } : undefined),
     pipeline: {
       registerTool(spec: Record<string, unknown>) {
         tools.push(spec as never);
@@ -52,7 +56,8 @@ function setup() {
     },
   };
   registerMemeCommand(ctx as never, { dataDir });
-  return { tools, puts, imagePath, dataDir };
+  const run = (target: UnifiedMessageEvent, raw = '') => tools[0]!.execute({ _raw: raw }, { event: target, signal: new AbortController().signal });
+  return { tools, puts, imagePath, dataDir, media, asset, isAdmin, run };
 }
 
 function event(chatType: 'group' | 'private', imagePath: string, text = '/偷图 开心 猫猫'): UnifiedMessageEvent {
@@ -77,38 +82,62 @@ describe('kernel /偷图 表情包指令', () => {
     expect(tools.map((tool) => tool.slashCommand)).toEqual(['偷图', '存表情']);
     for (const tool of tools) {
       expect(tool.adminOnly).toBe(true);
+      expect(tool.slashOnly).toBe(true);
       expect(tool.scope).toBe('all');
     }
   });
 
-  it('群图默认入公共库并带情绪标签', async () => {
-    const { tools, puts, imagePath } = setup();
-    const reply = await tools[0]!.execute({ _raw: '开心 猫猫' }, { event: event('group', imagePath) });
-    expect(String(reply)).toContain('公共表情库');
+  it('群聊指令只在原群收藏，不复制引用正文，明确公开也要另行授权', async () => {
+    const { run, puts, imagePath } = setup();
+    const incoming = event('group', imagePath);
+    incoming.quoted!.text = '群内昵称和聊天记录';
+    const reply = await run(incoming, '开心 猫猫');
+    expect(String(reply)).toContain('当前会话可见');
     expect(puts).toHaveLength(1);
     expect(puts[0]).toMatchObject({
       role: 'meme',
-      scopeKey: 'global',
-      visibility: 'public',
+      scopeKey: 'qq:group:100',
+      visibility: 'group_shared',
       reviewApproved: true,
       moodTags: ['开心', '猫猫'],
     });
+    expect(puts[0]).not.toHaveProperty('caption');
+    expect(String(await run(incoming, '公开 猫猫'))).toContain('控制台');
+    expect(puts[1]).toMatchObject({ scopeKey: 'qq:group:100', visibility: 'group_shared', moodTags: ['猫猫'] });
   });
 
-  it('私聊默认保持私聊可见，显式「公共」才进公共库', async () => {
-    const { tools, puts, imagePath } = setup();
-    await tools[0]!.execute({ _raw: '摸鱼' }, { event: event('private', imagePath) });
+  it('私聊始终保持私聊可见，显式「公共」也不跨群', async () => {
+    const { run, puts, imagePath } = setup();
+    await run(event('private', imagePath), '摸鱼');
     expect(puts[0]).toMatchObject({ scopeKey: 'qq:private:100', visibility: 'private', moodTags: ['摸鱼'] });
+    expect(String(await run(event('private', imagePath), '公共 摸鱼'))).toContain('未公开');
+    expect(puts[1]).toMatchObject({ scopeKey: 'qq:private:100', visibility: 'private', moodTags: ['摸鱼'] });
+  });
 
-    await tools[0]!.execute({ _raw: '公共 摸鱼' }, { event: event('private', imagePath) });
-    expect(puts[1]).toMatchObject({ scopeKey: 'global', visibility: 'public', moodTags: ['摸鱼'] });
+  it.each(['pending', 'rejected'] as const)('不能通过重复收藏覆盖 %s 审核决定', async reviewStatus => {
+    const { run, media, asset, imagePath } = setup();
+    media.get.mockReturnValueOnce({ ...asset, reviewStatus });
+    expect(String(await run(event('group', imagePath), '公共 开心'))).toContain('未更改');
+    expect(media.review).not.toHaveBeenCalled();
+    expect(media.setRole).not.toHaveBeenCalled();
+  });
+
+  it('群角色、转发、不同会话或写入前失去授权均无权收藏', async () => {
+    const { run, puts, isAdmin, imagePath } = setup();
+    const incoming = event('group', imagePath);
+    await run({ ...incoming, senderRole: 'owner', senderId: 'other' });
+    await run({ ...incoming, scopeKey: 'qq:group:222' });
+    await run({ ...incoming, forwarded: true });
+    isAdmin.mockReturnValueOnce(true).mockReturnValue(false);
+    await run(incoming);
+    expect(puts).toHaveLength(0);
   });
 
   it('没有引用图片时给出明确用法', async () => {
-    const { tools, puts } = setup();
+    const { run, puts } = setup();
     const noQuote = event('group', '');
     delete noQuote.quoted;
-    const reply = await tools[0]!.execute({}, { event: noQuote });
+    const reply = await run(noQuote);
     expect(String(reply)).toContain('/偷图');
     expect(puts).toHaveLength(0);
   });

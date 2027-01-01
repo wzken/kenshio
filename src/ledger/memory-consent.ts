@@ -26,11 +26,19 @@ function privateScope(scopeKey: ScopeKey) {
   return !!scope && scope.network !== 'persona' && scope.chatType === 'private' && scopeKey.length <= 512;
 }
 
+const consentFields = ['content', 'subject_key', 'anchors', 'enriched_text'] as const;
+
+/** Full input for the Unicode check after the SQL prefilter. A newline cannot occur
+ * in a consent term, so a match cannot bridge two fields. Never return this projection. */
+export function memoryConsentText(alias: 'a' | 'u'): string {
+  return consentFields.map(field => `coalesce(${alias}.${field},'')`).join(' || char(10) || ');
+}
+
 /** This is an additional veto, not a substitute for PrivacyWall. 'viewer' binds
  * one private scope even for an otherwise-authorized public or group result. */
 export function memoryConsentSql(alias = 'a', owner?: 'viewer'): string {
   if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(alias) || /^mc_/i.test(alias)) throw new Error('Invalid memory alias');
-  const fields = ['content', 'subject_key', 'anchors', 'enriched_text'].map(field =>
+  const fields = consentFields.map(field =>
     `instr(lower(${alias}.${field}),mc_term.term)>0`).join(' OR ');
   const scope = owner === 'viewer' ? '?' : `${alias}.scope_key`;
   const topics = `NOT EXISTS (SELECT 1 FROM memory_consents mc_term WHERE mc_term.scope_key=${scope} AND (${fields}))`;

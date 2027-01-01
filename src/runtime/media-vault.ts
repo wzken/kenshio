@@ -37,7 +37,8 @@ import {
 import { buildFtsQuery, indexAtomFts, segmentForFts } from '../ledger/indexes.ts';
 import { LONG_TERM_SOURCE_SQL } from '../ledger/learning-policy.ts';
 import { getLedgerMeta, setLedgerMetaValue } from '../ledger/schema.ts';
-import { parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
+import { createPrivacyWall, parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
+import { createMemeSharing, type SharingStatus } from './meme-sharing.ts';
 import { detectMediaFormat } from './media-ingest.ts';
 
 /**
@@ -45,7 +46,7 @@ import { detectMediaFormat } from './media-ingest.ts';
  *
  * - `media_assets.seq` 是显式主键，`fts_media`/`vec_media` 的 rowid 一律映射该 seq；
  * - 文件落盘 `data/media/blobs/<2hex>/<sha256>.<ext>`，按 sha256 全局去重；
- * - 一次富化全局复用（同 sha 0 token），结果写 media_assets + fts_media + atoms.enriched_text；
+ * - 同一范围内按 sha 复用富化，结果写 media_assets + fts_media + atoms.enriched_text；
  * - ephemeral 严格 scope-bound；meme/pinned 免 GC；导入导出带路径/扩展名/哈希/压缩炸弹校验。
  */
 
@@ -267,7 +268,19 @@ function tableExists(db: Database, name: string): boolean {
   );
 }
 
+function validMediaViewer(viewer: PrivacyViewer): boolean {
+  if (String(viewer?.scopeKey) === 'global') return viewer.network === 'global';
+  const scope = parseScopeKey(viewer?.scopeKey);
+  return !!scope && scope.network !== 'persona' && scope.network === viewer.network && scope.chatType === viewer.chatType;
+}
+
+interface ScopedImportResult extends MediaImportResult { insertedSeqs: number[] }
+
 export interface ScopedMediaVault extends MediaVault {
+  importBundle(bundle: Uint8Array, options?: { confirmPublic?: boolean }): Promise<ScopedImportResult>;
+  sharing(sha256: string, scopeKey: string): SharingStatus | undefined;
+  changeSharing(sha256: string, scopeKey: string, action: 'publish' | 'withdraw', version: string): MediaAsset;
+  readable(sha256: string, assetScope: string, viewerScope: string): boolean;
   /** 为 Studio 的跨作用域查询预计算一次向量，null 表示仅走 FTS。 */
   embedQueryText(text: string | undefined): Promise<Float32Array | null>;
   get(sha256: string, scopeKey?: string): MediaAsset | undefined;
@@ -312,7 +325,6 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
   const collectMemes = options.memeCollectionEnabled !== false;
   const autoIntakeMemes = collectMemes && options.autoIntakeMemes !== false;
   const autoApproveMemes = options.autoApproveMemes !== false;
-  const autoPromoteGroupMemesToGlobal = options.autoPromoteGroupMemesToGlobal !== false;
   /** vec 表就绪标记：只做一次惰性建表（DDL 必须在事务外）。 */
   let vecReady = false;
   // 运行期可覆盖：内核在 llm 就绪后调用 registerEnricher('vision'|'asr', ...)。
@@ -444,6 +456,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     }
     signal?.throwIfAborted();
     if (!vector || vector.length === 0) return;
+    if (!rowBySeq(row.seq)) return; // An approved shared copy may have been withdrawn during embedding.
     // 首次写入用真实向量维度建表：MRL 模型的实际输出长度才是 vec0 的正确维度。
     if (!tableExists(db, MEDIA_VEC_TABLE)) embedDim = vector.length;
     if (!ensureVecReady(embedDim)) return;
@@ -477,16 +490,12 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
    * Vision 判定后的自动入包策略（默认全开，可由 `MediaVaultOptions` 关闭）：
    * - **入包**：`isMeme===true && conf>=0.6`，或入站已带表情包线索且 Vision 未明确否定；
    * - **审核**：高置信（`isMeme && conf>=0.75`）或动画表情线索 → `approved`，中置信 → `pending`；
-   * - **晋升**：**只有**有效群聊作用域来源**且最终 approved** 才落入
-   *   `global` 公共库；`pending` 必须留在原群并固定 `visibility='group_shared'`，
-   *   否则未审核的群图会提前变成"全群可见"的 public 资产（v2.1.10 修复）；
-   *   私聊来源**永不**自动晋升，严守私聊不外泄。
+   * - **范围**：自动审核只用于原会话；视觉模型和协议线索都没有跨群发布权限。
    */
-  function applyMemeIntake(row: MediaRow): void {
-    if (row.kind !== 'image' || !autoIntakeMemes) return;
+  function applyMemeIntake(row: MediaRow, firstProtocolHint: boolean): void {
+    if (row.kind !== 'image' || !autoIntakeMemes || row.scope_key === 'global') return;
     // 人工已否决或已收藏的资产，自动化流程不得覆盖人工判定。
-    if (row.role === 'pinned') return;
-    if (row.role === 'meme' && row.review_status === 'rejected') return;
+    if (row.review_status === 'rejected' || (row.role !== 'ephemeral' && !firstProtocolHint)) return;
 
     const animated = Number(row.is_animated_meme) === 1;
     const verdict =
@@ -505,33 +514,8 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       (verdict === true && confidence >= MEME_APPROVE_CONFIDENCE) || animatedHint;
     const reviewStatus: MediaReviewStatus = autoApproveMemes && highConfidence ? 'approved' : 'pending';
     const scope = parseScopeKey(row.scope_key);
-    if (!scope && row.scope_key !== 'global') return;
-    const fromGroupScope = scope?.chatType === 'group';
-    // 晋升必须同时满足"群聊来源"+"已过审"：pending（中置信 / autoApproveMemes=false）
-    // 绝不能改写 scope_key 或 visibility，否则它的 caption/OCR 会立刻进入其它群的
-    // memeDigest / 混合检索，等于未审核内容提前公开。
-    const existingGlobal = rowBySha(row.sha256, 'global');
-    const promote =
-      autoPromoteGroupMemesToGlobal
-      && fromGroupScope
-      && reviewStatus === 'approved'
-      && (!existingGlobal || existingGlobal.seq === row.seq);
-    // 未晋升时把可见性钉回与作用域匹配的取值：群内资产只能 group_shared，
-    // 私聊资产只能 private；绝不保留一个"跨作用域可读"的 visibility。
-    const pinnedVisibility: MediaAsset['visibility'] | undefined = promote
-      ? undefined
-      : fromGroupScope
-        ? (row.visibility === 'group_shared' ? undefined : 'group_shared')
-        : (row.scope_key !== 'global' && row.visibility !== 'private' ? 'private' : undefined);
-
-    if (row.role === 'meme' && row.review_status === reviewStatus && !promote && !pinnedVisibility) return;
-    const sets = ["role = 'meme'", 'review_status = ?'];
-    if (promote) sets.push("scope_key = 'global'", "visibility = 'public'");
-    else if (pinnedVisibility) sets.push('visibility = ?');
-    db.prepare(`UPDATE media_assets SET ${sets.join(', ')} WHERE seq = ?`).run(
-      ...(pinnedVisibility ? [reviewStatus, pinnedVisibility] : [reviewStatus]),
-      row.seq,
-    );
+    if (!scope || row.visibility !== (scope.chatType === 'group' ? 'group_shared' : 'private')) return;
+    db.prepare("UPDATE media_assets SET role='meme', review_status=? WHERE seq=?").run(reviewStatus, row.seq);
   }
 
   function backfillAtoms(row: MediaRow, explicit?: { atomId?: string; atomSeq?: number }): void {
@@ -644,18 +628,34 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     return seq;
   }
 
-  /**
-   * 可见性口径必须与 `memeSendable` **逐字一致**，否则会出现
-   * "A 群/私聊的 meme 被 B 群搜到"的跨群泄漏。
-   *
-   * 放行集合：`scope_key='global'`（公共库）∪ `visibility='public'` ∪ 调用方自己的作用域。
-   * 其余一律拒绝——`role='meme'` 不再是跨作用域的通行证。
-   */
+  const shares = createMemeSharing({ db, privacy: options.privacy ?? createPrivacyWall(db), enabled: collectMemes,
+    source(seq) { const row = rowBySeq(seq); return row && toAsset(row); },
+    publish(asset, projection) {
+      const bytes = fs.readFileSync(blobPath(asset.sha256, asset.ext));
+      if (bytes.length !== asset.bytes || sha256(bytes) !== asset.sha256 || detectMediaFormat(bytes)?.kind !== 'image') {
+        throw new Error('无法核实图片，请重新上传');
+      }
+      return insertRow({ sha: asset.sha256, ext: asset.ext, mime: asset.mime, bytes: asset.bytes, kind: 'image', role: 'meme',
+        scopeKey: 'global', visibility: 'public', reviewStatus: 'approved', createdAt: nowFn(), isMeme: true,
+        memeConfidence: asset.memeConfidence, ...projection });
+    },
+    remove(seq) {
+      db.prepare('DELETE FROM fts_media WHERE rowid=?').run(seq);
+      if (vecAvailable && tableExists(db, MEDIA_VEC_TABLE)) {
+        try { db.prepare(`DELETE FROM ${MEDIA_VEC_TABLE} WHERE rowid=CAST(? AS INTEGER)`).run(seq); }
+        catch { /* A stale vector cannot resolve without the metadata row. Never block withdrawal. */ }
+      }
+      if (db.prepare("DELETE FROM media_assets WHERE seq=? AND scope_key='global'").run(seq).changes !== 1) throw new Error('公共副本已变化');
+    },
+  });
+
+  // Only a public-library address can cross a scope. Old sourced assets without
+  // a separately verified grant remain visible to the library administrator.
   function isScopeReadable(row: MediaRow, scopeKey: string): boolean {
     const scope = parseScopeKey(scopeKey);
     if (!scope && scopeKey !== 'global') return false;
-    if (row.scope_key === 'global') return row.visibility === 'public';
-    if (row.visibility === 'public') return true;
+    if (row.scope_key === 'global') return row.visibility === 'public' && (scopeKey === 'global'
+      || (!row.source_atom_id && row.review_status === 'approved' && shares.readable(row.seq, scopeKey)));
     if (!scope || row.scope_key !== scopeKey) return false;
     return scope.chatType === 'private'
       ? row.visibility === 'private'
@@ -669,6 +669,14 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
   function memeSendable(row: MediaRow, scopeKey: string): boolean {
     if (row.role !== 'meme' || row.review_status !== 'approved') return false;
     return isScopeReadable(row, scopeKey);
+  }
+
+  function uniqueMemes(rows: MediaRow[], scopeKey: string): MediaRow[] {
+    const matches = new Map<string, MediaRow>();
+    for (const row of rows) {
+      if (memeSendable(row, scopeKey) && (!matches.has(row.sha256) || row.scope_key === scopeKey)) matches.set(row.sha256, row);
+    }
+    return [...matches.values()];
   }
 
   /** FTS5 按 `bm25()` 相关性排序（负值越好，这里只用顺序做 RRF）。 */
@@ -776,6 +784,19 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
   }
 
   const vault: ScopedMediaVault = {
+    sharing(sha, scopeKey) {
+      const row = rowBySha(sha, scopeKey);
+      return row && shares.describe(row.seq, toAsset(row));
+    },
+    changeSharing(sha, scopeKey, action, version) {
+      const row = rowBySha(sha, scopeKey);
+      if (!row) throw new Error('未找到指定范围的素材');
+      return toAsset(pullRow(shares.change(row.seq, action, version)));
+    },
+    readable(sha, assetScope, viewerScope) {
+      const row = rowBySha(sha, assetScope);
+      return !!row && isScopeReadable(row, viewerScope);
+    },
     proactiveMemeEnabled: options.proactiveMemeEnabled !== false,
     autoIntakeMemes,
     async put(input: MediaPutInput): Promise<MediaAsset> {
@@ -786,6 +807,11 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
         throw new Error(`invalid media role: ${role}`);
       }
       if (role === 'meme' && !collectMemes) throw new Error('表情收藏已关闭');
+      const target = parseScopeKey(input.scopeKey);
+      if (String(input.scopeKey) === 'global' ? input.visibility !== 'public'
+        : !target || input.visibility !== (target.chatType === 'group' ? 'group_shared' : 'private')) {
+        throw new Error('媒体范围和可见性不匹配');
+      }
       if (role === 'file' && input.data.byteLength > MAX_INBOUND_FILE_BYTES) {
         throw new Error('入站文件超过 20MB 上限');
       }
@@ -925,6 +951,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       if (!scopeKey && (input.atomId || typeof input.atomSeq === 'number')) throw new Error('media enrichment atom scope unavailable');
       const row = rowBySha(input.sha256, scopeKey);
       if (!row) throw new Error(`media not found: ${input.sha256}`);
+      if (shares.isCopy(row.seq)) throw new Error('共享副本只读，请先在原群撤回共享');
       const cached =
         input.force !== true &&
         (input.kind === 'vision'
@@ -978,31 +1005,33 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
               ...(result.memeConfidence === undefined ? {} : { memeConfidence: result.memeConfidence }),
             }
           : {};
-      db.prepare(
-        `UPDATE media_assets SET caption = ?, ocr_text = ?, mood_tags = ?, transcript = ?,
+      db.transaction(() => {
+        const current = pullRow(row.seq);
+        if (current.review_status !== row.review_status || current.role !== row.role || current.scope_key !== row.scope_key
+          || current.caption !== row.caption || current.mood_tags !== row.mood_tags || current.ocr_text !== row.ocr_text) {
+          throw new Error('打标期间素材已变化，请刷新后重试');
+        }
+        shares.beforeEdit(row.seq);
+        db.prepare(
+          `UPDATE media_assets SET caption = ?, ocr_text = ?, mood_tags = ?, transcript = ?,
            enriched_text = ?, last_access_at = ?,
-           is_meme = COALESCE(?, is_meme), meme_confidence = COALESCE(?, meme_confidence)
+           is_meme = ?, meme_confidence = ?
          WHERE seq = ?`,
-      ).run(
-        caption ?? null,
-        ocrText ?? null,
-        JSON.stringify(moodTags),
-        transcript ?? null,
-        enrichedText ?? null,
-        at,
-        'isMeme' in verdict ? (verdict.isMeme ? 1 : 0) : null,
-        'memeConfidence' in verdict ? verdict.memeConfidence : null,
-        row.seq,
-      );
-      const fresh = pullRow(row.seq);
-      indexMedia(fresh);
-      applyMemeIntake(fresh);
+        ).run(caption ?? null, ocrText ?? null, JSON.stringify(moodTags), transcript ?? null, enrichedText ?? null, at,
+          'isMeme' in verdict ? (verdict.isMeme ? 1 : 0) : input.kind === 'vision' ? null : row.is_meme,
+          'memeConfidence' in verdict ? verdict.memeConfidence : input.kind === 'vision' ? null : row.meme_confidence, row.seq);
+        const fresh = pullRow(row.seq);
+        indexMedia(fresh);
+        if (input.kind === 'vision') applyMemeIntake(fresh, row.role === 'meme' && row.review_status === 'pending'
+          && !!row.source_atom_id && row.is_animated_meme === 1 && !row.enriched_text && !input.force);
+      }).immediate();
       if (input.backfillAtoms !== false) backfillAtoms(pullRow(row.seq), { atomId: input.atomId, atomSeq: input.atomSeq });
       await writeVector(pullRow(row.seq), signal);
       return { asset: toAsset(pullRow(row.seq)), cached: false, tokens: 0 };
     },
 
     search(query: MediaSearchQuery): MediaAsset[] {
+      if (!validMediaViewer(query.viewer) || query.scopeKey !== query.viewer.scopeKey) return [];
       const limit = Math.max(1, Math.floor(query.limit ?? 20));
       return searchRows({
         text: query.text,
@@ -1018,45 +1047,47 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     embedQueryText,
 
     async searchHybrid(query: MediaSearchQuery): Promise<MediaAsset[]> {
+      if (!validMediaViewer(query.viewer) || query.scopeKey !== query.viewer.scopeKey) return [];
       const embedding = query.embedding ?? (await embedQueryText(query.text));
       return vault.search(embedding ? { ...query, embedding } : query);
     },
 
     searchMemes(query: MediaMemeQuery): MediaAsset[] {
+      if (!validMediaViewer(query.viewer) || query.scopeKey !== query.viewer.scopeKey) return [];
       const limit = Math.max(1, Math.floor(query.limit ?? 20));
       // 多取一些候选再按作用域筛，避免上限被其它群的表情包占满后一条都不剩。
-      return searchRows({
+      return uniqueMemes(searchRows({
         text: memeSearchText(query),
         moodTags: query.moodTags,
         embedding: null,
         limit: Math.max(limit * 4, 40),
-      })
-        .filter((row) => memeSendable(row, String(query.scopeKey)))
+      }), query.scopeKey)
         .slice(0, limit)
         .map(toAsset);
     },
 
     async searchMemesHybrid(query: MediaMemeQuery): Promise<MediaAsset[]> {
+      if (!validMediaViewer(query.viewer) || query.scopeKey !== query.viewer.scopeKey) return [];
       const limit = Math.max(1, Math.floor(query.limit ?? 20));
       const text = memeSearchText(query);
       const embedding = await embedQueryText(text);
-      return searchRows({
+      return uniqueMemes(searchRows({
         text,
         moodTags: query.moodTags,
         embedding,
         limit: Math.max(limit * 4, 40),
-      })
-        .filter((row) => memeSendable(row, String(query.scopeKey)))
+      }), query.scopeKey)
         .slice(0, limit)
         .map(toAsset);
     },
 
     memeDigest(query: { scopeKey: ScopeKey; viewer: PrivacyViewer }): MediaMemeDigest {
+      if (!validMediaViewer(query.viewer) || query.scopeKey !== query.viewer.scopeKey) return { total: 0, topTags: [] };
       const scopeKey = String(query.scopeKey);
       const rows = db
-        .prepare("SELECT * FROM media_assets WHERE role = 'meme' AND review_status = 'approved'")
-        .all() as MediaRow[];
-      const readable = rows.filter((row) => isScopeReadable(row, scopeKey));
+        .prepare("SELECT * FROM media_assets WHERE role = 'meme' AND review_status = 'approved' AND scope_key IN (?, 'global')")
+        .all(scopeKey) as MediaRow[];
+      const readable = uniqueMemes(rows, scopeKey);
       const counts = new Map<string, number>();
       for (const row of readable) {
         for (const tag of new Set(parseMood(row.mood_tags))) {
@@ -1076,11 +1107,11 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       // 提升为 meme 必须重新审核：否则任意私聊 ephemeral（默认 approved）一步就能变成全局表情包。
       const needsReview = role === 'meme' && row.role !== 'meme';
       if (needsReview && !collectMemes) throw new Error('表情收藏已关闭');
-      if (needsReview) {
-        db.prepare("UPDATE media_assets SET role = ?, review_status = 'pending' WHERE seq = ?").run(role, row.seq);
-      } else {
-        db.prepare('UPDATE media_assets SET role = ? WHERE seq = ?').run(role, row.seq);
-      }
+      if (shares.isCopy(row.seq)) throw new Error('共享副本只读，请先撤回共享');
+      if (role !== row.role) db.transaction(() => {
+        shares.beforeEdit(row.seq);
+        db.prepare('UPDATE media_assets SET role=?,review_status=? WHERE seq=?').run(role, needsReview ? 'pending' : row.review_status, row.seq);
+      }).immediate();
       return toAsset(pullRow(row.seq));
     },
 
@@ -1092,18 +1123,20 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     ): MediaAsset {
       const row = rowBySha(sha256, scopeKey);
       if (!row) throw new Error(`media not found: ${sha256}`);
-      // 人工审核只改审核状态（v2.1.10 保持既有语义）：不会把群内 meme 自动搬到
-      // global——晋升是单独的管理动作（`update({ scopeKey:'global' })`），
-      // 这样"审核通过"与"全群公开"两个决定彼此独立。
-      db.prepare('UPDATE media_assets SET review_status = ? WHERE seq = ?').run(decision, row.seq);
+      if (shares.isCopy(row.seq)) throw new Error('共享副本只读，请先撤回共享');
+      if (decision !== row.review_status) db.transaction(() => {
+        shares.beforeEdit(row.seq);
+        db.prepare('UPDATE media_assets SET review_status = ? WHERE seq = ?').run(decision, row.seq);
+      }).immediate();
       return toAsset(pullRow(row.seq));
     },
 
-    canSendAsMeme(sha256: string, viewer): boolean {
+    canSendAsMeme(sha256: string, viewer, assetScope?: string): boolean {
+      if (!validMediaViewer(viewer)) return false;
       const rows = db
         .prepare('SELECT * FROM media_assets WHERE sha256 = ?')
         .all(sha256) as MediaRow[];
-      return rows.some((row) => memeSendable(row, String(viewer?.scopeKey ?? '')));
+      return rows.some((row) => (assetScope === undefined || assetScope === row.scope_key) && memeSendable(row, String(viewer?.scopeKey ?? '')));
     },
 
     /**
@@ -1127,20 +1160,11 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
         sets.push('mood_tags = ?');
         binds.push(JSON.stringify(normalizeMoodTags(patch.moodTags)));
       }
-      if (patch.scopeKey !== undefined) {
-        // 只开放"晋升公共库"这一个方向：绝不支持把资产挪进/挪出任意群作用域，
-        // 否则管理员一键操作就能把 A 群内容搬进 B 群。
-        if (String(patch.scopeKey) !== 'global') {
-          throw new Error('只允许将资产晋升至 global 公共库');
-        }
-        const existingGlobal = rowBySha(sha256, 'global');
-        if (existingGlobal && existingGlobal.seq !== row.seq) {
-          throw new Error('该内容已在 global 公共库中');
-        }
-        sets.push("scope_key = 'global'", "visibility = 'public'");
-      }
+      if ('scopeKey' in patch || 'visibility' in patch) throw new Error('不能通过修改素材更改共享范围');
+      if (shares.isCopy(row.seq)) throw new Error('共享副本只读，请先撤回共享');
       if (sets.length === 0) return toAsset(row);
       db.transaction(() => {
+        shares.beforeEdit(row.seq);
         db.prepare(`UPDATE media_assets SET ${sets.join(', ')} WHERE seq = ?`).run(...binds, row.seq);
         indexMedia(pullRow(row.seq));
       })();
@@ -1200,6 +1224,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
 
       const pruned = db.transaction(() => {
         for (const row of rows) {
+          shares.beforePrune(row.seq);
           db.prepare('DELETE FROM fts_media WHERE rowid = ?').run(row.seq);
           if (vecAvailable && tableExists(db, MEDIA_VEC_TABLE)) {
             try {
@@ -1275,6 +1300,10 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       const assets: MediaBundleAsset[] = [];
       const entries: Record<string, Uint8Array> = {};
       for (const row of rows) {
+        if (shares.isCopy(row.seq)) {
+          if (sha256s && String(scopeKey) === 'global') throw new Error('共享副本不可导出，请在原会话核对');
+          continue;
+        }
         const asset = toAsset(row);
         let bytes: Uint8Array;
         try {
@@ -1318,7 +1347,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       return zipSync(entries);
     },
 
-    async importBundle(bundle: Uint8Array): Promise<MediaImportResult> {
+    async importBundle(bundle: Uint8Array, consent?: { confirmPublic?: boolean }): Promise<ScopedImportResult> {
       if (importing) {
         throw Object.assign(new Error(IMPORT_BUSY_MESSAGE), { code: 'MEDIA_IMPORT_BUSY' });
       }
@@ -1327,6 +1356,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
         // 让出一次微任务：并发调用的第二方在本轮同步代码结束前就能看到锁并按 BUSY 拒绝。
         await Promise.resolve();
 
+        const insertedSeqs: number[] = [];
         const rejected: string[] = [];
         const rejectedDetails: MediaRejectDetail[] = [];
         const rejectedNames = new Set<string>();
@@ -1437,7 +1467,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
           }
           const importedVisibility = asset.visibility;
           if (!(scopeKey === 'global' ? importedVisibility === 'public'
-            : scope?.chatType === 'group' ? importedVisibility === 'group_shared' || importedVisibility === 'public'
+            : scope?.chatType === 'group' ? importedVisibility === 'group_shared'
               : importedVisibility === 'private')) {
             reject(rawSha, 'visibility 与 scopeKey 不匹配');
             continue;
@@ -1485,6 +1515,10 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
             reject(filePath, '文件内容与声明的格式不匹配');
             continue;
           }
+          if (scopeKey === 'global' && (consent?.confirmPublic !== true || asset.sourceAtomId)) {
+            reject(filePath, '需单独确认公共库导入，带会话来源的素材不能直接公开');
+            continue;
+          }
           const existing = rowBySha(rawSha, String(asset.scopeKey));
           if (existing) {
             skipped += 1;
@@ -1492,7 +1526,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
           }
           writeBlob(rawSha, ext, bytes);
           // 导入的 meme 必须重新审核，其余角色按 put() 的默认状态写入。
-          insertRow({
+          const inserted = insertRow({
             sha: rawSha,
             ext,
             mime: declaredMime,
@@ -1511,6 +1545,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
             createdAt: asset.createdAt ?? nowFn(),
             ...(asset.lastAccessAt !== undefined ? { lastAccessAt: asset.lastAccessAt } : {}),
           });
+          insertedSeqs.push(inserted);
           imported += 1;
         }
 
@@ -1525,7 +1560,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
             reject(name, '不在清单内');
           }
         }
-        return { imported, skipped, rejected, rejectedDetails };
+        return { imported, skipped, rejected, rejectedDetails, insertedSeqs };
       } finally {
         importing = false;
       }

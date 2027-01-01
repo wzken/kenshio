@@ -47,7 +47,7 @@ it('applies the media Studio upload policies through the selected Profile and cl
 
   for (const scenario of [
     {
-      endpoint: '/api/media/upload?scopeKey=global', type: 'application/octet-stream', body: PNG,
+      endpoint: '/api/media/upload?scopeKey=global&confirmPublic=1', type: 'application/octet-stream', body: PNG,
       limit: 20 * MIB, chunkedOverrun: true, expected: { asset: { mime: 'image/png', scopeKey: 'global' } },
     },
     {

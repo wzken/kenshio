@@ -26,7 +26,7 @@ export function personalMemoryOwner({ event, impulse, personaContext, signal, no
     || !Number.isSafeInteger(now) || now < 0 || impulse.kind !== 'message' || impulse.chatType !== 'private'
     || event.chatType !== 'private' || event.groupId || event.threadId || event.callerId || event.onScheduledContext
     || event.skipMemory || impulse.skipMemory || event.observeOnly || impulse.observeOnly || event.mentionsAll || impulse.mentionsAll
-    || event.quoted || event.replyToId || event.isReplyToBot || impulse.isReplyToBot || impulse.quoted || event.forwardIds?.length
+    || event.quoted || event.replyToId || event.isReplyToBot || impulse.isReplyToBot || impulse.quoted || event.forwarded || event.forwardIds?.length
     || event.images?.length || event.files?.length || event.audios?.length || impulse.images?.length || impulse.enrichedText
     || event.segments?.some(segment => segment.type !== 'text') || event.text !== impulse.text || impulse.meta?.origin !== 'inbound'
     || !event.platform || impulse.adapterId !== event.platform || scope.network !== impulse.network || !event.senderId

@@ -164,6 +164,24 @@ describe('ENGINE-02 按 scopeKey 串行化的 Actor 调度器', () => {
     }
   });
 
+  it('bounds a continuous fragment burst to three debounce windows', async () => {
+    vi.useFakeTimers();
+    try {
+      const scheduler = createActorScheduler({ debounceMs: 100 });
+      const run = vi.fn();
+      const jobs = [scheduler.submit(job('a', 'u1'), run)];
+      for (const id of ['b', 'c', 'd']) {
+        await vi.advanceTimersByTimeAsync(90);
+        jobs.push(scheduler.submit(job(id, 'u1'), run));
+      }
+      await vi.advanceTimersByTimeAsync(29);
+      expect(run).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(run).toHaveBeenCalledOnce();
+      expect((await Promise.all(jobs)).every(item => item.ids.join('') === 'abcd')).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('ENGINE-02: 带图消息立即 flush，不等待防抖窗口', async () => {
     const scheduler = createActorScheduler({ debounceMs: 500 });
     let started = false;

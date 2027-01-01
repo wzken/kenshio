@@ -253,18 +253,18 @@ describe('LIVE v2 主线闭环', () => {
     expect(content.segmentDelaysMs).toHaveLength(3);
   });
 
-  it('LIVE-01e: @全体成员默认正常唤醒，ignoreAtAll 开启后才静默过滤', async () => {
-    const defaultHarness = await harness();
-    await defaultHarness.send(groupEvent({
+  it('LIVE-01e: @全体成员默认静默过滤，显式关闭 ignoreAtAll 后才可唤醒', async () => {
+    const allowed = await harness({ runnerConfig: { ignoreAtAll: false } });
+    await allowed.send(groupEvent({
       text: '@全体成员 开会',
       mentionsAll: true,
       isAtBot: true,
       messageId: 'm-mention-all',
     }));
-    expect(defaultHarness.llm.calls).toHaveLength(1);
-    expect(defaultHarness.delivered).toHaveLength(1);
+    expect(allowed.llm.calls).toHaveLength(1);
+    expect(allowed.delivered).toHaveLength(1);
 
-    const ignoringHarness = await harness({ runnerConfig: { ignoreAtAll: true } });
+    const ignoringHarness = await harness();
     await ignoringHarness.send(groupEvent({
       text: '@全体成员 开会',
       mentionsAll: true,

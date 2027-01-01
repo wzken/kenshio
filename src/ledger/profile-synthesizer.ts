@@ -4,7 +4,7 @@ import { createDeadline, raceWithSignal } from '../engine/timeout.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { enqueueMemoryReview, readReviewSources, type MemoryReview } from './review-queue.ts';
-import { memoryConsentRevision, memoryConsentSnapshot } from './memory-consent.ts';
+import { memoryConsentRevision, memoryConsentSnapshot, memoryConsentText } from './memory-consent.ts';
 import { learnableAtomSql } from './learning-policy.ts';
 import { coreBlockStore } from './service.ts';
 import { memoryMeta } from './source-trust.ts';
@@ -71,8 +71,12 @@ const HIGH_TRUST = `a.kind = 'claim' AND a.is_active = 1 AND (a.expires_at IS NU
   AND json_extract(${META}, '$.confidence') >= 0.8
   AND ${eligibleReviewEvidenceSql('a')}
   AND (${SOURCE_TRUST} = 'admin_explicit' OR EXISTS (
-    SELECT 1 FROM links l JOIN atoms u ON u.id = l.dst_id WHERE l.src_id = a.id AND ${READABLE_SOURCE}
-  ))`;
+    SELECT 1 FROM links l JOIN atoms u ON u.id = l.dst_id WHERE l.src_id = a.id AND ${ORIGINAL}
+  ))
+  AND NOT EXISTS (
+    SELECT 1 FROM links l JOIN atoms u ON u.id = l.dst_id
+    WHERE l.src_id = a.id AND ${ORIGINAL} AND NOT ${learnableAtomSql('u')}
+  )`;
 
 function blockKey(input: unknown): input is BlockKey {
   return typeof input === 'string' && Object.hasOwn(LABELS, input);
@@ -134,15 +138,15 @@ function profileSources(db: Database, claimIds: readonly string[]): string[] {
 // SQLite lower() cannot enforce NFKC or Unicode case folding. Check all direct originals
 // of the already scoped inputs, not just those cited by the model in the final draft.
 function permittedInputs(db: Database, rows: ProfileClaim[], consent: ReturnType<typeof memoryConsentSnapshot>) {
-  if (!consent.revision || !rows.length) return rows;
+  // HIGH_TRUST has already checked every source, even for groups and revision zero.
+  // Only the Unicode topic check can be skipped when there are no terms to match.
+  if (!consent.topics.length || !rows.length) return rows;
   const denied = new Set<string>();
-  const originals = db.prepare<[string], { id: string; text: string | null }>(`SELECT a.id,
-      CASE WHEN ${learnableAtomSql('u')} THEN u.content || char(10) || coalesce(u.subject_key,'')
-        || char(10) || u.anchors || char(10) || coalesce(u.enriched_text,'') END AS text
+  const originals = db.prepare<[string], { id: string; text: string }>(`SELECT a.id, ${memoryConsentText('u')} AS text
     FROM atoms a JOIN links l ON l.src_id=a.id JOIN atoms u ON u.id=l.dst_id
     WHERE ${ORIGINAL} AND a.id IN (SELECT value FROM json_each(?))`);
   for (const { id, text } of originals.iterate(JSON.stringify(rows.map(row => row.id)))) {
-    if (text === null || consent.restricted(text)) denied.add(id);
+    if (consent.restricted(text)) denied.add(id);
   }
   return rows.filter(row => !denied.has(row.id)
     && ![row.content, row.subject_key, row.anchors, row.enriched_text ?? ''].some(consent.restricted));

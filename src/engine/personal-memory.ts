@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type { ScopeKey } from '../contracts.ts';
-import { changeMemoryTopic, consentTerms, hidePersonalSources, memoryConsentSnapshot, memoryConsentSql } from '../ledger/memory-consent.ts';
+import { changeMemoryTopic, consentTerms, hidePersonalSources, memoryConsentSnapshot, memoryConsentSql, memoryConsentText } from '../ledger/memory-consent.ts';
 import { qualityConsent, setQualityConsent } from '../ledger/quality.ts';
 import { eligibleReviewEvidenceSql } from '../ledger/review-evidence.ts';
 import { explicitState } from '../ledger/semantic-memory.ts';
@@ -20,7 +20,7 @@ const stale = '确认已失效，或记录、授权发生了变化。请重新�
 const lifetime = 5 * 60_000;
 const addressKey = (uid: string) => `user:${uid}:personal.addressing`;
 type Proof = { id: string; content: string; seq: number; meta: string };
-type Fact = Proof & { subject: string; sources: Proof[] };
+type Fact = Proof & { subject: string; sources: Proof[]; restricted: boolean };
 type Action = { kind: 'save' | 'correct'; content: string; quote: string; at: number; previous?: Fact }
   | { kind: 'forget'; previous: Fact } | { kind: 'resume'; topic: string } | { kind: 'quality'; policyRevision: number };
 interface Pending {
@@ -79,14 +79,16 @@ function personalFacts(input: PersonalMemoryInput, uid: string, target: string, 
   const search = terms.length ? terms : [target.toLowerCase()];
   const selector = addressOnly ? 'AND a.subject_key=?' : exact ? 'AND a.seq=?' : target ? `AND (${search.map(() => 'instr(lower(a.content),?)>0').join(' OR ')})` : '';
   const consent = memoryConsentSnapshot(db, scopeKey);
-  const rows = db.prepare<unknown[], Omit<Fact, 'sources'>>(`SELECT a.id,a.seq,a.content,a.subject_key AS subject,a.meta FROM atoms a
+  const rows = db.prepare<unknown[], Proof & { subject: string; consentText: string }>(`
+    SELECT a.id,a.seq,a.content,a.subject_key AS subject,a.meta,${memoryConsentText('a')} AS consentText FROM atoms a
     WHERE a.kind='claim' AND a.scope_key=? AND a.visibility='private' AND a.persona_id IS NULL AND ${claims.sql}
       AND a.is_active=1 AND a.expires_at IS NULL AND a.created_at<=?
       AND (substr(a.subject_key,1,length(?))=? OR (a.subject_key NOT LIKE 'user:%' AND a.subject_key NOT LIKE 'persona:%'))
       AND length(a.content) BETWEEN 1 AND 800 AND ${eligibleReviewEvidenceSql('a')}
       ${includeRestricted ? '' : `AND ${memoryConsentSql('a')}`} ${selector} ORDER BY a.seq DESC LIMIT 64`)
     .all(scopeKey, ...claims.params, now, prefix, prefix, ...(addressOnly ? [addressKey(uid)] : exact ? [exact[1]] : target ? search : []));
-  const evidence = db.prepare<unknown[], Proof & { author: string; linked: string }>(`SELECT l.dst_id AS linked,u.id,u.seq,u.content,u.author_id AS author,u.meta
+  const evidence = db.prepare<unknown[], Proof & { author: string; linked: string; consentText: string }>(`
+    SELECT l.dst_id AS linked,u.id,u.seq,u.content,u.author_id AS author,u.meta,${memoryConsentText('u')} AS consentText
     FROM links l LEFT JOIN atoms u ON u.id=l.dst_id AND u.scope_key=l.scope_key AND u.visibility=l.visibility
       AND u.persona_id IS NULL AND u.kind='utterance' AND u.is_active=1 AND u.created_at<=? AND ${sources.sql}
       AND ${eligibleReviewEvidenceSql('u')} AND length(u.content) BETWEEN 1 AND 1200
@@ -94,9 +96,10 @@ function personalFacts(input: PersonalMemoryInput, uid: string, target: string, 
     WHERE l.src_id=? AND l.relation='DERIVED_FROM' AND l.scope_key=? AND l.visibility='private' AND ${links.sql}
     ORDER BY l.seq LIMIT 9`);
   const results: Fact[] = [];
-  for (const row of rows) {
+  for (const { consentText, ...row } of rows) {
     if (addressOnly && !preferredName(row.content)) continue;
-    if (!includeRestricted && consent.restricted(`${row.content}\n${row.subject}`)) continue;
+    const restricted = consent.restricted(consentText);
+    if (!includeRestricted && restricted) continue;
     const meta = memoryMeta(row.meta);
     if (meta.sourceTrust !== 'inbound_private' || meta.sessionOnly || meta.openLoop || meta.forgotten || meta.entityAnchor
       || meta.category === 'episode' || meta.category === 'temporary' || reservedPortrait(row.subject, meta)
@@ -109,13 +112,15 @@ function personalFacts(input: PersonalMemoryInput, uid: string, target: string, 
     const proof = evidence.all(now, ...sources.params, row.id, scopeKey, ...links.params);
     if (!proof.length || proof.length > 8 || proof.some(source => {
       if (!source.id || source.id !== source.linked || source.author !== uid || explicitState(source.content)
-        || (!includeRestricted && consent.restricted(source.content))
         || (!explicitOwner && !firstPerson.test(source.content))) return true;
       const origin = memoryMeta(source.meta);
       return origin.origin !== 'inbound' || (origin.sourceTrust !== undefined && origin.sourceTrust !== 'inbound_private')
         || (origin.sessionOnly && !(meta.personalEvidence === true && origin.personalEvidence === true));
     })) continue;
-    results.push({ ...row, sources: proof });
+    const hidden = restricted || proof.some(source => consent.restricted(source.consentText));
+    if (hidden && !includeRestricted) continue;
+    // A numbered withdrawal remains possible. Never retain the extra projection in a pending request.
+    results.push({ ...row, restricted: hidden, sources: proof.map(({ id, seq, content, meta }) => ({ id, seq, content, meta })) });
     if (results.length === 6) break;
   }
   return results;
@@ -260,7 +265,7 @@ function handle(input: PersonalMemoryInput, uid: string, intent: NonNullable<Ret
   if (intent.target.length > 128 || /[\p{Cc}\p{Cf}]/u.test(intent.target)) return '请提供简短关键词或 #序号。';
   const facts = personalFacts(input, uid, intent.target, intent.kind === 'forget');
   if (!facts.length) return '没有找到可核实的本人私聊记忆。我不会据此猜测其他会话、他人或管理端的记录。';
-  const lines = facts.map(f => `#${f.seq} ${snapshot.restricted(f.content) ? '（话题已限制）' : short(f.content)}`).join('\n');
+  const lines = facts.map(f => `#${f.seq} ${f.restricted ? '（话题已限制）' : short(f.content)}`).join('\n');
   if (intent.kind === 'list') return `本私聊中可核实的本人事实（最近匹配，最多 6 条）：\n${lines}\n可问“为什么知道 #序号？”或说“忘记 #序号”。`;
   if (facts.length !== 1) return `有多条匹配，请指定 #序号，例如“${intent.kind === 'forget' ? '忘记' : '为什么知道'} #${facts[0]!.seq}”。\n${lines}`;
   const fact = facts[0]!;

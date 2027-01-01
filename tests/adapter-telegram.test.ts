@@ -100,6 +100,22 @@ describe('Telegram message normalization', () => {
     expect(normalize(message({ from: { id: 11, is_bot: true } }))).toMatchObject({ synthetic: true });
   });
 
+  it('preserves a forward or relay veto without copying origin metadata or bypassing governance', () => {
+    for (const source of [
+      { forward_origin: { type: 'hidden_user', sender_user_name: 'Original Name' } },
+      { forward_from: { id: 99 } }, { forward_date: 1700000000 }, { forward_sender_name: 'Original Name' },
+      { forward_from_chat: { id: -99 } }, { is_automatic_forward: true }, { via_bot: { id: 99 } },
+      { sender_chat: { id: -99 } }, { sender_business_bot: { id: 99 } },
+    ]) {
+      const event = normalize(message({ ...source, text: '@KenshioBot 确认相处 ABCD1234' }));
+      expect(event).toMatchObject({ forwarded: true, senderId: '11', text: '确认相处 ABCD1234', isAtBot: true });
+      expect(event?.synthetic).toBeUndefined();
+      expect(event?.forwardIds).toBeUndefined();
+      expect(JSON.stringify(event)).not.toMatch(/Original Name|forward_origin|forward_from|sender_chat/);
+    }
+    expect(normalize(message({ text: 'forward_origin', is_automatic_forward: false }))?.forwarded).toBeUndefined();
+  });
+
   it('selects the largest photo without doing I/O at admission', () => {
     const raw = message({ text: undefined, caption: '🌻 @KenshioBot', photo: [
       { file_id: 'large', width: 300, height: 300 }, { file_id: 'small', width: 100, height: 100 },

@@ -17,14 +17,14 @@
    - 在配置中心的「唤醒与指令」设置 `wakePrefixes`，默认 `['/']`，多项前缀优先匹配最长项。群聊可发送 `/你好` 唤醒或发送 `/人格` 执行指令；已保存的自定义前缀会继续沿用。`chatWakePrefix` 留空时，群聊也可通过 @ 或回复机器人唤醒。填入 `chat` 后，群聊对话使用 `/chat 你好`，指令仍使用 `/人格`，同名指令优先执行。
    - `privateWakePrefixRequired` 默认关闭，私聊及网页私聊可以直接聊天或输入指令名。开启后，聊天须带完整唤醒前缀，指令须带基础前缀。聊天唤醒后只将剥离前缀的正文交给模型并写入账本，单独发送前缀不会发起推理。群聊中未唤醒的普通消息仍可旁听，主动回复及定时任务继续按各自规则运行。
    - 已注册的同名指令在控制面优先处理，仍执行原有的安全与权限检查，且跳过聊天记忆和模型请求。聊天唤醒命中后用剥离前缀的正文入账和推理，WebChat 仍可按会话设置关闭记忆。
-   - 聊天分支检查消息开头的前缀、群黑白名单与冷却；`ignoreAtAll` 开启时过滤 `@全体成员`。`emptyMentionWaiting` 默认开启：群聊仅 `@Bot` 且无正文/媒体时，按 `scopeKey + senderId` 建立 60 秒等待窗口，`emptyMentionWaitingNeedReply` 默认发送一条短提示；同一发送者窗口内的下一条有效消息无需再次 `@` 即可接续，独立 @ 也会消费窗口，显式旁听、机器人/定时任务等非真人合成事件或其他发送者不会消费，WebChat 等带 `humanInput` 的可信合成真人输入可以接续。重复空 `@` 会刷新并替换旧定时器，超时、接续或 TurnRunner 关闭时清理。空 `@` 在建立窗口和发送提示前同样经过治理门控、`pipeline.runGuards` 与出站词表预审；任一门控不通过时不提示、不建窗，后续正文回到旁听。接续消息在治理与安全判定中等同已唤醒。未唤醒的群聊消息进入 `observe_branch`，仅以 `meta.observed=true` 留痕于 `atoms`。
+   - 聊天分支检查消息开头的前缀、群黑白名单与冷却；未指定唤醒词时，可在句首呼叫绑定人格。`ignoreAtAll` 默认忽略平台标记的 `@全体成员`，不执行指令、不写入后续对话上下文。`emptyMentionWaiting` 默认开启：群聊仅 `@Bot` 且无正文或媒体时，按会话、发送者和话题建立 60 秒等待窗口，`emptyMentionWaitingNeedReply` 默认关闭。窗口内同一人的下一条有效消息无需再次 `@`；显式旁听、非真人合成事件、其他人或不同话题不会消费。重复空 `@` 刷新计时，超时、接续或 TurnRunner 关闭时清理。空 `@` 同样经过治理、`pipeline.runGuards` 和安全门控，未放行不提示、不建窗。一般未唤醒群聊进入 `observe_branch`，以 `meta.observed=true` 留痕于 `atoms`。
    - **主动脉冲分支**：执行 0-token 硬门控与可解释价值评估（见 §4.3），未过门控静默结束（`halt`），绝不降级成其他动机。
 3. **Node 3 — `governance_gate`（治理守卫）**：
    - 执行 `ctx.governance` 规则：会话级 `deny`、陌生私聊日限、`wakeMode`（`command_only` / `at_only` / `always`）、每分钟限流与连聊窗口校验；拦截原因与扣分结构化记入 `turn_traces`。
     - 通过 `evaluateGovernanceGate` 后执行 `pipeline.runGuards(event)`。守卫可以提前拒绝回合，不能替代随后的内容安全检查。
 4. **Node 4 — `safety_gate`（内容安全硬节点）**：
    - **绝对不可绕过的内核硬节点**（任何业务插件的 `registerGuard` 均无法覆盖或短路它）；
-   - 8 节点主链与斜杠 `handleControl` 共用内容安全判定。入站正文、已有引用文本和已有富化文本先扫描一次。唤醒、治理与初次扫描通过后才展开远程引用并调用媒体富化。新文本复检通过后回填 `atoms.enriched_text`，同步更新 `fts_atoms`。命中时结束回合，仅向私聊、`@Bot` 或回复 Bot 的消息返回安全提示。`alsoUseInResponse` 默认关闭；开启后，`bot/after-llm` 后处理的最终回复（正文、分段、转发节点与 JSON/分享卡片文字）复用同一份 `blockedWords` 再审查一次，命中时整条文本替换为 `safetyReplyText` 并移除分段/转发/卡片内容，把 `sensitive_word_outbound` 写入门控轨迹。同一开关开启时，未经审查的文本增量不再直出：`delta` 一律等待最终审查后随安全回复一次发布，带文本的 `reasoning` / `tool_end` 也先过词表，命中时仅保留不含正文的状态。
+   - 8 节点主链与斜杠 `handleControl` 共用内容安全判定。入站正文、已有引用文本和已有富化文本先扫描一次。唤醒、治理与初次扫描通过后才展开远程引用并调用媒体富化。新文本复检通过后回填 `atoms.enriched_text`，同步更新 `fts_atoms`。命中时结束回合，仅向未被忽略的私聊、`@Bot` 或回复 Bot 的消息返回安全提示。`alsoUseInResponse` 默认开启；`bot/after-llm` 后处理的最终回复（正文、分段、转发节点与 JSON/分享卡片文字）复用同一份 `blockedWords` 再审查一次，命中时整条文本替换为 `safetyReplyText` 并移除分段/转发/卡片内容，把 `sensitive_word_outbound` 写入门控轨迹。审查开启时，只有实时核实词表为空才允许 `delta` 预览；否则等最终结果。带文本的 `reasoning` / `tool_end` 也先过词表，命中时不显示正文。
 5. **Node 5 — `compile_working_memory`（编译工作记忆）**：
     - 普通回合先执行回合规则，再由 `WorkingMemoryAssembler` 组装四段上下文（§7），记录各段预算和召回调试信息。斜杠直通分支跳过该节点。
 6. **Node 6 — `slash_bypass_or_reason_loop`（指令直通或多轮推理）**：
@@ -107,7 +107,7 @@
 | 维度 | 私聊模式 (`private`) | 群聊模式 (`group`) |
 | :--- | :--- | :--- |
 | **唤醒门控 (`wake_or_pulse_gate`)** | 默认直达，开启 `privateWakePrefixRequired` 后须带前缀 | 检查群黑白名单与冷却。消息带聊天唤醒前缀时进入对话。额外聊天前缀留空时也可通过 @ 或回复机器人唤醒 |
-| **防回环与高频防护** | `ignoreSelfMessage`（默认 `true`）；`adminBypassWhitelist`（默认 `true`） | 同左；`ignoreAtAll` 默认 `false`，开启后才忽略 `@全体成员`；空 `@Bot` 默认建立 60 秒同发送者接续窗口，超时后回到旁听 |
+| **防回环与高频防护** | `ignoreSelfMessage`（默认 `true`）；`adminBypassWhitelist`（默认 `true`） | 同左；`ignoreAtAll` 默认 `true`；空 `@Bot` 默认静默等待同一发送者、同话题接续 60 秒，超时后回到旁听 |
 | **记忆隐私墙** | 写入 `visibility='private'`、`scope_key='<network>:private:<uid>'` | 写入 `group_shared`（`scope_key='<network>:group:<gid>'`）或 `public`；检索见 §5.3 |
 | **工具可见性 (`scope`)** | 隐藏 `group` 专属工具，开放 `private` 与 `all` 工具 | 隐藏 `private` 工具，开放 `group` 与 `all` 工具 |
 | **管理指令 (`adminOnly`)** | 仅 `ctx.auth.isAdmin` 为真时可见可用 | 同左；群主/群管（`senderRole`）**永不**授予 Bot 管理员权限 |

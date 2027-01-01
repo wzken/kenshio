@@ -153,8 +153,6 @@ export interface MediaAssetPatch {
   caption?: string;
   ocrText?: string;
   moodTags?: readonly string[];
-  /** 仅在管理员显式晋升公共库时使用；其余场景只允许 `'global'`。 */
-  scopeKey?: ScopeKey;
 }
 
 /**
@@ -301,11 +299,6 @@ export interface MediaVaultOptions {
   autoIntakeMemes?: boolean;
   /** 高置信表情包自动审核通过（默认 true）；关闭后一律落 `pending`。 */
   autoApproveMemes?: boolean;
-  /**
-   * 群聊来源的表情包自动晋升 `scope_key='global'` 公共库（默认 true）。
-   * 私聊（`:private:`）来源**永不**自动晋升——严守私聊不外泄。
-   */
-  autoPromoteGroupMemesToGlobal?: boolean;
   maxBlobBytes?: number;
   /** 导入包最多条目数（默认 500；2GB 容器下的防压缩炸弹上限）。 */
   maxBundleEntries?: number;
@@ -371,11 +364,11 @@ export interface MediaVault {
     reviewerId?: string,
   ): MediaAsset;
   /** 与 `searchMemes` 同口径：meme + approved，且仅全局库或调用方自己的作用域。 */
-  canSendAsMeme(sha256: string, viewer: PrivacyViewer): boolean;
+  canSendAsMeme(sha256: string, viewer: PrivacyViewer, assetScope?: string): boolean;
   /** 手动编辑描述/OCR/情绪标签（同事务重建 fts_media 行）。 */
   update(sha256: string, patch: MediaAssetPatch): MediaAsset;
   /** 记录一次使用（预览/发送/批量处理）：仅在有 `last_access_at` 语义时刷新。 */
-  touch(sha256: string, at?: number): void;
+  touch(sha256: string, at?: number, scopeKey?: string): void;
   /**
    * 只清理超期冷 ephemeral；meme/pinned 永不清理。
    * `dryRun: true` 只统计条数与字节数，不删除任何文件。
@@ -386,7 +379,7 @@ export interface MediaVault {
     sha256s?: readonly string[],
     options?: { scopeKey?: ScopeKey },
   ): Promise<Uint8Array>;
-  importBundle(bundle: Uint8Array): Promise<MediaImportResult>;
+  importBundle(bundle: Uint8Array, options?: { confirmPublic?: boolean }): Promise<MediaImportResult>;
 }
 
 /** 媒体向量表名（rowid = media_assets.rowid）。 */

@@ -6,8 +6,8 @@ import {
 } from 'lucide-react';
 import {
   backfillMediaEmbeddings, batchMedia, exportMedia, fetchAssets, fetchBlob, importMedia, patchAsset, pruneMedia,
-  reviewAsset, setAssetRole, uploadMedia,
-  type MediaBatchAction, type MediaBatchError, type MediaImportResult, type MediaRole,
+  reviewAsset, setAssetRole, setMediaSharing, uploadMedia,
+  type MediaBatchAction, type MediaBatchError, type MediaImportResult, type MediaRole, type MediaSharingAction,
   type MediaSort, type StudioAsset, type StudioMediaStats,
 } from '../lib/studio-api';
 import { friendlyError, isApiStatus } from '../lib/ui-errors';
@@ -17,6 +17,7 @@ import { ScopeField } from '../components/ScopeField';
 import { Modal, Select, Switch } from '../components/ui/coss';
 import { cn } from '../lib/utils';
 import { CategoryShelf, type Category } from './media/CategoryShelf';
+import { isSharedCopy, MediaSharing, PublicConfirmation, sharingLabel } from './media/MediaSharing';
 import { mediaExportTarget, mediaScope, type ScopeMode } from './media/scope';
 import { prepareUploads, processUploads, type UploadQueue } from './media/uploads';
 import './media/vault.css';
@@ -254,6 +255,7 @@ function AssetCard({ asset, active, checked, onOpen, onToggleCheck, selecting, o
         </div>
         <div className="vault-caption">
           <p className="truncate text-[13px] font-medium">{title}</p>
+          {asset.kind === 'image' && asset.role === 'meme' && <p className="truncate text-[12px] text-[var(--coss-muted)]">{sharingLabel(asset)}</p>}
           <div className="mt-0.5 flex items-center justify-between gap-1 whitespace-nowrap text-[12px] text-[var(--coss-muted)]">
             <span className="inline-flex min-w-0 items-center gap-1"><Tag className="size-3 shrink-0" /><span className="truncate">{asset.moodTags?.[0] || (asset.kind === 'image' ? '未分类' : KIND_LABELS[asset.kind] ?? '媒体')}</span>{tagCount > 1 && ` +${tagCount - 1}`}</span>
             <span className="shrink-0">{formatBytes(asset.bytes)}</span>
@@ -306,6 +308,9 @@ export function MediaVaultView(props: {
   const [categoriesOpen, setCategoriesOpen] = React.useState(false);
   const [toolsOpen, setToolsOpen] = React.useState(false);
   const [uploadFiles, setUploadFiles] = React.useState<File[] | null>(null);
+  // Bind consent to the actual selection. Replacing files (including drag & drop)
+  // must not reuse confirmation from an earlier batch or a different scope.
+  const [approvedUpload, setApprovedUpload] = React.useState<File[] | null>(null);
   const [multiSelect, setMultiSelect] = React.useState(false);
   const [dragged, setDragged] = React.useState<string[]>([]);
   const [queue, setQueue] = React.useState<UploadQueue | null>(null);
@@ -332,6 +337,7 @@ export function MediaVaultView(props: {
   /** ZIP 导入弹窗：勾选后对本次新导入的素材自动跑 Vision 打标（后端上限 20 条）。 */
   const [importOpen, setImportOpen] = React.useState(false);
   const [importAutoEnrich, setImportAutoEnrich] = React.useState(true);
+  const [importPublic, setImportPublic] = React.useState(false);
   const [pruneDays, setPruneDays] = React.useState(30);
   const [prunePreview, setPrunePreview] = React.useState<{ days: number; deleted: number; bytes: number } | null>(null);
   const [pruneRunning, setPruneRunning] = React.useState(false);
@@ -355,13 +361,18 @@ export function MediaVaultView(props: {
     () => (selectedKey ? assets.find((asset) => assetKey(asset) === selectedKey) ?? null : null),
     [assets, selectedKey],
   );
+  const sharedCopy = selected !== null && isSharedCopy(selected);
+  const hasEdits = (asset: StudioAsset) => captionDraft !== (asset.caption ?? '') || ocrDraft !== (asset.ocrText ?? '')
+    || newTag.trim() !== '' || JSON.stringify(tagsDraft) !== JSON.stringify(asset.moodTags);
+  const protectedSelection = assets.some(asset => selection.has(asset.sha256) && isSharedCopy(asset));
+  const sharedSelection = assets.some(asset => selection.has(asset.sha256) && asset.sharing?.state === 'shared');
   const lightboxAsset = React.useMemo(
     () => (lightboxKey ? assets.find((asset) => assetKey(asset) === lightboxKey) ?? null : null),
     [assets, lightboxKey],
   );
   const hasFilters = Boolean(role || reviewStatus || query.trim() || category || untaggedOnly || sort !== 'created_desc');
   const selecting = multiSelect || selection.size > 0;
-  const canBatch = Boolean(uploadScope) && !busy && !loading;
+  const canBatch = Boolean(uploadScope) && !busy && !loading && !protectedSelection;
   const imagesSelected = selection.size > 0 && assets.filter(a => selection.has(a.sha256) && a.kind === 'image').length === selection.size;
 
   const runBusy = React.useCallback(async (label: string, task: () => Promise<void>) => {
@@ -437,6 +448,9 @@ export function MediaVaultView(props: {
   React.useLayoutEffect(() => {
     setQueue(null);
     setUploadFiles(null);
+    setApprovedUpload(null);
+    setImportOpen(false);
+    setImportPublic(false);
     setCategoriesOpen(false);
     setStats(null);
     setCategory(null);
@@ -472,14 +486,18 @@ export function MediaVaultView(props: {
     setUploadRole(scopeMode === 'global' ? 'meme' : 'ephemeral');
   }, [scopeMode]);
 
-  // 以资产 sha 为界重置草稿：上传后资产晚一步进入列表时也能正确回填，
-  // 同一资产的列表刷新（对象换新但 sha 不变）则保留用户正在输入的内容。
-  React.useEffect(() => {
+  // Refresh a clean draft with the server's actual metadata after a version
+  // conflict. Never turn the old caption into a pending overwrite or erase edits.
+  const previousAsset = React.useRef<StudioAsset | null>(null);
+  React.useLayoutEffect(() => {
+    const previous = previousAsset.current;
+    previousAsset.current = selected;
+    if (previous && selected && assetKey(previous) === assetKey(selected) && hasEdits(previous)) return;
     setCaptionDraft(selected?.caption ?? '');
     setOcrDraft(selected?.ocrText ?? '');
     setTagsDraft(selected?.moodTags ?? []);
     setNewTag('');
-  }, [selected?.sha256, selected?.scopeKey]);
+  }, [selected]);
 
   const audioSha = selected?.kind === 'audio' ? selected.sha256 : '';
   const audioScopeKey = selected?.kind === 'audio' ? selected.scopeKey : '';
@@ -600,7 +618,7 @@ export function MediaVaultView(props: {
   };
 
   const saveEdit = () => {
-    if (!selected || busy) return;
+    if (!selected || sharedCopy || busy) return;
     const target = selected.sha256;
     const targetScope = selected.scopeKey;
     void runBusy('正在保存…', async () => {
@@ -623,7 +641,7 @@ export function MediaVaultView(props: {
   };
 
   const reEnrich = () => {
-    if (!selected || busy) return;
+    if (!selected || sharedCopy || busy) return;
     const target = selected.sha256;
     const targetScope = selected.scopeKey;
     void runBusy('正在 AI 打标…', async () => {
@@ -644,7 +662,7 @@ export function MediaVaultView(props: {
   };
 
   const quickReview = (status: 'approved' | 'rejected') => {
-    if (!selected || busy) return;
+    if (!selected || sharedCopy || busy) return;
     const target = selected.sha256;
     const targetScope = selected.scopeKey;
     void runBusy(status === 'approved' ? '正在通过…' : '正在拒绝…', async () => {
@@ -660,7 +678,7 @@ export function MediaVaultView(props: {
   };
 
   const quickRole = (nextRole: MediaRole) => {
-    if (!selected || busy) return;
+    if (!selected || sharedCopy || busy) return;
     const target = selected.sha256;
     const targetScope = selected.scopeKey;
     void runBusy('正在更新角色…', async () => {
@@ -674,25 +692,27 @@ export function MediaVaultView(props: {
     });
   };
 
-  /** 把非 global 的表情包一键晋升到全群公共库（后端只接受 `scopeKey: 'global'`）。 */
-  const promoteToGlobal = () => {
-    if (!selected || busy) return;
-    const target = selected.sha256;
-    const targetScope = selected.scopeKey;
-    void runBusy('正在晋升到公共库…', async () => {
+  const share = async (action: MediaSharingAction) => {
+    if (!selected || busy || loading || error || editTarget.current !== selectedKey) return;
+    const key = appliedKeyRef.current;
+    await runBusy(action === 'publish' ? '正在共享…' : '正在撤回…', async () => {
       try {
-        const result = await patchAsset(target, { scopeKey: 'global' }, targetScope);
-        applyAsset(result.asset);
-        reload.current();
-        showToast('已晋升至全群公共库，所有群都可检索使用。', 'success');
+        await setMediaSharing(selected, action, true);
+        if (key !== appliedKeyRef.current) return;
+        if (sharedCopy && editTarget.current === selectedKey) setSelectedKey(null);
+        showToast(action === 'publish' ? '已添加公共副本，原图保留在本群。' : '已撤回共享，原群素材不变。', 'success');
       } catch (err) {
-        showToast(`${friendlyError(err)} 晋升未完成，请稍后重试。`, 'error');
+        if (key !== appliedKeyRef.current) return;
+        showToast(isApiStatus(err, 409) ? '素材或共享条件已变化，请核对刷新后的详情再操作。'
+          : `${friendlyError(err)} 请刷新并核对共享状态。`, 'error');
+      } finally {
+        reload.current();
       }
     });
   };
 
   const runBatch = (action: MediaBatchAction, batchRole?: MediaRole, tag?: string, shas = [...selection]) => {
-    if (busy || loading || shas.length === 0) return;
+    if (busy || loading || shas.length === 0 || assets.some(asset => shas.includes(asset.sha256) && isSharedCopy(asset))) return;
     if (activeScopeKey.trim() === 'all') {
       showToast('「全部范围」下无法确定元数据归属，请切到具体会话或公共表情库后再批量操作。', 'info');
       return;
@@ -750,18 +770,26 @@ export function MediaVaultView(props: {
 
   const pickUploads = (files: File[]) => {
     if (busy || !files.length) return;
+    if (uploadScope === 'global' && files !== approvedUpload) return;
     try {
       runUploads(prepareUploads(files, { scopeKey: uploadScope, role: uploadRole, autoEnrich,
+        ...(uploadScope === 'global' && files === approvedUpload ? { confirmPublic: true } : {}),
         ...(category && 'tag' in category ? { tag: category.tag } : {}),
       }));
       setUploadFiles(null);
+      setApprovedUpload(null);
     } catch (err) {
       showToast(`${friendlyError(err)} 请检查上传范围和文件数量后重试。`, 'error');
     }
   };
 
+  const closeUpload = () => {
+    setUploadFiles(null);
+    setApprovedUpload(null);
+  };
+
   const pickImport = (file: File | undefined) => {
-    if (!file) return;
+    if (!file || !importOpen) return;
     if (!file.name.toLowerCase().endsWith('.zip')) {
       showToast('仅支持 .zip 媒体包，请重新选择。', 'error');
       return;
@@ -772,7 +800,7 @@ export function MediaVaultView(props: {
     }
     void runBusy('正在导入 ZIP…', async () => {
       try {
-        const result = await importMedia(file, { autoEnrich: importAutoEnrich });
+        const result = await importMedia(file, { autoEnrich: importAutoEnrich, confirmPublic: importPublic });
         setImportSummary(result);
         setImportOpen(false);
         showToast(
@@ -788,7 +816,7 @@ export function MediaVaultView(props: {
   };
 
   const exportZip = () => {
-    if (busy) return;
+    if (busy || protectedSelection) return;
     const shas = [...selection];
     if (!exportTarget) {
       showToast('请先勾选要导出的素材（公共库 / 全部作用域不支持整库导出）。', 'info');
@@ -908,7 +936,7 @@ export function MediaVaultView(props: {
             type="button"
             className={BTN}
             onClick={exportZip}
-            disabled={busy || !exportTarget}
+            disabled={busy || !exportTarget || protectedSelection}
             aria-label="导出素材 ZIP"
             title={selection.size ? `导出选中的 ${selection.size} 个素材` : '导出当前作用域的素材'}
           >
@@ -965,6 +993,7 @@ export function MediaVaultView(props: {
             const file = event.target.files?.[0];
             event.target.value = '';
             pickImport(file);
+            setImportPublic(false);
           }}
         />
       </div>
@@ -972,7 +1001,10 @@ export function MediaVaultView(props: {
       {queue && <section aria-label="上传队列" className="space-y-1 rounded-xl border border-[var(--coss-border)] p-3 text-[12px]">
         <div className="flex flex-wrap items-center gap-2">
           <span role="status">已处理 {completed} / {queue.items.length} · 入库 {queue.items.filter(item => item.state === 'saved').length}</span>
-          {failed > 0 && <button type="button" className={BTN} disabled={busy} onClick={() => runUploads(queue)}>重试失败项 ({failed})</button>}
+          {failed > 0 && <button type="button" className={BTN} disabled={busy} onClick={() => {
+            if (queue.options.scopeKey === 'global') setUploadFiles(queue.items.filter(item => item.state === 'failed').map(item => item.file));
+            else runUploads(queue);
+          }}>重试失败项 ({failed})</button>}
           {completed === queue.items.length && <button type="button" className={cn(ICON_BTN, 'ml-auto')} aria-label="关闭上传队列" onClick={() => setQueue(null)}><X className="size-4" /></button>}
         </div>
         <progress aria-label="文件处理进度" className="h-1 w-full" value={completed} max={queue.items.length} />
@@ -1055,7 +1087,7 @@ export function MediaVaultView(props: {
             <div className="flex flex-wrap items-center gap-2 rounded-lg bg-[var(--coss-brand-soft)] px-3 py-2 text-[12px] text-[var(--coss-muted)]">
               <HardDrive className="size-3.5" />
               {scopeMode === 'global'
-                ? '上传将直接进入跨会话共享的公共表情库。'
+                ? '直接上传对所有会话公开；来自群聊的共享副本仅供群聊，可撤回。'
                 : '勾选导出包含相同文件的所有范围记录。上传和批量修改请切换到具体会话或公共表情库。'}
             </div>
           )}
@@ -1153,7 +1185,7 @@ export function MediaVaultView(props: {
                           active={selectedKey === assetKey(asset)}
                           checked={selection.has(asset.sha256)}
                           selecting={selecting}
-                          onDrag={canBatch && asset.kind === 'image' && (!selection.size || (imagesSelected && selection.has(asset.sha256)))
+                          onDrag={canBatch && !isSharedCopy(asset) && asset.kind === 'image' && (!selection.size || (imagesSelected && selection.has(asset.sha256)))
                             ? start => setDragged(start ? selection.size ? [...selection] : [asset.sha256] : []) : undefined}
                           onOpen={() => {
                             setSelectedKey(assetKey(asset));
@@ -1259,23 +1291,16 @@ export function MediaVaultView(props: {
                         <MetaRow label="作用域" value={selected.scopeKey} mono />
                       </div>
 
-                      <div className="flex flex-wrap gap-1.5">
+                      {selected.kind === 'image' && selected.role === 'meme' && <MediaSharing
+                        key={JSON.stringify([selected.scopeKey, selected.sha256, selected.sharing?.version])}
+                        asset={selected} preview={mediaBlobUrl(selected.sha256, { scopeKey: selected.scopeKey })}
+                        busy={busy || loading || !!error} dirty={hasEdits(selected)} onConfirm={share} />}
+                      {!sharedCopy && <div className="flex flex-wrap gap-1.5">
                         <button type="button" className={BTN_SUCCESS} onClick={() => quickReview('approved')} disabled={busy || selected.reviewStatus === 'approved'}>通过</button>
                         <button type="button" className={BTN_DANGER} onClick={() => quickReview('rejected')} disabled={busy || selected.reviewStatus === 'rejected'}>拒绝</button>
                         <button type="button" className={BTN} onClick={() => quickRole('meme')} disabled={busy || selected.role === 'meme'}>转表情包</button>
                         <button type="button" className={BTN} onClick={() => quickRole('pinned')} disabled={busy || selected.role === 'pinned'}>转收藏</button>
-                        {selected.role === 'meme' && selected.scopeKey !== 'global' && (
-                          <button
-                            type="button"
-                            className={BTN}
-                            onClick={promoteToGlobal}
-                            disabled={busy}
-                            title="把这个表情包放进全群公共库，所有群都能检索使用"
-                          >
-                            晋升至全群公共库
-                          </button>
-                        )}
-                      </div>
+                      </div>}
 
                       {(selected.caption || selected.ocrText || selected.transcript) && (
                         <div className="space-y-1.5 border-t border-[var(--coss-border)] pt-3">
@@ -1293,7 +1318,7 @@ export function MediaVaultView(props: {
                         </div>
                       )}
 
-                      <div className="space-y-2 border-t border-[var(--coss-border)] pt-3">
+                      {!sharedCopy && <div className="space-y-2 border-t border-[var(--coss-border)] pt-3">
                         <p className="font-medium">编辑素材</p>
                         <label className="block text-[12px] text-zinc-500 dark:text-zinc-400">
                           描述
@@ -1354,7 +1379,7 @@ export function MediaVaultView(props: {
                             <Sparkles className="size-3.5" />重新 AI 打标
                           </button>
                         </div>
-                      </div>
+                      </div>}
                 </aside>}
               </div>
             )}
@@ -1373,8 +1398,10 @@ export function MediaVaultView(props: {
             <span role="status" className="mr-1 font-medium text-[var(--coss-brand-fg)]">已选 {selection.size} 项</span>
             <button type="button" className={BTN} onClick={selectAllLoaded} disabled={busy} aria-label="全选已加载素材">全选已加载</button>
             <button type="button" className={cn(BTN, 'ml-auto')} onClick={() => { setSelection(new Set()); setMultiSelect(false); }} disabled={busy} aria-label="取消选择">取消选择</button>
-            {selection.size > 0 && <button type="button" className={BTN} disabled={busy} onClick={exportZip}>导出选中项</button>}
+            {selection.size > 0 && <button type="button" className={BTN} disabled={busy || protectedSelection} onClick={exportZip}>导出选中项</button>}
           </div>
+          {protectedSelection ? <p className="mt-2">已选共享副本不可导出或批量修改，请取消勾选后重试。</p>
+            : sharedSelection && scopeMode !== 'all' && <p className="mt-2">批量修改已共享的群内表情会撤回对应的公共副本。</p>}
           {selection.size > 0 && scopeMode !== 'all' && <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-[var(--coss-border)] pt-2">
               <button type="button" className={BTN_SUCCESS} onClick={() => runBatch('approve')} disabled={!canBatch}>批量通过</button>
               <button type="button" className={BTN_DANGER} onClick={() => runBatch('reject')} disabled={!canBatch}>批量拒绝</button>
@@ -1429,7 +1456,8 @@ export function MediaVaultView(props: {
                 setLightboxKey(null);
                 window.requestAnimationFrame(() => detailRef.current?.scrollIntoView({ block: 'start' }));
               }}>编辑详情</button>
-              {lightboxAsset.reviewStatus === 'pending' && selected === lightboxAsset && <>
+              {lightboxAsset.role === 'meme' && <span>{sharingLabel(lightboxAsset)}</span>}
+              {lightboxAsset.reviewStatus === 'pending' && selected === lightboxAsset && !sharedCopy && <>
                 <button type="button" className="rounded-lg bg-emerald-700 px-3 py-2 text-white" disabled={busy} onClick={() => { quickReview('approved'); setLightboxKey(null); }}>通过</button>
                 <button type="button" className="rounded-lg bg-red-700 px-3 py-2 text-white" disabled={busy} onClick={() => { quickReview('rejected'); setLightboxKey(null); }}>拒绝</button>
               </>}
@@ -1445,11 +1473,11 @@ export function MediaVaultView(props: {
         </div>
       )}
 
-      <Modal open={uploadFiles !== null} onOpenChange={open => { if (!open) setUploadFiles(null); }}
+      <Modal open={uploadFiles !== null} onClose={closeUpload}
         title="上传素材" description={scopeMode === 'global' ? '上传到公共表情库，所有会话都可使用。' : `上传至会话 ${uploadScope}`}
         footer={<>
-          <button type="button" className={BTN} onClick={() => setUploadFiles(null)}>取消</button>
-          <button type="button" className={BTN_PRIMARY} disabled={!uploadScope || busy || !uploadFiles?.length}
+          <button type="button" className={BTN} onClick={closeUpload}>取消</button>
+          <button type="button" className={BTN_PRIMARY} disabled={!uploadScope || busy || !uploadFiles?.length || (scopeMode === 'global' && uploadFiles !== approvedUpload)}
             onClick={() => uploadFiles && pickUploads(uploadFiles)}><Upload className="size-4" />{scopeMode === 'global' ? '确认公开上传' : '开始上传'}</button>
         </>}>
         <div className="space-y-4 text-[13px]">
@@ -1474,18 +1502,22 @@ export function MediaVaultView(props: {
           </div>
           {uploadRole === 'meme' && <p>以表情包上传将直接通过审核。</p>}
           {category && 'tag' in category && <p>图片将加入「{category.tag}」分类。</p>}
+          {scopeMode === 'global' && <PublicConfirmation checked={!!uploadFiles?.length && approvedUpload === uploadFiles}
+            disabled={!uploadFiles?.length || busy} onChange={checked => setApprovedUpload(checked ? uploadFiles : null)}>
+            我已核实全部文件是通用素材，不含截图、人像、群内梗或私人信息，并有权向所有会话公开。
+          </PublicConfirmation>}
         </div>
       </Modal>
 
       <Modal
         open={importOpen}
-        onOpenChange={setImportOpen}
+        onOpenChange={open => { setImportOpen(open); setImportPublic(false); }}
         title="导入 ZIP 媒体包"
         description="清单里的审核态由服务端重算，表情包一律先落待审"
         size="sm"
         footer={
           <>
-            <button type="button" className={BTN} onClick={() => setImportOpen(false)}>取消</button>
+            <button type="button" className={BTN} onClick={() => { setImportOpen(false); setImportPublic(false); }}>取消</button>
             <button
               type="button"
               className={BTN_PRIMARY}
@@ -1497,6 +1529,9 @@ export function MediaVaultView(props: {
           </>
         }
       >
+        <div className="mb-4"><PublicConfirmation checked={importPublic} disabled={busy} onChange={setImportPublic}>
+          同时导入包中的公共素材。我已核实它们适合所有会话并有权共享。未勾选时不导入公共项。
+        </PublicConfirmation></div>
         <label className="flex items-start gap-2 text-[13px] text-zinc-600 dark:text-zinc-300">
           <input
             type="checkbox"

@@ -90,9 +90,7 @@ interface ScopeReadFilter {
  * 不过滤——于是带 `q` 的群视图会把 `qq:private:*` 私聊图片的 caption/OCR 混进结果。
  *
  * 现在列表 / FTS+向量混合检索 / `LIKE` 兜底 / 统计吃**同一段**双条件：
- * - 群作用域：`scope_key = 本群 AND visibility IN ('group_shared','public')`；
- * - 私聊作用域：`scope_key = 本私聊 AND visibility IN ('private','public')`；
- * - `global`：`scope_key = 'global' AND visibility IN ('group_shared','public')`。
+ * 群、私聊和公共库分别只接受 group_shared、private、public。
  *
  * 注意：这里刻意不把"其它作用域的 global/public 资产"并进本作用域视图
  * （那是「公共表情库」单独模式的职责），跨作用域可读性由 `isScopeReadable`
@@ -102,29 +100,12 @@ function scopedReadFilter(scopeKey: string): ScopeReadFilter | undefined {
   if (!scopeKey || scopeKey === 'all') return undefined;
   const scope = parseScopeKey(scopeKey);
   if (!scope && scopeKey !== 'global') return { sql: '1 = 0', binds: [], matches: () => false };
-  const allowedVisibility = scope?.chatType === 'private' ? ['private', 'public'] : ['group_shared', 'public'];
+  const visibility = !scope ? 'public' : scope.chatType === 'private' ? 'private' : 'group_shared';
   return {
-    sql: `(scope_key = ? AND visibility IN (${allowedVisibility.map(() => '?').join(', ')}))`,
-    binds: [scopeKey, ...allowedVisibility],
-    matches: (asset) =>
-      String(asset.scopeKey) === scopeKey && allowedVisibility.includes(String(asset.visibility)),
+    sql: '(scope_key = ? AND visibility = ?)',
+    binds: [scopeKey, visibility],
+    matches: (asset) => String(asset.scopeKey) === scopeKey && visibility === asset.visibility,
   };
-}
-
-/**
- * 单条资产对给定作用域是否可读：与 `MediaVault.isScopeReadable` 同一口径
- * （global / public / 本作用域），用于 `GET /api/media/blobs/:sha256?scopeKey=` 的校验。
- */
-function assetReadableInScope(asset: MediaAsset, scopeKey: string): boolean {
-  const scope = parseScopeKey(scopeKey);
-  if (!scope && scopeKey !== 'global') return false;
-  const assetScope = String(asset.scopeKey);
-  if (assetScope === 'global') return asset.visibility === 'public';
-  if (asset.visibility === 'public') return true;
-  if (!scope || assetScope !== scopeKey) return false;
-  return scope.chatType === 'private'
-    ? asset.visibility === 'private'
-    : asset.visibility === 'group_shared';
 }
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
@@ -238,6 +219,8 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
       const missing = requireMedia();
       if (missing) return missing;
       const media = options.media! as ScopedMediaVault;
+      const describe = (asset: MediaAsset) => asset.kind === 'image'
+        ? { ...asset, sharing: media.sharing(asset.sha256, asset.scopeKey) } : asset;
 
       switch (`${route.method} ${route.path}`) {
         case 'GET /api/media/assets': {
@@ -370,7 +353,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
               )
               .all(...binds, limit, offset) as Array<Record<string, unknown>>;
           }
-          return { status: 200, body: { assets: rows.map(assetFromRow), total, stats: mediaStats(db, scopeFilter) } };
+          return { status: 200, body: { assets: rows.map(row => describe(assetFromRow(row))), total, stats: mediaStats(db, scopeFilter) } };
         }
         case 'GET /api/media/blobs/:sha256': {
           const sha = (params.sha256 ?? '').toLowerCase();
@@ -391,13 +374,9 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
                 >
               )
                 .map(assetFromRow)
-                .find((candidate) => assetReadableInScope(candidate, blobScope))
+                .find((candidate) => media.readable(sha, candidate.scopeKey, blobScope))
             : media.get(sha);
           if (!asset) return error(404, 'asset not found');
-          if (blobScope && blobScope !== 'all' && !assetReadableInScope(asset, blobScope)) {
-            // 不区分"不存在"与"不可读"，避免把资产是否存在当成侧信道。
-            return error(404, 'asset not found');
-          }
           let bytes: Uint8Array;
           try {
             bytes = await media.readBlob(asset);
@@ -407,6 +386,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
             if (code === 'ENOENT') return error(404, 'asset file missing');
             throw err;
           }
+          if (blobScope && blobScope !== 'all' && !media.readable(sha, asset.scopeKey, blobScope)) return error(404, 'asset not found');
           if (text(request.query?.touch) === '1') {
             media.touch(sha, now(), blobScope && blobScope !== 'all' ? asset.scopeKey : undefined);
           }
@@ -417,7 +397,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
               'Content-Type': asset.mime,
               'X-Content-Type-Options': 'nosniff',
               'Content-Security-Policy': 'sandbox',
-              'Cache-Control': 'private, max-age=3600',
+              'Cache-Control': 'private, no-store',
             },
           };
         }
@@ -434,7 +414,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           try {
             return {
               status: 200,
-              body: { asset: media.setRole(sha, role as MediaRole, scopeKey) },
+              body: { asset: describe(media.setRole(sha, role as MediaRole, scopeKey)) },
             };
           } catch { return error(404, 'asset not found'); }
         }
@@ -452,12 +432,12 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
             return {
               status: 200,
               body: {
-                asset: media.review(
+                asset: describe(media.review(
                   sha,
                   decision as 'approved' | 'rejected',
                   'studio',
                   scopeKey,
-                ),
+                )),
               },
             };
           } catch { return error(404, 'asset not found'); }
@@ -471,6 +451,23 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
             return error(400, 'invalid scopeKey');
           }
           const body = request.body ?? {};
+          if (body.sharing !== undefined) {
+            if ((body.sharing !== 'publish' && body.sharing !== 'withdraw') || body.confirm !== true
+              || typeof body.shareVersion !== 'string' || !SHA_RE.test(body.shareVersion)
+              || Object.keys(body).some(key => !['sharing','shareVersion','confirm'].includes(key))) {
+              return error(400, '请单独核对图片、共享范围与许可，再确认操作');
+            }
+            if (!media.get(sha, scopeKey)) return error(404, '未找到当前范围的图片');
+            try {
+              const asset = media.changeSharing(sha, scopeKey, body.sharing, body.shareVersion);
+              // A public-library request must not receive metadata from the original group.
+              if (scopeKey === 'global') return { status: 200, body: { withdrawn: true } };
+              return { status: 200, body: { asset: describe(asset) } };
+            } catch { return error(409, '共享条件或素材已变化，请刷新后重新核对'); }
+          }
+          if (Object.keys(body).some(key => !['caption','ocrText','moodTags','reEnrich'].includes(key))) {
+            return error(400, '普通编辑不能改变共享范围，请在图片详情单独确认');
+          }
           const patch: MediaAssetPatch = {};
           if (body.caption !== undefined) {
             if (typeof body.caption !== 'string') return error(400, 'caption 必须是字符串');
@@ -496,12 +493,6 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
               tags.push(tag);
             }
             patch.moodTags = tags;
-          }
-          if (body.scopeKey !== undefined) {
-            if (text(body.scopeKey) !== 'global') {
-              return error(400, 'scopeKey 仅支持晋升至 global 公共库');
-            }
-            patch.scopeKey = 'global' as ScopeKey;
           }
           if (!media.get(sha, scopeKey)) return error(404, 'asset not found');
           let updated: MediaAsset;
@@ -530,7 +521,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           }
           return {
             status: 200,
-            body: { asset: updated, reEnriched, ...(enrichError ? { enrichError } : {}) },
+            body: { asset: describe(updated), reEnriched, ...(enrichError ? { enrichError } : {}) },
           };
         }
         case 'POST /api/media/upload': {
@@ -540,6 +531,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           if (!scopeKey) return error(400, 'scopeKey 必填');
           const scope = parseScopeKey(scopeKey);
           if (scopeKey !== 'global' && !scope) return error(400, 'invalid scopeKey');
+          if (scopeKey === 'global' && request.query?.confirmPublic !== '1') return error(400, '上传到公共库前请明确确认公开许可');
           const detected = detectMediaFormat(rawBody);
           if (!detected) return error(415, '无法识别的媒体编码');
           if (detected.kind === 'image' && rawBody.byteLength > MAX_IMAGE_BYTES) return error(413, '图片超过 10MB 上限');
@@ -552,9 +544,8 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           if (visibilityRaw && !VISIBILITIES.has(visibilityRaw as Visibility)) return error(400, 'invalid visibility');
           const role = (roleRaw || 'ephemeral') as MediaRole;
           // 全局库只允许 public，避免"全局私有资产"这种既不共享又占用全局 scope 的歧义状态。
-          const visibility: Visibility = scopeKey === 'global'
-            ? 'public'
-            : ((visibilityRaw || (scope?.chatType === 'private' ? 'private' : 'group_shared')) as Visibility);
+          const visibility: Visibility = scopeKey === 'global' ? 'public' : scope?.chatType === 'private' ? 'private' : 'group_shared';
+          if (visibilityRaw && visibilityRaw !== visibility) return error(400, '素材可见性必须与会话范围一致');
           let asset = await media.put({
             data: rawBody,
             ext: detected.ext,
@@ -586,7 +577,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           }
           return {
             status: 200,
-            body: { asset, enriched, ...(enrichError ? { enrichError } : {}), ...(tagError ? { tagError } : {}) },
+            body: { asset: describe(asset), enriched, ...(enrichError ? { enrichError } : {}), ...(tagError ? { tagError } : {}) },
           };
         }
         case 'POST /api/media/batch': {
@@ -714,6 +705,9 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           if (exportAll && !shas?.length && !confirmAll) {
             return error(400, '全库导出需要显式二次确认参数 confirmAll=1');
           }
+          if (scopeKey === 'global' && shas?.some(sha => media.sharing(sha, scopeKey)?.state === 'shared')) {
+            return error(403, '共享副本不可导出，请到原会话核对');
+          }
           const bundle = await media.exportBundle(shas && [...new Set(shas)], scopeKey ? { scopeKey: scopeKey as ScopeKey } : undefined);
           return {
             status: 200,
@@ -739,29 +733,17 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           if (!bundle) return error(400, 'binary bundle required');
           if (bundle.byteLength > MAX_UPLOAD) return error(413, 'bundle exceeds 64MB');
           try {
-            // 导入前快照：用于只对"本次新导入"的资产补标，绝不动历史存量。
-            const before = new Set(
-              (db.prepare('SELECT sha256 FROM media_assets').all() as Array<{ sha256: string }>).map(
-                (row) => row.sha256,
-              ),
-            );
-            const result = await media.importBundle(bundle);
+            const result = await media.importBundle(bundle, { confirmPublic: request.query?.confirmPublic === '1' });
             const autoEnrich = text(request.query?.autoEnrich) === '1';
             let enriched = 0;
             const enrichErrors: string[] = [];
             if (autoEnrich) {
               // 只给"本次导入 + 未打标"的图片补标；上限 20 条 / 并发 2 / 单条 20s（由 vision enricher 兜底）。
-              const fresh = (
-                db
-                  .prepare(
-                    `SELECT sha256, kind FROM media_assets
-                     WHERE ${UNTAGGED_SQL} ORDER BY seq DESC LIMIT ?`,
-                  )
-                  .all(MAX_ENRICH_BATCH * 4) as Array<{ sha256: string; kind: MediaKind }>
-              )
-                .filter((row) => !before.has(row.sha256))
-                .slice(0, MAX_ENRICH_BATCH);
-              const queue = fresh.slice();
+              // Only the exact rows inserted by this import. Another chat may already own the same bytes.
+              const queue = db.prepare<[string, number], { sha256: string; scope_key: string; kind: MediaKind }>(
+                `SELECT sha256, scope_key, kind FROM media_assets WHERE seq IN (SELECT value FROM json_each(?))
+                 AND kind IN ('image','audio') AND ${UNTAGGED_SQL} ORDER BY seq DESC LIMIT ?`,
+              ).all(JSON.stringify(result.insertedSeqs), MAX_ENRICH_BATCH);
               const worker = async (): Promise<void> => {
                 for (;;) {
                   const next = queue.shift();
@@ -769,6 +751,8 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
                   try {
                     await media.enrich({
                       sha256: next.sha256,
+                      scopeKey: next.scope_key,
+                      backfillAtoms: false,
                       kind: next.kind === 'audio' ? 'asr' : 'vision',
                     });
                     enriched += 1;

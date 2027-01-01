@@ -6,7 +6,13 @@ import { ProactiveConfigCard } from './ProactiveConfigCard';
 import './diagnostic-lenses.css';
 
 /** Mount directly from a care prerequisite instead of fetching all working-memory diagnostics. */
-export function ProactiveSettings({ scopeKey }: { scopeKey: string }) {
+interface PolicyProps { scopeKey: string; learningEnabled: boolean }
+
+export function ProactiveSettings(props: PolicyProps) {
+  return <ScopedPolicy key={props.scopeKey} {...props} />;
+}
+
+function ScopedPolicy({ scopeKey, learningEnabled }: PolicyProps) {
   const [reload, refresh] = React.useReducer(n => n + 1, 0);
   const [data, setData] = React.useState<StudioProactive>();
   const [error, setError] = React.useState('');
@@ -21,6 +27,6 @@ export function ProactiveSettings({ scopeKey }: { scopeKey: string }) {
     <p>{error}</p><Button size="sm" variant="outline" onClick={refresh}>刷新策略</Button></section>;
   if (!data) return <p className="memory-empty" role="status">正在读取主动策略…</p>;
   return <section className="dx memory-panel dx-pad" aria-label="主动回复策略设置">
-    <ProactiveConfigCard scopeKey={scopeKey} proactive={data} onSaved={refresh} />
+    <ProactiveConfigCard scopeKey={scopeKey} learningEnabled={learningEnabled} proactive={data} onSaved={() => { setData(undefined); refresh(); }} />
   </section>;
 }

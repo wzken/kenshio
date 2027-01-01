@@ -284,7 +284,7 @@ describe('STUDIO-05 Media Vault API 契约', () => {
   });
 
   it('V2110-MEDIA-04: 带 q 的群视图不会把私聊图片的 caption/OCR 混进 LIKE 兜底', async () => {
-    const { media, api } = setup();
+    const { db, media, api } = setup();
     const groupImage = await putImage(media, png(31), { caption: '开心群图', now: NOW });
     const privateImage = await putImage(media, png(32), {
       scopeKey: 'qq:private:555' as ScopeKey,
@@ -300,12 +300,9 @@ describe('STUDIO-05 Media Vault API 契约', () => {
     });
     // 同作用域但行级 visibility=private（历史数据/迁移可能出现）：群视图必须按
     // `scope_key + visibility` 双条件排除，而不是只看 scope_key。
-    const privateRowInGroup = await putImage(media, png(37), {
-      scopeKey: SCOPE,
-      visibility: 'private',
-      caption: '开心但不可共享',
-      now: NOW,
-    });
+    await expect(putImage(media, png(37), { visibility: 'private' })).rejects.toThrow(/可见性/);
+    const privateRowInGroup = await putImage(media, png(37), { caption: '开心但不可共享', now: NOW });
+    db.prepare("UPDATE media_assets SET visibility='private' WHERE sha256=? AND scope_key=?").run(privateRowInGroup.sha256, SCOPE);
 
     const scoped = await api.handle({
       method: 'GET',
@@ -541,7 +538,7 @@ describe('STUDIO-05 Media Vault API 契约', () => {
     expect(failedBody.enrichError).toContain('模型超时');
   });
 
-  it('STUDIO-05: 晋升 global 后用新 scope 重新富化同一个资产', async () => {
+  it('STUDIO-05: 拒绝通过普通编辑合并晋升和打标，不改变原范围', async () => {
     const vision = vi.fn(async () => ({ caption: '公共库新描述' }));
     const { media, api } = setup({ enrichers: { vision } });
     const asset = await putImage(media, png(61));
@@ -551,13 +548,10 @@ describe('STUDIO-05 Media Vault API 契约', () => {
       query: { scopeKey: SCOPE },
       body: { scopeKey: 'global', reEnrich: true },
     });
-    expect(response.status).toBe(200);
-    expect(response.body).toMatchObject({
-      reEnriched: true,
-      asset: { sha256: asset.sha256, scopeKey: 'global', visibility: 'public', caption: '公共库新描述' },
-    });
-    expect(media.get(asset.sha256, SCOPE)).toBeUndefined();
-    expect(vision).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(400);
+    expect(media.get(asset.sha256, SCOPE)).toBeDefined();
+    expect(media.get(asset.sha256, 'global')).toBeUndefined();
+    expect(vision).not.toHaveBeenCalled();
   });
 
   it('STUDIO-05: upload 直传 PNG、415/413、scopeKey=global 强制 public', async () => {
@@ -648,11 +642,14 @@ describe('STUDIO-05 Media Vault API 契约', () => {
     expect(audioTooBig.status).toBe(413);
     expect((audioTooBig.body as { error: string }).error).toContain('音频超过 15MB');
 
-    // global 必须是 public，即使请求里写 private
+    for (const query of [{ scopeKey: 'global' }, { scopeKey: 'global', visibility: 'private', confirmPublic: '1' },
+      { scopeKey: SCOPE, visibility: 'public' }]) {
+      expect((await api.handle({ method: 'POST', path: '/api/media/upload', query, rawBody: png(18) })).status).toBe(400);
+    }
     const globalUpload = await api.handle({
       method: 'POST',
       path: '/api/media/upload',
-      query: { scopeKey: 'global', visibility: 'private', autoEnrich: '0' },
+      query: { scopeKey: 'global', confirmPublic: '1', autoEnrich: '0' },
       rawBody: png(18),
     });
     expect(globalUpload.status).toBe(200);
@@ -833,12 +830,13 @@ describe('STUDIO-05 Media Vault API 契约', () => {
   });
 
   it('分类汇总独立于分页和搜索，精确区分标签、未分类和未打标，限本范围的图片', async () => {
-    const { api, media } = setup();
+    const { api, db, media } = setup();
     const tagged = await putImage(media, png(1), { moodTags: ['开心', '猫'] });
     const newer = await putImage(media, png(2), { moodTags: ['开心', '猫咪'] });
     const unclassified = await putImage(media, png(3), { caption: '有描述但未分类' });
     await putImage(media, png(1), { scopeKey: OTHER_SCOPE, moodTags: ['别处'] });
-    await putImage(media, png(4), { visibility: 'private', moodTags: ['错误可见性'] });
+    const hidden = await putImage(media, png(4), { moodTags: ['错误可见性'] });
+    db.prepare("UPDATE media_assets SET visibility='private' WHERE sha256=? AND scope_key=?").run(hidden.sha256, SCOPE);
     await media.put({ data: wav(6), mime: 'audio/wav', ext: 'wav', scopeKey: SCOPE, visibility: 'group_shared', moodTags: ['音频'] });
     const list = (params: Record<string, string>) => api.handle({ method: 'GET', path: '/api/media/assets', query: { scopeKey: SCOPE, ...params } });
     const stats = { uncategorized: 1, tagCount: 3, tags: [
@@ -858,7 +856,8 @@ describe('STUDIO-05 Media Vault API 契约', () => {
     const original = await putImage(media, png(1), { moodTags: ['猫'], role: 'meme' });
     const other = await putImage(media, png(1), { scopeKey: OTHER_SCOPE, moodTags: ['狗'] });
     const full = await putImage(media, png(2), { moodTags: Array.from({ length: 12 }, (_, n) => `t${n}`) });
-    const hidden = await putImage(media, png(3), { visibility: 'private' });
+    const hidden = await putImage(media, png(3));
+    db.prepare("UPDATE media_assets SET visibility='private' WHERE sha256=? AND scope_key=?").run(hidden.sha256, SCOPE);
     const audio = await media.put({ data: wav(6), mime: 'audio/wav', ext: 'wav', scopeKey: SCOPE, visibility: 'group_shared' });
     const batch = (action: string, tag: string, sha256s = [original.sha256], scopeKey: string = SCOPE) => api.handle({
       method: 'POST', path: '/api/media/batch', body: { scopeKey, action, tag, sha256s },

@@ -415,6 +415,8 @@ export interface UnifiedMessageEvent {
   replyToId?: string;
   /** 合并转发 ID（OneBot forward）；归一化阶段只记录，不拉取正文。 */
   forwardIds?: string[];
+  /** 平台标记的转发或代发，不证明正文出自当前发送者。不同于合成消息，仍须经过治理。 */
+  forwarded?: boolean;
   /** 入站图片；data/mime 用于 WebChat 真机上传，url 用于远程图片；path 永不读取。 */
   images?: (InboundMedia & { path?: string })[];
   /** 入站语音（OneBot record）；与 images 一样由 ingress 转成 PlatformManager 媒体。 */
@@ -798,6 +800,8 @@ export interface GovernanceActiveSession {
 }
 export interface GovernanceService {
   getRule(sessionId: string, chatType: ChatType): GovernanceRule | undefined;
+  /** Read-only address and membership check before an optional group interaction. */
+  permitsGroupInteraction?(event: UnifiedMessageEvent): boolean;
   listRules(): GovernanceRule[];
   upsertRule(input: Record<string, unknown>): GovernanceRule;
   deleteRule(id: string): boolean;

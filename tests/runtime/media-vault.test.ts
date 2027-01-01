@@ -52,7 +52,7 @@ function viewer(scopeKey = SCOPE): PrivacyViewer {
   return {
     scopeKey: scopeKey as PrivacyViewer['scopeKey'],
     network: 'qq',
-    chatType: 'group',
+    chatType: scopeKey.includes(':private:') ? 'private' : 'group',
     now: NOW,
   };
 }
@@ -521,7 +521,7 @@ describe('MEDIA-03 媒体隐私墙与 GC', () => {
       data: png(6),
       mime: 'image/png',
       ext: 'png',
-      scopeKey: SCOPE as PrivacyViewer['scopeKey'],
+      scopeKey: 'global' as PrivacyViewer['scopeKey'],
       visibility: 'public',
       role: 'meme',
     });
@@ -598,7 +598,8 @@ describe('MEDIA-03 媒体隐私墙与 GC', () => {
       [`blobs/${badScopeSha.slice(0, 2)}/${badScopeSha}.png`]: badScopeBytes,
     });
 
-    const result = await vault.importBundle(bundle);
+    expect((await vault.importBundle(bundle)).imported).toBe(0);
+    const result = await vault.importBundle(bundle, { confirmPublic: true });
     expect(result.imported).toBe(1);
     expect(result.rejected).toContain(badScopeSha);
     expect(vault.get(okSha)?.reviewStatus).toBe('pending');
@@ -803,7 +804,7 @@ describe('MEDIA-03 媒体隐私墙与 GC', () => {
       mime: 'image/png',
       ext: 'png',
       scopeKey: SCOPE as PrivacyViewer['scopeKey'],
-      visibility: 'public',
+      visibility: 'group_shared',
       role: 'meme',
       now: NOW - 30 * DAY,
     });
@@ -1055,7 +1056,7 @@ describe('MEDIA-04 导出与导入', () => {
       mime: 'image/png',
       ext: 'png',
       scopeKey: SCOPE as PrivacyViewer['scopeKey'],
-      visibility: 'public',
+      visibility: 'group_shared',
       role: 'meme',
       caption: '表情包',
     });
@@ -1089,9 +1090,13 @@ describe('MEDIA-04 导出与导入', () => {
     const badFormat = await first.vault.put({
       data: strToU8('plain text'), ext: 'png', mime: 'image/png', scopeKey: SCOPE, visibility: 'group_shared',
     });
+    await expect(first.vault.put({ data: png(81), ext: 'png', mime: 'image/png',
+      scopeKey: 'qq:private:user', visibility: 'group_shared' })).rejects.toThrow(/可见性/);
     const badVisibility = await first.vault.put({
-      data: png(81), ext: 'png', mime: 'image/png', scopeKey: 'qq:private:user', visibility: 'group_shared',
+      data: png(81), ext: 'png', mime: 'image/png', scopeKey: 'qq:private:user', visibility: 'private',
     });
+    // Simulate a malformed external archive without asking the writer to grant this scope.
+    first.db.prepare("UPDATE media_assets SET visibility='group_shared' WHERE sha256=?").run(badVisibility.sha256);
     const second = setup();
     const result = await second.vault.importBundle(await first.vault.exportBundle());
     expect(result.imported).toBe(1);
@@ -1359,7 +1364,7 @@ describe('MEDIA-02/03/04 v2.1.9 表情包自动入包与混合语义检索', () 
     return digest;
   }
 
-  it('MEDIA-02: 群聊高置信 isMeme 自动 meme + approved + 晋升 global', async () => {
+  it('MEDIA-02: 群聊高置信 isMeme 只在原群自动入包和过审', async () => {
     const { db, vault } = setup();
     const digest = await ingestWithVision(vault, {
       tag: 1,
@@ -1377,7 +1382,8 @@ describe('MEDIA-02/03/04 v2.1.9 表情包自动入包与混合语义检索', () 
     };
     expect(row.role).toBe('meme');
     expect(row.review_status).toBe('approved');
-    expect(row.scope_key).toBe('global');
+    expect(row.scope_key).toBe(SCOPE);
+    expect(vault.canSendAsMeme(digest, viewer(OTHER_SCOPE))).toBe(false);
     expect(row.is_meme).toBe(1);
     expect(row.meme_confidence).toBeCloseTo(0.9);
   });
@@ -1447,12 +1453,12 @@ describe('MEDIA-02/03/04 v2.1.9 表情包自动入包与混合语义检索', () 
     };
     expect(row.role).toBe('meme');
     expect(row.review_status).toBe('approved');
-    expect(row.scope_key).toBe('global');
+    expect(row.scope_key).toBe(SCOPE);
+    expect(vault.canSendAsMeme(digest, viewer(OTHER_SCOPE))).toBe(false);
   });
 
   it('MEDIA-03: visible 与 memeSendable 口径一致，跨群私有表情包互相不可见', async () => {
-    // 关闭自动晋升：让表情包留在各自群的 scope 内，才能真正验证隔离。
-    const { vault } = setup({ autoPromoteGroupMemesToGlobal: false });
+    const { vault } = setup();
     const inGroupA = await ingestWithVision(vault, {
       tag: 6,
       scopeKey: SCOPE,
@@ -1477,7 +1483,7 @@ describe('MEDIA-02/03/04 v2.1.9 表情包自动入包与混合语义检索', () 
   });
 
   it('MEDIA-03: 私聊里非 global 的 meme 不会被其它群发出去', async () => {
-    const { vault } = setup({ autoPromoteGroupMemesToGlobal: false });
+    const { vault } = setup();
     const digest = await ingestWithVision(vault, {
       tag: 7,
       scopeKey: PRIVATE_SCOPE,
@@ -1488,7 +1494,7 @@ describe('MEDIA-02/03/04 v2.1.9 表情包自动入包与混合语义检索', () 
     expect(vault.canSendAsMeme(digest, viewer(OTHER_SCOPE))).toBe(false);
   });
 
-  it('MEDIA-03: 同 sha 从多个群自动晋升时只保留一条 global 元数据', async () => {
+  it('MEDIA-03: 同 sha 从多个群入库保留两个范围独立的元数据，不自动公开', async () => {
     const { db, vault } = setup();
     vault.registerEnricher('vision', async () => ({
       caption: '公共梗图',
@@ -1524,7 +1530,7 @@ describe('MEDIA-02/03/04 v2.1.9 表情包自动入包与混合语义检索', () 
       db
         .prepare('SELECT scope_key FROM media_assets WHERE sha256 = ? ORDER BY scope_key')
         .all(digest) as Array<{ scope_key: string }>,
-    ).toEqual([{ scope_key: 'global' }, { scope_key: OTHER_SCOPE }]);
+    ).toEqual([{ scope_key: SCOPE }, { scope_key: OTHER_SCOPE }]);
   });
 
   it('V2110-MEDIA-01: 群聊中置信 pending 不得提前改 public/global，也不进他群 digest', async () => {
@@ -1653,7 +1659,7 @@ describe('MEDIA-02/03/04 v2.1.9 表情包自动入包与混合语义检索', () 
   });
 
   it('MEDIA-04: memeDigest 只统计当前作用域与 global 的已审核表情包', async () => {
-    const { vault } = setup({ autoPromoteGroupMemesToGlobal: false });
+    const { vault } = setup();
     await ingestWithVision(vault, {
       tag: 11,
       scopeKey: SCOPE,

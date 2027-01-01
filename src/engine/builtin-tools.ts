@@ -246,8 +246,29 @@ const MEME_HISTORY_LIMIT = 3;
 /** 模块级：同一进程内多个 registry 实例共享冷却与去重历史。 */
 const memeCooldown = new Map<string, number>();
 const memeHistory = new Map<string, string[]>();
-/** 单轮上限：同一条入站事件（= 一轮对话）最多附带 1 张表情包。 */
-const memeTurnSent = new WeakSet<UnifiedMessageEvent>();
+/** One candidate per turn. The permission is never serialized into tool output or a prompt. */
+const turnMemes = new WeakMap<UnifiedMessageEvent, { vault: MediaVault; image: string; permitted: () => boolean }>();
+
+/** Recheck the original venue, not any readable asset with the same content hash.
+ * The second check runs immediately before committing, after asynchronous reply hooks. */
+export function turnMemePermitted(event: UnifiedMessageEvent, media?: MediaVault): boolean {
+  const pick = turnMemes.get(event);
+  if (!pick) return true;
+  try { return media === pick.vault && pick.permitted(); }
+  catch { return false; }
+}
+
+export function recheckTurnImages(event: UnifiedMessageEvent, images: readonly string[]): string[] {
+  const pick = turnMemes.get(event);
+  if (!pick) return [...images];
+  // A different tool may already own the only image slot. Don't block it if
+  // an unused meme selection has since been revoked or filtered out.
+  if (!images.includes(pick.image)) {
+    turnMemes.delete(event);
+    return [...images];
+  }
+  return turnMemePermitted(event, pick.vault) ? [...images] : images.filter(image => image !== pick.image);
+}
 
 /**
  * 加权随机挑选：列表按顺序编号 0..n-1，权重 `1/(rank+1)`，越靠前越可能被选中。
@@ -502,7 +523,7 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
           const scopeKey = scopeKeyOf(event);
           const now = Date.now();
           // 0) 单轮上限：同一轮里已经排入过一张图，第二次调用直接拒绝（不抛错，省掉多余工具轮次）。
-          if (memeTurnSent.has(event)) {
+          if (turnMemes.has(event)) {
             return { ok: false, reason: '本轮已经带过一张表情包了，用文字把话说完就好' };
           }
           // 1) 冷却：刚发过就直接让模型用文字回应，不抛错（抛错会触发额外工具轮次）。
@@ -533,17 +554,31 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
           if (!meme) {
             return { ok: false, reason: '没有和这个情绪对得上的表情包，用文字回复就好' };
           }
+          const { sha256, ext, scopeKey: origin } = meme;
+          const permitted = () => {
+            if (scopeKeyOf(event) !== scopeKey || event.chatType !== viewer.chatType) return false;
+            const current = personaContext && options.personas?.get(personaContext.personaId);
+            if (personaContext && (!current || current.memoryMode !== personaContext.memoryMode)) return false;
+            if (current?.preferences?.memeTags && !current.preferences.memeTags.some(tag => meme.moodTags.includes(tag))) return false;
+            return media.canSendAsMeme(sha256, viewerOf(event), origin) === true;
+          };
+          call.signal.throwIfAborted();
+          if (meme.kind !== 'image' || meme.role !== 'meme' || meme.reviewStatus !== 'approved'
+            || !(origin === scopeKey && meme.visibility === visibilityOf(event)
+              || String(origin) === 'global' && meme.visibility === 'public' && meme.sourceAtomId === undefined)
+            || !permitted()) return { ok: false, reason: '表情包授权已变化，请用文字回应' };
+          const image = media.blobPath(sha256, ext);
           // 只有真正排进本轮发送队列，才消耗冷却/去重历史/touch。
-          media.touch(meme.sha256, now);
+          media.touch(sha256, now, origin);
           memeCooldown.set(scopeKey, now);
-          memeHistory.set(scopeKey, [...recent, meme.sha256].slice(-MEME_HISTORY_LIMIT));
-          memeTurnSent.add(event);
+          memeHistory.set(scopeKey, [...recent, sha256].slice(-MEME_HISTORY_LIMIT));
+          turnMemes.set(event, { vault: media, image, permitted });
           const caption = meme.caption?.trim();
           result = {
             text:
               `已选定表情包${caption ? `「${caption}」` : ''}，将随本轮回复发出；` +
               '你可以配一句简短回应，也可以直接留空只发这张表情包，不要输出文件路径或 JSON。',
-            images: [media.blobPath(meme.sha256, meme.ext)],
+            images: [image],
           };
         }
         const truncated = truncate(result, maxChars);

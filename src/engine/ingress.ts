@@ -9,6 +9,7 @@ import type {
   UnifiedMessageEvent,
 } from '../contracts.ts';
 import type { TurnRunner } from './turn-runner.ts';
+import { noteGroupArrival } from './social-arrival.ts';
 import { scopeKeyOf } from './scope.ts';
 import { parseScopeKey } from '../ledger/scope-key.ts';
 import type { IngressResult, TurnIngress } from './contracts.ts';
@@ -229,6 +230,7 @@ export function createIngress(options: IngressOptions): Ingress {
   return {
     async submit(event, signal, submitOptions): Promise<IngressResult> {
       signal?.throwIfAborted();
+      noteGroupArrival(platform, event, (event.raw as { time?: unknown } | undefined)?.time);
       guardEventReply(event);
       // 0) 入站净化：必须在落账/工作记忆/模型上下文之前完成，否则清洗只作用于副本，
       //    atoms、近期现场窗与当前刺激仍会带出伪造标记（ext-qq-sense 的反欺骗边界）。

@@ -1,5 +1,6 @@
 import type {
   ProactiveDeliveryTier,
+  ProactiveConfig,
   ProactiveFeedback,
   ProactiveFeedbackOptions,
   ProactiveFeedbackRecord,
@@ -118,6 +119,23 @@ export function createProactiveFeedback(options: ProactiveFeedbackOptions): Proa
   };
 }
 
+/** Only after a verified direct address. A quote, a joking aside or a mention
+ * of another person must not start a group-wide cooldown or count as praise. */
+export function directedHush(text: string, hush: ProactiveConfig['hush']): boolean {
+  if (!hush?.enabled || !text.trim() || text.trim().length > (hush.maxMessageChars ?? 24)) return false;
+  const line = text.normalize('NFKC').trim().toLowerCase();
+  const body = line.replace(/^(?:请你|请|麻烦你|你)?\s*(?:今天|现在|暂时)?\s*(?:先)?\s*/u, '')
+    .replace(/(?:一下|一会儿?|了|吧|啦)?[。.!！~]*$/u, '').trim();
+  return hush.keywords?.some(keyword => {
+    const word = keyword.normalize('NFKC').trim().toLowerCase();
+    if (!word) return false;
+    if (word === line || word === body) return true;
+    if (word === '别说话') return /^(?:别|不要)(?:再)?说(?:话)?$/u.test(body);
+    if (word === '别插嘴') return /^(?:别|不要)(?:再)?(?:插嘴|插话|接梗)$/u.test(body);
+    return false;
+  }) === true;
+}
+
 export function createProactiveInputObserver(
   db: Database,
   configStore: ReturnType<typeof createProactiveConfigStore>,
@@ -125,16 +143,23 @@ export function createProactiveInputObserver(
 ) {
   const applyFeedback = db.transaction((input: ObservedTurnInput, synthetic: boolean): void => {
     const { scopeKey, receivedAt } = input;
+    if (synthetic && input.directed !== undefined) return;
     if (!synthetic) {
       let current: ReturnType<typeof configStore.get> | undefined;
       try { current = configStore.get(scopeKey); }
       catch (error) { if (!(error instanceof ProactiveTimezoneError)) throw error; }
+      const live = current?.effective.participation !== undefined && scopeKey.split(':')[1] === 'group';
+      if (live && input.directed !== true) return;
       const hush = current ? current.effective.hush : configStore.hushForFeedback(scopeKey);
       const body = input.text.trim();
       if (hush?.enabled && body.length > 0 && body.length <= (hush.maxMessageChars ?? 24)) {
         const normalizedBody = body.toLowerCase();
-        const matches = hush.keywords?.some((keyword) => normalizedBody.includes(keyword.toLowerCase()));
-        if (matches && feedback.recordHush(scopeKey, receivedAt, Math.max(30, hush.windowSec ?? 180) * 1_000) > 0) {
+        const mentionsHush = hush.keywords?.some((keyword) => normalizedBody.includes(keyword.toLowerCase()));
+        const matches = live ? directedHush(body, hush) : mentionsHush;
+        if (live && !matches && mentionsHush) return;
+        // An explicit request in a managed group applies even before the bot
+        // speaks. The feedback window still limits which receipts may change.
+        if (matches && (feedback.recordHush(scopeKey, receivedAt, Math.max(30, hush.windowSec ?? 180) * 1_000) > 0 || live)) {
           if (!current) return; // Sending is already blocked; keep the invalid configuration untouched.
           const { effective, stored } = current;
           const cooldownMs = Math.max(0, Math.floor(hush.cooldownMinutes ?? 180)) * 60_000;
@@ -144,7 +169,9 @@ export function createProactiveInputObserver(
         }
       }
     }
-    feedback.recordHumanReply(scopeKey, receivedAt);
+    // A random next message in a busy room is not a reply to the bot. Keep
+    // explicit hush handling above, even for an otherwise unaddressed request.
+    if (input.directed !== false) feedback.recordHumanReply(scopeKey, receivedAt);
   }).immediate;
   return (input: ObservedTurnInput, synthetic: boolean): void => {
     if (input.kind === 'message' && input.skipMemory !== true) applyFeedback(input, synthetic);

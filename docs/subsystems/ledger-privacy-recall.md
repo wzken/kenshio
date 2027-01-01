@@ -6,6 +6,8 @@ Ledger 持有认知原子、关系边、核心记忆块和检索索引。隐私�
 
 ## 主运行路径
 
+[群表情共享许可](../../src/runtime/meme-sharing.ts)由 `media-runtime` 自有表维护，不改变原话可见性。若有来源，按同群隐私墙、原话状态、同图关联、学习和审核隔离、成员退出重新核验。授权仅产生有限的公共图片元数据，不提供跨群记忆读取；撤回不删除原话。见 [P16](../changes/hybrid-p16.md)。
+
 `src/ledger/service.ts` 提供 append、查询和事实更替操作；`src/ledger/privacy.ts` 为查询生成范围条件并执行逐原子 `canRead` 判定；`src/ledger/recall.ts` 通过 FTS、向量、关系图和别名通道召回；`src/ledger/supersede.ts` 将新事实与旧事实关联。SQLite schema 与触发器由 `src/ledger/schema.ts` 和索引初始化负责。
 
 默认 [Memory Profile](../../src/memory-profile.ts) 由两个独立插件组成。常驻 [conversation-core](../../src/plugins/conversation-core.ts) 持有账本、隐私墙、会话授权、人格与绑定、近期上下文和 Studio 的图谱、证据、作用域、成员、指标与健康接口。可选 [memory-system](../../src/plugins/memory-system.ts) 持有长期上下文、学习授权、检索工具、审核、核心块、事实管理、向量回填、蒸馏与索引清理。星图与工作记忆从[记忆与媒体](../changes/memory-workspace.md)进入。已选会话只在当前工作台内共享，不能替代权限或让空范围自动查询全部记录。核心块只由显式编辑及草稿审核批准发布。
@@ -70,9 +72,10 @@ Ledger 持有认知原子、关系边、核心记忆块和检索索引。隐私�
 - [实验室](../../src/studio/recall-lab.ts)在隐私墙上叠加当前会话、共享人格、可学习和有效期条件，不返回异域公共记录。A、B 同时刻独立检索；只允许排除 A 中的可见记录。不计访问，不运行聊天模型或远程精排。只有显式选择向量查询才编码问题。
 - [留存倍率](../../src/ledger/retention.ts)只在现有候选内查询符合条件的共享事实，不改可见性或索引。自动排序参考闲置、访问、置信度与有效期。明确短期自述不作长期原话召回、蒸馏材料或稳定画像。
 - [整理调度器](../../src/ledger/dream-scheduler.ts)统一协调两类定时任务和手动请求。手动只授权一个共享分区；自动暂停状态持久化，与过期清扫、手动执行及学习开关独立。版本失效、范围不符、卸载或异常时不扩大范围。
-- [关系记录](../../src/ledger/connection.ts)仅保存来源引用、时间与许可。读取时检查原话、审核和后续变化，在组合提示和生成关心候选前，逐条用当前话题限制核对原话和派生短标签。SQL 初筛不能替代 NFKC 归一化与大小写复核；无关的合格记录保留。见[经历限制回归](../../tests/ledger/connection-consent.test.ts)。
+- [群聊经历](../../src/ledger/social-history.ts)在隐私墙内按群、实例、线程和人格记忆分区读取有界窗口，排除仅会话原话、受限成员和被隔离证据。自身发言还要求送达记录和人格相符的已提交轨迹。常见反讽与明确玩笑在群聊蒸馏、情景整理时排除。没有新增好感度或跨群档案。[回归](../../tests/ledger/social-history.test.ts)
+- [关系记录](../../src/ledger/connection.ts)仅保存来源引用、时间与许可。读取时检查原话、审核和后续变化，生成提示和关心候选时另查派生短标签。本人事实及其证据、经历与关心授权均在 SQL 初筛后对正文、主题键、锚点和富化文本做 NFKC 与小写复核。检查字段不随接口返回；经历列表先排除受限行再统计、分页。本人仍可按编号归档受限事实，预览只显示编号和占位。见[经历限制回归](../../tests/ledger/connection-consent.test.ts)、[经历分页](../../tests/studio/connection.test.ts)及[本人控制](../../tests/engine/personal-memory.test.ts)。
 - [情景修剪](../../src/ledger/episode-pruning.ts)在候选扫描、相邻时间窗、异步处理与实际写入时排除仍在有效期且状态为 `scheduled` 的预约原话。到期、取消、送达或回执不明后恢复常规规则。保留原话不代表授权；无法核对后续发言时仍停止跟进。见[预约留存测试](../../tests/ledger/appointment-pruning.test.ts)。
-- [画像建议](../../src/studio/portrait-suggestions.ts)复核事实、全部原话及提取值；[画像合成](../../src/ledger/profile-synthesizer.ts)在模型调用前、入队前、审批时复核各输入与直接来源。审批时任一输入受限，即使草稿未引用该输入，也不发布。见[画像许可回归](../../tests/ledger/portrait-consent.test.ts)。
+- [画像建议](../../src/studio/portrait-suggestions.ts)复核事实、全部原话及提取值；[画像合成](../../src/ledger/profile-synthesizer.ts)在模型调用前、入队前、审批时复核各输入与直接来源。群聊和未设置过话题限制的私聊也必须排除混有仅会话来源的事实，不计入合成门槛。审批时任一输入受限，即使草稿未引用该输入，也不发布。见[画像许可回归](../../tests/ledger/portrait-consent.test.ts)。
 
 ## 失败行为
 

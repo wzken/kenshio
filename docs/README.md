@@ -12,6 +12,8 @@
 | 安装、登录、修改密码 | [Docker 部署](container.md) · [源码与控制台](guide/webui.md) · [排障](FAQ.md) |
 | 接上第一个聊天模型 | [模型提供商](guide/providers.md) · [主备路由](changes/route-pickers.md) |
 | 接入机器人 | [QQ / OneBot v11](guide/platform-qq.md) · [Telegram](guide/platform-telegram.md) · [QQ 能力检测](changes/qq-detection.md) |
+| 让栞汐按人格参与群聊 | [先预演，再为指定群选择相处方式](changes/social-p15.md) · [在群里调整边界](changes/social-p15.md#在群里说一句) |
+| 管理表情共享与模型可见的身份 | [核对通用候选、撤回共享、调整身份开关](changes/hybrid-p16.md) |
 | 理解或调整助手的记忆 | [记忆体检、本人控制、质量观察与维护](changes/memory-p7.md) · [概览、画像与审核](changes/memory-portraits.md) · [画像建议、字段锁和时间线](changes/portrait-evolution.md) · [来源与更替](changes/memory-workbench.md) |
 | 解释召回、控制整理与关心、评测和调优 | [记忆管理工具](guide/webui.md#记忆工具) · [机制、数据边界与评测结果](changes/memory-p3.md) |
 | 管理交付文件、工具和任务 | [工作区授权](changes/workspace-access.md) · [MCP](changes/mcp-first.md) · [子代理](subsystems/subagents.md) · [定时任务](subsystems/cron.md) |

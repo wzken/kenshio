@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { connectionCareKey, connectionContext, connectionFollowupDone, connectionFollowups, connectionTopic,
   explicitState, readConnectionBook, saveConnectionBook } from '../../src/ledger/connection.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
+import { changeMemoryTopic } from '../../src/ledger/memory-consent.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { connection } from '../../src/studio/connection.ts';
 import type { StudioApiRequest } from '../../src/studio/types.ts';
@@ -50,6 +51,21 @@ afterEach(() => {
 });
 
 describe('Scoped relationships, shared experiences and temporary signals', () => {
+  it('keeps normalized restrictions consistent across counts, pagination and saved sources without exposing metadata', () => {
+    const { db, speak, get, save, change } = fixture();
+    speak('safe', '明天我要去徒步', { enrichedText: '只供过滤的图注', anchors: ['私有锚点'] });
+    speak('hidden', '明天我要去面试', { enrichedText: 'ＷＯＲＫ' });
+    const before = save(get(), 'bookmark', 'hidden');
+    expect(JSON.stringify(before)).not.toMatch(/ＷＯＲＫ|私有锚点|只供过滤的图注|consentText/);
+    for (let i = 0; i < 256; i++) speak(`other${i}`, '相关日程', { anchors: ['ＷＯＲＫ'] });
+    db.transaction(() => changeMemoryTopic(db, scopeKey, '工作', true, now)).immediate();
+    const after = get();
+    expect(after).toMatchObject({ total: 1, summary: { messages: 1 }, items: [{ id: 'safe' }], saved: [] });
+    expect(get({ q: '面试' }).total).toBe(0);
+    expect(change(after, 'allow', 'hidden').status).toBe(404);
+    expect(change(after, 'remove', 'hidden').status).toBe(200);
+  });
+
   it('recognizes only clearly stated, limited, first-person states and neutral activity labels', () => {
     expect(explicitState('我今天有点累。')).toBe('疲惫');
     expect(explicitState('我最近压力很大')).toBe('压力大');

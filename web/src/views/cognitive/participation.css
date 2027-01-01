@@ -1,0 +1,25 @@
+.group-policy { container: group-policy / inline-size; display: grid; gap: 10px; min-width: 0; padding: 6px 0 4px; }
+.group-policy-choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+.group-policy-choices button {
+  display: flex; flex-direction: column; gap: 5px; padding: 14px; text-align: left; cursor: pointer;
+  color: var(--coss-text); border: 1px solid var(--coss-border); border-radius: 12px;
+}
+.group-policy-choices button:hover { background: var(--coss-surface-subtle); }
+.group-policy-choices button[aria-pressed=true] {
+  border-color: var(--coss-brand-border); color: var(--coss-brand-fg); background: var(--coss-brand-soft);
+}
+.group-policy-choices button span { display: flex; width: 100%; align-items: center; gap: 7px; font-size: 14px; font-weight: 600; }
+.group-policy-choices button span svg + svg { margin-left: auto; }
+.group-policy button:focus-visible, .group-policy summary:focus-visible { outline: 2px solid var(--coss-brand-fg); outline-offset: 2px; }
+.group-policy small, .group-policy p, .group-policy details, .group-policy-note { font-size: 12px; line-height: 1.65; color: var(--coss-muted); }
+.group-policy-note { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; }
+.group-policy-note button, .group-policy summary { cursor: pointer; color: var(--coss-brand-fg); width: fit-content; }
+.group-policy details p { margin-top: 5px; }
+.group-policy .group-policy-warning { border-radius: 9px; padding: 8px 11px; background: var(--coss-surface-subtle); color: var(--coss-text); }
+.group-policy-summary { font-size: 12px; line-height: 1.7; color: var(--coss-muted); overflow-wrap: anywhere; }
+.group-policy-summary p:first-child { color: var(--coss-text); }
+@container group-policy (max-width: 590px) {
+  .group-policy-choices { grid-template-columns: 1fr; gap: 7px; }
+  .group-policy-choices button { padding: 10px 12px; gap: 3px; }
+  .group-policy small { padding-left: 23px; }
+}

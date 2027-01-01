@@ -131,6 +131,52 @@ it('never treats opt-outs as positive feedback or reads a broken system clock fo
   expect(db.prepare('SELECT status FROM proactive_feedback').pluck().get()).toBe('replied');
 });
 
+it('observes a time reply exactly once on chat fallback and lets a pending waiter consume it', async () => {
+  const { ctx, db, send, llm, delivered } = await setup();
+  const input = vi.fn();
+  const observe = vi.fn();
+  ctx.on(turnInputObserved, input);
+  ctx.on('bot/message-observe', observe);
+  const feedback = createProactiveFeedback({ db });
+  ctx.on(turnInputObserved, createProactiveInputObserver(db, createProactiveConfigStore(db), feedback));
+  feedback.recordDelivery({ scopeKey: key, impulseId: 'time-check', actionTier: 'text' });
+  const filter = vi.fn(() => true);
+  const waiting = ctx.pipeline.waitNextReply({ sessionId: 'private:u1', senderId: 'u1', filter, timeoutMs: 2000 });
+  const text = '好的，晚上七点吧';
+  await send(privateEvent({ text }));
+  expect(input).toHaveBeenCalledOnce();
+  expect(observe).toHaveBeenCalledOnce();
+  expect(filter).toHaveBeenCalledOnce();
+  expect((await waiting)?.text).toBe(text);
+  expect(db.prepare('SELECT status FROM proactive_feedback').pluck().get()).toBe('replied');
+  expect(db.prepare('SELECT error FROM turn_traces').pluck().get()).toBe('wait_next_reply');
+  expect(db.prepare('SELECT content FROM atoms').pluck().all()).toEqual([text]);
+  expect(llm.calls).toHaveLength(0);
+  expect(delivered).toHaveLength(0);
+  await send(privateEvent({ text: '可以，明天下午三点' }));
+  expect(input).toHaveBeenCalledTimes(2);
+  expect(observe).toHaveBeenCalledTimes(2);
+  expect(llm.calls).toHaveLength(1);
+});
+
+it('does not let a waiter or reply observers see an actual indirect proposal or confirmation', async () => {
+  const { ctx, send, speak, llm } = await setup();
+  await speak('明天我要去面试，有点紧张');
+  const seen = vi.fn();
+  ctx.on(turnInputObserved, seen);
+  ctx.on('bot/message-observe', seen);
+  const filter = vi.fn(() => true);
+  const waiting = ctx.pipeline.waitNextReply({ sessionId: 'private:u1', filter, timeoutMs: 2000 });
+  const proposal = await speak('好的，晚上七点吧');
+  expect(proposal).toContain('确认关心');
+  expect(await speak(proposal.match(/确认关心 \d{6}/)![0])).toContain('一次性授权');
+  expect(seen).not.toHaveBeenCalled();
+  expect(filter).not.toHaveBeenCalled();
+  await send(privateEvent({ text: '普通答复' }));
+  expect((await waiting)?.text).toBe('普通答复');
+  expect(llm.calls).toHaveLength(1);
+});
+
 it('routes optional recognition to the selected bot and model, while an indirect message with a file is chat', async () => {
   const { ctx, send, speak, llm } = await setup();
   ctx.pipeline.registerTurnRule({ id: 'model-choice', resolve: () => ({ model: { uid: 'demo/owner' } }) });

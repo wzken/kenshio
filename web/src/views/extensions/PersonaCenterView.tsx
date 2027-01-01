@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { BadgeCheck, BookOpen, ChevronDown, ChevronRight, Cpu, FileText, Link2, Pencil, Search, Star, Wrench, Plus, RefreshCw, Trash2, UserRound } from 'lucide-react';
+import { BadgeCheck, BookOpen, ChevronDown, ChevronRight, Cpu, FileText, Link2, Pencil, Search, Sparkles, Star, Wrench, Plus, RefreshCw, Trash2, UserRound } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Modal, Select, Textarea } from '../../components/ui/coss';
 import { ScopeField } from '../../components/ScopeField';
 import './persona-center.css';
@@ -54,7 +54,8 @@ interface PersonaCatalog {
   toolSources: ToolSource[];
 }
 
-type EditorPane = 'profile' | 'models' | 'tools';
+const PersonaPreview = React.lazy(() => import('./PersonaPreview').then(m => ({ default: m.PersonaPreview })));
+type EditorPane = 'profile' | 'preview' | 'models' | 'tools';
 type Decision = { title: string; detail: string; action: string; danger?: boolean; run: () => void };
 
 type ActionResult = { ok: true } | { ok: false; error: string };
@@ -488,6 +489,7 @@ export function PersonaCenterView({ models, owners, connections }: { models: Mod
                 <button disabled={locked} onClick={() => openEditor(selected)}><FileText size={16} /><span>记忆模式</span><strong>{selected.memoryMode === 'persona' ? '独立记忆' : '共用记忆'}</strong><ChevronRight size={14} /></button>
               </div>
               <div className="pc-actions">
+                <Button variant="outline" size="xs" disabled={locked} onClick={() => openEditor(selected, 'preview')}><Sparkles size={14} />人格预演</Button>
                 {longTermMode !== 'off' && <Button variant="outline" size="xs" disabled={locked} onClick={() => openSelfMemories(selected)}><BookOpen size={14} />自我记忆</Button>}
                 {selected.preferences?.knowledgeBaseIds && <span className="pc-hint">知识库 · {selected.preferences.knowledgeBaseIds.length}</span>}
                 {selected.preferences?.voiceProfileId && <span className="pc-hint">专属音色</span>}
@@ -541,13 +543,13 @@ export function PersonaCenterView({ models, owners, connections }: { models: Mod
           <div className="pc-actions w-full justify-end">
             {personaError && <p role="alert" className="mr-auto min-w-0 flex-[1_1_14rem] text-[13px] text-[var(--coss-danger-fg)]">{personaError}</p>}
             <Button variant="outline" size="sm" disabled={busy === 'save-persona'} onClick={closeEditor}>取消</Button>
-            <Button variant="brand" size="sm" loading={busy === 'save-persona'} onClick={() => void savePersona()}>保存</Button>
+            <Button variant="brand" size="sm" disabled={personaModal === 'edit' && !dirty} loading={busy === 'save-persona'} onClick={() => void savePersona()}>保存</Button>
           </div>
         }
       >
         <div className="space-y-4">
           <div className="pc-panes" role="group" aria-label="编辑分区">
-            {([['profile', FileText, '人格设定'], ['models', Cpu, '模型与偏好'], ['tools', Wrench, '工具权限']] as const).map(([key, Icon, label]) => (
+            {([['profile', FileText, '人格设定'], ['preview', Sparkles, '人格预演'], ['models', Cpu, '模型与偏好'], ['tools', Wrench, '工具权限']] as const).map(([key, Icon, label]) => (
               <button key={key} type="button" aria-pressed={pane === key} onClick={() => setPane(key)}><Icon size={15} />{label}</button>
             ))}
           </div>
@@ -586,8 +588,9 @@ export function PersonaCenterView({ models, owners, connections }: { models: Mod
               </div>
               <label className="block space-y-1 text-[12px] font-medium">
                 <span>人格正文</span>
-                <Textarea required rows={8} placeholder="描述人格的身份、语气和行为边界…" className="font-mono text-[13px]" value={personaForm.body} onChange={(event) => setPersonaForm({ ...personaForm, body: event.target.value })} />
+                <Textarea required maxLength={200000} rows={8} placeholder="描述人格的身份、语气和行为边界…" className="font-mono text-[13px]" value={personaForm.body} onChange={(event) => setPersonaForm({ ...personaForm, body: event.target.value })} />
               </label>
+              <Button size="xs" variant="outline" onClick={() => setPane('preview')}><Sparkles size={14} />看看在群里会怎么表现</Button>
               <label className="block space-y-1 text-[12px] font-medium">
                 <span>错误回复（可选）</span>
                 <Textarea rows={3} value={personaForm.errorReply} onChange={(event) => setPersonaForm({ ...personaForm, errorReply: event.target.value })} aria-describedby="persona-error-reply-help" />
@@ -631,6 +634,11 @@ export function PersonaCenterView({ models, owners, connections }: { models: Mod
                 </div>
               </details>
             </div>
+            {personaModal && pane === 'preview' && <React.Suspense fallback={<p role="status" className="pc-hint">正在载入本地预演…</p>}>
+              <PersonaPreview name={personaForm.name} body={personaForm.body} original={initialForm.current.body}
+                proactiveOff={personaForm.preferences?.proactive === 'off'} memeOff={personaForm.preferences?.memeTags?.length === 0}
+                onEdit={body => setPersonaForm(form => ({ ...form, body }))} />
+            </React.Suspense>}
             <div hidden={pane !== 'models'}>
               <PersonaPreferences models={models} owners={owners} personaId={personaForm.id} value={personaForm.preferences}
                 onChange={preferences => setPersonaForm(form => ({ ...form, preferences }))} />

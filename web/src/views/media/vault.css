@@ -111,6 +111,17 @@
 .vault-drop span { font-size: 12px; color: var(--coss-muted); }
 .vault-batch { bottom: max(16px, env(safe-area-inset-bottom)); }
 .vault-detail { padding-top: 16px; border-top: 1px solid var(--coss-border); overflow-wrap: anywhere; }
+.vault-sharing, .vault-permission { border: 1px solid var(--coss-border); border-radius: 12px; padding: 10px 12px; }
+.vault-sharing { color: var(--coss-muted); font-size: 12px; line-height: 1.6; background: var(--coss-surface-subtle); }
+.vault-sharing > div:first-child { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 13px; color: var(--coss-text); }
+.vault-sharing[data-action] > div:first-child { color: var(--coss-brand-fg); }
+.vault-sharing .vault-btn { min-height: 30px; margin-inline-start: auto; padding: 4px 10px; font-size: 12px; }
+.vault-sharing p { margin-top: 5px; }
+.vault-share-preview { display: grid; gap: 14px; font-size: 13px; line-height: 1.65; }
+.vault-share-preview img { width: 100%; max-height: min(230px, 35dvh); object-fit: contain; border-radius: 10px; background: var(--coss-surface-subtle); }
+.vault-permission { display: flex; align-items: flex-start; gap: 9px; cursor: pointer; font-size: 13px; line-height: 1.6; background: var(--coss-brand-soft); }
+.vault-permission input { accent-color: var(--coss-brand); flex-shrink: 0; width: 15px; height: 15px; margin-top: 3px; }
+.vault-permission:has(input:disabled) { cursor: not-allowed; opacity: .6; }
 @container gallery (min-width: 735px) {
   .vault-content.has-detail { grid-template-columns: minmax(0,1fr) 315px; }
   .vault-detail { position: sticky; top: 10px; max-height: calc(100dvh - 130px); overflow-y: auto; border: 0; border-left: 1px solid var(--coss-border); padding: 0 6px 0 16px; }
