@@ -139,10 +139,12 @@ describe('v2.1.2 persona center integration', () => {
       const event = {
         platform: 'onebot', chatType: 'group', sessionId: 'group:learn', groupId: 'learn',
         scopeKey: 'qq:group:learn', senderId: `u${i % 2}`, senderName: '成员', isAtBot: false, isReplyToBot: false,
-        text: `这是第 ${i + 1} 条完整、自然、有上下文的群聊样本`,
+        messageId: `observed-${i}`, text: `这是第 ${i + 1} 条完整、自然、有上下文的群聊样本`,
         reply: async () => {},
       };
-      ctx.emit('turn/completed', { event: event as never, scopeKey: 'qq:group:learn' as never, outcome: 'committed', committedAt: Date.now() });
+      ctx.cognitive.appendUtterance({ id: event.messageId, messageId: event.messageId, adapterId: event.platform, authorId: event.senderId,
+        scopeKey: 'qq:group:learn', visibility: 'group_shared', content: event.text, meta: { origin: 'inbound', observed: true, impulseId: event.messageId } });
+      ctx.emit('turn/observed', { event: event as never, scopeKey: 'qq:group:learn' });
     }
     expect(pages.some((page) => page.view === 'persona-center')).toBe(true);
     const learn = await routes.get('POST /learn')!({ body: { scopeKey: 'qq:group:learn' } }, {});

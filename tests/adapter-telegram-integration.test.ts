@@ -114,7 +114,7 @@ it('polls past a full ordinary-message queue to authorize the waiting turn in th
       if (pollCount === 1) return ok([update(1, '执行 Telegram 操作 @wave_test_bot')]);
       if (pollCount === 2) {
         const requestId = await pending;
-        const ordinary = Array.from({ length: 64 }, (_, index) => update(2 + index, `排队 ${index}`));
+        const ordinary = Array.from({ length: 64 }, (_, index) => update(2 + index, index === 63 ? '@wave_test_bot 帮我分析' : `排队 ${index}`));
         return ok([...ordinary, update(66, `/approve@wave_test_bot ${requestId}`, 3)]);
       }
       if (pollCount === 3) {
@@ -135,11 +135,12 @@ it('polls past a full ordinary-message queue to authorize the waiting turn in th
   await vi.waitFor(() => expect(outcome).toBe('allowed-once'));
   expect(deniedWhilePending).toBe(true);
   await vi.waitFor(() => expect(sent).toEqual(expect.arrayContaining([
+    expect.objectContaining({ text: expect.stringContaining('未受理') }),
     expect.objectContaining({ text: expect.stringContaining('管理员'), reply_parameters: { message_id: 66 } }),
     expect.objectContaining({ text: expect.stringContaining('批准'), reply_parameters: { message_id: 67 } }),
   ])));
-  await vi.waitFor(() => expect(atomRows(harness.db, sessionId).some((row) => row.content === '排队 62')).toBe(true));
-  expect(atomRows(harness.db, sessionId).some((row) => row.content === '排队 63' || row.content.startsWith('/approve'))).toBe(false);
+  await vi.waitFor(() => expect(atomRows(harness.db, sessionId).some((row) => row.content === '排队 14')).toBe(true));
+  expect(atomRows(harness.db, sessionId).some((row) => row.content === '排队 15' || row.content.includes('帮我分析') || row.content.startsWith('/approve'))).toBe(false);
 });
 
 it('publishes a sanitized fatal status and unregisters after an unauthorized poll', async () => {

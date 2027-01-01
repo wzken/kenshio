@@ -6,6 +6,7 @@ import { parseScopeKey } from '../ledger/scope-key.ts';
 import { groupLimitSummary, newGroupDefaults } from '../shared/group-defaults.ts';
 import type { Participation } from '../shared/social.ts';
 import { proactiveVersion } from './proactive/config.ts';
+import { boundOrDefaultPersona, DEFAULT_PERSONA_NAME } from './persona-resolve.ts';
 import { networkOfPlatform, scopeKeyOf } from './scope.ts';
 
 // Explicit opt-outs survive restarts. Do not keep group text, display names, scores or confirmation codes here.
@@ -70,7 +71,7 @@ export function excludedSpeakers(db: Database, scopeKey: ScopeKey): string[] {
 }
 
 type Intent = Participation | 'status' | 'restore' | 'stop' | 'resume' | 'cancel' | 'confirm';
-const tidy = (text: string) => text.trim().replace(/^栞汐[，,：:\s]+/u, '').replace(/^(?:请你|请|麻烦你)\s*/u, '')
+const tidy = (text: string) => text.trim().replace(/^(?:请你|请|麻烦你)\s*/u, '')
   .replace(/[。.!！?？]+$/u, '').trim();
 function parse(line: string): Intent | undefined {
   if (/^确认相处/u.test(line)) return 'confirm';
@@ -85,8 +86,23 @@ function parse(line: string): Intent | undefined {
   if (/^(?:积极参与|积极参与聊天|更积极地参与|积极参与群聊)$/u.test(mode)) return 'lively';
 }
 
-export function isSocialControl(text: string): boolean {
-  return parse(tidy(text)) !== undefined;
+function request(text: string, personaName = DEFAULT_PERSONA_NAME) {
+  const line = tidy(text);
+  const intent = parse(line);
+  // Never let a persona named e.g. “确认相处” absorb the command itself.
+  if (intent) return { line, intent };
+  const name = personaName.trim();
+  const input = text.trim();
+  if (!name || /[\p{C}@＠]/u.test(name) || input.slice(0, name.length).toLowerCase() !== name.toLowerCase()) return;
+  const rest = input.slice(name.length);
+  if (!/^[，,：:\s]/u.test(rest)) return;
+  const body = tidy(rest.replace(/^[，,：:\s]+/u, ''));
+  const addressed = parse(body);
+  if (addressed) return { line: body, intent: addressed };
+}
+
+export function isSocialControl(text: string, personaName?: string): boolean {
+  return request(text, personaName) !== undefined;
 }
 
 interface ControlInput {
@@ -142,9 +158,10 @@ export function runSocialControl(input: ControlInput): string {
     const owner = owners.get(db);
     if (!owner) return '相处方式服务未启用，没有更改。';
     if (!isDirect(input)) return denied;
-    const line = tidy(event.text);
-    const intent = parse(line);
-    if (!intent) return denied;
+    const current = boundOrDefaultPersona(ctx.cognitive.personas, scopeKey);
+    const parsed = request(event.text, current?.name);
+    if (!parsed) return denied;
+    const { line, intent } = parsed;
     const sender = event.senderId;
     const key = JSON.stringify([scopeKey, event.platform, event.threadId ?? null, sender]);
     const pending = owner.pending.get(key);

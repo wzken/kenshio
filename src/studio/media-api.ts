@@ -14,6 +14,7 @@ import type {
 } from '../contracts.ts';
 import { parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { detectMediaFormat } from '../runtime/media-ingest.ts';
+import { SharedCopyConflict } from '../runtime/meme-sharing.ts';
 import type { ScopedMediaVault } from '../runtime/media-vault.ts';
 import type { MediaApiOptions, StudioApi, StudioApiRequest, StudioApiResponse, StudioRouteSpec } from './types.ts';
 
@@ -116,6 +117,7 @@ function changeTag(media: ScopedMediaVault, sha: string, scopeKey: string, tag: 
   if (!asset || asset.kind !== 'image' || !scopedReadFilter(scopeKey)?.matches(asset)) {
     throw new Error('当前范围没有该图片');
   }
+  if (scopeKey === 'global' && media.sharing(sha, scopeKey)?.state === 'shared') throw new SharedCopyConflict();
   const tags = asset.moodTags;
   if (tags.includes(tag) === add) return asset;
   const moodTags = add ? [...tags, tag] : tags.filter(t => t !== tag);
@@ -416,7 +418,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
               status: 200,
               body: { asset: describe(media.setRole(sha, role as MediaRole, scopeKey)) },
             };
-          } catch { return error(404, 'asset not found'); }
+          } catch (err) { return err instanceof SharedCopyConflict ? error(409, err.message) : error(404, 'asset not found'); }
         }
         case 'POST /api/media/assets/:sha256/review': {
           const sha = (params.sha256 ?? '').toLowerCase();
@@ -440,7 +442,7 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
                 )),
               },
             };
-          } catch { return error(404, 'asset not found'); }
+          } catch (err) { return err instanceof SharedCopyConflict ? error(409, err.message) : error(404, 'asset not found'); }
         }
         case 'PATCH /api/media/assets/:sha256': {
           const sha = (params.sha256 ?? '').toLowerCase();
@@ -546,16 +548,17 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
           // 全局库只允许 public，避免"全局私有资产"这种既不共享又占用全局 scope 的歧义状态。
           const visibility: Visibility = scopeKey === 'global' ? 'public' : scope?.chatType === 'private' ? 'private' : 'group_shared';
           if (visibilityRaw && visibilityRaw !== visibility) return error(400, '素材可见性必须与会话范围一致');
-          let asset = await media.put({
-            data: rawBody,
-            ext: detected.ext,
-            mime: detected.mime,
-            role,
-            scopeKey: scopeKey as ScopeKey,
-            visibility,
-            // 管理员显式直传 `role='meme'` 即视为已审核，避免"传了却发不出去"的死角。
-            ...(role === 'meme' ? { reviewApproved: true } : {}),
-          });
+          let asset: MediaAsset;
+          try {
+            asset = await media.put({
+              data: rawBody, ext: detected.ext, mime: detected.mime, role, scopeKey: scopeKey as ScopeKey, visibility,
+              // 仅管理员直传的新表情视为已审核，不改变同图既有记录。
+              ...(role === 'meme' ? { reviewApproved: true } : {}),
+            });
+          } catch (err) {
+            if (err instanceof SharedCopyConflict) return { status: 409, body: { code: 'MEDIA_SHARED_COPY', error: err.message } };
+            throw err;
+          }
           let enriched = false;
           let enrichError: string | undefined;
           if (text(request.query?.autoEnrich) === '1') {
@@ -617,7 +620,8 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
                 changeTag(media, sha, scopeKey, tag, action === 'add_tag');
                 ok += 1;
               } catch (err) {
-                errors.push({ name: sha, reason: err instanceof RangeError ? `每张图片最多 ${MAX_MOOD_TAGS} 个分类` : '当前范围没有该图片或分类更新失败' });
+                errors.push({ name: sha, reason: err instanceof SharedCopyConflict || err instanceof RangeError
+                  ? err.message : '当前范围没有该图片或分类更新失败' });
               }
             }
           } else if (action === 'set_role') {
@@ -627,8 +631,8 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
               try {
                 media.setRole(sha, role as MediaRole, scopeKey);
                 ok += 1;
-              } catch {
-                errors.push({ name: sha, reason: '资产不存在或角色切换失败' });
+              } catch (err) {
+                errors.push({ name: sha, reason: err instanceof SharedCopyConflict ? err.message : '资产不存在或角色切换失败' });
               }
             }
           } else if (action === 'enrich') {
@@ -660,8 +664,8 @@ export function createMediaApi(options: MediaApiOptions): StudioApi {
               try {
                 media.review(sha, decision, 'studio', scopeKey);
                 ok += 1;
-              } catch {
-                errors.push({ name: sha, reason: '资产不存在' });
+              } catch (err) {
+                errors.push({ name: sha, reason: err instanceof SharedCopyConflict ? err.message : '资产不存在' });
               }
             }
           }

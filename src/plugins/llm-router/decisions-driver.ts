@@ -2,7 +2,7 @@ import type { JudgeAnswer, JudgeQuestion, JudgeRequest, LlmUsage } from '../../c
 import { createDeadline } from '../../engine/timeout.ts';
 import type { EndpointConfig, ModelCapabilities, ModelCatalogEntry } from './catalog.ts';
 import { resolveGeminiBase } from './gemini-driver.ts';
-import { fetchUpstream, HttpStatusError, LLM_ERROR_CODES, LlmRequestError } from './openai-driver.ts';
+import { fetchUpstream, HttpStatusError, LLM_ERROR_CODES, LlmRequestError, rejectFiltered } from './openai-driver.ts';
 import { endpointSecretValues } from './redaction.ts';
 
 /**
@@ -60,6 +60,7 @@ export interface DecisionCallOptions {
   modelUid: string;
   request: JudgeRequest;
   fetchImpl: typeof fetch;
+  beforeFetch?: () => void;
   onUsage?: (usage: LlmUsage) => void;
   /** 缺省按 endpoint.protocol 推断。 */
   protocol?: 'gemini' | 'openai';
@@ -193,7 +194,7 @@ export async function callDecisionModel(opts: DecisionCallOptions): Promise<Reco
       headers: decisionAuthHeaders(opts.endpoint, protocol),
       body: JSON.stringify(payload),
       signal: deadline.signal,
-    }, secrets);
+    }, secrets, opts.beforeFetch);
     if (!resp.ok) {
       throw new HttpStatusError(
         resp.status,
@@ -206,6 +207,7 @@ export async function callDecisionModel(opts: DecisionCallOptions): Promise<Reco
       if (!(error instanceof SyntaxError)) throw error;
       throw new LlmRequestError('Decisions endpoint returned invalid JSON', { code: LLM_ERROR_CODES.MALFORMED_RESPONSE });
     }) as Record<string, unknown>;
+    rejectFiltered(data);
     let answers: Record<string, JudgeAnswer>;
     try {
       answers = parseAnswers(data, opts.request.questions);

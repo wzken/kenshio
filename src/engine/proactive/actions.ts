@@ -1,6 +1,6 @@
 import type { Database } from 'better-sqlite3';
 import { learnableAtomSql } from '../../ledger/learning-policy.ts';
-import { isMemoryRestricted } from '../../ledger/memory-consent.ts';
+import { isMemoryRestricted, modelUseSql } from '../../ledger/memory-consent.ts';
 import type {
   MediaAsset,
   MediaVault,
@@ -90,7 +90,7 @@ function latestHumanTarget(options: ProactiveActionOptions): HumanTargetRow | un
        FROM atoms a
        WHERE a.kind = 'utterance' AND a.author_id IS NOT NULL AND a.is_active = 1
          AND a.scope_key = ? AND a.adapter_id IS NOT NULL AND a.message_id IS NOT NULL
-         AND ${clause.sql} AND ${options.viewer.chatType === 'private' ? learnableAtomSql('a') : '1'}
+         AND ${clause.sql} AND ${options.viewer.chatType === 'private' ? learnableAtomSql('a') : modelUseSql('a')}
        ORDER BY a.created_at DESC, a.seq DESC LIMIT 1`,
     )
     .get(options.scopeKey, ...clause.params) as HumanTargetRow | undefined;

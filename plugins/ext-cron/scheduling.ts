@@ -1,14 +1,16 @@
-import { parseScopeKey } from '#kenshio/sdk';
+import { parseScopeKey, snapshotToolEvent } from '#kenshio/sdk';
 import type {
   ActorJobResult,
   ChatType,
   Context,
   ModelSlotValue,
   OutboundMessage,
+  PersonaContext,
   PlatformManager,
   ReplyContent,
   ScopeKey,
   UnifiedImpulse,
+  UnifiedMessageEvent,
 } from '#kenshio/sdk';
 
 /** 定时任务里与"投递/执行"相关的字段；持久化壳由 index.ts 维护。 */
@@ -255,6 +257,209 @@ export function nextCronRunAt(
     }
   }
   return undefined;
+}
+
+// 本地缺时追问。只接完整的本人请求，不从聊天记录、引用或模型猜测正文和日期。
+export const THREAD_UNSUPPORTED = '话题内不能创建或管理定时任务，未执行。请在私聊中设置个人提醒；已有群任务请在原群主会话中管理。';
+const reminderDays = ['今天', '明天', '后天'];
+const reminderHours = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二'];
+const answerTime = /^(今天|明天|后天)? *(早上|上午|中午|下午|晚上|凌晨)? *(\d{1,2}|[零一二两三四五六七八九十]{1,2})(?:点(?:(半)|(\d{1,2})分?)?|[:：](\d{2}))$/u;
+const cancelDraft = /^(?:取消|取消这次提醒|取消本次提醒|算了|不用了|不提醒了|不用提醒了|别设了)$/u;
+
+function missingClock(line: string) {
+  const request = /^(?:请你?|麻烦你?|帮我)?(今天|明天|后天)? *(?:请你?|帮我)?提醒(?:一下)?我(?:一下)? *(今天|明天|后天)? *([\p{Script=Han}a-zA-Z0-9]{2,64}?)吧?$/u.exec(line);
+  if (!request || (request[1] && request[2])) return;
+  const payload = request[3]!;
+  // Leave compound instructions, requests on behalf of others, appointments and
+  // already timed/recurring tasks on their original paths.
+  if (/^(?:一下|们|的|他|她|你|妈|爸|家|哥|姐|弟|妹|[男女]?朋友|同事|同学|领导|老板|老婆|老公|孩子|儿子|女儿)/u.test(payload)
+    || /提醒|授权|关心|跟进|问问|替|转发|代发|通知|执行|调用|工具|机器人|agent|tool|如果|假如|取消|不要|不用|别再|吗|呢|吧/iu.test(payload)
+    || /今天|明天|后天|每|周|星期|早上|上午|下午|中午|晚上|凌晨|点|时|分钟|秒|号|日/u.test(payload)) return;
+  return { day: request[1] ?? request[2], payload };
+}
+
+function reminderZone(timeZone: unknown): Zone | undefined {
+  // resolveZone's legacy local fallback is not safe for conversation dates.
+  if (typeof timeZone !== 'string' || (timeZone !== 'UTC' && !timeZone.includes('/'))) return;
+  try {
+    const canonical = new Intl.DateTimeFormat('en', { timeZone }).resolvedOptions().timeZone;
+    return resolveZone(canonical);
+  } catch { return; }
+}
+
+function reminderInstant(zone: Zone, day: number, match: RegExpExecArray): number | undefined {
+  const [, , period, raw, half, mm, digital] = match;
+  let hour = /^\d+$/u.test(raw!) ? Number(raw) : reminderHours.indexOf(raw!.replace('两', '二'));
+  const minute = half ? 30 : Number(mm ?? digital ?? 0);
+  if (hour < 0 || hour > 23 || minute > 59) return;
+  if (period === '下午' || period === '晚上') {
+    if (period === '下午' ? hour < 1 || hour > 6 : hour < 6 || hour > 11) return;
+    hour += 12;
+  } else if (period === '中午') {
+    if (hour === 1) hour = 13;
+    else if (hour !== 11 && hour !== 12) return;
+  } else if (period === '凌晨' ? hour > 5 : period ? hour < 1 || hour > 11 : !digital && hour > 0 && hour <= 12) return;
+
+  const wall = day + (hour * 60 + minute) * MINUTE;
+  const candidates = new Set<number>();
+  for (const probe of [wall - DAY, wall, wall + DAY]) {
+    const at = wall - zone.offsetAt(probe);
+    if (at + zone.offsetAt(at) === wall) candidates.add(at);
+  }
+  // Neither a skipped nor a repeated local minute authorizes a specific instant.
+  return candidates.size === 1 ? candidates.values().next().value : undefined;
+}
+
+interface ReminderDraft {
+  platform: string;
+  scope: ScopeKey;
+  sender: string;
+  session: string;
+  source: string;
+  persona?: Readonly<PersonaContext>;
+  payload: string;
+  day?: number;
+  started: number;
+  delivered: boolean;
+  questionId?: string;
+  answerId?: string;
+}
+
+function sameReminderPersona(draft: ReminderDraft, event: UnifiedMessageEvent) {
+  const current = snapshotToolEvent(event).personaContext;
+  if (!draft.persona || !current) return draft.persona === current;
+  return draft.persona.personaId === current.personaId && draft.persona.memoryMode === current.memoryMode;
+}
+
+function draftKey(event: UnifiedMessageEvent, scope: ScopeKey) {
+  const bot = event.botUid ?? (event.isReplyToBot ? event.quoted?.senderId : undefined);
+  return JSON.stringify([event.platform, bot, scope, event.sessionId, event.threadId, event.senderId]);
+}
+
+export function createReminderDialog(timeZone: unknown, resolveScope: (event: UnifiedMessageEvent) => ScopeKey | undefined) {
+  const zone = reminderZone(timeZone);
+  const pending = new Map<string, ReminderDraft>();
+  const completions = new WeakMap<UnifiedMessageEvent, { key: string; draft: ReminderDraft; runAt: number }>();
+  const valid = (draft: ReminderDraft, now: number) => now >= draft.started && now - draft.started < 3 * MINUTE;
+  let closed = false;
+
+  function match(event: UnifiedMessageEvent, text: string, now: number) {
+    if (closed || !Number.isSafeInteger(now) || now < 0 || now > DATE_LIMIT - 5 * DAY
+      || !event.messageId?.trim() || !event.senderId.trim() || event.senderId === 'unknown' || event.senderId === event.botUid
+      || event.synthetic || event.humanInput || event.forwarded || event.forwardIds?.length || event.mentionsAll
+      || event.observeOnly || event.skipMemory || event.callerId || event.onScheduledContext
+      || event.images?.length || event.audios?.length || event.files?.length
+      || (event.chatType === 'group' && !event.isAtBot && !event.isReplyToBot)
+      || ((event.quoted || event.replyToId) && !event.isReplyToBot)
+      || event.segments?.some(part => part.type !== 'text'
+        && !(part.type === 'at' && event.isAtBot && event.botUid && String(part.data.qq) === event.botUid)
+        && !(part.type === 'reply' && event.isReplyToBot))
+      || text.length > 120 || /[\p{C}]/u.test(text)) return;
+    const line = text.trim().replace(/[。！!]+$/u, '');
+    const request = !event.isReplyToBot && missingClock(line);
+    const cancel = cancelDraft.test(line);
+    const clock = answerTime.exec(line.replace(/^(?:好啊|好的|好呀|好|可以|行啊|行)[，, ]*/u, '').replace(/吧$/u, ''));
+    if (!request && !cancel && !clock) return;
+    const scope = resolveScope(event);
+    if (!scope) return;
+    const key = draftKey(event, scope);
+    if (request) return { key, scope, request, source: event.messageId };
+    const draft = pending.get(key);
+    if (!draft?.delivered || draft.answerId || !valid(draft, now) || event.messageId === draft.source) return;
+    if (event.isReplyToBot && (!draft.questionId || (event.replyToId ?? event.quoted?.messageId) !== draft.questionId
+      || (event.quoted?.messageId !== undefined && event.quoted.messageId !== draft.questionId)
+      || (event.quoted?.senderId && event.botUid && event.botUid !== event.quoted.senderId)
+      || event.segments?.some(part => part.type === 'reply' && String(part.data.id) !== draft.questionId))) return;
+    return { key, draft, clock };
+  }
+
+  function prune(now: number) {
+    for (const [key, draft] of pending) if (!valid(draft, now)) pending.delete(key);
+  }
+
+  function prompt(key: string, draft: ReminderDraft, text: string) {
+    const next = { ...draft, delivered: false };
+    pending.set(key, next);
+    return { text, delivered(messageId?: string) {
+      if (pending.get(key) !== next || next.delivered) return;
+      next.questionId = messageId;
+      next.delivered = true;
+    } };
+  }
+
+  const service: Context['reminderDialog'] = {
+    candidate: (event, text, now) => !!match(event, text, now),
+    clearDraft(event) {
+      if (closed || event.synthetic || event.forwarded || event.forwardIds?.length || event.threadId !== undefined) return;
+      const scope = resolveScope(event);
+      if (scope) pending.delete(draftKey(event, scope));
+    },
+    invalidate(notice) {
+      if (notice.threadId !== undefined) return false;
+      let removed = false;
+      for (const [key, draft] of pending) {
+        if (notice.platform === draft.platform && notice.scopeKey === draft.scope && notice.senderId === draft.sender
+          && (notice.messageId === draft.source || notice.messageId === draft.answerId)) {
+          pending.delete(key);
+          removed = true;
+        }
+      }
+      return removed;
+    },
+    inspect(event, text, now) {
+      const action = match(event, text, now);
+      if (!action) return;
+      const { key, draft, clock } = action;
+      if (event.threadId !== undefined) return { text: THREAD_UNSUPPORTED };
+      if (!zone) return { text: '无法确认提醒时区，未创建。请先核对定时任务的时区设置。' };
+      const localDay = (label: string) => (Math.floor((now + zone.offsetAt(now)) / DAY) + reminderDays.indexOf(label)) * DAY;
+      if (action.request) {
+        const { scope, request, source } = action;
+        prune(now);
+        if (pending.size >= 256 && !pending.has(key)) return { text: '暂时无法继续追问，未创建提醒。请稍后重试。' };
+        const next: ReminderDraft = { platform: event.platform, scope, sender: event.senderId,
+          session: event.sessionId, source, payload: request.payload, persona: snapshotToolEvent(event).personaContext,
+          day: request.day ? localDay(request.day) : undefined, started: now, delivered: false };
+        return prompt(key, next, `${request.day ?? '哪天'}几点？请按 ${timeZone} 时间回复，例如“${request.day ? '' : '明天'}早上八点”。`);
+      }
+      // The queue classifier runs before persona resolution. Check the bound
+      // turn only here and again after any tool approval, never at enqueue.
+      if (!draft || !sameReminderPersona(draft, event)) return;
+      if (!clock) {
+        pending.delete(key);
+        return { text: '好，这次不设提醒了。已有任务不变。' };
+      }
+      const day = clock[1] ? localDay(clock[1]) : draft.day;
+      if (day === undefined) return prompt(key, draft, '哪天呢？请把日期和时间一起发来，例如“明天早上八点”。');
+      if (draft.day !== undefined && day !== draft.day) {
+        pending.delete(key);
+        return { text: '日期和原请求不同，未创建。请重新发送完整的提醒请求。' };
+      }
+      const runAt = reminderInstant(zone, day, clock);
+      if (runAt === undefined || runAt <= now) {
+        return prompt(key, draft, '这个时间不明确或已过，未创建。请换个明确的未来时间，例如“下午三点”或“15:00”。');
+      }
+      // Claim synchronously; keep the bounded entry revocable during tool approval.
+      draft.answerId = event.messageId;
+      completions.set(event, { key, draft, runAt });
+      return { args: { action: 'message', payload: draft.payload, runAt } };
+    },
+  };
+  return {
+    service, prune,
+    completion(event: UnifiedMessageEvent) {
+      const bound = completions.get(event);
+      if (!bound) return;
+      const { key, draft, runAt } = bound;
+      return { source: draft.source, payload: draft.payload, runAt,
+        active: pending.get(key) === draft && valid(draft, Date.now()) && event.messageId === draft.answerId
+          && event.senderId === draft.sender && event.platform === draft.platform && event.sessionId === draft.session
+          && event.threadId === undefined && resolveScope(event) === draft.scope && draftKey(event, draft.scope) === key
+          && sameReminderPersona(draft, event) };
+    },
+    reset(session: string) { for (const [key, draft] of pending) if (draft.session === session) pending.delete(key); },
+    dispose() { closed = true; pending.clear(); },
+  };
 }
 
 // ---------------------------------------------------------------------------

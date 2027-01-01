@@ -7,6 +7,7 @@ import { companionPaused } from '../../ledger/companion-consent.ts';
 import { learnableAtomSql } from '../../ledger/learning-policy.ts';
 import { memoryConsentSnapshot } from '../../ledger/memory-consent.ts';
 import { personaContextOf } from '../persona-resolve.ts';
+import { readTemporaryIntent } from '../temporary-intent.ts';
 import { raceWithSignal } from '../timeout.ts';
 import { createProactiveActionPlan, type ProactiveActionPlan } from './actions.ts';
 import { assessCare, careSignal } from './care.ts';
@@ -31,6 +32,7 @@ interface FeedbackStats {
 
 interface JudgeGateResult {
   skip: boolean;
+  inputFiltered?: boolean;
   judge?: ProactivePolicyContext['judge'];
 }
 
@@ -193,6 +195,7 @@ export function createProactivePlanner(options: ProactiveSchedulerOptions, priva
     context: ProactivePolicyContext,
     report: ProactiveSignalReport,
     hideGroupId = false,
+    attemptBudget?: JudgeRequest['attemptBudget'],
   ): Promise<JudgeGateResult> {
     if (config.judge?.enabled !== true) return { skip: false, judge: {} };
     if (!options.llm?.judge) return { skip: true };
@@ -237,14 +240,19 @@ export function createProactivePlanner(options: ProactiveSchedulerOptions, priva
       rhythm: context.rhythmState ?? 'open',
       now: new Date(context.now).toISOString(),
     };
+    let inputFiltered = false;
     const answers = await raceWithSignal(Promise.race([
-      options.llm.judge({ state, questions, priority: 'background',
-        signal: planningSignal ? AbortSignal.any([planningSignal, controller.signal]) : controller.signal }).catch(() => undefined),
+      options.llm.judge({ state, questions, priority: 'background', ...(attemptBudget ? { attemptBudget } : {}),
+        signal: planningSignal ? AbortSignal.any([planningSignal, controller.signal]) : controller.signal }).catch((err: unknown) => {
+          const fault = err as { code?: string; filterStage?: string } | undefined;
+          inputFiltered = fault?.code === 'CONTENT_FILTER' && fault.filterStage !== 'output';
+          return undefined;
+        }),
       deadline,
     ]), planningSignal).finally(() => {
       if (timer) clearTimeout(timer);
     });
-    if (!answers) return { skip: true };
+    if (!answers) return inputFiltered ? { skip: true, inputFiltered } : { skip: true };
     if (mode === 'risk') {
       const answer: JudgeAnswer | undefined = answers.disturb_risk;
       if (!answer || answer.kind !== 'score') return { skip: true };
@@ -368,5 +376,18 @@ export function createProactivePlanner(options: ProactiveSchedulerOptions, priva
     });
   }
 
-  return { feedbackStats, judgeGate, contextFor, careProbe, signalsFor, actionFor, permission, followupsPermitted };
+  function temporary(scopeKey: ScopeKey, at: number, config: ProactiveConfig, personaContext: PersonaContext, lastHumanAt?: number) {
+    const viewer = viewerOf(scopeKey, at);
+    const clause = privacy.clause(viewer, 'a', { personaContext });
+    const senderId = viewer.uid ?? db.prepare<unknown[], string>(`SELECT a.author_id FROM atoms a WHERE a.scope_key=?
+      AND a.kind='utterance' AND a.author_id IS NOT NULL AND a.created_at=? AND a.is_active=1 AND ${clause.sql}
+      AND ${learnableAtomSql('a')} AND json_valid(a.meta) AND json_extract(a.meta,'$.origin')='inbound'
+      AND json_type(a.meta,'$.threadId') IS NULL ORDER BY a.seq DESC LIMIT 1`).pluck()
+      .get(scopeKey, lastHumanAt ?? null, ...clause.params);
+    if (!senderId) return;
+    const adapterId = viewer.network.replace(/^qq(?=-|$)/u, 'onebot');
+    return readTemporaryIntent({ db, privacy, viewer, personaContext, now: at, senderId, adapterId, timezone: config.timezone });
+  }
+
+  return { feedbackStats, judgeGate, contextFor, careProbe, signalsFor, actionFor, permission, followupsPermitted, temporary };
 }

@@ -6,6 +6,7 @@ import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { enqueueMemoryReview, readReviewSources, type MemoryReview } from './review-queue.ts';
 import { memoryConsentRevision, memoryConsentSnapshot, memoryConsentText } from './memory-consent.ts';
 import { learnableAtomSql } from './learning-policy.ts';
+import { availableLearningClaimSql, contentFilterStage, holdLearningBatch } from './learning-holds.ts';
 import { coreBlockStore } from './service.ts';
 import { memoryMeta } from './source-trust.ts';
 import { portraitSpecs } from '../shared/portrait-fields.ts';
@@ -138,15 +139,19 @@ function profileSources(db: Database, claimIds: readonly string[]): string[] {
 // SQLite lower() cannot enforce NFKC or Unicode case folding. Check all direct originals
 // of the already scoped inputs, not just those cited by the model in the final draft.
 function permittedInputs(db: Database, rows: ProfileClaim[], consent: ReturnType<typeof memoryConsentSnapshot>) {
-  // HIGH_TRUST has already checked every source, even for groups and revision zero.
-  // Only the Unicode topic check can be skipped when there are no terms to match.
-  if (!consent.topics.length || !rows.length) return rows;
+  // Even without a topic restriction, a legacy paraphrase may have lost a
+  // conditional, role-play marker or intention present in its original.
+  if (!rows.length) return rows;
   const denied = new Set<string>();
-  const originals = db.prepare<[string], { id: string; text: string }>(`SELECT a.id, ${memoryConsentText('u')} AS text
+  const originals = db.prepare<[string], { id: string; text: string; content: string; meta: string; author_id: string | null }>(
+    `SELECT a.id, ${memoryConsentText('u')} AS text, u.content, u.meta, u.author_id
     FROM atoms a JOIN links l ON l.src_id=a.id JOIN atoms u ON u.id=l.dst_id
     WHERE ${ORIGINAL} AND a.id IN (SELECT value FROM json_each(?))`);
-  for (const { id, text } of originals.iterate(JSON.stringify(rows.map(row => row.id)))) {
-    if (consent.restricted(text)) denied.add(id);
+  for (const { id, text, content, meta, author_id } of originals.iterate(JSON.stringify(rows.map(row => row.id)))) {
+    const origin = memoryMeta(meta);
+    const { temporal, basis } = classifyTemporalClaim(content, origin);
+    if (!author_id || (origin.origin !== undefined && origin.origin !== 'inbound')
+      || temporal !== 'current' || basis === 'reported' || consent.restricted(text)) denied.add(id);
   }
   return rows.filter(row => !denied.has(row.id)
     && ![row.content, row.subject_key, row.anchors, row.enriched_text ?? ''].some(consent.restricted));
@@ -202,6 +207,7 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
   const now = options.now ?? Date.now;
   const blocks = coreBlockStore(db);
   const privacy = createPrivacyWall(db);
+  const available = `${HIGH_TRUST} AND ${availableLearningClaimSql(db)}`;
   const recordAttempt = db.prepare(
     `INSERT INTO maintenance_cursors (stage, scope_key, persona_id, last_seq, updated_at) VALUES ('profiles', ?, ?, ?, ?)
      ON CONFLICT(stage, scope_key, persona_id) DO UPDATE SET last_seq = excluded.last_seq, updated_at = excluded.updated_at`,
@@ -224,7 +230,7 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
   const rejectedDrafts = db.prepare<unknown[], string>(`SELECT payload_json FROM memory_review_queue
     WHERE scope_key = ? AND persona_id IS ? AND visibility = ? AND kind = 'core_block_proposal'
       AND status = 'rejected' AND dedupe_key = ?`).pluck();
-  const currentInputs = db.prepare<unknown[], ProfileClaim>(`SELECT ${CLAIM_FIELDS} FROM atoms a WHERE ${HIGH_TRUST}
+  const currentInputs = db.prepare<unknown[], ProfileClaim>(`SELECT ${CLAIM_FIELDS} FROM atoms a WHERE ${available}
     AND a.id IN (SELECT value FROM json_each(?))`);
   function inPartition<T>(work: () => T): T | undefined {
     try { return db.transaction(work).immediate(); }
@@ -239,7 +245,7 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
     signal?.throwIfAborted();
     const at = now();
     const partitions = db.prepare<unknown[], Partition>(
-      `SELECT a.scope_key, a.persona_id, a.visibility FROM atoms a WHERE ${HIGH_TRUST}
+      `SELECT a.scope_key, a.persona_id, a.visibility FROM atoms a WHERE ${available}
         ${sharedScope ? 'AND a.scope_key=? AND a.persona_id IS NULL' : ''}
        AND ((a.scope_key GLOB '*:private:*' AND a.visibility = 'private')
             OR (a.scope_key GLOB '*:group:*' AND a.visibility = 'group_shared'))
@@ -282,7 +288,7 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
         }
         if (cursor && at - cursor.updated_at < DAY_MS) return undefined;
         const eligible = db.prepare<unknown[], ProfileClaim>(
-          `SELECT ${CLAIM_FIELDS} FROM atoms a WHERE ${HIGH_TRUST}
+          `SELECT ${CLAIM_FIELDS} FROM atoms a WHERE ${available}
              AND a.scope_key = ? AND a.visibility = ? AND a.seq > ? AND ${filter.sql}
            ORDER BY a.seq ASC LIMIT ?`,
         ).all(at, scopeKey, visibility, cursor?.last_seq ?? 0, ...filter.params, CLAIM_LIMIT + MIN_NEW_CLAIMS);
@@ -299,18 +305,24 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
         }
         const current = blocks.list(scopeKey, personaId);
         recordAttempt.run(scopeKey, partitionId, cursor?.last_seq ?? 0, at);
-        return { keys, claims, stableClaims, current, consent, lastSettled: cursor?.last_seq ?? 0 };
+        return { keys, claims, stableClaims, current, consent, lastSettled: cursor?.last_seq ?? 0, lastAttempt: cursor?.updated_at ?? 0 };
       });
       if (!due) continue;
       calls += 1;
       const { keys, claims, stableClaims, current, consent, lastSettled } = due;
+      const inputClaimIds = claims.map(({ id }) => id);
+      const inputsPermitted = () => {
+        if (memoryConsentRevision(db, scopeKey) !== consent.revision) return false;
+        const inputs = currentInputs.all(now(), JSON.stringify(inputClaimIds));
+        return permittedInputs(db, inputs, consent).length === inputClaimIds.length;
+      };
       const visibleBlocks = current.filter((block) => block.visibility === visibility && blockKey(block.key) && keys.includes(block.key)
         && !consent.restricted(block.content));
       signal?.throwIfAborted();
       const deadline = createDeadline(signal, 30_000, 'PROFILE_SYNTHESIS_DEADLINE');
       const response = await raceWithSignal(Promise.resolve().then(() => {
         deadline.signal.throwIfAborted();
-        if (memoryConsentRevision(db, scopeKey) !== consent.revision) { progress?.('deferred'); return; }
+        if (!inputsPermitted()) { progress?.('deferred'); return; }
         progress?.('calls');
         return options.llm.chat({
           task: 'distill', priority: 'background', sessionId: partition,
@@ -324,6 +336,20 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
         });
       }), deadline.signal).catch((error: unknown) => {
         signal?.throwIfAborted();
+        const stage = contentFilterStage(error);
+        if (stage) {
+          inPartition(() => {
+            const cursor = readCursor.get(scopeKey, partitionId);
+            if (cursor?.updated_at !== at || cursor.last_seq !== lastSettled || readBatch.get(persona, visibility, scopeKey, partitionId)) {
+              throw new InvalidPortraitState('Profile cursor changed');
+            }
+            holdLearningBatch(db, 'profiles', stage, scopeKey, persona, stableClaims, now());
+            // The hold, not the throttle for retryable failures, now owns these inputs.
+            recordAttempt.run(scopeKey, partitionId, stableClaims.at(-1)!.seq, due.lastAttempt);
+            progress?.('deferred');
+          });
+          return undefined;
+        }
         options.log?.warn(`核心块合成失败（${scopeKey}）`, error);
         progress?.('errors');
         return undefined;
@@ -333,19 +359,16 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
       const tokens = options.recordUsage(now(), response.usage);
       progress?.('tokens', tokens);
       if (response.usage) progress?.('reported');
-      const inputClaimIds = claims.map(({ id }) => id);
       const drafts = profileDrafts(response.text, new Set(stableClaims.map(row => row.id)));
       if (!drafts) { progress?.('errors'); continue; }
       const accepted = inPartition(() => {
         signal?.throwIfAborted();
-        if (memoryConsentRevision(db, scopeKey) !== consent.revision) { progress?.('deferred'); return 0; }
+        // Recheck the full input before queuing, including facts the draft did not cite.
+        if (!inputsPermitted()) { progress?.('deferred'); return 0; }
         const cursor = readCursor.get(scopeKey, partitionId);
         if (JSON.stringify(allowedKeys(db, scopeKey, persona)) !== JSON.stringify(keys)) return 0;
         if (pendingReview.get(scopeKey, persona, visibility) || cursor?.updated_at !== at || cursor.last_seq !== lastSettled) return 0;
         if (readBatch.get(persona, visibility, scopeKey, partitionId)) return 0;
-        // A draft can be influenced by any input it was shown, including uncited claims.
-        const inputs = currentInputs.all(now(), JSON.stringify(inputClaimIds));
-        if (permittedInputs(db, inputs, consent).length !== inputClaimIds.length) return 0;
         const latest = blocks.list(scopeKey, personaId);
         if (latest.length !== current.length || latest.some((block, i) => block.key !== current[i]?.key || block.revision !== current[i]?.revision)) return 0;
         const reviewIds: string[] = [];

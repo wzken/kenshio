@@ -42,9 +42,16 @@ export interface SocialScene {
 }
 export interface SocialSignals {
   familiar?: boolean;
+  /** Past verified conversations, no longer recent enough for familiar-only behavior. */
+  distant?: boolean;
+  /** Temporary tone only. Never a diagnosis, a fact to quote, or a reason to speak. */
+  toneCue?: 'gentle' | 'ease' | 'bright';
+  /** A confirmed voluntary action is cooling down. Silence is not a rejection. */
+  rest?: 'play' | 'media';
   /** Small bounded adjustment from evidenced group interaction. Never a permission. */
   adjustment?: number;
   callback?: string;
+  staleCallback?: boolean;
   muted?: boolean;
 }
 export interface SocialDecision {

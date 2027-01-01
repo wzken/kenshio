@@ -3,6 +3,7 @@ import { ensureVectorIndex, readVectorIndexMarker, VEC_INDEX_TABLE, VEC_INDEX_CO
 import { raceWithSignal } from '../engine/timeout.ts';
 import { memoryConsentRevision, memoryConsentSnapshot } from './memory-consent.ts';
 import { learnableAtomSql } from './learning-policy.ts';
+import { contentFilterStage } from './learning-holds.ts';
 import type { ScopeKey } from '../contracts.ts';
 
 /**
@@ -13,8 +14,9 @@ import type { ScopeKey } from '../contracts.ts';
  * - 定时器 `unref()` + `ctx.effect` 停止，不阻止进程退出、不残留；
  * - 单批 32 条、跳过空内容/非活跃原子，CPU embedding 慢时自动降速；
  * - **缺口驱动**：按「atoms 中还没有向量的行」取批（`NOT EXISTS` 反查缺失集合），
- *   而不是按 `MAX(rowid)` 水位推进。临时失败的原子不会被水位越过后永久漏掉；
- *   水位以上无缺口时归零重扫，补齐此前所有空洞；
+ *   而不是按 `MAX(rowid)` 水位推进。水位以上无缺口时回扫；暂缓清单溢出后，
+ *   只回扫被淘汰批次末条之后的缺口，旧缺口待重建或重启后再查；
+ * - 明确内容拒绝只暂缓本代回填实际送出的批次，不影响普通召回、其他学习任务或后续缺口；
  * - **失败退避**：连续失败按 5s → 30s → 5min → 30min 递增（上限 30min），退避窗口内
  *   tick 与 `kick()` 均静默跳过，不再反复加载模型；
  * - **日志抑噪**：仅第 1 次与第 3 次失败各 warn 一条，之后连续失败静默；恢复成功时
@@ -55,6 +57,7 @@ export interface EmbeddingBackfill {
 }
 
 const DEFAULT_BATCH = 32;
+const MAX_HELD_BATCHES = 128;
 const DEFAULT_INTERVAL_MS = 5_000;
 /** 连续失败退避阶梯：5s → 30s → 5min → 30min（之后维持 30min）。 */
 const DEFAULT_RETRY_DELAYS_MS = [5_000, 30_000, 5 * 60_000, 30 * 60_000] as const;
@@ -91,8 +94,11 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
   let timer: ReturnType<typeof setInterval> | undefined;
   let consecutiveFailures = 0;
   let nextRetryAt = 0;
-  /** 已确认补齐的连续水位（仅用于减少全表反查；空批时归零重扫缺口）。 */
+  /** 扫描位置不是完成凭据；空批时从回扫下界重查缺口。 */
   let watermark = 0;
+  let rescanAfter = 0;
+  let indexKey: string | undefined;
+  const heldBatches: number[][] = [];
   const controller = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
   let inFlight: Promise<number> | undefined;
@@ -130,6 +136,13 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
     try {
       const marker = readVectorIndexMarker(db);
       if (!marker || marker.degraded || marker.type !== 'float' || !matchesTarget(marker) || !tableExists(db, table)) return 0;
+      const key = JSON.stringify([marker.modelId, marker.dimension, marker.generation]);
+      if (key !== indexKey) {
+        indexKey = key;
+        heldBatches.length = 0;
+        watermark = rescanAfter = 0;
+      }
+      const held = JSON.stringify(heldBatches.flat());
       const missingOther = tableExists(db, VEC_INDEX_COLD_TABLE)
         ? `AND NOT EXISTS (SELECT 1 FROM ${VEC_INDEX_COLD_TABLE} v WHERE v.rowid = a.seq)` : '';
       const selectMissing = db.prepare(
@@ -140,16 +153,17 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
            AND (a.expires_at IS NULL OR a.expires_at > ?)
            AND length(trim(a.content)) > 0
            AND ${learnableAtomSql('a')}
+           AND a.seq NOT IN (SELECT value FROM json_each(?))
            AND NOT EXISTS (SELECT 1 FROM ${table} v WHERE v.rowid = a.seq)
            ${missingOther}
          ORDER BY a.seq ASC LIMIT ?`,
       );
       type Candidate = { seq: number; content: string; scopeKey: ScopeKey };
-      let rows = selectMissing.all(watermark, now(), batch) as Candidate[];
-      if (rows.length === 0 && watermark > 0) {
-        // 水位以上已无缺口：归零并**立即**回扫一次，补齐此前的空向量/临时失败。
-        watermark = 0;
-        rows = selectMissing.all(watermark, now(), batch) as Candidate[];
+      let rows = selectMissing.all(watermark, now(), held, batch) as Candidate[];
+      if (rows.length === 0 && watermark > rescanAfter) {
+        // 水位以上已无缺口：立即回扫一次，补齐此前的空向量/临时失败。
+        watermark = rescanAfter;
+        rows = selectMissing.all(watermark, now(), held, batch) as Candidate[];
       }
       if (rows.length === 0) return 0;
       const scannedThrough = rows[rows.length - 1]!.seq;
@@ -160,12 +174,37 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
         return !policy.restricted(row.content);
       });
       if (!rows.length) { watermark = scannedThrough; return 0; }
-      const vectors = await raceWithSignal(options.embed(rows.map((row) => row.content), 'text', batchSignal), batchSignal);
+      let vectors: Float32Array[] | undefined;
+      let refusal: ReturnType<typeof contentFilterStage>;
+      try {
+        vectors = await raceWithSignal(options.embed(rows.map((row) => row.content), 'text', batchSignal), batchSignal);
+      } catch (error) {
+        if (batchSignal.aborted) return 0;
+        refusal = contentFilterStage(error);
+        if (!refusal) {
+          // Provider errors can echo the request body. Do not forward the raw exception.
+          recordFailure(undefined, '向量回填调用失败');
+          return 0;
+        }
+      }
       if (batchSignal.aborted || !matchesTarget(marker)) return 0;
       const current = readVectorIndexMarker(db);
       if (!current || current.degraded || current.type !== marker.type
           || current.generation !== marker.generation
           || current.modelId !== marker.modelId || current.dimension !== marker.dimension) return 0;
+      if (refusal) {
+        // Keep whole batches, never a numeric range: consent can leave holes in the scan.
+        heldBatches.push(rows.map(row => row.seq));
+        if (heldBatches.length > MAX_HELD_BATCHES) {
+          // Do not cycle evicted batches back into a full scan on a rejecting endpoint.
+          const oldest = heldBatches.shift()!;
+          rescanAfter = Math.max(rescanAfter, oldest.at(-1)!);
+        }
+        watermark = Math.max(rescanAfter, scannedThrough);
+        resetBackoff();
+        warn('模型拒绝向量回填，已暂缓本批', { stage: refusal, batchSize: rows.length });
+        return 0;
+      }
       if (!Array.isArray(vectors) || vectors.length !== rows.length) {
         recordFailure(
           new Error(`embedding 返回数量不匹配：${vectors?.length ?? 0}/${rows.length}`),

@@ -3,7 +3,7 @@ import type {
   LlmTranscribeResult,
 } from '../../contracts.ts';
 import { splitModelUid, type EndpointConfig, type EndpointsFileConfig } from './catalog.ts';
-import { HttpStatusError } from './openai-driver.ts';
+import { HttpStatusError, LlmRequestError, rejectFiltered } from './openai-driver.ts';
 import { endpointSecretValues, redactUpstreamText } from './redaction.ts';
 import { isAbortError, resolveRoleCandidates, sleepWithSignal } from './routing.ts';
 
@@ -146,7 +146,7 @@ export async function callOpenAiTranscribe(params: OpenAiTranscribeParams): Prom
 
   if (!response.ok) {
     const body = await response.text().catch(() => '');
-    throw new HttpStatusError(response.status, body.slice(0, 2048), undefined, secrets);
+    throw new HttpStatusError(response.status, body, undefined, secrets, 2048);
   }
 
   let json: Record<string, unknown>;
@@ -156,6 +156,7 @@ export async function callOpenAiTranscribe(params: OpenAiTranscribeParams): Prom
     throw new Error('ASR 返回了非 JSON 响应');
   }
 
+  rejectFiltered(json);
   const text = typeof json.text === 'string' ? json.text.trim() : '';
   if (!text) throw new Error('ASR 返回空转写');
 
@@ -194,6 +195,7 @@ export async function transcribeWithFallback(options: AsrFallbackOptions): Promi
   );
 
   let lastError: unknown = new AsrNotConfiguredError();
+  let retries = options.retryCount;
   for (const uid of uids) {
     request.signal?.throwIfAborted();
     if (endpointsConfig.overrides?.[uid]?.enabled === false) continue;
@@ -225,11 +227,13 @@ export async function transcribeWithFallback(options: AsrFallbackOptions): Promi
       } catch (error) {
         lastError = error;
         if (request.signal?.aborted || isAbortError(error)) throw error;
+        if (error instanceof LlmRequestError && error.code === 'CONTENT_FILTER') throw error;
         const retryable =
           error instanceof HttpStatusError
             ? error.retryable
             : !(error instanceof AsrTimeoutError) && !(error instanceof AsrProtocolError);
-        if (!retryable || attempt >= options.retryCount) break;
+        if (!retryable || retries <= 0) break;
+        retries--;
         await sleepWithSignal(options.retryBaseDelayMs * Math.pow(2, attempt), request.signal);
       }
     }

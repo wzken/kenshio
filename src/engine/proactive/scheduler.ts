@@ -368,6 +368,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     const care = probe?.token;
     const report = probe?.report ?? await signalsFor(scopeKey, config, at, personaContext);
     if (!report.hasSignal || !report.motive || permission(scopeKey) !== consentRevision) return 0;
+    if (planner.temporary(scopeKey, at, config, personaContext, report.lastHumanAt)?.quiet) return 0;
     const stats = feedbackStats(scopeKey, at);
     const context = contextFor(scopeKey, at, report, stats, rhythm, personaContext);
     if (!evaluateProactiveHardGates(config, context).allow) return 0;
@@ -532,6 +533,11 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
           motive: 'follow_up',
         };
         const hard = evaluateProactiveHardGates(config, context);
+        if (planner.temporary(scopeKey, at, config, personaContext, report.lastHumanAt)?.quiet) {
+          defer(records, at, 'temporary_quiet');
+          deferred += records.length;
+          continue;
+        }
         if (!hard.allow) {
           defer(records, at, hard.rejectedBy ?? 'policy_rejected');
           deferred += records.length;

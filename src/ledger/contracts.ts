@@ -481,6 +481,14 @@ export interface RecentAtomsOptions {
 /** 可选长期提供者：宿主不缓存其权限或提示内容；撤销后回落到纯会话。 */
 export interface LongTermMemoryService {
   readonly mode: 'full' | 'readonly' | 'off';
+  /** 单条入站登记或按已登记 ID 复查同群近期原话及其已送达回复。不提供时不得学习。 */
+  personaLearningWindow?(scopeKey: string, source: { adapterId: string; messageId: string; authorId: string } | { atomIds: readonly string[] }): {
+    personaId: string;
+    revision: number;
+    lines: readonly (Pick<AtomRecord, 'seq' | 'id' | 'content' | 'createdAt'> & {
+      authorId: string | null; impulseId: string; threadId: string | null;
+    })[];
+  } | undefined;
   /** 仅完整模式持有。会话账本的写权限每次调用都重新解析。 */
   readonly writer?: Pick<CognitiveLedger, 'appendClaim' | 'link' | 'supersede'> & {
     upsertBlock: CoreBlockStore['upsert'];
@@ -571,7 +579,9 @@ export interface WorkingMemoryInput {
   observeLimit?: number;
   /** Segment 2 字符预算（含标题/格式），默认私聊 8000、群聊 6000。 */
   recentCharBudget?: number;
-  /** 仅在当前群的已授权近期窗内收窄。消息号不是授权，也不据此扩大检索。 */
+  /** Sender-local short-term history exclusion; never widens PrivacyWall. */
+  boundary?: { floorSeq: number; excludedSeqs: readonly number[] };
+  /** 仅在原生话题或当前群的已授权近期窗内收窄。消息号不是授权，也不据此扩大检索。 */
   recentFocus?: {
     threadId?: string;
     requester?: string;
@@ -652,7 +662,7 @@ export interface RecallQuery {
   limit?: number;
   charBudget?: number;
   /** 自动回忆排除当前批次原话并对弱匹配弃权。 */
-  automatic?: { inboundAtomIds: readonly string[] };
+  automatic?: { inboundAtomIds: readonly string[]; boundary?: WorkingMemoryInput['boundary']; nativeThread?: string | null };
   /** 每路初始候选数（默认 30）。 */
   candidateLimit?: number;
 }
@@ -772,7 +782,7 @@ export interface DistillResult {
   /** 指数退避后的下一次允许时间（ms）。 */
   retryAt?: number;
   processed: number;
-  /** 只在输出合法且写库成功后才推进。 */
+  /** 只在处理成功或拒绝批次已持久搁置后推进。 */
   cursor?: number;
   claims: number;
   relations: number;

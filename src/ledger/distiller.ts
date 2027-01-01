@@ -19,12 +19,13 @@ import { buildFtsQuery } from './indexes.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { writeUntrustedClaim } from './review-resolution.ts';
 import { learnableAtomSql } from './learning-policy.ts';
+import { availableLearningClaimSql, contentFilterStage, holdLearningBatch, outsideLearningHoldSql } from './learning-holds.ts';
 import { memoryConsentRevision, memoryConsentSnapshot } from './memory-consent.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { memoryMeta, sourceTrustRank } from './source-trust.ts';
 import { OPEN_LOOP_STATUS, openLoopExpiry, resolveOpenLoop } from './open-loops.ts';
 import { evidencePeriod, memoryDate } from './memory-time.ts';
-import { claimTimeHint, classifyTemporalClaim, hasPresentMarker, reservedPortrait, type ClaimTime } from './temporal-claim.ts';
+import { claimTimeHint, classifyTemporalClaim, fictionalOrConditional, hasPresentMarker, reservedPortrait, type ClaimTime } from './temporal-claim.ts';
 import { enqueueOpenLoopFollowup } from './open-loop-followup.ts';
 import { PARTITION_KEY_SQL, pruneEpisodes, scopeVisibility, type DistilledUtterancePruneOptions } from './episode-pruning.ts';
 import { raceWithSignal } from '../engine/timeout.ts';
@@ -35,7 +36,7 @@ import { socialJoke } from './social-history.ts';
 /**
  * 单一云端 Distiller：
  * - UTC 日预算持久化（distill_budget），耗尽后 fail-closed；
- * - 游标持久化（distill_cursor），只有 JSON 合法且写库成功才推进；
+ * - 游标持久化（distill_cursor），写入成功、本地排除或内容拒绝已持久搁置才推进；
  * - 非法 JSON / 结构错误写 distill_backoff 指数退避；
  * - 一次产出 Claim + RELATES + SUPERSEDES（DERIVED_FROM）。
  */
@@ -69,6 +70,7 @@ const DISTILL_SYSTEM_PROMPT = [
   '输入每行都带有消息时间（YYYY-MM-DD）与 [用户] / [Bot] 角色标注；[Bot] 是机器人自身的发言。',
   '群聊中 [uid:… 昵称:…] 来自入站说话人。个人事实的 subjectKey 使用 user:<uid>:<facet>，其他成员的转述不可归为本人直述。',
   '硬性规则：绝不从 [Bot] 自身的主动搭话、客套回复或自问自答中提取用户事实、偏好、身份或约定。',
+  '不提取假设、虚构、人设和角色扮演。想买、准备买只是意向，不是已买；昨天买了是过去事件，不代表现在仍持有。',
   '硬性规则：遇到“昨天/明天/上周/下周”等相对时间，必须按该条消息的时间锚定成 YYYY-MM-DD 绝对日期后再写入事实。',
   '每条 claim 必须包含 content、subjectKey、category、confidence（0 到 1）；没有高价值信息时 claims 必须返回空数组 []。',
   '已有事实列表仅用于关联、更替或避免重复，不是新事实的证据。sourceSeqs 只能引用本次输入的消息编号。',
@@ -85,6 +87,7 @@ const NOISE_UTTERANCE_RE = /^(?:1|你好(?:呀|啊)?|您好|hi|hello|在吗|测�
 const ENTITY_OR_CONVENTION_RE = /\d{2,}|\d+(?:号|点|天|周|月|年|人|次|版|区|群|键)|[a-z]{2,}\d+|\d+[a-z]{2,}|[@#][^\s]+/iu;
 
 const DISTILL_SOURCE_COLUMNS = 'a.seq, a.id, a.content, a.scope_key, a.visibility, a.author_id, a.author_name, a.created_at, a.meta';
+const PENDING = `CASE WHEN json_valid(a.meta) THEN json_extract(a.meta, '$.modelUse') = 'pending' END`;
 
 interface DistillPartition {
   scopeKey: ScopeKey;
@@ -104,6 +107,7 @@ interface UtteranceRow {
 }
 
 interface ExistingClaim {
+  seq: number;
   id: string;
   content: string;
   subject_key: string;
@@ -177,7 +181,12 @@ function trustForDraft(visibility: Visibility, subjectKey: string, rows: readonl
   const provenance = rows.map((row) => memoryMeta(row.meta));
   if (provenance.some((meta) => meta.origin === 'external_tool' || meta.sourceTrust === 'external_tool')) return 'external_tool';
   if (rows.length === 0 || rows.some((row, index) => !row.author_id || provenance[index]?.origin !== 'inbound')) return 'model_or_third_party';
-  if (visibility === 'private') return 'inbound_private';
+  if (visibility === 'private') {
+    // Private session targets (notably WebChat) need not be the sender's uid.
+    return rows.every(row => row.author_id === rows[0]!.author_id
+      && (!/^user:[^:]+:/u.test(subjectKey) || subjectKey.startsWith(`user:${row.author_id}:`)))
+      ? 'inbound_private' : 'model_or_third_party';
+  }
   if (visibility === 'group_shared' && rows.every((row) => subjectKey.startsWith(`user:${row.author_id}:`))) return 'inbound_group';
   return 'model_or_third_party';
 }
@@ -314,6 +323,8 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
   const backoffBase = Math.max(1, Math.floor(options.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS));
   const inFlightScopes = new Set<string>();
   const privacy = createPrivacyWall(db);
+  const available = outsideLearningHoldSql(db);
+  const availableClaim = availableLearningClaimSql(db, 'distill-context');
 
   function pendingPartitions(limit: number): DistillPartition[] {
     options.signal?.throwIfAborted();
@@ -322,8 +333,9 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
        LEFT JOIN distill_cursor dc ON dc.scope_key = (${PARTITION_KEY_SQL})
        LEFT JOIN distill_backoff b ON b.scope_key = (${PARTITION_KEY_SQL})
        WHERE a.kind = 'utterance' AND a.is_active = 1 AND a.seq > COALESCE(dc.last_seq, 0)
-         AND ${learnableAtomSql('a')} AND (b.next_at IS NULL OR b.next_at <= ?)
+         AND ((${PENDING}) OR (${learnableAtomSql('a')} AND ${available})) AND (b.next_at IS NULL OR b.next_at <= ?)
        GROUP BY a.scope_key, a.persona_id, a.visibility
+       HAVING MIN(a.seq) IS NOT MIN(a.seq) FILTER (WHERE ${PENDING})
        ORDER BY MIN(a.seq) ASC`,
     ).iterate(nowFn());
     const partitions: DistillPartition[] = [];
@@ -420,9 +432,9 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
     const clause = privacy.clause({ scopeKey, network: scope.network, chatType: scope.chatType }, 'a',
       personaId === null ? undefined : { personaContext: { personaId, memoryMode: 'persona' } });
     return db.prepare(
-      `SELECT a.id, substr(a.content, 1, ?) AS content, a.subject_key, a.expires_at, a.meta
+      `SELECT a.seq, a.id, substr(a.content, 1, ?) AS content, a.subject_key, a.expires_at, a.meta
        FROM fts_atoms JOIN atoms a ON a.seq = fts_atoms.rowid
-        WHERE fts_atoms MATCH ? AND ${clause.sql} AND ${learnableAtomSql('a')}
+        WHERE fts_atoms MATCH ? AND ${clause.sql} AND ${learnableAtomSql('a')} AND ${availableClaim}
          AND a.kind = 'claim' AND a.is_active = 1 AND (a.expires_at IS NULL OR a.expires_at > ?)
          AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ?
           AND ${eligibleReviewEvidenceSql('a')}
@@ -437,9 +449,9 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
   function openLoops(scopeKey: ScopeKey, visibility: Visibility, personaId: string | null, authors: readonly string[]): ExistingClaim[] {
     if (authors.length === 0) return [];
     return db.prepare<unknown[], ExistingClaim>(
-      `SELECT a.id, substr(a.content, 1, ?) AS content, a.subject_key, a.expires_at
+      `SELECT a.seq, a.id, substr(a.content, 1, ?) AS content, a.subject_key, a.expires_at
        FROM atoms a WHERE a.kind = 'claim' AND a.is_active = 1
-         AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ? AND ${OPEN_LOOP_STATUS} = 'open' AND ${learnableAtomSql('a')}
+         AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ? AND ${OPEN_LOOP_STATUS} = 'open' AND ${learnableAtomSql('a')} AND ${availableClaim}
           AND ${eligibleReviewEvidenceSql('a')}
          AND EXISTS (SELECT 1 FROM links l JOIN atoms u ON u.id = l.dst_id
            WHERE l.src_id = a.id AND l.relation = 'DERIVED_FROM' AND u.kind = 'utterance'
@@ -552,14 +564,19 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
       const consent = memoryConsentSnapshot(db, scopeKey);
       const wall = privacy.clause({ scopeKey, network: scopeKey.split(':')[0]!, chatType: visibility === 'private' ? 'private' : 'group' }, 'a',
         personaId === null ? undefined : { personaContext: { personaId, memoryMode: 'persona' } });
+      // pending 既不是模型输入，也不是可永久略过的行。只取本分区首条待定原话之前的前缀。
+      const firstPending = db.prepare<unknown[], number>(`SELECT a.seq FROM atoms a WHERE a.scope_key = ?
+        AND a.visibility = ? AND a.persona_id IS ? AND a.is_active = 1 AND a.kind = 'utterance'
+        AND a.seq > ? AND ${PENDING} ORDER BY a.seq LIMIT 1`).pluck().get(scopeKey, visibility, personaId, cursor);
       const pending = db
         .prepare(
           `SELECT ${DISTILL_SOURCE_COLUMNS}, ${eligibleReviewEvidenceSql('a')} AS eligible FROM atoms a
            WHERE a.kind = 'utterance' AND a.is_active = 1
-             AND ${learnableAtomSql('a')} AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ? AND a.seq > ? AND ${wall.sql}
+             AND ${learnableAtomSql('a')} AND ${available} AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ?
+             AND a.seq > ? AND a.seq < ? AND ${wall.sql}
            ORDER BY a.seq ASC LIMIT ?`,
         )
-        .all(scopeKey, visibility, personaId, cursor, ...wall.params, batchSize) as Array<UtteranceRow & { eligible: number }>;
+        .all(scopeKey, visibility, personaId, cursor, firstPending ?? Number.MAX_SAFE_INTEGER, ...wall.params, batchSize) as Array<UtteranceRow & { eligible: number }>;
       options.progress?.('scanned', pending.length);
       if (pending.length === 0) {
         return { ok: true, skipped: 'empty', ...base };
@@ -567,9 +584,10 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
       const lastSeq = pending[pending.length - 1]!.seq;
       const findSource = db.prepare<unknown[], UtteranceRow>(`SELECT ${DISTILL_SOURCE_COLUMNS} FROM atoms a WHERE a.seq = ?
         AND a.kind = 'utterance' AND a.is_active = 1 AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ?
-        AND ${learnableAtomSql('a')} AND ${eligibleReviewEvidenceSql('a')} AND ${wall.sql}`);
+        AND ${learnableAtomSql('a')} AND ${available} AND ${eligibleReviewEvidenceSql('a')} AND ${wall.sql}`);
       const sourceAt = (seq: number) => findSource.get(seq, scopeKey, visibility, personaId, ...wall.params);
       const meaningful = pending.flatMap(({ eligible, ...row }) => eligible && !consent.restricted(row.content) && !isLowValueUtterance(row.content)
+        && !fictionalOrConditional(row.content, memoryMeta(row.meta))
         && !(visibility === 'group_shared' && socialJoke(row.content))
         && !(row.author_id && memoryMeta(row.meta).origin === 'inbound' && explicitState(row.content)) ? [row] : []);
       if (meaningful.length === 0) {
@@ -621,7 +639,8 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
               '已有相关活跃事实：',
               ...candidates.map(({ id, content, subject_key, expires_at, meta }) => JSON.stringify({ id, subjectKey: subject_key, content,
                 expiresAt: expires_at, ...classifyTemporalClaim(content, memoryMeta(meta ?? '{}')) })),
-            ] : []), ...(loops.length > 0 ? ['待结案承诺（包括逾期项）：', ...loops.map((row) => JSON.stringify(row))] : [])].join('\n'),
+            ] : []), ...(loops.length > 0 ? ['待结案承诺（包括逾期项）：', ...loops.map(({ id, content, subject_key, expires_at }) =>
+              JSON.stringify({ id, content, subject_key, expires_at }))] : [])].join('\n'),
           },
         ],
         ...(options.model ? { model: options.model } : {}),
@@ -638,7 +657,24 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
         usage = response.usage;
       } catch (err) {
         options.signal?.throwIfAborted();
-        const error = err instanceof Error ? err.message : String(err);
+        const stage = contentFilterStage(err);
+        if (stage) {
+          try {
+            db.transaction(() => {
+              if (readCursor(partitionKey) !== cursor) throw new Error('Distill cursor changed');
+              // Optional history can recur across unrelated batches, especially an author's open loops.
+              // A generation-only refusal gives no reason to pause that history.
+              const sources = stage === 'output' ? meaningful : [...meaningful, ...candidates, ...loops];
+              holdLearningBatch(db, 'distill', stage, scopeKey, personaId, sources, nowFn());
+              writeCursor(partitionKey, lastSeq, nowFn());
+              db.prepare('DELETE FROM distill_backoff WHERE scope_key = ?').run(partitionKey);
+            }).immediate();
+            return { ...base, ok: false, error: '模型拒绝了本批整理，已搁置', cursor: lastSeq, processed: pending.length };
+          } catch {
+            options.signal?.throwIfAborted();
+          }
+        }
+        const error = stage ? '无法保存整理搁置记录' : err instanceof Error ? err.message : String(err);
         const backoffState = recordBackoff(partitionKey, now, error);
         return {
           ok: false,
@@ -670,6 +706,7 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
         const applied = db.transaction(() => {
           options.signal?.throwIfAborted();
           const writeNow = nowFn();
+          if (readCursor(partitionKey) !== cursor) throw new Error('Distill cursor changed');
           if (memoryConsentRevision(db, scopeKey) !== consent.revision) throw new Error('distill consent changed during generation');
           const freshSources = meaningful.map(({ seq }) => sourceAt(seq));
           const freshCandidates = existingClaims(scopeKey, visibility, personaId, meaningful, writeNow).filter(admissible);
@@ -684,6 +721,10 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
           let supersedes = 0;
           for (const draft of output.claims) {
             const evidenceRows = meaningful.filter((row) => draft.sourceSeqs?.includes(row.seq));
+            // Bot lines can orient a conversation but cannot serve as user testimony.
+            if ((draft.sourceSeqs?.length && !evidenceRows.length) || fictionalOrConditional(draft.content)
+              || evidenceRows.some(row => !row.author_id || memoryMeta(row.meta).origin === 'synthetic')
+              || (!evidenceRows.length && !inboundAuthors(meaningful).length)) continue;
             const dates = new Set(evidenceRows.map((row) => memoryDate(row.created_at, timezone)));
             const content = dates.size === 1 ? resolveRelativeDates(draft.content, [...dates][0]!) : draft.content;
             if (content.match(RELATIVE_DATE_RE)) continue;
@@ -708,12 +749,12 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
             const hint = classifyTemporalClaim(draft.content, { temporal: draft.temporal });
             const origins = spoken.map(row => classifyTemporalClaim(row.content, memoryMeta(row.meta)));
             const plan = draft.dueAt !== undefined || hint.temporal === 'plan' || origins.some(o => o.temporal === 'plan')
-              || (period && period.validFrom > Math.max(...spoken.map(row => row.created_at)));
+              || periods.some((p, i) => p && p.validFrom > spoken[i]!.created_at);
             // A dated transition need not be the end of the state it establishes.
             // Require explicit present evidence, not just a model-supplied current hint.
             const ended = period && period.validUntil < Math.min(...spoken.map(row => row.created_at));
             const past = hint.temporal === 'past' || origins.some(o => o.temporal === 'past')
-              || (ended && !spoken.some(row => hasPresentMarker(row.content)));
+              || periods.some((p, i) => p && p.validUntil < spoken[i]!.created_at && !hasPresentMarker(spoken[i]!.content));
             const temporal = plan ? 'plan' : past ? 'past' : 'current';
             if (loopId && temporal === 'plan') continue;
             const trust = trustForDraft(visibility, claim.subjectKey, evidenceRows);

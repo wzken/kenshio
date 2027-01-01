@@ -1,5 +1,6 @@
 import { pluginLogger, type Context } from '../contracts.ts';
 import { createActorScheduler } from '../engine/actor.ts';
+import { installConversationBoundary } from '../engine/conversation-boundary.ts';
 import { createEffectDispatcher } from '../engine/effects.ts';
 import { createExplicitStateGraph } from '../engine/graph.ts';
 import { createIngress } from '../engine/ingress.ts';
@@ -22,6 +23,7 @@ export interface TurnRuntimeConfig {
 export function apply(ctx: Context, options: TurnRuntimeConfig = {}): void {
   const { platform, media, pipeline, governance, llm, cognitive } = ctx;
   const db = ctx.storage.db;
+  installConversationBoundary(ctx);
   const getConfig = () => pipeline.getConfig?.() ?? DEFAULT_PIPELINE_RUNTIME_CONFIG;
   const graph = createExplicitStateGraph();
   const actor = createActorScheduler({ debounceMs: () => getConfig().debounceMs });

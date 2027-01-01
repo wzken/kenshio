@@ -268,7 +268,7 @@ describe('P5.3 maintenance signed atomic restore', () => {
     const bots = path.join(dataDir, 'bot-instances.json');
     fs.writeFileSync(bots, '{"botToken":"first"}');
     fs.writeFileSync(path.join(dataDir, 'old.json'), '{}');
-    maintenance.apply(ctx, { maxBackupKeep: 1 });
+    maintenance.apply(ctx, { maxBackupKeep: 2 });
     const backup = routes.get('POST /backup')!;
     const { backup: base } = await backup({ body: {} }, {}) as { backup: { file: string; sha256: string } };
     const basePath = path.join(dataDir, 'plugin-data/ext-maintenance/backups/2.4.0', base.file);
@@ -297,9 +297,11 @@ describe('P5.3 maintenance signed atomic restore', () => {
     expect(result.diff.totals.changed).toBe(1);
     expect(JSON.stringify(result.diff)).not.toContain('botToken');
     expect(fs.readFileSync(path.join(result.stagingDir, 'bot-instances.json'), 'utf8')).toContain('second');
-    await backup({ body: { redact: true } }, {});
-    expect(parseTar(fs.readFileSync(basePath)).get('bot-instances.json')!.toString()).not.toContain('third');
-    const redacted = check(fs.readFileSync(basePath));
+    const redaction = await backup({ body: { redact: true } }, {}) as { backup: { file: string } };
+    const redactedBytes = fs.readFileSync(path.join(path.dirname(basePath), redaction.backup.file));
+    expect(fs.readFileSync(basePath)).toEqual(original);
+    expect(parseTar(redactedBytes).get('bot-instances.json')!.toString()).not.toContain('third');
+    const redacted = check(redactedBytes);
     expect(() => maintenance.applyRestore({ dataDir, stagingDir: redacted.stagingDir, scope: 'all' })).toThrow(/脱敏/);
     expect(fs.readFileSync(bots, 'utf8')).toContain('third');
   });

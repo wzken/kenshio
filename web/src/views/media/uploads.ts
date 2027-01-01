@@ -1,5 +1,6 @@
 import type { MediaUploadOptions, MediaUploadResult } from '../../lib/studio-api.ts';
 import { friendlyError, isApiStatus } from '../../lib/ui-errors.ts';
+import type { ApiError } from '../../lib/utils.ts';
 
 export interface UploadItem {
   file: File;
@@ -53,7 +54,9 @@ export async function processUploads(
     } catch (error) {
       if (!current()) break;
       const denied = isApiStatus(error, 401) || isApiStatus(error, 403);
-      update(index, { file, state: 'failed', message: friendlyError(error) });
+      const sharedCopy = isApiStatus(error, 409) && (error as ApiError).data?.code === 'MEDIA_SHARED_COPY';
+      update(index, { file, state: 'failed', message: sharedCopy
+        ? '公共库已有群共享副本。请先撤回共享，再作为独立公共素材上传。' : friendlyError(error) });
       if (denied) {
         publish({ ...queue, items: items.map(item => item.state === 'waiting'
           ? { ...item, state: 'failed', message: '上传权限不足，未发送' } : item) });

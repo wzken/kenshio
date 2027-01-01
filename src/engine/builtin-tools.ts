@@ -19,7 +19,7 @@ import { memoryConsentSnapshot } from '../ledger/memory-consent.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
 import { SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { writeUntrustedClaim } from '../ledger/review-resolution.ts';
-import { turnPersonaContexts } from './persona-resolve.ts';
+import { turnInputIds, turnPersonaContexts } from './persona-resolve.ts';
 import { scopeKeyOf, viewerOf as viewerOfEvent } from './scope.ts';
 
 /** Tool provenance is set by the reason loop for the event that received the output. */
@@ -212,6 +212,7 @@ interface InboundFileReader {
   readInboundFile(input: {
     assetId: string;
     viewer: ReturnType<typeof viewerOf>;
+    currentInputs?: readonly string[];
   }): Promise<{ asset: MediaAsset; data: Uint8Array } | undefined>;
 }
 
@@ -248,6 +249,12 @@ const memeCooldown = new Map<string, number>();
 const memeHistory = new Map<string, string[]>();
 /** One candidate per turn. The permission is never serialized into tool output or a prompt. */
 const turnMemes = new WeakMap<UnifiedMessageEvent, { vault: MediaVault; image: string; permitted: () => boolean }>();
+
+/** Only project the kind, never the path or the mood text supplied to the tool. */
+export function isTurnMeme(event: UnifiedMessageEvent, images: readonly string[]) {
+  const selected = turnMemes.get(event);
+  return !!selected && images.includes(selected.image);
+}
 
 /** Recheck the original venue, not any readable asset with the same content hash.
  * The second check runs immediately before committing, after asynchronous reply hooks. */
@@ -502,7 +509,7 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
           if (!reader) return { ok: false, reason: '缺少媒体库能力' };
           const assetId = str(args, 'assetId');
           if (!assetId) return { ok: false, reason: '缺少 assetId' };
-          const file = await reader.readInboundFile({ assetId, viewer });
+          const file = await reader.readInboundFile({ assetId, viewer, currentInputs: turnInputIds.get(event) });
           if (!file) return { ok: false, reason: '文件不存在或当前会话无权读取' };
           const limitRaw = typeof args.maxChars === 'number' ? args.maxChars : 8000;
           const limit = Math.max(200, Math.min(20_000, Math.floor(limitRaw)));

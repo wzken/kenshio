@@ -16,6 +16,7 @@ import {
   type RoleRouteConfig,
 } from './catalog.ts';
 import { callGeminiChat } from './gemini-driver.ts';
+import type { CandidateHealth } from './health.ts';
 import { callOllamaChat } from './ollama-driver.ts';
 import {
   callOpenAiChat,
@@ -146,7 +147,6 @@ export function classifyLlmError(
       retryAfterMs !== undefined && retryAfterMs > MAX_RETRY_DELAY_MS ? 'fallback' : 'retry';
   } else if (
     code === LLM_ERROR_CODES.QUOTA ||
-    code === LLM_ERROR_CODES.CONTENT_FILTER ||
     code === LLM_ERROR_CODES.AUTH ||
     code === LLM_ERROR_CODES.MALFORMED_RESPONSE ||
     code === LLM_ERROR_CODES.CONTEXT_OVERFLOW
@@ -252,13 +252,16 @@ export function applyQuirkPatch(entry: ModelCatalogEntry, patch: QuirkPatch): bo
   return changed;
 }
 
+export interface RetryBudget { retries: number; heals: number }
+
 export interface CandidateExecContext {
   uid: string;
   req: ChatRequest;
   roleConfig?: RoleRouteConfig;
   responseFormatJson?: boolean;
   streamState: { emittedDelta: boolean };
-  retryCount: number;
+  budget: RetryBudget;
+  health: CandidateHealth;
   retryBaseDelayMs: number;
   maxImageEdge: number;
   maxImageBytes: number;
@@ -274,7 +277,9 @@ export interface CandidateExecContext {
   };
   persistCatalog: (entries: ModelCatalogEntry[]) => void;
   onUsage: (usage: LlmUsage) => void;
-  onAttempt?: (attempt: Pick<LlmUsage, 'modelUid' | 'sessionId' | 'callerId' | 'botId' | 'latencyMs' | 'ttftMs'> & { success: boolean }) => void;
+  onAttempt?: (attempt: Pick<LlmUsage, 'modelUid' | 'sessionId' | 'callerId' | 'botId' | 'latencyMs' | 'ttftMs'> & {
+    success: boolean; code?: LlmErrorCode; filterStage?: 'input' | 'output' | 'unknown';
+  }) => void;
 }
 
 export async function executeCandidateWithHealing(ctx: CandidateExecContext): Promise<ChatResult> {
@@ -292,7 +297,7 @@ export async function executeCandidateWithHealing(ctx: CandidateExecContext): Pr
     throw new Error(`Protocol "${endpoint.protocol}" does not support chat`);
   }
 
-  let healSteps = 0;
+  const limited = ctx.health.limited;
 
   while (true) {
     const { entry, override, capabilities, quirks } = ctx.getEffectiveMeta(uid);
@@ -319,8 +324,6 @@ export async function executeCandidateWithHealing(ctx: CandidateExecContext): Pr
       imageResizer: ctx.imageResizer,
     });
 
-    let lastErr: unknown;
-    let healedThisAttempt = false;
     let firstDeltaAt: number | undefined;
     let attemptStartedAt = Date.now();
     const originalOnDelta = req.onDelta;
@@ -331,12 +334,13 @@ export async function executeCandidateWithHealing(ctx: CandidateExecContext): Pr
         }
       : undefined;
 
-    for (let attempt = 0; attempt <= ctx.retryCount; attempt++) {
+    for (let attempt = 0; ; attempt++) {
       firstDeltaAt = undefined;
-      attemptStartedAt = Date.now();
-      const report = (success: boolean) => {
+      let started = false;
+      const report = (success: boolean, code?: LlmErrorCode, filterStage?: 'input' | 'output' | 'unknown') => {
         try {
           ctx.onAttempt?.({ modelUid: uid, sessionId: req.sessionId, callerId: resolveCallerId(req),
+            ...(code ? { code } : {}), ...(code === 'CONTENT_FILTER' ? { filterStage: filterStage ?? 'unknown' } : {}),
             ...(req.botId ? { botId: req.botId } : {}), success, latencyMs: Math.max(0, Date.now() - attemptStartedAt),
             ...(firstDeltaAt !== undefined ? { ttftMs: Math.max(0, firstDeltaAt - attemptStartedAt) } : {}) });
         } catch { /* Metrics must not change delivery or trigger a retry. */ }
@@ -360,7 +364,13 @@ export async function executeCandidateWithHealing(ctx: CandidateExecContext): Pr
           ...(onDelta ? { onDelta } : {}),
           signal: req.signal,
           fetchImpl: ctx.fetchImpl,
+          beforeFetch: () => {
+            req.attemptBudget?.take();
+            attemptStartedAt = Date.now();
+            started = true;
+          },
         });
+        req.signal?.throwIfAborted();
         // 流式 "HTTP 200 + 全流零有效帧" 不是成功：调用方否则会拿到空回答，
         // 既不重试也不 fallback，用户只看到沉默。未发出 delta，因此可安全重试/降级。
         if (!result.text && !result.reasoning && (result.toolCalls?.length ?? 0) === 0) {
@@ -370,6 +380,7 @@ export async function executeCandidateWithHealing(ctx: CandidateExecContext): Pr
             streamState.emittedDelta,
           );
         }
+        ctx.health.record();
         report(true);
         if (!result.usage) return result;
         const usage: LlmUsage = {
@@ -383,26 +394,32 @@ export async function executeCandidateWithHealing(ctx: CandidateExecContext): Pr
         try { ctx.onUsage(usage); } catch { /* Never retry a successful paid call on a telemetry error. */ }
         return { ...result, usage };
       } catch (err) {
-        report(false);
-        lastErr = err;
+        if (!started) throw err;
         const classification = classifyLlmError(err, {
           emittedDelta: streamState.emittedDelta,
           signal: req.signal,
         });
+        const timedOut = req.signal?.aborted && req.signal.reason instanceof TimeoutReason && req.signal.reason.code === 'LLM_CALL';
+        report(false, timedOut ? 'TIMEOUT' : req.signal?.aborted ? 'ABORTED' : classification.code,
+          err instanceof LlmRequestError ? err.filterStage : undefined);
+        if (timedOut) ctx.health.record('TIMEOUT');
+        if (req.signal?.aborted && err instanceof LlmRequestError && err.sawEffectiveFrame) throw err;
+        req.signal?.throwIfAborted();
+        ctx.health.record(classification.code, classification.retryAfterMs);
+        if (limited || classification.sawEffectiveFrame) throw err;
 
         if (
           classification.code === LLM_ERROR_CODES.INVALID_REQUEST &&
           err instanceof HttpStatusError &&
           err.status === 400 &&
-          healSteps < MAX_L3_QUIRK_HEAL_STEPS
+          ctx.budget.heals < MAX_L3_QUIRK_HEAL_STEPS
         ) {
           const patch = detectQuirkFrom400(err.body);
           if (patch && applyQuirkPatch(entry, patch)) {
-            healSteps++;
+            ctx.budget.heals++;
             // 只把本条被修复的目录条目交给持久化层合并写盘：整表快照会覆盖
             // WebUI 模型接口刚写入的 manual/探测/删除结果（见 LlmRouterService.persistCatalog）。
             ctx.persistCatalog([entry]);
-            healedThisAttempt = true;
             break;
           }
           throw err;
@@ -411,14 +428,13 @@ export async function executeCandidateWithHealing(ctx: CandidateExecContext): Pr
         if (classification.disposition === 'stop' || classification.disposition === 'fallback') {
           throw err;
         }
-        if (attempt >= ctx.retryCount) throw err;
+        if (ctx.budget.retries <= 0) throw err;
+        ctx.budget.retries--;
         await sleepWithSignal(
           computeRetryDelayMs(attempt, ctx.retryBaseDelayMs, classification.retryAfterMs),
           req.signal,
         );
       }
     }
-
-    if (!healedThisAttempt) throw lastErr;
   }
 }

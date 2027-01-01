@@ -1,14 +1,13 @@
 import { compactMediaForStorage, decodeUploads, decodeTranscribeAudio, decodeFiles, decodeQuoted } from './uploads.ts';
-import { readPage, searchHistory, published, appendLine, branchSnapshot, verifyHistory, type ChatMsg, type ChatTelemetry } from './history.ts';
-import { definePlugin } from '#kenshio/sdk';
+import { bindVersions, cleanVersions, deliveredPaths, projectAttachments, readVersion } from './deliveries.ts';
+import { readPage, searchHistory, published, appendLine, branchSnapshot, verifyHistory, validRequestId, type HistoryIndex, type ChatMsg, type ChatTelemetry } from './history.ts';
+import { containsLinkCode, definePlugin } from '#kenshio/sdk';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   Context,
   isToolSpillPath,
-  resolveToolSpill,
-  workspaceDirOf,
   type AdapterCapabilities,
   type DeliveryTarget,
   type Deliverable,
@@ -189,23 +188,6 @@ function isSessionMeta(value: unknown): value is SessionMeta {
 
 const MAX_SSE_PER_SESSION = 5;
 const TRANSCRIBE_TIMEOUT_MS = 60_000;
-/** Project only assistant attachments already sent to WebChat. Never walk a
- * directory, include user uploads, follow remote URLs, or return host paths. */
-function deliveredPaths(root: string, message: ChatMsg): Set<string> {
-  const paths = new Set<string>();
-  if (message.role !== 'assistant' || message.snapshot) return paths;
-  for (const raw of [...(message.deliverables ?? []).map(d => d.path), ...(message.files ?? []).map(f => f.file)]) {
-    if (typeof raw !== 'string' || !raw || /[\u0000-\u001f\u007f]/.test(raw) || raw.includes('://')) continue;
-    const relative = path.relative(root, path.resolve(root, raw)).split(path.sep).join('/');
-    if (!relative || relative.length > 200 || path.isAbsolute(relative) || relative.includes('\\')
-      || relative.split('/').some(part => part.startsWith('.'))) continue;
-    paths.add(relative);
-  }
-  return paths;
-}
-
-/** 工作区文件下载上限：与工作区配额同量级，避免一次下载把控制台内存打满。 */
-const MAX_DOWNLOAD_BYTES = 32 * 1024 * 1024;
 const DOWNLOAD_MIME: Record<string, string> = {
   '.md': 'text/markdown; charset=utf-8',
   '.txt': 'text/plain; charset=utf-8',
@@ -265,7 +247,8 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const activeTurnStates = new Map<string, WebChatActiveTurn>();
   let disposed = false;
   const sessionIndex = new Map<string, SessionMeta>();
-  const verified = new WeakMap<SessionMeta, fs.Stats>();
+  const indexed = new WeakSet<SessionMeta>();
+  const verified = new WeakMap<SessionMeta, HistoryIndex>();
   const turns = new WeakMap<NonNullable<UnifiedMessageEvent['onProgress']>, WebChatTurn>();
   let metaTimer: ReturnType<typeof setTimeout> | undefined;
   let metaDirty = false;
@@ -280,11 +263,11 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 
   /** 历史会话也按当前展示策略过滤，避免关闭思考展示后旧记录继续泄露。 */
   const visibleMessages = (messages: readonly ChatMsg[]): ChatMsg[] => {
-    if (pipelineConfig()?.displayReasoningText === true) return [...messages];
+    const reasoning = pipelineConfig()?.displayReasoningText === true;
     return messages.map((message) => {
-      if (!message.reasoning) return message;
       const visible = { ...message };
-      delete visible.reasoning;
+      delete visible.requestHash;
+      if (!reasoning) delete visible.reasoning;
       return visible;
     });
   };
@@ -308,6 +291,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       }))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     writeJsonAtomic(storePath, meta);
+    for (const session of sessionIndex.values()) indexed.add(session);
     metaDirty = false;
   };
 
@@ -330,6 +314,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     for (const meta of sessions) {
       if (!isSessionMeta(meta) || sessionIndex.has(meta.id)) throw new Error('网页聊天会话元数据格式无效或重复');
       sessionIndex.set(meta.id, meta);
+      indexed.add(meta);
     }
   }
 
@@ -377,12 +362,27 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const appendMessage = (sessionId: string, chatType: 'private' | 'group', message: ChatMsg): void => {
     fs.mkdirSync(messageDir, { recursive: true });
     const meta = sessionIndex.get(sessionId);
-    const stat = appendLine(messageFile(sessionId), compactMediaForStorage(message), meta ? verified.get(meta) : 'new');
-    message.cursor = stat.size - 1;
+    if (message.requestId && meta && !indexed.has(meta)) {
+      if (metaTimer) clearTimeout(metaTimer);
+      try { saveMeta(); } catch (err) { scheduleMeta(); throw err; }
+    }
+    const index = appendLine(messageFile(sessionId), compactMediaForStorage(message), meta ? verified.get(meta) : 'new');
+    message.cursor = index.stat.size - 1;
     const session = meta ?? { id: sessionId, chatType, title: sessionId, updatedAt: message.ts };
     if (meta) meta.updatedAt = message.ts;
     else sessionIndex.set(sessionId, session);
-    verified.set(session, stat);
+    verified.set(session, index);
+    // 首次按编号发送需在调度前发布索引，否则重启后无法对账。
+    if (message.requestId && !meta) {
+      if (metaTimer) clearTimeout(metaTimer);
+      try { saveMeta(); } catch (err) {
+        sessionIndex.delete(sessionId);
+        scheduleMeta();
+        fs.rmSync(messageFile(sessionId));
+        throw err;
+      }
+      return;
+    }
     scheduleMeta();
   };
 
@@ -397,6 +397,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     if (!meta) throw new Error('会话不存在');
     const file = messageFile(sessionId);
     verifyHistory(file, verified.get(meta));
+    cleanVersions(dataRoot, sessionId);
     fs.rmSync(file);
     abortTurn(sessionId);
     activeControls.get(sessionId)?.abort();
@@ -462,8 +463,9 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       ...(payload.telemetry ? { telemetry: payload.telemetry } : {}),
       ts: payload.ts ?? new Date().toISOString(),
     };
-    appendMessage(sessionId, chatTypeOf(sessionId), message);
-    return message;
+    const delivery = bindVersions(dataRoot, sessionId, message);
+    appendMessage(sessionId, chatTypeOf(sessionId), delivery);
+    return delivery;
   };
 
   const publishStoredMessage = (sessionId: string, message: ChatMsg, turnId?: string): void => {
@@ -562,6 +564,35 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   });
 
   const unavailable = { ok: false, error: '无法读取这段历史，请刷新后重试。' };
+  const receivedMessage = (id: string, requestId: string): ChatMsg | undefined => {
+    const meta = sessionIndex.get(id);
+    const file = messageFile(id);
+    if (!meta) {
+      if (fs.existsSync(file)) throw new Error('未索引的历史');
+      return undefined;
+    }
+    const index = verifyHistory(file, verified.get(meta));
+    verified.set(meta, index);
+    const cursor = index.requests.get(requestId);
+    if (cursor === undefined) return undefined;
+    const [message] = readPage(file, 1, cursor).messages;
+    if (message?.requestId !== requestId || message.cursor !== cursor) throw new Error('请求位置已失效');
+    return message;
+  };
+
+  ctx.webui.registerRoute(name, 'GET', '/sessions/:id/requests/:requestId', (req, res) => {
+    const id = req.params?.id ?? '';
+    const requestId = req.params?.requestId;
+    if (disposed || ctx.webui.isAuthDisabled() !== false || !/^(?:private|group):[A-Za-z0-9_.@-]{1,128}$/.test(id) || !validRequestId(requestId)) return unavailable;
+    try {
+      const message = receivedMessage(id, requestId);
+      const result = { ok: true, sessionId: id, requestId, received: !!message, message: message && visibleMessages([message])[0] };
+      if (!res?.writeHead) return result;
+      res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' });
+      res.end?.(JSON.stringify(result));
+    } catch { return unavailable; }
+  });
+
   const position = (raw: unknown) => {
     if (raw === undefined) return undefined;
     if ((typeof raw !== 'string' && typeof raw !== 'number') || !/^[1-9]\d{0,15}$/.test(String(raw))) throw new Error('无效位置');
@@ -574,7 +605,8 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     try {
       const limit = Math.max(1, pageInt(req.query?.limit, 50, 100));
       const page = readPage(messageFile(id), limit, position(req.query?.before));
-      return { ok: true, ...page, messages: visibleMessages(page.messages), showReasoning: pipelineConfig()?.displayReasoningText === true };
+      const messages = visibleMessages(page.messages).map(msg => projectAttachments(dataRoot, id, msg));
+      return { ok: true, ...page, messages, showReasoning: pipelineConfig()?.displayReasoningText === true };
     } catch {
       return unavailable;
     }
@@ -584,15 +616,17 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     const id = req.params?.id ?? '';
     if (ctx.webui.isAuthDisabled() !== false || !sessionIndex.has(id) || !/^(?:private|group):[A-Za-z0-9_.@-]{1,128}$/.test(id)) return unavailable;
     try {
-      const root = workspaceDirOf(dataRoot, `web:${id}`);
       const { messages, before } = readPage(messageFile(id), 50, position(req.query?.before));
-      const files = new Map<string, { path: string; cursor: number; ts: string }>();
+      const files = [];
       for (const message of messages.reverse()) {
-        for (const relative of deliveredPaths(root, message)) {
-          if (!files.has(relative)) files.set(relative, { path: relative, cursor: message.cursor!, ts: message.ts });
+        for (const relative of deliveredPaths(projectAttachments(dataRoot, id, message))) {
+          if (isToolSpillPath(dataRoot, relative)) continue;
+          const version = message.versions?.find(item => item.path === relative);
+          files.push({ path: relative, cursor: message.cursor!, ts: message.ts,
+            ...(version ? { sha256: version.sha256, bytes: version.bytes, archived: version.archived } : {}) });
         }
       }
-      const result = { ok: true, files: [...files.values()], before };
+      const result = { ok: true, files, before };
       if (!res?.writeHead) return result;
       res.writeHead(200, { 'Cache-Control': 'no-store', 'Content-Type': 'application/json; charset=utf-8' });
       res.end?.(JSON.stringify(result));
@@ -681,9 +715,13 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     return { ok: true, session: sessionIndex.get(sessionId) };
   });
 
-  /**
-   * 下载当前工作区文件，或已经向该会话交稿的同域工具输出。
-   */
+  const versionBytes = (id: string, cursor: unknown, file: string, sha256: unknown) => {
+    const end = position(cursor);
+    if (!end || disposed || ctx.webui.isAuthDisabled() !== false || !sessionIndex.has(id)) throw new Error('交付不可用');
+    return readVersion(dataRoot, id, messageFile(id), end, file, sha256);
+  };
+
+  /** 下载只提供交付时的字节；缺少历史锚点不授予工作区读取权限。 */
   ctx.webui.registerRoute(name, 'GET', '/file', (req, res) => {
     const fail = (status: number, error: string): undefined => {
       try {
@@ -695,53 +733,25 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       return undefined;
     };
     const sessionId = String(req.query?.sessionId ?? '');
-    if (!/^(?:private|group):[A-Za-z0-9_.:@-]{1,128}$/.test(sessionId)) return fail(400, '非法 sessionId');
+    if (!/^(?:private|group):[A-Za-z0-9_.@-]{1,128}$/.test(sessionId)) return fail(400, '非法 sessionId');
     const rawPath = String(req.query?.path ?? '');
     if (!rawPath || rawPath.length > 512 || rawPath.includes('\0')) return fail(400, '非法文件路径');
     const normalized = rawPath.replace(/\\/g, '/');
     if (normalized.split('/').includes('..')) return fail(404, '文件不存在');
 
-    const scopeKey = `web:${sessionId}`;
-    const scopeHash = crypto.createHash('sha256').update(scopeKey).digest('hex').slice(0, 16);
     try {
-      if (req.query?.delivery !== undefined) {
-        const cursor = position(req.query.delivery);
-        if (!cursor || ctx.webui.isAuthDisabled() !== false || !sessionIndex.has(sessionId)
-          || !published(messageFile(sessionId), message => deliveredPaths(workspaceDirOf(dataRoot, scopeKey), message).has(rawPath), cursor)) {
-          return fail(404, '交付记录不可用');
-        }
-      }
-      let realFile: string;
-      if (isToolSpillPath(dataRoot, rawPath)) {
-        const spill = resolveToolSpill(dataRoot, rawPath, scopeKey);
-        const allowed = spill && sessionIndex.has(sessionId) && published(messageFile(sessionId), (message) =>
-          message.role === 'assistant' && message.deliverables?.some(({ path: deliveredPath }) =>
-            deliveredPath === spill || deliveredPath === rawPath,
-          ) === true,
-        );
-        if (!spill || !allowed) return fail(404, '文件不存在');
-        realFile = spill;
-      } else {
-        const workspaceDir = path.join(fs.realpathSync(dataRoot), 'workspaces', scopeHash);
-        if (path.relative(workspaceDir, fs.realpathSync(workspaceDir))) return fail(404, '文件不存在');
-        const candidate = path.resolve(workspaceDir, normalized);
-        const rel = path.relative(workspaceDir, candidate);
-        if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return fail(404, '文件不存在');
-        realFile = fs.realpathSync(candidate);
-        if (path.relative(candidate, realFile) || !fs.lstatSync(candidate).isFile()) return fail(404, '文件不存在');
-      }
-      const stat = fs.statSync(realFile);
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_DOWNLOAD_BYTES) return fail(404, '文件不存在或超出下载上限');
+      const data = versionBytes(sessionId, req.query?.delivery, rawPath, req.query?.sha256);
       const requestedName = String(req.query?.name ?? '').replace(/[\r\n"\\/]/g, '').trim();
-      const name = (requestedName || path.basename(realFile)).slice(0, 128) || 'download';
-      const mime = DOWNLOAD_MIME[path.extname(realFile).toLowerCase()] ?? 'application/octet-stream';
+      const name = (requestedName || path.basename(rawPath)).slice(0, 128) || 'download';
+      const mime = DOWNLOAD_MIME[path.extname(rawPath).toLowerCase()] ?? 'application/octet-stream';
       res.writeHead?.(200, {
         'Content-Type': mime,
-        'Content-Length': String(stat.size),
+        'Content-Length': String(data.length),
         'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+        'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'no-store',
       });
-      res.end?.(fs.readFileSync(realFile));
+      res.end?.(data);
     } catch {
       return fail(404, '文件不存在');
     }
@@ -934,6 +944,13 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     }
     const groupId = chatType === 'group' ? sessionId.slice('group:'.length) : undefined;
     const text = String(body.text ?? '').trim();
+    const requestId = body.requestId;
+    if ([text, requestId, sessionId, body.senderName, body.groupName,
+      ...Object.values(body.quoted && typeof body.quoted === 'object' ? body.quoted : {})].some(containsLinkCode)) {
+      return { ok: false, error: '关联码只能在对应的 QQ 好友或 Telegram 本人私聊中使用，请勿转发。' };
+    }
+    if (requestId !== undefined && !validRequestId(requestId)) return { ok: false, error: '请求编号无效。' };
+    const beforeDecode = sessionIndex.get(sessionId);
     const decodedImages = await decodeUploads(body.images, 'image');
     if (decodedImages.error) return { ok: false, error: decodedImages.error };
     const decodedAudios = await decodeUploads(
@@ -942,13 +959,31 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       decodedImages.items.reduce((sum, item) => sum + item.bytes, 0),
     );
     if (decodedAudios.error) return { ok: false, error: decodedAudios.error };
-    const decodedFiles = decodeFiles(body.files);
-    if (decodedFiles.error) return { ok: false, error: decodedFiles.error };
     const quoted = decodeQuoted(body.quoted);
+    const isAtBot = body.isAtBot !== false;
+    if (disposed || (beforeDecode && sessionIndex.get(sessionId) !== beforeDecode)) return unavailable;
+    const requestHash = requestId && crypto.createHash('sha256').update(JSON.stringify([
+      sessionId, requestId, text, isAtBot, !!body.isReplyToBot, body.groupName, body.senderName,
+      body.skipMemory, body.writeMemory, quoted, body.images, body.audios, body.files,
+    ])).digest('hex');
+    // 解码媒体可能让出事件循环。自此处核对至成功追加用户行，全程同步，控制指令也不例外。
+    if (requestId) {
+      try {
+        const previous = receivedMessage(sessionId, requestId);
+        if (previous) {
+          if (previous.requestHash !== requestHash) return { ok: false, conflict: true, error: '该请求编号已用于不同内容。' };
+          return { ok: true, sessionId, requestId, received: true, duplicate: true, message: visibleMessages([previous])[0], replies: [] };
+        }
+      } catch { return unavailable; }
+    }
+    const decodedFiles = decodeFiles(body.files, (cursor, file, sha256) => {
+      if (isToolSpillPath(dataRoot, file)) throw new Error('不支持工具临时文件');
+      return versionBytes(sessionId, cursor, file, sha256);
+    });
+    if (decodedFiles.error) return { ok: false, error: decodedFiles.error };
     if (!text && decodedImages.items.length === 0 && decodedAudios.items.length === 0 && decodedFiles.items.length === 0) {
       return { ok: false, error: '消息内容不能为空' };
     }
-    const isAtBot = body.isAtBot !== false;
     const slashOnly = ctx.pipeline.isSlashOnlyCommand(text, chatType, isAtBot);
     const concurrentControl = activeTurnStates.has(sessionId) || activeTurns.has(sessionId);
     if (concurrentControl && (!slashOnly || activeControls.has(sessionId))) {
@@ -956,7 +991,9 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     }
     const displayImages = decodedImages.items.map((item) => item.display);
     const displayAudios = decodedAudios.items.map((item) => item.display);
-    const userAtomId = crypto.randomUUID();
+    const userAtomId = requestId
+      ? `webchat:${crypto.createHash('sha256').update(JSON.stringify([sessionId, requestId])).digest('hex')}`
+      : crypto.randomUUID();
     const userTs = new Date().toISOString();
     const skipMemory = config.allowObserveMemory === false
       ? true
@@ -969,6 +1006,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     const userMessage: ChatMsg = {
       role: 'user',
       atomId: userAtomId,
+      ...(requestId ? { requestId } : {}),
       // Slash arguments can include a sensitive decision reason. Keep only the command in history.
       text: slashOnly ? text.split(/\s/, 1)[0] : text,
       images: displayImages.length ? displayImages : undefined,
@@ -1046,7 +1084,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         }
         if (progress.kind === 'delta' && progress.text) snapshot.text += progress.text;
         if ((progress.kind === 'tool_start' || progress.kind === 'tool_end') && progress.tool) {
-          snapshot.tools.push(progress.kind === 'tool_end' ? `${progress.tool} ✓` : progress.tool);
+          snapshot.tools.push(progress.kind === 'tool_end' ? `${progress.tool} · 调用结束` : progress.tool);
         }
         snapshot.seq += 1;
         pushSse(sessionId, progress.kind, {
@@ -1081,17 +1119,19 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
           ...(activeState ? { turnId: activeState.turnId } : {}),
         });
       }
-      return { ok: false, sessionId, message: savedMessage, replies: visibleMessages(turn.replies), error };
+      return { ok: false, sessionId, ...(requestId ? { requestId, received: !!savedMessage } : {}), message: savedMessage, replies: visibleMessages(turn.replies), error };
     };
     try {
-      appendMessage(sessionId, chatType, userMessage);
+      const stored = { ...userMessage, requestHash };
+      appendMessage(sessionId, chatType, stored);
+      userMessage.cursor = stored.cursor;
       savedMessage = userMessage;
       pushSse(sessionId, 'message_saved', { sessionId, message: userMessage });
       const ingress = ctx.get('ingress') as Context['ingress'] | undefined;
       if (!ingress) return fail('本轮执行失败，请稍后重试。');
       const receipt = await ingress.submit(event, controller.signal, { controlOnly: slashOnly });
       if (controller.signal.aborted) return fail('本轮已中止。');
-      if (receipt.kind === 'rejected') return fail('消息未被接收，请稍后重试。');
+      if (receipt.kind === 'rejected') return fail('本轮未进入处理流程。');
       if (receipt.kind === 'turn') {
         const { status, outcome } = receipt.result;
         if (status === 'aborted' || outcome === 'aborted') return fail('本轮已中止。');
@@ -1107,7 +1147,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
           turnId: activeState.turnId,
         });
       }
-      return { ok: true, sessionId, message: userMessage, replies: visibleMessages(turn.replies) };
+      return { ok: true, sessionId, ...(requestId ? { requestId, received: true } : {}), message: userMessage, replies: visibleMessages(turn.replies) };
     } catch {
       if (controller.signal.aborted) return fail('本轮已中止。');
       return fail(savedMessage ? '本轮执行失败，请稍后重试。' : '消息保存失败，请稍后重试。');
@@ -1119,7 +1159,12 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     }
   }, { maxBodyBytes: 32 * 1024 * 1024 });
 
+  const gc = setInterval(() => {
+    try { cleanVersions(dataRoot); } catch { /* 不跟随异常缓存目录，下次周期重试。 */ }
+  }, 6 * 3600_000);
+  gc.unref?.();
   ctx.effect(() => () => {
+    clearInterval(gc);
     disposed = true;
     for (const sessionId of activeTurns.keys()) abortTurn(sessionId);
     activeTurnStates.clear();

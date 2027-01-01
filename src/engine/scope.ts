@@ -126,7 +126,7 @@ export function impulseFromEvent(event: UnifiedMessageEvent, now = Date.now()): 
     ...(event.skipMemory === true ? { skipMemory: true } : {}),
     meta: {
       origin: event.synthetic !== true || event.humanInput === true ? 'inbound' : 'synthetic',
-      ...(event.chatType === 'group' && event.threadId ? { threadId: event.threadId } : {}),
+      ...((event.chatType === 'group' || event.platform?.startsWith('telegram')) && event.threadId ? { threadId: event.threadId } : {}),
       ...(event.replyToId ? { replyToMessageId: event.replyToId } : {}),
     },
   };

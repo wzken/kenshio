@@ -173,6 +173,7 @@ export function createTelegramSender(options: TelegramSenderOptions): {
       }
       const content: OutboundMessage = typeof input === 'string' ? { text: input } : input;
       const threadId = positiveId(target.threadId);
+      if (target.threadId !== undefined && !threadId) return { notSent: 'Invalid Telegram topic ID' };
       const quote = typeof content.quote === 'string'
         ? content.quote.trim()
         : (content.quote ?? options.replyWithQuote) ? target.replyToMessageId : undefined;

@@ -6,6 +6,8 @@ export function personaContextOf(persona: PersonaRecord): PersonaContext {
 
 /** 运行时选定的人格随本轮事件传递。 */
 export const turnPersonaContexts = new WeakMap<UnifiedMessageEvent, PersonaContext>();
+/** Only the in-flight request may read its pending attachment. Never copy to background jobs. */
+export const turnInputIds = new WeakMap<UnifiedMessageEvent, readonly string[]>();
 
 export const turnToolCeilings = new WeakMap<UnifiedMessageEvent, readonly string[]>();
 

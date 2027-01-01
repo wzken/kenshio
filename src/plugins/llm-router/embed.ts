@@ -4,7 +4,7 @@ import { createDeadline, raceWithSignal, timeoutOf } from '../../engine/timeout.
 import { splitModelUid, type EndpointConfig, type EndpointsFileConfig } from './catalog.ts';
 import { callGeminiEmbed, imageUrlToGeminiPart, type GeminiPart } from './gemini-driver.ts';
 import { callOllamaEmbed, stripBase64DataPrefix, type OllamaEmbedInput } from './ollama-driver.ts';
-import { callOpenAiEmbed, fetchUpstream, HttpStatusError, l2Normalize } from './openai-driver.ts';
+import { callOpenAiEmbed, fetchUpstream, HttpStatusError, l2Normalize, LlmRequestError, rejectFiltered } from './openai-driver.ts';
 import { redactLogText } from '../logging/index.ts';
 import { endpointSecretValues } from './redaction.ts';
 import { isAbortError, sleepWithSignal } from './routing.ts';
@@ -393,6 +393,7 @@ async function callOpenAiMultimodalEmbed(params: {
   }
 
   const json = (await resp.json()) as { data?: Array<{ index?: number; embedding: number[] }> };
+  rejectFiltered(json);
   return [...(json.data ?? [])]
     .sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
     .map((entry) => {
@@ -520,6 +521,7 @@ export async function runEmbedRequest(params: {
   const embedTimeoutMs = Math.max(0, Math.floor(params.embedTimeoutMs ?? DEFAULT_EMBED_TIMEOUT_MS));
 
   let lastErr: unknown;
+  let retries = retryCount;
   for (const uid of candidateUids) {
     const parts = splitModelUid(uid);
     if (!parts) { lastErr = new Error(`Invalid embedding model uid "${uid}"`); continue; }
@@ -555,6 +557,7 @@ export async function runEmbedRequest(params: {
         lastErr = err;
         // 形状违约是确定性错误：换模型重试没有意义，直接把清晰错误抛给调用方。
         if (err instanceof EmbedResponseError) throw err;
+        if (err instanceof LlmRequestError && err.code === 'CONTENT_FILTER') throw err;
         if (req.signal?.aborted) throw err;
         if (timeoutOf(deadline.signal, 'EMBED_CALL')) {
           // 超时是终态：同一端点重试只会再挂一次，直接换下一个候选模型。
@@ -566,7 +569,8 @@ export async function runEmbedRequest(params: {
         if (isAbortError(err)) throw err;
         const retryable =
           err instanceof HttpStatusError || err instanceof EmbedRequestError ? err.retryable : true;
-        if (!retryable || attempt >= retryCount) break;
+        if (!retryable || retries <= 0) break;
+        retries--;
         deadline.dispose();
         await sleepWithSignal(retryBaseDelayMs * Math.pow(2, attempt), req.signal);
       } finally {

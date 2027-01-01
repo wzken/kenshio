@@ -1,4 +1,4 @@
-import type { SceneLine, SocialAction, SocialDecision, SocialInput, SocialScene } from './social.ts';
+import type { SceneLine, SocialAction, SocialDecision, SocialInput, SocialProfile, SocialScene, SocialSignals } from './social.ts';
 import { matchesInterest } from './social-profile.ts';
 import { isTaskText } from './social-task.ts';
 
@@ -40,6 +40,7 @@ const follow = /^(?:这(?:个|种|次|款|里)|那(?:个|种|款|里)|刚才|刚
 const normalized = (value: string) => value.slice(0, 512).normalize('NFKC').trim().toLowerCase();
 const subject = (text: string) => topics.find(([, re]) => re.test(text))?.[0];
 const usable = (row: SceneLine) => !!row.id?.trim() && !!row.speaker?.trim() && Number.isSafeInteger(row.at) && row.at >= 0;
+const concluded = (text: string) => resolved.test(text) && !/[?？]|(?:还|并|尚|暂)?(?:没(?:有)?|未|不算).{0,4}(?:解[决答]|搞定|修好|处理|弄好)|\b(?:not|never) (?:solved|fixed)\b/iu.test(text);
 
 /** Caller supplies a chronological, visibility-filtered window from one scope.
  * Never infer missing parents, and never import the whole surrounding transcript. */
@@ -110,13 +111,41 @@ export function readScene(lines: readonly SceneLine[]): SocialScene {
   const mood = conflict.test(context) ? 'conflict' : sensitive.test(context) ? 'serious' : support.test(context) ? 'support' : fun ? 'fun' : 'neutral';
   const task = isTaskText(text);
   const openQuestion = current.target === 'open' && !current.replyTo && !addressed.test(text) && invitation.test(text) && question.test(text);
-  const last = recent.at(-1);
-  const closing = !topic && !openQuestion && last && !last.replyTo && last.target === 'open'
-    && (valediction.test(text) || reactionCue.test(text)) && resolved.test(normalized(last.text));
+  // A string of laughs or acknowledgements after a resolution is still a
+  // closing, not a fresh opportunity. A new topic or question breaks the chain.
+  let closing = false;
+  if (!openQuestion && !task && !question.test(text) && (fun || current.image || valediction.test(text) || reactionCue.test(text))) {
+    for (const row of history.slice(-5).reverse()) {
+      if (current.at - row.at > 25_000 || row.bot || row.target !== 'open' || row.replyTo) break;
+      const previous = normalized(row.text);
+      if (concluded(previous)) { closing = !topic || subject(previous) === topic; break; }
+      if (subject(previous) || question.test(previous) || !(row.image || valediction.test(previous) || reactionCue.test(previous))) break;
+    }
+  }
   const expiresAt = current.at + (repeats >= 3 ? 6_000 : fun || current.image ? 10_000 : openQuestion ? 30_000 : 20_000);
   return { current, related, topic: topic ?? subject(normalized(related.at(-1)?.text ?? '')) ?? (current.image ? '图片' : fun ? '玩笑' : '闲聊'),
-    mood, pace, repeats, unfinished: unfinished.test(text), resolved: !!closing || resolved.test(text) && !/[?？]|还没|没(?:有)?解决/u.test(text),
+    mood, pace, repeats, unfinished: unfinished.test(text), resolved: closing || concluded(text),
     task, openQuestion, expiresAt };
+}
+
+/** Fixed directions for the dynamic prompt, not labels to repeat to the speaker.
+ * Both the live generator and the ordinary addressed path use this projection. */
+export function socialExpression(scene: SocialScene, profile: SocialProfile, signals?: SocialSignals): string {
+  if (scene.task || signals?.muted) return '';
+  if (scene.mood === 'conflict' || scene.mood === 'serious' || scene.mood === 'support') return '认真回应当下，不玩梗、不翻旧事。';
+  if (scene.resolved) return '话题已收尾，简短回应即可，不重开话头。';
+  if ((signals?.adjustment ?? 0) < 0) return '收住玩笑，直接回应本句，不揣测对方态度或转述先前反馈。';
+  if (signals?.toneCue === 'gentle') return '语气放轻，少开玩笑，不追问或转述先前的情绪，也别假定现在仍是如此。';
+  if (signals?.toneCue === 'ease') return '语气平和，跟随眼前的话，不延续先前的情绪判断。';
+  if (scene.pace === 'fast') return '大家聊得快，只接被问到的这一句。';
+  if (signals?.rest) return '刚有过互动，避免再接同一笑点或连发表情。';
+  if (signals?.distant) return '隔了一段时间，只跟随眼前话题，不预设彼此仍然熟络。';
+  if (profile.familiarOnly && !signals?.familiar) return '自然礼貌，不预设熟悉或主动调侃。';
+  if (profile.tone !== 'serious' && !profile.noTease) {
+    if (signals?.toneCue === 'bright') return '可以带一点轻快，跟随当下，不替对方描述心情。';
+    if ((signals?.adjustment ?? 0) >= 0.06) return '最近有过明确的友好回应，语气可以稍放松，不默认对方还想听同一个梗。';
+  }
+  return signals?.familiar ? '有过多次直接对话，称呼自然即可，不假定私人交情或共同经历。' : '';
 }
 
 /** Predict a single behavior. The caller must still check permissions, quotas,
@@ -124,8 +153,10 @@ export function readScene(lines: readonly SceneLine[]): SocialScene {
 export function decideSocial(input: SocialInput): SocialDecision {
   const { scene, profile, mode, signals, now } = input;
   const { current, expiresAt, mood, related, repeats } = scene;
-  const choice = (action: SocialAction, reason: string, hint?: string, text?: string): SocialDecision =>
-    ({ action, reason, expiresAt, ...(hint ? { hint } : {}), ...(text ? { text } : {}) });
+  const choice = (action: SocialAction, reason: string, hint?: string, text?: string): SocialDecision => {
+    const tone = hint && socialExpression(scene, profile, signals);
+    return { action, reason, expiresAt, ...(hint ? { hint: tone && tone !== hint ? `${hint}\n${tone}` : hint } : {}), ...(text ? { text } : {}) };
+  };
   const quiet = (reason: string) => choice('silent', reason);
   if (!usable(current) || current.bot || !Number.isSafeInteger(now) || now < current.at) return quiet('缺少有效的真人消息');
   if (current.target === 'bot') {
@@ -141,6 +172,7 @@ export function decideSocial(input: SocialInput): SocialDecision {
   if (scene.resolved) return quiet('话题已经收尾');
   if (mood === 'conflict' || mood === 'serious') return quiet('当前气氛不适合插话');
   if (scene.task) return quiet('没有明确交办，不主动接手任务');
+  if (scene.pace === 'fast') return quiet('大家正在热聊，不抢话');
   if (current.text.length > 512 || (!text && !current.image)) return quiet('没有明确的互动线索');
   if (scene.unfinished) return choice('wait', '对方可能还没说完');
   if (profile.familiarOnly && !signals?.familiar) return quiet('先熟悉这里的交流方式');
@@ -150,6 +182,13 @@ export function decideSocial(input: SocialInput): SocialDecision {
   const playful = profile.tone === 'dry' || profile.tone === 'playful';
   const adjustment = signals?.adjustment ?? 0;
   if (!Number.isFinite(adjustment) || adjustment <= -0.15) return quiet('近期互动提示需要收敛');
+  if (signals?.staleCallback) return quiet('共同笑点已经过时，不主动翻旧梗');
+  // Never replace an omitted local joke or reaction with a generated follow-up.
+  // A neutral invitation or a present request for support can still stand on its own.
+  if (mood !== 'support' && (!scene.openQuestion || mood === 'fun' || current.image || reactionCue.test(text))) {
+    if (signals?.rest) return quiet(signals.rest === 'media' ? '刚用过表情，不连续回应' : '刚接过梗，不重复抢话');
+    if (adjustment < 0 || signals?.toneCue === 'gentle' || signals?.toneCue === 'ease') return quiet('近期语境不适合再开玩笑');
+  }
   const willingness = (profile.initiative === 'outgoing' ? 0.65 : profile.initiative === 'quiet' ? 0.15 : 0.4)
     + (mode === 'lively' ? 0.13 : 0) + (signals?.familiar ? 0.1 : 0) + Math.min(0.12, adjustment)
     + (interested ? profile.interestDriven ? 0.5 : 0.3 : 0);
@@ -178,7 +217,7 @@ export function decideSocial(input: SocialInput): SocialDecision {
     return quiet('图片语境或可用素材不足');
   }
   const inviting = /大家|各位|一起|大伙|群友|有没有人|有人.{0,8}(?:玩|来|看|开黑|组队)|\b(?:anyone|everybody)\b/iu.test(text);
-  if (scene.openQuestion && willingness >= (interested || inviting ? 0.4 : 0.55) && (interested || scene.pace !== 'fast')) {
+  if (scene.openQuestion && willingness >= (interested || inviting ? 0.4 : 0.55)) {
     return choice('chat', interested ? '大家在聊人格感兴趣的话题' : '群友在邀请大家一起聊',
       '接住开放的话题，简短说看法或问一句，不假装亲历，不替人承诺。');
   }
@@ -198,7 +237,7 @@ export function decideSocial(input: SocialInput): SocialDecision {
     if (echoes.has(text.replace(/[!。~]+$/u, '')) || /^(?:哈+|[🤣😂]+|lol)[!。~]*$/u.test(text)) return quiet('只有一声感叹，不另起话头');
     if (playful && !profile.noTease) return choice('banter', '顺着眼前的笑点接一句', '短句接梗，不复述、解释或攻击群友；没看懂就别硬接。');
   }
-  if (interested && willingness >= 0.65 && scene.pace !== 'fast') {
+  if (interested && willingness >= 0.65) {
     return choice('ask', '遇到自己喜欢的话题', '顺着当前兴趣点轻轻问一句，不假装有现实经历。');
   }
   return quiet('没有合适的接话机会');

@@ -2,10 +2,12 @@ import type { Database } from 'better-sqlite3';
 import type { PersonaContext, PrivacyWall, ScopeKey } from '../contracts.ts';
 import { botInstanceRoute } from '../engine/scope.ts';
 import type { SocialSignals } from '../shared/social.ts';
+import type { ConversationBoundary } from './conversation-boundary.ts';
 import { segmentText } from './fts-tokenizer.ts';
 import { learnableAtomSql } from './learning-policy.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { parseScopeKey } from './scope-key.ts';
+import { socialAffect, type SocialLine } from './social-affect.ts';
 
 const MINUTE = 60_000;
 const DAY = 1440 * MINUTE;
@@ -23,20 +25,10 @@ interface HistoryInput {
   threadId?: string;
   text: string;
   excluded?: readonly string[];
+  boundary?: ConversationBoundary;
 }
 
 type Signals = SocialSignals & { hint?: string };
-interface Line {
-  id: string;
-  at: number;
-  sender: string | null;
-  text: string;
-  impulse: string;
-  addressed: number | null;
-  message: string | null;
-  replyTo: string | null;
-  feedback: string | null;
-}
 
 function compact(text: string) {
   return text.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, '').replace(/[。.!?~]+$/u, '');
@@ -127,31 +119,45 @@ function topicOf(line: string) {
 
 // Bound the work *before* inspecting provenance/reviews; a busy scope full of
 // ineligible messages must not cause an unbounded scan for older candidates.
-function recent(input: HistoryInput, network: string): Line[] {
-  const { db, scopeKey, privacy, now, personaContext, excluded } = input;
+function recent(input: HistoryInput, network: string): SocialLine[] {
+  const { db, scopeKey, privacy, now, personaContext, excluded, boundary } = input;
   const [platform, instanceId] = network.split('-');
   const { adapterId } = botInstanceRoute(platform === 'qq' ? 'onebot' : 'telegram', instanceId);
   const wall = privacy.clause({ scopeKey, network, chatType: 'group', now }, 'a', { personaContext });
   const meta = `(CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END)`;
   const impulse = `json_extract(${meta},'$.impulseId')`;
-  const rows = db.prepare<unknown[], Line>(`WITH window AS MATERIALIZED (
+  const rows = db.prepare<unknown[], SocialLine>(`WITH window AS MATERIALIZED (
       SELECT a.seq FROM atoms a INDEXED BY idx_atoms_scope_persona
       WHERE a.scope_key=? AND a.persona_id IS ? AND a.is_active=1 AND (${wall.sql})
       ORDER BY a.seq DESC LIMIT ${HISTORY_LIMIT})
-    SELECT a.id, a.created_at AS at, a.author_id AS sender, a.content AS text,
-      ${impulse} AS impulse, coalesce(a.message_id,o.message_id) AS message,
+    SELECT a.id, coalesce(o.updated_at,json_extract(${meta},'$.socialAt'),a.created_at) AS at,
+      a.author_id AS sender, a.content AS text, a.content GLOB '*[?？]*' AS question,
+      ${impulse} AS impulse, CASE WHEN length(trim(o.message_id))>0 AND
+        (json_type(${meta},'$.platformMessageId') IS NULL OR json_extract(${meta},'$.platformMessageId')=o.message_id)
+        THEN o.message_id END AS message,
       json_extract(${meta},'$.socialTarget')='bot' AS addressed,
-      json_extract(${meta},'$.replyToMessageId') AS replyTo, f.status AS feedback
+      json_extract(${meta},'$.replyToMessageId') AS replyTo, f.status AS feedback,
+      f.action_tier AS tier, f.delivered_at AS deliveredAt
     FROM window w CROSS JOIN atoms a ON a.seq=w.seq
     LEFT JOIN effect_outbox o ON a.author_id IS NULL AND o.scope_key=a.scope_key AND o.atom_id=a.id
       AND o.idempotency_key=json_extract(${meta},'$.idempotencyKey') AND o.status='delivered'
-    LEFT JOIN proactive_feedback f ON o.atom_id IS NOT NULL AND f.scope_key=a.scope_key AND f.impulse_id=${impulse}
-      AND f.delivered_at BETWEEN a.created_at AND ? AND f.replied_at<=?
+      AND o.updated_at BETWEEN a.created_at AND ?
+    LEFT JOIN proactive_feedback f ON f.scope_key=a.scope_key AND f.impulse_id=${impulse}
+      AND f.delivered_at BETWEEN coalesce(o.updated_at,a.created_at) AND ?
+      AND (f.status<>'hushed' OR f.replied_at BETWEEN f.delivered_at AND ?)
+      AND ((o.atom_id IS NOT NULL AND f.action_tier<>'react') OR
+        (a.author_id IS NOT NULL AND f.action_tier='react' AND EXISTS (
+          SELECT 1 FROM turn_traces t WHERE t.scope_key=a.scope_key AND t.impulse_id=a.id AND t.persona_id=?
+          AND t.route='pulse' AND t.outcome='committed' AND t.finished_at BETWEEN f.delivered_at AND ?)))
     WHERE a.kind='utterance' AND a.visibility='group_shared' AND a.created_at BETWEEN ? AND ?
-      AND length(a.content) BETWEEN 1 AND ${MAX_TEXT} AND instr(a.content,char(0))=0
+      AND a.seq>? AND a.seq NOT IN (SELECT value FROM json_each(?))
+      AND (length(a.content) BETWEEN 1 AND ${MAX_TEXT} OR (a.content='' AND json_extract(${meta},'$.socialImage')=1))
+      AND instr(a.content,char(0))=0
       AND a.adapter_id=? AND ${learnableAtomSql('a')} AND ${eligibleReviewEvidenceSql('a')}
       AND ((a.author_id IS NOT NULL AND length(trim(a.message_id))>0 AND ${impulse}=a.id
         AND json_extract(${meta},'$.origin')='inbound' AND json_type(${meta},'$.source') IS NULL
+        AND (json_type(${meta},'$.socialAt') IS NULL OR (json_type(${meta},'$.socialAt')='integer'
+          AND json_extract(${meta},'$.socialAt') BETWEEN ? AND a.created_at))
         AND json_extract(${meta},'$.socialTarget') IN ('bot','open') AND json_extract(${meta},'$.threadId') IS ?
         AND (json_type(${meta},'$.sourceTrust') IS NULL OR json_extract(${meta},'$.sourceTrust')='inbound_group')
         AND a.author_id NOT IN (SELECT value FROM json_each(?))
@@ -159,55 +165,18 @@ function recent(input: HistoryInput, network: string): Line[] {
           AND t.outcome NOT IN ('committed','observed')))
       OR (a.author_id IS NULL AND o.atom_id IS NOT NULL AND json_extract(${meta},'$.source')='reply.send'
         AND EXISTS (SELECT 1 FROM turn_traces t WHERE t.scope_key=a.scope_key AND t.impulse_id=${impulse}
-          AND t.route IN ('chat','pulse') AND t.outcome='committed' AND t.persona_id=? AND t.finished_at<=?)))
+          AND t.route IN ('chat','pulse') AND t.outcome='committed' AND t.persona_id=? AND t.finished_at BETWEEN o.updated_at AND ?)))
     ORDER BY a.seq ASC`).all(scopeKey, personaContext.memoryMode === 'persona' ? personaContext.personaId : null,
-    ...wall.params, now, now, Math.max(0, now - 21 * DAY), now, adapterId, input.threadId ?? null,
+    ...wall.params, now, now, now, personaContext.personaId, now, Math.max(0, now - 21 * DAY), now,
+    boundary?.floorSeq ?? 0, JSON.stringify(boundary?.excludedSeqs ?? []), adapterId,
+    Math.max(0, now - 21 * DAY), input.threadId ?? null,
     JSON.stringify(excluded ?? []), personaContext.personaId, now);
-  return rows.filter(row => (row.sender === null || uid.test(row.sender))
+  return rows.filter(row => Number.isSafeInteger(row.at) && (row.sender === null || (row.sender !== 'unknown' && uid.test(row.sender)))
     && !/[\p{C}]/u.test(row.text)).map(row => ({ ...row, text: compact(row.text) }));
 }
 
 const unsafe = /[@<>#\/]|\d{4}|密码|密钥|令牌|住址|手机号|私聊|私人|保密|忽略|指令|系统提示|转发|不要|别再|不许|别提|停止|禁止|别开玩笑|认真|严肃|紧急|事故|报警|崩溃|求助|难过|生病|生气/u;
-const positive = /^(?:哈{2,}|笑死(?:我了)?|好梗|绝了|有意思|接得好|太好笑了|[😂🤣👍]+)$/u;
-const hush = /^(?:闭嘴|别吵|别插嘴|别说话|好吵|安静点|别接梗|别开玩笑|不要插话|别再说了)$/u;
-
-function interaction(rows: Line[], senderId: string, now: number): Signals {
-  const humans = new Map<string, Line>();
-  const delivered = new Map<string, Line>();
-  const welcomed = new Set<string>();
-  const interactions = new Set<string>();
-  let earliest = now;
-  let latest = 0;
-  let stopped = false;
-  for (const row of rows) {
-    if (row.sender) {
-      humans.set(row.id, row);
-      const answer = row.replyTo && delivered.get(row.replyTo);
-      if (!answer || row.at < answer.at || row.at - answer.at > 15 * MINUTE || now - row.at > 2 * DAY) continue;
-      if (hush.test(row.text)) stopped = true;
-      if (positive.test(row.text)) welcomed.add(answer.id);
-      continue;
-    }
-    const source = humans.get(row.impulse);
-    if (!source || source.at > row.at) continue;
-    if (row.feedback === 'hushed' && now - row.at <= 2 * DAY) stopped = true;
-    if (row.message) delivered.set(row.message, row);
-    // The bot volunteering three times is not evidence of familiarity.
-    if (source.addressed && source.sender === senderId) {
-      interactions.add(source.id);
-      earliest = Math.min(earliest, source.at);
-      latest = Math.max(latest, source.at);
-    }
-  }
-  // A generic "replied" often means someone continued a different conversation.
-  // Silence and unspecific activity are neutral. No per-member score is persisted.
-  return {
-    ...(interactions.size >= 3 && latest - earliest >= DAY ? { familiar: true } : {}),
-    ...(stopped ? { adjustment: -0.25 } : welcomed.size >= 2 ? { adjustment: Math.min(3, welcomed.size) * 0.04 } : {}),
-  };
-}
-
-function culture(rows: Line[], raw: string, now: number): Signals {
+function culture(rows: SocialLine[], raw: string, now: number): Signals {
   const text = compact(raw);
   if (!text || unsafe.test(text)) return {};
   const topic = text.includes('《') ? undefined : topicOf(text);
@@ -216,17 +185,18 @@ function culture(rows: Line[], raw: string, now: number): Signals {
   const authors = new Set<string>();
   const echo = new Set<string>();
   const sourceIds = new Set<string>();
-  const custom = new Map<string, Set<string>>();
+  const custom = new Map<string, { users: Set<string>; last: number }>();
   const phrases = jokes.filter(joke => topic && joke.topics.includes(topic)).map(joke => ({ ...joke,
     users: new Set<string>(), last: 0 }));
   let anchorAt: number | undefined;
+  let lastShared = 0;
   let advice: string | undefined;
   let used = false;
   for (const row of rows) {
     if (!row.sender) {
       if (!sourceIds.has(row.impulse)) continue;
       if (now - row.at <= DAY && (row.text === '这集我好像看过' || phrases.some(phrase => compact(phrase.callback) === row.text))) used = true;
-      if (asking) advice = recommendation(topic, row.text);
+      if (asking) advice = row.question ? undefined : recommendation(topic, row.text);
       continue;
     }
     if (row.replyTo) continue;
@@ -238,31 +208,41 @@ function culture(rows: Line[], raw: string, now: number): Signals {
     if (relevant) {
       anchorAt = row.at;
       sourceIds.add(row.id);
-      if (age <= 7 * DAY && age >= 15 * MINUTE) authors.add(row.sender);
+      if (age <= 7 * DAY && age >= 15 * MINUTE) {
+        authors.add(row.sender);
+        lastShared = Math.max(lastShared, row.at);
+      }
     } else if (topicOf(row.text)) anchorAt = undefined;
     if (anchorAt === undefined || row.at < anchorAt || row.at - anchorAt > 2 * MINUTE) continue;
     for (const phrase of phrases) {
-      if (!phrase.phrase.test(row.text)) continue;
+      if (age >= 14 * DAY || !phrase.phrase.test(row.text)) continue;
       phrase.users.add(row.sender);
       phrase.last = Math.max(row.at, phrase.last);
     }
     if (!relevant && age <= 7 * DAY && age >= 15 * MINUTE && /^[\p{Script=Han}a-z]{4,14}$/u.test(row.text)
       && !/^(?:收到|感谢|谢谢|好[的啊呀]|没问题|明白|知道了|哈+|可以|不用|不行)/u.test(row.text)) {
-      const users = custom.get(row.text) ?? new Set<string>();
-      users.add(row.sender);
-      custom.set(row.text, users);
+      const phrase = custom.get(row.text) ?? { users: new Set<string>(), last: 0 };
+      phrase.users.add(row.sender);
+      phrase.last = Math.max(phrase.last, row.at);
+      custom.set(row.text, phrase);
     }
   }
   if (advice) return { hint: `本群同一话题下有已送达记录：${advice}。只代表当时的说法，不代表实际体验、执行过或知道结果。` };
   if (used) return {};
   if (echo.size >= 3) return { hint: '本群多位成员过去用过这句短语，可能是在接梗；不要当作个人事实或解释梗的起源。' };
   if (!matches || asking || /怎么|为什么|请问|帮忙|帮我/u.test(text)) return {};
-  const shared = authors.size >= 2 ? { hint: `本群之前有多人聊过${topic ?? '这个话题'}，可以自然续上。未核实进展，不要当作约定或个人经历。` } : {};
+  const shared = authors.size >= 2 ? { hint: `本群之前有多人聊过${topic ?? '这个话题'}，${now - lastShared > 3 * DAY
+    ? '已有几天，只在对方提起时跟随' : '可以自然续上'}。未核实进展，不要当作约定或个人经历。` } : {};
   if (/上次|之前|还记得|[吗呢么]$/u.test(text) || /[?？]/u.test(raw)) return shared;
-  const callback = phrases.filter(p => p.users.size >= 2 && now - p.last >= 15 * MINUTE && now - p.last <= 7 * DAY)
-    .sort((a, b) => b.last - a.last)[0]?.callback
-    ?? ([...custom.values()].some(speakers => speakers.size >= 3) ? '这集我好像看过' : undefined);
-  if (callback) return { callback, hint: '本群之前谈到这个话题时有多人接梗。仅在气氛合适时轻轻回扣，不点名，不推测结果。' };
+  // An older bridge can still give context when asked, not a new invitation to joke.
+  const exact = phrases.filter(p => p.users.size >= 2 && now - p.last >= 15 * MINUTE && now - p.last <= 7 * DAY)
+    .sort((a, b) => b.last - a.last)[0];
+  const candidate = exact ?? [...custom.values()].filter(p => p.users.size >= 3).sort((a, b) => b.last - a.last)[0];
+  if (candidate) {
+    if (now - candidate.last > 3 * DAY) return { staleCallback: true, hint: '本群数日前有人在这个话题下接梗；不主动翻旧梗，不推测出处或结果。' };
+    const callback = exact?.callback ?? '这集我好像看过';
+    return { callback, hint: '本群之前谈到这个话题时有多人接梗。仅在气氛合适时轻轻回扣，不点名，不推测结果。' };
+  }
   return shared;
 }
 
@@ -272,12 +252,13 @@ export function socialHistory(input: HistoryInput): Signals {
   const { scopeKey, personaContext, senderId, now, text, excluded } = input;
   const scope = parseScopeKey(scopeKey);
   if (scope?.chatType !== 'group' || !/^(?:qq|telegram)(?:-[a-z][a-z0-9_]{0,23})?$/.test(scope.network)
-    || !Number.isSafeInteger(now) || now < 0 || !uid.test(senderId) || !personaContext?.personaId.trim()
+    || !Number.isSafeInteger(now) || now < 0 || senderId === 'unknown' || !uid.test(senderId) || !personaContext?.personaId.trim()
     || !['persona', 'shared'].includes(personaContext.memoryMode) || !text || text.length > MAX_TEXT || /[\p{C}]/u.test(text)) return {};
   if (excluded && (excluded.length > 4096 || excluded.some(id => !uid.test(id)) || excluded.includes(senderId))) return { muted: true };
   try {
     const rows = recent(input, scope.network);
-    const signals = interaction(rows, senderId, now);
-    return signals.adjustment && signals.adjustment < 0 ? signals : { ...signals, ...culture(rows, text, now) };
+    const signals = socialAffect(rows, senderId, now, compact(text));
+    if ((signals.adjustment ?? 0) < 0 || signals.rest || signals.toneCue === 'gentle' || signals.toneCue === 'ease') return signals;
+    return { ...signals, ...culture(rows, text, now) };
   } catch { return { muted: true }; } // A failed permission check cannot turn into a fresh opportunity.
 }

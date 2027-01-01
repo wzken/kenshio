@@ -1,10 +1,11 @@
 import * as React from 'react';
 import { Download, MessagesSquare } from 'lucide-react';
 import { Button } from '../../components/ui/coss';
-import { api, authHeaders } from '../../lib/utils';
+import { api } from '../../lib/utils';
+import { downloadDelivery } from '../webchat/deliveries';
 import type { ChatSession } from '../webchat/history';
 
-interface Delivery { path: string; ts: string; cursor: number }
+interface Delivery { path: string; ts: string; cursor: number; sha256?: string; archived?: boolean }
 interface Result { ok: boolean; files: Delivery[]; before?: number }
 
 function SentFiles({ id }: { id: string }) {
@@ -22,8 +23,8 @@ function SentFiles({ id }: { id: string }) {
       if (signal.aborted) return;
       if (!result.ok || !Array.isArray(result.files)) throw new Error();
       setFiles(old => {
-        const paths = new Set(old.map(f => f.path));
-        return [...old, ...result.files.filter(file => !paths.has(file.path))];
+        const seen = new Set(old.map(f => `${f.cursor}:${f.path}`));
+        return [...old, ...result.files.filter(file => !seen.has(`${file.cursor}:${file.path}`))];
       });
       setBefore(result.before);
     } catch { if (!signal.aborted) setError('交付记录不可用，请刷新后重试。'); }
@@ -38,31 +39,22 @@ function SentFiles({ id }: { id: string }) {
 
   async function download(file: Delivery) {
     const signal = active.current?.signal;
-    if (!signal || signal.aborted || busy) return;
+    if (!signal || signal.aborted || busy || !file.sha256) return;
     setBusy(true);
     setError('');
     try {
-      const query = new URLSearchParams({ sessionId: id, path: file.path, delivery: String(file.cursor) });
-      const response = await fetch(`/api/ext/ext-webchat/file?${query}`, { headers: authHeaders(), signal });
-      if (!response.ok || !response.headers.get('content-disposition')?.startsWith('attachment;')) throw new Error();
-      const blob = await response.blob();
-      if (signal.aborted) return;
-      const anchor = document.createElement('a');
-      anchor.href = URL.createObjectURL(blob);
-      anchor.download = file.path.split('/').pop() || 'file';
-      anchor.click();
-      setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
-    } catch { if (!signal.aborted) setError('文件已清理或暂时无法下载，请回到原对话确认。'); }
+      await downloadDelivery(id, { ...file, sha256: file.sha256 }, file.path.split('/').pop() || 'file', signal);
+    } catch { if (!signal.aborted) setError('该版本已清理、原文件已更改或无法核实。不会下载其他版本。'); }
     finally { if (!signal.aborted) setBusy(false); }
   }
 
   return <div className="space-y-2">
     {error && <p role="alert">{error}</p>}
     {files.length > 0 && <ul className="divide-y divide-[var(--coss-border)]">{files.map(file =>
-      <li key={file.path} className="flex items-center gap-3 py-2">
+      <li key={`${file.cursor}:${file.path}`} className="flex items-center gap-3 py-2">
         <div className="min-w-0 flex-1"><div className="break-all font-medium">{file.path}</div>
-          <p className="text-xs text-[var(--coss-muted)]">{new Date(file.ts).toLocaleString()}</p></div>
-        <Button variant="outline" disabled={busy} onClick={() => void download(file)}><Download className="size-4" />下载</Button>
+          <p className="text-xs text-[var(--coss-muted)]">{new Date(file.ts).toLocaleString()} · {file.sha256 ? `版本 ${file.sha256.slice(0, 8)}${file.archived ? '' : ' · 仅可核对原件'}` : '无版本记录，无法核实原件'}</p></div>
+        <Button variant="outline" disabled={busy || !file.sha256} onClick={() => void download(file)}><Download className="size-4" />下载此版</Button>
       </li>)}</ul>}
     {!busy && !error && !files.length && <p className="text-[var(--coss-muted)]">{before ? '这部分对话中没有交付文件。' : '还没有交付文件。可以让机器人把内容整理成文件并发回来。'}</p>}
     {busy && <p role="status">正在读取…</p>}
@@ -88,7 +80,7 @@ export function WebDeliveries() {
       <a href="#chat/webchat" className="text-[13px] font-medium text-[var(--coss-brand-fg)] hover:underline">去聊天 →</a>
     </div>
     {error ? <p role="alert">读取网页会话失败，请刷新后重试。</p> : !sessions ? <p>正在读取会话…</p> : <>
-      <p className="text-[13px] leading-5 text-[var(--coss-muted)]">{sessions.length ? '选择最近的网页会话，下载机器人已发回的工作区文件。同名文件以当前内容为准。' : '还没有网页会话。让机器人把报告保存为文件并发回来，就可以在这里下载，无需另行授权。'}</p>
+      <p className="text-[13px] leading-5 text-[var(--coss-muted)]">{sessions.length ? '同名文件按交付版本分开。副本通常保留 7 天；清理后仅在原件内容一致时提供下载。' : '还没有网页会话。让机器人把报告保存为文件并发回来，就可以在这里下载，无需另行授权。'}</p>
       {sessions.length > 0 && <select aria-label="选择网页会话" className="w-full rounded-lg border border-[var(--coss-border-strong)] bg-[var(--coss-surface)] p-2" value={id} onChange={event => setId(event.target.value)}>
         <option value="">选择网页会话</option>
         {sessions.map(session => <option key={session.id} value={session.id}>{session.title && session.title !== session.id ? `${session.title} · ` : ''}{session.id}</option>)}

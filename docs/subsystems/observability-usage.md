@@ -14,6 +14,16 @@
 - `bot/trace`：旧 `degradedRate` 仍取链路备注命中的降级请求数除以链路总数，`zeroTokenRate` 沿用拦截请求数除以（拦截数 + 进入模型的链路数与用量条数两者较大值）。两者均不参与新失败率统计。
 - `byBot` 只认[事件契约](../../src/contracts.ts)的显式 `botId`（适配器实例标识）；正常聊天与子代理可传递。没有标识的事件和旧数据统一为 `botId: null`，不猜测会话前缀、当前机器人或默认账号。`byModel`、`bySession`、`byCaller` 分别按实际模型 UID、会话和调用方聚合，按总用量降序，持平时按尝试数降序。空模型标识归 `unknown`。定时任务使用显式 `callerId`，不解析会话名猜调用方。
 
+## 管理员私聊 `/stats`：运行提示
+
+原来 `/stats` 只返回 24 小时统计和前三会话。现在群内管理员仍看到原统计；**管理员私聊**另见本机运行提示，最多列出 6 个受影响对象并汇总余数。统计查询失败仍可读到运行提示。没有记录不代表所有服务都在线。
+
+- **入口与权限。** [指令管线](../../src/engine/pipeline.ts)直接处理真人 `/stats`，`slashOnly` 禁止模型或普通工具调用；[插件](../../plugins/ext-observability.ts)执行时再用 `ctx.auth.isAdmin(event)` 复核，缺失、异常或仅有群管理身份均不授权。没有新开关、页面、推送、主动探测或模型请求；HTTP 摘要不增加运维数据。
+- **模型。** [路由](../../src/plugins/llm-router/routing.ts)在实际失败尝试上提供可选 `code`、`filterStage`，不传错误原文。`observeOperations` 按模型 UID 分开，按原因合并，计数单位是尝试（含重试），不是用户或回合。鉴权失败（核对密钥、账号和模型权限）与额度不足一次即提示；限流、连接失败或超时、服务端异常、空或格式异常的响应，各自需在 5 分钟内至少两次。相同模型一次成功即清除其所有故障，备用成功不会清掉主模型记录。取消、参数错误、上下文超限、旧事件无分类和未知码不推测原因。
+- **上游内容拒绝。** `CONTENT_FILTER` 只按输入、生成、阶段未明另计匿名次数，不展示会话和模型，不触发也不解除运行异常。即使同一个用户多次被拒绝也不判为系统故障。原尝试失败率口径不变。
+- **机器人。** 查询时只读[接入实例快照](../../src/plugins/bots/fleet.ts)；`retrying` 表示正在重连，`error` / `unavailable` 仅说明接入未就绪，不能证明凭据失效。仅当同一 OneBot 实例[近期上报 `bot_offline`](../../src/plugins/adapter-onebot/index.ts) 且当前 `unavailable` 才提示检查登录；`platform/delivery-ready` 清除离线证据。已连接、正常轮询、停用或移除的实例不再显示。只有通用状态的实例（如 Telegram）不从日志或错误文案推断具体原因。
+- **生命周期与脱敏。** 此观察只在本次插件挂载的内存中维护，至多保留 512 个模型、65 个离线实例和三种拒绝阶段。每类记录距最近一次超过 5 分钟即淡出，重新挂载清空；淡出并非确认恢复。只展示受限的标识，异常格式或疑似凭据的模型标识改用摘要短码，不展示事件原文、用户、机器人名称或地址。不改变统计表、保留期、路由健康策略或重试行为。
+
 ## 兼容接口：模型价格（统计页面不展示）
 
 在「配置 → 系统与存储 → 用量统计与链路追踪 → 模型单价」填写 `modelPrices`，键与按模型明细中的完整 UID 相同。单位为人民币元 / 百万 token。例如（仅说明格式，不提供内置价格）：
@@ -40,3 +50,5 @@
 ## 验证
 
 [插件测试](../../tests/plugins/ext-observability.test.ts)覆盖旧表拒绝与原库不变、重启、实例归因、用量和尝试分离、样本计数、定价与窗口；[页面测试](../../tests/studio/cache-stats.test.ts)覆盖缓存率、榜单与独立消息统计；[路由测试](../../tests/llm-router.test.ts)覆盖驱动路径。定向运行 `npx vitest run tests/plugins/ext-observability.test.ts tests/studio/cache-stats.test.ts tests/llm-router.test.ts tests/ui-copy-console.test.ts`。
+
+[运行提示测试](../../tests/plugins/ext-observability-operations.test.ts)通过真实指令管线、内存 SQLite、模拟接入快照及注入本地响应的路由，验证 403 内容拒绝与 401 鉴权、429 限流、网络错误的区分，以及权限、脱敏、归并、恢复和失败隔离。定向运行 `node_modules/.bin/vitest run tests/plugins/ext-observability*.test.ts --maxWorkers=2`（2 个文件、30 项通过）与 `node_modules/.bin/eslint plugins/ext-observability.ts tests/plugins/ext-observability*.test.ts`（通过）。本次仅对这三个 TypeScript 文件做诊断，不替代全仓检查；未连真实平台或模型。

@@ -109,7 +109,7 @@ const hardStop = /(?:被叫到|被问到|被点名|被艾特|被\s*@|有人叫�
 const initiative = /^(?:会|要)?(?:在群(?:里|聊中|中))?(?:再|随便|随意|擅自|轻易)?(?:主动(?:$|[、,\s]|发|说|开|搭|接|聊|找|参|加|插|回|打扰|联系|冒泡|介入|出声)|插(?:话|嘴)|打扰|冒泡|抢话|\b(?:initiate|interrupt|start conversations?)\b)/u;
 const memes = /(?:表情包|斗图|发图|贴图|梗图|发(?:送)?图片|\b(?:memes?|stickers?|images?|gifs?)\b)/u;
 const repeat = /(?:复读|跟读|重复别人|跟着重复|\b(?:echo|copy|repeat)(?:ing)?\b)/u;
-const tease = /(?:开玩笑|吐槽|玩笑|调侃|挖苦|讽刺|嘲笑|取笑|毒舌|损人|嘴臭|冷笑话|\b(?:teas\w*|mock\w*|sarcasm|jokes?)\b)/u;
+const tease = /(?:开玩笑|吐槽|玩笑|调侃|挖苦|讽刺|嘲笑|取笑|毒舌|损人|嘴臭|冷笑话|接梗|玩梗|抖机灵|\b(?:teas\w*|mock\w*|sarcasm|jokes?)\b)/u;
 
 /** A local reading of a persona, not an instruction interpreter or an authorization check.
  * Explicit vetoes are monotonic; an enthusiastic sentence cannot revoke an earlier veto. */

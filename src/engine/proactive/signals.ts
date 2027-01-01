@@ -1,6 +1,6 @@
 import type { Database } from 'better-sqlite3';
 import { learnableAtomSql } from '../../ledger/learning-policy.ts';
-import { memoryConsentSnapshot, memoryConsentSql } from '../../ledger/memory-consent.ts';
+import { memoryConsentSnapshot, memoryConsentSql, modelUseSql } from '../../ledger/memory-consent.ts';
 import type {
   AtomRecord,
   LlmService,
@@ -214,7 +214,7 @@ export async function evaluateProactiveSignals(
 ): Promise<ProactiveSignalReport> {
   const clause = options.privacy.clause(options.viewer, 'a', { personaContext: options.personaContext });
   const consent = memoryConsentSnapshot(options.db, options.scopeKey);
-  const eligible = options.viewer.chatType === 'private' ? learnableAtomSql('a') : '1';
+  const eligible = options.viewer.chatType === 'private' ? learnableAtomSql('a') : modelUseSql('a');
   const dedupLimit = Math.max(3, options.config.memorySurprise?.dedupRecentMessages ?? 12);
   // A private control request can still delay follow-ups. It can never seed a model
   // query, nor may we silently fall back to the previous human message as a trigger.

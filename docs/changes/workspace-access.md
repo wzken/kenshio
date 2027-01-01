@@ -4,9 +4,16 @@
 
 随仓工作区工具默认启用，不覆盖管理员停用设置。工作区与网页聊天都运行时，登录后进入「网页聊天交付」，从最近 100 个网页会话中选一个，即可查看机器人已经发回的工作区文件。该入口不授权整个会话，也不把网页会话写入 `studioScopes`。QQ、Telegram 和完整目录仍需明确授权。撤销目录授权不会删除原聊天里的交付记录。
 
-- [WebChat](../../plugins/ext-webchat/index.ts) 的 `GET /api/ext/ext-webchat/sessions/:id/deliveries` 按所选已索引会话每次倒读 50 条消息，用 `before` 接续。只投影助手消息中的工作区相对文件路径、交付时间和消息游标；不枚举目录，不返回正文、推理、外链、快照、用户上传或工具溢出文件。
-- [交付列表](../../web/src/views/extensions/WebDeliveries.tsx)按路径保留最近一次交付。下载使用原 WebChat 文件接口并传 `delivery`，服务端复查该会话对应消息的交付路径，再校验当前文件；不是历史版本快照。同一路径被覆盖时内容随之变化。会话删除、记录损坏、文件清理或链接异常时拒绝；不回退到完整目录。见[回归测试](../../tests/plugins/ext-webchat.test.ts)。
+- [WebChat](../../plugins/ext-webchat/index.ts) 的 `GET /api/ext/ext-webchat/sessions/:id/deliveries` 按所选已索引会话每次倒读 50 条消息，用 `before` 接续。只投影助手消息中的工作区相对路径、交付时间、消息游标和可用的版本信息；不枚举目录，不返回正文、推理、外链、分支快照、用户上传或工具溢出文件。
+- [交付列表](../../web/src/views/extensions/WebDeliveries.tsx)按交付消息和路径区分版本。原来同一路径只保留最近一条，下载内容随工作区变化；现在每次交付都可以单独核实，不拿新内容代替旧文件。
 - 参考 AstrBot 4.30.5（`aed203f`）的[会话、项目和自定义目录](https://github.com/AstrBotDevs/AstrBot/blob/aed203f9b78455a7048807688ce552d7353fd42e/astrbot/core/workspace.py)与[项目文件归属检查](https://github.com/AstrBotDevs/AstrBot/blob/aed203f9b78455a7048807688ce552d7353fd42e/astrbot/dashboard/services/chatui_project_service.py#L198-L211)。Kenshio 没有照搬项目共享、自定义宿主目录或电脑操作。这里沿用自身的单控制台授权模型，并不是每个登录设备都有独立文件所有权。
+
+## 交付版本与继续编辑
+
+- **实际版本。** 助手通过平台适配器或本轮直接回复交付文件时，[版本处理](../../plugins/ext-webchat/deliveries.ts)取当时可读取的字节，以会话范围验证真实路径，排除越界、隐藏段、软硬链接、非普通文件和超过 32 MiB 的文件。助手行 `versions` 保存相对路径、完整 SHA-256、字节数及交付时是否留存副本。同一行的文件和预览指向同一版本。旧记录或无法读取的交付没有摘要，只显示无法核实，不补算、不回填、不用当前同名文件冒充历史。外链不在版本保证内。
+- **再取此版。** [消息卡片](../../web/src/views/webchat/MessageAttachments.tsx)、[产物抽屉](../../web/src/components/ArtifactDrawer.tsx)和交付列表统一通过[鉴权读取](../../web/src/views/webchat/deliveries.ts)调用 `GET /api/ext/ext-webchat/file?sessionId=…&path=…&delivery=…&sha256=…`。`delivery` 是对应助手行游标，摘要展示可缩短，校验使用完整值。缺少锚点或摘要、会话已删除、分支快照、路径或版本不符均拒绝。优先检查对应会话的缓存副本；过期、已清理或未能留存时，仅当受控原件的字节数和摘要仍完全相同才返回。副本损坏直接拒绝。不再支持凭工作区路径直接下载，也不退回目录授权接口。已发布的工具溢出文件只按原作用域核验原件，不额外延长缓存寿命。
+- **继续编辑。** 原聊天点「继续编辑此版」将该版本引用加入草稿，不会立即发消息、覆盖文件或让机器人猜测同名版本。写明修改要求再发送。`POST /send` 的 `files` 元素可传 `{delivery:{cursor,path,sha256}}`，不允许同时指定上传内容或改名。服务端按原会话重新核验，沿用[上传验证](../../plugins/ext-webchat/uploads.ts)及工作区入站权限和配额；仅支持 CSV、XLSX、PDF、TXT、MD、JSON、HTML，单件不超过 20 MiB、一轮最多 6 个且合计不超过 24 MiB。不可核验时拒绝整次提交，草稿可移除该附件再发。接收消息不代表附件已写入工作区或编辑成功。工具溢出文件不支持续用。
+- **保留与清理。** 副本在 `data/cache/ext-webchat/`，以完整会话键摘要和内容摘要命名，同会话相同字节复用；与可浏览工作区、插件历史、备份分开。最近一次留存后 7 天过期，写入时及插件运行中每 6 小时清理，会话删除时清理该会话副本。每会话最多 128 份、100 MiB，全局最多 1024 份、512 MiB；超过配额只记录摘要，不能挤掉其他会话未过期的副本。清理不影响工作区原件，原件仍遵循[工作区保留策略](workspace-maint-v23.md)。无数据迁移。文件版本不是目录授权、备份或永久保管承诺。
 
 ## 触发与可见行为
 
@@ -22,5 +29,7 @@
 - [浏览接口与配额](workspace-maint-v23.md)不变，每次访问都重新验证已生效授权。工作区关闭或管理员类型不允许时，去插件配置核对开关，不自动放开。聊天侧仍按原工具授权检查。
 
 ## 验证
+
+本次版本交付联测见[网页聊天验证记录](chat-v23.md#验证与审查)。[回归测试](../../tests/plugins/ext-webchat.test.ts)使用隔离工作区复核两次同名交付后再覆盖、按历史版本继续编辑、未发布文件、伪造或跨分支锚点、受控工具输出、软硬链接、旧记录无摘要、篡改、过期、配额与按会话清理。经手动核对，共用读取函数覆盖消息卡片、抽屉和列表；未在生产数据上执行清理。以下为此前目录授权功能的验证记录：
 
 [主会话及热重载](../../tests/webui.test.ts)、[无鉴权限制](../../tests/webui-authdisabled-v2110.test.ts)、[会话候选](../../tests/studio/scopes-api.test.ts)、[文件边界](../../tests/plugins/ext-workspace.test.ts)。隔离浏览器分别使用随仓源码和 `suite-agent` 验证取消、选择、预览、下载、空目录、撤销、刷新及保留其他配置；不在真实会话上试授权。

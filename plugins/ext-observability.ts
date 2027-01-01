@@ -1,4 +1,5 @@
 import { definePlugin } from '#kenshio/sdk';
+import { hash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -167,6 +168,119 @@ interface PendingRequest {
   decidedBy: Record<string, string>;
   mountedTools: string[];
   triggeredTools: string[];
+}
+
+const OBSERVATION_MS = 5 * 60_000;
+const MODEL_ACTIONS = {
+  AUTH: '鉴权失败：核对提供商密钥是否失效、账号是否有此模型权限',
+  QUOTA: '额度不足：核对账号余额和配额',
+  RATE_LIMIT: '上游限流：先等待，若持续请降低并发或核对速率上限',
+  NETWORK: '连接失败或超时：检查网络、代理和提供商地址',
+  SERVER: '上游服务异常：稍后再看，若持续请检查备用模型',
+  RESPONSE: '上游响应异常：核对模型协议与返回格式',
+};
+type Issue = keyof typeof MODEL_ACTIONS;
+type Observation = { at: number; count: number };
+
+function modelIssue(code?: string): Issue | undefined {
+  switch (code) {
+    case 'AUTH': case 'QUOTA': case 'RATE_LIMIT': case 'SERVER': return code;
+    case 'TRANSPORT': case 'TIMEOUT': return 'NETWORK';
+    case 'EMPTY_RESPONSE': case 'MALFORMED_RESPONSE': return 'RESPONSE';
+    default: return undefined;
+  }
+}
+
+function modelKey(uid: string): string {
+  // 只保留短目录标识；其他标识按完整摘要隔离，显示时才缩短。
+  return uid.length <= 96 && /^[\w.-]{1,64}(?:\/[\w.:-]+)*$/.test(uid)
+    && !SENSITIVE_SLOT_RE.test(uid) && !/(?:^|[/._-])(?:sk-|bearer|key-|AIza)|[a-z0-9]{32}/i.test(uid)
+    ? uid : `#${hash('sha256', uid)}`;
+}
+
+/** 本次挂载的被动观察；不读取错误详情、会话、账号名或消息内容，不改变路由健康状态。 */
+function observeOperations(ctx: Context) {
+  const models = new Map<string, Map<Issue, Observation>>();
+  const offline = new Map<string, number>();
+  const refusals = new Map<string, Observation>();
+  const recent = (at: number, now: number) => now >= at && now - at <= OBSERVATION_MS;
+  const next = (previous: Observation | undefined, at: number) => ({
+    at, count: previous && recent(previous.at, at) ? previous.count + 1 : 1,
+  });
+  const prune = (now: number) => {
+    for (const [uid, issues] of models) {
+      for (const [key, entry] of issues) if (!recent(entry.at, now)) issues.delete(key);
+      if (!issues.size) models.delete(uid);
+    }
+    for (const [stage, entry] of refusals) if (!recent(entry.at, now)) refusals.delete(stage);
+    for (const [id, at] of offline) if (!recent(at, now)) offline.delete(id);
+  };
+
+  ctx.on('llm/attempt', ({ modelUid, success, code, filterStage }) => {
+    if (typeof modelUid !== 'string' || !modelUid.trim() || typeof success !== 'boolean') return;
+    if (success) {
+      if (models.size) models.delete(modelKey(modelUid));
+      return;
+    }
+    const now = Date.now();
+    if (code === 'CONTENT_FILTER') {
+      const stage = filterStage === 'input' ? '输入' : filterStage === 'output' ? '生成' : '阶段未明';
+      refusals.set(stage, next(refusals.get(stage), now));
+      return;
+    }
+    const issue = modelIssue(code);
+    if (!issue) return;
+    const uid = modelKey(modelUid);
+    const issues = models.get(uid) ?? new Map<Issue, Observation>();
+    issues.set(issue, next(issues.get(issue), now));
+    models.delete(uid);
+    models.set(uid, issues);
+    if (models.size > 512) models.delete(models.keys().next().value!);
+  });
+  ctx.on('bot/platform-event', ({ kind, platform }) => {
+    if (kind !== 'bot_offline' || !/^onebot(?:-[a-z][a-z0-9_]{0,23})?$/.test(platform)) return;
+    offline.set(platform, Date.now());
+    if (offline.size > 65) offline.delete(offline.keys().next().value!);
+  });
+  ctx.on('platform/delivery-ready', id => { offline.delete(id); });
+
+  function summary() {
+    const now = Date.now();
+    prune(now);
+    const lines: string[] = [];
+    try {
+      // 只读本机快照；重连不等于账号失效，离线通知也不是当前状态的充分证据。
+      for (const { adapter, state } of ctx.get('adapterLifecycle')?.connections?.() ?? []) {
+        if (!/^(?:onebot|telegram)(?:-[a-z][a-z0-9_]{0,23})?$/.test(adapter)) continue;
+        if (state === 'unavailable' && offline.has(adapter)) {
+          lines.push(`${adapter} 账号上报离线：检查桥接端登录状态，必要时重新登录`);
+        } else if (state === 'error' || state === 'unavailable') {
+          lines.push(`${adapter} 接入未就绪：核对连接配置、账号状态和运行日志`);
+        } else if (state === 'retrying') {
+          lines.push(`${adapter} 正在重连：若持续，请检查网络和接入地址`);
+        }
+      }
+    } catch { lines.push('暂时读不到机器人连接状态，请查看机器人管理'); }
+    for (const [uid, issues] of [...models].reverse()) {
+      const reasons: string[] = [];
+      for (const [issue, { count, at }] of issues) {
+        if (issue !== 'AUTH' && issue !== 'QUOTA' && count < 2) continue;
+        const minutes = Math.floor((now - at) / 60_000);
+        reasons.push(`${MODEL_ACTIONS[issue]}（${count} 次尝试，${minutes ? `上次在 ${minutes} 分钟前` : '刚刚发生'}）`);
+      }
+      const label = uid.startsWith('#') ? `已隐藏标识 ${uid.slice(0, 9)}` : uid;
+      if (reasons.length) lines.push(`模型 ${label} · ${reasons.join('；')}`);
+    }
+    const output = ['运行提示（本机观察）', ...lines.slice(0, 6)];
+    if (!lines.length) output.push('暂无需要处理的异常记录。');
+    if (lines.length > 6) output.push(`另有 ${lines.length - 6} 项，请查看机器人管理和模型调用统计。`);
+    if (refusals.size) {
+      const stages = [...refusals].map(([stage, { count }]) => `${stage} ${count} 次`).join('、');
+      output.push(`另有上游内容拒绝（${stages}），仅针对相关请求，不计为服务故障，请勿自动重发。`);
+    }
+    return output.join('\n');
+  }
+  return { summary, prune };
 }
 
 function setup(ctx: Context, config: Record<string, unknown> = {}): void {
@@ -477,6 +591,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   ctx.on('bot/prepare-context', captureRequest);
   ctx.on('bot/after-llm', (req) => captureRequest(req));
 
+  const operations = observeOperations(ctx);
   const measured = (ms?: number): ms is number => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0;
   ctx.on('llm/attempt', (attempt) => {
     if (typeof attempt.success !== 'boolean') return;
@@ -572,6 +687,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   ctx.effect(() => {
     const timer = setInterval(() => {
       pruneSessionCaches();
+      operations.prune(Date.now());
       try {
         pruneRecentMetrics(Date.now());
       } catch (error) {
@@ -710,11 +826,18 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   ctx.pipeline.registerTool({
     name: 'obs_stats',
     slashCommand: 'stats',
+    slashOnly: true,
     adminOnly: true,
     scope: 'all',
-    description: '查看今日门控拦截率、Token消耗、缓存命中率与Top3会话',
+    description: '查看拦截率、Token 消耗、缓存命中率与前三会话；私聊另显示运行提示',
     parameters: { type: 'object', properties: {} },
-    async execute() {
+    async execute(_args, { event }) {
+      const denied = '仅限机器人管理员本人使用此指令。';
+      try {
+        if (!event || event.forwarded || (event.synthetic && !event.humanInput)
+          || ctx.get('auth')?.isAdmin(event) !== true) return denied;
+      } catch { return denied; }
+      const hints = event.chatType === 'private' ? `\n\n${operations.summary()}` : '';
       try {
         const summary = getSummary('24h');
         const top3 =
@@ -727,10 +850,10 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 总Token: ${summary.totalTokens} (输入 ${summary.promptTokens} / 输出 ${summary.completionTokens})
 缓存节省比: ${(summary.cacheHitRate * 100).toFixed(1)}% (命中 ${summary.cachedTokens})
 Top3会话:
-${top3}`;
+${top3}${hints}`;
       } catch (error) {
         log.error('读取统计摘要失败', error);
-        return '统计读取失败，请稍后重试；若持续失败请查看服务端日志。';
+        return `统计读取失败，请稍后重试；若持续失败请查看服务端日志。${hints}`;
       }
     },
   });

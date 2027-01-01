@@ -210,22 +210,31 @@ export function decodeTranscribeAudio(
   };
 }
 
-/** WebChat 数据文件上传：只收 data URL，按扩展名限定类型，单文件 ≤20MB / 单次 ≤24MB。 */
-export function decodeFiles(value: unknown): { items: Array<InboundFile & { bytes: number }>; error?: string } {
+/** 历史版本引用与直接上传共用类型、内容和配额检查。引用只能由服务端解析。 */
+export function decodeFiles(value: unknown, resolve: (cursor: unknown, file: string, sha256: unknown) => Buffer): { items: Array<InboundFile & { bytes: number }>; error?: string } {
   if (!Array.isArray(value)) return { items: [] };
   const items: Array<InboundFile & { bytes: number }> = [];
+  if (value.length > MAX_FILE_UPLOADS) return { items, error: '每次最多发送 6 个文件' };
   let total = 0;
-  for (const raw of value.slice(0, MAX_FILE_UPLOADS)) {
+  for (const raw of value) {
     if (!raw || typeof raw !== 'object') return { items, error: '附件格式不正确' };
-    const item = raw as { name?: unknown; data?: unknown };
-    const name = path.basename(String(item.name ?? '').trim()).slice(0, 120);
+    const item = raw as { name?: unknown; data?: unknown; delivery?: { path?: unknown; cursor?: unknown; sha256?: unknown } };
+    const ref = item.delivery;
+    if (ref !== undefined && (!ref || typeof ref.path !== 'string' || item.data !== undefined || item.name !== undefined)) return { items, error: '交付引用格式不正确' };
+    const name = path.basename(String(ref ? ref.path : item.name ?? '').trim()).slice(0, 120);
     const ext = path.extname(name).toLowerCase();
     const mime = INBOX_FILE_MIME[ext];
     if (!name || !mime) return { items, error: `仅支持 csv / xlsx / pdf / txt / md / json / html 文件（收到 ${name || '未命名'}）` };
-    const dataUrl = typeof item.data === 'string' ? item.data.trim() : '';
-    const match = dataUrl.match(/^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
-    if (!match) return { items, error: `${name}：只支持 data URL 上传` };
-    const bytes = Buffer.from(match[2]!.replace(/\s+/g, ''), 'base64');
+    let bytes: Buffer;
+    if (ref && typeof ref.path === 'string') {
+      try { bytes = resolve(ref.cursor, ref.path, ref.sha256); }
+      catch { return { items, error: '交付版本已清理或无法核实，请移除附件后重试。' }; }
+    } else {
+      const dataUrl = typeof item.data === 'string' ? item.data.trim() : '';
+      const match = dataUrl.match(/^data:([a-z0-9.+-]+\/[a-z0-9.+-]+);base64,([\s\S]+)$/i);
+      if (!match) return { items, error: `${name}：只支持 data URL 上传` };
+      bytes = Buffer.from(match[2]!.replace(/\s+/g, ''), 'base64');
+    }
     if (bytes.byteLength === 0) return { items, error: `${name} 内容为空` };
     if (bytes.byteLength > MAX_FILE_BYTES) return { items, error: `${name} 超过单文件 20MB 上限` };
     total += bytes.byteLength;

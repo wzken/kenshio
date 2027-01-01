@@ -2,6 +2,11 @@ import { ArrowDownToLine, FileCode2, FileSpreadsheet, FileText, Image as ImageIc
 import * as React from 'react';
 import { authHeaders, cn } from '../../lib/utils';
 import type { ChatMessage, ChatFile } from './history';
+import type { DeliveryVersion } from './deliveries';
+
+export function downloadKey(sessionId: string, cursor: number, version: DeliveryVersion) {
+  return JSON.stringify([sessionId, cursor, version.path, version.sha256]);
+}
 
 export function fileNameOf(file: ChatFile): string {
   if (file.name) return file.name;
@@ -22,9 +27,10 @@ interface Props {
   activeId: string;
   message: ChatMessage;
   setPreviewImage: (src: string) => void;
-  downloadFile: (file: ChatFile) => Promise<void>;
-  downloading: string;
-  setActivePanel: (panel: 'artifacts') => void;
+  downloadFile: (file: ChatFile, message: ChatMessage) => Promise<void>;
+  downloading: ReadonlySet<string>;
+  openArtifact: (id: string) => void;
+  continueEditing: (version: DeliveryVersion, cursor: number) => void;
 }
 
 function Speech({ src, cursor }: { src: string; cursor: number }) {
@@ -60,7 +66,7 @@ function Speech({ src, cursor }: { src: string; cursor: number }) {
   );
 }
 
-export function MessageAttachments({ activeId, message, setPreviewImage, downloadFile, downloading, setActivePanel }: Props) {
+export function MessageAttachments({ activeId, message, setPreviewImage, downloadFile, downloading, openArtifact, continueEditing }: Props) {
   return (
     <>
       {/* 语音消息（TTS 出站语音或用户语音附件） */}
@@ -106,12 +112,16 @@ export function MessageAttachments({ activeId, message, setPreviewImage, downloa
                 : /\.(py|js|ts|json|html|css)$/i.test(name)
                   ? FileCode2
                   : FileText;
-            const downloadable = Boolean(file.file || file.url);
+            const version = message.versions?.find(item => item.path === file.file);
+            const downloadable = Boolean(file.file ? version : file.url);
+            const busy = !!version && downloading.has(downloadKey(activeId, message.cursor, version));
             return (
               <button
                 key={`${name}-${fileIndex}`}
                 type="button"
-                onClick={() => { if (downloadable) void downloadFile(file); }}
+                disabled={!downloadable || busy}
+                aria-busy={busy}
+                onClick={() => void downloadFile(file, message)}
                 className="flex items-center gap-3 rounded-xl border border-zinc-200/90 bg-white px-3 py-2.5 text-left text-[13px] text-zinc-700 shadow-2xs transition-[background-color,border-color,color,box-shadow,opacity,transform] hover:border-teal-400/70 hover:bg-teal-50/40 dark:border-zinc-800 dark:bg-zinc-950/90 dark:text-zinc-200 dark:hover:border-teal-500/50 dark:hover:bg-teal-950/25"
               >
                 <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-teal-50 text-teal-700 dark:bg-teal-950/60 dark:text-teal-300">
@@ -125,12 +135,12 @@ export function MessageAttachments({ activeId, message, setPreviewImage, downloa
                     </span>
                     <span>
                       {downloadable
-                        ? downloading === name ? '正在准备下载…' : '点击下载产物'
-                        : '已存入当前会话工作区'}
+                        ? version ? `${busy ? '正在准备下载…' : '下载此版'} · ${version.sha256.slice(0, 8)}` : '打开外部链接'
+                        : message.role === 'user' ? '随消息提交的附件' : '无版本记录，无法核实原件'}
                     </span>
                   </span>
                 </span>
-                {downloadable && downloading === name ? (
+                {busy ? (
                   <Loader2 className="size-4 shrink-0 animate-spin text-teal-600" />
                 ) : downloadable ? (
                   <ArrowDownToLine className="size-4 shrink-0 text-zinc-400" />
@@ -145,6 +155,7 @@ export function MessageAttachments({ activeId, message, setPreviewImage, downloa
       {message.deliverables && message.deliverables.length > 0 && (
         <div className="grid gap-2 sm:grid-cols-2">
           {message.deliverables.map((deliverable, deliverableIndex) => {
+            const version = message.versions?.find(item => item.path === deliverable.path);
             const name =
               deliverable.title ||
               deliverable.path.split(/[\\/]/).pop() ||
@@ -161,7 +172,8 @@ export function MessageAttachments({ activeId, message, setPreviewImage, downloa
               <button
                 key={`${deliverable.path}-${deliverableIndex}`}
                 type="button"
-                onClick={() => setActivePanel('artifacts')}
+                disabled={!version}
+                onClick={() => openArtifact(`${message.atomId}-deliverable-${deliverableIndex}`)}
                 className="flex items-center gap-3 rounded-xl border border-teal-200/70 bg-teal-50/40 px-3 py-2.5 text-left text-[13px] text-zinc-700 shadow-2xs transition-colors hover:border-teal-400/70 hover:bg-teal-50 dark:border-teal-900/60 dark:bg-teal-950/20 dark:text-zinc-200 dark:hover:border-teal-500/50 dark:hover:bg-teal-950/35"
               >
                 <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-teal-600/10 text-teal-700 dark:bg-teal-400/10 dark:text-teal-300">
@@ -172,7 +184,7 @@ export function MessageAttachments({ activeId, message, setPreviewImage, downloa
                     {name}
                   </span>
                   <span className="mt-0.5 block truncate text-[12px] text-zinc-400">
-                    交稿产物 · {deliverable.kind}
+                    {version ? `预览此版 · ${version.sha256.slice(0, 8)}` : '无版本记录，无法核实原件'}
                   </span>
                 </span>
                 <PanelRightOpen className="size-4 shrink-0 text-teal-600 dark:text-teal-300" />
@@ -181,6 +193,15 @@ export function MessageAttachments({ activeId, message, setPreviewImage, downloa
           })}
         </div>
       )}
+      {message.role === 'assistant' && !message.snapshot && message.versions?.map(version =>
+        !version.path.startsWith('data/cache/tool-spill/') && /\.(csv|xlsx|pdf|txt|md|json|html)$/i.test(version.path)
+          && version.bytes > 0 && version.bytes <= 20 * 1024 * 1024 && (
+          <button type="button" key={version.path} className="block max-w-full truncate text-xs text-[var(--coss-brand-fg)] hover:underline"
+            title="把交付时的版本加到输入框，发送时重新核实，不覆盖现有文件"
+            onClick={() => continueEditing(version, message.cursor)}>
+            继续编辑此版 · {version.path.split('/').pop()} · {version.sha256.slice(0, 8)}
+          </button>
+        ))}
     </>
   );
 }

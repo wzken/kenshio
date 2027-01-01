@@ -2,12 +2,15 @@ import type {
   Decision,
   ReplyContent,
   ToolCompletion,
+  ToolExecution,
   ToolInfo,
   ToolPolicy,
   ToolSpec,
   UnifiedMessageEvent,
 } from '../contracts.ts';
 import { createDeadline, raceWithSignal, timeoutOf } from './timeout.ts';
+import { actionIdentity, claimActionCall, currentActionAllowed } from './action-receipts.ts';
+import { canonicalJson } from './canonical-json.ts';
 
 export const DEFAULT_TOOL_TIMEOUT_MS = 15_000;
 export const MAX_TOOL_TIMEOUT_MS = 120_000;
@@ -52,6 +55,8 @@ export class ToolDeniedError extends Error {
 }
 
 export interface ToolInterceptionHooks {
+  isAdmin?(event: UnifiedMessageEvent): boolean;
+  guard?(exec: ToolExecution): { deny: string } | void;
   settled?(completion: ToolCompletion): void;
   /** 返回 deny 时工具不执行；返回 undefined/allow 继续。抛错/超时一律 fail-closed。 */
   pre?(
@@ -370,6 +375,32 @@ export class ToolRegistry {
   ): Promise<{ outcome: 'success' | 'denied'; value: string | ReplyContent }> {
     // 预取消必须在任何策略钩子之前短路：既不能跑 pre，也不能启动执行计时器。
     if (signal?.aborted) throw cancellationError();
+    const binding = claimActionCall(view.entry, event);
+    const identity = event && actionIdentity(event);
+    const approvedArgs = view.entry.spec.action && canonicalJson(args);
+    const assertAuthorized = (recheckGuard = false): void => {
+      if (signal?.aborted) throw cancellationError();
+      if (view.entry.spec.action && recheckGuard && this.hooks.guard) {
+        const { exposedName: toolName, plugin } = view.entry;
+        let veto;
+        try {
+          veto = this.hooks.guard({ toolName, plugin, args, event, signal });
+        } catch {
+          if (signal?.aborted) throw cancellationError();
+          throw new ToolDeniedError(toolName, '工具权限复核失败');
+        }
+        if (veto) throw new ToolDeniedError(toolName, veto.deny);
+      }
+      const current = this.resolveView(view.entry);
+      if (!this.entries.includes(view.entry) || !current.enabled
+        || (event && view.entry.spec.action && !currentActionAllowed(event, view.entry.plugin, view.entry.exposedName))
+        || (event && actionIdentity(event) !== identity) || (binding && !binding.current())
+        || (approvedArgs !== undefined && canonicalJson(args) !== approvedArgs)
+        || (current.scope !== 'all' && (current.scope !== view.scope || current.scope !== event?.chatType))
+        || (current.adminOnly && (!view.adminOnly || !event || this.hooks.isAdmin?.(event) !== true))) {
+        throw new ToolDeniedError(view.entry.exposedName, '工具或其权限在等待期间已变更');
+      }
+    };
 
     // 前置策略链与人工审批都在工具执行计时器之外。任何异常/超时都 fail-closed。
     if (this.hooks.pre) {
@@ -396,36 +427,50 @@ export class ToolRegistry {
 
     // 只有 execute 本体消耗工具执行超时；pre/审批/清理/post 均不计入。
     const deadline = createDeadline(signal, view.timeoutMs, 'TOOL_EXECUTE');
-
+    let action: ReturnType<NonNullable<typeof binding>['reserve']>;
     const execPromise = Promise.resolve().then(() => {
       if (deadline.signal.aborted) {
         throw deadline.signal.reason instanceof Error
           ? deadline.signal.reason
           : cancellationError();
       }
-      const current = this.resolveView(view.entry);
-      if (!this.entries.includes(view.entry) || !current.enabled
-        || (current.scope !== 'all' && current.scope !== view.scope)
-        || (current.adminOnly && !view.adminOnly)) {
-        throw new ToolDeniedError(view.entry.exposedName, '工具或其权限在等待期间已变更');
+      assertAuthorized(true);
+      const input = args as Record<string, unknown>;
+      if (binding) {
+        action = binding.reserve(input);
+        if (!action) return '本轮已提交相同操作，未重复执行。请根据已有结果答复或查询当前状态。';
       }
-      return view.entry.spec.execute(args as Record<string, unknown>, { event, signal: deadline.signal });
+      return view.entry.spec.execute(input, {
+        event, signal: deadline.signal,
+        ...(action ? { reportAction: action.reportAction } : {}),
+        ...(view.entry.spec.action ? { assertAuthorized: () => {
+          deadline.signal.throwIfAborted();
+          assertAuthorized(true);
+        } } : {}),
+      });
     });
     let rawResult: string | ReplyContent;
     try {
       rawResult = await raceWithSignal(execPromise, deadline.signal);
     } catch (err) {
-      if (!deadline.signal.aborted) throw err;
+      if (!signal?.aborted) action?.publish(true);
+      if (!deadline.signal.aborted) {
+        if (action && !(err instanceof ToolDeniedError)) throw new Error('操作结果无法确认，请先查询当前状态，不要重复执行。');
+        throw err;
+      }
       deadline.dispose();
       // 已协作结束的工具立即退出，未结束的工具最多等完宽限。
       await waitForCleanup(execPromise, this.cleanupGraceMs);
       if (timeoutOf(deadline.signal, 'TOOL_EXECUTE')) throw new ToolTimeoutError(view.entry.exposedName, view.timeoutMs);
       throw cancellationError();
     } finally {
+      action?.seal();
       deadline.dispose();
     }
 
     if (signal?.aborted) throw cancellationError();
+    if (view.entry.spec.action) assertAuthorized();
+    if (binding && !action) return { outcome: 'denied', value: rawResult };
     if (this.hooks.post) {
       try {
         const verdict = await raceWithSignal(
@@ -437,10 +482,13 @@ export class ToolRegistry {
         }
       } catch (err) {
         if (signal?.aborted) throw cancellationError();
+        if (view.entry.spec.action) return { outcome: 'denied', value: '操作结果未通过后置校验，未展示。请勿重复执行。' };
         console.error('[tool-registry] post-execute hook error (按原结果处理):', err);
       }
     }
     if (signal?.aborted) throw cancellationError();
+    if (view.entry.spec.action) assertAuthorized();
+    action?.publish();
     return { outcome: 'success', value: rawResult ?? '' };
   }
 }

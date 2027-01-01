@@ -42,6 +42,7 @@ import {
   type BuiltinEmbedderProvider,
 } from './embed.ts';
 import { createChatPriorityGate } from './priority-gate.ts';
+import { RouteHealth, type Candidate } from './health.ts';
 import { isDecisionModel, callDecisionModel } from './decisions-driver.ts';
 import { buildJudgePrompt, parseJudgeResponse } from './judge.ts';
 import { discoverFromSource } from './models/discovery.ts';
@@ -52,6 +53,7 @@ import {
   executeCandidateWithHealing,
   readFileSignature,
   resolveRoleCandidates,
+  type RetryBudget,
 } from './routing.ts';
 import { DEFAULT_MAX_IMAGE_BYTES, type ImageResizerFn } from './sanitize.ts';
 import { configureSystemProxy, systemProxyFetch } from '../../runtime/proxy.ts';
@@ -172,6 +174,7 @@ export interface LlmRouterConfig {
 export class LlmRouterService extends Service implements LlmService {
   private readonly ownerCtx: Context;
   private readonly runWithPriority = createChatPriorityGate();
+  private readonly health = new RouteHealth();
   private readonly log: PluginLogger;
   private readonly dataDir?: string;
   private retryCount = 2;
@@ -401,6 +404,14 @@ export class LlmRouterService extends Service implements LlmService {
     return inferred;
   }
 
+  private candidates(uids: readonly string[]): Candidate[] {
+    return uids.map(uid => {
+      const { entry, override, capabilities, quirks } = this.getEffectiveMeta(uid);
+      return this.health.candidate(uid, [this.findEndpoint(entry.endpointId), override, capabilities, quirks,
+        entry.defaultParams, entry.maxOutputTokens, entry.contextWindow]);
+    });
+  }
+
   private getEffectiveMeta(uid: string): {
     entry: ModelCatalogEntry;
     override?: ModelOverrideEntry;
@@ -443,9 +454,10 @@ export class LlmRouterService extends Service implements LlmService {
       : req;
 
     let lastError: unknown;
-    for (const uid of uids) {
+    const budget = { retries: this.retryCount, heals: 0 };
+    for (const candidate of this.health.select(this.candidates(uids))) {
       try {
-        return await this.chatCandidate(uid, effectiveReq, roleConfig, extra, streamState);
+        return await this.chatCandidate(candidate, effectiveReq, roleConfig, extra, streamState, budget);
       } catch (err) {
         lastError = err;
         if (
@@ -463,25 +475,27 @@ export class LlmRouterService extends Service implements LlmService {
 
   /** 只跑一个指定候选；judge 需要严格控制主/备顺序时直接复用。 */
   private async chatCandidate(
-    uid: string,
+    { uid, health }: Candidate,
     req: ChatRequest,
     roleConfig: RoleRouteConfig | undefined,
     extra: { responseFormatJson?: boolean },
     streamState: { emittedDelta: boolean },
+    budget: RetryBudget,
     skipImageCaption = false,
   ): Promise<ChatResult> {
     const blockText = req.systemBlocks?.map((block) => block.text).join('\n\n');
     const request: ChatRequest = blockText ? { ...req, systemPrompt: blockText } : req;
     const captionedRequest = skipImageCaption
       ? request
-      : await this.captionImagesForNonVisionCandidate(uid, request);
+      : await this.captionImagesForNonVisionCandidate(uid, request, budget);
     return executeCandidateWithHealing({
       uid,
       req: captionedRequest,
       roleConfig,
       responseFormatJson: extra.responseFormatJson,
       streamState,
-      retryCount: this.retryCount,
+      budget,
+      health,
       retryBaseDelayMs: this.retryBaseDelayMs,
       maxImageEdge: this.maxImageEdge,
       maxImageBytes: this.maxImageBytes,
@@ -504,11 +518,12 @@ export class LlmRouterService extends Service implements LlmService {
 
   /**
    * 非视觉目标模型的识图回退：先用视觉模型把图片转成文字，再执行原请求。
-   * 任意失败都退回 sanitize 的 `[图片]` 占位，绝不阻断主请求。
+   * 常规失败退回 `[图片]`；取消、安全拒绝和预算耗尽不得继续发送主请求。
    */
   private async captionImagesForNonVisionCandidate(
     targetUid: string,
     req: ChatRequest,
+    budget: RetryBudget,
   ): Promise<ChatRequest> {
     if (!this.imageCaption || !this.hasImages(req)) return req;
     const target = this.getEffectiveMeta(targetUid);
@@ -517,7 +532,13 @@ export class LlmRouterService extends Service implements LlmService {
     // An explicitly pinned caption provider is not permission to send images
     // elsewhere. Only the normal vision route can use its configured fallback.
     const pinned = this.defaultImageCaptionProviderId;
-    const candidates = pinned ? [pinned] : this.resolveChatCandidates('vision').uids;
+    const candidates = (pinned ? [pinned] : this.resolveChatCandidates('vision').uids).filter(uid => {
+      const parts = splitModelUid(uid);
+      const endpoint = parts && this.findEndpoint(parts.endpointId);
+      if (!endpoint || endpoint.protocol === 'builtin' || this.endpointsConfig.overrides?.[uid]?.enabled === false) return false;
+      const caps = this.getEffectiveMeta(uid).capabilities;
+      return caps.vision && !caps.embedding && !caps.decision;
+    });
     if (!candidates.length) return req;
 
     const messages: ChatRequest['messages'] = [];
@@ -532,7 +553,7 @@ export class LlmRouterService extends Service implements LlmService {
           content.push(part);
           continue;
         }
-        const caption = await this.captionOneImage(candidates, part, req.signal);
+        const caption = await this.captionOneImage(candidates, part, req, budget);
         content.push({
           type: 'text',
           text: caption ? `[图片描述] ${caption}` : '[图片]',
@@ -546,18 +567,15 @@ export class LlmRouterService extends Service implements LlmService {
   private async captionOneImage(
     candidates: readonly string[],
     image: Extract<ContentPart, { type: 'image' }>,
-    signal?: AbortSignal,
+    { signal, attemptBudget }: ChatRequest,
+    budget: RetryBudget,
   ): Promise<string> {
-    for (const providerUid of candidates) {
+    for (const candidate of this.health.select(this.candidates(candidates))) {
       signal?.throwIfAborted();
-      const parts = splitModelUid(providerUid);
-      const endpoint = parts && this.findEndpoint(parts.endpointId);
-      if (!endpoint || endpoint.protocol === 'builtin' || this.endpointsConfig.overrides?.[providerUid]?.enabled === false) continue;
       try {
-        const caps = this.getEffectiveMeta(providerUid).capabilities;
-        if (!caps.vision || caps.embedding || caps.decision) continue;
-        const result = await this.chatCandidate(providerUid, {
-          model: { uid: providerUid },
+        const result = await this.chatCandidate(candidate, {
+          model: { uid: candidate.uid },
+          attemptBudget,
           task: 'vision',
           sessionId: 'sys:image-caption',
           messages: [{
@@ -568,11 +586,14 @@ export class LlmRouterService extends Service implements LlmService {
             ],
           }],
           ...(signal ? { signal } : {}),
-        }, undefined, {}, { emittedDelta: false }, true);
+        }, undefined, {}, { emittedDelta: false }, budget, true);
         if (result.text.trim()) return result.text.trim();
       } catch (err) {
         signal?.throwIfAborted();
-        if (classifyLlmError(err, { signal }).disposition === 'stop') break;
+        const classification = classifyLlmError(err, { signal });
+        if (classification.code === 'CONTENT_FILTER' || classification.code === 'ABORTED'
+          || (err as { code?: string } | null)?.code === 'ATTEMPT_BUDGET_EXHAUSTED') throw err;
+        if (classification.disposition === 'stop') break;
       }
     }
     return '';
@@ -585,7 +606,7 @@ export class LlmRouterService extends Service implements LlmService {
   resolveModelInfo(task: ChatRequest['task'], model?: string): ModelInfo {
     this.syncConfigFromDisk();
     const { uids, roleConfig } = this.resolveChatCandidates(task, model);
-    const uid = uids[0];
+    const uid = this.candidates(uids).find(item => item.health.available)?.uid ?? uids[0];
     if (!uid) throw new NoModelConfiguredError(task);
     const meta = this.getEffectiveMeta(uid);
     const params = mergeModelCallParams(
@@ -617,12 +638,14 @@ export class LlmRouterService extends Service implements LlmService {
     // judge 的主/备链可以混排「普通 LLM」与「决策模型」：
     // - 决策模型（Jev / gemini-decision / capabilities.decision）走 /decisions；
     // - 普通 LLM 走 judge.ts 的结构化 JSON Prompt；
-    // 任一候选失败（含决策接口 4xx/5xx）按顺序回退到下一个。
+    // 仅在分类允许时回退；安全拒绝、取消和预算耗尽立即终止。
     const streamState = { emittedDelta: false };
     const { systemPrompt, userPrompt } = buildJudgePrompt(req);
     let lastError: unknown;
 
-    for (const uid of uids) {
+    const budget = { retries: this.retryCount, heals: 0 };
+    for (const candidate of this.health.select(this.candidates(uids))) {
+      const { uid, health } = candidate;
       const parts = splitModelUid(uid);
       const endpoint = parts ? this.findEndpoint(parts.endpointId) : undefined;
       if (!parts || !endpoint) {
@@ -645,28 +668,37 @@ export class LlmRouterService extends Service implements LlmService {
           lastError = new Error(`Decisions API is not supported for protocol "${endpoint.protocol}"`);
           continue;
         }
+        let started = false;
         try {
-          return await callDecisionModel({
+          const answers = await callDecisionModel({
             endpoint,
             protocol: endpoint.protocol,
             modelId: parts.modelId,
             modelUid: uid,
             request: req,
             fetchImpl: this.fetchImpl,
+            beforeFetch: () => { req.attemptBudget?.take(); started = true; },
             onUsage: (usage) => this.ownerCtx.emit('llm/usage', usage),
           });
+          req.signal?.throwIfAborted();
+          health.record();
+          return answers;
         } catch (err) {
           lastError = err;
-          if (classifyLlmError(err, { signal: req.signal }).disposition === 'stop') throw err;
+          req.signal?.throwIfAborted();
+          const classification = classifyLlmError(err, { signal: req.signal });
+          if (started) health.record(classification.code, classification.retryAfterMs);
+          if (classification.disposition === 'stop') throw err;
           continue;
         }
       }
 
       try {
         const res = await this.chatCandidate(
-          uid,
+          candidate,
           {
             model: { ...(req.model ?? {}), uid },
+            attemptBudget: req.attemptBudget,
             task: 'judge',
             sessionId: 'sys:judge',
             systemPrompt,
@@ -676,6 +708,7 @@ export class LlmRouterService extends Service implements LlmService {
           roleConfig,
           { responseFormatJson: true },
           streamState,
+          budget,
         );
         try {
           return parseJudgeResponse(res.text, req.questions);

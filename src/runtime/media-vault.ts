@@ -36,10 +36,11 @@ import {
 } from '../contracts.ts';
 import { buildFtsQuery, indexAtomFts, segmentForFts } from '../ledger/indexes.ts';
 import { LONG_TERM_SOURCE_SQL } from '../ledger/learning-policy.ts';
+import { memoryConsentSnapshot, memoryConsentSql, memoryConsentText, modelUseSql } from '../ledger/memory-consent.ts';
 import { getLedgerMeta, setLedgerMetaValue } from '../ledger/schema.ts';
 import { createPrivacyWall, parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
-import { createMemeSharing, type SharingStatus } from './meme-sharing.ts';
-import { detectMediaFormat } from './media-ingest.ts';
+import { createMemeSharing, SharedCopyConflict, type SharingStatus } from './meme-sharing.ts';
+import { detectMediaFormat, mediaFilterStage } from './media-ingest.ts';
 
 /**
  * MediaVault：内容寻址存储 + 单表元数据 + fts_media + vec_media。
@@ -274,9 +275,15 @@ function validMediaViewer(viewer: PrivacyViewer): boolean {
   return !!scope && scope.network !== 'persona' && scope.network === viewer.network && scope.chatType === viewer.chatType;
 }
 
+function validSearch(query: MediaSearchQuery): boolean {
+  return validMediaViewer(query.viewer) && query.scopeKey === query.viewer.scopeKey && query.visibility ===
+    (String(query.scopeKey) === 'global' ? 'public' : query.viewer.chatType === 'group' ? 'group_shared' : 'private');
+}
+
 interface ScopedImportResult extends MediaImportResult { insertedSeqs: number[] }
 
 export interface ScopedMediaVault extends MediaVault {
+  inboundHold(asset: MediaAsset): 'rejected' | 'held' | undefined;
   importBundle(bundle: Uint8Array, options?: { confirmPublic?: boolean }): Promise<ScopedImportResult>;
   sharing(sha256: string, scopeKey: string): SharingStatus | undefined;
   changeSharing(sha256: string, scopeKey: string, action: 'publish' | 'withdraw', version: string): MediaAsset;
@@ -300,6 +307,7 @@ export interface ScopedMediaVault extends MediaVault {
   readInboundFile(input: {
     assetId: string;
     viewer: PrivacyViewer;
+    currentInputs?: readonly string[];
   }): Promise<{ asset: MediaAsset; data: Uint8Array } | undefined>;
 }
 
@@ -325,6 +333,65 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
   const collectMemes = options.memeCollectionEnabled !== false;
   const autoIntakeMemes = collectMemes && options.autoIntakeMemes !== false;
   const autoApproveMemes = options.autoApproveMemes !== false;
+  const privacy = options.privacy ?? createPrivacyWall(db);
+  // A later refusal can belong to a different input than the original asset
+  // (e.g. after a transient ASR failure). The runner appends these vetoes with
+  // the input, never as a learnable media link. Cache only those hashes, not
+  // mutable consent, modelUse, or a grant. Never advance on a rolled-back write.
+  const latest = db.prepare<[], number>('SELECT seq FROM atoms ORDER BY seq DESC LIMIT 1').pluck();
+  const refusals = new Map<string, { through: number; hashes: Set<string> }>();
+  function rejected(row: MediaRow): boolean {
+    const scope = parseScopeKey(row.scope_key);
+    if (!scope || (row.kind !== 'image' && row.kind !== 'audio')) return false;
+    const through = latest.get() ?? 0;
+    const previous = refusals.get(row.scope_key);
+    if (previous?.through === through) return previous.hashes.has(row.sha256);
+    const wall = privacy.clause({ ...scope, scopeKey: row.scope_key as ScopeKey }, 'a', { visibilityOnly: true });
+    const additions = db.prepare<unknown[], string>(`SELECT j.value FROM atoms a,
+      json_each(CASE WHEN instr(a.meta,'"rejectedMediaShas"') AND json_valid(a.meta) THEN a.meta END,'$.rejectedMediaShas') j
+      WHERE a.scope_key=? AND a.visibility=? AND a.kind='utterance' AND a.seq>? AND a.seq<=? AND ${wall.sql}
+        AND j.type='text'`).pluck().all(row.scope_key, scope.chatType === 'group' ? 'group_shared' : 'private',
+          previous?.through ?? 0, through, ...wall.params);
+    if (db.inTransaction) return !!previous?.hashes.has(row.sha256) || additions.includes(row.sha256);
+    const hashes = previous?.hashes ?? new Set<string>();
+    for (const sha of additions) if (SHA_RE.test(sha)) hashes.add(sha);
+    if (!previous && refusals.size >= 64) refusals.delete(refusals.keys().next().value!);
+    refusals.set(row.scope_key, { through, hashes });
+    return hashes.has(row.sha256);
+  }
+
+  // Only the exact, current pending file may be opened by its own turn. A
+  // session-only message is still a chat source, not a long-term grant.
+  const source = db.prepare<unknown[], { allowed: number; legacy: number; text: string }>(`SELECT
+    a.visibility=? AND a.kind='utterance' AND a.is_active=1 AND ${memoryConsentSql('a', undefined, 'current')}
+      AND (${modelUseSql('a')} OR (? AND CASE WHEN json_valid(a.meta) THEN a.media_sha256=? OR
+        (json_type(a.meta,'$.inboundMediaShas')='array' AND EXISTS
+          (SELECT 1 FROM json_each(a.meta,'$.inboundMediaShas') WHERE value=?)) END)) AS allowed,
+    CASE WHEN json_valid(a.meta) THEN json_extract(a.meta,'$.modelUse')='blocked'
+      AND json_type(a.meta,'$.rejectedMediaShas') IS NULL END AS legacy,
+    CASE WHEN ? THEN ${memoryConsentText('a')} ELSE '' END AS text
+    FROM atoms a WHERE a.id=? AND a.scope_key=?`);
+  function held(row: MediaRow, access?: { requireSource: true; currentInputs?: readonly string[] }): 'rejected' | 'held' | undefined {
+    try {
+      const scope = parseScopeKey(row.scope_key);
+      if (row.scope_key === 'global' ? row.visibility !== 'public'
+        : !scope || row.visibility !== (scope.chatType === 'group' ? 'group_shared' : 'private')) return 'held';
+      if (rejected(row)) return 'rejected';
+      if (!row.source_atom_id) return;
+      const consent = memoryConsentSnapshot(db, row.scope_key as ScopeKey);
+      const current = row.role === 'file' && access?.currentInputs?.includes(row.source_atom_id);
+      const original = source.get(row.visibility, current ? 1 : 0, row.sha256, row.sha256,
+        consent.topics.length ? 1 : 0, row.source_atom_id, row.scope_key);
+      // Ingest precedes the source insert. That gap does not grant search or file access.
+      if (!original && access?.requireSource) return 'held';
+      if (original?.legacy) return 'rejected';
+      if (original && (!original.allowed || consent.restricted(original.text) || consent.restricted(searchableText(row)))) return 'held';
+    } catch { return 'held'; }
+  }
+
+  function vectorAllowed(row: MediaRow): boolean {
+    return !held(row) && (row.scope_key !== 'global' || shares.readable(row.seq, 'global'));
+  }
   /** vec 表就绪标记：只做一次惰性建表（DDL 必须在事务外）。 */
   let vecReady = false;
   // 运行期可覆盖：内核在 llm 就绪后调用 registerEnricher('vision'|'asr', ...)。
@@ -429,7 +496,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
 
   /** 把一条资产（图文混合优先，缺失时回退文本）写入 `vec_media`；任何失败都只降级，不影响主链。 */
   async function writeVector(row: MediaRow, signal?: AbortSignal): Promise<void> {
-    if (!embedder && !documentEmbedder) return;
+    if ((!embedder && !documentEmbedder) || !vectorAllowed(row)) return;
     const payload = searchableText(row).trim();
     let vector: Float32Array | null = null;
     if (documentEmbedder && (row.kind === 'image' || payload)) {
@@ -447,6 +514,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       }
     }
     if (!vector && embedder && payload) {
+      if (documentEmbedder && (!db.open || !rowBySeq(row.seq) || !vectorAllowed(row))) return;
       try {
         vector = await raceWithSignal(embedder(payload), signal);
       } catch {
@@ -456,7 +524,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     }
     signal?.throwIfAborted();
     if (!vector || vector.length === 0) return;
-    if (!rowBySeq(row.seq)) return; // An approved shared copy may have been withdrawn during embedding.
+    if (!db.open || !rowBySeq(row.seq) || !vectorAllowed(row)) return; // A copy can be withdrawn while the model is running.
     // 首次写入用真实向量维度建表：MRL 模型的实际输出长度才是 vec0 的正确维度。
     if (!tableExists(db, MEDIA_VEC_TABLE)) embedDim = vector.length;
     if (!ensureVecReady(embedDim)) return;
@@ -550,6 +618,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     }
 
     for (const id of targets) {
+      if (held({ ...row, source_atom_id: id }, { requireSource: true })) continue;
       const atom = db
         .prepare(`SELECT seq, content, enriched_text, (${LONG_TERM_SOURCE_SQL}) AS learnable FROM atoms a WHERE id = ? AND scope_key = ?`)
         .get(id, row.scope_key) as
@@ -628,7 +697,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     return seq;
   }
 
-  const shares = createMemeSharing({ db, privacy: options.privacy ?? createPrivacyWall(db), enabled: collectMemes,
+  const shares = createMemeSharing({ db, privacy, enabled: collectMemes,
     source(seq) { const row = rowBySeq(seq); return row && toAsset(row); },
     publish(asset, projection) {
       const bytes = fs.readFileSync(blobPath(asset.sha256, asset.ext));
@@ -654,12 +723,10 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
   function isScopeReadable(row: MediaRow, scopeKey: string): boolean {
     const scope = parseScopeKey(scopeKey);
     if (!scope && scopeKey !== 'global') return false;
-    if (row.scope_key === 'global') return row.visibility === 'public' && (scopeKey === 'global'
+    if (row.scope_key === 'global') return row.visibility === 'public' && !held(row) && (scopeKey === 'global'
       || (!row.source_atom_id && row.review_status === 'approved' && shares.readable(row.seq, scopeKey)));
     if (!scope || row.scope_key !== scopeKey) return false;
-    return scope.chatType === 'private'
-      ? row.visibility === 'private'
-      : row.visibility === 'group_shared';
+    return row.visibility === (scope.chatType === 'private' ? 'private' : 'group_shared') && !held(row, { requireSource: true });
   }
 
   /**
@@ -784,6 +851,10 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
   }
 
   const vault: ScopedMediaVault = {
+    inboundHold(asset) {
+      const row = rowBySha(asset.sha256, asset.scopeKey);
+      return row && row.visibility === asset.visibility ? held(row) : 'held';
+    },
     sharing(sha, scopeKey) {
       const row = rowBySha(sha, scopeKey);
       return row && shares.describe(row.seq, toAsset(row));
@@ -791,7 +862,11 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     changeSharing(sha, scopeKey, action, version) {
       const row = rowBySha(sha, scopeKey);
       if (!row) throw new Error('未找到指定范围的素材');
-      return toAsset(pullRow(shares.change(row.seq, action, version)));
+      const { sourceSeq, copySeq } = shares.change(row.seq, action, version);
+      // Only after commit, and only from the sanitized public row. Never reuse
+      // the group's vector: it can encode the original caption, OCR and tags.
+      if (copySeq !== undefined && vecAvailable) void writeVector(pullRow(copySeq)).catch(() => { /* FTS is already committed. */ });
+      return toAsset(pullRow(sourceSeq));
     },
     readable(sha, assetScope, viewerScope) {
       const row = rowBySha(sha, assetScope);
@@ -817,6 +892,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       }
       const digest = sha256(input.data);
       const existing = rowBySha(digest, String(input.scopeKey));
+      if (existing?.scope_key === 'global' && shares.isCopy(existing.seq)) throw new SharedCopyConflict(SharedCopyConflict.duplicate);
       if (existing) return toAsset(existing);
       const ext = extFor(input);
       const mime = input.mime?.toLowerCase() ?? MIME_BY_EXT[ext] ?? 'application/octet-stream';
@@ -876,13 +952,17 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       if (!privacy) return undefined;
       try {
         const clause = privacy.clause(input.viewer, undefined, { visibilityOnly: true });
-        const row = db
+        const rows = db
           .prepare(
             `SELECT * FROM media_assets
              WHERE sha256 = ? AND role = 'file' AND ${clause.sql}
-             ORDER BY seq ASC LIMIT 1`,
+             ORDER BY (scope_key = ?) DESC, seq ASC`,
           )
-          .get(assetId, ...(clause.params as string[])) as MediaRow | undefined;
+          .all(assetId, ...clause.params, input.viewer.scopeKey) as MediaRow[];
+        const row = rows.find(candidate => !held(candidate, {
+          requireSource: true,
+          currentInputs: candidate.scope_key === input.viewer.scopeKey ? input.currentInputs : undefined,
+        }));
         if (!row) return undefined;
         return { asset: toAsset(row), data: fs.readFileSync(blobPath(row.sha256, row.ext)) };
       } catch {
@@ -951,7 +1031,12 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       if (!scopeKey && (input.atomId || typeof input.atomSeq === 'number')) throw new Error('media enrichment atom scope unavailable');
       const row = rowBySha(input.sha256, scopeKey);
       if (!row) throw new Error(`media not found: ${input.sha256}`);
-      if (shares.isCopy(row.seq)) throw new Error('共享副本只读，请先在原群撤回共享');
+      if (shares.isCopy(row.seq)) throw new SharedCopyConflict();
+      const checkSource = (current: MediaRow) => {
+        const hold = held(current);
+        if (hold) throw Object.assign(new Error('素材来源暂不可用'), { code: hold === 'rejected' ? 'CONTENT_FILTER' : 'MEDIA_HELD' });
+      };
+      checkSource(row);
       const cached =
         input.force !== true &&
         (input.kind === 'vision'
@@ -965,10 +1050,17 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       const enricher = input.kind === 'vision' ? enrichers.vision : enrichers.asr;
       if (!enricher) throw new Error(`no ${input.kind} enricher configured`);
       const data = fs.readFileSync(blobPath(row.sha256, row.ext));
-      const result = await raceWithSignal<MediaVisionResult | MediaAsrResult>(
-        enricher({ asset: toAsset(row), data, signal }),
-        signal,
-      );
+      let result: MediaVisionResult | MediaAsrResult;
+      try {
+        result = await raceWithSignal<MediaVisionResult | MediaAsrResult>(enricher({ asset: toAsset(row), data, signal }), signal);
+      } catch (error) {
+        // Close the gap until the turn commits, including non-persisted turns.
+        const stage = mediaFilterStage(error);
+        if (input.backfillAtoms === false && stage && stage !== 'output') {
+          refusals.get(row.scope_key)?.hashes.add(row.sha256);
+        }
+        throw error;
+      }
       signal?.throwIfAborted();
 
       let caption = row.caption;
@@ -1007,6 +1099,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
           : {};
       db.transaction(() => {
         const current = pullRow(row.seq);
+        checkSource(current);
         if (current.review_status !== row.review_status || current.role !== row.role || current.scope_key !== row.scope_key
           || current.caption !== row.caption || current.mood_tags !== row.mood_tags || current.ocr_text !== row.ocr_text) {
           throw new Error('打标期间素材已变化，请刷新后重试');
@@ -1027,11 +1120,13 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       }).immediate();
       if (input.backfillAtoms !== false) backfillAtoms(pullRow(row.seq), { atomId: input.atomId, atomSeq: input.atomSeq });
       await writeVector(pullRow(row.seq), signal);
-      return { asset: toAsset(pullRow(row.seq)), cached: false, tokens: 0 };
+      const enriched = pullRow(row.seq);
+      checkSource(enriched);
+      return { asset: toAsset(enriched), cached: false, tokens: 0 };
     },
 
     search(query: MediaSearchQuery): MediaAsset[] {
-      if (!validMediaViewer(query.viewer) || query.scopeKey !== query.viewer.scopeKey) return [];
+      if (!validSearch(query)) return [];
       const limit = Math.max(1, Math.floor(query.limit ?? 20));
       return searchRows({
         text: query.text,
@@ -1047,7 +1142,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     embedQueryText,
 
     async searchHybrid(query: MediaSearchQuery): Promise<MediaAsset[]> {
-      if (!validMediaViewer(query.viewer) || query.scopeKey !== query.viewer.scopeKey) return [];
+      if (!validSearch(query)) return [];
       const embedding = query.embedding ?? (await embedQueryText(query.text));
       return vault.search(embedding ? { ...query, embedding } : query);
     },
@@ -1107,7 +1202,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
       // 提升为 meme 必须重新审核：否则任意私聊 ephemeral（默认 approved）一步就能变成全局表情包。
       const needsReview = role === 'meme' && row.role !== 'meme';
       if (needsReview && !collectMemes) throw new Error('表情收藏已关闭');
-      if (shares.isCopy(row.seq)) throw new Error('共享副本只读，请先撤回共享');
+      if (shares.isCopy(row.seq)) throw new SharedCopyConflict();
       if (role !== row.role) db.transaction(() => {
         shares.beforeEdit(row.seq);
         db.prepare('UPDATE media_assets SET role=?,review_status=? WHERE seq=?').run(role, needsReview ? 'pending' : row.review_status, row.seq);
@@ -1123,7 +1218,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
     ): MediaAsset {
       const row = rowBySha(sha256, scopeKey);
       if (!row) throw new Error(`media not found: ${sha256}`);
-      if (shares.isCopy(row.seq)) throw new Error('共享副本只读，请先撤回共享');
+      if (shares.isCopy(row.seq)) throw new SharedCopyConflict();
       if (decision !== row.review_status) db.transaction(() => {
         shares.beforeEdit(row.seq);
         db.prepare('UPDATE media_assets SET review_status = ? WHERE seq = ?').run(decision, row.seq);
@@ -1161,7 +1256,7 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
         binds.push(JSON.stringify(normalizeMoodTags(patch.moodTags)));
       }
       if ('scopeKey' in patch || 'visibility' in patch) throw new Error('不能通过修改素材更改共享范围');
-      if (shares.isCopy(row.seq)) throw new Error('共享副本只读，请先撤回共享');
+      if (shares.isCopy(row.seq)) throw new SharedCopyConflict();
       if (sets.length === 0) return toAsset(row);
       db.transaction(() => {
         shares.beforeEdit(row.seq);
@@ -1516,12 +1611,14 @@ export function createMediaVault(options: MediaVaultOptions): ScopedMediaVault {
             continue;
           }
           if (scopeKey === 'global' && (consent?.confirmPublic !== true || asset.sourceAtomId)) {
-            reject(filePath, '需单独确认公共库导入，带会话来源的素材不能直接公开');
+            // Reject the public entry, not the blob used by other scopes.
+            reject(rawSha, '需单独确认公共库导入，带会话来源的素材不能直接公开');
             continue;
           }
           const existing = rowBySha(rawSha, String(asset.scopeKey));
           if (existing) {
-            skipped += 1;
+            if (existing.scope_key === 'global' && shares.isCopy(existing.seq)) reject(rawSha, SharedCopyConflict.duplicate);
+            else skipped += 1;
             continue;
           }
           writeBlob(rawSha, ext, bytes);

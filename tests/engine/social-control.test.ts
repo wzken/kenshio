@@ -59,6 +59,11 @@ it('recognizes whole direct requests only; participation has no default and neve
   for (const line of ['让他安静一点', '这次我积极参与活动', '帮我把别的群改成叫我再说', '她说：不要主动跟我互动', '解释下确认相处 ABCD1234']) {
     expect(isSocialControl(line), line).toBe(false);
   }
+  expect(isSocialControl('小舟[1]，请不要主动跟我互动', '小舟[1]')).toBe(true);
+  expect(isSocialControl('小舟1，别拿我开玩笑', '小舟[1]')).toBe(false);
+  expect(isSocialControl('小舟号，别拿我开玩笑', '小舟')).toBe(false);
+  expect(isSocialControl('栞汐，别拿我开玩笑', '小舟')).toBe(false);
+  expect(isSocialControl('确认相处 ABCD1234', '确认相处')).toBe(true);
 });
 
 it.each([
@@ -321,6 +326,66 @@ it('keeps addressed group changes and confirmation codes local through the real 
   expect(h.db.prepare('SELECT COUNT(*) FROM atoms').pluck().get()).toBe(0);
   expect(JSON.stringify(h.db.prepare('SELECT * FROM turn_traces').all())).not.toContain(token.slice(-8));
   expect(h.db.prepare('SELECT COUNT(*) FROM effect_outbox WHERE reply_snapshot IS NOT NULL').pluck().get()).toBe(0);
+});
+
+it('accepts a bound persona salutation after a genuine @ without treating it as an alias or admin grant', async () => {
+  const h = await createLiveHarness({ admins: ['u1'], runnerConfig: { wakeWords: ['小灯'] } });
+  onTestFinished(() => h.close());
+  installSocialControl(h.ctx, false);
+  const people = h.ctx.cognitive.personas;
+  for (const [id, name] of [['global', '小星'], ['robot', '小月'], ['room', '小舟']] as const) people.create({ id, name, body: name });
+  people.setDefault('global');
+  people.bindSession('bot:qq', 'robot');
+  people.bindSession(scopeKey, 'room');
+  const store = createProactiveConfigStore(h.db);
+  const send = async (text: string, extra: Partial<UnifiedMessageEvent> = {}) => {
+    await h.send(groupEvent({ text, ...extra }));
+    const message = h.delivered.at(-1)?.content;
+    return typeof message === 'string' ? message : message?.text ?? '';
+  };
+  expect(await send('@Bot 小舟，麻烦你不要主动跟我互动', { senderId: 'u2' })).toContain('已在本群停止');
+  expect(excludedSpeakers(h.db, scopeKey)).toEqual(['u2']);
+  expect(await send('小舟，本群积极参与', { senderId: 'u2', senderRole: 'owner' })).toContain('只有 Bot 管理员');
+  const token = code(await send('@Bot 小舟，本群积极参与'));
+  await send(`小舟，${token}`, { isAtBot: false });
+  expect(store.get(scopeKey).stored).toBeNull();
+  expect(await send(`小舟：${token}`)).toContain('已将本群');
+  people.unbindSession(scopeKey, 'room');
+  expect(await send('小月，查看本群相处方式')).toContain('本群相处方式：积极参与');
+  people.unbindSession('bot:qq', 'robot');
+  expect(await send('小星，查看本群相处方式')).toContain('本群相处方式：积极参与');
+  expect(h.llm.calls).toHaveLength(0);
+  expect(h.db.prepare('SELECT COUNT(*) FROM atoms').pluck().get()).toBe(0);
+  expect(JSON.stringify(h.db.prepare('SELECT * FROM turn_traces').all())).not.toContain(token.slice(-8));
+});
+
+it.each(['prefix', 'binding', 'relaxed', 'rule'])('retains group-control isolation but refuses stale instructions after queued %s changes', async change => {
+  let chatWakePrefix = 'chat';
+  const h = await createLiveHarness({ admins: ['u1'], runnerGetConfig: () => ({ wakePrefixes: ['!'], chatWakePrefix }) });
+  onTestFinished(() => h.close());
+  installSocialControl(h.ctx, false);
+  const people = h.ctx.cognitive.personas;
+  people.create({ id: 'boat', name: '小舟', body: '小舟' });
+  people.bindSession(scopeKey, 'boat');
+  const observe = vi.fn();
+  h.ctx.on('bot/message-observe', observe);
+  h.ctx.on('turn/observed', observe);
+  const text = change === 'relaxed' ? '@Bot 小舟，不要主动跟我互动' : '@Bot !chat 小舟，不要主动跟我互动';
+  if (change === 'rule') h.ctx.pipeline.registerTurnRule({ id: 'change-prefix', resolve: () => {
+    chatWakePrefix = 'new';
+    return {};
+  } });
+  await h.runner.submit(groupEvent({ text }), undefined, undefined, () => {
+    if (change === 'prefix' || change === 'relaxed') chatWakePrefix = '';
+    if (change === 'binding') people.update('boat', { name: '小月' });
+  });
+  expect(excludedSpeakers(h.db, scopeKey)).toEqual([]);
+  expect(h.delivered).toHaveLength(1);
+  expect(h.delivered[0]?.content).toMatchObject({ text: expect.stringContaining('原群直接 @我') });
+  expect(observe).not.toHaveBeenCalled();
+  expect(h.llm.calls).toHaveLength(0);
+  expect(h.db.prepare('SELECT COUNT(*) FROM atoms').pluck().get()).toBe(0);
+  expect(JSON.stringify(h.db.prepare('SELECT * FROM turn_traces').all())).not.toContain('不要主动跟我互动');
 });
 
 it('consumes registered forwarded slash commands before tools and ordinary chat without swallowing unrelated forwards', async () => {

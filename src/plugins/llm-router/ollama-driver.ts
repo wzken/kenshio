@@ -11,6 +11,7 @@ import {
   LLM_STREAM_IDLE_MS,
   normalizeFinishReason,
   parseToolArguments,
+  rejectFiltered,
   streamErrorCode,
   UpstreamStreamError,
   withStreamContext,
@@ -111,6 +112,7 @@ function consumeOllamaChunk(
   onDelta?: (delta: { text?: string; reasoning?: string }) => void,
   secrets: readonly string[] = [],
 ): void {
+  rejectFiltered(chunk, state.sawEffectiveFrame);
   if (chunk.error !== undefined && chunk.error !== null) {
     const message = `Ollama stream error: ${describeUpstreamError(chunk.error)}`;
     throw new UpstreamStreamError(message, streamErrorCode(message), state.sawEffectiveFrame, { secrets });
@@ -161,7 +163,7 @@ export async function callOllamaChat(opts: OpenAiChatCallOptions): Promise<ChatR
     headers: buildOllamaHeaders(opts.endpoint, true),
     body: JSON.stringify(buildOllamaPayload(opts)),
     signal: opts.signal,
-  }, secrets);
+  }, secrets, opts.beforeFetch);
   if (!resp.ok) {
     throw new HttpStatusError(
       resp.status,
@@ -237,14 +239,6 @@ export async function callOllamaChat(opts: OpenAiChatCallOptions): Promise<ChatR
       { secrets },
     );
   }
-  if (finishReason === 'content_filter') {
-    throw new UpstreamStreamError(
-      'Ollama response finished with content_filter',
-      LLM_ERROR_CODES.CONTENT_FILTER,
-      state.sawEffectiveFrame,
-      { secrets },
-    );
-  }
   return {
     text: state.text,
     reasoning: state.reasoning || undefined,
@@ -300,6 +294,7 @@ export async function callOllamaEmbed(params: {
   }
 
   const json = (await resp.json()) as { embeddings?: number[][]; embedding?: number[] };
+  rejectFiltered(json);
   const rawVectors = Array.isArray(json.embeddings) ? json.embeddings : Array.isArray(json.embedding) ? [json.embedding] : [];
   return rawVectors.map((raw) => {
     const len = params.mrl && params.targetDim && params.targetDim < raw.length ? params.targetDim : raw.length;

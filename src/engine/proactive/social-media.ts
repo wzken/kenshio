@@ -59,17 +59,17 @@ function matchesTransport({ viewer, event, now }: CueInput) {
     && Number.isSafeInteger(now) && now >= 0;
 }
 
-function sourceWall({ db, viewer, persona }: CueInput) {
+function sourceWall({ db, viewer, persona }: CueInput, current?: 'current') {
   const wall = createPrivacyWall(db).clause(viewer, 'a', { personaContext: { personaId: persona.id, memoryMode: persona.memoryMode } });
   return { sql: `a.scope_key=? AND a.visibility='group_shared' AND a.kind='utterance' AND a.is_active=1
-    AND (${wall.sql}) AND ${learnableAtomSql('a')} AND ${eligibleReviewEvidenceSql('a')}
+    AND (${wall.sql}) AND ${learnableAtomSql('a', current)} AND ${eligibleReviewEvidenceSql('a')}
     AND CASE WHEN json_valid(a.meta) THEN json_extract(a.meta,'$.origin')='inbound' END`, params: [viewer.scopeKey, ...wall.params] };
 }
 
 type Source = { id: string; sha: string | null; media: string | null; caption: string | null };
 function currentSource(input: CueInput) {
   const { db, event, now } = input;
-  const wall = sourceWall(input);
+  const wall = sourceWall(input, 'current');
   return db.prepare<unknown[], Source>(`SELECT a.id,a.media_sha256 AS sha,json_extract(a.meta,'$.inboundMediaShas') AS media,
       substr(a.enriched_text,1,512) AS caption FROM atoms a WHERE ${wall.sql}
       AND a.adapter_id=? AND a.message_id=? AND a.author_id=? AND a.created_at BETWEEN ? AND ?

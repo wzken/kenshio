@@ -25,7 +25,7 @@ import {
  * - 只处理 `platform.ingest` 已放行的媒体（magic bytes / SSRF 已校验）；
  * - 图片与语音分别有体积上限（语音默认 15MB），下载后再按 magic bytes 复核，
  *   URL 响应头不可信时不把伪造的 `.wav` 当音频；
- * - 任何失败都**只降级不抛**：富化是增强，绝不能阻断主链回复；
+ * - 普通失败只降级；明确的内容拒绝返回 filtered，由回合停止后续请求；
  * - ASR 是可选能力：未配置模型/上游 4xx/5xx/不支持的编码只记一条可读 warn，
  *   资产仍以 `ephemeral` 落库，`atoms.enriched_text` 保持 NULL，绝不写入空转写。
  */
@@ -199,7 +199,15 @@ function isAsrUnsupported(error: unknown): boolean {
 export interface IngestMediaItem {
   sha256: string;
   kind: 'vision' | 'asr' | 'file';
+  filtered?: boolean;
+  filterStage?: 'input' | 'output' | 'unknown';
   enrichedText?: string;
+}
+
+export function mediaFilterStage(error: unknown): IngestMediaItem['filterStage'] {
+  if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'CONTENT_FILTER') return;
+  const stage = 'filterStage' in error && error.filterStage;
+  return stage === 'output' || stage === 'input' ? stage : 'unknown';
 }
 
 export interface IngestMediaResult {
@@ -234,7 +242,10 @@ export interface InboundEnricher {
 }
 
 export interface InboundEnricherOptions {
-  media: MediaVault;
+  media: MediaVault & {
+    /** Check before the file and native voice paths, which do not call enrich. */
+    inboundHold?(asset: MediaAsset): 'rejected' | 'held' | undefined;
+  };
   maxImageBytes?: number;
   /** 语音体积上限，默认 15MB；可由内核配置覆盖。 */
   maxAudioBytes?: number;
@@ -317,6 +328,9 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
         })),
       ];
 
+      // Parallel workers can see the same bytes before the first result has
+      // been committed. Share the result only inside this one inbound message.
+      const processing = new Map<string, Promise<IngestMediaItem | undefined>>();
       /** 处理单个附件；`undefined` 表示该附件被跳过（调用方继续处理后面的附件）。 */
       async function processCandidate(
         media: IngestMediaLike,
@@ -393,6 +407,9 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
         });
         signal.throwIfAborted();
 
+        const hold = options.media.inboundHold?.(asset);
+        if (hold === 'rejected') return { sha256: asset.sha256, kind, filtered: true, filterStage: 'input' };
+        if (hold) return undefined;
         if (kind === 'file') {
           return {
             sha256: asset.sha256,
@@ -401,6 +418,15 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
           };
         }
 
+        const previous = processing.get(asset.sha256);
+        if (previous) return previous;
+        const task = enrichCandidate(media, asset, kind, ext, signal);
+        processing.set(asset.sha256, task);
+        return task;
+      }
+
+      async function enrichCandidate(media: IngestMediaLike, asset: MediaAsset, kind: 'vision' | 'asr',
+        ext: string, signal: AbortSignal): Promise<IngestMediaItem | undefined> {
         const pttFallback = async (): Promise<string | undefined> => {
           if (!options.fetchVoiceTranscript) return undefined;
           if (kind !== 'asr') return undefined;
@@ -411,7 +437,7 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
               options.fetchVoiceTranscript({ media, impulse: input.impulse, signal: deadline.signal }),
               deadline.signal,
             );
-            return typeof text === 'string' && text.trim() ? text.trim() : undefined;
+            return !options.media.inboundHold?.(asset) && typeof text === 'string' && text.trim() ? text.trim() : undefined;
           } catch {
             return undefined;
           } finally {
@@ -442,6 +468,9 @@ export function createInboundEnricher(options: InboundEnricherOptions): InboundE
           enrichedText = outcome.asset.enrichedText;
         } catch (error) {
           signal.throwIfAborted();
+          const filterStage = mediaFilterStage(error);
+          if (filterStage) return { sha256: asset.sha256, kind, filtered: true, filterStage };
+          if (options.media.inboundHold?.(asset)) return undefined;
           if (kind === 'asr' && isAsrNotConfigured(error)) {
             // 可选能力未启用：只提示一次，避免每条语音都刷一条 warn。
             if (!warnedAsrUnconfigured) {

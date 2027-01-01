@@ -79,6 +79,38 @@ describe('人格预演与本群相处方式', () => {
     expect(fetch).toHaveBeenCalledTimes(4);
   });
 
+  it('keeps an absent quiet interval distinct from accepting the default, including after changing the hours back', async () => {
+    const { proactiveDraft, mergeProactiveChanges } = await import(policyPath);
+    const stored = { enabled: true, allowedScopes: [], participation: 'natural', timezone: 'Asia/Shanghai' };
+    const saved = proactiveDraft(stored, key);
+    const suggestion = proactiveDraft(null, key).quietHours;
+    expect(suggestion).toEqual({ start: '23:00', end: '08:00' });
+    expect(saved.quietHours).toBeUndefined();
+    const byMode = { ...saved, participation: 'lively' };
+    expect(mergeProactiveChanges(stored, saved, byMode)).toEqual({ ...stored, participation: 'lively' });
+    expect(mergeProactiveChanges(stored, saved, { ...saved, hourlyQuota: 1 })).not.toHaveProperty('quietHours');
+    const edited = { ...saved, quietHours: { ...suggestion, start: '22:00' } };
+    const restored = { ...edited, quietHours: { ...edited.quietHours, start: '23:00' } };
+    for (const draft of [{ ...saved, quietHours: suggestion }, restored]) {
+      expect(JSON.stringify(draft)).not.toBe(JSON.stringify(saved));
+      expect(mergeProactiveChanges(stored, saved, draft)).toEqual({ ...stored, quietHours: suggestion });
+    }
+    expect(proactiveDraft(stored, key)).toEqual(saved);
+    expect(proactiveDraft(stored, 'qq:group:200').quietHours).toBeUndefined();
+  });
+
+  it('preserves saved custom quiet hours and their own time zone on unrelated edits or refreshed data', async () => {
+    const { proactiveDraft, mergeProactiveChanges } = await import(policyPath);
+    const quietHours = { start: '21:00', end: '09:00', timezone: 'Asia/Tokyo' };
+    const stored = { enabled: false, allowedScopes: [], timezone: 'UTC', quietHours };
+    const saved = proactiveDraft(stored, key);
+    expect(saved.quietHours).toEqual(quietHours);
+    expect(mergeProactiveChanges(stored, saved, { ...saved, participation: 'natural' })).toEqual({ ...stored, participation: 'natural' });
+    const changed = { ...saved, quietHours: { ...saved.quietHours, start: '22:00' } };
+    expect(mergeProactiveChanges(stored, saved, changed)).toEqual({ ...stored, quietHours: { ...quietHours, start: '22:00' } });
+    expect(proactiveDraft(stored, key)).toEqual(saved);
+  });
+
   it('reports actual room limits rather than advertising a preset on existing rooms', async () => {
     const { ProactiveConfigCard } = await import(policyPath);
     const html = renderToStaticMarkup(createElement(ProactiveConfigCard, { scopeKey: key, learningEnabled: true, onSaved: vi.fn(),

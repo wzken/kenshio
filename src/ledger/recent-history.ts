@@ -90,24 +90,35 @@ export function createRecentHistoryService(
     const consent = memoryConsentSnapshot(db, input.scopeKey);
     const windowKey = JSON.stringify([input.scopeKey, input.personaContext?.memoryMode === 'persona'
       ? input.personaContext.personaId : null]);
-    const focus = input.viewer.chatType === 'group' ? input.recentFocus : undefined;
+    const focus = input.viewer.chatType === 'group' || input.viewer.network.startsWith('telegram') ? input.recentFocus : undefined;
     // A compact or topic-specific turn must not evict context for a later full turn.
-    const cachedFloor = windowFloors.get(windowKey);
+    const cachedFloor = focus || input.boundary ? undefined : windowFloors.get(windowKey);
     // Replay/Fork 可能回溯历史 currentSeq：仅当 floor < currentSeq 时生效，避免静默清空窗口。
     const floor = cachedFloor !== undefined && cachedFloor < currentSeq ? cachedFloor : undefined;
-    const floorSql = floor === undefined ? '' : ' AND a.seq > ?';
+    const floorSql = input.boundary ? ' AND a.seq > ? AND a.seq NOT IN (SELECT value FROM json_each(?))'
+      : floor === undefined ? '' : ' AND a.seq > ?';
     const focusColumns = focus ? `a.id, a.message_id AS messageId,
         json_extract(a.meta, '$.socialTarget') AS socialTarget,
         json_extract(a.meta, '$.threadId') AS threadId, json_extract(a.meta, '$.origin') AS origin,
         json_extract(a.meta, '$.impulseId') AS impulseId, json_extract(a.meta, '$.platformMessageId') AS platformMessageId,` : '';
+    // Filter native threads before LIMIT. Otherwise unrelated traffic can
+    // crowd every useful message out of this conversation's candidate set.
+    const topicSql = focus ? ` AND CASE WHEN json_valid(a.meta) THEN
+      CASE WHEN a.author_id IS NULL AND json_extract(a.meta,'$.source')='reply.send' THEN EXISTS (
+        SELECT 1 FROM atoms parent WHERE parent.id=json_extract(a.meta,'$.impulseId')
+          AND parent.scope_key=a.scope_key AND parent.visibility=a.visibility AND parent.persona_id IS a.persona_id
+          AND CASE WHEN json_valid(parent.meta) THEN json_extract(parent.meta,'$.threadId') IS ? ELSE 0 END)
+      ELSE json_extract(a.meta,'$.threadId') IS ? END ELSE 0 END` : '';
     const baseSql = `SELECT ${focusColumns} a.seq, a.content, a.author_id, a.author_name, a.enriched_text,
         CASE WHEN json_valid(a.meta) THEN json_extract(a.meta, '$.source') END AS source
       FROM atoms a
        WHERE a.seq < ? AND a.scope_key = ? AND a.kind = 'utterance'
         AND CASE WHEN json_valid(a.meta) THEN json_type(a.meta,'$.personalEvidence') IS NULL
           AND json_type(a.meta,'$.companionEvidence') IS NULL ELSE 0 END
-        AND ${clause.sql}${floorSql} AND ${memoryConsentSql('a')}`;
-    const windowParams = [currentSeq, input.scopeKey, ...clause.params, ...(floor === undefined ? [] : [floor])];
+        AND ${clause.sql}${floorSql} AND ${memoryConsentSql('a')}${topicSql}`;
+    const windowParams = [currentSeq, input.scopeKey, ...clause.params,
+      ...(input.boundary ? [input.boundary.floorSeq, JSON.stringify(input.boundary.excludedSeqs)] : floor === undefined ? [] : [floor]),
+      ...(focus ? [focus.threadId ?? null, focus.threadId ?? null] : [])];
     const activeQueryLimit = Math.min(200, Math.max(activeLimit + 8, activeLimit * 3));
 
     const activeRows = db
@@ -155,7 +166,7 @@ export function createRecentHistoryService(
       let evictCount = Math.max(1, Math.ceil(rows.length * WINDOW_EVICT_RATIO));
       while (evictCount < rows.length && !fitsFrom(evictCount)) evictCount += 1;
       if (evictCount >= rows.length) evictCount = rows.length - 1;
-      if (!focus && (cachedFloor === undefined || rows[evictCount - 1]!.seq > cachedFloor)) {
+      if (!focus && !input.boundary && (cachedFloor === undefined || rows[evictCount - 1]!.seq > cachedFloor)) {
         if (windowFloors.size >= 512 && !windowFloors.has(windowKey)) {
           const oldest = windowFloors.keys().next().value;
           if (oldest !== undefined) windowFloors.delete(oldest);

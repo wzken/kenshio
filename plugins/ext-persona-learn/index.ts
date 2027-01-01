@@ -13,8 +13,8 @@ import {
   type WebuiResponse,
   type WebuiService,
 } from '#kenshio/sdk';
-import { isUsableSample, sanitizeSample, stratifiedSample, type PersonaSample } from './sampler.ts';
-import { analyzeStyle, generateCandidate, reviewCandidate, type StyleProfile } from './learn.ts';
+import { FEATURE_TTL, REFLECTION, STYLE, reflect, styleSamples, type Suggestion, type Window } from './sampler.ts';
+import { analyzeStyle, generateCandidate, reviewCandidate } from './learn.ts';
 
 export const { name, inject, apply, packageId } = definePlugin('ext-persona-learn', ['pipeline'], setup);
 
@@ -44,21 +44,28 @@ const SCOPE_RE = /^[A-Za-z0-9_-]+:(?:group|private):[A-Za-z0-9_.:@-]+$/;
 const MAX_SAMPLES = 2000;
 const MAX_SAMPLES_PER_GROUP = 300;
 const MAX_FEATURES = 200;
-const MAX_SEEN_KEYS = 500;
 const LEARNING_TIMEOUT_MS = 45_000;
+const BLOCKS = { ...STYLE, ...REFLECTION };
+const invalid = '建议或依据已失效，请重新学习。';
 
-interface LearnedFeature {
+interface Reference {
+  scopeKey: string;
+  personaId: string;
+  atomId: string;
+}
+
+interface LearnedFeature extends Suggestion {
   id: string;
   scopeKey: string;
-  goal: string;
-  confidence: number;
-  profile: StyleProfile;
-  candidateBlock: string;
-  candidateSummary: string;
-  review: string;
-  examples: string[];
-  sampleCount: number;
+  personaId: string;
+  revision: number;
   generatedAt: number;
+}
+
+function featureId(item: Omit<LearnedFeature, 'id'>) {
+  return 'feature-' + crypto.createHash('sha256').update(JSON.stringify([
+    item.scopeKey, item.personaId, item.revision, item.generatedAt, item.kind, item.ids, item.confidence, item.summary,
+  ])).digest('hex');
 }
 
 function scopeTarget(scopeKey: string): { platform: string; groupId: string } | undefined {
@@ -71,24 +78,14 @@ function publicFeature(feature: LearnedFeature): Record<string, unknown> {
   return {
     id: feature.id,
     scopeKey: feature.scopeKey,
-    goal: feature.goal,
+    goal: BLOCKS[feature.kind],
     confidence: feature.confidence,
     generatedAt: feature.generatedAt,
-    sampleCount: feature.sampleCount,
-    examples: feature.examples,
-    summary: feature.candidateSummary,
-    review: feature.review,
-    traits: {
-      tone: feature.profile.tone,
-      verbosity: feature.profile.verbosity,
-      sentenceRhythm: feature.profile.sentenceRhythm,
-      punctuation: feature.profile.punctuation,
-      emojiStyle: feature.profile.emojiStyle,
-      interactionPatterns: feature.profile.interactionPatterns,
-      humorStyle: feature.profile.humorStyle,
-      avoidPatterns: feature.profile.avoidPatterns,
-      evidenceSummary: feature.profile.evidenceSummary,
-    },
+    sampleCount: feature.ids.length,
+    examples: [],
+    summary: `${feature.summary}建议：${BLOCKS[feature.kind]}`,
+    review: Object.hasOwn(STYLE, feature.kind) ? '独立审查通过，待人工审核' : '本地反思，待人工审核',
+    traits: { evidenceSummary: feature.summary },
   };
 }
 
@@ -111,21 +108,20 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
   const storeDir = path.join(typeof config.__dataDir === 'string' ? config.__dataDir : path.resolve('data'), 'plugin-data', 'ext-persona-learn');
   const samplesFile = path.join(storeDir, 'samples.json');
   const featuresFile = path.join(storeDir, 'features.json');
-  let samples: PersonaSample[] = [];
+  let samples: Reference[] = [];
   let features: LearnedFeature[] = [];
-  const seen = new Set<string>();
   const learning = new Set<string>();
   const activeLearnControllers = new Map<string, AbortController>();
-  let nextId = 1;
   let saveTimer: NodeJS.Timeout | undefined;
 
   try {
-    const raw = JSON.parse(fs.readFileSync(samplesFile, 'utf8')) as { nextId?: number; samples?: PersonaSample[]; seenKeys?: unknown };
-    if (Array.isArray(raw.samples)) {
+    const raw = JSON.parse(fs.readFileSync(samplesFile, 'utf8')) as { version?: number; samples?: Reference[] };
+    if (raw.version === 2 && Array.isArray(raw.samples)) {
       samples = raw.samples
-        .filter((s) => s && Number.isSafeInteger(s.id) && typeof s.text === 'string' && typeof s.scopeKey === 'string' && scopeTarget(s.scopeKey))
-        .slice(-MAX_SAMPLES);
-      const kept: PersonaSample[] = [];
+        .slice(-MAX_SAMPLES)
+        .filter(s => s && typeof s.atomId === 'string' && typeof s.personaId === 'string' && typeof s.scopeKey === 'string' && scopeTarget(s.scopeKey))
+        .map(({ atomId, personaId, scopeKey }) => ({ atomId, personaId, scopeKey }));
+      const kept: Reference[] = [];
       const perGroup = new Map<string, number>();
       for (let i = samples.length - 1; i >= 0; i--) {
         const sample = samples[i]!;
@@ -135,39 +131,35 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
         kept.unshift(sample);
       }
       samples = kept;
-      nextId = Math.max(1, Number(raw.nextId) || 1, ...samples.map((s) => Number(s.id) + 1));
-      if (Array.isArray(raw.seenKeys)) {
-        for (const key of raw.seenKeys.slice(-MAX_SEEN_KEYS)) {
-          if (typeof key === 'string' && key) seen.add(key);
-        }
-      }
     }
   } catch {
     // empty
   }
   try {
     const raw = JSON.parse(fs.readFileSync(featuresFile, 'utf8')) as unknown;
-    if (Array.isArray(raw)) features = raw.filter((item): item is LearnedFeature => Boolean(item && typeof item.id === 'string' && typeof item.scopeKey === 'string' && scopeTarget(item.scopeKey))).slice(-MAX_FEATURES);
+    if (Array.isArray(raw)) features = raw.slice(-MAX_FEATURES).filter((item): item is LearnedFeature => Boolean(item
+      && typeof item.scopeKey === 'string' && scopeTarget(item.scopeKey) && Array.isArray(item.ids) && item.ids.length <= 200
+      && typeof item.kind === 'string' && Object.hasOwn(BLOCKS, item.kind) && typeof item.summary === 'string'
+      && Number.isSafeInteger(item.generatedAt) && Number.isFinite(item.confidence) && item.id === featureId(item)));
   } catch {
     // empty
   }
 
   const saveSamples = (): void => {
-    try {
-      fs.mkdirSync(storeDir, { recursive: true });
-      const seenKeys = [...seen].slice(-MAX_SEEN_KEYS);
-      writeJsonAtomic(samplesFile, { version: 1, nextId, samples, seenKeys });
-    } catch { /* 样本落盘失败不阻断聊天 */ }
+    fs.mkdirSync(storeDir, { recursive: true });
+    writeJsonAtomic(samplesFile, { version: 2, samples });
   };
-  const saveFeatures = (): void => {
-    try {
-      fs.mkdirSync(storeDir, { recursive: true });
-      writeJsonAtomic(featuresFile, features.slice(-MAX_FEATURES));
-    } catch { /* 特征落盘失败不阻断 */ }
+  const flush = (): void => {
+    try { saveSamples(); } catch { /* 样本落盘失败不阻断聊天 */ }
+  };
+  const saveFeatures = (next: LearnedFeature[]): void => {
+    fs.mkdirSync(storeDir, { recursive: true });
+    writeJsonAtomic(featuresFile, next);
+    features = next;
   };
   const scheduleSave = (): void => {
     if (saveTimer) return;
-    saveTimer = setTimeout(() => { saveTimer = undefined; saveSamples(); }, 2000);
+    saveTimer = setTimeout(() => { saveTimer = undefined; flush(); }, 2000);
     saveTimer.unref?.();
   };
   ctx.effect(() => () => {
@@ -176,30 +168,20 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
       try { controller.abort(new Error('插件已卸载，人格学习中止')); } catch { /* ignore */ }
     }
     activeLearnControllers.clear();
-    saveSamples();
+    flush();
   });
 
   // 仅采集通过门控的旁听消息和成功提交的回合。
   const sampleEvent = (event: UnifiedMessageEvent, scopeKey: string): void => {
     if (!writable()) return;
     if (event.chatType !== 'group' || event.synthetic || event.skipMemory === true || !event.groupId || !event.senderId) return;
-    if (!scopeTarget(scopeKey)) return;
-    if (event.text.trim().startsWith('/')) return;
-    const text = sanitizeSample(event.text);
-    if (!isUsableSample(text)) return;
-    const dedupe = event.messageId
-      ? `mid:${scopeKey}:${event.messageId}`
-      : crypto.createHash('sha256').update(`${scopeKey}|${event.senderId}|${text}`).digest('hex').slice(0, 24);
-    if (seen.has(dedupe)) return;
-    seen.add(dedupe);
-    if (seen.size > MAX_SEEN_KEYS) {
-      const oldest = seen.values().next().value;
-      if (oldest !== undefined) seen.delete(oldest);
-    }
-    samples.push({
-      id: nextId++, groupId: event.groupId, userId: event.senderId, text,
-      createdAt: Date.now(), scopeKey,
-    });
+    if (scopeTarget(scopeKey)?.groupId !== event.groupId || !event.messageId || event.forwarded || event.forwardIds?.length || event.observeOnly
+      || event.mentionsAll || event.senderId === event.botUid || event.callerId || event.onScheduledContext
+      || (!event.isAtBot && !event.isReplyToBot && (event.replyToId || event.quoted)) || event.text.trim().startsWith('/')) return;
+    const result = provider.personaLearningWindow?.(scopeKey, { adapterId: event.platform, messageId: event.messageId, authorId: event.senderId });
+    const atom = result?.lines[0];
+    if (!result || !atom || atom.authorId !== event.senderId || samples.some(item => item.atomId === atom.id)) return;
+    samples.push({ scopeKey, personaId: result.personaId, atomId: atom.id });
     const groupCount = samples.filter((sample) => sample.scopeKey === scopeKey).length;
     if (groupCount > MAX_SAMPLES_PER_GROUP) {
       let remaining = groupCount - MAX_SAMPLES_PER_GROUP;
@@ -216,20 +198,55 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
     if (outcome === 'committed') sampleEvent(event, scopeKey);
   });
 
-  function scopeSamples(scopeKey: string): PersonaSample[] {
-    return samples.filter((sample) => sample.scopeKey === scopeKey);
+  function readWindow(scopeKey: string): Window | undefined {
+    if (!writable()) return;
+    const refs = samples.filter(s => s.scopeKey === scopeKey);
+    if (!refs.length) return;
+    const window = provider.personaLearningWindow?.(scopeKey, { atomIds: refs.map(s => s.atomId) });
+    if (!window) return;
+    const inputs = new Set(refs.filter(s => s.personaId === window.personaId).map(s => s.atomId));
+    return { ...window, lines: window.lines.filter(line => inputs.has(line.impulseId)) };
+  }
+
+  function inputsOf(feature: Pick<LearnedFeature, 'personaId' | 'revision' | 'ids'>, window: Window | undefined) {
+    if (!window || window.personaId !== feature.personaId || window.revision !== feature.revision) return;
+    const ids = new Set(feature.ids);
+    const evidence = window.lines.filter(line => ids.has(line.id));
+    if (evidence.length < minSamples || evidence.length !== feature.ids.length || new Set(evidence.map(s => s.threadId)).size !== 1) return;
+    return evidence;
+  }
+
+  function valid(feature: LearnedFeature, window: Window | undefined): boolean {
+    const now = Date.now();
+    if (!window || feature.generatedAt > now || feature.generatedAt <= now - FEATURE_TTL || feature.confidence < minConfidence) return false;
+    const evidence = inputsOf(feature, window);
+    if (!evidence) return false;
+    if (Object.hasOwn(STYLE, feature.kind)) {
+      const picked = styleSamples(feature.scopeKey, evidence, maxSamples, now);
+      return picked.length === evidence.length && styleSummary(picked) === feature.summary;
+    }
+    const check = reflect(evidence, minSamples, now);
+    if (check?.kind !== feature.kind || check.summary !== feature.summary || check.ids.length !== evidence.length) return false;
+    // A previously common habit can already have gone away before approval.
+    const current = window.lines.filter(line => line.threadId === evidence[0]!.threadId);
+    return reflect(current, minSamples, now)?.kind === feature.kind;
+  }
+
+  function styleSummary(picked: ReturnType<typeof styleSamples>) {
+    return `本群 ${new Set(picked.map(s => s.userId)).size} 人的 ${picked.length} 条近期表达，仅分析句长、标点和表情数量。`;
   }
 
   function summaryPayload(scopeKey?: string): Record<string, unknown> {
-    const scopes = new Map<string, number>();
-    for (const sample of samples) {
-      const key = sample.scopeKey;
-      scopes.set(key, (scopes.get(key) ?? 0) + 1);
+    const windows = new Map<string, Window>();
+    for (const scope of new Set(scopeKey ? [scopeKey] : samples.map(s => s.scopeKey))) {
+      const window = readWindow(scope);
+      if (window?.lines.length) windows.set(scope, window);
     }
-    const filtered = scopeKey ? features.filter((feature) => feature.scopeKey === scopeKey) : features;
+    const filtered = features.filter(feature => valid(feature, windows.get(feature.scopeKey)));
+    const byScope = [...windows].map(([scopeKey, { lines }]) => ({ scopeKey, samples: lines.filter(line => line.authorId).length }));
     return {
-      totalSamples: samples.length,
-      byScope: [...scopes.entries()].map(([scope, count]) => ({ scopeKey: scope, samples: count })).sort((a, b) => b.samples - a.samples),
+      totalSamples: byScope.reduce((sum, item) => sum + item.samples, 0),
+      byScope: byScope.sort((a, b) => b.samples - a.samples),
       minSamples,
       maxSamples,
       minConfidence,
@@ -246,6 +263,8 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
     learning.add(scopeKey);
     try {
       return await runLearningInner(scopeKey);
+    } catch {
+      return { ok: false, message: '无法核验或保存学习依据，未生成建议。' };
     } finally {
       learning.delete(scopeKey);
     }
@@ -254,52 +273,61 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
   async function runLearningInner(scopeKey: string): Promise<Record<string, unknown>> {
     const target = scopeTarget(scopeKey);
     if (!target) return { ok: false, message: '请选择合法的群聊作用域（形如 qq:group:123）。' };
-    const pickedAll = scopeSamples(scopeKey);
-    const picked = stratifiedSample(pickedAll, maxSamples);
+    const window = readWindow(scopeKey);
+    if (!window?.lines.length) return { ok: false, message: '没有可核验的群聊样本。' };
+    // A forum topic is a single corpus. Never pool sparse topics to pass a threshold.
+    const thread = window.lines.at(-1)!.threadId;
+    const lines = window.lines.filter(item => item.threadId === thread);
+    const now = Date.now();
+    const identity = { scopeKey, personaId: window.personaId, revision: window.revision };
+    const save = (suggestion: Suggestion) => {
+      const payload = { ...identity, ...suggestion, generatedAt: Date.now() };
+      const feature = { ...payload, id: featureId(payload) };
+      if (!valid(feature, readWindow(scopeKey))) return { ok: false, message: invalid };
+      saveSamples();
+      saveFeatures([...features, feature].slice(-MAX_FEATURES));
+      return { ok: true, message: `已提炼风格特征，等待你生成演化提案。${feature.summary}`, feature: publicFeature(feature) };
+    };
+    const reflection = reflect(lines, minSamples, now);
+    if (reflection) return save(reflection);
+    const picked = styleSamples(scopeKey, lines, maxSamples, now);
     if (picked.length < minSamples) {
       return { ok: false, message: `样本不足（当前 ${picked.length}/${minSamples}），先在这个群多聊几句再试。` };
     }
+    const seqs = new Set(picked.map(s => s.id));
+    const ids = lines.filter(line => seqs.has(line.seq)).map(line => line.id);
+    const summary = styleSummary(picked);
     const llm = ctx.get('llm');
     if (!llm) return { ok: false, message: '没有可用的 LLM 服务，无法学习风格；请先配置学习/蒸馏模型。' };
     const controller = new AbortController();
     activeLearnControllers.set(scopeKey, controller);
     const timer = setTimeout(() => controller.abort(new Error('学习超时（45s）')), LEARNING_TIMEOUT_MS);
     timer.unref?.();
+    const stillAllowed = () => {
+      if (controller.signal.aborted) return false;
+      const evidence = inputsOf({ ...identity, ids }, readWindow(scopeKey));
+      return evidence && styleSamples(scopeKey, evidence, maxSamples, Date.now()).length === picked.length;
+    };
     try {
       const profile = await analyzeStyle(llm, picked, goal, config.model as ModelSlotValue, controller.signal);
-      if (controller.signal.aborted || !writable()) return { ok: false, message: '本次学习已取消。' };
+      if (!stillAllowed()) return { ok: false, message: invalid };
       if (!profile) return { ok: false, message: '风格归纳失败（模型输出不是合法 JSON），本次未保存特征。' };
       if (profile.confidence < minConfidence) {
         return { ok: false, message: `风格置信度 ${profile.confidence.toFixed(2)} 低于阈值 ${minConfidence}，本次未保存特征。` };
       }
       const candidate = await generateCandidate(llm, profile, goal, config.model as ModelSlotValue, controller.signal);
-      if (controller.signal.aborted || !writable()) return { ok: false, message: '本次学习已取消。' };
+      if (!stillAllowed()) return { ok: false, message: invalid };
       if (!candidate) return { ok: false, message: '候选生成失败（模型输出不是合法 JSON），本次未保存特征。' };
       if (candidate.confidence < minConfidence) {
         return { ok: false, message: `候选置信度 ${candidate.confidence.toFixed(2)} 低于阈值 ${minConfidence}，本次未保存特征。` };
       }
       const review = await reviewCandidate(llm, profile, candidate, config.model as ModelSlotValue, controller.signal);
-      if (controller.signal.aborted || !writable()) return { ok: false, message: '本次学习已取消。' };
+      if (!stillAllowed()) return { ok: false, message: invalid };
       if (!review || !review.approve) {
-        return { ok: false, message: `独立审查未通过：${review?.reason ?? '审查输出不合法'}（fail-closed）。` };
+        return { ok: false, message: '独立审查未通过，本次未保存特征。' };
       }
-      const feature: LearnedFeature = {
-        id: `feature-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
-        scopeKey,
-        goal,
-        confidence: Number(candidate.confidence.toFixed(4)),
-        profile,
-        candidateBlock: candidate.block,
-        candidateSummary: candidate.summary,
-        review: review.reason,
-        examples: pickedAll.slice(-3).map((sample) => sample.text.slice(0, 120)),
-        sampleCount: pickedAll.length,
-        generatedAt: Date.now(),
-      };
-      features.push(feature);
-      if (features.length > MAX_FEATURES) features = features.slice(-MAX_FEATURES);
-      saveFeatures();
-      return { ok: true, message: '已提炼风格特征，等待你生成演化提案。', feature: publicFeature(feature) };
+      const kind = (Object.keys(STYLE) as Array<keyof typeof STYLE>).find(key => STYLE[key] === candidate.block);
+      return kind ? save({ kind, confidence: Math.min(candidate.confidence, profile.confidence), summary, ids }) : { ok: false, message: invalid };
     } catch (error) {
       console.error('[ext-persona-learn] learning failed', error);
       return { ok: false, message: '特征学习失败，请检查模型配置或稍后重试。' };
@@ -309,18 +337,14 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
     }
   }
 
-  async function proposeFeature(featureId: string, personaId?: string): Promise<Record<string, unknown>> {
+  async function proposeFeature(featureId: string, personaId?: string, scopeKey?: string): Promise<Record<string, unknown>> {
     if (!writable()) return { ok: false, message: '人格学习已停用。' };
     const feature = features.find((item) => item.id === featureId);
-    if (!feature) return { ok: false, message: '找不到该特征，可能已过期；请重新学习。' };
+    if (!feature || (scopeKey && scopeKey !== feature.scopeKey) || (personaId && feature.personaId !== personaId)
+      || !valid(feature, readWindow(feature.scopeKey))) return { ok: false, message: invalid };
     try {
       const input = {
-        block: feature.candidateBlock,
-        goal: feature.goal,
-        profile: feature.profile,
-        confidence: feature.confidence,
-        review: feature.review,
-        ...(personaId ? { personaId } : {}),
+        featureId, personaId: feature.personaId, block: BLOCKS[feature.kind],
       };
       const result = await new Promise<string>((resolve) => {
         let settled = false;
@@ -354,8 +378,8 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
     adminOnly: true,
     description: '人格学习摘要（内部/控制台）',
     parameters: { type: 'object', properties: { scopeKey: { type: 'string' } } },
-    async execute(args) {
-      return JSON.stringify(summaryPayload(typeof args?.scopeKey === 'string' ? args.scopeKey : undefined));
+    async execute(args, { event }) {
+      return JSON.stringify(summaryPayload(event ? scopeKeyOf(event) : typeof args?.scopeKey === 'string' ? args.scopeKey : undefined));
     },
   });
   ctx.pipeline.registerTool({
@@ -364,7 +388,8 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
     adminOnly: true,
     description: '按作用域触发一次人格特征学习（内部/控制台）',
     parameters: { type: 'object', required: ['scopeKey'], properties: { scopeKey: { type: 'string' } } },
-    async execute(args) {
+    async execute(args, { event }) {
+      if (event && scopeKeyOf(event) !== args?.scopeKey) return JSON.stringify({ ok: false, message: '仅允许在当前群聊学习。' });
       return JSON.stringify(await runLearning(String(args?.scopeKey ?? '')));
     },
   });
@@ -374,10 +399,11 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
     adminOnly: true,
     description: '将学习特征提交为人格演化提案（内部/控制台）',
     parameters: { type: 'object', required: ['featureId'], properties: { featureId: { type: 'string' } } },
-    async execute(args) {
+    async execute(args, { event }) {
       return JSON.stringify(await proposeFeature(
         String(args?.featureId ?? ''),
         typeof args?.personaId === 'string' ? args.personaId : undefined,
+        event ? scopeKeyOf(event) : undefined,
       ));
     },
   });
@@ -401,9 +427,9 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
         return `已清空当前会话（${scopeKey}）的 ${removed} 条人格学习样本。`;
       }
       if (sub === 'status') {
-        const groups = new Set(samples.map((s) => s.scopeKey)).size;
-        const users = new Set(samples.map((s) => s.userId)).size;
-        return `人格学习样本：${samples.length} 条（${groups} 个群 / ${users} 个用户）。\n生成特征：/persona-learn run`;
+        if (!event || event.chatType !== 'group') return '请在群聊中执行。';
+        const count = summaryPayload(scopeKeyOf(event)).totalSamples;
+        return `当前会话人格学习样本：${count} 条。\n生成特征：/persona-learn run`;
       }
       if (sub !== 'run') return '用法：/persona-learn status|run|clear';
       if (!event) return '人格学习需要在具体会话里执行。';
@@ -419,13 +445,8 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
     samples = scopeKey
       ? samples.filter((sample) => sample.scopeKey !== scopeKey)
       : [];
-    if (scopeKey) {
-      for (const key of [...seen]) {
-        if (key.startsWith(`mid:${scopeKey}:`)) seen.delete(key);
-      }
-    } else {
-      seen.clear();
-    }
+    for (const [scope, controller] of activeLearnControllers) if (!scopeKey || scope === scopeKey) controller.abort();
+    saveFeatures(features.filter(feature => scopeKey && feature.scopeKey !== scopeKey));
     saveSamples();
     return { ok: true, removed: before - samples.length, ...summaryPayload(scopeKey) };
   };
@@ -433,8 +454,8 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
   const deleteFeature = (featureId: string): Record<string, unknown> => {
     if (!writable()) return { ok: false, message: '人格学习已停用。' };
     const before = features.length;
-    features = features.filter((feature) => feature.id !== featureId);
-    if (features.length !== before) saveFeatures();
+    const rest = features.filter((feature) => feature.id !== featureId);
+    if (rest.length !== before) saveFeatures(rest);
     return { ok: features.length !== before, removed: before - features.length, ...summaryPayload() };
   };
 
@@ -443,6 +464,12 @@ function installLearning(ctx: Context, config: Record<string, unknown>): void {
   ctx.on('persona/learn-control', (req) => {
     const reply = req.reply;
     try {
+      if (req.op === 'verify') {
+        const feature = features.find(item => item.id === req.featureId && item.personaId === req.personaId);
+        if (!feature || !valid(feature, readWindow(feature.scopeKey))) { reply({ ok: false }); return; }
+        reply({ ok: true, revision: feature.revision, block: BLOCKS[feature.kind], summary: feature.summary, scopeKey: feature.scopeKey });
+        return;
+      }
       if (req.op === 'summary') {
         reply({ ok: true, ...summaryPayload(typeof req.scopeKey === 'string' ? req.scopeKey : undefined) });
         return;

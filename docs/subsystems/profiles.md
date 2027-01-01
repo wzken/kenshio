@@ -10,7 +10,7 @@ Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运�
 
 ## 主运行路径
 
-`memory-system` 挂载时注册[本人对话控制](../../src/engine/memory-dialog.ts)和[质量样本清理](../../src/ledger/quality.ts)。仅读取和仅会话历史下仍允许撤回、清理过期样本，但不能新增学习或采样。卸载时终止在途识别并清除待确认请求。结构初始化与恢复检查共用[账本格式校验](../../src/ledger/schema.ts)。
+`memory-system` 挂载时注册[本人记忆与关心控制](../../src/engine/memory-dialog.ts)和[质量样本清理](../../src/ledger/quality.ts)。仅读取和仅会话历史下仍允许撤回、清理过期样本，但不能新增学习或采样。卸载时终止在途识别并清除记忆与关心的待确认请求。结构初始化与恢复检查共用[账本格式校验](../../src/ledger/schema.ts)。
 
 卸载时对代码和选定数据目录先同级暂存再清理。仅普通文件可有 OverlayFS 跨层设备号差异，目录递归仍拒绝跨设备。见[卸载与挂载检查](../changes/plugin-removal.md#overlayfs-目录清理)。
 
@@ -22,7 +22,9 @@ Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运�
 
 只选 `conversation-core` 即可启动基础会话。替代实现可在其后通过 `MemoryProfileEntry` 提供 [`longTermMemory`](../../src/ledger/contracts.ts) 和所需的 `recall` 等能力，服务由声明它的插件独占。未选长期提供者时不创建替身；移除提供者不重建会话、平台、媒体或回合。所有 Memory Profile 必须提供 `cognitive`、`recentHistory`、`workingMemory` 和 `sessionAccess`，未声明授权不开放长期读写。
 
-在默认装配中，`ext-persona-learn` 和 `ext-persona-evolve` 的采样、工具及演化页注册在依赖 `longTermMemory` 的子作用域中。只有读写模式且提供者持有写接口时才安装，提供者撤销后释放；恢复后不补采样。控制台修改启动配置仍需重启，并非点击模式就卸载服务。
+默认装配中，[本人私聊关联](../changes/linked-dialog.md)由 [conversation-core](../../src/plugins/conversation-core.ts) 持有，匹配请求先于可选记忆服务检查处理；[近期上下文检查点](../changes/conversation-boundary.md)由 [turn-runtime](../../src/plugins/turn-runtime.ts) 安装。两者不依赖长期学习，也不授予长期读写权限。[整理批次搁置](../changes/learning-continuity.md)则由 [memory-system](../../src/plugins/memory-system.ts) 仅在 `full` 模式启动整理前安装。三者各自校验独立表，不升级核心账本格式。
+
+在默认装配中，`ext-persona-learn` 和 `ext-persona-evolve` 的采样、工具及演化页注册在依赖 `longTermMemory` 的子作用域中。只有读写模式且提供者持有写接口时才安装，提供者撤销后释放；恢复后不补采样。[群聊风格学习](../changes/growth-continuity.md)还要求提供者实现可选的 [personaLearningWindow](../../src/ledger/persona-learning-window.ts)，不能用事件正文替代缺失的依据。控制台修改启动配置仍需重启，并非点击模式就卸载服务。
 
 v2.2 中[人格管理](../changes/persona-free.md)的基本操作由 `conversation-core` 持有，不依赖上述扩展。`adapter-lifecycle` 继续持有两个默认连接并管理[附加实例](../changes/studio-2.2.md)，每个连接单独申请和释放适配器。核心与扩展热更新使用[分项恢复](../changes/config-rollback.md)，运行恢复与文件恢复分别报告。Studio 表单按[草稿约定](../changes/studio-drafts.md)处理部分成功。
 
@@ -46,7 +48,7 @@ v2.2 中[人格管理](../changes/persona-free.md)的基本操作由 `conversati
 - 默认 Runtime Profile 在普通模式下选用 `user-plugin-loader`，在安全模式下省略。`KernelOptions.loadUserPlugins` 可覆盖模式默认值。自定义 Runtime Profile 可省略该条目以跳过自动加载。`loadUserPlugins: false` 会从所选清单移除内置加载器。
 - 「已安装」每个实际扩展一张卡，加载失败单列，核心服务另列且不可直接停用。`enabled` 为保存的启停意愿，不保证已运行；`status` 单独表示加载结果。卡片、弹窗和冷启动共用同一配置，只有置顶保存在浏览器。见[插件启停与定向更新](../changes/plugin-controls.md)。
 - [插件删除与重置](../changes/plugin-removal.md)沿用对应文件的操作队列。只允许有匹配清单的独立目录包删除代码，先确认实例安全停止再移出目录；源码只可按选项清理并停用，核心不可操作。保留配置以原 ID 停用保存，同 ID 新装必须明确确认复用，不会自动启动或恢复快照。
-- [工作区授权](../changes/workspace-access.md)从登录主控制台按完整会话键增减 `studioScopes`。插件管理器按实际安装单位加锁、比较旧字段并热重载；目录套件的字段使用模块前缀。只读文件接口不接受授权操作。WebChat 的交付清单只读取已选会话的助手附件记录，不授予目录权限。
+- [工作区授权](../changes/workspace-access.md)从登录主控制台按完整会话键增减 `studioScopes`。插件管理器按实际安装单位加锁、比较旧字段并热重载；目录套件的字段使用模块前缀。只读文件接口不接受授权操作。WebChat 按原会话的助手消息核验[交付版本](../changes/workspace-access.md#交付版本与继续编辑)，不授予目录权限；继续编辑仍受入站附件权限和配额约束。
 - [QQ 能力检测](../changes/qq-detection.md)由 `ext-qq-notify` 提供，仅在打开检测页面或刷新时调用固定的五项只读查询。生命周期提供连接状态，平台注册表提供对应实例的动作声明。未检测、离线和不支持分开呈现。
 - [控制台配色](../changes/studio-palettes.md)使用浏览器的本地偏好，不属于服务端插件配置；预览不改变已保存主题或运行服务。
 - 以 `KENSHIO_SAFE_MODE=1` 启动 `boot.mjs` 时，首次启动和重启后的子进程都启用安全模式。连续崩溃也会触发自动安全模式，健康运行后以退出码 `42` 请求重启会解除自动状态。环境变量设为 `0` 时，连续崩溃保护仍然生效。

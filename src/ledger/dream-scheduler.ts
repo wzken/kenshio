@@ -61,7 +61,8 @@ export function installDreamScheduler(settings: Settings) {
     const record = (r: DistillResult) => {
       progress('written', r.claims);
       progress('secondary', r.supersedes);
-      if (!r.ok) progress(r.skipped === 'budget' || r.skipped === 'backoff' ? 'deferred' : 'errors');
+      // A refused batch with a committed cursor is held, not a provider outage.
+      if (!r.ok) progress(r.cursor !== undefined || r.skipped === 'budget' || r.skipped === 'backoff' ? 'deferred' : 'errors');
     };
     switch (stage.phase) {
       case 'distill': return (async () => {

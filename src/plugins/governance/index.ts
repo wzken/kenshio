@@ -103,6 +103,8 @@ export interface GovernanceConfig {
   now?: () => number;
 }
 
+type PolicyAddress = Pick<UnifiedMessageEvent, 'platform' | 'sessionId' | 'senderId' | 'chatType' | 'groupId'>;
+
 function privateSenderKey(scopeKey: ScopeKey, senderId: string): string {
   return `${scopeKey.split(':', 1)[0]}:private:${senderId}`;
 }
@@ -224,6 +226,33 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     return !rule || (rule.enabled && rule.mode !== 'deny' && rule.wakeMode !== 'at_only' && rule.wakeMode !== 'command_only');
   }
 
+  permitsPendingAction(event: UnifiedMessageEvent, plugin: string): boolean {
+    if (!event.synthetic && !this.filterIdLists(event, false)) return false;
+    const rule = this.getRule(event.sessionId, event.chatType);
+    if (rule && (!rule.enabled || rule.mode === 'deny' || rule.disabledPlugins?.includes(plugin))) return false;
+    if (!event.synthetic && this.strangerGuardEnabled && this.strangerBlockAll && isStrangerPrivate(event)) {
+      const scopeKey = scopeKeyOf(event);
+      if (!scopeKey.startsWith('telegram:') || (this.ownerCtx.get('cognitive')?.privacy.recallScopes(
+        { scopeKey, network: 'telegram', chatType: 'private', uid: event.senderId }, { memberAliasTtlMs: 0 },
+      ).length ?? 0) <= 1) return false;
+    }
+    return true;
+  }
+
+  permitsPrivateInteraction(sessionId: string, senderId: string, platform: string): boolean {
+    try {
+      if (typeof senderId !== 'string' || !/^[1-9]\d{0,19}$/.test(senderId)
+        || (platform !== 'onebot' && platform !== 'telegram')
+        || sessionId !== (platform === 'onebot' ? `private:${senderId}` : `telegram:private:${senderId}`)) return false;
+      if (!this.filterIdLists({ sessionId, senderId, platform, chatType: 'private' }, false)) return false;
+      // QQ callers must separately prove a friend message. Never read group
+      // membership to turn a Telegram stranger into an exception for a link.
+      if (platform === 'telegram' && this.strangerGuardEnabled && this.strangerBlockAll) return false;
+      const rule = this.getRule(sessionId, 'private');
+      return !rule || (rule.enabled && rule.mode === 'allow' && (rule.wakeMode === 'inherit' || rule.wakeMode === 'always'));
+    } catch { return false; }
+  }
+
   /**
    * `GovernanceGate` 的状态源：与守卫共用同一份内存计数（限流窗口 + 陌生私聊
    * 当日计数），只读快照、绝不递增，避免同一条消息被门控与守卫双倍计数。
@@ -311,7 +340,7 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     }
   }
 
-  private idCandidates(ev: UnifiedMessageEvent): string[] {
+  private idCandidates(ev: PolicyAddress): string[] {
     const target = ev.groupId
       ?? ev.sessionId.replace(/^(?:[^:]+:)?(?:group|private):/, '');
     return [...new Set([
@@ -323,7 +352,7 @@ class GovernanceServiceImpl extends Service implements GovernanceService {
     ].filter((item): item is string => typeof item === 'string' && item.trim() !== ''))];
   }
 
-  private filterIdLists(ev: UnifiedMessageEvent, notify = true): boolean {
+  private filterIdLists(ev: PolicyAddress, notify = true): boolean {
     const candidates = this.idCandidates(ev);
     if (candidates.some(id => this.idBlacklist.has(id))) return false;
 

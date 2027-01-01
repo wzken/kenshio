@@ -17,7 +17,7 @@
 | `resume_agent` | `{"jobId":"实际任务编号","message":"根据已有结论继续解释"}` | 从终态任务的摘要新建只做分析的后续任务，保留父任务编号，不重放工具或原投递 |
 | `close_agent` | `{"jobId":"实际任务编号"}` | 取消排队和在途工作，不能撤回已经发送的内容 |
 
-单任务委托和管理命令为 `dispatch_background_task`、`/bg-tasks` 与 `/bg-cancel 任务编号`。选择部分工具的人格，需要授权实际使用的协作工具和后台委托工具，子代理自身允许的工具也要在父会话权限内。只读角色不勾选工具即可。主模型依靠触发词选取工具，例如“并行”“子代理”“后台”。
+单任务委托用 `dispatch_background_task`。发送 `/bg-tasks` 查看本人近期任务及回推状态，`/bg-tasks 任务编号` 领取已有文本，`/bg-cancel 任务编号` 取消在途任务或停止尚未发出的补投。领取必须回到原实例、会话、话题和人格，不重跑任务，也不会撤销已发出的消息。选择部分工具的人格，需要授权实际使用的协作工具和后台委托工具，子代理自身允许的工具也要在父会话权限内。只读角色不勾选工具即可。主模型依靠触发词选取工具，例如“并行”“子代理”“后台”。
 
 ## 实现、失败与恢复
 
@@ -27,8 +27,25 @@
 
 执行、追加、等待、续问与发送绑定原作用域及发起人。角色、管理员身份及会话授权在后台执行期间复核。控制台管理操作受现有 WebUI 登录与同源写入约束。聊天中使用 `close_agent` 只能停止本人任务，原管理指令保留同会话管理员取消能力。关闭托管服务会回收监听者、取消工作、唤醒等待者。
 
-执行完成不等于发出消息。`delivery` 可为 `collect`（主代理收取）、`pending`、`delivered`、`failed`、`unknown`、`skipped`。仅明确未发出的回执可在重新授权后重试一次；不确定时不补发。内存保留每个任务最多 6000 字结果，最近 100 条任务记录仅保存任务预览、结果预览与受限工具摘要。重启后将未完成任务记为中断，未确认投递记为未知。手工续问使用摘要而非完整进程快照，不自动重做外部操作。
+**实例名称不是账号凭据。** 任务创建时核对入站机器人身份和实际注册账号，记录 `ownerAccountId`。回推和领取前复核当前账号、人格绑定、记忆模式、工具授权、会话名单及插件策略。换号、账号无法核对或权限失效时，即使会话号和任务号相同也不能领取。旧记录有可信 `ownerBotUid` 时按该账号核对，不把缺失账号当作任意账号。原任务发起时已通过唤醒门槛，后台不要求再次 @，但唤醒策略有变时停止原回推。
+
+用于[跨平台状态查询](../../src/engine/task-progress.ts)的 `ownerBotUid` 单独核对，只来自默认机器人能验证的本人私聊消息，例如 QQ 好友消息。不能用注册账号补造这种来源。关联会话仅可查已授权任务的固定状态，不返回任务正文、工具输出或结果；完整文本仍要在原会话领取。
+
+执行完成不等于发出消息。`delivery` 可为 `collect`（主代理收取）、`pending`、`delivered`、`failed`、`unknown`、`skipped`。`wait_agent` 和按编号领取不必等回推结束。内存保留每个任务最多 6000 字结果，最近 100 条任务记录只保存任务预览、结果预览（最多 500 字）与受限工具摘要。重启后将未完成任务记为中断，未确认投递记为未知，不持久化补投队列。手工续问使用摘要而非完整进程快照，不自动重做外部操作。
+
+### 断线期间的回推
+
+以前 Jobs 在明确未发出时固定等 300 毫秒就重试，桥接程序还在重连时容易再次失败。现在[就绪等待](../../src/plugins/jobs/delivery.ts)只在任务结算后生效，不占执行槽，也不重新调用 `run` 或生成结果。
+
+| 触发条件 | 处理方式 |
+| --- | --- |
+| 平台确认未发送，outbox 已释放占位 | 从结算起最多等 60 秒，且不超过终态保留期。[OneBot](../guide/platform-qq.md) 通过 `platform/delivery-gate` 查询原实例，以 `platform/delivery-ready` 唤醒等待者；Telegram 等按 `selfId` 在首发前和补投前复核原账号。不提供账号标识的旧适配器只允许在原注册上尝试首发，不自动补投。 |
+| 原实例恢复发送 | 再查挂载身份、已知账号、会话授权、任务状态和期限。通过后沿用原 `message.deliver` 的作用域、话题、载荷和幂等键，最多补投一次，不转交同网络其他账号。 |
+| 等待过期、权限收回、取消、实例卸载或关机 | 结束等待，不改变工作本身的完成状态。仍有权限的发起人可领取保留期内的结果。 |
+| 部分发送、等待回执超时、投递抛错或 outbox 状态不明 | 记为 `unknown`，不自动重发；请先检查原会话。 |
+
+不需要迁移数据库或修改桥接程序。上述边界只适用于后台回推，不为所有聊天消息提供离线重放。
 
 参考 [Codex 协作处理器](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/multi_agents.rs) 的启动、追加、等待、恢复和关闭，以及 DSH 0.4.0-rc.2 随附 `dsh-subagent`、`dsh-tool-subagent-control` 的所有权、消息与协作语义。Kenshio 使用自己的模型路由和任务服务，不启动 Codex / DSH 进程，不继承命令行环境，也不复制其他会话权限。
 
-验证：`npx vitest run tests/plugins/ext-subagent-background.test.ts tests/plugins/ext-subagent-queue.test.ts tests/plugins/ext-subagent.test.ts`。覆盖并发、部分失败、权限撤销、会话隔离、等待、追加、取消、续问、未知回执及热卸载。关联[回合](runtime-turns.md)、[结果投递](effect-delivery.md)、[模型统计](observability-usage.md)。
+验证：`npx vitest run --maxWorkers=1 tests/jobs.test.ts tests/adapter-onebot-continuity.test.ts tests/plugins/ext-subagent-background.test.ts tests/plugins/ext-subagent-queue.test.ts tests/plugins/ext-subagent.test.ts tests/engine/task-progress.test.ts`。用本机模拟桥接程序和模型覆盖并发、部分失败、权限撤销、会话隔离、等待、追加、取消、续问、同号恢复、实例换号、过期、未知回执、领取、状态查询与热卸载。关联[回合](runtime-turns.md)、[结果投递](effect-delivery.md)、[模型统计](observability-usage.md)。

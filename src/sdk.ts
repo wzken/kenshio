@@ -13,9 +13,12 @@ export type { PluginJsonStore, PluginJsonStoreOptions } from './plugin-kit.ts';
 export { buildFtsMatchQuery, rrfFuse } from './plugins/storage-sqlite/segmenter.ts';
 export { parseScopeKey, SAFE_SCOPE_KEY_RE } from './ledger/scope-key.ts';
 export { assertBackupLedger } from './ledger/schema.ts';
+export { checkBackupMedia } from './ledger/backup-media.ts';
 export { registerPersonaSnapshotCleanup } from './studio/persona-api.ts';
 export { scopeKeyOf } from './engine/scope.ts';
 export { snapshotToolEvent } from './engine/persona-resolve.ts';
+export { registerOwnedTaskReader } from './engine/task-progress.ts';
+export { containsLinkCode } from './shared/linked-code.ts';
 export type { RankedCandidate } from './plugins/storage-sqlite/segmenter.ts';
 export { createReranker } from './runtime/rerank.ts';
 export { assertPublicHttpUrl, fetchPublicHttp, isIpLiteral, isPrivateAddress, PublicHttpBlockedError, resolveHostAddresses } from './runtime/net-guard.ts';
@@ -176,6 +179,7 @@ export type {
   StorageService,
   SupersedeInput,
   SupersedeResult,
+  ToolActionResult,
   ToolCall,
   ToolCallContext,
   ToolCompletion,

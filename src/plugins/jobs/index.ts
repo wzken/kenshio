@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import {
   Service,
   type Context,
@@ -17,6 +16,7 @@ import {
   type ScopeKey,
 } from '../../contracts.ts';
 import { registerJobRoutes } from './http-routes.ts';
+import { bindDelivery, sameRecipient, waitForDelivery, type DeliveryBinding } from './delivery.ts';
 
 export { studioRoutes } from './http-routes.ts';
 
@@ -61,7 +61,7 @@ export interface JobsPluginConfig {
 type JobsPluginOptions = JobsPluginConfig;
 
 const HARD_MAX_DURATION_MS = 30 * 60_000;
-const DELIVER_RETRY_MS = 300;
+const DELIVERY_WINDOW_MS = 60_000;
 const TERMINAL_RETENTION_MS = 24 * 60 * 60_000;
 const MAX_TERMINAL_RECORDS = 100;
 
@@ -73,13 +73,14 @@ interface JobRecord {
   deliver?: JobSpec['deliver'];
   onDelivery?: JobSpec['onDelivery'];
   canDeliver?: JobSpec['canDeliver'];
-  /** 结果投递目标：v2 scopeKey 优先，其次 owner + ownerAdapterId。 */
+  /** 结果投递目标：v2 scopeKey 优先，其次 owner + 原注册实例。 */
   ownerScopeKey?: ScopeKey;
-  ownerAdapterId?: string;
   ownerThreadId?: string;
   timer?: ReturnType<typeof setTimeout>;
   settled: boolean;
   deliveryKey: string;
+  recipient?: DeliveryBinding;
+  pendingDelivery?: AbortController;
 }
 
 type JobSettlement = Omit<Parameters<NonNullable<JobSpec['deliver']>>[0], 'status' | 'error'> & { detail?: string };
@@ -100,7 +101,6 @@ class JobsServiceImpl extends Service implements JobService {
   private readonly listeners = new Set<(event: JobEvent) => void>();
   private readonly effects: EffectDispatcher;
   private stopping = false;
-  private disposed = false;
 
   constructor(ctx: Context, config: JobsPluginOptions) {
     super(ctx, 'jobs');
@@ -114,15 +114,16 @@ class JobsServiceImpl extends Service implements JobService {
     ctx.on('bot/before-shutdown', async () => {
       this.stopping = true;
       for (const record of this.records.values()) {
+        record.pendingDelivery?.abort();
         if (!record.settled) this.settle(record, 'killed', { detail: '关机中止', termination: 'shutdown' });
       }
     });
     ctx.effect(() => () => {
       this.stopping = true;
       for (const record of this.records.values()) {
+        record.pendingDelivery?.abort();
         if (!record.settled) this.settle(record, 'killed', { detail: '核心卸载', termination: 'shutdown' });
       }
-      this.disposed = true;
       this.records.clear();
       this.listeners.clear();
     });
@@ -168,7 +169,10 @@ class JobsServiceImpl extends Service implements JobService {
     const controller = new AbortController();
     const maxDurationMs = spec.maxDurationMs ?? this.defaultMaxDurationMs;
     if (!Number.isFinite(maxDurationMs)) throw new Error('maxDurationMs 必须是有限数值');
+    const address = spec.ownerScopeKey ?? owner;
+    const recipient = spec.deliver && address ? bindDelivery(this.ownerCtx, spec.ownerAdapterId, address) : undefined;
     const record: JobRecord = {
+      recipient,
       info: {
         id,
         kind,
@@ -185,7 +189,6 @@ class JobsServiceImpl extends Service implements JobService {
       onDelivery: spec.onDelivery,
       canDeliver: spec.canDeliver,
       ...(spec.ownerScopeKey ? { ownerScopeKey: spec.ownerScopeKey } : {}),
-      ...(spec.ownerAdapterId ? { ownerAdapterId: spec.ownerAdapterId } : {}),
       ...(spec.ownerThreadId ? { ownerThreadId: spec.ownerThreadId } : {}),
       settled: false,
       deliveryKey: `job:${randomUUID()}`,
@@ -259,7 +262,12 @@ class JobsServiceImpl extends Service implements JobService {
 
   cancel(id: string, reason?: string): boolean {
     const record = this.records.get(id);
-    if (!record || record.settled) return false;
+    if (!record) return false;
+    if (record.settled) {
+      if (!record.pendingDelivery || record.pendingDelivery.signal.aborted) return false;
+      record.pendingDelivery.abort();
+      return true;
+    }
     this.settle(record, 'killed', { detail: reason?.trim() || '用户取消', termination: 'cancelled' });
     return true;
   }
@@ -295,6 +303,7 @@ class JobsServiceImpl extends Service implements JobService {
       const record = settled[index]!;
       const finishedAt = record.info.finishedAt ?? 0;
       if (index >= this.maxTerminalRecords || now - finishedAt > this.terminalRetentionMs) {
+        record.pendingDelivery?.abort();
         this.records.delete(record.info.id);
       }
     }
@@ -323,7 +332,11 @@ class JobsServiceImpl extends Service implements JobService {
     }, (error: unknown) => {
       this.log?.error('结果投递最终失败', error);
       record.onDelivery?.('unknown');
-    }).catch(() => this.log?.error('记录回推状态失败'));
+    }).catch(() => this.log?.error('记录回推状态失败')).finally(() => {
+      record.pendingDelivery = undefined;
+      record.recipient = undefined;
+      record.deliver = record.canDeliver = record.onDelivery = undefined;
+    });
   }
 
   private async deliverResult(
@@ -341,19 +354,20 @@ class JobsServiceImpl extends Service implements JobService {
       this.log?.error('deliver() 抛出异常', err);
       return 'failed';
     }
-    const allowed = () => !this.disposed && (!record.canDeliver || record.canDeliver() === true);
-    if (payload === undefined || !allowed()) return 'skipped';
+    const recipient = record.recipient;
+    if (!recipient) return 'skipped';
+    const allowed = () => {
+      if (this.stopping || this.records.get(record.info.id) !== record || record.pendingDelivery?.signal.aborted) return false;
+      try { return (!record.canDeliver || record.canDeliver() === true) && sameRecipient(this.ownerCtx, recipient); } catch { return false; }
+    };
+    if (payload === undefined || extra.termination === 'cancelled' || extra.termination === 'shutdown' || !allowed()) return 'skipped';
     const platform = this.ownerCtx.get('platform');
     if (!platform) throw new Error('平台枢纽未装配，后台任务结果无法投递');
     let scopeKey = record.ownerScopeKey;
-    const adapterId = record.ownerAdapterId;
+    const adapterId = recipient.adapter.id;
     if (!scopeKey) {
       if (!owner) return 'skipped';
-      if (adapterId) {
-        scopeKey = platform.scopeKeyForSession(adapterId, owner);
-      } else {
-        scopeKey = /^(?:group|private):/.test(owner) ? `qq:${owner}` as ScopeKey : owner as ScopeKey;
-      }
+      scopeKey = platform.scopeKeyForSession(adapterId, owner);
     }
     const effect: KernelEffect = {
       type: 'message.deliver',
@@ -363,17 +377,25 @@ class JobsServiceImpl extends Service implements JobService {
       content: typeof payload === 'string' ? { text: payload } : payload,
       idempotencyKey: `${record.deliveryKey}:${status}`,
     };
+    const pending = record.pendingDelivery = new AbortController();
     const [first] = await this.effects.dispatch([effect]);
     if (first?.ok) return 'delivered';
-    // Only retry a receipt that confirms transport never started.
-    if (!first?.receipt || first.receipt.deliveryUnknown) throw new Error(first?.error ?? '结果投递失败');
-    this.log?.warn('结果投递失败，重试一次', first.error);
-    await delay(DELIVER_RETRY_MS, undefined, { ref: false });
-    if (!allowed()) return 'skipped';
+    const receipt = first?.receipt;
+    if (first?.error === 'effect_delivery_unknown' || first?.error === 'effect_in_flight'
+      || receipt?.ok !== false || receipt.deliveryUnknown || receipt.scopeKey !== scopeKey
+      || receipt.adapterId !== adapterId) return 'unknown';
+    if (!recipient.accountId || !allowed()) return 'skipped';
+    const gate = recipient.gate;
+    const deadline = record.info.finishedAt! + Math.min(DELIVERY_WINDOW_MS, this.terminalRetentionMs);
+    const signal = gate ? AbortSignal.any([pending.signal, gate.signal]) : pending.signal;
+    const ready = await waitForDelivery(this.ownerCtx, adapterId, gate, signal, deadline);
+    if (signal.aborted || !allowed()) return 'skipped';
+    if (!ready || Date.now() >= deadline) return 'failed';
+    if (gate && !gate.ready) return 'skipped';
     const [second] = await this.effects.dispatch([effect]);
     if (second?.ok) return 'delivered';
     this.log?.error('结果投递最终失败', second?.error);
-    return !second?.receipt || second.receipt.deliveryUnknown ? 'unknown' : 'failed';
+    return second?.receipt?.ok === false && !second.receipt.deliveryUnknown && second.error !== 'effect_delivery_unknown' ? 'failed' : 'unknown';
   }
 }
 

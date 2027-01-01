@@ -13,10 +13,14 @@ import {
   type PluginConfigSchema,
   type ReplyContent,
   type StorageService,
+  type ToolCallContext,
   type UnifiedMessageEvent,
+  type WebuiRequest,
+  type WebuiResponse,
 } from '#kenshio/sdk';
 import {
   buildScheduledFraming,
+  createReminderDialog,
   isValidCron,
   nextCronRunAt,
   normalizeCron,
@@ -25,6 +29,7 @@ import {
   parseWorkflow,
   scopeOf,
   submitScheduledPulseViaActor,
+  THREAD_UNSUPPORTED,
   workflowSteps,
   type ScheduledCronJob,
   type Workflow,
@@ -146,6 +151,9 @@ const RUNS_MAX = 200;
 const RUNS_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
 const SAFE_ID_RE = /^[A-Za-z0-9_.:-]{1,160}$/;
 const WAKE_PERMISSION_DENIED = '拒绝执行：任务创建者已失去 Bot 管理员权限';
+const INTENT_TTL_MS = 30 * 24 * 60 * 60_000;
+const MAX_INTENTS = 100_000;
+const REPLAYED = '本条消息中的操作此前已处理，未重复执行。请查询当前任务状态。';
 
 const CRON_DDL = [
   `CREATE TABLE ext_cron_jobs (
@@ -226,6 +234,114 @@ function hasOwn(input: Record<string, unknown>, key: string): boolean {
 
 function normalizeAction(value: unknown): CronJob['action'] | undefined {
   return value === 'message' || value === 'agent' || value === 'tool' ? value : undefined;
+}
+
+// The persisted target has no topic field. Never truncate a requested topic
+// to its parent chat, including explicit calls, slash aliases and Studio input.
+function requestsThread(input?: Record<string, unknown>): boolean {
+  const target = asRecord(input?.target);
+  return input?.threadId !== undefined || input?.message_thread_id !== undefined
+    || target?.threadId !== undefined || target?.message_thread_id !== undefined;
+}
+
+// Use the requested delay, not a wall-clock timestamp computed on each attempt.
+// Incidental model call IDs, generated titles and extraneous arguments are not new writes.
+const createAction = {
+  kind: 'reminder.create',
+  intent(args: Record<string, unknown>) {
+    const action = normalizeAction(args.action) ?? 'message';
+    const cron = args.cron ? normalizeCron(String(args.cron)) : undefined;
+    const runAt = cron ? undefined : finiteNumber(args.runAt);
+    const toolArgs = action === 'tool' ? asRecord(args.toolArgs) : undefined;
+    return { action, cron, runAt, delayMinutes: cron || runAt !== undefined ? undefined : finiteNumber(args.delayMinutes),
+      payload: String(args.payload || args.text || ''), toolArgs };
+  },
+};
+
+const editAction = {
+  kind: 'reminder.edit',
+  intent(args: Record<string, unknown>) {
+    const input: Record<string, unknown> = { id: String(args.id ?? '') };
+    for (const key of ['name', 'payload', 'action']) if (hasOwn(args, key)) input[key] = args[key];
+    if (hasOwn(args, 'cron')) input.cron = args.cron ? normalizeCron(String(args.cron)) : '';
+    if (hasOwn(args, 'runAt')) input.runAt = finiteNumber(args.runAt) ?? null;
+    else if (hasOwn(args, 'delayMinutes')) input.delayMinutes = finiteNumber(args.delayMinutes);
+    return input;
+  },
+};
+
+const cancelAction = { kind: 'reminder.cancel', intent: (args: Record<string, unknown>) => String(args.id ?? '') };
+
+function intentKey(event: UnifiedMessageEvent, scope: string, kind: string, intent: unknown): string | undefined {
+  if (!event.messageId?.trim() || (event.synthetic && !event.humanInput)) return;
+  const key = JSON.stringify([event.platform, scope, event.threadId, event.senderId, event.messageId, kind, intent],
+    (_key, value: unknown) => {
+      const object = asRecord(value);
+      return object ? Object.fromEntries(Object.keys(object).sort().map(key => [key, object[key]])) : value;
+    });
+  return createHash('sha256').update(key).digest('hex');
+}
+
+/** The fingerprint is a write fence, never a source of displayable results or task data. */
+function intentStore(storage?: StorageService) {
+  storage?.ensureSchema('ext-cron-intents', 1, ['ext_cron_intents'], [
+    'CREATE TABLE ext_cron_intents (fingerprint TEXT PRIMARY KEY, ts INTEGER NOT NULL)',
+    'CREATE INDEX idx_ext_cron_intents_ts ON ext_cron_intents (ts)',
+  ]);
+  const db = storage?.db;
+  const memory = new Map<string, number>();
+  const seen = (key: string | undefined): boolean => {
+    if (!key) return false;
+    const since = Date.now() - INTENT_TTL_MS;
+    return db ? !!db.prepare('SELECT 1 FROM ext_cron_intents WHERE fingerprint=? AND ts>=?').get(key, since)
+      : (memory.get(key) ?? -Infinity) >= since;
+  };
+  function once<T extends AddJobResult | boolean>(key: string | undefined, write: () => T): T | undefined {
+    if (!key) return write();
+    const commit = () => {
+      if (seen(key)) return;
+      const now = Date.now();
+      if (db) db.prepare('DELETE FROM ext_cron_intents WHERE ts < ?').run(now - INTENT_TTL_MS);
+      else for (const [id, ts] of memory) if (ts < now - INTENT_TTL_MS) memory.delete(id);
+      const count = db ? db.prepare<[], { n: number }>('SELECT COUNT(*) AS n FROM ext_cron_intents').get()!.n : memory.size;
+      if (count >= MAX_INTENTS) throw new Error('定时操作记录已达上限，拒绝写入');
+      const result = write();
+      if (result === true || (typeof result === 'object' && result.ok)) {
+        if (db) db.prepare('INSERT INTO ext_cron_intents VALUES (?, ?)').run(key, now);
+        else memory.set(key, now);
+      }
+      return result;
+    };
+    return db ? db.transaction(commit).immediate() : commit();
+  }
+  return { once, seen };
+}
+
+function rejected(call: ToolCallContext, reason: string): string {
+  call.reportAction?.({ status: 'rejected', summary: reason });
+  return reason;
+}
+
+function replayed(call: ToolCallContext): string {
+  call.reportAction?.({ status: 'unknown', summary: REPLAYED });
+  return REPLAYED;
+}
+
+function confirmed(call: ToolCallContext, label: string, job: CronJob, timeZone?: string): string {
+  const text = `${label} [${job.id}]`;
+  if (!call.reportAction) return `${text} ${job.name}`;
+  const nextRunAt = timeZone && job.enabled && job.nextRunAt !== undefined ? Math.trunc(job.nextRunAt) : undefined;
+  let summary = text;
+  if (nextRunAt !== undefined) {
+    const date = new Date(nextRunAt);
+    try {
+      const when = date.toLocaleString('zh-CN', { timeZone, hour12: false });
+      summary += `，下次执行：${when} (${timeZone})`;
+    } catch { summary += `，下次执行：${date.toISOString()}`; }
+  }
+  // Do not forward user-controlled titles/payloads as a trusted fallback reply.
+  call.reportAction({ status: 'confirmed', summary, resourceId: job.id, nextRunAt });
+  return `${text} ${job.name}`;
 }
 
 function normalizeChatType(value: unknown): ChatType | undefined {
@@ -595,6 +711,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const defaultModel = parseModel(config.model);
   const storage = ctx.get('storage') as StorageService | undefined;
   storage?.ensureSchema(name, 2, ['ext_cron_jobs', 'ext_cron_runs', 'ext_cron_events'], CRON_DDL);
+  const intents = intentStore(storage);
   const repo: CronRepository = storage
     ? new SqliteCronRepository(storage.db)
     : new MemoryCronRepository();
@@ -643,10 +760,34 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     return /^(?:telegram|onebot-)/.test(job.target.platform) ? scopeKey : job.target.sessionId;
   };
 
+  const chatRoute = (event: UnifiedMessageEvent) => {
+    const network = platformNetwork(event.platform);
+    const route = network && parseTarget(event, network);
+    if (!route || route.chatType !== event.chatType || !event.senderId
+      || (route.chatType === 'group' && event.groupId && event.groupId !== route.targetId)) return;
+    return route;
+  };
+
+  const reminders = createReminderDialog(config.timezone === undefined ? timeZone : config.timezone, event => {
+    const route = chatRoute(event);
+    if (!route || (event.scopeKey !== undefined && event.scopeKey !== route.scopeKey)
+      || (event.chatType === 'group' ? event.groupId !== route.targetId : event.groupId || event.senderId !== route.targetId)) return;
+    return route.scopeKey;
+  });
+  ctx.provide('reminderDialog', reminders.service);
+  ctx.on('bot/session-reset', session => reminders.reset(session));
+
   const sameSession = (job: CronJob, event?: UnifiedMessageEvent): event is UnifiedMessageEvent => {
-    if (!event || job.target.platform !== event.platform || job.network !== platformNetwork(event.platform)) return false;
-    const route = parseTarget(job.target, job.network);
-    return !!route && route.scopeKey === parseTarget(event, job.network)?.scopeKey;
+    if (!event || event.threadId !== undefined || job.target.platform !== event.platform) return false;
+    const route = chatRoute(event);
+    return !!route && job.network === route.network && route.scopeKey === parseTarget(job.target, job.network)?.scopeKey;
+  };
+
+  const missingTask = (call: ToolCallContext, kind: string, intent: unknown): string => {
+    const { event } = call;
+    const route = event && chatRoute(event);
+    if (event && route && intents.seen(intentKey(event, route.scopeKey, kind, intent))) return replayed(call);
+    return rejected(call, '拒绝操作：任务不存在或不属于当前会话');
   };
 
   const buildAuthEvent = (job: CronJob): UnifiedMessageEvent => {
@@ -1071,7 +1212,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     return accepted;
   }
   ctx.on('turn/completed', ({ event, outcome }) => {
-    if (outcome !== 'committed' || !event.messageId || event.synthetic || event.skipMemory || event.observeOnly
+    if (outcome !== 'committed' || event.threadId !== undefined || !event.messageId || event.synthetic || event.skipMemory || event.observeOnly
       || event.callerId || event.senderId === event.botUid || event.senderId === name) return;
     try {
       if (isAdmin(event)) trigger('keyword', event.platform, event.sessionId, event.messageId, event);
@@ -1090,7 +1231,9 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     } catch (error) { log.error('拒绝入群触发', error); }
   });
 
-  const deleteJob = async (id: string, event?: UnifiedMessageEvent): Promise<boolean> => {
+  const deleteJob = async (
+    id: string, event?: UnifiedMessageEvent, remove: () => boolean | undefined = () => repo.remove(id),
+  ): Promise<boolean | undefined> => {
     if (deleting.has(id) || !repo.get(id)) return false;
     deleting.add(id);
     try {
@@ -1099,7 +1242,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         const caller = runOf(event)?.run;
         if (caller === active) {
           // The caller is part of this run and must return before the run can settle.
-          const removed = repo.remove(id);
+          const removed = remove();
           if (removed) {
             active.deleted.add(id);
             active.controller.abort(new Error(`任务 ${id} 已删除`));
@@ -1109,7 +1252,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         active.controller.abort(new Error(`任务 ${id} 已删除`));
         await active.done;
       }
-      return repo.remove(id);
+      return remove();
     } finally {
       deleting.delete(id);
     }
@@ -1292,6 +1435,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 
   ctx.pipeline.registerTool({
     name: 'schedule_task',
+    action: createAction,
     triggers: ['提醒我', '定时', '每天', '闹钟'],
     scope: 'all',
     description: '创建定时或周期提醒任务',
@@ -1308,21 +1452,39 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       },
       required: ['payload'],
     },
-    async execute(args, { event }) {
-      if (!event?.sessionId || !event.platform) return '无法获取当前会话';
-      if (event.synthetic && !event.humanInput) return '拒绝操作：合成任务不得递归创建任务';
+    async execute(args, call) {
+      const { event } = call;
+      if (event?.threadId !== undefined || requestsThread(args)) return rejected(call, THREAD_UNSUPPORTED);
+      if (!event?.sessionId || !event.platform || !event.senderId) return rejected(call, '无法获取当前会话');
+      if (event.synthetic && !event.humanInput) return rejected(call, '拒绝操作：合成任务不得递归创建任务');
+      if (event.forwarded || event.forwardIds?.length) return rejected(call, '拒绝操作：转发消息不能授权创建任务');
+      const route = chatRoute(event);
+      if (!route) return rejected(call, '无法核实当前会话');
       const action = normalizeAction(args.action) ?? 'message';
       const creatorIsAdmin = isAdmin(event);
       if (action !== 'message' && !creatorIsAdmin) {
-        return `权限不足：只有 Bot 管理员可以创建 ${action} 类型的定时任务。`;
+        return rejected(call, `权限不足：只有 Bot 管理员可以创建 ${action} 类型的定时任务。`);
       }
-      const result = buildNewJob(
-        { ...args, action },
+      call.signal.throwIfAborted();
+      call.assertAuthorized?.();
+      const completion = reminders.completion(event);
+      if (completion && (!completion.active || args.action !== 'message' || args.payload !== completion.payload || args.runAt !== completion.runAt
+        || completion.runAt <= Date.now() || Object.keys(args).some(key => !['action', 'payload', 'runAt'].includes(key)))) {
+        return rejected(call, '提醒请求已失效、参数改变或时间已过，未创建');
+      }
+      // A replay of the original incomplete request must not create a second
+      // reminder even if the user supplies a different answer message ID.
+      const key = completion
+        ? intentKey({ ...event, messageId: completion.source }, route.scopeKey, 'reminder.clarify', null)
+        : intentKey(event, route.scopeKey, createAction.kind, createAction.intent(args));
+      const result = intents.once(key, () => buildNewJob(
+        completion ? { action: 'message', payload: completion.payload, runAt: completion.runAt } : { ...args, action },
         { platform: event.platform, sessionId: event.sessionId },
         event.chatType,
         { creatorId: event.senderId, creatorIsAdmin, origin: 'chat' },
-      );
-      return result.ok ? `已创建定时任务 [${result.job.id}] ${result.job.name}` : `创建失败: ${result.error}`;
+      ));
+      if (!result) return replayed(call);
+      return result.ok ? confirmed(call, '已创建定时任务', result.job, timeZone) : rejected(call, `创建失败: ${result.error}`);
     },
   });
 
@@ -1332,7 +1494,8 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     scope: 'all',
     description: '列出当前会话的所有定时任务及其创建者',
     parameters: { type: 'object', properties: {} },
-    async execute(_args, { event }) {
+    async execute(args, { event }) {
+      if (event?.threadId !== undefined || requestsThread(args)) return THREAD_UNSUPPORTED;
       const list = event?.sessionId
         ? repo.list().filter((job) => sameSession(job, event))
         : [];
@@ -1349,27 +1512,45 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 
   ctx.pipeline.registerTool({
     name: 'cancel_task',
+    action: cancelAction,
     triggers: ['取消提醒', '取消定时', '删除闹钟'],
     scope: 'all',
     description: '取消当前会话的指定定时任务（仅创建者或 Bot 管理员）',
     parameters: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
-    async execute({ id }, { event }) {
-      const job = repo.get(String(id ?? ''));
+    async execute(args, call) {
+      const { event } = call;
+      if (event?.threadId !== undefined || requestsThread(args)) return rejected(call, THREAD_UNSUPPORTED);
+      const id = cancelAction.intent(args);
+      const job = repo.get(id);
       if (!job || !sameSession(job, event)) {
-        return '拒绝操作：任务不存在或不属于当前会话';
+        return missingTask(call, cancelAction.kind, id);
       }
       const source = runOf(event);
       const isOwnRun = source?.jobIds.has(job.id) === true && source.run === activeRuns.get(job.id);
       if (!isOwnRun && !canManage(job, event)) {
-        return '拒绝操作：仅任务创建者或 Bot 管理员可以取消该任务';
+        return rejected(call, '拒绝操作：仅任务创建者或 Bot 管理员可以取消该任务');
       }
-      const removed = await deleteJob(job.id, event);
-      return removed ? `已取消任务 [${job.id}] ${job.name}` : '拒绝操作：任务已不存在';
+      const key = intentKey(event, scopeOf(job).scopeKey, cancelAction.kind, id);
+      call.signal.throwIfAborted();
+      call.assertAuthorized?.();
+      if (intents.seen(key)) return replayed(call);
+      const removed = await deleteJob(job.id, event, () => intents.once(key, () => {
+        // Draining an active run can take time. Never rely on the pre-wait permission or target.
+        call.signal.throwIfAborted();
+        call.assertAuthorized?.();
+        const current = repo.get(job.id);
+        if (unloading || !current || current.createdAt !== job.createdAt || !sameSession(current, event)
+          || (!isOwnRun && !canManage(current, event))) return false;
+        return repo.remove(job.id);
+      }));
+      if (removed === undefined) return replayed(call);
+      return removed ? confirmed(call, '已取消任务', job) : rejected(call, '拒绝操作：任务已不存在、正在删除或权限已变更');
     },
   });
 
   ctx.pipeline.registerTool({
     name: 'edit_task',
+    action: editAction,
     triggers: ['修改定时', '编辑提醒'],
     scope: 'all',
     description: '编辑当前会话的定时任务（仅创建者或 Bot 管理员）',
@@ -1386,25 +1567,31 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       },
       required: ['id'],
     },
-    async execute(args, { event }) {
+    async execute(args, call) {
+      const { event } = call;
+      if (event?.threadId !== undefined || requestsThread(args)) return rejected(call, THREAD_UNSUPPORTED);
       const job = repo.get(String(args.id ?? ''));
       if (!job || !sameSession(job, event)) {
-        return '拒绝操作：任务不存在或不属于当前会话';
+        return missingTask(call, editAction.kind, editAction.intent(args));
       }
       if (!canManage(job, event)) {
-        return '拒绝操作：仅任务创建者或 Bot 管理员可以编辑该任务';
+        return rejected(call, '拒绝操作：仅任务创建者或 Bot 管理员可以编辑该任务');
       }
-      if (job.workflow) return '拒绝操作：请从控制台编辑工作流';
+      if (job.workflow) return rejected(call, '拒绝操作：请从控制台编辑工作流');
       const nextAction = hasOwn(args, 'action') ? normalizeAction(args.action) : job.action;
       if (nextAction && nextAction !== 'message' && event && !isAdmin(event)) {
-        return `权限不足：只有 Bot 管理员可以设置 ${nextAction} 类型任务。`;
+        return rejected(call, `权限不足：只有 Bot 管理员可以设置 ${nextAction} 类型任务。`);
       }
       const input: Record<string, unknown> = {};
       for (const field of ['name', 'cron', 'runAt', 'delayMinutes', 'payload', 'action']) {
         if (hasOwn(args, field)) input[field] = args[field];
       }
-      const result = buildEditedJob(job, input);
-      return result.ok ? `已更新任务 [${result.job.id}] ${result.job.name}` : `编辑失败: ${result.error}`;
+      call.signal.throwIfAborted();
+      call.assertAuthorized?.();
+      const key = intentKey(event, scopeOf(job).scopeKey, editAction.kind, editAction.intent(args));
+      const result = intents.once(key, () => buildEditedJob(job, input));
+      if (!result) return replayed(call);
+      return result.ok ? confirmed(call, '已更新任务', result.job, timeZone) : rejected(call, `编辑失败: ${result.error}`);
     },
   });
 
@@ -1440,7 +1627,14 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     }));
   };
 
-  ctx.webui.registerRoute(name, 'GET', '/jobs', () => ({
+  function jobRoute(method: string, path: string, handle: (req: WebuiRequest, res: WebuiResponse) => unknown) {
+    ctx.webui.registerRoute(name, method, path, (req, res) => {
+      if (requestsThread(req.body) || requestsThread(req.query)) return { ok: false, error: THREAD_UNSUPPORTED };
+      return handle(req, res);
+    });
+  }
+
+  jobRoute('GET', '/jobs', () => ({
     jobs: presentJobs(),
     adapters: ctx.get('platform')?.listAdapters().map(({ id, network }) => ({ id, network })) ?? [],
     logs: repo.listRuns(),
@@ -1448,7 +1642,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     maxJobsPerSession,
   }));
 
-  ctx.webui.registerRoute(name, 'POST', '/jobs', (req) => {
+  jobRoute('POST', '/jobs', (req) => {
     const body = req.body ?? {};
     return buildNewJob(
       body,
@@ -1458,18 +1652,18 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     );
   });
 
-  ctx.webui.registerRoute(name, 'PUT', '/jobs/:id', (req) => {
+  jobRoute('PUT', '/jobs/:id', (req) => {
     const job = repo.get(String(req.params?.id ?? ''));
     if (!job) return { ok: false, error: '未找到任务' };
     return buildEditedJob(job, req.body ?? {});
   });
 
-  ctx.webui.registerRoute(name, 'DELETE', '/jobs/:id', async (req) => {
+  jobRoute('DELETE', '/jobs/:id', async (req) => {
     const removed = await deleteJob(String(req.params?.id ?? ''));
     return removed ? { ok: true } : { ok: false, error: '未找到任务' };
   });
 
-  ctx.webui.registerRoute(name, 'POST', '/jobs/:id/toggle', (req) => {
+  jobRoute('POST', '/jobs/:id/toggle', (req) => {
     const job = repo.get(String(req.params?.id ?? ''));
     if (!job) return { ok: false, error: '未找到任务' };
     const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : !job.enabled;
@@ -1481,7 +1675,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   });
 
   // Authenticated signal only: no public endpoint, remote payload, dynamic prompt or target.
-  ctx.webui.registerRoute(name, 'POST', '/jobs/:id/event', req => {
+  jobRoute('POST', '/jobs/:id/event', req => {
     const job = repo.get(String(req.params?.id ?? ''));
     if (!job?.enabled || job.origin !== 'webui' || job.workflow?.trigger !== 'external') return { ok: false, error: '未启用此事件工作流' };
     const id = req.body?.eventId;
@@ -1492,7 +1686,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     return { ok: true, accepted };
   });
 
-  ctx.webui.registerRoute(name, 'POST', '/jobs/:id/run', async (req, res) => {
+  jobRoute('POST', '/jobs/:id/run', async (req, res) => {
     const job = repo.get(String(req.params?.id ?? ''));
     if (!job) return { ok: false, error: '未找到任务' };
     if (job.workflow && (!job.enabled || req.body?.confirm !== true)) {
@@ -1541,10 +1735,12 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   ctx.effect(() => {
     const intervalMs = Math.max(50, Number(config.tickIntervalMs) || 15_000);
     const timer = setInterval(() => {
+      reminders.prune(Date.now());
       void tick().catch((error) => log.error('tick 失败', error));
     }, intervalMs);
     return () => {
       unloading = true;
+      reminders.dispose();
       clearInterval(timer);
       for (const controller of activeControllers) controller.abort();
       activeControllers.clear();

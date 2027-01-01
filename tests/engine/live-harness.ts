@@ -41,6 +41,7 @@ import { installMemeSharing } from '../../src/runtime/meme-sharing.ts';
 import { createAsrEnricher, createInboundEnricher } from '../../src/runtime/media-ingest.ts';
 import { createExplicitStateGraph } from '../../src/engine/graph.ts';
 import { createActorScheduler } from '../../src/engine/actor.ts';
+import { installConversationBoundary } from '../../src/engine/conversation-boundary.ts';
 import { createEffectDispatcher } from '../../src/engine/effects.ts';
 import { createBuiltinToolRegistry } from '../../src/engine/builtin-tools.ts';
 import { createTurnRunner, type TurnRunner } from '../../src/engine/turn-runner.ts';
@@ -280,6 +281,7 @@ export async function createLiveHarness(options: LiveHarnessOptions = {}): Promi
   if (!storage) throw new Error('storage plugin not ready');
   const db = storage.db;
   initLedgerSchema(db);
+  installConversationBoundary(ctx);
 
   const llm = options.llm ?? createFakeLlm();
   ctx.provide('llm', llm.service);

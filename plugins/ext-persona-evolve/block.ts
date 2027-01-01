@@ -9,6 +9,7 @@ export function readBlock(body: string): string {
 }
 
 export function writeBlock(body: string, content: string): string {
+  if (content.includes(BLOCK_START) || content.includes(BLOCK_END)) throw new Error('候选不得嵌套受控区块标记。');
   const block = `${BLOCK_START}\n${content.trim()}\n${BLOCK_END}`;
   const starts = body.split(BLOCK_START).length - 1;
   const ends = body.split(BLOCK_END).length - 1;

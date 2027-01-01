@@ -233,7 +233,7 @@ export class TelegramTransport {
           updates = await this.#call('getUpdates', {
             timeout,
             offset: this.#offset,
-            allowed_updates: ['message'],
+            allowed_updates: ['message', 'edited_message'],
           }, undefined, this.#timeoutMs + timeout * 1000);
           if (!Array.isArray(updates)) throw new TelegramTransportError('invalid-response');
           probeImmediately = false;

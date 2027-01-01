@@ -6,7 +6,8 @@ import { installMemoryRecall } from '../../src/plugins/memory-recall.ts';
 import * as conversation from '../../src/plugins/conversation-core.ts';
 import { indexAtomFts, readVectorIndexMarker } from '../../src/ledger/indexes.ts';
 import { createFakeLlm } from '../engine/live-harness.ts';
-import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
+import { seedAtom } from '../ledger/ledger-test-utils.ts';
+import * as storage from '../../src/plugins/storage-sqlite/index.ts';
 
 describe('memory-recall lifecycle', () => {
   const cleanups: Array<() => Promise<void>> = [];
@@ -17,13 +18,13 @@ describe('memory-recall lifecycle', () => {
 
   async function setup() {
     const ctx = new Context();
-    const db = openLedgerDb();
+    await ctx.plugin(storage, { dbPath: ':memory:' });
+    const { db } = ctx.storage;
     const llm = createFakeLlm().service;
-    ctx.provide('storage', { db });
     ctx.provide('llm', llm);
     await ctx.plugin(pipelinePlugin, {});
     await ctx.plugin(conversation);
-    cleanups.push(async () => { await ctx.root.fiber.dispose(); db.close(); });
+    cleanups.push(async () => { await ctx.root.fiber.dispose(); });
     return { ctx, db, llm };
   }
 

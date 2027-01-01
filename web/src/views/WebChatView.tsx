@@ -1,8 +1,10 @@
 import { SessionList } from './webchat/SessionList';
-import { MessageAttachments, fileNameOf } from './webchat/MessageAttachments';
+import { MessageAttachments, downloadKey, fileNameOf } from './webchat/MessageAttachments';
 import { useRecording } from './webchat/useRecording';
 import { hasAnchor, mergeSavedMessages, useHistory, type ChatMessage, type ChatSession, type ChatFile } from './webchat/history';
 import { HistorySearch } from './webchat/HistorySearch';
+import { matchesReceipt, reconcile, type Receipt, type SendAttempt } from './webchat/receipts';
+import { downloadDelivery, type DeliveryRef, type DeliveryVersion } from './webchat/deliveries';
 import * as React from 'react';
 import {
   ArrowDown,
@@ -34,16 +36,18 @@ import { MarkdownText } from '../components/Markdown';
 import { api, authHeaders, cn, errorCopy } from '../lib/utils';
 import type { ApprovalDecisionResult, PendingApproval } from '../types';
 
-interface PendingUpload {
+type PendingUpload = {
   name: string;
-  dataUrl: string;
   size: number;
-}
+} & ({ dataUrl: string } | { delivery: DeliveryRef });
 
 const DATA_FILE_ACCEPT = '.csv,.xlsx,.pdf,.txt,.md,.json';
 const DATA_FILE_EXTS = new Set(['.csv', '.xlsx', '.pdf', '.txt', '.md', '.json']);
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_PENDING_TOTAL_BYTES = 24 * 1024 * 1024;
+// /send 的限制作用于完整 JSON 请求体，和附件解码后的配额不同。
+const MAX_SEND_BODY_BYTES = 32 * 1024 * 1024;
+const OVERSIZE_NOTICE = '消息未发出，草稿已保留。';
 interface ChatDefaults {
   defaultMode?: string;
   senderId?: string;
@@ -189,6 +193,7 @@ export function WebChatView({
 
   const [draft, setDraft] = React.useState('');
   const [pendingFiles, setPendingFiles] = React.useState<PendingUpload[]>([]);
+  const [readingFiles, setReadingFiles] = React.useState(false);
   const fileInputRef = React.useRef<HTMLInputElement | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [sending, setSending] = React.useState(false);
@@ -196,13 +201,14 @@ export function WebChatView({
   const [sendingSandbox, setSendingSandbox] = React.useState(false);
   const [startedAt, setStartedAt] = React.useState(0);
   const [elapsed, setElapsed] = React.useState(0);
-  const [downloading, setDownloading] = React.useState('');
+  const [downloading, setDownloading] = React.useState(() => new Set<string>());
   const [copiedMsgIdx, setCopiedMsgIdx] = React.useState<number | null>(null);
   const [previewImage, setPreviewImage] = React.useState<string | null>(null);
   const [pendingDelete, setPendingDelete] = React.useState<ChatSession | null>(null);
   const [deleting, setDeleting] = React.useState(false);
   const [streaming, setStreaming] = React.useState<StreamingState>(EMPTY_STREAM);
   const [activePanel, setActivePanel] = React.useState<WebChatPanel>(null);
+  const [artifactId, setArtifactId] = React.useState('');
   const [drawerWidth, setDrawerWidth] = React.useState(420);
   const [quotedMessage, setQuotedMessage] = React.useState<ChatMessage | null>(null);
   const [showScrollBottom, setShowScrollBottom] = React.useState(false);
@@ -212,6 +218,7 @@ export function WebChatView({
   const pinnedToBottomRef = React.useRef(true);
   const textareaRef = React.useRef<HTMLTextAreaElement | null>(null);
   const activeIdRef = React.useRef('');
+  const provisionalIdRef = React.useRef('');
   const autoSelectSessionRef = React.useRef(true);
   const choseNewChatModeRef = React.useRef(false);
   const sessionLoadRef = React.useRef(0);
@@ -220,12 +227,39 @@ export function WebChatView({
   const sseReadyRef = React.useRef<Promise<boolean> | null>(null);
   const artifactCountRef = React.useRef(0);
   const sendInFlightRef = React.useRef(new Set<string>());
+  // SSE 结束只释放生成状态；HTTP 回执和核对仍按会话保留独立发送锁。
+  const [inFlight, setInFlight] = React.useState(() => new Set<string>());
+  const waitingReceipt = !sending && inFlight.has(activeId);
+  const pendingRef = React.useRef<SendAttempt | null>(null);
+  const [unconfirmed, setUnconfirmed] = React.useState(false);
+  const [uncertain, setUncertain] = React.useState(false);
   const streamSeqRef = React.useRef(0);
   const streamTurnRef = React.useRef('');
   const { recording, transcribing, startRecording, stopRecording, cancelRecording } =
     useRecording(activeId, activeIdRef, textareaRef, setDraft, showToast, authDisabled, sending);
   const { messages, setMessages, loadHistory, clearHistory, earlier, busy, error: historyError, focus, returnToLive } =
     useHistory(listRef, pinnedToBottomRef, activeIdRef);
+
+  const unlock = React.useCallback(() => {
+    pendingRef.current = null;
+    setUnconfirmed(false);
+    setUncertain(false);
+  }, []);
+
+  const acknowledge = React.useCallback((id: string, message: ChatMessage) => {
+    const attempt = pendingRef.current;
+    if (!attempt || activeIdRef.current !== id || !matchesReceipt(attempt, id, message)) return;
+    if (provisionalIdRef.current === id) provisionalIdRef.current = '';
+    unlock();
+    setDraft(current => current.trim() === attempt.text ? '' : current);
+    setPendingFiles([]);
+    setQuotedMessage(null);
+  }, [unlock]);
+
+  React.useEffect(() => {
+    if (!unconfirmed) return;
+    for (const message of messages) acknowledge(activeId, message);
+  }, [unconfirmed, messages, acknowledge, activeId]);
 
   const activate = React.useCallback((sessionId: string) => {
     autoSelectSessionRef.current = false;
@@ -268,7 +302,12 @@ export function WebChatView({
       const target = activeIdRef.current || (autoSelectSessionRef.current ? next[0]?.id : undefined);
       if (target) {
         activate(target);
-        if (!sendInFlightRef.current.has(target) || next.some((item) => item.id === target)) void loadHistory(target);
+        if (provisionalIdRef.current === target) {
+          // SSE ready 也可能只是从首次连接超时恢复，并不代表用户消息已创建会话。
+          if (!next.some(item => item.id === target)) return;
+          provisionalIdRef.current = '';
+        }
+        void loadHistory(target);
       }
     } catch (err) {
       if (request === sessionLoadRef.current) {
@@ -354,7 +393,7 @@ export function WebChatView({
               setSendingSandbox(false);
               setStreaming(EMPTY_STREAM);
             }
-            if (sendInFlightRef.current.has(sessionId)) return;
+            if (sendInFlightRef.current.has(sessionId) && pendingRef.current?.sessionId === sessionId) return;
             setSending(false);
             setSendingSandbox(false);
             return;
@@ -426,19 +465,17 @@ export function WebChatView({
           if (tool) {
             setStreaming((current) => ({
               ...current,
-              tools: [...current.tools, event === 'tool_end' ? `${tool} ✓` : tool],
+              tools: [...current.tools, event === 'tool_end' ? `${tool} · 调用结束` : tool],
             }));
           }
-          return;
-        }
-        if (event === 'deliverable') {
-          setActivePanel('artifacts');
           return;
         }
         if (event === 'message_saved') {
           const payload = data as { sessionId?: string; turnId?: string; message?: ChatMessage } | null;
           const saved = payload?.message;
           if (payload?.sessionId !== sessionId || !saved || !hasAnchor(saved)) return;
+          if (provisionalIdRef.current === sessionId) provisionalIdRef.current = '';
+          acknowledge(sessionId, saved);
           setMessages((current) => mergeSavedMessages(current, [saved]));
           if (
             saved.role === 'assistant'
@@ -447,7 +484,10 @@ export function WebChatView({
           ) {
             setStreaming(EMPTY_STREAM);
           }
-          if (saved.deliverables?.length) setActivePanel('artifacts');
+          if (saved.deliverables?.length && saved.versions?.length) {
+            setArtifactId('');
+            setActivePanel('artifacts');
+          }
           return;
         }
         if (event === 'done' || event === 'failed') {
@@ -544,7 +584,7 @@ export function WebChatView({
       void run();
       return waitForReadyOrAbort(ready, ac.signal, 2500);
     },
-    [closeSse, loadSessions],
+    [acknowledge, closeSse, loadSessions],
   );
 
   React.useEffect(() => {
@@ -594,8 +634,22 @@ export function WebChatView({
     el.style.height = `${Math.min(140, Math.max(44, el.scrollHeight))}px`;
   }, [draft]);
 
+  const protectPending = () => {
+    if (!pendingRef.current) return false;
+    showToast('上一条消息尚未确认，请先核对接收状态。', 'info');
+    return true;
+  };
+
+  const hasDraft = !!draft || !!pendingFiles.length || !!quotedMessage || readingFiles;
+  const composerBusyRef = React.useRef(false);
+  React.useLayoutEffect(() => {
+    composerBusyRef.current = hasDraft || recording || transcribing;
+  }, [hasDraft, recording, transcribing]);
+  const protectDraft = () => protectPending() || (hasDraft && !window.confirm('切换对话会丢弃当前草稿、附件和引用。仍要继续吗？'));
+
   const selectSession = (session: ChatSession) => {
     if (session.id === activeIdRef.current) return;
+    if (protectDraft()) return;
     activate(session.id);
     setPendingFiles([]);
     setDraft('');
@@ -614,7 +668,7 @@ export function WebChatView({
   };
 
   const branch = async (message: ChatMessage) => {
-    if (!activeId || branching || recording || transcribing) return;
+    if (!activeId || branching || pendingRef.current || composerBusyRef.current) return;
     setBranching(true);
     try {
       const result = await api<{ ok: boolean; session: ChatSession }>('POST', `/api/ext/${WEBCHAT}/sessions/${encodeURIComponent(activeId)}/branch`, {
@@ -622,6 +676,12 @@ export function WebChatView({
       });
       if (!result.ok) throw new Error();
       if (activeIdRef.current !== activeId) return;
+      // 请求发出后用户仍能编辑。不能用发起时捕获的空草稿判断是否可以切换。
+      if (pendingRef.current || composerBusyRef.current) {
+        void loadSessions(undefined, 0, true);
+        showToast('分支已创建，当前输入已保留。可从会话列表打开新分支。', 'info');
+        return;
+      }
       setSessionFilter('');
       filterRef.current = '';
       selectSession(result.session);
@@ -634,7 +694,7 @@ export function WebChatView({
     }
   };
 
-  const newChat = () => {
+  const resetComposer = () => {
     activate('');
     setPendingFiles([]);
     setPreviewImage(null);
@@ -648,6 +708,10 @@ export function WebChatView({
     setQuotedMessage(null);
     closeSse();
     textareaRef.current?.focus();
+  };
+
+  const newChat = () => {
+    if (!protectDraft()) resetComposer();
   };
 
   const chooseNewChatMode = (mode: 'private' | 'group') => {
@@ -687,11 +751,12 @@ export function WebChatView({
 
   const confirmDeleteSession = async () => {
     if (!pendingDelete) return;
+    if (pendingDelete.id === activeIdRef.current && protectDraft()) return;
     setDeleting(true);
     try {
       const result = await api<{ ok: boolean; error?: string }>('DELETE', `/api/ext/${WEBCHAT}/sessions/${encodeURIComponent(pendingDelete.id)}`);
       if (!result.ok) throw new Error(result.error || '删除会话失败');
-      if (pendingDelete.id === activeIdRef.current) newChat();
+      if (pendingDelete.id === activeIdRef.current) resetComposer();
       setPendingDelete(null);
       await loadSessions();
       showToast('会话已删除', 'success');
@@ -702,7 +767,7 @@ export function WebChatView({
     }
   };
 
-  const downloadFile = async (file: ChatFile) => {
+  const downloadFile = async (file: ChatFile, message: ChatMessage) => {
     const name = fileNameOf(file);
     const path = file.file || file.url || '';
     if (!path) return;
@@ -710,25 +775,35 @@ export function WebChatView({
       window.open(file.url, '_blank', 'noopener,noreferrer');
       return;
     }
-    setDownloading(name);
+    const version = message.versions?.find(item => item.path === path);
+    if (!version) return;
+    const key = downloadKey(activeId, message.cursor, version);
+    if (downloading.has(key)) return;
+    setDownloading(current => new Set(current).add(key));
     try {
-      const query = new URLSearchParams({ sessionId: activeId, path, name });
-      const res = await fetch(`/api/ext/${WEBCHAT}/file?${query.toString()}`, { headers: authHeaders() });
-      if (!res.ok) throw new Error(`下载失败（HTTP ${res.status}）`);
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = name;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 2000);
+      await downloadDelivery(activeId, { cursor: message.cursor, path, sha256: version.sha256 }, name);
     } catch (err) {
-      showToast(errorCopy('文件下载失败', '请刷新页面后重试', err), 'error');
+      showToast(errorCopy('此版已清理或无法核实', '不会下载同名的其他版本', err), 'error');
     } finally {
-      setDownloading('');
+      setDownloading(current => {
+        const remaining = new Set(current);
+        remaining.delete(key);
+        return remaining;
+      });
     }
+  };
+
+  const continueEditing = (version: DeliveryVersion, cursor: number) => {
+    if (authDisabled || protectPending()) return;
+    if (pendingFiles.some(file => 'delivery' in file && file.delivery.cursor === cursor && file.delivery.path === version.path)) return;
+    if (pendingFiles.length >= 6 || pendingFiles.reduce((sum, item) => sum + item.size, version.bytes) > MAX_PENDING_TOTAL_BYTES) {
+      showToast('请分批发送，每次最多 6 个文件、合计 24MB。', 'info');
+      return;
+    }
+    const delivery = { cursor, path: version.path, sha256: version.sha256 };
+    setPendingFiles(current => [...current, { name: version.path.split('/').pop()!, size: version.bytes, delivery }]);
+    showToast('此版已加入草稿，请说明要改什么。发送时会重新核实原件。', 'info');
+    textareaRef.current?.focus();
   };
 
   const copyMessage = async (text: string, idx: number) => {
@@ -742,15 +817,20 @@ export function WebChatView({
   };
 
   const quoteMessage = (message: ChatMessage) => {
+    if (protectPending()) return;
     setQuotedMessage(message);
     const selected = window.getSelection()?.toString().trim() ?? '';
-    if (selected && message.text.includes(selected)) {
+    if (!draft && selected && message.text.includes(selected)) {
       setDraft(`> ${selected.replace(/\n+/g, '\n> ')}\n\n`);
     }
     textareaRef.current?.focus();
   };
 
   const regenerateFrom = (index: number) => {
+    if (protectPending() || sending || waitingReceipt || draft || pendingFiles.length || quotedMessage) {
+      showToast('请先处理当前消息或草稿。', 'info');
+      return;
+    }
     const message = messages[index];
     if (!message) return;
     let source = message;
@@ -772,7 +852,8 @@ export function WebChatView({
   };
 
   const addPendingFiles = async (list: FileList | null): Promise<void> => {
-    if (!list || list.length === 0) return;
+    if (!list || list.length === 0 || readingFiles || pendingRef.current) return;
+    setReadingFiles(true);
     const incoming: PendingUpload[] = [];
     let total = pendingFiles.reduce((sum, file) => sum + file.size, 0);
     for (const file of Array.from(list).slice(0, 6)) {
@@ -803,7 +884,8 @@ export function WebChatView({
         showToast(`${file.name} 读取失败，请重新选择或刷新页面后重试`, 'error');
       }
     }
-    if (activeIdRef.current === activeId && incoming.length) setPendingFiles((current) => [...current, ...incoming].slice(0, 6));
+    if (activeIdRef.current === activeId && !pendingRef.current && incoming.length) setPendingFiles((current) => [...current, ...incoming].slice(0, 6));
+    setReadingFiles(false);
   };
 
   const draftLooksSandbox = SANDBOX_HINTS.some((hint) => draft.toLowerCase().includes(hint));
@@ -816,23 +898,55 @@ export function WebChatView({
       : '给栞汐发消息… 支持拖拽或粘贴数据文件';
 
   const send = async (overrideText?: string, quotedOverride?: ChatMessage | null) => {
-    const text = (overrideText ?? draft).trim();
+    const retry = pendingRef.current;
+    if (retry && (!uncertain || overrideText !== undefined)) return;
+    if (overrideText !== undefined && (draft || pendingFiles.length || (quotedMessage && !quotedOverride))) {
+      showToast('请先处理输入框中的草稿。', 'info');
+      return;
+    }
+    const text = retry?.text ?? (overrideText ?? draft).trim();
     const chatType = activeChatType;
     const targetSessionId = activeId || `${chatType}:${Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')}`;
+    if (sendInFlightRef.current.has(targetSessionId)) {
+      showToast('正在等待上一条消息的回执，当前草稿尚未发送。', 'info');
+      return;
+    }
     if (
       authDisabled
       || (!text && pendingFiles.length === 0)
       || sending
       || recording
       || transcribing
-      || sendInFlightRef.current.has(targetSessionId)
+      || readingFiles
     ) return;
     if (focus) returnToLive();
     const lowerText = text.toLowerCase();
     const likelySandbox = SANDBOX_HINTS.some((hint) => lowerText.includes(hint.toLowerCase()));
     const now = Date.now();
     const quoted = quotedOverride === undefined ? quotedMessage : quotedOverride;
+    const attempt: SendAttempt = retry ?? {
+      sessionId: targetSessionId,
+      requestId: Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-'),
+      chatType, text, isAtBot: true,
+      ...(quoted ? { quoted: {
+        ...(!quoted.snapshot ? { messageId: quoted.atomId } : {}),
+        text: quoted.text.slice(0, 4000), senderName: quoted.role === 'user' ? '我' : '栞汐',
+      } } : {}),
+      ...(pendingFiles.length ? { files: pendingFiles.map(file => 'delivery' in file
+        ? { delivery: file.delivery } : { name: file.name, data: file.dataUrl }) } : {}),
+    };
+    if (attempt.sessionId !== targetSessionId) return;
+    if (!retry && new Blob([JSON.stringify(attempt)]).size > MAX_SEND_BODY_BYTES) {
+      if (overrideText !== undefined) setDraft(overrideText);
+      showToast(`编码后的请求超过 32 MiB。${OVERSIZE_NOTICE}请分批上传附件或缩短正文后再发送。`, 'error');
+      return;
+    }
+    pendingRef.current = attempt;
+    setUnconfirmed(true);
+    setUncertain(false);
+    if (overrideText !== undefined) setDraft(overrideText);
     sendInFlightRef.current.add(targetSessionId);
+    setInFlight(new Set(sendInFlightRef.current));
     setSending(true);
     setSendingSandbox(likelySandbox);
     setStartedAt(now);
@@ -840,55 +954,68 @@ export function WebChatView({
     streamSeqRef.current = 0;
     streamTurnRef.current = '';
     setStreaming(EMPTY_STREAM);
-    const filesToSend = pendingFiles;
-    if (!activeId) activate(targetSessionId);
+    if (!activeId) {
+      provisionalIdRef.current = targetSessionId;
+      activate(targetSessionId);
+    }
+    const check = async () => {
+      if (pendingRef.current === attempt) {
+        const message = await reconcile(attempt, url => api<Receipt>('GET', url));
+        if (message && activeIdRef.current === targetSessionId) {
+          acknowledge(targetSessionId, message);
+          setMessages(current => mergeSavedMessages(current, [message]));
+        }
+      }
+      if (pendingRef.current === attempt) return false;
+      void loadSessions(targetSessionId);
+      showToast('消息已收到，未重复发送。执行结果请看会话回复。', 'info');
+      return true;
+    };
+    let posted = false;
     try {
+      if (retry && await check()) return;
       const connected = await connectSse(targetSessionId);
-      if (activeIdRef.current !== targetSessionId) return;
+      if (activeIdRef.current !== targetSessionId || pendingRef.current !== attempt) return;
       if (!connected) throw new Error('实时连接未就绪，请刷新页面后重试');
-      setDraft((current) => current === draft ? '' : current);
-      setPendingFiles((current) => current.filter((file) => !filesToSend.includes(file)));
-      setQuotedMessage((current) => current === quotedMessage ? null : current);
-      const data = await api<{
-        ok: boolean;
-        sessionId?: string;
-        message?: ChatMessage;
-        replies?: ChatMessage[];
-        error?: string;
-      }>(
-        'POST',
-        `/api/ext/${WEBCHAT}/send`,
-        {
-          sessionId: targetSessionId,
-          chatType,
-          text,
-          isAtBot: true,
-          ...(quoted
-            ? {
-                quoted: {
-                  ...(!quoted.snapshot ? { messageId: quoted.atomId } : {}),
-                  text: quoted.text.slice(0, 4000),
-                  senderName: quoted.role === 'user' ? '我' : '栞汐',
-                },
-              }
-            : {}),
-          ...(filesToSend.length
-            ? { files: filesToSend.map((file) => ({ name: file.name, data: file.dataUrl })) }
-            : {}),
-        },
-      );
+      posted = true;
+      const data = await api<Receipt>('POST', `/api/ext/${WEBCHAT}/send`, attempt);
+      if (data.ok === false && !data.message && !data.received && pendingRef.current === attempt) {
+        unlock();
+        showToast(data.error || '未确认接收，草稿已保留。', 'error');
+        return;
+      }
+      if (data.sessionId !== targetSessionId || !matchesReceipt(attempt, targetSessionId, data.message)) throw new Error('消息回执格式无效');
+      acknowledge(targetSessionId, data.message);
       if (activeIdRef.current === targetSessionId) {
         const saved = [...(data.message ? [data.message] : []), ...(data.replies ?? [])];
         if (!saved.every(hasAnchor)) throw new Error('消息回执格式无效');
         if (saved.length) setMessages((current) => mergeSavedMessages(current, saved));
         if (streamSeqRef.current === 0 && !streamTurnRef.current) setStreaming(EMPTY_STREAM);
       }
-      if (data.sessionId) await loadSessions(data.sessionId);
-      if (!data.ok) throw new Error(data.error || '发送失败');
+      if (data.sessionId) void loadSessions(data.sessionId);
+      if (!data.ok) showToast(`消息已收到，但${data.error || '本轮未完成。'}请先查看执行结果，避免重复提交。`, 'error');
+      else if (data.duplicate) showToast('消息已收到，未重复执行。', 'info');
     } catch (err) {
-      showToast(errorCopy('发送失败', '请刷新页面后重试', err), 'error');
+      if (!posted && !retry) {
+        if (pendingRef.current === attempt) unlock();
+        showToast(errorCopy('尚未发出，草稿已保留', '请检查连接后重试', err), 'error');
+        return;
+      }
+      if (posted) {
+        try {
+          if (await check()) return;
+          // 代理可能有更小的上限。只有原会话明确查无此条，才能解除发送锁。
+          if (err instanceof Error && 'status' in err && err.status === 413 && pendingRef.current === attempt) {
+            unlock();
+            showToast(`服务器拒绝了过大的请求。${OVERSIZE_NOTICE}请减少附件或缩短正文后重试。`, 'error');
+            return;
+          }
+        } catch { /* 网络仍不可用，保留原编号与完整输入。 */ }
+      }
+      if (pendingRef.current === attempt) setUncertain(true);
     } finally {
       sendInFlightRef.current.delete(targetSessionId);
+      setInFlight(new Set(sendInFlightRef.current));
       if (activeIdRef.current !== targetSessionId) return;
       const streamStillActive = streamSeqRef.current > 0 || Boolean(streamTurnRef.current);
       if (streamStillActive) {
@@ -904,15 +1031,18 @@ export function WebChatView({
   const activeSession = sessions.find((item) => item.id === activeId);
   const artifacts = React.useMemo<ArtifactItem[]>(() => {
     const items: ArtifactItem[] = [];
-    const seen = new Set<string>();
-    messages.forEach((message) => {
+    [...messages].reverse().forEach((message) => {
+      if (message.role !== 'assistant' || message.snapshot) return;
+      const seen = new Set<string>();
       for (const [index, deliverable] of (message.deliverables ?? []).entries()) {
-        if (!deliverable.path || seen.has(deliverable.path)) continue;
+        const version = message.versions?.find(item => item.path === deliverable.path);
+        if (!version || seen.has(deliverable.path)) continue;
         seen.add(deliverable.path);
         items.push({
           id: `${message.atomId}-deliverable-${index}`,
           title: deliverable.title || deliverable.path.split(/[\\/]/).pop() || '产物',
           path: deliverable.path,
+          delivery: { cursor: message.cursor, path: version.path, sha256: version.sha256 },
           ...(deliverable.mime ? { mime: deliverable.mime } : {}),
           kind: deliverable.kind,
           atomId: message.atomId,
@@ -920,7 +1050,8 @@ export function WebChatView({
       }
       for (const [index, file] of (message.files ?? []).entries()) {
         const path = file.file || file.url || '';
-        if (!path || seen.has(path)) continue;
+        const version = message.versions?.find(item => item.path === file.file);
+        if (!path || seen.has(path) || (file.file && !version)) continue;
         seen.add(path);
         const title = fileNameOf(file);
         const ext = `.${title.split('.').pop() ?? ''}`.toLowerCase();
@@ -928,6 +1059,7 @@ export function WebChatView({
           id: `${message.atomId}-file-${index}`,
           title,
           path: file.file ? path : undefined,
+          ...(version ? { delivery: { cursor: message.cursor, path, sha256: version.sha256 } } : {}),
           ...(file.url ? { url: file.url } : {}),
           kind: /\.(png|jpe?g|webp|gif)$/i.test(title) ? 'image' : ext === '.csv' ? 'table' : /\.(py|ts|tsx|js|jsx|html|css|json)$/i.test(title) ? 'code' : 'file',
           atomId: message.atomId,
@@ -945,7 +1077,7 @@ export function WebChatView({
   }, [artifacts.length, messages]);
 
   return (
-    <div className="flex h-[calc(100dvh-5rem)] min-h-[540px] flex-col gap-3.5 lg:h-[calc(100dvh-2rem)] lg:flex-row">
+    <div data-config-dirty={unconfirmed || hasDraft} className="flex h-[calc(100dvh-5rem)] min-h-[540px] flex-col gap-3.5 lg:h-[calc(100dvh-2rem)] lg:flex-row">
       <SessionList {...{ sessions, setSessions, sessionFilter, setSessionFilter, activeId, total,
         loading, loadSessions, showToast, newChat, selectSession, setPendingDelete }} />
       {/* 右侧沉浸式聊天画布 */}
@@ -1055,7 +1187,7 @@ export function WebChatView({
                     <button
                       key={item.title}
                       type="button"
-                      disabled={authDisabled}
+                      disabled={authDisabled || unconfirmed || !!draft || !!pendingFiles.length || !!quotedMessage}
                       onClick={() => {
                         if (wakePrefixRequired) {
                           setDraft(`${chatPrefix} ${item.prompt}`);
@@ -1119,7 +1251,7 @@ export function WebChatView({
                           decidingApprovalId={decidingApprovalId}
                           onDecideApproval={onDecideApproval}
                           onRefreshApprovals={onRefreshApprovals}
-                          actionsDisabled={sending || Boolean(streaming.text || streaming.reasoning || streaming.tools.length)}
+                          actionsDisabled={unconfirmed || sending || waitingReceipt || Boolean(streaming.text || streaming.reasoning || streaming.tools.length)}
                           onNavigate={(route) => {
                             const [nav, subTab] = route.includes('/') ? route.split('/') : [route, undefined];
                             if (nav) onNavigate?.(nav, subTab ?? '');
@@ -1130,10 +1262,12 @@ export function WebChatView({
                       )}
                     </div>
 
-                    <MessageAttachments {...{ activeId, message, setPreviewImage, downloadFile, downloading, setActivePanel }} />
+                    <MessageAttachments {...{ activeId, message, setPreviewImage, downloadFile, downloading, continueEditing }}
+                      openArtifact={id => { setArtifactId(id); setActivePanel('artifacts'); }} />
 
                     {/* 底部元信息 + 一键复制 */}
                     <div className={cn('flex flex-wrap items-center gap-1.5 text-[12px] text-zinc-400', message.role === 'user' && 'justify-end')}>
+                      {message.role === 'user' && message.requestId && !message.snapshot && <span title="仅表示服务器保存了消息，不代表任务成功">已收到</span>}
                       {message.role === 'assistant' && message.telemetry && (
                         <>
                           <span className="rounded-md bg-zinc-100 px-1.5 py-0.5 font-mono dark:bg-zinc-800/80">
@@ -1146,7 +1280,7 @@ export function WebChatView({
                           )}
                           {message.telemetry.tools?.includes('sandbox_exec') && (
                             <span className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-1.5 py-0.5 text-sky-700 dark:bg-sky-950/50 dark:text-sky-300">
-                              <Terminal className="size-2.5" /> 隔离沙箱
+                              <Terminal className="size-2.5" /> 沙箱工具可用
                             </span>
                           )}
                         </>
@@ -1171,7 +1305,7 @@ export function WebChatView({
                         <Quote className="size-3" />
                         <span>引用</span>
                       </button>
-                      {message.cursor && <button type="button" disabled={branching || recording || transcribing || !!draft || !!pendingFiles.length}
+                      {message.cursor && <button type="button" disabled={branching || recording || transcribing || unconfirmed || hasDraft}
                         className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 hover:text-[var(--coss-brand-fg)] disabled:opacity-40"
                         title="复制截至这里的最近 50 条正文，每条最多 8000 字，不含附件和思考。请先处理草稿。" onClick={() => void branch(message)}>
                         <GitBranch className="size-3" />建分支
@@ -1212,7 +1346,7 @@ export function WebChatView({
                     <Loader2 className="size-3.5 animate-spin text-teal-600 dark:text-teal-400" />
                     <span>
                       {sendingSandbox
-                        ? `沙箱任务执行中（${elapsed}s）：正在隔离环境运行并等待回传产物…`
+                        ? `正在等待回复或产物（${elapsed}s）…`
                         : `正在思考回复（${elapsed}s）…`}
                     </span>
                   </div>
@@ -1229,19 +1363,6 @@ export function WebChatView({
                       ))}
                     </div>
                   )}
-                  {sendingSandbox && (
-                    <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px] text-teal-700/80 dark:text-teal-300/80">
-                      <span className="inline-flex items-center gap-1">
-                        <span className="size-1.5 rounded-full bg-teal-500" /> 隔离容器就绪
-                      </span>
-                      <span>→</span>
-                      <span className="inline-flex items-center gap-1">
-                        <span className={cn('size-1.5 rounded-full', elapsed >= 2 ? 'animate-pulse bg-teal-500' : 'bg-zinc-400')} /> 执行脚本与生成文件
-                      </span>
-                      <span>→</span>
-                      <span className="opacity-70">自动回传下载卡</span>
-                    </div>
-                  )}
                 </div>
               </div>
             )}
@@ -1252,6 +1373,15 @@ export function WebChatView({
         {/* 底部输入坞 */}
         <footer className="border-t border-[var(--coss-border)] bg-[var(--coss-surface-subtle)]/50 px-4 py-3 sm:px-6">
           <div className="mx-auto max-w-3xl">
+            {waitingReceipt && !unconfirmed && <p role="status" className="mb-2 text-xs text-[var(--coss-muted)]">
+              上一条消息已收到，正在等待回执。可以先写下一条，稍后再发送。
+            </p>}
+            {unconfirmed && <div role="status" className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--coss-muted)]">
+              {uncertain ? '接收状态未确认，草稿已保留。重试会先核对原消息。' : '正在确认接收…'}
+              {uncertain && <button type="button" className="underline" onClick={() => {
+                if (window.confirm('原消息可能已经收到。放弃核对并继续编辑？再次发送将作为新消息处理。')) unlock();
+              }}>继续编辑草稿</button>}
+            </div>}
             {quotedMessage && (
               <div className="mb-2 flex items-start gap-2 rounded-xl border border-[var(--coss-brand-border)] bg-[var(--coss-brand-soft)] px-3 py-2 text-[12px] text-[var(--coss-brand-fg)]">
                 <Quote className="mt-0.5 size-3 shrink-0" />
@@ -1267,6 +1397,7 @@ export function WebChatView({
                 <button
                   type="button"
                   aria-label="取消引用"
+                  disabled={unconfirmed}
                   onClick={() => setQuotedMessage(null)}
                   className="cursor-pointer rounded p-0.5 text-[var(--coss-brand-fg)] hover:bg-[var(--coss-surface)]/50"
                 >
@@ -1288,7 +1419,7 @@ export function WebChatView({
             )}
             <div
               onDragOver={(event) => {
-                if (authDisabled || sending) return;
+                if (authDisabled || unconfirmed || sending) return;
                 event.preventDefault();
                 if (!dragActive) setDragActive(true);
               }}
@@ -1296,7 +1427,7 @@ export function WebChatView({
               onDrop={(event) => {
                 event.preventDefault();
                 setDragActive(false);
-                if (authDisabled || sending) return;
+                if (authDisabled || unconfirmed || sending) return;
                 if (event.dataTransfer.files?.length) void addPendingFiles(event.dataTransfer.files);
               }}
               className={cn(
@@ -1321,7 +1452,7 @@ export function WebChatView({
                 type="button"
                 aria-label="上传数据文件到会话工作区"
                 title="上传 csv / xlsx / pdf / txt / md / json 到会话工作区"
-                disabled={sending}
+                disabled={authDisabled || unconfirmed || readingFiles || sending}
                 onClick={() => fileInputRef.current?.click()}
                 className="inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-[10px] text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-700 disabled:opacity-40 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
               >
@@ -1331,7 +1462,7 @@ export function WebChatView({
                 type="button"
                 aria-label={recording ? '停止录音并转写' : '开始语音输入'}
                 title={recording ? '停止录音并转写为文字' : '录音后将自动转写，不会直接发送'}
-                disabled={sending || transcribing || authDisabled}
+                disabled={unconfirmed || sending || transcribing || authDisabled}
                 onClick={() => {
                   if (recording) stopRecording();
                   else void startRecording();
@@ -1377,13 +1508,14 @@ export function WebChatView({
                         className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-zinc-100 px-2 py-1 text-[12px] text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
                       >
                         <FileText className="size-3 shrink-0 text-zinc-400" />
-                        <span className="truncate">{file.name}</span>
+                        <span className="truncate">{file.name}{'delivery' in file && ` · 版本 ${file.delivery.sha256.slice(0, 8)}`}</span>
                         <span className="shrink-0 font-mono text-[11.5px] text-zinc-400">
                           {(file.size / 1024).toFixed(0)}KB
                         </span>
                         <button
                           type="button"
                           aria-label={`移除 ${file.name}`}
+                          disabled={unconfirmed}
                           onClick={() => setPendingFiles((current) => current.filter((_, i) => i !== index))}
                           className="cursor-pointer text-zinc-400 hover:text-rose-600"
                         >
@@ -1396,7 +1528,7 @@ export function WebChatView({
                 <textarea
                   ref={textareaRef}
                   value={draft}
-                  disabled={authDisabled}
+                  disabled={authDisabled || unconfirmed}
                   onChange={(event) => setDraft(event.target.value)}
                   onPaste={(event) => {
                     if (authDisabled || sending) return;
@@ -1432,11 +1564,11 @@ export function WebChatView({
                 <button
                   type="button"
                   onClick={() => void send()}
-                  disabled={authDisabled || (!draft.trim() && pendingFiles.length === 0) || sending || recording || transcribing}
+                  disabled={authDisabled || waitingReceipt || (unconfirmed && !uncertain) || (!draft.trim() && pendingFiles.length === 0) || readingFiles || sending || recording || transcribing}
                   className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1.5 rounded-[10px] bg-[var(--coss-brand)] px-4 text-[13px] font-medium text-[var(--coss-brand-btn-fg)] transition-[background-color,transform] duration-150 hover:bg-[var(--coss-brand-hover)] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  {sending ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
-                  <span>发送</span>
+                  {sending || waitingReceipt ? <Loader2 className="size-3.5 animate-spin" /> : <Send className="size-3.5" />}
+                  <span>{waitingReceipt ? '等待回执' : uncertain ? '核对并重试' : '发送'}</span>
                 </button>
               )}
             </div>
@@ -1455,7 +1587,7 @@ export function WebChatView({
                 ) : draftLooksSandbox ? (
                   <>
                     <Sparkles className="size-3 text-teal-500" />
-                    <span className="text-teal-700 dark:text-teal-300">已识别到绘图/脚本需求，将自动调用隔离沙箱并返回产物</span>
+                    <span className="text-teal-700 dark:text-teal-300">绘图或脚本可能需要等待，实际产物以回复为准</span>
                   </>
                 ) : (
                   '支持自然语言对话、绘图、表格分析与记忆召回'
@@ -1471,6 +1603,8 @@ export function WebChatView({
         open={activePanel === 'artifacts'}
         onClose={() => setActivePanel(null)}
         artifacts={artifacts}
+        selectedId={artifactId}
+        onSelect={setArtifactId}
         sessionId={activeId}
         width={drawerWidth}
         onWidthChange={setDrawerWidth}

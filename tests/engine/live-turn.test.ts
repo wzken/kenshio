@@ -125,7 +125,7 @@ describe('LIVE v2 主线闭环', () => {
 
     current = 'beta';
     const betaIndex = h.llm.calls.length;
-    await h.send(groupEvent({ text: '换个话题', messageId: 'beta-first' }));
+    await h.send(groupEvent({ text: '我们聊聊摄影', messageId: 'beta-first' }));
     expect(JSON.stringify(h.llm.calls[betaIndex]!.messages)).not.toMatch(/青柠暗号|练习写短诗/);
     current = 'shared';
     const sharedIndex = h.llm.calls.length;

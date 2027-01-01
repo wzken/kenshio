@@ -1,5 +1,5 @@
 import {
-  createPluginJsonStore, pluginLogger, SAFE_SCOPE_KEY_RE, scopeKeyOf, snapshotToolEvent,
+  createPluginJsonStore, pluginLogger, registerOwnedTaskReader, SAFE_SCOPE_KEY_RE, scopeKeyOf, snapshotToolEvent,
   type Context, type Decision, type PluginConfigSchema, type ScopeKey, type ToolInfo, type UnifiedMessageEvent, type ToolCallContext, type ToolSpec,
 } from '#kenshio/sdk';
 import { registerCollaboration } from './collaboration.ts';
@@ -18,6 +18,9 @@ export const backgroundSchema = {
 } satisfies PluginConfigSchema['fields'];
 
 export interface BackgroundTaskRecord {
+  /** 回推/领取的账号绑定；不是跨平台状态查询授权。 */
+  ownerAccountId?: string;
+  ownerBotUid?: string;
   parentJobId?: string;
   ownerThreadId?: string;
   ownerPersona?: string;
@@ -70,6 +73,8 @@ function asRecord(value: unknown): value is BackgroundTaskRecord {
   if (!value || typeof value !== 'object') return false;
   const row = value as Record<string, unknown>;
   return ['jobId', 'agentId', 'agentName', 'label', 'taskPreview', 'ownerSessionId', 'ownerScopeKey', 'ownerAdapterId', 'requestedBy'].every((key) => typeof row[key] === 'string')
+    && ['ownerAccountId', 'ownerBotUid'].every(key => row[key] === undefined || (typeof row[key] === 'string' && row[key].length > 0 && row[key].trim() === row[key]))
+    && (!row.ownerAccountId || !row.ownerBotUid || row.ownerAccountId === row.ownerBotUid)
     && SAFE_SCOPE_KEY_RE.test(String(row.ownerScopeKey)) && STATUSES.some((status) => status === row.status)
     && typeof row.startedAt === 'number' && Number.isFinite(row.startedAt) && Array.isArray(row.toolLog);
 }
@@ -82,14 +87,43 @@ function identity(ctx: Context, event?: UnifiedMessageEvent) {
   // WebChat ingress uses its stored user-message ID even though it marks events synthetic.
   if (event.synthetic && (adapterId !== 'webchat' || !event.messageId)) return undefined;
   if (event.chatType !== 'group' && event.chatType !== 'private') return undefined;
-  let scopeKey: ScopeKey;
   try {
-    scopeKey = ctx.platform.scopeKeyForSession(adapterId, sessionId);
+    const scopeKey = ctx.platform.scopeKeyForSession(adapterId, sessionId);
     const actor = scopeKeyOf(event);
     if (actor !== scopeKey && !(event.chatType === 'group' && actor === `${scopeKey}:${senderId}`)) return undefined;
+    if (!SAFE_SCOPE_KEY_RE.test(scopeKey) || scopeKey.split(':')[1] !== event.chatType || scopeKey.endsWith(':unknown')) return undefined;
+    const adapter = ctx.platform.listAdapters().find(a => a.id === adapterId && a.network === scopeKey.split(':')[0]);
+    if (!adapter) return;
+    if (/^(?:onebot|telegram)(?:-|$)/.test(adapterId)) {
+      if (event.chatType === 'private' && scopeKey !== `${adapter.network}:private:${senderId}`) return;
+      if (event.chatType === 'group' && event.groupId && scopeKey !== `${adapter.network}:group:${event.groupId}`) return;
+    }
+    const gate = ctx.bail('platform/delivery-gate', adapterId);
+    const accountId = gate ? gate.accountId : adapter.selfId;
+    if (gate?.signal.aborted || (gate && !accountId) || accountId === 'unknown' || (adapter.selfId && adapter.selfId !== accountId)
+      || (event.botUid !== undefined && event.botUid !== accountId)
+      || (accountId !== undefined && (!accountId.trim() || accountId.trim() !== accountId))) return;
+    return { sessionId, adapterId, senderId, scopeKey, accountId, gate, registration: adapter.capabilities };
   } catch { return undefined; }
-  if (!SAFE_SCOPE_KEY_RE.test(scopeKey) || scopeKey.split(':')[1] !== event.chatType || scopeKey.endsWith(':unknown')) return undefined;
-  return { sessionId, adapterId, senderId, scopeKey };
+}
+
+type Owner = NonNullable<ReturnType<typeof identity>>;
+
+/** 只有可核对的本人私聊允许提供跨平台状态。注册账号不能代替事件来源。 */
+function reportBotUid(owner: Owner, event: UnifiedMessageEvent): string | undefined {
+  const { adapterId, accountId, senderId, scopeKey, sessionId } = owner;
+  if (!accountId || accountId !== event.botUid || senderId === accountId || !/^[1-9]\d{0,19}$/.test(accountId)
+    || !/^[1-9]\d{0,19}$/.test(senderId) || event.chatType !== 'private' || event.threadId !== undefined
+    || event.synthetic || event.forwarded || event.forwardIds?.length || event.replyToId || event.quoted || !event.messageId) return;
+  if (adapterId === 'telegram' && sessionId === scopeKey && scopeKey === `telegram:private:${senderId}`
+    && /^[1-9]\d{0,19}$/.test(event.messageId)) return accountId;
+  const raw = event.raw as Record<string, unknown> | undefined;
+  const sender = raw?.sender as Record<string, unknown> | undefined;
+  if (adapterId === 'onebot' && owner.gate?.ready && scopeKey === `qq:private:${senderId}` && sessionId === `private:${senderId}`
+    && /^-?[1-9]\d{0,19}$/.test(event.messageId) && event.segments?.length && raw?.post_type === 'message'
+    && raw.message_type === 'private' && raw.sub_type === 'friend' && raw.group_id === undefined
+    && String(raw.self_id) === accountId && String(raw.user_id) === senderId && String(raw.message_id) === event.messageId
+    && (sender?.user_id === undefined || String(sender.user_id) === senderId)) return accountId;
 }
 
 function finish(record: BackgroundTaskRecord, status: Exclude<Status, 'queued' | 'running'>) {
@@ -154,24 +188,62 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
     save();
     return true;
   };
-  const sameOwner = (row: BackgroundTaskRecord, event: UnifiedMessageEvent) => {
-    const owner = identity(ctx, event);
-    if (!owner) return false;
-    let persona = snapshotToolEvent(event).personaContext;
-    // Slash commands run before turn compilation. Resolve current bindings there
-    // instead of losing the owner or treating a missing persona as a wildcard.
-    if (!persona && row.ownerPersona) {
+  const registrations = new WeakMap<BackgroundTaskRecord, Owner['registration']>();
+  const requireGovernance = Boolean(ctx.get('governance'));
+  const requireCognitive = Boolean(ctx.get('cognitive'));
+  // 同一个判定供后台唤醒、发送、领取及已授权的只读状态查询使用。不能用原回合快照代替当前绑定。
+  const access = (event: UnifiedMessageEvent) => {
+    try {
+      const owner = identity(ctx, event);
+      const governance = ctx.get('governance');
       const store = ctx.get('cognitive')?.personas;
-      const preferred = ctx.get('governance')?.getRule(event.sessionId, event.chatType)?.personaId;
-      const current = (preferred ? store?.get(preferred) : undefined) ?? store?.personaForSession(owner.scopeKey)
-        ?? store?.personaForSession(`bot:${owner.scopeKey.split(':')[0]}`) ?? store?.getDefault();
-      if (current) persona = { personaId: current.id, memoryMode: current.memoryMode };
-    }
-    return owner && row.ownerScopeKey === owner.scopeKey && row.ownerAdapterId === owner.adapterId && row.requestedBy === owner.senderId
-      && row.ownerThreadId === event.threadId && row.ownerPersona === persona?.personaId && row.ownerMode === persona?.memoryMode;
+      if (disposed || !owner || (requireGovernance && !governance) || (requireCognitive && !store)
+        || (governance && governance.permitsPendingAction?.(event, name) !== true)) return;
+      const rule = governance?.getRule(owner.sessionId, event.chatType);
+      const tools = ctx.pipeline.listTools();
+      const dispatch = tools.find(info => info.name === TOOL);
+      const admin = isAdmin(event);
+      const snapshot = snapshotToolEvent(event);
+      if (!dispatch || !canInvoke(dispatch, event, admin) || rule?.enabled === false || rule?.mode === 'deny'
+        || rule?.disabledPlugins?.includes(name) || (snapshot.allowedTools && !snapshot.allowedTools.includes(TOOL))) return;
+      let persona = snapshot.personaContext;
+      if (store) {
+        const current = rule?.personaId ? store.get(rule.personaId) : store.personaForSession(scopeKeyOf(event))
+          ?? store.personaForSession(`bot:${owner.scopeKey.split(':')[0]}`) ?? store.getDefault() ?? store.get('kenshio') ?? store.list()[0];
+        if (!current || current.toolMode === 'none' || (current.toolMode === 'selected' && !current.selectedTools.includes(TOOL))
+          || (persona && (current.id !== persona.personaId || current.memoryMode !== persona.memoryMode))) return;
+        persona = { personaId: current.id, memoryMode: current.memoryMode };
+      }
+      return { owner, rule, tools, admin, persona };
+    } catch { return; }
+  };
+  const ownsRoute = (row: BackgroundTaskRecord, owner: Owner, event: UnifiedMessageEvent) =>
+    row.ownerAdapterId === owner.adapterId && row.ownerScopeKey === owner.scopeKey && row.ownerSessionId === owner.sessionId
+    && row.ownerThreadId === event.threadId && (row.ownerAccountId ?? row.ownerBotUid) === owner.accountId
+    && (!registrations.has(row) || registrations.get(row) === owner.registration);
+  const mine = (event: UnifiedMessageEvent) => {
+    const grant = access(event);
+    if (!grant || grant.owner.gate?.ready === false) return [];
+    const { owner, persona } = grant;
+    return records.filter(row => ownsRoute(row, owner, event) && row.requestedBy === owner.senderId
+      && row.ownerPersona === persona?.personaId && row.ownerMode === persona?.memoryMode
+      && (row.dynamic ? dynamic : allowsAgent(dependencies.findAgent(row.agentId), event)));
   };
 
   if (enabled && jobs) {
+    registerOwnedTaskReader(ctx, input => {
+      const row = find(input.taskId);
+      if (!row || row.ownerBotUid !== input.accountId || row.ownerScopeKey !== input.scopeKey
+        || row.requestedBy !== input.senderId || row.ownerAdapterId !== input.adapterId
+        || row.ownerSessionId !== (input.adapterId === 'onebot' ? `private:${input.senderId}` : input.scopeKey)
+        || !Number.isSafeInteger(row.startedAt) || row.startedAt < 1
+        || row.ownerPersona !== input.personaId || row.ownerMode !== 'shared' || row.ownerThreadId !== undefined
+        || row.startedAt > input.now || input.now - row.startedAt > 30 * 86_400_000) return;
+      const event: UnifiedMessageEvent = { platform: input.adapterId, botUid: input.accountId, chatType: 'private',
+        sessionId: row.ownerSessionId, senderId: input.senderId, senderName: '', isAtBot: false, isReplyToBot: false,
+        text: '', reply: async () => {} };
+      if (mine(event).includes(row)) return { status: row.status, delivery: row.delivery };
+    });
     const dispatch: ToolSpec = {
       name: TOOL, resident: false, scope: 'all', triggers: ['后台', '异步', '稍后', 'background'],
       description: '将耗时任务交给后台子代理并立即返回任务编号。完成后自动回推到当前会话。',
@@ -187,13 +259,13 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
       },
       async execute(args: Record<string, unknown>, call: ToolCallContext) {
         const id = await start({ ...args, push: true }, call);
-        return `已交给后台执行「${find(id)?.label ?? '子代理'}」（${id}）。完成后自动回推。取消请发送 /bg-cancel ${id}`;
+        return `已交给后台执行「${find(id)?.label ?? '子代理'}」（${id}）。完成后尝试回推。可用 /bg-tasks ${id} 领取结果，取消请发送 /bg-cancel ${id}`;
       },
     };
     const start = async (args: Record<string, unknown>, call: ToolCallContext, previous?: BackgroundTaskRecord) => {
         call.signal.throwIfAborted();
         const owner = identity(ctx, call.event);
-        if (disposed || !owner || !call.event) throw new Error('缺少可信的原会话身份，无法创建后台任务');
+        if (disposed || !owner || !call.event || owner.gate?.ready === false) throw new Error('缺少可信的原会话身份，无法创建后台任务');
         const task = typeof args.task === 'string' ? args.task.trim() : '';
         if (!task || [...task].length > 4000) throw new Error('task 必须为 1–4000 字');
         const label = args.label === undefined ? clip(oneLine(task), 80) : typeof args.label === 'string' ? oneLine(args.label) : '';
@@ -213,6 +285,7 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
         }
         const snapshot = snapshotToolEvent(call.event);
         const event = snapshot.event;
+        const ownerThreadId = event.threadId;
         event.scopeKey = scopeKeyOf(call.event);
         const parentAdmin = isAdmin(event);
         const hadCognitive = Boolean(ctx.get('cognitive'));
@@ -231,6 +304,7 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
         const requestedSet = Array.isArray(requested) ? new Set(requested) : undefined;
         const inherited = snapshot.allowedTools ? new Set(snapshot.allowedTools) : undefined;
         if (inherited && !inherited.has(TOOL)) throw new Error('当前人格未允许后台委托');
+        const hadGovernance = Boolean(ctx.get('governance'));
         const initialRule = ctx.get('governance')?.getRule(owner.sessionId, event.chatType);
         if (initialRule?.mode === 'deny' || initialRule?.enabled === false || initialRule?.disabledPlugins?.includes(name)) {
           throw new Error('当前会话已禁用后台委托');
@@ -250,17 +324,16 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
         }
         const checkAccess = () => {
           const current = agentId ? dependencies.findAgent(agentId) : selected;
-          const rule = ctx.get('governance')?.getRule(owner.sessionId, event.chatType);
-          const tools = ctx.pipeline.listTools();
-          const dispatch = tools.find((info) => info.name === TOOL);
-          const original = snapshot.personaContext;
-          const persona = original ? ctx.get('cognitive')?.personas.get(original.personaId) : undefined;
-          if (disposed || !identity(ctx, event) || !current || !allowsAgent(current, event) || parentAdmin !== isAdmin(event)
-            || (hadCognitive && (!persona || persona.memoryMode !== original?.memoryMode || persona.toolMode === 'none'
-              || (persona.toolMode === 'selected' && !persona.selectedTools.includes(TOOL))))
-            || !dispatch || !canInvoke(dispatch, event, parentAdmin)
-            || rule?.enabled === false || rule?.mode === 'deny' || rule?.disabledPlugins?.includes(name)) throw new Error('后台任务的会话授权已失效');
-          return { current, tools, disabledPlugins: new Set(rule?.disabledPlugins) };
+          const grant = access(event);
+          if (!grant || !current || !allowsAgent(current, event) || grant.admin !== parentAdmin
+            || grant.owner.accountId !== owner.accountId || grant.owner.gate !== owner.gate
+            || (!owner.accountId && grant.owner.registration !== owner.registration)
+            || grant.owner.senderId !== owner.senderId || grant.owner.adapterId !== owner.adapterId
+            || grant.owner.scopeKey !== owner.scopeKey || grant.owner.sessionId !== owner.sessionId || event.threadId !== ownerThreadId
+            || (hadCognitive && !ctx.get('cognitive')) || (hadGovernance && !ctx.get('governance'))
+            || grant.persona?.personaId !== snapshot.personaContext?.personaId || grant.persona?.memoryMode !== snapshot.personaContext?.memoryMode
+            || (grant.rule?.wakeMode ?? 'inherit') !== (initialRule?.wakeMode ?? 'inherit')) throw new Error('后台任务的会话授权已失效');
+          return { current, tools: grant.tools, disabledPlugins: new Set(grant.rule?.disabledPlugins) };
         };
         const policy: BackgroundRun['policy'] = async (signal) => {
           signal.throwIfAborted();
@@ -268,7 +341,7 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
           const decision: Decision = { decidedBy: {} };
           const halted = await ctx.pipeline.runTurnRules({ event, decision, contextSlots: {}, tools: [], history: [] }, signal);
           signal.throwIfAborted();
-          if (halted || decision.abort) throw new Error('后台任务被当前会话策略拒绝');
+          if (halted || decision.abort || (decision.personaId && decision.personaId !== snapshot.personaContext?.personaId)) throw new Error('后台任务被当前会话策略拒绝');
           const { current, tools, disabledPlugins } = checkAccess();
           const personas = ctx.get('cognitive')?.personas;
           const persona = snapshot.personaContext ? personas?.get(snapshot.personaContext.personaId) : undefined;
@@ -292,7 +365,8 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
           ...(event.threadId ? { ownerThreadId: event.threadId } : {}),
           maxDurationMs: Math.min(selected.timeoutMs ?? backgroundTimeoutMs, backgroundTimeoutMs),
           canDeliver() {
-            try { checkAccess(); return push; } catch { return false; }
+            if (!push || !row || row.delivery !== 'pending' || find(row.jobId) !== row) return false;
+            try { checkAccess(); return true; } catch { return false; }
           },
           onDelivery(state) {
             if (!row || disposed || row.delivery !== 'pending') return;
@@ -304,10 +378,12 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
             const record: BackgroundTaskRecord = row = {
               jobId: job.id, agentId: agent.id, agentName: agent.name, label, taskPreview: clip(oneLine(task), 240),
               ownerSessionId: owner.sessionId, ownerScopeKey: owner.scopeKey, ownerAdapterId: owner.adapterId,
+              ownerAccountId: owner.accountId, ownerBotUid: reportBotUid(owner, event),
               requestedBy: owner.senderId, status: 'queued', startedAt: Date.now(), turnsUsed: 0, deliverablesCount: 0, toolLog: [],
               ownerThreadId: event.threadId, ownerPersona: snapshot.personaContext?.personaId, ownerMode: snapshot.personaContext?.memoryMode,
               dynamic: !configured, parentJobId: previous?.jobId, delivery: push ? 'pending' : 'collect',
             };
+            if (!owner.accountId) registrations.set(record, owner.registration);
             mail.set(job.id, inbox);
             records.unshift(record);
             job.progress('等待执行');
@@ -372,12 +448,7 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
     ctx.pipeline.registerTool(dispatch);
     notify = registerCollaboration(ctx, {
       start, steer, stop: row => cancel(row), limit: maxBackgroundPerSession,
-      mine(event) {
-        if (disposed) return [];
-        const rule = ctx.get('governance')?.getRule(event.sessionId, event.chatType);
-        if (rule?.mode === 'deny' || rule?.disabledPlugins?.includes(name)) return [];
-        return records.filter(row => sameOwner(row, event) && (row.dynamic ? dynamic : allowsAgent(dependencies.findAgent(row.agentId), event)));
-      },
+      mine,
       available(event) {
         const templates = ctx.pipeline.listTools().filter(t => t.plugin === name && t.name.startsWith('delegate_') && canInvoke(t, event, isAdmin(event)))
           .map(t => t.name.slice('delegate_'.length)).filter(id => allowsAgent(dependencies.findAgent(id), event));
@@ -388,13 +459,20 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
 
     ctx.pipeline.registerTool({
       name: 'bg_tasks_list', slashCommand: 'bg-tasks', resident: false,
-      description: '查看本会话在途和最近的后台任务', parameters: { type: 'object', properties: {} },
-      async execute(_args, { event }) {
-        const owner = identity(ctx, event);
-        if (!owner) return '缺少可信的会话身份。';
-        const scoped = records.filter(row => event && sameOwner(row, event));
+      description: '查看本会话本人的后台任务，指定任务编号领取已有文本结果',
+      parameters: { type: 'object', properties: { jobId: { type: 'string' } } },
+      async execute(args, { event }) {
+        if (!event || !identity(ctx, event)) return '缺少可信的会话身份。';
+        const scoped = mine(event);
+        const id = typeof args.jobId === 'string' ? args.jobId.trim() : typeof args._raw === 'string' ? args._raw.trim() : '';
+        if (id) {
+          const row = scoped.find(item => item.jobId === id);
+          if (!row) return '任务不存在或无权领取。';
+          const result = results.get(id) ?? row.resultPreview;
+          return `${id} [${row.status} / ${row.delivery ?? 'unknown'}] ${row.label}${result ? `\n${result}` : ''}`;
+        }
         const items = [...scoped.filter(isActive), ...scoped.filter((row) => !isActive(row)).slice(0, 5)];
-        return items.map((row) => `${row.jobId} [${row.status}] ${row.label}`).join('\n') || '本会话没有后台任务。';
+        return items.map(row => `${row.jobId} [${row.status} / ${row.delivery ?? 'unknown'}] ${row.label}`).join('\n') || '本会话没有后台任务。';
       },
     });
     ctx.pipeline.registerTool({
@@ -405,18 +483,18 @@ export function setupBackground(ctx: Context, config: Record<string, unknown>, d
         const owner = identity(ctx, event);
         const id = typeof args.jobId === 'string' ? args.jobId.trim() : typeof args._raw === 'string' ? args._raw.trim() : '';
         const row = find(id);
-        if (!owner || !event || !row || row.ownerScopeKey !== owner.scopeKey || row.ownerAdapterId !== owner.adapterId ||
-          row.ownerThreadId !== event.threadId || (!sameOwner(row, event) && !isAdmin(event))) {
+        if (!owner || !event || !row || !ownsRoute(row, owner, event) || (!isAdmin(event) && !mine(event).includes(row))) {
           return '任务不存在或无权取消。';
         }
-        return isActive(row) && cancel(row) ? `已取消 ${row.jobId}。` : '任务已结束。';
+        if (!isActive(row)) return row.delivery === 'pending' && cancel(row) ? '已停止后续回推，已发出的内容无法撤回。' : '任务已结束。';
+        return cancel(row) ? `已取消 ${row.jobId}。` : '任务已结束。';
       },
     });
   }
 
   ctx.effect(() => () => {
     disposed = true;
-    for (const row of records.filter(isActive)) cancel(row, 'plugin_unloaded');
+    for (const row of records.filter(row => isActive(row) || row.delivery === 'pending')) cancel(row, 'plugin_unloaded');
     mail.clear(); results.clear(); notify();
   });
   ctx.webui.registerRoute(name, 'POST', '/background/:jobId/input', (req, res) => {

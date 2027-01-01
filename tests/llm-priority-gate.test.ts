@@ -2,6 +2,27 @@ import { describe, expect, it, vi } from 'vitest';
 import { createChatPriorityGate } from '../src/plugins/llm-router/priority-gate.ts';
 
 describe('LLM priority gate', () => {
+  it('bounds retained background requests and expires stale ones without charging a wire attempt', async () => {
+    vi.useFakeTimers();
+    try {
+      const gate = createChatPriorityGate();
+      const stalled = Promise.withResolvers<void>();
+      const active = gate({ priority: 'background' }, () => stalled.promise);
+      const run = vi.fn(async () => {});
+      const waiting = Promise.allSettled(Array.from({ length: 64 }, () => gate({ priority: 'background' }, run)));
+      await expect(gate({ priority: 'background' }, run)).rejects.toThrow(/已满/);
+      await expect(gate({}, async () => 'ok')).resolves.toBe('ok');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect((await waiting).every(item => item.status === 'rejected' && /排队超时/.test(String(item.reason)))).toBe(true);
+      stalled.resolve();
+      await active;
+      expect(run).not.toHaveBeenCalled();
+      await gate({ priority: 'background' }, run);
+      expect(run).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('does not queue interactive calls, serializes background calls and yields while interactive is active', async () => {
     const gate = createChatPriorityGate();
     const events: string[] = [];

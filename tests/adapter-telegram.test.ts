@@ -80,6 +80,23 @@ describe('Telegram message normalization', () => {
     expect(reply).toHaveBeenCalledWith({ chatId: String(CHAT_ID), chatType: 'group', messageId: '72', threadId: '12' }, { text: 'response', quote: true });
   });
 
+  it('preserves private bot topics on messages, edits and immediate replies without guessing malformed IDs', async () => {
+    const reply = vi.fn(async () => {});
+    const chat = { type: 'private', id: 11 };
+    const raw = message({ chat, is_topic_message: true, message_thread_id: 18, from: { id: 11, is_bot: false } });
+    const input = normalize(raw, { reply });
+    expect(input).toMatchObject({ chatType: 'private', sessionId: 'telegram:private:11', threadId: '18', botUid: BOT_ID });
+    await input?.reply('ok');
+    expect(reply).toHaveBeenCalledWith({ chatId: '11', chatType: 'private', messageId: '72', threadId: '18' }, 'ok');
+    expect(normalize(raw, { edited: true })).toMatchObject({ threadId: '18' });
+    expect(normalize(message({ chat, message_thread_id: 19 }))?.threadId).toBe('19');
+    expect(normalize(message({ chat }))?.threadId).toBeUndefined();
+    for (const id of [undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '18', null]) {
+      expect(normalize({ ...raw, message_thread_id: id })).toBeUndefined();
+    }
+    expect(normalize(message({ chat, message_thread_id: -1 }))).toBeUndefined();
+  });
+
   it('uses the sent-message cache with the current chat ID', async () => {
     const isBotMessage = vi.fn((chatId: string, messageId: string) => chatId === '-15' && messageId === '9');
     const raw = { reply_to_message: { message_id: 9, text: 'earlier text' } };
@@ -176,6 +193,21 @@ describe('Telegram delivery', () => {
       ['sendMessage', { ...destination, text: 'default quote', reply_parameters: { message_id: 72 } }],
       ['sendMessage', { ...destination, text: 'no quote' }],
     ]);
+  });
+
+  it('does not silently send a private topic reply into the main chat', async () => {
+    const call = vi.fn<TelegramCall>().mockResolvedValue({ message_id: 101 });
+    const sender = createTelegramSender({ call, mediaRoots: () => [] });
+    const target: DeliveryTarget = { adapterId: 'telegram', chatType: 'private', targetId: '11',
+      endpoint: 'telegram:private:11', scopeKey: 'telegram:private:11' };
+    for (const threadId of ['', '0', '-1', '1.5', '1e3', '9007199254740992']) {
+      await expect(sender.send({ ...target, threadId }, 'test')).resolves.toEqual({ notSent: 'Invalid Telegram topic ID' });
+    }
+    expect(call).not.toHaveBeenCalled();
+    await sender.send({ ...target, threadId: '18' }, { segments: ['first', 'second'] });
+    expect(call.mock.calls.map(([, payload]) => payload)).toEqual(['first', 'second'].map(text => ({
+      text, chat_id: 11, message_thread_id: 18,
+    })));
   });
 
   it('returns notSent when already cancelled and stops a pending request on shutdown', async () => {

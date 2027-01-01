@@ -31,7 +31,7 @@ function bootPlugin(ctx: Context, config: Record<string, unknown> = {}) {
   );
 }
 
-async function setup() {
+async function setup(config: Record<string, unknown> = {}) {
   const observed: UnifiedMessageEvent[] = [];
   const { pipeline, dispatched } = makePipeline();
   const ctx = new Context();
@@ -50,7 +50,7 @@ async function setup() {
   ctx.on('bot/message-observe', (event: UnifiedMessageEvent) => {
     observed.push(event);
   });
-  await bootPlugin(ctx);
+  await bootPlugin(ctx, config);
   return { ctx, pipeline, dispatched, observed };
 }
 
@@ -178,8 +178,8 @@ describe('ext-qq-sense platform notices', () => {
     expect(texts.some((text) => text.includes('与机器人成为好友'))).toBe(true);
   });
 
-  it('keys the recall cache by platform so adapters cannot collide', async () => {
-    const { ctx, dispatched } = await setup();
+  it('never replays cached or inline recall text or wakes the model, including legacy respond mode', async () => {
+    const { ctx, dispatched } = await setup({ recallMode: 'respond' });
     ctx.emit('bot/message-observe', {
       platform: 'onebot', chatType: 'group', sessionId: 'group:335247163', groupId: '335247163',
       senderId: '3045405773', senderName: '小红', messageId: 'dup-1', text: 'onebot 原文',
@@ -191,17 +191,18 @@ describe('ext-qq-sense platform notices', () => {
       messageId: 'dup-1', raw: {},
     } as PlatformNoticeEvent);
     await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(dispatched.at(-1)!.text).toContain('无原文缓存');
+    expect(dispatched.at(-1)!.text).toContain('撤回');
 
     ctx.emit('bot/platform-event', {
       platform: 'onebot', kind: 'recall', groupId: '335247163', userId: '3045405773',
-      messageId: 'dup-1', raw: { operator_id: '3045405773' },
+      messageId: 'dup-1', raw: { operator_id: '88', raw_message: '内联原文', message: [{ text: '嵌套原文' }] },
     } as PlatformNoticeEvent);
     await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(dispatched.at(-1)!.text).toContain('onebot 原文');
+    expect(dispatched.at(-1)).toMatchObject({ senderId: '88', observeOnly: true, isAtBot: false, text: expect.stringContaining('他人') });
+    expect(JSON.stringify(dispatched)).not.toMatch(/原文|小红/);
   });
 
-  it('uses the conversation from the normalized OneBot recall notice for cache lookup', async () => {
+  it('keeps the normalized OneBot conversation but not the original text', async () => {
     const { ctx, dispatched } = await setup();
     try {
       const message = (text: string, groupId?: number) => normalizeOneBotMessage({
@@ -220,12 +221,13 @@ describe('ext-qq-sense platform notices', () => {
       };
       await observe('私聊原文');
       await observe('群聊原文', 30002);
-      expect(await notice(recall())).toMatchObject({ scopeKey: 'qq:private:30001', text: expect.stringContaining('私聊原文') });
-      expect(await notice(recall(30002))).toMatchObject({ scopeKey: 'qq:group:30002', text: expect.stringContaining('群聊原文') });
-      expect(await notice(recall(30003))).toMatchObject({ scopeKey: 'qq:group:30003', text: expect.stringContaining('无原文缓存') });
+      expect(await notice(recall())).toMatchObject({ scopeKey: 'qq:private:30001', text: expect.stringContaining('撤回') });
+      expect(await notice(recall(30002))).toMatchObject({ scopeKey: 'qq:group:30002', text: expect.stringContaining('撤回') });
+      expect(await notice(recall(30003))).toMatchObject({ scopeKey: 'qq:group:30003', text: expect.stringContaining('撤回') });
       expect(await notice({ platform: 'onebot', kind: 'recall', messageId: '42' })).toMatchObject({
-        sessionId: 'private:system', text: expect.stringContaining('无原文缓存'),
+        sessionId: 'private:system', text: expect.stringContaining('撤回'),
       });
+      expect(JSON.stringify(dispatched)).not.toContain('原文');
     } finally {
       await ctx.root.fiber.dispose();
     }

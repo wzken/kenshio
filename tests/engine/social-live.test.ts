@@ -115,6 +115,30 @@ it.each(['客户代号', '成员编号：ｕ３', '群号：１ ０ ０', '＠�
   expect(h.trace()).toMatchObject({ gate_decisions: expect.stringContaining('outbound_review') });
 });
 
+it.each([
+  ['一', '啊', '一起试试啊！'],
+  ['Ａ', '猫', '猫咪也喜欢这款 game 吗？'],
+  ['猫', 'a', '我也想养只猫，玩玩沙盒吧'],
+])('does not silence ordinary words containing a single-letter sender or group name: %s / %s', async (senderName, groupName, reply) => {
+  const h = await setup();
+  h.llm.controller.reply = reply;
+  await h.say(invite, 'u3', { senderName, groupName });
+  expect(h.reply(), JSON.stringify(h.trace())).toBe(reply);
+  expect(h.trace()).toMatchObject({ route: 'pulse', outcome: 'committed' });
+});
+
+it.each([
+  ['猫，试试这个', 'u3'], ['还在吗？「猫」！', 'u3'], ['猫你玩过吗', 'u3'], ['昵称叫猫吧', 'u3'],
+  ['嘿 Ａ 来吗', 'u3'], ['a同学', 'u3'], ['＠猫', 'u3'], ['这款 game 值得试试', 'a'],
+])('still blocks calls, named labels and one-letter account IDs: %s', async (reply, senderId) => {
+  const h = await setup();
+  h.llm.controller.reply = reply;
+  await h.say(invite, senderId, { senderName: '猫', groupName: 'a' });
+  expect(h.llm.calls).toHaveLength(1);
+  expect(h.delivered).toHaveLength(0);
+  expect(h.trace()).toMatchObject({ gate_decisions: expect.stringContaining('outbound_review') });
+});
+
 it('keeps the scheduled pause gate while a live opportunity can follow a normal addressed response', async () => {
   const h = await setup({ rhythm: { enabled: true }, cooldownMinutes: 30 });
   await h.say('你好', 'first', { isAtBot: true });
@@ -299,6 +323,9 @@ it('uses only an approved matching image, with no generated caption, model or ne
   expect(h.trace()).toMatchObject({ outcome: 'committed', gate_decisions: expect.stringContaining('social:meme') });
   expect(h.delivered[0]?.content).toMatchObject({ text: '', images: [h.media.blobPath(asset.sha256, asset.ext)] });
   expect(h.ctx.feedback!.list(scope)).toMatchObject([{ actionTier: 'meme' }]);
+  await h.say('你刚才为什么发那张图？', 'u1', { isAtBot: true });
+  expect(h.reply()).toContain('我用表情包回应');
+  expect(h.reply()).not.toMatch(/猫咪|笑哭|png|[0-9a-f]{64}/);
   expect(h.llm.calls).toHaveLength(0);
 });
 
@@ -316,6 +343,9 @@ it('reacts on the actual adapter to the intended message without a text reply an
   expect(action).toHaveBeenCalledOnce();
   expect(h.llm.calls).toHaveLength(0);
   expect(send).not.toHaveBeenCalled();
+  await h.say('你刚才干嘛了', 'u1', { isAtBot: true });
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ scopeKey: scope }), expect.objectContaining({ text: expect.stringContaining('加了一个表情回应') }));
+  expect(action).toHaveBeenCalledOnce();
 });
 
 it('uses a live group callback only where several speakers established it and does not repeat its own delivery', async () => {

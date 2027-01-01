@@ -17,6 +17,7 @@ import { createFakeLlm } from '../engine/live-harness.ts';
 type Route = (req: WebuiRequest, res: WebuiResponse) => unknown;
 interface BackgroundRecord {
   delivery?: string; parentJobId?: string;
+  ownerAccountId?: string; ownerBotUid?: string;
   jobId: string; label: string; ownerSessionId: string; ownerScopeKey: string;
   status: string; progress?: string; turnsUsed: number; deliverablesCount: number;
   resultPreview?: string; error?: string;
@@ -189,9 +190,129 @@ describe('ext-subagent background delegation', () => {
     await env.addAgent();
     const send = vi.spyOn(env.ctx.platform, 'deliver').mockImplementation(async req => ({ ok: false, deliveryUnknown: true,
       adapterId: 'onebot', endpoint: 'onebot:group:100', scopeKey: req.scopeKey, degraded: [], latencyMs: 1 }));
-    await env.start();
+    const jobId = await env.start();
     await vi.waitFor(async () => expect((await env.records()).items[0]).toMatchObject({ status: 'completed', delivery: 'unknown' }));
+    const claim = (from = event()) => env.ctx.pipeline.invokeTool('bg_tasks_list', { _raw: jobId }, from);
+    expect(await claim()).toContain('已完成，可以继续啦。');
+    expect(await claim(event({ senderId: 'bob' }))).toContain('无权领取');
+    expect(await claim(event({ threadId: 'other' }))).toContain('无权领取');
+    expect(env.calls).toHaveLength(1);
     expect(send).toHaveBeenCalledOnce();
+  });
+
+  it.each(['cancel', 'unload', 'revoke', 'expiry', 'account', 'remount', 'shutdown'] as const)(
+    'does not replay the worker or push a completed result after %s during reconnection', async reason => {
+      vi.useFakeTimers();
+      const env = await setup();
+      await env.addAgent();
+      const lifetime = new AbortController();
+      const gate = { accountId: '900', ready: true, signal: lifetime.signal };
+      env.ctx.on('platform/delivery-gate', id => id === 'onebot' ? gate : undefined);
+      const send = vi.spyOn(env.ctx.platform, 'deliver').mockImplementation(async req => {
+        gate.ready = false;
+        return { ok: false, adapterId: 'onebot', endpoint: 'onebot:group:100', scopeKey: req.scopeKey, degraded: [], latencyMs: 1 };
+      });
+      const jobId = await env.start();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect((await env.records()).items[0]).toMatchObject({ status: 'completed', delivery: 'pending' });
+      await expect(env.ctx.pipeline.invokeTool('wait_agent', { jobIds: [jobId] }, event())).rejects.toThrow();
+      gate.ready = true;
+      expect(await env.ctx.pipeline.invokeTool('wait_agent', { jobIds: [jobId] }, event())).toContain('已完成，可以继续啦。');
+      if (reason === 'cancel') expect(await env.ctx.pipeline.invokeTool('bg_task_cancel', { jobId }, event())).toContain('停止后续回推');
+      if (reason === 'unload') await env.scope.dispose();
+      if (reason === 'revoke') await env.route('DELETE /agents/:id', { params: { id: 'helper' } });
+      if (reason === 'expiry') await vi.advanceTimersByTimeAsync(60_001);
+      if (reason === 'account') gate.accountId = '901';
+      if (reason === 'remount') lifetime.abort();
+      if (reason === 'shutdown') await env.ctx.parallel('bot/before-shutdown');
+      env.ctx.emit('platform/delivery-ready', 'onebot');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(send).toHaveBeenCalledOnce();
+      expect(env.calls).toHaveLength(1);
+      expect(env.ctx.events.dispatch('parallel', ['platform/delivery-ready'])).toHaveLength(0);
+      if (reason !== 'unload') expect((await env.records()).items[0]).toMatchObject({ status: 'completed', delivery: reason === 'expiry' ? 'failed' : 'skipped' });
+    },
+  );
+
+  it('keeps the Telegram recipient separate from private summary eligibility and rejects stale or substituted bots', async () => {
+    const env = await setup();
+    await env.addAgent();
+    const connect = (selfId: string) => env.ctx.platform.registerAdapter({
+      id: 'telegram', network: 'telegram', selfId, capabilities: env.ctx.platform.listAdapters()[0]!.capabilities, async send() {},
+    });
+    const disconnect = connect('900');
+    const from = (botUid?: string) => event({ platform: 'telegram', sessionId: 'telegram:private:7', scopeKey: 'telegram:private:7',
+      groupId: undefined, senderId: '7', chatType: 'private', messageId: '88', botUid });
+    await env.dispatch({}, from('901')).catch(() => undefined);
+    expect(env.ctx.jobs.list()).toHaveLength(0);
+    const jobId = await env.start({}, from('900'));
+    const otherId = await env.start({}, from());
+    await vi.waitFor(() => expect(env.effects).toHaveLength(2));
+    const rows = (await env.records()).items;
+    expect(rows.find(row => row.jobId === jobId)).toMatchObject({ ownerAccountId: '900', ownerBotUid: '900' });
+    expect(rows.find(row => row.jobId === otherId)?.ownerAccountId).toBe('900');
+    expect(rows.find(row => row.jobId === otherId)?.ownerBotUid).toBeUndefined();
+    const claim = (botUid: string) => env.ctx.pipeline.invokeTool('bg_tasks_list', { jobId }, from(botUid));
+    expect(await claim('900')).toContain('已完成，可以继续啦。');
+    disconnect();
+    const remove = connect('901');
+    for (const bot of ['900', '901']) {
+      expect(await claim(bot)).not.toContain('已完成，可以继续啦。');
+      await expect(env.ctx.pipeline.invokeTool('wait_agent', { jobIds: [jobId] }, from(bot))).rejects.toThrow();
+    }
+    remove();
+    connect('900');
+    expect(await claim('900')).toContain('已完成，可以继续啦。');
+    expect(env.calls).toHaveLength(2);
+  });
+
+  it('only records a QQ report identity for a canonical friend message matching the live gate and raw sender', async () => {
+    const env = await setup();
+    await env.addAgent();
+    const gate = { accountId: '900', ready: true, signal: new AbortController().signal };
+    env.ctx.on('platform/delivery-gate', id => id === 'onebot' ? gate : undefined);
+    const from = (sub_type: string, self_id: number) => event({ chatType: 'private', sessionId: 'private:7', scopeKey: 'qq:private:7',
+      groupId: undefined, senderId: '7', messageId: '-8', botUid: '900', segments: [{ type: 'text', data: { text: '后台任务' } }],
+      raw: { post_type: 'message', message_type: 'private', sub_type, self_id, user_id: 7, message_id: -8 } });
+    const jobId = await env.start({}, from('friend', 900));
+    await vi.waitFor(() => expect(env.effects).toHaveLength(1));
+    await env.start({}, from('group_temp', 900));
+    await env.start({}, from('friend', 901));
+    await vi.waitFor(() => expect(env.effects).toHaveLength(3));
+    const rows = (await env.records()).items;
+    expect(rows.filter(row => row.ownerBotUid).map(row => row.jobId)).toEqual([jobId]);
+    gate.accountId = '901';
+    const claim = await env.ctx.pipeline.invokeTool('bg_tasks_list', { jobId }, from('friend', 900));
+    expect(claim).not.toContain('已完成，可以继续啦。');
+  });
+
+  it.each(['persona', 'tools', 'blacklist'] as const)('rechecks %s before a pending push and collection, not just the original event', async reason => {
+    vi.useFakeTimers();
+    const env = await setup({ withGovernance: true });
+    await env.addAgent();
+    const gate = { accountId: '900', ready: true, signal: new AbortController().signal };
+    env.ctx.on('platform/delivery-gate', id => id === 'onebot' ? gate : undefined);
+    const parent = event({ botUid: '900', senderId: '77' });
+    const bound = { id: 'researcher', memoryMode: 'persona', toolMode: 'all', selectedTools: [] };
+    env.ctx.provide('cognitive', { personas: { get: () => bound, personaForSession: () => bound } });
+    turnPersonaContexts.set(parent, { personaId: bound.id, memoryMode: 'persona' });
+    const send = vi.spyOn(env.ctx.platform, 'deliver').mockImplementation(async req => {
+      gate.ready = false;
+      return { ok: false, adapterId: 'onebot', endpoint: 'onebot:group:100', scopeKey: req.scopeKey, degraded: [], latencyMs: 1 };
+    });
+    const jobId = await env.start({}, parent);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect((await env.records()).items[0]).toMatchObject({ status: 'completed', delivery: 'pending' });
+    if (reason === 'persona') bound.id = 'other';
+    if (reason === 'tools') bound.toolMode = 'selected';
+    if (reason === 'blacklist') env.ctx.governance.updateConfig({ idBlacklist: ['77'] });
+    gate.ready = true;
+    env.ctx.emit('platform/delivery-ready', 'onebot');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(send).toHaveBeenCalledOnce();
+    expect((await env.records()).items[0]).toMatchObject({ status: 'completed', delivery: 'skipped' });
+    expect(await env.ctx.pipeline.invokeTool('bg_tasks_list', { jobId }, parent)).not.toContain('已完成，可以继续啦。');
+    await expect(env.ctx.pipeline.invokeTool('wait_agent', { jobIds: [jobId] }, parent)).rejects.toThrow();
   });
 
   it('prevents recursive workers and wakes a pending waiter on explicit cancellation', async () => {
@@ -434,7 +555,7 @@ describe('ext-subagent background delegation', () => {
       req.messages[0]?.content === 'foreground' ? first.promise : { text: '不得执行' },
     });
     const persona = { id: 'researcher', memoryMode: 'persona' } as const;
-    const removeCognitive = env.ctx.provide('cognitive', { personas: { get: () => persona } });
+    const removeCognitive = env.ctx.provide('cognitive', { personas: { get: () => persona, personaForSession: () => persona } });
     await env.addAgent();
     const foreground = env.ctx.pipeline.invokeTool('delegate_helper', { task: 'foreground' }, event());
     await vi.waitFor(() => expect(env.calls).toHaveLength(1));

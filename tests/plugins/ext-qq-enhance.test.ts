@@ -467,8 +467,8 @@ describe('ext-qq-sense inbound components & anti-spoofing', () => {
   });
 });
 
-describe('ext-qq-sense platform events tri-state, recall cache & request tool lock', () => {
-  it('routes poke-bot to respond, poke-other to context, and recall restores cached text within 180s', async () => {
+describe('ext-qq-sense platform events tri-state, recall privacy & request tool lock', () => {
+  it('routes poke-bot to respond, poke-other to context, and never repeats recalled messages', async () => {
     vi.useFakeTimers();
     const { ctx, h, llm, sent } = await setupLive({
       llmHandler: async (req) => ({ text: `回复:${String(req.messages.at(-1)?.content ?? '')}` }),
@@ -477,7 +477,7 @@ describe('ext-qq-sense platform events tri-state, recall cache & request tool lo
     const observed: UnifiedMessageEvent[] = [];
     ctx.on('bot/message-observe', (ev) => observed.push(ev));
 
-    // 1. Observe real message into 180s recall cache (v2 wake_gate: 非 @ 群消息只旁听)
+    // 1. 真实非 @ 群消息只旁听
     const { event: realMsg } = makeEvent({
       messageId: 'm-901',
       senderId: '30003',
@@ -489,7 +489,7 @@ describe('ext-qq-sense platform events tri-state, recall cache & request tool lo
     await h.send(realMsg);
     expect(llm.calls).toHaveLength(0);
 
-    // 2. Recall within 180s -> context mode restores original text without waking LLM
+    // 2. Immediate recall -> no original text and no LLM invocation
     const recallNotice: PlatformNoticeEvent = {
       platform: 'onebot',
       kind: 'recall',
@@ -502,8 +502,8 @@ describe('ext-qq-sense platform events tri-state, recall cache & request tool lo
     await emitPlatformNotice(ctx, recallNotice);
     expect(llm.calls).toHaveLength(0);
     const recallObs = observed.find((e) => e.synthetic && e.text.includes('撤回'));
-    expect(recallObs?.text).toContain('这是一条即将撤回的秘密');
-    expect(recallObs?.text).toContain('小红');
+    expect(recallObs?.text).toContain('撤回');
+    expect(JSON.stringify(recallObs)).not.toMatch(/秘密|小红/);
 
     // 3. Poke other -> context mode, does not wake LLM
     await emitPlatformNotice(ctx, {
@@ -533,11 +533,11 @@ describe('ext-qq-sense platform events tri-state, recall cache & request tool lo
     expect(sent[0].sessionId).toBe('group:888001');
     expect(sent[0].content.text).toContain('戳了你一下');
 
-    // 5. After >180s, recall cache entry expires cleanly
+    // 5. A late duplicate must have identical privacy semantics
     vi.advanceTimersByTime(185_000);
     await emitPlatformNotice(ctx, { ...recallNotice });
     const expiredObs = observed.filter((e) => e.synthetic && e.text.includes('撤回')).at(-1);
-    expect(expiredObs?.text).toContain('无原文缓存');
+    expect(expiredObs?.text).toEqual(recallObs?.text);
   });
 
   it('persists context notices into atoms, marks meta.observed, and never wakes the LLM', async () => {
@@ -843,7 +843,7 @@ describe('ext-qq-actions dialect adaptation, confirmation flow & /qq security', 
     expect(modelContext(llm.calls[0])).not.toContain('<qq_message_id');
   });
 
-  it('caps recall cache at 1000 entries and enforces admin check on direct group write actions', async () => {
+  it('omits old and recent recall text and enforces admin check on direct group write actions', async () => {
     const { ctx, actionCalls } = await setupEnv();
     const observed: UnifiedMessageEvent[] = [];
     ctx.on('bot/message-observe', (ev) => observed.push(ev));
@@ -853,12 +853,12 @@ describe('ext-qq-actions dialect adaptation, confirmation flow & /qq security', 
       ctx.emit('bot/message-observe', event);
     }
 
-    // Oldest entry (ring-1) evicted; newest entry (ring-1005) preserved
+    // The content of neither message belongs in the notice.
     await emitPlatformNotice(ctx, { platform: 'onebot', kind: 'recall', groupId: '888001', userId: '20002', messageId: 'ring-1' });
     await emitPlatformNotice(ctx, { platform: 'onebot', kind: 'recall', groupId: '888001', userId: '20002', messageId: 'ring-1005' });
     const recallTexts = observed.filter((e) => e.synthetic && e.text.includes('撤回')).map((e) => e.text);
-    expect(recallTexts[0]).toContain('无原文缓存');
-    expect(recallTexts[1]).toContain('msg-1005');
+    expect(recallTexts).toHaveLength(2);
+    expect(recallTexts.join('')).not.toContain('msg-');
 
     // Direct group write (set_group_card): denied for non-admin, allowed for Bot admin
     const { event: normalEv } = makeEvent({ senderId: '20002' });

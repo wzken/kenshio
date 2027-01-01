@@ -13,6 +13,9 @@
 ## 状态与契约
 
 - 段顺序为 `stable_anchor`、`recent_window`、`auto_memory`、`current_impulse`。
+- [回合隔离](../changes/platform-continuity.md)与[手动边界](../changes/conversation-boundary.md)叠加：临时不可用的来源在 SQL 取窗前剔除，原生话题在截取候选前筛选。按人回退不推进群的共享窗口下限。自动回忆同空间原话也遵守近期边界；已授权长期事实与显式检索另按各自权限处理。
+- 明确拒绝输入或不明阶段后，本人同一话题下一次独立提问跳过历史、自动回忆和动态提示，保留系统设定、工具和当前提问。普通网络故障不作内容判决。请求过长时只在未输出且裁剪确实缩短请求的情况下重试一次，保持当前问题和工具调用配对。
+- [短期意愿](../changes/temporary-intent.md)、[私聊语气](../changes/private-affect.md)、[群聊经历](../changes/social-affect.md)和[双端单项授权](../changes/linked-dialog.md)只在各自条件满足后进入动态提示。查询本人近期实际动作走本地回执，不在常驻上下文里建立跨会话行为档案。
 - [本轮身份](../../src/shared/turn-identity.ts)仅写入动态段。默认提供平台给出的当前发言者昵称、UID 和所在群名、群号；缺项不猜，不从内部会话键截取，显式关闭优先。它们是不可信数据，不是权限来源。控制台设置与上游告知见 [P16](../changes/hybrid-p16.md)。
 - Segment 1 和常驻工具 schema 在同一 `scopeKey` 下应保持稳定，以保留前缀缓存；动态信息放在后续段。睡眠期合成结果仅进入审核队列，人工批准并核验当前版本后才更新核心块和稳态前缀。
 - 人格中编辑的 `beginDialogs` 由工作记忆组装器编译进 Segment 1。

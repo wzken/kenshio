@@ -95,6 +95,10 @@ export class OneBotWsTransport {
     return Boolean(this.activeSocket && this.activeSocket.readyState === WebSocket.OPEN);
   }
 
+  disconnectChangedAccount(): void {
+    if (this.activeSocket) this.closeSocketQuietly(this.activeSocket, 4001, 'OneBot account changed');
+  }
+
   get state(): 'disabled' | 'connected' | 'listening' | 'connecting' | 'retrying' | 'unavailable' {
     if (this.opts.mode === 'disabled' || this.disposed) return 'disabled';
     if (this.isOpen) return 'connected';
@@ -192,11 +196,9 @@ export class OneBotWsTransport {
       clearTimeout(this.heartbeatTimer);
       this.heartbeatTimer = undefined;
     }
-    if (
-      prev &&
-      prev !== ws &&
-      (prev.readyState === WebSocket.OPEN || prev.readyState === WebSocket.CONNECTING)
-    ) {
+    if (prev && prev !== ws) {
+      // 旧 socket 的 close 会被代际检查过滤，必须现在结算旧请求。
+      this.opts.onDisconnected('Replaced by newer OneBot connection');
       this.closeSocketQuietly(prev, 1000, 'Replaced by newer OneBot connection');
     }
     this.reconnectAttempt = 0;

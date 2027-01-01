@@ -106,6 +106,9 @@ describe('ext-persona-learn command', () => {
         text: `这是第 ${i} 条有意义的群聊样本`,
         reply: async () => {},
       } as unknown as UnifiedMessageEvent;
+      ev.messageId = `observed-${i}`;
+      ctx.cognitive.appendUtterance({ id: ev.messageId, messageId: ev.messageId, adapterId: ev.platform, authorId: ev.senderId,
+        scopeKey: 'qq:group:learn', visibility: 'group_shared', content: ev.text, meta: { origin: 'inbound', observed: true, impulseId: ev.messageId } });
       ctx.emit('turn/observed', { event: ev, scopeKey: 'qq:group:learn' });
     }
 
@@ -126,7 +129,7 @@ describe('ext-persona-learn command', () => {
     expect(proposed).toContain('回复更简短');
   });
 
-  it('does not infer a default QQ account for samples without a canonical scope', async () => {
+  it('rejects legacy text snapshots even if the scope is canonical: no verifiable source IDs', async () => {
     const dir = tempDataDir();
     const data = path.join(dir, 'plugin-data', 'ext-persona-learn');
     fs.mkdirSync(data, { recursive: true });
@@ -138,7 +141,7 @@ describe('ext-persona-learn command', () => {
     await ctx.plugin(personaLearnPlugin, { __dataDir: dir });
     const summary = ctx.pipeline.listTools().find(tool => tool.name === 'persona_learn_summary')!.spec;
     const result = JSON.parse(String(await summary.execute({}, { signal: new AbortController().signal })));
-    expect(result.byScope).toEqual([{ scopeKey: 'qq-team:group:learn', samples: 1 }]);
+    expect(result.byScope).toEqual([]);
   });
 
   it('deduplicates by canonical observed scope and excludes non-memory messages', async () => {
@@ -150,6 +153,8 @@ describe('ext-persona-learn command', () => {
       scopeKey: 'wrong:group:learn', messageId: 'same-id', senderId: 'user', senderName: 'User',
       isAtBot: false, isReplyToBot: false, text: '这是普通群聊里值得采样的发言', reply: async () => {},
     };
+    ctx.cognitive.appendUtterance({ id: 'seen', messageId: event.messageId, adapterId: event.platform, authorId: event.senderId,
+      scopeKey: 'qq:group:learn', visibility: 'group_shared', content: event.text, meta: { origin: 'inbound', observed: true, impulseId: 'seen' } });
     ctx.emit('turn/observed', { event, scopeKey: 'qq:group:learn' });
     ctx.emit('turn/completed', { event, scopeKey: 'qq:group:learn', outcome: 'committed', committedAt: Date.now() });
     ctx.emit('turn/observed', { event, scopeKey: 'web:group:learn' });
@@ -157,11 +162,10 @@ describe('ext-persona-learn command', () => {
     ctx.emit('turn/observed', { event: { ...event, messageId: 'synthetic', synthetic: true }, scopeKey: 'qq:group:learn' });
 
     const summary = ctx.pipeline.listTools().find((tool) => tool.name === 'persona_learn_summary')!.spec;
-    const result = JSON.parse(String(await summary.execute({}, { event, signal: new AbortController().signal })));
-    expect(result.byScope).toEqual([
-      { scopeKey: 'qq:group:learn', samples: 1 },
-      { scopeKey: 'web:group:learn', samples: 1 },
-    ]);
+    const result = JSON.parse(String(await summary.execute({}, { signal: new AbortController().signal })));
+    expect(result.byScope).toEqual([{ scopeKey: 'qq:group:learn', samples: 1 }]);
+    const other = JSON.parse(String(await summary.execute({}, { event, signal: new AbortController().signal })));
+    expect(other.byScope).toEqual([]);
   });
 
   it('fails closed when the independent reviewer rejects the candidate', async () => {
@@ -174,7 +178,10 @@ describe('ext-persona-learn command', () => {
         senderId: `u${i}`, senderName: 'u', isAtBot: false, isReplyToBot: false,
         text: `这是第 ${i} 条有意义的群聊样本`, reply: async () => {},
       } as unknown as UnifiedMessageEvent;
-      ctx.emit('turn/completed', { event: ev, scopeKey: 'qq:group:learn', outcome: 'committed', committedAt: Date.now() });
+      ev.messageId = `observed-${i}`;
+      ctx.cognitive.appendUtterance({ id: ev.messageId, messageId: ev.messageId, adapterId: ev.platform, authorId: ev.senderId,
+        scopeKey: 'qq:group:learn', visibility: 'group_shared', content: ev.text, meta: { origin: 'inbound', observed: true, impulseId: ev.messageId } });
+      ctx.emit('turn/observed', { event: ev, scopeKey: 'qq:group:learn' });
     }
     const spec = ctx.pipeline.listTools().find((t) => t.name === 'persona_learn')!.spec;
     const event = {

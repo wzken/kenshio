@@ -1,41 +1,7 @@
 import * as React from 'react';
 import { api } from '../../lib/utils';
-
-export interface ChatFile {
-  name?: string;
-  file?: string;
-  url?: string;
-}
-
-interface Deliverable {
-  path: string;
-  title?: string;
-  mime?: string;
-  kind: 'markdown' | 'code' | 'image' | 'table' | 'file';
-}
-
-export interface ChatMessage {
-  role: 'user' | 'assistant';
-  text: string;
-  atomId: string;
-  cursor: number;
-  snapshot?: boolean;
-  images?: string[];
-  audios?: string[];
-  files?: ChatFile[];
-  deliverables?: Deliverable[];
-  reasoning?: string;
-  telemetry?: {
-    route?: string;
-    totalMs?: number;
-    promptTokens?: number;
-    cachedTokens?: number;
-    completionTokens?: number;
-    cacheHitRate?: number;
-    tools?: string[];
-  };
-  ts: string;
-}
+import type { ChatMessage } from './receipts';
+export type { ChatFile, ChatMessage } from './receipts';
 
 export interface ChatSession {
   id: string;

@@ -1,5 +1,7 @@
 import { pluginLogger, type Context, type PluginConfigSchema } from '../contracts.ts';
 import { createLongTermContext } from '../ledger/long-term-context.ts';
+import { installLearningHolds } from '../ledger/learning-holds.ts';
+import { personaLearningWindow } from '../ledger/persona-learning-window.ts';
 import { createCognitiveLedger } from '../ledger/service.ts';
 import { startAccessLifecycle } from '../ledger/access-lifecycle.ts';
 import { pluginConfigNumberError } from '../plugin-config-number.ts';
@@ -79,6 +81,10 @@ export function installLongTermProvider(ctx: Context, db: Context['storage']['db
   const ledger = mode === 'full' ? createCognitiveLedger(db, currentMode) : undefined;
   ctx.provide('longTermMemory', Object.freeze({
     get mode() { return currentMode(); },
+    ...(ledger ? { personaLearningWindow: (...args: Parameters<NonNullable<Context['longTermMemory']['personaLearningWindow']>>) => {
+      if (currentMode() !== 'full') return;
+      return personaLearningWindow(db, ctx.sessionAccess, ...args);
+    } } : {}),
     ...(ledger ? { writer: Object.freeze({
       appendClaim: ledger.appendClaim.bind(ledger),
       link: ledger.link.bind(ledger),
@@ -95,6 +101,7 @@ export function installLongTermProvider(ctx: Context, db: Context['storage']['db
 
 export function apply(ctx: Context, config: MemorySystemConfig = {}): void {
   const mode = longTermMode(config);
+  if (mode === 'full' && typeof ctx.storage.ensureSchema === 'function') installLearningHolds(ctx.storage);
   if (mode === 'off') installMemoryDialogs(ctx, ctx.storage.db);
   installMemoryEval(ctx);
   // Expiration is independent of permission to collect new samples.

@@ -49,6 +49,7 @@ export async function queryEmbeddingForRecall(options: RecallEmbeddingOptions): 
     return vector.length === expected ? vector : vector.slice(0, expected);
   } catch (error) {
     if (signal.aborted) throw error;
+    if ((error as { code?: string } | null)?.code === 'CONTENT_FILTER') throw error;
     warn('查询向量生成失败（本轮降级纯 FTS）', {
       timeoutMs,
       timedOut: Boolean(timeoutOf(deadline.signal, 'RECALL_EMBED')),

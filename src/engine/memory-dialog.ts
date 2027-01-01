@@ -1,9 +1,17 @@
 import type { Database } from 'better-sqlite3';
 import type { Context, UnifiedImpulse } from '../contracts.ts';
 import { clearPersonalRequests, handlePersonalMemory, isPersonalMemoryRequest, type PersonalMemoryInput } from './personal-memory.ts';
-import { clearCompanionRequests, handleCompanionDialog, isCompanionRequest, isIndirectDialogCandidate } from './companion-dialog.ts';
+import { clearCompanionRequests, handleCompanionDialog, isCompanionRequest, isIndirectDialogCandidate as indirect } from './companion-dialog.ts';
+import { isLinkedDialog, runLinkedDialog } from './linked-dialog.ts';
 
-export { isIndirectDialogCandidate };
+export function isIndirectDialogCandidate(text: string) {
+  return !isLinkedDialog(text) && indirect(text);
+}
+
+function linked(impulse: UnifiedImpulse) {
+  return isLinkedDialog(impulse.text) || !!(impulse.quoted?.text && isLinkedDialog(impulse.quoted.text))
+    || !!(impulse.enrichedText && isLinkedDialog(impulse.enrichedText));
+}
 
 // The optional owner also handles negative controls in history-only mode. An
 // unloaded owner must not leave confirmation codes or in-flight model calls alive.
@@ -30,11 +38,12 @@ const confirmation = /^(?:(?:请你|请|麻烦你)\s*)?(?:确认(?:恢复)?(?:�
 /** A candidate needs a separate actor turn, even before the owner check. */
 export function isDialogControl(impulse: UnifiedImpulse): boolean {
   if (impulse.kind !== 'message') return false;
-  return confirmation.test(impulse.text.trim())
+  return linked(impulse) || confirmation.test(impulse.text.trim())
     || (impulse.chatType === 'private' && (isPersonalMemoryRequest(impulse.text) || isCompanionRequest(impulse.text)));
 }
 
 export async function runMemoryDialog(input: PersonalMemoryInput): Promise<string | undefined> {
+  if (linked(input.impulse)) return runLinkedDialog(input);
   const lifetime = owners.get(input.db);
   if (!lifetime || lifetime.aborted) return isIndirectDialogCandidate(input.impulse.text) ? undefined : '记忆服务未启用，无法处理本次请求。';
   const signal = AbortSignal.any([input.signal, lifetime]);

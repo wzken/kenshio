@@ -481,6 +481,8 @@ export interface ChatMessage {
 type LlmPriority = 'interactive' | 'background';
 
 export interface ChatRequest {
+  /** Host-only counter shared across attempts; never serialized to a provider. */
+  attemptBudget?: { take(): void };
   /** Actual transport adapter, when known. Never inferred from a chat id. */
   botId?: string;
   /** Defaults to interactive. Background work yields to active interactive requests. */
@@ -541,6 +543,7 @@ export type JudgeAnswer =
   | { kind: 'boolean'; probability: number }
   | { kind: 'score'; score: number; confidence: number };
 export interface JudgeRequest {
+  attemptBudget?: ChatRequest['attemptBudget'];
   priority?: LlmPriority;
   questions: Record<string, JudgeQuestion>;
   state: unknown;
@@ -604,11 +607,23 @@ export interface ToolSchema {
   description: string;
   parameters: JsonSchema;
 }
+/** An explicit business result, not inferred from a successful plugin return. */
+export interface ToolActionResult {
+  status: 'confirmed' | 'rejected' | 'unknown';
+  summary: string;
+  resourceId?: string;
+  nextRunAt?: number;
+}
 export interface ToolCallContext {
   event?: UnifiedMessageEvent;
   signal: AbortSignal;
+  reportAction?(result: ToolActionResult): void;
+  /** Recheck the live execution policy after waiting and immediately before a write. */
+  assertAuthorized?(): void;
 }
 export interface ToolSpec<A = Record<string, unknown>> extends ToolSchema {
+  /** Optional write intent. Not a grant and not part of the tool schema sent to a model. */
+  action?: { kind: string; intent?(args: A): unknown };
   slashCommand?: string;
   /** Human input through handleControl only. Tool policies cannot expose it to the model. */
   slashOnly?: boolean;
@@ -802,6 +817,10 @@ export interface GovernanceService {
   getRule(sessionId: string, chatType: ChatType): GovernanceRule | undefined;
   /** Read-only address and membership check before an optional group interaction. */
   permitsGroupInteraction?(event: UnifiedMessageEvent): boolean;
+  /** Recheck private address policy only. Not proof of authorship or permission to send. */
+  permitsPrivateInteraction?(sessionId: string, senderId: string, platform: string): boolean;
+  /** Pure revocation check for a previously admitted action; no quota debit or wake change. */
+  permitsPendingAction?(event: UnifiedMessageEvent, plugin: string): boolean;
   listRules(): GovernanceRule[];
   upsertRule(input: Record<string, unknown>): GovernanceRule;
   deleteRule(id: string): boolean;
@@ -1306,7 +1325,7 @@ declare module './host/context.ts' {
     }): void;
     /** 跨插件控制面：人格学习摘要/学习/提案/清理；由 ext-persona-learn 监听并同步回包。 */
     'persona/learn-control'(request: {
-      op: 'summary' | 'learn' | 'propose' | 'clear-samples' | 'delete-feature';
+      op: 'summary' | 'learn' | 'propose' | 'clear-samples' | 'delete-feature' | 'verify';
       scopeKey?: string;
       featureId?: string;
       personaId?: string;
@@ -1320,7 +1339,8 @@ declare module './host/context.ts' {
     'bot/session-reset'(sessionId: string): void;
     'bot/before-shutdown'(): Promise<void>;
     'llm/usage'(usage: LlmUsage): void;
-    'llm/attempt'(attempt: { modelUid: string; sessionId?: string; callerId?: string; botId?: string; success: boolean; latencyMs: number; ttftMs?: number }): void;
+    'llm/attempt'(attempt: { modelUid: string; sessionId?: string; callerId?: string; botId?: string; success: boolean; latencyMs: number; ttftMs?: number;
+      code?: string; filterStage?: 'input' | 'output' | 'unknown' }): void;
     'plugin/reloaded'(file: string): void;
     /** 统一日志出口：webui 订阅后推入日志流，插件日志因此可在网页按插件过滤 */
     'log/entry'(entry: { level: LogLevel; plugin: string; message: string; ts: number }): void;
@@ -1383,6 +1403,15 @@ declare module './host/context.ts' {
     longTermMemory: import('./ledger/contracts.ts').LongTermMemoryService;
     /** 入站统一入口，适配器只经此服务发起回合。 */
     ingress: TurnIngress;
+    /** Optional local clarification, owned by the enabled scheduling provider. */
+    reminderDialog: {
+      clearDraft?(event: UnifiedMessageEvent): void;
+      invalidate?(notice: { platform: string; scopeKey: string; messageId: string; senderId: string; threadId?: string }): boolean;
+      candidate(event: UnifiedMessageEvent, text: string, now: number): boolean;
+      inspect(event: UnifiedMessageEvent, text: string, now: number): undefined
+        | { text: string; delivered?(messageId?: string): void }
+        | { args: { action: 'message'; payload: string; runAt: number } };
+    };
     /** v2 统一接入枢纽（M1 提供）。 */
     platform: PlatformManager;
     /** v2 多模态资产库（M2 提供）。 */

@@ -11,7 +11,8 @@ import {
   PanelRightClose,
   X,
 } from 'lucide-react';
-import { authHeaders, cn, errorCopy } from '../lib/utils';
+import { cn, errorCopy } from '../lib/utils';
+import { downloadDelivery, loadDelivery, type DeliveryRef } from '../views/webchat/deliveries';
 import { MarkdownText } from './Markdown';
 
 export type ArtifactKind = 'markdown' | 'code' | 'image' | 'table' | 'file';
@@ -24,12 +25,15 @@ export interface ArtifactItem {
   mime?: string;
   kind: ArtifactKind;
   atomId?: string;
+  delivery?: DeliveryRef;
 }
 
 export interface ArtifactDrawerProps {
   open: boolean;
   onClose: () => void;
   artifacts: ArtifactItem[];
+  selectedId: string;
+  onSelect: (id: string) => void;
   sessionId: string;
   width: number;
   onWidthChange: (width: number) => void;
@@ -150,14 +154,10 @@ function ArtifactPreview({
     const load = async () => {
       setState({ status: 'loading' });
       try {
-        const query = new URLSearchParams({ sessionId, path: item.path!, name: item.title, inline: '1' });
-        const res = await fetch(`/api/ext/ext-webchat/file?${query.toString()}`, {
-          headers: authHeaders(),
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (!item.delivery) throw new Error('缺少版本记录');
+        const blob = await loadDelivery(sessionId, item.delivery);
+        if (cancelled) return;
         if (item.kind === 'image') {
-          const blob = await res.blob();
-          if (cancelled) return;
           objectUrl = URL.createObjectURL(blob);
           setState({ status: 'image', url: objectUrl });
           return;
@@ -166,7 +166,6 @@ function ArtifactPreview({
           setState({ status: 'binary' });
           return;
         }
-        const blob = await res.blob();
         if (blob.size > MAX_TEXT_BYTES) {
           setState({ status: 'error', message: '文件超过 2MB，请直接下载查看' });
           return;
@@ -177,9 +176,9 @@ function ArtifactPreview({
         if (!cancelled) {
           setState({
             status: 'error',
-            message: errorCopy('产物读取失败', '请确认文件仍在会话工作区后重试', err),
+            message: errorCopy('此版已清理或无法核实', '请回原对话确认，不会显示同名的其他版本', err),
           });
-          showToast(errorCopy('产物读取失败', '请确认文件仍在会话工作区后重试', err), 'error');
+          showToast('无法读取该次交付的版本，请回原对话确认或请助手重新交付。', 'error');
         }
       }
     };
@@ -319,24 +318,15 @@ export function ArtifactDrawer({
   open,
   onClose,
   artifacts,
+  selectedId,
+  onSelect,
   sessionId,
   width,
   onWidthChange,
   showToast,
 }: ArtifactDrawerProps) {
   const narrow = useNarrowScreen();
-  const [selectedId, setSelectedId] = React.useState('');
   const active = artifacts.find((item) => item.id === selectedId) ?? artifacts[0];
-
-  React.useEffect(() => {
-    if (!artifacts.length) {
-      setSelectedId('');
-      return;
-    }
-    setSelectedId((current) =>
-      artifacts.some((item) => item.id === current) ? current : artifacts[0]!.id,
-    );
-  }, [artifacts]);
 
   const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
     if (narrow) return;
@@ -353,7 +343,7 @@ export function ArtifactDrawer({
     window.addEventListener('pointerup', onUp);
   };
 
-  const download = (item: ArtifactItem) => {
+  const download = async (item: ArtifactItem) => {
     if (!item.path) {
       if (item.url && /^https?:\/\//i.test(item.url)) {
         window.open(item.url, '_blank', 'noopener,noreferrer');
@@ -362,14 +352,10 @@ export function ArtifactDrawer({
       }
       return;
     }
-    const query = new URLSearchParams({ sessionId, path: item.path, name: item.title });
-    const anchor = document.createElement('a');
-    anchor.href = `/api/ext/ext-webchat/file?${query.toString()}`;
-    anchor.download = item.title;
-    anchor.rel = 'noopener';
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
+    if (!item.delivery) return;
+    try {
+      await downloadDelivery(sessionId, item.delivery, item.path.split('/').pop() || item.title);
+    } catch { showToast('此交付版本已清理或无法核实，不会下载同名的其他版本。', 'error'); }
   };
 
   if (!open) return null;
@@ -411,7 +397,7 @@ export function ArtifactDrawer({
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => setSelectedId(item.id)}
+                    onClick={() => onSelect(item.id)}
                     title={item.title}
                     className={cn(
                       'inline-flex max-w-[180px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] transition-colors',
@@ -422,6 +408,7 @@ export function ArtifactDrawer({
                   >
                     <Icon className="size-3 shrink-0" />
                     <span className="truncate">{item.title}</span>
+                    {item.delivery && <span className="font-mono">{item.delivery.sha256.slice(0, 8)}</span>}
                   </button>
                 );
               })}
@@ -442,14 +429,14 @@ export function ArtifactDrawer({
                 </div>
                 <button
                   type="button"
-                  onClick={() => download(active)}
+                  onClick={() => void download(active)}
                   className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50 dark:border-white/[0.1] dark:bg-[#1a1d23] dark:text-zinc-200 dark:hover:bg-white/[0.06]"
                 >
                   <ArrowDownToLine className="size-3" />
                   安全下载
                 </button>
               </div>
-              <ArtifactPreview item={active} sessionId={sessionId} showToast={showToast} />
+              <ArtifactPreview key={`${sessionId}:${active.id}`} item={active} sessionId={sessionId} showToast={showToast} />
             </div>
           )}
         </>

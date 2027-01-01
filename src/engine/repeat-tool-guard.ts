@@ -15,7 +15,7 @@ export interface RepeatToolObservation {
 }
 
 function repeatReminder(name: string, count: number): string {
-  return `（提示：工具 ${name} 已连续第 ${count} 次以相同参数调用。如果结果没有变化，请换一种做法，或直接基于现有信息回答。）`;
+  return `（提示：工具 ${name} 已连续第 ${count} 次以相同参数调用。查询无变化时请换一种做法；写操作请核对已有结果，不要换参数重复提交。）`;
 }
 
 export function softLandingReminder(maxToolTurns: number, turn: number): string | undefined {

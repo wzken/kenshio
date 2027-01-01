@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import type { Deliverable } from '#kenshio/sdk';
 
+export interface Version { path: string; sha256: string; bytes: number; archived: boolean }
+
 export interface ChatTelemetry {
   route: string;
   compileMs: number;
@@ -20,6 +22,9 @@ export interface ChatMsg {
   /** 前端消息锚点：用户消息使用入站 messageId，助手消息在落盘时生成。 */
   atomId: string;
   cursor?: number;
+  requestId?: string;
+  /** 仅供服务端校验同号请求，不能通过回执、SSE 或历史下发。 */
+  requestHash?: string;
   snapshot?: boolean;
   images?: string[];
   audios?: string[];
@@ -27,6 +32,7 @@ export interface ChatMsg {
   files?: { name?: string; file?: string; url?: string }[];
   /** P4.1 显式交稿；WebChat 右侧产物抽屉消费。 */
   deliverables?: Deliverable[];
+  versions?: Version[];
   reasoning?: string;
   telemetry?: ChatTelemetry;
   ts: string;
@@ -40,22 +46,40 @@ function bytes(fd: number, start: number, length: number) {
   return data;
 }
 
-// 首次变更或文件被外部改动时逐块核验原文件；连续写入不重复扫描。
-export function verifyHistory(file: string | number, previous?: fs.Stats) {
+export function validRequestId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,96}$/.test(value);
+}
+
+export interface HistoryIndex {
+  stat: fs.Stats;
+  requests: Map<string, number>;
+}
+
+// 首次变更或文件被外部改动时，逐块重建本会话的位置索引，不缓存正文或附件。
+export function verifyHistory(file: string | number, previous?: HistoryIndex): HistoryIndex {
   const stat = typeof file === 'number' ? fs.fstatSync(file) : fs.statSync(file);
-  if (previous && previous.ino === stat.ino && previous.size === stat.size && previous.ctimeMs === stat.ctimeMs) return;
-  for (const _row of backwards(file)) { /* 校验全部行，不缓存正文 */ }
+  if (previous && previous.stat.ino === stat.ino && previous.stat.size === stat.size && previous.stat.ctimeMs === stat.ctimeMs) return previous;
+  const requests = new Map<string, number>();
+  for (const row of backwards(file)) {
+    if (!row?.requestId) continue;
+    if (requests.has(row.requestId)) throw new Error('历史请求编号重复');
+    requests.set(row.requestId, row.cursor!);
+  }
+  return { stat, requests };
 }
 
 // 新会话独占建档，已索引会话不得重建丢失文件。
-export function appendLine(file: string, message: ChatMsg, previous: fs.Stats | undefined | 'new') {
+export function appendLine(file: string, message: ChatMsg, previous: HistoryIndex | undefined | 'new'): HistoryIndex {
   const fd = fs.openSync(file, previous === 'new' ? 'ax+' : fs.constants.O_APPEND | fs.constants.O_RDWR);
   let appended = false;
   try {
-    if (previous !== 'new') verifyHistory(fd, previous);
+    const requests = previous === 'new' ? new Map<string, number>() : verifyHistory(fd, previous).requests;
+    if (message.requestId && requests.has(message.requestId)) throw new Error('请求已收到');
     fs.appendFileSync(fd, `${JSON.stringify(message)}\n`);
     appended = true;
-    return fs.fstatSync(fd);
+    const stat = fs.fstatSync(fd);
+    if (message.requestId) requests.set(message.requestId, stat.size - 1);
+    return { stat, requests };
   } finally {
     fs.closeSync(fd);
     if (previous === 'new' && !appended) fs.rmSync(file, { force: true });
@@ -105,6 +129,14 @@ function parseLine(raw: Buffer, cursor: number): ChatMsg {
   const msg = JSON.parse(raw.toString('utf8')) as ChatMsg;
   if ((msg?.role !== 'assistant' && msg?.role !== 'user') || typeof msg.text !== 'string' || typeof msg.ts !== 'string'
     || typeof msg.atomId !== 'string' || !msg.atomId.trim()) throw new Error('网页聊天消息格式无效');
+  if ((msg.requestId !== undefined || msg.requestHash !== undefined) && (msg.role !== 'user' || msg.snapshot
+    || !validRequestId(msg.requestId) || typeof msg.requestHash !== 'string' || !/^[0-9a-f]{64}$/.test(msg.requestHash))) {
+    throw new Error('网页聊天请求记录无效');
+  }
+  if (msg.versions !== undefined && (msg.role !== 'assistant' || msg.snapshot || !Array.isArray(msg.versions)
+    || msg.versions.some(item => typeof item?.path !== 'string' || typeof item.sha256 !== 'string'
+      || !/^[0-9a-f]{64}$/.test(item.sha256) || !Number.isSafeInteger(item.bytes) || item.bytes < 0
+      || typeof item.archived !== 'boolean'))) throw new Error('网页聊天交付记录无效');
   msg.cursor = cursor;
   return msg;
 }

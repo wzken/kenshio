@@ -8,6 +8,7 @@ import type {
 } from '../../contracts.ts';
 import { createIdleWatchdog, TimeoutReason } from '../../engine/timeout.ts';
 import type { EndpointConfig, ModelCapabilities, ModelQuirks } from './catalog.ts';
+import { contentFilterStage, filterReason, hasFilteredContent, httpFilterStage, type FilterStage } from './content-filter.ts';
 import { endpointSecretValues, redactUpstreamText } from './redaction.ts';
 import type { OpenAiWireMessage } from './sanitize.ts';
 
@@ -33,6 +34,7 @@ export const MAX_RETRY_DELAY_MS = 10_000;
 
 export interface LlmRequestErrorOptions {
   code: LlmErrorCode;
+  filterStage?: FilterStage;
   status?: number;
   retryAfterMs?: number;
   sawEffectiveFrame?: boolean;
@@ -52,21 +54,21 @@ function isRetryableCode(code: LlmErrorCode, retryAfterMs?: number): boolean {
 
 export class LlmRequestError extends Error {
   readonly code: LlmErrorCode;
+  readonly filterStage?: FilterStage;
   readonly status?: number;
   readonly retryAfterMs?: number;
   readonly sawEffectiveFrame: boolean;
   readonly retryable: boolean;
-  readonly secrets: readonly string[];
 
   constructor(message: string, options: LlmRequestErrorOptions) {
     const secrets = options.secrets ?? [];
     super(redactUpstreamText(message, secrets));
     this.name = 'LlmRequestError';
     this.code = options.code;
+    if (this.code === LLM_ERROR_CODES.CONTENT_FILTER) this.filterStage = options.filterStage ?? 'unknown';
     this.status = options.status;
     this.retryAfterMs = options.retryAfterMs;
     this.sawEffectiveFrame = options.sawEffectiveFrame === true;
-    this.secrets = secrets;
     this.retryable = !this.sawEffectiveFrame && isRetryableCode(this.code, this.retryAfterMs);
   }
 }
@@ -80,17 +82,21 @@ export class HttpStatusError extends LlmRequestError {
     body: string,
     retryAfterHeader?: string | null,
     secrets: readonly string[] = [],
+    maxBodyLength = body.length,
   ) {
     const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
-    super(`Upstream HTTP ${status}: ${body.slice(0, 300)}`, {
-      code: classifyHttpStatus(status, body),
+    const filterStage = httpFilterStage(body);
+    const detail = filterStage ? 'content_filter' : body.slice(0, maxBodyLength);
+    super(`Upstream HTTP ${status}: ${detail.slice(0, 300)}`, {
+      code: filterStage ? LLM_ERROR_CODES.CONTENT_FILTER : classifyStatusWithoutFilter(status, body),
+      filterStage,
       status,
       retryAfterMs,
       secrets,
     });
     this.name = 'HttpStatusError';
     this.status = status;
-    this.body = redactUpstreamText(body, secrets);
+    this.body = redactUpstreamText(detail, secrets);
   }
 }
 
@@ -105,10 +111,11 @@ export class UpstreamStreamError extends LlmRequestError {
     message: string,
     code: LlmErrorCode,
     sawEffectiveFrame: boolean,
-    options: { retryAfterMs?: number; secrets?: readonly string[] } = {},
+    options: { retryAfterMs?: number; secrets?: readonly string[]; filterStage?: FilterStage } = {},
   ) {
     super(message, {
       code,
+      filterStage: options.filterStage,
       sawEffectiveFrame,
       retryAfterMs: options.retryAfterMs,
       secrets: options.secrets,
@@ -136,6 +143,10 @@ export function isContextOverflowMessage(status: number | undefined, text: strin
 }
 
 export function classifyHttpStatus(status: number, body: string): LlmErrorCode {
+  return httpFilterStage(body) ? LLM_ERROR_CODES.CONTENT_FILTER : classifyStatusWithoutFilter(status, body);
+}
+
+function classifyStatusWithoutFilter(status: number, body: string): LlmErrorCode {
   if (status === 401 || status === 403) return LLM_ERROR_CODES.AUTH;
   if (status === 408) return LLM_ERROR_CODES.TIMEOUT;
   if (status === 429) {
@@ -183,7 +194,10 @@ export async function fetchUpstream(
   input: string | URL | Request,
   init?: RequestInit,
   secrets: readonly string[] = [],
+  beforeFetch?: () => void,
 ): Promise<Response> {
+  init?.signal?.throwIfAborted();
+  beforeFetch?.();
   try {
     return await fetchImpl(input, init);
   } catch (error) {
@@ -201,9 +215,6 @@ export function streamErrorCode(message: string): LlmErrorCode {
   if (isQuotaMessage(message)) return LLM_ERROR_CODES.QUOTA;
   if (/rate[_ ]?limit|too many requests/i.test(message)) return LLM_ERROR_CODES.RATE_LIMIT;
   if (/timeout|timed out/i.test(message)) return LLM_ERROR_CODES.TIMEOUT;
-  if (/content[_ ]?filter|safety|blocked|refus/i.test(message)) {
-    return LLM_ERROR_CODES.CONTENT_FILTER;
-  }
   if (isContextOverflowMessage(undefined, message)) return LLM_ERROR_CODES.CONTEXT_OVERFLOW;
   if (/unauthori[sz]ed|forbidden|invalid api key|authentication/i.test(message)) {
     return LLM_ERROR_CODES.AUTH;
@@ -222,10 +233,11 @@ export function withStreamContext(
     if (!sawEffectiveFrame || error.sawEffectiveFrame) return error;
     return new LlmRequestError(error.message, {
       code: error.code,
+      filterStage: error.filterStage,
       status: error.status,
       retryAfterMs: error.retryAfterMs,
       sawEffectiveFrame: true,
-      secrets: error.secrets,
+      secrets,
     });
   }
   if (isAbortLike(error)) {
@@ -280,6 +292,14 @@ export function describeUpstreamError(raw: unknown): string {
   return String(raw);
 }
 
+/** Check before forwarding a delta, including when the final frame itself contains text. */
+export function rejectFiltered(payload: unknown, sawEffectiveFrame = false): void {
+  const filterStage = contentFilterStage(payload);
+  if (!filterStage) return;
+  throw new UpstreamStreamError(`Upstream content_filter (${filterStage})${filterReason(payload)}`,
+    LLM_ERROR_CODES.CONTENT_FILTER, sawEffectiveFrame || hasFilteredContent(payload), { filterStage });
+}
+
 export interface OpenAiChatCallOptions {
   endpoint: EndpointConfig;
   modelId: string;
@@ -298,6 +318,7 @@ export interface OpenAiChatCallOptions {
   onDelta?: (chunk: { text?: string; reasoning?: string }) => void;
   signal?: AbortSignal;
   fetchImpl: typeof fetch;
+  beforeFetch?: () => void;
 }
 
 export interface ParsedToolArguments {
@@ -468,6 +489,7 @@ async function consumeSseStream(
 
     // Some OpenAI-compatible gateways report failures as a `data: {"error": ...}` frame
     // on an HTTP 200 stream. Never swallow it into an empty success answer.
+    rejectFiltered(parsed, sawEffectiveFrame);
     if (parsed.error !== undefined && parsed.error !== null) {
       const message = `OpenAI stream error: ${describeUpstreamError(parsed.error)}`;
       throw new UpstreamStreamError(
@@ -522,19 +544,8 @@ async function consumeSseStream(
       }
     }
 
-    // 200 + content_filter means the upstream refused to finish. With partial deltas
-    // already forwarded this is fatal (no retry); before the first delta it is retryable.
     const rawFinishReason = choice?.finish_reason;
     if (typeof rawFinishReason === 'string') finishReason = normalizeFinishReason(rawFinishReason);
-
-    if (choice?.finish_reason === 'content_filter') {
-      throw new UpstreamStreamError(
-        'OpenAI stream finished with finish_reason=content_filter',
-        LLM_ERROR_CODES.CONTENT_FILTER,
-        sawEffectiveFrame,
-        { secrets },
-      );
-    }
   };
 
   const readNext = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
@@ -632,7 +643,7 @@ export async function callOpenAiChat(opts: OpenAiChatCallOptions): Promise<ChatR
     headers,
     body: JSON.stringify(payload),
     signal: opts.signal,
-  }, secrets);
+  }, secrets, opts.beforeFetch);
 
   if (!resp.ok) {
     const bodyText = await resp.text().catch(() => '');
@@ -645,6 +656,7 @@ export async function callOpenAiChat(opts: OpenAiChatCallOptions): Promise<ChatR
   }
 
   const json = (await resp.json()) as Record<string, unknown>;
+  rejectFiltered(json);
   const choices = json.choices as Array<Record<string, unknown>> | undefined;
   const message = choices?.[0]?.message as Record<string, unknown> | undefined;
   const finishReason = normalizeFinishReason(choices?.[0]?.finish_reason);
@@ -682,15 +694,6 @@ export async function callOpenAiChat(opts: OpenAiChatCallOptions): Promise<ChatR
       'OpenAI response produced no usable content after length truncation',
       LLM_ERROR_CODES.UNKNOWN,
       true,
-      { secrets },
-    );
-  }
-
-  if (finishReason === 'content_filter') {
-    throw new UpstreamStreamError(
-      'OpenAI response finished with finish_reason=content_filter',
-      LLM_ERROR_CODES.CONTENT_FILTER,
-      Boolean(text || reasoning || toolCalls?.length),
       { secrets },
     );
   }
@@ -753,6 +756,7 @@ export async function callOpenAiEmbed(params: {
   const json = (await resp.json()) as {
     data?: Array<{ index?: number; embedding: number[] }>;
   };
+  rejectFiltered(json);
   const items = [...(json.data ?? [])].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
 
   return items.map((item) => {

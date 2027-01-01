@@ -104,7 +104,7 @@ describe('P3.4 ingress 文件入站', () => {
     });
     await expect(ingress.submit(makeEvent({ text: '/approve apr-123456' }), undefined, { controlOnly: true }))
       .resolves.toEqual({ kind: 'rejected', reason: 'unhandled-control' });
-    expect(handleControl).toHaveBeenCalledWith(expect.objectContaining({ text: 'rewritten' }), undefined);
+    expect(handleControl).toHaveBeenCalledWith(expect.objectContaining({ text: 'rewritten' }), expect.any(AbortSignal));
     expect(ingested).toHaveLength(0);
   });
 

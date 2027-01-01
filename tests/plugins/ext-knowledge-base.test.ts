@@ -267,6 +267,112 @@ describe('ext-knowledge-base plugin', () => {
     await expect(create({ body: { name: '错误绑定', scopeKey, visibility: 'group_shared', botId: 'onebot' } }, {})).rejects.toThrow(/实例/);
   });
 
+  it('工具和自动注入都只标注本地时间；过期、未知、无依据不会变成已核实的最新资料', async () => {
+    const { ctx, routes, storage } = await setupEnv({ disableVec: true, pluginConfig: { injectMode: 'auto_slot' } });
+    const fetch = vi.fn(async () => new Response('不应访问'));
+    vi.stubGlobal('fetch', fetch);
+    const { id: baseId } = await routes.get('POST /bases')!({ body: { name: '资料' } }, {});
+    const sourceUrl = 'https://docs.example.org/manual';
+    const upload = routes.get('POST /upload')!;
+    const { docId } = await upload({ body: { baseId, sourceUrl, title: '手册', content: '旧版部署规则：端口 9090' } }, {});
+    const created = Date.UTC(2019, 0, 1);
+    storage.db.prepare('UPDATE kb_docs SET created_at=? WHERE id=?').run(created, docId);
+    const event = makeEvent({ chatType: 'private', senderId: 'x', text: '知识库最新部署规则' });
+    const req: PipelineRequest = { event, decision: { decidedBy: {} }, contextSlots: {}, tools: [], history: [] };
+    const read = async () => {
+      await Promise.all(ctx.events.dispatch('parallel', ['bot/prepare-context', req]).map(fn => fn(req)));
+      const text = await ctx.pipeline.invokeTool('search_knowledge_base', { query: event.text, refresh: true, url: sourceUrl }, event);
+      return [String(text), req.contextSlots[extKb.name]];
+    };
+    for (const text of await read()) {
+      expect(text).toContain('本地入库 2019-01-01T00:00:00.000Z');
+      expect(text).toContain('不是来源发布时间');
+      expect(text).toContain('不能据此声称是最新');
+      expect(text).toContain('明确授权');
+      expect(text).toContain(sourceUrl);
+      expect(text).toContain('9090');
+    }
+    await upload({ body: { baseId, sourceUrl, docId, expectedRevision: 1, title: '手册', content: '部署规则：端口 8080' } }, {});
+    const updated = Date.UTC(2021, 1, 1);
+    storage.db.prepare('UPDATE kb_docs SET updated_at=? WHERE id=?').run(updated, docId);
+    const search = await routes.get('POST /search')!({ body: { scopeKey: 'global', query: event.text } }, {});
+    expect(search.hits).toMatchObject([{ docId, revision: 2, localRecordedAt: updated, localRecordKind: 'revision' }]);
+    for (const text of await read()) {
+      expect(text).toContain('本地修订 2021-02-01T00:00:00.000Z');
+      expect(text).toContain('8080');
+      expect(text).not.toContain('9090');
+    }
+    const docs = async () => (await routes.get('GET /docs')!({ query: { baseId: String(baseId) } }, {})).docs;
+    expect(await docs()).toMatchObject([{ id: docId, revision: 2, localRecordedAt: updated, localRecordKind: 'revision' }]);
+    for (const invalid of [Date.now() + 60_000, created - 1, null]) {
+      storage.db.prepare('UPDATE kb_docs SET updated_at=? WHERE id=?').run(invalid, docId);
+      expect(await docs()).toMatchObject([{ id: docId, localRecordedAt: null, localRecordKind: 'revision' }]);
+      for (const text of await read()) expect(text).toContain('本地修订 时间未知');
+    }
+    event.text = '知识库 xenonmissing';
+    for (const text of await read()) {
+      expect(text).toContain('未找到');
+      expect(text).toContain('不要编造');
+      expect(text).not.toContain(sourceUrl);
+      expect(text).not.toContain('8080');
+    }
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('自动检索无命中时，工具入选或引用中出现查库请求不代表本人要查库', async () => {
+    const { ctx } = await setupEnv({ disableVec: true, pluginConfig: { injectMode: 'auto_slot' } });
+    const prepare = async (text: string, quote?: string) => {
+      const event = makeEvent({ chatType: 'private', senderId: 'x', text });
+      if (quote) event.quoted = { text: quote };
+      const decision = { decidedBy: {} };
+      const { tools } = ctx.pipeline.selectTools(event, decision, false);
+      expect(tools.some(tool => tool.name === 'search_knowledge_base')).toBe(true);
+      const req: PipelineRequest = { event, decision, tools, contextSlots: { [extKb.name]: '上一次的内容' }, history: [] };
+      await Promise.all(ctx.events.dispatch('parallel', ['bot/prepare-context', req]).map(fn => fn(req)));
+      return req.contextSlots[extKb.name];
+    };
+    for (const text of ['帮我写一份文档', '帮我检查文档格式', '我们定个规则吧', '不用查资料，直接润色', '帮我设计一个知识库', '知识库里的配色很好看']) {
+      expect(await prepare(text)).toBeUndefined();
+    }
+    expect(await prepare('改成口语', '查一下知识库的发布规则')).toBeUndefined();
+    for (const text of ['查资料，周五能发版吗', '帮我查一下手册', '知识库里有没有发版规则？', '知识库 发版']) {
+      expect(await prepare(text)).toContain('没有可引用依据');
+    }
+  });
+
+  it('同回合复用查询计算而非命中正文，换会话、修订和撤权均重新验权', async () => {
+    const { ctx, routes, embedCalls, storage } = await setupEnv({ pluginConfig: { injectMode: 'auto_slot',
+      rerankBaseUrl: 'https://rank.example.org/rerank', rerankApiKey: 'test' } });
+    const fetch = vi.fn(async () => Response.json({ results: [{ index: 0, relevance_score: 0.9 }, { index: 1, relevance_score: 0.8 }] }));
+    vi.stubGlobal('fetch', fetch);
+    const upload = routes.get('POST /upload')!;
+    const create = routes.get('POST /bases')!;
+    const { id: baseId } = await create({ body: { name: 'A', visibility: 'private', scopeKey: 'qq:private:a' } }, {});
+    const { id: other } = await create({ body: { name: 'B', visibility: 'private', scopeKey: 'qq:private:b' } }, {});
+    const { docId } = await upload({ body: { baseId, title: 'A 私文', content: '部署规则 1' } }, {});
+    await upload({ body: { baseId, title: 'A 补充', content: '部署规则 2' } }, {});
+    await upload({ body: { baseId: other, title: 'B 私文', content: '部署规则 1' } }, {});
+    embedCalls.length = 0;
+    const event = makeEvent({ chatType: 'private', senderId: 'a', text: '部署规则' });
+    const req: PipelineRequest = { event, decision: { decidedBy: {} }, contextSlots: {}, tools: [], history: [] };
+    await Promise.all(ctx.events.dispatch('parallel', ['bot/prepare-context', req]).map(fn => fn(req)));
+    expect(req.contextSlots[extKb.name]).toContain('A 私文');
+    const run = async (actor = event) => String(await ctx.pipeline.invokeTool('search_knowledge_base', { query: `  ${actor.text} ` }, actor));
+    for (let i = 0; i < 2; i++) expect(await run()).toContain('A 私文');
+    expect(fetch).toHaveBeenCalledOnce();
+    if (storage.vecAvailable) expect(embedCalls.filter(call => call.kind === 'query')).toHaveLength(1);
+    const second = await run(makeEvent({ chatType: 'private', senderId: 'b', text: event.text }));
+    expect(second).toContain('B 私文');
+    expect(second).not.toContain('A 私文');
+    if (storage.vecAvailable) expect(embedCalls.filter(call => call.kind === 'query')).toHaveLength(2);
+    await upload({ body: { baseId, docId, expectedRevision: 1, title: '修订版', content: '部署规则 1' } }, {});
+    expect(await run()).toContain('修订版');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    storage.db.prepare('UPDATE kb_bases SET bot_id=? WHERE id=?').run('telegram', baseId);
+    expect(await run()).toContain('未找到');
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('does not return a result after revocation during remote reranking', async () => {
     const { routes, storage } = await setupEnv({ pluginConfig: { rerankBaseUrl: 'https://rank.example.com/v1/rerank', rerankApiKey: 'test' } });
     const base = await routes.get('POST /bases')!({ body: { name: '缩权测试' } }, {});
@@ -890,6 +996,102 @@ describe('ext-knowledge-base plugin', () => {
     expect(hitRes.hits[0].content).not.toContain('<script>');
     expect(hitRes.hits[0].content).not.toContain('alert("xss")');
     expect(hitRes.hits[0].content).not.toContain('.hide');
+  });
+
+  it('同源先预览后确认，不重抓；只索引变更块，重复内容不改修订时间', async () => {
+    const { routes, storage, embedCalls } = await setupEnv({ pluginConfig: { chunkSize: 16, chunkOverlap: 0 } });
+    const { id: baseId } = await routes.get('POST /bases')!({ body: { name: '手册' } }, {});
+    const url = 'https://docs.example.org/manual?lang=zh';
+    const original = 'Alpha1234567\nBravo1234567\nCharlie12345';
+    const replacement = 'Charlie12345\nDelta1234567\nAlpha1234567';
+    let html = original;
+    const fetch = vi.fn(async () => new Response(html));
+    vi.stubGlobal('fetch', fetch);
+    const link = routes.get('POST /import-url')!;
+    const body = { baseId, url, title: '手册', scopeKey: 'global' };
+    const { docId } = await link({ body: { ...body, url: `${url}#intro` } }, {});
+    const version = { ...body, docId, expectedRevision: 1 };
+    const snapshot = () => storage.db.prepare('SELECT revision,updated_at,source FROM kb_docs WHERE id=?').get(docId);
+    const initial = snapshot();
+    embedCalls.length = 0;
+    await expect(link({ body }, {})).rejects.toThrow(/已有该来源/);
+    await expect(routes.get('POST /upload')!({ body: { baseId, sourceUrl: url, content: '另一份摘录' } }, {})).rejects.toThrow(/已有该来源/);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(await link({ body: { ...version, preview: true } }, {})).toMatchObject({ sameContent: true, preview: true });
+    html = replacement;
+    const preview = await link({ body: { ...version, preview: true } }, {});
+    expect(preview).toMatchObject({ url, sameContent: false, content: replacement });
+    expect(snapshot()).toEqual(initial);
+    expect(embedCalls).toHaveLength(0);
+    html = '预览后的新内容，不应替换已经确认的正文';
+    const commit = () => routes.get('POST /upload')!({ body: { ...version, sourceUrl: preview.url, content: preview.content, format: 'txt' } }, {});
+    expect(await commit()).toMatchObject({ docId, revision: 2, reusedCount: 2, removedCount: 1 });
+    await expect(commit()).rejects.toThrow(/已变更/);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    if (storage.vecAvailable) expect(embedCalls.flatMap(call => call.texts)).toEqual(['Delta1234567']);
+    const after = snapshot();
+    expect(after).toMatchObject({ revision: 2, source: url, updated_at: expect.any(Number) });
+    html = replacement;
+    expect(await link({ body: { ...version, expectedRevision: 2 } }, {})).toMatchObject({ docId, revision: 2, reusedCount: 3 });
+    expect(snapshot()).toEqual(after);
+  });
+
+  it('只有标题、脚本或隐藏模板的网页不能预览或覆盖旧正文，正常页面继续沿用原哈希', async () => {
+    const { routes, storage, embedCalls } = await setupEnv({ disableVec: true });
+    const { id: baseId } = await routes.get('POST /bases')!({ body: { name: '手册' } }, {});
+    const url = 'https://docs.example.org/manual';
+    const original = '<html><head><title>手册</title></head><body><p>端口是 9090</p></body></html>';
+    let html = original;
+    vi.stubGlobal('fetch', async () => new Response(html));
+    const link = routes.get('POST /import-url')!;
+    const { docId } = await link({ body: { baseId, url } }, {});
+    const version = { baseId, url, docId, expectedRevision: 1 };
+    const snapshot = () => storage.db.prepare(`SELECT d.content_hash,d.revision,d.updated_at,c.id,c.content
+      FROM kb_docs d JOIN kb_chunks c ON c.doc_id=d.id WHERE d.id=? ORDER BY c.id`).all(docId);
+    const before = snapshot();
+    expect(before).toMatchObject([{ revision: 1, content: extKb.stripHtml(original) }]);
+    for (html of ['<head><title>手册</title></head><body><script>start()</script></body>',
+      '<TITLE>手册</TITLE><div id="app">&nbsp;</div>', '<head><title>手册</title></head><body><template>加载</template><!--app--></body>']) {
+      await expect(link({ body: { ...version, preview: true } }, {})).rejects.toThrow(/没有可入库的正文/);
+      await expect(link({ body: version }, {})).rejects.toThrow(/没有可入库的正文/);
+      expect(snapshot()).toEqual(before);
+    }
+    html = original;
+    expect(await link({ body: { ...version, preview: true } }, {})).toMatchObject({ sameContent: true });
+    expect(await link({ body: version }, {})).toMatchObject({ revision: 1, removedCount: 0 });
+    expect(snapshot()).toEqual(before);
+    expect(embedCalls).toHaveLength(0);
+  });
+
+  it('换库、换源、过期版本先于网络拒绝；重定向、部分响应和抓取中换版不能覆盖原文', async () => {
+    const { routes, storage } = await setupEnv({ disableVec: true });
+    const scopeKey = 'qq:private:alice';
+    const { id: baseId } = await routes.get('POST /bases')!({ body: { name: '私有', visibility: 'private', scopeKey } }, {});
+    const { id: other } = await routes.get('POST /bases')!({ body: { name: '其他' } }, {});
+    const url = 'https://docs.example.org/manual';
+    const upload = routes.get('POST /upload')!;
+    const { docId } = await upload({ body: { baseId, sourceUrl: url, content: '原文' } }, {});
+    const body = { baseId, docId, scopeKey, url, expectedRevision: 1 };
+    const link = (patch: Record<string, unknown> = {}) => routes.get('POST /import-url')!({ body: { ...body, ...patch } }, {});
+    const fetch = vi.fn(async () => new Response('不应到达'));
+    vi.stubGlobal('fetch', fetch);
+    for (const patch of [{ baseId: other }, { scopeKey: 'qq:private:bob' }, { expectedRevision: 2 }, { expectedRevision: undefined },
+      { url: `${url}?x` }, { docId: [docId] }, { expectedRevision: true }, { baseId: [baseId] }]) {
+      await expect(link(patch)).rejects.toThrow();
+    }
+    await expect(routes.get('POST /import-url')!({ query: { scopeKey }, body: { ...body, scopeKey: 'qq:private:bob' } }, {})).rejects.toThrow(/作用域/);
+    expect(fetch).not.toHaveBeenCalled();
+    fetch.mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: '/other' } }));
+    await expect(link()).rejects.toThrow(/来源/);
+    expect(fetch).toHaveBeenCalledOnce();
+    fetch.mockResolvedValueOnce(new Response('部分', { status: 206 }));
+    await expect(link()).rejects.toThrow(/不完整/);
+    fetch.mockImplementationOnce(async () => {
+      await upload({ body: { ...body, sourceUrl: url, content: '另一位编辑已写入' } }, {});
+      return new Response('旧预览');
+    });
+    await expect(link({ preview: true })).rejects.toThrow(/已变更/);
+    expect(storage.db.prepare('SELECT content FROM kb_chunks WHERE doc_id=?').all(docId)).toEqual([{ content: '另一位编辑已写入' }]);
   });
 
   it('degrades smoothly to pure FTS5 when vecAvailable is false, embed fails, or embedding dimension changes', async () => {

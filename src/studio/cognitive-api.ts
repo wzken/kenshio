@@ -458,6 +458,7 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
     const mediaSha256 = visibleMediaImage(db, privacy, viewer, self, row.media_sha256);
     delete meta.inboundMediaShas;
     delete meta.relatedMediaShas;
+    delete meta.rejectedMediaShas;
     const atom = {
       id: String(row.id), kind: row.kind, scopeKey: row.scope_key, visibility: row.visibility,
       ...graphClaimMetadata(row),

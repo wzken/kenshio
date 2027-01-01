@@ -132,8 +132,12 @@ describe('长期记忆与基础会话', () => {
     await ctx.plugin(learn, { __dataDir: dataDir });
     await ctx.plugin(evolve, { __dataDir: dataDir });
     const active = () => ctx.pipeline.listTools().filter(t => ['persona_learn', 'persona_evolve_propose'].includes(t.name));
-    const observe = (messageId: string) => ctx.emit('turn/observed', { scopeKey: 'qq:group:100',
-      event: groupEvent({ groupId: '100', messageId, text: `今天大家想去看什么电影呀${messageId}` }) });
+    const observe = (messageId: string) => {
+      const event = groupEvent({ groupId: '100', messageId, text: `今天大家想去看什么电影呀${messageId}` });
+      ctx.cognitive.appendUtterance({ id: messageId, scopeKey: 'qq:group:100', visibility: 'group_shared', adapterId: event.platform,
+        messageId, authorId: event.senderId, content: event.text, meta: { impulseId: messageId, observed: true, origin: 'inbound' } });
+      ctx.emit('turn/observed', { scopeKey: 'qq:group:100', event });
+    };
     expect(active()).toHaveLength(2);
     observe('before');
     const [owner] = ctx.registry.get(memorySystem)!.fibers;
@@ -149,7 +153,7 @@ describe('长期记忆与基础会话', () => {
     observe('restored');
     await restored.dispose();
     expect(JSON.parse(fs.readFileSync(path.join(dataDir, 'plugin-data/ext-persona-learn/samples.json'), 'utf8')).samples)
-      .toMatchObject([{ text: expect.stringContaining('before') }, { text: expect.stringContaining('restored') }]);
+      .toMatchObject([{ atomId: 'before' }, { atomId: 'restored' }]);
   });
 
   it('召回中卸载取消嵌入，在途回合仍正常投递且不携带失效工具或旧核心块', async () => {

@@ -10,9 +10,9 @@ import type {
 } from '../contracts.ts';
 import type { TurnRunner } from './turn-runner.ts';
 import { noteGroupArrival } from './social-arrival.ts';
-import { scopeKeyOf } from './scope.ts';
+import { networkOfPlatform, scopeKeyOf } from './scope.ts';
 import { parseScopeKey } from '../ledger/scope-key.ts';
-import type { IngressResult, TurnIngress } from './contracts.ts';
+import type { IngressResult, SourceInvalidation, TurnIngress } from './contracts.ts';
 import {
   replaceOutboundContent,
   replacementForBlockedOutbound,
@@ -49,6 +49,34 @@ interface PendingIngress {
   signal?: AbortSignal;
   onTurnStart?: () => void;
   receipt?: IngressResult;
+  interrupt?: AbortController;
+  handedOff?: boolean;
+}
+
+const sourcePlatform = /^(?:onebot|telegram)(?:-[a-z][a-z0-9_]{0,23})?$/u;
+
+// 只认适配器提供的原始地址，不从正文、引用、raw 或 Actor 的用户分区推测来源。
+function sourceKey({ platform, scopeKey, senderId, messageId, threadId }: Omit<SourceInvalidation, 'kind'>): string | undefined {
+  const scope = parseScopeKey(scopeKey);
+  if (!scope || typeof platform !== 'string' || !sourcePlatform.test(platform) || networkOfPlatform(platform) !== scope.network
+    || scope.targetId === 'unknown' || scope.targetId.includes(':') || typeof senderId !== 'string' || !senderId.trim()
+    || typeof messageId !== 'string' || !messageId.trim() || (scope.chatType === 'private' && senderId !== scope.targetId)
+    || (threadId !== undefined && (typeof threadId !== 'string' || !threadId.trim()
+      || (scope.chatType === 'private' && (!platform.startsWith('telegram') || !/^[1-9]\d*$/.test(threadId)
+        || !Number.isSafeInteger(Number(threadId))))))) return;
+  return JSON.stringify([platform, scopeKey, senderId, messageId, threadId]);
+}
+
+function originalSource(event: UnifiedMessageEvent): string | undefined {
+  const { platform, chatType, senderId, messageId, threadId } = event;
+  if (event.synthetic || event.humanInput || event.callerId || event.onScheduledContext || senderId === event.botUid
+    || (chatType === 'private' && event.groupId !== undefined)
+    || !messageId || !sourcePlatform.test(platform)) return;
+  const target = chatType === 'group' ? event.groupId : senderId;
+  const scopeKey = scopeKeyOf(event);
+  if (!target || scopeKey !== `${networkOfPlatform(platform)}:${chatType}:${target}`
+    || (event.sessionId !== `${chatType}:${target}` && event.sessionId !== scopeKey)) return;
+  return sourceKey({ platform, scopeKey, senderId, messageId, threadId });
 }
 
 const DEFAULT_MAX_MEDIA = 4;
@@ -159,7 +187,9 @@ function eventFromInbound(inbound: InboundMessage, platform: PlatformManager): U
     senderId: inbound.senderId,
     senderName: inbound.senderName ?? inbound.senderId,
     ...(inbound.senderRole ? { senderRole: inbound.senderRole } : {}),
-    isAtBot: true,
+    // InboundMessage 没有真人或定向提及证明，不能据此授权群控、上下文操作等。
+    synthetic: true,
+    isAtBot: false,
     isReplyToBot: false,
     text: inbound.text,
     ...(inbound.replyToId ? { replyToId: inbound.replyToId } : {}),
@@ -181,6 +211,8 @@ export function createIngress(options: IngressOptions): Ingress {
     options.log?.warn(message, error) ?? console.warn(`[ingress] ${message}`, error ?? '');
   /** ingest 在返回前会同步调用 deliver，用它把"原始事件"带给状态图（保留 isAtBot/onProgress）。 */
   const inflight = new Map<string, PendingIngress>();
+  // 平台去重键没有作者和话题；控制面开始之前另按完整来源登记，直至 submit 退出。
+  const sources = new Map<string, PendingIngress>();
   const keyOf = ({ adapterId, chatType, targetId, messageId }: Pick<InboundMessage, 'adapterId' | 'chatType' | 'targetId' | 'messageId'>): string =>
     JSON.stringify([adapterId, chatType, targetId, messageId]);
 
@@ -228,57 +260,80 @@ export function createIngress(options: IngressOptions): Ingress {
   }
 
   return {
+    invalidateSource(source) {
+      const key = sourceKey(source);
+      if (!key || source.kind !== (source.platform.startsWith('telegram') ? 'edit' : 'recall')) return false;
+      const pending = sources.get(key);
+      if (!pending || pending.handedOff) return runner.invalidateSource?.(source) ?? false;
+      pending.interrupt?.abort();
+      return true;
+    },
     async submit(event, signal, submitOptions): Promise<IngressResult> {
       signal?.throwIfAborted();
-      noteGroupArrival(platform, event, (event.raw as { time?: unknown } | undefined)?.time);
-      guardEventReply(event);
-      // 0) 入站净化：必须在落账/工作记忆/模型上下文之前完成，否则清洗只作用于副本，
-      //    atoms、近期现场窗与当前刺激仍会带出伪造标记（ext-qq-sense 的反欺骗边界）。
-      ctx.emit('bot/inbound-sanitize', event);
-      // 1) 控制面：斜杠 / SafetyGate 命中即消费，绝不写 atoms。
-      const handled = await pipeline.handleControl(event, signal);
-      signal?.throwIfAborted();
-      if (handled) return { kind: 'handled' };
-      if (submitOptions?.controlOnly) return { kind: 'rejected', reason: 'unhandled-control' };
-
-      const messageId = event.messageId ?? `syn-${randomUUID().slice(0, 12)}`;
-      const scope = parseScopeKey(scopeKeyOf(event));
-      if (!scope || scope.chatType !== event.chatType) return { kind: 'rejected', reason: 'invalid-endpoint' };
-      const targetId = scope.targetId;
-      const base = {
-        adapterId: event.platform,
-        chatType: event.chatType,
-        targetId,
-        messageId,
-        senderId: event.senderId,
-        ...(event.senderName ? { senderName: event.senderName } : {}),
-        ...(event.senderRole ? { senderRole: event.senderRole } : {}),
-        text: event.text,
-        ...(event.replyToId ? { replyToId: event.replyToId } : {}),
-        ...(event.forwardIds?.length ? { forwardIds: [...event.forwardIds] } : {}),
-        ...(event.raw !== undefined ? { raw: event.raw } : {}),
-      };
-      const media = mediaFromEvent(event, maxMedia);
-      const key = keyOf(base);
-      if (inflight.has(key)) return { kind: 'rejected', reason: 'duplicate' };
-      const pending: PendingIngress = { event, signal, onTurnStart: submitOptions?.onTurnStart };
-      inflight.set(key, pending);
+      const source = originalSource(event);
+      if (source && sources.has(source)) return { kind: 'rejected', reason: 'duplicate' };
+      const interrupt = source ? new AbortController() : undefined;
+      const pending: PendingIngress = { event, signal, onTurnStart: submitOptions?.onTurnStart, interrupt };
+      if (source) sources.set(source, pending);
+      let key: string | undefined;
       try {
+        noteGroupArrival(platform, event, (event.raw as { time?: unknown } | undefined)?.time);
+        guardEventReply(event);
+        // 0) 入站净化：必须在落账/工作记忆/模型上下文之前完成，否则清洗只作用于副本，
+        //    atoms、近期现场窗与当前刺激仍会带出伪造标记（ext-qq-sense 的反欺骗边界）。
+        ctx.emit('bot/inbound-sanitize', event);
+        // 1) 控制面：斜杠 / SafetyGate 命中即消费，绝不写 atoms。
+        const local = interrupt?.signal;
+        const controlSignal = local && signal ? AbortSignal.any([local, signal]) : local ?? signal;
+        controlSignal?.throwIfAborted();
+        const handled = await pipeline.handleControl(event, controlSignal);
+        controlSignal?.throwIfAborted();
+        if (handled) return { kind: 'handled' };
+        if (submitOptions?.controlOnly) return { kind: 'rejected', reason: 'unhandled-control' };
+
+        const messageId = event.messageId ?? `syn-${randomUUID().slice(0, 12)}`;
+        const scope = parseScopeKey(scopeKeyOf(event));
+        if (!scope || scope.chatType !== event.chatType) return { kind: 'rejected', reason: 'invalid-endpoint' };
+        const targetId = scope.targetId;
+        const base = {
+          adapterId: event.platform,
+          chatType: event.chatType,
+          targetId,
+          messageId,
+          senderId: event.senderId,
+          ...(event.senderName ? { senderName: event.senderName } : {}),
+          ...(event.senderRole ? { senderRole: event.senderRole } : {}),
+          text: event.text,
+          ...(event.replyToId ? { replyToId: event.replyToId } : {}),
+          ...(event.forwardIds?.length ? { forwardIds: [...event.forwardIds] } : {}),
+          ...(event.raw !== undefined ? { raw: event.raw } : {}),
+        };
+        const media = mediaFromEvent(event, maxMedia);
+        key = keyOf(base);
+        if (inflight.has(key)) return { kind: 'rejected', reason: 'duplicate' };
+        inflight.set(key, pending);
         const outcome = await platform.ingest({ ...base, media });
+        if (!pending.handedOff) controlSignal?.throwIfAborted();
         if (!outcome.accepted) {
           const reason = outcome.reason ?? 'unknown';
           warn(`入站被拒：${reason}（session=${event.sessionId}）`);
           return { kind: 'rejected', reason };
         }
         return pending.receipt ?? { kind: 'rejected', reason: 'turn-not-submitted' };
+      } catch (err) {
+        if (interrupt?.signal.aborted && err === interrupt.signal.reason) return { kind: 'rejected', reason: 'source-invalidated' };
+        throw err;
       } finally {
-        inflight.delete(key);
+        if (key && inflight.get(key) === pending) inflight.delete(key);
+        if (source) sources.delete(source);
       }
     },
 
     async deliver(inbound: InboundMessage): Promise<void> {
       const key = keyOf(inbound);
       const pending = inflight.get(key);
+      if (pending && (pending.handedOff || pending.interrupt?.signal.aborted || pending.signal?.aborted)) return;
+      if (pending?.interrupt && (inbound.senderId !== pending.event.senderId || inbound.scopeKey !== scopeKeyOf(pending.event))) return;
       const event = pending?.event ?? eventFromInbound(inbound, platform);
       try {
         if (!pending) {
@@ -287,8 +342,10 @@ export function createIngress(options: IngressOptions): Ingress {
           if (await pipeline.handleControl(event)) return;
         }
         const args: [UnifiedMessageEvent, InboundMessage, AbortSignal?, (() => void)?] = [event, inbound];
+        // 本地信号不能交给 runner：无上游 signal 的普通消息仍应走 steer 判断。
         if (pending?.signal || pending?.onTurnStart) args.push(pending.signal);
         if (pending?.onTurnStart) args.push(pending.onTurnStart);
+        if (pending) pending.handedOff = true;
         const result = await runner.submit(...args);
         if (pending) pending.receipt = { kind: 'turn', result };
       } catch (err) {

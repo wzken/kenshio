@@ -73,6 +73,21 @@ function setup() {
   return { db, actor, before, deliver, scheduler, planner, consent, pause, samples, generateReply, schedule, options, cognitive, now, say, resume, state };
 }
 
+it.each(['planning', 'actor'])('defers rather than consumes a due follow-up when a meeting is active at %s', async stage => {
+  const { db, scheduler, before, deliver, generateReply, state } = setup();
+  const id = scheduler.scheduleFollowup({ scopeKey, visibility: 'private', reason: '已约定的提醒', dueAt });
+  const meeting = () => seedAtom(db, { id: 'meeting', scopeKey, visibility: 'private', content: '我正在开会',
+    authorId: '1024', adapterId: 'onebot', messageId: 'sent', createdAt: at - 120_000,
+    meta: { origin: 'inbound', impulseId: 'meeting', intentPersona: 'kenshio' } });
+  if (stage === 'planning') meeting();
+  else before.mockImplementationOnce(meeting);
+  await scheduler.tick();
+  expect(before).toHaveBeenCalledTimes(stage === 'planning' ? 0 : 1);
+  expect(generateReply).not.toHaveBeenCalled();
+  expect(deliver).not.toHaveBeenCalled();
+  expect(state(id)).toMatchObject({ status: 'pending' });
+});
+
 it('requires personal consent for the exact schedule and revokes it even after planning', async () => {
   const { db, schedule, planner, scheduler, consent, before, deliver } = setup();
   schedule();

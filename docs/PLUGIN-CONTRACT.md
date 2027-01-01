@@ -47,6 +47,8 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 | AuthService | isAdmin | isAdmin(event: Pick<UnifiedMessageEvent, 'platform' \| 'senderId'>): boolean; |
 | GovernanceService | getRule | getRule(sessionId: string, chatType: ChatType): GovernanceRule \| undefined; |
 | GovernanceService | permitsGroupInteraction | permitsGroupInteraction?(event: UnifiedMessageEvent): boolean; |
+| GovernanceService | permitsPrivateInteraction | permitsPrivateInteraction?(sessionId: string, senderId: string, platform: string): boolean; |
+| GovernanceService | permitsPendingAction | permitsPendingAction?(event: UnifiedMessageEvent, plugin: string): boolean; |
 | GovernanceService | listRules | listRules(): GovernanceRule[]; |
 | GovernanceService | upsertRule | upsertRule(input: Record<string, unknown>): GovernanceRule; |
 | GovernanceService | deleteRule | deleteRule(id: string): boolean; |
@@ -140,6 +142,8 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 | 事件 | 签名 |
 | :--- | :--- |
 | internal/plugin | 'internal/plugin'(instance: PluginScope): void; |
+| platform/delivery-gate | 'platform/delivery-gate'(adapterId: string): DeliveryGate \| undefined; |
+| platform/delivery-ready | 'platform/delivery-ready'(adapterId: string): void; |
 | bot/inbound-sanitize | 'bot/inbound-sanitize'(event: UnifiedMessageEvent): void; |
 | bot/message-observe | 'bot/message-observe'(event: UnifiedMessageEvent): void; |
 | bot/platform-event | 'bot/platform-event'(event: PlatformNoticeEvent): void \| Promise<void>; |
@@ -151,12 +155,12 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 | bot/trace | 'bot/trace'(trace: TraceRecord): void; |
 | qq/sense-control | 'qq/sense-control'(request: { op: 'snapshot' \| 'configure' \| 'clear'; config?: Record<string, unknown>; reply(state: Record<string, unknown>): void; }): void; |
 | qq/actions-control | 'qq/actions-control'(request: { op: 'snapshot' \| 'audit' \| 'decide'; action?: string; groupId?: string; id?: string; approve?: boolean; /** * 裁决来源（v2.1.10）：由**已 |
-| persona/learn-control | 'persona/learn-control'(request: { op: 'summary' \| 'learn' \| 'propose' \| 'clear-samples' \| 'delete-feature'; scopeKey?: string; featureId?: string; personaId?: |
+| persona/learn-control | 'persona/learn-control'(request: { op: 'summary' \| 'learn' \| 'propose' \| 'clear-samples' \| 'delete-feature' \| 'verify'; scopeKey?: string; featureId?: string; p |
 | persona/evolution-submit | 'persona/evolution-submit'(request: { input: Record<string, unknown>; reply(result: string): void; }): void; |
 | bot/session-reset | 'bot/session-reset'(sessionId: string): void; |
 | bot/before-shutdown | 'bot/before-shutdown'(): Promise<void>; |
 | llm/usage | 'llm/usage'(usage: LlmUsage): void; |
-| llm/attempt | 'llm/attempt'(attempt: { modelUid: string; sessionId?: string; callerId?: string; botId?: string; success: boolean; latencyMs: number; ttftMs?: number }): void; |
+| llm/attempt | 'llm/attempt'(attempt: { modelUid: string; sessionId?: string; callerId?: string; botId?: string; success: boolean; latencyMs: number; ttftMs?: number; code?: s |
 | plugin/reloaded | 'plugin/reloaded'(file: string): void; |
 | log/entry | 'log/entry'(entry: { level: LogLevel; plugin: string; message: string; ts: number }): void; |
 | approval/asked | 'approval/asked'(request: ApprovalRequest & { requestId: string }): void; |
@@ -265,7 +269,7 @@ ctx.pipeline.registerTool({
 | AtomRecord | interface | export interface AtomRecord { /** 全局单调递增序号（SQLite AUTOINCREMENT），同时是 FTS/vec 的 rowid。 */ seq: number; id: string; kind: AtomKind; scopeKey: ScopeKey; visibility |
 | ChatFinishReason | type | export type ChatFinishReason = \| 'stop' \| 'length' \| 'tool_calls' \| 'content_filter' \| 'unknown'; |
 | ChatMessage | interface | export interface ChatMessage { role: 'system' \| 'user' \| 'assistant' \| 'tool'; content: string \| ContentPart[]; toolCallId?: string; toolCalls?: ToolCall[]; /** |
-| ChatRequest | interface | export interface ChatRequest { /** Actual transport adapter, when known. Never inferred from a chat id. */ botId?: string; /** Defaults to interactive. Backgrou |
+| ChatRequest | interface | export interface ChatRequest { /** Host-only counter shared across attempts; never serialized to a provider. */ attemptBudget?: { take(): void }; /** Actual tra |
 | ChatResult | interface | export interface ChatResult { text: string; reasoning?: string; toolCalls?: ToolCall[]; /** 各协议归一化后的停止原因；`length` 时 toolCalls 已被驱动剥离。 */ finishReason?: ChatFini |
 | ChatType | type | export type ChatType = 'group' \| 'private'; |
 | ClaimInput | interface | export interface ClaimInput { id?: string; scopeKey: ScopeKey; visibility: Visibility; personaId?: string; content: string; /** 更替匹配的实体键（如 `user:u1:favorite-dri |
@@ -305,7 +309,7 @@ ctx.pipeline.registerTool({
 | JsonSchema | type | export type JsonSchema = Record<string, unknown>; |
 | JudgeAnswer | type | export type JudgeAnswer = \| { kind: 'choice'; choice: string; confidence: number; probabilities?: Record<string, number> } \| { kind: 'boolean'; probability: num |
 | JudgeQuestion | type | export type JudgeQuestion = \| { kind: 'choice'; instruction: string; criteria: Record<string, string> } \| { kind: 'boolean'; instruction: string } \| { kind: 'sc |
-| JudgeRequest | interface | export interface JudgeRequest { priority?: LlmPriority; questions: Record<string, JudgeQuestion>; state: unknown; model?: ModelSlotValue; signal?: AbortSignal; |
+| JudgeRequest | interface | export interface JudgeRequest { attemptBudget?: ChatRequest['attemptBudget']; priority?: LlmPriority; questions: Record<string, JudgeQuestion>; state: unknown; |
 | LedgerScopeHealth | interface | export interface LedgerScopeHealth extends LedgerScopeOverview { generatedAt: number; kinds: readonly LedgerKindStat[]; pendingVectors: number; members: number; |
 | LedgerScopeOverview | interface | export interface LedgerScopeOverview { scopeKey: ScopeKey; activeClaims: number; totalAtoms: number; activeAtoms: number; coreBlocks: number; vectorizedAtoms: n |
 | LinkInput | interface | export interface LinkInput { srcId: string; dstId: string; relation: LinkRelation; scopeKey: ScopeKey; visibility: Visibility; weight?: number; evidence?: strin |
@@ -369,8 +373,9 @@ ctx.pipeline.registerTool({
 | SenderRole | type | export type SenderRole = 'owner' \| 'admin' \| 'member'; |
 | SupersedeInput | interface | export interface SupersedeInput { scopeKey: ScopeKey; visibility: Visibility; personaId?: string; content: string; subjectKey: string; anchors?: readonly string |
 | SupersedeResult | interface | export interface SupersedeResult { claim: AtomRecord; superseded: readonly AtomRecord[]; edges: readonly LinkRecord[]; } |
+| ToolActionResult | interface | export interface ToolActionResult { status: 'confirmed' \| 'rejected' \| 'unknown'; summary: string; resourceId?: string; nextRunAt?: number; } |
 | ToolCall | interface | export interface ToolCall { id: string; name: string; args: unknown; /** * 驱动解析工具参数失败时的原因。 * 存在该字段时 reason-loop 绝不执行该调用，只回传结构化纠错提示。 */ parseError?: string; } |
-| ToolCallContext | interface | export interface ToolCallContext { event?: UnifiedMessageEvent; signal: AbortSignal; } |
+| ToolCallContext | interface | export interface ToolCallContext { event?: UnifiedMessageEvent; signal: AbortSignal; reportAction?(result: ToolActionResult): void; /** Recheck the live executi |
 | ToolCompletion | interface | export interface ToolCompletion { toolName: string; outcome: 'success' \| 'error' \| 'timeout' \| 'denied' \| 'cancelled'; durationMs: number; finishedAt: number; } |
 | ToolDecision | type | export type ToolDecision = \| { kind: 'allow' } \| { kind: 'deny'; reason: string } \| { kind: 'ask'; reason?: string }; |
 | ToolExecution | interface | export interface ToolExecution { readonly toolName: string; readonly plugin: string; readonly args: unknown; readonly event?: UnifiedMessageEvent; /** `/stop`、A |
@@ -378,7 +383,7 @@ ctx.pipeline.registerTool({
 | ToolPolicy | type | export type ToolPolicy = Partial< Pick<ToolSpec, 'scope' \| 'adminOnly' \| 'triggers' \| 'resident' \| 'timeoutMs'> > & { enabled?: boolean; slashAlias?: string; }; |
 | ToolResultDecision | type | export type ToolResultDecision = \| { kind: 'accept' } \| { kind: 'block'; feedback: string }; |
 | ToolSchema | interface | export interface ToolSchema { name: string; description: string; parameters: JsonSchema; } |
-| ToolSpec | interface | export interface ToolSpec<A = Record<string, unknown>> extends ToolSchema { slashCommand?: string; /** Human input through handleControl only. Tool policies can |
+| ToolSpec | interface | export interface ToolSpec<A = Record<string, unknown>> extends ToolSchema { /** Optional write intent. Not a grant and not part of the tool schema sent to a mod |
 | TraceRecord | interface | export interface TraceRecord { sessionId: string; stages: { name: string; ms: number; note?: string }[]; droppedTools: number; usage?: LlmUsage; } |
 | TurnCompleted | interface | export interface TurnCompleted { event: UnifiedMessageEvent; scopeKey: ScopeKey; /** `committed` 才会被治理/统计计入；blocked/failed 仅用于清理在途状态。 */ outcome: 'committed' \| |
 | TurnMeta | interface | export interface TurnMeta { usage?: LlmUsage; timings: { compileMs: number; reasonMs: number; totalMs: number; }; } |

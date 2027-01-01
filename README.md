@@ -66,7 +66,11 @@ npm start
 2. 打开「模型提供商」，新增提供商，点「保存并探测」→ 勾选聊天模型 →「加入所选」→「设为主聊天模型」。[模型配置示例](docs/guide/providers.md)
 3. 打开「聊天」，新建私聊并发送一句话。外部模型可能收费。接入其他平台是可选步骤：[QQ · OneBot v11](docs/guide/platform-qq.md) · [Telegram](docs/guide/platform-telegram.md)。
 
+发送后断线？留在原页，等网页核对接收状态。仍无法确认时点「核对并重试」，不要另发一遍。「已收到」只说明消息已保存，任务结果还要看回复或操作回执。[网页聊天与文件续改](docs/guide/webui.md#网页聊天与文件续改)
+
 **网页试聊默认不写入长期记忆。** 想试用学习功能，请开启「插件 → 网页聊天 → 配置 → 允许写入记忆」，并确认[记忆模式](docs/guide/webui.md#记忆与媒体)为「读写与学习」。后台会筛选值得保留的内容，不会把每句话都整理成事实。
+
+接入 QQ 或 Telegram 后，临时想让栞汐少说一点，可以直接在私聊说「这次简单说」。想换话题就单独发 `/新话题`，不必改后台配置，也不会删除记录。[在聊天里调整](docs/guide/webui.md#在聊天里调整)
 
 ## 在控制台里能做什么？
 
@@ -75,7 +79,7 @@ npm start
 | 查一条记忆的来源，或暂停学习 | [记忆与媒体](docs/changes/memory-workspace.md)里查看清单、星图和证据。可切换读写与学习、仅读取或仅会话历史；保存后重启生效。 |
 | 不同任务用不同模型 | 给对话、视觉、语音转写、记忆整理、意图判断、代码分析分别选择[主备模型](docs/guide/providers.md)。文本和视觉向量在向量引擎中单独配置。 |
 | 看清一轮对话用了多少上下文 | 在「工作记忆」检查固定前缀、近期对话、召回内容和本轮输入，再到[统计与追踪](docs/subsystems/observability-usage.md)核对 token 用量、缓存命中率和执行耗时。 |
-| 处理资料、生成文件 | 让助手查知识库、运行沙箱工具或[委派子代理](docs/subsystems/subagents.md)。在[会话工作区](docs/changes/workspace-access.md)下载聊天已交付的文件；浏览完整目录需要另行授权。 |
+| 处理资料、生成文件 | 按已启用的工具和权限查[知识库](docs/changes/knowledge-continuity.md)、运行沙箱工具或[委派子代理](docs/subsystems/subagents.md)。网页聊天可按[交付版本](docs/changes/workspace-access.md)取回文件，浏览完整目录需要另行授权。 |
 | 管理机器人和控制台 | 按账号配置管理员，查看 [QQ 能力检测](docs/changes/qq-detection.md)，或在「系统设置 → 外观与主题」选择[八套明暗主题](docs/assets/themes.png)。 |
 
 | [运行总览](docs/assets/overview.png) | [记忆星图](docs/assets/space-lens.png) |

@@ -39,13 +39,19 @@ it('authorizes a waiting WebChat turn through the authenticated route in the sam
     });
     expect(login.status).toBe(200);
     const { token } = await login.json() as { token: string };
-    const send = (text: string, authenticated = true) => fetch(`${origin}/api/ext/ext-webchat/send`, {
+    const send = (text: string, authenticated = true, requestId?: string) => fetch(`${origin}/api/ext/ext-webchat/send`, {
       method: 'POST',
       headers: { Origin: origin, 'Content-Type': 'application/json', ...(authenticated ? { 'X-Kenshio-Token': token } : {}) },
-      body: JSON.stringify({ sessionId, text, senderId: admin.uid }),
+      body: JSON.stringify({ sessionId, text, senderId: admin.uid, requestId }),
     });
-    const first = send('执行需要审批的网页操作');
+    const first = send('执行需要审批的网页操作', true, 'pending-approval');
     await vi.waitFor(() => expect(h.ctx.approval.listPending()).toHaveLength(1));
+    const lookup = `${origin}/api/ext/ext-webchat/sessions/${encodeURIComponent(sessionId)}/requests/pending-approval`;
+    expect((await fetch(lookup)).status).toBe(401);
+    const receipt = await fetch(lookup, { headers: { 'X-Kenshio-Token': token } });
+    expect(receipt.headers.get('cache-control')).toContain('no-store');
+    expect(await receipt.json()).toMatchObject({ received: true, message: { requestId: 'pending-approval' } });
+    expect(await (await send('执行需要审批的网页操作', true, 'pending-approval')).json()).toMatchObject({ duplicate: true, received: true, replies: [] });
     const [{ requestId }] = h.ctx.approval.listPending();
     expect((await send(`/approve ${requestId}`, false)).status).toBe(401);
 
@@ -58,10 +64,11 @@ it('authorizes a waiting WebChat turn through the authenticated route in the sam
 
     fs.writeFileSync(adminsPath, JSON.stringify([admin]));
     const reason = 'secret WebChat approval reason';
-    const approved = await send(`/approve ${requestId} ${reason}`);
+    const approved = await send(`/approve ${requestId} ${reason}`, true, 'approve-once');
     const result: unknown = await approved.json();
     expect(result).toMatchObject({ ok: true, message: { text: '/approve' }, replies: [{ text: expect.stringContaining('已批准') }] });
     expect(JSON.stringify(result)).not.toContain(reason);
+    expect(await (await send(`/approve ${requestId} ${reason}`, true, 'approve-once')).json()).toMatchObject({ duplicate: true, received: true, message: { text: '/approve' } });
     expect(await (await first).json()).toMatchObject({ ok: true, replies: [{ text: '收到啦' }] });
     expect(outcome).toBe('allowed-once');
     expect(atomRows(h.db, 'web:private:approval').map((row) => row.content)).toEqual(['执行需要审批的网页操作', '收到啦']);

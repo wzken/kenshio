@@ -33,6 +33,20 @@ interface BackupEntry {
   createdAt: string;
   size: number;
   filesCount: number;
+  state?: 'passed' | 'changed' | 'failed' | 'unchecked';
+  drill?: { checkedAt: string };
+}
+
+interface BackupSummary {
+  automatic: boolean;
+  lastFullAt?: string;
+  attention: string[];
+  coverage: string;
+  media?: { matched: number; missing: number; mismatch: number; unchecked: number; limited: boolean };
+}
+
+function slotHeaders(entry: BackupEntry) {
+  return { 'If-Match': `"${entry.sha256}"` };
 }
 
 interface Diagnostics {
@@ -72,6 +86,8 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
   const [scope, setScope] = React.useState<Scope | ''>('');
   const restoreInputRef = React.useRef<HTMLInputElement | null>(null);
   const [backups, setBackups] = React.useState<BackupEntry[]>([]);
+  const [deleteTarget, setDeleteTarget] = React.useState<BackupEntry | null>(null);
+  const [summary, setSummary] = React.useState<BackupSummary>();
   const [maxKeep, setMaxKeep] = React.useState(0);
   const [redact, setRedact] = React.useState(false);
   const [diagnostics, setDiagnostics] = React.useState<Diagnostics | null>(null);
@@ -88,10 +104,13 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
 
   const loadBackups = React.useCallback(async () => {
     try {
-      const data = await api<{ backups?: BackupEntry[]; maxBackupKeep?: number }>('GET', '/api/ext/ext-maintenance/backups');
+      const data = await api<{ backups?: BackupEntry[]; maxBackupKeep?: number; summary?: BackupSummary }>('GET', '/api/ext/ext-maintenance/backups');
       setBackups(Array.isArray(data.backups) ? data.backups : []);
       setMaxKeep(data.maxBackupKeep ?? 0);
+      setSummary(data.summary);
     } catch (err) {
+      setSummary(undefined);
+      setBackups([]);
       showToast(errorCopy('读取备份列表失败', '请刷新页面后重试', err), 'error');
     }
   }, [showToast]);
@@ -149,11 +168,11 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
     setBusy('backup');
     try {
       await api('POST', '/api/ext/ext-maintenance/backup', { redact });
-      await loadBackups();
-      showToast('备份已创建', 'success');
+      showToast('备份已创建并通过只读演练', 'success');
     } catch (err) {
-      showToast(errorCopy('创建备份失败', '请刷新页面后重试', err), 'error');
+      showToast(errorCopy('创建备份失败', '请查看演练结果并检查存储空间，已有备份不会被失败的新包替换', err), 'error');
     } finally {
+      await loadBackups();
       setBusy('');
     }
   };
@@ -161,12 +180,13 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
   const verifyBackup = async (entry: BackupEntry) => {
     setBusy(`verify:${entry.file}`);
     try {
-      const data = await api<{ ok?: boolean; entries?: number; bytes?: number; error?: string }>('POST', `/api/ext/ext-maintenance/backups/${encodeURIComponent(entry.file)}/verify`, {});
+      const data = await api<{ ok?: boolean; entries?: number; bytes?: number; error?: string }>('POST', `/api/ext/ext-maintenance/backups/${encodeURIComponent(entry.file)}/verify`, {}, slotHeaders(entry));
       if (data.ok === false) throw new Error(data.error || '校验失败');
       showToast(`校验通过：${data.entries ?? 0} 个文件 / ${fmtBytes(data.bytes ?? 0)}`, 'success');
     } catch (err) {
       showToast(errorCopy('备份校验失败', '请刷新页面后重试', err), 'error');
     } finally {
+      await loadBackups();
       setBusy('');
     }
   };
@@ -177,7 +197,12 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
     try {
       const res = incremental ? await fetch('/api/ext/ext-maintenance/backup', {
         method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ baseSha256: entry.sha256 }),
-      }) : await fetch(`/api/ext/ext-maintenance/backups/${encodeURIComponent(entry.file)}`, { headers: authHeaders() });
+      }) : await fetch(`/api/ext/ext-maintenance/backups/${encodeURIComponent(entry.file)}`, { headers: authHeaders(slotHeaders(entry)) });
+      if (res.status === 409) {
+        await loadBackups();
+        showToast('备份已变化或不可用，列表已重新读取，请重新选择。', 'error');
+        return;
+      }
       if (!res.ok || !res.headers.get('Content-Type')?.includes('application/gzip')) throw new Error(`下载失败（HTTP ${res.status}）`);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
@@ -198,12 +223,13 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
   const removeBackup = async (entry: BackupEntry) => {
     setBusy(`del:${entry.file}`);
     try {
-      await api('DELETE', `/api/ext/ext-maintenance/backups/${encodeURIComponent(entry.file)}`);
-      await loadBackups();
+      await api('DELETE', `/api/ext/ext-maintenance/backups/${encodeURIComponent(entry.file)}`, undefined, slotHeaders(entry));
       showToast('备份已删除', 'success');
     } catch (err) {
       showToast(errorCopy('删除备份失败', '请刷新页面后重试', err), 'error');
     } finally {
+      setDeleteTarget(null);
+      await loadBackups();
       setBusy('');
     }
   };
@@ -211,11 +237,12 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
   const precheckSlotRestore = async (entry: BackupEntry) => {
     setBusy(`precheck:${entry.file}`);
     try {
-      const res = await api<RestorePrecheck & { error?: string }>('POST', '/api/maintenance/restore/precheck', { file: entry.file });
+      const res = await api<RestorePrecheck & { error?: string }>('POST', '/api/maintenance/restore/precheck', { file: entry.file }, slotHeaders(entry));
       validatePreview(res);
       setScope('');
       setRestorePreview({ ...res, sourceLabel: entry.file });
     } catch (err) {
+      await loadBackups();
       showToast(errorCopy('恢复预检失败', '请先校验备份完整性后重试', err), 'error');
     } finally {
       setBusy('');
@@ -346,7 +373,7 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="flex items-center gap-1.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100"><DatabaseBackup className="size-4 text-zinc-400" />备份与恢复</h2>
-            <p className="mt-1 text-[12px] text-zinc-500 dark:text-zinc-400">热备包含记忆库、根配置（含机器人）与插件数据，不含媒体和工作区；保留最近 {maxKeep} 份。</p>
+            <p className="mt-1 text-[12px] text-zinc-500 dark:text-zinc-400">{summary && <>{summary.automatic ? '已配置每日自动备份' : '未启用自动备份'} · 最多保留 {maxKeep} 份{summary.lastFullAt && ` · 最近通过演练的全量包：${new Date(summary.lastFullAt).toLocaleString()}`}</>}</p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <input
@@ -367,21 +394,29 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
             <button type="button" onClick={() => void loadBackups()} className="cursor-pointer rounded-lg border border-zinc-200 p-1.5 text-zinc-500 dark:border-zinc-800"><RefreshCw className="size-3.5" /></button>
           </div>
         </div>
-        <p className="mt-3 text-xs leading-5 text-zinc-500">仅显示并轮换当前版本的备份。只可恢复版本完全一致的备份，请明确选择恢复范围。先下载并保存全量包，再选同一行「导出增量」下载相对该基准的变化。增量不占槽位，恢复时请同时选择两个文件。未脱敏包可能包含令牌；脱敏仅处理 JSON，恢复时只能选记忆库。</p>
+        {summary?.attention.length ? <div role="status" className="mt-3 rounded-lg bg-amber-50 p-3 text-xs leading-5 text-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+          {summary.attention.map(message => <p key={message}>{message}</p>)}
+        </div> : null}
+        <p className="mt-3 text-xs leading-5 text-zinc-500">{summary?.coverage ?? '热备不包含工作区目录和媒体原件。'}请另存重要工作文件和媒体原件。未脱敏包可能包含令牌；脱敏只处理 JSON，恢复时只能选记忆库。</p>
+        <p className="text-xs leading-5 text-zinc-500">仅显示并轮换当前版本的备份。新包自动做同版只读演练，不会替换在线数据。只可恢复版本完全一致的备份，请明确选择恢复范围。先下载并保存全量包，再选同一行「导出增量」。增量不占槽位，恢复时请同时选择原始基准和增量包。</p>
+        {summary?.media && <p className="text-xs leading-5 text-zinc-500">最近通过演练的备份创建时，仅抽查已审核的独立公共素材：相符 {summary.media.matched}、缺失 {summary.media.missing}、不符 {summary.media.mismatch}、未核实 {summary.media.unchecked}。{summary.media.limited && '已达到抽查上限。'}不含会话素材和群共享副本。</p>}
         <div className="mt-3 space-y-1.5">
           {backups.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-zinc-200 py-8 text-center text-[13px] text-zinc-400 dark:border-zinc-800">还没有备份；点击「立即备份」生成第一份热备</div>
+            <div className="rounded-xl border border-dashed border-zinc-200 py-8 text-center text-[13px] text-zinc-400 dark:border-zinc-800">{!summary || summary.attention.length ? '暂无可显示的备份' : summary.automatic ? '等待首次自动备份，也可立即备份' : '还没有备份；点击「立即备份」生成第一份热备'}</div>
           ) : backups.map((entry) => (
             <div key={entry.file} className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-200/80 px-3 py-2 text-[12px] dark:border-zinc-800">
-              <HardDrive className="size-3.5 text-zinc-400" />
-              <span className="min-w-0 flex-1 truncate font-mono text-zinc-700 dark:text-zinc-300">{entry.file}</span>
+              <HardDrive aria-hidden className="size-3.5 shrink-0 text-zinc-400" />
+              <span className="min-w-0 basis-[calc(100%-1.5rem)] break-all font-mono text-zinc-700 sm:min-w-48 sm:flex-1 dark:text-zinc-300">{entry.file}</span>
               <span className="text-zinc-400">{new Date(entry.createdAt).toLocaleString()}</span>
+              <span title={entry.drill ? `上次演练：${new Date(entry.drill.checkedAt).toLocaleString()}` : undefined} className={entry.state === 'passed' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'}>
+                {entry.state === 'passed' ? '只读演练通过' : entry.state === 'failed' ? '演练失败' : entry.state === 'changed' ? '已变化或缺失' : '未演练'}
+              </span>
               <span className="tabular-nums text-zinc-400">{fmtBytes(entry.size)} · {entry.filesCount} 文件</span>
-              {entry.redacted ? <span>已脱敏</span> : entry.sha256 && <button type="button" disabled={Boolean(busy) || redact} onClick={() => void downloadBackup(entry, true)} className="rounded border px-1.5 py-0.5 disabled:opacity-50">导出增量</button>}
+              {entry.redacted ? <span>已脱敏 · 仅记忆</span> : entry.sha256 && <button type="button" disabled={Boolean(busy) || redact || entry.state === 'changed' || entry.state === 'failed'} onClick={() => void downloadBackup(entry, true)} className="rounded border px-1.5 py-0.5 disabled:opacity-50">导出增量</button>}
               <button type="button" disabled={busy === `verify:${entry.file}`} onClick={() => void verifyBackup(entry)} className="cursor-pointer rounded border border-zinc-200 px-1.5 py-0.5 text-[12px] text-zinc-600 dark:border-zinc-800 dark:text-zinc-300"><CheckCircle2 className="inline size-3" /> 校验</button>
               <button type="button" disabled={busy === `precheck:${entry.file}`} onClick={() => void precheckSlotRestore(entry)} className="cursor-pointer rounded border border-amber-300/80 px-1.5 py-0.5 text-[12px] text-amber-700 dark:border-amber-800 dark:text-amber-300"><RotateCcw className="inline size-3" /> 恢复</button>
               <button type="button" onClick={() => void downloadBackup(entry)} className="cursor-pointer rounded border border-zinc-200 px-1.5 py-0.5 text-[12px] text-zinc-600 dark:border-zinc-800 dark:text-zinc-300"><Download className="inline size-3" /> 下载</button>
-              <button type="button" disabled={busy === `del:${entry.file}`} onClick={() => void removeBackup(entry)} className="cursor-pointer rounded border border-red-200 px-1.5 py-0.5 text-red-500 dark:border-red-900"><Trash2 className="inline size-3" /></button>
+              <button type="button" aria-label={`删除备份 ${entry.file}`} disabled={Boolean(busy)} onClick={() => setDeleteTarget(entry)} className="cursor-pointer rounded border border-red-200 px-1.5 py-0.5 text-red-600 disabled:opacity-50 dark:border-red-900 dark:text-red-400"><Trash2 className="inline size-3" /> 删除</button>
             </div>
           ))}
         </div>
@@ -442,6 +477,25 @@ export function SecurityMaintenancePanel({ section, showToast }: { section: 'sec
           </div>
         </div>
       </div>
+
+      <Modal
+        open={Boolean(deleteTarget)}
+        onOpenChange={open => { if (!open && !busy) setDeleteTarget(null); }}
+        title="确认删除备份？"
+        description="此操作不能撤销，不会删除在线数据。"
+        size="sm"
+        footer={<>
+          <Button variant="outline" size="sm" disabled={Boolean(busy)} onClick={() => setDeleteTarget(null)}>取消</Button>
+          <Button variant="destructive" size="sm" disabled={!deleteTarget || Boolean(busy)} loading={busy.startsWith('del:')}
+            onClick={() => { if (deleteTarget && !busy) void removeBackup(deleteTarget); }}>确认删除</Button>
+        </>}
+      >
+        {deleteTarget && <div className="space-y-2 text-[13px]">
+          <p className="break-all font-mono">{deleteTarget.file}</p>
+          <p>{new Date(deleteTarget.createdAt).toLocaleString()} · {fmtBytes(deleteTarget.size)}</p>
+          {!deleteTarget.redacted && <p>依赖这份全量包的增量不能单独恢复。请先确认已另存原包。</p>}
+        </div>}
+      </Modal>
 
       <Modal
         open={Boolean(restorePreview)}

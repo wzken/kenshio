@@ -102,6 +102,15 @@ describe('多文件上传队列', () => {
     expect(queue.items.map(item => item.state)).toEqual(['saved', 'saved', 'saved', 'invalid']);
   });
 
+  it('distinguishes a group copy from an ordinary upload conflict without exposing raw errors', async () => {
+    let queue = prepareUploads([file('a.png'), file('b.png')], { ...options, scopeKey: 'global', confirmPublic: true });
+    const upload = vi.fn().mockRejectedValueOnce({ status: 409, data: { code: 'MEDIA_SHARED_COPY' } })
+      .mockRejectedValueOnce({ status: 409, data: { error: 'internal error' } });
+    await processUploads(queue, upload, next => { queue = next; }, () => true);
+    expect(queue.items[0]).toMatchObject({ state: 'failed', message: expect.stringMatching(/共享副本.*撤回/) });
+    expect(queue.items[1]).toMatchObject({ state: 'failed', message: expect.stringContaining('刷新') });
+  });
+
   it.each([401, 403])('stops before sending subsequent files on HTTP %i', async status => {
     const queue = prepareUploads([file('a.jpg'), file('b.png')], options);
     const upload = vi.fn().mockRejectedValue({ status });

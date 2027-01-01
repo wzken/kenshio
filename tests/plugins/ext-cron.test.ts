@@ -774,6 +774,35 @@ describe('ext-cron atomic scheduling', () => {
     expect(h.sentMessages).toHaveLength(0);
   });
 
+  it('rechecks chat cancellation rights after draining a running Studio task', async () => {
+    const h = await createCronEnv();
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    h.tools.set('hold', {
+      name: 'hold', description: '', parameters: {},
+      async execute() { entered.resolve(); await finish.promise; return 'done'; },
+    });
+    h.routes.get('POST /jobs')!({ body: {
+      id: 'drain', delayMinutes: 10, action: 'tool', payload: 'hold',
+      target: { platform: 'onebot', sessionId: 'group:100' },
+    } });
+    const running = h.routes.get('POST /jobs/:id/run')!({ params: { id: 'drain' } });
+    await entered.promise;
+    const reportAction = vi.fn();
+    const assertAuthorized = vi.fn();
+    const cancel = h.tools.get('cancel_task')!.execute({ id: 'drain' }, {
+      ...toolCall(chatEvent({ senderId: 'admin', messageId: 'cancel' })), reportAction, assertAuthorized,
+    });
+    h.admins.delete('onebot:admin');
+    finish.resolve();
+    expect(await cancel).toContain('权限已变更');
+    await running;
+    expect(assertAuthorized).toHaveBeenCalledTimes(2);
+    expect(reportAction).toHaveBeenCalledWith(expect.objectContaining({ status: 'rejected' }));
+    expect(h.routes.get('GET /jobs')!({})).toMatchObject({ jobs: [{ id: 'drain' }] });
+    expect(h.ctx.storage.db.prepare('SELECT * FROM ext_cron_intents').all()).toEqual([]);
+  });
+
   it('lets a scheduled tool cancel its own run without waiting on itself or recreating history', async () => {
     const h = await createCronEnv();
     let cancelResult: unknown;

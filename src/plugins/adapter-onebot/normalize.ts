@@ -667,6 +667,24 @@ export function resolveForwardFromRaw(raw: unknown): ResolvedForwardNode[] | und
 export function normalizeOneBotNotice(raw: OneBotRawEvent, route = botInstanceRoute('onebot')): PlatformNoticeEvent | undefined {
   if (raw.post_type !== 'notice' && raw.post_type !== 'request') return undefined;
 
+  // 只保留协议标识。部分桥会把原消息、附件甚至嵌套转发附在撤回通知里。
+  if (raw.post_type === 'notice' && (raw.notice_type === 'group_recall' || raw.notice_type === 'friend_recall')) {
+    const group = raw.notice_type === 'group_recall';
+    const userId = qqId(raw.user_id);
+    const groupId = qqId(raw.group_id);
+    const messageId = typeof raw.message_id === 'string' || Number.isSafeInteger(raw.message_id) ? String(raw.message_id) : '';
+    if (!userId || (group ? !groupId : raw.group_id !== undefined) || !/^[\w-]{1,128}$/.test(messageId)) return;
+    const session = group ? `group:${groupId}` : `private:${userId}`;
+    return {
+      platform: route.adapterId, kind: 'recall', userId, groupId, messageId,
+      sessionId: route.adapterId === 'onebot' ? session : `${route.network}:${session}`,
+      raw: {
+        post_type: 'notice', notice_type: raw.notice_type, self_id: qqId(raw.self_id),
+        operator_id: qqId(raw.operator_id), user_id: userId, group_id: groupId, message_id: messageId,
+      },
+    };
+  }
+
   let kind: string;
   if (raw.post_type === 'notice') {
     if (raw.notice_type === 'notify') {
@@ -675,8 +693,6 @@ export function normalizeOneBotNotice(raw: OneBotRawEvent, route = botInstanceRo
         : raw.sub_type || 'notify';
     } else if (raw.notice_type === 'online_file') {
       kind = raw.sub_type === 'send' ? 'online_file_send' : 'online_file_receive';
-    } else if (raw.notice_type === 'group_recall' || raw.notice_type === 'friend_recall') {
-      kind = 'recall';
     } else if (raw.notice_type === 'group_msg_emoji_like') {
       kind = 'emoji_like';
     } else {
@@ -717,6 +733,11 @@ export function normalizeOneBotNotice(raw: OneBotRawEvent, route = botInstanceRo
     messageId,
     raw,
   };
+}
+
+export function qqId(value: unknown): string | undefined {
+  if (typeof value !== 'string' && !Number.isSafeInteger(value)) return;
+  return /^[1-9]\d{0,19}$/.test(String(value)) ? String(value) : undefined;
 }
 
 export {

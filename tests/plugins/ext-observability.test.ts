@@ -352,6 +352,7 @@ describe('ext-observability plugin', () => {
     expect(statsTool).toBeDefined();
     expect(statsTool!.slashCommand).toBe('stats');
     expect(statsTool!.adminOnly).toBe(true);
+    expect(statsTool!.slashOnly).toBe(true);
 
     for (const [sid, pTok, cTok] of [
       ['group:s1', 1000, 200],
@@ -370,7 +371,16 @@ describe('ext-observability plugin', () => {
       });
     }
 
-    const out = await statsTool!.execute({}, { signal: new AbortController().signal });
+    const signal = new AbortController().signal;
+    const event = { platform: 'onebot', chatType: 'group' as const, sessionId: 'group:s1', senderId: 'a', senderName: 'A',
+      isAtBot: true, isReplyToBot: false, text: '/stats', reply: vi.fn() };
+    expect(await statsTool!.execute({}, { signal, event })).toContain('仅限机器人管理员');
+    const auth = vi.fn(() => true);
+    ctx.provide('auth', { isAdmin: auth });
+    expect(await statsTool!.execute({}, { signal })).toContain('仅限机器人管理员');
+    auth.mockImplementationOnce(() => { throw new Error('auth unavailable'); });
+    expect(await statsTool!.execute({}, { signal, event })).toContain('仅限机器人管理员');
+    const out = await statsTool!.execute({}, { signal, event });
     expect(typeof out).toBe('string');
     expect(out).toContain('拦截率:');
     expect(out).toContain('总Token: 7120');
@@ -379,6 +389,8 @@ describe('ext-observability plugin', () => {
     expect(out).toContain('2. group:s3 (2300 tokens)');
     expect(out).toContain('3. group:s1 (1200 tokens)');
     expect(out).not.toContain('group:s4');
+    expect(out).not.toContain('运行提示');
+    await ctx.root.fiber.dispose();
   });
 
   it('maintains 100-item ring buffer when enableTrace is toggled and generates resident tool recommendations', async () => {

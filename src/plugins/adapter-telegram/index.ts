@@ -10,6 +10,7 @@ import {
 } from '../../contracts.ts';
 import { botInstanceRoute } from '../../engine/scope.ts';
 import { noteGroupArrival } from '../../engine/social-arrival.ts';
+import { reviewOutboundText } from '../../engine/outbound-safety.ts';
 import { scopeHashOf, workspaceDirOf } from '../../shared/workspace.ts';
 import type { ScopedMediaVault } from '../../runtime/media-vault.ts';
 import {
@@ -20,14 +21,17 @@ import {
   normalizePreAckEmoji,
   pickPreAckEmoji,
 } from '../adapter-pre-ack.ts';
-import { normalizeTelegramMessage, writeTelegramPhoto, type NormalizedTelegramMessage } from './normalize.ts';
+import { createTelegramInbox } from './inbox.ts';
+import { normalizeTelegramMessage } from './normalize.ts';
+import { telegramRouting } from './routing.ts';
 import { createTelegramSender } from './send.ts';
 import { TELEGRAM_API_BASE_URL, TelegramTransport, TelegramTransportError, telegramTransportTiming, validateTelegramApiBaseUrl, type TelegramTransportOptions } from './transport.ts';
 
 export const name = 'adapter-telegram';
 export const inject = ['platform', 'ingress', 'pipeline'];
 
-const MAX_ORDINARY_UPDATES = 64;
+const BUSY = '当前消息队列已满，这条请求未受理。请稍后重新发送。';
+const EDIT = '编辑不会重新执行或确认请求，也不能撤销已发生的操作。请先核对原请求的结果，如需修改，请另发一条新消息说明。';
 // Telegram's getUpdates cursor belongs to the token, not the local instance id.
 const pollingTokens = new WeakMap<Context, Set<string>>();
 
@@ -84,6 +88,7 @@ interface TelegramStatus {
 
 export interface TelegramAdapterService {
   status(): TelegramStatus;
+  permitsPrivateChat?(chatId: string, botId: string): boolean;
   updateConfig(config: TelegramConfig): void;
 }
 
@@ -157,6 +162,9 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
   let strategy = strategyConfig({});
   const service: TelegramAdapterService = {
     status: () => ({ ...status }),
+    permitsPrivateChat: (chatId, botId) => status.state === 'polling' && status.botId === botId
+      && !transport.signal.aborted && /^[1-9]\d*$/.test(chatId) && Number.isSafeInteger(Number(chatId))
+      && (!strategy.allowedChatIds.size || strategy.allowedChatIds.has(chatId)),
     updateConfig: (next) => { strategy = strategyConfig(next); },
   };
   if (config.instanceId === undefined) ctx.provide('telegramAdapter', service);
@@ -282,55 +290,53 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
     });
   });
 
-  const ordinaryQueue: NormalizedTelegramMessage[] = [];
-  let ordinaryWorker: Promise<void> | undefined;
-  let queueFull = false;
-  const onUpdateFailure = () => {
-    if (!transport.signal.aborted) log.warn(new TelegramTransportError('update-handler').message);
+  const routing = telegramRouting(ctx);
+  // Remember only native addresses, not content. An edit may have removed the @.
+  const addressed = new Set<string>();
+  const address = (event: UnifiedMessageEvent) => JSON.stringify([event.sessionId, event.threadId, event.senderId, event.messageId]);
+  const rememberAddress = (event: UnifiedMessageEvent) => {
+    if (event.chatType !== 'group' || !(event.isAtBot || event.isReplyToBot) || event.synthetic || event.forwarded) return;
+    if (addressed.size >= 512) addressed.delete(addressed.values().next().value!);
+    addressed.add(address(event));
   };
-  const drainOrdinaryQueue = async () => {
-    try {
-      while (!transport.signal.aborted) {
-        const next = ordinaryQueue.shift();
-        if (!next) return;
-        queueFull = false;
-        let photo: Awaited<ReturnType<typeof writeTelegramPhoto>> | undefined;
-        try {
-          if (next.photoFileId && strategy.downloadMedia) {
-            try {
-              photo = await writeTelegramPhoto(await transport.downloadPhoto(next.photoFileId));
-              next.event.images = [photo.image];
-            } catch {
-              if (!transport.signal.aborted) log.warn('Telegram 入站图片下载失败');
-            }
-          }
-          if (!transport.signal.aborted) await ingress.submit(next.event, transport.signal);
-        } catch {
-          onUpdateFailure();
-        } finally {
-          await photo?.cleanup().catch(() => log.warn('Telegram 临时图片清理失败'));
-        }
-      }
-    } finally {
-      ordinaryWorker = undefined;
-    }
-  };
-  const enqueueOrdinaryUpdate = (message: NormalizedTelegramMessage) => {
-    // Keep ordinary updates in order, with one active and up to 63 waiting.
-    // A full queue must not stop polling because a later update may approve the active turn.
-    if (ordinaryQueue.length + (ordinaryWorker ? 1 : 0) >= MAX_ORDINARY_UPDATES) {
-      if (!queueFull) log.warn('Telegram 普通消息处理队列已满，跳过超量消息');
-      queueFull = true;
+  // Never let a slow notice hold the polling cursor (and thus approvals/stop).
+  const notices = new Map<string, Promise<void>>();
+  const notify = (event: UnifiedMessageEvent, text: string) => {
+    if (transport.signal.aborted || event.synthetic || event.forwarded
+      || (!addressed.has(address(event)) && !routing.directed(event))) return;
+    const key = JSON.stringify([event.sessionId, event.threadId, event.senderId, text]);
+    if (notices.has(key)) return;
+    if (notices.size >= 64) {
+      log.warn('Telegram 提示积压，未能发送请求未受理提示');
       return;
     }
-    ordinaryQueue.push(message);
-    if (!ordinaryWorker) {
-      ordinaryWorker = drainOrdinaryQueue().catch(onUpdateFailure);
-    }
+    const deliver = async () => {
+      const rule = ctx.get('governance')?.getRule(event.sessionId, event.chatType);
+      if (rule && (!rule.enabled || rule.mode === 'deny')) return;
+      if (await pipeline.runGuards?.({ ...event, text: '', quoted: undefined, reply: async () => {} })) return;
+      if (transport.signal.aborted) return;
+      const config = pipeline.getConfig?.();
+      const reviewed = config?.alsoUseInResponse ? reviewOutboundText(text, pipeline.getSafetyPolicy?.()
+        ?? { blockedWords: config.blockedWords, replyText: config.safetyReplyText }).text : text;
+      await event.reply({ text: reviewed, quote: false });
+    };
+    notices.set(key, deliver().catch(() => {
+      if (!transport.signal.aborted) log.warn('Telegram 请求未受理提示发送失败');
+    }).finally(() => notices.delete(key)));
   };
+  const inbox = createTelegramInbox({
+    transport, downloadMedia: () => strategy.downloadMedia,
+    submit: event => {
+      rememberAddress(event);
+      return ingress.submit(event, transport.signal);
+    },
+    allowReplacement: routing.allowReplacement,
+    refused: event => notify(event, EDIT),
+    warn: text => log.warn(text),
+  });
+  let queueFull = false;
   const stop = () => {
     transport.dispose();
-    ordinaryQueue.length = 0;
     unregister?.();
     unregister = undefined;
   };
@@ -357,9 +363,11 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
     },
     async onUpdate(update) {
       if (!status.botId || !status.botUsername) return;
-      const raw = (update as { message?: unknown }).message;
+      const packet = update as { message?: unknown; edited_message?: unknown };
+      const edited = Object.hasOwn(packet, 'edited_message');
+      const raw = edited ? packet.edited_message : packet.message;
       const message = normalizeTelegramMessage({
-        raw, adapterId, botId: status.botId, botUsername: status.botUsername, sanitize,
+        raw, edited, adapterId, botId: status.botId, botUsername: status.botUsername, sanitize,
         wakePrefixes: pipeline.getConfig?.().wakePrefixes,
         allowGroups: strategy.allowGroups, allowedChatIds: strategy.allowedChatIds, isBotMessage: sender.isBotMessage,
         async reply(route, content) {
@@ -372,11 +380,31 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
         },
       });
       if (!message) return;
-      noteGroupArrival(platform, message.event, (raw as { date?: unknown })?.date);
-      if (pipeline.isSlashOnlyCommand(message.event.text, message.event.chatType, message.event.isAtBot)) {
-        await ingress.submit(message.event, transport.signal, { controlOnly: true });
+      const { event } = message;
+      if (edited) {
+        if (inbox.replace(message)) return;
+        // An unrecognised source may already have executed before a restart.
+        // Neither the edited command nor the original is ever resubmitted.
+        const { platform, scopeKey, messageId, senderId, threadId } = event;
+        if (!scopeKey || !messageId || event.synthetic || event.forwarded) return;
+        try {
+          ingress.invalidateSource?.({ platform, scopeKey, messageId, senderId, threadId, kind: 'edit' });
+        } finally {
+          notify(event, EDIT);
+        }
+        return;
+      }
+      noteGroupArrival(platform, event, (raw as { date?: unknown })?.date);
+      if (routing.control(event)) {
+        inbox.scrubQuote(event);
+        rememberAddress(event);
+        await ingress.submit(event, transport.signal, { controlOnly: true });
+      } else if (!inbox.enqueue(message)) {
+        if (!queueFull) log.warn('Telegram 普通消息队列已满，未受理超量消息');
+        queueFull = true;
+        notify(event, BUSY);
       } else {
-        enqueueOrdinaryUpdate(message);
+        queueFull = false;
       }
     },
     onError(error, retrying) {
@@ -406,7 +434,7 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
   const shutdown = async () => {
     stop();
     if (status.state !== 'error') status.state = 'stopped';
-    await Promise.all([polling, ordinaryWorker]);
+    await Promise.all([polling, inbox.settled(), ...notices.values()]);
   };
   ctx.on('bot/before-shutdown', shutdown);
   ctx.effect(() => shutdown);

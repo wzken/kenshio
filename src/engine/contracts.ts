@@ -94,7 +94,18 @@ export type IngressResult =
   | { kind: 'rejected'; reason: string }
   | { kind: 'turn'; result: TurnJobResult };
 
+/** Trusted adapter notification. Never bind this to user-controlled command arguments. */
+export interface SourceInvalidation {
+  platform: string;
+  scopeKey: ScopeKey;
+  messageId: string;
+  senderId: string;
+  threadId?: string;
+  kind: 'edit' | 'recall';
+}
+
 export interface TurnIngress {
+  invalidateSource?(source: SourceInvalidation): boolean;
   /** `controlOnly` rejects the event if the control handler did not consume it. */
   submit(event: UnifiedMessageEvent, signal?: AbortSignal, options?: {
     controlOnly?: boolean;

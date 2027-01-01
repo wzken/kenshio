@@ -14,6 +14,9 @@ import { sanitizeActionCards } from './action-card.ts';
 import { clampToolResult } from './reply-format.ts';
 import type { SteerInjection } from './actor.ts';
 import { RepeatToolGuard, softLandingReminder } from './repeat-tool-guard.ts';
+import { estimateChatTokens, estimateTextTokens } from './token-estimate.ts';
+import { beginActionTurn, hasActionTurn, runActionCall } from './action-receipts.ts';
+import { randomUUID } from 'node:crypto';
 import { createDeadline, raceWithSignal, timeoutOf } from './timeout.ts';
 import {
   DEFAULT_CONTEXT_RESERVED_TOKENS,
@@ -53,7 +56,14 @@ export interface ReasonLoopOptions {
   historyText?: string;
   /** 动态上下文 + 当前刺激，合并为一条 user 消息。 */
   userText: string;
+  /** Explicit S4 boundary, never parsed from untrusted user text. */
+  currentText?: string;
   tools: readonly ToolSpec[];
+  /** A turn-local veto must not perturb the resident schema. */
+  disabledNames?: ReadonlySet<string>;
+  onToolProposal?: (name: string) => void;
+  /** Revalidate volatile evidence at each wire, tool and return boundary. */
+  mayContinue?: () => boolean;
   signal?: AbortSignal;
   /** decider 覆盖的模型（ext-session-rules 等），缺省走 llm-router 的 task 路由。 */
   model?: ModelSlotValue;
@@ -91,6 +101,8 @@ export interface ReasonLoopResult {
   toolTurns: number;
   aborted: boolean;
   error?: string;
+  filterStage?: 'input' | 'output' | 'unknown';
+  failureCode?: 'CONTEXT_OVERFLOW' | 'ATTEMPT_BUDGET_EXHAUSTED' | 'TOOL_LIMIT' | 'CONTENT_FILTER';
   /**
    * 本轮工具真实产出的本地图片绝对路径（`send_meme` 等）。
    * 由 turn-runner 填进 `OutboundMessage.images`；绝不作为文本喂回模型。
@@ -160,6 +172,12 @@ function mergeUsage(total: LlmUsage | undefined, next: LlmUsage | undefined): Ll
 }
 
 export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonLoopResult> {
+  if (hasActionTurn(options.event)) return generate(options);
+  const release = beginActionTurn(options.event, randomUUID());
+  try { return await generate(options); } finally { release(); }
+}
+
+async function generate(options: ReasonLoopOptions): Promise<ReasonLoopResult> {
   const {
     llm, pipeline, event, systemPrompt, systemBlocks, historyText, userText, tools,
     signal, maxToolTurns = 8, llmTimeoutMs = 120_000,
@@ -182,7 +200,8 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     auxiliaryUsers.add(message);
     messages.push(message);
   };
-  if (historyText?.trim()) messages.push({ role: 'user', content: historyText });
+  let hasHistory = !!historyText?.trim();
+  if (hasHistory) messages.push({ role: 'user', content: historyText! });
   messages.push({ role: 'user', content: userText });
   const toolSchemas = tools.map((tool) => ({
     name: tool.name,
@@ -194,6 +213,18 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
   });
   const progress = showToolUseStatus ? emitProgress : () => {};
   const repeatGuard = new RepeatToolGuard(pollingTools?.length ? { pollingTools } : {});
+  // One wire budget for the whole turn, not a fresh retry allowance for each
+  // tool round or model. Allow one generation per step plus bounded recovery.
+  let remaining = maxToolTurns + 5;
+  // The configured timeout covers model time across the whole turn, including
+  // router queues and backoff. Never charge approval or tool execution time.
+  let remainingMs = llmTimeoutMs;
+  const attemptBudget = { take() {
+    if (options.mayContinue?.() === false) throw new Error('当前回合授权已失效');
+    if (remaining-- <= 0) throw Object.assign(new Error('本轮模型请求已达上限'), { code: 'ATTEMPT_BUDGET_EXHAUSTED' });
+  } };
+  const schemaTokens = toolSchemas.length ? estimateTextTokens(JSON.stringify(toolSchemas)) : 0;
+  let remainingTools = Math.min(40, Math.max(4, maxToolTurns * 5));
   const internalSessionId = options.sessionId || event.sessionId;
   const spillTurnId = event.messageId?.trim() || `${internalSessionId}-${Date.now().toString(36)}`;
 
@@ -257,6 +288,22 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
   }
 
   let onFirstChatRequest = options.onFirstChatRequest;
+  let overflowRetried = false;
+  // Only remove optional, explicitly identified segments. Never split the
+  // current question, an assistant/tool pair, or a quoted instruction in half.
+  function trimDynamic(force: boolean) {
+    const tokens = () => estimateChatTokens({ systemPrompt, systemBlocks, messages }) + schemaTokens;
+    const limit = Math.max(0, contextWindow - reservedTokens);
+    if (!force && tokens() <= limit) return;
+    if (hasHistory) {
+      messages = messages.slice(1);
+      hasHistory = false;
+      if (force || tokens() <= limit) return;
+    }
+    if (options.currentText && userText.endsWith(options.currentText) && messages[0]?.content === userText) {
+      messages = [{ role: 'user', content: options.currentText }, ...messages.slice(1)];
+    }
+  }
   for (let turn = 0; turn <= maxToolTurns; turn += 1) {
     if (signal?.aborted) return finish(buffered.join('\n'), true);
     const softLanding = softLandingReminder(maxToolTurns, turn);
@@ -269,26 +316,35 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     const hasToolSchemas = toolSchemas.length > 0;
 
     let result: ChatResult | undefined;
-    let forcePrune = false;
-    let overflowRetried = false;
+    let overflowTokens: number | undefined;
 
     while (!result) {
-      messages = pruneContextForLlm({
+      if (options.mayContinue?.() === false) return finish('', true);
+      const pruned = pruneContextForLlm({
         messages,
         auxiliaryUsers,
         systemPrompt,
         ...(systemBlocks ? { systemBlocks } : {}),
         contextWindow,
         reservedTokens,
-        force: forcePrune,
-      }).messages;
-      const deadline = createDeadline(signal, llmTimeoutMs, 'LLM_CALL');
+        force: overflowTokens !== undefined,
+      });
+      messages = pruned.messages;
+      trimDynamic(overflowTokens !== undefined && pruned.estimatedTokens >= overflowTokens);
+      if (overflowTokens !== undefined && estimateChatTokens({ systemPrompt, systemBlocks, messages }) >= overflowTokens) {
+        return { ...finish('', false, 'context_overflow'), failureCode: 'CONTEXT_OVERFLOW' };
+      }
+      let emitted = false;
+      if (llmTimeoutMs > 0 && remainingMs <= 0) return finish('', false, `timeout:${llmTimeoutMs}ms`);
+      const callStarted = performance.now();
+      const deadline = createDeadline(signal, Math.ceil(remainingMs), 'LLM_CALL');
       try {
         deadline.signal.throwIfAborted();
         onFirstChatRequest?.();
         onFirstChatRequest = undefined;
         result = await raceWithSignal(llm.chat({
           task: 'chat',
+          attemptBudget,
           ...(options.model ? { model: options.model } : {}),
           sessionId: internalSessionId,
           systemPrompt,
@@ -303,6 +359,7 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
           signal: deadline.signal,
           ...(onProgress
             ? { onDelta: (chunk: { text?: string; reasoning?: string }) => {
+                if (chunk.text || chunk.reasoning) emitted = true;
                 if (chunk.reasoning && displayReasoningText) {
                   onProgress({ kind: 'reasoning', text: chunk.reasoning });
                 }
@@ -310,12 +367,26 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
               } }
             : {}),
         }), deadline.signal);
+        if (result.finishReason === 'content_filter') {
+          return { ...finish('', false, 'content_filter:output'), failureCode: 'CONTENT_FILTER', filterStage: 'output' };
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         if (signal?.aborted) return finish(buffered.join('\n'), true);
-        if (!overflowRetried && isContextOverflowError(err)) {
+        const fault = err as { code?: unknown; filterStage?: unknown; sawEffectiveFrame?: unknown } | undefined;
+        if (fault?.code === 'CONTENT_FILTER') {
+          const stage = fault.filterStage === 'input' || fault.filterStage === 'output' ? fault.filterStage : 'unknown';
+          return { ...finish('', false, `content_filter:${stage}`), failureCode: 'CONTENT_FILTER', filterStage: stage };
+        }
+        if (fault?.code === 'ATTEMPT_BUDGET_EXHAUSTED') {
+          return { ...finish('', false, 'attempt_budget_exhausted'), failureCode: 'ATTEMPT_BUDGET_EXHAUSTED' };
+        }
+        if (isContextOverflowError(err)) {
+          if (overflowRetried || emitted || fault?.sawEffectiveFrame === true || deadline.signal.aborted) {
+            return { ...finish('', false, 'context_overflow'), failureCode: 'CONTEXT_OVERFLOW' };
+          }
           overflowRetried = true;
-          forcePrune = true;
+          overflowTokens = estimateChatTokens({ systemPrompt, systemBlocks, messages });
           continue;
         }
         return finish(
@@ -324,11 +395,12 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
           timeoutOf(deadline.signal, 'LLM_CALL') ? `timeout:${llmTimeoutMs}ms` : message,
         );
       } finally {
+        if (llmTimeoutMs > 0) remainingMs -= Math.max(0, performance.now() - callStarted);
         deadline.dispose();
       }
     }
 
-    if (signal?.aborted) return finish(buffered.join('\n'), true);
+    if (signal?.aborted || options.mayContinue?.() === false) return finish('', true);
     usage = mergeUsage(usage, result.usage);
     const calls = result.finishReason === 'length' ? [] : (result.toolCalls?.length ? result.toolCalls : []);
     if (isFinalTurn) {
@@ -343,6 +415,9 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
       if (result.text) buffered.push(result.text);
       break;
     }
+    // Refuse an oversized batch before its first side effect, not halfway through.
+    if (calls.length > remainingTools) return { ...finish('', false, 'tool_limit'), failureCode: 'TOOL_LIMIT' };
+    remainingTools -= calls.length;
     if (result.text?.trim()) buffered.push(result.text.trim());
     messages.push({
       role: 'assistant',
@@ -358,18 +433,19 @@ export async function runReasonLoop(options: ReasonLoopOptions): Promise<ReasonL
     toolTurns += 1;
 
     for (const call of calls) {
-      if (signal?.aborted) return finish(buffered.join('\n'), true);
+      if (signal?.aborted || options.mayContinue?.() === false) return finish('', true);
+      options.onToolProposal?.(call.name);
       progress('tool_start', call.name);
       let output: string;
       let reminder: string | undefined;
-      if (!tools.some((tool) => tool.name === call.name)) {
+      if (options.disabledNames?.has(call.name) || !tools.some((tool) => tool.name === call.name)) {
         output = `拒绝执行工具 "${call.name}"：该工具未在本轮授权白名单中。`;
       } else if (call.parseError) {
         output = `工具 "${call.name}" 的参数无法解析（${call.parseError}）。本次调用未执行；请重新发起该工具调用，参数必须是合法 JSON 对象。`;
       } else {
         reminder = repeatGuard.record(call.name, call.args).reminder;
         try {
-          const raw = await pipeline.runTool(call.name, call.args, event, signal);
+          const raw = await runActionCall(event, call.name, call.id, () => pipeline.runTool(call.name, call.args, event, signal));
           if (EXTERNAL_CONTEXT_TOOLS.has(call.name)) externalMemoryContext.add(event);
           if (typeof raw === 'string') {
             output = raw;

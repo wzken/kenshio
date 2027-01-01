@@ -17,12 +17,17 @@ export interface PersonalMemoryInput {
   llm?: Pick<LlmService, 'chat'>;
 }
 
-/** A private chat is not by itself proof of authorship. In particular, event.scopeKey is
+export function personalMemoryOwner(input: PersonalMemoryInput): string | undefined {
+  return input.personaContext.memoryMode === 'shared' ? directPrivateAuthor(input) : undefined;
+}
+
+/** Transport identity only, never permission to read or write a memory partition.
+ * A private chat is not by itself proof of authorship. In particular, event.scopeKey is
  * overridable by the runtime. Reconstruct the transport address without that override. */
-export function personalMemoryOwner({ event, impulse, personaContext, signal, now }: PersonalMemoryInput): string | undefined {
+export function directPrivateAuthor({ event, impulse, personaContext, signal, now }: PersonalMemoryInput): string | undefined {
   const scope = parseScopeKey(impulse.scopeKey);
   if (!scope || scope.network === 'persona' || scope.chatType !== 'private' || impulse.scopeKey.length > 512
-    || personaContext.memoryMode !== 'shared' || !personaContext.personaId?.trim() || signal.aborted
+    || !personaContext.personaId?.trim() || signal.aborted
     || !Number.isSafeInteger(now) || now < 0 || impulse.kind !== 'message' || impulse.chatType !== 'private'
     || event.chatType !== 'private' || event.groupId || event.threadId || event.callerId || event.onScheduledContext
     || event.skipMemory || impulse.skipMemory || event.observeOnly || impulse.observeOnly || event.mentionsAll || impulse.mentionsAll

@@ -9,6 +9,7 @@ import {
   LLM_STREAM_IDLE_MS,
   normalizeFinishReason,
   parseToolArguments,
+  rejectFiltered,
   streamErrorCode,
   UpstreamStreamError,
   withStreamContext,
@@ -248,6 +249,7 @@ async function consumeAnthropicSse(
     let parsed: Record<string, unknown>;
     try { parsed = JSON.parse(trimmed) as Record<string, unknown>; } catch { return; }
 
+    rejectFiltered(parsed, sawEffectiveFrame);
     const type = parsed.type;
     if (type === 'message_start') {
       mergeAnthropicUsage(usage, (parsed.message as Record<string, unknown> | undefined)?.usage);
@@ -332,7 +334,8 @@ async function consumeAnthropicSse(
     idle.dispose();
   }
 
-  const toolCalls = toolMap.size > 0
+  // A truncated tool frame still counts as output, even though it cannot be executed.
+  const toolCalls = finishReason !== 'length' && toolMap.size > 0
     ? [...toolMap.entries()].sort((a, b) => a[0] - b[0]).map(([, tc]) => {
         const parsed = parseToolArguments(tc.argsJson.trim() ? tc.argsJson : (tc.initialInput ?? {}));
         return {
@@ -353,19 +356,10 @@ async function consumeAnthropicSse(
     );
   }
 
-  if (finishReason === 'content_filter') {
-    throw new UpstreamStreamError(
-      'Anthropic response finished with stop_reason=content_filter',
-      LLM_ERROR_CODES.CONTENT_FILTER,
-      sawEffectiveFrame,
-      { secrets },
-    );
-  }
-
   return {
     text,
     reasoning: reasoning || undefined,
-    toolCalls: finishReason === 'length' ? undefined : toolCalls,
+    toolCalls,
     ...(finishReason ? { finishReason } : {}),
     usage: finalizeUsage(usage, {
       modelUid: opts.modelUid, task: opts.task, sessionId: opts.sessionId, latencyMs: Date.now() - startedAt,
@@ -382,7 +376,7 @@ export async function callAnthropicChat(opts: OpenAiChatCallOptions): Promise<Ch
     headers: buildAnthropicHeaders(opts.endpoint, true),
     body: JSON.stringify(buildAnthropicPayload(opts)),
     signal: opts.signal,
-  }, secrets);
+  }, secrets, opts.beforeFetch);
   if (!resp.ok) {
     throw new HttpStatusError(
       resp.status,
@@ -397,6 +391,7 @@ export async function callAnthropicChat(opts: OpenAiChatCallOptions): Promise<Ch
   }
 
   const json = (await resp.json()) as Record<string, unknown>;
+  rejectFiltered(json);
   const content = Array.isArray(json.content) ? (json.content as Array<Record<string, unknown>>) : [];
   let text = '';
   let reasoning = '';
@@ -433,14 +428,6 @@ export async function callAnthropicChat(opts: OpenAiChatCallOptions): Promise<Ch
       'Anthropic response produced no usable content after length truncation',
       LLM_ERROR_CODES.UNKNOWN,
       true,
-      { secrets },
-    );
-  }
-  if (finishReason === 'content_filter') {
-    throw new UpstreamStreamError(
-      'Anthropic response finished with stop_reason=content_filter',
-      LLM_ERROR_CODES.CONTENT_FILTER,
-      Boolean(text || reasoning || toolCalls.length),
       { secrets },
     );
   }

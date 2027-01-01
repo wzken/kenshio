@@ -1283,7 +1283,7 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
   });
 
   it('P1-10: treats finish_reason=content_filter as a failure instead of a successful empty reply', async () => {
-    // (a) filter before any delta -> CONTENT_FILTER -> 立即 fallback（不重试同模）
+    // (a) 即使还没输出也不会将被拒绝的请求转交其他候选。
     let calls = 0;
     const ctx = new Context();
     await ctx.plugin(llmRouterPlugin, {
@@ -1309,14 +1309,13 @@ describe('llm-router (openai driver, L1-L3 self-healing, fallback, sanitize, jud
     });
     cleanups.push(() => ctx.root.fiber.dispose());
 
-    const res = await ctx.llm.chat({
+    await expect(ctx.llm.chat({
       task: 'chat',
       sessionId: 's-filter-before-delta',
       messages: [{ role: 'user', content: 'hi' }],
       onDelta: () => {},
-    });
-    expect(res.text).toBe('filtered-safe');
-    expect(calls).toBe(2);
+    })).rejects.toMatchObject({ code: 'CONTENT_FILTER', filterStage: 'output', sawEffectiveFrame: false, retryable: false });
+    expect(calls).toBe(1);
 
     // (b) filter after partial deltas -> fatal and non-retryable
     let calls2 = 0;
@@ -1800,7 +1799,7 @@ describe('P2.4 LLM error classification, retry policy and append-only reasoning 
     }
   });
 
-  it('falls back immediately for QUOTA/CONTENT_FILTER/AUTH/CONTEXT_OVERFLOW and Retry-After over cap', async () => {
+  it('stops CONTENT_FILTER but falls back for QUOTA/AUTH/CONTEXT_OVERFLOW and Retry-After over cap', async () => {
     const cases: Array<{ name: string; fail: () => Response }> = [
       {
         name: 'QUOTA',
@@ -1863,12 +1862,17 @@ describe('P2.4 LLM error classification, retry policy and append-only reasoning 
         },
       });
       try {
-        const res = await ctx.llm.chat({
+        const pending = ctx.llm.chat({
           task: 'chat',
           sessionId: `fallback-${item.name}`,
           messages: [{ role: 'user', content: 'hi' }],
         });
-        expect(res.text, item.name).toBe('fallback-ok');
+        if (item.name === 'CONTENT_FILTER') {
+          await expect(pending).rejects.toMatchObject({ code: item.name, filterStage: 'output', retryable: false });
+          expect(calledModels).toEqual(['primary']);
+          continue;
+        }
+        expect((await pending).text, item.name).toBe('fallback-ok');
         expect(calledModels, item.name).toEqual(['primary', 'backup']);
       } finally {
         await ctx.root.fiber.dispose();

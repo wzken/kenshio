@@ -34,7 +34,7 @@ export async function buildPackages() {
     'ext-qq-sense': ['face-names', 'parser'],
     'ext-research': ['abort', 'budget', 'config', 'evidence', 'ledger', 'providers', 'router', 'routes', 'tools'],
     'ext-subagent': ['background', 'collaboration', 'tool-policy'],
-    'ext-webchat': ['history', 'uploads'],
+    'ext-webchat': ['history', 'uploads', 'deliveries'],
   };
   const result = new Map();
   for (const group of bundles) {

@@ -298,7 +298,7 @@ describe('v2.1.5 qq-sense 注入、冷却与 Milky 一致性', () => {
     expect(ignoredDispatch).toBe(0);
   });
 
-  it('Milky 也能 observe/prepare-context，撤回可读取缓存原文', async () => {
+  it('Milky 也能 observe/prepare-context，撤回事件列表不带原文', async () => {
     const { ctx, routes } = await setupSense({ recallMode: 'context' });
     const event = {
       platform: 'milky', chatType: 'group', sessionId: 'group:777', groupId: '777',
@@ -315,7 +315,8 @@ describe('v2.1.5 qq-sense 注入、冷却与 Milky 一致性', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     const state = await routes.get('GET /state')!({}, {});
     const rows = (state as { events: Array<{ summary: string; groupId: string; platform: string }> }).events;
-    expect(rows[0]!.summary).toContain('Milky 原消息');
+    expect(rows[0]!.summary).toContain('撤回');
+    expect(JSON.stringify(rows)).not.toContain('Milky 原消息');
     expect(rows[0]).toMatchObject({ groupId: '777', platform: 'milky' });
   });
 });

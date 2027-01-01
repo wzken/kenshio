@@ -1355,8 +1355,8 @@ describe('llm-router multi-protocol drivers (gemini, anthropic, ollama, embed_vi
 
   // ==================== P1-10: 200 内拦截/错误帧 & Ollama 多模态 embedding 下标 ====================
 
-  it('P1-10: Gemini promptFeedback.blockReason falls back before frames, blocked finishReason is fatal after deltas', async () => {
-    // (a) blockReason before any delta -> CONTENT_FILTER -> 立即 fallback（不重试同模）
+  it('P1-10: Gemini stops on promptFeedback.blockReason before frames and blocked finishReason after deltas', async () => {
+    // (a) 模型明确拒绝输入：未出首帧也不切换候选。
     let calls = 0;
     const ctx = new Context();
     await ctx.plugin(llmRouterPlugin, {
@@ -1384,14 +1384,13 @@ describe('llm-router multi-protocol drivers (gemini, anthropic, ollama, embed_vi
     });
     cleanups.push(() => ctx.root.fiber.dispose());
 
-    const res = await ctx.llm.chat({
+    await expect(ctx.llm.chat({
       task: 'chat',
       sessionId: 's-gem-block-before',
       messages: [{ role: 'user', content: 'hi' }],
       onDelta: () => {},
-    });
-    expect(res.text).toBe('safe answer');
-    expect(calls).toBe(2);
+    })).rejects.toMatchObject({ code: 'CONTENT_FILTER', filterStage: 'input', sawEffectiveFrame: false, retryable: false });
+    expect(calls).toBe(1);
 
     // (b) blocked finishReason after partial deltas -> fatal, non-retryable
     let calls2 = 0;
@@ -1425,6 +1424,7 @@ describe('llm-router multi-protocol drivers (gemini, anthropic, ollama, embed_vi
       })
       .catch((e: unknown) => e);
     expect((err as Error).message).toMatch(/SAFETY/);
+    expect(err).toMatchObject({ code: 'CONTENT_FILTER', filterStage: 'output', sawEffectiveFrame: true });
     expect((err as Error & { retryable?: boolean }).retryable).toBe(false);
     expect(calls2).toBe(1);
 

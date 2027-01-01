@@ -16,6 +16,7 @@ import {
   LLM_STREAM_IDLE_MS,
   normalizeFinishReason,
   parseToolArguments,
+  rejectFiltered,
   streamErrorCode,
   UpstreamStreamError,
   withStreamContext,
@@ -186,16 +187,6 @@ function extractGeminiUsage(
   };
 }
 
-/** Gemini 明确表示"内容被拦截/拒绝生成"的 finishReason（STOP/MAX_TOKENS 仍算正常完成）。 */
-const GEMINI_BLOCKED_FINISH_REASONS = new Set([
-  'SAFETY',
-  'RECITATION',
-  'BLOCKLIST',
-  'PROHIBITED_CONTENT',
-  'SPII',
-  'IMAGE_SAFETY',
-]);
-
 interface GeminiParseState {
   text: string; reasoning: string;
   toolCalls: Array<{ id: string; name: string; args: unknown; parseError?: string }>; rawUsage?: Record<string, unknown>;
@@ -210,6 +201,7 @@ function consumeGeminiChunk(
   onDelta?: (delta: { text?: string; reasoning?: string }) => void,
   secrets: readonly string[] = [],
 ): void {
+  rejectFiltered(chunk, state.sawEffectiveFrame);
   if (chunk.usageMetadata && typeof chunk.usageMetadata === 'object') {
     state.rawUsage = chunk.usageMetadata as Record<string, unknown>;
   }
@@ -218,19 +210,6 @@ function consumeGeminiChunk(
     throw new UpstreamStreamError(
       message,
       streamErrorCode(message),
-      state.sawEffectiveFrame,
-      { secrets },
-    );
-  }
-
-  // 200 但 promptFeedback.blockReason 非空：安全策略拦下了输入，不能当成功空回答。
-  const promptFeedback = chunk.promptFeedback as Record<string, unknown> | undefined;
-  const blockReason = promptFeedback?.blockReason;
-  if (typeof blockReason === 'string' && blockReason) {
-    const blockMessage = promptFeedback?.blockReasonMessage;
-    throw new UpstreamStreamError(
-      `Gemini blocked the prompt (blockReason: ${blockReason}${typeof blockMessage === 'string' && blockMessage ? `: ${blockMessage}` : ''})`,
-      LLM_ERROR_CODES.CONTENT_FILTER,
       state.sawEffectiveFrame,
       { secrets },
     );
@@ -268,14 +247,6 @@ function consumeGeminiChunk(
 
   const finishReason = candidate?.finishReason;
   if (typeof finishReason === 'string') state.finishReason = normalizeFinishReason(finishReason);
-  if (typeof finishReason === 'string' && GEMINI_BLOCKED_FINISH_REASONS.has(finishReason)) {
-    throw new UpstreamStreamError(
-      `Gemini stopped generating (finishReason: ${finishReason})`,
-      LLM_ERROR_CODES.CONTENT_FILTER,
-      state.sawEffectiveFrame,
-      { secrets },
-    );
-  }
 }
 
 export async function callGeminiChat(opts: OpenAiChatCallOptions): Promise<ChatResult> {
@@ -291,7 +262,7 @@ export async function callGeminiChat(opts: OpenAiChatCallOptions): Promise<ChatR
     headers: buildGeminiHeaders(opts.endpoint, true),
     body: JSON.stringify(buildGeminiPayload(opts)),
     signal: opts.signal,
-  }, secrets);
+  }, secrets, opts.beforeFetch);
   if (!resp.ok) {
     throw new HttpStatusError(
       resp.status,
@@ -419,6 +390,7 @@ export async function callGeminiEmbed(params: {
   }
 
   const json = (await resp.json()) as { embedding?: { values?: number[] }; embeddings?: Array<{ values?: number[] }> };
+  rejectFiltered(json);
   const rawVectors = isSingle
     ? [json.embedding?.values ?? json.embeddings?.[0]?.values ?? []]
     : (json.embeddings ?? []).map((e) => e.values ?? []);

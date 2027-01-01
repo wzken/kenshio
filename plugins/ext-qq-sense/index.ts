@@ -5,7 +5,6 @@ import {
   writeJsonAtomic,
   Context,
   parseScopeKey,
-  scopeKeyOf,
   type MessageSegment,
   type OutboundMessage,
   type PlatformManager,
@@ -45,7 +44,7 @@ export const schema: PluginConfigSchema = {
   fields: {
     pokeBotMode: modeField('戳一戳机器人', 'respond'),
     pokeOtherMode: modeField('戳一戳他人', 'context'),
-    recallMode: modeField('消息撤回感知', 'context'),
+    recallMode: { ...modeField('消息撤回感知', 'context'), help: '撤回通知不含原文。为保护隐私，唤醒回复也按仅入上下文处理。' },
     memberChangeMode: modeField('成员进退群', 'context'),
     requestMode: modeField('好友/入群申请', 'context'),
     otherNoticeMode: modeField('名片/群名/头衔/精华/表情回应等', 'context'),
@@ -129,13 +128,6 @@ export async function sendQQ(
 // 平台事件感知
 // ---------------------------------------------------------------------------
 
-interface CachedMsg {
-  text: string;
-  senderId: string;
-  senderName: string;
-  at: number;
-}
-
 function noticeScopeOf(event: PlatformNoticeEvent, network: string): ScopeKey | undefined {
   const sessionId = event.sessionId ?? (event.groupId ? `group:${event.groupId}` : event.userId ? `private:${event.userId}` : undefined);
   if (!sessionId) return undefined;
@@ -146,10 +138,6 @@ function noticeScopeOf(event: PlatformNoticeEvent, network: string): ScopeKey | 
   return scope;
 }
 
-const recallCacheKey = (platform: string, scope: ScopeKey, messageId: string): string => JSON.stringify([platform, scope, messageId]);
-
-const MAX_CACHE = 1000;
-const CACHE_TTL_MS = 180_000;
 const FAKE_TAG_RE = /<\/?\s*(?:qq_verified_components|qq_message_id)\b[^>]*>/gi;
 const removedFakeTags = Symbol('qq-sense.removedFakeTags');
 type SanitizedEvent = UnifiedMessageEvent & { [removedFakeTags]?: true };
@@ -205,48 +193,13 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   });
   const modeOf = (key: ModeKey): NoticeMode => modes[key];
 
-  const msgCache = new Map<string, CachedMsg>();
   const lastRespondAt = new Map<string, number>();
   const knownSelfIds = new Map<string, string>();
-
-  const pruneCache = (now = Date.now()): void => {
-    for (const [id, cached] of msgCache) {
-      if (now - cached.at > CACHE_TTL_MS) msgCache.delete(id);
-    }
-  };
-
-  ctx.effect(() => {
-    const timer = setInterval(() => pruneCache(), 30_000);
-    timer.unref?.();
-    return () => {
-      clearInterval(timer);
-      msgCache.clear();
-    };
-  });
 
   ctx.on('bot/message-observe', (event) => {
     if (!isQQPlatform(ctx, event.platform) || event.synthetic) return;
     const rawSelf = (event.raw as Record<string, unknown> | undefined)?.self_id;
     if (rawSelf !== undefined) knownSelfIds.set(event.platform, String(rawSelf));
-    if (!event.messageId) return;
-
-    const text =
-      event.text.trim() || parseComponents(event.segments).items.join(' ') || '[非文本消息]';
-    const clipped = text.length > 2_000 ? `${text.slice(0, 2_000)}…` : text;
-    // The platform has already been identified as QQ, including adapters whose IDs differ from the network.
-    const network = qqNetwork(event.platform);
-    if (!network) return;
-    const scope = event.scopeKey ?? scopeKeyOf({ ...event, platform: network });
-    if (parseScopeKey(scope)?.chatType !== event.chatType || !scope.startsWith(`${network}:`)) return;
-    const cacheKey = recallCacheKey(event.platform, scope, event.messageId);
-    msgCache.delete(cacheKey);
-    msgCache.set(cacheKey, {
-      text: clipped,
-      senderId: event.senderId,
-      senderName: event.senderName,
-      at: Date.now(),
-    });
-    if (msgCache.size > MAX_CACHE) msgCache.delete(msgCache.keys().next().value!);
   });
 
   /**
@@ -337,6 +290,8 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 
     let mode: NoticeMode;
     let text: string;
+    const recall = ['recall', 'group_recall', 'friend_recall'].includes(event.kind);
+    let senderId = event.userId;
 
     if (event.kind === 'poke') {
       const isBot = Boolean(selfId && event.targetId && String(event.targetId) === selfId);
@@ -344,16 +299,14 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       text = isBot
         ? `[QQ事件:戳一戳] 用户 ${event.userId ?? '未知'} 戳了你一下`
         : `[QQ事件:戳一戳] 用户 ${event.userId ?? '未知'} 戳了 ${event.targetId ?? '他人'}`;
-    } else if (event.kind === 'recall' || event.kind === 'group_recall' || event.kind === 'friend_recall') {
-      mode = modeOf('recallMode');
-      const cacheKey = noticeScope && event.messageId ? recallCacheKey(event.platform, noticeScope, event.messageId) : undefined;
-      const cached = cacheKey ? msgCache.get(cacheKey) : undefined;
-      const valid = cached && Date.now() - cached.at <= CACHE_TTL_MS ? cached : undefined;
-      if (cached && !valid && cacheKey) msgCache.delete(cacheKey);
-      const operator = raw.operator_id !== undefined ? String(raw.operator_id) : (event.userId ?? '未知');
-      text = valid
-        ? `[QQ事件:撤回] ${operator} 撤回了 ${valid.senderName}(${valid.senderId}) 的消息(id=${event.messageId})，原内容：${valid.text}`
-        : `[QQ事件:撤回] ${operator} 撤回了一条消息(id=${event.messageId ?? '未知'}，无原文缓存)`;
+    } else if (recall) {
+      // 旧配置中的 respond 也不让模型据此前文猜测、重述已撤回的消息。
+      mode = modeOf('recallMode') === 'off' ? 'off' : 'context';
+      const operator = String(raw.operator_id ?? (event.groupId ? '' : event.userId ?? ''));
+      senderId = /^\d{1,20}$/.test(operator) ? operator : undefined;
+      text = senderId && event.userId && senderId !== event.userId
+        ? '[QQ事件:撤回] 群管理人员撤回了他人的一条消息'
+        : '[QQ事件:撤回] 一条消息已撤回';
     } else if (event.kind === 'group_increase' || event.kind === 'group_decrease') {
       mode = modeOf('memberChangeMode');
       const sub = String(raw.sub_type ?? (event.kind === 'group_increase' ? 'approve' : 'leave'));
@@ -443,8 +396,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     // bot_offline/bot_status 的主体就是机器人自身，必须保留为可感知的系统事件。
     if (
       selfId
-      && event.userId
-      && String(event.userId) === selfId
+      && senderId === selfId
       && event.kind !== 'bot_offline'
       && event.kind !== 'bot_status'
     ) {
@@ -472,14 +424,14 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       chatType: scopeKey.startsWith(`${network}:group:`) ? 'group' : 'private',
       sessionId,
       groupId: event.groupId,
-      senderId: event.userId ?? 'system',
-      senderName: event.userId ? `QQ用户${event.userId}` : 'QQ系统',
+      senderId: senderId ?? 'system',
+      senderName: senderId ? `QQ用户${senderId}` : 'QQ系统',
       isAtBot: mode === 'respond',
       isReplyToBot: false,
       observeOnly: mode === 'context',
       text,
       synthetic: true,
-      raw: { ...raw, __qqNoticeKind: event.kind },
+      raw: recall ? { __qqNoticeKind: 'recall' } : { ...raw, __qqNoticeKind: event.kind },
       reply: (content) => sendQQ(ctx, sessionId, content, event.platform),
     };
 
@@ -492,7 +444,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       await ingress.submit(syntheticEvent);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      recordEvent(event, `${text} [响应失败：${message}]`, mode, 'error');
+      recordEvent(event, recall ? `${text} [响应失败]` : `${text} [响应失败：${message}]`, mode, 'error');
     }
   });
 

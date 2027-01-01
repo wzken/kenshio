@@ -26,6 +26,7 @@ import { modeNames } from '../extensions/persona-preview';
 import { ParticipationPicker } from './ParticipationPicker';
 
 const DEFAULT_TIMEZONE = 'system';
+const DEFAULT_QUIET_HOURS = { start: '23:00', end: '08:00' };
 const DEFAULT_HUSH_KEYWORDS = ['闭嘴', '别吵', '别插嘴', '别说话', '好吵', '安静点', '退下', '滚'];
 const DEFAULT_REACT_EMOJIS = ['76', '128077', '63'];
 
@@ -84,14 +85,15 @@ function hhmm(hour: number): string {
   return `${String(hour).padStart(2, '0')}:00`;
 }
 
-function defaults(scopeKey: string): Required<Omit<StudioProactiveConfig, 'suppressedUntil' | 'participation'>> & {
+function defaults(scopeKey: string): Required<Omit<StudioProactiveConfig, 'suppressedUntil' | 'participation' | 'quietHours'>> & {
   participation?: StudioProactiveConfig['participation'];
+  quietHours?: StudioProactiveConfig['quietHours'];
   suppressedUntil: number | null;
 } {
   return {
     enabled: false,
     allowedScopes: scopeKey ? [scopeKey] : [],
-    quietHours: { start: '23:00', end: '08:00' },
+    quietHours: { ...DEFAULT_QUIET_HOURS },
     timezone: DEFAULT_TIMEZONE,
     suppressedUntil: null,
     hourlyQuota: 3,
@@ -163,14 +165,15 @@ function defaults(scopeKey: string): Required<Omit<StudioProactiveConfig, 'suppr
 
 type NormalizedProactive = ReturnType<typeof defaults>;
 
-function normalize(input: StudioProactiveConfig | null, scopeKey: string): NormalizedProactive {
+export function proactiveDraft(input: StudioProactiveConfig | null, scopeKey: string): NormalizedProactive {
   const base = defaults(scopeKey);
   if (!input) return base;
   return {
     participation: input.participation,
     enabled: input.enabled === true && input.allowedScopes?.includes(scopeKey) === true,
     allowedScopes: Array.isArray(input.allowedScopes) ? [...input.allowedScopes] : base.allowedScopes,
-    quietHours: input.quietHours ?? base.quietHours,
+    // No stored interval is different from explicitly choosing the displayed suggestion.
+    quietHours: input.quietHours,
     timezone: typeof input.timezone === 'string' && input.timezone.trim() ? input.timezone.trim() : base.timezone,
     suppressedUntil: typeof input.suppressedUntil === 'number' && input.suppressedUntil > 0 ? input.suppressedUntil : null,
     hourlyQuota: clampNum(input.hourlyQuota, base.hourlyQuota, 0, 1000, true),
@@ -232,6 +235,16 @@ function normalize(input: StudioProactiveConfig | null, scopeKey: string): Norma
       keywords: Array.isArray(input.hush?.keywords) ? [...input.hush.keywords] : base.hush.keywords,
     },
   };
+}
+
+/** Preserve the actual saved allowlist and settings not edited in this draft. */
+export function mergeProactiveChanges(stored: StudioProactiveConfig, before: StudioProactiveConfig, payload: StudioProactiveConfig): StudioProactiveConfig {
+  const changes = Object.entries(payload).filter(([key, value]) =>
+    JSON.stringify(value) !== JSON.stringify(before[key as keyof StudioProactiveConfig]));
+  const next = { ...stored, ...Object.fromEntries(changes) };
+  if (!payload.participation) delete next.participation;
+  if (!payload.timezone) delete next.timezone;
+  return next;
 }
 
 function applyPreset(current: NormalizedProactive, preset: PresetId): NormalizedProactive {
@@ -485,14 +498,14 @@ export function ProactiveConfigCard({
   proactive: StudioProactive | null;
   onSaved: () => void;
 }): React.JSX.Element {
-  const [config, setConfig] = React.useState<NormalizedProactive>(() => normalize(proactive?.config ?? null, scopeKey));
+  const [config, setConfig] = React.useState<NormalizedProactive>(() => proactiveDraft(proactive?.config ?? null, scopeKey));
   const [saving, setSaving] = React.useState(false);
   const [review, setReview] = React.useState<StudioProactiveConfig>();
   const [conflict, setConflict] = React.useState(false);
   const scope = parseScopeKey(scopeKey);
   const group = scope?.chatType === 'group';
   const supportsLive = /^(?:qq|telegram)(?:-[a-z][a-z0-9_]{0,23})?$/.test(scope?.network ?? '');
-  const saved = React.useMemo(() => normalize(proactive?.config ?? null, scopeKey), [proactive, scopeKey]);
+  const saved = React.useMemo(() => proactiveDraft(proactive?.config ?? null, scopeKey), [proactive, scopeKey]);
   const dirty = JSON.stringify(config) !== JSON.stringify(saved);
   const touched = React.useRef(new Set<keyof NormalizedProactive>());
   const live = group && (config.participation === 'natural' || config.participation === 'lively');
@@ -521,8 +534,9 @@ export function ProactiveConfigCard({
   };
 
   const telemetry = proactive?.telemetry;
-  const start = padHour(config.quietHours?.start ?? '23:00', 23);
-  const end = padHour(config.quietHours?.end ?? '08:00', 8);
+  const quietDraft = config.quietHours ?? DEFAULT_QUIET_HOURS;
+  const start = padHour(quietDraft.start, 23);
+  const end = padHour(quietDraft.end, 8);
   const quietWrap = start > end;
   const quietSegments = quietWrap
     ? [{ left: (start / 24) * 100, width: ((24 - start) / 24) * 100 }, { left: 0, width: (end / 24) * 100 }]
@@ -567,7 +581,7 @@ export function ProactiveConfigCard({
       enabled: source.enabled === true,
       // 主动互动卡只服务当前空间；总开关即本空间白名单，不再维护全站多选列表。
       allowedScopes: source.enabled === true && scopeKey ? [scopeKey] : [],
-      quietHours: { ...source.quietHours, start: hhmm(padHour(source.quietHours.start, 23)), end: hhmm(padHour(source.quietHours.end, 8)) },
+      ...(source.quietHours ? { quietHours: source.quietHours } : {}),
       ...(source.timezone === 'system' ? {} : { timezone: source.timezone }),
       suppressedUntil: source.suppressedUntil,
       hourlyQuota: clampNum(source.hourlyQuota, 3, 0, 1000, true),
@@ -640,17 +654,7 @@ export function ProactiveConfigCard({
   const reviewChanges = () => {
     if (!scopeKey || saving || !proactive || conflict) return;
     const payload = buildPayload(config);
-    if (proactive.config) {
-      // A mode-only change must not implicitly enable the scope, rewrite its
-      // allowlist, or install defaults for unrelated advanced settings.
-      const before = buildPayload(saved);
-      const changes = Object.entries(payload).filter(([key, value]) =>
-        JSON.stringify(value) !== JSON.stringify(before[key as keyof StudioProactiveConfig]));
-      const next = { ...proactive.config, ...Object.fromEntries(changes) };
-      if (!payload.participation) delete next.participation;
-      if (!payload.timezone) delete next.timezone;
-      setReview(next);
-    } else setReview(payload);
+    setReview(proactive.config ? mergeProactiveChanges(proactive.config, buildPayload(saved), payload) : payload);
   };
 
   const save = async (): Promise<void> => {
@@ -712,8 +716,8 @@ export function ProactiveConfigCard({
           onChange={selectParticipation} />}
         {live && <div className="group-policy-summary" role="status">
           <p>{groupLimitSummary(config)}</p>
-          <p>{config.rhythm.enabled ? '热聊时退让' : '热聊保护关闭'} · {config.hush.enabled ? '收到明确制止会暂停' : '负反馈暂停关闭'} · {proactive?.config && !proactive.config.quietHours && !touched.current.has('quietHours')
-            ? '未设免打扰' : `${config.quietHours.start}–${config.quietHours.end} 免打扰`}</p>
+          <p>{config.rhythm.enabled ? '热聊时退让' : '热聊保护关闭'} · {config.hush.enabled ? '收到明确制止会暂停' : '负反馈暂停关闭'} · {config.quietHours
+            ? `${config.quietHours.start}–${config.quietHours.end} 免打扰` : '未设免打扰'}</p>
           {proactive?.config && config.participation !== saved.participation && <p>切换相处方式不会改动已保存的频率限制，可在「详细参数」另行调整。</p>}
         </div>}
         {!config.participation && <details open={!group}>
@@ -884,13 +888,17 @@ export function ProactiveConfigCard({
             </div>
 
             <div>
-              <div className="mb-1 flex items-center justify-between text-[12px] text-zinc-600 dark:text-zinc-300">
-                <span className="font-medium">免打扰安静时段</span>
-                <span className="font-mono">{hhmm(start)} → {hhmm(end)}</span>
+              <div className="mb-1 flex flex-wrap items-center justify-between gap-1 text-[12px] text-zinc-600 dark:text-zinc-300">
+                <span className="font-medium">{config.quietHours ? '免打扰安静时段' : '未设免打扰'}</span>
+                {config.quietHours
+                  ? <span className="font-mono">{quietDraft.start} → {quietDraft.end}</span>
+                  : <Button variant="outline" size="xs" onClick={() => update('quietHours', { ...quietDraft })}>
+                      使用 {quietDraft.start}–{quietDraft.end}
+                    </Button>}
               </div>
               <div className="relative h-3 overflow-hidden rounded-full border border-zinc-200 bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-900">
                 <div className="absolute inset-0 bg-[repeating-linear-gradient(90deg,transparent_0,transparent_calc(4.166%-1px),rgba(127,127,127,.2)_calc(4.166%-1px),rgba(127,127,127,.2)_4.166%)]" />
-                {quietSegments.map((segment, index) => (
+                {config.quietHours && quietSegments.map((segment, index) => (
                   <div
                     key={index}
                     className="absolute inset-y-0 bg-teal-500/45 dark:bg-teal-400/40"
@@ -901,21 +909,23 @@ export function ProactiveConfigCard({
               <div className="mt-1.5 flex items-center gap-2 text-[12px] text-zinc-500">
                 <span>起</span>
                 <input
+                  aria-label="免打扰开始小时"
                   type="number"
                   min={0}
                   max={23}
                   className="h-7 w-14 rounded-lg border border-black/[0.1] bg-white px-2 font-mono text-[12px] dark:border-white/[0.1] dark:bg-[#101216]"
                   value={start}
-                  onChange={(e) => update('quietHours', { ...config.quietHours, start: hhmm(clampNum(e.target.value, 23, 0, 23, true)) })}
+                  onChange={(e) => update('quietHours', { ...quietDraft, start: hhmm(clampNum(e.target.value, 23, 0, 23, true)) })}
                 />
                 <span>止</span>
                 <input
+                  aria-label="免打扰结束小时"
                   type="number"
                   min={0}
                   max={23}
                   className="h-7 w-14 rounded-lg border border-black/[0.1] bg-white px-2 font-mono text-[12px] dark:border-white/[0.1] dark:bg-[#101216]"
                   value={end}
-                  onChange={(e) => update('quietHours', { ...config.quietHours, end: hhmm(clampNum(e.target.value, 8, 0, 23, true)) })}
+                  onChange={(e) => update('quietHours', { ...quietDraft, end: hhmm(clampNum(e.target.value, 8, 0, 23, true)) })}
                 />
                 <span className="text-[11px] text-zinc-400">支持跨午夜</span>
               </div>

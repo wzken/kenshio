@@ -689,6 +689,8 @@ function createEngine(db: Database, options: RecallOptions, inspection?: Inspect
       } : wall;
       const reviewedEvidence = query.automatic ? `AND ${eligibleReviewEvidenceSql('a')}` : '';
       const excluded = [...new Set(query.automatic?.inboundAtomIds ?? [])];
+      const boundary = query.automatic?.boundary;
+      const thread = query.automatic?.nativeThread;
       const timezone = typeof options.timezone === 'function' ? options.timezone() : options.timezone;
       const timeStarted = performance.now();
       const calendar = calendarRecallClause(query.text, viewer.now, timezone);
@@ -699,9 +701,19 @@ function createEngine(db: Database, options: RecallOptions, inspection?: Inspect
         sql: `(${privacyClause.sql}) AND ${learnableAtomSql('a')}
               ${viewerVeto ? `AND ${memoryConsentSql('a', 'viewer')}` : ''} AND (a.expires_at IS NULL OR a.expires_at > ?)
               ${excluded.length > 0 ? `AND a.id NOT IN (${placeholders(excluded.length)})` : ''} ${reviewedEvidence}
+              ${boundary ? `AND (a.kind<>'utterance' OR a.scope_key<>? OR
+                (a.seq>? AND a.seq NOT IN (SELECT value FROM json_each(?))))` : ''}
+              ${thread === undefined ? '' : `AND (a.kind<>'utterance' OR a.scope_key<>? OR
+                CASE WHEN a.author_id IS NULL AND json_extract(a.meta,'$.source')='reply.send' THEN EXISTS (
+                  SELECT 1 FROM atoms parent WHERE parent.id=json_extract(a.meta,'$.impulseId')
+                    AND parent.scope_key=a.scope_key AND parent.visibility=a.visibility AND parent.persona_id IS a.persona_id
+                    AND CASE WHEN json_valid(parent.meta) THEN json_extract(parent.meta,'$.threadId') IS ? ELSE 0 END)
+                  ELSE json_extract(a.meta,'$.threadId') IS ? END)`}
               ${intent === 'current' ? `AND (a.kind <> 'claim' OR (CASE WHEN json_valid(a.meta) THEN
                 COALESCE(json_extract(a.meta,'$.temporal'),'current')='current' AND json_extract(a.meta,'$.openLoop.status') IS NULL ELSE 0 END))` : ''}`,
-        params: [...privacyClause.params, ...(viewerVeto ? [viewer.scopeKey] : []), viewer.now, ...excluded],
+        params: [...privacyClause.params, ...(viewerVeto ? [viewer.scopeKey] : []), viewer.now, ...excluded,
+          ...(boundary ? [query.scopeKey, boundary.floorSeq, JSON.stringify(boundary.excludedSeqs)] : []),
+          ...(thread === undefined ? [] : [query.scopeKey, thread, thread])],
       };
       const clause: PrivacyClause = dateFilter ? {
         sql: `${baseClause.sql} AND (${dateFilter.sql})`,

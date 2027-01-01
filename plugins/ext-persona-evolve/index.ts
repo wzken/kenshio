@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   registerPersonaSnapshotCleanup,
+  scopeKeyOf,
   pluginLogger,
   writeJsonAtomic,
   type Context,
@@ -17,6 +18,41 @@ import {
   type WebuiService,
 } from '#kenshio/sdk';
 import { BLOCK_START, lineDiff, writeBlock } from './block.ts';
+
+const LEARNED = '[表达学习:';
+const expired = '学习依据已失效或无法复核，未应用。请在原群重新学习。';
+// Old learning proposals stored exactly one of the built-in goals and no
+// provenance. Never silently reclassify those pending records as manual edits.
+const legacyGoal = /^(?:减少模板感和机器腔，更像自然的群聊发言|更关注对方情绪，先回应感受再给内容|缩短回复，先给结论再补细节|学习轻松幽默的节奏，但不复制具体梗|结构清楚、措辞准确，不确定的内容明确说明|更善于追问细节、承接话题|贴近群聊整体氛围，不强化单一方向)/u;
+
+function verifyFeature(ctx: Context, persona: PersonaRecord, featureId: string) {
+  if (!/^feature-[a-f0-9]{64}$/.test(featureId)) return;
+  const replies: Record<string, unknown>[] = [];
+  // Synchronous only: no await between checking sources and committing the
+  // optimistic revision. No provider, ambiguous ownership or error => deny.
+  ctx.emit('persona/learn-control', { op: 'verify', featureId, personaId: persona.id, reply: state => replies.push(state) });
+  const state = replies[0];
+  if (replies.length !== 1 || state?.ok !== true || state.revision !== persona.revision || typeof state.block !== 'string'
+    || typeof state.summary !== 'string' || typeof state.scopeKey !== 'string') return;
+  return { block: state.block, scopeKey: state.scopeKey, goal: `${LEARNED}${featureId}] ${state.summary}` };
+}
+
+function checkProposal(ctx: Context, store: PersonaStore, proposal: PersonaEvolutionRecord, event?: UnifiedMessageEvent): string | undefined {
+  const reason = proposal.rationale ?? '';
+  if (!reason.startsWith(LEARNED) && !legacyGoal.test(reason)) return;
+  try {
+    const persona = store.get(proposal.personaId);
+    const featureId = reason.slice(LEARNED.length).split(']')[0]!;
+    const verified = persona && verifyFeature(ctx, persona, featureId);
+    if (persona && verified && verified.goal === reason && persona.revision === proposal.baseRevision
+      && writeBlock(persona.body, verified.block) === proposal.proposedBody) {
+      if (event && (scopeKeyOf(event) !== verified.scopeKey || !ctx.get('auth')?.isAdmin(event))) return '请由原群 Bot 管理员审批。';
+      return;
+    }
+    store.decideEvolution(proposal.id, 'cancelled', expired);
+  } catch { /* Unavailable evidence or a concurrent decision never permits an apply. */ }
+  return expired;
+}
 
 interface EvolutionSnapshot {
   evolutionId: string;
@@ -118,6 +154,7 @@ export async function decideCognitive(
   decision?: string,
   onApplied?: (evolution: PersonaEvolutionRecord, before: PersonaRecord | undefined) => void,
   writable?: () => boolean,
+  signal?: AbortSignal,
 ): Promise<string> {
   const evolution = store.listEvolutions().find((item) => item.id === evolutionId);
   if (!evolution) return `revision ${evolutionId || ''} 不存在。`;
@@ -127,6 +164,9 @@ export async function decideCognitive(
     store.decideEvolution(evolution.id, 'rejected');
     return `已驳回 ${evolution.id}。`;
   }
+  if (decision !== 'approve') return '请明确选择 approve 或 reject。';
+  const refusal = checkProposal(ctx, store, evolution, event);
+  if (refusal) return refusal;
 
   const approval = ctx.get('approval');
   if (!approval) return '没有审批通道，已拒绝（fail-closed），请在控制台启用审批。';
@@ -135,10 +175,12 @@ export async function decideCognitive(
     action: 'persona-apply',
     summary: `应用人格变更 ${evolution.id}（IRIS_EVOLUTION）`,
     sessionId: event?.sessionId ?? 'system',
-    details: `baseRevision=${evolution.baseRevision}`,
-  });
+    details: evolution.rationale?.startsWith(LEARNED)
+      ? { baseRevision: evolution.baseRevision, rationale: evolution.rationale, suggestion: proposalView(store, evolution).blockContent }
+      : `baseRevision=${evolution.baseRevision}`,
+  }, signal);
 
-  if (writable && !writable()) return '人格演化已停用，未应用提案。';
+  if (signal?.aborted || (writable && !writable())) return '人格演化已停用或审批已取消，未应用提案。';
   if (outcome === 'unavailable') {
     return `审批服务不可用（unavailable），未应用 ${evolution.id}；请检查审批通道后重试。`;
   }
@@ -153,6 +195,8 @@ export async function decideCognitive(
   }
 
   try {
+    const stale = checkProposal(ctx, store, evolution, event);
+    if (stale) return stale;
     const before = store.get(evolution.personaId);
     store.decideEvolution(evolution.id, 'allowed-once');
     try {
@@ -339,7 +383,7 @@ function installEvolution(ctx: Context, config: Record<string, unknown>): void {
         const evolutionId = typeof input.id === 'string' && input.id.trim() ? input.id.trim() : parts[0] ?? '';
         const decision = typeof input.decision === 'string' && input.decision.trim()
           ? input.decision.trim()
-          : parts[1] ?? 'approve';
+          : parts[1];
         return decideCognitive(
           personaStore,
           evolutionId,
@@ -352,6 +396,7 @@ function installEvolution(ctx: Context, config: Record<string, unknown>): void {
             call.event?.senderId ? `chat:${call.event.senderId}` : 'approval',
           ),
           writable,
+          call.signal,
         );
       },
     },
@@ -407,10 +452,14 @@ function installEvolution(ctx: Context, config: Record<string, unknown>): void {
   ctx.on('persona/evolution-submit', (request) => {
     const personaStore = store();
     if (!personaStore) { request.reply('人格仓库不可用。'); return; }
+    const persona = typeof request.input.personaId === 'string' && personaStore.get(request.input.personaId);
+    if (!persona || typeof request.input.featureId !== 'string') { request.reply(expired); return; }
+    const verified = verifyFeature(ctx, persona, request.input.featureId);
+    if (!verified || verified.block !== request.input.block) { request.reply(expired); return; }
     const result = proposalRecord(personaStore, {
-      ...(typeof request.input.personaId === 'string' ? { personaId: request.input.personaId } : {}),
-      block: typeof request.input.block === 'string' ? request.input.block : '',
-      ...(typeof request.input.goal === 'string' ? { goal: request.input.goal } : {}),
+      personaId: persona.id,
+      block: verified.block,
+      goal: verified.goal,
       maxBlockChars,
     });
     request.reply(result.ok ? `候选已登记：${result.record.id}（等待审批）` : `提交失败：${result.error}`);
@@ -506,6 +555,10 @@ function installEvolution(ctx: Context, config: Record<string, unknown>): void {
       const evolution = personaStore.listEvolutions().find((item) => item.id === id);
       if (!evolution) return { ok: false, error: `提案 ${id} 不存在。` };
       if (evolution.status !== 'pending') return { ok: false, error: `提案已处理（${evolution.status}）。` };
+      if (decision === 'approve') {
+        const refusal = checkProposal(ctx, personaStore, evolution);
+        if (refusal) return { ok: false, error: refusal };
+      }
       const before = personaStore.get(evolution.personaId);
       const record = personaStore.decideEvolution(id, decision === 'approve' ? 'allowed-once' : 'rejected', note);
       if (decision === 'approve') {

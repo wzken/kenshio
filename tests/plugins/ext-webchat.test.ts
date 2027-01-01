@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context } from '../../src/contracts.ts';
 import { spillToolOutput, resolveToolSpill } from '../../src/engine/tool-spill.ts';
 import * as webchat from '../../plugins/ext-webchat/index.ts';
+import { matchesReceipt, reconcile, type SendAttempt } from '../../web/src/views/webchat/receipts.ts';
+import { cleanVersions } from '../../plugins/ext-webchat/deliveries.ts';
 
 /**
  * ext-webchat 会话持久化：每条消息不再全量读写 sessions.json，
@@ -913,7 +915,7 @@ describe('ext-webchat incremental session persistence', () => {
   });
 
   it.each([
-    { label: 'ingress rejection', receipt: { kind: 'rejected', reason: 'internal-detail' }, error: '消息未被接收，请稍后重试。' },
+    { label: 'ingress rejection', receipt: { kind: 'rejected', reason: 'internal-detail' }, error: '本轮未进入处理流程。' },
     { label: 'actor failure', receipt: { kind: 'turn', result: { ids: [], status: 'failed', error: 'internal-detail', startedAt: 0, finishedAt: 1 } }, error: '本轮执行失败，请稍后重试。' },
     { label: 'turn failure after actor completion', receipt: { kind: 'turn', result: { ids: [], status: 'completed', outcome: 'failed', error: 'internal-detail', startedAt: 0, finishedAt: 1 } }, error: '本轮执行失败，请稍后重试。' },
     { label: 'aborted actor', receipt: { kind: 'turn', result: { ids: [], status: 'aborted', startedAt: 0, finishedAt: 1 } }, error: '本轮已中止。' },
@@ -1273,7 +1275,121 @@ describe('ext-webchat incremental session persistence', () => {
     });
   });
 
-  it('serves workspace files only inside the caller session workspace (traversal & cross-session rejected)', async () => {
+  it('rejects misplaced pairing codes before decoding attachments or publishing history', async () => {
+    const dispatch = vi.fn();
+    const h = await setup(undefined, { dispatch });
+    const sessionId = 'private:codes';
+    const code = `ＫＳ- Ｌ１-\u200b${'F'.repeat(32)}`;
+    for (const extra of [{ text: code }, { quoted: { text: 'x'.repeat(4100) + code } }, { quoted: { senderName: code } }]) {
+      const result = await h.routes.get('POST /send')!({ body: { text: '你好', sessionId, requestId: 'one', ...extra } });
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('关联码') });
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(h.routes.get('GET /sessions/:id/requests/:requestId')!({ params: { id: sessionId, requestId: 'one' } })).toMatchObject({ received: false });
+  });
+
+  it('请求回包丢失后从原行对账；并发、原回合失败和重启均不能再执行，异会话隔离', async () => {
+    const sessionId = 'private:retry';
+    const requestId = 'retry-1';
+    const ids: string[] = [];
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const dispatch: Context['ingress']['submit'] = async event => {
+      ids.push(event.messageId!);
+      event.onProgress?.({ kind: 'tool_end', tool: 'create_task' });
+      await hold;
+      throw new Error('结果未确认');
+    };
+    const h = await setup(undefined, { dispatch });
+    const sse = openSse(h.routes, sessionId);
+    const post = h.routes.get('POST /send')!;
+    const lookup = h.routes.get('GET /sessions/:id/requests/:requestId')!;
+    const params = { id: sessionId, requestId };
+    const body: SendAttempt = { sessionId, requestId, text: '请帮忙处理', chatType: 'private', isAtBot: true,
+      files: [{ name: 'x.txt', data: 'data:text/plain;base64,YQ==' }], quoted: { text: '上次', senderName: '我' } };
+    expect(lookup({ params })).toMatchObject({ received: false });
+    const first = post({ body });
+    const replay = await post({ body });
+    expect(replay).toMatchObject({ ok: true, received: true, duplicate: true, requestId, message: { atomId: ids[0] } });
+    expect(ids).toHaveLength(1);
+    const receipt = lookup({ params });
+    expect(receipt.message).toEqual(replay.message);
+    expect(receipt.message.files).toEqual([{ name: 'x.txt' }]);
+    expect(lookup({ params: { ...params, id: 'private:else' } })).toMatchObject({ received: false });
+    expect(sse.res.frames.join('')).not.toMatch(/requestHash|✓/);
+    expect(JSON.stringify([receipt, historyPage(h, sessionId)])).not.toContain('requestHash');
+    expect(parseSseFrames(sse.res).filter(frame => frame.event === 'message_saved')).toHaveLength(1);
+    await expect(reconcile(body, async url => {
+      expect(url).toContain('/sessions/private%3Aretry/requests/retry-1');
+      return receipt;
+    })).resolves.toEqual(receipt.message);
+    for (const change of [{ text: '另外一条' }, { quoted: null }, { files: [{ name: 'x.txt', data: 'data:text/plain;base64,Yg==' }] }]) {
+      expect(await post({ body: { ...body, ...change } })).toMatchObject({ ok: false, conflict: true });
+    }
+    release();
+    expect(await first).toMatchObject({ ok: false, received: true, message: receipt.message });
+    expect(await post({ body })).toMatchObject({ duplicate: true });
+    for (let i = 0; i < 110; i++) await h.send(sessionId, `later ${i}`);
+    sse.close();
+    await h.ctx.root.fiber.dispose();
+    const restarted = await setup(h.dir, { dispatch });
+    expect(restarted.routes.get('GET /sessions/:id/requests/:requestId')!({ params })).toEqual(receipt);
+    expect(await restarted.routes.get('POST /send')!({ body })).toMatchObject({ duplicate: true, message: receipt.message });
+    expect(ids).toHaveLength(1);
+    await restarted.routes.get('POST /send')!({ body: { ...body, sessionId: 'private:else' } });
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).not.toBe(ids[1]);
+  });
+
+  it('同号斜杠写操作只提交一次，回执不泄露参数；非法编号不落盘', async () => {
+    const dispatch = vi.fn(async () => ({ kind: 'handled' as const }));
+    const h = await setup(undefined, { dispatch, isSlashOnlyCommand: () => true });
+    const post = h.routes.get('POST /send')!;
+    const sessionId = 'private:control';
+    const body = { sessionId, requestId: 'approve-1', text: '/approve secret private reason' };
+    for (const requestId of ['', '../q', 'x'.repeat(97), null, 1]) expect((await post({ body: { ...body, requestId } })).ok).toBe(false);
+    expect(h.routes.get('GET /sessions')!({}).sessions).toEqual([]);
+    const results = await Promise.all([post({ body }), post({ body })]);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(results[1]).toMatchObject({ duplicate: true, message: { text: '/approve' } });
+    expect(JSON.stringify(results)).not.toMatch(/secret|requestHash/);
+    expect(await post({ body: { ...body, text: '/approve other' } })).toMatchObject({ conflict: true });
+  });
+
+  it('带编号的新会话索引未写入时不发布、不执行，重试仍可首次送达', async () => {
+    const dispatch = vi.fn(async () => ({ kind: 'handled' as const }));
+    const h = await setup(undefined, { dispatch });
+    const body = { sessionId: 'private:durable', requestId: 'once', text: '测试' };
+    const post = h.routes.get('POST /send')!;
+    const sse = openSse(h.routes, body.sessionId);
+    const storePath = path.join(h.dir, 'plugin-data/ext-webchat/sessions.json');
+    fs.mkdirSync(storePath, { recursive: true });
+    expect(await post({ body })).toMatchObject({ ok: false, received: false });
+    expect(sse.res.frames.join('')).not.toContain('event: message_saved');
+    expect(dispatch).not.toHaveBeenCalled();
+    fs.rmdirSync(storePath);
+    expect(await post({ body })).toMatchObject({ ok: true, received: true });
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(storePath)).toBe(true);
+    sse.close();
+  });
+
+  it('前端仅接受已保存且同会话同编号的用户行，查询失败不变更草稿与附件引用', async () => {
+    const attempt: SendAttempt = { sessionId: 'private:test', requestId: 'r', chatType: 'private', text: '改改', isAtBot: true,
+      quoted: { messageId: 'u', senderName: '我', text: '引用原文' }, files: [{ delivery: { cursor: 8, path: 'x.md', sha256: 'a'.repeat(64) } }] };
+    const draft = structuredClone(attempt);
+    const message = { role: 'user' as const, text: '改改', atomId: 'x', cursor: 100, ts: '2026-01-01', requestId: 'r' };
+    const receipt = { ok: true, received: true, requestId: 'r', sessionId: attempt.sessionId, message };
+    expect(matchesReceipt(attempt, 'group:test', message)).toBe(false);
+    for (const change of [{ snapshot: true }, { requestId: 'old' }, { role: 'assistant' as const }, { atomId: '' }, { cursor: 0 }]) {
+      await expect(reconcile(attempt, async () => ({ ...receipt, message: { ...message, ...change } }))).rejects.toThrow();
+    }
+    await expect(reconcile(attempt, async () => ({ ...receipt, received: false, message: undefined }))).resolves.toBeUndefined();
+    await expect(reconcile(attempt, async () => { throw new Error('offline'); })).rejects.toThrow('offline');
+    expect(attempt).toEqual(draft);
+  });
+
+  it('未交付的工作区文件不能凭路径读取（包括同一会话）', async () => {
     const h = await setup();
     const scopeKey = 'web:private:s1';
     const scopeHash = crypto.createHash('sha256').update(scopeKey).digest('hex').slice(0, 16);
@@ -1297,11 +1413,11 @@ describe('ext-webchat incremental session persistence', () => {
     const handler = h.routes.get('GET /file');
     expect(handler).toBeTruthy();
 
-    const ok = makeRes();
-    handler!({ query: { sessionId: 'private:s1', path: 'note.md' } }, ok);
-    expect(ok.status).toBe(200);
-    expect(ok.headers['Content-Disposition']).toContain("filename*=UTF-8''note.md");
-    expect(Buffer.concat(ok.chunks).toString('utf8')).toBe('# 会话笔记');
+    await h.send('private:s1', '无附件');
+    const denied = makeRes();
+    handler!({ query: { sessionId: 'private:s1', path: 'note.md' } }, denied);
+    expect(denied.status).toBe(404);
+    expect(Buffer.concat(denied.chunks).toString('utf8')).not.toContain('会话笔记');
 
     // 绝对路径越出工作区 / 跨会话 / ../ 穿越 / 非法 sessionId 全部 404 或 400。
     const outside = makeRes();
@@ -1334,11 +1450,12 @@ describe('ext-webchat incremental session persistence', () => {
     expect(list({ params }).ok).toBe(false);
     await h.routes.get('POST /send')!({ body: { sessionId: id, text: 'report' } }, {});
     const page = list({ params });
-    expect(page.files).toEqual([{ path: 'report.md', cursor: expect.any(Number), ts: expect.any(String) }]);
+    expect(page.files).toEqual([{ path: 'report.md', cursor: expect.any(Number), ts: expect.any(String),
+      bytes: 6, archived: true, sha256: crypto.createHash('sha256').update('report').digest('hex') }]);
     expect(JSON.stringify(page)).not.toContain('private message');
     const download = (file: string) => {
       const res = { writeHead: vi.fn(), end: vi.fn() };
-      h.routes.get('GET /file')!({ query: { sessionId: id, path: file, delivery: page.files[0].cursor } }, res);
+      h.routes.get('GET /file')!({ query: { sessionId: id, path: file, delivery: page.files[0].cursor, sha256: page.files[0].sha256 } }, res);
       return res.writeHead.mock.calls[0]?.[0];
     };
     expect(download('report.md')).toBe(200);
@@ -1350,6 +1467,129 @@ describe('ext-webchat incremental session persistence', () => {
     h.routes.get('DELETE /sessions/:id')!({ params });
     expect(download('report.md')).toBe(404);
     expect(list({ params }).ok).toBe(false);
+  });
+
+  it('同名覆盖保留各次交付的字节；继续编辑复用本会话该版，拒绝伪造锚点、跨会话或混入上传', async () => {
+    const id = 'private:versions';
+    const inbound: string[] = [];
+    const h = await setup(undefined, { dispatch: async event => {
+      if (event.files) inbound.push(Buffer.from(event.files[0]!.data!).toString('utf8'));
+      else await event.reply({ text: '文件', files: [{ file: path.join(root, '记录.md'), name: '记录.md' }],
+        deliverables: [{ kind: 'markdown', path: '记录.md' }] });
+      return { kind: 'handled' };
+    } });
+    const root = path.join(h.dir, 'workspaces', crypto.createHash('sha256').update(`web:${id}`).digest('hex').slice(0, 16));
+    fs.mkdirSync(root, { recursive: true });
+    const file = path.join(root, '记录.md');
+    const send = h.routes.get('POST /send')!;
+    const versions = ['最早一版', '同名更改'];
+    for (const text of versions) {
+      fs.writeFileSync(file, text);
+      const sent = await send({ body: { sessionId: id, text } });
+      expect(sent.replies[0].versions).toHaveLength(1);
+      expect(JSON.stringify(sent)).not.toContain(root);
+    }
+    fs.writeFileSync(file, '尚未交付');
+    const list = h.routes.get('GET /sessions/:id/deliveries')!({ params: { id } });
+    expect(list.files).toHaveLength(2);
+    const [latest, first] = list.files;
+    expect(first.path).toBe(latest.path);
+    expect(first.sha256).not.toBe(latest.sha256);
+    const download = (item: { cursor: number; sha256: string; path: string }, sessionId = id) => {
+      const res = Object.assign(fakeSseRes(), { end: vi.fn() });
+      h.routes.get('GET /file')!({ query: { sessionId, path: item.path, delivery: item.cursor, sha256: item.sha256 } }, res);
+      return res;
+    };
+    expect(download(first).end).toHaveBeenCalledWith(Buffer.from(versions[0]!));
+    expect(download(latest).end).toHaveBeenCalledWith(Buffer.from(versions[1]!));
+    expect(download(first).headers['Content-Disposition']).toContain(encodeURIComponent(first.path));
+    expect(download(first).headers['X-Content-Type-Options']).toBe('nosniff');
+    const user = historyPage(h, id).messages[0];
+    const edit = (delivery: unknown, sessionId = id, extra = {}) => send({ body: { sessionId, requestId: 'edit-1', text: '继续改', files: [{ delivery, ...extra }] } });
+    for (const forged of [{ ...first, cursor: user.cursor }, { ...first, sha256: latest.sha256 }, { ...first, path: file },
+      { ...first, path: '../记录.md' }, { ...first, path: 'other.md' }, { ...first, sha256: undefined }]) {
+      expect(download(forged).status).toBe(404);
+      expect((await edit(forged)).ok).toBe(false);
+    }
+    const branch = h.routes.get('POST /sessions/:id/branch')!({ params: { id }, body: { cursor: user.cursor, atomId: user.atomId } });
+    expect(download(first, branch.session.id).status).toBe(404);
+    expect((await edit(first, branch.session.id)).ok).toBe(false);
+    expect((await edit(first, id, { data: 'data:text/plain;base64,YQ==' })).ok).toBe(false);
+    expect((await edit(first)).ok).toBe(true);
+    expect(inbound).toEqual([versions[0]]);
+    expect(fs.readFileSync(file, 'utf8')).toBe('尚未交付');
+    const cache = path.join(h.dir, 'cache', 'ext-webchat');
+    const snapshot = path.join(cache, fs.readdirSync(cache).find(name => name.endsWith(first.sha256))!);
+    fs.writeFileSync(snapshot, '伪造内容');
+    expect(download(first).status).toBe(404);
+    fs.utimesSync(snapshot, new Date(0), new Date(0));
+    cleanVersions(h.dir);
+    expect(fs.existsSync(snapshot)).toBe(false);
+    expect(download(first).status).toBe(404);
+    expect(await edit(first)).toMatchObject({ duplicate: true });
+    expect(inbound).toHaveLength(1);
+    fs.writeFileSync(file, versions[0]!);
+    expect(download(first).end).toHaveBeenCalledWith(Buffer.from(versions[0]!));
+    expect(h.routes.get('DELETE /sessions/:id')!({ params: { id } }).ok).toBe(true);
+    expect(fs.readdirSync(cache)).toEqual([]);
+    expect(download(first).status).toBe(404);
+  });
+
+  it('无摘要的旧记录不能用当前同名原件冒充历史，软硬链接或隐藏段不建立可用版本', async () => {
+    const id = 'private:legacy';
+    const h = await setup(undefined, { dispatch: async event => {
+      await event.reply({ text: '包含链接', files: ['alias.md', 'hard.md', '.private/test.md', 'nested/test.md'].map(file => ({ file })) });
+      return { kind: 'handled' };
+    } });
+    await h.send(id, '已有会话');
+    const root = path.join(h.dir, 'workspaces', crypto.createHash('sha256').update(`web:${id}`).digest('hex').slice(0, 16));
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, 'old.md'), '当前内容');
+    const secret = path.join(h.dir, 'test.md');
+    fs.writeFileSync(secret, '无权访问');
+    fs.linkSync(secret, path.join(root, 'hard.md'));
+    fs.symlinkSync(secret, path.join(root, 'alias.md'));
+    fs.symlinkSync(h.dir, path.join(root, 'nested'), 'junction');
+    const history = path.join(h.dir, 'plugin-data', 'ext-webchat', 'messages', `${Buffer.from(id).toString('base64url')}.jsonl`);
+    fs.appendFileSync(history, `${JSON.stringify({ role: 'assistant', ts: '2026-01-01', text: '', atomId: 'old', files: [{ file: 'old.md' }] })}\n`);
+    await h.routes.get('POST /send')!({ body: { sessionId: id, text: '测试' } });
+    const { files } = h.routes.get('GET /sessions/:id/deliveries')!({ params: { id } });
+    expect(files.map((item: { path: string }) => item.path)).toEqual(['alias.md', 'hard.md', 'nested/test.md', 'old.md']);
+    for (const item of files) {
+      expect(item).not.toHaveProperty('sha256');
+      const res = Object.assign(fakeSseRes(), { end: vi.fn() });
+      const sha256 = crypto.createHash('sha256').update('当前内容').digest('hex');
+      h.routes.get('GET /file')!({ query: { path: item.path, sessionId: id, delivery: item.cursor, sha256 } }, res);
+      expect(res.status).toBe(404);
+    }
+    expect(fs.existsSync(path.join(h.dir, 'cache', 'ext-webchat'))).toBe(false);
+  });
+
+  it('超出会话限额后只核验交付摘要，不保存更多副本；另一会话的同名同内容不能共用缓存', async () => {
+    const h = await setup(undefined, { dispatch: async event => {
+      await event.reply({ text: '交付', files: [{ file: 'x.md' }] });
+      return { kind: 'handled' };
+    } });
+    const cache = path.join(h.dir, 'cache', 'ext-webchat');
+    fs.mkdirSync(cache, { recursive: true });
+    const scope = crypto.createHash('sha256').update('web:private:full').digest('hex');
+    for (let i = 0; i < 128; i++) fs.writeFileSync(path.join(cache, `${scope}-${String(i).padStart(64, '0')}`), 'used');
+    for (const id of ['private:other', 'private:full']) {
+      const root = path.join(h.dir, 'workspaces', crypto.createHash('sha256').update(`web:${id}`).digest('hex').slice(0, 16));
+      fs.mkdirSync(root, { recursive: true });
+      const file = path.join(root, 'x.md');
+      fs.writeFileSync(file, '原件');
+      const result = await h.routes.get('POST /send')!({ body: { sessionId: id, text: '文件' } });
+      const [version] = result.replies[0].versions;
+      expect(version.archived).toBe(id === 'private:other');
+      fs.writeFileSync(file, '已覆盖');
+      const res = Object.assign(fakeSseRes(), { end: vi.fn() });
+      h.routes.get('GET /file')!({ query: { sessionId: id, delivery: result.replies[0].cursor, path: 'x.md', sha256: version.sha256 } }, res);
+      expect(res.status).toBe(id === 'private:other' ? 200 : 404);
+    }
+    expect(fs.readdirSync(cache)).toHaveLength(129);
+    h.routes.get('DELETE /sessions/:id')!({ params: { id: 'private:full' } });
+    expect(fs.readdirSync(cache)).toHaveLength(1);
   });
 
   it('downloads a published tool spill within its WebChat scope', async () => {
@@ -1371,11 +1611,13 @@ describe('ext-webchat incremental session persistence', () => {
     for (let i = 0; i < 240; i++) await h.send(sessionId, `later-${i}`);
     const file = h.routes.get('GET /file')!;
     const response = { ...fakeSseRes(), end: vi.fn() };
-    file({ query: { path: spill, sessionId } }, response);
+    const selection = { path: spill, delivery: result.replies[0].cursor, sha256: result.replies[0].versions[0].sha256 };
+    file({ query: { ...selection, sessionId } }, response);
     expect(response.end).toHaveBeenCalledWith(Buffer.from('complete tool output'));
     const denied = fakeSseRes();
-    file({ query: { path: spill, sessionId: 'private:other' } }, denied);
+    file({ query: { ...selection, sessionId: 'private:other' } }, denied);
     expect(denied.status).toBe(404);
+    expect(h.routes.get('GET /sessions/:id/deliveries')!({ params: { id: sessionId }, query: { before: selection.delivery } }).files).toEqual([]);
   });
 
   it('POST /send 接收数据文件并交给 ingress（event.files），用于写入会话工作区', async () => {
@@ -1699,7 +1941,7 @@ describe('ext-webchat incremental session persistence', () => {
  * 没有 headless 浏览器常驻 CI，这里锁住关键钩子，防止回退成只有 iframe 或纯文本。
  */
 describe('WebChatView live-render wiring (static gate)', () => {
-  const source = ['WebChatView.tsx', 'webchat/MessageAttachments.tsx', 'webchat/useRecording.ts', 'webchat/HistorySearch.tsx', 'webchat/history.ts']
+  const source = ['WebChatView.tsx', 'webchat/MessageAttachments.tsx', 'webchat/useRecording.ts', 'webchat/HistorySearch.tsx', 'webchat/history.ts', 'webchat/receipts.ts', 'webchat/deliveries.ts']
     .map((file) => fs.readFileSync(path.resolve('web/src/views', file), 'utf8')).join('\n');
 
   it('loads sessions and sends messages through the extension API', () => {
@@ -1721,11 +1963,57 @@ describe('WebChatView live-render wiring (static gate)', () => {
     expect(source).toContain('/file?');
     expect(source).toContain('authHeaders()');
     expect(source).toContain('URL.createObjectURL');
+    expect(source).toContain('delivery: String(ref.cursor), sha256: ref.sha256');
+    expect(source).toContain('JSON.stringify([sessionId, cursor, version.path, version.sha256])');
+    expect(source).toContain('downloading.has(downloadKey(activeId, message.cursor, version))');
+    expect(source).toContain('disabled={!downloadable || busy}');
+    expect(source).toContain("${busy ? '正在准备下载…' : '下载此版'} · ${version.sha256.slice(0, 8)}");
+    expect(source).toContain('继续编辑此版');
+    const drawer = fs.readFileSync('web/src/components/ArtifactDrawer.tsx', 'utf8');
+    expect(drawer).toContain('loadDelivery(sessionId, item.delivery)');
+    expect(drawer).toContain('downloadDelivery(sessionId, item.delivery');
+    expect(drawer).not.toContain('/ext-webchat/file?');
   });
 
-  it('shows sandbox progress while a task is running', () => {
+  it('只在确认原请求后清掉草稿，重试前先按原编号只读核对', () => {
+    const send = source.slice(source.indexOf('  const send = async'), source.indexOf('  const activeSession ='));
+    expect(send).toContain('const attempt: SendAttempt = retry ??');
+    expect(send).toMatch(/retry && await check\(\)[\s\S]*?api<Receipt>\('POST'/);
+    expect(send).not.toMatch(/setDraft\(''\)|setPendingFiles\(\[\]\)|setQuotedMessage\(null\)/);
+    expect(source).toMatch(/!matchesReceipt\(attempt, id, message\)\) return;[\s\S]*?setPendingFiles\(\[\]\);\s+setQuotedMessage\(null\)/);
+    expect(source).toContain('data-config-dirty={unconfirmed || hasDraft}');
+    expect(source).toContain('核对并重试');
+    expect(source).toContain('仅表示服务器保存了消息，不代表任务成功');
+  });
+
+  it('按完整 UTF-8 请求体判断超限，在锁定草稿或连接 SSE 前停止；413 仍先核对原请求', () => {
+    const send = source.slice(source.indexOf('  const send = async'), source.indexOf('  const activeSession ='));
+    const route = fs.readFileSync('plugins/ext-webchat/index.ts', 'utf8');
+    expect(route).toContain('maxBodyBytes: 32 * 1024 * 1024');
+    expect(source).toContain('const MAX_SEND_BODY_BYTES = 32 * 1024 * 1024');
+    expect(send).toMatch(/new Blob\(\[JSON\.stringify\(attempt\)\]\)\.size > MAX_SEND_BODY_BYTES[\s\S]*?OVERSIZE_NOTICE[\s\S]*?return;[\s\S]*?pendingRef\.current = attempt;[\s\S]*?connectSse\(targetSessionId\)/);
+    expect(send).toMatch(/if \(await check\(\)\) return;[\s\S]*?err\.status === 413 && pendingRef\.current === attempt[\s\S]*?unlock\(\);[\s\S]*?OVERSIZE_NOTICE/);
+    expect(source).toContain('请分批上传附件或缩短正文后再发送');
+    // 两份 12 MiB 的附件编码后正好 32 MiB，还没算请求字段、data URL 前缀、正文和引用。
+    const attempt: SendAttempt = { sessionId: 'private:s', requestId: 'r', chatType: 'private', isAtBot: true,
+      text: '请比较两份报告', files: ['a.txt', 'b.txt'].map(name => ({ name, data: 'data:text/plain;base64,' })) };
+    const body = JSON.stringify(attempt);
+    expect(new Blob([body]).size).toBe(Buffer.byteLength(body));
+    expect(new Blob([body]).size + 2 * (12 * 1024 * 1024 / 3 * 4)).toBeGreaterThan(32 * 1024 * 1024);
+  });
+
+  it('建分支回包前若已起草、录音或发信，只刷新列表，不自动切换清空当前输入', () => {
+    const branch = source.slice(source.indexOf('  const branch = async'), source.indexOf('  const resetComposer ='));
+    expect(source).toContain('const hasDraft = !!draft || !!pendingFiles.length || !!quotedMessage || readingFiles');
+    expect(source).toContain('composerBusyRef.current = hasDraft || recording || transcribing');
+    expect(branch).toMatch(/await api[\s\S]*?if \(pendingRef\.current \|\| composerBusyRef\.current\) \{[\s\S]*?loadSessions\(undefined, 0, true\);[\s\S]*?return;[\s\S]*?selectSession\(result\.session\)/);
+  });
+
+  it('只显示工具与沙箱的等待进度，不凭关键词、计时器或工具结束事件断言成功', () => {
     expect(source).toContain('SANDBOX_HINTS');
-    expect(source).toContain('沙箱任务执行中');
+    expect(source).toContain('正在等待回复或产物');
+    expect(source).toContain('调用结束');
+    expect(source).not.toMatch(/✓|隔离容器就绪|已存入当前会话工作区/);
     expect(source).toContain('sending');
   });
 
@@ -1766,6 +2054,8 @@ describe('WebChatView live-render wiring (static gate)', () => {
     expect(readyHandler).toContain('resolveReady(true)');
     expect(readyHandler).toContain('void loadSessions(sessionId)');
     expect(readyHandler).not.toContain('reconnected');
+    expect(source).toContain('provisionalIdRef.current = targetSessionId;');
+    expect(source).toMatch(/provisionalIdRef\.current === target\) \{[\s\S]*?if \(!next\.some\(item => item\.id === target\)\) return;[\s\S]*?void loadHistory\(target\)/);
   });
 
   it('ties abort and terminal handling to the active session and turn', () => {
@@ -1791,8 +2081,11 @@ describe('WebChatView live-render wiring (static gate)', () => {
     expect(source).toContain('if (session.id === activeIdRef.current) return;');
     expect(source).toContain('sendInFlightRef.current.has(sessionId)');
     expect(source).toContain('sendInFlightRef.current.has(targetSessionId)');
+    expect(source).toContain('const waitingReceipt = !sending && inFlight.has(activeId)');
+    expect(source).toContain('disabled={authDisabled || waitingReceipt ||');
+    expect(source).toContain('正在等待上一条消息的回执，当前草稿尚未发送。');
     expect(source).toMatch(
-      /sendInFlightRef\.current\.delete\(targetSessionId\);\s+if \(activeIdRef\.current !== targetSessionId\) return;/,
+      /sendInFlightRef\.current\.delete\(targetSessionId\);\s+setInFlight\(new Set\(sendInFlightRef\.current\)\);\s+if \(activeIdRef\.current !== targetSessionId\) return;/,
     );
   });
 

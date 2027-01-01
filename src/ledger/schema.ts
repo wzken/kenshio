@@ -620,6 +620,11 @@ export function initLedgerSchema(db: Database, now: number = Date.now()): void {
 
 /** Kernel startup only: settle interrupted work, not part of schema initialization. */
 export function recoverInterruptedTurns(db: Database, now: number): void {
+  // An interrupted model call is not proof of acceptance. Release the
+  // partition's processing barrier without making that input learnable.
+  db.prepare(`UPDATE atoms SET meta=json_set(meta,'$.modelUse','uncertain')
+    WHERE kind='utterance' AND instr(meta,'"modelUse"')>0
+      AND CASE WHEN json_valid(meta) THEN json_extract(meta,'$.modelUse')='pending' END`).run();
   db.prepare(`UPDATE turn_traces
     SET outcome = 'interrupted',
         finished_at = CASE WHEN finished_at > 0 THEN finished_at ELSE MAX(started_at, ?) END,

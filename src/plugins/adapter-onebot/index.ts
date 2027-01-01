@@ -11,6 +11,7 @@ import {
   type ReplyContent,
 } from '../../contracts.ts';
 import { botInstanceRoute } from '../../engine/scope.ts';
+import type { DeliveryGate } from '../jobs/delivery.ts';
 import {
   mapDeliveryContentPaths,
   normalizePathMappings,
@@ -24,6 +25,7 @@ import {
   buildOneBotSendPlan,
   normalizeOneBotMessage,
   normalizeOneBotNotice,
+  qqId,
   resolveForwardFromRaw,
   resolveReplyFromRaw,
   waitForSegmentDelay,
@@ -37,6 +39,13 @@ export const inject: string[] = ['pipeline'];
 
 /** An explicit rejection from the bridge, distinct from an unknown delivery outcome. */
 class OneBotActionRejected extends Error {}
+
+function onlineStatus(value: unknown): boolean | undefined {
+  if (!value || typeof value !== 'object') return;
+  const { online, good } = value as Record<string, unknown>;
+  if (online === false || good === false) return false;
+  return online === true || (online === undefined && good === true) ? true : undefined;
+}
 
 export const schema: PluginConfigSchema = {
   title: 'OneBot v11 协议适配器',
@@ -278,6 +287,8 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
   let versionInfo: OneBotVersionInfo | undefined;
 
   const pendingActions = new Map<string, PendingAction>();
+  // 群名查询和 ingress 门控都可能异步。只跟踪在途标识，不为撤回保留正文。
+  const pendingInputs = new Map<string, AbortController>();
   const groupNameCache = new Map<string, { name: string; expiresAt: number }>();
   /** 分段发泡的取消源：断连/卸载时中止剩余的泡间等待。 */
   let sendAbort = new AbortController();
@@ -320,6 +331,10 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
         reject(Object.assign(new Error(`OneBot WebSocket is not connected (action=${action})`), { code: 'ADAPTER_DISCONNECTED' }));
         return;
       }
+      if (!ready && !/^(?:_?get_|can_|fetch_ptt_text$)/.test(action)) {
+        reject(Object.assign(new Error('OneBot account is not ready'), { code: 'ADAPTER_DISCONNECTED' }));
+        return;
+      }
       const echo = `${echoPrefix}_${Date.now()}_${echoSeq++}`;
       const clear = () => {
         clearTimeout(timer);
@@ -356,6 +371,8 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     replyToMessageId?: string,
     signal: AbortSignal = sendAbort.signal,
   ): Promise<AdapterSendResult> => {
+    if (!transport.isOpen) return { notSent: 'OneBot WebSocket is not connected' };
+    if (!ready) return { notSent: 'OneBot account is not ready' };
     const { actionTimeoutMs, pathMapping, forwardThresholdChars } = strategy;
     const mappedContent = mapDeliveryContentPaths(content, pathMapping);
     const plan = buildOneBotSendPlan({
@@ -458,10 +475,10 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     return resolved;
   };
 
-  const probeVersionInfo = async () => {
+  const probeVersionInfo = async (signal: AbortSignal) => {
     try {
       const data = (await callAction('get_version_info', {})) as Record<string, unknown> | undefined;
-      if (data && typeof data === 'object') {
+      if (!signal.aborted && data && typeof data === 'object') {
         const appName = String(data.app_name ?? 'unknown');
         versionInfo = {
           appName,
@@ -478,22 +495,91 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
   let disconnectedAt = 0;
   let disconnectedReason = '';
   const lifetime = new AbortController();
+  let ready = false;
+  let offline = false;
+  let revision = 0;
+  let lastAccountId: string | undefined;
+  // 回合按账号而不是 socket 存活。断线暂停发送；只有确认同号后，旧回合才能继续。
+  let account = new AbortController();
+  const retireAccount = () => {
+    account.abort();
+    account = new AbortController();
+    lastAccountId = undefined;
+  };
+  let probeTimer: ReturnType<typeof setTimeout> | undefined;
+  const gate: DeliveryGate = {
+    get ready() { return ready && transport.isOpen; },
+    get accountId() { return selfId || (!ready ? lastAccountId : undefined); },
+    signal: lifetime.signal,
+  };
+  ctx.on('platform/delivery-gate', id => id === adapterId ? gate : undefined);
+
+  const acceptAccount = (id: string) => {
+    if (lastAccountId && lastAccountId !== id) retireAccount();
+    if (selfId && selfId !== id) {
+      transport.disconnectChangedAccount();
+      return false;
+    }
+    selfId = lastAccountId = id;
+    return true;
+  };
+
+  // 握手和版本号都不能证明 QQ 在线。显式离线后不再接受旧登录回执。
+  const setOnline = (online: boolean) => {
+    if (!transport.isOpen || lifetime.signal.aborted) return;
+    revision++;
+    offline = !online;
+    if (!online) {
+      ready = false;
+      sendAbort.abort();
+      scheduleProbe();
+    } else if (!ready) {
+      if (!selfId && lastAccountId) retireAccount();
+      ready = true;
+      clearTimeout(probeTimer);
+      probeTimer = undefined;
+      if (sendAbort.signal.aborted) sendAbort = new AbortController();
+      ctx.emit('platform/delivery-ready', adapterId);
+    }
+  };
+
+  // 无心跳的桥可用只读探测恢复；只有未就绪时复查，不轮询正常账号。
+  function scheduleProbe() {
+    if (ready || probeTimer || !transport.isOpen || lifetime.signal.aborted) return;
+    probeTimer = setTimeout(() => {
+      probeTimer = undefined;
+      void probeAccount().finally(scheduleProbe);
+    }, 10_000);
+    probeTimer.unref?.();
+  }
+
+  async function probeAccount(checkStatus = offline): Promise<Record<string, unknown> | undefined> {
+    const started = revision;
+    try {
+      const data = await callAction(checkStatus ? 'get_status' : 'get_login_info', {}, Math.min(strategy.actionTimeoutMs, 5000));
+      if (started !== revision || !transport.isOpen || lifetime.signal.aborted) return;
+      if (checkStatus) {
+        const online = onlineStatus(data);
+        if (online !== undefined) setOnline(online);
+        return;
+      }
+      const login = data as Record<string, unknown> | undefined;
+      const id = qqId(login?.user_id);
+      if (!offline && id && acceptAccount(id)) {
+        setOnline(onlineStatus(login) !== false);
+        return login;
+      }
+    } catch { /* 兼容不支持登录查询但实现了状态查询的桥。 */ }
+    if (!checkStatus && started === revision && !ready && transport.isOpen) return probeAccount(true);
+  }
 
   /**
    * 接入提醒：连接建立（含 NapCat 自动重连）写入运行日志（WebUI 日志流可见）。
    * 断开时通道已断，因此不尝试发消息，只记 warn 日志；断开时间/原因留到下一次接入日志里说明。
    */
-  const announceConnected = async (probed: Promise<void>): Promise<void> => {
-    await probed;
-    if (lifetime.signal.aborted) return;
-    let login: Record<string, unknown> | undefined;
-    try {
-      const data = await callAction('get_login_info', {});
-      if (data && typeof data === 'object') login = data as Record<string, unknown>;
-    } catch {
-      // 拿不到登录信息不影响提醒，退回心跳学到的 selfId
-    }
-    if (lifetime.signal.aborted) return;
+  const announceConnected = async (signal: AbortSignal): Promise<void> => {
+    const [, login] = await Promise.all([probeVersionInfo(signal), probeAccount().finally(scheduleProbe)]);
+    if (signal.aborted || !gate.ready) return;
     const uin = String(login?.user_id ?? '') || selfId || '未知';
     const nickname = typeof login?.nickname === 'string' ? login.nickname.trim() : '';
     const app = versionInfo ? `${versionInfo.appName} ${versionInfo.appVersion}`.trim() : '未知协议端';
@@ -511,6 +597,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       return;
     }
 
+    if (!payload || typeof payload !== 'object' || lifetime.signal.aborted) return;
     if (typeof payload.echo === 'string' && pendingActions.has(payload.echo)) {
       const pending = pendingActions.get(payload.echo)!;
       pendingActions.delete(payload.echo);
@@ -532,11 +619,10 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       return;
     }
 
-    if (payload.self_id !== undefined && !selfId) {
-      selfId = String(payload.self_id);
-    }
-
     const postType = payload.post_type;
+    if (!postType || !transport.isOpen) return;
+    const frameSelf = qqId(payload.self_id);
+    if (frameSelf && !acceptAccount(frameSelf)) return;
     const effectiveSelfId = selfId
       || (payload.self_id !== undefined ? String(payload.self_id) : '');
 
@@ -559,18 +645,39 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
         transport.resetHeartbeatWatchdog(
           typeof payload.interval === 'number' ? payload.interval : undefined,
         );
+        const online = onlineStatus(payload.status);
+        if (online !== undefined) setOnline(online);
+        else if (!offline && frameSelf && payload.status === undefined) setOnline(true);
+      } else if (payload.meta_event_type === 'lifecycle') {
+        if (payload.sub_type === 'disable') setOnline(false);
+        if (payload.sub_type === 'enable') setOnline(true);
       }
       return;
     }
 
     if (postType === 'notice' || postType === 'request') {
+      if (postType === 'notice' && payload.notice_type === 'bot_offline') setOnline(false);
+      if (postType === 'notice' && payload.notice_type === 'bot_status') {
+        const online = onlineStatus(payload.status) ?? onlineStatus(payload);
+        if (online !== undefined) setOnline(online);
+      }
       const notice = normalizeOneBotNotice(payload as OneBotRawEvent, route);
       if (notice) {
+        if (postType === 'notice' && (payload.notice_type === 'group_recall' || payload.notice_type === 'friend_recall')
+          && notice.messageId && notice.userId) {
+          // user_id 是原作者，operator_id 可能是群管理者。仅使对应来源失效，不代人取消后台任务。
+          const session = notice.groupId ? `group:${notice.groupId}` : `private:${notice.userId}`;
+          const invalidated = ctx.get('ingress')?.invalidateSource?.({
+            platform: adapterId, kind: 'recall', senderId: notice.userId, messageId: notice.messageId,
+            scopeKey: notice.groupId ? `${network}:group:${notice.groupId}` : `${network}:private:${notice.userId}`,
+          });
+          if (!invalidated) pendingInputs.get(`${session}:${notice.userId}:${notice.messageId}`)?.abort();
+        }
         // 退群收权走 PlatformManager → onNotice → PrivacyWall.handleNotice；
         // 失败不影响后续 bot/platform-event 派发（qq-sense / qq-notify 仍要收到）。
         try {
           const platform = ctx.get('platform') as { ingestNotice?: (input: { adapterId: string; raw: unknown }) => unknown } | undefined;
-          platform?.ingestNotice?.({ adapterId, raw: payload });
+          platform?.ingestNotice?.({ adapterId, raw: notice.raw });
         } catch (err) {
           log.error('notice ingest failed', err);
         }
@@ -591,31 +698,38 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     if (postType === 'message') {
       const rawMsg = payload as OneBotRawMessage;
       const isGroup = rawMsg.message_type === 'group';
+      if ((isGroup ? qqId(rawMsg.group_id) : rawMsg.message_type === 'private') && qqId(rawMsg.user_id) && rawMsg.message_id !== undefined) {
+        setOnline(true);
+      }
       const msgId = rawMsg.message_id !== undefined ? String(rawMsg.message_id) : undefined;
       const targetSessionId = isGroup
         ? `group:${rawMsg.group_id ?? 'unknown'}`
         : `private:${rawMsg.user_id ?? 'unknown'}`;
 
-      const event = await normalizeOneBotMessage({
-        raw: rawMsg,
-        route,
-        selfId,
-        isBotMessageId,
-        getGroupName: getGroupNameCached,
-        getRecord: getRecordForAsr,
-        replyFn: async (content) => {
-          const normalized = applyReplyQuotePolicy(content, strategy.replyWithQuote);
-          const result = await sendReply(targetSessionId, normalized, msgId);
-          if ('notSent' in result) throw new Error(result.notSent);
-        },
-      });
-      if (lifetime.signal.aborted) return;
-
-      // v2 主线唯一入口：ingress 内部完成 handleControl → platform.ingest → TurnRunner。
-      // v2.1.11 起没有 v1 dispatch 回滚路径：缺少 ingress 视为内核装配错误，直接拒绝。
-      const ingress = ctx.get('ingress');
-      if (!ingress) throw new Error('ingress 未装配：入站主链缺失（v1 dispatch 已在 2.1.11 移除）');
-      await ingress.submit(event, lifetime.signal);
+      const key = msgId && `${targetSessionId}:${rawMsg.user_id}:${msgId}`;
+      if (key && pendingInputs.has(key)) return;
+      const input = new AbortController();
+      if (key) pendingInputs.set(key, input);
+      const signal = AbortSignal.any([lifetime.signal, account.signal, input.signal]);
+      const connectionSignal = sendAbort.signal;
+      try {
+        const event = await normalizeOneBotMessage({
+          raw: rawMsg, route, selfId, isBotMessageId,
+          getGroupName: getGroupNameCached,
+          getRecord: getRecordForAsr,
+          replyFn: async (content) => {
+            const normalized = applyReplyQuotePolicy(content, strategy.replyWithQuote);
+            const result = await sendReply(targetSessionId, normalized, msgId, AbortSignal.any([sendAbort.signal, signal]));
+            if ('notSent' in result) throw new Error(result.notSent);
+          },
+        });
+        if (signal.aborted || connectionSignal.aborted) return;
+        const ingress = ctx.get('ingress');
+        if (!ingress) throw new Error('ingress 未装配：入站主链缺失（v1 dispatch 已在 2.1.11 移除）');
+        await ingress.submit(event, signal);
+      } finally {
+        if (key) pendingInputs.delete(key);
+      }
     }
   };
 
@@ -630,9 +744,19 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     },
     onConnected: () => {
       sendAbort = new AbortController();
-      void announceConnected(probeVersionInfo()).catch((error) => log.warn('OneBot 接入通知失败', error));
+      void announceConnected(sendAbort.signal).catch((error) => log.warn('OneBot 接入通知失败', error));
     },
     onDisconnected: (reason) => {
+      revision++;
+      ready = offline = false;
+      clearTimeout(probeTimer);
+      probeTimer = undefined;
+      if (!lastAccountId) retireAccount();
+      selfId = '';
+      versionInfo = undefined;
+      sentMessageIds.clear();
+      groupNameCache.clear();
+      preAckReactions.clear();
       sendAbort.abort();
       if (!lifetime.signal.aborted) sendAbort = new AbortController();
       disconnectedAt = Date.now();
@@ -650,7 +774,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
   ctx.effect(() => shutdown);
   const service: OneBotAdapterService = {
     updateConfig: (next) => { strategy = strategyConfig(next); },
-    status: () => ({ mode: connection.mode, state: transport.state }),
+    status: () => ({ mode: connection.mode, state: transport.isOpen && !ready ? offline ? 'unavailable' : 'connecting' : transport.state }),
   };
   if (config.instanceId === undefined) ctx.provide('onebotAdapter', service);
   else config.onInstanceReady?.(service);
@@ -701,7 +825,6 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       id: adapterId,
       network,
       close: shutdown,
-      ...(selfId ? { selfId } : {}),
       capabilities: {
         streaming: false,
         quote: true,
@@ -714,8 +837,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       },
       send: async (target, content) => {
         const signal = target.signal ? AbortSignal.any([sendAbort.signal, target.signal]) : sendAbort.signal;
-        if (signal.aborted) return { notSent: 'delivery_cancelled' };
-        if (!transport.isOpen) return { notSent: 'OneBot WebSocket is not connected' };
+        if (target.signal?.aborted) return { notSent: 'delivery_cancelled' };
         return sendReply(
           `${target.chatType}:${target.targetId}`,
           { ...content, quote: content.quote ?? strategy.replyWithQuote },

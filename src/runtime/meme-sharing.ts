@@ -30,6 +30,14 @@ export interface SharingStatus {
   canWithdraw: boolean;
 }
 
+export class SharedCopyConflict extends Error {
+  static readonly duplicate = '公共库已有这张图的群共享副本。请先撤回共享，再单独上传或导入为独立公共素材。';
+
+  constructor(message = '共享副本只读，请先撤回共享并在原群编辑。') {
+    super(message);
+  }
+}
+
 interface Grant { source_seq: number; public_seq: number | null; revision: number; fingerprint: string | null }
 interface Projection { caption: string; moodTags: string[] }
 const approvedTags = new Set(['开心', '哈哈', '哈哈哈', '笑哭', '搞笑', '大笑', '爆笑', '疑惑', '问号', '震惊', '惊讶', '生气', '难过',
@@ -121,7 +129,10 @@ export function createMemeSharing({ db, privacy, enabled, source, publish, remov
     if (!available || !enabled) return local('当前未启用表情共享。');
     if (asset.role !== 'meme' || asset.reviewStatus !== 'approved') return local('仅已审核通过的群表情可以申请共享。');
     if (global.get(asset.sha256)) return local('公共库已有相同图片，本群记录仍独立保留。');
-    if (!eligible(asset)) return local('不符合通用表情条件，或无法核实来源；仅本群使用。');
+    // Do not probe another persona partition to diagnose a missing source.
+    if (!eligible(asset)) return local(asset.sourceAtomId && genericMeme(asset)
+      ? '无法在本群共享记忆中核实可用来源。独立记忆人格收到的群图仅限本群，不参与跨群共享。'
+      : '不符合通用表情条件，或无法核实来源；仅本群使用。');
     return { ...base, state: 'candidate', canPublish: true, reason: '通用表情候选。请核对原图和共享许可，确认前仅本群可用。' };
   }
   function withdraw(grant: Grant) {
@@ -141,7 +152,7 @@ export function createMemeSharing({ db, privacy, enabled, source, publish, remov
         const grant = byCopy?.get(seq) ?? bySource?.get(seq);
         if (!grant) throw new Error('共享已变化，请刷新');
         withdraw(grant);
-        return grant.source_seq;
+        return { sourceSeq: grant.source_seq, copySeq: undefined };
       }
       const projection = action === 'publish' && status.canPublish && eligible(asset);
       if (!projection) throw new Error('当前素材不符合共享条件');
@@ -149,11 +160,11 @@ export function createMemeSharing({ db, privacy, enabled, source, publish, remov
       db.prepare(`INSERT INTO media_meme_shares(source_seq,public_seq,revision,fingerprint) VALUES(?,?,1,?)
         ON CONFLICT(source_seq) DO UPDATE SET public_seq=excluded.public_seq,revision=revision+1,fingerprint=excluded.fingerprint`)
         .run(seq, copy, digest([stamp(asset), stamp(source(copy)!)]));
-      return seq;
+      return { sourceSeq: seq, copySeq: copy };
     }).immediate();
   }
   function beforeEdit(seq: number) {
-    if (byCopy?.get(seq)) throw new Error('共享副本只读，请先撤回共享并在原群编辑');
+    if (byCopy?.get(seq)) throw new SharedCopyConflict();
     const grant = bySource?.get(seq);
     if (grant?.public_seq) withdraw(grant);
     else if (bySource && (grant || source(seq)?.role === 'meme')) {

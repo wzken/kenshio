@@ -167,6 +167,9 @@ export function createProactiveDelivery({ options, privacy, personas, planner, n
     }
     if (input.openLoopId && (options.allowOpenLoops === false || !openLoopIsDue(db, input.openLoopId, at) || config.followUp?.enabled === false)) return 'open_loop_unavailable';
     const viewer = viewerOf(input.scopeKey, at);
+    const clause = privacy.clause(viewer, 'a', { personaContext: input.personaContext });
+    const intent = planner.temporary(input.scopeKey, at, config, input.personaContext, input.report.lastHumanAt);
+    if (intent?.quiet || (intent?.skipMeme && (input.plan.tier === 'meme' || input.plan.tier === 'react'))) return 'temporary_quiet';
     const rhythm = evaluateProactiveRhythm({
       db, privacy, config, scopeKey: input.scopeKey, viewer, personaContext: input.personaContext, now: at,
     });
@@ -177,7 +180,6 @@ export function createProactiveDelivery({ options, privacy, personas, planner, n
       return 'rhythm_busy';
     }
     if (JSON.stringify(config) !== JSON.stringify(input.config)) return 'config_changed';
-    const clause = privacy.clause(viewer, 'a', { personaContext: input.personaContext });
     const latest = db.prepare(
       `SELECT MAX(a.created_at) AS at FROM atoms a
        WHERE a.kind = 'utterance' AND a.author_id IS NOT NULL AND a.is_active = 1

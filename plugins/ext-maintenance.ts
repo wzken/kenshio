@@ -3,10 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import {
   Context,
   assertBackupLedger,
+  checkBackupMedia,
   pluginLogger,
   writeJsonAtomic,
   base32Encode,
@@ -422,17 +424,22 @@ function parseBackupManifest(data: Buffer): BackupArchiveManifest {
   };
 }
 
-function verifySqliteIntegrity(filePath: string, ledger = false): void {
+function verifySqliteIntegrity(filePath: string, ledger = false, mediaRoot?: string) {
   let db: DatabaseSync | undefined;
   try {
     if (fs.statSync(filePath).size === 0) throw new Error('数据库为空');
-    db = new DatabaseSync(filePath, { readOnly: true, enableForeignKeyConstraints: false });
+    // 独立快照没有旁路日志。普通 readOnly 打开 WAL 库仍会生成 -shm/-wal，
+    // 污染待复核的文件集。插件若自带日志则仍按原方式核验，不忽略其内容。
+    const standalone = !['-wal', '-shm', '-journal'].some(suffix => fs.existsSync(filePath + suffix));
+    db = new DatabaseSync(standalone ? `${pathToFileURL(filePath).href}?immutable=1` : filePath,
+      { readOnly: true, enableForeignKeyConstraints: false });
     const rows = db.prepare('PRAGMA integrity_check').all() as Array<Record<string, unknown>>;
     const values = rows.flatMap((row) => Object.values(row).map((value) => String(value)));
     if (values.length === 0 || !values.every((value) => value.toLowerCase() === 'ok')) {
       throw new Error(values.join('; ') || '无返回');
     }
     if (ledger) assertBackupLedger(db);
+    if (ledger && mediaRoot) return checkBackupMedia(db, mediaRoot);
   } catch (error) {
     throw new Error(`SQLite 只读 integrity_check 失败：${errorText(error)}`);
   } finally {
@@ -546,21 +553,13 @@ function unpackRestore(archive: Buffer) {
   return { entries, incremental: true };
 }
 
-export function preCheckRestore(options: RestorePrecheckOptions): RestorePrecheckResult {
-  const dataDir = path.resolve(options.dataDir);
-  if (!fs.existsSync(dataDir) || !fs.statSync(dataDir).isDirectory()) {
-    throw new Error('data 目录不存在或不是目录');
-  }
-  const archivePath = path.resolve(options.archivePath);
-  const archiveStat = assertNoSymlink(archivePath, '上传的备份文件');
-  if (!archiveStat.isFile()) throw new Error('上传的备份不是普通文件');
-
-  if (archiveStat.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('归档过大');
-  const { entries, incremental } = unpackRestore(fs.readFileSync(archivePath));
+function validateRestoreArchive(archive: Buffer, currentVersion: string) {
+  if (archive.length > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('归档过大');
+  const { entries, incremental } = unpackRestore(archive);
   const manifestEntries = entries.filter((entry) => entry.name === 'manifest.json');
   if (manifestEntries.length !== 1) throw new Error('备份必须且只能包含一个 manifest.json');
   const manifest = parseBackupManifest(manifestEntries[0]!.data);
-  requireCurrentVersion(manifest, readKenshioVersion(path.dirname(dataDir)));
+  requireCurrentVersion(manifest, currentVersion);
   if (!manifest.redacted && entries.some(entry => entry.name.endsWith('.json') && entry.data.includes(REDACTED))) {
     throw new Error('拒绝恢复未标记的脱敏占位符');
   }
@@ -586,13 +585,10 @@ export function preCheckRestore(options: RestorePrecheckOptions): RestorePrechec
     }
   }
   if (!entryByName.has('memory.db')) throw new Error('备份缺少 memory.db');
+  return { entryByName, manifest, incremental };
+}
 
-  fs.mkdirSync(dataDir, { recursive: true });
-  const realDataDir = fs.realpathSync(dataDir);
-  const diff = previewChanges(realDataDir, [...entryByName.keys()].filter(file => !shouldSkipRestorePath(file)), manifest);
-  const stagingDir = fs.mkdtempSync(path.join(realDataDir, `${RESTORE_STAGING_PREFIX}${Date.now()}-`));
-  fs.chmodSync(stagingDir, 0o700);
-
+function stageCheckedArchive(stagingDir: string, { entryByName, manifest }: ReturnType<typeof validateRestoreArchive>, mediaRoot?: string) {
   const files: string[] = [];
   const skippedFiles: string[] = [];
   for (const entry of entryByName.values()) {
@@ -613,19 +609,34 @@ export function preCheckRestore(options: RestorePrecheckOptions): RestorePrechec
   );
 
   const sqliteFiles = files.filter((name) => name.toLowerCase().endsWith('.db'));
+  let media: ReturnType<typeof checkBackupMedia>;
   for (const relativePath of sqliteFiles) {
-    verifySqliteIntegrity(resolveWithin(stagingDir, relativePath), relativePath === 'memory.db');
+    const ledger = relativePath === 'memory.db';
+    const report = verifySqliteIntegrity(resolveWithin(stagingDir, relativePath), ledger, mediaRoot);
+    if (ledger) media = report;
   }
-  return {
-    ok: true,
-    stagingDir,
-    manifest,
-    diff,
-    incremental,
-    files,
-    skippedFiles,
-    sqliteFiles,
-  };
+  return { files, skippedFiles, sqliteFiles, media };
+}
+
+export function preCheckRestore(options: RestorePrecheckOptions, slot?: BackupEntry): RestorePrecheckResult {
+  const dataDir = path.resolve(options.dataDir);
+  if (!fs.existsSync(dataDir) || !fs.statSync(dataDir).isDirectory()) {
+    throw new Error('data 目录不存在或不是目录');
+  }
+  const archivePath = path.resolve(options.archivePath);
+  const archiveStat = assertNoSymlink(archivePath, '上传的备份文件');
+  if (!archiveStat.isFile() || archiveStat.nlink !== 1) throw new Error('上传的备份不是独立普通文件');
+  if (archiveStat.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('归档过大');
+  const archive = slot ? readSlot(archivePath, slot) : fs.readFileSync(archivePath);
+  const checked = validateRestoreArchive(archive, readKenshioVersion(path.dirname(dataDir)));
+  if (slot && checked.manifest.redacted !== slot.redacted) throw new Error('归档脱敏状态与槽位不符');
+  const { entryByName, manifest, incremental } = checked;
+  const realDataDir = fs.realpathSync(dataDir);
+  const diff = previewChanges(realDataDir, [...entryByName.keys()].filter(file => !shouldSkipRestorePath(file)), manifest);
+  const stagingDir = fs.mkdtempSync(path.join(realDataDir, `${RESTORE_STAGING_PREFIX}${Date.now()}-`));
+  fs.chmodSync(stagingDir, 0o700);
+  const { files, skippedFiles, sqliteFiles } = stageCheckedArchive(stagingDir, checked);
+  return { ok: true, stagingDir, manifest, diff, incremental, files, skippedFiles, sqliteFiles };
 }
 
 function collectStagedFiles(stagingDir: string): string[] {
@@ -863,7 +874,42 @@ interface BackupEntry {
   createdAt: string;
   size: number;
   filesCount: number;
+  drill?: BackupDrill;
 }
+
+interface BackupDrill {
+  checkedAt: string;
+  passed: boolean;
+  mtimeMs?: number;
+  ctimeMs?: number;
+  media?: ReturnType<typeof checkBackupMedia>;
+}
+
+function validDrill(value: unknown): boolean {
+  if (value === undefined) return true; // 原有槽位没有演练记录，不能当作已验证。
+  if (!isPlainRecord(value) || typeof value.passed !== 'boolean' || typeof value.checkedAt !== 'string'
+    || !Number.isFinite(Date.parse(value.checkedAt))) return false;
+  if (value.passed && (!Number.isFinite(value.mtimeMs) || !Number.isFinite(value.ctimeMs))) return false;
+  const media = value.media;
+  return media === undefined || (isPlainRecord(media) && typeof media.limited === 'boolean'
+    && ['matched', 'missing', 'mismatch', 'unchecked'].every(key => Number.isSafeInteger(media[key]) && Number(media[key]) >= 0));
+}
+
+function readSlot(file: string, entry: BackupEntry): Buffer {
+  const stat = assertNoSymlink(file, '备份');
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size !== entry.size || stat.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
+    throw new Error('备份不是有效的独立文件');
+  }
+  const archive = fs.readFileSync(file);
+  if (sha256Hex(archive) !== entry.sha256) throw new Error('归档与槽位清单不匹配');
+  return archive;
+}
+
+// 新面板按列表中的归档摘要操作。旧客户端不带条件时仍可使用单调递增的文件编号。
+function slotConflict(expected: string | string[] | undefined, record?: BackupEntry): boolean {
+  return expected !== undefined && (!record || expected !== `"${record.sha256}"`);
+}
+const SLOT_CHANGED = '备份已轮换或与列表不符，请刷新后重新选择。';
 
 interface BackupManifest {
   nextSlot: number;
@@ -907,10 +953,22 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   if (!totp) throw new Error('WebUI 2FA 服务不可用');
   // 轮换、清理和删除仅限本版本目录，其他版本的索引和归档保持原样。
   let versionDir: string | undefined;
-  const slotsDir = () => versionDir ??= path.join(backupsDir, readKenshioVersion(rootDir));
+  const slotsDir = () => {
+    const version = readKenshioVersion(rootDir);
+    versionDir ??= path.join(backupsDir, version);
+    if (path.basename(versionDir) !== version) throw new Error('应用版本已变更，请重启后备份');
+    for (const dir of [path.dirname(pluginDir), pluginDir, backupsDir, versionDir]) {
+      const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (stat && !stat.isDirectory()) throw new Error('备份目录不安全');
+    }
+    return versionDir;
+  };
   const manifestPath = () => path.join(slotsDir(), 'manifest.json');
   const statePath = path.join(pluginDir, BACKUP_STATE_FILE);
 
+  if (!assertNoSymlink(path.dirname(pluginDir), '插件数据').isDirectory() || !assertNoSymlink(pluginDir, '维护数据').isDirectory()) {
+    throw new Error('维护数据目录无效');
+  }
   fs.mkdirSync(backupsDir, { recursive: true });
 
   const readJson = <T>(file: string, fallback: T): T => {
@@ -926,7 +984,46 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   let backupRunning = false;
   let autoBackupRunning = false;
   let restoreApplying = false;
+  let stopped = false;
+  let settled: Promise<void> | undefined;
+  let lastFailure = false;
   const cache = ctx.storage.cache(name);
+
+  const checkCache = () => {
+    if (path.resolve(cache.dir) !== path.resolve(dataDir, 'cache', name)
+      || !assertNoSymlink(path.dirname(cache.dir), '缓存').isDirectory() || !assertNoSymlink(cache.dir, '缓存').isDirectory()) {
+      throw new Error('备份缓存目录不安全');
+    }
+  };
+
+  // 演练目录不在恢复入口认可的 staging 范围内。只移除本次创建的临时树，
+  // 文件交给缓存服务处理，目录必须已经为空，绝不跟随符号链接。
+  const clearDrill = (dir: string): void => {
+    if (!assertNoSymlink(dir, '演练目录').isDirectory()) throw new Error('演练目录已变化');
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const child = path.join(dir, entry.name);
+      if (entry.isDirectory()) clearDrill(child);
+      else if (entry.isFile()) cache.removeFile(path.relative(cache.dir, child));
+    }
+    fs.rmdirSync(dir);
+  };
+
+  const rehearse = (archive: Buffer, record?: BackupEntry, inspectMedia = false) => {
+    const version = readKenshioVersion(rootDir);
+    const checked = validateRestoreArchive(archive, version);
+    if (record && (checked.incremental || checked.manifest.redacted !== record.redacted || checked.entryByName.size + 1 !== record.filesCount)) {
+      throw new Error('归档与槽位信息不一致');
+    }
+    checkCache();
+    const dir = fs.mkdtempSync(path.join(cache.dir, 'drill-'));
+    try {
+      const { media } = stageCheckedArchive(dir, checked, inspectMedia ? dataDir : undefined);
+      verifyStagedRestore(dir, version);
+      return media;
+    } finally {
+      clearDrill(dir);
+    }
+  };
 
   /**
    * 通过 cache.removeFile 删除已移到 cache 的文件。
@@ -934,6 +1031,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
    */
   const discardPath = (fullPath: string): void => {
     if (!fs.existsSync(fullPath)) return;
+    checkCache();
     const trashName = `discard-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     const trashPath = path.join(cache.dir, trashName);
     fs.mkdirSync(cache.dir, { recursive: true });
@@ -1007,40 +1105,38 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     return output;
   };
 
-  const unionSecretKeys = (): Set<string> =>
-    new Set([...schemaSecretKeys().values()].flatMap((keys) => [...keys]));
-
-  const walkDataDir = (dir: string, output: Array<{ name: string; data: Buffer }>, redact: boolean): void => {
+  const walkDataDir = (dir: string, add: (full: string, relative: string) => void): void => {
     if (!fs.existsSync(dir) || path.resolve(dir) === path.resolve(backupsDir)) return;
+    if (!assertNoSymlink(dir, '插件数据').isDirectory()) throw new Error('插件数据不是目录');
 
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const fullPath = path.join(dir, entry.name);
       const relativePath = path.relative(dataDir, fullPath).replace(/\\/g, '/');
       if (isSensitiveRel(relativePath)) continue;
+      if (entry.name.includes('\\') || entry.isSymbolicLink()) throw new Error('插件数据包含不安全路径');
 
       if (entry.isDirectory()) {
-        walkDataDir(fullPath, output, redact);
+        walkDataDir(fullPath, add);
       } else if (entry.isFile()) {
-        const data =
-          redact && entry.name.endsWith('.json')
-            ? Buffer.from(JSON.stringify(redactBySecretKeys(readJson(fullPath, {}), unionSecretKeys())))
-            : fs.readFileSync(fullPath);
-        output.push({ name: relativePath, data });
-      }
+        add(fullPath, relativePath);
+      } else throw new Error('插件数据含特殊文件');
     }
   };
 
-  const maxKeepOf = (): number => Math.max(1, Number(config.maxBackupKeep) || 7);
+  const maxKeepOf = (): number => Number.isSafeInteger(config.maxBackupKeep) ? Math.max(1, Number(config.maxBackupKeep)) : 7;
   const loadManifest = (): BackupManifest => {
     const file = manifestPath();
-    if (!fs.existsSync(file)) return { nextSlot: 0, items: [] };
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return { nextSlot: 0, items: [] };
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error('备份槽位清单不安全');
     const raw: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!isPlainRecord(raw) || !Number.isSafeInteger(raw.nextSlot) || Number(raw.nextSlot) < 0 ||
       !Array.isArray(raw.items) || !raw.items.every(item => isPlainRecord(item) &&
         Number.isSafeInteger(item.slot) && Number(item.slot) >= 0 && item.file === `backup-slot-${item.slot}.tar.gz` &&
         typeof item.sha256 === 'string' && /^[a-f0-9]{64}$/.test(item.sha256) && typeof item.redacted === 'boolean' &&
         typeof item.createdAt === 'string' && Number.isFinite(Date.parse(item.createdAt)) &&
-        Number.isSafeInteger(item.size) && Number.isSafeInteger(item.filesCount))) {
+        Number.isSafeInteger(item.size) && Number(item.size) > 0 && Number.isSafeInteger(item.filesCount) && Number(item.filesCount) >= 2 && validDrill(item.drill))
+      || new Set(raw.items.map(item => item.slot)).size !== raw.items.length) {
       throw new Error('备份槽位清单无效，拒绝替换');
     }
     return { nextSlot: Number(raw.nextSlot), items: raw.items };
@@ -1055,35 +1151,30 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     return true;
   };
 
-  /** 清理不再被 manifest 引用、或 slot 已超出 maxKeep 的残留归档与半成品临时文件。 */
-  const pruneStaleBackupFiles = (maxKeep: number, manifest: BackupManifest): number => {
-    if (!fs.existsSync(slotsDir())) return 0;
-    const kept = new Set(
-      manifest.items
-        .filter((item) => item && item.slot < maxKeep && typeof item.file === 'string' && BACKUP_FILE_RE.test(item.file))
-        .map((item) => item.file),
-    );
-    let removed = 0;
-    for (const entry of fs.readdirSync(slotsDir(), { withFileTypes: true })) {
-      if (!entry.isFile()) continue;
-      const isFinal = BACKUP_FILE_RE.test(entry.name);
-      const isTemp = entry.name.startsWith('backup-slot-') && !isFinal;
-      if (!isFinal && !isTemp) continue;
-      if (isTemp || !kept.has(entry.name)) {
-        try {
-          discardPath(path.join(slotsDir(), entry.name));
-          removed++;
-        } catch (error) {
-          log.warn(`清理残留备份失败 ${entry.name}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
+  const drillState = (item: BackupEntry) => {
+    try {
+      const stat = assertNoSymlink(path.join(slotsDir(), item.file), '备份');
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size !== item.size) return 'changed';
+      if (!item.drill) return 'unchecked';
+      if (!item.drill.passed) return 'failed';
+      return stat.mtimeMs === item.drill.mtimeMs && stat.ctimeMs === item.drill.ctimeMs ? 'passed' : 'changed';
+    } catch { return 'changed'; }
+  };
+
+  const recheckSlot = (record: BackupEntry) => {
+    const file = path.join(slotsDir(), record.file);
+    const before = assertNoSymlink(file, '备份');
+    rehearse(readSlot(file, record), record);
+    const { mtimeMs, ctimeMs, ino, dev } = assertNoSymlink(file, '备份');
+    if (before.ino !== ino || before.dev !== dev || before.mtimeMs !== mtimeMs || before.ctimeMs !== ctimeMs) {
+      throw new Error('演练期间备份已变化');
     }
-    return removed;
+    record.drill = { checkedAt: new Date().toISOString(), passed: true, mtimeMs, ctimeMs, media: record.drill?.media };
   };
 
   const runBackup = async (redact = false, base?: BackupEntry) => {
     // 单飞：手动与自动备份共用一个锁；重复请求走 409，不共享半成品归档。
-    if (backupRunning || restoreApplying) {
+    if (stopped || backupRunning || restoreApplying) {
       return {
         ok: false,
         code: 'busy' as const,
@@ -1091,7 +1182,16 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       };
     }
     backupRunning = true;
+    let finish!: () => void;
+    settled = new Promise<void>(resolve => { finish = resolve; });
     try {
+      const manifest = loadManifest();
+      const originals = manifest.items;
+      const maxKeep = maxKeepOf();
+      if (redact && maxKeep === 1 && originals.some(item => !item.redacted)) {
+        return { ok: false, code: 'busy' as const, error: '只保留一份时，不能用仅可恢复记忆的脱敏包替换全量基准。' };
+      }
+      checkCache();
       try {
         ctx.storage.db.pragma?.('wal_checkpoint(PASSIVE)');
       } catch {
@@ -1102,40 +1202,52 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         }
       }
 
-      const snapshotRel = 'memory-snapshot.db';
-      fs.mkdirSync(cache.dir, { recursive: true });
-      cache.removeFile(snapshotRel);
-      await ctx.storage.db.backup(path.join(cache.dir, snapshotRel));
-      const databaseBuffer = cache.readFile(snapshotRel) ?? Buffer.alloc(0);
-      cache.removeFile(snapshotRel);
-      if (!databaseBuffer.length) throw new Error('未生成数据库快照');
+      const scratch = fs.mkdtempSync(path.join(cache.dir, 'snapshot-'));
+      let databaseBuffer: Buffer;
+      try {
+        const snapshot = path.join(scratch, 'memory-snapshot.db');
+        await ctx.storage.db.backup(snapshot);
+        if (stopped) throw new Error('已停止备份');
+        const stat = assertNoSymlink(snapshot, '数据库快照');
+        if (!stat.isFile() || stat.nlink !== 1 || !stat.size || stat.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('数据库快照无效');
+        databaseBuffer = fs.readFileSync(snapshot);
+      } finally {
+        clearDrill(scratch);
+      }
 
       const files: Array<{ name: string; data: Buffer }> = [{ name: 'memory.db', data: databaseBuffer }];
+      let remaining = MAX_ARCHIVE_UNCOMPRESSED_BYTES - databaseBuffer.length;
+      const secretKeys = redact ? new Set([...schemaSecretKeys().values()].flatMap(keys => [...keys])) : undefined;
+      const addFile = (full: string, relative: string) => {
+        const stat = assertNoSymlink(full, '备份内容');
+        if (!stat.isFile() || stat.nlink !== 1) throw new Error('备份内容不是独立文件');
+        if (stat.size > remaining || files.length >= MAX_ARCHIVE_FILES - 1) throw new Error('备份超限');
+        let data = fs.readFileSync(full);
+        if (relative.endsWith('.json') && (secretKeys || !relative.includes('/'))) {
+          const json: unknown = JSON.parse(data.toString('utf8'));
+          if (secretKeys) data = Buffer.from(JSON.stringify(redactBySecretKeys(json, secretKeys)));
+        }
+        remaining -= data.length;
+        if (remaining < 0) throw new Error('备份超限');
+        files.push({ name: relative, data });
+      };
 
       // data/ 根目录下的 JSON 配置（system.json / plugin-configs.json / ...）
       if (fs.existsSync(dataDir)) {
         for (const entry of fs.readdirSync(dataDir, { withFileTypes: true })) {
-          if (!entry.isFile() || !entry.name.endsWith('.json') || isSensitiveRel(entry.name)) continue;
-          const fullPath = path.join(dataDir, entry.name);
-          files.push({
-            name: entry.name,
-            data: redact
-              ? Buffer.from(JSON.stringify(redactBySecretKeys(readJson(fullPath, {}), unionSecretKeys())))
-              : fs.readFileSync(fullPath),
-          });
+          if (!entry.name.endsWith('.json') || isSensitiveRel(entry.name)) continue;
+          addFile(path.join(dataDir, entry.name), entry.name);
         }
       }
 
-      walkDataDir(path.join(dataDir, 'plugin-data'), files, redact);
+      walkDataDir(path.join(dataDir, 'plugin-data'), addFile);
 
       const archiveManifest = { ...createBackupArchiveManifest(files, readKenshioVersion(rootDir)), redacted: redact };
       if (path.basename(slotsDir()) !== archiveManifest.kenshioVersion) throw new Error('应用版本已变更，请重启后备份');
       if (base) {
         const source = path.join(slotsDir(), base.file);
-        const stat = assertNoSymlink(source, '基准备份');
-        if (!stat.isFile() || stat.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('基准备份不可用');
-        const raw = fs.readFileSync(source);
-        if (sha256Hex(raw) !== base.sha256) throw new Error('基准备份已变化');
+        const raw = readSlot(source, base);
+        if (drillState(base) !== 'passed') rehearse(raw, base);
         const entries = parseTarGzEntries(raw);
         const original = checkedBase(entries);
         if (archiveManifest.kenshioVersion !== original.kenshioVersion) throw new Error('需要相同版本的基准');
@@ -1146,16 +1258,35 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         if (length > MAX_ARCHIVE_UNCOMPRESSED_BYTES || entries.length + changed.length > MAX_ARCHIVE_FILES) throw new Error('组合归档超限');
         const delta = createTarGz(changed);
         if (raw.length + delta.length + PAIR_MAGIC.length + 4 > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('组合归档超限');
+        const header = Buffer.alloc(PAIR_MAGIC.length + 4);
+        header.write(PAIR_MAGIC);
+        header.writeUInt32BE(raw.length, PAIR_MAGIC.length);
+        rehearse(Buffer.concat([header, raw, delta]));
         return { ok: true, delta };
+      }
+      // 恢复插件目录会复制本机备份，文件戳变化不代表原始全量已失效。
+      // 未找到仍通过的全量时，必须先复核登记的基准，不能让脱敏包将其挤走。
+      let full = originals.find(item => !item.redacted && drillState(item) === 'passed');
+      if (redact && !full) {
+        full = originals.find(item => !item.redacted);
+        if (full) {
+          try { recheckSlot(full); }
+          catch { return { ok: false, code: 'busy' as const, error: '无法复核全量基准，未轮换已有备份。请先校验或创建未脱敏全量包。' }; }
+        }
       }
       files.push({
         name: 'manifest.json',
         data: Buffer.from(JSON.stringify(archiveManifest, null, 2)),
       });
       const archive = createTarGz(files);
-      const maxKeep = maxKeepOf();
-      const manifest = loadManifest();
-      const slot = manifest.nextSlot % maxKeep;
+      // 写到尚未发布的空闲编号，再原子切换索引。即使只保留一份，
+      // 索引写失败也不会让原索引指向新内容。所有读取入口只认已提交索引。
+      const dir = slotsDir();
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const occupied = new Set([...fs.readdirSync(dir), ...manifest.items.map(item => item.file)]);
+      let slot = originals.reduce((next, item) => Math.max(next, item.slot + 1), manifest.nextSlot);
+      while (Number.isSafeInteger(slot) && occupied.has(`backup-slot-${slot}.tar.gz`)) slot++;
+      if (!Number.isSafeInteger(slot + 1)) throw new Error('备份编号超限');
       const file = `backup-slot-${slot}.tar.gz`;
       const entry: BackupEntry = {
         slot,
@@ -1167,47 +1298,53 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         filesCount: files.length,
       };
 
-      // 先写同目录临时文件再 rename，下载端永远看不到半截归档。
-      const target = path.join(slotsDir(), file);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      const temp = `${target}.tmp-${process.pid}-${Date.now()}`;
+      const target = path.join(dir, file);
       try {
-        fs.writeFileSync(temp, archive, { mode: 0o600 });
-        fs.renameSync(temp, target);
+        fs.writeFileSync(target, archive, { mode: 0o600, flag: 'wx', flush: true });
+        const media = rehearse(readSlot(target, entry), entry, true);
+        const { mtimeMs, ctimeMs } = assertNoSymlink(target, '备份');
+        entry.drill = { checkedAt: new Date().toISOString(), passed: true, mtimeMs, ctimeMs, media };
+        // 有多个槽位时，先保留最近通过演练的全量包，不让脱敏或损坏的包挤走它。
+        const previous = full ?? originals.find(item => !item.redacted && drillState(item) === 'unchecked')
+          ?? originals.find(item => drillState(item) === 'passed');
+        const keep = manifest.items.slice(0, maxKeep - 1);
+        if (previous && keep.length && !keep.includes(previous)) keep[keep.length - 1] = previous;
+        manifest.items = [entry, ...keep];
+        manifest.nextSlot = slot + 1;
+        writeJson(manifestPath(), manifest);
       } catch (error) {
-        try { discardPath(temp); } catch { /* 临时文件清理失败不掩盖原始错误 */ }
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+          try { discardPath(target); } catch { /* 仅未索引的文件留待下次清理 */ }
+        }
         throw error;
       }
-
-      manifest.items = [entry, ...manifest.items.filter((item) => item.slot !== slot && item.file !== file)].slice(
-        0,
-        maxKeep,
-      );
-      manifest.nextSlot = (slot + 1) % maxKeep;
-      writeJson(manifestPath(), manifest);
-      pruneStaleBackupFiles(maxKeep, manifest);
+      lastFailure = false;
+      for (const old of originals) {
+        if (manifest.items.includes(old)) continue;
+        try { removeBackupFile(old.file); } catch { log.warn('备份已验证，旧槽位未能清理'); }
+      }
       return { ok: true, backup: entry, backups: manifest.items };
-    } catch (error) {
-      log.error('备份失败', error);
-      return { ok: false, code: 'failed' as const, error: '备份失败，请查看服务端日志。' };
+    } catch {
+      if (!base) lastFailure = true;
+      log.error('备份或只读演练失败，请检查备份目录、可用空间与数据完整性。');
+      return { ok: false, code: 'failed' as const, error: '备份或只读演练失败，未轮换已有备份。请检查可用空间和数据完整性。' };
     } finally {
       backupRunning = false;
+      finish();
     }
   };
 
   // 自动备份：持久化 lastAutoDay（重载不重复）+ 同一时区日键下错过窗口则补跑一次。
   let lastAutoDay = String(readJson<{ lastAutoDay?: unknown }>(statePath, {}).lastAutoDay ?? '');
 
+  const autoTime = () => typeof config.autoBackupCron === 'string'
+    ? config.autoBackupCron.trim().match(/^([01]?\d|2[0-3]):([0-5]\d)$/) : null;
   ctx.effect(() => {
     const timer = setInterval(() => {
-      const match = String(config.autoBackupCron ?? '')
-        .trim()
-        .match(/^(\d{1,2}):(\d{2})$/);
-      if (!match) return;
-
+      const match = autoTime();
+      if (!match || stopped) return;
       const hour = Number(match[1]);
       const minute = Number(match[2]);
-      if (hour > 23 || minute > 59) return;
 
       const { hhmm, day } = zonedParts(new Date());
       if (day === lastAutoDay) return;
@@ -1218,6 +1355,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       void (async () => {
         try {
           const result = await runBackup(false);
+          if (stopped) return;
           if (!result.ok) {
             // 只有真正成功才写 lastAutoDay：失败/被手动备份占用时下个 tick 会重试。
             log.warn(`自动备份未完成：${result.error ?? '未知错误'}`);
@@ -1236,7 +1374,11 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         }
       })();
     }, BACKUP_TICK_MS);
-    return () => clearInterval(timer);
+    return async () => {
+      stopped = true;
+      clearInterval(timer);
+      await settled;
+    };
   });
 
   const verifyCurrentTotpOrRecovery = (rawCode: unknown, rawRecovery: unknown): boolean =>
@@ -1379,15 +1521,42 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     return result;
   });
 
+  // 查询只看本版本的索引和文件戳，不重新读归档、扫描媒体或触发备份。
+  const backupStatus = () => {
+    const automatic = Boolean(autoTime());
+    const attention: string[] = [];
+    let backups: Array<BackupEntry & { state: ReturnType<typeof drillState> }> = [];
+    try {
+      backups = loadManifest().items.map(item => ({ ...item, state: drillState(item) }));
+    } catch {
+      attention.push('无法读取当前版本的备份索引。请先检查目录和索引，勿删除原件。');
+    }
+    const verified = backups.find(item => item.state === 'passed');
+    const full = backups.find(item => !item.redacted && item.state === 'passed');
+    if (lastFailure) attention.push('上次备份未完成。请检查可用空间与数据完整性，已有备份未轮换。');
+    if (backups.some(item => item.state === 'failed' || item.state === 'changed')) {
+      attention.push('有备份缺失、变化或校验失败，请重新校验或另做备份。');
+    }
+    if (backups.length && !full) attention.push('尚无已验证的同版未脱敏全量包，请校验已有全量包或创建一份。');
+    if (automatic && full && Date.now() - Date.parse(full.createdAt) > 36 * 3_600_000) attention.push('最近一次验证通过的全量备份已超过 36 小时，请检查自动备份。');
+    const report = verified?.drill?.media;
+    const media = report && { matched: report.matched, missing: report.missing, mismatch: report.mismatch, unchecked: report.unchecked, limited: report.limited };
+    if (media && (media.mismatch || media.missing)) attention.push('独立公共素材有缺失或内容不符，请核对原件与另存副本。未自动修复或删除。');
+    return {
+      backups,
+      summary: {
+        automatic, attention, media,
+        lastFullAt: full ? new Date(full.createdAt).toISOString() : undefined,
+        coverage: '热备包括记忆库、根 JSON 配置和插件数据，不含工作区目录、媒体原件、模型端点、登录会话和两步验证密钥。',
+      },
+    };
+  };
+
   ctx.webui.registerRoute(name, 'GET', '/backups', () => {
-    const maxKeep = maxKeepOf();
-    const manifest = loadManifest();
     return {
       ok: true,
-      maxBackupKeep: maxKeep,
-      backups: manifest.items.filter(
-        (item) => item.slot < maxKeep && fs.existsSync(path.join(slotsDir(), item.file)),
-      ),
+      maxBackupKeep: maxKeepOf(),
+      ...backupStatus(),
       totpEnabled: isTotpOn(),
       recoveryCodesRemaining: (totpSnapshot().recoveryHashes ?? []).length,
       lastAutoDay,
@@ -1399,12 +1568,17 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     const target = path.resolve(slotsDir(), file);
     const validName = BACKUP_FILE_RE.test(file) && path.dirname(target) === path.resolve(slotsDir());
     if (!validName) return sendRouteError(res, 400, '无效的备份文件名');
-    if (!fs.existsSync(target)) return sendRouteError(res, 400, '备份文件不存在');
-
-    const buffer = fs.readFileSync(target);
+    const record = loadManifest().items.find(item => item.file === file);
+    if (slotConflict(req.headers?.['if-match'], record)) return sendRouteError(res, 409, SLOT_CHANGED);
+    if (!record) return sendRouteError(res, 400, '备份文件不存在');
+    let buffer: Buffer;
+    try { buffer = readSlot(target, record); }
+    catch { return sendRouteError(res, 409, '备份已变化或不可用，请重新校验'); }
     if (res?.writeHead) {
       res.writeHead?.(200, {
         'Content-Type': 'application/gzip',
+        'Cache-Control': 'no-store',
+        ETag: `"${record.sha256}"`,
         'Content-Disposition': `attachment; filename="${file}"`,
       });
       res.end?.(buffer);
@@ -1419,12 +1593,15 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(slotsDir())) {
       return sendRouteError(res, 400, '无效的备份文件名');
     }
-    const maxKeep = maxKeepOf();
+    if (backupRunning || restoreApplying) return sendRouteError(res, 409, '备份或恢复中，请稍后再试');
     const manifest = loadManifest();
-    if (!removeBackupFile(file)) return sendRouteError(res, 404, '备份文件不存在');
+    const record = manifest.items.find(item => item.file === file);
+    if (slotConflict(req.headers?.['if-match'], record)) return sendRouteError(res, 409, SLOT_CHANGED);
+    if (!record) return sendRouteError(res, 404, '备份文件不存在');
+    if (fs.existsSync(target) && !assertNoSymlink(target, '备份').isFile()) return sendRouteError(res, 400, '备份文件无效');
     manifest.items = manifest.items.filter((item) => item.file !== file);
     writeJson(manifestPath(), manifest);
-    pruneStaleBackupFiles(maxKeep, manifest);
+    removeBackupFile(file);
     return { ok: true, file, backups: manifest.items };
   });
 
@@ -1434,24 +1611,27 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(slotsDir())) {
       return sendRouteError(res, 400, '无效的备份文件名');
     }
-    if (!fs.existsSync(target)) return sendRouteError(res, 404, '备份文件不存在');
+    if (backupRunning || restoreApplying) return sendRouteError(res, 409, '备份或恢复中，请稍后再试');
+    const manifest = loadManifest();
+    const record = manifest.items.find(item => item.file === file);
+    if (slotConflict(req.headers?.['if-match'], record)) return sendRouteError(res, 409, SLOT_CHANGED);
+    if (!record) return sendRouteError(res, 404, '备份文件不存在');
     try {
-      const record = loadManifest().items.find(item => item.file === file);
-      const archive = fs.readFileSync(target);
-      if (!record || sha256Hex(archive) !== record.sha256) throw new Error('归档与槽位清单不匹配');
-      const inspection = inspectTarGz(archive);
-      if (record.filesCount !== inspection.files.length) throw new Error('归档文件数量不匹配');
+      recheckSlot(record);
+      writeJson(manifestPath(), manifest);
       return {
         ok: true,
         file,
-        entries: inspection.files.length,
-        bytes: inspection.bytes,
+        entries: record.filesCount,
+        bytes: record.size,
         manifestFilesCount: record.filesCount,
         matchesManifest: true,
         createdAt: record.createdAt,
       };
-    } catch (error) {
-      return { ok: false, file, error: error instanceof Error ? error.message : '归档校验失败' };
+    } catch {
+      record.drill = { checkedAt: new Date().toISOString(), passed: false };
+      try { writeJson(manifestPath(), manifest); } catch { log.warn('校验结果未能保存'); }
+      return { ok: false, file, error: '归档只读演练失败，请检查备份完整性及版本。' };
     }
   });
 
@@ -1465,6 +1645,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         if (!uploadPath) return sendRouteError(res, 400, '缺少上传的备份归档');
         const contentType = String(req?.headers?.['content-type'] ?? '').toLowerCase();
         let archivePath = uploadPath;
+        let slot: BackupEntry | undefined;
         if (contentType.includes('application/json')) {
           const body = JSON.parse(fs.readFileSync(uploadPath, 'utf8')) as unknown;
           if (!isPlainRecord(body)) return sendRouteError(res, 400, '预检请求必须是 JSON 对象');
@@ -1473,13 +1654,12 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
           if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(slotsDir())) {
             return sendRouteError(res, 400, 'file 必须是现有备份槽位文件名');
           }
-          if (!fs.existsSync(target)) return sendRouteError(res, 404, '备份文件不存在');
+          slot = loadManifest().items.find(item => item.file === file);
+          if (slotConflict(req.headers?.['if-match'], slot)) return sendRouteError(res, 409, SLOT_CHANGED);
+          if (!slot) return sendRouteError(res, 404, '备份文件不存在');
           archivePath = target;
         }
-        return preCheckRestore({
-          dataDir,
-          archivePath,
-        });
+        return preCheckRestore({ dataDir, archivePath }, slot);
       } catch (error) {
         return sendRouteError(res, 400, errorText(error));
       }
@@ -1585,6 +1765,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         safeMode: Boolean(ctx.get('lifecycle')?.safeMode),
       },
       bootState: redactSecrets(readJson(bootStatePath(), null)),
+      backup: backupStatus().summary,
       plugins: ctx.get('pluginManager')?.list?.() ?? [],
       endpoints: redactSecrets(readJson(path.join(dataDir, 'endpoints.json'), {})),
       pluginConfigs,

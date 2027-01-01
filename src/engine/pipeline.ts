@@ -27,13 +27,14 @@ import {
   type ReferenceLimits,
 } from './reference-context.ts';
 import { bindSlashArgs, ToolDeniedError, ToolRegistry } from './tool-registry.ts';
-import { runToolPostHooks, runToolPreHooks } from './tool-interception.ts';
+import { runToolGuard, runToolPostHooks, runToolPreHooks } from './tool-interception.ts';
 import { installControlTools, trackTurns, TurnControl } from './pipeline-control.ts';
 import { evaluateSafetyGate } from './nodes/safety-gate.ts';
 import { createDeadline, raceWithSignal } from './timeout.ts';
 import { matchCommandPrefix, normalizeWakePrefixes, stripLeadingBotMention } from './wake-prefix.ts';
 import { redactLogText } from '../plugins/logging/index.ts';
 import { DEFAULT_SEGMENT4, segment4Settings } from '../shared/turn-identity.ts';
+import { containsLinkCode } from '../shared/linked-code.ts';
 
 export const name = 'pipeline';
 export const inject: string[] = [];
@@ -137,10 +138,10 @@ export const schema: PluginConfigSchema = {
     },
     llmTimeoutMs: {
       type: 'number',
-      label: '单次模型请求超时（毫秒）',
+      label: '单轮对话的模型时间预算（毫秒）',
       default: 120_000,
       slider: { min: 1000, max: 600_000, step: 1000 },
-      help: '每次模型调用的硬截止时间；超时本轮失败并返回可读提示。',
+      help: '同一回合的模型调用、排队和重试共用，工具执行与审批等待不计入；超时停止请求并说明结果。',
       group: '并发与推理护栏',
     },
     toolResultMaxChars: {
@@ -421,6 +422,8 @@ class PipelineServiceImpl extends Service implements PipelineService {
   private readonly guards: RegisteredGuard[] = [];
   private readonly turnRules: RegisteredTurnRule[] = [];
   private readonly registry = new ToolRegistry({
+    isAdmin: (event) => this.isAdmin(event),
+    guard: (exec) => runToolGuard(this.ownerCtx, this.config.hookTimeoutMs, exec),
     pre: (entry, args, event, signal) =>
       runToolPreHooks(this.ownerCtx, this.config.hookTimeoutMs, entry, args, event, signal),
     post: (entry, args, result, event, signal) =>
@@ -678,6 +681,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
       return true;
     }
     // 已注册的同名指令在聊天唤醒判断前执行。
+    if (containsLinkCode(event.text) || containsLinkCode(event.quoted?.text)) return false;
     const parsed = this.commandOf(event.text, event.chatType, event.isAtBot);
     if (!parsed) return false;
     const view = this.registry.findBySlash(parsed.cmd);

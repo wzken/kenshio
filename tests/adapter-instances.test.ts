@@ -34,7 +34,7 @@ async function bridge(ctx: Context, instanceId?: string) {
     const action = JSON.parse(raw.toString()) as typeof actions[number];
     actions.push(action);
     if (action.action === 'get_status') return;
-    const data = { message_id: 89, group_name: instanceId ?? 'default' };
+    const data = action.action === 'get_login_info' ? { user_id: 900 } : { message_id: 89, group_name: instanceId ?? 'default' };
     socket.send(JSON.stringify({ echo: action.echo, status: 'ok', retcode: 0, data }));
   });
   await once(socket, 'open');
@@ -48,7 +48,7 @@ it('isolates OneBot events, notices, sent-message caches, reactions and pending 
   const scopes: string[] = [];
   ctx.platform.onNotice((notice) => { scopes.push(notice.scopeKey); });
   const [base, work] = await Promise.all([bridge(ctx), bridge(ctx, 'work')]);
-  expect(work.service?.status().state).toBe('connected');
+  await vi.waitFor(() => expect(work.service?.status().state).toBe('connected'));
   expect(work.service).not.toBe(ctx.onebotAdapter);
   expect(ctx.platform.endpointsFor('qq-work:group:42')).toEqual(['onebot-work:group:42']);
   expect(await ctx.platform.deliver({ scopeKey: 'qq-work:group:42', content: { text: 'out' } })).toMatchObject({ ok: true });

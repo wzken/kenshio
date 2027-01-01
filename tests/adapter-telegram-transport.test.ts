@@ -56,7 +56,7 @@ describe('Telegram transport polling', () => {
     const url = (method: string) => `http://127.0.0.1:8123/proxy/bot${token}/${method}`;
     expect(fetchMock.mock.calls.map(([target]) => String(target))).toEqual([url('getMe'), url('getUpdates'), url('getUpdates')]);
     const requests = fetchMock.mock.calls.slice(1).map(([, init]) => JSON.parse(String(init?.body)));
-    expect(requests).toEqual([0, 12].map((offset) => ({ timeout: 25, offset, allowed_updates: ['message'] })));
+    expect(requests).toEqual([0, 12].map((offset) => ({ timeout: 25, offset, allowed_updates: ['message', 'edited_message'] })));
   });
 
   it('backs off transient failures, waits longer after 409, and stops after 401', async () => {

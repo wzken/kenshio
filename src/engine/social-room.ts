@@ -1,10 +1,11 @@
 import type { Database } from 'better-sqlite3';
 import type { CognitiveLedger, Context, PersonaRecord, ScopeKey, UnifiedImpulse, UnifiedMessageEvent } from '../contracts.ts';
+import { readBoundary } from '../ledger/conversation-boundary.ts';
 import { createProactiveConfigStore } from '../ledger/proactive-config.ts';
 import { learnableAtomSql } from '../ledger/learning-policy.ts';
 import { eligibleReviewEvidenceSql } from '../ledger/review-evidence.ts';
 import { socialHistory } from '../ledger/social-history.ts';
-import { readScene } from '../shared/social-scene.ts';
+import { readScene, socialExpression } from '../shared/social-scene.ts';
 import { understandPersona } from '../shared/social-profile.ts';
 import type { Participation, SceneLine, SocialProfile } from '../shared/social.ts';
 import { personaContextOf } from './persona-resolve.ts';
@@ -27,7 +28,7 @@ export function installGroupParticipation(ctx: Context, signal: AbortSignal) {
 
 export function socialTarget(event: UnifiedMessageEvent): SceneLine['target'] {
   if (event.synthetic || event.observeOnly || event.mentionsAll || event.forwarded || event.forwardIds?.length || !event.senderId
-    || event.senderId === event.botUid || event.callerId || event.onScheduledContext) return 'unknown';
+    || event.senderId === 'unknown' || event.senderId === event.botUid || event.callerId || event.onScheduledContext) return 'unknown';
   if (event.isAtBot || event.isReplyToBot) return 'bot';
   if (event.replyToId || event.quoted || event.segments?.some(part => ['at', 'mention', 'reply'].includes(part.type))
     || /[@＠][^\s@＠]/u.test(event.text)) return 'other';
@@ -43,7 +44,8 @@ export function groupAddress(event: UnifiedMessageEvent, scope: ScopeKey) {
 export function createSocialRoom(db: Database) {
   // Bounded, transient ownership only. A newer message preempts a speculative
   // generation immediately, even if the new turn is waiting on this actor.
-  const latest = new Map<ScopeKey, { id: string; controller: AbortController; lifetime: AbortSignal; version: string;
+  // Only the opportunity is topic-local; policy, permissions and quotas remain group-wide.
+  const latest = new Map<string, { id: string; controller: AbortController; lifetime: AbortSignal; version: string;
     arrival?: ReturnType<typeof groupArrival> }>();
   const profiles = new Map<string, { body: string; value: SocialProfile }>();
   let store: ReturnType<typeof createProactiveConfigStore> | undefined;
@@ -64,10 +66,11 @@ export function createSocialRoom(db: Database) {
   function arrive(event: UnifiedMessageEvent, impulse: UnifiedImpulse) {
     if (event.chatType !== 'group') return;
     const scope = scopeKeyOf(event);
+    const topic = JSON.stringify([scope, event.threadId]);
     const arrival = groupArrival(event);
     if (!arrival?.signal.aborted) {
-      latest.get(scope)?.controller.abort();
-      latest.delete(scope);
+      latest.get(topic)?.controller.abort();
+      latest.delete(topic);
     }
     if (scope !== impulse.scopeKey || !groupAddress(event, scope)) return;
     try {
@@ -88,19 +91,26 @@ export function createSocialRoom(db: Database) {
         latest.get(oldest)?.controller.abort();
         latest.delete(oldest);
       }
-      latest.set(scope, { id: impulse.id, controller: new AbortController(), lifetime, arrival, version: JSON.stringify(version) });
+      latest.set(topic, { id: impulse.id, controller: new AbortController(), lifetime, arrival, version: JSON.stringify(version) });
     } catch { /* Unavailable policy: no opportunity. */ }
   }
   function ticket(impulse: UnifiedImpulse) {
-    const entry = latest.get(impulse.scopeKey);
+    const entry = latest.get(JSON.stringify([impulse.scopeKey, impulse.meta?.threadId]));
     if (entry?.id !== impulse.id || entry.lifetime !== lifetimes.get(db) || entry.controller.signal.aborted || entry.arrival?.signal.aborted
       || entry.lifetime.aborted || !socialEnabled(db) || entry.version !== JSON.stringify(policy(impulse.scopeKey).version)) return;
     return entry;
   }
-  function scene(cognitive: CognitiveLedger, event: UnifiedMessageEvent, impulse: UnifiedImpulse, persona: PersonaRecord, at: number) {
+  function scene(cognitive: CognitiveLedger, event: UnifiedMessageEvent, impulse: UnifiedImpulse, persona: PersonaRecord, at: number,
+    task = false) {
     const { scopeKey } = impulse;
+    if (cognitive.longTermMode !== 'full' || !socialEnabled(db) || impulse.skipMemory || impulse.meta?.sessionOnly
+      || !groupAddress(event, scopeKey) || !event.messageId || event.threadId !== impulse.meta?.threadId
+      || impulse.kind !== 'message' || impulse.meta?.origin !== 'inbound' || event.platform !== impulse.adapterId
+      || event.senderId !== impulse.senderId || (event.threadId !== undefined && (!event.threadId.trim() || event.threadId.length > 128))) return;
     const viewer = viewerOf(event, at);
+    if (viewer.network !== impulse.network) return;
     const personaContext = personaContextOf(persona);
+    const boundary = readBoundary(db, impulse, personaContext);
     const excluded = excludedSpeakers(db, scopeKey);
     const wall = cognitive.privacy.clause(viewer, 'a', { personaContext });
     const meta = `CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END`;
@@ -111,24 +121,36 @@ export function createSocialRoom(db: Database) {
         json_extract(${meta},'$.threadId') AS thread,json_extract(${meta},'$.socialImage') AS image
       FROM atoms a WHERE a.scope_key=? AND a.visibility='group_shared' AND a.persona_id IS ? AND a.adapter_id=?
         AND a.kind='utterance' AND a.author_id IS NOT NULL AND a.message_id IS NOT NULL AND a.is_active=1
-        AND a.created_at BETWEEN ? AND ? AND (${wall.sql}) AND ${learnableAtomSql('a')} AND ${eligibleReviewEvidenceSql('a')}
-        AND json_extract(${meta},'$.origin')='inbound' AND json_extract(${meta},'$.socialTarget') IN ('bot','other','open')
+        AND a.created_at BETWEEN ? AND ? AND (${wall.sql}) AND ${learnableAtomSql('a', 'current')} AND ${eligibleReviewEvidenceSql('a')}
+        AND (json_type(${meta},'$.modelUse') IS NULL OR a.id=?)
+        AND json_extract(${meta},'$.origin')='inbound' AND json_extract(${meta},'$.impulseId')=a.id
+        AND json_type(${meta},'$.source') IS NULL AND json_extract(${meta},'$.socialTarget') IN ('bot','other','open')
+        AND (json_type(${meta},'$.sourceTrust') IS NULL OR json_extract(${meta},'$.sourceTrust')='inbound_group')
+        AND a.author_id<>'unknown' AND a.author_id NOT IN (SELECT value FROM json_each(?))
+        AND a.seq>? AND a.seq NOT IN (SELECT value FROM json_each(?))
         AND json_extract(${meta},'$.threadId') IS ?
         AND (a.id=? OR NOT EXISTS (SELECT 1 FROM turn_traces t WHERE t.impulse_id=a.id AND t.scope_key=a.scope_key
           AND t.outcome NOT IN ('committed','observed'))) ORDER BY a.seq DESC LIMIT 28`)
-      .all(scopeKey, persona.memoryMode === 'persona' ? persona.id : null, event.platform, at - 180_000, at, ...wall.params, event.threadId ?? null, impulse.id);
+      .all(scopeKey, persona.memoryMode === 'persona' ? persona.id : null, event.platform, at - 180_000, at, ...wall.params,
+        impulse.id, JSON.stringify(excluded), boundary?.floorSeq ?? 0, JSON.stringify(boundary?.excludedSeqs ?? []), event.threadId ?? null, impulse.id);
     const current = rows[0];
     if (!current || current.atomId !== impulse.id || current.id !== event.messageId || current.speaker !== event.senderId
       || excluded.includes(current.speaker)) return;
     const cue = event.images?.length ? localImageCue({ db, viewer, event, persona, now: at }) : '';
     if (cue) current.text = `${current.text} ${cue}`.trim();
-    const lines = rows.reverse().filter(row => !excluded.includes(row.speaker)).map((row): SceneLine => ({
+    const lines = rows.reverse().map((row): SceneLine => ({
       id: row.id, speaker: row.speaker, at: row.at, text: row.text, target: row.target,
       ...(row.replyTo ? { replyTo: row.replyTo } : {}), ...(row.thread ? { thread: row.thread } : {}), ...(row.image ? { image: true } : {}),
     }));
     const view = readScene(lines);
-    const history = socialHistory({ db, privacy: cognitive.privacy, scopeKey, personaContext, now: at,
-      senderId: event.senderId, text: current.text, excluded, threadId: event.threadId });
+    const history: ReturnType<typeof socialHistory> = task || view.task || current.target === 'other' ? {} : socialHistory({
+      db, privacy: cognitive.privacy, scopeKey, personaContext, now: at, senderId: event.senderId, text: current.text, excluded, boundary, threadId: event.threadId,
+    });
+    const traits = profile(persona);
+    if (history.callback && (traits.noTease || traits.tone === 'serious' || (traits.familiarOnly && !history.familiar))) {
+      delete history.callback;
+      delete history.hint;
+    }
     return { view, history, excluded };
   }
   function addressed(cognitive: CognitiveLedger, event: UnifiedMessageEvent, impulse: UnifiedImpulse, persona: PersonaRecord, at: number) {
@@ -140,9 +162,12 @@ export function createSocialRoom(db: Database) {
       traits.tone === 'warm' ? '语气温和。' : traits.tone === 'serious' ? '认真直接。' : '',
     ].join('');
     try {
-      const data = cognitive.longTermMode === 'full' && socialEnabled(db) ? scene(cognitive, event, impulse, persona, at) : undefined;
-      const history = route !== 'task' && data && ['neutral', 'fun'].includes(data.view.mood) ? data.history.hint : undefined;
-      return { route, hint: [style, history].filter(Boolean).join('\n'), relatedIds: data?.view.related.map(row => row.id) };
+      const data = policy(impulse.scopeKey).stored?.participation ? scene(cognitive, event, impulse, persona, at, route === 'task') : undefined;
+      const conversational = route !== 'task' && data && !data.view.task && data.view.current.target !== 'other' && !data.history.muted;
+      const tone = conversational ? socialExpression(data.view, traits, data.history) : undefined;
+      const history = conversational && !data.view.resolved && data.view.pace !== 'fast' && ['neutral', 'fun'].includes(data.view.mood)
+        ? data.history.hint : undefined;
+      return { route, hint: [style, tone, history].filter(Boolean).join('\n'), relatedIds: data?.view.related.map(row => row.id) };
     } catch { return { route, hint: style }; }
   }
   function close() {

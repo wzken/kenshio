@@ -28,7 +28,7 @@ interface KbDoc {
   source: string;
   base_id: number;
   revision: number;
-  updated_at?: number;
+  localRecordedAt?: number | null;
   pendingCount?: number;
   chunkCount?: number;
   created_at?: number;
@@ -53,6 +53,8 @@ interface KbHit {
   id: number;
   docId: number;
   revision: number;
+  localRecordedAt: number | null;
+  localRecordKind: 'import' | 'revision';
   chunkIndex: number;
   page?: number;
   score: number;
@@ -61,6 +63,19 @@ interface KbHit {
   docTitle?: string;
   source?: string;
 }
+
+interface WebPreview {
+  url: string;
+  title: string;
+  content: string;
+  sameContent: boolean;
+  doc: KbDoc;
+  base: KbBase;
+}
+
+type WebImportResult = { ok: false; error: string }
+  | { ok: true; preview?: false; docId: number }
+  | ({ ok: true; preview: true } & Omit<WebPreview, 'doc' | 'base'>);
 
 interface KbChunk {
   id: number;
@@ -125,6 +140,8 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
   const [editBaseForm, setEditBaseForm] = React.useState({ name: '', description: '', chunkSize: '', chunkOverlap: '', topK: '', ...unbound });
   const [uploadTarget, setUploadTarget] = React.useState<{ base: KbBase; doc?: KbDoc }>();
   const [urlForm, setUrlForm] = React.useState<{ url: string; title: string; doc?: KbDoc }>({ url: '', title: '' });
+  const [webPreview, setWebPreview] = React.useState<WebPreview>();
+  const [webNotice, setWebNotice] = React.useState('');
   const [deletingBase, setDeletingBase] = React.useState<KbBase | null>(null);
   const [deletingDoc, setDeletingDoc] = React.useState<KbDoc | null>(null);
   const [chunkDoc, setChunkDoc] = React.useState<KbDoc | null>(null);
@@ -132,14 +149,17 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
   const [chunksLoading, setChunksLoading] = React.useState(false);
 
   const selectedBase = bases.find((base) => base.id === selectedBaseId) ?? bases[0];
+  const generation = React.useRef(0);
 
   const load = React.useCallback(async () => {
+    const ticket = ++generation.current;
     setLoading(true);
     try {
       const [data, scopeItems] = await Promise.all([
         extApi<KbResponse>(pluginName, 'GET', 'bases'),
         fetchScopes().catch(() => []),
       ]);
+      if (ticket !== generation.current) return;
       const nextBases = Array.isArray(data.bases) ? data.bases : [];
       setBases(nextBases);
       setPersonas(data.personas ?? []);
@@ -150,11 +170,23 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
       setSelectedBaseId((current) => (nextBases.some((base) => base.id === current) ? current : nextBases[0]?.id ?? 0));
       setError('');
     } catch (err) {
-      setError(errorCopy('知识库加载失败', '请刷新后重试', err));
+      if (ticket === generation.current) setError(errorCopy('知识库加载失败', '请刷新后重试', err));
     } finally {
-      setLoading(false);
+      if (ticket === generation.current) setLoading(false);
     }
   }, [pluginName]);
+
+  const refresh = () => {
+    if (busy) return;
+    setHits(null);
+    setSearchMeta('');
+    setWebPreview(undefined);
+    setWebNotice('');
+    setDocs([]);
+    // An existing page is a versioned edit target, not a draft for a new import.
+    setUrlForm(form => form.doc ? { url: '', title: '' } : form);
+    void load();
+  };
 
   React.useEffect(() => {
     void load();
@@ -165,18 +197,28 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
   }, [load]);
 
   React.useEffect(() => {
-    if (!rebuilding || loading) return;
+    if (!rebuilding || loading || busy || webPreview) return;
     const timer = setTimeout(() => void load(), 2500);
     return () => clearTimeout(timer);
-  }, [load, loading, rebuilding]);
+  }, [load, loading, rebuilding, busy, webPreview]);
 
   React.useEffect(() => {
     if (!selectedBase) return;
     if (offset && offset >= (selectedBase.docCount ?? 0)) { setOffset(0); return; }
     let active = true;
+    const ticket = generation.current;
     void extApi<{ docs: KbDoc[] }>(pluginName, 'GET', `docs?baseId=${selectedBase.id}&offset=${offset}&limit=${pageSize}`)
-      .then(data => { if (active) setDocs(data.docs); })
-      .catch(error => { if (active) { setDocs([]); setError(errorCopy('文档列表加载失败', '请刷新重试', error)); } });
+      .then(data => {
+        if (!active || ticket !== generation.current) return;
+        setDocs(data.docs);
+        setUrlForm(form => {
+          if (!form.doc) return form;
+          const current = data.docs.find(item => item.id === form.doc?.id && item.base_id === selectedBase.id);
+          return current && current.revision === form.doc.revision && current.source === form.doc.source
+            ? form : { url: '', title: '' };
+        });
+      })
+      .catch(error => { if (active && ticket === generation.current) { setDocs([]); setError(errorCopy('文档列表加载失败', '请刷新重试', error)); } });
     return () => { active = false; };
   }, [pluginName, selectedBase, offset]);
 
@@ -225,25 +267,56 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
       return;
     }
     setBusy('url');
+    setWebNotice('');
+    setError('');
     try {
-      const result = await extApi<{ ok?: boolean; error?: string }>(pluginName, 'POST', 'import-url', {
+      const result = await extApi<WebImportResult>(pluginName, 'POST', 'import-url', {
         baseId: selectedBase.id,
         scopeKey: selectedBase.scopeKey,
         url: urlForm.url.trim(),
-        ...(urlForm.doc && { docId: urlForm.doc.id, expectedRevision: urlForm.doc.revision }),
+        ...(urlForm.doc && { docId: urlForm.doc.id, expectedRevision: urlForm.doc.revision, preview: true }),
         ...(urlForm.title.trim() ? { title: urlForm.title.trim() } : {}),
       });
-      if (result.ok === false) {
+      if (!result.ok) {
         setError(result.error || 'URL 导入失败');
         return;
       }
+      if (result.preview) {
+        if (!urlForm.doc || !result.content) throw new Error('未取得网页预览，请刷新列表核对版本');
+        setWebPreview({ ...result, doc: urlForm.doc, base: selectedBase });
+        return;
+      }
+      if (urlForm.doc) throw new Error('服务端没有返回预览，请刷新列表核对版本');
+      setWebNotice(`已导入文档 #${result.docId}`);
       setUrlForm({ url: '', title: '' });
       setHits(null);
-      if (!urlForm.doc) setOffset(0);
+      setOffset(0);
       await load();
     } catch (err) {
       setError(errorCopy('URL 导入失败', '请确认地址可公开访问后重试', err));
     } finally {
+      setBusy('');
+    }
+  };
+
+  const saveWebPreview = async () => {
+    if (!webPreview || busy) return;
+    const { doc, base, content, title, url } = webPreview;
+    setBusy('save-url');
+    try {
+      const result = await extApi<{ ok: boolean; revision: number; reusedCount: number; chunkCount: number; removedCount: number }>(pluginName, 'POST', 'upload', {
+        baseId: base.id, scopeKey: base.scopeKey, docId: doc.id, expectedRevision: doc.revision,
+        title, sourceUrl: url, content, format: 'txt',
+      });
+      if (!result.ok) throw new Error('未确认写入');
+      setWebNotice(`文档 #${doc.id} · 本地 v${result.revision} · 共 ${result.chunkCount} 块，复用 ${result.reusedCount} 块，移除 ${result.removedCount} 块`);
+      setUrlForm({ url: '', title: '' });
+      setHits(null);
+      await load();
+    } catch (err) {
+      setError(errorCopy('更新失败', '请刷新列表并重新核对来源和版本', err));
+    } finally {
+      setWebPreview(undefined);
       setBusy('');
     }
   };
@@ -424,7 +497,7 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
         description={`${stats.docs ?? 0} 篇文档 · ${stats.chunks ?? 0} 个分块 · 中文递归分块 + 混合召回`}
         actions={
           <>
-            <Button variant="outline" size="sm" loading={loading} onClick={() => void load()}>
+            <Button variant="outline" size="sm" loading={loading} disabled={Boolean(busy)} onClick={refresh}>
               <RefreshCw className="size-3.5" />
               刷新
             </Button>
@@ -440,7 +513,7 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
         }
       />
 
-      <ExtError message={error} onRetry={() => void load()} />
+      <ExtError message={error} onRetry={refresh} />
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <ExtKpi label="知识库" value={bases.length} detail={`${scopes.length} 个可授权作用域`} tone="info" />
@@ -476,7 +549,7 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
                         : 'border-black/[0.06] hover:bg-black/[0.025] dark:border-white/[0.07] dark:hover:bg-white/[0.03]'
                     }`}
                   >
-                    <button type="button" disabled={busy === 'search'} className="min-w-0 flex-1 text-left" onClick={() => { setOffset(0); setSelectedBaseId(base.id); setUrlForm({ url: '', title: '' }); }}>
+                    <button type="button" disabled={busy === 'search' || busy === 'url'} className="min-w-0 flex-1 text-left" onClick={() => { setOffset(0); setSelectedBaseId(base.id); setUrlForm({ url: '', title: '' }); setWebNotice(''); }}>
                       <div className="truncate text-[13px] font-medium text-zinc-900 dark:text-zinc-100">{base.name}</div>
                       <div className="mt-0.5 truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">{scopeOf(base) || '—'}</div>
                       <div className="mt-1 flex flex-wrap gap-1">
@@ -519,7 +592,7 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
                       <div className="truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">{doc.source || '—'}</div>
                       <div className="text-[11.5px] text-zinc-500 dark:text-zinc-400">
                         #{doc.id} · v{doc.revision} · {doc.chunkCount ?? 0} 块 · 向量 {Number(doc.chunkCount) - Number(doc.pendingCount)}/{doc.chunkCount}
-                        {doc.updated_at ? ` · 更新于 ${fmtTime(doc.updated_at)}` : doc.created_at ? ` · ${fmtTime(doc.created_at)}` : ''}
+                        {` · 本地${doc.revision > 1 ? '修订' : '入库'} ${doc.localRecordedAt ? fmtTime(doc.localRecordedAt) : '时间未知'}`}
                       </div>
                     </div>
                     <div className="flex flex-wrap items-center gap-1">
@@ -547,24 +620,26 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
             </div>}
           </ExtSection>
 
-          <ExtSection title="网页导入" description="只抓取公开 HTTP(S) 网页。更新时请确认目标文档，抓取结果会替换原文。">
+          <ExtSection title="网页导入" description="仅在点击时访问公开 HTTP(S) 网页。选择原文档可先核对网页正文，再确认更新。">
             <Select aria-label="网页导入目标" value={urlForm.doc?.id ?? ''} onValueChange={id => {
               const doc = visibleDocs.find(item => item.id === Number(id));
+              setWebNotice('');
               setUrlForm({ doc, url: doc?.source ?? '', title: doc?.title ?? '' });
             }}>
               <option value="">新增网页文档</option>
               {visibleDocs.filter(doc => /^https?:\/\//i.test(doc.source)).map(doc => <option value={doc.id} key={doc.id}>更新 #{doc.id} · {doc.title}</option>)}
             </Select>
             <div className="flex flex-wrap items-end gap-2">
-              <Input className="min-w-[200px] flex-1" value={urlForm.url} onChange={(event) => setUrlForm({ ...urlForm, url: event.target.value })} placeholder="https://example.com/docs" />
+              <Input className="min-w-[200px] flex-1" aria-label="公开网页地址" readOnly={!!urlForm.doc} value={urlForm.url} onChange={(event) => setUrlForm({ ...urlForm, url: event.target.value })} placeholder="https://example.com/docs" />
               <Input className="w-48" value={urlForm.title} onChange={(event) => setUrlForm({ ...urlForm, title: event.target.value })} placeholder="标题（可选）" />
               <Button variant="outline" size="sm" loading={busy === 'url'} disabled={!selectedBase || !urlForm.url.trim()} onClick={() => void importUrl()}>
-                {urlForm.doc ? `替换 #${urlForm.doc.id}` : '抓取入库'}
+                {urlForm.doc ? `核对原链接 #${urlForm.doc.id}` : '抓取入库'}
               </Button>
             </div>
+            {webNotice && <p role="status" className="text-xs text-teal-600">{webNotice}</p>}
           </ExtSection>
 
-          <ExtSection title="召回测试" description="仅检索当前库。可填写预期文档编号，检查它在前 K 条结果中的首次命中位置。">
+          <ExtSection title="召回测试" description="只检索当前库的本地快照，不访问原网页。入库和修订时间不是来源发布时间，不能据此判断是否最新。">
             <IdentityFields bots={bots} personas={personas} preview value={preview} baseId={selectedBase?.id} change={next => { setHits(null); setPreview(next); }} />
             <div className="flex flex-wrap items-end gap-2">
               <label className="min-w-[220px] flex-1 space-y-1 text-[12px] font-medium">
@@ -590,18 +665,19 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
                   命中 {hits.length} 条{searchMeta ? ` · ${searchMeta}` : ''}
                 </div>
                 {hits.length === 0 ? (
-                  <p className="py-4 text-center text-[13px] text-zinc-500 dark:text-zinc-400">没有命中分块。</p>
+                  <p className="py-4 text-center text-[13px] text-zinc-500 dark:text-zinc-400">没有命中可引用的分块。请检查关键词、可见范围或补充资料。</p>
                 ) : (
                   hits.map((hit) => (
                     <article key={hit.id} className="rounded-xl border border-black/[0.06] bg-zinc-50/60 px-3.5 py-2.5 dark:border-white/[0.07] dark:bg-white/[0.025]">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge variant="info" size="xs">{hit.docTitle || `#${hit.id}`}</Badge>
-                        <Badge variant="outline" size="xs">{hit.baseName || '-'}</Badge>
+                         <Badge variant="info" size="xs" className="min-w-0 max-w-full whitespace-normal [overflow-wrap:anywhere]">{hit.docTitle || `#${hit.id}`}</Badge>
+                         <Badge variant="outline" size="xs" className="min-w-0 max-w-full whitespace-normal [overflow-wrap:anywhere]">{hit.baseName || '-'}</Badge>
                         <span className="text-xs">文档 #{hit.docId} v{hit.revision} · 分块 {hit.chunkIndex} (#{hit.id}){hit.page ? ` · 第 ${hit.page} 页` : ''}</span>
+                        <span className="text-xs">本地{hit.localRecordKind === 'revision' ? '修订' : '入库'} {hit.localRecordedAt ? fmtTime(hit.localRecordedAt) : '时间未知'}</span>
                         <span className="font-mono text-[11px] text-zinc-500">score={hit.score.toFixed(4)}</span>
                       </div>
                       {hit.source && hit.source !== 'upload' && <p className="mt-1 break-all text-xs text-zinc-500">来源：{hit.source}</p>}
-                      <p className="mt-1.5 whitespace-pre-wrap text-[12.5px] leading-relaxed text-zinc-700 dark:text-zinc-300">
+                      <p className="mt-1.5 whitespace-pre-wrap text-[12.5px] leading-relaxed text-zinc-700 [overflow-wrap:anywhere] dark:text-zinc-300">
                         {hit.content || '（无内容）'}
                       </p>
                     </article>
@@ -660,6 +736,21 @@ export function KnowledgeBaseView({ pluginName }: { pluginName: string }) {
 
       {uploadTarget && <KnowledgeImport pluginName={pluginName} {...uploadTarget} close={() => setUploadTarget(undefined)}
         refresh={async () => { setHits(null); if (!uploadTarget.doc) setOffset(0); await load(); }} />}
+
+      {webPreview && <Modal open size="lg" preventClose={busy === 'save-url'} onClose={() => setWebPreview(undefined)}
+        title={`核对原链接 · #${webPreview.doc.id} v${webPreview.doc.revision}`}
+        description={`${webPreview.base.name} · ${webPreview.base.scopeKey} · 尚未写入`}
+        footer={<>
+          <Button variant="outline" size="sm" disabled={!!busy} onClick={() => setWebPreview(undefined)}>关闭</Button>
+          <Button variant="brand" size="sm" loading={busy === 'save-url'} disabled={webPreview.sameContent && webPreview.title === webPreview.doc.title}
+            onClick={() => void saveWebPreview()}>确认替换并增量索引</Button>
+        </>}>
+        <div className="space-y-2 break-all text-xs">
+          <p className="[overflow-wrap:anywhere]">{webPreview.title} · {webPreview.url}</p>
+          <p>{webPreview.sameContent ? '本次提取的正文与入库时相同。' : '正文有变化或原文不完整。确认后将用下方正文替换原文，复用未变分块。'}</p>
+          <Textarea readOnly rows={12} aria-label="本次抓取的网页正文" value={webPreview.content} />
+        </div>
+      </Modal>}
 
       <Modal
         open={Boolean(chunkDoc)}

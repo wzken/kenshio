@@ -54,7 +54,7 @@ describe('P3 memory through live turns', () => {
       h.llm.controller.reply = '我记得这次徒步。';
       await h.send(privateEvent({ text: query }));
       const userPrompt = lastChat(h).messages.at(-1)?.content;
-      expect(userPrompt).toContain(`### 自动工作记忆\n[${row.seq}] ${summary}`);
+      expect(userPrompt).toContain(`### 自动工作记忆\n[${row.seq}] 〔历史·非当前〕${summary}`);
     } finally {
       await h.close();
     }

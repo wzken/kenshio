@@ -10,6 +10,10 @@ import { companionPaused } from '../ledger/companion-consent.ts';
 import { careInspectors } from './proactive/care.ts';
 import { companionHint } from './companion-dialog.ts';
 import { personalAddressHint } from './personal-memory.ts';
+import { linkedDialogHint } from './linked-dialog.ts';
+import { privateAffectHint } from './private-affect.ts';
+import { readBoundary } from '../ledger/conversation-boundary.ts';
+import type { TemporaryIntent } from './temporary-intent.ts';
 import { turnContextHint } from './contracts.ts';
 import { estimateTextTokens } from './token-estimate.ts';
 import { wakeTextOf } from './nodes/wake-gate.ts';
@@ -50,6 +54,9 @@ interface CompileInput {
   selectedRecall?: RecallService; signal: AbortSignal; log: NonNullable<TurnRunnerOptions['log']>;
   now: () => number; scheduled: boolean; botUid?: string; turnConfig: TurnRunnerConfig;
   social?: SocialTurn;
+  cleanWindow?: boolean;
+  recheckSocial?: () => SocialTurn | undefined;
+  temporary?: TemporaryIntent;
 }
 
 /** Called only after the turn's persona, controls and permitted tool set have been resolved. */
@@ -59,12 +66,13 @@ export async function compileTurnMemory(input: CompileInput) {
   const { event } = req;
   if (signal.aborted) return;
   const { personaId } = personaContext;
+  const boundary = scheduled ? undefined : readBoundary(db, impulse, personaContext);
   const consent = memoryConsentSnapshot(db, scopeKey);
   const restricted = consent.restricted(`${impulse.text}\n${impulse.enrichedText ?? ''}`);
   const social = viewer.chatType === 'group' && viewer.scopeKey === scopeKey && event.chatType === 'group'
     && !scheduled && (!event.synthetic || event.humanInput) ? input.social : undefined;
   const plan = social && socialMemoryPlan(event, social, !!(impulse.enrichedText || impulse.quoted));
-  const skipAutomaticRecall = restricted || plan?.skipRecall === true || suppressAutomaticRecall(impulse, entries, input.botUid);
+  const skipAutomaticRecall = !!input.cleanWindow || restricted || plan?.skipRecall === true || suppressAutomaticRecall(impulse, entries, input.botUid);
   const recall = getRecall();
   let recalled: RecallResult | undefined;
   let matchingPersonaSelfMemories: import('../ledger/contracts.ts').WorkingMemoryInput['matchingPersonaSelfMemories'];
@@ -78,7 +86,8 @@ export async function compileTurnMemory(input: CompileInput) {
           ? COMPACT_RECALL : saved ?? LONG_MEMORY_PRESETS[0];
         const query = {
           scopeKey, viewer, personaContext, text: impulse.text, limit, charBudget,
-          automatic: { inboundAtomIds: [...entries.map((entry) => entry.impulse.id), impulse.id] },
+          automatic: { inboundAtomIds: [...entries.map((entry) => entry.impulse.id), impulse.id], ...(boundary ? { boundary } : {}),
+            ...(event.platform.startsWith('telegram') ? { nativeThread: event.threadId ?? null } : {}) },
           ...(embedding ? { embedding } : {}),
         };
         const result = await (recall.recallAsync?.(query, signal) ?? recall.recall(query));
@@ -88,6 +97,7 @@ export async function compileTurnMemory(input: CompileInput) {
         }
       }
     } catch (error) {
+      if ((error as { code?: string } | null)?.code === 'CONTENT_FILTER') throw error;
       if (!signal.aborted) log.warn('长期召回不可用，仅保留当前会话上下文', error);
     }
   }
@@ -122,10 +132,26 @@ export async function compileTurnMemory(input: CompileInput) {
   if (slotText.length > slotLimit) slotText = `${slotText.slice(0, slotLimit)}…`;
   const autoMemory = [recalled?.text ?? '', slotText].filter(part => part.trim() && !consent.restricted(part)).join('\n\n');
   const hints: string[] = [];
+  let linkedStillAllowed: (() => boolean) | undefined;
+  if (input.temporary?.brief) hints.push('对方希望简短回答。直接给重点，任务必要信息仍须保留。');
+  if (input.temporary?.skipMeme || input.temporary?.skipVoice) hints.push('尊重对方刚才的要求，不用已暂停的表情或语音。');
+  const finalSocial = social && (input.recheckSocial ? input.recheckSocial() : social);
+  const focus = finalSocial && socialMemoryPlan(event, finalSocial, !!(impulse.enrichedText || impulse.quoted));
   if (plan) {
     hints.push(socialRouteHint(plan.route));
-    const hint = plan.route !== 'task' && !impulse.skipMemory && social?.hint?.trim();
+    const hint = plan.route !== 'task' && !impulse.skipMemory && finalSocial?.hint?.trim();
     if (hint && !restricted && !consent.restricted(hint)) hints.push(hint.slice(0, 512));
+  }
+  if (!input.cleanWindow && !restricted && !scheduled && !impulse.skipMemory && viewer.chatType === 'private'
+    && entries.length === 1 && entries[0]?.platformScopeKey === scopeKey && viewer.scopeKey === scopeKey) {
+    const personal = { db, cognitive: ctx.cognitive, event, impulse, personaContext, signal, now: now() };
+    const affect = privateAffectHint(personal);
+    if (affect) hints.push(affect);
+    const linked = linkedDialogHint(personal);
+    if (linked && !consent.restricted(linked)) {
+      hints.push(linked.slice(0, 256));
+      linkedStillAllowed = () => linkedDialogHint({ ...personal, now: now() }) === linked;
+    }
   }
   if (recall && getRecall() === recall && !skipAutomaticRecall && !impulse.skipMemory && !scheduled
     && viewer.chatType === 'private' && viewer.scopeKey === scopeKey && personaContext.memoryMode === 'shared'
@@ -135,7 +161,7 @@ export async function compileTurnMemory(input: CompileInput) {
     try {
       const address = entries.length === 1 && personalAddressHint({ db, cognitive: ctx.cognitive, event, impulse, personaContext, signal, now: now() });
       if (address) hints.push(address);
-      const hint = connectionContext(db, scopeKey, now());
+      const hint = !boundary && connectionContext(db, scopeKey, now());
       if (hint && !consent.restricted(hint)) hints.push(hint.slice(0, 512));
       const invitation = companionHint(impulse.text);
       if (invitation && ctx.cognitive.longTermMode === 'full' && !companionPaused(db, scopeKey)) {
@@ -164,6 +190,7 @@ export async function compileTurnMemory(input: CompileInput) {
     tools: req.tools.filter((tool) => tool.resident === true),
     scopeKey,
     viewer,
+    ...(boundary ? { boundary } : {}),
     current: {
       text: impulse.text,
       receivedAt: impulse.receivedAt,
@@ -175,12 +202,14 @@ export async function compileTurnMemory(input: CompileInput) {
       ...(impulse.quoted ? { quoted: impulse.quoted } : {}),
       ...(event.chatType === 'group' ? { groupId: event.groupId, groupName: event.groupName } : {}),
     },
-    autoMemory,
+    autoMemory: input.cleanWindow ? '' : autoMemory,
     skipAutomaticRecall,
-    ...plan?.window,
+    ...(event.platform.startsWith('telegram') ? { recentFocus: { threadId: event.threadId, groupReview: true } } : {}),
+    ...focus?.window,
+    ...(input.cleanWindow || (plan && !focus) ? { recentCharBudget: 0 } : {}),
     matchingPersonaSelfMemories,
     nativeTools,
-    ...(hints.length ? { capabilityHints: hints } : {}),
+    ...(hints.length && !input.cleanWindow ? { capabilityHints: hints } : {}),
     ...(turnConfig.segment4 ? { segment4: turnConfig.segment4 } : {}),
   });
   const cacheToolSchemas = req.tools.map((tool) => ({
@@ -199,5 +228,5 @@ export async function compileTurnMemory(input: CompileInput) {
     chars: segment.chars,
     tokens: estimateTextTokens(segment.text),
   }));
-  return { frame, recalled, recall, modelContextWindow, cachePrefixHash, segmentTokens, restricted };
+  return { frame, recalled, recall, modelContextWindow, cachePrefixHash, segmentTokens, restricted, linkedStillAllowed };
 }

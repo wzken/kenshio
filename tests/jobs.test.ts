@@ -47,6 +47,7 @@ describe('ctx.jobs (long-running task seam)', () => {
     platform.registerAdapter({
       id: 'onebot',
       network: 'qq',
+      selfId: '900',
       capabilities: { streaming: false, quote: true, forward: true, segmentedReply: true, richSegments: true, actions: [] },
       async send(target, content) {
         sent.push({ adapterId: 'onebot', sessionId: `${target.chatType}:${target.targetId}`, content: content as ReplyContent });
@@ -426,6 +427,52 @@ describe('ctx.jobs (long-running task seam)', () => {
     expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'job_deliveries'").get()).toBeUndefined();
   });
 
+  it.each([
+    { stage: 'first', replacement: '901' }, { stage: 'first', replacement: undefined },
+    { stage: 'retry', replacement: '901' }, { stage: 'retry', replacement: undefined },
+    { stage: 'retry', replacement: '900' },
+  ])('pins Telegram identity before $stage delivery, replacement=$replacement', async ({ stage, replacement }) => {
+    const { ctx, platform } = await setup();
+    const recipient = { id: 'telegram', network: 'telegram', capabilities: platform.listAdapters()[0]!.capabilities };
+    const initial = vi.fn(async () => ({ notSent: 'offline' }));
+    const send = vi.fn(async () => {});
+    const detach = platform.registerAdapter({ ...recipient, selfId: '900', send: initial });
+    const result = Promise.withResolvers<string>();
+    const run = vi.fn(() => result.promise);
+    const onDelivery = vi.fn();
+    ctx.jobs.start({ kind: 'report', label: '账号绑定', ownerScopeKey: 'telegram:private:42',
+      ...(stage === 'first' ? {} : { ownerAdapterId: 'telegram' }), run, deliver: () => '结果', onDelivery });
+    if (stage === 'retry') {
+      result.resolve('done');
+      await vi.waitFor(() => expect(ctx.events.dispatch('parallel', ['platform/delivery-ready'])).toHaveLength(1));
+    }
+    detach();
+    platform.registerAdapter({ ...recipient, selfId: replacement, send });
+    if (stage === 'first') result.resolve('done');
+    const same = replacement === '900';
+    await vi.waitFor(() => expect(onDelivery).toHaveBeenCalledWith(same ? 'delivered' : 'skipped'));
+    expect(run).toHaveBeenCalledOnce();
+    expect(initial).toHaveBeenCalledTimes(stage === 'retry' ? 1 : 0);
+    expect(send).toHaveBeenCalledTimes(same ? 1 : 0);
+  });
+
+  it('permits a legacy accountless first attempt only on the same registration and never retries it', async () => {
+    const { ctx, platform } = await setup();
+    const adapter = { id: 'legacy', network: 'legacy', capabilities: platform.listAdapters()[0]!.capabilities };
+    const send = vi.fn(async () => ({ notSent: 'offline' }));
+    const detach = platform.registerAdapter({ ...adapter, send });
+    const onDelivery = vi.fn();
+    const spec = { kind: 'report', label: '旧适配器', ownerScopeKey: 'legacy:private:42' as const,
+      run: async () => '结果', deliver: () => '结果', onDelivery };
+    ctx.jobs.start(spec);
+    await vi.waitFor(() => expect(onDelivery).toHaveBeenCalledWith('skipped'));
+    ctx.jobs.start(spec);
+    detach();
+    platform.registerAdapter({ ...adapter, send });
+    await vi.waitFor(() => expect(onDelivery).toHaveBeenCalledTimes(2));
+    expect(send).toHaveBeenCalledOnce();
+  });
+
   it('does not retry when an adapter might have sent part of the result', async () => {
     const { ctx, db, platform } = await setup();
     let attempts = 0;
@@ -444,6 +491,19 @@ describe('ctx.jobs (long-running task seam)', () => {
     await new Promise((resolve) => setTimeout(resolve, 330));
     expect(attempts).toBe(1);
     expect(db.prepare('SELECT status FROM effect_outbox').get()).toEqual({ status: 'delivery_unknown' });
+  });
+
+  it('does not treat a failed outbox release as authorization to retry', async () => {
+    const { ctx } = await setup();
+    const dispatch = vi.spyOn(ctx.effects, 'dispatch').mockImplementation(async ([effect]) => [{
+      effect: effect!, ok: false, atomIds: [], error: 'effect_delivery_unknown',
+      receipt: { ok: false, adapterId: 'onebot', scopeKey: 'qq:group:9', endpoint: 'onebot:group:9', degraded: [], latencyMs: 0 },
+    }]);
+    const onDelivery = vi.fn();
+    ctx.jobs.start({ kind: 'report', label: 'outbox', ownerScopeKey: 'qq:group:9', ownerAdapterId: 'onebot',
+      run: async () => 'done', deliver: () => '结果', onDelivery });
+    await vi.waitFor(() => expect(onDelivery).toHaveBeenCalledWith('unknown'));
+    expect(dispatch).toHaveBeenCalledOnce();
   });
 
   it('does not manage or prune retired job delivery tables', async () => {

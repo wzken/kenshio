@@ -72,6 +72,7 @@ export function MediaSharing({ asset, preview, busy, dirty, onConfirm }: {
           onLoad={() => setLoaded(true)} onError={() => setFailed(true)} />}
         {publish ? <>
           <p>其他群可以使用这张表情，私聊不可用。原图保留在本群。请检查图片本身，包括角落的头像、昵称和文字。</p>
+          <p>为支持语义搜索，已配置的向量服务可能收到通用描述和标签；启用图文向量时还会收到图片。</p>
           <PublicConfirmation checked={checked} disabled={busy || failed || !loaded} onChange={setChecked}>
             我已核实这是通用表情，不含群内梗、截图、人像或私人信息，并有权跨群共享。
           </PublicConfirmation>

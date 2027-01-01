@@ -93,9 +93,10 @@ it('isolates QQ recall, bot identity, poke cooldown and synthetic replies despit
     await ctx.parallel('bot/platform-event', { platform, kind: 'poke', sessionId, groupId, userId: senderId, targetId: work ? '91' : '90' });
   }
   expect(inbound).toMatchObject([
-    { text: expect.stringContaining('default only') }, { isAtBot: true, sessionId: 'group:123' },
-    { text: expect.stringContaining('work only') }, { isAtBot: true, sessionId: 'qq-work:group:123', scopeKey: 'qq-work:group:123' },
+    { text: expect.stringContaining('撤回'), scopeKey: 'qq:group:123' }, { isAtBot: true, sessionId: 'group:123' },
+    { text: expect.stringContaining('撤回'), scopeKey: 'qq-work:group:123' }, { isAtBot: true, sessionId: 'qq-work:group:123', scopeKey: 'qq-work:group:123' },
   ]);
+  expect(JSON.stringify(inbound)).not.toMatch(/default only|work only/);
   await inbound[3]!.reply('pong');
   expect(sent).toEqual(['onebot-work:group:123']);
   await ctx.platform.removeAdapter('onebot-work');

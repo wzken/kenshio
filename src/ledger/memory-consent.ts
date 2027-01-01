@@ -34,16 +34,25 @@ export function memoryConsentText(alias: 'a' | 'u'): string {
   return consentFields.map(field => `coalesce(${alias}.${field},'')`).join(' || char(10) || ');
 }
 
+/** Missing is the historical default. Never coerce corrupt metadata or an
+ * explicit null into permission. The current turn must also bind its own ID. */
+export function modelUseSql(alias: string, current?: 'current'): string {
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(alias)) throw new Error('Invalid model-use alias');
+  const meta = `${alias}.meta`;
+  return `(CASE WHEN json_valid(${meta}) THEN json_type(${meta})='object' AND
+    (json_type(${meta},'$.modelUse') IS NULL${current ? ` OR json_extract(${meta},'$.modelUse')='pending'` : ''}) ELSE 0 END)`;
+}
+
 /** This is an additional veto, not a substitute for PrivacyWall. 'viewer' binds
  * one private scope even for an otherwise-authorized public or group result. */
-export function memoryConsentSql(alias = 'a', owner?: 'viewer'): string {
+export function memoryConsentSql(alias = 'a', owner?: 'viewer', current?: 'current'): string {
   if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(alias) || /^mc_/i.test(alias)) throw new Error('Invalid memory alias');
   const fields = consentFields.map(field =>
     `instr(lower(${alias}.${field}),mc_term.term)>0`).join(' OR ');
   const scope = owner === 'viewer' ? '?' : `${alias}.scope_key`;
   const topics = `NOT EXISTS (SELECT 1 FROM memory_consents mc_term WHERE mc_term.scope_key=${scope} AND (${fields}))`;
   if (owner === 'viewer') return `(${topics})`;
-  return `(${topics} AND NOT EXISTS (SELECT 1 FROM memory_hidden_sources mc_source
+  return `(${modelUseSql(alias, current)} AND ${topics} AND NOT EXISTS (SELECT 1 FROM memory_hidden_sources mc_source
     WHERE mc_source.scope_key=${alias}.scope_key AND mc_source.atom_id=${alias}.id))`;
 }
 

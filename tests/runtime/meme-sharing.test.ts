@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import type { MediaAsset, ScopeKey } from '../../src/contracts.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { MediaAsset, MediaVaultOptions, ScopeKey } from '../../src/contracts.ts';
 import { createPrivacyWall } from '../../src/ledger/privacy.ts';
 import { createMediaVault } from '../../src/runtime/media-vault.ts';
 import { genericMeme, SHARING_DDL } from '../../src/runtime/meme-sharing.ts';
@@ -19,7 +19,9 @@ const query = (scopeKey: ScopeKey) => ({ scopeKey, viewer: { scopeKey, network: 
 const cleanups: Array<() => void> = [];
 afterEach(() => { while (cleanups.length) cleanups.pop()!(); });
 
-function setup() {
+type Embeddings = Pick<MediaVaultOptions, 'embedder' | 'documentEmbedder'>;
+
+function setup(embeddings?: Embeddings) {
   const db = openLedgerDb();
   const temp = fs.realpathSync(os.tmpdir());
   const dataDir = fs.mkdtempSync(path.join(temp, 'kenshio-shares-'));
@@ -31,14 +33,14 @@ function setup() {
     fs.rmSync(dataDir, { recursive: true });
   });
   db.exec(SHARING_DDL);
-  const vault = createMediaVault({ db, dataDir, privacy: createPrivacyWall(db), vecAvailable: false });
+  const vault = createMediaVault({ db, dataDir, privacy: createPrivacyWall(db), vecAvailable: !!embeddings, ...embeddings });
   vault.registerEnricher('vision', async () => verdict);
   const api = createMediaApi({ db, media: vault });
   return { db, vault, api };
 }
 
-async function fixture(sourceAtomId?: string) {
-  const env = setup();
+async function fixture(sourceAtomId?: string, embeddings?: Embeddings) {
+  const env = setup(embeddings);
   const { vault, api } = env;
   const { sha256: sha } = await vault.put({ ...image, sourceAtomId });
   const enrich = () => vault.enrich({ kind: 'vision', force: true, scopeKey: group, sha256: sha });
@@ -154,6 +156,119 @@ describe('P16 混合表情库', () => {
     expect(vault.get(sha, 'global')).toBeUndefined();
     expect(info().state).toBe('local');
     expect(vault.get(sha, group)?.memeConfidence).toBeUndefined();
+  });
+
+  it('独立公共直传或 ZIP 不得冒领群共享副本，撤回后可单独上传且重复上传仍幂等', async () => {
+    const { vault, sha, api, change, info } = await fixture();
+    const independent = { ...image, scopeKey: 'global' as ScopeKey, visibility: 'public', role: 'meme', reviewApproved: true } as const;
+    const sender = setup().vault;
+    await sender.put(independent);
+    const bundle = await sender.exportBundle();
+    change('publish');
+    const original = info();
+    const upload = (extra = {}) => api.handle({ method: 'POST', path: '/api/media/upload', rawBody: data,
+      query: { scopeKey: 'global', confirmPublic: '1', role: 'meme', ...extra } });
+    const enrich = vi.spyOn(vault, 'enrich');
+    for (const extra of [{}, { autoEnrich: '1', tag: '新分类' }]) {
+      expect(await upload(extra)).toMatchObject({ status: 409, body: { code: 'MEDIA_SHARED_COPY', error: expect.stringMatching(/共享副本.*撤回/) } });
+    }
+    await expect(vault.put(independent)).rejects.toThrow(/共享副本/);
+    const result = await api.handle({ method: 'POST', path: '/api/media/import', rawBody: bundle,
+      headers: { 'content-type': 'application/zip' }, query: { confirmPublic: '1', autoEnrich: '1' } });
+    expect(result.body).toMatchObject({ imported: 0, skipped: 0, enriched: 0, rejectedDetails: [{ reason: expect.stringMatching(/共享副本.*撤回/) }] });
+    expect(enrich).not.toHaveBeenCalled();
+    expect(info()).toEqual(original);
+    expect(vault.canSendAsMeme(sha, query(dm).viewer)).toBe(false);
+    change('withdraw');
+    expect((await upload()).status).toBe(200);
+    expect((await upload()).status).toBe(200);
+    expect(await vault.importBundle(bundle, { confirmPublic: true })).toMatchObject({ skipped: 1, rejected: [] });
+    expect(vault.canSendAsMeme(sha, query(dm).viewer)).toBe(true);
+  });
+
+  it.each([false, true])('ZIP 中公共项拒收不影响后续同图的其他范围，confirmPublic=%s', async confirmPublic => {
+    const { vault, sha, change } = await fixture();
+    change('publish');
+    const sender = setup().vault;
+    await sender.put({ ...image, scopeKey: 'global' as ScopeKey, visibility: 'public', role: 'meme' });
+    await sender.put({ ...image, scopeKey: other, role: 'meme' });
+    const result = await vault.importBundle(await sender.exportBundle(), { confirmPublic });
+    expect(result).toMatchObject({ imported: 1, skipped: 0,
+      rejectedDetails: [{ reason: expect.stringMatching(confirmPublic ? /共享副本/ : /确认公共库/) }] });
+    expect(vault.get(sha, other)?.reviewStatus).toBe('pending');
+    expect(vault.sharing(sha, 'global')?.state).toBe('shared');
+  });
+
+  it('共享副本的角色、审核与批操作保留只读原因，缺失项仍为 404', async () => {
+    const { api, change, sha, info } = await fixture();
+    const post = (verb: string, body: Record<string, string>) => api.handle({ method: 'POST',
+      path: `/api/media/assets/${sha}/${verb}`, query: { scopeKey: 'global' }, body });
+    expect((await post('role', { role: 'pinned' })).status).toBe(404);
+    expect((await post('review', { reviewStatus: 'rejected' })).status).toBe(404);
+    change('publish');
+    const readOnly = { status: 409, body: { error: expect.stringContaining('共享副本只读') } };
+    expect(await post('role', { role: 'pinned' })).toMatchObject(readOnly);
+    expect(await post('review', { reviewStatus: 'rejected' })).toMatchObject(readOnly);
+    for (const action of ['approve', 'reject', 'set_role', 'add_tag', 'remove_tag', 'enrich']) {
+      const response = await api.handle({ method: 'POST', path: '/api/media/batch',
+        body: { action, role: 'pinned', tag: '笑哭', scopeKey: 'global', sha256s: [sha] } });
+      expect(response.body).toMatchObject({ ok: 0, failed: 1, errors: [{ name: sha, reason: expect.stringContaining('共享副本只读') }] });
+    }
+    expect(info().state).toBe('shared');
+  });
+
+  it('发布提交后只为公共投影建向量，其他群无需补建即可用同义词命中；撤回清理向量', async () => {
+    const vector = new Float32Array([1, 0, 0, 0]);
+    const documentEmbedder = vi.fn(async (_input: { text: string }) => vector);
+    const { vault, db, sha, change } = await fixture(undefined, { embedder: async () => vector, documentEmbedder });
+    documentEmbedder.mockClear();
+    const search = { ...query(other), text: 'feline' };
+    expect(await vault.searchMemesHybrid(search)).toEqual([]);
+    db.exec("CREATE TRIGGER block_grant BEFORE INSERT ON media_meme_shares BEGIN SELECT RAISE(ABORT,'rollback'); END");
+    expect(() => change('publish')).toThrow(/rollback/);
+    expect(documentEmbedder).not.toHaveBeenCalled();
+    db.exec('DROP TRIGGER block_grant');
+    const transactions: boolean[] = [];
+    documentEmbedder.mockImplementation(async () => { transactions.push(db.inTransaction); return vector; });
+    change('publish');
+    const count = () => db.prepare('SELECT COUNT(*) FROM vec_media').pluck().get();
+    await vi.waitFor(() => expect(count()).toBe(2));
+    expect(transactions).toEqual([false]);
+    expect(documentEmbedder.mock.calls[0]?.[0].text).toContain('猫咪表情包');
+    expect(documentEmbedder.mock.calls[0]?.[0].text).not.toMatch(/小麦|哈哈|qq:/);
+    expect(vault.searchMemes(search)).toEqual([]);
+    expect(await vault.searchMemesHybrid(search)).toMatchObject([{ sha256: sha, scopeKey: 'global' }]);
+    expect(await vault.searchMemesHybrid({ ...query(dm), text: search.text })).toEqual([]);
+    change('withdraw');
+    expect(count()).toBe(1);
+    expect(await vault.searchMemesHybrid(search)).toEqual([]);
+  });
+
+  it('文本向量迟到不能复活已撤回副本；嵌入失败不影响授权和全文搜索', async () => {
+    const vector = new Float32Array([1, 0, 0, 0]);
+    const pending = Promise.withResolvers<typeof vector>();
+    const embedder = vi.fn(async () => vector);
+    const { vault, db, change } = await fixture(undefined, { embedder });
+    embedder.mockClear().mockImplementationOnce(() => pending.promise).mockRejectedValueOnce(new Error('offline'));
+    change('publish');
+    expect(embedder).toHaveBeenCalledOnce();
+    change('withdraw');
+    change('publish');
+    pending.resolve(vector);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(db.prepare('SELECT COUNT(*) FROM vec_media').pluck().get()).toBe(1);
+    expect(vault.searchMemes({ ...query(other), text: '笑哭' })).toHaveLength(1);
+  });
+
+  it('独立人格入站仅本群可用，解释分区限制且不曝光独立人格信息', async () => {
+    const { db, sha, vault, change, info } = await fixture('isolated');
+    seedAtom(db, { id: 'isolated', personaId: 'personaSecret', authorId: 'senderSecret', content: '正文',
+      mediaSha256: sha, meta: { origin: 'inbound' } });
+    expect(info()).toMatchObject({ state: 'local', canPublish: false, reason: expect.stringMatching(/独立记忆人格/) });
+    expect(JSON.stringify(info())).not.toMatch(/personaSecret|senderSecret|正文/);
+    expect(() => change('publish')).toThrow();
+    expect(vault.canSendAsMeme(sha, query(group).viewer)).toBe(true);
+    expect(vault.canSendAsMeme(sha, query(other).viewer)).toBe(false);
   });
 
   it('同群同图的真实来源才有效，成员退出立即阻断读取；管理员仍可撤回', async () => {

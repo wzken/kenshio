@@ -21,6 +21,8 @@ export interface TelegramInboundPhoto {
 
 interface NormalizeTelegramOptions {
   raw: unknown;
+  /** Keep identity even if an edit removed the last piece of supported content. */
+  edited?: boolean;
   adapterId?: string;
   botId: string;
   botUsername: string;
@@ -120,11 +122,14 @@ export function normalizeTelegramMessage(options: NormalizeTelegramOptions): Nor
   const sanitize = options.sanitize ?? ((text: string) => text);
   const { text, mentioned } = addressedText(message, options.botUsername, options.wakePrefixes);
   const photoFileId = preferredPhoto(message.photo);
-  if (!text && !photoFileId) return undefined;
+  if (!text && !photoFileId && !options.edited) return undefined;
 
-  const threadId = type === 'supergroup' && (message.is_topic_message === true || chat?.is_forum === true)
-    ? numberId(message.message_thread_id)
-    : undefined;
+  // Bots can also receive forum topics in private chats. Never silently
+  // downgrade a malformed topic address to a reply in the main chat.
+  const topic = message.is_topic_message === true
+    || ((type === 'private' || chat?.is_forum === true) && message.message_thread_id !== undefined);
+  const threadId = topic && type !== 'group' ? numberId(message.message_thread_id) : undefined;
+  if (topic && !threadId) return undefined;
   const route: TelegramReplyRoute = { chatId, chatType, messageId, ...(threadId ? { threadId } : {}) };
   const original = record(message.reply_to_message);
   const replyToId = numberId(original?.message_id);
@@ -161,6 +166,8 @@ export function normalizeTelegramMessage(options: NormalizeTelegramOptions): Nor
       ...(groupName ? { groupName: sanitize(groupName) } : {}),
       ...(threadId ? { threadId } : {}),
       ...(forwarded ? { forwarded: true } : {}),
+      ...(from?.is_bot === false && !forwarded && !options.edited && typeof message.text === 'string'
+        && !photoFileId && !original && !message.external_reply && !message.quote ? { botUid: options.botId } : {}),
       messageId,
       senderId,
       senderName: sanitize(displayName(from) || senderId),
@@ -168,7 +175,7 @@ export function normalizeTelegramMessage(options: NormalizeTelegramOptions): Nor
       ...(from?.is_bot === true ? { synthetic: true } : {}),
       isAtBot: chatType === 'private' || mentioned,
       isReplyToBot: Boolean(replyToId && (originalSenderId === options.botId || options.isBotMessage?.(chatId, replyToId))),
-      text: sanitize(text || '[图片]'),
+      text: sanitize(text || (photoFileId ? '[图片]' : '')),
       ...(quoted ? { quoted, replyToId } : {}),
       reply: (content) => options.reply(route, content),
     },

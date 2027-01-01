@@ -3,10 +3,25 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as extMaintenance from '../../plugins/ext-maintenance.ts';
+import { checkBackupMedia } from '../../src/ledger/backup-media.ts';
+import { LEDGER_DDL, LEDGER_SCHEMA_VERSION } from '../../src/ledger/schema.ts';
+import { SHARING_DDL } from '../../src/runtime/meme-sharing.ts';
 import { TotpStateStore } from '../../src/plugins/webui/totp-state.ts';
 import { StorageSqliteService } from '../../src/plugins/storage-sqlite/index.ts';
+
+function writeSnapshot(file: string, populate?: (db: DatabaseSync) => void) {
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('BEGIN');
+    for (const ddl of LEDGER_DDL) db.exec(ddl);
+    db.prepare("INSERT INTO ledger_meta VALUES ('schema_version', ?, 1)").run(String(LEDGER_SCHEMA_VERSION));
+    db.exec('COMMIT');
+    populate?.(db);
+  } finally { db.close(); }
+}
 
 function parseUstarTar(tarBuf: Buffer): Map<string, Buffer> {
   const entries = new Map<string, Buffer>();
@@ -78,7 +93,7 @@ describe('ext-maintenance plugin', () => {
           },
           async backup(dest: string) {
             backupCalls.push(dest);
-            fs.writeFileSync(dest, 'SQLITE3_SNAPSHOT_CONTENT_V1');
+            writeSnapshot(dest);
           },
           prepare(sql: string) {
             if (sql.includes('quick_check')) return { all: () => [{ quick_check: 'ok' }] };
@@ -306,8 +321,8 @@ describe('ext-maintenance plugin', () => {
     expect(res0.backup.file).toBe('backup-slot-0.tar.gz');
     expect(pragmaCalls).toContain('wal_checkpoint(PASSIVE)');
     expect(backupCalls).toHaveLength(1);
-    expect(removedCacheFiles).toContain('memory-snapshot.db');
-    expect(fs.existsSync(path.join(dataDir, 'cache', 'ext-maintenance', 'memory-snapshot.db'))).toBe(false);
+    expect(removedCacheFiles.map(file => path.basename(file))).toContain('memory-snapshot.db');
+    expect(fs.readdirSync(path.join(dataDir, 'cache', 'ext-maintenance'))).toEqual([]);
 
     // Download and verify tar.gz content
     let downloadedHeader: Record<string, string> = {};
@@ -329,7 +344,7 @@ describe('ext-maintenance plugin', () => {
 
     const tarBuf = zlib.gunzipSync(downloadedBody!);
     const entries = parseUstarTar(tarBuf);
-    expect(entries.get('memory.db')?.toString('utf8')).toBe('SQLITE3_SNAPSHOT_CONTENT_V1');
+    expect(entries.get('memory.db')?.subarray(0, 15).toString()).toBe('SQLite format 3');
     expect(JSON.parse(entries.get('system.json')!.toString('utf8'))).toEqual({ timezone: 'Asia/Shanghai' });
     expect(JSON.parse(entries.get('plugin-data/ext-other/notes.json')!.toString('utf8'))).toEqual({ hello: 'world' });
     // Ensure cache and own backups directory are excluded
@@ -338,19 +353,19 @@ describe('ext-maintenance plugin', () => {
       expect(key.includes('ext-maintenance/backups')).toBe(false);
     }
 
-    // Slot 1 backup & Slot 0 rotation overwrite (maxBackupKeep = 2)
+    // 先写空闲槽再发布，不能在新包核实前覆盖已提交的 0/1。
     const res1 = await postBackup({ body: {} }, {});
     expect(res1.backup.slot).toBe(1);
     expect(res1.backup.file).toBe('backup-slot-1.tar.gz');
 
     const res2 = await postBackup({ body: { redact: true } }, {});
-    expect(res2.backup.slot).toBe(0);
-    expect(res2.backup.file).toBe('backup-slot-0.tar.gz');
+    expect(res2.backup.slot).toBe(2);
+    expect(res2.backup.file).toBe('backup-slot-2.tar.gz');
 
     const listRes = getBackups({}, {});
     expect(listRes.ok).toBe(true);
     expect(listRes.backups).toHaveLength(2);
-    expect(listRes.backups.map((b: any) => b.file)).toEqual(['backup-slot-0.tar.gz', 'backup-slot-1.tar.gz']);
+    expect(listRes.backups.map((b: { file: string }) => b.file)).toEqual(['backup-slot-2.tar.gz', 'backup-slot-1.tar.gz']);
 
     // Verify path traversal is blocked
     for (const bad of ['../endpoints.json', '..\\endpoints.json', 'manifest.json', 'backup-slot-99.tar.gz']) {
@@ -366,6 +381,347 @@ describe('ext-maintenance plugin', () => {
       );
       expect(errStatus).toBe(400);
     }
+  });
+
+  it('does not opt in to automatic snapshots; status is local, read-only and reports the actual coverage', async () => {
+    vi.useFakeTimers();
+    try {
+      for (const autoBackupCron of [undefined, '', '25:00', ['00:00']]) {
+        extMaintenance.apply(createMockCtx(), { autoBackupCron });
+        const { summary } = routes.get('GET /backups')!({}, {});
+        expect(summary).toMatchObject({ automatic: false, attention: [] });
+        expect(summary.coverage).toContain('不含工作区目录、媒体原件');
+        expect(routes.get('GET /diagnostics')!({}, {}).backup).toEqual(summary);
+      }
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(backupCalls).toHaveLength(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('drills real WAL snapshots without staging live data, closing the database or leaving sidecars', async () => {
+    const ctx = createMockCtx();
+    ctx.storage.db.close = vi.fn();
+    ctx.storage.db.backup = async (file: string) => writeSnapshot(file, db => db.exec('PRAGMA journal_mode=WAL'));
+    const live = path.join(dataDir, 'memory.db');
+    fs.writeFileSync(live, 'live');
+    extMaintenance.apply(ctx);
+    const result = await routes.get('POST /backup')!({ body: {} }, {});
+    expect(result).toMatchObject({ ok: true, backup: { drill: { passed: true } } });
+    expect(ctx.storage.db.close).not.toHaveBeenCalled();
+    expect(ctx.lifecycle.restartBot).not.toHaveBeenCalled();
+    expect(fs.readFileSync(live, 'utf8')).toBe('live');
+    expect(fs.readdirSync(dataDir).some(file => file.startsWith('.restore-'))).toBe(false);
+    expect(fs.readdirSync(path.join(dataDir, 'cache/ext-maintenance'))).toEqual([]);
+  });
+
+  it('never rolls a single valid copy on a failed snapshot, ledger check, index commit or redacted replacement', async () => {
+    const ctx = createMockCtx();
+    extMaintenance.apply(ctx, { maxBackupKeep: 1 });
+    const create = routes.get('POST /backup')!;
+    const first = await create({ body: {} }, {});
+    const dir = path.join(dataDir, 'plugin-data/ext-maintenance/backups/2.4.0');
+    const file = path.join(dir, first.backup.file);
+    const index = path.join(dir, 'manifest.json');
+    const original = fs.readFileSync(file);
+    const before = fs.readFileSync(index, 'utf8');
+    expect(await create({ body: { redact: true } }, {})).toMatchObject({ ok: false, status: 409 });
+    const originalBackup = ctx.storage.db.backup;
+    for (const invalid of [
+      (dest: string) => { fs.writeFileSync(dest, 'partial'); throw new Error('backup interrupted'); },
+      (dest: string) => fs.writeFileSync(dest, 'corrupt'),
+      (dest: string) => writeSnapshot(dest, db => db.exec("DELETE FROM ledger_meta WHERE key='schema_version'")),
+      (dest: string) => writeSnapshot(dest, db => db.exec("PRAGMA foreign_keys=OFF; INSERT INTO persona_sessions VALUES ('test','missing',1)")),
+    ]) {
+      ctx.storage.db.backup = invalid;
+      expect(await create({ body: {} }, {})).toMatchObject({ ok: false, status: 500 });
+      expect(fs.readFileSync(index, 'utf8')).toBe(before);
+      expect(fs.readFileSync(file)).toEqual(original);
+      expect(fs.readdirSync(path.join(dataDir, 'cache/ext-maintenance'))).toEqual([]);
+    }
+    ctx.storage.db.backup = originalBackup;
+    const rename = fs.renameSync;
+    const failPublish = vi.spyOn(fs, 'renameSync').mockImplementation((source, target) => {
+      if (target === index) throw new Error('index write failure');
+      rename(source, target);
+    });
+    try {
+      expect(await create({ body: {} }, {})).toMatchObject({ ok: false });
+      expect(fs.readFileSync(index, 'utf8')).toBe(before);
+      expect(fs.readFileSync(file)).toEqual(original);
+      expect(fs.readdirSync(dir).sort()).toEqual([first.backup.file, 'manifest.json']);
+    } finally { failPublish.mockRestore(); }
+    const { summary } = routes.get('GET /backups')!({}, {});
+    expect(summary.lastFullAt).toBe(first.backup.createdAt);
+    expect(summary.attention.join('')).toContain('未轮换');
+    expect(JSON.stringify(summary)).not.toContain(rootDir);
+  });
+
+  it('acknowledges a scheduled day only after a valid drill and waits for outstanding work on disposal', async () => {
+    vi.useFakeTimers();
+    try {
+      const ctx = createMockCtx();
+      const good = ctx.storage.db.backup;
+      ctx.storage.db.backup = async (dest: string) => fs.writeFileSync(dest, 'bad');
+      extMaintenance.apply(ctx, { autoBackupCron: '00:00' });
+      await vi.advanceTimersByTimeAsync(31_000);
+      const list = routes.get('GET /backups')!;
+      expect(list({}, {})).toMatchObject({ lastAutoDay: '', backups: [] });
+      ctx.storage.db.backup = good;
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(list({}, {})).toMatchObject({ backups: [{ state: 'passed' }], summary: { attention: [] } });
+      expect(list({}, {}).lastAutoDay).not.toBe('');
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      ctx.storage.db.backup = async (dest: string) => { await gate; await good(dest); };
+      const job = routes.get('POST /backup')!({ body: {} }, {});
+      const disposed = disposers.pop()!();
+      release();
+      await disposed;
+      expect(await job).toMatchObject({ ok: false });
+      expect(list({}, {}).backups).toHaveLength(1);
+      expect(fs.readdirSync(path.join(dataDir, 'cache/ext-maintenance'))).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('treats old records as unchecked and rejects changed slots even when a valid tar is substituted', async () => {
+    extMaintenance.apply(createMockCtx());
+    const { backup } = await routes.get('POST /backup')!({ body: {} }, {});
+    const dir = path.join(dataDir, 'plugin-data/ext-maintenance/backups/2.4.0');
+    const index = path.join(dir, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(index, 'utf8'));
+    delete manifest.items[0].drill;
+    fs.writeFileSync(index, JSON.stringify(manifest));
+    const list = routes.get('GET /backups')!;
+    const verify = routes.get('POST /backups/:file/verify')!;
+    const req = { params: { file: backup.file } };
+    expect(list({}, {}).backups[0].state).toBe('unchecked');
+    expect(verify(req, {}).ok).toBe(true);
+    expect(list({}, {}).backups[0].state).toBe('passed');
+    fs.writeFileSync(path.join(dir, backup.file), extMaintenance.createTarGz([{ name: 'memory.db', data: Buffer.from('bad') }]));
+    expect(list({}, {}).backups[0].state).toBe('changed');
+    expect(verify(req, {}).ok).toBe(false);
+    expect(routes.get('GET /backups/:file')!(req, {})).toMatchObject({ status: 409 });
+    expect(await routes.get('POST /backup')!({ body: { baseSha256: backup.sha256 } }, {})).toMatchObject({ ok: false });
+    expect(list({}, {}).summary.lastFullAt).toBeUndefined();
+  });
+
+  it('retains a verified full baseline ahead of changed and redacted slots without indexing unknown files', async () => {
+    extMaintenance.apply(createMockCtx(), { maxBackupKeep: 2 });
+    const create = routes.get('POST /backup')!;
+    const first = (await create({ body: {} }, {})).backup;
+    const newer = (await create({ body: {} }, {})).backup;
+    const dir = path.join(dataDir, 'plugin-data/ext-maintenance/backups/2.4.0');
+    const orphan = 'backup-slot-98.tar.gz';
+    fs.writeFileSync(path.join(dir, orphan), 'not indexed');
+    fs.writeFileSync(path.join(dir, newer.file), 'bad');
+    expect(routes.get('GET /backups/:file')!({ params: { file: orphan } }, {})).toMatchObject({ status: 400 });
+    for (let i = 0; i < 2; i++) {
+      const result = await create({ body: { redact: true } }, {});
+      expect(result.backups).toMatchObject([{ redacted: true }, { sha256: first.sha256 }]);
+      expect(fs.existsSync(path.join(dir, first.file))).toBe(true);
+    }
+    expect(fs.readFileSync(path.join(dir, orphan), 'utf8')).toBe('not indexed');
+    const original = fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8');
+    fs.writeFileSync(path.join(dataDir, 'system.json'), 'not-json');
+    expect(await create({ body: {} }, {})).toMatchObject({ ok: false });
+    expect(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).toBe(original);
+  });
+
+  it.each(['all', 'plugins', 'timestamp'] as const)('revalidates the only full base before redacted rotation after %s changes', async scope => {
+    extMaintenance.apply(createMockCtx(), { maxBackupKeep: 2 });
+    const create = routes.get('POST /backup')!;
+    const list = routes.get('GET /backups')!;
+    const dir = path.join(dataDir, 'plugin-data/ext-maintenance/backups/2.4.0');
+    const plugin = path.join(dataDir, 'plugin-data/ext-demo/settings.json');
+    fs.mkdirSync(path.dirname(plugin));
+    fs.writeFileSync(plugin, '{"mode":"snapshot"}');
+    const full = (await create({ body: {} }, {})).backup;
+    const file = path.join(dir, full.file);
+    const original = fs.readFileSync(file);
+    const first = (await create({ body: { redact: true } }, {})).backup;
+    expect(list({}, {}).backups).toMatchObject([{ file: first.file }, { file: full.file, state: 'passed' }]);
+    if (scope !== 'timestamp') {
+      fs.writeFileSync(plugin, '{"mode":"later"}');
+      const { stagingDir } = extMaintenance.preCheckRestore({ dataDir, archivePath: file });
+      const applied = extMaintenance.applyRestore({ dataDir, stagingDir, scope });
+      expect(applied.preservedFiles).toContain('plugin-data/ext-maintenance/backups');
+      expect(fs.readFileSync(plugin, 'utf8')).toBe('{"mode":"snapshot"}');
+    }
+    // 保证低精度文件系统下也能稳定复现复制件时间戳变化。
+    if (scope === 'timestamp' || list({}, {}).backups[1].state !== 'changed') fs.utimesSync(file, 1, 1);
+    expect(list({}, {}).backups[1].state).toBe('changed');
+    const second = await create({ body: { redact: true } }, {});
+    expect(second.ok).toBe(true);
+    expect(list({}, {}).backups).toMatchObject([
+      { file: second.backup.file, redacted: true },
+      { file: full.file, sha256: full.sha256, redacted: false, state: 'passed' },
+    ]);
+    expect(fs.existsSync(path.join(dir, first.file))).toBe(false);
+    let delta = Buffer.alloc(0);
+    await create({ body: { baseSha256: full.sha256 } }, { end(bytes: Buffer) { delta = Buffer.from(bytes); } });
+    const index = parseUstarTar(zlib.gunzipSync(delta)).get('incremental-index')!;
+    expect(JSON.parse(index.toString()).base).toBe(full.sha256);
+    expect(fs.readFileSync(file)).toEqual(original);
+  });
+
+  it('rejects redacted rotation without changing either slot if the last full base cannot be verified', async () => {
+    extMaintenance.apply(createMockCtx(), { maxBackupKeep: 2 });
+    const create = routes.get('POST /backup')!;
+    const dir = path.join(dataDir, 'plugin-data/ext-maintenance/backups/2.4.0');
+    const full = (await create({ body: {} }, {})).backup;
+    const first = (await create({ body: { redact: true } }, {})).backup;
+    const index = fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8');
+    const bytes = Buffer.alloc(full.size);
+    fs.writeFileSync(path.join(dir, full.file), bytes);
+    fs.utimesSync(path.join(dir, full.file), 1, 1);
+    expect(await create({ body: { redact: true } }, {})).toMatchObject({ ok: false });
+    expect(fs.readdirSync(dir).sort()).toEqual([full.file, first.file, 'manifest.json'].sort());
+    expect(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).toBe(index);
+    expect(fs.readFileSync(path.join(dir, full.file))).toEqual(bytes);
+  });
+
+  it('rejects stale list actions before any download, verification, deletion or restore staging', async () => {
+    extMaintenance.apply(createMockCtx(), { maxBackupKeep: 1 });
+    const create = routes.get('POST /backup')!;
+    const dir = path.join(dataDir, 'plugin-data/ext-maintenance/backups/2.4.0');
+    const first = (await create({ body: {} }, {})).backup;
+    await create({ body: {} }, {});
+    fs.writeFileSync(path.join(dataDir, 'system.json'), '{"mode":"C"}');
+    const latest = (await create({ body: {} }, {})).backup;
+    expect(latest.file).not.toBe(first.file);
+    expect(latest.sha256).not.toBe(first.sha256);
+    const index = fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8');
+    const bytes = fs.readFileSync(path.join(dir, latest.file));
+    const uploadPath = path.join(rootDir, 'precheck.json');
+    for (const file of [first.file, latest.file]) {
+      fs.writeFileSync(uploadPath, JSON.stringify({ file }));
+      const headers = { 'if-match': `"${first.sha256}"`, 'content-type': 'application/json' };
+      for (const route of ['GET /backups/:file', 'POST /backups/:file/verify', 'DELETE /backups/:file', 'POST /restore/precheck']) {
+        const result = routes.get(route)!({ params: { file }, headers, body: { uploadPath } }, {});
+        expect(result).toMatchObject({ ok: false, status: 409 });
+      }
+    }
+    expect(routes.get('DELETE /backups/:file')!({ params: { file: first.file } }, {})).toMatchObject({ status: 404 });
+    expect(fs.readdirSync(dataDir).some(file => file.startsWith('.restore-'))).toBe(false);
+    expect(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).toBe(index);
+    expect(fs.readFileSync(path.join(dir, latest.file))).toEqual(bytes);
+
+    // 新面板持有当前摘要，旧客户端不带条件时仍可按当前文件名读取。
+    const params = { file: latest.file };
+    const headers = { 'if-match': `"${latest.sha256}"`, 'content-type': 'application/json' };
+    const read = routes.get('GET /backups/:file')!;
+    expect(read({ params, headers }, {})).toEqual(bytes);
+    expect(read({ params }, {})).toEqual(bytes);
+    expect(routes.get('POST /backups/:file/verify')!({ params, headers }, {})).toMatchObject({ ok: true });
+    expect(routes.get('POST /restore/precheck')!({ headers, body: { uploadPath } }, {})).toMatchObject({ ok: true });
+    expect(routes.get('DELETE /backups/:file')!({ params, headers }, {})).toMatchObject({ ok: true });
+    expect((await create({ body: {} }, {})).backup.slot).toBeGreaterThan(latest.slot);
+  });
+
+  describe('checkBackupMedia on isolated snapshots', () => {
+    const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+    const inspect = (populate: (db: DatabaseSync) => void) => {
+      const file = path.join(rootDir, 'snapshot.db');
+      writeSnapshot(file, db => {
+        db.exec(`BEGIN; ${SHARING_DDL};`);
+        populate(db);
+        db.exec('COMMIT');
+      });
+      const snapshot = new DatabaseSync(file, { readOnly: true });
+      try { return checkBackupMedia(snapshot, dataDir); }
+      finally { snapshot.close(); }
+    };
+    const assets = (db: DatabaseSync) => db.prepare(`INSERT INTO media_assets
+      (sha256,ext,mime,bytes,role,scope_key,visibility,review_status,created_at)
+      VALUES (?,?,'image/png',?,'meme','global','public','approved',?)`);
+
+    it('does not infer visibility from an absent, incompatible or unreadable sharing table', () => {
+      const db = new DatabaseSync(':memory:');
+      try {
+        expect(checkBackupMedia(db, dataDir)).toBeUndefined();
+        db.exec('CREATE TABLE media_meme_shares(public_seq INTEGER)');
+        expect(checkBackupMedia(db, dataDir)).toBeUndefined();
+      } finally { db.close(); }
+      expect(checkBackupMedia(db, dataDir)).toBeUndefined();
+    });
+
+    it('caps the newest sample at 100 and skips malformed or over-budget inputs before touching files', () => {
+      const report = inspect(db => {
+        const insert = assets(db);
+        insert.run(sha('oldest'), 'png', 1, 0);
+        for (let i = 1; i <= 96; i++) insert.run(sha(String(i)), 'png', 1, i);
+        insert.run('../invalid', 'png', 1, 97);
+        insert.run(sha('extension'), '../png', 1, 98);
+        insert.run(sha('negative'), 'png', -1, 99);
+        insert.run(sha('oversized'), 'png', 16 * 1024 * 1024 + 1, 100);
+      });
+      expect(report).toEqual(fs.constants.O_NOFOLLOW
+        ? { matched: 0, mismatch: 0, missing: 96, unchecked: 4, limited: true } : undefined);
+      expect(fs.existsSync(path.join(dataDir, 'media'))).toBe(false);
+    });
+
+    it('distinguishes size and digest discrepancies from inaccessible originals without repairing them', () => {
+      const original = (text: string) => path.join(dataDir, 'media/blobs', sha(text).slice(0, 2), `${sha(text)}.png`);
+      const large = 'x'.repeat(65_537);
+      const report = inspect(db => {
+        const insert = assets(db);
+        for (const text of [large, 'wrong', 'size', 'linked']) {
+          const file = original(text);
+          fs.mkdirSync(path.dirname(file), { recursive: true });
+          fs.writeFileSync(file, text === 'wrong' ? 'other' : text);
+          if (text === 'linked') fs.linkSync(file, path.join(rootDir, 'other-link'));
+          insert.run(sha(text), 'png', text === 'size' ? 3 : text.length, 1);
+        }
+      });
+      expect(report).toEqual(fs.constants.O_NOFOLLOW
+        ? { matched: 1, mismatch: 2, missing: 0, unchecked: 1, limited: false } : undefined);
+      expect(fs.readFileSync(original('wrong'), 'utf8')).toBe('other');
+      expect(fs.readFileSync(original('size'), 'utf8')).toBe('size');
+      expect(fs.statSync(original('linked')).nlink).toBe(2);
+    });
+  });
+
+  it('reports bounded independent public media only, never follows links, exports paths or modifies originals', async () => {
+    const ctx = createMockCtx();
+    const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+    const original = (text: string) => path.join(dataDir, 'media/blobs', sha(text).slice(0, 2), `${sha(text)}.png`);
+    for (const text of ['good', 'wrong', 'link']) fs.mkdirSync(path.dirname(original(text)), { recursive: true });
+    fs.writeFileSync(original('good'), 'good');
+    fs.writeFileSync(original('wrong'), 'other');
+    const outside = path.join(rootDir, 'outside');
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, original('link'), 'junction');
+    let shares = false;
+    ctx.storage.db.backup = async (dest: string) => writeSnapshot(dest, db => {
+      db.exec('BEGIN');
+      const insert = db.prepare(`INSERT INTO media_assets (sha256,ext,mime,bytes,role,scope_key,visibility,review_status,created_at,source_atom_id)
+        VALUES (?, 'png', 'image/png', ?, 'meme', ?, ?, ?, 1, ?)`);
+      for (const text of ['good', 'wrong', 'link', 'missing', 'shared']) insert.run(sha(text), text.length, 'global', 'public', 'approved', null);
+      insert.run(sha('private'), 7, 'web:private:secret', 'private', 'approved', null);
+      insert.run(sha('group'), 5, 'qq:group:1', 'group_shared', 'approved', null);
+      insert.run(sha('pending'), 7, 'global', 'public', 'pending', null);
+      insert.run(sha('legacy'), 6, 'global', 'public', 'approved', 'from-persona');
+      if (shares) {
+        db.exec(SHARING_DDL);
+        db.prepare('INSERT INTO media_meme_shares VALUES (7,5,1,?)').run('a'.repeat(64));
+      }
+      db.exec('COMMIT');
+    });
+    extMaintenance.apply(ctx);
+    const create = routes.get('POST /backup')!;
+    expect((await create({ body: {} }, {})).backup.drill.media).toBeUndefined();
+    shares = true;
+    expect((await create({ body: {} }, {})).ok).toBe(true);
+    const { summary } = routes.get('GET /backups')!({}, {});
+    if (fs.constants.O_NOFOLLOW) {
+      expect(summary.media).toEqual({ matched: 1, mismatch: 1, missing: 1, unchecked: 1, limited: false });
+      expect(summary.attention.join('')).toContain('公共素材');
+    } else expect(summary.media).toBeUndefined();
+    expect(JSON.stringify(summary)).not.toContain(sha('wrong'));
+    expect(JSON.stringify(summary)).not.toContain('secret');
+    expect(fs.readFileSync(original('wrong'), 'utf8')).toBe('other');
+    expect(fs.lstatSync(original('link')).isSymbolicLink()).toBe(true);
+    expect(fs.readdirSync(outside)).toEqual([]);
   });
 
   it('exports desensitized diagnostics package with zero plaintext secrets', () => {
@@ -616,7 +972,7 @@ describe('ext-maintenance v2.1.4: single-flight / verify / delete / integrity / 
     ctx.storage.db.backup = async (dest: string) => {
       await gate;
       backupCalls.push(dest);
-      fs.writeFileSync(dest, 'SQLITE3_SNAPSHOT_CONTENT_V1');
+      writeSnapshot(dest);
     };
     extMaintenance.apply(ctx, { enableTotp: false, maxBackupKeep: 2 });
     const first = routes.get('POST /backup')!({ body: {} }, {});
@@ -680,9 +1036,9 @@ describe('ext-maintenance v2.1.4: single-flight / verify / delete / integrity / 
     expect(list.backups).toHaveLength(1);
 
     const del = routes.get('DELETE /backups/:file')!;
-    const removed = del({ params: { file: 'backup-slot-0.tar.gz' } }, {});
+    const removed = del({ params: { file: list.backups[0].file } }, {});
     expect(removed.ok).toBe(true);
-    expect(fs.existsSync(path.join(dataDir, 'plugin-data', 'ext-maintenance', 'backups', '2.4.0', 'backup-slot-0.tar.gz'))).toBe(false);
+    expect(fs.existsSync(path.join(dataDir, 'plugin-data', 'ext-maintenance', 'backups', '2.4.0', list.backups[0].file))).toBe(false);
     expect(getBackups({}, {}).backups).toHaveLength(0);
   });
 

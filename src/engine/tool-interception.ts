@@ -1,4 +1,4 @@
-import type { Context, ReplyContent, ToolDecision, UnifiedMessageEvent } from '../contracts.ts';
+import type { Context, ReplyContent, ToolDecision, ToolExecution, UnifiedMessageEvent } from '../contracts.ts';
 import { HookTimeoutError } from './reply-format.ts';
 import type { RegisteredToolEntry } from './tool-registry.ts';
 
@@ -9,7 +9,7 @@ import type { RegisteredToolEntry } from './tool-registry.ts';
  * 由宿主按注册顺序提供回调，执行器负责超时、取消和策略：
  * - 前置：任何 `deny` 都拒绝。`ask` 只有获得一次性审批才可继续；
  * - 后置：`block` 用纠错反馈替换结果，模型不会看到原始输出；
- * - 前置监听器抛错/超时：fail-closed；后置监听器抛错：保留原结果并记录日志；
+ * - 前置监听器抛错/超时：fail-closed；后置异常时动作工具隐藏结果，旧工具保持原行为；
  * - 前置、审批、后置都接受调用方 signal，`/stop` 等取消可立即打断等待。
  */
 
@@ -60,16 +60,9 @@ function withAbortableTimeout<T>(
   });
 }
 
-export async function runToolPreHooks(
-  ctx: Context,
-  hookTimeoutMs: number,
-  entry: RegisteredToolEntry,
-  args: unknown,
-  event?: UnifiedMessageEvent,
-  signal?: AbortSignal,
-): Promise<{ deny?: string } | void> {
-  if (signal?.aborted) throw cancellationError();
-  const exec = { toolName: entry.exposedName, plugin: entry.plugin, args, event, signal };
+/** Synchronous and monotone: safe to repeat after a wait without asking for approval twice. */
+export function runToolGuard(ctx: Context, hookTimeoutMs: number, exec: ToolExecution) {
+  if (exec.signal?.aborted) throw cancellationError();
   const startedAt = performance.now();
   const veto = ctx.bail('tools/guard', exec);
   if (veto !== undefined && typeof veto.deny !== 'string') {
@@ -81,7 +74,20 @@ export async function runToolPreHooks(
   if (performance.now() - startedAt >= hookTimeoutMs) {
     throw new HookTimeoutError('tools/guard', hookTimeoutMs);
   }
-  if (signal?.aborted) throw cancellationError();
+  if (exec.signal?.aborted) throw cancellationError();
+  return veto;
+}
+
+export async function runToolPreHooks(
+  ctx: Context,
+  hookTimeoutMs: number,
+  entry: RegisteredToolEntry,
+  args: unknown,
+  event?: UnifiedMessageEvent,
+  signal?: AbortSignal,
+): Promise<{ deny?: string } | void> {
+  const exec = { toolName: entry.exposedName, plugin: entry.plugin, args, event, signal };
+  const veto = runToolGuard(ctx, hookTimeoutMs, exec);
   if (veto) return veto;
 
   const callbacks = ctx.events.dispatch('serial', ['tools/pre-execute', exec]);
@@ -139,7 +145,8 @@ export async function runToolPostHooks(
       signal,
       () => cb(exec, value),
     );
-    if (!decision) continue;
-    if (decision.kind === 'block') return { block: decision.feedback };
+    if (decision === undefined || decision?.kind === 'accept') continue;
+    if (decision?.kind === 'block' && typeof decision.feedback === 'string') return { block: decision.feedback };
+    if (entry.spec.action) throw new Error('tools/post-execute 返回无效决策');
   }
 }
