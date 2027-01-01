@@ -266,11 +266,11 @@ export async function handleRegisteredRoute(
       return;
     }
     const result = await route.handler(extReq, res);
-    if (!res.writableEnded) {
+    if (!res.destroyed && !res.writableEnded) {
       sendJson(res, 200, result !== undefined ? result : { ok: true });
     }
   } catch (err) {
-    if (!res.writableEnded) {
+    if (!res.destroyed && !res.writableEnded) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
     }
   } finally {

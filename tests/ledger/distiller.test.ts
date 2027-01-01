@@ -15,6 +15,7 @@ import type {
 import { createDistiller } from '../../src/ledger/distiller.ts';
 import { indexAtomFts } from '../../src/ledger/indexes.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
+import { getLedgerMeta, setLedgerMetaValue } from '../../src/ledger/schema.ts';
 import {
   ftsContentOf,
   insertCoreBlock,
@@ -886,6 +887,48 @@ describe('WM-04 单一云端 Distiller', () => {
     enqueueMemoryReview(db, { kind: 'trust_conflict', scopeKey: SCOPE, visibility: 'group_shared',
       dedupeKey: id, payload: { proposedSourceIds: [id] } }, NOW);
   }
+
+  it('rejects malformed global and scoped maintenance cursors before touching any evidence', async () => {
+    const { db, distiller, llm } = setup();
+    seedEpisode(db, 4, NOW - 8 * DAY);
+    for (const sharedScope of [undefined, SCOPE] as const) {
+      const key = sharedScope ? `episode_prune_cursor:shared:${sharedScope}` : 'episode_prune_cursor';
+      setLedgerMetaValue(db, key, 'NaN');
+      await expect(distiller.pruneWithEpisodes({ sharedScope })).rejects.toThrow(/cursor/);
+      expect(getLedgerMeta(db, key)).toBe('NaN');
+    }
+    expect(llm.calls).toHaveLength(0);
+    expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'utterance' AND is_active = 1").pluck().get()).toBe(4);
+  });
+
+  it('does not commit the episode or reset a cursor corrupted while waiting for its summary', async () => {
+    const { db, distiller, llm } = setup();
+    seedEpisode(db, 4, NOW - 8 * DAY);
+    llm.response = '旅行途中观察到了鸟群。';
+    const task = distiller.pruneWithEpisodes();
+    expect(llm.calls).toHaveLength(1);
+    setLedgerMetaValue(db, 'episode_prune_cursor', 'broken');
+    await expect(task).rejects.toThrow(/cursor/);
+    expect(getLedgerMeta(db, 'episode_prune_cursor')).toBe('broken');
+    expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'claim'").pluck().get()).toBe(0);
+    expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'utterance' AND is_active = 1").pluck().get()).toBe(4);
+    expect(distiller.budget().spent).toBe(60);
+  });
+
+  it('marks a fifth episode chunk as deferred and resumes it on the next pass', async () => {
+    const { db, llm } = setup();
+    const events: string[] = [];
+    const distiller = createDistiller({ db, llm, now: () => NOW, progress: name => events.push(name) });
+    seedEpisode(db, 5, NOW - 8 * DAY, '资料'.repeat(3200));
+    llm.response = '整理了一批资料。';
+    expect(await distiller.pruneWithEpisodes()).toBe(4);
+    expect(llm.calls).toHaveLength(4);
+    expect(events.filter(name => name === 'deferred')).toHaveLength(1);
+    events.length = 0;
+    expect(await distiller.pruneWithEpisodes()).toBe(1);
+    expect(events).not.toContain('deferred');
+    expect(llm.calls).toHaveLength(5);
+  });
 
   it('keeps an episode together across both the age cutoff and the prune batch limit', async () => {
     const { db, distiller, llm } = setup();

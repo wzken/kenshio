@@ -357,8 +357,11 @@ export function SpaceLens(props: SpaceProps): React.JSX.Element {
   const valid = parsed && parsed.network !== 'persona';
   const writable = managementAvailable && distillAvailable;
   const tool = managementAvailable ? props.tool : undefined;
+  React.useEffect(() => {
+    // A palette command or bookmark can change the route without going through navigate().
+    setRetentionFocus(focus => tool === 'retention' && focus?.key === scope.scopeKey ? focus : undefined);
+  }, [tool, scope.scopeKey]);
   const navigate = (next?: MemoryTool) => {
-    setRetentionFocus(undefined);
     props.onToolChange?.(next);
   };
   return <div className="memory-space">
@@ -2156,7 +2159,8 @@ function ScopedSpace({ theme, scope, focusAtomId: externalFocus, onFocusApplied:
                 <span className="truncate font-mono text-[12px] opacity-55" title={formatTime(selectedNode.createdAt)}>
                   {formatScopeKey(scope.scopeKey).label}
                 </span>
-                {distillAvailable && selectedNode.isActive && !selectedNode.entityAnchor && selectedNode.rawKind === 'claim' && evidence && (
+                {distillAvailable && selectedNode.isActive && !selectedNode.entityAnchor && selectedNode.rawKind === 'claim' && evidence
+                  && (memberTarget || (!evidence.atom.memberField && evidence.atom.meta?.portrait !== true)) && (
                   <button type="button" className="shrink-0 underline" onClick={() => {
                     if (!memberTarget) return openEditor(evidence.atom);
                     if (fullscreen) void document.exitFullscreen().catch(() => {});

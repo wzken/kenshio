@@ -94,6 +94,27 @@ const allowedFields = (section: string) => new Set([
   ...(section === '' ? ['quietHours', ...PROACTIVE_SECTIONS] : []),
 ]);
 
+export class ProactiveTimezoneError extends TypeError {}
+
+const clocks = new Map<string, Intl.DateTimeFormat | undefined>();
+
+// Numeric offsets are accepted by newer Intl implementations but are not zone names.
+export function proactiveClockFormatter(value: unknown): Intl.DateTimeFormat | undefined {
+  if (typeof value !== 'string') return;
+  const zone = value.trim();
+  if (!zone || zone.length > 64 || /^[+\-−]/u.test(zone)) return;
+  if (clocks.has(zone)) return clocks.get(zone);
+  let clock: Intl.DateTimeFormat | undefined;
+  try {
+    clock = new Intl.DateTimeFormat('en-GB', { timeZone: zone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  } catch { /* Invalid zone; never substitute UTC. */ }
+  if (clocks.size >= 64) clocks.delete(clocks.keys().next().value!);
+  clocks.set(zone, clock);
+  return clock;
+}
+
+export const validProactiveTimezone = (value: unknown) => !!proactiveClockFormatter(value);
+
 function proactiveClock(value: unknown): boolean {
   if (typeof value === 'number') return Number.isInteger(value) && value >= 0 && value <= 23;
   if (typeof value !== 'string') return false;
@@ -142,7 +163,7 @@ function validateProactiveSection(
  * 主动回复 2.0 配置白名单校验：已知字段严格拒绝非法类型/越界；
  * 未知字段一律拒绝，成功时返回已校验的输入。
  */
-export function validateProactiveConfig(raw: unknown): { input: Record<string, unknown> } | { error: string } {
+export function validateProactiveConfig(raw: unknown): { input: Record<string, unknown> } | { error: string; invalidTimezone?: true } {
   const input = plainRecord(raw);
   if (!input) return { error: 'config required' };
   const allowed = allowedFields('');
@@ -165,10 +186,8 @@ export function validateProactiveConfig(raw: unknown): { input: Record<string, u
       }
     }
   }
-  if (input.timezone !== undefined) {
-    if (typeof input.timezone !== 'string' || input.timezone.trim().length > 64) {
-      errors.push('timezone must be a string up to 64 characters');
-    }
+  if (input.timezone !== undefined && !validProactiveTimezone(input.timezone)) {
+    return { error: 'timezone must be a valid IANA time zone', invalidTimezone: true };
   }
   if (input.suppressedUntil !== undefined && input.suppressedUntil !== null) {
     if (
@@ -190,10 +209,8 @@ export function validateProactiveConfig(raw: unknown): { input: Record<string, u
       if (!proactiveClock(quiet.start) || !proactiveClock(quiet.end)) {
         errors.push('quietHours start/end must be hours 0-23');
       }
-      if (quiet.timezone !== undefined) {
-        if (typeof quiet.timezone !== 'string' || quiet.timezone.trim().length > 64) {
-          errors.push('quietHours.timezone must be a string up to 64 characters');
-        }
+      if (quiet.timezone !== undefined && !validProactiveTimezone(quiet.timezone)) {
+        return { error: 'quietHours.timezone must be a valid IANA time zone', invalidTimezone: true };
       }
     }
   }

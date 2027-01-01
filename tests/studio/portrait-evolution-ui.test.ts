@@ -53,6 +53,7 @@ describe('画像演化面板', () => {
     vi.stubGlobal('fetch', fetch);
     const actions: EvolutionAction[] = [{ action: 'enable' }, { action: 'disable' }, { action: 'unlock', field: 'name' },
       { action: 'lock', field: 'interests' }, { action: 'accept', id: 'suggestion-1' }, { action: 'dismiss', id: 'suggestion-1' },
+      { action: 'append', id: 'suggestion-1' },
       { action: 'restore', id: 'history-1', confirmClear: true }];
     for (const action of actions) {
       const result = await submitEvolution(snapshot, action);

@@ -7,7 +7,7 @@ const scopeKey = 'qq:group:1234';
 const snapshot: ConnectionData = {
   scopeKey, uid: '42', generatedAt: 110, version: '0'.repeat(64), page: 1, pageSize: 15, total: 1,
   summary: { messages: 1, speakers: 1, firstAt: 100, lastAt: 100, activity: [...Array<number>(13).fill(0), 1] },
-  saved: [], states: [], items: [{ id: 'msg', seq: 8, at: 100, content: '一条发言', uid: '42', name: '小林', truncated: 0, expired: false, allowed: false }],
+  saved: [], states: [], items: [{ id: 'msg', seq: 8, at: 100, content: '一条发言', uid: '42', name: '小林', truncated: 0, expired: false, allowed: false, careUsed: false }],
 };
 afterEach(() => { vi.unstubAllGlobals(); });
 

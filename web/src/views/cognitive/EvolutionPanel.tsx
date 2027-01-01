@@ -131,7 +131,7 @@ export function EvolutionPanel({ snapshot, writable, group, description, impact,
     setError(''); setOutdated(false); setPending(proposal);
   };
   const target = pending?.request;
-  const vanished = target && (target.action === 'accept' || target.action === 'dismiss')
+  const vanished = target && (target.action === 'accept' || target.action === 'append' || target.action === 'dismiss')
     && !suggestions.some(item => item.id === target.id);
   const conflict = outdated || vanished || (!!pending && pending.version !== snapshot.version);
   const close = () => {

@@ -10,6 +10,8 @@ Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运�
 
 ## 主运行路径
 
+卸载时对代码和选定数据目录先同级暂存再清理。仅普通文件可有 OverlayFS 跨层设备号差异，目录递归仍拒绝跨设备。见[卸载与挂载检查](../changes/plugin-removal.md#overlayfs-目录清理)。
+
 `createKernel()` 依次装配 Foundation、Memory 和 Runtime Profile。默认 Runtime Profile 首先挂载 `plugin-manager`，随后挂载消费该服务的 WebUI。运行时必需服务通过检查后，`user-plugin-loader` 调用插件管理服务加载本地扩展。插件管理器持有扩展的 fiber，负责扩展热重载与卸载。
 
 默认 Foundation Profile 装配 `lifecycle`、`logging`、`approval`、`auth`、`storage-sqlite`、`llm-router`、`embed-builtin` 和 `pipeline`。Linux 上设置 `KENSHIO_LOCAL_SANDBOX=1` 时还会装配 `local-sandbox`。`KernelOptions.foundationProfile` 可选择提供同一服务的实现。内置 Embedding 和本地沙箱均为可选项。

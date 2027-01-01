@@ -6,7 +6,7 @@ import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { enqueueMemoryReview } from './review-queue.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { isMemorySourceTrust, memoryMeta, persistedClaimTrustRank } from './source-trust.ts';
-import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
+import { readLedgerCursor, setLedgerMetaValue } from './schema.ts';
 import { applySupersede } from './supersede.ts';
 import { classifyTemporalClaim, reservedPortrait } from './temporal-claim.ts';
 import type { DreamProgress } from './dream-scheduler.ts';
@@ -138,8 +138,15 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
         ORDER BY distance ASC
       `).all(bytes, CANDIDATES, ...candidateParams, ...uidParams));
       const nearest = hits.filter(({ distance }) => Number.isFinite(distance) && 1 - distance >= 0.85)
-        .sort((a, b) => a.distance - b.distance || b.seq - a.seq)[0];
-      return nearest ? db.prepare<[number], Claim>('SELECT * FROM atoms WHERE seq = ?').get(nearest.seq) : undefined;
+        .sort((a, b) => a.distance - b.distance || b.seq - a.seq);
+      if (!nearest.length) return;
+      // A plan or portrait can outrank a usable match. Walk the bounded, scoped shortlist in order.
+      const read = db.prepare<unknown[], Claim>(`SELECT a.* FROM atoms a WHERE a.seq = ? AND ${candidateFilter}${uidFilter}`);
+      for (const { seq } of nearest) {
+        const candidate = read.get(seq, ...candidateParams, ...uidParams);
+        if (candidate && canReconcile(candidate) && !hasReviewedPair(seed, candidate, true)) return candidate;
+      }
+      return;
     }
 
     const rows = db.prepare<unknown[], Claim>(`SELECT a.* FROM atoms a WHERE ${candidateFilter} ORDER BY a.seq DESC LIMIT ?`)
@@ -220,7 +227,14 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
     if (running || signal?.aborted) return 0;
     running = true;
     try {
-      const cursor = Number(getLedgerMeta(db, cursorKey) ?? 0);
+      let cursor = readLedgerCursor(db, cursorKey);
+      function assertPosition() {
+        if (readLedgerCursor(db, cursorKey) !== cursor) throw new Error('Reconciliation cursor changed');
+      }
+      function advance(next: number) {
+        setLedgerMetaValue(db, cursorKey, String(next), now());
+        cursor = next;
+      }
       const rows = db.prepare(`SELECT a.* FROM atoms a WHERE ${ACTIVE} AND a.seq > ? AND length(a.content) BETWEEN 1 AND 800
         ${sharedFilter ? `AND a.scope_key=? AND a.visibility=? AND a.persona_id IS NULL AND ${sharedFilter.sql}` : ''}
         ORDER BY a.seq LIMIT ?`).all(cursor, ...(sharedFilter ? [sharedScope, scope?.chatType === 'group' ? 'group_shared' : 'private', ...sharedFilter.params] : []), SEEDS) as Claim[];
@@ -232,7 +246,7 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
         progress?.('scanned');
         const current = db.prepare(`SELECT a.* FROM atoms a WHERE a.id = ? AND ${ACTIVE}`).get(seed.id) as Claim | undefined;
         if (!current || !canReconcile(current)) {
-          setLedgerMetaValue(db, cursorKey, String(seed.seq), now());
+          advance(seed.seq);
           continue;
         }
         const candidates = [choose(current, false), choose(current, true)];
@@ -253,6 +267,7 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
                 messages: [{ role: 'system', content: cross ? CROSS_SUBJECT_PROMPT : SYSTEM_PROMPT }, { role: 'user', content: JSON.stringify([current, other].map((claim, i) => ({ id: claim.id, subjectKey: claim.subject_key, content: claim.content, createdAt: claim.created_at, sources: pair[i] }))) }] }), deadline.signal);
             } catch (error) {
               signal?.throwIfAborted();
+              assertPosition();
               progress?.('errors');
               console.warn('[reconciliation] adjudication failed', error);
               continue;
@@ -267,6 +282,8 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
               .run(new Date(time).toISOString().slice(0, 10), tokens, time);
             progress?.('tokens', tokens);
             if (response.usage) progress?.('reported');
+            // The provider yielded control. Never apply an old decision over a changed or broken cursor.
+            assertPosition();
             const result = parseDecision(response.text);
             if (result === 'keep') continue;
             if (!result) progress?.('errors');
@@ -277,9 +294,9 @@ export function createReconciliation(options: DistillerOptions & { budget: () =>
             }
           }
         }
-        setLedgerMetaValue(db, cursorKey, String(seed.seq), now());
+        advance(seed.seq);
       }
-      if (rows.length < SEEDS) setLedgerMetaValue(db, cursorKey, '0', now());
+      if (rows.length < SEEDS) advance(0);
       return merged;
     } finally { running = false; }
   };

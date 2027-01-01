@@ -8,7 +8,7 @@ import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
 import { coreBlockStore } from './service.ts';
 import { memoryMeta } from './source-trust.ts';
 import { portraitSpecs } from '../shared/portrait-fields.ts';
-import { isPortraitLocked, portraitSuggestionsEnabled, withPortraitOrigin } from './portrait-journal.ts';
+import { InvalidPortraitState, readPortraitJournal, withPortraitOrigin } from './portrait-journal.ts';
 import { classifyTemporalClaim, isStableProfileClaim } from './temporal-claim.ts';
 import type { DreamProgress } from './dream-scheduler.ts';
 
@@ -39,6 +39,21 @@ interface ProfileClaim {
 interface ProfileBatch {
   reviewIds: string[];
   throughSeq: number;
+}
+
+function readBatch(raw: string | undefined): ProfileBatch | undefined {
+  if (raw === undefined || raw === 'null') return;
+  const invalid = () => new InvalidPortraitState('Invalid profile review batch');
+  if (typeof raw !== 'string' || raw.length > 1024) throw invalid();
+  let value: unknown;
+  try { value = JSON.parse(raw); } catch { throw invalid(); }
+  if (!object(value) || Object.keys(value).length !== 2) throw invalid();
+  const { reviewIds, throughSeq } = value;
+  if (!Array.isArray(reviewIds) || !reviewIds.length || reviewIds.length > Object.keys(LABELS).length
+    || new Set(reviewIds).size !== reviewIds.length
+    || !reviewIds.every(id => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id))
+    || typeof throughSeq !== 'number' || !Number.isSafeInteger(throughSeq) || throughSeq < 1) throw invalid();
+  return { reviewIds, throughSeq };
 }
 
 function draftIdentity(content: string, claimIds: readonly string[]): string {
@@ -74,8 +89,10 @@ function stable(row: ProfileClaim): boolean {
 function allowedKeys(db: Database, scope: ScopeKey, persona: string | null): BlockKey[] {
   const keys = Object.keys(LABELS) as BlockKey[];
   if (persona !== null) return keys;
-  if (scope.length > 512 || !portraitSuggestionsEnabled(db, scope)) return [];
-  return keys.filter(key => !isPortraitLocked(db, scope, key));
+  if (scope.length > 512) return [];
+  const journal = readPortraitJournal(db, scope);
+  if (!journal.suggestionsEnabled) return [];
+  return keys.filter(key => !journal.protectedFields.includes(portraitSpecs.find(spec => spec.key === key)!.id));
 }
 
 function stableDraft(content: string) {
@@ -85,6 +102,12 @@ function stableDraft(content: string) {
 
 function object(input: unknown): input is Record<string, unknown> {
   return input !== null && typeof input === 'object' && !Array.isArray(input);
+}
+
+// Match the editor's maxLength, the API and the journal (UTF-16 code units, not code points).
+function validDraftText(key: BlockKey, content: unknown): content is string {
+  return typeof content === 'string' && !!content.trim() && !content.includes('\0')
+    && content.length <= portraitSpecs.find(spec => spec.key === key)!.limit;
 }
 
 function profileDrafts(text: string, claimIds: ReadonlySet<string>) {
@@ -97,8 +120,8 @@ function profileDrafts(text: string, claimIds: ReadonlySet<string>) {
   if (!object(output)) return undefined;
   const drafts: Array<{ key: BlockKey; content: string; claimIds: string[] }> = [];
   for (const [key, draft] of Object.entries(output)) {
-    if (!blockKey(key) || !object(draft) || typeof draft.content !== 'string' || !draft.content.trim()
-      || [...draft.content].length > 400 || !Array.isArray(draft.claimIds) || !draft.claimIds.length
+    if (!blockKey(key) || !object(draft) || !validDraftText(key, draft.content)
+      || !Array.isArray(draft.claimIds) || !draft.claimIds.length
       || !draft.claimIds.every((id: unknown) => typeof id === 'string' && claimIds.has(id))) return undefined;
     drafts.push({ key, content: draft.content.trim(), claimIds: [...new Set(draft.claimIds as string[])] });
   }
@@ -114,7 +137,7 @@ function profileSources(db: Database, claimIds: readonly string[]): string[] {
 
 export function approveCoreBlockReview(db: Database, review: MemoryReview, caller: PrivacyViewer, now: number): boolean {
   const { key, content, claimIds, inputClaimIds } = review.payload;
-  if (!blockKey(key) || typeof content !== 'string' || !content.trim() || [...content].length > 400
+  if (!blockKey(key) || !validDraftText(key, content)
     || !Array.isArray(claimIds) || claimIds.length === 0 || claimIds.length > CLAIM_LIMIT
     || !claimIds.every((id) => typeof id === 'string') || review.expectedRevision === null
     || !Array.isArray(inputClaimIds) || inputClaimIds.length > CLAIM_LIMIT
@@ -168,13 +191,26 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
   const readCursor = db.prepare<unknown[], { last_seq: number; updated_at: number }>(
     'SELECT last_seq, updated_at FROM distill_cursor WHERE scope_key = ?',
   );
-  const batchStatuses = db.prepare<unknown[], MemoryReview['status']>(`SELECT status FROM memory_review_queue
-    WHERE id IN (SELECT value FROM json_each(?))`).pluck();
+  // A batch may settle only its own partition, and only through the actual last input fact.
+  const batchStatuses = db.prepare<unknown[], MemoryReview['status']>(`SELECT r.status FROM memory_review_queue r
+    JOIN atoms a ON a.seq = ? AND a.kind = 'claim' AND a.scope_key = r.scope_key AND a.visibility = r.visibility
+      AND a.persona_id IS r.persona_id AND a.id = json_extract(CASE WHEN json_valid(r.payload_json) THEN r.payload_json END, '$.inputClaimIds[#-1]')
+    WHERE r.scope_key = ? AND r.persona_id IS ? AND r.visibility = ? AND r.kind = 'core_block_proposal'
+      AND r.created_at = ? AND r.id IN (SELECT value FROM json_each(?))`).pluck();
   const rejectedDrafts = db.prepare<unknown[], string>(`SELECT payload_json FROM memory_review_queue
     WHERE scope_key = ? AND persona_id IS ? AND visibility = ? AND kind = 'core_block_proposal'
       AND status = 'rejected' AND dedupe_key = ?`).pluck();
   const currentInputs = db.prepare<unknown[], number>(`SELECT count(*) FROM atoms a WHERE ${HIGH_TRUST}
     AND a.id IN (SELECT value FROM json_each(?))`).pluck();
+  function inPartition<T>(work: () => T): T | undefined {
+    try { return db.transaction(work).immediate(); }
+    catch (error) {
+      if (!(error instanceof InvalidPortraitState)) throw error;
+      progress?.('errors');
+      options.log?.warn('画像状态异常，已跳过该分区，未重置数据。', error);
+      return undefined;
+    }
+  }
   return async () => {
     signal?.throwIfAborted();
     const at = now();
@@ -197,23 +233,24 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
       const personaId = persona ?? undefined;
       const filter = privacy.clause({ scopeKey, network: scope.network, chatType: scope.chatType, now: at }, 'a',
         { personaContext: personaId ? { personaId, memoryMode: 'persona' } : undefined });
-      const due = db.transaction(() => {
+      const due = inPartition(() => {
         const keys = allowedKeys(db, scopeKey, persona);
         if (!keys.length) return;
         // A partition shares one cursor. Keep its facts available until the draft batch is reviewed.
         if (pendingReview.get(scopeKey, persona, visibility)) return undefined;
         const cursor = readCursor.get(partition);
-        const savedBatch = getLedgerMeta(db, batchKey);
-        if (savedBatch !== undefined) {
-          const batch = JSON.parse(savedBatch) as ProfileBatch | null;
-          if (batch) {
-            const statuses = batchStatuses.all(JSON.stringify(batch.reviewIds));
-            if (statuses.length === batch.reviewIds.length && statuses.every((status) => status === 'approved' || status === 'rejected') && cursor) {
-              cursor.last_seq = Math.max(cursor.last_seq, batch.throughSeq);
-              recordAttempt.run(partition, cursor.last_seq, cursor.updated_at);
-            }
-            setLedgerMetaValue(db, batchKey, 'null', at);
+        if (cursor && (!Number.isSafeInteger(cursor.last_seq) || cursor.last_seq < 0 || !Number.isSafeInteger(cursor.updated_at)
+          || cursor.updated_at < 0)) throw new InvalidPortraitState('Invalid profile cursor');
+        const batch = readBatch(getLedgerMeta(db, batchKey));
+        if (batch) {
+          if (!cursor || batch.throughSeq <= cursor.last_seq) throw new InvalidPortraitState('Invalid profile batch cursor');
+          const statuses = batchStatuses.all(batch.throughSeq, scopeKey, persona, visibility, cursor.updated_at, JSON.stringify(batch.reviewIds));
+          if (statuses.length !== batch.reviewIds.length) throw new InvalidPortraitState('Profile review batch mismatch');
+          if (statuses.every(status => status === 'approved' || status === 'rejected')) {
+            cursor.last_seq = batch.throughSeq;
+            recordAttempt.run(partition, cursor.last_seq, cursor.updated_at);
           }
+          setLedgerMetaValue(db, batchKey, 'null', at);
         }
         if (cursor && at - cursor.updated_at < DAY_MS) return undefined;
         const eligible = db.prepare<unknown[], ProfileClaim>(
@@ -233,7 +270,7 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
         const current = blocks.list(scopeKey, personaId);
         recordAttempt.run(partition, cursor?.last_seq ?? 0, at);
         return { keys, claims, stableClaims, current, lastSettled: cursor?.last_seq ?? 0 };
-      }).immediate();
+      });
       if (!due) continue;
       calls += 1;
       const { keys, claims, stableClaims, current, lastSettled } = due;
@@ -264,11 +301,12 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
       const inputClaimIds = claims.map(({ id }) => id);
       const drafts = profileDrafts(response.text, new Set(stableClaims.map(row => row.id)));
       if (!drafts) { progress?.('errors'); continue; }
-      const accepted = db.transaction(() => {
+      const accepted = inPartition(() => {
         signal?.throwIfAborted();
         const cursor = readCursor.get(partition);
         if (JSON.stringify(allowedKeys(db, scopeKey, persona)) !== JSON.stringify(keys)) return 0;
         if (pendingReview.get(scopeKey, persona, visibility) || cursor?.updated_at !== at || cursor.last_seq !== lastSettled) return 0;
+        if (readBatch(getLedgerMeta(db, batchKey))) return 0;
         // A draft can be influenced by any input it was shown, including uncited claims.
         if (currentInputs.get(now(), JSON.stringify(inputClaimIds)) !== inputClaimIds.length) return 0;
         const latest = blocks.list(scopeKey, personaId);
@@ -296,7 +334,7 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
         if (reviewIds.length) setLedgerMetaValue(db, batchKey, JSON.stringify({ reviewIds, throughSeq } satisfies ProfileBatch), at);
         else recordAttempt.run(partition, throughSeq, at);
         return reviewIds.length;
-      }).immediate();
+      }) ?? 0;
       proposed += accepted;
       progress?.('written', accepted);
     }

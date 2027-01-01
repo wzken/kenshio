@@ -38,6 +38,9 @@ export function care(options: CognitiveApiOptions, request: StudioApiRequest): S
       const current = readCare(db, scopeKey);
       if (current.revision !== revision) return error(409, '设置已变化，请刷新再确认');
       if (!current.managed && (!next || !next.enabled)) return invalid();
+      if (next?.enabled && inspect(scopeKey, now, next).reason === 'invalid_timezone') {
+        return error(400, '主动策略时区无效，请先核对时区再开启陪伴');
+      }
       if (!saveCare(db, scopeKey, revision, next)) return error(409, '请核对当前配置');
       return { status: 200, headers, body: inspect(scopeKey, now) };
     }).immediate();

@@ -2,9 +2,9 @@ import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type { PrivacyClause, PrivacyWall, ScopeKey } from '../contracts.ts';
 import {
-  CONNECTION_LIMIT, MEMBER_ID, connectionClause, connectionHours, connectionScope, connectionSources,
+  CONNECTION_LIMIT, MEMBER_ID, connectionCareUsed, connectionClause, connectionHours, connectionScope, connectionSources,
   connectionStop, connectionTopic, connectionVersion, explicitState, readConnectionBook, saveConnectionBook,
-  sourceColumns, type ConnectionBook, type ConnectionItem, type ConnectionSource,
+  releaseConnectionItem, revokeConnectionCare, sourceColumns, type ConnectionBook, type ConnectionItem, type ConnectionSource,
 } from '../ledger/connection.ts';
 import { LONG_TERM_SOURCE_SQL } from '../ledger/learning-policy.ts';
 import { eligibleReviewEvidenceSql } from '../ledger/review-evidence.ts';
@@ -67,12 +67,13 @@ function project({ db, scopeKey, personal, uid, now, page, q, privacy, visible, 
     const state = personal && !row.truncated ? explicitState(row.content) : undefined;
     const topic = personal && !row.truncated ? connectionTopic(row.content) : undefined;
     const eligible = !!(state || topic);
-    const stop = eligible ? connectionStop(db, visible, row, !!state) : undefined;
+    const stop = eligible ? connectionStop(db, privacy, scopeKey, now, row, !!state) : undefined;
     const expired = !!(item?.until && item.until <= now);
     const inactive = !!(expired || item?.closedAt || stop);
     const referenceUntil = item?.until ?? (topic && item ? item.savedAt + 7 * DAY : undefined);
     const care = item?.care;
     return { ...row, reply: replyMap.get(row.id), state, topic, stop, expired,
+      careUsed: !!(topic && item && connectionCareUsed(db, scopeKey, item)),
       savedAt: item?.savedAt, until: item?.until, closedAt: item?.closedAt, referenceUntil,
       allowed: !!(item?.allow && !inactive && referenceUntil && now < referenceUntil),
       care: care ? { dueAt: care.dueAt, expiresAt: care.expiresAt,
@@ -86,50 +87,58 @@ function project({ db, scopeKey, personal, uid, now, page, q, privacy, visible, 
 }
 
 function change(selection: Selection, body: Record<string, unknown>) {
-  const { db, book, uid, visible, personal, now } = selection;
+  const { db, book, uid, visible, personal, now, scopeKey, privacy } = selection;
   const { version, sourceId, action, confirm, hours, dueAt } = body;
   if (confirm !== true || typeof sourceId !== 'string' || !sourceId || sourceId.length > 512 || sourceId.includes('\0')
     || typeof action !== 'string' || Object.keys(body).some(key => !['scopeKey', 'uid', 'version', 'sourceId', 'action', 'confirm',
       ...(action === 'state' ? ['hours'] : action === 'schedule' ? ['dueAt'] : [])].includes(key))) return fail(400, '请核对操作对象并确认');
   if (version !== connectionVersion(book, uid)) return fail(409, '记录已更新，请刷新后再确认');
   const source = connectionSources(db, visible, [sourceId]).get(sourceId);
-  if (!source) return fail(404, '来源已不可用，请重新核对会话');
-  const state = personal && !source.truncated ? explicitState(source.content) : undefined;
-  const topic = personal && !source.truncated ? connectionTopic(source.content) : undefined;
   const current = book.items.find(item => item.sourceId === sourceId);
-  const stop = personal && connectionStop(db, visible, source, !!state);
+  // A stale reference may still be revoked by its exact book version. Never let a
+  // member-filtered operation act on a hidden or different member's reference.
+  if (!source && (!current || uid || !['remove', 'cancel', 'deny', 'close'].includes(action))) return fail(404, '来源已不可用，请重新核对会话');
+  const state = personal && source && !source.truncated ? explicitState(source.content) : undefined;
+  const topic = personal && source && !source.truncated ? connectionTopic(source.content) : undefined;
+  const stop = personal && source && connectionStop(db, privacy, scopeKey, now, source, !!state);
   const inactive = !!(stop || current?.closedAt || (current?.until && current.until <= now));
   if (action === 'state' || action === 'bookmark') {
     if (current) return fail(409, '这条记录已存在');
     const item: ConnectionItem = { sourceId, savedAt: now, allow: false };
     if (action === 'state') {
-      if (!state || typeof hours !== 'number' || !connectionHours.includes(hours)) return fail(400, '只能登记私聊中的明确短时自述');
+      if (!source || !state || typeof hours !== 'number' || !connectionHours.includes(hours)) return fail(400, '只能登记私聊中的明确短时自述');
       item.until = source.at + hours * HOUR;
       if (stop || item.until <= now) return fail(409, '这条自述已有更新或超出有效期');
     } else if (state) return fail(400, '请用短期状态记录这条自述');
-    // Never discard active bookmarks when the bound is reached. Expired state pointers are safe to release.
     book.items = book.items.filter(row => !row.until || (row.until > now && !row.closedAt));
+    if (book.items.length >= CONNECTION_LIMIT) {
+      // The cap is per conversation, not per selected speaker. Reclaim only a
+      // missing source, never another speaker's valid bookmark or an active state.
+      const all = connectionSources(db, connectionClause(privacy, scopeKey, now), book.items.map(row => row.sourceId));
+      const orphan = book.items.find(row => !all.has(row.sourceId));
+      if (orphan) releaseConnectionItem(db, book, orphan, now);
+    }
     if (book.items.length >= CONNECTION_LIMIT) return fail(409, '当前会话已标记 100 项，请先取消不需要的收藏');
     book.items.unshift(item);
   } else if (!current) return fail(404, '这条记录不存在，请刷新');
   else if (action === 'remove') {
-    book.items = book.items.filter(row => row.sourceId !== sourceId);
+    releaseConnectionItem(db, book, current, now);
   } else if (action === 'close') {
     if (current.closedAt) return fail(409, '这条记录已经结束');
     current.closedAt = now;
     current.allow = false;
-    if (current.care?.status === 'scheduled') current.care.status = 'cancelled';
+    revokeConnectionCare(db, book, current, now);
   } else if (action === 'allow' || action === 'deny') {
     if (!personal || (action === 'allow' && (inactive || !(current.until ? state : topic)
       || (!current.until && current.savedAt + 7 * DAY <= now)))) return fail(403, '当前记录不可用于私聊');
     current.allow = action === 'allow';
   } else if (action === 'schedule') {
-    if (!personal || !topic || current.until || inactive || current.care?.status === 'sent' || current.care?.status === 'unknown') return fail(403, '仅支持私聊中明确的活动，且须尚未结束');
+    if (!personal || !topic || current.until || inactive || connectionCareUsed(db, scopeKey, current)) return fail(403, '仅支持尚未结束、未尝试发送关心的私聊活动');
     if (typeof dueAt !== 'number' || !Number.isSafeInteger(dueAt) || dueAt <= now || dueAt > now + 30 * DAY) return fail(400, '请选择未来 30 天内的时间');
     current.care = { id: randomUUID(), dueAt, expiresAt: dueAt + DAY, status: 'scheduled' };
   } else if (action === 'cancel') {
     if (current.care?.status !== 'scheduled') return fail(409, '没有待处理的关心安排');
-    current.care.status = 'cancelled';
+    revokeConnectionCare(db, book, current, now);
   } else return fail(400, '未知的经历操作');
   selection.book = saveConnectionBook(db, book, now);
 }

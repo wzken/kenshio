@@ -1,5 +1,6 @@
 import type { ScopeKey } from '../contracts.ts';
 import { estimateTextTokens } from '../engine/token-estimate.ts';
+import { raceWithSignal } from '../engine/timeout.ts';
 import { readVectorIndexMarker } from '../ledger/indexes.ts';
 import { inspectScopedRecall } from '../ledger/recall.ts';
 import { readRecallPolicy } from '../ledger/recall-policy.ts';
@@ -63,7 +64,9 @@ export async function recallLab(options: CognitiveApiOptions, request: StudioApi
       request.signal?.throwIfAborted();
       const marker = readVectorIndexMarker(db);
       if (marker && !marker.degraded) {
-        const vector = await options.embedQuery(query);
+        const signal = request.signal ?? new AbortController().signal;
+        const vector = await raceWithSignal(options.embedQuery(query, signal), signal);
+        signal.throwIfAborted();
         const fresh = readVectorIndexMarker(db);
         if (fresh && !fresh.degraded && fresh.generation === marker.generation && fresh.modelId === marker.modelId
           && fresh.dimension === marker.dimension && vector instanceof Float32Array && vector.length === marker.dimension

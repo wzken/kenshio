@@ -102,7 +102,7 @@ export function portraitSuggestions(db: Database, privacy: PrivacyWall, scopeKey
       AND trim(a.author_id)<>'' AND instr(a.author_id,char(0))=0
     WHERE l.src_id=? AND l.relation='DERIVED_FROM' ORDER BY l.seq LIMIT ?`);
   const suggestions = new Map<PortraitField, Omit<PortraitSuggestion, 'id'>>();
-  const recent = new Map<string, string>();
+  const recent = new Map<string, Extract>();
   for (const claim of claims) {
     const meta = memoryMeta(claim.meta);
     if (claim.id.length > 512 || !claim.id.trim() || !isStableProfileClaim(claim.content, meta) || reservedPortrait(claim.subject, meta)
@@ -119,11 +119,15 @@ export function portraitSuggestions(db: Database, privacy: PrivacyWall, scopeKey
       || (scope.chatType === 'private' && scope.network !== 'web' && scope.targetId !== author)
       || (claim.subject.startsWith('user:') && personal?.[1] !== author))) continue;
     const parsed = extract(claim.content, rows[0]!, group, meta.category);
-    if (!parsed || !rows.every(row => UID.test(row.author) && row.id.trim() && row.id.length <= 512 && row.content.length <= 300
-      && row.createdAt <= claim.createdAt && extract(claim.content, row, group, meta.category)?.value === parsed.value)) continue;
+    if (!parsed || !rows.every(row => {
+      if (!UID.test(row.author) || !row.id.trim() || row.id.length > 512 || row.content.length > 300 || row.createdAt > claim.createdAt) return false;
+      const match = extract(claim.content, row, group, meta.category);
+      return match?.field === parsed.field && match.value === parsed.value;
+    })) continue;
     const { field, value } = parsed;
-    if (recent.has(claim.subject) && recent.get(claim.subject) !== value) continue;
-    recent.set(claim.subject, value);
+    const latest = recent.get(claim.subject);
+    if (latest && (latest.field !== field || latest.value !== value)) continue;
+    recent.set(claim.subject, parsed);
     const previous = suggestions.get(field);
     if (previous && (previous.value !== value || previous.claimIds.length >= MAX_QUOTES)) continue;
     const evidence = [...(previous?.evidence ?? [])];

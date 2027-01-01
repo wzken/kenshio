@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { inspectRemovalPath, stageRemoval, type RemovalPath } from '../src/plugins/webui/plugin-removal-files.ts';
 
 function fixture() {
@@ -38,6 +38,38 @@ function fixture() {
 }
 
 describe('plugin directory removal', () => {
+  it('accepts split file device numbers only on OverlayFS, never for a directory or a foreign filesystem', () => {
+    const { roots, create, target } = fixture();
+    const file = create('code');
+    const reviewed = target('code');
+    const lstat = fs.lstatSync;
+    const statfs = fs.statfsSync;
+    let split = 'nested';
+    let mounted = false;
+    const fakeStat = vi.spyOn(fs, 'lstatSync').mockImplementation((name, options) => {
+      const stat = lstat(name, options);
+      if (stat && typeof stat.dev === 'bigint' && path.basename(String(name)) === split) stat.dev += 1n;
+      return stat;
+    });
+    const fakeFs = vi.spyOn(fs, 'statfsSync').mockImplementation((name, options) => {
+      const stat = statfs(name, options);
+      stat.type = mounted && path.basename(String(name)) === 'value' ? 0x01021994n : 0x794c7630n;
+      return stat;
+    });
+    try {
+      expect(() => stageRemoval(roots, [reviewed])).toThrow(/挂载点/);
+      split = 'value';
+      mounted = true;
+      expect(() => stageRemoval(roots, [reviewed])).toThrow(/挂载点/);
+      expect(fs.readFileSync(file, 'utf8')).toBe('code');
+      mounted = false;
+      stageRemoval(roots, [reviewed]).rollback();
+      expect(fs.readFileSync(file, 'utf8')).toBe('code');
+      expect(stageRemoval(roots, [reviewed]).commit()).toBeUndefined();
+      expect(fs.existsSync(file)).toBe(false);
+    } finally { fakeFs.mockRestore(); fakeStat.mockRestore(); }
+  });
+
   it('stages on each filesystem, retains sibling directories and supports rollback before final cleanup', () => {
     const { roots, create, folder, target, dirs, staged } = fixture();
     const areas = ['code', 'private', 'history', 'working', 'cache'] as const;

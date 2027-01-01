@@ -119,6 +119,14 @@ describe('Scoped, read-only portrait suggestions', () => {
     expect(review(scopeKey, uid)).toEqual([]);
   });
 
+  it('rejects evidence whose extracted value is identical but refers to a different field', () => {
+    add('ambiguous', { content: '喜欢清晨骑行' }, { content: '叫我喜欢清晨骑行' });
+    expect(review(scopeKey, uid)).toMatchObject([{ field: 'name', value: '喜欢清晨骑行' }]);
+    seedAtom(db, { id: 'hobby', authorId: uid, content: '我喜欢清晨骑行。', meta: direct, createdAt: now });
+    derive('ambiguous', 'hobby');
+    expect(review(scopeKey, uid)).toEqual([]);
+  });
+
   it('rejects every mixed-source or quarantined proposal, including a hidden fourth quote', () => {
     const variants: Partial<SeedAtomInput>[] = [
       { authorId: '10241' }, { authorId: null }, { personaId: 'other' }, { scopeKey: 'other:group:100' },

@@ -24,9 +24,7 @@ export function registerMemoryStudio(ctx: Context): void {
       recall,
       distiller: ctx.get('distiller'),
       backfill: ctx.get('embeddingBackfill'),
-      ...(recall?.queryEmbedding ? {
-        embedQuery: (text: string) => recall.queryEmbedding!(text, new AbortController().signal),
-      } : {}),
+      embedQuery: recall?.queryEmbedding?.bind(recall),
     }, MEMORY_ROUTES);
   });
 }

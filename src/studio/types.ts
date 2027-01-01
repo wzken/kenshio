@@ -52,11 +52,8 @@ export interface CognitiveApiOptions {
   distiller?: { distill(scopeKey: ScopeKey): Promise<DistillResult> };
   /** 运行时向量回填状态；健康接口展示 running，写入接口成功后 kick。 */
   backfill?: { kick(seq?: number): void; running: boolean };
-  /**
-   * 召回沙盒用：把查询文本转成查询向量。
-   * 缺省（无嵌入模型/降级）时沙盒跳过 hot/cold 两路，并在响应里标注 `embeddingAvailable: false`。
-   */
-  embedQuery?: (text: string) => Promise<Float32Array | undefined>;
+  /** 召回实验室显式授权后编码查询；断连时取消，未配置时跳过向量通道。 */
+  embedQuery?: (text: string, signal: AbortSignal) => Promise<Float32Array | undefined>;
 }
 
 export interface MediaApiOptions {

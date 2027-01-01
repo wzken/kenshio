@@ -209,7 +209,7 @@ export function MemoryWorkbench(props: WorkbenchProps) {
           {page && page.nodes.length > 0 && <MemoryExport key={request} scopeKey={scopeKey} page={query.page} nodes={page.nodes} />}
         </div>
       </div>
-      {!options ? <div className="memory-empty" role="alert">请检查起止日期，开始日期不能晚于结束日期。<Button size="sm" variant="outline" onClick={() => change({ start: '', end: '' })}>清除日期</Button></div>
+      {!options ? <div className="memory-empty" role="alert">请检查起止日期，开始日期不能晚于结束日期，且不支持早于 1970 年的时间。<Button size="sm" variant="outline" onClick={() => change({ start: '', end: '' })}>清除日期</Button></div>
         : error ? <p className="memory-empty" role="alert">{error} <Button size="sm" onClick={props.onRefresh}>重试</Button></p>
         : !page ? <p className="memory-empty" role="status">正在读取记忆与共享分区概况…</p>
         : <div className="memory-results" data-selected={Boolean(selected)} key={request}>

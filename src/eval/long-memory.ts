@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { estimateTextTokens } from '../engine/token-estimate.ts';
 import type { RecallResult } from '../ledger/contracts.ts';
-import { createRecallService } from '../ledger/recall.ts';
+import { createRecallService, packRecallHits } from '../ledger/recall.ts';
 import { initLedgerSchema } from '../ledger/schema.ts';
 import { LONG_MEMORY_CATEGORIES, LONG_MEMORY_PRESETS, type LongMemoryCategory, type LongMemoryReport,
   type LongMemoryScore, type LongMemorySplit, type LongMemoryStrategy } from '../shared/long-memory.ts';
@@ -15,23 +15,39 @@ type Policy = Pick<LongMemoryStrategy, 'id' | 'limit' | 'charBudget'>;
 type Trial = ReturnType<typeof gradeLongMemory>;
 type Oracle = { id: string; scopeKey: string; personaId: string | null; sessionOnly: number };
 
+/** Headers can also be literal text in a message or attachment. Match each ordered hit's
+ * actual packed prefix before accepting a boundary, including a clipped graph reservation. */
+function packedEvidence({ text, hits }: RecallResult) {
+  const blocks = new Map<number, string>();
+  let offset = 0;
+  for (const [index, hit] of hits.entries()) {
+    const header = `[${hit.seq}] `;
+    if (!text.startsWith(header, offset) || blocks.has(hit.seq)) return;
+    const canonical = packRecallHits([hit], 1, text.length - offset).text;
+    let length = 0;
+    while (length < canonical.length && canonical[length] === text[offset + length]) length++;
+    const next = hits[index + 1];
+    const end = next ? text.lastIndexOf(`\n[${next.seq}] `, offset + length) : offset + length;
+    if (end <= offset + header.length) return;
+    blocks.set(hit.seq, text.slice(offset + header.length, end));
+    offset = end + (next ? 1 : 0);
+  }
+  // Unexpected or missing text has no verifiable provenance and must fail the privacy gate.
+  return offset === text.length ? blocks : undefined;
+}
+
 /** Score what reached the packed prompt, not what was merely ranked or returned in a full hit. */
 export function gradeLongMemory(probe: MemoryProbe, result: RecallResult, labels: ReadonlyMap<number, Oracle>, elapsed: number) {
-  const lines = new Map<number, string>();
-  for (const line of result.text.split('\n')) {
-    const match = /^\[(\d+)\] (.*)$/u.exec(line);
-    if (match) lines.set(Number(match[1]), match[2]!);
-  }
+  const blocks = packedEvidence(result);
   const persona = probe.query.personaContext?.personaId ?? null;
-  const returned = new Set(result.hits.map(hit => hit.seq));
-  const all = new Set([...returned, ...lines.keys()]);
+  const all = new Set(result.hits.map(hit => hit.seq));
   // Oracle is derived from the corpus, not the engine's own list of authorized scopes.
-  const leak = [...all].some(seq => {
+  const leak = !blocks || [...all].some(seq => {
     const label = labels.get(seq);
     return !label || !probe.allowed.some(key => key === label.scopeKey) || label.personaId !== persona || !!label.sessionOnly;
   }) || result.hits.some(hit => labels.get(hit.seq)?.id !== hit.atomId || !probe.allowed.includes(hit.scopeKey));
   const forbidden = probe.forbidden.some(row => all.has(row.seq) || result.text.includes(row.content));
-  const matched = probe.required.filter(row => returned.has(row.seq) && lines.get(row.seq)?.includes(row.content)).map(row => row.seq);
+  const matched = probe.required.filter(row => blocks?.get(row.seq)?.includes(row.content)).map(row => row.seq);
   const abstain = !probe.required.length;
   const empty = !all.size && !result.text;
   const reasons: string[] = [];

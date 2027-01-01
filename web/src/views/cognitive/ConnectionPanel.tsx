@@ -57,7 +57,7 @@ function Decision({ pending, close, saved }: { pending: Pending; close: (reload?
     schedule: `授权在这个私聊里就「${row.topic}」关心一次。需要主动关心策略同时允许，受安静时段和频率限制；到期后 24 小时仍未发送就失效。`,
     cancel: '取消这条尚未发送的关心安排。保留收藏，不改变其他活动和全局策略。',
     close: '将此项标为结束，停止临时引用和后续关心。保留原话和标记记录。',
-    remove: '移除此项标记并撤回它的引用及关心安排，不删除原始对话或其他记忆。',
+    remove: '移除此项标记并撤回它的引用及关心安排，不删除原始对话。已尝试投递的活动不会因重新收藏而再次发送。',
   };
   const submit = async () => {
     if (invalid || saving.current || error) return;
@@ -109,16 +109,17 @@ function Item({ row, now, writable, ask, onJump, filterAuthor }: Pick<Connection
       <p>{row.content}{row.truncated ? '…' : ''}</p>
       {row.reply && <details><summary>查看当时的回复</summary><blockquote>{row.reply.content}
         <button type="button" className="cn-jump" onClick={() => onJump(row.reply!.id)}>助手 #{row.reply.seq} <Compass size={13} /></button></blockquote></details>}
-      {(row.stop || row.care || row.allowed || row.until) && <div className="cn-status">
+      {(row.stop || row.care || row.careUsed || row.allowed || row.until) && <div className="cn-status">
         {row.stop && <span>{row.stop}</span>}
         {row.allowed ? <span>已授权本私聊引用 · 至 {time(row.referenceUntil)}</span> : row.until && !ended && <span>仅在此页登记 · 至 {time(row.until)}</span>}
         {row.care && <span>关心 · {careText[row.care.status]} · {time(row.care.dueAt)}</span>}
+        {row.careUsed && !row.care && <span>此活动已尝试投递，不重复安排关心</span>}
       </div>}
       {writable && <div className="cn-operations">
         {!saved && !row.state && action('bookmark')}
         {state && action('state')}
         {actionable && row.referenceUntil && row.referenceUntil > now && action(row.allowed ? 'deny' : 'allow')}
-        {actionable && row.topic && row.care?.status !== 'sent' && row.care?.status !== 'unknown' && action('schedule')}
+        {actionable && row.topic && !row.careUsed && action('schedule')}
         {row.care?.status === 'scheduled' && action('cancel')}
         {saved && !row.closedAt && !row.expired && action('close')}
         {saved && action('remove')}

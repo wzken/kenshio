@@ -4,6 +4,8 @@ import type { ChatRequest, ScopeKey } from '../../src/contracts.ts';
 import { createDistiller } from '../../src/ledger/distiller.ts';
 import { openLoopExpiry } from '../../src/ledger/open-loops.ts';
 import { createProfileSynthesizer } from '../../src/ledger/profile-synthesizer.ts';
+import { readPortraitJournal } from '../../src/ledger/portrait-journal.ts';
+import { getLedgerMeta, setLedgerMetaValue } from '../../src/ledger/schema.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
 import { resolveMemoryReview } from '../../src/ledger/review-resolution.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
@@ -26,6 +28,82 @@ function setup() {
 }
 
 describe('P3 durable memory', () => {
+  it('isolates bad journals and malformed review batches without changing their cursors or metadata', async () => {
+    const { db, cognitive } = setup();
+    const issue = vi.fn();
+    const add = (target: ScopeKey) => Array.from({ length: 5 }, (_, i) => cognitive.appendClaim({
+      scopeKey: target, visibility, content: `已确认偏好 ${i}`, subjectKey: `trusted-${i}`,
+      meta: { sourceTrust: 'admin_explicit', confidence: 1 },
+    }).id);
+    const claimIds = add(scopeKey);
+    const llm = createFakeLlm({ reply: JSON.stringify({ 'profile:summary': { content: '有效偏好', claimIds } }) });
+    const run = createProfileSynthesizer({ db, llm: llm.service, now: () => start, progress: issue,
+      budget: () => ({ day: 'test', limit: 1, spent: 0, remaining: 1 }), recordUsage: () => 0 });
+    const damaged = ['bad JSON', '[]', '{}', 'false', '{"reviewIds":[],"throughSeq":7}',
+      '{"reviewIds":["invalid"],"throughSeq":"77"}', '{"reviewIds":["30000000-0000-4000-b000-000000000001"],"throughSeq":1}']
+      .map((raw, i) => {
+        const target = `qq:private:damaged-${i}` as const;
+        add(target);
+        const suffix = JSON.stringify([target, null]);
+        const key = i ? `profile-review-batch:profile-synthesis:${suffix}` : `portrait-journal:1:${suffix}`;
+        setLedgerMetaValue(db, key, raw);
+        return { key, raw };
+      });
+    expect(await run()).toBe(1);
+    expect(issue.mock.calls.filter(([field]) => field === 'errors')).toHaveLength(damaged.length);
+    expect(llm.calls.map(row => row.sessionId)).toEqual([`profile-synthesis:${JSON.stringify([scopeKey, null])}`]);
+    for (const { key, raw } of damaged) expect(getLedgerMeta(db, key)).toBe(raw);
+    expect(db.prepare('SELECT scope_key FROM distill_cursor').pluck().all()).toEqual([llm.calls[0]!.sessionId]);
+  });
+
+  it('refuses a batch pointing beyond its actual last input and retains the settled position', async () => {
+    const { db, cognitive } = setup();
+    const claimIds = Array.from({ length: 5 }, (_, i) => cognitive.appendClaim({ scopeKey, visibility, subjectKey: `s${i}`,
+      content: `偏好 ${i}`, meta: { sourceTrust: 'admin_explicit', confidence: 1 } }).id);
+    let now = start;
+    const llm = createFakeLlm({ reply: JSON.stringify({ 'profile:summary': { content: '稳定偏好', claimIds } }) });
+    const run = createProfileSynthesizer({ db, llm: llm.service, now: () => now,
+      budget: () => ({ day: 'test', limit: 1, spent: 0, remaining: 1 }), recordUsage: () => 0 });
+    expect(await run()).toBe(1);
+    const batchKey = `profile-review-batch:profile-synthesis:${JSON.stringify([scopeKey, null])}`;
+    const batch = JSON.parse(getLedgerMeta(db, batchKey)!) as { reviewIds: string[]; throughSeq: number };
+    expect(resolveMemoryReview(db, { id: batch.reviewIds[0]!, caller: viewer, personaId: null, action: 'reject', now })).toBe('rejected');
+    const raw = JSON.stringify({ ...batch, throughSeq: batch.throughSeq + 1 });
+    setLedgerMetaValue(db, batchKey, raw);
+    now += day;
+    expect(await run()).toBe(0);
+    expect(getLedgerMeta(db, batchKey)).toBe(raw);
+    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(0);
+    expect(llm.calls).toHaveLength(1);
+  });
+
+  it('checks UTF-16 limits in both generation and approval and journals the exact boundary value', async () => {
+    const { db, cognitive } = setup();
+    const claimIds = Array.from({ length: 5 }, (_, i) => cognitive.appendClaim({ scopeKey, visibility, subjectKey: `s${i}`,
+      content: `偏好 ${i}`, meta: { sourceTrust: 'admin_explicit', confidence: 1 } }).id);
+    const key = 'profile:summary';
+    const exact = '🍀'.repeat(200);
+    const over = exact + '甲';
+    const llm = createFakeLlm({ reply: JSON.stringify({ [key]: { content: over, claimIds } }) });
+    let now = start;
+    const run = createProfileSynthesizer({ db, llm: llm.service, now: () => now,
+      budget: () => ({ day: 'test', limit: 1, spent: 0, remaining: 1 }), recordUsage: () => 0 });
+    expect(await run()).toBe(0);
+    expect(db.prepare('SELECT id FROM memory_review_queue').get()).toBeUndefined();
+    const forged = enqueueMemoryReview(db, { kind: 'core_block_proposal', scopeKey, visibility, dedupeKey: key,
+      expectedRevision: 0, payload: { key, content: over, claimIds, inputClaimIds: claimIds } }, now);
+    expect(resolveMemoryReview(db, { id: forged.id, caller: viewer, personaId: null, action: 'approve', now })).toBe('stale');
+    expect(cognitive.coreBlocks.get(scopeKey, key)).toBeUndefined();
+    expect(readPortraitJournal(db, scopeKey).history).toEqual([]);
+    now += day;
+    llm.controller.reply = JSON.stringify({ [key]: { content: exact, claimIds } });
+    expect(await run()).toBe(1);
+    const id = db.prepare<[], string>("SELECT id FROM memory_review_queue WHERE status='pending'").pluck().get()!;
+    expect(resolveMemoryReview(db, { id, caller: viewer, personaId: null, action: 'approve', now })).toBe('approved');
+    expect(cognitive.coreBlocks.get(scopeKey, key)?.content).toBe(exact);
+    expect(readPortraitJournal(db, scopeKey).history[0]?.after).toBe(exact);
+  });
+
   it('uses scoped nonempty profile evidence and retains inactive historical originals', async () => {
     const { db, cognitive } = setup();
     const original = (content: string) => cognitive.appendUtterance({ scopeKey, visibility, content, authorId: 'u1' });

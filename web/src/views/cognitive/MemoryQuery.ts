@@ -10,8 +10,8 @@ export function pageOptions({ start, end, ...query }: MemoryQuery): MemoryPageQu
   const from = start ? new Date(`${start}T00:00:00`).getTime() : undefined;
   const until = end ? new Date(`${end}T00:00:00`) : undefined;
   const to = until?.setDate(until.getDate() + 1);
-  if ((from !== undefined && !Number.isFinite(from)) || (to !== undefined && !Number.isFinite(to))
-    || (from !== undefined && to !== undefined && from >= to)) return null;
+  if ((from !== undefined && (!Number.isSafeInteger(from) || from < 0))
+    || (to !== undefined && (!Number.isSafeInteger(to) || (from ?? 0) >= to))) return null;
   return { ...query, q: query.q?.trim() || undefined, from, to };
 }
 

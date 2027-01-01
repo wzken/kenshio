@@ -33,8 +33,8 @@ function Pager({ page, pages, label, onChange }: { page: number; pages: number; 
   </div>;
 }
 
-function DirectoryPanel({ scopeKey, revision, uid, initial, onChoose }: {
-  scopeKey: string; revision: number; uid?: string; initial?: PortraitPage; onChoose: (uid?: string) => void;
+function DirectoryPanel({ scopeKey, revision, uid, initial, loading, onChoose }: {
+  scopeKey: string; revision: number; uid?: string; initial?: PortraitPage; loading: boolean; onChoose: (uid?: string) => void;
 }) {
   const [search, setSearch] = React.useState('');
   const [page, setPage] = React.useState(1);
@@ -46,8 +46,10 @@ function DirectoryPanel({ scopeKey, revision, uid, initial, onChoose }: {
   const base = !q && page === 1 && initial?.members ? initial : undefined;
   const data = base ?? (result?.key === key ? result.data : undefined);
   const failure = !base && result?.key === key && result.error;
+  // The portrait normally includes the first directory page. A missing member must not strand the selector.
+  const needsDirectory = !!q || page !== 1 || (!loading && !base);
   React.useEffect(() => {
-    if (!q && page === 1) return;
+    if (!needsDirectory) return;
     let active = true;
     const timer = window.setTimeout(() => {
       searchMembers(scopeKey, q, page).then(answer => {
@@ -58,11 +60,11 @@ function DirectoryPanel({ scopeKey, revision, uid, initial, onChoose }: {
       }).catch(err => { if (active) setResult({ key, error: friendlyError(err) }); });
     }, q ? 250 : 0);
     return () => { active = false; window.clearTimeout(timer); };
-  }, [scopeKey, key, q, page, retry]);
+  }, [scopeKey, key, q, page, retry, needsDirectory]);
   function choose(value?: string) { setExpanded(false); onChoose(value); }
   return <aside className="portrait-directory" aria-label="群聊与成员" data-open={expanded}>
     <button type="button" className="portrait-toggle" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
-      <UsersRound size={16} />切换群聊或成员 <span>{initial?.memberTotal ?? '—'} 位发言者</span><ChevronDown size={14} />
+      <UsersRound size={16} />切换群聊或成员 <span>{initial?.memberTotal ?? (!q && data ? data.memberTotal : '—')} 位发言者</span><ChevronDown size={14} />
     </button>
     <div className="portrait-menu">
       <button type="button" className="portrait-choice" aria-pressed={!uid} onClick={() => choose()}>
@@ -181,7 +183,7 @@ function Browser({ scopeKey, initialUid, revision, onJump, renderEditor, onRefre
   const subtitle = uid ? `成员 ID · ${uid}` : formatScopeKey(scopeKey).label;
   const stats = data?.summary;
   return <section className="portrait-browser" data-group={isGroup} aria-label="画像管理">
-    {isGroup && <DirectoryPanel scopeKey={scopeKey} revision={revision} uid={uid} initial={response?.data} onChoose={choose} />}
+    {isGroup && <DirectoryPanel scopeKey={scopeKey} revision={revision} uid={uid} initial={response?.data} loading={!response} onChoose={choose} />}
     <div className="portrait-inspector" key={uid ? `member:${uid}` : 'conversation'}>
       {failure ? <div className="memory-empty" role="alert"><p>{failure}</p>
         <div className="flex gap-2">{uid && <Button variant="outline" size="sm" onClick={() => choose()}>返回群聊画像</Button>}

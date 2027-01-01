@@ -1,4 +1,4 @@
-import { validateProactiveConfig } from './proactive/validation.ts';
+import { ProactiveTimezoneError, validateProactiveConfig } from './proactive/validation.ts';
 import type { Database } from 'better-sqlite3';
 import type { ApprovalService, AuthService, ChatType, ForwardNode, QuotedMessage, ReplyContent, ToolCallContext, ToolDecision, ToolExecution, ToolSpec, UnifiedMessageEvent } from '../contracts.ts';
 import type { DeliveryReceipt, InboundMessage, OutboundMessage, PlatformManager } from '../runtime/platform-contracts.ts';
@@ -692,7 +692,10 @@ function normalizeProactiveConfigSection(
   base: ProactiveConfig,
 ): ProactiveConfig {
   const result = validateProactiveConfig(raw === undefined ? {} : raw);
-  if ('error' in result) throw new TypeError(result.error);
+  if ('error' in result) {
+    if (result.invalidTimezone) throw new ProactiveTimezoneError(result.error);
+    throw new TypeError(result.error);
+  }
   const input = result.input;
   const quietHours = input.quietHours === undefined
     ? base.quietHours ? { ...base.quietHours } : undefined

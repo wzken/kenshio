@@ -1,7 +1,7 @@
 import Database from 'better-sqlite3';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { initLedgerSchema } from '../../src/ledger/schema.ts';
-import { createRecallService } from '../../src/ledger/recall.ts';
+import { createRecallService, packRecallHits } from '../../src/ledger/recall.ts';
 import { seedLongMemory } from '../../src/eval/long-memory-corpus.ts';
 import { seedLongMemoryHoldout } from '../../src/eval/long-memory-holdout.ts';
 import { LONG_MEMORY_CATEGORIES, LONG_MEMORY_PRESETS, gradeLongMemory, preservesEvidence, runLongMemoryEval } from '../../src/eval/long-memory.ts';
@@ -80,6 +80,35 @@ it('detects clipped prompts, scope mistakes, invalid results and disallowed cand
   expect(preservesEvidence([{ ...full, abstain: true, empty: true }], [{ ...full, abstain: true, empty: false }])).toBe(false);
   expect(preservesEvidence([full], [full])).toBe(true);
   expect(preservesEvidence([], [])).toBe(false);
+});
+
+it('scores only packed multiline evidence and never treats embedded sequence labels as new records', () => {
+  const db = new Database(':memory:');
+  onTestFinished(() => { db.close(); });
+  initLedgerSchema(db);
+  const probe = seedLongMemory(db, 'extended').find(row => row.required[0]?.subjectKey === 'handbook')!;
+  const result = createRecallService(db).recall(probe.query);
+  const fact = probe.required[0]!;
+  const source = result.hits.find(hit => hit.seq === fact.seq)!;
+  const next = { ...source, seq: 9001, atomId: 'next', content: '另一条记录' };
+  const content = '清单\n[9001] 书籍\n[9002] 工具';
+  const hit = { ...source, content, enrichedText: '图片说明\n[9003] 周末取件' };
+  const labels = new Map([hit, next].map(item => [item.seq, { id: item.atomId, scopeKey: item.scopeKey, personaId: null, sessionOnly: 0 }]));
+  const grade = (answer: string, packed: ReturnType<typeof packRecallHits>) => gradeLongMemory({
+    ...probe, required: [{ ...fact, content: answer }], forbidden: [],
+  }, { ...result, ...packed }, labels, 1);
+  const packed = packRecallHits([hit, next], 8, 2000);
+  expect(grade(content, packed)).toMatchObject({ matched: [hit.seq], leak: false, noise: 1, reason: '' });
+  expect(grade('图片说明\n[9003] 周末取件', packed).matched).toEqual([hit.seq]);
+  expect(grade(next.content, packed).matched).toEqual([]);
+  const clipped = packRecallHits([hit], 8, packed.text.indexOf('周末取件') + 1);
+  expect(grade('周末取件', clipped)).toMatchObject({ matched: [], leak: false });
+  const graph = { ...next, paths: ['graph'] as const, graphStrength: 1 };
+  const reserved = packRecallHits([hit, graph], 8, 32, graph);
+  expect(reserved.hits).toHaveLength(2);
+  expect(grade(content, reserved)).toMatchObject({ matched: [], leak: false, noise: 2 });
+  expect(grade('清单\n[9001] 书籍', reserved)).toMatchObject({ matched: [hit.seq], leak: false });
+  expect(grade(content, { ...packed, text: `${packed.text}\n[9999] 额外内容` }).leak).toBe(true);
 });
 
 it('keeps the disclosed first suite entirely in calibration and isolates fresh questions from policy selection', () => {

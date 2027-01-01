@@ -18,6 +18,7 @@ import { validatePersonaSelfMemoryContent } from './personas.ts';
 import { claimMediaForSources } from './claim-media.ts';
 import { assertMemberWrite, reservedMemberKey } from './member-portrait.ts';
 import { memoryMeta, persistedClaimTrustRank, sourceTrustRank } from './source-trust.ts';
+import { classifyTemporalClaim, type ClaimTime } from './temporal-claim.ts';
 import {
   archiveAtomVector,
   indexAtomFts,
@@ -30,7 +31,7 @@ import {
  * 确定性 SUPERSEDES 硬更替。
  *
  * 规则（不可被模型自由发挥）：
- * 1. 候选必须与新 Claim 同 `scope_key`、同 `visibility`、同 `subject_key` 且活跃；
+ * 1. 候选必须与新 Claim 同 `scope_key`、同 `visibility`、同 `subject_key`、同时间性质且活跃；
  * 2. 剔除主体词、停用词与纯数字后，新旧锚点**交集非空**（`|新 ∩ 旧| >= 1`）即命中；
  *    真实更新必然引入新词，禁止使用子集判定；
  * 3. 显式 `targetAtomId` 表示调用方已完成判定，跳过锚点启发式；目标不存在或已失效时拒绝写入；
@@ -226,26 +227,28 @@ export function explicitSupersedeTarget(db: Database, input: SupersedeInput, id:
   return row;
 }
 
-function findSupersedeTarget(db: Database, input: SupersedeInput, anchors: readonly string[], now: number): AtomRow | undefined {
+function findSupersedeTarget(db: Database, input: SupersedeInput, anchors: readonly string[], now: number, temporal: ClaimTime): AtomRow | undefined {
   const subjects = subjectTokens(input.subjectKey);
   const wanted = meaningfulAnchors(anchors, input.subjectKey);
   if (wanted.length === 0) return undefined;
   const wantedSet = new Set(wanted);
   const rows = db
     .prepare(
-      `SELECT seq, id, anchors FROM atoms
+      `SELECT id, anchors, content, meta FROM atoms
        WHERE kind = 'claim' AND is_active = 1
          AND (expires_at IS NULL OR expires_at > ?) AND expires_at IS ?
          AND scope_key = ? AND visibility = ? AND subject_key = ? AND persona_id IS ?
        ORDER BY seq DESC`,
     )
-    .all(now, input.expiresAt ?? null, input.scopeKey, input.visibility, input.subjectKey, input.personaId ?? null) as Array<{ seq: number; id: string; anchors: string }>;
+    .all(now, input.expiresAt ?? null, input.scopeKey, input.visibility, input.subjectKey, input.personaId ?? null) as Array<Pick<AtomRow, 'id' | 'anchors' | 'content' | 'meta'>>;
   for (const row of rows) {
     if (!row.anchors) continue;
     for (const raw of row.anchors.split(/\s+/)) {
       const token = normalizeToken(raw);
       if (!token || /^\d+$/.test(token) || ANCHOR_STOPWORDS.has(token) || subjects.has(token)) continue;
-      if (wantedSet.has(token)) return getAtomRow(db, row.id);
+      if (!wantedSet.has(token)) continue;
+      if (classifyTemporalClaim(row.content, memoryMeta(row.meta)).temporal === temporal) return getAtomRow(db, row.id);
+      break;
     }
   }
   return undefined;
@@ -331,11 +334,18 @@ export function applySupersede(db: Database, rawInput: SupersedeInput, options: 
       }
     }
     const explicitIds = input.targetAtomIds ?? (input.targetAtomId === undefined ? undefined : [input.targetAtomId]);
+    const temporal = classifyTemporalClaim(input.content, input.meta ?? {}).temporal;
     const targets = explicitIds
       ? explicitIds.map((id) => explicitSupersedeTarget(db, input, id, createdAt, options.allowCrossSubject))
-      : options.match === 'explicit' ? [] : [findSupersedeTarget(db, input, anchors, createdAt)].filter((target) => target !== undefined);
+      : options.match === 'explicit' ? [] : [findSupersedeTarget(db, input, anchors, createdAt, temporal)].filter((target) => target !== undefined);
     for (const target of targets) {
       if (target.subject_key) assertMemberWrite(db, input.scopeKey, target.subject_key, input.personaId);
+      // Managed member fields are versioned slots, not event claims. Both keys
+      // are checked by assertMemberWrite above, not by caller-controlled meta.
+      const memberEdit = !input.personaId && target.subject_key === input.subjectKey && reservedMemberKey(input.subjectKey);
+      if (!memberEdit && classifyTemporalClaim(target.content, memoryMeta(target.meta)).temporal !== temporal) {
+        throw new Error('更替目标与新记录的时间性质不同，请分开录入现状、计划和过去的情况');
+      }
     }
     if (sourceTrustRank(input.meta?.sourceTrust) <= 2 && targets.some((target) => persistedClaimTrustRank(memoryMeta(target.meta)) >= 3)) {
       throw new Error('Higher-trust claim requires memory review');

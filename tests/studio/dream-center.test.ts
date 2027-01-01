@@ -175,6 +175,20 @@ describe('Dream scheduler and scoped Studio control', () => {
     expect(report().history[0]?.stages[0]).toMatchObject({ deferred: 1, status: 'partial' });
   });
 
+  it('does not count inactive, future or mismatched trust sources as corroboration', () => {
+    const { db, cognitive, get } = setup();
+    const say = (id: string, meta: Record<string, unknown> = origin, createdAt = old) =>
+      cognitive.appendUtterance({ ...group, id, authorId: '42', content: `依据 ${id}`, meta, createdAt }).id;
+    const sourceAtomIds = [say('valid'), say('archived'), say('tool', { ...origin, sourceTrust: 'external_tool' }),
+      say('wrong', { ...origin, sourceTrust: 'inbound_private' }), say('future', origin, now + 1000)];
+    cognitive.appendClaim({ ...group, content: '只有一条可信原话', subjectKey: 'user:42:likes', sourceAtomIds,
+      meta: { sourceTrust: 'inbound_group', confidence: 0.9 } });
+    db.prepare('UPDATE atoms SET is_active=0 WHERE id=?').run('archived');
+    expect(get({ scopeKey })).toMatchObject({ status: 200, body: { local: { insights: [] } } });
+    vi.setSystemTime(now + 1000);
+    expect(get({ scopeKey }).body).toMatchObject({ local: { insights: [{ sources: 2 }] } });
+  });
+
   it('reflects only repeated evidence from eligible speakers in this shared partition, without mutating data', () => {
     const { db, cognitive, get } = setup();
     const create = (kind: string, person?: string) => {

@@ -6,6 +6,7 @@ import { normalizeProactiveConfig, type ActorScheduler, type DeliveryReceipt, ty
 import { createEffectDispatcher } from '../../src/engine/effects.ts';
 import { careInspectors, careText } from '../../src/engine/proactive/care.ts';
 import { createProactiveFeedback } from '../../src/engine/proactive/feedback.ts';
+import { evaluateProactiveHardGates } from '../../src/engine/proactive/policy.ts';
 import { createProactiveScheduler, type ProactiveSchedulerOptions } from '../../src/engine/proactive/scheduler.ts';
 import { readCare, saveCare, validCarePolicy } from '../../src/ledger/care.ts';
 import { readConnectionBook, saveConnectionBook } from '../../src/ledger/connection.ts';
@@ -84,6 +85,102 @@ describe('一次性私聊陪伴', () => {
     expect(deliver).toHaveBeenCalledOnce();
     expect(readConnectionBook(db, scopeKey).items[0]?.care?.status).toBe('unknown');
     expect(scheduler.inspectCare(scopeKey, at)).toMatchObject({ pending: 0, today: 1, recent: [] });
+  });
+
+  it('平台明确拒绝后，同一预约可以重试，投递键固定、轨迹与反馈按尝试独立', async () => {
+    const { db, scheduler, deliver, schedule, feedback } = setup();
+    const { id } = schedule(); saveCare(db, scopeKey, 0, policy);
+    deliver.mockResolvedValueOnce({ ok: false, error: 'not sent', scopeKey, adapterId: 'onebot',
+      endpoint: 'onebot:private:1024', degraded: [], latencyMs: 1 });
+    await scheduler.tick();
+    expect(db.prepare('SELECT count(*) FROM effect_outbox').pluck().get()).toBe(0);
+    await scheduler.tick(); await scheduler.tick();
+    const rows = db.prepare<[], { id: string; outcome: string }>(
+      "SELECT impulse_id AS id, outcome FROM turn_traces WHERE route='pulse' ORDER BY rowid").all();
+    expect(rows.map(row => row.outcome)).toEqual(['failed', 'committed']);
+    expect(rows[0]!.id).not.toBe(rows[1]!.id);
+    expect(feedback.list()).toMatchObject([{ impulseId: rows[1]!.id }]);
+    expect(db.prepare('SELECT idempotency_key FROM effect_outbox').pluck().all()).toEqual([`care:${id}`]);
+    expect(deliver).toHaveBeenCalledTimes(2);
+  });
+
+  it('时钟回拨时仍按本轮时刻结算，不把已送达预约留在待处理状态', async () => {
+    const { db, scheduler, feedback, schedule } = setup({ now: () => at - 30_000 });
+    schedule(); saveCare(db, scopeKey, 0, policy);
+    await scheduler.tick(at);
+    expect(readConnectionBook(db, scopeKey).items[0]?.care?.status).toBe('sent');
+    expect(feedback.list()).toMatchObject([{ deliveredAt: at }]);
+  });
+
+  it('预约状态写入失败不吞掉送达反馈，已投递的 outbox 仍会阻止再次发送', async () => {
+    const { db, scheduler, schedule, deliver, feedback } = setup();
+    schedule(); saveCare(db, scopeKey, 0, policy);
+    db.exec(`CREATE TEMP TRIGGER fail_book BEFORE UPDATE ON ledger_meta WHEN NEW.key GLOB 'connection:*'
+      BEGIN SELECT RAISE(ABORT, 'book unavailable'); END`);
+    await scheduler.tick(); await scheduler.tick();
+    expect(readConnectionBook(db, scopeKey).items[0]?.care?.status).toBe('scheduled');
+    expect(deliver).toHaveBeenCalledOnce(); expect(feedback.list()).toHaveLength(1);
+    expect(scheduler.inspectCare(scopeKey, at).pending).toBe(0);
+    expect(db.prepare("SELECT outcome FROM turn_traces WHERE route='pulse'").pluck().all()).toEqual(['committed']);
+  });
+
+  it('Actor 已收尾后才收到的成功回执仍会结案和记反馈', async () => {
+    const { db, scheduler, schedule, deliver, feedback, options } = setup();
+    schedule(); saveCare(db, scopeKey, 0, policy);
+    let settle!: (receipt: DeliveryReceipt) => void;
+    let finish!: Promise<void>;
+    deliver.mockImplementationOnce(() => new Promise(resolve => { settle = resolve; }));
+    options.actor.submit = async (job, run) => {
+      finish = Promise.resolve(run({ jobs: [job], signal: new AbortController().signal }));
+      return { ids: [job.id], status: 'aborted', startedAt: at, finishedAt: at };
+    };
+    await scheduler.tick();
+    settle({ ok: true, scopeKey, adapterId: 'onebot', endpoint: 'onebot:private:1024', degraded: [], latencyMs: 1 });
+    await finish;
+    expect(readConnectionBook(db, scopeKey).items[0]?.care?.status).toBe('sent');
+    expect(feedback.list()).toHaveLength(1);
+    expect(db.prepare("SELECT outcome FROM turn_traces WHERE route='pulse'").pluck().all()).toEqual(['committed']);
+  });
+
+  it.each([{ timezone: 'UTC+8' }, { quietHours: { start: '09:00', end: '12:00', timezone: 'Not/AZone' } }])(
+    '非法时区阻止新写和主动投递，但已有策略可暂停及释放：%j', async override => {
+      const { db, scheduler, post, schedule, deliver } = setup();
+      const broken = { ...config, ...override };
+      expect(() => normalizeProactiveConfig(broken)).toThrow(/time zone/);
+      expect(() => createProactiveConfigStore(db).set(scopeKey, broken)).toThrow(/time zone/);
+      expect(evaluateProactiveHardGates(broken, { scopeKey, now: at, motive: 'follow_up' })).toMatchObject({ allow: false, rejectedBy: 'invalid_timezone' });
+      db.prepare('INSERT INTO proactive_config VALUES (?,?,?)').run(scopeKey, JSON.stringify(broken), at);
+      schedule(); saveCare(db, scopeKey, 0, policy);
+      expect(scheduler.inspectCare(scopeKey, at)).toMatchObject({ reason: 'invalid_timezone', timezone: null, today: null });
+      expect(post({ action: 'preview', policy })).toMatchObject({ status: 200, body: { reason: 'invalid_timezone' } });
+      await scheduler.tick(); expect(deliver).not.toHaveBeenCalled();
+      expect(post({ action: 'save', confirm: true, revision: 1, policy: { ...policy, enabled: false } }))
+        .toMatchObject({ status: 200, body: { revision: 2, managed: true, policy: { enabled: false } } });
+      expect(post({ action: 'save', confirm: true, revision: 2, policy }).status).toBe(400);
+      expect(post({ action: 'release', confirm: true, revision: 2 })).toMatchObject({ status: 200, body: { revision: 3, managed: false } });
+      expect(db.prepare('SELECT config_json FROM proactive_config').pluck().get()).toBe(JSON.stringify(broken));
+      await scheduler.tick(); expect(deliver).not.toHaveBeenCalled();
+    });
+
+  it('系统动态时区无效时也拒绝发送，不以 UTC 或本地时间计算配额', async () => {
+    const { db, scheduler, schedule, deliver } = setup({ config: { ...config, timezone: undefined }, getTimezone: () => '+08:00' });
+    schedule(); saveCare(db, scopeKey, 0, policy);
+    expect(scheduler.inspectCare(scopeKey, at)).toMatchObject({ reason: 'invalid_timezone', timezone: null, today: null });
+    await scheduler.tick(); expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it('损坏指令只阻止同一私聊关心，不让整个调度或管理接口崩溃', async () => {
+    const { db, scheduler, schedule, deliver, post } = setup();
+    schedule(); saveCare(db, scopeKey, 0, policy);
+    // Normally the expression index already rejects malformed JSON during insertion.
+    db.exec('DROP INDEX idx_atoms_directive_pending');
+    const malformed = { kind: 'directive', visibility: 'private', directiveJson: '{oops' } as const;
+    seedAtom(db, { id: 'other-broken', scopeKey: 'qq:private:9999', ...malformed });
+    expect(scheduler.inspectCare(scopeKey, at).reason).toBeNull();
+    seedAtom(db, { id: 'broken', scopeKey, ...malformed });
+    expect(scheduler.inspectCare(scopeKey, at)).toMatchObject({ reason: 'duplicate', skipped: 1 });
+    await scheduler.tick(); expect(deliver).not.toHaveBeenCalled();
+    expect(post({ action: 'release', revision: 1, confirm: true }).status).toBe(200);
   });
 
   it('已完成、已撤销、近况、跨账号、无效来源和过期事项都不得发送', async () => {

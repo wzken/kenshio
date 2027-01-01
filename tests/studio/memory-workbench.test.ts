@@ -30,6 +30,25 @@ describe('记忆工作台', () => {
       from: new Date(2025, 2, 9).getTime(), to: new Date(2025, 2, 10).getTime() });
     expect(pageOptions({ ...query, start: '2025-03-10' })).toBeNull();
     expect(pageOptions({ ...query, start: 'invalid' })).toBeNull();
+    expect(pageOptions({ ...initialQuery, start: '1969-01-01' })).toBeNull();
+    expect(pageOptions({ ...initialQuery, end: '1969-01-01' })).toBeNull();
+  });
+
+  it('浏览器没有提供时区时，概览发送合法的 UTC 而非空值', async () => {
+    const component = '../../web/src/views/cognitive/MemoryOverview.tsx';
+    const { fetchMemoryOverview } = await import(component);
+    const fmt = Intl.DateTimeFormat().resolvedOptions();
+    const timezone = vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions').mockReturnValue({ ...fmt, timeZone: '' });
+    const fetch = vi.fn().mockResolvedValue(Response.json({ scopeKey, days: 7,
+      counts: { claim: 0, entity: 0, directive: 0, utterance: 0 }, inactive: 0, open: 0, expiring: 0, accessed: 0,
+      edges: { evidence: 0, related: 0 }, latest: [], popular: [], upcoming: [], sources: [],
+      trend: Array.from({ length: 7 }, (_, i) => ({ date: `2026-01-0${i + 1}`, claim: 0, utterance: 0 })),
+    }));
+    vi.stubGlobal('fetch', fetch);
+    try {
+      await fetchMemoryOverview(scopeKey, 7);
+      expect(new URL(fetch.mock.calls[0]![0], 'https://test.invalid').searchParams.get('timezone')).toBe('UTC');
+    } finally { timezone.mockRestore(); vi.unstubAllGlobals(); }
   });
 
   it('切换分类重置页码并清除仅事实可用的条件，翻页保留搜索、状态和排序', () => {

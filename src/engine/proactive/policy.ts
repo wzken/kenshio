@@ -6,6 +6,7 @@ import type {
   ProactivePolicyDecision,
   ProactiveQuietHours,
 } from '../../contracts.ts';
+import { proactiveClockFormatter, validProactiveTimezone } from './validation.ts';
 
 const MINUTE = 60_000;
 
@@ -33,34 +34,15 @@ function round3(value: number): number {
   return Math.round(value * 1000) / 1000;
 }
 
-const clockFormatterCache = new Map<string, Intl.DateTimeFormat>();
-function getClockFormatter(timezone: string): Intl.DateTimeFormat {
-  let fmt = clockFormatterCache.get(timezone);
-  if (!fmt) {
-    fmt = new Intl.DateTimeFormat('en-GB', {
-      timeZone: timezone,
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
-    if (clockFormatterCache.size >= 64) {
-      const oldest = clockFormatterCache.keys().next().value;
-      if (oldest !== undefined) clockFormatterCache.delete(oldest);
-    }
-    clockFormatterCache.set(timezone, fmt);
-  }
-  return fmt;
-}
-
-function localMinutes(now: number, timezone: string): number {
+function localMinutes(now: number, timezone: string): number | undefined {
   try {
-    const parts = getClockFormatter(timezone).formatToParts(new Date(now));
+    const parts = proactiveClockFormatter(timezone)?.formatToParts(new Date(now));
+    if (!parts) return;
     const hour = Number(parts.find((part) => part.type === 'hour')?.value ?? '0') % 24;
     const minute = Number(parts.find((part) => part.type === 'minute')?.value ?? '0');
     return hour * 60 + minute;
   } catch {
-    const date = new Date(now);
-    return date.getUTCHours() * 60 + date.getUTCMinutes();
+    return undefined;
   }
 }
 
@@ -80,7 +62,7 @@ function inQuietHours(config: ProactiveConfig, now: number): boolean {
   const minutes = localMinutes(now, resolveProactiveTimeZone(quiet, config));
   const start = parseClock(quiet.start);
   const end = parseClock(quiet.end);
-  if (start === undefined || end === undefined) return true;
+  if (minutes === undefined || start === undefined || end === undefined) return true;
   if (start === end) return true;
   return start < end ? minutes >= start && minutes < end : minutes >= start || minutes < end;
 }
@@ -116,6 +98,8 @@ export function evaluateProactiveHardGates(
   if (!config.enabled) return reject('disabled');
   if (config.allowedScopes.length === 0) return reject('whitelist_empty');
   if (!config.allowedScopes.includes(context.scopeKey)) return reject('scope_not_allowed');
+  if ((config.timezone !== undefined && !validProactiveTimezone(config.timezone))
+    || (config.quietHours?.timezone !== undefined && !validProactiveTimezone(config.quietHours.timezone))) return reject('invalid_timezone');
   if (context.rhythmRejectedBy) return reject(context.rhythmRejectedBy);
   if (inQuietHours(config, context.now)) return reject('quiet_hours');
   if (config.suppressedUntil !== undefined && config.suppressedUntil > context.now) {

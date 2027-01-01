@@ -1,7 +1,13 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import nodePath from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { estimateTextTokens } from '../../src/engine/token-estimate.ts';
+import { createKernel } from '../../src/kernel.ts';
+import { ensureVectorIndex } from '../../src/ledger/indexes.ts';
 import { createRecallService, inspectScopedRecall } from '../../src/ledger/recall.ts';
 import { updateRecallPolicy } from '../../src/ledger/recall-policy.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
@@ -106,13 +112,80 @@ it('only embeds the question with explicit consent, uses one vector for A/B, and
   insertVector(db, 'vec_atoms_hot', match.seq, [1, 0, 0, 0]);
   const response = await ask({ useEmbedding: true, compare: { limit: 4, charBudget: 6, excludedAtomIds: [] } });
   expect(response.status).toBe(200);
-  expect(embedQuery.mock.calls).toEqual([['望远镜']]);
+  expect(embedQuery).toHaveBeenCalledExactlyOnceWith('望远镜', expect.any(AbortSignal));
   expect(response.body).toMatchObject({ embeddingAvailable: true, baseline: { hits: [{ atomId: 'vector', paths: ['hot'] }] },
     comparison: { debug: { truncated: true, chars: 6 }, hits: [{ outcome: 'clipped' }] } });
   embedQuery.mockRejectedValueOnce(new Error('secret internal error'));
   const fallback = await ask({ useEmbedding: true });
   expect(fallback.body).toMatchObject({ embeddingAvailable: false, baseline: { hits: [] } });
   expect(JSON.stringify(fallback)).not.toContain('secret');
+});
+
+it('does not start an aborted query or run local fallback after cancellation even if a provider ignores it', async () => {
+  const { options, add } = setup();
+  add('lens', '望远镜在窗边');
+  const pending = Promise.withResolvers<Float32Array>();
+  const embedQuery = vi.fn(() => pending.promise);
+  const run = (signal: AbortSignal) => recallLab({ ...options, embedQuery }, { method: 'POST', path, signal,
+    body: { scopeKey, text: '望远镜', useEmbedding: true } });
+  expect((await run(AbortSignal.abort())).status).toBe(409);
+  expect(embedQuery).not.toHaveBeenCalled();
+  const controller = new AbortController();
+  const result = run(controller.signal);
+  expect(embedQuery).toHaveBeenCalledExactlyOnceWith('望远镜', controller.signal);
+  controller.abort(new Error('private reason'));
+  const reply = await result;
+  expect(reply.status).toBe(409);
+  expect(JSON.stringify(reply)).not.toMatch(/望远镜|private reason|baseline/);
+  pending.resolve(await vector());
+});
+
+it('cancels a running provider query on a real Studio HTTP disconnect, not a completed POST body', async () => {
+  const temp = fs.realpathSync(os.tmpdir());
+  const rootDir = fs.mkdtempSync(nodePath.join(temp, 'kenshio-recall-http-'));
+  const password = randomUUID();
+  const listening = Promise.withResolvers<number>();
+  vi.stubEnv('KENSHIO_WEBUI_HOST', '127.0.0.1');
+  try {
+    const ctx = await createKernel({ rootDir, safeMode: true, registerSignalHandlers: false,
+      webuiPort: 0, webuiPassword: password, onWebuiListening: listening.resolve });
+    try {
+      const base = `http://127.0.0.1:${await listening.promise}`;
+      const login = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }) });
+      expect(login.status).toBe(200);
+      const { token } = await login.json() as { token: string };
+      const profile = { id: 'test', modality: 'text', dim: 4, hotDim: 4, coldDim: 4, coldType: 'float',
+        mrl: false, queryPrefix: '', docPrefix: '', maxTokens: 512 } as const;
+      expect(ensureVectorIndex({ db: ctx.storage.db, dimension: 4, rebuild: true }).available).toBe(true);
+      vi.spyOn(ctx.llm, 'embedProfile').mockReturnValue(profile);
+      const started = Promise.withResolvers<AbortSignal>();
+      const provider = vi.spyOn(ctx.llm, 'embed').mockResolvedValue({ vectors: [await vector()], profile })
+        .mockImplementationOnce(({ signal }) => new Promise((_, reject) => {
+          started.resolve(signal!);
+          signal!.addEventListener('abort', () => reject(signal!.reason), { once: true });
+        }));
+      const post = (signal?: AbortSignal) => fetch(base + path, { method: 'POST', signal,
+        headers: { 'X-Kenshio-Token': token, 'Content-Type': 'application/json', Origin: base },
+        body: JSON.stringify({ scopeKey, text: '望远镜', useEmbedding: true }) });
+      const client = new AbortController();
+      const inFlight = post(client.signal);
+      const upstream = await started.promise;
+      expect(upstream.aborted).toBe(false);
+      client.abort();
+      await expect(inFlight).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.waitFor(() => expect(upstream.reason).toMatchObject({ name: 'AbortError' }));
+      const normal = await post();
+      expect(normal.status).toBe(200);
+      expect(await normal.json()).toMatchObject({ embeddingAvailable: true });
+      expect(provider).toHaveBeenCalledTimes(2);
+    } finally { await ctx.root.fiber.dispose(); }
+  } finally {
+    vi.unstubAllEnvs();
+    expect(fs.realpathSync(rootDir)).toBe(rootDir);
+    expect(nodePath.dirname(rootDir)).toBe(temp);
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
 });
 
 it('uses the current policy only for the baseline and distinguishes budget, rank, and corrections', async () => {

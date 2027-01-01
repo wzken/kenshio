@@ -30,6 +30,7 @@ import { persistedClaimTrustRank } from './source-trust.ts';
 import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
 import { journalCoreChange } from './portrait-journal.ts';
 import { assertMemberWrite } from './member-portrait.ts';
+import { classifyTemporalClaim } from './temporal-claim.ts';
 
 type Row = Record<string, unknown>;
 
@@ -376,7 +377,7 @@ export function createCognitiveLedger(db: Database, mode: LearningPolicy = () =>
           subjectKey: target.subjectKey,
           anchors: target.anchors,
           targetAtomId: target.id,
-          meta: { sourceTrust: 'admin_explicit' },
+          meta: { sourceTrust: 'admin_explicit', temporal: classifyTemporalClaim(target.content, target.meta).temporal },
           ...(target.expiresAt !== undefined ? { expiresAt: target.expiresAt } : {}),
           evidence: input.reason ?? 'manual forget',
           ...(input.now !== undefined ? { createdAt: input.now } : {}),

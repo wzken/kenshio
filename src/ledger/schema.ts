@@ -606,6 +606,16 @@ export function getLedgerMeta(db: Database, key: string): string | undefined {
   return row?.value;
 }
 
+/** Only an absent cursor starts at zero. Never turn an unreadable position into a reset. */
+export function readLedgerCursor(db: Database, key: string): number {
+  const raw = getLedgerMeta(db, key);
+  if (raw === undefined) return 0;
+  if (typeof raw !== 'string' || !/^(?:0|[1-9]\d{0,15})$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+    throw new Error('Invalid ledger cursor');
+  }
+  return Number(raw);
+}
+
 /** 写入账本元数据（供 indexes.ts 的幂等重建标记使用）。 */
 export function setLedgerMetaValue(
   db: Database,

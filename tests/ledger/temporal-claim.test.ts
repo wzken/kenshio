@@ -44,6 +44,7 @@ describe('Temporal grounding and origin', () => {
     expect(classifyTemporalClaim('下个月准备去上海工作', trust)).toEqual({ temporal: 'plan', basis: 'confirmed' });
     expect(classifyTemporalClaim('听说以前住在广州', trust)).toEqual({ temporal: 'past', basis: 'reported' });
     expect(classifyTemporalClaim('曾在南京工作，现在住在深圳', trust)).toEqual({ temporal: 'current', basis: 'confirmed' });
+    expect(classifyTemporalClaim('上周已经完成交接', trust).temporal).toBe('past');
     expect(classifyTemporalClaim('工作地点深圳', {})).toEqual({ temporal: 'current', basis: 'unknown' });
     expect(classifyTemporalClaim('用户计划明年去上海工作', { ...trust, temporal: 'current' }).temporal).toBe('plan');
     expect(isStableProfileClaim('喜欢黑咖啡', trust)).toBe(true);
@@ -62,6 +63,53 @@ describe('Temporal grounding and origin', () => {
     expect(evidencePeriod('计划在3月出差', at, 'Asia/Shanghai')).toBeUndefined();
     expect(evidencePeriod('1月和2月都要出差', at, 'Asia/Shanghai')).toBeUndefined();
     expect(evidencePeriod('无日期的计划', at, 'Asia/Shanghai')).toBeUndefined();
+  });
+
+  it('preserves a whole week as one evidence interval while leaving multiple dates ambiguous', async () => {
+    const { ledger, say, llm, options } = setup();
+    const lines = ['上周在广州参加展会', '下周到苏州参加展会', '3天前在杭州参展，下周去上海'];
+    llm.controller.reply = JSON.stringify({ claims: lines.map((content, i) => ({
+      ref: `new:${i + 1}`, category: 'project_fact', subjectKey: `trip-${i}`, content,
+      sourceSeqs: [say(content).seq], confidence: 1,
+    })) });
+    expect(await createDistiller(options).distill(scopeKey)).toMatchObject({ ok: true, claims: 3 });
+    const claims = ledger.recentAtoms(scopeKey, { kinds: ['claim'] });
+    const trip = (i: number) => claims.find(item => item.subjectKey === `trip-${i}`)!;
+    expect(trip(0).meta).toMatchObject({ temporal: 'past', validFrom: Date.parse('2026-12-20T16:00:00Z'),
+      validUntil: Date.parse('2026-12-27T15:59:59.999Z') });
+    expect(trip(1).meta).toMatchObject({ temporal: 'plan', validFrom: Date.parse('2027-01-03T16:00:00Z'),
+      validUntil: Date.parse('2027-01-10T15:59:59.999Z') });
+    expect(trip(1).content).toContain('2027-01-04至2027-01-10');
+    expect(trip(2).meta.validFrom).toBeUndefined();
+    expect(trip(2).meta.validUntil).toBeUndefined();
+  });
+
+  it('does not turn a current address into a past fact just because the move happened yesterday', async () => {
+    const { ledger, say, llm, options, db } = setup();
+    const old = ledger.appendClaim({ ...partition, content: '我住在广州', subjectKey: 'home', meta: trust });
+    const moved = say('我昨天从广州搬到深圳了，现在住在深圳');
+    llm.controller.reply = JSON.stringify({ claims: [{ ref: 'new:1', category: 'identity', subjectKey: 'home',
+      content: '我住在深圳', sourceSeqs: [moved.seq], confidence: 1, temporal: 'current' }],
+      supersedes: [{ srcRef: 'new:1', targetAtomId: old.id }] });
+    expect(await createDistiller(options).distill(scopeKey)).toMatchObject({ ok: true, claims: 1, supersedes: 1 });
+    expect(ledger.getAtom(old.id)?.isActive).toBe(false);
+    const updated = ledger.recentAtoms(scopeKey, { kinds: ['claim'] })[0]!;
+    expect(updated.meta.temporal).toBe('current');
+    expect(updated.meta.validUntil).toBeUndefined();
+    const answer = createRecallService(db).recall({ scopeKey, viewer: { ...caller, now: at }, text: '我现在住在哪里？',
+      automatic: { inboundAtomIds: [moved.id] } });
+    expect(answer.hits.map(hit => hit.atomId)).toContain(updated.id);
+  });
+
+  it('does not interpret a dated completion as a continuing state even if the model adds a present marker', async () => {
+    const { ledger, say, llm, options } = setup();
+    const finished = say('我昨天已经完成了项目交接');
+    llm.controller.reply = JSON.stringify({ claims: [{ ref: 'new:1', category: 'project_fact', subjectKey: 'handover',
+      content: '现在负责项目交接', sourceSeqs: [finished.seq], confidence: 1, temporal: 'current' }] });
+    expect(await createDistiller(options).distill(scopeKey)).toMatchObject({ ok: true, claims: 1 });
+    expect(ledger.recentAtoms(scopeKey, { kinds: ['claim'] })[0]?.meta).toMatchObject({
+      temporal: 'past', validUntil: Date.parse('2026-12-30T15:59:59.999Z'),
+    });
   });
 
   it('does not let a model turn a plan into a current replacement, including after the planned month passes', async () => {
@@ -112,6 +160,43 @@ describe('Temporal grounding and origin', () => {
     }
     const result = createRecallService(db).recall({ scopeKey, viewer: caller, text: '现在工作地点', automatic: { inboundAtomIds: [] }, candidateLimit: 1 });
     expect(result.hits.map(item => item.atomId)).toEqual([active.id]);
+  });
+
+  it('selects the newest matching temporal lane and appends if no matching lane exists', () => {
+    const { ledger } = setup();
+    const base = { ...partition, subjectKey: 'home', anchors: ['住址'] };
+    const current = ledger.appendClaim({ ...base, content: '我住在广州' });
+    const plan = ledger.supersede({ ...base, content: '下周准备搬去上海' });
+    const past = ledger.supersede({ ...base, content: '我住在厦门', meta: { temporal: 'past' } });
+    expect(plan.edges).toHaveLength(0);
+    expect(past.edges).toHaveLength(0);
+    const next = ledger.supersede({ ...base, content: '现在住在深圳' });
+    expect(next.superseded.map(row => row.id)).toEqual([current.id]);
+    expect(ledger.getAtom(plan.claim.id)?.isActive).toBe(true);
+    expect(ledger.getAtom(past.claim.id)?.isActive).toBe(true);
+    expect(ledger.rollbackSupersede(next.edges[0]!.seq).restored).toBe(true);
+    expect(ledger.getAtom(current.id)?.isActive).toBe(true);
+  });
+
+  it('rejects mixed explicit targets atomically, but supports same-lane edits, forgetting and rollback', () => {
+    const { ledger } = setup();
+    const base = { ...partition, subjectKey: 'trip', meta: admin };
+    const plan = ledger.appendClaim({ ...base, content: '下周要去北京' });
+    const current = ledger.appendClaim({ ...base, content: '正在深圳' });
+    expect(() => ledger.supersede({ ...base, content: '明天去苏州', targetAtomIds: [plan.id, current.id] })).toThrow(/时间性质/);
+    expect(() => ledger.supersede({ ...base, content: '明天去上海', targetAtomId: current.id,
+      meta: { ...admin, forgotten: true, portrait: true, temporal: 'current' } })).toThrow(/时间性质/);
+    expect(ledger.recentAtoms(scopeKey, { kinds: ['claim'] })).toHaveLength(2);
+    expect(ledger.getAtom(current.id)?.isActive).toBe(true);
+    const replacement = ledger.supersede({ ...base, content: '明天去苏州', targetAtomId: plan.id });
+    expect(replacement.superseded[0]?.id).toBe(plan.id);
+    for (const claim of [replacement.claim, ledger.appendClaim({ ...base, content: '上周去了厦门' })]) {
+      const tombstone = ledger.forgetClaim({ scopeKey, atomId: claim.id });
+      expect(tombstone.claim).toMatchObject({ isActive: false, meta: { forgotten: true } });
+      expect(ledger.getAtom(claim.id)?.isActive).toBe(false);
+      expect(ledger.rollbackSupersede(tombstone.edges[0]!.seq).restored).toBe(true);
+      expect(ledger.getAtom(claim.id)?.isActive).toBe(true);
+    }
   });
 
   it('prevents offline adjudication, implicit weak updates and reserved-key writes from mixing temporal lanes', async () => {

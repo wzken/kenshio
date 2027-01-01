@@ -11,6 +11,9 @@ export const retentionMode = (mode: unknown): mode is RetentionMode => mode === 
 export const dayMs = 86_400_000;
 const prefix = 'claim-retention:1:';
 const meta = "(CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END)";
+export const protectedRetentionSql = `json_extract(${meta},'$.sourceTrust') IN ('admin_explicit','inbound_group','inbound_private')
+  OR json_extract(${meta},'$.openLoop.status')='open'
+  OR (json_type(${meta},'$.sourceTrust') IS NULL AND json_type(${meta},'$.manual')='true' AND json_extract(${meta},'$.source')='studio')`;
 
 export interface RetentionRow {
   id: string;
@@ -95,7 +98,7 @@ export function setRetentionPreference(db: Database, scopeKey: ScopeKey, row: Re
   setLedgerMetaValue(db, `${prefix}${row.seq}`, next, now);
 }
 
-type Lookup = { privacy: PrivacyWall; statement?: Statement<unknown[], RetentionRow>; sql?: string };
+type Lookup = { privacy: PrivacyWall; statements: Map<string, Statement<unknown[], RetentionRow>> };
 const lookups = new WeakMap<Database, Lookup>();
 
 /** Bounded to the existing candidate set. A single indexed rowid probe per candidate,
@@ -106,18 +109,21 @@ export function retentionFactors(db: Database, scopeKey: ScopeKey, atoms: readon
   if (!atoms.length || !scope || scope.network === 'persona' || !Number.isSafeInteger(now)) return factors;
   let lookup = lookups.get(db);
   if (!lookup) {
-    lookup = { privacy: createPrivacyWall(db) };
+    lookup = { privacy: createPrivacyWall(db), statements: new Map() };
     lookups.set(db, lookup);
   }
   const clause = retentionClause(lookup.privacy, scopeKey, now);
-  if (!lookup.statement || lookup.sql !== clause.sql) {
-    lookup.statement = db.prepare<unknown[], RetentionRow>(`SELECT ${retentionColumns}
+  // The exact-scope viewer has no uid, so the only shapes are group and private.
+  // Keep the SQL, not the previous viewer's parameters, across calls.
+  let statement = lookup.statements.get(clause.sql);
+  if (!statement) {
+    statement = db.prepare<unknown[], RetentionRow>(`SELECT ${retentionColumns}
       FROM json_each(?) candidate CROSS JOIN atoms a ON a.seq=candidate.value
       ${preferenceJoin} WHERE ${clause.sql}`);
-    lookup.sql = clause.sql;
+    lookup.statements.set(clause.sql, statement);
   }
   const bySeq = new Map(atoms.map(atom => [atom.seq, atom.id]));
-  const rows = lookup.statement.all(JSON.stringify([...bySeq.keys()]), ...clause.params);
+  const rows = statement.all(JSON.stringify([...bySeq.keys()]), ...clause.params);
   for (const row of rows) {
     if (bySeq.get(row.seq) === row.id) factors.set(row.id, retentionScore(scopeKey, row, now).factor);
   }

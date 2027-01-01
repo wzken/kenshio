@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { ScopeKey } from '../contracts.ts';
 import { parseScopeKey } from '../ledger/privacy.ts';
 import {
-  dayMs, preferenceJoin, retentionClause, retentionColumns, retentionMode, retentionScore, setRetentionPreference,
+  dayMs, preferenceJoin, protectedRetentionSql, retentionClause, retentionColumns, retentionMode, retentionScore, setRetentionPreference,
   type RetentionRow,
 } from '../ledger/retention.ts';
 import { error } from './routes.ts';
@@ -42,9 +42,7 @@ function list(options: CognitiveApiOptions, scopeKey: ScopeKey, query: NonNullab
       all: '1', idle: 'MAX(a.created_at, COALESCE(a.last_access_at, a.created_at)) <= ?',
       expiring: 'a.expires_at IS NOT NULL AND a.expires_at <= ?',
       manual: "json_extract(p.value, '$.mode') IN ('boost', 'lower')",
-      protected: `json_extract(a.meta,'$.sourceTrust') IN ('admin_explicit','inbound_group','inbound_private')
-        OR json_extract(a.meta,'$.openLoop.status')='open'
-        OR (json_type(a.meta,'$.sourceTrust') IS NULL AND json_type(a.meta,'$.manual')='true' AND json_extract(a.meta,'$.source')='studio')`,
+      protected: protectedRetentionSql,
     };
     const idleBefore = now - 14 * dayMs;
     const expiryBy = now + 7 * dayMs;

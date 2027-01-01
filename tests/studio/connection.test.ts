@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { connectionContext, connectionFollowupDone, connectionFollowups, connectionTopic, explicitState, readConnectionBook } from '../../src/ledger/connection.ts';
+import { connectionCareKey, connectionContext, connectionFollowupDone, connectionFollowups, connectionTopic,
+  explicitState, readConnectionBook, saveConnectionBook } from '../../src/ledger/connection.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
 import { setLedgerMetaValue } from '../../src/ledger/schema.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
@@ -190,6 +191,137 @@ describe('Scoped relationships, shared experiences and temporary signals', () =>
     expect(connectionContext(db, scopeKey, now + HOUR)).toBe('');
   });
 
+  it.each(['readonly', 'off', 'archived', 'review'] as const)('honors %s withdrawals without learning from or displaying them', mode => {
+    const { db, speak, get, save, change } = fixture();
+    speak('activity', '明天去考试');
+    speak('feeling', '我今天有点累。');
+    const allowed = save(save(get(), 'state', 'feeling', { hours: 72 }), 'allow', 'feeling');
+    const linked = save(save(allowed, 'bookmark', 'activity'), 'allow', 'activity');
+    save(linked, 'schedule', 'activity', { dueAt: now + HOUR });
+    expect(connectionContext(db, scopeKey, now)).toMatch(/考试[\s\S]*疲惫/);
+    expect(connectionFollowups(db, scopeKey, now)).toHaveLength(1);
+    const hidden = (id: string, content: string) => {
+      if (mode === 'readonly' || mode === 'off') {
+        const row = createCognitiveLedger(db, () => mode).appendUtterance({ id, content, scopeKey,
+          authorId: '1024', visibility: 'private', meta: { origin: 'inbound' } });
+        expect(row.meta.sessionOnly).toBe(true);
+      } else speak(id, content);
+      if (mode === 'archived') db.prepare('UPDATE atoms SET is_active=0 WHERE id=?').run(id);
+      if (mode === 'review') enqueueMemoryReview(db, { kind: 'trust_conflict', scopeKey, visibility: 'private', dedupeKey: id,
+        payload: { proposedSourceIds: [id] } });
+    };
+    hidden('recovered', '已经好多了。');
+    expect(connectionContext(db, scopeKey, now)).not.toContain('疲惫');
+    expect(connectionFollowups(db, scopeKey, now)).toHaveLength(1);
+    hidden('withdrawal', '别再提醒我了，隐藏原话');
+    const before = db.serialize();
+    const view = get();
+    expect(view.total).toBe(2);
+    expect(JSON.stringify(view)).not.toMatch(/已经好多了|隐藏原话|recovered|withdrawal/);
+    expect(connectionFollowups(db, scopeKey, now + HOUR)).toEqual([]);
+    expect(connectionContext(db, scopeKey, now)).toBe('');
+    expect(db.serialize().equals(before)).toBe(true);
+    expect(change(view, 'allow', 'activity').status).toBe(403);
+    expect(change(view, 'schedule', 'activity', { dueAt: now + HOUR }).status).toBe(403);
+    expect(change(view, 'bookmark', 'withdrawal').status).toBe(404);
+  });
+
+  it('uses only later inbound private utterances by the same speaker and counts hidden messages toward the safety bound', () => {
+    const { db, speak, get, save } = fixture();
+    speak('early', '勿扰');
+    speak('event', '明天去考试');
+    const item = save(save(get(), 'bookmark', 'event'), 'allow', 'event');
+    save(item, 'schedule', 'event', { dueAt: now + HOUR });
+    const other: Partial<SeedAtomInput>[] = [{ scopeKey: 'qq-alt:private:1024' }, { scopeKey: 'qq:private:999' },
+      { visibility: 'public' }, { personaId: 'other' }, { authorId: '10245' }, { createdAt: now + 24 * HOUR },
+      { meta: { origin: 'synthetic' } }, { kind: 'claim', subjectKey: 'event' }];
+    other.forEach((extra, i) => speak(`other-${i}`, '勿扰', extra));
+    for (let i = 1; i <= 100; i++) speak(`hidden-${i}`, '无关', { meta: { origin: 'inbound', sessionOnly: true } });
+    expect(connectionContext(db, scopeKey, now)).toContain('考试');
+    expect(connectionFollowups(db, scopeKey, now)).toHaveLength(1);
+    speak('over', '无关', { meta: { origin: 'inbound', sessionOnly: true } });
+    expect(connectionContext(db, scopeKey, now)).toBe('');
+    expect(connectionFollowups(db, scopeKey, now)).toEqual([]);
+  });
+
+  it('revokes a stale pointer without returning its text and never acts on another selected speaker', () => {
+    const { db, speak, get, save, change } = fixture();
+    speak('event', '明天去面试');
+    const item = save(save(get(), 'bookmark', 'event'), 'allow', 'event');
+    const scheduled = save(item, 'schedule', 'event', { dueAt: now + HOUR });
+    db.prepare('UPDATE atoms SET is_active=0 WHERE id=?').run('event');
+    const denied = save(scheduled, 'deny', 'event');
+    expect(JSON.stringify(denied)).not.toMatch(/面试|event/);
+    const cancelled = save(denied, 'cancel', 'event');
+    expect(readConnectionBook(db, scopeKey).items[0]?.care?.status).toBe('cancelled');
+    save(cancelled, 'remove', 'event');
+    expect(readConnectionBook(db, scopeKey).items).toHaveLength(0);
+    const groupMember = { scopeKey: group, visibility: 'group_shared' as const };
+    speak('member1', '有效', groupMember);
+    speak('member2', '他人的发言', { ...groupMember, authorId: '456' });
+    save(get({ scopeKey: group }), 'bookmark', 'member2');
+    expect(change(get({ scopeKey: group, uid: '1024' }), 'remove', 'member2').status).toBe(404);
+    expect(get({ scopeKey: group }).saved[0]?.id).toBe('member2');
+  });
+
+  it('reclaims only inaccessible references at capacity even when a single member is selected', () => {
+    const { db, speak, get, save, change } = fixture();
+    const base = { scopeKey: group, visibility: 'group_shared' as const };
+    const book = readConnectionBook(db, group);
+    for (let i = 0; i < 100; i++) {
+      speak(`entry-${i}`, '发言', { ...base, authorId: '456' });
+      book.items.push({ sourceId: `entry-${i}`, savedAt: now, allow: false });
+    }
+    db.transaction(() => saveConnectionBook(db, book, now)).immediate();
+    speak('new', '我的发言', base);
+    const initial = get({ scopeKey: group, uid: '1024' });
+    expect(change(initial, 'bookmark', 'new').status).toBe(409);
+    db.prepare('UPDATE atoms SET is_active=0 WHERE id=?').run('entry-99');
+    save(initial, 'bookmark', 'new');
+    const all = get({ scopeKey: group }).saved.map(row => row.id);
+    expect(all).toHaveLength(100);
+    expect(all).toContain('new');
+    expect(all).toContain('entry-0');
+    expect(all).not.toContain('entry-99');
+  });
+
+  it.each(['sent', 'unknown', 'sending', 'delivered', 'delivery_unknown'] as const)('blocks another send after removing and re-bookmarking a %s source', status => {
+    const { db, speak, get, save, change } = fixture();
+    speak('event', '我要去骑行');
+    const dueAt = now + HOUR;
+    save(save(get(), 'bookmark', 'event'), 'schedule', 'event', { dueAt });
+    const { id } = connectionFollowups(db, scopeKey, now)[0]!;
+    if (status === 'sent' || status === 'unknown') connectionFollowupDone(db, scopeKey, id, dueAt, status);
+    else db.prepare('INSERT INTO effect_outbox(scope_key,idempotency_key,status,created_at,updated_at) VALUES (?,?,?,?,?)')
+      .run(scopeKey, connectionCareKey(id), status, dueAt, dueAt);
+    const current = get();
+    expect(current.saved[0]?.careUsed).toBe(true);
+    expect(change(current, 'schedule', 'event', { dueAt }).status).toBe(403);
+    const removed = save(current, 'remove', 'event');
+    expect(removed.saved).toEqual([]);
+    const again = save(removed, 'bookmark', 'event');
+    expect(again.saved[0]?.careUsed).toBe(true);
+    expect(change(again, 'schedule', 'event', { dueAt }).status).toBe(403);
+    expect(connectionFollowups(db, scopeKey, dueAt)).toEqual([]);
+    speak('another', '我要去骑行');
+    save(save(again, 'bookmark', 'another'), 'schedule', 'another', { dueAt });
+    expect(connectionFollowups(db, scopeKey, dueAt)[0]?.sourceId).toBe('another');
+  });
+
+  it('retains a denial when a cancellation races the transport and its outbox claim later disappears', () => {
+    const { db, speak, get, save, change } = fixture();
+    speak('event', '我要去骑行');
+    const dueAt = now + HOUR;
+    const scheduled = save(save(get(), 'bookmark', 'event'), 'schedule', 'event', { dueAt });
+    const { id } = connectionFollowups(db, scopeKey, now)[0]!;
+    db.prepare('INSERT INTO effect_outbox(scope_key,idempotency_key,status,created_at,updated_at) VALUES (?,?,?,?,?)')
+      .run(scopeKey, connectionCareKey(id), 'sending', dueAt, dueAt);
+    const cancelled = save(scheduled, 'cancel', 'event');
+    db.prepare('DELETE FROM effect_outbox WHERE scope_key=? AND idempotency_key=?').run(scopeKey, connectionCareKey(id));
+    expect(change(cancelled, 'schedule', 'event', { dueAt }).status).toBe(403);
+    expect(get().saved[0]?.careUsed).toBe(true);
+  });
+
   it('rejects stale writes, bad data and disabled learning without resetting records', () => {
     const { db, speak, get, call, change, save } = fixture();
     speak('source', '明天去骑行');
@@ -204,7 +336,7 @@ describe('Scoped relationships, shared experiences and temporary signals', () =>
     }
     setLedgerMetaValue(db, `connection:1:${scopeKey}`, 'broken');
     expect(call({ method: 'POST', body }).status).toBe(500);
-    expect(connectionContext(db, scopeKey, now)).toBe('');
+    expect(() => connectionContext(db, scopeKey, now)).toThrow();
     expect(() => readConnectionBook(db, scopeKey)).toThrow();
   });
 });

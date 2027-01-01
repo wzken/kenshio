@@ -17,13 +17,14 @@ interface Props {
 interface Policy { enabled: boolean; start: string; end: string; dailyLimit: number; backoffHours: number }
 interface CareData {
   scopeKey: string; revision: number; managed: boolean; policy: Policy;
-  now: number; timezone: string; reason: string | null; today: number; streak: number;
+  now: number; timezone: string | null; reason: string | null; today: number | null; streak: number | null;
   recent: { at: number; status: string; repliedAt: number | null }[];
   waitUntil: number | null; proactive: boolean; allowed: boolean; followUp: boolean; judge: boolean;
-  quiet: { start: string; end: string } | null; skipped: number; pending: number;
+  quiet: { start: string; end: string } | null; skipped: number; pending: number | null;
   appointments: { topic: string; dueAt: number; expiresAt: number; message: string }[];
 }
 const reasons = new Map(Object.entries({
+  invalid_timezone: '主动策略时区无效，已停止联系。请核对会话及免打扰时区。',
   unavailable: '当前没有可写记忆或主动调度未启动', persona_disabled: '当前为独立人格或人格禁用主动互动',
   unmanaged: '尚未应用陪伴策略，原有主动策略保持不变', paused: '已暂停此私聊的自动搭话与关心',
   disabled: '此会话尚未开启主动回复', scope_not_allowed: '当前私聊不在主动白名单中',
@@ -41,12 +42,14 @@ const statuses = new Map(Object.entries({ sent: '等待回应', replied: '已回
 export function verifyCare(data: CareData, scopeKey: string) {
   if (!data || data.scopeKey !== scopeKey || !Number.isSafeInteger(data.revision) || data.revision < 0
     || typeof data.managed !== 'boolean' || typeof data.policy?.enabled !== 'boolean'
-    || !Array.isArray(data.appointments) || !Array.isArray(data.recent) || typeof data.timezone !== 'string'
+    || !Array.isArray(data.appointments) || !Array.isArray(data.recent)
+    || (data.reason === 'invalid_timezone' ? data.timezone !== null : typeof data.timezone !== 'string')
     || (data.reason !== null && typeof data.reason !== 'string')) throw new Error('陪伴数据或会话不匹配，请刷新');
   return data;
 }
 
-function time(at: number, timezone: string) {
+function time(at: number, timezone: string | null) {
+  if (!timezone) return '—';
   return new Date(at).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: timezone });
 }
 
@@ -122,15 +125,16 @@ function PrivateCare({ scopeKey, onProactive, onConnection, writable }: Props) {
     <div className="care-grid">
       <div>
         <div className="care-line"><h4>只在约定时问候</h4><Switch aria-label="启用主动陪伴" checked={draft.enabled}
-          disabled={busy || !writable || stale} onCheckedChange={enabled => change({ enabled })} /></div>
+          disabled={busy || !writable || stale || (!live.timezone && !live.policy.enabled)} onCheckedChange={enabled => change({ enabled })} /></div>
         <p>开启后，此私聊的自动搭话改为只跟进已授权的经历。暂停不会自动恢复闲聊；已有提醒和承诺仍按原策略处理。</p>
-        <fieldset disabled={!writable || busy || stale}>
+        <fieldset disabled={!writable || busy || stale || !live.timezone}>
           <label>允许联系 · 从<input type="time" value={draft.start} onChange={e => change({ start: e.target.value })} /></label>
           <label>到（不含）<input type="time" value={draft.end} onChange={e => change({ end: e.target.value })} /></label>
           <label>每日上限（1–3 次）<input type="number" min={1} max={3} value={draft.dailyLimit || ''} onChange={e => change({ dailyLimit: Number(e.target.value) })} /></label>
           <label>未回复间隔（1–72 小时）<input type="number" min={1} max={72} value={draft.backoffHours || ''} onChange={e => change({ backoffHours: Number(e.target.value) })} /></label>
         </fieldset>
-        <p>时区 {live.timezone}，可跨午夜。连续未回应时等待时间翻倍，最长 7 天。主动策略的免打扰时段与额度仍然有效。</p>
+        {live.timezone ? <p>时区 {live.timezone}，可跨午夜。连续未回应时等待时间翻倍，最长 7 天。主动策略的免打扰时段与额度仍然有效。</p>
+          : <p role="alert">时区无效，无法计算可联系时段和当日额度。仍可暂停或恢复原主动策略。</p>}
         {!valid && <p role="alert">起止时间不能相同；额度和间隔请填写范围内的整数。</p>}
         {!writable ? <p>仅查看。修改需启用读写与学习并重启生效。</p> : <div className="care-line care-ops">
           <Button size="sm" variant="brand" disabled={!canCheck || !dirty || (!live.managed && !draft.enabled)} onClick={() => setDialog('save')}>保存陪伴策略</Button>
@@ -138,9 +142,9 @@ function PrivateCare({ scopeKey, onProactive, onConnection, writable }: Props) {
           {live.managed && <Button size="sm" disabled={busy || stale} variant="ghost" onClick={() => setDialog('release')}>恢复原主动策略</Button>}
         </div>}
         <div className="care-section"><div className="care-line"><h4>其他必要条件</h4><Button size="xs" variant="ghost" onClick={onProactive}>主动策略 <ArrowUpRight size={13} /></Button></div>
-          <div className="care-flags">{[[live.proactive, '主动回复'], [live.allowed, '会话白名单'], [live.followUp, '跟进']].map(([ok, label]) =>
+          {live.timezone && <><div className="care-flags">{[[live.proactive, '主动回复'], [live.allowed, '会话白名单'], [live.followUp, '跟进']].map(([ok, label]) =>
             <span key={String(label)} data-ok={ok}>{ok && <Check size={13} />}{label} · {ok ? '已满足' : '未满足'}</span>)}</div>
-          <p>原免打扰时段：{live.quiet ? `${live.quiet.start} 至 ${live.quiet.end}` : '未设置'}。保存这里的规则不会修改主动策略。</p>
+          <p>原免打扰时段：{live.quiet ? `${live.quiet.start} 至 ${live.quiet.end}` : '未设置'}。保存这里的规则不会修改主动策略。</p></>}
         </div>
       </div>
       <div>
@@ -157,19 +161,19 @@ function PrivateCare({ scopeKey, onProactive, onConnection, writable }: Props) {
         </div>
         <p>{preview ? '使用草稿与已有记录推演，不预测未来回复或策略变化。' : '可模拟未来 7 天内的预约，修改草稿不会自动保存。'}</p>
         {message && <p role="alert">{message}</p>}
-        <div className="care-section"><div className="care-line"><h4><Clock3 size={15} />待关心 · {live.pending}</h4>
+        {live.timezone && <><div className="care-section"><div className="care-line"><h4><Clock3 size={15} />待关心 · {live.pending ?? '—'}</h4>
           <Button size="xs" variant="ghost" onClick={onConnection}>前往经历 <ArrowUpRight size={13} /></Button></div>
           {live.appointments.length ? <ol>{live.appointments.map((event, i) => <li key={i}>
             <strong>{event.topic}</strong> <small>{time(event.dueAt, live.timezone)} 至 {time(event.expiresAt, live.timezone)}</small>
             <p>{event.message}</p></li>)}</ol> : <p>在「经历」里选择私聊中的计划并单独授权。心情记录不会自动触发问候。</p>}
-          {live.pending > 8 && <p>仅展示最近到期的 8 条。</p>}
+          {(live.pending ?? 0) > 8 && <p>仅展示最近到期的 8 条。</p>}
           {live.skipped > 0 && <p>已跳过 {live.skipped} 条已有提醒或投递记录的事项。</p>}
         </div>
         <div className="care-section"><h4><History size={15} />私聊互动反馈</h4>
           <p>今日关心占用 {live.today} / {live.policy.dailyLimit} 次（含回执未知） · 连续未回应 {live.streak} 次（最多统计 10 次）</p>
           <div className="care-flags">{live.recent.map((event, i) => <span key={i}>{time(event.at, live.timezone)} · {statuses.get(event.status) ?? '未知'}</span>)}</div>
           <p>按近期主动消息统计，不含表情回应。这里只记录是否收到回复，不推断感情或关系。</p>
-        </div>
+        </div></>}
       </div>
     </div>
     {dialog && <Modal open preventClose={busy} onClose={() => setDialog(undefined)} title={dialog === 'refresh' ? '放弃草稿并刷新？' : dialog === 'release' ? '恢复原主动策略？' : '保存此私聊的陪伴策略？'}

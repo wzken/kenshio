@@ -1,7 +1,8 @@
 import { openLoopKey, openLoopIsDue } from '../../ledger/open-loops.ts';
 import { readCare, type CarePolicy } from '../../ledger/care.ts';
 import { connectionFollowupDone } from '../../ledger/connection.ts';
-import { assessCare, careKey, careSignal, careText, type CareInspector, type CareToken } from './care.ts';
+import { assessCare, careKey, careSignal, careText, invalidCareTimezone, type CareInspector, type CareToken } from './care.ts';
+import { ProactiveTimezoneError, validProactiveTimezone } from './validation.ts';
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type {
@@ -313,29 +314,30 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   const activeClaims = new Set<string>();
   const careInFlight = new Set<ScopeKey>();
 
+  const directive = '(CASE WHEN json_valid(directive_json) THEN directive_json END)';
   const selectDue = db.prepare(
     `SELECT id, scope_key, persona_id, visibility, directive_json FROM atoms
      WHERE kind = 'directive'
-       ${options.allowOpenLoops === false ? "AND json_extract(directive_json, '$.openLoopId') IS NULL" : ''}
-       AND COALESCE(json_extract(directive_json, '$.status'), 'pending') = 'pending'
-       AND CAST(json_extract(directive_json, '$.dueAt') AS INTEGER) <= ?
-     ORDER BY CAST(json_extract(directive_json, '$.dueAt') AS INTEGER) ASC
+       ${options.allowOpenLoops === false ? `AND json_extract(${directive}, '$.openLoopId') IS NULL` : ''}
+       AND COALESCE(json_extract(${directive}, '$.status'), 'pending') = 'pending'
+       AND CAST(json_extract(${directive}, '$.dueAt') AS INTEGER) <= ?
+     ORDER BY CAST(json_extract(${directive}, '$.dueAt') AS INTEGER) ASC
      LIMIT ?`,
   );
   const claimStmt = db.prepare(
     `UPDATE atoms
      SET directive_json = json_set(directive_json, '$.status', 'sending', '$.sendingAt', ?)
      WHERE id = ?
-       AND COALESCE(json_extract(directive_json, '$.status'), 'pending') = 'pending'
-       AND CAST(json_extract(directive_json, '$.dueAt') AS INTEGER) <= ?`,
+       AND COALESCE(json_extract(${directive}, '$.status'), 'pending') = 'pending'
+       AND CAST(json_extract(${directive}, '$.dueAt') AS INTEGER) <= ?`,
   );
   const reclaimStmt = db.prepare(
     `UPDATE atoms
      SET directive_json = json_set(directive_json, '$.status', 'pending')
      WHERE kind = 'directive'
-       AND json_extract(directive_json, '$.status') = 'sending'
+       AND json_extract(${directive}, '$.status') = 'sending'
        AND id NOT IN (SELECT value FROM json_each(?))
-       AND COALESCE(CAST(json_extract(directive_json, '$.sendingAt') AS INTEGER), 0) < ?`,
+       AND COALESCE(CAST(json_extract(${directive}, '$.sendingAt') AS INTEGER), 0) < ?`,
   );
 
   function readState(atomId: string): { row: DirectiveRow; state: DirectiveState } | undefined {
@@ -412,8 +414,16 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     }
   }
 
-  function scopeConfig(scopeKey: ScopeKey): ProactiveConfig {
-    return configStore.get(scopeKey).effective;
+  function scopeConfig(scopeKey: ScopeKey): ProactiveConfig | undefined {
+    try {
+      const { effective } = configStore.get(scopeKey);
+      // The runtime system zone can come from a separate, hot-reloaded configuration.
+      if (effective.timezone !== undefined && !validProactiveTimezone(effective.timezone)) return;
+      return effective;
+    } catch (error) {
+      if (!(error instanceof ProactiveTimezoneError)) throw error;
+      return undefined;
+    }
   }
 
   function lastBotAtomAt(scopeKey: ScopeKey, personaContext: PersonaContext): number | undefined {
@@ -772,6 +782,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     input.lifetime.throwIfAborted();
     if (!samePersona(input.scopeKey, input.personaContext)) return { ok: false, error: 'persona_changed' };
     const config = scopeConfig(input.scopeKey);
+    if (!config) return { ok: false, deferReason: 'invalid_timezone', error: 'invalid_timezone' };
     const deferReason = checkCurrentGates(input, config);
     if (deferReason) return { ok: false, deferReason, error: deferReason };
     if (input.plan.tier === 'silent') return { ok: false, error: 'silent' };
@@ -830,7 +841,8 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     }
     input.lifetime.throwIfAborted();
     if (!samePersona(input.scopeKey, input.personaContext)) return { ok: false, error: 'persona_changed' };
-    const deliveryDeferReason = checkCurrentGates(input, scopeConfig(input.scopeKey));
+    const latest = scopeConfig(input.scopeKey);
+    const deliveryDeferReason = latest ? checkCurrentGates(input, latest) : 'invalid_timezone';
     if (deliveryDeferReason) return { ok: false, deferReason: deliveryDeferReason, error: deliveryDeferReason };
     let blocked = false;
     try {
@@ -856,11 +868,18 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       }],
       { impulse: input.impulse, signal: input.signal },
     );
-    input.lifetime.throwIfAborted();
     const outcome = outcomes[0];
     if (input.care && (outcome?.ok || outcome?.error === 'effect_delivery_unknown')) {
-      connectionFollowupDone(db, input.scopeKey, input.care.event.id, now(), outcome.ok ? 'sent' : 'unknown');
+      // A settled platform receipt survives actor teardown. The durable outbox remains
+      // authoritative even if a damaged connection book cannot be updated.
+      const settledAt = Math.max(input.at, now());
+      try { connectionFollowupDone(db, input.scopeKey, input.care.event.id, settledAt, outcome.ok ? 'sent' : 'unknown'); }
+      catch { /* Do not lose delivery feedback or retry a settled send. */ }
+      if (!outcome.ok) return { ok: false, error: 'effect_delivery_unknown' };
+      recordDelivery(input.impulse.id, input.scopeKey, input.plan.tier, settledAt);
+      return { ok: true };
     }
+    input.lifetime.throwIfAborted();
     if (outcome?.error === 'effect_delivery_unknown') {
       return { ok: false, error: 'effect_delivery_unknown' };
     }
@@ -873,7 +892,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   async function executeAndTrace(input: ProactiveExecution): Promise<ProactiveActionResult> {
     const startedAt = now();
     const result = await executeAction(input);
-    input.lifetime.throwIfAborted();
+    if (!input.care || (!result.ok && result.error !== 'effect_delivery_unknown')) input.lifetime.throwIfAborted();
     recordPulseTrace({
       personaContext: input.personaContext,
       scopeKey: input.scopeKey,
@@ -882,7 +901,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
       impulse: input.impulse,
       report: input.report,
       startedAt,
-      finishedAt: now(),
+      finishedAt: Math.max(startedAt, now()),
       result,
     });
     return result;
@@ -897,7 +916,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     for (const row of rows) {
       const scope = row.scope_key as ScopeKey;
       const config = scopeConfig(scope);
-      if (config.enabled && config.allowedScopes.includes(scope)) scopes.add(scope);
+      if (config?.enabled && config.allowedScopes.includes(scope)) scopes.add(scope);
     }
     return [...scopes].slice(0, 50);
   }
@@ -909,7 +928,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   ): Promise<number> {
     planningSignal?.throwIfAborted();
     const config = scopeConfig(scopeKey);
-    if (!config.enabled || !config.allowedScopes.includes(scopeKey)) return 0;
+    if (!config?.enabled || !config.allowedScopes.includes(scopeKey)) return 0;
     let probe: ReturnType<typeof careProbe> | undefined;
     if (chatTypeOf(scopeKey) === 'private') {
       try {
@@ -953,7 +972,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     planningSignal?.throwIfAborted();
     if (action.tier === 'silent') return 0;
     const impulse: UnifiedImpulse = {
-      id: care ? careKey(care.event.id) : `proactive-native-${scopeKey}-${at}`,
+      id: care ? `care-attempt:${randomUUID()}` : `proactive-native-${scopeKey}-${at}`,
       kind: 'proactive',
       scopeKey,
       chatType: chatTypeOf(scopeKey),
@@ -997,7 +1016,10 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   }
 
   return {
-    inspectCare: (scopeKey, at, draft) => careProbe(scopeKey, at, scopeConfig(scopeKey), draft).view,
+    inspectCare(scopeKey, at, draft) {
+      const config = scopeConfig(scopeKey);
+      return config ? careProbe(scopeKey, at, config, draft).view : invalidCareTimezone(db, scopeKey, at, draft).view;
+    },
     async tick(at = now()): Promise<ProactiveTickResult> {
       planningSignal?.throwIfAborted();
       const reclaimed = reclaimStmt.run(JSON.stringify([...activeClaims]), at - sendingTimeoutMs).changes;
@@ -1064,6 +1086,11 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
           }
         }
         const config = scopeConfig(scopeKey);
+        if (!config) {
+          defer(records, at, 'invalid_timezone');
+          deferred += records.length;
+          continue;
+        }
         const rhythm = evaluateProactiveRhythm({
           db,
           privacy,

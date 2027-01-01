@@ -14,16 +14,27 @@ export function viewerFor(scopeKey: ScopeKey): PrivacyViewer {
 export function registerStudioRoutes(ctx: Context, owner: string, routes: readonly StudioRouteSpec[], getApi: () => StudioApi): void {
   for (const route of routes) {
     ctx.webui.registerRoute(owner, route.method, route.path, async (request, response) => {
+      if (response.destroyed || response.writableEnded) return;
       const pathname = route.path.replace(/:([A-Za-z][A-Za-z0-9]*)/g, (_, key: string) => encodeURIComponent(request.params?.[key] ?? ''));
-      const result = await getApi().handle({
-        method: route.method,
-        path: pathname,
-        query: request.query,
-        body: request.body,
-        headers: request.headers,
-      });
-      response.writeHead?.(result.status, { 'Content-Type': 'application/json', ...result.headers });
-      response.end?.(JSON.stringify(result.body));
+      // IncomingMessage closes after a normal body read. Only a premature response close cancels work.
+      const controller = new AbortController();
+      const disconnected = () => { if (!response.writableEnded) controller.abort(); };
+      response.once?.('close', disconnected);
+      try {
+        const result = await getApi().handle({
+          method: route.method,
+          path: pathname,
+          query: request.query,
+          body: request.body,
+          headers: request.headers,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || response.destroyed || response.writableEnded) return;
+        response.writeHead?.(result.status, { 'Content-Type': 'application/json', ...result.headers });
+        response.end?.(JSON.stringify(result.body));
+      } finally {
+        response.off?.('close', disconnected);
+      }
     });
   }
 }

@@ -89,6 +89,19 @@ describe('proactive hush 负反馈止损', () => {
     expect(saved.suppressedUntil).toBeGreaterThanOrEqual(Date.now() + 119 * 60_000);
   });
 
+  it.each([['歇会儿', 'hushed'], ['说说看', 'replied']])('存量时区错误时仍处理真人反馈“%s”，不改原配置', async (text, status) => {
+    const engine = await createEvalEngine(scenario(), { timeoutMs: 5_000 });
+    cleanups.push(() => { void engine.close(); });
+    const raw = JSON.stringify({ enabled: true, allowedScopes: [SCOPE], timezone: 'UTC+8',
+      hush: { enabled: true, keywords: ['歇会儿'] } });
+    engine.db.prepare('INSERT INTO proactive_config (scope_key, config_json, updated_at) VALUES (?,?,?)').run(SCOPE, raw, Date.now());
+    engine.db.prepare(`INSERT INTO proactive_feedback (impulse_id, scope_key, status, action_tier, delivered_at)
+      VALUES ('bad-zone', ?, 'sent', 'short_text', ?)`).run(SCOPE, Date.now() - 1_000);
+    await engine.runTurn(event(text));
+    expect(engine.db.prepare("SELECT status FROM proactive_feedback WHERE impulse_id='bad-zone'").pluck().get()).toBe(status);
+    expect(engine.db.prepare('SELECT config_json FROM proactive_config WHERE scope_key=?').pluck().get(SCOPE)).toBe(raw);
+  });
+
   it('超长消息即使包含关键词也不触发 hush，正常记 replied', async () => {
     const engine = await createEvalEngine(scenario(), { timeoutMs: 5_000 });
     cleanups.push(() => {

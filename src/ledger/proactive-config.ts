@@ -42,6 +42,14 @@ export function createProactiveConfigStore(db: Database, defaults?: Partial<Proa
       const effective = timezone ? { ...config, timezone } : config;
       return { stored, effective, version };
     },
+    // Only the input observer may use this projection when the stored clock is invalid.
+    // It never supplies an active policy, grants permission to send, or rewrites the row.
+    hushForFeedback(scopeKey: ScopeKey) {
+      const row = read(scopeKey);
+      if (!row) throw new Error('主动策略不存在');
+      const value = JSON.parse(row.config_json) as Record<string, unknown>;
+      return normalizeProactiveConfig({ hush: value.hush }, defaultConfig).hush;
+    },
     defaultConfig,
     set,
     replace: replace.immediate,

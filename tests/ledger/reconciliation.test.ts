@@ -1,10 +1,10 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ChatRequest, ChatResult, LlmService } from '../../src/contracts.ts';
+import type { ChatRequest, ChatResult, LlmService, ScopeKey } from '../../src/contracts.ts';
 import { createReconciliation } from '../../src/ledger/reconciliation.ts';
 import { indexAtomFts, VECTOR_INDEX_MARKER } from '../../src/ledger/indexes.ts';
 import { createRecallService } from '../../src/ledger/recall.ts';
-import { setLedgerMetaValue } from '../../src/ledger/schema.ts';
+import { getLedgerMeta, readLedgerCursor, setLedgerMetaValue } from '../../src/ledger/schema.ts';
 import { resolveMemoryReview } from '../../src/ledger/review-resolution.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
 import { openLedgerDb, openVectorLedgerDb, insertVector, seedAtom, type TestDb } from './ledger-test-utils.ts';
@@ -23,13 +23,46 @@ function seed(db: TestDb, id: string, options: Parameters<typeof seedAtom>[1] = 
   return seq;
 }
 
-function writer(db: TestDb, chat: (request: ChatRequest) => Promise<ChatResult>, signal?: AbortSignal) {
-  return createReconciliation({ db, llm: { chat } as LlmService, now: () => now, signal, budget });
+function writer(db: TestDb, chat: (request: ChatRequest) => Promise<ChatResult>, signal?: AbortSignal, sharedScope?: ScopeKey) {
+  return createReconciliation({ db, llm: { chat } as LlmService, now: () => now, signal, sharedScope, budget });
 }
 
 describe('offline reconciliation', () => {
   let db: TestDb;
   afterEach(() => db.close());
+
+  it('accepts only canonical safe ledger cursors and never resets damaged global or scoped keys', async () => {
+    db = openLedgerDb();
+    const chat = vi.fn(async () => answer());
+    seed(db, 'first');
+    seed(db, 'second');
+    for (const sharedScope of [undefined, 'qq:group:100'] as const) {
+      const key = sharedScope ? `reconciliation_cursor:shared:${sharedScope}` : 'reconciliation_cursor';
+      const run = writer(db, chat, undefined, sharedScope);
+      expect(readLedgerCursor(db, key)).toBe(0);
+      for (const raw of ['', '-1', '00', '0.0', '1e2', 'NaN', ' 1', '9007199254740992']) {
+        setLedgerMetaValue(db, key, raw);
+        await expect(run()).rejects.toThrow('Invalid ledger cursor');
+        expect(getLedgerMeta(db, key)).toBe(raw);
+      }
+      setLedgerMetaValue(db, key, String(Number.MAX_SAFE_INTEGER));
+      expect(readLedgerCursor(db, key)).toBe(Number.MAX_SAFE_INTEGER);
+    }
+    expect(chat).not.toHaveBeenCalled();
+  });
+
+  it('does not apply or advance when a cursor becomes unreadable during adjudication', async () => {
+    db = openLedgerDb();
+    seed(db, 'first');
+    seed(db, 'second');
+    const run = writer(db, async () => {
+      setLedgerMetaValue(db, 'reconciliation_cursor', 'broken');
+      return answer();
+    });
+    await expect(run()).rejects.toThrow('Invalid ledger cursor');
+    expect(getLedgerMeta(db, 'reconciliation_cursor')).toBe('broken');
+    expect(db.prepare("SELECT 1 FROM links WHERE relation='SUPERSEDES'").get()).toBeUndefined();
+  });
 
   it('appends a supported duplicate replacement and preserves both original claims and utterances', async () => {
     db = openLedgerDb();
@@ -249,6 +282,8 @@ describe('offline reconciliation', () => {
       { id: 'different-visibility', visibility: 'public' },
       { id: 'different-persona', personaId: 'other' },
       { id: 'inactive' },
+      { id: 'nearer-portrait', meta: { portrait: true } },
+      { id: 'nearer-plan', meta: { temporal: 'plan' } },
     ] as const) {
       const seq = seed(db, options.id, { subjectKey: 'user:mei:other', ...options });
       insertVector(db, 'vec_atoms_hot', seq, [1, 0, 0, 0]);

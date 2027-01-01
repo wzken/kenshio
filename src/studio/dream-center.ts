@@ -17,7 +17,7 @@ function validScope(key: unknown): key is ScopeKey {
 
 /** Reflection is a local, read-only preview of corroboration and disagreement. No generated claims. */
 function reflect(db: Database, privacy: PrivacyWall, scopeKey: ScopeKey) {
-  const viewer = viewerFor(scopeKey);
+  const viewer = { ...viewerFor(scopeKey), now: Date.now() };
   const visibility = viewer.chatType === 'group' ? 'group_shared' : 'private';
   const wall = privacy.clause(viewer, 'a');
   const links = privacy.clause(viewer, 'l', { visibilityOnly: true });
@@ -37,17 +37,21 @@ function reflect(db: Database, privacy: PrivacyWall, scopeKey: ScopeKey) {
     AND a.expires_at IS NULL AND length(trim(a.content)) BETWEEN 1 AND 800 AND length(a.subject_key) BETWEEN 1 AND 256
     ORDER BY a.seq DESC LIMIT 80`).all(...params);
   type Quote = { id: string; author: string; at: number; content: string };
+  const metaSql = "(CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END)";
+  const requiredTrust = viewer.chatType === 'group' ? 'inbound_group' : 'inbound_private';
   const quotes = db.prepare<unknown[], Quote>(`SELECT a.id, a.author_id AS author, a.created_at AS at, a.content FROM links l
     JOIN atoms a ON a.id=l.dst_id AND a.scope_key=l.scope_key AND a.visibility=l.visibility
     WHERE l.src_id=? AND l.relation='DERIVED_FROM' AND ${links.sql} AND ${local} AND a.kind='utterance'
       AND length(trim(a.content)) BETWEEN 1 AND 1200 AND length(trim(a.author_id)) > 0
-      AND json_extract(CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END, '$.origin')='inbound'
+      AND a.is_active=1 AND a.created_at<=? AND (a.expires_at IS NULL OR a.expires_at>?)
+      AND json_extract(${metaSql},'$.origin')='inbound'
+      AND (json_type(${metaSql},'$.sourceTrust') IS NULL OR json_extract(${metaSql},'$.sourceTrust')=?)
     ORDER BY a.seq DESC LIMIT 4`);
   const groups = new Map<string, { atomId: string; content: string; proofs: Set<string>; versions: Set<string>; firstAt: number; lastAt: number }>();
   for (const claim of claims) {
     const meta = memoryMeta(claim.meta);
-    if (reservedPortrait(claim.subject, meta) || !isStableProfileClaim(claim.content, meta) || explicitState(claim.content)) continue;
-    const sources = quotes.all(claim.id, ...links.params, ...params);
+    if (reservedPortrait(claim.subject, meta) || !isStableProfileClaim(claim.content, meta)) continue;
+    const sources = quotes.all(claim.id, ...links.params, ...params, viewer.now, viewer.now, requiredTrust);
     const member = /^user:([^:]+):/.exec(claim.subject)?.[1];
     if (!sources.length || sources.some(q => explicitState(q.content) || (member && member !== q.author))) continue;
     const group = groups.get(claim.subject) ?? { atomId: claim.id, content: claim.content.slice(0, 140),

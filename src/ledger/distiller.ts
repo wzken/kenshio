@@ -24,9 +24,9 @@ import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { memoryMeta, sourceTrustRank } from './source-trust.ts';
 import { OPEN_LOOP_STATUS, openLoopExpiry, resolveOpenLoop } from './open-loops.ts';
 import { evidencePeriod, memoryDate, memoryDayBounds } from './memory-time.ts';
-import { claimTimeHint, classifyTemporalClaim, reservedPortrait, type ClaimTime } from './temporal-claim.ts';
+import { claimTimeHint, classifyTemporalClaim, hasPresentMarker, reservedPortrait, type ClaimTime } from './temporal-claim.ts';
 import { enqueueOpenLoopFollowup } from './open-loop-followup.ts';
-import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
+import { readLedgerCursor, setLedgerMetaValue } from './schema.ts';
 import { createCognitiveLedger } from './service.ts';
 import { createDeadline, raceWithSignal } from '../engine/timeout.ts';
 import type { DreamProgress } from './dream-scheduler.ts';
@@ -249,7 +249,7 @@ const RELATIVE_DATE_RE = /([0-9]{1,4})天(前|后)|(?:[上下](?:个|一)?|[本�
 const RELATIVE_OFFSETS: Record<string, number> = { 前天: -2, 昨天: -1, 昨日: -1, 今天: 0, 今日: 0, 明天: 1, 后天: 2 };
 const WEEKDAY_OFFSETS: Record<string, number> = { 一: 0, 二: 1, 三: 2, 四: 3, 五: 4, 六: 5, 日: 6, 天: 6 };
 
-function resolveRelativeDates(content: string, date: string): string {
+function resolveRelativeDates(content: string, date: string, purpose: 'display' | 'evidence' = 'display'): string {
   return content.replace(RELATIVE_DATE_RE, (word, days: string | undefined, direction: string | undefined, weekday: string | undefined) => {
     const anchor = new Date(`${date}T00:00:00Z`);
     if (word.endsWith('月')) {
@@ -261,6 +261,9 @@ function resolveRelativeDates(content: string, date: string): string {
       return anchor.toISOString().slice(0, 10);
     }
     if (word.includes('周') || word.includes('星期')) {
+      // The calendar parser understands a whole week as one interval. Two expanded
+      // dates would look like separate events, which evidencePeriod must reject.
+      if (purpose === 'evidence' && !weekday) return word;
       const weekOffset = word.startsWith('下') ? 7 : word.startsWith('上') ? -7 : 0;
       anchor.setUTCDate(anchor.getUTCDate() - (anchor.getUTCDay() + 6) % 7 + weekOffset + (WEEKDAY_OFFSETS[weekday ?? ''] ?? 0));
       const start = anchor.toISOString().slice(0, 10);
@@ -919,15 +922,19 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
             if (target && !candidates.some((candidate) => candidate.id === target && candidate.subject_key === claim.subjectKey && candidate.expires_at === (claim.expiresAt ?? null))) continue;
             // A model can downgrade certainty but cannot turn a future intention into a completed event.
             const spoken = evidenceRows.filter(row => row.author_id && memoryMeta(row.meta).origin === 'inbound');
-            const periods = spoken.map(row => evidencePeriod(resolveRelativeDates(row.content, memoryDate(row.created_at, timezone)), row.created_at, timezone));
+            const periods = spoken.map(row => evidencePeriod(
+              resolveRelativeDates(row.content, memoryDate(row.created_at, timezone), 'evidence'), row.created_at, timezone));
             const period = periods.every(p => p && p.validFrom === periods[0]?.validFrom && p.validUntil === periods[0]?.validUntil)
               ? periods[0] : undefined;
             const hint = classifyTemporalClaim(draft.content, { temporal: draft.temporal });
             const origins = spoken.map(row => classifyTemporalClaim(row.content, memoryMeta(row.meta)));
             const plan = draft.dueAt !== undefined || hint.temporal === 'plan' || origins.some(o => o.temporal === 'plan')
               || (period && period.validFrom > Math.max(...spoken.map(row => row.created_at)));
+            // A dated transition need not be the end of the state it establishes.
+            // Require explicit present evidence, not just a model-supplied current hint.
+            const ended = period && period.validUntil < Math.min(...spoken.map(row => row.created_at));
             const past = hint.temporal === 'past' || origins.some(o => o.temporal === 'past')
-              || (period && period.validUntil < Math.min(...spoken.map(row => row.created_at)));
+              || (ended && !spoken.some(row => hasPresentMarker(row.content)));
             const temporal = plan ? 'plan' : past ? 'past' : 'current';
             if (loopId && temporal === 'plan') continue;
             const trust = trustForDraft(visibility, claim.subjectKey, evidenceRows);
@@ -936,7 +943,8 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
             const previous = candidates.find(candidate => candidate.id === target);
             const replace = previous && temporal === 'current'
               && classifyTemporalClaim(previous.content, memoryMeta(previous.meta ?? '{}')).temporal === 'current' ? target : undefined;
-            const id = insertClaim(scopeKey, visibility, personaId, claim, evidenceRows, writeNow, temporal, period, sourceTrust, replace);
+            const bounds = ended && temporal === 'current' ? undefined : period;
+            const id = insertClaim(scopeKey, visibility, personaId, claim, evidenceRows, writeNow, temporal, bounds, sourceTrust, replace);
             if (!id) continue;
             if (claim.dueAt !== undefined) enqueueOpenLoopFollowup(db, id, claim.dueAt, writeNow);
             if (loopId) resolveOpenLoop(db, loopId, id, writeNow);
@@ -997,7 +1005,10 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
     const thresholds = pruneThresholds(pruneOptions, at);
     const { sharedScope } = pruneOptions;
     const cursorKey = sharedScope ? `${EPISODE_PRUNE_CURSOR}:shared:${sharedScope}` : EPISODE_PRUNE_CURSOR;
-    const cursor = Number(getLedgerMeta(db, cursorKey) ?? 0);
+    const cursor = readLedgerCursor(db, cursorKey);
+    function assertPosition() {
+      if (readLedgerCursor(db, cursorKey) !== cursor) throw new Error('Episode pruning cursor changed');
+    }
     let rows = prunableUtterances(db, thresholds, cursor, sharedScope);
     if (rows.length === 0 && cursor > 0) rows = prunableUtterances(db, thresholds, 0, sharedScope);
     options.progress?.('scanned', rows.length);
@@ -1021,8 +1032,7 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
     let calls = 0;
     const signal = options.signal && pruneOptions.signal ? AbortSignal.any([options.signal, pruneOptions.signal]) : options.signal ?? pruneOptions.signal;
     for (const { groupId, rows: window, prompt, continuation } of windows) {
-      if (calls >= 4) break;
-      if (!budgetSnapshot(nowFn()).remaining) { options.progress?.('deferred'); break; }
+      if (calls >= 4 || !budgetSnapshot(nowFn()).remaining) { options.progress?.('deferred'); break; }
       if (blockedGroups.has(groupId)) continue;
       const first = window[0]!;
       const last = window[window.length - 1]!;
@@ -1054,6 +1064,7 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
         const content = response.text.trim();
         if (!content || [...content].length > 180) throw new Error('invalid episode summary length');
         const removed = db.transaction(() => {
+          assertPosition();
           if (!sourcesUnchanged(window)) return 0;
           cognitive.appendClaim({
             scopeKey: first.scope_key as ScopeKey, visibility: first.visibility, personaId: first.persona_id ?? undefined,
@@ -1074,6 +1085,7 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
         if (!removed) blockedGroups.add(groupId);
       } catch (error) {
         signal?.throwIfAborted();
+        assertPosition();
         blockedGroups.add(groupId);
         options.progress?.('errors');
         recordBackoff(windowKey, nowFn(), error instanceof Error ? error.message : String(error));
@@ -1084,7 +1096,10 @@ export function createDistiller(options: DistillerOptions & { progress?: DreamPr
     }
     // Rotate across candidate pages even when the oldest page is waiting on a cutoff or provider backoff.
     const nextCursor = resumeAfter ?? (rows.length < thresholds.limit ? 0 : rows.at(-1)!.seq);
-    setLedgerMetaValue(db, cursorKey, String(nextCursor), at);
+    db.transaction(() => {
+      assertPosition();
+      setLedgerMetaValue(db, cursorKey, String(nextCursor), at);
+    }).immediate();
     return pruned;
   }
 

@@ -64,6 +64,17 @@ function verifyStage(item: Stage) {
   verify(item.dir, item.dirId);
 }
 
+// OverlayFS can report a backing device for regular files and the overlay device
+// for directories. Never extend this exception to directory traversal or links.
+const OVERLAYFS_SUPER_MAGIC = 0x794c7630n;
+function removableEntry(dir: string, file: string, device: bigint, stat: fs.BigIntStats) {
+  if (stat.isDirectory()) return stat.dev === device;
+  if (!stat.isFile() || stat.nlink !== 1n) return false;
+  if (stat.dev === device) return true;
+  return fs.statfsSync(dir, { bigint: true }).type === OVERLAYFS_SUPER_MAGIC
+    && fs.statfsSync(file, { bigint: true }).type === OVERLAYFS_SUPER_MAGIC;
+}
+
 // Bounded preflight and cleanup use lstat, never recursive rm. For cleanup each
 // subdirectory must also be movable: even a same-device bind mount cannot be
 // renamed into the private staging directory. Do not descend if that fails.
@@ -82,7 +93,7 @@ function visit(dir: string, identity: string, budget: { left: number }, stage?: 
   for (const name of names) {
     const file = path.join(dir, name);
     const stat = fs.lstatSync(file, { bigint: true });
-    if (stat.dev !== root.dev || !(stat.isDirectory() || (stat.isFile() && stat.nlink === 1n))) {
+    if (!removableEntry(dir, file, root.dev, stat)) {
       throw new Error('插件目录中存在链接、挂载点或特殊文件，请先手动核对');
     }
     if (!stage) {

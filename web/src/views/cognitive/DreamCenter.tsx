@@ -92,6 +92,10 @@ function DreamWorkspace({ scopeKey, writable, onJump, onReviews }: Props) {
   const latestManual = schedule?.history.find(row => row.kind === 'manual');
   const budget = schedule?.budget;
   const allowed = writable && !!schedule && !busy && !error;
+  const stale = decision && (decision.revision !== schedule?.revision
+    || ((decision.action === 'run' || decision.action === 'retry') && schedule?.busy)
+    || (decision.action === 'retry' && decision.runId !== latestManual?.id)
+    || (decision.action === 'cancel' && (decision.runId !== running?.id || schedule?.cancelling)));
   React.useEffect(() => { live.current = true; return () => { live.current = false; }; }, []);
   React.useEffect(() => {
     let valid = true;
@@ -131,7 +135,7 @@ function DreamWorkspace({ scopeKey, writable, onJump, onReviews }: Props) {
     }
   }
   async function submit() {
-    if (!decision || !allowed || sending.current || decision.revision !== schedule?.revision) return;
+    if (!decision || !allowed || sending.current || stale) return;
     sending.current = true; setBusy(true);
     try {
       const { action, revision, runId, scopeKey: target } = decision;
@@ -205,10 +209,10 @@ function DreamWorkspace({ scopeKey, writable, onJump, onReviews }: Props) {
     {decision && <Modal open title={decision.title} onClose={() => { if (!busy) setDecision(undefined); }} preventClose={busy}
       description={<span className="break-all">{decision.scopeKey ? `仅当前共享分区 · ${decision.scopeKey}` : '全局操作 · 全部会话及独立人格分区'}</span>}
       footer={<><Button variant="outline" disabled={busy} onClick={() => setDecision(undefined)}>返回</Button>
-        <Button variant="brand" loading={busy} disabled={!allowed || decision.revision !== schedule?.revision} onClick={() => void submit()}>
+        <Button variant="brand" loading={busy} disabled={!allowed || stale} onClick={() => void submit()}>
           {({ run: '确认整理', retry: '确认重试', pause: '确认暂停', resume: '确认恢复', cancel: '确认取消任务' })[decision.action]}</Button></>}>
       <p className="text-sm leading-6">{decision.note}</p>
-      {decision.revision !== schedule?.revision && <p role="alert">状态已变化，请返回重新核对。</p>}
+      {stale && <p role="alert">状态已变化，请返回重新核对。</p>}
     </Modal>}
   </section>;
 }

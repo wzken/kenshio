@@ -47,7 +47,7 @@ const shortDate = (at: number) => new Date(at).toLocaleDateString('zh-CN', { mon
 const validCount = (n: number) => Number.isSafeInteger(n) && n >= 0;
 
 export async function fetchMemoryOverview(scopeKey: string, days: 7 | 30): Promise<Snapshot> {
-  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone?.trim() || 'UTC';
   const query = new URLSearchParams({ scopeKey, timezone, days: String(days) });
   const data = await api<Snapshot>('GET', `/api/cognitive/memory-overview?${query}`);
   if (data?.scopeKey !== scopeKey || data.days !== days || !data.counts || !data.edges

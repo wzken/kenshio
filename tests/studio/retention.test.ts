@@ -48,6 +48,22 @@ it('uses literal filters, exact scopes, distinct overlapping counts and real exp
   expect(list({ filter: 'expiring' }).body).toMatchObject({ total: 0 });
 });
 
+it('isolates malformed claim metadata in every filter and refuses to edit it', () => {
+  const { db, append, list, current, write } = setup();
+  append('可用', 20, { sourceTrust: 'inbound_group' });
+  const broken = append('不可用', 20, { sourceTrust: 'inbound_group' });
+  const before = current();
+  db.prepare('UPDATE atoms SET meta=? WHERE id=?').run('{', broken.id);
+  const counts = { all: 1, idle: 1, expiring: 0, manual: 0, protected: 1 };
+  for (const [filter, total] of Object.entries(counts)) {
+    const result = list({ filter });
+    expect(result).toMatchObject({ status: 200, body: { counts, total } });
+    expect(JSON.stringify(result.body)).not.toContain('不可用');
+  }
+  expect(write(before, 'boost').status).toBe(404);
+  expect(db.prepare('SELECT meta FROM atoms WHERE id=?').pluck().get(broken.id)).toBe('{');
+});
+
 it('reorders real FTS hits at the next recall, without writing on inspection or exposing another scope', () => {
   const { append, db, list, write } = setup();
   append('湖畔集合 · 甲', 8);

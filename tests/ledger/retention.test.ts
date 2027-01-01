@@ -58,6 +58,21 @@ describe('memory retention weights', () => {
     expect(retentionFactors(db, 'qq:private:123', rows, now).size).toBe(0);
   });
 
+  it('reuses statements across alternating private and group chats without sharing parameters', () => {
+    const { db, add, ledger } = setup();
+    const group = add('group', 60);
+    const key = 'qq:private:123';
+    const personal = ledger.appendClaim({ scopeKey: key, visibility: 'private', subjectKey: 'topic', content: '私聊', createdAt: now });
+    const prepare = vi.spyOn(db, 'prepare');
+    try {
+      for (let index = 0; index < 3; index++) {
+        expect([...retentionFactors(db, scopeKey, [group, personal], now).keys()]).toEqual([group.id]);
+        expect([...retentionFactors(db, key, [group, personal], now).keys()]).toEqual([personal.id]);
+      }
+      expect(prepare.mock.calls.filter(([sql]) => sql.includes('json_each(?) candidate'))).toHaveLength(2);
+    } finally { prepare.mockRestore(); }
+  });
+
   it('keeps expiry authoritative and bounds calls to one indexed query for a batch', () => {
     const { db, ledger, add } = setup();
     const rows = Array.from({ length: 60 }, (_, i) => add(`old-${i}`, 365));

@@ -131,7 +131,7 @@ export function MemoryDetail({ node, ...props }: WorkbenchProps & { node: Studio
     </section>
     <div className="mb-actions">
       <Button size="sm" variant="outline" onClick={() => props.onJump(node.id)}>星图定位 <ArrowUpRight className="size-3" /></Button>
-      {editable && !isPortrait && !node.entityAnchor && onCorrect && <Button size="sm" variant="brand" onClick={() => onCorrect(atom)}>修正</Button>}
+      {editable && !atom.memberField && !isPortrait && !node.entityAnchor && onCorrect && <Button size="sm" variant="brand" onClick={() => onCorrect(atom)}>修正</Button>}
       {editable && portraitUid && onPortrait && <Button size="sm" variant="brand" onClick={() => onPortrait(portraitUid)}>{onCorrect ? '编辑画像' : '查看画像'}</Button>}
       {editable && !atom.memberField && onArchive && <Button size="sm" variant="outline" onClick={() => onArchive(node.id, node.seq)}>归档（遗忘）</Button>}
       {atom.memberField && <p className="text-xs text-[var(--coss-muted)]">清空与恢复请到画像管理核对字段版本。</p>}

@@ -78,4 +78,13 @@ describe('记忆浏览与来源', () => {
     expect(await detail({ evidence: portrait, onCorrect: undefined })).not.toMatch(/修正|编辑画像/);
     expect(await detail({ evidence: { ...portrait, atom: { ...portrait.atom, subjectKey: 'user:*:portrait.hobby' } } })).not.toMatch(/修正|编辑画像/);
   });
+
+  it('成员保留键即便缺少画像标记，也不能作为普通事实修正、回滚或归档', async () => {
+    const atom = { ...evidence.atom, memberField: true, subjectKey: 'user:u42:portrait.interests' };
+    const supersedes = [{ linkId: 'previous', src: atom.id, dst: 'old', mergeBatch: false, relation: 'SUPERSEDES' }];
+    const html = await detail({ evidence: { ...evidence, atom, supersedes }, onRollback: vi.fn() });
+    expect(html).not.toMatch(/修正|编辑画像|回滚此版本|归档/);
+    expect(html).toContain('画像管理');
+    expect(await detail({ evidence: { ...evidence, atom: { ...atom, meta: { portrait: true } } } })).toContain('编辑画像');
+  });
 });

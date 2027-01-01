@@ -9,11 +9,12 @@ import * as memorySystem from '../src/plugins/memory-system.ts';
 import * as learn from '../plugins/ext-persona-learn/index.ts';
 import * as evolve from '../plugins/ext-persona-evolve/index.ts';
 import { createLongTermContext } from '../src/ledger/long-term-context.ts';
+import { connectionFollowups } from '../src/ledger/connection.ts';
 import { searchAtomsFts } from '../src/ledger/indexes.ts';
 import { LONG_TERM_SOURCE_SQL } from '../src/ledger/learning-policy.ts';
 import { createProactiveConfigStore } from '../src/ledger/proactive-config.ts';
 import { createCognitiveApi } from '../src/studio/cognitive-api.ts';
-import { createFakeLlm, groupEvent } from './engine/live-harness.ts';
+import { createFakeLlm, groupEvent, privateEvent } from './engine/live-harness.ts';
 
 const scopeKey = 'optional:group:100';
 const scope = { scopeKey, visibility: 'group_shared' } as const;
@@ -62,6 +63,40 @@ afterEach(async () => {
 });
 
 describe('长期记忆与基础会话', () => {
+  it.each([{ learningEnabled: false }, { longTermEnabled: false }])('停学期间的撤回在冷重启后仍阻止私聊引用和预约：%j', async mode => {
+    const key = 'optional:private:u1';
+    const { ctx, llm } = await boot();
+    const original = ctx.cognitive.appendUtterance({ scopeKey: key, visibility: 'private', authorId: 'u1',
+      content: '我明天去面试。', meta: { origin: 'inbound' } });
+    const api = createCognitiveApi({ db: ctx.storage.db, cognitive: ctx.cognitive });
+    const path = '/api/cognitive/connection';
+    const dueAt = Date.now() + 3600_000;
+    let page = await api.handle({ path, method: 'GET', query: { scopeKey: key } });
+    for (const action of ['bookmark', 'allow', 'schedule']) {
+      const { version } = page.body as { version: string };
+      page = await api.handle({ path, method: 'POST', body: { scopeKey: key, sourceId: original.id, version, confirm: true,
+        action, ...(action === 'schedule' ? { dueAt } : {}) } });
+      expect(page.status).toBe(200);
+    }
+    const send = (bot: Context, text: string) => bot.ingress.submit(privateEvent({ platform: 'optional', scopeKey: key, text }));
+    const label = '当前私聊授权的临时参考';
+    expect(connectionFollowups(ctx.storage.db, key, dueAt)).toHaveLength(1);
+    await send(ctx, '明天如何安排行程？');
+    expect(JSON.stringify(llm.calls.at(-1)?.messages)).toContain(label);
+    const paused = await boot(mode);
+    const withdrawal = '别再提醒我了。';
+    await send(paused.ctx, withdrawal);
+    expect(paused.ctx.cognitive.recentAtoms(key).find(a => a.content === withdrawal)?.meta.sessionOnly).toBe(true);
+    expect(paused.llm.calls).toHaveLength(1);
+    expect(JSON.stringify(paused.llm.calls[0]!.messages)).not.toContain(label);
+    const resumed = await boot();
+    expect(connectionFollowups(resumed.ctx.storage.db, key, dueAt)).toEqual([]);
+    await send(resumed.ctx, '今天如何安排行程？');
+    expect(resumed.llm.calls).toHaveLength(1);
+    expect(JSON.stringify(resumed.llm.calls[0]!.messages)).not.toContain(label);
+    expect(searchAtomsFts(resumed.ctx.storage.db, '提醒')).toEqual([]);
+  });
+
   it('长期上下文只读取可见画像，跳过自动召回时不注入角色经历', async () => {
     const { ctx } = await boot();
     const { personas, privacy, coreBlocks } = ctx.cognitive;

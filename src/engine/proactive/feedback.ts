@@ -8,6 +8,7 @@ import type {
 import type { Database } from 'better-sqlite3';
 import type { createProactiveConfigStore } from '../../ledger/proactive-config.ts';
 import type { ObservedTurnInput } from '../contracts.ts';
+import { ProactiveTimezoneError } from './validation.ts';
 
 interface FeedbackRow {
   id: number;
@@ -125,13 +126,17 @@ export function createProactiveInputObserver(
   const applyFeedback = db.transaction((input: ObservedTurnInput, synthetic: boolean): void => {
     const { scopeKey, receivedAt } = input;
     if (!synthetic) {
-      const { effective, stored } = configStore.get(scopeKey);
-      const hush = effective.hush;
+      let current: ReturnType<typeof configStore.get> | undefined;
+      try { current = configStore.get(scopeKey); }
+      catch (error) { if (!(error instanceof ProactiveTimezoneError)) throw error; }
+      const hush = current ? current.effective.hush : configStore.hushForFeedback(scopeKey);
       const body = input.text.trim();
       if (hush?.enabled && body.length > 0 && body.length <= (hush.maxMessageChars ?? 24)) {
         const normalizedBody = body.toLowerCase();
         const matches = hush.keywords?.some((keyword) => normalizedBody.includes(keyword.toLowerCase()));
         if (matches && feedback.recordHush(scopeKey, receivedAt, Math.max(30, hush.windowSec ?? 180) * 1_000) > 0) {
+          if (!current) return; // Sending is already blocked; keep the invalid configuration untouched.
+          const { effective, stored } = current;
           const cooldownMs = Math.max(0, Math.floor(hush.cooldownMinutes ?? 180)) * 60_000;
           const suppressedUntil = Math.max(effective.suppressedUntil ?? 0, receivedAt + cooldownMs);
           configStore.set(scopeKey, { ...effective, timezone: stored?.timezone, suppressedUntil }, receivedAt);

@@ -20,7 +20,9 @@ const origins = new WeakMap<Database, { scopeKey: ScopeKey; field: PortraitField
 const sources = new Set(['manual', 'review', 'block', 'suggestion', 'restore']);
 const maxBytes = 512 * 1024;
 
-function invalid(): never { throw new Error('invalid portrait journal'); }
+export class InvalidPortraitState extends Error {}
+
+function invalid(): never { throw new InvalidPortraitState('invalid portrait journal'); }
 
 function storageKey(scopeKey: ScopeKey, uid?: string) {
   const scope = parseScopeKey(scopeKey);
