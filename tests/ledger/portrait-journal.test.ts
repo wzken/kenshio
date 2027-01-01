@@ -26,7 +26,7 @@ function setup() {
 describe('Scoped portrait journal', () => {
   it('reads defaults without creating data; preserves isolated histories and policy across reopening the database', () => {
     const { db, store } = setup();
-    const count = () => db.prepare('SELECT count(*) FROM ledger_meta').pluck().get();
+    const count = () => db.prepare('SELECT count(*) FROM portrait_policies').pluck().get();
     const rows = count();
     expect(readPortraitJournal(db, scopeKey)).toEqual({ revision: 0, protectedFields: [], suggestionsEnabled: true, history: [], dismissed: [] });
     expect(count()).toBe(rows);
@@ -138,19 +138,21 @@ describe('Scoped portrait journal', () => {
     expect(() => store.upsert({ ...block, content: '不保留' })).toThrow('test abort');
     expect(readPortraitJournal(db, scopeKey)).toEqual(previous);
     db.exec('DROP TRIGGER abort_field');
-    const raw = db.prepare<unknown[], string>("SELECT value FROM ledger_meta WHERE key LIKE 'portrait-journal:%' AND value LIKE ?").pluck();
-    const local = raw.get('%甲%')!;
-    const wrong = raw.get('%乙%')!;
-    const set = db.prepare('UPDATE ledger_meta SET value=? WHERE value=?');
-    for (const broken of ['{', wrong, ' '.repeat(512 * 1024 + 1), local.replace('"block"', '"corrupt"')]) {
-      const row = db.prepare<unknown[], string>('SELECT key FROM ledger_meta WHERE value=?').pluck().get(local)!;
-      expect(set.run(broken, local).changes).toBe(1);
+    expect(() => db.prepare("UPDATE portrait_policies SET protected_json='{' WHERE scope_key=?").run(scopeKey)).toThrow();
+    expect(() => db.prepare('UPDATE portrait_history SET scope_key=? WHERE scope_key=?').run(scopeKey, other)).toThrow();
+    const set = db.prepare('UPDATE portrait_policies SET protected_json=? WHERE scope_key=?');
+    for (const broken of ['["summary","summary"]', '["wrong"]', ' '.repeat(512 * 1024 + 1) + '[]']) {
+      expect(set.run(broken, scopeKey).changes).toBe(1);
       expect(() => readPortraitJournal(db, scopeKey)).toThrow('invalid portrait journal');
       expect(() => updatePortraitPolicy(db, scopeKey, undefined, { protectedFields: [] })).toThrow('invalid portrait journal');
       expect(() => store.remove(scopeKey, key)).toThrow('invalid portrait journal');
       expect(store.get(scopeKey, key)?.content).toBe('甲');
-      expect(db.prepare('UPDATE ledger_meta SET value=? WHERE key=? AND value=?').run(local, row, broken).changes).toBe(1);
+      expect(set.run('[]', scopeKey).changes).toBe(1);
     }
+    db.prepare('UPDATE portrait_history SET revision=99 WHERE scope_key=?').run(other);
+    db.prepare('UPDATE portrait_history SET scope_key=? WHERE scope_key=?').run(scopeKey, other);
+    expect(() => readPortraitJournal(db, scopeKey)).toThrow('invalid portrait journal');
+    expect(() => readPortraitJournal(db, other)).toThrow('invalid portrait journal');
   });
 
   it('rejects unsupported policy and evidence values without overwriting prior records', () => {

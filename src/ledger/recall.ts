@@ -22,7 +22,8 @@ import { calendarRecallClause, timeCandidateSeqs, withoutCalendarExpression } fr
 import { memoryMeta } from './source-trust.ts';
 import { createPrivacyWall, MEMBER_ALIAS_TTL_MS } from './privacy.ts';
 import { claimMediaText } from './claim-media.ts';
-import { LONG_TERM_SOURCE_SQL } from './learning-policy.ts';
+import { learnableAtomSql } from './learning-policy.ts';
+import { memoryConsentSnapshot, memoryConsentSql } from './memory-consent.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { classifyTemporalClaim, temporalIntent, temporalPrefix } from './temporal-claim.ts';
 import { retentionFactors } from './retention.ts';
@@ -677,6 +678,8 @@ function createEngine(db: Database, options: RecallOptions, inspection?: Inspect
       const startedAt = performance.now();
       const candidateLimit = Math.max(1, Math.floor(query.candidateLimit ?? defaultCandidateLimit));
       const viewer = { ...query.viewer, now: query.viewer.now ?? Date.now() };
+      const consent = memoryConsentSnapshot(db, viewer.scopeKey);
+      const viewerVeto = viewer.chatType === 'private' && consent.topics.length > 0;
       const scopes = privacy.recallScopes(viewer);
       // Public records in other scopes are still outside this experiment. Constrain every
       // path before scoring, including FTS limits, vector neighbors, time and graph seeds.
@@ -693,11 +696,12 @@ function createEngine(db: Database, options: RecallOptions, inspection?: Inspect
       const dateFilter = query.automatic && calendar?.constrainRecall ? calendar : undefined;
       const calendarMs = performance.now() - timeStarted;
       const baseClause: PrivacyClause = {
-        sql: `(${privacyClause.sql}) AND ${LONG_TERM_SOURCE_SQL} AND (a.expires_at IS NULL OR a.expires_at > ?)
+        sql: `(${privacyClause.sql}) AND ${learnableAtomSql('a')}
+              ${viewerVeto ? `AND ${memoryConsentSql('a', 'viewer')}` : ''} AND (a.expires_at IS NULL OR a.expires_at > ?)
               ${excluded.length > 0 ? `AND a.id NOT IN (${placeholders(excluded.length)})` : ''} ${reviewedEvidence}
               ${intent === 'current' ? `AND (a.kind <> 'claim' OR (CASE WHEN json_valid(a.meta) THEN
                 COALESCE(json_extract(a.meta,'$.temporal'),'current')='current' AND json_extract(a.meta,'$.openLoop.status') IS NULL ELSE 0 END))` : ''}`,
-        params: [...privacyClause.params, viewer.now, ...excluded],
+        params: [...privacyClause.params, ...(viewerVeto ? [viewer.scopeKey] : []), viewer.now, ...excluded],
       };
       const clause: PrivacyClause = dateFilter ? {
         sql: `${baseClause.sql} AND (${dateFilter.sql})`,
@@ -784,6 +788,8 @@ function createEngine(db: Database, options: RecallOptions, inspection?: Inspect
         const weight = weights[result.path];
         let added = 0;
         result.rows.forEach((row, rank) => {
+          // SQLite lower() is ASCII-only; apply the owner's Unicode-normalized veto before exposing a preview.
+          if (viewerVeto && consent.restricted(`${row.content}\n${row.enriched_text ?? ''}`)) return;
           const strength = result.path === 'graph' ? graphStrengths.get(row.seq) ?? 0 : 1;
           const increment = weight * strength / (rrfK + rank + 1);
           if (inspection) {
@@ -884,7 +890,7 @@ function createEngine(db: Database, options: RecallOptions, inspection?: Inspect
         const media = row.kind === 'claim' ? claimMediaText(db, privacy, viewer, {
           scopeKey: row.scope_key as ScopeKey, visibility: row.visibility,
         }, row.media_sha256, row.meta) : '';
-        const enrichedText = [row.enriched_text, media].filter(Boolean).join('\n  ');
+        const enrichedText = [row.enriched_text, consent.restricted(media) ? '' : media].filter(Boolean).join('\n  ');
         return [seq, toHit(row, Number(entry.score.toFixed(6)), [...entry.paths], graphStrengths.get(seq), enrichedText)];
       }));
       const reserve = [...hitsBySeq.values()].find(isGraphReserve);

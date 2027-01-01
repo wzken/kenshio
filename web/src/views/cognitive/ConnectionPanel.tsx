@@ -54,7 +54,7 @@ function Decision({ pending, close, saved }: { pending: Pending; close: (reload?
     state: `仅标记本人自述「${row.state}」，不作心理判断。有效期从发言时刻开始；默认不交给模型，不会触发主动联系。`,
     allow: `允许本私聊的正常回复在有效期内参考「${row.state || row.topic}」和时间。若配置外部模型，该标签会随请求发送。不会自动安排关心。`,
     deny: '停止将此标签作为单独的临时参考。原话仍可能在近期会话中出现，不会取消已有的关心安排。',
-    schedule: `授权在这个私聊里就「${row.topic}」关心一次。需要主动关心策略同时允许，受安静时段和频率限制；到期后 24 小时仍未发送就失效。`,
+    schedule: `只创建「${row.topic}」的一次关心提案，不给对方发消息。本人须在此私聊发送「查看关心安排」并回复确认码。改期后须重新确认，仍受主动策略限制；到期后 24 小时失效。`,
     cancel: '取消这条尚未发送的关心安排。保留收藏，不改变其他活动和全局策略。',
     close: '将此项标为结束，停止临时引用和后续关心。保留原话和标记记录。',
     remove: '移除此项标记并撤回它的引用及关心安排，不删除原始对话。已尝试投递的活动不会因重新收藏而再次发送。',
@@ -112,7 +112,7 @@ function Item({ row, now, writable, ask, onJump, filterAuthor }: Pick<Connection
       {(row.stop || row.care || row.careUsed || row.allowed || row.until) && <div className="cn-status">
         {row.stop && <span>{row.stop}</span>}
         {row.allowed ? <span>已授权本私聊引用 · 至 {time(row.referenceUntil)}</span> : row.until && !ended && <span>仅在此页登记 · 至 {time(row.until)}</span>}
-        {row.care && <span>关心 · {careText[row.care.status]} · {time(row.care.dueAt)}</span>}
+        {row.care && <span>关心 · {row.care.status === 'scheduled' && !row.care.confirmed ? '待本人确认' : careText[row.care.status]} · {time(row.care.dueAt)}</span>}
         {row.careUsed && !row.care && <span>此活动已尝试投递，不重复安排关心</span>}
       </div>}
       {writable && <div className="cn-operations">
@@ -198,7 +198,7 @@ function Board({ scopeKey, writable, onJump, onCare }: ConnectionProps) {
     </div>
     <p className="cn-note"><Clock3 size={14} />{!writable ? '当前只读，切换为「读写与学习」并重启后可更改。' : group ? '点发言者可只看本人。群内收藏不会用于私聊或主动关心。'
       : tab === 'states' ? '只记录明确的第一人称短句，最多保留 72 小时，不写入画像。数字为当前有效项。'
-      : '收藏默认不发消息。仅明确活动可另行安排关心；心情自述只支持短期标记。'}</p>
+      : '收藏不会发消息。关心提案须由本人在私聊发送「查看关心安排」并回复确认码；本人可随时说「暂停主动关心」。'}</p>
     {notice && <p className="cn-notice" role="status">{notice}</p>}
     {current?.error ? <div className="memory-empty" role="alert">{current.error}<Button size="sm" onClick={refresh}>重试</Button></div>
       : !data ? <p className="memory-empty" role="status">正在读取互动记录…</p>

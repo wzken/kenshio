@@ -27,7 +27,9 @@ import { createPersonaStore, validatePersonaSelfMemoryContent } from './personas
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { applySupersede, rollbackSupersede, rollbackSupersedeBatch } from './supersede.ts';
 import { persistedClaimTrustRank } from './source-trust.ts';
-import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
+import { retireBlock, retiredRevision } from './maintenance-store.ts';
+import { memoryConsentSnapshot } from './memory-consent.ts';
+import { permitsClaim } from './learning-policy.ts';
 import { journalCoreChange } from './portrait-journal.ts';
 import { assertMemberWrite } from './member-portrait.ts';
 import { classifyTemporalClaim } from './temporal-claim.ts';
@@ -88,8 +90,6 @@ function normalizeAnchors(anchors: readonly string[] | undefined): string {
 }
 
 export function coreBlockStore(db: Database): CoreBlockStore {
-  const retiredRevisionKey = (scopeKey: ScopeKey, key: string, personaId?: string) =>
-    `core-block-retired-revision:${JSON.stringify([scopeKey, personaId ?? null, key])}`;
   const blockAt = (scopeKey: ScopeKey, key: string, personaId?: string) =>
     db.prepare<unknown[], Pick<CoreBlock, 'revision' | 'content' | 'visibility'>>(
       'SELECT revision, content, visibility FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?')
@@ -127,8 +127,9 @@ export function coreBlockStore(db: Database): CoreBlockStore {
           throw new Error(`core block revision conflict: expected ${input.expectedRevision}`);
         }
         journalCoreChange(db, input.scopeKey, input.key, input.personaId, priorBlock, input);
-        const previous = current ?? Number(getLedgerMeta(db, retiredRevisionKey(input.scopeKey, input.key, input.personaId)) ?? 0);
+        const previous = current ?? retiredRevision(db, input.scopeKey, input.key, input.personaId);
         const revision = previous + 1;
+        if (!Number.isSafeInteger(revision) || revision < 1) throw new Error('Invalid core revision');
         db.prepare(
           `INSERT INTO core_blocks (scope_key, key, visibility, label, content, revision, updated_at, meta, persona_id)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -147,7 +148,7 @@ export function coreBlockStore(db: Database): CoreBlockStore {
         const priorBlock = blockAt(scopeKey, key, personaId);
         if (!priorBlock) return false;
         journalCoreChange(db, scopeKey, key, personaId, priorBlock);
-        setLedgerMetaValue(db, retiredRevisionKey(scopeKey, key, personaId), String(priorBlock.revision));
+        retireBlock(db, scopeKey, key, personaId, priorBlock.revision);
         db.prepare('DELETE FROM core_blocks WHERE scope_key = ? AND key = ? AND persona_id IS ?').run(scopeKey, key, personaId ?? null);
         db.prepare(`UPDATE memory_review_queue SET status = 'stale', resolved_at = ?
           WHERE scope_key = ? AND persona_id IS ? AND dedupe_key = ? AND kind = 'core_block_proposal' AND status = 'pending'`)
@@ -253,7 +254,8 @@ export function createCognitiveLedger(db: Database, mode: LearningPolicy = () =>
       if (!personas.get(input.personaId)) throw new Error(`persona not found: ${input.personaId}`);
       validatePersonaSelfMemoryContent(input.content);
     }
-    const sessionOnly = mode() !== 'full' || input.meta?.sessionOnly === true;
+    const sessionOnly = mode() !== 'full' || input.meta?.sessionOnly === true || (input.kind === 'utterance'
+      && [input.content, input.enrichedText ?? ''].some(memoryConsentSnapshot(db, input.scopeKey).restricted));
     const meta = sessionOnly ? { ...input.meta, sessionOnly: true } : input.meta ?? {};
     const id = input.id ?? `${input.kind}-${randomUUID()}`;
     const info = db.prepare(
@@ -283,6 +285,7 @@ export function createCognitiveLedger(db: Database, mode: LearningPolicy = () =>
     appendClaim(input: ClaimInput): AtomRecord {
       requireLearning();
       return db.transaction(() => {
+        if (!permitsClaim(db, input)) throw new Error('当前私聊对该主题或记忆来源有限制');
         if (input.subjectKey) assertMemberWrite(db, input.scopeKey, input.subjectKey, input.personaId);
         const atom = insertAtom({ ...input, kind: 'claim' });
         for (const sourceId of input.sourceAtomIds ?? []) {
@@ -381,7 +384,7 @@ export function createCognitiveLedger(db: Database, mode: LearningPolicy = () =>
           ...(target.expiresAt !== undefined ? { expiresAt: target.expiresAt } : {}),
           evidence: input.reason ?? 'manual forget',
           ...(input.now !== undefined ? { createdAt: input.now } : {}),
-        });
+        }, { tombstone: true });
         // tombstone 自身不再活跃：它只是 SUPERSEDES 边的载体，不能重新出现在召回里。
         const tombstone = db.prepare('SELECT * FROM atoms WHERE id = ?').get(result.claim.id) as Row;
         const meta = { ...(parseJson(tombstone.meta, {}) as Record<string, unknown>), forgotten: true };

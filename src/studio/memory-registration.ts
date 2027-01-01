@@ -19,6 +19,7 @@ export function registerMemoryStudio(ctx: Context): void {
     const recall = ctx.get('recall');
     return createCognitiveApi({
       db: storage.db,
+      guide: { manager: ctx.get('pluginManager'), llm: ctx.get('llm') },
       timezone: () => readSystemSettings(storage.dataDir).timezone,
       cognitive: ctx.get('cognitive'),
       recall,

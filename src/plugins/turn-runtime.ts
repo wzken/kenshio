@@ -6,6 +6,7 @@ import { createIngress } from '../engine/ingress.ts';
 import { DEFAULT_PIPELINE_RUNTIME_CONFIG } from '../engine/pipeline.ts';
 import { createTurnRunner } from '../engine/turn-runner.ts';
 import { createInboundEnricher } from '../runtime/media-ingest.ts';
+import { readSystemSettings } from '../runtime/system-settings.ts';
 import { registerFlowStudio } from '../studio/flow-api.ts';
 
 export { FLOW_ROUTES as studioRoutes } from '../studio/flow-api.ts';
@@ -37,6 +38,7 @@ export function apply(ctx: Context, options: TurnRuntimeConfig = {}): void {
   const mediaIngestLog = pluginLogger(ctx, 'media-ingest');
   const runner = createTurnRunner({
     ctx, db, graph, actor, effects, platform, pipeline, governance, llm, media,
+    timezone: () => readSystemSettings(ctx.storage.dataDir).timezone,
     enricher: createInboundEnricher({
       media,
       ...(options.maxInboundAudioBytes ? { maxAudioBytes: options.maxInboundAudioBytes } : {}),

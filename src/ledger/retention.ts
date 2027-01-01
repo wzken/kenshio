@@ -1,15 +1,13 @@
 import type { Database, Statement } from 'better-sqlite3';
 import type { PrivacyClause, PrivacyWall, ScopeKey, Visibility } from '../contracts.ts';
-import { LONG_TERM_SOURCE_SQL } from './learning-policy.ts';
+import { learnableAtomSql } from './learning-policy.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
-import { setLedgerMetaValue } from './schema.ts';
 import { isMemorySourceTrust, memoryMeta, persistedClaimTrustRank } from './source-trust.ts';
 
 export type RetentionMode = 'auto' | 'boost' | 'lower';
 export const retentionMode = (mode: unknown): mode is RetentionMode => mode === 'auto' || mode === 'boost' || mode === 'lower';
 export const dayMs = 86_400_000;
-const prefix = 'claim-retention:1:';
 const meta = "(CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END)";
 export const protectedRetentionSql = `json_extract(${meta},'$.sourceTrust') IN ('admin_explicit','inbound_group','inbound_private')
   OR json_extract(${meta},'$.openLoop.status')='open'
@@ -24,12 +22,17 @@ export interface RetentionRow {
   lastAccessAt: number | null;
   expiresAt: number | null;
   meta: string;
-  preference: string | null;
+  preference: RetentionMode | null;
+  preferenceRevision: number | null;
+  preferenceScope: string | null;
+  preferenceAtom: string | null;
+  preferenceAt: number | null;
 }
 
 export const retentionColumns = `a.id, a.seq, a.visibility, a.created_at AS createdAt, a.access_count AS accessCount,
-  a.last_access_at AS lastAccessAt, a.expires_at AS expiresAt, a.meta, p.value AS preference`;
-export const preferenceJoin = `LEFT JOIN ledger_meta p ON p.key = '${prefix}' || a.seq`;
+  a.last_access_at AS lastAccessAt, a.expires_at AS expiresAt, a.meta, p.mode AS preference,
+  p.revision AS preferenceRevision, p.scope_key AS preferenceScope, p.atom_id AS preferenceAtom, p.updated_at AS preferenceAt`;
+export const preferenceJoin = 'LEFT JOIN memory_retention p ON p.atom_seq = a.seq';
 
 // Narrower than recall: public hits from another conversation and authorized group hits in a
 // private session must NOT acquire a cross-session preference, or appear in the local list.
@@ -39,7 +42,7 @@ export function retentionClause(privacy: PrivacyWall, scopeKey: ScopeKey, now: n
   const wall = privacy.clause({ scopeKey, network: scope.network, chatType: scope.chatType, now }, 'a');
   return {
     sql: `a.scope_key = ? AND a.kind = 'claim' AND a.persona_id IS NULL AND a.is_active = 1
-      AND (a.expires_at IS NULL OR a.expires_at > ?) AND (${wall.sql}) AND ${LONG_TERM_SOURCE_SQL}
+      AND (a.expires_at IS NULL OR a.expires_at > ?) AND (${wall.sql}) AND ${learnableAtomSql('a')}
       AND a.subject_key NOT GLOB 'user:*:portrait.*' AND length(trim(a.content)) > 0
       AND COALESCE(json_type(${meta}, '$.portrait'),'false')='false'
       AND COALESCE(json_type(${meta}, '$.entityAnchor'),'false')='false'
@@ -52,15 +55,12 @@ export function retentionClause(privacy: PrivacyWall, scopeKey: ScopeKey, now: n
 function invalid(): never { throw new Error('Invalid retention preference'); }
 
 function readPreference(scopeKey: ScopeKey, row: RetentionRow): { mode: RetentionMode; revision: number } {
-  if (row.preference === null) return { mode: 'auto', revision: 0 };
-  if (typeof row.preference !== 'string' || row.preference.length > 8192) invalid();
-  let value: unknown;
-  try { value = JSON.parse(row.preference); } catch { invalid(); }
-  if (!value || typeof value !== 'object' || Array.isArray(value)) invalid();
-  const p = value as Record<string, unknown>;
-  if (Object.keys(p).length !== 5 || p.scopeKey !== scopeKey || p.atomId !== row.id || p.seq !== row.seq
-    || !retentionMode(p.mode) || typeof p.revision !== 'number' || !Number.isSafeInteger(p.revision) || p.revision < 1) invalid();
-  return { mode: p.mode, revision: p.revision };
+  const { preference: mode, preferenceRevision: revision, preferenceAt: at } = row;
+  if (mode === null && revision === null) return { mode: 'auto', revision: 0 };
+  if (!retentionMode(mode) || row.preferenceScope !== scopeKey || row.preferenceAtom !== row.id
+    || revision === null || !Number.isSafeInteger(revision) || revision < 1
+    || at === null || !Number.isSafeInteger(at) || at < 0) invalid();
+  return { mode, revision };
 }
 
 // Decay only after the existing hot-to-cold grace period. A recent read can bring a
@@ -93,9 +93,11 @@ export function setRetentionPreference(db: Database, scopeKey: ScopeKey, row: Re
   if (!db.inTransaction || !retentionMode(mode) || (mode === 'lower' && score.protectedReason)
     || mode === score.mode || !Number.isSafeInteger(score.revision + 1)) invalid();
   // Retain revision even after reset so that an old confirmation cannot survive an ABA cycle.
-  const next = JSON.stringify({ scopeKey, atomId: row.id, seq: row.seq, mode, revision: score.revision + 1 });
-  if (next.length > 8192) invalid();
-  setLedgerMetaValue(db, `${prefix}${row.seq}`, next, now);
+  const written = db.prepare(`INSERT INTO memory_retention (atom_seq, atom_id, scope_key, mode, revision, updated_at)
+    VALUES (?,?,?,?,?,?) ON CONFLICT(atom_seq) DO UPDATE SET mode=excluded.mode, revision=excluded.revision, updated_at=excluded.updated_at
+    WHERE atom_id=excluded.atom_id AND scope_key=excluded.scope_key AND revision=excluded.revision-1`)
+    .run(row.seq, row.id, scopeKey, mode, score.revision + 1, now);
+  if (written.changes !== 1) invalid();
 }
 
 type Lookup = { privacy: PrivacyWall; statements: Map<string, Statement<unknown[], RetentionRow>> };

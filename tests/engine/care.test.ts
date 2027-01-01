@@ -53,6 +53,8 @@ function setup(change: Partial<ProactiveSchedulerOptions> = {}, unknown = false)
       book.items.push({ sourceId, savedAt: at - 2 * hour, allow: false,
         care: { id, status: 'scheduled', dueAt, expiresAt: dueAt + 24 * hour } });
       saveConnectionBook(db, book, at - 2 * hour);
+      db.prepare(`INSERT INTO companion_consents (scope_key, source_id, attendee, appointment_id, due_at, confirmed_at)
+        VALUES (?,?,?,?,?,?)`).run(scopeKey, sourceId, authorId, id, dueAt, at - 2 * hour);
     }).immediate();
     return { sourceId, id };
   };
@@ -115,7 +117,7 @@ describe('一次性私聊陪伴', () => {
   it('预约状态写入失败不吞掉送达反馈，已投递的 outbox 仍会阻止再次发送', async () => {
     const { db, scheduler, schedule, deliver, feedback } = setup();
     schedule(); saveCare(db, scopeKey, 0, policy);
-    db.exec(`CREATE TEMP TRIGGER fail_book BEFORE UPDATE ON ledger_meta WHEN NEW.key GLOB 'connection:*'
+    db.exec(`CREATE TEMP TRIGGER fail_book BEFORE UPDATE ON relationship_books
       BEGIN SELECT RAISE(ABORT, 'book unavailable'); END`);
     await scheduler.tick(); await scheduler.tick();
     expect(readConnectionBook(db, scopeKey).items[0]?.care?.status).toBe('scheduled');
@@ -273,7 +275,7 @@ describe('一次性私聊陪伴', () => {
     expect(care({ db, cognitive }, observation).status).toBe(200);
     const readonly = createCognitiveLedger(db, () => 'readonly');
     expect(care({ db, cognitive: readonly }, { method: 'POST', path: observation.path, body: { scopeKey, ...save } }).status).toBe(403);
-    db.prepare('UPDATE ledger_meta SET value=? WHERE key=?').run('bad', `private-care:1:${scopeKey}`);
+    db.prepare('UPDATE care_policies SET start_time=? WHERE scope_key=?').run('99:99', scopeKey);
     expect(() => scheduler.inspectCare(scopeKey, at)).toThrow();
     expect(post({ ...save, revision: 2 }).status).toBe(503);
     careInspectors.delete(db); expect(care({ db, cognitive }, observation).status).toBe(503);

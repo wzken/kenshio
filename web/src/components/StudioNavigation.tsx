@@ -1,11 +1,11 @@
 import * as React from 'react';
 import {
   ArrowLeft, ChartNoAxesCombined, ChevronDown, EllipsisVertical, FileText, LogOut,
-  BookOpenText, Images, ContactRound, Layers3, Route, SlidersHorizontal,
   Menu, MessageCircle, MessagesSquare, Moon, PanelLeftClose, PanelLeftOpen, Pin, PinOff,
   Search, Settings, ShieldCheck, Sparkles, Sun, Workflow, type LucideIcon,
 } from 'lucide-react';
 import { DropdownMenu } from './ui/coss';
+import { MemoryNavigation } from './MemoryNavigation';
 import { PRIMARY_NAV_ITEMS, resolveExtensionIcon, type ExtPageDescriptor, type PrimaryNavId, type ResolvedRoute, type SubTabSpec } from '../navigation';
 import './studio-navigation.css';
 
@@ -117,26 +117,10 @@ export function StudioNavigation({ route, activeExtension, title, compact, drawe
 }
 
 const dataIcons: Record<string, LucideIcon> = { stats: ChartNoAxesCombined, conversations: MessagesSquare, logs: FileText, trace: Workflow };
-const memoryTools: Record<string, [LucideIcon, string, string]> = {
-  space: [BookOpenText, '记忆', '查找记忆、核对来源与星图'],
-  media: [Images, '媒体', '浏览素材、整理表情包'],
-  personas: [ContactRound, '人格', '编辑人格与会话绑定'],
-  wm: [Layers3, '上下文', '查看工作记忆与召回结果'],
-  flow: [Route, '决策', '回放处理步骤与预演'],
-  memory: [SlidersHorizontal, '设置', '管理记忆与学习方式'],
-};
-export function StudioTabs({ items, route, select }: { items: readonly SubTabSpec[]; route: ResolvedRoute; select: (id: string) => void }) {
+export function StudioTabs({ items, route, select, proactiveAvailable }: { items: readonly SubTabSpec[]; route: ResolvedRoute; select: (id: string) => void; proactiveAvailable?: boolean }) {
+  if (route.nav === 'cognitive') return <MemoryNavigation items={items} route={route} select={select} proactive={!!proactiveAvailable} />;
   const current = items.find(tab => tab.id === route.subTab) ?? items[0];
   if (items.length < 2) return null;
-  if (route.nav === 'cognitive') return <nav className="memory-tools" aria-label="记忆与媒体分区">
-    {items.map(({ id, label }) => {
-      const [Icon, short, hint] = memoryTools[id];
-      return <button type="button" key={id} data-tool={id} aria-label={label} title={hint}
-        aria-current={id === current?.id ? 'page' : undefined} onClick={() => { if (id !== current?.id) select(id); }}>
-        <Icon aria-hidden="true" /><span>{label}</span><span>{short}</span>
-      </button>;
-    })}
-  </nav>;
   return <nav className="studio-tabs kenshio-no-scrollbar" aria-label="页面分区">
     {items.map(({ id, label }) => {
       const Icon = route.nav === 'observability' ? dataIcons[id] : undefined;

@@ -12,6 +12,7 @@
 
 ## 调用路径与验证
 
+- 当前开发分支的归档预检和实际应用都在只读连接上调用 `assertBackupLedger`，核对主库格式 10、布局及外键。即使应用版本相同，格式 9、缺表或仅有空库的备份也会在关闭运行库前被拒绝。仅“槽位文件校验通过”不等于可以恢复。
 - [维护面板](../../web/src/views/SecurityMaintenancePanel.tsx) → [维护插件](../../plugins/ext-maintenance.ts) 的 `preCheckRestore`、`applyRestore`。增量仍需同时提供原基准；SHA-256 校验不能证明来源可信。
 - [系统设置](../../src/runtime/system-settings.ts) → [WebUI 认证](../../src/plugins/webui/auth-session.ts)；[治理服务](../../src/plugins/governance/index.ts)在发布新配置前核验[治理快照](../../src/plugins/governance/store.ts)。
 - 临时夹具验证：`node_modules/.bin/vitest run tests/plugins/{ext-maintenance,maintenance-restore,auth-recovery-login,webui-totp-state}.test.ts tests/{governance,system-settings}.test.ts --silent`。覆盖全量与增量、不同版本和缺失标志、拒绝省略范围、局部恢复、回滚和会话吊销、2FA、旧配置拒绝及名单隔离。

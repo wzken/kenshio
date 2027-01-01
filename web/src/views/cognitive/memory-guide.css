@@ -1,0 +1,43 @@
+.memory-guide { margin-block: 0 14px; font-size: 13px; line-height: 1.6; color: var(--coss-text); }
+.memory-guide header, .memory-guide .mg-actions, .memory-guide .mg-sections,
+.memory-guide .mg-heading, .memory-guide li strong { display: flex; align-items: center; gap: 8px; }
+.memory-guide header { padding: 13px 16px; justify-content: space-between; gap: 12px; }
+.memory-guide .mg-actions, .memory-guide .mg-sections { flex-wrap: wrap; gap: 5px; }
+.memory-guide .mg-actions { justify-content: flex-end; }
+.memory-guide .mg-heading { text-align: left; min-width: 0; gap: 11px; cursor: pointer; flex: 1; }
+.memory-guide svg, .mg-dialog svg { flex: none; }
+.memory-guide .mg-heading > svg:first-child, .mg-dialog svg { color: var(--coss-brand-fg); }
+.memory-guide .mg-heading > svg:last-child { color: var(--coss-muted); }
+.memory-guide .mg-heading[aria-expanded=true] > svg:last-child { transform: rotate(180deg); }
+.memory-guide strong, .mg-dialog strong { color: var(--coss-text); font-weight: 600; font-size: 14px; }
+.memory-guide .mg-heading b { font-size: 11px; color: var(--coss-brand-fg); background: var(--coss-brand-soft); padding: 3px 7px; border-radius: 7px; margin-left: 8px; font-weight: 500; }
+.memory-guide small, .mg-dialog small { display: block; font-size: 12px; color: var(--coss-muted); margin-top: 3px; }
+.memory-guide .mg-body { border-top: 1px solid var(--coss-border); padding: 12px 16px; }
+.memory-guide ul { margin: 8px 0 10px; }
+.memory-guide li { min-height: 45px; display: grid; grid-template-columns: 108px 1fr auto; gap: 10px; align-items: center; padding-block: 6px; }
+.memory-guide li + li { border-top: 1px solid var(--coss-border); }
+.memory-guide li strong { font-size: 13px; }
+.memory-guide li span, .memory-guide .mg-body p { color: var(--coss-muted); font-size: 12px; }
+.memory-guide li[data-state=ok] strong svg { color: var(--coss-success-fg, var(--coss-brand-fg)); }
+.memory-guide li[data-state=note] strong svg { color: var(--coss-muted); }
+.memory-guide li[data-state=warning] strong svg, .memory-guide .mg-warning { color: var(--coss-warning-fg, var(--coss-danger-fg)); }
+.memory-guide .mg-warning { margin: 0 16px 12px; }
+.mg-dialog { display: grid; gap: 13px; line-height: 1.7; font-size: 13px; }
+.mg-dialog p { color: var(--coss-muted); }
+.mg-dialog .mg-modes { display: grid; gap: 8px; }
+.mg-dialog .mg-modes button { display: grid; grid-template-columns: auto 1fr auto; gap: 12px; align-items: center; padding: 12px 15px; cursor: pointer; border: 1px solid var(--coss-border); border-radius: 12px; text-align: left; }
+.mg-dialog .mg-modes button:hover { background: var(--coss-surface-subtle); }
+.mg-dialog .mg-modes button[aria-pressed=true] { border-color: var(--coss-brand-border, var(--coss-brand-fg)); background: var(--coss-brand-soft); }
+.mg-dialog .mg-modes button:focus-visible { outline: 2px solid var(--coss-brand-fg); }
+@container memory (max-width: 720px) {
+  .memory-guide header { align-items: stretch; flex-direction: column; padding: 12px; gap: 9px; }
+  .memory-guide .mg-actions { justify-content: flex-start; }
+  .memory-guide .mg-heading span { flex: 1; }
+  .memory-guide .mg-body { padding-inline: 12px; }
+  .memory-guide li { grid-template-columns: 1fr auto; gap: 3px 8px; padding-block: 8px; }
+  .memory-guide li span { grid-column: 1 / -1; }
+  .memory-guide li button { grid-column: 2; grid-row: 1; }
+}
+@container memory (max-width: 370px) {
+  .memory-guide .mg-actions button { padding-inline: 7px; }
+}

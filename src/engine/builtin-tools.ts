@@ -15,6 +15,7 @@ import type {
 } from '../contracts.ts';
 import { PERSONA_SELF_SCOPE_RE } from '../contracts.ts';
 import { readMemoryEvidence } from '../ledger/evidence.ts';
+import { memoryConsentSnapshot } from '../ledger/memory-consent.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
 import { SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { writeUntrustedClaim } from '../ledger/review-resolution.ts';
@@ -367,6 +368,12 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
       call.signal.throwIfAborted();
       try {
         let result: string | ReplyContent;
+        if (name === 'memory_save' || name === 'memory_supersede' || name === 'memory_recall') {
+          const consent = memoryConsentSnapshot(options.db, viewer.scopeKey);
+          if (consent.restricted([event.text, str(args, 'query'), str(args, 'content'), str(args, 'subjectKey')].join('\n'))) {
+            return { ok: false, reason: '本人已限制该话题的记忆使用' };
+          }
+        }
         if (name === 'memory_recall') {
           const query = str(args, 'query');
           if (!query || !options.recall) return { ok: false, reason: '缺少检索能力' };
@@ -387,7 +394,9 @@ export function createBuiltinToolRegistry(options: BuiltinToolRegistryOptions): 
             && options.personas.get(personaContext.personaId)
             ? options.personas.listSelfMemories(personaContext.personaId, 4)
             : [];
-          const formatted = formatExplicitRecall(recalled, self, Math.min(maxChars, resultCharBudget));
+          const current = memoryConsentSnapshot(options.db, viewer.scopeKey);
+          const formatted = formatExplicitRecall(recalled, self.filter(row => !current.restricted(row.content)), Math.min(maxChars, resultCharBudget));
+          if (current.restricted(formatted.content)) return { ok: false, reason: '本人已限制该话题的记忆使用' };
           if (formatted.atomIds.length) options.onMemoryAccess?.(formatted.atomIds);
           return { ok: true, content: formatted.content, truncated: formatted.truncated };
         } else if (name === 'memory_evidence') {

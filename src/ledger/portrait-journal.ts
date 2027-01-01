@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type { ScopeKey, Visibility } from '../contracts.ts';
 import { portraitSpecs, type PortraitField, type PortraitHistoryEntry } from '../shared/portrait-fields.ts';
-import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
 import { parseScopeKey } from './scope-key.ts';
 
 export interface PortraitJournal {
@@ -24,11 +23,11 @@ export class InvalidPortraitState extends Error {}
 
 function invalid(): never { throw new InvalidPortraitState('invalid portrait journal'); }
 
-function storageKey(scopeKey: ScopeKey, uid?: string) {
+function memberKey(scopeKey: ScopeKey, uid?: string) {
   const scope = parseScopeKey(scopeKey);
   if (!scope || scope.network === 'persona' || scopeKey.length > 512 || (uid !== undefined &&
     (scope.chatType !== 'group' || typeof uid !== 'string' || !/^[A-Za-z0-9_.@-]{1,128}$/.test(uid)))) invalid();
-  return `portrait-journal:1:${JSON.stringify([scopeKey, uid ?? null])}`;
+  return uid ?? '';
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -50,7 +49,7 @@ function validEntry(item: unknown): item is PortraitHistoryEntry {
     && (item.claimIds === undefined || uniqueStrings(item.claimIds, 32, id => !!id.trim() && id.length <= 512 && !id.includes('\0')));
 }
 
-// Keep a binding inside the value too: a renamed/misplaced record must not surface another person's history.
+// Check the same journal shape on both sides of storage, before any history is exposed.
 function validate(raw: unknown, scopeKey: ScopeKey, uid?: string): PortraitJournal {
   if (!record(raw) || Object.keys(raw).length !== 7 || raw.scopeKey !== scopeKey || raw.uid !== (uid ?? null)
     || typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) || raw.revision < 1
@@ -64,21 +63,59 @@ function validate(raw: unknown, scopeKey: ScopeKey, uid?: string): PortraitJourn
   };
 }
 
-export function readPortraitJournal(db: Database, scopeKey: ScopeKey, uid?: string): PortraitJournal {
-  const raw = getLedgerMeta(db, storageKey(scopeKey, uid));
-  if (raw === undefined) return { revision: 0, protectedFields: [], suggestionsEnabled: true, history: [], dismissed: [] };
+type JournalPolicy = { revision: number; enabled: number; protected: string; dismissed: string; count: number };
+type HistoryRow = Omit<PortraitHistoryEntry, 'claimIds'> & { revision: number; claims: string | null };
+
+function decodeList(raw: string): unknown {
   if (typeof raw !== 'string' || Buffer.byteLength(raw) > maxBytes) invalid();
-  let value: unknown;
-  try { value = JSON.parse(raw); } catch { invalid(); }
-  return validate(value, scopeKey, uid);
+  try { return JSON.parse(raw); } catch { invalid(); }
 }
 
-function persist(db: Database, scopeKey: ScopeKey, uid: string | undefined, journal: PortraitJournal): PortraitJournal {
+export function readPortraitJournal(db: Database, scopeKey: ScopeKey, uid?: string): PortraitJournal {
+  const member = memberKey(scopeKey, uid);
+  const snapshot = () => {
+    const policy = db.prepare<unknown[], JournalPolicy>(`SELECT revision, suggestions_enabled AS enabled, protected_json AS protected,
+      dismissed_json AS dismissed, history_count AS count FROM portrait_policies WHERE scope_key=? AND uid=?`).get(scopeKey, member);
+    const rows = db.prepare<unknown[], HistoryRow>(`SELECT revision, id, changed_at AS at, field, source,
+      before_value AS before, after_value AS after, claim_ids_json AS claims FROM portrait_history
+      WHERE scope_key=? AND uid=? ORDER BY revision DESC LIMIT 31`).all(scopeKey, member);
+    if (!policy) {
+      if (rows.length) invalid();
+      return { revision: 0, protectedFields: [], suggestionsEnabled: true, history: [], dismissed: [] };
+    }
+    if (![0, 1].includes(policy.enabled) || policy.count !== rows.length) invalid();
+    const history = rows.map(({ revision, claims, ...entry }) => {
+      if (!Number.isSafeInteger(revision) || revision < 1 || revision > policy.revision) invalid();
+      return claims === null ? entry : { ...entry, claimIds: decodeList(claims) };
+    });
+    const journal = validate({ scopeKey, uid: uid ?? null, revision: policy.revision, suggestionsEnabled: policy.enabled === 1,
+      protectedFields: decodeList(policy.protected), dismissed: decodeList(policy.dismissed), history }, scopeKey, uid);
+    if (Buffer.byteLength(JSON.stringify(journal)) > maxBytes) invalid();
+    return journal;
+  };
+  return db.inTransaction ? snapshot() : db.transaction(snapshot)();
+}
+
+function persist(db: Database, scopeKey: ScopeKey, uid: string | undefined, journal: PortraitJournal, entry?: PortraitHistoryEntry): PortraitJournal {
+  const member = memberKey(scopeKey, uid);
   const data = { ...journal, scopeKey, uid: uid ?? null, revision: journal.revision + 1 };
   const result = validate(data, scopeKey, uid);
-  const raw = JSON.stringify(data);
-  if (Buffer.byteLength(raw) > maxBytes) invalid();
-  setLedgerMetaValue(db, storageKey(scopeKey, uid), raw);
+  if (!db.inTransaction || Buffer.byteLength(JSON.stringify(data)) > maxBytes) invalid();
+  const saved = db.prepare(`INSERT INTO portrait_policies(scope_key, uid, revision, suggestions_enabled, protected_json, dismissed_json, history_count)
+    VALUES (?,?,?,?,?,?,?) ON CONFLICT(scope_key, uid) DO UPDATE SET revision=excluded.revision,
+      suggestions_enabled=excluded.suggestions_enabled, protected_json=excluded.protected_json,
+      dismissed_json=excluded.dismissed_json, history_count=excluded.history_count WHERE revision=excluded.revision-1`)
+    .run(scopeKey, member, result.revision, Number(result.suggestionsEnabled), JSON.stringify(result.protectedFields),
+      JSON.stringify(result.dismissed), result.history.length);
+  if (saved.changes !== 1) invalid();
+  if (entry) {
+    db.prepare(`INSERT INTO portrait_history(scope_key,uid,revision,id,field,source,changed_at,before_value,after_value,claim_ids_json)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(scopeKey, member, result.revision, entry.id, entry.field, entry.source, entry.at,
+      entry.before, entry.after, entry.claimIds ? JSON.stringify(entry.claimIds) : null);
+    if (result.history.length === 30) db.prepare(`DELETE FROM portrait_history WHERE scope_key=? AND uid=? AND revision <
+      (SELECT revision FROM portrait_history WHERE scope_key=? AND uid=? ORDER BY revision DESC LIMIT 1 OFFSET 29)`)
+      .run(scopeKey, member, scopeKey, member);
+  }
   return result;
 }
 
@@ -124,7 +161,7 @@ export function recordPortraitEvent(db: Database, scopeKey: ScopeKey, uid: strin
     if (!validEntry(item)) invalid();
     if (event.before === event.after) return;
     journal.history = [item, ...journal.history.slice(0, 29)];
-    persist(db, scopeKey, uid, journal);
+    persist(db, scopeKey, uid, journal, item);
   }).immediate();
 }
 

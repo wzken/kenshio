@@ -19,8 +19,8 @@
 
 | 路由 | 实现与边界 |
 | --- | --- |
-| `#cognitive/space` | `SpaceLens` 在概览、清单、画像、星图和审核间切换。按完整 `scopeKey` 查看记录、来源与 `SUPERSEDES` 关系。共享清单不混入独立人格记忆。 |
-| `#cognitive/space/<tool>` | [记忆工具](../../web/src/views/cognitive/MemoryToolView.tsx)按需加载 `connection`、`care`、`dream`、`retention`、`lab`、`eval`、`cost`。只认白名单子路由，切换空间重建工具，清除未确认操作。 |
+| `#cognitive/space` | [记忆首页](../../web/src/views/cognitive/SpaceLens.tsx)展示体检和概览。主入口另有 `space/portraits`、`space/list`、`space/care` 和 `memory`。按完整 `scopeKey` 查看记录和来源，独立人格不混入。 |
+| `#cognitive/space/<tool>` | [分组导航](../../web/src/components/MemoryNavigation.tsx)只认白名单。高级工具包含 `graph`、`reviews`、`connection`、`proactive`、`dream`、`retention`、`lab`、`eval`、`quality`、`cost`、`maintenance`。切换会话重建内容，星图、流程和工作记忆等重型组件在进入后才加载。 |
 | `#cognitive/media` | `MediaVaultView` 区分当前会话、公共表情库和全部范围。相同摘要按 `(sha256, scope_key)` 分开保存描述、审核和角色。编辑须指定作用域，全部范围禁止直接上传和批量写入。 |
 | `#cognitive/personas` | 查看人格指令、工具权限与绑定；编辑检查版本，绑定目标单独选择。 |
 | `#cognitive/wm` | `WorkingMemoryLens` 展示最近七天最多 36 个已组装样本，区分零值与无样本。可按权限测试回忆、编辑核心块和查看跟进。 |

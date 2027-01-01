@@ -5,7 +5,6 @@ import { createDistiller } from '../../src/ledger/distiller.ts';
 import { openLoopExpiry } from '../../src/ledger/open-loops.ts';
 import { createProfileSynthesizer } from '../../src/ledger/profile-synthesizer.ts';
 import { readPortraitJournal } from '../../src/ledger/portrait-journal.ts';
-import { getLedgerMeta, setLedgerMetaValue } from '../../src/ledger/schema.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
 import { resolveMemoryReview } from '../../src/ledger/review-resolution.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
@@ -39,21 +38,26 @@ describe('P3 durable memory', () => {
     const llm = createFakeLlm({ reply: JSON.stringify({ 'profile:summary': { content: '有效偏好', claimIds } }) });
     const run = createProfileSynthesizer({ db, llm: llm.service, now: () => start, progress: issue,
       budget: () => ({ day: 'test', limit: 1, spent: 0, remaining: 1 }), recordUsage: () => 0 });
-    const damaged = ['bad JSON', '[]', '{}', 'false', '{"reviewIds":[],"throughSeq":7}',
-      '{"reviewIds":["invalid"],"throughSeq":"77"}', '{"reviewIds":["30000000-0000-4000-b000-000000000001"],"throughSeq":1}']
-      .map((raw, i) => {
-        const target = `qq:private:damaged-${i}` as const;
-        add(target);
-        const suffix = JSON.stringify([target, null]);
-        const key = i ? `profile-review-batch:profile-synthesis:${suffix}` : `portrait-journal:1:${suffix}`;
-        setLedgerMetaValue(db, key, raw);
-        return { key, raw };
-      });
+    const insert = db.prepare(`INSERT INTO portrait_review_batches(scope_key, review_id, through_seq, review_count, updated_at)
+      VALUES (?,?,?,?,?)`);
+    const badJournal = 'qq:private:damaged-journal';
+    add(badJournal);
+    db.prepare(`INSERT INTO portrait_policies(scope_key,uid,revision,suggestions_enabled,protected_json,dismissed_json)
+      VALUES (?,'',1,1,?,'[]')`).run(badJournal,'["bad"]');
+    const damaged = ['qq:private:damaged-1', 'qq:private:damaged-2', 'qq:private:damaged-3', 'qq:private:damaged-4'] as const;
+    for (const [index, target] of damaged.entries()) {
+      add(target);
+      if (index) db.prepare(`INSERT INTO maintenance_cursors(stage,scope_key,last_seq,updated_at) VALUES('profiles',?,0,?)`).run(target, start - day);
+      insert.run(target, `30000000-0000-4000-b000-00000000000${index}`, 7, index === 1 ? 2 : 1, index === 2 ? start : start - day);
+    }
+    const rows = () => db.prepare("SELECT * FROM portrait_review_batches WHERE scope_key<>? ORDER BY scope_key").all(scopeKey);
+    const unchanged = rows();
     expect(await run()).toBe(1);
-    expect(issue.mock.calls.filter(([field]) => field === 'errors')).toHaveLength(damaged.length);
+    expect(issue.mock.calls.filter(([field]) => field === 'errors')).toHaveLength(damaged.length + 1);
     expect(llm.calls.map(row => row.sessionId)).toEqual([`profile-synthesis:${JSON.stringify([scopeKey, null])}`]);
-    for (const { key, raw } of damaged) expect(getLedgerMeta(db, key)).toBe(raw);
-    expect(db.prepare('SELECT scope_key FROM distill_cursor').pluck().all()).toEqual([llm.calls[0]!.sessionId]);
+    expect(rows()).toEqual(unchanged);
+    expect(db.prepare('SELECT protected_json FROM portrait_policies WHERE scope_key=?').pluck().get(badJournal)).toBe('["bad"]');
+    expect(db.prepare("SELECT scope_key FROM maintenance_cursors WHERE stage='profiles' AND updated_at=?").pluck().all(start)).toEqual([scopeKey]);
   });
 
   it('refuses a batch pointing beyond its actual last input and retains the settled position', async () => {
@@ -65,15 +69,15 @@ describe('P3 durable memory', () => {
     const run = createProfileSynthesizer({ db, llm: llm.service, now: () => now,
       budget: () => ({ day: 'test', limit: 1, spent: 0, remaining: 1 }), recordUsage: () => 0 });
     expect(await run()).toBe(1);
-    const batchKey = `profile-review-batch:profile-synthesis:${JSON.stringify([scopeKey, null])}`;
-    const batch = JSON.parse(getLedgerMeta(db, batchKey)!) as { reviewIds: string[]; throughSeq: number };
-    expect(resolveMemoryReview(db, { id: batch.reviewIds[0]!, caller: viewer, personaId: null, action: 'reject', now })).toBe('rejected');
-    const raw = JSON.stringify({ ...batch, throughSeq: batch.throughSeq + 1 });
-    setLedgerMetaValue(db, batchKey, raw);
+    const read = () => db.prepare<[string], { review_id: string; through_seq: number }>(
+      'SELECT review_id, through_seq FROM portrait_review_batches WHERE scope_key=?').get(scopeKey)!;
+    const batch = read();
+    expect(resolveMemoryReview(db, { id: batch.review_id, caller: viewer, personaId: null, action: 'reject', now })).toBe('rejected');
+    db.prepare('UPDATE portrait_review_batches SET through_seq=through_seq+1 WHERE review_id=?').run(batch.review_id);
     now += day;
     expect(await run()).toBe(0);
-    expect(getLedgerMeta(db, batchKey)).toBe(raw);
-    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(0);
+    expect(read()).toEqual({ ...batch, through_seq: batch.through_seq + 1 });
+    expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='profiles'").pluck().get()).toBe(0);
     expect(llm.calls).toHaveLength(1);
   });
 
@@ -149,7 +153,7 @@ describe('P3 durable memory', () => {
     expect(chat).toHaveBeenCalledTimes(2);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(db.prepare('SELECT scope_key FROM memory_review_queue').pluck().all()).toEqual([goodScope]);
-    expect(db.prepare('SELECT last_seq FROM distill_cursor WHERE scope_key = ?').pluck().get(`profile-synthesis:${JSON.stringify([scopeKey, null])}`)).toBe(0);
+    expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='profiles' AND scope_key=? AND persona_id=''").pluck().get(scopeKey)).toBe(0);
   });
   it.each(['approve', 'reject'] as const)('keeps newer facts queued while a multi-block draft awaits %s', async (action) => {
     const { db, cognitive } = setup();
@@ -165,8 +169,8 @@ describe('P3 durable memory', () => {
       return cognitive.appendClaim({ scopeKey, visibility, subjectKey: `profile:fact-${i}`, content: `确认偏好 ${i}`,
         createdAt: now, meta: { sourceTrust: 'admin_explicit', confidence: 1 } });
     });
-    const cursor = () => db.prepare('SELECT last_seq, updated_at FROM distill_cursor WHERE scope_key = ?')
-      .get(`profile-synthesis:${JSON.stringify([scopeKey, null])}`);
+    const cursor = () => db.prepare("SELECT last_seq, updated_at FROM maintenance_cursors WHERE stage='profiles' AND scope_key=? AND persona_id=''")
+      .get(scopeKey);
     const pending = () => db.prepare<[], { id: string; dedupe_key: string; payload_json: string; expected_revision: number }>(
       "SELECT id, dedupe_key, payload_json, expected_revision FROM memory_review_queue WHERE status = 'pending' ORDER BY dedupe_key",
     ).all();
@@ -217,7 +221,7 @@ describe('P3 durable memory', () => {
     const claims = Array.from({ length: 5 }, (_, i) => cognitive.appendClaim({ scopeKey, visibility,
       subjectKey: `profile:fact-${i}`, content: `确认偏好 ${i}`, meta: { sourceTrust: 'admin_explicit', confidence: 1 } }).id);
     expect(await synthesize()).toBe(0);
-    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(0);
+    expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='profiles'").pluck().get()).toBe(0);
     llm.controller.reply = JSON.stringify({ 'profile:summary': { content: '总结新偏好', claimIds: claims } });
     now += day - 1;
     expect(await synthesize()).toBe(0);
@@ -227,7 +231,7 @@ describe('P3 durable memory', () => {
     expect(llm.calls).toHaveLength(2);
   });
 
-  it.each([false, true])('retries a stale batch but never rewinds a settled cursor after restart (preexisting cursor: %s)', async (legacy) => {
+  it.each([false, true])('retries a stale batch but never rewinds a settled cursor after restart (preexisting cursor: %s)', async (preexisting) => {
     const initialDb = openLedgerDb();
     cleanups.push(() => initialDb.close());
     const cognitive = createCognitiveLedger(initialDb);
@@ -244,9 +248,9 @@ describe('P3 durable memory', () => {
     const ids = initial.map(({ id }) => id);
     const getReview = (db: typeof initialDb) => db.prepare<[], string>(`SELECT id FROM memory_review_queue
       WHERE kind = 'core_block_proposal' AND status = 'pending' AND persona_id IS NULL`).pluck().get()!;
-    if (legacy) {
-      initialDb.prepare('INSERT INTO distill_cursor (scope_key, last_seq, updated_at) VALUES (?, ?, ?)')
-        .run(`profile-synthesis:${JSON.stringify([scopeKey, null])}`, initial.at(-1)!.seq, now);
+    if (preexisting) {
+      initialDb.prepare("INSERT INTO maintenance_cursors (stage, scope_key, last_seq, updated_at) VALUES ('profiles', ?, ?, ?)")
+        .run(scopeKey, initial.at(-1)!.seq, now);
       enqueueMemoryReview(initialDb, { kind: 'core_block_proposal', scopeKey, visibility, dedupeKey: key, expectedRevision: 0,
         payload: { key, content: '先前草稿', claimIds: ids, inputClaimIds: ids } }, now);
     } else {
@@ -264,11 +268,11 @@ describe('P3 durable memory', () => {
     const expected = [...ids.slice(1), extra.id];
     llm.controller.reply = JSON.stringify({ [key]: { content: '有效草稿', claimIds: expected } });
     const run = make(reopened);
-    if (legacy) {
+    if (preexisting) {
       expect(await run()).toBe(0);
       expect(llm.calls).toHaveLength(0);
-      expect(reopened.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(initial.at(-1)!.seq);
-      expect(reopened.prepare("SELECT 1 FROM ledger_meta WHERE key LIKE 'profile-review-batch:%'").get()).toBeUndefined();
+      expect(reopened.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='profiles'").pluck().get()).toBe(initial.at(-1)!.seq);
+      expect(reopened.prepare("SELECT 1 FROM portrait_review_batches").get()).toBeUndefined();
       return;
     }
     expect(await run()).toBe(1);
@@ -319,12 +323,12 @@ describe('P3 durable memory', () => {
     };
     expect(await synthesize()).toBe(0);
     expect(callClaims()).toEqual(claims.slice(0, -5).map(({ id }) => id));
-    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(claims.at(-6)!.seq);
+    expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='profiles'").pluck().get()).toBe(claims.at(-6)!.seq);
     llm.controller.reply = JSON.stringify({ 'profile:summary': { content: '摘要包含尾部事实', claimIds: tail } });
     now += day;
     expect(await synthesize()).toBe(1);
     expect(callClaims()).toEqual(tail);
-    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(claims.at(-6)!.seq);
+    expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='profiles'").pluck().get()).toBe(claims.at(-6)!.seq);
   });
 
   it('spends the remaining model budget on eligible partitions even when a newer partition is blocked', async () => {
@@ -348,8 +352,8 @@ describe('P3 durable memory', () => {
     expect(await synthesize()).toBe(1);
     expect(llm.calls.map(({ sessionId }) => sessionId)).toEqual([`profile-synthesis:${JSON.stringify([eligibleScope, null])}`]);
     expect(remaining).toBe(0);
-    expect(db.prepare('SELECT scope_key FROM distill_cursor').pluck().all())
-      .toEqual([`profile-synthesis:${JSON.stringify([eligibleScope, null])}`]);
+    expect(db.prepare("SELECT scope_key FROM maintenance_cursors WHERE stage='profiles'").pluck().all())
+      .toEqual([eligibleScope]);
   });
 
   it('preserves a pending review inserted while the model is generating a draft', async () => {
@@ -367,7 +371,7 @@ describe('P3 durable memory', () => {
       } },
     });
     expect(await synthesize()).toBe(0);
-    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(0);
+    expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='profiles'").pluck().get()).toBe(0);
     expect(db.prepare("SELECT json_extract(payload_json, '$.content') FROM memory_review_queue").pluck().all()).toEqual(['先入队的摘要']);
   });
 
@@ -387,7 +391,7 @@ describe('P3 durable memory', () => {
       } },
     });
     expect(await run()).toBe(0);
-    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(0);
+    expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='profiles'").pluck().get()).toBe(0);
     expect(db.prepare('SELECT id FROM memory_review_queue').pluck().all()).toEqual([]);
     now += day;
     expect(await run()).toBe(1);
@@ -424,7 +428,7 @@ describe('P3 durable memory', () => {
       if (when === 'before synthesis' || when === 'during synthesis') {
         expect(llm.calls).toHaveLength(when === 'before synthesis' ? 0 : 1);
         expect(db.prepare("SELECT 1 FROM memory_review_queue WHERE kind = 'core_block_proposal'").get()).toBeUndefined();
-        expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(when === 'before synthesis' ? undefined : 0);
+        expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='profiles'").pluck().get()).toBe(when === 'before synthesis' ? undefined : 0);
         return;
       }
       quarantine();

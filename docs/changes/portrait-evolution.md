@@ -28,6 +28,6 @@
 
 沿用[画像字段 API](../../src/studio/portrait-fields.ts)和主会话鉴权。读请求不增加热度、不持久化候选。提交只携带操作、版本和标识，服务端在写事务内按当下依据重新计算，旧建议、目标变化和版本不符返回冲突，不静默覆盖。手动多字段编辑与日志写入同一事务，失败整体回退。只读及关闭学习时不允许通过画像页修改。
 
-版本元数据存于现有 `ledger_meta`，每个对象最多 30 条历史和 100 个已处理建议摘要；无表结构变更、无旧状态迁移。分区标识和数据格式需通过校验，损坏记录不重置。共享会话用 `core_blocks`，成员字段继续通过受控 `SUPERSEDES` 更新。通用清单、核心块和离线协调不能直接改写受保护字段。
+当前[账本格式 10](memory-p7.md)使用 `portrait_policies`、`portrait_history`，每个对象最多 30 条历史和 100 个已处理建议摘要；无旧状态迁移。分区标识和数据格式需通过校验，损坏记录不重置。共享会话用 `core_blocks`，成员字段继续通过受控 `SUPERSEDES` 更新。通用清单、核心块和离线协调不能直接改写受保护字段。
 
 核验：[建议提取](../../tests/studio/portrait-suggestions.test.ts) · [编辑及并发](../../tests/studio/portrait-evolution.test.ts) · [持久化](../../tests/ledger/portrait-journal.test.ts) · [时态与错误更替](../../tests/ledger/temporal-claim.test.ts) · [控制台](../../tests/studio/portrait-evolution-ui.test.ts)。

@@ -32,7 +32,10 @@ function wrapNodeSqlite(raw: DatabaseSync, dbPath: string): CompatDatabase {
     },
     prepare(sql: string) {
       const stmt = raw.prepare(sql);
+      let scalar = false;
+      const project = (row: ReturnType<typeof stmt.get>) => scalar && row ? Object.values(row)[0] : normalizeRow(row);
       return {
+        pluck(enabled = true) { scalar = enabled; return this; },
         run(...params: unknown[]) {
           const res = stmt.run(...(params as SqlBindValue[]));
           return {
@@ -44,13 +47,13 @@ function wrapNodeSqlite(raw: DatabaseSync, dbPath: string): CompatDatabase {
           };
         },
         get(...params: unknown[]) {
-          return normalizeRow(stmt.get(...(params as SqlBindValue[])));
+          return project(stmt.get(...(params as SqlBindValue[])));
         },
         all(...params: unknown[]) {
-          return stmt.all(...(params as SqlBindValue[])).map((row) => normalizeRow(row));
+          return stmt.all(...(params as SqlBindValue[])).map(project);
         },
         iterate(...params: unknown[]) {
-          const rows = stmt.all(...(params as SqlBindValue[])).map((row) => normalizeRow(row));
+          const rows = stmt.all(...(params as SqlBindValue[])).map(project);
           return rows[Symbol.iterator]();
         },
       };
@@ -173,7 +176,7 @@ export function openCompatDatabase(dbPath: string): {
         : String(betterErr);
     try {
       const raw = new DatabaseSync(dbPath, { allowExtension: true });
-      if (!loggedFallbackDebug) {
+      if (!loggedFallbackDebug && dbPath !== ':memory:') {
         loggedFallbackDebug = true;
         console.debug(
           `[storage-sqlite] better-sqlite3 unavailable (${fallbackReason}); using node:sqlite fallback.`,

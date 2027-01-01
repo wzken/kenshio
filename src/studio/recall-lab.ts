@@ -4,6 +4,7 @@ import { raceWithSignal } from '../engine/timeout.ts';
 import { readVectorIndexMarker } from '../ledger/indexes.ts';
 import { inspectScopedRecall } from '../ledger/recall.ts';
 import { readRecallPolicy } from '../ledger/recall-policy.ts';
+import { isMemoryRestricted } from '../ledger/memory-consent.ts';
 import { parseScopeKey } from '../ledger/scope-key.ts';
 import { error, viewerFor } from './routes.ts';
 import type { CognitiveApiOptions, StudioApiRequest, StudioApiResponse } from './types.ts';
@@ -58,6 +59,7 @@ export async function recallLab(options: CognitiveApiOptions, request: StudioApi
   const scopeKey = raw as ScopeKey;
   const { db } = options;
   const query = text.trim();
+  if (isMemoryRestricted(db, scopeKey, query)) return error(403, '该会话已限制此话题的记忆使用，请换一个问题。');
   let embedding: Float32Array | undefined;
   if (useEmbedding && options.embedQuery) {
     try {

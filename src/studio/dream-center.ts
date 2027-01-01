@@ -2,7 +2,7 @@ import type { Database } from 'better-sqlite3';
 import type { PrivacyWall, ScopeKey } from '../contracts.ts';
 import { explicitState } from '../ledger/connection.ts';
 import { dreamSchedulerFor, type DreamCommand } from '../ledger/dream-scheduler.ts';
-import { LONG_TERM_SOURCE_SQL } from '../ledger/learning-policy.ts';
+import { learnableAtomSql } from '../ledger/learning-policy.ts';
 import { parseScopeKey } from '../ledger/privacy.ts';
 import { eligibleReviewEvidenceSql } from '../ledger/review-evidence.ts';
 import { memoryMeta } from '../ledger/source-trust.ts';
@@ -23,7 +23,7 @@ function reflect(db: Database, privacy: PrivacyWall, scopeKey: ScopeKey) {
   const links = privacy.clause(viewer, 'l', { visibilityOnly: true });
   const reviews = privacy.clause(viewer, 'r');
   const local = `a.scope_key = ? AND a.visibility = ? AND a.persona_id IS NULL AND ${wall.sql}
-    AND ${LONG_TERM_SOURCE_SQL} AND ${eligibleReviewEvidenceSql('a')}`;
+    AND ${learnableAtomSql('a')} AND ${eligibleReviewEvidenceSql('a')}`;
   const params = [scopeKey, visibility, ...wall.params];
   const pending = db.prepare<unknown[], { count: number }>(`SELECT COUNT(*) AS count FROM atoms a WHERE ${local}
     AND a.is_active=1 AND a.kind='utterance' AND a.seq>COALESCE((SELECT last_seq FROM distill_cursor WHERE scope_key=?),0)`)

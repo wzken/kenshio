@@ -1,4 +1,6 @@
 import type { Database } from 'better-sqlite3';
+import { learnableAtomSql } from '../../ledger/learning-policy.ts';
+import { memoryConsentSnapshot, memoryConsentSql } from '../../ledger/memory-consent.ts';
 import type {
   AtomRecord,
   LlmService,
@@ -211,18 +213,22 @@ export async function evaluateProactiveSignals(
   options: ProactiveSignalsOptions,
 ): Promise<ProactiveSignalReport> {
   const clause = options.privacy.clause(options.viewer, 'a', { personaContext: options.personaContext });
+  const consent = memoryConsentSnapshot(options.db, options.scopeKey);
+  const eligible = options.viewer.chatType === 'private' ? learnableAtomSql('a') : '1';
   const dedupLimit = Math.max(3, options.config.memorySurprise?.dedupRecentMessages ?? 12);
-  const recent = options.db
-    .prepare(
-      `SELECT a.seq, a.id, a.kind, a.scope_key, a.persona_id, a.visibility, a.content, a.subject_key,
-              a.anchors, a.meta, a.is_active, a.created_at
+  // A private control request can still delay follow-ups. It can never seed a model
+  // query, nor may we silently fall back to the previous human message as a trigger.
+  const rows = options.db
+    .prepare<unknown[], { created_at: number; content: string | null }>(
+      `SELECT a.created_at, CASE WHEN ${eligible} THEN a.content END AS content
        FROM atoms a
        WHERE a.kind = 'utterance' AND a.author_id IS NOT NULL AND a.is_active = 1
          AND a.scope_key = ? AND ${clause.sql}
        ORDER BY a.created_at DESC, a.seq DESC LIMIT ?`,
     )
-    .all(options.scopeKey, ...clause.params, dedupLimit) as HumanRow[];
-  const latest = recent[0];
+    .all(options.scopeKey, ...clause.params, dedupLimit);
+  const latest = rows[0];
+  const recent = rows.filter(row => row.content !== null && !consent.restricted(row.content));
   const lastBot = options.db
     .prepare(
       `SELECT MAX(a.created_at) AS at FROM atoms a
@@ -236,6 +242,10 @@ export async function evaluateProactiveSignals(
   const pauseSec = lastHumanAt === undefined
     ? null
     : Math.max(0, Math.floor((options.now - lastHumanAt) / 1_000));
+  if (latest && latest !== recent[0]) {
+    return { signals: [], totalScore: 0, signalHint: '', hasSignal: false, pauseSec,
+      lastHumanAt, lastBotAt, latestHumanText: '', unansweredQuestion: false };
+  }
   const latestHumanText = latest?.content ?? '';
   const recentText = recent.map((row) => row.content).join('\n').slice(0, 2_000);
   const recentDedupText = recent.map((row) => row.content).join('\n').slice(0, 4_000);
@@ -286,14 +296,15 @@ export async function evaluateProactiveSignals(
       const ids = recalled.hits.map((hit) => hit.atomId);
       if (ids.length > 0) {
         const placeholders = ids.map(() => '?').join(',');
-        const rows = options.db
+        const hits = options.db
           .prepare(
             `SELECT a.seq, a.id, a.kind, a.scope_key, a.persona_id, a.visibility, a.content, a.subject_key,
                     a.anchors, a.meta, a.is_active, a.created_at
-             FROM atoms a WHERE a.id IN (${placeholders}) AND ${clause.sql}`,
+             FROM atoms a WHERE a.id IN (${placeholders}) AND ${clause.sql} AND ${learnableAtomSql('a')}
+              AND ${memoryConsentSql('a', 'viewer')} AND a.is_active=1 AND (a.expires_at IS NULL OR a.expires_at>?)`,
           )
-          .all(...ids, ...clause.params) as HumanRow[];
-        const byId = new Map(rows.map((row) => [row.id, row]));
+          .all(...ids, ...clause.params, options.scopeKey, options.now) as HumanRow[];
+        const byId = new Map(hits.filter(row => !consent.restricted(row.content)).map((row) => [row.id, row]));
         for (const hit of recalled.hits) {
           const row = byId.get(hit.atomId);
           if (!row) continue;
@@ -325,8 +336,9 @@ export async function evaluateProactiveSignals(
   }
 
   const interest = options.config.interest;
-  if (interest?.enabled === true && interest.topics.length > 0) {
-    const matchedTopic = interest.topics.find((topic) =>
+  const topics = interest?.topics.filter(topic => !consent.restricted(topic)) ?? [];
+  if (interest?.enabled === true && topics.length > 0) {
+    const matchedTopic = topics.find((topic) =>
       recentText.toLowerCase().includes(topic.toLowerCase()),
     );
     if (matchedTopic) {
@@ -336,7 +348,7 @@ export async function evaluateProactiveSignals(
         hint: `兴趣话题：${matchedTopic}`,
       });
     } else if ((interest.matcher ?? 'auto') === 'auto') {
-      const vectorMatch = await matchInterestByVector(options, recentText, interest.topics);
+      const vectorMatch = await matchInterestByVector(options, recentText, topics);
       if (vectorMatch && vectorMatch.similarity >= (interest.threshold ?? 0.58)) {
         signals.push({
           motive: 'interest',

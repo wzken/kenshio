@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type { PrivacyWall, ScopeKey } from '../contracts.ts';
-import { LONG_TERM_SOURCE_SQL } from '../ledger/learning-policy.ts';
+import { learnableAtomSql } from '../ledger/learning-policy.ts';
 import { parseScopeKey } from '../ledger/privacy.ts';
 import { eligibleReviewEvidenceSql } from '../ledger/review-evidence.ts';
 import { memoryMeta } from '../ledger/source-trust.ts';
@@ -73,7 +73,7 @@ export function portraitSuggestions(db: Database, privacy: PrivacyWall, scopeKey
   const edge = privacy.clause(viewer, 'l', { visibilityOnly: true });
   const visible = `a.scope_key=? AND a.visibility=? AND a.persona_id IS NULL AND ${wall.sql}
     AND a.created_at BETWEEN ? AND ? AND a.is_active=1 AND a.expires_at IS NULL
-    AND ${LONG_TERM_SOURCE_SQL} AND ${eligibleReviewEvidenceSql('a')}`;
+    AND ${learnableAtomSql('a')} AND ${eligibleReviewEvidenceSql('a')}`;
   const params = [scopeKey, visibility, ...wall.params, now - WINDOW_MS, now];
   const trust = scope.chatType === 'private' ? 'inbound_private' : 'inbound_group';
   const claims = db.prepare<unknown[], Claim>(`SELECT a.id, a.content, a.subject_key AS subject, a.created_at AS createdAt, a.meta

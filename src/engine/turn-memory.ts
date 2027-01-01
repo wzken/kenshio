@@ -1,0 +1,188 @@
+import { createHash } from 'node:crypto';
+import type { Database } from 'better-sqlite3';
+import type { Context, LlmService, PersonaContext, PipelineRequest, PipelineService, PrivacyViewer, RecallResult,
+  RecallService, ScopeKey, UnifiedImpulse, WorkingMemoryAssembler } from '../contracts.ts';
+import { connectionContext } from '../ledger/connection.ts';
+import { readRecallPolicy } from '../ledger/recall-policy.ts';
+import { memoryConsentRevision, memoryConsentSnapshot } from '../ledger/memory-consent.ts';
+import { companionPaused } from '../ledger/companion-consent.ts';
+import { careInspectors } from './proactive/care.ts';
+import { companionHint } from './companion-dialog.ts';
+import { personalAddressHint } from './personal-memory.ts';
+import { turnContextHint } from './contracts.ts';
+import { estimateTextTokens } from './token-estimate.ts';
+import { wakeTextOf } from './nodes/wake-gate.ts';
+import type { TurnBatchEntry, TurnRunnerConfig, TurnRunnerOptions } from './turn-runner.ts';
+
+const AUTOMATIC_RECALL_SMALL_TALK_RE = /^(?:你好(?:呀|啊)?|您好|早(?:安|上好)|晚上好|晚安|嗨|哈喽|在吗|谢谢(?:你)?|再见|拜拜|收到|好(?:的|呀|啊)?|嗯+|哦+|啊+|哈+|ok|hi|hey|hello|thanks|good (?:morning|evening|night)|lol|bye)[\s!。,.，~…]*$/iu;
+
+function suppressAutomaticRecall(impulse: UnifiedImpulse, entries: readonly TurnBatchEntry[], botUid?: string): boolean {
+  if (impulse.isReplyToBot || impulse.mentionsAll || impulse.images?.length || impulse.enrichedText) return false;
+  const hasContext = entries.some(({ event, inbound }) => {
+    if (event.mentionsAll || event.quoted || event.replyToId || event.forwardIds?.length || event.audios?.length
+      || event.files?.length || inbound?.media.length) return true;
+    const ownUid = event.botUid ?? botUid;
+    return event.segments?.some((part) => {
+      if (part.type === 'reply' || part.type === 'mention') return true;
+      return part.type === 'at' && (!ownUid || String(part.data.qq ?? '') !== ownUid);
+    });
+  });
+  if (hasContext) return false;
+  const text = wakeTextOf(impulse, botUid).normalize('NFKC').trim();
+  if (/[?@]/.test(text)) return false;
+  return !text || /^[\p{P}\p{S}\p{M}\s\u200D]+$/u.test(text) || AUTOMATIC_RECALL_SMALL_TALK_RE.test(text);
+}
+
+/** 动态槽位总字符上限：默认 3000，随目标上下文窗口缩放并限制在 1000–6000。 */
+function slotCharLimit(contextWindow?: number): number {
+  if (!contextWindow || contextWindow <= 0) return 3000;
+  return Math.max(1000, Math.min(6000, Math.round((3000 * contextWindow) / 128_000)));
+}
+
+interface CompileInput {
+  ctx: Context; db: Database; pipeline: PipelineService; llm?: LlmService; workingMemory: WorkingMemoryAssembler;
+  req: PipelineRequest; impulse: UnifiedImpulse; entries: readonly TurnBatchEntry[]; viewer: PrivacyViewer;
+  scopeKey: ScopeKey; personaContext: PersonaContext; getRecall: () => RecallService | undefined;
+  selectedRecall?: RecallService; signal: AbortSignal; log: NonNullable<TurnRunnerOptions['log']>;
+  now: () => number; scheduled: boolean; botUid?: string; turnConfig: TurnRunnerConfig;
+}
+
+/** Called only after the turn's persona, controls and permitted tool set have been resolved. */
+export async function compileTurnMemory(input: CompileInput) {
+  const { ctx, db, pipeline, workingMemory, req, impulse, entries, viewer, scopeKey, personaContext,
+    getRecall, selectedRecall, signal, log, now, scheduled, turnConfig } = input;
+  const { event } = req;
+  if (signal.aborted) return;
+  const { personaId } = personaContext;
+  const consent = memoryConsentSnapshot(db, scopeKey);
+  const restricted = consent.restricted(`${impulse.text}\n${impulse.enrichedText ?? ''}`);
+  const skipAutomaticRecall = restricted || suppressAutomaticRecall(impulse, entries, input.botUid);
+  const recall = getRecall();
+  let recalled: RecallResult | undefined;
+  let matchingPersonaSelfMemories: import('../ledger/contracts.ts').WorkingMemoryInput['matchingPersonaSelfMemories'];
+  if (!skipAutomaticRecall && recall) {
+    try {
+      const embedding = await recall.queryEmbedding?.(impulse.text, signal, turnConfig.recallEmbedTimeoutMs);
+      if (signal.aborted) return;
+      if (getRecall() === recall) {
+        const { limit, charBudget } = personaContext.memoryMode === 'shared'
+          ? readRecallPolicy(db, scopeKey) : { limit: 8, charBudget: 2000 };
+        const query = {
+          scopeKey, viewer, personaContext, text: impulse.text, limit, charBudget,
+          automatic: { inboundAtomIds: [...entries.map((entry) => entry.impulse.id), impulse.id] },
+          ...(embedding ? { embedding } : {}),
+        };
+        const result = await (recall.recallAsync?.(query, signal) ?? recall.recall(query));
+        if (getRecall() === recall) {
+          matchingPersonaSelfMemories = recall.recallPersonaSelf?.(personaId, query);
+          recalled = result;
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted) log.warn('长期召回不可用，仅保留当前会话上下文', error);
+    }
+  }
+  if (signal.aborted) return;
+  // A topic can be revoked by another authenticated session while encoding the question.
+  if (memoryConsentRevision(db, scopeKey) !== consent.revision) throw new Error('会话记忆权限已改变，请重试');
+  if (selectedRecall !== getRecall()) {
+    // A provider was removed while preparing this turn. Only narrow the
+    // preselected set; never grant extra tools after the context hooks.
+    const available = new Set(pipeline.listTools().map(tool => tool.name));
+    req.tools = req.tools.filter(tool => available.has(tool.name));
+  }
+  let modelContextWindow: number | undefined;
+  let nativeTools = true;
+  if (input.llm) {
+    try {
+      const info = input.llm.resolveModelInfo('chat', req.decision.model?.uid);
+      modelContextWindow = info.contextWindow;
+      nativeTools = info.capabilities.tools;
+    } catch {
+      // 模型尚未配置时仍允许完成编译；容量回落到默认值。
+    }
+  }
+  const slotLimit = slotCharLimit(modelContextWindow);
+  let slotText = Object.entries(req.contextSlots)
+    .map(([key, value]) => {
+      const text = String(value);
+      const bounded = text.length > slotLimit ? `${text.slice(0, slotLimit)}…` : text;
+      return `### ${key}\n${bounded}`;
+    })
+    .join('\n\n');
+  if (slotText.length > slotLimit) slotText = `${slotText.slice(0, slotLimit)}…`;
+  const autoMemory = [recalled?.text ?? '', slotText].filter(part => part.trim() && !consent.restricted(part)).join('\n\n');
+  const hints: string[] = [];
+  if (recall && getRecall() === recall && !skipAutomaticRecall && !impulse.skipMemory && !scheduled
+    && viewer.chatType === 'private' && viewer.scopeKey === scopeKey && personaContext.memoryMode === 'shared'
+    && entries.every(({ impulse: item, event: source, platformScopeKey: origin }) => origin === scopeKey && !item.skipMemory
+      && (!source.synthetic || source.humanInput === true) && source.chatType !== 'group'
+      && (viewer.network === 'web' || `${viewer.network}:private:${source.senderId}` === scopeKey))) {
+    try {
+      const address = entries.length === 1 && personalAddressHint({ db, cognitive: ctx.cognitive, event, impulse, personaContext, signal, now: now() });
+      if (address) hints.push(address);
+      const hint = connectionContext(db, scopeKey, now());
+      if (hint && !consent.restricted(hint)) hints.push(hint.slice(0, 512));
+      const invitation = companionHint(impulse.text);
+      if (invitation && ctx.cognitive.longTermMode === 'full' && !companionPaused(db, scopeKey)) {
+        const care = careInspectors.get(db)?.(scopeKey, now());
+        if (care?.managed && care.policy.enabled && care.proactive && care.allowed && care.followUp && care.timezone) {
+          hints.push(invitation);
+        }
+      }
+    } catch {
+      // No optional relationship context if the recorded consent or evidence cannot be verified.
+      log.warn('本轮未能核实私聊经历授权，已跳过相关上下文');
+    }
+  }
+  const selectedTools = new Set(req.tools.map(tool => tool.name));
+  for (const contribute of ctx.events.dispatch('serial', [turnContextHint])) {
+    try {
+      const hint = contribute({ scopeKey, viewer, selectedTools });
+      if (typeof hint === 'string' && hint.trim() && !consent.restricted(hint)) hints.push(hint.slice(0, 512));
+    } catch {
+      // An optional capability cannot block a normal turn.
+    }
+  }
+  const frame = workingMemory.assemble({
+    personaId,
+    personaContext,
+    tools: req.tools.filter((tool) => tool.resident === true),
+    scopeKey,
+    viewer,
+    current: {
+      text: impulse.text,
+      receivedAt: impulse.receivedAt,
+      ...(impulse.messageId ? { messageId: impulse.messageId } : {}),
+      ...(impulse.senderId ? { senderId: impulse.senderId } : {}),
+      ...(impulse.senderName ? { senderName: impulse.senderName } : {}),
+      atomId: impulse.id,
+      ...(impulse.enrichedText ? { enrichedText: impulse.enrichedText } : {}),
+      ...(impulse.quoted ? { quoted: impulse.quoted } : {}),
+      ...(event.groupName ? { groupName: event.groupName } : {}),
+    },
+    autoMemory,
+    skipAutomaticRecall,
+    matchingPersonaSelfMemories,
+    nativeTools,
+    ...(hints.length ? { capabilityHints: hints } : {}),
+    ...(turnConfig.segment4 ? { segment4: turnConfig.segment4 } : {}),
+  });
+  const cacheToolSchemas = req.tools.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+  }));
+  const cachePrefixHash = createHash('sha256')
+    .update(frame.segment1.text)
+    .update(JSON.stringify(cacheToolSchemas))
+    .digest('hex')
+    .slice(0, 16);
+  const segmentTokens = frame.segments.map((segment) => ({
+    index: segment.index,
+    name: segment.name,
+    chars: segment.chars,
+    tokens: estimateTextTokens(segment.text),
+  }));
+  return { frame, recalled, recall, modelContextWindow, cachePrefixHash, segmentTokens, restricted };
+}

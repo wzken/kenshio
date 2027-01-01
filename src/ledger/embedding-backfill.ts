@@ -1,6 +1,9 @@
 import type { Database } from 'better-sqlite3';
 import { ensureVectorIndex, readVectorIndexMarker, VEC_INDEX_TABLE, VEC_INDEX_COLD_TABLE, type VectorIndexStatus } from './indexes.ts';
 import { raceWithSignal } from '../engine/timeout.ts';
+import { memoryConsentRevision, memoryConsentSnapshot } from './memory-consent.ts';
+import { learnableAtomSql } from './learning-policy.ts';
+import type { ScopeKey } from '../contracts.ts';
 
 /**
  * 原子向量回填：把还没有向量的 `atoms` 批量写进 `vec_atoms_hot`。
@@ -130,23 +133,33 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
       const missingOther = tableExists(db, VEC_INDEX_COLD_TABLE)
         ? `AND NOT EXISTS (SELECT 1 FROM ${VEC_INDEX_COLD_TABLE} v WHERE v.rowid = a.seq)` : '';
       const selectMissing = db.prepare(
-        `SELECT a.seq AS seq, a.content AS content FROM atoms a
+        `SELECT a.seq AS seq, a.content AS content, a.scope_key AS scopeKey FROM atoms a
          WHERE a.seq > ?
            AND a.kind = 'claim'
            AND a.is_active = 1
            AND (a.expires_at IS NULL OR a.expires_at > ?)
            AND length(trim(a.content)) > 0
+           AND ${learnableAtomSql('a')}
            AND NOT EXISTS (SELECT 1 FROM ${table} v WHERE v.rowid = a.seq)
            ${missingOther}
          ORDER BY a.seq ASC LIMIT ?`,
       );
-      let rows = selectMissing.all(watermark, now(), batch) as Array<{ seq: number; content: string }>;
+      type Candidate = { seq: number; content: string; scopeKey: ScopeKey };
+      let rows = selectMissing.all(watermark, now(), batch) as Candidate[];
       if (rows.length === 0 && watermark > 0) {
         // 水位以上已无缺口：归零并**立即**回扫一次，补齐此前的空向量/临时失败。
         watermark = 0;
-        rows = selectMissing.all(watermark, now(), batch) as Array<{ seq: number; content: string }>;
+        rows = selectMissing.all(watermark, now(), batch) as Candidate[];
       }
       if (rows.length === 0) return 0;
+      const scannedThrough = rows[rows.length - 1]!.seq;
+      const policies = new Map<ScopeKey, ReturnType<typeof memoryConsentSnapshot>>();
+      rows = rows.filter(row => {
+        let policy = policies.get(row.scopeKey);
+        if (!policy) { policy = memoryConsentSnapshot(db, row.scopeKey); policies.set(row.scopeKey, policy); }
+        return !policy.restricted(row.content);
+      });
+      if (!rows.length) { watermark = scannedThrough; return 0; }
       const vectors = await raceWithSignal(options.embed(rows.map((row) => row.content), 'text', batchSignal), batchSignal);
       if (batchSignal.aborted || !matchesTarget(marker)) return 0;
       const current = readVectorIndexMarker(db);
@@ -171,9 +184,13 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
       const mismatchedDims = new Set<number>();
       const gapSeqs: number[] = [];
       const active = db.prepare(`SELECT 1 FROM atoms a WHERE a.seq = ? AND a.kind = 'claim' AND a.is_active = 1
+        AND ${learnableAtomSql('a')}
         AND (a.expires_at IS NULL OR a.expires_at > ?)
         AND NOT EXISTS (SELECT 1 FROM ${table} v WHERE v.rowid = a.seq) ${missingOther}`);
       db.transaction(() => {
+        for (const [key, policy] of policies) {
+          if (memoryConsentRevision(db, key) !== policy.revision) return;
+        }
         for (let i = 0; i < rows.length; i += 1) {
           if (!active.get(rows[i]!.seq, now())) continue;
           const vector = vectors[i];
@@ -194,7 +211,7 @@ export function startEmbeddingBackfill(options: EmbeddingBackfillOptions): Embed
         }
       })();
       // 只推进到本批最后一条；空批时归零重扫 → 「连续成功边界 + 回扫缺口」。
-      watermark = rows[rows.length - 1]!.seq;
+      watermark = scannedThrough;
       if (empty > 0) {
         warn(`本批有 ${empty} 条原子返回空向量或无效向量，已保留为待回填缺口`, {
           batchSize: rows.length,

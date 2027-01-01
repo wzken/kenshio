@@ -17,6 +17,7 @@ import type {
 import { validatePersonaSelfMemoryContent } from './personas.ts';
 import { claimMediaForSources } from './claim-media.ts';
 import { assertMemberWrite, reservedMemberKey } from './member-portrait.ts';
+import { permitsClaim } from './learning-policy.ts';
 import { memoryMeta, persistedClaimTrustRank, sourceTrustRank } from './source-trust.ts';
 import { classifyTemporalClaim, type ClaimTime } from './temporal-claim.ts';
 import {
@@ -291,6 +292,8 @@ function insertLink(
 }
 
 interface SupersedeOptions {
+  /** Internal only: the service immediately deactivates this marker in its outer transaction. */
+  tombstone?: true;
   match?: 'explicit';
   allowCrossSubject?: boolean;
   reviewId?: string;
@@ -317,6 +320,7 @@ export function applySupersede(db: Database, rawInput: SupersedeInput, options: 
 
   const run = db.transaction((): SupersedeResult => {
     assertMemberWrite(db, input.scopeKey, input.subjectKey, input.personaId);
+    if (!options.tombstone && !permitsClaim(db, input)) throw new Error('当前私聊对该主题或记忆来源有限制');
     const anchors = extractClaimAnchors(input.content, input.anchors);
     const claimId = input.newClaimId ?? `claim-${randomUUID()}`;
     if (input.targetAtomIds !== undefined && (input.targetAtomId !== undefined || input.targetAtomIds.length === 0 || new Set(input.targetAtomIds).size !== input.targetAtomIds.length)) {

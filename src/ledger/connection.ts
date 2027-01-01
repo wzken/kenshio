@@ -1,10 +1,13 @@
 import { createHash } from 'node:crypto';
-import type { Database } from 'better-sqlite3';
+import type { Database, Statement } from 'better-sqlite3';
 import type { PrivacyClause, PrivacyWall, ScopeKey } from '../contracts.ts';
-import { LONG_TERM_SOURCE_SQL } from './learning-policy.ts';
+import { learnableAtomSql } from './learning-policy.ts';
+import { memoryConsentSql } from './memory-consent.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
-import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
+import { explicitState, connectionTopic, recoveredState, resolvedActivity, withdrewCare } from './semantic-memory.ts';
+
+export { explicitState, connectionTopic };
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -13,23 +16,6 @@ export const connectionHours = [1, 6, 24, 72];
 export const MEMBER_ID = /^[a-zA-Z0-9_.@-]{1,128}$/;
 const validId = (id: unknown): id is string => typeof id === 'string' && !!id.trim() && id.length <= 512 && !id.includes('\0');
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const labels = {
-  累: '疲惫', 累了: '疲惫', 疲惫: '疲惫', 疲倦: '疲惫', 紧张: '紧张', 开心: '开心',
-  高兴: '开心', 难过: '难过', 压力大: '压力大', 压力很大: '压力大', 忙: '忙碌', 忙碌: '忙碌',
-  放松: '放松', 期待: '期待',
-} as const;
-
-/** A narrow vocabulary of literal, first-person statements; no sentiment inference. */
-export function explicitState(text: string) {
-  const hit = /^(?:今天|现在|最近|这两天)?我(?:现在|今天|最近|这两天|此刻)?(?:感觉|觉得|心情|工作|上班|学习)?(?:有点儿?|有些|好|很|非常|特别|挺)?(累了?|疲惫|疲倦|紧张|开心|高兴|难过|压力很大|压力大|忙碌?|放松|期待)(?:的|啊|呀|啦)?(?:[，,]连续加班[一二三四五六七八九十两0-9]{1,2}(?:个?星期|天|周)了?)?[。!.！]?$/u.exec(text.trim());
-  return hit ? labels[hit[1] as keyof typeof labels] : undefined;
-}
-
-/** Only these neutral topic labels can leave the page. Do not inject raw user text or a free-form note. */
-export function connectionTopic(text: string) {
-  const hit = /^(?:我)?(?:今天|明天|后天|下周[一二三四五六日天]?|周[一二三四五六日天]|这周[一二三四五六日天])?(?:上午|下午|晚上|早上|中午)?(?:我)?(?:要|准备|计划|打算|将|有|想)?(?:去|参加|进行|准备|一场|个|一次|有个|有一场)?(面试|考试|答辩|比赛|演讲|汇报|演出|出差|旅行|骑行|读书会|徒步|聚会|搬家|入职|毕业典礼|发布会|培训|展览|旅行计划|项目评审)[。!.！]?$/u.exec(text.trim());
-  return hit?.[1];
-}
 
 export interface ConnectionSource {
   id: string; seq: number; at: number; uid: string; name: string; content: string; truncated: number;
@@ -53,25 +39,47 @@ export function connectionScope(scopeKey: unknown) {
   if (scope && scope.network !== 'persona') return scope;
 }
 
-// The same predicates are used by the panel, decision-time and delivery-time checks.
 export function connectionClause(privacy: PrivacyWall, scopeKey: ScopeKey, now: number, uid?: string): PrivacyClause {
+  return sourceClause(privacy, scopeKey, now, false, uid);
+}
+
+/** Only for appointment review by the speaker and pre-delivery checks. Never use
+ * this for the shared timeline, learning, language model context or exports. */
+export function appointmentClause(privacy: PrivacyWall, scopeKey: ScopeKey, now: number): PrivacyClause {
+  if (connectionScope(scopeKey)?.chatType !== 'private' || !validTime(now)) return { sql: '0', params: [] };
+  return sourceClause(privacy, scopeKey, now, true);
+}
+
+function sourceClause(privacy: PrivacyWall, scopeKey: ScopeKey, now: number, appointment: boolean, uid?: string): PrivacyClause {
   const scope = connectionScope(scopeKey);
   if (!scope || (uid !== undefined && (!MEMBER_ID.test(uid) || scope.chatType !== 'group'))) return { sql: '0', params: [] };
   const { network, chatType, targetId } = scope;
   const author = chatType === 'private' && network !== 'web' ? targetId : uid;
   const wall = privacy.clause({ network, chatType, scopeKey, now }, 'a');
   const metadata = `(CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END)`;
+  // A directly confirmed request is *not* learnable. Only its bound appointment
+  // can expose it here, never an arbitrary session-only utterance with a JSON flag.
+  const approvedRequest = appointment ? `OR (
+    json_type(${metadata},'$.companionEvidence')='true' AND json_type(${metadata},'$.sessionOnly')='true'
+    AND json_extract(${metadata},'$.sourceTrust')='inbound_private' AND ${memoryConsentSql()}
+    AND EXISTS (SELECT 1 FROM companion_consents c JOIN relationship_events e
+      ON e.scope_key=c.scope_key AND e.source_id=c.source_id AND e.has_care=1 AND e.saved_at=c.confirmed_at AND e.closed_at IS NULL
+      JOIN care_appointments p ON p.scope_key=c.scope_key AND p.source_id=c.source_id AND p.id=c.appointment_id
+      WHERE c.scope_key=a.scope_key AND c.source_id=a.id AND c.attendee=a.author_id AND c.confirmed_at>=a.created_at
+        AND p.status='scheduled' AND c.due_at=p.due_at AND c.confirmed_at<=? AND p.expires_at>?
+        AND NOT EXISTS (SELECT 1 FROM companion_pauses stopped WHERE stopped.scope_key=c.scope_key)))` : '';
   return {
     sql: `a.scope_key = ? AND a.visibility = ? AND a.persona_id IS NULL AND (${wall.sql})
       AND a.kind='utterance' AND a.is_active=1 AND a.created_at BETWEEN 0 AND ?
       AND a.author_id IS NOT NULL AND length(a.author_id) BETWEEN 1 AND 128 AND a.author_id NOT GLOB '*[^a-zA-Z0-9_.@-]*'
       AND instr(a.author_id, char(0))=0 AND length(a.id) BETWEEN 1 AND 512 AND instr(a.id, char(0))=0
-      AND length(trim(a.content)) > 0 AND instr(a.content,char(0))=0 AND ${LONG_TERM_SOURCE_SQL}
+      AND length(trim(a.content)) > 0 AND instr(a.content,char(0))=0
+      AND ((${learnableAtomSql('a')} AND json_type(${metadata},'$.companionEvidence') IS NULL) ${approvedRequest})
       AND json_extract(${metadata},'$.origin')='inbound'
       AND (json_type(${metadata},'$.sourceTrust') IS NULL OR json_extract(${metadata},'$.sourceTrust')=?)
       AND ${eligibleReviewEvidenceSql('a')}${author ? ' AND a.author_id = ?' : ''}`,
     params: [scopeKey, chatType === 'private' ? 'private' : 'group_shared', ...wall.params, now,
-      chatType === 'private' ? 'inbound_private' : 'inbound_group', ...(author ? [author] : [])],
+      ...(appointment ? [now, now] : []), chatType === 'private' ? 'inbound_private' : 'inbound_group', ...(author ? [author] : [])],
   };
 }
 
@@ -86,7 +94,6 @@ export function connectionSources(db: Database, clause: PrivacyClause, ids: stri
   return new Map(rows.map(row => [row.id, row]));
 }
 
-function key(scopeKey: ScopeKey) { return `connection:1:${scopeKey}`; }
 function validTime(at: unknown): at is number { return typeof at === 'number' && Number.isSafeInteger(at) && at >= 0 && at < 8.64e15; }
 function validItem(item: ConnectionItem, personal: boolean) {
   if (!item || Object.keys(item).some(k => !['sourceId', 'savedAt', 'allow', 'until', 'closedAt', 'care'].includes(k))
@@ -111,12 +118,51 @@ function checked(input: ConnectionBook, scopeKey: ScopeKey) {
   return input;
 }
 
+interface BookRow {
+  revision: number | null; updatedAt: number; count: number;
+  sourceId: string | null; savedAt: number; closedAt: number | null; position: number; allowed: number;
+  isState: number; until: number | null; hasCare: number; careId: string | null;
+  dueAt: number; expiresAt: number; status: NonNullable<ConnectionItem['care']>['status'];
+}
+const snapshots = new WeakMap<Database, Statement<[ScopeKey, number], BookRow>>();
+
+// Read the header and its bounded detail snapshot in one statement. An incomplete state
+// must never be mistaken for a normal, timeless bookmark, or a missing appointment.
 export function readConnectionBook(db: Database, scopeKey: ScopeKey): ConnectionBook {
   if (!connectionScope(scopeKey)) throw new Error('Invalid conversation');
-  const raw = getLedgerMeta(db, key(scopeKey));
-  if (raw === undefined) return { scopeKey, revision: 0, items: [] };
-  if (Buffer.byteLength(raw) > 384 * 1024) throw new Error('Invalid connection book');
-  return checked(JSON.parse(raw) as ConnectionBook, scopeKey);
+  let statement = snapshots.get(db);
+  if (!statement) {
+    statement = db.prepare<[ScopeKey, number], BookRow>(`SELECT b.revision,b.updated_at AS updatedAt,b.item_count AS count,
+      e.source_id AS sourceId,e.saved_at AS savedAt,e.closed_at AS closedAt,e.position,e.allowed,
+      e.is_state AS isState,s.expires_at AS until,e.has_care AS hasCare,c.id AS careId,
+      c.due_at AS dueAt,c.expires_at AS expiresAt,c.status FROM (SELECT ? AS scope_key) target
+      LEFT JOIN relationship_books b ON b.scope_key=target.scope_key
+      LEFT JOIN relationship_events e ON e.scope_key=target.scope_key
+      LEFT JOIN temporary_states s ON s.scope_key=e.scope_key AND s.source_id=e.source_id
+      LEFT JOIN care_appointments c ON c.scope_key=e.scope_key AND c.source_id=e.source_id
+      ORDER BY e.position LIMIT ?`);
+    snapshots.set(db, statement);
+  }
+  const rows = statement.all(scopeKey, CONNECTION_LIMIT + 1);
+  const header = rows[0]!;
+  if (header.revision === null) {
+    if (header.sourceId !== null) throw new Error('Invalid connection book');
+    return { scopeKey, revision: 0, items: [] };
+  }
+  const items: ConnectionItem[] = [];
+  for (const row of rows) {
+    if (row.sourceId === null) continue;
+    if (row.position !== items.length || ![0, 1].includes(row.allowed)
+      || row.isState !== Number(row.until !== null) || row.hasCare !== Number(row.careId !== null)) {
+      throw new Error('Invalid connection item');
+    }
+    items.push({ sourceId: row.sourceId, savedAt: row.savedAt, allow: row.allowed === 1,
+      ...(row.closedAt === null ? {} : { closedAt: row.closedAt }), ...(row.until === null ? {} : { until: row.until }),
+      ...(row.careId === null ? {} : { care: { id: row.careId, dueAt: row.dueAt, expiresAt: row.expiresAt, status: row.status } }),
+    });
+  }
+  if (!validTime(header.updatedAt) || header.count !== items.length) throw new Error('Invalid connection book');
+  return checked({ scopeKey, revision: header.revision, items }, scopeKey);
 }
 
 export function connectionVersion(book: ConnectionBook, uid?: string) {
@@ -125,17 +171,69 @@ export function connectionVersion(book: ConnectionBook, uid?: string) {
 
 /** Must be called under the same immediate transaction as the decision. */
 export function saveConnectionBook(db: Database, book: ConnectionBook, now: number) {
-  if (!db.inTransaction) throw new Error('Missing connection transaction');
+  if (!db.inTransaction || !validTime(now)) throw new Error('Missing connection transaction');
   const next = checked({ ...book, revision: book.revision + 1 }, book.scopeKey);
-  const raw = JSON.stringify(next);
-  if (Buffer.byteLength(raw) > 384 * 1024) throw new Error('Connection book too large');
-  setLedgerMetaValue(db, key(book.scopeKey), raw, now);
+  const { scopeKey, items } = next;
+  const current = readConnectionBook(db, scopeKey);
+  if (current.revision !== book.revision) throw new Error('Connection book changed');
+  // A damaged import with missing parents must not resurrect a stale approval on a new insert.
+  const details = db.prepare<unknown[], { states: number; appointments: number }>(`SELECT
+    (SELECT count(*) FROM temporary_states WHERE scope_key=?) AS states,
+    (SELECT count(*) FROM care_appointments WHERE scope_key=?) AS appointments`).get(scopeKey, scopeKey)!;
+  if (details.states !== current.items.filter(item => item.until !== undefined).length
+    || details.appointments !== current.items.filter(item => item.care !== undefined).length) throw new Error('Invalid connection details');
+  const updated = db.prepare(`INSERT INTO relationship_books(scope_key,revision,updated_at,item_count)
+    VALUES (?,?,?,?) ON CONFLICT(scope_key) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,
+    item_count=excluded.item_count WHERE revision=excluded.revision-1`).run(scopeKey, next.revision, now, items.length);
+  if (updated.changes !== 1) throw new Error('Connection book changed');
+  const old = new Map(current.items.map((item, position) => [item.sourceId, { item, position }]));
+  const retained = new Map(items.map(item => [item.sourceId, item]));
+  for (const item of current.items) {
+    const replacement = retained.get(item.sourceId);
+    const care = item.care;
+    if (care && (replacement?.care?.status !== 'scheduled' || replacement.care.id !== care.id || replacement.care.dueAt !== care.dueAt)) {
+      // A grant is for one exact appointment, not for the next booking of the same event.
+      db.prepare('DELETE FROM companion_consents WHERE scope_key=? AND source_id=? AND appointment_id=?')
+        .run(scopeKey, item.sourceId, care.id);
+    }
+    if (replacement) continue;
+    revokeConnectionCare(db, current, item, now);
+    db.prepare('DELETE FROM care_appointments WHERE scope_key=? AND source_id=?').run(scopeKey, item.sourceId);
+    db.prepare('DELETE FROM temporary_states WHERE scope_key=? AND source_id=?').run(scopeKey, item.sourceId);
+    db.prepare('DELETE FROM relationship_events WHERE scope_key=? AND source_id=?').run(scopeKey, item.sourceId);
+  }
+  const upsert = db.prepare(`INSERT INTO relationship_events(scope_key,source_id,saved_at,closed_at,allowed,is_state,has_care,position)
+    VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(scope_key,source_id) DO UPDATE SET closed_at=excluded.closed_at,
+      allowed=excluded.allowed, has_care=excluded.has_care, position=excluded.position`);
+  for (const [position, item] of items.entries()) {
+    const { sourceId, savedAt, closedAt, allow, until, care } = item;
+    const prior = old.get(sourceId);
+    if (prior && (prior.item.savedAt !== savedAt || prior.item.until !== until || (prior.item.care && !care))) {
+      throw new Error('Invalid connection replacement');
+    }
+    if (prior?.position !== position || prior.item.allow !== allow || prior.item.closedAt !== closedAt || !!prior.item.care !== !!care) {
+      upsert.run(scopeKey, sourceId, savedAt, closedAt ?? null, Number(allow), Number(until !== undefined), Number(!!care), position);
+    }
+    if (until !== undefined && !prior) {
+      db.prepare('INSERT INTO temporary_states(scope_key,source_id,expires_at) VALUES (?,?,?)').run(scopeKey, sourceId, until);
+    }
+    if (care && (care.id !== prior?.item.care?.id || care.status !== prior.item.care.status
+      || care.dueAt !== prior.item.care.dueAt || care.expiresAt !== prior.item.care.expiresAt)) {
+      db.prepare(`INSERT INTO care_appointments(scope_key,source_id,id,due_at,expires_at,status) VALUES (?,?,?,?,?,?)
+        ON CONFLICT(scope_key,source_id) DO UPDATE SET id=excluded.id,due_at=excluded.due_at,
+        expires_at=excluded.expires_at,status=excluded.status`).run(scopeKey, sourceId, care.id, care.dueAt, care.expiresAt, care.status);
+    }
+  }
   return next;
 }
 
 // Keep a denial only, never a second copy of the utterance or a way to reconstruct a bookmark.
 function consumedKey(scopeKey: ScopeKey, sourceId: string) {
-  return `connection-care-used:${createHash('sha256').update(JSON.stringify([scopeKey, sourceId])).digest('hex')}`;
+  return createHash('sha256').update(JSON.stringify([scopeKey, sourceId])).digest('hex');
+}
+
+function consumed(db: Database, scopeKey: ScopeKey, sourceId: string) {
+  return !!db.prepare('SELECT 1 FROM care_used WHERE source_digest=?').get(consumedKey(scopeKey, sourceId));
 }
 
 /** A pending outbox claim is enough to prohibit replacement, even before the receipt arrives. */
@@ -143,7 +241,7 @@ export function connectionCareUsed(db: Database, scopeKey: ScopeKey, item: Conne
   if (item.care?.status === 'sent' || item.care?.status === 'unknown') return true;
   if (item.care && db.prepare('SELECT 1 FROM effect_outbox WHERE scope_key=? AND idempotency_key=?')
     .get(scopeKey, connectionCareKey(item.care.id))) return true;
-  return getLedgerMeta(db, consumedKey(scopeKey, item.sourceId)) !== undefined;
+  return consumed(db, scopeKey, item.sourceId);
 }
 
 /** Keep the one-shot guarantee if a bookmark is revoked while the platform is still sending.
@@ -152,7 +250,7 @@ export function revokeConnectionCare(db: Database, book: ConnectionBook, item: C
   if (!db.inTransaction || !book.items.includes(item)) throw new Error('Invalid connection revocation');
   if (item.care && connectionCareUsed(db, book.scopeKey, item)) {
     const key = consumedKey(book.scopeKey, item.sourceId);
-    if (getLedgerMeta(db, key) === undefined) setLedgerMetaValue(db, key, 'used', now);
+    db.prepare('INSERT INTO care_used (source_digest,used_at) VALUES (?,?) ON CONFLICT(source_digest) DO NOTHING').run(key, now);
   }
   if (item.care?.status === 'scheduled') item.care.status = 'cancelled';
 }
@@ -180,10 +278,9 @@ export function connectionStop(db: Database, privacy: PrivacyWall, scopeKey: Sco
   if (newer.length > 100) return '后续发言较多，已暂停引用与跟进';
   for (const { content } of newer) {
     if (content === null) return uncertain;
-    if (/(?:别|不用|不要|不必|无需|不想再|停止|取消|不再)(?:再|继续)?(?:提醒|关心|跟进|问|提|联系|打扰)|勿扰|别再说/u.test(content)) return '已表达不再跟进';
-    if (state && (explicitState(content) || /^(?:我)?(?:现在|已经)?(?:好多了|好些了|恢复了|没事了|不累了|不紧张了|不难过了|不忙了|缓过来了)[。!.！]?$/u.test(content.trim()))) return '已有更新的状态';
-    if (!state && topic && /结束了|通过了|失败了|取消了|完成了|改期了|完了|考完|面完|面试结果|不用去了|不去了|已经回来|已结束|已完成|已取消|搞定了|忙完了|没通过|有结果了|结果出来了/u.test(content)
-      && (content.includes(topic) || content.length <= 24)) return '后续发言可能已解决，停止跟进';
+    if (withdrewCare(content)) return '已表达不再跟进';
+    if (state && (explicitState(content) || recoveredState(content))) return '已有更新的状态';
+    if (!state && topic && resolvedActivity(content, topic)) return '后续发言可能已解决，停止跟进';
   }
 }
 
@@ -193,11 +290,11 @@ export function connectionFollowups(db: Database, scopeKey: ScopeKey, now: numbe
     && !i.closedAt && !i.until && i.care.expiresAt > now && i.savedAt <= now);
   if (!items.length) return [];
   const privacy = createPrivacyWall(db);
-  const clause = connectionClause(privacy, scopeKey, now);
+  const clause = appointmentClause(privacy, scopeKey, now);
   const sources = connectionSources(db, clause, items.map(i => i.sourceId));
   return items.flatMap(({ sourceId, care, savedAt }) => {
     const source = sources.get(sourceId);
-    if (!source || source.at > savedAt || source.truncated || !care || getLedgerMeta(db, consumedKey(scopeKey, sourceId)) !== undefined
+    if (!source || source.at > savedAt || source.truncated || !care || consumed(db, scopeKey, sourceId)
       || connectionStop(db, privacy, scopeKey, now, source, false)) return [];
     const content = connectionTopic(source.content);
     return content ? [{ id: care.id, sourceId, content, dueAt: care.dueAt, expiresAt: care.expiresAt }] : [];

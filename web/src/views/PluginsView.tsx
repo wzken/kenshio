@@ -15,6 +15,8 @@ import type { ExtPageMeta, ModelsPayload, PluginConfigSchema, PluginItem } from 
 
 export interface PluginsViewProps {
   plugins: PluginModule[];
+  openWebchatSettings?: boolean;
+  onWebchatSettingsOpened?: () => void;
   version?: string;
   modelsData: ModelsPayload;
   extPages?: ExtPageMeta[];
@@ -50,6 +52,7 @@ export function PluginSchemaFields({ schema, value, onChange, onInvalidJson, mod
 
 export function PluginsView({
   plugins, version, modelsData, extPages = [], onReload, onOpenExt, onRemoved, showToast, subTab,
+  openWebchatSettings, onWebchatSettingsOpened,
 }: PluginsViewProps) {
   const standalonePages = React.useMemo(() => extPages.filter(isStandaloneExtensionPage), [extPages]);
   const [install, setInstall] = React.useState<{ target?: PluginModule; operation?: PackageOperation }>();
@@ -150,6 +153,16 @@ export function PluginsView({
     void loadConfig(plugin);
     if (!configPlugin) void loadLogLevels();
   };
+
+  const opened = React.useRef(false);
+  React.useEffect(() => {
+    if (!openWebchatSettings || opened.current || !plugins.length || locked || dirty) return;
+    opened.current = true;
+    onWebchatSettingsOpened?.();
+    const target = plugins.find(plugin => plugin.id === 'ext-webchat') ?? plugins.find(plugin => plugin.id === 'suite-conversation');
+    if (target) openConfig(target);
+    else showToast('未找到网页聊天，请检查已安装的插件。', 'info');
+  }, [openWebchatSettings, plugins, locked, dirty, onWebchatSettingsOpened]);
 
   const closeConfig = () => {
     if (locked || dirty) return;

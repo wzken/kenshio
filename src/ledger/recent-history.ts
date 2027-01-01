@@ -1,6 +1,7 @@
 import type { Database } from 'better-sqlite3';
 import type { RecentHistoryService, RecentHistoryWindow, WorkingMemoryInput, WorkingMemoryOptions } from '../contracts.ts';
 import { createPrivacyWall } from './privacy.ts';
+import { memoryConsentSnapshot, memoryConsentSql } from './memory-consent.ts';
 
 const PRIVATE_DEFAULTS = { activeLimit: 24, observeLimit: 8, recentCharBudget: 8000 };
 const GROUP_DEFAULTS = { activeLimit: 16, observeLimit: 10, recentCharBudget: 6000 };
@@ -51,6 +52,7 @@ export function createRecentHistoryService(
       return { ...segment(2, 'recent_window', header.slice(0, budget)), activeCount: 0, observeCount: 0 };
     }
     const clause = privacy.clause(input.viewer, 'a', { personaContext: input.personaContext });
+    const consent = memoryConsentSnapshot(db, input.scopeKey);
     const windowKey = JSON.stringify([input.scopeKey, input.personaContext?.memoryMode === 'persona'
       ? input.personaContext.personaId : null]);
     const cachedFloor = windowFloors.get(windowKey);
@@ -60,8 +62,10 @@ export function createRecentHistoryService(
     const baseSql = `SELECT a.seq, a.content, a.author_id, a.author_name, a.enriched_text,
         CASE WHEN json_valid(a.meta) THEN json_extract(a.meta, '$.source') END AS source
       FROM atoms a
-      WHERE a.seq < ? AND a.scope_key = ? AND a.kind = 'utterance'
-        AND ${clause.sql}${floorSql}`;
+       WHERE a.seq < ? AND a.scope_key = ? AND a.kind = 'utterance'
+        AND CASE WHEN json_valid(a.meta) THEN json_type(a.meta,'$.personalEvidence') IS NULL
+          AND json_type(a.meta,'$.companionEvidence') IS NULL ELSE 0 END
+        AND ${clause.sql}${floorSql} AND ${memoryConsentSql('a')}`;
     const windowParams = [currentSeq, input.scopeKey, ...clause.params, ...(floor === undefined ? [] : [floor])];
     const activeQueryLimit = Math.min(200, Math.max(activeLimit + 8, activeLimit * 3));
 
@@ -83,7 +87,7 @@ export function createRecentHistoryService(
     let rows: WindowRow[] = [
       ...activeRows.map((row) => ({ ...row, observed: false })),
       ...observedRows.map((row) => ({ ...row, observed: true })),
-    ].sort((a, b) => a.seq - b.seq);
+    ].filter(row => !consent.restricted(`${row.content}\n${row.enriched_text ?? ''}`)).sort((a, b) => a.seq - b.seq);
     const linesOf = (inputRows: readonly WindowRow[]): string[] => inputRows.map((row) => {
       const author = row.source === 'reply.send' ? '助手' : row.author_name ?? row.author_id ?? '群友';
       const enriched = row.enriched_text ? `\n  富化：${row.enriched_text}` : '';

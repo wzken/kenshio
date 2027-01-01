@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -14,6 +15,30 @@ import {
 } from '../src/plugins/storage-sqlite/index.ts';
 
 describe('storage-sqlite (Chinese segmenter, FTS5, RRF, dual-track cache & path traversal guard)', () => {
+  it('runs the memory probe and consent reads with built-in SQLite when native addons are unavailable', () => {
+    const script = `
+      import { openCompatDatabase } from './src/plugins/storage-sqlite/sqlite-driver.ts';
+      import { initLedgerSchema } from './src/ledger/schema.ts';
+      import { createCognitiveLedger } from './src/ledger/service.ts';
+      import { qualityConsent, changeQualityPolicy, setQualityConsent } from './src/ledger/quality.ts';
+      import { memoryGuide } from './src/studio/memory-guide.ts';
+      const { db, driver } = openCompatDatabase(':memory:');
+      try {
+        initLedgerSchema(db);
+        const key = 'qq:private:100';
+        changeQualityPolicy(db, key, 0, 'arm');
+        setQualityConsent(db, key, 1, true);
+        const probe = await memoryGuide({ db, cognitive:createCognitiveLedger(db) },
+          { method:'POST', path:'/api/cognitive/memory-guide', body:{ action:'test' } });
+        console.log(JSON.stringify({ driver, enabled:qualityConsent(db,key).enabled, result:probe.body }));
+      } finally { db.close(); }
+    `;
+    const output = execFileSync(process.execPath, ['--no-addons', '--input-type=module', '-e', script], {
+      encoding: 'utf8', cwd: path.resolve(import.meta.dirname, '..'), timeout: 15_000,
+    });
+    expect(JSON.parse(output)).toMatchObject({ driver: 'node:sqlite', enabled: true, result: { matched: true, isolated: true } });
+  }, 20_000);
+
   const cleanups: Array<() => Promise<void> | void> = [];
 
   afterEach(async () => {
@@ -62,7 +87,7 @@ describe('storage-sqlite (Chinese segmenter, FTS5, RRF, dual-track cache & path 
     expect(fs.readFileSync(dbPath, 'utf8')).toBe('this is definitely not a sqlite database');
   });
 
-  it.each([8, 999])('refuses ledger schema %i before changing journaling or creating tables', async version => {
+  it.each([8, 9, 999])('refuses ledger schema %i before changing journaling or creating tables', async version => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-storage-newer-'));
     cleanups.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
     const dbPath = path.join(dataDir, 'memory.db');

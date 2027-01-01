@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { connectionCareKey, connectionContext, connectionFollowupDone, connectionFollowups, connectionTopic,
   explicitState, readConnectionBook, saveConnectionBook } from '../../src/ledger/connection.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
-import { setLedgerMetaValue } from '../../src/ledger/schema.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { connection } from '../../src/studio/connection.ts';
 import type { StudioApiRequest } from '../../src/studio/types.ts';
@@ -159,6 +158,8 @@ describe('Scoped relationships, shared experiences and temporary signals', () =>
     expect(change(base, 'schedule', 'interview', { dueAt: now }).status).toBe(400);
     const dueAt = now + HOUR;
     const scheduled = save(base, 'schedule', 'interview', { dueAt });
+    expect(scheduled.saved[0]?.care?.confirmed).toBe(false);
+    expect(change(scheduled, 'schedule', 'interview', { dueAt, confirmed: true }).status).toBe(400);
     const [event] = connectionFollowups(db, scopeKey, now);
     expect(event).toMatchObject({ content: '面试', sourceId: 'interview', dueAt, expiresAt: dueAt + 24 * HOUR });
     expect(connectionContext(db, scopeKey, now)).toBe('');
@@ -334,7 +335,7 @@ describe('Scoped relationships, shared experiences and temporary signals', () =>
     for (const mode of ['readonly', 'off'] as const) {
       expect(connection({ db, cognitive: createCognitiveLedger(db, () => mode) }, { method: 'POST', path: route, body }).status).toBe(403);
     }
-    setLedgerMetaValue(db, `connection:1:${scopeKey}`, 'broken');
+    db.prepare('UPDATE relationship_books SET item_count=99 WHERE scope_key=?').run(scopeKey);
     expect(call({ method: 'POST', body }).status).toBe(500);
     expect(() => connectionContext(db, scopeKey, now)).toThrow();
     expect(() => readConnectionBook(db, scopeKey)).toThrow();

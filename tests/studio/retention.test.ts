@@ -123,9 +123,9 @@ it('refuses lowering high-trust and pending facts, rejects corrupted preferences
   expect(write(current(), 'lower').status).toBe(403);
   expect(write(current(), 'boost').status).toBe(200);
   const item = current();
-  db.prepare('UPDATE ledger_meta SET value=? WHERE key=?').run('not-json', `claim-retention:1:${atom.seq}`);
+  db.prepare('UPDATE memory_retention SET atom_id=? WHERE atom_seq=?').run('unrelated', atom.seq);
   expect(write(item, 'auto').status).toBe(503);
   expect(list().status).toBe(503);
   expect(() => retentionFactors(db, scopeKey, [atom], future)).toThrow('Invalid retention preference');
-  expect(db.prepare('SELECT value FROM ledger_meta WHERE key=?').pluck().get(`claim-retention:1:${atom.seq}`)).toBe('not-json');
+  expect(db.prepare('SELECT atom_id FROM memory_retention WHERE atom_seq=?').pluck().get(atom.seq)).toBe('unrelated');
 });

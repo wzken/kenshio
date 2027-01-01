@@ -45,6 +45,10 @@ export interface StudioApi {
 
 export interface CognitiveApiOptions {
   db: Database;
+  guide?: {
+    manager?: Pick<import('../contracts.ts').PluginManagerService, 'getConfigFields' | 'patchConfigFields'>;
+    llm?: Pick<import('../contracts.ts').LlmService, 'resolveModelInfo' | 'embedProfile'>;
+  };
   timezone?: string | (() => string | undefined);
   personaTools?: () => ReturnType<typeof import('./persona-api.ts').personaToolSources>;
   cognitive?: CognitiveLedger;

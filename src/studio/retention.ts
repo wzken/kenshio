@@ -18,10 +18,10 @@ const columns = `${retentionColumns}, substr(a.content,1,640) AS label, length(a
 const from = `FROM atoms a ${preferenceJoin}`;
 
 function present(scopeKey: ScopeKey, row: Row, now: number) {
-  const { meta, preference, truncated, ...fields } = row;
+  const { id, seq, visibility, createdAt, accessCount, lastAccessAt, expiresAt, label, truncated } = row;
   const { revision, ...score } = retentionScore(scopeKey, row, now);
-  const version = createHash('sha256').update(JSON.stringify([scopeKey, fields, meta, preference, revision])).digest('hex');
-  return { scopeKey, ...fields, truncated: !!truncated, ...score, version };
+  const version = createHash('sha256').update(JSON.stringify([scopeKey, row, revision])).digest('hex');
+  return { scopeKey, id, seq, visibility, createdAt, accessCount, lastAccessAt, expiresAt, label, truncated: !!truncated, ...score, version };
 }
 
 function list(options: CognitiveApiOptions, scopeKey: ScopeKey, query: NonNullable<StudioApiRequest['query']>): StudioApiResponse {
@@ -41,7 +41,7 @@ function list(options: CognitiveApiOptions, scopeKey: ScopeKey, query: NonNullab
     const conditions = {
       all: '1', idle: 'MAX(a.created_at, COALESCE(a.last_access_at, a.created_at)) <= ?',
       expiring: 'a.expires_at IS NOT NULL AND a.expires_at <= ?',
-      manual: "json_extract(p.value, '$.mode') IN ('boost', 'lower')",
+      manual: "p.mode IN ('boost', 'lower')",
       protected: protectedRetentionSql,
     };
     const idleBefore = now - 14 * dayMs;

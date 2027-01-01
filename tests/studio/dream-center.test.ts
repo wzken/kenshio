@@ -1,7 +1,6 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { ChatRequest, ChatResult, ScopeKey } from '../../src/contracts.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
-import { getLedgerMeta, setLedgerMetaValue } from '../../src/ledger/schema.ts';
 import { dreamSchedulerFor, installDreamScheduler } from '../../src/ledger/dream-scheduler.ts';
 import { dreamCenter } from '../../src/studio/dream-center.ts';
 import { createFakeLlm } from '../engine/live-harness.ts';
@@ -78,8 +77,7 @@ describe('Dream scheduler and scoped Studio control', () => {
     expect(report().history[0]?.stages[0]).toMatchObject({ calls: 1, reported: 1, tokens: 39, scanned: 1 });
     expect(db.prepare('SELECT last_seq FROM distill_cursor WHERE scope_key=?').pluck().get(scopeKey)).toBe(fresh);
     expect(db.prepare("SELECT count(*) FROM atoms WHERE id GLOB 'hidden-*' AND is_active=1").pluck().get()).toBe(3);
-    expect(getLedgerMeta(db, 'reconciliation_cursor')).toBeUndefined();
-    expect(getLedgerMeta(db, 'episode_prune_cursor')).toBeUndefined();
+    expect(db.prepare("SELECT scope_key,stage FROM maintenance_cursors").all()).toEqual([{ scope_key: scopeKey, stage: 'reconciliation' }]);
     expect(get({ scopeKey: other }).body).toMatchObject({ schedule: { history: [] } });
     expect(JSON.stringify(get().body)).not.toContain(scopeKey);
   });
@@ -146,9 +144,11 @@ describe('Dream scheduler and scoped Studio control', () => {
     expect(fresh.snapshot().history.some(r => r.kind === 'maintenance')).toBe(true);
     expect(fresh.snapshot().history.some(r => r.kind === 'scan')).toBe(true);
     await fresh.stop();
-    setLedgerMetaValue(db, 'dream:automatic', 'unexpected');
+    expect(() => db.exec("UPDATE maintenance_settings SET paused='unexpected'")).toThrow(/CHECK/);
+    db.pragma('ignore_check_constraints=ON');
+    db.exec("UPDATE maintenance_settings SET paused='unexpected'");
     expect(install).toThrow('Invalid automatic memory schedule');
-    expect(getLedgerMeta(db, 'dream:automatic')).toBe('unexpected');
+    expect(db.prepare('SELECT paused FROM maintenance_settings').pluck().get()).toBe('unexpected');
     expect(vi.getTimerCount()).toBe(0);
   });
 

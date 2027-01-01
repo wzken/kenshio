@@ -4,7 +4,8 @@ import type { ChatRequest, ChatResult, LlmService, ScopeKey } from '../../src/co
 import { createReconciliation } from '../../src/ledger/reconciliation.ts';
 import { indexAtomFts, VECTOR_INDEX_MARKER } from '../../src/ledger/indexes.ts';
 import { createRecallService } from '../../src/ledger/recall.ts';
-import { getLedgerMeta, readLedgerCursor, setLedgerMetaValue } from '../../src/ledger/schema.ts';
+import { setLedgerMetaValue } from '../../src/ledger/schema.ts';
+import { advanceLedgerCursor, readLedgerCursor } from '../../src/ledger/maintenance-store.ts';
 import { resolveMemoryReview } from '../../src/ledger/review-resolution.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
 import { openLedgerDb, openVectorLedgerDb, insertVector, seedAtom, type TestDb } from './ledger-test-utils.ts';
@@ -31,22 +32,25 @@ describe('offline reconciliation', () => {
   let db: TestDb;
   afterEach(() => db.close());
 
-  it('accepts only canonical safe ledger cursors and never resets damaged global or scoped keys', async () => {
+  it('accepts only safe integer cursors and never resets damaged global or scoped positions', async () => {
     db = openLedgerDb();
     const chat = vi.fn(async () => answer());
     seed(db, 'first');
     seed(db, 'second');
     for (const sharedScope of [undefined, 'qq:group:100'] as const) {
-      const key = sharedScope ? `reconciliation_cursor:shared:${sharedScope}` : 'reconciliation_cursor';
       const run = writer(db, chat, undefined, sharedScope);
-      expect(readLedgerCursor(db, key)).toBe(0);
-      for (const raw of ['', '-1', '00', '0.0', '1e2', 'NaN', ' 1', '9007199254740992']) {
-        setLedgerMetaValue(db, key, raw);
+      expect(readLedgerCursor(db, 'reconciliation', sharedScope)).toBe(0);
+      const set = db.prepare("INSERT OR REPLACE INTO maintenance_cursors(stage,scope_key,last_seq,updated_at) VALUES('reconciliation',?,?,?)");
+      for (const raw of ['', -1, 1.1, 'NaN', 9_007_199_254_740_992]) {
+        expect(() => set.run(sharedScope ?? '', raw, now)).toThrow(/CHECK/);
+        db.pragma('ignore_check_constraints=ON');
+        set.run(sharedScope ?? '', raw, now);
+        db.pragma('ignore_check_constraints=OFF');
         await expect(run()).rejects.toThrow('Invalid ledger cursor');
-        expect(getLedgerMeta(db, key)).toBe(raw);
+        expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='reconciliation' AND scope_key=?").pluck().get(sharedScope ?? '')).toBe(raw);
       }
-      setLedgerMetaValue(db, key, String(Number.MAX_SAFE_INTEGER));
-      expect(readLedgerCursor(db, key)).toBe(Number.MAX_SAFE_INTEGER);
+      set.run(sharedScope ?? '', Number.MAX_SAFE_INTEGER, now);
+      expect(readLedgerCursor(db, 'reconciliation', sharedScope)).toBe(Number.MAX_SAFE_INTEGER);
     }
     expect(chat).not.toHaveBeenCalled();
   });
@@ -56,11 +60,12 @@ describe('offline reconciliation', () => {
     seed(db, 'first');
     seed(db, 'second');
     const run = writer(db, async () => {
-      setLedgerMetaValue(db, 'reconciliation_cursor', 'broken');
+      db.pragma('ignore_check_constraints=ON');
+      db.prepare("UPDATE maintenance_cursors SET last_seq='broken' WHERE stage='reconciliation'").run();
       return answer();
     });
     await expect(run()).rejects.toThrow('Invalid ledger cursor');
-    expect(getLedgerMeta(db, 'reconciliation_cursor')).toBe('broken');
+    expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='reconciliation'").pluck().get()).toBe('broken');
     expect(db.prepare("SELECT 1 FROM links WHERE relation='SUPERSEDES'").get()).toBeUndefined();
   });
 
@@ -295,7 +300,7 @@ describe('offline reconciliation', () => {
     insertVector(db, 'vec_atoms_hot', temporary, [1, 0, 0, 0]);
     const second = seed(db, 'second', { id: 'second', subjectKey: 'user:mei:tea', content: '梅爱喝乌龙茶' });
     insertVector(db, 'vec_atoms_hot', second, [1, 0, 0, 0]);
-    setLedgerMetaValue(db, 'reconciliation_cursor', String(second - 1));
+    advanceLedgerCursor(db, 'reconciliation', undefined, 0, second - 1, now);
 
     const chat = vi.fn(async (_request: ChatRequest) => answer(decision));
     expect(await writer(db, chat)()).toBe(0);

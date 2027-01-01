@@ -7,6 +7,8 @@ import { MEMORY_ROUTES } from '../studio/cognitive-api.ts';
 import { registerMemoryStudio } from '../studio/memory-registration.ts';
 import { installMemoryEval } from '../studio/memory-eval.ts';
 import { installMemoryCost } from '../studio/memory-cost.ts';
+import { installQualityRetention } from '../ledger/quality.ts';
+import { installMemoryDialogs } from '../engine/memory-dialog.ts';
 import { DEFAULT_DISTILL_INTERVAL_MS, installMemoryDistill, type MemoryDistillConfig } from './memory-distill.ts';
 import { installMemoryCommands } from './memory-ledger.ts';
 import { installMemoryRecall, type MemoryRecallConfig } from './memory-recall.ts';
@@ -71,6 +73,7 @@ export function readMemorySystemConfig(config: Record<string, unknown>): MemoryS
 }
 
 export function installLongTermProvider(ctx: Context, db: Context['storage']['db'], mode: 'full' | 'readonly'): void {
+  installMemoryDialogs(ctx, db);
   const context = createLongTermContext(db, ctx.cognitive.privacy, ctx.cognitive.personas);
   const currentMode = () => ctx.fiber.state === 'active' ? mode : 'off' as const;
   const ledger = mode === 'full' ? createCognitiveLedger(db, currentMode) : undefined;
@@ -92,7 +95,10 @@ export function installLongTermProvider(ctx: Context, db: Context['storage']['db
 
 export function apply(ctx: Context, config: MemorySystemConfig = {}): void {
   const mode = longTermMode(config);
+  if (mode === 'off') installMemoryDialogs(ctx, ctx.storage.db);
   installMemoryEval(ctx);
+  // Expiration is independent of permission to collect new samples.
+  installQualityRetention(ctx);
   if (mode === 'full') installMemoryCost(ctx);
   if (mode !== 'off') {
     installLongTermProvider(ctx, ctx.storage.db, mode);

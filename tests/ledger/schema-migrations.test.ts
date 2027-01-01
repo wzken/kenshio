@@ -1,6 +1,6 @@
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { assertLedgerLayout, LEDGER_DDL, initLedgerSchema } from '../../src/ledger/schema.ts';
+import { assertLedgerLayout, LEDGER_DDL, LEDGER_SCHEMA_VERSION, initLedgerSchema } from '../../src/ledger/schema.ts';
 import { createPersonaStore } from '../../src/ledger/personas.ts';
 
 const mediaDdl = LEDGER_DDL.find((statement) => statement.includes('CREATE TABLE IF NOT EXISTS media_assets'))!;
@@ -22,7 +22,7 @@ describe('ledger schema initialization', () => {
   function createWithReplacement(current: string, replacement: string) {
     db = new Database(':memory:');
     for (const ddl of LEDGER_DDL) db.exec(ddl === current ? replacement : ddl);
-    db.exec("INSERT INTO ledger_meta VALUES ('schema_version', '9', 1)");
+    db.prepare("INSERT INTO ledger_meta VALUES ('schema_version', ?, 1)").run(String(LEDGER_SCHEMA_VERSION));
   }
 
   it('compares named columns independent of position and punctuation whitespace', () => {
@@ -60,8 +60,16 @@ describe('ledger schema initialization', () => {
     'DROP TABLE ledger_meta',
     "DELETE FROM ledger_meta WHERE key = 'schema_version'",
     "UPDATE ledger_meta SET value = '8'",
-    "UPDATE ledger_meta SET value = '10'",
-    "UPDATE ledger_meta SET value = '09'",
+    "UPDATE ledger_meta SET value = '9'",
+    "UPDATE ledger_meta SET value = '11'",
+    "UPDATE ledger_meta SET value = '010'",
+    'DROP TABLE portrait_history',
+    'DROP TABLE memory_retention',
+    'DROP INDEX idx_quality_owner_time',
+    'DROP TABLE maintenance_cursors',
+    'DROP TABLE memory_consents',
+    'DROP TABLE companion_consents',
+    'DROP TRIGGER trg_memory_maintenance_no_update',
     "UPDATE ledger_meta SET value = 'bad'",
     'ALTER TABLE personas DROP COLUMN preferences_json',
     'DROP TABLE fts_atoms',

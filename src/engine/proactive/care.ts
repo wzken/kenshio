@@ -1,7 +1,8 @@
 import type { Database } from 'better-sqlite3';
 import type { PrivacyWall, ProactiveConfig, ProactivePolicyContext, ScopeKey } from '../../contracts.ts';
 import { readCare, type CarePolicy } from '../../ledger/care.ts';
-import { connectionCareKey, connectionClause, connectionFollowups, connectionSources, connectionTopic, type ConnectionFollowup } from '../../ledger/connection.ts';
+import { companionPaused, hasCompanionConsent } from '../../ledger/companion-consent.ts';
+import { appointmentClause, connectionCareKey, connectionFollowups, connectionSources, connectionTopic, type ConnectionFollowup } from '../../ledger/connection.ts';
 import { memoryDate, memoryDayBounds } from '../../ledger/memory-time.ts';
 import { evaluateProactivePolicy, resolveProactiveTimeZone } from './policy.ts';
 import { proactiveClockFormatter, validProactiveTimezone } from './validation.ts';
@@ -52,7 +53,7 @@ export function invalidCareTimezone(db: Database, scopeKey: ScopeKey, now: numbe
   return { token: undefined, view: { ...settings, policy: draft ?? settings.policy, now, timezone: null,
     reason: 'invalid_timezone', today: null, streak: null, recent: [], waitUntil: null,
     proactive: false, allowed: false, followUp: false, judge: false, quiet: null,
-    skipped: 0, pending: null, appointments: [] } };
+    skipped: 0, pending: null, companionPaused: companionPaused(db, scopeKey), awaitingConsent: null, appointments: [] } };
 }
 
 export function assessCare(db: Database, privacy: PrivacyWall, scopeKey: ScopeKey, config: ProactiveConfig,
@@ -77,23 +78,30 @@ export function assessCare(db: Database, privacy: PrivacyWall, scopeKey: ScopeKe
   const waitUntil = Math.max(backoff, config.suppressedUntil ?? 0,
     (context.lastBotAt ?? 0) + (config.cooldownMinutes ?? 0) * 60_000,
     (context.lastHumanAt ?? 0) + (config.followUp?.minSilenceMinutes ?? 0) * 60_000);
-  const events = available && personaEnabled ? connectionFollowups(db, scopeKey, now) : [];
-  const source = connectionSources(db, connectionClause(privacy, scopeKey, now), events.map(e => e.sourceId));
+  const pausedByOwner = companionPaused(db, scopeKey);
+  const events = available && personaEnabled && !pausedByOwner ? connectionFollowups(db, scopeKey, now) : [];
+  const source = connectionSources(db, appointmentClause(privacy, scopeKey, now), events.map(e => e.sourceId));
   const visible = events.filter(e => source.has(e.sourceId) && e.content === connectionTopic(e.content));
   const attempted = db.prepare('SELECT status FROM effect_outbox WHERE scope_key=? AND idempotency_key=?');
-  const pending = visible.filter(e => !attempted.get(scopeKey, careKey(e.id)) && !otherReminder(db, privacy, scopeKey, e.sourceId));
+  const candidates = visible.filter(e => !attempted.get(scopeKey, careKey(e.id)) && !otherReminder(db, privacy, scopeKey, e.sourceId));
+  // Staff may propose a date, but only the attendee can authorize this exact appointment.
+  const pending = candidates.filter(e => hasCompanionConsent(db, scopeKey, e.sourceId, e.id, e.dueAt, now));
+  const awaitingConsent = candidates.length - pending.length;
   const next = pending[0];
   const decision = evaluateProactivePolicy(config, context);
-  const reason = !available ? 'unavailable' : !personaEnabled ? 'persona_disabled' : !draft && !settings.managed ? 'unmanaged'
+  const reason = !available ? 'unavailable' : !personaEnabled ? 'persona_disabled' : pausedByOwner ? 'companion_paused'
+    : !draft && !settings.managed ? 'unmanaged'
     : !policy.enabled ? 'paused' : !config.enabled ? 'disabled' : !config.allowedScopes.includes(scopeKey) ? 'scope_not_allowed'
-    : !config.followUp?.enabled ? 'follow_up_disabled' : !next ? (visible.length ? 'duplicate' : 'no_event')
+    : !config.followUp?.enabled ? 'follow_up_disabled' : !next && awaitingConsent ? 'awaiting_consent'
+    : !next ? (visible.length ? 'duplicate' : 'no_event')
     : next.dueAt > now ? 'not_due' : !inWindow ? 'outside_window' : today >= policy.dailyLimit ? 'care_daily'
     : backoff > now ? 'backoff' : waitUntil > now ? 'cooldown' : !decision.allow ? decision.rejectedBy ?? 'policy_rejected' : null;
   return { token: next && !reason ? { revision: settings.revision, event: next } : undefined,
     view: { ...settings, policy, now, timezone, reason, today, streak, recent, waitUntil: waitUntil > now ? waitUntil : null,
       proactive: config.enabled, allowed: config.allowedScopes.includes(scopeKey), followUp: config.followUp?.enabled === true,
       judge: config.judge?.enabled === true, quiet: config.quietHours ?? null,
-      skipped: visible.length - pending.length, pending: pending.length,
+      skipped: visible.length - candidates.length, pending: pending.length, companionPaused: pausedByOwner,
+      awaitingConsent: available && personaEnabled && !pausedByOwner ? awaitingConsent : null,
       appointments: pending.slice(0, 8).map(item => ({ topic: item.content, dueAt: item.dueAt, expiresAt: item.expiresAt, message: careText(item) })),
     } };
 }

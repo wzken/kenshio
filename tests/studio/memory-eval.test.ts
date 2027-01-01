@@ -1,7 +1,6 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { Context } from '../../src/contracts.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
-import { getLedgerMeta, setLedgerMetaValue } from '../../src/ledger/schema.ts';
 import { readRecallPolicy, updateRecallPolicy } from '../../src/ledger/recall-policy.ts';
 import { eligiblePreset, installMemoryEval, memoryEval } from '../../src/studio/memory-eval.ts';
 import type { LongMemoryReport } from '../../src/shared/long-memory.ts';
@@ -67,10 +66,10 @@ describe('Isolated benchmark worker and per-scope recall policy', () => {
     expect((await read('persona:private:1')).status).toBe(400);
     expect((await post({ action: 'optimize', ...confirm, confirm: false })).status).toBe(400);
     for (const action of ['apply', 'reset', 'undo', 'optimize']) expect((await post({ ...confirm, action })).status).toBe(403);
-    const key = `memory-recall-policy:${scopeKey}`;
-    setLedgerMetaValue(db, key, '{"limit":100}');
+    db.prepare(`INSERT INTO memory_policies(scope_key,preset,previous,revision,updated_at,report_id)
+      VALUES (?,'lean','baseline',1,1,'broken-report')`).run(scopeKey);
     expect((await read(scopeKey)).status).toBe(500);
     expect(() => updateRecallPolicy(db, scopeKey, 0, 'baseline', null)).toThrow();
-    expect(getLedgerMeta(db, key)).toBe('{"limit":100}');
+    expect(db.prepare('SELECT report_id FROM memory_policies WHERE scope_key=?').pluck().get(scopeKey)).toBe('broken-report');
   });
 });

@@ -29,7 +29,7 @@ Ledger 持有认知原子、关系边、核心记忆块和检索索引。隐私�
 
 ## 状态与契约
 
-- [画像演化与时态](../changes/portrait-evolution.md)复用现有 `portrait-fields` 接口。更新时在同一事务校验会话、成员、版本和当前可见依据；共享画像字段保护同时约束核心块编辑、合成和审核，群成员保留主题键仅允许画像写入路径变更。最近 30 个字段版本和建议偏好存于 `ledger_meta`，不改变表结构。已移除或被更替的记录不会因查询历史重新加入自动召回。
+- [画像演化与时态](../changes/portrait-evolution.md)复用现有 `portrait-fields` 接口。更新时在同一事务校验会话、成员、版本和当前可见依据；共享画像字段保护同时约束核心块编辑、合成和审核，群成员保留主题键仅允许画像写入路径变更。最近 30 个字段版本和建议偏好分别存于 `portrait_history` 和 `portrait_policies`。已移除或被更替的记录不会因查询历史重新加入自动召回。
 - [时间与来源分类](../../src/ledger/temporal-claim.ts)分开处理计划、过去陈述和转述。蒸馏以原话约束模型的时态，同键的意向不能自动替代现状。召回遇明确现状问题时过滤非当前候选，原始记录不改写。详见[时态回归](../../tests/ledger/temporal-claim.test.ts)。
 - [记忆概览与画像](../changes/memory-portraits.md)：会话插件提供 `GET /api/cognitive/memory-overview`，记忆插件提供 `GET /api/cognitive/portraits` 和 `GET/PUT /api/cognitive/portrait-fields`。所有接口要求具体会话，共享分区不访问独立人格。画像按本群或当前私聊的可见性精确查询；成员须有可用于学习的入站发言。修改需学习模式、范围版本匹配和整笔事务；会话画像写核心块，成员字段用群共享事实，修改与清空使用更替及遗忘。仅有会话画像块的空间也可进入会话列表，原子数为零。没有变更存储结构。
 - [记忆清单](../changes/memory-workbench.md)与星图同属会话插件。`GET /api/cognitive/memories` 必传完整 `scopeKey`，只读共享分区；列表和统计先按隐私墙和精确作用域筛选。`page` 从 1 开始、`pageSize` 1–100，`q` 最多 200 字符，`from/to` 为左闭右开毫秒区间。`kind` 为 `claim/entity/utterance/directive`，分组计数忽略 `kind`；过期或已更替的事实归入 `inactive`。`focusAtomId` 只改变星图内已授权结果的排序。邻居、边及证据不得越出同范围，其他范围的公开记录也不混入。查询不增加访问热度；写入与归档仍通过现有更替和撤销路径。
@@ -43,7 +43,8 @@ Ledger 持有认知原子、关系边、核心记忆块和检索索引。隐私�
 - 蒸馏提示提供同作用域、可见性及 persona 分区的相关活跃 Claim（FTS，最多 20 条，每条最多 800 字符）。批次内引用及证据在写入时校验，证据只来自本批输入原话。
 - `memory_recall` 返回可用于 `memory_evidence` 的原子 ID。证据工具仅读取可见的活跃 Claim 与直接来源原话，最多 5 条，每条最多 500 字符。两工具共享每轮 4 次、15 秒执行时间、8000 字符记忆结果预算。
 
-- Schema v9 提供审核队列及防重索引。人类入站必有 `origin`，信源由后端从证据来源和群 uid 归因赋值。Studio 人工写入及审核批准使用 `admin_explicit`。
+- 账本格式 10 要求[完整的业务表与索引](../architecture/memory-ops.md)，只在空库建表。`ledger_meta` 仅保留系统标记。审核队列及防重索引仍生效。人类入站必有 `origin`，信源由后端从证据来源和群 uid 归因赋值。Studio 人工写入及审核批准使用 `admin_explicit`。
+- [本人控制](../../src/engine/personal-memory.ts)额外核实私聊身份、会话、人格、可信证据及直接原话。`memory_consents` 保存本人指定的主题及匹配词，`memory_hidden_sources` 保存不再召回的原话引用；两者只能收窄既有权限。[许可过滤](../../src/ledger/memory-consent.ts)与[学习条件](../../src/ledger/learning-policy.ts)共同约束召回、向量回填、提案、长期写入及后台整理。不能据此承诺理解全部同义表达，也不能擦除历史。详见[操作说明](../changes/memory-p7.md)。
 - 同分区同键低信源冲突先入审，待审、驳回与失效提案的原话不参与自动召回。审批校验目标活跃、证据分区及直接原话边，已裁剪原话仍可核验。跨键边只能由匹配的待审跨键提案产生，整批撤销由账本拒绝拆分及后继冲突。
 - 蒸馏可关联有 `DERIVED_FROM` 的同作用域、已批准且经隐私墙授权的媒体。召回渲染其摘要，星图用带作用域的资源请求显示缩略图。
 - Claim 具有不可变 `expires_at` 与访问统计。到期的临时事实退出当前召回及证据深读，原始记录继续保留。更替要求新旧事实有效期一致。

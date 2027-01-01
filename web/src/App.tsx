@@ -100,6 +100,7 @@ import { resolveBuiltinViewKey } from './views/extensions/view-keys';
 
 import {
   cognitiveTabs,
+  memoryToolEnabled,
   memoryToolOf,
   partitionSidebarExtensions,
   PRIMARY_NAV_ITEMS,
@@ -260,10 +261,12 @@ export default function App() {
     seq: number;
   } | null>(null);
   const [mediaTarget, setMediaTarget] = React.useState<{ scopeKey?: string; seq: number } | null>(null);
+  const [openWebchatSettings, setOpenWebchatSettings] = React.useState(false);
   React.useLayoutEffect(() => {
     if (activeRoute.nav === 'cognitive' && mainRef.current) mainRef.current.scrollTop = 0;
     if (activeRoute.nav !== 'cognitive' || activeRoute.subTab !== 'media') setMediaTarget(null);
     if (activeRoute.nav !== 'cognitive' || !NAV_LENSES.has(activeRoute.subTab)) setCognitiveTarget(null);
+    if (activeRoute.nav !== 'extensions' || activeRoute.subTab !== 'installed') setOpenWebchatSettings(false);
   }, [activeRoute.nav, activeRoute.subTab, activeRoute.memoryTool]);
   const navigationSeqRef = React.useRef(0);
 
@@ -603,7 +606,7 @@ export default function App() {
         } else {
           setMediaTarget({ ...(scopeKey ? { scopeKey } : {}), seq });
         }
-        selectNav('cognitive', subTab);
+        selectNav('cognitive', subTab === 'space' && atomId ? 'space/graph' : subTab);
         return;
       }
 
@@ -1034,6 +1037,7 @@ export default function App() {
   const memoryAvailable = status.routeOwners.includes('conversation-core');
   const longTermMode = status.memoryMode ?? 'off';
   const proactiveAvailable = status.routeOwners.includes('proactive-runtime');
+  const memoryManagement = status.routeOwners.includes('memory-system');
   const workspaceTabs = (nav: PrimaryNavId) => nav === 'cognitive' ? cognitiveTabs(status.routeOwners) : WORKSPACE_SUB_TABS[nav].filter((tab) => {
     if (nav === 'chat') return status.routeOwners.includes('ext-webchat');
     if (nav === 'observability' && tab.id === 'conversations') return memoryAvailable && !authDisabled;
@@ -1145,13 +1149,23 @@ export default function App() {
         <CognitiveView
           theme={theme}
           memoryAvailable={memoryAvailable}
-          memoryManagement={status.routeOwners.includes('memory-system')}
+          memoryManagement={memoryManagement}
           longTermMode={longTermMode}
           proactiveAvailable={proactiveAvailable}
           activeLens={lens}
           memoryTool={activeRoute.memoryTool}
           onToolChange={tool => selectSubTab(tool ? `space/${tool}` : 'space')}
-          onLensChange={(next) => selectSubTab(next)}
+          webchatAvailable={status.routeOwners.includes('ext-webchat')}
+          onSaved={() => { void refreshPluginManager().catch(() => showToast('读取新设置失败，请刷新控制台。', 'error')); }}
+          onBackup={status.routeOwners.includes('ext-maintenance') ? () => selectNav('system', 'maintenance') : undefined}
+          onNavigate={next => {
+            if (next === 'webchat') { setOpenWebchatSettings(true); selectNav('extensions', 'installed'); }
+            else if (next === 'models') selectNav('models', 'providers');
+            else if (next === 'chat') {
+              if (status.routeOwners.includes('ext-webchat')) selectNav('chat');
+              else selectNav('extensions', 'installed');
+            } else if (allowed.some(tab => tab.id === next)) selectSubTab(next);
+          }}
           initialScopeKey={cognitiveTarget?.scopeKey}
           focusAtomId={cognitiveTarget?.atomId}
           navigationSeq={cognitiveTarget?.seq ?? 0}
@@ -1162,6 +1176,8 @@ export default function App() {
       return (
         <PluginsView
           plugins={plugins}
+          openWebchatSettings={openWebchatSettings}
+          onWebchatSettingsOpened={() => setOpenWebchatSettings(false)}
           version={status.version}
           modelsData={modelsData}
           extPages={status.pages}
@@ -1258,9 +1274,11 @@ export default function App() {
           onOpenChange={setCmdkOpen}
           theme={theme}
           pages={status.pages}
-          isWorkspaceRouteAvailable={(nav, subTab) => nav === 'cognitive' && memoryToolOf(subTab)
-            ? memoryAvailable && status.routeOwners.includes('memory-system') && (subTab !== 'space/lab' || longTermMode !== 'off')
-            : subTab ? workspaceTabs(nav).some((tab) => tab.id === subTab) : workspaceTabs(nav).length > 0}
+          isWorkspaceRouteAvailable={(nav, subTab) => {
+            const tool = nav === 'cognitive' && memoryToolOf(subTab);
+            if (tool) return memoryAvailable && memoryToolEnabled(tool, memoryManagement, proactiveAvailable);
+            return subTab ? workspaceTabs(nav).some((tab) => tab.id === subTab) : workspaceTabs(nav).length > 0;
+          }}
           pendingApprovals={approvals.length}
           onNavigate={(nav, subTab) => selectNav(nav, subTab)}
           onOpenExt={(pg) => void openExtension(pg)}
@@ -1303,7 +1321,7 @@ export default function App() {
               </div>
             )}
 
-            {!extShell && <StudioTabs items={workspaceTabs(activeRoute.nav)} route={activeRoute} select={selectSubTab} />}
+            {!extShell && <StudioTabs items={workspaceTabs(activeRoute.nav)} route={activeRoute} select={selectSubTab} proactiveAvailable={proactiveAvailable} />}
             {extShell ? (
               <ExtensionPanel page={extShell} state={extFrameState} builtin={Boolean(activeBuiltinView)}
                 reload={() => confirmDiscard(reloadActiveExtension)} manage={() => selectNav('extensions', 'installed')}>

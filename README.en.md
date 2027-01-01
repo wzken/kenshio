@@ -12,6 +12,8 @@
 
 ## Start with Docker Compose
 
+> This development build requires [ledger schema 10](docs/changes/memory-p7.md). Use a separate deployment with an empty data directory. Schema 9 is rejected, not migrated. Keep the previous application and its data together.
+
 For a fresh Linux installation, use Git, Docker Engine and Compose v2 with `--wait` support. The default build downloads embedding weights and Python libraries. For a smaller image, see the [Slim option](docs/container.md).
 
 ```bash

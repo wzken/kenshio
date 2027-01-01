@@ -15,7 +15,7 @@ import type {
 import { createDistiller } from '../../src/ledger/distiller.ts';
 import { indexAtomFts } from '../../src/ledger/indexes.ts';
 import { enqueueMemoryReview } from '../../src/ledger/review-queue.ts';
-import { getLedgerMeta, setLedgerMetaValue } from '../../src/ledger/schema.ts';
+import { scopeVisibility } from '../../src/ledger/episode-pruning.ts';
 import {
   ftsContentOf,
   insertCoreBlock,
@@ -891,11 +891,12 @@ describe('WM-04 单一云端 Distiller', () => {
   it('rejects malformed global and scoped maintenance cursors before touching any evidence', async () => {
     const { db, distiller, llm } = setup();
     seedEpisode(db, 4, NOW - 8 * DAY);
+    expect(scopeVisibility(SCOPE)).toBe('group_shared');
+    db.pragma('ignore_check_constraints=ON');
     for (const sharedScope of [undefined, SCOPE] as const) {
-      const key = sharedScope ? `episode_prune_cursor:shared:${sharedScope}` : 'episode_prune_cursor';
-      setLedgerMetaValue(db, key, 'NaN');
+      db.prepare("INSERT INTO maintenance_cursors(stage,scope_key,last_seq,updated_at) VALUES('episodes',?,'NaN',?)").run(sharedScope ?? '', NOW);
       await expect(distiller.pruneWithEpisodes({ sharedScope })).rejects.toThrow(/cursor/);
-      expect(getLedgerMeta(db, key)).toBe('NaN');
+      expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='episodes' AND scope_key=?").pluck().get(sharedScope ?? '')).toBe('NaN');
     }
     expect(llm.calls).toHaveLength(0);
     expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'utterance' AND is_active = 1").pluck().get()).toBe(4);
@@ -907,9 +908,10 @@ describe('WM-04 单一云端 Distiller', () => {
     llm.response = '旅行途中观察到了鸟群。';
     const task = distiller.pruneWithEpisodes();
     expect(llm.calls).toHaveLength(1);
-    setLedgerMetaValue(db, 'episode_prune_cursor', 'broken');
+    db.pragma('ignore_check_constraints=ON');
+    db.prepare("INSERT INTO maintenance_cursors(stage,last_seq,updated_at) VALUES('episodes','broken',?)").run(NOW);
     await expect(task).rejects.toThrow(/cursor/);
-    expect(getLedgerMeta(db, 'episode_prune_cursor')).toBe('broken');
+    expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='episodes'").pluck().get()).toBe('broken');
     expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'claim'").pluck().get()).toBe(0);
     expect(db.prepare("SELECT COUNT(*) FROM atoms WHERE kind = 'utterance' AND is_active = 1").pluck().get()).toBe(4);
     expect(distiller.budget().spent).toBe(60);

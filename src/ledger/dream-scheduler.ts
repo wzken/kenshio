@@ -4,7 +4,7 @@ import type { DistillResult, Distiller, DistillerOptions, PluginLogger, ScopeKey
 import { createDistiller } from './distiller.ts';
 import { createProfileSynthesizer } from './profile-synthesizer.ts';
 import { createReconciliation } from './reconciliation.ts';
-import { getLedgerMeta, setLedgerMetaValue } from './schema.ts';
+import { changeMaintenancePause, maintenancePaused } from './maintenance-store.ts';
 import { parseScopeKey } from './scope-key.ts';
 
 type Kind = 'scan' | 'maintenance' | 'manual';
@@ -33,16 +33,8 @@ const plans: Record<Kind, Phase[]> = {
   scan: ['distill'], maintenance: ['episodes', 'reconcile', 'synthesize'],
   manual: ['distill', 'episodes', 'reconcile', 'synthesize'],
 };
-const POLICY_KEY = 'dream:automatic';
 const controllers = new WeakMap<Database, ReturnType<typeof installDreamScheduler>>();
 export const dreamSchedulerFor = (db: Database) => controllers.get(db);
-
-function paused(db: Database) {
-  const policy = getLedgerMeta(db, POLICY_KEY);
-  if (policy === undefined || policy === 'enabled') return false;
-  if (policy !== 'paused') throw new Error('Invalid automatic memory schedule');
-  return true;
-}
 
 /** One controller per active memory-system. Manual tasks cannot enter another scope or persona. */
 export function installDreamScheduler(settings: Settings) {
@@ -53,7 +45,7 @@ export function installDreamScheduler(settings: Settings) {
   const primary = createDistiller({ ...settings, signal });
   const history: Run[] = [];
   let revision: string = randomUUID();
-  let pause = paused(db);
+  let pause = maintenancePaused(db);
   let active: { run: Run; abort: AbortController } | undefined;
   let current: Promise<unknown> | undefined;
   // Keep at most one overdue tick of each kind, even if a provider stalls across multiple intervals.
@@ -163,8 +155,7 @@ export function installDreamScheduler(settings: Settings) {
     switch (body.action) {
       case 'pause': case 'resume': {
         const next = body.action === 'pause';
-        if (body.confirm !== 'global' || next === pause || paused(db) !== pause) return false;
-        setLedgerMetaValue(db, POLICY_KEY, next ? 'paused' : 'enabled', now());
+        if (body.confirm !== 'global' || next === pause || !changeMaintenancePause(db, next, now())) return false;
         pause = next;
         pending.clear();
         break;

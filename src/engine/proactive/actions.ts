@@ -1,4 +1,6 @@
 import type { Database } from 'better-sqlite3';
+import { learnableAtomSql } from '../../ledger/learning-policy.ts';
+import { isMemoryRestricted } from '../../ledger/memory-consent.ts';
 import type {
   MediaAsset,
   MediaVault,
@@ -82,16 +84,17 @@ function reactionQuotaAllows(options: ProactiveActionOptions): boolean {
 
 function latestHumanTarget(options: ProactiveActionOptions): HumanTargetRow | undefined {
   const clause = options.privacy.clause(options.viewer, 'a', { personaContext: options.personaContext });
-  return options.db
+  const target = options.db
     .prepare(
       `SELECT a.id, a.adapter_id, a.message_id, a.content
        FROM atoms a
        WHERE a.kind = 'utterance' AND a.author_id IS NOT NULL AND a.is_active = 1
          AND a.scope_key = ? AND a.adapter_id IS NOT NULL AND a.message_id IS NOT NULL
-         AND ${clause.sql}
+         AND ${clause.sql} AND ${options.viewer.chatType === 'private' ? learnableAtomSql('a') : '1'}
        ORDER BY a.created_at DESC, a.seq DESC LIMIT 1`,
     )
     .get(options.scopeKey, ...clause.params) as HumanTargetRow | undefined;
+  return target && !isMemoryRestricted(options.db, options.scopeKey, target.content) ? target : undefined;
 }
 
 function resolveReaction(options: ProactiveActionOptions): ProactiveReactionTarget | undefined {

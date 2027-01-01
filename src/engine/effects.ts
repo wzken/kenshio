@@ -17,6 +17,7 @@ import type {
 import { indexAtomFts } from '../ledger/indexes.ts';
 import { parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { createCognitiveLedger } from '../ledger/service.ts';
+import { isMemoryRestricted } from '../ledger/memory-consent.ts';
 import { canonicalJson } from './canonical-json.ts';
 import { raceWithSignal } from './timeout.ts';
 
@@ -61,16 +62,17 @@ function insertUtterance(
 ): { id: string; seq: number } {
   const id = input.id ?? `effect-${randomUUID()}`;
   const visibility = visibilityFor(input.scopeKey);
+  const sessionOnly = input.sessionOnly || isMemoryRestricted(db, input.scopeKey, input.content);
   const info = db
     .prepare(
       `INSERT INTO atoms
          (id, kind, scope_key, visibility, content, meta, created_at, persona_id, adapter_id)
        VALUES (?, 'utterance', ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .run(id, input.scopeKey, visibility, input.content, JSON.stringify(input.sessionOnly
+    .run(id, input.scopeKey, visibility, input.content, JSON.stringify(sessionOnly
       ? { ...input.meta, sessionOnly: true } : input.meta), input.createdAt, input.personaId ?? null, input.adapterId ?? null);
   const seq = Number(info.lastInsertRowid);
-  if (!input.sessionOnly) indexAtomFts(db, { seq, content: input.content });
+  if (!sessionOnly) indexAtomFts(db, { seq, content: input.content });
   return { id, seq };
 }
 
@@ -197,7 +199,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
           });
           const content = effect.content;
           const replySnapshot = reply ? JSON.stringify({
-            ...(options.learning === false ? { sessionOnly: true } : {}),
+            ...(options.learning === false || isMemoryRestricted(outbox, reply.scopeKey, textOf(content)) ? { sessionOnly: true } : {}),
             scopeKey: reply.scopeKey,
             text: textOf(content),
             adapterId,

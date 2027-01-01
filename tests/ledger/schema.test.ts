@@ -37,7 +37,7 @@ describe('LEDGER-01 认知 DAG 核心表结构', () => {
     expect(db.serialize().equals(before)).toBe(true);
   });
 
-  it('enforces cross-subject validation on a current v9 ledger', () => {
+  it('enforces cross-subject validation on the current ledger', () => {
     db = openLedgerDb();
     initLedgerSchema(db);
     const scopeKey = 'qq:group:100';
@@ -59,7 +59,7 @@ describe('LEDGER-01 认知 DAG 核心表结构', () => {
     expect(() => insert('wrong-content', 1)).toThrow(/same scope\/visibility\/subject/);
     expect(insert('valid', 1).changes).toBe(1);
     expect(db.prepare("SELECT is_active FROM atoms WHERE id = 'old'").pluck().get()).toBe(0);
-    expect(getLedgerMeta(db, 'schema_version')).toBe('9');
+    expect(getLedgerMeta(db, 'schema_version')).toBe('10');
   });
 
   it('LEDGER-01: 初始化 atoms/links/core_blocks 等核心表，且全库不存在混用 tier 列', () => {

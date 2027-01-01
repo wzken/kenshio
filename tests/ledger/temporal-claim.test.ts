@@ -258,6 +258,6 @@ describe('Profile synthesis eligibility', () => {
     } } });
     expect(await run()).toBe(0);
     expect(db.prepare('SELECT COUNT(*) FROM memory_review_queue').pluck().get()).toBe(0);
-    expect(db.prepare('SELECT last_seq FROM distill_cursor').pluck().get()).toBe(0);
+    expect(db.prepare("SELECT last_seq FROM maintenance_cursors WHERE stage='profiles'").pluck().get()).toBe(0);
   });
 });

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { cognitiveTabs, isStandaloneExtensionPage, partitionSidebarExtensions, PRIMARY_NAV_ITEMS, resolveRoute } from '../../web/src/navigation.ts';
+import { cognitiveTabs, isStandaloneExtensionPage, memoryToolEnabled, MEMORY_TOOLS, partitionSidebarExtensions, PRIMARY_NAV_ITEMS, resolveRoute } from '../../web/src/navigation.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WEB_SRC = path.join(REPO_ROOT, 'web', 'src');
@@ -76,12 +76,40 @@ describe('P4.5 frontend slimming', () => {
     expect(lens).toContain('四段工作记忆与前缀缓存命中趋势');
   });
 
-  it('keeps the protected star-map and flow lenses intact', () => {
+  it('accepts exactly the registered memory pages and limits tools to mounted capabilities', () => {
+    for (const tool of MEMORY_TOOLS) {
+      expect(resolveRoute('cognitive', `space/${tool}`)).toEqual({ nav: 'cognitive', subTab: 'space', memoryTool: tool });
+      expect(memoryToolEnabled(tool, false, false)).toBe(tool === 'list' || tool === 'graph');
+      expect(memoryToolEnabled(tool, true, false)).toBe(tool !== 'proactive');
+    }
+    for (const tab of ['space/unknown', 'space/graph/edit', 'space/', 'space/constructor', 'space/list?scope=qq']) {
+      expect(resolveRoute('cognitive', tab).nav).toBe('overview');
+    }
+  });
+
+  it('keeps the protected graph and flow engines behind separate asynchronous boundaries', () => {
+    const cognitive = read('web/src/views/CognitiveView.tsx');
     const spaceLens = read('web/src/views/cognitive/SpaceLens.tsx');
+    const graph = read('web/src/views/cognitive/MemoryGraph.tsx');
+    const timeline = read('web/src/views/cognitive/MemoryGraphTimeline.tsx');
+    const layout = read('web/src/views/cognitive/use-star-layout.ts');
+    const drawer = read('web/src/views/cognitive/MemoryGraphDrawer.tsx');
+    const painter = read('web/src/views/cognitive/star-painter.ts');
+    const model = read('web/src/views/cognitive/star-model.ts');
     const flowLens = read('web/src/views/cognitive/FlowLens.tsx');
 
-    expect(spaceLens).toContain("from 'react-force-graph-2d'");
-    expect(spaceLens.length).toBeGreaterThan(60_000);
+    expect(spaceLens).not.toMatch(/from ['"](?:react-force-graph-2d|\.\/MemoryGraph)['"]/);
+    expect(spaceLens).toContain("React.lazy(() => import('./MemoryGraph')");
+    expect(cognitive).toContain("React.lazy(() => import('./cognitive/FlowLens')");
+    expect(cognitive).toContain("React.lazy(() => import('./cognitive/WorkingMemoryLens')");
+    expect(graph).toContain("from 'react-force-graph-2d'");
+    expect((graph + drawer + painter + model + timeline + layout).length).toBeGreaterThan(60_000);
+    expect(graph).toMatch(/<ForceGraph2D[\s\S]*?nodeCanvasObject=\{paintNode\}/);
+    expect(graph).toContain('<MemoryGraphTimeline');
+    expect(timeline).toContain('记忆生长时间轴');
+    expect(layout).toContain('posCacheRef.current.set');
+    expect(drawer).toMatch(/证据溯源与版本演进[\s\S]*?handleRollback/);
+    expect(painter).toMatch(/drawStarSpikes[\s\S]*?drawOrbitalRing[\s\S]*?ctx.drawImage/);
     expect(flowLens).toContain("from '@xyflow/react'");
     expect(flowLens.length).toBeGreaterThan(20_000);
   });

@@ -1,5 +1,7 @@
 # 记忆管理：从单条证据到长期评测
 
+> 本页记录 P3 的实现和测量结果。当前版本的[导航、本人授权、存储及质量观察](memory-p7.md)已更新：不再用 `ledger_meta` 存业务状态，管理员提交的关心预约也需要本人另行确认。
+
 **开发版语义记录，产品仍为 v2。** [操作指南](../guide/webui.md#记忆工具) · [账本与隐私](../subsystems/ledger-privacy-recall.md) · [工作记忆](../subsystems/working-memory.md) · [回合与主动投递](../subsystems/runtime-turns.md) · [用量口径](../subsystems/observability-usage.md)
 
 ## 改了什么

@@ -2,11 +2,12 @@ import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type { PrivacyClause, PrivacyWall, ScopeKey } from '../contracts.ts';
 import {
-  CONNECTION_LIMIT, MEMBER_ID, connectionCareUsed, connectionClause, connectionHours, connectionScope, connectionSources,
+  CONNECTION_LIMIT, MEMBER_ID, appointmentClause, connectionCareUsed, connectionClause, connectionHours, connectionScope, connectionSources,
   connectionStop, connectionTopic, connectionVersion, explicitState, readConnectionBook, saveConnectionBook,
   releaseConnectionItem, revokeConnectionCare, sourceColumns, type ConnectionBook, type ConnectionItem, type ConnectionSource,
 } from '../ledger/connection.ts';
 import { LONG_TERM_SOURCE_SQL } from '../ledger/learning-policy.ts';
+import { companionPaused, hasCompanionConsent } from '../ledger/companion-consent.ts';
 import { eligibleReviewEvidenceSql } from '../ledger/review-evidence.ts';
 import { error, viewerFor } from './routes.ts';
 import type { CognitiveApiOptions, StudioApiRequest, StudioApiResponse } from './types.ts';
@@ -64,8 +65,8 @@ function project({ db, scopeKey, personal, uid, now, page, q, privacy, visible, 
   const bySource = new Map(book.items.map(item => [item.sourceId, item]));
   const describe = (row: ConnectionSource) => {
     const item = bySource.get(row.id);
-    const state = personal && !row.truncated ? explicitState(row.content) : undefined;
     const topic = personal && !row.truncated ? connectionTopic(row.content) : undefined;
+    const state = personal && !row.truncated && (!topic || item?.until) ? explicitState(row.content) : undefined;
     const eligible = !!(state || topic);
     const stop = eligible ? connectionStop(db, privacy, scopeKey, now, row, !!state) : undefined;
     const expired = !!(item?.until && item.until <= now);
@@ -77,6 +78,7 @@ function project({ db, scopeKey, personal, uid, now, page, q, privacy, visible, 
       savedAt: item?.savedAt, until: item?.until, closedAt: item?.closedAt, referenceUntil,
       allowed: !!(item?.allow && !inactive && referenceUntil && now < referenceUntil),
       care: care ? { dueAt: care.dueAt, expiresAt: care.expiresAt,
+        confirmed: care.status === 'scheduled' && !inactive && hasCompanionConsent(db, scopeKey, row.id, care.id, care.dueAt, now),
         status: care.status === 'scheduled' && (inactive || care.expiresAt <= now) ? 'ended' : care.status } : undefined };
   };
   const marked = [...saved.values()].sort((a,b) => b.at-a.at || b.seq-a.seq).map(describe);
@@ -98,8 +100,8 @@ function change(selection: Selection, body: Record<string, unknown>) {
   // A stale reference may still be revoked by its exact book version. Never let a
   // member-filtered operation act on a hidden or different member's reference.
   if (!source && (!current || uid || !['remove', 'cancel', 'deny', 'close'].includes(action))) return fail(404, '来源已不可用，请重新核对会话');
-  const state = personal && source && !source.truncated ? explicitState(source.content) : undefined;
   const topic = personal && source && !source.truncated ? connectionTopic(source.content) : undefined;
+  const state = personal && source && !source.truncated && (!topic || current?.until) ? explicitState(source.content) : undefined;
   const stop = personal && source && connectionStop(db, privacy, scopeKey, now, source, !!state);
   const inactive = !!(stop || current?.closedAt || (current?.until && current.until <= now));
   if (action === 'state' || action === 'bookmark') {
@@ -114,7 +116,8 @@ function change(selection: Selection, body: Record<string, unknown>) {
     if (book.items.length >= CONNECTION_LIMIT) {
       // The cap is per conversation, not per selected speaker. Reclaim only a
       // missing source, never another speaker's valid bookmark or an active state.
-      const all = connectionSources(db, connectionClause(privacy, scopeKey, now), book.items.map(row => row.sourceId));
+      const eligibility = personal ? appointmentClause(privacy, scopeKey, now) : connectionClause(privacy, scopeKey, now);
+      const all = connectionSources(db, eligibility, book.items.map(row => row.sourceId));
       const orphan = book.items.find(row => !all.has(row.sourceId));
       if (orphan) releaseConnectionItem(db, book, orphan, now);
     }
@@ -134,6 +137,7 @@ function change(selection: Selection, body: Record<string, unknown>) {
     current.allow = action === 'allow';
   } else if (action === 'schedule') {
     if (!personal || !topic || current.until || inactive || connectionCareUsed(db, scopeKey, current)) return fail(403, '仅支持尚未结束、未尝试发送关心的私聊活动');
+    if (companionPaused(db, scopeKey)) return fail(403, '本人已暂停主动联系，请尊重对方的选择');
     if (typeof dueAt !== 'number' || !Number.isSafeInteger(dueAt) || dueAt <= now || dueAt > now + 30 * DAY) return fail(400, '请选择未来 30 天内的时间');
     current.care = { id: randomUUID(), dueAt, expiresAt: dueAt + DAY, status: 'scheduled' };
   } else if (action === 'cancel') {

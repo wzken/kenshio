@@ -40,7 +40,8 @@ export const schema: PluginConfigSchema = {
     mockUserId: { type: 'string', label: '模拟管理员测试 UID', default: 'web-admin' },
     allowObserveMemory: {
       type: 'boolean',
-      label: '允许写入记忆（开启将旁听写入 L1/Iris）',
+      label: '允许写入记忆',
+      help: '开启后，网页聊天可按当前学习模式记录新对话。不会补录之前的消息，也不会开启主动联系。',
       default: false,
     },
     mockAsAdmin: { type: 'boolean', label: '以管理员测试身份发消息（需登记于 admins.json）', default: false },
@@ -531,6 +532,9 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       ? { text: reply, [webChatTurn]: turn }
       : { ...reply, [webChatTurn]: turn };
   });
+
+  // The guide needs the running switch, not session titles, identities or transcript metadata.
+  ctx.webui.registerRoute(name, 'GET', '/memory-status', () => ({ allowObserveMemory: config.allowObserveMemory === true }));
 
   ctx.webui.registerRoute(name, 'GET', '/sessions', (req) => {
     const limit = pageInt(req.query?.limit, 100, 100);

@@ -9,7 +9,7 @@ import * as memorySystem from '../src/plugins/memory-system.ts';
 import * as learn from '../plugins/ext-persona-learn/index.ts';
 import * as evolve from '../plugins/ext-persona-evolve/index.ts';
 import { createLongTermContext } from '../src/ledger/long-term-context.ts';
-import { connectionFollowups } from '../src/ledger/connection.ts';
+import { connectionFollowups, readConnectionBook } from '../src/ledger/connection.ts';
 import { searchAtomsFts } from '../src/ledger/indexes.ts';
 import { LONG_TERM_SOURCE_SQL } from '../src/ledger/learning-policy.ts';
 import { createProactiveConfigStore } from '../src/ledger/proactive-config.ts';
@@ -80,11 +80,15 @@ describe('长期记忆与基础会话', () => {
     }
     const send = (bot: Context, text: string) => bot.ingress.submit(privateEvent({ platform: 'optional', scopeKey: key, text }));
     const label = '当前私聊授权的临时参考';
+    const appointment = readConnectionBook(ctx.storage.db, key).items[0]!.care!;
+    ctx.storage.db.prepare(`INSERT INTO companion_consents (scope_key, source_id, attendee, appointment_id, due_at, confirmed_at)
+      VALUES (?,?,?,?,?,?)`).run(key, original.id, 'u1', appointment.id, dueAt, Date.now());
     expect(connectionFollowups(ctx.storage.db, key, dueAt)).toHaveLength(1);
     await send(ctx, '明天如何安排行程？');
     expect(JSON.stringify(llm.calls.at(-1)?.messages)).toContain(label);
     const paused = await boot(mode);
-    const withdrawal = '别再提醒我了。';
+    // Conversation, not the dedicated pause command: retained only as negative evidence.
+    const withdrawal = '关于这事，别再提醒我了。';
     await send(paused.ctx, withdrawal);
     expect(paused.ctx.cognitive.recentAtoms(key).find(a => a.content === withdrawal)?.meta.sessionOnly).toBe(true);
     expect(paused.llm.calls).toHaveLength(1);
@@ -95,6 +99,18 @@ describe('长期记忆与基础会话', () => {
     expect(resumed.llm.calls).toHaveLength(1);
     expect(JSON.stringify(resumed.llm.calls[0]!.messages)).not.toContain(label);
     expect(searchAtomsFts(resumed.ctx.storage.db, '提醒')).toEqual([]);
+  });
+
+  it.each([{ learningEnabled: false }, { longTermEnabled: false }])('本人直接要求勿扰不需要开放学习或调用模型：%j', async mode => {
+    const { ctx, llm, send } = await boot(mode);
+    const key = 'optional:private:u1';
+    await ctx.ingress.submit(privateEvent({ platform: 'optional', scopeKey: key, text: '别再提醒我了。' }));
+    expect(llm.calls).toHaveLength(0);
+    expect(send).toHaveBeenCalledOnce();
+    expect(ctx.cognitive.recentAtoms(key)).toHaveLength(0);
+    const resumed = await boot();
+    expect(resumed.ctx.storage.db.prepare('SELECT attendee FROM companion_pauses WHERE scope_key=?').pluck().get(key)).toBe('u1');
+    expect(resumed.ctx.cognitive.recentAtoms(key)).toHaveLength(0);
   });
 
   it('长期上下文只读取可见画像，跳过自动召回时不注入角色经历', async () => {

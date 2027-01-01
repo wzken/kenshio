@@ -93,7 +93,7 @@ export const WORKSPACE_SUB_TABS: Record<PrimaryNavId, readonly SubTabSpec[]> = {
     { id: 'catalog', label: '模型库' },
   ],
   cognitive: [
-    { id: 'space', label: '记忆管理' },
+    { id: 'space', label: '记忆首页' },
     { id: 'media', label: '媒体与表情包' },
     { id: 'personas', label: '人格管理' },
     { id: 'wm', label: '工作记忆' },
@@ -124,8 +124,14 @@ export const WORKSPACE_SUB_TABS: Record<PrimaryNavId, readonly SubTabSpec[]> = {
 /* 2. 工作台与独立扩展页路由                                                    */
 /* -------------------------------------------------------------------------- */
 
-export const MEMORY_TOOLS = ['connection', 'care', 'dream', 'retention', 'lab', 'eval', 'cost'] as const;
+export const MEMORY_TOOLS = ['portraits', 'list', 'graph', 'reviews', 'connection', 'care', 'proactive',
+  'dream', 'retention', 'lab', 'eval', 'quality', 'cost', 'maintenance'] as const;
 export type MemoryTool = typeof MEMORY_TOOLS[number];
+
+/** Browse the ledger even if learning is absent. Never infer capability from the hash. */
+export function memoryToolEnabled(tool: MemoryTool, management: boolean, proactive: boolean) {
+  return tool === 'list' || tool === 'graph' || (tool === 'proactive' ? proactive : management);
+}
 
 export function memoryToolOf(subTab?: string): MemoryTool | undefined {
   return MEMORY_TOOLS.find(tool => subTab === `space/${tool}`);

@@ -35,7 +35,11 @@
 | `turn_traces` | `impulse_id`、`scope_key`、`route`、`outcome`、`node_path`、`segment_tokens`、`cached_tokens`、`recall_debug`、`effects`、`started_at`、`finished_at` | 决策链路与工作记忆的观测数据；崩溃留下的 `running` 在启动恢复时标为 `interrupted` |
 | `effect_outbox` | `(scope_key, idempotency_key)` 主键、`status`、`message_id`、`atom_id`、`reply_snapshot` | [投递幂等与补账](../subsystems/effect-delivery.md)，送达不明时抑制重复投递 |
 | `proactive_config` / `proactive_feedback` | 按 `scope_key` 的主动配置与 30 分钟反馈窗记录（`sent \| replied \| ignored`） | 原生主动引擎与接话率闭环账本；反馈历史保留 90 天，并作为重启后的冷却恢复源 |
-| `ledger_meta` | `key`（主键）、`value`、`updated_at` | `schema_version` 固定为 9；启动核对列、索引、约束和触发器 |
+| `ledger_meta` | `key`（主键）、`value`、`updated_at` | `schema_version` 固定为 10；另存向量索引等系统标记，启动核对列、索引、约束和触发器 |
+| [会话状态](../../src/ledger/state-schema.ts) | 会话键、字段修订、事实序号、日期和任务 | 策略、优先级、画像与版本、经历、短期状态、关心和费用使用专表 |
+| [维护进度](../../src/ledger/maintenance-schema.ts) | 阶段、会话、人格、序号 | 整理位置、审核批次、自动计划与字段修订；[审计](../../src/ledger/maintenance-audit-schema.ts)不含原文 |
+| [话题限制](../../src/ledger/consent-schema.ts)与[预约授权](../../src/ledger/companion-schema.ts) | 本人会话范围及时间、来源 | 明确的禁用词族、隐藏来源、逐次同意和暂停 |
+| [质量观察](../../src/ledger/quality-schema.ts) | 本地范围摘要、授权修订、样本指标和追踪引用 | 成功回合的限时假名化统计，非原话副本 |
 | `inbound_dedupe` | `(adapter_id, message_id)` 主键、`received_at` | 跨重启入站幂等记录；保留 7 天 |
 | `fts_atoms` / `fts_media` | FTS5 虚表，显式绑定 `rowid = atoms.seq` / `media_assets.seq` | `Intl.Segmenter('zh')` 预分词 + 连续单字汉字合并（防止人名/短词被拆散导致索引与查询失配） |
 | `vec_atoms_hot` / `vec_atoms_cold` / `vec_media` | `sqlite-vec` 虚表，显式绑定 `rowid = atoms.seq` / `media_assets.seq` | 热/冷向量与媒体向量索引；`SUPERSEDES` 时同步清理热表与冷表 |

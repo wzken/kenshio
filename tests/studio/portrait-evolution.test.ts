@@ -138,7 +138,7 @@ it('rolls back both the consumed candidate and its new fact on an interrupted jo
   const { get, ledger, write, db } = setup();
   const old = await get();
   const append = vi.spyOn(ledger, 'appendClaim');
-  db.exec(`CREATE TRIGGER fail_save BEFORE UPDATE ON ledger_meta WHEN NEW.key LIKE 'portrait-journal:%'
+  db.exec(`CREATE TRIGGER fail_save BEFORE UPDATE ON portrait_policies
     BEGIN SELECT RAISE(ABORT,'failed save'); END`);
   expect((await write(old, { action: 'accept', id: old.suggestions[0]!.id })).status).toBe(500);
   expect(append).toHaveBeenCalledOnce();

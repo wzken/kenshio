@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { Context, type LlmUsage } from '../../src/contracts.ts';
 import { getLedgerMeta, setLedgerMetaValue } from '../../src/ledger/schema.ts';
+import { readMemoryUsage } from '../../src/ledger/memory-usage.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { memoryStages, type MemoryCostReport } from '../../src/shared/memory-cost.ts';
 import { installMemoryCost, memoryCost } from '../../src/studio/memory-cost.ts';
@@ -14,7 +15,7 @@ const day = 86_400_000;
 const path = '/api/cognitive/memory-cost';
 const scopeKey = 'qq:private:alice';
 const modelUid = 'cloud/reasoner';
-const key = 'memory-cost:1:2026-12-31';
+const key = '2026-12-31';
 const rates = readPrices(JSON.stringify({ [modelUid]: { input: 2, cached: 0.5, output: 8 } }));
 function setup() {
   const ctx = new Context();
@@ -53,7 +54,7 @@ describe('Memory analysis: real usage, aggregate isolation, and optional local p
     usage({ cachedTokens: 200 });
     usage({ modelUid: 'https://login:password@example.org/provider?token=secret' });
     const response = report();
-    const serialized = JSON.stringify([getLedgerMeta(db, key), response]);
+    const serialized = JSON.stringify([db.prepare('SELECT * FROM memory_usage_daily').all(), db.prepare('SELECT * FROM memory_usage_stages').all(), response]);
     expect(serialized).not.toMatch(/personal-name|alice|secret|password/);
     expect(response.context).toBeNull();
     expect(response.global).toHaveLength(7);
@@ -71,7 +72,9 @@ describe('Memory analysis: real usage, aggregate isolation, and optional local p
     usage(); days(23); usage(); days(24); usage(); days(30); usage();
     expect(summarizeCost(report(), rates).reports).toBe(2);
     expect(summarizeCost(report({ days: '30' }), rates).reports).toBe(3);
-    expect(getLedgerMeta(db, key)).toBeUndefined();
+    expect(db.prepare('SELECT * FROM memory_usage_daily WHERE day=?').get(key)).toBeUndefined();
+    expect(db.prepare('SELECT * FROM memory_usage_stages WHERE day=?').get(key)).toBeUndefined();
+    expect(readMemoryUsage(db, key).usage).toEqual([]);
     expect(getLedgerMeta(db, 'other:2026-12-31')).toBe('sentinel');
     expect(db.prepare('SELECT COUNT(*) FROM distill_budget').pluck().get()).toBe(0);
   });
@@ -113,13 +116,14 @@ describe('Memory analysis: real usage, aggregate isolation, and optional local p
   it('does not silently repair malformed buckets or throw into the router', () => {
     const { db, usage, read } = setup();
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    setLedgerMetaValue(db, key, '{"secret":"private"}');
+    usage();
+    db.prepare('UPDATE memory_usage_stages SET model_uid=? WHERE day=?').run('private', key);
     expect(() => usage()).not.toThrow();
     expect(warning).toHaveBeenCalledOnce();
     const response = read();
     expect(response.status).toBe(503);
     expect(JSON.stringify([response, warning.mock.calls])).not.toContain('private');
-    expect(getLedgerMeta(db, key)).toBe('{"secret":"private"}');
+    expect(db.prepare('SELECT model_uid,reports FROM memory_usage_stages WHERE day=?').all(key)).toEqual([{ model_uid: 'private', reports: 1 }]);
   });
 
   it('distinguishes an explicit free model from a missing price and weights the cache ratio by inputs', () => {

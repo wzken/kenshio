@@ -11,6 +11,7 @@ import type {
   UnifiedMessageEvent,
 } from '../contracts.ts';
 import { segmentForFts } from '../ledger/indexes.ts';
+import { isMemoryRestricted } from '../ledger/memory-consent.ts';
 import { scopeKeyOf, viewerOf, visibilityOfChat } from './scope.ts';
 import { createPersonaResolver, personaContextOf } from './persona-resolve.ts';
 
@@ -168,6 +169,11 @@ export function registerMemoryCommand(ctx: Context, mode = ctx.get('cognitive')?
       const backfill = ctx.get('embeddingBackfill') as BackfillLike | undefined;
 
       if (!command) return formatOverview(cognitive.scopeOverview(scopeKey, personaContext));
+      if (viewer.chatType === 'private' && rest) {
+        const db = ctx.get('storage')?.db;
+        if (!db) return '无法核对私聊记忆权限，请稍后重试。';
+        if (isMemoryRestricted(db, scopeKey, rest)) return '这个话题已限制记忆使用。可在私聊中查看我的记忆限制。';
+      }
 
       const contribution = [...commandContributions(ctx)].find((entry) => entry.aliases.includes(command));
       if (contribution) {

@@ -1,5 +1,6 @@
 import { createElement } from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server';
+import { cognitiveTabs, resolveRoute } from '../../web/src/navigation.ts';
 import { describe, expect, it, vi } from 'vitest';
 import { changeQuery, initialQuery, pageOptions } from '../../web/src/views/cognitive/MemoryQuery.ts';
 
@@ -15,12 +16,14 @@ async function detail(patch: Record<string, unknown> = {}) {
   return renderToStaticMarkup(createElement(MemoryDetail, { node, scopeKey, selectedId: node.id, evidence, onJump: vi.fn(),
     onArchive: vi.fn(), onCorrect: vi.fn(), ...patch }));
 }
-async function overview(managementAvailable: boolean, distillAvailable: boolean, key = scopeKey, focusAtomId?: string, manual = true, initialView?: string) {
+async function overview(managementAvailable: boolean, distillAvailable: boolean, key = scopeKey, focusAtomId?: string, manual = true, tool?: string) {
   const { SpaceLens } = await import(spaceView);
-  return renderToStaticMarkup(createElement(SpaceLens, {
-    theme: 'light', managementAvailable, distillAvailable, focusAtomId, initialView,
+  const stream = await renderToReadableStream(createElement(SpaceLens, {
+    theme: 'light', managementAvailable, distillAvailable, focusAtomId, tool: focusAtomId ? 'graph' : tool,
     scope: { scopeKey: key, manual, setScopeKey: vi.fn(), setManual: vi.fn(), loading: false, error: '', reload: vi.fn(), scopes: [] },
   }));
+  await stream.allReady;
+  return new Response(stream).text();
 }
 
 describe('记忆工作台', () => {
@@ -61,13 +64,27 @@ describe('记忆工作台', () => {
   });
 
   it('默认展示范围概览，可切换清单、画像和审核，外部聚焦直接进入星图', async () => {
+    const nav = '../../web/src/components/MemoryNavigation.tsx';
+    const { MemoryNavigation } = await import(nav);
+    const render = (...owners: string[]) => renderToStaticMarkup(createElement(MemoryNavigation, {
+      items: cognitiveTabs(owners), route: resolveRoute('cognitive'), select: vi.fn(), proactive: true,
+    }));
+    const header = render('conversation-core', 'memory-system', 'turn-runtime', 'media-studio');
+    for (const name of ['记忆首页', '人物画像', '记忆清单', '主动陪伴', '记忆设置', '高级工具']) expect(header).toContain(name);
+    expect(header.match(/<button/g)).toHaveLength(6);
+    expect(header).not.toMatch(/召回实验室|记忆成本|长期评测|工作记忆|决策链路/);
+    expect(render('conversation-core')).not.toMatch(/人物画像|主动陪伴|记忆设置/);
     const first = await overview(true, true);
-    for (const name of ['记忆概览', '画像管理', '记忆清单', '记忆审核', '星图', '正在汇总当前空间']) expect(first).toContain(name);
-    expect(await overview(false, false)).not.toContain('画像管理');
+    for (const name of ['记忆体检', '记忆概览', '记忆审核', '正在汇总当前空间']) expect(first).toContain(name);
+    expect(first).not.toMatch(/space-canvas|搜索记忆节点/);
+    expect(await overview(false, false)).not.toContain('记忆体检');
+    expect(await overview(true, true, scopeKey, undefined, true, 'portraits')).toContain('画像管理');
     const html = await overview(true, true, scopeKey, undefined, true, 'list');
     for (const label of [scopeKey, '不含独立人格记忆', '记忆清单', '搜索记忆', '创建开始日期', '排序方式', '记忆审核', '录入记忆', '整理记忆']) expect(html).toContain(label);
     expect(html).not.toContain('space-canvas');
-    expect(await overview(true, true, scopeKey, node.id)).toContain('space-canvas');
+    const graph = await overview(true, true, scopeKey, node.id);
+    expect(graph).toContain('space-canvas');
+    expect(graph).toContain('搜索记忆节点');
   });
 
   it('空或非法空间不挂载查询或审核；缺失管理或学习能力不显示新增入口', async () => {
@@ -81,7 +98,9 @@ describe('记忆工作台', () => {
   it('空库可直接找画像，手动定位不混用群号、附加账号和私聊键', async () => {
     const picker = '../../web/src/views/cognitive/ProfilePicker.tsx';
     const { portraitTarget } = await import(picker);
-    expect(await overview(true, true, '', undefined, false)).toContain('画像管理');
+    const empty = await overview(true, true, '', undefined, false);
+    expect(empty).toContain('按账号找画像');
+    expect(empty).toContain('开始设置');
     expect(portraitTarget('private', '1024')).toBe('qq:private:1024');
     expect(portraitTarget('group', '1024')).toBe('qq:group:1024');
     expect(portraitTarget('key', 'qq-work:group:12:34')).toBe('qq-work:group:12:34');

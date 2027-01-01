@@ -10,6 +10,8 @@ Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运�
 
 ## 主运行路径
 
+`memory-system` 挂载时注册[本人对话控制](../../src/engine/memory-dialog.ts)和[质量样本清理](../../src/ledger/quality.ts)。仅读取和仅会话历史下仍允许撤回、清理过期样本，但不能新增学习或采样。卸载时终止在途识别并清除待确认请求。结构初始化与恢复检查共用[账本格式校验](../../src/ledger/schema.ts)。
+
 卸载时对代码和选定数据目录先同级暂存再清理。仅普通文件可有 OverlayFS 跨层设备号差异，目录递归仍拒绝跨设备。见[卸载与挂载检查](../changes/plugin-removal.md#overlayfs-目录清理)。
 
 `createKernel()` 依次装配 Foundation、Memory 和 Runtime Profile。默认 Runtime Profile 首先挂载 `plugin-manager`，随后挂载消费该服务的 WebUI。运行时必需服务通过检查后，`user-plugin-loader` 调用插件管理服务加载本地扩展。插件管理器持有扩展的 fiber，负责扩展热重载与卸载。

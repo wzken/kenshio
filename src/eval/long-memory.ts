@@ -1,4 +1,4 @@
-import Database from 'better-sqlite3';
+import { openCompatDatabase } from '../plugins/storage-sqlite/sqlite-driver.ts';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import { estimateTextTokens } from '../engine/token-estimate.ts';
 import type { RecallResult } from '../ledger/contracts.ts';
@@ -139,7 +139,7 @@ export async function runLongMemoryEval({ baseline = LONG_MEMORY_PRESETS[0], sig
   const scopeKeys = new Set<string>();
   let days = 0, atoms = 0, queries = 0;
   for (const split of ['train', 'extended', 'holdout'] as const) {
-    const db = new Database(':memory:');
+    const { db } = openCompatDatabase(':memory:');
     try {
       db.pragma('foreign_keys = ON');
       initLedgerSchema(db);

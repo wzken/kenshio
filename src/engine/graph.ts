@@ -11,6 +11,7 @@ import type {
   UnifiedImpulse,
 } from '../contracts.ts';
 import { indexAtomFts } from '../ledger/indexes.ts';
+import { isMemoryRestricted } from '../ledger/memory-consent.ts';
 
 export interface IngestResult {
   persisted: boolean;
@@ -241,6 +242,8 @@ export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId
   const visibility = impulse.chatType === 'group' ? 'group_shared' : 'private';
   // atoms 落库与 FTS 必须同一事务：崩在两步之间会留下"有原子、召回不到"的幽灵消息。
   const write = db.transaction((): number => {
+    const sessionOnly = !learning || impulse.meta?.sessionOnly === true
+      || isMemoryRestricted(db, impulse.scopeKey, `${impulse.text}\n${impulse.enrichedText ?? ''}`);
     const info = db
       .prepare(
         `INSERT OR IGNORE INTO atoms
@@ -262,13 +265,13 @@ export function ingestAndEnrich(db: Database, impulse: UnifiedImpulse, personaId
         mediaShas[0] ?? null,
         JSON.stringify({ ...(impulse.meta ?? {}), impulseId: impulse.id,
           ...(impulse.quoted?.messageId && !impulse.meta?.replyToMessageId ? { replyToMessageId: impulse.quoted.messageId } : {}),
-          ...(!learning ? { sessionOnly: true } : {}),
+          ...(sessionOnly ? { sessionOnly: true } : {}),
           ...(mediaShas.length ? { inboundMediaShas: mediaShas } : {}),
           origin: impulse.kind === 'message' && impulse.senderId && impulse.meta?.origin === 'inbound' ? 'inbound' : 'synthetic' }),
         impulse.receivedAt,
         personaId ?? null,
       );
-    if (learning && impulse.meta?.sessionOnly !== true && info.changes > 0) {
+    if (!sessionOnly && info.changes > 0) {
       indexAtomFts(db, {
         seq: Number(info.lastInsertRowid),
         content: impulse.text,

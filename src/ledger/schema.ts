@@ -1,5 +1,12 @@
 import type { Database } from 'better-sqlite3';
+import type { DatabaseSync } from 'node:sqlite';
 import { CONVERSATION_DDL } from './conversation-index.ts';
+import { MAINTENANCE_DDL, MAINTENANCE_TABLES } from './maintenance-schema.ts';
+import { STATE_DDL, STATE_TABLES } from './state-schema.ts';
+import { QUALITY_DDL, QUALITY_TABLES } from './quality-schema.ts';
+import { CONSENT_DDL, CONSENT_TABLES } from './consent-schema.ts';
+import { COMPANION_DDL, COMPANION_TABLES } from './companion-schema.ts';
+import { AUDIT_DDL, AUDIT_TABLES } from './maintenance-audit-schema.ts';
 
 /**
  * v2 认知账本建表 DDL（单文件 `data/memory.db`）。
@@ -22,7 +29,7 @@ import { CONVERSATION_DDL } from './conversation-index.ts';
  */
 
 /** 账本结构版本（写入 ledger_meta，用于未来的结构演进；与 CONTRACT_VERSION 独立）。 */
-export const LEDGER_SCHEMA_VERSION = 9;
+export const LEDGER_SCHEMA_VERSION = 10;
 
 /** 必须存在的普通表（不含 FTS5 虚表）。 */
 export const LEDGER_TABLES = [
@@ -46,6 +53,12 @@ export const LEDGER_TABLES = [
   'ledger_meta',
   'inbound_dedupe',
   'conversation_revisions',
+  ...STATE_TABLES,
+  ...MAINTENANCE_TABLES,
+  ...QUALITY_TABLES,
+  ...CONSENT_TABLES,
+  ...COMPANION_TABLES,
+  ...AUDIT_TABLES,
 ] as const;
 
 /** 必须存在的 FTS5 虚表。 */
@@ -66,7 +79,11 @@ export interface VectorIndexMarker {
   reason?: string;
 }
 
-export function readVectorMetadata(db: Database): VectorIndexMarker | undefined {
+// Both the running storage driver and the read-only backup checker can inspect
+// the exact same layout. Validation has no initialization or write capability.
+type LedgerReader = Pick<Database | DatabaseSync, 'prepare'>;
+
+export function readVectorMetadata(db: LedgerReader): VectorIndexMarker | undefined {
   const raw = getLedgerMeta(db, VECTOR_INDEX_MARKER);
   if (raw === undefined) return undefined;
   let marker: VectorIndexMarker | null;
@@ -504,6 +521,12 @@ export const LEDGER_DDL: readonly string[] = [
     ON core_blocks(scope_key, key, COALESCE(persona_id, ''));`,
   `CREATE INDEX IF NOT EXISTS idx_atoms_scope_persona ON atoms(scope_key, persona_id, is_active, seq DESC);`,
   ...CONVERSATION_DDL,
+  ...STATE_DDL,
+  ...MAINTENANCE_DDL,
+  ...QUALITY_DDL,
+  ...CONSENT_DDL,
+  ...COMPANION_DDL,
+  ...AUDIT_DDL,
   ...TRIGGER_DDL,
   `CREATE VIRTUAL TABLE IF NOT EXISTS fts_atoms USING fts5(content_seg, tokenize = 'unicode61');`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS fts_media USING fts5(content_seg, tokenize = 'unicode61');`,
@@ -543,10 +566,10 @@ const expectedLayout = new Map(LEDGER_DDL.map((ddl) => {
 const ledgerTables = new Set<string>([...LEDGER_TABLES, ...LEDGER_FTS_TABLES, VEC_HOT_TABLE, VEC_COLD_TABLE]);
 
 /** Storage calls this before its first write, even before loading sqlite-vec. */
-export function assertLedgerLayout(db: Database): 'empty' | 'current' {
-  const rows = db.prepare<[], { name: string; tbl_name: string; sql: string }>(
+export function assertLedgerLayout(db: LedgerReader): 'empty' | 'current' {
+  const rows = db.prepare(
     'SELECT name, tbl_name, sql FROM main.sqlite_schema WHERE sql IS NOT NULL',
-  ).all();
+  ).all() as Array<{ name: string; tbl_name: string; sql: string }>;
   const actual = new Map(rows.map(({ name, sql }) => [name.toLowerCase(), sql]));
   if (![...ledgerTables].some((name) => actual.has(name))) return 'empty';
   if (!actual.has('ledger_meta')) throw new Error('Missing ledger schema version (ledger_meta)');
@@ -579,6 +602,12 @@ export function assertLedgerLayout(db: Database): 'empty' | 'current' {
   return 'current';
 }
 
+/** Maintenance must reject an incompatible archive before it closes the live connection. */
+export function assertBackupLedger(db: DatabaseSync): void {
+  if (assertLedgerLayout(db) !== 'current') throw new Error('备份未包含当前账本结构');
+  if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('备份账本关联不完整');
+}
+
 /** Create the entire current layout atomically, never repair existing data. */
 export function initLedgerSchema(db: Database, now: number = Date.now()): void {
   db.transaction(() => {
@@ -599,21 +628,11 @@ export function recoverInterruptedTurns(db: Database, now: number): void {
 }
 
 /** 读取账本元数据（不存在的键返回 undefined）。 */
-export function getLedgerMeta(db: Database, key: string): string | undefined {
+export function getLedgerMeta(db: LedgerReader, key: string): string | undefined {
   const row = db.prepare('SELECT value FROM ledger_meta WHERE key = ?').get(key) as
     | { value: string }
     | undefined;
   return row?.value;
-}
-
-/** Only an absent cursor starts at zero. Never turn an unreadable position into a reset. */
-export function readLedgerCursor(db: Database, key: string): number {
-  const raw = getLedgerMeta(db, key);
-  if (raw === undefined) return 0;
-  if (typeof raw !== 'string' || !/^(?:0|[1-9]\d{0,15})$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
-    throw new Error('Invalid ledger cursor');
-  }
-  return Number(raw);
 }
 
 /** 写入账本元数据（供 indexes.ts 的幂等重建标记使用）。 */

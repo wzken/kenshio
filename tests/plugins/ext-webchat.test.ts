@@ -1212,6 +1212,12 @@ describe('ext-webchat incremental session persistence', () => {
     expect(historyPage(h, 'private:cap-0').messages).toHaveLength(1);
   });
 
+  it.each([true, false])('体检只返回运行中的记忆开关，不附带会话或身份：%s', async allowObserveMemory => {
+    const h = await setup(undefined, { config: { allowObserveMemory, mockUserId: 'other-person' } });
+    await h.send('private:secret', '不应出现在体检中');
+    expect(await h.routes.get('GET /memory-status')!({})).toEqual({ allowObserveMemory });
+  });
+
   it('v2.1.6: allowObserveMemory=false 强制 skipMemory，writeMemory 不能绕过', async () => {
     let captured: any;
     const h = await setup(undefined, {

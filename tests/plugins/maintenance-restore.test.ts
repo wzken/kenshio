@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context, type WebuiResponse } from '../../src/contracts.ts';
+import { initLedgerSchema, LEDGER_DDL, LEDGER_SCHEMA_VERSION } from '../../src/ledger/schema.ts';
 import * as lifecyclePlugin from '../../src/plugins/lifecycle.ts';
 import * as storagePlugin from '../../src/plugins/storage-sqlite/index.ts';
 import type { ApiContext } from '../../src/plugins/webui/api-routes.ts';
@@ -33,11 +34,13 @@ function tempRoot(prefix: string): string {
   return root;
 }
 
-function sqliteBytes(root: string, marker: string): Buffer {
+function sqliteBytes(root: string, marker: string, version = LEDGER_SCHEMA_VERSION): Buffer {
   const dir = fs.mkdtempSync(path.join(root, 'sqlite-'));
   const file = path.join(dir, 'probe.db');
   const db = new DatabaseSync(file);
   try {
+    for (const ddl of LEDGER_DDL) db.exec(ddl);
+    db.prepare("INSERT INTO ledger_meta VALUES('schema_version', ?, 1)").run(String(version));
     db.exec('CREATE TABLE probe (value TEXT NOT NULL)');
     db.prepare('INSERT INTO probe (value) VALUES (?)').run(marker);
   } finally {
@@ -225,6 +228,7 @@ async function startWebui(root: string, authDisabled: boolean, mountMaintenance 
   if (mountMaintenance) {
     vi.spyOn(ctx.lifecycle, 'restartBot').mockImplementation(() => new Promise<never>(() => {}));
     await ctx.plugin(storagePlugin, { dataDir, dbPath: path.join(dataDir, 'memory.db') });
+    initLedgerSchema(ctx.storage.db);
     await ctx.plugin({
       name: maintenance.name,
       inject: [...maintenance.inject.required, 'lifecycle'],
@@ -235,6 +239,24 @@ async function startWebui(root: string, authDisabled: boolean, mountMaintenance 
 }
 
 describe('P5.3 maintenance signed atomic restore', () => {
+  it('rejects a different ledger format even at the same product version, before replacing live data', () => {
+    const root = tempRoot('kenshio-ledger-format-');
+    const dataDir = path.join(root, 'data');
+    const live = path.join(dataDir, 'memory.db');
+    const original = sqliteBytes(root, 'current');
+    fs.writeFileSync(live, original);
+    const files = [{ name: 'memory.db', data: sqliteBytes(root, 'previous', 9) }];
+    const archivePath = writeArchive(root, signedArchive(files));
+    expect(() => maintenance.preCheckRestore({ dataDir, archivePath })).toThrow(/ledger schema version 9/);
+    const stagingDir = fs.mkdtempSync(path.join(dataDir, '.restore-staging-'));
+    fs.writeFileSync(path.join(stagingDir, 'memory.db'), files[0]!.data);
+    fs.writeFileSync(path.join(stagingDir, 'manifest.json'), manifestBytes(files));
+    const closeDatabase = vi.fn();
+    expect(() => maintenance.applyRestore({ dataDir, scope: 'memory', stagingDir, closeDatabase })).toThrow(/ledger schema version 9/);
+    expect(closeDatabase).not.toHaveBeenCalled();
+    expect(fs.readFileSync(live).equals(original)).toBe(true);
+  });
+
   it('exports a file delta without rotating its base; requires an exact pair and verifies the reconstructed inventory', async () => {
     const root = tempRoot('kenshio-delta-');
     const { ctx, dataDir } = createBackupContext(root, sqliteBytes(root, 'snapshot'));

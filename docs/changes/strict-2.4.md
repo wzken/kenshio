@@ -10,7 +10,7 @@
 
 | 触发 | 此前 | 当前行为 |
 | --- | --- | --- |
-| [存储打开](../../src/plugins/storage-sqlite/index.ts)与[账本装配](../../src/ledger/schema.ts) | 首启补列、重建旧结构、回填部分历史 | 空库一次建齐。已有账本核对 `ledger_meta.schema_version = 9` 和完整布局，错误、缺列、缺索引、触发器不符均拒绝。只按实际结构判断，不依赖旧迁移日志。旧日志即使存在也不清除。 |
+| [存储打开](../../src/plugins/storage-sqlite/index.ts)与[账本装配](../../src/ledger/schema.ts) | 首启补列、重建旧结构、回填部分历史 | 空库一次建齐。当前开发分支核对 `ledger_meta.schema_version = 10` 和完整布局，错误、缺列、缺索引、触发器不符均拒绝。只按实际结构判断，不依赖旧迁移日志。旧日志即使存在也不清除。 |
 | [定时任务](../subsystems/cron.md)、知识库、[统计](../subsystems/observability-usage.md)注册 | 逐版执行插件 DDL | `storage.ensureSchema(owner, version, tables, ddl)` 只在版本标记和所有声明表均不存在时执行创建事务。定时、知识库、统计分别要求 2、4、7；版本不符、无标记的存量表及缺表拒绝。研究日志要求现行列。 |
 | [插件与启动配置](../subsystems/profiles.md) | 名称别名、字段过滤、已有配置另设默认值 | 仅按稳定 ID 读写 `{enabled?, config?}`。已知旧别名、废弃记忆键和当前 Schema 不允许的字段拒绝。未安装插件的配置不擅自丢弃；拿不到当前 Schema 时隐藏内容并拒绝配置写入。OneBot 不根据地址推断连接模式。语音默认按需。 |
 | [发行插件](../plugin-packages.md) | 最低契约号、多个表单格式 | 清单 `minCoreVersion` 必须精确为 3。清单和表单在导入前检查。原生源码模块可无清单，不能以缺失或损坏的清单冒充受管包。 |

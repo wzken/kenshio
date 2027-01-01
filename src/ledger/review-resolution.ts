@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type { PrivacyViewer, SupersedeInput } from '../contracts.ts';
 import { approveCoreBlockReview } from './profile-synthesizer.ts';
+import { permitsClaim } from './learning-policy.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { enqueueMemoryReview, getMemoryReview, readReviewSources, readScopedUtterances } from './review-queue.ts';
 import type { MemoryReview } from './review-queue.ts';
@@ -40,6 +41,7 @@ export function writeUntrustedClaim(db: Database, rawInput: SupersedeInput, mode
   if (!input.subjectKey) throw new Error('Claim subjectKey must not be empty');
   if (reservedPortrait(input.subjectKey, input.meta ?? {})) throw new Error('Member portrait fields require the portrait editor');
   return db.transaction(() => {
+    if (!permitsClaim(db, input)) return;
     const now = input.createdAt ?? Date.now();
     if (input.expiresAt !== undefined && (!Number.isSafeInteger(input.expiresAt) || input.expiresAt <= now)) {
       throw new Error('Claim expiresAt must be a safe integer later than createdAt');
@@ -161,14 +163,16 @@ function approveClaimReview(db: Database, review: MemoryReview, caller: PrivacyV
       sourceAtomIds = cited;
     }
   } else if (targetIds.length > 1 || targets.some((target) => target.subject_key !== subjectKey)) return false;
-  applySupersede(db, {
+  const approved: SupersedeInput = {
     scopeKey: review.scopeKey, visibility: review.visibility, personaId: review.personaId ?? undefined,
     content, subjectKey, expiresAt, anchors: stringArray(review.payload.anchors), createdAt: now,
     targetAtomIds: targetIds.length > 0 ? targetIds : undefined,
     sourceAtomIds: [...new Set(sourceAtomIds)],
     evidence: typeof reason === 'string' ? reason : 'Approved in Studio',
     meta: { ...safeMeta, sourceTrust: 'admin_explicit', reviewId: review.id },
-  }, { match: 'explicit', ...(cross ? { allowCrossSubject: true, reviewId: review.id } : {}) });
+  };
+  if (!permitsClaim(db, approved)) return false;
+  applySupersede(db, approved, { match: 'explicit', ...(cross ? { allowCrossSubject: true, reviewId: review.id } : {}) });
   return true;
 }
 

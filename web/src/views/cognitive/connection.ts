@@ -5,7 +5,7 @@ export interface Moment {
   state?: string; topic?: string; stop?: string; savedAt?: number; closedAt?: number; until?: number;
   referenceUntil?: number; allowed: boolean; expired: boolean; careUsed: boolean;
   reply?: { id: string; seq: number; content: string; at: number };
-  care?: { dueAt: number; expiresAt: number; status: 'scheduled' | 'ended' | 'cancelled' | 'sent' | 'unknown' };
+  care?: { dueAt: number; expiresAt: number; confirmed: boolean; status: 'scheduled' | 'ended' | 'cancelled' | 'sent' | 'unknown' };
 }
 
 export interface ConnectionData {
@@ -23,7 +23,8 @@ export function checkConnection(data: ConnectionData, scopeKey: string, uid?: st
     || !data.summary.activity.every(n => Number.isSafeInteger(n) && n >= 0)
     || !(data.pageSize > 0) || ![data.items, data.saved, data.states].every(rows => Array.isArray(rows)
       && rows.length <= 100 && rows.every(row => row && typeof row.content === 'string' && typeof row.id === 'string'
-        && Number.isFinite(row.at) && typeof row.careUsed === 'boolean' && typeof row.uid === 'string' && (!uid || row.uid === uid)))) {
+        && Number.isFinite(row.at) && typeof row.careUsed === 'boolean' && typeof row.uid === 'string' && (!uid || row.uid === uid)
+        && (!row.care || typeof row.care.confirmed === 'boolean')))) {
     throw new Error('当前会话记录已变化，请刷新后核对');
   }
   return data;

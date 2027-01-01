@@ -13,7 +13,6 @@ import { emitToast as showToast } from '../../lib/use-toast';
 import { ScopeField } from '../../components/ScopeField';
 import { Modal, Select } from '../../components/ui/coss';
 import './diagnostic-lenses.css';
-import { ProactiveConfigCard } from './ProactiveConfigCard';
 
 const SEGMENT_NAMES = ['稳定设定', '近期对话', '自动召回', '当前消息'];
 const SEGMENT_COLORS = ['var(--coss-info)', 'color-mix(in srgb, var(--coss-info) 54%, var(--coss-surface))',
@@ -234,6 +233,7 @@ export function WorkingMemoryLens(props: React.ComponentProps<typeof MemorySessi
 function MemorySession({
   scope,
   onOpenLab,
+  onProactive,
   recallAvailable,
   managementAvailable,
   writable,
@@ -245,6 +245,7 @@ function MemorySession({
   writable: boolean;
   proactiveAvailable: boolean;
   onOpenLab: () => void;
+  onProactive: () => void;
 }): React.JSX.Element {
   const [creating, setCreating] = React.useState(false);
   const [blocks, setBlocks] = React.useState<StudioCoreBlock[]>([]);
@@ -589,7 +590,7 @@ function MemorySession({
             </section>}
             {proactiveAvailable && <details className="dx-pad dx-proactive">
               <summary><ChevronRight size={16} />主动互动与跟进 <span>话题 {followups.length}</span></summary>
-              <ProactiveConfigCard scopeKey={scope.scopeKey} proactive={proactive} onSaved={load} />
+              <button type="button" className="dx-btn" onClick={onProactive}>查看主动回复策略 <ChevronRight size={14} /></button>
               <div className="border-t border-black/[0.07] pt-4 dark:border-white/[0.07]">
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">待跟进话题队列</p>

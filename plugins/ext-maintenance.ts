@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import zlib from 'node:zlib';
 import {
   Context,
+  assertBackupLedger,
   pluginLogger,
   writeJsonAtomic,
   base32Encode,
@@ -421,7 +422,7 @@ function parseBackupManifest(data: Buffer): BackupArchiveManifest {
   };
 }
 
-function verifySqliteIntegrity(filePath: string): void {
+function verifySqliteIntegrity(filePath: string, ledger = false): void {
   let db: DatabaseSync | undefined;
   try {
     if (fs.statSync(filePath).size === 0) throw new Error('数据库为空');
@@ -431,6 +432,7 @@ function verifySqliteIntegrity(filePath: string): void {
     if (values.length === 0 || !values.every((value) => value.toLowerCase() === 'ok')) {
       throw new Error(values.join('; ') || '无返回');
     }
+    if (ledger) assertBackupLedger(db);
   } catch (error) {
     throw new Error(`SQLite 只读 integrity_check 失败：${errorText(error)}`);
   } finally {
@@ -612,7 +614,7 @@ export function preCheckRestore(options: RestorePrecheckOptions): RestorePrechec
 
   const sqliteFiles = files.filter((name) => name.toLowerCase().endsWith('.db'));
   for (const relativePath of sqliteFiles) {
-    verifySqliteIntegrity(resolveWithin(stagingDir, relativePath));
+    verifySqliteIntegrity(resolveWithin(stagingDir, relativePath), relativePath === 'memory.db');
   }
   return {
     ok: true,
@@ -677,7 +679,7 @@ function verifyStagedRestore(stagingDir: string, currentVersion: string): Staged
     if (!expected) throw new Error(`清单校验值为空：${relativePath}`);
   }
   if (!stagedSet.has('memory.db')) throw new Error('staging 缺少 memory.db');
-  verifySqliteIntegrity(resolveWithin(stagingDir, 'memory.db'));
+  verifySqliteIntegrity(resolveWithin(stagingDir, 'memory.db'), true);
   return { manifest, files: staged, skippedFiles };
 }
 

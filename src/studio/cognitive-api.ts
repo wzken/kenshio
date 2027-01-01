@@ -4,6 +4,9 @@ import { memoryOverview } from './memory-overview.ts';
 import { memoryPortraits } from './memory-portraits.ts';
 import { memoryEval } from './memory-eval.ts';
 import { memoryCost } from './memory-cost.ts';
+import { memoryGuide } from './memory-guide.ts';
+import { memoryQuality } from './memory-quality.ts';
+import { memoryMaintenance } from './memory-maintenance.ts';
 import { connection } from './connection.ts';
 import { care } from './care.ts';
 import { retention } from './retention.ts';
@@ -47,6 +50,12 @@ export const CONVERSATION_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
 ] satisfies StudioRouteSpec[]);
 
 const MANAGEMENT_ROUTES: readonly StudioRouteSpec[] = Object.freeze([
+  { method: 'GET', path: '/api/cognitive/memory-guide', auth: 'session', csrf: 'none' },
+  { method: 'POST', path: '/api/cognitive/memory-guide', auth: 'session', csrf: 'same-origin' },
+  { method: 'GET', path: '/api/cognitive/memory-quality', auth: 'session', csrf: 'none' },
+  { method: 'POST', path: '/api/cognitive/memory-quality', auth: 'session', csrf: 'same-origin' },
+  { method: 'GET', path: '/api/cognitive/memory-maintenance', auth: 'session', csrf: 'none' },
+  { method: 'POST', path: '/api/cognitive/memory-maintenance', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/memory-eval', auth: 'session', csrf: 'none' },
   { method: 'POST', path: '/api/cognitive/memory-eval', auth: 'session', csrf: 'same-origin' },
   { method: 'GET', path: '/api/cognitive/memory-cost', auth: 'session', csrf: 'none' },
@@ -212,6 +221,8 @@ export function createCognitiveApi(options: CognitiveApiOptions, declaredRoutes 
     ['/api/cognitive/recall-lab', recallLab], ['/api/cognitive/dream-center', dreamCenter],
     ['/api/cognitive/retention', retention], ['/api/cognitive/connection', connection], ['/api/cognitive/care', care],
     ['/api/cognitive/memory-eval', memoryEval], ['/api/cognitive/memory-cost', memoryCost],
+    ['/api/cognitive/memory-guide', memoryGuide], ['/api/cognitive/memory-quality', memoryQuality],
+    ['/api/cognitive/memory-maintenance', memoryMaintenance],
   ]);
 
   function nodePresenter(viewer: PrivacyViewer, now: number, labelLimit: number) {

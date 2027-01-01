@@ -21,9 +21,12 @@ interface CareData {
   recent: { at: number; status: string; repliedAt: number | null }[];
   waitUntil: number | null; proactive: boolean; allowed: boolean; followUp: boolean; judge: boolean;
   quiet: { start: string; end: string } | null; skipped: number; pending: number | null;
+  companionPaused: boolean; awaitingConsent: number | null;
   appointments: { topic: string; dueAt: number; expiresAt: number; message: string }[];
 }
 const reasons = new Map(Object.entries({
+  companion_paused: '对方已暂停主动联系。仅本人可在私聊发送“恢复主动关心”。',
+  awaiting_consent: '等待本人确认。对方可在私聊发送“查看关心安排”。',
   invalid_timezone: '主动策略时区无效，已停止联系。请核对会话及免打扰时区。',
   unavailable: '当前没有可写记忆或主动调度未启动', persona_disabled: '当前为独立人格或人格禁用主动互动',
   unmanaged: '尚未应用陪伴策略，原有主动策略保持不变', paused: '已暂停此私聊的自动搭话与关心',
@@ -126,7 +129,7 @@ function PrivateCare({ scopeKey, onProactive, onConnection, writable }: Props) {
       <div>
         <div className="care-line"><h4>只在约定时问候</h4><Switch aria-label="启用主动陪伴" checked={draft.enabled}
           disabled={busy || !writable || stale || (!live.timezone && !live.policy.enabled)} onCheckedChange={enabled => change({ enabled })} /></div>
-        <p>开启后，此私聊的自动搭话改为只跟进已授权的经历。暂停不会自动恢复闲聊；已有提醒和承诺仍按原策略处理。</p>
+        <p>开启后只跟进对方亲自确认的经历。暂停不会自动恢复闲聊；已有提醒和承诺仍按原策略处理。对方暂停主动联系时，以上消息都不会发送。</p>
         <fieldset disabled={!writable || busy || stale || !live.timezone}>
           <label>允许联系 · 从<input type="time" value={draft.start} onChange={e => change({ start: e.target.value })} /></label>
           <label>到（不含）<input type="time" value={draft.end} onChange={e => change({ end: e.target.value })} /></label>
@@ -165,7 +168,8 @@ function PrivateCare({ scopeKey, onProactive, onConnection, writable }: Props) {
           <Button size="xs" variant="ghost" onClick={onConnection}>前往经历 <ArrowUpRight size={13} /></Button></div>
           {live.appointments.length ? <ol>{live.appointments.map((event, i) => <li key={i}>
             <strong>{event.topic}</strong> <small>{time(event.dueAt, live.timezone)} 至 {time(event.expiresAt, live.timezone)}</small>
-            <p>{event.message}</p></li>)}</ol> : <p>在「经历」里选择私聊中的计划并单独授权。心情记录不会自动触发问候。</p>}
+            <p>{event.message}</p></li>)}</ol> : live.awaitingConsent === 0 && <p>在「经历」里提出关心安排，等待对方在私聊里确认。心情记录不会自动触发问候。</p>}
+          {(live.awaitingConsent ?? 0) > 0 && <p>另有 {live.awaitingConsent} 项等待本人确认。仅管理员安排时间不会发送。</p>}
           {(live.pending ?? 0) > 8 && <p>仅展示最近到期的 8 条。</p>}
           {live.skipped > 0 && <p>已跳过 {live.skipped} 条已有提醒或投递记录的事项。</p>}
         </div>

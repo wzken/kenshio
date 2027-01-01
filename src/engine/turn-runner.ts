@@ -20,7 +20,6 @@ import type {
   PipelineRequest,
   PipelineService,
   PlatformManager,
-  RecallResult,
   ReplyContent,
   ScopeKey,
   TurnMeta,
@@ -30,7 +29,8 @@ import type {
 } from '../contracts.ts';
 import { mergeActorJobs, type ControlledSteerScheduler, type MergedActorBatch } from './actor.ts';
 import { ingestAndEnrich } from './graph.ts';
-import { decorateReply } from './nodes/decorate-effects.ts';
+import { composeTurnReply } from './turn-reply.ts';
+import { compileTurnMemory } from './turn-memory.ts';
 import { evaluateGovernanceGate, type GovernanceGateConfig } from './nodes/governance-gate.ts';
 import { evaluateSafetyGate, type SafetyScanImpulse } from './nodes/safety-gate.ts';
 import { evaluateWakeGate, wakeTextOf, type WakeGateConfig, type WakeGateState } from './nodes/wake-gate.ts';
@@ -44,14 +44,15 @@ import { runReasonLoop } from './reason-loop.ts';
 import { createPersonaResolver, personaContextOf, turnPersonaContexts, turnToolCeilings } from './persona-resolve.ts';
 import { restrictPersonaTools } from './persona-tool-policy.ts';
 import { expandMessageReferences, type ReferenceLimits } from './reference-context.ts';
-import { recordTurnTrace } from './replay.ts';
+import { recordFinish, traceImpulse } from './turn-trace.ts';
 import { impulseFromEvent, scopeKeyOf, sessionIdOfScope, viewerOf, visibilityOfChat } from './scope.ts';
 import { estimateTextTokens } from './token-estimate.ts';
-import { readRecallPolicy } from '../ledger/recall-policy.ts';
-import { connectionContext } from '../ledger/connection.ts';
+import { beginQualitySample, finishQualitySample, type QualityTicket } from '../ledger/quality.ts';
+import { isDialogControl, runMemoryDialog } from './memory-dialog.ts';
+import { personalMemoryOwner } from './personal-memory-owner.ts';
 import type { InboundEnricher } from '../runtime/media-ingest.ts';
 import { createDeadline, raceWithSignal } from './timeout.ts';
-import { turnContextHint, turnInputObserved, type TurnJobResult } from './contracts.ts';
+import { turnInputObserved, type TurnJobResult } from './contracts.ts';
 import type { PipelineRuntimeConfig } from './reply-format.ts';
 
 /**
@@ -92,6 +93,7 @@ export interface TurnRunnerOptions {
   config?: TurnRunnerConfig;
   /** 每轮读取的最新配置快照；生产装配用 pipeline.getConfig() 支持保存后热生效。 */
   getConfig?: () => TurnRunnerConfig;
+  timezone?: () => string | undefined;
   now?: () => number;
   log?: { info(message: string): void; warn(message: string, error?: unknown): void };
 }
@@ -103,26 +105,7 @@ export interface TurnRunner {
   lastStablePrefix(scopeKey: ScopeKey): string | undefined;
 }
 
-const AUTOMATIC_RECALL_SMALL_TALK_RE = /^(?:你好(?:呀|啊)?|您好|早(?:安|上好)|晚上好|晚安|嗨|哈喽|在吗|谢谢(?:你)?|再见|拜拜|收到|好(?:的|呀|啊)?|嗯+|哦+|啊+|哈+|ok|hi|hey|hello|thanks|good (?:morning|evening|night)|lol|bye)[\s!。,.，~…]*$/iu;
-
-function suppressAutomaticRecall(impulse: UnifiedImpulse, entries: readonly TurnBatchEntry[], botUid?: string): boolean {
-  if (impulse.isReplyToBot || impulse.mentionsAll || impulse.images?.length || impulse.enrichedText) return false;
-  const hasContext = entries.some(({ event, inbound }) => {
-    if (event.mentionsAll || event.quoted || event.replyToId || event.forwardIds?.length || event.audios?.length
-      || event.files?.length || inbound?.media.length) return true;
-    const ownUid = event.botUid ?? botUid;
-    return event.segments?.some((part) => {
-      if (part.type === 'reply' || part.type === 'mention') return true;
-      return part.type === 'at' && (!ownUid || String(part.data.qq ?? '') !== ownUid);
-    });
-  });
-  if (hasContext) return false;
-  const text = wakeTextOf(impulse, botUid).normalize('NFKC').trim();
-  if (/[?@]/.test(text)) return false;
-  return !text || /^[\p{P}\p{S}\p{M}\s\u200D]+$/u.test(text) || AUTOMATIC_RECALL_SMALL_TALK_RE.test(text);
-}
-
-interface TurnBatchEntry {
+export interface TurnBatchEntry {
   impulse: UnifiedImpulse;
   event: UnifiedMessageEvent;
   platformScopeKey: ScopeKey;
@@ -183,12 +166,6 @@ function safeScopePart(value: string): string {
   const text = String(value ?? '').trim();
   if (/^[A-Za-z0-9_.@-]+$/.test(text)) return text;
   return `h-${createHash('sha256').update(text).digest('hex').slice(0, 16)}`;
-}
-
-/** 动态槽位总字符上限：默认 3000，随目标上下文窗口缩放并限制在 1000–6000。 */
-function slotCharLimit(contextWindow?: number): number {
-  if (!contextWindow || contextWindow <= 0) return 3000;
-  return Math.max(1000, Math.min(6000, Math.round((3000 * contextWindow) / 128_000)));
 }
 
 export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
@@ -526,49 +503,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     else wakeStateOf(scopeKey).lastBotMessageAt = now();
   }
 
-  function recordFinish(
-    base: Omit<TurnTraceRecord, 'outcome' | 'finishedAt' | 'error'>,
-    outcome: TurnTraceRecord['outcome'],
-    error?: string,
-  ): void {
-    const finishedAt = now();
-    try {
-      const result = db.prepare(
-        `UPDATE turn_traces SET
-           impulse_id = ?, scope_key = ?, route = ?, node_path = ?, segment_tokens = ?,
-           prompt_tokens = ?, completion_tokens = ?, cached_tokens = ?, recall_debug = ?,
-           gate_decisions = ?, effects = ?, impulse_json = ?, persona_id = ?, parameters_json = ?,
-           outcome = ?, error = ?, started_at = ?, finished_at = ?
-         WHERE id = ?`,
-      ).run(
-        base.impulseId,
-        base.scopeKey,
-        base.route,
-        JSON.stringify(base.nodePath),
-        JSON.stringify(base.segmentTokens),
-        base.promptTokens,
-        base.completionTokens,
-        base.cachedTokens,
-        base.recallDebug ? JSON.stringify(base.recallDebug) : null,
-        JSON.stringify(base.gateDecisions),
-        JSON.stringify(base.effects),
-        JSON.stringify(base.impulse),
-        base.personaId ?? null,
-        JSON.stringify(base.parameters ?? {}),
-        outcome,
-        error ?? null,
-        base.startedAt,
-        finishedAt,
-        base.id,
-      );
-      if (result.changes === 0) {
-        recordTurnTrace(db, { ...base, outcome, finishedAt, ...(error ? { error } : {}) });
-      }
-    } catch (err) {
-      log.warn('写 turn_traces 失败（忽略）', err);
-    }
-  }
-
   async function runTurn(
     batch: MergedActorBatch,
     entries: readonly TurnBatchEntry[],
@@ -618,6 +552,11 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       || (impulse.kind === 'proactive' ? 'proactive' : 'chat');
     const startedAt = now();
     const traceId = `trace-${randomUUID()}`;
+    // Decide from the original transport text. A context hook must not turn a
+    // normal request into a confirmation or merge a code into a different turn.
+    const originalText = impulse.text;
+    const control = isDialogControl(impulse) || isDialogControl({ ...impulse, text: wakeTextOf(impulse, wakeConfig.botUid) });
+    let privateControl = control;
     try {
       db.prepare(
         `INSERT INTO turn_traces (
@@ -626,7 +565,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
            gate_decisions, effects, impulse_json, persona_id, parameters_json,
            outcome, error, started_at, finished_at
          ) VALUES (?, ?, ?, 'chat', '[]', '[]', 0, 0, 0, NULL, '[]', '[]', ?, NULL, '{}', 'running', NULL, ?, 0)`,
-      ).run(traceId, impulse.id, scopeKey, JSON.stringify(impulse), startedAt);
+      ).run(traceId, impulse.id, scopeKey, JSON.stringify(traceImpulse(impulse, control)), startedAt);
     } catch (err) {
       log.warn('写 turn_traces running 骨架失败（将在收尾时回退为整行写入）', err);
     }
@@ -657,7 +596,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       ...(recallDebug ? { recallDebug } : {}),
       gateDecisions: [...gates],
       effects: outcomes.map((item) => ({ type: item.effect.type, ok: item.ok })),
-      impulse,
+      impulse: traceImpulse(impulse, privateControl),
       personaId,
       parameters: {
         chatType: impulse.chatType,
@@ -681,7 +620,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     const seenEntries: TurnBatchEntry[] = [];
     const mediaByAtom = new Map<UnifiedImpulse, readonly string[]>();
     let inboundPersisted = false;
-    let inboundSuppressed = false;
+    let inboundSuppressed = control;
+    let sample: { ticket: QualityTicket; recallMs?: number; estimatedTokens: number; hitSeqs: number[] } | undefined;
     const persistInbound = () => {
       if (inboundPersisted || inboundSuppressed || seenEntries.length === 0) return;
       // Before a turn rule selects a persona, the current binding owns the observed input.
@@ -710,7 +650,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       if (closed) return;
       persistInbound();
       for (const entry of entries) entry.outcome = result;
-      recordFinish(base, result, error);
+      recordFinish(db, log, now, base, result, error);
+      if (sample && result === 'committed' && committedContent && cognitive.longTermMode === 'full') {
+        const finishedAt = now();
+        finishQualitySample(db, sample.ticket, { kind: 'chat', traceId, finishedAt, latencyMs: finishedAt - startedAt,
+          estimatedTokens: sample.estimatedTokens, hitSeqs: sample.hitSeqs, recallMs: sample.recallMs });
+      }
       detachTraces.delete(recordDetached);
       if (!turnStarted) return;
       turnStarted = false;
@@ -740,7 +685,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       finish(trace(), 'aborted', 'aborted');
       return true;
     };
-    const recordDetached = () => recordFinish(trace(), 'aborted', 'shutdown_grace_exceeded');
+    const recordDetached = () => recordFinish(db, log, now, trace(), 'aborted', 'shutdown_grace_exceeded');
     detachTraces.add(recordDetached);
 
     try {
@@ -773,7 +718,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         } catch (err) {
           log.warn('回合输入监听器失败（忽略）', err);
         }
-        await dispatchParallel('bot/message-observe', entry.event, signal);
+        if (!control) await dispatchParallel('bot/message-observe', entry.event, signal);
       }
 
       // ---- Node 2: wake_or_pulse_gate ----
@@ -1018,7 +963,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       gates.push({ node: 'safety_gate', allowed: true });
       // SafetyGate 已完整通过（含富化与引用文本）。等待器只能在这里消费消息：
       // 命中后本轮不进入工作记忆编译/ReasonLoop，由等待方自己通过 event.reply 回复。
-      if (pipeline.consumePendingWaiter?.(event)) {
+      // A pending tool must never receive another subsystem's confirmation code
+      // or swallow a request to stop using memory / stop contacting the owner.
+      if (!control && pipeline.consumePendingWaiter?.(event)) {
         finish(trace(), 'blocked', 'wait_next_reply');
         return;
       }
@@ -1067,6 +1014,40 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }
       turnPersonaContexts.set(event, personaContext);
       activePersonas.set(scopeKey, personaContext);
+      if (control || isDialogControl(impulse)) {
+        privateControl = true;
+        inboundSuppressed = true;
+        const direct = entries.length === 1 && control && !scheduled && event.chatType === 'private'
+          && platformScopeKey === scopeKey && !leadEntry.inbound?.media.length && originalText === impulse.text
+          && originalText === event.text && originalText === leadEntry.event.text;
+        const answer = direct ? await runMemoryDialog({ db, cognitive, event, impulse, personaContext, signal,
+          now: now(), timezone: options.timezone?.(), llm: options.llm }) : '请本人在私聊中单独发送记忆请求，不要引用或转发。';
+        if (abortTurn()) return;
+        if (answer !== undefined) {
+          enterNode('slash_bypass_or_reason_loop');
+          enterNode('decorate_effects');
+          // WebChat attaches the reply to its live turn here. Transport-only
+          // delivery retains deduplication but never indexes queries or codes.
+          const reply = await dispatchAfterLlm(req, { text: answer }, { timings: {
+            compileMs: now() - compileStartedAt, reasonMs: 0, totalMs: now() - startedAt,
+          } }, signal);
+          if (abortTurn()) return;
+          if (!reply) { finish(trace(), 'blocked', 'after_llm_cancelled'); return; }
+          const reviewed = reviewOutboundSafety(reply);
+          if (reviewed.blocked) gates.push({ node: 'safety_gate', allowed: false, reason: 'sensitive_word_outbound' });
+          enterNode('atomic_commit');
+          outcomes = await effects.dispatch([{ type: 'message.deliver', scopeKey: platformScopeKey, content: reviewed.content,
+            idempotencyKey: `memory-dialog:${impulse.id}` }], { impulse, signal });
+          if (closed) return;
+          if (!outcomes[0]?.ok) { finish(trace(), 'failed', 'memory_dialog_delivery_failed'); return; }
+          wakeStateOf(platformScopeKey).lastBotMessageAt = now();
+          finish(trace(), 'committed');
+          return;
+        }
+        // A time expression without a preceding activity is ordinary chat.
+        privateControl = false;
+        inboundSuppressed = false;
+      }
       persistInbound();
       req.decision.allowedTools = restrictPersonaTools(persona, req.decision.allowedTools);
       if (req.decision.allowedTools) turnToolCeilings.set(event, Object.freeze([...req.decision.allowedTools]));
@@ -1082,126 +1063,16 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         if (abortTurn()) return;
         req.tools = req.tools.filter(tool => scheduledRequest.tools.includes(tool));
       }
-      const skipAutomaticRecall = suppressAutomaticRecall(impulse, entries, event.botUid ?? wakeConfig.botUid);
-      const recall = getRecall();
-      let recalled: RecallResult | undefined;
-      let matchingPersonaSelfMemories: import('../ledger/contracts.ts').WorkingMemoryInput['matchingPersonaSelfMemories'];
-      if (!skipAutomaticRecall && recall) {
-        try {
-          const embedding = await recall.queryEmbedding?.(impulse.text, signal, config.recallEmbedTimeoutMs);
-          if (abortTurn()) return;
-          if (getRecall() === recall) {
-            const { limit, charBudget } = personaContext.memoryMode === 'shared'
-              ? readRecallPolicy(db, scopeKey) : { limit: 8, charBudget: 2000 };
-            const query = {
-              scopeKey, viewer, personaContext, text: impulse.text, limit, charBudget,
-              automatic: { inboundAtomIds: [...seenEntries.map((entry) => entry.impulse.id), impulse.id] },
-              ...(embedding ? { embedding } : {}),
-            };
-            const result = await (recall.recallAsync?.(query, signal) ?? recall.recall(query));
-            if (getRecall() === recall) {
-              matchingPersonaSelfMemories = recall.recallPersonaSelf?.(personaId, query);
-              recalled = result;
-            }
-          }
-        } catch (error) {
-          if (!signal.aborted) log.warn('长期召回不可用，仅保留当前会话上下文', error);
-        }
-      }
-      if (abortTurn()) return;
-      recallDebug = recalled?.debug;
-      if (selectedRecall !== getRecall()) {
-        // A provider was removed while preparing this turn. Only narrow the
-        // preselected set; never grant extra tools after the context hooks.
-        const available = new Set(pipeline.listTools().map(tool => tool.name));
-        req.tools = req.tools.filter(tool => available.has(tool.name));
-      }
-      let modelContextWindow: number | undefined;
-      let nativeTools = true;
-      if (options.llm) {
-        try {
-          const info = options.llm.resolveModelInfo('chat', req.decision.model?.uid);
-          modelContextWindow = info.contextWindow;
-          nativeTools = info.capabilities.tools;
-        } catch {
-          // 模型尚未配置时仍允许完成编译；容量回落到默认值。
-        }
-      }
-      const slotLimit = slotCharLimit(modelContextWindow);
-      let slotText = Object.entries(req.contextSlots)
-        .map(([key, value]) => {
-          const text = String(value);
-          const bounded = text.length > slotLimit ? `${text.slice(0, slotLimit)}…` : text;
-          return `### ${key}\n${bounded}`;
-        })
-        .join('\n\n');
-      if (slotText.length > slotLimit) slotText = `${slotText.slice(0, slotLimit)}…`;
-      const autoMemory = [recalled?.text ?? '', slotText].filter((part) => part.trim()).join('\n\n');
-      const hints: string[] = [];
-      if (recall && getRecall() === recall && !skipAutomaticRecall && !impulse.skipMemory && !scheduled
-        && viewer.chatType === 'private' && viewer.scopeKey === scopeKey && personaContext.memoryMode === 'shared'
-        && entries.every(({ impulse: item, event: source, platformScopeKey: origin }) => origin === scopeKey && !item.skipMemory
-          && (!source.synthetic || source.humanInput === true) && source.chatType !== 'group'
-          && (viewer.network === 'web' || `${viewer.network}:private:${source.senderId}` === scopeKey))) {
-        try {
-          const hint = connectionContext(db, scopeKey, now());
-          if (hint) hints.push(hint.slice(0, 512));
-        } catch {
-          // No optional relationship context if the recorded consent or evidence cannot be verified.
-          log.warn('本轮未能核实私聊经历授权，已跳过相关上下文');
-        }
-      }
-      const selectedTools = new Set(req.tools.map(tool => tool.name));
-      for (const contribute of ctx.events.dispatch('serial', [turnContextHint])) {
-        try {
-          const hint = contribute({ scopeKey, viewer, selectedTools });
-          if (typeof hint === 'string' && hint.trim()) hints.push(hint.slice(0, 512));
-        } catch {
-          // An optional capability cannot block a normal turn.
-        }
-      }
-      const frame = workingMemory.assemble({
-        personaId,
-        personaContext,
-        tools: req.tools.filter((tool) => tool.resident === true),
-        scopeKey,
-        viewer,
-        current: {
-          text: impulse.text,
-          receivedAt: impulse.receivedAt,
-          ...(impulse.messageId ? { messageId: impulse.messageId } : {}),
-          ...(impulse.senderId ? { senderId: impulse.senderId } : {}),
-          ...(impulse.senderName ? { senderName: impulse.senderName } : {}),
-          atomId: impulse.id,
-          ...(impulse.enrichedText ? { enrichedText: impulse.enrichedText } : {}),
-          ...(impulse.quoted ? { quoted: impulse.quoted } : {}),
-          ...(event.groupName ? { groupName: event.groupName } : {}),
-        },
-        autoMemory,
-        skipAutomaticRecall,
-        matchingPersonaSelfMemories,
-        nativeTools,
-        ...(hints.length ? { capabilityHints: hints } : {}),
-        ...(turnConfig.segment4 ? { segment4: turnConfig.segment4 } : {}),
-      });
+      const compiled = await compileTurnMemory({ ctx, db, pipeline, llm: options.llm, workingMemory,
+        req, impulse, entries, viewer, scopeKey, personaContext, getRecall, selectedRecall, signal,
+        log, now, scheduled, botUid: event.botUid ?? wakeConfig.botUid, turnConfig });
+      if (abortTurn() || !compiled) return;
+      const { frame, recalled, recall, modelContextWindow } = compiled;
       compileMs = now() - compileStartedAt;
       stablePrefixes.set(scopeKey, frame.stablePrefix);
-      const cacheToolSchemas = req.tools.map((tool) => ({
-        name: tool.name,
-        description: tool.description,
-        parameters: tool.parameters,
-      }));
-      cachePrefixHash = createHash('sha256')
-        .update(frame.segment1.text)
-        .update(JSON.stringify(cacheToolSchemas))
-        .digest('hex')
-        .slice(0, 16);
-      segmentTokens = frame.segments.map((segment) => ({
-        index: segment.index,
-        name: segment.name,
-        chars: segment.chars,
-        tokens: estimateTextTokens(segment.text),
-      }));
+      recallDebug = recalled?.debug;
+      cachePrefixHash = compiled.cachePrefixHash;
+      segmentTokens = compiled.segmentTokens;
 
       // ---- Node 6: reason_loop ----
       if (abortTurn()) return;
@@ -1246,6 +1117,13 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       const reason = await runReasonLoop({
         llm: llmWithCaller(options.llm, callerId, event.platform),
         onFirstChatRequest: () => {
+          if (entries.length === 1 && !compiled.restricted && !scheduled && personaContext && scopeKey === platformScopeKey
+            && impulse.meta?.sessionOnly !== true && cognitive.longTermMode === 'full' && recall && getRecall() === recall
+            && personalMemoryOwner({ db, cognitive, event, impulse, personaContext, signal, now: startedAt })) {
+            const ticket = beginQualitySample(db, scopeKey, startedAt);
+            if (ticket) sample = { ticket, recallMs: recalled?.debug.ms, estimatedTokens: estimateTextTokens(recalled?.text ?? ''),
+              hitSeqs: recalled?.hits.map(hit => hit.seq) ?? [] };
+          }
           const ids = new Set([...(recalled?.hits.map((hit) => hit.atomId) ?? []), ...frame.personaMemoryIds]);
           if (ids.size && getRecall() === recall) recall?.recordAutoAccess?.([...ids]);
         },
@@ -1296,84 +1174,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         }).allowed;
         if (allowed) event.onProgress?.({ kind: 'reasoning', text: deferredReasoning });
       }
-      const outboundImages = reason.outboundImages ?? [];
-      const outboundFiles = reason.outboundFiles ?? [];
-      const voiceReply = reason.voiceReply;
-      const reasonText = reason.text?.trim() ?? '';
-      // `dualOutput=false`（voiceReply.text 为空）严格只发语音；
-      // `dualOutput=true` 时，若模型在工具调用后输出了多行或长正文，保留正文避免丢失；
-      // 仅在模型只回了一句简短确认（如“已发送语音”）时用语音台词兜底。
-      const text = voiceReply
-        ? (voiceReply.text
-            ? (reasonText && (reasonText.includes('\n') || reasonText.length > Math.max(voiceReply.text.length * 2, 60))
-                ? reason.text
-                : voiceReply.text)
-            : '')
-        : reason.text || turnConfig.emptyReplyFallback || '';
-      const outboundDeliverables = reason.deliverables ?? [];
-      // 附件和产物可以单独发送。只有没有文字也没有内容才是空回复。
-      if (
-        !text.trim() &&
-        outboundImages.length === 0 &&
-        outboundFiles.length === 0 &&
-        !voiceReply &&
-        outboundDeliverables.length === 0
-      ) {
-        finish(trace(), 'committed');
-        return;
-      }
-
-      // ---- Node 7: decorate_effects ----
+      const content = composeTurnReply(reason, impulse, turnConfig);
+      if (!content) { finish(trace(), 'committed'); return; }
       if (abortTurn()) return;
       enterNode('decorate_effects');
-      const decorated = decorateReply(
-        text,
-        {
-          segmentedReply: turnConfig.segmentedReply ?? true,
-          ...(text && turnConfig.replyPrefix ? { replyPrefix: turnConfig.replyPrefix } : {}),
-          ...(turnConfig.forwardThreshold !== undefined ? { forwardThreshold: turnConfig.forwardThreshold } : {}),
-        },
-        {
-          ...(voiceReply ? {} : { chatType: impulse.chatType }),
-          hasImages: outboundImages.length > 0 || outboundFiles.length > 0 || Boolean(voiceReply) || outboundDeliverables.length > 0,
-          ...(turnConfig.replyWithMention === true && impulse.chatType === 'group' && impulse.senderId
-            ? { ats: [impulse.senderId] }
-            : {}),
-        },
-      );
-      const replyPrefix = text ? turnConfig.replyPrefix ?? '' : '';
-      const replyText = `${replyPrefix}${text}`;
-      const content: OutboundMessage = decorated.forward
-        ? {
-            text: decorated.forwardNodes?.[0]?.text ?? replyText,
-            forward: true,
-            ...(decorated.forwardNodes ? { forwardNodes: decorated.forwardNodes } : {}),
-            ...(decorated.ats ? { ats: decorated.ats } : {}),
-          }
-        : decorated.segments.length > 1
-          ? {
-              text: replyText,
-              segments: decorated.segments,
-              segmentDelaysMs: decorated.delaysMs,
-              ...(decorated.ats ? { ats: decorated.ats } : {}),
-            }
-          : {
-              text: decorated.segments[0] ?? '',
-              ...(decorated.ats ? { ats: decorated.ats } : {}),
-            };
-      if (outboundImages.length > 0) {
-        content.images = outboundImages;
-      }
-      if (outboundFiles.length > 0) {
-        content.files = outboundFiles;
-      }
-      if (voiceReply) {
-        content.records = [voiceReply.record];
-        content.forward = false;
-      }
-      if (outboundDeliverables.length > 0) {
-        content.deliverables = outboundDeliverables;
-      }
       const finalContent = await dispatchAfterLlm(req, content, {
         ...(lastUsage ? { usage: lastUsage } : {}),
         timings: { compileMs, reasonMs, totalMs: now() - startedAt },
@@ -1385,6 +1189,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }
       const reviewed = reviewOutboundSafety(finalContent);
       if (reviewed.blocked) {
+        sample = undefined;
         gates.push({ node: 'safety_gate', allowed: false, reason: 'sensitive_word_outbound' });
       }
       const outboundContent = reviewed.content;
@@ -1489,7 +1294,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         const turnConfig = currentConfig();
         const wake = wakeConfigFor(turnConfig);
         // Prefixes and references must be interpreted against their own message.
-        if (entries.some(({ event: itemEvent, impulse: item }) => itemEvent.replyToId
+        if (entries.some(({ event: itemEvent, impulse: item }) => isDialogControl(item) || itemEvent.replyToId
           || itemEvent.forwardIds?.length || requiresChatWakePrefix(item.chatType, wake)
           || matchCommandPrefix(wakeTextOf(item, wake.botUid), wake.wakePrefixes))) {
           for (const [index, item] of mergedJobs.entries()) {
@@ -1523,7 +1328,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         ? activeKey.slice(prefix.length)
         : undefined;
       const wake = wakeConfigFor(currentConfig());
-      if (targetActorUid && canSteer(event, inbound, wake)) {
+      if (targetActorUid && !isDialogControl(job.impulse) && canSteer(event, inbound, wake)) {
         let nextRun: Promise<TurnJobResult> | undefined;
         const followup = (): Promise<TurnJobResult> => (nextRun ??= enqueueJob(job, event, inbound));
         const startedAt = now();

@@ -90,7 +90,7 @@ button.studio-section-label{margin-top:12px;padding-block:7px;border-radius:10px
 }
 @media(prefers-reduced-motion:no-preference){.studio-link,.studio-tabs button,.studio-icon{transition:background-color .14s,color .14s}}
 
-/* All six destinations stay visible, including on narrow phones. */
+/* Primary memory tasks and an advanced tools launcher. */
 .memory-tools {
   flex: none; display: flex; gap: clamp(4px, 1vw, 18px); align-items: stretch;
   margin-inline: 22px; padding-top: 5px; border-bottom: 1px solid var(--coss-border);
@@ -100,7 +100,7 @@ button.studio-section-label{margin-top:12px;padding-block:7px;border-radius:10px
   position: relative; padding: 13px 9px 14px; cursor: pointer;
   color: var(--coss-muted); font-size: 13px; font-weight: 500; white-space: nowrap;
 }
-.memory-tools button[data-tool=memory] { margin-left: auto; }
+.memory-tools button[data-tool=advanced] { margin-left: auto; }
 .memory-tools button:hover { color: var(--coss-text); }
 .memory-tools button:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; border-radius: 10px; }
 .memory-tools button[aria-current] { color: var(--accent); font-weight: 650; }
@@ -118,4 +118,23 @@ button.studio-section-label{margin-top:12px;padding-block:7px;border-radius:10px
   .memory-tools span:first-of-type { display: none; }
   .memory-tools span:last-child { display: inline; }
   .memory-tools button[aria-current]::after { inset-inline: 16%; }
+}
+.memory-tools-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
+.memory-tools-grid a { display: flex; align-items: center; gap: 11px; padding: 11px; border-radius: 12px; border: 1px solid var(--coss-border); font-size: 13px; }
+.memory-tools-grid a:is(:hover,:focus-visible,[aria-current]) { background: var(--coss-brand-soft); border-color: var(--coss-brand-border); }
+.memory-tools-grid a svg { flex: none; width: 18px; height: 18px; color: var(--coss-brand-fg); }
+.memory-tools-grid a small { display: block; margin-top: 2px; line-height: 1.4; font-size: 12px; color: var(--coss-muted); }
+.memory-tools-group + .memory-tools-group { margin-top: 18px; }
+.memory-tools-group h3 { font-size: 12px; color: var(--coss-muted); margin: 0 0 8px 2px; }
+.memory-settings-links { display: flex; align-items: center; gap: 4px; margin: 12px clamp(10px, 2vw, 22px) 0; }
+.memory-settings-links button { padding: 7px 10px; border-radius: 8px; color: var(--coss-muted); font-size: 13px; cursor: pointer; }
+.memory-settings-links button:is(:hover,[aria-current]) { color: var(--coss-brand-fg); background: var(--coss-brand-soft); }
+@media (max-width: 510px) {
+  .memory-tools-grid a { align-items: center; padding: 9px; gap: 7px; min-height: 45px; }
+  .memory-tools-grid a svg { width: 15px; height: 15px; }
+  .memory-tools-grid a small { display: none; }
+  .memory-tools-group + .memory-tools-group { margin-top: 12px; }
+}
+@media (max-width: 355px) {
+  .memory-tools-grid a { padding-inline: 6px; font-size: 12px; gap: 5px; }
 }
