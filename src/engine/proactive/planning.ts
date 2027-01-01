@@ -4,7 +4,8 @@ import type {
 } from '../../contracts.ts';
 import type { CarePolicy } from '../../ledger/care.ts';
 import { companionPaused } from '../../ledger/companion-consent.ts';
-import { memoryConsentSnapshot, memoryConsentSql } from '../../ledger/memory-consent.ts';
+import { learnableAtomSql } from '../../ledger/learning-policy.ts';
+import { memoryConsentSnapshot } from '../../ledger/memory-consent.ts';
 import { personaContextOf } from '../persona-resolve.ts';
 import { raceWithSignal } from '../timeout.ts';
 import { createProactiveActionPlan, type ProactiveActionPlan } from './actions.ts';
@@ -89,11 +90,26 @@ export function createProactivePlanner(options: ProactiveSchedulerOptions, priva
     } catch { return; }
   }
 
-  function sourcePermitted(scopeKey: ScopeKey, at: number, personaContext: PersonaContext, sourceId: string) {
-    const clause = privacy.clause(viewerOf(scopeKey, at), 'a', { personaContext });
-    const row = db.prepare<unknown[], { content: string }>(`SELECT a.content FROM atoms a WHERE a.id=? AND a.scope_key=?
-      AND ${clause.sql} AND ${memoryConsentSql('a')}`).get(sourceId, scopeKey, ...clause.params);
-    return !!row && permission(scopeKey, [row.content]) !== undefined;
+  /** Revision zero is valid. The source may expire or be superseded without changing
+   * that revision; a pause followed by a resume can also invalidate a queued batch. */
+  function followupsPermitted(scopeKey: ScopeKey, at: number, personaContext: PersonaContext,
+    records: readonly FollowupDirectiveRecord[], status: 'pending' | 'sending') {
+    if (!records.length) return true;
+    const viewer = viewerOf(scopeKey, at);
+    const directive = privacy.clause(viewer, 'd', { personaContext });
+    const source = privacy.clause(viewer, 'a', { personaContext });
+    const sourceId = `COALESCE(json_extract(d.directive_json,'$.openLoopId'),json_extract(d.directive_json,'$.sourceAtomId'))`;
+    const rows = db.prepare<unknown[], { content: string | null; subject: string | null; anchors: string | null; enriched: string | null }>(`
+      SELECT a.content, a.subject_key AS subject, a.anchors, a.enriched_text AS enriched FROM atoms d
+      LEFT JOIN atoms a ON a.id=${sourceId} AND a.scope_key=d.scope_key AND a.visibility=d.visibility
+        AND a.is_active=1 AND (a.expires_at IS NULL OR a.expires_at>?) AND ${source.sql} AND ${learnableAtomSql('a')}
+      WHERE d.id IN (SELECT value FROM json_each(?)) AND d.scope_key=? AND d.kind='directive' AND d.is_active=1
+        AND ${directive.sql} AND json_extract(d.directive_json,'$.kind')='followup'
+        AND COALESCE(json_extract(d.directive_json,'$.status'),'pending')=? AND (${sourceId} IS NULL OR a.id IS NOT NULL)`)
+      .all(at, ...source.params, JSON.stringify(records.map(r => r.atomId)), scopeKey, ...directive.params, status);
+    if (rows.length !== records.length) return false;
+    const { restricted } = memoryConsentSnapshot(db, scopeKey);
+    return rows.every(row => ![row.content, row.subject, row.anchors, row.enriched].some(text => text !== null && restricted(text)));
   }
 
   function lastBotAtomAt(scopeKey: ScopeKey, personaContext: PersonaContext): number | undefined {
@@ -341,5 +357,5 @@ export function createProactivePlanner(options: ProactiveSchedulerOptions, priva
     });
   }
 
-  return { feedbackStats, judgeGate, contextFor, careProbe, signalsFor, actionFor, permission, sourcePermitted };
+  return { feedbackStats, judgeGate, contextFor, careProbe, signalsFor, actionFor, permission, followupsPermitted };
 }

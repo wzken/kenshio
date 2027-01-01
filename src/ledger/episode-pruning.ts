@@ -65,6 +65,10 @@ export const PARTITION_KEY_SQL = 'CASE WHEN a.persona_id IS NULL THEN a.scope_ke
 const DISTILLED_UTTERANCE = `a.seq <= COALESCE((
   SELECT dc.last_seq FROM distill_cursor dc WHERE dc.scope_key = (${PARTITION_KEY_SQL})
 ), -1)`;
+// Both pending confirmation and delivery need the original active utterance.
+// An expired booking can still say 'scheduled'; only pin it through its delivery window.
+const NOT_BOOKED = `NOT EXISTS (SELECT 1 FROM care_appointments ca
+  WHERE ca.scope_key = a.scope_key AND ca.source_id = a.id AND ca.status = 'scheduled' AND ca.expires_at > ?)`;
 const EPISODE_TOO_LONG = "json_extract(CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END, '$.episodeTooLong')";
 const EPISODE_CONTINUED = "json_extract(CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END, '$.episodeContinued')";
 
@@ -75,10 +79,10 @@ function pruneThresholds(options: DistilledUtterancePruneOptions, now: number) {
     Math.floor(options.recentLimit ?? DEFAULT_RECENT_UTTERANCES_PER_SCOPE),
   );
   const limit = Math.max(1, Math.floor(options.limit ?? DEFAULT_UTTERANCE_PRUNE_BATCH));
-  return { cutoff, recentLimit, limit };
+  return { now, cutoff, recentLimit, limit };
 }
 
-function prunableUtterances(db: Database, { cutoff, recentLimit, limit }: ReturnType<typeof pruneThresholds>, afterSeq: number, scopeKey?: ScopeKey): PrunableUtterance[] {
+function prunableUtterances(db: Database, { now, cutoff, recentLimit, limit }: ReturnType<typeof pruneThresholds>, afterSeq: number, scopeKey?: ScopeKey): PrunableUtterance[] {
   const scope = parseScopeKey(scopeKey);
   if (scopeKey !== undefined && (!scope || scope.network === 'persona')) throw new Error('Invalid episode scope');
   const wall = scope && scopeKey && createPrivacyWall(db).clause({ scopeKey, network: scope.network, chatType: scope.chatType }, 'a');
@@ -92,6 +96,7 @@ function prunableUtterances(db: Database, { cutoff, recentLimit, limit }: Return
        ${wall ? `AND a.scope_key=? AND a.persona_id IS NULL AND a.visibility=? AND ${wall.sql}` : ''}
        AND ${EPISODE_TOO_LONG} IS NOT 1
        AND ${DISTILLED_UTTERANCE}
+       AND ${NOT_BOOKED}
        AND (
          a.created_at < ?
          OR EXISTS (
@@ -103,13 +108,13 @@ function prunableUtterances(db: Database, { cutoff, recentLimit, limit }: Return
      ORDER BY a.seq ASC
      LIMIT ?`,
     ).all(afterSeq, ...(wall && scopeKey ? [scopeKey, scopeVisibility(scopeKey), ...wall.params] : []),
-      cutoff, recentLimit - 1, limit) as PrunableUtterance[];
+      now, cutoff, recentLimit - 1, limit) as PrunableUtterance[];
 }
 
 function pruneUtteranceRows(db: Database, rows: readonly PrunableUtterance[], now: number): number {
   if (rows.length === 0) return 0;
   const prune = db.prepare(
-    `UPDATE atoms
+    `UPDATE atoms AS a
      SET is_active = 0,
          enriched_text = NULL,
          media_sha256 = NULL,
@@ -118,12 +123,12 @@ function pruneUtteranceRows(db: Database, rows: readonly PrunableUtterance[], no
            '$.pruned', 1,
            '$.prunedAt', ?
          )
-     WHERE seq = ? AND kind = 'utterance' AND is_active = 1`,
+     WHERE seq = ? AND kind = 'utterance' AND is_active = 1 AND ${NOT_BOOKED}`,
   );
   let removed = 0;
   db.transaction(() => {
     for (const row of rows) {
-      if (prune.run(now, row.seq).changes === 0) continue;
+      if (prune.run(now, row.seq, now).changes === 0) continue;
       removeAtomFts(db, row.seq);
       removed += 1;
     }
@@ -159,7 +164,8 @@ function planEpisodePruning(
       AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ? AND a.created_at >= ? AND a.created_at < ?
       AND ${EPISODE_TOO_LONG} IS NOT 1
       AND length(a.author_id) > 0 AND ${UTTERANCE_ORIGIN} = 'inbound' AND ${eligibleReviewEvidenceSql('a')}
-    ORDER BY a.created_at, a.seq LIMIT ?`);
+      AND ${NOT_BOOKED}
+     ORDER BY a.created_at, a.seq LIMIT ?`);
   const windows: EpisodeWindow[] = [];
   const deferred = new Set<number>();
   const oversized: EpisodeUtterance[] = [];
@@ -181,19 +187,19 @@ function planEpisodePruning(
       bounds.set(date, bound);
     }
     let partition = neighbors.all(cutoff, minRecent, row.scope_key, row.visibility, row.persona_id,
-      ...bound, EPISODE_PLANNING_ROWS + 1);
+      ...bound, at, EPISODE_PLANNING_ROWS + 1);
     let lookahead = partition.length > EPISODE_PLANNING_ROWS ? partition.pop() : undefined;
     if (lookahead) {
       // A later, separate window can still make progress if an earlier window is waiting on distillation.
       if (row.created_at > lookahead.created_at + EPISODE_GAP_MS) {
         const laterStart = row.created_at - EPISODE_GAP_MS;
         const later = neighbors.all(cutoff, minRecent, row.scope_key, row.visibility, row.persona_id,
-          laterStart, bound[1], EPISODE_PLANNING_ROWS + 1);
+          laterStart, bound[1], at, EPISODE_PLANNING_ROWS + 1);
         const boundary = db.prepare(`SELECT 1 FROM atoms a WHERE a.kind = 'utterance' AND a.is_active = 1 AND ${learnableAtomSql('a')}
           AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ? AND a.created_at >= ? AND a.created_at < ?
-          AND length(a.author_id) > 0 AND ${UTTERANCE_ORIGIN} = 'inbound' AND ${eligibleReviewEvidenceSql('a')} LIMIT 1`);
+          AND length(a.author_id) > 0 AND ${UTTERANCE_ORIGIN} = 'inbound' AND ${eligibleReviewEvidenceSql('a')} AND ${NOT_BOOKED} LIMIT 1`);
         if (later[0] && !boundary.get(row.scope_key, row.visibility, row.persona_id,
-          Math.max(bound[0], later[0].created_at - EPISODE_GAP_MS), laterStart)) {
+          Math.max(bound[0], later[0].created_at - EPISODE_GAP_MS), laterStart, at)) {
           partition = later;
           lookahead = partition.length > EPISODE_PLANNING_ROWS ? partition.pop() : undefined;
         }
@@ -284,10 +290,10 @@ export async function pruneEpisodes(
   let pruned = pruneUtteranceRows(db, rows.filter((row) => !deferred.has(row.seq)), at);
   options.progress?.('written', pruned);
   const eligible = db.prepare(`SELECT a.content FROM atoms a WHERE a.seq = ? AND a.kind = 'utterance'
-    AND a.is_active = 1 AND ${learnableAtomSql('a')} AND ${eligibleReviewEvidenceSql('a')}`).pluck();
+    AND a.is_active = 1 AND ${learnableAtomSql('a')} AND ${eligibleReviewEvidenceSql('a')} AND ${NOT_BOOKED}`).pluck();
   const continueEpisode = db.prepare(`UPDATE atoms SET meta = json_set(CASE WHEN json_valid(meta) THEN meta ELSE '{}' END,
     '$.episodeContinued', 1) WHERE seq = ? AND is_active = 1`);
-  const sourcesUnchanged = (window: readonly EpisodeUtterance[]) => window.every((row) => eligible.get(row.seq) === row.content);
+  const sourcesUnchanged = (window: readonly EpisodeUtterance[]) => window.every((row) => eligible.get(row.seq, at) === row.content);
   const blockedGroups = new Set<string>();
   let calls = 0;
   const signal = options.signal && pruneOptions.signal ? AbortSignal.any([options.signal, pruneOptions.signal]) : options.signal ?? pruneOptions.signal;

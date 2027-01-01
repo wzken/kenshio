@@ -1,5 +1,5 @@
 import type { Database } from 'better-sqlite3';
-import type { CognitiveLedger, LlmService, PersonaContext, UnifiedImpulse, UnifiedMessageEvent } from '../contracts.ts';
+import type { ChatRequest, CognitiveLedger, LlmService, PersonaContext, UnifiedImpulse, UnifiedMessageEvent } from '../contracts.ts';
 import { parseScopeKey } from '../ledger/scope-key.ts';
 import { networkOfPlatform, scopeKeyOf } from './scope.ts';
 
@@ -11,7 +11,9 @@ export interface PersonalMemoryInput {
   personaContext: PersonaContext;
   signal: AbortSignal;
   now: number;
-  timezone?: string;
+  timezone?: string | (() => string | undefined);
+  model?: ChatRequest['model'];
+  botId?: string;
   llm?: Pick<LlmService, 'chat'>;
 }
 

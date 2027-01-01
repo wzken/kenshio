@@ -1,8 +1,19 @@
 import { memoryDate } from '../ledger/memory-time.ts';
+import { createProactiveConfigStore } from '../ledger/proactive-config.ts';
+import type { PersonalMemoryInput } from './personal-memory-owner.ts';
 import { validProactiveTimezone } from './proactive/validation.ts';
 
 const day = 86_400_000;
 const numerals = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二'];
+
+/** Appointments use the conversation's day, not the optional quiet-hours clock. */
+export function companionTimezone({ db, impulse, timezone }: PersonalMemoryInput): string | undefined {
+  try {
+    const { effective } = createProactiveConfigStore(db).get(impulse.scopeKey);
+    const zone = effective.timezone ?? (typeof timezone === 'function' ? timezone() : timezone ?? 'Asia/Shanghai');
+    if (zone && validProactiveTimezone(zone)) return zone.trim();
+  } catch { /* Do not guess the local day if configuration is unreadable. */ }
+}
 
 /** Convert a local wall clock to an instant. Gaps and duplicate DST times require clarification. */
 export function companionTime(time: string, now: number, timezone: string, prior?: { at: number; content: string }) {
@@ -14,8 +25,12 @@ export function companionTime(time: string, now: number, timezone: string, prior
   let hour = /^\d{1,2}$/u.test(raw!) ? Number(raw) : numerals.indexOf(raw!.replace('两', '二').replace('〇', '零'));
   if (hour < 0 || hour > 23 || (period && (hour === 0 || hour > 12))) return;
   if (period && period !== '中午' && hour === 12) return; // midnight may refer to the start or end of the date.
-  if (period && ['下午', '晚上', '晚', '中午'].includes(period)) {
-    if (hour < 12) hour += 12;
+  if (period === '中午') {
+    if (hour <= 2) hour += 12;
+    else if (hour < 11) return;
+  } else if (period === '下午' || period === '晚上' || period === '晚') {
+    if (period === '下午' ? hour > 6 : hour < 6) return;
+    hour += 12;
   } else if (!period && !isoMinute && hour <= 12) return; // 七点 may mean either 07:00 or 19:00.
   const inherited = !when && prior && /今天|明天|后天|\btoday\b|\btomorrow\b/iu.exec(prior.content)?.[0].toLowerCase();
   const date = when ?? inherited;

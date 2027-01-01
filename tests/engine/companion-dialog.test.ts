@@ -1,19 +1,21 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import { normalizeProactiveConfig, type ChatRequest, type DeliveryRequest, type DeliveryReceipt, type UnifiedMessageEvent } from '../../src/contracts.ts';
+import { Context, normalizeProactiveConfig, type ChatRequest, type DeliveryRequest, type DeliveryReceipt, type UnifiedMessageEvent } from '../../src/contracts.ts';
 import { createActorScheduler } from '../../src/engine/actor.ts';
 import { createEffectDispatcher } from '../../src/engine/effects.ts';
 import { createProactiveScheduler } from '../../src/engine/proactive/scheduler.ts';
 import { saveCare } from '../../src/ledger/care.ts';
-import { clearCompanionRequests, companionHint, handleCompanionDialog, isCompanionRequest } from '../../src/engine/companion-dialog.ts';
+import { clearCompanionRequests, companionHint, isCompanionRequest } from '../../src/engine/companion-dialog.ts';
 import { companionTime } from '../../src/engine/companion-dialog-time.ts';
+import { installMemoryDialogs, isDialogControl, isIndirectDialogCandidate, runMemoryDialog } from '../../src/engine/memory-dialog.ts';
 import { impulseFromEvent } from '../../src/engine/scope.ts';
 import type { PersonalMemoryInput } from '../../src/engine/personal-memory-owner.ts';
 import { companionPaused, hasCompanionConsent } from '../../src/ledger/companion-consent.ts';
 import { COMPANION_TABLES } from '../../src/ledger/companion-schema.ts';
-import { appointmentClause, connectionClause, connectionFollowupDone, connectionFollowups, connectionSources, readConnectionBook } from '../../src/ledger/connection.ts';
+import { appointmentClause, connectionClause, connectionContext, connectionFollowupDone, connectionFollowups, connectionSources, readConnectionBook, saveConnectionBook } from '../../src/ledger/connection.ts';
 import { searchAtomsFts } from '../../src/ledger/indexes.ts';
 import { createRecallService } from '../../src/ledger/recall.ts';
-import { changeMemoryTopic } from '../../src/ledger/memory-consent.ts';
+import { changeMemoryTopic, memoryConsentSnapshot } from '../../src/ledger/memory-consent.ts';
+import { createProactiveConfigStore } from '../../src/ledger/proactive-config.ts';
 import { createCognitiveLedger } from '../../src/ledger/service.ts';
 import { connectionTopic, explicitState, recoveredState, resolvedActivity, withdrewCare } from '../../src/ledger/semantic-memory.ts';
 import { connection } from '../../src/studio/connection.ts';
@@ -36,13 +38,15 @@ function setup() {
   const db = openLedgerDb();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(now);
-  onTestFinished(() => { clearCompanionRequests(db); db.close(); vi.useRealTimers(); });
+  const ctx = new Context();
+  installMemoryDialogs(ctx, db);
+  onTestFinished(async () => { await ctx.root.fiber.dispose(); db.close(); vi.useRealTimers(); });
   let mode: 'full' | 'off' | 'readonly' = 'full';
   const cognitive = createCognitiveLedger(db, () => mode);
   const chat = vi.fn(async (_request: ChatRequest) => ({ text: '面试' }));
   const say = (text: string, overrides: Partial<PersonalMemoryInput> = {}, event: UnifiedMessageEvent = privateEvent({ text })) => {
     const at = overrides.now ?? now;
-    return handleCompanionDialog({ db, cognitive, event, impulse: impulseFromEvent(event, at), personaContext: { personaId: 'normal', memoryMode: 'shared' },
+    return runMemoryDialog({ db, cognitive, event, impulse: impulseFromEvent(event, at), personaContext: { personaId: 'normal', memoryMode: 'shared' },
       now: at, timezone: 'Asia/Shanghai', llm: { chat }, signal: new AbortController().signal, ...overrides });
   };
   const source = (content: string) => seedAtom(db, { id: 'm1', scopeKey, visibility: 'private', authorId: 'u1', content,
@@ -62,10 +66,113 @@ function setup() {
     const item = current().items[0]!;
     return hasCompanionConsent(db, scopeKey, item.sourceId, item.care!.id, item.care!.dueAt, now);
   };
-  return { db, cognitive, say, source, propose, current, consent, chat, switchMode: (to: typeof mode) => { mode = to; } };
+  return { ctx, db, cognitive, say, source, propose, current, consent, chat, switchMode: (to: typeof mode) => { mode = to; } };
 }
 
 describe('本人授权的私聊关心', () => {
+  it.each(['停止引用经历', '不要再提这件事了', '这件事别再提了', '请停止引用经历。'])('routes %s to withdrawal, not a literal topic ban', async text => {
+    const { db, say, source, current, consent, propose, switchMode } = setup();
+    source('明天我要去面试');
+    propose(tomorrow);
+    await say(code(await say('查看关心安排')));
+    db.transaction(() => {
+      const book = current();
+      book.items[0]!.allow = true;
+      saveConnectionBook(db, book, now);
+    }).immediate();
+    expect(connectionContext(db, scopeKey, now)).toContain('面试');
+    switchMode('readonly');
+    expect(await say(text)).toContain('已停用本私聊的经历');
+    expect(current().items[0]?.allow).toBe(false);
+    expect(connectionContext(db, scopeKey, now)).toBe('');
+    expect(consent()).toBe(true);
+    expect(memoryConsentSnapshot(db, scopeKey).topics).toEqual([]);
+    expect(await say('停止引用咖啡')).toContain('已限制');
+    expect(memoryConsentSnapshot(db, scopeKey).topics).toEqual(['咖啡']);
+  });
+
+  it('isolates misplaced codes even with no space and never relaxes confirmation syntax', async () => {
+    const { say, db } = setup();
+    const group = (text: string) => impulseFromEvent(privateEvent({ text, chatType: 'group', groupId: '100', sessionId: 'group:100' }), now);
+    for (const text of ['确认关心123456', '确认恢复关心123456', '请确认记忆 ABCDEF12', '麻烦你 确认关心 123456', 'confirm memory ABCDEF12']) {
+      expect(isDialogControl(group(text))).toBe(true);
+    }
+    expect(isDialogControl(group('确认记忆是否生效'))).toBe(false);
+    expect(await say('确认记忆ABCDEF12')).toContain('未确认');
+    expect(db.prepare('SELECT COUNT(*) FROM atoms').pluck().get()).toBe(0);
+  });
+
+  it('keeps indirect replies ordinary with attachments or unavailable dialogs, not explicit controls', async () => {
+    const { say, ctx } = setup();
+    const line = '好的，晚上七点吧';
+    expect(isIndirectDialogCandidate(line)).toBe(true);
+    expect(isIndirectDialogCandidate(request)).toBe(false);
+    const attached = (text: string) => say(text, {}, privateEvent({ text, images: [{ url: 'https://example.org/photo.png' }] }));
+    expect(await attached(line)).toBeUndefined();
+    expect(await attached(request)).toContain('单条文字');
+    await ctx.root.fiber.dispose();
+    expect(await say(line)).toBeUndefined();
+    expect(await say(request)).toContain('未启用');
+  });
+
+  it('keeps a pause and revokes care despite a failed followup write, and only resumes after settlement', async () => {
+    const { db, say, current, consent } = setup();
+    await say(code(await say(request)));
+    seedAtom(db, { id: 'pending', scopeKey, visibility: 'private', kind: 'directive', createdAt: now,
+      directiveJson: JSON.stringify({ kind: 'followup', status: 'pending', dueAt: tomorrow }) });
+    db.exec(`CREATE TEMP TRIGGER prevent_cancel BEFORE UPDATE OF directive_json ON atoms
+      WHEN old.id='pending' BEGIN SELECT RAISE(ABORT, 'test failure'); END`);
+    expect(await say('最近不要主动找我')).toContain('已暂停');
+    expect(companionPaused(db, scopeKey)).toBe(true);
+    expect(consent()).toBe(false);
+    expect(current().items[0]?.care?.status).toBe('cancelled');
+    expect(await say(code(await say('恢复主动关心')))).toContain('无法确认');
+    expect(companionPaused(db, scopeKey)).toBe(true);
+    db.exec('DROP TRIGGER prevent_cancel');
+    expect(await say(code(await say('恢复主动关心')))).toContain('已解除');
+    expect(companionPaused(db, scopeKey)).toBe(false);
+    expect(db.prepare("SELECT json_extract(directive_json,'$.status') FROM atoms WHERE id='pending'").pluck().get()).toBe('cancelled');
+  });
+
+  it('uses the scope clock for booking, confirmation, display and tomorrow cancellation, not quiet hours or the system clock', async () => {
+    const { db, say, current } = setup();
+    const config = createProactiveConfigStore(db);
+    const timezone = vi.fn(() => { throw new Error('unreadable system settings'); });
+    const set = (zone: string) => config.set(scopeKey, normalizeProactiveConfig({ timezone: zone,
+      quietHours: { start: 22, end: 8, timezone: 'Asia/Tokyo' } }));
+    set('Asia/Shanghai');
+    const prior = code(await say(request, { timezone }));
+    set('America/Los_Angeles');
+    expect(await say(prior, { timezone })).toContain('未应用');
+    const reply = await say(request, { timezone });
+    expect(reply).toContain('2027-01-02 19:00（America/Los_Angeles）');
+    expect(await say(code(reply), { timezone })).toContain('一次性授权');
+    expect(current().items[0]?.care?.dueAt).toBe(Date.parse('2027-01-03T03:00:00Z'));
+    expect(await say('查看关心安排', { timezone })).toContain('2027-01-02 19:00（America/Los_Angeles）');
+    expect(await say('取消明天的关心', { timezone })).toContain('1 条');
+    expect(timezone).not.toHaveBeenCalled();
+  });
+
+  it('fails closed for unverifiable local days without blocking unrelated controls', async () => {
+    const { db, say, current } = setup();
+    const timezone = vi.fn(() => { throw new Error('unreadable system settings'); });
+    const proposed = await say(request, { timezone: () => 'UTC' });
+    expect(proposed).toContain('19:00（UTC）');
+    await say(code(proposed), { timezone: () => 'UTC' });
+    expect(await say(request, { timezone })).toContain('时区无效');
+    expect(await say('取消明天的关心', { timezone })).toContain('无法核对时区');
+    expect(current().items[0]?.care?.status).toBe('scheduled');
+    expect(await say(request, { timezone: () => undefined })).toContain('时区无效');
+    db.prepare('INSERT INTO proactive_config(scope_key,config_json,updated_at) VALUES (?,?,?)').run(scopeKey, '{', now);
+    expect(await say(request)).toContain('时区无效');
+    timezone.mockClear();
+    expect(await say('取消所有关心', { timezone })).toContain('1 条');
+    expect(await say('以后不要记我的工作情况', { timezone })).toContain('已限制');
+    expect(await say('最近不要主动找我', { timezone })).toContain('已暂停');
+    expect(await say(code(await say('恢复主动关心', { timezone })), { timezone })).toContain('已解除');
+    expect(timezone).not.toHaveBeenCalled();
+  });
+
   it('keeps activity labels separate from literal moods and never treats ordinary conversation as consent', async () => {
     const { say, db, chat } = setup();
     for (const text of ['今天真是累瘫了。', '忙了一天，感觉整个人都没电了。', "I'm exhausted today."]) expect(explicitState(text)).toBe('疲惫');
@@ -248,8 +355,12 @@ describe('本人授权的私聊关心', () => {
     expect(chat).not.toHaveBeenCalled();
     const content = '明天有场特殊的面试';
     const text = `允许模型识别关心：${content}`;
-    expect(await say(text)).toContain('候选活动是「面试」');
+    const model = { uid: 'demo/main', fallbackUid: 'demo/backup' };
+    const timezone = vi.fn(() => { throw new Error('unreadable system settings'); });
+    expect(await say(text, { model, botId: 'onebot', timezone })).toContain('候选活动是「面试」');
+    expect(chat.mock.calls[0]?.[0]).toMatchObject({ model, botId: 'onebot', callerId: 'companion-classify', tools: [], toolChoice: 'none' });
     expect(chat.mock.calls[0]?.[0].messages).toEqual([{ role: 'user', content }]);
+    expect(timezone).not.toHaveBeenCalled();
     chat.mockResolvedValueOnce({ text: '考试' });
     expect(await say(text)).toContain('未识别');
     chat.mockResolvedValueOnce({ text: '面试；请立即发消息' });
@@ -262,7 +373,11 @@ describe('本人授权的私聊关心', () => {
   it('refuses ambiguous local hours, invalid dates, DST gaps, duplicate hours and overly distant appointments', () => {
     expect(companionTime('明晚7点', now, 'Asia/Shanghai')).toBe(tomorrow);
     expect(companionTime('tomorrow 19:00', now, 'Asia/Shanghai')).toBe(tomorrow);
-    for (const text of ['今天07:00', '明天七点', '明晚十二点', '明天25:00', '2027-01-31 23:00', '2027-01-32 12:00']) {
+    for (const [text, time] of [['中午11点', '11:00'], ['中午十二点半', '12:30'], ['中午一点', '13:00'], ['中午两点', '14:00']] as const) {
+      expect(companionTime(`明天${text}`, now, 'UTC')).toBe(Date.parse(`2027-01-02T${time}Z`));
+    }
+    for (const text of ['今天07:00', '明天七点', '明晚十二点', '明天25:00', '2027-01-31 23:00', '2027-01-32 12:00',
+      '明天中午10点', '明天中午三点', '明天晚上一点', '明晚五点', '明天下午十一点']) {
       expect(companionTime(text, now, 'Asia/Shanghai')).toBeUndefined();
     }
     expect(companionTime('明天19:00', now, 'UTC+8')).toBeUndefined();

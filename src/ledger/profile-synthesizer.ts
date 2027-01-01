@@ -33,6 +33,9 @@ interface ProfileClaim {
   id: string;
   seq: number;
   content: string;
+  subject_key: string;
+  anchors: string;
+  enriched_text: string | null;
   meta: string;
   expires_at: number | null;
 }
@@ -52,9 +55,11 @@ function draftIdentity(content: string, claimIds: readonly string[]): string {
 
 const META = "CASE WHEN json_valid(a.meta) THEN a.meta ELSE '{}' END";
 const SOURCE_TRUST = `json_extract(${META}, '$.sourceTrust')`;
-const READABLE_SOURCE = `l.relation = 'DERIVED_FROM' AND l.scope_key = a.scope_key AND l.visibility = a.visibility
-  AND u.kind = 'utterance' AND length(trim(u.content)) > 0 AND ${learnableAtomSql('u')}
+const CLAIM_FIELDS = 'a.id, a.seq, a.content, a.subject_key, a.anchors, a.enriched_text, a.meta, a.expires_at';
+const ORIGINAL = `l.relation = 'DERIVED_FROM' AND l.scope_key = a.scope_key AND l.visibility = a.visibility
+  AND u.kind = 'utterance' AND length(trim(u.content)) > 0
   AND u.scope_key = a.scope_key AND u.visibility = a.visibility AND u.persona_id IS a.persona_id`;
+const READABLE_SOURCE = `${ORIGINAL} AND ${learnableAtomSql('u')}`;
 const HIGH_TRUST = `a.kind = 'claim' AND a.is_active = 1 AND (a.expires_at IS NULL OR a.expires_at > ?)
   AND ${learnableAtomSql('a')}
   AND COALESCE(json_extract(${META}, '$.temporal'), 'current') = 'current'
@@ -126,6 +131,23 @@ function profileSources(db: Database, claimIds: readonly string[]): string[] {
   ).pluck().all(JSON.stringify(claimIds));
 }
 
+// SQLite lower() cannot enforce NFKC or Unicode case folding. Check all direct originals
+// of the already scoped inputs, not just those cited by the model in the final draft.
+function permittedInputs(db: Database, rows: ProfileClaim[], consent: ReturnType<typeof memoryConsentSnapshot>) {
+  if (!consent.revision || !rows.length) return rows;
+  const denied = new Set<string>();
+  const originals = db.prepare<[string], { id: string; text: string | null }>(`SELECT a.id,
+      CASE WHEN ${learnableAtomSql('u')} THEN u.content || char(10) || coalesce(u.subject_key,'')
+        || char(10) || u.anchors || char(10) || coalesce(u.enriched_text,'') END AS text
+    FROM atoms a JOIN links l ON l.src_id=a.id JOIN atoms u ON u.id=l.dst_id
+    WHERE ${ORIGINAL} AND a.id IN (SELECT value FROM json_each(?))`);
+  for (const { id, text } of originals.iterate(JSON.stringify(rows.map(row => row.id)))) {
+    if (text === null || consent.restricted(text)) denied.add(id);
+  }
+  return rows.filter(row => !denied.has(row.id)
+    && ![row.content, row.subject_key, row.anchors, row.enriched_text ?? ''].some(consent.restricted));
+}
+
 export function approveCoreBlockReview(db: Database, review: MemoryReview, caller: PrivacyViewer, now: number): boolean {
   const { key, content, claimIds, inputClaimIds } = review.payload;
   if (!blockKey(key) || !validDraftText(key, content)
@@ -133,14 +155,16 @@ export function approveCoreBlockReview(db: Database, review: MemoryReview, calle
     || !claimIds.every((id) => typeof id === 'string') || review.expectedRevision === null
     || !Array.isArray(inputClaimIds) || inputClaimIds.length > CLAIM_LIMIT
     || !inputClaimIds.every((id) => typeof id === 'string') || !claimIds.every((id) => inputClaimIds.includes(id))) return false;
+  const consent = memoryConsentSnapshot(db, review.scopeKey);
   if (!allowedKeys(db, review.scopeKey, review.personaId).includes(key) || !stableDraft(content)
-    || memoryConsentSnapshot(db, review.scopeKey).restricted(content)) return false;
+    || consent.restricted(content)) return false;
   // Revalidate the whole high-trust window, including uncited rows. Only durable inputs may be cited.
-  const eligible = db.prepare<unknown[], ProfileClaim>(`SELECT a.id, a.seq, a.content, a.meta, a.expires_at FROM atoms a WHERE ${HIGH_TRUST}
+  const eligible = db.prepare<unknown[], ProfileClaim>(`SELECT ${CLAIM_FIELDS} FROM atoms a WHERE ${HIGH_TRUST}
     AND a.scope_key = ? AND a.visibility = ? AND a.persona_id IS ?
     AND a.id IN (SELECT value FROM json_each(?))`,
   ).all(now, review.scopeKey, review.visibility, review.personaId, JSON.stringify(inputClaimIds));
-  if (eligible.length !== inputClaimIds.length || eligible.some(row => claimIds.includes(row.id) && !stable(row))) return false;
+  if (permittedInputs(db, eligible, consent).length !== inputClaimIds.length
+    || eligible.some(row => claimIds.includes(row.id) && !stable(row))) return false;
   const sources = profileSources(db, claimIds);
   if (sources.length !== review.evidence.length || !sources.every((id) => review.evidence.includes(id))
     || !readReviewSources(db, review, caller, claimIds)) return false;
@@ -196,8 +220,8 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
   const rejectedDrafts = db.prepare<unknown[], string>(`SELECT payload_json FROM memory_review_queue
     WHERE scope_key = ? AND persona_id IS ? AND visibility = ? AND kind = 'core_block_proposal'
       AND status = 'rejected' AND dedupe_key = ?`).pluck();
-  const currentInputs = db.prepare<unknown[], number>(`SELECT count(*) FROM atoms a WHERE ${HIGH_TRUST}
-    AND a.id IN (SELECT value FROM json_each(?))`).pluck();
+  const currentInputs = db.prepare<unknown[], ProfileClaim>(`SELECT ${CLAIM_FIELDS} FROM atoms a WHERE ${HIGH_TRUST}
+    AND a.id IN (SELECT value FROM json_each(?))`);
   function inPartition<T>(work: () => T): T | undefined {
     try { return db.transaction(work).immediate(); }
     catch (error) {
@@ -254,18 +278,19 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
         }
         if (cursor && at - cursor.updated_at < DAY_MS) return undefined;
         const eligible = db.prepare<unknown[], ProfileClaim>(
-          `SELECT a.id, a.seq, a.content, a.meta, a.expires_at FROM atoms a WHERE ${HIGH_TRUST}
+          `SELECT ${CLAIM_FIELDS} FROM atoms a WHERE ${HIGH_TRUST}
              AND a.scope_key = ? AND a.visibility = ? AND a.seq > ? AND ${filter.sql}
            ORDER BY a.seq ASC LIMIT ?`,
         ).all(at, scopeKey, visibility, cursor?.last_seq ?? 0, ...filter.params, CLAIM_LIMIT + MIN_NEW_CLAIMS);
         progress?.('scanned', eligible.length);
         if (eligible.length < MIN_NEW_CLAIMS) return undefined;
         // When a backlog crosses the cap, leave a full qualifying batch for the next round.
-        const claims = eligible.length <= CLAIM_LIMIT ? eligible : eligible.slice(0, eligible.length - MIN_NEW_CLAIMS);
+        const window = eligible.length <= CLAIM_LIMIT ? eligible : eligible.slice(0, eligible.length - MIN_NEW_CLAIMS);
         const consent = memoryConsentSnapshot(db, scopeKey);
-        const stableClaims = claims.filter(row => stable(row) && !consent.restricted(row.content));
+        const claims = permittedInputs(db, window, consent);
+        const stableClaims = claims.filter(stable);
         if (stableClaims.length === 0) {
-          recordAttempt.run(scopeKey, partitionId, claims.at(-1)!.seq, at);
+          recordAttempt.run(scopeKey, partitionId, window.at(-1)!.seq, at);
           return;
         }
         const current = blocks.list(scopeKey, personaId);
@@ -315,7 +340,8 @@ export function createProfileSynthesizer(options: ProfileOptions): () => Promise
         if (pendingReview.get(scopeKey, persona, visibility) || cursor?.updated_at !== at || cursor.last_seq !== lastSettled) return 0;
         if (readBatch.get(persona, visibility, scopeKey, partitionId)) return 0;
         // A draft can be influenced by any input it was shown, including uncited claims.
-        if (currentInputs.get(now(), JSON.stringify(inputClaimIds)) !== inputClaimIds.length) return 0;
+        const inputs = currentInputs.all(now(), JSON.stringify(inputClaimIds));
+        if (permittedInputs(db, inputs, consent).length !== inputClaimIds.length) return 0;
         const latest = blocks.list(scopeKey, personaId);
         if (latest.length !== current.length || latest.some((block, i) => block.key !== current[i]?.key || block.revision !== current[i]?.revision)) return 0;
         const reviewIds: string[] = [];

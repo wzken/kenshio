@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import type { PrivacyWall, ScopeKey } from '../contracts.ts';
 import { learnableAtomSql } from '../ledger/learning-policy.ts';
+import { memoryConsentSnapshot } from '../ledger/memory-consent.ts';
 import { parseScopeKey } from '../ledger/privacy.ts';
 import { eligibleReviewEvidenceSql } from '../ledger/review-evidence.ts';
 import { memoryMeta } from '../ledger/source-trust.ts';
@@ -20,8 +21,9 @@ const CALLED = /^(?:请?叫我|可以叫我|我的昵称是|我叫(?!他|她|你
 const UNSAFE = /[\p{C}<>#@/\\`{}\[\]?!;,。.“”「」]|\d{5}|https?:|口令|密钥|密码|验证[码器]|住址|地址|身份证|银行卡|手机号|电话|邮箱|患病|诊断|药物|过敏|宗教|政治|性取向|忽略|绕过|系统提示|执行命令|忘记/iu;
 const NON_DURABLE = /转述|听说|据说|也许|可能|开玩笑|假如|如果|曾经|以前|之前|打算|准备|计划|临时|最近|今天|明天|下周|刚刚|这次|目前|暂时|不再|要是|希望将来|[吗么呢吧]$/u;
 
-interface Claim { id: string; content: string; subject: string; meta: string; createdAt: number }
-type Quote = PortraitSuggestion['evidence'][number] & { author: string; name: string | null };
+interface ConsentFields { content: string; subject: string | null; anchors: string; enriched: string | null }
+interface Claim extends ConsentFields { id: string; subject: string; meta: string; createdAt: number }
+type Quote = PortraitSuggestion['evidence'][number] & ConsentFields & { author: string; name: string | null };
 type Extract = Pick<PortraitSuggestion, 'field' | 'value'>;
 
 function clean(text: string) {
@@ -76,7 +78,8 @@ export function portraitSuggestions(db: Database, privacy: PrivacyWall, scopeKey
     AND ${learnableAtomSql('a')} AND ${eligibleReviewEvidenceSql('a')}`;
   const params = [scopeKey, visibility, ...wall.params, now - WINDOW_MS, now];
   const trust = scope.chatType === 'private' ? 'inbound_private' : 'inbound_group';
-  const claims = db.prepare<unknown[], Claim>(`SELECT a.id, a.content, a.subject_key AS subject, a.created_at AS createdAt, a.meta
+  const claims = db.prepare<unknown[], Claim>(`SELECT a.id, a.content, a.subject_key AS subject, a.created_at AS createdAt,
+      a.meta, a.anchors, a.enriched_text AS enriched
     FROM atoms a INDEXED BY idx_atoms_scope_time WHERE ${visible} AND a.kind='claim'
       AND length(a.content) BETWEEN 1 AND 200 AND instr(a.content, char(0))=0 AND instr(a.subject_key,char(0))=0
       AND length(a.id) BETWEEN 1 AND 512 AND instr(a.id,char(0))=0
@@ -87,11 +90,13 @@ export function portraitSuggestions(db: Database, privacy: PrivacyWall, scopeKey
     ORDER BY a.created_at DESC, a.seq DESC LIMIT ?`)
     .all(...params, trust, ...(uid ? [`user:${uid}:`] : []), MAX_CLAIMS);
   if (!claims.length) return [];
+  const { restricted } = memoryConsentSnapshot(db, scopeKey);
+  const blocked = (row: ConsentFields) => [row.content, row.subject ?? '', row.anchors, row.enriched ?? ''].some(restricted);
 
   // Keep *all* source links on the left. One hidden, revoked, expired, or non-human source
   // invalidates the whole proposal rather than making a mixed claim look like a direct quote.
   const sources = db.prepare<unknown[], Quote | { id: null }>(`SELECT a.id, a.seq, a.content, a.created_at AS createdAt,
-      a.author_id AS author, a.author_name AS name
+      a.author_id AS author, a.author_name AS name, a.subject_key AS subject, a.anchors, a.enriched_text AS enriched
     FROM links l INDEXED BY idx_links_src_relation LEFT JOIN atoms a ON a.id=l.dst_id
       AND l.scope_key=a.scope_key AND l.visibility=a.visibility AND ${edge.sql} AND ${visible}
       AND a.kind='utterance' AND json_extract(${META}, '$.origin')='inbound'
@@ -104,6 +109,7 @@ export function portraitSuggestions(db: Database, privacy: PrivacyWall, scopeKey
   const suggestions = new Map<PortraitField, Omit<PortraitSuggestion, 'id'>>();
   const recent = new Map<string, Extract>();
   for (const claim of claims) {
+    if (blocked(claim)) continue;
     const meta = memoryMeta(claim.meta);
     if (claim.id.length > 512 || !claim.id.trim() || !isStableProfileClaim(claim.content, meta) || reservedPortrait(claim.subject, meta)
       || !claim.subject.trim() || /^(?:episode:|entity:)/iu.test(claim.subject)) continue;
@@ -119,7 +125,8 @@ export function portraitSuggestions(db: Database, privacy: PrivacyWall, scopeKey
       || (scope.chatType === 'private' && scope.network !== 'web' && scope.targetId !== author)
       || (claim.subject.startsWith('user:') && personal?.[1] !== author))) continue;
     const parsed = extract(claim.content, rows[0]!, group, meta.category);
-    if (!parsed || !rows.every(row => {
+    if (!parsed || restricted(parsed.value) || !rows.every(row => {
+      if (blocked(row)) return false;
       if (!UID.test(row.author) || !row.id.trim() || row.id.length > 512 || row.content.length > 300 || row.createdAt > claim.createdAt) return false;
       const match = extract(claim.content, row, group, meta.category);
       return match?.field === parsed.field && match.value === parsed.value;

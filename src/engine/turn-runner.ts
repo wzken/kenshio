@@ -39,7 +39,7 @@ import {
   replaceOutboundContent,
   replacementForBlockedOutbound,
 } from './outbound-safety.ts';
-import { matchCommandPrefix } from './wake-prefix.ts';
+import { matchChatWakePrefix, matchCommandPrefix } from './wake-prefix.ts';
 import { runReasonLoop } from './reason-loop.ts';
 import { createPersonaResolver, personaContextOf, turnPersonaContexts, turnToolCeilings } from './persona-resolve.ts';
 import { restrictPersonaTools } from './persona-tool-policy.ts';
@@ -48,7 +48,7 @@ import { recordFinish, traceImpulse } from './turn-trace.ts';
 import { impulseFromEvent, scopeKeyOf, sessionIdOfScope, viewerOf, visibilityOfChat } from './scope.ts';
 import { estimateTextTokens } from './token-estimate.ts';
 import { beginQualitySample, finishQualitySample, type QualityTicket } from '../ledger/quality.ts';
-import { isDialogControl, runMemoryDialog } from './memory-dialog.ts';
+import { isDialogControl, isIndirectDialogCandidate, runMemoryDialog } from './memory-dialog.ts';
 import { personalMemoryOwner } from './personal-memory-owner.ts';
 import type { InboundEnricher } from '../runtime/media-ingest.ts';
 import { createDeadline, raceWithSignal } from './timeout.ts';
@@ -109,6 +109,8 @@ export interface TurnBatchEntry {
   impulse: UnifiedImpulse;
   event: UnifiedMessageEvent;
   platformScopeKey: ScopeKey;
+  /** A configuration reload while queued must never turn a code into chat. */
+  controlText?: string;
   inbound?: InboundMessage;
   outcome?: TurnJobResult['outcome'];
 }
@@ -128,6 +130,14 @@ interface EmptyMentionWait {
 
 function requiresChatWakePrefix(chatType: 'private' | 'group', wake: WakeGateConfig): boolean {
   return chatType === 'private' ? wake.privateWakePrefixRequired === true : Boolean(wake.chatWakePrefix?.trim());
+}
+
+/** Match only transport addressing understood by the wake gate, never hook-added text. */
+function dialogControlText(impulse: UnifiedImpulse, wake: WakeGateConfig, botUid?: string): string | undefined {
+  const text = wakeTextOf(impulse, botUid ?? wake.botUid).trim();
+  const match = matchChatWakePrefix(text, wake.wakePrefixes, wake.chatWakePrefix);
+  if (match.matched && isDialogControl({ ...impulse, text: match.strippedText })) return match.strippedText;
+  if (isDialogControl({ ...impulse, text })) return text;
 }
 
 function canSteer(event: UnifiedMessageEvent, inbound: InboundMessage | undefined, wake: WakeGateConfig): boolean {
@@ -555,7 +565,18 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     // Decide from the original transport text. A context hook must not turn a
     // normal request into a confirmation or merge a code into a different turn.
     const originalText = impulse.text;
-    const control = isDialogControl(impulse) || isDialogControl({ ...impulse, text: wakeTextOf(impulse, wakeConfig.botUid) });
+    const controlText = dialogControlText(impulse, wakeConfig, event.botUid);
+    const control = controlText !== undefined || leadEntry.controlText !== undefined;
+    const indirect = controlText !== undefined && isIndirectDialogCandidate(controlText);
+    // Keep the same event identity for /stop and adapter acknowledgements, but
+    // don't hand raw control text or transport payloads to passive subscribers.
+    const lifecycleEvent: UnifiedMessageEvent = control && !indirect ? {
+      platform: event.platform, chatType: event.chatType, sessionId: event.sessionId, scopeKey,
+      groupId: event.groupId, threadId: event.threadId, messageId: event.messageId,
+      senderId: event.senderId, senderName: event.senderName, botUid: event.botUid,
+      isAtBot: event.isAtBot, isReplyToBot: event.isReplyToBot, synthetic: event.synthetic,
+      humanInput: event.humanInput, skipMemory: true, text: '', reply: event.reply,
+    } : event;
     let privateControl = control;
     try {
       db.prepare(
@@ -661,7 +682,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       turnStarted = false;
       try {
         ctx.emit('turn/completed', {
-          event,
+          event: lifecycleEvent,
           scopeKey,
           outcome: result === 'committed' ? 'committed' : result === 'failed' ? 'failed' : 'blocked',
           ...(committedContent !== undefined ? { content: committedContent } : {}),
@@ -710,6 +731,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             log.warn('刷新成员别名失败（忽略）', err);
           }
         }
+        // Consent controls are not positive replies or passive observation events.
+        if (control) continue;
         try {
           ctx.emit(turnInputObserved, {
             kind: item.kind, scopeKey: platformScopeKey, receivedAt: item.receivedAt,
@@ -718,7 +741,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         } catch (err) {
           log.warn('回合输入监听器失败（忽略）', err);
         }
-        if (!control) await dispatchParallel('bot/message-observe', entry.event, signal);
+        await dispatchParallel('bot/message-observe', entry.event, signal);
       }
 
       // ---- Node 2: wake_or_pulse_gate ----
@@ -728,7 +751,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       const platformImpulse: UnifiedImpulse = { ...impulse, scopeKey: platformScopeKey };
       let wake = evaluateWakeGate({
         impulse: scheduled ? { ...platformImpulse, kind: 'scheduled' } : platformImpulse,
-        config: wakeConfig,
+        // Explicit personal controls work without a chat prefix. An ambiguous
+        // time reply may fall through to chat, so it must still wake normally.
+        config: controlText !== undefined && !indirect && impulse.chatType === 'private'
+          ? { ...wakeConfig, privateWakePrefixRequired: false } : wakeConfig,
         state: wakeStateOf(platformScopeKey),
       });
       const rawText = impulse.text;
@@ -814,13 +840,17 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       }
       gates.push({ node: 'wake_or_pulse_gate', allowed: wake.route === 'chat', reason: wake.reason });
       if (wake.route === 'ignore' || wake.route === 'wait') {
-        inboundSuppressed = wake.reason === 'empty_chat_wake_prefix' || wake.reason === 'chat_wake_prefix_required';
+        inboundSuppressed ||= wake.reason === 'empty_chat_wake_prefix' || wake.reason === 'chat_wake_prefix_required';
         enterNode('halt');
         finish(trace(), 'blocked', wake.reason);
         return;
       }
       if (wake.route === 'observe') {
         enterNode('observe_branch');
+        if (control) {
+          finish(trace(), 'observed', wake.reason);
+          return;
+        }
         persistInbound();
         for (const entry of entries) {
           if (abortTurn()) return;
@@ -907,7 +937,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       // 先宣告回合开始，保留富化和引用展开期间的 /stop 归属检查。
       turnStarted = true;
       try {
-        ctx.emit('turn/started', { event, scopeKey, platformScopeKey });
+        ctx.emit('turn/started', { event: lifecycleEvent, scopeKey, platformScopeKey });
       } catch (err) {
         log.warn('turn/started 监听器失败（忽略）', err);
       }
@@ -1017,11 +1047,13 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       if (control || isDialogControl(impulse)) {
         privateControl = true;
         inboundSuppressed = true;
-        const direct = entries.length === 1 && control && !scheduled && event.chatType === 'private'
-          && platformScopeKey === scopeKey && !leadEntry.inbound?.media.length && originalText === impulse.text
-          && originalText === event.text && originalText === leadEntry.event.text;
-        const answer = direct ? await runMemoryDialog({ db, cognitive, event, impulse, personaContext, signal,
-          now: now(), timezone: options.timezone?.(), llm: options.llm }) : '请本人在私聊中单独发送记忆请求，不要引用或转发。';
+        const direct = entries.length === 1 && !scheduled && event.chatType === 'private' && platformScopeKey === scopeKey
+          && controlText !== undefined && controlText === leadEntry.controlText && controlText === impulse.text
+          && controlText === event.text && originalText === leadEntry.event.text.trim() && platformEvent.text === governanceText;
+        const answer = direct && !leadEntry.inbound?.media.length
+          ? await runMemoryDialog({ db, cognitive, event, impulse, personaContext, signal, now: now(),
+            timezone: options.timezone, llm: options.llm, model: req.decision.model, botId: event.platform })
+          : direct && indirect ? undefined : '请本人在私聊中单独发送记忆请求，不要引用或转发。';
         if (abortTurn()) return;
         if (answer !== undefined) {
           enterNode('slash_bypass_or_reason_loop');
@@ -1275,6 +1307,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       impulse: job.impulse,
       event,
       platformScopeKey: scopeKeyOf(event),
+      controlText: dialogControlText(job.impulse, wakeConfigFor(currentConfig()), event.botUid),
       ...(inbound ? { inbound } : {}),
     };
     pending.set(job.id, entry);
@@ -1294,7 +1327,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         const turnConfig = currentConfig();
         const wake = wakeConfigFor(turnConfig);
         // Prefixes and references must be interpreted against their own message.
-        if (entries.some(({ event: itemEvent, impulse: item }) => isDialogControl(item) || itemEvent.replyToId
+        if (entries.some(({ event: itemEvent, impulse: item, controlText }) => controlText !== undefined
+          || dialogControlText(item, wake, itemEvent.botUid) !== undefined || itemEvent.replyToId
           || itemEvent.forwardIds?.length || requiresChatWakePrefix(item.chatType, wake)
           || matchCommandPrefix(wakeTextOf(item, wake.botUid), wake.wakePrefixes))) {
           for (const [index, item] of mergedJobs.entries()) {
@@ -1328,7 +1362,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         ? activeKey.slice(prefix.length)
         : undefined;
       const wake = wakeConfigFor(currentConfig());
-      if (targetActorUid && !isDialogControl(job.impulse) && canSteer(event, inbound, wake)) {
+      if (targetActorUid && dialogControlText(job.impulse, wake, event.botUid) === undefined && canSteer(event, inbound, wake)) {
         let nextRun: Promise<TurnJobResult> | undefined;
         const followup = (): Promise<TurnJobResult> => (nextRun ??= enqueueJob(job, event, inbound));
         const startedAt = now();
@@ -1349,7 +1383,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
             const canInject = () => {
               if (activeSignal?.aborted || (!sameSender && !isAdmin(event))) return false;
               const liveWake = wakeConfigFor(currentConfig());
-              if (requiresChatWakePrefix(event.chatType, liveWake) || matchCommandPrefix(event.text, liveWake.wakePrefixes)) return false;
+              if (dialogControlText(impulse, liveWake, event.botUid) !== undefined
+                || requiresChatWakePrefix(event.chatType, liveWake) || matchCommandPrefix(event.text, liveWake.wakePrefixes)) return false;
               if (!scanSafety(impulse).allowed) return false;
               return evaluateGovernanceGate({
                 impulse: { ...impulse, scopeKey: platformScopeKey },

@@ -1,5 +1,9 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
-import type { PipelineRequest } from '../../src/contracts.ts';
+import type { ActorScheduler, PipelineRequest } from '../../src/contracts.ts';
+import type { ControlledSteerScheduler } from '../../src/engine/actor.ts';
+import { turnInputObserved } from '../../src/engine/contracts.ts';
+import { createProactiveFeedback, createProactiveInputObserver } from '../../src/engine/proactive/feedback.ts';
+import { createProactiveConfigStore } from '../../src/ledger/proactive-config.ts';
 import { isDialogControl } from '../../src/engine/memory-dialog.ts';
 import { impulseFromEvent, viewerOf } from '../../src/engine/scope.ts';
 import { compileTurnMemory } from '../../src/engine/turn-memory.ts';
@@ -9,7 +13,7 @@ import { changeQualityPolicy, qualityConsent } from '../../src/ledger/quality.ts
 import { readMemoryEvidence } from '../../src/ledger/evidence.ts';
 import { createCognitiveApi } from '../../src/studio/cognitive-api.ts';
 import type { QualityReport } from '../../src/shared/memory-quality.ts';
-import { createLiveHarness, privateEvent, type LiveHarnessOptions } from './live-harness.ts';
+import { createLiveHarness, groupEvent, privateEvent, type LiveHarnessOptions } from './live-harness.ts';
 
 const key = 'qq:private:u1';
 const question = '我喜欢哪种手冲咖啡？';
@@ -35,6 +39,107 @@ async function setup(opts: LiveHarnessOptions = {}) {
   const post = async (input: Record<string, unknown>) => api.handle({ method: 'POST', path, body: { scopeKey: key, confirm: true, ...input } });
   return { ...h, speak, confirm, api, report, post };
 }
+
+it('does not record group codes on ignore, wait, observe or normal delivery, including passive listeners', async () => {
+  const { ctx, db, send, llm } = await setup({ runnerConfig: { ignoreAtAll: true, cooldownMs: 60_000 } });
+  const input = vi.fn();
+  const passive = vi.fn();
+  const lifecycle = vi.fn();
+  ctx.on(turnInputObserved, input);
+  ctx.on('turn/observed', passive);
+  ctx.on('bot/message-observe', passive);
+  ctx.on('turn/started', lifecycle);
+  ctx.on('turn/completed', lifecycle);
+  await send(groupEvent({ text: '@Bot 确认关心 731562', mentionsAll: true }));
+  await send(groupEvent({ text: '确认记忆 DEADBEEF', isAtBot: false }));
+  await send(groupEvent({ text: '@Bot /确认记忆 DEADBEEF', raw: { text: 'DEADBEEF' } }));
+  await send(groupEvent({ text: '确认恢复关心731562' }));
+  const traces = db.prepare('SELECT outcome,error,impulse_json FROM turn_traces ORDER BY rowid').all();
+  expect(traces).toMatchObject([{ error: 'mention_all_ignored' }, { outcome: 'observed' }, { outcome: 'committed' }, { error: 'cooldown' }]);
+  expect(input).not.toHaveBeenCalled();
+  expect(passive).not.toHaveBeenCalled();
+  expect(lifecycle).toHaveBeenCalledTimes(2);
+  expect(JSON.stringify([traces, lifecycle.mock.calls])).not.toMatch(/DEADBEEF|731562/);
+  expect(db.prepare('SELECT COUNT(*) FROM atoms').pluck().get()).toBe(0);
+  expect(db.prepare('SELECT COUNT(*) FROM fts_atoms').pluck().get()).toBe(0);
+  expect(llm.calls).toHaveLength(0);
+});
+
+it('honors both bare and prefixed private controls without opening ordinary chat or allowing guard rewrites', async () => {
+  const { ctx, confirm, speak, send, db, llm } = await setup({ runnerConfig: {
+    privateWakePrefixRequired: true, wakePrefixes: ['!'], chatWakePrefix: 'chat',
+  } });
+  await send(privateEvent({ text: '普通问候' }));
+  await send(privateEvent({ text: '好的，晚上七点吧' }));
+  expect(await confirm('!chat 记住，我喜欢红茶。')).toContain('已记住');
+  expect(await speak('你还记得我什么？')).toContain('红茶');
+  const proposal = await speak('明天晚上七点关心我的面试');
+  const code = proposal.match(/确认关心 \d{6}/)![0];
+  const remove = ctx.pipeline.registerGuard('rewrite', async event => { event.text = '另一个请求'; });
+  expect(await speak(`!chat ${code}`)).toContain('单独发送');
+  expect(db.prepare('SELECT COUNT(*) FROM companion_consents').pluck().get()).toBe(0);
+  remove();
+  expect(await speak(`!chat ${code}`)).toContain('一次性授权');
+  expect(await speak('最近不要主动找我')).toContain('已暂停');
+  expect(llm.calls).toHaveLength(0);
+  await speak('!chat 普通问候');
+  expect(llm.calls).toHaveLength(1);
+  expect(JSON.stringify(llm.calls)).not.toContain(code);
+});
+
+it('isolates addressed codes during debounce and while an actor is generating', async () => {
+  const { ctx, send, llm, db } = await setup({ actorDebounceMs: 30 });
+  const actor = ctx.actor as ActorScheduler & ControlledSteerScheduler;
+  const steer = vi.spyOn(actor, 'steer');
+  await Promise.all([send(groupEvent({ text: '今天怎么样' })), send(groupEvent({ text: '@Bot 确认记忆 DEADBEEF' }))]);
+  expect(llm.calls).toHaveLength(1);
+  const chat = llm.service.chat;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let started!: () => void;
+  const ready = new Promise<void>(resolve => { started = resolve; });
+  vi.spyOn(llm.service, 'chat').mockImplementationOnce(async req => { started(); await gate; return chat(req); });
+  const running = send(groupEvent({ text: '下一条消息' }));
+  await ready;
+  const queued = ctx.ingress.submit(groupEvent({ botUid: '867', text: '@867 确认关心 731562' }));
+  try {
+    await expect.poll(() => steer.mock.calls.length > 0 || actor.pending('qq:group:100') > 0).toBe(true);
+  } finally { release(); }
+  await Promise.all([running, queued]);
+  expect(steer).not.toHaveBeenCalled();
+  expect(llm.calls).toHaveLength(2);
+  expect(JSON.stringify([llm.calls, db.prepare('SELECT content FROM atoms').all(),
+    db.prepare('SELECT impulse_json FROM turn_traces').all()])).not.toMatch(/DEADBEEF|731562/);
+});
+
+it('never treats opt-outs as positive feedback or reads a broken system clock for untimed controls', async () => {
+  const timezone = vi.fn(() => { throw new Error('system settings unavailable'); });
+  const { ctx, db, speak, confirm, llm } = await setup({ timezone });
+  expect(changeQualityPolicy(db, key, 0, 'arm')).toBe(true);
+  expect(await confirm('开启质量评测')).toContain('已同意');
+  const feedback = createProactiveFeedback({ db });
+  const config = createProactiveConfigStore(db);
+  ctx.on(turnInputObserved, createProactiveInputObserver(db, config, feedback));
+  feedback.recordDelivery({ scopeKey: key, impulseId: 'example', actionTier: 'text' });
+  expect(await speak('以后不要记我的工作情况')).toContain('已限制');
+  expect(await speak('关闭质量评测')).toContain('撤回');
+  expect(await speak('最近不要主动找我')).toContain('已暂停');
+  expect(timezone).not.toHaveBeenCalled();
+  expect(db.prepare('SELECT status,value_multiplier FROM proactive_feedback').get()).toEqual({ status: 'sent', value_multiplier: 1 });
+  expect(llm.calls).toHaveLength(0);
+  await speak('谢谢你的来信');
+  expect(db.prepare('SELECT status FROM proactive_feedback').pluck().get()).toBe('replied');
+});
+
+it('routes optional recognition to the selected bot and model, while an indirect message with a file is chat', async () => {
+  const { ctx, send, speak, llm } = await setup();
+  ctx.pipeline.registerTurnRule({ id: 'model-choice', resolve: () => ({ model: { uid: 'demo/owner' } }) });
+  await speak('允许模型识别关心：我明天要参加面试');
+  expect(llm.calls[0]).toMatchObject({ botId: 'onebot', callerId: 'companion-classify', model: { uid: 'demo/owner' }, tools: [] });
+  await send(privateEvent({ text: '好的，晚上七点吧', files: [{ name: 'note.txt', data: Buffer.from('demo'), mime: 'text/plain' }] }));
+  expect(llm.calls).toHaveLength(2);
+  expect(JSON.stringify(llm.calls[1]?.messages)).toContain('晚上七点');
+});
 
 it('keeps personal confirmations separate from generation, memory search and replay, then recalls only the confirmed fact', async () => {
   const { speak, ctx, db, llm } = await setup();

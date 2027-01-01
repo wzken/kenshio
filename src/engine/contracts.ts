@@ -134,7 +134,7 @@ export interface UnifiedImpulse {
   meta?: Record<string, unknown>;
 }
 
-/** Internal notification for each normalized input before the wake gate. */
+/** Ordinary normalized inputs before the wake gate. Excludes memory dialog candidates. */
 export const turnInputObserved = Symbol('turn/input-observed');
 /** Synchronous, local, post-selection contributions to the dynamic prompt only. */
 export const turnContextHint = Symbol('turn/context-hint');

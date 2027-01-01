@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Database, Statement } from 'better-sqlite3';
 import type { PrivacyClause, PrivacyWall, ScopeKey } from '../contracts.ts';
 import { learnableAtomSql } from './learning-policy.ts';
-import { memoryConsentSql } from './memory-consent.ts';
+import { memoryConsentSnapshot, memoryConsentSql } from './memory-consent.ts';
 import { createPrivacyWall, parseScopeKey } from './privacy.ts';
 import { eligibleReviewEvidenceSql } from './review-evidence.ts';
 import { explicitState, connectionTopic, recoveredState, resolvedActivity, withdrewCare } from './semantic-memory.ts';
@@ -284,6 +284,13 @@ export function connectionStop(db: Database, privacy: PrivacyWall, scopeKey: Sco
   }
 }
 
+// SQLite's lower() prefilter cannot normalize full-width text or see the translated label.
+// Veto each source before merging hints so a restriction doesn't hide unrelated activities.
+function permittedLabel(source: ConnectionSource, state: boolean, restricted: (text: string) => boolean) {
+  const label = state ? explicitState(source.content) : connectionTopic(source.content);
+  if (label && !restricted(`${source.content} ${label}`)) return label;
+}
+
 export function connectionFollowups(db: Database, scopeKey: ScopeKey, now: number): ConnectionFollowup[] {
   if (connectionScope(scopeKey)?.chatType !== 'private' || !validTime(now)) return [];
   const items = readConnectionBook(db, scopeKey).items.filter(i => i.care?.status === 'scheduled'
@@ -292,11 +299,12 @@ export function connectionFollowups(db: Database, scopeKey: ScopeKey, now: numbe
   const privacy = createPrivacyWall(db);
   const clause = appointmentClause(privacy, scopeKey, now);
   const sources = connectionSources(db, clause, items.map(i => i.sourceId));
+  const { restricted } = memoryConsentSnapshot(db, scopeKey);
   return items.flatMap(({ sourceId, care, savedAt }) => {
     const source = sources.get(sourceId);
     if (!source || source.at > savedAt || source.truncated || !care || consumed(db, scopeKey, sourceId)
       || connectionStop(db, privacy, scopeKey, now, source, false)) return [];
-    const content = connectionTopic(source.content);
+    const content = permittedLabel(source, false, restricted);
     return content ? [{ id: care.id, sourceId, content, dueAt: care.dueAt, expiresAt: care.expiresAt }] : [];
   }).sort((a, b) => a.dueAt - b.dueAt);
 }
@@ -320,11 +328,12 @@ export function connectionContext(db: Database, scopeKey: ScopeKey, now: number)
   if (!items.length) return '';
   const privacy = createPrivacyWall(db);
   const sources = connectionSources(db, connectionClause(privacy, scopeKey, now), items.map(i => i.sourceId));
+  const { restricted } = memoryConsentSnapshot(db, scopeKey);
   const details: string[] = [];
   for (const entry of items) {
     const source = sources.get(entry.sourceId);
     if (!source || source.at > entry.savedAt || source.truncated || connectionStop(db, privacy, scopeKey, now, source, !!entry.until)) continue;
-    const label = entry.until ? explicitState(source.content) : connectionTopic(source.content);
+    const label = permittedLabel(source, !!entry.until, restricted);
     if (label) details.push(`${new Date(source.at).toISOString()} ${entry.until ? '短期自述' : '提过的活动，结果未确认'}：${label}`);
     if (details.length >= 3) break;
   }

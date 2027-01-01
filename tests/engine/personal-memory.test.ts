@@ -1,6 +1,6 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { PersonaContext, UnifiedMessageEvent } from '../../src/contracts.ts';
-import { clearPersonalRequests, handlePersonalMemory, isPersonalMemoryRequest, type PersonalMemoryInput } from '../../src/engine/personal-memory.ts';
+import { clearPersonalRequests, handlePersonalMemory, isPersonalMemoryRequest, personalAddressHint, type PersonalMemoryInput } from '../../src/engine/personal-memory.ts';
 import { personalMemoryOwner } from '../../src/engine/personal-memory-owner.ts';
 import { personalMemoryIntent } from '../../src/engine/personal-memory-intent.ts';
 import { impulseFromEvent } from '../../src/engine/scope.ts';
@@ -102,6 +102,49 @@ describe('Participant-controlled memory', () => {
     expect(db.prepare("SELECT COUNT(*) FROM links WHERE relation='SUPERSEDES'").pluck().get()).toBe(2);
     expect(db.prepare('SELECT COUNT(*) FROM memory_hidden_sources').pluck().get()).toBe(2);
     expect(searchAtomsFts(db, '咖啡')).toHaveLength(0);
+  });
+
+  it('releases the nickname slot after a correction to a preference without losing its evidence or allowing two names', async () => {
+    const { db, cognitive, ask, accept, input } = setup();
+    const hint = () => personalAddressHint(input('你好'));
+    const claims = () => cognitive.recentAtoms(scopeKey, { kinds: ['claim'] });
+    await accept('记住，以后叫我小林');
+    const original = claims()[0]!;
+    expect(hint()).toContain('小林');
+    expect(await accept(`把 #${original.seq} 改为 我喜欢红茶`)).toContain('已更正');
+    const tea = claims()[0]!;
+    expect(tea.subjectKey).not.toBe(original.subjectKey);
+    expect(cognitive.getAtom(original.id)?.isActive).toBe(false);
+    expect(db.prepare("SELECT 1 FROM links WHERE relation='SUPERSEDES' AND dst_id=?").get(original.id)).toBeDefined();
+    expect(db.prepare('SELECT COUNT(*) FROM memory_hidden_sources').pluck().get()).toBe(1);
+    expect(searchAtomsFts(db, '小林')).toHaveLength(0);
+    expect(hint()).toBeUndefined();
+    expect(await accept('记住，以后叫我小明')).toContain('已记住');
+    const current = claims()[0]!;
+    expect(hint()).toContain('小明');
+    expect(await ask('记住，以后叫我小舟')).toContain(`已有称呼记录。请用“把 #${current.seq}`);
+    expect(await ask(`把 #${tea.seq} 改为 叫我小舟`)).toContain('已有称呼记录');
+    expect(await accept(`忘记 #${current.seq}`)).toContain('已归档');
+    expect(hint()).toBeUndefined();
+    expect(await ask(`为什么知道 #${tea.seq}`)).toContain('我喜欢红茶');
+    expect(await accept(`把 #${tea.seq} 改为 叫我小舟`)).toContain('已更正');
+    expect(hint()).toContain('小舟');
+    expect(claims()).toHaveLength(1);
+  });
+
+  it('rolls back the old nickname and evidence if a cross-kind correction cannot be saved', async () => {
+    const { cognitive, ask, accept, count, input } = setup();
+    await accept('记住，以后叫我小林');
+    const name = cognitive.recentAtoms(scopeKey, { kinds: ['claim'] })[0]!;
+    const before = count();
+    const code = confirm(await ask(`把 #${name.seq} 改为 我喜欢红茶`));
+    const failure = vi.spyOn(cognitive, 'appendClaim').mockImplementationOnce(() => { throw new Error('write failed'); });
+    try {
+      expect(await ask(code)).toContain('无法核实');
+      expect(count()).toBe(before);
+      expect(personalAddressHint(input('你好'))).toContain('小林');
+      expect(await ask(`为什么知道 #${name.seq}`)).toContain('叫我小林');
+    } finally { failure.mockRestore(); }
   });
 
   it('never exposes mixed evidence, group records, independent personas, admin claims or quarantined statements', async () => {

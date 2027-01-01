@@ -154,6 +154,7 @@ export function createProactiveDelivery({ options, privacy, personas, planner, n
     if (preferences?.proactive === 'off') return 'persona_disabled';
     if (input.plan.meme && preferences?.memeTags && !preferences.memeTags.some(tag => input.plan.meme?.moodTags.includes(tag))) return 'persona_meme_disabled';
     const at = Math.max(input.at, now());
+    if (!planner.followupsPermitted(input.scopeKey, at, input.personaContext, input.directives, 'sending')) return 'source_unavailable';
     if (!input.directives.length && chatTypeOf(input.scopeKey) === 'private') {
       const settings = readCare(db, input.scopeKey);
       if (settings.managed !== Boolean(input.care)) return 'care_mode_changed';
@@ -312,7 +313,8 @@ export function createProactiveDelivery({ options, privacy, personas, planner, n
       motive: input.motive,
       plan: input.plan,
       impulse: input.impulse,
-      report: planner.permission(input.scopeKey) === input.consentRevision ? input.report : { ...input.report, signalHint: '' },
+      report: planner.permission(input.scopeKey) === input.consentRevision && (!input.directives.length || result.ok)
+        ? input.report : { ...input.report, signalHint: '' },
       startedAt,
       finishedAt,
       result,

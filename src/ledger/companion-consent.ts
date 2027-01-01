@@ -13,6 +13,22 @@ export function companionPaused(db: Database, scopeKey: ScopeKey): boolean {
   catch { return true; }
 }
 
+/** Pause applies to contact at this address, irrespective of the active persona. Repeat
+ * before clearing the pause in the resume transaction to catch work added while paused,
+ * including when no scheduler was running. Never change a source atom or an outbox receipt. */
+export function cancelCompanionFollowups(db: Database, scopeKey: ScopeKey, now: number): void {
+  const scope = parseScopeKey(scopeKey);
+  if (scope?.chatType !== 'private' || scope.network === 'persona' || !Number.isSafeInteger(now) || now < 0) {
+    throw new Error('Invalid companion pause');
+  }
+  db.prepare(`UPDATE atoms SET directive_json = json_set(json_remove(directive_json,'$.sendingAt'),
+      '$.status','cancelled','$.cancelledAt',?,'$.cancelReason','companion_paused')
+    WHERE scope_key=? AND kind='directive' AND EXISTS (SELECT 1 FROM companion_pauses WHERE scope_key=?)
+      AND CASE WHEN json_valid(directive_json) THEN json_extract(directive_json,'$.kind')='followup'
+        AND COALESCE(json_extract(directive_json,'$.status'),'pending') IN ('pending','sending') END`)
+    .run(now, scopeKey, scopeKey);
+}
+
 /** A grant alone never authorizes delivery. The caller must also recheck the live book,
  * eligibility, subsequent withdrawals, delivery state and every existing proactive gate. */
 export function hasCompanionConsent(db: Database, scopeKey: ScopeKey, sourceId: string, id: string, dueAt: number, now: number): boolean {

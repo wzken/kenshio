@@ -1,6 +1,6 @@
 import { openLoopKey, openLoopIsDue } from '../../ledger/open-loops.ts';
 import { readCare } from '../../ledger/care.ts';
-import { companionPaused } from '../../ledger/companion-consent.ts';
+import { cancelCompanionFollowups, companionPaused } from '../../ledger/companion-consent.ts';
 import { careKey, invalidCareTimezone, type CareInspector } from './care.ts';
 import { ProactiveTimezoneError, validProactiveTimezone } from './validation.ts';
 import { randomUUID } from 'node:crypto';
@@ -144,7 +144,7 @@ interface DirectiveRow {
   directive_json: string;
 }
 
-type DirectiveStatus = 'pending' | 'sending' | 'acked' | 'failed';
+type DirectiveStatus = 'pending' | 'sending' | 'acked' | 'failed' | 'cancelled';
 
 interface DirectiveState {
   kind?: string;
@@ -157,7 +157,6 @@ interface DirectiveState {
   sendingAt?: number;
   lastError?: string;
   lastDeferReason?: string;
-  sourceAtomId?: string;
   openLoopId?: string;
   deliveryKey?: string;
 }
@@ -254,6 +253,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   function reschedule(records: readonly FollowupDirectiveRecord[], at: number, error?: string): void {
     for (const record of records) {
       writeState(record.atomId, (state) => {
+        if (state.status !== 'sending') return; // A late failure cannot revive a cancelled reminder.
         const attempts = Number(state.attempts ?? record.attempts) + 1;
         state.attempts = attempts;
         delete state.sendingAt;
@@ -309,7 +309,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
   }
 
   const planner = createProactivePlanner(options, privacy, personas);
-  const { careProbe, contextFor, feedbackStats, judgeGate, actionFor, signalsFor, permission, sourcePermitted } = planner;
+  const { careProbe, contextFor, feedbackStats, judgeGate, actionFor, signalsFor, permission, followupsPermitted } = planner;
   const executeAndTrace = createProactiveDelivery({ options, privacy, personas, planner, now, samePersona, scopeConfig });
 
   async function nativeScopes(): Promise<ScopeKey[]> {
@@ -463,6 +463,11 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         const scopeKey = items[0]!.row.scope_key;
         const openLoopId = items[0]?.state.openLoopId;
         due += items.length;
+        if (companionPaused(db, scopeKey)) {
+          try { cancelCompanionFollowups(db, scopeKey, at); }
+          catch { /* An unreadable pause must block this chat, not other scopes. Resume must retry cancellation. */ }
+          continue;
+        }
         const personaContext = activePersona(scopeKey);
         const brainId = personaContext.memoryMode === 'persona' ? personaContext.personaId : null;
         const allRecords: FollowupDirectiveRecord[] = items.map(({ row, state }) => ({
@@ -479,19 +484,10 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         defer(inactive, at, 'persona_inactive');
         deferred += inactive.length;
         if (records.length === 0) continue;
-        if (companionPaused(db, scopeKey)) {
-          defer(records, at, 'companion_paused');
-          deferred += records.length;
-          continue;
-        }
         const consentRevision = permission(scopeKey, records.map(record => record.reason));
-        const denied = consentRevision && items.some(({ row, state }) => {
-          if (row.persona_id !== brainId) return false;
-          const sourceId = state.openLoopId ?? state.sourceAtomId;
-          return !!sourceId && !sourcePermitted(scopeKey, at, personaContext, sourceId);
-        });
-        if (consentRevision === undefined || denied) {
-          defer(records, at, 'topic_restricted');
+        const stillPending = () => followupsPermitted(scopeKey, Math.max(at, now()), personaContext, records, 'pending');
+        if (consentRevision === undefined || !stillPending()) {
+          defer(records, at, consentRevision === undefined ? 'topic_restricted' : 'source_unavailable');
           deferred += records.length;
           continue;
         }
@@ -499,15 +495,6 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
           defer(records, at, 'persona_disabled');
           deferred += records.length;
           continue;
-        }
-        if (openLoopId) {
-          const visible = privacy.clause(viewerOf(scopeKey, at), 'a', { personaContext });
-          if (!db.prepare(`SELECT 1 FROM atoms a WHERE a.id = ? AND a.scope_key = ? AND a.visibility = ? AND ${visible.sql}`)
-              .get(openLoopId, scopeKey, records[0]!.visibility, ...visible.params)) {
-            defer(records, at, 'source_unavailable');
-            deferred += records.length;
-            continue;
-          }
         }
         const config = scopeConfig(scopeKey);
         if (!config) {
@@ -532,7 +519,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
         const stats = feedbackStats(scopeKey, at);
         const report = withFollowupSignal(await signalsFor(scopeKey, config, at, personaContext), config, records);
         planningSignal?.throwIfAborted();
-        if (permission(scopeKey) !== consentRevision) {
+        if (permission(scopeKey) !== consentRevision || !stillPending()) {
           defer(records, at, 'consent_changed');
           deferred += records.length;
           continue;

@@ -18,6 +18,7 @@ const locked = '当前未开启长期学习，没有新增或修改记忆。你�
 const unavailable = '无法核实这次操作，没有确认变更。请稍后重试或请管理员检查记忆状态。';
 const stale = '确认已失效，或记录、授权发生了变化。请重新提出请求。';
 const lifetime = 5 * 60_000;
+const addressKey = (uid: string) => `user:${uid}:personal.addressing`;
 type Proof = { id: string; content: string; seq: number; meta: string };
 type Fact = Proof & { subject: string; sources: Proof[] };
 type Action = { kind: 'save' | 'correct'; content: string; quote: string; at: number; previous?: Fact }
@@ -84,7 +85,7 @@ function personalFacts(input: PersonalMemoryInput, uid: string, target: string, 
       AND (substr(a.subject_key,1,length(?))=? OR (a.subject_key NOT LIKE 'user:%' AND a.subject_key NOT LIKE 'persona:%'))
       AND length(a.content) BETWEEN 1 AND 800 AND ${eligibleReviewEvidenceSql('a')}
       ${includeRestricted ? '' : `AND ${memoryConsentSql('a')}`} ${selector} ORDER BY a.seq DESC LIMIT 64`)
-    .all(scopeKey, ...claims.params, now, prefix, prefix, ...(addressOnly ? [`${prefix}personal.addressing`] : exact ? [exact[1]] : target ? search : []));
+    .all(scopeKey, ...claims.params, now, prefix, prefix, ...(addressOnly ? [addressKey(uid)] : exact ? [exact[1]] : target ? search : []));
   const evidence = db.prepare<unknown[], Proof & { author: string; linked: string }>(`SELECT l.dst_id AS linked,u.id,u.seq,u.content,u.author_id AS author,u.meta
     FROM links l LEFT JOIN atoms u ON u.id=l.dst_id AND u.scope_key=l.scope_key AND u.visibility=l.visibility
       AND u.persona_id IS NULL AND u.kind='utterance' AND u.is_active=1 AND u.created_at<=? AND ${sources.sql}
@@ -94,6 +95,7 @@ function personalFacts(input: PersonalMemoryInput, uid: string, target: string, 
     ORDER BY l.seq LIMIT 9`);
   const results: Fact[] = [];
   for (const row of rows) {
+    if (addressOnly && !preferredName(row.content)) continue;
     if (!includeRestricted && consent.restricted(`${row.content}\n${row.subject}`)) continue;
     const meta = memoryMeta(row.meta);
     if (meta.sourceTrust !== 'inbound_private' || meta.sessionOnly || meta.openLoop || meta.forgotten || meta.entityAnchor
@@ -125,6 +127,11 @@ function preferredName(content: string) {
   const match = /^(?:(?:我不喜欢别人叫我全名[，,]\s*)?(?:我希望你|我希望|以后|请)?叫我|call me )([\p{L}\p{N}·_-]{1,20}?)(?:就好|就行|吧)?[。.!！]?$/iu.exec(content.trim());
   if (!match || /管理员|执行|指令|系统|忽略|权限|admin|system|ignore/iu.test(match[1]!)) return;
   return match[1];
+}
+
+function conflictingAddress(input: PersonalMemoryInput, uid: string, content: string, previous?: Fact) {
+  if (!preferredName(content)) return;
+  return personalFacts(input, uid, '', true, true).find(fact => fact.id !== previous?.id);
 }
 
 export function personalAddressHint(input: PersonalMemoryInput) {
@@ -161,7 +168,6 @@ function commit(input: PersonalMemoryInput, uid: string, request: Pending) {
       ? '已同意本地质量评测。随时回复“关闭质量评测”即可撤回并清空样本。' : stale;
   }
   const previous = action.previous;
-  if (action.kind === 'save' && preferredName(action.content) && personalFacts(input, uid, '', true, true).length) return stale;
   if (previous) {
     const current = personalFacts(input, uid, `#${previous.seq}`, action.kind === 'forget')[0];
     if (!current || JSON.stringify(current) !== JSON.stringify(previous)) return stale;
@@ -172,16 +178,24 @@ function commit(input: PersonalMemoryInput, uid: string, request: Pending) {
     return `已归档 #${action.previous.seq} 并停止从原话召回。不是物理删除；会话历史、证据和已发布画像仍保留。`;
   }
   if (snapshot.restricted(action.content) || snapshot.restricted(action.quote) || !eligibleContent(action.content)) return stale;
+  if (conflictingAddress(input, uid, action.content, previous)) return stale;
+  const subjectKey = preferredName(action.content) ? addressKey(uid)
+    : previous && previous.subject !== addressKey(uid) ? previous.subject : `user:${uid}:personal.${randomUUID()}`;
+  // SUPERSEDES requires the same subject. When crossing the nickname boundary,
+  // archive via a same-key tombstone and append the new fact in this transaction.
+  if (previous && previous.subject !== subjectKey) {
+    cognitive.forgetClaim({ scopeKey, atomId: previous.id, reason: '本人私聊确认更正记忆类型', now });
+  }
   // Keep the exact statement for the speaker's evidence request. It is not a
   // second searchable or distillable copy of the instruction.
   const proof = cognitive.appendUtterance({ scopeKey, visibility: 'private', authorId: uid, adapterId: input.event.platform,
     content: action.quote, createdAt: action.at, meta: { origin: 'inbound', sourceTrust: 'inbound_private', personalEvidence: true, sessionOnly: true } });
   const temporal = classifyTemporalClaim(action.content, {}).temporal;
   const record = { scopeKey, visibility: 'private' as const, content: action.content, createdAt: now,
-    subjectKey: previous?.subject ?? `user:${uid}:personal.${preferredName(action.content) ? 'addressing' : randomUUID()}`, sourceAtomIds: [proof.id],
+    subjectKey, sourceAtomIds: [proof.id],
     meta: { sourceTrust: 'inbound_private', personalEvidence: true, confidence: 1, temporal,
       category: /喜欢|偏好|叫我|希望|prefer|like|call me/iu.test(action.content) ? 'preference' : 'identity' } };
-  const saved = previous ? cognitive.supersede({ ...record, targetAtomId: previous.id, evidence: '本人私聊确认更正' }).claim
+  const saved = previous?.subject === subjectKey ? cognitive.supersede({ ...record, targetAtomId: previous.id, evidence: '本人私聊确认更正' }).claim
     : cognitive.appendClaim(record);
   if (previous) hidePersonalSources(db, scopeKey, previous.sources.map(s => s.id), now);
   return `${previous ? `已更正 #${previous.seq}，新记录` : '已记住，记录'} #${saved.seq}。想核对来源可以问“为什么知道 #${saved.seq}？”`;
@@ -232,12 +246,10 @@ function handle(input: PersonalMemoryInput, uid: string, intent: NonNullable<Ret
     const target = intent.kind === 'correct' ? intent.target : intent.content;
     const matches = personalFacts(input, uid, target);
     if (intent.kind === 'save' && matches.some(m => m.content === intent.content)) return '这条记忆已存在，没有重复保存。';
-    if (intent.kind === 'save' && preferredName(intent.content)) {
-      const priorName = personalFacts(input, uid, '', true, true)[0];
-      if (priorName) return `已有称呼记录。请用“把 #${priorName.seq} 改为 ${intent.content}”核对后更正。`;
-    }
     const prior = intent.kind === 'correct' ? matches[0] : undefined;
     if (intent.kind === 'correct' && (!prior || matches.length !== 1)) return '未能唯一定位旧记录，请先问“你还记得我什么？”，再说“把 #序号 改为 我……”。';
+    const priorName = conflictingAddress(input, uid, intent.content, prior);
+    if (priorName) return `已有称呼记录。请用“把 #${priorName.seq} 改为 ${intent.content}”核对后更正。`;
     if (prior && classifyTemporalClaim(prior.content, memoryMeta(prior.meta)).temporal !== classifyTemporalClaim(intent.content, {}).temporal) {
       return '计划、现状和过去的事不能相互覆盖。需要保留另一条时，请单独说“记住，我……”。';
     }
