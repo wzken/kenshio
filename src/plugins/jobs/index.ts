@@ -16,6 +16,7 @@ import {
   type ScopeKey,
 } from '../../contracts.ts';
 import { registerJobRoutes } from './http-routes.ts';
+import { updateWork } from '../../runtime/update-idle.ts';
 import { bindDelivery, sameRecipient, waitForDelivery, type DeliveryBinding } from './delivery.ts';
 
 export { studioRoutes } from './http-routes.ts';
@@ -143,8 +144,14 @@ class JobsServiceImpl extends Service implements JobService {
     this.pruneSettled(Date.now());
   }
 
+  isUpdateIdle(): boolean {
+    return !this.stopping && [...this.records.values()].every(record => record.settled && !record.pendingDelivery);
+  }
+
   start(spec: JobSpec): string {
     if (this.stopping) throw new Error('后台任务服务正在关闭');
+    const work = updateWork(this.ownerCtx);
+    if (work.draining()) throw new Error('更新排空中，暂不接受新的后台任务');
     if (jobScope.getStore()) {
       throw new Error('禁止在后台任务内再启动后台任务（会导致任务树无限放大）');
     }
@@ -225,9 +232,11 @@ class JobsServiceImpl extends Service implements JobService {
     // signal 监听一定早于任何后置的 cancel()，不会漏掉取消事件；调用方仍然
     // 毫秒级拿到 id，会话锁不会被长任务占住。
     let runResult: Promise<unknown>;
+    const finished = work.begin();
     try {
       runResult = jobScope.run(id, () => Promise.resolve(spec.run(handle))) as Promise<unknown>;
     } catch (err) {
+      finished();
       this.settle(record, 'failed', { detail: err instanceof Error ? err.message : String(err) });
       return id;
     }
@@ -240,7 +249,7 @@ class JobsServiceImpl extends Service implements JobService {
           detail: controller.signal.aborted ? `${message}（已取消）` : message,
         });
       },
-    );
+    ).finally(finished);
 
     return id;
   }
@@ -327,6 +336,7 @@ class JobsServiceImpl extends Service implements JobService {
     }
     this.emit({ type: 'settled', at: Date.now(), job: this.snapshot(record) });
     this.pruneSettled(Date.now());
+    const delivered = updateWork(this.ownerCtx).begin();
     void this.deliverResult(record, status, extra).then(state => {
       record.onDelivery?.(state);
     }, (error: unknown) => {
@@ -336,6 +346,7 @@ class JobsServiceImpl extends Service implements JobService {
       record.pendingDelivery = undefined;
       record.recipient = undefined;
       record.deliver = record.canDeliver = record.onDelivery = undefined;
+      delivered();
     });
   }
 

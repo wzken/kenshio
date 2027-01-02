@@ -16,6 +16,7 @@ import {
 import { approvalDiff, approvalText, approvalValue } from './display.ts';
 import { registerApprovalCommands } from './commands.ts';
 import { registerApprovalRoutes } from './http-routes.ts';
+import { updateWork } from '../../runtime/update-idle.ts';
 
 export { studioRoutes } from './http-routes.ts';
 
@@ -172,7 +173,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       return outcome;
     };
 
-    if (this.disposed || signal?.aborted) return settle('cancelled');
+    if (this.disposed || signal?.aborted || updateWork(this.ownerCtx).draining()) return settle('cancelled');
     // 无人值守策略：不打扰任何应答者，确定性拒绝
     if (this.effectivePolicy(normalized.sessionId) === 'never') return settle('rejected');
     // waitForHuman 仅对当前请求有效，其他请求必须看到实际的队列轮询。
@@ -248,6 +249,12 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
     }
   }
 
+  // Unlike listPending(), a heartbeat is NOT evidence of an online human.
+  isUpdateIdle(): boolean {
+    const now = Date.now();
+    return !this.disposed && !this.pending.size && [...this.proposals.values()].every(({ item }) => item.expiresAt <= now);
+  }
+
   listPending(): PendingApproval[] {
     const now = Date.now();
     this.lastListPollAt = now;
@@ -261,6 +268,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
 
   registerProposal(input: ApprovalProposalInput): ApprovalProposalRegistration {
     if (this.disposed) return { ok: false, error: '审批服务已关闭。' };
+    if (updateWork(this.ownerCtx).draining()) return { ok: false, error: '更新排空中，暂不接受新提案。' };
     const now = Date.now();
     this.clearExpiredProposals(now);
     if (this.proposals.size >= MAX_PENDING_PROPOSALS) {
@@ -319,6 +327,7 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
 
   private async applyProposal(entry: DeferredEntry): Promise<ApprovalDecisionResult> {
     const decision = { ok: true, allow: true, kind: 'proposal' as const };
+    const finished = updateWork(this.ownerCtx).begin();
     try {
       const result = await entry.onApprove();
       return {
@@ -330,6 +339,8 @@ class ApprovalServiceImpl extends Service implements ApprovalService {
       };
     } catch {
       return { ...decision, applied: false, error: '应用提案失败。' };
+    } finally {
+      finished();
     }
   }
 

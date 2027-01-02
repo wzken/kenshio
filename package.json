@@ -1,6 +1,6 @@
 {
   "name": "kenshio",
-  "version": "2.6.0",
+  "version": "2.7.0-dev",
   "license": "MIT",
   "private": true,
   "description": "Kenshio（栞汐）— 基于原生 TypeScript 宿主的轻量、低 Token、具备长期认知记忆的 AI 聊天机器人框架",
@@ -34,6 +34,10 @@
     "docs:preview": "vite preview --config docs-site/vite.config.ts --port 5341",
     "release:core": "node scripts/build-release.mjs",
     "release:plugins": "node scripts/pack-plugins.mjs",
+    "release:distribution": "node scripts/build-distribution.mjs",
+    "update:check": "node scripts/update.mjs check",
+    "update:preview": "node scripts/update.mjs preview",
+    "update:apply": "node scripts/update.mjs apply",
     "check:plugins": "node scripts/smoke-packages.mjs",
     "pack:clean": "node scripts/pack-clean.mjs",
     "fetch:model": "node scripts/fetch-bge-m3.mjs",

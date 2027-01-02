@@ -1267,6 +1267,10 @@ declare module './host/context.ts' {
     webui: WebuiService;
     lifecycle: LifecycleService;
     pluginManager: PluginManagerService;
+    updates: {
+      status(): import('./shared/update.ts').UpdateStatus;
+      act(action: import('./shared/update.ts').UpdateAction): Promise<import('./shared/update.ts').UpdateStatus>;
+    };
     auth: AuthService;
     jobs: JobService;
     approval: ApprovalService;

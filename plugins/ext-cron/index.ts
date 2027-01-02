@@ -4,6 +4,7 @@ import type { Database } from 'better-sqlite3';
 import {
   Context,
   pluginLogger,
+  updateWork,
   type AuthService,
   type ChatType,
   type MessageTarget,
@@ -89,6 +90,7 @@ interface ClaimedJob {
 
 interface CronRepository {
   resetClaims(): void;
+  hasClaims(): boolean;
   list(sessionId?: string): CronJob[];
   get(id: string): CronJob | undefined;
   insert(job: CronJob): boolean;
@@ -390,6 +392,10 @@ class SqliteCronRepository implements CronRepository {
     this.db.prepare('UPDATE ext_cron_jobs SET claiming=0 WHERE claiming<>0').run();
   }
 
+  hasClaims(): boolean {
+    return this.db.prepare('SELECT 1 FROM ext_cron_jobs WHERE claiming<>0 LIMIT 1').get() !== undefined;
+  }
+
   list(sessionId?: string): CronJob[] {
     const rows = sessionId
       ? this.db
@@ -594,6 +600,8 @@ class MemoryCronRepository implements CronRepository {
     this.claiming.clear();
   }
 
+  hasClaims(): boolean { return this.claiming.size > 0; }
+
   list(sessionId?: string): CronJob[] {
     return this.jobs
       .filter((job) => !sessionId || job.target.sessionId === sessionId)
@@ -742,6 +750,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   };
   const activeControllers = new Set<AbortController>();
   let unloading = false;
+  const work = updateWork(ctx, () => !unloading && !runningJobIds.size && !deleting.size && !repo.hasClaims());
 
   const platformNetwork = (platformId: string): string | undefined => {
     try {
@@ -1060,6 +1069,12 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     const recorded = new Set<string>();
     for (const group of groupClaims(claims)) {
       if (unloading) break;
+      if (work.draining()) {
+        // Previous groups may have taken the whole maintenance window. Do not
+        // consume unstarted occurrences or mark a deferred delivery as failed.
+        for (const { job } of group) repo.release(job.id);
+        continue;
+      }
       const eligible: ClaimedJob[] = [];
       for (const claim of group) {
         if (deleting.has(claim.job.id) || !repo.get(claim.job.id)) continue;
@@ -1109,6 +1124,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         controller.signal.addEventListener('abort', () => reject(new Error('Aborted')), { once: true });
       });
 
+      const finished = work.begin();
       const task = (async () => {
         const direct = eligible.filter(({ job }) => job.action !== 'agent');
         const agents = eligible.filter(({ job }) => job.action === 'agent');
@@ -1152,6 +1168,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
             if (activeRuns.get(job.id)?.controller === controller) activeRuns.delete(job.id);
           }
           resolveDone();
+          finished();
         });
 
       try {
@@ -1182,7 +1199,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 
   // 在入站回调中只抢占、不等待同 scope 的 Actor。事件不写入正文，指纹与抢占共同提交。
   function trigger(kind: 'keyword' | 'join' | 'external', platform: string, sessionId: string, identity: string, source?: UnifiedMessageEvent, onlyJob?: string) {
-    if (!storage || unloading || !identity || identity.length > 512 || (kind === 'external' && !onlyJob)) return false;
+    if (!storage || unloading || work.draining() || !identity || identity.length > 512 || (kind === 'external' && !onlyJob)) return false;
     const adapter = ctx.get('platform')?.listAdapters().find(item => item.id === platform);
     const route = adapter && parseTarget({ platform, sessionId }, adapter.network);
     if (!route || (source && (source.senderId === adapter?.selfId || !source.senderId))) return false;
@@ -1632,6 +1649,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   function jobRoute(method: string, path: string, handle: (req: WebuiRequest, res: WebuiResponse) => unknown) {
     ctx.webui.registerRoute(name, method, path, (req, res) => {
       if (requestsThread(req.body) || requestsThread(req.query)) return { ok: false, error: THREAD_UNSUPPORTED };
+      if (method !== 'GET' && work.draining()) return { ok: false, error: '更新排空中，暂不变更或执行定时任务。' };
       return handle(req, res);
     });
   }
@@ -1724,11 +1742,14 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   // 互斥闸：上一轮 tick 未结束时直接跳过；每轮先在事务内抢占，再按 scope 合并执行。
   let ticking = false;
   const tick = async (): Promise<void> => {
-    if (ticking) return;
+    if (ticking || work.draining()) return;
     ticking = true;
     try {
       const claims = repo.claimDue(Date.now(), new Set([...deleting, ...runningJobIds]));
-      if (claims.length) await executeClaims(claims);
+      if (claims.length) {
+        const finished = work.begin();
+        try { await executeClaims(claims); } finally { finished(); }
+      }
     } finally {
       ticking = false;
     }

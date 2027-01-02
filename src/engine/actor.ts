@@ -9,6 +9,7 @@ import type {
   UnifiedImpulse,
 } from '../contracts.ts';
 import { createDeadline, timeoutOf } from './timeout.ts';
+import { actorDraining, actorWork, handOffToActor } from '../runtime/update-idle.ts';
 
 interface Bucket {
   key: string;
@@ -211,7 +212,7 @@ export function createActorScheduler(
 
   function startFollowup(followup: SteerRequest['followup']): void {
     try {
-      void Promise.resolve(followup()).catch(() => undefined);
+      void Promise.resolve(handOffToActor(actor, followup)).catch(() => undefined);
     } catch {
       // 调用方通过回执获取后续结果，调度器不等待下一回合。
     }
@@ -289,6 +290,8 @@ export function createActorScheduler(
       if (!shuttingDown) pump(scopeKey);
     };
 
+    // A watchdog can settle waiters before a non-cooperative runner has returned.
+    const finished = work.begin();
     Promise.resolve()
       .then(() => {
         if (!deadline.signal.aborted) return bucket.runner({ signal: deadline.signal, jobs: bucket.jobs });
@@ -300,7 +303,7 @@ export function createActorScheduler(
           settle(deadline.signal.aborted ? 'aborted' : 'failed', deadline.signal.aborted ? undefined : message);
         },
       )
-      .finally(release);
+      .finally(() => { release(); finished(); });
   }
 
   function readyBucket(bucket: Bucket): void {
@@ -343,14 +346,16 @@ export function createActorScheduler(
     ).then(() => undefined);
   }
 
-  return {
+  const actor: StoppableActorScheduler & ControlledSteerScheduler & { isUpdateIdle(): boolean } = {
+    isUpdateIdle: () => !shuttingDown && actor.running() === undefined && actor.pending() === 0,
     submit(job: ActorJob, run: ActorRunner): Promise<ActorJobResult> {
-      if (shuttingDown) {
+      if (shuttingDown || actorDraining(actor)) {
         const at = now();
-        return Promise.resolve({ ids: [job.id], status: 'aborted', error: 'stopped', startedAt: at, finishedAt: at });
+        return Promise.resolve({ ids: [job.id], status: 'aborted', error: shuttingDown ? 'stopped' : 'update-draining', startedAt: at, finishedAt: at });
       }
       const state = stateOf(job.scopeKey);
       const key = `${job.scopeKey}:${job.actorUid}`;
+      const finished = work.begin();
       const result = new Promise<ActorJobResult>((resolve) => {
         const signal = job.signal;
         if (signal) {
@@ -391,6 +396,7 @@ export function createActorScheduler(
         state.buckets.set(key, bucket);
         schedule(bucket);
       });
+      void result.then(finished, finished);
       return result;
     },
 
@@ -469,7 +475,7 @@ export function createActorScheduler(
     },
 
     steer(request: SteerRequest): SteerReceipt {
-      if (shuttingDown) return { mode: 'followup', accepted: false, reason: 'stopped', consumed: Promise.resolve(false) };
+      if (shuttingDown || actorDraining(actor)) return { mode: 'followup', accepted: false, reason: 'stopped', consumed: Promise.resolve(false) };
       const state = stateOf(request.scopeKey);
       const active = state.active;
       const reject = (mode: SteerMode, reason: string): SteerReceipt => {
@@ -520,4 +526,6 @@ export function createActorScheduler(
       return active.steers.splice(0);
     },
   };
+  const work = actorWork(actor);
+  return actor;
 }

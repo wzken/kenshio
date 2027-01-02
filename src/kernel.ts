@@ -13,6 +13,7 @@ import { defaultMemoryProfile, mountMemoryProfile, type MemoryProfileEntry } fro
 import { defaultRuntimeProfile, mountRuntimeProfile, type RuntimeProfileEntry } from './runtime-profile.ts';
 import { defaultFoundationProfile, mountFoundationProfile, type FoundationProfileEntry } from './foundation-profile.ts';
 import { readSystemSettings } from './runtime/system-settings.ts';
+import { installUpdateIdle } from './runtime/update-idle.ts';
 import { readSavedPluginConfigs } from './runtime/plugin-config-file.ts';
 import { pluginIdOfSafeFile } from './runtime/plugin-targets.ts';
 import type { MountedProfilePlugins, ReadSavedPluginConfig } from './plugin-profile.ts';
@@ -98,6 +99,12 @@ export async function createKernel(options: KernelOptions = {}): Promise<Context
       savedConfig,
     });
     await mountRuntimeProfile(ctx, runtimeProfile, [...foundationProfile, ...memoryProfile], mounted, loadUserPlugins);
+    const build = ctx.get('updates')?.status().current;
+    if (build?.distribution === 'archive' && build.revision && process.env.KENSHIO_SMOKE_EXIT !== '1') {
+      const stop = installUpdateIdle(ctx, rootDir, build.revision, build.version);
+      ctx.on('bot/before-shutdown', async () => stop());
+      ctx.effect(() => stop);
+    }
     if (!loadUserPlugins) kernelLog.warn('Startup user plugin loading disabled');
     return ctx;
   } catch (error) {

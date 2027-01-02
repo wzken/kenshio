@@ -488,10 +488,13 @@ export async function importPluginDirectory(
   id: string,
   nonce: number,
   srcDir: string,
+  bundledEntry?: string,
 ): Promise<{ mod: RawPluginModule; release: () => void }> {
-  if (!fs.existsSync(path.join(srcDir, 'index.ts'))) {
-    throw new Error(`Plugin directory "${id}" has no index.ts`);
+  const entry = bundledEntry ?? 'index.ts';
+  if (!fs.existsSync(path.join(srcDir, entry))) {
+    throw new Error(`Plugin directory "${id}" has no ${entry}`);
   }
+  if (bundledEntry) fs.mkdirSync(pluginsDir, { recursive: true });
   // 暂存副本留在当前包内，确保 #kenshio/sdk 使用根 package.json 的 imports 映射。
   // 以 `.` 开头命名，发现器会忽略它（listPluginTargets 跳过点开头的条目）。
   const destDir = fs.mkdtempSync(path.join(pluginsDir, `.copy-${id}-`));
@@ -502,9 +505,17 @@ export async function importPluginDirectory(
     fs.cpSync(srcDir, destDir, {
       recursive: true,
       dereference: false,
-      filter: (src) => path.basename(src) !== SNAPSHOT_COMPLETE_MARKER && path.basename(src) !== 'node_modules',
+      filter: (src) => {
+        if (path.basename(src) === SNAPSHOT_COMPLETE_MARKER || path.basename(src) === 'node_modules') return false;
+        if (!bundledEntry) return true;
+        const stat = fs.lstatSync(src);
+        if (!stat.isFile() && !stat.isDirectory()) throw new Error('官方插件副本只接受普通文件和目录');
+        // Single-file modules can import a sibling (ext-sandbox → ext-workspace).
+        // Never resolve that import against an old file in the writable mount.
+        return src === srcDir || entry === 'index.ts' || (stat.isFile() && src.endsWith('.ts'));
+      },
     });
-    const entryPath = path.join(destDir, 'index.ts');
+    const entryPath = path.join(destDir, entry);
     const mod = await import(`${pathToFileURL(entryPath).href}?v=${nonce}`) as RawPluginModule;
     return { mod, release };
   } catch (error) {

@@ -2,7 +2,7 @@
 
 如果只想在浏览器里开始聊天，使用默认配置即可。它会构建控制台、本地向量模型和常用 Python 库，启动一个 `bot` 容器。**向量模型用于检索，不会生成聊天回复**；还需自行接入聊天模型。
 
-已有实例请先看[备份与更换部署](#备份与更换部署)。**本开发分支只接受格式 10 的账本或空库。** 不要将旧部署的卷挂到新容器上，也不要在旧目录直接重建；请按[隔离试用说明](changes/memory-p7.md#部署与回退)使用独立目录、项目名、端口和数据。自动化执行请用[部署操作清单](deploy-ai.md)。
+**2.7.0-dev 目前从源码构建，没有可下载的新版发行包。** 已有实例请先看[备份与更换部署](#备份与更换部署)。格式 9 账本不能就地升级到格式 10，启动和更新预检都会阻断，不自动迁移。不要将旧部署的卷挂到新容器上，也不要在旧目录直接重建；请按[隔离试用说明](changes/memory-p7.md#部署与回退)使用独立目录、项目名、端口和数据。自动化执行请用[部署操作清单](deploy-ai.md)。
 
 ## 首次启动
 
@@ -18,7 +18,9 @@ docker compose ps
 docker compose logs bot
 ```
 
-`bot` 以 `1000:1000` 运行。目录已对该身份可写时，跳过 `chown`。还需要能读取插件源码、能在所管理的插件目录写入临时文件。不要递归修改已有数据的所有权；使用 rootless Docker 或用户命名空间时，按实际 UID 映射授权。Windows Docker Desktop 选 Linux 容器，在仓库根目录执行 `New-Item -ItemType Directory -Force data, plugins | Out-Null`，再执行以上 `docker compose` 命令。
+`bot` 以 `1000:1000` 运行。目录已对该身份可写时，跳过 `chown`。即使不装第三方插件，`/app/plugins` 也要可写，用于创建临时加载副本。不要递归修改已有数据的所有权；使用 rootless Docker 或用户命名空间时，按实际 UID 映射授权。Windows Docker Desktop 选 Linux 容器，在仓库根目录执行 `New-Item -ItemType Directory -Force data, plugins | Out-Null`，再执行以上 `docker compose` 命令。
+
+**为什么全新检出也可能提示插件冲突？** 镜像从构建源码的固定清单打包官方模块，运行时读取 `/app/bundled-plugins`。默认 Compose 又将检出的 `./plugins` 挂到 `/app/plugins`，因此可能看到同名源码提示。管理器只装配官方入口，保留挂载文件。不要为了消除提示删除源码，后续本地构建仍需这些文件。见[官方模块与用户插件](changes/bundled-plugins.md)。
 
 1. 在部署主机访问 **[http://127.0.0.1:5340/](http://127.0.0.1:5340/)**。仅在本机私下查看日志中的 `Initial admin password generated`，不要上传整段日志。
 2. 登录后到「系统设置 → 常规与网络 → 控制台安全与登录保护」修改密码。另在「安全与 2FA」启用两步验证，离线保存恢复码。若设置了非空 `KENSHIO_WEBUI_PASSWORD`，每次启动优先使用它；留空时先用已保存的密码哈希，两者都没有才生成随机密码。如果用过该变量，改密后同步或移除它并重建容器。详见[登录与管理](guide/webui.md)。
@@ -45,7 +47,7 @@ docker compose --project-directory . -f docker/compose/docker-compose.full.yml u
 
 用 Full 前，在私有终端用 `openssl rand -hex 32` 生成独立令牌，按[模板](../docker/env/.env.full.example)将 `KENSHIO_SANDBOX_TOKEN` 保存到仓库根目录权限为 `0600` 的 `.env` 或由密钥管理器注入。不要覆盖原有 `.env`，也不要提交任何真实密钥。若要保留默认 Compose 的构建参数并单独加沙箱，可在配置令牌后使用 `docker compose -f docker-compose.yml -f docker/compose/docker-compose.sidecar.yml up -d --build --wait`。默认文件必须排在第一位。
 
-**从原布局切换**：已发布的 v2.6.0 ZIP 仍使用原目录布局，请按包内说明操作。使用新检出时只更新启动脚本或服务单元中的文件路径和项目目录参数，先核对 `config --services`、项目名和各卷来源，再决定是否重建。不要把已有数据或插件移进 `docker/`。
+**从原布局切换**：v2.6.0 只保留[源码标签](https://github.com/wzken/kenshio/tree/v2.6.0)和[历史说明](../CHANGELOG.md)，不要依赖旧附件恢复。先按原部署记录核对 `config --services`、项目名和各卷来源；新检出的可选 Compose 路径已调整，但这不代表数据兼容。不要把已有数据或插件移进 `docker/`。
 
 ### 向量权重与构建网络
 
@@ -85,15 +87,19 @@ Full 的 `sandbox` 服务只接入内部网络，挂载会话工作区，不挂�
 | 持久位置 | 容器路径 | 应保留的内容 |
 | --- | --- | --- |
 | 宿主 `./data` | `/app/data` | SQLite、配置、插件数据、媒体原件等 |
-| 宿主 `./plugins` | `/app/plugins` | 随仓扩展、另装插件及本地修改 |
+| 宿主 `./plugins` | `/app/plugins` | 用户插件、本地修改和可能存在的同名旧源码；不是运行时官方模块来源 |
 | 命名卷 `kenshio-workspaces` | `/app/data/workspaces` | 工作区文件，独立于宿主 `./data`；Full 也将它挂载到 `/workspaces` |
 | 命名卷 `kenshio-core` | `/app/core` | 启动守护状态，不存放核心源码 |
 
 1. **记录并备份。** 记录实际项目名、镜像 ID、挂载和启动参数，保护好 `.env` 与密钥。运行中用「系统设置 → 备份与诊断」创建一致性数据库快照，不要直接复制正在写入的单个数据库文件。热备不含媒体原件、工作区卷、插件源码和全部凭据。完整回退需安排停机，将挂载内容和原部署另外备份到构建目录之外，保留权限与 ACL。
 2. **验证副本。** 宿主、控制台与随仓扩展使用同一发布版本。用隔离副本验证，阻止副本接入真实平台、发送消息或运行生产任务。空库可初始化，已有数据只接受[当前格式](changes/strict-2.4.md)，不提供旧版迁移。拒绝时停止切换，保留原件。维护备份包只能在**完整版本号相同**的实例恢复，包括补丁号；脱敏包只允许恢复记忆库，增量包还需要原基准。见[恢复约定](changes/strict-ops.md)。
-3. **核对插件。** [入口脚本](../docker/entrypoint.sh)只向完全空的挂载目录复制镜像内的 `plugins-seed/`。更新镜像不会覆盖已有插件。使用部署检出时先保存本地改动，逐项合并新版随仓文件；独立安装的 ZIP 不要和同名源码重复装配。
+3. **核对插件。** [入口脚本](../docker/entrypoint.sh)检查发行信息、官方目录和挂载写权限，不向用户目录填充官方源码。镜像更换时，控制台、宿主和官方模块一起更换；用户插件需另行核对兼容性。发现同名或重叠套件时保留旧文件，确认是否含本地修改，不要把用户目录整份覆盖到新构建源码上。
 4. **切换并验收。** 确认旧实例不再写入后，使用原项目名和确认过的挂载执行 `docker compose up -d --build --force-recreate --wait`（专用方案加上对应 `-f`）。检查 `docker compose ps`、`curl -fsS http://127.0.0.1:5340/api/auth/status`、登录、插件状态和工作区。健康接口成功不代表模型、扩展或平台已经连通。失败时停下新实例，恢复原镜像与配套数据副本。不要并行挂载同一份可写数据，也不要使用 `down -v`。
 
 ## 发行物怎么选
 
-首次部署请使用完整的版本源码。维护者可在干净的同版检出中安装依赖后运行 `npm run release:core -- --repo wzken/kenshio --build-ui`。该命令按项目版本在 `dist/release/<版本>/` 生成核心 ZIP、`release.json` 和 `SHA256SUMS`，**不会自动发布或升级运行中的服务**。核心 ZIP 只有 `src/` 和 `public/`，不是可独立启动的项目，也不是维护备份或[插件安装包](plugin-packages.md)。容器部署更新核心时需要重新构建并替换镜像。
+登录主控制台，在「系统设置 → 备份与诊断 → 版本与更新」查看运行版本、渠道和上次检查时间。侧栏底部版本号、右上角「有新版本」也能打开详情。默认定期向 GitHub 检查稳定版并提醒，不自动安装。**Docker 和源码部署只能查版本，不能从应用内切换。** 受管 Linux 完整发行包的自动更新能力不适用于容器；不要给容器挂载 Docker Socket。见[版本与更新](subsystems/updates.md)。
+
+- **本地构建**：从核对过的完整源码构建 Compose 所选目标。默认方案构建 `full`；它与 GitHub 发布流程可选上传哪些镜像无关。重启现有容器不会更换镜像。
+- **官方预构建镜像**：仅在目标发布提供对应变体时使用。先验签 `kenshio-update.json`，按其中 `images.slim` 或 `images.full` 给出的 `ghcr.io/wzken/kenshio@sha256:…` 固定镜像，再在主机替换。没有匹配摘要时不要猜标签或改用 `latest`。使用预构建镜像时不要再用 `--build` 覆盖它。
+- **完整发行 ZIP**：供非容器部署使用。GitHub 自动生成的源码包、旧核心 ZIP 和插件包都不能代替签名清单对应的完整发行包。参阅[发行流程](changes/update-release.md)。

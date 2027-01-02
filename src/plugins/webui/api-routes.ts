@@ -12,6 +12,8 @@ import { assertSafePluginFile } from '../../runtime/plugin-targets.ts';
 import { SnapshotNotFoundError } from './plugin-utils.ts';
 import { readConversations } from '../../studio/conversations.ts';
 import { workspaceChatType } from '../../shared/workspace-access.ts';
+import { UpdateError } from '../../runtime/update-service.ts';
+import type { UpdateAction } from '../../shared/update.ts';
 
 export { compileRoute, sendJson, type LogEntry, type RegisteredAction, type RegisteredRoute } from './http-utils.ts';
 
@@ -94,6 +96,26 @@ export async function handleApiRequest(
     return;
   }
 
+  // Private, same-origin WebUI only. The Bot can request a pinned action,
+  // never invoke the host updater or supply it a path or URL.
+  if (pathname === '/api/updates') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (api.auth.isAuthDisabled) return sendJson(res, 403, { error: '请先启用管理认证。' });
+    const updates = api.ownerCtx.get('updates');
+    if (!updates) return sendJson(res, 503, { error: '维护服务未启用，请检查运行配置。' });
+    if (method === 'GET') return sendJson(res, 200, updates.status());
+    if (method !== 'POST') return sendJson(res, 405, { error: '不支持此操作。' });
+    let body: Record<string, unknown>;
+    try { body = await readJsonBody(req, 2048); }
+    catch (err) { sendBodyError(res, err); return; }
+    try { sendJson(res, 200, await updates.act(body as unknown as UpdateAction)); }
+    catch (err) {
+      if (err instanceof UpdateError) sendJson(res, err.statusCode, { error: err.message });
+      else sendJson(res, 503, { error: '更新状态不可用，请检查维护服务。' });
+    }
+    return;
+  }
+
   // --- System Status ---
   if (pathname === '/api/status' && method === 'GET') {
     res.setHeader('Cache-Control', 'private, no-store');
@@ -112,6 +134,7 @@ export async function handleApiRequest(
       nodeVersion: process.version,
       uptimeSec: Math.floor(process.uptime()),
       ...(!api.auth.isAuthDisabled ? {
+        build: api.ownerCtx.get('updates')?.status().current,
         memoryMode: api.ownerCtx.get('longTermMemory')?.mode ?? 'off',
         connections: api.ownerCtx.get('adapterLifecycle')?.connections?.() ?? [],
         replied: api.activity?.replied === true,

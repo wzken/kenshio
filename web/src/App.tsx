@@ -8,6 +8,7 @@ import {
 import { StudioLogin } from './components/StudioLogin';
 import { ExtensionPanel } from './components/ExtensionPanel';
 import { StudioNavigation, StudioTabs } from './components/StudioNavigation';
+import { StudioUpdates } from './components/StudioUpdates';
 import { CommandPalette } from './components/CommandPalette';
 import {
   applyPaletteToDocument,
@@ -114,7 +115,7 @@ import {
 import type { ModelsTab } from './views/models/ModelsPage';
 
 const DEFAULT_STATUS: StatusData = {
-  version: '0.1.0',
+  version: '—',
   safeMode: false,
   nodeVersion: '',
   uptimeSec: 0,
@@ -1042,7 +1043,8 @@ export default function App() {
     if (nav === 'chat') return status.routeOwners.includes('ext-webchat');
     if (nav === 'observability' && tab.id === 'conversations') return memoryAvailable && !authDisabled;
     if (nav === 'observability' && tab.id !== 'logs') return status.routeOwners.includes('ext-observability');
-    if (nav === 'system' && (tab.id === 'security' || tab.id === 'maintenance')) return status.routeOwners.includes('ext-maintenance');
+    if (nav === 'system' && tab.id === 'security') return status.routeOwners.includes('ext-maintenance');
+    if (nav === 'system' && tab.id === 'maintenance') return !authDisabled || status.routeOwners.includes('ext-maintenance');
     return true;
   });
 
@@ -1214,6 +1216,7 @@ export default function App() {
         admins={admins}
         status={status}
         onReload={reloadSystemAndAdmins}
+        onShowUpdates={authDisabled ? undefined : () => selectSubTab('maintenance')}
         showToast={showToast}
         subTab={subTab}
         paletteId={paletteId}
@@ -1293,6 +1296,7 @@ export default function App() {
       {/* Authenticated Console Shell */}
       {authChecked && authenticated && (
         <div className="studio-frame" data-compact={isCompactRail}>
+          <StudioUpdates enabled={!authDisabled}>
           <StudioNavigation route={activeRoute} activeExtension={activeExtPlugin} title={currentTitle}
             compact={isCompactRail} drawer={drawerOpen} desktop={isDesktop} dark={theme === 'dark'}
             safeMode={status.safeMode} version={status.version} canLogout={!authDisabled} badges={navBadges}
@@ -1372,6 +1376,7 @@ export default function App() {
               </main>
             )}
           </div>
+          </StudioUpdates>
         </div>
       )}
 

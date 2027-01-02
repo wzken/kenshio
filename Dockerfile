@@ -65,17 +65,24 @@ RUN --mount=type=cache,target=/root/.npm \
     NPM_CONFIG_REGISTRY="${NPM_REGISTRY}" \
     npm ci --ignore-scripts --legacy-peer-deps
 COPY web ./web
-COPY src/shared ./src/shared
-COPY src/engine/wake-prefix.ts ./src/engine/wake-prefix.ts
-COPY src/ledger/scope-key.ts ./src/ledger/scope-key.ts
-COPY src/plugin-config-number.ts ./src/plugin-config-number.ts
+COPY src ./src
 RUN npm run build:ui
+
+# Stage only the runtime payload. Never put a writable plugin volume or an
+# operator's extension tree in an image layer. No revision is invented locally.
+ARG KENSHIO_REVISION=""
+COPY tsconfig.json boot.mjs boot-state-machine.mjs LICENSE ./
+COPY scripts/build-distribution.mjs scripts/build-release.mjs scripts/official-plugin-files.mjs scripts/lock-hash.mjs scripts/fetch-bge-m3.mjs ./scripts/
+COPY specs/v2-manifest.json ./specs/v2-manifest.json
+RUN --mount=type=bind,source=plugins,target=/app/plugins,readonly \
+    set -eu; \
+    if [ -n "$KENSHIO_REVISION" ]; then set -- --revision "$KENSHIO_REVISION"; else set --; fi; \
+    node scripts/build-distribution.mjs --docker --out /runtime "$@"
 
 # ---------------------------------------------------------------------------
 # Runtime base
 # ---------------------------------------------------------------------------
 FROM debian-base AS runtime
-ARG KENSHIO_VERSION=""
 ARG INSTALL_SANDBOX_PY=true
 ARG PIP_INDEX_URL=""
 WORKDIR /app
@@ -107,22 +114,16 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=prod-deps /app/node_modules ./node_modules
-COPY package.json package-lock.json tsconfig.json ./
-COPY boot.mjs boot-state-machine.mjs ./
-COPY scripts/lock-hash.mjs scripts/fetch-bge-m3.mjs ./scripts/
+COPY --from=web /runtime/ ./
 COPY docker/entrypoint.sh /usr/local/bin/kenshio-entrypoint
 COPY docker/sandbox/runner.py /opt/sandbox/runner.py
-COPY plugins ./plugins-seed
-COPY src ./src
-COPY specs ./specs
-COPY --from=web /app/public ./public
 
 # 镜像即代码：不再做 core/current A/B 槽位与 core-seed，升级通过替换镜像完成。
 RUN set -eu; \
     node scripts/lock-hash.mjs > /app/node_modules/.kenshio-lock-hash; \
     chmod 755 /usr/local/bin/kenshio-entrypoint; \
     chmod 755 /app/data /app/plugins; \
-    chown -R node:node /app/data /app/plugins /app/core /app/plugins-seed /app/src /app/specs /app/public
+    chown -R node:node /app/data /app/plugins /app/core
 
 USER node
 EXPOSE 5340

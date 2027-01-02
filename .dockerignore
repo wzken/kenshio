@@ -20,6 +20,52 @@ web/node_modules
 .release-test
 .npm-inspect
 
-# 目录形态插件的运行时副本（plugins/<id>/ 加载时复制到此）
-plugins/.cache/
-plugins/.copy-*/
+# Do not even send user plugins to a remote builder. Keep this list in sync
+# with scripts/official-plugin-files.mjs (checked by the distribution test).
+plugins/**
+!plugins/ext-command-mgr.ts
+!plugins/ext-cron/index.ts
+!plugins/ext-cron/scheduling.ts
+!plugins/ext-knowledge-base.ts
+!plugins/ext-maintenance.ts
+!plugins/ext-mcp-skills.ts
+!plugins/ext-observability.ts
+!plugins/ext-persona-evolve/block.ts
+!plugins/ext-persona-evolve/index.ts
+!plugins/ext-persona-learn/index.ts
+!plugins/ext-persona-learn/learn.ts
+!plugins/ext-persona-learn/sampler.ts
+!plugins/ext-qq-actions/approval.ts
+!plugins/ext-qq-actions/defs.ts
+!plugins/ext-qq-actions/index.ts
+!plugins/ext-qq-actions/params.ts
+!plugins/ext-qq-actions/permissions.ts
+!plugins/ext-qq-actions/target.ts
+!plugins/ext-qq-notify.ts
+!plugins/ext-qq-sense/face-names.ts
+!plugins/ext-qq-sense/index.ts
+!plugins/ext-qq-sense/parser.ts
+!plugins/ext-research/abort.ts
+!plugins/ext-research/budget.ts
+!plugins/ext-research/config.ts
+!plugins/ext-research/evidence.ts
+!plugins/ext-research/index.ts
+!plugins/ext-research/ledger.ts
+!plugins/ext-research/providers.ts
+!plugins/ext-research/router.ts
+!plugins/ext-research/routes.ts
+!plugins/ext-research/tools.ts
+!plugins/ext-sandbox.ts
+!plugins/ext-session-rules.ts
+!plugins/ext-subagent/background.ts
+!plugins/ext-subagent/collaboration.ts
+!plugins/ext-subagent/index.ts
+!plugins/ext-subagent/tool-policy.ts
+!plugins/ext-tts.ts
+!plugins/ext-webchat/deliveries.ts
+!plugins/ext-webchat/history.ts
+!plugins/ext-webchat/index.ts
+!plugins/ext-webchat/uploads.ts
+!plugins/ext-workspace.ts
+!plugins/tool-help.ts
+!plugins/tool-ops.ts

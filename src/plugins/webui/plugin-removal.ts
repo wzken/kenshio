@@ -16,7 +16,7 @@ const protectedData = new Set(['ext-maintenance', 'ext-command-mgr', 'ext-qq-act
   'tool-spill', 'webui-uploads', 'image-search']);
 
 export interface PluginLifecycle {
-  kind: 'package' | 'source';
+  kind: 'package' | 'source' | 'bundled';
   source?: string;
   canClearData: boolean;
 }

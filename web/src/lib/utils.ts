@@ -76,12 +76,14 @@ export async function api<T = unknown>(
   url: string,
   body?: unknown,
   extraHeaders: Record<string, string> = {},
+  signal?: AbortSignal,
 ): Promise<T> {
   const headers = authHeaders({
     ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
     ...extraHeaders,
   });
   const init: RequestInit = { method, headers };
+  if (signal) init.signal = signal;
   if (body !== undefined) {
     init.body = JSON.stringify(body);
   }

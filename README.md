@@ -5,7 +5,7 @@
 <p align="center"><strong>自托管的 AI 聊天助手。让对话有记忆，让每条记忆有出处。</strong></p>
 
 <p align="center">
-  <a href="https://github.com/wzken/kenshio/releases"><img alt="版本 2.6.0" src="https://img.shields.io/badge/Kenshio-v2.6.0-117d79"></a>
+  <a href="docs/subsystems/updates.md"><img alt="开发版 2.7.0-dev" src="https://img.shields.io/badge/Kenshio-v2.7.0--dev-117d79"></a>
   <a href="https://github.com/wzken/kenshio/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/wzken/kenshio/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="docs/guide/webui.md"><img alt="Node.js 22.18.0 或更高" src="https://img.shields.io/badge/Node.js-%E2%89%A522.18.0-39764b"></a>
   <a href="docs/container.md"><img alt="Docker Compose" src="https://img.shields.io/badge/Docker-Compose-226ea8"></a>
@@ -28,7 +28,9 @@
 
 ## 快速开始
 
-> **开发版数据边界**：本分支使用[账本格式 10](docs/changes/memory-p7.md#部署与回退)。请在独立空目录试用。格式 9 会被拒绝，不自动转换；请保留原代码和数据，勿直接覆盖运行中的实例。
+> **2.7.0-dev 是开发中的源码版本，目前没有可下载的新版发行包。** v2.6.0 仅保留[源码标签](https://github.com/wzken/kenshio/tree/v2.6.0)和[历史说明](CHANGELOG.md)，旧附件不再提供。下方命令从源码构建。
+>
+> **格式 9 的账本不能直接升级到格式 10。** 启动和更新预检都会拒绝不兼容的数据，不自动迁移。保留旧代码和原数据，在独立项目、空目录和新卷中试用。[数据边界与回退](docs/changes/memory-p7.md#部署与回退)
 
 准备一个可用的聊天模型服务。可以使用 OpenAI 兼容接口、Gemini、Anthropic 或 Ollama。**内置向量模型只负责检索，不能代替聊天模型。**
 
@@ -81,6 +83,7 @@ npm start
 | 看清一轮对话用了多少上下文 | 在「工作记忆」检查固定前缀、近期对话、召回内容和本轮输入，再到[统计与追踪](docs/subsystems/observability-usage.md)核对 token 用量、缓存命中率和执行耗时。 |
 | 处理资料、生成文件 | 按已启用的工具和权限查[知识库](docs/changes/knowledge-continuity.md)、运行沙箱工具或[委派子代理](docs/subsystems/subagents.md)。网页聊天可按[交付版本](docs/changes/workspace-access.md)取回文件，浏览完整目录需要另行授权。 |
 | 管理机器人和控制台 | 按账号配置管理员，查看 [QQ 能力检测](docs/changes/qq-detection.md)，或在「系统设置 → 外观与主题」选择[八套明暗主题](docs/assets/themes.png)。 |
+| 检查版本 | 登录主控制台，打开「系统设置 → 备份与诊断 → 版本与更新」，也可点侧栏底部版本号或右上角的「有新版本」提醒。[更新方式与限制](docs/subsystems/updates.md) |
 
 | [运行总览](docs/assets/overview.png) | [记忆星图](docs/assets/space-lens.png) |
 | :---: | :---: |
@@ -88,21 +91,23 @@ npm start
 | **[任务路由](docs/assets/models.png)** | **[已安装插件](docs/assets/plugins.png)** |
 | ![主模型与备用模型](docs/assets/models.png) | ![按扩展管理的插件卡片](docs/assets/plugins.png) |
 
-以上为 v2.6.0 实机截图，使用虚构会话和演示数据。点击图片查看原图。
+以上为早期版本实机截图，使用虚构会话和演示数据。新版入口以文字说明为准。点击图片查看原图。
 
 ## 插件
 
-源码部署已包含 [20 个扩展](docs/PLUGINS.md)，可分别启停。要添加第三方插件，在「插件 → 已安装」选择「安装插件」，提供 ZIP 或公开 GitHub 仓库的完整提交 SHA，核对来源和权限后再安装、配置、启用。
+项目随附 [20 个扩展](docs/PLUGINS.md)，可分别启停、配置和热重载。要添加第三方插件，在「插件 → 已安装」选择「安装插件」，提供 ZIP 或公开 GitHub 仓库的完整提交 SHA，核对来源和权限后再安装、配置、启用。
 
 - **独立安装包**支持更新、重装、换源与卸载。卸载默认保留代码目录之外的配置、专属数据和快照。
-- **随仓源码**随项目更新，可重置与清理，不直接删除源码。不要重复安装包含同名模块的发行套件。
+- **镜像和完整发行包**从只读 `bundled-plugins/` 加载官方模块，随版本更新，不能单独卸载或回滚。`plugins/` 留给用户插件；同名旧副本会提示冲突并跳过，不删除、不迁移。直接运行源码时仍从 `plugins/` 加载。[目录与冲突处理](docs/changes/bundled-plugins.md)
 - **插件与宿主在同一进程运行**，权限声明不是隔离机制。只安装你信任的代码。[安装与回滚](docs/plugin-packages.md) · [写第一个插件](docs/guide/plugin-dev.md)
 
 ## 数据、隐私与升级
 
+- 默认向 GitHub 检查**稳定版**，方式为「更新提醒」，不自动安装。Bot 管理员也可在 QQ 好友或 Telegram 本人私聊中单独发送 `/update` 查看状态、`/update check` 检查更新。[版本与更新](docs/subsystems/updates.md)
+- **源码和 Docker 只检查、提醒，不替换程序。** 源码请在新目录检出并构建；容器请在部署主机重建或替换镜像。只有接入受管更新程序的 Linux 完整发行包，且宿主明确允许时，才能开启稳定版自动更新。开发版渠道仅供预览。
 - 本机的 SQLite 保存记忆账本等结构化数据；WebChat 消息、媒体、配置和工作区还使用独立文件。**只复制数据库不能完整备份。** Docker 默认把工作区放在单独的命名卷中。[备份与更换部署](docs/container.md#备份与更换部署)
 - 自托管不等于离线。请求会按配置发往模型、搜索或工具服务。控制台默认提供 HTTP，不要直接暴露到公网。远程访问请使用 SSH 隧道或 HTTPS 反向代理。[安全说明](.github/SECURITY.md)
-- v2.6.0 **只接受当前格式，不提供旧数据迁移**。保留原部署，先用副本验证；维护备份只支持完整版本号一致的恢复。插件契约号 `3` 与产品版本无关。[格式要求](docs/changes/strict-2.4.md)
+- 维护备份只支持完整版本号一致的恢复，不能用来跨版本迁移。插件契约号 `3`、账本格式 `10` 与产品版本 `2.7.0-dev` 相互独立。[格式要求](docs/changes/strict-2.4.md)
 
 ## 继续阅读
 

@@ -8,7 +8,7 @@ import { Badge, Button, DropdownMenu, EmptyState, Input, Modal, Switch, type Dro
 import { ABSORBED_BUILTIN_EXT_PLUGINS } from '../../navigation';
 import type { ExtPageMeta } from '../../types';
 import type { PluginsViewProps } from '../PluginsView';
-import { canUpdate, filterPlugins, moduleLabel, pluginInfo, removalAction, type PackageFilter, type PluginModule } from './packages';
+import { canSnapshot, canUpdate, filterPlugins, moduleLabel, pluginInfo, removalAction, type PackageFilter, type PluginModule } from './packages';
 import type { PackageOperation } from './installation';
 import { RemovalDialog } from './RemovalDialog';
 import './plugin-cards.css';
@@ -56,9 +56,10 @@ function StorageDetails({ plugin, onClose }: { plugin: PluginModule; onClose: ()
         {storage === undefined && <dd>独立插件自行选择存储位置。宿主提供 <code>data/plugin-data/{plugin.id}/</code>，实际位置请核对插件说明。</dd>}
         {storage?.length === 0 && <dd>该扩展没有单独的业务数据文件。</dd>}
       </div>
-      <div><dt className="font-semibold">插件源码</dt><dd><code>plugins/{plugin.file}</code></dd></div>
+      <div><dt className="font-semibold">插件源码</dt><dd>{plugin.lifecycle?.kind === 'bundled'
+        ? '官方随附，随版本更新，不单独替换或回滚。' : <code>plugins/{plugin.file}</code>}</dd></div>
       {plugin.lifecycle?.kind === 'package' && <div><dt className="font-semibold">安装来源</dt><dd>{plugin.lifecycle.source === 'zip' ? '本地 ZIP' : plugin.lifecycle.source || '未记录'}</dd></div>}
-      <div className="text-[var(--coss-muted)]">源码快照不含运行数据。备份时请保存完整数据目录，运行中的数据库应使用一致性快照。不要公开配置文件或凭据。</div>
+      <div className="text-[var(--coss-muted)]">{canSnapshot(plugin) && '源码快照不含运行数据。'}备份时请保存完整数据目录，运行中的数据库应使用一致性快照。不要公开配置文件或凭据。</div>
     </dl>
   </Modal>;
 }
@@ -100,9 +101,9 @@ export function PackageList({ plugins, pages, version, onConfigure, onOpenExt, o
     const action = removalAction(plugin);
     const items: DropdownMenuItem[] = [
       { id: 'storage', label: '数据位置', icon: <Database className="size-4" />, onClick: () => setStorage(plugin) },
-      { id: 'history', label: '历史快照与回滚', icon: <History className="size-4" />, onClick: () => onHistory(plugin) },
       { id: 'settings', label: '日志级别与设置', icon: <Settings2 className="size-4" />, onClick: () => onConfigure(plugin) },
     ];
+    if (canSnapshot(plugin)) items.push({ id: 'history', label: '历史快照与回滚', icon: <History className="size-4" />, onClick: () => onHistory(plugin) });
     if (action === 'uninstall') {
       const stopFirst = plugin.enabled && plugin.status !== 'running';
       const guard = { disabled: stopFirst, badge: stopFirst ? '请先停用' : undefined };
@@ -144,7 +145,7 @@ export function PackageList({ plugins, pages, version, onConfigure, onOpenExt, o
       <h2 className="mb-1 flex items-center gap-2 font-semibold"><CircleAlert className="size-5" />加载失败的插件（{failures.length}）</h2>
       <p>检查配置和依赖后可重载。独立安装的插件也可先停用，再从「更多操作」重新安装。停用不会删除数据。</p>
       {failures.map(plugin => <div className="plugin-failure" key={plugin.id}>
-        <strong>{moduleLabel(plugin)}</strong><span className="break-all">{plugin.error || '加载失败，请查看日志'}</span>
+        <strong>{moduleLabel(plugin)}{plugin.lifecycle?.kind === 'bundled' && <span className="block text-xs font-normal">官方 · 随版本更新</span>}</strong><span className="break-all">{plugin.error || '加载失败，请查看日志'}</span>
         <div className="flex items-center gap-3">
           <Button size="xs" variant="outline" disabled={blocked || !plugin.enabled} onClick={() => onReload(plugin)}>重载</Button>
           <Button size="xs" variant="outline" disabled={blocked} onClick={() => onConfigure(plugin)}>配置</Button>{toggle(plugin)}{more(plugin)}
@@ -173,7 +174,8 @@ export function PackageList({ plugins, pages, version, onConfigure, onOpenExt, o
             <div className="flex min-w-0 items-start gap-1.5">
               <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 pt-1">
                 <h2 title={label} className="truncate text-base font-semibold">{label}</h2>
-                {author && <span className="max-w-full truncate text-xs text-[var(--coss-muted)]">by {author}</span>}
+                {plugin.lifecycle?.kind === 'bundled' ? <span className="text-xs text-[var(--coss-brand-fg)]">官方 · 随版本更新</span>
+                  : author && <span className="max-w-full truncate text-xs text-[var(--coss-muted)]">by {author}</span>}
               </div>
               <button type="button" className="plugin-action" title={pinTitle} aria-label={pinTitle} aria-pressed={pinned} onClick={() => pin(plugin.id)}>
                 {pinned ? <PinOff /> : <Pin />}
@@ -181,6 +183,7 @@ export function PackageList({ plugins, pages, version, onConfigure, onOpenExt, o
               <div className="flex h-8 shrink-0 items-center">{toggle(plugin)}</div>
             </div>
             <p className="plugin-description" title={description}>{description}</p>
+            {plugin.lifecycle?.kind === 'bundled' && plugin.error && <p className="mb-2 text-xs leading-5 text-amber-700 [overflow-wrap:anywhere] dark:text-amber-300">{plugin.error}</p>}
             <div className="plugin-actions">
               <span className="mr-auto min-w-0 truncate text-xs text-[var(--coss-muted)]" title={plugin.id}>
                 {pending ? '操作中…' : !plugin.enabled ? '已停用' : plugin.status !== 'running' ? '未运行' : release ? `${native ? '随仓 ' : ''}${release}` : plugin.id}

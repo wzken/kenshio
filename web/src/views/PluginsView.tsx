@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { AlertTriangle, ChevronRight, History, RefreshCw, RotateCcw, Save } from 'lucide-react';
 import { Badge, Button, Modal, SchemaForm, Select, Switch } from '../components/ui/coss';
-import { changedFields, moduleLabel, type PluginModule } from './plugin-packages/packages';
+import { canSnapshot, changedFields, moduleLabel, type PluginModule } from './plugin-packages/packages';
 import { PackageList } from './plugin-packages/PackageList';
 import { InstallPluginDialog } from './plugin-packages/InstallPluginDialog';
 import type { PackageOperation } from './plugin-packages/installation';
@@ -256,7 +256,8 @@ export function PluginsView({
     }
   };
 
-  const openSnapshots = async (plugin: PluginItem) => {
+  const openSnapshots = async (plugin: PluginModule) => {
+    if (!canSnapshot(plugin)) return;
     const request = ++snapshotRequest.current;
     setSnapshotPlugin(plugin);
     setSnapshots([]);
@@ -340,6 +341,7 @@ export function PluginsView({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <h3 className="break-all text-sm font-semibold">{moduleLabel(configPlugin)}</h3>
+                    {configPlugin.lifecycle?.kind === 'bundled' && <Badge size="xs">官方 · 随版本更新</Badge>}
                     <Badge size="xs" variant={configPlugin.status === 'running' ? 'success' : configPlugin.status === 'failed' ? 'destructive' : 'outline'}>
                       {configPlugin.status === 'running' ? '运行中' : configPlugin.status === 'failed' ? '加载失败' : configPlugin.enabled ? '未运行' : '已停用'}
                     </Badge>
@@ -379,9 +381,9 @@ export function PluginsView({
                       <Button variant="outline" size="xs" disabled={locked || dirty || !configPlugin.enabled} onClick={() => void operate(configPlugin, 'reload')}>
                         <RefreshCw className="size-3.5" />热重载
                       </Button>
-                      <Button variant="outline" size="xs" disabled={locked || dirty} onClick={() => void openSnapshots(configPlugin)}>
+                      {canSnapshot(configPlugin) && <Button variant="outline" size="xs" disabled={locked || dirty} onClick={() => void openSnapshots(configPlugin)}>
                         <History className="size-3.5" />历史快照与回滚
-                      </Button>
+                      </Button>}
                     </>
                   )}
                 </div>

@@ -1,0 +1,163 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+    inputs:
+      images:
+        description: Optional GHCR variants for this version tag
+        type: choice
+        options: [slim, both, full, none]
+        default: slim
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    if: github.repository == 'wzken/kenshio' && github.ref_type == 'tag' && github.ref_protected && !github.event.deleted
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18.0'
+      - name: Require a matching stable or preview tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node --input-type=module <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { versionChannel } from './src/shared/update.ts';
+          const { version } = JSON.parse(readFileSync('package.json'));
+          const lock = JSON.parse(readFileSync('package-lock.json'));
+          if (process.env.GITHUB_REF_NAME !== `v${version}` || !['stable', 'beta'].includes(versionChannel(version))
+            || lock.version !== version || lock.packages?.['']?.version !== version) {
+            throw new Error('Release requires a non-dev version tag matching package.json');
+          }
+          const previous = await fetch(`https://api.github.com/repos/wzken/kenshio/releases/tags/v${version}`, {
+            headers: { authorization: `Bearer ${process.env.GH_TOKEN}` }, redirect: 'error',
+          });
+          if (previous.status !== 404) throw new Error('Already published or unable to verify release status');
+          JS
+
+  ci:
+    needs: version
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: release-images
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.18.0'
+      - run: npm ci --legacy-peer-deps
+      - run: npm run build:ui
+      - name: Recheck the tag after CI and before any image upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+      - name: Sign in to GHCR for requested variants only
+        if: inputs.images != 'none'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build immutable image references and the full distribution
+        env:
+          IMAGES: ${{ inputs.images || 'slim' }}
+        run: |
+          set -euo pipefail
+          args=(--tag "$GITHUB_REF_NAME" --revision "$GITHUB_SHA")
+          for variant in slim full; do
+            if [[ "$IMAGES" == both || "$IMAGES" == "$variant" ]]; then
+              meta="$RUNNER_TEMP/$variant.json"
+              docker buildx build --push --target "$variant" --metadata-file "$meta" \
+                --build-arg "KENSHIO_REVISION=$GITHUB_SHA" \
+                --tag "ghcr.io/wzken/kenshio:$GITHUB_REF_NAME-$variant" .
+              digest=$(jq -er '."containerimage.digest"' "$meta")
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+              args+=("--$variant" "ghcr.io/wzken/kenshio@$digest")
+            fi
+          done
+          node scripts/build-distribution.mjs "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: distribution
+          path: dist/distribution/
+          if-no-files-found: error
+
+  publish:
+    needs: [ci, package]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      # No checkout, dependency installation, archive extraction or execution
+      # of project code on the signing runner.
+      - uses: actions/download-artifact@v4
+        with:
+          name: distribution
+          path: assets
+      - name: Confirm the tag still refers to the checked commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+      - name: Sign the exact manifest bytes with Ed25519
+        working-directory: assets
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.KENSHIO_RELEASE_SIGNING_KEY }}
+        run: |
+          node --input-type=module <<'JS'
+          import { createHash, createPrivateKey, sign } from 'node:crypto';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const raw = readFileSync('kenshio-update.json');
+          const { formatVersion, repository, build, archive } = JSON.parse(raw);
+          const tag = process.env.GITHUB_REF_NAME;
+          if (formatVersion !== 1 || repository !== 'wzken/kenshio' || build.distribution !== 'archive'
+            || !['stable', 'beta'].includes(build.channel) || tag !== `v${build.version}`
+            || build.revision !== process.env.GITHUB_SHA || archive.name !== `Kenshio-${tag}-full.zip`) {
+            throw new Error('Release identity mismatch');
+          }
+          const zip = readFileSync(archive.name);
+          if (zip.length !== archive.bytes || createHash('sha256').update(zip).digest('hex') !== archive.sha256) {
+            throw new Error('Archive digest mismatch');
+          }
+          const key = createPrivateKey(process.env.RELEASE_SIGNING_KEY);
+          if (key.asymmetricKeyType !== 'ed25519') throw new Error('Ed25519 key required');
+          writeFileSync('kenshio-update.json.sig', sign(null, raw, key).toString('base64'), { flag: 'wx' });
+          JS
+      - name: Publish signed GitHub Release
+        working-directory: assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --generate-notes "${flags[@]}" "Kenshio-$GITHUB_REF_NAME-full.zip" \
+            kenshio-update.json kenshio-update.json.sig SHA256SUMS

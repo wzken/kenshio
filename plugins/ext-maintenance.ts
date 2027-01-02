@@ -10,6 +10,7 @@ import {
   assertBackupLedger,
   checkBackupMedia,
   pluginLogger,
+  updateWork,
   writeJsonAtomic,
   base32Encode,
   generateRecoveryCodes,
@@ -985,6 +986,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   let autoBackupRunning = false;
   let restoreApplying = false;
   let stopped = false;
+  const work = updateWork(ctx, () => !stopped && !backupRunning && !autoBackupRunning && !restoreApplying);
   let settled: Promise<void> | undefined;
   let lastFailure = false;
   const cache = ctx.storage.cache(name);
@@ -1173,6 +1175,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   };
 
   const runBackup = async (redact = false, base?: BackupEntry) => {
+    if (work.draining()) return { ok: false, code: 'busy' as const, error: '更新排空中，暂不启动备份。' };
     // 单飞：手动与自动备份共用一个锁；重复请求走 409，不共享半成品归档。
     if (stopped || backupRunning || restoreApplying) {
       return {
@@ -1182,6 +1185,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       };
     }
     backupRunning = true;
+    const completed = work.begin();
     let finish!: () => void;
     settled = new Promise<void>(resolve => { finish = resolve; });
     try {
@@ -1331,6 +1335,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     } finally {
       backupRunning = false;
       finish();
+      completed();
     }
   };
 
@@ -1349,9 +1354,10 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       const { hhmm, day } = zonedParts(new Date());
       if (day === lastAutoDay) return;
       if (Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3)) < hour * 60 + minute) return;
-      if (autoBackupRunning) return;
+      if (autoBackupRunning || work.draining()) return;
 
       autoBackupRunning = true;
+      const completed = work.begin();
       void (async () => {
         try {
           const result = await runBackup(false);
@@ -1371,6 +1377,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
           log.error('自动备份失败', error);
         } finally {
           autoBackupRunning = false;
+          completed();
         }
       })();
     }, BACKUP_TICK_MS);
@@ -1411,6 +1418,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   };
 
   ctx.webui.registerRoute(name, 'POST', '/cleanup', (req, res) => {
+    if (work.draining()) return sendRouteError(res, 409, '更新排空中，暂不清理。');
     const target = req?.body?.target;
     if (target !== 'cache' && target !== 'logs' && target !== 'traces' && target !== 'all') {
       return sendRouteError(res, 400, 'Invalid cleanup target');
@@ -1588,6 +1596,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   });
 
   ctx.webui.registerRoute(name, 'DELETE', '/backups/:file', (req, res) => {
+    if (work.draining()) return sendRouteError(res, 409, '更新排空中，暂不删除备份。');
     const file = String(req?.params?.file ?? '');
     const target = path.resolve(slotsDir(), file);
     if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(slotsDir())) {
@@ -1606,6 +1615,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   });
 
   ctx.webui.registerRoute(name, 'POST', '/backups/:file/verify', (req, res) => {
+    if (work.draining()) return sendRouteError(res, 409, '更新排空中，暂不校验备份。');
     const file = String(req?.params?.file ?? '');
     const target = path.resolve(slotsDir(), file);
     if (!BACKUP_FILE_RE.test(file) || path.dirname(target) !== path.resolve(slotsDir())) {
@@ -1640,6 +1650,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     'POST',
     '/restore/precheck',
     (req, res) => {
+      if (work.draining()) return sendRouteError(res, 409, '更新排空中，暂不预检恢复。');
       try {
         const uploadPath = String(req?.body?.uploadPath ?? '');
         if (!uploadPath) return sendRouteError(res, 400, '缺少上传的备份归档');
@@ -1668,6 +1679,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   );
 
   ctx.webui.registerRoute(name, 'POST', '/restore/apply', (req, res) => {
+    if (work.draining()) return sendRouteError(res, 409, '更新排空中，暂不执行恢复。');
     if (restoreApplying) return sendRouteError(res, 409, '已有恢复任务正在执行，请稍后再试');
     if (backupRunning || autoBackupRunning) {
       return sendRouteError(res, 409, '备份任务正在执行，请稍后再恢复');

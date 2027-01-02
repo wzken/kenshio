@@ -12,6 +12,7 @@ import type { TurnRunner } from './turn-runner.ts';
 import { noteGroupArrival } from './social-arrival.ts';
 import { networkOfPlatform, scopeKeyOf } from './scope.ts';
 import { parseScopeKey } from '../ledger/scope-key.ts';
+import { handOffToActor, updateWork } from '../runtime/update-idle.ts';
 import type { IngressResult, SourceInvalidation, TurnIngress } from './contracts.ts';
 import {
   replaceOutboundContent,
@@ -206,6 +207,7 @@ function eventFromInbound(inbound: InboundMessage, platform: PlatformManager): U
 
 export function createIngress(options: IngressOptions): Ingress {
   const { ctx, platform, pipeline, runner } = options;
+  const work = updateWork(ctx);
   const maxMedia = Math.max(0, Math.floor(options.maxMediaPerMessage ?? DEFAULT_MAX_MEDIA));
   const warn = (message: string, error?: unknown): void =>
     options.log?.warn(message, error) ?? console.warn(`[ingress] ${message}`, error ?? '');
@@ -259,7 +261,8 @@ export function createIngress(options: IngressOptions): Ingress {
     };
   }
 
-  return {
+  const ingress: Ingress & { isUpdateIdle(): boolean } = {
+    isUpdateIdle: () => !inflight.size && !sources.size,
     invalidateSource(source) {
       const key = sourceKey(source);
       if (!key || source.kind !== (source.platform.startsWith('telegram') ? 'edit' : 'recall')) return false;
@@ -270,12 +273,14 @@ export function createIngress(options: IngressOptions): Ingress {
     },
     async submit(event, signal, submitOptions): Promise<IngressResult> {
       signal?.throwIfAborted();
+      if (work.draining()) return { kind: 'rejected', reason: 'update-draining' };
       const source = originalSource(event);
       if (source && sources.has(source)) return { kind: 'rejected', reason: 'duplicate' };
       const interrupt = source ? new AbortController() : undefined;
       const pending: PendingIngress = { event, signal, onTurnStart: submitOptions?.onTurnStart, interrupt };
       if (source) sources.set(source, pending);
       let key: string | undefined;
+      const finished = work.begin();
       try {
         noteGroupArrival(platform, event, (event.raw as { time?: unknown } | undefined)?.time);
         guardEventReply(event);
@@ -326,15 +331,18 @@ export function createIngress(options: IngressOptions): Ingress {
       } finally {
         if (key && inflight.get(key) === pending) inflight.delete(key);
         if (source) sources.delete(source);
+        finished();
       }
     },
 
     async deliver(inbound: InboundMessage): Promise<void> {
       const key = keyOf(inbound);
       const pending = inflight.get(key);
+      if (!pending && work.draining()) return;
       if (pending && (pending.handedOff || pending.interrupt?.signal.aborted || pending.signal?.aborted)) return;
       if (pending?.interrupt && (inbound.senderId !== pending.event.senderId || inbound.scopeKey !== scopeKeyOf(pending.event))) return;
       const event = pending?.event ?? eventFromInbound(inbound, platform);
+      const finished = work.begin();
       try {
         if (!pending) {
           guardEventReply(event);
@@ -346,14 +354,17 @@ export function createIngress(options: IngressOptions): Ingress {
         if (pending?.signal || pending?.onTurnStart) args.push(pending.signal);
         if (pending?.onTurnStart) args.push(pending.onTurnStart);
         if (pending) pending.handedOff = true;
-        const result = await runner.submit(...args);
+        const result = await handOffToActor(ctx.actor, () => runner.submit(...args));
         if (pending) pending.receipt = { kind: 'turn', result };
       } catch (err) {
         // 单条消息失败不得让 ingest 拒绝（否则适配器会当作入站错误重试），但必须可观测：
         // 至少输出含 messageId 的 warn，避免"消息已记账却没有任何回复"静默消失。
         warn(`turn runner 失败（消息已记账）: ${inbound.messageId}`, err);
         if (pending) pending.receipt = { kind: 'rejected', reason: 'turn-runner-failed' };
+      } finally {
+        finished();
       }
     },
   };
+  return ingress;
 }

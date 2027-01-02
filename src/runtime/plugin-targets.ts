@@ -7,19 +7,25 @@ export const SAFE_PLUGIN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
 export type PluginTarget = { id: string; kind: 'file' | 'dir'; relPath: string };
 
-/** 列出目录内所有插件目标；目录形态要求存在 `index.ts`，否则忽略（不当作插件）。 */
-export function listPluginTargets(pluginsDir: string): PluginTarget[] {
-  if (!fs.existsSync(pluginsDir)) return [];
+/** 普通目录没有 index.ts 时忽略；发行目录缺少入口或使用链接则拒绝装配。 */
+export function listPluginTargets(pluginsDir: string, options?: { bundled: true }): PluginTarget[] {
+  if (!options?.bundled && !fs.existsSync(pluginsDir)) return [];
   const targets: PluginTarget[] = [];
   for (const entry of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
     if (entry.name.startsWith('.')) continue;
+    // A damaged release must not silently grant a mounted namesake ownership.
+    if (options?.bundled && entry.isSymbolicLink()) throw new Error(`官方插件不接受符号链接：${entry.name}`);
     if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts') && SAFE_PLUGIN_FILE_RE.test(entry.name)) {
       targets.push({ id: entry.name.slice(0, -3), kind: 'file', relPath: entry.name });
       continue;
     }
     if (entry.isDirectory() && SAFE_PLUGIN_ID_RE.test(entry.name)) {
       const indexRel = path.join(entry.name, 'index.ts');
-      if (fs.existsSync(path.join(pluginsDir, indexRel))) {
+      const index = path.join(pluginsDir, indexRel);
+      if (options?.bundled && !fs.lstatSync(index, { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(`官方插件缺少有效入口：${indexRel}`);
+      }
+      if (options?.bundled || fs.existsSync(index)) {
         targets.push({ id: entry.name, kind: 'dir', relPath: indexRel.split(path.sep).join('/') });
       }
     }
@@ -59,4 +65,3 @@ export function assertSafePluginFile(file: string): string {
 export function pluginIdOfSafeFile(safeFile: string): string {
   return safeFile.endsWith('/index.ts') ? safeFile.slice(0, -'/index.ts'.length) : safeFile.replace(/\.ts$/, '');
 }
-

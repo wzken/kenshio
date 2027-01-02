@@ -28,7 +28,8 @@ import {
   type DetailedPluginInfo,
   type ManagedUserPlugin,
 } from './plugin-utils.ts';
-import { assertSafePluginFile, listPluginTargets, pluginIdOfSafeFile } from '../../runtime/plugin-targets.ts';
+import { assertSafePluginFile, pluginIdOfSafeFile } from '../../runtime/plugin-targets.ts';
+import { BundledPlugins } from './plugin-bundled.ts';
 import { moduleManifest } from './plugin-manifest.ts';
 import { PackageReviews, publishPackage, type PackageTarget } from './plugin-install.ts';
 import { lifecycleFor, RemovalReviews, type RemovalResult } from './plugin-removal.ts';
@@ -90,6 +91,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   private readonly rootDir: string;
   private readonly dataDir: string;
   private readonly pluginsDir: string;
+  private readonly bundled: BundledPlugins;
   private readonly historyDir: string;
   private readonly configsPath: string;
   private readonly schemasPath: string;
@@ -99,7 +101,8 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   private readonly removals = new RemovalReviews();
   private readonly fileLocks = new Map<string, Promise<void>>();
   private readonly runningCoreConfigs = new Map<string, Record<string, unknown>>();
-  private readonly workingSnapshots = new Map<string, { revision: string; config: Record<string, unknown> }>();
+  /** Bundled code is immutable: keep its last working config, never a user-editable code revision. */
+  private readonly workingSnapshots = new Map<string, { revision?: string; config: Record<string, unknown> }>();
   private savedConfigs: Record<string, SavedPluginConfig>;
   private configFileExists: boolean;
   /** 稳定 id → schema 里 `secret: true` 的键名。 */
@@ -116,6 +119,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     this.rootDir = opts.rootDir;
     this.dataDir = opts.dataDir;
     this.pluginsDir = path.join(this.rootDir, 'plugins');
+    this.bundled = new BundledPlugins(this.pluginsDir);
     this.historyDir = path.join(this.dataDir, 'plugin-history');
     this.configsPath = path.join(this.dataDir, 'plugin-configs.json');
     this.schemasPath = path.join(this.dataDir, 'plugin-schemas.json');
@@ -184,7 +188,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   private assertStableId(entry: ManagedUserPlugin, configs: Record<string, SavedPluginConfig>): void {
     if (entry.name !== entry.id && Object.hasOwn(configs, entry.name)
       && !this.coreMetas.some(core => core.name === entry.name)
-      && !listPluginTargets(this.pluginsDir).some(target => target.id === entry.name)) {
+      && !this.bundled.scan().targets.some(target => target.id === entry.name)) {
       throw new Error(`plugin-configs.json 不接受插件名称别名，请使用稳定 ID ${entry.id}`);
     }
   }
@@ -413,8 +417,8 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     return { config: redactSchemaSecrets(schema, fillSchemaDefaults(schema, saved)), configHidden: false };
   }
 
-  private scanPluginFiles(): string[] {
-    return listPluginTargets(this.pluginsDir).map((target) => target.relPath);
+  private sourceExists(file: string): boolean {
+    return fs.existsSync(path.join(this.bundled.sourceDir(file), file));
   }
 
   private ensureEntry(file: string): ManagedUserPlugin {
@@ -424,7 +428,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
       const id = pluginIdOfSafeFile(safeFile);
       if (this.coreMetas.some(core => core.name === id)
         || [...this.managed.values()].some(other => other.id === id)
-        || listPluginTargets(this.pluginsDir).some(target => target.id === id && target.relPath !== safeFile)) {
+        || this.bundled.scan().targets.some(target => target.id === id && target.relPath !== safeFile)) {
         throw new Error(`插件 ID 重复：${id}`);
       }
       const cfg = this.savedConfigs[id];
@@ -460,7 +464,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   }
 
   private refreshPackage(entry: ManagedUserPlugin): void {
-    const pkg = readPackageDirectory(path.join(this.pluginsDir, entry.id), entry.id);
+    const pkg = readPackageDirectory(path.join(this.bundled.sourceDir(entry.file), entry.id), entry.id);
     if (!pkg) return;
     // An incompatible saved config must not hide an otherwise valid package
     // from the removal UI. Only expose the schema after validation succeeds.
@@ -474,14 +478,14 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   /** 清理已被删除且未运行的旧条目。 */
   private pruneStaleEntries(): void {
     for (const [file, item] of this.managed) {
-      if (fs.existsSync(path.join(this.pluginsDir, file))) continue;
+      if (this.sourceExists(file)) continue;
       if (item.disposalError || this.fileLocks.has(file)) continue;
       if (!item.fiber) {
         this.managed.delete(file);
         continue;
       }
       void this.withFileLock(file, async () => {
-        if (fs.existsSync(path.join(this.pluginsDir, file))) return;
+        if (this.sourceExists(file)) return;
         await this.unloadEntry(item);
         this.managed.delete(file);
       }).catch(() => {});
@@ -496,14 +500,16 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
       }
     }
     const file = assertSafePluginFile(idOrFile);
-    const target = listPluginTargets(this.pluginsDir).find(item => item.id === idOrFile || item.relPath === file);
+    const target = this.bundled.scan().targets.find(item => item.id === idOrFile || item.relPath === file);
     if (target) return target.relPath;
+    this.bundled.assertUserId(pluginIdOfSafeFile(file));
     if ([...this.managed.values()].some(item => item.name === pluginIdOfSafeFile(file))) throw new Error('不接受插件名称别名');
     return file;
   }
 
   private packageTarget(id: string): PackageTarget {
     this.assertRunning();
+    this.bundled.assertUserId(id);
     const file = `${id}/index.ts`;
     const matches = (value: string) => value.toLowerCase() === id.toLowerCase();
     const root = fs.lstatSync(this.pluginsDir, { throwIfNoEntry: false });
@@ -513,7 +519,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     for (const group of bundles) {
       if (group.modules.some(matches)) conflicts.add(`suite-${group.id}`);
     }
-    if (conflicts.size && this.scanPluginFiles().some(file => conflicts.has(pluginIdOfSafeFile(file).toLowerCase()))) {
+    if (conflicts.size && this.bundled.scan().targets.some(target => conflicts.has(target.id.toLowerCase()))) {
       throw new Error('已安装同一模块的源码或聚合包，请勿重复安装');
     }
     if (this.coreMetas.some((core) => matches(core.name))
@@ -577,8 +583,9 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
 
   private removalEntry(id: string) {
     this.assertRunning();
-    const matches = this.scanPluginFiles().filter(file => pluginIdOfSafeFile(file).toLowerCase() === id.toLowerCase());
-    const file = matches[0];
+    this.bundled.assertUserId(id);
+    const matches = this.bundled.scan().targets.filter(target => target.id.toLowerCase() === id.toLowerCase());
+    const file = matches[0]?.relPath;
     if (matches.length !== 1 || !file || pluginIdOfSafeFile(file) !== id
       || this.coreMetas.some(core => core.name.toLowerCase() === id.toLowerCase())
       || [...this.managed.values()].some(item => item.file !== file && item.name.toLowerCase() === id.toLowerCase())) {
@@ -658,10 +665,11 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
 
   async loadAllUserPlugins(): Promise<void> {
     this.pruneStaleEntries();
-    const files = this.scanPluginFiles();
-    for (const file of files) {
+    const { targets, warnings } = this.bundled.scan();
+    for (const warning of warnings.values()) console.warn(`[pluginManager] ${warning}`);
+    for (const { relPath: file } of targets) {
       await this.withFileLock(file, async () => {
-        if (!fs.existsSync(path.join(this.pluginsDir, file))) return;
+        if (!this.sourceExists(file)) return;
         const entry = this.ensureEntry(file);
         if (!entry.enabled) {
           entry.status = 'disabled';
@@ -705,16 +713,18 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     }
   }
 
-  private async loadEntry(entry: ManagedUserPlugin, revision: string, options: { config?: Record<string, unknown>; restoredConfig?: Record<string, unknown>; requireActive?: boolean }): Promise<void> {
+  private async loadEntry(entry: ManagedUserPlugin, revision: string | undefined, options: { config?: Record<string, unknown>; restoredConfig?: Record<string, unknown>; requireActive?: boolean }): Promise<void> {
     this.assertRunning();
 
     try {
-      const fullPath = path.join(this.pluginsDir, entry.file);
-      const source = resolvePluginSnapshot(this.workingHistoryDir, entry.file, revision).entry;
+      const root = this.bundled.sourceDir(entry.file);
+      const bundled = root === this.bundled.dir;
+      const fullPath = path.join(root, entry.file);
+      const source = bundled ? fullPath : resolvePluginSnapshot(this.workingHistoryDir, entry.file, revision).entry;
       const pkg = entry.file.endsWith('/index.ts') ? readPackageDirectory(path.dirname(source), entry.id) : undefined;
       if (pkg) this.validateSchema(entry.id, pkg.schema);
-      const copy = entry.file.endsWith('/index.ts')
-        ? await importPluginDirectory(this.pluginsDir, entry.id, this.importNonce++, path.dirname(source))
+      const copy = bundled || entry.file.endsWith('/index.ts')
+        ? await importPluginDirectory(this.pluginsDir, entry.id, this.importNonce++, path.dirname(source), bundled ? path.basename(source) : undefined)
         : undefined;
       entry.releaseCopy = copy?.release;
       const mod = copy?.mod ?? await importPluginModule(fullPath, this.importNonce++, source);
@@ -722,6 +732,8 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
 
       entry.manifest = moduleManifest(mod, pkg?.manifest);
       const normalized = normalizePluginModule(mod, entry.id);
+      if (!bundled) this.bundled.assertUserId(normalized.name);
+      if (bundled && normalized.name !== entry.id) throw new Error('官方插件导出 name 与插件 id 不一致');
       if (pkg?.manifest && normalized.name !== entry.id) throw new Error('插件导出 name 与 plugin.json 的 id 不一致');
       entry.name = normalized.name;
       this.assertStableId(entry, this.savedConfigs);
@@ -788,6 +800,8 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     const entry = this.ensureEntry(safeFile);
     if (entry.disposalError) throw new Error(entry.disposalError);
     const requestedSnapshot = options.snapshot;
+    const bundled = this.bundled.sourceDir(safeFile) === this.bundled.dir;
+    if (requestedSnapshot !== undefined) this.bundled.assertUserId(entry.id);
     if (!entry.enabled) {
       await this.unloadEntry(entry);
       this.ownerCtx.get('pipeline')?.setToolPolicySourceAvailable(entry.name, null);
@@ -806,18 +820,22 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
       return;
     }
 
-    const previous = this.workingSnapshots.get(safeFile);
+    // Re-enabling a stopped release module must not start its stale configuration
+    // if the newly saved settings fail to activate.
+    const previous = bundled && !entry.fiber ? undefined : this.workingSnapshots.get(safeFile);
     let recovery: ReturnType<typeof preparePluginSnapshotRestore> | undefined;
     let candidate: ReturnType<typeof preparePluginSnapshotRestore> | undefined;
     try {
-      let revision: string;
+      let revision: string | undefined;
       try {
         if (entry.fiber && !previous) throw new Error('Last working snapshot is missing');
-        if (previous) recovery = preparePluginSnapshotRestore(this.pluginsDir, this.workingHistoryDir, safeFile, previous.revision);
-        const source = requestedSnapshot === undefined ? undefined : resolvePluginSnapshot(this.historyDir, safeFile, requestedSnapshot).entry;
-        revision = createPluginSnapshot(this.pluginsDir, this.workingHistoryDir, safeFile, source, previous?.revision);
-        if (requestedSnapshot !== undefined) {
-          candidate = preparePluginSnapshotRestore(this.pluginsDir, this.workingHistoryDir, safeFile, revision);
+        if (!bundled) {
+          if (previous) recovery = preparePluginSnapshotRestore(this.pluginsDir, this.workingHistoryDir, safeFile, previous.revision);
+          const source = requestedSnapshot === undefined ? undefined : resolvePluginSnapshot(this.historyDir, safeFile, requestedSnapshot).entry;
+          revision = createPluginSnapshot(this.pluginsDir, this.workingHistoryDir, safeFile, source, previous?.revision);
+          if (requestedSnapshot !== undefined) {
+            candidate = preparePluginSnapshotRestore(this.pluginsDir, this.workingHistoryDir, safeFile, revision);
+          }
         }
       } catch (error) {
         entry.error = `Cannot prepare plugin update snapshot: ${error instanceof Error ? error.message : String(error)}`;
@@ -839,9 +857,9 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
       if (entry.status !== 'failed') return;
       const failure = entry.error ?? `Reload failed for ${safeFile}`;
       let restored = false;
-      if (previous && recovery && !entry.disposalError) {
+      if (previous && (bundled || recovery) && !entry.disposalError) {
         try {
-          recovery.restore();
+          recovery?.restore();
           await this.loadEntry(entry, previous.revision, { restoredConfig: previous.config });
           this.assertRunning();
           if (!entry.fiber || entry.disposalError) throw new Error(entry.error ?? 'Restored plugin failed to load');
@@ -862,7 +880,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
 
   list(): { file: string; enabled: boolean; status: 'running' | 'failed' | 'disabled' }[] {
     this.pruneStaleEntries();
-    for (const file of this.scanPluginFiles()) {
+    for (const { relPath: file } of this.bundled.scan().targets) {
       this.ensureEntry(file);
     }
     return [...this.managed.values()]
@@ -876,7 +894,8 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
 
   listDetailed(): DetailedPluginInfo[] {
     this.pruneStaleEntries();
-    for (const file of this.scanPluginFiles()) {
+    const { targets, warnings } = this.bundled.scan();
+    for (const { relPath: file } of targets) {
       this.ensureEntry(file);
     }
 
@@ -902,15 +921,18 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
         const saved = this.savedConfigs[item.id];
         const redacted = this.redactSavedConfig(item.schema, saved?.config);
         const status = userPluginStatus(item);
+        const error = item.error ?? (status === 'failed' ? 'Plugin activation failed' : undefined);
         return {
           id: item.id,
           file: item.file,
           name: item.name,
           isCore: false,
-          lifecycle: lifecycleFor(this.pluginsDir, item),
+          lifecycle: this.bundled.sourceDir(item.file) === this.bundled.dir
+            ? { kind: 'bundled' as const, canClearData: false }
+            : lifecycleFor(this.pluginsDir, item),
           enabled: item.enabled,
           status,
-          error: item.error ?? (status === 'failed' ? 'Plugin activation failed' : undefined),
+          error: [error, warnings.get(item.id)].filter(Boolean).join('；') || undefined,
           schema: item.schema,
           config: redacted.config,
           ...(redacted.configHidden ? { configHidden: true } : {}),
@@ -924,7 +946,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   async reload(file: string): Promise<void> {
     const safeFile = this.resolveSafePluginFile(file);
     return this.withFileLock(safeFile, async () => {
-      if (!fs.existsSync(path.join(this.pluginsDir, safeFile))) throw new Error('插件不存在');
+      if (!this.sourceExists(safeFile)) throw new Error('插件不存在');
       await this.reloadUnlocked(safeFile);
     });
   }
@@ -932,7 +954,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
   async setEnabled(file: string, on: boolean): Promise<void> {
     const safeFile = this.resolveSafePluginFile(file);
     return this.withFileLock(safeFile, async () => {
-      if (!this.managed.has(safeFile) && !fs.existsSync(path.join(this.pluginsDir, safeFile))) throw new Error('插件不存在');
+      if (!this.managed.has(safeFile) && !this.sourceExists(safeFile)) throw new Error('插件不存在');
       const entry = this.ensureEntry(safeFile);
       if (entry.disposalError) throw new Error(entry.disposalError);
       const prevCfg = this.savedConfigs[entry.id];
@@ -991,7 +1013,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     const core = this.coreMetas.find((m) => m.name === idOrFile);
     const key = core?.name ?? this.resolveSafePluginFile(idOrFile);
     return this.withFileLock(key, async () => {
-      if (!core && !fs.existsSync(path.join(this.pluginsDir, key))) throw new Error('插件不存在');
+      if (!core && !this.sourceExists(key)) throw new Error('插件不存在');
       const target = core ?? this.ensureEntry(key);
       const id = 'file' in target ? target.id : target.name;
       const previous = this.savedConfigs[id]?.config;
@@ -1008,7 +1030,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     const core = this.coreMetas.find((meta) => meta.name === idOrFile);
     if (core) return { key: core.name, schema: core.schema, core };
     const file = this.resolveSafePluginFile(idOrFile);
-    if (!fs.existsSync(path.join(this.pluginsDir, file))) {
+    if (!this.sourceExists(file)) {
       // Chat-side approval targets retain their original ids even when an
       // extension is supplied as a child of an installed distribution package.
       const member = pluginIdOfSafeFile(file);
@@ -1072,19 +1094,22 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
 
   listSnapshots(file: string): string[] {
     const safeFile = this.resolveSafePluginFile(file);
+    if (this.bundled.sourceDir(safeFile) === this.bundled.dir) return [];
     return listPluginSnapshots(this.historyDir, safeFile);
   }
 
   async snapshot(file: string): Promise<string> {
     const safeFile = this.resolveSafePluginFile(file);
-    return this.withFileLock(safeFile, async () =>
-      createPluginSnapshot(this.pluginsDir, this.historyDir, safeFile),
-    );
+    return this.withFileLock(safeFile, async () => {
+      this.bundled.assertUserId(pluginIdOfSafeFile(safeFile));
+      return createPluginSnapshot(this.pluginsDir, this.historyDir, safeFile);
+    });
   }
 
   async rollback(file: string, ts?: string): Promise<void> {
     const safeFile = this.resolveSafePluginFile(file);
     return this.withFileLock(safeFile, async () => {
+      this.bundled.assertUserId(pluginIdOfSafeFile(safeFile));
       if (!fs.existsSync(path.join(this.pluginsDir, safeFile))) throw new Error('插件不存在，不能从快照恢复已卸载插件');
       const { revision } = resolvePluginSnapshot(this.historyDir, safeFile, ts);
       await this.reloadUnlocked(safeFile, { snapshot: revision });

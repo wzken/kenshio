@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { DropdownMenu } from './ui/coss';
 import { MemoryNavigation } from './MemoryNavigation';
+import { UpdateNotice, VersionButton } from './StudioUpdates';
 import { PRIMARY_NAV_ITEMS, resolveExtensionIcon, type ExtPageDescriptor, type PrimaryNavId, type ResolvedRoute, type SubTabSpec } from '../navigation';
 import './studio-navigation.css';
 
@@ -89,13 +90,14 @@ export function StudioNavigation({ route, activeExtension, title, compact, drawe
       </nav>
       <footer>
         <button type="button" className="studio-link" title="系统设置" aria-label="系统设置" aria-current={route.nav === 'system' && !activeExtension ? 'page' : undefined} onClick={() => navigate('system')}><Settings /><span>系统设置</span></button>
-        {!compact && <div className="studio-version"><span>v{version}</span><span data-safe={safeMode}>{safeMode ? '安全模式' : '在线'}</span></div>}
+        <VersionButton version={version} compact={compact} safeMode={safeMode} closeDrawer={drawer ? toggleSidebar : undefined} />
       </footer>
     </aside>
     <header className="studio-toolbar">
       <button type="button" className="studio-icon lg:hidden" onClick={toggleSidebar} aria-controls="studio-menu" aria-expanded={drawer} aria-label="打开侧边栏"><Menu /></button>
       <span className="studio-current lg:hidden">{title}</span>
       <button type="button" className="studio-search" aria-label="搜索功能和配置" onClick={openSearch}><Search /><span>搜索功能和配置</span><kbd>⌘ K</kbd></button>
+      <UpdateNotice />
       {available('chat') && <button type="button" className="studio-tool" onClick={isChat ? returnFromChat : () => navigate('chat')}>
         {isChat ? <ArrowLeft /> : <MessageCircle />}{isChat ? '返回' : '聊天'}
       </button>}

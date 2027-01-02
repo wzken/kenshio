@@ -38,6 +38,7 @@ import {
   evaluateProactivePolicy,
 } from './policy.ts';
 import { evaluateProactiveRhythm } from './rhythm.ts';
+import { actorWork } from '../../runtime/update-idle.ts';
 
 export interface FollowupDirectiveRecord {
   personaId?: string;
@@ -170,6 +171,7 @@ function parseDirective(raw: string): DirectiveState | undefined {
 }
 
 export function createProactiveScheduler(options: ProactiveSchedulerOptions): ProactiveScheduler {
+  const work = actorWork(options.actor);
   const now = options.now ?? (() => Date.now());
   const planningSignal = options.signal;
   const db = options.db;
@@ -381,7 +383,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     if (!decision.allow) return 0;
     const action = await actionFor(scopeKey, config, at, report, decision, rhythm, personaContext);
     planningSignal?.throwIfAborted();
-    if (action.tier === 'silent') return 0;
+    if (work.draining() || action.tier === 'silent') return 0;
     const impulse: UnifiedImpulse = {
       id: care ? `care-attempt:${randomUUID()}` : `proactive-native-${scopeKey}-${at}`,
       kind: 'proactive',
@@ -427,7 +429,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
     return 1;
   }
 
-  return {
+  const scheduler: ProactiveScheduler = {
     inspectCare(scopeKey, at, draft) {
       const config = scopeConfig(scopeKey);
       return config ? careProbe(scopeKey, at, config, draft).view : invalidCareTimezone(db, scopeKey, at, draft).view;
@@ -464,6 +466,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
 
       const batches = [...grouped.values(), ...loopBatches];
       for (const items of batches) {
+        if (work.draining()) break;
         const scopeKey = items[0]!.row.scope_key;
         const openLoopId = items[0]?.state.openLoopId;
         due += items.length;
@@ -567,6 +570,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
           continue;
         }
 
+        if (work.draining()) break;
         const claimAt = Math.max(at, now());
         const { claimed, deliveryKey } = db.transaction(() => {
           const claimed = records.filter((record) => claimStmt.run(claimAt, record.atomId, at).changes === 1);
@@ -639,6 +643,7 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
 
       planningSignal?.throwIfAborted();
       for (const scopeKey of await nativeScopes()) {
+        if (work.draining()) break;
         if (chatTypeOf(scopeKey) !== 'private') {
           enqueued += await runNativeScope(scopeKey, at, plans);
           continue;
@@ -682,6 +687,14 @@ export function createProactiveScheduler(options: ProactiveSchedulerOptions): Pr
          VALUES (?, 'directive', ?, ?, ?, ?, '{}', ?, ?)`,
       ).run(id, input.scopeKey, input.visibility, input.reason, JSON.stringify(directive), now(), personaId);
       return id;
+    },
+  };
+  return {
+    ...scheduler,
+    async tick(at) {
+      if (work.draining()) return { due: 0, scopes: 0, enqueued: 0, deferred: 0, reclaimed: 0, plans: [] };
+      const finished = work.begin();
+      try { return await scheduler.tick(at); } finally { finished(); }
     },
   };
 }

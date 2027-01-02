@@ -11,6 +11,7 @@ import { bundles } from '../src/shared/bundles.ts';
 import { packageFields } from '../src/host/modules.ts';
 import { readPluginArchive } from '../src/plugins/webui/plugin-archive.ts';
 import { parsePackageFiles } from '../src/plugins/webui/plugin-package-schema.ts';
+import { officialModules } from './official-plugin-files.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version;
@@ -26,16 +27,8 @@ const permissions = {
 };
 
 export async function buildPackages() {
-  const directories = {
-    'ext-cron': ['scheduling'],
-    'ext-persona-evolve': ['block'],
-    'ext-persona-learn': ['learn', 'sampler'],
-    'ext-qq-actions': ['approval', 'defs', 'params', 'permissions', 'target'],
-    'ext-qq-sense': ['face-names', 'parser'],
-    'ext-research': ['abort', 'budget', 'config', 'evidence', 'ledger', 'providers', 'router', 'routes', 'tools'],
-    'ext-subagent': ['background', 'collaboration', 'tool-policy'],
-    'ext-webchat': ['history', 'uploads', 'deliveries'],
-  };
+  const distributed = fs.existsSync(path.join(root, 'build-info.json')) || fs.existsSync(path.join(root, 'bundled-plugins'));
+  const pluginRoot = distributed ? 'bundled-plugins' : 'plugins';
   const result = new Map();
   for (const group of bundles) {
     if (!group.modules.length) continue;
@@ -43,14 +36,14 @@ export async function buildPackages() {
     const entries = {};
     const imports = [];
     for (const id of group.modules) {
-      const files = directories[id] ? ['index', ...directories[id]].map(file => `${id}/${file}.ts`) : [`${id}.ts`];
+      const { files } = officialModules.get(id);
       const entry = files[0];
       for (const file of files) {
-        const filename = path.join(root, 'plugins', file);
+        const filename = path.join(root, pluginRoot, file);
         if (!fs.lstatSync(filename).isFile() || fs.realpathSync(filename) !== filename) throw new Error(`Not a regular file: ${file}`);
         entries[`modules/${file}`] = fs.readFileSync(filename);
       }
-      const member = await import(pathToFileURL(path.join(root, 'plugins', entry)).href);
+      const member = await import(pathToFileURL(path.join(root, pluginRoot, entry)).href);
       if (member.packageId !== group.id || member.name !== id) throw new Error(`Mismatched package identity: ${id}`);
       imports.push(`import * as member${modules.length} from './modules/${entry}';`);
       modules.push(member);

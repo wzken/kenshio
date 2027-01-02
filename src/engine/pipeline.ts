@@ -29,6 +29,7 @@ import {
 import { bindSlashArgs, ToolDeniedError, ToolRegistry } from './tool-registry.ts';
 import { runToolGuard, runToolPostHooks, runToolPreHooks } from './tool-interception.ts';
 import { installControlTools, trackTurns, TurnControl } from './pipeline-control.ts';
+import { createUpdateDialog, updateRequest } from './update-dialog.ts';
 import { evaluateSafetyGate } from './nodes/safety-gate.ts';
 import { createDeadline, raceWithSignal } from './timeout.ts';
 import { matchCommandPrefix, normalizeWakePrefixes, stripLeadingBotMention } from './wake-prefix.ts';
@@ -432,6 +433,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
   });
   /** 在途回合（/stop 归属校验）。 */
   private readonly turns = new TurnControl();
+  private readonly updateDialog: ReturnType<typeof createUpdateDialog>;
   private readonly waiters = new Map<string, PendingReplyWaiter>();
   private nextHookId = 1;
   private nextRuleSeq = 1;
@@ -440,6 +442,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
     super(ctx, 'pipeline');
     this.ownerCtx = ctx;
     this.config = config;
+    this.updateDialog = createUpdateDialog(ctx, this.registry);
 
     const untrack = trackTurns(ctx, this.turns);
     ctx.effect(() => () => {
@@ -648,12 +651,13 @@ class PipelineServiceImpl extends Service implements PipelineService {
   }
 
   isSlashOnlyCommand(text: string, chatType?: UnifiedMessageEvent['chatType'], isAtBot?: boolean): boolean {
+    if (updateRequest(text, this.config)) return true;
     const parsed = this.commandOf(text, chatType, isAtBot);
     return parsed !== undefined && this.registry.findBySlash(parsed.cmd)?.entry.spec.slashOnly === true;
   }
 
   /**
-   * v2 主线唯一控制面入口：SafetyGate → 斜杠直通。
+   * v2 主线唯一控制面入口：SafetyGate → 本地更新控制 → 斜杠直通。
    * 返回 true 表示事件已被消费，不得再进 8 节点状态图。
    */
   async handleControl(event: UnifiedMessageEvent, signal?: AbortSignal): Promise<boolean> {
@@ -678,6 +682,12 @@ class PipelineServiceImpl extends Service implements PipelineService {
       if (safety.reply && !safety.silent && !ignoredBroadcast) {
         try { await event.reply(safety.reply); } catch { /* reply failure must not unblock */ }
       }
+      return true;
+    }
+    // Even rejected, pasted or quoted confirmations stop here, before tools, waiters and memory.
+    const update = updateRequest(event.text, this.config, event.quoted?.text, enrichedText);
+    if (update) {
+      await this.updateDialog(event, update, signal);
       return true;
     }
     // 已注册的同名指令在聊天唤醒判断前执行。

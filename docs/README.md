@@ -10,6 +10,7 @@
 | --- | --- |
 | 判断是否适合自己的场景 | [什么是栞汐](guide/what-is-kenshio.md) · [路线图](guide/roadmap.md) |
 | 安装、登录、修改密码 | [Docker 部署](container.md) · [源码与控制台](guide/webui.md) · [排障](FAQ.md) |
+| 查看版本、推迟提醒或安排更新 | [版本与更新](subsystems/updates.md) · [管理员私聊](changes/update-chat.md) · [宿主切换和回退](changes/update-activation.md) |
 | 接上第一个聊天模型 | [模型提供商](guide/providers.md) · [主备路由](changes/route-pickers.md) |
 | 网页发送后断线，或想接着改文件 | [先核对是否收到，再按交付版本续改](guide/webui.md#网页聊天与文件续改) · [查找消息与建分支](changes/chat-v23.md) |
 | 接入机器人 | [QQ / OneBot v11](guide/platform-qq.md) · [Telegram](guide/platform-telegram.md) · [QQ 能力检测](changes/qq-detection.md) · [平台收发说明](changes/platform-continuity.md) |

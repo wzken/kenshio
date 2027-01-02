@@ -103,7 +103,7 @@ export function defaultRuntimeProfile(options: RuntimeProfileOptions): readonly 
     {
       plugin: maintenanceRuntime,
       config: { dataDir: options.dataDir, cacheMaxMb: options.cacheMaxMb } satisfies MaintenanceRuntimeConfig,
-      services: [],
+      services: ['updates'],
     },
     {
       plugin: adapterLifecycleRuntime,

@@ -1,7 +1,6 @@
 import * as React from 'react';
 import {
   AlertTriangle,
-  ArrowUpCircle,
   Clock,
   Globe,
   HardDrive,
@@ -31,6 +30,7 @@ import {
 import { api, cn, errorCopy, formatUptime, setAuthToken } from '../lib/utils';
 import { SECRET_PLACEHOLDER } from '../lib/secret-placeholder';
 import { AppearancePanel } from './AppearancePanel';
+import { UpdateCard } from '../components/StudioUpdates';
 import { SecurityMaintenancePanel } from './SecurityMaintenancePanel';
 import type { TextureMode } from '../lib/palettes';
 import type {
@@ -44,6 +44,7 @@ export interface SystemViewProps {
   admins: AdminEntry[];
   status: StatusData;
   onReload: () => Promise<void>;
+  onShowUpdates?: () => void;
   showToast: (text: string, type?: 'info' | 'error' | 'success') => void;
   subTab?: string;
   paletteId?: string;
@@ -111,6 +112,7 @@ export function SystemView({
   admins,
   status,
   onReload,
+  onShowUpdates,
   showToast,
   subTab,
   paletteId = 'graphite',
@@ -329,7 +331,10 @@ export function SystemView({
     return <SecurityMaintenancePanel section="security" showToast={showToast} />;
   }
   if (subTab === 'maintenance') {
-    return <SecurityMaintenancePanel section="maintenance" showToast={showToast} />;
+    return <div className="mx-auto max-w-5xl space-y-4">
+      <UpdateCard />
+      {status.routeOwners.includes('ext-maintenance') && <SecurityMaintenancePanel section="maintenance" showToast={showToast} />}
+    </div>;
   }
 
   return (
@@ -778,18 +783,17 @@ export function SystemView({
         </div>
       </section>
 
-      {/* Card 5: Core Version & A/B Hot Swap Update */}
+      {/* Runtime information and manual restart are separate from version updates. */}
       <section className="rounded-[14px] border border-[var(--coss-border)] bg-[var(--coss-surface)] p-5 shadow-[var(--coss-shadow-xs)] space-y-4">
         <div>
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <CardTitle className="flex items-center gap-2">
-                <ArrowUpCircle className="size-4 text-[var(--coss-brand-fg)]" />
-                版本与更新
+                运行环境
               </CardTitle>
-              <CardDescription>
-                查看当前核心版本与运行环境；升级通过替换 Docker 镜像完成
-              </CardDescription>
+              {onShowUpdates && <button type="button" onClick={onShowUpdates} className="mt-1 cursor-pointer text-[13px] text-[var(--coss-brand-fg)] hover:underline">
+                前往「备份与诊断」查看版本与更新
+              </button>}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <Button

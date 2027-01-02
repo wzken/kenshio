@@ -80,7 +80,8 @@ const NAV_COMMANDS: Array<{
   { id: 'conversations', label: '对话记录', hint: '查看群聊、私聊和已保存的回复', keywords: 'history 会话 对话 群消息 聊天 上下文', nav: 'observability', subTab: 'conversations', icon: MessageSquare },
   { id: 'logs', label: '实时日志', hint: '查看系统实时输出流', keywords: 'logs console 日志 排查', nav: 'observability', subTab: 'logs', icon: ScrollText },
   { id: 'approvals', label: '待审批队列', hint: '处理高危操作人工裁决', keywords: 'approvals 审批 授权', nav: 'overview', subTab: 'approvals', icon: ShieldAlert },
-  { id: 'system', label: '系统设置', hint: '代理、镜像、安全与版本更新', keywords: 'system settings proxy 系统 代理 更新', nav: 'system', subTab: 'general', icon: Settings },
+  { id: 'system', label: '系统设置', hint: '代理、镜像与安全', keywords: 'system settings proxy 系统 代理', nav: 'system', subTab: 'general', icon: Settings },
+  { id: 'maintenance', label: '备份与诊断', hint: '版本与更新、系统维护', keywords: 'version update 更新提醒 升级 备份 恢复', nav: 'system', subTab: 'maintenance', icon: Database },
 ];
 
 const CONFIG_COMMANDS: Array<{

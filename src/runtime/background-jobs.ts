@@ -18,6 +18,7 @@ import type {
 
 export interface BackgroundJobsOptions {
   db: Database;
+  work?: { draining(): boolean; begin(): () => void };
   media?: MediaVault;
   now?: () => number;
   intervals?: {
@@ -132,6 +133,8 @@ export function startBackgroundJobs(options: BackgroundJobsOptions): BackgroundJ
   };
 
   async function runPrune(): Promise<void> {
+    if (options.work?.draining()) return;
+    const finish = options.work?.begin();
     try {
       const at = now();
       // 1) effect_outbox GC：清理过期的已送达记录和遗留的后台投递认领。
@@ -193,6 +196,8 @@ export function startBackgroundJobs(options: BackgroundJobsOptions): BackgroundJ
       }
     } catch (err) {
       log.warn('GC 失败（下一轮重试）', err);
+    } finally {
+      finish?.();
     }
   }
 

@@ -4,7 +4,7 @@
 
 Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运行时能力。Profile 条目声明实现插件、配置、服务断言和可选的热更新回调。插件 fiber 持有自身注册项和异步资源。
 
-[可选 Compose 方案改放子目录](../changes/repository-layout.md)只调整部署命令；宿主入口、装配顺序和容器内的配置、插件、工作区及守护状态路径不变。
+[可选 Compose 方案](../changes/repository-layout.md)仍共用默认服务。2.7.0-dev 的镜像和完整发行包将官方模块放在只读 `bundled-plugins/`，原 `plugins/` 保持可写，配置、工作区及守护状态仍按原位置挂载。源码检出不移动官方文件。
 
 [原生宿主](../../src/host/context.ts)以一个应用级服务表和事件总线管理基础能力。`Context` 为调用者作用域，`Service` 的注册操作绑定调用者而非服务提供者。`ctx.fiber` 是本地 `PluginScope`；`PluginState` 为命名状态，不再读取外部运行时的数字枚举。依赖消失时先清理消费者，提供者恢复后重新激活等待中的实例；显式销毁的实例不会恢复。内部模块和发行包通过[原生 SDK](../../src/host/modules.ts)共用该机制。安装和回退见[目录插件包](../plugin-packages.md)。
 
@@ -12,9 +12,13 @@ Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运�
 
 `memory-system` 挂载时注册[本人记忆与关心控制](../../src/engine/memory-dialog.ts)和[质量样本清理](../../src/ledger/quality.ts)。仅读取和仅会话历史下仍允许撤回、清理过期样本，但不能新增学习或采样。卸载时终止在途识别并清除记忆与关心的待确认请求。结构初始化与恢复检查共用[账本格式校验](../../src/ledger/schema.ts)。
 
-卸载时对代码和选定数据目录先同级暂存再清理。仅普通文件可有 OverlayFS 跨层设备号差异，目录递归仍拒绝跨设备。见[卸载与挂载检查](../changes/plugin-removal.md#overlayfs-目录清理)。
+卸载用户目录包时对代码和选定数据目录先同级暂存再清理。仅普通文件可有 OverlayFS 跨层设备号差异，目录递归仍拒绝跨设备。见[卸载与挂载检查](../changes/plugin-removal.md#overlayfs-目录清理)。
 
 `createKernel()` 依次装配 Foundation、Memory 和 Runtime Profile。默认 Runtime Profile 首先挂载 `plugin-manager`，随后挂载消费该服务的 WebUI。运行时必需服务通过检查后，`user-plugin-loader` 调用插件管理服务加载本地扩展。插件管理器持有扩展的 fiber，负责扩展热重载与卸载。
+
+[官方与用户模块](../changes/bundled-plugins.md)仍由同一加载器装配。[目录索引](../../src/plugins/webui/plugin-bundled.ts)先保留官方 ID，后枚举用户入口；用户同名、大小写变体、另一种文件形态或重叠套件只报冲突，不执行、不删除、不迁移。官方模块沿用独立 ID 和配置，`isCore: false`、`lifecycle.kind: 'bundled'`。热重载从只读根创建 `plugins/.copy-*` 副本，同级相对依赖也来自官方根。没有 `bundled-plugins/` 时仍只扫描 `plugins/`。
+
+[维护运行时](../../src/plugins/maintenance-runtime.ts)提供 `updates`，在作用域释放时停止检查；它不依赖业务扩展 `ext-maintenance`。登录主控制台的「系统设置 → 备份与诊断 → 版本与更新」、侧栏版本按钮、顶栏提醒和管理员本人私聊共用服务端状态，各入口独立鉴权。默认检查稳定版并提醒；源码与 Docker 只查不换。只有宿主明确允许的受管 Linux 完整发行包支持稳定版自动更新。宿主授权、预检与重启验证见[版本与更新](updates.md)。
 
 默认 Foundation Profile 装配 `lifecycle`、`logging`、`approval`、`auth`、`storage-sqlite`、`llm-router`、`embed-builtin` 和 `pipeline`。Linux 上设置 `KENSHIO_LOCAL_SANDBOX=1` 时还会装配 `local-sandbox`。`KernelOptions.foundationProfile` 可选择提供同一服务的实现。内置 Embedding 和本地沙箱均为可选项。
 
@@ -47,13 +51,15 @@ v2.2 中[人格管理](../changes/persona-free.md)的基本操作由 `conversati
 - Runtime Profile 可省略主动调度、维护、适配器生命周期、媒体 Studio 和聊天配置工具。省略聊天配置插件时，启动跳过工具注册，核心插件面板显示 disabled。
 - 默认 Runtime Profile 在普通模式下选用 `user-plugin-loader`，在安全模式下省略。`KernelOptions.loadUserPlugins` 可覆盖模式默认值。自定义 Runtime Profile 可省略该条目以跳过自动加载。`loadUserPlugins: false` 会从所选清单移除内置加载器。
 - 「已安装」每个实际扩展一张卡，加载失败单列，核心服务另列且不可直接停用。`enabled` 为保存的启停意愿，不保证已运行；`status` 单独表示加载结果。卡片、弹窗和冷启动共用同一配置，只有置顶保存在浏览器。见[插件启停与定向更新](../changes/plugin-controls.md)。
-- [插件删除与重置](../changes/plugin-removal.md)沿用对应文件的操作队列。只允许有匹配清单的独立目录包删除代码，先确认实例安全停止再移出目录；源码只可按选项清理并停用，核心不可操作。保留配置以原 ID 停用保存，同 ID 新装必须明确确认复用，不会自动启动或恢复快照。
+- [插件删除与重置](../changes/plugin-removal.md)沿用对应文件的操作队列。只允许有匹配清单的独立目录包删除代码，先确认实例安全停止再移出目录；用户目录中的源码只可按选项清理并停用。核心服务与只读官方模块均不提供删除或清理。官方模块也拒绝同名安装、用户代码快照和回滚。用户包保留配置以原 ID 停用保存，同 ID 新装必须明确确认复用，不会自动启动或恢复快照。
 - [工作区授权](../changes/workspace-access.md)从登录主控制台按完整会话键增减 `studioScopes`。插件管理器按实际安装单位加锁、比较旧字段并热重载；目录套件的字段使用模块前缀。只读文件接口不接受授权操作。WebChat 按原会话的助手消息核验[交付版本](../changes/workspace-access.md#交付版本与继续编辑)，不授予目录权限；继续编辑仍受入站附件权限和配额约束。
 - [QQ 能力检测](../changes/qq-detection.md)由 `ext-qq-notify` 提供，仅在打开检测页面或刷新时调用固定的五项只读查询。生命周期提供连接状态，平台注册表提供对应实例的动作声明。未检测、离线和不支持分开呈现。
 - [控制台配色](../changes/studio-palettes.md)使用浏览器的本地偏好，不属于服务端插件配置；预览不改变已保存主题或运行服务。
 - 以 `KENSHIO_SAFE_MODE=1` 启动 `boot.mjs` 时，首次启动和重启后的子进程都启用安全模式。连续崩溃也会触发自动安全模式，健康运行后以退出码 `42` 请求重启会解除自动状态。环境变量设为 `0` 时，连续崩溃保护仍然生效。
 
 ## 失败行为
+
+已有账本在开启 WAL 前核对结构，格式 9 不能直接进入格式 10；更新预检也不迁移数据库。保留原部署，按[隔离试用与回退](../changes/memory-p7.md#部署与回退)处理。官方入口异常时不回退到同名用户代码。运行中的官方模块配置激活失败时，管理器只使用上次有效配置和官方源码尝试恢复，单独报告磁盘配置恢复结果，不改写旧挂载或官方源码。
 
 插件启动异常、依赖未满足、服务断言失败和必需服务缺失都使启动失败。装配器按倒序释放本阶段已挂载的 fiber 并移除登记。单个 cleanup 失败时仍会继续释放其他 fiber，启动方收到原始异常。扩展加载器与 Runtime Profile 共用同一回滚范围。Kernel 随后释放根 fiber。各插件的 cleanup 负责异步资源的停止和排空。三个 Profile 间的内置插件名称必须唯一。重名会在 Runtime Profile 挂载前拒绝启动，并清理已挂载的基础和记忆插件。
 
@@ -68,5 +74,6 @@ WebUI 等待端口绑定后完成挂载，绑定失败进入启动回滚。卸�
 - 实现见 [kernel.ts](../../src/kernel.ts)、[foundation-profile.ts](../../src/foundation-profile.ts)、[plugin-profile.ts](../../src/plugin-profile.ts)、[memory-profile.ts](../../src/memory-profile.ts) 和 [runtime-profile.ts](../../src/runtime-profile.ts)。
 - 回归测试覆盖默认启动、认证替换、可选能力省略、Studio 配置热更新和启动失败后的资源释放。运行 `npx vitest run tests/foundation-profile.test.ts tests/memory-profile.test.ts tests/runtime-profile.test.ts tests/architecture-v2.test.ts`。
 - 管理器关停时的配置写入与扩展热重载由 `npx vitest run tests/plugin-manager-lifecycle.test.ts tests/plugin-directory.test.ts` 验证。
+- [发行模块回归](../../tests/plugin-bundled.test.ts)覆盖只读导入、相对依赖、同名冲突、安装与回滚保护及停用后的配置恢复。运行 `npx vitest run tests/plugin-bundled.test.ts --maxWorkers=1`。
 - 配置损坏、文件丢失与恢复后的保存由 `npx vitest run tests/plugin-manager-config-integrity.test.ts` 验证。
 - `npx vitest run tests/boot-state-machine.test.ts` 使用独立临时目录中的子进程验证显式安全模式跨重启生效，以及连续崩溃触发自动安全模式。

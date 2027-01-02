@@ -1,5 +1,11 @@
 # Kenshio 更新日志
 
+## 2.7.0-dev · 版本与更新（未发布）
+
+在「系统设置 → 备份与诊断」、侧栏版本号和右上角提醒查看同一份更新状态。管理员也可在 QQ 好友或 Telegram 本人私聊中发送 `/update`。默认只提醒，手动检查、推迟同版提醒和切换渠道无需配置宿主。
+
+新发行布局将官方插件与用户目录分开。已纳管的 Linux 完整包支持验签、预检、离线演练、空闲切换和开放业务前的有限回退。源码、Docker、未纳管或旧格式安装不原地自更新。**不支持账本 9 → 10 自动迁移。** [使用说明、权限与验证边界](docs/subsystems/updates.md)
+
 ## 未发布 · 对话连续性与执行结果核对
 
 模型明确拒绝不再换候选重送；下一条独立消息可以继续聊，不必清空整个会话。本人可在聊天中换话题、回退近期窗口、补全提醒时间，或直接问「你刚才做了什么」。QQ 撤回、Telegram 编辑、网页断线与文件版本按真实来源处理；任务完成和消息送达分开核对。定时备份会先做隔离演练。详见[使用场景、适用范围与验证](docs/changes/platform-continuity.md)。
@@ -38,7 +44,7 @@
 
 ## 未发布 · 仓库目录整理
 
-默认 `docker compose up -d --build --wait` 命令不变。仓库根目录仅保留默认部署文件，可选方案移到 `docker/compose/`，可选环境模板移到 `docker/env/`。使用 Slim、Standard 或 Full 的部署脚本请按[新路径](docs/container.md#选择部署方式)更新并指定 `--project-directory .`，不要移动已有数据或更换项目名。已发布的 v2.6.0 包继续使用包内说明。
+默认 `docker compose up -d --build --wait` 命令不变。仓库根目录仅保留默认部署文件，可选方案移到 `docker/compose/`，可选环境模板移到 `docker/env/`。使用 Slim、Standard 或 Full 的部署脚本请按[新路径](docs/container.md#选择部署方式)更新并指定 `--project-directory .`，不要移动已有数据或更换项目名。v2.6.0 保留源码标签与历史发行说明，手头已有的旧包以包内说明为准。
 
 架构和扩展索引移入 `docs/`，贡献与安全说明移入 `.github/`。详见[目录与验证说明](docs/changes/repository-layout.md)。
 

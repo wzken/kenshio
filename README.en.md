@@ -3,7 +3,11 @@
 <p align="center"><strong>A self-hosted AI assistant with long-term memory you can trace back to the conversation.</strong></p>
 
 <p align="center">
-  <a href="README.md">简体中文</a> · English · <a href="https://github.com/wzken/kenshio/releases">Releases</a> · <a href="docs/README.md">Documentation (Chinese)</a> · <a href="https://github.com/wzken/kenshio/issues">Issues</a>
+  <a href="docs/subsystems/updates.md"><img alt="Development build 2.7.0-dev" src="https://img.shields.io/badge/Kenshio-v2.7.0--dev-117d79"></a>
+</p>
+
+<p align="center">
+  <a href="README.md">简体中文</a> · English · <a href="docs/subsystems/updates.md">Updates</a> · <a href="docs/README.md">Documentation (Chinese)</a> · <a href="https://github.com/wzken/kenshio/issues">Issues</a>
 </p>
 
 **Kenshio** works in a browser on its own, or with multiple QQ (OneBot v11) and Telegram accounts. Bring a chat model and run the assistant on one machine. It stores memories in SQLite and does not need a separate database or vector service. The interface and detailed guides are primarily in Chinese.
@@ -14,7 +18,9 @@
 
 ## Start with Docker Compose
 
-> This development build requires [ledger schema 10](docs/changes/memory-p7.md). Use a separate deployment with an empty data directory. Schema 9 is rejected, not migrated. Keep the previous application and its data together.
+> **2.7.0-dev is a development build. There is no new release package to download yet.** Only the [source tag](https://github.com/wzken/kenshio/tree/v2.6.0) and [historical notes](CHANGELOG.md) for v2.6.0 are retained, not the old release assets. The steps below build from source.
+>
+> **Ledger schema 9 cannot be upgraded in place to [schema 10](docs/changes/memory-p7.md).** Both startup and update preflight reject incompatible data. Keep the old code and data together. Use a separate Compose project, empty data directory and fresh volumes for testing.
 
 For a fresh Linux installation, use Git, Docker Engine and Compose v2 with `--wait` support. The default build downloads embedding weights and Python libraries. For a smaller image, see the [Slim option](docs/container.md).
 
@@ -38,12 +44,16 @@ Alternatively, run `npm ci --legacy-peer-deps`, `npm run build:ui`, then `npm st
 - **Memory:** Inspect a [memory graph](docs/assets/space-lens.png), check the source of a claim, correct it, or pause learning. WebChat does not write long-term memories by default. Enable **允许写入记忆** in the WebChat plugin and check that **读写与学习** is active under **记忆与媒体 → 记忆设置**. Memory mode changes take effect after a restart.
 - **Models:** Choose [primary and fallback models](docs/assets/models.png) for six tasks, configure embeddings separately, and review token usage, cache hits and traces.
 - **Tools:** Connect MCP services, schedule jobs, delegate tasks and retrieve files delivered in chat. Browsing a full workspace requires an explicit grant.
-- **Plugins:** The source tree ships with [20 extensions](docs/PLUGINS.md). Do not install overlapping bundles. Separately installed packages support review, rollback, reinstall and removal. Plugins run in the host process; install trusted code only.
+- **Plugins:** You can enable, configure and reload [20 extensions](docs/PLUGINS.md) individually. Images and full releases load official code from read-only `bundled-plugins/`. It updates with the application, not through plugin removal or rollback. User packages stay in `plugins/`; conflicting copies are reported and skipped, never migrated or deleted. Source checkouts still load from `plugins/`. Plugins run in the host process; install trusted code only.
 
 ## Before you deploy or upgrade
 
+Check **系统设置 → 备份与诊断 → 版本与更新** (Settings → Backup and diagnostics → Version and updates) in the signed-in console. The version at the bottom of the sidebar and the update notice at the top right open the same details. Bot admins can also send `/update` for status or `/update check` to check now in a private chat with the bot on QQ (friends only) or Telegram.
+
+By default Kenshio checks GitHub for stable releases and **notifies without installing**. Source and Docker deployments can check for updates but cannot switch versions from the app. Build a new checkout or replace the image on the deployment host. Only a managed Linux installation of the full release archive can enable automatic stable updates, and only with explicit host permission. The development channel is preview-only. See [update policies and checks](docs/subsystems/updates.md).
+
 The console serves plain HTTP. Use an SSH tunnel or an HTTPS reverse proxy for remote access. Self-hosting does not prevent configured models and tools from receiving data. See the [security policy](.github/SECURITY.md).
 
-Back up more than the SQLite database: configuration, WebChat history, media, plugins and workspace files are separate. Default Compose uses a named volume for workspaces. **No legacy migration is provided.** Verify a copy before replacing an installation. Maintenance restores require an exact version match. The SDK contract number `3` is independent of the product version `2.6.0`.
+Back up more than the SQLite database: configuration, WebChat history, media, plugins and workspace files are separate. Default Compose uses a named volume for workspaces. **No legacy migration is provided.** Verify a copy before replacing an installation. Maintenance restores require an exact version match. SDK contract `3`, ledger schema `10` and application version `2.7.0-dev` are independent.
 
 [Architecture](docs/ARCHITECTURE.md) · [Plugin development](docs/guide/plugin-dev.md) · [Contributing](.github/CONTRIBUTING.md) · [MIT license](LICENSE)

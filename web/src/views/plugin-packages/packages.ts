@@ -2,7 +2,7 @@ import type { PluginConfigSchema, PluginItem } from '../../types.ts';
 
 export type PackageFilter = 'all' | 'disabled' | 'failed' | 'hasPage' | 'core';
 export type PluginModule = PluginItem & {
-  lifecycle?: { kind: 'package' | 'source'; source?: string; canClearData: boolean };
+  lifecycle?: { kind: 'package' | 'source' | 'bundled'; source?: string; canClearData: boolean };
   manifest?: { id?: string; repo?: string; author?: string; version?: string; description?: string; permissions?: string[] };
 };
 
@@ -35,6 +35,10 @@ export function canUpdate(plugin: PluginModule) {
   if (plugin.isCore || plugin.file !== `${plugin.id}/index.ts`) return false;
   if (plugin.lifecycle) return plugin.lifecycle.kind === 'package';
   return plugin.manifest?.id === plugin.id && Array.isArray(plugin.manifest.permissions);
+}
+
+export function canSnapshot(plugin: PluginModule) {
+  return !plugin.isCore && plugin.lifecycle?.kind !== 'bundled';
 }
 
 /** Never infer removal rights from a directory name or untrusted manifest. */

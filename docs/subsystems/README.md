@@ -9,6 +9,7 @@
 | 定时任务 | [cron.md](./cron.md) | `plugins/ext-cron/index.ts`、`scheduling.ts` | `npx vitest run tests/plugins/ext-cron.test.ts tests/plugins/cron-scheduling.test.ts` |
 | 子代理协作 | [subagents.md](./subagents.md) | `plugins/ext-subagent/`、`src/plugins/jobs/` | `npx vitest run tests/plugins/ext-subagent-background.test.ts tests/plugins/ext-subagent-queue.test.ts` |
 | 启动与 Profile 装配 | [profiles.md](./profiles.md) | `src/kernel.ts`、`src/foundation-profile.ts`、`src/plugin-profile.ts` | `npx vitest run tests/foundation-profile.test.ts tests/runtime-profile.test.ts tests/architecture-v2.test.ts` |
+| 版本、提醒与宿主更新 | [updates.md](./updates.md) | `src/runtime/update-service.ts`、`scripts/update.mjs` | `npx vitest run tests/update-service.test.ts tests/update-controller.test.ts tests/update-activation.test.ts` |
 | 隐私墙与认知账本 | [ledger-privacy-recall.md](./ledger-privacy-recall.md) | `src/ledger/privacy.ts`、`recall.ts`、`service.ts` | `npx vitest run tests/ledger/privacy.test.ts tests/ledger/recall.test.ts tests/ledger/supersede.test.ts` |
 | 四段式工作记忆 | [working-memory.md](./working-memory.md) | `src/ledger/working-memory.ts`、`src/engine/turn-runner.ts` | `npx vitest run tests/ledger/working-memory.test.ts tests/eval/final-prompt-golden.test.ts` |
 | 回复投递与 outbox | [effect-delivery.md](./effect-delivery.md) | `src/engine/effects.ts`、`src/engine/turn-runner.ts` | `npx vitest run tests/engine/effects-idempotency.test.ts tests/engine/live-turn.test.ts` |

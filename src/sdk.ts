@@ -18,6 +18,7 @@ export { registerPersonaSnapshotCleanup } from './studio/persona-api.ts';
 export { scopeKeyOf } from './engine/scope.ts';
 export { snapshotToolEvent } from './engine/persona-resolve.ts';
 export { registerOwnedTaskReader } from './engine/task-progress.ts';
+export { updateWork } from './runtime/update-idle.ts';
 export { containsLinkCode } from './shared/linked-code.ts';
 export type { RankedCandidate } from './plugins/storage-sqlite/segmenter.ts';
 export { createReranker } from './runtime/rerank.ts';
