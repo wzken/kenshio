@@ -12,6 +12,7 @@ import { openLedgerDb } from './ledger-test-utils.ts';
 const scopeKey = 'qq:group:101';
 const now = Date.UTC(2027, 1, 8);
 const minute = 60_000, hour = 60 * minute, day = 24 * hour;
+const ineligible = ['', '又要更新\n服务器了', '又要更新服务器了'.padEnd(201, '啊')];
 
 function setup() {
   const db = openLedgerDb();
@@ -68,6 +69,19 @@ it('uses only a first-person cue, softens it, expires it and accepts a newer rec
   say('我今天特别开心', now - 1000);
   expect(read()).toEqual({ toneCue: 'bright' });
   expect(read({ now: now + 16 * minute })).toEqual({});
+});
+
+it('only lets an affirmative change veto a settled cue, without refreshing it from the pending turn', () => {
+  const { say, read } = setup();
+  say('我今天有点累', now);
+  for (const [minutes, toneCue] of [[14, 'gentle'], [15, 'ease'], [44, 'ease']] as const) {
+    const at = now + minutes * minute;
+    for (const text of ['我今天有点累', '我好多了？', '我今天很开心？', '我好多了?', '“我好多了”', '他说我今天很开心', '我好\n多了']) {
+      expect(read({ text, now: at }), text).toEqual({ toneCue });
+    }
+    for (const text of ['我好多了。', '我今天很开心！']) expect(read({ text, now: at })).toEqual({});
+  }
+  expect(read({ text: '我今天有点累', now: now + 45 * minute })).toEqual({});
 });
 
 it('drops ineligible, quarantined, future, stale, ambiguous or untrusted self-reports before deriving tone', () => {
@@ -131,6 +145,17 @@ it('does not turn an unanswered post into disapproval; a verified criticism ease
   expect(read({ senderId: 'b' })).toEqual({});
 });
 
+it('checks exclusions and verified group stops even when the current text is unusable', async () => {
+  const { say, read, respond } = setup();
+  const replyToMessageId = await respond(say('晚上好', now - 2 * minute));
+  say('别插嘴', now - minute, 'b', { socialTarget: 'bot', replyToMessageId });
+  for (const text of ineligible) {
+    expect(read({ text, excluded: ['a'] })).toEqual({ muted: true });
+    expect(read({ text })).toEqual({ adjustment: -0.25 });
+    expect(read({ text, excluded: ['b'] })).toEqual({});
+  }
+});
+
 it.each(['short_text', 'meme', 'react'] as const)('only rests after a verified %s with a still-authorized source', async tier => {
   const { db, say, read, respond, feedback, trace } = setup();
   const source = say('好耶', now - minute, 'b');
@@ -139,7 +164,9 @@ it.each(['short_text', 'meme', 'react'] as const)('only rests after a verified %
     expect(read()).toEqual({});
     trace(source, 'pulse');
   } else await respond(source, tier);
-  expect(read()).toEqual({ rest: tier === 'short_text' ? 'play' : 'media' });
+  for (const text of ['该聊点什么', ...ineligible]) {
+    expect(read({ text })).toEqual({ rest: tier === 'short_text' ? 'play' : 'media' });
+  }
   expect(read({ excluded: ['b'] })).toEqual({});
   expect(read({ threadId: 'other' })).toEqual({});
   expect(read({ personaContext: { memoryMode: 'shared', personaId: 'other' } })).toEqual({});
@@ -157,6 +184,8 @@ it('lets a shared callback become background and then disappear without replayin
   say('稳得很', now - hour + 2000, 'b');
   const text = '又要更新服务器了';
   expect(read({ text }).callback).toBe('这次也稳得很吗');
+  expect(read({ text: text.padEnd(200, '啊') }).callback).toBe('这次也稳得很吗');
+  for (const line of ineligible) expect(read({ text: line })).toEqual({});
   const old = read({ text, now: now + 4 * day });
   expect(old.callback).toBeUndefined();
   expect(old.hint).toContain('不主动翻旧梗');

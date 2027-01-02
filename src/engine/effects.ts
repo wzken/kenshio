@@ -18,6 +18,7 @@ import { indexAtomFts } from '../ledger/indexes.ts';
 import { parseScopeKey, SAFE_SCOPE_KEY_RE } from '../ledger/privacy.ts';
 import { createCognitiveLedger } from '../ledger/service.ts';
 import { isMemoryRestricted } from '../ledger/memory-consent.ts';
+import { replySourceHold } from '../ledger/turn-continuity.ts';
 import { canonicalJson } from './canonical-json.ts';
 import { raceWithSignal } from './timeout.ts';
 
@@ -98,6 +99,7 @@ interface ReplySnapshot {
   adapterId?: string;
   personaId?: string;
   impulseId?: string;
+  sourceImpulseIds?: readonly string[];
   followupAtomIds?: readonly string[];
 }
 
@@ -109,6 +111,8 @@ function readReplySnapshot(raw: string | null): ReplySnapshot | undefined {
       || typeof value.text !== 'string'
       || (value.sessionOnly !== undefined && typeof value.sessionOnly !== 'boolean')
       || [value.adapterId, value.personaId, value.impulseId].some((field) => field !== undefined && typeof field !== 'string')
+      || (value.sourceImpulseIds !== undefined && (!Array.isArray(value.sourceImpulseIds)
+        || !value.sourceImpulseIds.every(id => typeof id === 'string' && id.length > 0)))
       || (value.followupAtomIds !== undefined && (!Array.isArray(value.followupAtomIds)
         || !value.followupAtomIds.every((id) => typeof id === 'string')))) return undefined;
     return value as ReplySnapshot;
@@ -205,6 +209,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
             adapterId,
             personaId: reply.personaId,
             impulseId: reply.impulseId,
+            sourceImpulseIds: reply.sourceImpulseIds,
             followupAtomIds: reply.followupAtomIds,
           } satisfies ReplySnapshot) : null;
           const claimSql = `INSERT OR IGNORE INTO effect_outbox
@@ -305,6 +310,7 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
               return { effect, ok: true, atomIds: [delivered.atom_id], receipt };
             }
             if (!snapshot) return failure('effect_reply_snapshot_unavailable', receipt);
+            const hold = snapshot.sourceImpulseIds && replySourceHold(outbox, snapshot.scopeKey, snapshot.personaId, snapshot.sourceImpulseIds);
             const atom = insertUtterance(outbox, {
               scopeKey: snapshot.scopeKey,
               personaId: snapshot.personaId,
@@ -314,6 +320,8 @@ export function createEffectDispatcher(options: EffectDispatcherOptions): Effect
               meta: {
                 source: 'reply.send',
                 ...(snapshot.impulseId ? { impulseId: snapshot.impulseId } : {}),
+                ...(snapshot.sourceImpulseIds ? { sourceImpulseIds: snapshot.sourceImpulseIds } : {}),
+                ...(hold ? { modelUse: hold } : {}),
                 ...(delivered.message_id ? { platformMessageId: delivered.message_id } : {}),
                 idempotencyKey: key,
               },

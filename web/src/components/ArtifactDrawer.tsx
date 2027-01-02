@@ -135,34 +135,36 @@ function ArtifactPreview({
   >({ status: 'loading' });
   const [copied, setCopied] = React.useState(false);
   const [zoom, setZoom] = React.useState(false);
+  // 收到消息时列表会重建；预览只依赖来源、交付版本和实际展示类型。
+  const { path, url, kind } = item;
+  const { cursor, path: deliveryPath, sha256 } = item.delivery ?? {};
+  const asText = isTextKind(item);
+  const notifyError = React.useEffectEvent(() => {
+    showToast('无法读取该次交付的版本，请回原对话确认或请助手重新交付。', 'error');
+  });
 
   React.useEffect(() => {
-    let cancelled = false;
-    let objectUrl = '';
     setCopied(false);
     setZoom(false);
-    if (!item.path) {
-      if (item.url && item.kind === 'image') {
-        setState({ status: 'image', url: item.url });
-      } else {
-        setState({ status: 'binary' });
-      }
-      return () => {
-        cancelled = true;
-      };
+    if (!path) {
+      setState(url && kind === 'image' ? { status: 'image', url } : { status: 'binary' });
+      return;
     }
+    const controller = new AbortController();
+    const { signal } = controller;
+    let objectUrl = '';
     const load = async () => {
       setState({ status: 'loading' });
       try {
-        if (!item.delivery) throw new Error('缺少版本记录');
-        const blob = await loadDelivery(sessionId, item.delivery);
-        if (cancelled) return;
-        if (item.kind === 'image') {
+        if (cursor === undefined || !deliveryPath || !sha256) throw new Error('缺少版本记录');
+        const blob = await loadDelivery(sessionId, { cursor, path: deliveryPath, sha256 }, signal);
+        if (signal.aborted) return;
+        if (kind === 'image') {
           objectUrl = URL.createObjectURL(blob);
           setState({ status: 'image', url: objectUrl });
           return;
         }
-        if (!isTextKind(item)) {
+        if (!asText) {
           setState({ status: 'binary' });
           return;
         }
@@ -171,23 +173,23 @@ function ArtifactPreview({
           return;
         }
         const text = await blob.text();
-        if (!cancelled) setState({ status: 'text', text });
+        if (!signal.aborted) setState({ status: 'text', text });
       } catch (err) {
-        if (!cancelled) {
+        if (!signal.aborted) {
           setState({
             status: 'error',
             message: errorCopy('此版已清理或无法核实', '请回原对话确认，不会显示同名的其他版本', err),
           });
-          showToast('无法读取该次交付的版本，请回原对话确认或请助手重新交付。', 'error');
+          notifyError();
         }
       }
     };
     void load();
     return () => {
-      cancelled = true;
+      controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [item, sessionId, showToast]);
+  }, [sessionId, path, cursor, deliveryPath, sha256, url, kind, asText]);
 
   const copy = async (text: string) => {
     try {

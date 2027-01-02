@@ -32,8 +32,15 @@ function relativePath(dataRoot: string, id: string, raw: string): string | undef
     const file = resolveToolSpill(dataRoot, raw, `web:${id}`);
     return file ? `data/cache/tool-spill/${path.basename(file)}` : undefined;
   }
-  const root = workspaceDirOf(dataRoot, `web:${id}`);
-  const relative = path.relative(root, path.resolve(root, raw)).split(path.sep).join('/');
+  const scope = `web:${id}`;
+  const root = workspaceDirOf(dataRoot, scope);
+  let local = path.relative(root, path.resolve(root, raw));
+  // 工作区交稿可返回真实绝对路径。仅解析配置根，保留根下各段供 readBytes 拒绝链接。
+  if (path.isAbsolute(raw) && (local.startsWith(`..${path.sep}`) || path.isAbsolute(local))) {
+    try { local = path.relative(workspaceDirOf(fs.realpathSync(dataRoot), scope), raw); }
+    catch { return; }
+  }
+  const relative = local.split(path.sep).join('/');
   if (!relative || relative.length > 200 || path.isAbsolute(relative) || /[:\\]/.test(relative)
     || relative.split('/').some(part => part.startsWith('.')) || isToolSpillPath(dataRoot, relative)) return;
   return relative;

@@ -112,6 +112,54 @@ it('换话题只推进本人、实例、线程和当前人格的下限；恢复�
   expect(db.prepare('SELECT DISTINCT topic FROM memory_consents').pluck().all()).toEqual(['工作']);
 });
 
+it('换话题按入站原话及其回复定界，别的话题和主聊天不能占用撤销位置', async () => {
+  const { db, control, view, send } = await setup();
+  const main = groupEvent({ platform: 'telegram', botUid: '9', sessionId: 'telegram:group:100' });
+  const topic = { ...main, threadId: '7' };
+  const other = { ...main, threadId: '8' };
+  const peer = { ...topic, senderId: 'bob' };
+  await send(peer, shared, [], 2);
+  for (const empty of [main, other]) {
+    expect(control('/重置', empty)).toContain('已经是新话题');
+    expect(view(empty)).toBeUndefined();
+  }
+  expect(db.prepare('SELECT count(*) FROM conversation_boundaries').pluck().get()).toBe(1);
+  await send(main);
+  await send(other);
+  expect(control('/重置', topic)).toContain('已为你');
+  expect(view(topic)).toEqual({ floorSeq: 3, excludedSeqs: [] });
+  expect(view(peer)).toBeUndefined();
+  expect(control('/重置', main)).toContain('已为你');
+  expect(view(main)?.floorSeq).toBe(5);
+  await send(other);
+  expect(control('/新话题', topic)).toContain('已经是新话题');
+  expect(control('/恢复上下文', topic)).toContain('已撤销');
+  expect(view(topic)).toBeUndefined();
+  expect(view(main)?.floorSeq).toBe(5);
+});
+
+it('换话题不计其他适配器、可见性、人格或未授权的原话及其回复', async () => {
+  const { db, control, view, send } = await setup();
+  await send();
+  await send(privateEvent(), independent);
+  const held = await send();
+  db.prepare("UPDATE atoms SET meta=json_set(meta,'$.modelUse','recalled') WHERE id=?").run(held.impulse.id);
+  const input = impulseFromEvent(privateEvent());
+  ingestAndEnrich(db, { ...input, adapterId: 'other' });
+  const inFlight = impulseFromEvent(privateEvent());
+  ingestAndEnrich(db, { ...inFlight, meta: { origin: 'inbound', modelUse: 'pending' } });
+  db.prepare(`INSERT INTO atoms (id,kind,scope_key,visibility,adapter_id,content,author_id,meta,created_at)
+    VALUES ('public','utterance','qq:private:u1','public','onebot','公开原话','u1','{"origin":"inbound"}',1)`).run();
+  db.transaction(() => changeMemoryTopic(db, input.scopeKey, '工作', true, 1))();
+  ingestAndEnrich(db, impulseFromEvent(privateEvent({ text: '工作情况' })));
+  expect(control('/重置')).toContain('已为你');
+  expect(view()).toEqual({ floorSeq: 2, excludedSeqs: [8] });
+  settleInputs(db, inFlight.scopeKey, [inFlight.id]);
+  expect(control('/新话题')).toContain('已经是新话题');
+  expect(control('/恢复上下文')).toContain('已撤销');
+  expect(view()).toBeUndefined();
+});
+
 it('只允许原地址本人直发，群聊要求真实艾特；旁听、转发、引用、别名地址与合成输入没有写权限', async () => {
   const { control, view, send } = await setup();
   await send();

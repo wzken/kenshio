@@ -253,12 +253,16 @@ export function socialHistory(input: HistoryInput): Signals {
   const scope = parseScopeKey(scopeKey);
   if (scope?.chatType !== 'group' || !/^(?:qq|telegram)(?:-[a-z][a-z0-9_]{0,23})?$/.test(scope.network)
     || !Number.isSafeInteger(now) || now < 0 || senderId === 'unknown' || !uid.test(senderId) || !personaContext?.personaId.trim()
-    || !['persona', 'shared'].includes(personaContext.memoryMode) || !text || text.length > MAX_TEXT || /[\p{C}]/u.test(text)) return {};
+    || !['persona', 'shared'].includes(personaContext.memoryMode)) return {};
   if (excluded && (excluded.length > 4096 || excluded.some(id => !uid.test(id)) || excluded.includes(senderId))) return { muted: true };
   try {
     const rows = recent(input, scope.network);
-    const signals = socialAffect(rows, senderId, now, compact(text));
-    if ((signals.adjustment ?? 0) < 0 || signals.rest || signals.toneCue === 'gentle' || signals.toneCue === 'ease') return signals;
-    return { ...signals, ...culture(rows, text, now) };
+    // An unusable caption cannot supply a topic or a self-report, but it must not
+    // bypass a verified stop or cooldown. Capture questions before compacting.
+    const current = text && text.length <= MAX_TEXT && !/[\p{C}]/u.test(text) ? text : '';
+    const question = /[?？]/u.test(current);
+    const signals = socialAffect(rows, senderId, now, compact(current), question);
+    if (!current || (signals.adjustment ?? 0) < 0 || signals.rest || signals.toneCue === 'gentle' || signals.toneCue === 'ease') return signals;
+    return { ...signals, ...culture(rows, current, now) };
   } catch { return { muted: true }; } // A failed permission check cannot turn into a fresh opportunity.
 }

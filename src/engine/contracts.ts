@@ -175,6 +175,8 @@ export type KernelEffect =
       replyToMessageId?: string;
       content: OutboundMessage;
       impulseId?: string;
+      /** Exact persisted inputs to this reply, including merged and injected turns. */
+      sourceImpulseIds?: readonly string[];
       personaId?: string;
       /**
        * 幂等键：同一 (scopeKey, idempotencyKey) 只会向平台投递一次。

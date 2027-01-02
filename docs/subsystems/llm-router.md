@@ -45,7 +45,7 @@
 
 - 聊天、图片描述及判定在同一路由实例内按模型 UID 隔离。端点参数、凭据或模型有效配置变化时替换记录，旧请求只能更新旧记录。配置指纹忽略对象键顺序和目录发现时间；仅重读相同配置不会抹掉故障。最多保留 512 个模型的记录，进程重启清空，无需迁移。
 - 同一模型 5 分钟内出现两次瞬态失败且期间没有成功，冷却 30 秒；较长的 `Retry-After` 可延至最多 5 分钟。计入网络、超时、限流、服务端和空响应；权限、额度、参数、上下文超限、内容拒绝、预算耗尽与调用方取消不记故障。计数基于实际尝试，包括重试，不依赖用量是否上报。
-- 冷却期有可用替代就让位；到期仅放行一个正常请求试用该模型，其他并发请求用后备。成功恢复原顺序，再遇瞬态故障重新冷却；没有可用替代时只允许一个未在试用中的候选尝试一次，不绕过禁用配置。若所有候选都在试用，立即报告恢复中。`resolveModelInfo()` 只读取可用顺序，不占试用名额。
+- 冷却期有可用替代就让位；到期仅放行一个正常请求试用该模型，其他并发请求用后备。成功恢复原顺序，再遇瞬态故障重新冷却；没有可用替代时只允许一个未在试用中的候选尝试一次，不绕过禁用配置。若所有候选都在试用，主聊天和判定立即报告恢复中；可选的自动图片描述则降级为 `[图片]`。`resolveModelInfo()` 只读取可用顺序，不占试用名额。
 
 ### 回合预算
 
@@ -68,3 +68,9 @@
 ## 复核：Anthropic 仅有工具帧时的输出截断
 
 收到 `tool_use` 后因 `max_tokens` 截断，且没有正文或思考时，[流式驱动](../../src/plugins/llm-router/anthropic-driver.ts)原先在检查可用内容之后才丢弃工具调用，使路由误报空响应并重试。现在先排除截断调用，再按已有有效帧终止；不执行参数、不重试、不切换候选，也不计为空响应健康故障。正常工具流、非流式处理、接口和持久状态不变。[模拟流回归](../../tests/llm-anthropic-truncation.test.ts)验证连续两次各只发出一次请求，主模型不降级。连同协议及拒绝矩阵共 3 个文件 42 项通过（Vitest `--maxWorkers=1`），驱动与新增测试通过 ESLint。未连接真实供应商或执行全仓门禁。
+
+## 复核：自动图片描述的半开名额被占用
+
+非视觉聊天启用自动图片描述时，若唯一视觉候选冷却到期后正由另一请求试用，[`RouteHealth.select()`](../../src/plugins/llm-router/health.ts) 会在首次迭代时抛错。此前错误越过循环体，中断主聊天。现在 [`captionOneImage()`](../../src/plugins/llm-router/index.ts) 将候选选择的普通失败也转为空描述，`captionImagesForNonVisionCandidate()` 用 `[图片]` 替换原图后继续主请求。未发出视觉请求不扣预算、不产生 `llm/attempt`，也不另行探测。取消、`CONTENT_FILTER` 和 `ATTEMPT_BUDGET_EXHAUSTED` 仍终止调用。候选回退顺序、接口与持久状态不变。
+
+[并发回归](../../tests/llm-router-reliability.test.ts) 用模拟时钟和请求替身复现了修复前的“模型恢复请求正在进行”。修复后，并发请求仅发出一次带占位符的主聊天，原试用请求仍使用成功的描述。`node_modules/.bin/vitest run tests/llm-router-reliability.test.ts tests/llm-router-image-caption.test.ts --maxWorkers=1 --no-cache` 共 17 项通过；`node_modules/.bin/eslint src/plugins/llm-router/index.ts tests/llm-router-reliability.test.ts` 通过。按本次验证范围，未连接真实供应商，未运行全仓检查、类型检查或构建。

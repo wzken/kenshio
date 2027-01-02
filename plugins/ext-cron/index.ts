@@ -21,6 +21,7 @@ import {
 import {
   buildScheduledFraming,
   createReminderDialog,
+  isDateInstant,
   isValidCron,
   nextCronRunAt,
   normalizeCron,
@@ -330,7 +331,7 @@ function replayed(call: ToolCallContext): string {
 function confirmed(call: ToolCallContext, label: string, job: CronJob, timeZone?: string): string {
   const text = `${label} [${job.id}]`;
   if (!call.reportAction) return `${text} ${job.name}`;
-  const nextRunAt = timeZone && job.enabled && job.nextRunAt !== undefined ? Math.trunc(job.nextRunAt) : undefined;
+  const nextRunAt = timeZone && job.enabled && isDateInstant(job.nextRunAt) ? Math.trunc(job.nextRunAt) : undefined;
   let summary = text;
   if (nextRunAt !== undefined) {
     const date = new Date(nextRunAt);
@@ -1317,7 +1318,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       return { ok: false, error: '必须提供 cron、runAt 或 delayMinutes' };
     }
     const nextRunAt = cron ? nextCronRunAt(cron, Date.now(), timeZone) : runAt;
-    if (!onEvent && nextRunAt === undefined) return { ok: false, error: '无法计算下一次执行时间' };
+    if (!onEvent && !isDateInstant(nextRunAt)) return { ok: false, error: '无法计算下一次执行时间' };
 
     const id = String(input.id || `cron_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`).trim();
     if (!SAFE_ID_RE.test(id)) return { ok: false, error: '任务 ID 含非法字符' };
@@ -1377,7 +1378,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     if (cron || onEvent) runAt = undefined;
     if (!onEvent && !cron && runAt === undefined) return { ok: false, error: '必须提供 cron、runAt 或 delayMinutes' };
     const nextRunAt = cron ? nextCronRunAt(cron, Date.now(), timeZone) : runAt;
-    if (!onEvent && nextRunAt === undefined) return { ok: false, error: '无法计算下一次执行时间' };
+    if (!onEvent && !isDateInstant(nextRunAt)) return { ok: false, error: '无法计算下一次执行时间' };
 
     const action = workflow ? 'agent' : hasOwn(input, 'action') ? normalizeAction(input.action) : job.action;
     if (!action) return { ok: false, error: 'action 仅支持 message / tool / agent' };
@@ -1502,7 +1503,8 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       if (!list.length) return '当前会话暂无定时任务';
       return list
         .map((job) => {
-          const schedule = job.cron || (job.runAt ? new Date(job.runAt).toISOString() : '事件触发');
+          const schedule = job.cron || (job.runAt === undefined ? '事件触发'
+            : isDateInstant(job.runAt) ? new Date(job.runAt).toISOString() : '时间无效');
           const creator = `${job.creatorId}${job.creatorIsAdmin ? '/管理员' : ''}`;
           return `[${job.id}] ${job.name} (${schedule}) [${job.enabled ? '启用' : '停用'}] 创建者:${creator} 来源:${job.origin}`;
         })

@@ -21,7 +21,7 @@ function input(overrides: Partial<UnifiedMessageEvent> = {}): UnifiedMessageEven
   };
 }
 
-async function fixture() {
+async function fixture(timezone = 'Asia/Shanghai') {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cron-receipts-'));
   cleanup.push(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   const open = async () => {
@@ -30,7 +30,7 @@ async function fixture() {
     ctx.provide('webui', { registerRoute: () => () => {}, registerPage: () => () => {} } as never);
     await ctx.plugin(storage, { dataDir, dbPath: path.join(dataDir, 'memory.db') });
     await ctx.plugin(pipeline, {});
-    await ctx.plugin(cron, { tickIntervalMs: 60_000 });
+    await ctx.plugin(cron, { timezone, tickIntervalMs: 60_000 });
     return ctx;
   };
   return { ctx: await open(), open };
@@ -50,6 +50,42 @@ function turn(ctx: Context, event = input()) {
 const create = { delayMinutes: 15, payload: 'secret payload', name: 'do not display\n[FAKE]' };
 
 describe('ext-cron write receipts through the real registry and SQLite', () => {
+  it.each([
+    { runAt: 8.64e15 + 1 }, { runAt: -8.64e15 - 1 },
+    { delayMinutes: 8.64e15 / 60_000 }, { delayMinutes: Number.MAX_VALUE },
+  ])('rejects an unrepresentable instant %j before either write or fingerprint', async timing => {
+    const { ctx } = await fixture();
+    const h = turn(ctx);
+    const runAt = Date.now() + 60_000;
+    await h.run('schedule_task', { payload: 'original', runAt });
+    const id = h.receipts()[0].resourceId!;
+    await h.run('schedule_task', { payload: 'invalid', ...timing });
+    await h.run('edit_task', { id, payload: 'invalid', ...timing });
+    expect(h.receipts().map(r => r.status)).toEqual(['confirmed', 'rejected', 'rejected']);
+    expect(ctx.storage.db.prepare('SELECT id, payload, run_at, next_run_at FROM ext_cron_jobs').all())
+      .toEqual([{ id, payload: 'original', run_at: runAt, next_run_at: runAt }]);
+    expect(ctx.storage.db.prepare('SELECT * FROM ext_cron_intents').all()).toHaveLength(1);
+    expect(await h.run('list_tasks', {})).toContain(id);
+  });
+
+  it('confirms both Date limits with an invalid zone and isolates a corrupt legacy timestamp in lists', async () => {
+    const { ctx } = await fixture('Invalid/Zone');
+    const h = turn(ctx);
+    await h.run('schedule_task', { payload: 'legacy', runAt: 8.64e15 });
+    const id = h.receipts()[0].resourceId!;
+    await h.run('edit_task', { id, runAt: -8.64e15 });
+    expect(h.receipts()).toMatchObject([8.64e15, -8.64e15].map(nextRunAt => ({
+      status: 'confirmed', nextRunAt, summary: expect.stringContaining(new Date(nextRunAt).toISOString()),
+    })));
+    ctx.storage.db.prepare('UPDATE ext_cron_jobs SET run_at=?, next_run_at=? WHERE id=?').run(1e20, 1e20, id);
+    await h.run('schedule_task', { payload: 'normal', runAt: 0 });
+    const listing = await h.run('list_tasks', {});
+    expect(listing).toContain(`[${id}] legacy (时间无效)`);
+    expect(listing).toContain('normal (1970-01-01T00:00:00.000Z)');
+    expect(await h.run('edit_task', { id, runAt: 8.64e15 })).toContain('已更新');
+    expect(await h.run('list_tasks', {})).not.toContain('时间无效');
+  });
+
   it('confirms committed operations once; reloads the fence, not a stale receipt after edit/delete', async () => {
     const { ctx, open } = await fixture();
     const h = turn(ctx);

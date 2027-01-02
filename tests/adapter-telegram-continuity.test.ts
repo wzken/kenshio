@@ -229,6 +229,40 @@ it('discards a photo being downloaded when a real edit replaces it before ingres
   expect(submit.mock.calls[0]![0].images).toBeUndefined();
 });
 
+it('notifies the original mention when a queued or downloading request is edited into a control without @', async () => {
+  const h = await harness();
+  const submit = vi.spyOn(h.ingress, 'submit').mockResolvedValue({ kind: 'handled' });
+  const { sent, photoSignal } = await poll(h, [() => [
+    { message: msg(1, '@test_bot 旧图', { photo: [{ file_id: 'old', width: 8, height: 8 }] }) },
+    { message: msg(2, '@test_bot 排队', { message_thread_id: 9 }) },
+    { edited_message: msg(2, '回退上一轮', { message_thread_id: 9 }) },
+    { edited_message: msg(1, '提醒我明天开会') },
+    { message: msg(3, '队尾') },
+  ]]);
+  await h.waitFor(() => sent.length === 2 && submit.mock.calls.some(([input]) => input.messageId === '3'));
+  expect(photoSignal?.aborted).toBe(true);
+  expect(submit).toHaveBeenCalledOnce();
+  expect(sent.map(item => item.message_thread_id).sort()).toEqual([8, 9]);
+  for (const item of sent) expect(item).toMatchObject({ chat_id: -1004321, text: expect.stringContaining('另发') });
+  expect(JSON.stringify(sent)).not.toMatch(/reply_parameters|旧图|排队|回退上一轮|开会/);
+});
+
+it('does not reuse a queued mention for a different sender or topic, or bypass notice guards', async () => {
+  const h = await harness();
+  const guards = vi.spyOn(h.ctx.pipeline, 'runGuards').mockResolvedValue('deny');
+  const submit = vi.spyOn(h.ingress, 'submit').mockResolvedValue({ kind: 'handled' });
+  const { sent } = await poll(h, [() => [
+    { message: msg(1, '@test_bot 旧图', { photo: [{ file_id: 'old', width: 8, height: 8 }] }) },
+    { edited_message: msg(1, '回退上一轮', { from: { id: 11 } }) },
+    { edited_message: msg(1, '回退上一轮', { message_thread_id: 9 }) },
+    { edited_message: msg(1, '回退上一轮') },
+  ]]);
+  expect(guards).toHaveBeenCalledOnce();
+  expect(guards.mock.calls[0]?.[0]).toMatchObject({ senderId: '7', threadId: '8', text: '', isAtBot: false });
+  expect(sent).toHaveLength(0);
+  expect(submit).not.toHaveBeenCalled();
+});
+
 it('invalidates only exact Telegram sources, never replaying completed tools or accepting edited confirmations', async () => {
   const h = await harness();
   const execute = vi.fn(async () => '正常执行一次');

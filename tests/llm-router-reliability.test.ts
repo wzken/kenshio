@@ -34,7 +34,7 @@ describe('router continuity from real model attempts', () => {
     while (cleanups.length) await cleanups.pop()!();
   });
 
-  function setup(respond: (model: string) => Response | Promise<Response>, options: LlmRouterConfig = {}) {
+  function setup(respond: (model: string, messages: unknown) => Response | Promise<Response>, options: LlmRouterConfig = {}) {
     const ctx = new Context();
     cleanups.push(() => ctx.root.fiber.dispose());
     const calls: string[] = [];
@@ -43,11 +43,11 @@ describe('router continuity from real model attempts', () => {
     const router = new LlmRouterService(ctx, {
       endpointsConfig: config(), retryCount: 0, retryBaseDelayMs: 0, ...options,
       fetchImpl: async (_url, init) => {
-        const body = init?.body instanceof FormData ? { model: String(init.body.get('model')) }
-          : JSON.parse(String(init?.body)) as { model: string };
+        const body: { model: string; messages?: unknown } = init?.body instanceof FormData
+          ? { model: String(init.body.get('model')) } : JSON.parse(String(init?.body));
         expect(body).not.toHaveProperty('attemptBudget');
         calls.push(body.model);
-        return respond(body.model);
+        return respond(body.model, body.messages);
       },
     });
     return { router, calls, attempts };
@@ -207,18 +207,68 @@ describe('router continuity from real model attempts', () => {
     expect(attempts).toEqual(['ep/main:false', 'ep/main:false', 'ep/main:false']);
   });
 
-  it('does not forward rejected images or bypass a shared budget through the caption helper', async () => {
+  it('uses a placeholder without a vision attempt while the only caption model is half-open and busy', async () => {
+    let now = 100_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const probing = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<Response>();
+    const endpointsConfig = config();
+    endpointsConfig.roles!.vision = { primary: 'ep/vision' };
+    endpointsConfig.overrides = { 'ep/main': { capabilities: { vision: false } }, 'ep/vision': { capabilities: { vision: true } } };
+    const input: ChatRequest = { ...request, messages: [{ role: 'user', content: [{ type: 'image', url: 'https://fixture.invalid/p.png' }] }] };
+    const { router, calls, attempts } = setup((model, messages) => {
+      if (model !== 'vision') return ok(JSON.stringify(messages));
+      if (now === 100_000) return failed();
+      probing.resolve();
+      return reply.promise;
+    }, { imageCaption: true, endpointsConfig });
+
+    await router.chat(input);
+    await router.chat(input);
+    now += 30_001;
+    const first = router.chat(input);
+    await probing.promise;
+    let recovered;
+    try {
+      const take = vi.fn(limit(1).take);
+      const result = await router.chat({ ...input, attemptBudget: { take } });
+      expect(result.text).toContain('[图片]');
+      expect(result.text).not.toContain('image_url');
+      expect(result.text).not.toContain('https://fixture.invalid/p.png');
+      expect(take).toHaveBeenCalledTimes(1);
+      expect(calls).toEqual(['vision', 'main', 'vision', 'main', 'vision', 'main']);
+      expect(attempts.slice(4)).toEqual(['ep/main:true']);
+    } finally {
+      reply.resolve(ok('橘猫'));
+      recovered = await first;
+    }
+    expect(recovered.text).toContain('[图片描述] 橘猫');
+    expect(attempts.slice(5)).toEqual(['ep/vision:true', 'ep/main:true']);
+  });
+
+  it('stops captioning and chat on rejection, cancellation or shared budget exhaustion', async () => {
     const endpointsConfig = config();
     endpointsConfig.roles!.vision = { primary: 'ep/vision', fallback: 'ep/another' };
     endpointsConfig.overrides = { 'ep/main': { capabilities: { vision: false } }, 'ep/vision': { capabilities: { vision: true } },
       'ep/another': { capabilities: { vision: true } } };
-    const { router, calls } = setup(model => reject ? filtered() : ok(model), { imageCaption: true, endpointsConfig });
-    let reject = true;
+    const controller = new AbortController();
+    const reason = new Error('cancel caption');
+    let mode = 'reject';
+    const { router, calls } = setup(model => {
+      if (mode === 'reject') return filtered();
+      if (mode === 'cancel') controller.abort(reason);
+      return ok(model);
+    }, { imageCaption: true, endpointsConfig });
     const input: ChatRequest = { ...request, messages: [{ role: 'user', content: [{ type: 'image', url: 'https://fixture.invalid/p.png' }] }] };
     await expect(router.chat(input)).rejects.toMatchObject({ code: 'CONTENT_FILTER', filterStage: 'input' });
-    reject = false;
+    mode = 'cancel';
+    await expect(router.chat({ ...input, signal: controller.signal })).rejects.toBe(reason);
+    mode = 'ok';
+    const take = vi.fn(limit(0).take);
+    await expect(router.chat({ ...input, attemptBudget: { take } })).rejects.toMatchObject({ code: 'ATTEMPT_BUDGET_EXHAUSTED' });
+    expect(take).toHaveBeenCalledTimes(1);
     await expect(router.chat({ ...input, attemptBudget: limit(1) })).rejects.toMatchObject({ code: 'ATTEMPT_BUDGET_EXHAUSTED' });
-    expect(calls).toEqual(['vision', 'vision']);
+    expect(calls).toEqual(['vision', 'vision', 'vision']);
   });
 
   it('enforces the same turn limit for Decisions API and ordinary judge fallback', async () => {

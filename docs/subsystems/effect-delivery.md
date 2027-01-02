@@ -16,6 +16,7 @@
 - `persona.bind` 使用 `scopeKey`；Jobs 投递只使用当前 outbox，不查询或清理历史投递表。
 
 - `reply.send` 幂等键在 `effect_outbox` 中以作用域隔离。
+- 真实聊天回复的 `impulseId` 仍指主消息。可选 `sourceImpulseIds` 保存本轮已入账的来源 ID，包含合并消息和已注入的追问，不包含正文。它随首次投递快照落库，不参与幂等键；重试不能替换来源。落助手原话之前，按同可见性、人格和会话复查来源；若平台回执晚于撤回或编辑，仍记录实际送达，但不能再把该回复作为模型证据。回复已入账后，任一来源失效同样限制该回复和同分区派生事实。没有来源列表的旧记录仍按主消息判断，不从相邻消息猜测、不回填。见[失效传播](../../src/ledger/turn-continuity.ts)与[补账回归](../../tests/engine/effects-idempotency.test.ts)。
 - [表情发送](../../src/engine/builtin-tools.ts)绑定选中范围和摘要，不拿同图另一条记录替代。模型返回和异步装饰之后再核验，临场及定时发图也复核。共享撤回只阻止后续使用，不能追回已交给平台的消息。[撤回回归](../../tests/engine/live-meme-send.test.ts)
 - [临场参与](../../src/engine/social-participation.ts)的短句和单图复用 `reply.send`，以实例、群、话题和消息 ID 确定去重键；只有确认成功才记入主动反馈。原生贴表情走受限平台动作，尝试前在本机标记防重，不能撤回或自动重试，重启后不保留这份短期标记。按群保存的成功反应配额独立生效。见[媒体筛选与复核](../../tests/engine/social-media.test.ts)。
 - 本人记忆操作的确认提示、短码和证据回复使用 `message.deliver`，只保留传输幂等记录，不生成可被模型召回的助手原话。用户确认后另按操作保存证据或状态，不把短码作为记忆。预约重排、撤回和完成清除对应 `companion_consents`，不能把同意沿用到下次预约。

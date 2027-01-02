@@ -98,6 +98,20 @@ it('uses the same bounded cue in real proactive and addressed prompts, never the
   expect(h.ctx.cognitive.personas.get('affect')?.body).toBe(body);
 });
 
+it('keeps the settled tone in addressed questions and does not refresh it from a pending repeat', async () => {
+  const h = await live();
+  await h.send('我今天有点累');
+  vi.setSystemTime(Date.now() + 60_000);
+  await h.send('我好多了？', { isAtBot: true });
+  expect(h.prompt()).toContain('语气放轻');
+  vi.setSystemTime(Date.now() + 20 * 60_000);
+  await h.send('我今天很开心？', { isAtBot: true });
+  expect(h.prompt()).toContain('语气平和');
+  await h.send('我今天有点累', { isAtBot: true });
+  expect(h.llm.calls).toHaveLength(3);
+  expect(h.prompt()).toContain('语气平和');
+});
+
 it('rechecks member withdrawal before the addressed request without refusing the message', async () => {
   const h = await live();
   await h.send('我今天很开心');
@@ -142,6 +156,24 @@ it('does not reintroduce a pre-reset cue through a live invitation or reset anot
   expect(h.prompt()).not.toContain('语气放轻');
   await h.send('在吗', { threadId: 'ops', isAtBot: true });
   expect(h.prompt()).toContain('语气放轻');
+});
+
+it('honors a verified hush before generating or sending a long open invitation response', async () => {
+  const h = await live();
+  const longInvite = `${'周末有空，'.repeat(40)}${invite}`;
+  const feedback = h.ctx.get('feedback');
+  // A prior reply keeps the independent group reply-rate gate open.
+  await h.send(longInvite);
+  expect(feedback?.recordHumanReply(scope, Date.now())).toBe(1);
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  await h.send(invite);
+  expect(feedback?.recordHush(scope, Date.now())).toBe(1);
+  vi.setSystemTime(Date.now() + 60 * 60_000);
+  await h.send(longInvite);
+  expect(h.llm.calls).toHaveLength(2);
+  expect(h.delivered).toHaveLength(2);
+  const last = h.db.prepare('SELECT gate_decisions FROM turn_traces ORDER BY rowid DESC LIMIT 1').pluck().get();
+  expect(last).toContain('近期互动提示需要收敛');
 });
 
 it('does not send or generate a second chorus after an actual successful echo', async () => {

@@ -23,8 +23,13 @@ function validSpillScope(value: string): boolean {
 
 /** Recognize the published path or an absolute path supplied in a deliverable. */
 export function isToolSpillPath(dataDir: string, rawPath: string): boolean {
-  return rawPath.replace(/\\/g, '/').startsWith(`${SPILL_HINT_PREFIX}/`)
-    || (path.isAbsolute(rawPath) && path.dirname(path.resolve(rawPath)) === path.resolve(dataDir, ...SPILL_DIR));
+  if (rawPath.replace(/\\/g, '/').startsWith(`${SPILL_HINT_PREFIX}/`)) return true;
+  if (!path.isAbsolute(rawPath)) return false;
+  const dir = path.dirname(path.resolve(rawPath));
+  if (dir === path.resolve(dataDir, ...SPILL_DIR)) return true;
+  // resolveToolSpill returns a physical path. Only resolve the configured data root, never a supplied directory.
+  try { return dir === path.join(fs.realpathSync(dataDir), ...SPILL_DIR); }
+  catch { return false; }
 }
 
 /** Resolve a scoped spill and optionally narrow it to the active turn. */

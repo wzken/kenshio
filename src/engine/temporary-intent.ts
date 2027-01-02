@@ -112,7 +112,7 @@ function human(event: UnifiedMessageEvent) {
 function directChanges(event: UnifiedMessageEvent): Change[] {
   if (event.quoted || event.replyToId || event.isReplyToBot
     || event.forwarded || event.forwardIds?.length || event.images?.length || event.files?.length || event.audios?.length
-    || (event.chatType === 'group' && !event.isAtBot)
+    || (event.chatType === 'group' && (!event.isAtBot || (event.segments && !event.segments.some(part => part.type === 'at'))))
     || event.segments?.some(part => part.type !== 'text' && !(part.type === 'at' && event.isAtBot
       && event.botUid && String(part.data.qq) === event.botUid))) return [];
   return changes(event.text);
@@ -189,6 +189,14 @@ function resolve(input: History, current?: Change[]): TemporaryIntent {
 
 export function readTemporaryIntent(input: History): TemporaryIntent {
   return resolve(input);
+}
+
+/** A debounce bucket can inherit a restriction, but is not a single declaration. */
+export function batchTemporaryIntent(input: Context, events: readonly UnifiedMessageEvent[]): TemporaryIntent | undefined {
+  const first = events[0];
+  if (!first || !events.every(event => human(event) && scopeKeyOf(event) === input.viewer.scopeKey
+    && event.platform === first.platform && event.threadId === first.threadId && event.senderId === first.senderId)) return;
+  return readTemporaryIntent({ ...input, adapterId: first.platform, senderId: first.senderId, threadId: first.threadId });
 }
 
 export function resolveTemporaryIntent(input: Context & { event: UnifiedMessageEvent }): TemporaryIntent {

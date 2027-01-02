@@ -6,6 +6,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context } from '../../src/contracts.ts';
 import { spillToolOutput, resolveToolSpill } from '../../src/engine/tool-spill.ts';
+import { workspaceDirOf } from '../../src/shared/workspace.ts';
 import * as webchat from '../../plugins/ext-webchat/index.ts';
 import { matchesReceipt, reconcile, type SendAttempt } from '../../web/src/views/webchat/receipts.ts';
 import { cleanVersions } from '../../plugins/ext-webchat/deliveries.ts';
@@ -1592,6 +1593,62 @@ describe('ext-webchat incremental session persistence', () => {
     expect(fs.readdirSync(cache)).toHaveLength(1);
   });
 
+  it.each(['data', 'parent'])('软链根（%s）下真实绝对路径与配置路径交付同版，不跟随内部链接', async link => {
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kenshio-webchat-link-'));
+    cleanups.push(() => fs.rmSync(temp, { recursive: true, force: true }));
+    const real = path.join(temp, 'real', 'data');
+    const alias = path.join(temp, 'alias');
+    fs.mkdirSync(real, { recursive: true });
+    fs.symlinkSync(link === 'data' ? real : path.dirname(real), alias, 'junction');
+    const dataDir = link === 'data' ? alias : path.join(alias, 'data');
+    const sessionId = 'private:linked';
+    const scopeKey = `web:${sessionId}`;
+    const root = workspaceDirOf(dataDir, scopeKey);
+    fs.mkdirSync(root, { recursive: true });
+    const report = path.join(root, 'report.md');
+    fs.writeFileSync(report, '原版');
+    const other = workspaceDirOf(dataDir, 'web:private:other');
+    fs.mkdirSync(other);
+    fs.writeFileSync(path.join(other, 'secret.md'), '另一会话');
+    fs.symlinkSync(other, path.join(root, 'nested'), 'junction');
+    const inline = spillToolOutput('工具原件', { dataDir, scopeKey, turnId: 'turn', callId: 'tool', maxChars: 1 });
+    const hint = inline.match(/data\/cache\/tool-spill\/[\w.-]+\.txt/)![0];
+    const spill = resolveToolSpill(dataDir, hint, scopeKey, 'turn')!;
+    const configured = path.join(dataDir, 'cache', 'tool-spill', path.basename(spill));
+    const h = await setup(dataDir, { dispatch: async event => {
+      await event.reply({ text: '交付', files: [fs.realpathSync(report), configured,
+        fs.realpathSync(path.join(other, 'secret.md')), path.join(fs.realpathSync(root), 'nested', 'secret.md')].map(file => ({ file })),
+        deliverables: [{ path: spill, kind: 'code' }, { path: report, kind: 'markdown' }] });
+      return { kind: 'handled' };
+    } });
+    const sent = await h.routes.get('POST /send')!({ body: { sessionId, text: '交稿' } });
+    const reply = sent.replies[0];
+    expect(reply.files).toEqual([{ file: 'report.md' }, { file: hint }, { file: 'nested/secret.md' }]);
+    expect(reply.deliverables).toEqual([{ path: hint, kind: 'code' }, { path: 'report.md', kind: 'markdown' }]);
+    expect(reply.versions).toMatchObject([{ path: hint, archived: false }, { path: 'report.md', archived: true }]);
+    expect(historyPage(h, sessionId).messages.at(-1)).toMatchObject(reply);
+    expect(JSON.stringify(reply)).not.toContain(temp);
+    expect(resolveToolSpill(dataDir, spill, scopeKey, 'turn')).toBe(spill);
+    expect(resolveToolSpill(dataDir, configured, scopeKey, 'turn')).toBe(spill);
+    expect(resolveToolSpill(dataDir, spill, 'web:private:other')).toBeUndefined();
+    expect(resolveToolSpill(dataDir, spill, scopeKey, 'other-turn')).toBeUndefined();
+    const otherAlias = path.join(temp, 'spill-alias');
+    fs.symlinkSync(path.dirname(spill), otherAlias, 'junction');
+    expect(resolveToolSpill(dataDir, path.join(otherAlias, path.basename(spill)), scopeKey)).toBeUndefined();
+    const download = ({ path, sha256 }: { path: string; sha256: string }) => {
+      const res = Object.assign(fakeSseRes(), { end: vi.fn() });
+      h.routes.get('GET /file')!({ query: { sessionId, path, delivery: reply.cursor, sha256 } }, res);
+      return res;
+    };
+    const [tool, file] = reply.versions;
+    fs.writeFileSync(report, '新版');
+    expect(download(file).end).toHaveBeenCalledWith(Buffer.from('原版'));
+    expect(download(tool).end).toHaveBeenCalledWith(Buffer.from('工具原件'));
+    expect(download({ ...file, path: report }).status).toBe(404);
+    fs.writeFileSync(spill, '工具改动');
+    expect(download(tool).status).toBe(404);
+  });
+
   it('downloads a published tool spill within its WebChat scope', async () => {
     const sessionId = 'private:spill';
     const h = await setup(undefined, { dispatch: async (event) => {
@@ -1970,7 +2027,7 @@ describe('WebChatView live-render wiring (static gate)', () => {
     expect(source).toContain("${busy ? '正在准备下载…' : '下载此版'} · ${version.sha256.slice(0, 8)}");
     expect(source).toContain('继续编辑此版');
     const drawer = fs.readFileSync('web/src/components/ArtifactDrawer.tsx', 'utf8');
-    expect(drawer).toContain('loadDelivery(sessionId, item.delivery)');
+    expect(drawer).toContain('loadDelivery(sessionId, { cursor, path: deliveryPath, sha256 }, signal)');
     expect(drawer).toContain('downloadDelivery(sessionId, item.delivery');
     expect(drawer).not.toContain('/ext-webchat/file?');
   });

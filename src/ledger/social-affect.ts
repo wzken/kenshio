@@ -37,7 +37,7 @@ function selfReport(text: string): 'gentle' | 'bright' | 'clear' | undefined {
 
 /** Discrete ages keep repeated validation of a live scene stable. Neither the
  * account nor the triggering text leaves this read-only, single-turn projection. */
-export function socialAffect(rows: readonly SocialLine[], senderId: string, now: number, text: string): SocialSignals {
+export function socialAffect(rows: readonly SocialLine[], senderId: string, now: number, text: string, question = false): SocialSignals {
   const humans = new Map<string, SocialLine>();
   const delivered = new Map<string, SocialLine | null>();
   const welcomed = new Map<string, number>();
@@ -86,8 +86,9 @@ export function socialAffect(rows: readonly SocialLine[], senderId: string, now:
   }
   // The current sentence may still be pending. It can veto an outdated cue,
   // never create a positive history signal before settlement.
-  const current = selfReport(text);
-  if (current && current !== signals.toneCue) delete signals.toneCue;
+  const current = question ? undefined : selfReport(text);
+  const prior = signals.toneCue === 'ease' ? 'gentle' : signals.toneCue;
+  if (current && current !== prior) delete signals.toneCue;
   if (interactions.size >= 3 && latest - earliest >= DAY) {
     if (now - latest < 7 * DAY) signals.familiar = true;
     else if (now - latest < 14 * DAY) signals.distant = true;

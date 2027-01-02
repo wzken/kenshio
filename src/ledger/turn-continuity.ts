@@ -1,6 +1,7 @@
 import type { Database } from 'better-sqlite3';
 import type { PersonaContext, PrivacyViewer, PrivacyWall, ScopeKey, UnifiedImpulse } from '../contracts.ts';
 import type { SourceInvalidation } from '../engine/contracts.ts';
+import { createPrivacyWall } from './privacy.ts';
 import { parseScopeKey } from './scope-key.ts';
 
 /** A processing hold is not a memory preference: session-only messages are
@@ -17,6 +18,27 @@ export function settleInputs(db: Database, scopeKey: ScopeKey, ids: readonly str
     WHERE scope_key=? AND kind='utterance' AND id IN (SELECT value FROM json_each(?))
       AND CASE WHEN json_valid(meta) THEN json_extract(meta,'$.modelUse')='pending' END`)
     .run(hold ?? null, hold ?? null, scopeKey, JSON.stringify(ids));
+}
+
+/** An edit may win the race with platform acknowledgement or outbox repair.
+ * Only project a veto, never source text. Normal pending inputs are settled
+ * by the runner after this transaction commits. */
+export function replySourceHold(db: Database, scopeKey: ScopeKey, personaId: string | undefined,
+  ids: readonly string[]): Exclude<SourceHold, 'pending'> | undefined {
+  const scope = parseScopeKey(scopeKey);
+  if (!scope || !ids.length) return 'uncertain';
+  const wall = createPrivacyWall(db).clause({ scopeKey, network: scope.network, chatType: scope.chatType }, 'a', personaId
+    ? { personaContext: { personaId, memoryMode: 'persona' } } : undefined);
+  const rows = db.prepare<unknown[], { hold: string | null }>(`SELECT json_extract(a.meta,'$.modelUse') AS hold
+    FROM json_each(?) ids CROSS JOIN atoms a ON a.id=ids.value WHERE a.scope_key=? AND a.visibility=?
+      AND a.kind='utterance' AND a.persona_id IS ? AND ${wall.sql} AND CASE WHEN json_valid(a.meta) THEN
+        json_extract(a.meta,'$.origin')='inbound' AND json_type(a.meta,'$.modelUse') IS NOT 'null' END`)
+    .all(JSON.stringify(ids), scopeKey, scope.chatType === 'group' ? 'group_shared' : 'private', personaId ?? null, ...wall.params);
+  if (rows.length !== ids.length) return 'uncertain';
+  for (const { hold } of rows) {
+    if (hold === 'edited' || hold === 'recalled' || hold === 'blocked') return hold;
+    if (hold !== null && hold !== 'pending') return 'uncertain';
+  }
 }
 
 /** Look only at the previous addressed attempt by this sender in this thread.
@@ -65,13 +87,14 @@ export function invalidateRecordedSource(db: Database, privacy: PrivacyWall, key
     db.prepare(`WITH RECURSIVE dependent(id) AS (
       SELECT ? UNION SELECT id FROM atoms WHERE scope_key=? AND persona_id IS ? AND visibility=? AND kind='utterance'
         AND author_id IS NULL AND CASE WHEN json_valid(meta) THEN json_extract(meta,'$.source')='reply.send'
-          AND json_extract(meta,'$.impulseId')=? END
+          AND (json_extract(meta,'$.impulseId')=? OR (json_type(meta,'$.sourceImpulseIds')='array'
+            AND EXISTS (SELECT 1 FROM json_each(atoms.meta,'$.sourceImpulseIds') src WHERE src.value=?))) END
       UNION SELECT a.id FROM dependent d JOIN links l ON l.dst_id=d.id JOIN atoms a ON a.id=l.src_id
         WHERE l.relation='DERIVED_FROM' AND l.scope_key=? AND l.visibility=? AND a.scope_key=? AND a.visibility=?
           AND a.persona_id IS ? AND ${wall.sql}
     ) UPDATE atoms SET meta=json_set(meta,'$.modelUse',?) WHERE id IN (SELECT id FROM dependent)
       AND scope_key=? AND visibility=? AND persona_id IS ? AND json_valid(meta)`)
-      .run(row.id, key, partition, visibility, row.id, key, visibility, key, visibility, partition, ...wall.params,
+      .run(row.id, key, partition, visibility, row.id, row.id, key, visibility, key, visibility, partition, ...wall.params,
         notice.kind === 'recall' ? 'recalled' : 'edited', key, visibility, partition);
     return true;
   }).immediate();
@@ -80,7 +103,13 @@ export function invalidateRecordedSource(db: Database, privacy: PrivacyWall, key
 /** Do not refetch a withdrawn quote from a provider, including when a room
  * later switches to a different persona or isolated sessions. No text read. */
 export function withheldMessage(db: Database, key: ScopeKey, adapter: string, messageId: string): boolean {
-  return !!db.prepare(`SELECT 1 FROM atoms WHERE scope_key=? AND adapter_id=? AND message_id=? AND kind='utterance'
-    AND CASE WHEN json_valid(meta) THEN json_type(meta,'$.modelUse') IS NOT NULL ELSE 1 END`)
+  // Inbound IDs use the unique transport index. Replies keep their platform
+  // ID separately; avoid parsing every historical JSON object on a quote.
+  const inbound = db.prepare(`SELECT CASE WHEN json_valid(meta) THEN json_type(meta,'$.modelUse') IS NOT NULL ELSE 1 END
+    FROM atoms WHERE scope_key=? AND adapter_id=? AND message_id=? AND kind='utterance'`).pluck().get(key, adapter, messageId);
+  if (inbound !== undefined) return Boolean(inbound);
+  return !!db.prepare(`SELECT 1 FROM atoms WHERE scope_key=? AND adapter_id=? AND kind='utterance' AND author_id IS NULL
+    AND instr(meta,'"modelUse"')>0 AND CASE WHEN json_valid(meta) THEN json_type(meta,'$.modelUse') IS NOT NULL
+      AND json_extract(meta,'$.source')='reply.send' AND json_extract(meta,'$.platformMessageId')=? END LIMIT 1`)
     .get(key, adapter, messageId);
 }

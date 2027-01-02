@@ -1,6 +1,6 @@
 import type { Database } from 'better-sqlite3';
 import type { Context, PersonaContext, UnifiedImpulse } from '../contracts.ts';
-import { modelUseSql } from './memory-consent.ts';
+import { memoryConsentSql, modelUseSql } from './memory-consent.ts';
 import { createPrivacyWall } from './privacy.ts';
 import { parseScopeKey } from './scope-key.ts';
 
@@ -81,9 +81,40 @@ function filters(db: Database, impulse: UnifiedImpulse, personaContext: PersonaC
   const { scopeKey, network, chatType } = impulse;
   const wall = createPrivacyWall(db).clause({ scopeKey, network, chatType }, 'a', { personaContext });
   return {
-    sql: `a.scope_key=? AND a.kind='utterance' AND a.is_active=1 AND ${wall.sql}`,
-    params: [scopeKey, ...wall.params],
+    sql: `a.scope_key=? AND a.kind='utterance' AND a.is_active=1 AND ${wall.sql} AND a.visibility=? AND a.adapter_id=?`,
+    params: [scopeKey, ...wall.params, chatType === 'private' ? 'private' : 'group_shared', impulse.adapterId],
   };
+}
+
+/** 群友的原话也属于本人可见的现场。回复只继承同分区可用原话的话题，不能把缺失的父消息当作主聊天。 */
+function resetView(db: Database, impulse: UnifiedImpulse, persona: PersonaContext, current: ConversationBoundary) {
+  const wall = filters(db, impulse, persona);
+  const thread = impulse.meta?.threadId ?? null;
+  const inbound = (alias: 'a' | 'parent') => `${alias}.author_id IS NOT NULL AND json_extract(${alias}.meta,'$.origin')='inbound'
+    AND json_type(${alias}.meta,'$.source') IS NULL AND json_extract(${alias}.meta,'$.threadId') IS ?
+    AND json_type(${alias}.meta,'$.personalEvidence') IS NULL AND json_type(${alias}.meta,'$.companionEvidence') IS NULL`;
+  const floorSeq = db.prepare<unknown[], number>(`SELECT coalesce(max(a.seq),0) FROM atoms a
+    WHERE ${wall.sql} AND a.seq>? AND a.seq NOT IN (SELECT value FROM json_each(?)) AND CASE WHEN ${memoryConsentSql('a')} THEN
+      CASE WHEN a.author_id IS NULL AND json_extract(a.meta,'$.source')='reply.send' THEN EXISTS (
+        SELECT 1 FROM atoms parent WHERE json_type(a.meta,'$.impulseId')='text'
+          AND parent.id=json_extract(a.meta,'$.impulseId') AND parent.seq<a.seq
+          AND parent.kind='utterance' AND parent.is_active=1 AND parent.scope_key=a.scope_key
+          AND parent.adapter_id=a.adapter_id AND parent.visibility=a.visibility AND parent.persona_id IS a.persona_id
+          AND CASE WHEN ${memoryConsentSql('parent')} THEN ${inbound('parent')} END)
+      ELSE ${inbound('a')} END END`).pluck().get(...wall.params, current.floorSeq, JSON.stringify(current.excludedSeqs), thread, thread);
+  if (floorSeq === undefined || floorSeq <= current.floorSeq) return;
+  // Pending input must not advance the floor or consume undo on its own. If
+  // a reset really occurred, fence off the author's older, unfinished input
+  // as well: it can otherwise still supply an in-flight private tone hint.
+  const excluded = new Set(current.excludedSeqs.filter(seq => seq > floorSeq));
+  const pending = db.prepare<unknown[], number>(`SELECT a.seq FROM atoms a WHERE ${wall.sql} AND a.seq>?
+    AND a.author_id=? AND CASE WHEN json_valid(a.meta) THEN json_extract(a.meta,'$.modelUse')='pending'
+      AND ${inbound('a')} END ORDER BY a.seq LIMIT ?`).pluck()
+    .all(...wall.params, floorSeq, impulse.senderId, thread, maxExcluded + 1);
+  for (const seq of pending) excluded.add(seq);
+  const excludedSeqs = [...excluded].sort((a, b) => a - b);
+  if (!validSeqs(excludedSeqs, floorSeq)) throw new Error('无法核实换话题范围');
+  return { floorSeq, excludedSeqs };
 }
 
 /** 仅供普通回合确认送达且结算输入后调用。合并与 steer 用实际入账 ID，
@@ -95,13 +126,12 @@ export function recordCheckpoint(db: Database, impulse: UnifiedImpulse, personaC
   const wall = filters(db, impulse, personaContext);
   // 从本轮少量 ID 逐个查主键，不能为了排序在大群逐轮扫描整个分区。
   const source = `FROM json_each(?) ids CROSS JOIN atoms a ON a.id=ids.value
-    WHERE ${wall.sql} AND a.visibility=? AND a.adapter_id=? AND ${modelUseSql('a')}`;
-  const params = [...wall.params, impulse.chatType === 'private' ? 'private' : 'group_shared', impulse.adapterId];
+    WHERE ${wall.sql} AND ${modelUseSql('a')}`;
   db.transaction(() => {
     const inputs = db.prepare<unknown[], { id: string; seq: number }>(`SELECT a.id, a.seq ${source}
       AND a.author_id=? AND json_extract(a.meta,'$.origin')='inbound'
       AND json_extract(a.meta,'$.threadId') IS ? AND json_extract(a.meta,'$.observed') IS NOT 1 ORDER BY a.seq`)
-      .all(JSON.stringify(inputIds), ...params, impulse.senderId, impulse.meta?.threadId ?? null);
+      .all(JSON.stringify(inputIds), ...wall.params, impulse.senderId, impulse.meta?.threadId ?? null);
     if (!inputs.some(row => row.id === impulse.id)) return;
     // 普通 reply.send 的幂等键以本轮 impulseId + ':' 开头。在主键范围内核对
     // 已送达的 outbox 和对应助手原子，不能凭相邻消息、平台消息号或模型措辞推断。
@@ -109,7 +139,7 @@ export function recordCheckpoint(db: Database, impulse: UnifiedImpulse, personaC
         AND a.author_id IS NULL AND json_extract(a.meta,'$.source')='reply.send' AND json_extract(a.meta,'$.impulseId')=?
         AND EXISTS (SELECT 1 FROM effect_outbox o WHERE o.scope_key=a.scope_key AND o.atom_id=a.id
           AND o.idempotency_key>=? AND o.idempotency_key<? AND o.status='delivered') ORDER BY a.seq`).pluck()
-      .all(JSON.stringify(replyIds), ...params, impulse.id, `${impulse.id}:`, `${impulse.id};`);
+      .all(JSON.stringify(replyIds), ...wall.params, impulse.id, `${impulse.id}:`, `${impulse.id};`);
     if (replies.length !== replyIds.length) return;
     const turn = [...inputs.map(row => row.seq), ...replies];
     if (!validSeqs(turn, 0)) return;
@@ -135,7 +165,8 @@ export function applyBoundary(db: Database, impulse: UnifiedImpulse, persona: Pe
     const undo = row?.previous_view == null ? undefined : decode(row.previous_view);
     if (action.kind === 'status') {
       const mode = current.floorSeq ? '已换话题' : '默认窗口';
-      return `你的近期上下文：${mode}${current.excludedSeqs.length ? '，已回退' : ''}。${undo ? '可用 /恢复上下文 撤销上一次操作。' : ''}`;
+      const detail = current.excludedSeqs.length ? (current.floorSeq ? '，已排除部分消息' : '，已回退') : '';
+      return `你的近期上下文：${mode}${detail}。${undo ? '可用 /恢复上下文 撤销上一次操作。' : ''}`;
     }
     let next: ConversationBoundary;
     let result: string;
@@ -144,10 +175,9 @@ export function applyBoundary(db: Database, impulse: UnifiedImpulse, persona: Pe
       next = undo;
       result = '已撤销你上一次上下文操作，仍遵守当前记忆权限。';
     } else if (action.kind === 'reset') {
-      const wall = filters(db, impulse, persona);
-      const floor = db.prepare<unknown[], number>(`SELECT coalesce(max(a.seq),0) FROM atoms a WHERE ${wall.sql}`).pluck().get(...wall.params);
-      if (floor === undefined || floor <= current.floorSeq) return '你的近期上下文已经是新话题。';
-      next = { floorSeq: floor, excludedSeqs: [] };
+      const reset = resetView(db, impulse, persona, current);
+      if (!reset) return '你的近期上下文已经是新话题。';
+      next = reset;
       result = '已为你开启新话题，旧消息不再带入近期窗口。';
     } else {
       if (!Number.isInteger(action.count) || action.count < 1 || action.count > 10) return '回退轮数只能是 1 到 10 的整数。';

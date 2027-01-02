@@ -13,6 +13,7 @@
 ## 状态与契约
 
 - [对话连续性](../changes/platform-continuity.md)：适配器交接期间由 [ingress](../../src/engine/ingress.ts) 登记原始地址及局部取消信号；交接后由 Runner 取消精确来源和可能仍使用该来源的同话题回合。没有原始事件的备用入口不再伪造真人 @。撤回或编辑不撤销已完成的外部动作。Telegram 话题共享会话的治理额度，不按话题扩权。
+- [在途追问](../../src/engine/turn-runner.ts)在交给 `actor.steer` 前登记来源。尚未注入时，撤回只取消该追问，守卫返回后不得注入，也不得排成独立的下一轮。注入后按同回合原话失效规则处理。合并或注入的每条已入账原话都关联到同一[回复快照](effect-delivery.md)。见[跨阶段撤回联测](../../tests/engine/source-lifetime.test.ts)。
 - [本人换话题和回退](../changes/conversation-boundary.md)、[提醒追问](./cron.md)和[近期动作核对](../../src/engine/turn-awareness.ts)是本地控制，但**仍须正常唤醒**，不沿用明确私聊记忆操作的免前缀例外。只有首轮问句通过出站审核且确认送达，才可认领补时。换话题丢弃本人的未完成提醒草稿，不撤销已创建的任务。新回合的身份、规则和工具上限重新求交；等待审批之后再次只读复核，不重复扣配额。
 - [临时要求](../changes/temporary-intent.md)在普通对话和临场参与中只做减法；定时主动联系在规划、取得 Actor 槽位及发送前检查。它不替代本人长期的暂停或退群限制。情绪与关系提示的依据见[群聊投影](../changes/social-affect.md)和[私聊语气](../changes/private-affect.md)。
 

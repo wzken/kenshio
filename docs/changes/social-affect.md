@@ -26,3 +26,10 @@
 - [账本测试](../../tests/ledger/social-affect.test.ts)：同人/同线程、恢复和衰减、授权变化、审核隔离、边界回退、消息号不符、未知回执、沉默中性、真实反应与单图以及投影前后库内容不变。[回合联测](../../tests/engine/social-affect.test.ts)：模型请求内容、前缀稳定、与任务隔离、临场不连发、成员临时退出及换话题后不重带旧线索。
 - 定向验证：`node_modules/.bin/vitest run tests/ledger/social-{history,affect}.test.ts tests/engine/social-{affect,live,profile,scene,routing,media,control}.test.ts tests/studio/social-ui.test.ts tests/eval/social.test.ts --maxWorkers=2`；对本次源码与新增测试运行 ESLint。`node scripts/eval-social.mjs --json` 原有 64 个合成用例全部通过，末条动作与修改前逐项一致。
 - 仅验证隔离测试库、平台与模型替身；这不是线上送达率或情绪识别准确率。有限词表会遗漏不明确的反讽和转述，历史裁剪、无可靠回执时宁可少用。此专项不单独执行全库门禁，交由集成验证。
+
+## H3 复核：当前消息不能抹去历史约束
+
+- 以前，空文本、超过 200 个 UTF-16 码元或含换行等控制字符的消息会在成员排除检查前返回空结果。现在 `socialHistory` 先校验身份与排除名单，再读取授权窗口、计算 `socialAffect`。这类消息不参与当前自述或共同话题匹配，但已核实的制止、反感、接梗和表情冷却仍有效。读取失败仍返回 `muted`，不改变历史证据的准入条件。
+- 以前，去掉问号会把「我好多了？」误作好转，再次说「我今天有点累」也会清掉已减弱的提示。现在先识别问号，疑问、引述和转述不覆盖旧提示。本人在第 15 分钟至满 45 分钟前再次表达疲惫，本轮仍提示平和，不因待确认的自述刷新时限。明确好转或转为开心仍可撤掉旧提示。只改变本轮投影，不写入新状态，不涉及迁移或重试变更。
+- 回合联测用已获回复的记录保持群回复率门控开放，随后对一次已送达的主动回复记录制止。一小时后再发同一条超过 200 字的开放邀请，修正前会触发第 3 次模型调用，修正后 `decideSocial` 判定「近期互动提示需要收敛」，模型调用与投递均停在 2 次。另核对直接提问时模型收到的放轻、平和提示。
+- 本次定向验证：`node_modules/.bin/vitest run tests/ledger/social-{history,affect}.test.ts tests/engine/social-{affect,scene,live,media}.test.ts tests/engine/turn-continuity.test.ts --maxWorkers=1 --silent`（7 个文件、131 项通过）；`node_modules/.bin/eslint src/ledger/social-{history,affect}.ts tests/{ledger,engine}/social-affect.test.ts` 通过。仅用临时库和替身，未跑全库门禁。

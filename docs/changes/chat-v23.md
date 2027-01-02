@@ -26,6 +26,8 @@
 
 工作区下载按[交付时的文件版本](workspace-access.md#交付版本与继续编辑)核实；工具输出与受控语音按本会话的助手发布记录复核，不再限定最近 100 条。[语音播放](../../web/src/views/webchat/MessageAttachments.tsx)按需携带鉴权和 `cursor` 读取，缺位置或指向其他消息时拒绝，不倒查全会话。
 
+[产物抽屉](../../web/src/components/ArtifactDrawer.tsx)以前在新消息到达、列表重建时会重新加载同一份预览，图片闪烁并恢复原缩放。现在按会话、路径、消息游标、完整摘要和预览类型区分来源，同一版保持预览和缩放。切换版本、会话或关闭预览会取消[读取请求](../../web/src/views/webchat/deliveries.ts)并释放本地图片地址，迟到的结果或错误不会覆盖新预览或弹出提示。当前版本核验失败仍明确报错，不回退到同名文件。无接口或持久状态变更。
+
 ## 消息已收到与重试
 
 此前网页一发出请求就清空输入，断线时无法区分“没发出去”和“已保存但没等到回复”。现在[发送入口](../../web/src/views/WebChatView.tsx)为每次发送生成独立的 `requestId`，短时间发两条相同的文字仍是两条消息。区分以下状态：
@@ -50,6 +52,8 @@
 建分支期间仍可起草消息。分支创建成功时重新检查当前输入；若有新稿、附件、引用、读取中的文件、录音、转写或待确认请求，只刷新列表，不自动切换或清空输入。分支已创建，可稍后从列表打开。以上不改变服务端接口、历史格式或执行行为。
 
 ## 验证与审查
+
+- **软链根交付与预览：** `node_modules/.bin/vitest run --maxWorkers=1 --silent=true tests/plugins/ext-webchat.test.ts tests/plugins/ext-webchat-preview.test.ts tests/plugins/ext-workspace.test.ts tests/engine/tool-spill.test.ts` 共 128 项通过，相关五个源码和测试文件 ESLint 通过。[交付测试](../../tests/plugins/ext-webchat.test.ts)覆盖配置根及上层软链、原会话和版本校验；[预览测试](../../tests/plugins/ext-webchat-preview.test.ts)在 Node 渲染抽屉，捕获 effect 比对依赖并用替身验证中止、迟到响应和图片地址释放。断网、临时目录验证，未接触真实数据；本轮定向验证不含浏览器、构建或全库检查。
 
 - **请求体与分支复核：** `node_modules/.bin/vitest run --maxWorkers=1 --silent=true tests/plugins/ext-webchat.test.ts tests/plugins/ext-knowledge-base.test.ts` 中网页试聊 106 项通过；相关 ESLint 通过。新增检查覆盖两份 12 MiB 附件编码后超过上限的字节计算、发送前拦截、413 对账和分支回包的静态接线。本次未实测浏览器交互或构建。
 

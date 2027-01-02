@@ -10,7 +10,9 @@ import type {
 } from '../../src/contracts.ts';
 import { createEffectDispatcher, TRANSPORT_OUTBOX_MAX_ROWS } from '../../src/engine/effects.ts';
 import { forallAsync } from '../helpers/property.ts';
-import { openLedgerDb } from '../ledger/ledger-test-utils.ts';
+import { openLedgerDb, seedAtom } from '../ledger/ledger-test-utils.ts';
+import { createPrivacyWall } from '../../src/ledger/privacy.ts';
+import { invalidateRecordedSource } from '../../src/ledger/turn-continuity.ts';
 
 /**
  * 波次 3 · P1-6：`reply.send` 幂等防重发。
@@ -89,6 +91,28 @@ describe('W3-01 reply.send 幂等 outbox', () => {
     expect(third[0]!.ok).toBe(true);
     expect(deliver).toHaveBeenCalledTimes(1);
     expect((db.prepare("SELECT COUNT(*) AS c FROM atoms WHERE kind='utterance'").get() as { c: number }).c).toBe(1);
+  });
+
+  it('rechecks the original secondary input on repair even if the retry omits that source', async () => {
+    const { db, deliver, effects } = setup();
+    const scopeKey = 'telegram:group:-22';
+    for (const id of ['first', 'second']) seedAtom(db, { id, scopeKey, authorId: '7', adapterId: 'telegram', messageId: id,
+      meta: { origin: 'inbound', impulseId: id, threadId: '9' } });
+    const effect = { type: 'reply.send', scopeKey, impulseId: 'first', sourceImpulseIds: ['first', 'second'],
+      content: { text: 'original reply' }, idempotencyKey: 'after-edit' } as const;
+    failAtomInsertOnce(db, 'original reply');
+    expect((await effects.dispatch([effect]))[0]?.ok).toBe(false);
+    db.exec('DROP TRIGGER trg_w3_boom');
+    expect(invalidateRecordedSource(db, createPrivacyWall(db), scopeKey, { kind: 'edit', scopeKey, platform: 'telegram',
+      senderId: '7', messageId: 'second', threadId: '9' })).toBe(true);
+    const restart = createEffectDispatcher({ db });
+    const [repaired] = await restart.dispatch([{ ...effect, sourceImpulseIds: ['first'], content: { text: 'not the original' } }]);
+    expect(repaired?.ok).toBe(true);
+    expect(deliver).toHaveBeenCalledOnce();
+    const row = db.prepare<[string], { content: string; meta: string }>('SELECT content,meta FROM atoms WHERE id=?')
+      .get(repaired!.atomIds[0]!)!;
+    expect(row.content).toBe('original reply');
+    expect(JSON.parse(row.meta)).toMatchObject({ impulseId: 'first', sourceImpulseIds: ['first', 'second'], modelUse: 'edited' });
   });
 
   it('W3-01: 补齐落库时同步 ack 跟进原子', async () => {

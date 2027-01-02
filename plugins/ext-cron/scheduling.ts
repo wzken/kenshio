@@ -80,6 +80,11 @@ const GREGORIAN_CYCLE = 146_097 * DAY;
 // Feb 29 can be eight years apart across a non-leap century.
 const SEARCH_WINDOW = 8 * 366 * DAY;
 
+/** Check the final timestamp, including overflow from a relative delay. */
+export function isDateInstant(ts: number | undefined): ts is number {
+  return ts !== undefined && Math.abs(ts) <= DATE_LIMIT;
+}
+
 type Cron = { matchesDay: (date: Date) => boolean; minutesUntilCandidate: (date: Date) => number };
 const parsedCron = new Map<string, Cron | undefined>();
 
@@ -406,10 +411,16 @@ export function createReminderDialog(timeZone: unknown, resolveScope: (event: Un
       }
       return removed;
     },
-    inspect(event, text, now) {
+    inspect(event, text, now, mode) {
       const action = match(event, text, now);
       if (!action) return;
       const { key, draft, clock } = action;
+      // A denied first request must not replace or reserve a slot. Only a
+      // matched reply may retire its own draft, without binding a completion.
+      if (mode !== 'authorized') {
+        if (draft && sameReminderPersona(draft, event)) pending.delete(key);
+        return;
+      }
       if (event.threadId !== undefined) return { text: THREAD_UNSUPPORTED };
       if (!zone) return { text: '无法确认提醒时区，未创建。请先核对定时任务的时区设置。' };
       const localDay = (label: string) => (Math.floor((now + zone.offsetAt(now)) / DAY) + reminderDays.indexOf(label)) * DAY;

@@ -570,31 +570,35 @@ export class LlmRouterService extends Service implements LlmService {
     { signal, attemptBudget }: ChatRequest,
     budget: RetryBudget,
   ): Promise<string> {
-    for (const candidate of this.health.select(this.candidates(candidates))) {
-      signal?.throwIfAborted();
-      try {
-        const result = await this.chatCandidate(candidate, {
-          model: { uid: candidate.uid },
-          attemptBudget,
-          task: 'vision',
-          sessionId: 'sys:image-caption',
-          messages: [{
-            role: 'user',
-            content: [
-              { type: 'text', text: this.imageCaptionPrompt },
-              image,
-            ],
-          }],
-          ...(signal ? { signal } : {}),
-        }, undefined, {}, { emittedDelta: false }, budget, true);
-        if (result.text.trim()) return result.text.trim();
-      } catch (err) {
+    // select 在所有半开名额被占用时会在首次迭代就抛错，尚未发出描述请求。
+    try {
+      for (const candidate of this.health.select(this.candidates(candidates))) {
         signal?.throwIfAborted();
-        const classification = classifyLlmError(err, { signal });
-        if (classification.code === 'CONTENT_FILTER' || classification.code === 'ABORTED'
-          || (err as { code?: string } | null)?.code === 'ATTEMPT_BUDGET_EXHAUSTED') throw err;
-        if (classification.disposition === 'stop') break;
+        try {
+          const result = await this.chatCandidate(candidate, {
+            model: { uid: candidate.uid },
+            attemptBudget,
+            task: 'vision',
+            sessionId: 'sys:image-caption',
+            messages: [{
+              role: 'user',
+              content: [
+                { type: 'text', text: this.imageCaptionPrompt },
+                image,
+              ],
+            }],
+            ...(signal ? { signal } : {}),
+          }, undefined, {}, { emittedDelta: false }, budget, true);
+          if (result.text.trim()) return result.text.trim();
+        } catch (err) {
+          if (classifyLlmError(err, { signal }).disposition === 'stop') throw err;
+        }
       }
+    } catch (err) {
+      signal?.throwIfAborted();
+      const { code } = classifyLlmError(err, { signal });
+      if (code === 'CONTENT_FILTER' || code === 'ABORTED'
+        || (err as { code?: string } | null)?.code === 'ATTEMPT_BUDGET_EXHAUSTED') throw err;
     }
     return '';
   }

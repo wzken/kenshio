@@ -43,7 +43,7 @@ async function setup() {
       socket.ping();
       await once(socket, 'pong');
     };
-    const answer = (action: string, data: unknown) => frame({ status: 'ok', retcode: 0, echo: actions.find(a => a.action === action)!.echo, data });
+    const answer = (action: string, data: unknown) => frame({ status: 'ok', retcode: 0, echo: actions.filter(a => a.action === action).at(-1)!.echo, data });
     return { socket, actions, frame, answer };
   }
   return { ctx, platform, connect, service, invalidateSource, submit, effects };
@@ -67,10 +67,14 @@ it('does not equate a WebSocket or version response with readiness; a verified l
   await frame({ post_type: 'meta_event', meta_event_type: 'heartbeat', status: { online: false, good: true } });
   expect((await deliver()).ok).toBe(false);
   await frame({ post_type: 'meta_event', meta_event_type: 'heartbeat', status: { online: true, good: true } });
+  expect((await deliver()).ok).toBe(false);
+  await frame({ post_type: 'meta_event', meta_event_type: 'heartbeat', self_id: 900, status: { online: true } });
   expect((await deliver()).ok).toBe(true);
   await frame({ post_type: 'meta_event', meta_event_type: 'lifecycle', sub_type: 'disable' });
   expect(service.status().state).not.toBe('connected');
   await frame({ post_type: 'meta_event', meta_event_type: 'lifecycle', sub_type: 'enable' });
+  expect(service.status().state).not.toBe('connected');
+  await frame({ post_type: 'meta_event', meta_event_type: 'lifecycle', sub_type: 'enable', self_id: 900 });
   expect(service.status().state).toBe('connected');
 });
 
@@ -102,11 +106,148 @@ it.each([900, 901, undefined])('binds a normal reply to its ingress account, rec
   expect(event.botUid).toBe('900');
   const next = await connect();
   await next.frame({ post_type: 'meta_event', meta_event_type: 'heartbeat', self_id: selfId, status: { online: true } });
-  expect(signal.aborted).toBe(selfId !== 900);
+  expect(signal.aborted).toBe(selfId === 901);
   const [outcome] = await effects.dispatch([{ type: 'reply.send', adapterId: event.platform, scopeKey: 'qq-work:private:7',
     content: { text: '原账号回复' }, idempotencyKey: 'reply-8' }], { signal });
   expect(outcome?.ok).toBe(selfId === 900);
   expect(next.actions.filter(a => a.action === 'send_private_msg')).toHaveLength(selfId === 900 ? 1 : 0);
+});
+
+function useProbeTimers() {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+}
+
+it.each([900, 901])('requires fresh identity after going offline on the same socket, user_id=%s', async userId => {
+  useProbeTimers();
+  const { ctx, connect, submit } = await setup();
+  const { socket, frame, actions, answer } = await connect();
+  await answer('get_login_info', { user_id: 900 });
+  await frame({ post_type: 'message', message_type: 'private', self_id: 900, user_id: 7, message_id: 8, message: '原账号' });
+  const [, signal] = submit.mock.calls[0]!;
+  const gate = ctx.bail('platform/delivery-gate', 'onebot-work')!;
+  await frame({ post_type: 'meta_event', meta_event_type: 'heartbeat', self_id: 900, status: { online: false } });
+  await vi.advanceTimersByTimeAsync(10_000);
+  await vi.waitFor(() => expect(actions.some(a => a.action === 'get_status')).toBe(true));
+  await answer('get_status', { online: true });
+  expect(gate.ready).toBe(false);
+  await vi.waitFor(() => expect(actions.filter(a => a.action === 'get_login_info')).toHaveLength(2));
+  await frame({ post_type: 'meta_event', meta_event_type: 'heartbeat', status: { online: true } });
+  expect(gate.ready).toBe(false);
+  expect(signal.aborted).toBe(false);
+  if (userId === 901) {
+    const closed = once(socket, 'close');
+    socket.send(JSON.stringify({ status: 'ok', retcode: 0, echo: actions.at(-1)!.echo, data: { user_id: userId } }));
+    expect((await closed)[0]).toBe(4001);
+  } else {
+    await answer('get_login_info', { user_id: userId });
+  }
+  expect(gate.ready).toBe(userId === 900);
+  expect(signal.aborted).toBe(userId !== 900);
+});
+
+async function reconnectOffline() {
+  useProbeTimers();
+  const env = await setup();
+  const first = await env.connect();
+  await first.frame({ post_type: 'message', message_type: 'private', self_id: 900, user_id: 7, message_id: 8, message: '原账号' });
+  const [, signal] = env.submit.mock.calls[0]!;
+  const next = await env.connect();
+  const probes = (action: string) => next.actions.filter(a => a.action === action);
+  await next.answer('get_login_info', {});
+  await vi.waitFor(() => expect(probes('get_status')).toHaveLength(1));
+  await next.answer('get_status', { online: false });
+  expect(env.service.status().state).toBe('unavailable');
+  const recover = async () => {
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() => expect(probes('get_status')).toHaveLength(2));
+    await next.answer('get_status', { online: true });
+    await vi.waitFor(() => expect(probes('get_login_info')).toHaveLength(2));
+  };
+  const gate = env.ctx.bail('platform/delivery-gate', 'onebot-work')!;
+  const ready = vi.fn(() => gate.accountId);
+  env.ctx.on('platform/delivery-ready', ready);
+  return { ...env, signal, next, probes, recover, gate, ready };
+}
+
+it.each([900, 901])('verifies the recovered login before resuming a turn or waking a job, user_id=%s', async userId => {
+  const { ctx, effects, next, gate, ready, recover, signal, probes } = await reconnectOffline();
+  const onDelivery = vi.fn();
+  const run = vi.fn(async () => '结果');
+  const dispatched = vi.spyOn(effects, 'dispatch');
+  ctx.jobs.start({ kind: 'async', label: '任务', ownerScopeKey: 'qq-work:group:42', ownerAdapterId: 'onebot-work',
+    run, deliver: () => '结果', onDelivery });
+  await vi.waitFor(() => expect(dispatched).toHaveBeenCalledOnce());
+  await recover();
+  expect(gate.ready).toBe(false);
+  expect(ready).not.toHaveBeenCalled();
+  expect(signal.aborted).toBe(false);
+  expect(onDelivery).not.toHaveBeenCalled();
+  await next.answer('get_login_info', { user_id: userId });
+  const same = userId === 900;
+  expect(ready).toHaveReturnedWith(String(userId));
+  expect(signal.aborted).toBe(!same);
+  await vi.waitFor(() => expect(onDelivery).toHaveBeenCalledWith(same ? 'delivered' : 'skipped'));
+  expect(probes('send_group_msg')).toHaveLength(same ? 1 : 0);
+  expect(run).toHaveBeenCalledOnce();
+  const [outcome] = await effects.dispatch([{ type: 'reply.send', adapterId: 'onebot-work', scopeKey: 'qq-work:private:7',
+    content: { text: '原账号回复' }, idempotencyKey: 'reply-8' }], { signal });
+  expect(outcome?.ok).toBe(same);
+  expect(probes('send_private_msg')).toHaveLength(same ? 1 : 0);
+});
+
+it('keeps an unverified reconnect closed without looping and accepts a later identified heartbeat', async () => {
+  const { next, platform, submit, gate, ready, recover, signal, probes } = await reconnectOffline();
+  await recover();
+  await next.answer('get_login_info', { user_id: ' ' });
+  await next.frame({ post_type: 'meta_event', meta_event_type: 'heartbeat', status: { online: true } });
+  await next.frame({ post_type: 'message', message_type: 'private', user_id: 7, message_id: 9, message: '未核实' });
+  expect(submit).toHaveBeenCalledOnce();
+  expect(probes('get_status')).toHaveLength(2);
+  expect(probes('get_login_info')).toHaveLength(2);
+  expect(signal.aborted).toBe(false);
+  expect(gate.ready).toBe(false);
+  expect(ready).not.toHaveBeenCalled();
+  await expect(platform.callRawAction('onebot-work', 'send_group_msg', { group_id: 42 })).rejects.toThrow('not ready');
+  await next.frame({ post_type: 'meta_event', meta_event_type: 'heartbeat', self_id: 900, status: { online: true } });
+  expect(gate.ready).toBe(true);
+  expect(signal.aborted).toBe(false);
+  expect(ready).toHaveReturnedWith('900');
+});
+
+it('ignores a late recovery login after a newer offline heartbeat and a replaced socket', async () => {
+  const { connect, next, gate, ready, recover, signal, probes } = await reconnectOffline();
+  await recover();
+  await next.frame({ post_type: 'meta_event', meta_event_type: 'heartbeat', status: { online: false } });
+  await next.answer('get_login_info', { user_id: 901 });
+  expect(signal.aborted).toBe(false);
+  expect(gate.ready).toBe(false);
+  await vi.advanceTimersByTimeAsync(10_000);
+  await vi.waitFor(() => expect(probes('get_status')).toHaveLength(3));
+  await next.answer('get_status', { online: true });
+  await vi.waitFor(() => expect(probes('get_login_info')).toHaveLength(3));
+  const oldEcho = probes('get_login_info')[2]!.echo;
+  const replacement = await connect();
+  await replacement.frame({ status: 'ok', retcode: 0, echo: oldEcho, data: { user_id: 901 } });
+  expect(ready).not.toHaveBeenCalled();
+  expect(signal.aborted).toBe(false);
+  await replacement.answer('get_login_info', { user_id: 900 });
+  expect(ready).toHaveReturnedWith('900');
+});
+
+it('keeps a timed-out recovery closed and retries identity on the next probe, not on a stale echo', async () => {
+  const { next, gate, ready, recover, signal, probes } = await reconnectOffline();
+  await recover();
+  await vi.advanceTimersByTimeAsync(5000);
+  await next.answer('get_login_info', { user_id: 901 });
+  expect(gate.ready).toBe(false);
+  expect(signal.aborted).toBe(false);
+  expect(ready).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(10_000);
+  await vi.waitFor(() => expect(probes('get_login_info')).toHaveLength(3));
+  await next.answer('get_login_info', { user_id: 900 });
+  expect(ready).toHaveReturnedWith('900');
+  expect(signal.aborted).toBe(false);
 });
 
 it('keeps a send already handed to the old account unknown after a socket replacement', async () => {

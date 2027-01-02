@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { Context, type UnifiedMessageEvent, type WebuiRequest, type WebuiResponse } from '../../src/contracts.ts';
+import { Context, type PersonaRecord, type UnifiedMessageEvent, type WebuiRequest, type WebuiResponse } from '../../src/contracts.ts';
 import { actionReceipts, beginActionTurn, runActionCall } from '../../src/engine/action-receipts.ts';
 import { turnPersonaContexts } from '../../src/engine/persona-resolve.ts';
+import { completeReminder } from '../../src/engine/reminder-control.ts';
 import * as pipeline from '../../src/engine/pipeline.ts';
 import * as storage from '../../src/plugins/storage-sqlite/index.ts';
 import * as cron from '../../plugins/ext-cron/index.ts';
@@ -40,7 +41,7 @@ async function fixture(timezone = 'Asia/Shanghai') {
   await ctx.plugin(pipeline, {});
   const plugin = await ctx.plugin(cron, { timezone, tickIntervalMs: 60_000 });
   const service = ctx.get('reminderDialog')!;
-  const inspect = (event: UnifiedMessageEvent, now = Date.now()) => service.inspect(event, event.text, now);
+  const inspect = (event: UnifiedMessageEvent, now = Date.now()) => service.inspect(event, event.text, now, 'authorized');
   const question = (event = input('明天提醒我开会', { messageId: 'request' }), now = Date.now()) => {
     const result = inspect(event, now);
     if (!result || !('text' in result) || !result.delivered) throw new Error('未追问');
@@ -52,7 +53,14 @@ async function fixture(timezone = 'Asia/Shanghai') {
     return result.args;
   };
   const jobs = () => ctx.storage.db.prepare('SELECT * FROM ext_cron_jobs').all();
-  return { ctx, plugin, service, inspect, question, complete, jobs, routes };
+  const persona: PersonaRecord = {
+    id: 'default', name: 'default', body: '', isDefault: true, memoryMode: 'shared', beginDialogs: [],
+    toolMode: 'all', selectedTools: [], errorReply: '', revision: 1, createdAt: 0, updatedAt: 0,
+  };
+  const control = (event: UnifiedMessageEvent, allowedTools?: string[], toolMode = persona.toolMode) =>
+    completeReminder(ctx, event, event.text, 'turn', { decidedBy: {}, allowedTools }, { ...persona, toolMode },
+      Date.now(), new AbortController().signal);
+  return { ctx, plugin, service, inspect, question, complete, jobs, routes, control };
 }
 
 async function execute(ctx: Context, event: UnifiedMessageEvent, args: Record<string, unknown>, name = 'schedule_task') {
@@ -64,6 +72,55 @@ async function execute(ctx: Context, event: UnifiedMessageEvent, args: Record<st
 }
 
 describe('本轮追问、下一轮续接，不等待 Actor', () => {
+  it('无权首问不预占 256 个槽位，仍可追问并续接有权用户', async () => {
+    const h = await fixture();
+    for (let i = 0; i < 256; i++) {
+      const event = input('明天提醒我开会', { senderId: `denied-${i}`, messageId: `q-${i}` });
+      expect(await h.control(event, [])).toEqual({ text: expect.stringContaining('权限') });
+    }
+    const ask = await h.control(input('明天提醒我开会', { messageId: 'request' }));
+    expect(ask.text).toContain('明天几点');
+    ask.delivered!();
+    expect(await h.control(input('早上八点'))).toMatchObject({ status: 'confirmed' });
+    expect(h.jobs()).toMatchObject([{ payload: '开会' }]);
+  });
+
+  it('人格拒绝的新请求不能替换已送达的旧草稿', async () => {
+    const h = await fixture();
+    h.question().delivered!();
+    expect(await h.control(input('明天提醒我吃药'), undefined, 'none')).toEqual({ text: expect.stringContaining('权限') });
+    expect(await h.control(input('早上八点'))).toMatchObject({ status: 'confirmed' });
+    expect(h.jobs()).toMatchObject([{ payload: '开会' }]);
+  });
+
+  it.each(['早上八点', '八点', '取消'])('失权后的「%s」只消费匹配的草稿，不留占位或可复用的补时', async text => {
+    const h = await fixture();
+    h.question().delivered!();
+    h.ctx.pipeline.setToolPolicy('schedule_task', { enabled: false });
+    expect(await h.control(input(text))).toEqual({ text: expect.stringContaining('权限') });
+    h.ctx.pipeline.setToolPolicy('schedule_task', null);
+    expect(await h.control(input('早上八点', { messageId: 'retry' }))).toEqual({ text: expect.stringContaining('失效') });
+    expect(h.service.invalidate!({ platform: 'onebot', scopeKey: 'qq:group:9', senderId: '42', messageId: 'request' })).toBe(false);
+    expect(h.jobs()).toEqual([]);
+  });
+
+  it('鉴权异常按失权处理，错误引用与不同人格仍不能消费草稿', async () => {
+    const h = await fixture();
+    h.question().delivered!('q');
+    h.ctx.provide('auth', { isAdmin: () => { throw new Error('unavailable'); } } as never);
+    h.ctx.pipeline.setToolPolicy('schedule_task', { adminOnly: true });
+    const other = input('取消');
+    turnPersonaContexts.set(other, { personaId: 'other', memoryMode: 'shared' });
+    await h.control(other);
+    await h.control(input('取消', { isReplyToBot: true, replyToId: 'wrong' }));
+    const reply = input('早上八点', { isReplyToBot: true, replyToId: 'q' });
+    expect(h.service.candidate(reply, reply.text, Date.now())).toBe(true);
+    expect(await h.control(reply)).toEqual({ text: expect.stringContaining('权限') });
+    h.ctx.pipeline.setToolPolicy('schedule_task', null);
+    expect(h.service.candidate(reply, reply.text, Date.now())).toBe(false);
+    expect(h.jobs()).toEqual([]);
+  });
+
   it('送达才启用，入队候选只读，同一请求换补时消息 ID 仍只写一次', async () => {
     const h = await fixture();
     const ask = h.question();
@@ -196,6 +253,20 @@ describe('本轮追问、下一轮续接，不等待 Actor', () => {
       expect(await h.routes.get(route)!(req, {})).toEqual({ ok: false, error: expect.stringContaining('话题') });
     }
     expect(h.jobs()).toMatchObject([{ id: 'main', payload: body.payload, enabled: 1 }]);
+  });
+
+  it('Studio 创建与编辑也拒绝超出 Date 范围的实际时间，包括停用的任务', async () => {
+    const h = await fixture();
+    const target = { platform: 'onebot', sessionId: 'group:9' };
+    const add = h.routes.get('POST /jobs')!;
+    const edit = h.routes.get('PUT /jobs/:id')!;
+    const id = 'studio';
+    expect(add({ body: { id, target, runAt: 8.64e15, enabled: false } }, {})).toMatchObject({ ok: true });
+    for (const timing of [{ runAt: -8.64e15 - 1 }, { delayMinutes: Number.MAX_VALUE }]) {
+      expect(add({ body: { target, ...timing } }, {})).toMatchObject({ ok: false });
+      expect(edit({ params: { id }, body: timing }, {})).toMatchObject({ ok: false });
+    }
+    expect(h.jobs()).toMatchObject([{ id, run_at: 8.64e15, next_run_at: 8.64e15, enabled: 0 }]);
   });
 
   it('新话题只清本人、同账号、同端点的草稿，不取消已建立的任务', async () => {

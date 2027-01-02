@@ -497,6 +497,8 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
   const lifetime = new AbortController();
   let ready = false;
   let offline = false;
+  // selfId 固定本条 socket 的账号以检测换号；离线后必须重新取得身份证据。
+  let accountVerified = false;
   let revision = 0;
   let lastAccountId: string | undefined;
   // 回合按账号而不是 socket 存活。断线暂停发送；只有确认同号后，旧回合才能继续。
@@ -521,20 +523,25 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       return false;
     }
     selfId = lastAccountId = id;
+    accountVerified = true;
     return true;
   };
 
-  // 握手和版本号都不能证明 QQ 在线。显式离线后不再接受旧登录回执。
+  // 状态只说明在线，不能证明仍是原账号。无身份的在线帧也不能作废在途登录查询。
+  const awaitingAccount = () => !accountVerified && !!lastAccountId;
   const setOnline = (online: boolean) => {
     if (!transport.isOpen || lifetime.signal.aborted) return;
+    if (online && awaitingAccount()) {
+      offline = false; // 下轮直接查登录身份，不再等桥重复上报在线状态。
+      return;
+    }
     revision++;
     offline = !online;
     if (!online) {
-      ready = false;
+      ready = accountVerified = false;
       sendAbort.abort();
       scheduleProbe();
     } else if (!ready) {
-      if (!selfId && lastAccountId) retireAccount();
       ready = true;
       clearTimeout(probeTimer);
       probeTimer = undefined;
@@ -553,24 +560,38 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     probeTimer.unref?.();
   }
 
-  async function probeAccount(checkStatus = offline): Promise<Record<string, unknown> | undefined> {
+  async function probeAccount(): Promise<Record<string, unknown> | undefined> {
     const started = revision;
-    try {
-      const data = await callAction(checkStatus ? 'get_status' : 'get_login_info', {}, Math.min(strategy.actionTimeoutMs, 5000));
-      if (started !== revision || !transport.isOpen || lifetime.signal.aborted) return;
-      if (checkStatus) {
-        const online = onlineStatus(data);
-        if (online !== undefined) setOnline(online);
+    const current = () => started === revision && transport.isOpen && !lifetime.signal.aborted;
+    const query = (action: 'get_login_info' | 'get_status') =>
+      callAction(action, {}, Math.min(strategy.actionTimeoutMs, 5000)).catch(() => undefined);
+    const probeLogin = async () => {
+      const login = await query('get_login_info') as Record<string, unknown> | undefined;
+      if (!current()) return;
+      if (onlineStatus(login) === false) {
+        setOnline(false);
         return;
       }
-      const login = data as Record<string, unknown> | undefined;
       const id = qqId(login?.user_id);
-      if (!offline && id && acceptAccount(id)) {
-        setOnline(onlineStatus(login) !== false);
+      if (id && acceptAccount(id)) {
+        setOnline(true);
         return login;
       }
-    } catch { /* 兼容不支持登录查询但实现了状态查询的桥。 */ }
-    if (!checkStatus && started === revision && !ready && transport.isOpen) return probeAccount(true);
+    };
+
+    if (!offline) {
+      const login = await probeLogin();
+      if (login || !current() || ready) return login;
+    }
+    const online = onlineStatus(await query('get_status'));
+    if (!current() || online === undefined) return;
+    // 离线时可能拿不到 QQ 号。恢复后只补查一次，不递归回落到状态查询。
+    // 首次接入仍兼容只提供 get_status 的桥。
+    if (online && !accountVerified && (offline || lastAccountId)) {
+      offline = false;
+      return probeLogin();
+    }
+    setOnline(online);
   }
 
   /**
@@ -696,6 +717,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     }
 
     if (postType === 'message') {
+      if (awaitingAccount()) return;
       const rawMsg = payload as OneBotRawMessage;
       const isGroup = rawMsg.message_type === 'group';
       if ((isGroup ? qqId(rawMsg.group_id) : rawMsg.message_type === 'private') && qqId(rawMsg.user_id) && rawMsg.message_id !== undefined) {
@@ -748,7 +770,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     },
     onDisconnected: (reason) => {
       revision++;
-      ready = offline = false;
+      ready = offline = accountVerified = false;
       clearTimeout(probeTimer);
       probeTimer = undefined;
       if (!lastAccountId) retireAccount();

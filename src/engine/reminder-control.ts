@@ -16,13 +16,14 @@ export async function completeReminder(ctx: Context, event: UnifiedMessageEvent,
   }> {
   const owner = ctx.get('reminderDialog');
   if (!owner || !owner.candidate(event, text, now)) return { text: stale };
-  // Consume cancellations and time answers once, even after authority was
-  // withdrawn. This only claims a draft; neither arming nor writing is allowed yet.
   signal.throwIfAborted();
-  const step = owner.inspect(event, text, now);
-  if (!step) return { text: stale };
   const allowed = restrictPersonaTools(persona, decision.allowedTools);
-  if (!reminderAllowed(ctx, event, { ...decision, allowedTools: allowed }, 'reminder.create')) return { text: missing };
+  let authorized = false;
+  try { authorized = reminderAllowed(ctx, event, { ...decision, allowedTools: allowed }, 'reminder.create'); }
+  catch { /* A failed permission lookup must not leave a reusable answer. */ }
+  const step = owner.inspect(event, text, now, authorized ? 'authorized' : 'discard');
+  if (!authorized) return { text: missing };
+  if (!step) return { text: stale };
   if (allowed) turnToolCeilings.set(event, Object.freeze([...allowed]));
   if ('text' in step) return step;
   const { args } = step;

@@ -296,8 +296,10 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
   const address = (event: UnifiedMessageEvent) => JSON.stringify([event.sessionId, event.threadId, event.senderId, event.messageId]);
   const rememberAddress = (event: UnifiedMessageEvent) => {
     if (event.chatType !== 'group' || !(event.isAtBot || event.isReplyToBot) || event.synthetic || event.forwarded) return;
+    const key = address(event);
+    if (addressed.has(key)) return;
     if (addressed.size >= 512) addressed.delete(addressed.values().next().value!);
-    addressed.add(address(event));
+    addressed.add(key);
   };
   // Never let a slow notice hold the polling cursor (and thus approvals/stop).
   const notices = new Map<string, Promise<void>>();
@@ -404,6 +406,8 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
         queueFull = true;
         notify(event, BUSY);
       } else {
+        // An edit can remove the mention before a queued message or photo reaches submit.
+        rememberAddress(event);
         queueFull = false;
       }
     },

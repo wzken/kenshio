@@ -1408,7 +1408,7 @@ declare module './host/context.ts' {
       clearDraft?(event: UnifiedMessageEvent): void;
       invalidate?(notice: { platform: string; scopeKey: string; messageId: string; senderId: string; threadId?: string }): boolean;
       candidate(event: UnifiedMessageEvent, text: string, now: number): boolean;
-      inspect(event: UnifiedMessageEvent, text: string, now: number): undefined
+      inspect(event: UnifiedMessageEvent, text: string, now: number, mode: 'authorized' | 'discard'): undefined
         | { text: string; delivered?(messageId?: string): void }
         | { args: { action: 'message'; payload: string; runAt: number } };
     };
