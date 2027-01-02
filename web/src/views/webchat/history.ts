@@ -15,10 +15,21 @@ export function hasAnchor(message: ChatMessage) {
     && Number.isSafeInteger(message.cursor) && message.cursor > 0;
 }
 
-export function mergeSavedMessages(current: ChatMessage[], saved: ChatMessage[]): ChatMessage[] {
-  const known = new Set(current.map((item) => item.atomId));
-  const added = saved.filter((item) => !known.has(item.atomId));
-  return added.length ? [...current, ...added].sort((a, b) => a.cursor - b.cursor) : current;
+export function mergeSavedMessages(current: ChatMessage[], saved: ChatMessage[], history = false): ChatMessage[] {
+  const incoming = new Map(saved.map(item => [item.atomId, item]));
+  let changed = false;
+  const rows = current.map(item => {
+    const next = incoming.get(item.atomId);
+    if (!next) return item;
+    incoming.delete(item.atomId);
+    // 最初的 SSE 接收回执没有回合结果。只刷新同一原行的明细，不覆盖正文和未缩减的附件。
+    if (item.cursor !== next.cursor || item.role !== next.role || item.requestId !== next.requestId
+      || item.snapshot || next.snapshot || (!history && !next.run) || item.run === next.run) return item;
+    changed = true;
+    return { ...item, run: next.run };
+  });
+  if (incoming.size) return [...rows, ...incoming.values()].sort((a, b) => a.cursor - b.cursor);
+  return changed ? rows : current;
 }
 
 interface Page {
@@ -26,6 +37,7 @@ interface Page {
   messages: ChatMessage[];
   before?: number;
   showReasoning: boolean;
+  showTools?: boolean;
 }
 
 export interface Hit {
@@ -79,6 +91,10 @@ export function useHistory(
         setMessages(stripReasoning);
         setFocus((old) => old && ({ ...old, page: { ...old.page, messages: stripReasoning(old.page.messages) } }));
       }
+      if (page.showTools === false) {
+        setMessages(stripTools);
+        setFocus((old) => old && ({ ...old, page: { ...old.page, messages: stripTools(old.page.messages) } }));
+      }
       if (hit) {
         anchor.current = 'hit';
         pinned.current = false;
@@ -96,7 +112,7 @@ export function useHistory(
       } else {
         if (!loaded.current) setBefore(page.before);
         loaded.current = true;
-        setMessages((old) => mergeSavedMessages(old, page.messages));
+        setMessages((old) => mergeSavedMessages(old, page.messages, true));
       }
     } catch {
       if (current()) setError(true);
@@ -128,4 +144,11 @@ export function useHistory(
 
 function stripReasoning(messages: ChatMessage[]) {
   return messages.map((msg) => msg.reasoning ? { ...msg, reasoning: undefined } : msg);
+}
+
+function stripTools(messages: ChatMessage[]): ChatMessage[] {
+  return messages.map(msg => ({ ...msg,
+    telemetry: msg.telemetry && { ...msg.telemetry, tools: [] },
+    run: msg.run?.issue ? { tools: [], issue: msg.run.issue, delivered: msg.run.delivered } : undefined,
+  }));
 }

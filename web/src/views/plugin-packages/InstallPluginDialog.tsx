@@ -5,6 +5,7 @@ import { backendErrorCopy } from '../models/format';
 import type { PluginsViewProps } from '../PluginsView';
 import { confirmPackage, inspectPackage, installedGitHub, sourceError, suggestedRepo, type PackageOperation, type PackagePreview, type PackageSource } from './installation';
 import { removalAction, type PluginModule } from './packages';
+import { ImpactSummary } from './ImpactSummary';
 
 type Props = Pick<PluginsViewProps, 'showToast' | 'onReload'> & { onClose: () => void; target?: PluginModule; operation?: PackageOperation };
 
@@ -46,7 +47,9 @@ export function InstallPluginDialog({ target, operation, onClose, onReload, show
     setBusy(true);
     resetReview();
     try {
-      setPreview(await inspectPackage(input, target?.id, operation));
+      const result = await inspectPackage(input, target?.id, operation);
+      if (result.update && !result.impact) throw new Error('缺少更新影响，请核对服务端版本后重新预审');
+      setPreview(result);
     } catch (cause) {
       setError(backendErrorCopy('预审失败', '请检查插件来源与包格式后重试', cause));
     } finally {
@@ -130,7 +133,7 @@ export function InstallPluginDialog({ target, operation, onClose, onReload, show
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <strong className="break-all text-base">{preview.id}</strong>
-              <span className="break-all">{target?.manifest?.version && `${target.manifest.version} → `}{preview.version}</span>
+              <span className="break-all">{preview.impact && `${preview.impact.currentVersion} → `}{preview.version}</span>
               <Badge variant={preview.update ? 'warning' : 'secondary'}>{operation ? title : preview.update ? '覆盖更新' : preview.reuseConfig ? '保留配置' : '首次安装'}</Badge>
             </div>
             <p className="mt-1 break-words text-[var(--coss-muted)]">{preview.description}</p>
@@ -144,6 +147,7 @@ export function InstallPluginDialog({ target, operation, onClose, onReload, show
             <dt>声明权限</dt><dd>{preview.permissions.length ? preview.permissions.join('、') : '未声明'}</dd>
             <dt>有效期至</dt><dd>{new Date(preview.expiresAt).toLocaleTimeString()}</dd>
           </dl>
+          {preview.impact && <ImpactSummary impact={preview.impact} action="update" />}
           <div className="rounded-xl bg-amber-50 p-3 leading-6 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
             <p className="flex items-center gap-2 font-medium"><AlertTriangle className="size-4 shrink-0" />{preview.enabled ? '更新将立即热重载并运行新代码。' : '安装后处于停用状态，需手动启用。'}</p>
             {changeSource && <p>确认会替换原代码并记录新来源，新代码将沿用当前插件的配置与密钥。</p>}

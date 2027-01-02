@@ -401,7 +401,7 @@ export async function apply(ctx: Context, config: TelegramConfig): Promise<void>
         inbox.scrubQuote(event);
         rememberAddress(event);
         await ingress.submit(event, transport.signal, { controlOnly: true });
-      } else if (!inbox.enqueue(message)) {
+      } else if (!inbox.enqueue(message, routing.steerable(event, raw, status.botUsername))) {
         if (!queueFull) log.warn('Telegram 普通消息队列已满，未受理超量消息');
         queueFull = true;
         notify(event, BUSY);

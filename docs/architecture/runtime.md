@@ -45,7 +45,7 @@
 
 - **`ActorScheduler`（`src/engine/actor.ts`）**：按 `scopeKey` 严格串行互斥执行；同 `scopeKey:actorUid` 的连续短碎句默认按 800ms 真合并（逐条 job 仍各写一个 `atoms`，但只启动一次治理/工作记忆/`reason_loop`），携带图片的 `urgent` 消息立即 flush 不等待；聊天消息、群事件、主动脉冲、定时提醒全部走同一队列，彻底消灭抢话与状态竞写。
   - **群内按发送者隔离（`uniqueSession`）**：开启后，群聊使用 `<network>:group:<gid>:<senderId>` 作为内部账本、召回、工作记忆与 Actor 分区 scope，每个群友拥有独立的近期上下文和连聊状态；平台投递、等待窗口、治理规则与隐私授权仍使用原群 scope，回复也写回对应发送者的内部 scope，避免共享群历史串线。
-  - **受控 steer**。同用户追问或已鉴权 Bot 管理员的插话可进入 `ActiveRun.steers`，只在工具批次边界消费。消费时复核权限并重跑治理和内容安全。未被消费的追问按普通 followup 接续。单回合最多接收 5 条插话，斜杠指令与旁听消息各走自己的流程。
+  - **受控 steer**。[同人追问](../changes/p22-steer.md)在首个工具前、尚未展示输出且满足同会话和账号条件时，可以只替换当前模型请求。已有工具批次时等待批次边界，跨人插话仍需 Bot 管理员实时复核。未认领的普通追问按 followup 接续，已被守卫否决的生成期追问不重复扣额。单回合最多接收 5 条插话，斜杠指令与旁听消息各走自己的流程。
   - `src/engine/timeout.ts` 统一 deadline、空闲 watchdog 与阶段归因：`LLM_STREAM_IDLE` 60s < 单次 LLM 硬上限 150s < Actor watchdog 300s。超时通过 `TimeoutReason.code` 与外部取消区分，timer 均 `unref()` 并在完成或取消后清理；流空闲 timer 只覆盖等待下一帧，心跳 `pulse()` 复位。
   - Embedding 请求同样使用 `EMBED_CALL` 阶段 deadline 与可中断竞速；超时直接切换候选，外部取消不重试、不 fallback。
   - Actor watchdog 与 `/stop` 触发取消后给 5s 协作收尾，耗时始终从真实启动时刻计算。强制结算只通知调用方，scope 槽位保留到旧 runner 真正退出才继续泵队，避免新旧回合并发；完全不响应取消的 runner 会隔离占用该 scope。

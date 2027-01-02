@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runUpdate } from '../scripts/update.mjs';
 import { permitted, runHost, validRequest } from '../scripts/update/controller.mjs';
 import { mailbox } from '../scripts/update/host-io.mjs';
+import * as hostIO from '../scripts/update/host-io.mjs';
 
 const revision = 'a'.repeat(40);
 const current = { formatVersion: 1, revision, version: '2.7.0', channel: 'stable', distribution: 'archive' };
@@ -16,6 +17,7 @@ const req = { nonce: randomUUID(), revision, channel: 'stable', action: 'apply',
 const roots: string[] = [];
 const temp = fs.realpathSync(os.tmpdir());
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const dir of roots.splice(0)) {
     expect(fs.realpathSync(dir)).toBe(dir);
     expect(path.dirname(dir)).toBe(temp);
@@ -80,6 +82,7 @@ describe('privileged controller boundary', () => {
     const major = { ...candidate, version: '3.0.0' };
     for (const automatic of [true, false]) {
       expect(permitted(policy, {}, current, candidate, automatic, now)).toBe(true);
+      expect(permitted(policy, pin, current, { ...candidate, pluginReview: { count: 1 } }, automatic, now)).toBe(false);
       expect(permitted(policy, {}, current, major, automatic, now)).toBe(false);
       expect(permitted(policy, pin, current, major, automatic, now)).toBe(!automatic);
       expect(permitted(policy, { approvedDigest: 'd'.repeat(64) }, current, candidate, automatic, now)).toBe(false);
@@ -89,6 +92,23 @@ describe('privileged controller boundary', () => {
   });
 
   if (process.platform === 'linux') {
+    it.each([false, true])('requires independent host review regardless of mailbox automatic=%s', async automatic => {
+      const f = fixture();
+      vi.spyOn(Date, 'now').mockReturnValue(now);
+      f.put(path.join(f.hostDir, 'host.json'), { ...f.config, update: { ...f.config.update, allowRequests: true, allowApply: true,
+        auto: { start: '23:00', end: '02:00' }, approvedDigest: candidate.digest } });
+      expect(await f.run('tick')).toMatchObject({ allowApply: true, autoAllowed: true });
+      const pluginReview = { count: 1, ids: ['secret-user-id'], digest: 'd'.repeat(64) };
+      f.put(f.receipt, { ...f.read(f.receipt), ...candidate, pluginReview, phase: 'ready', targetRevision: req.targetRevision });
+      vi.spyOn(hostIO, 'mailbox').mockImplementation((_root, _uid, name) => name === 'request.json' ? { ...req, automatic } : undefined);
+      const status = await f.run('tick');
+      expect(status).toMatchObject({ phase: 'ready', acknowledged: req.nonce, allowApply: false, autoAllowed: false, reason: expect.stringMatching(/1 个.*后台写入.*宿主/) });
+      expect(f.read(f.receipt).pluginReview).toEqual(pluginReview);
+      expect(JSON.stringify(f.read(f.status))).not.toMatch(/secret-user-id|pluginReview|kenshio-controller-|not a key/);
+      expect(f.calls).toEqual([]);
+      expect(fs.existsSync(path.join(f.root, 'update-control', 'drain.json'))).toBe(false);
+    });
+
     it('does not follow bot-supplied links, trust a different UID, or accept unbounded input', () => {
       const f = fixture();
       const get = () => mailbox(f.root, process.geteuid!(), 'request.json');

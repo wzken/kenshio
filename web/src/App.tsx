@@ -9,7 +9,6 @@ import { StudioLogin } from './components/StudioLogin';
 import { ExtensionPanel } from './components/ExtensionPanel';
 import { StudioNavigation, StudioTabs } from './components/StudioNavigation';
 import { StudioUpdates } from './components/StudioUpdates';
-import { CommandPalette } from './components/CommandPalette';
 import {
   applyPaletteToDocument,
   applyTextureModeToDocument,
@@ -52,7 +51,10 @@ import {
   type StatusData,
   type SystemSettings,
 } from './types';
-// 次级页面按需加载：首屏只保留概览/核心策略，避免一次性下载 ~700KB 单包
+// Only the shortcut listener is needed before the user opens search.
+const CommandPalette = React.lazy(() =>
+  import('./components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
 const ModelsView = React.lazy(() =>
   import('./views/ModelsView').then((m) => ({ default: m.ModelsView })),
 );
@@ -474,6 +476,7 @@ export default function App() {
   ]);
 
   const handleSessionEnded = React.useCallback(() => {
+    setCmdkOpen(false);
     setPluginsLoading(false);
     setPluginsError(null);
     closeAllExtSse();
@@ -482,6 +485,20 @@ export default function App() {
 
   const auth = useAuthSession({ onAuthenticated: bootstrap, onSessionEnded: handleSessionEnded });
   const { authChecked, authenticated, authDisabled, logout } = auth;
+
+  React.useEffect(() => {
+    if (!authChecked || !authenticated) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setCmdkOpen(open => !open);
+      } else if (event.key === 'Escape') {
+        setCmdkOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [authChecked, authenticated]);
 
   React.useEffect(() => {
     if (!authenticated || activeRoute.nav !== 'overview') return;
@@ -1271,23 +1288,29 @@ export default function App() {
       />
 
       {/* Global Command Palette (Cmd/Ctrl + K) */}
-      {authChecked && authenticated && (
-        <CommandPalette
-          open={cmdkOpen}
-          onOpenChange={setCmdkOpen}
-          theme={theme}
-          pages={status.pages}
-          isWorkspaceRouteAvailable={(nav, subTab) => {
-            const tool = nav === 'cognitive' && memoryToolOf(subTab);
-            if (tool) return memoryAvailable && memoryToolEnabled(tool, memoryManagement, proactiveAvailable);
-            return subTab ? workspaceTabs(nav).some((tab) => tab.id === subTab) : workspaceTabs(nav).length > 0;
-          }}
-          pendingApprovals={approvals.length}
-          onNavigate={(nav, subTab) => selectNav(nav, subTab)}
-          onOpenExt={(pg) => void openExtension(pg)}
-          onToggleTheme={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
-          onRestart={() => void restartBot()}
-        />
+      {authChecked && authenticated && cmdkOpen && (
+        <ViewErrorBoundary onError={() => {
+          setCmdkOpen(false);
+          showToast('命令面板加载失败，请刷新控制台后重试', 'error');
+        }}>
+          <React.Suspense fallback={<div className="fixed inset-x-0 top-[12vh] z-[70] text-center" role="status">正在加载命令面板…</div>}>
+            <CommandPalette
+              onOpenChange={setCmdkOpen}
+              theme={theme}
+              pages={status.pages}
+              isWorkspaceRouteAvailable={(nav, subTab) => {
+                const tool = nav === 'cognitive' && memoryToolOf(subTab);
+                if (tool) return memoryAvailable && memoryToolEnabled(tool, memoryManagement, proactiveAvailable);
+                return subTab ? workspaceTabs(nav).some((tab) => tab.id === subTab) : workspaceTabs(nav).length > 0;
+              }}
+              pendingApprovals={approvals.length}
+              onNavigate={(nav, subTab) => selectNav(nav, subTab)}
+              onOpenExt={(pg) => void openExtension(pg)}
+              onToggleTheme={() => applyTheme(theme === 'dark' ? 'light' : 'dark')}
+              onRestart={() => void restartBot()}
+            />
+          </React.Suspense>
+        </ViewErrorBoundary>
       )}
 
       {(!authChecked || !authenticated) && <StudioLogin auth={auth} dark={theme === 'dark'}

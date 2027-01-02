@@ -1,6 +1,6 @@
 {
   "name": "kenshio",
-  "version": "2.7.0-dev",
+  "version": "2.7.0",
   "license": "MIT",
   "private": true,
   "description": "Kenshio（栞汐）— 基于原生 TypeScript 宿主的轻量、低 Token、具备长期认知记忆的 AI 聊天机器人框架",

@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as extMaintenance from '../../plugins/ext-maintenance.ts';
+import { CONTRACT_VERSION } from '../../src/contracts.ts';
 import { checkBackupMedia } from '../../src/ledger/backup-media.ts';
 import { LEDGER_DDL, LEDGER_SCHEMA_VERSION } from '../../src/ledger/schema.ts';
 import { SHARING_DDL } from '../../src/runtime/meme-sharing.ts';
@@ -21,6 +22,13 @@ function writeSnapshot(file: string, populate?: (db: DatabaseSync) => void) {
     db.exec('COMMIT');
     populate?.(db);
   } finally { db.close(); }
+}
+
+function installStorageMeta(db: DatabaseSync) {
+  db.exec(`CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE plugin_cache(owner TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL,
+      expires_at INTEGER, PRIMARY KEY(owner, key));
+    CREATE INDEX idx_plugin_cache_expires ON plugin_cache(expires_at);`);
 }
 
 function parseUstarTar(tarBuf: Buffer): Map<string, Buffer> {
@@ -81,6 +89,8 @@ describe('ext-maintenance plugin', () => {
     fs.mkdirSync(pluginDir, { recursive: true });
 
     const ctx: any = {
+      updates: { status: () => ({ current: { version: '2.4.0', revision: 'a'.repeat(40), distribution: 'archive', channel: 'stable',
+        ledgerSchema: LEDGER_SCHEMA_VERSION, pluginContract: CONTRACT_VERSION } }) },
       effect(fn: () => () => void) {
         const dispose = fn();
         if (typeof dispose === 'function') disposers.push(dispose);
@@ -383,6 +393,86 @@ describe('ext-maintenance plugin', () => {
     }
   });
 
+  it.each(['absent', 'throws', 'docker', 'unknown'])('keeps %s builds usable for integrity checks, not online replacement', async mode => {
+    const ctx = createMockCtx();
+    const current = ctx.updates.status().current;
+    ctx.updates = mode === 'absent' ? undefined : { status: () => {
+      if (mode === 'throws') throw new Error('sensitive runtime detail');
+      return { current: { ...current, distribution: mode, revision: null } };
+    } };
+    extMaintenance.apply(ctx);
+    const create = routes.get('POST /backup')!;
+    const { backup } = await create({ body: { build: current } }, {});
+    expect(backup).toMatchObject({ drill: { passed: true }, build: { revision: null, pluginContract: CONTRACT_VERSION } });
+    const req = { params: { file: backup.file } };
+    expect(routes.get('GET /backups/:file')!(req, {})).toBeInstanceOf(Buffer);
+    expect(routes.get('POST /backups/:file/verify')!(req, {})).toMatchObject({ ok: true, compatibility: { state: 'manual' } });
+    const list = routes.get('GET /backups')!({}, {});
+    expect(list.summary.lastFullAt).toBeUndefined();
+    expect(list.backups[0].compatibility).toMatchObject({ state: 'manual', message: expect.stringContaining('人工') });
+    expect(JSON.stringify(list)).not.toContain('sensitive runtime detail');
+    expect(await create({ body: { baseSha256: backup.sha256 } }, {})).toMatchObject({ status: 409, error: expect.stringContaining('身份') });
+    const uploadPath = path.join(dataDir, 'plugin-data/ext-maintenance/backups/2.4.0', backup.file);
+    expect(routes.get('POST /restore/precheck')!({ body: { uploadPath, current } }, {})).toMatchObject({ status: 400, error: expect.stringContaining('人工') });
+    expect(fs.readdirSync(dataDir).filter(file => file.startsWith('.restore-'))).toEqual([]);
+  });
+
+  it.each([1, 2])('protects the last identified full backup when updates disappears with %i slots', async maxBackupKeep => {
+    const ctx = createMockCtx();
+    extMaintenance.apply(ctx, { maxBackupKeep });
+    const create = routes.get('POST /backup')!;
+    const { backup } = await create({ body: {} }, {});
+    ctx.updates = undefined;
+    for (let i = 0; i < 2; i++) expect((await create({ body: {} }, {})).ok).toBe(maxBackupKeep > 1);
+    const { backups } = routes.get('GET /backups')!({}, {});
+    expect(backups).toHaveLength(maxBackupKeep);
+    expect(backups.at(-1).sha256).toBe(backup.sha256);
+    expect(routes.get('GET /backups/:file')!({ params: { file: backup.file } }, {})).toBeInstanceOf(Buffer);
+  });
+
+  it('rechecks same-number dev builds for cached slots, exported deltas, uploads and final apply before closing storage', async () => {
+    const ctx = createMockCtx();
+    const current = { ...ctx.updates.status().current, version: '2.7.0-dev', distribution: 'source', channel: 'dev', privateField: 'internal' };
+    fs.writeFileSync(path.join(rootDir, 'package.json'), JSON.stringify({ version: current.version }));
+    ctx.updates = { status: () => ({ current }) };
+    ctx.storage.close = vi.fn();
+    extMaintenance.apply(ctx);
+    const create = routes.get('POST /backup')!;
+    const list = routes.get('GET /backups')!;
+    const precheck = routes.get('POST /restore/precheck')!;
+    const apply = routes.get('POST /restore/apply')!;
+    const samples = 'plugin-data/ext-persona-learn/samples.json';
+    fs.mkdirSync(path.dirname(path.join(dataDir, samples)));
+    fs.writeFileSync(path.join(dataDir, samples), '{"version":2,"samples":[]}');
+    fs.writeFileSync(path.join(dataDir, 'plugin-data/ext-persona-learn/other.json'), '{"version":7}');
+    const { backup } = await create({ body: { revision: 'b'.repeat(40) } }, {});
+    const uploadPath = path.join(dataDir, 'plugin-data/ext-maintenance/backups', current.version, backup.file);
+    const { stagingDir, manifest, compatibility } = precheck({ body: { uploadPath } }, {});
+    expect(compatibility).toMatchObject({ state: 'matched', message: expect.stringContaining('工作树') });
+    expect(manifest.build.revision).toBe(current.revision);
+    expect(manifest.build).not.toHaveProperty('privateField');
+    expect(manifest.coverage).toMatchObject({ pluginDataVersions: { [samples]: 2 }, pluginFiles: 2, unversionedPluginFiles: 1 });
+    expect(list({}, {}).summary.lastFullAt).toBe(backup.createdAt);
+    const manifestPath = path.join(stagingDir, 'manifest.json');
+    const applyReq = { body: { stagingDir, scope: 'all', current: manifest.build } };
+    fs.writeFileSync(manifestPath, JSON.stringify({ ...manifest, coverage: { ...manifest.coverage, pluginDataVersions: { [samples]: 3 } } }));
+    expect(apply(applyReq, {})).toMatchObject({ status: 409, error: expect.stringContaining('插件数据版本') });
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+    current.revision = 'b'.repeat(40);
+    expect(list({}, {}).backups[0].compatibility.state).toBe('blocked');
+    expect(list({}, {}).summary.lastFullAt).toBeUndefined();
+    const refusal = { ok: false, error: expect.stringContaining('提交不同') };
+    expect(routes.get('POST /backups/:file/verify')!({ params: { file: backup.file } }, {})).toMatchObject(refusal);
+    expect(await create({ body: { baseSha256: backup.sha256 } }, {})).toMatchObject(refusal);
+    expect(precheck({ body: { uploadPath, build: manifest.build } }, {})).toMatchObject(refusal);
+    expect(apply(applyReq, {})).toMatchObject(refusal);
+    ctx.updates = undefined;
+    expect(apply(applyReq, {})).toMatchObject({ status: 409, error: expect.stringContaining('人工') });
+    expect(ctx.storage.close).not.toHaveBeenCalled();
+    expect(ctx.lifecycle.restartBot).not.toHaveBeenCalled();
+    expect(fs.readdirSync(dataDir).filter(file => file.startsWith('.pre-restore-'))).toEqual([]);
+  });
+
   it('does not opt in to automatic snapshots; status is local, read-only and reports the actual coverage', async () => {
     vi.useFakeTimers();
     try {
@@ -396,6 +486,81 @@ describe('ext-maintenance plugin', () => {
       await vi.advanceTimersByTimeAsync(120_000);
       expect(backupCalls).toHaveLength(0);
     } finally { vi.useRealTimers(); }
+  });
+
+  it('reads only known numeric schema markers from snapshots and rechecks them on changed-base deltas and apply', async () => {
+    const ctx = createMockCtx();
+    let includeMarker = false;
+    ctx.storage.db.backup = async (file: string) => writeSnapshot(file, db => {
+      installStorageMeta(db);
+      db.exec("INSERT INTO meta VALUES('schema_ver:private-secret','7'), ('schema_ver:other','private-secret')");
+      if (includeMarker) db.exec(`${SHARING_DDL}; INSERT INTO meta VALUES('schema_ver:media-runtime','1')`);
+    });
+    extMaintenance.apply(ctx);
+    const create = routes.get('POST /backup')!;
+    const { backup } = await create({ body: {} }, {});
+    const original = routes.get('GET /backups/:file')!({ params: { file: backup.file } }, {}) as Buffer;
+    const entries = parseUstarTar(zlib.gunzipSync(original));
+    const base = JSON.parse(entries.get('manifest.json')!.toString());
+    expect(base.sqlitePluginVersions).toEqual({});
+    expect(JSON.stringify(base)).not.toContain('private-secret');
+    includeMarker = true;
+    let delta = Buffer.alloc(0);
+    await create({ body: { baseSha256: backup.sha256 } }, { end(bytes: Buffer) { delta = Buffer.from(bytes); } });
+    const pair = (a: Buffer, b: Buffer) => {
+      const size = Buffer.alloc(4);
+      size.writeUInt32BE(a.length);
+      const archivePath = path.join(rootDir, 'pair');
+      fs.writeFileSync(archivePath, Buffer.concat([Buffer.from('KSH-PAIR-1:'), size, a, b]));
+      return extMaintenance.preCheckRestore({ ctx, dataDir, archivePath });
+    };
+    const result = pair(original, delta);
+    expect(result.manifest.sqlitePluginVersions).toEqual({ 'media-runtime': 1 });
+    expect(JSON.stringify(result.manifest)).not.toContain('private-secret');
+    fs.writeFileSync(path.join(result.stagingDir, 'manifest.json'), JSON.stringify({ ...result.manifest, sqlitePluginVersions: {} }));
+    const closeDatabase = vi.fn();
+    expect(() => extMaintenance.applyRestore({ dataDir, ctx, scope: 'memory', stagingDir: result.stagingDir, closeDatabase })).toThrow(/插件表版本/);
+    expect(closeDatabase).not.toHaveBeenCalled();
+    const pack = (map: Map<string, Buffer>) => extMaintenance.createTarGz([...map].map(([name, data]) => ({ name, data })));
+    entries.set('manifest.json', Buffer.from(JSON.stringify({ ...base, sqlitePluginVersions: { 'media-runtime': 1 } })));
+    const changed = pack(entries);
+    const index = parseUstarTar(zlib.gunzipSync(delta));
+    const metadata = JSON.parse(index.get('incremental-index')!.toString());
+    index.set('incremental-index', Buffer.from(JSON.stringify({ ...metadata, base: createHash('sha256').update(changed).digest('hex') })));
+    expect(() => pair(changed, pack(index))).toThrow(/插件表版本/);
+  });
+
+  it.each([
+    "INSERT INTO meta VALUES('schema_ver:ext-knowledge-base','private-invalid')",
+    "INSERT INTO meta VALUES('schema_ver:ext-cron','2')",
+    'CREATE TABLE ext_research_calls(id INTEGER)',
+  ])('refuses incomplete storage during drill, precheck and final apply without revealing metadata: %s', async sql => {
+    const ctx = createMockCtx();
+    extMaintenance.apply(ctx, { maxBackupKeep: 1 });
+    const create = routes.get('POST /backup')!;
+    const { backup } = await create({ body: {} }, {});
+    const archivePath = path.join(dataDir, 'plugin-data/ext-maintenance/backups/2.4.0', backup.file);
+    const { stagingDir, manifest } = extMaintenance.preCheckRestore({ ctx, dataDir, archivePath });
+    const invalid = (db: DatabaseSync) => { installStorageMeta(db); db.exec(sql); };
+    ctx.storage.db.backup = async (file: string) => writeSnapshot(file, invalid);
+    const failed = await create({ body: {} }, {});
+    expect(failed).toMatchObject({ ok: false, error: expect.stringContaining('插件表结构') });
+    expect(JSON.stringify(failed)).not.toContain('private-invalid');
+    expect(routes.get('GET /backups')!({}, {}).backups[0].sha256).toBe(backup.sha256);
+    const file = path.join(stagingDir, 'memory.db');
+    const db = new DatabaseSync(file);
+    try { invalid(db); } finally { db.close(); }
+    const data = fs.readFileSync(file);
+    const spoof = { ...manifest, checksums: { 'memory.db': createHash('sha256').update(data).digest('hex') },
+      sqlitePluginVersions: sql.includes('ext-cron') ? { 'ext-cron': 2 } : {} };
+    const bytes = Buffer.from(JSON.stringify(spoof));
+    fs.writeFileSync(path.join(stagingDir, 'manifest.json'), bytes);
+    const upload = path.join(rootDir, 'broken.tar.gz');
+    fs.writeFileSync(upload, extMaintenance.createTarGz([{ name: 'memory.db', data }, { name: 'manifest.json', data: bytes }]));
+    expect(() => extMaintenance.preCheckRestore({ ctx, dataDir, archivePath: upload })).toThrow(/插件表结构/);
+    const closeDatabase = vi.fn();
+    expect(() => extMaintenance.applyRestore({ ctx, dataDir, stagingDir, scope: 'memory', closeDatabase })).toThrow(/插件表结构/);
+    expect(closeDatabase).not.toHaveBeenCalled();
   });
 
   it('drills real WAL snapshots without staging live data, closing the database or leaving sidecars', async () => {
@@ -528,7 +693,8 @@ describe('ext-maintenance plugin', () => {
   });
 
   it.each(['all', 'plugins', 'timestamp'] as const)('revalidates the only full base before redacted rotation after %s changes', async scope => {
-    extMaintenance.apply(createMockCtx(), { maxBackupKeep: 2 });
+    const ctx = createMockCtx();
+    extMaintenance.apply(ctx, { maxBackupKeep: 2 });
     const create = routes.get('POST /backup')!;
     const list = routes.get('GET /backups')!;
     const dir = path.join(dataDir, 'plugin-data/ext-maintenance/backups/2.4.0');
@@ -542,8 +708,8 @@ describe('ext-maintenance plugin', () => {
     expect(list({}, {}).backups).toMatchObject([{ file: first.file }, { file: full.file, state: 'passed' }]);
     if (scope !== 'timestamp') {
       fs.writeFileSync(plugin, '{"mode":"later"}');
-      const { stagingDir } = extMaintenance.preCheckRestore({ dataDir, archivePath: file });
-      const applied = extMaintenance.applyRestore({ dataDir, stagingDir, scope });
+      const { stagingDir } = extMaintenance.preCheckRestore({ ctx, dataDir, archivePath: file });
+      const applied = extMaintenance.applyRestore({ ctx, dataDir, stagingDir, scope });
       expect(applied.preservedFiles).toContain('plugin-data/ext-maintenance/backups');
       expect(fs.readFileSync(plugin, 'utf8')).toBe('{"mode":"snapshot"}');
     }
@@ -702,7 +868,8 @@ describe('ext-maintenance plugin', () => {
       insert.run(sha('pending'), 7, 'global', 'public', 'pending', null);
       insert.run(sha('legacy'), 6, 'global', 'public', 'approved', 'from-persona');
       if (shares) {
-        db.exec(SHARING_DDL);
+        installStorageMeta(db);
+        db.exec(`${SHARING_DDL}; INSERT INTO meta VALUES('schema_ver:media-runtime','1')`);
         db.prepare('INSERT INTO media_meme_shares VALUES (7,5,1,?)').run('a'.repeat(64));
       }
       db.exec('COMMIT');

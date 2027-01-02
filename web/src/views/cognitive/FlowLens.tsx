@@ -22,6 +22,7 @@ import {
 } from '../../lib/studio-api';
 import { formatScopeKey } from '../../lib/humanize';
 import { friendlyError } from '../../lib/ui-errors';
+import { ModelRoute } from './ModelRoute';
 import type { ScopeSelection } from '../../lib/use-scope-selection';
 import { emitToast as showToast } from '../../lib/use-toast';
 import { Select } from '../../components/ui/coss';
@@ -597,6 +598,7 @@ function TraceWorkspace({ theme, effectiveScope, revision }: {
           </div>
           <p className="dx-message">{activeTrace.impulse?.text || shortId(activeTrace.impulseId)}</p>
           <p className="dx-note">{formatScopeKey(activeTrace.scopeKey).label} · {activeTrace.personaId && activeTrace.personaId !== 'default' ? activeTrace.personaId : '默认人格'} · 缓存命中 {activeTrace.cachedTokens} token</p>
+            <ModelRoute value={activeTrace.parameters?.modelRoute} />
             {activeTrace.gateDecisions?.filter(gate => gate.reason?.startsWith('social:')).map(gate => (
               <p className="dx-note" key={gate.reason}>临场判断：{edgeLabel(gate.reason!)} · {edgeLabel(String(gate.detail?.reason ?? ''))}</p>
             ))}

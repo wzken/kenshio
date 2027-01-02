@@ -122,12 +122,20 @@ export async function preflight(options) {
     const estimate = oldBytes + newBytes + runtimeBytes * 3n + dependencyBytes * 2n + 64n * mib;
     checkSpace(stageDir ?? candidateRoot, BigInt(requiredBytes) > estimate ? BigInt(requiredBytes) : estimate);
     problem = '插件清单、系统设置或已保存配置不兼容，请人工核对';
-    inspectConfig({ root, candidateRoot, stageDir }, inputs);
+    const { enabledUsers, official } = inspectConfig({ root, candidateRoot, stageDir }, inputs);
+    // A still-running module may already be disabled or absent on disk.
+    // Runtime evidence can add a review requirement, never waive one.
+    for (const id of options.runningPlugins ?? []) {
+      if (typeof id !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(id)) throw new Error();
+      if (!official.has(id)) enabledUsers.add(id);
+    }
     problem = '工具策略、MCP 或技能数据结构不兼容，请核对备份';
     inspectTools(inputs.data);
     problem = '账本无法安全读取或完整性检查失败，请核对备份';
     inspectLedger(dataDir, stageDir);
-    return { ok: true, issues: [] };
+    // Names go only to the host's private receipt, not to the public report.
+    options.onUserPlugins?.([...enabledUsers].sort());
+    return { ok: true, issues: [], ...(enabledUsers.size ? { unverifiedUsers: enabledUsers.size } : {}) };
   } catch (error) {
     return { ok: false, issues: [error instanceof Refusal ? error.message : problem] };
   }

@@ -1,4 +1,4 @@
-import type { ChatFinishReason, ChatResult, LlmUsage, ModelTaskRole } from '../../contracts.ts';
+import type { ChatFinishReason, ChatResult, LlmUsage, ModelTaskRole, ToolCall } from '../../contracts.ts';
 import { createIdleWatchdog } from '../../engine/timeout.ts';
 import {
   capabilityOverridesFromMeta,
@@ -24,14 +24,14 @@ import {
 } from './openai-driver.ts';
 import { endpointSecretValues } from './redaction.ts';
 import { fetchDiscoveryResponse, readDiscoveryJson } from './discovery-http.ts';
-import type { OpenAiWireMessage } from './sanitize.ts';
+import { geminiIdFromProvider, isGeminiCallId, type OpenAiWireMessage } from './sanitize.ts';
 
 export type GeminiPart =
   | { text: string; thought?: boolean }
   | { inlineData: { mimeType: string; data: string } }
   | { fileData: { mimeType: string; fileUri: string } }
-  | { functionCall: { name: string; args: Record<string, unknown> } }
-  | { functionResponse: { name: string; response: Record<string, unknown> } };
+  | { functionCall: { id?: string; name: string; args: Record<string, unknown> } }
+  | { functionResponse: { id?: string; name: string; response: Record<string, unknown> } };
 
 interface GeminiContent { role: 'user' | 'model'; parts: GeminiPart[] }
 
@@ -95,8 +95,7 @@ function buildGeminiPayload(opts: OpenAiChatCallOptions): Record<string, unknown
 
   const hasTools = Boolean(opts.tools && opts.tools.length > 0 && opts.capabilities.tools);
   const contents: GeminiContent[] = [];
-  const toolNameById = new Map<string, string>();
-  const emittedCallIds = new Set<string>();
+  const pending = new Map<string, { name: string; id?: string }>();
   const pushTurn = (role: 'user' | 'model', parts: GeminiPart[]) => {
     if (parts.length === 0) return;
     const prev = contents[contents.length - 1];
@@ -106,6 +105,7 @@ function buildGeminiPayload(opts: OpenAiChatCallOptions): Record<string, unknown
 
   for (; idx < opts.messages.length; idx++) {
     const msg = opts.messages[idx];
+    if (msg.role !== 'tool') pending.clear();
     if (msg.role === 'system') {
       const text = extractMessageText(msg.content);
       if (text.trim()) pushTurn('user', [{ text }]);
@@ -117,17 +117,21 @@ function buildGeminiPayload(opts: OpenAiChatCallOptions): Record<string, unknown
       const nextToolIds = new Set<string>();
       if (hasTools && msg.tool_calls?.length) {
         for (let j = idx + 1; j < opts.messages.length && opts.messages[j].role === 'tool'; j++) {
-          if (opts.messages[j].tool_call_id) nextToolIds.add(opts.messages[j].tool_call_id!);
+          const id = opts.messages[j].tool_call_id;
+          if (!id) continue;
+          if (nextToolIds.has(id)) throw new Error('Gemini 工具结果 ID 重复');
+          nextToolIds.add(id);
         }
       }
       for (const tc of msg.tool_calls ?? []) {
         const fnName = tc.function.name || 'tool';
-        if (tc.id) toolNameById.set(tc.id, fnName);
         if (hasTools && tc.id && nextToolIds.has(tc.id)) {
-          emittedCallIds.add(tc.id);
+          if (pending.has(tc.id)) throw new Error('Gemini 工具调用 ID 重复');
+          const identity = { name: fnName, ...(tc[geminiIdFromProvider] ? { id: tc.id } : {}) };
+          pending.set(tc.id, identity);
           parts.push({
             functionCall: {
-              name: fnName,
+              ...identity,
               args: parseToolArguments(tc.function.arguments).args,
             },
           });
@@ -135,12 +139,13 @@ function buildGeminiPayload(opts: OpenAiChatCallOptions): Record<string, unknown
       }
       pushTurn('model', parts);
     } else if (msg.role === 'tool') {
-      const fnName = msg.name || (msg.tool_call_id ? toolNameById.get(msg.tool_call_id) : undefined) || 'tool';
+      const identity = msg.tool_call_id ? pending.get(msg.tool_call_id) : undefined;
+      if (identity && msg.name && msg.name !== identity.name) throw new Error('Gemini 工具结果与助手调用不匹配');
       const resultText = extractMessageText(msg.content);
       pushTurn('user', [
-        hasTools && msg.tool_call_id && emittedCallIds.has(msg.tool_call_id)
-          ? { functionResponse: { name: fnName, response: { result: resultText } } }
-          : { text: `[工具 ${fnName} 返回]\n${resultText}` },
+        identity
+          ? { functionResponse: { ...identity, response: { result: resultText } } }
+          : { text: `[工具 ${msg.name || 'tool'} 返回]\n${resultText}` },
       ]);
     }
   }
@@ -189,7 +194,8 @@ function extractGeminiUsage(
 
 interface GeminiParseState {
   text: string; reasoning: string;
-  toolCalls: Array<{ id: string; name: string; args: unknown; parseError?: string }>; rawUsage?: Record<string, unknown>;
+  toolCalls: ToolCall[]; rawUsage?: Record<string, unknown>;
+  providerIds: Set<string>;
   finishReason?: ChatFinishReason;
   /** 是否已经产出过有效内容（文本/思考/函数调用）；用于决定错误可否重试。 */
   sawEffectiveFrame: boolean;
@@ -233,10 +239,15 @@ function consumeGeminiChunk(
       const fc = part.functionCall as Record<string, unknown> | undefined;
       if (fc && typeof fc.name === 'string' && fc.name) {
         state.sawEffectiveFrame = true;
-        const id = typeof fc.id === 'string' && fc.id ? fc.id : `gemini_call_${state.toolCalls.length}`;
+        const id = isGeminiCallId(fc.id) ? fc.id : undefined;
+        if (id && state.providerIds.has(id)) {
+          throw new UpstreamStreamError('Duplicate Gemini function call ID', LLM_ERROR_CODES.MALFORMED_RESPONSE, true);
+        }
+        if (id) state.providerIds.add(id);
         const parsed = parseToolArguments(fc.args);
         state.toolCalls.push({
-          id,
+          id: id ?? `gemini_call_${state.toolCalls.length}`,
+          ...(id ? { geminiCallId: id } : {}),
           name: fc.name,
           args: parsed.args,
           ...(parsed.parseError ? { parseError: parsed.parseError } : {}),
@@ -272,7 +283,7 @@ export async function callGeminiChat(opts: OpenAiChatCallOptions): Promise<ChatR
     );
   }
 
-  const state: GeminiParseState = { text: '', reasoning: '', toolCalls: [], sawEffectiveFrame: false };
+  const state: GeminiParseState = { text: '', reasoning: '', toolCalls: [], providerIds: new Set(), sawEffectiveFrame: false };
   if (isStream && (resp.headers.get('content-type') ?? '').includes('text/event-stream')) {
     const reader = resp.body?.getReader();
     if (!reader) throw new Error('Gemini returned empty streaming body');
@@ -330,6 +341,10 @@ export async function callGeminiChat(opts: OpenAiChatCallOptions): Promise<ChatR
     consumeGeminiChunk((await resp.json()) as Record<string, unknown>, state, opts.onDelta, secrets);
   }
 
+  // A later provider ID can be identical to an earlier local placeholder.
+  for (const call of state.toolCalls) {
+    if (!call.geminiCallId) while (state.providerIds.has(call.id)) call.id += '_';
+  }
   const finishReason =
     state.finishReason === 'stop' && state.toolCalls.length > 0 ? 'tool_calls' : state.finishReason;
   const toolCalls = finishReason === 'length' ? undefined : (state.toolCalls.length > 0 ? state.toolCalls : undefined);

@@ -3,6 +3,7 @@ import { MessageAttachments, downloadKey, fileNameOf } from './webchat/MessageAt
 import { useRecording } from './webchat/useRecording';
 import { hasAnchor, mergeSavedMessages, useHistory, type ChatMessage, type ChatSession, type ChatFile } from './webchat/history';
 import { HistorySearch } from './webchat/HistorySearch';
+import { RunDetails } from './webchat/RunDetails';
 import { matchesReceipt, reconcile, type Receipt, type SendAttempt } from './webchat/receipts';
 import { downloadDelivery, type DeliveryRef, type DeliveryVersion } from './webchat/deliveries';
 import * as React from 'react';
@@ -491,9 +492,10 @@ export function WebChatView({
           return;
         }
         if (event === 'done' || event === 'failed') {
-          const payload = data as { turnId?: unknown } | null;
+          const payload = data as { turnId?: unknown; aborted?: boolean; refresh?: boolean } | null;
           const turnId = typeof payload?.turnId === 'string' ? payload.turnId : '';
           if (streamTurnRef.current && turnId !== streamTurnRef.current) return;
+          if (event === 'failed' || payload?.aborted || payload?.refresh) void loadHistory(sessionId);
           streamSeqRef.current = 0;
           streamTurnRef.current = '';
           setSending(false);
@@ -584,7 +586,7 @@ export function WebChatView({
       void run();
       return waitForReadyOrAbort(ready, ac.signal, 2500);
     },
-    [acknowledge, closeSse, loadSessions],
+    [acknowledge, closeSse, loadSessions, loadHistory],
   );
 
   React.useEffect(() => {
@@ -630,6 +632,8 @@ export function WebChatView({
   React.useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    // 空草稿不按窄屏折行的占位文案撑高，给消息详情留出空间。
+    if (!draft) { el.style.height = '44px'; return; }
     el.style.height = 'auto';
     el.style.height = `${Math.min(140, Math.max(44, el.scrollHeight))}px`;
   }, [draft]);
@@ -993,7 +997,7 @@ export function WebChatView({
         if (streamSeqRef.current === 0 && !streamTurnRef.current) setStreaming(EMPTY_STREAM);
       }
       if (data.sessionId) void loadSessions(data.sessionId);
-      if (!data.ok) showToast(`消息已收到，但${data.error || '本轮未完成。'}请先查看执行结果，避免重复提交。`, 'error');
+      if (!data.ok) showToast('消息已收到，但本轮未完成。请先查看运行详情，避免重复提交。', 'error');
       else if (data.duplicate) showToast('消息已收到，未重复执行。', 'info');
     } catch (err) {
       if (!posted && !retry) {
@@ -1264,6 +1268,7 @@ export function WebChatView({
 
                     <MessageAttachments {...{ activeId, message, setPreviewImage, downloadFile, downloading, continueEditing }}
                       openArtifact={id => { setArtifactId(id); setActivePanel('artifacts'); }} />
+                    <RunDetails message={message} />
 
                     {/* 底部元信息 + 一键复制 */}
                     <div className={cn('flex flex-wrap items-center gap-1.5 text-[12px] text-zinc-400', message.role === 'user' && 'justify-end')}>
@@ -1352,7 +1357,8 @@ export function WebChatView({
                   </div>
                   )}
                   {streaming.tools.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1.5 text-[11.5px] text-teal-700/80 dark:text-teal-300/80">
+                    <div className="mt-2 flex flex-wrap gap-1.5 text-[11.5px] text-teal-700/80 dark:text-teal-300/80 [overflow-wrap:anywhere]">
+                      <span>工具请求进度（非执行结果）</span>
                       {streaming.tools.map((tool, toolIndex) => (
                         <span
                           key={`${tool}-${toolIndex}`}
@@ -1431,7 +1437,7 @@ export function WebChatView({
                 if (event.dataTransfer.files?.length) void addPendingFiles(event.dataTransfer.files);
               }}
               className={cn(
-                'flex items-end gap-2 rounded-[14px] border bg-[var(--coss-input-bg)] p-2 transition-[border-color,box-shadow,background-color] duration-150 focus-within:border-[var(--coss-brand)] focus-within:ring-2 focus-within:ring-[var(--coss-ring)]',
+                  'flex items-end gap-2 rounded-[14px] border bg-[var(--coss-input-bg)] p-2 transition-[border-color,box-shadow,background-color] duration-150 focus-within:border-[var(--coss-brand)] focus-within:ring-2 focus-within:ring-[var(--coss-ring)] max-sm:flex-wrap max-sm:gap-y-0 max-sm:[&>button:last-child]:ml-auto',
                 dragActive
                   ? 'border-[var(--coss-brand)] ring-2 ring-[var(--coss-ring)]'
                   : 'border-[var(--coss-border-strong)]',
@@ -1493,7 +1499,7 @@ export function WebChatView({
                   <X className="size-4" />
                 </button>
               )}
-              <div className="min-w-0 flex-1">
+              <div className="min-w-0 flex-1 max-sm:order-first max-sm:basis-full">
                 {transcribing && (
                   <div className="mb-1.5 flex items-center gap-1.5 px-1 text-[12px] text-teal-700 dark:text-teal-300">
                     <Loader2 className="size-3 animate-spin" />
@@ -1590,7 +1596,7 @@ export function WebChatView({
                     <span className="text-teal-700 dark:text-teal-300">绘图或脚本可能需要等待，实际产物以回复为准</span>
                   </>
                 ) : (
-                  '支持自然语言对话、绘图、表格分析与记忆召回'
+                  <span className="hidden sm:inline">支持自然语言对话、绘图、表格分析与记忆召回</span>
                 )}
               </span>
               <span className="hidden sm:inline">Enter 发送 · Shift+Enter 换行</span>

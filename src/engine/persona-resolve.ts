@@ -17,7 +17,7 @@ export function snapshotToolEvent(event: UnifiedMessageEvent): {
   personaContext?: Readonly<PersonaContext>;
   allowedTools?: readonly string[];
 } {
-  const snapshot = { ...event, onProgress: undefined };
+  const snapshot = { ...event, onProgress: undefined, onToolSettled: undefined };
   const persona = turnPersonaContexts.get(event);
   const personaContext = persona ? Object.freeze({ ...persona }) : undefined;
   if (personaContext) turnPersonaContexts.set(snapshot, personaContext);
@@ -49,6 +49,7 @@ export interface PersonaResolverOptions {
 
 export interface PersonaResolveInput {
   scopeKey: ScopeKey;
+  onSource?: (source: 'rule' | 'session' | 'bot' | 'default') => void;
   /** decider（如 ext-session-rules）给出的显式人格。 */
   preferredId?: string;
 }
@@ -58,21 +59,25 @@ export interface PersonaResolver {
 }
 
 /** Same binding order for the read-only wake check and the actual turn. */
-export function boundOrDefaultPersona(personas: PersonaStore, scopeKey: ScopeKey): PersonaRecord | undefined {
-  return personas.personaForSession(scopeKey) ?? personas.personaForSession(`bot:${scopeKey.split(':')[0]}`)
-    ?? personas.getDefault() ?? personas.get(DEFAULT_PERSONA_ID) ?? personas.list()[0];
+export function boundOrDefaultPersona(personas: PersonaStore, scopeKey: ScopeKey, onSource?: PersonaResolveInput['onSource']): PersonaRecord | undefined {
+  const session = personas.personaForSession(scopeKey);
+  if (session) { onSource?.('session'); return session; }
+  const bot = personas.personaForSession(`bot:${scopeKey.split(':')[0]}`);
+  if (bot) { onSource?.('bot'); return bot; }
+  onSource?.('default');
+  return personas.getDefault() ?? personas.get(DEFAULT_PERSONA_ID) ?? personas.list()[0];
 }
 
 export function createPersonaResolver(options: PersonaResolverOptions): PersonaResolver {
   const { personas } = options;
 
   return {
-    resolve({ scopeKey, preferredId }): string {
+    resolve({ scopeKey, preferredId, onSource }): string {
       if (preferredId) {
         const preferred = personas.get(preferredId);
-        if (preferred) return preferred.id;
+        if (preferred) { onSource?.('rule'); return preferred.id; }
       }
-      const fallback = boundOrDefaultPersona(personas, scopeKey);
+      const fallback = boundOrDefaultPersona(personas, scopeKey, onSource);
       if (fallback) return fallback.id;
       const created = personas.create({
         id: options.defaultPersonaId ?? DEFAULT_PERSONA_ID,

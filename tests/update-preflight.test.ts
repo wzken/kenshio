@@ -101,6 +101,24 @@ describe('独立宿主更新只读预检', () => {
     expect((await preflight({ ...f, stageDir: undefined })).ok).toBe(true);
   });
 
+  it('只在宿主回调列出已启用及仍运行的用户包，不以缺省配置、空权限或磁盘停用误判', async () => {
+    const f = fixture();
+    for (const id of ['enabled', 'configured', 'absent', 'disabled', 'still-live']) {
+      put(f.pluginsDir, `${id}/plugin.json`, { id, version: '1', author: secret, description: secret, permissions: [], minCoreVersion: 3 });
+      put(f.pluginsDir, `${id}/index.ts`, canary);
+    }
+    put(f.dataDir, 'plugin-configs.json', { enabled: { enabled: true }, configured: {}, disabled: { enabled: false }, 'still-live': { enabled: false } });
+    const before = snapshot(f.root);
+    for (const phase of ['initial', 'stopped']) {
+      const onUserPlugins = vi.fn();
+      const report = await preflight({ ...f, phase, onUserPlugins, runningPlugins: ['storage-sqlite', 'ext-example', 'still-live', 'removed', 'enabled'] });
+      expect(report).toEqual({ ok: true, issues: [], unverifiedUsers: 4 });
+      expect(onUserPlugins).toHaveBeenCalledWith(['configured', 'enabled', 'removed', 'still-live']);
+    }
+    await rejects({ ...f, runningPlugins: ['../SECRET-never-echo'] }, /插件/);
+    expect(snapshot(f.root)).toEqual(before);
+  });
+
   it.each([
     ["UPDATE ledger_meta SET value='9' WHERE key='schema_version'", /9 → 10/],
     ['DROP TRIGGER trg_atoms_no_delete', /账本.*结构/],

@@ -4,11 +4,13 @@
 
 Kernel 读取启动配置，按有序 Profile 挂载基础设施、记忆和运行时能力。Profile 条目声明实现插件、配置、服务断言和可选的热更新回调。插件 fiber 持有自身注册项和异步资源。
 
-[可选 Compose 方案](../changes/repository-layout.md)仍共用默认服务。2.7.0-dev 的镜像和完整发行包将官方模块放在只读 `bundled-plugins/`，原 `plugins/` 保持可写，配置、工作区及守护状态仍按原位置挂载。源码检出不移动官方文件。
+[可选 Compose 方案](../changes/repository-layout.md)仍共用默认服务。2.7.0 的镜像和完整发行包将官方模块放在只读 `bundled-plugins/`，原 `plugins/` 保持可写，配置、工作区及守护状态仍按原位置挂载。源码检出不移动官方文件。
 
 [原生宿主](../../src/host/context.ts)以一个应用级服务表和事件总线管理基础能力。`Context` 为调用者作用域，`Service` 的注册操作绑定调用者而非服务提供者。`ctx.fiber` 是本地 `PluginScope`；`PluginState` 为命名状态，不再读取外部运行时的数字枚举。依赖消失时先清理消费者，提供者恢复后重新激活等待中的实例；显式销毁的实例不会恢复。内部模块和发行包通过[原生 SDK](../../src/host/modules.ts)共用该机制。安装和回退见[目录插件包](../plugin-packages.md)。
 
 ## 主运行路径
+
+[插件更新与卸载预审](../changes/p25-plugin-impact.md)沿宿主实际必需依赖和子作用域列出影响，并在停止前复核。只比较已加载实例，不导入候选代码预测服务。宿主更新另查[启用或仍运行的第三方插件](../changes/p25-host-impact.md)。
 
 `memory-system` 挂载时注册[本人记忆与关心控制](../../src/engine/memory-dialog.ts)和[质量样本清理](../../src/ledger/quality.ts)。仅读取和仅会话历史下仍允许撤回、清理过期样本，但不能新增学习或采样。卸载时终止在途识别并清除记忆与关心的待确认请求。结构初始化与恢复检查共用[账本格式校验](../../src/ledger/schema.ts)。
 

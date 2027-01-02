@@ -14,6 +14,14 @@ interface Deliverable {
   kind: 'markdown' | 'code' | 'image' | 'table' | 'file';
 }
 
+export interface ToolFact {
+  toolName: string;
+  executed: boolean;
+  outcome: 'success' | 'error' | 'timeout' | 'denied' | 'cancelled';
+  durationMs: number;
+  actionStatus?: 'confirmed' | 'rejected' | 'unknown';
+}
+
 export interface ChatMessage {
   role: 'user' | 'assistant';
   text: string;
@@ -27,6 +35,12 @@ export interface ChatMessage {
   versions?: DeliveryVersion[];
   deliverables?: Deliverable[];
   reasoning?: string;
+  run?: {
+    tools: ToolFact[];
+    omitted?: true;
+    issue?: 'rejected' | 'blocked' | 'aborted' | 'failed' | 'unavailable';
+    delivered?: true;
+  };
   telemetry?: {
     route?: string;
     totalMs?: number;

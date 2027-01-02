@@ -93,12 +93,17 @@ export function inspectConfig({ root, candidateRoot, stageDir }, { data, package
   const saved = parsed(data, 'plugin-schemas.json');
   if (saved !== undefined && (saved?.version !== 1 || !record(saved.plugins) || findReservedKey(saved)
     || !Object.values(saved.plugins).every(strings))) throw new Error();
+  const enabledUsers = new Set();
   for (const [id, { config = {}, enabled }] of Object.entries(configs ?? {})) {
     const existing = Object.hasOwn(current, id);
     const incoming = Object.hasOwn(next, id);
     // Newly bundled code must not inherit a former user's stored credentials.
     if ((!existing && incoming) || (!incoming && !users.has(id) && enabled !== false)) throw new Error();
     if (!incoming && !users.has(id)) continue; // retained, disabled package config
+    // PluginManager.ensureEntry: a declared package without a saved entry
+    // defaults off; a saved entry (even just {}) defaults on. Source-only
+    // entries were refused above, never treat them as disabled packages.
+    if (users.has(id) && enabled !== false) enabledUsers.add(id);
     const schema = incoming ? next[id] : users.get(id);
     assertCurrentConfig(schema ?? undefined, config);
     for (const key of Object.keys(config)) {
@@ -123,6 +128,7 @@ export function inspectConfig({ root, candidateRoot, stageDir }, { data, package
   const admins = parsed(data, 'admins.json');
   if (admins !== undefined && (!Array.isArray(admins) || admins.some(row => !row?.platform || !row.uid
     || typeof row.platform !== 'string' || typeof row.uid !== 'string'))) throw new Error();
+  return { enabledUsers, official: new Set(Object.keys(current)) };
 }
 
 // JSON-only mirrors of ext-command-mgr and ext-mcp-skills. Importing these

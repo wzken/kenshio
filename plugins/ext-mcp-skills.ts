@@ -203,7 +203,8 @@ interface JsonRpcReply {
 }
 
 interface McpToolPayload {
-  content?: Array<{ type?: string; text?: unknown }>;
+  content?: unknown[];
+  structuredContent?: unknown;
   isError?: boolean;
   [key: string]: unknown;
 }
@@ -622,18 +623,33 @@ class McpChannel {
   }
 }
 
-function formatMcpResult(result: McpToolPayload | string | null | undefined): string {
+function mcpBlockText(block: unknown): string | undefined {
+  if (!isRecord(block)) return;
+  const nonEmpty = (value: unknown): value is string => typeof value === 'string' && Boolean(value.trim());
+  switch (block.type) {
+    case 'text': return nonEmpty(block.text) ? block.text : undefined;
+    case 'image':
+    case 'audio': return nonEmpty(block.data) && nonEmpty(block.mimeType) ? JSON.stringify(block) : undefined;
+    case 'resource_link': return nonEmpty(block.uri) && nonEmpty(block.name) ? JSON.stringify(block) : undefined;
+    case 'resource': {
+      const resource = block.resource;
+      if (isRecord(resource) && nonEmpty(resource.uri) && (nonEmpty(resource.text) || nonEmpty(resource.blob))) {
+        return JSON.stringify(block);
+      }
+    }
+  }
+}
+
+export function formatMcpResult(result: McpToolPayload | string | null | undefined): string {
   const clip = (value: string): string => value.length > MAX_MCP_RESULT_CHARS
     ? `${value.slice(0, MAX_MCP_RESULT_CHARS)}\n...(truncated)`
     : value;
   if (typeof result === 'string') return clip(result);
-  if (Array.isArray(result?.content)) {
-    const prefix = result.isError ? 'MCP Error: ' : '';
-    return clip(`${prefix}${result.content
-      .map((item) => (item?.type === 'text' ? String(item.text ?? '') : JSON.stringify(item)))
-      .join('\n')}`);
-  }
-  return clip(JSON.stringify(result ?? ''));
+  const prefix = result?.isError ? 'MCP Error: ' : '';
+  const blocks = Array.isArray(result?.content) ? result.content.map(mcpBlockText).filter(Boolean) : undefined;
+  if (blocks?.length) return clip(prefix + blocks.join('\n'));
+  if (result?.structuredContent != null) return clip(prefix + JSON.stringify(result.structuredContent));
+  return clip(prefix + (blocks ? '' : JSON.stringify(result ?? '')));
 }
 
 function maskHeaderValue(value: string): string {

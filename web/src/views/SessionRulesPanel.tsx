@@ -37,13 +37,30 @@ interface ActiveSession {
   lastSeenAt: string;
   messageCount: number;
   matchedRule?: string | null;
+  inheritPolicy?: boolean;
+}
+
+interface RuleSimulation {
+  sessionId: string;
+  chatType: ActiveSession['chatType'];
+  sources?: Record<'mode' | 'wakeMode' | 'rateLimitPerMin' | 'disabledPlugins' | 'personaId' | 'modelOverride' | 'variables', string | null>;
+  effective: {
+    mode: Rule['mode'];
+    wakeMode: string;
+    rateLimitPerMin: number;
+    blockedTools: string[];
+    disabledPlugins: string[];
+    modelUid: string | null;
+    personaId: string | null;
+    variableCount?: number;
+  };
 }
 
 const EMPTY_FORM: Rule = { sessionId: '', enabled: true, mode: 'allow', wakeMode: 'inherit' };
 const GLOBAL_SESSION_ID = '*';
 
 const WAKE_MODES = [
-  { id: 'inherit', label: '继承全局' },
+  { id: 'inherit', label: '跟随唤醒设置' },
   { id: 'always', label: '常醒' },
   { id: 'at_only', label: '仅 @ / 引用' },
   { id: 'command_only', label: '仅指令' },
@@ -95,9 +112,52 @@ const SCENARIO_PRESETS: ScenarioPreset[] = [
 ];
 
 function scopeLabel(sessionId: string): string {
-  return sessionId === GLOBAL_SESSION_ID
-    ? '全部对话空间（全局默认）'
-    : formatScopeKey(sessionId).label;
+  if (sessionId === GLOBAL_SESSION_ID) return '全部对话空间（全局默认）';
+  if (sessionId === 'group:*' || sessionId === 'private:*') return ruleLabel(sessionId, sessionId);
+  return formatScopeKey(sessionId).label;
+}
+
+function ruleLabel(key: string | null | undefined, sessionId: string): string {
+  if (key === null) return '治理默认';
+  if (key === GLOBAL_SESSION_ID) return '全局通配（*）';
+  if (key === 'group:*') return '群聊通配（group:*）';
+  if (key === 'private:*') return '私聊通配（private:*）';
+  return key === sessionId ? '会话专属' : '来源未知';
+}
+
+export function ActiveRuleLabel({ session }: { session: ActiveSession }) {
+  return <>{ruleLabel(session.matchedRule, session.sessionId)}{session.inheritPolicy && ' · 继承治理策略'}</>;
+}
+
+export function RuleSimulationResult({ result }: { result: RuleSimulation }) {
+  const { effective, sources } = result;
+  const rows: [string, string, keyof NonNullable<RuleSimulation['sources']>][] = [
+    ['模式', effective.mode === 'deny' ? '拒绝' : '放行', 'mode'],
+    ['唤醒', WAKE_MODES.find(item => item.id === effective.wakeMode)?.label ?? effective.wakeMode, 'wakeMode'],
+    ['限流', effective.rateLimitPerMin === 0 ? '不限流' : `${effective.rateLimitPerMin} 次/分`, 'rateLimitPerMin'],
+    ['模型覆盖', effective.modelUid || '未指定', 'modelOverride'],
+    ['人格覆盖', effective.personaId || '未指定', 'personaId'],
+    ['会话变量', effective.variableCount === undefined ? '未知' : `${effective.variableCount} 项`, 'variables'],
+    ['禁用插件', effective.disabledPlugins.join('、') || '无', 'disabledPlugins'],
+  ];
+  return (
+    <div className="mt-2 space-y-2 rounded-lg bg-zinc-50 p-2 text-[12px] text-zinc-600 dark:bg-zinc-900/60 dark:text-zinc-300">
+      <p>按已保存规则试算，不代表历史回合实际使用的模型或人格。</p>
+      <dl className="space-y-1">
+        {rows.map(([label, value, field]) => (
+          <div key={field} className="grid grid-cols-[3.5rem_minmax(0,1fr)] items-baseline gap-x-2 sm:grid-cols-[3.5rem_minmax(0,1fr)_auto]">
+            <dt>{label}</dt>
+            <dd className="break-all font-medium">{value}</dd>
+            <dd className="col-start-2 text-zinc-500 sm:col-auto dark:text-zinc-400">
+              {sources?.[field] === null && ['modelOverride', 'personaId', 'variables'].includes(field)
+                ? '无规则覆盖' : ruleLabel(sources?.[field], result.sessionId)}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <p className="break-all">按禁用插件筛出的工具：{effective.blockedTools.join('、') || '无'}</p>
+    </div>
+  );
 }
 
 export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef, saving: batchSaving }: DraftControls & {
@@ -114,7 +174,8 @@ export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef,
   const [query, setQuery] = React.useState('');
   const [simSession, setSimSession] = React.useState('');
   const [simChatType, setSimChatType] = React.useState<'group' | 'private'>('group');
-  const [simResult, setSimResult] = React.useState<{ effective?: { mode?: string; wakeMode?: string; rateLimitPerMin?: number; blockedTools?: string[]; modelUid?: string | null; personaId?: string | null } } | null>(null);
+  const [simResult, setSimResult] = React.useState<RuleSimulation | null>(null);
+  const simulationId = React.useRef(0);
   const [simulating, setSimulating] = React.useState(false);
   const [pendingDeleteRule, setPendingDeleteRule] = React.useState<Rule | null>(null);
   const [scopeMode, setScopeMode] = React.useState<RuleScopeMode>('single');
@@ -130,6 +191,9 @@ export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef,
   const allowReplace = () => !saving && (!dirty || window.confirm('放弃当前会话规则的未保存修改？'));
 
   const load = React.useCallback(async (silent = false) => {
+    simulationId.current++;
+    setSimResult(null);
+    setSimulating(false);
     setLoading(true);
     try {
       const [rulesData, activeData] = await Promise.all([
@@ -246,7 +310,7 @@ export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef,
       setSelectedPresetId('');
       replaceForm({ ...EMPTY_FORM, sessionId });
       setLastSingleSessionId(sessionId);
-      showToast(`已删除「${scopeLabel(sessionId)}」的独立规则，恢复继承全局`, 'success');
+      showToast(`已删除「${scopeLabel(sessionId)}」的独立规则，请重新试算当前来源`, 'success');
     } catch (err) {
       showToast(errorCopy('恢复继承失败', '请刷新页面后重试', err), 'error');
     } finally {
@@ -275,20 +339,23 @@ export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef,
 
   const simulate = async () => {
     if (!simSession.trim()) return;
+    const id = ++simulationId.current;
     setSimulating(true);
+    setSimResult(null);
     try {
-      const result = await api<{ ok: boolean; effective?: typeof simResult extends null ? never : { mode?: string; wakeMode?: string; rateLimitPerMin?: number; blockedTools?: string[]; modelUid?: string | null; personaId?: string | null }; error?: string }>(
+      const result = await api<({ ok: true } & RuleSimulation) | { ok: false; error?: string }>(
         'POST',
         '/api/ext/ext-session-rules/simulate',
         { sessionId: simSession.trim(), chatType: simChatType },
       );
+      if (id !== simulationId.current) return;
       if (!result.ok) throw new Error(result.error || '模拟失败');
       setSimResult(result);
     } catch (err) {
-      setSimResult(null);
+      if (id !== simulationId.current) return;
       showToast(errorCopy('模拟失败', '请刷新页面后重试', err), 'error');
     } finally {
-      setSimulating(false);
+      if (id === simulationId.current) setSimulating(false);
     }
   };
 
@@ -397,7 +464,7 @@ export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef,
         </div>
       </section>
 
-      <div className="grid gap-4 xl:grid-cols-[1.3fr_1fr]">
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.3fr_1fr]">
         <section className="rounded-2xl border border-zinc-200/90 bg-white p-3 shadow-sm dark:border-zinc-800/90 dark:bg-zinc-950/70">
           <div className="mb-2 flex items-center justify-between">
             <h3 className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">规则列表（{filtered.length}）</h3>
@@ -434,10 +501,10 @@ export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef,
                 ? editing === GLOBAL_SESSION_ID ? '编辑全部对话空间（全局默认）' : '新增全局默认规则'
                 : editing ? `编辑 ${scopeLabel(editing)}` : '新增单空间规则'}
             </h3>
-            <div className="grid gap-2 sm:grid-cols-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {scopeMode === 'all' ? (
                 <div className="rounded-xl border border-teal-200/70 bg-teal-50/50 px-2.5 py-2 text-[12px] text-teal-800 dark:border-teal-900/60 dark:bg-teal-950/30 dark:text-teal-200 sm:col-span-2">
-                  当前作用范围：<b>全部对话空间（全局默认）</b>，保存后写入通配规则 <code className="rounded bg-white/70 px-1 font-mono dark:bg-zinc-950/70">*</code>。未单独配置的群聊/私聊都会回退到这里。
+                  当前作用范围：<b>全部对话空间（全局默认）</b>，保存后写入通配规则 <code className="rounded bg-white/70 px-1 font-mono dark:bg-zinc-950/70">*</code>。同类通配规则优先于全局通配。
                 </div>
               ) : (
                 <label className="space-y-1 sm:col-span-2"><span className="text-[12px] text-zinc-500">目标对话标识（群号或私聊 ID）</span><input className={inputClass} value={form.sessionId} onChange={(event) => setForm({ ...form, sessionId: event.target.value })} placeholder="例如 group:123456 或 private:u01" /></label>
@@ -463,15 +530,16 @@ export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef,
                 })}
               </div>
             </div>}
-            <div className="mt-3 flex justify-end gap-2">
+            <div className="mt-3 flex flex-wrap justify-end gap-2">
               {scopeMode === 'single' && form.sessionId.trim() ? (
                 <button
                   type="button"
                   disabled={saving}
                   className="mr-auto inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-[12px] text-zinc-500 disabled:opacity-40 dark:border-zinc-800 dark:text-zinc-300"
+                  title="恢复继承全局或同类通配规则，同类通配优先"
                   onClick={() => void restoreInherit()}
                 >
-                  <RefreshCw className="size-3" />恢复继承全局
+                  <RefreshCw className="size-3" />恢复继承
                 </button>
               ) : null}
               {editing && <button type="button" className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-[12px] text-zinc-500 dark:border-zinc-800" onClick={reset}><X className="size-3" />取消</button>}
@@ -481,18 +549,12 @@ export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef,
 
           <div className="rounded-2xl border border-zinc-200/90 bg-white p-3 shadow-sm dark:border-zinc-800/90 dark:bg-zinc-950/70">
             <h3 className="mb-2 flex items-center gap-1.5 text-[13px] font-semibold text-zinc-900 dark:text-zinc-100"><Wand2 className="size-3.5 text-zinc-400" />规则模拟</h3>
-            <div className="flex gap-2">
-              <input className={inputClass} value={simSession} onChange={(event) => setSimSession(event.target.value)} placeholder="输入对话标识试算命中结果" />
+            <div className="flex gap-2 max-[380px]:flex-wrap">
+              <input className={cn(inputClass, 'min-w-0')} value={simSession} onChange={(event) => setSimSession(event.target.value)} placeholder="输入对话标识试算命中结果" />
               <Select selectSize="sm" wrapperClassName="w-24 shrink-0" className="text-[12px]" aria-label="试算会话类型" value={simChatType} onValueChange={(next) => setSimChatType(next as 'group' | 'private')}><option value="group">群聊</option><option value="private">私聊</option></Select>
               <button type="button" disabled={simulating || !simSession.trim()} onClick={() => void simulate()} className="shrink-0 rounded-lg border border-zinc-200 px-2.5 text-[12px] text-zinc-600 disabled:opacity-40 dark:border-zinc-800 dark:text-zinc-300">试算</button>
             </div>
-            {simResult?.effective && (
-              <div className="mt-2 grid gap-1 rounded-lg bg-zinc-50 p-2 text-[12px] text-zinc-600 dark:bg-zinc-900/60 dark:text-zinc-300">
-                <div>模式：{simResult.effective.mode} · 唤醒：{simResult.effective.wakeMode} · 限流：{simResult.effective.rateLimitPerMin}/min</div>
-                <div>模型：{simResult.effective.modelUid ?? '跟随路由'} · 人格：{simResult.effective.personaId ?? '默认'}</div>
-                <div>被禁用工具：{(simResult.effective.blockedTools ?? []).join('、') || '无'}</div>
-              </div>
-            )}
+            {simResult?.sessionId === simSession.trim() && simResult.chatType === simChatType && <RuleSimulationResult result={simResult} />}
           </div>
         </section>
       </div>
@@ -506,7 +568,7 @@ export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef,
             {active.map((session) => (
               <button key={session.sessionId} type="button" onClick={() => selectActiveSession(session)} className="rounded-xl border border-zinc-200/80 px-2.5 py-2 text-left text-[12px] hover:border-teal-400/50 hover:bg-teal-50/30 dark:border-zinc-800 dark:hover:bg-zinc-900/60">
                 <div className="truncate font-medium text-zinc-800 dark:text-zinc-200" title={session.sessionId}>{scopeLabel(session.sessionId)}</div>
-                <div className="mt-0.5 text-[12px] text-zinc-400">{session.chatType === 'group' ? '群聊' : '私聊'} · {session.messageCount} 条消息{session.matchedRule ? ` · 已命中专属规则` : ' · 走全局默认'}</div>
+                <div className="mt-0.5 text-[12px] text-zinc-500 dark:text-zinc-400">{session.chatType === 'group' ? '群聊' : '私聊'} · {session.messageCount} 条消息 · <ActiveRuleLabel session={session} /></div>
               </button>
             ))}
           </div>
@@ -519,8 +581,8 @@ export function SessionRulesPanel({ showToast, onDirtyChange, onSave, editorRef,
         size="sm"
         title="删除这条对话规则？"
         description={pendingDeleteRule?.sessionId === GLOBAL_SESSION_ID
-          ? '删除全局默认规则后，未单独配置的对话将回退到系统内置治理默认值。'
-          : `删除「${pendingDeleteRule ? scopeLabel(pendingDeleteRule.sessionId) : ''}」的独立规则后，该对话将恢复继承全局配置。`}
+          ? '删除全局通配后，未命中专属或同类通配的对话将使用治理默认值。'
+          : `删除「${pendingDeleteRule ? scopeLabel(pendingDeleteRule.sessionId) : ''}」后，受影响的对话将按其余启用规则重新匹配。`}
         footer={
           <>
             <button type="button" className="rounded-xl border border-zinc-200 px-3 py-1.5 text-[13px] text-zinc-600 dark:border-zinc-700 dark:text-zinc-300" onClick={() => setPendingDeleteRule(null)}>取消</button>

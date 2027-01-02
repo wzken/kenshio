@@ -10,6 +10,32 @@
 | 挂载混有旧官方文件、用户插件或本地改动 | 同一目录可能保留上个版本的官方代码 | 入口不迁移、不合并、不清空。加载器保留同名文件并提示冲突；请先备份、对照原版本人工分离。不要把宿主卷挂到 `/app/bundled-plugins`。 |
 | 发布或恢复 | 没有可供更新器核对的完整包 | 签名绑定确切版本、提交、包内容和可选镜像摘要。没有可信签名、合适变体或可确认的来源时不应自动切换。 |
 
+## 下载与验签
+
+从 [v2.7.0 发行页](https://github.com/wzken/kenshio/releases/tag/v2.7.0) 下载完整 ZIP、清单、签名及 `kenshio-release.pub`。**首次信任不能只依赖附件中的公钥。** 请先通过独立可信渠道核对 Ed25519 公钥的 SPKI DER SHA-256 指纹，再在同一下载目录运行下面的 Node.js 校验。不要执行压缩包里的脚本来验证它自己。
+
+```sh
+node --input-type=module <<'JS'
+import { createHash, createPublicKey, verify } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+const hash = data => createHash('sha256').update(data).digest('hex');
+const key = createPublicKey(readFileSync('kenshio-release.pub'));
+const fingerprint = hash(key.export({ type: 'spki', format: 'der' }));
+if (key.asymmetricKeyType !== 'ed25519' || fingerprint !== '28d527f279624ab4792170e1590831303bfb24afba56d6b0ebb06e375c541f24') throw Error('公钥不匹配');
+const bytes = readFileSync('kenshio-update.json');
+const sig = Buffer.from(readFileSync('kenshio-update.json.sig', 'utf8').trim(), 'base64');
+if (!verify(null, bytes, key, sig)) throw Error('签名不匹配');
+const { repository, build, archive, images } = JSON.parse(bytes);
+if (repository !== 'wzken/kenshio' || build.version !== '2.7.0' || build.channel !== 'stable' ||
+    build.distribution !== 'archive' || archive.name !== 'Kenshio-v2.7.0-full.zip') throw Error('来源或版本不匹配');
+const zip = readFileSync(archive.name);
+if (zip.length !== archive.bytes || hash(zip) !== archive.sha256) throw Error('ZIP 内容不匹配');
+console.log('验证通过', build.revision, archive.sha256, images);
+JS
+```
+
+此示例只适用于 v2.7.0。核对输出提交与对应版本标签一致后再安装。首次确认过的公钥应独立保存，不在后续更新时自动更换。旧实例请先看[数据格式和更新限制](../subsystems/updates.md)。
+
 ## 构建和安装
 
 仅在**可信的干净 Git 检出**中构建。打包会在隔离目录导入官方声明以生成预检材料，不要以运维安装目录或陌生分支为输入。使用相同 Node、依赖锁文件、源文件、构建产物和提交，输出排序和 ZIP 时间戳固定；目录、文件修改时间和私有配置不参与计算。不同 Node/zlib 或 WebUI 工具链不保证字节相同。

@@ -31,6 +31,7 @@ import {
 import { assertSafePluginFile, pluginIdOfSafeFile } from '../../runtime/plugin-targets.ts';
 import { BundledPlugins } from './plugin-bundled.ts';
 import { moduleManifest } from './plugin-manifest.ts';
+import { serviceReview } from './plugin-impact.ts';
 import { PackageReviews, publishPackage, type PackageTarget } from './plugin-install.ts';
 import { lifecycleFor, RemovalReviews, type RemovalResult } from './plugin-removal.ts';
 import { stageRemoval } from './plugin-removal-files.ts';
@@ -535,15 +536,18 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
       if (entry || (saved && saved.enabled !== false)) throw new Error('该插件仍有旧实例或配置，不能作为新包安装');
       return { enabled: false, ...(saved?.config ? { retainedConfig: saved.config } : {}) };
     }
-    if (!stat.isDirectory() || !fs.lstatSync(path.join(dir, 'index.ts'), { throwIfNoEntry: false })?.isFile()
-      || !readPackageDirectory(dir, id)?.manifest || entry?.disposalError) {
+    if (!stat.isDirectory() || !fs.lstatSync(path.join(dir, 'index.ts'), { throwIfNoEntry: false })?.isFile() || entry?.disposalError) {
       throw new Error('拒绝覆盖旧本地目录或状态异常的插件');
     }
+    const current = readPackageDirectory(dir, id)?.manifest;
+    if (!current) throw new Error('拒绝覆盖旧本地目录或状态异常的插件');
     const enabled = entry?.enabled ?? this.savedConfigs[id]?.enabled === true;
     if (enabled && (!entry || userPluginStatus(entry) !== 'running' || !this.workingSnapshots.has(file))) {
       throw new Error('当前插件未成功加载，请先停用再更新');
     }
-    return { enabled, revision: `${stat.dev}:${stat.ino}:${stat.ctimeMs}` };
+    if (enabled && !isDeepStrictEqual(current, entry?.manifest)) throw new Error('运行版本与磁盘清单不符，请核对后重新预审');
+    return { enabled, revision: `${stat.dev}:${stat.ino}:${stat.ctimeMs}`,
+      current: { version: current.version, permissions: current.permissions, services: serviceReview(entry?.fiber) } };
   }
 
   async inspectPackage(request: Record<string, unknown>) {
@@ -557,7 +561,7 @@ export class PluginManagerServiceImpl extends Service implements PluginManagerSe
     const file = `${id}/index.ts`;
     return this.withFileLock(file, async () => {
       if (Date.now() >= preview.expiresAt || !isDeepStrictEqual(target, this.packageTarget(id))) {
-        throw new Error('插件状态已变化或预审过期，请重新预审');
+        throw new Error('插件状态已变化、服务依赖有变或预审过期，请重新预审');
       }
       this.checkedDiskConfigs();
       this.validateSchema(id, schema);

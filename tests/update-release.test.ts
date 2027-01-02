@@ -95,6 +95,11 @@ describe('full distribution', () => {
       cwd: file('first'), stdio: 'pipe', env: { GITHUB_REF_NAME: tag, GITHUB_SHA: revision,
         RELEASE_SIGNING_KEY: privateKey.export({ format: 'pem', type: 'pkcs8' }).toString() },
     });
+    const publicFile = file('first/kenshio-release.pub');
+    fs.writeFileSync(publicFile, generateKeyPairSync('ed25519').publicKey.export({ format: 'pem', type: 'spki' }));
+    expect(sign).toThrow(/public key mismatch/);
+    expect(fs.existsSync(file('first/kenshio-update.json.sig'))).toBe(false);
+    fs.writeFileSync(publicFile, publicKey.export({ format: 'pem', type: 'spki' }));
     sign();
     const signature = Buffer.from(fs.readFileSync(file('first/kenshio-update.json.sig'), 'utf8'), 'base64');
     expect(verifyManifest(bytes, signature.toString('base64'), publicKey.export({ format: 'pem', type: 'spki' }).toString()).build).toEqual(build);

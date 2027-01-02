@@ -373,8 +373,8 @@ ctx.pipeline.registerTool({
 | SenderRole | type | export type SenderRole = 'owner' \| 'admin' \| 'member'; |
 | SupersedeInput | interface | export interface SupersedeInput { scopeKey: ScopeKey; visibility: Visibility; personaId?: string; content: string; subjectKey: string; anchors?: readonly string |
 | SupersedeResult | interface | export interface SupersedeResult { claim: AtomRecord; superseded: readonly AtomRecord[]; edges: readonly LinkRecord[]; } |
-| ToolActionResult | interface | export interface ToolActionResult { status: 'confirmed' \| 'rejected' \| 'unknown'; summary: string; resourceId?: string; nextRunAt?: number; } |
-| ToolCall | interface | export interface ToolCall { id: string; name: string; args: unknown; /** * 驱动解析工具参数失败时的原因。 * 存在该字段时 reason-loop 绝不执行该调用，只回传结构化纠错提示。 */ parseError?: string; } |
+| ToolActionResult | interface | export interface ToolActionResult { status: 'confirmed' \| 'rejected' \| 'unknown'; summary: string; resourceId?: string; resourceCreatedAt?: number; nextRunAt?: |
+| ToolCall | interface | export interface ToolCall { id: string; /** Only carried between Gemini's matching call and response; never synthesize it. */ geminiCallId?: string; name: strin |
 | ToolCallContext | interface | export interface ToolCallContext { event?: UnifiedMessageEvent; signal: AbortSignal; reportAction?(result: ToolActionResult): void; /** Recheck the live executi |
 | ToolCompletion | interface | export interface ToolCompletion { toolName: string; outcome: 'success' \| 'error' \| 'timeout' \| 'denied' \| 'cancelled'; durationMs: number; finishedAt: number; } |
 | ToolDecision | type | export type ToolDecision = \| { kind: 'allow' } \| { kind: 'deny'; reason: string } \| { kind: 'ask'; reason?: string }; |

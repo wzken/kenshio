@@ -9,6 +9,7 @@ import type {
   UnifiedImpulse,
 } from '../contracts.ts';
 import { createDeadline, timeoutOf } from './timeout.ts';
+import { matchingTransport } from './transport-steer.ts';
 import { actorDraining, actorWork, handOffToActor } from '../runtime/update-idle.ts';
 
 interface Bucket {
@@ -90,8 +91,10 @@ export interface SteerReceipt {
   mode: SteerMode;
   accepted: boolean;
   reason?: string;
-  /** steer 的异步回执：reason-loop 在工具批次边界消费为 true，回合结束为 false。 */
+  /** 仅在生成期或工具批次边界成功落账并注入后为 true。 */
   consumed: Promise<boolean>;
+  /** 同人生成期可单独认领本条；未认领的仍留在批次队列。 */
+  claim?: () => SteerInjection | undefined;
 }
 
 export interface ControlledSteerScheduler {
@@ -486,7 +489,7 @@ export function createActorScheduler(
       if (request.slashCommand === true || request.observeOnly === true) {
         return reject('inject', request.slashCommand ? 'slash_command' : 'observe_only');
       }
-      if (!active || active.settled || active.deadline.signal.aborted || active.bucket.jobs[0]?.signal) {
+      if (!active || active.settled || active.deadline.signal.aborted || !matchingTransport(active.bucket.jobs[0]!, request)) {
         return reject('followup', 'no_active_turn');
       }
       if (active.bucket.actorUid !== request.targetActorUid) {
@@ -517,7 +520,14 @@ export function createActorScheduler(
       active.acceptedSteers += 1;
       active.unresolvedSteers.add(injection);
       active.steers.push(injection);
-      return { mode: 'steer', accepted: true, consumed: consumed.promise };
+      return {
+        mode: 'steer', accepted: true, consumed: consumed.promise,
+        claim() {
+          const index = active.steers.indexOf(injection);
+          if (!sameSender || index < 0 || !active.unresolvedSteers.has(injection)) return;
+          return active.steers.splice(index, 1)[0];
+        },
+      };
     },
 
     drainSteer(scopeKey: ScopeKey, targetActorUid: string): readonly SteerInjection[] {

@@ -11,6 +11,7 @@ import {
   type ReplyContent,
 } from '../../contracts.ts';
 import { botInstanceRoute } from '../../engine/scope.ts';
+import { markTransportInput } from '../../engine/transport-steer.ts';
 import type { DeliveryGate } from '../jobs/delivery.ts';
 import {
   mapDeliveryContentPaths,
@@ -499,7 +500,6 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
   let offline = false;
   // selfId 固定本条 socket 的账号以检测换号；离线后必须重新取得身份证据。
   let accountVerified = false;
-  let revision = 0;
   let lastAccountId: string | undefined;
   // 回合按账号而不是 socket 存活。断线暂停发送；只有确认同号后，旧回合才能继续。
   let account = new AbortController();
@@ -509,6 +509,15 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
     lastAccountId = undefined;
   };
   let probeTimer: ReturnType<typeof setTimeout> | undefined;
+  let activeProbe: AbortController | undefined;
+  const cancelProbe = () => {
+    activeProbe?.abort();
+    activeProbe = undefined;
+  };
+  const clearProbeTimer = () => {
+    clearTimeout(probeTimer);
+    probeTimer = undefined;
+  };
   const gate: DeliveryGate = {
     get ready() { return ready && transport.isOpen; },
     get accountId() { return selfId || (!ready ? lastAccountId : undefined); },
@@ -532,10 +541,14 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
   const setOnline = (online: boolean) => {
     if (!transport.isOpen || lifetime.signal.aborted) return;
     if (online && awaitingAccount()) {
-      offline = false; // 下轮直接查登录身份，不再等桥重复上报在线状态。
+      if (!offline) return; // 同一在线期的心跳不能重启登录查询，也不能绕过失败后的退避。
+      // 离线期只可能在等计时器或 get_status；恢复信号比在途状态更新。
+      offline = false;
+      cancelProbe();
+      void probeAccount();
       return;
     }
-    revision++;
+    cancelProbe();
     offline = !online;
     if (!online) {
       ready = accountVerified = false;
@@ -543,8 +556,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       scheduleProbe();
     } else if (!ready) {
       ready = true;
-      clearTimeout(probeTimer);
-      probeTimer = undefined;
+      clearProbeTimer();
       if (sendAbort.signal.aborted) sendAbort = new AbortController();
       ctx.emit('platform/delivery-ready', adapterId);
     }
@@ -552,20 +564,32 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
 
   // 无心跳的桥可用只读探测恢复；只有未就绪时复查，不轮询正常账号。
   function scheduleProbe() {
-    if (ready || probeTimer || !transport.isOpen || lifetime.signal.aborted) return;
+    if (ready || probeTimer || activeProbe || !transport.isOpen || lifetime.signal.aborted) return;
     probeTimer = setTimeout(() => {
-      probeTimer = undefined;
-      void probeAccount().finally(scheduleProbe);
+      void probeAccount();
     }, 10_000);
     probeTimer.unref?.();
   }
 
-  async function probeAccount(): Promise<Record<string, unknown> | undefined> {
-    const started = revision;
-    const current = () => started === revision && transport.isOpen && !lifetime.signal.aborted;
+  async function probeAccount(onConnect = false): Promise<Record<string, unknown> | undefined> {
+    if (ready || activeProbe || !transport.isOpen || lifetime.signal.aborted) return;
+    clearProbeTimer();
+    const probe = activeProbe = new AbortController();
+    const current = () => activeProbe === probe && transport.isOpen && !lifetime.signal.aborted;
     const query = (action: 'get_login_info' | 'get_status') =>
-      callAction(action, {}, Math.min(strategy.actionTimeoutMs, 5000)).catch(() => undefined);
-    const probeLogin = async () => {
+      callAction(action, {}, Math.min(strategy.actionTimeoutMs, 5000), probe.signal).catch(() => undefined);
+    try {
+      // 只有初连或未知账号允许登录失败后回落到状态；恢复验号失败交给下一轮计时。
+      const fallbackToStatus = !offline && (onConnect || !lastAccountId);
+      if (offline) {
+        const online = onlineStatus(await query('get_status'));
+        if (!current() || online === undefined) return;
+        if (!online || accountVerified) {
+          setOnline(online);
+          return;
+        }
+        offline = false;
+      }
       const login = await query('get_login_info') as Record<string, unknown> | undefined;
       if (!current()) return;
       if (onlineStatus(login) === false) {
@@ -577,21 +601,16 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
         setOnline(true);
         return login;
       }
-    };
-
-    if (!offline) {
-      const login = await probeLogin();
-      if (login || !current() || ready) return login;
+      if (!fallbackToStatus || !current()) return;
+      const online = onlineStatus(await query('get_status'));
+      if (current() && online !== undefined) setOnline(online);
+    } finally {
+      // 旧连接或旧离线期的清理不能撤掉新探测，也不能提前安排下一次重试。
+      if (activeProbe === probe) {
+        activeProbe = undefined;
+        scheduleProbe();
+      }
     }
-    const online = onlineStatus(await query('get_status'));
-    if (!current() || online === undefined) return;
-    // 离线时可能拿不到 QQ 号。恢复后只补查一次，不递归回落到状态查询。
-    // 首次接入仍兼容只提供 get_status 的桥。
-    if (online && !accountVerified && (offline || lastAccountId)) {
-      offline = false;
-      return probeLogin();
-    }
-    setOnline(online);
   }
 
   /**
@@ -599,7 +618,7 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
    * 断开时通道已断，因此不尝试发消息，只记 warn 日志；断开时间/原因留到下一次接入日志里说明。
    */
   const announceConnected = async (signal: AbortSignal): Promise<void> => {
-    const [, login] = await Promise.all([probeVersionInfo(signal), probeAccount().finally(scheduleProbe)]);
+    const [, login] = await Promise.all([probeVersionInfo(signal), probeAccount(true)]);
     if (signal.aborted || !gate.ready) return;
     const uin = String(login?.user_id ?? '') || selfId || '未知';
     const nickname = typeof login?.nickname === 'string' ? login.nickname.trim() : '';
@@ -732,7 +751,8 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       if (key && pendingInputs.has(key)) return;
       const input = new AbortController();
       if (key) pendingInputs.set(key, input);
-      const signal = AbortSignal.any([lifetime.signal, account.signal, input.signal]);
+      const accountSignal = account.signal;
+      const signal = AbortSignal.any([lifetime.signal, accountSignal, input.signal]);
       const connectionSignal = sendAbort.signal;
       try {
         const event = await normalizeOneBotMessage({
@@ -748,6 +768,11 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
         if (signal.aborted || connectionSignal.aborted) return;
         const ingress = ctx.get('ingress');
         if (!ingress) throw new Error('ingress 未装配：入站主链缺失（v1 dispatch 已在 2.1.11 移除）');
+        if (accountVerified && selfId && event.botUid === selfId && qqId(rawMsg.user_id)
+          && (typeof rawMsg.message_id === 'string' || Number.isSafeInteger(rawMsg.message_id)) && msgId && /^[\w-]{1,128}$/.test(msgId)
+          && (isGroup ? qqId(rawMsg.group_id) : rawMsg.message_type === 'private')) {
+          markTransportInput(event, accountSignal, signal);
+        }
         await ingress.submit(event, signal);
       } finally {
         if (key) pendingInputs.delete(key);
@@ -769,10 +794,9 @@ export async function apply(ctx: Context, config: OneBotAdapterConfig = {}): Pro
       void announceConnected(sendAbort.signal).catch((error) => log.warn('OneBot 接入通知失败', error));
     },
     onDisconnected: (reason) => {
-      revision++;
+      cancelProbe();
       ready = offline = accountVerified = false;
-      clearTimeout(probeTimer);
-      probeTimer = undefined;
+      clearProbeTimer();
       if (!lastAccountId) retireAccount();
       selfId = '';
       versionInfo = undefined;

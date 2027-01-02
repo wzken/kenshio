@@ -343,7 +343,7 @@ function confirmed(call: ToolCallContext, label: string, job: CronJob, timeZone?
     } catch { summary += `，下次执行：${date.toISOString()}`; }
   }
   // Do not forward user-controlled titles/payloads as a trusted fallback reply.
-  call.reportAction({ status: 'confirmed', summary, resourceId: job.id, nextRunAt });
+  call.reportAction({ status: 'confirmed', summary, resourceId: job.id, resourceCreatedAt: job.createdAt, nextRunAt });
   return `${text} ${job.name}`;
 }
 
@@ -784,7 +784,6 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       || (event.chatType === 'group' ? event.groupId !== route.targetId : event.groupId || event.senderId !== route.targetId)) return;
     return route.scopeKey;
   });
-  ctx.provide('reminderDialog', reminders.service);
   ctx.on('bot/session-reset', session => reminders.reset(session));
 
   const sameSession = (job: CronJob, event?: UnifiedMessageEvent): event is UnifiedMessageEvent => {
@@ -792,6 +791,29 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     const route = chatRoute(event);
     return !!route && job.network === route.network && route.scopeKey === parseTarget(job.target, job.network)?.scopeKey;
   };
+
+  // Run the normal list permission, approval and post hooks, but expose only
+  // the state of one verified personal reminder. No title or payload is read
+  // out to the caller. A model-supplied argument cannot opt into this branch.
+  type Check = { id: string; createdAt: number; result?: 'enabled' | 'disabled' };
+  const readLifetime = new AbortController();
+  const checks = new WeakMap<UnifiedMessageEvent, Check>();
+  const creationState = (event: UnifiedMessageEvent, { id, createdAt }: Check) => {
+    const job = repo.get(id);
+    if (unloading || deleting.has(id) || !job || job.createdAt !== createdAt || job.origin !== 'chat' || job.action !== 'message' || job.workflow
+      || event.chatType !== 'private' || event.synthetic || event.senderId !== job.creatorId || !sameSession(job, event)) return;
+    return job.enabled ? 'enabled' as const : 'disabled' as const;
+  };
+  reminders.service.checkCreation = async (event, id, createdAt, signal) => {
+    if (!storage || !/^cron_\d{1,16}_[a-z0-9]{1,4}$/.test(id) || checks.has(event) || signal.aborted) return;
+    const check: Check = { id, createdAt };
+    checks.set(event, check);
+    try {
+      const result = await ctx.pipeline.runTool('list_tasks', {}, event, AbortSignal.any([signal, readLifetime.signal]));
+      if (!signal.aborted && check.result && result === check.result && check.result === creationState(event, check)) return check.result;
+    } finally { checks.delete(event); }
+  };
+  ctx.provide('reminderDialog', reminders.service);
 
   const missingTask = (call: ToolCallContext, kind: string, intent: unknown): string => {
     const { event } = call;
@@ -1514,6 +1536,11 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     parameters: { type: 'object', properties: {} },
     async execute(args, { event }) {
       if (event?.threadId !== undefined || requestsThread(args)) return THREAD_UNSUPPORTED;
+      const check = event && checks.get(event);
+      if (event && check) {
+        check.result = creationState(event, check);
+        return check.result ?? 'unknown';
+      }
       const list = event?.sessionId
         ? repo.list().filter((job) => sameSession(job, event))
         : [];
@@ -1763,6 +1790,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     }, intervalMs);
     return () => {
       unloading = true;
+      readLifetime.abort();
       reminders.dispose();
       clearInterval(timer);
       for (const controller of activeControllers) controller.abort();

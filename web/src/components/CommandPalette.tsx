@@ -30,7 +30,6 @@ import { isStandaloneExtensionPage, resolveExtensionIcon, type PrimaryNavId } fr
 import type { ExtPageMeta } from '../types';
 
 export interface CommandPaletteProps {
-  open: boolean;
   onOpenChange: (open: boolean) => void;
   theme: 'light' | 'dark';
   pages: ExtPageMeta[];
@@ -100,7 +99,6 @@ const CONFIG_COMMANDS: Array<{
 ];
 
 export function CommandPalette({
-  open,
   onOpenChange,
   theme,
   pages,
@@ -112,25 +110,6 @@ export function CommandPalette({
   onRestart,
 }: CommandPaletteProps) {
   const [search, setSearch] = React.useState('');
-
-  React.useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
-        event.preventDefault();
-        onOpenChange(!open);
-      } else if (event.key === 'Escape' && open) {
-        onOpenChange(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onOpenChange]);
-
-  React.useEffect(() => {
-    if (!open) setSearch('');
-  }, [open]);
-
-  if (!open) return null;
 
   const runAndClose = (fn: () => void) => {
     onOpenChange(false);
@@ -159,7 +138,7 @@ export function CommandPalette({
             autoFocus
             value={search}
             onValueChange={setSearch}
-            placeholder="跳转页面、搜索配置项或执行快捷操作…"
+            placeholder="搜索页面、配置或快捷操作…"
             className="w-full bg-transparent text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100 dark:placeholder:text-zinc-500"
           />
           <kbd className="hidden shrink-0 rounded-md border border-black/[0.09] bg-zinc-100/80 px-1.5 py-0.5 font-mono text-[12px] text-zinc-500 sm:inline-block dark:border-white/[0.1] dark:bg-white/[0.06] dark:text-zinc-400">
@@ -268,11 +247,11 @@ export function CommandPalette({
         </Command.List>
 
         <div className="flex items-center justify-between border-t border-black/[0.07] bg-black/[0.02] px-3.5 py-2 text-[12px] text-zinc-400 dark:border-white/[0.07] dark:bg-white/[0.02] dark:text-zinc-500">
-          <span className="inline-flex items-center gap-1.5">
+          <span className="inline-flex items-center gap-1.5 max-[380px]:hidden">
             <Blocks className="size-3" />
             Kenshio 快捷命令
           </span>
-          <span className="flex items-center gap-2 font-mono text-[12px]">
+          <span className="flex items-center gap-2 whitespace-nowrap font-mono text-[12px] max-[380px]:w-full max-[380px]:justify-between">
             <span>↑↓ 选择</span>
             <span>↵ 执行</span>
             <span>⌘K 开关</span>

@@ -157,6 +157,7 @@ async function handle(action, input) {
   if (action === 'fence') return fenced(botUid);
   check(fs.realpathSync(`${host}/current`) === releaseDir);
   if (action === 'stop') {
+    let plugins;
     try {
       const control = path.join(releaseDir, 'update-control');
       const lease = path.join(control, 'drain.json');
@@ -168,11 +169,14 @@ async function handle(action, input) {
       const remaining = until - Date.now();
       check(before.idle === true && before.draining === true && before.safeMode === false && revision === before.revision
         && Number.isSafeInteger(until) && remaining > 60000 && remaining <= 900000 && owned(lease, false).ino === stat.ino);
+      check(Array.isArray(before.plugins) && input.requiredPlugins.every(id => before.plugins.includes(id))
+        && before.plugins.every(id => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(id)));
+      plugins = before.plugins;
     } catch { return { busy: true, untouched: true }; }
     fs.writeFileSync(latch, 'closed\n', { flag: 'wx', mode: 0o600, flush: true });
     syncPath(path.dirname(latch));
     systemctl('stop');
-    return fenced(botUid);
+    return { ...fenced(botUid), plugins };
   }
   check(action === 'start');
   fenced(botUid);

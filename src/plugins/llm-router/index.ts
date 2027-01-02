@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { routeObserver } from '../../engine/turn-route.ts';
 import { checkRouterInputs, readModelFiles, storePaths, validCatalog } from './models/store.ts';
 import { registerModelApi } from './webui-routes.ts';
 export { MODEL_API_ROUTES as studioRoutes } from './webui-routes.ts';
@@ -441,7 +442,8 @@ export class LlmRouterService extends Service implements LlmService {
       uids.splice(uids[0] === req.model.uid ? 1 : 0, 0, fallback);
     }
     if (uids.length === 0) throw new NoModelConfiguredError(req.task);
-
+    const trace = routeObserver(req);
+    trace?.plan(uids[0]);
     const streamState = { emittedDelta: false };
     const effectiveReq: ChatRequest = req.onDelta
       ? {
@@ -457,7 +459,7 @@ export class LlmRouterService extends Service implements LlmService {
     const budget = { retries: this.retryCount, heals: 0 };
     for (const candidate of this.health.select(this.candidates(uids))) {
       try {
-        return await this.chatCandidate(candidate, effectiveReq, roleConfig, extra, streamState, budget);
+        return await this.chatCandidate(candidate, effectiveReq, roleConfig, extra, streamState, budget, false, trace);
       } catch (err) {
         lastError = err;
         if (
@@ -482,6 +484,7 @@ export class LlmRouterService extends Service implements LlmService {
     streamState: { emittedDelta: boolean },
     budget: RetryBudget,
     skipImageCaption = false,
+    trace?: ReturnType<typeof routeObserver>,
   ): Promise<ChatResult> {
     const blockText = req.systemBlocks?.map((block) => block.text).join('\n\n');
     const request: ChatRequest = blockText ? { ...req, systemPrompt: blockText } : req;
@@ -505,7 +508,10 @@ export class LlmRouterService extends Service implements LlmService {
       findEndpoint: (id) => this.findEndpoint(id),
       getEffectiveMeta: (modelUid) => this.getEffectiveMeta(modelUid),
       persistCatalog: (entries) => this.persistCatalog(entries),
-      onAttempt: attempt => this.ownerCtx.emit('llm/attempt', attempt),
+      onAttempt: attempt => {
+        trace?.attempt(attempt);
+        this.ownerCtx.emit('llm/attempt', attempt);
+      },
       onUsage: (usage) => this.ownerCtx.emit('llm/usage', usage),
     });
   }

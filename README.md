@@ -5,7 +5,7 @@
 <p align="center"><strong>自托管的 AI 聊天助手。让对话有记忆，让每条记忆有出处。</strong></p>
 
 <p align="center">
-  <a href="docs/subsystems/updates.md"><img alt="开发版 2.7.0-dev" src="https://img.shields.io/badge/Kenshio-v2.7.0--dev-117d79"></a>
+  <a href="https://github.com/wzken/kenshio/releases/tag/v2.7.0"><img alt="稳定版 2.7.0" src="https://img.shields.io/badge/Kenshio-v2.7.0-117d79"></a>
   <a href="https://github.com/wzken/kenshio/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/wzken/kenshio/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="docs/guide/webui.md"><img alt="Node.js 22.18.0 或更高" src="https://img.shields.io/badge/Node.js-%E2%89%A522.18.0-39764b"></a>
   <a href="docs/container.md"><img alt="Docker Compose" src="https://img.shields.io/badge/Docker-Compose-226ea8"></a>
@@ -28,7 +28,7 @@
 
 ## 快速开始
 
-> **2.7.0-dev 是开发中的源码版本，目前没有可下载的新版发行包。** v2.6.0 仅保留[源码标签](https://github.com/wzken/kenshio/tree/v2.6.0)和[历史说明](CHANGELOG.md)，旧附件不再提供。下方命令从源码构建。
+> **[Kenshio v2.7.0 正式版](https://github.com/wzken/kenshio/releases/tag/v2.7.0)** · 非容器安装请下载 `Kenshio-v2.7.0-full.zip` 并[核对签名及摘要](https://github.com/wzken/kenshio/blob/v2.7.0/docs/changes/update-release.md)。GitHub 自动生成的 Source code 不是完整发行包。下方 Compose 命令从源码构建。
 >
 > **格式 9 的账本不能直接升级到格式 10。** 启动和更新预检都会拒绝不兼容的数据，不自动迁移。保留旧代码和原数据，在独立项目、空目录和新卷中试用。[数据边界与回退](docs/changes/memory-p7.md#部署与回退)
 
@@ -107,7 +107,7 @@ npm start
 - **源码和 Docker 只检查、提醒，不替换程序。** 源码请在新目录检出并构建；容器请在部署主机重建或替换镜像。只有接入受管更新程序的 Linux 完整发行包，且宿主明确允许时，才能开启稳定版自动更新。开发版渠道仅供预览。
 - 本机的 SQLite 保存记忆账本等结构化数据；WebChat 消息、媒体、配置和工作区还使用独立文件。**只复制数据库不能完整备份。** Docker 默认把工作区放在单独的命名卷中。[备份与更换部署](docs/container.md#备份与更换部署)
 - 自托管不等于离线。请求会按配置发往模型、搜索或工具服务。控制台默认提供 HTTP，不要直接暴露到公网。远程访问请使用 SSH 隧道或 HTTPS 反向代理。[安全说明](.github/SECURITY.md)
-- 维护备份只支持完整版本号一致的恢复，不能用来跨版本迁移。插件契约号 `3`、账本格式 `10` 与产品版本 `2.7.0-dev` 相互独立。[格式要求](docs/changes/strict-2.4.md)
+- 维护备份在线恢复要核对完整版本、提交、来源、账本与契约；无提交号的本地镜像或旧备份只做校验和人工核对。不能用来跨版本迁移。插件契约号 `3`、账本格式 `10` 与产品版本 `2.7.0` 相互独立。[备份要求](docs/changes/p25-backups.md) · [格式要求](docs/changes/strict-2.4.md)
 
 ## 继续阅读
 

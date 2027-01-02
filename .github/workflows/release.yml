@@ -95,6 +95,9 @@ jobs:
               meta="$RUNNER_TEMP/$variant.json"
               docker buildx build --push --target "$variant" --metadata-file "$meta" \
                 --build-arg "KENSHIO_REVISION=$GITHUB_SHA" \
+                --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+                --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+                --label "org.opencontainers.image.version=$GITHUB_REF_NAME" \
                 --tag "ghcr.io/wzken/kenshio:$GITHUB_REF_NAME-$variant" .
               digest=$(jq -er '."containerimage.digest"' "$meta")
               [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -102,6 +105,10 @@ jobs:
             fi
           done
           node scripts/build-distribution.mjs "${args[@]}"
+          cp docs/kenshio-release.pub dist/distribution/
+          if test -f ".github/release-notes/$GITHUB_REF_NAME.md"; then
+            cp ".github/release-notes/$GITHUB_REF_NAME.md" dist/distribution/notes.md
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: distribution
@@ -132,7 +139,7 @@ jobs:
           RELEASE_SIGNING_KEY: ${{ secrets.KENSHIO_RELEASE_SIGNING_KEY }}
         run: |
           node --input-type=module <<'JS'
-          import { createHash, createPrivateKey, sign } from 'node:crypto';
+          import { createHash, createPrivateKey, createPublicKey, sign, verify } from 'node:crypto';
           import { readFileSync, writeFileSync } from 'node:fs';
           const raw = readFileSync('kenshio-update.json');
           const { formatVersion, repository, build, archive } = JSON.parse(raw);
@@ -148,7 +155,11 @@ jobs:
           }
           const key = createPrivateKey(process.env.RELEASE_SIGNING_KEY);
           if (key.asymmetricKeyType !== 'ed25519') throw new Error('Ed25519 key required');
-          writeFileSync('kenshio-update.json.sig', sign(null, raw, key).toString('base64'), { flag: 'wx' });
+          const publicKey = createPublicKey(readFileSync('kenshio-release.pub'));
+          if (!publicKey.equals(createPublicKey(key))) throw new Error('Release public key mismatch');
+          const signature = sign(null, raw, key);
+          if (!verify(null, raw, publicKey, signature)) throw new Error('Release signature verification failed');
+          writeFileSync('kenshio-update.json.sig', signature.toString('base64'), { flag: 'wx' });
           JS
       - name: Publish signed GitHub Release
         working-directory: assets
@@ -158,6 +169,9 @@ jobs:
           set -euo pipefail
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease --latest=false); fi
+          if test -s notes.md; then flags+=(--notes-file notes.md); else flags+=(--generate-notes); fi
+          sha256sum --check SHA256SUMS
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --generate-notes "${flags[@]}" "Kenshio-$GITHUB_REF_NAME-full.zip" \
-            kenshio-update.json kenshio-update.json.sig SHA256SUMS
+            --title "Kenshio $GITHUB_REF_NAME" "${flags[@]}" "Kenshio-$GITHUB_REF_NAME-full.zip" \
+            kenshio-update.json kenshio-update.json.sig kenshio-release.pub SHA256SUMS

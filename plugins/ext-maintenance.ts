@@ -4,10 +4,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import zlib from 'node:zlib';
 import {
   Context,
+  CONTRACT_VERSION,
   assertBackupLedger,
+  assertBundledStorage,
   checkBackupMedia,
   pluginLogger,
   updateWork,
@@ -30,7 +33,7 @@ export {
   verifyTotp,
 } from '#kenshio/sdk';
 
-export const { name, inject, apply, packageId } = definePlugin('ext-maintenance', { required: ['webui', 'storage'], optional: ['lifecycle', 'pluginManager'] }, setup);
+export const { name, inject, apply, packageId } = definePlugin('ext-maintenance', { required: ['webui', 'storage'], optional: ['lifecycle', 'pluginManager', 'updates'] }, setup);
 
 export const schema: PluginConfigSchema = {
   title: '运维备份、脱敏诊断与安全增强',
@@ -225,11 +228,20 @@ export function inspectTarGz(archive: Buffer): TarInspection {
 }
 
 // ---------------------------------------------------------------------------
-// 验签备份清单与两阶段原子恢复
+// 备份清单与两阶段原子恢复。校验和不是签名，上传包必须来自可信保管者。
 // ---------------------------------------------------------------------------
 
+type UpdateBuild = ReturnType<Context['updates']['status']>['current'];
+type BackupBuild = Pick<UpdateBuild, 'revision' | 'distribution' | 'pluginContract'> & {
+  channel: UpdateBuild['channel'] | null;
+  ledgerSchema: number | null;
+};
+
 export interface BackupArchiveManifest {
-  readonly formatVersion: 1;
+  readonly formatVersion: 1 | 2;
+  readonly build?: BackupBuild;
+  readonly coverage?: ReturnType<typeof backupCoverage>;
+  readonly sqlitePluginVersions?: Record<string, number>;
   readonly redacted: boolean;
   readonly kenshioVersion: string;
   readonly createdAt: string;
@@ -237,12 +249,14 @@ export interface BackupArchiveManifest {
 }
 
 export interface RestorePrecheckOptions {
+  readonly ctx?: Context;
   readonly dataDir: string;
   readonly archivePath: string;
 }
 
 export interface RestorePrecheckResult {
   readonly ok: true;
+  readonly compatibility: ReturnType<typeof compareBuild>;
   readonly diff: ReturnType<typeof previewChanges>;
   readonly incremental: boolean;
   readonly stagingDir: string;
@@ -253,6 +267,7 @@ export interface RestorePrecheckResult {
 }
 
 export interface RestoreApplyOptions {
+  readonly ctx?: Context;
   readonly dataDir: string;
   readonly scope: RestoreScope;
   readonly stagingDir: string;
@@ -262,6 +277,7 @@ export interface RestoreApplyOptions {
 
 export interface RestoreApplyResult {
   readonly ok: true;
+  readonly compatibility: ReturnType<typeof compareBuild>;
   readonly stagingDir: string;
   readonly rollbackDir: string;
   readonly appliedFiles: number;
@@ -269,7 +285,7 @@ export interface RestoreApplyResult {
   readonly preservedFiles: string[];
 }
 
-const RESTORE_FORMAT_VERSION = 1;
+const RESTORE_FORMAT_VERSION = 2;
 const RESTORE_STAGING_PREFIX = '.restore-staging-';
 const RESTORE_ROLLBACK_PREFIX = '.pre-restore-rollback-';
 const RESTORE_CREDENTIAL_FILES = new Set([
@@ -289,6 +305,7 @@ const RESTORE_MAINTENANCE_FILES = new Set([
 
 interface StagedRestore {
   readonly manifest: BackupArchiveManifest;
+  readonly compatibility: ReturnType<typeof compareBuild>;
   readonly files: string[];
   readonly skippedFiles: string[];
 }
@@ -301,6 +318,7 @@ export function createBackupArchiveManifest(
   files: ReadonlyArray<{ name: string; data: Buffer }>,
   kenshioVersion: string,
   createdAt = new Date().toISOString(),
+  ctx?: Context,
 ): BackupArchiveManifest {
   if (!isSemver(kenshioVersion)) throw new Error(`非法版本号：${kenshioVersion}`);
   const checksums: Record<string, string> = {};
@@ -313,7 +331,9 @@ export function createBackupArchiveManifest(
     checksums[relativePath] = sha256Hex(file.data);
   }
   return {
-    formatVersion: RESTORE_FORMAT_VERSION,
+    // 保留无宿主的 v1 离线工具；在线创建始终显式传 ctx，即使没有更新服务。
+    formatVersion: ctx ? RESTORE_FORMAT_VERSION : 1,
+    ...(ctx ? { build: localBuild(ctx, kenshioVersion), coverage: backupCoverage(files) } : {}),
     kenshioVersion,
     redacted: false,
     createdAt,
@@ -341,9 +361,83 @@ function isSemver(raw: string): boolean {
   return /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?(?:\+[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?$/.test(raw);
 }
 
-function requireCurrentVersion(manifest: BackupArchiveManifest, currentVersion: string): void {
-  if (manifest.kenshioVersion !== currentVersion) {
-    throw new Error(`备份版本 ${manifest.kenshioVersion} 与当前版本 ${currentVersion} 不一致，已拒绝恢复`);
+class BackupMismatch extends Error {}
+
+function parseBuild(value: unknown): BackupBuild {
+  if (!isPlainRecord(value) || Object.keys(value).length !== 5) throw new BackupMismatch('备份构建标识无效');
+  const { revision, distribution, channel, ledgerSchema, pluginContract } = value;
+  if ((revision !== null && (typeof revision !== 'string' || !/^[a-f0-9]{40}$/.test(revision) || /^0+$/.test(revision)))
+    || (distribution !== 'source' && distribution !== 'archive' && distribution !== 'docker' && distribution !== 'unknown')
+    || (channel !== null && channel !== 'stable' && channel !== 'beta' && channel !== 'dev')
+    || (ledgerSchema !== null && (!Number.isSafeInteger(ledgerSchema) || Number(ledgerSchema) < 1))
+    || !Number.isSafeInteger(pluginContract) || Number(pluginContract) < 1) throw new BackupMismatch('备份构建标识无效');
+  return { revision, distribution, channel, ledgerSchema: ledgerSchema === null ? null : Number(ledgerSchema), pluginContract: Number(pluginContract) };
+}
+
+function localBuild(ctx: Context | undefined, version: string): BackupBuild {
+  let current: UpdateBuild | undefined;
+  try { current = ctx?.get('updates')?.status().current; } catch { /* 服务不可用时只做归档与完整性演练 */ }
+  if (!current) return { distribution: 'unknown', revision: null, channel: null, ledgerSchema: null, pluginContract: CONTRACT_VERSION };
+  if (current.version !== version || current.pluginContract !== CONTRACT_VERSION) throw new BackupMismatch('本机版本或 SDK 契约与运行中的构建不一致，请重启后核对');
+  const { revision, distribution, channel, ledgerSchema, pluginContract } = current;
+  return parseBuild({ revision, distribution, channel, ledgerSchema, pluginContract });
+}
+
+function hasIdentity(build?: BackupBuild): boolean {
+  return Boolean(build?.revision && build.ledgerSchema && build.channel && build.distribution !== 'unknown');
+}
+
+function compareBuild(build: BackupBuild | undefined, current: BackupBuild): { state: 'matched' | 'blocked' | 'manual'; message: string } {
+  if (build) {
+    if (build.revision && current.revision && build.revision !== current.revision) return { state: 'blocked', message: '版本号相同但构建提交不同，请使用原提交的安装。' };
+    if (build.ledgerSchema && current.ledgerSchema && build.ledgerSchema !== current.ledgerSchema) return { state: 'blocked', message: '账本格式不同，不支持自动迁移。' };
+    if (build.pluginContract !== current.pluginContract) return { state: 'blocked', message: '插件 SDK 契约不同，请使用原安装。' };
+    if (hasIdentity(build) && hasIdentity(current)) {
+      if (build.channel !== current.channel || build.distribution !== current.distribution) return { state: 'blocked', message: '构建来源或渠道不同，请使用原安装。' };
+      return { state: 'matched', message: build.distribution === 'source' ? '源码提交相同，未核实工作树改动。' : '构建标识相同，未验证归档来源。' };
+    }
+  }
+  return { state: 'manual', message: '构建身份不完整，仅可下载和校验。请在原安装或镜像副本中人工核对。' };
+}
+
+type CheckMode = 'online' | 'offline' | 'drill';
+function checkBuild(manifest: BackupArchiveManifest, version: string, current: BackupBuild, mode: CheckMode) {
+  if (manifest.kenshioVersion !== version) throw new BackupMismatch(`备份版本 ${manifest.kenshioVersion} 与当前版本 ${version} 不一致，已拒绝恢复`);
+  const result = compareBuild(manifest.build, current);
+  if (mode === 'offline' && manifest.formatVersion === 1) {
+    return { ...result, message: '旧清单未记录构建身份。离线操作前须人工核对原安装及数据副本。' };
+  }
+  if (result.state === 'blocked' || (mode !== 'drill' && result.state === 'manual')) throw new BackupMismatch(result.message);
+  return result;
+}
+
+// SDK 没有通用插件数据版本。仅记录有明确读写契约的文件标记，不猜测任意 JSON 中的 version。
+const SAMPLES_FILE = 'plugin-data/ext-persona-learn/samples.json';
+function backupCoverage(files: Iterable<{ name: string; data?: Buffer }>) {
+  const pluginDataVersions: Record<string, number> = {};
+  let rootJson = 0, pluginFiles = 0, memory = false;
+  for (const { name, data } of files) {
+    if (shouldSkipRestorePath(name)) continue;
+    if (name === 'memory.db') memory = true;
+    else if (!name.startsWith('plugin-data/')) rootJson++;
+    else {
+      pluginFiles++;
+      if (name !== SAMPLES_FILE || !data || data.length > 1024 * 1024) continue;
+      try {
+        const raw: unknown = JSON.parse(data.toString('utf8'));
+        if (isPlainRecord(raw) && Array.isArray(raw.samples) && Number.isSafeInteger(raw.version) && Number(raw.version) > 0) {
+          pluginDataVersions[name] = Number(raw.version);
+        }
+      } catch { /* 无可核实的版本 */ }
+    }
+  }
+  return { memory, rootJson, pluginFiles, pluginDataVersions, unversionedPluginFiles: pluginFiles - Object.keys(pluginDataVersions).length,
+    excludes: ['workspace', 'media-originals', 'endpoints', 'sessions', 'totp', 'maintenance-backups', 'host'] };
+}
+
+function checkCoverage(manifest: BackupArchiveManifest, files: Iterable<{ name: string; data?: Buffer }>) {
+  if (manifest.formatVersion === 2 && !isDeepStrictEqual(manifest.coverage, backupCoverage(files))) {
+    throw new BackupMismatch('备份覆盖范围或插件数据版本与实际内容不一致');
   }
 }
 
@@ -392,9 +486,11 @@ function parseBackupManifest(data: Buffer): BackupArchiveManifest {
     throw new Error('manifest.json 不是合法 JSON');
   }
   if (!isPlainRecord(raw)) throw new Error('manifest.json 必须是 JSON 对象');
-  if (Object.keys(raw).some(key => !['formatVersion', 'kenshioVersion', 'createdAt', 'checksums', 'redacted'].includes(key))) throw new Error('不支持的清单字段或部分备份');
+  const allowed = ['formatVersion', 'kenshioVersion', 'createdAt', 'checksums', 'redacted'];
+  if (raw.formatVersion === RESTORE_FORMAT_VERSION) allowed.push('build', 'coverage', 'sqlitePluginVersions');
+  if (Object.keys(raw).some(key => !allowed.includes(key))) throw new Error('不支持的清单字段或部分备份');
   if (typeof raw.redacted !== 'boolean') throw new Error('脱敏标识无效');
-  if (raw.formatVersion !== RESTORE_FORMAT_VERSION) {
+  if (raw.formatVersion !== 1 && raw.formatVersion !== RESTORE_FORMAT_VERSION) {
     throw new Error(`不支持的备份清单版本：${String(raw.formatVersion)}`);
   }
   if (typeof raw.kenshioVersion !== 'string' || !isSemver(raw.kenshioVersion)) {
@@ -417,7 +513,9 @@ function parseBackupManifest(data: Buffer): BackupArchiveManifest {
     checksums[relativePath] = rawHash;
   }
   return {
-    formatVersion: RESTORE_FORMAT_VERSION,
+    formatVersion: raw.formatVersion,
+    ...(raw.formatVersion === 2 ? { build: parseBuild(raw.build), coverage: raw.coverage as BackupArchiveManifest['coverage'] } : {}),
+    ...(raw.sqlitePluginVersions !== undefined ? { sqlitePluginVersions: parsePluginVersions(raw.sqlitePluginVersions) } : {}),
     kenshioVersion: raw.kenshioVersion,
     redacted: raw.redacted,
     createdAt: raw.createdAt,
@@ -425,7 +523,34 @@ function parseBackupManifest(data: Buffer): BackupArchiveManifest {
   };
 }
 
-function verifySqliteIntegrity(filePath: string, ledger = false, mediaRoot?: string) {
+// Only these storage.ensureSchema owners are known here. Never expose arbitrary
+// meta keys/values, use a release's default version, or read the live connection.
+const PLUGIN_SCHEMAS = ['ext-cron', 'ext-cron-intents', 'ext-knowledge-base', 'ext-observability', 'conversation-links',
+  'conversation-boundary', 'media-runtime', 'proactive-runtime', 'memory-system'];
+
+function parsePluginVersions(raw: unknown): Record<string, number> {
+  if (!isPlainRecord(raw) || Object.entries(raw).some(([key, value]) => !PLUGIN_SCHEMAS.includes(key)
+    || !Number.isSafeInteger(value) || Number(value) < 1)) throw new BackupMismatch('插件表版本标记无效');
+  return raw as Record<string, number>;
+}
+
+function pluginVersions(db: DatabaseSync) {
+  const versions: Record<string, number> = {};
+  if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='meta' AND sql LIKE 'CREATE TABLE %'").get()) return versions;
+  const marker = db.prepare("SELECT CASE WHEN typeof(value)='text' AND length(value) BETWEEN 1 AND 15 THEN value END AS version FROM main.meta WHERE key=?");
+  for (const id of PLUGIN_SCHEMAS) {
+    const value = marker.get(`schema_ver:${id}`)?.version;
+    if (typeof value === 'string' && /^[1-9]\d{0,14}$/.test(value)) versions[id] = Number(value);
+  }
+  return versions;
+}
+
+function snapshotVersions(file: string) {
+  const db = new DatabaseSync(`${pathToFileURL(file).href}?immutable=1`, { readOnly: true, allowExtension: false });
+  try { return pluginVersions(db); } finally { db.close(); }
+}
+
+function verifySqliteIntegrity(filePath: string, ledger?: BackupArchiveManifest, mediaRoot?: string) {
   let db: DatabaseSync | undefined;
   try {
     if (fs.statSync(filePath).size === 0) throw new Error('数据库为空');
@@ -439,9 +564,19 @@ function verifySqliteIntegrity(filePath: string, ledger = false, mediaRoot?: str
     if (values.length === 0 || !values.every((value) => value.toLowerCase() === 'ok')) {
       throw new Error(values.join('; ') || '无返回');
     }
-    if (ledger) assertBackupLedger(db);
+    if (ledger) {
+      assertBackupLedger(db);
+      if (ledger.formatVersion === 2) {
+        try { assertBundledStorage(db); }
+        catch { throw new BackupMismatch('插件表结构或版本不完整，请核对原安装与备份。'); }
+        if (!isDeepStrictEqual(ledger.sqlitePluginVersions ?? {}, pluginVersions(db))) {
+          throw new BackupMismatch('插件表版本标记与备份账本不一致');
+        }
+      }
+    }
     if (ledger && mediaRoot) return checkBackupMedia(db, mediaRoot);
   } catch (error) {
+    if (error instanceof BackupMismatch) throw error;
     throw new Error(`SQLite 只读 integrity_check 失败：${errorText(error)}`);
   } finally {
     try {
@@ -508,18 +643,20 @@ function previewChanges(dataDir: string, files: string[], manifest: BackupArchiv
 // 增量包故意没有 manifest.json，旧版恢复也不能将其误认成完整备份。
 const DELTA_INDEX = 'incremental-index';
 const PAIR_MAGIC = 'KSH-PAIR-1:';
-function checkedBase(entries: TarEntry[]) {
+function checkedBase(entries: TarEntry[], version: string, current: BackupBuild, mode: CheckMode) {
   const index = entries.find(entry => entry.name === 'manifest.json');
   if (!index) throw new Error('增量需要完整基准备份');
   const manifest = parseBackupManifest(index.data);
+  checkBuild(manifest, version, current, mode);
   if (manifest.redacted || !manifest.checksums['memory.db'] || Object.keys(manifest.checksums).length !== entries.length - 1) throw new Error('基准无效或已脱敏');
   for (const entry of entries) {
     if (entry !== index && manifest.checksums[entry.name] !== sha256Hex(entry.data)) throw new Error('基准 SHA-256 校验失败');
   }
+  checkCoverage(manifest, entries.filter(entry => entry !== index));
   return manifest;
 }
 
-function unpackRestore(archive: Buffer) {
+function unpackRestore(archive: Buffer, version: string, current: BackupBuild, mode: CheckMode) {
   if (archive.subarray(0, PAIR_MAGIC.length).toString() !== PAIR_MAGIC) {
     const entries = parseTarGzEntries(archive);
     if (entries.some(e => e.name === DELTA_INDEX)) throw new Error('增量包必须与原始全量备份一起上传');
@@ -538,7 +675,7 @@ function unpackRestore(archive: Buffer) {
   if (!index) throw new Error('缺少增量索引');
   const metadata: unknown = JSON.parse(index.data.toString('utf8'));
   if (!isPlainRecord(metadata) || metadata.version !== 1 || metadata.base !== sha256Hex(parts[deltaFirst ? 1 : 0]!)) throw new Error('增量与基准备份不匹配');
-  const original = checkedBase(base);
+  const original = checkedBase(base, version, current, mode);
   if (!isPlainRecord(metadata.target)) throw new Error('增量缺少目标清单');
   const manifestData = Buffer.from(JSON.stringify(metadata.target));
   const manifest = parseBackupManifest(manifestData);
@@ -551,16 +688,16 @@ function unpackRestore(archive: Buffer) {
     if (entry.name !== 'manifest.json' && original.checksums[entry.name] === manifest.checksums[entry.name]) entries.push(entry);
   }
   entries.push({ name: 'manifest.json', data: manifestData });
-  return { entries, incremental: true };
+  return { entries, incremental: true, baseLedger: { manifest: original, data: base.find(entry => entry.name === 'memory.db')!.data } };
 }
 
-function validateRestoreArchive(archive: Buffer, currentVersion: string) {
+function validateRestoreArchive(archive: Buffer, version: string, current: BackupBuild, mode: CheckMode) {
   if (archive.length > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('归档过大');
-  const { entries, incremental } = unpackRestore(archive);
+  const { entries, incremental, baseLedger } = unpackRestore(archive, version, current, mode);
   const manifestEntries = entries.filter((entry) => entry.name === 'manifest.json');
   if (manifestEntries.length !== 1) throw new Error('备份必须且只能包含一个 manifest.json');
   const manifest = parseBackupManifest(manifestEntries[0]!.data);
-  requireCurrentVersion(manifest, currentVersion);
+  const compatibility = checkBuild(manifest, version, current, mode);
   if (!manifest.redacted && entries.some(entry => entry.name.endsWith('.json') && entry.data.includes(REDACTED))) {
     throw new Error('拒绝恢复未标记的脱敏占位符');
   }
@@ -586,10 +723,11 @@ function validateRestoreArchive(archive: Buffer, currentVersion: string) {
     }
   }
   if (!entryByName.has('memory.db')) throw new Error('备份缺少 memory.db');
-  return { entryByName, manifest, incremental };
+  checkCoverage(manifest, entryByName.values());
+  return { entryByName, manifest, incremental, compatibility, baseLedger };
 }
 
-function stageCheckedArchive(stagingDir: string, { entryByName, manifest }: ReturnType<typeof validateRestoreArchive>, mediaRoot?: string) {
+function stageCheckedArchive(stagingDir: string, { entryByName, manifest, baseLedger }: ReturnType<typeof validateRestoreArchive>, mediaRoot?: string) {
   const files: string[] = [];
   const skippedFiles: string[] = [];
   for (const entry of entryByName.values()) {
@@ -599,7 +737,22 @@ function stageCheckedArchive(stagingDir: string, { entryByName, manifest }: Retu
     }
     const target = resolveWithin(stagingDir, entry.name);
     fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(target, entry.data, { mode: 0o600, flag: 'wx' });
+    if (entry.name === 'memory.db' && baseLedger?.manifest.formatVersion === 2 && baseLedger.data !== entry.data) {
+      // The delta replaces memory.db. Inspect the discarded base too, using
+      // only this new staging inode, before publishing a staging manifest.
+      const fd = fs.openSync(target, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, baseLedger.data);
+        verifySqliteIntegrity(target, baseLedger.manifest);
+        fs.ftruncateSync(fd, 0);
+        if (fs.writeSync(fd, entry.data, 0, entry.data.length, 0) !== entry.data.length) throw new Error('暂存账本写入不完整');
+      } finally { fs.closeSync(fd); }
+    } else {
+      if (entry.name === 'memory.db' && baseLedger && !isDeepStrictEqual(baseLedger.manifest.sqlitePluginVersions, manifest.sqlitePluginVersions)) {
+        throw new BackupMismatch('相同账本的插件表版本标记不一致');
+      }
+      fs.writeFileSync(target, entry.data, { mode: 0o600, flag: 'wx' });
+    }
     files.push(entry.name);
   }
   fs.mkdirSync(path.join(stagingDir, 'plugin-data'), { recursive: true, mode: 0o700 });
@@ -613,7 +766,7 @@ function stageCheckedArchive(stagingDir: string, { entryByName, manifest }: Retu
   let media: ReturnType<typeof checkBackupMedia>;
   for (const relativePath of sqliteFiles) {
     const ledger = relativePath === 'memory.db';
-    const report = verifySqliteIntegrity(resolveWithin(stagingDir, relativePath), ledger, mediaRoot);
+    const report = verifySqliteIntegrity(resolveWithin(stagingDir, relativePath), ledger ? manifest : undefined, mediaRoot);
     if (ledger) media = report;
   }
   return { files, skippedFiles, sqliteFiles, media };
@@ -629,7 +782,8 @@ export function preCheckRestore(options: RestorePrecheckOptions, slot?: BackupEn
   if (!archiveStat.isFile() || archiveStat.nlink !== 1) throw new Error('上传的备份不是独立普通文件');
   if (archiveStat.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('归档过大');
   const archive = slot ? readSlot(archivePath, slot) : fs.readFileSync(archivePath);
-  const checked = validateRestoreArchive(archive, readKenshioVersion(path.dirname(dataDir)));
+  const version = readKenshioVersion(path.dirname(dataDir));
+  const checked = validateRestoreArchive(archive, version, localBuild(options.ctx, version), options.ctx ? 'online' : 'offline');
   if (slot && checked.manifest.redacted !== slot.redacted) throw new Error('归档脱敏状态与槽位不符');
   const { entryByName, manifest, incremental } = checked;
   const realDataDir = fs.realpathSync(dataDir);
@@ -637,7 +791,7 @@ export function preCheckRestore(options: RestorePrecheckOptions, slot?: BackupEn
   const stagingDir = fs.mkdtempSync(path.join(realDataDir, `${RESTORE_STAGING_PREFIX}${Date.now()}-`));
   fs.chmodSync(stagingDir, 0o700);
   const { files, skippedFiles, sqliteFiles } = stageCheckedArchive(stagingDir, checked);
-  return { ok: true, stagingDir, manifest, diff, incremental, files, skippedFiles, sqliteFiles };
+  return { ok: true, compatibility: checked.compatibility, stagingDir, manifest, diff, incremental, files, skippedFiles, sqliteFiles };
 }
 
 function collectStagedFiles(stagingDir: string): string[] {
@@ -660,15 +814,16 @@ function collectStagedFiles(stagingDir: string): string[] {
   return files;
 }
 
-function verifyStagedRestore(stagingDir: string, currentVersion: string): StagedRestore {
+function verifyStagedRestore(stagingDir: string, version: string, current: BackupBuild, mode: CheckMode): StagedRestore {
   const manifestPath = path.join(stagingDir, 'manifest.json');
   if (!fs.existsSync(manifestPath)) throw new Error('staging 缺少 manifest.json');
   assertNoSymlink(manifestPath, 'staging/manifest.json');
   const manifest = parseBackupManifest(fs.readFileSync(manifestPath));
-  requireCurrentVersion(manifest, currentVersion);
+  const compatibility = checkBuild(manifest, version, current, mode);
   const staged = collectStagedFiles(stagingDir).filter((name) => name !== 'manifest.json');
   const stagedSet = new Set(staged);
   const skippedFiles: string[] = [];
+  let samples: Buffer | undefined;
 
   for (const relativePath of staged) {
     assertAllowedRestorePath(relativePath);
@@ -678,6 +833,7 @@ function verifyStagedRestore(stagingDir: string, currentVersion: string): Staged
     const expected = manifest.checksums[relativePath];
     if (!expected) throw new Error(`staging 包含清单未登记的文件：${relativePath}`);
     const data = fs.readFileSync(resolveWithin(stagingDir, relativePath));
+    if (relativePath === SAMPLES_FILE) samples = data;
     if (!manifest.redacted && relativePath.endsWith('.json') && data.includes(REDACTED)) throw new Error('拒绝恢复脱敏占位符');
     const actual = sha256Hex(data);
     if (actual !== expected) throw new Error(`staging SHA-256 校验失败：${relativePath}`);
@@ -691,8 +847,9 @@ function verifyStagedRestore(stagingDir: string, currentVersion: string): Staged
     if (!expected) throw new Error(`清单校验值为空：${relativePath}`);
   }
   if (!stagedSet.has('memory.db')) throw new Error('staging 缺少 memory.db');
-  verifySqliteIntegrity(resolveWithin(stagingDir, 'memory.db'), true);
-  return { manifest, files: staged, skippedFiles };
+  checkCoverage(manifest, staged.map(name => ({ name, data: name === SAMPLES_FILE ? samples : undefined })));
+  verifySqliteIntegrity(resolveWithin(stagingDir, 'memory.db'), manifest);
+  return { manifest, compatibility, files: staged, skippedFiles };
 }
 
 function moveIfExists(source: string, destination: string): boolean {
@@ -734,7 +891,8 @@ export function applyRestore(options: RestoreApplyOptions): RestoreApplyResult {
   }
   const { scope } = options;
   if (!RESTORE_SCOPES.includes(scope)) throw new Error('恢复范围无效');
-  const stagedRestore = verifyStagedRestore(stagingDir, readKenshioVersion(path.dirname(dataDir)));
+  const version = readKenshioVersion(path.dirname(dataDir));
+  const stagedRestore = verifyStagedRestore(stagingDir, version, localBuild(options.ctx, version), options.ctx ? 'online' : 'offline');
   if (stagedRestore.manifest.redacted && scope !== 'memory') throw new Error('脱敏备份仅允许恢复记忆库');
   const selected = new Set(stagedRestore.files.filter(file => scope === 'all' || fileScope(file) === scope));
   if (!selected.size) throw new Error('备份未包含所选范围');
@@ -830,6 +988,7 @@ export function applyRestore(options: RestoreApplyOptions): RestoreApplyResult {
     options.scheduleRestart?.('restore-applied');
     return {
       ok: true,
+      compatibility: stagedRestore.compatibility,
       stagingDir,
       rollbackDir,
       appliedFiles: selected.size,
@@ -868,6 +1027,7 @@ export function applyRestore(options: RestoreApplyOptions): RestoreApplyResult {
 // ---------------------------------------------------------------------------
 
 interface BackupEntry {
+  build?: BackupBuild;
   slot: number;
   sha256: string;
   redacted: boolean;
@@ -1012,7 +1172,9 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 
   const rehearse = (archive: Buffer, record?: BackupEntry, inspectMedia = false) => {
     const version = readKenshioVersion(rootDir);
-    const checked = validateRestoreArchive(archive, version);
+    const current = localBuild(ctx, version);
+    const mode = record ? 'drill' : 'online'; // 组合增量演练不得降级到仅检查完整性。
+    const checked = validateRestoreArchive(archive, version, current, mode);
     if (record && (checked.incremental || checked.manifest.redacted !== record.redacted || checked.entryByName.size + 1 !== record.filesCount)) {
       throw new Error('归档与槽位信息不一致');
     }
@@ -1020,8 +1182,9 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     const dir = fs.mkdtempSync(path.join(cache.dir, 'drill-'));
     try {
       const { media } = stageCheckedArchive(dir, checked, inspectMedia ? dataDir : undefined);
-      verifyStagedRestore(dir, version);
-      return media;
+      verifyStagedRestore(dir, version, current, mode);
+      if (record) record.build = checked.manifest.build;
+      return { media, compatibility: checked.compatibility };
     } finally {
       clearDrill(dir);
     }
@@ -1141,6 +1304,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       || new Set(raw.items.map(item => item.slot)).size !== raw.items.length) {
       throw new Error('备份槽位清单无效，拒绝替换');
     }
+    for (const item of raw.items) if (item.build !== undefined) item.build = parseBuild(item.build);
     return { nextSlot: Number(raw.nextSlot), items: raw.items };
   };
 
@@ -1166,12 +1330,13 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const recheckSlot = (record: BackupEntry) => {
     const file = path.join(slotsDir(), record.file);
     const before = assertNoSymlink(file, '备份');
-    rehearse(readSlot(file, record), record);
+    const { compatibility } = rehearse(readSlot(file, record), record);
     const { mtimeMs, ctimeMs, ino, dev } = assertNoSymlink(file, '备份');
     if (before.ino !== ino || before.dev !== dev || before.mtimeMs !== mtimeMs || before.ctimeMs !== ctimeMs) {
       throw new Error('演练期间备份已变化');
     }
     record.drill = { checkedAt: new Date().toISOString(), passed: true, mtimeMs, ctimeMs, media: record.drill?.media };
+    return compatibility;
   };
 
   const runBackup = async (redact = false, base?: BackupEntry) => {
@@ -1208,6 +1373,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 
       const scratch = fs.mkdtempSync(path.join(cache.dir, 'snapshot-'));
       let databaseBuffer: Buffer;
+      let sqlitePluginVersions: Record<string, number>;
       try {
         const snapshot = path.join(scratch, 'memory-snapshot.db');
         await ctx.storage.db.backup(snapshot);
@@ -1215,6 +1381,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         const stat = assertNoSymlink(snapshot, '数据库快照');
         if (!stat.isFile() || stat.nlink !== 1 || !stat.size || stat.size > MAX_ARCHIVE_UNCOMPRESSED_BYTES) throw new Error('数据库快照无效');
         databaseBuffer = fs.readFileSync(snapshot);
+        sqlitePluginVersions = snapshotVersions(snapshot);
       } finally {
         clearDrill(scratch);
       }
@@ -1246,15 +1413,14 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 
       walkDataDir(path.join(dataDir, 'plugin-data'), addFile);
 
-      const archiveManifest = { ...createBackupArchiveManifest(files, readKenshioVersion(rootDir)), redacted: redact };
+      const archiveManifest = { ...createBackupArchiveManifest(files, readKenshioVersion(rootDir), undefined, ctx), redacted: redact, sqlitePluginVersions };
       if (path.basename(slotsDir()) !== archiveManifest.kenshioVersion) throw new Error('应用版本已变更，请重启后备份');
       if (base) {
         const source = path.join(slotsDir(), base.file);
         const raw = readSlot(source, base);
         if (drillState(base) !== 'passed') rehearse(raw, base);
         const entries = parseTarGzEntries(raw);
-        const original = checkedBase(entries);
-        if (archiveManifest.kenshioVersion !== original.kenshioVersion) throw new Error('需要相同版本的基准');
+        const original = checkedBase(entries, archiveManifest.kenshioVersion, archiveManifest.build!, 'online');
         const changed = files.filter(file => original.checksums[file.name] !== archiveManifest.checksums[file.name]);
         const removed = Object.keys(original.checksums).filter(file => !archiveManifest.checksums[file]).sort();
         changed.push({ name: DELTA_INDEX, data: Buffer.from(JSON.stringify({ version: 1, base: base.sha256, removed, target: archiveManifest })) });
@@ -1270,7 +1436,14 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       }
       // 恢复插件目录会复制本机备份，文件戳变化不代表原始全量已失效。
       // 未找到仍通过的全量时，必须先复核登记的基准，不能让脱敏包将其挤走。
-      let full = originals.find(item => !item.redacted && drillState(item) === 'passed');
+      // 版本服务暂不可用时，新包仅可人工核对，不能让它挤走最后一份有构建标识的全量。
+      const current = archiveManifest.build!;
+      const passed = originals.filter(item => !item.redacted && drillState(item) === 'passed');
+      const identified = passed.find(item => hasIdentity(item.build));
+      if (maxKeep === 1 && identified && !hasIdentity(current)) {
+        return { ok: false, code: 'busy' as const, error: '构建身份未知，未替换唯一有构建标识的全量包。请先另存原件或增加保留份数。' };
+      }
+      let full: BackupEntry | undefined = passed.find(item => compareBuild(item.build, current).state === 'matched') ?? identified ?? passed[0];
       if (redact && !full) {
         full = originals.find(item => !item.redacted);
         if (full) {
@@ -1305,7 +1478,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       const target = path.join(dir, file);
       try {
         fs.writeFileSync(target, archive, { mode: 0o600, flag: 'wx', flush: true });
-        const media = rehearse(readSlot(target, entry), entry, true);
+        const { media } = rehearse(readSlot(target, entry), entry, true);
         const { mtimeMs, ctimeMs } = assertNoSymlink(target, '备份');
         entry.drill = { checkedAt: new Date().toISOString(), passed: true, mtimeMs, ctimeMs, media };
         // 有多个槽位时，先保留最近通过演练的全量包，不让脱敏或损坏的包挤走它。
@@ -1328,8 +1501,9 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         try { removeBackupFile(old.file); } catch { log.warn('备份已验证，旧槽位未能清理'); }
       }
       return { ok: true, backup: entry, backups: manifest.items };
-    } catch {
+    } catch (error) {
       if (!base) lastFailure = true;
+      if (error instanceof BackupMismatch) return { ok: false, code: 'busy' as const, error: error.message };
       log.error('备份或只读演练失败，请检查备份目录、可用空间与数据完整性。');
       return { ok: false, code: 'failed' as const, error: '备份或只读演练失败，未轮换已有备份。请检查可用空间和数据完整性。' };
     } finally {
@@ -1533,19 +1707,20 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const backupStatus = () => {
     const automatic = Boolean(autoTime());
     const attention: string[] = [];
-    let backups: Array<BackupEntry & { state: ReturnType<typeof drillState> }> = [];
+    let backups: Array<BackupEntry & { state: ReturnType<typeof drillState>; compatibility: ReturnType<typeof compareBuild> }> = [];
     try {
-      backups = loadManifest().items.map(item => ({ ...item, state: drillState(item) }));
+      const current = localBuild(ctx, readKenshioVersion(rootDir));
+      backups = loadManifest().items.map(item => ({ ...item, state: drillState(item), compatibility: compareBuild(item.build, current) }));
     } catch {
       attention.push('无法读取当前版本的备份索引。请先检查目录和索引，勿删除原件。');
     }
     const verified = backups.find(item => item.state === 'passed');
-    const full = backups.find(item => !item.redacted && item.state === 'passed');
+    const full = backups.find(item => !item.redacted && item.state === 'passed' && item.compatibility.state === 'matched');
     if (lastFailure) attention.push('上次备份未完成。请检查可用空间与数据完整性，已有备份未轮换。');
     if (backups.some(item => item.state === 'failed' || item.state === 'changed')) {
       attention.push('有备份缺失、变化或校验失败，请重新校验或另做备份。');
     }
-    if (backups.length && !full) attention.push('尚无已验证的同版未脱敏全量包，请校验已有全量包或创建一份。');
+    if (backups.length && !full) attention.push('尚无构建标识相同且通过只读演练的未脱敏全量包。请保留原安装、数据和备份。');
     if (automatic && full && Date.now() - Date.parse(full.createdAt) > 36 * 3_600_000) attention.push('最近一次验证通过的全量备份已超过 36 小时，请检查自动备份。');
     const report = verified?.drill?.media;
     const media = report && { matched: report.matched, missing: report.missing, mismatch: report.mismatch, unchecked: report.unchecked, limited: report.limited };
@@ -1555,7 +1730,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       summary: {
         automatic, attention, media,
         lastFullAt: full ? new Date(full.createdAt).toISOString() : undefined,
-        coverage: '热备包括记忆库、根 JSON 配置和插件数据，不含工作区目录、媒体原件、模型端点、登录会话和两步验证密钥。',
+        coverage: '热备不是宿主快照。包括记忆库、根 JSON 配置和插件数据，不含工作区目录、媒体原件、模型端点、登录会话和两步验证密钥。',
       },
     };
   };
@@ -1627,7 +1802,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     if (slotConflict(req.headers?.['if-match'], record)) return sendRouteError(res, 409, SLOT_CHANGED);
     if (!record) return sendRouteError(res, 404, '备份文件不存在');
     try {
-      recheckSlot(record);
+      const compatibility = recheckSlot(record);
       writeJson(manifestPath(), manifest);
       return {
         ok: true,
@@ -1636,9 +1811,11 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         bytes: record.size,
         manifestFilesCount: record.filesCount,
         matchesManifest: true,
+        compatibility,
         createdAt: record.createdAt,
       };
-    } catch {
+    } catch (error) {
+      if (error instanceof BackupMismatch) return { ok: false, file, error: error.message };
       record.drill = { checkedAt: new Date().toISOString(), passed: false };
       try { writeJson(manifestPath(), manifest); } catch { log.warn('校验结果未能保存'); }
       return { ok: false, file, error: '归档只读演练失败，请检查备份完整性及版本。' };
@@ -1670,7 +1847,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
           if (!slot) return sendRouteError(res, 404, '备份文件不存在');
           archivePath = target;
         }
-        return preCheckRestore({ dataDir, archivePath }, slot);
+        return preCheckRestore({ ctx, dataDir, archivePath }, slot);
       } catch (error) {
         return sendRouteError(res, 400, errorText(error));
       }
@@ -1695,6 +1872,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     let applied = false;
     try {
       const result = applyRestore({
+        ctx,
         dataDir,
         stagingDir,
         scope: scope as RestoreScope,
@@ -1728,7 +1906,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       ctx.webui.invalidateSessions();
       return result;
     } catch (error) {
-      return sendRouteError(res, 500, errorText(error));
+      return sendRouteError(res, error instanceof BackupMismatch ? 409 : 500, errorText(error));
     } finally {
       if (!applied) restoreApplying = false;
     }

@@ -433,6 +433,8 @@ export interface UnifiedMessageEvent {
   /** Model usage attribution supplied by the trusted scheduled producer. Grants no permissions. */
   callerId?: string;
   onProgress?: (ev: ProgressEvent) => void;
+  /** 仅面向本次网页输入的执行摘要；返回不代表外部动作已确认。 */
+  onToolSettled?(completion: ToolCompletion & { executed: boolean; actionStatus?: ToolActionResult['status'] }): void;
   /** Trusted in-process Cron continuations only, after normal turn gates. */
   onScheduledContext?(req: PipelineRequest, signal: AbortSignal): Promise<void>;
   reply(content: ReplyContent): Promise<void>;
@@ -461,6 +463,8 @@ export type ContentPart =
   | { type: 'image'; path?: string; url?: string };
 export interface ToolCall {
   id: string;
+  /** Only carried between Gemini's matching call and response; never synthesize it. */
+  geminiCallId?: string;
   name: string;
   args: unknown;
   /**
@@ -612,6 +616,7 @@ export interface ToolActionResult {
   status: 'confirmed' | 'rejected' | 'unknown';
   summary: string;
   resourceId?: string;
+  resourceCreatedAt?: number;
   nextRunAt?: number;
 }
 export interface ToolCallContext {
@@ -1409,6 +1414,8 @@ declare module './host/context.ts' {
     ingress: TurnIngress;
     /** Optional local clarification, owned by the enabled scheduling provider. */
     reminderDialog: {
+      /** Read-only owner projection; never a resend, nor proof of delivery. */
+      checkCreation?(event: UnifiedMessageEvent, id: string, createdAt: number, signal: AbortSignal): Promise<'enabled' | 'disabled' | undefined>;
       clearDraft?(event: UnifiedMessageEvent): void;
       invalidate?(notice: { platform: string; scopeKey: string; messageId: string; senderId: string; threadId?: string }): boolean;
       candidate(event: UnifiedMessageEvent, text: string, now: number): boolean;

@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { fetchPublicHttp, readResponseBytesBounded } from '../../runtime/net-guard.ts';
 import { assertSafePluginFile, SAFE_PLUGIN_ID_RE } from '../../runtime/plugin-targets.ts';
 import { INSTALL_SOURCE_FILE, MAX_ARCHIVE, readPluginArchive } from './plugin-archive.ts';
+import type { PluginImpact, serviceReview } from './plugin-impact.ts';
 import { parsePackageFiles } from './plugin-package-schema.ts';
 
 export interface PackagePreview {
@@ -23,11 +24,13 @@ export interface PackagePreview {
   update: boolean;
   enabled: boolean;
   reuseConfig?: true;
+  impact?: PluginImpact;
 }
 
 export interface PackageTarget {
   revision?: string;
   enabled: boolean;
+  current?: { version: string; permissions: string[]; services: ReturnType<typeof serviceReview> };
   /** Private CAS snapshot for an uninstalled package. Never spread into the public preview. */
   retainedConfig?: Record<string, unknown>;
 }
@@ -106,11 +109,18 @@ export class PackageReviews {
     if (targeted && targetId !== id) throw new Error('目标插件与预审包的 ID 不一致');
     const target = structuredClone(getTarget(id));
     if (targeted && !target.revision) throw new Error('目标插件未安装，请刷新列表');
+    const { current } = target;
     const token = randomBytes(24).toString('hex');
     const preview: PackagePreview = {
       id, author, description, version, permissions, token, source, files: entries.size, bytes,
       sha256: digest(archive), expiresAt: Date.now() + TTL, hasConfig: !!schema,
       update: target.revision !== undefined, enabled: target.enabled,
+      ...(current ? { impact: {
+        currentVersion: current.version,
+        addedPermissions: permissions.filter(key => !current.permissions.includes(key)),
+        removedPermissions: current.permissions.filter(key => !permissions.includes(key)),
+        ...current.services.summary,
+      } } : {}),
       ...(target.revision === undefined && target.retainedConfig !== undefined ? { reuseConfig: true } : {}),
     };
     if (this.pending.size >= 4) this.take(this.pending.keys().next().value!);

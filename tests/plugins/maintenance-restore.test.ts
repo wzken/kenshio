@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import type http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,7 +7,8 @@ import { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import zlib from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Context, type WebuiResponse } from '../../src/contracts.ts';
+import { CONTRACT_VERSION, Context, type WebuiResponse } from '../../src/contracts.ts';
+import type { UpdateBuild } from '../../src/shared/update.ts';
 import { initLedgerSchema, LEDGER_DDL, LEDGER_SCHEMA_VERSION } from '../../src/ledger/schema.ts';
 import * as lifecyclePlugin from '../../src/plugins/lifecycle.ts';
 import * as storagePlugin from '../../src/plugins/storage-sqlite/index.ts';
@@ -19,6 +21,8 @@ import { TotpStateStore } from '../../src/plugins/webui/totp-state.ts';
 import * as maintenance from '../../plugins/ext-maintenance.ts';
 
 const cleanups: Array<() => void | Promise<void>> = [];
+const fixtureBuild: UpdateBuild = { version: '2.4.0', distribution: 'archive', channel: 'stable', revision: 'a'.repeat(40),
+  ledgerSchema: LEDGER_SCHEMA_VERSION, pluginContract: CONTRACT_VERSION };
 
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -142,7 +146,12 @@ function parseTar(archive: Buffer): Map<string, Buffer> {
 
 function createBackupContext(root: string, dbBytes: Buffer) {
   const dataDir = path.join(root, 'data');
+  const build = { ...fixtureBuild };
   const ctx = {
+    get(key: string) {
+      if (key === 'updates') return { status: () => ({ current: build }) };
+      if (key === 'lifecycle') return ctx.lifecycle;
+    },
     effect(fn: () => () => void) {
       const dispose = fn();
       return () => dispose();
@@ -198,7 +207,7 @@ function createBackupContext(root: string, dbBytes: Buffer) {
     lifecycle: { safeMode: false, restartBot: vi.fn() },
     pluginManager: { list: () => [] },
   };
-  return { ctx: ctx as unknown as Context, dataDir };
+  return { ctx: ctx as unknown as Context, dataDir, build };
 }
 
 async function startWebui(root: string, authDisabled: boolean, mountMaintenance = false): Promise<string> {
@@ -226,6 +235,7 @@ async function startWebui(root: string, authDisabled: boolean, mountMaintenance 
     },
   });
   if (mountMaintenance) {
+    ctx.provide('updates', { status: () => ({ current: fixtureBuild }) });
     vi.spyOn(ctx.lifecycle, 'restartBot').mockImplementation(() => new Promise<never>(() => {}));
     await ctx.plugin(storagePlugin, { dataDir, dbPath: path.join(dataDir, 'memory.db') });
     initLedgerSchema(ctx.storage.db);
@@ -257,6 +267,20 @@ describe('P5.3 maintenance signed atomic restore', () => {
     expect(fs.readFileSync(live).equals(original)).toBe(true);
   });
 
+  it('allows offline v1 review with manual status but refuses a downgrade on either online restore step', () => {
+    const root = tempRoot('kenshio-legacy-');
+    const bytes = sqliteBytes(root, 'legacy');
+    const { ctx, dataDir } = createBackupContext(root, bytes);
+    const archivePath = writeArchive(root, signedArchive([{ name: 'memory.db', data: bytes }]));
+    expect(() => maintenance.preCheckRestore({ ctx, dataDir, archivePath })).toThrow(/人工/);
+    const stage = maintenance.preCheckRestore({ dataDir, archivePath });
+    expect(stage.compatibility.state).toBe('manual');
+    const closeDatabase = vi.fn();
+    expect(() => maintenance.applyRestore({ ctx, dataDir, scope: 'memory', stagingDir: stage.stagingDir, closeDatabase })).toThrow(/人工/);
+    expect(closeDatabase).not.toHaveBeenCalled();
+    expect(maintenance.applyRestore({ dataDir, scope: 'memory', stagingDir: stage.stagingDir }).compatibility.state).toBe('manual');
+  });
+
   it('exports a file delta without rotating its base; requires an exact pair and verifies the reconstructed inventory', async () => {
     const root = tempRoot('kenshio-delta-');
     const { ctx, dataDir } = createBackupContext(root, sqliteBytes(root, 'snapshot'));
@@ -279,7 +303,7 @@ describe('P5.3 maintenance signed atomic restore', () => {
     await backup({ body: { baseSha256: base.sha256 } }, { end(chunk) { delta = Buffer.from(chunk!); } });
     expect(fs.readFileSync(basePath)).toEqual(original);
     expect([...parseTar(delta).keys()].sort()).toEqual(['bot-instances.json', 'incremental-index', 'new.json']);
-    const check = (archive: Buffer) => maintenance.preCheckRestore({ dataDir, archivePath: writeArchive(root, archive) });
+    const check = (archive: Buffer) => maintenance.preCheckRestore({ ctx, dataDir, archivePath: writeArchive(root, archive) });
     expect(() => check(delta)).toThrow(/增量/);
     const pair = (first: Buffer, second: Buffer) => {
       const length = Buffer.alloc(4);
@@ -287,6 +311,23 @@ describe('P5.3 maintenance signed atomic restore', () => {
       return Buffer.concat([Buffer.from('KSH-PAIR-1:'), length, first, second]);
     };
     expect(() => check(pair(delta, signedArchive([{ name: 'memory.db', data: sqliteBytes(root, 'different') }])))).toThrow(/不匹配/);
+    const rewrite = (archive: Buffer, name: string, replace: Record<string, unknown>) => {
+      const entries = parseTar(archive);
+      const json = JSON.parse(entries.get(name)!.toString());
+      entries.set(name, Buffer.from(JSON.stringify({ ...json, ...replace })));
+      return maintenance.createTarGz([...entries].map(([name, data]) => ({ name, data })));
+    };
+    const target = JSON.parse(parseTar(delta).get('incremental-index')!.toString()).target;
+    const other = { ...target.build, revision: 'b'.repeat(40) };
+    const changedBase = rewrite(original, 'manifest.json', { build: other });
+    const rebound = rewrite(delta, 'incremental-index', { base: createHash('sha256').update(changedBase).digest('hex') });
+    expect(() => check(pair(changedBase, rebound))).toThrow(/提交不同/);
+    expect(() => check(pair(original, rewrite(delta, 'incremental-index', { target: { ...target, build: other } })))).toThrow(/提交不同/);
+    expect(() => check(rewrite(original, 'manifest.json', { build: { ...target.build, pluginContract: CONTRACT_VERSION + 1 } }))).toThrow(/SDK/);
+    expect(() => check(rewrite(original, 'manifest.json', { build: { ...target.build, ledgerSchema: LEDGER_SCHEMA_VERSION - 1 } }))).toThrow(/账本格式/);
+    expect(() => check(rewrite(original, 'manifest.json', { build: { ...target.build, revision: 'short' } }))).toThrow(/构建标识/);
+    expect(() => check(rewrite(original, 'manifest.json', { build: { ...target.build, distribution: 'unknown' } }))).toThrow(/人工/);
+    expect(() => check(rewrite(original, 'manifest.json', { coverage: { ...target.coverage, rootJson: 999 } }))).toThrow(/覆盖范围/);
     const broken = parseTar(delta);
     broken.delete('new.json');
     expect(() => check(pair(original, maintenance.createTarGz([...broken].map(([name, data]) => ({ name, data })))))).toThrow(/清单声明/);
@@ -302,7 +343,7 @@ describe('P5.3 maintenance signed atomic restore', () => {
     expect(fs.readFileSync(basePath)).toEqual(original);
     expect(parseTar(redactedBytes).get('bot-instances.json')!.toString()).not.toContain('third');
     const redacted = check(redactedBytes);
-    expect(() => maintenance.applyRestore({ dataDir, stagingDir: redacted.stagingDir, scope: 'all' })).toThrow(/脱敏/);
+    expect(() => maintenance.applyRestore({ ctx, dataDir, stagingDir: redacted.stagingDir, scope: 'all' })).toThrow(/脱敏/);
     expect(fs.readFileSync(bots, 'utf8')).toContain('third');
   });
 
@@ -381,7 +422,9 @@ describe('P5.3 maintenance signed atomic restore', () => {
     const entries = parseTar(archivePath.endsWith('.tar.gz') ? fs.readFileSync(archivePath) : Buffer.alloc(0));
     expect(entries.has('manifest.json')).toBe(true);
     const manifest = JSON.parse(entries.get('manifest.json')!.toString('utf8')) as maintenance.BackupArchiveManifest;
-    expect(manifest).toMatchObject({ formatVersion: 1, kenshioVersion: '2.4.0', redacted: false });
+    expect(manifest).toMatchObject({ formatVersion: 2, kenshioVersion: '2.4.0', redacted: false,
+      build: { revision: fixtureBuild.revision, pluginContract: CONTRACT_VERSION, ledgerSchema: LEDGER_SCHEMA_VERSION },
+      coverage: { memory: true, rootJson: 1, pluginFiles: 1, unversionedPluginFiles: 1 } });
     expect(Object.keys(manifest.checksums)).toContain('memory.db');
     expect(Object.keys(manifest.checksums)).toContain('system.json');
     expect(Object.keys(manifest.checksums)).toContain(
@@ -391,6 +434,7 @@ describe('P5.3 maintenance signed atomic restore', () => {
     expect(backup.backup.filesCount).toBe(entries.size);
 
     const precheck = maintenance.preCheckRestore({
+      ctx,
       dataDir,
       archivePath,
     });
@@ -729,13 +773,18 @@ describe('P5.3 maintenance signed atomic restore', () => {
     const sessionFile = path.join(dataDir, 'webui-sessions.json');
     expect(fs.existsSync(sessionFile)).toBe(true);
 
-    const archive = signedArchive([
+    const files = [
       { name: 'memory.db', data: sqliteBytes(root, 'backup-db') },
       { name: 'plugin-data/example/data.json', data: Buffer.from('{}') },
-    ]);
-    const { stagingDir } = maintenance.preCheckRestore({
-      dataDir, archivePath: writeArchive(root, archive),
+    ];
+    const { ctx } = createBackupContext(root, files[0]!.data);
+    const manifest = maintenance.createBackupArchiveManifest(files, fixtureBuild.version, undefined, ctx);
+    const archive = maintenance.createTarGz([...files, { name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest)) }]);
+    const checked = await fetch(`${base}/api/ext/ext-maintenance/restore/precheck`, {
+      method: 'POST', headers: { ...headers, 'Content-Type': 'application/octet-stream' }, body: new Uint8Array(archive),
     });
+    expect(checked.status).toBe(200);
+    const { stagingDir } = await checked.json() as { stagingDir: string };
     const rejected = await fetch(`${base}/api/maintenance/restore/apply`, {
       method: 'POST', headers, body: JSON.stringify({ stagingDir }),
     });

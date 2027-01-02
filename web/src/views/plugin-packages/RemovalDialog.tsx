@@ -5,6 +5,7 @@ import { backendErrorCopy } from '../models/format';
 import type { PluginsViewProps } from '../PluginsView';
 import { confirmRemoval, previewRemoval, type RemovalOptions, type RemovalPreview } from './installation';
 import { moduleLabel, removalAction, type PluginModule } from './packages';
+import { ImpactSummary } from './ImpactSummary';
 
 type Props = Pick<PluginsViewProps, 'showToast' | 'onRemoved'> & {
   target: PluginModule;
@@ -29,7 +30,10 @@ export function RemovalDialog({ target, onClose, onRefresh, onRemoved, showToast
     setPlan(undefined);
     setOptions(keepAll);
     setError('');
-    void previewRemoval(target).then(result => { if (!stale) setPlan(result); })
+    void previewRemoval(target).then(result => {
+      if (!result.impact) throw new Error('缺少服务影响，请核对服务端版本后重新检查');
+      if (!stale) setPlan(result);
+    })
       .catch(cause => { if (!stale) setError(backendErrorCopy('无法检查清理范围', '请刷新插件列表后重试', cause)); });
     return () => { stale = true; };
   }, [target, revision]);
@@ -90,6 +94,7 @@ export function RemovalDialog({ target, onClose, onRefresh, onRemoved, showToast
             <p>{plan.enabled ? '将先停用插件。' : '插件已停用。'}{uninstall
               ? <>将删除整个代码目录 <code className="break-all">plugins/{target.id}/</code>，包括放在其中的文件。默认保留目录外的配置、数据和快照。</>
               : '源码随项目保留，不会删除。请至少选择一项要清理的内容。'}</p>
+            {plan.impact && <ImpactSummary impact={plan.impact} action={plan.action} />}
             <div className="divide-y divide-[var(--coss-border)] border-y border-[var(--coss-border)]">
               {choice('deleteConfig', uninstall ? '同时删除插件配置' : '重置插件配置', '移除此插件已保存的设置和密钥，不影响其他插件。')}
               {choice('deleteData', uninstall ? '同时删除插件持久化数据' : '清理插件持久化数据', plan.canClearData

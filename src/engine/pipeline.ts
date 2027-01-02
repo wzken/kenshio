@@ -6,6 +6,7 @@ import {
   type PipelineService,
   type PluginConfigSchema,
   type ReplyContent,
+  type ToolCompletion,
   type ToolInfo,
   type ToolPolicy,
   type ToolSpec,
@@ -30,6 +31,7 @@ import { bindSlashArgs, ToolDeniedError, ToolRegistry } from './tool-registry.ts
 import { runToolGuard, runToolPostHooks, runToolPreHooks } from './tool-interception.ts';
 import { installControlTools, trackTurns, TurnControl } from './pipeline-control.ts';
 import { createUpdateDialog, updateRequest } from './update-dialog.ts';
+import { reserveReminderCheck } from './reminder-check.ts';
 import { evaluateSafetyGate } from './nodes/safety-gate.ts';
 import { createDeadline, raceWithSignal } from './timeout.ts';
 import { matchCommandPrefix, normalizeWakePrefixes, stripLeadingBotMention } from './wake-prefix.ts';
@@ -429,7 +431,9 @@ class PipelineServiceImpl extends Service implements PipelineService {
       runToolPreHooks(this.ownerCtx, this.config.hookTimeoutMs, entry, args, event, signal),
     post: (entry, args, result, event, signal) =>
       runToolPostHooks(this.ownerCtx, this.config.hookTimeoutMs, entry, args, result, event, signal),
-    settled: (completion) => this.ownerCtx.emit('tools/settled', Object.freeze(completion)),
+    scopedResult: (completion, facts, event) => this.reportTool(completion, facts, event),
+    beforeWrite: (entry, event, intentId) => reserveReminderCheck(this.ownerCtx, entry, event, intentId),
+    settled: completion => this.ownerCtx.emit('tools/settled', completion),
   });
   /** 在途回合（/stop 归属校验）。 */
   private readonly turns = new TurnControl();
@@ -520,7 +524,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
     const view = this.registry.findByName(toolName);
     if (!view) throw new Error(`Tool "${toolName}" is not registered or disabled`);
     const deny = (reason: string): never => {
-      this.emitToolDenial(view.entry.exposedName);
+      this.emitToolDenial(view.entry.exposedName, event);
       throw new ToolDeniedError(view.entry.exposedName, reason);
     };
     if (!view.enabled) deny(`Tool "${toolName}" is not registered or disabled`);
@@ -549,11 +553,18 @@ class PipelineServiceImpl extends Service implements PipelineService {
     return this.registry.executeView(view, args, event, signal);
   }
 
-  private emitToolDenial(toolName: string): void {
-    try {
-      this.ownerCtx.emit('tools/settled', Object.freeze({ toolName, outcome: 'denied', durationMs: 0, finishedAt: Date.now() }));
-    } catch (error) {
-      console.error('[pipeline] completion listener failed:', error);
+  private emitToolDenial(toolName: string, event?: UnifiedMessageEvent): void {
+    const completion = Object.freeze({ toolName, outcome: 'denied' as const, durationMs: 0, finishedAt: Date.now() });
+    this.reportTool(completion, { executed: false }, event);
+    try { this.ownerCtx.emit('tools/settled', completion); }
+    catch (error) { console.error('[pipeline] completion listener failed:', error); }
+  }
+
+  private reportTool(completion: ToolCompletion, facts: { executed: boolean; actionStatus?: 'confirmed' | 'rejected' | 'unknown' }, event?: UnifiedMessageEvent) {
+    // Never put the event, arguments or business status on the global statistics bus.
+    if (this.config.showToolUseStatus && event?.platform === 'webchat' && event.humanInput === true) {
+      try { event.onToolSettled?.(Object.freeze({ ...completion, ...facts })); }
+      catch { /* Observation cannot change a tool's outcome or cause a second execution. */ }
     }
   }
 
@@ -585,7 +596,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
     signal?.throwIfAborted();
     if ((view.entry.spec.slashOnly && event.synthetic === true && event.humanInput !== true)
       || (view.adminOnly && !this.isAdmin(event))) {
-      this.emitToolDenial(view.entry.exposedName);
+      this.emitToolDenial(view.entry.exposedName, event);
       if (this.config.noPermissionReply) {
         try { await event.reply('这个指令要管理员才能用，你可以在群里找管理员帮忙。'); } catch { /* 回复失败不影响判定 */ }
       }
@@ -720,7 +731,7 @@ class PipelineServiceImpl extends Service implements PipelineService {
       : undefined;
     const allowedBySession = !allowedTools || allowedTools.has(view.entry.exposedName);
     if (halted || decision.abort || !allowedBySession) {
-      this.emitToolDenial(view.entry.exposedName);
+      this.emitToolDenial(view.entry.exposedName, event);
       try {
         await event.reply('拒绝执行：这个指令已在当前会话策略中禁用。');
       } catch {

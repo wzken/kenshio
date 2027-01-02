@@ -1,6 +1,24 @@
 import { api } from '../../lib/utils.ts';
 import { removalAction, type PluginModule } from './packages.ts';
 
+export interface PluginImpact {
+  currentVersion?: string;
+  addedPermissions: string[];
+  removedPermissions: string[];
+  provides: string[];
+  requires: string[];
+  consumers: { name: string; services: string[]; loading: boolean }[];
+}
+
+function validImpact(value: PluginImpact, needsVersion: boolean) {
+  const text = (item: unknown) => typeof item === 'string' && Boolean(item.trim());
+  const names = (items: unknown) => Array.isArray(items) && items.every(text);
+  return value && (needsVersion ? text(value.currentVersion) : value.currentVersion === undefined)
+    && [value.addedPermissions, value.removedPermissions, value.provides, value.requires].every(names)
+    && Array.isArray(value.consumers) && value.consumers.every(user => user && text(user.name)
+      && names(user.services) && user.services.length > 0 && typeof user.loading === 'boolean');
+}
+
 export interface PackagePreview {
   token: string;
   sha256: string;
@@ -17,6 +35,7 @@ export interface PackagePreview {
   hasConfig: boolean;
   expiresAt: number;
   reuseConfig?: boolean;
+  impact?: PluginImpact;
 }
 
 export type PackageOperation = 'reinstall' | 'change-source';
@@ -70,6 +89,7 @@ export async function inspectPackage(input: PackageSource, updateId?: string, op
     || !Array.isArray(preview.permissions) || !preview.permissions.every((permission) => typeof permission === 'string' && permission.trim())
     || ![preview.update, preview.enabled, preview.hasConfig].every((flag) => typeof flag === 'boolean') || (!preview.update && preview.enabled)
     || (preview.reuseConfig !== undefined && typeof preview.reuseConfig !== 'boolean') || (preview.reuseConfig && preview.update)
+    || (preview.impact !== undefined && (!preview.update || !validImpact(preview.impact, true)))
     || ![preview.files, preview.bytes, preview.expiresAt].every((count) => Number.isSafeInteger(count) && count > 0)
     || preview.expiresAt <= Date.now()) {
     throw new Error('预审结果不完整、来源不符或已过期');
@@ -96,6 +116,7 @@ export type RemovalOptions = { deleteConfig: boolean; deleteData: boolean; delet
 export type RemovalPreview = {
   id: string; action: 'uninstall' | 'reset'; token: string; expiresAt: number;
   enabled: boolean; canClearData: boolean; dataPaths: string[];
+  impact?: PluginImpact;
 };
 
 export async function previewRemoval(target: PluginModule) {
@@ -105,6 +126,7 @@ export async function previewRemoval(target: PluginModule) {
   if (!plan || plan.id !== target.id || plan.action !== action || plan.enabled !== target.enabled
     || typeof plan.token !== 'string' || !plan.token.trim() || !Number.isSafeInteger(plan.expiresAt) || plan.expiresAt <= Date.now()
     || typeof plan.canClearData !== 'boolean' || (plan.canClearData && !target.lifecycle?.canClearData)
+    || (plan.impact !== undefined && !validImpact(plan.impact, action === 'uninstall'))
     || !Array.isArray(plan.dataPaths) || !plan.dataPaths.every(item => typeof item === 'string' && item.trim())) {
     throw new Error('插件或清理范围已变化，请刷新列表后重试');
   }

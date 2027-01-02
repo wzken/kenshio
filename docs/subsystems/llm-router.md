@@ -10,6 +10,8 @@
 
 ## 状态与契约
 
+- [工具协议](../changes/p17-protocols.md)：OpenAI 兼容流区分重复、累计与分片，不能确认索引或 ID 归属时拒绝工具批次。Gemini 保留原始调用 ID 的来源并只在匹配响应中发送；MCP 空内容块可回退到结构化结果。实际模型尝试按[历史路由](../changes/p23-evidence.md)记录，不把当前配置当作历史事实。
+
 - [任务路由](../changes/route-pickers.md)按角色提交 `PATCH /api/models/roles`，写队列内比较整条原值，冲突返回 409。可仅配备用，此时它是首选。角色主、备须不同，已禁用来源和模型不可选。ASR 在发出音频前跳过已禁用候选；非视觉聊天的自动图片描述按视觉候选回退，但明确指定图片描述模型时不转给其他提供商。已输出增量或调用取消后不切换模型。
 
 - [提供商工作台](../changes/providers-flow.md)批量加入时每项以 `POST /api/models/providers` 的 `createOnly: true` 防覆盖，已存在返回 409。`PATCH /api/models/roles/chat` 接收 `primary` 与 `expectedPrimary`（未设为 `null`），写入队列内重读，旧值不符返回 409。仅允许生效、非孤立的聊天模型；保留其他任务、聊天参数和向量档位，聊天备用模型与新主模型重复时移除该备用项。

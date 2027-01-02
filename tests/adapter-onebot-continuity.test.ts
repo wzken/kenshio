@@ -118,6 +118,52 @@ function useProbeTimers() {
   onTestFinished(() => { vi.useRealTimers(); });
 }
 
+const heartbeat = (online: boolean) => ({ post_type: 'meta_event', meta_event_type: 'heartbeat', status: { online } });
+
+it.each(['invalid', 'rejected', 'timeout'])('checks a known login on the first online edge only, then backs off after %s', async failure => {
+  useProbeTimers();
+  const { ctx, connect, platform, submit } = await setup();
+  const { socket, frame, actions, answer } = await connect();
+  const logins = () => actions.filter(a => a.action === 'get_login_info');
+  const gate = ctx.bail('platform/delivery-gate', 'onebot-work')!;
+  await answer('get_login_info', { user_id: 900 });
+  const ready = vi.fn();
+  ctx.on('platform/delivery-ready', ready);
+  await frame(heartbeat(false));
+  await vi.advanceTimersByTimeAsync(9000);
+  for (let i = 0; i < 9; i++) socket.send(JSON.stringify(heartbeat(true)));
+  await frame(heartbeat(true));
+  expect(logins()).toHaveLength(2);
+  expect(gate.ready).toBe(false);
+  await vi.advanceTimersByTimeAsync(1000); // The cancelled offline timer would fire here.
+  if (failure === 'timeout') {
+    await vi.advanceTimersByTimeAsync(4000);
+    await answer('get_login_info', { user_id: 901 });
+  } else if (failure === 'rejected') {
+    await frame({ status: 'failed', retcode: 1404, echo: logins()[1]!.echo });
+  } else {
+    await answer('get_login_info', { user_id: ' ' });
+  }
+  await frame(heartbeat(true));
+  await frame({ post_type: 'message', message_type: 'private', user_id: 7, message_id: 9, message: '未核实' });
+  expect(submit).not.toHaveBeenCalled();
+  await expect(platform.callRawAction('onebot-work', 'send_group_msg', { group_id: 42 })).rejects.toThrow('not ready');
+  await vi.advanceTimersByTimeAsync(9999);
+  await frame(heartbeat(true));
+  expect(ready).not.toHaveBeenCalled();
+  expect(logins()).toHaveLength(2);
+  await vi.advanceTimersByTimeAsync(1);
+  await frame(heartbeat(true));
+  expect(logins()).toHaveLength(3);
+  await answer('get_login_info', { user_id: 900 });
+  await vi.advanceTimersByTimeAsync(10_000);
+  await frame(heartbeat(true));
+  expect(gate.ready).toBe(true);
+  expect(ready).toHaveBeenCalledOnce();
+  expect(logins()).toHaveLength(3);
+  expect(actions.some(a => a.action === 'get_status')).toBe(false);
+});
+
 it.each([900, 901])('requires fresh identity after going offline on the same socket, user_id=%s', async userId => {
   useProbeTimers();
   const { ctx, connect, submit } = await setup();
@@ -133,6 +179,7 @@ it.each([900, 901])('requires fresh identity after going offline on the same soc
   expect(gate.ready).toBe(false);
   await vi.waitFor(() => expect(actions.filter(a => a.action === 'get_login_info')).toHaveLength(2));
   await frame({ post_type: 'meta_event', meta_event_type: 'heartbeat', status: { online: true } });
+  expect(actions.filter(a => a.action === 'get_login_info')).toHaveLength(2);
   expect(gate.ready).toBe(false);
   expect(signal.aborted).toBe(false);
   if (userId === 901) {
@@ -169,6 +216,55 @@ async function reconnectOffline() {
   env.ctx.on('platform/delivery-ready', ready);
   return { ...env, signal, next, probes, recover, gate, ready };
 }
+
+it('supersedes a pending status query and ignores stale status and login echoes across offline edges', async () => {
+  const { next, gate, ready, signal, probes } = await reconnectOffline();
+  await vi.advanceTimersByTimeAsync(10_000);
+  await next.frame({ post_type: 'meta_event', meta_event_type: 'lifecycle', sub_type: 'enable' });
+  expect(probes('get_status')).toHaveLength(2);
+  expect(probes('get_login_info')).toHaveLength(2);
+  const oldEcho = probes('get_login_info')[1]!.echo;
+  await next.answer('get_status', { online: false });
+  await next.frame(heartbeat(true));
+  expect(probes('get_login_info')).toHaveLength(2);
+  next.socket.send(JSON.stringify(heartbeat(false)));
+  await next.frame({ post_type: 'notice', notice_type: 'bot_status', user_id: 900, online: true });
+  expect(probes('get_login_info')).toHaveLength(3);
+  await next.frame({ status: 'ok', retcode: 0, echo: oldEcho, data: { user_id: 901 } });
+  await next.frame(heartbeat(true));
+  expect(signal.aborted).toBe(false);
+  expect(gate.ready).toBe(false);
+  expect(ready).not.toHaveBeenCalled();
+  await next.answer('get_login_info', { user_id: 900 });
+  expect(ready).toHaveBeenCalledOnce();
+  expect(ready).toHaveReturnedWith('900');
+  expect(probes('get_login_info')).toHaveLength(3);
+});
+
+it('keeps the replacement probe and its retry deadline when the old socket settles', async () => {
+  const { connect, next, gate, ready, signal, probes } = await reconnectOffline();
+  await next.frame(heartbeat(true));
+  const oldEcho = probes('get_login_info')[1]!.echo;
+  const replacement = await connect();
+  const count = (action: string) => replacement.actions.filter(a => a.action === action).length;
+  await replacement.frame({ status: 'ok', retcode: 0, echo: oldEcho, data: { user_id: 901 } });
+  await replacement.frame(heartbeat(true));
+  expect(count('get_login_info')).toBe(1);
+  await vi.advanceTimersByTimeAsync(3000);
+  await replacement.answer('get_login_info', {});
+  await vi.waitFor(() => expect(count('get_status')).toBe(1));
+  await replacement.answer('get_status', { online: false });
+  await vi.advanceTimersByTimeAsync(9999);
+  await replacement.frame({ post_type: 'meta_event', meta_event_type: 'lifecycle', sub_type: 'connect' });
+  expect(count('get_status')).toBe(1);
+  expect(gate.ready).toBe(false);
+  expect(signal.aborted).toBe(false);
+  expect(ready).not.toHaveBeenCalled();
+  await replacement.frame(heartbeat(true));
+  expect(count('get_login_info')).toBe(2);
+  await replacement.answer('get_login_info', { user_id: 900 });
+  expect(ready).toHaveReturnedWith('900');
+});
 
 it.each([900, 901])('verifies the recovered login before resuming a turn or waking a job, user_id=%s', async userId => {
   const { ctx, effects, next, gate, ready, recover, signal, probes } = await reconnectOffline();

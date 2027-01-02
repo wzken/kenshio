@@ -1,6 +1,7 @@
 import type { Context, ReplyContent, ToolDecision, ToolExecution, UnifiedMessageEvent } from '../contracts.ts';
 import { HookTimeoutError } from './reply-format.ts';
 import type { RegisteredToolEntry } from './tool-registry.ts';
+import { isReceiptRead } from './action-receipts.ts';
 
 /**
  * 工具拦截链的事件桥。`tools/guard` 通过宿主 bail 收集首个同步拒绝，
@@ -147,6 +148,6 @@ export async function runToolPostHooks(
     );
     if (decision === undefined || decision?.kind === 'accept') continue;
     if (decision?.kind === 'block' && typeof decision.feedback === 'string') return { block: decision.feedback };
-    if (entry.spec.action) throw new Error('tools/post-execute 返回无效决策');
+    if (entry.spec.action || isReceiptRead(entry, event)) throw new Error('tools/post-execute 返回无效决策');
   }
 }

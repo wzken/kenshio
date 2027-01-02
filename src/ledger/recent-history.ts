@@ -11,12 +11,19 @@ const MAX_OBSERVE = 10;
 const WINDOW_EVICT_RATIO = 0.3;
 
 interface AtomWindowRow {
+  id: string;
   seq: number;
+  visibility: string;
+  adapter_id: string | null;
   content: string;
   author_id: string | null;
   author_name: string | null;
   enriched_text: string | null;
   source: string | null;
+  threadId: string | null;
+  origin: string | null;
+  impulseId: string | null;
+  sourceImpulseIds: string | null;
 }
 
 interface WindowRow extends AtomWindowRow {
@@ -24,11 +31,7 @@ interface WindowRow extends AtomWindowRow {
 }
 
 interface FocusRow {
-  id: string;
   messageId: string | null;
-  threadId: string | null;
-  origin: string | null;
-  impulseId: string | null;
   platformMessageId: string | null;
   socialTarget: string | null;
 }
@@ -56,6 +59,84 @@ function focusedRows(rows: (WindowRow & FocusRow)[], focus: NonNullable<WorkingM
       : source.socialTarget !== 'bot' && source.socialTarget !== 'open') return false;
     return (!related.size && !focus.replyTo) || mentioned(source.messageId) || (reply && mentioned(row.platformMessageId));
   });
+}
+
+interface Charge { row: WindowRow; chars: number; active: number; count: number }
+
+/** Only earlier, independently visible inputs can be parents. The primary
+ * stays mandatory even when the merge/steer list does not repeat it. */
+function replyCharge(row: WindowRow, sources: ReadonlyMap<string, Charge>): Charge | undefined {
+  const primary = row.impulseId && sources.get(row.impulseId);
+  if (!primary || row.author_id !== null || primary.row.visibility !== row.visibility
+    || (row.adapter_id && primary.row.adapter_id && primary.row.adapter_id !== row.adapter_id)) return;
+  if (row.sourceImpulseIds === null) return primary;
+  // SQLite -> preserves the JSON type, including explicit null and strings
+  // containing serialized arrays; neither is a missing optional field.
+  const ids: unknown = JSON.parse(row.sourceImpulseIds);
+  if (!Array.isArray(ids) || !ids.length) return;
+  let earliest = primary;
+  for (const id of ids) {
+    const source = typeof id === 'string' && id && sources.get(id);
+    if (!source || source.row.threadId !== primary.row.threadId || source.row.visibility !== row.visibility
+      || source.row.adapter_id !== primary.row.adapter_id) return;
+    if (source.row.seq < earliest.row.seq) earliest = source;
+  }
+  return earliest;
+}
+
+/** Each reply is evicted with its earliest required input. Charge that input
+ * for the reply, but keep the lines in their original (possibly interleaved) order. */
+function budgetWindow(rows: WindowRow[], header: string, budget: number, activeLimit: number) {
+  const sources = new Map<string, Charge>();
+  const charges: Charge[] = [];
+  const lines: { text: string; charge: Charge; observed: boolean }[] = [];
+  let chars = header.length;
+  let active = 0;
+  for (const row of rows) {
+    const assistant = row.source === 'reply.send';
+    let charge: Charge | undefined;
+    // Old unlinked rows keep their existing non-focused semantics. A broken
+    // link is not an unlinked row; never substitute a nearby message for it.
+    if (assistant && (row.impulseId !== null || row.sourceImpulseIds !== null)) {
+      charge = replyCharge(row, sources);
+      if (!charge) continue;
+    } else {
+      charge = { row, chars: 0, active: 0, count: 0 };
+      charges.push(charge);
+      if (row.origin === 'inbound' && row.author_id && row.source === null) sources.set(row.id, charge);
+    }
+    const author = assistant ? '助手' : row.author_name ?? row.author_id ?? '群友';
+    const enriched = row.enriched_text ? `\n  富化：${row.enriched_text}` : '';
+    const text = `[${row.seq}] ${author}: ${row.content}${enriched}`;
+    lines.push({ text, charge, observed: row.observed });
+    charge.count++;
+    charge.chars += text.length + 1;
+    chars += text.length + 1;
+    if (!row.observed) { charge.active++; active++; }
+  }
+
+  // Evict about 30% on overflow, counting dependent replies in the batch.
+  // Keep at least the latest independent line, clipping only that line if needed.
+  const over = () => chars > budget || active > activeLimit;
+  let floor: number | undefined;
+  if (over()) {
+    let batch = Math.ceil(lines.length * WINDOW_EVICT_RATIO);
+    for (let i = 0; i < charges.length - 1 && (batch > 0 || over()); i++) {
+      const charge = charges[i]!;
+      floor = charge.row.seq;
+      batch -= charge.count;
+      chars -= charge.chars;
+      active -= charge.active;
+    }
+  }
+  const kept = lines.filter(line => floor === undefined || line.charge.row.seq > floor);
+  if (over()) {
+    const last = kept[0]!;
+    const text = budget > header.length + 1 ? `${header}\n${last.text}`.slice(0, budget) : header;
+    const count = Number(text !== header);
+    return { floor, text, activeCount: last.observed ? 0 : count, observeCount: last.observed ? count : 0 };
+  }
+  return { floor, text: [header, ...kept.map(line => line.text)].join('\n'), activeCount: active, observeCount: kept.length - active };
 }
 
 function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
@@ -97,10 +178,9 @@ export function createRecentHistoryService(
     const floor = cachedFloor !== undefined && cachedFloor < currentSeq ? cachedFloor : undefined;
     const floorSql = input.boundary ? ' AND a.seq > ? AND a.seq NOT IN (SELECT value FROM json_each(?))'
       : floor === undefined ? '' : ' AND a.seq > ?';
-    const focusColumns = focus ? `a.id, a.message_id AS messageId,
+    const focusColumns = focus ? `a.message_id AS messageId,
         json_extract(a.meta, '$.socialTarget') AS socialTarget,
-        json_extract(a.meta, '$.threadId') AS threadId, json_extract(a.meta, '$.origin') AS origin,
-        json_extract(a.meta, '$.impulseId') AS impulseId, json_extract(a.meta, '$.platformMessageId') AS platformMessageId,` : '';
+        json_extract(a.meta, '$.platformMessageId') AS platformMessageId,` : '';
     // Filter native threads before LIMIT. Otherwise unrelated traffic can
     // crowd every useful message out of this conversation's candidate set.
     const topicSql = focus ? ` AND CASE WHEN json_valid(a.meta) THEN
@@ -109,8 +189,12 @@ export function createRecentHistoryService(
           AND parent.scope_key=a.scope_key AND parent.visibility=a.visibility AND parent.persona_id IS a.persona_id
           AND CASE WHEN json_valid(parent.meta) THEN json_extract(parent.meta,'$.threadId') IS ? ELSE 0 END)
       ELSE json_extract(a.meta,'$.threadId') IS ? END ELSE 0 END` : '';
-    const baseSql = `SELECT ${focusColumns} a.seq, a.content, a.author_id, a.author_name, a.enriched_text,
-        CASE WHEN json_valid(a.meta) THEN json_extract(a.meta, '$.source') END AS source
+    const baseSql = `SELECT ${focusColumns} a.id, a.seq, a.visibility, a.adapter_id, a.content, a.author_id, a.author_name, a.enriched_text,
+        json_extract(a.meta, '$.source') AS source, json_extract(a.meta, '$.origin') AS origin,
+        json_extract(a.meta, '$.threadId') AS threadId,
+        CASE WHEN json_type(a.meta,'$.impulseId')='text' THEN json_extract(a.meta,'$.impulseId')
+          WHEN json_type(a.meta,'$.impulseId') IS NOT NULL THEN '' END AS impulseId,
+        a.meta -> '$.sourceImpulseIds' AS sourceImpulseIds
       FROM atoms a
        WHERE a.seq < ? AND a.scope_key = ? AND a.kind = 'utterance'
         AND CASE WHEN json_valid(a.meta) THEN json_type(a.meta,'$.personalEvidence') IS NULL
@@ -141,60 +225,15 @@ export function createRecentHistoryService(
       ...observedRows.map((row) => ({ ...row, observed: true })),
     ].filter(row => !consent.restricted(`${row.content}\n${row.enriched_text ?? ''}`)).sort((a, b) => a.seq - b.seq);
     if (focus) rows = focusedRows(rows as (WindowRow & FocusRow)[], focus);
-    const linesOf = (inputRows: readonly WindowRow[]): string[] => inputRows.map((row) => {
-      const author = row.source === 'reply.send' ? '助手' : row.author_name ?? row.author_id ?? '群友';
-      const enriched = row.enriched_text ? `\n  富化：${row.enriched_text}` : '';
-      return `[${row.seq}] ${author}: ${row.content}${enriched}`;
-    });
-
-    const allLines = linesOf(rows);
-    // 预计算后缀字符数与活跃条数，消除 O(N^2) 重复格式化与切片。
-    const suffixChars = new Int32Array(rows.length + 1);
-    const suffixActive = new Int32Array(rows.length + 1);
-    for (let i = rows.length - 1; i >= 0; i -= 1) {
-      suffixChars[i] = suffixChars[i + 1]! + allLines[i]!.length + 1;
-      suffixActive[i] = suffixActive[i + 1]! + (rows[i]!.observed ? 0 : 1);
-    }
-    const fitsFrom = (start: number): boolean => {
-      if (header.length + suffixChars[start]! > budget) return false;
-      return suffixActive[start]! <= activeLimit;
-    };
-
-    // 触顶才批量推进 floor（约 30%），其余轮次顶部字节保持不变。
-    let startIndex = 0;
-    if (!fitsFrom(0) && rows.length > 1) {
-      let evictCount = Math.max(1, Math.ceil(rows.length * WINDOW_EVICT_RATIO));
-      while (evictCount < rows.length && !fitsFrom(evictCount)) evictCount += 1;
-      if (evictCount >= rows.length) evictCount = rows.length - 1;
-      if (!focus && !input.boundary && (cachedFloor === undefined || rows[evictCount - 1]!.seq > cachedFloor)) {
-        if (windowFloors.size >= 512 && !windowFloors.has(windowKey)) {
-          const oldest = windowFloors.keys().next().value;
-          if (oldest !== undefined) windowFloors.delete(oldest);
-        }
-        windowFloors.set(windowKey, rows[evictCount - 1]!.seq);
+    const result = budgetWindow(rows, header, budget, activeLimit);
+    if (!focus && !input.boundary && result.floor !== undefined && (cachedFloor === undefined || result.floor > cachedFloor)) {
+      if (windowFloors.size >= 512 && !windowFloors.has(windowKey)) {
+        const oldest = windowFloors.keys().next().value;
+        if (oldest !== undefined) windowFloors.delete(oldest);
       }
-      startIndex = evictCount;
-      rows = rows.slice(evictCount);
+      windowFloors.set(windowKey, result.floor);
     }
-
-    const lines = startIndex > 0 ? allLines.slice(startIndex) : allLines;
-    // 预算仍不足时从最旧裁剪：倒序累加，精确计算换行符避免 off-by-1 误删。
-    const kept: string[] = [];
-    let activeCount = 0;
-    let observeCount = 0;
-    let used = header.length;
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i]!;
-      const remaining = budget - used - 1;
-      if (remaining <= 0 || (line.length > remaining && kept.length > 0)) break;
-      const keptLine = line.slice(0, remaining);
-      used += keptLine.length + 1;
-      kept.push(keptLine);
-      if (rows[i]!.observed) observeCount += 1;
-      else activeCount += 1;
-    }
-    const text = [header, ...kept.reverse()].join('\n');
-    return { ...segment(2, 'recent_window', text), activeCount, observeCount };
+    return { ...segment(2, 'recent_window', result.text), activeCount: result.activeCount, observeCount: result.observeCount };
   }
 
 

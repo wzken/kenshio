@@ -40,6 +40,7 @@ if (action === 'stop') {
   fs.writeFileSync(releaseDir + '/data/final', 'last write');
   fs.writeFileSync('stopped', '1');
   report.stopped = true;
+  if (mode !== 'legacy') report.plugins = mode === 'degraded' ? [...plugins, 'private-old', 'private-old'] : plugins;
 }
 if (action === 'fence') {
   if (!fs.existsSync('stopped')) process.exit(5);
@@ -67,6 +68,8 @@ if (action === 'start') {
   report.live = true;
   if (mode === 'lose-reply') { fs.writeFileSync(releaseDir + '/data/memory.db', 'business'); process.exit(1); }
   if (mode === 'plugin') plugins.pop();
+  if (mode === 'invalid-plugins') plugins.push('../private');
+  if (mode === 'degraded' || mode === 'added') plugins.push('private-new');
 }
 if (releaseDir && action !== 'prepare' && action !== 'stop') {
   Object.assign(report, JSON.parse(fs.readFileSync(releaseDir + '/build-info.json')), { safeMode:false, workspace:true, plugins });
@@ -160,6 +163,19 @@ if (process.platform !== 'linux') {
     expect(await recoverUpdate(options)).toMatchObject({ status: 'idle' });
   });
 
+  it.each(['degraded', 'added', 'legacy'])('compares actual stop/start sets and never rewinds non-critical changes: %s', async mode => {
+    const { options, active, old, calls, file } = fixture(mode);
+    const result = await activateUpdate(options);
+    expect(result).toMatchObject({ ok: true, status: 'activated', reason: expect.stringMatching(
+      mode === 'degraded' ? /降级.*1 个.*新增 1 个/ : mode === 'added' ? /新增 1 个/ : /无法核对/) });
+    expect(JSON.stringify(result)).not.toContain('private-');
+    expect(active()).not.toBe(old);
+    const record = JSON.parse(fs.readFileSync(file('state', `activation-${path.basename(active())}.json`), 'utf8'));
+    if (mode !== 'legacy') expect(record.plugins).toEqual({ missing: mode === 'degraded' ? ['private-old'] : [], added: ['private-new'] });
+    expect(calls().filter(a => a === 'start')).toHaveLength(1);
+    expect(await recoverUpdate(options)).toMatchObject({ status: 'idle' });
+  });
+
   it('serializes independent invocations, never stops when busy and can rehearse without activation', async () => {
     const { options, calls, active, old } = fixture();
     expect(await activateUpdate({ ...options, rehearseOnly: true })).toMatchObject({ status: 'rehearsed' });
@@ -241,7 +257,7 @@ if (process.platform !== 'linux') {
     await expect(activateUpdate(options)).rejects.toThrow('quarantined');
   });
 
-  it.each(['write', 'tamper', 'plugin', 'safe', 'lose-reply'])('never rewinds after %s or repeats a possible start', async mode => {
+  it.each(['write', 'tamper', 'plugin', 'invalid-plugins', 'safe', 'lose-reply'])('never rewinds after %s or repeats a possible start', async mode => {
     const { options, active, old, calls } = fixture(mode);
     await expect(activateUpdate(options)).rejects.toMatchObject({ code: 'UPDATE_MANUAL' });
     const before = calls().filter(a => a === 'start');

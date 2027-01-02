@@ -1,5 +1,6 @@
 import type {
   ChatMessage,
+  ChatRequest,
   ChatResult,
   Deliverable,
   LlmService,
@@ -13,6 +14,7 @@ import type {
 import { sanitizeActionCards } from './action-card.ts';
 import { clampToolResult } from './reply-format.ts';
 import type { SteerInjection } from './actor.ts';
+import type { GenerationSteer } from './generation-steer.ts';
 import { RepeatToolGuard, softLandingReminder } from './repeat-tool-guard.ts';
 import { estimateChatTokens, estimateTextTokens } from './token-estimate.ts';
 import { beginActionTurn, hasActionTurn, runActionCall } from './action-receipts.ts';
@@ -90,6 +92,8 @@ export interface ReasonLoopOptions {
    * 只接受 http(s) URL，路径猜测一律拒绝。
    */
   referenceImages?: readonly string[];
+  /** Same-author amendments may replace a still-private pre-tool generation. */
+  generationSteer?: GenerationSteer;
   /** 工具批次安全边界的受控 steer 抽取；返回项会先落 atoms 再注入下一步。 */
   drainSteer?: () => readonly SteerInjection[];
   onToolProgress?: (kind: 'tool_start' | 'tool_end', tool: string, text?: string) => void;
@@ -338,18 +342,19 @@ async function generate(options: ReasonLoopOptions): Promise<ReasonLoopResult> {
       if (llmTimeoutMs > 0 && remainingMs <= 0) return finish('', false, `timeout:${llmTimeoutMs}ms`);
       const callStarted = performance.now();
       const deadline = createDeadline(signal, Math.ceil(remainingMs), 'LLM_CALL');
+      let open = true;
       try {
         deadline.signal.throwIfAborted();
         onFirstChatRequest?.();
         onFirstChatRequest = undefined;
-        result = await raceWithSignal(llm.chat({
+        const request: ChatRequest & { signal: AbortSignal } = {
           task: 'chat',
           attemptBudget,
           ...(options.model ? { model: options.model } : {}),
           sessionId: internalSessionId,
           systemPrompt,
           ...(systemBlocks ? { systemBlocks } : {}),
-          messages,
+          messages: [...messages],
           ...(hasToolSchemas
             ? {
                 tools: toolSchemas,
@@ -359,6 +364,7 @@ async function generate(options: ReasonLoopOptions): Promise<ReasonLoopResult> {
           signal: deadline.signal,
           ...(onProgress
             ? { onDelta: (chunk: { text?: string; reasoning?: string }) => {
+                if (!open || deadline.signal.aborted) return;
                 if (chunk.text || chunk.reasoning) emitted = true;
                 if (chunk.reasoning && displayReasoningText) {
                   onProgress({ kind: 'reasoning', text: chunk.reasoning });
@@ -366,7 +372,19 @@ async function generate(options: ReasonLoopOptions): Promise<ReasonLoopResult> {
                 if (chunk.text) onProgress({ kind: 'delta', text: chunk.text });
               } }
             : {}),
-        }), deadline.signal);
+        };
+        const attempt = !toolTurns && options.generationSteer
+          ? await options.generationSteer.chat(llm, request, llmTimeoutMs > 0 ? callStarted + remainingMs : Infinity,
+            () => remaining > 0, pushAuxiliaryUser)
+          : { result: await raceWithSignal(llm.chat(request), deadline.signal) };
+        if ('superseded' in attempt) {
+          // Restart this step, not the turn: no fresh attempts, time, tool
+          // allowance, access recording, or overflow recovery.
+          usage = mergeUsage(usage, attempt.usage);
+          overflowTokens = undefined;
+          continue;
+        }
+        result = attempt.result;
         if (result.finishReason === 'content_filter') {
           return { ...finish('', false, 'content_filter:output'), failureCode: 'CONTENT_FILTER', filterStage: 'output' };
         }
@@ -395,6 +413,7 @@ async function generate(options: ReasonLoopOptions): Promise<ReasonLoopResult> {
           timeoutOf(deadline.signal, 'LLM_CALL') ? `timeout:${llmTimeoutMs}ms` : message,
         );
       } finally {
+        open = false;
         if (llmTimeoutMs > 0) remainingMs -= Math.max(0, performance.now() - callStarted);
         deadline.dispose();
       }
@@ -425,6 +444,7 @@ async function generate(options: ReasonLoopOptions): Promise<ReasonLoopResult> {
       ...(result.reasoning ? { reasoning: result.reasoning } : {}),
       toolCalls: calls.map((call) => ({
         id: call.id,
+        ...(call.geminiCallId ? { geminiCallId: call.geminiCallId } : {}),
         name: call.name,
         args: call.args,
         ...(call.parseError ? { parseError: call.parseError } : {}),
@@ -532,7 +552,7 @@ async function generate(options: ReasonLoopOptions): Promise<ReasonLoopResult> {
       ]);
     }
 
-    // 工具批次结束是 steer 的唯一安全边界：此时当前批次的所有副作用与 tool 消息都已落链，
+    // 工具已开始后只在批次结束时插话：此时当前批次的所有副作用与 tool 消息都已落链，
     // 先落 atoms，再以一条新的 user 消息进入下一步推理；失败则放弃 steer 转 followup。
     const steers = options.drainSteer?.() ?? [];
     for (const steer of steers) {

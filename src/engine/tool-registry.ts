@@ -1,6 +1,7 @@
 import type {
   Decision,
   ReplyContent,
+  ToolActionResult,
   ToolCompletion,
   ToolExecution,
   ToolInfo,
@@ -9,7 +10,7 @@ import type {
   UnifiedMessageEvent,
 } from '../contracts.ts';
 import { createDeadline, raceWithSignal, timeoutOf } from './timeout.ts';
-import { actionIdentity, claimActionCall, currentActionAllowed } from './action-receipts.ts';
+import { actionIdentity, claimActionCall, currentActionAllowed, isReceiptRead } from './action-receipts.ts';
 import { canonicalJson } from './canonical-json.ts';
 
 export const DEFAULT_TOOL_TIMEOUT_MS = 15_000;
@@ -54,10 +55,17 @@ export class ToolDeniedError extends Error {
   }
 }
 
+interface ExecutionFacts {
+  executed: boolean;
+  actionStatus?: ToolActionResult['status'];
+}
+
 export interface ToolInterceptionHooks {
   isAdmin?(event: UnifiedMessageEvent): boolean;
   guard?(exec: ToolExecution): { deny: string } | void;
   settled?(completion: ToolCompletion): void;
+  scopedResult?(completion: ToolCompletion, facts: ExecutionFacts, event: UnifiedMessageEvent): void;
+  beforeWrite?(entry: RegisteredToolEntry, event: UnifiedMessageEvent, intentId?: string): void;
   /** 返回 deny 时工具不执行；返回 undefined/allow 继续。抛错/超时一律 fail-closed。 */
   pre?(
     entry: RegisteredToolEntry,
@@ -346,21 +354,22 @@ export class ToolRegistry {
   ): Promise<string | ReplyContent> {
     const startedAt = performance.now();
     let outcome: ToolCompletion['outcome'] = 'error';
+    const facts: ExecutionFacts = { executed: false };
     try {
-      const result = await this.executeViewCore(view, args, event, signal);
+      const result = await this.executeViewCore(view, args, facts, event, signal);
       outcome = result.outcome;
       return result.value;
     } catch (error) {
       outcome = failureOutcome(error, signal);
       throw error;
     } finally {
+      const completion = Object.freeze({ toolName: view.entry.exposedName, outcome,
+        durationMs: performance.now() - startedAt, finishedAt: Date.now() });
       try {
-        this.hooks.settled?.({
-          toolName: view.entry.exposedName,
-          outcome,
-          durationMs: performance.now() - startedAt,
-          finishedAt: Date.now(),
-        });
+        if (event?.onToolSettled) this.hooks.scopedResult?.(completion, facts, event);
+      } catch { /* A scoped observer must not suppress global statistics. */ }
+      try {
+        this.hooks.settled?.(completion);
       } catch (error) {
         console.error('[tool-registry] completion listener failed:', error);
       }
@@ -370,6 +379,7 @@ export class ToolRegistry {
   private async executeViewCore(
     view: EffectiveToolView,
     args: unknown,
+    facts: ExecutionFacts,
     event?: UnifiedMessageEvent,
     signal?: AbortSignal,
   ): Promise<{ outcome: 'success' | 'denied'; value: string | ReplyContent }> {
@@ -377,10 +387,12 @@ export class ToolRegistry {
     if (signal?.aborted) throw cancellationError();
     const binding = claimActionCall(view.entry, event);
     const identity = event && actionIdentity(event);
-    const approvedArgs = view.entry.spec.action && canonicalJson(args);
+    const read = isReceiptRead(view.entry, event);
+    const strict = !!view.entry.spec.action || read;
+    const approvedArgs = strict ? canonicalJson(args) : undefined;
     const assertAuthorized = (recheckGuard = false): void => {
       if (signal?.aborted) throw cancellationError();
-      if (view.entry.spec.action && recheckGuard && this.hooks.guard) {
+      if (strict && recheckGuard && this.hooks.guard) {
         const { exposedName: toolName, plugin } = view.entry;
         let veto;
         try {
@@ -393,7 +405,7 @@ export class ToolRegistry {
       }
       const current = this.resolveView(view.entry);
       if (!this.entries.includes(view.entry) || !current.enabled
-        || (event && view.entry.spec.action && !currentActionAllowed(event, view.entry.plugin, view.entry.exposedName))
+        || (event && strict && !currentActionAllowed(event, view.entry.plugin, view.entry.exposedName))
         || (event && actionIdentity(event) !== identity) || (binding && !binding.current())
         || (approvedArgs !== undefined && canonicalJson(args) !== approvedArgs)
         || (current.scope !== 'all' && (current.scope !== view.scope || current.scope !== event?.chatType))
@@ -440,6 +452,9 @@ export class ToolRegistry {
         action = binding.reserve(input);
         if (!action) return '本轮已提交相同操作，未重复执行。请根据已有结果答复或查询当前状态。';
       }
+      if (event && view.entry.spec.action) this.hooks.beforeWrite?.(view.entry, event, action?.intentId);
+      facts.executed = true;
+      if (view.entry.spec.action) facts.actionStatus = 'unknown';
       return view.entry.spec.execute(input, {
         event, signal: deadline.signal,
         ...(action ? { reportAction: action.reportAction } : {}),
@@ -469,7 +484,7 @@ export class ToolRegistry {
     }
 
     if (signal?.aborted) throw cancellationError();
-    if (view.entry.spec.action) assertAuthorized();
+    if (strict) assertAuthorized();
     if (binding && !action) return { outcome: 'denied', value: rawResult };
     if (this.hooks.post) {
       try {
@@ -478,17 +493,19 @@ export class ToolRegistry {
           signal,
         );
         if (verdict && typeof verdict.block === 'string') {
+          if (read) throw new ToolDeniedError(view.entry.exposedName, '核对结果未获准展示');
           return { outcome: 'denied', value: verdict.block };
         }
       } catch (err) {
         if (signal?.aborted) throw cancellationError();
+        if (read) throw new ToolDeniedError(view.entry.exposedName, '核对结果未获准展示');
         if (view.entry.spec.action) return { outcome: 'denied', value: '操作结果未通过后置校验，未展示。请勿重复执行。' };
         console.error('[tool-registry] post-execute hook error (按原结果处理):', err);
       }
     }
     if (signal?.aborted) throw cancellationError();
-    if (view.entry.spec.action) assertAuthorized();
-    action?.publish();
+    if (strict) assertAuthorized(read);
+    if (action) facts.actionStatus = action.publish() ?? 'unknown';
     return { outcome: 'success', value: rawResult ?? '' };
   }
 }

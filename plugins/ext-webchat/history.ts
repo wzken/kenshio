@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import type { Deliverable } from '#kenshio/sdk';
+import { containsLinkCode, type Deliverable, type UnifiedMessageEvent } from '#kenshio/sdk';
 
 export interface Version { path: string; sha256: string; bytes: number; archived: boolean }
 
@@ -14,6 +14,34 @@ export interface ChatTelemetry {
   completionTokens: number;
   cacheHitRate: number;
   tools: string[];
+}
+
+type Completion = Parameters<NonNullable<UnifiedMessageEvent['onToolSettled']>>[0];
+type ToolFact = Pick<Completion, 'toolName' | 'executed' | 'durationMs' | 'outcome' | 'actionStatus'>;
+export interface RunDetails {
+  tools: ToolFact[];
+  omitted?: true;
+  /** 仅在当前进程给原用户行补充，不改写原请求或伪造助手消息。 */
+  issue?: 'rejected' | 'blocked' | 'aborted' | 'failed' | 'unavailable';
+  delivered?: true;
+}
+
+export function toolLabel(value: unknown): string {
+  return typeof value === 'string' && /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/.test(value)
+    && !containsLinkCode(value) && !/^(?:sk-|gh[pousr]_|github_pat_|Bearer_)/i.test(value) ? value : '工具';
+}
+
+// 回调和旧文件都按同一白名单投影；不拷贝工具参数、原始结果、错误详情或操作标识。
+export function recordTool(run: RunDetails, fact: ToolFact): void {
+  if (run.tools.length >= 24) { run.omitted = true; return; }
+  if (!fact || typeof fact.executed !== 'boolean' || !Number.isFinite(fact.durationMs) || fact.durationMs < 0
+    || !Number.isSafeInteger(Math.round(fact.durationMs))
+    || !['success', 'error', 'denied', 'timeout', 'cancelled'].includes(fact.outcome)
+    || (!fact.executed && fact.outcome === 'success')) return;
+  const { executed, outcome, actionStatus } = fact;
+  run.tools.push({ toolName: toolLabel(fact.toolName), executed, outcome, durationMs: Math.round(fact.durationMs),
+    ...(executed && (actionStatus === 'unknown' || (outcome === 'success'
+      && (actionStatus === 'confirmed' || actionStatus === 'rejected'))) ? { actionStatus } : {}) });
 }
 
 export interface ChatMsg {
@@ -35,6 +63,7 @@ export interface ChatMsg {
   versions?: Version[];
   reasoning?: string;
   telemetry?: ChatTelemetry;
+  run?: RunDetails;
   ts: string;
 }
 
@@ -137,6 +166,15 @@ function parseLine(raw: Buffer, cursor: number): ChatMsg {
     || msg.versions.some(item => typeof item?.path !== 'string' || typeof item.sha256 !== 'string'
       || !/^[0-9a-f]{64}$/.test(item.sha256) || !Number.isSafeInteger(item.bytes) || item.bytes < 0
       || typeof item.archived !== 'boolean'))) throw new Error('网页聊天交付记录无效');
+  if (msg.run !== undefined) {
+    const run: RunDetails = { tools: [] };
+    if (msg.role === 'assistant' && !msg.snapshot && Array.isArray(msg.run?.tools)) {
+      for (const fact of msg.run.tools.slice(0, 25)) recordTool(run, fact);
+      if (msg.run.omitted === true) run.omitted = true;
+    }
+    if (run.tools.length) msg.run = run;
+    else delete msg.run;
+  }
   msg.cursor = cursor;
   return msg;
 }

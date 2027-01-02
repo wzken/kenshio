@@ -4,6 +4,7 @@ import path from 'node:path';
 import {
   Context,
   type GovernanceRule,
+  type GovernanceService,
   type ModelSlotValue,
   type PluginConfigSchema,
   type TurnRouting,
@@ -124,6 +125,26 @@ function collectPersonas(ctx: Context): Array<{ id: string; name: string }> {
   }
 }
 
+/** 只解释已解析的规则，不重新计算生效值；同值覆盖也以原规则是否设置为准。 */
+function ruleSources(gov: GovernanceService, rule: GovernanceRule | undefined, sessionId: string, chatType: 'private' | 'group') {
+  const mixed = rule?.sessionId === sessionId && rule.inheritPolicy;
+  const policy = mixed ? gov.getRule(`${chatType}:*`, chatType) : rule;
+  const direct = mixed ? gov.listRules().find(item => item.sessionId === sessionId) : rule;
+  const metadata = (key: 'modelOverride' | 'personaId' | 'variables') => {
+    if (direct?.[key] != null) return direct.sessionId;
+    return policy?.[key] != null ? policy.sessionId : null;
+  };
+  return {
+    mode: policy?.sessionId ?? null,
+    wakeMode: policy?.sessionId ?? null,
+    rateLimitPerMin: policy?.rateLimitPerMin != null ? policy.sessionId : null,
+    disabledPlugins: policy?.disabledPlugins != null ? policy.sessionId : null,
+    modelOverride: metadata('modelOverride'),
+    personaId: metadata('personaId'),
+    variables: metadata('variables'),
+  };
+}
+
 function setup(ctx: Context, _config: Record<string, unknown> = {}): void {
   const gov = ctx.governance;
 
@@ -214,6 +235,7 @@ function setup(ctx: Context, _config: Record<string, unknown> = {}): void {
       chatType,
       rule: rule ?? null,
       matchedRule: rule?.sessionId ?? null,
+      sources: ruleSources(gov, rule, sessionId, chatType),
       effective: {
         mode: rule?.mode ?? 'allow',
         wakeMode: rule?.wakeMode ?? 'inherit',
@@ -221,6 +243,7 @@ function setup(ctx: Context, _config: Record<string, unknown> = {}): void {
         model: rule?.modelOverride ?? null,
         modelUid: rule?.modelOverride?.uid ?? null,
         personaId: rule?.personaId ?? null,
+        variableCount: Object.keys(rule?.variables ?? {}).length,
         disabledPlugins,
         blockedTools,
         allowedTools: tools.filter((tool) => !blocked.has(tool.name)).map((tool) => tool.name),
@@ -235,9 +258,9 @@ function setup(ctx: Context, _config: Record<string, unknown> = {}): void {
   });
 
   ctx.webui.registerRoute(name, 'GET', '/active', () => ({
-    sessions: gov.listActive().map((s) => ({
-      ...s,
-      matchedRule: gov.getRule(s.sessionId, s.chatType)?.sessionId ?? null,
-    })),
+    sessions: gov.listActive().map((s) => {
+      const rule = gov.getRule(s.sessionId, s.chatType);
+      return { ...s, matchedRule: rule?.sessionId ?? null, inheritPolicy: rule?.inheritPolicy === true };
+    }),
   }));
 }

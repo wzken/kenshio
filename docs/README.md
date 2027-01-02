@@ -13,6 +13,7 @@
 | 查看版本、推迟提醒或安排更新 | [版本与更新](subsystems/updates.md) · [管理员私聊](changes/update-chat.md) · [宿主切换和回退](changes/update-activation.md) |
 | 接上第一个聊天模型 | [模型提供商](guide/providers.md) · [主备路由](changes/route-pickers.md) |
 | 网页发送后断线，或想接着改文件 | [先核对是否收到，再按交付版本续改](guide/webui.md#网页聊天与文件续改) · [查找消息与建分支](changes/chat-v23.md) |
+| 查看工具执行结果、核对提醒或实际模型 | [消息运行详情](changes/p24-run-details.md) · [核对提醒与历史路由](changes/p23-evidence.md) · [规则试算](changes/p24-rule-sources.md) |
 | 接入机器人 | [QQ / OneBot v11](guide/platform-qq.md) · [Telegram](guide/platform-telegram.md) · [QQ 能力检测](changes/qq-detection.md) · [平台收发说明](changes/platform-continuity.md) |
 | 在聊天里换话题或少受打扰 | [换话题、回退与恢复](changes/conversation-boundary.md) · [临时限制与撤销](changes/temporary-intent.md) · [私聊中的语气提示](changes/private-affect.md) |
 | 在自己的 QQ 与 Telegram 私聊间共享一项信息 | [双方确认称呼或任务进度快照，查看或撤销关联](changes/linked-dialog.md) |
@@ -21,7 +22,7 @@
 | 理解或调整助手的记忆 | [记忆体检、本人控制、质量观察与维护](changes/memory-p7.md) · [概览、画像与审核](changes/memory-portraits.md) · [画像建议、字段锁和时间线](changes/portrait-evolution.md) · [来源与更替](changes/memory-workbench.md) |
 | 解释召回、控制整理与关心、评测和调优 | [记忆管理工具](guide/webui.md#记忆工具) · [整理批次被拒后怎么办](changes/learning-continuity.md) · [机制、数据边界与评测结果](changes/memory-p3.md) |
 | 核对资料、管理文件与任务 | [知识库版本与网页更新](changes/knowledge-continuity.md) · [工作区授权](changes/workspace-access.md) · [MCP](changes/mcp-first.md) · [子代理](subsystems/subagents.md) · [定时任务](subsystems/cron.md) |
-| 安装、更新或删除插件 | [随仓扩展目录](PLUGINS.md) · [独立插件包](plugin-packages.md) · [卸载清理范围](changes/plugin-removal.md) |
+| 安装、更新或删除插件 | [随仓扩展目录](PLUGINS.md) · [独立插件包](plugin-packages.md) · [依赖和权限变化](changes/p25-plugin-impact.md) · [卸载清理范围](changes/plugin-removal.md) |
 | 查看用量或调整外观 | [缓存与用量统计](changes/cache-stats.md) · [主题](changes/studio-palettes.md) |
 
 ## 插件作者
@@ -36,7 +37,7 @@
 
 ## 部署与维护
 
-- **升级或恢复**：[部署操作清单](deploy-ai.md) · [备份与更换部署](container.md#备份与更换部署) · [备份演练与异常提示](changes/workspace-maint-v23.md#新备份的只读演练与异常提示) · [当前格式](changes/strict-2.4.md) · [同版本恢复](changes/strict-ops.md)。历史变更记录不作为当前迁移教程。
+- **升级或恢复**：[部署操作清单](deploy-ai.md) · [备份与更换部署](container.md#备份与更换部署) · [备份身份与恢复限制](changes/p25-backups.md) · [升级前后的插件影响](changes/p25-host-impact.md) · [当前格式](changes/strict-2.4.md)。历史变更记录不作为当前迁移教程。
 - **理解系统**：[总览和流程图](ARCHITECTURE.md) · [三阶段装配](subsystems/profiles.md) · [子系统卡片](subsystems/README.md) · [OneBot 能力表](ONEBOT_COVERAGE.md) · [向量权重](../models/README.md)。
 - **深入实现**：[基础设施](architecture/foundation.md) · [运行时](architecture/runtime.md) · [记忆与运维](architecture/memory-ops.md) · [控制台](architecture/webui.md) · [多租户边界](architecture/TENANT-SEAMS.md)。
 - **验证改动**：[贡献指南](../.github/CONTRIBUTING.md) · [工程约束](../AGENTS.md) · [评估体系](architecture/EVAL-SYSTEM.md) · [语料与基线](../eval/README.md) · [语义变更模板](templates/semantic-change-review.md)。

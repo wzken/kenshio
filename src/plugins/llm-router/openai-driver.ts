@@ -451,6 +451,129 @@ function buildOpenAiPayload(opts: OpenAiChatCallOptions): Record<string, unknown
   return body;
 }
 
+interface StreamingCall {
+  index?: number;
+  id: string;
+  lastId?: string;
+  name: string;
+  lastName?: string;
+  args: string;
+}
+
+function malformedToolStream(): never {
+  // Never include fragments (possibly private arguments) in a routing error.
+  throw new UpstreamStreamError('OpenAI stream has incomplete or ambiguous tool calls',
+    LLM_ERROR_CODES.MALFORMED_RESPONSE, true);
+}
+
+/** Keep the two upstream coordinates distinct. A local fallback ID must never
+ * become a key by which an incoming fragment can address another call. */
+function streamingToolCalls(tools: OpenAiChatCallOptions['tools']) {
+  const calls: StreamingCall[] = [];
+  const indexed = new Map<number, StreamingCall>();
+  const identified = new Map<string, StreamingCall>();
+  const names = tools?.map(tool => tool.name) ?? [];
+
+  function mergeName(call: StreamingCall, part: string): string {
+    const current = call.name;
+    if (!current || !part || current === part) return current || part;
+    // Do not trim a suffix/prefix overlap: e.g. "book" + "keep". Where a
+    // snapshot could also be a true fragment, use the declared names to tell.
+    const appended = current + part;
+    const canAppend = names.some(name => name.startsWith(appended));
+    if (part === call.lastName && !canAppend) return current;
+    if (part.startsWith(current)) {
+      if (!canAppend) return part;
+      if (names.some(name => name.startsWith(part))) malformedToolStream();
+    } else if (names.includes(current) && (!canAppend || names.includes(part))) {
+      malformedToolStream();
+    }
+    return appended;
+  }
+
+  function add(items: unknown[]) {
+    const seen = new Set<StreamingCall>();
+    for (const item of items) {
+      if (!isPlainObject(item)) malformedToolStream();
+      const index = item.index ?? undefined;
+      if (index !== undefined && (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0)) malformedToolStream();
+      const fn = item.function ?? {};
+      if (!isPlainObject(fn)) malformedToolStream();
+      const id = item.id ?? '';
+      const name = fn.name ?? '';
+      const args = fn.arguments ?? '';
+      if (typeof id !== 'string' || typeof name !== 'string' || typeof args !== 'string') malformedToolStream();
+      if (!id && !name && !args) continue;
+
+      const byId = id ? identified.get(id) : undefined;
+      const byIndex = index !== undefined ? indexed.get(index) : undefined;
+      if (byId && byIndex && byId !== byIndex) malformedToolStream();
+      let call = byId ?? byIndex;
+      if (!call && index === undefined && !id) {
+        // Only a solitary stream can continue without either coordinate.
+        if (calls.length > 1 || items.length !== 1) malformedToolStream();
+        call = calls[0];
+      } else if (!call && (index === undefined || !id)) {
+        // The other coordinate can arrive late. A fresh ID may also extend a
+        // partial ID; only accept that inference for a solitary unfinished call.
+        const possible = calls.filter(entry => !seen.has(entry) && (index === undefined
+          ? id.startsWith(entry.id) : entry.index === undefined));
+        if (possible.length && possible.some(entry => !entry.args.trim() || parseToolArguments(entry.args).parseError)) {
+          if (calls.length !== 1) malformedToolStream();
+          call = possible[0];
+        }
+      }
+      if (!call) {
+        call = { id: '', name: '', args: '' };
+        calls.push(call);
+      }
+      if (seen.has(call)) malformedToolStream();
+      seen.add(call);
+      if (index !== undefined) {
+        if (call.index !== undefined && call.index !== index) malformedToolStream();
+        call.index = index;
+        indexed.set(index, call);
+      }
+      const mergedName = mergeName(call, name);
+      if (id && call.id !== id && call.lastId !== id) {
+        // Non-cumulative ID pieces require a stable index and evidence the
+        // header is still being assembled, not a replacement identity.
+        let merged = id;
+        if (call.id && !id.startsWith(call.id)) {
+          const splitName = call.name && mergedName !== call.name && !names.includes(call.name);
+          const partialHeader = (!call.name && !call.args) || splitName || /[-_]$/.test(call.id);
+          const prefix = call.id.match(/^[^_-]+[_-]/)?.[0];
+          if (!byIndex || !partialHeader || (prefix && id.startsWith(prefix))) malformedToolStream();
+          merged = call.id + id;
+        }
+        if (identified.has(merged)) malformedToolStream();
+        identified.delete(call.id);
+        call.id = merged;
+        call.lastId = id;
+        identified.set(merged, call);
+      }
+      if (name) call.lastName = name;
+      call.name = mergedName;
+      call.args += args; // Arguments are always deltas, including repeated characters.
+    }
+  }
+
+  function finish() {
+    const ids = new Set(identified.keys());
+    return calls.sort((a, b) => (a.index ?? Infinity) - (b.index ?? Infinity)).map((call, order) => {
+      if (!call.name.trim()) malformedToolStream();
+      let id = call.id;
+      if (!id) {
+        id = `call_${call.index ?? order}`;
+        while (ids.has(id)) id += '_';
+        ids.add(id);
+      }
+      return { id, name: call.name, ...parseToolArguments(call.args) };
+    });
+  }
+  return { add, finish, get size() { return calls.length; } };
+}
+
 async function consumeSseStream(
   resp: Response,
   opts: OpenAiChatCallOptions,
@@ -471,7 +594,8 @@ async function consumeSseStream(
   let sawEffectiveFrame = false;
   let finishReason: ChatFinishReason | undefined;
   let rawUsage: Record<string, unknown> | undefined;
-  const toolMap = new Map<number, { id: string; name: string; args: string }>();
+  const toolStream = streamingToolCalls(opts.tools);
+  let brokenFrame = false;
 
   const handleDataLine = (payload: string) => {
     const trimmed = payload.trim();
@@ -484,6 +608,7 @@ async function consumeSseStream(
     try {
       parsed = JSON.parse(trimmed) as Record<string, unknown>;
     } catch {
+      brokenFrame = true;
       return;
     }
 
@@ -523,29 +648,21 @@ async function consumeSseStream(
         opts.onDelta?.({ text: deltaText, reasoning: deltaReasoning });
       }
 
-      const deltaTools = delta.tool_calls as Array<Record<string, unknown>> | undefined;
-      if (Array.isArray(deltaTools)) {
-        for (const item of deltaTools) {
-          const index = typeof item.index === 'number' ? item.index : 0;
-          const entry = toolMap.get(index) ?? {
-            id: `call_${index}`,
-            name: '',
-            args: '',
-          };
-          if (typeof item.id === 'string' && item.id) entry.id = item.id;
-          const fn = item.function as Record<string, unknown> | undefined;
-          if (typeof fn?.name === 'string') entry.name += fn.name;
-          if (typeof fn?.arguments === 'string') entry.args += fn.arguments;
-          if (typeof item.id === 'string' || typeof fn?.name === 'string' || typeof fn?.arguments === 'string') {
-            sawEffectiveFrame = true;
-          }
-          toolMap.set(index, entry);
+      if (delta.tool_calls != null) {
+        if (!Array.isArray(delta.tool_calls)) malformedToolStream();
+        if (delta.tool_calls.length) {
+          if (finishReason) malformedToolStream();
+          sawEffectiveFrame = true;
+          toolStream.add(delta.tool_calls);
         }
       }
     }
 
-    const rawFinishReason = choice?.finish_reason;
-    if (typeof rawFinishReason === 'string') finishReason = normalizeFinishReason(rawFinishReason);
+    const reason = normalizeFinishReason(choice?.finish_reason);
+    if (reason) {
+      if (toolStream.size && finishReason && finishReason !== reason) malformedToolStream();
+      finishReason = reason;
+    }
   };
 
   const readNext = async (): Promise<ReadableStreamReadResult<Uint8Array>> => {
@@ -586,21 +703,8 @@ async function consumeSseStream(
     idle.dispose();
   }
 
-  const parsedToolCalls =
-    toolMap.size > 0
-      ? [...toolMap.entries()]
-          .sort((a, b) => a[0] - b[0])
-          .map(([, tc]) => {
-            const parsed = parseToolArguments(tc.args);
-            return {
-              id: tc.id,
-              name: tc.name,
-              args: parsed.args,
-              ...(parsed.parseError ? { parseError: parsed.parseError } : {}),
-            };
-          })
-      : undefined;
-  const toolCalls = finishReason === 'length' ? undefined : parsedToolCalls;
+  if (toolStream.size && (brokenFrame || (!sawDone && !finishReason) || finishReason === 'unknown')) malformedToolStream();
+  const toolCalls = finishReason !== 'length' && toolStream.size ? toolStream.finish() : undefined;
 
   if (sawEffectiveFrame && !text && !reasoning && (toolCalls?.length ?? 0) === 0) {
     throw new UpstreamStreamError(

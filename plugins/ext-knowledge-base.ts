@@ -1319,6 +1319,10 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   if (injectMode === 'auto_slot') {
     ctx.on('bot/prepare-context', async (req: PipelineRequest) => {
       delete req.contextSlots[name];
+      // Match the runner's scheduled origin, not keywords in the job payload.
+      // The authenticated WebChat adapter also uses synthetic events.
+      const { synthetic, humanInput, skipMemory, callerId } = req.event;
+      if (synthetic === true && humanInput !== true && skipMemory === true && callerId?.trim()) return;
       const query = `${req.event.text} ${req.event.quoted?.text ?? ''}`.trim();
       if (!query || req.signal?.aborted) return;
       const controller = new AbortController();

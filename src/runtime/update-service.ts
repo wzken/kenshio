@@ -142,7 +142,9 @@ export function createUpdateService(options: {
     else if (target && !managed) reason = target.channel === 'dev' ? '开发版仅供预览，请在独立目录核对提交。'
       : current.distribution === 'docker' ? '请在原 Compose 项目核对镜像与挂载后更新。'
       : '此安装未接入对应渠道的宿主更新程序，请按部署方式更新。';
-    if (live?.phase === 'verified' && !target && !state.failed && !state.blocked) { phase = 'verified'; reason = '宿主已确认当前版本就绪。'; }
+    if (live?.phase === 'verified' && !target && !state.failed && !state.blocked) {
+      phase = 'verified'; reason = live.reason?.slice(0, 240) || '宿主已确认当前版本就绪。';
+    }
     if (matched && live.phase !== 'idle' && !state.failed && !state.blocked) {
       phase = live.phase;
       reason = live.reason?.slice(0, 240);

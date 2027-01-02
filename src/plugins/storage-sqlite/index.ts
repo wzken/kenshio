@@ -20,6 +20,7 @@ import {
 import { buildPrivacyClause } from './privacy.ts';
 import { buildFtsMatchQuery, rrfFuse, segmentText } from './segmenter.ts';
 import { openCompatDatabase } from './sqlite-driver.ts';
+import { assertBundledStorage, assertColumns, hasTable, schemaState } from './layout.ts';
 
 export const name = 'storage-sqlite';
 export const inject: string[] = [];
@@ -110,48 +111,6 @@ export function classifySqliteFailure(error: unknown): SqliteFailureKind {
   return 'other';
 }
 
-function hasTable(db: Database, name: string): boolean {
-  return !!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name=?").get(name);
-}
-
-function schemaState(db: Database, owner: string, version: number, tables: readonly string[]): 'new' | 'current' {
-  const marker = db.prepare<[string], { value: string }>('SELECT value FROM meta WHERE key=?').get(`schema_ver:${owner}`);
-  const present = tables.filter(table => hasTable(db, table)).length;
-  if (!marker && !present) return 'new';
-  if (marker?.value !== String(version) || present !== tables.length) {
-    throw new Error(`Unsupported or incomplete schema for ${owner}; expected version ${version} and all ${tables.length} tables`);
-  }
-  return 'current';
-}
-
-function assertColumns(db: Database, table: string, names: string): void {
-  const fields = new Set(db.prepare<[string], { name: string }>('SELECT name FROM pragma_table_info(?)').all(table).map(c => c.name));
-  const required = names.split(' ');
-  if (fields.size !== required.length || required.some(key => !fields.has(key))) throw new Error(`Invalid SQLite schema: ${table}`);
-}
-
-// Validate existing bundled tables before WAL or any plugin writes. Optional
-// plugins with neither tables nor a schema marker need not be installed.
-const usageColumns = 'model_uid session_id caller_id prompt_tokens cached_tokens completion_tokens latency_ms ttft_ms ttft_calls bot_id calls attempts failures attempt_ms timed_attempts first_ms first_samples';
-const bundledLayouts: readonly [string, number, Record<string, string>][] = [
-  ['ext-knowledge-base', 4, {
-    kb_bases: 'id name scope_key visibility created_at description chunk_size chunk_overlap top_k bot_id persona_id',
-    kb_docs: 'id base_id title source created_at content_hash revision updated_at',
-    kb_chunks: 'id base_id doc_id scope_key visibility content vec_status created_at chunk_index page_number',
-    fts_kb: 'content_seg',
-  }],
-  ['ext-observability', 7, {
-    usage_metrics: `hour_bucket ${usageColumns}`, obs_recent_usage: `ts ${usageColumns}`,
-    obs_trace_metrics: 'hour_bucket intercepted llm_traces', obs_traces: 'seq ts payload',
-    obs_tool_stats: 'tool_name mount_count uncached_tokens', obs_error_metrics: 'hour_bucket errors total',
-    obs_recent_requests: 'ts intercepted degraded',
-  }],
-  ['ext-cron', 2, {
-    ext_cron_jobs: 'id name cron run_at next_run_at action payload tool_args_json target_platform target_session_id chat_type network model_json enabled created_at last_run_at last_minute_key creator_id creator_is_admin origin claiming updated_at workflow_json',
-    ext_cron_runs: 'id job_id job_name ts ok detail', ext_cron_events: 'job_id fingerprint ts',
-  }],
-];
-
 export function inspectOpenedDatabase(db: Database): 'new' | 'current' {
   if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE name NOT GLOB 'sqlite_*' LIMIT 1").get()) return 'new';
   assertLedgerLayout(db);
@@ -160,12 +119,7 @@ export function inspectOpenedDatabase(db: Database): 'new' | 'current' {
   if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE type='index' AND tbl_name='plugin_cache' AND name='idx_plugin_cache_expires'").get()) {
     throw new Error('Incomplete SQLite schema: plugin_cache');
   }
-  for (const [owner, version, columns] of bundledLayouts) {
-    if (schemaState(db, owner, version, Object.keys(columns)) === 'current') {
-      for (const [table, names] of Object.entries(columns)) assertColumns(db, table, names);
-    }
-  }
-  if (hasTable(db, 'ext_research_calls')) assertColumns(db, 'ext_research_calls', 'id ts tool service ok status query ms cost results error first_title first_url attempts');
+  assertBundledStorage(db);
   return 'current';
 }
 

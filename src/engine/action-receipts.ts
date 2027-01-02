@@ -29,6 +29,22 @@ interface ActionCall {
 }
 
 const turns = new WeakMap<UnifiedMessageEvent, ActionTurn>();
+const checks = new WeakMap<UnifiedMessageEvent, { plugin: string; name: string }>();
+
+/** A direct read used as evidence must fail closed on hook errors just like
+ * a write. Its identity comes from this local call, not user/tool arguments. */
+export function isReceiptRead(entry: RegisteredToolEntry, event?: UnifiedMessageEvent) {
+  const check = event && checks.get(event);
+  return !!check && check.plugin === entry.plugin && check.name === entry.exposedName;
+}
+
+export async function verifyActionRead<T>(event: UnifiedMessageEvent, plugin: string, name: string, read: () => Promise<T>) {
+  if (checks.has(event)) return;
+  checks.set(event, { plugin, name });
+  try { return await read(); }
+  finally { checks.delete(event); }
+}
+
 /** Host-bound turn policy. A callback can only narrow a previously authorized action. */
 export const turnActionPolicies = new WeakMap<UnifiedMessageEvent, (plugin: string, tool: string) => boolean>();
 
@@ -82,6 +98,7 @@ function snapshot(result: ToolActionResult): ToolActionResult {
   return {
     status: result.status, summary,
     ...(result.resourceId ? { resourceId: result.resourceId } : {}),
+    ...(Number.isSafeInteger(result.resourceCreatedAt) ? { resourceCreatedAt: result.resourceCreatedAt } : {}),
     ...(result.nextRunAt !== undefined ? { nextRunAt: result.nextRunAt } : {}),
   };
 }
@@ -109,6 +126,7 @@ export function claimActionCall(entry: RegisteredToolEntry, event?: UnifiedMessa
       let reported: ToolActionResult | undefined;
       let sealed = false;
       return {
+        intentId,
         reportAction(result: ToolActionResult) {
           if (!sealed) reported = reported ? unknownResult : snapshot(result);
         },
@@ -117,6 +135,7 @@ export function claimActionCall(entry: RegisteredToolEntry, event?: UnifiedMessa
           if (!current()) return;
           const result = uncertain || !reported ? unknownResult : reported;
           turn.receipts.push(Object.freeze({ ...result, turnId: turn.turnId, callId, toolName, plugin, kind, intentId }));
+          return result.status;
         },
       };
     },

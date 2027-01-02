@@ -1,6 +1,6 @@
 import type { CognitiveLedger, Context } from '../contracts.ts';
 import { createCognitiveLedger } from '../ledger/service.ts';
-import { initLedgerSchema } from '../ledger/schema.ts';
+import { initConversationLedgerSchema } from '../ledger/quote-index.ts';
 import { createBuiltinToolRegistry } from '../engine/builtin-tools.ts';
 import { registerMemoryCommand } from '../engine/memory-command.ts';
 import { registerPersonaSlash } from '../engine/persona-command.ts';
@@ -9,7 +9,7 @@ import { DEFAULT_PERSONA_BODY, DEFAULT_PERSONA_ID, DEFAULT_PERSONA_NAME } from '
 /** 会话必需：账本、授权、人格和绑定不依赖任何长期学习服务。 */
 export function installConversationLedger(ctx: Context): CognitiveLedger {
   const db = ctx.storage.db;
-  initLedgerSchema(db);
+  initConversationLedgerSchema(db);
   const cognitive = createCognitiveLedger(db, () => {
     const provider = ctx.get('longTermMemory');
     if (provider?.mode === 'full' && provider.writer) return 'full';

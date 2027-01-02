@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ChatMessage, ContentPart } from '../../contracts.ts';
+import type { ChatMessage, ContentPart, ToolCall } from '../../contracts.ts';
 import type { EndpointProtocol, ModelCapabilities } from './catalog.ts';
 
 export const DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -9,7 +9,15 @@ export type ImageResizerFn = (
   input: { buffer: Buffer; mimeType: string; maxEdge: number },
 ) => Promise<{ buffer: Buffer; mimeType: string }>;
 
+// A symbol cannot accidentally be serialized as an OpenAI tool field.
+export const geminiIdFromProvider = Symbol('geminiIdFromProvider');
+
+export function isGeminiCallId(value: unknown): value is string {
+  return typeof value === 'string' && /^[!-~]+$/.test(value);
+}
+
 export interface OpenAiToolCallWire {
+  [geminiIdFromProvider]?: true;
   id: string;
   type: 'function';
   function: {
@@ -400,8 +408,10 @@ export async function buildSanitizedOpenAiMessages(params: {
       Array.isArray(msg.toolCalls) &&
       msg.toolCalls.length > 0
     ) {
-      const toWireCall = (tc: { id: string; name: string; args: unknown }): OpenAiToolCallWire => ({
+      const toWireCall = (tc: ToolCall): OpenAiToolCallWire => ({
         id: tc.id,
+        ...(params.protocol === 'gemini' && tc.geminiCallId === tc.id && isGeminiCallId(tc.id)
+          ? { [geminiIdFromProvider]: true as const } : {}),
         type: 'function',
         function: {
           name: tc.name || 'tool',

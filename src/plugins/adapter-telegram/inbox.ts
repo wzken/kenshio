@@ -1,5 +1,6 @@
 import type { UnifiedMessageEvent } from '../../contracts.ts';
 import { inheritGroupArrival } from '../../engine/social-arrival.ts';
+import { markTransportInput, transportCanSteer } from '../../engine/transport-steer.ts';
 import { writeTelegramPhoto, type NormalizedTelegramMessage } from './normalize.ts';
 import type { TelegramTransport } from './transport.ts';
 
@@ -10,6 +11,8 @@ const MAX_EDITED_SOURCES = 512;
 
 interface Slot {
   message: NormalizedTelegramMessage;
+  steerable: boolean;
+  amendment?: Promise<void>;
   edited?: boolean;
   refused?: boolean;
   submitted?: boolean;
@@ -25,8 +28,8 @@ interface InboxOptions {
   warn(message: string): void;
 }
 
-/** One FIFO per Telegram chat (including all its topics). A worker takes only
- * one item, then moves that chat behind all other waiting chats. */
+/** One FIFO per Telegram chat (including all its topics). A worker owns the
+ * head and at most one amendment, then rotates behind other waiting chats. */
 export function createTelegramInbox(options: InboxOptions) {
   const { transport, warn } = options;
   const lanes = new Map<string, Slot[]>();
@@ -70,6 +73,7 @@ export function createTelegramInbox(options: InboxOptions) {
           return;
         }
         slot.submitted = true;
+        if (slot.steerable && !slot.edited) markTransportInput(message.event, transport.signal);
         await options.submit(message.event);
         return;
       } finally {
@@ -78,18 +82,24 @@ export function createTelegramInbox(options: InboxOptions) {
     }
   }
 
+  function dispatch(slot: Slot) {
+    return run(slot).catch(() => {
+      if (!transport.signal.aborted) warn('Telegram 普通消息处理失败');
+    });
+  }
+
   function pump() {
     if (transport.signal.aborted) return;
     for (const [key, lane] of lanes) {
       if (running.size >= WORKERS) break;
       if (running.has(key)) continue;
-      const worker = run(lane[0]!).catch(() => {
-        if (!transport.signal.aborted) warn('Telegram 普通消息处理失败');
-      }).finally(() => {
+      const head = lane[0]!;
+      // A window can close inside ingress. The same submission then awaits its
+      // own serial Actor turn; never resubmit it or let a third slot pass it.
+      const worker = dispatch(head).then(() => head.amendment).finally(() => {
         running.delete(key);
         lanes.delete(key);
-        lane.shift();
-        count--;
+        count -= lane.splice(0, head.amendment ? 2 : 1).length;
         if (transport.signal.aborted) return;
         if (lane.length) lanes.set(key, lane);
         pump();
@@ -98,15 +108,26 @@ export function createTelegramInbox(options: InboxOptions) {
     }
   }
 
-  function enqueue(message: NormalizedTelegramMessage): boolean {
+  function enqueue(message: NormalizedTelegramMessage, steerable = false): boolean {
     const key = message.event.sessionId;
     const lane = lanes.get(key) ?? [];
     if (lane.some(slot => slot.message.event.messageId === message.event.messageId)) return true;
     if (count >= MAX_TOTAL || lane.length >= MAX_PER_CHAT || transport.signal.aborted) return false;
     scrubQuote(message.event);
-    lane.push({ message });
+    const head = lane.length === 1 ? lane[0] : undefined;
+    const slot: Slot = { message, steerable };
+    lane.push(slot);
     lanes.set(key, lane);
     count++;
+    if (head?.submitted && !head.edited && head.steerable && steerable) {
+      const original = head.message.event;
+      const next = message.event;
+      if (original.botUid && original.botUid === next.botUid && original.senderId === next.senderId
+        && original.platform === next.platform && original.sessionId === next.sessionId && original.threadId === next.threadId
+        && transportCanSteer(original)) {
+        head.amendment = dispatch(slot);
+      }
+    }
     pump();
     return true;
   }

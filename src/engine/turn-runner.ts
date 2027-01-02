@@ -27,7 +27,10 @@ import type {
   UnifiedImpulse,
   UnifiedMessageEvent,
 } from '../contracts.ts';
-import { mergeActorJobs, type ControlledSteerScheduler, type MergedActorBatch, type SteerRequest } from './actor.ts';
+import { mergeActorJobs, type ControlledSteerScheduler, type MergedActorBatch } from './actor.ts';
+import { createTurnSteering } from './turn-steer.ts';
+import { bindTransportJob } from './transport-steer.ts';
+import { GenerationSteer } from './generation-steer.ts';
 import { ingestAndEnrich } from './graph.ts';
 import { actionIdentity, beginActionTurn, turnActionPolicies } from './action-receipts.ts';
 import { createTurnAwareness, isActionInquiry, reminderAllowed, reminderReceipts } from './turn-awareness.ts';
@@ -37,6 +40,7 @@ import { turnMemePermitted } from './builtin-tools.ts';
 import { compileTurnMemory } from './turn-memory.ts';
 import { isBoundaryRequest, recordCheckpoint, runBoundaryRequest } from './conversation-boundary.ts';
 import { completeReminder } from './reminder-control.ts';
+import { checkReminderText, createReminderCheck } from './reminder-check.ts';
 import { batchTemporaryIntent, resolveTemporaryIntent, temporaryIntentSource } from './temporary-intent.ts';
 import { evaluateGovernanceGate, type GovernanceGateConfig } from './nodes/governance-gate.ts';
 import { evaluateSafetyGate, type SafetyScanImpulse } from './nodes/safety-gate.ts';
@@ -48,11 +52,13 @@ import {
   replacementForBlockedOutbound,
 } from './outbound-safety.ts';
 import { matchChatWakePrefix, matchCommandPrefix } from './wake-prefix.ts';
+import { controlClassifier, matchesGroupControl, requiresChatWakePrefix } from './turn-controls.ts';
 import { runReasonLoop } from './reason-loop.ts';
 import { boundOrDefaultPersona, createPersonaResolver, DEFAULT_PERSONA_NAME, personaContextOf, turnPersonaContexts, turnInputIds, turnToolCeilings } from './persona-resolve.ts';
 import { restrictPersonaTools } from './persona-tool-policy.ts';
 import { expandMessageReferences, type ReferenceLimits } from './reference-context.ts';
 import { recordFinish, traceImpulse } from './turn-trace.ts';
+import { createTurnRoute } from './turn-route.ts';
 import { impulseFromEvent, networkOfPlatform, scopeKeyOf, sessionIdOfScope, viewerOf, visibilityOfChat } from './scope.ts';
 import { parseScopeKey } from '../ledger/scope-key.ts';
 import { estimateTextTokens } from './token-estimate.ts';
@@ -63,7 +69,7 @@ import { directPrivateAuthor, personalMemoryOwner } from './personal-memory-owne
 import { isSocialControl, runSocialControl } from './social-control.ts';
 import { createSocialRoom, groupAddress, socialTarget } from './social-room.ts';
 import { participate } from './social-participation.ts';
-import { sameTaskFollowup, socialRoute } from './social-routing.ts';
+import { socialRoute } from './social-routing.ts';
 import type { InboundEnricher } from '../runtime/media-ingest.ts';
 import { createDeadline, raceWithSignal } from './timeout.ts';
 import { turnInputObserved, type TurnJobResult, type SourceInvalidation } from './contracts.ts';
@@ -147,37 +153,6 @@ interface EmptyMentionWait {
   expiresAt: number;
 }
 
-function requiresChatWakePrefix(chatType: 'private' | 'group', wake: WakeGateConfig): boolean {
-  return chatType === 'private' ? wake.privateWakePrefixRequired === true : Boolean(wake.chatWakePrefix?.trim());
-}
-
-/** Isolation is broader than authorization: a pasted code or a missing mandatory
- * prefix must stay local, even if the rule changes before the action commits. */
-function matchesGroupControl(impulse: UnifiedImpulse, wake: WakeGateConfig, botUid: string | undefined, expected: string): boolean {
-  const text = wakeTextOf(impulse, botUid ?? wake.botUid).trim();
-  const match = matchChatWakePrefix(text, wake.wakePrefixes, wake.chatWakePrefix);
-  return match.matched ? match.strippedText === expected : !requiresChatWakePrefix('group', wake) && text === expected;
-}
-
-/** Match only transport addressing understood by the wake gate, never hook-added text. */
-function dialogControlText(impulse: UnifiedImpulse, wake: WakeGateConfig, botUid?: string): string | undefined {
-  const text = wakeTextOf(impulse, botUid ?? wake.botUid).trim();
-  const match = matchChatWakePrefix(text, wake.wakePrefixes, wake.chatWakePrefix);
-  const control = (line: string) => isDialogControl({ ...impulse, text: line })
-    || (impulse.kind === 'message' && (impulse.chatType === 'private' || impulse.isAtBot)
-      && (isBoundaryRequest(line) || isActionInquiry(line)))
-    || (impulse.kind === 'message' && isSocialControl(line, wake.personaName) && ((impulse.chatType === 'group' && impulse.isAtBot)
-      || /确认相处/u.test(line)));
-  if (match.matched && control(match.strippedText)) return match.strippedText;
-  if (control(text)) return text;
-  // A textual name before a pasted confirmation is not a platform mention.
-  // Isolate it when queuing, without turning the name into authority to approve.
-  if (impulse.chatType === 'group') {
-    const pasted = /^(?:[^\r\n]{1,64}?[\s，,：:、!！?？~～。]+)((?:确认(?:恢复)?(?:相处|记忆|关心)|confirm memory)\s*[0-9a-f]{6,8})[。.!！]?$/iu.exec(text);
-    if (pasted) return pasted[1];
-  }
-}
-
 function canSteer(event: UnifiedMessageEvent, inbound: InboundMessage | undefined, wake: WakeGateConfig): boolean {
   const text = event.text.trim();
   if (requiresChatWakePrefix(event.chatType, wake) || (event.chatType === 'group' && !event.isAtBot && !event.isReplyToBot)
@@ -199,9 +174,9 @@ function canSteer(event: UnifiedMessageEvent, inbound: InboundMessage | undefine
 }
 
 /** 只覆盖 chat 调用归因；其余能力原样委托，避免把路由器实例拆散。 */
-function llmWithCaller(llm: LlmService, callerId: string, botId: string): LlmService {
+function llmWithCaller(llm: LlmService, callerId: string, botId: string, route: ReturnType<typeof createTurnRoute>, decision: Decision, scheduled: boolean): LlmService {
   return {
-    chat: (req) => llm.chat({ ...req, botId, callerId: req.callerId ?? callerId }),
+    chat: (req) => route.chat(llm, { ...req, botId, callerId: req.callerId ?? callerId }, decision, scheduled),
     resolveModelInfo: (task, model) => llm.resolveModelInfo(task, model),
     judge: (req) => llm.judge(req),
     embed: (req) => llm.embed(req),
@@ -236,11 +211,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
   }
   const pending = new Map<string, TurnBatchEntry>();
   const detachTraces = new Set<() => void>();
-  const activePersonas = new Map<ScopeKey, PersonaContext>();
-  const activeInputs = new Map<ScopeKey, { ids: string[]; interrupt: AbortController; threadId?: string }>();
   const social = createSocialRoom(db);
   const awareness = createTurnAwareness(ctx, db, now);
-  const activeGroup = new Map<ScopeKey, { event: UnifiedMessageEvent; managed: boolean }>();
+  const reminderCheck = createReminderCheck(ctx, db, now);
   const wakeStates = new Map<ScopeKey, WakeGateState>();
   const emptyMentionWaits = new Map<string, EmptyMentionWait>();
   const stablePrefixes = new Map<ScopeKey, string>();
@@ -333,18 +306,27 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     };
   }
 
-  function classifyControl(event: UnifiedMessageEvent, impulse: UnifiedImpulse, wake: WakeGateConfig) {
-    const local = dialogControlText(impulse, wake, event.botUid);
-    if (local !== undefined && !isIndirectDialogCandidate(local)) return { text: local, reminder: false };
-    const owner = ctx.get('reminderDialog');
-    if (owner && impulse.kind === 'message' && !event.forwarded && !event.synthetic
-      && (event.chatType === 'private' || event.isAtBot || event.isReplyToBot)) {
-      const raw = wakeTextOf(impulse, event.botUid ?? wake.botUid).trim();
-      const text = matchChatWakePrefix(raw, wake.wakePrefixes, wake.chatWakePrefix).strippedText;
-      if (owner.candidate(event, text, now())) return { text, reminder: true };
-    }
-    return { text: local, reminder: false };
-  }
+  const classifyControl = controlClassifier(ctx, now);
+  const steering = createTurnSteering({
+    actor, ctx, db, pipeline, governance, pending, now, isAdmin, enqueue: enqueueJob,
+    managed: scope => social.mode(scope) !== undefined,
+    counters: governanceStateFor,
+    candidate(job, event, inbound) {
+      const config = currentConfig();
+      const wake = wakeConfigFor(config, event.isAtBot ? job.scopeKey : undefined);
+      return internalScopeFor(scopeKeyOf(event), event, config) === job.scopeKey
+        && classifyControl(event, job.impulse, wake).text === undefined && canSteer(event, inbound, wake);
+    },
+    allowed({ impulse, scopeKey }, event, platformScopeKey, counters) {
+      const wake = wakeConfigFor(currentConfig(), event.isAtBot ? scopeKey : undefined);
+      return scanSafety(impulse).allowed && evaluateGovernanceGate({
+        impulse: { ...impulse, scopeKey: platformScopeKey },
+        config: governanceConfigFor(event, platformScopeKey, wake),
+        state: counters,
+        isKnownUser: impulse.senderId ? knownUser(impulse.senderId, impulse.network) : undefined,
+      }).route === 'allow';
+    },
+  });
 
   function internalScopeFor(
     scopeKey: ScopeKey,
@@ -403,8 +385,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       changed = true;
       // A compiled prompt may already contain a quote, an earlier turn or a
       // derived fact. Do not deliver a generation based on invalid evidence.
-      const active = activeInputs.get(key);
-      if (active && active.threadId === threadId) active.interrupt.abort();
+      steering.invalidate(key, threadId);
     }
     return changed;
   }
@@ -666,10 +647,20 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     // chat. They cannot grant permission to set or cancel a preference.
     const intentEvent = entries.length === 1 ? { ...leadEntry.event, text: originalText } : undefined;
     let withheldQuote = false;
+    // A bridge may report the same quote through both fields or several merged
+    // inputs. Scope and adapter are fixed for this synchronous pass only.
+    const checkedQuotes = new Map<string, boolean>();
+    const quoteHeld = (id: string | undefined) => {
+      if (!id) return false;
+      const known = checkedQuotes.get(id);
+      if (known !== undefined) return known;
+      const held = withheldMessage(db, scopeKey, event.platform, id)
+        || (scopeKey !== platformScopeKey && withheldMessage(db, platformScopeKey, event.platform, id));
+      checkedQuotes.set(id, held);
+      return held;
+    };
     for (const entry of entries) {
-      const withheld = [entry.event.replyToId, entry.event.quoted?.messageId].some(id => id && (
-        withheldMessage(db, scopeKey, event.platform, id)
-        || (scopeKey !== platformScopeKey && withheldMessage(db, platformScopeKey, event.platform, id))));
+      const withheld = quoteHeld(entry.event.replyToId) || quoteHeld(entry.event.quoted?.messageId);
       if (!withheld) continue;
       // Preserve the fact that this is a quote, never turn it into direct consent.
       entry.impulse.quoted = {};
@@ -724,6 +715,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       nodeStartedAt = at;
     };
     let socialAttempt = false;
+    const modelRoute = createTurnRoute();
     const trace = (): Omit<TurnTraceRecord, 'outcome' | 'finishedAt' | 'error'> => ({
       id: traceId,
       impulseId: impulse.id,
@@ -744,6 +736,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         network: impulse.network,
         callerId: usage?.callerId ?? (socialAttempt ? 'social' : callerId),
         mergedImpulseIds: batch.impulses.map((item) => item.id),
+        ...(!privateControl && !socialAttempt ? { modelRoute: modelRoute.snapshot() } : {}),
         ...(cachePrefixHash ? { cachePrefixHash } : {}),
         ...(usage?.ttftMs !== undefined ? { ttftMs: usage.ttftMs } : {}),
         timings: {
@@ -808,6 +801,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         && (reportMode || outcomes.length || endActionTurn) && !gates.some(g => g.reason === 'sensitive_word_outbound')) {
         awareness.remember({ event, impulse, personaContext, outcome: outcomes[0], sourceId: impulse.id, mode: reportMode,
           content: typeof committedContent === 'object' ? committedContent : undefined });
+        if (result !== 'blocked' && result !== 'aborted') {
+          reminderCheck.confirm({ event, impulse, personaContext, signal }, reminderReceipts(event));
+        }
       }
       if (result === 'committed' && committedContent && personaContext && !privateControl && !sourceHold && !scheduled
         && !impulse.skipMemory && !signal.aborted && heldIds.length && outcomes.some(o => o.ok && o.atomIds.length)
@@ -1299,6 +1295,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       // decider（ext-session-rules 等）显式指定的人格优先；否则走会话绑定/默认人格。
       personaId = personaResolver.resolve({
         scopeKey,
+        onSource: modelRoute.persona,
         ...(req.decision.personaId ? { preferredId: req.decision.personaId } : {}),
       });
       const persona = personas.get(personaId);
@@ -1309,7 +1306,6 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         decision.decidedBy.model = 'persona';
       }
       turnPersonaContexts.set(event, personaContext);
-      activePersonas.set(scopeKey, personaContext);
       const admittedIdentity = actionIdentity(event);
       const policy = options.governance;
       const selectedRule = policy.getRule(event.sessionId, event.chatType);
@@ -1358,8 +1354,12 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
           ? await completeReminder(ctx, event, controlText, impulse.id, decision, persona, now(), signal) : undefined;
         let answer: string | undefined;
         if (inquiry) {
-          answer = localDirect ? awareness.answer({ event, impulse: { ...impulse, text: controlText }, personaContext },
-            { ...decision, allowedTools: restrictPersonaTools(persona, decision.allowedTools) }) : '请在原会话直接询问。';
+          if (!localDirect) answer = '请在原会话直接询问。';
+          else {
+            const input = { event, impulse: { ...impulse, text: controlText }, personaContext, signal };
+            const allowed = { ...decision, allowedTools: restrictPersonaTools(persona, decision.allowedTools) };
+            answer = checkReminderText(controlText) ? await reminderCheck.answer(input, allowed) : awareness.answer(input, allowed);
+          }
         } else if (reminder) {
           answer = step?.text ?? '提醒请求已失效，请在原会话重新提出。';
         } else if (boundary) {
@@ -1413,11 +1413,23 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         }
       }
       persistInbound(true);
-      activeInputs.set(scopeKey, { ids: heldIds, interrupt, threadId: event.threadId });
       turnInputIds.set(event, heldIds);
       const cleanWindow = needsCleanWindow(db, privacy, viewer, personaContext, impulse);
       const groupTurn = managed ? social.addressed(cognitive, event, impulse, persona, now()) : undefined;
-      if (event.chatType === 'group' && (!managed || groupTurn)) activeGroup.set(scopeKey, { event, managed });
+      let deferredReasoning = '';
+      const generationSteer = new GenerationSteer(() => { deferredReasoning = ''; });
+      steering.enter(scopeKey, {
+        lead: batch.lead,
+        event, threadId: event.threadId, platformScopeKey, ids: heldIds, interrupt, owner: personaContext, managed, generation: generationSteer,
+        stillCurrent: () => !closed && !signal.aborted && actionIdentity(event) === admittedIdentity
+          && ctx.get('cognitive') === cognitive && linkedStillAllowed?.() !== false
+          && boundOrDefaultPersona(personas, scopeKey)?.id === originalBinding
+          && personas.get(persona.id)?.memoryMode === persona.memoryMode
+          && policy.getRule(event.sessionId, event.chatType)?.personaId === selectedRule?.personaId,
+        enabled: !scheduled && !control && (!managed || !!groupTurn) && impulse.kind === 'message'
+          && entries.every(entry => !entry.event.synthetic && !entry.event.skipMemory && !entry.event.forwarded
+            && !entry.event.observeOnly && entry.event.senderId === batch.lead.actorUid),
+      });
       if (groupTurn) {
         gates[gates.length - 1] = { node: 'compile_working_memory', allowed: true, reason: `social_route:${groupTurn.route}` };
       }
@@ -1473,7 +1485,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       const userText = [frame.segments[2]?.text ?? '', frame.segments[3]?.text ?? '']
         .filter((part) => part.trim().length > 0)
         .join('\n\n');
-      let deferredReasoning = '';
+      const present: UnifiedMessageEvent['onProgress'] = event.onProgress && (progress => {
+        generationSteer.presented();
+        event.onProgress?.(progress);
+      });
       const forwardProgress: UnifiedMessageEvent['onProgress'] = turnConfig.alsoUseInResponse !== false && event.onProgress
         ? (progress) => {
             // Do not disable WebChat streaming just because review is on with
@@ -1482,7 +1497,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
               try {
                 const policy = pipeline.getSafetyPolicy?.();
                 if (policy && Array.isArray(policy.blockedWords) && policy.blockedWords.length === 0
-                  && typeof policy.replyText === 'string') event.onProgress?.(progress);
+                  && typeof policy.replyText === 'string') present?.(progress);
               } catch { /* No verified policy, no live preview. */ }
               return;
             }
@@ -1505,9 +1520,9 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
                 return;
               }
             }
-            event.onProgress?.(progress);
+            present?.(progress);
           }
-        : event.onProgress;
+        : present;
       const reasonStartedAt = now();
       let proposedReminder = false;
       // A streamed follow-up is not a receipt. Do not preview contradictory
@@ -1518,7 +1533,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       });
       endActionTurn = beginActionTurn(event, impulse.id);
       const reason = await runReasonLoop({
-        llm: llmWithCaller(options.llm, callerId, event.platform),
+        llm: llmWithCaller(options.llm, callerId, event.platform, modelRoute, decision, scheduled),
         onFirstChatRequest: () => {
           if (entries.length === 1 && !compiled.restricted && !scheduled && personaContext && scopeKey === platformScopeKey
             && impulse.meta?.sessionOnly !== true && cognitive.longTermMode === 'full' && recall && getRecall() === recall
@@ -1558,6 +1573,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         ...(ctx.storage?.dataDir ? { dataDir: ctx.storage.dataDir } : {}),
         ...(config.pollingTools ? { pollingTools: config.pollingTools } : {}),
         ...(referenceImages.length ? { referenceImages } : {}),
+        generationSteer,
         drainSteer: () => actor.drainSteer(scopeKey, batch.lead.actorUid),
       });
       reasonMs = now() - reasonStartedAt;
@@ -1688,12 +1704,10 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
       detachTraces.delete(recordDetached);
       endActionTurn?.();
       turnInputIds.delete(event);
-      if (activeInputs.get(scopeKey)?.interrupt === interrupt) activeInputs.delete(scopeKey);
+      steering.leave(scopeKey, interrupt);
       turnPersonaContexts.delete(event);
       turnToolCeilings.delete(event);
       turnActionPolicies.delete(event);
-      if (activeGroup.get(scopeKey)?.event === event) activeGroup.delete(scopeKey);
-      if (personaContext && activePersonas.get(scopeKey) === personaContext) activePersonas.delete(scopeKey);
     }
   }
 
@@ -1787,88 +1801,8 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
     async submit(event, inbound, signal, onTurnStart): Promise<TurnJobResult> {
       const job = makeJob(event, signal ?? (onTurnStart ? new AbortController().signal : undefined));
       if (closed) throw new Error('turn runner closed');
-      if (signal || onTurnStart) return enqueueJob(job, event, inbound, onTurnStart);
-      const activeKey = actor.running(job.scopeKey);
-      const prefix = `${job.scopeKey}:`;
-      const targetActorUid = activeKey?.startsWith(prefix)
-        ? activeKey.slice(prefix.length)
-        : undefined;
-      const wake = wakeConfigFor(currentConfig(), targetActorUid && event.isAtBot ? job.scopeKey : undefined);
-      const sameConversation = () => {
-        if (event.chatType !== 'group') return activeInputs.get(job.scopeKey)?.threadId === event.threadId;
-        const turn = activeGroup.get(job.scopeKey);
-        if (!turn) return false;
-        const active = turn.event;
-        if (active.threadId !== event.threadId || active.platform !== event.platform) return false;
-        if (!turn.managed && !social.mode(scopeKeyOf(event))) return true;
-        if (active.senderId !== event.senderId
-          || event.segments?.some(part => ['at', 'mention'].includes(part.type) && (!event.botUid || String(part.data.qq) !== event.botUid))) return false;
-        return socialRoute(active) === 'task' && sameTaskFollowup(active.text, event.text);
-      };
-      if (targetActorUid && sameConversation() && classifyControl(event, job.impulse, wake).text === undefined && canSteer(event, inbound, wake)) {
-        // Register before steer(): the actor can synchronously hand a refused
-        // offer to enqueueJob. Withdrawal of an unconsumed offer is local to it.
-        const interrupt = new AbortController();
-        const offer: TurnBatchEntry = { event, impulse: job.impulse, platformScopeKey: scopeKeyOf(event), interrupt };
-        const startedAt = now();
-        const withdrawn = (): TurnJobResult => ({ ids: [job.id], status: 'aborted', outcome: 'aborted', startedAt, finishedAt: now() });
-        let nextRun: Promise<TurnJobResult> | undefined;
-        const followup = (): Promise<TurnJobResult> => (nextRun ??= offer.withdrawn
-          ? Promise.resolve(withdrawn()) : enqueueJob(job, event, inbound));
-        const request: SteerRequest = {
-          id: job.id,
-          scopeKey: job.scopeKey,
-          targetActorUid,
-          senderId: job.actorUid,
-          text: job.impulse.text,
-          receivedAt: job.impulse.receivedAt,
-          isAdmin: isAdmin(event),
-          commit: async (activeSignal, inject) => {
-            const { impulse, scopeKey } = job;
-            const platformScopeKey = scopeKeyOf(event);
-            const sameSender = job.actorUid === targetActorUid;
-            const counters = governanceStateFor(event, platformScopeKey, now());
-            if (!counters) return;
-            const canInject = () => {
-              if (offer.withdrawn || activeSignal?.aborted || !sameConversation() || (!sameSender && !isAdmin(event))) return false;
-              const liveWake = wakeConfigFor(currentConfig(), event.isAtBot ? scopeKey : undefined);
-              if (classifyControl(event, impulse, liveWake).text !== undefined || !canSteer(event, inbound, liveWake)) return false;
-              if (!scanSafety(impulse).allowed) return false;
-              return evaluateGovernanceGate({
-                impulse: { ...impulse, scopeKey: platformScopeKey },
-                config: governanceConfigFor(event, platformScopeKey, liveWake),
-                state: counters,
-                isKnownUser: impulse.senderId ? knownUser(impulse.senderId, impulse.network) : undefined,
-              }).route === 'allow';
-            };
-            if (!canInject() || await raceWithSignal(pipeline.runGuards(event), interrupt.signal) || !canInject()) return;
-            const owner = activePersonas.get(scopeKey);
-            const ledger = ctx.get('cognitive');
-            if (!owner || !ledger) return;
-            const active = activeInputs.get(scopeKey);
-            if (!active || active.interrupt.signal.aborted) return;
-            const stored = ingestAndEnrich(db, { ...impulse, meta: { ...impulse.meta, modelUse: 'pending' } },
-              owner.memoryMode === 'persona' ? owner.personaId : undefined, [], ledger.longTermMode === 'full');
-            if (!stored.persisted) return;
-            active.ids.push(impulse.id);
-            inject(!sameSender);
-          },
-          followup: () => followup().then(() => undefined),
-        };
-        pending.set(job.id, offer);
-        try {
-          const receipt = actor.steer(request);
-          if (!await raceWithSignal(receipt.consumed, interrupt.signal)) return followup();
-          return { ids: [job.id], status: 'completed', startedAt, finishedAt: now() };
-        } catch (error) {
-          if (offer.withdrawn) return withdrawn();
-          throw error;
-        } finally {
-          // A follow-up already owns its own pending entry; do not detach it.
-          if (pending.get(job.id) === offer) pending.delete(job.id);
-        }
-      }
-      return enqueueJob(job, event, inbound);
+      if (onTurnStart || (signal && !bindTransportJob(event, job))) return enqueueJob(job, event, inbound, onTurnStart);
+      return steering.submit(job, event, inbound);
     },
 
     shutdown(): Promise<void> {
@@ -1879,8 +1813,7 @@ export function createTurnRunner(options: TurnRunnerOptions): TurnRunner {
         pending.clear();
         awareness.close();
         social.close();
-        activeGroup.clear();
-        activePersonas.clear();
+        steering.clear();
         wakeStates.clear();
         for (const wait of emptyMentionWaits.values()) clearTimeout(wait.timer);
         emptyMentionWaits.clear();

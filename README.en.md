@@ -3,7 +3,7 @@
 <p align="center"><strong>A self-hosted AI assistant with long-term memory you can trace back to the conversation.</strong></p>
 
 <p align="center">
-  <a href="docs/subsystems/updates.md"><img alt="Development build 2.7.0-dev" src="https://img.shields.io/badge/Kenshio-v2.7.0--dev-117d79"></a>
+  <a href="https://github.com/wzken/kenshio/releases/tag/v2.7.0"><img alt="Stable release 2.7.0" src="https://img.shields.io/badge/Kenshio-v2.7.0-117d79"></a>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 
 ## Start with Docker Compose
 
-> **2.7.0-dev is a development build. There is no new release package to download yet.** Only the [source tag](https://github.com/wzken/kenshio/tree/v2.6.0) and [historical notes](CHANGELOG.md) for v2.6.0 are retained, not the old release assets. The steps below build from source.
+> **[Kenshio v2.7.0 stable](https://github.com/wzken/kenshio/releases/tag/v2.7.0)** · For a non-container install, download `Kenshio-v2.7.0-full.zip` and [verify the signature and archive digest](https://github.com/wzken/kenshio/blob/v2.7.0/docs/changes/update-release.md). GitHub's Source code archives are not the complete distribution. The Compose steps below build from source.
 >
 > **Ledger schema 9 cannot be upgraded in place to [schema 10](docs/changes/memory-p7.md).** Both startup and update preflight reject incompatible data. Keep the old code and data together. Use a separate Compose project, empty data directory and fresh volumes for testing.
 
@@ -54,6 +54,6 @@ By default Kenshio checks GitHub for stable releases and **notifies without inst
 
 The console serves plain HTTP. Use an SSH tunnel or an HTTPS reverse proxy for remote access. Self-hosting does not prevent configured models and tools from receiving data. See the [security policy](.github/SECURITY.md).
 
-Back up more than the SQLite database: configuration, WebChat history, media, plugins and workspace files are separate. Default Compose uses a named volume for workspaces. **No legacy migration is provided.** Verify a copy before replacing an installation. Maintenance restores require an exact version match. SDK contract `3`, ledger schema `10` and application version `2.7.0-dev` are independent.
+Back up more than the SQLite database: configuration, WebChat history, media, plugins and workspace files are separate. Default Compose uses a named volume for workspaces. **No legacy migration is provided.** Verify a copy before replacing an installation. Online maintenance restores require matching build, source, revision, ledger and SDK identities. Old backups or images without a revision require manual review. SDK contract `3`, ledger schema `10` and application version `2.7.0` are independent.
 
 [Architecture](docs/ARCHITECTURE.md) · [Plugin development](docs/guide/plugin-dev.md) · [Contributing](.github/CONTRIBUTING.md) · [MIT license](LICENSE)

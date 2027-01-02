@@ -32,7 +32,7 @@ function policyOf({ update }) {
 // An optional window applies to ALL mailbox installs, not just requests
 // claiming to be automatic. Crossing a release line needs an exact host pin.
 export function permitted(policy, update, current, candidate, automatic, now) {
-  if (!policy.allowApply || (policy.window && !inMaintenanceWindow(policy.window, now))) return false;
+  if (candidate.pluginReview || !policy.allowApply || (policy.window && !inMaintenanceWindow(policy.window, now))) return false;
   const patch = policy.channel === 'stable' && stablePatch(current.version, candidate.version);
   if (automatic && !(policy.autoAllowed && patch)) return false;
   return update.approvedDigest !== undefined ? update.approvedDigest === candidate.digest : patch;
@@ -46,12 +46,20 @@ export function validRequest(req, current, channel, now, waiting = false) {
     && typeof req.version === 'string' && ['beta', 'stable'].includes(versionChannel(req.version));
 }
 
-function alive(root, config, current, draining, since = 0) {
+function heartbeat(root, config, current) {
   const hb = mailbox(root, config.botUid, 'runtime.json');
-  return hb?.version === current.version && hb.revision === current.revision && hb.safeMode === false
-    && hb.idle === true && hb.draining === draining && Number.isSafeInteger(hb.pid) && hb.pid > 1
-    && Number.isSafeInteger(hb.at) && hb.at >= since && hb.at <= Date.now() && Date.now() - hb.at < 10000
-    && Array.isArray(hb.plugins) && config.requiredPlugins.every(id => hb.plugins.includes(id));
+  if (hb?.version === current.version && hb.revision === current.revision && hb.safeMode === false
+    && Number.isSafeInteger(hb.pid) && hb.pid > 1 && Number.isSafeInteger(hb.at) && hb.at <= Date.now() && Date.now() - hb.at < 10000
+    && Array.isArray(hb.plugins) && hb.plugins.every(id => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(id))) return hb;
+}
+
+function alive(root, config, current, draining, since = 0) {
+  const hb = heartbeat(root, config, current);
+  return hb?.idle === true && hb.draining === draining && hb.at >= since && config.requiredPlugins.every(id => hb.plugins.includes(id)) ? hb : undefined;
+}
+
+function reviewReason(count) {
+  return `${count} 个已启用或仍运行的用户或未识别插件不在离线演练范围，后台写入未核实。请在宿主核对后手动安装。`;
 }
 
 function verifiedCandidate(state, record, publicKey) {
@@ -83,6 +91,10 @@ function publish(host, root, policy, record) {
     status.allowApply = policy.allowApply && (update.approvedDigest !== undefined ? update.approvedDigest === id
       : policy.channel === 'stable' && stablePatch(readInstalled(root).version, record.version));
     if (!status.allowApply) status.reason = '演练已通过，需部署主机授权此版本。';
+  }
+  if (record.pluginReview) {
+    status.allowApply = status.autoAllowed = false;
+    if (phase === 'ready') status.reason = reviewReason(record.pluginReview.count);
   }
   writeRecord(host.state, receiptName, record);
   writeRecord(controlDir(root), 'status.json', status, 0o644);
@@ -132,6 +144,11 @@ async function execute(host, command, confirm, fetchImpl) {
     return persist(waiting ? { ...previous, phase: 'failed', reason: '等待已过期，请在宿主重新确认。' } : previous);
   }
   const apply = bot ? req.action === 'apply' : command === 'apply';
+  // The mailbox cannot certify a human, even with automatic:false and a
+  // pinned release. Keep the review available to the independent operator.
+  if (bot && apply && previous.phase === 'ready' && previous.pluginReview) {
+    return persist({ ...previous, acknowledged: req.nonce, seenAt: req.at });
+  }
   // Never permit a writable mailbox to fill state/ with repeated downloads of
   // one release. A failed attempt needs a new release or an operator preview.
   if (bot && !apply && prior.revision === revision && prior.targetRevision === req.targetRevision
@@ -182,12 +199,27 @@ async function execute(host, command, confirm, fetchImpl) {
     }
     requireHost(record.version === target.version && record.targetRevision === target.revision, 'release changed');
     const { build, stagedDir } = verifiedCandidate(state, record, config.update.publicKey);
-    const check = async ({ currentDir, phase }) => {
+    let drainedPlugins;
+    const check = async ({ currentDir, phase, runningPlugins }) => {
       requireHost(currentDir === root && activeRoot(hostDir) === root, 'installation changed');
       verifiedCandidate(state, record, config.update.publicKey);
+      let pluginReview;
       const report = await preflight({ root, current, candidateRoot: stagedDir, build, stageDir: state,
-        dataDir: path.join(root, 'data'), pluginsDir: path.join(root, 'plugins'), phase });
+        dataDir: path.join(root, 'data'), pluginsDir: path.join(root, 'plugins'), phase,
+        runningPlugins: phase === 'initial' ? heartbeat(root, config, current)?.plugins : runningPlugins ?? drainedPlugins,
+        onUserPlugins(ids) {
+          // A bounded private sample fits the 32 KiB receipt limit. Bind the
+          // entire set, including anything outside that sample, to preview.
+          if (ids.length) pluginReview = { count: ids.length, ids: ids.slice(0, 64), digest: hash(JSON.stringify(ids)) };
+        } });
       if (!report.ok) reason = report.issues[0];
+      else if (apply && (pluginReview?.digest !== previous.pluginReview?.digest || (bot && pluginReview))) {
+        reason = '需要人工核对的用户插件有变化，请在宿主重新预览并确认后台写入。';
+        return { ok: false, issues: [reason] };
+      } else if (!apply && pluginReview) {
+        record = { ...record, pluginReview, reason: reviewReason(pluginReview.count) };
+        persist(record);
+      }
       return report;
     };
     const authorized = () => activeRoot(hostDir) === root && hash(JSON.stringify(JSON.parse(trusted(path.join(hostDir, 'host.json'))))) === fingerprint
@@ -202,7 +234,9 @@ async function execute(host, command, confirm, fetchImpl) {
       lease = dir;
       for (let i = 0; i < 20; i++) {
         await delay(250);
-        if (!alive(root, config, current, true, since)) continue;
+        const pulse = alive(root, config, current, true, since);
+        if (!pulse) continue;
+        drainedPlugins = pulse.plugins;
         requireHost(authorized(), 'authority changed');
         persist({ ...record, phase: 'applying', reason: '即将停机复核、快照与切换。' });
         return true;
@@ -216,7 +250,8 @@ async function execute(host, command, confirm, fetchImpl) {
     uncertain = true;
     const next = activeRoot(hostDir);
     requireHost(outcome.status === 'activated' && readInstalled(next).revision === build.revision, 'active release mismatch');
-    const verified = publish(host, next, policy, { ...base, phase: 'verified', revision: build.revision, seenAt: Date.now(), acknowledged: req?.nonce });
+    const verified = publish(host, next, policy, { ...base, phase: 'verified', reason: outcome.reason,
+      revision: build.revision, seenAt: Date.now(), acknowledged: req?.nonce });
     uncertain = false;
     return verified;
   } catch (error) {

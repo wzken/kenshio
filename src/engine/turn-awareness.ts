@@ -12,10 +12,11 @@ import { scopeKeyOf, viewerOf, visibilityOfChat } from './scope.ts';
 import { excludedSpeakers } from './social-control.ts';
 import { groupAddress } from './social-room.ts';
 import { verifiedTaskProgress } from './task-progress.ts';
+import { checkReminderText } from './reminder-check.ts';
 
 const task = /^(?:查看)?后台任务\s+([a-zA-Z0-9_.:-]{1,128})\s*(?:的)?(?:进度|状态)[？?]?$/u;
 const inquiry = /^(?:你)?(?:刚才|刚刚|上次)(?:你)?(?:都)?(?:干嘛了|(?:干|做)了(?:点|些)?什么|做什么了|为什么(?:没(?:有)?回(?:复)?我?|发(?:了)?(?:那张图|表情包|语音)|插话)|怎么没(?:有)?回(?:复)?我?|是不是发了(?:图|表情包|语音)|发了什么|提醒(?:设好|创建成功)了吗)[。？?！!]?$/u;
-export function isActionInquiry(text: string) { return inquiry.test(text.trim()) || task.test(text.trim()); }
+export function isActionInquiry(text: string) { return inquiry.test(text.trim()) || task.test(text.trim()) || checkReminderText(text); }
 
 const reminderNames = new Map([['reminder.create', '创建提醒'], ['reminder.edit', '修改提醒'], ['reminder.cancel', '取消提醒']]);
 const toolNames = new Map([['reminder.create', 'schedule_task'], ['reminder.edit', 'edit_task'], ['reminder.cancel', 'cancel_task']]);

@@ -6,6 +6,8 @@ Ledger 持有认知原子、关系边、核心记忆块和检索索引。隐私�
 
 ## 主运行路径
 
+[引用否决索引](../changes/p20-quotes.md)是非唯一、可选的加速结构，仅在创建新账本时自动安装。已有格式 10 账本保持校验模式。引用撤回判断不依赖会过期的 outbox，不跨轮缓存结果。
+
 [群表情共享许可](../../src/runtime/meme-sharing.ts)由 `media-runtime` 自有表维护，不改变原话可见性。若有来源，只在同群共享记忆分区按隐私墙、原话状态、同图关联、学习和审核隔离、成员退出重新核验。独立人格来源不跨群，不为诊断查询隔离分区。授权仅产生有限的公共图片元数据；发布提交后用副本另建向量，不复用源向量。撤回不删除原话。见 [P16](../changes/hybrid-p16.md)。
 
 `src/ledger/service.ts` 提供 append、查询和事实更替操作；`src/ledger/privacy.ts` 为查询生成范围条件并执行逐原子 `canRead` 判定；`src/ledger/recall.ts` 通过 FTS、向量、关系图和别名通道召回；`src/ledger/supersede.ts` 将新事实与旧事实关联。SQLite schema 与触发器由 `src/ledger/schema.ts` 和索引初始化负责。

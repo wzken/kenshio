@@ -102,9 +102,13 @@ function identity(build) {
   return { revision: sha, version, ledgerSchema };
 }
 
+function validPlugins(ids) {
+  return Array.isArray(ids) && ids.every(id => typeof id === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(id));
+}
+
 function healthy(report, expected, requiredPlugins) {
   requireHost(isDeepStrictEqual(identityFields(report), expected) && report.safeMode === false && report.workspace === true
-    && Array.isArray(report.plugins) && requiredPlugins.every(id => report.plugins.includes(id)), 'health mismatch');
+    && validPlugins(report.plugins) && requiredPlugins.every(id => report.plugins.includes(id)), 'health mismatch');
 }
 
 function identityFields({ revision, version, ledgerSchema }) { return { revision, version, ledgerSchema }; }
@@ -132,7 +136,7 @@ function finish(host, transaction, result) {
   syncPath(host.state);
 }
 
-function start(host, tx, releaseDir, expected, phase) {
+function start(host, tx, releaseDir, expected, phase, previousPlugins) {
   requireHost(active(host) === releaseDir, 'unexpected release');
   // Once systemd may start a production process even a lost reply is irreversible.
   tx.phase = phase;
@@ -140,7 +144,23 @@ function start(host, tx, releaseDir, expected, phase) {
   const report = call(host, 'start', { releaseDir });
   healthy(report, expected, [...core, ...host.requiredPlugins]);
   requireHost(report.live === true && active(host) === releaseDir, 'running release not confirmed');
+  // The service is already live. A non-critical difference is an operator
+  // warning, not an activation failure or a reason to restore old data.
+  let reason;
+  if (phase === 'opening') {
+    if (!validPlugins(previousPlugins) || !previousPlugins.length) {
+      reason = '必要插件已运行，未取得切换前的插件清单，无法核对其他插件，请在宿主检查。';
+    } else {
+      const before = new Set(previousPlugins), after = new Set(report.plugins);
+      const missing = [...before].filter(id => !after.has(id)).sort();
+      const added = [...after].filter(id => !before.has(id)).sort();
+      tx.plugins = { missing, added };
+      if (missing.length) reason = `服务已开启，部分功能已降级：${missing.length} 个原运行插件未运行，新增 ${added.length} 个。请在宿主核对，勿倒库。`;
+      else if (added.length) reason = `原运行插件均在运行，新增 ${added.length} 个，请在宿主核对。`;
+    }
+  }
   finish(host, tx, phase === 'opening' ? 'activated' : 'recovered');
+  return reason;
 }
 
 function rollback(host, tx) {
@@ -187,8 +207,8 @@ export async function activateUpdate({ hostDir, stagedDir, current, target, pref
     const snapshot = path.join(host.state, `snapshot-${tx.id}`);
     const work = path.join(host.state, `work-${tx.id}`);
     const prepared = path.join(work, 'prepared');
-    const check = async phase => {
-      const report = await preflight({ currentDir: old, stagedDir, stateDir: host.state, phase });
+    const check = async (phase, runningPlugins) => {
+      const report = await preflight({ currentDir: old, stagedDir, stateDir: host.state, phase, runningPlugins });
       requireHost(report?.ok === true && active(host) === old
         && isDeepStrictEqual(read(path.join(old, 'build-info.json')), current)
         && isDeepStrictEqual(read(path.join(stagedDir, 'build-info.json')), target), 'preflight or identity mismatch');
@@ -223,7 +243,7 @@ export async function activateUpdate({ hostDir, stagedDir, current, target, pref
         tx.snapshot = copyVerified(old, snapshot);
         tx.oldTree = releaseTree(snapshot);
         save(host.journal, tx);
-        await check('stopped');
+        await check('stopped', stopped.plugins);
         requireHost(oldCode(old) === tx.oldCode && tree(stagedDir, { code: true, normalize: true }) === code
           && tree(prepared, { code: true }) === withDeps,
           'candidate changed');
@@ -239,8 +259,8 @@ export async function activateUpdate({ hostDir, stagedDir, current, target, pref
         probe(host, 'canary', next, next, tx.target, work);
         fence(host);
         requireHost(tree(next) === tx.newTree && tree(old) === tx.snapshot && tree(snapshot) === tx.snapshot, 'write during canary');
-        start(host, tx, next, tx.target, 'opening');
-        return ok('activated');
+        const reason = start(host, tx, next, tx.target, 'opening', stopped.plugins);
+        return { ...ok('activated'), ...(reason ? { reason } : {}) };
       } catch {
         try { rollback(host, tx); } catch { throw manual(); }
         throw Object.assign(new Error('update: activation failed; previous release recovered, target quarantined'), { code: 'UPDATE_ROLLED_BACK' });

@@ -13,6 +13,7 @@ export type { PluginJsonStore, PluginJsonStoreOptions } from './plugin-kit.ts';
 export { buildFtsMatchQuery, rrfFuse } from './plugins/storage-sqlite/segmenter.ts';
 export { parseScopeKey, SAFE_SCOPE_KEY_RE } from './ledger/scope-key.ts';
 export { assertBackupLedger } from './ledger/schema.ts';
+export { assertBundledStorage } from './plugins/storage-sqlite/layout.ts';
 export { checkBackupMedia } from './ledger/backup-media.ts';
 export { registerPersonaSnapshotCleanup } from './studio/persona-api.ts';
 export { scopeKeyOf } from './engine/scope.ts';

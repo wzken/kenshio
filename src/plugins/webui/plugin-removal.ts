@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { SAFE_PLUGIN_ID_RE } from '../../runtime/plugin-targets.ts';
 import type { SavedPluginConfig } from '../../runtime/plugin-config-file.ts';
 import { bundles } from '../../shared/bundles.ts';
+import { serviceReview, type PluginImpact } from './plugin-impact.ts';
 import { readInstallSource } from './plugin-install.ts';
 import { readPackageDirectory } from './plugin-package-schema.ts';
 import { inspectRemovalPath, type RemovalPath, type RemovalRoots } from './plugin-removal-files.ts';
@@ -29,6 +30,7 @@ export interface RemovalPreview {
   enabled: boolean;
   canClearData: boolean;
   dataPaths: string[];
+  impact: PluginImpact;
 }
 
 export interface RemovalResult {
@@ -78,6 +80,7 @@ interface Pending {
   preview: RemovalPreview;
   entry: ManagedUserPlugin;
   state: ReturnType<typeof describe>;
+  services: ReturnType<typeof serviceReview>;
   config: SavedPluginConfig | undefined;
   paths: Target[];
 }
@@ -100,13 +103,17 @@ export class RemovalReviews {
     if (canClearData) areas.push('private', 'cache');
     const paths = areas.map(area => ({ area, id, identity: inspectRemovalPath(roots, { area, id }) }));
     const token = randomBytes(24).toString('hex');
+    const services = serviceReview(entry.fiber);
     const preview: RemovalPreview = {
       token, expiresAt: Date.now() + 300_000, id, enabled, canClearData,
       action: kind === 'package' ? 'uninstall' : 'reset',
+      impact: { ...services.summary, addedPermissions: [],
+        ...(kind === 'package' ? { currentVersion: entry.manifest?.version } : {}),
+        removedPermissions: kind === 'package' ? [...(entry.manifest?.permissions ?? [])] : [] },
       dataPaths: canClearData ? [`data/plugin-data/${id}/`, `data/cache/${id}/`] : [],
     };
     if (this.pending.size >= 12) this.pending.delete(this.pending.keys().next().value!);
-    this.pending.set(token, { preview, entry, state, config: structuredClone(config), paths });
+    this.pending.set(token, { preview, entry, state, services, config: structuredClone(config), paths });
     return structuredClone(preview);
   }
 
@@ -130,6 +137,9 @@ export class RemovalReviews {
       }
     };
     if (!isDeepStrictEqual(config, pending.config)) throw new Error('插件配置已变化，请重新预览');
+    // Only before unload. The second filesystem check runs after teardown,
+    // when the reviewed services and consumers should no longer be live.
+    if (!isDeepStrictEqual(serviceReview(entry.fiber), pending.services)) throw new Error('服务依赖已变化，请重新预览');
     verify();
     return { action: pending.preview.action, deleteConfig, deleteData, deleteSnapshots, paths, verify };
   }

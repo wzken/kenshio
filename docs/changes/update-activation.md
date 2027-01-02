@@ -104,9 +104,9 @@ node scripts/update.mjs recover --host /srv/kenshio
 
 1. [外层入口](../../scripts/update.mjs) 核验来源、版本、原文摘要及授权，提供 `activateUpdate({hostDir, stagedDir, current, target, preflight, idle, rehearseOnly})` 所需的真实目录和回调。[主机事务](../../scripts/update/activate.mjs) 在目录 inode 上持非阻塞 `flock`；未完成的 `state/activation.json` 禁止新事务。`preflight` 在 `initial` 和 `stopped` 各调用一次，只有 `{ok:true}` 放行。
 2. 从暂存目录复制独立版本，固定 `adapter prepare` 只准备依赖。`rehearse` 用独立数据、插件副本和非特权网络命名空间启动[实际精简内核](../../scripts/update/activation-probe.mjs)。只装配核心会话、存储、平台基础、媒体、治理、回合及无监听 WebUI，禁用户扩展、连接生命周期、长期整理、主动任务、Jobs、维护与 cron；不以此声称验证了全部生产扩展和账号。必须确认实际账本结构、非安全模式、必要核心 ID 和工作区创建能力。`rehearseOnly` 到此返回 `rehearsed`，不停止生产。
-3. `idle()` 由外层签发限时排空请求并等待心跳；[示例适配器](../../scripts/update/activation-linux.mjs) `stop` 前独立检查本次租约、当前提交、剩余时间大于 60 秒、心跳时间、调用进程身份、账本和空闲状态。拒绝新回合不意味着所有第三方插件都支持排空；有独立后台写入或外发的插件须提供可信空闲检查，否则不要启用自动切换。
+3. [插件影响预检](p25-host-impact.md)发现已启用的用户目录包或当前发行声明外的运行插件时，准备仍可完成，但所有信箱安装均关闭，包括自报手动的请求。请在部署主机核对私有记录、独立后台写入与外发，再由操作员本人执行 `apply --confirm`。`idle()` 由外层签发限时排空请求并等待心跳；[示例适配器](../../scripts/update/activation-linux.mjs) `stop` 前独立检查本次租约、当前提交、剩余时间大于 60 秒、心跳时间、调用进程身份、账本、必要插件和空闲状态。
 4. 持久化 `stopping` 之后 `stop` 先写封闭标记再停 unit；`fence` 验证标记、unit inactive、专用 UID 无进程。以最终静止树制作 `state/snapshot-<id>`，逐文件复制并独立重读 SHA-256 复核，再次预检。`data/`、`plugins/`、`core/`、可选 `models/` 和 `.env` 复制到候选；不继承旧 `update-control`。旧版目录、备份和新版之间没有硬链接或共用可写库。依赖和核心变动一律停止。
-5. 持久化 `switching` 再原子改链，`canary` 在新目录代码和**最终状态的副本**上再次隔离探测；绝不把副本中的演练写入复制回正式数据。确认封闭、原版、快照和新版均未变后，先持久化 `opening`，再让 `start` 解除封闭并启动一次。实际服务须提供同一内核 PID 间隔至少 3 秒的新鲜心跳，核对 systemd 父 PID、进程 UID、真实 cwd、已打开账本 inode、版本及提交、非安全模式、工作区和必要插件。成功返回 `activated`，归档 `state/activation-<id>.json`。
+5. 持久化 `switching` 再原子改链，`canary` 在新目录代码和**最终状态的副本**上再次隔离探测；绝不把副本中的演练写入复制回正式数据。确认封闭、原版、快照和新版均未变后，先持久化 `opening`，再让 `start` 解除封闭并启动一次。实际服务须提供同一内核 PID 间隔至少 3 秒的新鲜心跳，核对 systemd 父 PID、进程 UID、真实 cwd、已打开账本 inode、版本及提交、非安全模式、工作区和必要插件。成功返回 `activated`，归档 `state/activation-<id>.json`。对照 `stop` 和 `start` 的实际运行插件集合，非关键缺失在 `verified` 回执提示降级，不回退；必要插件缺失或启动结果不确定仍须人工处理。
 6. `recoverUpdate({hostDir})` 持同一锁。无未决事务返回 `idle`；只有 `stopping` / `switching` 可在重新确认封闭、目标及快照匹配后恢复旧目录。未切过链时不重写原数据。恢复前记录 `failed-<revision>.json` 并持久化 `resuming`，旧服务只启动一次；成功返回 `recovered`。相同失败提交不会循环重试。`opening` / `resuming` 即使没有回执也不得自动重放。持久化使用临时文件、原子改名及目录同步；中断的私有 `work-<id>` 可能残留。
 
 **人工处理**：冻结自动更新，先留存现场，核对 `current`、`state/activation.json`、`closed`、服务进程和日志、对应快照与实际新写入/外部动作。不要只删除封闭文件或日志来解锁。若可能已开流，优先在现有数据上向前修复，逐条核对不确定投递；由操作员确认服务与数据一致后才归档未决记录、决定是否撤销隔离或清理旧工作目录。更新程序不自动删除历史快照或旧版本。
@@ -119,11 +119,13 @@ node scripts/update.mjs recover --host /srv/kenshio
 | --- | --- |
 | `prepare` | 仅在指定 `releaseDir` 新增本次锁文件匹配的 `node_modules`，不以特权执行候选安装脚本。 |
 | `rehearse` / `canary` | `offline,isolated,noTasks` 均 true，`uid` 正确；返回实际 `revision,version,ledgerSchema,safeMode,workspace,plugins`。无隔离不可放行。 |
-| `stop` | 成功 `stopped:true`；仅在完全未动服务时可返回 `busy:true,untouched:true`。 |
+| `stop` | 成功 `stopped:true` 并返回停机前排空心跳的 `plugins`。旧适配器缺少清单时无法比较，不宣称全部恢复。仅在完全未动服务时可返回 `busy:true,untouched:true`。 |
 | `fence` | `stopped,closed,noWrites,noEffects` 均 true，意为生产写入者已停止、封闭持续有效且候选尚无生产写入或对外作用。 |
 | `start` | 解除封闭，真实探测后返回 `live:true` 和上述身份、健康字段；不能承诺“超时即未开放”。 |
 
 ## 验证和未覆盖范围
+
+新增的运行清单差异、旧适配器与信箱限制见 [P25 主机验证](p25-host-impact.md)。
 
 - `node_modules/.bin/vitest run tests/update-activation.test.ts --maxWorkers=1`：17 项通过。[测试](../../tests/update-activation.test.ts) 使用 Linux 真实文件锁、软链、固定测试可执行文件、独立 SQLite、临时工作区及子进程异常退出。覆盖完整转移、隔离失败、权限拒绝、状态漂移、忙碌和租约失效、恢复、隔离失败版本、快照被改、启动回执丢失与开流后不倒库。非 root Linux 下另真实运行精简内核探针；以 root 执行测试时验证探针拒绝特权启动。
 - `node_modules/.bin/eslint scripts/update/activate.mjs scripts/update/activation-*.mjs tests/update-activation.test.ts` 通过。未运行全量检查、联网下载、真实 systemd 停启、提权、挂载或真实账号投递。**测试用的是模拟服务管理器，不是生产部署验收**；上线前需在目标主机隔离演练并验证 systemd、bubblewrap、权限、依赖缓存和开机闭锁。

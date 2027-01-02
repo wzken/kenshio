@@ -51,6 +51,24 @@ export function socialRouteHint(route: SocialRoute): string {
 
 const groupReview = /(?:总结|整理|概括|回顾|汇总|复盘).{0,24}(?:群聊|群里|聊天|对话|讨论|大家|群友)|\b(?:summari[sz]e|recap) (?:the |our )?(?:discussion|chat)\b/iu;
 const historyRequest = /(?:记得|记忆|回忆|回顾|聊天记录|之前|上(?:次|回|周|月)|昨[日天晚]|前天|那天|说过|答应|承诺|以前|过去|群友|群里|提到|项目代号|约好|备忘|老规矩|惯例|偏好|习惯|历史|\b(?:remember|recall|recap|previous(?:ly)?|last (?:week|time|month)|yesterday|history|agreed)\b)/iu;
+// Only explicit personal identity or prior agreements can reclassify a task.
+// A date or a request to make a new plan is not a request to recall old ones.
+const personalEvidence = /(?:我是谁|我(?:现在|目前)?(?:叫|姓|住在?)(?:什么|哪|谁)|我的(?:名字|昵称|别名|称呼|身份)|前几次|聊过|讨论过|约定过|定下的|约定的|\b(?:who am i|my name|our previous|we agreed)\b)/iu;
+const questionOrTime = /[?@\d\r\n]|谁|身份|称呼|昵称|别名|同名|什么|怎么|哪|何时|多久|几[点月日号天]|多少|吗|呢|是否|今天|今日|明天|现在|目前|最近|当时|刚才|今年|去年|下周|日期|时间|计划|分别|变更|\b(?:who|whose|what|when|where|which|why|how|now|today|tomorrow|current|recent)\b/iu;
+// Outside managed groups require positive evidence of a simple, standalone
+// observation. A short question or an unknown phrase is not such evidence.
+const everyday = /^(?:我在(?:散步|遛狗|跑步|骑车|听歌|看书|做饭|喝茶|喝咖啡)|\p{Script=Han}{1,10}(?:真|挺|好|太|特别|非常)(?:好吃|好喝|好听|好看|舒服|漂亮|可爱|开心|放松|不错|美|香|棒))(?:了|呀|啊|啦)?[!。~]*$/u;
+
+/** Only a budget hint: permissions, persona partition and saved policy take precedence. */
+export function compactConversation(event: UnifiedMessageEvent, enriched: boolean, managedRoute?: SocialRoute): boolean {
+  if (enriched || referenced(event) || event.images?.length || event.audios?.length || event.files?.length
+    || event.synthetic || event.forwarded || event.skipMemory || event.observeOnly || event.callerId || event.onScheduledContext
+    || !/^(?:onebot|telegram)(?:-[a-z][a-z0-9_]{0,23})?$/u.test(event.platform)) return false;
+  const text = event.text.normalize('NFKC').trim();
+  if (!text || text.length > 80 || historyRequest.test(text) || personalEvidence.test(text) || questionOrTime.test(text)) return false;
+  if (managedRoute) return managedRoute === 'normal' && event.chatType === 'group';
+  return everyday.test(text) && socialRoute(event) === 'normal';
+}
 
 /** A high-confidence short reply uses a smaller dynamic window. New tasks
  * receive full tool and model capacity, not stale group chatter via S3. */
@@ -69,12 +87,9 @@ export function socialMemoryPlan(event: UnifiedMessageEvent, social: SocialTurn,
     },
     ...(route === 'casual' ? { activeLimit: 4, observeLimit: 5, recentCharBudget: 900 } : {}),
   };
-  const asksHistory = historyRequest.test(event.text.normalize('NFKC')) || review;
+  const text = event.text.normalize('NFKC');
+  const asksHistory = historyRequest.test(text) || personalEvidence.test(text) || review;
   const skipRecall = route === 'casual' || (route === 'task' && !asksHistory);
-  // This is a per-turn budget hint, not a saved preset or permission to read more.
-  const compactRecall = route === 'normal' && !asksHistory && event.chatType === 'group'
-    && !event.synthetic && !event.forwarded && !event.forwardIds?.length && !event.skipMemory && !event.observeOnly
-    && !event.callerId && !event.onScheduledContext && !event.mentionsAll
-    && /^(?:onebot|telegram)(?:-[a-z][a-z0-9_]{0,23})?$/u.test(event.platform);
+  const compactRecall = compactConversation(event, enriched, route);
   return { route, window, skipRecall, compactRecall };
 }

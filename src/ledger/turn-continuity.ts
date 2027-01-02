@@ -2,6 +2,7 @@ import type { Database } from 'better-sqlite3';
 import type { PersonaContext, PrivacyViewer, PrivacyWall, ScopeKey, UnifiedImpulse } from '../contracts.ts';
 import type { SourceInvalidation } from '../engine/contracts.ts';
 import { createPrivacyWall } from './privacy.ts';
+import { replyVetoSql } from './quote-index.ts';
 import { parseScopeKey } from './scope-key.ts';
 
 /** A processing hold is not a memory preference: session-only messages are
@@ -100,16 +101,27 @@ export function invalidateRecordedSource(db: Database, privacy: PrivacyWall, key
   }).immediate();
 }
 
+function prepareQuoteChecks(db: Database) {
+  return {
+    inbound: db.prepare(`SELECT CASE WHEN json_valid(meta) THEN json_type(meta,'$.modelUse') IS NOT NULL ELSE 1 END
+      FROM atoms WHERE scope_key=? AND adapter_id=? AND message_id=? AND kind='utterance'`).pluck(),
+    reply: db.prepare(replyVetoSql),
+  };
+}
+
+// Compile each fixed shape once per connection. Never cache a verdict: a
+// source can be edited or withdrawn between two lookups of the same ID.
+const quoteChecks = new WeakMap<Database, ReturnType<typeof prepareQuoteChecks>>();
+
 /** Do not refetch a withdrawn quote from a provider, including when a room
  * later switches to a different persona or isolated sessions. No text read. */
 export function withheldMessage(db: Database, key: ScopeKey, adapter: string, messageId: string): boolean {
-  // Inbound IDs use the unique transport index. Replies keep their platform
-  // ID separately; avoid parsing every historical JSON object on a quote.
-  const inbound = db.prepare(`SELECT CASE WHEN json_valid(meta) THEN json_type(meta,'$.modelUse') IS NOT NULL ELSE 1 END
-    FROM atoms WHERE scope_key=? AND adapter_id=? AND message_id=? AND kind='utterance'`).pluck().get(key, adapter, messageId);
+  let checks = quoteChecks.get(db);
+  if (!checks) {
+    checks = prepareQuoteChecks(db);
+    quoteChecks.set(db, checks);
+  }
+  const inbound = checks.inbound.get(key, adapter, messageId);
   if (inbound !== undefined) return Boolean(inbound);
-  return !!db.prepare(`SELECT 1 FROM atoms WHERE scope_key=? AND adapter_id=? AND kind='utterance' AND author_id IS NULL
-    AND instr(meta,'"modelUse"')>0 AND CASE WHEN json_valid(meta) THEN json_type(meta,'$.modelUse') IS NOT NULL
-      AND json_extract(meta,'$.source')='reply.send' AND json_extract(meta,'$.platformMessageId')=? END LIMIT 1`)
-    .get(key, adapter, messageId);
+  return !!checks.reply.get(key, adapter, messageId);
 }

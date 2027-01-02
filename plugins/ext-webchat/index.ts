@@ -1,6 +1,7 @@
 import { compactMediaForStorage, decodeUploads, decodeTranscribeAudio, decodeFiles, decodeQuoted } from './uploads.ts';
 import { bindVersions, cleanVersions, deliveredPaths, projectAttachments, readVersion } from './deliveries.ts';
-import { readPage, searchHistory, published, appendLine, branchSnapshot, verifyHistory, validRequestId, type HistoryIndex, type ChatMsg, type ChatTelemetry } from './history.ts';
+import { readPage, searchHistory, published, appendLine, branchSnapshot, verifyHistory, validRequestId,
+  recordTool, toolLabel, type RunDetails, type HistoryIndex, type ChatMsg, type ChatTelemetry } from './history.ts';
 import { containsLinkCode, definePlugin } from '#kenshio/sdk';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -59,6 +60,8 @@ interface WebChatReplyPayload {
   deliverables?: Deliverable[];
   reasoning?: string;
   telemetry?: ChatTelemetry;
+  turn?: WebChatTurn;
+  replyToMessageId?: string;
   atomId?: string;
   ts?: string;
 }
@@ -70,11 +73,14 @@ interface WebChatTurn {
   signal: AbortSignal;
   reasoning: string;
   replies: ChatMsg[];
+  pending: RunDetails;
   telemetry?: ChatTelemetry;
 }
 
 interface WebChatActiveTurn {
   turnId: string;
+  userAtomId: string;
+  noticeSaved?: boolean;
   startedAt: number;
   text: string;
   reasoning: string;
@@ -134,6 +140,8 @@ export function createWebChatPlatformAdapter(options: WebChatAdapterOptions): Pl
           : {}),
         ...(content.files?.length ? { files: content.files.map((file) => ({ ...file })) } : {}),
         ...(content.deliverables?.length ? { deliverables: [...content.deliverables] } : {}),
+        ...(current ? { turn: current } : {}),
+        ...(target.replyToMessageId ? { replyToMessageId: target.replyToMessageId } : {}),
         ...(current?.reasoning ? { reasoning: current.reasoning } : {}),
         ...(current?.telemetry ? { telemetry: current.telemetry } : {}),
       });
@@ -250,6 +258,8 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
   const indexed = new WeakSet<SessionMeta>();
   const verified = new WeakMap<SessionMeta, HistoryIndex>();
   const turns = new WeakMap<NonNullable<UnifiedMessageEvent['onProgress']>, WebChatTurn>();
+  // 仅存未随回复落盘的终态。编号用户行的 atomId 是会话和请求编号的联合摘要。
+  const recentRuns = new Map<string, { session: SessionMeta; cursor: number; run: RunDetails }>();
   let metaTimer: ReturnType<typeof setTimeout> | undefined;
   let metaDirty = false;
 
@@ -261,13 +271,22 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     }
   };
 
-  /** 历史会话也按当前展示策略过滤，避免关闭思考展示后旧记录继续泄露。 */
-  const visibleMessages = (messages: readonly ChatMsg[]): ChatMsg[] => {
-    const reasoning = pipelineConfig()?.displayReasoningText === true;
+  /** 只向会话历史叠加临时终态；原始接收回执不随处理状态改变。 */
+  const visibleMessages = (messages: readonly ChatMsg[], session?: SessionMeta): ChatMsg[] => {
+    const config = pipelineConfig();
     return messages.map((message) => {
       const visible = { ...message };
       delete visible.requestHash;
-      if (!reasoning) delete visible.reasoning;
+      if (config?.displayReasoningText !== true) delete visible.reasoning;
+      if (session && message.role === 'user' && message.requestId && !message.snapshot) {
+        const recent = recentRuns.get(message.atomId);
+        if (recent?.session === session && recent.cursor === message.cursor) visible.run = recent.run;
+      }
+      if (!config || config.showToolUseStatus === false) {
+        if (visible.run?.issue) visible.run = { issue: visible.run.issue, tools: [], delivered: visible.run.delivered };
+        else delete visible.run;
+        if (visible.telemetry) visible.telemetry = { ...visible.telemetry, tools: [] };
+      }
       return visible;
     });
   };
@@ -354,7 +373,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       elapsedMs: Math.max(0, Date.now() - state.startedAt),
       text: state.text,
       reasoning: config?.displayReasoningText === true ? state.reasoning : '',
-      tools: config?.showToolUseStatus === false ? [] : [...state.tools],
+      tools: !config || config.showToolUseStatus === false ? [] : [...state.tools],
       seq: state.seq,
     };
   };
@@ -402,6 +421,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
     abortTurn(sessionId);
     activeControls.get(sessionId)?.abort();
     activeControls.delete(sessionId);
+    for (const [id, recent] of recentRuns) if (recent.session === meta) recentRuns.delete(id);
     sessionIndex.delete(sessionId);
     scheduleMeta();
   };
@@ -450,7 +470,9 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 
   /** 统一持久化助手消息：JSONL 追加成功后才允许 publish，保证重开页面可见。 */
   const persistAssistantReply = (sessionId: string, payload: WebChatReplyPayload): ChatMsg => {
-    const showReasoning = pipelineConfig()?.displayReasoningText === true;
+    const config = pipelineConfig();
+    const showTools = config && config.showToolUseStatus !== false;
+    const pending = payload.turn?.pending;
     const message: ChatMsg = {
       role: 'assistant',
       atomId: payload.atomId ?? crypto.randomUUID(),
@@ -459,12 +481,18 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       ...(payload.audios?.length ? { audios: payload.audios } : {}),
       ...(payload.files?.length ? { files: payload.files } : {}),
       ...(payload.deliverables?.length ? { deliverables: payload.deliverables } : {}),
-      ...(showReasoning && payload.reasoning ? { reasoning: payload.reasoning } : {}),
-      ...(payload.telemetry ? { telemetry: payload.telemetry } : {}),
+      ...(config?.displayReasoningText === true && payload.reasoning ? { reasoning: payload.reasoning } : {}),
+      ...(payload.telemetry ? { telemetry: showTools ? payload.telemetry : { ...payload.telemetry, tools: [] } } : {}),
+      ...(showTools && pending?.tools.length ? { run: pending } : {}),
       ts: payload.ts ?? new Date().toISOString(),
     };
     const delivery = bindVersions(dataRoot, sessionId, message);
     appendMessage(sessionId, chatTypeOf(sessionId), delivery);
+    // 失败提示由内核直接投递，不经过 after-llm；只认同会话且明确回复原入站 ID 的已保存消息。
+    const active = activeTurnStates.get(sessionId);
+    if (active && active.userAtomId === payload.replyToMessageId) active.noticeSaved = true;
+    // 同一轮多段回复只归属一次，落盘失败则保留给原请求核对。
+    if (payload.turn) payload.turn.pending = { tools: [] };
     return delivery;
   };
 
@@ -527,7 +555,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       cachedTokens: usage?.cachedTokens ?? 0,
       completionTokens: usage?.completionTokens ?? 0,
       cacheHitRate: promptTokens > 0 ? Number(((usage?.cachedTokens ?? 0) / promptTokens).toFixed(4)) : 0,
-      tools: req.tools.map((tool) => tool.name),
+      tools: req.tools.map((tool) => toolLabel(tool.name)),
     };
     // PlatformManager copies outbound fields. The private symbol follows this reply only.
     return typeof reply === 'string'
@@ -601,12 +629,15 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 
   ctx.webui.registerRoute(name, 'GET', '/sessions/:id/messages', (req) => {
     const id = req.params?.id ?? '';
-    if (!sessionIndex.has(id)) return unavailable;
+    const session = sessionIndex.get(id);
+    if (!session) return unavailable;
     try {
       const limit = Math.max(1, pageInt(req.query?.limit, 50, 100));
       const page = readPage(messageFile(id), limit, position(req.query?.before));
-      const messages = visibleMessages(page.messages).map(msg => projectAttachments(dataRoot, id, msg));
-      return { ok: true, ...page, messages, showReasoning: pipelineConfig()?.displayReasoningText === true };
+      const messages = visibleMessages(page.messages, session).map(msg => projectAttachments(dataRoot, id, msg));
+      const config = pipelineConfig();
+      return { ok: true, ...page, messages, showReasoning: config?.displayReasoningText === true,
+        showTools: !!config && config.showToolUseStatus !== false };
     } catch {
       return unavailable;
     }
@@ -1021,6 +1052,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       ? undefined
       : {
           turnId: crypto.randomUUID(),
+          userAtomId,
           startedAt: Date.now(),
           text: '',
           reasoning: '',
@@ -1036,6 +1068,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       signal: controller.signal,
       reasoning: '',
       replies: [],
+      pending: { tools: [] },
       ...(activeState ? { turnId: activeState.turnId } : {}),
     };
 
@@ -1067,6 +1100,11 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       // /send is reachable only through the central authenticated WebUI write gate.
       humanInput: true,
       skipMemory,
+      onToolSettled: (completion) => {
+        const config = pipelineConfig();
+        if (disposed || !config || config.showToolUseStatus === false || !turns.has(event.onProgress!)) return;
+        recordTool(turn.pending, completion);
+      },
       onProgress: (progress: ProgressEvent) => {
         if (controller.signal.aborted || concurrentControl) return;
         const snapshot = activeTurnStates.get(sessionId);
@@ -1079,16 +1117,17 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
             snapshot.reasoning += progress.text;
           }
         }
-        if ((progress.kind === 'tool_start' || progress.kind === 'tool_end') && config?.showToolUseStatus === false) {
-          return;
-        }
+        const isTool = progress.kind === 'tool_start' || progress.kind === 'tool_end';
+        if (isTool && (!config || config.showToolUseStatus === false)) return;
         if (progress.kind === 'delta' && progress.text) snapshot.text += progress.text;
-        if ((progress.kind === 'tool_start' || progress.kind === 'tool_end') && progress.tool) {
-          snapshot.tools.push(progress.kind === 'tool_end' ? `${progress.tool} · 调用结束` : progress.tool);
+        if (isTool && progress.tool) {
+          const tool = toolLabel(progress.tool);
+          snapshot.tools.push(progress.kind === 'tool_end' ? `${tool} · 调用结束` : tool);
         }
         snapshot.seq += 1;
         pushSse(sessionId, progress.kind, {
-          ...progress,
+          kind: progress.kind,
+          ...(isTool ? { tool: toolLabel(progress.tool) } : { text: progress.text }),
           sessionId,
           turnId: snapshot.turnId,
           seq: snapshot.seq,
@@ -1099,6 +1138,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
         const normalized = normalizeReply(content, sessionId);
         const message = persistAssistantReply(sessionId, {
           ...normalized,
+          turn,
           ...(turn.reasoning ? { reasoning: turn.reasoning } : {}),
         });
         turn.replies.push(message);
@@ -1108,7 +1148,22 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
 
     turns.set(event.onProgress!, turn);
     let savedMessage: ChatMsg | undefined;
-    const fail = (error: string) => {
+    let session: SessionMeta | undefined;
+    const remember = (issue?: RunDetails['issue']) => {
+      if (disposed || !session || sessionIndex.get(sessionId) !== session || !savedMessage?.requestId || !savedMessage.cursor) return;
+      const config = pipelineConfig();
+      const pending = config && config.showToolUseStatus !== false ? turn.pending : { tools: [] };
+      if (!issue && !pending.tools.length) return;
+      const run: RunDetails = { ...pending, ...(issue ? { issue } : {}),
+        ...(turn.replies.length || activeState?.noticeSaved ? { delivered: true } : {}) };
+      recentRuns.set(userAtomId, { session, cursor: savedMessage.cursor, run });
+      if (recentRuns.size > 256) recentRuns.delete(recentRuns.keys().next().value!);
+      return run;
+    };
+    const onAbort = () => remember('aborted');
+    const fail = (description: string, issue: RunDetails['issue'] = 'failed') => {
+      const run = remember(issue);
+      const error = run && issue === 'failed' ? '本轮处理失败，请先核对运行详情，避免重复提交。' : description;
       const ownsActiveState = activeState !== undefined && activeTurnStates.get(sessionId) === activeState;
       if (ownsActiveState) activeTurnStates.delete(sessionId);
       // ext-bridge reserves the SSE event name `error` for transport errors.
@@ -1119,24 +1174,28 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
           ...(activeState ? { turnId: activeState.turnId } : {}),
         });
       }
-      return { ok: false, sessionId, ...(requestId ? { requestId, received: !!savedMessage } : {}), message: savedMessage, replies: visibleMessages(turn.replies), error };
+      return { ok: false, sessionId, ...(requestId ? { requestId, received: !!savedMessage } : {}),
+        message: run ? { ...savedMessage, run } : savedMessage, replies: visibleMessages(turn.replies), error };
     };
     try {
       const stored = { ...userMessage, requestHash };
       appendMessage(sessionId, chatType, stored);
       userMessage.cursor = stored.cursor;
       savedMessage = userMessage;
+      session = sessionIndex.get(sessionId);
+      controller.signal.addEventListener('abort', onAbort, { once: true });
       pushSse(sessionId, 'message_saved', { sessionId, message: userMessage });
       const ingress = ctx.get('ingress') as Context['ingress'] | undefined;
-      if (!ingress) return fail('本轮执行失败，请稍后重试。');
+      if (!ingress) return fail('本轮执行失败，请稍后重试。', 'unavailable');
       const receipt = await ingress.submit(event, controller.signal, { controlOnly: slashOnly });
-      if (controller.signal.aborted) return fail('本轮已中止。');
-      if (receipt.kind === 'rejected') return fail('本轮未进入处理流程。');
+      if (controller.signal.aborted) return fail('本轮已中止。', 'aborted');
+      if (receipt.kind === 'rejected') return fail('本轮未进入处理流程。', 'rejected');
       if (receipt.kind === 'turn') {
         const { status, outcome } = receipt.result;
-        if (status === 'aborted' || outcome === 'aborted') return fail('本轮已中止。');
+        if (status === 'aborted' || outcome === 'aborted') return fail('本轮已中止。', 'aborted');
         if (status === 'failed' || outcome === 'failed') return fail('本轮执行失败，请稍后重试。');
       }
+      const run = remember(receipt.kind === 'turn' && receipt.result.outcome === 'blocked' ? 'blocked' : undefined);
       // Session SSE terminal events belong only to the ordinary turn that still owns the session.
       const ownsActiveState = activeState !== undefined && activeTurnStates.get(sessionId) === activeState;
       if (ownsActiveState) activeTurnStates.delete(sessionId);
@@ -1145,13 +1204,17 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
           sessionId,
           replyCount: turn.replies.length,
           turnId: activeState.turnId,
+          ...(run ? { refresh: true } : {}),
         });
       }
-      return { ok: true, sessionId, ...(requestId ? { requestId, received: true } : {}), message: userMessage, replies: visibleMessages(turn.replies) };
+      return { ok: true, sessionId, ...(requestId ? { requestId, received: true } : {}),
+        message: run ? { ...userMessage, run } : userMessage, replies: visibleMessages(turn.replies) };
     } catch {
-      if (controller.signal.aborted) return fail('本轮已中止。');
+      if (controller.signal.aborted) return fail('本轮已中止。', 'aborted');
       return fail(savedMessage ? '本轮执行失败，请稍后重试。' : '消息保存失败，请稍后重试。');
     } finally {
+      turns.delete(event.onProgress!);
+      controller.signal.removeEventListener('abort', onAbort);
       if (requests.get(sessionId) === controller) {
         const stillRunning = activeState !== undefined && activeTurnStates.get(sessionId) === activeState;
         if (!stillRunning) requests.delete(sessionId);
@@ -1180,6 +1243,7 @@ function setup(ctx: Context, config: Record<string, unknown> = {}): void {
       }
     }
     sseClients.clear();
+    recentRuns.clear();
     if (metaTimer) clearTimeout(metaTimer);
     if (!metaDirty) return;
     try {

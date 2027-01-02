@@ -17,7 +17,7 @@ import type { TemporaryIntent } from './temporary-intent.ts';
 import { turnContextHint } from './contracts.ts';
 import { estimateTextTokens } from './token-estimate.ts';
 import { wakeTextOf } from './nodes/wake-gate.ts';
-import { socialMemoryPlan, socialRouteHint, type SocialTurn } from './social-routing.ts';
+import { compactConversation, socialMemoryPlan, socialRouteHint, type SocialTurn } from './social-routing.ts';
 import type { TurnBatchEntry, TurnRunnerConfig, TurnRunnerOptions } from './turn-runner.ts';
 
 const COMPACT_RECALL = LONG_MEMORY_PRESETS.find(preset => preset.id === 'compact')!;
@@ -71,8 +71,12 @@ export async function compileTurnMemory(input: CompileInput) {
   const restricted = consent.restricted(`${impulse.text}\n${impulse.enrichedText ?? ''}`);
   const social = viewer.chatType === 'group' && viewer.scopeKey === scopeKey && event.chatType === 'group'
     && !scheduled && (!event.synthetic || event.humanInput) ? input.social : undefined;
-  const plan = social && socialMemoryPlan(event, social, !!(impulse.enrichedText || impulse.quoted));
-  const skipAutomaticRecall = !!input.cleanWindow || restricted || plan?.skipRecall === true || suppressAutomaticRecall(impulse, entries, input.botUid);
+  const enriched = !!(impulse.enrichedText || impulse.quoted);
+  const plan = social && socialMemoryPlan(event, social, enriched);
+  // An Agent wake has an explicit task, not a human query. Keep its authorized
+  // context slots and tools; never use the task text as an implicit lookup.
+  const skipAutomaticRecall = scheduled || !!input.cleanWindow || restricted || plan?.skipRecall === true
+    || suppressAutomaticRecall(impulse, entries, input.botUid);
   const recall = getRecall();
   let recalled: RecallResult | undefined;
   let matchingPersonaSelfMemories: import('../ledger/contracts.ts').WorkingMemoryInput['matchingPersonaSelfMemories'];
@@ -82,7 +86,10 @@ export async function compileTurnMemory(input: CompileInput) {
       if (signal.aborted) return;
       if (getRecall() === recall) {
         const saved = personaContext.memoryMode === 'shared' ? readRecallPolicy(db, scopeKey) : undefined;
-        const { limit, charBudget } = saved?.revision === 0 && plan?.compactRecall
+        const compact = saved?.revision === 0 && entries.length === 1 && viewer.scopeKey === scopeKey
+          && entries[0]?.platformScopeKey === scopeKey && !impulse.skipMemory && event.text === impulse.text
+          && (plan?.compactRecall ?? compactConversation(event, enriched));
+        const { limit, charBudget } = compact
           ? COMPACT_RECALL : saved ?? LONG_MEMORY_PRESETS[0];
         const query = {
           scopeKey, viewer, personaContext, text: impulse.text, limit, charBudget,
@@ -136,7 +143,7 @@ export async function compileTurnMemory(input: CompileInput) {
   if (input.temporary?.brief) hints.push('对方希望简短回答。直接给重点，任务必要信息仍须保留。');
   if (input.temporary?.skipMeme || input.temporary?.skipVoice) hints.push('尊重对方刚才的要求，不用已暂停的表情或语音。');
   const finalSocial = social && (input.recheckSocial ? input.recheckSocial() : social);
-  const focus = finalSocial && socialMemoryPlan(event, finalSocial, !!(impulse.enrichedText || impulse.quoted));
+  const focus = finalSocial && socialMemoryPlan(event, finalSocial, enriched);
   if (plan) {
     hints.push(socialRouteHint(plan.route));
     const hint = plan.route !== 'task' && !impulse.skipMemory && finalSocial?.hint?.trim();
@@ -176,7 +183,7 @@ export async function compileTurnMemory(input: CompileInput) {
     }
   }
   const selectedTools = new Set(req.tools.map(tool => tool.name));
-  for (const contribute of ctx.events.dispatch('serial', [turnContextHint])) {
+  for (const contribute of scheduled ? [] : ctx.events.dispatch('serial', [turnContextHint])) {
     try {
       const hint = contribute({ scopeKey, viewer, selectedTools });
       if (typeof hint === 'string' && hint.trim() && !consent.restricted(hint)) hints.push(hint.slice(0, 512));
@@ -198,6 +205,8 @@ export async function compileTurnMemory(input: CompileInput) {
       ...(impulse.senderId ? { senderId: impulse.senderId } : {}),
       ...(impulse.senderName ? { senderName: impulse.senderName } : {}),
       atomId: impulse.id,
+      // No preceding utterance (including its elapsed time) for a synthetic wake.
+      ...(scheduled ? { seq: 0 } : {}),
       ...(impulse.enrichedText ? { enrichedText: impulse.enrichedText } : {}),
       ...(impulse.quoted ? { quoted: impulse.quoted } : {}),
       ...(event.chatType === 'group' ? { groupId: event.groupId, groupName: event.groupName } : {}),
@@ -206,7 +215,8 @@ export async function compileTurnMemory(input: CompileInput) {
     skipAutomaticRecall,
     ...(event.platform.startsWith('telegram') ? { recentFocus: { threadId: event.threadId, groupReview: true } } : {}),
     ...focus?.window,
-    ...(input.cleanWindow || (plan && !focus) ? { recentCharBudget: 0 } : {}),
+    ...(scheduled || input.cleanWindow || (plan && !focus) ? { recentCharBudget: 0 } : {}),
+    ...(scheduled ? { coreBlockLimit: 0 } : {}),
     matchingPersonaSelfMemories,
     nativeTools,
     ...(hints.length && !input.cleanWindow ? { capabilityHints: hints } : {}),
